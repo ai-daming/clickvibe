@@ -51,7 +51,7 @@ func (f *fakeCIRerun) currentTarget() *ciRerunTarget {
 	return f.targets[len(f.targets)-1]
 }
 
-func (f *fakeCIRerun) Evaluate(_ context.Context, repo config.Repo, prNumber int, head, _ string) (*ciRerunTarget, bool, error) {
+func (f *fakeCIRerun) Evaluate(_ context.Context, repo config.Repo, prNumber int, _ string, head, _ string) (*ciRerunTarget, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.evals++

@@ -98,6 +98,9 @@ type ciRerunTarget struct {
 	PRNumber        int
 	HeadSHA         string
 	BaseBranch      string
+	// Branch is the candidate head branch name the adapter's PR identity
+	// and run listing verify against.
+	Branch          string
 	RunID           int64
 	OriginalAttempt int
 	FailedJobID     int64
@@ -151,8 +154,8 @@ type ciRerunGateway interface {
 	// Evaluate classifies one review CI failure. It returns the admitted
 	// target for an eligible infrastructure failure and eligible=false for
 	// an ineligible failure or unavailable evidence (both fall through to
-	// the original repair flow).
-	Evaluate(ctx context.Context, repo config.Repo, prNumber int, head, summary string) (*ciRerunTarget, bool, error)
+	// the original repair flow). branch is the candidate head branch name.
+	Evaluate(ctx context.Context, repo config.Repo, prNumber int, branch, head, summary string) (*ciRerunTarget, bool, error)
 	// Observe reads the exact target's latest attempt and the live
 	// candidate's checks. Transient read failures are the caller's bounded
 	// retry concern; a definitive read verdict is returned without error.
@@ -174,6 +177,7 @@ type ciRerunJournal struct {
 	PRNumber        int       `json:"pr_number"`
 	HeadSHA         string    `json:"head_sha"`
 	BaseBranch      string    `json:"base_branch,omitempty"`
+	Branch          string    `json:"branch,omitempty"`
 	RunID           int64     `json:"run_id,omitempty"`
 	OriginalAttempt int       `json:"original_attempt,omitempty"`
 	FailedJobID     int64     `json:"failed_job_id,omitempty"`
@@ -233,13 +237,13 @@ func (j *ciRerunJournal) identityAccepted(latest *ciRerunJournal) bool {
 
 func (j *ciRerunJournal) target() *ciRerunTarget {
 	return &ciRerunTarget{Repo: j.Repo, PRNumber: j.PRNumber, HeadSHA: j.HeadSHA,
-		BaseBranch: j.BaseBranch, RunID: j.RunID, OriginalAttempt: j.OriginalAttempt,
+		BaseBranch: j.BaseBranch, Branch: j.Branch, RunID: j.RunID, OriginalAttempt: j.OriginalAttempt,
 		FailedJobID: j.FailedJobID, WorkflowPath: j.WorkflowPath, Step: j.Step,
 		RunURL: j.RunURL, JobKey: j.JobKey, SkippedEvidence: j.SkippedEvidence}
 }
 
 func (j *ciRerunJournal) adoptTarget(t *ciRerunTarget) {
-	j.Repo, j.PRNumber, j.HeadSHA, j.BaseBranch = t.Repo, t.PRNumber, t.HeadSHA, t.BaseBranch
+	j.Repo, j.PRNumber, j.HeadSHA, j.BaseBranch, j.Branch = t.Repo, t.PRNumber, t.HeadSHA, t.BaseBranch, t.Branch
 	j.RunID, j.OriginalAttempt, j.FailedJobID = t.RunID, t.OriginalAttempt, t.FailedJobID
 	j.WorkflowPath, j.Step, j.RunURL, j.SkippedEvidence = t.WorkflowPath, t.Step, t.RunURL, t.SkippedEvidence
 	j.JobKey = t.JobKey
@@ -366,7 +370,7 @@ func (e *Engine) rerunReviewCI(ctx context.Context, task *store.Task, repo confi
 	}
 
 	// Fresh episode: evaluate the current failure's eligibility.
-	target, eligible, err := e.CIRerun.Evaluate(ctx, repo, failure.prNumber, failure.head, failure.summary)
+	target, eligible, err := e.CIRerun.Evaluate(ctx, repo, failure.prNumber, task.Branch, failure.head, failure.summary)
 	if err != nil || !eligible {
 		// Evidence-unavailable or ineligible: fail closed to the original flow.
 		return false, nil
@@ -417,7 +421,7 @@ func (e *Engine) driveCIRerun(ctx context.Context, task *store.Task, repo config
 					return e.escalateCIRerun(ctx, task, j, failure,
 						fmt.Sprintf("已发起 %d 次 CI 重跑，最新一次重跑仍然失败", j.Sends))
 				}
-				next, eligible, err := e.CIRerun.Evaluate(ctx, repo, failure.prNumber, failure.head, failure.summary)
+				next, eligible, err := e.CIRerun.Evaluate(ctx, repo, failure.prNumber, task.Branch, failure.head, failure.summary)
 				if err != nil || !eligible || !j.adoptNext(next) {
 					// No fresh infrastructure eligibility: the genuine red
 					// is a true code failure for the original repair flow.
