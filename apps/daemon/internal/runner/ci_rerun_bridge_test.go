@@ -58,10 +58,20 @@ func bridgePolicy(t *testing.T) *config.CIRerunPolicy {
 }
 
 // bridgeEnv holds the fixed fake gh phase marker and call record paths.
+// The pre markers model external advance between admission and the final
+// pre-POST read: preAdvance shows a strictly newer completed green attempt,
+// preClosed shows the PR moved/closed, preUnknown fails the run read.
 type bridgeEnv struct {
-	calls  string
-	phase1 string
-	phase2 string
+	calls      string
+	phase1     string
+	phase2     string
+	preAdvance string
+	preClosed  string
+	preUnknown string
+	cntPR      string
+	cntRun     string
+	cntJobs    string
+	cntChecks  string
 }
 
 func touchPath(t *testing.T, path string) {
@@ -73,11 +83,18 @@ func touchPath(t *testing.T, path string) {
 
 // installBridgeGH installs the isolated fake gh serving the #636 evidence.
 // onPost is the shell body executed for the rerun POST (after the invocation
-// has been recorded); the placeholders @P1@ and @P2@ expand to the phase
-// marker paths before the script is written.
+// has been recorded); the placeholders @P1@/@P2@ expand to the phase marker
+// paths. Endpoint read counters model external change between admission and
+// the final pre-POST read: the FIRST read of an endpoint (Evaluate's
+// admission evidence) always serves the original failed shape; later reads
+// reflect the pre markers — preAdvance shows a strictly newer completed
+// green attempt, preClosed shows the PR moved/closed, preUnknown fails the
+// run read (transport/unknown before the send).
 func installBridgeGH(t *testing.T, head, branch, onPost string) *bridgeEnv {
 	t.Helper()
 	pr := fmt.Sprintf(`{"state":"open","head":{"ref":%q,"sha":%q,"repo":{"full_name":%q}},"base":{"ref":"main"}}`,
+		branch, head, bridgeRepo)
+	closedPR := fmt.Sprintf(`{"state":"closed","head":{"ref":%q,"sha":%q,"repo":{"full_name":%q}},"base":{"ref":"main"}}`,
 		branch, head, bridgeRepo)
 	runs := fmt.Sprintf(`{"total_count":1,"workflow_runs":[{"id":%d,"status":"completed","conclusion":"failure","head_sha":%q,"path":".github/workflows/ci.yml","run_attempt":1}]}`,
 		bridgeRunID, head)
@@ -127,12 +144,20 @@ func installBridgeGH(t *testing.T, head, branch, onPost string) *bridgeEnv {
 	legacy := `{"state":"success","statuses":[{"context":"lint","state":"success"}]}`
 
 	env := &bridgeEnv{
-		calls:  filepath.Join(t.TempDir(), "calls"),
-		phase1: filepath.Join(t.TempDir(), "phase1"),
-		phase2: filepath.Join(t.TempDir(), "phase2"),
+		calls:      filepath.Join(t.TempDir(), "calls"),
+		phase1:     filepath.Join(t.TempDir(), "phase1"),
+		phase2:     filepath.Join(t.TempDir(), "phase2"),
+		preAdvance: filepath.Join(t.TempDir(), "pre-advance"),
+		preClosed:  filepath.Join(t.TempDir(), "pre-closed"),
+		preUnknown: filepath.Join(t.TempDir(), "pre-unknown"),
+		cntPR:      filepath.Join(t.TempDir(), "cnt-pr"),
+		cntRun:     filepath.Join(t.TempDir(), "cnt-run"),
+		cntJobs:    filepath.Join(t.TempDir(), "cnt-jobs"),
+		cntChecks:  filepath.Join(t.TempDir(), "cnt-checks"),
 	}
 	onPost = strings.NewReplacer("@P1@", env.phase1, "@P2@", env.phase2).Replace(onPost)
 	script := fmt.Sprintf(`#!/bin/sh
+bump() { c=0; [ -f "$1" ] && c=$(cat "$1"); c=$((c+1)); echo "$c" > "$1"; }
 case "$1 $2" in
   "run view")
     if [ "$3" != "%[1]d" ]; then exit 31; fi
@@ -143,15 +168,24 @@ case "$1 $2" in
     case "$4" in
       "%[4]s") %[5]s
         exit 0;;
-      "repos/testorg/project/pulls/17") printf '%%s' '%[6]s';;
+      "repos/testorg/project/pulls/17")
+        bump "%[23]s"
+        if [ -f "%[24]s" ] && [ "$(cat "%[23]s")" -ge 2 ]; then printf '%%s' '%[25]s'; else printf '%%s' '%[6]s'; fi;;
       "repos/testorg/project/actions/runs?head_sha=%[7]s&branch=%[8]s&per_page=100") printf '%%s' '%[9]s';;
       "repos/testorg/project/actions/runs/%[1]d")
-        if [ -f "%[10]s" ]; then printf '%%s' '%[11]s'; elif [ -f "%[12]s" ]; then printf '%%s' '%[13]s'; else printf '%%s' '%[14]s'; fi;;
+        bump "%[26]s"
+        if [ "$(cat "%[26]s")" -lt 2 ]; then printf '%%s' '%[14]s'; exit 0; fi
+        if [ -f "%[27]s" ]; then exit 31; fi
+        if [ -f "%[10]s" ]; then printf '%%s' '%[11]s'; elif [ -f "%[12]s" ]; then printf '%%s' '%[13]s'; elif [ -f "%[28]s" ]; then printf '%%s' '%[11]s'; else printf '%%s' '%[14]s'; fi;;
       "repos/testorg/project/contents/.github/workflows/ci.yml?ref=%[7]s") printf '%%s' '%[15]s';;
       "repos/testorg/project/actions/runs/%[1]d/attempts/"*"jobs?per_page=100")
-        if [ -f "%[12]s" ]; then printf '%%s' '%[16]s'; elif [ -f "%[10]s" ]; then printf '%%s' '%[17]s'; else printf '%%s' '%[18]s'; fi;;
+        bump "%[29]s"
+        if [ "$(cat "%[29]s")" -lt 2 ]; then printf '%%s' '%[18]s'; exit 0; fi
+        if [ -f "%[10]s" ]; then printf '%%s' '%[16]s'; elif [ -f "%[12]s" ]; then printf '%%s' '%[17]s'; elif [ -f "%[28]s" ]; then printf '%%s' '%[16]s'; else printf '%%s' '%[18]s'; fi;;
       "repos/testorg/project/commits/%[7]s/check-runs?per_page=100")
-        if [ -f "%[10]s" ]; then printf '%%s' '%[19]s'; elif [ -f "%[12]s" ]; then printf '%%s' '%[20]s'; else printf '%%s' '%[21]s'; fi;;
+        bump "%[30]s"
+        if [ "$(cat "%[30]s")" -lt 2 ]; then printf '%%s' '%[21]s'; exit 0; fi
+        if [ -f "%[10]s" ]; then printf '%%s' '%[19]s'; elif [ -f "%[12]s" ]; then printf '%%s' '%[20]s'; elif [ -f "%[28]s" ]; then printf '%%s' '%[19]s'; else printf '%%s' '%[21]s'; fi;;
       "repos/testorg/project/commits/%[7]s/status") printf '%%s' '%[22]s';;
       *) exit 31;;
     esac;;
@@ -162,7 +196,10 @@ esac
 		contents,
 		jobs2done, jobs2running, jobs1,
 		checks2done, checks2running, checks1,
-		legacy)
+		legacy,
+		env.cntPR, env.preClosed, closedPR,
+		env.cntRun, env.preUnknown, env.preAdvance,
+		env.cntJobs, env.cntChecks)
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
@@ -376,5 +413,116 @@ func TestCIRerunBridgeUnknownOutcomeWindowEscalates(t *testing.T) {
 	}
 	if n := len(env.rerunCalls(t)); n != 1 {
 		t.Fatalf("second POST issued despite unproven evidence: %d, want 1", n)
+	}
+}
+
+// TestCIRerunBridgePreSendAdvanceAdoptsWithoutPost is the composed
+// external-advance regression: between admission and the final pre-POST
+// read the run visibly advanced to a strictly newer completed green
+// attempt. Exactly zero POSTs; the advance is adopted read-only; the
+// journal clears and the reviewing row keeps its frozen approval. The
+// call record is the visible ordering event: a run-detail read happened,
+// no rerun POST followed.
+func TestCIRerunBridgePreSendAdvanceAdoptsWithoutPost(t *testing.T) {
+	f, _, _, env := startBridgeReview(t, `exit 31`)
+	id := f.taskID
+	touchPath(t, env.preAdvance)
+	row := taskOf(t, f, id)
+	if err := runReviewEntry(t, f, &row); err != nil {
+		t.Fatalf("advanced entry = %v, want handled adoption", err)
+	}
+	if n := len(env.rerunCalls(t)); n != 0 {
+		t.Fatalf("externally advanced attempt produced %d POSTs, want 0", n)
+	}
+	sawRunRead := false
+	for _, call := range env.callsList(t) {
+		if strings.Contains(call, fmt.Sprintf("repos/%s/actions/runs/%d ", bridgeRepo, bridgeRunID)) {
+			sawRunRead = true
+		}
+	}
+	if !sawRunRead {
+		t.Fatalf("no authenticated run readback recorded before the (absent) POST: %v", env.callsList(t))
+	}
+	row = taskOf(t, f, id)
+	if row.CIRerunJSON != "" {
+		t.Fatalf("adopted advance must clear the journal, got %q", row.CIRerunJSON)
+	}
+	if row.State != store.Reviewing || row.ApprovedSHA != row.ReviewedSHA {
+		t.Fatalf("resolved row disturbed: %+v", row)
+	}
+	if _, open := openAttentionPrompt(t, f, id); open {
+		t.Fatal("read-only adoption must not escalate")
+	}
+}
+
+// TestCIRerunBridgePreSendClosedPRStopsWithoutPost: the PR moved or closed
+// between admission and the final read. The typed mismatch stops stale
+// recovery with exactly zero POSTs and a cleared journal — the stale
+// failure is never routed to repair or to Lead.
+func TestCIRerunBridgePreSendClosedPRStopsWithoutPost(t *testing.T) {
+	f, _, _, env := startBridgeReview(t, `exit 31`)
+	id := f.taskID
+	touchPath(t, env.preClosed)
+	row := taskOf(t, f, id)
+	if err := runReviewEntry(t, f, &row); err != nil {
+		t.Fatalf("closed-PR entry = %v, want handled stop", err)
+	}
+	if n := len(env.rerunCalls(t)); n != 0 {
+		t.Fatalf("moved candidate produced %d POSTs, want 0", n)
+	}
+	row = taskOf(t, f, id)
+	if row.CIRerunJSON != "" {
+		t.Fatalf("stale recovery stop must clear the journal, got %q", row.CIRerunJSON)
+	}
+	if _, open := openAttentionPrompt(t, f, id); open {
+		t.Fatal("stale stop must not escalate")
+	}
+}
+
+// TestCIRerunBridgePreSendUnknownParksWithoutPost: the pre-POST readback
+// itself fails (transport/unknown evidence before the send). Zero POSTs,
+// the claimed slot stays, and the bounded window ends in the single
+// transactional escalation — never a blind reissue.
+func TestCIRerunBridgePreSendUnknownParksWithoutPost(t *testing.T) {
+	f, _, _, env := startBridgeReview(t, `exit 31`)
+	id := f.taskID
+	touchPath(t, env.preUnknown)
+	_, err := driveUntilSettled(t, f, id, 30)
+	if err != nil {
+		t.Fatalf("unproven pre-send episode = %v, want a handled escalation", err)
+	}
+	if n := len(env.rerunCalls(t)); n != 0 {
+		t.Fatalf("unknown pre-send evidence produced %d POSTs, want 0", n)
+	}
+	row := taskOf(t, f, id)
+	if row.State != store.NeedsInput || row.ResumeState != store.Reviewing {
+		t.Fatalf("unproven pre-send state = %s/%s, want needs_input/reviewing", row.State, row.ResumeState)
+	}
+	prompt, open := openAttentionPrompt(t, f, id)
+	if !open || !strings.Contains(prompt, "仍无法确认") {
+		t.Fatalf("pre-send unknown escalation missing: open=%v %q", open, prompt)
+	}
+}
+
+// TestCIRerunBridgeResolverIdentityMismatchFailsClosed: a repo resolver
+// returning a different identity fails closed before any read or write —
+// the fake gh records nothing.
+func TestCIRerunBridgeResolverIdentityMismatchFailsClosed(t *testing.T) {
+	f, _, _, env := startBridgeReview(t, `exit 0`)
+	target := &ciRerunTarget{Repo: bridgeRepo, PRNumber: 17, HeadSHA: strings.Repeat("a", 40),
+		BaseBranch: "main", Branch: strictIssueBranch, RunID: bridgeRunID,
+		OriginalAttempt: 1, FailedJobID: bridgeRootJobID, WorkflowPath: ".github/workflows/ci.yml"}
+	client := github.New(nil)
+	gw := NewCIRerunGateway(client, func(context.Context, string) (config.Repo, error) {
+		return config.Repo{Repo: "other/repo", BaseBranch: "main"}, nil
+	})
+	if _, err := gw.Observe(f.ctx, target); err == nil || !strings.Contains(err.Error(), "identity mismatch") {
+		t.Fatalf("Observe = %v, want a typed identity mismatch error", err)
+	}
+	if _, err := gw.RequestRerun(f.ctx, target); err == nil || !strings.Contains(err.Error(), "identity mismatch") {
+		t.Fatalf("RequestRerun = %v, want a typed identity mismatch error", err)
+	}
+	if calls := env.callsList(t); len(calls) != 0 {
+		t.Fatalf("mismatched identity still reached GitHub: %v", calls)
 	}
 }

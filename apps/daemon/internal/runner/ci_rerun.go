@@ -436,7 +436,7 @@ func (e *Engine) driveCIRerun(ctx context.Context, task *store.Task, repo config
 					// Observation window exhausted without proof: pause with
 					// one escalation, never a second POST on this attempt.
 					return e.escalateCIRerun(ctx, task, j, failure,
-						fmt.Sprintf("已发起 %d 次 CI 重跑，最近一次结果仍无法确认", j.Sends))
+						fmt.Sprintf("已尝试 %d 次 CI 重跑恢复，最近一次结果仍无法确认", j.Sends))
 				}
 				due := time.Now().Add(e.cirerunPollInterval())
 				if !j.ObsDeadline.IsZero() && j.ObsDeadline.Before(due) {
@@ -464,7 +464,7 @@ func (e *Engine) driveCIRerun(ctx context.Context, task *store.Task, repo config
 		}
 		if j.Sends >= ciRerunMaxSends {
 			return e.escalateCIRerun(ctx, task, j, failure,
-				fmt.Sprintf("已发起 %d 次 CI 重跑，最近一次结果仍无法确认", j.Sends))
+				fmt.Sprintf("已尝试 %d 次 CI 重跑恢复，最近一次结果仍无法确认", j.Sends))
 		}
 		var target *ciRerunTarget
 		switch {
@@ -505,10 +505,39 @@ func (e *Engine) driveCIRerun(ctx context.Context, task *store.Task, repo config
 			return false, err
 		}
 		_ = claimed
-		// Pre-POST fence: local task admission is rechecked after the slow
-		// remote reads and immediately before the single POST. A stale
-		// execution generation, a moved row or cancellation blocks the send
-		// and releases the unsent claim (no remote effect happened).
+		// Pre-POST fresh remote recheck: one authenticated read of the
+		// audited target AFTER the claim and BEFORE the local fence and the
+		// single POST. A candidate move, an externally advanced attempt or
+		// unknown evidence settles here with zero POSTs (read-before-write,
+		// not provider atomicity: the window between this read and the POST
+		// remains undocumented upstream).
+		preObs, preErr := e.CIRerun.Observe(ctx, j.target())
+		_ = preErr // a read error is unproven evidence, never a retry trigger
+		switch classifyCIRerunPreSend(preObs, j.target()) {
+		case ciPreSendResolved:
+			e.clearCIRerunJournal(ctx, task, j)
+			return true, nil
+		case ciPreSendStop:
+			e.clearCIRerunJournal(ctx, task, j)
+			return true, nil
+		case ciPreSendRed:
+			e.clearCIRerunJournal(ctx, task, j)
+			return false, nil
+		case ciPreSendUnproven:
+			// Unknown, pending or foreign evidence before the send: the
+			// claimed slot stays (one bounded claim) and the ordinary
+			// read-back reconcile settles it — never a blind reissue.
+			due := time.Now().Add(e.cirerunPollInterval())
+			if !j.ObsDeadline.IsZero() && j.ObsDeadline.Before(due) {
+				due = j.ObsDeadline
+			}
+			if err := e.parkCIRerun(ctx, task, j, due); err != nil {
+				return true, nil
+			}
+			return true, errTaskParked
+		}
+		// Local admission fence: rechecked after the remote recheck and
+		// immediately before the single POST.
 		fenced, ferr := e.cirerunAdmissionFence(ctx, task, j)
 		if errors.Is(ferr, errCIRerunFenced) {
 			// Stale local admission blocked the POST and the unsent claim
@@ -590,6 +619,25 @@ const (
 	ciVerdictStopped
 )
 
+type ciPreSendVerdict int
+
+const (
+	ciPreSendUnproven ciPreSendVerdict = iota
+	ciPreSendProceed
+	ciPreSendResolved
+	ciPreSendRed
+	ciPreSendStop
+)
+
+// classifyCIRerunPreSend classifies the fresh authenticated remote recheck
+// performed after the send claim and before the local fence and the single
+// POST. It never re-discovers: only the audited target's run and attempt
+// evidence is read. The audited failure standing unchanged at the exact
+// audited attempt is the one proceed verdict; anything newer is settled
+// read-only (adopted, red or stopped) and anything unknown, foreign or
+// pending parks without sending — a transport or unknown outcome before the
+// send never produces a POST.
+
 // classifyCIRerun turns one observation into a verdict. Evidence without
 // the expected run ID or without a positive strictly newer attempt never
 // resolves or turns red: a lower attempt (including its cancellation) is
@@ -633,6 +681,43 @@ func classifyCIRerun(obs ciRerunObservation, target *ciRerunTarget) ciRerunVerdi
 		return ciVerdictRed
 	default: // pending, cancelled, indeterminate
 		return ciVerdictUnproven
+	}
+}
+
+func classifyCIRerunPreSend(obs ciRerunObservation, target *ciRerunTarget) ciPreSendVerdict {
+	if obs.Mismatch {
+		return ciPreSendStop
+	}
+	if obs.RunID == 0 || obs.RunID != target.RunID {
+		return ciPreSendUnproven
+	}
+	if obs.Attempt <= 0 {
+		return ciPreSendUnproven
+	}
+	if obs.Attempt < target.OriginalAttempt {
+		return ciPreSendUnproven
+	}
+	if obs.Attempt == target.OriginalAttempt {
+		switch obs.Status {
+		case "failure":
+			// The audited failure stands exactly as admitted: safe to send.
+			return ciPreSendProceed
+		case "cancelled":
+			return ciPreSendStop
+		default: // stale green, pending, indeterminate
+			return ciPreSendUnproven
+		}
+	}
+	// Strictly newer attempt is externally visible: settle read-only.
+	switch {
+	case obs.Status == "success" && obs.CandidateGreen:
+		return ciPreSendResolved
+	case obs.Status == "failure":
+		return ciPreSendRed
+	case obs.Status == "cancelled":
+		return ciPreSendStop
+	default:
+		return ciPreSendUnproven
 	}
 }
 

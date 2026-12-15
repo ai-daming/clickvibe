@@ -40,6 +40,13 @@ type fakeCIRerun struct {
 	holdObserve    chan struct{}
 	releaseObserve chan struct{}
 	holdOnce       sync.Once
+	// pre carries observations consumed only by pre-send rechecks (one per
+	// send, in order); obs carries post-send readback evidence.
+	pre      []ciRerunObservation
+	preTaken int
+	// events records the crossing order of observes, the local fence and
+	// the POST for ordering proofs.
+	events []string
 }
 
 func (f *fakeCIRerun) currentTarget() *ciRerunTarget {
@@ -90,6 +97,21 @@ func (f *fakeCIRerun) Observe(_ context.Context, target *ciRerunTarget) (ciRerun
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.events != nil {
+		if f.sends == f.preTaken {
+			f.events = append(f.events, "observe-presend")
+		} else {
+			f.events = append(f.events, "observe")
+		}
+	}
+	// An observe before the next POST (as many claims as completed posts)
+	// is a pre-send recheck and consumes the pre list in order; everything
+	// else is post-send readback evidence from the obs list.
+	if f.sends == f.preTaken && f.preTaken < len(f.pre) {
+		obs := f.pre[f.preTaken]
+		f.preTaken++
+		return obs, nil
+	}
 	if len(f.obs) > 0 {
 		// The fixture boundary passes evidence through unchanged: zero
 		// run/attempt fields reach the engine so the identity rules are
@@ -98,12 +120,17 @@ func (f *fakeCIRerun) Observe(_ context.Context, target *ciRerunTarget) (ciRerun
 		f.obs = f.obs[1:]
 		return obs, nil
 	}
-	return ciRerunObservation{RunID: target.RunID, Attempt: target.OriginalAttempt + 1, Status: "pending"}, nil
+	// Default: the audited failure stands unchanged at the audited attempt
+	// (pre-send: proceed; post-send: unproven, park).
+	return ciRerunObservation{RunID: target.RunID, Attempt: target.OriginalAttempt, Status: "failure"}, nil
 }
 
 func (f *fakeCIRerun) RequestRerun(_ context.Context, _ *ciRerunTarget) (ciRerunPostResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.events != nil {
+		f.events = append(f.events, "post")
+	}
 	f.sends++
 	outcome := "started"
 	if len(f.posts) > 0 {
@@ -304,6 +331,7 @@ func TestCIRerunResolvedKeepsApprovedReviewThroughFreshGates(t *testing.T) {
 	fake := &fakeCIRerun{targets: []*ciRerunTarget{{OriginalAttempt: 2, FailedJobID: 99,
 		WorkflowPath: ".github/workflows/ci.yml", Step: "run tests",
 		RunURL: "https://ci.example.test/runs/42", SkippedEvidence: true}},
+		pre: []ciRerunObservation{{RunID: 42, Attempt: 2, Status: "failure"}},
 		obs: []ciRerunObservation{
 			{Attempt: 3, Status: "pending", CandidateGreen: false},
 			{Attempt: 3, Status: "success", CandidateGreen: true},
@@ -373,6 +401,7 @@ func TestCIRerunResolvedKeepsApprovedReviewThroughFreshGates(t *testing.T) {
 // re-entry without a second Reviewer turn or a second approval.
 func TestCIRerunResolutionReentersNormalReviewGates(t *testing.T) {
 	fake := &fakeCIRerun{targets: []*ciRerunTarget{{OriginalAttempt: 2, FailedJobID: 99}},
+		pre: []ciRerunObservation{{RunID: 42, Attempt: 2, Status: "failure"}},
 		obs: []ciRerunObservation{
 			{RunID: 42, Attempt: 3, Status: "success", CandidateGreen: true},
 		}}
@@ -443,6 +472,7 @@ func TestCIRerunIneligiblePreservesOriginalFlow(t *testing.T) {
 // budget.
 func TestCIRerunGenuinelyRedFallsThroughToRepair(t *testing.T) {
 	fake := &fakeCIRerun{targets: []*ciRerunTarget{{OriginalAttempt: 2, FailedJobID: 99}},
+		pre: []ciRerunObservation{{RunID: 42, Attempt: 2, Status: "failure"}},
 		obs: []ciRerunObservation{
 			{RunID: 42, Attempt: 3, Status: "failure", CandidateGreen: false},
 		}}
@@ -477,8 +507,9 @@ func TestCIRerunTwoEligibleAttemptsUntilExhaustion(t *testing.T) {
 		{OriginalAttempt: 3, FailedJobID: 98, RunID: 42, JobKey: ".github/workflows/ci.yml:test",
 			WorkflowPath: ".github/workflows/ci.yml",
 			Step:         "run tests", RunURL: "https://ci.example.test/runs/42", SkippedEvidence: true},
-	}, obs: []ciRerunObservation{
+	}, pre: []ciRerunObservation{{RunID: 42, Attempt: 2, Status: "failure"}, {RunID: 42, Attempt: 3, Status: "failure"}}, obs: []ciRerunObservation{
 		{RunID: 42, Attempt: 3, Status: "failure", CandidateGreen: false},
+		{RunID: 42, Attempt: 4, Status: "pending", CandidateGreen: false},
 	}}
 	f, _, _, _, _ := startFailedCIReview(t, nil, fake)
 	id := f.taskID
@@ -1106,7 +1137,8 @@ func TestCIRerunSecondClaimJobKeyCorrelation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := &fakeCIRerun{targets: []*ciRerunTarget{{
 				OriginalAttempt: 2, FailedJobID: 99, RunID: 42, JobKey: ".github/workflows/ci.yml:test"},
-				tc.next}, obs: []ciRerunObservation{tc.obs}}
+				tc.next}, pre: []ciRerunObservation{{RunID: 42, Attempt: 2, Status: "failure"}},
+				obs: []ciRerunObservation{tc.obs}}
 			f, _, _, _, _ := startFailedCIReview(t, nil, fake)
 			f.repo.MaxCIRepairRounds = 2
 			id := f.taskID
@@ -1147,5 +1179,66 @@ func (a *reviewerGateAgent) startedStarted() bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// TestCIRerunSendOrderIsRemoteRecheckThenFenceThenPost proves the send
+// ordering: the fresh authenticated remote recheck runs after the claim and
+// before the local admission fence, and the single POST is last. The local
+// fence alone is not the freshness check — it never sees GitHub.
+func TestCIRerunSendOrderIsRemoteRecheckThenFenceThenPost(t *testing.T) {
+	fake := &fakeCIRerun{targets: []*ciRerunTarget{{OriginalAttempt: 2, FailedJobID: 99}},
+		pre: []ciRerunObservation{{RunID: 42, Attempt: 2, Status: "failure"}}, events: []string{}}
+	f, _, _, head, _ := startFailedCIReview(t, nil, fake)
+	id := f.taskID
+	f.engine.cirerunPrePostHook = func() {
+		f.engine.cirerunPrePostHook = nil
+		fake.mu.Lock()
+		fake.events = append(fake.events, "fence")
+		fake.mu.Unlock()
+	}
+	row := taskOf(t, f, id)
+	handled, err := f.engine.rerunReviewCIHandled(f.ctx, &row, f.repo,
+		&ciFailure{prNumber: 17, head: head, summary: "aggregate red"})
+	if err != nil || !handled {
+		t.Fatalf("send entry = (%v, %v), want handled (park included)", handled, err)
+	}
+	fake.mu.Lock()
+	events := append([]string(nil), fake.events...)
+	fake.mu.Unlock()
+	if len(events) < 3 || events[0] != "observe-presend" || events[1] != "fence" || events[2] != "post" {
+		t.Fatalf("send order = %v, want [observe-presend fence post ...]", events)
+	}
+	if got := fake.sendCount(); got != 1 {
+		t.Fatalf("POSTs = %d, want exactly 1", got)
+	}
+}
+
+// TestCIRerunPreSendExternalAdvanceSettlesWithoutPost proves the pre-send
+// recheck semantics at the engine boundary: a strictly newer attempt that
+// already resolved green is adopted read-only with exactly zero POSTs, the
+// journal clears and the reviewing row stays untouched.
+func TestCIRerunPreSendExternalAdvanceSettlesWithoutPost(t *testing.T) {
+	fake := &fakeCIRerun{targets: []*ciRerunTarget{{OriginalAttempt: 2, FailedJobID: 99}},
+		pre: []ciRerunObservation{{RunID: 42, Attempt: 3, Status: "success", CandidateGreen: true}}}
+	f, _, _, head, _ := startFailedCIReview(t, func(task *store.Task, h string) {
+		task.ReviewedSHA, task.ReviewReport, task.ApprovedSHA = h, "approved: ok", h
+	}, fake)
+	id := f.taskID
+	row := taskOf(t, f, id)
+	handled, err := f.engine.rerunReviewCI(f.ctx, &row, f.repo,
+		&ciFailure{prNumber: 17, head: head, summary: "aggregate red"})
+	if err != nil || !handled {
+		t.Fatalf("advanced entry = (%v, %v), want handled adoption", handled, err)
+	}
+	if got := fake.sendCount(); got != 0 {
+		t.Fatalf("externally advanced attempt produced %d POSTs, want 0", got)
+	}
+	row = taskOf(t, f, id)
+	if row.CIRerunJSON != "" {
+		t.Fatalf("adopted advance must clear the journal, got %q", row.CIRerunJSON)
+	}
+	if row.State != store.Reviewing || row.ApprovedSHA != row.ReviewedSHA {
+		t.Fatalf("resolved row disturbed: %+v", row)
 	}
 }

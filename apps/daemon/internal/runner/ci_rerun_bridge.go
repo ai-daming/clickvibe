@@ -67,6 +67,11 @@ func (g *githubCIRerun) repoFor(ctx context.Context, repoName string) (config.Re
 	if repo.Repo == "" {
 		return config.Repo{}, errors.New("ci rerun: resolved repo identity is empty")
 	}
+	if repo.Repo != repoName {
+		// A resolver returning a different identity would bind reads and
+		// writes to mismatched credentials: fail closed before any request.
+		return config.Repo{}, fmt.Errorf("ci rerun: resolver returned %q for repo %q: identity mismatch", repo.Repo, repoName)
+	}
 	return repo, nil
 }
 
