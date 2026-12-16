@@ -558,3 +558,27 @@ func TestSelectMaterialsRejectsNilOriginAndSizeDrift(t *testing.T) {
 	assertNoTempLeftovers(t, opts.AttachmentDir)
 	cleanup()
 }
+
+func TestConversationEvidenceUsesTurnNumbers(t *testing.T) {
+	s, db := materialService(t)
+	session := seedFeishu(t, s, "acme/app", "chat/root", []Attachment{{Name: "note.txt", ContentType: "text/plain", DataBase64: base64.StdEncoding.EncodeToString([]byte("业务说明"))}})
+	row, rec := loadIntakeRecord(t, db, session.ID)
+	rec.Messages = append(rec.Messages, Message{Role: intakeagent.RoleAssistant, ID: "offer-id", Text: "可以按此方案建单"}, Message{Role: intakeagent.RoleUser, Actor: "requester", ID: "new-id", Text: "好", ParentMessageID: "platform-id", ReplacesMessageID: "original"})
+	rec.Decisions = []DecisionRecord{{Actor: "requester", Kind: decisionReceipt, DeliveryID: "offer-id", DeliveredMessageID: "platform-id", Basis: "receipt-id"}}
+	req, cleanup, err := s.prepareModelRequest(t.Context(), WorkerOptions{AttachmentDir: t.TempDir()}, row, rec, config.Repo{Repo: "acme/app", BaseBranch: "dev"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	evidence := strings.Join(req.RecordEvidence, "\n")
+	directory := strings.Join(req.MaterialDirectory, "\n")
+	for _, id := range []string{"original", "offer-id", "new-id", "platform-id", "requester", "receipt-id"} {
+		if strings.Contains(evidence+directory, id) {
+			t.Fatal("raw evidence id", id)
+		}
+	}
+	offer := fmt.Sprintf("消息%d", len(req.Turns)-1)
+	if !strings.Contains(evidence, `"parent_message_id":"`+offer+`"`) || !strings.Contains(evidence, `"replaces_message_id":"消息1"`) || !strings.Contains(directory, `"message_id":"消息1"`) || req.Turns[0].MessageID != "original" {
+		t.Fatal(evidence, directory)
+	}
+}

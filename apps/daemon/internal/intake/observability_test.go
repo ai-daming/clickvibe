@@ -87,10 +87,9 @@ func approveSummary(t *testing.T, s *Service, session Session) store.IntakeRow {
 	if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "delivery", Kind: "delivered", Actor: "requester", DeliveryID: "confirm-offer", SentAt: shown}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "approval", Kind: "message", Text: "确认建单", Actor: "requester", SentAt: shown + 1}); err != nil {
+	if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "approval", Kind: "confirm", Actor: "requester", Revision: r.Revision, SentAt: shown + 1}); err != nil {
 		t.Fatal(err)
 	}
-	_ = r
 	row, _ = loadIntakeRecord(t, s.DB, session.ID)
 	if row.NextAt <= 0 {
 		t.Fatal("approved summary not due for the worker")

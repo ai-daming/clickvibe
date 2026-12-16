@@ -4,12 +4,33 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/intakeagent"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
+
+// Deciding what a message means is the agent's job. Verify both the
+// absence of eager authorization and the subsequent worker transition.
+func confirmRecordedReply(t *testing.T, s *Service, id string) {
+	t.Helper()
+	row, r := loadIntakeRecord(t, s.DB, id)
+	if r.Pending != pendingDiscussion || r.ApprovedID != "" {
+		t.Fatal("text bypassed the agent")
+	}
+	m := r.Messages[len(r.Messages)-1]
+	allowed, _ := discussionActions(r, row.Owner == "")
+	if !slices.Contains(allowed, "confirm") {
+		t.Fatalf("no confirm action: %v", allowed)
+	}
+	a := &recoveryAgent{results: []intakeagent.Result{{Action: "confirm", DecisionMessageID: m.ID, DecisionSenderOpenID: m.Actor}}}
+	if err := s.executeIntake(t.Context(), WorkerOptions{Agent: a, GitHub: &recoveryGitHub{}}, row, r); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // offerConfirmation moves a freshly started Feishu session into
 // awaiting_confirmation with a displayed scope offer, mirroring the persisted
@@ -18,6 +39,7 @@ func offerConfirmation(t *testing.T, s *Service, session Session, offerAt int64)
 	t.Helper()
 	row, _ := loadIntakeRecord(t, s.DB, session.ID)
 	if _, err := s.mutate(t.Context(), row, func(row *store.IntakeRow, r *record) error {
+		r.UnanalyzedInputs = 0
 		r.Status, r.DeliveryID, r.OfferAt = statusAwaitingConfirmation, "offer-1", offerAt
 		r.Pending, r.Error, r.Attempts = "", "", 0
 		r.Revision++
@@ -102,6 +124,8 @@ func TestIntakeLegacyDeliveryReceiptUpgradeReplay(t *testing.T) {
 	if _, err := s.Add(t.Context(), "", session.ID, confirm); err != nil {
 		t.Fatalf("confirmation quoting the delivered prompt: %v", err)
 	}
+	confirmRecordedReply(t, s, session.ID)
+	revision++
 	_, after := loadIntakeRecord(t, db, session.ID)
 	if after.Pending != pendingSummary || after.ApprovedID != confirm.ID ||
 		after.ApprovedRevision != revision || after.Status != statusProcessing {
@@ -147,7 +171,7 @@ func TestIntakeLegacyDeliveryUpgradeFixedQuoteAndIdempotentRepeats(t *testing.T)
 			r.DeliveredMessageID, len(r.Messages), r.ApprovedID, r.Revision)
 	}
 	// The fixed confirmation phrase quoting the delivered prompt authorizes.
-	fixed := Input{ID: "fixed-quote", Kind: "message", Actor: session.Origin.Requester,
+	fixed := Input{ID: "fixed-quote", Kind: "confirm", Revision: revision, Actor: session.Origin.Requester,
 		Text: "确认建单", ParentMessageID: "om_current", SentAt: deliveredAt + 100}
 	if _, err := s.Add(t.Context(), "", session.ID, fixed); err != nil {
 		t.Fatalf("fixed confirmation quoting the delivered prompt: %v", err)
@@ -260,6 +284,7 @@ func TestIntakeLegacyDeliveryUpgradeConflictMatrix(t *testing.T) {
 		secondRevision := firstRevision + 1
 		row, _ := loadIntakeRecord(t, db, session.ID)
 		if _, err := s.mutate(t.Context(), row, func(row *store.IntakeRow, r *record) error {
+			r.UnanalyzedInputs = 0
 			r.Status, r.DeliveryID, r.OfferAt = statusAwaitingConfirmation, "offer-2", offerAt+300
 			r.Pending, r.Error, r.Attempts = "", "", 0
 			r.Revision++
@@ -289,7 +314,7 @@ func TestIntakeLegacyDeliveryUpgradeConflictMatrix(t *testing.T) {
 				r.DeliveredMessageID, r.DeliveryID, r.ApprovedID, r.Revision, len(r.Messages))
 		}
 		// The stale anchor cannot authorize the current offer either.
-		if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "stale-quote", Kind: "message",
+		if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "stale-quote", Kind: "confirm", Revision: secondRevision,
 			Actor: session.Origin.Requester, Text: "确认建单", ParentMessageID: "om_current",
 			SentAt: offerAt + 400}); !errors.Is(err, store.ErrConflict) {
 			t.Fatalf("stale quote authorized the newer offer = %v", err)
@@ -317,7 +342,7 @@ func TestIntakeLegacyDeliveryUpgradeConflictMatrix(t *testing.T) {
 		if _, err := s.Add(t.Context(), "", session.ID, upgrade); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "user-cancel", Kind: "message",
+		if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "user-cancel", Kind: "cancel", Revision: revision,
 			Actor: session.Origin.Requester, Text: "取消", SentAt: offerAt + 200}); err != nil {
 			t.Fatal(err)
 		}
@@ -357,6 +382,8 @@ func TestIntakeNaturalLanguageConfirmsDeliveredScope(t *testing.T) {
 			if _, err := s.Add(t.Context(), "", session.ID, confirm); err != nil {
 				t.Fatalf("natural-language confirmation %q: %v", text, err)
 			}
+			confirmRecordedReply(t, s, session.ID)
+			revision++
 			_, r := loadIntakeRecord(t, db, session.ID)
 			if r.ApprovedID != confirm.ID || r.ApprovedRevision != revision || r.Pending != pendingSummary ||
 				r.Status != statusProcessing {
@@ -435,7 +462,7 @@ func TestIntakeConfirmationGatesRejectWithoutAuthorization(t *testing.T) {
 				deliverConfirmation(t, s, session, deliveredAt, "om_current")
 				anchor = "om_current"
 			}
-			in := Input{ID: tc.id, Kind: "message", Actor: tc.actor,
+			in := Input{ID: tc.id, Kind: "confirm", Revision: revision, Actor: tc.actor,
 				Text: tc.text, SentAt: tc.stamp(offerAt)}
 			if _, err := s.Add(t.Context(), "", session.ID, in); !errors.Is(err, store.ErrConflict) {
 				t.Fatalf("rejected confirmation gate %q = %v", tc.name, err)
@@ -464,7 +491,7 @@ func TestIntakeQuoteOfNoncurrentPromptCannotAuthorize(t *testing.T) {
 			// the current prompt has no recorded platform ID) cannot
 			// authorize the displayed scope.
 			for _, parent := range []string{"om_superseded", "om_unrelated"} {
-				in := Input{ID: "quote-" + parent, Kind: "message", Actor: session.Origin.Requester,
+				in := Input{ID: "quote-" + parent, Kind: "confirm", Revision: revision, Actor: session.Origin.Requester,
 					Text: text, ParentMessageID: parent, SentAt: deliveredAt + 10}
 				if _, err := s.Add(t.Context(), "", session.ID, in); !errors.Is(err, store.ErrConflict) {
 					t.Fatalf("quote of noncurrent prompt %q authorized: %v", parent, err)
@@ -486,6 +513,8 @@ func TestIntakeQuoteOfNoncurrentPromptCannotAuthorize(t *testing.T) {
 		Actor: session.Origin.Requester, Text: "确认建单", SentAt: offerAt + 60}); err != nil {
 		t.Fatalf("legacy fixed confirmation without parent: %v", err)
 	}
+	confirmRecordedReply(t, s, session.ID)
+
 	_, r := loadIntakeRecord(t, db, session.ID)
 	if r.ApprovedID != "legacy-fixed" || r.Pending != pendingSummary {
 		t.Fatalf("legacy fixed confirmation broke: %+v", r)
@@ -513,6 +542,8 @@ func TestIntakeQuoteOfCurrentPromptAuthorizes(t *testing.T) {
 			if _, err := s.Add(t.Context(), "", session.ID, in); err != nil {
 				t.Fatalf("explicit reply to the current prompt: %v", err)
 			}
+			confirmRecordedReply(t, s, session.ID)
+			revision++
 			_, r := loadIntakeRecord(t, db, session.ID)
 			if r.ApprovedID != in.ID || r.ApprovedRevision != revision || r.Pending != pendingSummary {
 				t.Fatalf("current-prompt quote not authorized: %+v", r)
@@ -534,6 +565,7 @@ func TestIntakeConfirmationIdempotencyAndRepeats(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	confirmRecordedReply(t, s, session.ID)
 	// Exact replay returns the recorded state without applying again.
 	replay, err := s.Add(t.Context(), "", session.ID, confirm)
 	if err != nil || replay.Revision != first.Revision || replay.IssueKey != first.IssueKey {
@@ -545,7 +577,7 @@ func TestIntakeConfirmationIdempotencyAndRepeats(t *testing.T) {
 	}
 	// A second, distinct confirmation attempt while the decision is no longer
 	// waiting cannot re-authorize.
-	if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "fixed-again", Kind: "message",
+	if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "fixed-again", Kind: "confirm", Revision: r.Revision,
 		Actor: session.Origin.Requester, Text: "确认建单", ParentMessageID: "om_current",
 		SentAt: offerAt + 70}); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("repeat confirmation while processing = %v", err)
@@ -567,6 +599,7 @@ func TestIntakeWebConfirmationKeepsStructuredAction(t *testing.T) {
 	}
 	row, _ := loadIntakeRecord(t, db, started.ID)
 	if _, err := s.mutate(t.Context(), row, func(row *store.IntakeRow, r *record) error {
+		r.UnanalyzedInputs = 0
 		r.Status, r.DeliveryID, r.OfferAt = statusAwaitingConfirmation, "assistant:2", nowMilli()-100
 		r.Revision++
 		r.Messages = append(r.Messages, Message{ID: "assistant:2", Role: "assistant",
@@ -586,8 +619,7 @@ func TestIntakeWebConfirmationKeepsStructuredAction(t *testing.T) {
 	if r.ApprovedID != "web-confirm" || r.Pending != pendingSummary || r.validApproval() != true {
 		t.Fatalf("structured web confirmation broken: %+v valid=%t", r, r.validApproval())
 	}
-	// A typed natural-language approval from a web session stays ordinary
-	// discussion: recognition is bound to the authenticated Feishu channel.
+	// Web text must wait for the model, just like channel messages.
 	db2, _ := openIntakeStore(t)
 	s2 := New(db2, testResolve)
 	started2, err := s2.Start(t.Context(), "web:2", "web-typed", Create{Repo: "acme/app",
@@ -597,6 +629,7 @@ func TestIntakeWebConfirmationKeepsStructuredAction(t *testing.T) {
 	}
 	row, _ = loadIntakeRecord(t, db2, started2.ID)
 	if _, err := s2.mutate(t.Context(), row, func(row *store.IntakeRow, r *record) error {
+		r.UnanalyzedInputs = 0
 		r.Status, r.DeliveryID, r.OfferAt = statusAwaitingConfirmation, "assistant:2", nowMilli()-100
 		r.Revision++
 		r.Messages = append(r.Messages, Message{ID: "assistant:2", Role: "assistant",
@@ -614,12 +647,15 @@ func TestIntakeWebConfirmationKeepsStructuredAction(t *testing.T) {
 	if r.ApprovedID != "" || r.Pending != pendingDiscussion {
 		t.Fatalf("typed web text authorized creation: approved=%q pending=%s", r.ApprovedID, r.Pending)
 	}
+	confirmRecordedReply(t, s2, started2.ID)
+	_, r = loadIntakeRecord(t, db2, started2.ID)
+	if r.ApprovedID != "web-typed-confirm" || !r.validApproval() {
+		t.Fatal("web chat confirmation was not applied")
+	}
 }
 
-// TestApprovesDisplayedScopeGrammar pins the conservative whole-reply grammar
-// for natural-language confirmations. Only whole-reply approvals select the
-// confirm action; everything else stays ordinary discussion.
-func TestApprovesDisplayedScopeGrammar(t *testing.T) {
+// Neither legacy examples nor follow-ups can select a command by spelling.
+func TestAllConfirmationPhrasingsReachAgentIntact(t *testing.T) {
 	accept := []string{
 		// Required acceptance phrasing and its immediate family.
 		"可以，就这么建",
@@ -689,14 +725,14 @@ func TestApprovesDisplayedScopeGrammar(t *testing.T) {
 		"可以，就这么建666",
 		strings.Repeat("可以，", 30) + "就这么建",
 	}
-	for _, text := range accept {
-		if !approvesDisplayedScope(text) {
-			t.Errorf("approvesDisplayedScope(%q) = false, want true", text)
+	for _, text := range append(accept, reject...) {
+		r := record{Session: Session{Origin: &Origin{Connector: "feishu:bot", Requester: "owner"}, Status: statusAwaitingConfirmation, DeliveryID: "proposal", Revision: 2}, OfferAt: 1, DeliveredAt: 2}
+		row := store.IntakeRow{}
+		if err := applyInput(&r, &row, Input{ID: "msg", Actor: "owner", Text: text, Kind: "message", SentAt: 3}, true); err != nil {
+			t.Fatal(text, err)
 		}
-	}
-	for _, text := range reject {
-		if approvesDisplayedScope(text) {
-			t.Errorf("approvesDisplayedScope(%q) = true, want false", text)
+		if r.Pending != pendingDiscussion || r.ApprovedID != "" || len(r.Messages) != 1 || r.Messages[0].Text != text || r.Proposal.DeliveryID != "proposal" {
+			t.Fatalf("message routed or lost before agent: %q", text)
 		}
 	}
 }
@@ -735,11 +771,7 @@ func TestIntakeConfirmationWireFieldsDecodeAndDigestStable(t *testing.T) {
 	}
 }
 
-// TestIntakeNaturalLanguageConfirmationBoundToFeishuOrigins keeps the new
-// recognizer on Feishu origins, whose events the bridge verifies: on any
-// other trusted connector the same reply stays ordinary discussion while the
-// historical fixed confirmation map keeps working.
-func TestIntakeNaturalLanguageConfirmationBoundToFeishuOrigins(t *testing.T) {
+func TestOtherConnectorsDoNotBypassAgent(t *testing.T) {
 	start := func(t *testing.T, s *Service, connector string) Session {
 		t.Helper()
 		session, err := s.Start(t.Context(), "", "", Create{Repo: "acme/app", Origin: &Origin{
@@ -765,7 +797,7 @@ func TestIntakeNaturalLanguageConfirmationBoundToFeishuOrigins(t *testing.T) {
 		t.Fatalf("non-Feishu natural-language reply authorized creation: approved=%q pending=%s status=%s",
 			r.ApprovedID, r.Pending, r.Status)
 	}
-	// The historical fixed confirmation map is preserved for that connector.
+	// A former fixed phrase takes the same route.
 	db2, _ := openIntakeStore(t)
 	s2 := New(db2, testResolve)
 	session2 := start(t, s2, "other:bot")
@@ -777,7 +809,7 @@ func TestIntakeNaturalLanguageConfirmationBoundToFeishuOrigins(t *testing.T) {
 		t.Fatalf("fixed confirmation on another connector: %v", err)
 	}
 	_, r = loadIntakeRecord(t, db2, session2.ID)
-	if r.ApprovedID != "fixed-other" || r.Pending != pendingSummary || r.Status != statusProcessing {
-		t.Fatalf("fixed confirmation map broken on another connector: %+v", r)
+	if r.ApprovedID != "" || r.Pending != pendingDiscussion || r.Status != statusProcessing {
+		t.Fatalf("fixed phrase bypassed the agent on another connector: %+v", r)
 	}
 }

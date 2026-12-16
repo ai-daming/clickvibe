@@ -2,6 +2,8 @@ package intakeagent
 
 import (
 	"context"
+	"fmt"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,7 +43,7 @@ func TestClaudeAgentIntakeEmptyScope(t *testing.T) {
 	bin := writeClaudeFake(t,
 		`{"type":"system","subtype":"init","tools":[],"model":"claude-fake"}`,
 		`{"type":"assistant","message":{"model":"claude-fake","content":[{"type":"text","text":"working"}]}}`,
-		`{"type":"result","subtype":"success","is_error":false,"result":"{\"intent\":\"unclear\",\"reply\":\"请补充目标\"}","usage":{"input_tokens":42,"output_tokens":7}}`,
+		`{"type":"result","subtype":"success","is_error":false,"result":"请补充目标","usage":{"input_tokens":42,"output_tokens":7}}`,
 	)
 	var observations []Observation
 	a := newTestClaudeAgent(t, bin)
@@ -54,7 +56,7 @@ func TestClaudeAgentIntakeEmptyScope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Intake: %v", err)
 	}
-	if res.Intent != IntentUnclear || res.Reply != "请补充目标" {
+	if res.Intent != "" || res.Reply != "请补充目标" {
 		t.Fatalf("unexpected result: %+v", res)
 	}
 	if len(observations) != 2 {
@@ -111,11 +113,73 @@ func TestClaudeAgentRejectsFailedResult(t *testing.T) {
 	}
 }
 
+func writeClaudeMCPFake(t *testing.T, number int) string {
+	t.Helper()
+	dir := t.TempDir()
+	script := fmt.Sprintf(`#!/bin/sh
+cat > /dev/null
+python3 - "$@" <<'PY'
+import json, pathlib, sys, urllib.request
+number = %d
+args = sys.argv[1:]
+def value(flag):
+    for i, a in enumerate(args):
+        if a == flag and i + 1 < len(args):
+            return args[i + 1]
+    raise SystemExit("missing " + flag)
+if "--bare" not in args or "--safe-mode" in args:
+    raise SystemExit("expected --bare without --safe-mode")
+if "--strict-mcp-config" not in args or "--restricted" not in args:
+    raise SystemExit("missing restricted/strict mcp flags")
+if value("--tools") != "":
+    raise SystemExit("unexpected --tools value")
+if value("--allowed-tools") != "mcp__intake__report_duplicate":
+    raise SystemExit("unexpected --allowed-tools value")
+config = json.loads(pathlib.Path(value("--mcp-config")).read_text())
+server = config["mcpServers"]["intake"]
+url = server["url"]
+if server.get("type") != "http" or not url.startswith("http://127.0.0.1:"):
+    raise SystemExit("unexpected MCP server configuration")
+tail = url.split("127.0.0.1:", 1)[1]
+if "/" not in tail or len(tail.split("/", 1)[1]) < 16:
+    raise SystemExit("MCP path is not randomized")
+def post(payload):
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        body = response.read()
+        if response.status == 202 or not body:
+            return response.status, None
+        return response.status, json.loads(body)
+status, init = post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fake", "version": "1"}}})
+if status != 200 or not init or "result" not in init:
+    raise SystemExit("initialize failed")
+status, _ = post({"jsonrpc": "2.0", "method": "notifications/initialized"})
+if status != 202:
+    raise SystemExit("notifications/initialized failed")
+status, listed = post({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+names = [tool["name"] for tool in listed["result"]["tools"]]
+if status != 200 or "report_duplicate" not in names:
+    raise SystemExit("tools/list failed")
+status, called = post({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "report_duplicate", "arguments": {"number": number}}})
+if status != 200 or not called or called.get("result", {}).get("isError"):
+    raise SystemExit("tools/call failed")
+print(json.dumps({"type": "system", "subtype": "init", "tools": ["mcp__intake__report_duplicate"], "model": "claude-fake"}))
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "已提交查重结果", "usage": {"input_tokens": 1, "output_tokens": 1}}))
+PY
+`, number)
+	path := filepath.Join(dir, "claude")
+	if err := os.WriteFile(path, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func TestClaudeAgentDedupe(t *testing.T) {
-	bin := writeClaudeFake(t,
-		`{"type":"system","subtype":"init","tools":[],"model":"m"}`,
-		`{"type":"result","subtype":"success","result":"{\"duplicate_issue\": 3}","usage":{"input_tokens":1,"output_tokens":1}}`,
-	)
+	bin := writeClaudeMCPFake(t, 3)
 	a := newTestClaudeAgent(t, bin)
 	res, err := a.Dedupe(context.Background(), DedupeRequest{
 		Draft:      Draft{Title: "t", Goal: "g"},
@@ -128,17 +192,55 @@ func TestClaudeAgentDedupe(t *testing.T) {
 		t.Fatalf("unexpected result: %+v", res)
 	}
 
-	bin = writeClaudeFake(t,
-		`{"type":"system","subtype":"init","tools":[],"model":"m"}`,
-		`{"type":"result","subtype":"success","result":"{\"duplicate_issue\": 99}"}`,
-	)
+	bin = writeClaudeMCPFake(t, 99)
 	a = newTestClaudeAgent(t, bin)
 	_, err = a.Dedupe(context.Background(), DedupeRequest{
 		Draft:      Draft{Title: "t", Goal: "g"},
 		Candidates: []IssueRef{{Number: 3}},
 	})
-	if err == nil || !strings.Contains(err.Error(), "outside the candidate list") {
+	if err == nil || !strings.Contains(err.Error(), "duplicate check requires one valid candidate decision") {
 		t.Fatalf("expected candidate-bound failure, got %v", err)
+	}
+}
+
+func TestClaudeAgentArgsRetainReadToolsWithMCP(t *testing.T) {
+	args := claudeArgs(true, "m", "/tmp/mcp.json", []toolDefinition{{Name: "report_duplicate"}})
+	value := func(flag string) string {
+		for i, a := range args {
+			if a == flag && i+1 < len(args) {
+				return args[i+1]
+			}
+		}
+		return ""
+	}
+	has := func(flag string) bool {
+		for _, a := range args {
+			if a == flag {
+				return true
+			}
+		}
+		return false
+	}
+	if !has("--restricted") || !has("--strict-mcp-config") || !has("--bare") || has("--safe-mode") {
+		t.Fatalf("unexpected flags: %v", args)
+	}
+	if value("--tools") != "Read,Grep,Glob" ||
+		value("--allowed-tools") != "Read,Grep,Glob,mcp__intake__report_duplicate" ||
+		value("--mcp-config") != "/tmp/mcp.json" {
+		t.Fatalf("unexpected tool restrictions: %v", args)
+	}
+}
+
+func TestClaudeAgentRejectsToolUseOutsideTurnWhitelist(t *testing.T) {
+	bin := writeClaudeFake(t,
+		`{"type":"system","subtype":"init","tools":[],"model":"m"}`,
+		`{"type":"assistant","message":{"model":"m","content":[{"type":"tool_use","name":"mcp__intake__report_duplicate","id":"t1"}]}}`,
+		`{"type":"result","subtype":"success","result":"x"}`,
+	)
+	a := newTestClaudeAgent(t, bin)
+	_, err := a.Intake(context.Background(), Request{Turns: []Turn{{Text: "x"}}, phase: phaseDiscussion})
+	if err == nil || !strings.Contains(err.Error(), "outside the permitted set") {
+		t.Fatalf("expected whitelist failure, got %v", err)
 	}
 }
 
@@ -207,5 +309,16 @@ func TestClaudeAgentNativeKeyVariableSelection(t *testing.T) {
 	_, keyVar, key, ok = a.resolveCredentials()
 	if !ok || key != "k2" || keyVar != "ANTHROPIC_AUTH_TOKEN" {
 		t.Fatalf("auth token selection failed: %q %q %v", keyVar, key, ok)
+	}
+}
+
+func TestClaudeMCPNull(t *testing.T) {
+	ctx, turn := withTools(context.Background(), []toolDefinition{{Name: "cancel"}})
+	m := &claudeMCPServer{ctx: ctx, path: "/turn"}
+	r := httptest.NewRequest("POST", "/turn", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cancel","arguments":null}}`))
+	w := httptest.NewRecorder()
+	m.handle(w, r)
+	if calls, err := turn.result(); len(calls) != 0 || err == nil || !strings.Contains(w.Body.String(), `"error"`) {
+		t.Fatalf("invalid args accepted: %+v %v %s", calls, err, w.Body.String())
 	}
 }

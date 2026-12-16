@@ -2,6 +2,8 @@ package intakeagent
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"strings"
@@ -111,5 +113,91 @@ func TestCodexWireUpdatedTelemetryMissing(t *testing.T) {
 	o := obs[0]
 	if o.Model != "start-model" || o.TokensIn != nil || o.TokensOut != nil {
 		t.Fatalf("absent usage must stay nil: %+v", o)
+	}
+}
+
+func TestCodexNativeTool(t *testing.T) {
+	defs := []toolDefinition{{
+		Name:        "report_duplicate",
+		Description: "report the duplicate candidate number",
+		InputSchema: objectSchema(map[string]any{"number": map[string]any{"type": "integer"}}, "number"),
+	}}
+	toolFrames := func(turnID, tool string, args map[string]any) []string {
+		call, err := json.Marshal(map[string]any{
+			"id":     4,
+			"method": "item/tool/call",
+			"params": map[string]any{
+				"threadId": "th-1", "turnId": turnID,
+				"tool": tool, "arguments": args,
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal tool call: %v", err)
+		}
+		return []string{
+			string(call),
+			codexUpdatedFrame("item/completed", map[string]any{
+				"threadId": "th-1", "turnId": "turn-1",
+				"item": map[string]any{"type": "agentMessage", "phase": "final_answer", "text": "已记录重复候选 3，等待处理。"},
+			}),
+			codexUpdatedFrame("turn/completed", map[string]any{
+				"threadId": "th-1", "turnId": "turn-1",
+				"turn": map[string]any{"id": "turn-1", "status": "completed"},
+			}),
+		}
+	}
+	run := func(ctx context.Context, frames []string, tools bool) ([]byte, *toolTurn, string, error) {
+		t.Helper()
+		var in bytes.Buffer
+		w := &codexWire{
+			in:  json.NewEncoder(&in),
+			out: bufio.NewScanner(strings.NewReader(strings.Join(frames, "\n") + "\n")),
+		}
+		turnCtx, turn := withTools(ctx, defs)
+		scope := &codexScope{ctx: turnCtx}
+		out, err := w.finish(scope, "th-1", "turn-1", tools, nil, nil, "start-model")
+		return out, turn, in.String(), err
+	}
+
+	ctx := context.Background()
+	out, turn, responses, err := run(ctx, toolFrames("turn-1", "report_duplicate", map[string]any{"number": 3}), false)
+	if err != nil {
+		t.Fatalf("finish with injected native tool and tools=false: %v", err)
+	}
+	if string(out) != "已记录重复候选 3，等待处理。" {
+		t.Fatalf("final natural language response changed: %q", out)
+	}
+	calls, err := turn.result()
+	if err != nil {
+		t.Fatalf("tool result: %v", err)
+	}
+	if len(calls) != 1 || calls[0].name != "report_duplicate" {
+		t.Fatalf("expected one recorded report_duplicate call, got %+v", calls)
+	}
+	var args struct {
+		Number int `json:"number"`
+	}
+	if parseBoundedJSON(calls[0].args, &args) != nil || args.Number != 3 {
+		t.Fatalf("unexpected recorded arguments: %s", calls[0].args)
+	}
+	if !strings.Contains(responses, `"success":true`) {
+		t.Fatalf("expected successful tool response, got %q", responses)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		turnID string
+		tool   string
+	}{
+		{name: "unauthorized tool", turnID: "turn-1", tool: "delete_issue"},
+		{name: "wrong turn", turnID: "turn-2", tool: "report_duplicate"},
+		{name: "repository tool while disabled", turnID: "turn-1", tool: "read"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, err := run(ctx, toolFrames(tc.turnID, tc.tool, map[string]any{"number": 3}), false)
+			if err == nil {
+				t.Fatalf("expected finish to reject %s", tc.name)
+			}
+		})
 	}
 }

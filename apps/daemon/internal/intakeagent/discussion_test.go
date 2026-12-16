@@ -168,34 +168,16 @@ func TestDiscussEmptySecondRoundDegradesToFirstAnswer(t *testing.T) {
 	}
 }
 
-func TestRunIntakeResultNormalizesUnknownIntentToPlainAnswer(t *testing.T) {
-	request := Request{phase: phaseDiscussion, RequesterOpenID: "ou requester"}
-	run := func(context.Context, string) ([]byte, error) {
-		return []byte(`{"intent":"answer","reply":"项目目前还没有标签，可用解释。","investigate":true}`), nil
-	}
-	res, err := runIntakeResult(context.Background(), run, request)
-	if err != nil {
-		t.Fatalf("plain answer with unknown intent must pass: %v", err)
-	}
-	if res.Intent != "" || !res.Investigate || strings.TrimSpace(res.Reply) == "" ||
-		res.ScopeRestatement != "" || res.ScopeUnchanged {
-		t.Fatalf("res = %+v, want a plain normalized answer keeping investigate", res)
-	}
-	run = func(context.Context, string) ([]byte, error) {
-		return []byte(`{"intent":"propose","reply":"可用解释","scope_restatement":"新增标签功能。","scope_unchanged":true}`), nil
-	}
-	res, err = runIntakeResult(context.Background(), run, request)
-	if err != nil {
-		t.Fatalf("unknown intent must not lose the usable reply: %v", err)
-	}
-	if res.Intent != "" || res.ScopeRestatement != "" || res.ScopeUnchanged || strings.TrimSpace(res.Reply) != "可用解释" {
-		t.Fatalf("res = %+v, want scope and scope_unchanged cleared", res)
-	}
-	run = func(context.Context, string) ([]byte, error) {
-		return []byte(`{"intent":"complete","reply":"建吧","issue_draft":{"title":"t","goal":"g","acceptance_criteria":"a"}}`), nil
-	}
-	if _, err := runIntakeResult(context.Background(), run, request); err == nil {
-		t.Fatal("complete with a draft must still be rejected in discussion")
+func TestJSONLookingTextCarriesNoAuthority(t *testing.T) {
+	for _, body := range []string{
+		`{"intent":"answer","reply":"项目目前还没有标签，可用解释。","investigate":true}`,
+		`{"intent":"propose","reply":"可用解释","scope_restatement":"新增标签功能。","scope_unchanged":true}`,
+		`{"intent":"complete","reply":"建吧","issue_draft":{"title":"t","goal":"g","acceptance_criteria":"a"}}`,
+	} {
+		res, err := runIntakeResult(t.Context(), func(context.Context) ([]byte, error) { return []byte(body), nil }, Request{phase: phaseDiscussion})
+		if err != nil || res.Reply != body || res.Intent != "" || res.ScopeRestatement != "" || res.Investigate || res.ScopeUnchanged || res.Draft != nil || res.Action != "" {
+			t.Fatalf("unexpected effect: %+v %v", res, err)
+		}
 	}
 }
 
@@ -204,9 +186,9 @@ func requestWithTurns() Request {
 }
 
 func TestDiscussParsesScopeUnchangedAndInvestigate(t *testing.T) {
-	parsed, err := parseIntakePhaseResult([]byte(`{"intent":"","reply":"这是已有材料的说明。","scope_unchanged":true}`), phaseDiscussion)
+	parsed, err := runNative(Request{phase: phaseDiscussion}, "keep_scope", "{}", "这是已有材料的说明。")
 	if err != nil {
-		t.Fatalf("parseIntakePhaseResult: %v", err)
+		t.Fatalf("runNative: %v", err)
 	}
 	if parsed.Intent != "" || !parsed.ScopeUnchanged || parsed.Investigate {
 		t.Fatalf("parsed = %+v", parsed)
@@ -214,9 +196,9 @@ func TestDiscussParsesScopeUnchangedAndInvestigate(t *testing.T) {
 	if err := validatePhaseResult(parsed, Request{phase: phaseDiscussion}); err != nil {
 		t.Fatalf("scope_unchanged plain answer rejected: %v", err)
 	}
-	asked, err := parseIntakePhaseResult([]byte(`{"intent":"","reply":"需要查一下仓库。","investigate":true}`), phaseDiscussion)
+	asked, err := runNative(Request{phase: phaseDiscussion}, "inspect_repo", "{}", "需要查一下仓库。")
 	if err != nil {
-		t.Fatalf("parseIntakePhaseResult: %v", err)
+		t.Fatalf("runNative: %v", err)
 	}
 	if !asked.Investigate {
 		t.Fatalf("parsed = %+v", asked)
@@ -295,8 +277,8 @@ func TestDiscussionPromptExplainsTwoRoundProtocol(t *testing.T) {
 	if strings.Contains(prompt, "Grill 澄清参考") || strings.Contains(prompt, "阶段一") {
 		t.Fatal("conflicting legacy stage-one authorization guidance must not be injected")
 	}
-	if !strings.Contains(prompt, "investigate") || !strings.Contains(prompt, "scope_unchanged") {
-		t.Fatal("prompt must explain the investigate and scope_unchanged protocol")
+	if !strings.Contains(prompt, "inspect_repo") || !strings.Contains(prompt, "keep_scope") {
+		t.Fatal("prompt must explain inspect_repo and keep_scope")
 	}
 	if !strings.Contains(prompt, "不能授权") || !strings.Contains(prompt, "线上") {
 		t.Fatal("prompt must state scope_unchanged cannot authorize and distinguish unverified production state")
@@ -306,12 +288,12 @@ func TestDiscussionPromptExplainsTwoRoundProtocol(t *testing.T) {
 func TestDiscussionPromptSecondRoundIsOnlyReadTurn(t *testing.T) {
 	request := Request{phase: phaseDiscussion, checkRepo: true, Repo: "example/project", BaseBranch: "main", RequesterOpenID: "ou requester"}
 	prompt := buildIntakePrompt(request, nil, protocol.Intake{})
-	if strings.Contains(prompt, "investigate=true") {
+	if strings.Contains(prompt, "inspect_repo") {
 		t.Fatal("the investigate instruction must only be given to the first round")
 	}
 	first := Request{phase: phaseDiscussion, RequesterOpenID: "ou requester"}
 	firstPrompt := buildIntakePrompt(first, nil, protocol.Intake{})
-	if !strings.Contains(firstPrompt, "investigate=true") || !strings.Contains(firstPrompt, "普通问答和请求核查") {
+	if !strings.Contains(firstPrompt, "inspect_repo") || !strings.Contains(firstPrompt, "普通问答直接回答") {
 		t.Fatal("first round must carry the investigate instruction and no repeated proposal for pure questions")
 	}
 }
@@ -332,7 +314,7 @@ func TestDiscussionPromptRestoresGrillClarificationOnly(t *testing.T) {
 	}
 }
 
-func TestPreflightDifferenceAcceptsParaphraseAndRejectsGenericCitation(t *testing.T) {
+func TestPreflightDifferenceAcceptsParaphraseAndRejectsHandledDecision(t *testing.T) {
 	turns := []Turn{
 		{MessageID: "m1", SenderOpenID: "ou requester", Role: "requester", Text: "好的，可以了，开始吧", Handled: true, AfterPreflight: true},
 		{MessageID: "m2", SenderOpenID: "ou requester", Role: "requester", Text: "预检说已修复，但移动端还是打不开筛选", Handled: false, AfterPreflight: true},
@@ -346,11 +328,11 @@ func TestPreflightDifferenceAcceptsParaphraseAndRejectsGenericCitation(t *testin
 	generic := Result{Intent: IntentComplete, Reply: "补建", PreflightDifference: "移动端还是有问题",
 		PreflightDifferenceMessageID: "m1", DecisionMessageID: "m1", DecisionSenderOpenID: "ou requester"}
 	if err := validatePreflightResult(generic, request); err == nil {
-		t.Fatal("a generic authorization citation must be rejected")
+		t.Fatal("an already handled acknowledgment cannot be a new decision")
 	}
 	branch := Result{Intent: IntentComplete, Reply: "补建", PreflightDifference: "release",
 		PreflightDifferenceMessageID: "m2", DecisionMessageID: "m2", DecisionSenderOpenID: "ou requester"}
-	turns[1].Text = "/base-branch release\n可以了，开始吧"
+	turns[1].Text = "/base-branch release"
 	request.Turns = turns
 	goAhead := Result{Intent: IntentComplete, Reply: "补建", PreflightDifference: "切换到 release 分支",
 		PreflightDifferenceMessageID: "m2", DecisionMessageID: "m2", DecisionSenderOpenID: "ou requester"}
@@ -358,13 +340,13 @@ func TestPreflightDifferenceAcceptsParaphraseAndRejectsGenericCitation(t *testin
 		t.Fatal("a target branch directive must not back a preflight difference")
 	}
 	if err := validatePreflightResult(goAhead, request); err == nil {
-		t.Fatal("a branch directive whose body is only a go-ahead must not back any difference")
+		t.Fatal("a branch directive cannot back a business difference")
 	}
 }
 
-func TestPreflightBranchParaphraseWithGoAheadRejected(t *testing.T) {
+func TestPreflightBranchParaphraseRequiresPostNoticeEvidence(t *testing.T) {
 	turns := []Turn{
-		{MessageID: "m1", SenderOpenID: "ou requester", Role: "requester", Text: "/base-branch release\n可以了，开始吧", Handled: true, AfterPreflight: true},
+		{MessageID: "m1", SenderOpenID: "ou requester", Role: "requester", Text: "/base-branch release\n可以了，开始吧", Handled: true, AfterPreflight: false},
 		{MessageID: "m2", SenderOpenID: "ou requester", Role: "requester", Text: "开始吧", Handled: false, AfterPreflight: true},
 	}
 	request := Request{Turns: turns, RequesterOpenID: "ou requester", PendingPreflight: true}
@@ -378,6 +360,7 @@ func TestPreflightBranchParaphraseWithGoAheadRejected(t *testing.T) {
 	if err := validatePreflightResult(invented, request); err == nil {
 		t.Fatal("a business-sounding difference must not be invented from a go-ahead-only directive body")
 	}
+	turns[0].AfterPreflight = true
 	turns[0].Text = "/base-branch release\n预检说已修复，但移动端还是打不开筛选"
 	request.Turns = turns
 	keep := Result{Intent: IntentComplete, Reply: "补建", PreflightDifference: "release 分支上移动端筛选还是打不开",

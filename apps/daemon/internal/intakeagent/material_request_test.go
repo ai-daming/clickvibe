@@ -30,8 +30,7 @@ func summaryMaterialRequest() Request {
 }
 
 func runMaterialJSON(req Request, out string) (Result, error) {
-	return runIntakeResult(context.Background(),
-		func(context.Context, string) ([]byte, error) { return []byte(out), nil }, req)
+	return runNative(req, "read_materials", out, "")
 }
 
 func TestMaterialDirectoryPromptOnlyWhenPresent(t *testing.T) {
@@ -111,14 +110,11 @@ func TestDiscussInvestigateThenMaterialRequestReturns(t *testing.T) {
 
 func TestSummaryMaterialRequestDirectWithoutRepair(t *testing.T) {
 	calls := 0
-	invoke := func(ctx context.Context, hint string) ([]byte, error) {
+	invoke := func(ctx context.Context) ([]byte, error) {
 		calls++
-		if hint != "" {
-			t.Fatalf("unexpected repair hint: %q", hint)
-		}
-		return []byte(`{"material_ids":["m-1"]}`), nil
+		return nil, recordTool(ctx, "read_materials", []byte(`{"material_ids":["m-1"]}`))
 	}
-	res, err := runSummaryResult(context.Background(), invoke, summaryMaterialRequest())
+	res, err := runIntakeResult(context.Background(), invoke, summaryMaterialRequest())
 	if err != nil {
 		t.Fatalf("runSummaryResult: %v", err)
 	}
@@ -130,21 +126,20 @@ func TestSummaryMaterialRequestDirectWithoutRepair(t *testing.T) {
 	}
 }
 
-func TestSummaryMaterialRequestFenceCarrierAccepted(t *testing.T) {
-	invoke := func(ctx context.Context, hint string) ([]byte, error) {
-		return []byte("说明文字\n```clickvibe-result\n{\"material_ids\":[\"m-1\",\"m-2\"]}\n```\n结尾文字"), nil
+func TestSummaryMaterialRequestFenceIsInert(t *testing.T) {
+	body := "说明文字\n```clickvibe-result\n{\"material_ids\":[\"m-1\",\"m-2\"]}\n```\n结尾文字"
+	res, err := runIntakeResult(t.Context(), func(context.Context) ([]byte, error) { return []byte(body), nil }, summaryMaterialRequest())
+	if err != nil || res.MaterialIDs != nil || res.Reply != body || res.Draft != nil {
+		t.Fatal(res, err)
 	}
-	res, err := runSummaryResult(context.Background(), invoke, summaryMaterialRequest())
-	if err != nil {
-		t.Fatalf("runSummaryResult: %v", err)
-	}
-	if len(res.MaterialIDs) != 2 || res.Intent != "" || res.Draft != nil {
-		t.Fatalf("res = %+v, want the fenced material request", res)
+	res, err = runNative(summaryMaterialRequest(), "read_materials", `{"material_ids":["m-1","m-2"]}`, body)
+	if err != nil || len(res.MaterialIDs) != 2 || res.Draft != nil || res.Intent != "" {
+		t.Fatal(res, err)
 	}
 }
 
 func TestMaterialRequestRejections(t *testing.T) {
-	aliasedDraft := `{"MATERIAL_IDS":null,` + strings.TrimPrefix(summaryCompleteJSON("m1"), "{")
+	aliasedDraft := `{"MATERIAL_IDS":null,` + strings.TrimPrefix(sampleDraft, "{")
 	outputs := map[string]string{
 		"empty array":                     `{"material_ids":[]}`,
 		"null ids":                        `{"material_ids":null}`,
@@ -204,7 +199,7 @@ func TestSummaryCompleteDraftMustNotLeakMaterial(t *testing.T) {
 		"attachment in goals": summaryCompleteWith("修复登录超时", "能打开 /private/att/screenshot.png", "登录后 30 秒掉线"),
 	}
 	for name, out := range leaks {
-		if _, err := runMaterialJSON(request, out); err == nil {
+		if _, err := runDraftTool(request, out); err == nil {
 			t.Fatalf("%s: expected rejection", name)
 		}
 	}
@@ -217,34 +212,34 @@ func TestSummaryCompleteDraftMustNotLeakMaterial(t *testing.T) {
 	if utf8.RuneCountInString("修复 "+string(titleEncoded)) > 50 {
 		t.Fatal("title leak case must stay within the title bound")
 	}
-	if _, err := runMaterialJSON(titleRequest, summaryCompleteWith("修复 "+string(titleEncoded), "用户能正常登录", "登录后 30 秒掉线")); err == nil {
+	if _, err := runDraftTool(titleRequest, summaryCompleteWith("修复 "+string(titleEncoded), "用户能正常登录", "登录后 30 秒掉线")); err == nil {
 		t.Fatal("directory in title: expected rejection")
 	}
 	kept := []string{
-		summaryCompleteJSON("m1"),
+		sampleDraft,
 		summaryCompleteWith("修复登录超时", "用户能正常登录", "材料编号 m-1 已读"),
 	}
 	for index, out := range kept {
 		if !json.Valid([]byte(out)) {
 			t.Fatalf("kept case %d is not valid JSON", index)
 		}
-		if _, err := runMaterialJSON(request, out); err != nil {
+		if _, err := runDraftTool(request, out); err != nil {
 			t.Fatalf("kept case %d must stay accepted: %v", index, err)
 		}
 	}
 	noDir := request
 	noDir.MaterialDirectory = nil
-	if _, err := runMaterialJSON(noDir, summaryCompleteJSON("m1")); err != nil {
+	if _, err := runDraftTool(noDir, sampleDraft); err != nil {
 		t.Fatalf("follow-up round without a directory must stay accepted: %v", err)
 	}
-	if _, err := runMaterialJSON(noDir, leaks["attachment path"]); err == nil {
+	if _, err := runDraftTool(noDir, leaks["attachment path"]); err == nil {
 		t.Fatal("follow-up round without a directory must still reject the private attachment path")
 	}
 	for _, empty := range [][]string{nil, {}} {
 		plain := noDir
 		plain.MaterialDirectory = empty
 		plainOut := summaryCompleteWith("修复登录超时", "用户能正常登录", "空值 null 与空数组 []")
-		if _, err := runMaterialJSON(plain, plainOut); err != nil {
+		if _, err := runDraftTool(plain, plainOut); err != nil {
 			t.Fatalf("normal business text with an empty directory must stay accepted: %v", err)
 		}
 	}
@@ -262,7 +257,7 @@ func summaryCompleteWith(title, goal, problem string) string {
 		},
 		DuplicateChoice: DupChoiceNew,
 	}
-	data, err := json.Marshal(payload)
+	data, err := json.Marshal(payload.Draft)
 	if err != nil {
 		return ""
 	}

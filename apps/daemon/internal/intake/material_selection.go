@@ -42,10 +42,10 @@ type selectedMaterial struct {
 }
 
 func materialDirectory(rec record) []string {
-	return buildDirectory(rec, nil)
+	return buildDirectory(rec, nil, nil)
 }
 
-func buildDirectory(rec record, turns []intakeagent.Turn) []string {
+func buildDirectory(rec record, turns []intakeagent.Turn, refs map[string]string) []string {
 	out := make([]string, 0)
 	for msgIdx, message := range rec.Messages {
 		for attIdx, attachment := range message.Attachments {
@@ -63,9 +63,13 @@ func buildDirectory(rec record, turns []intakeagent.Turn) []string {
 			if turns != nil {
 				id = strconv.Itoa(len(out) + 1)
 			}
+			messageID, deliveredID := message.ID, attachment.DeliveredMessageID
+			if refs != nil {
+				messageID, deliveredID = refs[messageID], ""
+			}
 			line, _ := json.Marshal(materialDirEntry{
-				DeliveryState: attachment.DeliveryState, DeliveredMessageID: attachment.DeliveredMessageID,
-				ID: id, MessageID: message.ID, Ordinal: attIdx + 1, Name: name,
+				DeliveryState: attachment.DeliveryState, DeliveredMessageID: deliveredID,
+				ID: id, MessageID: messageID, Ordinal: attIdx + 1, Name: name,
 				ContentType: attachment.ContentType, Kind: attachmentKind(attachment.ContentType, name),
 			})
 			out = append(out, string(line))
@@ -98,11 +102,12 @@ func resolveMaterialReference(rec record, ref string) string {
 
 func (service *Service) prepareModelRequest(ctx context.Context, options WorkerOptions, row store.IntakeRow, rec record, repo config.Repo, ids []string) (intakeagent.Request, func(), error) {
 	var req intakeagent.Request
+	var beforeMedia []intakeagent.Turn
 	var cleanup func()
 	var err error
 	if ids == nil {
 		req, cleanup, err = service.makeAgentRequest(ctx, options, row, rec, repo)
-		req.MaterialDirectory = buildDirectory(rec, req.Turns)
+		beforeMedia = req.Turns
 	} else {
 		resolved := make([]string, len(ids))
 		for index, ref := range ids {
@@ -116,13 +121,57 @@ func (service *Service) prepareModelRequest(ctx context.Context, options WorkerO
 		}
 		return intakeagent.Request{}, func() {}, err
 	}
+	mediaCleanup, err := prepareMedia(ctx, &req)
+	if err != nil {
+		mediaCleanup()
+		cleanup()
+		return intakeagent.Request{}, func() {}, err
+	}
+
+	// Only the Daemon needs platform identifiers. Keep quote, edit and
+	// delivery links in terms of the numbered turns shown in this prompt.
+	var refs map[string]string
+	if rec.IssueKey == "" {
+		refs = make(map[string]string)
+		for i, t := range req.Turns {
+			if t.MessageID != "" {
+				refs[t.MessageID] = fmt.Sprintf("消息%d", i+1)
+			}
+		}
+		for _, d := range rec.Decisions {
+			if d.DeliveredMessageID != "" && refs[d.DeliveryID] != "" {
+				refs[d.DeliveredMessageID] = refs[d.DeliveryID]
+			}
+		}
+	}
+	if ids == nil {
+		req.MaterialDirectory = buildDirectory(rec, beforeMedia, refs)
+	}
+	ref := func(id string) string {
+		if id == "" || rec.IssueKey != "" {
+			return id
+		}
+		if name, ok := refs[id]; ok {
+			return name
+		}
+		return "未关联的消息"
+	}
 	for _, message := range rec.Messages {
 		if message.ParentMessageID != "" || message.ReplacesMessageID != "" {
-			data, _ := json.Marshal(map[string]string{"message_id": message.ID, "parent_message_id": message.ParentMessageID, "replaces_message_id": message.ReplacesMessageID})
+			data, _ := json.Marshal(map[string]string{"message_id": ref(message.ID), "parent_message_id": ref(message.ParentMessageID), "replaces_message_id": ref(message.ReplacesMessageID)})
 			req.RecordEvidence = append(req.RecordEvidence, string(data))
 		}
 	}
 	for _, decision := range rec.Decisions {
+		if rec.IssueKey == "" {
+			decision.Basis, decision.SourceID = ref(decision.Basis), ref(decision.SourceID)
+			decision.DeliveryID, decision.DeliveredMessageID = ref(decision.DeliveryID), ""
+			if decision.Actor == req.RequesterOpenID {
+				decision.Actor = "需求提出人"
+			} else {
+				decision.Actor = "其他"
+			}
+		}
 		data, _ := json.Marshal(decision)
 		req.RecordEvidence = append(req.RecordEvidence, string(data))
 	}
@@ -130,11 +179,17 @@ func (service *Service) prepareModelRequest(ctx context.Context, options WorkerO
 		data, _ := json.Marshal(ids)
 		req.RecordEvidence = append(req.RecordEvidence, "本轮按请求重新展开的材料："+string(data))
 	}
-	mediaCleanup, err := prepareMedia(ctx, &req)
-	if err != nil {
-		mediaCleanup()
-		cleanup()
-		return intakeagent.Request{}, func() {}, err
+	if rec.Pending == pendingSummary && rec.validApproval() && rec.ConfirmedOfferID != "" {
+		req.ConfirmedScope, req.ConfirmedOfferID = rec.ProposedScope, rec.ConfirmedOfferID
+	}
+	if rec.Pending == pendingDiscussion && options.GitHub != nil {
+		req.LoadOpenIssues = func(ctx context.Context) ([]intakeagent.IssueRef, error) {
+			refs, err := intakeCandidates(ctx, options.GitHub, repo)
+			if err != nil {
+				return nil, fmt.Errorf("查询已有 Issue：%w", err)
+			}
+			return refs, nil
+		}
 	}
 	return req, func() { mediaCleanup(); cleanup() }, nil
 }

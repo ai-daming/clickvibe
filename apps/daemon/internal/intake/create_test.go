@@ -98,8 +98,38 @@ func (*createAgent) Dedupe(context.Context, intakeagent.DedupeRequest) (intakeag
 	return intakeagent.DedupeResult{}, nil
 }
 
-// startDirectCreate opens a session through the normal entry point with the
-// direct-create authorization, ready for the worker to summarize.
+// driveDirectDiscussion authorizes direct creation through the worker's real
+// discussion path, executing only the specified row so unrelated due sessions
+// are untouched.
+func driveDirectDiscussion(t *testing.T, s *Service, sessionID string) {
+	t.Helper()
+	row, r := loadIntakeRecord(t, s.DB, sessionID)
+	if r.Origin == nil {
+		t.Fatal("direct discussion requires an origin")
+	}
+	latestMessageID := ""
+	for i := len(r.Messages) - 1; i >= 0; i-- {
+		if r.Messages[i].Role == intakeagent.RoleUser {
+			latestMessageID = r.Messages[i].ID
+			break
+		}
+	}
+	if latestMessageID == "" {
+		t.Fatal("direct discussion requires a user message")
+	}
+	agent := &observeAgent{result: &intakeagent.Result{
+		Action:               "direct",
+		DecisionMessageID:    latestMessageID,
+		DecisionSenderOpenID: r.Origin.Requester,
+	}}
+	if err := s.executeIntake(t.Context(), WorkerOptions{Agent: agent, GitHub: &observeGitHub{}, AttachmentDir: t.TempDir()}, row, r); err != nil {
+		t.Fatalf("drive direct discussion: %v", err)
+	}
+}
+
+// startDirectCreate opens a session through the normal entry point and drives
+// the direct-create action through the worker discussion path, ready for the
+// worker to summarize.
 func startDirectCreate(t *testing.T, s *Service, conversation string) Session {
 	t.Helper()
 	session, err := s.Start(t.Context(), "", "", Create{Repo: "acme/app", Origin: &Origin{
@@ -108,6 +138,7 @@ func startDirectCreate(t *testing.T, s *Service, conversation string) Session {
 	if err != nil {
 		t.Fatal(err)
 	}
+	driveDirectDiscussion(t, s, session.ID)
 	return session
 }
 
@@ -866,7 +897,7 @@ func TestReproOldDraftDispatchedAfterScopeChangeReapproval(t *testing.T) {
 	if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "d1", Kind: "delivered", Actor: "requester", DeliveryID: r.DeliveryID, SentAt: r.OfferAt}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "c2", Kind: "message", Actor: "requester", Text: "确认建单", SentAt: r.OfferAt + 1}); err != nil {
+	if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "c2", Kind: "confirm", Actor: "requester", Revision: r.Revision, SentAt: r.OfferAt + 1}); err != nil {
 		t.Fatal(err)
 	}
 	rewindDue(t, s, session.ID)
@@ -925,7 +956,7 @@ func TestIntakeCreateScopeChangeDuringPausedAfterReopenDiscardsOldDraft(t *testi
 	if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "d1", Kind: "delivered", Actor: "requester", DeliveryID: r.DeliveryID, SentAt: r.OfferAt}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "c2", Kind: "message", Actor: "requester", Text: "确认建单", SentAt: r.OfferAt + 1}); err != nil {
+	if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "c2", Kind: "confirm", Actor: "requester", Revision: r.Revision, SentAt: r.OfferAt + 1}); err != nil {
 		t.Fatal(err)
 	}
 	rewindDue(t, s, session.ID)

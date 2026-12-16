@@ -16,13 +16,6 @@ const (
 	statusPaused               = "paused"
 )
 
-var chatActions = map[string]string{
-	"确认建单": "confirm", "确认创建 issue": "confirm", "就按这个范围建单": "confirm",
-	"按这个范围新建 issue": "confirm", "按刚才说的范围建 issue": "confirm", "confirm issue creation": "confirm",
-	"沿用": "reuse", "沿用已有 issue": "reuse", "新建": "new", "新建 issue": "new",
-	"继续处理": "resume", "暂停": "pause",
-}
-
 func viewActions(r record) []string {
 	if r.Status == statusCompleted && r.SpecStatus == store.SpecQuestion && r.IssueEdit != nil && r.IssueEdit.Authorization == "" {
 		return []string{"approve_issue_edit"}
@@ -120,22 +113,6 @@ func applyInput(r *record, row *store.IntakeRow, in Input, bearer bool) error {
 	if !bearer {
 		in.SentAt = nowMilli()
 	}
-	if in.Kind == "message" && bearer && len(in.Attachments) == 0 {
-		text := normalizeDecisionText(in.Text)
-		if intakeagent.ExplicitCancellation(text) {
-			in.Kind, in.Revision = "cancel", r.Revision
-		} else if kind := chatActions[text]; kind != "" {
-			in.Kind, in.Revision = kind, r.Revision
-		} else if r.Status == statusAwaitingConfirmation && strings.HasPrefix(r.Origin.Connector, "feishu:") &&
-			approvesDisplayedScope(text) {
-			// An unambiguous natural-language approval of the displayed
-			// scope selects the confirm action only. It is bound to Feishu
-			// origins, whose events the bridge verifies; other connectors
-			// keep the fixed confirmation map. Every authorization check
-			// stays in applyDecision.
-			in.Kind, in.Revision = "confirm", r.Revision
-		}
-	}
 	if in.Kind == "message" {
 		return addDiscussionInput(r, row, in, bearer)
 	}
@@ -161,6 +138,10 @@ func addDiscussionInput(r *record, row *store.IntakeRow, in Input, bearer bool) 
 	}
 	// Park the still-usable offer or approval before the follow-up clears
 	// the live state, so an unchanged-scope analysis can restore it.
+	r.DiscussionControlStatus = ""
+	if r.Pending == pendingDiscussion && (r.Status == statusPaused || r.Status == statusProcessing || r.Status == statusRetrying) {
+		r.DiscussionControlStatus = r.Status
+	}
 	r.captureProposal()
 	branch, selected, malformed := intakeagent.ParseTargetBranch(in.Text)
 	if selected {
@@ -235,6 +216,10 @@ func confirmsCurrentPrompt(r *record, in Input) bool {
 }
 
 func applyDecision(r *record, row *store.IntakeRow, in Input, bearer bool) error {
+	return applyCurrentDecision(r, row, in, bearer, false)
+}
+
+func applyCurrentDecision(r *record, row *store.IntakeRow, in Input, bearer, recorded bool) error {
 	if in.Actor != r.Origin.Requester || in.Revision != r.Revision {
 		return store.ErrConflict
 	}
@@ -253,8 +238,11 @@ func applyDecision(r *record, row *store.IntakeRow, in Input, bearer bool) error
 		r.PublishMaterialIDs = append([]string(nil), in.PublishMaterialIDs...)
 		r.CreateOnly = r.CreateOnly || in.CreateOnly
 		r.Pending = pendingSummary
+		r.ConfirmedOfferID = r.DeliveryID
 		r.ScopeRevision++
-		r.SpecRevision++
+		if !recorded {
+			r.SpecRevision++
+		}
 		r.authorizeScope(in.ID, in.Actor)
 	case "reuse", "new":
 		if r.Status != statusAwaitingDuplicate || r.DuplicateNumber <= 0 || (in.Kind == "reuse" && r.BindingConflict) ||
@@ -301,7 +289,9 @@ func applyDecision(r *record, row *store.IntakeRow, in Input, bearer bool) error
 	if strings.TrimSpace(in.Text) == "" {
 		in.Text = map[string]string{"confirm": "确认建单", "reuse": "沿用", "new": "新建"}[in.Kind]
 	}
-	r.Messages = append(r.Messages, inputMessage(in))
+	if !recorded {
+		r.Messages = append(r.Messages, inputMessage(in))
+	}
 	r.UnanalyzedInputs = 0
 	r.ApprovedID, r.ApprovedRevision = in.ID, r.Revision
 	r.Status, r.Error, r.Attempts = statusProcessing, "", 0

@@ -2,11 +2,17 @@ package intakeagent
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,7 +35,7 @@ const (
 // invocation is one stream-json turn: one user message on stdin, one
 // terminal result on stdout. The CLI runs with an isolated private
 // HOME/CLAUDE_CONFIG_DIR/TMPDIR, no project settings or plugins, a strict
-// empty MCP config, and only explicitly permitted read tools.
+// MCP config, and only explicitly permitted read and intake tools.
 type ClaudeAgent struct {
 	snapshots     *PiAgent
 	attachmentDir string
@@ -94,11 +100,11 @@ func (a *ClaudeAgent) Intake(ctx context.Context, req Request) (Result, error) {
 	}
 	defer cleanup()
 
-	run := func(ctx context.Context, hint string) ([]byte, error) {
+	run := func(ctx context.Context) ([]byte, error) {
 		return a.invoke(ctx, phase, snap, req.checkRepo, req.reportProgress, req.Observe, func(scope *codexScope) []codexInput {
 			scoped, skipped, images := scope.attachments(req, a.attachmentDir)
 			prompt := buildIntakePrompt(scoped, skipped, protocols)
-			prompt += "\n只能使用 Read、Grep、Glob 只读工具。仓库路径相对于快照根目录；文本附件内容直接附在下文，截图作为图像直接提供。"
+			prompt += "\n仓库只读工具仅限 Read、Grep、Glob（仓库路径相对于快照根目录）。文本附件内容直接附在下文，截图作为图像直接提供。"
 			aliases := make([]string, 0, len(scope.files))
 			for alias := range scope.files {
 				aliases = append(aliases, alias)
@@ -107,7 +113,7 @@ func (a *ClaudeAgent) Intake(ctx context.Context, req Request) (Result, error) {
 			for _, alias := range aliases {
 				prompt += "\n\n[" + alias + " 原文]\n" + scope.files[alias]
 			}
-			return append([]codexInput{{Type: "text", Text: prompt + hint}}, images...)
+			return append([]codexInput{{Type: "text", Text: prompt}}, images...)
 		})
 	}
 	res, err := runIntakeResult(ctx, run, req)
@@ -122,8 +128,8 @@ func (a *ClaudeAgent) Intake(ctx context.Context, req Request) (Result, error) {
 	return res, nil
 }
 
-// Dedupe runs the narrow prompt over an empty scope with every tool
-// disabled, and only accepts a duplicate inside the candidate list.
+// Dedupe runs the narrow prompt over an empty scope; the only tool is
+// report_duplicate, and only a candidate decision is accepted.
 func (a *ClaudeAgent) Dedupe(ctx context.Context, req DedupeRequest) (DedupeResult, error) {
 	const phase = "dedupe"
 	snap, cleanup, err := emptyIntakeScope()
@@ -131,27 +137,11 @@ func (a *ClaudeAgent) Dedupe(ctx context.Context, req DedupeRequest) (DedupeResu
 		return DedupeResult{}, claudeFailure(phase, "temporary scope unavailable")
 	}
 	defer cleanup()
-	out, err := a.invoke(ctx, phase, snap, false, nil, req.Observe, func(*codexScope) []codexInput {
-		return []codexInput{{Type: "text", Text: buildDedupePrompt(req)}}
+	return runDedupeResult(ctx, req, func(ctx context.Context) ([]byte, error) {
+		return a.invoke(ctx, phase, snap, false, nil, req.Observe, func(*codexScope) []codexInput {
+			return []codexInput{{Type: "text", Text: buildDedupePrompt(req)}}
+		})
 	})
-	if err != nil {
-		return DedupeResult{}, err
-	}
-	var res struct {
-		DuplicateIssue *int `json:"duplicate_issue"`
-	}
-	if err := parseBoundedJSON(out, &res); err != nil || res.DuplicateIssue == nil {
-		return DedupeResult{}, claudeFailure(phase, "invalid result JSON or dedupe contract")
-	}
-	if *res.DuplicateIssue == 0 {
-		return DedupeResult{}, nil
-	}
-	for _, c := range req.Candidates {
-		if c.Number == *res.DuplicateIssue {
-			return DedupeResult{DuplicateIssue: *res.DuplicateIssue}, nil
-		}
-	}
-	return DedupeResult{}, claudeFailure(phase, "result references an issue outside the candidate list")
 }
 
 // resolveCredentials selects the provider endpoint and credential. With a
@@ -235,6 +225,28 @@ func (a *ClaudeAgent) invoke(ctx context.Context, phase, snap string, withTools 
 	if err != nil {
 		return nil, claudeFailure(phase, "private runtime path unavailable")
 	}
+	defs := toolsFor(ctx)
+	allowed := claudeAllowedTools(withTools, defs)
+	mcpConfig := ""
+	if len(defs) > 0 {
+		mcp, url, err := startClaudeMCP(ctx, defs)
+		if err != nil {
+			return nil, claudeFailure(phase, err.Error())
+		}
+		defer mcp.close()
+		config, err := json.Marshal(map[string]any{
+			"mcpServers": map[string]any{
+				"intake": map[string]any{"type": "http", "url": url},
+			},
+		})
+		if err != nil {
+			return nil, claudeFailure(phase, "MCP config unavailable")
+		}
+		mcpConfig = filepath.Join(private, "mcp.json")
+		if err := os.WriteFile(mcpConfig, config, 0600); err != nil {
+			return nil, claudeFailure(phase, "MCP config unavailable")
+		}
+	}
 	snap, err = filepath.EvalSymlinks(snap)
 	if err != nil {
 		return nil, claudeFailure(phase, "snapshot path unavailable")
@@ -250,8 +262,10 @@ func (a *ClaudeAgent) invoke(ctx context.Context, phase, snap string, withTools 
 		return nil, claudeFailure(phase, "private CLI home unavailable")
 	}
 	// No settings files are materialized: --setting-sources '' plus
-	// --safe-mode keep the CLI free of project, plugin, hook, and personal
-	// customization sources; --strict-mcp-config keeps MCP servers empty.
+	// --safe-mode (or --bare when this turn exposes intake tools) keep the
+	// CLI free of project, plugin, hook, and personal customization
+	// sources; --strict-mcp-config keeps MCP limited to the explicit
+	// temporary loopback server when tools are offered.
 	env := []string{
 		"HOME=" + home,
 		"CLAUDE_CONFIG_DIR=" + home,
@@ -281,7 +295,7 @@ func (a *ClaudeAgent) invoke(ctx context.Context, phase, snap string, withTools 
 		return nil, claudeFailure(phase, "attachment image unavailable")
 	}
 
-	args := claudeArgs(withTools, a.model)
+	args := claudeArgs(withTools, a.model, mcpConfig, defs)
 	cmd := codexCommand(ctx, bin, snap, env, args...)
 	inR, inW, err := os.Pipe()
 	if err != nil {
@@ -331,7 +345,7 @@ func (a *ClaudeAgent) invoke(ctx context.Context, phase, snap string, withTools 
 		}
 	}()
 
-	out, parseErr := readClaudeStream(outR, phase, withTools, report, observe)
+	out, parseErr := readClaudeStream(outR, phase, allowed, report, observe)
 	if err := contextFailure(); err != nil {
 		return nil, err
 	}
@@ -361,30 +375,57 @@ func claudeExitCause(cause string, err error) string {
 	return cause
 }
 
-// claudeArgs builds the pinned restricted invocation. With tools, exactly
-// Read/Grep/Glob are permitted; without tools (dedupe and empty-scope
-// intake) every tool is disabled. Unsupported flags fail closed at CLI
-// startup; the init event is checked against this exact restricted set.
-func claudeArgs(withTools bool, model string) []string {
+// claudeArgs builds the pinned restricted invocation. With repository
+// tools, exactly Read/Grep/Glob are permitted via --tools; --allowed-tools
+// adds only the current turn's explicit mcp__intake__ tool names. Without
+// repository tools every built-in tool stays disabled. When this turn
+// exposes intake tools, --bare replaces --safe-mode and an explicit MCP
+// config is attached. Unsupported flags fail closed at CLI startup; the
+// init and tool_use events are checked against this exact per-turn set.
+func claudeArgs(withTools bool, model, mcpConfig string, defs []toolDefinition) []string {
 	toolValue := ""
+	allowedTools := ""
 	if withTools {
 		toolValue = "Read,Grep,Glob"
+		allowedTools = toolValue
+	}
+	if len(defs) > 0 {
+		names := make([]string, 0, len(defs))
+		for _, d := range defs {
+			names = append(names, "mcp__intake__"+d.Name)
+		}
+		sort.Strings(names)
+		mcpAllowed := strings.Join(names, ",")
+		if allowedTools == "" {
+			allowedTools = mcpAllowed
+		} else {
+			allowedTools += "," + mcpAllowed
+		}
+	}
+	mode := "--safe-mode"
+	if len(defs) > 0 {
+		mode = "--bare"
 	}
 	args := []string{
 		"--restricted",
 		"--tools", toolValue,
-		"--allowed-tools", toolValue,
+		"--allowed-tools", allowedTools,
 		"--permission-mode", "dontAsk",
 		"--permission-prompts", "none",
 		"--setting-sources", "",
 		"--strict-mcp-config",
+	}
+	if len(defs) > 0 && mcpConfig != "" {
+		args = append(args, "--mcp-config", mcpConfig)
+	}
+	args = append(args,
 		"--disable-slash-commands",
 		"--no-session-persistence",
-		"--safe-mode",
+		mode,
 		"--input-format", "stream-json",
 		"--output-format", "stream-json",
 		"--verbose",
-	}
+	)
 	if model != "" && model != "default" {
 		args = append(args, "--model", model)
 	}
@@ -462,7 +503,7 @@ func renderClaudeUserMessage(inputs []codexInput) (string, error) {
 // tool_use blocks must stay inside it. Exactly one terminal success result
 // is accepted. Provider-controlled or prompt text is never included in any
 // error.
-func readClaudeStream(r *os.File, phase string, withTools bool, report func(agentProgress), observe func(Observation)) ([]byte, error) {
+func readClaudeStream(r *os.File, phase string, allowed map[string]bool, report func(agentProgress), observe func(Observation)) ([]byte, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 4096), claudeEventLimit+1)
 	var model string
@@ -506,7 +547,7 @@ func readClaudeStream(r *os.File, phase string, withTools bool, report func(agen
 				return nil, errors.New("unexpected CLI init event")
 			}
 			sawInit = true
-			if !claudeToolsAllowed(event.Tools, withTools) {
+			if !claudeToolsAllowed(event.Tools, allowed) {
 				return nil, errors.New("CLI init lists tools outside the permitted set")
 			}
 			if report != nil {
@@ -530,13 +571,13 @@ func readClaudeStream(r *os.File, phase string, withTools bool, report func(agen
 			}
 			for _, block := range event.Message.Content {
 				if block.Type == "tool_use" {
-					if !withTools {
+					if len(allowed) == 0 {
 						return nil, errors.New("unexpected CLI tool use")
 					}
-					if !claudeToolsAllowed([]string{block.Name}, true) {
+					if !claudeToolsAllowed([]string{block.Name}, allowed) {
 						return nil, errors.New("CLI tool use outside the permitted set")
 					}
-					if report != nil {
+					if report != nil && !strings.HasPrefix(block.Name, "mcp__intake__") {
 						report(progressReadingRepo)
 					}
 				}
@@ -571,11 +612,20 @@ func readClaudeStream(r *os.File, phase string, withTools bool, report func(agen
 	return nil, errors.New("CLI event stream ended without a success result")
 }
 
-func claudeToolsAllowed(tools []string, withTools bool) bool {
+func claudeAllowedTools(withTools bool, defs []toolDefinition) map[string]bool {
 	allowed := map[string]bool{}
 	if withTools {
-		allowed = map[string]bool{"Read": true, "Grep": true, "Glob": true}
+		allowed["Read"] = true
+		allowed["Grep"] = true
+		allowed["Glob"] = true
 	}
+	for _, d := range defs {
+		allowed["mcp__intake__"+d.Name] = true
+	}
+	return allowed
+}
+
+func claudeToolsAllowed(tools []string, allowed map[string]bool) bool {
 	if len(tools) > len(allowed) {
 		return false
 	}
@@ -585,6 +635,168 @@ func claudeToolsAllowed(tools []string, withTools bool) bool {
 		}
 	}
 	return true
+}
+
+const (
+	claudeMCPBodyLimit      = claudeEventLimit
+	claudeMCPHeaderLimit    = 16 << 10
+	claudeMCPRequestTimeout = 10 * time.Second
+)
+
+type claudeMCPServer struct {
+	ctx  context.Context
+	defs []toolDefinition
+	path string
+
+	server *http.Server
+	done   chan struct{}
+}
+
+// startClaudeMCP serves the current turn's intake tools on a temporary
+// loopback-only HTTP endpoint with a random path and bounded requests.
+func startClaudeMCP(ctx context.Context, defs []toolDefinition) (*claudeMCPServer, string, error) {
+	var raw [24]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return nil, "", errors.New("MCP random path unavailable")
+	}
+	path := "/" + hex.EncodeToString(raw[:])
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, "", errors.New("MCP listener unavailable")
+	}
+	m := &claudeMCPServer{
+		ctx:  ctx,
+		defs: append([]toolDefinition(nil), defs...),
+		path: path,
+
+		done: make(chan struct{}),
+	}
+	m.server = &http.Server{
+		Handler:           http.HandlerFunc(m.handle),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       10 * time.Second,
+		MaxHeaderBytes:    claudeMCPHeaderLimit,
+	}
+	go func() {
+		defer close(m.done)
+		_ = m.server.Serve(ln)
+	}()
+	return m, "http://" + ln.Addr().String() + path, nil
+}
+
+func (m *claudeMCPServer) close() {
+	_ = m.server.Close()
+	<-m.done
+}
+
+type claudeRPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func writeClaudeRPC(w http.ResponseWriter, id json.RawMessage, result any, rpcErr *claudeRPCError) {
+	if len(id) == 0 {
+		id = json.RawMessage("null")
+	}
+	resp := struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Result  any             `json:"result,omitempty"`
+		Error   *claudeRPCError `json:"error,omitempty"`
+	}{JSONRPC: "2.0", ID: id, Result: result, Error: rpcErr}
+	data, err := json.Marshal(resp)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (m *claudeMCPServer) handle(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != m.path || r.URL.RawQuery != "" {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, claudeMCPBodyLimit))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "request unreadable", http.StatusBadRequest)
+		return
+	}
+	var req struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Method  string          `json:"method"`
+		Params  json.RawMessage `json:"params"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeClaudeRPC(w, json.RawMessage("null"), nil, &claudeRPCError{Code: -32700, Message: "invalid JSON"})
+		return
+	}
+	id := req.ID
+	if req.JSONRPC != "2.0" || req.Method == "" {
+		writeClaudeRPC(w, id, nil, &claudeRPCError{Code: -32600, Message: "invalid request"})
+		return
+	}
+	hctx, cancel := context.WithTimeout(m.ctx, claudeMCPRequestTimeout)
+	defer cancel()
+	switch req.Method {
+	case "notifications/initialized":
+		w.WriteHeader(http.StatusAccepted)
+	case "initialize":
+		var params struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		_ = json.Unmarshal(req.Params, &params)
+		version := "2025-06-18"
+		if len(params.ProtocolVersion) > 0 && len(params.ProtocolVersion) <= 64 &&
+			!strings.ContainsAny(params.ProtocolVersion, "\r\n") {
+			version = params.ProtocolVersion
+		}
+		writeClaudeRPC(w, id, map[string]any{
+			"protocolVersion": version,
+			"capabilities":    map[string]any{"tools": map[string]any{}},
+			"serverInfo":      map[string]any{"name": "intake", "version": "1.0.0"},
+		}, nil)
+	case "tools/list":
+		writeClaudeRPC(w, id, map[string]any{"tools": m.defs}, nil)
+	case "tools/call":
+		var params struct {
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
+		}
+		if json.Unmarshal(req.Params, &params) != nil || params.Name == "" {
+			writeClaudeRPC(w, id, nil, &claudeRPCError{Code: -32602, Message: "invalid tool call"})
+			return
+		}
+		args := bytes.TrimSpace(params.Arguments)
+		if len(args) == 0 {
+			args = []byte("{}")
+		}
+		if err := recordTool(hctx, params.Name, args); err != nil {
+			writeClaudeRPC(w, id, nil, &claudeRPCError{Code: -32602, Message: "intake tool rejected"})
+			return
+		}
+		writeClaudeRPC(w, id, map[string]any{
+			"content": []map[string]any{{"type": "text", "text": "ok"}},
+			"isError": false,
+		}, nil)
+	default:
+		writeClaudeRPC(w, id, nil, &claudeRPCError{Code: -32601, Message: "method not found"})
+	}
 }
 
 func observeStage(observe func(Observation), phase, model string) {

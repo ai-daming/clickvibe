@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-	"unicode"
 )
 
 // Intent values produced by the agent's structured result. IntentAlreadySatisfied
@@ -77,10 +76,14 @@ type AttachmentRef struct {
 
 // Request is the input of one agent invocation for one intake batch.
 type Request struct {
-	Repo           string
-	BaseBranch     string
-	ExplicitBranch bool
-	Turns          []Turn
+	LoadOpenIssues    func(context.Context) ([]IssueRef, error)
+	issueCandidates   []IssueRef
+	Actions           []string
+	CreateOnlyAllowed bool
+	Repo              string
+	BaseBranch        string
+	ExplicitBranch    bool
+	Turns             []Turn
 	// GHConfigDir routes per-conversation GitHub credentials; passed through
 	// to git/gh subprocesses and never inherited from ambient env.
 	GHConfigDir string
@@ -91,6 +94,9 @@ type Request struct {
 	// PendingQuestion is the previously asked duplicate question text, if
 	// the last batch ended with a "reuse or create new?" prompt.
 	PendingQuestion string
+	// Legacy sessions retain the offer message but not its separate business scope.
+	ConfirmedScope   string
+	ConfirmedOfferID string
 	// PendingPreflight is Go-only context: true while a persisted preflight
 	// (already_satisfied) notice is awaiting the requester's closure or the
 	// uncovered difference. It gates the stricter pending validation rules.
@@ -150,10 +156,15 @@ type PreflightEvidence struct {
 	Fact string `json:"fact"`
 }
 
-// Result is the strictly typed JSON the agent must emit on stdout.
+// Result is assembled from the final reply, native tools and server-owned facts.
 type Result struct {
-	Intent string `json:"intent"`
-	Reply  string `json:"reply"`
+	// TargetBranch only changes the displayed proposal. Empty selects the repository default.
+	TargetBranch *string
+	SearchIssues bool
+	Action       string
+	CreateOnly   bool
+	Intent       string `json:"intent"`
+	Reply        string `json:"reply"`
 	// ScopeRestatement is optional chat text for a scope-ready confirmation reply.
 	ScopeRestatement string `json:"scope_restatement,omitempty"`
 	// DecisionMessageID / DecisionSenderOpenID point at the specific unhandled
@@ -243,11 +254,8 @@ func validIntent(s string) bool {
 //   - While a preflight notice is pending, complete requires a nonblank
 //     business difference paraphrased from a requester turn annotated
 //     AfterPreflight positioned at or before the decision turn;
-//     straightforward generic authorization-only phrases — single
-//     go-ahead formulas or punctuation-joined combinations of them — are
-//     refused (narrow static matching, no broad NLP), while the semantic
-//     sufficiency of the difference stays the model's judgment. The
-//     citation may be an earlier handled clarification. Both terminal
+//     the agent judges the business meaning in context.
+//     Both terminal
 //     decisions' turns must themselves be AfterPreflight — complete and
 //     cancel alike — on top of the existing decision authorization, which
 //     still applies unchanged.
@@ -343,36 +351,23 @@ func isWindowsDrivePath(p string) bool {
 	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
 }
 
-// preflightCitation verifies the pending-complete difference citation: it
-// must point at a requester turn annotated AfterPreflight positioned at or
-// before the decision turn (the cited turn may be an earlier handled
-// clarification while the decision turn carries the current authorization
-// to create). When the cited turn is a target branch directive, only its
-// business body past the directive line can ground a difference: an empty
-// body, a generic go-ahead body or a scope-confirmation body backs no
-// difference at all, however the model paraphrases it. Whether the
-// difference truly leaves the preflight conclusion uncovered remains the
-// model's judgment.
+// A branch selection is server metadata. The agent judges the business
+// difference in context. The service verifies who supplied it and when.
 func preflightCitation(res Result, req Request) error {
 	cited, err := locatePreflightCitation(res, req)
 	if err != nil {
 		return err
 	}
-	diff := strings.TrimSpace(res.PreflightDifference)
 	source := strings.TrimSpace(cited.Text)
 	if _, selected, _ := parseTargetBranch(source); selected {
-		line, _, _ := strings.Cut(source, "\n")
-		if strings.Contains(line, diff) {
+		line, body, _ := strings.Cut(source, "\n")
+		if strings.Contains(line, strings.TrimSpace(res.PreflightDifference)) {
 			return errors.New("target branch selection is only an Intake instruction")
 		}
-		_, body, _ := strings.Cut(source, "\n")
-		body = strings.TrimSpace(body)
-		if body == "" || isGenericAuthorizationExcerpt(body) || scopeConfirmation(body) {
-			return errors.New("a target branch directive without business content backs no difference")
-		}
+		source = strings.TrimSpace(body)
 	}
-	if scopeConfirmation(cited.Text) || isGenericAuthorizationExcerpt(cited.Text) || isGenericAuthorizationExcerpt(diff) {
-		return errors.New("pending complete difference is only a generic authorization phrase, not a business difference")
+	if source == "" && len(cited.Attachments) == 0 {
+		return errors.New("missing business content after preflight")
 	}
 	return nil
 }
@@ -398,7 +393,7 @@ func locatePreflightCitation(res Result, req Request) (Turn, error) {
 	}
 	decision := -1
 	for i, t := range req.Turns {
-		if t.MessageID == res.DecisionMessageID && t.SenderOpenID == res.DecisionSenderOpenID {
+		if !t.Handled && t.MessageID == res.DecisionMessageID && t.SenderOpenID == res.DecisionSenderOpenID {
 			decision = i
 			break
 		}
@@ -410,53 +405,6 @@ func locatePreflightCitation(res Result, req Request) (Turn, error) {
 		return Turn{}, errors.New("pending complete difference citation must not be later than the decision turn")
 	}
 	return req.Turns[cited], nil
-}
-
-// authorizationOnlyPhrases lists common go-aheads and acknowledgments
-// that carry no business content when matched as whole phrases.
-var authorizationOnlyPhrases = map[string]bool{
-	"开始": true, "开始吧": true, "好的": true, "好": true,
-	"可以": true, "可以了": true, "说完了": true, "同意": true,
-	"继续": true, "继续吧": true, "新建": true, "新建吧": true,
-	"按差异新建": true, "同意新建": true, "开工": true,
-	confirmIssueText: true,
-	"ok":             true, "okk": true, "okay": true, "ｏｋ": true, "go": true, "yes": true, "yeah": true, "yep": true,
-	// Short acks and interjections: as whole tokens these carry no
-	// business content and must never rescue a generic go-ahead excerpt.
-	"嗯": true, "嗯嗯": true, "嗯嗯嗯": true, "嗯呢": true, "嗯呐": true,
-	"哦": true, "哦哦": true, "哦好的": true, "喔": true, "噢": true,
-	"啊": true, "呀": true,
-	"行": true, "行吧": true, "行了": true, "行行": true,
-	"收到": true, "收到收到": true, "收到了": true,
-	"好嘞": true, "好滴": true, "好呀": true, "好啦": true, "好了": true,
-	"好的好的": true, "了解": true, "明白": true,
-}
-
-// isGenericAuthorizationExcerpt reports whether the trimmed difference is
-// only a plain authorization formula without any business content: either
-// a single go-ahead phrase, or a punctuation/whitespace-joined combination
-// of them ("好的，可以了，开始吧"). Every field must be a known go-ahead
-// formula for the excerpt to be rejected by this check.
-func isGenericAuthorizationExcerpt(diff string) bool {
-	// Keep the documented confirmation together across its internal space.
-	diff = strings.ReplaceAll(strings.ToLower(diff), documentedScopeConfirmation, confirmIssueText)
-	// Punctuation and whitespace are protocol noise (separators and
-	// decorations such as 「」 or ！); FieldsFunc drops the empty fields the
-	// separators would produce. The normalization is deliberately shallow
-	// and deterministic — no broad NLP — so a difference with any business
-	// wording keeps its original content and fails the generic-phrase match.
-	phrases := strings.FieldsFunc(diff, func(r rune) bool {
-		return unicode.IsPunct(r) || unicode.IsSpace(r) || strings.ContainsRune("`>~～👍👌✅\ufe0f", r)
-	})
-	if len(phrases) == 0 {
-		return true
-	}
-	for _, phrase := range phrases {
-		if !authorizationOnlyPhrases[phrase] {
-			return false
-		}
-	}
-	return true
 }
 
 // preflightAfterTurn reports whether a turn with the given id and sender
