@@ -478,6 +478,13 @@ func (c *TaskController) initialize() error {
 						return c.initFailure(fmt.Errorf("task %s actor %s has %d undelivered mailbox messages from an unclean hand-off; delivery cannot be replayed safely, inspect the actor and retry the resume", c.task.ID, actor.ID, uncertain))
 					}
 				}
+				if actor.ID == c.leadID {
+					raw, err := readLeadSubmission(rt.latest.LogPath)
+					if err != nil {
+						return c.initFailure(err)
+					}
+					rt.deferSteer = raw != ""
+				}
 				log, err := runlog.ResumeActorLog(c.config.LogRoot, c.task, actor, rt.latest)
 				if err != nil {
 					return c.initFailure(err)

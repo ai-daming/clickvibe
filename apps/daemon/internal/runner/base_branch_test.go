@@ -216,7 +216,7 @@ func TestTaskTargetDrivesCheckoutDeliveryAndApprovalResume(t *testing.T) {
 	ready := f.dispatch()
 	if ready.State != store.ReadyToMerge || ready.EffectiveBaseBranch != target ||
 		ready.ReviewedBaseSHA != targetTip || f.host.pr.BaseBranch != target || f.repo.BaseBranch != "main" ||
-		len(f.prompts) != 1 || !strings.Contains(f.prompts[0], "origin/"+target) {
+		len(f.prompts) != 1 || !strings.Contains(f.prompts[0], "You are the Lead for "+f.repo.Repo+" on "+target+".") {
 		t.Fatalf("task target did not propagate to checkout, Lead, delivery and review: %+v, PR base=%q", ready, f.host.pr.BaseBranch)
 	}
 	f.git(f.origin, "merge-base", "--is-ancestor", targetTip, ready.ReviewedSHA)

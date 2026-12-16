@@ -74,3 +74,64 @@ func TestLeadSubmissionPlainJSONCannotAuthorize(t *testing.T) {
 		t.Fatalf("Verdict.Status = %q, want done", closed.outcome.Verdict.Status)
 	}
 }
+
+func TestLeadSteerAfterDecisionBeforeCLIExit(t *testing.T) {
+	// Drive the controller in lockstep. No timer can let the CLI exit before
+	// a successful in-turn steer has reached the mailbox settlement path.
+	h := newDetachedControllerHarness(t, 0)
+	c := h.c
+	c.config.LogRoot = t.TempDir()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(c.initialize())
+	defer func() { check(c.hotDetach(h.ctx)) }()
+	check(c.dispatch())
+	lead := nextValue(t, h.ctx, h.lead)
+	nextValue(t, h.ctx, lead.initial)
+	rt := c.actors[c.leadID]
+	settleSend := func() {
+		for rt.operation != nil {
+			check(c.receive(nextValue(t, h.ctx, c.updates)))
+		}
+	}
+	settleSend()
+	original := rt.turn.ID
+	check(c.submitLeadDecision(original, validLeadSubmission))
+
+	const request = "Pause delivery and revise the result"
+	h.apply(t, "steer", request)
+	c.markMailDirty()
+	check(c.reloadTask())
+	check(c.dispatch())
+	settleSend()
+
+	pending, err := h.db.PendingActorMessages(h.ctx, h.task.ID, c.leadID)
+	check(err)
+	if len(lead.steers) != 0 || len(pending) != 1 {
+		t.Fatalf("instruction after decision: same-turn steers=%d, pending=%d, want 0 and 1", len(lead.steers), len(pending))
+	}
+	lead.settle(t, SessionEvent{Text: "Acknowledged, I will not deliver."})
+	for rt.turn != nil && rt.turn.ID == original {
+		check(c.receive(nextValue(t, h.ctx, c.updates)))
+	}
+	if c.result != nil {
+		t.Fatalf("late user steer lost: accepted stale %q from turn %d instead of asking the Lead again", c.result.Verdict.Status, c.result.LeadTurnID)
+	}
+	check(c.dispatch())
+	if rt.turn == nil || rt.turn.ID == original {
+		t.Fatal("new user instruction did not start a fresh Lead turn")
+	}
+	if !strings.Contains(nextValue(t, h.ctx, lead.initial), request) {
+		t.Fatal("new Lead turn did not receive the user's instruction")
+	}
+	settleSend()
+	pending, err = h.db.PendingActorMessages(h.ctx, h.task.ID, c.leadID)
+	check(err)
+	if len(pending) != 0 {
+		t.Fatal("delivered instruction remained pending after the new turn started")
+	}
+}

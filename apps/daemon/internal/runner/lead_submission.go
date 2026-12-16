@@ -85,5 +85,12 @@ func (c *TaskController) submitLeadDecision(turnID int64, message string) error 
 	if c.handoffRequested() || rt == nil || rt.turn == nil || rt.turn.ID != turnID || rt.stop != nil {
 		return errLeadSubmissionRejected
 	}
-	return saveLeadSubmission(rt.turn.LogPath, message)
+	if rt.operation != nil && rt.operation.kind == actorSteer {
+		return errLeadSubmissionRejected
+	}
+	if err := saveLeadSubmission(rt.turn.LogPath, message); err != nil {
+		return err
+	}
+	rt.deferSteer = true
+	return nil
 }
