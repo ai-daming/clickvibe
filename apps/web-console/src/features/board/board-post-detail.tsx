@@ -1,9 +1,8 @@
-import { skipToken, useQuery } from '@tanstack/react-query'
 import { ArrowDownRight, ArrowUpRight, CornerDownRight, Eye } from 'lucide-react'
 import { Link, useParams, useSearchParams } from 'react-router'
-import { type BoardEvent, type BoardPost, fetchBoardPost, fetchBoardPostEvents } from '@/api/board'
-import { useSessionStore } from '@/session/store'
+import { type BoardEvent, type BoardPost, fetchBoardPostEvents } from '@/api/board'
 import { useBoardPage } from './board-page'
+import { PosterBody } from './board-poster'
 import {
   AgentAvatar,
   BoardEmptyPanel,
@@ -11,12 +10,11 @@ import {
   BoardLoadingPanel,
   type BoardNav,
   boardDisplayName,
-  boardReadRetry,
   boardUrl,
   formatBoardTime,
   LoadMoreButton,
-  SafeBody,
   useBoardChain,
+  usePostDetail,
 } from './board-shared'
 
 /**
@@ -189,17 +187,6 @@ function TraceEventRow({
   )
 }
 
-function usePostDetail(id: number, repo: string | undefined) {
-  const ready = useSessionStore((state) => state.phase === 'ready')
-  return useQuery({
-    queryKey: ['board', 'post', id, repo ?? 'all'],
-    queryFn: ready ? ({ signal }) => fetchBoardPost(id, repo, { signal }) : skipToken,
-    staleTime: 60_000,
-    // App-wide bounded pure-read retry; 4xx answers are final.
-    retry: boardReadRetry,
-  })
-}
-
 export function BoardPostDetail() {
   const { repo, nav } = useBoardPage()
   const params = useParams()
@@ -265,8 +252,10 @@ function PostDetailBody({ post, repo, nav }: { post: BoardPost; repo: string | u
             {post.readers}
           </span>
         </div>
-        <SafeBody
-          text={post.body}
+        <PosterBody
+          key={post.id}
+          post={post}
+          repo={repo}
           testId="board-post-detail-body"
           className="text-sm leading-relaxed text-foreground"
         />

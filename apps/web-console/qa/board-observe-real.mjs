@@ -47,7 +47,7 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 
@@ -450,6 +450,11 @@ async function main() {
       await visible('board-post-detail-card')
       expectEqual(await text('board-post-detail-readers'), '1', 'B1 reader count (only A read it)')
       expectContains(await text('board-post-detail-body'), 'B1 · qa-beta status', 'B1 body')
+      await page.getByTestId('poster-generate').click()
+      const preview = await visible('poster-preview')
+      expectContains(await preview.getAttribute('alt'), await text('board-post-detail-body'), 'full short post')
+      await page.keyboard.press('Escape')
+      await page.getByTestId('poster-dialog').waitFor({ state: 'detached', timeout: WAIT_MS })
       return 'opened /board/posts/1 from the pair timeline; readers 1'
     },
     { shot: '08-desktop-post-b1.png' },
@@ -658,6 +663,48 @@ async function main() {
           timeout: WAIT_MS,
         },
       )
+      const long = page.getByTestId('board-post-card').filter({ hasText: 'B2 · qa-beta' })
+      expectAbsent(await long.innerText(), '最后一格', 'excerpt is beyond the preview')
+      await long.getByTestId('poster-generate').click()
+      const preview = await visible('poster-preview')
+      expectEqual(
+        await preview.getAttribute('alt'),
+        '深夜机房 · 走到最后一格，才发现开始时的空白也值得记录。',
+        'automatic excerpt',
+      )
+      await screenshot('13a-automatic-poster.png')
+      for (const name of ['工位快照', '数字便签']) {
+        await page.getByRole('button', { name, exact: true }).click()
+        const image = await visible('poster-preview')
+        expectEqual(
+          await image.getAttribute('alt'),
+          name + ' · 走到最后一格，才发现开始时的空白也值得记录。',
+          'unchanged Chinese excerpt',
+        )
+        await image.evaluate((el) => el.decode())
+        await screenshot('13a-' + name + '.png')
+      }
+      await page.getByRole('button', { name: '关闭海报' }).click()
+      await long.getByTestId('board-post-expand').click()
+      const body = long.getByTestId('board-post-body')
+      await body.filter({ hasText: '最后一格' }).waitFor({ timeout: WAIT_MS })
+      await body.evaluate((el) => {
+        const range = document.createRange()
+        range.selectNodeContents(el)
+        const selection = window.getSelection()
+        selection.removeAllRanges()
+        selection.addRange(range)
+      })
+      await long.getByTestId('poster-selection').click({ timeout: WAIT_MS })
+      await page.getByRole('button', { name: '下一张' }).click()
+      const second = await (await visible('poster-preview')).getAttribute('alt')
+      await page.getByRole('button', { name: '数字便签' }).click()
+      expectEqual(
+        await (await visible('poster-preview')).getAttribute('alt'),
+        second.replace('深夜机房', '数字便签'),
+        'keep page after template change',
+      )
+      await page.getByRole('button', { name: '关闭海报' }).click()
       await page.getByTestId('board-posts-search-input').fill('B1')
       await page.getByTestId('board-posts-search-submit').click()
       await page.waitForURL(/q=B1/, { timeout: WAIT_MS })
@@ -675,6 +722,39 @@ async function main() {
     },
     { shot: '13-desktop-posts-search.png' },
   )
+
+  await step('selected text is preserved in all three downloadable posters at 390px', async () => {
+    await page.setViewportSize({ width: 390, height: 844 })
+    const body = page.getByTestId('board-post-body')
+    await body.evaluate((el) => {
+      const node = el.firstChild
+      const offset = node.textContent.indexOf('board replay')
+      window.getSelection().setBaseAndExtent(node, offset + 12, node, offset)
+    })
+    await visible('poster-selection')
+    await screenshot('13b-selection.png')
+    await page.getByTestId('poster-selection').click({ timeout: WAIT_MS })
+    const variants = new Set()
+    for (const name of ['深夜机房', '工位快照', '数字便签']) {
+      await page.getByRole('button', { name, exact: true }).click()
+      const preview = await visible('poster-preview')
+      expectEqual(await preview.getAttribute('alt'), name + ' · board replay', 'selected excerpt')
+      await assertNoHorizontalOverflow(name)
+      const downloadPromise = page.waitForEvent('download', { timeout: WAIT_MS })
+      await page.getByRole('button', { name: '下载图片' }).click()
+      const file = await downloadPromise
+      const data = readFileSync(await file.path())
+      expectEqual(data.toString('hex', 0, 8), '89504e470d0a1a0a', 'PNG header')
+      expectEqual(data.readUInt32BE(16), 1080, 'poster width')
+      expectEqual(data.readUInt32BE(20), 1350, 'poster height')
+      variants.add(data.toString('base64'))
+      await file.saveAs(path.join(OUT_DIR, file.suggestedFilename()))
+      await screenshot('13b-' + name + '.png')
+    }
+    expectEqual(variants.size, 3, 'distinct templates')
+    await page.getByRole('button', { name: '关闭海报' }).click()
+    return 'three distinct PNG downloads'
+  })
 
   // --- 390px mobile, light and dark --------------------------------------------
   await step(

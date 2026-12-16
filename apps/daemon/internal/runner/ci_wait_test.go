@@ -36,8 +36,21 @@ func (c *scriptedClock) Now() time.Time {
 	return c.base.Add(c.jump)
 }
 
+// The scheduler cannot claim a parked task before its persisted due time,
+// even if the test has already prepared the next GitHub snapshot.
+func (f *strictFixture) claimDueCIWait(parked store.Task) store.Task {
+	f.t.Helper()
+	delay := time.Until(parked.WaitDue)
+	if parked.WaitDue.IsZero() || delay > time.Second {
+		f.t.Fatalf("unexpected CI recheck due time: %v", parked.WaitDue)
+	}
+	time.Sleep(delay)
+	return f.claimQueued()
+}
+
 func TestHostedCIWaitParksAndResumesWithoutRerunningReviewer(t *testing.T) {
 	f := newStrictFixture(t, "manual")
+	resumeLimit := f.engine.CIWaitLimit
 	f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "pending"}}
 	f.engine.CIPollInterval = time.Millisecond
 	f.engine.CIWaitLimit = 40 * time.Millisecond
@@ -91,10 +104,11 @@ func TestHostedCIWaitParksAndResumesWithoutRerunningReviewer(t *testing.T) {
 	// without a second Reviewer turn.
 	reviews := f.reviews
 	// Re-flip the same host instance the engine still reads.
+	f.engine.CIWaitLimit = resumeLimit // Only pending checks need the short parking window.
 	if flip, ok := f.engine.GitHub.(*flipHost); ok {
 		flip.host.set("green")
 	}
-	if err := f.engine.Run(f.ctx, f.claimQueued()); err != nil {
+	if err := f.engine.Run(f.ctx, f.claimDueCIWait(parked)); err != nil {
 		t.Fatalf("resumed run: %v", err)
 	}
 	final, err := f.db.Task(f.ctx, f.taskID)
@@ -365,7 +379,7 @@ func TestHostedCIWaitMixedEvidenceThenTerminalFailureHandsOffOnce(t *testing.T) 
 	// Terminal rollup failure on the resumed attempt: the existing handoff
 	// fires once and pauses for a human under the disabled rule.
 	f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "failed", rollup: rollup}}
-	if err := f.engine.Run(f.ctx, f.claimQueued()); err != nil {
+	if err := f.engine.Run(f.ctx, f.claimDueCIWait(parked)); err != nil {
 		t.Fatalf("terminal run: %v", err)
 	}
 	final, err := f.db.Task(f.ctx, f.taskID)
@@ -440,7 +454,7 @@ func TestHostedCIWaitEnabledRepairHandsOffOncePerFailure(t *testing.T) {
 		{Name: "lint", Status: "COMPLETED", Conclusion: "SUCCESS"},
 	}
 	f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "failed", rollup: terminal}}
-	if err := f.engine.Run(f.ctx, f.claimQueued()); err != nil {
+	if err := f.engine.Run(f.ctx, f.claimDueCIWait(parked)); err != nil {
 		t.Fatalf("terminal run: %v", err)
 	}
 	// The automatic repair reruns the review against the same terminal
@@ -537,9 +551,9 @@ func TestHostedCIWaitEscalationBounds(t *testing.T) {
 			f.engine.Now = clock.Now
 			f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "pending", rollup: tc.rollup,
 				clearRollupAfterReads: tc.clearRollupAfterReads}}
+			// The scripted clock triggers escalation. Keep the fixture's
+			// normal window so all scripted snapshots can be read before parking.
 			f.engine.CIPollInterval = time.Millisecond
-			// The scripted clock crosses the bound. Keep the normal fixture
-			// deadline so the fresh poll can observe the vanished rollup.
 			f.engine.CIWaitRecheck = func(int) time.Duration { return time.Millisecond }
 
 			task := f.claimQueued()
@@ -984,6 +998,7 @@ func (w *outageFetchWorktrees) FetchBase(ctx context.Context, repo config.Repo, 
 
 func TestHostedCIWaitSurvivesExternalOutageWithoutReset(t *testing.T) {
 	f := newStrictFixture(t, "manual")
+	resumeLimit := f.engine.CIWaitLimit
 	f.seedPR17()
 	f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "pending"}}
 	f.engine.CIPollInterval = time.Millisecond
@@ -1007,7 +1022,7 @@ func TestHostedCIWaitSurvivesExternalOutageWithoutReset(t *testing.T) {
 	// deferred approval must survive; the external overlay alone owns due.
 	outage := &outageFetchWorktrees{WorktreeManager: f.engine.Worktrees, failNext: true}
 	f.engine.Worktrees = outage
-	if err := f.engine.Run(f.ctx, f.claimQueued()); err != nil {
+	if err := f.engine.Run(f.ctx, f.claimDueCIWait(parked)); err != nil {
 		t.Fatalf("outage run: %v", err)
 	}
 	outaged, err := f.db.Task(f.ctx, f.taskID)
@@ -1058,10 +1073,11 @@ func TestHostedCIWaitSurvivesExternalOutageWithoutReset(t *testing.T) {
 	// Green with the same candidate: the deferred approval applies without
 	// a second Reviewer turn and the delivery reaches ready_to_merge.
 	reviews := f.reviews
+	f.engine.CIWaitLimit = resumeLimit // Green checks run the full local Git validation.
 	if flip, ok := f.engine.GitHub.(*flipHost); ok {
 		flip.host.set("green")
 	}
-	if err := f.engine.Run(f.ctx, f.claimQueued()); err != nil {
+	if err := f.engine.Run(f.ctx, f.claimDueCIWait(reparked)); err != nil {
 		t.Fatalf("green run: %v", err)
 	}
 	final, err := f.db.Task(f.ctx, f.taskID)

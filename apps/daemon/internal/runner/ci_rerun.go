@@ -793,7 +793,7 @@ func (e *Engine) claimCIRerunSend(ctx context.Context, task *store.Task, j *ciRe
 		if j.Adopted {
 			// Carry the adoption proof from the in-memory adopted journal
 			// when no park persisted it in between.
-			latest.PrevAttempt, latest.PrevRunID = j.PrevAttempt, j.PrevRunID
+			latest.PrevAttempt, latest.PrevRunID, latest.PrevFailedJobID = j.PrevAttempt, j.PrevRunID, j.PrevFailedJobID
 		}
 		latest.adoptTarget(target)
 		latest.Adopted = false
