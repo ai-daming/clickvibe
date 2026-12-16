@@ -383,7 +383,7 @@ func TestLeadDispatchDelegatesIndependentlyUsefulOutcomes(t *testing.T) {
 		}
 	}
 
-	worker := norm(workerAssignmentPrompt(WorkerSpec{Label: "outcome", Prompt: "Implement the outcome."}, config.Role{Backend: config.BackendPi, Model: "test"}))
+	worker := norm(workerAssignmentPrompt(WorkerSpec{Label: "outcome", Prompt: "Implement the outcome."}))
 	for _, want := range []string{
 		"implementation details and tests",
 		"coordinate interfaces directly with peer Workers",
@@ -435,7 +435,7 @@ func TestLeadPromptDocumentsTalkAndDelegatedEdits(t *testing.T) {
 // can talk to the Lead or a same-task peer mid-turn without suspending work.
 func TestWorkerAssignmentPromptDocumentsTeamAndTalk(t *testing.T) {
 	spec := WorkerSpec{Label: "talk", Prompt: "Implement the assignment."}
-	prompt := workerAssignmentPrompt(spec, config.Role{Backend: config.BackendPi, Model: "test"})
+	prompt := workerAssignmentPrompt(spec)
 	for _, want := range []string{
 		"The controller sends your initial team roster with this assignment",
 		"cv-worker team on demand",

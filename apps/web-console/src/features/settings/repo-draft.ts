@@ -1,5 +1,11 @@
 import type { RepoConfig } from '@/api/repos'
 
+interface Shape {
+  [field: string]: true | Shape
+}
+
+const roleFields = { backend: true, model: true, sandbox: true } satisfies Shape
+
 const hotFields = {
   enabled: true,
   merge_policy: true,
@@ -9,19 +15,11 @@ const hotFields = {
   required_label: true,
   github_comment_feedback: true,
   roles: {
-    lead: roleFields(),
-    worker: roleFields(),
-    reviewer: roleFields(),
+    lead: { ...roleFields, timeout_seconds: true, fetch_min_interval_seconds: true },
+    worker: roleFields,
+    reviewer: roleFields,
   },
 } satisfies Shape
-
-interface Shape {
-  [field: string]: true | Shape
-}
-
-function roleFields(): Shape {
-  return { backend: true, model: true, sandbox: true, delegate_pi: { provider: true, model: true } }
-}
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)

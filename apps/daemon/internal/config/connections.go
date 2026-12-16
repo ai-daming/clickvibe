@@ -1,8 +1,8 @@
 package config
 
-// Named model connections: top-level provider profiles that roles and the
-// intake agent select by name. Parsing and validation stay here; consumers
-// only ever see resolved, validated values.
+// Named model connections: top-level provider profiles that roles select by
+// name. Parsing and validation stay here; consumers only ever see resolved,
+// validated values.
 
 import (
 	"fmt"

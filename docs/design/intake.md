@@ -73,7 +73,7 @@ Daemon 接受确认时，同一事务保存**确认人、来源动作、当前�
 2. **停旧 Intake，启用新入口。** 切换时停止旧 Bridge 领取未建单工作，保留已发出 GitHub 写入的结果或待核对记录。随后启用 Daemon Intake 和转发版 Bridge，飞书与 Web Console 都从新会话开始。Bridge 沿用消息去重，只把切换后的新提需求事件建成 Intake。若上线受阻，可暂时关闭新需求入口，修复后恢复 Daemon 处理。
 3. **旧 Intake 直接结束。** 旧会话、授权和草稿留在原处。旧话题上的补充或确认不再启动建单，仍需办理的需求由提出人在飞书开新话题，或从 Web Console 新建。本次已确认后超时的旧需求也按此规则处理。已有 Issue 的话题绑定仍由 Bridge 用于执行通知。旧写入结果不明时先用原记录核对 GitHub，确认结果后再处理同一需求。[现有 Bridge 停机处理](https://github.com/ai-daming/clickvibe/blob/58dc3829/apps/feishu-bridge/internal/app/app.go#L235-L248) · [现有写入状态记录](https://github.com/ai-daming/clickvibe/blob/58dc3829/apps/feishu-bridge/internal/store/intake.go#L481-L490)
 
-模型和连接由 Daemon 的 `defaults.roles.lead` 和 `repos[].roles.lead` 决定。讨论支持 Pi、Codex 和 Claude Code。旧 `intake_agent` 的模型选择字段只用于读取旧配置，超时和 Git 获取间隔仍然生效。Bridge 无需模型配置。旧 Daemon 会话保留原记录和操作日志，外写未决时先对账。
+模型和连接由 Daemon 的 `defaults.roles.lead` 和 `repos[].roles.lead` 决定。讨论支持 Pi、Codex 和 Claude Code。讨论超时和 Git 拉取间隔也由 [Daemon 的 Lead 配置](daemon.md) 控制。Bridge 无需模型配置。旧 Daemon 会话保留原记录和操作日志，外写未决时先对账。
 
 **新飞书会话仍用原话题接收结果。** Bridge 复用已有的延后开话题和待投递机制。任务早于话题绑定被发现时，先等待 Daemon 的建单结果和原话题绑定，再投递执行消息。[现有延后建话题规则](https://github.com/ai-daming/clickvibe/blob/58dc3829/apps/feishu-bridge/internal/store/binding.go#L128-L169) · [现有延后任务续投](https://github.com/ai-daming/clickvibe/blob/58dc3829/apps/feishu-bridge/internal/bridge/stream.go#L784-L827)
 

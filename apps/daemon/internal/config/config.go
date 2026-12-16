@@ -85,29 +85,25 @@ type LoginProxy struct {
 	Provider string `json:"provider"`
 }
 
-// PiDelegate configures a Codex worker to act as a local supervisor that
-// invokes the Pi CLI inside its worktree for substantive edits and iterative
-// follow-up before reporting back to the Lead.
-type PiDelegate struct {
-	Provider string `json:"provider,omitempty"`
-	Model    string `json:"model,omitempty"`
-}
-
 // Role selects a backend/model pair for one agent role. Provider optionally
 // names a model_connections entry; it is only valid with a native backend
 // (pi/codex/claude) and requires a concrete model.
 type Role struct {
-	Backend    string      `json:"backend"`
-	Provider   string      `json:"provider,omitempty"`
-	Model      string      `json:"model"`
-	Sandbox    string      `json:"sandbox,omitempty"`
-	DelegatePi *PiDelegate `json:"delegate_pi,omitempty"`
+	Backend  string `json:"backend"`
+	Provider string `json:"provider,omitempty"`
+	Model    string `json:"model"`
+	Sandbox  string `json:"sandbox,omitempty"`
 	// FallbackModel optionally names a provider-qualified Pi backup model
 	// (for example "deepseek/deepseek-flash") that serves one failed
 	// inference when the primary is definitively rate limited. Only the
 	// worker role on the pi backend may configure it; omitted keeps the
 	// legacy single-model retry behavior.
 	FallbackModel string `json:"fallback_model,omitempty"`
+	// TimeoutSeconds and FetchMinIntervalSeconds are optional Lead timing
+	// overrides in seconds. Nil inherits, while an explicit 0 clears back to
+	// the runtime default. Only the lead role may configure them.
+	TimeoutSeconds          *int `json:"timeout_seconds,omitempty"`
+	FetchMinIntervalSeconds *int `json:"fetch_min_interval_seconds,omitempty"`
 }
 
 // Roles assigns backends to the three agent roles.
@@ -115,6 +111,20 @@ type Roles struct {
 	Lead     Role `json:"lead"`
 	Worker   Role `json:"worker"`
 	Reviewer Role `json:"reviewer"`
+}
+
+// rolesDoc is the input shape for a roles block. The legacy worker-only
+// delegate_pi member stays raw so existing files and stored overrides can be
+// read without validating or retaining it; other roles reject it as unknown.
+type rolesDoc struct {
+	Lead     Role      `json:"lead"`
+	Worker   workerDoc `json:"worker"`
+	Reviewer Role      `json:"reviewer"`
+}
+
+type workerDoc struct {
+	Role
+	LegacyDelegate json.RawMessage `json:"delegate_pi"`
 }
 
 // gitQueueFetchTimeout is an optional positive Go duration string (e.g.
@@ -292,7 +302,6 @@ type Config struct {
 	BoardEnabled         bool                       `json:"board_enabled"`
 	ControlToken         string                     `json:"-"`
 	Proxy                Proxy                      `json:"-"`
-	IntakeAgent          IntakeAgent                `json:"-"`
 	ModelConnections     map[string]ModelConnection `json:"model_connections,omitempty"`
 	LoginProxy           *LoginProxy                `json:"-"`
 	MaxConcurrentTasks   int                        `json:"max_concurrent_tasks"`
@@ -320,24 +329,24 @@ func (c Config) ExternalBackoffDelay(attempt int) time.Duration {
 // empty array: a nil slice means "not set" (inherit), while a non-nil slice
 // (including empty) replaces the inherited value.
 type defaultsDoc struct {
-	GHConfigDir               string   `json:"gh_config_dir,omitempty"`
-	BaseBranch                string   `json:"base_branch,omitempty"`
-	MergePolicy               string   `json:"merge_policy,omitempty"`
-	ProtectedPaths            []string `json:"protected_paths,omitempty"`
-	ProtectedBranches         []string `json:"protected_branches,omitempty"`
-	Enabled                   *bool    `json:"enabled,omitempty"`
-	MaxWorkersPerTask         *int     `json:"max_workers_per_task,omitempty"`
-	WorkerTurnTimeoutMinutes  *int     `json:"worker_turn_timeout_minutes,omitempty"`
-	WorktreeSetupCmd          *string  `json:"worktree_setup_cmd,omitempty"`
-	MaxReviewRounds           *int     `json:"max_review_rounds,omitempty"`
-	MaxCIRepairRounds         *int     `json:"max_ci_repair_rounds,omitempty"`
-	MaxConsecutiveDesignTrips *int     `json:"max_consecutive_design_trips,omitempty"`
-	LeadSessionResetTokens    *int     `json:"lead_session_reset_tokens,omitempty"`
-	RequiredLabel             *string  `json:"required_label,omitempty"`
-	RequireSpec               *bool    `json:"require_spec,omitempty"`
-	GitHubCommentFeedback     *bool    `json:"github_comment_feedback,omitempty"`
-	AuthorizedResponders      []string `json:"authorized_responders,omitempty"`
-	Roles                     *Roles   `json:"roles,omitempty"`
+	GHConfigDir               string    `json:"gh_config_dir,omitempty"`
+	BaseBranch                string    `json:"base_branch,omitempty"`
+	MergePolicy               string    `json:"merge_policy,omitempty"`
+	ProtectedPaths            []string  `json:"protected_paths,omitempty"`
+	ProtectedBranches         []string  `json:"protected_branches,omitempty"`
+	Enabled                   *bool     `json:"enabled,omitempty"`
+	MaxWorkersPerTask         *int      `json:"max_workers_per_task,omitempty"`
+	WorkerTurnTimeoutMinutes  *int      `json:"worker_turn_timeout_minutes,omitempty"`
+	WorktreeSetupCmd          *string   `json:"worktree_setup_cmd,omitempty"`
+	MaxReviewRounds           *int      `json:"max_review_rounds,omitempty"`
+	MaxCIRepairRounds         *int      `json:"max_ci_repair_rounds,omitempty"`
+	MaxConsecutiveDesignTrips *int      `json:"max_consecutive_design_trips,omitempty"`
+	LeadSessionResetTokens    *int      `json:"lead_session_reset_tokens,omitempty"`
+	RequiredLabel             *string   `json:"required_label,omitempty"`
+	RequireSpec               *bool     `json:"require_spec,omitempty"`
+	GitHubCommentFeedback     *bool     `json:"github_comment_feedback,omitempty"`
+	AuthorizedResponders      []string  `json:"authorized_responders,omitempty"`
+	Roles                     *rolesDoc `json:"roles,omitempty"`
 
 	// Repo is parsed only so we can reject it: the defaults block must not
 	// define a shared default repo identifier.
@@ -383,7 +392,19 @@ type hotOverrideDoc struct {
 	MaxConsecutiveDesignTrips *int            `json:"max_consecutive_design_trips,omitempty"`
 	RequiredLabel             *string         `json:"required_label,omitempty"`
 	GitHubCommentFeedback     *bool           `json:"github_comment_feedback,omitempty"`
-	Roles                     *Roles          `json:"roles,omitempty"`
+	Roles                     *rolesDoc       `json:"roles,omitempty"`
+}
+
+// legacyIntake is the private input shape for the retired top-level
+// intake_agent block. Only its two timing fields survive as Lead fallbacks;
+// backend/provider/model remain raw so obsolete values or types never enter
+// runtime configuration or trigger legacy validation.
+type legacyIntake struct {
+	Backend                 json.RawMessage `json:"backend,omitempty"`
+	Provider                json.RawMessage `json:"provider,omitempty"`
+	Model                   json.RawMessage `json:"model,omitempty"`
+	TimeoutSeconds          *int            `json:"timeout_seconds,omitempty"`
+	FetchMinIntervalSeconds *int            `json:"fetch_min_interval_seconds,omitempty"`
 }
 
 // rawDoc is the raw JSON document shape used during parsing.
@@ -394,7 +415,7 @@ type rawDoc struct {
 	Listen               string                     `json:"listen"`
 	BoardEnabled         bool                       `json:"board_enabled"`
 	Proxy                json.RawMessage            `json:"proxy,omitempty"`
-	IntakeAgent          IntakeAgent                `json:"intake_agent,omitempty"`
+	LegacyIntake         legacyIntake               `json:"intake_agent,omitempty"`
 	ModelConnections     map[string]ModelConnection `json:"model_connections,omitempty"`
 	LoginProxy           *LoginProxy                `json:"login_proxy,omitempty"`
 	MaxConcurrentTasks   *int                       `json:"max_concurrent_tasks"`
@@ -609,9 +630,11 @@ func Parse(data []byte) (Config, error) {
 		return Config{}, err
 	}
 	cfg.ModelConnections = conns
-	cfg.IntakeAgent, err = normalizeIntakeAgent(raw.IntakeAgent, cfg.ModelConnections)
-	if err != nil {
-		return Config{}, err
+	if err := validateSecondsPointer("intake_agent.timeout_seconds", raw.LegacyIntake.TimeoutSeconds); err != nil {
+		return Config{}, fmt.Errorf("config: %w", err)
+	}
+	if err := validateSecondsPointer("intake_agent.fetch_min_interval_seconds", raw.LegacyIntake.FetchMinIntervalSeconds); err != nil {
+		return Config{}, fmt.Errorf("config: %w", err)
 	}
 	cfg.LoginProxy = raw.LoginProxy
 	if err := validateLoginProxy(cfg.LoginProxy); err != nil {
@@ -630,7 +653,19 @@ func Parse(data []byte) (Config, error) {
 	// can resolve named providers without a second lookup path.
 	def.ModelConnections = cfg.ModelConnections
 
+	// Legacy intake timings are per-field lowest-priority Lead fallbacks:
+	// only inherit when neither defaults nor a repo override supplied a value.
+	if def.Roles.Lead.TimeoutSeconds == nil {
+		def.Roles.Lead.TimeoutSeconds = raw.LegacyIntake.TimeoutSeconds
+	}
+	if def.Roles.Lead.FetchMinIntervalSeconds == nil {
+		def.Roles.Lead.FetchMinIntervalSeconds = raw.LegacyIntake.FetchMinIntervalSeconds
+	}
+
 	// Validate defaults even if every repo supplies an override.
+	if err := validateRoleTimings(def.Roles); err != nil {
+		return Config{}, fmt.Errorf("config: defaults.%w", err)
+	}
 	if err := validateProtectedPaths(def.ProtectedPaths); err != nil {
 		return Config{}, fmt.Errorf("config: defaults.%w", err)
 	}
@@ -797,9 +832,9 @@ func applyDefaultsOverlay(dst *Repo, ov *defaultsDoc) {
 }
 
 // applyRolesOverlay sparsely merges role settings.
-func applyRolesOverlay(dst *Roles, ov *Roles) {
+func applyRolesOverlay(dst *Roles, ov *rolesDoc) {
 	applyRoleOverlay(&dst.Lead, ov.Lead)
-	applyRoleOverlay(&dst.Worker, ov.Worker)
+	applyRoleOverlay(&dst.Worker, ov.Worker.Role)
 	applyRoleOverlay(&dst.Reviewer, ov.Reviewer)
 }
 
@@ -839,33 +874,11 @@ func applyRoleOverlay(dst *Role, ov Role) {
 	if strings.TrimSpace(ov.Sandbox) != "" {
 		dst.Sandbox = strings.TrimSpace(ov.Sandbox)
 	}
-	if ov.DelegatePi != nil {
-		provider := strings.TrimSpace(ov.DelegatePi.Provider)
-		model := strings.TrimSpace(ov.DelegatePi.Model)
-		if provider == "" && model == "" {
-			// An explicit empty object opts out of a defaulted delegate_pi.
-			dst.DelegatePi = nil
-		} else {
-			merged := &PiDelegate{}
-			if dst.DelegatePi != nil {
-				*merged = *dst.DelegatePi
-			}
-			if provider != "" {
-				merged.Provider = provider
-			}
-			if model != "" {
-				merged.Model = model
-			}
-			dst.DelegatePi = merged
-		}
-	} else if backendChanged && dst.Backend != BackendCodex {
-		// Switching a repo's backend away from codex clears an inherited default
-		// delegate_pi unless the override explicitly specifies one.
-		dst.DelegatePi = nil
-	} else if dst.DelegatePi != nil {
-		// Clone inherited pointer so per-repo copies never alias defaults.
-		copied := *dst.DelegatePi
-		dst.DelegatePi = &copied
+	if ov.TimeoutSeconds != nil {
+		dst.TimeoutSeconds = ov.TimeoutSeconds
+	}
+	if ov.FetchMinIntervalSeconds != nil {
+		dst.FetchMinIntervalSeconds = ov.FetchMinIntervalSeconds
 	}
 }
 
@@ -931,6 +944,46 @@ func splitRepo(repo string) (string, string, bool) {
 	return s[:i], s[i+1:], true
 }
 
+const maxRoleTimeSeconds = int64((1<<63 - 1) / time.Second)
+
+func validateSecondsPointer(field string, value *int) error {
+	if value == nil {
+		return nil
+	}
+	if *value < 0 || int64(*value) > maxRoleTimeSeconds {
+		return fmt.Errorf("%s is outside the supported range", field)
+	}
+	return nil
+}
+
+func validateRoleTimings(roles Roles) error {
+	for _, entry := range []struct {
+		name string
+		role Role
+	}{
+		{"lead", roles.Lead},
+		{"worker", roles.Worker},
+		{"reviewer", roles.Reviewer},
+	} {
+		if entry.name != "lead" {
+			if entry.role.TimeoutSeconds != nil {
+				return fmt.Errorf("roles.%s.timeout_seconds is only supported on the lead role", entry.name)
+			}
+			if entry.role.FetchMinIntervalSeconds != nil {
+				return fmt.Errorf("roles.%s.fetch_min_interval_seconds is only supported on the lead role", entry.name)
+			}
+			continue
+		}
+		if err := validateSecondsPointer("roles.lead.timeout_seconds", entry.role.TimeoutSeconds); err != nil {
+			return err
+		}
+		if err := validateSecondsPointer("roles.lead.fetch_min_interval_seconds", entry.role.FetchMinIntervalSeconds); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // validateRepo validates a fully-resolved Repo configuration.
 func validateRepo(r Repo) error {
 	if err := validateRepoComponents(r.Repo); err != nil {
@@ -985,6 +1038,9 @@ func validateRepo(r Repo) error {
 	if r.LeadSessionResetTokens < 0 {
 		return fmt.Errorf("lead_session_reset_tokens must be >= 0")
 	}
+	if err := validateRoleTimings(r.Roles); err != nil {
+		return err
+	}
 	for _, entry := range []struct {
 		name string
 		role Role
@@ -1028,20 +1084,6 @@ func validateRepo(r Repo) error {
 				return fmt.Errorf("roles.worker.fallback_model %q must differ from roles.worker.model", ref)
 			}
 		}
-		if entry.role.DelegatePi != nil {
-			if entry.name != "worker" {
-				return fmt.Errorf("roles.%s.delegate_pi is only supported on the worker role", entry.name)
-			}
-			if entry.role.Backend != BackendCodex {
-				return fmt.Errorf("roles.worker.delegate_pi requires backend %q, got %q", BackendCodex, entry.role.Backend)
-			}
-			if err := validatePiDelegateToken("provider", entry.role.DelegatePi.Provider); err != nil {
-				return err
-			}
-			if err := validatePiDelegateToken("model", entry.role.DelegatePi.Model); err != nil {
-				return err
-			}
-		}
 	}
 	return nil
 }
@@ -1056,22 +1098,6 @@ func validateQualifiedModel(field, ref string) error {
 	for _, part := range []string{provider, model} {
 		if strings.ContainsFunc(part, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) {
 			return fmt.Errorf("%s %q contains unsupported whitespace or control characters", field, ref)
-		}
-	}
-	return nil
-}
-
-func validatePiDelegateToken(field, value string) error {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return fmt.Errorf("roles.worker.delegate_pi.%s is required", field)
-	}
-	for _, r := range value {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
-		case r == '-', r == '_', r == '.', r == '/', r == ':':
-		default:
-			return fmt.Errorf("roles.worker.delegate_pi.%s %q contains unsupported character %q", field, value, r)
 		}
 	}
 	return nil
@@ -1148,6 +1174,9 @@ func (r Repo) applyOverride(data []byte, updating bool) (Repo, RepoOverrideField
 	var ov hotOverrideDoc
 	if err := decodeConfig(data, &ov); err != nil {
 		return r, supplied, fmt.Errorf("config: parse repo override: %w", err)
+	}
+	if updating && ov.Roles != nil && ov.Roles.Worker.LegacyDelegate != nil {
+		return r, supplied, fmt.Errorf("config: repo override roles.worker.delegate_pi is no longer supported")
 	}
 	out := r
 	var branch string

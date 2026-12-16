@@ -48,9 +48,6 @@ func TestParseModelConnectionsRoles(t *testing.T) {
 	if roles.Lead.Provider != "zhipu" || roles.Worker.Provider != "zhipu" || roles.Reviewer.Provider != "deepseek" {
 		t.Fatalf("role providers not resolved: %+v", roles)
 	}
-	if cfg.IntakeAgent.Backend != IntakeBackendClaude || cfg.IntakeAgent.Provider != "zhipu" {
-		t.Fatalf("intake agent not resolved: %+v", cfg.IntakeAgent)
-	}
 }
 
 func TestParseLegacyConfigWithoutConnections(t *testing.T) {
@@ -67,9 +64,6 @@ func TestParseLegacyConfigWithoutConnections(t *testing.T) {
 		roles.Worker.Backend != BackendPi || roles.Worker.Model != "zai/glm-5.3-flash" ||
 		roles.Reviewer.Backend != BackendCodex || roles.Reviewer.Model != "default" {
 		t.Fatalf("legacy role defaults changed: %+v", roles)
-	}
-	if cfg.IntakeAgent.Backend != IntakeBackendPi || cfg.IntakeAgent.Provider != "" {
-		t.Fatalf("legacy intake defaults changed: %+v", cfg.IntakeAgent)
 	}
 }
 
@@ -226,26 +220,212 @@ func TestDefaultsOverlayClearsInheritedModelOnToolChange(t *testing.T) {
 	}
 }
 
-func TestIntakeAgentValidation(t *testing.T) {
+func TestLegacyIntakeDeprecatedFieldsAccepted(t *testing.T) {
 	base := `{"node_id":"n","state_dir":"/tmp/cv-x","model_connections":{"a":{"protocol":"%s","base_url":"https://api.example.com","credential_env":"K"}},"intake_agent":{"backend":"%s","provider":"a","model":"m"},"repos":[{"repo":"ai-daming/clickvibe"}]}`
-	if _, err := Parse([]byte(fmt.Sprintf(base, ProtocolAnthropicMessages, "claude"))); err != nil {
-		t.Fatalf("intake claude+anthropic: %v", err)
+	cases := []string{
+		fmt.Sprintf(base, ProtocolAnthropicMessages, "claude"),
+		fmt.Sprintf(base, ProtocolOpenAIResponses, "codex"),
+		fmt.Sprintf(base, ProtocolOpenAICompletions, "claude"),
+		`{"node_id":"n","state_dir":"/tmp/cv-x","intake_agent":{"backend":"pi","provider":"gone","model":"m"},"repos":[{"repo":"ai-daming/clickvibe"}]}`,
+		`{"node_id":"n","state_dir":"/tmp/cv-x","model_connections":{"a":{"protocol":"anthropic-messages","base_url":"https://api.example.com","credential_env":"K"}},"intake_agent":{"backend":"pi","provider":"a","model":"default"},"repos":[{"repo":"ai-daming/clickvibe"}]}`,
+		`{"node_id":"n","state_dir":"/tmp/cv-x","intake_agent":{"backend":123,"provider":null,"model":["not-a-string"]},"repos":[{"repo":"ai-daming/clickvibe"}]}`,
+		`{"node_id":"n","state_dir":"/tmp/cv-x","intake_agent":{"backend":{"x":1},"provider":false,"model":99},"repos":[{"repo":"ai-daming/clickvibe"}]}`,
 	}
-	if _, err := Parse([]byte(fmt.Sprintf(base, ProtocolOpenAIResponses, "codex"))); err != nil {
-		t.Fatalf("intake codex+responses: %v", err)
+	for i, data := range cases {
+		cfg, err := Parse([]byte(data))
+		if err != nil {
+			t.Fatalf("case %d: legacy intake deprecated fields must be ignored: %v", i, err)
+		}
+		lead := cfg.Repos[0].Roles.Lead
+		if lead.Backend != BackendCodex || lead.Model != "default" || lead.Provider != "" {
+			t.Fatalf("case %d: legacy intake overwrote lead: %+v", i, lead)
+		}
 	}
-	if _, err := Parse([]byte(fmt.Sprintf(base, ProtocolOpenAICompletions, "claude"))); err == nil || !strings.Contains(err.Error(), "requires protocol") {
-		t.Fatalf("intake protocol mismatch: err = %v", err)
+}
+
+func TestLegacyIntakeStillRejectsUnknownFields(t *testing.T) {
+	cases := []string{
+		`{"node_id":"n","state_dir":"/tmp/cv-x","intake_agent":{"backend":"pi","bogus":1},"repos":[{"repo":"ai-daming/clickvibe"}]}`,
+		`{"node_id":"n","state_dir":"/tmp/cv-x","intake_agent":{"backend":"pi"},"extra":1,"repos":[{"repo":"ai-daming/clickvibe"}]}`,
 	}
-	unknown := `{"node_id":"n","state_dir":"/tmp/cv-x","intake_agent":{"backend":"pi","provider":"gone","model":"m"},"repos":[{"repo":"ai-daming/clickvibe"}]}`
-	if _, err := Parse([]byte(unknown)); err == nil || !strings.Contains(err.Error(), "intake_agent.provider") {
-		t.Fatalf("intake unknown provider: err = %v", err)
+	for i, data := range cases {
+		if _, err := Parse([]byte(data)); err == nil || !strings.Contains(err.Error(), "unknown field") {
+			t.Fatalf("case %d: err = %v, want unknown field rejection", i, err)
+		}
 	}
-	defaultModel := `{"node_id":"n","state_dir":"/tmp/cv-x","model_connections":{"a":{"protocol":"anthropic-messages","base_url":"https://api.example.com","credential_env":"K"}},"intake_agent":{"backend":"pi","provider":"a","model":"default"},"repos":[{"repo":"ai-daming/clickvibe"}]}`
-	if _, err := Parse([]byte(defaultModel)); err == nil || !strings.Contains(err.Error(), "concrete model") {
-		t.Fatalf("intake default model: err = %v", err)
+}
+
+func TestLeadTimeSparsePriority(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+	cases := []struct {
+		name         string
+		legacy       string
+		defaults     string
+		repo         string
+		wantTimeout  *int
+		wantFetchMin *int
+	}{
+		{"legacy only", `{"timeout_seconds":10,"fetch_min_interval_seconds":20}`, ``, ``, intPtr(10), intPtr(20)},
+		{"defaults override timeout only", `{"timeout_seconds":10,"fetch_min_interval_seconds":20}`, `{"roles":{"lead":{"timeout_seconds":30}}}`, ``, intPtr(30), intPtr(20)},
+		{"repo override defaults per field", `{"timeout_seconds":10,"fetch_min_interval_seconds":20}`, `{"roles":{"lead":{"timeout_seconds":30,"fetch_min_interval_seconds":40}}}`, `{"lead":{"timeout_seconds":50}}`, intPtr(50), intPtr(40)},
+		{"defaults zero clears legacy", `{"timeout_seconds":10,"fetch_min_interval_seconds":20}`, `{"roles":{"lead":{"timeout_seconds":0}}}`, ``, intPtr(0), intPtr(20)},
+		{"repo zero clears inherited", `{"timeout_seconds":10,"fetch_min_interval_seconds":20}`, `{"roles":{"lead":{"timeout_seconds":30,"fetch_min_interval_seconds":40}}}`, `{"lead":{"timeout_seconds":0,"fetch_min_interval_seconds":0}}`, intPtr(0), intPtr(0)},
+		{"new values without legacy", ``, `{"roles":{"lead":{"fetch_min_interval_seconds":25}}}`, `{"lead":{"timeout_seconds":5}}`, intPtr(5), intPtr(25)},
+		{"unset everywhere", ``, ``, ``, nil, nil},
 	}
-	if _, err := normalizeIntakeAgent(IntakeAgent{Backend: "gemini"}, nil); err == nil || !strings.Contains(err.Error(), "must be pi, codex or claude") {
-		t.Fatalf("intake backend: err = %v", err)
+	for _, tc := range cases {
+		legacyJSON := ""
+		if tc.legacy != "" {
+			legacyJSON = `,"intake_agent":` + tc.legacy
+		}
+		defJSON := ""
+		if tc.defaults != "" {
+			defJSON = `,"defaults":` + tc.defaults
+		}
+		repoJSON := ""
+		if tc.repo != "" {
+			repoJSON = `,"roles":` + tc.repo
+		}
+		data := `{"node_id":"n","state_dir":"/tmp/cv-x"` + legacyJSON + defJSON +
+			`,"repos":[{"repo":"ai-daming/clickvibe"` + repoJSON + `}]}`
+		cfg, err := Parse([]byte(data))
+		if err != nil {
+			t.Fatalf("%s: parse: %v", tc.name, err)
+		}
+		lead := cfg.Repos[0].Roles.Lead
+		if !equalIntPtr(lead.TimeoutSeconds, tc.wantTimeout) {
+			t.Fatalf("%s: timeout = %s, want %s", tc.name, formatIntPtr(lead.TimeoutSeconds), formatIntPtr(tc.wantTimeout))
+		}
+		if !equalIntPtr(lead.FetchMinIntervalSeconds, tc.wantFetchMin) {
+			t.Fatalf("%s: fetch_min_interval = %s, want %s", tc.name, formatIntPtr(lead.FetchMinIntervalSeconds), formatIntPtr(tc.wantFetchMin))
+		}
+	}
+}
+
+func equalIntPtr(a, b *int) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func formatIntPtr(p *int) string {
+	if p == nil {
+		return "nil"
+	}
+	return fmt.Sprintf("%d", *p)
+}
+
+func TestLeadTimeValidation(t *testing.T) {
+	max := fmt.Sprintf("%d", maxRoleTimeSeconds)
+	over := fmt.Sprintf("%d", maxRoleTimeSeconds+1)
+	cases := []struct {
+		name string
+		data string
+		want string
+	}{
+		{"defaults negative timeout", `{"node_id":"n","state_dir":"/tmp/cv-x","defaults":{"roles":{"lead":{"timeout_seconds":-1}}},"repos":[{"repo":"ai-daming/clickvibe"}]}`, "defaults.roles.lead.timeout_seconds"},
+		{"defaults overflow fetch", `{"node_id":"n","state_dir":"/tmp/cv-x","defaults":{"roles":{"lead":{"fetch_min_interval_seconds":` + over + `}}},"repos":[{"repo":"ai-daming/clickvibe"}]}`, "defaults.roles.lead.fetch_min_interval_seconds"},
+		{"defaults invalid even when repo overrides", `{"node_id":"n","state_dir":"/tmp/cv-x","defaults":{"roles":{"lead":{"timeout_seconds":` + over + `}}},"repos":[{"repo":"ai-daming/clickvibe","roles":{"lead":{"timeout_seconds":10}}}]}`, "defaults.roles.lead.timeout_seconds"},
+		{"repo negative timeout", `{"node_id":"n","state_dir":"/tmp/cv-x","repos":[{"repo":"ai-daming/clickvibe","roles":{"lead":{"timeout_seconds":-1}}}]}`, "roles.lead.timeout_seconds"},
+		{"repo overflow fetch", `{"node_id":"n","state_dir":"/tmp/cv-x","repos":[{"repo":"ai-daming/clickvibe","roles":{"lead":{"fetch_min_interval_seconds":` + over + `}}}]}`, "roles.lead.fetch_min_interval_seconds"},
+		{"legacy negative timeout", `{"node_id":"n","state_dir":"/tmp/cv-x","intake_agent":{"timeout_seconds":-1},"repos":[{"repo":"ai-daming/clickvibe"}]}`, "intake_agent.timeout_seconds"},
+		{"legacy overflow fetch", `{"node_id":"n","state_dir":"/tmp/cv-x","intake_agent":{"fetch_min_interval_seconds":` + over + `},"repos":[{"repo":"ai-daming/clickvibe"}]}`, "intake_agent.fetch_min_interval_seconds"},
+	}
+	for _, tc := range cases {
+		_, err := Parse([]byte(tc.data))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: err = %v, want %q", tc.name, err, tc.want)
+		}
+	}
+	allowed := []string{
+		`{"node_id":"n","state_dir":"/tmp/cv-x","intake_agent":{"timeout_seconds":0,"fetch_min_interval_seconds":` + max + `},"repos":[{"repo":"ai-daming/clickvibe"}]}`,
+		`{"node_id":"n","state_dir":"/tmp/cv-x","defaults":{"roles":{"lead":{"timeout_seconds":0}}},"repos":[{"repo":"ai-daming/clickvibe","roles":{"lead":{"timeout_seconds":` + max + `,"fetch_min_interval_seconds":0}}}]}`,
+	}
+	for i, data := range allowed {
+		if _, err := Parse([]byte(data)); err != nil {
+			t.Fatalf("allowed case %d: parse: %v", i, err)
+		}
+	}
+}
+
+func TestNonLeadTimeFieldsRejected(t *testing.T) {
+	cases := []struct {
+		name string
+		data string
+		want string
+	}{
+		{"defaults worker timeout", `{"node_id":"n","state_dir":"/tmp/cv-x","defaults":{"roles":{"worker":{"timeout_seconds":1}}},"repos":[{"repo":"ai-daming/clickvibe"}]}`, "roles.worker.timeout_seconds is only supported on the lead role"},
+		{"defaults reviewer fetch", `{"node_id":"n","state_dir":"/tmp/cv-x","defaults":{"roles":{"reviewer":{"fetch_min_interval_seconds":0}}},"repos":[{"repo":"ai-daming/clickvibe"}]}`, "roles.reviewer.fetch_min_interval_seconds is only supported on the lead role"},
+		{"defaults worker invalid even with repo override", `{"node_id":"n","state_dir":"/tmp/cv-x","defaults":{"roles":{"worker":{"timeout_seconds":1}}},"repos":[{"repo":"ai-daming/clickvibe","roles":{"worker":{"timeout_seconds":2}}}]}`, "defaults.roles.worker.timeout_seconds"},
+		{"repo worker timeout", `{"node_id":"n","state_dir":"/tmp/cv-x","repos":[{"repo":"ai-daming/clickvibe","roles":{"worker":{"timeout_seconds":0}}}]}`, "roles.worker.timeout_seconds is only supported on the lead role"},
+		{"repo reviewer fetch", `{"node_id":"n","state_dir":"/tmp/cv-x","repos":[{"repo":"ai-daming/clickvibe","roles":{"reviewer":{"fetch_min_interval_seconds":5}}}]}`, "roles.reviewer.fetch_min_interval_seconds is only supported on the lead role"},
+	}
+	for _, tc := range cases {
+		_, err := Parse([]byte(tc.data))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: err = %v, want %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+func TestLeadTimeAPIOverride(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+	base := `{"node_id":"n","state_dir":"/tmp/cv-x","defaults":{"roles":{"lead":{"timeout_seconds":30,"fetch_min_interval_seconds":40}}},"repos":[{"repo":"ai-daming/clickvibe"}]}`
+	cfg, err := Parse([]byte(base))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	repo := cfg.Repos[0]
+	cases := []struct {
+		name      string
+		override  string
+		wantTime  *int
+		wantFetch *int
+	}{
+		{"sparse timeout", `{"roles":{"lead":{"timeout_seconds":60}}}`, intPtr(60), intPtr(40)},
+		{"sparse fetch", `{"roles":{"lead":{"fetch_min_interval_seconds":70}}}`, intPtr(30), intPtr(70)},
+		{"explicit zero clears", `{"roles":{"lead":{"timeout_seconds":0,"fetch_min_interval_seconds":0}}}`, intPtr(0), intPtr(0)},
+	}
+	for _, tc := range cases {
+		changed, err := repo.WithOverride([]byte(tc.override))
+		if err != nil {
+			t.Fatalf("%s: override: %v", tc.name, err)
+		}
+		lead := changed.Roles.Lead
+		if !equalIntPtr(lead.TimeoutSeconds, tc.wantTime) || !equalIntPtr(lead.FetchMinIntervalSeconds, tc.wantFetch) {
+			t.Fatalf("%s: got (%s, %s), want (%s, %s)", tc.name,
+				formatIntPtr(lead.TimeoutSeconds), formatIntPtr(lead.FetchMinIntervalSeconds),
+				formatIntPtr(tc.wantTime), formatIntPtr(tc.wantFetch))
+		}
+	}
+	legacyCfg, err := Parse([]byte(`{"node_id":"n","state_dir":"/tmp/cv-x","intake_agent":{"timeout_seconds":10,"fetch_min_interval_seconds":20},"repos":[{"repo":"ai-daming/clickvibe"}]}`))
+	if err != nil {
+		t.Fatalf("parse legacy: %v", err)
+	}
+	cleared, err := legacyCfg.Repos[0].WithOverride([]byte(`{"roles":{"lead":{"timeout_seconds":0}}}`))
+	if err != nil {
+		t.Fatalf("clear legacy via override: %v", err)
+	}
+	if !equalIntPtr(cleared.Roles.Lead.TimeoutSeconds, intPtr(0)) || !equalIntPtr(cleared.Roles.Lead.FetchMinIntervalSeconds, intPtr(20)) {
+		t.Fatalf("override after legacy: got (%s, %s), want (0, 20)",
+			formatIntPtr(cleared.Roles.Lead.TimeoutSeconds), formatIntPtr(cleared.Roles.Lead.FetchMinIntervalSeconds))
+	}
+
+	over := fmt.Sprintf("%d", maxRoleTimeSeconds+1)
+	invalid := []struct {
+		name     string
+		override string
+		want     string
+	}{
+		{"negative timeout", `{"roles":{"lead":{"timeout_seconds":-1}}}`, "roles.lead.timeout_seconds"},
+		{"overflow fetch", `{"roles":{"lead":{"fetch_min_interval_seconds":` + over + `}}}`, "roles.lead.fetch_min_interval_seconds"},
+		{"worker timeout", `{"roles":{"worker":{"timeout_seconds":1}}}`, "roles.worker.timeout_seconds is only supported on the lead role"},
+		{"reviewer fetch", `{"roles":{"reviewer":{"fetch_min_interval_seconds":1}}}`, "roles.reviewer.fetch_min_interval_seconds is only supported on the lead role"},
+	}
+	for _, tc := range invalid {
+		if _, err := repo.WithOverride([]byte(tc.override)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: err = %v, want %q", tc.name, err, tc.want)
+		}
 	}
 }

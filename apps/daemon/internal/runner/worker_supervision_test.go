@@ -16,48 +16,31 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
-func TestWorkerAssignmentPromptDelegatePi(t *testing.T) {
+func TestWorkerAssignmentPromptDirectTask(t *testing.T) {
 	spec := WorkerSpec{
 		Label:  "slots",
 		Prompt: "Implement slot query support.",
 	}
-
-	codexWithPi := workerAssignmentPrompt(spec, config.Role{
-		Backend: config.BackendCodex,
-		Model:   "default",
-		DelegatePi: &config.PiDelegate{
-			Provider: "zai-coding-cn",
-			Model:    "glm-5.3-flash",
-		},
-	})
+	prompt := workerAssignmentPrompt(spec)
 	for _, want := range []string{
-		"Local Pi sub-execution protocol:",
-		"pi --provider zai-coding-cn --model glm-5.3-flash -p --",
-		"pi --continue --provider zai-coding-cn --model glm-5.3-flash -p --",
-		"Run full-suite regressions and long -race loops yourself after Pi exits.",
-		"split the work into 2-3 short, scoped Pi calls",
-		"exit 130 or 124",
-		"no background Pi child process remains running",
+		"Implement slot query support.",
+		"Implement only this assignment in your detached worktree.",
+		"Own repository investigation, implementation details and tests",
+		"Run targeted checks, commit the verified changes in your worktree",
 	} {
-		if !strings.Contains(codexWithPi, want) {
-			t.Fatalf("expected Codex-supervised Pi prompt to contain %q, got:\n%s", want, codexWithPi)
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("worker prompt missing direct-task guidance %q, got:\n%s", want, prompt)
 		}
 	}
-
-	plainPi := workerAssignmentPrompt(spec, config.Role{
-		Backend: config.BackendPi,
-		Model:   "zai-coding-cn/glm-5.3-flash",
-	})
-	if strings.Contains(plainPi, "Local Pi sub-execution protocol:") {
-		t.Fatalf("plain Pi worker prompt must not include Codex supervision protocol:\n%s", plainPi)
-	}
-
-	plainCodex := workerAssignmentPrompt(spec, config.Role{
-		Backend: config.BackendCodex,
-		Model:   "default",
-	})
-	if strings.Contains(plainCodex, "Local Pi sub-execution protocol:") {
-		t.Fatalf("plain Codex worker prompt without delegate_pi must not include Pi protocol:\n%s", plainCodex)
+	for _, stale := range []string{
+		"Local Pi sub-execution protocol:",
+		"pi --provider",
+		"pi --continue",
+		"split the work into 2-3 short, scoped Pi calls",
+	} {
+		if strings.Contains(prompt, stale) {
+			t.Fatalf("worker prompt retained second-level Pi delegation %q:\n%s", stale, prompt)
+		}
 	}
 }
 
