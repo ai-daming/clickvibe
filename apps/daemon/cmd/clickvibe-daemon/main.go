@@ -284,6 +284,11 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 			return runner.NewSessionDriverWithCLI(*agent), nil
 		},
 	}
+	// Review-phase CI rerun gateway (#517): wired in production with the
+	// same github.Client and repo resolver as every other boundary. Inert
+	// until a repo carries an enabled ci_rerun policy; see docs/design/
+	// daemon.md §5.1.
+	wireCIRerun(engine, client, repos.Resolve)
 	gitQueue := newGitMergeQueue(db, cfg, worktrees)
 	gitQueue.LogRoot = cfg.LogRoot
 	gitQueue.BeginPublish = engine.BeginGitQueuePublish
@@ -571,4 +576,15 @@ func controlHandler(apiHandler http.Handler) http.Handler {
 		}
 		ui.ServeHTTP(w, r)
 	})
+}
+
+// wireCIRerun attaches the review-phase CI rerun gateway (#517) to the
+// engine. Production passes the same live github.Client and repo resolver
+// every other engine boundary uses. The gateway is inert for any repository
+// without an enabled ci_rerun policy (the policy check rejects before any
+// request), so the shipped default configuration — no ci_rerun policy
+// anywhere — preserves the original flow exactly; see docs/design/daemon.md
+// §5.1 for the full state-machine guarantees.
+func wireCIRerun(engine *runner.Engine, client *github.Client, resolve func(context.Context, string) (config.Repo, error)) {
+	engine.CIRerun = runner.NewCIRerunGateway(client, resolve)
 }

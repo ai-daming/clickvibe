@@ -60,11 +60,12 @@ func fixedFirstRoundFixtures() (config.Repo, issue.Issue, merge.PullRequest, sto
 
 // First-round Lead and Reviewer prompts must remain byte-for-byte identical
 // to before continued-round context was added. The digests below were captured
-// from the unmodified prompts on commit 6c8c3bfd for fixedFirstRoundFixtures.
+// from the unmodified prompts on commit 6c8c3bfd for fixedFirstRoundFixtures;
+// the Lead digests were re-captured for the #517 daemon-ownership wording.
 func TestFirstRoundPromptsByteIdentical(t *testing.T) {
 	const (
-		wantLeadNoReview   = "b28b2d9c3b5dccf5212559c7f24385d6a15d59eaf5dc1385dae65767a638aeac"
-		wantLeadWithReview = "e1fc0d4feae506b345e3b074afe88ae020bccdd9b96a5ccdd206cfd507d0ffe8"
+		wantLeadNoReview   = "f7ac5709a82b01cf7956705fa3c071a824ed253bd991f7dd4061340514205c42"
+		wantLeadWithReview = "4228f74e0ed51a5bfc06e9d94750e3067f4bedae0883f6a17905aa5240c82f3a"
 		wantRevOrdinary    = "056aaffcf7acb2c20d70a65c925f14ba8d0568892b44c54e2424e3a1df473d7b"
 		wantRevPartial     = "912d521dd3ad8c57491cd02599458ccd0900f2d9e0898963898b3d1e506c4583"
 	)

@@ -265,6 +265,10 @@ type Repo struct {
 	ModelConnections map[string]ModelConnection `json:"-"`
 
 	GitMergeQueue *GitMergeQueue `json:"git_merge_queue,omitempty"`
+
+	// CIRerun carries the trusted operator opt-in for bounded GitHub Actions
+	// reruns (#517). Nil or disabled everywhere is the default: no reruns.
+	CIRerun *CIRerunPolicy `json:"ci_rerun,omitempty"`
 }
 
 // ValidateStartup requires the API token for serving and validates login_proxy.
@@ -340,6 +344,8 @@ type defaultsDoc struct {
 	Repo string `json:"repo,omitempty"`
 
 	GitMergeQueue *GitMergeQueue `json:"git_merge_queue,omitempty"`
+
+	CIRerun *CIRerunPolicy `json:"ci_rerun,omitempty"`
 }
 
 // ErrInvalidMaxActiveTasks identifies a safe, field-specific validation error.
@@ -782,6 +788,9 @@ func applyDefaultsOverlay(dst *Repo, ov *defaultsDoc) {
 	if ov.AuthorizedResponders != nil {
 		dst.AuthorizedResponders = ov.AuthorizedResponders
 	}
+	if ov.CIRerun != nil {
+		dst.CIRerun = ov.CIRerun
+	}
 	if ov.Roles != nil {
 		applyRolesOverlay(&dst.Roles, ov.Roles)
 	}
@@ -947,6 +956,9 @@ func validateRepo(r Repo) error {
 		return err
 	}
 	if err := validateProtectedBranches(r.ProtectedBranches); err != nil {
+		return err
+	}
+	if err := ValidateCIRerunPolicy(r.CIRerun); err != nil {
 		return err
 	}
 	if r.MaxWorkersPerTask <= 0 {
