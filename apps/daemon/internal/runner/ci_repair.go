@@ -89,15 +89,20 @@ func sameCIReview(current, observed *store.Task) bool {
 		current.ApprovedSHA == observed.ApprovedSHA && current.ReviewReport == observed.ReviewReport
 }
 
-func (e *Engine) resetCIRepair(ctx context.Context, task *store.Task) error {
-	if task.State != store.Reviewing || (task.CIRepairRounds == 0 && task.CIRerunJSON == "") {
+// Green settles the hosted rerun journal on both delivery paths. Queue
+// integration shares the repair budget and can still fail on this head.
+func (e *Engine) settleHostedCI(ctx context.Context, task *store.Task, repo config.Repo) error {
+	resetBudget := repo.GitMergeQueue == nil && task.CIRepairRounds != 0
+	if task.State != store.Reviewing || (!resetBudget && task.CIRerunJSON == "") {
 		return nil
 	}
 	current, err := e.Store.UpdateTask(ctx, task.ID, store.Reviewing, func(latest *store.Task) error {
 		if !sameCIReview(latest, task) {
 			return store.ErrConflict
 		}
-		latest.CIRepairRounds = 0
+		if repo.GitMergeQueue == nil {
+			latest.CIRepairRounds = 0
+		}
 		// Fresh green also settles an open rerun episode (#517): the journal
 		// is only meaningful while the episode is unresolved.
 		latest.CIRerunJSON = ""

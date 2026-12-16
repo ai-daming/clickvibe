@@ -39,6 +39,7 @@ func (q *fakeQueue) Submit(_ context.Context, req mergequeue.Request) (mergequeu
 // hosted-PR lifecycle read fails loudly: the queue landing must never form
 // or trust hosted merge evidence.
 type queueGitHub struct {
+	head       string
 	issueState string
 	issueReads int
 	closeCalls int
@@ -65,7 +66,8 @@ func (g *queueGitHub) GetPRLifecycle(context.Context, config.Repo, int) (merge.P
 }
 
 func (g *queueGitHub) GetPR(context.Context, config.Repo, int) (merge.PullRequest, error) {
-	return merge.PullRequest{}, errors.New("unexpected GetPR")
+	return merge.PullRequest{Number: 17, URL: "https://example.test/pull/17", State: "open",
+		HeadBranch: "clickvibe/issue-1", BaseBranch: "main", HeadSHA: g.head, ChecksGreen: true}, nil
 }
 func (g *queueGitHub) GetCommit(context.Context, config.Repo, string) (merge.Commit, error) {
 	return merge.Commit{}, errors.New("unexpected GetCommit")
@@ -152,7 +154,7 @@ func newQueueFixture(t *testing.T, policy string) *queueFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	host := &queueGitHub{issueState: "open"}
+	host := &queueGitHub{issueState: "open", head: landingHead}
 	queue := &fakeQueue{t: t, result: mergequeue.Result{Candidate: landingHead}}
 	repo := config.Repo{
 		Repo: "testorg/project", BaseBranch: "main", MergePolicy: policy,
@@ -934,5 +936,143 @@ func testQueueCheckAmbiguousTimeoutOrdinaryRepair(t *testing.T, diagnostic, stat
 	runs, err := os.ReadFile(os.Getenv("QUEUE_CHECK_RUNS"))
 	if err != nil || string(runs) != "run\n" {
 		t.Fatalf("repair replay reran the check: %q, %v", runs, err)
+	}
+}
+
+// Replay #520 with a real Git target. The host can change its result after
+// the Reviewer starts or only once the local integration command has passed.
+func TestQueueHostedCIGates(t *testing.T) {
+	for _, stage := range []string{"review", "publish"} {
+		for _, state := range []string{"failed", "pending"} {
+			t.Run(stage+"/"+state, func(t *testing.T) {
+				f := newQueueEndToEndFixture(t, "test -f readme.txt")
+				base := f.originBase()
+				f.repo.MaxCIRepairRounds = 0
+				f.engine.CIWaitLimit = 100 * time.Millisecond
+				f.engine.CIPollInterval = time.Millisecond
+				f.engine.CIWaitRecheck = func(int) time.Duration { return time.Nanosecond }
+				checks := &pendingHost{checks: "green"}
+				f.engine.GitHub = &flipHost{strictPRHost: f.host, host: checks}
+				queue := f.engine.MergeQueue.(*mergequeue.Queue)
+				publishes := 0
+				queue.BeforeManagedPublish = func(ctx context.Context, entry store.MergeQueueEntry) error {
+					publishes++
+					if stage == "publish" && publishes == 1 {
+						checks.set(state)
+					}
+					return f.engine.CheckQueuedReviewIssue(ctx, entry)
+				}
+				if stage == "review" {
+					checks.set("pending")
+					f.driftOnReview = func(int) bool { checks.set(state); return false }
+				}
+				var blocked store.Task
+				for i := 0; i < 4; i++ {
+					task := f.claimQueued()
+					f.taskID = task.ID
+					if err := f.engine.Run(f.ctx, task); err != nil {
+						t.Fatal(err)
+					}
+					var err error
+					blocked, err = f.db.Task(f.ctx, task.ID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if blocked.State != store.Queued || blocked.CIWait != nil {
+						break
+					}
+				}
+				if f.originBase() != base || f.host.issueCloseCalls != 0 || f.reviews != 1 || (stage == "review" && publishes != 0) || (stage == "publish" && publishes != 1) {
+					t.Fatalf("CI did not stop delivery: state=%s reviews=%d admissions=%d closed=%d", blocked.State, f.reviews, publishes, f.host.issueCloseCalls)
+				}
+				if state == "failed" {
+					if blocked.State != store.NeedsInput || blocked.ReviewedSHA != "" || blocked.CIWait != nil {
+						t.Fatalf("no CI failure handoff: %s %s", blocked.State, blocked.ReconcileReason)
+					}
+					return
+				}
+				if blocked.CIWait == nil || blocked.ResumeState != store.Reviewing {
+					t.Fatalf("missing CI wait: %s %s", blocked.State, blocked.ReconcileReason)
+				}
+				checks.set("green")
+				f.engine.GitHub = gitQueueIssueAdapter{f.host}
+				final := f.dispatch()
+				if final.State != store.Merged || f.reviews != 1 || f.host.issueCloseCalls != 1 || f.originBase() == base {
+					t.Fatalf("green resume: %s %s reviews=%d", final.State, final.ReconcileReason, f.reviews)
+				}
+			})
+		}
+	}
+}
+
+func TestQueueHostedCIFailureRepairsBeforePush(t *testing.T) {
+	f := newQueueEndToEndFixture(t, "test -f readme.txt")
+	base := f.originBase()
+	var first string
+	queue := f.engine.MergeQueue.(*mergequeue.Queue)
+	queue.BeforeManagedPublish = func(ctx context.Context, entry store.MergeQueueEntry) error {
+		if first == "" {
+			first = entry.Head
+			f.host.pr.ChecksGreen = false
+			f.host.pr.Checks = []merge.CheckEvidence{{Name: "apps-daemon", Status: "COMPLETED", Conclusion: "FAILURE"}}
+		}
+		return f.engine.CheckQueuedReviewIssue(ctx, entry)
+	}
+	f.onLeadEntry = func(call int, task store.Task) {
+		if call == 2 {
+			if task.CIRepairRounds != 1 || task.ReviewedSHA != "" || f.originBase() != base || f.host.issueCloseCalls != 0 {
+				t.Fatalf("bad failure handoff: rounds=%d reviewed=%s", task.CIRepairRounds, task.ReviewedSHA)
+			}
+			f.host.pr.ChecksGreen = true
+			f.host.pr.Checks = nil
+		}
+	}
+	final := f.dispatch()
+	if final.State != store.Merged || first == "" || final.ReviewedSHA == first || f.leadCalls != 2 || f.reviews != 2 || f.host.issueCloseCalls != 1 {
+		t.Fatalf("delivery state=%s reason=%s leads=%d reviews=%d", final.State, final.ReconcileReason, f.leadCalls, f.reviews)
+	}
+	if got := f.git(f.origin, "show", "refs/heads/main:readme.txt"); got != "fixed" {
+		t.Fatalf("landed content %q", got)
+	}
+}
+
+type queueGateHost struct {
+	*queueGitHub
+	pr  merge.PullRequest
+	err error
+}
+
+func (h queueGateHost) GetPR(context.Context, config.Repo, int) (merge.PullRequest, error) {
+	return h.pr, h.err
+}
+
+func TestQueueHostedCIFinalSnapshot(t *testing.T) {
+	f := newQueueFixture(t, "manual")
+	f.engine.ResolveRepo = func(context.Context, string) (config.Repo, error) { return f.repo, nil }
+	task := f.seedMergingTask(true)
+	entry := queueLaneEntry(f, task, store.MergeQueued)
+	pr, err := f.host.GetPR(f.ctx, f.repo, task.PRNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*queueGateHost)
+	}{
+		{"moved head", func(h *queueGateHost) { h.pr.HeadSHA = strings.Repeat("f", 40) }},
+		{"different target", func(h *queueGateHost) { h.pr.BaseBranch = "other" }},
+		{"closed", func(h *queueGateHost) { h.pr.State = "closed" }},
+		{"draft", func(h *queueGateHost) { h.pr.IsDraft = true }},
+		{"failed read", func(h *queueGateHost) { h.err = errors.New("connection refused\nAuthorization: Bearer fixture-secret") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := queueGateHost{queueGitHub: f.host, pr: pr}
+			tc.mutate(&host)
+			f.engine.GitHub = host
+			err := f.engine.CheckQueuedReviewIssue(f.ctx, entry)
+			if err == nil || errors.Is(err, mergequeue.ErrHostedChecksNotGreen) || strings.ContainsAny(err.Error(), "\n\r") || strings.Contains(err.Error(), "fixture-secret") || f.load().State != store.Merging {
+				t.Fatalf("invalid snapshot accepted or misrouted: %v", err)
+			}
+		})
 	}
 }

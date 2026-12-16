@@ -328,6 +328,11 @@ func driveUntilSettled(t *testing.T, f *strictFixture, id string, maxEntries int
 // ordinary fresh gates pass on re-entry without a second reviewer turn or
 // approval, the journal clears, and CIRepairRounds is never charged.
 func TestCIRerunResolvedKeepsApprovedReviewThroughFreshGates(t *testing.T) {
+	t.Run("hosted", func(t *testing.T) { checkResolvedReview(t, false) })
+	t.Run("queue", func(t *testing.T) { checkResolvedReview(t, true) })
+}
+
+func checkResolvedReview(t *testing.T, queued bool) {
 	fake := &fakeCIRerun{targets: []*ciRerunTarget{{OriginalAttempt: 2, FailedJobID: 99,
 		WorkflowPath: ".github/workflows/ci.yml", Step: "run tests",
 		RunURL: "https://ci.example.test/runs/42", SkippedEvidence: true}},
@@ -339,6 +344,9 @@ func TestCIRerunResolvedKeepsApprovedReviewThroughFreshGates(t *testing.T) {
 	f, host, agent, _, _ := startFailedCIReview(t, func(task *store.Task, head string) {
 		task.ReviewedSHA, task.ReviewReport, task.ApprovedSHA = head, "approved: ok", head
 	}, fake)
+	if queued {
+		f.repo.GitMergeQueue = &config.GitMergeQueue{Remote: "https://github.com/testorg/project.git", CheckCommand: "true"}
+	}
 	id := f.taskID
 	// Entry 1: real failure entry → one send → unproven pending → durable park.
 	parked, err := driveUntilSettled(t, f, id, 1)

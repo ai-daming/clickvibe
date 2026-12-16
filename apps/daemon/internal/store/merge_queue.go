@@ -339,6 +339,40 @@ func listMergeQueue(ctx context.Context, db *sql.DB, query string, args []any) (
 	return entries, rows.Err()
 }
 
+// ReturnMergeQueueToReview atomically retires the checked lane entry and
+// schedules fresh hosted CI for its exact reviewed head. Keep the verdict:
+// green can resume without a second review or another human approval.
+func (s *Store) ReturnMergeQueueToReview(ctx context.Context, entry MergeQueueEntry) error {
+	return s.Change(ctx, func(tx *Tx) error {
+		authorized, err := mergeQueueAuthorized(tx, entry)
+		if err != nil {
+			return err
+		}
+		if !authorized {
+			return ErrConflict
+		}
+		task, err := tx.Task(entry.TaskID)
+		if err != nil {
+			return err
+		}
+		if task.PendingEffect != "" {
+			return ErrConflict
+		}
+		result, err := tx.Exec("UPDATE merge_queue SET state=?,reason=? WHERE seq=? AND lane=? AND task_id=? AND head=? AND managed=1 AND state=?",
+			MergeRepair, mergeQueuePruneReason, entry.Seq, entry.Lane, entry.TaskID, entry.Head, MergeQueued)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return ErrConflict
+		}
+		task.State, task.ResumeState = Queued, Reviewing
+		return tx.SaveTask(&task)
+	})
+}
+
 // PruneMergeQueue moves every queued managed entry of the lane whose
 // authorizing task row is gone or no longer matches (id, reviewed_sha=head,
 // state merging, queued with resume_state merging, or parked at

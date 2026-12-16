@@ -208,8 +208,7 @@ type ReviewObservation struct {
 	Jobs         []string
 	Requirements []review.Requirement
 	// HostedChecksNotGreen reports pending or failing required hosted checks
-	// on the live candidate (!ChecksGreen || ChecksPending). Only the
-	// non-queue runner sets it; the native queue leaves it false.
+	// on the live candidate (!ChecksGreen || ChecksPending) for either delivery path.
 	HostedChecksNotGreen bool
 }
 

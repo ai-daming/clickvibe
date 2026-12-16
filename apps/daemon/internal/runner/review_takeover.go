@@ -139,11 +139,10 @@ func (e *Engine) CheckReviewTakeover(ctx context.Context, task store.Task, b sto
 	}
 	// #380: HITL rejects a takeover pass while the required hosted checks on
 	// the live candidate are pending or failing; changes_requested stays
-	// accepted so code feedback remains early. Queue repos never carry this
-	// flag: their combined CheckCommand replaces the hosted-CI baseline gate.
+	// accepted so code feedback remains early. Both delivery paths require green.
 	return store.ReviewObservation{TaskID: task.ID, Binding: b, Head: pr.HeadSHA, Jobs: pr.SuccessfulJobs(),
 		Requirements:         taskRequirements(&task, live.Body),
-		HostedChecksNotGreen: repo.GitMergeQueue == nil && (!pr.ChecksGreen || pr.ChecksPending)}, nil
+		HostedChecksNotGreen: !pr.ChecksGreen || pr.ChecksPending}, nil
 }
 
 func (e *Engine) restoreReviewerTakeover(ctx context.Context, task *store.Task, detail store.ReviewTakeover) error {

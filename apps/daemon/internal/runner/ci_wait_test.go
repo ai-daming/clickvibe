@@ -177,21 +177,30 @@ func (r flipRemote) MergePR(ctx context.Context, repo config.Repo, number int, s
 	return r.flip.strictPRHost.MergePR(ctx, repo, number, sha)
 }
 
-// guardedTimeoutHost controls where the guarded merge's reads hit the CI
-// poll window deadline: short-deadline contexts are the wait window, the
-// 30s task context is everything else.
+// controlledWindow fires a local deadline at a scripted I/O boundary.
+// The fixture's parent still enforces the real overall timeout.
+type controlledWindow struct{ context.Context }
+
+func (w controlledWindow) Err() error {
+	if context.Cause(w.Context) == context.DeadlineExceeded {
+		return context.DeadlineExceeded
+	}
+	return w.Context.Err()
+}
+
 type guardedTimeoutHost struct {
 	*flipHost
 	calls     atomic.Int64
 	blockFrom int64 // 1-based GetPR call number that blocks until deadline
 	blocked   chan struct{}
+	expire    func()
 }
 
 func (h *guardedTimeoutHost) GetPR(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
-	_, short := ctx.Deadline()
 	n := h.calls.Add(1)
-	if short && h.blockFrom > 0 && n >= h.blockFrom {
+	if h.blockFrom > 0 && n >= h.blockFrom {
 		h.blocked <- struct{}{}
+		h.expire()
 		<-ctx.Done()
 		return merge.PullRequest{}, fmt.Errorf("merge: get pr #%d under lock: %w", number, ctx.Err())
 	}
@@ -222,7 +231,11 @@ func newMergeWaitFixture(t *testing.T, label, checks string) (*strictFixture, *g
 	f.engine.GitHub = guarded
 	f.engine.Guard = merge.New(guardedRemote{h: guarded})
 	f.engine.CIPollInterval = time.Millisecond
-	f.engine.CIWaitLimit = 50 * time.Millisecond
+	f.engine.mergePollWindow = func(parent context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+		ctx, cancel := context.WithCancelCause(parent)
+		guarded.expire = func() { cancel(context.DeadlineExceeded) }
+		return controlledWindow{ctx}, func() { cancel(context.Canceled) }
+	}
 	f.engine.CIWaitRecheck = func(int) time.Duration { return time.Millisecond }
 	f.seedMergingAdmission(func(task *store.Task) {
 		task.Branch, task.PRNumber, task.PRURL = strictIssueBranch, 17, pr.URL
@@ -238,6 +251,9 @@ func TestMergeWaitExpiryWithoutPendingIsReadFault(t *testing.T) {
 	f, guarded := newMergeWaitFixture(t, "candidate", "pending")
 	guarded.blockFrom = 1 // the very first guard read times out
 	runErr := f.engine.Run(f.ctx, f.claimMerging())
+	if guarded.calls.Load() != 1 || len(guarded.blocked) != 1 {
+		t.Fatal("deadline missed the first guard read")
+	}
 	final, err := f.db.Task(f.ctx, f.taskID)
 	if err != nil {
 		t.Fatal(err)
@@ -254,7 +270,7 @@ func TestMergeWaitExpiryWithoutPendingIsReadFault(t *testing.T) {
 // confirmed pending parks the durable wait exactly like the timer path.
 func TestMergeWaitExpiryAfterPendingParks(t *testing.T) {
 	f, guarded := newMergeWaitFixture(t, "candidate", "pending")
-	guarded.blockFrom = 2 // first read confirms pending, second times out
+	guarded.blockFrom = 2
 	if err := f.engine.Run(f.ctx, f.claimMerging()); err != nil {
 		t.Fatalf("post-pending expiry run: %v", err)
 	}
@@ -266,6 +282,9 @@ func TestMergeWaitExpiryAfterPendingParks(t *testing.T) {
 		t.Fatalf("post-pending expiry landed as %s/%s reason=%q ci_wait=%+v",
 			final.State, final.ResumeState, final.ReconcileReason, final.CIWait)
 	}
+	if guarded.calls.Load() != 2 || len(guarded.blocked) != 1 {
+		t.Fatalf("deadline missed second guarded read: calls=%d blocked=%d", guarded.calls.Load(), len(guarded.blocked))
+	}
 	if final.PendingEffect != "" {
 		t.Fatalf("expiry park journaled an intent early: %q", final.PendingEffect)
 	}
@@ -276,13 +295,7 @@ func TestMergeWaitExpiryAfterPendingParks(t *testing.T) {
 // the journaled intent is preserved for reconcile.
 func TestMergeWaitExpiryAfterIntentKeepsReconcile(t *testing.T) {
 	f, _ := newMergeWaitFixture(t, "candidate", "green")
-	// The pre-write guard steps do real Git I/O: give them a comfortable
-	// window so the PUT is provably where the deadline lands.
-	f.engine.CIWaitLimit = 300 * time.Millisecond
-	// Wrap the guard's remote write: block until the CI window deadline so
-	// the write is cut after the intent journal committed.
-	// Wrap the guard's remote write: block until the CI window deadline so
-	// the write is cut after the intent journal committed.
+	// Expire the window inside the PUT, after the intent has committed.
 	f.engine.Guard = merge.New(timeoutMergeRemote{h: f.engine.GitHub.(*guardedTimeoutHost)})
 	// Run returns nil here: the indeterminate write routes to the ordinary
 	// reconcile pause, never to a CI wait park.
@@ -308,6 +321,7 @@ func (r timeoutMergeRemote) GetPR(ctx context.Context, repo config.Repo, number 
 }
 
 func (r timeoutMergeRemote) MergePR(ctx context.Context, repo config.Repo, number int, sha string) error {
+	r.h.expire()
 	<-ctx.Done()
 	return ctx.Err()
 }
@@ -524,7 +538,8 @@ func TestHostedCIWaitEscalationBounds(t *testing.T) {
 			f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "pending", rollup: tc.rollup,
 				clearRollupAfterReads: tc.clearRollupAfterReads}}
 			f.engine.CIPollInterval = time.Millisecond
-			f.engine.CIWaitLimit = 40 * time.Millisecond
+			// The scripted clock crosses the bound. Keep the normal fixture
+			// deadline so the fresh poll can observe the vanished rollup.
 			f.engine.CIWaitRecheck = func(int) time.Duration { return time.Millisecond }
 
 			task := f.claimQueued()
@@ -625,7 +640,8 @@ func TestMergeWaitsDurablyAndResumesThroughFullGuard(t *testing.T) {
 	}
 
 	// Green: the resumed attempt re-runs the guarded merge exactly once and
-	// finalizes the delivery.
+	// finalizes the delivery. Only the pending run needs a short poll window.
+	f.engine.CIWaitLimit = 5 * time.Second
 	f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "green"}}
 	f.engine.Guard = merge.New(flipRemote{flip: f.engine.GitHub.(*flipHost)})
 	if err := f.engine.Run(f.ctx, f.claimMerging()); err != nil {

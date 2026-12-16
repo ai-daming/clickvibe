@@ -489,3 +489,47 @@ func TestReplayConvergesOverPeerWaitAfterOneReclaim(t *testing.T) {
 		t.Fatalf("convergence must not republish: %d", git.publishCalls)
 	}
 }
+
+func TestHostedCIBlocksOnlyAffectedBatchEntry(t *testing.T) {
+	for _, replay := range []bool{false, true} {
+		name := "fresh"
+		if replay {
+			name = "proven absent"
+		}
+		t.Run(name, func(t *testing.T) {
+			q, git, _ := testQueue(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			blocked, _ := seedParkedQueueTask(t, q, 0)
+			entry, err := q.store.EnqueueMerge(ctx, store.MergeQueueEntry{Lane: blocked.Lane, TaskID: blocked.TaskID, Ref: blocked.Ref, Head: blocked.Head, Managed: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if replay {
+				if err := q.store.SetMergeQueueState(ctx, []store.MergeQueueEntry{entry}, store.MergeQueued, store.MergePublishing, git.tip, hexHead(git.tip+blocked.Head), ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			q.BeforeManagedPublish = func(_ context.Context, e store.MergeQueueEntry) error {
+				if e.TaskID == blocked.TaskID {
+					return ErrHostedChecksNotGreen
+				}
+				return nil
+			}
+			peer := testRequest(1)
+			want := hexHead(git.tip + peer.Head)
+			result, err := q.Submit(ctx, peer)
+			if err != nil || result.Candidate != want || git.publishCalls != 1 {
+				t.Fatalf("peer delivery: %+v writes=%d err=%v", result, git.publishCalls, err)
+			}
+			task, err := q.store.Task(ctx, blocked.TaskID)
+			if err != nil || task.State != store.Queued || task.ResumeState != store.Reviewing || task.ReviewedSHA != blocked.Head || task.CIRepairRounds != 0 {
+				t.Fatalf("lost CI handoff: %+v err=%v", task, err)
+			}
+			retired, err := q.store.MergeQueueEntry(ctx, blocked.Lane, blocked.TaskID)
+			if err != nil || !retired.AuthorizationRevoked() || retired.Candidate != "" {
+				t.Fatalf("stale admission: %+v err=%v", retired, err)
+			}
+		})
+	}
+}
