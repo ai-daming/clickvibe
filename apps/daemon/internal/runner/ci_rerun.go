@@ -416,7 +416,6 @@ func (e *Engine) driveCIRerun(ctx context.Context, task *store.Task, repo config
 				j.ObservedSends = j.Sends
 				j.Adopted = false
 				if err := e.saveCIRerunJournal(ctx, task, j); err != nil {
-					fmt.Printf("DBG red save err=%v\n", err)
 					return true, nil
 				}
 				if j.Sends >= ciRerunMaxSends {
@@ -435,6 +434,15 @@ func (e *Engine) driveCIRerun(ctx context.Context, task *store.Task, repo config
 				continue
 			default: // unproven: old attempt visible, pending, unknown, read error
 				if !j.ObsDeadline.IsZero() && !time.Now().Before(j.ObsDeadline) {
+					if j.Escalated {
+						// The episode already escalated once. A human resumed
+						// the task and the exact write is still unprovable:
+						// durably stop through the ordinary reconcile pause —
+						// never a second notice, another POST or the repair
+						// flow, and never an ungated reviewing row that would
+						// re-admit hot.
+						return e.stopResumedCIRerun(ctx, task, j, failure)
+					}
 					// Observation window exhausted without proof: pause with
 					// one escalation, never a second POST on this attempt.
 					return e.escalateCIRerun(ctx, task, j, failure,
@@ -910,6 +918,70 @@ func (e *Engine) releaseCIRerunSend(ctx context.Context, task *store.Task, j *ci
 		current.CIRerunJSON = encodeCIRerunJournal(latest)
 		return tx.SaveTask(&current)
 	})
+}
+
+// stopResumedCIRerun durably stops a resumed episode whose outstanding
+// send remains unprovable past its observation deadline. The episode has
+// already escalated once (exactly-once), so a second notice, another POST
+// or the repair flow are each out; leaving the reviewing row unchanged
+// would let the hot admission cycle relaunch the review forever. The
+// ordinary reconcile pause of the current phase is the existing stop
+// machinery: a single bounded redacted line naming the phase, the send
+// count and the unproven result, with /resume as the only action. The
+// journal — including the outstanding send — is preserved verbatim, so a
+// later proven observation or a fresh eligibility still settles it.
+func (e *Engine) stopResumedCIRerun(ctx context.Context, task *store.Task, j *ciRerunJournal, failure *ciFailure) (bool, error) {
+	err := e.Store.Change(ctx, func(tx *store.Tx) error {
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		if !sameCIReview(&current, task) {
+			return store.ErrConflict
+		}
+		latest := decodeCIRerunJournal(current.CIRerunJSON)
+		if latest == nil || !j.identityAccepted(latest) || !latest.Escalated {
+			// The episode moved or was never escalated: the winner owns it.
+			return errCIRerunDelegated
+		}
+		step := latest.Step
+		if step == "" {
+			step = "未知步骤"
+		}
+		runLink := latest.RunURL
+		if runLink == "" {
+			runLink = fmt.Sprintf("运行 %d", latest.RunID)
+		}
+		prompt := fmt.Sprintf(
+			"代码审查阶段（code review）的 CI 重跑结果仍无法确认：PR #%d，HEAD %s。已发起 %d 次重跑，最近一次结果在观测窗口内未能证实（%s，工作流 %s，步骤 %s，重跑入口 %s）。"+
+				"这是基础设施结果不可证，不计入代码修复轮次，也不会自动再次重跑；证据明确后可用 /resume 继续审查。",
+			latest.PRNumber, latest.HeadSHA, latest.Sends, failure.summary, latest.WorkflowPath, step, runLink)
+		// Journal verbatim: the outstanding send stays until positive
+		// evidence proves or retires it.
+		current.CIRerunJSON = encodeCIRerunJournal(latest)
+		current.State, current.ResumeState = store.Reconcile, store.Reviewing
+		current.ReconcileReason = prompt
+		current.ReconcileAction = ""
+		current.WaitDue = time.Time{}
+		if err := tx.SaveTask(&current); err != nil {
+			return err
+		}
+		if err := tx.NewReconcileAttention(current, prompt, nil); err != nil {
+			return err
+		}
+		*task = current
+		return nil
+	})
+	if errors.Is(err, errCIRerunDelegated) {
+		// Another path owns the episode: handled, never repair.
+		return true, nil
+	}
+	if err != nil {
+		// The durable row is unchanged; report the original cause rather
+		// than inventing a stop that never committed.
+		return false, nil
+	}
+	return true, nil
 }
 
 // escalateCIRerun performs the single targeted transactional escalation of

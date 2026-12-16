@@ -1260,3 +1260,102 @@ func TestCIRerunPreSendExternalAdvanceSettlesWithoutPost(t *testing.T) {
 		t.Fatalf("resolved row disturbed: %+v", row)
 	}
 }
+
+// TestCIRerunResumedEscalatedOutstandingUnknownStopsDurably reproduces the
+// resumed-unknown busy loop: after the exactly-once escalation, a human
+// /resume re-enters reviewing while the outstanding send stays unprovable
+// past its observation deadline. Before the fix the drive returned handled
+// with no durable change, so the hot admission cycle relaunched the review
+// forever. The fix stops through the ordinary reconcile pause: finite,
+// journal preserved, no second notice, no extra POST, no repair charge —
+// and a later proven observation still resolves the episode.
+func TestCIRerunResumedEscalatedOutstandingUnknownStopsDurably(t *testing.T) {
+	fake := &fakeCIRerun{targets: []*ciRerunTarget{{OriginalAttempt: 2, FailedJobID: 99, RunID: 42}}}
+	f, _, _, head, _ := startFailedCIReview(t, func(task *store.Task, _ string) {}, fake)
+	id := f.taskID
+	seedCIRerunOutstandingDeadline(t, f, head, 5*time.Second)
+	// Automatic escalation, exactly once: expire the window and drive.
+	journal := decodeCIRerunJournal(taskOf(t, f, id).CIRerunJSON)
+	journal.ObsDeadline = time.Now().Add(-time.Second)
+	if _, err := f.db.UpdateTask(f.ctx, id, store.Reviewing, func(task *store.Task) error {
+		task.CIRerunJSON = encodeCIRerunJournal(journal)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	row := taskOf(t, f, id)
+	if _, err := f.engine.rerunReviewCI(f.ctx, &row, f.repo,
+		&ciFailure{prNumber: 17, head: head, summary: "aggregate red"}); err != nil {
+		t.Fatalf("escalation drive = %v", err)
+	}
+	row = taskOf(t, f, id)
+	if row.State != store.NeedsInput {
+		t.Fatalf("escalated state = %s, want needs_input", row.State)
+	}
+	// Human resume: reviewing again, outstanding send unresolved, deadline
+	// long expired.
+	if _, err := f.db.UpdateTask(f.ctx, id, store.NeedsInput, func(task *store.Task) error {
+		task.State, task.ResumeState, task.WaitDue = store.Reviewing, store.Reviewing, time.Time{}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The pre-fix busy loop: every hot admission returned handled with the
+	// row left reviewing and ungated. After the fix the first admission
+	// durably stops through the reconcile pause.
+	for i := 0; i < 8; i++ {
+		row = taskOf(t, f, id)
+		handled, err := f.engine.rerunReviewCI(f.ctx, &row, f.repo,
+			&ciFailure{prNumber: 17, head: head, summary: "aggregate red"})
+		if !handled || err != nil {
+			t.Fatalf("iteration %d: handled=%v err=%v, want handled without repair routing", i, handled, err)
+		}
+		current := taskOf(t, f, id)
+		if current.State == store.Reviewing && current.WaitDue.IsZero() {
+			t.Fatalf("iteration %d left the row reviewing with no durable gate: busy loop", i)
+		}
+		if current.State != store.Reviewing {
+			break
+		}
+	}
+	row = taskOf(t, f, id)
+	if row.State != store.Reconcile || row.ResumeState != store.Reviewing {
+		t.Fatalf("stopped state = %s/%s, want reconcile/reviewing", row.State, row.ResumeState)
+	}
+	if got := fake.sendCount(); got != 0 {
+		t.Fatalf("stop path sent: %d, want exactly 0", got)
+	}
+	if got := fake.evaluateCount(); got != 0 {
+		t.Fatalf("stop path re-evaluated: %d evals", got)
+	}
+	stopped := decodeCIRerunJournal(row.CIRerunJSON)
+	if stopped == nil || stopped.Sends != 1 || stopped.ObservedSends != 0 || !stopped.Escalated {
+		t.Fatalf("stop lost the outstanding journal: %+v", stopped)
+	}
+	if row.ReconcileReason == "" {
+		t.Fatal("stop persisted no bounded reconcile reason")
+	}
+	// A subsequent human resume with a proven newer-attempt observation
+	// still resolves exactly: journal cleared, no extra POST.
+	if _, err := f.db.UpdateTask(f.ctx, id, store.Reconcile, func(task *store.Task) error {
+		task.State, task.ResumeState, task.ReconcileReason, task.WaitDue = store.Reviewing, store.Reviewing, "", time.Time{}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fake.mu.Lock()
+	fake.obs = []ciRerunObservation{{RunID: 42, Attempt: 3, Status: "success", CandidateGreen: true}}
+	fake.mu.Unlock()
+	row = taskOf(t, f, id)
+	handled, err := f.engine.rerunReviewCI(f.ctx, &row, f.repo,
+		&ciFailure{prNumber: 17, head: head, summary: "aggregate red"})
+	if !handled || err != nil {
+		t.Fatalf("proven resume = %v/%v, want handled", handled, err)
+	}
+	if row = taskOf(t, f, id); row.CIRerunJSON != "" {
+		t.Fatalf("proven observation kept the journal: %q", row.CIRerunJSON)
+	}
+	if got := fake.sendCount(); got != 0 {
+		t.Fatalf("proven resume sent: %d, want exactly 0", got)
+	}
+}
