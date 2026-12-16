@@ -348,26 +348,9 @@ func leadDeliveryHistoryContext(issueNumber int, history []store.TaskDeliveryRou
 	return b.String()
 }
 
-func workerAssignmentPrompt(spec WorkerSpec, role config.Role) string {
+func workerAssignmentPrompt(spec WorkerSpec) string {
 	prompt := spec.Prompt
 	prompt += "\n\nFor external I/O, error handling, retries or failure notifications, " + workerFailureChecks
-	if role.Backend == config.BackendCodex && role.DelegatePi != nil {
-		provider := strings.TrimSpace(role.DelegatePi.Provider)
-		model := strings.TrimSpace(role.DelegatePi.Model)
-		prompt += fmt.Sprintf(`
-
-Local Pi sub-execution protocol:
-- Act as the supervising subagent in this detached worktree.
-- Keep each Pi invocation small and focused on code edits plus minimal fast verification (targeted compile or single-test run):
-  pi --provider %s --model %s -p -- "<focused task brief>"
-- Run full-suite regressions and long -race loops yourself after Pi exits.
-- For multi-file or multi-step assignments, split the work into 2-3 short, scoped Pi calls instead of one oversized brief so a single call does not sit idle or hit command timeouts.
-- After each Pi call exits, inspect git status and git diff and run targeted checks yourself.
-- If gaps or test failures remain, drive short, surgical follow-ups with:
-  pi --continue --provider %s --model %s -p -- "<focused follow-up>"
-- If a Pi call times out or is interrupted (for example exit 130 or 124), inspect git status and git diff first to see what is already on disk, then send a smaller incremental pi --continue for the remaining gap instead of restarting the full brief from scratch.
-- Ensure no background Pi child process remains running before finishing. If Pi fails (rate limit, auth/network error, or non-zero exit), report the exact redacted cause instead of hiding it.`, provider, model, provider, model)
-	}
 	prompt += "\n\nTeam communication:\n- The controller sends your initial team roster with this assignment; use cv-worker team on demand for the latest members and states.\n- Use cv-worker talk lead --message TEXT (or --message-file PATH), or cv-worker talk WORKER_ID for a same-task peer, to send a free-form message on any topic (greetings, questions, notes). Replies are optional.\n- talk is ordinary conversation, not formal dispatch; formal send is Lead-only. Keep working while awaiting a reply; do not suspend your turn."
 	prompt += "\n\nImplement only this assignment in your detached worktree. Own repository investigation, implementation details and tests; coordinate interfaces directly with peer Workers via cv-worker talk as needed. You can edit any file it requires. Run targeted checks, commit the verified changes in your worktree and report the commit and results. The Lead integrates changes. The daemon owns GitHub writes and publication."
 	prompt += "\nFor reusable verification, commit and leave the worktree clean, note the full tested HEAD, run the actual command, then report from that same clean HEAD with cv-worker record --help. Declare all repository paths that the result covers, including material test inputs."

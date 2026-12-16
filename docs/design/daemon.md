@@ -182,9 +182,9 @@ Control API 始终启用，`listen` 默认是 `127.0.0.1:7857`，启动时从固
 
 `SIGHUP` 重载时校验该字段，显式正整数（包括 `2`）按配置值生效，从重载文件删除该字段后恢复默认值 `4`。取值非法时整个重载失败并报告字段和原因，Daemon 保留上一次生效值继续运行。调高上限会唤醒等待中的轮次，让它们竞争新增槽位。
 
-纯 Pi Worker 和 Lead 的 daemon 托管重试需要 Node 版 `@earendil-works/pi-coding-agent` 1.7.0（需要 Node ≥22.19），依赖该版本的 `agent_settled`、HTTP provider fetch 接口和运行时模块布局。如果版本或布局不支持，或者找不到 Node，daemon 会记录能力降级原因，并使用原 Pi 可执行文件直接启动 RPC。该模式仍计入轮次上限，重试由 Pi 自身处理。模型 HTTP 请求收到明确限流后最多尝试四次，三次等待分别为 250–499、500–999 和 1000–1999 毫秒。取消或超时会停止等待。认证失败、模型缺失和上下文溢出会立即失败。使用其他传输或未采用该 fetch 接口的 provider 没有这一层重试。已运行的旧会话接管后沿用原进程的重试行为。Codex 的 `delegate_pi` 继续使用原有配置和启动路径。
+Pi Worker 和 Lead 的 daemon 托管重试需要 Node 版 `@earendil-works/pi-coding-agent` 1.7.0（需要 Node ≥22.19），依赖该版本的 `agent_settled`、HTTP provider fetch 接口和运行时模块布局。如果版本或布局不支持，或者找不到 Node，daemon 会记录能力降级原因，并使用原 Pi 可执行文件直接启动 RPC。该模式仍计入轮次上限，重试由 Pi 自身处理。模型 HTTP 请求收到明确限流后最多尝试四次，三次等待分别为 250–499、500–999 和 1000–1999 毫秒。取消或超时会停止等待。认证失败、模型缺失和上下文溢出会立即失败。使用其他传输或未采用该 fetch 接口的 provider 没有这一层重试。已运行的旧会话接管后沿用原进程的重试行为。
 
-**Worker 可选备份模型（`roles.worker.fallback_model`）**：仅 Worker 角色、仅 `pi` 后端可配置，取值必须为 provider 限定的实体模型（如 Pi 1.7.0 自带目录中的 `deepseek/deepseek-flash`，官方接口为 `https://api.deepseek.com`，凭据沿用既有 Pi auth，由操作者在 daemon 环境提供 `DEEPSEEK_API_KEY`）。省略该字段时保持既有单模型重试行为不变；Lead、Reviewer、Intake 与 Codex 委托不受影响。启用后 daemon 通过 Pi 1.7.0 虚拟模型路由托管该 Worker：会话选择稳定命名虚拟路由，响应仍报告实际服务的实体模型。
+**Worker 可选备份模型（`roles.worker.fallback_model`）**：仅 Worker 角色、仅 `pi` 后端可配置，取值必须为 provider 限定的实体模型（如 Pi 1.7.0 自带目录中的 `deepseek/deepseek-flash`，官方接口为 `https://api.deepseek.com`，凭据沿用既有 Pi auth，由操作者在 daemon 环境提供 `DEEPSEEK_API_KEY`）。省略该字段时使用单模型重试。启用后 daemon 通过 Pi 1.7.0 虚拟模型路由托管该 Worker：会话选择稳定命名虚拟路由，响应仍报告实际服务的实体模型。
 
 分类器优先排除认证、模型、上下文与参数错误。明确限流（HTTP 429 或结构化智谱 `1302`）、配额耗尽或计费限制（如结构化 `1308`、`insufficient_quota`、`billing_hard_limit_reached`，或 HTTP 402/429 伴随配额或计费提示）会在**同一 Worker 身份、工作树、Pi 会话与轮次内**把失败的推理切换到备份一次。配额或计费错误不在原模型上重试，即使未启用备份也是如此。原轮次历史与工具结果对备份模型可见，失败的尝试按 Pi 原生恢复语义从投影中省略，已执行的副作用不重放。取消、中止或超时之后不切换；限流退避与等待期间取消照常停止并释放轮次名额。两条路由都受限时，通过既有 Lead 结果信箱只投递一次失败，携带两个模型引用和各自单行、限长、已脱敏的原因。
 
@@ -368,7 +368,7 @@ ORDER BY r.read_at, r.id, p.position;
 | 角色 | 典型模型 | 职责边界 |
 |---|---|---|
 | **`lead`**（单 Issue 总控） | 强模型（Codex / Gemini 4 Neon） | 领到 1 个 Issue + 1 个干净 `worktree` 后判断歧义、确定接口方案，负责协调、决策、集成和验证；所有源码与测试修复（包括极小冲突）都通过 `cv-worker` 委派给 Worker。Lead 可自由使用 `cv-worker talk` 沟通，只有接口或依赖等实质变化需主动通知受影响 Worker。集成验证后输出交付摘要和 PR 描述，由 Daemon 推分支和同步 PR；人工明确授权无需改动时可输出 `no_changes` 显式结单（§6.6）。 |
-| **`worker`**（便宜执行器） | 便宜管够模型（`pi` + `glm-5.3-flash` 等） | 由 Lead 通过 `cv-worker` 动态拉起，自动读取完整 Issue，在独立的完整 worktree 内按任务需要修改任意文件，完成具体编码/单测/修复，实时产出结构化日志并向 Lead 返回精简结果摘要。可用 `cv-worker talk lead` 或 `talk WORKER_ID` 与同任务对端自由沟通、协商接口或答复。 |
+| **`worker`**（执行者） | 仓库配置的 Worker 模型 | Lead 通过 `cv-worker` 派工。`roles.worker.backend` 指定的 CLI 直接接收完整 Issue，在独立 worktree 内按任务需要修改任意文件，完成编码、测试和修复，向 Lead 返回结果摘要。可用 `cv-worker talk lead` 或 `talk WORKER_ID` 与同任务对端自由沟通、协商接口或答复。 |
 | **`reviewer`**（独立门禁） | 强模型（全新上下文） | 加载 `skills/clickvibe-pr-analyze/`，在独立的可写 detached worktree 验证精确候选版本及 PR 元数据，输出三态决策。 |
 
 ### 6.2 Worker 调度与执行

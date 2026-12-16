@@ -1054,3 +1054,86 @@ func TestMaxConcurrentPiTurns(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkerDelegatePiLegacyConfigIgnored(t *testing.T) {
+	cfg, err := Parse([]byte(`{"node_id":"n","state_dir":"/s","intake_agent":{"timeout_seconds":45,"fetch_min_interval_seconds":12},
+		"defaults":{"roles":{"worker":{"backend":"codex","model":"default","delegate_pi":{"provider":"invalid; provider"}}}},
+		"repos":[{"repo":"acme/inherited"},{"repo":"acme/legacy-types","roles":{"worker":{"delegate_pi":[1,2,3]}}},
+			{"repo":"acme/pi","roles":{"worker":{"backend":"pi","model":"zai/glm-5.3-flash","fallback_model":"deepseek/deepseek-flash"}}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][3]string{
+		"acme/inherited":    {"codex", "default", ""},
+		"acme/legacy-types": {"codex", "default", ""},
+		"acme/pi":           {"pi", "zai/glm-5.3-flash", "deepseek/deepseek-flash"},
+	}
+	for repo, w := range want {
+		got, ok := cfg.FindRepo(repo)
+		if !ok || got.Roles.Worker.Backend != w[0] || got.Roles.Worker.Model != w[1] || got.Roles.Worker.FallbackModel != w[2] {
+			t.Fatalf("%s worker = %+v (ok=%v), want %v", repo, got.Roles.Worker, ok, w)
+		}
+	}
+	lead, _ := cfg.FindRepo("acme/inherited")
+	if lead.Roles.Lead.TimeoutSeconds == nil || *lead.Roles.Lead.TimeoutSeconds != 45 || lead.Roles.Lead.FetchMinIntervalSeconds == nil || *lead.Roles.Lead.FetchMinIntervalSeconds != 12 {
+		t.Fatalf("legacy intake Lead timings changed: %+v", lead.Roles.Lead)
+	}
+	if data, err := json.Marshal(cfg); err != nil || strings.Contains(string(data), "delegate_pi") {
+		t.Fatalf("config serialized delegate_pi: %s, err %v", data, err)
+	}
+}
+
+func TestWorkerLegacyDelegatePiOverride(t *testing.T) {
+	cfg, err := Parse([]byte(`{"node_id":"n","state_dir":"/s","repos":[{"repo":"acme/test","roles":{"worker":{"backend":"codex","model":"default"}}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := cfg.Repos[0]
+	for _, value := range []string{`{"provider":"zai-coding-cn","model":"glm-5.3-flash"}`, `null`, `"SECRET-DELEGATE-PI"`} {
+		payload := []byte(`{"roles":{"worker":{"model":"gpt-5","delegate_pi":` + value + `}}}`)
+		got, _, err := base.WithOverrideFields(payload)
+		if err != nil || got.Roles.Worker.Model != "gpt-5" || got.Roles.Worker.Backend != "codex" {
+			t.Fatalf("WithOverrideFields(%s) = %+v, err %v", value, got.Roles.Worker, err)
+		}
+		if data, err := json.Marshal(got); err != nil || strings.Contains(string(data), "delegate_pi") {
+			t.Fatalf("marshal legacy override: %s, err %v", data, err)
+		}
+		unchanged, _, err := base.WithOverrideUpdate(payload)
+		if err == nil || !strings.Contains(err.Error(), "delegate_pi") {
+			t.Fatalf("WithOverrideUpdate(%s) err = %v, want delegate_pi rejection", value, err)
+		}
+		for _, leaked := range []string{"zai-coding-cn", "glm-5.3-flash", "SECRET-DELEGATE-PI"} {
+			if strings.Contains(err.Error(), leaked) {
+				t.Fatalf("update error leaked %q: %q", leaked, err)
+			}
+		}
+		if unchanged.Roles.Worker != base.Roles.Worker {
+			t.Fatalf("rejected update changed worker role: %+v", unchanged.Roles.Worker)
+		}
+	}
+}
+
+func TestDelegatePiStrictRejections(t *testing.T) {
+	cfg, err := Parse([]byte(`{"node_id":"n","state_dir":"/s","repos":[{"repo":"a/b"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := cfg.Repos[0]
+	for _, tc := range []struct{ name, role string }{
+		{"lead delegate_pi", `"lead":{"delegate_pi":{}}`},
+		{"reviewer delegate_pi", `"reviewer":{"delegate_pi":null}`},
+		{"unknown worker field", `"worker":{"unexpected":true}`},
+	} {
+		roles := `"roles":{` + tc.role + `}`
+		payload := []byte(`{` + roles + `}`)
+		if _, err := Parse([]byte(`{"node_id":"n","state_dir":"/s","repos":[{"repo":"a/b",` + roles + `}]}`)); err == nil {
+			t.Errorf("%s: Parse accepted", tc.name)
+		}
+		if _, err := base.WithOverride(payload); err == nil {
+			t.Errorf("%s: WithOverride accepted", tc.name)
+		}
+		if _, _, err := base.WithOverrideUpdate(payload); err == nil {
+			t.Errorf("%s: WithOverrideUpdate accepted", tc.name)
+		}
+	}
+}

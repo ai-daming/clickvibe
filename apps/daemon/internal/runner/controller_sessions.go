@@ -64,8 +64,8 @@ type actorUpdate struct {
 
 // actorRole builds the runtime Role for a Lead or Worker actor, keeping its
 // persisted backend/model while preserving configured execution settings such
-// as Sandbox, DelegatePi and the Worker-only Pi fallback model when the
-// backend still matches the repo role.
+// as Sandbox and the Worker-only Pi fallback model when the backend still
+// matches the repo role.
 func (c *TaskController) actorRole(actor store.Actor) config.Role {
 	role := config.Role{Backend: actor.Backend, Model: actor.Model}
 	var configured config.Role
@@ -79,7 +79,6 @@ func (c *TaskController) actorRole(actor store.Actor) config.Role {
 	}
 	if configured.Backend == "" || configured.Backend == actor.Backend {
 		role.Sandbox = configured.Sandbox
-		role.DelegatePi = configured.DelegatePi
 		role.FallbackModel = configured.FallbackModel
 		// The provider rides with the same backend-match rule: a resumed
 		// session against a changed route is rejected by bindSessionRoute,

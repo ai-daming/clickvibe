@@ -1386,10 +1386,6 @@ func TestTaskControllerPropagatesRoleSandboxToLeadAndWorker(t *testing.T) {
 						Backend: config.BackendCodex,
 						Model:   "default",
 						Sandbox: config.SandboxDangerFullAccess,
-						DelegatePi: &config.PiDelegate{
-							Provider: "zai-coding-cn",
-							Model:    "glm-5.3-flash",
-						},
 					},
 				},
 			},
@@ -1413,9 +1409,6 @@ func TestTaskControllerPropagatesRoleSandboxToLeadAndWorker(t *testing.T) {
 	}
 	if workerCfg.Role.Sandbox != config.SandboxDangerFullAccess {
 		t.Fatalf("worker sessionConfig sandbox = %q, want %q", workerCfg.Role.Sandbox, config.SandboxDangerFullAccess)
-	}
-	if workerCfg.Role.DelegatePi == nil || workerCfg.Role.DelegatePi.Model != "glm-5.3-flash" {
-		t.Fatalf("worker sessionConfig DelegatePi = %+v, want preserved delegate_pi", workerCfg.Role.DelegatePi)
 	}
 
 	// An unresolved stored actor model keeps the repo default: no override.
@@ -1444,8 +1437,8 @@ func TestTaskControllerPropagatesRoleSandboxToLeadAndWorker(t *testing.T) {
 	mismatchedWorkerRT := &controllerActor{actor: store.Actor{
 		ID: "w-old", Role: "worker", Backend: config.BackendClaude, Model: "opus", WorktreePath: "/tmp/wold",
 	}}
-	if got := c.sessionConfig(mismatchedWorkerRT); got.Role.Sandbox != "" || got.Role.DelegatePi != nil {
-		t.Fatalf("mismatched backend must not inherit codex sandbox/delegate_pi: %+v", got.Role)
+	if got := c.sessionConfig(mismatchedWorkerRT); got.Role.Sandbox != "" {
+		t.Fatalf("mismatched backend must not inherit codex sandbox: %+v", got.Role)
 	}
 }
 

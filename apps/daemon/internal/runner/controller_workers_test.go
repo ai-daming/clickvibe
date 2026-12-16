@@ -454,7 +454,7 @@ func TestLeadWakeCarriesHandoffGuidance(t *testing.T) {
 // before finishing, because retention binds to the exact active turn.
 func TestWorkerAssignmentPromptDocumentsArtifactRetention(t *testing.T) {
 	spec := WorkerSpec{Label: "retain", Prompt: "Implement the assignment."}
-	prompt := workerAssignmentPrompt(spec, config.Role{Backend: config.BackendPi, Model: "test"})
+	prompt := workerAssignmentPrompt(spec)
 	for _, want := range []string{
 		"Before finishing, retain evidence that must outlive this worktree",
 		"cv-worker artifact-put --path PATH --name NAME",

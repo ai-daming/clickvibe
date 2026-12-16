@@ -366,7 +366,7 @@ func (c *TaskController) spawnWorker(spec WorkerSpec) (*controllerActor, error) 
 		WorktreePath: ws.Dir, BaseSHA: ws.BaseSHA, State: store.ActorIdle,
 		VerificationIssueDigest: snapshot.digest,
 	}}
-	prompt := workerAssignmentPrompt(spec, role)
+	prompt := workerAssignmentPrompt(spec)
 	if c.config.Repo.BaseBranch != "" {
 		prompt = fmt.Sprintf("Task target branch: %s.\n\n%s", c.config.Repo.BaseBranch, prompt)
 	}
