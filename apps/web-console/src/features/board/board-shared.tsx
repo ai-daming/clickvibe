@@ -1,12 +1,20 @@
-import { type QueryKey, useQuery, useQueryClient } from '@tanstack/react-query'
+import { type QueryKey, skipToken, useQuery, useQueryClient } from '@tanstack/react-query'
 import { RotateCw, SearchX, TriangleAlert } from 'lucide-react'
 import { type ComponentType, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router'
-import { BOARD_PAGE_LIMIT, type BoardEdge, type BoardEdgesQuery, type BoardList, fetchBoardEdges } from '@/api/board'
+import {
+  BOARD_PAGE_LIMIT,
+  type BoardEdge,
+  type BoardEdgesQuery,
+  type BoardList,
+  fetchBoardEdges,
+  fetchBoardPost,
+} from '@/api/board'
 import { DEFAULT_QUERY_RETRIES } from '@/api/query-client'
 import { Button } from '@/components/ui/button'
 import { type ApiFailure, asApiFailure, isRetryable, toSingleLine } from '@/lib/api-error'
 import { cn } from '@/lib/utils'
+import { useSessionStore } from '@/session/store'
 
 /**
  * Presentation and state helpers shared by the board feature.
@@ -244,6 +252,18 @@ export function SafeBody({ text, className, testId }: { text: string; className?
       {text}
     </div>
   )
+}
+
+/** Shared by expand, detail and poster generation. Never load every list item's body. */
+export function usePostDetail(id: number, repo: string | undefined, enabled = true) {
+  const ready = useSessionStore((state) => state.phase === 'ready')
+  return useQuery({
+    queryKey: ['board', 'post', id, repo ?? 'all'],
+    queryFn: ready ? ({ signal }) => fetchBoardPost(id, repo, { signal }) : skipToken,
+    enabled: ready && enabled,
+    staleTime: 60_000,
+    retry: boardReadRetry,
+  })
 }
 
 /**

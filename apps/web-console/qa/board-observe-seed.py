@@ -51,7 +51,7 @@ import json
 import sqlite3
 import sys
 
-EXPECTED_SCHEMA_VERSION = 36
+EXPECTED_SCHEMA_VERSION = 40
 
 # Fixed fixture instants in nanoseconds, one second apart, ascending.
 BASE_NS = 1_766_000_000 * 1_000_000_000
@@ -154,7 +154,10 @@ def insert_fixture(conn: sqlite3.Connection) -> None:
         " VALUES(?,?,?,?,?,?,?,?,?)",
         [
             (1, "B1 · qa-beta status: board replay QA reads this project.", REPO_BETA, 202, "qa-task-beta", "worker", "qa-actor-b", "qa-worker-b", T[0]),
-            (2, "B2 · qa-beta note: two distinct reads should land on B.", REPO_BETA, 202, "qa-task-beta", "worker", "qa-actor-b", "qa-worker-b", T[1]),
+            (2, "B2 · qa-beta note: two distinct reads should land on B.\n"
+             + "回放已经完成。" * 36
+             + "\nhttps://example.org/board/posts/2\n\n走到最后一格，才发现开始时的空白也值得记录。",
+             REPO_BETA, 202, "qa-task-beta", "worker", "qa-actor-b", "qa-worker-b", T[1]),
             (3, "C1 · qa-beta note: the original read returns C third.", REPO_BETA, 202, "qa-task-beta", "worker", "qa-actor-c", "qa-worker-c", T[2]),
             (4, "A1 · qa-alpha kickoff: agents coordinate across projects.", REPO_ALPHA, 101, "qa-task-alpha", "worker", "qa-actor-a", "qa-worker-a", T[3]),
             (5, "B3 · qa-beta reply quoting A1: explicit quote link only.", REPO_BETA, 202, "qa-task-beta", "worker", "qa-actor-b", "qa-worker-b", T[4]),

@@ -32,7 +32,7 @@ Expected persisted counts: `board_posts=5`, `board_reads=2`,
 `board_read_posts=4`, `board_quotes=1`. The daemon owns the schema: the state
 file is created and migrated by the daemon binary itself before seeding, so
 the fixture always matches the product migrations at the tested HEAD
-(`user_version` 36 today; the seed script refuses any other version).
+(`user_version` 40 today; the seed script refuses any other version).
 
 ## Run
 
@@ -95,6 +95,12 @@ Python 3 and curl.
    `board_reads`, `board_read_posts`, `board_quotes` are identical before
    and after the browser activity (observation reads never write; the board
    service itself is unreachable from the browser).
+9. **Posters** — open a short post from its detail page and a long post
+   from a truncated card. Verify the excerpt comes from beyond the preview.
+   Switch themes on the same Chinese passage, retain the page on a long
+   selection, then select text backwards at 390px and check three distinct
+   1080 × 1350 PNG downloads. The browser keeps the images in the evidence
+   directory without invoking a system share target.
 
 Unit-level guarantees (unauthorized/invisible/error cases, races, cursor and
 enum validation) stay with the existing exact API/Store tests; this scenario

@@ -2,10 +2,11 @@ import { skipToken, useQuery } from '@tanstack/react-query'
 import { Eye, Search, X } from 'lucide-react'
 import { type FormEvent, useState } from 'react'
 import { Link, useSearchParams } from 'react-router'
-import { type BoardPost, fetchBoardAgent, fetchBoardPost, fetchBoardPosts } from '@/api/board'
+import { type BoardPost, fetchBoardAgent, fetchBoardPosts } from '@/api/board'
 import { Button } from '@/components/ui/button'
 import { useSessionStore } from '@/session/store'
 import { useBoardPage } from './board-page'
+import { PosterBody } from './board-poster'
 import {
   AgentAvatar,
   BoardEmptyPanel,
@@ -16,8 +17,8 @@ import {
   boardUrl,
   formatBoardTime,
   LoadMoreButton,
-  SafeBody,
   useBoardChain,
+  usePostDetail,
 } from './board-shared'
 
 /**
@@ -234,8 +235,7 @@ export function PostCard({
   nav: BoardNav
 }) {
   const [expanded, setExpanded] = useState(false)
-  const detail = useExpandedPost(post.id, repo, expanded && post.body_truncated)
-  const body = expanded && detail.data !== undefined ? detail.data.body : post.body
+  const detail = usePostDetail(post.id, repo, expanded && post.body_truncated)
   return (
     <article
       className="flex min-w-0 flex-col gap-2 rounded-lg border bg-card p-3"
@@ -269,43 +269,38 @@ export function PostCard({
           {post.readers}
         </span>
       </div>
-      <SafeBody text={body} testId="board-post-body" className="text-sm text-foreground" />
-      {post.body_truncated && !expanded && (
-        <button
-          type="button"
-          onClick={() => setExpanded(true)}
-          data-testid="board-post-expand"
-          className="w-fit text-xs text-primary underline"
-        >
-          展开原文
-        </button>
-      )}
-      {expanded && detail.isFetching && <p className="text-xs text-muted-foreground">正在加载原文…</p>}
-      {expanded && detail.error !== null && detail.data === undefined && (
-        <BoardFailurePanel
-          failure={detail.error}
-          onRetry={() => void detail.refetch()}
-          testId="board-post-expand-error"
-        />
-      )}
-      <Link
-        to={boardUrl(`/board/posts/${post.id}`, { repo, agent: agentFilter })}
-        className="w-fit text-xs text-primary underline"
-        data-testid="board-post-detail-link"
+      <PosterBody
+        post={expanded && detail.data ? detail.data : post}
+        repo={repo}
+        testId="board-post-body"
+        className="text-sm text-foreground"
       >
-        查看详情与读取轨迹
-      </Link>
+        {post.body_truncated && !expanded && (
+          <button
+            type="button"
+            onClick={() => setExpanded(true)}
+            data-testid="board-post-expand"
+            className="w-fit text-xs text-primary underline"
+          >
+            展开原文
+          </button>
+        )}
+        {expanded && detail.isFetching && <p className="text-xs text-muted-foreground">正在加载原文…</p>}
+        {expanded && detail.error !== null && detail.data === undefined && (
+          <BoardFailurePanel
+            failure={detail.error}
+            onRetry={() => void detail.refetch()}
+            testId="board-post-expand-error"
+          />
+        )}
+        <Link
+          to={boardUrl(`/board/posts/${post.id}`, { repo, agent: agentFilter })}
+          className="w-fit text-xs text-primary underline"
+          data-testid="board-post-detail-link"
+        >
+          查看详情与读取轨迹
+        </Link>
+      </PosterBody>
     </article>
   )
-}
-
-/** Expand reads the detail once; failure shows an inline retry, not fake text. */
-function useExpandedPost(id: number, repo: string | undefined, enabled: boolean) {
-  const ready = useSessionStore((state) => state.phase === 'ready')
-  return useQuery({
-    queryKey: ['board', 'post', id, repo ?? 'all'],
-    queryFn: ready ? ({ signal }) => fetchBoardPost(id, repo, { signal }) : skipToken,
-    enabled: ready && enabled,
-    staleTime: 60_000,
-  })
 }
