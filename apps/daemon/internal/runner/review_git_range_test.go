@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -197,11 +198,28 @@ func runGitRangeReview(t *testing.T, f *strictFixture, queue bool, priorReport s
 		// The platform target moves after Done froze the merge-base; the
 		// queue review record stays pinned to the frozen base.
 		f.advanceOrigin("queue target moves")
+		f.engine.CIWaitLimit = 50 * time.Millisecond
+		f.engine.CIWaitRecheck = func(int) time.Duration { return time.Millisecond }
 	}
 	session := &gitRangeReviewer{t: t, events: make(chan SessionEvent, 1), session: "sess-git-range"}
 	f.engine.Detached = &DetachedSessions{New: func(ShimIdentity) DetachableSession { return session }}
 	if err := f.engine.review(f.ctx, &task, f.repo); err != nil {
 		t.Fatalf("review entry: %v", err)
+	}
+	if queue {
+		parked := taskOf(t, f, task.ID)
+		if parked.CIWait == nil || parked.CIWait.DeferredReview == nil || parked.ReviewedSHA != "" {
+			t.Fatalf("pending queue review lost its deferred verdict: %s", parked.State)
+		}
+		f.host.pr.ChecksGreen, f.host.pr.ChecksPending = true, false
+		f.engine.CIWaitLimit = 5 * time.Second
+		task = f.claimDueCIWait(parked)
+		if err := f.engine.review(f.ctx, &task, f.repo); err != nil {
+			t.Fatal(err)
+		}
+		if session.sent != 1 {
+			t.Fatalf("green resume dispatched %d reviews", session.sent)
+		}
 	}
 	return session, task, frozen, head, ws
 }

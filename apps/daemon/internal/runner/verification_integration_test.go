@@ -178,7 +178,7 @@ func TestWorkerVerificationIntegrationWithRealWorktrees(t *testing.T) {
 	ws := Workspace{Dir: lead, Branch: task.Branch, BaseSHA: base}
 	remote := &verificationReviewRemote{issue: issue.Issue{Repo: task.Repo, Number: task.IssueNumber, State: "open", Body: issueBody}}
 	remote.pr = merge.PullRequest{Number: task.PRNumber, URL: "https://example.invalid/pr/21", State: "open",
-		HeadBranch: task.Branch, HeadSHA: candidate, BaseBranch: repo.BaseBranch, BaseSHA: base, SameRepositoryHead: true}
+		HeadBranch: task.Branch, HeadSHA: candidate, BaseBranch: repo.BaseBranch, BaseSHA: base, SameRepositoryHead: true, ChecksGreen: true}
 	engine := &Engine{Store: h.db, GitHub: remote, Worktrees: &verificationReviewWorktrees{ws: ws}, LogRoot: filepath.Join(root, "logs")}
 	assertPrompt := func(head, wantCause string, want verification.Status, detached bool) {
 		t.Helper()

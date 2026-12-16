@@ -45,6 +45,9 @@ func (f *strictFixture) claimDueCIWait(parked store.Task) store.Task {
 		f.t.Fatalf("unexpected CI recheck due time: %v", parked.WaitDue)
 	}
 	time.Sleep(delay)
+	if parked.ResumeState == store.Merging {
+		return f.claimMerging()
+	}
 	return f.claimQueued()
 }
 
@@ -658,7 +661,7 @@ func TestMergeWaitsDurablyAndResumesThroughFullGuard(t *testing.T) {
 	f.engine.CIWaitLimit = 5 * time.Second
 	f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "green"}}
 	f.engine.Guard = merge.New(flipRemote{flip: f.engine.GitHub.(*flipHost)})
-	if err := f.engine.Run(f.ctx, f.claimMerging()); err != nil {
+	if err := f.engine.Run(f.ctx, f.claimDueCIWait(parked)); err != nil {
 		t.Fatalf("merge resume run: %v", err)
 	}
 	final, err := f.db.Task(f.ctx, f.taskID)
@@ -764,7 +767,7 @@ func TestMergeWaitWindowDoesNotCutGuardFetch(t *testing.T) {
 	f.engine.CIWaitLimit = 5 * time.Second
 	f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "green"}}
 	f.engine.Guard = merge.New(flipRemote{flip: f.engine.GitHub.(*flipHost)})
-	if err := f.engine.Run(f.ctx, f.claimMerging()); err != nil {
+	if err := f.engine.Run(f.ctx, f.claimDueCIWait(parked)); err != nil {
 		t.Fatalf("merge resume run: %v", err)
 	}
 	final, err := f.db.Task(f.ctx, f.taskID)

@@ -64,8 +64,25 @@ const (
 	attentionMarkerPrefix = "<!-- clickvibe:attention "
 )
 
+// Queue publication reads the actual PR identity and checks for each
+// managed entry. Pin the fake response to the same local Git commits.
+func seedQueuePR(t *testing.T, home, repo, branch, head, base string, number int) {
+	t.Helper()
+	pr := map[string]any{"number": number, "url": fmt.Sprintf("https://github.com/%s/pull/%d", repo, number),
+		"state": "OPEN", "headRefName": branch, "headRefOid": head, "baseRefName": "main", "baseRefOid": base,
+		"mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "isCrossRepository": false,
+		"statusCheckRollup": []any{map[string]string{"name": "build", "status": "COMPLETED", "conclusion": "SUCCESS"}}}
+	if err := os.WriteFile(queuePRPath(home, repo, strconv.Itoa(number)), []byte(fakeGHJSON(pr)), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func queuePRPath(home, repo, number string) string {
+	return filepath.Join(home, strings.ReplaceAll(repo, "/", "_")+"-pr-"+number+".json")
+}
+
 // TestFakeGitHubAPI is the fake `gh` backend: every invocation parses one
-// `gh api` request, records `METHOD path` in the state dir's calls.log and
+// PR read or `gh api` request, records `METHOD path` in the state dir's calls.log and
 // serves the fixture issue, its comments and the authenticated actor from
 // small JSON files under the state dir. It returns immediately when spawned
 // outside the fixture.
@@ -80,6 +97,22 @@ func TestFakeGitHubAPI(t *testing.T) {
 			args = os.Args[i+1:]
 			break
 		}
+	}
+	if len(args) >= 5 && args[0] == "pr" && args[3] == "--repo" {
+		data, err := os.ReadFile(queuePRPath(home, args[4], args[2]))
+		if err != nil {
+			fakeGHFail("read fixture PR: %v", err)
+		}
+		appendLine(filepath.Join(home, "calls.log"), strings.Join(args[:5], " "))
+		switch args[1] {
+		case "view":
+			fmt.Println(string(data))
+		case "checks":
+			fmt.Println(`[{"name":"build","bucket":"pass","state":"SUCCESS"}]`)
+		default:
+			fakeGHFail("unsupported PR command %s", args[1])
+		}
+		os.Exit(0)
 	}
 	method, path := "GET", ""
 	fields := map[string]string{}
@@ -293,6 +326,7 @@ func newLiveQueueRoot(t *testing.T) liveQueueFixture {
 	runTestGit(t, source, "commit", "-m", "reviewed change")
 	runTestGit(t, source, "push", fixture.origin, "reviewed")
 	fixture.headSHA = runTestGit(t, source, "rev-parse", "HEAD")
+	seedQueuePR(t, fixture.ghHome, liveQueueRepo, "reviewed", fixture.headSHA, fixture.baseSHA, 21)
 	return fixture
 }
 
@@ -354,6 +388,7 @@ func (f liveQueueFixture) seedTask(t *testing.T) {
 		if err != nil {
 			return err
 		}
+		task.PRNumber, task.ReviewedBaseSHA = 21, f.baseSHA
 		task.State, task.Branch, task.ReviewedSHA = store.ReadyToMerge, "reviewed", f.headSHA
 		if err := tx.SaveTask(&task); err != nil {
 			return err
@@ -421,6 +456,7 @@ func (f liveQueueFixture) seedUnapprovedQueueTask(t *testing.T) {
 			return err
 		}
 		task.State, task.ResumeState = store.Queued, store.Merging
+		task.PRNumber = 21
 		task.Branch, task.ReviewedSHA, task.ReviewedBaseSHA = "reviewed", f.headSHA, f.baseSHA
 		return tx.SaveTask(&task)
 	})
