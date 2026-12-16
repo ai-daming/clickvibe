@@ -1302,11 +1302,14 @@ func TestCIRerunResumedEscalatedOutstandingUnknownStopsDurably(t *testing.T) {
 	}
 	// The pre-fix busy loop: every hot admission returned handled with the
 	// row left reviewing and ungated. After the fix the first admission
-	// durably stops through the reconcile pause.
+	// durably stops through the reconcile pause. The hostile summary proves
+	// the persisted prompt folds the cause to one bounded redacted line and
+	// offers only the valid action.
+	hostile := "line1\nline2\rtoken=ghp_SUPERSECRETVALUE123 " + strings.Repeat("x", 4000)
 	for i := 0; i < 8; i++ {
 		row = taskOf(t, f, id)
 		handled, err := f.engine.rerunReviewCI(f.ctx, &row, f.repo,
-			&ciFailure{prNumber: 17, head: head, summary: "aggregate red"})
+			&ciFailure{prNumber: 17, head: head, summary: hostile})
 		if !handled || err != nil {
 			t.Fatalf("iteration %d: handled=%v err=%v, want handled without repair routing", i, handled, err)
 		}
@@ -1332,8 +1335,23 @@ func TestCIRerunResumedEscalatedOutstandingUnknownStopsDurably(t *testing.T) {
 	if stopped == nil || stopped.Sends != 1 || stopped.ObservedSends != 0 || !stopped.Escalated {
 		t.Fatalf("stop lost the outstanding journal: %+v", stopped)
 	}
-	if row.ReconcileReason == "" {
+	reason := row.ReconcileReason
+	if reason == "" {
 		t.Fatal("stop persisted no bounded reconcile reason")
+	}
+	if strings.ContainsAny(reason, "\n\r") || strings.Contains(reason, "ghp_SUPERSECRETVALUE123") {
+		t.Fatalf("stop reason is not a redacted single line: %q", reason)
+	}
+	if runes := len([]rune(reason)); runes > 800 {
+		t.Fatalf("stop reason unbounded: %d runes", runes)
+	}
+	if !strings.Contains(reason, "/resume") {
+		t.Fatalf("stop reason omits the valid resume action: %q", reason)
+	}
+	for _, invalid := range []string{"/resume --confirm", "/retry-merge", "/resolve-unmerged", "/cancel-wait"} {
+		if strings.Contains(reason, invalid) {
+			t.Fatalf("stop reason offers out-of-phase action %s: %q", invalid, reason)
+		}
 	}
 	// A subsequent human resume with a proven newer-attempt observation
 	// still resolves exactly: journal cleared, no extra POST.
@@ -1357,5 +1375,97 @@ func TestCIRerunResumedEscalatedOutstandingUnknownStopsDurably(t *testing.T) {
 	}
 	if got := fake.sendCount(); got != 0 {
 		t.Fatalf("proven resume sent: %d, want exactly 0", got)
+	}
+}
+
+// TestCIRerunStopSaveFailureStaysHandledWithBoundedCause proves the stop
+// path's error handling: a store failure while durably committing the
+// reconcile stop keeps the episode handled — the unproven write never
+// routes to the code-repair flow — and surfaces one bounded, redacted,
+// review-phase-named cause with no replay and no second escalation. The
+// durable journal survives for a later admission, the repair counter is
+// untouched, and no new attention opens.
+func TestCIRerunStopSaveFailureStaysHandledWithBoundedCause(t *testing.T) {
+	fake := &fakeCIRerun{targets: []*ciRerunTarget{{OriginalAttempt: 2, FailedJobID: 99, RunID: 42}}}
+	f, _, _, head, _ := startFailedCIReview(t, func(task *store.Task, _ string) {}, fake)
+	id := f.taskID
+	// Escalate exactly once, then simulate the human resume with the
+	// outstanding send unprovable past its window.
+	seedCIRerunOutstandingDeadline(t, f, head, 5*time.Second)
+	journal := decodeCIRerunJournal(taskOf(t, f, id).CIRerunJSON)
+	journal.ObsDeadline = time.Now().Add(-time.Second)
+	if _, err := f.db.UpdateTask(f.ctx, id, store.Reviewing, func(task *store.Task) error {
+		task.CIRerunJSON = encodeCIRerunJournal(journal)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	row := taskOf(t, f, id)
+	if _, err := f.engine.rerunReviewCI(f.ctx, &row, f.repo,
+		&ciFailure{prNumber: 17, head: head, summary: "aggregate red"}); err != nil {
+		t.Fatalf("escalation drive = %v", err)
+	}
+	if _, err := f.db.UpdateTask(f.ctx, id, store.NeedsInput, func(task *store.Task) error {
+		task.State, task.ResumeState, task.WaitDue = store.Reviewing, store.Reviewing, time.Time{}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Fresh admitted row after the resume (the real claim path refreshes).
+	row = taskOf(t, f, id)
+	// Break the store so the stop transaction fails.
+	f.db.Close()
+	// A hostile summary proves the surfaced cause is folded to one bounded
+	// redacted line: control characters, a fake credential and an unbounded
+	// tail never survive.
+	hostile := "line1\nline2\rtoken=ghp_SUPERSECRETVALUE123 " + strings.Repeat("x", 4000)
+	handled, err := f.engine.rerunReviewCIHandled(f.ctx, &row, f.repo,
+		&ciFailure{prNumber: 17, head: head, summary: hostile})
+	if !handled {
+		t.Fatalf("failed stop save must stay handled, not routed to repair (err=%v)", err)
+	}
+	if err == nil {
+		t.Fatal("failed stop save surfaced no cause")
+	}
+	line := err.Error()
+	if strings.ContainsAny(line, "\n\r") || strings.Contains(line, "ghp_SUPERSECRETVALUE123") {
+		t.Fatalf("surfaced cause is not a bounded redacted single line: %q", line)
+	}
+	if runes := len([]rune(line)); runes > 600 {
+		t.Fatalf("surfaced cause unbounded: %d runes", runes)
+	}
+	if !strings.Contains(line, "review-phase CI rerun stop save failed") {
+		t.Fatalf("surfaced cause missing the review-phase name: %q", line)
+	}
+	// Reopen: the durable row is unchanged — journal outstanding and
+	// escalated, still reviewing, no repair charge, no new attention.
+	f.db.Close()
+	db, err := store.Open(f.root+"/state.sqlite", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	f.db = db
+	current := taskOf(t, f, id)
+	if current.State != store.Reviewing || current.WaitDue.IsZero() == false && false {
+		t.Fatalf("row moved on the failed stop: %+v", current)
+	}
+	if current.State != store.Reviewing {
+		t.Fatalf("state = %s, want reviewing", current.State)
+	}
+	if current.CIRepairRounds != 0 {
+		t.Fatalf("repair charged on the failed stop: %d", current.CIRepairRounds)
+	}
+	stopped := decodeCIRerunJournal(current.CIRerunJSON)
+	if stopped == nil || stopped.Sends != 1 || stopped.ObservedSends != 0 || !stopped.Escalated {
+		t.Fatalf("failed stop lost the outstanding journal: %+v", stopped)
+	}
+	if _, _, attention, err := f.db.TaskDetails(f.ctx, id); err != nil || attention == nil {
+		t.Fatalf("task details after failed stop: attention=%+v err=%v", attention, err)
+	} else if strings.Contains(attention.Prompt, "结果仍无法确认：") {
+		// The stop prompt ends its unproven clause with a full-width colon;
+		// the original escalation ends with a period. A colon here means a
+		// second notice was opened by the failed stop.
+		t.Fatalf("failed stop opened a second escalation notice: %q", attention.Prompt)
 	}
 }

@@ -955,7 +955,7 @@ func (e *Engine) stopResumedCIRerun(ctx context.Context, task *store.Task, j *ci
 		prompt := fmt.Sprintf(
 			"代码审查阶段（code review）的 CI 重跑结果仍无法确认：PR #%d，HEAD %s。已发起 %d 次重跑，最近一次结果在观测窗口内未能证实（%s，工作流 %s，步骤 %s，重跑入口 %s）。"+
 				"这是基础设施结果不可证，不计入代码修复轮次，也不会自动再次重跑；证据明确后可用 /resume 继续审查。",
-			latest.PRNumber, latest.HeadSHA, latest.Sends, failure.summary, latest.WorkflowPath, step, runLink)
+			latest.PRNumber, latest.HeadSHA, latest.Sends, github.SummarizeCause(failure.summary), latest.WorkflowPath, step, runLink)
 		// Journal verbatim: the outstanding send stays until positive
 		// evidence proves or retires it.
 		current.CIRerunJSON = encodeCIRerunJournal(latest)
@@ -977,9 +977,12 @@ func (e *Engine) stopResumedCIRerun(ctx context.Context, task *store.Task, j *ci
 		return true, nil
 	}
 	if err != nil {
-		// The durable row is unchanged; report the original cause rather
-		// than inventing a stop that never committed.
-		return false, nil
+		// The durable stop never committed. The unproven write must never
+		// fall through to the repair flow (handled stays true), and the
+		// cause surfaces once through the ordinary failure path: bounded,
+		// redacted, phase-named — no replay, no second escalation.
+		return true, fmt.Errorf("runner: review-phase CI rerun stop save failed: %s",
+			github.SummarizeCause(err.Error()))
 	}
 	return true, nil
 }
