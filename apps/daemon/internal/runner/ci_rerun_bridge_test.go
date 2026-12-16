@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
@@ -406,6 +407,7 @@ func TestCIRerunBridgeLostResponseNeverReplays(t *testing.T) {
 // second POST.
 func TestCIRerunBridgeUnknownOutcomeWindowEscalates(t *testing.T) {
 	f, _, _, env := startBridgeReview(t, `exit 1`)
+	f.engine.CIWaitLimit = 300 * time.Millisecond
 	id := f.taskID
 	result, err := driveUntilSettled(t, f, id, 30)
 	if err != nil {
@@ -492,6 +494,7 @@ func TestCIRerunBridgePreSendClosedPRStopsWithoutPost(t *testing.T) {
 // transactional escalation — never a blind reissue.
 func TestCIRerunBridgePreSendUnknownParksWithoutPost(t *testing.T) {
 	f, _, _, env := startBridgeReview(t, `exit 31`)
+	f.engine.CIWaitLimit = 300 * time.Millisecond
 	id := f.taskID
 	touchPath(t, env.preUnknown)
 	_, err := driveUntilSettled(t, f, id, 30)

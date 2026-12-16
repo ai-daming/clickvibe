@@ -183,7 +183,8 @@ func startFailedCIReview(t *testing.T, seed func(task *store.Task, head string),
 	f.engine.GitHub = host
 	f.engine.Agent = agent
 	f.engine.CIPollInterval = time.Millisecond
-	f.engine.CIWaitLimit = 300 * time.Millisecond
+	// Keep the normal Git validation window unless a test needs to
+	// exhaust the observation deadline.
 	f.engine.CIRerunSendDelay = 10 * time.Millisecond
 	f.engine.CIRerun = gateway
 	_, cancel := context.WithCancel(f.ctx)
@@ -512,6 +513,7 @@ func TestCIRerunTwoEligibleAttemptsUntilExhaustion(t *testing.T) {
 		{RunID: 42, Attempt: 4, Status: "pending", CandidateGreen: false},
 	}}
 	f, _, _, _, _ := startFailedCIReview(t, nil, fake)
+	f.engine.CIWaitLimit = 300 * time.Millisecond
 	id := f.taskID
 	row, err := driveUntilSettled(t, f, id, 2)
 	waitParked(t, err)
@@ -608,7 +610,7 @@ func freshRerunEngine(t *testing.T, f *strictFixture, gateway ciRerunGateway) *E
 // seedCIRerunOutstanding presets a journal with one unobserved send.
 func seedCIRerunOutstanding(t *testing.T, f *strictFixture, head string) {
 	t.Helper()
-	seedCIRerunOutstandingDeadline(t, f, head, 300*time.Millisecond)
+	seedCIRerunOutstandingDeadline(t, f, head, f.engine.CIWaitLimit)
 }
 
 // seedCIRerunOutstandingDeadline presets the same journal with an explicit
