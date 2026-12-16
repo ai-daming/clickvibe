@@ -521,7 +521,6 @@ func TestCIRerunTwoEligibleAttemptsUntilExhaustion(t *testing.T) {
 		{RunID: 42, Attempt: 4, Status: "pending", CandidateGreen: false},
 	}}
 	f, _, _, _, _ := startFailedCIReview(t, nil, fake)
-	f.engine.CIWaitLimit = 300 * time.Millisecond
 	id := f.taskID
 	row, err := driveUntilSettled(t, f, id, 2)
 	waitParked(t, err)
@@ -534,8 +533,18 @@ func TestCIRerunTwoEligibleAttemptsUntilExhaustion(t *testing.T) {
 		journal.FailedJobID != 98 || journal.PrevFailedJobID != 99 || journal.JobKey != ".github/workflows/ci.yml:test" {
 		t.Fatalf("adopted journal wrong: %+v", journal)
 	}
-	// Wait past the persisted absolute observation deadline, then admit.
-	time.Sleep(350 * time.Millisecond)
+	// Expire the persisted window only after checking the second park.
+	// A short wall-clock limit can expire before that check on a busy runner.
+	if !journal.ObsDeadline.After(time.Now()) {
+		t.Fatalf("observation deadline = %s, want in the future", journal.ObsDeadline)
+	}
+	journal.ObsDeadline = time.Now().Add(-time.Second)
+	if _, err := f.db.UpdateTask(f.ctx, id, store.Queued, func(task *store.Task) error {
+		task.CIRerunJSON = encodeCIRerunJournal(journal)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	row = reopenDueCIRerun(t, f, id)
 	if row.State != store.Reviewing {
 		t.Fatalf("due row state = %s, want reviewing", row.State)
