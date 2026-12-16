@@ -31,6 +31,10 @@ var ErrAuthorizationRevoked = errors.New("task no longer authorizes the queued c
 // ErrApprovalRequired identifies a managed entry that has no exact human approval.
 var ErrApprovalRequired = errors.New("merge queue requires approval of the reviewed head")
 
+// ErrHostedChecksNotGreen returns just this managed entry to hosted CI.
+// Only the runner for that task may poll, rerun jobs, or dispatch repairs.
+var ErrHostedChecksNotGreen = errors.New("merge queue: GitHub CI is not green")
+
 // ErrPublishWaiting reports that a recorded publish intent cannot be
 // re-driven yet: a batch entry's authorizing task is parked on a durable
 // external wait (issue #454). Nothing was written and the recorded intent
@@ -67,8 +71,7 @@ var errSettingsChurn = errors.New("mergequeue: check settings kept changing duri
 // check settings keep changing between a check and its publish.
 const maxStaleAdmissions = 4
 
-// advancementConflict marks an ErrApprovalRequired that the publish gate
-// raised for a batch entry after routing it to its ready-to-merge state.
+// advancementConflict marks an entry redirected to approval or hosted CI.
 // Submit treats it as an internal queue advancement conflict: an unrelated
 // submitter retries and the affected submitter's refreshed entry state
 // decides its own outcome.
@@ -898,23 +901,25 @@ func (q *Queue) admitPublish(ctx context.Context, entries []store.MergeQueueEntr
 			if err == nil {
 				continue
 			}
-			if !claim {
-				if errors.Is(err, ErrApprovalRequired) {
-					// The routed entry must not keep the lane's pending
-					// journal hostage: release the recorded intent so the
-					// next advance holds the parked row and progresses the
-					// rest of the lane.
+			if errors.Is(err, ErrHostedChecksNotGreen) || errors.Is(err, ErrApprovalRequired) {
+				// A replay reaches admission only after Git proved the intent
+				// absent. Release the batch before retiring a single entry.
+				if !claim {
 					if qerr := q.store.SetMergeQueueState(ctx, entries, store.MergePublishing, store.MergeQueued, candidate.Base, candidate.Head, ""); qerr != nil {
 						return qerr
 					}
-					return &advancementConflict{err}
 				}
+				if errors.Is(err, ErrHostedChecksNotGreen) {
+					if qerr := q.store.ReturnMergeQueueToReview(ctx, entry); qerr != nil {
+						return qerr
+					}
+				}
+				return &advancementConflict{err}
+			}
+			if !claim {
 				// Keep the hook failure's chain: its typed external class
 				// rides the error and must stay readable by the wait policy.
 				return fmt.Errorf("%w: revalidate recorded publish: %w", ErrPublishUnknown, err)
-			}
-			if errors.Is(err, ErrApprovalRequired) {
-				return &advancementConflict{err}
 			}
 			return err
 		}

@@ -219,6 +219,13 @@ func (f *capFixture) seed(t *testing.T) {
 		{liveQueueRepo, 1, "approved"},
 		{capRepoB, 2, "approved-b"},
 	} {
+		origin := f.originA
+		if m.repo == capRepoB {
+			origin = f.originB
+		}
+		base := runTestGit(t, origin, "rev-parse", capBase)
+		number := 20 + m.number
+		seedQueuePR(t, f.ghHome, m.repo, m.branch, f.heads[m.branch], base, number)
 		if err := db.Change(ctx, func(tx *store.Tx) error {
 			task, err := tx.Task(capTaskID(m.repo, m.number))
 			if err != nil {
@@ -226,6 +233,7 @@ func (f *capFixture) seed(t *testing.T) {
 			}
 			head := f.heads[m.branch]
 			task.ResumeState = store.Merging
+			task.PRNumber, task.ReviewedBaseSHA = number, base
 			task.Branch = m.branch
 			task.ReviewedSHA, task.ApprovedSHA = head, head
 			return tx.SaveTask(&task)

@@ -489,6 +489,7 @@ func TestQueueCheckRejectsStaleApprovalAtExactBoundary(t *testing.T) {
 	// approval remained recorded: a stale nonempty ApprovedSHA differs from
 	// the exact current ReviewedSHA and must not bypass the tightened gate.
 	const moved = "9999999999999999999999999999999999999999"
+	f.host.head = moved
 	if err := f.db.Change(f.ctx, func(tx *store.Tx) error {
 		row, err := tx.Task(f.taskID)
 		if err != nil {

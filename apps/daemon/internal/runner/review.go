@@ -84,10 +84,13 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 		}
 		return reviewBaseMismatch(pr, frozen)
 	}
-	if task.ReviewedSHA == head && task.ReviewReport != "" {
+	// A queue entry can also return with an independent human verdict
+	// (empty report, bound Issue). The landing gate revalidates its audit.
+	queueVerdict := repo.GitMergeQueue != nil && task.ReviewedIssueDigest != ""
+	if task.ReviewedSHA == head && (task.ReviewReport != "" || queueVerdict) {
 		// Issue contract gate (#350): the frozen reviewed outcome only
 		// fast-paths when the live issue still matches the recorded contract.
-		if repo.MergePolicy == "manual" {
+		if repo.MergePolicy == "manual" && !hasQueueApproval(task, repo) {
 			proceed, err := e.validateReviewBeforeMergeApproval(ctx, task, repo, &pr)
 			if err != nil || !proceed {
 				return err
@@ -101,29 +104,25 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 		return e.afterReview(ctx, task, repo, ws)
 	}
 	var liveIssue issue.Issue
-	if repo.GitMergeQueue == nil {
-		readIssueAndGate := func(readCtx context.Context) error {
-			snapshot, err := e.GitHub.GetIssue(readCtx, repo, task.IssueKey)
-			if err != nil {
-				return boundedPhaseCause(fmt.Errorf("review entry: read Issue: %w", err))
-			}
-			liveIssue = snapshot
-			return e.gateFrozenBase(readCtx, ctx, task, repo, ws, frozen)
+	readIssueAndGate := func(readCtx context.Context) error {
+		snapshot, err := e.GitHub.GetIssue(readCtx, repo, task.IssueKey)
+		if err != nil {
+			return boundedPhaseCause(fmt.Errorf("review entry: read Issue: %w", err))
 		}
-		if !pr.ChecksGreen && pr.ChecksPending && !pr.IsDraft && !pr.Conflicting {
-			// An eligible reviewer can start during CI after the final entry gate.
-			if e.drainStage(ctx) {
-				return e.parkAndStop(ctx, task)
-			}
-			// The first observed pending instant starts the durable wait's
-			// elapsed clock, including this parallel Reviewer turn (#380).
-			ctx = withCIPendingSince(ctx, e.ciNow())
-			err = readIssueAndGate(ctx)
-		} else {
-			pr, err = e.waitForChecksWithGreenGate(ctx, task, repo, ws, pr, head, frozen, true, readIssueAndGate)
+		liveIssue = snapshot
+		return e.gateFrozenBase(readCtx, ctx, task, repo, ws, frozen)
+	}
+	if !pr.ChecksGreen && pr.ChecksPending && !pr.IsDraft && !pr.Conflicting {
+		// An eligible reviewer can start during CI after the final entry gate.
+		if e.drainStage(ctx) {
+			return e.parkAndStop(ctx, task)
 		}
+		// The first observed pending instant starts the durable wait's
+		// elapsed clock, including this parallel Reviewer turn (#380).
+		ctx = withCIPendingSince(ctx, e.ciNow())
+		err = readIssueAndGate(ctx)
 	} else {
-		liveIssue, err = e.GitHub.GetIssue(ctx, repo, task.IssueKey)
+		pr, err = e.waitForChecksWithGreenGate(ctx, task, repo, ws, pr, head, frozen, true, readIssueAndGate)
 	}
 	if err != nil {
 		switch {
@@ -305,7 +304,7 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 		requirements = taskRequirements(task, live.Body)
 	}
 	waitedForApprovalChecks := false
-	if verdict.Decision == review.Approve && repo.GitMergeQueue == nil {
+	if verdict.Decision == review.Approve {
 		waitedForApprovalChecks = !latest.ChecksGreen && latest.ChecksPending
 		var reviewRunID int64
 		if len(runID) > 0 {
@@ -506,7 +505,7 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 	// measures only the final gates and states whether approval was recorded.
 	timingFields := []any{"decision", verdict.Decision, "round", round,
 		"candidate", head, "base", frozen, "approval_recorded", task.ReviewedSHA == head,
-		"ci_evidence_matched", repo.GitMergeQueue == nil && verdict.Decision == review.Approve && latest.ChecksGreen && latest.HeadSHA == head}
+		"ci_evidence_matched", verdict.Decision == review.Approve && latest.ChecksGreen && latest.HeadSHA == head}
 	if len(runID) > 0 && runID[0] > 0 {
 		timingFields = append(timingFields, "run_id", runID[0])
 	}
@@ -1255,7 +1254,7 @@ func (e *Engine) afterReview(ctx context.Context, task *store.Task, repo config.
 		}
 		return err
 	}
-	if repo.MergePolicy == "manual" {
+	if repo.MergePolicy == "manual" && !hasQueueApproval(task, repo) {
 		// The detached resume already proved this exact approved outcome.
 		// Persisting that verdict required green CI for its frozen candidate.
 		// Re-check the issue contract gate (#350) before releasing the merge
@@ -1273,13 +1272,21 @@ func (e *Engine) afterReview(ctx context.Context, task *store.Task, repo config.
 				return err
 			}
 		}
-		return e.readyForApproval(ctx, task, func(t *store.Task) { t.CIRepairRounds = 0 }, nil)
+		return e.readyForApproval(ctx, task, func(t *store.Task) {
+			if repo.GitMergeQueue == nil {
+				t.CIRepairRounds = 0
+			}
+		}, nil)
 	}
 	pr, err := e.readReviewPR(ctx, task, repo, task.ReviewedSHA)
 	if err != nil {
 		return err
 	}
 	return e.finishApprovedReview(ctx, task, repo, ws, pr)
+}
+
+func hasQueueApproval(task *store.Task, repo config.Repo) bool {
+	return repo.GitMergeQueue != nil && task.ApprovedSHA != "" && task.ApprovedSHA == task.ReviewedSHA
 }
 
 // finishApprovedReview runs the remaining approval gates after the verdict
@@ -1296,17 +1303,6 @@ func (e *Engine) finishApprovedReview(ctx context.Context, task *store.Task, rep
 	}
 	if routed {
 		return nil
-	}
-	if repo.GitMergeQueue != nil {
-		// The queue's combined CheckCommand replaces the hosted-CI baseline
-		// gate: never withhold the approved candidate on a hosted PR still
-		// waiting for a latest-base revision.
-		if repo.MergePolicy == "manual" {
-			// The repair count stays until the queue lands: an approval wait
-			// never resets accumulated repair budget.
-			return e.readyForApproval(ctx, task, nil, nil)
-		}
-		return e.commitTaskTx(ctx, task, store.Merging, "", "", nil, nil, nil, nil, holdReviewForLead)
 	}
 	if _, err := e.waitForCheckSnapshotWith(ctx, task, repo, ws, pr, task.ReviewedSHA, task.ReviewedBaseSHA, true,
 		func(readCtx context.Context) error {
@@ -1325,10 +1321,10 @@ func (e *Engine) finishApprovedReview(ctx context.Context, task *store.Task, rep
 		}
 		return err
 	}
-	if err := e.resetCIRepair(ctx, task); err != nil {
+	if err := e.settleHostedCI(ctx, task, repo); err != nil {
 		return err
 	}
-	if repo.MergePolicy == "manual" {
+	if repo.MergePolicy == "manual" && !hasQueueApproval(task, repo) {
 		return e.readyForApproval(ctx, task, nil, nil)
 	}
 	return e.commitTaskTx(ctx, task, store.Merging, "", "", nil, nil, nil, nil, holdReviewForLead)
@@ -1347,7 +1343,7 @@ func (e *Engine) waitForChecksWithGreenGate(ctx context.Context, task *store.Tas
 	if err != nil {
 		return merge.PullRequest{}, err
 	}
-	if err := e.resetCIRepair(ctx, task); err != nil {
+	if err := e.settleHostedCI(ctx, task, repo); err != nil {
 		return merge.PullRequest{}, err
 	}
 	return checked, nil
@@ -1392,7 +1388,7 @@ func (e *Engine) waitForCheckSnapshotWith(ctx context.Context, task *store.Task,
 	if baseBranch == "" {
 		baseBranch = repo.BaseBranch
 	}
-	allowPark := e.Store != nil && task.ID != "" && repo.GitMergeQueue == nil &&
+	allowPark := e.Store != nil && task.ID != "" &&
 		task.PendingEffect == "" && (stage == store.Reviewing || stage == store.Merging) && task.State == stage
 	waitCtx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
@@ -1484,19 +1480,15 @@ func (e *Engine) waitForCheckSnapshotWith(ctx context.Context, task *store.Task,
 				return merge.PullRequest{}, err
 			}
 		}
-		if pr.ChecksGreen {
+		if pr.ChecksGreen && !pr.ChecksPending {
 			if initiallyPending {
 				logPhaseTiming(task, "ci_wait_green", started,
 					"candidate", head, "base", base, "ci_head_matched", pr.HeadSHA == head)
 			}
 			if greenGate != nil {
-				if err := greenGate(waitCtx); err != nil {
-					if ctx.Err() != nil {
-						return merge.PullRequest{}, ctx.Err()
-					}
-					if pollWindowExpired(waitCtx, ctx, err) {
-						return merge.PullRequest{}, parkOnWindowExpiry()
-					}
+				// The CI window bounds polling only. Once green, local Git and
+				// contract checks use the task deadline, just like merge's FetchBase.
+				if err := greenGate(ctx); err != nil {
 					return merge.PullRequest{}, err
 				}
 			}
@@ -1555,7 +1547,7 @@ func (e *Engine) waitForCheckSnapshotWith(ctx context.Context, task *store.Task,
 func (e *Engine) gateReviewCIState(readCtx, ctx context.Context, task *store.Task, repo config.Repo,
 	ws Workspace, pr merge.PullRequest, base string, verifyGreen bool,
 ) error {
-	if !pr.IsDraft && base != "" &&
+	if repo.GitMergeQueue == nil && !pr.IsDraft && base != "" &&
 		(pr.BaseSHA != base || pr.Conflicting || pr.MergeStatus == "BEHIND" || (verifyGreen && pr.ChecksGreen)) {
 		if err := e.gateFrozenBase(readCtx, ctx, task, repo, ws, base); err != nil {
 			return err

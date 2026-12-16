@@ -933,8 +933,6 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 	if limit <= 0 {
 		limit = 15 * time.Minute
 	}
-	waitCtx, cancel := context.WithTimeout(ctx, limit)
-	defer cancel()
 	ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber, taskDeliveryRound(task))
 	if err != nil {
 		return err
@@ -997,6 +995,14 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 		return e.parkCIWait(ctx, task, store.Merging, tracker, task.ReviewedSHA, repo.BaseBranch, "",
 			task.ReviewedIssueDigest, nil, now)
 	}
+	// Local workspace preparation and journal reads precede CI polling.
+	// Start the window at the first guarded read, not during Git setup.
+	window := e.mergePollWindow
+	if window == nil {
+		window = context.WithTimeout
+	}
+	waitCtx, cancel := window(ctx, limit)
+	defer cancel()
 	for {
 		var writer *runlog.Writer
 		var leave func()

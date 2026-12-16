@@ -1797,6 +1797,7 @@ func TestIssue375QueueKeepsPinnedReviewBoundary(t *testing.T) {
 	task := f.claimQueued()
 	f.engine.GitHub = &boundaryReadHost{strictPRHost: f.host, afterIssue: func() {
 		f.advanceOrigin("queue target moves")
+		f.host.pr.ChecksGreen, f.host.pr.ChecksPending = true, false
 	}}
 	if err := f.engine.review(f.ctx, &task, f.repo); err != nil {
 		t.Fatal(err)

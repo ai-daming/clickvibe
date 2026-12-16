@@ -89,6 +89,9 @@ type Engine struct {
 	LockHotSettings func() func()
 	CIPollInterval  time.Duration
 	CIWaitLimit     time.Duration
+	// A nil factory uses the system clock. Tests can expire the window
+	// at an exact guard read or write, independently of Git/SQLite latency.
+	mergePollWindow func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	// Now is the wall clock used by the durable hosted-CI wait policy
 	// (#515 escalation bounds and reason elapsed time). Tests inject a
 	// deterministic clock; nil keeps time.Now.

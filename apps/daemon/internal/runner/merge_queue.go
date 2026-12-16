@@ -80,7 +80,22 @@ func (e *Engine) CheckQueuedReviewIssue(ctx context.Context, entry store.MergeQu
 		repo.BaseBranch = task.EffectiveBaseBranch
 	}
 	publishing := entry.State == store.MergePublishing
-	proceed, err := e.validateLandingReview(ctx, &task, repo, nil, entry.Base, publishing)
+	// Re-read each PR after integration, including a retry proven absent.
+	// Never poll while holding the lane and hot-settings locks.
+	pr, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
+	if err != nil {
+		return boundedPhaseCause(fmt.Errorf("merge queue: read GitHub CI for PR #%d: %w", task.PRNumber, err))
+	}
+	if err := recoveredPRIdentityErr(&task, repo, pr, entry.Head); err != nil {
+		return fmt.Errorf("merge queue: verify GitHub CI: %w", err)
+	}
+	if pr.State != "open" || pr.IsDraft || pr.Conflicting {
+		return fmt.Errorf("merge queue: PR #%d is no longer eligible for delivery", task.PRNumber)
+	}
+	if !pr.ChecksGreen || pr.ChecksPending {
+		return mergequeue.ErrHostedChecksNotGreen
+	}
+	proceed, err := e.validateLandingReview(ctx, &task, repo, &pr, entry.Base, publishing)
 	if err != nil {
 		return err
 	}
@@ -173,7 +188,8 @@ func queueAwareReviewerPrompt(repo config.Repo, skill string, issue issue.Issue,
 		"(merging the candidate into the latest base and running the check command) has NOT run\n"+
 		"yet at review time. The daemon pinned this review at merge-base %s; treat the frozen\n"+
 		"base and head SHAs as the review record and do not wait for platform baseline snapshots\n"+
-		"or required-check rollups. Every other independent review requirement (diff, test\n"+
+		"or required-check rollups. The daemon checks hosted CI before approval and again before push.\n"+
+		"Every other independent review requirement (diff, test\n"+
 		"assertions, acceptance evidence) is unchanged.", shortSHA(frozen))
 	return reviewerPromptWithChecks(skill, issue, pr, runs, task, frozen, head, queuePremise, instruction)
 }
