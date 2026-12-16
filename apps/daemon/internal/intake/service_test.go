@@ -68,7 +68,8 @@ func TestIntakeApprovalSurvivesRestartWithPrivateAttachments(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	confirm := Input{ID: "approval", Kind: "message", Text: "确认建单", Actor: "requester", SentAt: shown + 1}
+	_, current := loadIntakeRecord(t, db, session.ID)
+	confirm := Input{ID: "approval", Kind: "confirm", Actor: "requester", Revision: current.Revision, SentAt: shown + 1}
 	if _, err := s.Add(t.Context(), "", session.ID, confirm); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("confirmation without delivery evidence = %v", err)
 	}
@@ -135,12 +136,13 @@ func TestIntakeInitialExplicitScopeAndBranch(t *testing.T) {
 	db, _ := openIntakeStore(t)
 	s := New(db, testResolve)
 	for _, tc := range []struct {
-		id, text, branch, pending string
+		id, text, branch string
+		direct           bool
 	}{
-		{"direct", "请新建 Issue：新增项目下拉筛选", "dev", pendingSummary},
-		{"deferred", "请新建 Issue：新增项目下拉筛选，但先等等", "dev", pendingDiscussion},
-		{"quoted", "「请新建 Issue：新增项目下拉筛选」", "dev", pendingDiscussion},
-		{"branch", "/base-branch release\n新增项目下拉筛选", "release", pendingDiscussion},
+		{"direct", "请新建 Issue：新增项目下拉筛选", "dev", true},
+		{"deferred", "请新建 Issue：新增项目下拉筛选，但先等等", "dev", false},
+		{"quoted", "「请新建 Issue：新增项目下拉筛选」", "dev", false},
+		{"branch", "/base-branch release\n新增项目下拉筛选", "release", false},
 	} {
 		t.Run(tc.id, func(t *testing.T) {
 			started, err := s.Start(t.Context(), "web:1", tc.id, Create{Repo: "acme/app",
@@ -149,7 +151,19 @@ func TestIntakeInitialExplicitScopeAndBranch(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, r := loadIntakeRecord(t, db, started.ID)
-			if r.Pending != tc.pending || r.Branch != tc.branch || r.validApproval() != (tc.pending == pendingSummary) {
+			if r.Pending != pendingDiscussion || r.validApproval() {
+				t.Fatalf("initial text alone must stay unauthorized: pending=%s approved=%t", r.Pending, r.validApproval())
+			}
+			if r.Branch != tc.branch {
+				t.Fatalf("initial branch=%s, want %s", r.Branch, tc.branch)
+			}
+			wantPending, wantApproved := pendingDiscussion, false
+			if tc.direct {
+				driveDirectDiscussion(t, s, started.ID)
+				_, r = loadIntakeRecord(t, db, started.ID)
+				wantPending, wantApproved = pendingSummary, true
+			}
+			if r.Pending != wantPending || r.Branch != tc.branch || r.validApproval() != wantApproved {
 				t.Fatalf("pending=%s, branch=%s, approved=%t", r.Pending, r.Branch, r.validApproval())
 			}
 		})
@@ -209,12 +223,12 @@ func TestIntakeReusedIssueBindingConflictAllowsOnlyNew(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := s.Add(t.Context(), "", session.ID, Input{
-		ID: "again", Kind: "message", Text: "沿用", Actor: "requester", SentAt: r.OfferAt + 1,
+		ID: "again", Kind: "reuse", Actor: "requester", Revision: r.Revision, SentAt: r.OfferAt + 1,
 	}); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("existing binding permitted repeat reuse: %v", err)
 	}
 	if _, err := s.Add(t.Context(), "", session.ID, Input{
-		ID: "create-instead", Kind: "message", Text: "新建", Actor: "requester", SentAt: r.OfferAt + 1,
+		ID: "create-instead", Kind: "new", Actor: "requester", Revision: r.Revision, SentAt: r.OfferAt + 1,
 	}); err != nil {
 		t.Fatalf("valid replacement create: %v", err)
 	}

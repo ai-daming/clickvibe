@@ -388,7 +388,11 @@ func (p *PiAgent) prepareSpecSnapshot(ctx context.Context, req SpecRequest) (sna
 		}
 		return "", "", nil, "", &specStageError{stage: "git fetch failed; refusing stale cache", cause: ferr}
 	}
-	if !branchExists(bare, branch) {
+	present, probeErr := branchExists(ctx, bare, branch)
+	if probeErr != nil {
+		return "", "", nil, "", &specStageError{stage: "git show-ref failed", cause: probeErr}
+	}
+	if !present {
 		return "", "", nil, specBranchMissingNotice(branch), nil
 	}
 	out, rerr := p.gitOutput(ctx, ghConfigDir, "-C", bare, "rev-parse", "--verify", "refs/heads/"+branch+"^{commit}")

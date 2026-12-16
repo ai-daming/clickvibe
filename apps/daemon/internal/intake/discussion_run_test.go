@@ -39,7 +39,7 @@ func TestIntakeFeishuConfirmationExplainsEnabledScopes(t *testing.T) {
 		agent := &recoveryAgent{results: []intakeagent.Result{{Intent: intakeagent.IntentSupplement, Reply: "只改标题。", ScopeRestatement: "修改标题。"}}}
 		service.runDue(t.Context(), WorkerOptions{Agent: agent, GitHub: &recoveryGitHub{}})
 		view, err := service.Get(t.Context(), "", session.ID)
-		if err != nil || view.SpecEnabled != enabled || len(view.Messages) != 2 || strings.Contains(view.Messages[1].Text, "确认只建单") != enabled {
+		if err != nil || view.SpecEnabled != enabled || len(view.Messages) != 2 || strings.Contains(view.Messages[1].Text, "只需建单、不安排实施") != enabled || strings.Contains(view.Messages[1].Text, "请回复「") {
 			t.Fatalf("enabled=%v: %+v %v", enabled, view, err)
 		}
 	}
@@ -131,6 +131,21 @@ func TestIntakeDiscussionIntentlessReplyKeptWithoutOffer(t *testing.T) {
 	}
 	if text := r.Messages[1].Text; !strings.Contains(text, "登录页的报错在浏览器控制台可见。") || strings.Contains(text, "新增项目下拉筛选") {
 		t.Fatalf("message = %q, want the plain answer only", text)
+	}
+	assertNoWrite(t, g)
+}
+
+func TestBranchChangeInProposalRequiresConfirmation(t *testing.T) {
+	db, _ := openIntakeStore(t)
+	s := New(db, testResolve)
+	session := seedFeishu(t, s, "acme/app", "chat/root", nil)
+	target := "release/2.x"
+	a := &recoveryAgent{results: []intakeagent.Result{{Intent: intakeagent.IntentSupplement, Reply: "明白。", ScopeRestatement: "修复登录", TargetBranch: &target}}}
+	g := &recoveryGitHub{}
+	s.runDue(t.Context(), WorkerOptions{Agent: a, GitHub: g})
+	_, r := loadIntakeRecord(t, db, session.ID)
+	if r.Status != statusAwaitingConfirmation || r.Branch != target || !r.ExplicitBranch || r.ApprovedID != "" || !strings.Contains(r.Messages[len(r.Messages)-1].Text, "【目标分支】"+target) {
+		t.Fatal(r.Status, r.Branch, r.Messages)
 	}
 	assertNoWrite(t, g)
 }

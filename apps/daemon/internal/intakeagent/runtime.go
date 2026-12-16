@@ -37,10 +37,23 @@ func Discuss(ctx context.Context, agent Agent, request Request) (Result, error) 
 	request.explicitBranch = request.ExplicitBranch
 	request.checkRepo = false
 	result, err := agent.Intake(ctx, request)
+	if err == nil && result.SearchIssues {
+		if request.LoadOpenIssues == nil {
+			return Result{}, errors.New("issue search unavailable")
+		}
+		issues, lookupErr := request.LoadOpenIssues(ctx)
+		if lookupErr != nil {
+			return Result{}, lookupErr
+		}
+		request.LoadOpenIssues = nil
+		request.issueCandidates = append([]IssueRef{}, issues...)
+		result, err = agent.Intake(ctx, request)
+	}
 	if err != nil || !result.Investigate {
 		return result, err
 	}
 	clarified := result
+	request.LoadOpenIssues = nil
 	request.checkRepo = true
 	result, err = agent.Intake(ctx, request)
 	if err == nil && !result.Investigate && usableDiscussion(result) {
@@ -60,7 +73,7 @@ func unverifiedClarification(first Result, cause error) Result {
 }
 
 func usableDiscussion(res Result) bool {
-	return strings.TrimSpace(res.Reply) != "" || res.ScopeRestatement != "" ||
+	return res.Action != "" || strings.TrimSpace(res.Reply) != "" || res.ScopeRestatement != "" ||
 		res.ScopeUnchanged || len(res.PreflightEvidence) > 0 || res.DecisionMessageID != "" ||
 		len(res.MaterialIDs) > 0 || len(res.Artifacts) > 0
 }
@@ -101,11 +114,6 @@ func Summarize(ctx context.Context, agent Agent, request Request, approvalMessag
 // Only the authenticated requester may apply its result to a session.
 func ParseTargetBranch(text string) (branch string, selected, malformed bool) {
 	return parseTargetBranch(text)
-}
-
-// ExplicitCancellation recognizes the existing whole-reply cancel commands.
-func ExplicitCancellation(text string) bool {
-	return explicitCancellation(text)
 }
 
 var (

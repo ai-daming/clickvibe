@@ -318,11 +318,6 @@ func TestRemoteSpecOfficialActions(t *testing.T) {
 			continue
 		}
 		switch in.Kind {
-		case "confirm":
-			if !in.CreateOnly || in.Revision != 3 || in.Actor != "owner" {
-				t.Fatalf("bad confirm: %+v", in)
-			}
-			got = append(got, "confirm")
 		case "approve_issue_edit":
 			if in.Revision != 3 {
 				t.Fatalf("bad approve: %+v", in)
@@ -335,7 +330,7 @@ func TestRemoteSpecOfficialActions(t *testing.T) {
 		}
 	}
 	joined := strings.Join(got, ",")
-	if joined != "confirm,message,approve,message" {
+	if joined != "message,message,approve,message" {
 		t.Fatalf("official action routing = %q (inputs %+v)", joined, inputs)
 	}
 	if _, err := a.Store.OutboxItem(t.Context(), remoteIntakeKey("sess-9", "spec-edit-hint/2")); err != nil {
@@ -343,7 +338,7 @@ func TestRemoteSpecOfficialActions(t *testing.T) {
 	}
 }
 
-func TestRemoteSpecUnboundConfirmAwaitingCreatesIssueOnly(t *testing.T) {
+func TestRemoteSpecUnboundConfirmForwardsOriginalText(t *testing.T) {
 	s := specSession("sess-9")
 	s.Status = "awaiting_confirmation"
 	s.SpecStatus, s.SpecQuestion, s.SpecSummary = "", "", ""
@@ -361,7 +356,7 @@ func TestRemoteSpecUnboundConfirmAwaitingCreatesIssueOnly(t *testing.T) {
 		t.Fatalf("expected one input, got %+v", inputs)
 	}
 	in := inputs[0]
-	if in.Kind != "confirm" || !in.CreateOnly || in.Revision != 5 || in.Actor != "owner" || in.Text != "确认只建单" || in.SentAt != 1700000000000 || in.ParentMessageID != "" {
+	if in.Kind != "message" || in.CreateOnly || in.Revision != 0 || in.Actor != "owner" || in.Text != "确认只建单" || in.SentAt != 1700000000000 || in.ParentMessageID != "" {
 		t.Fatalf("bad confirm input: %+v", in)
 	}
 }
@@ -401,18 +396,15 @@ func TestRemoteSpecUndeliveredAttachmentBlocksConfirm(t *testing.T) {
 	if consumed, err := a.handleInbound(ctx, "bot", confirm, false); err != nil || !consumed {
 		t.Fatalf("consumed=%v err=%v", consumed, err)
 	}
-	if inputs := d.recorded(); len(inputs) != 0 {
+	if inputs := specUserInputs(d); len(inputs) != 1 || inputs[0].Kind != "message" || inputs[0].CreateOnly || inputs[0].Text != confirm.Text {
 		t.Fatalf("undelivered attachment must not become consent: %+v", inputs)
-	}
-	if _, err := a.Store.OutboxItem(ctx, remoteIntakeKey("sess-9", "spec-attach-gate")); err != nil {
-		t.Fatalf("waiting hint missing: %v", err)
 	}
 	note := feishu.Message{RootID: "root", MessageID: "mn", ChatID: "chat", SenderOpenID: "owner", Text: "补充一句背景", ParentID: "root"}
 	if consumed, err := a.handleInbound(ctx, "bot", note, false); err != nil || !consumed {
 		t.Fatalf("consumed=%v err=%v", consumed, err)
 	}
 	inputs := specUserInputs(d)
-	if len(inputs) != 1 || inputs[0].Kind != "message" || inputs[0].Text != "补充一句背景" {
+	if len(inputs) != 2 || inputs[1].Kind != "message" || inputs[1].Text != "补充一句背景" {
 		t.Fatalf("ordinary supplement blocked: %+v", inputs)
 	}
 }

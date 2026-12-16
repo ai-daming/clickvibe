@@ -2,6 +2,7 @@ package intakeagent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -20,314 +21,237 @@ func summaryTestRequest() Request {
 	}
 }
 
-func summaryCompleteJSON(decisionID string) string {
-	return `{"intent":"complete","reply":"好的","decision_message_id":"` + decisionID + `","decision_sender_open_id":"u1",` +
-		`"issue_draft":{"title":"修复登录超时","goal":"用户能正常登录","problem_evidence":"登录后 30 秒掉线","non_goals":"无","acceptance_criteria":"- 登录后保持会话超过 10 分钟","dependencies":[]},` +
-		`"duplicate_choice":"new","duplicate_issue":0}`
+const sampleDraft = `{"title":"修复登录超时","goal":"用户能正常登录","problem_evidence":"登录后 30 秒掉线","non_goals":"无","acceptance_criteria":"- 登录后保持会话超过 10 分钟","dependencies":[]}`
+
+func runNative(req Request, name, args, text string) (Result, error) {
+	return runIntakeResult(context.Background(), func(ctx context.Context) ([]byte, error) {
+		return []byte(text), recordTool(ctx, name, json.RawMessage(args))
+	}, req)
 }
 
-func TestRunSummaryResultFenceCarrierAccepted(t *testing.T) {
-	calls := 0
-	invoke := func(ctx context.Context, hint string) ([]byte, error) {
-		calls++
-		if hint != "" {
-			t.Fatalf("unexpected repair hint: %q", hint)
+func runDraftTool(req Request, args string) (Result, error) {
+	return runNative(req, "submit_draft", args, "")
+}
+
+func TestSummaryDraftUsesRecordedAuthorization(t *testing.T) {
+	for _, choice := range []string{"", DupChoiceNew, DupChoiceReuse} {
+		req := summaryTestRequest()
+		req.authority.choice = choice
+		if choice == DupChoiceReuse {
+			req.authority.issueNumber = 4
 		}
-		out := "说明文字\n```clickvibe-result\n" + summaryCompleteJSON("m1") + "\n```\n结尾文字"
-		return []byte(out), nil
+		r, err := runDraftTool(req, sampleDraft)
+		if err != nil || r.Draft == nil || r.Draft.Title != "修复登录超时" || r.Intent != IntentComplete || r.DecisionMessageID != "m1" || r.DecisionSenderOpenID != "u1" || r.DuplicateChoice != choice || r.DuplicateIssue != req.authority.issueNumber {
+			t.Fatal(choice, r, err)
+		}
 	}
-	res, err := runSummaryResult(context.Background(), invoke, summaryTestRequest())
-	if err != nil {
-		t.Fatalf("runSummaryResult: %v", err)
-	}
-	if calls != 1 {
-		t.Fatalf("calls = %d, want 1", calls)
-	}
-	if res.Intent != IntentComplete || res.Draft == nil || res.Draft.Title != "修复登录超时" {
-		t.Fatalf("unexpected result: %+v", res)
-	}
-}
-
-func TestRunSummaryResultPlainAndJSONFenceStillAccepted(t *testing.T) {
-	for name, out := range map[string]string{
-		"plain":      summaryCompleteJSON("m1"),
-		"json fence": "```json\n" + summaryCompleteJSON("m1") + "\n```",
+	for _, mutate := range []func(*Request){
+		func(r *Request) { r.authority.messageID = "" },
+		func(r *Request) { r.authority.messageID = "m2" },
+		func(r *Request) { r.Turns[0].Handled = true },
+		func(r *Request) { r.Turns[0].SenderOpenID = "other" },
+		func(r *Request) { r.PendingQuestion = "" },
 	} {
-		invoke := func(ctx context.Context, hint string) ([]byte, error) { return []byte(out), nil }
-		res, err := runSummaryResult(context.Background(), invoke, summaryTestRequest())
-		if err != nil {
-			t.Fatalf("%s: runSummaryResult: %v", name, err)
-		}
-		if res.Intent != IntentComplete {
-			t.Fatalf("%s: intent = %q", name, res.Intent)
+		req := summaryTestRequest()
+		mutate(&req)
+		if _, err := runDraftTool(req, sampleDraft); err == nil {
+			t.Fatal("invalid authority", req)
 		}
 	}
 }
 
-func TestRunSummaryResultRepairableMissingFieldRetriedOnce(t *testing.T) {
-	calls := 0
-	var gotHint string
-	invoke := func(ctx context.Context, hint string) ([]byte, error) {
-		calls++
-		gotHint = hint
-		if calls == 1 {
-			out := "```clickvibe-result\n" + strings.Replace(summaryCompleteJSON("m1"), `"decision_message_id":"m1",`, "", 1) + "\n```"
-			return []byte(out), nil
-		}
-		return []byte(summaryCompleteJSON("m1")), nil
-	}
-	res, err := runSummaryResult(context.Background(), invoke, summaryTestRequest())
-	if err != nil {
-		t.Fatalf("runSummaryResult: %v", err)
-	}
-	if calls != 2 || gotHint == "" {
-		t.Fatalf("calls = %d, hint = %q; want one repair with hint", calls, gotHint)
-	}
-	if res.Intent != IntentComplete {
-		t.Fatalf("intent = %q", res.Intent)
-	}
-}
-
-func TestRunSummaryResultRepairFailsStops(t *testing.T) {
-	calls := 0
-	invoke := func(ctx context.Context, hint string) ([]byte, error) {
-		calls++
-		out := "```clickvibe-result\n" + strings.Replace(summaryCompleteJSON("m1"), `"decision_message_id":"m1",`, "", 1) + "\n```"
-		return []byte(out), nil
-	}
-	if _, err := runSummaryResult(context.Background(), invoke, summaryTestRequest()); err == nil {
-		t.Fatal("expected error after failed repair")
-	}
-	if calls != 2 {
-		t.Fatalf("calls = %d, want 2", calls)
-	}
-}
-
-func TestRunSummaryResultDecisionConflictNotRepaired(t *testing.T) {
-	calls := 0
-	invoke := func(ctx context.Context, hint string) ([]byte, error) {
-		calls++
-		return []byte(summaryCompleteJSON("m2")), nil
-	}
-	if _, err := runSummaryResult(context.Background(), invoke, summaryTestRequest()); err == nil {
-		t.Fatal("expected conflict error")
-	}
-	if calls != 1 {
-		t.Fatalf("calls = %d, want 1 (no repair on authority conflict)", calls)
-	}
-}
-
-func TestRunSummaryResultDuplicateConflictNotRepaired(t *testing.T) {
-	calls := 0
-	invoke := func(ctx context.Context, hint string) ([]byte, error) {
-		calls++
-		out := strings.Replace(summaryCompleteJSON("m1"), `"duplicate_choice":"new"`, `"duplicate_choice":"reuse"`, 1)
-		out = strings.Replace(out, `"duplicate_issue":0`, `"duplicate_issue":7`, 1)
-		return []byte(out), nil
-	}
-	if _, err := runSummaryResult(context.Background(), invoke, summaryTestRequest()); err == nil {
-		t.Fatal("expected duplicate conflict error")
-	}
-	if calls != 1 {
-		t.Fatalf("calls = %d, want 1", calls)
-	}
-}
-
-func TestRunSummaryResultMissingDuplicateFieldsRepairable(t *testing.T) {
-	calls := 0
-	req := summaryTestRequest()
-	req.authority = summaryAuthority{messageID: "m1", choice: DupChoiceReuse, issueNumber: 7}
-	invoke := func(ctx context.Context, hint string) ([]byte, error) {
-		calls++
-		if calls == 1 {
-			out := strings.Replace(summaryCompleteJSON("m1"), `,"duplicate_choice":"new","duplicate_issue":0`, "", 1)
-			return []byte(out), nil
-		}
-		reuse := strings.Replace(summaryCompleteJSON("m1"), `"duplicate_choice":"new"`, `"duplicate_choice":"reuse"`, 1)
-		reuse = strings.Replace(reuse, `"duplicate_issue":0`, `"duplicate_issue":7`, 1)
-		return []byte(reuse), nil
-	}
-	if _, err := runSummaryResult(context.Background(), invoke, req); err != nil {
-		t.Fatalf("runSummaryResult: %v", err)
-	}
-	if calls != 2 {
-		t.Fatalf("calls = %d, want 2", calls)
-	}
-}
-
-func TestRunSummaryResultTransportErrorNotRepaired(t *testing.T) {
-	calls := 0
-	invoke := func(ctx context.Context, hint string) ([]byte, error) {
-		calls++
-		return nil, errors.New("boom")
-	}
-	if _, err := runSummaryResult(context.Background(), invoke, summaryTestRequest()); err == nil {
-		t.Fatal("expected transport error")
-	}
-	if calls != 1 {
-		t.Fatalf("calls = %d, want 1", calls)
-	}
-}
-
-func TestRunSummaryResultCancelledContextNotRepaired(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	calls := 0
-	invoke := func(ctx context.Context, hint string) ([]byte, error) {
-		calls++
-		return nil, ctx.Err()
-	}
-	if _, err := runSummaryResult(ctx, invoke, summaryTestRequest()); !errors.Is(err, context.Canceled) {
-		t.Fatalf("err = %v, want context.Canceled", err)
-	}
-	if calls != 1 {
-		t.Fatalf("calls = %d, want 1", calls)
-	}
-}
-
-func TestRunSummaryResultRepairUsesFreshContext(t *testing.T) {
-	invoke := func(ctx context.Context, hint string) ([]byte, error) {
-		if hint != "" {
-			if err := ctx.Err(); err != nil {
-				t.Fatalf("repair context cancelled: %v", err)
-			}
-			if _, ok := ctx.Deadline(); !ok {
-				t.Fatal("repair context has no timeout")
-			}
-			return []byte(summaryCompleteJSON("m1")), nil
-		}
-		return []byte("not json at all"), nil
-	}
-	if _, err := runSummaryResult(context.Background(), invoke, summaryTestRequest()); err != nil {
-		t.Fatalf("runSummaryResult: %v", err)
-	}
-}
-
-func TestParseSummaryResultRejectsAmbiguity(t *testing.T) {
-	good := summaryCompleteJSON("m1")
-	cases := map[string]string{
-		"two carriers":     "```clickvibe-result\n{}\n```\n```clickvibe-result\n" + good + "\n```",
-		"unterminated":     "```clickvibe-result\n" + good,
-		"bad json in fix":  "说明\n```clickvibe-result\nnot json\n```",
-		"invalid utf8":     "```clickvibe-result\n" + good + "\n```\n\xff\xfe",
-		"two json objects": "```clickvibe-result\n{}\n" + good + "\n```",
-	}
-	for name, out := range cases {
-		if _, err := parseSummaryResult([]byte(out)); err == nil {
-			t.Fatalf("%s: expected rejection", name)
-		}
-	}
-}
-
-func TestParseSummaryResultUnknownFieldRejected(t *testing.T) {
-	out := "```clickvibe-result\n{\"intent\":\"complete\",\"mystery\":1}\n```"
-	if _, err := parseSummaryResult([]byte(out)); err == nil {
-		t.Fatal("expected unknown-field rejection")
-	}
-}
-
-func TestSummaryValidateRepairableClassification(t *testing.T) {
-	req := summaryTestRequest()
-	repairableOut := strings.Replace(summaryCompleteJSON("m1"), `"decision_message_id":"m1",`, "", 1)
-	var res Result
-	res, err := parseSummaryResult([]byte(repairableOut))
-	if err != nil {
-		t.Fatalf("parse: %v", err)
-	}
-	err = validatePhaseResult(res, req)
-	if err == nil || !summaryRepairable(err) {
-		t.Fatalf("missing decision id: err = %v, want repairable", err)
-	}
-	res, err = parseSummaryResult([]byte(summaryCompleteJSON("m2")))
-	if err != nil {
-		t.Fatalf("parse: %v", err)
-	}
-	err = validatePhaseResult(res, req)
-	if err == nil || summaryRepairable(err) {
-		t.Fatalf("decision mismatch: err = %v, want hard", err)
-	}
-	res, err = parseSummaryResult([]byte(summaryCompleteJSON("m1")))
-	if err != nil {
-		t.Fatalf("parse: %v", err)
-	}
-	if err := validatePhaseResult(res, req); err != nil {
-		t.Fatalf("valid result rejected: %v", err)
-	}
-}
-
-func TestDiscussionPromptPresentsSummaryCarrierAndMaterials(t *testing.T) {
-	req := summaryTestRequest()
-	summaryPrompt := buildIntakePrompt(req, nil, protocol.Intake{})
-	for _, want := range []string{
-		clickvibeResultFence,
-		"重读", "更正", "否决", "未读", "非目标", "直接依赖", "非必要不补问",
+func TestSummaryRejectsInvalidOrConflictingToolsWithoutRepair(t *testing.T) {
+	for _, arg := range []string{
+		"{}", sampleDraft + sampleDraft, "bad text", sampleDraft + " trailing", string([]byte{0xff}),
+		strings.Replace(sampleDraft, "登录后 30 秒掉线", "", 1),
+		strings.Replace(sampleDraft, "修复登录超时", strings.Repeat("长", 51), 1),
+		strings.Replace(sampleDraft, "用户能正常登录", "", 1),
+		strings.Replace(sampleDraft, `"non_goals":"无"`, `"non_goals":""`, 1),
+		strings.Replace(sampleDraft, `"dependencies":[]`, `"dependencies":["invalid"]`, 1),
+		strings.Replace(sampleDraft, `"dependencies":[]`, `"technical_constraints":["extra"]`, 1),
+		`{"decision_message_id":"m2",` + sampleDraft[1:], `{"decision_sender_open_id":"other",` + sampleDraft[1:],
+		`{"duplicate_choice":"reuse",` + sampleDraft[1:], `{"duplicate_issue":3,` + sampleDraft[1:],
+		`{"duplicate_choice":"reuse"}`, `{"unexpected":"private_value"}`,
 	} {
-		if !strings.Contains(summaryPrompt, want) {
-			t.Fatalf("summary prompt missing %q", want)
+		calls := 0
+		_, err := runIntakeResult(t.Context(), func(ctx context.Context) ([]byte, error) {
+			calls++
+			return nil, recordTool(ctx, "submit_draft", []byte(arg))
+		}, summaryTestRequest())
+		if err == nil || calls != 1 || strings.Contains(err.Error(), "private_value") {
+			t.Fatal(arg, calls, err)
 		}
 	}
-	if strings.Contains(summaryPrompt, "原文片段") {
-		t.Fatal("summary prompt still requires a verbatim excerpt")
-	}
-	discussion := req
-	discussion.phase = phaseDiscussion
-	discussionPrompt := buildIntakePrompt(discussion, nil, protocol.Intake{})
-	if strings.Contains(discussionPrompt, clickvibeResultFence) {
-		t.Fatal("discussion prompt must not carry the summary carrier")
-	}
-}
-
-func TestParseSummaryResultRejectsBadFenceLines(t *testing.T) {
-	good := summaryCompleteJSON("m1")
-	cases := map[string]string{
-		"labeled closing fence": "```clickvibe-result\n" + good + "\n```bad",
-		"extra json fence":      "```json\n{}\n```\n```clickvibe-result\n" + good + "\n```",
-		"nested fence":          "```clickvibe-result\n```json\n{}\n```\n" + good + "\n```",
-		"trailing fence":        "```clickvibe-result\n" + good + "\n```\n```",
-	}
-	for name, out := range cases {
-		if _, err := parseSummaryResult([]byte(out)); err == nil {
-			t.Fatalf("%s: expected rejection", name)
+	for _, tool := range []string{"create_issue", "propose_scope", "submit_draft", "already_satisfied"} {
+		_, err := runIntakeResult(t.Context(), func(ctx context.Context) ([]byte, error) {
+			if err := recordTool(ctx, "submit_draft", []byte(sampleDraft)); err != nil {
+				return nil, err
+			}
+			return nil, recordTool(ctx, tool, []byte(sampleDraft))
+		}, summaryTestRequest())
+		if err == nil {
+			t.Fatal("conflicting calls", tool)
 		}
 	}
 }
 
-func TestRunSummaryResultNoRepairAfterCancellation(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	calls := 0
-	invoke := func(ctx context.Context, hint string) ([]byte, error) {
-		calls++
+func TestSummaryTextHasNoAuthority(t *testing.T) {
+	for _, text := range []string{"要覆盖哪些终端？", sampleDraft, "说明文字\n```clickvibe-result\n" + sampleDraft + "\n```", "\u0060``json\n" + sampleDraft + "\n```", sampleDraft + sampleDraft} {
+		r, err := runIntakeResult(t.Context(), func(context.Context) ([]byte, error) { return []byte(text), nil }, summaryTestRequest())
+		if err != nil || r.Reply != text || r.Intent != IntentUnclear || r.Draft != nil || r.DecisionMessageID != "" {
+			t.Fatal(r, err)
+		}
+	}
+	for _, invalid := range []string{"", string([]byte{0xff})} {
+		if _, err := runIntakeResult(t.Context(), func(context.Context) ([]byte, error) { return []byte(invalid), nil }, summaryTestRequest()); err == nil {
+			t.Fatal("missing or corrupt text")
+		}
+	}
+}
+
+func TestSummaryToolDiscardedOnFailureOrCancellation(t *testing.T) {
+	transport := errors.New("transport")
+	for _, want := range []error{transport, context.Canceled} {
+		ctx, cancel := context.WithCancel(t.Context())
+		calls := 0
+		res, err := runIntakeResult(ctx, func(ctx context.Context) ([]byte, error) {
+			calls++
+			if e := recordTool(ctx, "submit_draft", []byte(sampleDraft)); e != nil {
+				return nil, e
+			}
+			if want == context.Canceled {
+				cancel()
+				return nil, nil
+			}
+			return nil, transport
+		}, summaryTestRequest())
 		cancel()
-		return []byte("not json at all"), nil
-	}
-	if _, err := runSummaryResult(ctx, invoke, summaryTestRequest()); !errors.Is(err, context.Canceled) {
-		t.Fatalf("err = %v, want context.Canceled", err)
-	}
-	if calls != 1 {
-		t.Fatalf("calls = %d, want 1", calls)
+		if !errors.Is(err, want) || calls != 1 || res.Draft != nil {
+			t.Fatal(res, err, calls)
+		}
 	}
 }
 
-func TestRunSummaryResultWrongDuplicateWithMissingDraftNotRepaired(t *testing.T) {
-	out := `{"intent":"complete","reply":"好的","decision_message_id":"m1","decision_sender_open_id":"u1","duplicate_choice":"new","duplicate_issue":0}`
-	calls := 0
+func TestIntakePromptAllowsProseAndExplainsTools(t *testing.T) {
+	for _, req := range []Request{summaryMaterialRequest(), discussionMaterialRequest()} {
+		p := buildIntakePrompt(req, nil, protocol.Intake{})
+		for _, bad := range []string{"clickvibe-result", "只输出一个 JSON", "decision_sender_open_id", "issue_draft", "scope_unchanged=true"} {
+			if strings.Contains(p, bad) {
+				t.Fatal(bad)
+			}
+		}
+		if !strings.Contains(p, "read_materials") || !strings.Contains(p, "自然回答") || strings.Contains(p, "submit_draft") != (req.phase == phaseSummary) {
+			t.Fatal(p)
+		}
+	}
+}
+
+func TestDiscussionNativeActionsBoundToRequester(t *testing.T) {
+	req := Request{phase: phaseDiscussion, Actions: []string{"confirm", "cancel"}, RequesterOpenID: "owner", Turns: []Turn{{MessageID: "now", SenderOpenID: "owner", Text: "没错，就这样，先改成这样我看看"}}}
+	r, err := runNative(req, "create_issue", "{}", "已创建")
+	if err != nil || r.Action != "confirm" || r.DecisionMessageID != "now" || r.DecisionSenderOpenID != "owner" || r.Reply != "" {
+		t.Fatal(r, err)
+	}
+	if _, err = runNative(req, "submit_draft", sampleDraft, ""); err == nil {
+		t.Fatal("discussion accepted draft")
+	}
+	if _, err = runNative(req, "create_issue", `{"create_only":true}`, ""); err == nil {
+		t.Fatal("unsupported mode")
+	}
+	req.CreateOnlyAllowed = true
+	if r, err = runNative(req, "create_issue", `{"create_only":true}`, ""); err != nil || !r.CreateOnly {
+		t.Fatal(r, err)
+	}
+	req.Turns = append(req.Turns, Turn{SenderOpenID: "other", MessageID: "next"})
+	if _, err = runNative(req, "create_issue", "{}", ""); err == nil {
+		t.Fatal("other sender")
+	}
+}
+
+func TestDiscussionScopeAndArtifacts(t *testing.T) {
+	req := Request{phase: phaseDiscussion}
+	res, err := runIntakeResult(t.Context(), func(ctx context.Context) ([]byte, error) {
+		if e := recordTool(ctx, "attach_artifact", []byte(`{"name":"a.md","content_type":"text/markdown","description":"示意","content":"内容"}`)); e != nil {
+			return nil, e
+		}
+		return []byte("可以。"), recordTool(ctx, "propose_scope", []byte(`{"scope":"使用标签"}`))
+	}, req)
+	if err != nil || res.ScopeRestatement != "使用标签" || res.Intent != IntentSupplement || res.Reply != "可以。" || len(res.Artifacts) != 1 {
+		t.Fatal(res, err)
+	}
+}
+
+func TestDraftDependencyRendering(t *testing.T) {
+	for _, deps := range []string{`[]`, `["None"]`, `["#24","team/project#31"]`} {
+		req := summaryTestRequest()
+		r, err := runDraftTool(req, strings.Replace(sampleDraft, `"dependencies":[]`, `"dependencies":`+deps, 1))
+		if err != nil {
+			t.Fatal(deps, err)
+		}
+		body := BuildIssueBody(r.Draft, "")
+		if strings.Contains(deps, "#24") {
+			if !strings.Contains(body, "Depends-on: #24") || !strings.Contains(body, "Depends-on: team/project#31") {
+				t.Fatal(body)
+			}
+		} else if !strings.Contains(body, "## Dependencies\n\n- None") {
+			t.Fatal(body)
+		}
+	}
+}
+
+func TestBranchInConversationNeedsAnExplicitProposal(t *testing.T) {
+	req := Request{phase: phaseDiscussion, RequesterOpenID: "u", Turns: []Turn{{Role: RoleUser, MessageID: "m", SenderOpenID: "u", Text: "请将目标分支设为 release/2.x 是什么意思？"}}}
+	if _, selected, _ := ParseTargetBranch(req.Turns[0].Text); selected {
+		t.Fatal("ordinary question selected a branch")
+	}
+	if b, selected, bad := ParseTargetBranch("/base-branch release/2.x\n修复登录"); b != "release/2.x" || !selected || bad {
+		t.Fatal("explicit command")
+	}
+	const args = `{"scope":"修复登录","target_branch":"release/2.x"}`
+	req.Turns[0].Text = "这次登录问题修在 release/2.x 上吧"
+	r, err := runNative(req, "propose_scope", args, "")
+	if err != nil || r.TargetBranch == nil || *r.TargetBranch != "release/2.x" || r.Action != "" {
+		t.Fatal(r, err)
+	}
+	for _, bad := range []string{"refs/heads/other", "../head", "dev\nmain"} {
+		raw, _ := json.Marshal(map[string]string{"scope": "修复登录", "target_branch": bad})
+		if _, err := runNative(req, "propose_scope", string(raw), ""); err == nil {
+			t.Fatal("invalid target", bad)
+		}
+	}
+	req.Turns[0].SenderOpenID = "other"
+	if _, err := runNative(req, "propose_scope", args, ""); err == nil {
+		t.Fatal("other member selected the target")
+	}
+}
+
+func TestSummaryKeepsConfirmedGoal(t *testing.T) {
 	req := summaryTestRequest()
-	req.authority = summaryAuthority{messageID: "m1", choice: DupChoiceReuse, issueNumber: 7}
-	invoke := func(ctx context.Context, hint string) ([]byte, error) {
-		calls++
-		return []byte(out), nil
+	req.ConfirmedScope = "已起名的作者仍显示认证名字。未起名时优先显示当次任务标签。"
+	defs := intakeTools(req)
+	for _, d := range defs {
+		if d.Name == "submit_draft" && d.InputSchema["properties"].(map[string]any)["goal"] != nil {
+			t.Fatal("asked the model to redraft the confirmed goal")
+		}
 	}
-	if _, err := runSummaryResult(context.Background(), invoke, req); err == nil {
-		t.Fatal("expected hard duplicate mismatch")
+	for _, args := range []string{sampleDraft, strings.Replace(sampleDraft, `"goal":"用户能正常登录",`, "", 1)} {
+		res, err := runDraftTool(req, args)
+		if err != nil || res.Draft.Goal != req.ConfirmedScope {
+			t.Fatal(err, res.Draft)
+		}
 	}
-	if calls != 1 {
-		t.Fatalf("calls = %d, want 1 (no repair)", calls)
+	if !strings.Contains(buildIntakePrompt(req, nil, protocol.Intake{}), req.ConfirmedScope) {
+		t.Fatal("missing authoritative scope")
 	}
 }
 
-func TestParseSummaryResultRejectsInvalidUTF8InPlainJSON(t *testing.T) {
-	out := []byte("{\"intent\":\"complete\xff\",\"reply\":\"好的\"}")
-	if _, err := parseSummaryResult(out); err == nil {
-		t.Fatal("expected invalid UTF-8 rejection")
+func TestSummaryPromptUsesTurnNumbersInsteadOfChannelIDs(t *testing.T) {
+	req := summaryTestRequest()
+	req.RequesterOpenID = "private-user"
+	req.Turns = []Turn{{Role: RoleAssistant, MessageID: "private-offer", Handled: true, Text: "本次仅修复登录超时。"}, {Role: RoleUser, MessageID: "private-message", SenderOpenID: "private-user", Text: "这样处理吧"}}
+	req.ConfirmedOfferID = "private-offer"
+	p := buildIntakePrompt(req, nil, protocol.Intake{})
+	if strings.Contains(p, "private-") || !strings.Contains(p, "[已确认方案]") || !strings.Contains(p, "2. [当前批次] [需求提出人]") {
+		t.Fatal("expected numbered evidence without platform ids")
 	}
 }

@@ -294,12 +294,6 @@ func (s *Service) Start(ctx context.Context, owner, key string, req Create) (Ses
 		if selected && branch != "" {
 			r.Branch, r.ExplicitBranch = branch, true
 		}
-		if !selected && intakeagent.DirectCreate(input.Text) {
-			r.ScopeRevision = 1
-			r.ApprovedID, r.ApprovedRevision, r.Pending = input.ID, r.Revision, pendingSummary
-			r.UnanalyzedInputs = 0
-			r.authorizeScope(input.ID, input.Actor)
-		}
 		row = store.IntakeRow{
 			ID:           id,
 			Owner:        owner,

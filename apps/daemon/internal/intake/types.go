@@ -168,10 +168,14 @@ func New(db *store.Store, resolve func(context.Context, string) (config.Repo, er
 
 // record is the private, persisted form of a session with bookkeeping state.
 type record struct {
-	Session            `json:",inline"`
-	PublishMaterialIDs []string        `json:"publish_material_ids,omitempty"`
-	Buffered           []bufferedInput `json:"buffered_inputs,omitempty"`
-	IssueEdit          *issueEdit      `json:"issue_edit,omitempty"`
+	// Keep only the displayed business scope, without private chat or delivery instructions.
+	ProposedScope           string `json:"proposed_scope,omitempty"`
+	ConfirmedOfferID        string `json:"confirmed_offer_id,omitempty"`
+	DiscussionControlStatus string `json:"discussion_control_status,omitempty"`
+	Session                 `json:",inline"`
+	PublishMaterialIDs      []string        `json:"publish_material_ids,omitempty"`
+	Buffered                []bufferedInput `json:"buffered_inputs,omitempty"`
+	IssueEdit               *issueEdit      `json:"issue_edit,omitempty"`
 
 	Seen        map[string]string `json:"seen"`
 	DeliveredAt int64             `json:"delivered_at"`

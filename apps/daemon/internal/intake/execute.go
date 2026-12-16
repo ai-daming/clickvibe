@@ -114,6 +114,7 @@ func (s *Service) runDiscussion(ctx context.Context, o WorkerOptions, row store.
 		return err
 	}
 	obs := newRunObserver()
+	req.Actions, req.CreateOnlyAllowed = discussionActions(r, row.Owner == "")
 	req.Observe = obs.receive
 	reads := []intakeagent.Request{req}
 	result, err := intakeagent.Discuss(ctx, o.Agent, req)
@@ -122,6 +123,7 @@ func (s *Service) runDiscussion(ctx context.Context, o WorkerOptions, row store.
 		req, release, err = s.prepareModelRequest(ctx, o, row, r, repo, result.MaterialIDs)
 		defer release()
 		if err == nil {
+			req.Actions, req.CreateOnlyAllowed = discussionActions(r, row.Owner == "")
 			req.Observe = obs.receive
 			reads = append(reads, req)
 			result, err = intakeagent.Discuss(ctx, o.Agent, req)
@@ -141,6 +143,9 @@ func (s *Service) runDiscussion(ctx context.Context, o WorkerOptions, row store.
 		if err := r.notePreparedMaterials(tx, *row, reads); err != nil {
 			return err
 		}
+		if result.Action != "" {
+			return applyAgentAction(r, row, result)
+		}
 		switch {
 		case result.Intent == intakeagent.IntentAlreadySatisfied:
 			offerPreflight(r, result)
@@ -150,15 +155,29 @@ func (s *Service) runDiscussion(ctx context.Context, o WorkerOptions, row store.
 			if r.ExplicitBranch {
 				override = r.Branch
 			}
+			if result.TargetBranch != nil {
+				override = *result.TargetBranch
+			}
 			offerText := intakeagent.DiscussionOffer(override, result)
 			if r.SpecEnabled && r.Origin != nil && strings.HasPrefix(r.Origin.Connector, "feishu:") {
-				offerText += "\n回复「确认建单」会在规格就绪后按项目策略安排实施；若只需要 Issue，请回复「确认只建单」。"
+				offerText += "\n同意后会在规格就绪时按项目策略安排实施。若只需建单、不安排实施，请直接说明。"
 			}
 			const overlongNote = "\n（范围说明过长，本轮未完整展示范围，也未进入建单确认；可继续补充。）"
 			if utf8.RuneCountInString(offerText) > 3500 {
 				appendAssistant(r, limitText(intakeagent.PlainReply(result.Reply), 3500-utf8.RuneCountInString(overlongNote))+overlongNote)
 				break
 			}
+			if result.TargetBranch != nil {
+				target := override
+				if target == "" {
+					target = repo.BaseBranch
+				}
+				if target != r.Branch {
+					r.Preflight, r.PreflightAt = false, 0
+				}
+				r.Branch, r.ExplicitBranch = target, override != ""
+			}
+			r.ProposedScope = intakeagent.PlainReply(result.ScopeRestatement)
 			offer(r, statusAwaitingConfirmation, offerText)
 		default:
 			appendAssistant(r, intakeagent.PlainReply(result.Reply))
@@ -170,7 +189,7 @@ func (s *Service) runDiscussion(ctx context.Context, o WorkerOptions, row store.
 }
 
 func offerPreflight(r *record, result intakeagent.Result) {
-	const suffix = "\n如果仍有差异，请说明具体情况。无需建单时可回复「取消需求」。"
+	const suffix = "\n如果仍有差异，请说明具体情况。无需建单也可以直接告诉我。"
 	var text strings.Builder
 	text.WriteString(limitText(intakeagent.SanitizeSecretsKeepLinks(result.Reply), 1200))
 	for _, item := range result.PreflightEvidence {
@@ -283,17 +302,25 @@ func (s *Service) runSummary(ctx context.Context, o WorkerOptions, row store.Int
 	return s.createIssue(ctx, o, row, r, repo, result.Draft.Title, intakeagent.BuildIssueBody(result.Draft, override), files)
 }
 
-func (s *Service) checkDuplicate(ctx context.Context, o WorkerOptions, row store.IntakeRow, repo config.Repo, draft *intakeagent.Draft) (bool, store.IntakeRow, error) {
-	issues, err := o.GitHub.ListIntakeIssues(ctx, repo)
+func intakeCandidates(ctx context.Context, client IssueClient, repo config.Repo) ([]intakeagent.IssueRef, error) {
+	issues, err := client.ListIntakeIssues(ctx, repo)
 	if err != nil {
-		return true, row, s.failRead(ctx, row, "查找相似 Issue", err, github.RetryableIntakeRead(err))
-	}
-	if len(issues) == 0 {
-		return false, row, nil
+		return nil, err
 	}
 	candidates := make([]intakeagent.IssueRef, 0, len(issues))
 	for _, ref := range issues {
 		candidates = append(candidates, intakeagent.IssueRef{Number: ref.Number, Title: ref.Title, URL: ref.URL, Body: ref.Body, State: ref.State})
+	}
+	return candidates, nil
+}
+
+func (s *Service) checkDuplicate(ctx context.Context, o WorkerOptions, row store.IntakeRow, repo config.Repo, draft *intakeagent.Draft) (bool, store.IntakeRow, error) {
+	candidates, err := intakeCandidates(ctx, o.GitHub, repo)
+	if err != nil {
+		return true, row, s.failRead(ctx, row, "查找相似 Issue", err, github.RetryableIntakeRead(err))
+	}
+	if len(candidates) == 0 {
+		return false, row, nil
 	}
 	row, err = s.beginRun(ctx, row, runPhaseDedupe, o)
 	if err != nil {
@@ -313,7 +340,7 @@ func (s *Service) checkDuplicate(ctx context.Context, o WorkerOptions, row store
 			_, err := s.mutate(ctx, row, func(row *store.IntakeRow, r *record) error {
 				clearApproval(r)
 				r.DuplicateNumber, r.Pending, r.Error = candidate.Number, "", ""
-				offer(r, statusAwaitingDuplicate, fmt.Sprintf("发现相似 Issue #%d（%s）。请回复「沿用」或「新建」。", candidate.Number, github.SummarizeDiagnostic(candidate.Title)))
+				offer(r, statusAwaitingDuplicate, fmt.Sprintf("发现相似 Issue #%d（%s）。你希望沿用这条 Issue，还是另建一条？", candidate.Number, github.SummarizeDiagnostic(candidate.Title)))
 				row.NextAt = 0
 				return nil
 			})

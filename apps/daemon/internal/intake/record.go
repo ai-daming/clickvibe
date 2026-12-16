@@ -127,10 +127,28 @@ type proposalSnapshot struct {
 	SpecRevision       int64  `json:"spec_revision,omitempty"`
 	Branch             string `json:"branch,omitempty"`
 	ExplicitBranch     bool   `json:"explicit_branch,omitempty"`
+	// Private copy of an authorized, still-bound create journal so a parked
+	// approval can resume the exact same create operation and marker.
+	CreateMarker           string `json:"create_marker,omitempty"`
+	CreateTitle            string `json:"create_title,omitempty"`
+	CreateBody             string `json:"create_body,omitempty"`
+	CreateRepo             string `json:"create_repo,omitempty"`
+	CreateBranch           string `json:"create_branch,omitempty"`
+	CreateDispatchedAt     int64  `json:"create_dispatched_at,omitempty"`
+	CreateApprovedID       string `json:"create_approved_id,omitempty"`
+	CreateApprovedRevision int64  `json:"create_approved_revision,omitempty"`
+	CreateAttempts         int    `json:"create_attempts,omitempty"`
+	CreateUnsent           bool   `json:"create_unsent,omitempty"`
+	LookedUp               bool   `json:"create_looked_up,omitempty"`
 }
 
 func (s proposalSnapshot) empty() bool {
 	return s.Status == ""
+}
+
+func (s proposalSnapshot) hasCreateJournal() bool {
+	return trustworthyIntakeMarker(s.CreateMarker) && s.CreateTitle != "" &&
+		s.CreateBody != "" && s.CreateRepo != "" && s.CreateBranch != ""
 }
 
 // SpecInputCurrent reports whether the expected spec input version is still
@@ -164,6 +182,33 @@ func (r *record) captureProposal() {
 				ApprovedRevision: r.ApprovedRevision, Revision: r.Revision, ScopeRevision: r.ScopeRevision,
 				SpecRevision: r.SpecRevision, Branch: r.Branch, ExplicitBranch: r.ExplicitBranch,
 			}
+			if hasCreateJournal(*r) && createJournalMatchesApproval(*r) {
+				snap.CreateMarker = r.CreateMarker
+				snap.CreateTitle = r.CreateTitle
+				snap.CreateBody = r.CreateBody
+				snap.CreateRepo = r.CreateRepo
+				snap.CreateBranch = r.CreateBranch
+				snap.CreateDispatchedAt = r.CreateDispatchedAt
+				snap.CreateApprovedID = r.CreateApprovedID
+				snap.CreateApprovedRevision = r.CreateApprovedRevision
+				snap.CreateAttempts = r.CreateAttempts
+				snap.CreateUnsent = r.CreateUnsent
+				snap.LookedUp = r.LookedUp
+			}
+		} else if r.Status == statusPaused && r.Pending == pendingDiscussion && r.ApprovedID == "" {
+			// A paused clarification is not an authorization, but it still
+			// needs to survive a follow-up round without overwriting an
+			// earlier parked offer or approval.
+			if !r.Proposal.empty() {
+				return
+			}
+			snap = proposalSnapshot{
+				Requester: r.Origin.Requester, BindingConflict: r.BindingConflict,
+				Status: r.Status, Pending: r.Pending,
+				DuplicateNumber: r.DuplicateNumber, DuplicateChoice: r.DuplicateChoice,
+				Revision: r.Revision, ScopeRevision: r.ScopeRevision,
+				SpecRevision: r.SpecRevision, Branch: r.Branch, ExplicitBranch: r.ExplicitBranch,
+			}
 		}
 	}
 	if snap.empty() || (!r.Proposal.empty() && !r.proposalAdvanced(snap)) {
@@ -190,6 +235,9 @@ func resolveDiscussionScope(r *record, row *store.IntakeRow, unchanged bool) boo
 	if !unchanged || snap.empty() || r.Writing || r.Status != statusCollecting || r.Pending != "" ||
 		r.DeliveryID != "" || r.OfferAt != 0 || r.ApprovedID != "" || r.ApprovedRevision != 0 ||
 		!r.restoreAllowed(snap) {
+		if !snap.empty() {
+			clearCreateJournal(r)
+		}
 		return false
 	}
 	r.restoreProposal(snap, row)
@@ -202,9 +250,15 @@ func (r *record) restoreAllowed(snap proposalSnapshot) bool {
 		return false
 	}
 	if snap.ApprovedID == "" {
+		if snap.Status == statusPaused && snap.Pending == pendingDiscussion && snap.ApprovedRevision == 0 {
+			return !snap.hasCreateJournal()
+		}
 		return (snap.Status == statusAwaitingConfirmation || snap.Status == statusAwaitingDuplicate) && snap.ApprovedRevision == 0 && snap.DeliveryID != "" && snap.OfferAt > 0
 	}
 	if (snap.Status != statusProcessing && snap.Status != statusRetrying && snap.Status != statusPaused) || (snap.Pending != pendingSummary && snap.Pending != pendingReuse) {
+		return false
+	}
+	if snap.hasCreateJournal() && (snap.CreateApprovedID != snap.ApprovedID || snap.CreateApprovedRevision != snap.ApprovedRevision) {
 		return false
 	}
 	for i := len(r.Messages) - 1; i >= 0; i-- {
@@ -220,6 +274,7 @@ func (r *record) restoreProposal(snap proposalSnapshot, row *store.IntakeRow) {
 	r.DuplicateNumber, r.DuplicateChoice = snap.DuplicateNumber, snap.DuplicateChoice
 	switch snap.Status {
 	case statusAwaitingConfirmation, statusAwaitingDuplicate:
+		clearCreateJournal(r)
 		row.NextAt = 0
 		r.Status, r.Pending, r.Error, r.Attempts = snap.Status, snap.Pending, "", 0
 		r.DeliveryID, r.DeliveredAt, r.OfferAt, r.DeliveredMessageID = snap.DeliveryID, snap.DeliveredAt, snap.OfferAt, snap.DeliveredMessageID
@@ -227,7 +282,27 @@ func (r *record) restoreProposal(snap proposalSnapshot, row *store.IntakeRow) {
 		// no dispatchable approval behind and must not queue work.
 		r.ApprovedID, r.ApprovedRevision = "", 0
 	default:
+		clearCreateJournal(r)
+		if snap.Status == statusPaused && snap.ApprovedID == "" {
+			// Restore a parked clarification without manufacturing approval.
+			r.ApprovedID, r.ApprovedRevision = "", 0
+			r.Status, r.Pending, r.Error, r.Attempts, row.NextAt = statusPaused, pendingDiscussion, "", 0, 0
+			return
+		}
 		r.ApprovedID, r.ApprovedRevision = snap.ApprovedID, r.Revision
+		if snap.hasCreateJournal() {
+			r.CreateMarker = snap.CreateMarker
+			r.CreateTitle = snap.CreateTitle
+			r.CreateBody = snap.CreateBody
+			r.CreateRepo = snap.CreateRepo
+			r.CreateBranch = snap.CreateBranch
+			r.CreateDispatchedAt = snap.CreateDispatchedAt
+			r.CreateApprovedID = snap.ApprovedID
+			r.CreateApprovedRevision = r.Revision
+			r.CreateAttempts = snap.CreateAttempts
+			r.CreateUnsent = snap.CreateUnsent
+			r.LookedUp = snap.LookedUp
+		}
 		if snap.Status == statusPaused {
 			// A paused authorization stays parked until an explicit resume.
 			r.Status, r.Pending, r.Error, r.Attempts, row.NextAt = statusPaused, snap.Pending, "", 0, 0

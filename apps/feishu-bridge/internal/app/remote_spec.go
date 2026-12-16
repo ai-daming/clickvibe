@@ -99,7 +99,7 @@ func (a *App) continueRemoteSpecInbound(ctx context.Context, bot string, msg fei
 	return true, a.submitRemoteIntakeMessage(ctx, node, route, root, origin, s, msg, false)
 }
 
-// remoteSpecOfficialInput upgrades an ordinary message input to a formal
+// Only the versioned post-creation edit command is a formal
 // action only under the daemon's own gates: the original requester, an
 // action the daemon currently offers, an exact command, no attachments,
 // no mentions of others and no quote of an older message. A proposal whose
@@ -121,21 +121,16 @@ func (a *App) remoteSpecOfficialInput(ctx context.Context, route config.Route, r
 		return input, true, nil
 	}
 	text := strings.TrimSpace(msg.Text)
-	confirm := text == "确认只建单" && slices.Contains(s.Actions, "confirm")
 	var match []string
 	if slices.Contains(s.Actions, "approve_issue_edit") {
 		match = remoteSpecEditConfirm.FindStringSubmatch(text)
 	}
-	if !confirm && match == nil {
+	if match == nil {
 		return input, true, nil
 	}
 	if latestSpecProposalUndelivered(s) {
 		err := a.queueRemoteIntakeText(ctx, remoteIntakeKey(s.ID, "spec-attach-gate"), route.Bot, route.ChatID, root, "最新的附件尚未确认送达，暂时不能执行确认；请等待附件送达或核实后再试。")
 		return input, false, err
-	}
-	if confirm {
-		input.Kind, input.CreateOnly, input.Revision = "confirm", true, s.Revision
-		return input, true, nil
 	}
 	version, err := strconv.ParseInt(match[1], 10, 64)
 	if err != nil || version <= 0 || version != s.Revision {

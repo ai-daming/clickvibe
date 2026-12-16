@@ -17,6 +17,7 @@ func offerConfirmationPrompt(t *testing.T, s *Service, db *store.Store, id strin
 	}
 	if _, err := s.mutate(t.Context(), row, func(row *store.IntakeRow, r *record) error {
 		offer(r, statusAwaitingConfirmation, "范围如下，请核对后确认建单。")
+		r.UnanalyzedInputs = 0
 		row.NextAt = 0
 		return nil
 	}); err != nil {
@@ -663,6 +664,11 @@ func TestIntakeDirectCreateScopeAuthorization(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, r := loadIntakeRecord(t, db, session.ID)
+	if r.Pending != pendingDiscussion || r.ScopeRevision != 0 || r.validApproval() {
+		t.Fatalf("direct text alone must not authorize creation: %+v", r)
+	}
+	driveDirectDiscussion(t, s, session.ID)
+	_, r = loadIntakeRecord(t, db, session.ID)
 	if r.ScopeRevision != 1 || r.SpecRevision != 1 || r.UnanalyzedInputs != 0 || !r.SpecInputCurrent(1) {
 		t.Fatalf("direct create must be authorized and analyzed at once: %+v", r)
 	}
@@ -675,13 +681,25 @@ func TestIntakeDirectCreateScopeAuthorization(t *testing.T) {
 	}
 	withFile, err := s.Start(t.Context(), "", "", Create{Repo: "acme/app", Origin: &Origin{
 		Connector: "feishu:bot", Conversation: "chat/direct2", Requester: "requester",
-	}, Input: Input{ID: "direct2", Kind: "message", Text: "请新建 Issue：新增项目下拉筛选", Attachments: []Attachment{{Name: "note.txt", ContentType: "text/plain", DataBase64: "bm90ZQ=="}}}})
+	}, Input: Input{ID: "direct2", Kind: "message", Text: "请新建 Issue：新增项目下拉筛选", Attachments: []Attachment{{Name: "broken.png", ContentType: "image/png", DataBase64: "iVBORw0KGgo="}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, r = loadIntakeRecord(t, db, withFile.ID)
+	if r.Pending != pendingDiscussion || r.validApproval() {
+		t.Fatalf("direct text with material alone must not authorize creation: %+v", r)
+	}
+	driveDirectDiscussion(t, s, withFile.ID)
+	_, r = loadIntakeRecord(t, db, withFile.ID)
 	if r.UnanalyzedInputs != 0 || r.PendingMaterials != 1 || r.SpecInputCurrent(1) {
 		t.Fatalf("pending material must stay independent of the analysis state: %+v", r)
+	}
+	if r.Pending != pendingSummary || r.ScopeRevision != 1 || !r.validApproval() {
+		t.Fatalf("direct create with pending material must still be authorized: %+v", r)
+	}
+	auth, ok = r.decisionEvidence("scope", 1)
+	if !ok || auth.Basis != "direct2" || auth.Branch != "dev" || auth.DeliveryID != "" {
+		t.Fatalf("direct create with pending material must bind its own authorization: %+v", auth)
 	}
 }
 
