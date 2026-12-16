@@ -37,30 +37,12 @@ const (
 	NotifyVerbose = "verbose"
 )
 
-// Intake backends accepted by IntakeAgent.Backend (issue #358 adds codex
-// alongside the original Pi backend). The backend key may be omitted, which
-// selects DefaultIntakeBackend.
-const (
-	IntakeBackendPi    = "pi"
-	IntakeBackendCodex = "codex"
-)
-
-// DefaultCodexIntakeModel is the model used when the codex backend is
-// explicitly selected and model is omitted: the sentinel "default" lets the
-// Codex CLI pick its own default model, mirroring the Daemon Lead role
-// default.
-const DefaultCodexIntakeModel = "default"
-
 // Defaults applied by Load when optional fields are omitted.
 const (
-	DefaultMaxAttachmentMB         = 20
-	DefaultIntakeDebounceMS        = 2500
-	DefaultIntakeTimeoutSeconds    = 1200
-	DefaultFetchMinIntervalSeconds = 60
-	DefaultIntakeBackend           = IntakeBackendPi
-	DefaultIntakeModel             = "zai/glm-5.3-flash"
-	DefaultFeishuDomain            = "https://open.feishu.cn"
-	DefaultNotifyMode              = NotifyCompact
+	DefaultMaxAttachmentMB  = 20
+	DefaultIntakeDebounceMS = 2500
+	DefaultFeishuDomain     = "https://open.feishu.cn"
+	DefaultNotifyMode       = NotifyCompact
 )
 
 // Daemon describes one apps/daemon node the bridge consumes events from.
@@ -151,22 +133,6 @@ var defaultReminderWorkdays = []int{1, 2, 3, 4, 5}
 // overflow (10 years of minutes); it is not a policy choice.
 const maxReminderMinAge = 10 * 365 * 24 * 60
 
-// IntakeAgent is read only for compatibility with legacy Bridge files.
-// Discussion runs on the repository Daemon, using the Lead role.
-type IntakeAgent struct {
-	// Backend selects the coding agent: "pi" (also the default when the key
-	// is omitted) or "codex" (issue #358). Unknown values are rejected.
-	Backend string `json:"backend"`
-	// Model is backend-specific: a provider-qualified model id for "pi",
-	// an explicit Codex model name or "default" for "codex". Omitted under
-	// the codex backend resolves to DefaultCodexIntakeModel; omitted
-	// otherwise resolves to DefaultIntakeModel.
-	Model                   string `json:"model"`
-	WorkCacheDir            string `json:"work_cache_dir"`
-	TimeoutSeconds          int    `json:"timeout_seconds"`
-	FetchMinIntervalSeconds int    `json:"fetch_min_interval_seconds"`
-}
-
 // Config is the parsed feishu-bridge configuration.
 type Config struct {
 	Database          string         `json:"database"`
@@ -178,7 +144,6 @@ type Config struct {
 	Daemons           []Daemon       `json:"daemons"`
 	Bots              map[string]Bot `json:"bots"`
 	Routes            []Route        `json:"routes"`
-	IntakeAgent       IntakeAgent    `json:"intake_agent"`
 	// FrontDeskReportDirs is retained for strict decoding of legacy JSON.
 	//
 	// Deprecated: This field is ignored.
@@ -190,11 +155,10 @@ type Config struct {
 }
 
 // Reasonable upper bounds so downstream byte/time multiplications
-// (max_attachment_mb<<20, debounce/timeout durations) cannot overflow.
+// (max_attachment_mb<<20, debounce duration) cannot overflow.
 const (
 	maxAttachmentMBLimit = 4096
 	durationMSLimit      = 24 * 60 * 60 * 1000
-	durationSecondsLimit = 24 * 60 * 60
 )
 
 var (
@@ -228,10 +192,15 @@ func Load(path string) (Config, error) {
 
 // Parse decodes strict JSON into a Config and applies defaults and validation.
 func Parse(data []byte) (Config, error) {
-	var cfg Config
+	// LegacyIntake absorbs the removed intake_agent key so old documents stay
+	// compatible. Its value is discarded and never retained or serialized.
+	var doc struct {
+		Config
+		LegacyIntake json.RawMessage `json:"intake_agent"`
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&cfg); err != nil {
+	if err := dec.Decode(&doc); err != nil {
 		if errors.Is(err, io.EOF) {
 			return Config{}, errors.New("empty configuration document")
 		}
@@ -243,6 +212,7 @@ func Parse(data []byte) (Config, error) {
 	if err := dec.Decode(&extra); err != io.EOF {
 		return Config{}, errors.New("trailing values after the JSON document")
 	}
+	cfg := doc.Config
 	cfg.applyDefaults()
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -315,29 +285,6 @@ func (c *Config) applyDefaults() {
 	}
 	if c.IntakeDebounceMS == 0 {
 		c.IntakeDebounceMS = DefaultIntakeDebounceMS
-	}
-	agent := &c.IntakeAgent
-	if agent.Backend == "" {
-		agent.Backend = DefaultIntakeBackend
-	}
-	if agent.Model == "" {
-		// Pi keeps the provider-qualified default; an explicitly selected
-		// codex backend (issue #358) delegates model choice to the Codex CLI
-		// default instead of inheriting the Pi model.
-		if agent.Backend == IntakeBackendCodex {
-			agent.Model = DefaultCodexIntakeModel
-		} else {
-			agent.Model = DefaultIntakeModel
-		}
-	}
-	if agent.WorkCacheDir == "" && dbDir != "" {
-		agent.WorkCacheDir = filepath.Join(dbDir, "intake-repos")
-	}
-	if agent.TimeoutSeconds == 0 {
-		agent.TimeoutSeconds = DefaultIntakeTimeoutSeconds
-	}
-	if agent.FetchMinIntervalSeconds == 0 {
-		agent.FetchMinIntervalSeconds = DefaultFetchMinIntervalSeconds
 	}
 	for i := range c.Routes {
 		if c.Routes[i].NotifyMode == "" {
@@ -476,32 +423,6 @@ func (c Config) Validate() error {
 	}
 	if c.IntakeDebounceMS > durationMSLimit {
 		return fmt.Errorf("intake_debounce_ms must not exceed %d", durationMSLimit)
-	}
-	agent := c.IntakeAgent
-	switch agent.Backend {
-	case IntakeBackendPi, IntakeBackendCodex:
-	default:
-		// The empty backend (Validate called without applyDefaults) also
-		// lands here and is rejected as unsupported.
-		return fmt.Errorf("intake_agent.backend %q is not supported; only %q or %q", agent.Backend, IntakeBackendPi, IntakeBackendCodex)
-	}
-	if agent.Model == "" {
-		return errors.New("intake_agent.model is required")
-	}
-	if agent.WorkCacheDir == "" {
-		return errors.New("intake_agent.work_cache_dir is required (set database so it can be derived)")
-	}
-	if agent.TimeoutSeconds <= 0 {
-		return errors.New("intake_agent.timeout_seconds must be positive")
-	}
-	if agent.TimeoutSeconds > durationSecondsLimit {
-		return fmt.Errorf("intake_agent.timeout_seconds must not exceed %d", durationSecondsLimit)
-	}
-	if agent.FetchMinIntervalSeconds < 0 {
-		return errors.New("intake_agent.fetch_min_interval_seconds must not be negative")
-	}
-	if agent.FetchMinIntervalSeconds > durationSecondsLimit {
-		return fmt.Errorf("intake_agent.fetch_min_interval_seconds must not exceed %d", durationSecondsLimit)
 	}
 	if c.AttentionReminder != nil {
 		if err := ValidateReminder(*c.AttentionReminder); err != nil {

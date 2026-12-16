@@ -91,7 +91,12 @@ apps/daemon/
     "github_comment_feedback": false,
     "authorized_responders": ["ai-daming"],
     "roles": {
-      "lead": { "backend": "codex", "model": "default" },
+      "lead": {
+        "backend": "codex",
+        "model": "default",
+        "timeout_seconds": 1200,
+        "fetch_min_interval_seconds": 60
+      },
       "worker": { "backend": "pi", "model": "zai/glm-5.3-flash", "fallback_model": "deepseek/deepseek-flash" },
       "reviewer": { "backend": "codex", "model": "default" }
     }
@@ -118,7 +123,14 @@ apps/daemon/
 }
 ```
 
-通过 `defaults.roles` 和 `repos[].roles` 选择 Lead、Worker、Reviewer 的 `backend`、`model` 和可选的 `provider`。讨论与实施使用同一仓库的 Lead 配置，讨论支持 Pi、Codex 和 Claude Code。旧 `intake_agent` 中的模型和连接字段不再决定路由。省略 `provider` 时沿用 CLI 的连接设置。自定义连接在 `model_connections` 中声明协议、地址和凭据所在的环境变量，随 Daemon 启动加载。
+通过 `defaults.roles` 和 `repos[].roles` 选择 Lead、Worker、Reviewer 的 `backend`、`model` 和可选的 `provider`。讨论与实施使用同一仓库的 Lead 配置，讨论支持 Pi、Codex 和 Claude Code。省略 `provider` 时沿用 CLI 的连接设置。自定义连接在 `model_connections` 中声明协议、地址和凭据所在的环境变量，随 Daemon 启动加载。
+
+需求讨论的两个时间参数只适用于 Lead，单位为秒。
+
+- `timeout_seconds` 控制单次 CLI 调用和准备仓库时的 Git 操作超时，默认 1200 秒。
+- `fetch_min_interval_seconds` 控制同一仓库、同一分支常规 `git fetch` 的最小间隔，默认 60 秒。
+
+在 `defaults.roles.lead` 统一设置，在 `repos[].roles.lead` 按仓库覆盖。每个参数单独继承，显式填 `0` 恢复该参数的内置默认值。升级时，旧版顶层 `intake_agent` 中的两个时间参数仅为尚未配置的字段提供兼容值。旧的 `backend`、`provider` 和 `model` 会被忽略。将仍需保留的时间参数移到 `defaults.roles.lead` 后即可删除旧配置块。
 
 下面的配置片段让 Worker 和 Reviewer 都运行 Claude Code。将片段的 `defaults.roles` 与已有角色配置合并，并在 Daemon 的进程环境设置对应的两个凭据变量。
 

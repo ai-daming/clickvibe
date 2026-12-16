@@ -112,7 +112,7 @@ apps/feishu-bridge/
 }
 ```
 
-Bridge 只负责渠道接入和投递，保留读取历史 `intake_agent` 配置。原生 CLI 以及模型连接配置在仓库所属的 Daemon。
+Bridge 负责渠道接入和投递，忽略旧配置中的 `intake_agent`，可直接删除该配置块。原生 CLI、模型连接和讨论超时均由仓库所属 Daemon 的 Lead 配置决定。
 
 > **节点自动路由**：启动时向 `daemons` 中每个节点拉取 `GET /api/v1/node/info`，建立 `repo → daemon_node` 映射（大小写不敏感），支持跨多台服务器统一接入同一个飞书 Bot。
 

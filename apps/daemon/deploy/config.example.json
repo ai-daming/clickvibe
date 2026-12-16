@@ -18,7 +18,12 @@
     "github_comment_feedback": false,
     "authorized_responders": ["ai-daming"],
     "roles": {
-      "lead": { "backend": "codex", "model": "default" },
+      "lead": {
+        "backend": "codex",
+        "model": "default",
+        "timeout_seconds": 1200,
+        "fetch_min_interval_seconds": 60
+      },
       "worker": { "backend": "pi", "model": "zai/glm-5.3-flash" },
       "reviewer": { "backend": "codex", "model": "default" }
     }

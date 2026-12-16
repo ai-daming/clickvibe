@@ -15,19 +15,7 @@ func intakeAttachmentDir(cfg config.Config) string {
 }
 
 func newDiscussionLead(cfg config.Config, lead config.Role) intakeagent.Agent {
-	opts := intakeagent.PiOptions{
-		Model:            lead.Model,
-		WorkCacheDir:     filepath.Join(cfg.StateDir, "intake", "repos"),
-		SkillsDir:        cfg.SkillsDir,
-		Timeout:          time.Duration(cfg.IntakeAgent.TimeoutSeconds) * time.Second,
-		FetchMinInterval: time.Duration(cfg.IntakeAgent.FetchMinIntervalSeconds) * time.Second,
-		Proxy:            cfg.Proxy,
-	}
-	if connection, ok := cfg.ModelConnections[lead.Provider]; ok {
-		opts.Connection = &intakeagent.ModelConnection{
-			Protocol: connection.Protocol, BaseURL: connection.BaseURL, CredentialEnv: connection.CredentialEnv,
-		}
-	}
+	opts := newDiscussionLeadOptions(cfg, lead)
 	switch lead.Backend {
 	case config.BackendCodex:
 		return intakeagent.NewCodexAgent(opts, intakeAttachmentDir(cfg))
@@ -39,13 +27,38 @@ func newDiscussionLead(cfg config.Config, lead config.Role) intakeagent.Agent {
 	}
 }
 
+func newDiscussionLeadOptions(cfg config.Config, lead config.Role) intakeagent.PiOptions {
+	opts := intakeagent.PiOptions{
+		Model:            lead.Model,
+		WorkCacheDir:     filepath.Join(cfg.StateDir, "intake", "repos"),
+		SkillsDir:        cfg.SkillsDir,
+		Timeout:          leadTimeout(lead.TimeoutSeconds),
+		FetchMinInterval: leadTimeout(lead.FetchMinIntervalSeconds),
+		Proxy:            cfg.Proxy,
+	}
+	if connection, ok := cfg.ModelConnections[lead.Provider]; ok {
+		opts.Connection = &intakeagent.ModelConnection{
+			Protocol: connection.Protocol, BaseURL: connection.BaseURL, CredentialEnv: connection.CredentialEnv,
+		}
+	}
+	return opts
+}
+
+func leadTimeout(seconds *int) time.Duration {
+	if seconds == nil {
+		return 0
+	}
+	return time.Duration(*seconds) * time.Second
+}
+
 // newLeadResolver shares the repository's execution Lead route with its
 // discussions. A reload replaces only the affected repository adapter.
 // The adapter holds the Git fetch throttle and lock, not the topic history.
 func newLeadResolver(cfg config.Config) func(config.Repo) (intakeagent.Agent, string, string, string, error) {
 	type entry struct {
-		backend, provider, model string
-		agent                    intakeagent.Agent
+		backend, provider, model  string
+		timeout, fetchMinInterval time.Duration
+		agent                     intakeagent.Agent
 	}
 	var mu sync.Mutex
 	adapters := make(map[string]entry)
@@ -59,11 +72,18 @@ func newLeadResolver(cfg config.Config) func(config.Repo) (intakeagent.Agent, st
 		if _, ok := cfg.ModelConnections[lead.Provider]; lead.Provider != "" && !ok {
 			return nil, lead.Backend, lead.Provider, lead.Model, fmt.Errorf("Lead connection %q is unavailable", lead.Provider)
 		}
+		timeout := leadTimeout(lead.TimeoutSeconds)
+		fetchMinInterval := leadTimeout(lead.FetchMinIntervalSeconds)
 		mu.Lock()
 		defer mu.Unlock()
 		e, ok := adapters[repo.Repo]
-		if !ok || e.backend != lead.Backend || e.provider != lead.Provider || e.model != lead.Model {
-			e = entry{lead.Backend, lead.Provider, lead.Model, newDiscussionLead(cfg, lead)}
+		if !ok || e.backend != lead.Backend || e.provider != lead.Provider || e.model != lead.Model ||
+			e.timeout != timeout || e.fetchMinInterval != fetchMinInterval {
+			e = entry{
+				backend: lead.Backend, provider: lead.Provider, model: lead.Model,
+				timeout: timeout, fetchMinInterval: fetchMinInterval,
+				agent: newDiscussionLead(cfg, lead),
+			}
 			adapters[repo.Repo] = e
 		}
 		return e.agent, e.backend, e.provider, e.model, nil

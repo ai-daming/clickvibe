@@ -108,6 +108,11 @@ type Role struct {
 	// worker role on the pi backend may configure it; omitted keeps the
 	// legacy single-model retry behavior.
 	FallbackModel string `json:"fallback_model,omitempty"`
+	// TimeoutSeconds and FetchMinIntervalSeconds are optional Lead timing
+	// overrides in seconds. Nil inherits, while an explicit 0 clears back to
+	// the runtime default. Only the lead role may configure them.
+	TimeoutSeconds          *int `json:"timeout_seconds,omitempty"`
+	FetchMinIntervalSeconds *int `json:"fetch_min_interval_seconds,omitempty"`
 }
 
 // Roles assigns backends to the three agent roles.
@@ -292,7 +297,6 @@ type Config struct {
 	BoardEnabled         bool                       `json:"board_enabled"`
 	ControlToken         string                     `json:"-"`
 	Proxy                Proxy                      `json:"-"`
-	IntakeAgent          IntakeAgent                `json:"-"`
 	ModelConnections     map[string]ModelConnection `json:"model_connections,omitempty"`
 	LoginProxy           *LoginProxy                `json:"-"`
 	MaxConcurrentTasks   int                        `json:"max_concurrent_tasks"`
@@ -386,6 +390,18 @@ type hotOverrideDoc struct {
 	Roles                     *Roles          `json:"roles,omitempty"`
 }
 
+// legacyIntake is the private input shape for the retired top-level
+// intake_agent block. Only its two timing fields survive as Lead fallbacks;
+// backend/provider/model remain raw so obsolete values or types never enter
+// runtime configuration or trigger legacy validation.
+type legacyIntake struct {
+	Backend                 json.RawMessage `json:"backend,omitempty"`
+	Provider                json.RawMessage `json:"provider,omitempty"`
+	Model                   json.RawMessage `json:"model,omitempty"`
+	TimeoutSeconds          *int            `json:"timeout_seconds,omitempty"`
+	FetchMinIntervalSeconds *int            `json:"fetch_min_interval_seconds,omitempty"`
+}
+
 // rawDoc is the raw JSON document shape used during parsing.
 type rawDoc struct {
 	NodeID               string                     `json:"node_id"`
@@ -394,7 +410,7 @@ type rawDoc struct {
 	Listen               string                     `json:"listen"`
 	BoardEnabled         bool                       `json:"board_enabled"`
 	Proxy                json.RawMessage            `json:"proxy,omitempty"`
-	IntakeAgent          IntakeAgent                `json:"intake_agent,omitempty"`
+	LegacyIntake         legacyIntake               `json:"intake_agent,omitempty"`
 	ModelConnections     map[string]ModelConnection `json:"model_connections,omitempty"`
 	LoginProxy           *LoginProxy                `json:"login_proxy,omitempty"`
 	MaxConcurrentTasks   *int                       `json:"max_concurrent_tasks"`
@@ -609,9 +625,11 @@ func Parse(data []byte) (Config, error) {
 		return Config{}, err
 	}
 	cfg.ModelConnections = conns
-	cfg.IntakeAgent, err = normalizeIntakeAgent(raw.IntakeAgent, cfg.ModelConnections)
-	if err != nil {
-		return Config{}, err
+	if err := validateSecondsPointer("intake_agent.timeout_seconds", raw.LegacyIntake.TimeoutSeconds); err != nil {
+		return Config{}, fmt.Errorf("config: %w", err)
+	}
+	if err := validateSecondsPointer("intake_agent.fetch_min_interval_seconds", raw.LegacyIntake.FetchMinIntervalSeconds); err != nil {
+		return Config{}, fmt.Errorf("config: %w", err)
 	}
 	cfg.LoginProxy = raw.LoginProxy
 	if err := validateLoginProxy(cfg.LoginProxy); err != nil {
@@ -630,7 +648,19 @@ func Parse(data []byte) (Config, error) {
 	// can resolve named providers without a second lookup path.
 	def.ModelConnections = cfg.ModelConnections
 
+	// Legacy intake timings are per-field lowest-priority Lead fallbacks:
+	// only inherit when neither defaults nor a repo override supplied a value.
+	if def.Roles.Lead.TimeoutSeconds == nil {
+		def.Roles.Lead.TimeoutSeconds = raw.LegacyIntake.TimeoutSeconds
+	}
+	if def.Roles.Lead.FetchMinIntervalSeconds == nil {
+		def.Roles.Lead.FetchMinIntervalSeconds = raw.LegacyIntake.FetchMinIntervalSeconds
+	}
+
 	// Validate defaults even if every repo supplies an override.
+	if err := validateRoleTimings(def.Roles); err != nil {
+		return Config{}, fmt.Errorf("config: defaults.%w", err)
+	}
 	if err := validateProtectedPaths(def.ProtectedPaths); err != nil {
 		return Config{}, fmt.Errorf("config: defaults.%w", err)
 	}
@@ -839,6 +869,12 @@ func applyRoleOverlay(dst *Role, ov Role) {
 	if strings.TrimSpace(ov.Sandbox) != "" {
 		dst.Sandbox = strings.TrimSpace(ov.Sandbox)
 	}
+	if ov.TimeoutSeconds != nil {
+		dst.TimeoutSeconds = ov.TimeoutSeconds
+	}
+	if ov.FetchMinIntervalSeconds != nil {
+		dst.FetchMinIntervalSeconds = ov.FetchMinIntervalSeconds
+	}
 	if ov.DelegatePi != nil {
 		provider := strings.TrimSpace(ov.DelegatePi.Provider)
 		model := strings.TrimSpace(ov.DelegatePi.Model)
@@ -931,6 +967,46 @@ func splitRepo(repo string) (string, string, bool) {
 	return s[:i], s[i+1:], true
 }
 
+const maxRoleTimeSeconds = int64((1<<63 - 1) / time.Second)
+
+func validateSecondsPointer(field string, value *int) error {
+	if value == nil {
+		return nil
+	}
+	if *value < 0 || int64(*value) > maxRoleTimeSeconds {
+		return fmt.Errorf("%s is outside the supported range", field)
+	}
+	return nil
+}
+
+func validateRoleTimings(roles Roles) error {
+	for _, entry := range []struct {
+		name string
+		role Role
+	}{
+		{"lead", roles.Lead},
+		{"worker", roles.Worker},
+		{"reviewer", roles.Reviewer},
+	} {
+		if entry.name != "lead" {
+			if entry.role.TimeoutSeconds != nil {
+				return fmt.Errorf("roles.%s.timeout_seconds is only supported on the lead role", entry.name)
+			}
+			if entry.role.FetchMinIntervalSeconds != nil {
+				return fmt.Errorf("roles.%s.fetch_min_interval_seconds is only supported on the lead role", entry.name)
+			}
+			continue
+		}
+		if err := validateSecondsPointer("roles.lead.timeout_seconds", entry.role.TimeoutSeconds); err != nil {
+			return err
+		}
+		if err := validateSecondsPointer("roles.lead.fetch_min_interval_seconds", entry.role.FetchMinIntervalSeconds); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // validateRepo validates a fully-resolved Repo configuration.
 func validateRepo(r Repo) error {
 	if err := validateRepoComponents(r.Repo); err != nil {
@@ -984,6 +1060,9 @@ func validateRepo(r Repo) error {
 	// DESIGN_TRIPPED session resets are unaffected.
 	if r.LeadSessionResetTokens < 0 {
 		return fmt.Errorf("lead_session_reset_tokens must be >= 0")
+	}
+	if err := validateRoleTimings(r.Roles); err != nil {
+		return err
 	}
 	for _, entry := range []struct {
 		name string

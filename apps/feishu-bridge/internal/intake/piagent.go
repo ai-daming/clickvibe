@@ -18,14 +18,13 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
 // PiOptions configures the runtime Pi coding agent.
 type PiOptions struct {
-	// Model is the provider-qualified model id; empty uses config.DefaultIntakeModel.
+	// Model is the provider-qualified model id; empty uses the built-in default.
 	Model string
 	// WorkCacheDir hosts per-repo bare git caches
 	// (<work_cache_dir>/<owner>__<repo>/repo.git). Required.
@@ -87,11 +86,11 @@ type fetchKey struct {
 func NewPiAgent(opts PiOptions) *PiAgent {
 	model := opts.Model
 	if model == "" {
-		model = config.DefaultIntakeModel
+		model = "zai/glm-5.3-flash"
 	}
 	timeout := opts.Timeout
 	if timeout <= 0 {
-		timeout = time.Duration(config.DefaultIntakeTimeoutSeconds) * time.Second
+		timeout = 20 * time.Minute
 	}
 	fetchMin := opts.FetchMinInterval
 	if fetchMin <= 0 {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -60,16 +61,6 @@ func TestLoadAppliesDefaults(t *testing.T) {
 	}
 	if cfg.IntakeDebounceMS != 2500 {
 		t.Errorf("debounce ms: got %d", cfg.IntakeDebounceMS)
-	}
-	agent := cfg.IntakeAgent
-	if agent.Backend != DefaultIntakeBackend || agent.Model != DefaultIntakeModel {
-		t.Errorf("agent defaults: got backend=%q model=%q", agent.Backend, agent.Model)
-	}
-	if agent.TimeoutSeconds != 1200 || agent.FetchMinIntervalSeconds != 60 {
-		t.Errorf("agent numbers: got timeout=%d fetch=%d", agent.TimeoutSeconds, agent.FetchMinIntervalSeconds)
-	}
-	if agent.WorkCacheDir != filepath.Join(dbDir, "intake-repos") {
-		t.Errorf("work cache dir: got %q", agent.WorkCacheDir)
 	}
 	bot := cfg.Bots["main-bot"]
 	if bot.Domain != DefaultFeishuDomain {
@@ -334,12 +325,6 @@ func TestConfigHardeningRegressions(t *testing.T) {
 		t.Fatalf("raw trailing delimiter: %v", err)
 	}
 
-	// Unsupported intake backend.
-	withBackend := strings.Replace(fill, `"daemons"`, `"intake_agent": {"backend": "claude"}, "daemons"`, 1)
-	if _, err := Parse([]byte(withBackend)); err == nil || !strings.Contains(err.Error(), "backend") {
-		t.Fatalf("unsupported backend must fail: %v", err)
-	}
-
 	// Overflow guards.
 	withBigMB := strings.Replace(fill, `"daemons"`, `"max_attachment_mb": 100000, "daemons"`, 1)
 	if _, err := Parse([]byte(withBigMB)); err == nil {
@@ -349,89 +334,121 @@ func TestConfigHardeningRegressions(t *testing.T) {
 	if _, err := Parse([]byte(withBigMS)); err == nil {
 		t.Fatal("unreasonable intake_debounce_ms must fail")
 	}
-	withBigTimeout := strings.Replace(fill, `"daemons"`, `"intake_agent": {"timeout_seconds": 990000000}, "daemons"`, 1)
-	if _, err := Parse([]byte(withBigTimeout)); err == nil {
-		t.Fatal("unreasonable timeout_seconds must fail")
-	}
 }
 
 // ---------------------------------------------------------------------------
-// intake_agent.backend (issue #358): codex joins pi. The omitted backend
-// keeps the Pi defaults; an explicitly selected codex backend with an
-// omitted model resolves to the Codex CLI default sentinel instead.
+// intake_agent is a removed legacy key: Parse absorbs and ignores the whole
+// block regardless of its contents, never retains or serializes it, and
+// keeps every other key strictly validated.
 // ---------------------------------------------------------------------------
 
-// withIntakeAgent injects an intake_agent object literal into the base
-// config document, before the daemons section.
+// withIntakeAgent injects a raw intake_agent value into the base config
+// document, before the daemons section.
 func withIntakeAgent(agent string) string {
 	fill := strings.ReplaceAll(baseConfigJSON, "`DB`", "/tmp/x.sqlite")
-	return strings.Replace(fill, `"daemons"`, agent+`, "daemons"`, 1)
+	return strings.Replace(fill, `"daemons"`, `"intake_agent": `+agent+`, "daemons"`, 1)
 }
 
-// TestLoadIntakeBackendPiSemanticsRetained pins the Pi path: an explicit
-// "pi" backend behaves exactly like the omitted key — model defaults to the
-// provider-qualified Pi default, and an explicit model is kept verbatim.
-func TestLoadIntakeBackendPiSemanticsRetained(t *testing.T) {
-	cfg, err := Load(writeTempConfig(t, withIntakeAgent(`"intake_agent": {"backend": "pi"}`)))
+func TestParseIgnoresLegacyIntakeAgent(t *testing.T) {
+	baseline, err := Parse([]byte(strings.ReplaceAll(baseConfigJSON, "`DB`", "/tmp/x.sqlite")))
 	if err != nil {
-		t.Fatalf("explicit pi backend must load: %v", err)
+		t.Fatalf("baseline must parse: %v", err)
 	}
-	if cfg.IntakeAgent.Backend != IntakeBackendPi || cfg.IntakeAgent.Model != DefaultIntakeModel {
-		t.Fatalf("pi defaults: got backend=%q model=%q", cfg.IntakeAgent.Backend, cfg.IntakeAgent.Model)
+	cases := map[string]string{
+		"valid block":        `{"backend": "pi", "model": "zai/glm-4.6", "work_cache_dir": "/tmp/cache", "timeout_seconds": 90, "fetch_min_interval_seconds": 5}`,
+		"unknown backend":    `{"backend": "claude"}`,
+		"oversized timeout":  `{"timeout_seconds": 990000000}`,
+		"unrecognized model": `{"model": "retired/model"}`,
+		"unknown fields":     `{"backend": "codex", "retired_setting": {"nested": true}}`,
+		"wrong field types":  `{"timeout_seconds": "huge", "model": 42}`,
+		"non-object value":   `null`,
 	}
-	const explicit = "zai/glm-4.6"
-	cfg, err = Load(writeTempConfig(t, withIntakeAgent(`"intake_agent": {"backend": "pi", "model": "`+explicit+`"}`)))
-	if err != nil {
-		t.Fatalf("pi with explicit model must load: %v", err)
-	}
-	if cfg.IntakeAgent.Model != explicit {
-		t.Fatalf("pi explicit model must be kept verbatim, got %q", cfg.IntakeAgent.Model)
-	}
-}
-
-// TestLoadIntakeBackendCodexExplicitAndDefault covers the codex backend
-// (issue #358): an explicit model name is preserved verbatim, the literal
-// "default" stays "default", and an omitted model resolves to the Codex
-// default sentinel rather than the Pi default model.
-func TestLoadIntakeBackendCodexExplicitAndDefault(t *testing.T) {
-	const explicit = "gpt-5.2-codex"
-	cfg, err := Load(writeTempConfig(t, withIntakeAgent(`"intake_agent": {"backend": "codex", "model": "`+explicit+`"}`)))
-	if err != nil {
-		t.Fatalf("codex with explicit model must load: %v", err)
-	}
-	if cfg.IntakeAgent.Backend != IntakeBackendCodex || cfg.IntakeAgent.Model != explicit {
-		t.Fatalf("codex explicit model: got backend=%q model=%q", cfg.IntakeAgent.Backend, cfg.IntakeAgent.Model)
-	}
-
-	cfg, err = Load(writeTempConfig(t, withIntakeAgent(`"intake_agent": {"backend": "codex", "model": "default"}`)))
-	if err != nil {
-		t.Fatalf("codex with literal default model must load: %v", err)
-	}
-	if cfg.IntakeAgent.Model != DefaultCodexIntakeModel {
-		t.Fatalf("codex literal default model: got %q", cfg.IntakeAgent.Model)
-	}
-
-	cfg, err = Load(writeTempConfig(t, withIntakeAgent(`"intake_agent": {"backend": "codex"}`)))
-	if err != nil {
-		t.Fatalf("codex with omitted model must load: %v", err)
-	}
-	if cfg.IntakeAgent.Model != DefaultCodexIntakeModel {
-		t.Fatalf("codex omitted model must use %q, got %q", DefaultCodexIntakeModel, cfg.IntakeAgent.Model)
+	for name, legacy := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := Parse([]byte(withIntakeAgent(legacy)))
+			if err != nil {
+				t.Fatalf("legacy intake_agent must be ignored: %v", err)
+			}
+			if !reflect.DeepEqual(cfg, baseline) {
+				t.Fatalf("parsed config must equal config without legacy key:\ngot  %+v\nwant %+v", cfg, baseline)
+			}
+		})
 	}
 }
 
-// TestLoadRejectsUnknownIntakeBackendNamesSupported covers the rejection
-// path: an unknown backend still fails through Load, and the bounded error
-// names both supported backends.
-func TestLoadRejectsUnknownIntakeBackendNamesSupported(t *testing.T) {
-	_, err := Load(writeTempConfig(t, withIntakeAgent(`"intake_agent": {"backend": "claude"}`)))
-	if err == nil {
-		t.Fatal("unknown backend must be rejected")
+func TestLoadIgnoresLegacyIntakeAgent(t *testing.T) {
+	legacy := `{"backend": "claude", "timeout_seconds": 990000000, "model": "retired/model", "unknown": {"x": 1}}`
+	cfg, err := Load(writeTempConfig(t, withIntakeAgent(legacy)))
+	if err != nil {
+		t.Fatalf("Load must ignore legacy intake_agent: %v", err)
 	}
-	for _, want := range []string{"intake_agent.backend", strconv.Quote(IntakeBackendPi), strconv.Quote(IntakeBackendCodex)} {
-		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("error %q must mention %s", err, want)
-		}
+	baseline, err := Parse([]byte(strings.ReplaceAll(baseConfigJSON, "`DB`", "/tmp/x.sqlite")))
+	if err != nil {
+		t.Fatalf("baseline must parse: %v", err)
+	}
+	if !reflect.DeepEqual(cfg, baseline) {
+		t.Fatalf("loaded config must equal config without legacy key")
+	}
+}
+
+func TestJSONMarshalOmitsLegacyIntakeAgent(t *testing.T) {
+	cfg, err := Parse([]byte(withIntakeAgent(`{"backend": "claude", "model": "retired-model", "timeout_seconds": 990000000}`)))
+	if err != nil {
+		t.Fatalf("legacy intake_agent must parse: %v", err)
+	}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if strings.Contains(string(data), "intake_agent") || strings.Contains(string(data), "retired-model") {
+		t.Fatalf("legacy intake_agent must not serialize: %s", data)
+	}
+	baseline, err := Parse([]byte(strings.ReplaceAll(baseConfigJSON, "`DB`", "/tmp/x.sqlite")))
+	if err != nil {
+		t.Fatalf("baseline must parse: %v", err)
+	}
+	baselineData, err := json.Marshal(baseline)
+	if err != nil {
+		t.Fatalf("marshal baseline: %v", err)
+	}
+	if string(data) != string(baselineData) {
+		t.Fatalf("serialized config must match config without legacy key:\ngot  %s\nwant %s", data, baselineData)
+	}
+}
+
+func TestLegacyIntakeAgentKeepsOtherKeysStrict(t *testing.T) {
+	fill := withIntakeAgent(`{"backend": "claude"}`)
+	cases := map[string]struct {
+		raw  string
+		want string
+	}{
+		"unknown top-level field": {
+			strings.Replace(fill, `"daemons"`, `"unknown_top": true, "daemons"`, 1),
+			"unknown field",
+		},
+		"unknown route field": {
+			strings.Replace(fill, `"allow_intake": true`, `"allow_intake": true, "unknown_route_field": 1`, 1),
+			"unknown field",
+		},
+		"trailing value": {
+			fill + ` {}`,
+			"trailing",
+		},
+		"intake_debounce_ms overflow": {
+			strings.Replace(fill, `"daemons"`, `"intake_debounce_ms": 990000000, "daemons"`, 1),
+			"intake_debounce_ms",
+		},
+		"attachment limit overflow": {
+			strings.Replace(fill, `"daemons"`, `"max_attachment_mb": 100000, "daemons"`, 1),
+			"max_attachment_mb",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Parse([]byte(tc.raw)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected error mentioning %q, got %v", tc.want, err)
+			}
+		})
 	}
 }
 
