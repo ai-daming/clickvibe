@@ -1134,7 +1134,12 @@ func TestCIRerunSecondClaimJobKeyCorrelation(t *testing.T) {
 		wantSends   int
 		wantRepair  bool // original flow charges CIRepairRounds
 		wantAdopted bool // second episode admitted, parked behind its gate
+		immediate   bool // no intermediate park to persist the adoption proof
 	}{
+		{name: "same job key after send delay elapsed", next: &ciRerunTarget{OriginalAttempt: 3, FailedJobID: 98, RunID: 42,
+			JobKey: ".github/workflows/ci.yml:test"},
+			obs:       ciRerunObservation{RunID: 42, Attempt: 3, Status: "failure"},
+			wantSends: 2, wantAdopted: true, immediate: true},
 		{name: "same job key newer attempt", next: &ciRerunTarget{OriginalAttempt: 3, FailedJobID: 98, RunID: 42,
 			JobKey: ".github/workflows/ci.yml:test"},
 			obs:       ciRerunObservation{RunID: 42, Attempt: 3, Status: "failure", CandidateGreen: false},
@@ -1159,8 +1164,17 @@ func TestCIRerunSecondClaimJobKeyCorrelation(t *testing.T) {
 				obs: []ciRerunObservation{tc.obs}}
 			f, _, _, _, _ := startFailedCIReview(t, nil, fake)
 			f.repo.MaxCIRepairRounds = 2
+			if tc.immediate {
+				f.engine.CIRerunSendDelay = time.Nanosecond
+			}
 			id := f.taskID
-			if _, err := driveUntilSettled(t, f, id, 2); err != nil && !errors.Is(err, errTaskParked) {
+			_, err := driveUntilSettled(t, f, id, 1)
+			// Resume only a delay before the second POST. Reopening its
+			// observation park would exercise the separate timeout path.
+			if !tc.immediate && errors.Is(err, errTaskParked) && fake.sendCount() < tc.wantSends {
+				_, err = driveUntilSettled(t, f, id, 1)
+			}
+			if err != nil && !errors.Is(err, errTaskParked) {
 				t.Fatalf("entry = %v", err)
 			}
 			if got := fake.sendCount(); got != tc.wantSends {
