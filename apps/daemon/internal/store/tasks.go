@@ -54,6 +54,22 @@ type Task struct {
 	// parked in the legacy queued state: admission clears it so an active
 	// attempt is never exposed to clients as currently waiting.
 	ExternalWait *ExternalWait `json:"external_wait,omitempty"`
+	// CIWait is the durable hosted-CI wait record (issue #515). Present
+	// only while the task is parked in the queued state awaiting pending
+	// hosted checks; admission clears it like the external-wait overlay.
+	// It is internal bookkeeping (json:"-"): no public projection exists,
+	// and it never produces notices or needs-human groups. An external-
+	// failure park (#454) takes over only the DUE schedule: a CI record
+	// whose binding still matches the parked row (same phase, PR, candidate;
+	// no pending write intent) survives the interlude with its clock and
+	// any validated deferred approval, so a classified outage never resets
+	// the episode or forces a second Reviewer turn. Obsolete bindings,
+	// pending write intents (reconciliation priority), terminal and manual
+	// pauses retire it atomically; admission revalidates the full binding
+	// before reuse. Returning to healthy pending parks the CI wait again
+	// and retires the concluded external episode's bookkeeping without
+	// resetting the CI clock.
+	CIWait *CIWait `json:"-"`
 	// WaitEpisode and WaitDue are internal wait bookkeeping (json:"-").
 	// The episode {class,cause,attempts,first_failed_at,notice_at} survives
 	// admission — a claim is an attempt, not recovery — so consecutive
@@ -88,7 +104,7 @@ const taskFields = `id, issue_key, repo, issue_number, title, state, depends_on_
 	pending_effect, reviewed_base_sha, reply_text, review_report, approved_sha, reconcile_action,
 	setup_complete, pr_body, base_branch, base_branch_error, effective_base_branch,
 	reviewed_issue_digest, external_merge_json, reviewer_verification_json, execution_generation,
-	external_wait_json, wait_episode_json, wait_next_attempt_at, partial_delivery_json,
+	external_wait_json, wait_episode_json, ci_wait_json, wait_next_attempt_at, partial_delivery_json,
 	delivery_history_json, ci_rerun_json`
 
 type rowScanner interface {
@@ -99,7 +115,7 @@ func readTask(row rowScanner) (Task, error) {
 	task := Task{}
 	var createdAt, updatedAt int64
 	var dependencies, steering, externalMerge, reviewerVerification string
-	var externalWait, waitEpisode, partialDelivery, deliveryHistory, ciRerun string
+	var externalWait, waitEpisode, ciWait, partialDelivery, deliveryHistory, ciRerun string
 	var waitDue int64
 	err := row.Scan(&task.ID, &task.IssueKey, &task.Repo, &task.IssueNumber,
 		&task.Title, &task.State, &dependencies, &task.Branch, &task.PRNumber, &task.PRURL,
@@ -111,7 +127,7 @@ func readTask(row rowScanner) (Task, error) {
 		&task.BaseBranch, &task.BaseBranchError, &task.EffectiveBaseBranch,
 		&task.ReviewedIssueDigest, &externalMerge, &reviewerVerification,
 		&task.ExecutionGeneration,
-		&externalWait, &waitEpisode, &waitDue, &partialDelivery, &deliveryHistory, &ciRerun)
+		&externalWait, &waitEpisode, &ciWait, &waitDue, &partialDelivery, &deliveryHistory, &ciRerun)
 	if err != nil {
 		return Task{}, ifMissing(err)
 	}
@@ -130,6 +146,11 @@ func readTask(row rowScanner) (Task, error) {
 	}
 	if waitEpisode != "" {
 		if err := decode("task wait episode", waitEpisode, &task.WaitEpisode); err != nil {
+			return Task{}, err
+		}
+	}
+	if ciWait != "" {
+		if err := decode("task CI wait", ciWait, &task.CIWait); err != nil {
 			return Task{}, err
 		}
 	}
@@ -358,10 +379,43 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply, transition saveTransition)
 			return err
 		}
 	}
+	// A hosted-CI wait record (#515) only survives while the row still
+	// carries the exact candidate/base/branch/phase it was parked for. Any
+	// binding change (a moved head or base, a phase transition, a redispatched
+	// contract, or an uncertain pending write) retires the record in the same
+	// save that moves the row, so stale wait evidence can never ride a new
+	// operation.
+	if task.CIWait != nil {
+		record := task.CIWait
+		target := task.EffectiveBaseBranch
+		if target == "" {
+			target = task.BaseBranch
+		}
+		stale := record.PRNumber != task.PRNumber || record.BaseSHA != task.ReviewedBaseSHA ||
+			(target != "" && record.BaseBranch != target) || task.PendingEffect != ""
+		if record.Phase == Merging && record.HeadSHA != task.ReviewedSHA {
+			stale = true
+		}
+		if task.State != Queued && task.State != record.Phase {
+			stale = true
+		}
+		if task.State == Queued && (task.ResumeState == "" || task.ResumeState != record.Phase) {
+			stale = true
+		}
+		if stale {
+			task.CIWait = nil
+			if task.ExternalWait == nil {
+				task.WaitDue = time.Time{}
+			}
+		}
+	}
 	// A terminal state or a deterministic reconcile pause ends every wait
 	// episode (issue #454): the overlay, episode and due stamp are dropped
 	// and a needs-human group membership leaves in this transaction, so a
 	// cancelled, merged or human-handed task never stays in a cause group.
+	// A hosted-CI wait (#515) ends with the same transitions: the record is
+	// dropped so a cancelled, merged or reconcile-paused task never carries
+	// stale wait evidence.
 	if task.State == Merged || task.State == Cancelled || task.State == Reconcile {
 		if err := tx.clearEpisodeForPause(task); err != nil {
 			return err
@@ -370,6 +424,7 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply, transition saveTransition)
 		// the same way: a terminal or deterministic row never keeps a claim
 		// gate that could otherwise leak into a later admission.
 		task.WaitDue = time.Time{}
+		task.CIWait = nil
 	}
 	// A merged or cancelled task has nothing left to ask, whichever path ends
 	// it: the merge finalizations, a no-changes verdict and the Lead that
@@ -391,6 +446,13 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply, transition saveTransition)
 	waitEpisode := ""
 	if task.WaitEpisode != nil {
 		waitEpisode, err = encode(task.WaitEpisode)
+		if err != nil {
+			return err
+		}
+	}
+	ciWaitJSON := ""
+	if task.CIWait != nil {
+		ciWaitJSON, err = encode(task.CIWait)
 		if err != nil {
 			return err
 		}
@@ -424,7 +486,7 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply, transition saveTransition)
 		resume_state=?,lead_session_id=?,pending_effect=?,reviewed_base_sha=?,reply_text=?,
 		review_report=?,approved_sha=?,reconcile_action=?,setup_complete=?,pr_body=?,
 		reviewed_issue_digest=?,external_merge_json=?,reviewer_verification_json=?,
-		external_wait_json=?,wait_episode_json=?,wait_next_attempt_at=?,partial_delivery_json=?,
+		external_wait_json=?,wait_episode_json=?,ci_wait_json=?,wait_next_attempt_at=?,partial_delivery_json=?,
 		delivery_history_json=?,ci_rerun_json=?,
 		execution_generation=execution_generation+CASE
 			WHEN pending_effect<>? OR reconcile_action<>? THEN 1
@@ -439,7 +501,7 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply, transition saveTransition)
 		task.ResumeState, task.LeadSessionID, task.PendingEffect, task.ReviewedBaseSHA, task.ReplyText, task.ReviewReport,
 		task.ApprovedSHA, task.ReconcileAction, task.SetupComplete, task.PRBody,
 		task.ReviewedIssueDigest, externalMerge, reviewerVerification,
-		externalWait, waitEpisode, ns(task.WaitDue), partialDelivery, deliveryHistory, task.CIRerunJSON,
+		externalWait, waitEpisode, ciWaitJSON, ns(task.WaitDue), partialDelivery, deliveryHistory, task.CIRerunJSON,
 		task.PendingEffect, task.ReconcileAction,
 		leadWait, Running, retainedReply, NeedsInput, Running,
 		task.State, task.ResumeState, task.ID, task.Revision).

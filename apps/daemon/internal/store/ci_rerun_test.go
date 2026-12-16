@@ -393,3 +393,142 @@ func TestContinuePartialDeliveryRoundResetsCIRerunJournal(t *testing.T) {
 		t.Fatalf("continuation lost the delivery history: %+v", continued.DeliveryHistory)
 	}
 }
+
+// ciWaitRawFixture sets a durable hosted-CI wait record (#515) directly on
+// the seeded task row, the way the published v39 binary wrote it.
+func ciWaitRawFixture(t *testing.T, db *Store, taskID string) {
+	t.Helper()
+	record := `{"phase":"reviewing","pr_number":17,"head_sha":"` +
+		strings.Repeat("a", 40) + `","base_sha":"` + strings.Repeat("b", 40) +
+		`","base_branch":"main","reason":"required checks pending",` +
+		`"first_pending_at":"2026-01-02T03:04:05Z","last_progress_at":"2026-01-02T03:04:05Z","attempts":1}`
+	if _, err := db.db.Exec(`UPDATE tasks SET ci_wait_json=? WHERE id=?`, record, taskID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestMigrateV40PublishedV39KeepsCIWaitAndReadsEmptyJournal verifies the
+// merged upgrade boundary: a published candidate v39 database (the #515
+// hosted-CI wait column populated, no #517 journal column) reopens at the
+// merged schema version, keeps the hosted-wait record verbatim, gains the
+// journal column reading default-empty on every row, and stays writable
+// through the ordinary task path.
+func TestMigrateV40PublishedV39KeepsCIWaitAndReadsEmptyJournal(t *testing.T) {
+	ctx := t.Context()
+	path := t.TempDir() + "/published-v39.db"
+	seed := openTestStoreAt(t, path, 100)
+	seeded := seedCIRerunTask(t, seed)
+	ciWaitRawFixture(t, seed, seeded.ID)
+	if _, err := seed.db.Exec(`ALTER TABLE tasks DROP COLUMN ci_rerun_json; PRAGMA user_version = 39;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("migrate published v39: %v", err)
+	}
+	defer db.Close()
+	var version int
+	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("migrated version = %d (%v), want %d", version, err, schemaVersion)
+	}
+	for _, column := range []string{"ci_wait_json", "ci_rerun_json"} {
+		var n int
+		if err := db.db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name=?", column).
+			Scan(&n); err != nil || n != 1 {
+			t.Fatalf("column %s missing after upgrade (%v)", column, err)
+		}
+	}
+	task, err := db.Task(ctx, seeded.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.CIWait == nil || task.CIWait.Phase != Reviewing || task.CIWait.PRNumber != 17 ||
+		task.CIWait.Reason != "required checks pending" || task.CIWait.Attempts != 1 {
+		t.Fatalf("hosted-wait record not retained: %+v", task.CIWait)
+	}
+	if task.CIRerunJSON != "" {
+		t.Fatalf("upgraded row reads journal %q, want default empty", task.CIRerunJSON)
+	}
+	if task.CIRepairRounds != 2 || task.ReviewRounds != 1 {
+		t.Fatalf("migration changed existing fields: %+v", task)
+	}
+	// The journal round-trips through the ordinary save path on the same
+	// row; the retained wait record retires by binding (its frozen head is
+	// not this row's candidate), the ordinary #515 fence.
+	if _, err := db.UpdateTask(ctx, task.ID, Queued, func(current *Task) error {
+		current.CIRerunJSON = `{"v":1,"sends":1}`
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if task, err = db.Task(ctx, seeded.ID); err != nil || task.CIRerunJSON != `{"v":1,"sends":1}` {
+		t.Fatalf("journal not writable after the migration: %+v (%v)", task, err)
+	}
+}
+
+// TestMigrateV40FromV38AddsBothWaitColumns verifies the ordinary
+// older-version path: a v38 database gains the published #515 hosted-wait
+// column and the appended #517 journal column in one ascending migration,
+// both reading default-empty, with existing fields untouched. Fresh
+// initialization lands at the merged version with both columns present.
+func TestMigrateV40FromV38AddsBothWaitColumns(t *testing.T) {
+	ctx := t.Context()
+	path := t.TempDir() + "/legacy-v38-both.db"
+	seed := openTestStoreAt(t, path, 100)
+	seeded := seedCIRerunTask(t, seed)
+	if _, err := seed.db.Exec(`ALTER TABLE tasks DROP COLUMN ci_rerun_json;
+		ALTER TABLE tasks DROP COLUMN ci_wait_json; PRAGMA user_version = 38;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("migrate v38: %v", err)
+	}
+	var version int
+	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("migrated version = %d (%v), want %d", version, err, schemaVersion)
+	}
+	for _, column := range []string{"ci_wait_json", "ci_rerun_json"} {
+		var n int
+		if err := db.db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name=?", column).
+			Scan(&n); err != nil || n != 1 {
+			t.Fatalf("column %s missing after v38 upgrade (%v)", column, err)
+		}
+	}
+	task, err := db.Task(ctx, seeded.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.CIWait != nil || task.CIRerunJSON != "" {
+		t.Fatalf("legacy row reads non-empty wait state: wait=%+v journal=%q", task.CIWait, task.CIRerunJSON)
+	}
+	if task.CIRepairRounds != 2 || task.ReviewRounds != 1 || task.State != Queued {
+		t.Fatalf("v38 migration changed existing fields: %+v", task)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fresh initialization: the merged version with both wait columns.
+	freshPath := t.TempDir() + "/fresh-v40.db"
+	fresh := openTestStoreAt(t, freshPath, 100)
+	defer fresh.Close()
+	if err := fresh.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("fresh version = %d (%v), want %d", version, err, schemaVersion)
+	}
+	for _, column := range []string{"ci_wait_json", "ci_rerun_json"} {
+		var n int
+		if err := fresh.db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name=?", column).
+			Scan(&n); err != nil || n != 1 {
+			t.Fatalf("fresh schema lacks column %s (%v)", column, err)
+		}
+	}
+}

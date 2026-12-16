@@ -109,7 +109,7 @@ func CommittedReviewerCIHandoff(ctx context.Context, db *store.Store, taskID str
 func (old reviewerExecution) committedCIHandoff(ctx context.Context, db *store.Store) (bool, error) {
 	route := old.binding.CIRoute
 	if route == nil {
-		return false, nil
+		return old.committedCIWaitPark(ctx, db)
 	}
 	if route.Summary == "" || (route.State != store.Running && route.State != store.NeedsInput) ||
 		(route.ReviewRounds != old.run.Attempt && route.ReviewRounds != old.run.Attempt-1) {
@@ -147,6 +147,46 @@ func (old reviewerExecution) committedCIHandoff(ctx context.Context, db *store.S
 	}
 	if old.task.State == store.Running || old.task.State == store.Queued {
 		return old.task.ReplyText != "" && old.task.ReplyText == attention.Response, nil
+	}
+	return true, nil
+}
+
+// committedCIWaitPark proves the exact parked hosted-CI wait cleanup route
+// (#515): the task is queued on a reviewing CI wait whose deferred review
+// result is this exact finished reviewer run, and the frozen continuation
+// still carries the same binding. A crash between the wait park commit and
+// the detached reviewer teardown then settles the cleanup idempotently
+// without replaying the Reviewer or applying the result twice.
+func (old reviewerExecution) committedCIWaitPark(ctx context.Context, db *store.Store) (bool, error) {
+	if !old.binding.CIWaitParked || old.binding.Result == nil {
+		return false, nil
+	}
+	verdict, err := parseStoredReviewerResult(old.binding)
+	if err != nil || verdict.Decision != review.Approve {
+		return false, nil
+	}
+	if err := matchStoredSessionID(old.run, old.binding.Result); err != nil {
+		return false, err
+	}
+	task, err := db.Task(ctx, old.task.ID)
+	if err != nil {
+		return false, err
+	}
+	if task.State != store.Queued || task.ResumeState != store.Reviewing ||
+		task.PendingEffect != "" || task.CIWait == nil ||
+		task.CIWait.Phase != store.CIWaitReviewing || task.CIWait.DeferredReview == nil ||
+		task.CIWait.DeferredReview.RunID != old.run.ID ||
+		task.CIWait.DeferredReview.Attempt != old.run.Attempt ||
+		task.CIWait.PRNumber != old.binding.PRNumber ||
+		task.CIWait.HeadSHA != old.binding.CandidateHEAD ||
+		task.CIWait.BaseSHA != old.binding.FrozenBase ||
+		(task.EffectiveBaseBranch != "" && task.CIWait.BaseBranch != task.EffectiveBaseBranch) ||
+		task.CIWait.PRDigest != old.binding.PRDigest ||
+		(old.binding.IssueDigest != "" && task.CIWait.IssueDigest != old.binding.IssueDigest) {
+		return false, nil
+	}
+	if task.ReviewedSHA != "" || task.ApprovedSHA != "" {
+		return false, nil
 	}
 	return true, nil
 }
@@ -437,8 +477,17 @@ func (e *Engine) settleReviewerCIHandoff(ctx context.Context, old reviewerExecut
 	}
 	b, run := old.binding, old.run
 	if writer != nil {
-		run.TokensIn, run.TokensOut = b.Result.TokensIn, b.Result.TokensOut
-		if err := e.finishCIRouteRun(ctx, writer, run, b.CIRoute.Summary); err != nil {
+		if b.Result != nil {
+			run.TokensIn, run.TokensOut = b.Result.TokensIn, b.Result.TokensOut
+		}
+		if b.CIRoute == nil {
+			// Committed hosted-CI wait park: the reviewer turn succeeded and
+			// its verified result is already frozen for the wait; finish the
+			// run row without inventing a CI failure route.
+			if err := finishReviewerRun(ctx, writer, run, nil); err != nil {
+				return e.deferReviewerCleanup(old.task.ID, err)
+			}
+		} else if err := e.finishCIRouteRun(ctx, writer, run, b.CIRoute.Summary); err != nil {
 			// The committed route owns the durable state: a failed finish
 			// defers the cleanup instead of surfacing as a task failure.
 			return e.deferReviewerCleanup(old.task.ID, err)
@@ -458,6 +507,12 @@ func (e *Engine) settleReviewerCIHandoff(ctx context.Context, old reviewerExecut
 	current, err := e.Store.Task(ctx, old.task.ID)
 	e.Store.ReleaseTaskHold(old.task.ID)
 	notify()
+	if b.CIRoute == nil {
+		// A committed hosted-CI wait park owns no reply successor: the
+		// task is queued on its durable wait and the ordinary admission
+		// resumes it when due.
+		return err
+	}
 	if err != nil || current.State != store.Running || current.PendingEffect != "" ||
 		current.ReviewRounds != b.CIRoute.ReviewRounds || current.CIRepairRounds != b.CIRoute.CIRepairRounds ||
 		current.PRNumber != b.PRNumber || current.Branch != old.task.Branch {

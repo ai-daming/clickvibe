@@ -96,10 +96,10 @@ func (e *Engine) cirerunWaitLimit() time.Duration {
 // evaluated from live evidence. Every field participates in the journal's
 // single-winner identity.
 type ciRerunTarget struct {
-	Repo            string
-	PRNumber        int
-	HeadSHA         string
-	BaseBranch      string
+	Repo       string
+	PRNumber   int
+	HeadSHA    string
+	BaseBranch string
 	// Branch is the candidate head branch name the adapter's PR identity
 	// and run listing verify against.
 	Branch          string

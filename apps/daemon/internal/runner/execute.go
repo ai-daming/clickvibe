@@ -89,6 +89,14 @@ type Engine struct {
 	LockHotSettings func() func()
 	CIPollInterval  time.Duration
 	CIWaitLimit     time.Duration
+	// Now is the wall clock used by the durable hosted-CI wait policy
+	// (#515 escalation bounds and reason elapsed time). Tests inject a
+	// deterministic clock; nil keeps time.Now.
+	Now func() time.Time
+	// CIWaitRecheck optionally overrides the durable hosted-CI recheck
+	// schedule (attempt 1 is the first park); nil keeps the shared
+	// one-minute/two-minute/five-minute-capped default.
+	CIWaitRecheck func(attempt int) time.Duration
 
 	// LogRoot is the base directory for run telemetry (runlog) and sessions.
 	LogRoot         string

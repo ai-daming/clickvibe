@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -177,6 +178,9 @@ func (p *claudeProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverF
 				detail = strings.Join(result.Errors, " ")
 			}
 			p.resultErr = turn.parse.executionError(detail)
+			if limit := claudeResultModelLimitError(raw, time.Now()); limit != nil {
+				p.resultErr = limit
+			}
 		}
 		if !ev.IsError && d.config.claudeOutputSchema != "" {
 			turn.parse.text = ""
