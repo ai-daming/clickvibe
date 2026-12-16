@@ -176,22 +176,24 @@ func rerunLegacyStatusJSON() string {
 
 // rerunFixtures holds the evidence an isolated fake gh serves.
 type rerunFixtures struct {
-	pr, runs, runDetail, contents, baseContents, pulls, baseCommits, jobs, checks, legacy, log string
+	pr, runs, runDetail, contents, baseContents, mergeContents, pulls, baseCommits, jobs, checks, legacy, log string
 }
 
 func rerunDefaultFixtures() rerunFixtures {
 	contents := ""
 	return rerunFixtures{
-		pr:           rerunPRJSON(),
-		runs:         rerunRunsJSON("failure"),
-		runDetail:    rerunRunJSON(rerunAttempt, "failure"),
-		contents:     rerunContentsJSON(rerunWorkflowContent),
-		baseContents: contents,
-		pulls:        rerunPullsJSON(636),
-		baseCommits:  `{"total_count":0,"commits":[]}`,
-		jobs:         rerunJobsJSON("failure", ""),
-		checks:       rerunChecksJSON(false),
-		legacy:       rerunLegacyStatusJSON(),
+		pr:            rerunPRJSON(),
+		runs:          rerunRunsJSON("failure"),
+		runDetail:     rerunRunJSON(rerunAttempt, "failure"),
+		contents:      rerunContentsJSON(rerunWorkflowContent),
+		baseContents:  contents,
+		mergeContents: "same",
+		pulls:         rerunPullsJSON(636),
+		// Live-verified shape: the List-commits endpoint returns a BARE ARRAY.
+		baseCommits: `[]`,
+		jobs:        rerunJobsJSON("failure", ""),
+		checks:      rerunChecksJSON(false),
+		legacy:      rerunLegacyStatusJSON(),
 		log: fmt.Sprintf(`printf '%%b\n' 'server-tests\tPrepare FFmpeg\t2026-12-14T18:00:38.0000000Z %s';`,
 			rerunMarker),
 	}
@@ -217,6 +219,8 @@ func rerunFixture(t *testing.T, f rerunFixtures) *Client {
       "repos/testorg/project/commits/%s/check-runs?per_page=100") printf '%%s' '%s';;
       "repos/testorg/project/commits/%s/status") printf '%%s' '%s';;
       "repos/testorg/project/commits/%s/pulls") printf '%%s' '%s';;
+      "repos/testorg/project/contents/.github/workflows/ci.yml?ref=refs%%2Fpull%%2F636%%2Fmerge")
+        if [ -n '%s' ] && [ '%s' != absent ]; then printf '%%s' '%s'; else exit 31; fi;;
       "repos/testorg/project/contents/.github/workflows/ci.yml?ref="*) printf '%%s' '%s';;
       "repos/testorg/project/commits?sha="*) printf '%%s' '%s';;
       *) exit 31;;
@@ -225,7 +229,7 @@ esac
 `, rerunRunID, f.log, f.pr, rerunHead, rerunBranch, f.runs,
 		rerunRunID, f.runDetail, rerunHead, f.contents,
 		rerunRunID, f.jobs, rerunHead, f.checks, rerunHead, f.legacy,
-		rerunHead, f.pulls, f.baseContents, f.baseCommits))
+		rerunHead, f.pulls, f.mergeContents, f.mergeContents, f.mergeContents, f.baseContents, f.baseCommits))
 	client := New(nil)
 	client.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
 	return client
@@ -238,9 +242,14 @@ func rerunDefaultFixture(t *testing.T, mutate func(*rerunFixtures)) *Client {
 		mutate(&f)
 	}
 	// The base tip serves the same pinned content unless a test explicitly
-	// drifts it away; empty means "same as the head content".
+	// drifts it away; empty means "same as the head content". The merge
+	// resolution also defaults to the head content; the literal "absent"
+	// removes the route entirely (missing merge ref).
 	if f.baseContents == "" {
 		f.baseContents = f.contents
+	}
+	if f.mergeContents == "" || f.mergeContents == "same" {
+		f.mergeContents = f.contents
 	}
 	return rerunFixture(t, f)
 }
@@ -630,7 +639,7 @@ jobs:
 // post-uncertainty readback: unchanged, strictly-greater advanced, same
 // attempt stopped, candidate changed, and unknown transport failures.
 func TestCIRerunObserveUngated(t *testing.T) {
-	target := CIRerunTarget{RunID: rerunRunID, Attempt: rerunAttempt, JobID: rerunRootJobID, WorkflowPath: ".github/workflows/ci.yml"}
+	target := CIRerunTarget{RunID: rerunRunID, Attempt: rerunAttempt, JobID: rerunRootJobID, WorkflowPath: ".github/workflows/ci.yml", JobName: "server-tests"}
 	repo := config.Repo{Repo: rerunRepo, BaseBranch: rerunBaseBranch}
 	t.Run("unchanged carries exact latest evidence", func(t *testing.T) {
 		client := rerunDefaultFixture(t, nil)
@@ -970,13 +979,13 @@ func TestCIRerunEvaluateExecutedWorkflowBytes(t *testing.T) {
 	})
 	t.Run("base commit touching the workflow after the run fails closed", func(t *testing.T) {
 		client := rerunDefaultFixture(t, func(f *rerunFixtures) {
-			f.baseCommits = `{"total_count":1,"commits":[{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}`
+			f.baseCommits = `[{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]`
 		})
 		result, err := client.CIRerunEvaluate(t.Context(), rerunRepoWith(rerunPolicy(t)), rerunCandidate())
 		if err != nil {
 			t.Fatalf("evaluate: %v", err)
 		}
-		if result.Decision != CIRerunUnknown || !strings.Contains(result.Detail, "no longer provable") {
+		if result.Decision != CIRerunUnknown || !strings.Contains(result.Detail, "no longer bounded by the pin") {
 			t.Fatalf("want unknown merge-ref refusal, got %v (%s)", result.Decision, result.Detail)
 		}
 	})
@@ -1007,5 +1016,241 @@ func TestCIRerunObserveRequiresOriginalFailedJob(t *testing.T) {
 	}
 	if obs.Status != CIRerunObserveUnknown || !strings.Contains(obs.Detail, "original failed job 999999 is absent") {
 		t.Fatalf("want unknown absent-root refusal, got %v (%s)", obs.Status, obs.Detail)
+	}
+}
+
+// TestCIRerunCommitsListArrayContract pins the live-verified List-commits
+// contract: a BARE JSON ARRAY, per_page=1, any row is a veto, and a null or
+// malformed body is missing evidence, never a pass.
+func TestCIRerunCommitsListArrayContract(t *testing.T) {
+	t.Run("one base commit row vetoes", func(t *testing.T) {
+		client := rerunDefaultFixture(t, func(f *rerunFixtures) {
+			f.baseCommits = `[{"sha":"cccccccccccccccccccccccccccccccccccccccc"}]`
+		})
+		result, err := client.CIRerunEvaluate(t.Context(), rerunRepoWith(rerunPolicy(t)), rerunCandidate())
+		if err != nil {
+			t.Fatalf("evaluate: %v", err)
+		}
+		if result.Decision != CIRerunUnknown || !strings.Contains(result.Detail, "no longer bounded by the pin") {
+			t.Fatalf("want unknown base-commit veto, got %v (%s)", result.Decision, result.Detail)
+		}
+	})
+	t.Run("null body fails closed", func(t *testing.T) {
+		client := rerunDefaultFixture(t, func(f *rerunFixtures) { f.baseCommits = `null` })
+		result, err := client.CIRerunEvaluate(t.Context(), rerunRepoWith(rerunPolicy(t)), rerunCandidate())
+		if err != nil {
+			t.Fatalf("evaluate: %v", err)
+		}
+		if result.Decision != CIRerunUnknown || !strings.Contains(result.Detail, "decode base-branch history") {
+			t.Fatalf("want unknown null-body refusal, got %v (%s)", result.Decision, result.Detail)
+		}
+	})
+	t.Run("malformed body fails closed", func(t *testing.T) {
+		client := rerunDefaultFixture(t, func(f *rerunFixtures) { f.baseCommits = `{"total_count":0,"commits":[]}` })
+		result, err := client.CIRerunEvaluate(t.Context(), rerunRepoWith(rerunPolicy(t)), rerunCandidate())
+		if err != nil {
+			t.Fatalf("evaluate: %v", err)
+		}
+		if result.Decision != CIRerunUnknown || !strings.Contains(result.Detail, "decode base-branch history") {
+			t.Fatalf("want unknown envelope refusal, got %v (%s)", result.Decision, result.Detail)
+		}
+	})
+	t.Run("the commits read is bounded at per_page=1", func(t *testing.T) {
+		record := filepath.Join(t.TempDir(), "queries")
+		t.Setenv("RERUN_RECORD_FILE", record)
+		fakeGH(t, fmt.Sprintf(`case "$1 $2" in
+  "run view")
+    if [ "$3" != "%d" ]; then exit 31; fi
+    %s
+    exit 0;;
+  *)
+    case "$4" in
+      "repos/testorg/project/pulls/636") printf '%%s' '%s';;
+      "repos/testorg/project/actions/runs?head_sha="*) printf '%%s' '%s';;
+      "repos/testorg/project/actions/runs/%d") printf '%%s' '%s';;
+      "repos/testorg/project/contents/.github/workflows/ci.yml?ref=refs%%2Fpull%%2F636%%2Fmerge") printf '%%s' '%s';;
+      "repos/testorg/project/contents/.github/workflows/ci.yml?ref="*) printf '%%s' '%s';;
+      "repos/testorg/project/commits/%s/pulls") printf '%%s' '%s';;
+      "repos/testorg/project/commits?sha="*)
+        printf '%%s\n' "$4" >> "%s"
+        printf '%%s' '[]';;
+      "repos/testorg/project/actions/runs/%d/attempts/"*"jobs?per_page=100") printf '%%s' '%s';;
+      "repos/testorg/project/commits/%s/check-runs?per_page=100") printf '%%s' '%s';;
+      "repos/testorg/project/commits/%s/status") printf '%%s' '%s';;
+      *) exit 31;;
+    esac;;
+esac
+`, rerunRunID, rerunDefaultFixtures().log, rerunDefaultFixtures().pr, rerunDefaultFixtures().runs,
+			rerunRunID, rerunDefaultFixtures().runDetail, rerunDefaultFixtures().contents,
+			rerunDefaultFixtures().contents, rerunHead, rerunDefaultFixtures().pulls,
+			record, rerunRunID, rerunDefaultFixtures().jobs, rerunHead, rerunDefaultFixtures().checks,
+			rerunHead, rerunDefaultFixtures().legacy))
+		client := New(nil)
+		client.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+		result, err := client.CIRerunEvaluate(t.Context(), rerunRepoWith(rerunPolicy(t)), rerunCandidate())
+		if err != nil {
+			t.Fatalf("evaluate: %v", err)
+		}
+		if result.Decision != CIRerunReplaySafe {
+			t.Fatalf("want replay-safe, got %v (%s)", result.Decision, result.Detail)
+		}
+		recorded, err := os.ReadFile(record)
+		if err != nil {
+			t.Fatalf("read recorded query: %v", err)
+		}
+		q := strings.TrimSpace(string(recorded))
+		if !strings.HasSuffix(q, "&per_page=1") {
+			t.Fatalf("commits read is not bounded at per_page=1: %q", q)
+		}
+		if !strings.Contains(q, "since=2026-12-14T17%3A49%3A00Z") || !strings.Contains(q, "sha=main") {
+			t.Fatalf("commits query lost the escaped since/base parameters: %q", q)
+		}
+	})
+}
+
+// TestCIRerunEvaluateMergeRefBound covers the additional validated bound: the
+// CURRENT merge resolution must also carry the pinned bytes, and a missing or
+// divergent merge ref fails closed.
+func TestCIRerunEvaluateMergeRefBound(t *testing.T) {
+	t.Run("divergent merge resolution fails closed", func(t *testing.T) {
+		client := rerunDefaultFixture(t, func(f *rerunFixtures) {
+			f.mergeContents = rerunContentsJSON(rerunWorkflowContent + "\n# other variant\n")
+		})
+		result, err := client.CIRerunEvaluate(t.Context(), rerunRepoWith(rerunPolicy(t)), rerunCandidate())
+		if err != nil {
+			t.Fatalf("evaluate: %v", err)
+		}
+		if result.Decision != CIRerunUnknown || !strings.Contains(result.Detail, "merge-ref workflow identity") {
+			t.Fatalf("want unknown merge-ref refusal, got %v (%s)", result.Decision, result.Detail)
+		}
+	})
+	t.Run("missing merge ref fails closed", func(t *testing.T) {
+		client := rerunDefaultFixture(t, func(f *rerunFixtures) {
+			f.mergeContents = "absent" // fixture serves no merge-ref route
+		})
+		result, err := client.CIRerunEvaluate(t.Context(), rerunRepoWith(rerunPolicy(t)), rerunCandidate())
+		if err != nil {
+			t.Fatalf("evaluate: %v", err)
+		}
+		if result.Decision != CIRerunUnknown || !strings.Contains(result.Detail, "merge-ref workflow identity") {
+			t.Fatalf("want unknown merge-ref refusal, got %v (%s)", result.Decision, result.Detail)
+		}
+	})
+}
+
+// TestCIRerunObserveAttemptAwareJobEvidence covers the rerun-attempt job
+// semantics: rerun executions carry their own job IDs, so the unchanged
+// original attempt must still show the pinned failed job ID and failure,
+// while a newer attempt is matched by the unique audited job name with its
+// own fresh positive IDs.
+func TestCIRerunObserveAttemptAwareJobEvidence(t *testing.T) {
+	target := CIRerunTarget{RunID: rerunRunID, Attempt: rerunAttempt, JobID: rerunRootJobID, JobName: "server-tests", WorkflowPath: ".github/workflows/ci.yml"}
+	repo := config.Repo{Repo: rerunRepo, BaseBranch: rerunBaseBranch}
+	rerunAttemptJobs := func(rootID int, rootName, rootConclusion string) string {
+		return fmt.Sprintf(`{"total_count":1,"jobs":[{"id":%d,"name":%q,"status":"completed","conclusion":%q,"check_run_url":"https://api.github.com/repos/testorg/project/check-runs/900002"}]}`,
+			rootID, rootName, rootConclusion)
+	}
+	t.Run("unchanged attempt keeps pinned failed job ID and failure", func(t *testing.T) {
+		client := rerunDefaultFixture(t, nil)
+		obs, err := client.CIRerunObserve(t.Context(), repo, rerunCandidate(), target)
+		if err != nil {
+			t.Fatalf("observe: %v", err)
+		}
+		if obs.Status != CIRerunUnchanged {
+			t.Fatalf("want unchanged, got %v (%s)", obs.Status, obs.Detail)
+		}
+	})
+	t.Run("unchanged attempt with green root fails closed", func(t *testing.T) {
+		client := rerunDefaultFixture(t, func(f *rerunFixtures) {
+			f.jobs = rerunAttemptJobs(rerunRootJobID, "server-tests", "success")
+		})
+		obs, err := client.CIRerunObserve(t.Context(), repo, rerunCandidate(), target)
+		if err != nil {
+			t.Fatalf("observe: %v", err)
+		}
+		if obs.Status != CIRerunObserveUnknown || !strings.Contains(obs.Detail, "no longer failed") {
+			t.Fatalf("want unknown not-failed refusal, got %v (%s)", obs.Status, obs.Detail)
+		}
+	})
+	t.Run("newer attempt matches the audited job name with fresh IDs", func(t *testing.T) {
+		client := rerunDefaultFixture(t, func(f *rerunFixtures) {
+			f.runDetail = rerunRunJSON(2, "failure")
+			f.jobs = rerunAttemptJobs(424242, "server-tests", "success")
+		})
+		obs, err := client.CIRerunObserve(t.Context(), repo, rerunCandidate(), target)
+		if err != nil {
+			t.Fatalf("observe: %v", err)
+		}
+		if obs.Status != CIRerunAttemptAdvanced {
+			t.Fatalf("want advanced, got %v (%s)", obs.Status, obs.Detail)
+		}
+		if len(obs.Jobs) != 1 || obs.Jobs[0].JobID != 424242 || obs.Jobs[0].Name != "server-tests" {
+			t.Fatalf("want fresh positively identified job evidence, got %+v", obs.Jobs)
+		}
+	})
+	t.Run("newer attempt without the audited job name fails closed", func(t *testing.T) {
+		client := rerunDefaultFixture(t, func(f *rerunFixtures) {
+			f.runDetail = rerunRunJSON(2, "failure")
+			f.jobs = rerunAttemptJobs(424242, "renamed-job", "success")
+		})
+		obs, err := client.CIRerunObserve(t.Context(), repo, rerunCandidate(), target)
+		if err != nil {
+			t.Fatalf("observe: %v", err)
+		}
+		if obs.Status != CIRerunObserveUnknown || !strings.Contains(obs.Detail, "positively identified") {
+			t.Fatalf("want unknown missing-root refusal, got %v (%s)", obs.Status, obs.Detail)
+		}
+	})
+}
+
+// TestCIRerunGraphAuditsStepUses covers the transitive-execution bound: only
+// actions pinned to a full-length commit SHA are auditable; tag, branch and
+// local references are mutable execution outside the workflow pin.
+func TestCIRerunGraphAuditsStepUses(t *testing.T) {
+	base := `name: CI
+jobs:
+  server-tests:
+    steps:
+      - name: Checkout
+%s
+      - name: Prepare FFmpeg
+        run: ./prepare.sh
+  ci-summary:
+    needs: [server-tests]
+    steps: []
+`
+	sha := "08c6903cd8c0fde910a37f88322edcfb5dd909a8"
+	for _, tc := range []struct {
+		name   string
+		use    string
+		reject bool
+	}{
+		{"hash-pinned action is admitted", "        uses: actions/checkout@" + sha, false},
+		{"tag-pinned action is rejected", "        uses: actions/checkout@v4", true},
+		{"branch-pinned action is rejected", "        uses: actions/checkout@main", true},
+		{"local composite action is rejected", "        uses: ./.github/actions/setup", true},
+		{"expression uses are rejected", "        uses: ${{ matrix.action }}@" + sha, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content := fmt.Sprintf(base, tc.use)
+			pin := rerunPinForContent(t, content)
+			client := rerunDefaultFixture(t, func(f *rerunFixtures) {
+				f.contents = rerunContentsJSON(content)
+				f.baseContents = f.contents
+				f.mergeContents = f.contents
+			})
+			policy := rerunPolicy(t)
+			policy.WorkflowPins = []string{pin}
+			result, err := client.CIRerunEvaluate(t.Context(), rerunRepoWith(policy), rerunCandidate())
+			if err != nil {
+				t.Fatalf("evaluate: %v", err)
+			}
+			if tc.reject && (result.Decision != CIRerunRejected || !strings.Contains(result.Detail, "not pinned to a full commit SHA")) {
+				t.Fatalf("want rejected unpinned-uses refusal, got %v (%s)", result.Decision, result.Detail)
+			}
+			if !tc.reject && result.Decision != CIRerunReplaySafe {
+				t.Fatalf("want replay-safe, got %v (%s)", result.Decision, result.Detail)
+			}
+		})
 	}
 }

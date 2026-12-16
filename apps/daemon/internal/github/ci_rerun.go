@@ -27,6 +27,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -313,11 +315,13 @@ func (c *Client) CIRerunEvaluate(ctx context.Context, repo config.Repo, cand CIR
 
 	// 4b. The executed workflow bytes: a pull_request run executes the file
 	// from the merge ref, not the candidate HEAD, so the pin at the HEAD
-	// alone proves nothing about what actually ran. The bytes are provable
-	// only when the pinned content is identical at the candidate HEAD and at
-	// the base branch tip, and no commit on the base branch touched the
-	// workflow path after the run was created: the merge of two identical
-	// versions is that version. Anything else fails closed.
+	// alone says nothing about what actually ran. GitHub exposes no
+	// historical evidence of those bytes, so this is a conservative BOUND:
+	// pinned content identical at the HEAD, the base tip and the current
+	// merge resolution, with no base commit touching the path since the run
+	// was created. Under stable base history the bound is exact; anything
+	// ambiguous fails closed, and the residual (a rewritten base between the
+	// run and admission) is disclosed, not claimed as proof.
 	if err := c.rerunExecutedWorkflowEvidence(ctx, repo, cand, run.Path, run.CreatedAt, policy); err != nil {
 		return CIRerunResult{Decision: CIRerunUnknown, Detail: err.Error()}, nil
 	}
@@ -407,7 +411,7 @@ func (c *Client) rerunPRIdentity(ctx context.Context, repo config.Repo, cand CIR
 // branch. Pagination beyond one documented-cap page fails closed.
 func (c *Client) rerunFailedRuns(ctx context.Context, repo config.Repo, cand CIRerunCandidate) ([]rerunRESTRun, error) {
 	out, err := c.apiGET(ctx, repo,
-		fmt.Sprintf("repos/%s/actions/runs?head_sha=%s&branch=%s&per_page=%d", repo.Repo, cand.Head, cand.Branch, maxCIRerunRuns))
+		fmt.Sprintf("repos/%s/actions/runs?head_sha=%s&branch=%s&per_page=%d", repo.Repo, url.QueryEscape(cand.Head), url.QueryEscape(cand.Branch), maxCIRerunRuns))
 	if err != nil {
 		return nil, fmt.Errorf("read candidate Actions runs: %w", err)
 	}
@@ -479,7 +483,7 @@ func (c *Client) rerunPinnedContentAt(ctx context.Context, repo config.Repo, pat
 		return "", fmt.Errorf("workflow %s is not pinned by the ci_rerun policy", path)
 	}
 	out, err := c.apiGET(ctx, repo,
-		fmt.Sprintf("repos/%s/contents/%s?ref=%s", repo.Repo, path, ref))
+		fmt.Sprintf("repos/%s/contents/%s?ref=%s", repo.Repo, path, url.QueryEscape(ref)))
 	if err != nil {
 		return "", fmt.Errorf("read pinned workflow %s: %w", path, err)
 	}
@@ -525,6 +529,27 @@ type rerunCommits struct {
 	} `json:"commits"`
 }
 
+// rerunCommit is one entry of the documented List-commits endpoint. Live
+// verified: GET /repos/{o}/{r}/commits returns a BARE JSON ARRAY (including
+// [] when the filters match nothing), never a total_count envelope; a null
+// body or malformed array is missing evidence, never a pass.
+type rerunCommit struct {
+	SHA string `json:"sha"`
+}
+
+// rerunHashPinnedUse matches a full-length commit-SHA action pin
+// (owner/repo@<40 lowercase or uppercase hex>): the only action reference
+// whose bytes are immutable at audit time.
+var rerunHashPinnedUse = regexp.MustCompile(`\A[0-9A-Za-z.-]+/[0-9A-Za-z.-]+@[0-9a-fA-F]{40}\z`)
+
+// rerunValidatedUse reports whether a step-level uses: reference is
+// hash-pinned to a full-length commit SHA. Tag and branch pins (actions/x@v4)
+// are mutable and rejected; local relative references (./...) resolve to
+// repository files outside the pinned workflow bytes and are rejected too.
+func rerunValidatedUse(use string) bool {
+	return !strings.Contains(use, "${{") && rerunHashPinnedUse.MatchString(use)
+}
+
 // rerunTieRunToPR requires the candidate head commit to be associated with
 // exactly the candidate pull request, using the documented
 // repos/{repo}/commits/{sha}/pulls endpoint. Zero or several associated PRs
@@ -552,13 +577,18 @@ func (c *Client) rerunTieRunToPR(ctx context.Context, repo config.Repo, cand CIR
 	return nil
 }
 
-// rerunExecutedWorkflowEvidence closes the merge-ref gap: the executed
-// pull_request workflow bytes come from refs/pull/N/merge, not the candidate
-// HEAD. They are provably the pinned bytes only when the pinned content is
-// identical at the candidate HEAD and at the base branch tip (read here)
-// AND no commit on the base branch touched the workflow path after the run
-// was created. Any missing timestamp, divergent content or later base change
-// fails closed.
+// rerunExecutedWorkflowEvidence bounds the merge-ref gap: the executed
+// pull_request workflow bytes come from refs/pull/N/merge at run time, and
+// GitHub exposes NO historical evidence of those exact bytes (verified: the
+// run object carries only the PR head commit; run and check-suite
+// pull_requests are empty; refs/pull/N/merge via the contents API is the
+// CURRENT merge resolution, not the historical one). The check below is
+// therefore a conservative BOUND, not proof: pinned content identical at
+// the candidate HEAD, at the current base tip and at the current merge
+// resolution, plus no commit on the base branch touching the workflow path
+// after the run was created. Under stable base history the bound is exact;
+// a force-rewritten or concurrently mutated base between the run and
+// admission can escape it, and that residual is disclosed, not denied.
 func (c *Client) rerunExecutedWorkflowEvidence(ctx context.Context, repo config.Repo, cand CIRerunCandidate, path string, createdAt *time.Time, policy *config.CIRerunPolicy) error {
 	if createdAt == nil || createdAt.IsZero() {
 		return errors.New("audited run carries no creation timestamp: the executed merge-ref workflow version cannot be dated")
@@ -569,21 +599,29 @@ func (c *Client) rerunExecutedWorkflowEvidence(ctx context.Context, repo config.
 	if _, err := c.rerunPinnedContentAt(ctx, repo, path, repo.BaseBranch, policy); err != nil {
 		return fmt.Errorf("base-branch workflow identity: %w", err)
 	}
+	// The current merge resolution must also carry the pinned bytes: a base
+	// rewrite or divergent merge that would have executed different bytes
+	// usually shows here.
+	if _, err := c.rerunPinnedContentAt(ctx, repo, path, fmt.Sprintf("refs/pull/%d/merge", cand.PRNumber), policy); err != nil {
+		return fmt.Errorf("merge-ref workflow identity: %w", err)
+	}
 	out, err := c.apiGET(ctx, repo,
-		fmt.Sprintf("repos/%s/commits?sha=%s&path=%s&since=%s&per_page=%d",
-			repo.Repo, repo.BaseBranch, path, createdAt.UTC().Format(time.RFC3339), maxCIRerunRuns))
+		fmt.Sprintf("repos/%s/commits?sha=%s&path=%s&since=%s&per_page=1",
+			repo.Repo, url.QueryEscape(repo.BaseBranch), url.QueryEscape(path), url.QueryEscape(createdAt.UTC().Format(time.RFC3339))))
 	if err != nil {
 		return fmt.Errorf("read base-branch history for %s: %w", path, err)
 	}
-	var payload rerunCommits
+	var payload []rerunCommit
 	if err := json.Unmarshal(out, &payload); err != nil {
 		return fmt.Errorf("decode base-branch history for %s: %s", path, SummarizeDiagnostic(err.Error()))
 	}
-	if payload.TotalCount > maxCIRerunRuns || payload.TotalCount > len(payload.Commits) {
-		return fmt.Errorf("base branch %s has more workflow-path commits than the evidence cap (%d listed of %d)", SummarizeDiagnostic(repo.BaseBranch), len(payload.Commits), payload.TotalCount)
+	if payload == nil {
+		return fmt.Errorf("decode base-branch history for %s: a null body names no commit list", path)
 	}
-	if payload.TotalCount != 0 {
-		return fmt.Errorf("%d commit(s) touched %s on base after the run was created: the executed merge-ref workflow version is no longer provable", payload.TotalCount, SummarizeDiagnostic(path))
+	// per_page=1 bounds the read: any returned row is a veto, the empty
+	// array is the only pass.
+	if len(payload) != 0 {
+		return fmt.Errorf("a commit touched %s on base after the run was created: the executed merge-ref workflow version is no longer bounded by the pin", SummarizeDiagnostic(path))
 	}
 	return nil
 }
@@ -741,6 +779,10 @@ type rerunWorkflowGraph struct {
 	// reusable marks jobs invoking reusable workflows via uses:, whose
 	// dependency/safety closure lives outside this file.
 	reusable []string
+	// unpinnedUses records step-level action references that are not pinned
+	// to a full-length commit SHA: mutable transitive execution the pin
+	// cannot audit.
+	unpinnedUses []string
 	// names maps job key to its declared display name, when a plain scalar.
 	names map[string]string
 }
@@ -863,6 +905,10 @@ func parseRerunWorkflowGraph(content string) (*rerunWorkflowGraph, error) {
 				graph.environments = append(graph.environments, jobID)
 			case "uses":
 				graph.reusable = append(graph.reusable, jobID)
+			case "steps":
+				if err := rerunAuditStepUses(jobID, entry, graph); err != nil {
+					return nil, err
+				}
 			case "name":
 				if entry.Kind != yaml.ScalarNode || entry.Tag != "!!str" {
 					return nil, fmt.Errorf("job %q name must be a plain string", SummarizeDiagnostic(jobID))
@@ -885,6 +931,44 @@ func parseRerunWorkflowGraph(content string) (*rerunWorkflowGraph, error) {
 		}
 	}
 	return graph, nil
+}
+
+// rerunAuditStepUses walks a job's steps: sequence and rejects any
+// step-level action reference that is not pinned to a full-length commit
+// SHA. The workflow content pin covers only this file; a tag- or
+// branch-pinned uses: (or a local ./ action, which resolves to repository
+// files outside the pinned bytes) is mutable transitive execution that could
+// carry publish or deploy logic the audit never saw. Hash-pinned actions are
+// immutable at the audited commit; anything an action fetches or executes at
+// runtime remains outside any file-level audit and is covered only by the
+// operator attestation.
+func rerunAuditStepUses(jobID string, steps *yaml.Node, graph *rerunWorkflowGraph) error {
+	if steps.Kind != yaml.SequenceNode {
+		return fmt.Errorf("job %q steps must be a sequence", SummarizeDiagnostic(jobID))
+	}
+	for _, step := range steps.Content {
+		if step.Kind != yaml.MappingNode {
+			// A null step body is a valid no-op; anything else is unsupported.
+			if !(step.Kind == yaml.ScalarNode && step.Tag == "!!null") {
+				return fmt.Errorf("job %q carries a non-mapping step", SummarizeDiagnostic(jobID))
+			}
+			continue
+		}
+		pairs, err := rerunMappingKey(step, map[string]bool{})
+		if err != nil {
+			return fmt.Errorf("job %q steps: %w", SummarizeDiagnostic(jobID), err)
+		}
+		for _, pair := range pairs {
+			if pair[0].Value != "uses" {
+				continue
+			}
+			use := pair[1]
+			if use.Kind != yaml.ScalarNode || use.Tag != "!!str" || !rerunValidatedUse(use.Value) {
+				graph.unpinnedUses = append(graph.unpinnedUses, use.Value)
+			}
+		}
+	}
+	return nil
 }
 
 // rerunNeedsList reads a needs entry: one scalar or a sequence of scalars.
@@ -981,6 +1065,13 @@ func classifyRerun(policy *config.CIRerunPolicy, run rerunRESTRun, jobs []rerunJ
 	}
 	if len(graph.reusable) > 0 {
 		return reject("workflow jobs invoke reusable workflows: their dependency and safety closure is outside the pinned file")
+	}
+	if len(graph.unpinnedUses) > 0 {
+		names := make([]string, 0, len(graph.unpinnedUses))
+		for _, use := range graph.unpinnedUses {
+			names = append(names, SummarizeDiagnostic(use))
+		}
+		return reject(fmt.Sprintf("workflow steps use actions that are not pinned to a full commit SHA (%s): mutable transitive execution cannot be audited", strings.Join(names, ",")))
 	}
 
 	var root *rerunJob
@@ -1371,26 +1462,44 @@ func (c *Client) CIRerunObserve(ctx context.Context, repo config.Repo, cand CIRe
 	}
 	// Exact latest-attempt evidence for runner gating; a name+suite alone
 	// cannot prove fresh status, so the exact job and positively ID-bound
-	// check identities are read here. The original failed job must still be
-	// positively present in the latest attempt (reruns keep job IDs); its
-	// absence is missing evidence, never adoption.
+	// check identities are read here. Rerun executions carry their own job
+	// IDs per attempt: the unchanged ORIGINAL attempt must still show the
+	// pinned failed job ID and conclusion, while a strictly newer attempt is
+	// matched by the unique audited job NAME with its own fresh positive
+	// IDs. Any missing match is missing evidence, never adoption.
 	var latestJobs []rerunJob
 	if jobs, err := c.rerunJobs(ctx, repo, run.ID, run.RunAttempt); err != nil {
 		obs.Status = CIRerunObserveUnknown
 		obs.Detail = "latest-attempt job evidence unavailable: " + err.Error()
 	} else {
 		latestJobs = jobs
-		rootPresent := false
 		for _, job := range jobs {
 			obs.Jobs = append(obs.Jobs, CIRerunJobIdentity{JobID: job.ID, Name: job.Name, Conclusion: job.Conclusion})
-			if job.ID == target.JobID {
-				rootPresent = true
-			}
 		}
-		if !rootPresent {
-			obs.Status = CIRerunObserveUnknown
-			obs.Detail = fmt.Sprintf("original failed job %d is absent from the latest attempt: evidence incomplete", target.JobID)
-			return obs, nil
+		if run.RunAttempt == target.Attempt {
+			rootPresent := false
+			for _, job := range jobs {
+				if job.ID == target.JobID && job.Conclusion == "failure" {
+					rootPresent = true
+				}
+			}
+			if !rootPresent {
+				obs.Status = CIRerunObserveUnknown
+				obs.Detail = fmt.Sprintf("original failed job %d is absent or no longer failed on the audited attempt: evidence incomplete", target.JobID)
+				return obs, nil
+			}
+		} else {
+			rootFound := false
+			for _, job := range jobs {
+				if job.Name == target.JobName && job.ID > 0 {
+					rootFound = true
+				}
+			}
+			if !rootFound {
+				obs.Status = CIRerunObserveUnknown
+				obs.Detail = fmt.Sprintf("audited job %q has no positively identified job on the newer attempt: evidence incomplete", SummarizeDiagnostic(target.JobName))
+				return obs, nil
+			}
 		}
 	}
 	if evidence, err := c.rerunCheckEvidenceFor(ctx, repo, cand.Head, latestJobs); err != nil {
