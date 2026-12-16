@@ -663,6 +663,9 @@ func TestCIRerunObserveUngated(t *testing.T) {
 	t.Run("strictly greater attempt advances", func(t *testing.T) {
 		client := rerunDefaultFixture(t, func(f *rerunFixtures) {
 			f.runDetail = rerunRunJSON(2, "failure")
+			// A rerun execution carries its own job IDs per attempt; the
+			// newer attempt's evidence must show a fresh, distinct ID.
+			f.jobs = strings.Replace(f.jobs, fmt.Sprintf(`"id":%d`, rerunRootJobID), `"id":424242`, 1)
 		})
 		obs, err := client.CIRerunObserve(t.Context(), repo, rerunCandidate(), target)
 		if err != nil {
@@ -1186,6 +1189,19 @@ func TestCIRerunObserveAttemptAwareJobEvidence(t *testing.T) {
 		}
 		if len(obs.Jobs) != 1 || obs.Jobs[0].JobID != 424242 || obs.Jobs[0].Name != "server-tests" {
 			t.Fatalf("want fresh positively identified job evidence, got %+v", obs.Jobs)
+		}
+	})
+	t.Run("newer attempt reusing the original failed job ID fails closed", func(t *testing.T) {
+		client := rerunDefaultFixture(t, func(f *rerunFixtures) {
+			f.runDetail = rerunRunJSON(2, "failure")
+			f.jobs = rerunAttemptJobs(rerunRootJobID, "server-tests", "success")
+		})
+		obs, err := client.CIRerunObserve(t.Context(), repo, rerunCandidate(), target)
+		if err != nil {
+			t.Fatalf("observe: %v", err)
+		}
+		if obs.Status != CIRerunObserveUnknown || !strings.Contains(obs.Detail, "positively identified") {
+			t.Fatalf("want unknown reused-job-ID refusal, got %v (%s)", obs.Status, obs.Detail)
 		}
 	})
 	t.Run("newer attempt without the audited job name fails closed", func(t *testing.T) {

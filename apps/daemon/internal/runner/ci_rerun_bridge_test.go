@@ -113,11 +113,11 @@ func installBridgeGH(t *testing.T, head, branch, onPost string) *bridgeEnv {
 		          {"name":"Collect results","number":2,"status":"completed","conclusion":"failure","started_at":"2026-12-14T18:00:40Z","completed_at":"2026-12-14T18:00:41Z"}]}]}`,
 		bridgeRootJobID)
 	jobs2running := `{"total_count":2,"jobs":[
-		{"id":151876383478,"name":"server-tests","status":"in_progress","conclusion":null,"check_run_url":"https://api.github.com/repos/testorg/project/check-runs/900002"},
-		{"id":300,"name":"ci-summary","status":"queued","conclusion":null,"check_run_url":"https://api.github.com/repos/testorg/project/check-runs/900003"}]}`
+		{"id":151876400001,"name":"server-tests","status":"in_progress","conclusion":null,"check_run_url":"https://api.github.com/repos/testorg/project/check-runs/900102"},
+		{"id":151876400002,"name":"ci-summary","status":"queued","conclusion":null,"check_run_url":"https://api.github.com/repos/testorg/project/check-runs/900103"}]}`
 	jobs2done := `{"total_count":2,"jobs":[
-		{"id":151876383478,"name":"server-tests","status":"completed","conclusion":"success","check_run_url":"https://api.github.com/repos/testorg/project/check-runs/900002"},
-		{"id":300,"name":"ci-summary","status":"completed","conclusion":"success","check_run_url":"https://api.github.com/repos/testorg/project/check-runs/900003"}]}`
+		{"id":151876400001,"name":"server-tests","status":"completed","conclusion":"success","check_run_url":"https://api.github.com/repos/testorg/project/check-runs/900102"},
+		{"id":151876400002,"name":"ci-summary","status":"completed","conclusion":"success","check_run_url":"https://api.github.com/repos/testorg/project/check-runs/900103"}]}`
 	checks1 := fmt.Sprintf(`{"total_count":3,"check_runs":[
 		{"id":900001,"name":"browser-tests","conclusion":"success","check_suite":{"id":%d}},
 		{"id":900002,"name":"server-tests","conclusion":"failure","check_suite":{"id":%d}},
@@ -125,13 +125,13 @@ func installBridgeGH(t *testing.T, head, branch, onPost string) *bridgeEnv {
 		bridgeSuite, bridgeSuite, bridgeSuite)
 	checks2running := fmt.Sprintf(`{"total_count":3,"check_runs":[
 		{"id":900001,"name":"browser-tests","conclusion":"success","check_suite":{"id":%d}},
-		{"id":900002,"name":"server-tests","conclusion":null,"check_suite":{"id":%d}},
-		{"id":900003,"name":"ci-summary","conclusion":null,"check_suite":{"id":%d}}]}`,
+		{"id":900102,"name":"server-tests","conclusion":null,"check_suite":{"id":%d}},
+		{"id":900103,"name":"ci-summary","conclusion":null,"check_suite":{"id":%d}}]}`,
 		bridgeSuite, bridgeSuite, bridgeSuite)
 	checks2done := fmt.Sprintf(`{"total_count":3,"check_runs":[
 		{"id":900001,"name":"browser-tests","conclusion":"success","check_suite":{"id":%d}},
-		{"id":900002,"name":"server-tests","conclusion":"success","check_suite":{"id":%d}},
-		{"id":900003,"name":"ci-summary","conclusion":"success","check_suite":{"id":%d}}]}`,
+		{"id":900102,"name":"server-tests","conclusion":"success","check_suite":{"id":%d}},
+		{"id":900103,"name":"ci-summary","conclusion":"success","check_suite":{"id":%d}}]}`,
 		bridgeSuite, bridgeSuite, bridgeSuite)
 	log := fmt.Sprintf(`printf '%%b\n' 'server-tests\tPrepare FFmpeg\t2026-12-14T18:00:38.0000000Z %s';`,
 		bridgeMarker)
@@ -142,7 +142,7 @@ func installBridgeGH(t *testing.T, head, branch, onPost string) *bridgeEnv {
 	run2done := fmt.Sprintf(`{"id":%d,"run_attempt":2,"status":"completed","conclusion":"success","head_sha":%q,"head_branch":%q,"event":"pull_request","path":".github/workflows/ci.yml","check_suite_id":%d,"created_at":"2026-12-14T17:30:00Z","head_repository":{"full_name":%q}}`,
 		bridgeRunID, head, branch, bridgeSuite, bridgeRepo)
 	prLinks := fmt.Sprintf(`[{"number":17}]`)
-	baseCommits := `{"total_count":0}`
+	baseCommits := `[]` // live-verified shape: List Commits returns a bare array, [] when nothing matches
 	legacy := `{"state":"success","statuses":[{"context":"lint","state":"success"}]}`
 
 	env := &bridgeEnv{
@@ -173,13 +173,14 @@ case "$1 $2" in
       "repos/testorg/project/pulls/17")
         bump "%[23]s"
         if [ -f "%[24]s" ] && [ "$(cat "%[23]s")" -ge 2 ]; then printf '%%s' '%[25]s'; else printf '%%s' '%[6]s'; fi;;
-      "repos/testorg/project/actions/runs?head_sha=%[7]s&branch=%[8]s&per_page=100") printf '%%s' '%[9]s';;
+      "repos/testorg/project/actions/runs?head_sha=%[7]s&branch="*"&per_page=100") printf '%%s' '%[9]s';;
       "repos/testorg/project/actions/runs/%[1]d")
         bump "%[26]s"
         if [ "$(cat "%[26]s")" -lt 2 ]; then printf '%%s' '%[14]s'; exit 0; fi
         if [ -f "%[27]s" ]; then exit 31; fi
         if [ -f "%[10]s" ]; then printf '%%s' '%[11]s'; elif [ -f "%[12]s" ]; then printf '%%s' '%[13]s'; elif [ -f "%[28]s" ]; then printf '%%s' '%[11]s'; else printf '%%s' '%[14]s'; fi;;
       "repos/testorg/project/contents/.github/workflows/ci.yml?ref=%[7]s") printf '%%s' '%[15]s';;
+      "repos/testorg/project/contents/.github/workflows/ci.yml?ref=refs%%2Fpull%%2F17%%2Fmerge") printf '%%s' '%[15]s';;
       "repos/testorg/project/actions/runs/%[1]d/attempts/"*"jobs?per_page=100")
         bump "%[29]s"
         if [ "$(cat "%[29]s")" -lt 2 ]; then printf '%%s' '%[18]s'; exit 0; fi
@@ -191,7 +192,7 @@ case "$1 $2" in
       "repos/testorg/project/commits/%[7]s/status") printf '%%s' '%[22]s';;
       "repos/testorg/project/commits/%[7]s/pulls") printf '%%s' '%[31]s';;
       "repos/testorg/project/contents/.github/workflows/ci.yml?ref=main") printf '%%s' '%[15]s';;
-      "repos/testorg/project/commits?sha=main&path=.github/workflows/ci.yml&since=2026-12-14T17\:30\:00Z"|"repos/testorg/project/commits?sha=main&path=.github/workflows/ci.yml&since=2026-12-14T17:30:00Z") printf '%%s' '%[32]s';;
+      "repos/testorg/project/commits?sha=main&path=.github%%2Fworkflows%%2Fci.yml&since=2026-12-14T17%%3A30%%3A00Z&per_page=1") printf '%%s' '%[32]s';;
       *) exit 31;;
     esac;;
 esac

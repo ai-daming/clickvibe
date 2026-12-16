@@ -1491,13 +1491,18 @@ func (c *Client) CIRerunObserve(ctx context.Context, repo config.Repo, cand CIRe
 		} else {
 			rootFound := false
 			for _, job := range jobs {
-				if job.Name == target.JobName && job.ID > 0 {
+				// Rerun executions carry their own job IDs per attempt, so the
+				// newer attempt's matched job must be positively identified AND
+				// distinct from the original failed job ID: a reused original
+				// ID on a "newer" attempt is stale or contradictory evidence
+				// and proves nothing about a fresh execution.
+				if job.Name == target.JobName && job.ID > 0 && job.ID != target.JobID {
 					rootFound = true
 				}
 			}
 			if !rootFound {
 				obs.Status = CIRerunObserveUnknown
-				obs.Detail = fmt.Sprintf("audited job %q has no positively identified job on the newer attempt: evidence incomplete", SummarizeDiagnostic(target.JobName))
+				obs.Detail = fmt.Sprintf("audited job %q has no positively identified, distinct job on the newer attempt: evidence incomplete", SummarizeDiagnostic(target.JobName))
 				return obs, nil
 			}
 		}
