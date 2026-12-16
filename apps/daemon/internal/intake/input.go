@@ -143,6 +143,9 @@ func addDiscussionInput(r *record, row *store.IntakeRow, in Input, bearer bool) 
 		r.DiscussionControlStatus = r.Status
 	}
 	r.captureProposal()
+	if r.Proposal.empty() {
+		r.LeadDraft = nil
+	}
 	branch, selected, malformed := intakeagent.ParseTargetBranch(in.Text)
 	if selected {
 		if in.Actor != r.Origin.Requester {
@@ -212,6 +215,9 @@ func confirmsCurrentPrompt(r *record, in Input) bool {
 			}
 		}
 	}
+	if r.Origin != nil && r.Origin.Connector == "web" {
+		return in.ParentMessageID == "" || in.ParentMessageID == r.DeliveryID
+	}
 	return in.ParentMessageID == "" || in.ParentMessageID == r.DeliveredMessageID
 }
 
@@ -225,9 +231,6 @@ func applyCurrentDecision(r *record, row *store.IntakeRow, in Input, bearer, rec
 	}
 	switch in.Kind {
 	case "confirm":
-		if in.CreateOnly && !r.SpecEnabled {
-			return ErrInvalid
-		}
 		if r.Status != statusAwaitingConfirmation || (bearer && !r.followsDelivery(in)) ||
 			!confirmsCurrentPrompt(r, in) {
 			return store.ErrConflict
@@ -235,6 +238,7 @@ func applyCurrentDecision(r *record, row *store.IntakeRow, in Input, bearer, rec
 		if _, err := publicationKeys(*r, in.PublishMaterialIDs); err != nil {
 			return err
 		}
+		r.LeadDraft = nil
 		r.PublishMaterialIDs = append([]string(nil), in.PublishMaterialIDs...)
 		r.CreateOnly = r.CreateOnly || in.CreateOnly
 		r.Pending = pendingSummary
@@ -246,7 +250,7 @@ func applyCurrentDecision(r *record, row *store.IntakeRow, in Input, bearer, rec
 		r.authorizeScope(in.ID, in.Actor)
 	case "reuse", "new":
 		if r.Status != statusAwaitingDuplicate || r.DuplicateNumber <= 0 || (in.Kind == "reuse" && r.BindingConflict) ||
-			(bearer && !r.followsDelivery(in)) {
+			(bearer && !r.followsDelivery(in)) || !confirmsCurrentPrompt(r, in) {
 			return store.ErrConflict
 		}
 		r.DuplicateChoice = in.Kind
@@ -261,6 +265,7 @@ func applyCurrentDecision(r *record, row *store.IntakeRow, in Input, bearer, rec
 			return store.ErrConflict
 		}
 		r.Status, r.Pending, r.Error = statusCancelled, "", ""
+		r.LeadDraft = nil
 		r.ApprovedID, r.ApprovedRevision = "", 0
 		r.Proposal = proposalSnapshot{}
 		clearCreateJournal(r)

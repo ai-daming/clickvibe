@@ -33,7 +33,7 @@ func TestRecoveryNoticeCommandMatrix(t *testing.T) {
 		{state: stateReviewing, want: []string{"/steer"}},
 		{state: stateNeedsInput, attentionKind: kindNeedsInput, want: []string{"/reply"}},
 		{state: stateNeedsInput, attentionKind: kindReviewTakeover, want: []string{"/reply"}},
-		{state: stateReadyMerge, attentionKind: kindReadyToMerge, want: []string{"/approve", "/reply"}},
+		{state: stateReadyMerge, attentionKind: kindReadyToMerge, want: []string{"/approve", "/merge", "/reply"}},
 		{state: stateQueued},
 		{state: stateWaitingDeps},
 		// Issue #455: a confirmed external wait accepts exactly /cancel from

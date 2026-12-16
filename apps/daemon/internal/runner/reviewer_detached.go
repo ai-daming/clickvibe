@@ -75,9 +75,12 @@ type reviewContinuation struct {
 	// StructuredOutput marks a Claude reviewer launched with the daemon's
 	// verdict output schema (additive). Absent on older sidecars, which
 	// keep the pre-schema bare-JSON parser mode.
-	StructuredOutput bool                `json:"structured_output,omitempty"`
-	Result           *reviewerTurnResult `json:"result,omitempty"`
-	CIRoute          *detachedCIRoute    `json:"ci_route,omitempty"`
+	StructuredOutput bool `json:"structured_output,omitempty"`
+	// DecisionFile is the scratch-relative basename of the daemon-owned formal
+	// non-Claude reviewer decision file. Absent on older sidecars and Claude.
+	DecisionFile string              `json:"decision_file,omitempty"`
+	Result       *reviewerTurnResult `json:"result,omitempty"`
+	CIRoute      *detachedCIRoute    `json:"ci_route,omitempty"`
 	// CIWaitParked marks a validated approval that may park the task on the
 	// durable hosted-CI wait (#515). The marker is persisted before the
 	// post-review gates run; CommittedReviewerCIHandoff proves the exact
@@ -320,6 +323,10 @@ func (e *Engine) reviewDetachedBound(ctx context.Context, task *store.Task, repo
 	if err := e.setupWorktree(ctx, task, repo, scratch); err != nil || task.State != store.Reviewing {
 		return errors.Join(err, e.cleanupDetachedReview(ctx, ws, scratch))
 	}
+	decisionFile, prompt, err := prepareReviewSubmissionPrompt(scratch.Dir, repo.Roles.Reviewer.Backend, prompt)
+	if err != nil {
+		return errors.Join(err, e.cleanupDetachedReview(ctx, ws, scratch))
+	}
 	// record.TaskID must be set before runlog.Open.
 	record.TaskID = task.ID
 	record.Backend, record.Model = repo.Roles.Reviewer.Backend, repo.Roles.Reviewer.Model
@@ -337,6 +344,7 @@ func (e *Engine) reviewDetachedBound(ctx context.Context, task *store.Task, repo
 	cfg := SessionConfig{Role: repo.Roles.Reviewer, WorkDir: scratch.Dir, Prompt: prompt,
 		SessionDir: reviewerSessionDir(e.LogRoot, task.ID)}
 	cfg.claudeOutputSchema = reviewerOutputSchema(repo.Roles.Reviewer.Backend)
+	cfg.reviewDecisionFile = decisionFile
 	// Bind the board to this reviewer run.
 	cfg.BoardIdentity = BoardIdentity{TaskID: task.ID, Role: roleReview, RunID: run.ID}
 	// The frozen binding must be on disk before the reviewer launches so any
@@ -348,6 +356,7 @@ func (e *Engine) reviewDetachedBound(ctx context.Context, task *store.Task, repo
 		Backend: record.Backend, Provider: repo.Roles.Reviewer.Provider, ConfiguredModel: record.Model, PRDigest: digest,
 		IssueDigest: issueDigest, Requirements: requirements,
 		StructuredOutput: cfg.claudeOutputSchema != "",
+		DecisionFile:     decisionFile,
 	}
 	if err := saveReviewContinuation(run, binding); err != nil {
 		err = fmt.Errorf("persist detached reviewer continuation: %w", err)
@@ -400,7 +409,7 @@ func (e *Engine) reviewDetachedBound(ctx context.Context, task *store.Task, repo
 		}
 		return e.failDetachedLaunch(ctx, session, writer, run, ws, scratch, cause)
 	}
-	verdict, result, turnErr := e.consumeReviewerTurn(ctx, session, writer, &run, scratch, head)
+	verdict, result, turnErr := e.consumeReviewerTurn(ctx, session, writer, &run, scratch, head, binding)
 	if turnErr != nil {
 		if errors.Is(turnErr, ErrHotDetach) || hotDetach(ctx, nil) {
 			// Hot-cancel: the deferred release detaches and closes the writer
@@ -523,42 +532,42 @@ func (e *Engine) applyDetachedOutcome(ctx context.Context, task *store.Task, rep
 			return rerunErr
 		}
 		if !handled {
-		handoff, saveErr := prepareDetachedCIHandoff(task, repo, *run, binding, err)
-		if saveErr != nil {
-			return saveErr
-		}
-		if handoff != "" {
-			// Register the common hold before the commit can expose a reply
-			// successor, so no admission window opens around the commit.
-			e.holdReviewerCIHandoff(task.ID, err)
-		}
-		routeErr := e.commitReviewCIHandoff(ctx, task, repo, err, handoff)
-		if routeErr != nil {
+			handoff, saveErr := prepareDetachedCIHandoff(task, repo, *run, binding, err)
+			if saveErr != nil {
+				return saveErr
+			}
 			if handoff != "" {
-				e.Store.ReleaseTaskHold(task.ID)
+				// Register the common hold before the commit can expose a reply
+				// successor, so no admission window opens around the commit.
+				e.holdReviewerCIHandoff(task.ID, err)
 			}
-			if ferr := e.fail(ctx, *task, routeErr); ferr != nil {
-				return errors.Join(err, ferr)
-			}
-		}
-		committed := handoff != "" && routeErr == nil
-		if !committed {
-			current, ferr := e.Store.Task(ctx, task.ID)
-			if ferr != nil {
-				return errors.Join(err, ferr)
-			}
-			*task = current
-		}
-		if writer != nil {
-			if ferr := finishReviewerRun(ctx, writer, *run, err); ferr != nil {
-				if committed {
-					// The committed route already owns the durable state:
-					// defer the cleanup instead of a task failure.
-					return e.deferReviewerCleanup(task.ID, errors.Join(err, ferr))
+			routeErr := e.commitReviewCIHandoff(ctx, task, repo, err, handoff)
+			if routeErr != nil {
+				if handoff != "" {
+					e.Store.ReleaseTaskHold(task.ID)
 				}
-				return errors.Join(err, ferr)
+				if ferr := e.fail(ctx, *task, routeErr); ferr != nil {
+					return errors.Join(err, ferr)
+				}
 			}
-		}
+			committed := handoff != "" && routeErr == nil
+			if !committed {
+				current, ferr := e.Store.Task(ctx, task.ID)
+				if ferr != nil {
+					return errors.Join(err, ferr)
+				}
+				*task = current
+			}
+			if writer != nil {
+				if ferr := finishReviewerRun(ctx, writer, *run, err); ferr != nil {
+					if committed {
+						// The committed route already owns the durable state:
+						// defer the cleanup instead of a task failure.
+						return e.deferReviewerCleanup(task.ID, errors.Join(err, ferr))
+					}
+					return errors.Join(err, ferr)
+				}
+			}
 			notify()
 			if committed {
 				// The committed route owns this teardown: a failed or
@@ -633,7 +642,7 @@ func finishReviewerRun(ctx context.Context, writer *runlog.Writer, run store.Run
 // checkout. It does NOT finalize the run row, detach, close or clean
 // anything: the caller owns teardown on every branch.
 func (e *Engine) consumeReviewerTurn(ctx context.Context, session DetachableSession, writer *runlog.Writer,
-	run *store.Run, scratch Workspace, head string,
+	run *store.Run, scratch Workspace, head string, binding reviewContinuation,
 ) (*review.Verdict, *reviewerTurnResult, error) {
 	hooks := Hooks{
 		Trace: func(entry runlog.Entry) error {
@@ -646,7 +655,7 @@ func (e *Engine) consumeReviewerTurn(ctx context.Context, session DetachableSess
 			return e.saveReviewerModel(ctx, run, id, model)
 		},
 	}
-	res, err := waitSingleTurn(ctx, session, hooks)
+	res, err := waitSingleTurn(ctx, session, hooks, binding.DecisionFile != "" && reviewerUsesDecisionFile(binding.Backend))
 	if err != nil {
 		if errors.Is(err, ErrHotDetach) || hotDetach(ctx, err) {
 			return nil, nil, ErrHotDetach
@@ -666,7 +675,7 @@ func (e *Engine) consumeReviewerTurn(ctx context.Context, session DetachableSess
 		}
 		run.SessionID = res.SessionID
 	}
-	parsed, err := review.Parse(res.Text)
+	parsed, decisionText, err := binding.resolveSubmission(scratch.Dir, res.Text)
 	if err != nil {
 		return nil, nil, terminalTurnError{err}
 	}
@@ -680,7 +689,7 @@ func (e *Engine) consumeReviewerTurn(ctx context.Context, session DetachableSess
 	run.Summary = safeAttentionReport(parsed.Summary)
 	run.TokensIn, run.TokensOut = res.Usage.In, res.Usage.Out
 	return parsed, &reviewerTurnResult{
-		Text: res.Text, SessionID: run.SessionID,
+		Text: decisionText, SessionID: run.SessionID,
 		TokensIn: res.Usage.In, TokensOut: res.Usage.Out,
 	}, nil
 }
@@ -858,8 +867,9 @@ func (e *Engine) ResumeReviewer(ctx context.Context, task store.Task, meta shim.
 	}
 	cfg := SessionConfig{Role: resumeReviewerRole(repo, binding), WorkDir: scratch.Dir, SessionID: run.SessionID,
 		SessionDir: reviewerSessionDir(e.LogRoot, task.ID)}
+	cfg.reviewDecisionFile = binding.DecisionFile
 	// The schema is restored only for bindings that persisted it; an absent
-	// flag means an older in-flight Claude reviewer in bare-JSON parser mode.
+	// flag means an older Claude turn without a trusted decision channel.
 	if binding.StructuredOutput && binding.Backend == config.BackendClaude {
 		cfg.claudeOutputSchema = reviewerOutputSchema(config.BackendClaude)
 	}
@@ -963,7 +973,7 @@ func (e *Engine) resumeLiveReviewer(ctx context.Context, task store.Task, repo c
 	}
 	if verdict == nil {
 		var err error
-		verdict, result, err = e.consumeReviewerTurn(ctx, session, writer, &run, scratch, binding.CandidateHEAD)
+		verdict, result, err = e.consumeReviewerTurn(ctx, session, writer, &run, scratch, binding.CandidateHEAD, binding)
 		if err != nil {
 			if errors.Is(err, ErrHotDetach) || hotDetach(ctx, nil) {
 				return ErrHotDetach
@@ -1026,7 +1036,7 @@ func (e *Engine) resumeOfflineReviewer(ctx context.Context, task store.Task, rep
 			return fmt.Errorf("runner: reviewer run %d finished without a durable result", run.ID)
 		}
 		var err error
-		verdict, result, err = e.consumeReviewerTurn(ctx, session, writer, &run, scratch, binding.CandidateHEAD)
+		verdict, result, err = e.consumeReviewerTurn(ctx, session, writer, &run, scratch, binding.CandidateHEAD, binding)
 		if err != nil {
 			if errors.Is(err, ErrHotDetach) || hotDetach(ctx, nil) {
 				return ErrHotDetach

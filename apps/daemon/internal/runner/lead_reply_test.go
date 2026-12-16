@@ -110,6 +110,9 @@ func TestLeadReplySeedAndPublicProgress(t *testing.T) {
 
 			terminal := fmt.Sprintf(`{"status":%q,"summary":"Verified the configuration"}`, verdict)
 			if backend == "pi" {
+				if err := controller.SubmitLeadDecision(ctx, turn.ID, terminal); err != nil {
+					t.Fatal(err)
+				}
 				wire := NewSessionDriver("").(*stdioDriver)
 				wire.proto = piProtocol{}
 				wire.turn = &driverTurn{done: make(chan struct{})}
@@ -425,7 +428,10 @@ func TestLeadReplyRecapGateOnAdoption(t *testing.T) {
 					t.Fatal("adopted turn accepted a late recap")
 				}
 			}
-			session.events <- SessionEvent{Kind: SessionTurnFinished, Text: doneVerdict()}
+			if err := controller.SubmitLeadDecision(ctx, turn.ID, doneVerdict()); err != nil {
+				t.Fatal(err)
+			}
+			session.events <- SessionEvent{Kind: SessionTurnFinished, Text: "已完成"}
 			if got := nextValue(t, ctx, exit); got.err != nil || got.outcome.LeadTurnID != turn.ID {
 				t.Fatalf("adopted turn completion: %+v", got)
 			}

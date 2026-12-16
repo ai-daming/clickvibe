@@ -367,6 +367,7 @@ func (s *Scanner) Scan(ctx context.Context, repo config.Repo) error {
 		}
 		tasks = append(tasks, store.Task{
 			SpecInput:       spec,
+			DiscoveryBody:   is.Body,
 			IssueKey:        key,
 			Repo:            repo.Repo,
 			IssueNumber:     is.Number,

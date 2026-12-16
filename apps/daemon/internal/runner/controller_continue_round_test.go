@@ -98,8 +98,12 @@ func TestContinuedRoundStartsFreshLead(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatalf("continued round never started a Lead session: %v", ctx.Err())
 	}
-	if prompt != cfg.LeadPrompt {
-		t.Fatalf("continued round prompt = %q, want the fresh Lead prompt %q", prompt, cfg.LeadPrompt)
+	active, err := db.ActiveActorTurn(ctx, task.ID, leadID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := leadTurnPrompt(active.ID, cfg.LeadPrompt, WorkerCapacity{Limit: 3, Running: 0, Available: 3}); prompt != want {
+		t.Fatalf("continued round prompt = %q, want the fresh Lead prompt %q", prompt, want)
 	}
 
 	fresh, err := db.Actor(ctx, task.ID, leadID)

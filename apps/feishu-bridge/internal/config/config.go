@@ -151,8 +151,8 @@ var defaultReminderWorkdays = []int{1, 2, 3, 4, 5}
 // overflow (10 years of minutes); it is not a policy choice.
 const maxReminderMinAge = 10 * 365 * 24 * 60
 
-// IntakeAgent configures the read-only research agent used while collecting
-// a request before an issue is filed.
+// IntakeAgent is read only for compatibility with legacy Bridge files.
+// Discussion runs on the repository Daemon, using the Lead role.
 type IntakeAgent struct {
 	// Backend selects the coding agent: "pi" (also the default when the key
 	// is omitted) or "codex" (issue #358). Unknown values are rejected.

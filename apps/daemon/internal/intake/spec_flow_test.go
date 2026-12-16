@@ -90,12 +90,16 @@ type pilotAgent struct {
 	analyze  func(intakeagent.SpecRequest) intakeagent.SpecResult
 }
 
-func (agent *pilotAgent) AnalyzeSpec(_ context.Context, request intakeagent.SpecRequest) (intakeagent.SpecResult, error) {
+func (agent *pilotAgent) Intake(ctx context.Context, input intakeagent.Request) (intakeagent.Result, error) {
+	if input.Design == nil {
+		return agent.createAgent.Intake(ctx, input)
+	}
+	request := *input.Design
 	agent.requests = append(agent.requests, request)
 	result := agent.analyze(request)
 	result.BaseSHA = request.BaseSHA
 	result.InputVersion = request.InputVersion
-	return result, nil
+	return intakeagent.Result{Design: &result}, nil
 }
 
 func pilotFixture(t *testing.T) (*Service, Session, *pilotHost, *pilotAgent) {
@@ -205,7 +209,10 @@ func TestSpecPilotChangeNeedsAuthorizedReadback(t *testing.T) {
 	}
 	host.current.Body = "preserve third-party edit\n" + host.current.Body
 	host.loseReceipt = true
-	service.runSpec(ctx, options)
+	service.runSpec(ctx, WorkerOptions{GitHub: host, ResolveLead: func(config.Repo) (intakeagent.Agent, string, string, string, error) {
+		t.Error("authorized issue edit must not require model routing")
+		return nil, "", "", "", errors.New("Lead offline")
+	}})
 	service.runSpec(ctx, options)
 	if host.changes != 1 || !strings.Contains(host.current.Body, "preserve third-party edit") || !strings.Contains(host.current.Body, "- [ ] after") {
 		t.Fatalf("changes=%d body=%v", host.changes, host.current.Body)

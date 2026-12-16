@@ -26,10 +26,11 @@ type toolTurn struct {
 	mu          sync.Mutex
 	calls       []toolCall
 	err         error
+	lead        *leadTurn
 }
 
 func withTools(ctx context.Context, defs []toolDefinition) (context.Context, *toolTurn) {
-	t := &toolTurn{definitions: defs}
+	t := &toolTurn{definitions: defs, lead: leadFrom(ctx)}
 	return context.WithValue(ctx, toolContextKey{}, t), t
 }
 
@@ -81,32 +82,4 @@ func objectSchema(props map[string]any, required ...string) map[string]any {
 		s["required"] = required
 	}
 	return s
-}
-
-func runDedupeResult(ctx context.Context, req DedupeRequest, run func(context.Context) ([]byte, error)) (DedupeResult, error) {
-	ids := []int{0}
-	for _, i := range req.Candidates {
-		if i.Number > 0 {
-			ids = append(ids, i.Number)
-		}
-	}
-	schema := objectSchema(map[string]any{"number": map[string]any{"type": "integer", "enum": ids}}, "number")
-	ctx, t := withTools(ctx, []toolDefinition{{"report_duplicate", "提交重复 Issue 的候选编号，无重复填 0。", schema}})
-	if _, err := run(ctx); err != nil {
-		return DedupeResult{}, err
-	}
-	if err := ctx.Err(); err != nil {
-		return DedupeResult{}, err
-	}
-	calls, err := t.result()
-	if err != nil {
-		return DedupeResult{}, err
-	}
-	var arg struct {
-		Number *int `json:"number"`
-	}
-	if len(calls) != 1 || parseBoundedJSON(calls[0].args, &arg) != nil || arg.Number == nil || !slices.Contains(ids, *arg.Number) {
-		return DedupeResult{}, errors.New("duplicate check requires one valid candidate decision")
-	}
-	return DedupeResult{DuplicateIssue: *arg.Number}, nil
 }

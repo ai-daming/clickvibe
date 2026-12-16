@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"strings"
@@ -44,6 +45,8 @@ type AgentRequest struct {
 
 	// Optional daemon-owned schema for the Claude terminal result.
 	claudeOutputSchema string
+	// Frozen per-review receipt for native decision tools.
+	reviewDecisionFile string
 
 	// Set by the driver after preparing directories for a fresh launch.
 	managed managedPaths
@@ -137,6 +140,16 @@ func (cli CLI) Run(ctx context.Context, req AgentRequest, hooks Hooks) (Result, 
 // environment; only the profile a role explicitly selected is added back,
 // under variables computed by applyConnection.
 func (cli CLI) childEnv(req AgentRequest) ([]string, error) {
+	key, value, err := discussionNativeHome(req)
+	if err != nil {
+		return nil, err
+	}
+	if key != "" {
+		env := make(map[string]string, len(req.Env)+1)
+		maps.Copy(env, req.Env)
+		env[key] = value
+		req.Env = env
+	}
 	parent := os.Environ()
 	credentials := cli.credentialEnvNames()
 	stripped := make(map[string]bool, len(credentials)+len(req.credentialEnv)+4)

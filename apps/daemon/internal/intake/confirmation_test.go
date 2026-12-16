@@ -26,7 +26,7 @@ func confirmRecordedReply(t *testing.T, s *Service, id string) {
 	if !slices.Contains(allowed, "confirm") {
 		t.Fatalf("no confirm action: %v", allowed)
 	}
-	a := &recoveryAgent{results: []intakeagent.Result{{Action: "confirm", DecisionMessageID: m.ID, DecisionSenderOpenID: m.Actor}}}
+	a := &recoveryAgent{results: []intakeagent.Result{{Action: "confirm", Intent: intakeagent.IntentComplete, Draft: summaryDraft(), DecisionMessageID: m.ID, DecisionSenderOpenID: m.Actor}}}
 	if err := s.executeIntake(t.Context(), WorkerOptions{Agent: a, GitHub: &recoveryGitHub{}}, row, r); err != nil {
 		t.Fatal(err)
 	}

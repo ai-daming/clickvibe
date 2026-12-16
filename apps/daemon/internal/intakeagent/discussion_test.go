@@ -3,7 +3,7 @@ package intakeagent
 import (
 	"context"
 	"errors"
-	"fmt"
+
 	"strings"
 	"testing"
 
@@ -60,83 +60,57 @@ func TestDiscussFirstRoundNeverReadsRepo(t *testing.T) {
 	}
 }
 
-func TestDiscussInvestigateOpensReadOnlySecondRound(t *testing.T) {
-	agent := &discussionAgent{replies: []Result{
-		{Intent: IntentSupplement, Reply: "需要看一下仓库才能确认。", Investigate: true},
-		{Intent: IntentUnclear, Reply: "仓库里 main.go 第 12 行已经有该筛选。"},
-	}}
-	request := Request{Repo: "example/project", BaseBranch: "main", Turns: discussionTurns(), RequesterOpenID: "ou requester"}
-	result, err := Discuss(context.Background(), agent, request)
-	if err != nil {
-		t.Fatalf("Discuss: %v", err)
-	}
-	if len(agent.calls) != 2 {
-		t.Fatalf("round count = %d, want two rounds", len(agent.calls))
-	}
-	if agent.calls[0].checkRepo || !agent.calls[1].checkRepo {
-		t.Fatal("snapshot must only be opened in the second round")
-	}
-	if agent.calls[1].explicitBranch != request.ExplicitBranch {
-		t.Fatal("second round lost the explicit branch requirement")
-	}
-	if result.Investigate {
-		t.Fatal("second round result must not request another investigation")
-	}
-	if result.Reply != "仓库里 main.go 第 12 行已经有该筛选。" {
-		t.Fatalf("reply = %q", result.Reply)
+func TestDiscussDoesNotRunAnotherAgentForReads(t *testing.T) {
+	for _, flag := range []Result{{Investigate: true}, {SearchIssues: true}} {
+		a := &discussionAgent{replies: []Result{flag}}
+		req := requestWithTurns()
+		req.ExplicitBranch = true
+		if _, err := Discuss(t.Context(), a, req); err != nil || len(a.calls) != 1 || !a.calls[0].explicitBranch {
+			t.Fatalf("Go restarted a native read or lost the target: calls=%d err=%v", len(a.calls), err)
+		}
 	}
 }
 
-func TestDiscussSecondRoundFailureKeepsPlainAnswer(t *testing.T) {
-	agent := &discussionAgent{replies: []Result{
-		{Intent: IntentSupplement, Reply: "这个功能在登录模块。", Investigate: true},
-	}, failure: context.DeadlineExceeded}
-	request := Request{Repo: "example/project", BaseBranch: "main", Turns: discussionTurns(), RequesterOpenID: "ou requester"}
-	result, err := Discuss(context.Background(), agent, request)
-	if err != nil {
-		t.Fatalf("second round failure must degrade to the plain answer: %v", err)
-	}
-	if result.Investigate || result.ScopeRestatement != "" || len(result.PreflightEvidence) > 0 {
-		t.Fatal("degraded result must not carry any action")
-	}
-	if !strings.Contains(result.Reply, "这个功能在登录模块。") || !strings.Contains(result.Reply, "未经仓库核实") {
-		t.Fatalf("reply = %q, want the original answer plus an unverified note", result.Reply)
-	}
-}
-
-func TestDiscussSecondRoundTimeoutKeepsStaticNote(t *testing.T) {
-	agent := &discussionAgent{replies: []Result{
-		{Intent: IntentSupplement, Reply: "这个功能在登录模块。", Investigate: true},
-	}, failure: fmt.Errorf("pi: timeout after 20m0s: %w", context.DeadlineExceeded)}
-	request := Request{Repo: "example/project", BaseBranch: "main", Turns: discussionTurns(), RequesterOpenID: "ou requester"}
-	result, err := Discuss(context.Background(), agent, request)
-	if err != nil {
-		t.Fatalf("timeout must degrade: %v", err)
-	}
-	if !strings.Contains(result.Reply, "超时") || strings.Contains(result.Reply, "20m0s") {
-		t.Fatalf("reply = %q, want a static timeout note without the raw cause", result.Reply)
+// A failed inspection in the native turn cannot be upgraded to verified
+// evidence by the model. Preserve the answer, never an external action.
+func TestDiscussFailedNativeInspection(t *testing.T) {
+	for _, test := range []struct {
+		cause error
+		note  string
+	}{
+		{errors.New("private diagnostic"), "未经仓库核实"},
+		{context.DeadlineExceeded, "超时未完成"},
+	} {
+		req := leadTestRequest()
+		lead := &leadTurn{req: req, inspectErr: test.cause}
+		ctx := context.WithValue(t.Context(), leadKey{}, lead)
+		res, err := runIntakeResult(ctx, func(ctx context.Context) ([]byte, error) {
+			return []byte("登录模块受影响。"), recordTool(ctx, "propose_scope", []byte(`{"scope":"登录"}`))
+		}, req)
+		if err != nil || !strings.Contains(res.Reply, "登录模块受影响") || !strings.Contains(res.Reply, test.note) || strings.Contains(res.Reply, "private") || res.Action != "" || res.ScopeRestatement != "" || len(res.PreflightEvidence) != 0 {
+			t.Fatalf("unverified reply = %+v, err %v", res, err)
+		}
 	}
 }
 
-func TestDiscussRepeatedInvestigateNeverOpensThirdRound(t *testing.T) {
-	agent := &discussionAgent{replies: []Result{
-		{Intent: IntentSupplement, Reply: "先回答：登录模块受影响。", Investigate: true},
-		{Intent: IntentSupplement, Reply: "还是需要再看一次。", Investigate: true, ScopeRestatement: "范围"},
-	}}
-	request := Request{Repo: "example/project", BaseBranch: "main", Turns: discussionTurns(), RequesterOpenID: "ou requester"}
-	result, err := Discuss(context.Background(), agent, request)
+func TestDiscussRepeatedUnavailableInspectionStaysInTurn(t *testing.T) {
+	req := leadTestRequest()
+	p := NewPiAgent(PiOptions{WorkCacheDir: t.TempDir()})
+	ctx, _, cleanup, err := p.prepareLead(t.Context(), req)
 	if err != nil {
-		t.Fatalf("Discuss: %v", err)
+		t.Fatal(err)
 	}
-	if len(agent.calls) != 2 {
-		t.Fatalf("round count = %d, want two rounds", len(agent.calls))
-	}
-	if result.Investigate || result.ScopeRestatement != "" || result.ScopeUnchanged ||
-		result.DecisionMessageID != "" || len(result.PreflightEvidence) > 0 {
-		t.Fatalf("degraded result must not carry actions: %+v", result)
-	}
-	if !strings.Contains(result.Reply, "先回答：登录模块受影响。") || !strings.Contains(result.Reply, "未经仓库核实") {
-		t.Fatalf("reply = %q, want the first round answer plus an unverified note", result.Reply)
+	defer cleanup()
+	res, err := runIntakeResult(ctx, func(ctx context.Context) ([]byte, error) {
+		for range 3 {
+			if _, err := executeTool(ctx, "inspect_repo", []byte("{}")); err == nil {
+				t.Fatal("missing repo confirmed")
+			}
+		}
+		return []byte("初步判断。"), nil
+	}, req)
+	if err != nil || !strings.Contains(res.Reply, "初步判断") || !strings.Contains(res.Reply, "未经仓库核实") || res.Investigate {
+		t.Fatalf("unverified reply = %+v, err %v", res, err)
 	}
 }
 
@@ -151,20 +125,9 @@ func TestDiscussCallerCancellationPropagates(t *testing.T) {
 	}
 }
 
-func TestDiscussEmptySecondRoundDegradesToFirstAnswer(t *testing.T) {
-	agent := &discussionAgent{replies: []Result{
-		{Intent: IntentSupplement, Reply: "先回答：登录模块受影响。", Investigate: true},
-		{},
-	}}
-	result, err := Discuss(context.Background(), agent, requestWithTurns())
-	if err != nil {
-		t.Fatalf("empty second round must degrade: %v", err)
-	}
-	if len(agent.calls) != 2 {
-		t.Fatalf("round count = %d, want two rounds", len(agent.calls))
-	}
-	if !strings.Contains(result.Reply, "先回答：登录模块受影响。") || !strings.Contains(result.Reply, "未经仓库核实") {
-		t.Fatalf("reply = %q, want the first round answer plus an unverified note", result.Reply)
+func TestDiscussEmptyNativeTurnCannotAuthorize(t *testing.T) {
+	if res, err := runIntakeResult(t.Context(), func(context.Context) ([]byte, error) { return nil, nil }, leadTestRequest()); err == nil || res.Action != "" || res.Draft != nil {
+		t.Fatalf("empty turn = %+v, err %v", res, err)
 	}
 }
 
@@ -185,16 +148,9 @@ func requestWithTurns() Request {
 	return Request{Repo: "example/project", BaseBranch: "main", Turns: discussionTurns(), RequesterOpenID: "ou requester"}
 }
 
-func TestDiscussParsesScopeUnchangedAndInvestigate(t *testing.T) {
-	parsed, err := runNative(Request{phase: phaseDiscussion}, "keep_scope", "{}", "这是已有材料的说明。")
-	if err != nil {
-		t.Fatalf("runNative: %v", err)
-	}
-	if parsed.Intent != "" || !parsed.ScopeUnchanged || parsed.Investigate {
-		t.Fatalf("parsed = %+v", parsed)
-	}
-	if err := validatePhaseResult(parsed, Request{phase: phaseDiscussion}); err != nil {
-		t.Fatalf("scope_unchanged plain answer rejected: %v", err)
+func TestDiscussScopeNeedsNoExtraTool(t *testing.T) {
+	if _, err := runNative(Request{phase: phaseDiscussion}, "keep_scope", "{}", "已有材料的说明。"); err == nil {
+		t.Fatal("obsolete tool still enabled")
 	}
 	asked, err := runNative(Request{phase: phaseDiscussion}, "inspect_repo", "{}", "需要查一下仓库。")
 	if err != nil {
@@ -222,7 +178,7 @@ func TestDiscussionValidationRejectsMisusedFlags(t *testing.T) {
 	if err := validatePhaseResult(noAnswer, request); err == nil {
 		t.Fatal("missing intent without a reply must be rejected")
 	}
-	summary := Request{phase: phaseSummary, authority: summaryAuthority{messageID: "m"}}
+	summary := leadTestRequest()
 	if err := validatePhaseResult(Result{Intent: IntentAlreadySatisfied, Reply: "ok", ScopeUnchanged: true}, summary); err == nil {
 		t.Fatal("summary must not carry scope_unchanged")
 	}
@@ -272,29 +228,19 @@ func TestDiscussionValidationAcceptsOverlongScopeForDegradation(t *testing.T) {
 	}
 }
 
-func TestDiscussionPromptExplainsTwoRoundProtocol(t *testing.T) {
-	prompt := buildIntakePrompt(Request{phase: phaseDiscussion, RequesterOpenID: "ou requester"}, nil, protocol.Intake{})
-	if strings.Contains(prompt, "Grill 澄清参考") || strings.Contains(prompt, "阶段一") {
-		t.Fatal("conflicting legacy stage-one authorization guidance must not be injected")
-	}
-	if !strings.Contains(prompt, "inspect_repo") || !strings.Contains(prompt, "keep_scope") {
-		t.Fatal("prompt must explain inspect_repo and keep_scope")
-	}
-	if !strings.Contains(prompt, "不能授权") || !strings.Contains(prompt, "线上") {
-		t.Fatal("prompt must state scope_unchanged cannot authorize and distinguish unverified production state")
-	}
-}
-
-func TestDiscussionPromptSecondRoundIsOnlyReadTurn(t *testing.T) {
-	request := Request{phase: phaseDiscussion, checkRepo: true, Repo: "example/project", BaseBranch: "main", RequesterOpenID: "ou requester"}
-	prompt := buildIntakePrompt(request, nil, protocol.Intake{})
-	if strings.Contains(prompt, "inspect_repo") {
-		t.Fatal("the investigate instruction must only be given to the first round")
-	}
-	first := Request{phase: phaseDiscussion, RequesterOpenID: "ou requester"}
-	firstPrompt := buildIntakePrompt(first, nil, protocol.Intake{})
-	if !strings.Contains(firstPrompt, "inspect_repo") || !strings.Contains(firstPrompt, "普通问答直接回答") {
-		t.Fatal("first round must carry the investigate instruction and no repeated proposal for pure questions")
+func TestDiscussionUsesSameNativeProtocolAfterInspection(t *testing.T) {
+	for _, checked := range []bool{true, false} {
+		prompt := buildIntakePrompt(Request{phase: phaseDiscussion, checkRepo: checked, RequesterOpenID: "ou requester"}, nil, protocol.Intake{})
+		for _, old := range []string{"Grill 澄清参考", "阶段一", "keep_scope", "submit_draft", "每轮选择一个下一步"} {
+			if strings.Contains(prompt, old) {
+				t.Fatalf("obsolete protocol %q", old)
+			}
+		}
+		for _, required := range []string{"inspect_repo", "线上", "不能授权", "普通问答直接回答"} {
+			if !strings.Contains(prompt, required) {
+				t.Fatalf("missing guidance %q", required)
+			}
+		}
 	}
 }
 

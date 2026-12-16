@@ -173,10 +173,11 @@ func queueAwareReviewerPrompt(repo config.Repo, skill string, issue issue.Issue,
 	runs []reviewRunEvidence, task store.Task, head, frozen string) string {
 	// The single verdict output instruction follows the effective Reviewer
 	// backend on both queue and legacy paths: Claude reviewers get the
-	// structured-output schema instruction, everything else keeps the
-	// exact pre-existing bare-JSON instruction.
-	instruction := legacyVerdictInstruction
-	if repo.Roles.Reviewer.Backend == config.BackendClaude {
+	// native schema. Other reviewers submit through the local command.
+	instruction := "Submit the formal decision using the review command for this turn. Your final response can be plain text."
+	if repo.Roles.Reviewer.Backend == config.BackendCodex {
+		instruction = "Submit the formal decision with submit_review. Your final response can be plain text."
+	} else if repo.Roles.Reviewer.Backend == config.BackendClaude {
 		instruction = claudeVerdictInstruction
 	}
 	if repo.GitMergeQueue == nil {

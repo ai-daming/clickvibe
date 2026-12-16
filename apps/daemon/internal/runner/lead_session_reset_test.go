@@ -659,7 +659,7 @@ func TestLeadDesignRoundContinuationsKeepSession(t *testing.T) {
 	nextValue(t, h.ctx, driver.initial)
 	h.awaitTaskLeadSession(t, "mock-thread")
 
-	status, err := h.c.Spawn(h.ctx, WorkerSpec{Label: "reset", Prompt: "work", TargetFiles: []string{"a.go"}})
+	status, err := h.c.Spawn(h.ctx, WorkerSpec{Label: "reset", Prompt: "work"})
 	if err != nil || status.State != store.ActorRunning {
 		t.Fatalf("spawn inside design reset: %+v (%v)", status, err)
 	}
@@ -704,7 +704,7 @@ func TestLeadWatchdogContinuationKeepsSession(t *testing.T) {
 		t.Fatalf("first seed has nothing to resume, got %+v", cfg)
 	}
 	nextValue(t, h.ctx, driver.initial)
-	status, err := h.c.Spawn(h.ctx, WorkerSpec{Label: "stalled", Prompt: "work", TargetFiles: []string{"a.go"}})
+	status, err := h.c.Spawn(h.ctx, WorkerSpec{Label: "stalled", Prompt: "work"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -842,7 +842,7 @@ func TestLeadAdoptedRunningShimKeepsSession(t *testing.T) {
 
 	// The replayed finish flows through the normal state machine.
 	live.mu.Lock()
-	live.events <- SessionEvent{Kind: SessionTurnFinished, Text: doneVerdict(), Usage: Usage{In: 5, Out: 1}}
+	live.events <- SessionEvent{Kind: SessionTurnFinished, leadSubmission: doneVerdict(), Usage: Usage{In: 5, Out: 1}}
 	live.mu.Unlock()
 	out := nextValue(t, h.ctx, h.exit)
 	if out.err != nil || out.outcome.Verdict.Status != "done" {
@@ -873,7 +873,7 @@ func TestLeadAdoptedIdleShimSeedsWithoutReplacingDriver(t *testing.T) {
 	// The seeded round runs on the attached live driver: it is sent, never
 	// started, and the old identity is never cleared underneath the shim.
 	prompt := nextValue(t, h.ctx, live.initial)
-	if prompt != "Handle fixture issue" {
+	if !ordinaryFixturePrompt(prompt) {
 		t.Fatalf("seeded round did not run on the adopted driver: %q", prompt)
 	}
 	assertNoStart(t, live.mockSession, "adopted idle shim")

@@ -3,6 +3,7 @@ import {
   getIntake,
   getIntakes,
   type Input,
+  intakeRefreshInterval,
   listSessionMaterials,
   lookupMaterialOperation,
   lookupSessionMaterialOperation,
@@ -182,4 +183,12 @@ describe('Intake material API', () => {
       create_only: true,
     })
   })
+})
+
+it('stops polling issue-only discussions when Lead is idle and keeps polling for replies or design', () => {
+  const idle = { ...session, create_only: true, spec_status: 'pending' }
+  expect(intakeRefreshInterval(idle)).toBe(false)
+  expect(intakeRefreshInterval({ ...idle, unanalyzed_inputs: 1 })).toBe(2000)
+  expect(intakeRefreshInterval({ ...idle, spec_enabled: true })).toBe(2000)
+  expect(intakeRefreshInterval({ ...idle, create_only: false })).toBe(2000)
 })

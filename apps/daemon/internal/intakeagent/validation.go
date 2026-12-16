@@ -11,12 +11,6 @@ import (
 
 const targetBranchHeading = "【目标分支】"
 
-type summaryAuthority struct {
-	messageID   string
-	choice      string
-	issueNumber int
-}
-
 func targetBranchScopePrefix(branch string) string {
 	if branch == "" {
 		return ""
@@ -63,14 +57,7 @@ func validatePhaseResult(res Result, req Request) error {
 	if res.MaterialIDs != nil {
 		return validateMaterialRequest(res, req)
 	}
-	if req.phase == phaseSummary {
-		if res.Investigate || res.ScopeUnchanged {
-			return errors.New("summary must not carry discussion flags")
-		}
-		if res.Intent != "" && !validIntent(res.Intent) {
-			return errors.New("invalid intake intent")
-		}
-	} else if res.Intent != "" && !validIntent(res.Intent) {
+	if res.Intent != "" && !validIntent(res.Intent) {
 		return errors.New("invalid intake intent")
 	}
 	if err := validatePreflightResult(res, req); err != nil {
@@ -79,86 +66,48 @@ func validatePhaseResult(res Result, req Request) error {
 	if res.Intent == IntentAlreadySatisfied && !req.checkRepo {
 		return errors.New("preflight evidence without a concrete requested change")
 	}
-	if req.phase != phaseSummary {
-		if res.Intent == IntentComplete || res.Draft != nil || res.DuplicateChoice != "" || res.DuplicateIssue != 0 {
-			return errors.New("discussion cannot draft or authorize issue creation")
-		}
-		if res.Intent == "" {
-			if strings.TrimSpace(res.Reply) == "" {
-				return errors.New("an intent-less discussion reply must not be blank")
-			}
-			if (res.ScopeUnchanged && res.ScopeRestatement != "") || res.DecisionMessageID != "" || res.DecisionSenderOpenID != "" ||
-				res.DuplicateChoice != "" || res.DuplicateIssue != 0 || len(res.PreflightEvidence) > 0 {
-				return errors.New("an intent-less discussion reply is a plain answer only")
-			}
-			return nil
-		}
-		if res.ScopeUnchanged && (res.ScopeRestatement != "" || res.Intent == IntentCancel ||
-			res.Intent == IntentAlreadySatisfied || res.Intent == IntentHold || strings.TrimSpace(res.Reply) == "") {
-			return errors.New("scope_unchanged is a plain unverified explanation only")
-		}
-		if res.ScopeRestatement != "" && (res.Intent != IntentSupplement ||
-			scopeProse(res.ScopeRestatement) == "" || scopeProse(res.Reply) == "") {
-			return errors.New("invalid scope restatement")
-		}
-		if res.Intent == IntentCancel {
-			return decisionEvidence(&res, req, IntentCancel)
-		}
-		if res.DecisionMessageID != "" || res.DecisionSenderOpenID != "" {
-			return errors.New("unexpected discussion decision evidence")
-		}
-		return nil
-	}
 
-	if req.authority.messageID == "" || res.ScopeRestatement != "" {
-		return errors.New("invalid summary authorization or scope restatement")
+	if res.Intent == IntentComplete || res.Draft != nil || res.DuplicateChoice != "" || res.DuplicateIssue != 0 {
+		return errors.New("discussion cannot draft or authorize issue creation")
 	}
-	switch res.Intent {
-	case IntentAlreadySatisfied:
-		return nil
-	case IntentUnclear:
-		if res.Draft != nil {
-			return errors.New("unclear must not carry a draft")
-		}
-		if res.DecisionMessageID != "" || res.DecisionSenderOpenID != "" ||
-			res.DuplicateChoice != "" || res.DuplicateIssue != 0 {
-			return errors.New("invalid blocking question")
-		}
+	if res.Intent == "" {
 		if strings.TrimSpace(res.Reply) == "" {
-			return errors.New("blocking question requires a reply")
+			return errors.New("an intent-less discussion reply must not be blank")
 		}
-	case IntentComplete:
-		if (res.DecisionMessageID != "" && res.DecisionMessageID != req.authority.messageID) ||
-			(res.DecisionSenderOpenID != "" && res.DecisionSenderOpenID != req.RequesterOpenID) {
-			return errors.New("summary decision does not match the authorized message")
+		if (res.ScopeUnchanged && res.ScopeRestatement != "") || res.DecisionMessageID != "" || res.DecisionSenderOpenID != "" ||
+			res.DuplicateChoice != "" || res.DuplicateIssue != 0 || len(res.PreflightEvidence) > 0 {
+			return errors.New("an intent-less discussion reply is a plain answer only")
 		}
-		if res.DuplicateChoice != "" && res.DuplicateChoice != req.authority.choice ||
-			res.DuplicateIssue != 0 && res.DuplicateIssue != req.authority.issueNumber {
-			return errors.New("duplicate answer does not match the authorized choice")
-		}
-		if res.DecisionMessageID != "" && res.DecisionSenderOpenID != "" {
-			if err := decisionEvidence(&res, req, IntentComplete); err != nil {
-				return errors.New("summary decision does not match an authorized requester turn")
-			}
-		}
-		if !validDraft(res.Draft) || strings.TrimSpace(res.Draft.ProblemEvidence+res.Draft.Background) == "" ||
-			strings.TrimSpace(res.Draft.NonGoals) == "" ||
-			len(res.Draft.DesignModuleAnchors) > 0 || len(res.Draft.TechnicalConstraints) > 0 ||
-			utf8.RuneCountInString(strings.TrimSpace(res.Draft.Title)) > 50 ||
-			strings.ContainsFunc(res.Draft.Title, unicode.IsControl) {
-			return errors.New("summary requires a minimum business draft")
-		}
-		if req.authority.choice != "" && res.DuplicateChoice == "" {
-			return errors.New("summary complete requires a duplicate answer")
-		}
-		if draftLeaksMaterial(res.Draft, req) {
-			return errors.New("summary draft must not echo attachment paths or the material directory")
-		}
-	default:
-		return errors.New("invalid summary intent")
+		return nil
 	}
-	if err := validateIntakeResult(&res, req); err != nil {
-		return err
+	if res.ScopeUnchanged && (res.ScopeRestatement != "" || res.Intent == IntentCancel ||
+		res.Intent == IntentAlreadySatisfied || res.Intent == IntentHold || strings.TrimSpace(res.Reply) == "") {
+		return errors.New("scope_unchanged is a plain unverified explanation only")
+	}
+	if res.ScopeRestatement != "" && (res.Intent != IntentSupplement ||
+		scopeProse(res.ScopeRestatement) == "" || scopeProse(res.Reply) == "") {
+		return errors.New("invalid scope restatement")
+	}
+	if res.Intent == IntentCancel {
+		return decisionEvidence(&res, req, IntentCancel)
+	}
+	if res.DecisionMessageID != "" || res.DecisionSenderOpenID != "" {
+		return errors.New("unexpected discussion decision evidence")
+	}
+	return nil
+}
+
+// validateBusinessDraft checks the public Issue fields supplied by Lead.
+func validateBusinessDraft(draft *Draft, req Request) error {
+	if !validDraft(draft) || strings.TrimSpace(draft.ProblemEvidence+draft.Background) == "" ||
+		strings.TrimSpace(draft.NonGoals) == "" ||
+		len(draft.DesignModuleAnchors) > 0 || len(draft.TechnicalConstraints) > 0 ||
+		utf8.RuneCountInString(strings.TrimSpace(draft.Title)) > 50 ||
+		strings.ContainsFunc(draft.Title, unicode.IsControl) {
+		return errors.New("intake requires a minimum business draft")
+	}
+	if draftLeaksMaterial(draft, req) {
+		return errors.New("draft must not echo attachment paths or the material directory")
 	}
 	return nil
 }

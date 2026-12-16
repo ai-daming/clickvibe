@@ -6,8 +6,6 @@ package runner
 // pointed at a different service route. Values, never secrets, are covered.
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -15,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/leadsession"
 )
 
 const routeFileName = "clickvibe-route.json"
@@ -27,31 +26,8 @@ type sessionRoute struct {
 	Fingerprint string `json:"route_fingerprint"`
 }
 
-// fingerprintRoute digests the route's nonsecret identity. Connection
-// values (and therefore any secret) never enter the digest.
 func fingerprintRoute(role config.Role, conn *config.ModelConnection) string {
-	model := ""
-	// Native routes (no explicit profile) have no pinned model: the driver
-	// expands the native default/alias into the persisted actor.Model, so
-	// the configured alias must not participate in the digest.
-	if strings.TrimSpace(role.Provider) != "" {
-		model = strings.TrimSpace(role.Model)
-	}
-	h := sha256.Sum256([]byte(strings.Join([]string{
-		"clickvibe-route-v1",
-		role.Backend,
-		model,
-		strings.TrimSpace(role.Provider),
-		connProtocolPart(conn),
-	}, "\x00")))
-	return hex.EncodeToString(h[:])
-}
-
-func connProtocolPart(conn *config.ModelConnection) string {
-	if conn == nil {
-		return ""
-	}
-	return conn.Protocol + "\x00" + conn.BaseURL + "\x00" + conn.CredentialEnv
+	return leadsession.RouteDigest(role, conn)
 }
 
 func routeFilePath(sessionDir string) string {

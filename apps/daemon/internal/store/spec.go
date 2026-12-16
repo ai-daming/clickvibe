@@ -104,7 +104,7 @@ func (tx *Tx) discoverSpec(task Task, inserted bool) error {
 		err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM intake_sessions WHERE repo=? COLLATE NOCASE
 			AND json_extract(CAST(data AS TEXT),'$.create_dispatched_at')>0
 			AND length(json_extract(CAST(data AS TEXT),'$.create_marker'))>0
-			AND instr(?,json_extract(CAST(data AS TEXT),'$.create_marker'))>0)`, task.Repo, task.SpecInput.Body).Scan(&unresolved)
+			AND instr(char(10)||replace(?,char(13),'')||char(10),char(10)||json_extract(CAST(data AS TEXT),'$.create_marker')||char(10))>0)`, task.Repo, task.SpecInput.Body).Scan(&unresolved)
 		if err != nil {
 			return err
 		}
@@ -140,6 +140,23 @@ func (tx *Tx) BindSpec(key, intakeID string, revision int64, createOnly bool) er
 }
 
 func (tx *Tx) ReleaseUnboundSpec(key, intakeID string) error {
+	binding, bErr := tx.IssueBinding(key)
+	if bErr == nil {
+		if binding.IntakeID != intakeID {
+			return ErrConflict
+		}
+		if _, err := tx.Exec(`DELETE FROM issue_supplements WHERE intake_id=?`, intakeID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM issue_bindings WHERE intake_id=?`, intakeID); err != nil {
+			return err
+		}
+		if !binding.RequireSpec {
+			return nil
+		}
+	} else if !errors.Is(bErr, ErrNotFound) {
+		return bErr
+	}
 	result, err := tx.Exec(`UPDATE task_specs SET intake_id='',input_revision=0,generation=generation+1,
 		create_only=0,status=CASE WHEN status='admitted' THEN status ELSE 'pending' END
 		WHERE issue_key=? AND intake_id=? AND status IN ('pending','admitted')`, key, intakeID)
@@ -212,10 +229,26 @@ func (tx *Tx) ResumeManualSpec(task Task, text, channel string) (bool, error) {
 const specEligible = ` FROM tasks JOIN task_specs USING(issue_key) JOIN discovery_cursors USING(repo)
 	WHERE task_specs.status='pending' AND tasks.state='queued' AND discovery_cursors.enabled=1
 	AND NOT EXISTS(SELECT 1 FROM intake_sessions AS src WHERE src.id=task_specs.intake_id AND src.connector LIKE 'feishu:%'
-		AND json_extract(CAST(src.data AS TEXT),'$.issue_reused')=1 AND json_extract(CAST(src.data AS TEXT),'$.bound')=0)
+		AND json_extract(CAST(src.data AS TEXT),'$.issue_reused')=1 AND COALESCE(json_extract(CAST(src.data AS TEXT),'$.bound'),0)=0)
 	AND NOT EXISTS(SELECT 1 FROM deferred_issues WHERE deferred_issues.issue_key=tasks.issue_key)`
 
+func (db *Store) recoverPendingDesign(ctx context.Context) error {
+	db.specRecoveryMu.Lock()
+	defer db.specRecoveryMu.Unlock()
+	if db.specRecovered {
+		return nil
+	}
+	if _, err := db.db.ExecContext(ctx, "UPDATE task_specs SET status='pending',generation=generation+1 WHERE status='analyzing'"); err != nil {
+		return err
+	}
+	db.specRecovered = true
+	return nil
+}
+
 func (db *Store) PendingSpecRepos(ctx context.Context) ([]string, error) {
+	if err := db.recoverPendingDesign(ctx); err != nil {
+		return nil, err
+	}
 	rows, err := db.db.QueryContext(ctx, `SELECT DISTINCT tasks.repo`+specEligible+` ORDER BY tasks.repo`)
 	if err != nil {
 		return nil, err
@@ -234,6 +267,9 @@ func (db *Store) PendingSpecRepos(ctx context.Context) ([]string, error) {
 
 func (db *Store) ClaimSpec(ctx context.Context, repo string) (SpecJob, bool, error) {
 	var job SpecJob
+	if err := db.recoverPendingDesign(ctx); err != nil {
+		return job, false, err
+	}
 	err := db.Change(ctx, func(tx *Tx) error {
 		settings, err := tx.NodeOverride()
 		if err != nil || settings.Draining || db.UnattachedRunners() > 0 {

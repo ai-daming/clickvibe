@@ -139,9 +139,14 @@ func (h *deliveryHost) MergePR(ctx context.Context, repo config.Repo, number int
 	// Materialize GitHub's merge result on the local origin: a real
 	// two-parent commit with the pre-merge base first, second the PR head.
 	base := got.BaseSHA
-	tree, err := deliveryGit(ctx, h.origin, "rev-parse", "refs/heads/"+got.BaseBranch+"^{tree}")
+	// This fixture never moves the base during review. Its merge must
+	// include the entire reviewed candidate, including both Workers' edits.
+	if _, err := deliveryGit(ctx, h.origin, "merge-base", "--is-ancestor", base, expectedSHA); err != nil {
+		return errors.Join(errors.New("candidate does not descend from the fixture base"), err)
+	}
+	tree, err := deliveryGit(ctx, h.origin, "rev-parse", expectedSHA+"^{tree}")
 	if err != nil {
-		return errors.Join(errors.New("merge could not read the base tree"), err)
+		return errors.Join(errors.New("merge could not read the reviewed tree"), err)
 	}
 	oid, err := deliveryGit(ctx, h.origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
 		"commit-tree", tree, "-p", base, "-p", expectedSHA, "-m", fmt.Sprintf("Merge PR #%d", number))
@@ -164,11 +169,12 @@ func deliveryGit(ctx context.Context, dir string, args ...string) (string, error
 }
 
 type deliveryAgent struct {
-	binary   string
-	workers  map[string]string
-	repaired bool
-	rework   bool
-	reviews  int
+	dispatched chan struct{}
+	binary     string
+	workers    map[string]string
+	repaired   bool
+	rework     bool
+	reviews    int
 }
 
 func (a *deliveryAgent) Run(ctx context.Context, req runner.AgentRequest, _ runner.Hooks) (runner.Result, error) {
@@ -213,11 +219,26 @@ func (a *deliveryAgent) Run(ctx context.Context, req runner.AgentRequest, _ runn
 			return runner.Result{}, fmt.Errorf("reviewer missing evidence %q", item)
 		}
 	}
-	return runner.Result{Text: fmt.Sprintf(`{"decision":"APPROVE","baseline":%q,"breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"Reviewed"}`, sha),
-		Usage: runner.Usage{In: 5, Out: 2}}, nil
+	receipts, err := filepath.Glob(filepath.Join(req.WorkDir, ".cv-review-decision-*.json"))
+	if err != nil || len(receipts) != 1 {
+		return runner.Result{}, fmt.Errorf("want a single reviewer receipt, got %d: %v", len(receipts), err)
+	}
+	if err := os.WriteFile(filepath.Join(req.WorkDir, "review.md"), []byte("Reviewed"), 0600); err != nil {
+		return runner.Result{}, err
+	}
+	submit := exec.CommandContext(ctx, a.binary, "worker", "review", "approve", "--to", filepath.Base(receipts[0]), "--head", sha, "--message-file", "review.md", "--breaker", "NORMAL", "--scope-audit", "NOT_REQUIRED")
+	submit.Dir = req.WorkDir
+	if out, err := submit.CombinedOutput(); err != nil {
+		return runner.Result{}, fmt.Errorf("review submission: %w: %s", err, out)
+	}
+	return runner.Result{Text: "Review completed.", Usage: runner.Usage{In: 5, Out: 2}}, nil
 }
 
 func (a *deliveryAgent) runLead(ctx context.Context, req runner.SessionConfig) (string, error) {
+	if a.workers == nil {
+		// Keep both Workers running until the Lead has actually dispatched both.
+		defer close(a.dispatched)
+	}
 	if a.workers == nil || (strings.Contains(req.Prompt, "Please refine the copy") && !a.rework) {
 		files := []string{"a.txt", "b.txt"}
 		if a.workers != nil {
@@ -238,7 +259,7 @@ func (a *deliveryAgent) runLead(ctx context.Context, req runner.SessionConfig) (
 				return "", err
 			}
 			var worker runner.WorkerStatus
-			if err := a.workerCLI(ctx, req, false, &worker, "spawn", "--label", file, "--task-file", brief, "--files", file); err != nil {
+			if err := a.workerCLI(ctx, req, false, &worker, "spawn", "--label", file, "--task-file", brief); err != nil {
 				return "", err
 			}
 			if worker.State != "running" || worker.BaseSHA == "" || worker.LogPath == "" {
@@ -296,12 +317,32 @@ func (a *deliveryAgent) runLead(ctx context.Context, req runner.SessionConfig) (
 	if len(a.workers) > 0 {
 		return "Awaiting remaining events", nil
 	}
-	return `{"status":"done","summary":"Checks completed"}`, nil
+	_, header, ok := strings.Cut(req.Prompt, "Current Lead turn ")
+	var turn int64
+	if _, err := fmt.Sscanf(header, "%d.", &turn); !ok || err != nil || turn <= 0 {
+		return "", errors.New("no active Lead turn")
+	}
+	note := filepath.Join(req.Env["CLICKVIBE_WORKER_ROOT"], "done.md")
+	if err := os.WriteFile(note, []byte("Checks completed"), 0600); err != nil {
+		return "", err
+	}
+	var receipt struct {
+		OK bool `json:"ok"`
+	}
+	if err := a.workerCLI(ctx, req, false, &receipt, "decide", "done", "--turn", fmt.Sprint(turn), "--message-file", note); err != nil {
+		return "", err
+	}
+	if !receipt.OK {
+		return "", errors.New("Lead decision not acknowledged")
+	}
+	return "Changes integrated and checks completed.", nil
 }
+
+const originalRoutes = "A pending\nshared 1\nshared 2\nshared 3\nshared 4\nB pending\n"
 
 func deliverWorker(req runner.SessionConfig, trace func(runlog.Entry)) (string, error) {
 	if strings.Contains(req.Prompt, "fixture") &&
-		(strings.Count(req.Prompt, "Assigned file boundaries:") != 1 ||
+		(strings.Contains(req.Prompt, "Assigned file boundaries:") ||
 			strings.Count(req.Prompt, "Implement only this assignment") != 1) {
 		return "", errors.New("Worker assignment instructions were missing or repeated")
 	}
@@ -317,6 +358,18 @@ func deliverWorker(req runner.SessionConfig, trace func(runlog.Entry)) (string, 
 		}
 	case strings.Contains(req.Prompt, "b.txt"):
 		file, content = "b.txt", "partial b\n"
+	}
+	if strings.Contains(req.Prompt, "parallel fixture ") {
+		// The same tracked file in both worktrees must start at the common base.
+		route := filepath.Join(req.WorkDir, "routes.txt")
+		data, err := os.ReadFile(route)
+		if err != nil || string(data) != originalRoutes {
+			return "", fmt.Errorf("worker %s saw unexpected shared base %q: %v", file, data, err)
+		}
+		label := strings.ToUpper(file[:1])
+		if err := os.WriteFile(route, []byte(strings.Replace(originalRoutes, label+" pending", label+" ready", 1)), 0600); err != nil {
+			return "", err
+		}
 	}
 	if err := os.WriteFile(filepath.Join(req.WorkDir, file), []byte(content), 0600); err != nil {
 		return "", err
@@ -375,6 +428,11 @@ func (d *fixtureDriver) Send(_ context.Context, message string, mode runner.Send
 			text, err = d.agent.runLead(d.ctx, req)
 			usage = runner.Usage{In: 10, Out: 4}
 		} else {
+			select {
+			case <-d.agent.dispatched:
+			case <-d.ctx.Done():
+				return
+			}
 			text, err = deliverWorker(req, func(entry runlog.Entry) {
 				d.events <- runner.SessionEvent{Kind: runner.SessionActivity, Trace: entry}
 			})
@@ -459,6 +517,9 @@ func TestLeadUsesRealWorkerCLIAndReturnsToSameCandidateAfterFeedback(t *testing.
 			t.Fatal(err)
 		}
 	}
+	if err := os.WriteFile(filepath.Join(source, "routes.txt"), []byte(originalRoutes), 0600); err != nil {
+		t.Fatal(err)
+	}
 	git(source, "add", ".")
 	git(source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "initial")
 	git(root, "clone", "--bare", source, origin)
@@ -478,7 +539,7 @@ func TestLeadUsesRealWorkerCLIAndReturnsToSameCandidateAfterFeedback(t *testing.
 	worktrees := &runner.Worktrees{Root: filepath.Join(root, "work"), Env: func(config.Repo) []string {
 		return append(os.Environ(), "HOME="+root)
 	}}
-	agents := &deliveryAgent{binary: native}
+	agents := &deliveryAgent{binary: native, dispatched: make(chan struct{})}
 	logRoot := filepath.Join(root, "logs")
 	control, err := worker.Listen(ctx, worker.Options{Store: db, LogRoot: logRoot, StateDir: root, Executable: native})
 	if err != nil {
@@ -546,9 +607,14 @@ func TestLeadUsesRealWorkerCLIAndReturnsToSameCandidateAfterFeedback(t *testing.
 		git(origin, "show", fixtureBranch+":b.txt") != "repaired b" {
 		t.Fatalf("wrong delivery outcome: %+v, created=%d, merged=%d, branch deletes=%d", final, host.created, host.merged, host.branchDeletes)
 	}
-	// The local origin must carry the recorded merge as a real two-parent
-	// commit (pre-merge base first, reviewed head second), matching the
-	// merged-commit evidence the finalization proof fetched.
+	for _, revision := range []string{final.ReviewedSHA, "refs/heads/main"} {
+		got := git(origin, "show", revision+":routes.txt")
+		if want := strings.TrimSpace(strings.ReplaceAll(originalRoutes, "pending", "ready")); got != want {
+			t.Fatalf("contributions lost at %s, got %q want %q", revision, got, want)
+		}
+		t.Logf("both Worker edits merged into %s: %q", revision, got)
+	}
+	// Check the real two-parent merge as well as its contents.
 	mergeOID := git(origin, "rev-parse", "refs/heads/main")
 	if mergeOID != host.pr.MergeCommitOID || git(origin, "rev-parse", "refs/heads/main^2") != final.ReviewedSHA {
 		t.Fatalf("origin merge commit does not match the recorded evidence: oid=%s recorded=%s head-parent=%s reviewed=%s",
@@ -561,6 +627,10 @@ func TestLeadUsesRealWorkerCLIAndReturnsToSameCandidateAfterFeedback(t *testing.
 	var failed store.Run
 	for _, run := range runs {
 		if run.Role == "worker" {
+			if len(run.TargetFiles) != 0 {
+				t.Fatalf("worker run has declared paths %v", run.TargetFiles)
+			}
+			t.Logf("worker run %d status=%s actual=%v", run.ID, run.Status, run.ChangedFiles)
 			if run.ParentRunID == nil {
 				t.Fatalf("worker run has no parent: %+v", run)
 			}

@@ -16,6 +16,7 @@ func discussionActions(r record, bearer bool) ([]string, bool) {
 	m := r.Messages[len(r.Messages)-1]
 	if m.Role != intakeagent.RoleUser ||
 		m.Actor != r.Origin.Requester ||
+		m.MentionsOthers ||
 		r.UnanalyzedInputs <= 0 ||
 		r.Writing {
 		return nil, false
@@ -29,16 +30,22 @@ func discussionActions(r record, bearer bool) ([]string, bool) {
 		return append(actions, "pause"), false
 	}
 
-	direct := false
-	if len(r.Messages) == 1 && !r.ExplicitBranch {
-		if _, selected, _ := intakeagent.ParseTargetBranch(m.Text); !selected {
-			actions = append(actions, "direct")
-			direct = true
-		}
-	}
-	if !direct {
+	// A requester can ask for implementation after plain Q&A. An active
+	// proposal still requires its own delivery and reply evidence below.
+	if len(r.Messages) > 1 {
 		if len(m.Attachments) > 0 || m.ReplacesMessageID != "" || r.UnanalyzedInputs > 1 {
 			return actions, false
+		}
+	}
+	if r.Proposal.empty() && !r.ExplicitBranch && !r.Preflight {
+		current := len(r.Messages) == 1 && m.ParentMessageID == ""
+		if len(r.Messages) > 1 {
+			prev := r.Messages[len(r.Messages)-2]
+			anchorOK := m.ParentMessageID == "" || (!bearer && r.Origin.Connector == "web" && m.ParentMessageID == prev.ID)
+			current = anchorOK && prev.Role == intakeagent.RoleAssistant && (!bearer || (m.SentAt > prev.SentAt && m.SentAt <= nowMilli()+30000))
+		}
+		if _, selected, _ := intakeagent.ParseTargetBranch(m.Text); current && !selected {
+			actions = append(actions, "direct")
 		}
 	}
 
@@ -68,8 +75,7 @@ func discussionActions(r record, bearer bool) ([]string, bool) {
 		}
 	}
 
-	allowCreateOnly := r.SpecEnabled &&
-		(slices.Contains(actions, "direct") || slices.Contains(actions, "confirm"))
+	allowCreateOnly := slices.Contains(actions, "direct") || slices.Contains(actions, "confirm")
 	return actions, allowCreateOnly
 }
 
@@ -111,7 +117,7 @@ func applyAgentAction(r *record, row *store.IntakeRow, result intakeagent.Result
 	}
 
 	if result.Action == "direct" {
-		r.ScopeRevision = 1
+		r.ScopeRevision++
 		r.ApprovedID = m.ID
 		r.ApprovedRevision = r.Revision
 		r.Pending = pendingSummary

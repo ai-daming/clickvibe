@@ -1,6 +1,6 @@
 # 组件 2：`apps/daemon`（Go 单二进制自治调度与执行引擎）详细设计
 
-**首次实施前的规格试点**：仓库配置 `require_spec` 默认关闭。开启后，发现仍决定排除、直接依赖与目标分支。`task_specs` 与任务按 Issue 键关联，领取及作废按代次串行化，只有同一代的就绪规格和原有执行许可同时满足才可首次派工。已开工任务沿用既有恢复路径。详见 [Intake 的规格交接与恢复](intake.md#规格交接与恢复)。
+仓库 `require_spec` 默认关闭。启用后，由 Lead 在首次实施前生成设计，`task_specs` 保存版本和证据。两种配置都遵守实施许可、排除规则与依赖检查。详见[规格交接与恢复](intake.md#规格交接与恢复)。
 
 > **文档定位**：组件 2 的独立详细设计规格书（总纲见 [architecture-and-daemon-design.md](../architecture-and-daemon-design.md)）。  
 > **当前代码基线**：`codex/clickvibe-v2-fusion` 分支 `apps/daemon/`（已完成基础 Go Daemon 底座；本规格包含最新的 **Lead Agent + `cv-worker` 异构动态调度** 与 **双层日志 / Run Tree 可观测性** 演进设计，供后续迭代直接实施）。
@@ -118,7 +118,7 @@ apps/daemon/
 }
 ```
 
-`intake_agent` 和执行侧的 `defaults.roles`、`repos[].roles` 分别选择 `backend`（`codex`、`pi` 或 `claude`）、`model` 和可选的 `provider`。省略 `provider` 时沿用该工具原有的连接设置。创建自定义连接时，在 `model_connections` 中声明协议、地址和凭据所在的环境变量，再由角色通过名称引用连接。自定义连接随 Daemon 启动加载，凭据值从部署环境读取。
+通过 `defaults.roles` 和 `repos[].roles` 选择 Lead、Worker、Reviewer 的 `backend`、`model` 和可选的 `provider`。讨论与实施使用同一仓库的 Lead 配置，讨论支持 Pi、Codex 和 Claude Code。旧 `intake_agent` 中的模型和连接字段不再决定路由。省略 `provider` 时沿用 CLI 的连接设置。自定义连接在 `model_connections` 中声明协议、地址和凭据所在的环境变量，随 Daemon 启动加载。
 
 下面的配置片段让 Worker 和 Reviewer 都运行 Claude Code。将片段的 `defaults.roles` 与已有角色配置合并，并在 Daemon 的进程环境设置对应的两个凭据变量。
 
@@ -136,7 +136,6 @@ apps/daemon/
       "credential_env": "DEEPSEEK_API_KEY"
     }
   },
-  "intake_agent": { "backend": "pi", "model": "zai/glm-5.3-flash" },
   "defaults": {
     "roles": {
       "lead": { "backend": "codex", "model": "default" },
@@ -163,7 +162,7 @@ Unix socket 的路径放不进内核长度上限时，Shim 与 Worker 改用 `/t
 
 顶层可选字段 `proxy` 在 Daemon 启动时读取，可使用字符串 `"proxy": "http://127.0.0.1:7890"`，或对象 `"proxy": {"url": "socks5h://127.0.0.1:1080", "no_proxy": [".internal.example"]}`。支持 `http`、`https`、`socks5` 和 `socks5h`。
 
-配置后，Daemon 为 Intake、Lead、Worker、Reviewer 的 Agent CLI、`gh`、Git 和 `worktree_setup_cmd` 子进程设置大小写代理环境变量。`NO_PROXY` 和 `no_proxy` 自动保留 `127.0.0.1,localhost,::1` 直连，并合并宿主机与配置中的绕过条目。省略 `proxy`、设为 `null` 或空字符串时，子进程沿用原有的环境继承行为。
+配置后，Daemon 为 Lead、Worker、Reviewer 的 Agent CLI、`gh`、Git 和 `worktree_setup_cmd` 子进程设置大小写代理环境变量。`NO_PROXY` 和 `no_proxy` 自动保留 `127.0.0.1,localhost,::1` 直连，并合并宿主机与配置中的绕过条目。省略 `proxy`、设为 `null` 或空字符串时，子进程沿用原有的环境继承行为。
 
 Control API 始终启用，`listen` 默认是 `127.0.0.1:7857`，启动时从固定环境变量 `CLICKVIBE_DAEMON_TOKEN` 读取鉴权令牌。发现和反馈每 60 秒轮询，SSE 保留最近 10,000 条事件。
 
@@ -357,14 +356,16 @@ ORDER BY r.read_at, r.id, p.position;
 | 角色 | 典型模型 | 职责边界 |
 |---|---|---|
 | **`lead`**（单 Issue 总控） | 强模型（Codex / Gemini 4 Neon） | 领到 1 个 Issue + 1 个干净 `worktree` 后判断歧义、确定接口方案，负责协调、决策、集成和验证；所有源码与测试修复（包括极小冲突）都通过 `cv-worker` 委派给 Worker。Lead 可自由使用 `cv-worker talk` 沟通，只有接口或依赖等实质变化需主动通知受影响 Worker。集成验证后输出交付摘要和 PR 描述，由 Daemon 推分支和同步 PR；人工明确授权无需改动时可输出 `no_changes` 显式结单（§6.6）。 |
-| **`worker`**（便宜执行器） | 便宜管够模型（`pi` + `glm-5.3-flash` 等） | 由 Lead 通过 `cv-worker` 动态拉起，在划定的文件边界内完成具体编码/单测/修复，实时产出结构化日志并向 Lead 返回精简结果摘要；可用 `cv-worker talk lead` 或 `talk WORKER_ID` 与同任务对端自由沟通或答复。 |
+| **`worker`**（便宜执行器） | 便宜管够模型（`pi` + `glm-5.3-flash` 等） | 由 Lead 通过 `cv-worker` 动态拉起，自动读取完整 Issue，在独立的完整 worktree 内按任务需要修改任意文件，完成具体编码/单测/修复，实时产出结构化日志并向 Lead 返回精简结果摘要。可用 `cv-worker talk lead` 或 `talk WORKER_ID` 与同任务对端自由沟通、协商接口或答复。 |
 | **`reviewer`**（独立门禁） | 强模型（全新上下文） | 加载 `skills/clickvibe-pr-analyze/`，在独立的可写 detached worktree 验证精确候选版本及 PR 元数据，输出三态决策。 |
 
 ### 6.2 Worker 调度与执行
 
-[Actor 编排规格](./actor-orchestration.md)定义了双工会话、持久 Mailbox、`cv-worker` 命令、结构化回报和重启恢复。Human input 和任意 Worker 完成事件均可唤醒 Lead。Lead 集成 Worker 的独立 worktree 产出，并使用 `cv-worker logs` 查看该 Worker 最近轮次的日志。
+**一个需求对应一个 Lead 会话。** Web Console 和飞书沿用仓库的 Lead 配置。需求确认时，服务端把 CLI 返回的会话标识与话题、目标分支和模型连接一起保存在需求记录中。建单和排队不需要保持 CLI 进程常驻。任务第一次获准实施时，通过 Issue 绑定恢复原生对话，同一会话 ID 在任务工作目录中接着派工。先前的只读工具只用于讨论阶段，执行权限按任务配置重新应用。基线变化时核对影响范围。来自 GitHub 且没有前序对话的 Issue 和缺少会话记录的旧任务仍从 Issue 开始。已有执行会话的恢复和后续交付轮次沿用任务记录。
 
-团队开启快照在派单开始时发给每个新 Worker（不发给 Lead）；`cv-worker team` 可按需读取实时名册 `{lead, self, worker_count, workers}`，`lead` 与 `self` 含 Actor 标识和状态，`workers` 每项含标识、`label`、`target_files` 和可见状态，不提供 `elapsed_ms`，并随 Worker 加入、结束或关闭更新。`cv-worker send` 只承载正式派单或纠偏；`cv-worker talk` 允许 Worker 使用 `lead` 或同任务 Worker ID、Lead 使用 Worker ID 进行任意话题的自由沟通（含问候和简短答复），回复可选。`talk` 可唤醒空闲 Lead；运行中 Worker 在当前 turn 内收到，空闲 Worker 保留到下一次执行。任何一方都不因等待回复暂停当前工作。Lead 可自由沟通或按需回复，只有接口或依赖等实质变化需主动通知受影响 Worker。
+[Actor 编排规格](./actor-orchestration.md)定义了双工会话、持久 Mailbox、`cv-worker` 命令、结构化回报和重启恢复。Human input 和任意 Worker 完成事件均可唤醒 Lead。Lead 每轮可以看到当前任务还能并行启动多少名 Worker。它根据 Issue 和已有信息，按可独立交付的成果简短派工，无需为用满名额而拆分。Worker 自动收到完整 Issue，在独立 worktree 中按需修改任意文件，自行查阅代码，并通过 `cv-worker talk` 与同伴商定接口和实现细节。Lead 按实际改动集成提交、协调处理冲突，必要时用 `cv-worker logs` 查看 Worker 最近日志。
+
+新 Worker 收到派工时的团队名册。用 `cv-worker team` 可按需刷新名册和任务并发信息。名册中的 `worker_count` 包含空闲成员，空闲成员不占并发名额。`lead` 与 `self` 含 Actor 标识和状态，`workers` 每项含标识、`label` 和可见状态，不提供 `elapsed_ms`，并随 Worker 加入、结束或关闭更新。`cv-worker send` 只承载正式派单或纠偏。用 `cv-worker talk` 可以和同任务 Worker 自由沟通，收件人可填 Worker ID 或名册内唯一的派工标签。Worker 也可用 `lead` 联系 Lead。回复可选。`talk` 可唤醒空闲 Lead。运行中 Worker 在当前 turn 内收到，空闲 Worker 保留到下一次执行。任何一方都不因等待回复暂停当前工作。Lead 可自由沟通或按需回复，只有接口或依赖等实质变化需主动通知受影响 Worker。
 
 ### 6.3 PR 交付、严格基线核对与独立 Review
 
@@ -442,8 +443,8 @@ clickvibe-daemon git-deliver --config config.json --repo local/example \
 - **失败不得误判（Failure Paths）**：
   - **PR 已关闭但未合并**（`closed` 且 `merged == false`）：不得标记为 `merged`，按明确失败/人工核对路径暂停在 `needs_input`，提示仅含当前状态合法的选择——重新打开同一 PR 后再要求交付，或单独回复「无需继续改动，结单」或「暂不修复」显式结单；**不提示通用取消**（`needs_input` 态不接受 `/cancel`，Feishu 通路会拒绝该指令）；
   - **`GetPRLifecycle` 查询失败**（网络 / 权限 / 5xx）：不得误标 `merged` 或 `cancelled`；保留单行、长度受限、已脱敏的底层错误原因，沿用既有失败处理进入 `reconcile_required` 暂停（状态随之进入 `reconcile` 等人工放行）；只读查询可按既有只读短退避重试（尊重 `ctx.Done()`），**不新增任何远端写操作，也不盲目重试**。
-- **`ErrNoChanges` 分流收口**：Lead 正常输出 `done` 后，交付阶段提交发现主 worktree 相对 base 无改动（`ErrNoChanges`）时，**不再落入通用 `reconcile` 盲重试**（该路径从未推分支或写 PR，不属于「外部副作用不明」的 reconcile 场景）：Daemon 以同一只读 `GetPRLifecycle` 重查该任务已知 PR——已知 PR 已合入目标基线 → 按 `merged` 收敛（同上清理过期元数据）；查询成功且**无**已合并 PR → 暂停在 `needs_input`，向人工提出**具体修改请求或显式结单确认**，答复后恢复 Lead；提示中只出现当前状态合法的动作，**无待确认操作时不提示 `/resolve-unmerged`**；查询失败 → 无改动诊断与脱敏根因**两个诊断都保留**，在正常执行和热接管的交付路径上都直接落在 `needs_input`（提示仍只含具体改动或显式结单两种合法选择，不含 `/resume` / `/resolve-unmerged`）。
-- **`no_changes` 显式结单协议**：人工经任一 HITL 通路在 `needs_input` 单独回复「无需继续改动，结单」或「暂不修复」后，收到该答复的 Lead 回合可输出 `{"status":"no_changes","summary":"..."}` 显式结单。控制器侧仅在同时满足以下条件时接受：最新 attention 已解决且原文与任务答复逐字相同，解决时间早于本轮开始、晚于上一轮开始（若有上一轮，则本轮须由人工输入触发），以及**无活跃（`running`）Worker**、Lead Mailbox **无未消费消息**；任一不满足即按违反终态协议处理（拒绝收单并投递 `system_nudge`），不静默放行。接受后 Daemon 先以**只读护栏**复核：主 worktree 无新增改动且 HEAD 未前移；该护栏失败**不是投递给 Lead 的 `system_nudge`**，而是保持任务状态不变并以脱敏原因沿用既有失败处理（`reconcile` 暂停）。护栏通过后**不做任何 PR 交付**（不推分支、不创建/更新 PR）：收单时若 `task.PRNumber > 0`，先用只读 `GetPRLifecycle` 核对既有 PR——已合入目标基线 → `merged`（关闭并清理 Lead Actor 与 Mailbox）；未合入或无 PR → `cancelled`（同一事务内关闭并清理 Lead Actor 与 Mailbox、清空 pending/reconcile 元数据，并记录人工授权与结单摘要作为终态依据）。终态事务在 PR 复查后重新核对任务版本、Lead 回合、授权、Worker 和 Mailbox，并在写入终态前再次检查主 worktree 干净且 HEAD 等于回合开始时的值。取消后的即时清理与周期清理共用 Git 的非强制 worktree 删除，保留最终检查后仍写入的 Lead 工作区改动。Worker 与审查 worktree 仍可强制清理。清理失败记录限长脱敏原因，任务保持 `cancelled`。未知 `status` 或缺少必填字段仍按严格 JSON 协议拒绝。
+- **`ErrNoChanges` 分流收口**：Lead 提交 `done` 后，交付阶段提交发现主 worktree 相对 base 无改动（`ErrNoChanges`）时，**不再落入通用 `reconcile` 盲重试**（该路径从未推分支或写 PR，不属于「外部副作用不明」的 reconcile 场景）：Daemon 以同一只读 `GetPRLifecycle` 重查该任务已知 PR——已知 PR 已合入目标基线 → 按 `merged` 收敛（同上清理过期元数据）；查询成功且**无**已合并 PR → 暂停在 `needs_input`，向人工提出**具体修改请求或显式结单确认**，答复后恢复 Lead；提示中只出现当前状态合法的动作，**无待确认操作时不提示 `/resolve-unmerged`**；查询失败 → 无改动诊断与脱敏根因**两个诊断都保留**，在正常执行和热接管的交付路径上都直接落在 `needs_input`（提示仍只含具体改动或显式结单两种合法选择，不含 `/resume` / `/resolve-unmerged`）。
+- **`no_changes` 显式结单协议**：人工经任一 HITL 通路在 `needs_input` 单独回复「无需继续改动，结单」或「暂不修复」后，收到该答复的 Lead 回合可运行 `cv-worker decide no_changes` 显式结单。控制器侧仅在同时满足以下条件时接受：最新 attention 已解决且原文与任务答复逐字相同，解决时间早于本轮开始、晚于上一轮开始（若有上一轮，则本轮须由人工输入触发），以及**无活跃（`running`）Worker**、Lead Mailbox **无未消费消息**；任一不满足即按违反终态协议处理（拒绝收单并投递 `system_nudge`），不静默放行。接受后 Daemon 先以**只读护栏**复核：主 worktree 无新增改动且 HEAD 未前移；该护栏失败**不是投递给 Lead 的 `system_nudge`**，而是保持任务状态不变并以脱敏原因沿用既有失败处理（`reconcile` 暂停）。护栏通过后**不做任何 PR 交付**（不推分支、不创建/更新 PR）：收单时若 `task.PRNumber > 0`，先用只读 `GetPRLifecycle` 核对既有 PR——已合入目标基线 → `merged`（关闭并清理 Lead Actor 与 Mailbox）；未合入或无 PR → `cancelled`（同一事务内关闭并清理 Lead Actor 与 Mailbox、清空 pending/reconcile 元数据，并记录人工授权与结单摘要作为终态依据）。终态事务在 PR 复查后重新核对任务版本、Lead 回合、授权、Worker 和 Mailbox，并在写入终态前再次检查主 worktree 干净且 HEAD 等于回合开始时的值。取消后的即时清理与周期清理共用 Git 的非强制 worktree 删除，保留最终检查后仍写入的 Lead 工作区改动。Worker 与审查 worktree 仍可强制清理。清理失败记录限长脱敏原因，任务保持 `cancelled`。未知 `status` 或缺少必填字段仍按严格 JSON 协议拒绝。
 - **兼容性**：既有 `done` / `needs_input` 结论语义、HTTP Control API、SQLite Schema、配置文件均不变；不修改 GitHub Issue 关闭策略（本节的收敛路径不写 Issue；由 Daemon 执行的合并会显式关闭来源 Issue，人同意的部分交付除外，见 §6.3），也不修改 discovery 的无 PR 新任务准入逻辑；继续交付的新一轮会清空 `pr_number` 与 `branch`，因此启动预检按 `task.PRNumber == 0` 跳过，不会因历史已合并 PR 误收敛。
 
 ---

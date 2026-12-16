@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 
@@ -45,65 +44,18 @@ func (w *Worktrees) RemoveActorWorktree(ctx context.Context, target Workspace, a
 	return err
 }
 
-// PeerScope describes another active worker's assigned file boundaries for
-// conflict-aware out-of-scope checks.
-type PeerScope struct {
-	WorkerID    string
-	Label       string
-	TargetFiles []string
-}
-
-func fileMatchesTargets(name string, targets []string) bool {
-	if runtime.GOOS == "darwin" {
-		name = strings.ToLower(name)
-	}
-	return slices.ContainsFunc(targets, func(target string) bool {
-		if runtime.GOOS == "darwin" {
-			target = strings.ToLower(target)
-		}
-		return name == target || strings.HasPrefix(name, target+"/")
-	})
-}
-
-func outOfScopeFiles(changed, targetFiles []string) []string {
-	if len(targetFiles) == 0 {
-		return nil
-	}
-	var out []string
-	for _, name := range changed {
-		if !fileMatchesTargets(name, targetFiles) {
-			out = append(out, name)
-		}
-	}
-	return out
-}
-
-func findPeerScopeConflict(outOfScope []string, peers []PeerScope) (string, PeerScope, bool) {
-	for _, name := range outOfScope {
-		for _, peer := range peers {
-			if len(peer.TargetFiles) == 0 || fileMatchesTargets(name, peer.TargetFiles) {
-				return name, peer, true
-			}
-		}
-	}
-	return "", PeerScope{}, false
-}
-
 // FinalizeActorWorktree records changes from the actor's frozen base and
-// commits a successful patch in the detached worktree for the Lead. Edits
-// outside the actor's assigned TargetFiles are blocked only when they conflict
-// with an active peer worker's TargetFiles; non-conflicting out-of-scope edits
-// are committed and returned as advisory outOfScope paths for the Lead.
-func (w *Worktrees) FinalizeActorWorktree(ctx context.Context, target Workspace, actor store.Actor, commit bool, activePeers []PeerScope) ([]string, []string, error) {
+// commits a successful patch in the detached worktree for the Lead.
+func (w *Worktrees) FinalizeActorWorktree(ctx context.Context, target Workspace, actor store.Actor, commit bool) ([]string, error) {
 	ws, err := actorWorktree(target, actor)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if err := w.sameCache(ctx, target, ws); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if _, err := w.git(ctx, nil, ws.Dir, "merge-base", "--is-ancestor", ws.BaseSHA, "HEAD"); err != nil {
-		return nil, nil, fmt.Errorf("worker HEAD no longer descends from its frozen base: %w", err)
+		return nil, fmt.Errorf("worker HEAD no longer descends from its frozen base: %w", err)
 	}
 	var names []string
 	for _, args := range [][]string{
@@ -114,7 +66,7 @@ func (w *Worktrees) FinalizeActorWorktree(ctx context.Context, target Workspace,
 		cmd.Dir, cmd.Env = ws.Dir, w.operationEnv(nil)
 		out, err := cmd.Output()
 		if err != nil {
-			return nil, nil, fmt.Errorf("collect worker changed files: %w", err)
+			return nil, fmt.Errorf("collect worker changed files: %w", err)
 		}
 		for name := range strings.SplitSeq(string(out), "\x00") {
 			if name != "" {
@@ -124,19 +76,11 @@ func (w *Worktrees) FinalizeActorWorktree(ctx context.Context, target Workspace,
 	}
 	slices.Sort(names)
 	names = slices.Compact(names)
-	outOfScope := outOfScopeFiles(names, actor.TargetFiles)
 	if !commit {
-		return names, outOfScope, nil
-	}
-	if file, peer, conflict := findPeerScopeConflict(outOfScope, activePeers); conflict {
-		peerDesc := peer.WorkerID
-		if peer.Label != "" {
-			peerDesc = fmt.Sprintf("%s (%s)", peer.WorkerID, peer.Label)
-		}
-		return names, outOfScope, fmt.Errorf("worker changed %q outside its file assignment, conflicting with active worker %s", file, peerDesc)
+		return names, nil
 	}
 	if _, err := w.Commit(ctx, ws); err != nil && !errors.Is(err, ErrNoChanges) {
-		return names, outOfScope, err
+		return names, err
 	}
-	return names, outOfScope, nil
+	return names, nil
 }

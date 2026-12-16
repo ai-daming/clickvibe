@@ -242,7 +242,7 @@ func (d *fixtureLeadDriver) Send(ctx context.Context, prompt string, _ SendMode)
 	d.turns++
 	d.events <- SessionEvent{Kind: SessionTurnStarted, SessionID: d.sessionID}
 	result, err := d.fake.Run(ctx, cfg, Hooks{Session: func(string) error { return nil }})
-	d.events <- SessionEvent{Kind: SessionTurnFinished, Text: result.Text, Usage: result.Usage, Err: err, SessionID: d.sessionID}
+	d.events <- SessionEvent{Kind: SessionTurnFinished, Text: result.Text, leadSubmission: result.Text, Usage: result.Usage, Err: err, SessionID: d.sessionID}
 	return nil
 }
 

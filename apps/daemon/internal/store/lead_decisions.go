@@ -146,9 +146,18 @@ func readLeadDecision(row *sql.Row) (LeadDecision, error) {
 
 const leadDecisionFields = "turn_id,task_id,action,decision_json,status,outcome,effect"
 
+const unsettledLeadDecisionFrom = " FROM lead_decisions WHERE task_id=? AND status IN ('pending','started','uncertain')"
+
 func (s *Store) UnsettledLeadDecision(ctx context.Context, taskID string) (LeadDecision, error) {
-	return readLeadDecision(s.db.QueryRowContext(ctx, "SELECT "+leadDecisionFields+
-		" FROM lead_decisions WHERE task_id=? AND status IN ('pending','started','uncertain')", taskID))
+	return readLeadDecision(s.db.QueryRowContext(ctx, "SELECT "+leadDecisionFields+unsettledLeadDecisionFrom, taskID))
+}
+
+// HasPendingLeadDecision checks for an accepted action that still awaits execution.
+func (tx *Tx) HasPendingLeadDecision(taskID string) (bool, error) {
+	var pending bool
+	err := tx.QueryRow("SELECT COALESCE((SELECT status=?"+unsettledLeadDecisionFrom+"),0)",
+		LeadDecisionPending, taskID).Scan(&pending)
+	return pending, err
 }
 
 func (tx *Tx) LeadDecision(taskID string, turnID int64) (LeadDecision, error) {

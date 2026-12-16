@@ -92,7 +92,7 @@ func (a *App) handleInbound(ctx context.Context, bot string, msg feishu.Message,
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return false, fmt.Errorf("binding lookup: %w", err)
 	}
-	if binding != nil && !requireBinding && a.RemoteIntake {
+	if binding != nil && !requireBinding && a.topics == nil {
 		handled, err := a.continueRemoteSpecInbound(ctx, bot, msg, binding, root, thread)
 		if err != nil || handled {
 			return handled, err
@@ -132,30 +132,8 @@ func (a *App) handleInbound(ctx context.Context, bot string, msg feishu.Message,
 		return true, nil
 	}
 
-	if a.RemoteIntake {
-		return true, a.submitRemoteIntake(ctx, route, msg, root, thread)
+	if a.topics != nil {
+		return a.topics.submit(ctx, a, route, msg, root, thread)
 	}
-
-	// Active intake threads receive messages without @Bot.
-	intake, err := a.Store.IntakeByThread(ctx, bot, msg.ChatID, root, thread)
-	switch {
-	case err == nil:
-	case errors.Is(err, store.ErrNotFound):
-		// New topics require an explicit @Bot and an intake-enabled route.
-		if !msg.MentionedBot || !route.AllowIntake {
-			return true, nil
-		}
-	default:
-		return false, fmt.Errorf("intake lookup: %w", err)
-	}
-	if (intake == nil || intake.State == store.IntakeCollecting) && msg.SenderType != "app" && msg.SenderOpenID != "" {
-		if err := a.Store.EnqueueMessageReceipt(ctx, bot, msg.ChatID, msg.MessageID); err != nil {
-			return false, fmt.Errorf("intake receipt: %w", err)
-		}
-	}
-
-	if err := a.Intake.Submit(ctx, route, msg); err != nil {
-		return false, fmt.Errorf("intake submit: %w", err)
-	}
-	return true, nil
+	return true, a.submitRemoteIntake(ctx, route, msg, root, thread)
 }

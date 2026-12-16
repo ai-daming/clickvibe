@@ -45,13 +45,19 @@ const (
 	reactionPersistGrace = 5 * time.Second
 )
 
+// topicTransport allows an in-memory channel fixture to exercise inbox,
+// outbox and graceful shutdown without a live Daemon.
+type topicTransport interface {
+	RunDrain(context.Context, context.Context) error
+	submit(context.Context, *App, config.Route, feishu.Message, string, string) (bool, error)
+}
+
 // App owns every runtime dependency of one bridge process.
 type App struct {
 	Config          *config.Config
 	Store           *store.Store
 	Bridge          *bridge.Service
-	Intake          *intake.Service // Local implementation used by legacy test fixtures.
-	RemoteIntake    bool
+	topics          topicTransport // nil uses the owning daemon
 	intakeCutoverMS int64
 	// Bots maps configured bot name -> Feishu transport client.
 	Bots map[string]*feishu.Client
@@ -187,7 +193,6 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		Config:          &cfg,
 		Store:           db,
 		Bridge:          bridgeSvc,
-		RemoteIntake:    true,
 		Bots:            bots,
 		Nodes:           clients,
 		Routing:         routing,
@@ -261,11 +266,11 @@ func (a *App) run(ctx context.Context) error {
 	})
 	spawn("outbox", a.runOutboxCtx)
 	spawn("reactions", a.runRootReactions)
-	if a.RemoteIntake {
-		spawn("intake", a.runRemoteIntake)
-	} else if a.Intake != nil {
-		spawn("intake", a.Intake.RunDrain)
+	runTopics := a.runRemoteIntake
+	if a.topics != nil {
+		runTopics = a.topics.RunDrain
 	}
+	spawn("intake", runTopics)
 	// runAttentionDigest (issue #242): one supervised stage, only when the
 	// optional top-level attention_reminder policy is enabled.
 	if digestEnabled(a.Config) {

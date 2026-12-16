@@ -10,7 +10,6 @@ import (
 )
 
 const (
-	DefaultPiModel    = "zai/glm-5.3-flash"
 	DefaultCodexModel = "default"
 	DefaultTimeout    = 20 * time.Minute
 	RoleUser          = "user"
@@ -26,43 +25,16 @@ type IssueRef struct {
 	Body   string `json:"body,omitempty"`
 }
 
-// Discuss collects or clarifies scope. The first round never opens a Git
-// snapshot; when the model asks for a read via Result.Investigate, a second
-// read-only round runs against a snapshot. The second round is the only repo
-// read: a failure there, or another investigate request, degrades to the
-// first round's plain answer with a static sanitized note; caller
-// cancellation propagates unchanged.
+// Discuss starts one native Lead turn. The CLI can read files, request
+// materials and search issues repeatedly in that turn.
 func Discuss(ctx context.Context, agent Agent, request Request) (Result, error) {
 	request.phase = phaseDiscussion
 	request.explicitBranch = request.ExplicitBranch
 	request.checkRepo = false
-	result, err := agent.Intake(ctx, request)
-	if err == nil && result.SearchIssues {
-		if request.LoadOpenIssues == nil {
-			return Result{}, errors.New("issue search unavailable")
-		}
-		issues, lookupErr := request.LoadOpenIssues(ctx)
-		if lookupErr != nil {
-			return Result{}, lookupErr
-		}
-		request.LoadOpenIssues = nil
-		request.issueCandidates = append([]IssueRef{}, issues...)
-		result, err = agent.Intake(ctx, request)
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
 	}
-	if err != nil || !result.Investigate {
-		return result, err
-	}
-	clarified := result
-	request.LoadOpenIssues = nil
-	request.checkRepo = true
-	result, err = agent.Intake(ctx, request)
-	if err == nil && !result.Investigate && usableDiscussion(result) {
-		return result, nil
-	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return Result{}, ctxErr
-	}
-	return unverifiedClarification(clarified, err), nil
+	return agent.Intake(ctx, request)
 }
 
 func unverifiedClarification(first Result, cause error) Result {
@@ -70,12 +42,6 @@ func unverifiedClarification(first Result, cause error) Result {
 	return Result{
 		Reply: strings.TrimSpace(limitRunes(scopeProse(first.Reply), 3500-utf8.RuneCountInString(note)) + note),
 	}
-}
-
-func usableDiscussion(res Result) bool {
-	return res.Action != "" || strings.TrimSpace(res.Reply) != "" || res.ScopeRestatement != "" ||
-		res.ScopeUnchanged || len(res.PreflightEvidence) > 0 || res.DecisionMessageID != "" ||
-		len(res.MaterialIDs) > 0 || len(res.Artifacts) > 0
 }
 
 func limitRunes(text string, limit int) string {
@@ -98,16 +64,6 @@ func verificationOutcome(cause error) string {
 	default:
 		return "未完成"
 	}
-}
-
-// Summarize builds a draft against a snapshot using the authorization verified
-// by the Daemon. The agent never grants authorization itself.
-func Summarize(ctx context.Context, agent Agent, request Request, approvalMessageID, duplicateChoice string, duplicateNumber int) (Result, error) {
-	request.phase = phaseSummary
-	request.explicitBranch = request.ExplicitBranch
-	request.checkRepo = true
-	request.authority = summaryAuthority{messageID: approvalMessageID, choice: duplicateChoice, issueNumber: duplicateNumber}
-	return agent.Intake(ctx, request)
 }
 
 // ParseTargetBranch recognizes the existing first-line target branch command.

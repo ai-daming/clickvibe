@@ -8,7 +8,7 @@ metadata:
 
 # ClickVibe PR & Delivery Analyze
 
-Analyze the current PR or ClickVibe delivery facts and the exact reviewed code, then produce a structured, evidence-bound Chinese review report (and structured ClickVibe `ReviewVerdict` JSON when invoked by ClickVibe's `reviewer` role).
+Analyze the current PR, delivery evidence and exact candidate. Write an evidence-based review report in Chinese. In a ClickVibe reviewer turn, submit the formal decision through the tool, command or structured result supplied by the daemon. The chat reply can explain the outcome in natural language.
 
 Keep discovery and reporting read-only with respect to GitHub. GitHub review submission, commenting, approval, or merge require explicit policy/human authorization.
 

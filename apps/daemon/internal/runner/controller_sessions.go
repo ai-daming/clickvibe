@@ -26,15 +26,16 @@ const (
 )
 
 type actorOperation struct {
-	kind            string
-	ids             []int64
-	reply           chan workerResponse
-	cancel          context.CancelFunc
-	cancelAdmission context.CancelFunc
-	worker          *workerTurnDispatch
-	seedLead        bool
-	issueDigest     *string
-	done            chan struct{}
+	kind             string
+	ids              []int64
+	reply            chan workerResponse
+	cancel           context.CancelFunc
+	cancelAdmission  context.CancelFunc
+	worker           *workerTurnDispatch
+	seedLead         bool
+	issue            *workerIssueSnapshot
+	integrationBrief bool
+	done             chan struct{}
 }
 
 type actorStop struct {
@@ -355,7 +356,11 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 		if c.config.LeadIssueUnavailable {
 			initialPrompt = resumeLeadPrompt(c.config.Repo, c.task, c.config.Workspace.BaseSHA)
 		} else {
-			c.workerIssueDigest = c.config.VerificationIssueDigest
+			c.workerIssue = workerIssueSnapshot{digest: c.config.VerificationIssueDigest, text: c.config.WorkerIssueText}
+			if rt.latest == nil && len(messages) == 0 && c.config.DispatchPrompt != "" {
+				initialPrompt = c.config.DispatchPrompt
+				c.pendingIntegration = true
+			}
 		}
 	}
 	prompt, trigger, ids, interrupt := mailboxPrompt(messages, initialPrompt)
@@ -373,12 +378,12 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 			}
 		}
 	}
-	var refreshedDigest *string
+	var refreshedIssue *workerIssueSnapshot
 	if rt.actor.ID == c.leadID && !initial && c.config.LeadReplyContext != nil && hasHumanReply(messages) {
 		refreshCtx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
-		replyContext, digest := c.config.LeadReplyContext(refreshCtx)
+		replyContext, snapshot := c.config.LeadReplyContext(refreshCtx)
 		prompt += replyContext
-		refreshedDigest = digest
+		refreshedIssue = snapshot
 		cancel()
 	}
 	if rt.turn != nil {
@@ -391,10 +396,15 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 			return nil
 		}
 	}
+	includeIntegration := false
 	if rt.actor.ID == c.leadID {
-		digest := c.workerIssueDigest
-		if refreshedDigest != nil {
-			digest = *refreshedDigest
+		digest := c.workerIssue.digest
+		if refreshedIssue != nil {
+			digest = refreshedIssue.digest
+		}
+		if c.pendingIntegration && !initial && needsIntegrationBrief(messages) {
+			prompt += "\n\n" + leadIntegrationPrompt(c.config.Workspace.BaseSHA)
+			includeIntegration = true
 		}
 		prompt += c.leadWorkerHandoff(messages, digest)
 		// A recorded partial delivery changes what every later done verdict
@@ -428,7 +438,8 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 		}
 		err := c.launchTurn(rt, prompt, ids, initial, worker)
 		if err == nil && rt.operation != nil {
-			rt.operation.issueDigest = refreshedDigest
+			rt.operation.issue = refreshedIssue
+			rt.operation.integrationBrief = includeIntegration
 		}
 		return err
 	}
@@ -445,7 +456,8 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 		return ErrSteerUnsupported
 	})
 	rt.operation.worker = worker
-	rt.operation.issueDigest = refreshedDigest
+	rt.operation.issue = refreshedIssue
+	rt.operation.integrationBrief = includeIntegration
 	return nil
 }
 
@@ -809,15 +821,9 @@ func (rt *controllerActor) recordActivity(event SessionEvent) {
 func (c *TaskController) finishOperation(rt *controllerActor, operationErr error) error {
 	op := rt.operation
 	rt.operation = nil
-	if op.issueDigest != nil {
-		switch {
-		case operationErr == nil:
-			c.workerIssueDigest = *op.issueDigest
-		case errors.Is(operationErr, ErrSteerUnsupported), errors.Is(operationErr, ErrSessionIdle):
-			// The new Issue body was not delivered.
-		default:
-			c.workerIssueDigest = ""
-		}
+	c.settleWorkerIssue(op.issue, operationErr)
+	if op.integrationBrief && operationErr == nil {
+		c.pendingIntegration = false
 	}
 	eventErr := c.saveDriverIdentity(c.ctx, rt)
 	switch op.kind {
@@ -1172,7 +1178,7 @@ func (c *TaskController) applyStop(rt *controllerActor, event SessionEvent) erro
 		err = c.closeActor(c.ctx, rt)
 	case stop.interrupted:
 		if rt.turn != nil && c.config.WorkerChanges != nil {
-			rt.actor.ChangedFiles, _, _ = c.config.WorkerChanges(c.ctx, rt.actor, false, nil)
+			rt.actor.ChangedFiles, _ = c.config.WorkerChanges(c.ctx, rt.actor, false)
 		}
 		err = c.finishTurn(c.ctx, rt, event, store.ActorIdle, "worker_interrupted", func(tx *store.Tx) error {
 			return tx.DropWorkerMessages(c.task.ID, rt.actor.ID, stop.dropInputs)

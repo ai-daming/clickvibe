@@ -11,7 +11,8 @@ import (
 )
 
 type Task struct {
-	SpecInput *DiscoverySpec `json:"-"`
+	DiscoveryBody string         `json:"-"`
+	SpecInput     *DiscoverySpec `json:"-"`
 
 	ID                     string    `json:"id"`
 	IssueKey               string    `json:"issue_key"`
@@ -296,6 +297,19 @@ func (tx *Tx) insertTask(task Task, now time.Time) error {
 	rows, err := result.RowsAffected()
 	if err != nil {
 		return err
+	}
+	if strings.Contains(task.DiscoveryBody, "<!-- clickvibe-intake-create:") {
+		_, err := tx.Exec(`INSERT OR IGNORE INTO issue_bindings(issue_key,intake_id,linking,create_only,require_spec)
+			SELECT ?,id,1,COALESCE(json_extract(CAST(data AS TEXT),'$.create_only'),0),?
+			FROM intake_sessions
+			WHERE repo=? COLLATE NOCASE
+				AND json_extract(CAST(data AS TEXT),'$.create_dispatched_at')>0
+				AND length(json_extract(CAST(data AS TEXT),'$.create_marker'))>0
+				AND instr(char(10)||replace(?,char(13),'')||char(10),char(10)||json_extract(CAST(data AS TEXT),'$.create_marker')||char(10))>0
+				AND (json_extract(CAST(data AS TEXT),'$.create_body') IS NULL OR ? = json_extract(CAST(data AS TEXT),'$.create_body') || char(10)||char(10)||json_extract(CAST(data AS TEXT),'$.create_marker'))`, task.IssueKey, task.SpecInput != nil, task.Repo, task.DiscoveryBody, task.DiscoveryBody)
+		if err != nil {
+			return err
+		}
 	}
 	if task.SpecInput != nil {
 		if err := tx.discoverSpec(task, rows > 0); err != nil {

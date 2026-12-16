@@ -23,6 +23,7 @@ export interface Session {
   messages?: SessionMessage[]
   actions?: string[]
   spec_enabled?: boolean
+  unanalyzed_inputs?: number
   decisions?: Array<Partial<InputDecision> & { kind: string; basis: string; revoked_by?: string }>
   spec_status?: string
   spec_summary?: string
@@ -32,6 +33,21 @@ export interface Session {
   issue_url?: string
   error?: string
   runs?: Run[]
+}
+
+const TERMINAL = new Set(['completed', 'cancelled'])
+
+export function intakeRefreshInterval(session?: Session) {
+  if (!session) return false
+  if (!TERMINAL.has(session.status)) return 2000
+  if (session.create_only && !session.spec_enabled && session.spec_status === 'pending') {
+    return session.unanalyzed_inputs ? 2000 : false
+  }
+  return session.spec_status === 'pending' ||
+    session.spec_status === 'analyzing' ||
+    (session.spec_status === 'ready' && !session.create_only)
+    ? 2000
+    : false
 }
 
 export interface MessageAttachment {

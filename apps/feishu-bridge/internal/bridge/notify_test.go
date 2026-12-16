@@ -481,7 +481,7 @@ func TestReadyToMergeOutboxRendering(t *testing.T) {
 	if !ok || strings.TrimSpace(header) == "" {
 		t.Fatalf("control must be header + summary + prompt + link suffix: %q", control.Text)
 	}
-	if !strings.Contains(prompt, "/approve") || !strings.Contains(prompt, "「批准」") {
+	if !strings.Contains(prompt, "/approve") || !strings.Contains(prompt, "/merge") {
 		t.Fatalf("the scoped fixture prompt must advertise the approval commands: %q", prompt)
 	}
 
@@ -906,7 +906,7 @@ func TestReadyToMergeApprovalCommandGate(t *testing.T) {
 				}
 				if tc.wantApprove {
 					if !strings.Contains(surface, "仅项目管理员/合并审批人") ||
-						!strings.Contains(surface, "「批准」") || !strings.Contains(surface, "/approve") {
+						!strings.Contains(surface, "/merge") || !strings.Contains(surface, "/approve") {
 						t.Fatalf("approval guidance missing on a configured route: %q", surface)
 					}
 					continue
@@ -989,7 +989,7 @@ func assertApprovalWire(t *testing.T, wire string, wantTags []string, wantApprov
 		t.Fatalf("wire lost the rework affordance or the PR link: %.400q", wire)
 	}
 	if wantApprove {
-		if !strings.Contains(wire, "「批准」") || !strings.Contains(wire, "/approve") {
+		if !strings.Contains(wire, "/merge") || !strings.Contains(wire, "/approve") {
 			t.Fatalf("wire lost the approval commands: %.400q", wire)
 		}
 		return

@@ -412,7 +412,7 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		if len(mentions) > 0 {
 			approval := mergeReadyApprovalPrefix
 			if target != "" {
-				approval = "仅项目管理员/合并审批人可单独回复「批准」或 /approve，批准将改动合入上述受保护分支；"
+				approval = "仅项目管理员/合并审批人可单独回复/approve 或 /merge，批准将改动合入上述受保护分支；"
 			}
 			instructions = approval + instructions
 		}
@@ -603,7 +603,7 @@ const (
 	// audience mentioned natively) and names who may approve and by which
 	// standalone command. Degraded scopes therefore omit every approval
 	// command.
-	mergeReadyApprovalPrefix = "仅项目管理员/合并审批人可单独回复「批准」或 /approve 批准合并；"
+	mergeReadyApprovalPrefix = "仅项目管理员/合并审批人可单独回复/approve 或 /merge 批准合并；"
 	// mergeReadyPartialIntroHead opens the approval notice of a partial
 	// delivery; the Issue number and the agreed deferred evidence follow it.
 	mergeReadyPartialIntroHead = "✅ 本轮按部分交付完成，等待合并审批：合并后不关闭来源 Issue #"

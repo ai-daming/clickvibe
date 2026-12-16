@@ -464,7 +464,7 @@ func TestActorHotUpgradeAcrossDaemonRestart(t *testing.T) {
 
 	// The test (not the fake Lead) spawns the initial worker via the real CLI.
 	stdout, cmd := actorHotCLI(ctx, alias, env, "spawn", "--label", "impl",
-		"--task-file", filepath.Join(root, "impl.md"), "--files", "a.txt")
+		"--task-file", filepath.Join(root, "impl.md"))
 	actorHotRunCLI(t, cmd)
 	var impl runner.WorkerStatus
 	if err := json.Unmarshal(stdout.Bytes(), &impl); err != nil || impl.WorkerID == "" ||
@@ -537,7 +537,7 @@ func TestActorHotUpgradeAcrossDaemonRestart(t *testing.T) {
 	t.Cleanup(func() { _ = listener.Close() })
 	gapStatus, statusCmd := actorHotCLI(gapCtx, alias, env, "status", impl.WorkerID)
 	gapSpawn, spawnCmd := actorHotCLI(gapCtx, alias, env, "spawn", "--label", "second",
-		"--task-file", filepath.Join(root, "second.md"), "--files", "b.txt")
+		"--task-file", filepath.Join(root, "second.md"))
 	if err := statusCmd.Start(); err != nil {
 		t.Fatal(err)
 	}

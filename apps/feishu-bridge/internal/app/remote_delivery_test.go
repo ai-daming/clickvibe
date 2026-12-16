@@ -277,12 +277,11 @@ func deliveryFixture(t *testing.T, fm *deliveryFeishuMock, dm *deliveryDaemonMoc
 		bots[bot] = feishu.New(feishu.Options{AppID: "cli_" + bot, AppSecret: "local-test-secret", Domain: url})
 	}
 	a := &App{
-		Config:       &config.Config{Routes: routes},
-		Store:        db,
-		Routing:      routing,
-		Nodes:        map[string]*daemonclient.Client{"node-1": node},
-		Bots:         bots,
-		RemoteIntake: true,
+		Config:  &config.Config{Routes: routes},
+		Store:   db,
+		Routing: routing,
+		Nodes:   map[string]*daemonclient.Client{"node-1": node},
+		Bots:    bots,
 	}
 	return a, db
 }
@@ -465,7 +464,7 @@ func TestRemoteDeliveryRestartVerifiesBeforeReplay(t *testing.T) {
 
 	// Restart with evidence: the lost dispatch actually landed.
 	seeded := fm.seedReply("om_root1", "chat1", "file", `{"file_key":"fk_notes_md"}`)
-	restart := &App{Config: a.Config, Store: a.Store, Routing: a.Routing, Nodes: a.Nodes, Bots: a.Bots, RemoteIntake: true}
+	restart := &App{Config: a.Config, Store: a.Store, Routing: a.Routing, Nodes: a.Nodes, Bots: a.Bots}
 	if err := restart.pollOutbox(ctx); err != nil {
 		t.Fatalf("restart deliver: %v", err)
 	}
@@ -785,7 +784,7 @@ func TestRemoteDeliveryFailedArtifactAutoRetryOnce(t *testing.T) {
 	}
 
 	// Two-bot restart: nothing is resent and the retry is never repeated.
-	restart := &App{Config: a.Config, Store: a.Store, Routing: a.Routing, Nodes: a.Nodes, Bots: a.Bots, RemoteIntake: true}
+	restart := &App{Config: a.Config, Store: a.Store, Routing: a.Routing, Nodes: a.Nodes, Bots: a.Bots}
 	fm.mu.Lock()
 	before := fm.posts
 	fm2.mu.Lock()
@@ -865,7 +864,7 @@ func TestRemoteDeliveryAmbiguousSendVerifiesJournal(t *testing.T) {
 		t.Fatalf("legacy claim: %v %v", ok, err)
 	}
 	seeded := fm.seedReply("om_root1", "chat1", "text", `{"text":"正文二号"}`)
-	restart := &App{Config: a.Config, Store: a.Store, Routing: a.Routing, Nodes: a.Nodes, Bots: a.Bots, RemoteIntake: true}
+	restart := &App{Config: a.Config, Store: a.Store, Routing: a.Routing, Nodes: a.Nodes, Bots: a.Bots}
 	if err := restart.pollOutbox(ctx); err != nil {
 		t.Fatalf("restart deliver: %v", err)
 	}

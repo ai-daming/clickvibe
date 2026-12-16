@@ -44,9 +44,7 @@ func TestNativeIntakeConversationThroughCreate(t *testing.T) {
 prompt=$(cat)
 case "$CLICKVIBE_INTAKE_TOOLS/$prompt" in
  *'"name":"resume"'*'4. [当前批次] [需求提出人]'*) tool=resume; args='{}';;
- *report_duplicate*) tool=report_duplicate; args='{"number":0}';;
- *submit_draft*) tool=submit_draft; args='{"title":"留言板改用任务标签","goal":"有认证名字时保留名字","problem_evidence":"未起名时只显示编号","non_goals":"不改起名审批","acceptance_criteria":"没有标签时保留编号"}';;
- *create_issue*'3. [当前批次] [需求提出人]'*) tool=create_issue; args='{}';;
+ *create_issue*'3. [当前批次] [需求提出人]'*) search=$(curl -fsS -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_issues","arguments":{}}}' "$CLICKVIBE_LEAD_RPC") || exit 1; case "$search" in *19*) ;; *) exit 1;; esac; tool=create_issue; args='{"title":"留言板改用任务标签","problem_evidence":"未起名时只显示编号","non_goals":"不改起名审批","acceptance_criteria":"没有标签时保留编号","duplicate_issue":0}';;
  *propose_scope*) tool=propose_scope; args='{"scope":"认证名字、任务标签、编号依次回退"}';;
  *) exit 1;;
 esac

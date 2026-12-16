@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/intakeagent/protocol"
+	"github.com/google/uuid"
 )
 
 // Claude backend reuses the Codex stream bounds.
@@ -68,20 +69,14 @@ func claudeFailure(phase, cause string) error {
 // validation over the parsed result.
 func (a *ClaudeAgent) Intake(ctx context.Context, req Request) (Result, error) {
 	phase := "clarification"
-	if req.phase == phaseSummary {
-		phase = "summary"
-		if req.authority.messageID == "" {
-			return Result{}, claudeFailure(phase, "confirmed authority required")
-		}
-	}
 	protocols, err := protocol.LoadIntake(a.snapshots.skillsDir)
 	if err != nil {
 		return Result{}, claudeFailure(phase, "intake protocol unavailable")
 	}
 	var snap string
 	var cleanup func()
-	if req.checkRepo {
-		snap, cleanup, err = a.snapshots.prepareBranch(ctx, req.Repo, req.BaseBranch, req.GHConfigDir, req.explicitBranch)
+	if req.ConversationID != "" && req.phase == phaseDiscussion {
+		ctx, snap, cleanup, err = a.snapshots.prepareLead(ctx, req)
 	} else {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 90*time.Second)
@@ -101,7 +96,7 @@ func (a *ClaudeAgent) Intake(ctx context.Context, req Request) (Result, error) {
 	defer cleanup()
 
 	run := func(ctx context.Context) ([]byte, error) {
-		return a.invoke(ctx, phase, snap, req.checkRepo, req.reportProgress, req.Observe, func(scope *codexScope) []codexInput {
+		return a.invoke(ctx, phase, snap, leadDiscussion(req), req.reportProgress, req.Observe, func(scope *codexScope) []codexInput {
 			scoped, skipped, images := scope.attachments(req, a.attachmentDir)
 			prompt := buildIntakePrompt(scoped, skipped, protocols)
 			prompt += "\n仓库只读工具仅限 Read、Grep、Glob（仓库路径相对于快照根目录）。文本附件内容直接附在下文，截图作为图像直接提供。"
@@ -125,23 +120,8 @@ func (a *ClaudeAgent) Intake(ctx context.Context, req Request) (Result, error) {
 			return Result{}, claudeFailure(phase, "already_satisfied evidence is absent from the snapshot")
 		}
 	}
+	res.NativeLead = nativeLeadRef(ctx, "claude")
 	return res, nil
-}
-
-// Dedupe runs the narrow prompt over an empty scope; the only tool is
-// report_duplicate, and only a candidate decision is accepted.
-func (a *ClaudeAgent) Dedupe(ctx context.Context, req DedupeRequest) (DedupeResult, error) {
-	const phase = "dedupe"
-	snap, cleanup, err := emptyIntakeScope()
-	if err != nil {
-		return DedupeResult{}, claudeFailure(phase, "temporary scope unavailable")
-	}
-	defer cleanup()
-	return runDedupeResult(ctx, req, func(ctx context.Context) ([]byte, error) {
-		return a.invoke(ctx, phase, snap, false, nil, req.Observe, func(*codexScope) []codexInput {
-			return []codexInput{{Type: "text", Text: buildDedupePrompt(req)}}
-		})
-	})
 }
 
 // resolveCredentials selects the provider endpoint and credential. With a
@@ -295,7 +275,21 @@ func (a *ClaudeAgent) invoke(ctx context.Context, phase, snap string, withTools 
 		return nil, claudeFailure(phase, "attachment image unavailable")
 	}
 
+	journal, err := leadFrom(ctx).journal(home, "claude", leadThreadTools(ctx))
+	if err != nil {
+		return nil, claudeFailure(phase, "session journal unavailable")
+	}
 	args := claudeArgs(withTools, a.model, mcpConfig, defs)
+	sessionID := ""
+	if journal != nil {
+		sessionID = journal.id
+		if sessionID == "" {
+			sessionID = uuid.NewString()
+			args = replaceClaudeArg(args, "--no-session-persistence", "--session-id", sessionID)
+		} else {
+			args = replaceClaudeArg(args, "--no-session-persistence", "--resume", sessionID)
+		}
+	}
 	cmd := codexCommand(ctx, bin, snap, env, args...)
 	inR, inW, err := os.Pipe()
 	if err != nil {
@@ -350,6 +344,11 @@ func (a *ClaudeAgent) invoke(ctx context.Context, phase, snap string, withTools 
 		return nil, err
 	}
 	if parseErr == nil {
+		if journal != nil {
+			if err := journal.save(sessionID); err != nil {
+				return nil, claudeFailure(phase, "session journal unavailable")
+			}
+		}
 		return out, nil
 	}
 	// Static causes only: CLI stderr and provider-controlled text are
@@ -640,8 +639,33 @@ func claudeToolsAllowed(tools []string, allowed map[string]bool) bool {
 const (
 	claudeMCPBodyLimit      = claudeEventLimit
 	claudeMCPHeaderLimit    = 16 << 10
-	claudeMCPRequestTimeout = 10 * time.Second
+	claudeMCPRequestTimeout = 2 * time.Minute
 )
+
+func replaceClaudeArg(args []string, oldFlag, newFlag, sessionID string) []string {
+	out := make([]string, 0, len(args)+1)
+	replaced := false
+	for _, arg := range args {
+		if !replaced && arg == oldFlag {
+			out = append(out, newFlag, sessionID)
+			replaced = true
+			continue
+		}
+		out = append(out, arg)
+	}
+	if !replaced {
+		out = append(out, newFlag, sessionID)
+	}
+	return out
+}
+
+func claudeMCPTimeout(tool string) time.Duration {
+	timeout := claudeMCPRequestTimeout
+	if tool == "inspect_repo" && gitFetchTimeout+30*time.Second > timeout {
+		timeout = gitFetchTimeout + 30*time.Second
+	}
+	return timeout
+}
 
 type claudeMCPServer struct {
 	ctx  context.Context
@@ -675,7 +699,7 @@ func startClaudeMCP(ctx context.Context, defs []toolDefinition) (*claudeMCPServe
 		Handler:           http.HandlerFunc(m.handle),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      10 * time.Second,
+		WriteTimeout:      gitFetchTimeout + time.Minute,
 		IdleTimeout:       10 * time.Second,
 		MaxHeaderBytes:    claudeMCPHeaderLimit,
 	}
@@ -751,8 +775,6 @@ func (m *claudeMCPServer) handle(w http.ResponseWriter, r *http.Request) {
 		writeClaudeRPC(w, id, nil, &claudeRPCError{Code: -32600, Message: "invalid request"})
 		return
 	}
-	hctx, cancel := context.WithTimeout(m.ctx, claudeMCPRequestTimeout)
-	defer cancel()
 	switch req.Method {
 	case "notifications/initialized":
 		w.WriteHeader(http.StatusAccepted)
@@ -786,12 +808,24 @@ func (m *claudeMCPServer) handle(w http.ResponseWriter, r *http.Request) {
 		if len(args) == 0 {
 			args = []byte("{}")
 		}
-		if err := recordTool(hctx, params.Name, args); err != nil {
-			writeClaudeRPC(w, id, nil, &claudeRPCError{Code: -32602, Message: "intake tool rejected"})
+		hctx, cancel := context.WithTimeout(m.ctx, claudeMCPTimeout(params.Name))
+		defer cancel()
+		stop := context.AfterFunc(r.Context(), cancel)
+		defer stop()
+		result, err := executeTool(hctx, params.Name, args)
+		if err != nil {
+			if !isImmediateReadTool(params.Name) {
+				writeClaudeRPC(w, id, nil, &claudeRPCError{Code: -32602, Message: "intake tool rejected"})
+				return
+			}
+			writeClaudeRPC(w, id, map[string]any{
+				"content": []map[string]any{{"type": "text", "text": leadReadToolFailureText}},
+				"isError": true,
+			}, nil)
 			return
 		}
 		writeClaudeRPC(w, id, map[string]any{
-			"content": []map[string]any{{"type": "text", "text": "ok"}},
+			"content": []map[string]any{{"type": "text", "text": result}},
 			"isError": false,
 		}, nil)
 	default:

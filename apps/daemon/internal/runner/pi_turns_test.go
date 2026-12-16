@@ -219,7 +219,7 @@ func spawnPiWorker(t *testing.T, c *TaskController, label string) WorkerStatus {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	status, err := c.Spawn(ctx, WorkerSpec{Label: label, Prompt: label + " assignment", TargetFiles: []string{label}})
+	status, err := c.Spawn(ctx, WorkerSpec{Label: label, Prompt: label + " assignment"})
 	if err != nil {
 		t.Fatal(err)
 	}

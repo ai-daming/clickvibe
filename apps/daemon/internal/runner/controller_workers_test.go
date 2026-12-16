@@ -47,7 +47,7 @@ func TestWorkerPersonalSpaceSurvivesCloseAndRecall(t *testing.T) {
 	driver.finish(t, "done")
 	harness.awaitActor(t, first.WorkerID, store.ActorIdle)
 	harness.awaitLeadMailboxEmpty(t)
-	spec := WorkerSpec{Identity: first.Identity, Label: "second", Prompt: "next assignment", TargetFiles: []string{"second.go"}}
+	spec := WorkerSpec{Identity: first.Identity, Label: "second", Prompt: "next assignment"}
 	if _, err := harness.c.Spawn(harness.ctx, spec); err == nil {
 		t.Fatal("same identity admitted before closing the old assignment")
 	}
@@ -83,6 +83,37 @@ func TestWorkerPersonalSpaceSurvivesCloseAndRecall(t *testing.T) {
 	if other.Identity == first.Identity || nextValue(t, harness.ctx, otherDriver.starts).Env["CLICKVIBE_WORKER_HOME"] == home {
 		t.Fatal("same label reused another Worker's identity")
 	}
+}
+
+func TestControllerWorkersWithoutPathsRunConcurrently(t *testing.T) {
+	h := newControllerHarness(t, time.Hour)
+	lead := nextValue(t, h.ctx, h.lead)
+	nextValue(t, h.ctx, lead.initial)
+
+	spawn := func(label string) (WorkerStatus, *mockSession) {
+		status, err := h.c.Spawn(h.ctx, WorkerSpec{Label: label, Prompt: "implement " + label})
+		if err != nil || status.State != store.ActorRunning {
+			t.Fatalf("spawn %s without assigned paths: %+v (%v)", label, status, err)
+		}
+		driver := nextValue(t, h.ctx, h.worker)
+		nextValue(t, h.ctx, driver.initial)
+		return status, driver
+	}
+	first, _ := spawn("first")
+	second, _ := spawn("second")
+	for _, id := range []string{first.WorkerID, second.WorkerID} {
+		if _, err := h.db.ActiveActorTurn(h.ctx, h.task.ID, id); err != nil {
+			t.Fatalf("worker %s is not concurrently active: %v", id, err)
+		}
+	}
+
+	h.apply(t, "cancel", "")
+	exit := nextValue(t, h.ctx, h.exit)
+	if exit.err != nil || !exit.outcome.Cancelled {
+		t.Fatalf("cancel: %+v", exit)
+	}
+	h.awaitActor(t, first.WorkerID, store.ActorClosed)
+	h.awaitActor(t, second.WorkerID, store.ActorClosed)
 }
 
 func TestWorkerPersonalSpaceRejectsRedirectedHome(t *testing.T) {
@@ -167,7 +198,7 @@ func TestWorkerAdmissionRejectsUnseenReplyAndAllowsRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	nextValue(t, h.ctx, lead.rejected)
-	if _, err := h.c.Spawn(h.ctx, WorkerSpec{Label: "Stale plan", Prompt: "Implement stale plan", TargetFiles: []string{"new.txt"}}); !errors.Is(err, errUndeliveredLeadInput) {
+	if _, err := h.c.Spawn(h.ctx, WorkerSpec{Label: "Stale plan", Prompt: "Implement stale plan"}); !errors.Is(err, errUndeliveredLeadInput) {
 		t.Fatalf("spawn with unseen input: %v", err)
 	}
 	for _, worker := range []WorkerStatus{idle, active} {
@@ -210,12 +241,12 @@ func TestWorkerReplacementRequiresFreshCommandAfterLeadInput(t *testing.T) {
 	const stop = "Stop before starting the replacement turn."
 	h := newControllerHarness(t, time.Minute, func(h *controllerHarness) {
 		h.c.config.Answer = func(*store.Tx, leadResult) error { return nil }
-		h.c.config.WorkerChanges = func(ctx context.Context, _ store.Actor, success bool, _ []PeerScope) ([]string, []string, error) {
+		h.c.config.WorkerChanges = func(ctx context.Context, _ store.Actor, success bool) ([]string, error) {
 			// An admitted interrupt can finish just as a new human reply arrives.
 			if success {
-				return nil, nil, nil
+				return nil, nil
 			}
-			return nil, nil, dialogueReply(ctx, h.db, h.task.ID, stop)
+			return nil, dialogueReply(ctx, h.db, h.task.ID, stop)
 		}
 	})
 	lead := nextValue(t, h.ctx, h.lead)
@@ -925,7 +956,7 @@ func testWorkerPiFallbackFailure(t *testing.T, primaryBody, backupBody, primaryC
 	c, db, task := startPiFallbackController(t, cli, ds)
 
 	spawnCtx, stopSpawn := context.WithTimeout(t.Context(), 5*time.Second)
-	status, err := c.Spawn(spawnCtx, WorkerSpec{Label: "fallback", Prompt: "Use the model fixture.", TargetFiles: []string{"fallback"}})
+	status, err := c.Spawn(spawnCtx, WorkerSpec{Label: "fallback", Prompt: "Use the model fixture."})
 	stopSpawn()
 	if err != nil || status.State != store.ActorRunning {
 		t.Fatalf("spawned %+v: %v", status, err)
@@ -1129,7 +1160,7 @@ func TestWorkerPiFallbackSuccessSharedCooldownAndExpiry(t *testing.T) {
 	c, db, task := startPiFallbackController(t, cli, ds)
 	spawn := func(label string) store.Actor {
 		spawnCtx, stopSpawn := context.WithTimeout(t.Context(), 5*time.Second)
-		status, err := c.Spawn(spawnCtx, WorkerSpec{Label: label, Prompt: "Use the model fixture.", TargetFiles: []string{label}})
+		status, err := c.Spawn(spawnCtx, WorkerSpec{Label: label, Prompt: "Use the model fixture."})
 		stopSpawn()
 		if err != nil || status.State != store.ActorRunning {
 			t.Fatalf("spawned %+v: %v", status, err)
@@ -1269,7 +1300,7 @@ func TestWorkerPiFallbackTurnTimeoutStopsAndFreesSlot(t *testing.T) {
 	})
 
 	spawnCtx, stopSpawn := context.WithTimeout(t.Context(), 5*time.Second)
-	status, err := c.Spawn(spawnCtx, WorkerSpec{Label: "timeout", Prompt: "Use the model fixture.", TargetFiles: []string{"timeout"}})
+	status, err := c.Spawn(spawnCtx, WorkerSpec{Label: "timeout", Prompt: "Use the model fixture."})
 	stopSpawn()
 	if err != nil || status.State != store.ActorRunning {
 		t.Fatalf("spawned %+v: %v", status, err)
@@ -1312,7 +1343,7 @@ func TestWorkerPiFallbackTurnTimeoutStopsAndFreesSlot(t *testing.T) {
 	// completes through the same single PiTurns slot.
 	close(release)
 	spawnCtx2, stopSpawn2 := context.WithTimeout(t.Context(), 30*time.Second)
-	nextStatus, err := c.Spawn(spawnCtx2, WorkerSpec{Label: "timeout-next", Prompt: "Use the model fixture.", TargetFiles: []string{"timeout-next"}})
+	nextStatus, err := c.Spawn(spawnCtx2, WorkerSpec{Label: "timeout-next", Prompt: "Use the model fixture."})
 	stopSpawn2()
 	if err != nil || nextStatus.State != store.ActorRunning {
 		t.Fatalf("fresh spawn %+v: %v", nextStatus, err)

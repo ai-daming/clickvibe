@@ -250,14 +250,12 @@ func (s *Service) handleNeedsInputReply(ctx context.Context, binding *store.Bind
 // discussion to the Lead against the current approval attention.
 func (s *Service) handleReadyToMergeReply(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
-	if isApprovalWord(msg.Text) {
-		if hasGuardDisqualifier(msg) && !strings.HasPrefix(strings.TrimSpace(msg.Text), "/") {
+	if isMergeCommand(msg.Text) {
+		if hasGuardDisqualifier(msg) {
 			return s.enqueueRecovery(ctx, binding, route, msg, &detail,
 				"任务正在等待合并确认，进展会在本话题同步。", "phase-guidance")
 		}
-		if !hasGuardDisqualifier(msg) {
-			return s.approveReadyToMerge(ctx, binding, route, msg, client, detail)
-		}
+		return s.approveReadyToMerge(ctx, binding, route, msg, client, detail)
 	}
 	if payload, ok := slashPayload(msg.Text, "/reply"); ok {
 		if !validAttention(detail.Attention, detail.ID, kindReadyToMerge) {

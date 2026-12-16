@@ -60,7 +60,8 @@ type IntakeInput struct {
 	DeliveryState string `json:"delivery_state,omitempty"`
 	// CreateOnly marks a confirm that only creates the Issue without
 	// starting execution. Optional; ordinary inputs omit it.
-	CreateOnly bool `json:"create_only,omitempty"`
+	CreateOnly     bool `json:"create_only,omitempty"`
+	MentionsOthers bool `json:"mentions_others,omitempty"`
 	// ParentMessageID carries the Feishu reply/quote target of the source
 	// message as platform-side quote evidence. An ordinary thread reply
 	// answers the routed topic root itself, so senders normalize that case to

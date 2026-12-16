@@ -208,11 +208,10 @@ func materialAppFixture(t *testing.T, feishuSrv, daemonSrv string) (*App, config
 	node := daemonclient.New("node-1", daemonSrv, "test-token", nil)
 	route := config.Route{Bot: "bot", ChatID: "chat", Repo: "example/project", AllowIntake: true}
 	a := &App{
-		Config:       &config.Config{Routes: []config.Route{route}},
-		Store:        db,
-		Routing:      map[string]*daemonclient.Client{route.Repo: node},
-		Bots:         map[string]*feishu.Client{"bot": feishu.New(feishu.Options{AppID: "cli_mat", AppSecret: "local-test-secret", Domain: feishuSrv})},
-		RemoteIntake: true,
+		Config:  &config.Config{Routes: []config.Route{route}},
+		Store:   db,
+		Routing: map[string]*daemonclient.Client{route.Repo: node},
+		Bots:    map[string]*feishu.Client{"bot": feishu.New(feishu.Options{AppID: "cli_mat", AppSecret: "local-test-secret", Domain: feishuSrv})},
 	}
 	return a, route, db
 }

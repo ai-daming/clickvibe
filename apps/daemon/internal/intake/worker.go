@@ -30,6 +30,7 @@ type IssueClient interface {
 
 type WorkerOptions struct {
 	Agent         intakeagent.Agent
+	ResolveLead   func(config.Repo) (intakeagent.Agent, string, string, string, error)
 	GitHub        IssueClient
 	Scan          func(string)
 	AttachmentDir string
@@ -40,6 +41,24 @@ type WorkerOptions struct {
 	AgentBackend  string
 	AgentProvider string
 	AgentModel    string
+}
+
+func (o WorkerOptions) forRepo(repo config.Repo) (WorkerOptions, error) {
+	if o.ResolveLead == nil {
+		return o, nil
+	}
+	agent, backend, provider, model, err := o.ResolveLead(repo)
+	if err != nil {
+		return o, err
+	}
+	if agent == nil {
+		return o, errors.New("Lead agent is not configured")
+	}
+	o.Agent = agent
+	o.AgentBackend = backend
+	o.AgentProvider = provider
+	o.AgentModel = model
+	return o, nil
 }
 
 func admitting(ctx context.Context, o WorkerOptions) bool {
@@ -57,7 +76,7 @@ func admitting(ctx context.Context, o WorkerOptions) bool {
 // bounds model work separately from execution task slots. The owner joins Run
 // before closing the database.
 func (s *Service) Run(ctx context.Context, o WorkerOptions) {
-	if o.Agent == nil || o.GitHub == nil {
+	if o.GitHub == nil || (o.Agent == nil && o.ResolveLead == nil) {
 		return
 	}
 	ticker := time.NewTicker(500 * time.Millisecond)
@@ -96,7 +115,26 @@ func (s *Service) runDue(ctx context.Context, o WorkerOptions) {
 					return nil
 				})
 			} else {
-				err = s.executeIntake(ctx, o, row, r)
+				opts := o
+				needAgent := r.Pending == pendingDiscussion || (r.Pending == pendingSummary && r.LeadDraft == nil && !(hasCreateJournal(r) && createJournalMatchesApproval(r))) || (r.IssueKey != "" && !r.SpecEnabled)
+				if o.ResolveLead != nil && r.Status != statusWriteUnknown && needAgent {
+					repo, resolveErr := s.Resolve(ctx, row.Repo)
+					if resolveErr == nil {
+						opts, resolveErr = o.forRepo(repo)
+					}
+					if resolveErr != nil {
+						err = s.failRead(ctx, row, "读取 Lead 配置", resolveErr, false)
+						if err != nil {
+							slog.Warn("save intake failure", "intake", row.ID, "cause", github.SummarizeDiagnostic(err.Error()))
+						}
+						continue
+					}
+				}
+				if r.IssueKey != "" && !r.SpecEnabled && r.Status == statusCompleted {
+					err = s.runLinkedDiscussion(ctx, opts, row, r)
+				} else {
+					err = s.executeIntake(ctx, opts, row, r)
+				}
 			}
 		}
 		if err != nil && ctx.Err() == nil && !errors.Is(err, store.ErrConflict) {
@@ -131,13 +169,14 @@ func (s *Service) mutateTx(ctx context.Context, expected store.IntakeRow, update
 		if err := update(tx, &row, &r); err != nil {
 			return err
 		}
-		if r.SpecEnabled && !r.Writing && r.Status != statusWriteUnknown {
+		if !r.Writing && r.Status != statusWriteUnknown {
+			pending := r.Buffered
 			if err := r.settleSupplements(&row); err != nil {
 				return err
 			}
 			if !wasLinked && r.IssueKey != "" {
 				r.SpecRevision = max(1, r.SpecRevision)
-				err := tx.BindSpec(r.IssueKey, r.ID, r.SpecRevision, r.CreateOnly)
+				err := tx.BindIssue(r.IssueKey, r.ID, r.SpecRevision, r.CreateOnly, r.SpecEnabled)
 				if r.IssueReused && errors.Is(err, store.ErrConflict) {
 					resetReusedIssue(&r, &row)
 				} else if err != nil {
@@ -145,6 +184,18 @@ func (s *Service) mutateTx(ctx context.Context, expected store.IntakeRow, update
 				} else {
 					r.SpecStatus = store.SpecPending
 					r.SpecSummary = "已关联 Issue，等待准入和依赖核对，尚未启动实施。"
+					if !r.SpecEnabled {
+						if r.CreateOnly {
+							r.SpecSummary = "仅建单，未启动实施。"
+						}
+						for _, item := range pending {
+							if err := tx.QueueSupplement(r.IssueKey, r.ID, item.Input.ID, linkedSupplementText(item.Input)); err != nil {
+								return err
+							}
+							r.UnanalyzedInputs++
+							row.NextAt = nowMilli()
+						}
+					}
 				}
 			}
 		}

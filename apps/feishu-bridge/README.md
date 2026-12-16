@@ -7,11 +7,11 @@ ClickVibe 的飞书需求入口与人机反馈桥接：一个独立运行的 Go 
 - **飞书 WebSocket 长连接接入**：使用飞书官方发布的能力，无需公网 IP/域名/Webhook。完整的飞书开放平台权限清单与一键批量导入 JSON 见 [docs/design/feishu-bot-setup.md](../../docs/design/feishu-bot-setup.md)（核心需开 `im.message.receive_v1` 长连接事件及 `im:message`、`im:message:send_as_bot`、`im:message.group_msg`、`im:resource`、`im:message.reactions:write_only`、`im:chat:readonly`）。
 - **防自回环 / 防重放**：`sender_type == "app"` 与 Bot 自身 open_id 的消息直接丢弃；所有事件按 `event_id`/`message_id` 在底层 SQLite 表 **`inbound_events`** 中原子去重（状态查询/排障可直接查该表）。
 - **收到回执**：群里 @点点，或在点点接手的需求、任务话题里发言，收到后会在原消息上加一个 `OK`。后续卡片和正文提供处理进度与答复。
-- **多轮需求收集（Intake）**：群内 @Bot 开话题，文字 / 图文混排 / 截图 / 文件附件均支持；按话题串行 + 防抖合并，只读代码预研 + 截图转述，查重后幂等建 GitHub Issue。运行时默认 Pi 模型为 **`zai/glm-5.3-flash`**（`intake_agent.model`）。
+- **多轮需求讨论**。在群内 @Bot 开话题，可继续发送文字、截图和文件。Bridge 将消息和送达回执交给仓库所属的 Daemon，由仓库 Lead 讨论、查仓和请求建单。
 - **需求处理进度**：Pi 开始查阅仓库或处理超过 20 秒时，点点在原话题发一张共享卡片。工具动作和思考摘要陆续更新到同一张卡，等待时显示用时。完成后自动收起处理过程，卡片正文显示最终回复或 Issue 链接。
 - **绝不重复建单 / 绝不重复建话题**：建单前先落库 `promoting`；中断后转 `promotion_unknown` 等待人工核对；拿到 Issue 号后先写 `thread_bindings` 再唤醒 Daemon。
-- **下游反馈通路**：订阅 Daemon SSE（`Last-Event-ID` 断点续传），按 quiet/compact/verbose 三档把进展推回话题，并把话题内回复翻译为 Daemon Control API（reply/steer/actions），短审批词精确匹配防误伤。
-- **绑定话题交互**：等待答复时，普通文字（含问句）和 `/reply <答复>` 都提交到当前开放待办。其他阶段按精确指令和审批词处理，普通文字收到阶段提示与可用指令。批准、恢复、收尾和取消受权限、消息形态和阶段约束。旧配置的 `front_desk_report_dirs` 已弃用，保留解析兼容。
+- **下游反馈通路**。订阅 Daemon SSE，按 quiet/compact/verbose 三档把进展推回话题。
+- **绑定话题交互**。任务获准开工前，补充消息留在原需求会话。执行和等待答复时可直接回复 Lead。合并由有权限的管理员使用 `/approve` 或 `/merge` 明确确认。
 - **话题内取消**：排队或等待依赖时，`/cancel` 只提供进展提示，自然语言仍可查询任务。对账阶段由项目管理员使用有效的 attention ID 和版本执行取消，Daemon 核对未收尾的执行进程。
 - **发送幂等 outbox**：事件驱动的飞书通知走 outbox 表 + 稳定语义键 + 客户端生成 UUID；超过 **55 分钟** 未确认自动 park，绝不重复刷屏。parked 的条目不阻塞其他话题的投递。
 - **工作时段注意力汇总（可选，默认关闭）**：按顶层可选 `attention_reminder` 策略，在每个触发窗口内只读扫描各 route 对应 daemon 的未关闭 open attention，仅当存在超过最小滞留时长的阻塞任务时，在该 route 的群会话发送 **一张** Schema 2.0 汇总卡片（含任务标识、人工阶段、滞留时长、同仓库安全 GitHub Issue/PR 双链接、恒展示的下游 `waiting_deps` 阻塞计数、独立的部分可见性告知与溢出计数、收尾指路行；无任何变更指令，无空日报）。详见下文 [工作时段注意力汇总](#工作时段注意力汇总attention_reminder)。

@@ -32,7 +32,7 @@ func (a *observeAgent) Intake(ctx context.Context, req intakeagent.Request) (int
 		return intakeagent.Result{}, a.intakeErr
 	}
 	if a.result != nil {
-		return *a.result, nil
+		return leadFixtureDraft(ctx, req, *a.result)
 	}
 	return intakeagent.Result{Intent: intakeagent.IntentUnclear, Reply: "请补充目标分支"}, nil
 }
@@ -98,7 +98,7 @@ func approveSummary(t *testing.T, s *Service, session Session) store.IntakeRow {
 }
 
 func summaryDraft() *intakeagent.Draft {
-	return &intakeagent.Draft{Title: "新增项目筛选", Goal: "支持按项目筛选", AcceptanceCriteria: "- 列表可按项目筛选"}
+	return &intakeagent.Draft{Title: "新增项目筛选", Goal: "支持按项目筛选", AcceptanceCriteria: "- 列表可按项目筛选", ProblemEvidence: "列表缺少筛选", NonGoals: "不更改权限"}
 }
 
 func TestIntakeRunTelemetryPersistsClarifyAttemptWithUsage(t *testing.T) {
@@ -172,19 +172,19 @@ func TestIntakeRunTelemetryCoversDedupeAndPropagatesRowToCreate(t *testing.T) {
 	session := seedFeishu(t, s, "acme/app", "chat/root", nil)
 	approveSummary(t, s, session)
 	tokensIn := 10
-	var sawDedupe bool
+	var intakeCalls int
 	complete := intakeagent.Result{Intent: intakeagent.IntentComplete, Draft: summaryDraft()}
 	agent := &observeAgent{result: &complete, intake: func(req intakeagent.Request) {
-		req.Observe(intakeagent.Observation{Stage: "summary"})
+		intakeCalls++
+		req.Observe(intakeagent.Observation{Stage: "clarification", Model: "glm-lead", TokensIn: &tokensIn})
 	}, dedupe: func(req intakeagent.DedupeRequest) {
-		sawDedupe = req.Observe != nil
-		req.Observe(intakeagent.Observation{Stage: "dedupe", Model: "glm-dedupe", TokensIn: &tokensIn})
+		t.Error("dedupe should not be called under new protocol")
 	}}
 	gh := &observeGitHub{issues: []github.IntakeIssue{{Number: 3, Title: "旧的筛选需求", URL: "https://github.com/acme/app/issues/3", State: "open"}}}
 	s.runDue(t.Context(), observeOptions(agent, gh))
 	_, r := loadIntakeRecord(t, db, session.ID)
-	if !sawDedupe {
-		t.Fatal("dedupe request carried no observation callback")
+	if intakeCalls != 1 {
+		t.Fatalf("expected exactly one Agent.Intake call, got %d", intakeCalls)
 	}
 	if r.Status != statusCompleted || r.IssueKey != "acme/app#7" {
 		t.Fatalf("create path broke under propagated row: status=%s issue=%s", r.Status, r.IssueKey)
@@ -196,12 +196,12 @@ func TestIntakeRunTelemetryCoversDedupeAndPropagatesRowToCreate(t *testing.T) {
 			t.Fatalf("run not settled: %+v", run)
 		}
 	}
-	if len(phases) != 2 || phases[0] != runPhaseSummary || phases[1] != runPhaseDedupe {
+	if len(phases) != 1 || phases[0] != runPhaseClarify {
 		t.Fatalf("unexpected run phases: %v", phases)
 	}
-	last := r.Runs[1]
-	if last.ActualModel != "glm-dedupe" || last.TokensIn == nil || *last.TokensIn != 10 || last.TokensOut != nil {
-		t.Fatalf("dedupe usage partially reported not preserved: %+v", last)
+	last := r.Runs[0]
+	if last.ActualModel != "glm-lead" || last.TokensIn == nil || *last.TokensIn != 10 || last.TokensOut != nil {
+		t.Fatalf("clarification usage partially reported not preserved: %+v", last)
 	}
 }
 

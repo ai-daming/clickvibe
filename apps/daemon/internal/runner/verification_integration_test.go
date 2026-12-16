@@ -100,7 +100,7 @@ func TestWorkerVerificationIntegrationWithRealWorktrees(t *testing.T) {
 	})
 	leadSession := nextValue(t, h.ctx, h.lead)
 	nextValue(t, h.ctx, leadSession.initial)
-	worker, err := h.c.Spawn(h.ctx, WorkerSpec{Label: "unit", Prompt: "implement unit", TargetFiles: []string{"check.sh"}})
+	worker, err := h.c.Spawn(h.ctx, WorkerSpec{Label: "unit", Prompt: "implement unit"})
 	if err != nil || worker.State != store.ActorRunning {
 		t.Fatalf("spawned %+v: %v", worker, err)
 	}
@@ -264,8 +264,12 @@ func TestWorkerVerificationIntegrationWithRealWorktrees(t *testing.T) {
 	// independent Manual evidence already specified by the Issue contract.
 	gitT(t, lead, "reset", "--hard", candidate)
 	remote.pr.HeadSHA = candidate
-	engine.Agent = fakeRole(func(_ context.Context, _ AgentRequest, _ Hooks) (Result, error) {
-		return Result{Text: fmt.Sprintf(`{"decision":"APPROVE","baseline":%q,"breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"fixture approval"}`, candidate)}, nil
+	engine.Agent = fakeRole(func(_ context.Context, req AgentRequest, _ Hooks) (Result, error) {
+		decision := fmt.Sprintf(`{"decision":"APPROVE","baseline":%q,"breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"fixture approval"}`, candidate)
+		if err := review.SaveDecision(req.WorkDir, req.reviewDecisionFile, []byte(decision), false); err != nil {
+			return Result{}, err
+		}
+		return Result{Text: "Reviewed the candidate."}, nil
 	})
 	if err := engine.review(ctx, &task, repo); err != nil {
 		t.Fatal(err)
@@ -316,7 +320,7 @@ func TestLeadVerificationLedgerFailureDoesNotBlockWorkerWake(t *testing.T) {
 	h := newControllerHarness(t, time.Minute)
 	lead := nextValue(t, h.ctx, h.lead)
 	nextValue(t, h.ctx, lead.initial)
-	worker, err := h.c.Spawn(h.ctx, WorkerSpec{Label: "unit", Prompt: "run unit", TargetFiles: []string{"check.sh"}})
+	worker, err := h.c.Spawn(h.ctx, WorkerSpec{Label: "unit", Prompt: "run unit"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -511,7 +515,7 @@ func TestWorkerArtifactRetentionSurvivesWorktreeRemoval(t *testing.T) {
 	})
 	leadSession := nextValue(t, h.ctx, h.lead)
 	nextValue(t, h.ctx, leadSession.initial)
-	worker, err := h.c.Spawn(h.ctx, WorkerSpec{Label: "unit", Prompt: "implement unit", TargetFiles: []string{"check.sh"}})
+	worker, err := h.c.Spawn(h.ctx, WorkerSpec{Label: "unit", Prompt: "implement unit"})
 	if err != nil || worker.State != store.ActorRunning {
 		t.Fatalf("spawned %+v: %v", worker, err)
 	}

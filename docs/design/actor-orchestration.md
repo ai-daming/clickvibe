@@ -1,6 +1,8 @@
 # `apps/daemon` 架构重构设计：Actor + Mailbox + 全双工调度（废除 `cv-worker wait`）
 
-启用 `require_spec` 的项目在首次实施前完成 [独立规格分析](intake.md#规格交接与恢复)。分析不占用执行名额；等待用户答复不创建 Worker。首次派工固定规格代次，Lead 和 Reviewer 从存储读取同一份验收映射；按任务分工提供必要证据，不整体转发会话材料。派工后的补充仍走既有人工回复与 Lead 信箱。
+用户在飞书或 Web 直接与项目 Lead 讨论。启用 `require_spec` 时，由 Lead 在首次实施前完成[设计与验收记录](intake.md#规格交接与恢复)。分析不占用执行名额；等待用户答复不创建 Worker。首次派工固定规格代次，Lead 和 Reviewer 从存储读取同一份验收映射；按任务分工提供必要证据，不整体转发会话材料。派工后的补充仍走既有人工回复与 Lead 信箱。
+
+Reviewer 在独立检出目录核对冻结的提交。Codex 使用 `submit_review`，Claude Code 使用原生结构化结果，其他后端通过本轮的 `worker review` 命令提交审查结论和自然语言报告。Daemon 核对回执、实际 HEAD 和基线，恢复时按原回合的协议读取已有记录。已保存的历史审查可按原提交回放。旧回合没有正式提交通道且尚未保存结论时，需要重新审查。旧审查不能批准新的候选提交。
 
 > **文档定位**：`apps/daemon` 调度与执行层的“一步到位”重构规格书，替代 [daemon.md](./daemon.md) 中原有的“一次性进程 + `cv-worker wait` 同步阻塞 + `leadLease` 强杀”设计。\
 > **实施定位**：当前处于开发阶段、无历史包袱，不保留过渡态兼容层，直接按本规格一次性落地。
@@ -251,8 +253,8 @@ Daemon 管理任务状态、执行进程与远端副作用。Lead 在任务启�
    每次 Worker 结束 turn（`idle` / `failed` / `stalled`），Daemon 投递给 Lead 的事件必须同时包含：
    - 触发事件的 Worker 详情：`worker_id`, `label`, `state`, `worktree_path`, `changed_files`, `summary`, `log_path`, `tokens_in/out`, `duration_ms`；
    - **全局 Worker 快照**：当前 Task 下所有未关闭 Worker 的 `(worker_id, label, state, elapsed_ms, last_action)` 列表，让 Lead 一醒来就掌握全局态势，无需再盲目调 `status`。团队开启快照在派单开始时发给每个新 Worker（不发给 Lead）；任意时刻可按需用 `cv-worker team` 读取实时名册，它随 Worker 加入、结束和关闭更新。
-3. **Lead `turn_finished` 的 5 种分支判定**：
-   - **分支 A：Lead 输出结构化终态 `{"status":"done", ...}`**
+3. **Lead 回合结束后的处理**。Lead 用 `cv-worker decide <status> --turn ID --message-file PATH` 提交正式决定。Daemon 校验活动回合，保留可重放的记录。消息正文、示例和工作汇报不触发正式操作。
+   - **分支 A，Lead 提交 `done`**
      - 若仍有 `running` Worker → **拒绝结束**，Daemon 向 Lead Mailbox 投递 `system_nudge`（列出仍在运行的 `worker_id`），要求 Lead 等待事件或显式 `close`/`abort` 后再宣告完成；
      - 若无 `running` Worker → 先统一关闭剩余 `idle`/`failed` Worker 并清理其 worktree，再执行 **Done Gate 严格基线核对**（`git fetch origin <base_branch>`，校验主 worktree 分支已包含最新 `origin/<base_branch>`）：
        - 若主 worktree 落后于 `origin/<base_branch>` → **拦截不进入 Review**，向 Lead Mailbox 投递 `base_branch_stale` 事件（含最新 `origin/<base_branch>` SHA 与变更摘要），要求 Lead 在主 worktree 同步最新基线，将冲突代码修复委派给 Worker，并保留集成复测后再输出 `done`（不消耗 `max_review_rounds`，由 `base_drift_rounds` 单独防活锁计数）；
@@ -260,21 +262,21 @@ Daemon 管理任务状态、执行进程与远端副作用。Lead 在任务启�
        - 人同意的**部分交付**生效时，`done` 还必须声明 `"partial_delivery":{"remaining":"<仍未完成的验收事项>"}`（生效时缺失、未生效时出现都被拒绝，`pr_body`、`remaining` 与候选新增的提交信息不得含指向来源 Issue 的关闭关键字）；Daemon 以 `Refs #<issue>` 加「部分交付 / Partial delivery」说明拼接 PR 描述，合并收尾不读、不写来源 Issue。该决定由 Lead 在绑定人工回复的 `answer` 上以 `"delivery_decision": "partial"`（可带 `"deferred_evidence"`）记录，`"complete"` 撤回（仅当该轮人工回复一字不差是「取消部分交付」）；记录被拒或答复被新输入顶掉后，紧接着的一轮可对着同一条回复重记（重记再被拒或再被顶掉则继续顺延，直到成功、Lead 换成别的结论或连续三次被拒；详见 [daemon.md](./daemon.md) §6.3 部分交付）；
        - **继续交付（第 `r ≥ 2` 轮）**：人经 `continue` 开启已合并部分交付的下一轮时，Lead Actor 行被重置为空白 `idle`（保留规范 ID 与历史 `actor_turns`，丢弃旧轮残留待投递邮箱消息），控制器以当前轮次配置重新水合该行并开启全新 Lead 会话（不复用上一轮 `session_id`），在提示词中提供此前各轮交付历史（已合入的 PR、推迟过的证据与剩余事项）以及全部声明证据重新必需的规则。新一轮开始时没有任何部分交付协议生效，`delivery_decision` 与 `deferred_evidence` 均为空；该轮按普通轮次执行并送交常规独立审查（审查员被告知该候选属于继续交付轮次），若本轮仍只能交付一部分，须重新取得人的同意后按上述规则记录（详见 [daemon.md](./daemon.md) §6.3 继续交付）；
        - 交付阶段提交候选时若返回 `ErrNoChanges`（Lead worktree 相对 base 无改动，例如改动已在已合并 PR 中）→ 不进入通用 `reconcile` 盲重试：Daemon 以一次只读 `GetPRLifecycle` 重查已知 PR——已合入目标基线 → 按 `merged` 收敛并清理过期 reconcile/pending 元数据；查询成功且无已合并 PR → 暂停 `needs_input` 要求人工给出具体修改请求或显式结单；查询失败 → 无改动诊断与脱敏根因两个诊断都保留，最终同样落在 `needs_input`（提示不含 `/resume` / `/resolve-unmerged`）（详见 [daemon.md](./daemon.md) §6.6）。
-   - **分支 B：Lead 输出 `{"status":"needs_input", "question":..., "options":...}`（方案 A）**
+   - **分支 B，Lead 提交 `needs_input` 和需要用户决定的问题**
      - Task 进入 `needs_input` 并创建 `attention` 通知管理员；
      - **不中止**后台正在 `running` 的 Worker；
      - 在 `needs_input` 期间，后台 Worker 陆续完成产生的 `worker_finished`/`worker_failed` 事件正常写入 Lead Mailbox（`status='pending'`），但**暂不唤醒 Lead**；
      - 待人工回复到达，Daemon 将 `human_reply` 也写入 Lead Mailbox，Task 切回 `running`，一次性唤醒 Lead 并把“人工回复 + 期间排队的 Worker 事件”一起交付。
-   - **分支 C：Lead 输出 `{"status":"no_changes","summary":"..."}`（显式无改动结单）**
+   - **分支 C，Lead 提交 `no_changes`，请求无改动结单**
      - 仅当本轮携带人工在 `needs_input` 单独回复的「无需继续改动，结单」或「暂不修复」确认时才合法；控制器检查最新 attention 的已解决答复及其与 Lead 回合的时间关系，已有上一轮时还要求本轮由人工输入触发，同时校验无 `running` Worker、Lead Mailbox 无未消费消息，任一不满足即按违反终态协议处理（拒绝收单并向 Lead Mailbox 投递 `system_nudge`），不静默放行；
      - 接受后 Daemon 先以只读护栏复核主 worktree 无新增改动且 HEAD 未前移；该护栏失败不是投递给 Lead 的 `system_nudge`，而是保持任务状态不变并以脱敏原因沿用既有失败处理（`reconcile` 暂停）；随后**不做任何 PR 交付**（不推分支、不建/改 PR）：`task.PRNumber > 0` 时先用只读取状态和身份的 `GetPRLifecycle` 核对既有 PR，已合入目标基线 → `merged`，未合入或无 PR → `cancelled`（两者均在同一事务内关闭并清理 Lead Actor 与 Mailbox，记录人工授权与结单摘要）。PR 复查后，终态事务重新验证回合、授权、Worker 和 Mailbox，并在写入终态前再次检查主 worktree 干净且 HEAD 未前移。即时和周期清理都对 Lead 主 worktree 使用 Git 非强制删除，保留晚到的未提交改动。Worker 与审查 worktree 仍可强制清理。清理失败记录脱敏原因，状态保持 `cancelled`；
-     - 未知 `status` 或缺少必填字段仍被严格 JSON 协议拒绝；既有 `done` / `needs_input` 语义不变。
-   - **分支 D：Lead 未输出终态 JSON，且存在 `running` Worker**
+     - 未知动作或缺少必要参数时明确返回失败。原有执行条件仍然生效。
+   - **分支 D，Lead 未提交决定，仍有 Worker 运行**
      - **这是正常且推荐的“派完活去休眠”路径**：Lead 进入 `idle`（0 token 消耗），等待下一个任意 Worker 事件或人工输入唤醒。
-   - **分支 E：Lead 未输出终态 JSON，且已无任何 `running` Worker**
+   - **分支 E，Lead 未提交决定，已无运行中的 Worker**
      - 防止任务永久死挂：Daemon 向 Lead Mailbox 投递一条 `system_nudge`（告知当前已无活跃 Worker，请继续 `spawn`/`send`、或合并验证后输出 `done`/`needs_input`）。若连续 N 次（如 3 次）无实质进展则转入 `reconcile`。
-     - 分支 E 区分两类“未输出终态 JSON”的内容，二者都计入同一无进展轮数；分支 D（存在 `running` Worker）不受影响，仍是正常休眠路径：**纯非终态输出**（无结论可校验）沿用上述固定 `system_nudge`；**尝试输出 JSON 结论但未通过结论校验**（JSON 格式不合法、末尾有多余正文，或缺少必填字段，如 `needs_input` 缺非空 `question`）时，`system_nudge` 另行写明“上一轮答案未被接受”、校验器固定措辞的拒绝原因和文档化的合规输出形状，使 Lead 能在一轮内自行纠正。回传原因只取自校验器固定措辞与文档化形状；回合原文仍按既有规则清空（其中可能含私有草稿或计划），不写入持久化摘要。严格 JSON 协议不放宽，不新增别名、命令或状态。
-     - 无进展轮数耗尽转入 `reconcile` 时，暂停原因按最后一次未通过的内容区分：最后一次是**纯非终态输出**时，沿用既有通用暂停措辞（未给出结论或活跃工作），不附结论校验细节；最后一次是**尝试输出 JSON 结论但被拒**时，存储的原因由 Daemon 用固定措辞生成并点名阶段——写明“Lead 的答案没有通过结论校验”和最后一次被拒的原因（如 `lead status "needs_input" requires a non-empty question`），GitHub 等公开渠道出现的这段原因由守护进程用可证明安全的输入生成；私有渠道在该被拒答案是可解析且 `status` 为 `needs_input` 的 JSON 对象时，再附上经 `audit` 出站策略判定的请求文本摘录（有界），判定不了时沿用既有的 withheld 固定标签。恢复指令仍是 `reconcile` 态既有合法集合（无待确认写入时为 `/resume`、`/cancel`）。
+     - 无效提交会返回原因，Lead 可在当前回合修正。普通对话里的示例不能成为正式决定。
+     - 连续无进展时进入 `reconcile`，保留便于核对的阶段和失败原因。
 4. **Watchdog（替代人工轮询）**：
    - 单个 Worker 连续 10 分钟无事件输出时由 Watchdog 终止。单轮最长执行时间由 `worker_turn_timeout_minutes` 配置，默认 20 分钟。
    - 触发后 Daemon 主动调用该 Worker 的 `driver.Abort()`，将其置为 `failed`，向 Lead Mailbox 投递 `worker_stalled` 事件唤醒 Lead 决策。
@@ -316,7 +318,7 @@ Worker mailbox 从 `pending` 原子移出。该检查位于驱动启动和 Pi �
 ```text
 Usage: cv-worker <command> [arguments]
 
-  spawn  --label LABEL --task-file PATH [--files a,b]
+  spawn  --label LABEL [--task TEXT | --task-file PATH] [--identity ID]
   send   WORKER_ID (--message TEXT | --message-file PATH) [--interrupt]
   talk   RECIPIENT (--message TEXT | --message-file PATH)
   team
@@ -333,9 +335,10 @@ Usage: cv-worker <command> [arguments]
 
 ### 6.2 关键原语边界契约
 
-- **`spawn`**：
-  - 基于当前主 worktree 的 `HEAD` 创建隔离 worktree（记录不可变 `base_sha`）；
-  - 仍保留 `--files` 与其他 `running` Worker 的重叠校验（防止并行写冲突）；
+- **`spawn`**
+  - Worker 自动收到已送达 Lead 且身份核对通过的 Issue 编号、标题和正文。飞书、Web Console 和 GitHub 直接接单使用同一份派工逻辑。每次派工复用这份信息，不额外请求 GitHub，不复制私聊、内部提示或未确认的草稿。
+  - 每轮开始时，Lead 直接看到本任务可用的 Worker 名额和有效上限，可按独立交付目标并行派工。整单委派可只给 `--label`。拆分时用 `--task` 简述交付目标，也可用 `--task-file` 提供必要的补充信息。热接管缺少可靠正文或新旧版本交接未确认时，Lead 可提供显式说明继续派工。
+  - 每次派工都从 Lead 当前的 `HEAD` 创建独立的 Git worktree，并记录不可变的 `base_sha`。各 Worker 可按任务需要修改仓库中的任何文件，包括其他 Worker 同时修改的文件。Worker 自行查看代码，涉及协作时通过 `cv-worker talk` 相互商定接口和实现细节。Lead 用 `send` 追加任务。
   - 校验 `running` Worker 数 `< max_workers_per_task`；
   - 异步启动首轮 turn，**立即返回** `{worker_id, label, state: "running", worktree_path, base_sha, log_path}`。
 - **`send`**：正式指令通道，仅由 Lead 使用，用于派单、纠偏、返工或明确要求 Worker 执行、停止、改变工作。
@@ -343,12 +346,12 @@ Usage: cv-worker <command> [arguments]
   - 目标为 `idle` 或 `failed` → 校验并发槽位后立刻唤醒开启新 turn，返回 `{worker_id, state: "running", delivery: "resumed"}`；
   - 目标为 `closed` → 返回明确错误 `worker is closed; use spawn to start a new worker`。
 - **`talk`**：自由沟通通道，不承载正式派单或纠偏。
-  - `RECIPIENT` 为同一 Task 内的 `lead` 或 Worker ID；Worker 可用 `talk lead` 或 `talk WORKER_ID` 联系同任务 Worker，Lead 用目标 Worker ID 联系 Worker。
+  - `RECIPIENT` 可填 `lead`、同任务的 Worker ID 或当前名册内唯一的派工标签。`lead` 和 `w-` 开头的 ID 直接使用。其他收件人由 CLI 在本任务名册里精确匹配标签，确定唯一 ID 后再投递。找不到或重名时不投递，可用 `cv-worker team` 查看 ID。
   - Lead 和 Worker 均可在工作中就任何话题（问候、提问、说明等）自由发起消息；回复可选。需要对方执行或改变工作时必须改用由 Lead 发出的 `send`。
   - 目标 Lead 空闲时唤醒进入下一轮；目标 Worker `running` 时在当前 turn 内 steer；目标 Worker 空闲时保留消息，待下一次执行合并投递。
   - 人工输入等待 Lead 收取时暂停正式派工，运行中的 Worker 仍可收到普通 `talk`。
   - 任何一方都不因等待回复暂停当前工作。Lead 可自由沟通或按需回复；只有接口或依赖等实质变化需要主动通知受影响 Worker，不向无关 Worker 广播。
-- **`team`**：按需返回当前 Task 的实时名册 `{lead, self, worker_count, workers}`。`lead` 与 `self` 含 Actor 标识和状态；`workers` 每项含标识、`label`、`target_files` 和可见状态。名册随 Worker 加入、结束和关闭更新，不提供逐 Worker 的 `elapsed_ms`。团队开启快照在派单开始时发给每个新 Worker，无需反复轮询。
+- **`team`** 按需返回本任务的实时名册和并发信息。`worker_capacity` 的 `limit`、`running`、`available` 分别表示本任务的有效上限、正在占用的名额和剩余名额。名额计算与实际派工检查一致，设计重置返工时有效上限为 1。空闲 Worker 计入 `worker_count`，不占并发名额。`lead` 与 `self` 含 Actor 标识和状态。`workers` 每项含标识、`label` 和可见状态。名册随 Worker 加入、结束和关闭更新，不提供逐 Worker 的 `elapsed_ms`。团队开启快照在派单开始时发给每个新 Worker，无需反复轮询。
 - **`abort`**：
   - 仅中止当前 `running` turn，保留会话与 worktree（进入 `failed`/`idle`），方便 Lead 决定后续 `send` 或 `close`。
 - **`close`**：
@@ -357,15 +360,16 @@ Usage: cv-worker <command> [arguments]
 - **`reply-recap`**：作为收到新人工答复后的第一项操作，Lead 用文件工具在任务临时目录写下简短的公开复述，命令行仅传文件路径。CLI 在调用者自身的工作目录和沙箱内读取最多 4096 字节的 UTF-8 普通文件。任务端点通过既有令牌鉴权，控制器根据已持久化的 Lead 回合确认是否允许复述；提示中的回合编号仅用于拒绝跨回合请求。命令复用任务 IPC 的请求日志，回合日志旁的空标记在发布前记录本轮已认领的进度，重接后也至多发布一次。若本地发布结果不确定，Lead 继续原有工作，复述可能缺失。复述正文经脱敏和截断后进入现有公开进度事件，终态 JSON 保持原协议。
   重接时根据回合提示、发布认领标记和 SQLite 最近一次公开活动恢复进度顺序。认领标记也涵盖 SQLite 发布未成功的尝试。等待复述时记录的 shim 回放位置会阻止同一帧在重接后变成公开进度。CLI 区分通信、请求拒绝和控制器持久化故障，错误只显示有界的安全诊断。
 
-### 6.3 Lead System Prompt 必改约束
+### 6.3 Lead 的派工与集成
 
-更新 `apps/daemon/internal/runner/prompts.go`，明确灌输新范式：
+普通新任务首次派工时只提供需求、已有设计和派工指引。已有原生会话的 Lead 续接讨论，外部手写 Issue 由新会话开始。Lead 按交付目标和依赖关系拆分工作，只有缺失信息会影响分工时才查仓或追问。Worker 决定实现细节和测试方法。Worker 汇报后，系统向 Lead 提供集成及交付指引。已有评审、恢复和后续交付轮次继续保留相应的上下文。
+
 1. **无 `wait` 声明**：明确告知 Lead 调度是事件驱动的；用 `cv-worker spawn` 派完活后，**不要轮询、不要 sleep、不要尝试等待，直接简短说明当前安排并结束本轮输出**，系统会在**任意一个** Worker 结束时自动唤醒你。
-2. **协调职责与派单边界**：Lead 负责协调、决策、集成和验证；所有源码与测试修复（包括极小冲突）都通过 `cv-worker send` 委派给 Worker，不自行修改源码或测试。
+2. **分工与集成**。Lead 可以并行派发独立的交付项，无需预先分配文件。集成时 Lead 检查实际改动、提交与验证结果，协调处理冲突。源码与测试修复都交给 Worker。
 3. **沟通与影响通知**：任意 Actor 均可用 `cv-worker talk` 与同任务对端自由沟通（Worker 可用 `talk lead` 或 `talk WORKER_ID` 联系同任务 Worker，Lead 用 Worker ID 联系 Worker），话题不限，回复可选；`send` 仅由 Lead 用于正式指令。任何一方都不因等待回复暂停当前工作。Lead 可自由沟通或按需回复；只有接口或依赖等实质变化需要主动通知受影响 Worker，不向无关 Worker 广播。
 4. **动态调度指导**：被任意 Worker 唤醒后，可根据其结果选择：合并其改动、用 `cv-worker send` 对运行中 Worker 实时纠偏、用 `talk` 同步影响或简短沟通、用 `abort`/`close` 止损、或趁空出槽位继续 `spawn` 新 Worker；可按需用 `cv-worker team` 刷新实时名册。全部处理完本轮动作后，若还有 Worker 在跑，再次直接结束本轮休眠。
-5. **Worktree 隔离声明**：每个 Worker 永远看到其 `spawn` 时的代码基线；若后续任务依赖前置 Worker 已合并到主分支的代码，须先合并、再 `close` 旧 Worker、再 `spawn` 新 Worker。
-6. **终态协议**：只有当全部改动已合并到主 worktree、验证通过、且确认没有未收口的 `running` Worker 时，才输出 `{"status":"done","summary":"..."}`。人同意的部分交付生效时，`done` 仍按同样条件输出，但必须额外声明 `"partial_delivery":{"remaining":"<本轮仍未完成的验收事项>"}`：决定生效时缺失、没有决定时出现都被拒绝（该决定由 Lead 在绑定人工回复的 `answer` 上以 `"delivery_decision": "partial"` 记录、`"complete"` 撤回，PR 描述由 Daemon 改为 `Refs #<issue>` 加「部分交付」说明，详见 [daemon.md](./daemon.md) §6.3）。由人开启的继续交付轮次（第 `r ≥ 2` 轮）以全新 Lead 会话启动，提示词携带此前各轮交付历史并明确全部已声明证据重新必需；开始时没有部分交付协议生效，`delivery_decision` 与 `deferred_evidence` 均为空，若本轮仍只能交付一部分须重新取得人的同意（独立审查员同时被告知该候选属于继续交付轮次）。仅当本轮携带人工在 `needs_input` 单独回复的「无需继续改动，结单」或「暂不修复」确认、且自己未对主 worktree 产生新增改动、无活跃 Worker、Mailbox 无未消费消息时，才输出 `{"status":"no_changes","summary":"..."}` 显式结单（由 Daemon 核对既有 PR 后转 `merged` 或 `cancelled`，不做 PR 交付）；其余场景一律使用 `done` 或 `needs_input`。
+5. **工作树隔离**。Lead 集成其他提交后，运行中的 Worker 仍保留自己的工作树。如果后续任务依赖前置 Worker 的成果，Lead 应先将前置提交集成到任务分支，再关闭旧 Worker，从更新后的 `HEAD` 派工。
+6. **提交决定**。全部改动已整合到主工作树，验证通过且 Worker 已收尾时运行 `cv-worker decide done`。需要用户决策时运行 `cv-worker decide needs_input`。命令携带当前回合编号和自然语言消息文件。
 7. **严格基线同步响应**：当收到 Daemon 投递的 `base_branch_stale` 事件时，确认当前无 `running` Worker 后，在主 worktree 拉取并同步最新 `origin/<base_branch>`（rebase 或 merge），将冲突代码修复委派给 Worker 并保留集成验证；若改动量较大需再次派发 Worker，同步完成后再 `spawn` 基于最新 `HEAD` 的新 Worker，全部验证通过后重新输出 `done`。
 
 ---
@@ -431,6 +435,6 @@ Usage: cv-worker <command> [arguments]
 10. **已合并 PR 启动预检**：`task.PRNumber > 0` 且 PR 已合入 `repo.BaseBranch`（GitHub Issue 仍 `open`，覆盖首次领单、从 `needs_input` / `reconcile` / 重启恢复的新鲜启动路径；热分离接管为阶段延续，不重复预检）→ 不启动 Lead 会话直接转 `merged`，清空过期 `reconcile_reason` / `reconcile_action` / `pending_effect`；`task.PRNumber == 0` 时 `GetPRLifecycle` 调用次数为 0；PR `closed` 未合并不误判 `merged`；`GetPRLifecycle` 失败保留单行脱敏原因且不误标终态（沿用既有 reconcile 暂停）。
 11. **`ErrNoChanges` 分流收口**：Lead 正常 `done` 后交付阶段无改动 → 重查已知 PR：已合入转 `merged`；查询成功且无已合并 PR → 暂停 `needs_input`，提示不含当前状态非法的恢复指令（无待确认操作时不出现 `/resolve-unmerged`）；查询失败 → 保留无改动诊断与脱敏根因，最终同样落在 `needs_input`（提示不含 `/resume` / `/resolve-unmerged`）。
 12. **`no_changes` 显式结单**：人工明确授权后 Lead 输出 `no_changes` → 既有 PR 已合入转 `merged`、否则转 `cancelled`，全程无 PR 交付；存在活跃 Worker 或未消费 Mailbox 消息时控制器经 `system_nudge` 拒绝收单；主 worktree 出现新增改动或 HEAD 前移由 Daemon 只读护栏拒绝（保持状态、走既有失败处理，不是 `system_nudge`）；未知 `status` 仍被严格 JSON 协议拒绝。
-13. **`talk` 与 `team`**：Worker 可用 `talk lead` 或 `talk WORKER_ID` 联系同任务 Worker，Lead 用 Worker ID 联系 Worker；任意话题（含问候、提问、说明）均可，回复可选，不阻塞当前工作。Lead 空闲时被唤醒，运行中 Worker 在当前 turn 接收，空闲 Worker 在下一轮合并接收；`send` 仍只接受 Lead 的正式指令语义；`team` 返回 `{lead, self, worker_count, workers}`，`lead` 与 `self` 含 Actor 标识和状态，`workers` 含标识、`label`、`target_files` 和可见状态，不提供 `elapsed_ms`；团队开启快照在派单开始时发给每个新 Worker；Lead 可自由沟通或按需回复，只有接口或依赖等实质变化需主动通知受影响 Worker。
+13. **`talk` 与 `team`**。Worker 可用 `talk lead` 或 `talk WORKER_ID` 联系同任务 Worker，Lead 用 Worker ID 联系 Worker。任意话题（含问候、提问、说明）均可，回复可选，不阻塞当前工作。Lead 空闲时被唤醒，运行中 Worker 在当前 turn 接收，空闲 Worker 在下一轮合并接收。`send` 仍只接受 Lead 的正式指令语义。`team` 返回 `{lead, self, worker_count, workers}`，`lead` 与 `self` 含 Actor 标识和状态，`workers` 含标识、`label` 和可见状态，不提供 `elapsed_ms`。团队开启快照在派单开始时发给每个新 Worker。Lead 可自由沟通或按需回复，只有接口或依赖等实质变化需主动通知受影响 Worker。
 14. **部分交付（partial delivery）**：`delivery_decision` 只在绑定送达人工回复的 `answer` 上被记录，其他结论上出现、或没有人工回复可绑定时被拒绝并给出字段级原因；决定生效后 `done` 缺 `partial_delivery.remaining` 被拒绝，无决定时带它也被拒绝；`pr_body`、`remaining` 或候选新增的提交信息含指向来源 Issue 的关闭关键字被拒绝；`"complete"` 撤回仅在该轮人工回复一字不差是「取消部分交付」时被接受；记录被拒或答复被新输入顶掉后，紧接着的一轮可对着同一条回复重记（再被拒或再被顶掉则继续顺延，直到成功、Lead 换成别的结论或连续三次被拒）。部分交付的 PR 描述以 `Refs #<issue>` 加「部分交付 / Partial delivery」说明开头；直接合并与合并队列落地两条路径全程不读、不写来源 Issue，任务照常收敛 `merged`（来源 Issue 保持打开，发现层不再建任务、不改写原任务）；审查门禁放行人同意推迟的证据名、其余已声明证据照常必需；`ready_to_merge` 审批提示写明合并不会关闭 Issue；已合并的部分交付在来源 Issue 上投影 `clickvibe:partial` 标签（代替 `clickvibe:merged` / `clickvibe:externally-merged`）。
 15. **继续交付（continue round）**：仅已合并且携带 `partial_delivery` 记录的任务接受 `continue`，其余状态或普通已合并任务返回 `409 continue_unavailable`；成功时将已完成轮次写入 `delivery_history`、重置全部轮次级字段与 Lead Actor 为空白 `idle`（保留历史 `actor_turns`、丢弃残留待投递邮箱消息），新一轮以全新 Lead 会话启动，提示词携带此前各轮历史且开始时无部分交付协议生效（`delivery_decision`、`deferred_evidence` 均为空，全部已声明证据重新必需）；第 `r ≥ 2` 轮使用新分支与工作树（`clickvibe/issue-<N>-r<r>` / `issue-<N>-r<r>`）、不触发已合并 PR 启动预检、独立审查员被告知属于继续交付轮次；若本轮仍需部分交付须重新取得人工同意；终态维护清理在仓库锁下复核终态与版本，避免误删已继续任务的活跃资源。

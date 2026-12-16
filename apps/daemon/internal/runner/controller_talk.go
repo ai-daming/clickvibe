@@ -32,20 +32,28 @@ type TalkReceipt struct {
 // TeamSnapshot is the team-visible view of the task's actors. It deliberately
 // omits raw last summaries, worktree paths, sessions, and tool details.
 type TeamSnapshot struct {
-	Lead        TeamMember   `json:"lead"`
-	Self        TeamMember   `json:"self"`
-	Workers     []TeamMember `json:"workers"`
-	WorkerCount int          `json:"worker_count"`
+	Lead           TeamMember     `json:"lead"`
+	Self           TeamMember     `json:"self"`
+	Workers        []TeamMember   `json:"workers"`
+	WorkerCount    int            `json:"worker_count"`
+	WorkerCapacity WorkerCapacity `json:"worker_capacity"`
+}
+
+// WorkerCapacity reports the task's effective Worker concurrency cap and the
+// currently active/available Worker slots. It is always emitted, including zero.
+type WorkerCapacity struct {
+	Limit     int `json:"limit"`
+	Running   int `json:"running"`
+	Available int `json:"available"`
 }
 
 // TeamMember is one team-visible actor row.
 type TeamMember struct {
-	ActorID     string   `json:"actor_id"`
-	Role        string   `json:"role"`
-	Label       string   `json:"label"`
-	State       string   `json:"state"`
-	TargetFiles []string `json:"target_files,omitempty"`
-	LastAction  string   `json:"last_action,omitempty"`
+	ActorID    string `json:"actor_id"`
+	Role       string `json:"role"`
+	Label      string `json:"label"`
+	State      string `json:"state"`
+	LastAction string `json:"last_action,omitempty"`
 }
 
 // Talk queues an agent-to-agent message. A Worker may talk to the Lead or to
@@ -157,6 +165,7 @@ func (c *TaskController) snapshotForActors(actors []store.Actor, self TeamMember
 		Self: self, Workers: make([]TeamMember, 0),
 	}
 	seenSelf := false
+	extraRunning := 0
 	for _, actor := range actors {
 		if actor.ID == c.leadID {
 			snapshot.Lead = teamMember(actor)
@@ -174,6 +183,9 @@ func (c *TaskController) snapshotForActors(actors []store.Actor, self TeamMember
 	if self.ActorID != "" && self.ActorID != c.leadID && self.Role == "worker" &&
 		self.State != store.ActorClosed && !seenSelf {
 		snapshot.Workers = append(snapshot.Workers, self)
+		if self.State == store.ActorRunning {
+			extraRunning = 1
+		}
 	}
 	slices.SortStableFunc(snapshot.Workers, func(a, b TeamMember) int {
 		if order := strings.Compare(a.ActorID, b.ActorID); order != 0 {
@@ -182,6 +194,7 @@ func (c *TaskController) snapshotForActors(actors []store.Actor, self TeamMember
 		return strings.Compare(a.Label, b.Label)
 	})
 	snapshot.WorkerCount = len(snapshot.Workers)
+	snapshot.WorkerCapacity = c.workerCapacity("", extraRunning)
 	return snapshot
 }
 
@@ -196,16 +209,10 @@ func actorByID(actors []store.Actor, id string) (store.Actor, bool) {
 }
 
 func teamMember(actor store.Actor) TeamMember {
-	member := TeamMember{
+	return TeamMember{
 		ActorID: actor.ID, Role: actor.Role, Label: actor.Label, State: actor.State,
 		LastAction: teamVisibleText(actor.LastAction),
 	}
-	for _, path := range actor.TargetFiles {
-		if cleaned := teamVisibleText(path); cleaned != "" {
-			member.TargetFiles = append(member.TargetFiles, cleaned)
-		}
-	}
-	return member
 }
 
 // teamVisibleText bounds one team-visible field to a single redacted line.

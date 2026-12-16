@@ -64,8 +64,8 @@ func TestDiscussionMaterialRequestAccepted(t *testing.T) {
 	if len(res.MaterialIDs) != 2 || res.MaterialIDs[0] != "m-1" || res.Intent != "" || res.Reply != "" {
 		t.Fatalf("res = %+v, want an exclusive material request", res)
 	}
-	if !usableDiscussion(res) {
-		t.Fatal("a material request must be usable so the second discussion round returns it")
+	if res.Action != "" || res.Draft != nil {
+		t.Fatal("material request had side effects")
 	}
 }
 
@@ -89,22 +89,26 @@ func TestMaterialRequestEightIdsAccepted(t *testing.T) {
 	}
 }
 
-func TestDiscussInvestigateThenMaterialRequestReturns(t *testing.T) {
-	agent := &discussionAgent{replies: []Result{
-		{Intent: IntentSupplement, Reply: "需要核对附件原件。", Investigate: true},
-		{MaterialIDs: materialEight},
-	}}
-	request := Request{Repo: "example/project", BaseBranch: "main", Turns: discussionTurns(),
-		RequesterOpenID: "ou requester", MaterialDirectory: materialDirectory}
-	res, err := Discuss(context.Background(), agent, request)
-	if err != nil {
-		t.Fatalf("Discuss: %v", err)
+func TestDiscussInspectThenMaterialsInSameTurn(t *testing.T) {
+	req := summaryMaterialRequest()
+	req.LoadMaterials = func(_ context.Context, ids []string) (string, error) {
+		if len(ids) != 8 || ids[7] != materialEight[7] {
+			t.Fatalf("material ids=%v", ids)
+		}
+		return "附件原件", nil
 	}
-	if len(agent.calls) != 2 {
-		t.Fatalf("round count = %d, want two rounds", len(agent.calls))
-	}
-	if len(res.MaterialIDs) != 8 {
-		t.Fatalf("res = %+v, want the material request returned to the caller", res)
+	lead := &leadTurn{req: req, sha: "fixture", snap: t.TempDir()}
+	ctx := context.WithValue(t.Context(), leadKey{}, lead)
+	res, err := runIntakeResult(ctx, func(ctx context.Context) ([]byte, error) {
+		if _, err := executeTool(ctx, "inspect_repo", []byte("{}")); err != nil {
+			return nil, err
+		}
+		args, _ := json.Marshal(map[string]any{"material_ids": materialEight})
+		text, err := executeTool(ctx, "read_materials", args)
+		return []byte(text), err
+	}, req)
+	if err != nil || res.Reply != "附件原件" || res.Investigate || res.MaterialIDs != nil {
+		t.Fatalf("same-round reads: %+v, err=%v", res, err)
 	}
 }
 

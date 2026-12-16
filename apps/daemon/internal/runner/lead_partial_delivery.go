@@ -84,7 +84,7 @@ func (e *leadDeliveryRejectionError) Unwrap() error { return e.cause }
 func (e *leadDeliveryRejectionError) nudge() string {
 	message := "The delivery declaration was rejected: " + e.reason + "."
 	if e.shape != "" {
-		message += " Return one JSON object: " + e.shape
+		message += " Submit a decision with cv-worker decide: " + e.shape
 	}
 	return message
 }

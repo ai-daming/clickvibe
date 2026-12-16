@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"unicode"
@@ -60,6 +61,11 @@ func piArgs(cfg SessionConfig) ([]string, error) {
 		path, err := piSession(cfg.SessionDir, cfg.SessionID, cfg.WorkDir)
 		if err != nil {
 			return nil, err
+		}
+		// Pi restores the read-only discussion tool selection on resume.
+		// Use its normal coding tools once the task is admitted for execution.
+		if !cfg.ReadOnly && filepath.Base(path) == discussionPiFile(cfg.SessionID) {
+			args = append(args, "--tools", "read,bash,edit,write")
 		}
 		return append(args, "--session", path), nil
 	}

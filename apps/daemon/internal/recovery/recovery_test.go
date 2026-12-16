@@ -320,6 +320,100 @@ func fixtureTask(t *testing.T, ctx context.Context, db *store.Store, repo string
 	return task
 }
 
+func TestStartupRestoresPendingLeadDecision(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		accept, input bool
+		wantKind      string
+	}{
+		{"pending", true, false, ""},
+		{"new-input", true, true, store.MailboxHumanReply},
+		{"interrupted", false, false, "system_nudge"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			path := filepath.Join(t.TempDir(), "state.sqlite")
+			db, err := store.Open(path, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			task := fixtureTask(t, ctx, db, "fixture/lead")
+			lead := store.Actor{ID: store.LeadActorID(task.ID), TaskID: task.ID, Role: "lead", Backend: "codex"}
+			turn := store.ActorTurn{TaskID: task.ID, ActorID: lead.ID, TriggerKind: "human_input"}
+			const plan = `{"before":"base","verdict":{"status":"review"}}`
+			const input = `{"message":"new requirement"}`
+			if err := db.Change(ctx, func(tx *store.Tx) error {
+				task.State = store.Running
+				if err := tx.SaveTask(&task); err != nil {
+					return err
+				}
+				if err := tx.CreateActor(&lead); err != nil {
+					return err
+				}
+				if err := tx.StartActorTurn(&turn, nil); err != nil {
+					return err
+				}
+				if !tc.accept {
+					return nil
+				}
+				turn.Status, lead.State = store.TurnDone, store.ActorIdle
+				if err := tx.FinishActorTurn(&turn, lead); err != nil {
+					return err
+				}
+				if err := tx.AcceptLeadDecision(store.LeadDecision{TaskID: task.ID, TurnID: turn.ID, Action: "review", Status: store.LeadDecisionPending, Decision: []byte(plan)}, "ready"); err != nil {
+					return err
+				}
+				if tc.input {
+					_, err := tx.EnqueueActorMessage(store.ActorMessage{TaskID: task.ID, ToActorID: lead.ID, Kind: store.MailboxHumanReply, Payload: []byte(input)})
+					return err
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err = store.Open(path, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if err := Startup(ctx, db); err != nil {
+				t.Fatal(err)
+			}
+			got, err := db.Task(ctx, task.ID)
+			if err != nil || got.State != store.Queued || got.ResumeState != store.Running {
+				t.Fatalf("not resumed: %+v %v", got, err)
+			}
+			d, err := db.UnsettledLeadDecision(ctx, task.ID)
+			if tc.accept {
+				if err != nil || d.TurnID != turn.ID || d.Status != store.LeadDecisionPending || string(d.Decision) != plan {
+					t.Fatalf("lost accepted decision: %+v %v", d, err)
+				}
+			} else if !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("invented acceptance: %+v %v", d, err)
+			}
+			if err := db.Change(ctx, func(tx *store.Tx) error {
+				msgs, err := tx.PendingActorMessages(task.ID, lead.ID)
+				if err != nil {
+					return err
+				}
+				if tc.wantKind == "" {
+					if len(msgs) != 0 {
+						return fmt.Errorf("unexpected input supersedes decision: %+v", msgs)
+					}
+				} else if len(msgs) != 1 || msgs[0].Kind != tc.wantKind || (tc.input && string(msgs[0].Payload) != input) {
+					return fmt.Errorf("expected %s, got %+v", tc.wantKind, msgs)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestStartupDeadReviewRequeuesWithoutRerunning(t *testing.T) {
 	ctx := t.Context()
 	db, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"), 100)

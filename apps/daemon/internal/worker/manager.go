@@ -624,6 +624,10 @@ func (m *Manager) dispatch(ctx context.Context, taskID, id, token string, contro
 		return Response{Team: &snapshot}, nil
 	case ciDiagnoseOp:
 		return m.ciDiagnose(ctx, taskID, token, req)
+	case "decide":
+		if req.TurnID <= 0 || req.Prompt == "" || len(req.Prompt) > 256<<10 || req.Prompt != redactToken(req.Prompt, token) {
+			return Response{}, errors.New("invalid decide request")
+		}
 	case replyRecapOp:
 		if len(req.Prompt) > runlog.MaxReplyRecapBytes {
 			return Response{}, errors.New("invalid reply recap")
@@ -882,18 +886,24 @@ func (m *Manager) execute(ctx context.Context, taskID string, controller workerC
 	var result runner.WorkerStatus
 	var err error
 	switch req.Op {
+	case "decide":
+		lead, ok := controller.(interface {
+			SubmitLeadDecision(context.Context, int64, string) error
+		})
+		if !ok {
+			return Response{}, errors.New("Lead decision unavailable")
+		}
+		return Response{}, lead.SubmitLeadDecision(ctx, req.TurnID, req.Prompt)
 	case replyRecapOp:
 		return Response{}, controller.ReportReplyRecap(ctx, req.TurnID, req.Prompt)
 	case "spawn":
 		if strings.TrimSpace(req.Label) == "" || len(req.Label) > 512 {
 			return Response{}, errors.New("nonempty worker label up to 512 bytes is required")
 		}
-		if err := validMessage(req.Prompt); err != nil {
-			return Response{}, err
-		}
-		files, err := canonicalTargets(req.Files)
-		if err != nil {
-			return Response{}, err
+		if req.Prompt != "" {
+			if err := validMessage(req.Prompt); err != nil {
+				return Response{}, err
+			}
 		}
 		if req.Identity != "" && !strings.HasPrefix(req.Identity, "W-") {
 			profile, err := m.opts.Store.WorkerProfile(ctx, taskID, req.Identity)
@@ -903,7 +913,7 @@ func (m *Manager) execute(ctx context.Context, taskID string, controller workerC
 			req.Identity = profile.Identity
 		}
 		result, err = controller.Spawn(ctx, runner.WorkerSpec{
-			Identity: req.Identity, Label: strings.TrimSpace(req.Label), Prompt: req.Prompt, TargetFiles: files,
+			Identity: req.Identity, Label: strings.TrimSpace(req.Label), Prompt: req.Prompt,
 		})
 		if err != nil {
 			return Response{}, err

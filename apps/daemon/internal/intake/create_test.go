@@ -79,27 +79,51 @@ func (g *createGitHub) ListIntakeIssues(context.Context, config.Repo) ([]github.
 	return nil, nil
 }
 
+func leadFixtureDraft(ctx context.Context, req intakeagent.Request, res intakeagent.Result) (intakeagent.Result, error) {
+	if res.Draft == nil || res.Intent != intakeagent.IntentComplete {
+		return res, nil
+	}
+	res.Action = "confirm"
+	for _, action := range req.Actions {
+		if action == "direct" {
+			res.Action = "direct"
+		}
+	}
+	for _, turn := range req.Turns {
+		if !turn.Handled && turn.Role == intakeagent.RoleUser {
+			res.DecisionMessageID = turn.MessageID
+			res.DecisionSenderOpenID = turn.SenderOpenID
+		}
+	}
+	if req.ConfirmedScope != "" {
+		res.Draft.Goal = req.ConfirmedScope
+	}
+	var err error
+	res.IssueCandidates, err = req.LoadOpenIssues(ctx)
+	return res, err
+}
+
 // createAgent fakes the summary turn behind the normal entry point.
 type createAgent struct{ calls int }
 
-func (a *createAgent) Intake(context.Context, intakeagent.Request) (intakeagent.Result, error) {
+func (a *createAgent) Intake(ctx context.Context, req intakeagent.Request) (intakeagent.Result, error) {
 	a.calls++
-	return intakeagent.Result{
+	return leadFixtureDraft(ctx, req, intakeagent.Result{
 		Intent: intakeagent.IntentComplete, DecisionMessageID: "original", DecisionSenderOpenID: "requester",
 		Draft: &intakeagent.Draft{
 			Title: "任务列表增加项目筛选", Goal: "任务列表支持按项目筛选",
 			ProblemEvidence: "任务列表缺少项目筛选", NonGoals: "不改变权限模型",
 			AcceptanceCriteria: "- 任务列表可以按项目筛选",
 		},
-	}, nil
+	})
 }
 
 func (*createAgent) Dedupe(context.Context, intakeagent.DedupeRequest) (intakeagent.DedupeResult, error) {
 	return intakeagent.DedupeResult{}, nil
 }
 
-// driveDirectDiscussion authorizes direct creation through the worker's real
-// discussion path, executing only the specified row so unrelated due sessions
+// driveDirectDiscussion tests resuming from a historically authorized state
+// without a draft, executing only the specified row so unrelated due sessions
 // are untouched.
 func driveDirectDiscussion(t *testing.T, s *Service, sessionID string) {
 	t.Helper()
@@ -117,12 +141,10 @@ func driveDirectDiscussion(t *testing.T, s *Service, sessionID string) {
 	if latestMessageID == "" {
 		t.Fatal("direct discussion requires a user message")
 	}
-	agent := &observeAgent{result: &intakeagent.Result{
-		Action:               "direct",
-		DecisionMessageID:    latestMessageID,
-		DecisionSenderOpenID: r.Origin.Requester,
-	}}
-	if err := s.executeIntake(t.Context(), WorkerOptions{Agent: agent, GitHub: &observeGitHub{}, AttachmentDir: t.TempDir()}, row, r); err != nil {
+	if _, err := s.mutate(t.Context(), row, func(row *store.IntakeRow, r *record) error {
+		r.Status, r.Pending = statusCollecting, ""
+		return applyAgentAction(r, row, intakeagent.Result{Action: "direct", DecisionMessageID: latestMessageID, DecisionSenderOpenID: r.Origin.Requester})
+	}); err != nil {
 		t.Fatalf("drive direct discussion: %v", err)
 	}
 }
@@ -805,8 +827,20 @@ func TestIntakeCreateWriteUnknownStillGatesInputsAndPending(t *testing.T) {
 	g := &createGitHub{postErr: func(int) error { return ambiguousTLSFailure() }}
 	a := &createAgent{}
 	runCreateWorker(t, s, g, a)
-	if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "late", Kind: "message", Text: "改需求", Actor: "requester"}); !errors.Is(err, store.ErrConflict) {
-		t.Fatalf("write_unknown accepted an input: %v", err)
+	for i := 0; i < 2; i++ {
+		if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "late", Kind: "message", Text: "改需求", Actor: "requester"}); err != nil {
+			t.Fatalf("write_unknown rejected input: %v", err)
+		}
+	}
+	_, r := loadIntakeRecord(t, s.DB, session.ID)
+	if len(r.Buffered) != 1 {
+		t.Fatalf("buffered inputs = %d, want 1", len(r.Buffered))
+	}
+	if r.Status != statusWriteUnknown {
+		t.Fatalf("status = %q, want %q", r.Status, statusWriteUnknown)
+	}
+	if g.posts != 1 {
+		t.Fatalf("posts = %d, want 1", g.posts)
 	}
 	if pending, err := s.Pending(t.Context(), "acme/app", "acme/app#5"); err != nil || !pending {
 		t.Fatalf("unknown create write stopped gating scheduling: %t %v", pending, err)
@@ -826,7 +860,7 @@ type scriptedAgent struct {
 	calls  int
 }
 
-func (a *scriptedAgent) Intake(_ context.Context, _ intakeagent.Request) (intakeagent.Result, error) {
+func (a *scriptedAgent) Intake(ctx context.Context, req intakeagent.Request) (intakeagent.Result, error) {
 	step := a.script[min(a.calls, len(a.script)-1)]
 	a.calls++
 	res := intakeagent.Result{Intent: step.intent, Reply: step.reply, ScopeRestatement: step.restatement,
@@ -842,7 +876,7 @@ func (a *scriptedAgent) Intake(_ context.Context, _ intakeagent.Request) (intake
 			AcceptanceCriteria: "- 任务列表可以按项目筛选",
 		}
 	}
-	return res, nil
+	return leadFixtureDraft(ctx, req, res)
 }
 
 func (*scriptedAgent) Dedupe(context.Context, intakeagent.DedupeRequest) (intakeagent.DedupeResult, error) {

@@ -16,14 +16,14 @@ type recoveryAgent struct {
 	results []intakeagent.Result
 }
 
-func (a *recoveryAgent) Intake(context.Context, intakeagent.Request) (intakeagent.Result, error) {
+func (a *recoveryAgent) Intake(ctx context.Context, req intakeagent.Request) (intakeagent.Result, error) {
 	a.intakes++
 	if len(a.results) == 0 {
 		return intakeagent.Result{}, nil
 	}
 	next := a.results[0]
 	a.results = a.results[1:]
-	return next, nil
+	return leadFixtureDraft(ctx, req, next)
 }
 
 func (a *recoveryAgent) Dedupe(context.Context, intakeagent.DedupeRequest) (intakeagent.DedupeResult, error) {

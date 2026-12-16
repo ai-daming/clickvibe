@@ -126,7 +126,7 @@ func specFixture(t *testing.T, h http.HandlerFunc, routes ...config.Route) (*App
 	}
 	cfg := &config.Config{Routes: routes}
 	svc := &bridge.Service{Config: cfg, Store: db, Owners: map[string]*daemonclient.Client{routes[0].Repo: node}, Logger: testLogger()}
-	a := &App{Config: cfg, Store: db, Routing: routing, Bridge: svc, RemoteIntake: true, Logger: testLogger()}
+	a := &App{Config: cfg, Store: db, Routing: routing, Bridge: svc, Logger: testLogger()}
 	return a, newSpecDaemon(nil)
 }
 
@@ -211,7 +211,7 @@ func TestRemoteSpecWatchResumesAfterRestartAndStopsOnTerminal(t *testing.T) {
 		route := config.Route{Bot: "bot", ChatID: "chat", Repo: "example/project", AllowIntake: true}
 		cfg := &config.Config{Routes: []config.Route{route}}
 		svc := &bridge.Service{Config: cfg, Store: db, Owners: map[string]*daemonclient.Client{route.Repo: node}, Logger: testLogger()}
-		a := &App{Config: cfg, Store: db, Routing: map[string]*daemonclient.Client{route.Repo: node}, Bridge: svc, RemoteIntake: true, Logger: testLogger()}
+		a := &App{Config: cfg, Store: db, Routing: map[string]*daemonclient.Client{route.Repo: node}, Bridge: svc, Logger: testLogger()}
 		return a, route
 	}()
 	seedSpecWatch(t, a, route.Bot, route.ChatID, "root", "")
@@ -330,6 +330,9 @@ func TestRemoteSpecOfficialActions(t *testing.T) {
 		}
 	}
 	joined := strings.Join(got, ",")
+	if user := specUserInputs(d); len(user) == 0 || !user[len(user)-1].MentionsOthers {
+		t.Fatal("lost mention evidence")
+	}
 	if joined != "message,message,approve,message" {
 		t.Fatalf("official action routing = %q (inputs %+v)", joined, inputs)
 	}
@@ -519,5 +522,37 @@ func TestRemoteSpecBoundOnceAcrossRestartAndStopsWhenAdmitted(t *testing.T) {
 	d.mu.Unlock()
 	if grew {
 		t.Fatal("polled a watch that no longer exists")
+	}
+}
+
+// Discovery may assign a TaskID before the scheduler has actually admitted
+// the task. A reply in that window still belongs to the same discussion.
+func TestLeadTopicWaitsForAdmissionAfterTaskDiscovery(t *testing.T) {
+	d := newSpecDaemon(map[string]daemonclient.IntakeSession{"sess-9": specSession("sess-9")})
+	a, _ := specFixture(t, d.handler, config.Route{Bot: "bot", ChatID: "chat", Repo: "example/project", AllowIntake: true})
+	reserveSpecBinding(t, a, "bot", "chat", "root", "owner", "t-1")
+	seedSpecWatch(t, a, "bot", "chat", "root", "")
+	b, err := a.Store.BindingByIssue(t.Context(), "example/project#5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := feishu.Message{RootID: "root", MessageID: "extra", ChatID: "chat", SenderOpenID: "owner", Text: "只改帖子里的名字", ParentID: "proposal"}
+	handled, err := a.continueRemoteSpecInbound(t.Context(), "bot", msg, b, "root", "")
+	if err != nil || !handled {
+		t.Fatalf("queued input not routed to Lead: handled=%v err=%v", handled, err)
+	}
+	inputs := specUserInputs(d)
+	if len(inputs) != 1 || inputs[0].Text != msg.Text || inputs[0].ParentMessageID != msg.ParentID {
+		t.Fatalf("lost or duplicated input: %+v", inputs)
+	}
+	d.mu.Lock()
+	s := d.fields["sess-9"]
+	s.SpecStatus = "admitted"
+	d.fields["sess-9"] = s
+	d.mu.Unlock()
+	msg.MessageID = "during-execution"
+	handled, err = a.continueRemoteSpecInbound(t.Context(), "bot", msg, b, "root", "")
+	if err != nil || handled || len(specUserInputs(d)) != 1 {
+		t.Fatalf("execution input captured by stale discussion: %v, %v", handled, err)
 	}
 }

@@ -1286,7 +1286,7 @@ func (d *reconDriver) Send(_ context.Context, _ string, _ SendMode) error {
 			return nil
 		}
 	}
-	d.events <- SessionEvent{Kind: SessionTurnFinished, Text: d.result, SessionID: "recon-session"}
+	d.events <- SessionEvent{Kind: SessionTurnFinished, leadSubmission: d.result, SessionID: "recon-session"}
 	return nil
 }
 

@@ -179,7 +179,7 @@ func (s *server) handleAddIntakeInput(w http.ResponseWriter, r *http.Request) {
 }
 
 func channelOnlyInput(input intake.Input) bool {
-	return input.Actor != "" || input.SentAt != 0 || input.DeliveryID != "" || input.DeliveredMessageID != "" || input.ArtifactID != "" || input.DeliveryState != "" ||
+	return input.Actor != "" || input.MentionsOthers || input.SentAt != 0 || input.DeliveryID != "" || input.DeliveredMessageID != "" || input.ArtifactID != "" || input.DeliveryState != "" ||
 		input.Kind == "artifact_receipt" || input.Kind == "delivered" || input.Kind == "bound" || input.Kind == "binding_conflict"
 }
 

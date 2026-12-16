@@ -87,9 +87,9 @@ func (e *Engine) leadGitHubEditContext(ctx context.Context, task *store.Task, re
 		attentionContext = fmt.Sprintf("Task attention for this human reply: %d. ", authorizationID)
 	}
 	return "\n\n" + attentionContext + prTitleContext + carried +
-		"\nOn an answer to a newly delivered human reply that authorizes metadata changes, record github_authorization as an array of only its explicitly confirmed fields (issue_body, pr_title). " +
-		"Use an empty array on an answer interpreting human input that withdraws that authorization. Omit the property for ordinary dialogue. " +
-		"In a later done verdict cite the applicable authorization_turn_id inside github_edits. Tasks without a recorded scope can cite attention_id for an immediate change explicitly authorized by this turn's linked Attention reply. " +
+		"\nOn an answer to a newly delivered human reply that authorizes metadata changes, run cv-worker decide answer and repeat --github-authorization FIELD only for explicitly confirmed fields (issue_body, pr_title). " +
+		"Use --clear-github-authorization on an answer interpreting human input that withdraws that authorization. Omit both flags for ordinary dialogue. " +
+		"For a later done decision use --github-edits-file FILE containing the github_edits object with the applicable authorization_turn_id. Tasks without a recorded scope can cite attention_id for an immediate change explicitly authorized by this turn's linked Attention reply. " +
 		"For each field include an expected and desired string, using the current GitHub text as expected. The PR description is not one of these fields: the daemon writes it from your pr_body, so propose no edit to it here. " +
 		"Verify any claim that GitHub content already changed and keep private replies out of GitHub writes.\n"
 }
@@ -97,10 +97,10 @@ func (e *Engine) leadGitHubEditContext(ctx context.Context, task *store.Task, re
 // A Lead controller can stay alive with Workers while it awaits a human
 // decision. Re-read the affected GitHub evidence on that later turn rather
 // than relying on the Issue snapshot from controller creation.
-func (e *Engine) refreshLeadGitHubReplyContext(ctx context.Context, taskID string, repo config.Repo) (string, *string) {
+func (e *Engine) refreshLeadGitHubReplyContext(ctx context.Context, taskID string, repo config.Repo) (string, *workerIssueSnapshot) {
 	task, err := e.Store.Task(ctx, taskID)
 	if err != nil {
-		return "\nCould not read the current task for the human reply: " + summarizeExecutionError(err.Error()), nil
+		return "\nCould not read the current task for the human reply: " + summarizeExecutionError(err.Error()), &workerIssueSnapshot{}
 	}
 	metadata := e.leadGitHubEditContext(ctx, &task, repo)
 	if metadata == "" {
@@ -108,19 +108,19 @@ func (e *Engine) refreshLeadGitHubReplyContext(ctx context.Context, taskID strin
 	}
 	current, err := e.GitHub.GetIssue(ctx, repo, task.IssueKey)
 	if err != nil {
-		return metadata + "\nThe current Issue body could not be verified: " + summarizeExecutionError(err.Error()), nil
+		return metadata + "\nThe current Issue body could not be verified: " + summarizeExecutionError(err.Error()), &workerIssueSnapshot{}
 	}
-	digest := ""
+	var snapshot workerIssueSnapshot
 	proof := ""
 	// Only an identity-valid read is authoritative: its snapshot proof may
 	// be published and cited. An invalid read keeps the body display for
 	// context but publishes no proof, so no plan can bind this delivery to
 	// an unverified snapshot.
 	if validateReviewIssue(current, &task, repo) == nil {
-		digest = issueReviewDigest(current.Body)
+		snapshot = workerIssueSnapshot{digest: issueReviewDigest(current.Body), text: workerIssueText(current)}
 		proof = leadSnapshotProofContext(taskID, store.LeadEditIssueBody, repo.Repo, task.IssueNumber, current.Body)
 	}
-	return metadata + "\nCurrent GitHub Issue body (read back):\n" + current.Body + "\n" + proof + "\n", &digest
+	return metadata + "\nCurrent GitHub Issue title (read back): " + current.Title + "\nCurrent GitHub Issue body (read back):\n" + current.Body + "\n" + proof + "\n", &snapshot
 }
 
 // leadIssueSnapshotProofContext publishes the opaque baseline proof for the

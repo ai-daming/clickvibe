@@ -47,10 +47,14 @@ var (
 type SessionConfig = AgentRequest
 
 type SessionEvent struct {
-	Kind      string
-	Text      string
-	SessionID string
-	Usage     Usage
+	// leadSubmission is the formal result of an in-process Lead driver. CLI
+	// drivers submit through the authenticated turn-specific worker channel.
+	// Never populate it from assistant text or deserialize it from CLI output.
+	leadSubmission string
+	Kind           string
+	Text           string
+	SessionID      string
+	Usage          Usage
 	// Model is the backend-reported model actually in effect for the
 	// turn's events. It is empty until a backend reports one; a reported
 	// literal "default" is ignored in favour of a later real name.
@@ -92,16 +96,17 @@ type SessionDriver interface {
 }
 
 type driverTurn struct {
-	releasePi    func()
-	done         chan struct{}
-	started      bool
-	id           string
-	model        string
-	modelRef     string // provider-qualified Pi ref, joined from one validated frame
-	parse        parseState
-	chunks       strings.Builder
-	abortPending bool
-	followUp     []string
+	codexStartRequest string
+	releasePi         func()
+	done              chan struct{}
+	started           bool
+	id                string
+	model             string
+	modelRef          string // provider-qualified Pi ref, joined from one validated frame
+	parse             parseState
+	chunks            strings.Builder
+	abortPending      bool
+	followUp          []string
 }
 
 type driverProtocol interface {
@@ -1126,7 +1131,7 @@ func (cli CLI) RunSession(ctx context.Context, req AgentRequest, hooks Hooks) (R
 	if err := driver.Send(ctx, req.Prompt, SendSteer); err != nil {
 		return Result{SessionID: driver.SessionID(), Model: reportedSessionModel(driver)}, err
 	}
-	return waitSingleTurn(ctx, driver, hooks)
+	return waitSingleTurn(ctx, driver, hooks, req.reviewDecisionFile != "")
 }
 
 // waitSingleTurn drains one turn's events until it finishes (or the
@@ -1138,7 +1143,7 @@ type terminalTurnError struct{ error }
 
 func (e terminalTurnError) Unwrap() error { return e.error }
 
-func waitSingleTurn(ctx context.Context, driver SessionDriver, hooks Hooks) (Result, error) {
+func waitSingleTurn(ctx context.Context, driver SessionDriver, hooks Hooks, hasDecisionFile bool) (Result, error) {
 	var model string
 	for {
 		select {
@@ -1189,7 +1194,7 @@ func waitSingleTurn(ctx context.Context, driver SessionDriver, hooks Hooks) (Res
 				if event.Aborted {
 					return res, errors.New("agent turn aborted")
 				}
-				if strings.TrimSpace(res.Text) == "" {
+				if !hasDecisionFile && strings.TrimSpace(res.Text) == "" {
 					return res, terminalTurnError{errors.New("agent did not return a final result")}
 				}
 				if hooks.Trace != nil {
