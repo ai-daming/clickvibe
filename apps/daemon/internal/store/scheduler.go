@@ -351,7 +351,7 @@ func (s *Store) ClaimReposExcludingWith(ctx context.Context, capacity int,
 		// next-attempt times; parked external waits that are not yet due stay
 		// out of both admission passes.
 		now := s.nowUTC()
-		candidatesCond := deferredCond + trackedCond + externalWaitDueGate + specAdmissionGate
+		candidatesCond := deferredCond + trackedCond + externalWaitDueGate + specAdmissionGate + issueBindingAdmissionGate
 		candidatesArgs := append(append(deferredArgs, trackedArgs...), ns(now))
 		// The merge pass scans every enabled repo, so gate it on one global
 		// existence probe: ordinary claims with no parked hand-off anywhere
@@ -393,6 +393,23 @@ func (tx *Tx) hasQueuedMergeHandoff(deferredCond, dueCond string, args ...any) (
 		args...).Scan(&pending)
 	return pending, err
 }
+
+const issueBindingAdmissionGate = `
+	AND NOT EXISTS (
+		SELECT 1 FROM issue_bindings b
+		WHERE b.issue_key=tasks.issue_key AND b.admitted=0
+		AND (
+			b.linking!=0
+			OR b.create_only!=0
+			OR EXISTS (
+				SELECT 1 FROM intake_sessions src
+				WHERE src.id=b.intake_id
+					AND src.connector LIKE 'feishu:%'
+					AND json_extract(CAST(src.data AS TEXT),'$.issue_reused')=1
+					AND COALESCE(json_extract(CAST(src.data AS TEXT),'$.bound'),0)=0
+			)
+		)
+	)`
 
 // admitQueued selects one queued candidate across the enabled repos and
 // transitions it out of the queue within the caller's transaction. With
@@ -463,6 +480,9 @@ func admitQueued(tx *Tx, admissions []RepoAdmission, mergeOnly bool,
 	// or clears it on proven progress).
 	selected.ExternalWait = nil
 	selected.WaitDue = time.Time{}
+	if err := tx.admitIssue(&selected); err != nil {
+		return Task{}, err
+	}
 	if _, err := tx.Exec(`UPDATE task_specs SET status='admitted' WHERE issue_key=? AND status='ready' AND create_only=0`, selected.IssueKey); err != nil {
 		return Task{}, err
 	}

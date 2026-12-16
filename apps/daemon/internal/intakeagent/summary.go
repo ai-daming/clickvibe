@@ -26,8 +26,18 @@ func runIntakeResult(ctx context.Context, run func(context.Context) ([]byte, err
 		return Result{}, errors.New("invalid response encoding")
 	}
 	res := Result{Reply: strings.TrimSpace(stripANSI(string(out)))}
-	if req.phase == phaseSummary {
-		res.Intent = IntentUnclear
+	if req.Design != nil {
+		return leadDesignResult(ctx, req, calls, res.Reply)
+	}
+	if lead := leadFrom(ctx); lead != nil {
+		res.IssueCandidates = turn.issueCandidates()
+		lead.mu.Lock()
+		req.checkRepo = lead.sha != ""
+		failed := lead.inspectErr
+		lead.mu.Unlock()
+		if failed != nil && !req.checkRepo && res.Reply != "" && (len(calls) == 0 || (len(calls) == 1 && calls[0].name == "propose_scope")) {
+			return unverifiedClarification(res, failed), nil
+		}
 	}
 	var decision string
 	for _, call := range calls {
@@ -39,8 +49,21 @@ func runIntakeResult(ctx context.Context, run func(context.Context) ([]byte, err
 			res.Artifacts = append(res.Artifacts, item)
 			continue
 		}
+		if call.name == "propose_scope" && decision == "propose_scope" {
+			// Multiple proposals in one round are revisions: only the last
+			// one counts, and an omitted target_branch must not inherit an
+			// earlier proposal's branch.
+			res.TargetBranch = nil
+			res.Intent = ""
+			res.ScopeRestatement = ""
+			res.ScopeUnchanged = false
+			if err := applyTool(ctx, &res, req, call); err != nil {
+				return Result{}, err
+			}
+			continue
+		}
 		if decision != "" {
-			return Result{}, errors.New("conflicting intake tool calls")
+			return Result{Reply: "这轮出现了不同的操作请求，未执行任何操作。请说明你现在希望怎么处理。"}, nil
 		}
 		decision = call.name
 		if err := applyTool(ctx, &res, req, call); err != nil {
@@ -51,6 +74,11 @@ func runIntakeResult(ctx context.Context, run func(context.Context) ([]byte, err
 		return Result{}, errors.New("cannot attach a deliverable to a pending operation")
 	}
 	if res.Action != "" {
+		if res.Action == "direct" || res.Action == "confirm" {
+			if err := ValidateLeadDraft(req, res); err != nil {
+				return Result{}, err
+			}
+		}
 		return res, nil
 	}
 	if err := validatePhaseResult(res, req); err != nil {
@@ -84,33 +112,6 @@ func applyTool(ctx context.Context, res *Result, req Request, call toolCall) err
 		}
 		*res = Result{MaterialIDs: arg.IDs}
 		return validateMaterialRequest(*res, req)
-	case "submit_draft":
-		var arg struct {
-			Draft
-			Difference string `json:"difference"`
-			Source     int    `json:"source_turn"`
-		}
-		if err := parseBoundedJSON(call.args, &arg); err != nil {
-			return err
-		}
-		if arg.Source < 0 || arg.Source > len(req.Turns) {
-			return errors.New("invalid difference source")
-		}
-		if arg.Source > 0 {
-			res.PreflightDifferenceMessageID = req.Turns[arg.Source-1].MessageID
-		}
-		res.PreflightDifference = arg.Difference
-		// The public Issue contract renders an empty dependency list as None.
-		// Preserve that representation when a backend sends the rendered value.
-		if len(arg.Dependencies) == 1 && strings.EqualFold(strings.TrimSpace(arg.Dependencies[0]), "None") {
-			arg.Dependencies = nil
-		}
-		if req.ConfirmedScope != "" {
-			arg.Goal = req.ConfirmedScope
-		}
-		res.Intent, res.Draft = IntentComplete, &arg.Draft
-		res.DecisionMessageID, res.DecisionSenderOpenID = req.authority.messageID, req.RequesterOpenID
-		res.DuplicateChoice, res.DuplicateIssue = req.authority.choice, req.authority.issueNumber
 	case "already_satisfied":
 		var arg struct {
 			Evidence []PreflightEvidence `json:"evidence"`
@@ -149,20 +150,18 @@ func applyTool(ctx context.Context, res *Result, req Request, call toolCall) err
 		if res.Reply == "" {
 			res.Reply = "建议按以下范围处理。"
 		}
-	case "inspect_repo", "keep_scope", "search_issues":
-		if err := parseBoundedJSON(call.args, &struct{}{}); err != nil {
+	case "inspect_repo", "search_issues":
+		if err := validateLeadNoArgs(call.args); err != nil {
 			return err
 		}
+		// Only replay adapters record read requests. Native CLIs execute them inline.
 		if call.name == "search_issues" {
 			res.SearchIssues = true
-			res.Reply = "需要核对相关 Issue。"
-		} else if call.name == "inspect_repo" {
-			res.Investigate = true
-			if res.Reply == "" {
-				res.Reply = "需要核对仓库才能确定。"
-			}
 		} else {
-			res.ScopeUnchanged = true
+			res.Investigate = true
+		}
+		if res.Reply == "" {
+			res.Reply = "还需要查证。"
 		}
 	default:
 		t, ok := currentRequester(req)
@@ -170,16 +169,26 @@ func applyTool(ctx context.Context, res *Result, req Request, call toolCall) err
 			return errors.New("action requires a current requester message")
 		}
 		if call.name == "create_issue" {
-			var arg struct {
-				Only bool `json:"create_only"`
-			}
+			var arg leadCreateArg
 			if err := parseBoundedJSON(call.args, &arg); err != nil {
 				return err
+			}
+			if arg.DuplicateIssue == nil {
+				return errors.New("create_issue requires duplicate_issue")
+			}
+			if *arg.DuplicateIssue < 0 {
+				return errors.New("negative duplicate_issue")
 			}
 			if arg.Only && !req.CreateOnlyAllowed {
 				return errors.New("issue-only action unavailable")
 			}
+			draft, err := applyDraftArg(req, res, arg.Draft, arg.Difference, arg.Source)
+			if err != nil {
+				return err
+			}
 			res.CreateOnly = arg.Only
+			res.Intent, res.Draft = IntentComplete, &draft
+			res.DuplicateIssue = *arg.DuplicateIssue
 		} else if err := parseBoundedJSON(call.args, &struct{}{}); err != nil {
 			return err
 		}

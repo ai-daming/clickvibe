@@ -9,23 +9,6 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
-// approvalWords is the exact standalone allowlist for merge approval
-// (design §7). Matching is case-insensitive after trimming Unicode
-// whitespace and edge punctuation (a leading slash is never stripped).
-var approvalWords = map[string]struct{}{
-	"/approve": {},
-	"/merge":   {},
-	"approve":  {},
-	"merge":    {},
-	"lgtm":     {},
-	"ok":       {},
-	"批准":       {},
-	"合并":       {},
-	"同意合并":     {},
-	"可以合并":     {},
-	"通过":       {},
-}
-
 // edgePunct reports whether r is trimmable edge punctuation. "/" is
 // deliberately absent so "/merge" and "/approve" survive normalization.
 func edgePunct(r rune) bool {
@@ -48,21 +31,19 @@ func trimEdges(s string) string {
 }
 
 // normalizeCommand lowercases a message after edge trimming; it is the
-// single gate for command and approval matching.
+// normalizer for legacy cancellation commands.
 func normalizeCommand(text string) string {
 	return strings.ToLower(trimEdges(strings.TrimSpace(text)))
 }
 
-// isApprovalWord reports whether the message is exactly one allowlisted
-// approval word (no embedded punctuation, suffixes or extra content).
-// Question-mark forms ("合并？", "approve?") are never approval words: they
-// receive merge-phase guidance.
-func isApprovalWord(text string) bool {
-	if isQuestionForm(text) {
-		return false
+// A normal reply (including "OK") is always discussion. Only a complete
+// slash command can request a merge, subject to the current attention.
+func isMergeCommand(text string) bool {
+	switch strings.ToLower(strings.TrimSpace(text)) {
+	case "/approve", "/merge":
+		return true
 	}
-	_, ok := approvalWords[normalizeCommand(text)]
-	return ok
+	return false
 }
 
 // isQuestionForm reports whether the message asks a question rather than

@@ -1011,7 +1011,7 @@ func newHarness(t *testing.T) *harness {
 		Config:  &cfg,
 		Store:   db,
 		Bridge:  bridgeSvc,
-		Intake:  svc,
+		topics:  legacyTopics{svc},
 		Bots:    bots,
 		Nodes:   map[string]*daemonclient.Client{testNodeID: daemonClient},
 		Routing: routing,
@@ -1260,12 +1260,12 @@ func TestGoldenJourneyIntakeToApproval(t *testing.T) {
 	})
 	h.pollOutbox(t, ctx)
 
-	// 7. An authorized exact approval word from the approver, carrying a
+	// 7. An authorized explicit approval command from the approver, carrying a
 	// fresh CreatedAt, reaches the daemon as approve_merge with the open
 	// attention id/revision.
 	approve := baseMessage("ev3", "om_appr", testApprover, now)
 	approve.RootID = "om_msg1"
-	approve.Text = "approve"
+	approve.Text = "/approve"
 	h.admit(t, ctx, approve)
 	h.pollInbound(t, ctx)
 	waitFor(t, "approve_merge daemon action", func() bool {
@@ -1273,15 +1273,15 @@ func TestGoldenJourneyIntakeToApproval(t *testing.T) {
 	})
 
 	// 8. A stale copy of an approval (CreatedAt OLDER than the attention)
-	// never approves. Neither does a rich message carrying caption "批准"
+	// never approves. Neither does a rich message carrying caption "/approve"
 	// plus a file attachment.
 	stale := baseMessage("ev4", "om_stale", testApprover, now.Add(-2*time.Hour))
 	stale.RootID = "om_msg1"
-	stale.Text = "批准"
+	stale.Text = "/approve"
 	h.admit(t, ctx, stale)
 	rich := baseMessage("ev5", "om_rich", testApprover, now)
 	rich.RootID = "om_msg1"
-	rich.Text = "批准"
+	rich.Text = "/approve"
 	rich.Resources = []feishu.Resource{{Key: "f1", Kind: "file", Name: "报告.pdf"}}
 	h.admit(t, ctx, rich)
 	h.pollInbound(t, ctx)

@@ -81,10 +81,10 @@ func TestTaskControllerDesignResetCapsOneActiveWorker(t *testing.T) {
 	}
 
 	wA, dA := h.startWorker(t, "reset-core", "a/core.go")
-	_, err := h.c.Spawn(h.ctx, WorkerSpec{Label: "reset-adjacent", Prompt: "adjacent", TargetFiles: []string{"b/adjacent.go"}})
-	designResetCapErr(t, err, "disjoint spawn")
-	_, err = h.c.Spawn(h.ctx, WorkerSpec{Label: "overlap", Prompt: "overlap", TargetFiles: []string{"a/core.go"}})
-	designResetCapErr(t, err, "overlapping spawn")
+	_, err := h.c.Spawn(h.ctx, WorkerSpec{Label: "reset-adjacent", Prompt: "adjacent"})
+	designResetCapErr(t, err, "second worker")
+	_, err = h.c.Spawn(h.ctx, WorkerSpec{Label: "reset-core-retry", Prompt: "retry core reset"})
+	designResetCapErr(t, err, "retry while first worker is active")
 
 	// A finished worker frees the single slot; the next spawn works.
 	dA.finish(t, "core reset committed")
@@ -99,7 +99,7 @@ func TestTaskControllerDesignResetCapsOneActiveWorker(t *testing.T) {
 	if status, err := h.c.Close(h.ctx, wB.WorkerID); err != nil || status.State != store.ActorClosed {
 		t.Fatalf("close active worker: %+v %v", status, err)
 	}
-	if _, err := h.c.Spawn(h.ctx, WorkerSpec{Label: "reset-docs", Prompt: "docs", TargetFiles: []string{"docs.md"}}); err != nil {
+	if _, err := h.c.Spawn(h.ctx, WorkerSpec{Label: "reset-docs", Prompt: "docs"}); err != nil {
 		t.Fatalf("spawn after closing the active worker: %v", err)
 	}
 	drainWorker(t, h)
@@ -111,16 +111,24 @@ func TestTaskControllerDesignResetCapsOneActiveWorker(t *testing.T) {
 }
 
 func TestTaskControllerOrdinaryKeepsParallel(t *testing.T) {
-	h := newControllerHarness(t, 0)
+	h := newControllerHarnessWithReview(t, 0, "", 2)
 	lead := nextValue(t, h.ctx, h.lead)
-	if initial := nextValue(t, h.ctx, lead.initial); initial != "Handle fixture issue" || strings.Contains(initial, "one active worker") {
+	if initial := nextValue(t, h.ctx, lead.initial); !ordinaryFixturePrompt(initial) || strings.Contains(initial, "one active worker") {
 		t.Fatalf("ordinary seed prompt changed: %s", initial)
 	}
 	wA, dA := h.startWorker(t, "first", "a.txt")
-	wB, dB := h.startWorker(t, "second", "b.txt")
+	wB, dB := h.startWorker(t, "second", "a.txt")
+	third := WorkerSpec{Label: "third", Prompt: "implement third"}
+	if _, err := h.c.Spawn(h.ctx, third); err == nil || !strings.Contains(err.Error(), "worker concurrency limit reached (2/2)") {
+		t.Fatalf("third Worker must wait for capacity, got %v", err)
+	}
 	dA.finish(t, "done")
-	dB.finish(t, "done")
 	h.awaitActor(t, wA.WorkerID, store.ActorIdle)
+	if _, err := h.c.Spawn(h.ctx, third); err != nil {
+		t.Fatalf("slot not released after first Worker finished: %v", err)
+	}
+	drainWorker(t, h)
+	dB.finish(t, "done")
 	h.awaitActor(t, wB.WorkerID, store.ActorIdle)
 	h.apply(t, "cancel", "")
 	if exit := nextValue(t, h.ctx, h.exit); exit.err != nil || !exit.outcome.Cancelled {

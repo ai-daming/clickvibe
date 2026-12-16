@@ -361,7 +361,7 @@ func TestPiDirectOutputOverflow(t *testing.T) {
 			return err
 		}
 		return nil
-	}})
+	}}, false)
 	if !sawStderr {
 		t.Fatal("ordinary stderr was not observed before overflow")
 	}

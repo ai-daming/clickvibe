@@ -65,10 +65,10 @@ func TestCIRepairKeepsReviewHistory(t *testing.T) {
 			}
 			controller := NewTaskController(ControllerConfig{Task: current, Repo: repo})
 			controller.actors["first"] = &controllerActor{
-				actor: store.Actor{Role: "worker", TargetFiles: []string{"first.go"}},
+				actor: store.Actor{Role: "worker"},
 				turn:  &store.ActorTurn{},
 			}
-			if err := controller.canRunWorker("second", []string{"second.go"}); err == nil ||
+			if err := controller.canRunWorker("second"); err == nil ||
 				!strings.Contains(err.Error(), "DESIGN_TRIPPED") {
 				t.Fatalf("Design Reset failed to reject a second Worker: %v", err)
 			}

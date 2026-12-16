@@ -39,7 +39,7 @@ func TestIntakeFeishuConfirmationExplainsEnabledScopes(t *testing.T) {
 		agent := &recoveryAgent{results: []intakeagent.Result{{Intent: intakeagent.IntentSupplement, Reply: "只改标题。", ScopeRestatement: "修改标题。"}}}
 		service.runDue(t.Context(), WorkerOptions{Agent: agent, GitHub: &recoveryGitHub{}})
 		view, err := service.Get(t.Context(), "", session.ID)
-		if err != nil || view.SpecEnabled != enabled || len(view.Messages) != 2 || strings.Contains(view.Messages[1].Text, "只需建单、不安排实施") != enabled || strings.Contains(view.Messages[1].Text, "请回复「") {
+		if err != nil || view.SpecEnabled != enabled || len(view.Messages) != 2 || !strings.Contains(view.Messages[1].Text, "只需建单、不安排实施") || strings.Contains(view.Messages[1].Text, "请回复「") {
 			t.Fatalf("enabled=%v: %+v %v", enabled, view, err)
 		}
 	}

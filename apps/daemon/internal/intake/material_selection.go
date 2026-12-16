@@ -182,7 +182,15 @@ func (service *Service) prepareModelRequest(ctx context.Context, options WorkerO
 	if rec.Pending == pendingSummary && rec.validApproval() && rec.ConfirmedOfferID != "" {
 		req.ConfirmedScope, req.ConfirmedOfferID = rec.ProposedScope, rec.ConfirmedOfferID
 	}
-	if rec.Pending == pendingDiscussion && options.GitHub != nil {
+	// A bound design turn shares the topic and repository scope. Its own
+	// tool list still limits which operations the Lead can request.
+	if rec.Pending == pendingDiscussion || rec.Pending == pendingSummary || (rec.IssueKey != "" && rec.Status == statusCompleted) {
+		req.ConversationID = rec.ID
+		if rec.Pending == pendingDiscussion && rec.Proposal.Status == statusAwaitingConfirmation {
+			req.ConfirmedScope, req.ConfirmedOfferID = rec.ProposedScope, rec.Proposal.DeliveryID
+		}
+	}
+	if req.ConversationID != "" && options.GitHub != nil {
 		req.LoadOpenIssues = func(ctx context.Context) ([]intakeagent.IssueRef, error) {
 			refs, err := intakeCandidates(ctx, options.GitHub, repo)
 			if err != nil {

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -18,10 +17,9 @@ import (
 )
 
 type WorkerSpec struct {
-	Identity    string
-	Label       string
-	Prompt      string
-	TargetFiles []string
+	Identity string
+	Label    string
+	Prompt   string
 }
 
 type WorkerStatus struct {
@@ -135,6 +133,10 @@ func answerWorker(reply chan workerResponse, result workerResponse) {
 }
 
 func (c *TaskController) handleWorkerCall(call workerCall) {
+	if call.action == "decide" {
+		answerWorker(call.reply, workerResponse{err: c.submitLeadDecision(call.turnID, call.message)})
+		return
+	}
 	if call.action == "reply-recap" {
 		answerWorker(call.reply, workerResponse{err: c.reportReplyRecap(call.turnID, call.message)})
 		return
@@ -305,13 +307,24 @@ func checkWorkerAdmission(tx *store.Tx, task store.Task) error {
 }
 
 func (c *TaskController) spawnWorker(spec WorkerSpec) (*controllerActor, error) {
-	if strings.TrimSpace(spec.Prompt) == "" || strings.TrimSpace(spec.Label) == "" {
-		return nil, errors.New("worker label and assignment are required")
+	if strings.TrimSpace(spec.Label) == "" {
+		return nil, errors.New("worker label is required")
+	}
+	snapshot := c.issueForSpawn()
+	if strings.TrimSpace(spec.Prompt) == "" {
+		if snapshot.text == "" {
+			return nil, errors.New("no confirmed Issue snapshot available for this worker; provide --task or --task-file")
+		}
+		spec.Prompt = "Implement the entire Issue and verify the acceptance criteria."
+	}
+	if snapshot.text != "" {
+		spec.Prompt = snapshot.text + "\n\nYour assignment (the Issue is shared context):\n" + spec.Prompt +
+			fmt.Sprintf("\nUse Refs #%d in commits. Leave issue closure to the daemon. Reproduce bugs before fixing when feasible. Report targeted test results and limits.", c.task.IssueNumber)
 	}
 	if c.config.CreateWorker == nil {
 		return nil, errors.New("worker worktree factory is unavailable")
 	}
-	if err := c.canRunWorker("", spec.TargetFiles); err != nil {
+	if err := c.canRunWorker(""); err != nil {
 		return nil, err
 	}
 	var latest int64
@@ -337,7 +350,6 @@ func (c *TaskController) spawnWorker(spec WorkerSpec) (*controllerActor, error) 
 	}
 	self := TeamMember{
 		ActorID: id, Role: "worker", Label: strings.TrimSpace(spec.Label), State: store.ActorRunning,
-		TargetFiles: append([]string{}, spec.TargetFiles...),
 	}
 	snapshotJSON, err := json.Marshal(c.snapshotForActors(actors, self))
 	if err != nil {
@@ -348,18 +360,11 @@ func (c *TaskController) spawnWorker(spec WorkerSpec) (*controllerActor, error) 
 		return nil, workerDispatchError{phase: "Worker worktree preparation", cause: err}
 	}
 	role := c.config.Repo.Roles.Worker
-	issueDigest := c.workerIssueDigest
-	if lead := c.actors[c.leadID]; lead != nil && lead.operation != nil &&
-		lead.operation.issueDigest != nil && *lead.operation.issueDigest != issueDigest {
-		// The Lead may see the replacement snapshot before the driver
-		// acknowledges delivery. Avoid binding during that window.
-		issueDigest = ""
-	}
 	rt := &controllerActor{actor: store.Actor{
 		ID: id, WorkerIdentity: spec.Identity, TaskID: c.task.ID, Role: "worker", Label: strings.TrimSpace(spec.Label),
 		Backend: role.Backend, Model: role.Model, SessionDir: c.workerSessionDir(id),
-		WorktreePath: ws.Dir, BaseSHA: ws.BaseSHA, TargetFiles: spec.TargetFiles, State: store.ActorIdle,
-		VerificationIssueDigest: issueDigest,
+		WorktreePath: ws.Dir, BaseSHA: ws.BaseSHA, State: store.ActorIdle,
+		VerificationIssueDigest: snapshot.digest,
 	}}
 	prompt := workerAssignmentPrompt(spec, role)
 	if c.config.Repo.BaseBranch != "" {
@@ -397,7 +402,7 @@ func (c *TaskController) sendWorker(rt *controllerActor, call workerCall) error 
 		return errors.New("worker message is required")
 	}
 	if rt.turn == nil {
-		if err := c.canRunWorker(rt.actor.ID, rt.actor.TargetFiles); err != nil {
+		if err := c.canRunWorker(rt.actor.ID); err != nil {
 			return err
 		}
 	}
@@ -439,47 +444,37 @@ func (c *TaskController) sendWorker(rt *controllerActor, call workerCall) error 
 	return nil
 }
 
-func (c *TaskController) canRunWorker(candidate string, files []string) error {
-	designReset := isDesignTripReport(c.task.ReviewReport)
-	running := 0
+// workerCapacity is the single Worker-capacity algorithm shared by Lead
+// prompts, team snapshots, and dispatch admission. Only active Worker turns
+// consume slots; candidate is excluded for replacement admission, and
+// extraRunning counts a not-yet-mapped Worker (a new spawn's own initial snapshot).
+func (c *TaskController) workerCapacity(candidate string, extraRunning int) WorkerCapacity {
+	limit := c.config.Repo.MaxWorkersPerTask
+	if limit <= 0 {
+		limit = 3
+	}
+	if isDesignTripReport(c.task.ReviewReport) {
+		limit = 1
+	}
+	running := extraRunning
 	for id, rt := range c.actors {
 		if id == candidate || rt.actor.Role != "worker" || rt.turn == nil {
 			continue
 		}
 		running++
-		if designReset {
-			return fmt.Errorf("DESIGN_TRIPPED design reset rework allows one active worker (running %d, limit 1); finish or close the active worker before starting another", running)
-		}
-		if targetsOverlap(files, rt.actor.TargetFiles) {
-			return errors.New("target files overlap a running worker; choose disjoint files or handle that worker first")
-		}
 	}
-	limit := c.config.Repo.MaxWorkersPerTask
-	if limit <= 0 {
-		limit = 3
-	}
-	if running >= limit {
-		return fmt.Errorf("worker concurrency limit reached (%d/%d); let a turn finish or close or abort a worker", running, limit)
-	}
-	return nil
+	return WorkerCapacity{Limit: limit, Running: running, Available: max(0, limit-running)}
 }
 
-func targetsOverlap(left, right []string) bool {
-	if len(left) == 0 || len(right) == 0 {
-		return true
+func (c *TaskController) canRunWorker(candidate string) error {
+	capacity := c.workerCapacity(candidate, 0)
+	if capacity.Available > 0 {
+		return nil
 	}
-	for _, a := range left {
-		for _, b := range right {
-			if runtime.GOOS == "darwin" {
-				// The same checkout may reside on a case-insensitive volume.
-				a, b = strings.ToLower(a), strings.ToLower(b)
-			}
-			if a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/") {
-				return true
-			}
-		}
+	if isDesignTripReport(c.task.ReviewReport) {
+		return fmt.Errorf("DESIGN_TRIPPED design reset rework allows one active worker (running %d, limit 1); finish or close the active worker before starting another", capacity.Running)
 	}
-	return false
+	return fmt.Errorf("worker concurrency limit reached (%d/%d); let a turn finish or close or abort a worker", capacity.Running, capacity.Limit)
 }
 
 func (c *TaskController) runningWorkerIDs() []string {
@@ -493,22 +488,6 @@ func (c *TaskController) runningWorkerIDs() []string {
 	return ids
 }
 
-func (c *TaskController) activePeerScopes(excludeID string) []PeerScope {
-	var peers []PeerScope
-	for id, rt := range c.actors {
-		if id == excludeID || rt.actor.Role != "worker" || rt.turn == nil {
-			continue
-		}
-		peers = append(peers, PeerScope{
-			WorkerID:    rt.actor.ID,
-			Label:       rt.actor.Label,
-			TargetFiles: append([]string{}, rt.actor.TargetFiles...),
-		})
-	}
-	slices.SortFunc(peers, func(a, b PeerScope) int { return strings.Compare(a.WorkerID, b.WorkerID) })
-	return peers
-}
-
 type workerSnapshot struct {
 	WorkerID   string `json:"worker_id"`
 	Label      string `json:"label"`
@@ -518,14 +497,13 @@ type workerSnapshot struct {
 }
 
 type workerEventPayload struct {
-	WorkerID        string   `json:"worker_id"`
-	Label           string   `json:"label"`
-	State           string   `json:"state"`
-	WorktreePath    string   `json:"worktree_path"`
-	ChangedFiles    []string `json:"changed_files"`
-	OutOfScopeFiles []string `json:"out_of_scope_files,omitempty"`
-	Summary         string   `json:"summary"`
-	LogPath         string   `json:"log_path"`
+	WorkerID     string   `json:"worker_id"`
+	Label        string   `json:"label"`
+	State        string   `json:"state"`
+	WorktreePath string   `json:"worktree_path"`
+	ChangedFiles []string `json:"changed_files"`
+	Summary      string   `json:"summary"`
+	LogPath      string   `json:"log_path"`
 	// RunID is the exact managed run (ActorTurn.ID) the summary and
 	// log_path belong to; it stays zero only for failures recorded before
 	// any turn ran. The Lead reads the full bounded evidence of that run
@@ -552,16 +530,14 @@ func (c *TaskController) workerFinished(ctx context.Context, rt *controllerActor
 		return nil
 	}
 	ok := event.Err == nil && !event.Aborted
-	var outOfScope []string
 	changesFailed := false
 	if c.config.WorkerChanges != nil {
 		changesStart := time.Now()
-		changed, extra, err := c.config.WorkerChanges(ctx, rt.actor, ok, c.activePeerScopes(rt.actor.ID))
+		changed, err := c.config.WorkerChanges(ctx, rt.actor, ok)
 		if rt.timing != nil {
 			rt.timing.ChangesDuration = time.Since(changesStart)
 		}
 		rt.actor.ChangedFiles = changed
-		outOfScope = extra
 		if ok && err != nil {
 			event.Err = err
 			ok = false
@@ -583,8 +559,8 @@ func (c *TaskController) workerFinished(ctx context.Context, rt *controllerActor
 	turn := *rt.turn
 	payload := workerEventPayload{
 		WorkerID: rt.actor.ID, Label: rt.actor.Label, State: state, WorktreePath: rt.actor.WorktreePath,
-		ChangedFiles: append([]string{}, rt.actor.ChangedFiles...), OutOfScopeFiles: append([]string{}, outOfScope...),
-		Summary: workerHandoffSummary(action, changesFailed, event), LogPath: turn.LogPath, RunID: turn.ID,
+		ChangedFiles: append([]string{}, rt.actor.ChangedFiles...),
+		Summary:      workerHandoffSummary(action, changesFailed, event), LogPath: turn.LogPath, RunID: turn.ID,
 		TokensIn: max(turn.TokensIn, event.Usage.In), TokensOut: max(turn.TokensOut, event.Usage.Out),
 		DurationMS: workerExecutionElapsed(turn, time.Now()),
 	}

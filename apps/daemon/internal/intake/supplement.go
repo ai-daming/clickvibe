@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/intakeagent"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -18,7 +19,7 @@ type bufferedInput struct {
 
 func onlyBufferedInputsChanged(expected, current store.IntakeRow) bool {
 	prior, err := unpack(expected)
-	if err != nil || !prior.SpecEnabled || prior.WritePhase != writeIssue {
+	if err != nil || prior.WritePhase != writeIssue {
 		return false
 	}
 	latest, err := unpack(current)
@@ -91,16 +92,36 @@ func (rec *record) appendSupplement(input Input) {
 	rec.SpecStatus, rec.SpecQuestion, rec.SpecSummary = store.SpecPending, "", "已收到补充，等待核对。"
 }
 
-func (service *Service) routeSupplement(ctx context.Context, tx *store.Tx, rec *record, input Input, owner string) error {
+func (service *Service) routeSupplement(ctx context.Context, tx *store.Tx, rec *record, input Input, owner string, row *store.IntakeRow) error {
 	if rec.Origin == nil || input.Actor == "" || len(rec.Messages) >= 200 {
 		return ErrInvalid
 	}
-	job, err := tx.TaskSpec(rec.IssueKey)
-	if err != nil {
-		return err
-	}
-	if job.IntakeID != rec.ID {
-		return store.ErrConflict
+	var (
+		job store.SpecJob
+		err error
+	)
+	if rec.SpecEnabled {
+		job, err = tx.TaskSpec(rec.IssueKey)
+		if err != nil {
+			return err
+		}
+		if job.IntakeID != rec.ID {
+			return store.ErrConflict
+		}
+	} else {
+		binding, err := tx.IssueBinding(rec.IssueKey)
+		if err != nil {
+			return err
+		}
+		if binding.IntakeID != rec.ID {
+			return store.ErrConflict
+		}
+		job.IntakeID = binding.IntakeID
+		if binding.Admitted {
+			job.Status = store.SpecAdmitted
+		} else {
+			job.Status = store.SpecPending
+		}
 	}
 	if owner != "" {
 		input.SentAt = nowMilli()
@@ -135,12 +156,7 @@ func (service *Service) routeSupplement(ctx context.Context, tx *store.Tx, rec *
 		if input.Actor != rec.Origin.Requester {
 			return store.ErrConflict
 		}
-		var text strings.Builder
-		fmt.Fprintf(&text, "%s", input.Text)
-		for _, attachment := range input.Attachments {
-			fmt.Fprintf(&text, "\n补充材料：%s（原会话消息 %s）", attachment.Name, input.ID)
-		}
-		payload, err := json.Marshal(map[string]string{"text": text.String()})
+		payload, err := json.Marshal(map[string]string{"text": linkedSupplementText(input)})
 		if err != nil {
 			return err
 		}
@@ -153,12 +169,47 @@ func (service *Service) routeSupplement(ctx context.Context, tx *store.Tx, rec *
 		rec.SpecStatus, rec.SpecSummary = store.SpecAdmitted, "已交给当前实施任务。"
 		return nil
 	}
+	if !rec.SpecEnabled {
+		row.NextAt = nowMilli()
+		rec.UnanalyzedInputs++
+		return tx.QueueSupplement(rec.IssueKey, rec.ID, input.ID, linkedSupplementText(input))
+	}
 	return tx.BindSpec(rec.IssueKey, rec.ID, rec.SpecRevision, rec.CreateOnly)
+}
+
+func linkedSupplementText(input Input) string {
+	var text strings.Builder
+	text.WriteString(intakeagent.SanitizeSecretsKeepLinks(input.Text))
+	if input.ParentMessageID != "" {
+		fmt.Fprintf(&text, "\n关联消息：%s", input.ParentMessageID)
+	}
+	for _, attachment := range input.Attachments {
+		fmt.Fprintf(&text, "\n补充材料：%s（附件 %s，原会话消息 %s）", attachment.Name, attachment.ID, input.ID)
+	}
+	return text.String()
 }
 
 func (service *Service) specView(ctx context.Context, rec record) (Session, error) {
 	view := rec.snapshot().Session
-	if !rec.SpecEnabled || rec.IssueKey == "" {
+	if rec.IssueKey == "" {
+		return view, nil
+	}
+	if !rec.SpecEnabled {
+		binding, err := service.DB.ReadIssueBinding(ctx, rec.IssueKey)
+		if errors.Is(err, store.ErrNotFound) {
+			return view, nil
+		}
+		if err != nil {
+			return Session{}, err
+		}
+		if binding.IntakeID != rec.ID {
+			return Session{}, store.ErrNotFound
+		}
+		if binding.Admitted {
+			view.SpecStatus = store.SpecAdmitted
+		} else {
+			view.SpecStatus = store.SpecPending
+		}
 		return view, nil
 	}
 	job, err := service.DB.ReadSpec(ctx, rec.IssueKey)

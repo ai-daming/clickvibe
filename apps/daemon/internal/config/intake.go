@@ -12,10 +12,9 @@ const (
 	IntakeBackendClaude = "claude"
 )
 
-// IntakeAgent controls the startup model for demand collection. The repo
-// and proxy are taken from the Daemon configuration, not from the channel.
-// Provider optionally names a model_connections entry and requires a
-// concrete model.
+// IntakeAgent preserves old configuration files and discussion timeouts.
+// Backend, Provider and Model are accepted for compatibility only. All new
+// discussion and design turns use the repository's resolved Roles.Lead.
 type IntakeAgent struct {
 	Backend                 string `json:"backend,omitempty"`
 	Provider                string `json:"provider,omitempty"`

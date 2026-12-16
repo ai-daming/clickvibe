@@ -95,7 +95,8 @@ func inputMessage(in Input) Message {
 	return Message{
 		ID: in.ID, Role: "user", Text: in.Text, Actor: in.Actor, SentAt: in.SentAt,
 		ParentMessageID: in.ParentMessageID, ReplacesMessageID: in.ReplacesMessageID,
-		Attachments: in.Attachments,
+		Attachments:    in.Attachments,
+		MentionsOthers: in.MentionsOthers,
 	}
 }
 
@@ -281,9 +282,6 @@ func (s *Service) Start(ctx context.Context, owner, key string, req Create) (Ses
 			Seen:    map[string]string{input.ID: inDigest},
 			Branch:  repo.BaseBranch,
 			Pending: pendingDiscussion,
-		}
-		if input.CreateOnly && !repo.RequireSpec {
-			return ErrInvalid
 		}
 		r.CreateOnly = input.CreateOnly
 		r.markMaterialVersions(input)

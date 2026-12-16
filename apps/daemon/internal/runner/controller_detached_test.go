@@ -135,7 +135,7 @@ func TestDetachedFreshTurnAnchorsAndClosesNormally(t *testing.T) {
 	go func() { result, err := c.Run(baseCtx); exit <- controllerExit{result, err} }()
 
 	prompt := nextValue(t, baseCtx, lead.initial)
-	if prompt != "Handle fixture issue" {
+	if !ordinaryFixturePrompt(prompt) {
 		t.Fatalf("unexpected lead prompt %q", prompt)
 	}
 	anchors, detached, closed := lead.snapshot()
@@ -321,7 +321,7 @@ func TestDetachedAdoptsActiveTurnAndFinishesThroughStateMachine(t *testing.T) {
 	// Replay of the finished turn arrives through the driver event stream
 	// and flows through the existing state machine.
 	lead.mu.Lock()
-	lead.events <- SessionEvent{Kind: SessionTurnFinished, Text: doneVerdict(), Model: "codex-actual", Usage: Usage{In: 5, Out: 1}}
+	lead.events <- SessionEvent{Kind: SessionTurnFinished, leadSubmission: doneVerdict(), Model: "codex-actual", Usage: Usage{In: 5, Out: 1}}
 	lead.mu.Unlock()
 	out := nextValue(t, baseCtx, exit)
 	if out.err != nil || out.outcome.Verdict.Status != "done" || out.outcome.Verdict.Summary != "shipped" {
@@ -395,7 +395,7 @@ func TestDetachedAdoptsIdleActorWithoutNewTurn(t *testing.T) {
 	}
 	// The fresh Lead turn runs through Detached.New alongside the adopted
 	// worker.
-	if prompt := nextValue(t, baseCtx, lead.initial); prompt != "Handle fixture issue" {
+	if prompt := nextValue(t, baseCtx, lead.initial); !ordinaryFixturePrompt(prompt) {
 		t.Fatalf("unexpected lead prompt %q", prompt)
 	}
 

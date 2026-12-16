@@ -84,7 +84,7 @@ func TestTaskControllerPersistedStageDrainBlocksBeginTurn(t *testing.T) {
 	}
 
 	// Spawn is paused and the created worktree is rolled back.
-	_, err = h.c.Spawn(h.ctx, WorkerSpec{Label: "drained", Prompt: "work", TargetFiles: []string{"x.txt"}})
+	_, err = h.c.Spawn(h.ctx, WorkerSpec{Label: "drained", Prompt: "work"})
 	if err == nil || !strings.Contains(err.Error(), "draining") {
 		t.Fatalf("spawn must report the committed stage drain pause: %v", err)
 	}
@@ -122,7 +122,7 @@ func TestTaskControllerStageDrainFinishesRunningTurnThenParks(t *testing.T) {
 	// Drain activates while a Lead turn and a Worker turn are in flight.
 	drain.mode.Store("stage")
 	lead.finish(t, "waiting on the worker result")
-	if _, err := h.c.Spawn(h.ctx, WorkerSpec{Label: "extra", Prompt: "more", TargetFiles: []string{"d.txt"}}); err == nil ||
+	if _, err := h.c.Spawn(h.ctx, WorkerSpec{Label: "extra", Prompt: "more"}); err == nil ||
 		!strings.Contains(err.Error(), "draining") {
 		t.Fatalf("spawn during drain must be rejected: %v", err)
 	}

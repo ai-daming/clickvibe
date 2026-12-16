@@ -242,7 +242,7 @@ func (d *fixtureLeadDriver) Send(ctx context.Context, prompt string, _ SendMode)
 	d.turns++
 	d.events <- SessionEvent{Kind: SessionTurnStarted, SessionID: d.sessionID}
 	result, err := d.fake.Run(ctx, cfg, Hooks{Session: func(string) error { return nil }})
-	d.events <- SessionEvent{Kind: SessionTurnFinished, Text: result.Text, Usage: result.Usage, Err: err, SessionID: d.sessionID}
+	d.events <- SessionEvent{Kind: SessionTurnFinished, Text: result.Text, leadSubmission: result.Text, Usage: result.Usage, Err: err, SessionID: d.sessionID}
 	return nil
 }
 
@@ -425,8 +425,14 @@ func TestDeliveryLocalGit(t *testing.T) {
 						if freshLead && (req.Resume || req.SessionID != "") {
 							return Result{}, errors.New("a new Lead incorrectly inherited a session")
 						}
-						if freshLead && !strings.Contains(req.Prompt, "cv-worker ci-diagnose --head <candidate-HEAD>") {
-							return Result{}, errors.New("new Lead prompt omitted the task-local CI diagnostics command")
+						// A setup retry already has a human reply, so it starts with recovery guidance.
+						if leadCalls == 1 && !scenario.setupRetry {
+							if !strings.Contains(req.Prompt, "cv-worker spawn --label LABEL") ||
+								!strings.Contains(req.Prompt, "Issue #1: Update docs") || strings.Contains(req.Prompt, "cv-worker ci-diagnose") {
+								return Result{}, errors.New("initial Lead prompt must dispatch the Issue without CI repair instructions")
+							}
+						} else if freshLead && !strings.Contains(req.Prompt, "cv-worker ci-diagnose --head <candidate-HEAD>") {
+							return Result{}, errors.New("recovery or continued delivery omitted the task-local CI diagnostics command")
 						}
 						if !freshLead && (!req.Resume || req.SessionID != wantSession) {
 							return Result{}, fmt.Errorf("Lead did not resume its actual session: %+v", req)

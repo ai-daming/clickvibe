@@ -1,15 +1,15 @@
 # ClickVibe Issue Contract
 
-本文是 ClickVibe 产品级 GitHub Issue 数据契约，供 Daemon Intake、Lead 和独立 Reviewer 共同使用。开发者可选用本地 `$gh-issue` 辅助维护 Issue。
+本文是 ClickVibe 产品级 GitHub Issue 数据契约，供 Lead、Worker 和独立 Reviewer 使用。开发者可选用本地 `$gh-issue` 辅助维护 Issue。
 
 Daemon 保留 Opt-out 准入，人工手写的普通 Issue 照常可入队。产品入口创建 Issue 或执行 `contractAffecting` 更新时适用本契约。
 
-### Intake 的使用阶段
+### Lead 从讨论到实施
 
-- 阶段 1 由内置的 `clickvibe-grill` 协助轻量澄清业务目标、范围和关键歧义。范围清楚时，以自然语言复述并请原提出人明确授权建单。这一阶段无需生成结构化草稿或完整 Issue 契约。
-- 获得有效授权后，阶段 2 以只读方式整理对话、附件及可核实的事实，生成符合第 1 节的最小业务 Issue 草稿。仅当缺失的业务信息妨碍形成可验证的 Issue 时才追问。Daemon 校验草稿并执行查重、建单。飞书和 Web Console 共用 [Intake](./design/intake.md)。
-- Intake 草稿在已知无架构影响时写 `Architecture impact: none`，缺少判断依据时写 `unknown`。技术方案、模块锚点和适用的技术约束交由 Lead 按第 2 节补齐，供独立 Reviewer 核对。
-- 项目启用 `require_spec` 后，在建单或沿用之后、首次实施之前独立运行 Spec。手写单从当前 Issue 开始，不补造对话；已开工任务不倒退。Spec 重读正文、有效补充、获准材料及目标分支，标明交付边界、非目标、验收与证据、验证路径和待实测事项。它不能授权建单、改写验收、关闭或开始实施。仅建单的意图在规格就绪后仍然有效。
+- 飞书和 Web 通过[同一会话服务](./design/intake.md)接入仓库的 Lead。普通问答直接使用自然语言。范围清楚后，原提出人可授权建单，或明确仅建单。
+- Lead 根据已确认的范围、附件和可核实的事实提供第 1 节的最小业务草稿，按需查询候选，遇到可能重复的 Issue 时请用户选择。Daemon 核对授权、版本和查重依据后执行写入。
+- 草稿在已知无架构影响时写 `Architecture impact: none`，缺少判断依据时写 `unknown`。Lead 按第 2 节补齐适用的技术约束和验证方法，供独立 Reviewer 核对。
+- 启用 `require_spec` 的项目由 Lead 在首次实施前记录设计和证据。手写单从当前 Issue 开始。已开工任务继续使用原任务。设计就绪不能替代实施许可，只有建单授权的任务保持未开工。
 - Lead 与 Reviewer 使用同一代规格。正文是验收依据；用户改变验收时先展示具体差异，经原提出人授权并核对写入结果后才能按新口径交接。评论、展示稿或分项认可不自动改变正文。基线或契约变化时重核受影响的事实、实现及审查，不复制原始私聊和原音给所有 Worker。
 
 ---

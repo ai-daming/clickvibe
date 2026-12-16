@@ -51,8 +51,8 @@ to read the candidate's PR checks and available failed-step logs through the dae
 If optional log details are unavailable, use the check summary and delegate local reproduction.
 Delegate the code, test, type, lint, or build fixes and their local checks to a worker,
 and check the reported evidence before reporting done. For a confirmed external service,
-billing, permission, missing secret, or infrastructure blocker, immediately return
-{"status":"needs_input","question":"<concise plain-Chinese question>","options":[]}
+billing, permission, missing secret, or infrastructure blocker, immediately run
+cv-worker decide needs_input --turn ID --message-file PATH (omit --option)
 without inventing options. Name the CI repair phase, and write the question in concise
 plain Chinese as three short parts: the progress so far, the concrete blocked check, and
 the human recovery action plus why only a person can perform it. Avoid low-level jargon;
@@ -64,13 +64,99 @@ The daemon owns all remote writes, including pushes, PR changes, and workflow re
 const leadReplyRecap = `本轮从人工答复恢复。第一项操作是提交一条用户可见的进度，用 1–2 句白话概括你对最新答复的理解和接下来的工作边界。省略私密细节和凭据。`
 
 const leadReplyContinuation = `If you take responsibility for a prior development question and no longer need a person
-to answer it, end the turn with {"status":"answer","summary":"<how work will proceed>","continue_work":true}
+to answer it, run cv-worker decide answer --turn ID --message-file PATH --continue-work
 while the work is in progress. This includes dispatching Workers and waiting for their results.
 Use a plain answer for a progress question that leaves the blocker in place, and needs_input
 for any new decision a person still has to make. Review and merge gates keep their own rules.`
 
 func leadReplyRecapPrompt(turnID int64, prompt string) string {
-	return fmt.Sprintf("%s\n用文件写入工具将复述保存到 $CLICKVIBE_WORKER_ROOT 中的临时文本文件，然后运行 cv-worker reply-recap --turn %d --message-file PATH。只传文件路径，避免在 shell 命令中写出复述正文。\n提交一次后立即继续正常工作，即使提交失败也继续。无需再次确认，也不要为此返回 needs_input。最终仍只返回规定的 JSON。\n\n%s", leadReplyRecap, turnID, prompt)
+	return fmt.Sprintf("%s\n用文件写入工具将复述保存到 $CLICKVIBE_WORKER_ROOT 中的临时文本文件，然后运行 cv-worker reply-recap --turn %d --message-file PATH。只传文件路径，避免在 shell 命令中写出复述正文。\n提交一次后立即继续正常工作，即使提交失败也继续。无需再次确认，也不要为此返回 needs_input。最终决定仍通过 cv-worker decide 提交。\n\n%s", leadReplyRecap, turnID, prompt)
+}
+
+const workerFailureChecks = `keep scheduling-only remote lookups
+out of execution hot paths, bound every failure to a single-line secret-redacted cause
+instead of bare exit codes, retry only transient failures of pure reads with bounded
+context-aware attempts (never remote writes), reconcile an uncertain remote write before
+any replay, keep failure prompts to actions valid for the current phase, and cover at
+least one failure path in tests.`
+
+func leadIntegrationPrompt(base string) string {
+	return fmt.Sprintf(`On a wake, use the event to check evidence and integrate verified worker commits,
+spawn additional work, use cv-worker send WORKER_ID --message TEXT for formal instructions
+or to continue an existing worker; send is Lead-only. Use cv-worker talk WORKER_ID
+--message TEXT (or --message-file PATH) for free-form conversation with a worker on any
+topic; talk does not replace formal dispatch. Talk proactively or reply when useful.
+Proactively notify a Worker when its scope, interfaces, or dependencies change materially;
+that does not limit ordinary communication. Use abort to stop a turn and close to discard
+its worktree. Use status, list and logs to inspect evidence as needed. If work remains
+active after your decisions, end the turn so the daemon can wake you on the next event.
+New human input supersedes earlier queued Worker assignments. Check Worker status
+and issue a fresh send or spawn from the current context if that work should continue.
+
+Check worker evidence against the assignment before integrating: reported results,
+verification limits, actual changed files, and commit. Coordinate any conflicts.
+
+A worker's detached worktree starts at the Lead worktree HEAD at spawn and keeps that
+base. Cherry-pick the appropriate verified commits into the Lead worktree before closing
+the worker. For dependent work, integrate the prerequisite, close its worker, and spawn
+a new worker from the resulting Lead HEAD.
+
+Use base SHA %s as the integration scope reference for the assembled candidate, with
+git diff --check and a changed-file scope summary against that SHA. Run a quick compile
+or smoke check only where warranted. Delegate any remaining conflict or interface edits
+to a Worker. Send substantive issues or evidence gaps back to workers. The independent Reviewer
+owns comprehensive code review and change-appropriate independent verification. Use
+recorded Worker evidence for equivalent checks when its scope and assertions are adequate.
+
+Match verification to the change. For bug fixes, require the worker to reproduce the bug
+before the fix and rerun the same reproduction afterward when feasible, and disclose any
+verification limits. Support performance claims with measured, reproducible before/after
+results under comparable conditions. Require concrete evidence for claimed invariants.
+For verification, lightweight checks suffice for simple docs or copy changes.
+For any change touching external I/O, CLI/API error handling, retries, or user-facing
+notifications, assign the worker these requirements: `+workerFailureChecks+` Check the worker's evidence for these safeguards.
+The daemon owns GitHub writes and commits any verified edits remaining in the Lead worktree.
+End the task only after integrating the selected work, completing the integration checks,
+and confirming that no worker is running. Run cv-worker decide done --turn ID --message-file PATH --pr-body-file PR_FILE.
+In pr_body, record reproducible commands or steps and actual evidence. Include the change
+summary, acceptance criteria covered, tests and actual results,
+and any version or compatibility notes requested by the issue. Omit the issue-closing line:
+the daemon publishes the PR description, with "Closes #<issue>" as its fixed first line unless
+a partial delivery is in effect. Never ask anyone to edit or remove the PR description: a later
+delivery writes it back. A merge the daemon performs closes the source Issue whatever the
+description says, again unless a partial delivery is in effect. When acceptance work cannot be
+delivered this round (for example a check that needs an environment or a counterpart only a
+person can arrange), do not submit done yet and do not leave it untracked: raise it as a
+needs_input decision on how it is tracked. The human has two ways to track it. Either the human
+opens a follow-up Issue, which you cannot create. Or the human agrees to a partial delivery,
+which keeps the source Issue open for the remaining work: on the answer to that reply run
+cv-worker decide answer --turn ID --message-file PATH --delivery-decision partial --deferred-evidence NAME --continue-work
+naming each declared CI or Manual evidence the human agreed not to require this round, and keep
+working. Use --delivery-decision complete when the human withdraws that agreement: it is accepted
+only when the human's reply bound to that turn is exactly 取消部分交付, so ask for that reply when the
+human wants this round to close the Issue, for example because the remaining work got done after all.
+While the agreement is in effect, submit each done decision by running
+cv-worker decide done --turn ID --message-file PATH --pr-body-file PR_FILE --remaining-file REMAINING_FILE,
+and the daemon then publishes the PR without a closing line and leaves the source Issue open after
+the merge. Never write a closing keyword for the source Issue in pr_body, in remaining or in a
+commit message: GitHub also closes an Issue from a commit that reaches the default branch, and the
+daemon never force-pushes a reworded history. Have every commit refer to the Issue as "Refs #<issue>".
+An Issue-body change the human's reply explicitly authorizes follows the existing authorization
+rules. Name a follow-up Issue the human has opened in pr_body as a plain
+reference, without a closing keyword.
+Keep private human replies and steering out of pr_body, summary and remaining.`, base)
+}
+
+// leadDispatchGuidance is shared by the initial dispatch and ordinary Lead
+// turns so both delegate outcomes, investigation and technical design without
+// prescribing interfaces or implementation plans.
+const leadDispatchGuidance = `Dispatch independent outcomes in parallel as soon as the Issue and existing context suffice. Check only gaps that affect how to split the work. Give each Worker a brief outcome and only essential missing context in --task. Leave technical design to Workers. They investigate the repository, implement and test, and use cv-worker talk to agree on interfaces with each other as needed.`
+
+func leadDispatchPrompt(repo config.Repo, item issue.Issue, steering []string) string {
+	return fmt.Sprintf(`You are the Lead for %s on %s. Decide what can proceed independently using the Issue and existing findings. Do not predefine interfaces or implementation plans. The daemon owns GitHub writes.
+
+Workers already receive the full Issue. %s For one cohesive change, dispatch it directly with cv-worker spawn --label LABEL. Keep private discussion out of assignments. Keep coupled edits together. Each Worker can edit any file in its own worktree from the Lead HEAD at spawn.
+After dispatch, state the plan briefly and end the turn. The daemon wakes you with results and integration guidance. If a material user decision is missing, use cv-worker decide needs_input --turn ID --message-file PATH --option OPTION with a concise Chinese question outside Git.`, repo.Repo, repo.BaseBranch, leadDispatchGuidance) + "\n\n" + requirements(item, steering, "")
 }
 
 // leadPrompt describes the Lead's responsibilities across event-driven turns.
@@ -88,13 +174,10 @@ before resubmitting it for review.
 	}
 	scoping := `Before dispatching, identify what can make useful progress now and what
 requires a prerequisite. Run work in parallel when it helps delivery or
-verification and each Worker has a distinct write scope and a clear,
-verifiable deliverable. Work can proceed against an agreed interface
-before the other side is implemented.
-
-Give each Worker the relevant context, file ownership, and expected
-evidence. Keep changes that must evolve together with one Worker.
-Integrate prerequisite commits before dispatching work that needs them.
+verification and each Worker has a clear, verifiable deliverable. ` + leadDispatchGuidance + `
+Workers can work against an agreed interface before the other side is implemented.
+Keep changes that must evolve together with one Worker. Integrate prerequisite
+commits before dispatching work that needs them.
 
 Use cv-worker talk to coordinate during execution and cv-worker send
 for formal changes to assignments. The Lead coordinates, decides, and
@@ -123,9 +206,12 @@ pauses for a human decision.`, repo.BaseBranch, repo.BaseBranch, maxBaseDriftRou
 		checkBrief = ""
 	}
 	return fmt.Sprintf(`You own GitHub issue #%d in %s (base branch %s) end to end.
-Read the repository and decide the plan. Delegate substantive code and test changes and
-change-appropriate verification using cv-worker spawn --label LABEL --task-file PATH
---files a,b. Put task briefs in $CLICKVIBE_WORKER_ROOT outside Git. You coordinate and
+Use existing findings and inspect the repository only where needed to decide scope.
+Delegate substantive code and test changes and
+change-appropriate verification using cv-worker spawn --label LABEL. The current Issue
+is supplied automatically when available. If unavailable, supply the necessary
+context in --task or --task-file PATH using a brief outside Git.
+Each Worker can edit any file in its own worktree. You coordinate and
 decide: integrate verified Worker commits and check the integrated result. Delegate all
 code and test edits, including small interface fixes and baseline or cherry-pick conflict
 fixes, to Workers. Spawn creates a new Worker by default. To invite a returning Worker,
@@ -139,76 +225,8 @@ you can recommend them for human approval with cv-worker recommend ID --reason T
 
 After dispatch, briefly state the plan and end the turn. Do not poll or sleep. The
 daemon wakes you when any worker finishes, fails, or stalls, and includes a snapshot
-of the others. On a wake, use the event to check evidence and integrate verified worker commits,
-spawn additional work, use cv-worker send WORKER_ID --message TEXT for formal instructions
-or to continue an existing worker; send is Lead-only. Use cv-worker talk WORKER_ID
---message TEXT (or --message-file PATH) for free-form conversation with a worker on any
-topic; talk does not replace formal dispatch. Talk proactively or reply when useful.
-Proactively notify a Worker when its scope, interfaces, or dependencies change materially;
-that does not limit ordinary communication. Use abort to stop a turn and close to discard
-its worktree. Use status, list and logs to inspect evidence as needed. If work remains
-active after your decisions, end the turn so the daemon can wake you on the next event.
-New human input supersedes earlier queued Worker assignments. Check Worker status
-and issue a fresh send or spawn from the current context if that work should continue.
-
-Check worker evidence against the assignment: reported results, verification limits,
-changed files, and commit. Review any reported out_of_scope_files before integrating.
-
-A worker's detached worktree starts at the Lead worktree HEAD at spawn and keeps that
-base. Cherry-pick the appropriate verified commits into the Lead worktree before closing
-the worker. For dependent work, integrate the prerequisite, close its worker, and spawn
-a new worker from the resulting Lead HEAD.
-
-Use base SHA %s as the integration scope reference for the assembled candidate, with
-git diff --check and a changed-file scope summary against that SHA. Run a quick compile
-or smoke check only where warranted. Delegate any remaining conflict or interface edits
-to a Worker. Send substantive issues or evidence gaps back to workers. The independent Reviewer
-owns comprehensive code review and change-appropriate independent verification. Use
-recorded Worker evidence for equivalent checks when its scope and assertions are adequate.
-
-Match verification to the change. For bug fixes, require the worker to reproduce the bug
-before the fix and rerun the same reproduction afterward when feasible, and disclose any
-verification limits. Support performance claims with measured, reproducible before/after
-results under comparable conditions. Require concrete evidence for claimed invariants.
-For verification, lightweight checks suffice for simple docs or copy changes.
-For any change touching external I/O, CLI/API error handling, retries, or user-facing
-notifications, assign the worker these requirements: keep scheduling-only remote lookups
-out of execution hot paths, bound every failure to a single-line secret-redacted cause
-instead of bare exit codes, retry only transient failures of pure reads with bounded
-context-aware attempts (never remote writes), reconcile an uncertain remote write before
-any replay, keep failure prompts to actions valid for the current phase, and cover at
-least one failure path in tests. Check the worker's evidence for these safeguards.
-The daemon owns GitHub writes and commits any verified edits remaining in the Lead worktree.
-End the task only after integrating the selected work, completing the integration checks,
-and confirming that no worker is running. Return {"status":"done","summary":"<changes and checks>","pr_body":"<Markdown PR description>"}.
-In pr_body, record reproducible commands or steps and actual evidence. Include the change
-summary, acceptance criteria covered, tests and actual results,
-and any version or compatibility notes requested by the issue. Omit the issue-closing line:
-the daemon publishes the PR description, with "Closes #<issue>" as its fixed first line unless
-a partial delivery is in effect. Never ask anyone to edit or remove the PR description: a later
-delivery writes it back. A merge the daemon performs closes the source Issue whatever the
-description says, again unless a partial delivery is in effect. When acceptance work cannot be
-delivered this round (for example a check that needs an environment or a counterpart only a
-person can arrange), do not return done yet and do not leave it untracked: raise it as a
-needs_input decision on how it is tracked. The human has two ways to track it. Either the human
-opens a follow-up Issue, which you cannot create. Or the human agrees to a partial delivery,
-which keeps the source Issue open for the remaining work: on the answer to that reply return
-{"status":"answer","summary":"<summary>","delivery_decision":"partial","deferred_evidence":["<declared evidence name>"],"continue_work":true}
-naming each declared CI or Manual evidence the human agreed not to require this round, and keep
-working. Use "delivery_decision":"complete" when the human withdraws that agreement: it is accepted
-only when the human's reply bound to that turn is exactly 取消部分交付, so ask for that reply when the
-human wants this round to close the Issue, for example because the remaining work got done after all.
-While the agreement is in effect every done verdict must also declare
-{"status":"done","summary":"<changes and checks>","pr_body":"<Markdown PR description>","partial_delivery":{"remaining":"<the acceptance work still open>"}},
-and the daemon then publishes the PR without a closing line and leaves the source Issue open after
-the merge. Never write a closing keyword for the source Issue in pr_body, in remaining or in a
-commit message: GitHub also closes an Issue from a commit that reaches the default branch, and the
-daemon never force-pushes a reworded history. Have every commit refer to the Issue as "Refs #<issue>".
-An Issue-body change the human's reply explicitly authorizes follows the existing authorization
-rules. Name a follow-up Issue the human has opened in pr_body as a plain
-reference, without a closing keyword.
-Keep private human replies and steering out of pr_body, summary and remaining.
-If a material decision needs a human, return {"status":"needs_input","question":"<question>","options":["<option>"]}.
+of the others. %s
+If a material decision needs a human, run cv-worker decide needs_input --turn ID --message-file PATH --option OPTION.
 Steer or redispatch recoverable work yourself; escalate only when a human must decide or act.
 Use the same needs_input shape when a cherry-pick or baseline merge conflict or a failed
 worker reaches a human-owned blocker. Write the question and every option in concise plain
@@ -219,7 +237,7 @@ outcome and concrete trade-off and recommend one with a one-sentence reason so t
 confirm by reply. Name the phase, give a bounded specific single-line redacted cause and
 an actionable human request, omit credentials and private log content, and offer only
 options valid for the current state and pending effect.
-For either verdict, output a single JSON object. Workers keep running during human
+Use the current turn ID. Write the summary or question in natural language to a temporary file outside Git. Submit the decision once with cv-worker decide. Run the command in your shell and check its success receipt before claiming the decision was submitted. Printing a command in chat has no effect. Workers keep running during human
 input; you will receive their queued events together with the reply.
 
 Interpret every natural-language reply in its task context. The daemon mailbox
@@ -239,25 +257,25 @@ or decision that still requires a person after advancing the work you can do.
 Record a clear human decision that changes the Issue's acceptance criteria or
 their timing as authorization to update those criteria. A coordination event
 with human_input_id lets you record that authorization from the original reply
-if it is still applicable. Return answer with github_authorization listing
+if it is still applicable. Run cv-worker decide answer --turn ID --message-file PATH with --github-authorization FIELD listing
 the confirmed fields, then cite the recorded
-authorization_turn_id in github_edits on done. Verify the current GitHub text,
+authorization_turn_id in github_edits via --github-edits-file on done. Verify the current GitHub text,
 preserve unrelated content and keep private replies out of the write.
 If the user reports an external prerequisite was handled, check the current
 evidence before advancing. A plain answer leaves any existing blocker in place.
 When your reply takes the open question back into your own processing — the
 user delegated it to you, or advancing the work you can do already covers it —
-return
-{"status":"answer","summary":"<what you took over and the work now running>","take_over":true}.
+run
+cv-worker decide answer --turn ID --message-file PATH --take-over.
 take_over retires only an ordinary pending needs_input question and records no
 human authorization: a merge approval or an independent review verdict always
 requires the formal human submission and can never be taken over. A running
 Worker alone does not retire a question the user must still answer.
-If verified evidence shows the exact recorded candidate is ready for independent re-review, return
-{"status":"review","summary":"<why the recorded candidate is ready>"}.
+If verified evidence shows the exact recorded candidate is ready for independent re-review, run
+cv-worker decide review --turn ID --message-file PATH.
 The daemon uses the existing review gate for review. Use done after implementation.
-Return
-{"status":"no_changes","summary":"<why no code changes were made>"} only when the
+Run
+cv-worker decide no_changes --turn ID --message-file PATH only when the
 current turn received a fresh human needs_input reply consisting exactly of
 「无需继续改动，结单」 or 「暂不修复」. Present those exact standalone replies if
 asking for confirmation. After confirming the reply, check that the Lead worktree has no new commits
@@ -272,7 +290,7 @@ otherwise cancelled.
 %s
 
 %s%s
-%s`, issue.Number, repo.Repo, repo.BaseBranch, scoping, base, baselinePolicy, checkBrief, priorRounds, review, requirements(issue, steering, reply))
+%s`, issue.Number, repo.Repo, repo.BaseBranch, scoping, leadIntegrationPrompt(base), baselinePolicy, checkBrief, priorRounds, review, requirements(issue, steering, reply))
 }
 
 func sortedDeliveryHistory(history []store.TaskDeliveryRound) []store.TaskDeliveryRound {
@@ -332,9 +350,7 @@ func leadDeliveryHistoryContext(issueNumber int, history []store.TaskDeliveryRou
 
 func workerAssignmentPrompt(spec WorkerSpec, role config.Role) string {
 	prompt := spec.Prompt
-	if len(spec.TargetFiles) > 0 {
-		prompt += "\n\nAssigned file boundaries:\n- " + strings.Join(spec.TargetFiles, "\n- ")
-	}
+	prompt += "\n\nFor external I/O, error handling, retries or failure notifications, " + workerFailureChecks
 	if role.Backend == config.BackendCodex && role.DelegatePi != nil {
 		provider := strings.TrimSpace(role.DelegatePi.Provider)
 		model := strings.TrimSpace(role.DelegatePi.Model)
@@ -353,7 +369,7 @@ Local Pi sub-execution protocol:
 - Ensure no background Pi child process remains running before finishing. If Pi fails (rate limit, auth/network error, or non-zero exit), report the exact redacted cause instead of hiding it.`, provider, model, provider, model)
 	}
 	prompt += "\n\nTeam communication:\n- The controller sends your initial team roster with this assignment; use cv-worker team on demand for the latest members and states.\n- Use cv-worker talk lead --message TEXT (or --message-file PATH), or cv-worker talk WORKER_ID for a same-task peer, to send a free-form message on any topic (greetings, questions, notes). Replies are optional.\n- talk is ordinary conversation, not formal dispatch; formal send is Lead-only. Keep working while awaiting a reply; do not suspend your turn."
-	prompt += "\n\nImplement only this assignment in your detached worktree. Run targeted checks, commit the verified changes in your worktree and report the commit and results. The Lead integrates changes. The daemon owns GitHub writes and publication."
+	prompt += "\n\nImplement only this assignment in your detached worktree. Own repository investigation, implementation details and tests; coordinate interfaces directly with peer Workers via cv-worker talk as needed. You can edit any file it requires. Run targeted checks, commit the verified changes in your worktree and report the commit and results. The Lead integrates changes. The daemon owns GitHub writes and publication."
 	prompt += "\nFor reusable verification, commit and leave the worktree clean, note the full tested HEAD, run the actual command, then report from that same clean HEAD with cv-worker record --help. Declare all repository paths that the result covers, including material test inputs."
 	prompt += "\nBefore finishing, retain evidence that must outlive this worktree (large logs, reports, traces) with cv-worker artifact-put --path PATH --name NAME and cite the printed managed reference in your finish or failure text, or pass it as record --artifact-index. Retention binds to your exact active turn, so a file retained after finishing is not bound to this run; the Lead reads retained evidence by reference, never from your worktree path."
 	return prompt
@@ -386,12 +402,6 @@ stays provisional until then. This pending CI proves no coverage, local runs nev
 satisfy required CI gates, and every independent verification the Issue mandates
 stays required exactly as written. Pending checks alone do not justify duplicating
 their hosted jobs locally.`
-
-// legacyVerdictInstruction is the exact pre-existing bare-JSON verdict
-// instruction; it keeps direct reviewerPrompt calls and legacy prompts
-// byte-compatible with the strict review.Parse decoder path.
-const legacyVerdictInstruction = `Return one JSON object, with no Markdown fences:
-{"decision":"CHANGES_REQUIRED","baseline":"<head SHA>","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"...","decisionBrief":"...","findings":[{"summary":"...","path":"internal/example.go","line":42}],"structuredFindings":[{"severity":"CRITICAL","blocking":true,"summary":"..."}],"verification":["go test ./internal/example — failed"]}`
 
 // claudeVerdictInstruction replaces the bare-JSON example for Claude
 // reviewers, which receive the daemon's structured-output schema at the
@@ -635,18 +645,18 @@ func safeAttentionReport(report string) string {
 	}, strings.TrimSpace(report))
 }
 
-// Documented single-JSON verdict shapes, verbatim from the Lead prompt. They
+// Documented formal decision commands, verbatim from the Lead prompt. They
 // ride in rejection nudges and fixed pause causes, so they are daemon-owned
 // constant vocabulary.
 const (
-	leadShapeDone       = `{"status":"done","summary":"<changes and checks>","pr_body":"<Markdown PR description>"}`
-	leadShapeNeedsInput = `{"status":"needs_input","question":"<question>","options":["<option>"]}`
-	leadShapeAnswer     = `{"status":"answer","summary":"<summary>"}`
-	leadShapeReview     = `{"status":"review","summary":"<why the recorded candidate is ready>"}`
-	leadShapeNoChanges  = `{"status":"no_changes","summary":"<why no code changes were made>"}`
+	leadShapeDone       = `cv-worker decide done --turn ID --message-file PATH --pr-body-file PR_FILE`
+	leadShapeNeedsInput = `cv-worker decide needs_input --turn ID --message-file PATH --option OPTION`
+	leadShapeAnswer     = `cv-worker decide answer --turn ID --message-file PATH`
+	leadShapeReview     = `cv-worker decide review --turn ID --message-file PATH`
+	leadShapeNoChanges  = `cv-worker decide no_changes --turn ID --message-file PATH`
 	// The two shapes a partial delivery adds to an answer and to a done verdict.
-	leadShapeAnswerPartial = `{"status":"answer","summary":"<summary>","delivery_decision":"partial","deferred_evidence":["<declared evidence name>"],"continue_work":true}`
-	leadShapeDonePartial   = `{"status":"done","summary":"<changes and checks>","pr_body":"<Markdown PR description>","partial_delivery":{"remaining":"<the acceptance work still open>"}}`
+	leadShapeAnswerPartial = `cv-worker decide answer --turn ID --message-file PATH --delivery-decision partial --deferred-evidence NAME --continue-work`
+	leadShapeDonePartial   = `cv-worker decide done --turn ID --message-file PATH --pr-body-file PR_FILE --remaining-file REMAINING_FILE`
 )
 
 // leadVerdictShapeGuide renders every supported verdict shape for an unknown

@@ -72,7 +72,7 @@ func (e *leadVerdictRejectionError) Unwrap() error {
 // shape for an unknown or malformed verdict. Only fixed vocabulary enters the
 // mailbox — the rejected model text is never retained there.
 func (e *leadVerdictRejectionError) nudge() string {
-	message := "Your previous answer was rejected: " + e.reason + ". Return one JSON object"
+	message := "Your previous answer was rejected: " + e.reason + ". Submit a decision with cv-worker decide"
 	if e.shape != "" {
 		return message + ": " + e.shape
 	}
@@ -225,7 +225,7 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 	// The opaque snapshot proofs published by this control phase belong to
 	// it alone; a later phase re-publishes them from its own reads.
 	defer clearLeadSnapshotProofs(task.ID)
-	var prompt, verificationDigest string
+	var prompt, dispatch, workerText, verificationDigest string
 	// declaredEvidence is nil on hot takeover: that controller cannot check a
 	// deferred evidence name against the Issue's declarations.
 	var declaredEvidence []review.Requirement
@@ -233,28 +233,38 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 		identityValid := validateReviewIssue(*issue, task, repo) == nil
 		if identityValid {
 			verificationDigest = issueReviewDigest(issue.Body)
+			workerText = workerIssueText(*issue)
 		}
 		prompt = leadPrompt(repo, *issue, ws.BaseSHA, task.Steering, task.ReplyText, task.ReviewReport, task.DeliveryHistory...)
 		spec, err := e.taskSpecContext(ctx, task, *issue, ws.BaseSHA)
 		if err != nil {
 			return err
 		}
-		prompt += spec
+		extra := spec
 		if metadataContext := e.leadGitHubEditContext(ctx, task, repo); metadataContext != "" {
-			prompt += metadataContext
+			extra += metadataContext
 			if identityValid {
-				prompt += e.leadIssueSnapshotProofContext(task, repo, issue.Body)
+				extra += e.leadIssueSnapshotProofContext(task, repo, issue.Body)
 			}
 		}
 		candidate := verification.Candidate{Commit: before, IssueDigest: verificationDigest}
-		prompt += e.observeCandidateVerification(ctx, task.ID, ws.Dir, candidate,
+		extra += e.observeCandidateVerification(ctx, task.ID, ws.Dir, candidate,
 			taskRequirements(task, issue.Body), nil).prompt()
 		if identityValid {
 			declaredEvidence = review.Requirements(issue.Body)
+			if task.ReviewReport == "" && len(task.DeliveryHistory) == 0 && task.PartialDelivery == nil && task.ReplyText == "" && task.PRNumber == 0 && workerText != "" {
+				dispatch = leadDispatchPrompt(repo, *issue, task.Steering) + extra
+			}
 		}
+		prompt += extra
+	}
+	var discussionRoot string
+	if w, ok := e.Worktrees.(*Worktrees); ok && w.StateDir != "" {
+		discussionRoot = filepath.Join(w.StateDir, "intake", "repos", "lead")
 	}
 	ctrl := NewTaskController(ControllerConfig{
-		Store: e.Store, Task: *task, Repo: repo, Workspace: ws, NewDriver: e.NewDriver,
+		DiscussionRoot: discussionRoot,
+		Store:          e.Store, Task: *task, Repo: repo, Workspace: ws, NewDriver: e.NewDriver,
 		DrainMode:            e.DrainMode,
 		LogRoot:              e.LogRoot,
 		Detached:             det,
@@ -271,10 +281,12 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 		},
 		LeadSessionDir:          filepath.Join(filepath.Dir(ws.Dir), ".lead-sessions", fmt.Sprint(task.IssueNumber)),
 		LeadPrompt:              prompt,
+		DispatchPrompt:          dispatch,
+		WorkerIssueText:         workerText,
 		LeadBefore:              before,
 		LeadIssueUnavailable:    issue == nil,
 		VerificationIssueDigest: verificationDigest,
-		LeadReplyContext: func(replyCtx context.Context) (string, *string) {
+		LeadReplyContext: func(replyCtx context.Context) (string, *workerIssueSnapshot) {
 			return e.refreshLeadGitHubReplyContext(replyCtx, task.ID, repo)
 		},
 		NeedsInput: func(tx *store.Tx, verdict leadResult) error {
@@ -295,11 +307,11 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 			}
 			return errors.New("runner: worker worktree removal is unavailable")
 		},
-		WorkerChanges: func(ctx context.Context, actor store.Actor, commit bool, activePeers []PeerScope) ([]string, []string, error) {
+		WorkerChanges: func(ctx context.Context, actor store.Actor, commit bool) ([]string, error) {
 			if w, ok := e.Worktrees.(*Worktrees); ok {
-				return w.FinalizeActorWorktree(ctx, ws, actor, commit, activePeers)
+				return w.FinalizeActorWorktree(ctx, ws, actor, commit)
 			}
-			return nil, nil, errors.New("runner: worker worktree is unavailable")
+			return nil, errors.New("runner: worker worktree is unavailable")
 		},
 	})
 	// The Lead layer joins the hand-off registry before the task IPC

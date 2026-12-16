@@ -714,8 +714,9 @@ func (d *stdioDriver) deferServerReply(frame driverFrame) bool {
 	if !d.replaying {
 		return false
 	}
-	reply := d.serverRejectReply(frame)
-	d.pendingReplies = append(d.pendingReplies, pendingReply{key: key, send: func() { d.writeReply(reply) }})
+	// Evaluate only live, unanswered requests. A historical submit_review
+	// must not create a new receipt while replay is still scanning acknowledgments.
+	d.pendingReplies = append(d.pendingReplies, pendingReply{key: key, send: func() { d.writeReply(d.serverRequestReply(frame)) }})
 	return true
 }
 

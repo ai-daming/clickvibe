@@ -11,14 +11,9 @@ import (
 )
 
 func summaryTestRequest() Request {
-	return Request{
-		RequesterOpenID: "u1",
-		PendingQuestion: "是否与已有单重复？",
-		phase:           phaseSummary,
-		checkRepo:       true,
-		Turns:           []Turn{{MessageID: "m1", SenderOpenID: "u1", Role: RoleUser, Text: "请修复登录超时"}},
-		authority:       summaryAuthority{messageID: "m1", choice: DupChoiceNew, issueNumber: 0},
-	}
+	req := leadTestRequest()
+	req.Actions = []string{"direct"}
+	return req
 }
 
 const sampleDraft = `{"title":"修复登录超时","goal":"用户能正常登录","problem_evidence":"登录后 30 秒掉线","non_goals":"无","acceptance_criteria":"- 登录后保持会话超过 10 分钟","dependencies":[]}`
@@ -30,27 +25,28 @@ func runNative(req Request, name, args, text string) (Result, error) {
 }
 
 func runDraftTool(req Request, args string) (Result, error) {
-	return runNative(req, "submit_draft", args, "")
+	return runNative(req, "create_issue", draftWithNoDuplicate(args), "")
 }
 
-func TestSummaryDraftUsesRecordedAuthorization(t *testing.T) {
-	for _, choice := range []string{"", DupChoiceNew, DupChoiceReuse} {
+func draftWithNoDuplicate(args string) string {
+	return strings.Replace(args, "{", "{\"duplicate_issue\":0,", 1)
+}
+
+func TestLeadDraftUsesCurrentRequester(t *testing.T) {
+	for _, action := range []string{"direct", "confirm"} {
 		req := summaryTestRequest()
-		req.authority.choice = choice
-		if choice == DupChoiceReuse {
-			req.authority.issueNumber = 4
-		}
+		req.Actions = []string{action}
 		r, err := runDraftTool(req, sampleDraft)
-		if err != nil || r.Draft == nil || r.Draft.Title != "修复登录超时" || r.Intent != IntentComplete || r.DecisionMessageID != "m1" || r.DecisionSenderOpenID != "u1" || r.DuplicateChoice != choice || r.DuplicateIssue != req.authority.issueNumber {
-			t.Fatal(choice, r, err)
+		if err != nil || r.Draft == nil || r.Draft.Title != "修复登录超时" || r.Intent != IntentComplete || r.DecisionMessageID != "m1" || r.DecisionSenderOpenID != "u1" || r.Action != action || r.DuplicateChoice != "" || r.DuplicateIssue != 0 {
+			t.Fatal(action, r, err)
 		}
 	}
 	for _, mutate := range []func(*Request){
-		func(r *Request) { r.authority.messageID = "" },
-		func(r *Request) { r.authority.messageID = "m2" },
+		func(r *Request) { r.Turns[0].MessageID = "" },
+		func(r *Request) { r.RequesterOpenID = "" },
 		func(r *Request) { r.Turns[0].Handled = true },
 		func(r *Request) { r.Turns[0].SenderOpenID = "other" },
-		func(r *Request) { r.PendingQuestion = "" },
+		func(r *Request) { r.Actions = []string{"reuse", "new"} },
 	} {
 		req := summaryTestRequest()
 		mutate(&req)
@@ -70,26 +66,26 @@ func TestSummaryRejectsInvalidOrConflictingToolsWithoutRepair(t *testing.T) {
 		strings.Replace(sampleDraft, `"dependencies":[]`, `"dependencies":["invalid"]`, 1),
 		strings.Replace(sampleDraft, `"dependencies":[]`, `"technical_constraints":["extra"]`, 1),
 		`{"decision_message_id":"m2",` + sampleDraft[1:], `{"decision_sender_open_id":"other",` + sampleDraft[1:],
-		`{"duplicate_choice":"reuse",` + sampleDraft[1:], `{"duplicate_issue":3,` + sampleDraft[1:],
+		`{"duplicate_choice":"reuse",` + sampleDraft[1:], `{"duplicate_issue":-1,` + sampleDraft[1:],
 		`{"duplicate_choice":"reuse"}`, `{"unexpected":"private_value"}`,
 	} {
 		calls := 0
 		_, err := runIntakeResult(t.Context(), func(ctx context.Context) ([]byte, error) {
 			calls++
-			return nil, recordTool(ctx, "submit_draft", []byte(arg))
+			return nil, recordTool(ctx, "create_issue", []byte(draftWithNoDuplicate(arg)))
 		}, summaryTestRequest())
 		if err == nil || calls != 1 || strings.Contains(err.Error(), "private_value") {
 			t.Fatal(arg, calls, err)
 		}
 	}
 	for _, tool := range []string{"create_issue", "propose_scope", "submit_draft", "already_satisfied"} {
-		_, err := runIntakeResult(t.Context(), func(ctx context.Context) ([]byte, error) {
-			if err := recordTool(ctx, "submit_draft", []byte(sampleDraft)); err != nil {
+		r, err := runIntakeResult(t.Context(), func(ctx context.Context) ([]byte, error) {
+			if err := recordTool(ctx, "create_issue", []byte(draftWithNoDuplicate(sampleDraft))); err != nil {
 				return nil, err
 			}
 			return nil, recordTool(ctx, tool, []byte(sampleDraft))
 		}, summaryTestRequest())
-		if err == nil {
+		if err == nil && (r.Action != "" || r.Draft != nil || r.Reply == "") {
 			t.Fatal("conflicting calls", tool)
 		}
 	}
@@ -98,7 +94,7 @@ func TestSummaryRejectsInvalidOrConflictingToolsWithoutRepair(t *testing.T) {
 func TestSummaryTextHasNoAuthority(t *testing.T) {
 	for _, text := range []string{"要覆盖哪些终端？", sampleDraft, "说明文字\n```clickvibe-result\n" + sampleDraft + "\n```", "\u0060``json\n" + sampleDraft + "\n```", sampleDraft + sampleDraft} {
 		r, err := runIntakeResult(t.Context(), func(context.Context) ([]byte, error) { return []byte(text), nil }, summaryTestRequest())
-		if err != nil || r.Reply != text || r.Intent != IntentUnclear || r.Draft != nil || r.DecisionMessageID != "" {
+		if err != nil || r.Reply != text || r.Intent != "" || r.Draft != nil || r.DecisionMessageID != "" {
 			t.Fatal(r, err)
 		}
 	}
@@ -116,7 +112,7 @@ func TestSummaryToolDiscardedOnFailureOrCancellation(t *testing.T) {
 		calls := 0
 		res, err := runIntakeResult(ctx, func(ctx context.Context) ([]byte, error) {
 			calls++
-			if e := recordTool(ctx, "submit_draft", []byte(sampleDraft)); e != nil {
+			if e := recordTool(ctx, "create_issue", []byte(draftWithNoDuplicate(sampleDraft))); e != nil {
 				return nil, e
 			}
 			if want == context.Canceled {
@@ -140,7 +136,7 @@ func TestIntakePromptAllowsProseAndExplainsTools(t *testing.T) {
 				t.Fatal(bad)
 			}
 		}
-		if !strings.Contains(p, "read_materials") || !strings.Contains(p, "自然回答") || strings.Contains(p, "submit_draft") != (req.phase == phaseSummary) {
+		if !strings.Contains(p, "read_materials") || !strings.Contains(p, "自然") || strings.Contains(p, "submit_draft") {
 			t.Fatal(p)
 		}
 	}
@@ -148,22 +144,22 @@ func TestIntakePromptAllowsProseAndExplainsTools(t *testing.T) {
 
 func TestDiscussionNativeActionsBoundToRequester(t *testing.T) {
 	req := Request{phase: phaseDiscussion, Actions: []string{"confirm", "cancel"}, RequesterOpenID: "owner", Turns: []Turn{{MessageID: "now", SenderOpenID: "owner", Text: "没错，就这样，先改成这样我看看"}}}
-	r, err := runNative(req, "create_issue", "{}", "已创建")
+	r, err := runNative(req, "create_issue", leadDraftArgs(`"duplicate_issue":0`), "已创建")
 	if err != nil || r.Action != "confirm" || r.DecisionMessageID != "now" || r.DecisionSenderOpenID != "owner" || r.Reply != "" {
 		t.Fatal(r, err)
 	}
 	if _, err = runNative(req, "submit_draft", sampleDraft, ""); err == nil {
 		t.Fatal("discussion accepted draft")
 	}
-	if _, err = runNative(req, "create_issue", `{"create_only":true}`, ""); err == nil {
+	if _, err = runNative(req, "create_issue", leadDraftArgs(`"create_only":true,"duplicate_issue":0`), ""); err == nil {
 		t.Fatal("unsupported mode")
 	}
 	req.CreateOnlyAllowed = true
-	if r, err = runNative(req, "create_issue", `{"create_only":true}`, ""); err != nil || !r.CreateOnly {
+	if r, err = runNative(req, "create_issue", leadDraftArgs(`"create_only":true,"duplicate_issue":0`), ""); err != nil || !r.CreateOnly {
 		t.Fatal(r, err)
 	}
 	req.Turns = append(req.Turns, Turn{SenderOpenID: "other", MessageID: "next"})
-	if _, err = runNative(req, "create_issue", "{}", ""); err == nil {
+	if _, err = runNative(req, "create_issue", leadDraftArgs(`"duplicate_issue":0`), ""); err == nil {
 		t.Fatal("other sender")
 	}
 }
@@ -230,7 +226,7 @@ func TestSummaryKeepsConfirmedGoal(t *testing.T) {
 	req.ConfirmedScope = "已起名的作者仍显示认证名字。未起名时优先显示当次任务标签。"
 	defs := intakeTools(req)
 	for _, d := range defs {
-		if d.Name == "submit_draft" && d.InputSchema["properties"].(map[string]any)["goal"] != nil {
+		if d.Name == "create_issue" && d.InputSchema["properties"].(map[string]any)["goal"] != nil {
 			t.Fatal("asked the model to redraft the confirmed goal")
 		}
 	}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 )
 
 type codexProtocol struct {
@@ -268,9 +269,13 @@ func (p *codexProtocol) init(ctx context.Context, d *stdioDriver) error {
 	// Initialize and the initialized notification share one deadline;
 	// the thread call gets a fresh, independent budget from ctx.
 	initCtx, cancelInit := context.WithTimeout(ctx, initializeTimeout)
-	_, err := d.rpc(initCtx, "initialize", map[string]any{"clientInfo": map[string]string{
+	initParams := map[string]any{"clientInfo": map[string]string{
 		"name": "clickvibe-daemon", "title": "ClickVibe Daemon", "version": "1",
-	}})
+	}}
+	if d.config.reviewDecisionFile != "" {
+		initParams["capabilities"] = map[string]bool{"experimentalApi": true}
+	}
+	_, err := d.rpc(initCtx, "initialize", initParams)
 	if err == nil {
 		err = d.write(initCtx, rpcRequest("codex", 0, "initialized", nil))
 	}
@@ -293,6 +298,9 @@ func (p *codexProtocol) init(ctx context.Context, d *stdioDriver) error {
 		"sandbox":        codexSandbox(d.config),
 	}
 	method := "thread/start"
+	if d.config.reviewDecisionFile != "" && d.config.SessionID == "" {
+		params["dynamicTools"] = []map[string]any{{"name": "submit_review", "description": "Submit the independent review of the frozen candidate, with findings and evidence.", "inputSchema": json.RawMessage(review.VerdictJSONSchema)}}
+	}
 	if model := sessionModel(d.config); model != "" {
 		params["model"] = model
 	}
@@ -327,21 +335,23 @@ func (*codexProtocol) prompt(ctx context.Context, d *stdioDriver, turn *driverTu
 	if err != nil {
 		return err
 	}
+	_, err = codexStartedTurnID(raw)
+	return err
+}
+
+func codexStartedTurnID(raw json.RawMessage) (string, error) {
 	var result struct {
 		Turn struct {
 			ID string `json:"id"`
 		} `json:"turn"`
 	}
 	if err := json.Unmarshal(raw, &result); err != nil {
-		return err
+		return "", err
 	}
 	if result.Turn.ID == "" {
-		return fmt.Errorf("Codex omitted the active turn identity")
+		return "", fmt.Errorf("Codex omitted the active turn identity")
 	}
-	d.mu.Lock()
-	turn.id = result.Turn.ID
-	d.mu.Unlock()
-	return nil
+	return result.Turn.ID, nil
 }
 
 func (*codexProtocol) steer(ctx context.Context, d *stdioDriver, turn *driverTurn, text string, mode SendMode) error {

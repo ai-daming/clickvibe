@@ -17,7 +17,7 @@ func TestTalkCurrentTurnAndTeam(t *testing.T) {
 
 	w1, _ := h.startWorker(t, "w1", "a.txt")
 	w2, d2 := func() (WorkerStatus, *mockSession) {
-		st, err := c.Spawn(h.ctx, WorkerSpec{Label: "w2", Prompt: "start w2", TargetFiles: []string{"b.txt"}})
+		st, err := c.Spawn(h.ctx, WorkerSpec{Label: "w2", Prompt: "start w2"})
 		if err != nil {
 			t.Fatalf("spawn w2: %v", err)
 		}
@@ -105,7 +105,7 @@ func TestTalkIdleQueueAndReplay(t *testing.T) {
 
 	w1, d1 := h.startWorker(t, "w1", "a.txt")
 	w2, d2 := func() (WorkerStatus, *mockSession) {
-		st, err := c.Spawn(h.ctx, WorkerSpec{Label: "w2", Prompt: "start w2", TargetFiles: []string{"b.txt"}})
+		st, err := c.Spawn(h.ctx, WorkerSpec{Label: "w2", Prompt: "start w2"})
 		if err != nil {
 			t.Fatalf("spawn w2: %v", err)
 		}

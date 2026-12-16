@@ -34,7 +34,7 @@ const (
 // needs request-ID deduplication and unknown-outcome reporting.
 func isMutation(op string) bool {
 	switch op {
-	case "spawn", "send", "abort", "close", recordOp, talkOp, artifactPutOp, nameOp, introOp, recommendOp:
+	case "spawn", "send", "abort", "close", recordOp, talkOp, artifactPutOp, nameOp, introOp, recommendOp, "decide":
 		return true
 	}
 	return false

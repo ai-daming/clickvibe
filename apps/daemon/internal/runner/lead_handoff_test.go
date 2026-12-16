@@ -818,7 +818,7 @@ func TestResumeActorsPausesWhenNoChangesPRReadFails(t *testing.T) {
 	if err := nextValue(t, ctx, ready); err != nil {
 		t.Fatalf("could not adopt Lead: %v", err)
 	}
-	lead.events <- SessionEvent{Kind: SessionTurnFinished, Text: `{"status":"done","summary":"Delivered"}`}
+	lead.events <- SessionEvent{Kind: SessionTurnFinished, leadSubmission: `{"status":"done","summary":"Delivered"}`}
 	if err := nextValue(t, ctx, done); err != nil {
 		t.Fatalf("resume: %v", err)
 	}
@@ -1393,7 +1393,7 @@ func testAdoptedDeliveryTimeoutReleasesSlot(t *testing.T, tc adoptedDeliveryTime
 		}, nil, []scheduler.Adopted{{Task: task, Done: adoptedDone}}, nil)
 	}()
 	defer func() { stopDispatch(); <-stopped }()
-	lead.events <- SessionEvent{Kind: SessionTurnFinished, Text: `{"status":"done","summary":"Delivered"}`}
+	lead.events <- SessionEvent{Kind: SessionTurnFinished, leadSubmission: `{"status":"done","summary":"Delivered"}`}
 	exit := nextValue(t, ctx, done)
 	if !errors.Is(exit, context.DeadlineExceeded) || worktrees.pushes != tc.pushes ||
 		branchReads != tc.branchReads || creates != tc.creates || bodyUpdates != tc.bodyUpdates {

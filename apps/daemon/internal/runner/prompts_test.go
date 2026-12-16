@@ -31,7 +31,7 @@ func TestLeadPromptDocumentsNoChangesClosure(t *testing.T) {
 	// The prompt is hard-wrapped; match guidance on normalized whitespace.
 	prompt := strings.Join(strings.Fields(leadPrompt(repo, issue, "base-sha", nil, "", "")), " ")
 	for _, want := range []string{
-		`{"status":"no_changes","summary":`,
+		`cv-worker decide no_changes --turn ID --message-file PATH`,
 		"「无需继续改动，结单」 or 「暂不修复」",
 		"current turn received a fresh human needs_input reply",
 		"no new commits",
@@ -43,8 +43,8 @@ func TestLeadPromptDocumentsNoChangesClosure(t *testing.T) {
 		"recorded as merged",
 		"otherwise cancelled",
 		// The established verdicts stay documented.
-		`{"status":"done","summary":`,
-		`{"status":"needs_input","question":`,
+		`cv-worker decide done --turn ID --message-file PATH`,
+		`cv-worker decide needs_input --turn ID --message-file PATH`,
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("lead prompt is missing no_changes guidance %q", want)
@@ -70,26 +70,26 @@ func TestLeadPromptStatesWhoClosesTheSourceIssue(t *testing.T) {
 		"A merge the daemon performs closes the source Issue whatever the description says, again unless a partial delivery is in effect",
 		// The question is bounded to work nothing in the pipeline can settle,
 		// and asked before done.
-		"When acceptance work cannot be delivered this round (for example a check that needs an environment or a counterpart only a person can arrange), do not return done yet and do not leave it untracked",
+		"When acceptance work cannot be delivered this round (for example a check that needs an environment or a counterpart only a person can arrange), do not submit done yet and do not leave it untracked",
 		"raise it as a needs_input decision on how it is tracked",
 		// The human picks how the work is tracked.
 		"The human has two ways to track it. Either the human opens a follow-up Issue, which you cannot create",
 		// A partial delivery is recorded only on the answer to the human's own
 		// reply, with the evidence the human agreed to defer, and can be withdrawn.
-		"Or the human agrees to a partial delivery, which keeps the source Issue open for the remaining work: on the answer to that reply return",
-		`{"status":"answer","summary":"<summary>","delivery_decision":"partial","deferred_evidence":["<declared evidence name>"],"continue_work":true}`,
+		"Or the human agrees to a partial delivery, which keeps the source Issue open for the remaining work: on the answer to that reply run",
+		`cv-worker decide answer --turn ID --message-file PATH --delivery-decision partial --deferred-evidence NAME --continue-work`,
 		"naming each declared CI or Manual evidence the human agreed not to require this round",
 		// The human's agreement already lets the work go on: recording it
 		// must not park the task on its question again.
 		"and keep working",
 		// A withdrawal lets the next merge close the Issue again: it stands on
 		// the human's exact words, never on a reading of another reply.
-		`Use "delivery_decision":"complete" when the human withdraws that agreement`,
+		`Use --delivery-decision complete when the human withdraws that agreement`,
 		"only when the human's reply bound to that turn is exactly 取消部分交付",
 		// Every later done declares the work that remains; the daemon then
 		// publishes and merges without closing the Issue.
-		"While the agreement is in effect every done verdict must also declare",
-		`{"status":"done","summary":"<changes and checks>","pr_body":"<Markdown PR description>","partial_delivery":{"remaining":"<the acceptance work still open>"}}`,
+		"While the agreement is in effect, submit each done decision by running",
+		`cv-worker decide done --turn ID --message-file PATH --pr-body-file PR_FILE --remaining-file REMAINING_FILE`,
 		"the daemon then publishes the PR without a closing line and leaves the source Issue open after the merge",
 		// GitHub also closes an Issue from a commit message, and a published
 		// history is never rewritten.
@@ -260,24 +260,25 @@ func TestLeadPromptDelegatesChangesAndChecksWorkerEvidence(t *testing.T) {
 		"scope summary",
 		"quick compile or smoke check",
 		"independent Reviewer owns comprehensive code review and change-appropriate independent verification",
-		"out_of_scope_files",
+		"actual changed files, and commit",
+		"Coordinate any conflicts",
 		"Cherry-pick the appropriate verified commits into the Lead worktree before closing the worker",
 		"cherry-pick or baseline merge conflict or a failed worker reaches a human-owned blocker",
 		"single-line redacted cause",
 		"actionable human request",
 		"offer only options valid for the current state",
-		`{"status":"needs_input","question":"<question>","options":["<option>"]}`,
-		`{"status":"done","summary":"<changes and checks>","pr_body":"<Markdown PR description>"}`,
+		`cv-worker decide needs_input --turn ID --message-file PATH --option OPTION`,
+		`cv-worker decide done --turn ID --message-file PATH --pr-body-file PR_FILE`,
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("lead prompt is missing delegation guidance %q", want)
 		}
 	}
 	evidence := strings.Index(prompt, "Check worker evidence")
-	outOfScope := strings.Index(prompt, "out_of_scope_files")
+	changes := strings.Index(prompt, "actual changed files")
 	pick := strings.Index(prompt, "Cherry-pick the appropriate verified commits")
-	if evidence > pick || outOfScope > pick {
-		t.Fatal("worker evidence and out_of_scope_files checks must precede cherry-pick")
+	if evidence < 0 || changes < 0 || pick < 0 || evidence > pick || changes > pick {
+		t.Fatal("worker evidence and actual change checks must precede cherry-pick")
 	}
 	for _, stale := range []string{
 		"Review the complete candidate", // obsolete Lead-side full-candidate review
@@ -285,6 +286,10 @@ func TestLeadPromptDelegatesChangesAndChecksWorkerEvidence(t *testing.T) {
 		"rerun the relevant checks",     // replaced by targeted integration checks after baseline sync
 		"CLICKVIBE_BROWSER_QA",
 		"Playwright",
+		"out_of_scope_files",
+		"--files",
+		"distinct write scope",
+		"file ownership",
 	} {
 		if strings.Contains(prompt, stale) {
 			t.Fatalf("lead prompt kept obsolete guidance %q", stale)
@@ -327,15 +332,69 @@ func TestLeadPromptDesignResetDelegatesRepro(t *testing.T) {
 	for _, want := range []string{
 		"frozen contract invariant",
 		"Delegate the original repro and the applicable adjacent frozen-scope checks to the worker",
-		"out_of_scope_files",
 		"one active worker",
+		"own worktree",
+		"Coordinate any conflicts",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("design reset prompt is missing %q", want)
 		}
 	}
+	for _, stale := range []string{"out_of_scope_files", "--files"} {
+		if strings.Contains(prompt, stale) {
+			t.Fatalf("design reset prompt kept obsolete file assignment guidance %q", stale)
+		}
+	}
 	if strings.Contains(prompt, "Verify the original repro") {
 		t.Fatal("design reset prompt still tells Lead to verify the original repro directly")
+	}
+}
+
+// Both the initial dispatch and ordinary scoping keep delegation
+// outcome-oriented and leave investigation, technical design and peer
+// interface coordination to Workers.
+func TestLeadDispatchDelegatesIndependentlyUsefulOutcomes(t *testing.T) {
+	repo := config.Repo{Repo: "test/prompts", BaseBranch: "main"}
+	issue := discovery.Issue{Repo: repo.Repo, Number: 9, Title: "Fixture", Body: "Fix it.", State: "open"}
+	norm := func(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+	for name, prompt := range map[string]string{
+		"initial": norm(leadDispatchPrompt(repo, issue, nil)),
+		"normal":  norm(leadPrompt(repo, issue, "base-sha", nil, "", "")),
+	} {
+		for _, want := range []string{
+			"Dispatch independent outcomes in parallel",
+			"Check only gaps that affect how to split the work",
+			"brief outcome",
+			"essential missing context",
+			"Leave technical design to Workers",
+			"cv-worker spawn --label LABEL",
+			"agree on interfaces with each other",
+		} {
+			if !strings.Contains(prompt, want) {
+				t.Fatalf("%s Lead prompt is missing %q: %s", name, want, prompt)
+			}
+		}
+		if name == "initial" && !strings.Contains(prompt, "For one cohesive change") {
+			t.Fatalf("initial Lead prompt is missing %q: %s", "For one cohesive change", prompt)
+		}
+		if name == "normal" && !strings.Contains(prompt, "If unavailable") {
+			t.Fatalf("normal Lead prompt is missing %q: %s", "If unavailable", prompt)
+		}
+	}
+
+	worker := norm(workerAssignmentPrompt(WorkerSpec{Label: "outcome", Prompt: "Implement the outcome."}, config.Role{Backend: config.BackendPi, Model: "test"}))
+	for _, want := range []string{
+		"implementation details and tests",
+		"coordinate interfaces directly with peer Workers",
+		"cv-worker talk",
+	} {
+		if !strings.Contains(worker, want) {
+			t.Fatalf("worker prompt is missing ownership guidance %q: %s", want, worker)
+		}
+	}
+	if got := strings.Count(worker, "Implement only this assignment in your detached worktree."); got != 1 {
+		t.Fatalf("worker prompt implementation scope appears %d times, want 1", got)
 	}
 }
 
@@ -355,6 +414,8 @@ func TestLeadPromptDocumentsTalkAndDelegatedEdits(t *testing.T) {
 		"Proactively notify a Worker when its scope, interfaces, or dependencies change materially",
 		"does not limit ordinary communication",
 		"talk does not replace formal dispatch",
+		"edit any file in its own worktree",
+		"agree on interfaces with each other",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("lead prompt is missing talk guidance %q", want)
@@ -362,6 +423,11 @@ func TestLeadPromptDocumentsTalkAndDelegatedEdits(t *testing.T) {
 	}
 	if strings.Contains(prompt, "Make only targeted conflict or interface fixes") {
 		t.Fatal("lead prompt kept the Lead-side code edit exception")
+	}
+	for _, stale := range []string{"--files", "disjoint paths", "file ownership"} {
+		if strings.Contains(prompt, stale) {
+			t.Fatalf("lead prompt kept obsolete file assignment guidance %q", stale)
+		}
 	}
 }
 
@@ -381,9 +447,16 @@ func TestWorkerAssignmentPromptDocumentsTeamAndTalk(t *testing.T) {
 		"do not suspend your turn",
 		"talk is ordinary conversation, not formal dispatch",
 		"formal send is Lead-only",
+		"coordinate interfaces",
+		"edit any file",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("worker prompt is missing team or talk guidance %q", want)
+		}
+	}
+	for _, stale := range []string{"Assigned file boundaries", "out_of_scope_files", "--files"} {
+		if strings.Contains(prompt, stale) {
+			t.Fatalf("worker prompt kept obsolete file assignment guidance %q", stale)
 		}
 	}
 }
@@ -400,7 +473,7 @@ func TestLeadPromptNeedsInputPlainChineseDecisionContract(t *testing.T) {
 	prompt := strings.Join(strings.Fields(leadPrompt(repo, issue, "base-sha", nil, "", "")), " ")
 	for _, want := range []string{
 		// The existing wire shape stays documented unchanged.
-		`{"status":"needs_input","question":"<question>","options":["<option>"]}`,
+		`cv-worker decide needs_input --turn ID --message-file PATH --option OPTION`,
 		// Plain-language, decision-oriented question contract.
 		"Write the question and every option in concise plain Chinese",
 		"start with the progress, the concrete blocker, and why you cannot decide or fix it alone",
@@ -444,18 +517,18 @@ func TestLeadPromptNeedsInputHumanOwnedFailureContract(t *testing.T) {
 }
 
 // Issue #418: a confirmed external CI blocker escalates immediately with the
-// existing options:[] JSON compatibility and no invented options; the question
+// existing options:[] no-option behavior and no invented options; the question
 // is concise plain Chinese naming the failed check and the human recovery
 // step, with one bounded redacted cause and the remote-write safeguard kept.
 func TestCiRepairBriefExternalBlockerNeedsInputContract(t *testing.T) {
 	// The brief is hard-wrapped; match guidance on normalized whitespace.
 	prompt := strings.Join(strings.Fields(ciRepairBrief), " ")
 	for _, want := range []string{
-		// Immediate escalation keeps the existing JSON compatibility: confirmed
+		// Immediate escalation keeps the existing no-option behavior: confirmed
 		// external blockers go out with empty options.
-		"immediately return",
-		`{"status":"needs_input","question":"`,
-		`"options":[]}`,
+		"immediately run",
+		`cv-worker decide needs_input --turn ID --message-file PATH`,
+		`omit --option`,
 		"without inventing options",
 		// The escalation names the CI repair phase and speaks without
 		// low-level jargon so a non-expert can act on it.
@@ -516,19 +589,19 @@ func TestQueueAwareReviewerPromptClaudePremiseAndSchema(t *testing.T) {
 		t.Fatalf("legacy Claude route lost the schema instruction or gained a wrong premise: %s", legacy)
 	}
 
-	// Legacy backends keep their exact pre-existing premise and instruction.
+	// Other backends keep the same CI premise and use the review command.
 	piRepo := repo
 	piRepo.Roles.Reviewer = config.Role{Backend: config.BackendPi, Model: "test-model"}
 	piPending := norm(queueAwareReviewerPrompt(piRepo, "skill", issue, pending, nil, store.Task{}, "head-sha", "base-sha"))
 	for _, want := range []string{
 		"The required GitHub checks for this exact candidate are still pending",
-		"Return one JSON object, with no Markdown fences",
+		"Submit the formal decision using the review command",
 	} {
 		if !strings.Contains(piPending, want) {
 			t.Fatalf("legacy pending reviewer prompt is missing %q", want)
 		}
 	}
-	if strings.Contains(piPending, "provided output schema") {
+	if strings.Contains(piPending, "provided output schema") || strings.Contains(piPending, "Return one JSON object") {
 		t.Fatal("legacy backend prompt wrongly received the Claude schema instruction")
 	}
 
@@ -552,7 +625,7 @@ func TestQueueAwareReviewerPromptClaudePremiseAndSchema(t *testing.T) {
 	queuePi.GitMergeQueue = &config.GitMergeQueue{}
 	queuePiPrompt := norm(queueAwareReviewerPrompt(queuePi, "skill", issue, green, nil, store.Task{}, "head-sha", "base-sha"))
 	if !strings.Contains(queuePiPrompt, "This repository uses the native Git merge queue") ||
-		!strings.Contains(queuePiPrompt, "Return one JSON object") {
+		!strings.Contains(queuePiPrompt, "Submit the formal decision using the review command") || strings.Contains(queuePiPrompt, "Return one JSON object") {
 		t.Fatalf("queue Pi prompt lost its premise or formatting guidance: %s", queuePiPrompt)
 	}
 }
@@ -568,9 +641,9 @@ func TestLeadPromptIncludesCiRepairExternalBlockerWording(t *testing.T) {
 		"Avoid low-level jargon",
 		"the progress so far, the concrete blocked check, and the human recovery action plus why only a person can perform it",
 		"name the failed check and the actionable recovery step in the question",
-		// The escalation JSON keeps empty options for confirmed blockers.
-		`{"status":"needs_input","question":"`,
-		`"options":[]}`,
+		// The escalation command keeps empty options for confirmed blockers.
+		`cv-worker decide needs_input --turn ID --message-file PATH`,
+		`omit --option`,
 		"without inventing options",
 	} {
 		if !strings.Contains(prompt, want) {

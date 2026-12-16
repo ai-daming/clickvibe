@@ -184,14 +184,14 @@ func TestNaturalQuestionAndDisqualifiedPrivilegedNeverMutate(t *testing.T) {
 		shape     []func(*Message)
 	}{
 		{
-			name: "natural approval word with mention disqualifier", state: "ready_to_merge",
+			name: "explicit approval command with mention disqualifier", state: "ready_to_merge",
 			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
-			text: "批准", shape: []func(*Message){mentionOthers},
+			text: "/approve", shape: []func(*Message){mentionOthers},
 		},
 		{
-			name: "natural approval word with attachment disqualifier", state: "ready_to_merge",
+			name: "explicit approval command with attachment disqualifier", state: "ready_to_merge",
 			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
-			text: "批准", shape: []func(*Message){attach},
+			text: "/approve", shape: []func(*Message){attach},
 		},
 		{
 			name: "natural cancel in question form", state: "queued",
@@ -606,7 +606,7 @@ func TestCardOnlySuppressesRepliesNotOtherActions(t *testing.T) {
 		svc, st, daemon := boundRoutingHarness(t, "ready_to_merge", testAttention("ready_to_merge", 7, 3))
 		seedCard(t, st)
 		queuedResult(t, daemon, stateQueued)
-		deliver(t, svc, testApprover, "批准")
+		deliver(t, svc, testApprover, "/approve")
 		if got := outboxText(t, st, testActKey); !strings.Contains(got, "已接受合并确认") {
 			t.Fatalf("approve ack lost: %q", got)
 		}

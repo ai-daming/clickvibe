@@ -75,7 +75,7 @@ func TestLeadReplyTakesOwnershipAndWakesOnWorkers(t *testing.T) {
 				h.exit <- controllerExit{outcome, err}
 			}()
 			if prompt := nextValue(t, ctx, lead.initial); !strings.Contains(prompt, userReply) ||
-				!strings.Contains(prompt, `"continue_work":true`) {
+				!strings.Contains(prompt, `cv-worker decide answer --turn ID --message-file PATH --continue-work`) {
 				t.Fatalf("Lead did not receive the Feishu reply and continuation contract: %s", prompt)
 			}
 			h.awaitLeadMailboxEmpty(t)

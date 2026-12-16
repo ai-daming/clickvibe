@@ -89,6 +89,9 @@ func (d *stdioDriver) dispatch(ctx context.Context, key string, frame any) (<-ch
 	response := make(chan driverFrame, 1)
 	d.mu.Lock()
 	d.waiting[key] = response
+	if request, ok := frame.(map[string]any); ok && request["method"] == "turn/start" && d.config.Role.Backend == "codex" && d.turn != nil {
+		d.turn.codexStartRequest = key
+	}
 	d.mu.Unlock()
 	tidy := func() {
 		d.mu.Lock()
@@ -206,6 +209,16 @@ func (d *stdioDriver) onLine(line []byte) {
 		// historical request mapping for a second processing.
 		delete(d.sentRequests, key)
 		delete(d.sentRequests, "ctrl:"+key)
+		// Bind on the reader before waking prompt. The very next frame
+		// can be submit_review for this turn, even on a busy daemon.
+		if turn := d.turn; turn != nil && turn.codexStartRequest == key {
+			turn.codexStartRequest = ""
+			if len(frame.Error) == 0 || string(frame.Error) == "null" {
+				if id, err := codexStartedTurnID(frame.Result); err == nil {
+					turn.id = id
+				}
+			}
+		}
 		frame.activeTurn = d.turn
 		waiter <- frame
 		return
@@ -214,7 +227,7 @@ func (d *stdioDriver) onLine(line []byte) {
 		if d.transport != nil && d.deferServerReply(frame) {
 			return
 		}
-		d.rejectServerRequest(frame)
+		d.answerServerRequest(frame)
 		return
 	}
 	if frame.Type == "control_request" {
@@ -250,13 +263,13 @@ func (d *stdioDriver) onLine(line []byte) {
 	}
 }
 
-func (d *stdioDriver) rejectServerRequest(frame driverFrame) {
-	d.writeReply(d.serverRejectReply(frame))
+func (d *stdioDriver) answerServerRequest(frame driverFrame) {
+	d.writeReply(d.serverRequestReply(frame))
 }
 
-// serverRejectReply builds the canned client reply for an inbound
+// serverRequestReply builds the client reply for an inbound
 // JSON-RPC server request; split out so replay can defer it verbatim.
-func (d *stdioDriver) serverRejectReply(frame driverFrame) map[string]any {
+func (d *stdioDriver) serverRequestReply(frame driverFrame) map[string]any {
 	id := frame.ID
 	reply := map[string]any{"id": id}
 	switch d.config.Role.Backend {
@@ -267,6 +280,10 @@ func (d *stdioDriver) serverRejectReply(frame driverFrame) map[string]any {
 		}
 	case "codex":
 		switch frame.Method {
+		case "item/tool/call":
+			if d.config.reviewDecisionFile != "" {
+				reply["result"] = d.submitReviewTool(frame.Params)
+			}
 		case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
 			reply["result"] = map[string]string{"decision": "decline"}
 		}

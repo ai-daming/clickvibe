@@ -9,6 +9,7 @@ import {
   getIntake,
   type Input,
   type InputDecision,
+  intakeRefreshInterval,
   listSessionMaterials,
   type MaterialSummary,
   type Session,
@@ -18,18 +19,6 @@ import { IntakeComposer } from './intake-composer'
 import { IntakeConversation } from './intake-conversation'
 import { actionsBlocked, buildActionInput, buildMessageInput, composerBlocked, type MessageRef } from './intake-inputs'
 import { useIntakeSubmission } from './use-intake-submission'
-
-const TERMINAL = new Set(['completed', 'cancelled'])
-
-function refreshInterval(session?: Session) {
-  if (!session) return false
-  if (!TERMINAL.has(session.status)) return 2000
-  return session.spec_status === 'pending' ||
-    session.spec_status === 'analyzing' ||
-    (session.spec_status === 'ready' && !session.create_only)
-    ? 2000
-    : false
-}
 
 export function IntakeDetail({ id }: { id: string }) {
   const queryClient = useQueryClient()
@@ -41,7 +30,7 @@ export function IntakeDetail({ id }: { id: string }) {
   const detail = useQuery({
     queryKey: ['intake', id],
     queryFn: ({ signal }) => getIntake(id, signal),
-    refetchInterval: (query) => refreshInterval(query.state.data),
+    refetchInterval: (query) => intakeRefreshInterval(query.state.data),
   })
 
   const session = detail.data
@@ -63,7 +52,7 @@ export function IntakeDetail({ id }: { id: string }) {
     queryKey: ['intake-materials', id, session?.messages?.length, session?.spec_status],
     queryFn: ({ signal }) => listSessionMaterials(id, signal),
     enabled: Boolean(session),
-    refetchInterval: refreshInterval(session),
+    refetchInterval: intakeRefreshInterval(session),
   })
 
   const materials = useMemo(() => {

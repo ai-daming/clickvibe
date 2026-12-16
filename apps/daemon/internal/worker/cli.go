@@ -37,7 +37,8 @@ const (
 
 const helpText = `Usage: cv-worker <command> [arguments]
 
-  spawn --label LABEL --task-file PATH [--files a,b] [--identity ID]
+  spawn --label LABEL [--task TEXT | --task-file PATH] [--identity ID]
+    Workers receive the Issue automatically. Use --task to narrow the assignment.
   roster [FILTERS]       Lead: available Workers, latest matching assignment in this project
   profile ID_OR_NAME     Lead: public profile
   history [ID_OR_NAME] [FILTERS]    Worker: own index; Lead: project resume by ID or name
@@ -51,6 +52,7 @@ const helpText = `Usage: cv-worker <command> [arguments]
   intro TEXT                        Named Worker: update your public introduction (empty clears it)
   send WORKER_ID (--message TEXT | --message-file PATH) [--interrupt]
   talk RECIPIENT (--message TEXT | --message-file PATH)
+    Use lead, a w-* worker ID, or a unique label from cv-worker team.
   team
   abort WORKER_ID
   close WORKER_ID
@@ -58,6 +60,12 @@ const helpText = `Usage: cv-worker <command> [arguments]
   status WORKER_ID
   logs WORKER_ID [--tail N] [--type TYPE[,TYPE...]] [--run-id ID]
   logs WORKER_ID --raw [--offset BYTES]
+  decide STATUS --turn ID --message-file PATH
+    answer: [--continue-work] [--take-over] [--github-authorization FIELD ... | --clear-github-authorization]
+            [--delivery-decision partial|complete] [--deferred-evidence NAME ...]
+    done: [--pr-body-file PATH] [--remaining-file PATH] [--github-edits-file PATH]
+    needs_input: [--option TEXT ...]
+    review, no_changes: the message explains the decision
   reply-recap --turn ID --message-file PATH
   ci-diagnose --head SHA
   browser-qa --scenario PATH [--timeout 1m]
@@ -143,6 +151,11 @@ func CLIStreams(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		}
 		return nil
 	}
+	if req.Op == talkOp && isTalkLabel(req.WorkerID) {
+		if err := resolveTalkRecipient(ctx, &req, post); err != nil {
+			return err
+		}
+	}
 	resp, err := post(ctx, req)
 	if req.Op == recordOp {
 		switch {
@@ -219,7 +232,7 @@ func CLIStreams(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	switch req.Op {
 	case profileOp:
 		return json.NewEncoder(stdout).Encode(resp.Profile)
-	case nameOp, introOp, recommendOp:
+	case nameOp, introOp, recommendOp, "decide":
 		return json.NewEncoder(stdout).Encode(map[string]bool{"ok": true})
 	case sessionsOp:
 		if req.TurnID > 0 {
@@ -339,6 +352,8 @@ func cliRequest(op string, args []string) (Request, error) {
 	flags := flag.NewFlagSet(op, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	switch op {
+	case "decide":
+		return decideRequest(args)
 	case replyRecapOp:
 		flags.Int64Var(&req.TurnID, "turn", 0, "current Lead turn reference from the prompt")
 		path := flags.String("message-file", "", "file containing the public recap")
@@ -449,6 +464,7 @@ func cliRequest(op string, args []string) (Request, error) {
 			return req, errors.New("worker: ci-diagnose requires --head with a full candidate HEAD SHA")
 		}
 	case "spawn":
+		task := flags.String("task", "", "worker instructions text")
 		taskFile := flags.String("task-file", "", "worker instructions file")
 		flags.Func("identity", "returning Worker identity", func(value string) error {
 			req.Identity = strings.TrimSpace(value)
@@ -457,25 +473,44 @@ func cliRequest(op string, args []string) (Request, error) {
 			}
 			return nil
 		})
-		files := flags.String("files", "", "comma-separated target files")
 		flags.StringVar(&req.Label, "label", "", "label")
 		if err := flags.Parse(args); err != nil {
 			return req, err
 		}
-		req.Label = strings.TrimSpace(req.Label)
-		if flags.NArg() != 0 || req.Label == "" || *taskFile == "" {
-			return req, errors.New("worker: --label and --task-file are required")
-		}
-		prompt, err := readTaskFile(*taskFile)
-		if err != nil {
-			return req, err
-		}
-		req.Prompt = prompt
-		if *files != "" {
-			req.Files = strings.Split(*files, ",")
-			for i, name := range req.Files {
-				req.Files[i] = strings.TrimSpace(name)
+		var taskSet, taskFileSet bool
+		flags.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "task":
+				taskSet = true
+			case "task-file":
+				taskFileSet = true
 			}
+		})
+		req.Label = strings.TrimSpace(req.Label)
+		if flags.NArg() != 0 || req.Label == "" {
+			return req, errors.New("worker: --label is required")
+		}
+		if taskSet && taskFileSet {
+			return req, errors.New("worker: supply only one of --task and --task-file")
+		}
+		switch {
+		case taskSet:
+			if strings.TrimSpace(*task) == "" {
+				return req, errors.New("worker: --task must not be empty")
+			}
+			if len(*task) > maxTaskFileBytes {
+				return req, errors.New("worker: task exceeds 4 MiB")
+			}
+			req.Prompt = *task
+		case taskFileSet:
+			if strings.TrimSpace(*taskFile) == "" {
+				return req, errors.New("worker: --task-file must not be empty")
+			}
+			prompt, err := readTaskFile(*taskFile)
+			if err != nil {
+				return req, err
+			}
+			req.Prompt = prompt
 		}
 	case "send":
 		message := flags.String("message", "", "worker instructions")
@@ -518,16 +553,10 @@ func cliRequest(op string, args []string) (Request, error) {
 			return req, errors.New("worker: supply exactly one of --message and --message-file")
 		}
 		positional := flags.Args()
-		recipient := ""
-		var err error
-		if len(positional) == 1 && positional[0] == "lead" {
-			// The task Lead is a direct chat recipient; worker-to-worker
-			// chats use their w-* IDs.
-			recipient = positional[0]
-		} else if recipient, err = cliWorkerID(positional); err != nil {
-			return req, err
+		if len(positional) != 1 || strings.TrimSpace(positional[0]) == "" || positional[0] == "w-" {
+			return req, errors.New("worker: supply one talk recipient from cv-worker team")
 		}
-		req.WorkerID, req.Prompt = recipient, *message
+		req.WorkerID, req.Prompt = positional[0], *message
 		if *messageFile != "" {
 			content, err := readTaskFile(*messageFile)
 			req.Prompt = content
@@ -682,6 +711,41 @@ func flagsFirst(args []string) []string {
 		return append(append([]string{}, args[1:]...), args[0])
 	}
 	return args
+}
+
+func isTalkLabel(recipient string) bool {
+	return recipient != "lead" && !strings.HasPrefix(recipient, "w-")
+}
+
+func resolveTalkRecipient(ctx context.Context, req *Request, lookup func(context.Context, Request) (Response, error)) error {
+	failure := func(cause string) error {
+		return errors.New(github.SummarizeDiagnostic("Worker talk recipient lookup failed. Use cv-worker team for IDs. " + redactToken(cause, os.Getenv(envToken))))
+	}
+	resp, err := lookup(ctx, Request{Op: teamOp, RequestID: uuid.NewString()})
+	if err != nil {
+		return failure(err.Error())
+	}
+	if resp.Error != "" {
+		return failure(resp.Error)
+	}
+	if resp.Team == nil {
+		return failure("Missing team snapshot.")
+	}
+	var id string
+	for _, member := range resp.Team.Workers {
+		if member.Label != req.WorkerID {
+			continue
+		}
+		if id != "" {
+			return failure("Multiple Workers share that label.")
+		}
+		id = member.ActorID
+	}
+	if id == "" {
+		return failure("No Worker has that label.")
+	}
+	req.WorkerID = id
+	return nil
 }
 
 func cliWorkerID(args []string) (string, error) {

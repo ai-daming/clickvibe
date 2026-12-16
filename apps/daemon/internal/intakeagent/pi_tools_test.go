@@ -1,6 +1,7 @@
 package intakeagent
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,7 +36,9 @@ func TestPiNativeTools(t *testing.T) {
 			`{"type":"tool_execution_end","toolName":"report_duplicate","isError":false,"result":{"details":{"args":{"number":23}}}}`,
 			`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"没有重复。"}]}}`,
 		)
-		res, err := p.Dedupe(t.Context(), DedupeRequest{Candidates: []IssueRef{{Number: 23}}})
+		res, err := runDedupeResult(t.Context(), DedupeRequest{Candidates: []IssueRef{{Number: 23}}}, func(ctx context.Context) ([]byte, error) {
+			return p.runPi(ctx, dir, piDedupeArgs(p.model), "测试工具调用", nil, nil, nil, nil)
+		})
 		if err != nil || res.DuplicateIssue != 23 {
 			t.Fatalf("dedupe result = %#v, err = %v", res, err)
 		}
@@ -87,4 +90,18 @@ func TestPiNativeTools(t *testing.T) {
 			t.Fatalf("error echoes tool arguments: %q", err.Error())
 		}
 	})
+}
+
+func TestLeadPiDefaultFollowsCLI(t *testing.T) {
+	for _, model := range []string{"", "default", "test-provider/test-model"} {
+		p := NewPiAgent(PiOptions{Model: model})
+		args := strings.Join(piIntakeArgs(p.model, "guard"), " ")
+		if model == "" || model == "default" {
+			if strings.Contains(args, "--model") {
+				t.Fatalf("CLI default was overridden: %q", args)
+			}
+		} else if !strings.Contains(args, "--model "+model+" ") {
+			t.Fatalf("lost explicit model: %q", args)
+		}
+	}
 }

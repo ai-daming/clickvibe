@@ -147,6 +147,16 @@ func (p *resumeProbe) ready(err error) {
 	p.err = err
 }
 
+func (s *fakeDetachable) submitReview(t *testing.T, decision string) {
+	t.Helper()
+	if !review.ValidDecisionName(s.cfg.reviewDecisionFile) {
+		t.Fatalf("missing review decision file in detached session")
+	}
+	if err := os.WriteFile(filepath.Join(s.cfg.WorkDir, s.cfg.reviewDecisionFile), []byte(decision), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func approveVerdictText() string {
 	return fmt.Sprintf(`{"decision":"APPROVE","baseline":%q,"breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"ok"}`,
 		reviewCandidateHEAD)
@@ -308,7 +318,8 @@ func TestDetachedReviewerResumeLiveWithoutRepeatedPrompt(t *testing.T) {
 	// The replayed turn finishes through Attach events only.
 	events := make(chan SessionEvent, 2)
 	events <- SessionEvent{Kind: SessionActivity, Trace: runlogEntryForTest("stderr", 7, 1)}
-	events <- SessionEvent{Kind: SessionTurnFinished, Text: approveVerdictText(),
+	session1.submitReview(t, approveVerdictText())
+	events <- SessionEvent{Kind: SessionTurnFinished, Text: "已完成审查",
 		SessionID: "sess-2", Model: "pi-later", Usage: Usage{In: 10, Out: 5}, SourceSeq: 8, SourceIndex: 2}
 	session2 := &fakeDetachable{events: events, sessionID: "sess-2"}
 	engine.Detached.Attach = func(_ context.Context, cfg SessionConfig, _ shim.Meta, runID string) (DetachableSession, error) {
@@ -420,6 +431,8 @@ func TestDetachedReviewerClaudeStructuredWaitResume(t *testing.T) {
 					t.Fatal(err)
 				}
 				binding.StructuredOutput = false
+				// Older sessions can replay the verified WAIT that the previous daemon already saved.
+				binding.Result = &reviewerTurnResult{Text: text, SessionID: "sess-1"}
 				if err := saveReviewContinuation(run, binding); err != nil {
 					t.Fatal(err)
 				}
@@ -524,7 +537,8 @@ func TestDetachedReviewerOfflineGapExitResume(t *testing.T) {
 	}
 	attachCalls := 0
 	events := make(chan SessionEvent, 1)
-	events <- SessionEvent{Kind: SessionTurnFinished, Text: approveVerdictText(),
+	session1.submitReview(t, approveVerdictText())
+	events <- SessionEvent{Kind: SessionTurnFinished, Text: "",
 		SessionID: "sess-2", Model: "offline-model", Usage: Usage{In: 3, Out: 2}}
 	session2 := &fakeDetachable{events: events, sessionID: "sess-2"}
 	engine.Detached.Attach = func(_ context.Context, _ SessionConfig, _ shim.Meta, _ string) (DetachableSession, error) {

@@ -41,7 +41,7 @@ func remoteSpecPromptKey(sessionID, kind, content string) string {
 // continueRemoteSpecInbound routes an ordinary reply, quote or material
 // submission on a bound topic back into the original remote Spec session
 // (issue #506). It returns false when the message belongs to the original
-// task bridge instead: reserved admissions, slash commands, execution-task
+// task bridge instead: reserved admissions, slash commands, admitted execution-task
 // topics, unknown or mismatched sessions, and sessions whose Spec phase is
 // over all fall through unchanged.
 func (a *App) continueRemoteSpecInbound(ctx context.Context, bot string, msg feishu.Message, binding *store.Binding, root, thread string) (bool, error) {
@@ -51,7 +51,9 @@ func (a *App) continueRemoteSpecInbound(ctx context.Context, bot string, msg fei
 	if strings.HasPrefix(strings.TrimSpace(msg.Text), "/") {
 		return false, nil
 	}
-	if binding == nil || binding.TaskID != "" {
+	// Discovery can bind a queued task long before admission. Only the
+	// current daemon status determines when execution takes ownership.
+	if binding == nil {
 		return false, nil
 	}
 	if root == "" {
@@ -109,7 +111,7 @@ func (a *App) continueRemoteSpecInbound(ctx context.Context, bot string, msg fei
 // never guesses consent. consumed=false means only a hint was queued and
 // nothing was forwarded.
 func (a *App) remoteSpecOfficialInput(ctx context.Context, route config.Route, root string, s daemonclient.IntakeSession, msg feishu.Message, attachments []daemonclient.IntakeAttachment) (daemonclient.IntakeInput, bool, error) {
-	input := daemonclient.IntakeInput{ID: msg.MessageID, Kind: "message", Actor: msg.SenderOpenID, Text: msg.Text, Attachments: attachments, ParentMessageID: remoteIntakeParentEvidence(msg.ParentID, root)}
+	input := daemonclient.IntakeInput{ID: msg.MessageID, Kind: "message", Actor: msg.SenderOpenID, Text: msg.Text, MentionsOthers: msg.MentionsOthers, Attachments: attachments, ParentMessageID: remoteIntakeParentEvidence(msg.ParentID, root)}
 	if !msg.CreatedAt.IsZero() {
 		input.SentAt = msg.CreatedAt.UnixMilli()
 	}

@@ -85,7 +85,7 @@ func TestQuiesceWaitsBlockedSendBeforeAck(t *testing.T) {
 	close(blocked.gate)
 	select {
 	case prompt := <-lead.initial:
-		if prompt != "Handle fixture issue" {
+		if !ordinaryFixturePrompt(prompt) {
 			t.Fatalf("unexpected lead prompt %q", prompt)
 		}
 	case <-time.After(2 * time.Second):
@@ -159,7 +159,7 @@ func TestQuiescePreservesPendingDuringStop(t *testing.T) {
 	go func() { result, err := c.Run(baseCtx); exit <- controllerExit{result, err} }()
 
 	lead := detachedDriver(t, drivers, store.LeadActorID(task.ID))
-	if prompt := nextValue(t, baseCtx, lead.initial); prompt != "Handle fixture issue" {
+	if prompt := nextValue(t, baseCtx, lead.initial); !ordinaryFixturePrompt(prompt) {
 		t.Fatalf("unexpected lead prompt %q", prompt)
 	}
 	spawned, err := c.Spawn(baseCtx, WorkerSpec{Label: "quiesce", Prompt: "work on it"})
@@ -287,7 +287,7 @@ func TestDetachedOfflineExitAppliesTerminalStateBeforeReady(t *testing.T) {
 	// Buffer the completed shim's remaining events: the recorded turn result
 	// followed by the process exit.
 	lead.mu.Lock()
-	lead.events <- SessionEvent{Kind: SessionTurnFinished, Text: doneVerdict(), Usage: Usage{In: 5, Out: 1}}
+	lead.events <- SessionEvent{Kind: SessionTurnFinished, leadSubmission: doneVerdict(), Usage: Usage{In: 5, Out: 1}}
 	lead.events <- SessionEvent{Kind: SessionExited}
 	lead.mu.Unlock()
 	readyCalls := 0

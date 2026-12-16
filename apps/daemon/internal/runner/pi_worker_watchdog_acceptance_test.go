@@ -43,7 +43,7 @@ func TestPiWorkerWatchdogStartsAtAdmission(t *testing.T) {
 				}
 			})
 
-			rt, err := c.spawnWorker(WorkerSpec{Label: "queued", Prompt: "queued assignment", TargetFiles: []string{"queued"}})
+			rt, err := c.spawnWorker(WorkerSpec{Label: "queued", Prompt: "queued assignment"})
 			if err != nil {
 				t.Fatal(err)
 			}

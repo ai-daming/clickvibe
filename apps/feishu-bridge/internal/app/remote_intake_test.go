@@ -30,7 +30,7 @@ func remoteIntakeFixture(t *testing.T, handler http.HandlerFunc) (*App, config.R
 	t.Cleanup(ts.Close)
 	node := daemonclient.New("node-1", ts.URL, "test-token", nil)
 	route := config.Route{Bot: "bot", ChatID: "chat", Repo: "example/project", AllowIntake: true}
-	a := &App{Config: &config.Config{Routes: []config.Route{route}}, Store: db, Routing: map[string]*daemonclient.Client{route.Repo: node}, RemoteIntake: true}
+	a := &App{Config: &config.Config{Routes: []config.Route{route}}, Store: db, Routing: map[string]*daemonclient.Client{route.Repo: node}}
 	return a, route, node
 }
 

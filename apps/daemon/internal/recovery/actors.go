@@ -111,9 +111,16 @@ func restoreActors(ctx context.Context, db *store.Store, skip map[string]bool, p
 					return err
 				}
 				if len(pending) == 0 {
-					data := json.RawMessage(`{"message":"The daemon restarted. Check the Lead checkout and retained Worker results before proceeding."}`)
-					if _, err := tx.EnqueueActorMessage(store.ActorMessage{TaskID: taskID, ToActorID: lead.ID, Kind: "system_nudge", Payload: data}); err != nil {
+					// A synthetic message would supersede the accepted action as new input.
+					accepted, err := tx.HasPendingLeadDecision(taskID)
+					if err != nil {
 						return err
+					}
+					if !accepted {
+						data := json.RawMessage(`{"message":"The daemon restarted. Check the Lead checkout and retained Worker results before proceeding."}`)
+						if _, err := tx.EnqueueActorMessage(store.ActorMessage{TaskID: taskID, ToActorID: lead.ID, Kind: "system_nudge", Payload: data}); err != nil {
+							return err
+						}
 					}
 				}
 			}

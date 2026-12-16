@@ -625,7 +625,7 @@ func TestNotificationMatrix(t *testing.T) {
 				if !strings.Contains(payload.Text, "批准") {
 					t.Fatalf("ready_to_merge must explain the approval flow: %q", payload.Text)
 				}
-				if !strings.Contains(payload.Text, "「批准」") || !strings.Contains(payload.Text, "/approve") {
+				if !strings.Contains(payload.Text, "/merge") || !strings.Contains(payload.Text, "/approve") {
 					t.Fatalf("ready_to_merge must advertise the approval commands to the configured approvers: %q", payload.Text)
 				}
 				if want := []string{fixtureApprover, fixtureApproverB}; !slices.Equal(payload.MentionOpenIDs, want) {

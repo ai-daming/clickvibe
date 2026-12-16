@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -36,9 +37,8 @@ type specSnapshot struct {
 }
 
 func (service *Service) runSpec(ctx context.Context, options WorkerOptions) {
-	analyzer, ok := options.Agent.(intakeagent.SpecAnalyzer)
 	host, available := options.GitHub.(specHost)
-	if !ok || !available || !admitting(ctx, options) {
+	if !available || !admitting(ctx, options) {
 		return
 	}
 	names, err := service.DB.PendingSpecRepos(ctx)
@@ -52,7 +52,7 @@ func (service *Service) runSpec(ctx context.Context, options WorkerOptions) {
 			logSpecError(err)
 			continue
 		}
-		if !repo.Enabled || !repo.RequireSpec {
+		if !repo.Enabled {
 			continue
 		}
 		job, claimed, err := service.DB.ClaimSpec(ctx, name)
@@ -63,7 +63,7 @@ func (service *Service) runSpec(ctx context.Context, options WorkerOptions) {
 		if !claimed {
 			continue
 		}
-		if err := service.analyzeSpec(ctx, options, host, analyzer, repo, job); err != nil {
+		if err := service.analyzeSpec(ctx, options, host, repo, job); err != nil {
 			if !errors.Is(err, store.ErrConflict) && ctx.Err() == nil {
 				logSpecError(err)
 			}
@@ -116,7 +116,7 @@ func readSpecSnapshot(ctx context.Context, host specHost, repo config.Repo, task
 	return snapshot, nil
 }
 
-func (service *Service) analyzeSpec(ctx context.Context, options WorkerOptions, host specHost, analyzer intakeagent.SpecAnalyzer, repo config.Repo, job store.SpecJob) error {
+func (service *Service) analyzeSpec(ctx context.Context, options WorkerOptions, host specHost, repo config.Repo, job store.SpecJob) error {
 	block := func(cause error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -157,6 +157,13 @@ func (service *Service) analyzeSpec(ctx context.Context, options WorkerOptions, 
 			}
 			return service.DB.ReleaseSpec(ctx, job)
 		}
+
+	}
+	options, err = options.forRepo(repo)
+	if err != nil {
+		return block(fmt.Errorf("读取 Lead 配置失败：%w", err))
+	}
+	if job.IntakeID != "" {
 		materialRequest, cleanup, err := service.prepareModelRequest(ctx, options, row, rec, repo, nil)
 		if err != nil {
 			return block(err)
@@ -176,22 +183,19 @@ func (service *Service) analyzeSpec(ctx context.Context, options WorkerOptions, 
 		return store.ErrConflict
 	}
 	reads := []intakeagent.Request{request.Request}
-	analysis, err := analyzer.AnalyzeSpec(ctx, request)
-	if err == nil && analysis.MaterialIDs != nil && job.IntakeID != "" {
-		materialRequest, release, readErr := service.prepareModelRequest(ctx, options, row, rec, repo, analysis.MaterialIDs)
-		if readErr != nil {
-			return block(readErr)
+	if job.IntakeID != "" {
+		var mu sync.Mutex
+		request.Request.LoadMaterials = func(c context.Context, ids []string) (string, error) {
+			text, read, err := service.readLeadMaterials(c, options, row, rec, repo, ids)
+			if err == nil {
+				mu.Lock()
+				reads = append(reads, read)
+				mu.Unlock()
+			}
+			return text, err
 		}
-		defer release()
-		materialRequest.BaseBranch = repo.BaseBranch
-		request.Request = materialRequest
-		request.Decisions, request.Request.RecordEvidence = materialRequest.RecordEvidence, nil
-		if !admitting(ctx, options) {
-			return store.ErrConflict
-		}
-		reads = append(reads, request.Request)
-		analysis, err = analyzer.AnalyzeSpec(ctx, request)
 	}
+	analysis, err := intakeagent.Design(ctx, options.Agent, request)
 	if err != nil {
 		return block(err)
 	}

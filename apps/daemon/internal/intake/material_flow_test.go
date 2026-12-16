@@ -82,20 +82,30 @@ func TestSpecPilotMaterialAndArtifact(t *testing.T) {
 		t.Fatal(err)
 	}
 	agent.analyze = func(req intakeagent.SpecRequest) intakeagent.SpecResult {
-		if len(agent.requests) == 1 {
-			if len(req.Request.MaterialDirectory) == 0 {
-				t.Fatal("missing spec material directory")
-			}
-			return intakeagent.SpecResult{MaterialIDs: []string{legacyMaterialID(session.ID, "update", 0)}}
+		if len(req.Request.MaterialDirectory) == 0 {
+			t.Fatal("missing spec material directory")
 		}
-		if len(req.Request.MaterialDirectory) != 0 || countExpandedRefs(req.Request) != 1 {
-			t.Fatal("spec read not bounded")
+		if req.Request.LoadMaterials == nil {
+			t.Fatal("missing spec load materials callback")
+		}
+		if req.Request.ConversationID != session.ID {
+			t.Fatalf("spec conversation id = %q, want %q", req.Request.ConversationID, session.ID)
+		}
+		text, err := req.Request.LoadMaterials(ctx, []string{legacyMaterialID(session.ID, "update", 0)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(text, "不要改右侧") {
+			t.Fatalf("loaded material %q missing attachment content", text)
+		}
+		if _, err := req.Request.LoadMaterials(ctx, []string{legacyMaterialID(session.ID, "update", 99)}); err == nil {
+			t.Fatal("loading missing legacy material succeeded")
 		}
 		return intakeagent.SpecResult{Status: "question", Summary: "按更正只改左侧", Question: "左侧是否保留名称？", Artifacts: []intakeagent.Artifact{{Name: "rules.md", ContentType: "text/markdown", Description: "规则草案", Content: "# 保留右侧"}}}
 	}
 	service.runSpec(ctx, options)
 	_, rec := loadIntakeRecord(t, service.DB, session.ID)
-	if len(agent.requests) != 2 || rec.SpecStatus != "question" || len(rec.Messages[len(rec.Messages)-1].Attachments) != 1 {
+	if len(agent.requests) != 1 || rec.SpecStatus != "question" || len(rec.Messages[len(rec.Messages)-1].Attachments) != 1 {
 		t.Fatalf("spec %s: %s; calls %d", rec.SpecStatus, rec.SpecSummary, len(agent.requests))
 	}
 }

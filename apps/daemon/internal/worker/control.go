@@ -47,7 +47,6 @@ type Request struct {
 	RequestID  string              `json:"request_id,omitempty"`
 	Label      string              `json:"label,omitempty"`
 	Prompt     string              `json:"prompt,omitempty"`
-	Files      []string            `json:"files,omitempty"`
 	Interrupt  bool                `json:"interrupt,omitempty"`
 	Tail       int                 `json:"tail,omitempty"`
 	Types      []string            `json:"types,omitempty"`
@@ -73,6 +72,21 @@ func (r *Request) UnmarshalJSON(data []byte) error {
 	type wireRequest Request
 	if err := json.Unmarshal(data, (*wireRequest)(r)); err != nil {
 		return err
+	}
+	if r.Op == "spawn" {
+		var spawn struct {
+			Op        string `json:"op"`
+			RequestID string `json:"request_id"`
+			Identity  string `json:"identity"`
+			Label     string `json:"label"`
+			Prompt    string `json:"prompt"`
+		}
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&spawn); err != nil {
+			return errors.New("invalid spawn request")
+		}
+		return nil
 	}
 	if r.Op == artifactPutOp {
 		var put struct {
@@ -120,7 +134,7 @@ func (r *Request) UnmarshalJSON(data []byte) error {
 		}
 		return nil
 	}
-	if r.Op == replyRecapOp {
+	if r.Op == replyRecapOp || r.Op == "decide" {
 		var recap struct {
 			Op        string `json:"op"`
 			RequestID string `json:"request_id"`

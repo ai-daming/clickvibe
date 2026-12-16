@@ -193,7 +193,7 @@ func TestWorkerTalkRealPi(t *testing.T) {
 	}
 	var spawned runner.WorkerStatus
 	if err := agent.workerCLI(ctx, runner.AgentRequest{WorkDir: leadWS.Dir, Env: env}, false, &spawned,
-		"spawn", "--label", "talk", "--task-file", brief, "--files", "a.txt"); err != nil {
+		"spawn", "--label", "talk", "--task-file", brief); err != nil {
 		t.Fatal(err)
 	}
 	lead.finish("Workers dispatched")
@@ -228,7 +228,7 @@ func TestWorkerTalkRealPi(t *testing.T) {
 	}
 	var peer runner.WorkerStatus
 	if err := agent.workerCLI(ctx, runner.AgentRequest{WorkDir: leadWS.Dir, Env: env}, false, &peer,
-		"spawn", "--label", "peer", "--task-file", peerBrief, "--files", "b.txt"); err != nil {
+		"spawn", "--label", "peer", "--task-file", peerBrief); err != nil {
 		t.Fatal(err)
 	}
 	var talked json.RawMessage

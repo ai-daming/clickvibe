@@ -113,7 +113,23 @@ func runFakeReviewAgent() {
 	gate := os.Getenv("CV_TEST_GATE")
 	started := os.Getenv("CV_TEST_STARTED_MARKER")
 	exitAfter := os.Getenv("CV_TEST_EXIT_AFTER") != ""
+	reviewed := make(chan bool, 1)
+	submit := func() {
+		send(map[string]any{"method": "item/tool/call", "id": "fixture-review", "params": map[string]any{
+			"tool": "submit_review", "threadId": "sess-review-fixture", "turnId": "turn-1", "callId": "fixture-call",
+			"arguments": map[string]string{"decision": "APPROVE", "baseline": candidate, "breakerState": "NORMAL", "scopeAudit": "NOT_REQUIRED", "summary": "Fixture approve", "decisionBrief": "Approved"},
+		}})
+		select {
+		case accepted := <-reviewed:
+			if !accepted {
+				syscall.Exit(5)
+			}
+		case <-time.After(reviewWaitLimit):
+			syscall.Exit(6)
+		}
+	}
 
+	var hasReviewTool bool
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 64<<10), 16<<20)
 	for sc.Scan() {
@@ -122,16 +138,41 @@ func runFakeReviewAgent() {
 		var frame struct {
 			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
+			Params struct {
+				DynamicTools []struct {
+					Name string `json:"name"`
+				} `json:"dynamicTools"`
+			} `json:"params"`
 		}
 		if json.Unmarshal(line, &frame) != nil || len(frame.ID) == 0 {
 			continue
 		}
+		if string(frame.ID) == `"fixture-review"` {
+			var ack struct {
+				Result struct {
+					Success bool `json:"success"`
+				} `json:"result"`
+			}
+			reviewed <- json.Unmarshal(line, &ack) == nil && ack.Result.Success
+			continue
+		}
 		switch frame.Method {
 		case "thread/start":
+			for _, tool := range frame.Params.DynamicTools {
+				if tool.Name == "submit_review" {
+					hasReviewTool = true
+				}
+			}
 			reply(frame.ID, map[string]any{"thread": map[string]string{"id": "sess-review-fixture"}})
 		case "turn/start":
+			native := hasReviewTool
 			reply(frame.ID, map[string]any{"turn": map[string]string{"id": "turn-1"}})
 			go func() {
+				// For an offline finish obtain the receipt before disconnect.
+				// In the live case the replacement daemon serves the tool call.
+				if exitAfter && native {
+					submit()
+				}
 				if err := publishStartedMarker(started, fmt.Sprintf("%d %s", os.Getpid(), candidate)); err != nil {
 					logLine([]byte("fake reviewer could not publish its started marker: " + err.Error()))
 				}
@@ -148,7 +189,14 @@ func runFakeReviewAgent() {
 					}})
 					return
 				}
-				text := fmt.Sprintf(`{"decision":"APPROVE","baseline":%q,"breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"Fixture approve"}`, candidate)
+				text := "Review completed."
+				if !native {
+					// CI handoff recovery seeds a v1 journal with no client
+					// tool support and a result already frozen in the sidecar.
+					text = fmt.Sprintf(`{"decision":"APPROVE","baseline":%q,"breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"Fixture approve"}`, candidate)
+				} else if !exitAfter {
+					submit()
+				}
 				send(map[string]any{"method": "item/completed", "params": map[string]any{
 					"threadId": "sess-review-fixture", "turnId": "turn-1",
 					"item": map[string]string{"type": "agentMessage", "text": text}}})

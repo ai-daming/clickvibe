@@ -1699,7 +1699,7 @@ func TestPiDetachedOutputOverflow(t *testing.T) {
 			sawStderr = true
 		}
 		return nil
-	}})
+	}}, false)
 	if !sawStderr {
 		t.Fatal("ordinary stderr was not observed before overflow")
 	}

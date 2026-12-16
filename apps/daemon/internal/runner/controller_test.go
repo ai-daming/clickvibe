@@ -101,7 +101,8 @@ func (d *mockSession) SessionID() string           { return "mock-thread" }
 func (d *mockSession) ProcessInfo() (int, string)  { return 0, "" }
 
 func (d *mockSession) finish(t *testing.T, text string) {
-	d.settle(t, SessionEvent{Text: text, Usage: Usage{In: 12, Out: 3}})
+	// finish simulates submitting a real Lead decision and settling it; plain text messages must use settle.
+	d.settle(t, SessionEvent{Text: text, leadSubmission: text, Usage: Usage{In: 12, Out: 3}})
 }
 
 // fail settles the active turn with streamed partial text and a terminal
@@ -130,6 +131,9 @@ type controllerHarness struct {
 	lead   chan *mockSession
 	worker chan *mockSession
 	exit   chan controllerExit
+
+	// Only the mock finalizer sees these edits, never the dispatcher.
+	reportedChanges sync.Map // Worker actor ID -> changed path
 	// runStarted reports that this fixture started the controller Run loop,
 	// so cleanup joins it via c.done before closing the store. A detached
 	// fixture never starts Run and must not wait on the never-closed done.
@@ -244,11 +248,11 @@ func newControllerHarnessFixture(t *testing.T, timeout, idle time.Duration, revi
 			return Workspace{Dir: dir, BaseSHA: "frozen-base"}, os.Mkdir(dir, 0700)
 		},
 		RemoveWorker: func(_ context.Context, actor store.Actor) error { return os.Remove(actor.WorktreePath) },
-		WorkerChanges: func(_ context.Context, actor store.Actor, success bool, _ []PeerScope) ([]string, []string, error) {
-			if success {
-				return actor.TargetFiles, nil, nil
+		WorkerChanges: func(_ context.Context, actor store.Actor, success bool) ([]string, error) {
+			if path, ok := h.reportedChanges.Load(actor.ID); success && ok {
+				return []string{path.(string)}, nil
 			}
-			return nil, nil, nil
+			return nil, nil
 		},
 	})
 	h.c.workerIdleLimit = idle
@@ -256,7 +260,7 @@ func newControllerHarnessFixture(t *testing.T, timeout, idle time.Duration, revi
 		switch v := extra.(type) {
 		case time.Duration:
 			h.c.idleReclaimLimit = v
-		case func(context.Context, store.Actor, bool, []PeerScope) ([]string, []string, error):
+		case func(context.Context, store.Actor, bool) ([]string, error):
 			h.c.config.WorkerChanges = v
 		case func(context.Context) (string, error):
 			h.c.config.DrainMode = v
@@ -281,10 +285,11 @@ func nextValue[T any](t *testing.T, ctx context.Context, stream <-chan T) T {
 
 func (h *controllerHarness) startWorker(t *testing.T, label, path string) (WorkerStatus, *mockSession) {
 	t.Helper()
-	status, err := h.c.Spawn(h.ctx, WorkerSpec{Label: label, Prompt: "implement " + label, TargetFiles: []string{path}})
+	status, err := h.c.Spawn(h.ctx, WorkerSpec{Label: label, Prompt: "implement " + label})
 	if err != nil || status.State != store.ActorRunning || status.BaseSHA != "frozen-base" {
 		t.Fatalf("spawned %+v: %v", status, err)
 	}
+	h.reportedChanges.Store(status.WorkerID, path)
 	driver := nextValue(t, h.ctx, h.worker)
 	nextValue(t, h.ctx, driver.initial)
 	return status, driver
@@ -1116,11 +1121,11 @@ func TestTaskControllerWorkerFailureSummariesSurfaceRedactedCause(t *testing.T) 
 		t.Run(fixture.name, func(t *testing.T) {
 			var harnessOpts []any
 			if fixture.failInWorkerChanges {
-				harnessOpts = append(harnessOpts, func(_ context.Context, _ store.Actor, success bool, _ []PeerScope) ([]string, []string, error) {
+				harnessOpts = append(harnessOpts, func(_ context.Context, _ store.Actor, success bool) ([]string, error) {
 					if success {
-						return nil, nil, errors.New(fixture.errText)
+						return nil, errors.New(fixture.errText)
 					}
-					return nil, nil, nil
+					return nil, nil
 				})
 			}
 			h := newControllerHarness(t, 0, harnessOpts...)
@@ -1442,4 +1447,17 @@ func TestTaskControllerPropagatesRoleSandboxToLeadAndWorker(t *testing.T) {
 	if got := c.sessionConfig(mismatchedWorkerRT); got.Role.Sandbox != "" || got.Role.DelegatePi != nil {
 		t.Fatalf("mismatched backend must not inherit codex sandbox/delegate_pi: %+v", got.Role)
 	}
+}
+
+func ordinaryFixturePrompt(prompt string) bool {
+	var turnID int64
+	var capacity WorkerCapacity
+	_, err := fmt.Sscanf(prompt,
+		"Current Lead turn %d. Worker concurrency limit for this task is %d (currently active: %d, available slots: %d).",
+		&turnID, &capacity.Limit, &capacity.Running, &capacity.Available)
+	if err != nil || turnID <= 0 || capacity.Limit <= 0 || capacity.Running < 0 ||
+		capacity.Available < 0 || capacity.Available != max(0, capacity.Limit-capacity.Running) {
+		return false
+	}
+	return prompt == leadTurnPrompt(turnID, "Handle fixture issue", capacity)
 }

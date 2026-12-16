@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/leadsession"
 )
 
 // Intent values produced by the agent's structured result. IntentAlreadySatisfied
@@ -76,8 +78,17 @@ type AttachmentRef struct {
 
 // Request is the input of one agent invocation for one intake batch.
 type Request struct {
+	// ConversationID scopes the native Lead session and read-only checkout.
+	ConversationID string `json:"-"`
+	// LoadMaterials loads the requested material IDs for a Lead
+	// discussion round.
+	LoadMaterials func(context.Context, []string) (string, error) `json:"-"`
+	// Design carries the structured design request for a Lead
+	// discussion round.
+	Design *SpecRequest `json:"-"`
+	// DesignPrompt is the prompt associated with Design.
+	DesignPrompt      string `json:"-"`
 	LoadOpenIssues    func(context.Context) ([]IssueRef, error)
-	issueCandidates   []IssueRef
 	Actions           []string
 	CreateOnlyAllowed bool
 	Repo              string
@@ -107,7 +118,6 @@ type Request struct {
 	checkRepo         bool
 	// explicitBranch requires a fresh remote ref before using the snapshot.
 	explicitBranch bool
-	authority      summaryAuthority
 	reportProgress func(agentProgress)
 	// Observe optionally receives backend observations; failures inside
 	// Observe never affect the agent result.
@@ -118,7 +128,6 @@ type intakePhase uint8
 
 const (
 	phaseDiscussion intakePhase = iota + 1
-	phaseSummary
 )
 
 type agentProgress string
@@ -158,6 +167,11 @@ type PreflightEvidence struct {
 
 // Result is assembled from the final reply, native tools and server-owned facts.
 type Result struct {
+	// IssueCandidates and Design expose structured Lead conversation
+	// results to the caller without changing JSON output.
+	IssueCandidates []IssueRef       `json:"-"`
+	Design          *SpecResult      `json:"-"`
+	NativeLead      *leadsession.Ref `json:"-"`
 	// TargetBranch only changes the displayed proposal. Empty selects the repository default.
 	TargetBranch *string
 	SearchIssues bool
@@ -169,8 +183,7 @@ type Result struct {
 	ScopeRestatement string `json:"scope_restatement,omitempty"`
 	// DecisionMessageID / DecisionSenderOpenID point at the specific unhandled
 	// batch message that justifies a complete/cancel decision. The service
-	// checks the decision against the latest user turn. For a summary, it
-	// must match the authority that Go verified before invoking Pi.
+	// checks the decision against the latest user turn.
 	DecisionMessageID    string `json:"decision_message_id,omitempty"`
 	DecisionSenderOpenID string `json:"decision_sender_open_id,omitempty"`
 	Draft                *Draft `json:"issue_draft,omitempty"`
@@ -187,8 +200,7 @@ type Result struct {
 	// pending complete; forbidden everywhere else.
 	PreflightDifferenceMessageID string `json:"preflight_difference_message_id,omitempty"`
 	PreflightDifference          string `json:"preflight_difference,omitempty"`
-	// Investigate asks the runner for a read-only snapshot round; discussion
-	// only, forbidden on the summary result.
+	// Investigate is a legacy read marker. Live tools return results inline.
 	Investigate bool `json:"investigate,omitempty"`
 	// ScopeUnchanged marks a discussion reply that only explains or repeats
 	// existing material with no substantive scope impact; it never carries a
@@ -200,7 +212,7 @@ type Result struct {
 
 type Observation struct {
 	// Stage names the lifecycle phase the observation belongs to
-	// ("clarification", "summary", "dedupe").
+	// (including historical "summary" and "dedupe" records).
 	Stage string
 	// Model is the model the backend actually used.
 	Model string
@@ -210,7 +222,8 @@ type Observation struct {
 	TokensOut *int
 }
 
-// DedupeRequest asks the agent to match a draft against known open issues.
+// DedupeRequest and DedupeResult describe the legacy duplicate-check payloads.
+// New Lead turns consult LoadOpenIssues directly.
 type DedupeRequest struct {
 	Repo       string
 	Draft      Draft
@@ -229,7 +242,6 @@ type DedupeResult struct {
 // Implementations must be offline-testable (fakes allowed).
 type Agent interface {
 	Intake(ctx context.Context, req Request) (Result, error)
-	Dedupe(ctx context.Context, req DedupeRequest) (DedupeResult, error)
 }
 
 func validIntent(s string) bool {

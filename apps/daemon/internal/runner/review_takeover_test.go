@@ -610,7 +610,7 @@ func TestReviewerRateLimitWaitsThenReviews(t *testing.T) {
 		SessionID: "sess-ok", Usage: Usage{In: 2, Out: 1}}
 	var sent int
 	okSession := &fakeDetachable{events: events, sessionID: "sess-ok"}
-	okSession.onSend = func() { sent++ }
+	okSession.onSend = func() { sent++; okSession.submitReview(t, approveVerdictText()) }
 	engine.Detached = &DetachedSessions{New: func(ShimIdentity) DetachableSession { return okSession }}
 	if err := engine.Run(ctx, claimed); err != nil {
 		t.Fatal(err)
@@ -721,6 +721,7 @@ func TestReviewerVerdictWithRateLimitTextApplies(t *testing.T) {
 	events := make(chan SessionEvent, 1)
 	events <- SessionEvent{Kind: SessionTurnFinished, Text: text, SessionID: "sess-quote"}
 	session := &fakeDetachable{events: events, sessionID: "sess-quote"}
+	session.onSend = func() { session.submitReview(t, text) }
 	engine.Detached = &DetachedSessions{New: func(ShimIdentity) DetachableSession { return session }}
 	if err := engine.Run(ctx, task); err != nil {
 		t.Fatal(err)

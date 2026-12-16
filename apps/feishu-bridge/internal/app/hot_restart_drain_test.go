@@ -203,7 +203,7 @@ func drainHarness(t *testing.T, gh *blockingGH, fe *cardGateFake) *harness {
 		Config:  &cfg,
 		Store:   db,
 		Bridge:  bridgeSvc,
-		Intake:  svc,
+		topics:  legacyTopics{svc},
 		Bots:    map[string]*feishu.Client{testBotName: feishu.New(feishu.Options{AppID: "cli_test", AppSecret: "s", Domain: fe.srv.URL, OpenID: "ou_bot"})},
 		Nodes:   map[string]*daemonclient.Client{testNodeID: daemonClient},
 		Routing: routing,
@@ -232,7 +232,7 @@ func swapIntakeGH(t *testing.T, h *harness, gh *blockingGH) {
 		},
 	})
 	h.intake = svc
-	h.app.Intake = svc
+	h.app.topics = legacyTopics{svc}
 }
 
 // runAppWithGrace starts the real App.run pipeline and returns the done

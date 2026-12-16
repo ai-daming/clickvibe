@@ -34,22 +34,25 @@ const (
 var errStageDrain = errors.New("node is draining; new turns are paused")
 
 type ControllerConfig struct {
-	Store      *store.Store
-	Task       store.Task
-	Repo       config.Repo
-	Workspace  Workspace
-	LeadPrompt string
-	LeadBefore string
+	Store           *store.Store
+	Task            store.Task
+	Repo            config.Repo
+	Workspace       Workspace
+	LeadPrompt      string
+	DispatchPrompt  string
+	WorkerIssueText string
+	LeadBefore      string
 	// LeadIssueUnavailable marks a hot takeover without a full Issue snapshot.
 	LeadIssueUnavailable bool
-	LeadReplyContext     func(context.Context) (string, *string)
+	LeadReplyContext     func(context.Context) (string, *workerIssueSnapshot)
 	LeadSessionDir       string
+	DiscussionRoot       string
 	LeadEnv              map[string]string
 	LogRoot              string
 	NewDriver            func(config.Role) (SessionDriver, error)
 	CreateWorker         func(context.Context, string) (Workspace, error)
 	RemoveWorker         func(context.Context, store.Actor) error
-	WorkerChanges        func(context.Context, store.Actor, bool, []PeerScope) ([]string, []string, error)
+	WorkerChanges        func(context.Context, store.Actor, bool) ([]string, error)
 	NeedsInput           func(*store.Tx, leadResult) error
 	// Answer routes an explicit Lead answer verdict inside the same
 	// turn-finish transaction. It may transition the task out of Running
@@ -133,8 +136,9 @@ type TaskController struct {
 	handoffAckClosed  bool
 	quiescing         bool
 
-	workerEnv         func(store.Actor) map[string]string
-	workerIssueDigest string
+	workerEnv          func(store.Actor) map[string]string
+	workerIssue        workerIssueSnapshot
+	pendingIntegration bool
 }
 
 type controllerActor struct {
@@ -474,6 +478,13 @@ func (c *TaskController) initialize() error {
 						return c.initFailure(fmt.Errorf("task %s actor %s has %d undelivered mailbox messages from an unclean hand-off; delivery cannot be replayed safely, inspect the actor and retry the resume", c.task.ID, actor.ID, uncertain))
 					}
 				}
+				if actor.ID == c.leadID {
+					raw, err := readLeadSubmission(rt.latest.LogPath)
+					if err != nil {
+						return c.initFailure(err)
+					}
+					rt.deferSteer = raw != ""
+				}
 				log, err := runlog.ResumeActorLog(c.config.LogRoot, c.task, actor, rt.latest)
 				if err != nil {
 					return c.initFailure(err)
@@ -511,6 +522,9 @@ func (c *TaskController) initialize() error {
 		lead = &controllerActor{actor: actor, mailDirty: true}
 		c.actors[actor.ID] = lead
 	}
+	if err := c.continueDiscussion(lead); err != nil {
+		return c.initFailure(fmt.Errorf("resume discussion Lead: %w", err))
+	}
 	decision, err := c.config.Store.UnsettledLeadDecision(c.ctx, c.task.ID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return c.initFailure(err)
@@ -536,6 +550,9 @@ func (c *TaskController) initialize() error {
 	c.seedLead = lead.latest == nil || lead.actor.LastAction == leadDone ||
 		lead.actor.LastAction == "lead_failed" || lead.actor.LastAction == leadAdmissionHandoff ||
 		continuedLead
+	// A takeover can resume between the initial dispatch and the first
+	// Worker event. Re-send integration guidance on that controller's first result.
+	c.pendingIntegration = !c.seedLead
 	if err := c.attachAdopted(); err != nil {
 		c.adoptionFailed = true
 		return c.initFailure(err)
@@ -597,7 +614,7 @@ func (c *TaskController) dispatch() error {
 			continue
 		}
 		if id != c.leadID && rt.turn == nil {
-			if c.canRunWorker(rt.actor.ID, rt.actor.TargetFiles) != nil {
+			if c.canRunWorker(rt.actor.ID) != nil {
 				continue
 			}
 		}
@@ -740,6 +757,9 @@ func (c *TaskController) beginTurn(rt *controllerActor, trigger string, prompt *
 			}
 		}
 		return tx.StartActorTurn(&turn, func(turn *store.ActorTurn) error {
+			if rt.actor.Role == roleLead {
+				*prompt = leadTurnPrompt(turn.ID, *prompt, c.workerCapacity("", 0))
+			}
 			if recap {
 				*prompt = leadReplyRecapPrompt(turn.ID, *prompt)
 			}
@@ -885,12 +905,25 @@ func (c *TaskController) leadFinished(rt *controllerActor, event SessionEvent) e
 		}
 		return errors.Join(event.Err, c.finishTurn(c.ctx, rt, event, store.ActorFailed, "lead_failed", nil))
 	}
-	verdict, err := parseLeadResult(event.Text)
+	raw, readErr := readLeadSubmission(rt.turn.LogPath)
+	if readErr != nil {
+		event.Text = ""
+		event.Err = readErr
+		return errors.Join(readErr, c.finishTurn(c.ctx, rt, event, store.ActorFailed, "lead_failed", nil))
+	}
+	if raw != "" {
+		if event.leadSubmission != "" && raw != event.leadSubmission {
+			event.Text, event.Err = "", errLeadSubmissionConflict
+			return errors.Join(errLeadSubmissionConflict, c.finishTurn(c.ctx, rt, event, store.ActorFailed, "lead_failed", nil))
+		}
+		event.leadSubmission = raw
+	}
+	verdict, err := parseLeadResult(event.leadSubmission)
 	var rejected *leadVerdictRejectionError
 	if errors.As(err, &rejected) {
 		// The request excerpt is diagnostic context for the private-channel
 		// appendix only; the turn text itself is cleared before persistence.
-		rejected.request = rejectedLeadRequest(event.Text)
+		rejected.request = rejectedLeadRequest(event.leadSubmission)
 	}
 	if err != nil {
 		// Unstructured output can contain private scratchpad or plan data.
@@ -975,4 +1008,9 @@ func actorTurnSummary(event SessionEvent) string {
 		return failureSummary(event.Err.Error())
 	}
 	return shortActorSummary(event.Text)
+}
+
+// Keep mailbox data at the end and the optional human reply recap first.
+func leadTurnPrompt(turnID int64, prompt string, current WorkerCapacity) string {
+	return fmt.Sprintf("Current Lead turn %d. Worker concurrency limit for this task is %d (currently active: %d, available slots: %d). Start only the Workers the task needs. Use cv-worker team to refresh these numbers as needed. To submit a decision, write your message in a temporary file outside Git and run cv-worker decide STATUS --turn %d --message-file PATH. Use done, answer, needs_input, no_changes or review. Check for a successful command receipt before reporting submission. Ordinary text does not submit decisions. To wait for active Workers, end the turn.\n\n%s", turnID, current.Limit, current.Running, current.Available, turnID, prompt)
 }

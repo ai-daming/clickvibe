@@ -59,13 +59,13 @@ func fixedFirstRoundFixtures() (config.Repo, issue.Issue, merge.PullRequest, sto
 }
 
 // First-round Lead and Reviewer prompts must remain byte-for-byte identical
-// to before continued-round context was added. The digests below were captured
-// from the unmodified prompts on commit 6c8c3bfd for fixedFirstRoundFixtures;
-// the Lead digests were re-captured for the #517 daemon-ownership wording.
+// to before continued-round context was added. The digests below are captured
+// for fixedFirstRoundFixtures; the Lead digests were refreshed after refining
+// the shared dispatch guidance.
 func TestFirstRoundPromptsByteIdentical(t *testing.T) {
 	const (
-		wantLeadNoReview   = "f7ac5709a82b01cf7956705fa3c071a824ed253bd991f7dd4061340514205c42"
-		wantLeadWithReview = "4228f74e0ed51a5bfc06e9d94750e3067f4bedae0883f6a17905aa5240c82f3a"
+		wantLeadNoReview   = "84dac411305241bed7f2d86b0b53b94f01b186bd1c07eb384859b12714e64aca"
+		wantLeadWithReview = "887392cb33301f1d94b4baa124bfe681c46a085751bdeb98cabaf7ca7b40f9ac"
 		wantRevOrdinary    = "056aaffcf7acb2c20d70a65c925f14ba8d0568892b44c54e2424e3a1df473d7b"
 		wantRevPartial     = "912d521dd3ad8c57491cd02599458ccd0900f2d9e0898963898b3d1e506c4583"
 	)
@@ -283,3 +283,7 @@ func TestContinuedRoundPerTurnPartialDeliveryContext(t *testing.T) {
 		t.Errorf("current round partialDeliveryContext leaked earlier round deferred evidence:\n%s", got)
 	}
 }
+
+// Historical prompt used for byte stability checks.
+const legacyVerdictInstruction = `Return one JSON object, with no Markdown fences:
+{"decision":"CHANGES_REQUIRED","baseline":"<head SHA>","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"...","decisionBrief":"...","findings":[{"summary":"...","path":"internal/example.go","line":42}],"structuredFindings":[{"severity":"CRITICAL","blocking":true,"summary":"..."}],"verification":["go test ./internal/example — failed"]}`

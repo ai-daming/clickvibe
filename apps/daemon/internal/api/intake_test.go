@@ -28,6 +28,8 @@ func TestIntakeHTTPVerifiedBrowserIdentityAndChannelIsolation(t *testing.T) {
 	if res := authHTTP(h, "POST", path, actorSpoof, cookie, same...); res.Code != http.StatusBadRequest {
 		t.Fatalf("browser spoof status %d", res.Code)
 	}
+	const mentionSpoof = `{"repo":"acme/app","input":{"id":"1","kind":"message","text":"需求","mentions_others":true}}`
+	requireCode(t, authHTTP(h, "POST", path, mentionSpoof, cookie, same...), http.StatusBadRequest)
 	var web intake.Session
 	if res := authHTTP(h, "POST", path, browser, cookie, same...); res.Code != http.StatusOK || json.Unmarshal(res.Body.Bytes(), &web) != nil {
 		t.Fatalf("web create failed: %d %s", res.Code, res.Body)

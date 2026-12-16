@@ -178,13 +178,17 @@ PY
 	return path
 }
 
-func TestClaudeAgentDedupe(t *testing.T) {
+func TestClaudeNativeCandidateTool(t *testing.T) {
+	exercise := func(a *ClaudeAgent) (DedupeResult, error) {
+		return runDedupeResult(t.Context(), DedupeRequest{Candidates: []IssueRef{{Number: 3}}}, func(ctx context.Context) ([]byte, error) {
+			return a.invoke(ctx, "test", t.TempDir(), false, nil, nil, func(*codexScope) []codexInput {
+				return []codexInput{{Type: "text", Text: "测试工具调用"}}
+			})
+		})
+	}
 	bin := writeClaudeMCPFake(t, 3)
 	a := newTestClaudeAgent(t, bin)
-	res, err := a.Dedupe(context.Background(), DedupeRequest{
-		Draft:      Draft{Title: "t", Goal: "g"},
-		Candidates: []IssueRef{{Number: 3}},
-	})
+	res, err := exercise(a)
 	if err != nil {
 		t.Fatalf("Dedupe: %v", err)
 	}
@@ -194,10 +198,7 @@ func TestClaudeAgentDedupe(t *testing.T) {
 
 	bin = writeClaudeMCPFake(t, 99)
 	a = newTestClaudeAgent(t, bin)
-	_, err = a.Dedupe(context.Background(), DedupeRequest{
-		Draft:      Draft{Title: "t", Goal: "g"},
-		Candidates: []IssueRef{{Number: 3}},
-	})
+	_, err = exercise(a)
 	if err == nil || !strings.Contains(err.Error(), "duplicate check requires one valid candidate decision") {
 		t.Fatalf("expected candidate-bound failure, got %v", err)
 	}

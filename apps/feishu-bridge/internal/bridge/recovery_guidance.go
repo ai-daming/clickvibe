@@ -184,7 +184,7 @@ func recoveryCommands(route config.Route, binding *store.Binding, detail *daemon
 	case stateReadyMerge:
 		commands := []string{"/reply <返工意见>"}
 		if privileged && !isQuestionForm(msg.Text) && !approvalStale(*msg, detail.Attention) {
-			commands = append(commands, "「批准」或 /approve")
+			commands = append(commands, "/approve 或 /merge")
 		}
 		return commands
 	case stateReconcile:

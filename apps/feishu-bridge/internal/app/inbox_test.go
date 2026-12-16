@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -37,7 +38,7 @@ func newInboxHarness(t *testing.T, transport http.RoundTripper) *harness {
 	t.Cleanup(func() { db.Close() })
 	client := daemonclient.New(testNodeID, "http://daemon.test", "token", &http.Client{Transport: transport})
 	svc := &bridge.Service{Config: &cfg, Store: db, Owners: map[string]*daemonclient.Client{testRepo: client}, Logger: testLogger()}
-	a := &App{Config: &cfg, Store: db, Bridge: svc, Intake: intake.New(intake.Options{Store: db, Routes: cfg.Routes}), Logger: testLogger()}
+	a := &App{Config: &cfg, Store: db, Bridge: svc, topics: legacyTopics{intake.New(intake.Options{Store: db, Routes: cfg.Routes})}, Logger: testLogger()}
 	return &harness{app: a, db: db}
 }
 
@@ -806,4 +807,34 @@ func TestInboxAdmissionRedeliveryRepairsLegacyEvidenceWithoutReenqueue(t *testin
 	if rootID != "om_legacy_topic" || evidenceAt != createdAt {
 		t.Fatalf("first-write-wins observation rewritten: %q at %d, want om_legacy_topic at %d", rootID, evidenceAt, createdAt)
 	}
+}
+
+// Legacy local input remains available exclusively to replay historical
+// fixtures. Production has one transport for all new topics.
+type legacyTopics struct{ *intake.Service }
+
+func (f legacyTopics) submit(ctx context.Context, a *App, route config.Route, msg feishu.Message, root, thread string) (bool, error) {
+	bot := route.Bot
+	// Active intake threads receive messages without @Bot.
+	intake, err := a.Store.IntakeByThread(ctx, bot, msg.ChatID, root, thread)
+	switch {
+	case err == nil:
+	case errors.Is(err, store.ErrNotFound):
+		// New topics require an explicit @Bot and an intake-enabled route.
+		if !msg.MentionedBot || !route.AllowIntake {
+			return true, nil
+		}
+	default:
+		return false, fmt.Errorf("intake lookup: %w", err)
+	}
+	if (intake == nil || intake.State == store.IntakeCollecting) && msg.SenderType != "app" && msg.SenderOpenID != "" {
+		if err := a.Store.EnqueueMessageReceipt(ctx, bot, msg.ChatID, msg.MessageID); err != nil {
+			return false, fmt.Errorf("intake receipt: %w", err)
+		}
+	}
+
+	if err := f.Submit(ctx, route, msg); err != nil {
+		return false, fmt.Errorf("intake submit: %w", err)
+	}
+	return true, nil
 }

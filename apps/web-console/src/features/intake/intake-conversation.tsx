@@ -80,7 +80,7 @@ function specStatusText(status: string | undefined): string | null {
 }
 
 const RUN_PHASE_LABELS: Record<string, string> = {
-  clarification: '需求澄清',
+  clarification: 'Lead 对话',
   summary: '建单摘要',
   dedupe: '查重核对',
 }
@@ -172,7 +172,16 @@ export function IntakeConversation({
   )
   const issueUrl = safeIssueUrl(session.issue_url)
   const errorText = session.error ? redactSecrets(toSingleLine(String(session.error))).slice(0, 300) : null
-  const specStatus = specStatusText(session.spec_status)
+  const linked = !session.spec_enabled && (session.spec_status === 'pending' || session.spec_status === 'admitted')
+  const specSummary = linked ? undefined : session.spec_summary
+  const specStatus =
+    linked && session.spec_status === 'pending'
+      ? session.unanalyzed_inputs
+        ? 'Lead 正在处理补充'
+        : session.create_only
+          ? null
+          : '等待准入和依赖核对'
+      : specStatusText(session.spec_status)
   const terminal = TERMINAL.has(session.status)
   const actionDisabled = (a: string) => disabled || (terminal && a !== 'approve_issue_edit')
   const versionOf = (messageId: string | undefined) => {
@@ -208,13 +217,13 @@ export function IntakeConversation({
         </p>
       ) : null}
 
-      {specStatus || session.spec_summary || session.spec_question ? (
+      {specStatus || specSummary || session.spec_question ? (
         <div className="flex flex-col gap-1 rounded border border-border bg-muted p-2 text-sm">
-          {specStatus ? <p className="text-xs font-medium text-foreground">Spec：{specStatus}</p> : null}
-          {session.spec_summary ? (
+          {specStatus ? <p className="text-xs font-medium text-foreground">{specStatus}</p> : null}
+          {specSummary ? (
             <div className="text-xs text-muted-foreground">
               <p className="font-medium text-foreground">规格摘要</p>
-              <p className="whitespace-pre-wrap break-words">{String(session.spec_summary)}</p>
+              <p className="whitespace-pre-wrap break-words">{String(specSummary)}</p>
             </div>
           ) : null}
           {session.spec_question ? (
@@ -245,7 +254,7 @@ export function IntakeConversation({
           return (
             <div key={m.id ?? index} className="rounded border border-border bg-muted p-2">
               <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                <span>{m.role === 'user' ? '你' : '助手'}</span>
+                <span>{m.role === 'user' ? '你' : 'Lead'}</span>
                 <span>{`第${m.version ?? m.sequence ?? index + 1}版`}</span>
                 {quotedVersion ? (
                   <span className="rounded bg-background px-1.5 py-0.5">{`引用第${quotedVersion}版`}</span>
@@ -468,18 +477,16 @@ export function IntakeConversation({
                   data-action-kind={a}
                   onClick={() => onAction(a, { publishMaterialIds })}
                 >
-                  {session.spec_enabled ? ACTION_LABELS[a] : '确认建单'}
+                  {ACTION_LABELS[a]}
                 </Button>
-                {session.spec_enabled ? (
-                  <Button
-                    variant="outline"
-                    disabled={actionDisabled(a)}
-                    data-action-kind={a}
-                    onClick={() => onAction(a, { createOnly: true, publishMaterialIds })}
-                  >
-                    只建单
-                  </Button>
-                ) : null}
+                <Button
+                  variant="outline"
+                  disabled={actionDisabled(a)}
+                  data-action-kind={a}
+                  onClick={() => onAction(a, { createOnly: true, publishMaterialIds })}
+                >
+                  只建单
+                </Button>
               </div>
             ) : (
               <Button

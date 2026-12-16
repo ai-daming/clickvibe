@@ -18,9 +18,8 @@ import (
 
 func TestWorkerAssignmentPromptDelegatePi(t *testing.T) {
 	spec := WorkerSpec{
-		Label:       "slots",
-		Prompt:      "Implement slot query support.",
-		TargetFiles: []string{"apps/feishu-bridge/internal/daemonclient/client.go"},
+		Label:  "slots",
+		Prompt: "Implement slot query support.",
 	}
 
 	codexWithPi := workerAssignmentPrompt(spec, config.Role{
@@ -39,7 +38,6 @@ func TestWorkerAssignmentPromptDelegatePi(t *testing.T) {
 		"split the work into 2-3 short, scoped Pi calls",
 		"exit 130 or 124",
 		"no background Pi child process remains running",
-		"Assigned file boundaries:\n- apps/feishu-bridge/internal/daemonclient/client.go",
 	} {
 		if !strings.Contains(codexWithPi, want) {
 			t.Fatalf("expected Codex-supervised Pi prompt to contain %q, got:\n%s", want, codexWithPi)
@@ -73,12 +71,11 @@ func TestLeadPromptRightSizedDelegation(t *testing.T) {
 	for _, want := range []string{
 		"identify what can make useful progress now and what requires a prerequisite",
 		"Run work in parallel when it helps delivery or verification",
-		"a distinct write scope and a clear, verifiable deliverable",
+		"a clear, verifiable deliverable",
 		"an agreed interface before the other side is implemented",
 		"Keep changes that must evolve together with one Worker",
 		"Integrate prerequisite commits before dispatching work that needs them",
 		"Use cv-worker talk to coordinate during execution and cv-worker send for formal changes to assignments",
-		"out_of_scope_files",
 	} {
 		if !strings.Contains(words, want) {
 			t.Errorf("leadPrompt missing %q", want)
@@ -137,139 +134,115 @@ func runGitCmd(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-func TestFinalizeActorWorktreeConflictAwareFileScope(t *testing.T) {
+func TestFinalizeActorWorktreeIsolatedCommitsAndProtections(t *testing.T) {
 	ctx := context.Background()
 	worktrees, leadWS := initTestRepoForActorWorktree(t)
 
-	// 1. Out-of-scope edit with NO conflicting active peer commits cleanly and reports advisory out_of_scope_files.
-	sub1, err := worktrees.CreateSubtask(ctx, leadWS, "w-advisory")
+	// Two independent worker worktrees edit the same tracked file. Legacy
+	// TargetFiles do not constrain or block either finalize, and each commit
+	// stays isolated in its own worktree.
+	sub1, err := worktrees.CreateSubtask(ctx, leadWS, "w-isolated-1")
 	if err != nil {
 		t.Fatalf("CreateSubtask(1): %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(sub1.Dir, "client.go"), []byte("package demo\n// edited\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(sub1.Dir, "stream.go"), []byte("package demo\n// one-line adapter\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(sub1.Dir, "client.go"), []byte("package demo\n// first\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	actor1 := store.Actor{
-		ID:           "w-advisory",
-		Role:         "worker",
-		Label:        "slots",
-		WorktreePath: sub1.Dir,
-		BaseSHA:      sub1.BaseSHA,
-		TargetFiles:  []string{"client.go"},
+		ID: "w-isolated-1", Role: "worker", Label: "first",
+		WorktreePath: sub1.Dir, BaseSHA: sub1.BaseSHA, TargetFiles: []string{"other.go"},
 	}
-	disjointPeer := []PeerScope{{WorkerID: "w-peer", Label: "other-work", TargetFiles: []string{"other.go"}}}
-	changed, outOfScope, err := worktrees.FinalizeActorWorktree(ctx, leadWS, actor1, true, disjointPeer)
+	changed1, err := worktrees.FinalizeActorWorktree(ctx, leadWS, actor1, true)
 	if err != nil {
-		t.Fatalf("expected non-conflicting out-of-scope edit to succeed, got err = %v", err)
+		t.Fatalf("FinalizeActorWorktree(1) err = %v", err)
 	}
-	if !slices.Equal(changed, []string{"client.go", "stream.go"}) {
-		t.Fatalf("changed = %v, want [client.go stream.go]", changed)
+	if !slices.Equal(changed1, []string{"client.go"}) {
+		t.Fatalf("changed1 = %v, want [client.go]", changed1)
 	}
-	if !slices.Equal(outOfScope, []string{"stream.go"}) {
-		t.Fatalf("outOfScope = %v, want [stream.go]", outOfScope)
-	}
-	if head := runGitCmd(t, sub1.Dir, "rev-parse", "HEAD"); head == sub1.BaseSHA {
-		t.Fatal("expected non-conflicting out-of-scope edits to be committed")
+	head1 := runGitCmd(t, sub1.Dir, "rev-parse", "HEAD")
+	if head1 == sub1.BaseSHA || runGitCmd(t, sub1.Dir, "rev-parse", "HEAD^") != sub1.BaseSHA {
+		t.Fatalf("worker 1 did not commit directly on its frozen base: %s", head1)
 	}
 
-	// 2. Out-of-scope edit CONFLICTING with an active peer's TargetFiles is hard-blocked without committing.
-	sub2, err := worktrees.CreateSubtask(ctx, leadWS, "w-conflict")
+	sub2, err := worktrees.CreateSubtask(ctx, leadWS, "w-isolated-2")
 	if err != nil {
 		t.Fatalf("CreateSubtask(2): %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(sub2.Dir, "other.go"), []byte("package demo\n// colliding edit\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(sub2.Dir, "client.go"), []byte("package demo\n// second\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	actor2 := store.Actor{
-		ID:           "w-conflict",
-		Role:         "worker",
-		Label:        "slots",
-		WorktreePath: sub2.Dir,
-		BaseSHA:      sub2.BaseSHA,
-		TargetFiles:  []string{"client.go"},
+		ID: "w-isolated-2", Role: "worker", Label: "second",
+		WorktreePath: sub2.Dir, BaseSHA: sub2.BaseSHA, TargetFiles: []string{"stream.go"},
 	}
-	_, outOfScope2, err := worktrees.FinalizeActorWorktree(ctx, leadWS, actor2, true, disjointPeer)
-	if err == nil {
-		t.Fatal("expected conflicting out-of-scope edit to fail")
+	changed2, err := worktrees.FinalizeActorWorktree(ctx, leadWS, actor2, true)
+	if err != nil {
+		t.Fatalf("FinalizeActorWorktree(2) err = %v", err)
 	}
-	if !strings.Contains(err.Error(), `"other.go"`) || !strings.Contains(err.Error(), "w-peer (other-work)") {
-		t.Fatalf("conflict error missing file or peer worker info: %v", err)
+	if !slices.Equal(changed2, []string{"client.go"}) {
+		t.Fatalf("changed2 = %v, want [client.go]", changed2)
 	}
-	if !slices.Equal(outOfScope2, []string{"other.go"}) {
-		t.Fatalf("outOfScope2 = %v, want [other.go]", outOfScope2)
+	head2 := runGitCmd(t, sub2.Dir, "rev-parse", "HEAD")
+	if head2 == sub2.BaseSHA || head2 == head1 || runGitCmd(t, sub2.Dir, "rev-parse", "HEAD^") != sub2.BaseSHA {
+		t.Fatalf("worker 2 did not create an isolated commit: head1=%s head2=%s", head1, head2)
 	}
-	if head := runGitCmd(t, sub2.Dir, "rev-parse", "HEAD"); head != sub2.BaseSHA {
-		t.Fatal("conflicting out-of-scope edit must not be committed")
+	if got := runGitCmd(t, sub1.Dir, "rev-parse", "HEAD"); got != head1 {
+		t.Fatalf("worker 2 finalize moved worker 1 HEAD: got %s, want %s", got, head1)
+	}
+	if content, err := os.ReadFile(filepath.Join(sub1.Dir, "client.go")); err != nil || string(content) != "package demo\n// first\n" {
+		t.Fatalf("worker 1 worktree changed: %q (%v)", content, err)
+	}
+
+	// A non-ancestor base is still rejected without committing.
+	sub3, err := worktrees.CreateSubtask(ctx, leadWS, "w-isolated-3")
+	if err != nil {
+		t.Fatalf("CreateSubtask(3): %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sub3.Dir, "other.go"), []byte("package demo\n// rejected\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unrelated := runGitCmd(t, sub3.Dir, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+		"commit-tree", "HEAD^{tree}", "-m", "unrelated base")
+	actor3 := store.Actor{
+		ID: "w-isolated-3", Role: "worker", Label: "third",
+		WorktreePath: sub3.Dir, BaseSHA: unrelated,
+	}
+	if _, err := worktrees.FinalizeActorWorktree(ctx, leadWS, actor3, true); err == nil || !strings.Contains(err.Error(), "frozen base") {
+		t.Fatalf("non-ancestor finalize err = %v, want frozen base failure", err)
+	}
+	if head := runGitCmd(t, sub3.Dir, "rev-parse", "HEAD"); head != sub3.BaseSHA {
+		t.Fatalf("rejected finalize committed HEAD %s, want %s", head, sub3.BaseSHA)
 	}
 }
 
-func TestControllerWorkerOutOfScopeAdvisoryAndConflict(t *testing.T) {
-	h := newControllerHarness(t, time.Hour)
-	var peerSaw []PeerScope
-	h.c.config.WorkerChanges = func(_ context.Context, actor store.Actor, commit bool, peers []PeerScope) ([]string, []string, error) {
-		peerSaw = peers
+func TestControllerWorkerReportsActualChangedFiles(t *testing.T) {
+	h := newControllerHarness(t, time.Hour, func(_ context.Context, _ store.Actor, commit bool) ([]string, error) {
 		if !commit {
-			return nil, nil, nil
+			return nil, nil
 		}
-		changed := append([]string{}, actor.TargetFiles...)
-		changed = append(changed, "stream.go")
-		outOfScope := outOfScopeFiles(changed, actor.TargetFiles)
-		if file, peer, conflict := findPeerScopeConflict(outOfScope, peers); conflict {
-			return changed, outOfScope, &scopeConflictErr{file: file, peer: peer}
-		}
-		return changed, outOfScope, nil
-	}
+		return []string{"actual.go"}, nil
+	})
 
 	ctx := h.ctx
 	lead := nextValue(t, ctx, h.lead)
 	nextValue(t, ctx, lead.initial)
 
-	// Spawn two parallel workers with disjoint TargetFiles.
-	_, d1 := h.startWorker(t, "slots", "client.go")
-	w2, d2 := h.startWorker(t, "triage", "triage.go")
-
-	lead.finish(t, "waiting for workers")
-
-	// w1 finishes touching out-of-scope "stream.go", which does NOT overlap w2 ("triage.go").
-	d1.finish(t, "done with stream adapter")
-	leadPrompt1 := nextValue(t, ctx, lead.initial)
-	if !strings.Contains(leadPrompt1, `"kind":"worker_finished"`) || !strings.Contains(leadPrompt1, `"out_of_scope_files":["stream.go"]`) {
-		t.Fatalf("expected worker_finished with advisory out_of_scope_files, got:\n%s", leadPrompt1)
+	worker, driver := h.startWorker(t, "actual", "planned.go")
+	lead.finish(t, "waiting for worker")
+	h.awaitActor(t, store.LeadActorID(h.task.ID), store.ActorIdle)
+	driver.finish(t, "done with actual change")
+	prompt := nextValue(t, ctx, lead.initial)
+	if !strings.Contains(prompt, `"kind":"worker_finished"`) || !strings.Contains(prompt, worker.WorkerID) ||
+		!strings.Contains(prompt, `"changed_files":["actual.go"]`) {
+		t.Fatalf("worker_finished did not list actual changed files: %s", prompt)
 	}
-	if len(peerSaw) != 1 || peerSaw[0].WorkerID != w2.WorkerID {
-		t.Fatalf("expected active peer scope to include w2 (%s), got %+v", w2.WorkerID, peerSaw)
+	if strings.Contains(prompt, "planned.go") || strings.Contains(prompt, "out_of_scope_files") {
+		t.Fatalf("worker_finished carried planned paths or out-of-scope advisory: %s", prompt)
 	}
 
-	// Now spawn w3 owning "stream.go" and finish w2 which also touches "stream.go" -> hard conflict!
-	w3, d3 := h.startWorker(t, "stream-owner", "stream.go")
-
-	lead.finish(t, "waiting for w2 and w3")
-	d2.finish(t, "done with colliding stream edit")
-	leadPrompt2 := nextValue(t, ctx, lead.initial)
-	if !strings.Contains(leadPrompt2, `"kind":"worker_failed"`) || !strings.Contains(leadPrompt2, w3.WorkerID) || !strings.Contains(leadPrompt2, "stream.go") {
-		t.Fatalf("expected worker_failed naming conflict file and peer %s, got:\n%s", w3.WorkerID, leadPrompt2)
-	}
-
-	// Cleanly finish remaining worker and Lead so controller exits.
-	lead.finish(t, "waiting for w3")
-	d3.finish(t, "stream-owner done")
-	_ = nextValue(t, ctx, lead.initial)
 	donePayload, _ := json.Marshal(leadResult{Status: "done", Summary: "all set"})
 	lead.finish(t, string(donePayload))
-
 	if res := nextValue(t, ctx, h.exit); res.err != nil {
 		t.Fatalf("controller Run err = %v", res.err)
 	}
-}
-
-type scopeConflictErr struct {
-	file string
-	peer PeerScope
-}
-
-func (e *scopeConflictErr) Error() string {
-	return `worker changed "` + e.file + `" outside its file assignment, conflicting with active worker ` + e.peer.WorkerID + " (" + e.peer.Label + ")"
 }

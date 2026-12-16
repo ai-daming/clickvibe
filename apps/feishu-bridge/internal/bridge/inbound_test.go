@@ -339,44 +339,44 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 		{
 			name: "ready_to_merge approval by approver", taskState: "ready_to_merge",
 			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
-			text: "批准", wantMutations: 1, wantPath: "/actions/approve_merge",
+			text: "/approve", wantMutations: 1, wantPath: "/actions/approve_merge",
 			wantBodySub: []string{`"attention_id":9`, `"revision":5`},
 			wantHintKey: testActKey,
 		},
 		{
 			name: "ready_to_merge approval normalization", taskState: "ready_to_merge",
 			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
-			text: "  合并！ ", wantMutations: 1, wantPath: "/actions/approve_merge",
+			text: "  /MERGE  ", wantMutations: 1, wantPath: "/actions/approve_merge",
 			wantHintKey: testActKey,
 		},
 		{
 			name: "approval with older timestamp prompts, never approves", taskState: "ready_to_merge",
 			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
-			msgAt: staleMsgAt, text: "批准", wantMutations: 0, wantHintKey: "hint:",
+			msgAt: staleMsgAt, text: "/approve", wantMutations: 0, wantHintKey: "hint:",
 		},
 		{
 			name: "approval with missing timestamp prompts, never approves", taskState: "ready_to_merge",
 			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
-			text: "批准", wantMutations: 0, wantHintKey: "hint:", dropTimestamp: true,
+			text: "/approve", wantMutations: 0, wantHintKey: "hint:", dropTimestamp: true,
 		},
 		{
 			name: "approval mentioning others is guidance", taskState: "ready_to_merge",
 			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
 			mentionsOthers: true,
-			text:           "批准", wantMutations: 0,
+			text:           "/approve", wantMutations: 0,
 			wantHintKey: "hint:" + testIssue + ":phase-guidance:",
 		},
 		{
 			name: "approval with attachments is guidance", taskState: "ready_to_merge",
 			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
 			hasAttachments: true,
-			text:           "批准", wantMutations: 0,
+			text:           "/approve", wantMutations: 0,
 			wantHintKey: "hint:" + testIssue + ":phase-guidance:",
 		},
 		{
 			name: "ready_to_merge approval denied for non-approver", taskState: "ready_to_merge",
 			attention: testAttention("ready_to_merge", 9, 5), sender: testOther,
-			text: "lgtm", wantMutations: 0, wantHintKey: "hint:",
+			text: "/merge", wantMutations: 0, wantHintKey: "hint:",
 		},
 		{
 			name: "ready_to_merge mixed request goes to Lead", taskState: "ready_to_merge",
@@ -394,15 +394,25 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 			// short approver message: consume with a stale prompt instead.
 			name:      "approval word without attention prompts, never approves",
 			taskState: "ready_to_merge", attention: nil, sender: testApprover,
-			text: "批准", wantMutations: 0, wantHintKey: "hint:",
+			text: "/approve", wantMutations: 0, wantHintKey: "hint:",
 		},
 		{
 			// A resolved (closed) attention is not approvable either.
 			name: "approval word with closed attention prompts, never approves", taskState: "ready_to_merge",
 			attention: closedAttention("ready_to_merge", 9, 5), sender: testApprover,
-			text: "批准", wantMutations: 0, wantHintKey: "hint:",
+			text: "/approve", wantMutations: 0, wantHintKey: "hint:",
 		},
 
+		{
+			name: "ready_to_merge casual OK remains discussion", taskState: "ready_to_merge",
+			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
+			text: "OK", wantMutations: 1, wantPath: "/reply", wantHintKey: testActKey,
+		},
+		{
+			name: "ready_to_merge bare approval text goes to Lead", taskState: "ready_to_merge",
+			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
+			text: "批准", wantMutations: 1, wantPath: "/reply", wantHintKey: testActKey,
+		},
 		// --- reconcile: approver-only commands, pending-effect gates ---
 		{
 			name: "reconcile issue closure resume by approver", taskState: "reconcile", pendingEffect: "close_issue:abc123",
@@ -1397,18 +1407,19 @@ func TestHandleMessageMissingOwner(t *testing.T) {
 // TestApprovalWordMatching pins the anti-false-approval rules: question
 // forms ("合并？", "approve?") are questions, never approval words.
 func TestApprovalWordMatching(t *testing.T) {
-	approved := []string{"批准", "合并", "通过", "同意合并", "可以合并", "OK", "ok", "lgtm",
-		"LGTM", "approve", "/approve", "/merge", "merge", "  合并！ ", "ok。", "！merge"}
-	rejected := []string{"", "合并之前把按钮改蓝", "好的 合并", "ok 马上", "先别合并", "merge it",
+	approved := []string{"/approve", "/merge", " /MERGE  "}
+	rejected := []string{"批准", "合并", "通过", "同意合并", "可以合并", "OK", "ok", "lgtm",
+		"LGTM", "approve", "merge", "  合并！ ", "ok。", "！merge",
+		"", "/approve?", "/merge!", "合并之前把按钮改蓝", "好的 合并", "ok 马上", "先别合并", "merge it",
 		"批准了吗", "/cancel", " LGTM 吧", "approve?", "合并？", "可以合并吗？"}
 	for _, s := range approved {
-		if !isApprovalWord(s) {
-			t.Errorf("isApprovalWord(%q) = false, want true", s)
+		if !isMergeCommand(s) {
+			t.Errorf("isMergeCommand(%q) = false, want true", s)
 		}
 	}
 	for _, s := range rejected {
-		if isApprovalWord(s) {
-			t.Errorf("isApprovalWord(%q) = true, want false", s)
+		if isMergeCommand(s) {
+			t.Errorf("isMergeCommand(%q) = true, want false", s)
 		}
 	}
 }

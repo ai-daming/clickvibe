@@ -16,7 +16,7 @@ import (
 // snapshot for databases already at the current version. On the merged
 // line v39 is the published #515 hosted-CI wait column and v40 appends
 // the #517 CI rerun recovery journal.
-const schemaVersion = 40
+const schemaVersion = 41
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -978,6 +978,11 @@ func (s *Store) migrate() error {
 			fallthrough
 		case 39:
 			if err := migrateV40(tx); err != nil {
+				return err
+			}
+			fallthrough
+		case 40:
+			if err := migrateV41(tx); err != nil {
 				return err
 			}
 			fallthrough

@@ -219,10 +219,15 @@ describe('intake conversation rendering', () => {
     expect(html).toContain('data-action-kind="approve_issue_edit"')
   })
 
-  it('only offers create-only where enabled and separates issue creation from Spec completion', () => {
-    expect(render(baseSession())).not.toContain('只建单')
-    expect(render(baseSession())).toContain('确认建单')
-    expect(render(baseSession())).not.toContain('确认并实施')
+  it('offers both execution choices without requiring a design and identifies the Lead', () => {
+    const topic = render(
+      baseSession({ spec_enabled: false, messages: [{ id: 'm1', role: 'assistant', text: '你想保留编号吗？' }] }),
+    )
+    expect(topic).toContain('只建单')
+    expect(topic).toContain('确认并实施')
+    expect(topic).toContain('Lead')
+    expect(topic).not.toContain('确认建单')
+    expect(render(baseSession({ actions: [] }))).not.toContain('只建单')
     const html = render(baseSession({ status: 'completed', actions: [], spec_status: 'question' }))
     expect(html).toContain('已建单')
     expect(html).not.toContain('已完成')
@@ -348,4 +353,19 @@ describe('material kind classification', () => {
     expect(isolateHtml('<p>no head</p>')).toMatch(/^<meta http-equiv="Content-Security-Policy"/)
     expect(isolateHtml('<html><body>x</body></html>')).toContain('<head>')
   })
+})
+
+it('does not offer work or label a settled issue-only conversation as pending design', () => {
+  const idle = baseSession({
+    status: 'completed',
+    actions: [],
+    spec_status: 'pending',
+    create_only: true,
+    spec_summary: '仅建单，未启动实施。',
+  })
+  const html = render(idle)
+  expect(html).toContain('本会话只建单')
+  expect(html).not.toContain('待处理')
+  expect(html).not.toContain('规格摘要')
+  expect(render({ ...idle, unanalyzed_inputs: 1 })).toContain('Lead 正在处理补充')
 })

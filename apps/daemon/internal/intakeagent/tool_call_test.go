@@ -4,10 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
-
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/intakeagent/protocol"
 )
 
 func TestNaturalReplyCannotDispatch(t *testing.T) {
@@ -63,14 +62,26 @@ func TestIssueSearchIsLazyAndScoped(t *testing.T) {
 	if _, err := Discuss(t.Context(), a, req); err != nil || reads != 0 {
 		t.Fatal(err, reads)
 	}
-	a = &discussionAgent{replies: []Result{{SearchIssues: true}, {Reply: "参见 #8"}}}
-	result, err := Discuss(t.Context(), a, req)
-	if err != nil || reads != 1 || len(a.calls) != 2 || result.Reply != "参见 #8" || a.calls[1].checkRepo || a.calls[1].LoadOpenIssues != nil || !strings.Contains(buildIntakePrompt(a.calls[1], nil, protocol.Intake{}), "#8 候选") {
-		t.Fatal(result, err, reads)
+	req.ConversationID = "lookup"
+	p := NewPiAgent(PiOptions{WorkCacheDir: t.TempDir()})
+	ctx, _, cleanup, err := p.prepareLead(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
 	}
-	req.LoadOpenIssues = func(context.Context) ([]IssueRef, error) { return nil, errors.New("issue lookup: timeout") }
-	a = &discussionAgent{replies: []Result{{SearchIssues: true}}}
-	if _, err = Discuss(t.Context(), a, req); err == nil || !strings.Contains(err.Error(), "issue lookup") {
+	defer cleanup()
+	res, err := runIntakeResult(ctx, func(ctx context.Context) ([]byte, error) {
+		result, err := executeTool(ctx, "search_issues", []byte("{}"))
+		if err != nil || !strings.Contains(result, "候选") || !strings.Contains(result, "事实") {
+			t.Fatalf("lookup=%q %v", result, err)
+		}
+		return []byte("参见 #8"), nil
+	}, req)
+	if err != nil || reads != 1 || len(res.IssueCandidates) != 1 || res.IssueCandidates[0].Number != 8 || res.Reply != "参见 #8" {
+		t.Fatal(res, err, reads)
+	}
+	leadFrom(ctx).req.LoadOpenIssues = func(context.Context) ([]IssueRef, error) { return nil, errors.New("private diagnostic") }
+	ctx, _ = withTools(ctx, intakeTools(req))
+	if _, err := executeTool(ctx, "search_issues", []byte("{}")); err == nil || !strings.Contains(err.Error(), "search_issues") || strings.Contains(err.Error(), "private") {
 		t.Fatal(err)
 	}
 }
@@ -97,5 +108,48 @@ func TestBranchProbeFailuresAreNotMissingBranches(t *testing.T) {
 	cancel()
 	if found, err := branchExists(ctx, t.TempDir(), "dev"); found || !errors.Is(err, context.Canceled) {
 		t.Fatalf("lost cancellation: %v %v", found, err)
+	}
+}
+
+// Exercise arbitrary native tool transport with a candidate enum, independent
+// of the Lead tool registry. Plain text must never count as a tool receipt.
+func runDedupeResult(ctx context.Context, req DedupeRequest, run func(context.Context) ([]byte, error)) (DedupeResult, error) {
+	ids := []int{0}
+	for _, i := range req.Candidates {
+		if i.Number > 0 {
+			ids = append(ids, i.Number)
+		}
+	}
+	schema := objectSchema(map[string]any{"number": map[string]any{"type": "integer", "enum": ids}}, "number")
+	ctx, t := withTools(ctx, []toolDefinition{{"report_duplicate", "提交重复 Issue 的候选编号，无重复填 0。", schema}})
+	if _, err := run(ctx); err != nil {
+		return DedupeResult{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return DedupeResult{}, err
+	}
+	calls, err := t.result()
+	if err != nil {
+		return DedupeResult{}, err
+	}
+	var arg struct {
+		Number *int `json:"number"`
+	}
+	if len(calls) != 1 || parseBoundedJSON(calls[0].args, &arg) != nil || arg.Number == nil || !slices.Contains(ids, *arg.Number) {
+		return DedupeResult{}, errors.New("duplicate check requires one valid candidate decision")
+	}
+	return DedupeResult{DuplicateIssue: *arg.Number}, nil
+}
+
+func piDedupeArgs(model string) []string {
+	return []string{
+		"--no-session",
+		"--no-extensions",
+		"--no-mcp",
+		"--no-skills",
+		"--no-context-files",
+		"--exclude-tools", "*",
+		"--model", model,
+		"--print",
 	}
 }

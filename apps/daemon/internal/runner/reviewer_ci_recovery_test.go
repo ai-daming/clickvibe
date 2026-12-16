@@ -638,10 +638,11 @@ func TestDispatchOwnedRunsReviewerCIHandoffThroughEngineRun(t *testing.T) {
 			// The first live prompt turns the initially green gates into the
 			// CI failure that commits the handoff at the post-review gate.
 			session.onSend = func() {
+				session.submitReview(t, approveVerdictText())
 				host.pr.ChecksGreen = false
 				host.pr.Checks = []merge.CheckEvidence{{Name: "compile", Conclusion: "FAILURE"}}
 			}
-			session.events <- SessionEvent{Kind: SessionTurnFinished, Text: approveVerdictText(),
+			session.events <- SessionEvent{Kind: SessionTurnFinished, Text: "Review submitted.",
 				SessionID: "sess-1", Usage: Usage{In: 10, Out: 5}, SourceSeq: 8, SourceIndex: 2}
 			engine.Detached = &DetachedSessions{New: func(ShimIdentity) DetachableSession { return session }}
 			// Park the reviewing task for the ordinary claim: the dispatch

@@ -1214,12 +1214,17 @@ func (e *Engine) runReviewer(ctx context.Context, task *store.Task, repo config.
 	if err := e.setupWorktree(ctx, task, repo, scratch); err != nil || task.State != store.Reviewing {
 		return nil, "", 0, err
 	}
+	decisionFile, prompt, err := prepareReviewSubmissionPrompt(scratch.Dir, repo.Roles.Reviewer.Backend, prompt)
+	if err != nil {
+		return nil, "", 0, err
+	}
 	err = e.runAgent(ctx, task, record, AgentRequest{
 		Role: repo.Roles.Reviewer, WorkDir: scratch.Dir, ReadOnly: false, Prompt: prompt,
 		SessionDir:         reviewerSessionDir(e.LogRoot, task.ID),
 		claudeOutputSchema: reviewerOutputSchema(repo.Roles.Reviewer.Backend),
+		reviewDecisionFile: decisionFile,
 	}, func(result Result, run *store.Run) error {
-		parsed, err := review.Parse(result.Text)
+		parsed, decisionText, err := resolveReviewSubmission(scratch.Dir, decisionFile, repo.Roles.Reviewer.Backend, result.Text)
 		if err != nil {
 			return err
 		}
@@ -1230,7 +1235,7 @@ func (e *Engine) runReviewer(ctx context.Context, task *store.Task, repo config.
 		if parsed.Baseline != head || local != head {
 			return fmt.Errorf("review verdict does not match the frozen candidate HEAD")
 		}
-		verdict, raw = parsed, result.Text
+		verdict, raw = parsed, decisionText
 		runID = run.ID
 		run.Summary = safeAttentionReport(parsed.Summary)
 		return nil

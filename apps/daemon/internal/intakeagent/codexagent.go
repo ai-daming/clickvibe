@@ -105,20 +105,14 @@ func codexConnectionConfig(baseURL string) string {
 
 func (a *CodexAgent) Intake(ctx context.Context, req Request) (Result, error) {
 	phase := "clarification"
-	if req.phase == phaseSummary {
-		phase = "summary"
-		if req.authority.messageID == "" {
-			return Result{}, codexFailure(phase, "confirmed authority required")
-		}
-	}
 	protocols, err := protocol.LoadIntake(a.snapshots.skillsDir)
 	if err != nil {
 		return Result{}, codexFailure(phase, "intake protocol unavailable")
 	}
 	var snap string
 	var cleanup func()
-	if req.checkRepo {
-		snap, cleanup, err = a.snapshots.prepareBranch(ctx, req.Repo, req.BaseBranch, req.GHConfigDir, req.explicitBranch)
+	if req.ConversationID != "" && req.phase == phaseDiscussion {
+		ctx, snap, cleanup, err = a.snapshots.prepareLead(ctx, req)
 	} else {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 90*time.Second)
@@ -154,21 +148,8 @@ func (a *CodexAgent) Intake(ctx context.Context, req Request) (Result, error) {
 			return Result{}, codexFailure(phase, "already_satisfied evidence is absent from the snapshot")
 		}
 	}
+	res.NativeLead = nativeLeadRef(ctx, "codex")
 	return res, nil
-}
-
-func (a *CodexAgent) Dedupe(ctx context.Context, req DedupeRequest) (DedupeResult, error) {
-	const phase = "dedupe"
-	snap, cleanup, err := emptyIntakeScope()
-	if err != nil {
-		return DedupeResult{}, codexFailure(phase, "temporary scope unavailable")
-	}
-	defer cleanup()
-	return runDedupeResult(ctx, req, func(ctx context.Context) ([]byte, error) {
-		return a.invoke(ctx, phase, snap, nil, observeWithStage(req.Observe, phase), func(*codexScope) []codexInput {
-			return []codexInput{{Type: "text", Text: buildDedupePrompt(req)}}
-		})
-	})
 }
 
 func codexFailure(phase, cause string) error {
@@ -248,6 +229,7 @@ type codexScope struct {
 	repo    *os.Root
 	private string
 	files   map[string]string
+	journal *leadJournal
 }
 
 func (s *codexScope) attachments(req Request, attachmentDir string) (Request, []AttachmentRef, []codexInput) {
@@ -550,6 +532,11 @@ func (a *CodexAgent) invoke(ctx context.Context, phase, snap string, report func
 	if err := os.Mkdir(home, 0700); err != nil {
 		return nil, codexFailure(phase, "private CLI home unavailable")
 	}
+	journal, err := leadFrom(ctx).journal(home, "codex", leadThreadTools(ctx))
+	if err != nil {
+		return nil, codexFailure(phase, "session journal unavailable")
+	}
+	scope.journal = journal
 	connKey := ""
 	config := codexConfig
 	if a.conn != nil {
@@ -673,7 +660,7 @@ func (a *CodexAgent) invoke(ctx context.Context, phase, snap string, report func
 		out: bufio.NewScanner(outR),
 	}
 	wire.out.Buffer(make([]byte, 4096), codexEventLimit+1)
-	out, turnErr := wire.turn(scope, a.model, phase != "dedupe", inputs, report, observe)
+	out, turnErr := wire.turn(scope, a.model, true, inputs, report, observe)
 	if err := contextFailure(); err != nil {
 		return nil, err
 	}
@@ -807,7 +794,7 @@ func (w *codexWire) turn(scope *codexScope, model string, tools bool, input []co
 		)
 	}
 	if scope.ctx != nil {
-		for _, def := range toolsFor(scope.ctx) {
+		for _, def := range leadThreadTools(scope.ctx) {
 			dynamicTools = append(dynamicTools, map[string]any{
 				"type": "function", "name": def.Name, "description": def.Description, "inputSchema": def.InputSchema,
 			})
@@ -815,6 +802,21 @@ func (w *codexWire) turn(scope *codexScope, model string, tools bool, input []co
 	}
 	if len(dynamicTools) > 0 {
 		params["dynamicTools"] = dynamicTools
+	}
+	journal := scope.journal
+	if journal != nil {
+		params["ephemeral"] = false
+	}
+	startParams := make(map[string]any, len(params))
+	for k, v := range params {
+		startParams[k] = v
+	}
+	method := "thread/start"
+	if journal != nil && journal.id != "" {
+		method = "thread/resume"
+		params["threadId"] = journal.id
+		delete(params, "dynamicTools")
+		delete(params, "ephemeral")
 	}
 	var thread struct {
 		Thread struct {
@@ -830,8 +832,13 @@ func (w *codexWire) turn(scope *codexScope, model string, tools bool, input []co
 		}
 		InstructionSources []string
 	}
-	if cause := w.request(2, "thread/start", params, &thread); cause != "" {
-		return nil, errors.New(cause)
+	if cause := w.request(2, method, params, &thread); cause != "" {
+		if method != "thread/resume" || cause != "CLI rejected thread/resume" {
+			return nil, errors.New(cause)
+		}
+		if cause := w.request(2, "thread/start", startParams, &thread); cause != "" {
+			return nil, errors.New(cause)
+		}
 	}
 	if thread.Thread.ID == "" || thread.Cwd != scope.repo.Name() || thread.ApprovalPolicy != "never" || thread.ActivePermissionProfile.ID != "intake" ||
 		thread.ActivePermissionProfile.Extends != "" || thread.Sandbox.Type != "readOnly" ||
@@ -849,7 +856,14 @@ func (w *codexWire) turn(scope *codexScope, model string, tools bool, input []co
 	if start.Turn.ID == "" {
 		return nil, errors.New("CLI omitted the turn identity")
 	}
-	return w.finish(scope, thread.Thread.ID, start.Turn.ID, tools, report, observe, observedModel)
+	result, err := w.finish(scope, thread.Thread.ID, start.Turn.ID, tools, report, observe, observedModel)
+	if err != nil {
+		return nil, err
+	}
+	if journal != nil {
+		_ = journal.save(thread.Thread.ID) // Transcript replay remains available if the local CLI cannot resume.
+	}
+	return result, nil
 }
 
 func (w *codexWire) verifyPolicy(cwd string) string {
@@ -950,6 +964,16 @@ func codexProviderFailure(turnError json.RawMessage, terminal bool) error {
 	return nil
 }
 
+const leadReadToolFailureText = "read tool failed; continue with the available evidence"
+
+func isImmediateReadTool(name string) bool {
+	switch name {
+	case "inspect_repo", "read_materials", "search_issues":
+		return true
+	}
+	return false
+}
+
 func (w *codexWire) finish(scope *codexScope, threadID, turnID string, tools bool, report func(agentProgress), observe func(Observation), observedModel string) ([]byte, error) {
 	var output string
 	calls := 0
@@ -1009,10 +1033,15 @@ func (w *codexWire) finish(scope *codexScope, threadID, turnID string, tools boo
 				}
 				result, ok = scope.tool(call.Tool, call.Arguments)
 			} else {
-				if err := recordTool(scope.ctx, call.Tool, call.Arguments); err != nil {
-					return nil, fmt.Errorf("invalid CLI tool request: %w", err)
+				toolResult, err := executeTool(scope.ctx, call.Tool, call.Arguments)
+				if err != nil {
+					if !isImmediateReadTool(call.Tool) {
+						return nil, fmt.Errorf("invalid CLI tool request: %w", err)
+					}
+					result, ok = leadReadToolFailureText, false
+				} else {
+					result, ok = toolResult, true
 				}
-				result, ok = "Recorded.", true
 			}
 			if w.in.Encode(map[string]any{
 				"id":     frame.ID,

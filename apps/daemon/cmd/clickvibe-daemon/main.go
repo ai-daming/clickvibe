@@ -29,6 +29,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/intake"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/recovery"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/service"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -77,6 +78,9 @@ func runWithUserIO(args []string, stdin io.Reader, stdout, stderr io.Writer) err
 	}
 	if len(args) != 0 && args[0] == "browser-qa" {
 		args = append([]string{"worker"}, args...)
+	}
+	if len(args) >= 2 && args[0] == "worker" && args[1] == "review" {
+		return review.Submit(args[2:], stderr)
 	}
 	if len(args) != 0 && args[0] == "worker" {
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -358,9 +362,8 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	go func() {
 		defer close(intakeDone)
 		intakeService.Run(ctx, intake.WorkerOptions{
-			Agent: newIntakeAgent(cfg), GitHub: client, Scan: runtime.RequestScan,
+			ResolveLead: newLeadResolver(cfg), GitHub: client, Scan: runtime.RequestScan,
 			AttachmentDir: intakeAttachmentDir(cfg), DrainMode: runtime.DrainMode,
-			AgentBackend: cfg.IntakeAgent.Backend, AgentProvider: cfg.IntakeAgent.Provider, AgentModel: cfg.IntakeAgent.Model,
 		})
 	}()
 	go func() {

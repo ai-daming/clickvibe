@@ -206,7 +206,7 @@ func TestSupersededNoticeReplyFence(t *testing.T) {
 			// A quoted approval names an older approval request; even a
 			// fresh timestamp never lets it authorize the current one.
 			name: "quoted stale approval fences before authorization", taskState: stateReadyMerge,
-			attention: testAttention(kindReadyToMerge, 7, 3), sender: testApprover, text: "批准",
+			attention: testAttention(kindReadyToMerge, 7, 3), sender: testApprover, text: "/approve",
 			parentID: oldNoticeMessageID, oldNoticeKind: kindReadyToMerge, oldNoticeID: fenceNoticeID,
 			wantMutations: 0, wantHintKey: staleHintKey,
 		},
@@ -214,14 +214,14 @@ func TestSupersededNoticeReplyFence(t *testing.T) {
 			// Contrast: a delayed UNQUOTED approval keeps the existing
 			// authorization gate and its own distinct notice.
 			name: "unquoted delayed approval keeps stale-approval notice", taskState: stateReadyMerge,
-			attention: testAttention(kindReadyToMerge, 7, 3), sender: testApprover, text: "批准", msgAt: staleMsgAt,
+			attention: testAttention(kindReadyToMerge, 7, 3), sender: testApprover, text: "/approve", msgAt: staleMsgAt,
 			wantMutations: 0, wantHintKey: "hint:" + testIssue + ":stale-approval:",
 		},
 		{
 			// Contrast: a fresh unquoted approval by an approver still
 			// authorizes (existing gate chain untouched).
 			name: "fresh unquoted approval still authorizes", taskState: stateReadyMerge,
-			attention: testAttention(kindReadyToMerge, 7, 3), sender: testApprover, text: "批准",
+			attention: testAttention(kindReadyToMerge, 7, 3), sender: testApprover, text: "/approve",
 			wantMutations: 1, wantPath: "/actions/approve_merge",
 		},
 		{

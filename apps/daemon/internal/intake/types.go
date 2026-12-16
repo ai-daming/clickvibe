@@ -8,6 +8,8 @@ import (
 	"errors"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/intakeagent"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/leadsession"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -45,6 +47,7 @@ type Input struct {
 	ArtifactID         string   `json:"artifact_id,omitempty"`
 	DeliveryState      string   `json:"delivery_state,omitempty"`
 	CreateOnly         bool     `json:"create_only,omitempty"`
+	MentionsOthers     bool     `json:"mentions_others,omitempty"`
 
 	ID         string `json:"id"`
 	Kind       string `json:"kind"`
@@ -94,6 +97,7 @@ type Message struct {
 	// answers; ReplacesMessageID is the earlier message it corrects.
 	ParentMessageID   string `json:"parent_message_id,omitempty"`
 	ReplacesMessageID string `json:"replaces_message_id,omitempty"`
+	MentionsOthers    bool   `json:"mentions_others,omitempty"`
 }
 
 // Run is one persisted backend attempt of a lifecycle phase. Configured
@@ -235,6 +239,12 @@ type record struct {
 	// unanalyzed count live on the embedded Session; missing fields decode
 	// as unknown.
 	Proposal proposalSnapshot `json:"proposal,omitempty"`
+	// LeadDraft is the structured issue proposal produced by lead analysis;
+	// absent in records persisted before it existed.
+	LeadDraft *intakeagent.Draft `json:"lead_draft,omitempty"`
+	// NativeLead is the recoverable native lead session reference; private
+	// bookkeeping that is never part of the public Session view.
+	NativeLead *leadsession.Ref `json:"native_lead,omitempty"`
 }
 
 // Pending kind values.
