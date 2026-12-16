@@ -49,9 +49,12 @@ type githubCIRerun struct {
 }
 
 // NewCIRerunGateway returns the gateway backed by the real github.Client.
-// The production daemon constructor does not wire this yet: the rollout
-// boundary is a product decision (docs/design/daemon.md §5.1), and a nil
-// Engine.CIRerun preserves the original flow byte for byte.
+// The production daemon constructor wires it in serve() with the same
+// github.Client and repo resolver every other engine boundary uses. The
+// gateway itself is inert until a repository carries an enabled ci_rerun
+// policy (nil policy or Enabled=false rejects before any request), so the
+// shipped default configuration keeps the original flow byte for byte
+// (docs/design/daemon.md §5.1).
 func NewCIRerunGateway(client *github.Client, resolve ciRerunResolveRepo) ciRerunGateway {
 	return &githubCIRerun{client: client, resolve: resolve}
 }

@@ -608,10 +608,19 @@ func freshRerunEngine(t *testing.T, f *strictFixture, gateway ciRerunGateway) *E
 // seedCIRerunOutstanding presets a journal with one unobserved send.
 func seedCIRerunOutstanding(t *testing.T, f *strictFixture, head string) {
 	t.Helper()
+	seedCIRerunOutstandingDeadline(t, f, head, 300*time.Millisecond)
+}
+
+// seedCIRerunOutstandingDeadline presets the same journal with an explicit
+// observation window. Tests that only need the in-window park use a window
+// long enough to survive shard load between seeding and admission, then
+// force expiry explicitly instead of sleeping past a short wall clock.
+func seedCIRerunOutstandingDeadline(t *testing.T, f *strictFixture, head string, window time.Duration) {
+	t.Helper()
 	journal := &ciRerunJournal{V: ciRerunJournalVersion, Repo: f.repo.Repo, PRNumber: 17,
 		HeadSHA: head, RunID: 42, OriginalAttempt: 2, FailedJobID: 99,
 		JobKey: ".github/workflows/ci.yml:test", Cause: "aggregate red", Sends: 1,
-		ObsDeadline: time.Now().Add(300 * time.Millisecond)}
+		ObsDeadline: time.Now().Add(window)}
 	if _, err := f.db.UpdateTask(f.ctx, f.taskID, store.Reviewing, func(task *store.Task) error {
 		task.CIRerunJSON = encodeCIRerunJournal(journal)
 		return nil
@@ -632,7 +641,7 @@ func TestCIRerunLostResponseRestartObservesExactCount(t *testing.T) {
 		}}
 	f, _, _, head, _ := startFailedCIReview(t, func(task *store.Task, _ string) {}, fake)
 	id := f.taskID
-	seedCIRerunOutstanding(t, f, head)
+	seedCIRerunOutstandingDeadline(t, f, head, 5*time.Second)
 	// Actual restart: close the store, reopen it, build a fresh Engine.
 	f.db.Close()
 	db, err := store.Open(f.root+"/state.sqlite", 100)
@@ -666,8 +675,17 @@ func TestCIRerunLostResponseRestartObservesExactCount(t *testing.T) {
 	if got := fake.sendCount(); got != 0 {
 		t.Fatalf("in-window resume sent: %d", got)
 	}
-	// Past the deadline: pause with the one escalation, still no POST.
-	time.Sleep(350 * time.Millisecond)
+	// Past the deadline: expire the window explicitly (deterministic under
+	// shard load; never a sleep past a short wall clock), then expect the
+	// one escalation, still no POST.
+	journal := decodeCIRerunJournal(taskOf(t, f, id).CIRerunJSON)
+	journal.ObsDeadline = time.Now().Add(-time.Second)
+	if _, err := f.db.UpdateTask(f.ctx, id, store.Queued, func(task *store.Task) error {
+		task.CIRerunJSON = encodeCIRerunJournal(journal)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	row = reopenDueCIRerun(t, f, id)
 	if _, err := f.engine.rerunReviewCI(f.ctx, &row, f.repo,
 		&ciFailure{prNumber: 17, head: head, summary: "aggregate red"}); err != nil {

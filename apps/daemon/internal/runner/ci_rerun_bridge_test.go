@@ -135,12 +135,14 @@ func installBridgeGH(t *testing.T, head, branch, onPost string) *bridgeEnv {
 		bridgeSuite, bridgeSuite, bridgeSuite)
 	log := fmt.Sprintf(`printf '%%b\n' 'server-tests\tPrepare FFmpeg\t2026-12-14T18:00:38.0000000Z %s';`,
 		bridgeMarker)
-	run1 := fmt.Sprintf(`{"id":%d,"run_attempt":1,"status":"completed","conclusion":"failure","head_sha":%q,"head_branch":%q,"event":"pull_request","path":".github/workflows/ci.yml","check_suite_id":%d}`,
-		bridgeRunID, head, branch, bridgeSuite)
-	run2running := fmt.Sprintf(`{"id":%d,"run_attempt":2,"status":"in_progress","conclusion":null,"head_sha":%q,"head_branch":%q,"event":"pull_request","path":".github/workflows/ci.yml","check_suite_id":%d}`,
-		bridgeRunID, head, branch, bridgeSuite)
-	run2done := fmt.Sprintf(`{"id":%d,"run_attempt":2,"status":"completed","conclusion":"success","head_sha":%q,"head_branch":%q,"event":"pull_request","path":".github/workflows/ci.yml","check_suite_id":%d}`,
-		bridgeRunID, head, branch, bridgeSuite)
+	run1 := fmt.Sprintf(`{"id":%d,"run_attempt":1,"status":"completed","conclusion":"failure","head_sha":%q,"head_branch":%q,"event":"pull_request","path":".github/workflows/ci.yml","check_suite_id":%d,"created_at":"2026-12-14T17:30:00Z","head_repository":{"full_name":%q}}`,
+		bridgeRunID, head, branch, bridgeSuite, bridgeRepo)
+	run2running := fmt.Sprintf(`{"id":%d,"run_attempt":2,"status":"in_progress","conclusion":null,"head_sha":%q,"head_branch":%q,"event":"pull_request","path":".github/workflows/ci.yml","check_suite_id":%d,"created_at":"2026-12-14T17:30:00Z","head_repository":{"full_name":%q}}`,
+		bridgeRunID, head, branch, bridgeSuite, bridgeRepo)
+	run2done := fmt.Sprintf(`{"id":%d,"run_attempt":2,"status":"completed","conclusion":"success","head_sha":%q,"head_branch":%q,"event":"pull_request","path":".github/workflows/ci.yml","check_suite_id":%d,"created_at":"2026-12-14T17:30:00Z","head_repository":{"full_name":%q}}`,
+		bridgeRunID, head, branch, bridgeSuite, bridgeRepo)
+	prLinks := fmt.Sprintf(`[{"number":17}]`)
+	baseCommits := `{"total_count":0}`
 	legacy := `{"state":"success","statuses":[{"context":"lint","state":"success"}]}`
 
 	env := &bridgeEnv{
@@ -187,6 +189,9 @@ case "$1 $2" in
         if [ "$(cat "%[30]s")" -lt 2 ]; then printf '%%s' '%[21]s'; exit 0; fi
         if [ -f "%[10]s" ]; then printf '%%s' '%[19]s'; elif [ -f "%[12]s" ]; then printf '%%s' '%[20]s'; elif [ -f "%[28]s" ]; then printf '%%s' '%[19]s'; else printf '%%s' '%[21]s'; fi;;
       "repos/testorg/project/commits/%[7]s/status") printf '%%s' '%[22]s';;
+      "repos/testorg/project/commits/%[7]s/pulls") printf '%%s' '%[31]s';;
+      "repos/testorg/project/contents/.github/workflows/ci.yml?ref=main") printf '%%s' '%[15]s';;
+      "repos/testorg/project/commits?sha=main&path=.github/workflows/ci.yml&since=2026-12-14T17\:30\:00Z"|"repos/testorg/project/commits?sha=main&path=.github/workflows/ci.yml&since=2026-12-14T17:30:00Z") printf '%%s' '%[32]s';;
       *) exit 31;;
     esac;;
 esac
@@ -199,7 +204,8 @@ esac
 		legacy,
 		env.cntPR, env.preClosed, closedPR,
 		env.cntRun, env.preUnknown, env.preAdvance,
-		env.cntJobs, env.cntChecks)
+		env.cntJobs, env.cntChecks,
+		prLinks, baseCommits)
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
@@ -240,9 +246,9 @@ func (e *bridgeEnv) rerunCalls(t *testing.T) []string {
 }
 
 // startBridgeReview seeds the approved reviewing candidate and wires the
-// real adapter behind the typed bridge. The gateway is injected here only:
-// the production daemon constructor remains disconnected from write
-// handling pending the product decision.
+// real adapter behind the typed gateway, the same construction the
+// production daemon constructor (cmd/clickvibe-daemon serve → wireCIRerun)
+// performs against the live github.Client and repo resolver.
 func startBridgeReview(t *testing.T, onPost string) (*strictFixture, *ciGateHost, *reviewerGateAgent, *bridgeEnv) {
 	t.Helper()
 	f, host, agent, head, _ := startFailedCIReview(t, func(task *store.Task, h string) {

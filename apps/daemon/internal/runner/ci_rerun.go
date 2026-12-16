@@ -34,9 +34,11 @@ package runner
 // definitive rejection and exhaustion each get exactly one transactional
 // escalation per episode with valid existing recovery actions only; an
 // infrastructure retry never charges CIRepairRounds. The gateway is the
-// private, testable boundary in front of the typed GitHub adapter; it is
-// nil until the adapter lands and nil preserves the original flow. No
-// live GitHub code lives here.
+// typed boundary in front of the real GitHub adapter; the production
+// daemon constructor (cmd/clickvibe-daemon serve → wireCIRerun) wires it
+// with the shared client and repo resolver, and it stays inert until a
+// repository carries an enabled ci_rerun policy. No live GitHub code
+// lives here.
 
 import (
 	"context"
