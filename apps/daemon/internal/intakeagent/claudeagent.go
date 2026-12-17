@@ -3,6 +3,7 @@ package intakeagent
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -21,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/cliauth"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/intakeagent/protocol"
 	"github.com/google/uuid"
 )
@@ -34,29 +36,30 @@ const (
 // ClaudeAgent runs the Claude Code CLI in restricted read-only mode
 // over the same prepared snapshots and cache as Pi and Codex. Every
 // invocation is one stream-json turn: one user message on stdin, one
-// terminal result on stdout. The CLI runs with an isolated private
-// HOME/CLAUDE_CONFIG_DIR/TMPDIR, no project settings or plugins, a strict
-// MCP config, and only explicitly permitted read and intake tools.
+// terminal result on stdout. The private session and temporary directories
+// are separate from Claude's login store. Only explicitly permitted read and
+// intake tools are enabled.
 type ClaudeAgent struct {
 	snapshots     *PiAgent
 	attachmentDir string
 	model         string
 	bin           string
 	conn          *ModelConnection
-	env           map[string]string
 }
 
 // NewClaudeAgent returns a Claude-backed Agent. env is the explicit
 // environment map used to resolve provider credentials; nil falls back to
 // the daemon's native environment.
 func NewClaudeAgent(opts PiOptions, attachmentDir string, env map[string]string) *ClaudeAgent {
+	if env != nil {
+		opts.Env = env
+	}
 	return &ClaudeAgent{
 		snapshots:     NewPiAgent(opts),
 		attachmentDir: attachmentDir,
 		model:         opts.Model,
 		bin:           "claude",
 		conn:          opts.Connection,
-		env:           env,
 	}
 }
 
@@ -131,16 +134,9 @@ func (a *ClaudeAgent) Intake(ctx context.Context, req Request) (Result, error) {
 // the explicit env map (or the ambient environment when the map is nil) and
 // placed in ANTHROPIC_AUTH_TOKEN; a blank or forbidden CredentialEnv or a
 // missing value fails closed, and the ambient ANTHROPIC_BASE_URL is never
-// forwarded. Without a Connection, the native key keeps its own variable:
-// ANTHROPIC_API_KEY resolves into ANTHROPIC_API_KEY, otherwise
-// ANTHROPIC_AUTH_TOKEN into ANTHROPIC_AUTH_TOKEN.
+// forwarded. Without a Connection, leave authentication to Claude when
+// there is no native key or token. A missing login is diagnosed by the CLI.
 func (a *ClaudeAgent) resolveCredentials() (baseURL, keyVar, key string, ok bool) {
-	get := func(name string) string {
-		if a.env != nil {
-			return a.env[name]
-		}
-		return os.Getenv(name)
-	}
 	if a.conn != nil {
 		if a.conn.Protocol != "anthropic-messages" {
 			return "", "", "", false
@@ -154,20 +150,49 @@ func (a *ClaudeAgent) resolveCredentials() (baseURL, keyVar, key string, ok bool
 		if a.conn.CredentialEnv == "" {
 			return "", "", "", false
 		}
-		key = get(a.conn.CredentialEnv)
-		if key == "" {
+		key = a.snapshots.getenv(a.conn.CredentialEnv)
+		if strings.TrimSpace(key) == "" {
 			return "", "", "", false
 		}
 		return a.conn.BaseURL, "ANTHROPIC_AUTH_TOKEN", key, true
 	}
-	if key = get("ANTHROPIC_API_KEY"); key != "" {
-		return "", "ANTHROPIC_API_KEY", key, true
-	}
-	if key = get("ANTHROPIC_AUTH_TOKEN"); key != "" {
-		return "", "ANTHROPIC_AUTH_TOKEN", key, true
-	}
-	return "", "", "", false
+	keyVar, key = claudeKey(a.snapshots.getenv)
+	return a.snapshots.getenv("ANTHROPIC_BASE_URL"), keyVar, key, true
 }
+
+func claudeKey(getenv func(string) string) (string, string) {
+	for _, name := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"} {
+		if key := getenv(name); strings.TrimSpace(key) != "" {
+			return name, key
+		}
+	}
+	return "", ""
+}
+
+// --restricted excludes user settings. Read just the native connection
+// values when no named connection was selected. Never enable personal hooks,
+// MCP servers or project settings in a read-only discussion.
+type claudeSettings struct {
+	Model string            `json:"model"`
+	Env   map[string]string `json:"env"`
+}
+
+func readClaudeSettings(dir string) (claudeSettings, error) {
+	var settings claudeSettings
+	if dir == "" {
+		return settings, nil
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "settings.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return settings, nil
+	}
+	if err != nil || json.Unmarshal(data, &settings) != nil {
+		return claudeSettings{}, errors.New("cannot read Claude connection settings from settings.json")
+	}
+	return settings, nil
+}
+
+var errClaudeAuth = errors.New("model provider authentication failed")
 
 func (a *ClaudeAgent) invoke(ctx context.Context, phase, snap string, withTools bool, report func(agentProgress), observe func(Observation), input func(*codexScope) []codexInput) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, a.snapshots.timeout)
@@ -194,7 +219,19 @@ func (a *ClaudeAgent) invoke(ctx context.Context, phase, snap string, withTools 
 	}
 	baseURL, keyVar, key, ok := a.resolveCredentials()
 	if !ok {
-		return nil, claudeFailure(phase, "Claude service API key unavailable")
+		return nil, claudeFailure(phase, "explicit connection misconfigured or provider API key unavailable")
+	}
+	var nativeModel string
+	if a.conn == nil {
+		settings, err := readClaudeSettings(cliauth.ClaudeConfigDir(a.snapshots.getenv))
+		if err != nil {
+			return nil, claudeFailure(phase, err.Error())
+		}
+		if keyVar == "" {
+			keyVar, key = claudeKey(func(name string) string { return settings.Env[name] })
+		}
+		baseURL = cmp.Or(baseURL, settings.Env["ANTHROPIC_BASE_URL"])
+		nativeModel = cmp.Or(a.snapshots.getenv("ANTHROPIC_MODEL"), settings.Env["ANTHROPIC_MODEL"], settings.Model)
 	}
 	private, err := os.MkdirTemp("", "clickvibe-claude-")
 	if err != nil {
@@ -241,20 +278,25 @@ func (a *ClaudeAgent) invoke(ctx context.Context, phase, snap string, withTools 
 	if err := os.Mkdir(home, 0700); err != nil {
 		return nil, claudeFailure(phase, "private CLI home unavailable")
 	}
-	// No settings files are materialized: --setting-sources '' plus
-	// --safe-mode (or --bare when this turn exposes intake tools) keep the
-	// CLI free of project, plugin, hook, and personal customization
-	// sources; --strict-mcp-config keeps MCP limited to the explicit
-	// temporary loopback server when tools are offered.
+	// The private config retains its own projects/ journal. Let Claude read
+	// and refresh its login in place, without importing the user's sessions,
+	// settings, hooks or plugins into the discussion.
 	env := []string{
 		"HOME=" + home,
 		"CLAUDE_CONFIG_DIR=" + home,
 		"TMPDIR=" + private,
 		"PATH=" + os.Getenv("PATH"),
-		keyVar + "=" + key,
+	}
+	if keyVar != "" {
+		env = append(env, keyVar+"="+key)
+	} else {
+		env = append(env, "CLAUDE_SECURESTORAGE_CONFIG_DIR="+cliauth.ClaudeStorageDir(a.snapshots.getenv))
 	}
 	if baseURL != "" {
 		env = append(env, "ANTHROPIC_BASE_URL="+baseURL)
+	}
+	if nativeModel != "" {
+		env = append(env, "ANTHROPIC_MODEL="+nativeModel)
 	}
 	for _, name := range []string{"SSL_CERT_FILE", "SSL_CERT_DIR"} {
 		if value := os.Getenv(name); value != "" {
@@ -279,7 +321,7 @@ func (a *ClaudeAgent) invoke(ctx context.Context, phase, snap string, withTools 
 	if err != nil {
 		return nil, claudeFailure(phase, "session journal unavailable")
 	}
-	args := claudeArgs(withTools, a.model, mcpConfig, defs)
+	args := claudeArgs(withTools, a.model, mcpConfig, defs, keyVar == "" || keyVar == "CLAUDE_CODE_OAUTH_TOKEN")
 	sessionID := ""
 	if journal != nil {
 		sessionID = journal.id
@@ -345,6 +387,17 @@ func (a *ClaudeAgent) invoke(ctx context.Context, phase, snap string, withTools 
 	}
 	if parseErr == nil {
 		if journal != nil {
+			// A terminal result can precede the final transcript writes.
+			// Wait for the one-shot CLI (bounded by ctx) before publishing
+			// the session ID to the next discussion or execution turn.
+			exitErr := <-exited
+			exited = nil
+			if err := contextFailure(); err != nil {
+				return nil, err
+			}
+			if exitErr != nil {
+				return nil, claudeFailure(phase, claudeExitCause("CLI failed to finish the session", exitErr))
+			}
 			if err := journal.save(sessionID); err != nil {
 				return nil, claudeFailure(phase, "session journal unavailable")
 			}
@@ -353,6 +406,9 @@ func (a *ClaudeAgent) invoke(ctx context.Context, phase, snap string, withTools 
 	}
 	// Static causes only: CLI stderr and provider-controlled text are
 	// never surfaced.
+	if errors.Is(parseErr, errClaudeAuth) && keyVar == "" {
+		parseErr = errors.New("Claude authentication failed. Run claude auth login as the daemon user or configure a provider")
+	}
 	select {
 	case err := <-exited:
 		exited = nil
@@ -374,14 +430,15 @@ func claudeExitCause(cause string, err error) string {
 	return cause
 }
 
-// claudeArgs builds the pinned restricted invocation. With repository
+// claudeArgs builds the restricted invocation. With repository
 // tools, exactly Read/Grep/Glob are permitted via --tools; --allowed-tools
 // adds only the current turn's explicit mcp__intake__ tool names. Without
 // repository tools every built-in tool stays disabled. When this turn
-// exposes intake tools, --bare replaces --safe-mode and an explicit MCP
-// config is attached. Unsupported flags fail closed at CLI startup; the
-// init and tool_use events are checked against this exact per-turn set.
-func claudeArgs(withTools bool, model, mcpConfig string, defs []toolDefinition) []string {
+// exposes intake tools, --safe-mode would disable MCP and --bare would
+// bypass OAuth and keychain reads. The restricted tool set, setting sources
+// and strict MCP config apply in either mode. The init and tool_use events
+// are checked against this exact per-turn set.
+func claudeArgs(withTools bool, model, mcpConfig string, defs []toolDefinition, oauth bool) []string {
 	toolValue := ""
 	allowedTools := ""
 	if withTools {
@@ -401,10 +458,6 @@ func claudeArgs(withTools bool, model, mcpConfig string, defs []toolDefinition) 
 			allowedTools += "," + mcpAllowed
 		}
 	}
-	mode := "--safe-mode"
-	if len(defs) > 0 {
-		mode = "--bare"
-	}
 	args := []string{
 		"--restricted",
 		"--tools", toolValue,
@@ -417,10 +470,14 @@ func claudeArgs(withTools bool, model, mcpConfig string, defs []toolDefinition) 
 	if len(defs) > 0 && mcpConfig != "" {
 		args = append(args, "--mcp-config", mcpConfig)
 	}
+	if len(defs) == 0 {
+		args = append(args, "--safe-mode")
+	} else if !oauth {
+		args = append(args, "--bare")
+	}
 	args = append(args,
 		"--disable-slash-commands",
 		"--no-session-persistence",
-		mode,
 		"--input-format", "stream-json",
 		"--output-format", "stream-json",
 		"--verbose",
@@ -563,7 +620,7 @@ func readClaudeStream(r *os.File, phase string, allowed map[string]bool, report 
 			if event.Error == "authentication_failed" {
 				// The raw CLI/provider text is never surfaced; only the static
 				// authentication failure cause is reported.
-				return nil, errors.New("model provider authentication failed")
+				return nil, errClaudeAuth
 			}
 			if event.Message.Model != "" {
 				model = event.Message.Model

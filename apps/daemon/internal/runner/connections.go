@@ -8,11 +8,14 @@ package runner
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/cliauth"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/internal/codexhome"
 )
 
 // profileKey namespaces a configured connection name inside the native
@@ -34,22 +37,11 @@ var (
 		"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL",
 		"CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
 		"ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
-		"ANTHROPIC_CUSTOM_HEADERS",
+		"ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_SECURESTORAGE_CONFIG_DIR",
 	}
-	codexRouteEnv = []string{"OPENAI_API_KEY", "OPENAI_BASE_URL"}
-	piRouteEnv    = []string{"PI_CODING_AGENT_DIR"}
+	codexRouteEnv = []string{"OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_BASE_URL"}
+	piRouteEnv    = append([]string{"PI_CODING_AGENT_DIR"}, cliauth.PiCredentialEnv...)
 )
-
-// credentialEnvNames collects every configured credential variable name.
-// They are removed from every child environment: a role only receives the
-// credential of the profile it selected.
-func (cli CLI) credentialEnvNames() map[string]bool {
-	names := make(map[string]bool, len(cli.ModelConnections))
-	for _, conn := range cli.ModelConnections {
-		names[conn.CredentialEnv] = true
-	}
-	return names
-}
 
 // resolveConnection resolves the profile selected by a role. The returned
 // credential value is only for child environment construction: it must
@@ -57,6 +49,10 @@ func (cli CLI) credentialEnvNames() map[string]bool {
 func (cli CLI) resolveConnection(role config.Role) (string, config.ModelConnection, string, error) {
 	name := strings.TrimSpace(role.Provider)
 	if name == "" {
+		if role.Backend == config.BackendCodex {
+			conn, value, err := cli.codexServiceKey()
+			return "", conn, value, err
+		}
 		return "", config.ModelConnection{}, "", nil
 	}
 	conn, ok := cli.ModelConnections[name]
@@ -72,6 +68,49 @@ func (cli CLI) resolveConnection(role config.Role) (string, config.ModelConnecti
 		return "", config.ModelConnection{}, "", fmt.Errorf("%s provider %q requires credential environment variable %s, which is not set", role.Backend, name, credEnv)
 	}
 	return name, conn, value, nil
+}
+
+// Native CLIs cannot borrow credentials owned by the daemon or a profile.
+func (cli CLI) nativeEnv(name string) string {
+	if cliauth.ReservedEnv(cli.ControlTokenEnv, cli.ModelConnections)[name] {
+		return ""
+	}
+	return os.Getenv(name)
+}
+
+// Codex app-server does not enable the CLI's API-key environment login.
+// Give it a Responses provider referencing the variable by name, so no key
+// is stored in a session, passed in argv or written to the shim journal.
+// A CLI-configured provider already owns the endpoint and its auth scheme.
+func (cli CLI) codexServiceKey() (config.ModelConnection, string, error) {
+	if strings.TrimSpace(cli.nativeEnv("OPENAI_API_KEY")) == "" && strings.TrimSpace(cli.nativeEnv("CODEX_API_KEY")) == "" {
+		return config.ModelConnection{}, "", nil
+	}
+	home, err := codexhome.NativeDir(cli.nativeEnv)
+	if err != nil {
+		return config.ModelConnection{}, "", fmt.Errorf("resolve Codex home: %w", err)
+	}
+	cfg, err := codexhome.ReadConfig(home)
+	if err != nil {
+		return config.ModelConnection{}, "", err
+	}
+	name, key := cfg.ServiceKey(cli.nativeEnv)
+	if name == "" {
+		return config.ModelConnection{}, "", nil
+	}
+	base := strings.TrimSpace(cli.nativeEnv("OPENAI_BASE_URL"))
+	if base == "" {
+		base = cfg.OpenAIBaseURL
+	}
+	if base == "" {
+		base = "https://api.openai.com/v1"
+	}
+	// As with named connections, never propagate URL credentials to argv.
+	u, err := url.Parse(base)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return config.ModelConnection{}, "", fmt.Errorf("Codex OPENAI_BASE_URL must be an HTTP(S) endpoint without credentials, query or fragment")
+	}
+	return config.ModelConnection{Protocol: config.ProtocolOpenAIResponses, BaseURL: base, CredentialEnv: name}, key, nil
 }
 
 // githubCredentialEnv guards the GitHub credential names defensively; the
@@ -115,6 +154,7 @@ func (cli CLI) applyConnection(cfg *SessionConfig, name string, conn config.Mode
 		env["ANTHROPIC_BASE_URL"] = conn.BaseURL
 		env[claudeProviderTokenEnv] = value
 	case config.BackendCodex:
+		cfg.codexConnection = &conn
 		env[conn.CredentialEnv] = value
 	case config.BackendPi:
 		model := strings.TrimSpace(cfg.Role.Model)

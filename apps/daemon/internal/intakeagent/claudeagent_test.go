@@ -205,7 +205,7 @@ func TestClaudeNativeCandidateTool(t *testing.T) {
 }
 
 func TestClaudeAgentArgsRetainReadToolsWithMCP(t *testing.T) {
-	args := claudeArgs(true, "m", "/tmp/mcp.json", []toolDefinition{{Name: "report_duplicate"}})
+	args := claudeArgs(true, "m", "/tmp/mcp.json", []toolDefinition{{Name: "report_duplicate"}}, false)
 	value := func(flag string) string {
 		for i, a := range args {
 			if a == flag && i+1 < len(args) {
@@ -245,13 +245,151 @@ func TestClaudeAgentRejectsToolUseOutsideTurnWhitelist(t *testing.T) {
 	}
 }
 
-func TestClaudeAgentRequiresKey(t *testing.T) {
-	opts := PiOptions{WorkCacheDir: t.TempDir(), Timeout: 5 * time.Second}
-	a := NewClaudeAgent(opts, "", map[string]string{})
-	a.bin = writeClaudeFake(t, `{"type":"result","subtype":"success","result":"{}"}`)
-	_, err := a.Intake(context.Background(), Request{Turns: []Turn{{Text: "x"}}, phase: phaseDiscussion})
-	if err == nil || !strings.Contains(err.Error(), "API key unavailable") {
-		t.Fatalf("expected key failure, got %v", err)
+func TestClaudeAgentNativeLoginResumesPrivateDiscussion(t *testing.T) {
+	profile := t.TempDir()
+	projects := filepath.Join(profile, "projects")
+	if err := os.Mkdir(projects, 0700); err != nil {
+		t.Fatal(err)
+	}
+	a := NewClaudeAgent(PiOptions{WorkCacheDir: t.TempDir(), Timeout: 5 * time.Second}, "",
+		map[string]string{"CLAUDE_CONFIG_DIR": profile})
+	a.bin = writeSpecScript(t, "claude", fmt.Sprintf(`#!/bin/sh
+set -eu
+cat >/dev/null
+test "$CLAUDE_SECURESTORAGE_CONFIG_DIR" = '%s'
+test "$CLAUDE_CONFIG_DIR" != "$CLAUDE_SECURESTORAGE_CONFIG_DIR"
+test -L "$CLAUDE_CONFIG_DIR/projects"
+test ! -e "$CLAUDE_CONFIG_DIR/.credentials.json"
+case " $* " in *" --bare "*|*" --safe-mode "*) exit 11;; esac
+case " $* " in *" --restricted --tools Read,Grep,Glob "*" --strict-mcp-config --mcp-config "*) ;; *) exit 12;; esac
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --session-id) break;;
+    --resume) test "$(cat "$CLAUDE_CONFIG_DIR/projects/session")" = "$2"; break;;
+  esac
+  shift
+done
+test "$#" -gt 0
+echo '{"type":"system","subtype":"init","tools":["Read","Grep","Glob"]}'
+echo '{"type":"result","subtype":"success","result":"hello"}'
+# A CLI may flush the transcript after it has emitted the terminal event.
+sleep 0.1
+echo "$2" >"$CLAUDE_CONFIG_DIR/projects/session"
+`, profile))
+	var id string
+	for i := 0; i < 2; i++ {
+		got, err := Discuss(t.Context(), a, leadTestRequest())
+		if err != nil || got.Reply != "hello" || got.NativeLead == nil || got.NativeLead.ID == "" {
+			t.Fatalf("discussion %d = %+v, err = %v", i, got, err)
+		}
+		if i > 0 && got.NativeLead.ID != id {
+			t.Fatalf("resumed %q, want %q", got.NativeLead.ID, id)
+		}
+		id = got.NativeLead.ID
+	}
+	if items, err := os.ReadDir(projects); err != nil || len(items) != 0 {
+		t.Fatalf("user projects affected: %v, %v", items, err)
+	}
+}
+
+func TestClaudeAgentSessionFlushFailure(t *testing.T) {
+	a := newTestClaudeAgent(t, writeSpecScript(t, "claude", `#!/bin/sh
+cat >/dev/null
+echo '{"type":"system","subtype":"init","tools":[]}'
+echo '{"type":"result","subtype":"success","result":"hello"}'
+echo 'private error details' >&2
+exit 23
+`))
+	res, err := Discuss(t.Context(), a, leadTestRequest())
+	if err == nil || !strings.Contains(err.Error(), "exit status 23") || strings.Contains(err.Error(), "private error") || res.NativeLead != nil {
+		t.Fatalf("failed flush returned %v, err=%v", res.NativeLead, err)
+	}
+}
+
+func TestClaudeAgentCredentialLaunch(t *testing.T) {
+	conn := &ModelConnection{Protocol: "anthropic-messages", BaseURL: "http://127.0.0.1:9", CredentialEnv: "PROVIDER_KEY"}
+	home := t.TempDir()
+	dir := filepath.Join(home, ".claude")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	settings := `{"model":"native-model","env":{"ANTHROPIC_AUTH_TOKEN":"configured","ANTHROPIC_BASE_URL":"http://localhost:9000","GH_TOKEN":"unrelated"},"hooks":{"SessionStart":[{}]}}`
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(settings), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		env   map[string]string
+		conn  *ModelConnection
+		check string
+	}{
+		{"settings", map[string]string{"HOME": home}, nil,
+			`test "$ANTHROPIC_AUTH_TOKEN" = configured
+test "$ANTHROPIC_BASE_URL" = http://localhost:9000
+test "$ANTHROPIC_MODEL" = native-model
+test -z "${GH_TOKEN+x}"
+test ! -e "$CLAUDE_CONFIG_DIR/settings.json"`},
+		{"carried-key-configured-endpoint", map[string]string{"HOME": home, "ANTHROPIC_API_KEY": "carried"}, nil,
+			`test "$ANTHROPIC_API_KEY" = carried
+test -z "${ANTHROPIC_AUTH_TOKEN+x}"
+test "$ANTHROPIC_BASE_URL" = http://localhost:9000
+test "$ANTHROPIC_MODEL" = native-model`},
+		{"reserved", map[string]string{"HOME": home, "CLAUDE_CODE_OAUTH_TOKEN": "other-profile"}, nil,
+			`test "$ANTHROPIC_AUTH_TOKEN" = configured
+test -z "${CLAUDE_CODE_OAUTH_TOKEN+x}"`},
+		{"custom-settings", map[string]string{"CLAUDE_CONFIG_DIR": dir}, nil,
+			`test "$ANTHROPIC_AUTH_TOKEN" = configured
+test "$ANTHROPIC_BASE_URL" = http://localhost:9000`},
+		{"oauth", map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": "native"}, nil,
+			`test "$CLAUDE_CODE_OAUTH_TOKEN" = native
+case " $* " in *" --bare "*) exit 13;; esac`},
+		{"api-key", map[string]string{"ANTHROPIC_API_KEY": "api", "ANTHROPIC_BASE_URL": "http://localhost:9090"}, nil,
+			`test "$ANTHROPIC_API_KEY" = api
+test "$ANTHROPIC_BASE_URL" = http://localhost:9090`},
+		{"connection", map[string]string{"HOME": home, "PROVIDER_KEY": "chosen", "ANTHROPIC_API_KEY": "ambient", "CLAUDE_CODE_OAUTH_TOKEN": "ambient", "ANTHROPIC_BASE_URL": "http://localhost:9090"}, conn,
+			`test "$ANTHROPIC_AUTH_TOKEN" = chosen
+test "$ANTHROPIC_BASE_URL" = http://127.0.0.1:9
+test -z "${CLAUDE_CODE_OAUTH_TOKEN+x}${CLAUDE_SECURESTORAGE_CONFIG_DIR+x}${ANTHROPIC_API_KEY+x}${ANTHROPIC_MODEL+x}${PROVIDER_KEY+x}"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := PiOptions{WorkCacheDir: t.TempDir(), Timeout: 5 * time.Second, Model: "configured", Connection: tc.conn, ReservedEnv: map[string]bool{"PROVIDER_KEY": true}}
+			if tc.name == "reserved" {
+				opts.ReservedEnv["CLAUDE_CODE_OAUTH_TOKEN"] = true
+			}
+			a := NewClaudeAgent(opts, "", tc.env)
+			a.bin = writeSpecScript(t, "claude", "#!/bin/sh\nset -eu\ncat >/dev/null\n"+tc.check+`
+echo '{"type":"system","subtype":"init","tools":[]}'
+echo '{"type":"result","subtype":"success","result":"hello"}'
+`)
+			got, err := Discuss(t.Context(), a, Request{Turns: []Turn{{Text: "x"}}})
+			if err != nil || got.Reply != "hello" {
+				t.Fatalf("got %+v err %v", got, err)
+			}
+		})
+	}
+}
+
+func TestClaudeAgentBadSettings(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"env":{"ANTHROPIC_API_KEY":"private"`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a := newTestClaudeAgent(t, writeClaudeFake(t))
+	a.snapshots.env = map[string]string{"CLAUDE_CONFIG_DIR": dir}
+	_, err := Discuss(t.Context(), a, Request{Turns: []Turn{{Text: "x"}}})
+	if err == nil || !strings.Contains(err.Error(), "settings.json") || strings.Contains(err.Error(), "private") {
+		t.Fatalf("settings error = %v", err)
+	}
+}
+
+func TestClaudeAgentWithoutNativeLogin(t *testing.T) {
+	a := NewClaudeAgent(PiOptions{WorkCacheDir: t.TempDir(), Timeout: 5 * time.Second}, "", map[string]string{"HOME": t.TempDir()})
+	a.bin = writeClaudeFake(t,
+		`{"type":"system","subtype":"init","tools":[]}`,
+		`{"type":"assistant","error":"authentication_failed","message":{"content":[{"type":"text","text":"sensitive detail"}]}}`)
+	_, err := Discuss(t.Context(), a, Request{Turns: []Turn{{Text: "x"}}})
+	if err == nil || !strings.Contains(err.Error(), "claude auth login") || strings.Contains(err.Error(), "sensitive detail") {
+		t.Fatalf("native login error = %v", err)
 	}
 }
 

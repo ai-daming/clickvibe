@@ -125,6 +125,13 @@ apps/daemon/
 
 通过 `defaults.roles` 和 `repos[].roles` 选择 Lead、Worker、Reviewer 的 `backend`、`model` 和可选的 `provider`。讨论与实施使用同一仓库的 Lead 配置，讨论支持 Pi、Codex 和 Claude Code。省略 `provider` 时沿用 CLI 的连接设置。自定义连接在 `model_connections` 中声明协议、地址和凭据所在的环境变量，随 Daemon 启动加载。
 
+CLI 启动时直接使用实际协议，不按版本号筛选。讨论阶段保留只读工具范围，交接到实施阶段时保留原会话和连接。连接选择规则如下。
+
+- 指定 `provider` 时使用该连接的地址和凭据。缺少指定凭据时报告配置错误，避免将请求转到其他账号。
+- 省略 `provider` 时使用运行 Daemon 的服务用户已配置的 CLI，或由服务环境提供凭据。已在 `model_connections` 中声明的凭据变量仅供指定该连接的角色使用。交互终端后来设置的环境变量不会传给已启动的 Daemon。
+- Codex 使用 `CODEX_HOME` 或 `~/.codex` 的文件登录和模型连接。原生自定义提供商使用自己的配置。内置 OpenAI 连接依次使用 `OPENAI_API_KEY`、`CODEX_API_KEY` 和已有文件登录。
+- Claude Code 支持已有登录、用户设置里的模型连接、`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN` 和 `CLAUDE_CODE_OAUTH_TOKEN`。Pi 使用 `PI_CODING_AGENT_DIR` 或默认配置，以及提供商凭据。讨论阶段不会因为继承登录而启用个人插件或项目脚本。
+
 需求讨论的两个时间参数只适用于 Lead，单位为秒。
 
 - `timeout_seconds` 控制单次 CLI 调用和准备仓库时的 Git 操作超时，默认 1200 秒。

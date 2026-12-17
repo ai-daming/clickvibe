@@ -94,10 +94,10 @@ func codexSandbox(cfg SessionConfig) string {
 
 func (cli CLI) codexArgs(ctx context.Context, cfg SessionConfig) ([]string, error) {
 	args := []string{"app-server", "--listen", "stdio://"}
-	if name := strings.TrimSpace(cfg.Role.Provider); name != "" {
-		conn, ok := cli.ModelConnections[name]
-		if !ok {
-			return nil, fmt.Errorf("worker provider %q does not match any configured model connection", name)
+	if conn := cfg.codexConnection; conn != nil {
+		name := strings.TrimSpace(cfg.Role.Provider)
+		if name == "" {
+			name = "service"
 		}
 		// Codex's native per-process configuration: the endpoint and
 		// credential variable name travel as config overrides, the key

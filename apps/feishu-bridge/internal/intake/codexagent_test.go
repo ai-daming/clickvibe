@@ -31,6 +31,7 @@ func newFakeCodex(t *testing.T, mode, output string) (*CodexAgent, string) {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("TMPDIR", dir)
+	t.Setenv("CODEX_HOME", t.TempDir())
 	t.Setenv("OPENAI_API_KEY", codexSecretFixture)
 	bin := filepath.Join(dir, "codex")
 	exe, err := os.Executable()
@@ -41,7 +42,7 @@ func newFakeCodex(t *testing.T, mode, output string) (*CodexAgent, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	script := "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '" + codexVersion + "'; exit; fi\n"
+	script := "#!/bin/sh\n"
 	if mode == "hang" {
 		// A wedged CLI must be torn down together with its process group
 		// without ever speaking the app-server protocol. Spawn the escape
@@ -159,6 +160,14 @@ func TestCodexCLIHelper(t *testing.T) {
 	})
 	turn := next("turn/start", 3)
 	reply(3, map[string]any{"turn": map[string]string{"id": "turn"}})
+	if mode == "auth" {
+		if _, err := os.Stat(filepath.Join(os.Getenv("CODEX_HOME"), "auth.json")); !os.IsNotExist(err) {
+			os.Exit(85)
+		}
+		fmt.Fprintln(os.Stdout, codexProviderFailedTurn(`{"httpConnectionFailed":{"httpStatusCode":401}}`))
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		os.Exit(0)
+	}
 	if mode == "provider-events" {
 		fmt.Fprintln(os.Stdout, output)
 		_, _ = io.Copy(io.Discard, os.Stdin)
@@ -345,7 +354,7 @@ func TestCodexFailures(t *testing.T) {
 	}{
 		{"missing", "", "CLI unavailable", nil},
 		{"start", "", "CLI failed to start", nil},
-		{"auth", "", "service API key unavailable", nil},
+		{"auth", "", "authentication failed (HTTP 401)", nil},
 		{"oversize", "", "model result exceeded limit", nil},
 		{"exit", "", "CLI exited unsuccessfully (exit status 7)", nil},
 		{"hang", "", "context deadline exceeded", context.DeadlineExceeded},
@@ -378,8 +387,7 @@ func TestCodexFailures(t *testing.T) {
 				agent.bin = filepath.Join(dir, "missing")
 			case "hang":
 				// The deadline must leave room for the fixture subprocesses to
-				// start at all: two script launches (version probe plus app
-				// server) can each take seconds on a loaded machine. The escape
+				// start on a loaded machine. The escape
 				// probe below sleeps past this deadline, so the group kill
 				// still lands before any escape.
 				agent.snapshots.timeout = 5 * time.Second
@@ -541,6 +549,8 @@ func TestCodexRealCLIProviderAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("OPENAI_API_KEY", "offline-only")
+	t.Setenv("OPENAI_BASE_URL", "")
+	t.Setenv("CODEX_HOME", t.TempDir())
 	t.Setenv("CODEX_API_KEY", "")
 	for _, tc := range []struct {
 		name, body, want string
@@ -581,7 +591,7 @@ func TestCodexRealCLIProviderAuth(t *testing.T) {
 			defer provider.Close()
 
 			wrapper := filepath.Join(t.TempDir(), "codex-loopback")
-			script := "#!/bin/sh\nif [ \"$1\" = --version ]; then exec " + shellQuoteCodex(bin) + " \"$@\"; fi\nexec " +
+			script := "#!/bin/sh\nexec " +
 				shellQuoteCodex(bin) + " \"$@\" -c " + shellQuoteCodex("openai_base_url="+jsonString(provider.URL)) + "\n"
 			if err := os.WriteFile(wrapper, []byte(script), 0700); err != nil {
 				t.Fatal(err)
@@ -626,6 +636,8 @@ func TestCodexRealCLIReadPolicy(t *testing.T) {
 		t.Setenv(key, "")
 	}
 	t.Setenv("OPENAI_API_KEY", "offline-only")
+	t.Setenv("OPENAI_BASE_URL", "")
+	t.Setenv("CODEX_HOME", t.TempDir())
 	t.Setenv("TMPDIR", dir)
 	snap := filepath.Join(dir, "repo")
 	marker := filepath.Join(dir, "mcp-ran")
@@ -656,9 +668,11 @@ func TestCodexRealCLIReadPolicy(t *testing.T) {
 			t.Error("expected the allowlisted service key on the model request")
 		}
 		body, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
-		var request struct {
-			Tools []struct{ Name, Type string }
+		type wireTool struct {
+			Name, Type string
+			Tools      []wireTool
 		}
+		var request struct{ Tools []wireTool }
 		if err != nil || json.Unmarshal(body, &request) != nil {
 			t.Error("could not read scripted provider request")
 			http.Error(w, "invalid request", http.StatusBadRequest)
@@ -666,8 +680,17 @@ func TestCodexRealCLIReadPolicy(t *testing.T) {
 		}
 		var names []string
 		for _, tool := range request.Tools {
+			// A namespaced request_user_input is the same built-in tool.
+			// Inspect its full contents, never allow an opaque namespace.
+			if tool.Type == "namespace" && tool.Name == "message_user" {
+				if len(tool.Tools) != 1 || tool.Tools[0].Name != "request_user_input" {
+					t.Errorf("unexpected message_user contents")
+					continue
+				}
+				tool = tool.Tools[0]
+			}
 			names = append(names, tool.Name)
-			if tool.Type != "function" || (tool.Name != "read" && tool.Name != "ls" && tool.Name != "request_user_input") {
+			if len(tool.Tools) != 0 || tool.Type != "function" || (tool.Name != "read" && tool.Name != "ls" && tool.Name != "request_user_input") {
 				t.Errorf("unexpected real CLI tool: %s/%s", tool.Type, tool.Name)
 			}
 		}
@@ -711,7 +734,7 @@ func TestCodexRealCLIReadPolicy(t *testing.T) {
 
 	wrapper := filepath.Join(dir, "real-codex-loopback")
 	providerConfig := "openai_base_url=" + jsonString(provider.URL)
-	script := "#!/bin/sh\nif [ \"$1\" = --version ]; then exec " + shellQuoteCodex(bin) + " \"$@\"; fi\nexec " +
+	script := "#!/bin/sh\nexec " +
 		shellQuoteCodex(bin) + " \"$@\" -c " + shellQuoteCodex(providerConfig) + "\n"
 	write(wrapper, script)
 	if err := os.Chmod(wrapper, 0700); err != nil {
