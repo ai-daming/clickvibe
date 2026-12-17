@@ -97,21 +97,27 @@ func (s *Service) prepareAuthorizedDraft(ctx context.Context, o WorkerOptions, r
 	req.Observe = obs.receive
 	res, reads, err := s.discussLead(ctx, o, row, r, repo, req)
 	create := res.Action == "confirm"
-	if err == nil && ((create && (res.DecisionMessageID != r.ApprovedID || res.CreateOnly)) || (!create && (res.Action != "" || res.Reply == "" || res.Draft != nil))) {
+	if err == nil && ((create && (res.DecisionMessageID != r.ApprovedID || res.CreateOnly)) || (!create && (res.Action != "" || (res.Reply == "" && len(res.Artifacts) == 0) || res.Draft != nil))) {
 		err = errors.New("Lead 未提交有效的建单草稿")
 	}
 	row = s.finishRun(ctx, row, obs, err)
 	if err != nil {
 		return row, s.failRead(ctx, row, phase, err, intakeagent.Retryable(err) || github.RetryableIntakeRead(err))
 	}
+	answer := discussionAnswer{Result: res, reads: reads}
+	if !create {
+		if err := s.prepareDiscussionArtifacts(ctx, o, &row, r, repo, req, &answer); err != nil {
+			return row, err
+		}
+	}
 	return s.mutateTx(ctx, row, func(tx *store.Tx, row *store.IntakeRow, r *record) error {
 		if !r.validApproval() || r.Pending != pendingSummary {
 			return store.ErrConflict
 		}
-		if err := r.notePreparedMaterials(tx, *row, reads); err != nil {
+		if err := r.notePreparedMaterials(tx, *row, answer.reads); err != nil {
 			return err
 		}
-		r.rememberNativeLead(res.NativeLead, repo, o)
+		r.rememberNativeLead(answer.NativeLead, repo, o)
 		if create {
 			saveLeadDraft(row, r, res)
 			return nil
@@ -119,12 +125,12 @@ func (s *Service) prepareAuthorizedDraft(ctx context.Context, o WorkerOptions, r
 		row.NextAt = 0
 		r.Status, r.Error, r.Pending = statusCollecting, "", ""
 		clearApproval(r)
-		if res.Intent == intakeagent.IntentAlreadySatisfied {
-			offerPreflight(r, res)
+		if answer.Intent == intakeagent.IntentAlreadySatisfied {
+			offerPreflight(r, answer.Result)
 		} else {
-			appendAssistant(r, intakeagent.PlainReply(res.Reply))
+			appendAssistant(r, intakeagent.PlainReply(answer.Reply))
 		}
-		return nil
+		return answer.batch.attach(tx, *row, r)
 	})
 }
 

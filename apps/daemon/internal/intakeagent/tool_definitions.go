@@ -24,14 +24,18 @@ func intakeTools(req Request) []toolDefinition {
 	if len(req.MaterialDirectory) > 0 {
 		add("read_materials", "需要补读时请求 1 到 8 个材料编号，可多次使用，同轮由系统提供实际原件内容后继续。", map[string]any{"material_ids": list(str)}, "material_ids")
 	}
-	if req.checkRepo || leadDiscussion(req) {
-		add("already_satisfied", "整个诉求已满足时提交已核实的仓库相对路径及事实，并用正文解释。", map[string]any{"evidence": list(objectSchema(map[string]any{"path": str, "fact": str}, "path", "fact"))}, "evidence")
-	}
 	if req.LoadOpenIssues != nil {
 		add("search_issues", "用户要求查询已有需求时读取本仓库近期开放 Issue，可多次使用，同轮返回实际候选结果后继续询问。", nil)
 	}
 	if !req.checkRepo {
 		add("inspect_repo", "项目事实需要核对时请求只读快照，可多次使用，同轮由系统返回实际快照结果后继续。", nil)
+	}
+	// A correction can read context and submit files, never change state.
+	if req.ArtifactFeedback != "" {
+		return append(defs, attachArtifactTool())
+	}
+	if req.checkRepo || leadDiscussion(req) {
+		add("already_satisfied", "整个诉求已满足时提交已核实的仓库相对路径及事实，并用正文解释。", map[string]any{"evidence": list(objectSchema(map[string]any{"path": str, "fact": str}, "path", "fact"))}, "evidence")
 	}
 	scope := map[string]any{"scope": str}
 	if t, ok := currentRequester(req); ok {
@@ -40,7 +44,7 @@ func intakeTools(req Request) []toolDefinition {
 		}
 	}
 	add("propose_scope", "提出完整、可单独阅读的目标和边界，确认后将保留为 Issue 的目标。正文单独回答用户。", scope, "scope")
-	add("attach_artifact", "按需提供离线成品，支持 text/html、text/markdown 或 image/png 标注（source_id 加归一化坐标 boxes）。正文独立说明，区分实测与示意。", map[string]any{"name": str, "content_type": str, "source_id": str, "description": str, "content": str}, "name", "content_type", "description", "content")
+	defs = append(defs, attachArtifactTool())
 	if _, ok := currentRequester(req); ok {
 		for _, a := range req.Actions {
 			tool, ok := actionTools[a]
@@ -63,6 +67,18 @@ func intakeTools(req Request) []toolDefinition {
 		}
 	}
 	return defs
+}
+
+func attachArtifactTool() toolDefinition {
+	str := map[string]any{"type": "string"}
+	return toolDefinition{
+		Name:        "attach_artifact",
+		Description: "提交一份离线成品（text/html、text/markdown 或 image/png 标注）。可只交付附件，正文可留空。",
+		InputSchema: objectSchema(map[string]any{
+			"name": str, "content_type": str, "source_id": str, "description": str, "content": str,
+			"display": map[string]any{"type": "string", "enum": []string{"file", "preview", "both"}, "description": "HTML 成品的交付形态：file 完整离线文件（默认，可含样式），preview 仅 PNG 预览，both 两者都给。按用户意愿选择。"},
+		}, "name", "content_type", "description", "content"),
+	}
 }
 
 func draftSchema(req Request) (map[string]any, []string) {

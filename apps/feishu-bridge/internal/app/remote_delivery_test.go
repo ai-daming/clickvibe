@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1087,6 +1088,45 @@ func setRole(t *testing.T, dm *deliveryDaemonMock, sessionID, msgID, role string
 			if dm.sessions[i].Messages[j].ID == msgID {
 				dm.sessions[i].Messages[j].Role = role
 			}
+		}
+	}
+}
+
+func TestRemoteDeliveryAttachmentOnlyFilesAndPreview(t *testing.T) {
+	fm := newDeliveryFeishuMock(t, "cli_bot1")
+	dm := newDeliveryDaemonMock(t)
+	fm.registerRoot("om_topic", "chat1")
+	dm.mats["doc"] = []byte("<!doctype html><style>.author{color:blue}</style><p class=author>作者</p>")
+	dm.mats["preview"] = materialPNG
+	dm.mats["notes"] = []byte("# 说明")
+	dm.sessions = []daemonclient.IntakeSession{{ID: "artifacts", Repo: "example/project", Status: "collecting",
+		Origin: &daemonclient.IntakeOrigin{Connector: "feishu:bot1", Conversation: "chat1/om_topic", Requester: "ou_r1"},
+		Messages: []daemonclient.IntakeMessage{
+			assistantMsg("m1", "", daemonclient.IntakeAttachment{ID: "doc", Name: "界面.html", ContentType: "text/html"}, daemonclient.IntakeAttachment{ID: "preview", Name: "界面.png", ContentType: "image/png"}),
+			assistantMsg("m2", "", daemonclient.IntakeAttachment{ID: "notes", Name: "说明.md", ContentType: "text/markdown"}),
+		},
+	}}
+	a, _ := deliveryFixture(t, fm, dm, singleRoute("bot1", "chat1", "example/project"))
+	// A repeated poll with the same pending attachments must not resend them.
+	for range 2 {
+		a.pollRemoteIntake(t.Context())
+		if err := a.pollOutbox(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := fm.replyIDs("om_topic")
+	if len(got) != 3 || fm.images != 1 || len(fm.files) != 2 || !slices.Contains(fm.files, "界面.html") || !slices.Contains(fm.files, "说明.md") {
+		t.Fatalf("replies=%v files=%v images=%d", got, fm.files, fm.images)
+	}
+	receipts := dm.sessionReceipts()
+	if len(receipts) != 3 {
+		t.Fatalf("receipts=%+v", receipts)
+	}
+	for _, r := range receipts {
+		m := fm.byMsg[r.DeliveredMessageID]
+		kind := map[string]string{"doc": "file", "preview": "image", "notes": "file"}[r.ArtifactID]
+		if m.RootID != "om_topic" || r.DeliveryState != "delivered" || m.MsgType != kind {
+			t.Fatalf("receipt=%+v message=%+v", r, m)
 		}
 	}
 }
