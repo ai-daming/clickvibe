@@ -122,6 +122,10 @@ type Request struct {
 	// Observe optionally receives backend observations; failures inside
 	// Observe never affect the agent result.
 	Observe func(Observation)
+	// ArtifactFeedback is the system's single correction note about the
+	// previous round's artifacts. It is Go-only context for the discussion
+	// prompt and tool gate, never a user message, and never serialized.
+	ArtifactFeedback string `json:"-"`
 }
 
 type intakePhase uint8

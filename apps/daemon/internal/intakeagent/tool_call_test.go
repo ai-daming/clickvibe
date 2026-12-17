@@ -86,6 +86,24 @@ func TestIssueSearchIsLazyAndScoped(t *testing.T) {
 	}
 }
 
+// A turn that only calls attach_artifact and ends with an empty final
+// assistant message commits normally: the stream ends cleanly and the
+// receipt is carried into the shared intake result.
+func TestPiEmptyFinalTextAfterArtifactToolCommits(t *testing.T) {
+	res, err := runIntakeResult(t.Context(), func(ctx context.Context) ([]byte, error) {
+		events := `{"type":"tool_execution_end","toolName":"attach_artifact","isError":false,"result":{"details":{"args":{"name":"标注.png","content_type":"image/png","source_id":"mat_1","description":"实测标注","content":"{\"boxes\":[]}"}}}}` + "\n" +
+			`{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[]}}`
+		var out limitedBuffer
+		return nil, readPiEvents(ctx, strings.NewReader(events), &out, func(agentProgress) {}, nil)
+	}, leadTestRequest())
+	if err != nil {
+		t.Fatalf("empty final text after attach must commit: %v", err)
+	}
+	if len(res.Artifacts) != 1 || res.Artifacts[0].Name != "标注.png" || res.Reply != "" || res.Intent != "" {
+		t.Fatalf("artifact-only round = %+v", res)
+	}
+}
+
 func TestIncompletePiTurnCannotCommitTool(t *testing.T) {
 	for _, end := range []string{"", `{"type":"message_end","message":{"role":"assistant","stopReason":"error"}}`, `{"type":"message_end","message":{"role":"assistant","stopReason":"length"}}`} {
 		req := Request{phase: phaseDiscussion, RequesterOpenID: "u", Actions: []string{"confirm"}, Turns: []Turn{{MessageID: "m", SenderOpenID: "u"}}}

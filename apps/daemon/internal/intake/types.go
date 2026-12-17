@@ -158,6 +158,7 @@ type Session struct {
 
 // Service wires intake handling to persistent storage and repo resolution.
 type Service struct {
+	renderPreview   func(context.Context, []byte) ([]byte, error)
 	DB              *store.Store
 	Resolve         func(context.Context, string) (config.Repo, error)
 	LookupIssue     IssueLookup

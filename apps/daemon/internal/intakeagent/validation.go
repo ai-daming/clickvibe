@@ -54,6 +54,10 @@ func validateMaterialRequest(res Result, req Request) error {
 }
 
 func validatePhaseResult(res Result, req Request) error {
+	correction := req.ArtifactFeedback != ""
+	if correction && (res.Intent != "" || res.MaterialIDs != nil) {
+		return errors.New("an artifact round only accepts a corrected artifact or a plain reply")
+	}
 	if res.MaterialIDs != nil {
 		return validateMaterialRequest(res, req)
 	}
@@ -71,8 +75,14 @@ func validatePhaseResult(res Result, req Request) error {
 		return errors.New("discussion cannot draft or authorize issue creation")
 	}
 	if res.Intent == "" {
-		if strings.TrimSpace(res.Reply) == "" {
+		blank := strings.TrimSpace(res.Reply) == ""
+		if blank && len(res.Artifacts) == 0 {
 			return errors.New("an intent-less discussion reply must not be blank")
+		}
+		// Only a plain answer or an attachment may be returned on a correction.
+		if (blank || correction) && (res.ScopeUnchanged || res.ScopeRestatement != "" || res.TargetBranch != nil ||
+			res.Action != "" || res.CreateOnly || res.Investigate || res.SearchIssues || res.Design != nil) {
+			return errors.New("an artifact round only accepts a corrected artifact or a plain reply")
 		}
 		if (res.ScopeUnchanged && res.ScopeRestatement != "") || res.DecisionMessageID != "" || res.DecisionSenderOpenID != "" ||
 			res.DuplicateChoice != "" || res.DuplicateIssue != 0 || len(res.PreflightEvidence) > 0 {

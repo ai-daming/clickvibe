@@ -72,6 +72,32 @@ func TestClaudeAgentIntakeEmptyScope(t *testing.T) {
 	}
 }
 
+// A Claude turn that ends with an empty result string is a normal adapter
+// ending, not a CLI failure: invoke returns empty output without error. The
+// shared intake validation still rejects a truly empty turn
+// (TestDiscussEmptyNativeTurnCannotAuthorize).
+func TestClaudeAgentIntakeEmptyResult(t *testing.T) {
+	bin := writeClaudeFake(t,
+		`{"type":"system","subtype":"init","tools":[],"model":"claude-fake"}`,
+		`{"type":"result","subtype":"success","is_error":false,"result":"","usage":{"input_tokens":1,"output_tokens":1}}`,
+	)
+	a := newTestClaudeAgent(t, bin)
+	snap, cleanup, err := emptyIntakeScope()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	out, err := a.invoke(context.Background(), "clarification", snap, false, nil, nil, func(*codexScope) []codexInput {
+		return []codexInput{{Type: "text", Text: "答复"}}
+	})
+	if err != nil {
+		t.Fatalf("empty result must end normally: %v", err)
+	}
+	if len(out) != 0 {
+		t.Fatalf("output = %q, want empty", out)
+	}
+}
+
 func TestClaudeAgentRejectsExtraInitTools(t *testing.T) {
 	bin := writeClaudeFake(t,
 		`{"type":"system","subtype":"init","tools":["Read","Bash"],"model":"claude-fake"}`,

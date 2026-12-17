@@ -136,11 +136,15 @@ func (s *Service) runDiscussion(ctx context.Context, o WorkerOptions, row store.
 	if err != nil {
 		return s.failRead(ctx, row, "需求澄清", err, intakeagent.Retryable(err))
 	}
-	batch := s.prepareArtifacts(ctx, row, r, result.Artifacts)
+	answer := discussionAnswer{Result: result, reads: reads}
+	if err := s.prepareDiscussionArtifacts(ctx, o, &row, r, repo, req, &answer); err != nil {
+		return err
+	}
+	result = answer.Result
 	_, err = s.mutateTx(ctx, row, func(tx *store.Tx, row *store.IntakeRow, r *record) error {
 		r.Status, r.Error, r.Pending, r.Attempts = statusCollecting, "", "", 0
 		row.NextAt = 0
-		if err := r.notePreparedMaterials(tx, *row, reads); err != nil {
+		if err := r.notePreparedMaterials(tx, *row, answer.reads); err != nil {
 			return err
 		}
 		r.rememberNativeLead(result.NativeLead, repo, o)
@@ -197,7 +201,7 @@ func (s *Service) runDiscussion(ctx context.Context, o WorkerOptions, row store.
 		if !resolveDiscussionScope(r, row, keepOffer) {
 			r.LeadDraft = nil
 		}
-		return batch.attach(tx, *row, r)
+		return answer.batch.attach(tx, *row, r)
 	})
 	return err
 }
