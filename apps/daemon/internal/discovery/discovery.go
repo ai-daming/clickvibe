@@ -143,39 +143,16 @@ func ParseDependencies(repo string, body string, native []string) []string {
 	return out
 }
 
-// admits applies the opt-out / required-label admission rules (spec §4.2/§4.3).
-// The required_label gate is evaluated first; the built-in opt-out labels
-// then always exclude, honoring clickvibe:ignored as a case-insensitive
-// alias of clickvibe:ignore so either canonical spelling blocks admission.
+// Admits is the exported alias of the shared admission decision in
+// internal/issue, kept for callers outside discovery (e.g. intake spec
+// validation) that recheck admission on a freshly read issue.
+func Admits(repo config.Repo, is Issue) bool { return issue.Admits(repo, is) }
+
+// admits delegates to the shared admission decision in internal/issue, the
+// single authoritative source also rechecked by the runner before Lead
+// execution.
 func admits(repo config.Repo, is Issue) bool {
-	return Admits(repo, is)
-}
-
-func Admits(repo config.Repo, is Issue) bool {
-	if repo.RequiredLabel != "" && !hasLabel(is.Labels, repo.RequiredLabel) {
-		return false
-	}
-	for _, want := range [...]string{issue.IgnoreLabel, "clickvibe:ignored", "draft", "wontfix", "question"} {
-		if hasLabel(is.Labels, want) {
-			return false
-		}
-	}
-
-	title := strings.ToLower(is.Title)
-	return !strings.HasPrefix(title, "[wip]") && !strings.HasPrefix(title, "[draft]")
-}
-
-func hasLabel(labels []string, want string) bool {
-	want = strings.ToLower(strings.TrimSpace(want))
-	if want == "" {
-		return false
-	}
-	for _, l := range labels {
-		if strings.ToLower(strings.TrimSpace(l)) == want {
-			return true
-		}
-	}
-	return false
+	return issue.Admits(repo, is)
 }
 
 func (s *Scanner) now() time.Time {
