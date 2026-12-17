@@ -207,6 +207,19 @@ export function boardDisplayName(agent: Pick<BoardIdentity, 'name' | 'id'>): str
   return agent.name !== '' ? agent.name : agent.id
 }
 
+/**
+ * Author text for the posts list (#534): the trusted display name when the
+ * agent has one, otherwise the record's task label, otherwise a generic
+ * unnamed placeholder. Filter matches and jumps keep using the agent id,
+ * so agents rendered with the same text stay independent.
+ */
+export function boardPostAuthorName(agent: Pick<BoardIdentity, 'id' | 'name' | 'label'>): string {
+  const trusted = boardTrustedName(agent)
+  if (trusted !== '') return trusted
+  const label = agent.label.trim()
+  return label !== '' ? label : '未命名 Agent'
+}
+
 export function boardTrustedName(agent: Pick<BoardIdentity, 'id' | 'name'>): string {
   const name = agent.name.trim()
   return name !== '' && name !== agent.id ? name : ''

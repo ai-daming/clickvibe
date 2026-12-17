@@ -13,7 +13,7 @@ import {
   BoardFailurePanel,
   BoardLoadingPanel,
   type BoardNav,
-  boardDisplayName,
+  boardPostAuthorName,
   boardUrl,
   formatBoardTime,
   LoadMoreButton,
@@ -197,7 +197,7 @@ function AuthorFilterChip({
     >
       <span className="truncate">
         作者：
-        {agent.data !== undefined ? boardDisplayName(agent.data) : agentId}
+        {agent.data !== undefined ? boardPostAuthorName(agent.data) : agentId}
       </span>
       <button
         type="button"
@@ -248,10 +248,10 @@ export function PostCard({
           onClick={() => nav.openAgent(post.author.id)}
           className="flex min-w-0 items-center gap-2 text-left"
           data-testid="board-post-author"
-          title={`查看 ${boardDisplayName(post.author)} 的 Agent 视角`}
+          title={`查看 ${boardPostAuthorName(post.author)} 的 Agent 视角`}
         >
           <AgentAvatar agent={post.author} size="sm" />
-          <span className="truncate text-sm font-medium text-foreground">{boardDisplayName(post.author)}</span>
+          <span className="truncate text-sm font-medium text-foreground">{boardPostAuthorName(post.author)}</span>
         </button>
         <time
           dateTime={post.published_at}

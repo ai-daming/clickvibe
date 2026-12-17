@@ -19,6 +19,7 @@ import {
   boardAgentTitle,
   boardDisplayName,
   boardDuplicateTitles,
+  boardPostAuthorName,
   boardReadRetry,
   boardShortId,
   boardTrustedName,
@@ -680,5 +681,28 @@ describe('ReplayEdgeSummary', () => {
     expect(html).toContain('data-testid="summary-more"')
     expect(html).toContain('加载更多关系')
     expect(html).toContain('已加载前 2 条')
+  })
+})
+
+describe('board posts author text (#534)', () => {
+  it('prefers the trusted display name over the task label', () => {
+    expect(boardPostAuthorName({ id: 'worker:w-1', name: '命名 Agent', label: 'board-post-author' })).toBe('命名 Agent')
+  })
+
+  it('falls back to the task label when the name is empty or the internal worker id', () => {
+    expect(boardPostAuthorName({ id: 'worker:W-ML6USJN5GDU73KJV', name: '', label: 'board-post-author' })).toBe(
+      'board-post-author',
+    )
+    expect(
+      boardPostAuthorName({ id: 'worker:W-ML6USJN5GDU73KJV', name: 'worker:W-ML6USJN5GDU73KJV', label: 'qa' }),
+    ).toBe('qa')
+    expect(boardPostAuthorName({ id: 'worker:w-2', name: '   ', label: '  ' })).toBe('未命名 Agent')
+  })
+
+  it('keeps agents with equal display texts independent (matching stays on the id)', () => {
+    const first = { id: 'worker:w-a', name: '', label: 'same-label' }
+    const second = { id: 'worker:w-b', name: '', label: 'same-label' }
+    expect(boardPostAuthorName(first)).toBe(boardPostAuthorName(second))
+    expect(first.id).not.toBe(second.id)
   })
 })
