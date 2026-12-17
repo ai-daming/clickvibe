@@ -18,7 +18,6 @@ func leadThreadTools(ctx context.Context) []toolDefinition {
 	// and button confirm. The server checks real permissions every turn.
 	req := l.req
 	req.Actions = []string{"cancel", "direct"}
-	req.CreateOnlyAllowed = true
 	req.ConfirmedScope = ""
 	defs := intakeTools(req)
 	for i := range defs {

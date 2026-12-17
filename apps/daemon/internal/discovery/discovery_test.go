@@ -140,7 +140,7 @@ func TestScanFirstRunAdmissionAndPRFilter(t *testing.T) {
 		{Repo: "ai-daming/clickvibe", Number: 2, Title: "[wip] thing", State: "open", CreatedAt: now.Add(time.Second)},                   // title prefix
 		{Repo: "ai-daming/clickvibe", Number: 3, Title: "ok", Labels: []string{"draft"}, State: "open", CreatedAt: now.Add(time.Second)}, // ignore label
 		{Repo: "ai-daming/clickvibe", Number: 4, Title: "PR", IsPullRequest: true, State: "open", CreatedAt: now.Add(time.Second)},
-		{Repo: "ai-daming/clickvibe", Number: 5, Title: "opt", Body: "<!-- clickvibe:ignore -->", State: "open", CreatedAt: now.Add(time.Second)},
+		{Repo: "ai-daming/clickvibe", Number: 5, Title: "opt", Labels: []string{"clickvibe:ignore"}, State: "open", CreatedAt: now.Add(time.Second)},
 		{Repo: "ai-daming/clickvibe", Number: 6, Title: "old issue", State: "open", CreatedAt: now.Add(-time.Second)},
 		{Repo: "elsewhere/clickvibe", Number: 7, Title: "wrong repo", State: "open", CreatedAt: now.Add(time.Second)},
 		{Repo: "ai-daming/clickvibe", Number: 8, Title: "closed", State: "closed", CreatedAt: now.Add(time.Second)},
@@ -501,7 +501,6 @@ func TestRequiredLabelStillHonorsBuiltInOptOut(t *testing.T) {
 		{Labels: []string{"ready", "question"}},
 		{Labels: []string{"ready"}, Title: "[WIP] working"},
 		{Labels: []string{"ready"}, Title: "[Draft] first pass"},
-		{Labels: []string{"ready"}, Body: "Notes\n\n<!-- clickvibe:ignore -->"},
 	} {
 		if admits(repo, issue) {
 			t.Errorf("built-in opt-out was ignored: %+v", issue)
@@ -607,5 +606,32 @@ func TestNormalizeRef(t *testing.T) {
 		if ok != c.ok || got != c.want {
 			t.Fatalf("normalizeRef(%q,%q) = %q,%v want %q,%v", c.repo, c.ref, got, ok, c.want, c.ok)
 		}
+	}
+}
+
+func TestIgnoreLabelRemovalResumesDespiteLegacyComment(t *testing.T) {
+	now := time.Now().UTC()
+	repo := testRepo()
+	repo.RequiredLabel = "ready"
+	key := "ai-daming/clickvibe#534"
+	is := Issue{Repo: repo.Repo, Number: 534, State: "open", Title: "author", Body: "<!-- clickvibe:ignore -->", Labels: []string{"ready", "clickvibe:ignore"}, CreatedAt: now}
+	src := &fakeSource{listed: []Issue{is}}
+	st := &fakeStore{}
+	if err := newScanner(src, st, now).Scan(t.Context(), repo); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.lastTasks) != 0 || len(st.lastDefer) != 1 || st.lastDefer[0] != key {
+		t.Fatalf("ignored: %v %v", st.lastTasks, st.lastDefer)
+	}
+	src.listed = nil
+	is.Labels = []string{"ready"}
+	is.Dependencies = []string{"ai-daming/clickvibe#22"}
+	src.issues = map[string]Issue{key: is, "ai-daming/clickvibe#22": {Repo: repo.Repo, Number: 22, State: "open"}}
+	st.waiting = []store.Task{{ID: "old", IssueKey: key}}
+	if err := newScanner(src, st, now.Add(time.Hour)).Scan(t.Context(), repo); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.lastTasks) != 1 || st.lastTasks[0].State != StateWaitingDeps || len(st.lastDefer) != 0 || len(st.unblocked) != 0 {
+		t.Fatalf("re-admission lost dependency or remained ignored: tasks=%v deferred=%v unblocked=%v", st.lastTasks, st.lastDefer, st.unblocked)
 	}
 }

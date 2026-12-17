@@ -182,22 +182,22 @@ func TestCreateIntakeIssueSinglePostOverLoopbackTLS(t *testing.T) {
 			t.Errorf("decode payload: %v", err)
 		}
 		if payload.Title != `@title {owner} = "quoted"` || payload.Body != "line1\n"+intakeSecretPayloadMark ||
-			strings.Join(payload.Labels, ",") != "ready" {
+			strings.Join(payload.Labels, ",") != "ready,clickvibe:ignore" {
 			t.Errorf("unexpected payload: %+v", payload)
 		}
 		w.WriteHeader(http.StatusCreated)
-		fmt.Fprint(w, `{"number":23,"html_url":"https://github.com/Example/Repo/issues/23","title":"GitHub Title","labels":[{"name":"ready"},{"name":"triage"}]}`)
+		fmt.Fprint(w, `{"number":23,"html_url":"https://github.com/Example/Repo/issues/23","title":"GitHub Title","labels":[{"name":"ready"},{"name":"triage"},{"name":"clickvibe:ignore"}]}`)
 	})
 	client := intakeTestClient(t, cert, roots)
 	client.intakeAPIBaseOverride = server.String()
 	repo := config.Repo{Repo: "example/repo", GHConfigDir: "/cfg/repo", RequiredLabel: "ready"}
 
-	got, err := client.CreateIntakeIssue(t.Context(), repo, `@title {owner} = "quoted"`, "line1\n"+intakeSecretPayloadMark)
+	got, err := client.CreateIntakeIssue(t.Context(), repo, `@title {owner} = "quoted"`, "line1\n"+intakeSecretPayloadMark, "clickvibe:ignore")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got.Number != 23 || got.URL != "https://github.com/Example/Repo/issues/23" ||
-		got.Title != "GitHub Title" || strings.Join(got.Labels, ",") != "ready,triage" {
+		got.Title != "GitHub Title" || strings.Join(got.Labels, ",") != "ready,triage,clickvibe:ignore" {
 		t.Fatalf("unexpected created issue: %+v", got)
 	}
 	if requests.Load() != 1 {

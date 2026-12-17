@@ -87,14 +87,13 @@ type Request struct {
 	// discussion round.
 	Design *SpecRequest `json:"-"`
 	// DesignPrompt is the prompt associated with Design.
-	DesignPrompt      string `json:"-"`
-	LoadOpenIssues    func(context.Context) ([]IssueRef, error)
-	Actions           []string
-	CreateOnlyAllowed bool
-	Repo              string
-	BaseBranch        string
-	ExplicitBranch    bool
-	Turns             []Turn
+	DesignPrompt   string `json:"-"`
+	LoadOpenIssues func(context.Context) ([]IssueRef, error)
+	Actions        []string
+	Repo           string
+	BaseBranch     string
+	ExplicitBranch bool
+	Turns          []Turn
 	// GHConfigDir routes per-conversation GitHub credentials; passed through
 	// to git/gh subprocesses and never inherited from ambient env.
 	GHConfigDir string
@@ -151,6 +150,7 @@ type Draft struct {
 	ProblemEvidence    string   `json:"problem_evidence,omitempty"`
 	NonGoals           string   `json:"non_goals,omitempty"`
 	AcceptanceCriteria string   `json:"acceptance_criteria"`
+	Labels             []string `json:"labels,omitempty"`
 	Dependencies       []string `json:"dependencies,omitempty"`
 	ArchitectureImpact string   `json:"architecture_impact,omitempty"`
 	// DesignModuleAnchors / TechnicalConstraints carry read-only checkup
@@ -180,7 +180,6 @@ type Result struct {
 	TargetBranch *string
 	SearchIssues bool
 	Action       string
-	CreateOnly   bool
 	Intent       string `json:"intent"`
 	Reply        string `json:"reply"`
 	// ScopeRestatement is optional chat text for a scope-ready confirmation reply.

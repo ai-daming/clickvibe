@@ -6,10 +6,10 @@ Daemon 保留 Opt-out 准入，人工手写的普通 Issue 照常可入队。产
 
 ### Lead 从讨论到实施
 
-- 飞书和 Web 通过[同一会话服务](./design/intake.md)接入仓库的 Lead。普通问答直接使用自然语言。范围清楚后，原提出人可授权建单，或明确仅建单。
+- 飞书和 Web 通过[同一会话服务](./design/intake.md)接入仓库的 Lead。普通问答直接使用自然语言。原提出人确认建单后，Issue 默认按项目规则自动处理。
 - Lead 根据已确认的范围、附件和可核实的事实提供第 1 节的最小业务草稿，按需查询候选，遇到可能重复的 Issue 时请用户选择。Daemon 核对授权、版本和查重依据后执行写入。
 - 草稿在已知无架构影响时写 `Architecture impact: none`，缺少判断依据时写 `unknown`。Lead 按第 2 节补齐适用的技术约束和验证方法，供独立 Reviewer 核对。
-- 启用 `require_spec` 的项目由 Lead 在首次实施前记录设计和证据。手写单从当前 Issue 开始。已开工任务继续使用原任务。设计就绪不能替代实施许可，只有建单授权的任务保持未开工。
+- 启用 `require_spec` 的项目由 Lead 在首次实施前记录设计和证据。手写单从当前 Issue 开始。已开工任务继续使用原任务。
 - Lead 与 Reviewer 使用同一代规格。正文是验收依据；用户改变验收时先展示具体差异，经原提出人授权并核对写入结果后才能按新口径交接。评论、展示稿或分项认可不自动改变正文。基线或契约变化时重核受影响的事实、实现及审查，不复制原始私聊和原音给所有 Worker。
 
 ---
@@ -85,8 +85,8 @@ Daemon 保留 Opt-out 准入，人工手写的普通 Issue 照常可入队。产
 - **默认入队（Opt-out）**：新创建的 Open Issue 默认进入托管仓库队列，按多 Repo 公平轮询 + FIFO + 依赖顺序消化。
 - **排除标记**（满足任一即跳过自动领单）：
   - 标签包含 `clickvibe:ignore`、`draft`、`wontfix` 或 `question`；
-  - 标题以 `[WIP]` 或 `[Draft]` 开头；
-  - 正文包含 `<!-- clickvibe:ignore -->`。
+  - 标题以 `[WIP]` 或 `[Draft]` 开头。
+- 只有提出人明确要求暂缓执行时，才在创建 Issue 的同一请求中附加 `clickvibe:ignore`。从 GitHub 移除标签后，下一次扫描自动按原规则接手。正文注释和对话记录不决定是否开工。
 - **准入标签**：若目标仓库配置了 `required_label`，则仅在打上该标签后进入队列。
 - **依赖门控**：正文中的 `Depends-on: #N`（或跨仓 `owner/repo#N`）与原生 Sub-Issues 未关闭前，任务停留在 `waiting_deps`（不占并发槽位）。
 - **目标分支**。可在 Issue 正文中添加一条独立的纯文本元数据行 `Base Branch: <branch>`，例如 `Base Branch: release/2.x`。分支名写成一个无空白的值，元数据行放在列表、引用、代码块和 HTML 注释之外。沿用仓库的 `base_branch` 时省略整行。显式留空、重复声明或格式错误会在执行时进入 Attention。

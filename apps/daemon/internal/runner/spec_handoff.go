@@ -30,7 +30,7 @@ func specHandoff(job store.SpecJob, current issue.Issue, base string) (string, e
 	if result.Status == "" {
 		return "", nil
 	}
-	if result.Status != store.SpecReady || job.CreateOnly || result.IssueDigest == "" || result.BaseSHA == "" || result.Specification == "" {
+	if result.Status != store.SpecReady || result.IssueDigest == "" || result.BaseSHA == "" || result.Specification == "" {
 		return "", errors.New("read task spec: incomplete admission snapshot")
 	}
 	if result.IssueDigest != store.SpecIssueDigest(current.Title, current.Body) {

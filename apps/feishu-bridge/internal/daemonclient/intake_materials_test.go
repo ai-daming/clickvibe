@@ -338,7 +338,7 @@ func TestIntakeProtocolCarriesSpecAndMaterialFields(t *testing.T) {
 				t.Errorf("create payload: %v", err)
 			}
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"id":"sess-1","repo":"acme/app","status":"processing","create_only":true,"spec_status":"asking","spec_summary":"draft","spec_question":"哪里?","spec_revision":2,"scope_revision":5,"messages":[{"id":"m1","role":"user","text":"需求","attachments":[{"id":"mat_1","name":"a.png","content_type":"image/png"}]}]}`)
+			fmt.Fprint(w, `{"id":"sess-1","repo":"acme/app","status":"processing","spec_status":"asking","spec_summary":"draft","spec_question":"哪里?","spec_revision":2,"scope_revision":5,"messages":[{"id":"m1","role":"user","text":"需求","attachments":[{"id":"mat_1","name":"a.png","content_type":"image/png"}]}]}`)
 		case r.Method == "POST" && r.URL.Path == "/api/v1/intakes/sess-1/inputs":
 			body, _ := io.ReadAll(r.Body)
 			if err := json.Unmarshal(body, &inputPayload); err != nil {
@@ -348,7 +348,7 @@ func TestIntakeProtocolCarriesSpecAndMaterialFields(t *testing.T) {
 			fmt.Fprint(w, `{"id":"sess-1","repo":"acme/app","status":"processing","revision":4}`)
 		case r.Method == "GET" && r.URL.Path == "/api/v1/intakes":
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"intakes":[{"id":"sess-2","repo":"acme/app","status":"spec_wait","spec_question":"which screen?","create_only":false,"spec_revision":7,"scope_revision":9}]}`)
+			fmt.Fprint(w, `{"intakes":[{"id":"sess-2","repo":"acme/app","status":"spec_wait","spec_question":"which screen?","spec_revision":7,"scope_revision":9}]}`)
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)
@@ -359,7 +359,6 @@ func TestIntakeProtocolCarriesSpecAndMaterialFields(t *testing.T) {
 
 	session, err := c.CreateIntake(context.Background(), "acme/app", testOrigin, IntakeInput{
 		ID: "om_first", Kind: "message", Actor: "ou_owner", Text: "需求",
-		CreateOnly: true,
 		Attachments: []IntakeAttachment{
 			{ID: "mat_1", Name: "a.png", ContentType: "image/png"},
 		},
@@ -368,7 +367,7 @@ func TestIntakeProtocolCarriesSpecAndMaterialFields(t *testing.T) {
 		t.Fatalf("CreateIntake: %v", err)
 	}
 	if session.SpecStatus != "asking" || session.SpecSummary != "draft" || session.SpecQuestion != "哪里?" ||
-		session.SpecRevision != 2 || session.ScopeRevision != 5 || !session.CreateOnly {
+		session.SpecRevision != 2 || session.ScopeRevision != 5 {
 		t.Fatalf("session spec fields = %+v", session)
 	}
 	if len(session.Messages) != 1 || len(session.Messages[0].Attachments) != 1 || session.Messages[0].Attachments[0].ID != "mat_1" {
@@ -382,8 +381,8 @@ func TestIntakeProtocolCarriesSpecAndMaterialFields(t *testing.T) {
 	if first["id"] != "mat_1" || first["data_base64"] != nil {
 		t.Fatalf("wire attachment = %v, want id without inline bytes", first)
 	}
-	if createPayload["input"].(map[string]any)["create_only"] != true {
-		t.Fatalf("create_only missing on wire: %v", createPayload["input"])
+	if _, exists := createPayload["input"].(map[string]any)["create_only"]; exists {
+		t.Fatalf("create_only unexpected on wire: %v", createPayload["input"])
 	}
 
 	// approve_issue_edit requires a positive revision before any request.

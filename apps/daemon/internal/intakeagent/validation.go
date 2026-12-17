@@ -7,6 +7,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
 )
 
 const targetBranchHeading = "【目标分支】"
@@ -81,7 +83,7 @@ func validatePhaseResult(res Result, req Request) error {
 		}
 		// Only a plain answer or an attachment may be returned on a correction.
 		if (blank || correction) && (res.ScopeUnchanged || res.ScopeRestatement != "" || res.TargetBranch != nil ||
-			res.Action != "" || res.CreateOnly || res.Investigate || res.SearchIssues || res.Design != nil) {
+			res.Action != "" || res.Investigate || res.SearchIssues || res.Design != nil) {
 			return errors.New("an artifact round only accepts a corrected artifact or a plain reply")
 		}
 		if (res.ScopeUnchanged && res.ScopeRestatement != "") || res.DecisionMessageID != "" || res.DecisionSenderOpenID != "" ||
@@ -115,6 +117,9 @@ func validateBusinessDraft(draft *Draft, req Request) error {
 		utf8.RuneCountInString(strings.TrimSpace(draft.Title)) > 50 ||
 		strings.ContainsFunc(draft.Title, unicode.IsControl) {
 		return errors.New("intake requires a minimum business draft")
+	}
+	if len(draft.Labels) > 1 || (len(draft.Labels) == 1 && draft.Labels[0] != issue.IgnoreLabel) {
+		return errors.New("unsupported issue labels")
 	}
 	if draftLeaksMaterial(draft, req) {
 		return errors.New("draft must not echo attachment paths or the material directory")

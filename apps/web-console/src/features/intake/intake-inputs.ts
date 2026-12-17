@@ -15,7 +15,6 @@ export interface MessageInputOptions {
 }
 
 export interface ActionInputOptions {
-  createOnly?: boolean
   publishMaterialIds?: string[]
 }
 
@@ -42,7 +41,6 @@ export function buildMessageInput(options: MessageInputOptions): Input {
 
 export function buildActionInput(session: Session, kind: string, id: string, options?: ActionInputOptions): Input {
   const input: Input = { id, kind, revision: session.revision }
-  if (kind === 'confirm' && options?.createOnly) input.create_only = true
   if (kind === 'confirm' && options?.publishMaterialIds?.length) input.publish_material_ids = options.publishMaterialIds
   return input
 }

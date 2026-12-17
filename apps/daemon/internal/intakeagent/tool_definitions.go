@@ -1,9 +1,11 @@
 package intakeagent
 
+import "github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
+
 // Availability comes from the session, never from text in a conversation.
 var actionTools = map[string]struct{ name, description string }{
 	"direct":  {"create_issue", "根据整段讨论确定范围。仅当提出人当前明确要求建单或动手实施时提交，普通问答不提交。"},
-	"confirm": {"create_issue", "提出人已明确要按展示的当前方案实施或建单时提交。暂缓、询问或修改范围时不要调用。"},
+	"confirm": {"create_issue", "提出人已明确要按展示的当前方案实施或建单时提交。暂缓建单、询问或修改范围时不要调用。"},
 	"reuse":   {"reuse_issue", "提出人选择沿用刚展示的重复单。"},
 	"new":     {"new_issue", "提出人明确决定另建新单。"},
 	"pause":   {"pause", "提出人要求暂停当前任务。"},
@@ -57,8 +59,10 @@ func intakeTools(req Request) []toolDefinition {
 				props, required = draftSchema(req)
 				props["duplicate_issue"] = map[string]any{"type": "integer", "description": "0 表示无重复；非零填写实际相似候选编号。"}
 				required = append(required, "duplicate_issue")
-				if req.CreateOnlyAllowed {
-					props["create_only"] = map[string]any{"type": "boolean", "description": "提出人只要建单、不实施时为 true"}
+				props["labels"] = map[string]any{
+					"type": "array", "maxItems": 1,
+					"items":       map[string]any{"type": "string", "enum": []string{issue.IgnoreLabel}},
+					"description": "建单后默认按项目规则自动处理，省略 labels。只有提出人明确要求建单后暂缓执行时才添加 " + issue.IgnoreLabel + "。",
 				}
 				add(tool.name, tool.description+" 同时提交完整业务草稿。", props, required...)
 				continue

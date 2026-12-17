@@ -24,7 +24,7 @@ type pilotHost struct {
 }
 
 func (host *pilotHost) GetIntakeIssue(context.Context, config.Repo, int) (codehost.IntakeIssue, error) {
-	return codehost.IntakeIssue{Number: 42, State: "open", URL: "https://github.com/acme/app/issues/42"}, nil
+	return codehost.IntakeIssue{Number: 42, State: "open", URL: "https://github.com/acme/app/issues/42", Labels: host.current.Labels}, nil
 }
 
 func TestSpecPilotReuseDoesNotReplaceAnotherOrigin(t *testing.T) {
@@ -32,6 +32,7 @@ func TestSpecPilotReuseDoesNotReplaceAnotherOrigin(t *testing.T) {
 	ctx := t.Context()
 	options := WorkerOptions{GitHub: host, Agent: agent}
 	service.runDue(ctx, options)
+	host.current.Labels = []string{issue.IgnoreLabel}
 	other := startDirectCreate(t, service, "room/other")
 	if _, err := service.mutate(ctx, mustRow(t, service.DB, other.ID), func(_ *store.IntakeRow, rec *record) error {
 		rec.DuplicateChoice, rec.DuplicateNumber, rec.Pending = "reuse", 42, pendingReuse
@@ -43,6 +44,11 @@ func TestSpecPilotReuseDoesNotReplaceAnotherOrigin(t *testing.T) {
 	row, got := loadIntakeRecord(t, service.DB, other.ID)
 	if !got.BindingConflict || got.Status != statusAwaitingDuplicate || got.IssueKey != "" || row.NextAt != 0 {
 		t.Fatalf("reuse remains dispatchable: %s %s %d", got.Status, got.IssueKey, row.NextAt)
+	}
+	for _, m := range got.Messages {
+		if m.Role == intakeagent.RoleAssistant && strings.Contains(m.Text, issue.IgnoreLabel) {
+			t.Fatal("sent an ignore receipt for a failed binding")
+		}
 	}
 	job, err := service.DB.ReadSpec(ctx, session.Repo+"#42")
 	if err != nil || job.IntakeID != session.ID {

@@ -49,7 +49,7 @@ func (a *observeAgent) Dedupe(ctx context.Context, req intakeagent.DedupeRequest
 
 type observeGitHub struct{ issues []github.IntakeIssue }
 
-func (g *observeGitHub) CreateIntakeIssue(context.Context, config.Repo, string, string) (github.CreatedIssue, error) {
+func (g *observeGitHub) CreateIntakeIssue(context.Context, config.Repo, string, string, ...string) (github.CreatedIssue, error) {
 	return github.CreatedIssue{Number: 7, URL: "https://github.com/acme/app/issues/7"}, nil
 }
 

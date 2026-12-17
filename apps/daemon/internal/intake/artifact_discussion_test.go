@@ -51,7 +51,7 @@ func TestArtifactOnlyRepair(t *testing.T) {
 				t.Fatalf("calls=%d messages=%d status=%s next=%d issue lists=%d", len(a.calls), len(r.Messages), r.Status, row.NextAt, g.lists)
 			}
 			feedback := a.calls[1].ArtifactFeedback
-			if !strings.Contains(feedback, "文件名") || strings.Contains(feedback, "../") || len(a.calls[1].Actions) != 0 || a.calls[1].CreateOnlyAllowed || len(a.calls[1].Turns) != len(a.calls[0].Turns) {
+			if !strings.Contains(feedback, "文件名") || strings.Contains(feedback, "../") || len(a.calls[1].Actions) != 0 || len(a.calls[1].Turns) != len(a.calls[0].Turns) {
 				t.Fatalf("unexpected repair context: feedback=%q actions=%v", feedback, a.calls[1].Actions)
 			}
 			m := r.Messages[1]

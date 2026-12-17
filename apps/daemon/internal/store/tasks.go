@@ -299,8 +299,8 @@ func (tx *Tx) insertTask(task Task, now time.Time) error {
 		return err
 	}
 	if strings.Contains(task.DiscoveryBody, "<!-- clickvibe-intake-create:") {
-		_, err := tx.Exec(`INSERT OR IGNORE INTO issue_bindings(issue_key,intake_id,linking,create_only,require_spec)
-			SELECT ?,id,1,COALESCE(json_extract(CAST(data AS TEXT),'$.create_only'),0),?
+		_, err := tx.Exec(`INSERT OR IGNORE INTO issue_bindings(issue_key,intake_id,linking,require_spec)
+			SELECT ?,id,1,?
 			FROM intake_sessions
 			WHERE repo=? COLLATE NOCASE
 				AND json_extract(CAST(data AS TEXT),'$.create_dispatched_at')>0
@@ -315,6 +315,20 @@ func (tx *Tx) insertTask(task Task, now time.Time) error {
 		if err := tx.discoverSpec(task, rows > 0); err != nil {
 			return err
 		}
+	}
+	if rows == 0 && task.SpecInput == nil {
+		// CommitDiscovery replaces deferred_issues after this loop. On re-admission
+		// refresh dependencies without changing the original branch or task identity.
+		fresh, err := readTask(tx.QueryRow(`UPDATE tasks SET state=?,depends_on_json=?,revision=revision+1,updated_at=?
+ WHERE issue_key=? AND (state!=? OR depends_on_json!=?) AND `+deferredUnstartedIssue+`
+ RETURNING `+taskFields, task.State, dependencies, ns(now), task.IssueKey, task.State, dependencies))
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return tx.Event("task.updated", fresh.ID, fresh)
 	}
 	if rows == 0 {
 		return nil

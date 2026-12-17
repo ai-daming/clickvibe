@@ -23,6 +23,9 @@ func TestIntakeHTTPVerifiedBrowserIdentityAndChannelIsolation(t *testing.T) {
 	same := []string{"Sec-Fetch-Site", "same-origin", "Origin", "http://example.com", "Idempotency-Key", "intake-web-key"}
 	const path = "/api/v1/intakes"
 	const browser = `{"repo":"acme/app","input":{"id":"1","kind":"message","text":"需求"}}`
+	// Older clients must not silently turn an opt-out into ordinary work.
+	const staleInput = `{"repo":"acme/app","input":{"id":"stale","kind":"message","text":"建","create_only":true}}`
+	requireCode(t, authHTTP(h, "POST", path, staleInput, cookie, same...), http.StatusBadRequest)
 	const actorSpoof = `{"repo":"acme/app","input":{"id":"1","kind":"message","text":"需求","actor":"other"}}`
 	const feishu = `{"repo":"acme/app","origin":{"connector":"feishu:bot","conversation":"chat/root","requester":"requester"},"input":{"id":"original","kind":"message","text":"需求","actor":"requester"}}`
 	if res := authHTTP(h, "POST", path, actorSpoof, cookie, same...); res.Code != http.StatusBadRequest {

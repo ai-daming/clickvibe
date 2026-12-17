@@ -172,7 +172,7 @@ func TestMaintenanceRejectsInvalidInputBeforeGitHub(t *testing.T) {
 		{"empty scope", strings.Replace(maintenanceValidJSON, "internal/cache", " ", 1), "invalid_request", 400},
 		{"multiline scope", strings.Replace(maintenanceValidJSON, "internal/cache", `one\ntwo`, 1), "invalid_request", 400},
 		{"long UTF-8 scope", strings.Replace(maintenanceValidJSON, "internal/cache", strings.Repeat("界", 67), 1), "invalid_request", 400},
-		{"opt-out scope", strings.Replace(maintenanceValidJSON, "internal/cache", "<!-- clickvibe:ignore -->", 1), "invalid_request", 400},
+		{"multiline scope", strings.Replace(maintenanceValidJSON, "internal/cache", "internal/cache\\nsecond line", 1), "invalid_request", 400},
 		{"non-string option", strings.Replace(maintenanceValidJSON, `["changing the API"]`, "[1]", 1), "invalid_request", 400},
 		{"null option", strings.Replace(maintenanceValidJSON, `["changing the API"]`, "null", 1), "invalid_request", 400},
 		{"unknown field", strings.Replace(maintenanceValidJSON, "non_goals", "non_goal", 1), "invalid_request", 400},

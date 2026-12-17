@@ -359,7 +359,7 @@ func TestRemoteSpecUnboundConfirmForwardsOriginalText(t *testing.T) {
 		t.Fatalf("expected one input, got %+v", inputs)
 	}
 	in := inputs[0]
-	if in.Kind != "message" || in.CreateOnly || in.Revision != 0 || in.Actor != "owner" || in.Text != "确认只建单" || in.SentAt != 1700000000000 || in.ParentMessageID != "" {
+	if in.Kind != "message" || in.Revision != 0 || in.Actor != "owner" || in.Text != "确认只建单" || in.SentAt != 1700000000000 || in.ParentMessageID != "" {
 		t.Fatalf("bad confirm input: %+v", in)
 	}
 }
@@ -399,7 +399,7 @@ func TestRemoteSpecUndeliveredAttachmentBlocksConfirm(t *testing.T) {
 	if consumed, err := a.handleInbound(ctx, "bot", confirm, false); err != nil || !consumed {
 		t.Fatalf("consumed=%v err=%v", consumed, err)
 	}
-	if inputs := specUserInputs(d); len(inputs) != 1 || inputs[0].Kind != "message" || inputs[0].CreateOnly || inputs[0].Text != confirm.Text {
+	if inputs := specUserInputs(d); len(inputs) != 1 || inputs[0].Kind != "message" || inputs[0].Text != confirm.Text {
 		t.Fatalf("undelivered attachment must not become consent: %+v", inputs)
 	}
 	note := feishu.Message{RootID: "root", MessageID: "mn", ChatID: "chat", SenderOpenID: "owner", Text: "补充一句背景", ParentID: "root"}

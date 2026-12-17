@@ -154,8 +154,8 @@ func TestDiscussionNativeActionsBoundToRequester(t *testing.T) {
 	if _, err = runNative(req, "create_issue", leadDraftArgs(`"create_only":true,"duplicate_issue":0`), ""); err == nil {
 		t.Fatal("unsupported mode")
 	}
-	req.CreateOnlyAllowed = true
-	if r, err = runNative(req, "create_issue", leadDraftArgs(`"create_only":true,"duplicate_issue":0`), ""); err != nil || !r.CreateOnly {
+	req.Turns[0].Text = "先建单别动工"
+	if r, err = runNative(req, "create_issue", leadDraftArgs(`"duplicate_issue":0,"labels":["clickvibe:ignore"]`), ""); err != nil || r.Draft == nil || len(r.Draft.Labels) != 1 || r.Draft.Labels[0] != "clickvibe:ignore" {
 		t.Fatal(r, err)
 	}
 	req.Turns = append(req.Turns, Turn{SenderOpenID: "other", MessageID: "next"})

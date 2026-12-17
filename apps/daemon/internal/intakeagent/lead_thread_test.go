@@ -14,17 +14,15 @@ func TestLeadThreadTools(t *testing.T) {
 
 	steps := []struct {
 		actions        []string
-		createOnly     bool
 		confirmedScope string
 	}{
-		{actions: []string{"cancel", "direct"}, createOnly: true},
+		{actions: []string{"cancel", "direct"}},
 		{actions: []string{"cancel", "confirm"}, confirmedScope: "认证名优先"},
 		{actions: []string{"confirm"}},
 	}
 	ids := map[string]string{"codex": "codex-thread", "claude": "claude-thread"}
 	for i, step := range steps {
 		req.Actions = step.actions
-		req.CreateOnlyAllowed = step.createOnly
 		req.ConfirmedScope = step.confirmedScope
 		l.req = req
 		ctx, _ = withTools(ctx, intakeTools(req))
@@ -49,7 +47,6 @@ func TestLeadThreadTools(t *testing.T) {
 	}
 
 	req.Actions = []string{"cancel"}
-	req.CreateOnlyAllowed = false
 	req.ConfirmedScope = ""
 	l.req = req
 	ctx, _ = withTools(ctx, intakeTools(req))

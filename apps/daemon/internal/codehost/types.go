@@ -19,6 +19,7 @@ type IntakeIssue struct {
 	URL    string
 	Body   string
 	State  string
+	Labels []string
 }
 
 // Comment is a single issue/PR comment as seen through the code host.

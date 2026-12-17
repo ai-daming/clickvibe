@@ -174,7 +174,7 @@ func (service *Service) routeSupplement(ctx context.Context, tx *store.Tx, rec *
 		rec.UnanalyzedInputs++
 		return tx.QueueSupplement(rec.IssueKey, rec.ID, input.ID, linkedSupplementText(input))
 	}
-	return tx.BindSpec(rec.IssueKey, rec.ID, rec.SpecRevision, rec.CreateOnly)
+	return tx.BindSpec(rec.IssueKey, rec.ID, rec.SpecRevision)
 }
 
 func linkedSupplementText(input Input) string {
@@ -210,17 +210,17 @@ func (service *Service) specView(ctx context.Context, rec record) (Session, erro
 		} else {
 			view.SpecStatus = store.SpecPending
 		}
-		return view, nil
+	} else {
+		job, err := service.DB.ReadSpec(ctx, rec.IssueKey)
+		if err != nil {
+			return Session{}, err
+		}
+		if job.IntakeID != rec.ID {
+			return Session{}, store.ErrNotFound
+		}
+		view.SpecStatus = job.Status
 	}
-	job, err := service.DB.ReadSpec(ctx, rec.IssueKey)
-	if err != nil {
-		return Session{}, err
-	}
-	if job.IntakeID != rec.ID {
-		return Session{}, store.ErrNotFound
-	}
-	view.SpecStatus = job.Status
-	if job.Status == store.SpecAdmitted {
+	if view.SpecStatus == store.SpecAdmitted {
 		view.SpecSummary = "已进入实施任务。"
 	}
 	return view, nil

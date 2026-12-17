@@ -40,7 +40,7 @@ func (b *boardDiscussion) Intake(ctx context.Context, req intakeagent.Request) (
 		return intakeagent.Result{Intent: intakeagent.IntentSupplement, Reply: "那是稳定编号。", ScopeRestatement: "认证名字 → 任务标签 → 编号"}, nil
 	}
 }
-func (b *boardDiscussion) CreateIntakeIssue(context.Context, config.Repo, string, string) (codehost.CreatedIssue, error) {
+func (b *boardDiscussion) CreateIntakeIssue(context.Context, config.Repo, string, string, ...string) (codehost.CreatedIssue, error) {
 	b.creates.Add(1)
 	return codehost.CreatedIssue{}, fmt.Errorf("no issue creation authorized")
 }

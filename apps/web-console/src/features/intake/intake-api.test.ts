@@ -4,6 +4,7 @@ import {
   getIntakes,
   type Input,
   intakeRefreshInterval,
+  isLinkedTaskUpdate,
   listSessionMaterials,
   lookupMaterialOperation,
   lookupSessionMaterialOperation,
@@ -173,22 +174,31 @@ describe('Intake material API', () => {
       id: 'c2',
       kind: 'confirm',
       revision: session.revision,
-      create_only: true,
+      publish_material_ids: ['pic'],
     })
     expect(new Headers(fetch.mock.calls[0]?.[1].headers).get('idempotency-key')).toBe('create-key-1')
     expect(JSON.parse(String(fetch.mock.calls[1]?.[1].body))).toEqual({
       id: 'c2',
       kind: 'confirm',
       revision: session.revision,
-      create_only: true,
+      publish_material_ids: ['pic'],
     })
   })
 })
 
-it('stops polling issue-only discussions when Lead is idle and keeps polling for replies or design', () => {
-  const idle = { ...session, create_only: true, spec_status: 'pending' }
+it('stops polling linked discussions when Lead is idle and keeps polling for replies or design', () => {
+  const idle = { ...session, spec_enabled: false, spec_status: 'pending' }
   expect(intakeRefreshInterval(idle)).toBe(false)
   expect(intakeRefreshInterval({ ...idle, unanalyzed_inputs: 1 })).toBe(2000)
   expect(intakeRefreshInterval({ ...idle, spec_enabled: true })).toBe(2000)
-  expect(intakeRefreshInterval({ ...idle, create_only: false })).toBe(2000)
+  expect(intakeRefreshInterval({ ...idle, spec_status: 'ready' })).toBe(2000)
+})
+
+it('refreshes a linked conversation when its issue enters execution after idle time', () => {
+  const key = 'ai-daming/clickvibe#534'
+  const updated = { event: 'task.updated', data: JSON.stringify({ issue_key: key, state: 'running' }) }
+  expect(isLinkedTaskUpdate(updated, key)).toBe(true)
+  expect(isLinkedTaskUpdate(updated, 'ai-daming/clickvibe#535')).toBe(false)
+  expect(isLinkedTaskUpdate({ ...updated, event: 'node.heartbeat' }, key)).toBe(false)
+  expect(isLinkedTaskUpdate({ ...updated, data: '{' }, key)).toBe(false)
 })

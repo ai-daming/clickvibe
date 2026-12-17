@@ -27,7 +27,7 @@ func leadDraftArgs(extra string) string {
 func TestLeadCreateIssueRequiresCompleteDraftAndDuplicateIssue(t *testing.T) {
 	req := leadTestRequest()
 	res, err := runNative(req, "create_issue", leadDraftArgs(`"duplicate_issue":0`), "已创建")
-	if err != nil || res.Action != "direct" || res.Intent != IntentComplete || res.Draft == nil ||
+	if err != nil || res.Action != "direct" || res.Intent != IntentComplete || res.Draft == nil || len(res.Draft.Labels) != 0 ||
 		res.Draft.Title != "修复登录超时" || res.DecisionMessageID != "m1" || res.DecisionSenderOpenID != "u1" ||
 		res.DuplicateIssue != 0 || res.DuplicateChoice != "" || res.Reply != "" {
 		t.Fatal(res, err)
@@ -40,9 +40,9 @@ func TestLeadCreateIssueRequiresCompleteDraftAndDuplicateIssue(t *testing.T) {
 	if err != nil || res.Draft == nil || res.Draft.Goal != req.ConfirmedScope {
 		t.Fatal(res, err)
 	}
-	req.CreateOnlyAllowed = true
-	res, err = runNative(req, "create_issue", leadDraftArgs(`"duplicate_issue":0,"create_only":true`), "")
-	if err != nil || !res.CreateOnly {
+	req.Turns[0].Text = "先建单，暂时不实施"
+	res, err = runNative(req, "create_issue", leadDraftArgs(`"duplicate_issue":0,"labels":["clickvibe:ignore"]`), "")
+	if err != nil || res.Draft == nil || len(res.Draft.Labels) != 1 || res.Draft.Labels[0] != "clickvibe:ignore" {
 		t.Fatal(res, err)
 	}
 	if err := ValidateLeadDraft(req, res); err != nil {
@@ -61,6 +61,9 @@ func TestLeadCreateIssueRejectsMissingDuplicateIssueAndInvalidDraft(t *testing.T
 		"{}",
 		leadDraftArgs(""),
 		leadDraftArgs(`"duplicate_issue":-1`),
+		leadDraftArgs(`"duplicate_issue":0,"labels":["other"]`),
+		leadDraftArgs(`"duplicate_issue":0,"labels":["clickvibe:ignore","clickvibe:ignore"]`),
+		leadDraftArgs(`"duplicate_issue":0,"create_only":true`),
 		leadDraftArgs(`"duplicate_issue":0,"duplicate_choice":"new"`),
 		leadDraftArgs(`"duplicate_issue":0,"decision_message_id":"other"`),
 		leadDraftArgs(`"duplicate_issue":0,"unexpected":"private_value"`),
@@ -107,6 +110,7 @@ func TestValidateLeadDraftContract(t *testing.T) {
 		func(r *Request, res *Result) { res.Intent = IntentUnclear },
 		func(r *Request, res *Result) { res.Draft = nil },
 		func(r *Request, res *Result) { res.Draft.Title = "" },
+		func(r *Request, res *Result) { res.Draft.Labels = []string{"unknown"} },
 		func(r *Request, res *Result) { res.Draft.NonGoals = "" },
 		func(r *Request, res *Result) { res.Draft.Goal = "" },
 		func(r *Request, res *Result) { res.Draft.Dependencies = []string{"bad"} },
@@ -173,6 +177,9 @@ func TestLeadToolsExposeDraftAndSameRoundQueries(t *testing.T) {
 		t.Fatal("missing create_issue")
 	}
 	props := create.InputSchema["properties"].(map[string]any)
+	if props["create_only"] != nil || props["labels"] == nil {
+		t.Fatal("unexpected create_issue schema", props)
+	}
 	for _, field := range []string{"title", "goal", "problem_evidence", "non_goals", "acceptance_criteria", "dependencies", "duplicate_issue"} {
 		if props[field] == nil {
 			t.Fatal("create_issue schema missing", field)

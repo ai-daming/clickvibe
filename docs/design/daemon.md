@@ -248,7 +248,7 @@ Unix 监听器的信任边界是套接字的本地访问权限。登录限流只
 ## 4. Issue 发现与 Opt-out 准入规则
 
 1. **游标扫描**：新接入 repo 初始化 `started_at = now, cursor = now`，仅扫描 `created_at >= started_at` 的新 Open Issue（不翻历史旧 Issue）；每次扫描回溯 10 分钟重叠窗口防漏，`INSERT OR IGNORE` 去重，自动过滤 PR。
-2. **内置排除规则**。跳过带 `clickvibe:ignore`、`draft`、`wontfix` 或 `question` 标签的 Issue，标题以 `[WIP]` 或 `[Draft]` 开头的 Issue，以及正文含 `<!-- clickvibe:ignore -->` 的 Issue。
+2. **内置排除规则**。跳过带 `clickvibe:ignore`、`draft`、`wontfix` 或 `question` 标签的 Issue，标题以 `[WIP]` 或 `[Draft]` 开头的 Issue。发现时暂缓的 Issue 由扫描器按编号重查，移除标签后即使已超出创建时间窗口也能接手。
 3. **仓库准入标签**。`required_label` 为空时接管其余所有 Open Issue，填入标签后只接管带该标签的 Issue。
 4. **依赖门控**：解析正文 `Depends-on: #N`（及跨仓 `owner/repo#N`）与原生 Sub-Issues 依赖；上游未关闭时停在 `waiting_deps`（不占槽位），上游全部关闭后自动转为 `queued`。
 

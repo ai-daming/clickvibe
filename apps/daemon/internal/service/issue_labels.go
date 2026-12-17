@@ -10,6 +10,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -55,7 +56,7 @@ var partialDeliveryLabel = labelDef{"clickvibe:partial", "FBCA04", "ClickVibe �
 // ignoreLabel is the canonical discovery opt-out, seeded alongside the
 // lifecycle definitions for operator convenience. The clickvibe:ignored
 // alias and every other manual label are never bootstrapped or mutated.
-var ignoreLabel = labelDef{"clickvibe:ignore", "FFFFFF", "ClickVibe 忽略此 Issue：不自动准入与执行"}
+var ignoreLabel = labelDef{issue.IgnoreLabel, "FFFFFF", "ClickVibe 忽略此 Issue：不自动准入与执行"}
 
 var bootstrapDefs = append(append([]labelDef(nil), managedLabels...), ignoreLabel)
 

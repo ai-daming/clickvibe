@@ -124,7 +124,7 @@ func (s *Service) prepareDiscussionArtifacts(ctx context.Context, o WorkerOption
 	}
 	obs := newRunObserver()
 	req.ArtifactFeedback = answer.batch.cause
-	req.Actions, req.CreateOnlyAllowed, req.LoadOpenIssues = nil, false, nil
+	req.Actions, req.LoadOpenIssues = nil, nil
 	req.Observe = obs.receive
 	fixed, more, repairErr := s.discussLead(ctx, o, next, r, repo, req)
 	answer.reads = append(answer.reads, more...)

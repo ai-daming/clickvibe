@@ -10,6 +10,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/intakeagent"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -114,7 +115,7 @@ func (s *Service) runDiscussion(ctx context.Context, o WorkerOptions, row store.
 		return err
 	}
 	obs := newRunObserver()
-	req.Actions, req.CreateOnlyAllowed = discussionActions(r, row.Owner == "")
+	req.Actions = discussionActions(r, row.Owner == "")
 	req.Observe = obs.receive
 	result, reads, err := s.discussLead(ctx, o, row, r, repo, req)
 	if err == nil && result.MaterialIDs != nil {
@@ -122,7 +123,7 @@ func (s *Service) runDiscussion(ctx context.Context, o WorkerOptions, row store.
 		req, release, err = s.prepareModelRequest(ctx, o, row, r, repo, result.MaterialIDs)
 		defer release()
 		if err == nil {
-			req.Actions, req.CreateOnlyAllowed = discussionActions(r, row.Owner == "")
+			req.Actions = discussionActions(r, row.Owner == "")
 			req.Observe = obs.receive
 			var more []intakeagent.Request
 			result, more, err = s.discussLead(ctx, o, row, r, repo, req)
@@ -297,13 +298,13 @@ func (s *Service) reuseIssue(ctx context.Context, o WorkerOptions, row store.Int
 	if issue.Number != r.DuplicateNumber || !strings.EqualFold(issue.State, "open") {
 		return s.failRead(ctx, row, "读取沿用的 Issue", errors.New("目标 Issue 已无法沿用"), false)
 	}
-	_, err = s.mutate(ctx, row, func(row *store.IntakeRow, r *record) error {
-		finishIssue(row, r, issue.Number, issue.URL)
+	updated, err := s.mutate(ctx, row, func(row *store.IntakeRow, r *record) error {
+		finishIssue(row, r, issue.Number, issue.URL, issue.Labels...)
 		r.IssueReused = true
 		return nil
 	})
-	if err == nil && o.Scan != nil && r.Origin.Connector == "web" {
-		o.Scan(repo.Repo)
+	if err == nil {
+		scanWebIssue(updated, o.Scan)
 	}
 	return err
 }
@@ -354,7 +355,20 @@ func setWriteUnknown(row *store.IntakeRow, r *record, err error) {
 	}
 }
 
-func finishIssue(row *store.IntakeRow, r *record, number int, url string) {
+// Feishu queues the scan with its topic binding. Web has no bridge.
+func scanWebIssue(row store.IntakeRow, scan func(string)) {
+	if row.Owner != "" && row.Status == statusCompleted && scan != nil {
+		scan(row.Repo)
+	}
+}
+
+func finishIssue(row *store.IntakeRow, r *record, number int, url string, labels ...string) {
+	for _, label := range labels {
+		if strings.EqualFold(label, issue.IgnoreLabel) {
+			appendAssistant(r, "Issue 已带有 "+issue.IgnoreLabel+" 标签，暂不自动执行。在 GitHub 移除该标签后，ClickVibe 会按项目规则自动接手。")
+			break
+		}
+	}
 	r.IssueKey, r.IssueURL = fmt.Sprintf("%s#%d", r.Repo, number), url
 	r.Status, r.Error, r.Pending, r.Writing = statusCompleted, "", "", false
 	r.WritePhase, r.UploadKey = "", ""

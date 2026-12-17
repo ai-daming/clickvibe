@@ -46,8 +46,6 @@ const (
 	// Byte caps also bound Unicode code point and UTF-16 code unit counts.
 	maxTitleBytes = 256
 	maxBodyBytes  = 65536
-
-	optOutMarker = "<!-- clickvibe:ignore -->"
 )
 
 var repoName = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9_.-]+$`)
@@ -200,10 +198,6 @@ func validateText(field, value string, maxBytes int) (string, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return "", fmt.Errorf("%s must not be empty", field)
-	}
-	// Admission checks the raw Issue body, including text inside code spans.
-	if strings.Contains(strings.ToLower(value), optOutMarker) {
-		return "", fmt.Errorf("%s must not contain the ClickVibe opt-out marker", field)
 	}
 	return value, nil
 }

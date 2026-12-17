@@ -23,8 +23,7 @@ const (
 )
 
 const specAdmissionGate = ` AND NOT EXISTS (SELECT 1 FROM task_specs spec WHERE spec.issue_key=tasks.issue_key
-	AND spec.status!='admitted' AND (spec.status!='ready' OR spec.create_only!=0 OR EXISTS
-	(SELECT 1 FROM deferred_issues WHERE repo=tasks.repo AND issue_key=tasks.issue_key)))`
+	AND spec.status NOT IN ('ready', 'admitted'))`
 
 type DiscoverySpec struct{ Body string }
 
@@ -33,7 +32,6 @@ type SpecJob struct {
 	IntakeID      string
 	InputRevision int64
 	Generation    int64
-	CreateOnly    bool
 	Status        string
 	Result        SpecResult
 }
@@ -52,7 +50,7 @@ func migrateSpecs(tx *Tx) error {
 	_, err := tx.Exec(`CREATE TABLE IF NOT EXISTS task_specs (
 		issue_key TEXT PRIMARY KEY COLLATE NOCASE,
 		intake_id TEXT NOT NULL DEFAULT '', input_revision INTEGER NOT NULL DEFAULT 0,
-		create_only INTEGER NOT NULL DEFAULT 0, generation INTEGER NOT NULL DEFAULT 0,
+		generation INTEGER NOT NULL DEFAULT 0,
 		status TEXT NOT NULL DEFAULT 'pending', discovery_digest TEXT NOT NULL DEFAULT '',
 		result TEXT NOT NULL DEFAULT '{}');
 		CREATE INDEX IF NOT EXISTS task_specs_pending ON task_specs(status,issue_key);
@@ -69,9 +67,7 @@ func (tx *Tx) discoverSpec(task Task, inserted bool) error {
 	digest := SpecIssueDigest(task.Title, task.SpecInput.Body)
 	if !inserted {
 		var eligible bool
-		err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks WHERE issue_key=? AND state IN ('queued','waiting_deps')
-			AND branch='' AND resume_state='' AND session_id='' AND lead_session_id='' AND pr_number=0 AND effective_base_branch=''
-			AND NOT EXISTS(SELECT 1 FROM task_specs WHERE issue_key=tasks.issue_key AND status='admitted'))`, task.IssueKey).Scan(&eligible)
+		err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks WHERE issue_key=? AND `+unadmittedTask+`)`, task.IssueKey).Scan(&eligible)
 		if err != nil || !eligible {
 			return err
 		}
@@ -119,20 +115,18 @@ func (tx *Tx) discoverSpec(task Task, inserted bool) error {
 	return err
 }
 
-func (tx *Tx) BindSpec(key, intakeID string, revision int64, createOnly bool) error {
+func (tx *Tx) BindSpec(key, intakeID string, revision int64) error {
 	if intakeID == "" || revision < 1 {
 		return ErrConflict
 	}
-	result, err := tx.Exec(`INSERT INTO task_specs(issue_key,intake_id,input_revision,create_only,status)
-		VALUES(?,?,?,?,CASE WHEN EXISTS(SELECT 1 FROM tasks WHERE issue_key=? AND
-		(state NOT IN ('queued','waiting_deps') OR branch!='' OR resume_state!='' OR session_id!='' OR lead_session_id!='' OR effective_base_branch!='' OR pr_number>0))
+	result, err := tx.Exec(`INSERT INTO task_specs(issue_key,intake_id,input_revision,status)
+		VALUES(?,?,?,CASE WHEN EXISTS(SELECT 1 FROM tasks WHERE issue_key=? AND NOT (`+unstartedTask+`))
 		THEN 'admitted' ELSE 'pending' END)
 		ON CONFLICT(issue_key) DO UPDATE SET intake_id=excluded.intake_id, input_revision=excluded.input_revision,
-		create_only=MAX(create_only,excluded.create_only),
 		generation=generation+(intake_id='' OR input_revision!=excluded.input_revision),
 		status=CASE WHEN status='admitted' OR (intake_id!='' AND input_revision=excluded.input_revision)
 			THEN status ELSE 'pending' END
-		WHERE intake_id='' OR (intake_id=excluded.intake_id AND input_revision<=excluded.input_revision)`, key, intakeID, revision, createOnly, key)
+		WHERE intake_id='' OR (intake_id=excluded.intake_id AND input_revision<=excluded.input_revision)`, key, intakeID, revision, key)
 	if err != nil {
 		return err
 	}
@@ -158,7 +152,7 @@ func (tx *Tx) ReleaseUnboundSpec(key, intakeID string) error {
 		return bErr
 	}
 	result, err := tx.Exec(`UPDATE task_specs SET intake_id='',input_revision=0,generation=generation+1,
-		create_only=0,status=CASE WHEN status='admitted' THEN status ELSE 'pending' END
+		status=CASE WHEN status='admitted' THEN status ELSE 'pending' END
 		WHERE issue_key=? AND intake_id=? AND status IN ('pending','admitted')`, key, intakeID)
 	if err != nil {
 		return err
@@ -166,12 +160,12 @@ func (tx *Tx) ReleaseUnboundSpec(key, intakeID string) error {
 	return requireOne(result)
 }
 
-const specLookup = `SELECT intake_id,input_revision,generation,create_only,status,result FROM task_specs WHERE issue_key=?`
+const specLookup = `SELECT intake_id,input_revision,generation,status,result FROM task_specs WHERE issue_key=?`
 
 func readSpec(row rowScanner) (SpecJob, error) {
 	var job SpecJob
 	var raw string
-	err := row.Scan(&job.IntakeID, &job.InputRevision, &job.Generation, &job.CreateOnly, &job.Status, &raw)
+	err := row.Scan(&job.IntakeID, &job.InputRevision, &job.Generation, &job.Status, &raw)
 	if err != nil {
 		return job, ifMissing(err)
 	}

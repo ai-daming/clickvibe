@@ -371,9 +371,6 @@ func (a *App) syncRemoteIntake(ctx context.Context, node *daemonclient.Client, r
 		}
 		issueURL := "https://github.com/" + repo + "/issues/" + strconv.Itoa(n)
 		text := "需求已关联 Issue：" + issueURL
-		if s.CreateOnly {
-			text = "需求已建单，尚未启动执行：" + issueURL
-		}
 		data, err := json.Marshal(store.OutboundPayload{Text: text, ReplyTo: root})
 		if err != nil {
 			return err

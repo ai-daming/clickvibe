@@ -42,20 +42,20 @@ func TestWebQuoteBrowserFlow(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, r := loadIntakeRecord(t, db, sess.ID)
-			allowed, _ := discussionActions(r, false)
+			allowed := discussionActions(r, false)
 			if !hasAction(allowed, name) {
 				t.Fatalf("quoted current %s, allowed only %v", id, allowed)
 			}
 			stale := r
 			stale.Messages = slices.Clone(r.Messages)
 			stale.Messages[len(stale.Messages)-1].ParentMessageID = v.Messages[1].ID
-			if a, _ := discussionActions(stale, false); hasAction(a, name) {
+			if a := discussionActions(stale, false); hasAction(a, name) {
 				t.Fatalf("stale quote allowed %v", a)
 			}
 			other := r
 			other.Origin = deepCopyOrigin(r.Origin)
 			other.Origin.Connector = "feishu"
-			if a, _ := discussionActions(other, false); hasAction(a, name) {
+			if a := discussionActions(other, false); hasAction(a, name) {
 				t.Fatalf("feishu quote allowed %v", a)
 			}
 			runRecoveryWorker(t, s, g, a)

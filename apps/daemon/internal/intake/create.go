@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -169,7 +170,7 @@ func (s *Service) beginCreate(ctx context.Context, o WorkerOptions, row store.In
 	if err != nil {
 		return err
 	}
-	return s.postCreate(ctx, o, writing, repo, title, payload)
+	return s.postCreate(ctx, o, writing, r, repo, title, payload)
 }
 
 // resumeCreate dispatches the exact journaled payload for an operation that
@@ -220,7 +221,7 @@ func (s *Service) resumeCreate(ctx context.Context, o WorkerOptions, row store.I
 	if err != nil {
 		return err
 	}
-	return s.postCreate(ctx, o, writing, repo, r.CreateTitle, payload)
+	return s.postCreate(ctx, o, writing, r, repo, r.CreateTitle, payload)
 }
 
 // restartCreateScope re-clarifies after the journal's authorization or
@@ -244,14 +245,32 @@ func (s *Service) restartCreateScope(ctx context.Context, row store.IntakeRow, r
 	return err
 }
 
+// The approved draft survives retries. Its labels describe the one create
+// request, never the admission policy of a linked issue.
+func (r record) draftLabels() []string {
+	if r.LeadDraft == nil {
+		return nil
+	}
+	return r.LeadDraft.Labels
+}
+
+func (r record) checkCreatedLabels(labels []string) error {
+	for _, want := range r.draftLabels() {
+		if !slices.ContainsFunc(labels, func(got string) bool { return strings.EqualFold(got, want) }) {
+			return fmt.Errorf("GitHub 未确认建单标签 %s，请核对 Issue 标签", want)
+		}
+	}
+	return nil
+}
+
 // postCreate performs the single POST of one dispatch and settles durably.
 // Clearing the write boundary before the POST is safe only because nothing
 // has been sent: the journal stays and a later due run resumes it.
-func (s *Service) postCreate(ctx context.Context, o WorkerOptions, row store.IntakeRow, repo config.Repo, title, payload string) error {
+func (s *Service) postCreate(ctx context.Context, o WorkerOptions, row store.IntakeRow, pending record, repo config.Repo, title, payload string) error {
 	if !admitting(ctx, o) {
 		return s.releaseUnsentBoundary(ctx, row)
 	}
-	issue, writeErr := o.GitHub.CreateIntakeIssue(ctx, repo, title, payload)
+	issue, writeErr := o.GitHub.CreateIntakeIssue(ctx, repo, title, payload, pending.draftLabels()...)
 	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if writeErr == nil && (issue.Number <= 0 || issue.URL == "") {
@@ -259,15 +278,15 @@ func (s *Service) postCreate(ctx context.Context, o WorkerOptions, row store.Int
 		writeErr = errors.New("GitHub 未返回有效的建单回执")
 	}
 	if writeErr == nil {
+		writeErr = pending.checkCreatedLabels(issue.Labels)
+	}
+	if writeErr == nil {
 		updated, err := s.mutate(settle, row, func(row *store.IntakeRow, r *record) error {
-			finishIssue(row, r, issue.Number, issue.URL)
+			finishIssue(row, r, issue.Number, issue.URL, issue.Labels...)
 			return nil
 		})
 		if err == nil {
-			if settled, unpackErr := unpack(updated); unpackErr == nil && o.Scan != nil &&
-				settled.Origin != nil && settled.Origin.Connector == "web" {
-				o.Scan(repo.Repo)
-			}
+			scanWebIssue(updated, o.Scan)
 		}
 		return err
 	}
@@ -363,6 +382,9 @@ func (s *Service) lookupCreateOutcome(ctx context.Context, o WorkerOptions, row 
 		return s.settleCreateLookup(ctx, marking, err)
 	}
 	if len(found) == 1 && found[0].Number > 0 && found[0].URL != "" {
+		if err := r.checkCreatedLabels(found[0].Labels); err != nil {
+			return s.settleCreateLookup(ctx, marking, err)
+		}
 		return s.bindFoundCreate(ctx, o, marking, r, found[0])
 	}
 	var note string
@@ -386,7 +408,7 @@ func (s *Service) bindFoundCreate(ctx context.Context, o WorkerOptions, row stor
 		if r.Status != statusWriteUnknown || r.Writing || r.CreateMarker != observed.CreateMarker {
 			return store.ErrConflict
 		}
-		finishIssue(row, r, issue.Number, issue.URL)
+		finishIssue(row, r, issue.Number, issue.URL, issue.Labels...)
 		return nil
 	})
 	if err != nil {
@@ -395,10 +417,7 @@ func (s *Service) bindFoundCreate(ctx context.Context, o WorkerOptions, row stor
 		}
 		return err
 	}
-	if settled, unpackErr := unpack(updated); unpackErr == nil && o.Scan != nil &&
-		settled.Origin != nil && settled.Origin.Connector == "web" {
-		o.Scan(settled.Repo)
-	}
+	scanWebIssue(updated, o.Scan)
 	return nil
 }
 

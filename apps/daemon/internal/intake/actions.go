@@ -8,10 +8,10 @@ import (
 )
 
 // discussionActions reports the agent actions allowed for the last user
-// message and whether a create-only (仅建单) decision is permitted.
-func discussionActions(r record, bearer bool) ([]string, bool) {
+// message.
+func discussionActions(r record, bearer bool) []string {
 	if r.Origin == nil || len(r.Messages) == 0 {
-		return nil, false
+		return nil
 	}
 	m := r.Messages[len(r.Messages)-1]
 	if m.Role != intakeagent.RoleUser ||
@@ -19,22 +19,22 @@ func discussionActions(r record, bearer bool) ([]string, bool) {
 		m.MentionsOthers ||
 		r.UnanalyzedInputs <= 0 ||
 		r.Writing {
-		return nil, false
+		return nil
 	}
 
 	actions := []string{"cancel"}
 	if r.DiscussionControlStatus != "" && len(r.Messages) > 1 && len(m.Attachments) == 0 && m.ReplacesMessageID == "" {
 		if r.DiscussionControlStatus == statusPaused {
-			return append(actions, "resume"), false
+			return append(actions, "resume")
 		}
-		return append(actions, "pause"), false
+		return append(actions, "pause")
 	}
 
 	// A requester can ask for implementation after plain Q&A. An active
 	// proposal still requires its own delivery and reply evidence below.
 	if len(r.Messages) > 1 {
 		if len(m.Attachments) > 0 || m.ReplacesMessageID != "" || r.UnanalyzedInputs > 1 {
-			return actions, false
+			return actions
 		}
 	}
 	if r.Proposal.empty() && !r.ExplicitBranch && !r.Preflight {
@@ -75,17 +75,13 @@ func discussionActions(r record, bearer bool) ([]string, bool) {
 		}
 	}
 
-	allowCreateOnly := slices.Contains(actions, "direct") || slices.Contains(actions, "confirm")
-	return actions, allowCreateOnly
+	return actions
 }
 
 // applyAgentAction applies an agent decision inside the CAS transaction.
 func applyAgentAction(r *record, row *store.IntakeRow, result intakeagent.Result) error {
-	actions, allowCreateOnly := discussionActions(*r, row.Owner == "")
+	actions := discussionActions(*r, row.Owner == "")
 	if !slices.Contains(actions, result.Action) {
-		return store.ErrConflict
-	}
-	if result.CreateOnly && !allowCreateOnly {
 		return store.ErrConflict
 	}
 	if len(r.Messages) == 0 {
@@ -123,7 +119,6 @@ func applyAgentAction(r *record, row *store.IntakeRow, result intakeagent.Result
 		r.Pending = pendingSummary
 		r.UnanalyzedInputs = 0
 		r.Status = statusProcessing
-		r.CreateOnly = r.CreateOnly || result.CreateOnly
 		r.authorizeScope(m.ID, m.Actor)
 		row.NextAt = nowMilli()
 		return nil
@@ -148,6 +143,5 @@ func applyAgentAction(r *record, row *store.IntakeRow, result intakeagent.Result
 		SentAt:          m.SentAt,
 		ParentMessageID: m.ParentMessageID,
 		Revision:        r.Revision,
-		CreateOnly:      result.CreateOnly,
 	}, row.Owner == "", true)
 }

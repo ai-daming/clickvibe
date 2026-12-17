@@ -79,7 +79,7 @@ func TestFindIntakeIssuesMatchesExactStandaloneLines(t *testing.T) {
 	longBody := strings.Repeat("filler ", 120) + "\n" + intakeFixtureMarker
 	evidence := "[" +
 		intakeIssueFixture(9, "closed", longBody) + "," +
-		intakeIssueFixture(7, "open", "intro\n\n"+intakeFixtureMarker+"\n\noutro") + "," +
+		strings.TrimSuffix(intakeIssueFixture(7, "open", "intro\n\n"+intakeFixtureMarker+"\n\noutro"), "}") + `,"labels":[{"name":"clickvibe:ignore"}]},` +
 		`{"number":5,"state":"open","title":"inline only","body":"prefix ` + intakeFixtureMarker + ` suffix"}` + "," +
 		intakePRIssueFixture(4, "open", intakeFixtureMarker) + "]"
 	intakeMarkerGH(t, counter, evidence)
@@ -90,6 +90,9 @@ func TestFindIntakeIssuesMatchesExactStandaloneLines(t *testing.T) {
 	}
 	if len(got) != 2 || got[0].Number != 9 || got[1].Number != 7 {
 		t.Fatalf("unexpected matches: %+v", got)
+	}
+	if len(got[1].Labels) != 1 || got[1].Labels[0] != "clickvibe:ignore" {
+		t.Fatalf("reconciliation lost confirmed labels: %v", got[1].Labels)
 	}
 	if got[0].State != "closed" || got[1].State != "open" {
 		t.Fatalf("lookup must cover open and closed: %+v", got)

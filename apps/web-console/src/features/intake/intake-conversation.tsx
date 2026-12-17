@@ -4,6 +4,7 @@ import { useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { redactSecrets, toSingleLine } from '@/lib/api-error'
 import { type MaterialSummary, materialContentUrl, type Run, type Session } from './intake-api'
+import type { ActionInputOptions } from './intake-inputs'
 import { describeMaterialState } from './intake-materials'
 import {
   MaterialPreviewModal,
@@ -13,7 +14,7 @@ import {
 } from './material-preview'
 
 const ACTION_LABELS: Record<string, string> = {
-  confirm: '确认并实施',
+  confirm: '确认建单',
   approve_issue_edit: '确认正文修改',
   pause: '暂停',
   cancel: '取消',
@@ -139,11 +140,6 @@ function attachmentStateChip(material: MaterialSummary | undefined) {
   )
 }
 
-export interface IntakeActionOptions {
-  createOnly?: boolean
-  publishMaterialIds?: string[]
-}
-
 export function IntakeConversation({
   session,
   disabled,
@@ -156,7 +152,7 @@ export function IntakeConversation({
   session: Session
   disabled: boolean
   materials: Record<string, MaterialSummary>
-  onAction: (kind: string, options?: IntakeActionOptions) => void
+  onAction: (kind: string, options?: ActionInputOptions) => void
   onQuote: (messageId: string) => void
   onCorrect: (messageId: string) => void
   onSelect: (messageId: string) => void
@@ -178,9 +174,7 @@ export function IntakeConversation({
     linked && session.spec_status === 'pending'
       ? session.unanalyzed_inputs
         ? 'Lead 正在处理补充'
-        : session.create_only
-          ? null
-          : '等待准入和依赖核对'
+        : null
       : specStatusText(session.spec_status)
   const terminal = TERMINAL.has(session.status)
   const actionDisabled = (a: string) => disabled || (terminal && a !== 'approve_issue_edit')
@@ -210,12 +204,6 @@ export function IntakeConversation({
       <div role="status" className="text-sm font-medium text-foreground">
         {statusText(session.status)}
       </div>
-
-      {session.create_only ? (
-        <p className="rounded border border-border bg-muted px-2 py-1 text-xs text-muted-foreground">
-          本会话只建单，不进入实施
-        </p>
-      ) : null}
 
       {specStatus || specSummary || session.spec_question ? (
         <div className="flex flex-col gap-1 rounded border border-border bg-muted p-2 text-sm">
@@ -469,37 +457,17 @@ export function IntakeConversation({
 
       {actions.length > 0 ? (
         <div className="flex flex-wrap gap-2">
-          {actions.map((a) =>
-            a === 'confirm' ? (
-              <div key={a} className="flex flex-wrap gap-2">
-                <Button
-                  disabled={actionDisabled(a)}
-                  data-action-kind={a}
-                  onClick={() => onAction(a, { publishMaterialIds })}
-                >
-                  {ACTION_LABELS[a]}
-                </Button>
-                <Button
-                  variant="outline"
-                  disabled={actionDisabled(a)}
-                  data-action-kind={a}
-                  onClick={() => onAction(a, { createOnly: true, publishMaterialIds })}
-                >
-                  只建单
-                </Button>
-              </div>
-            ) : (
-              <Button
-                key={a}
-                variant={a === 'approve_issue_edit' ? 'default' : 'outline'}
-                disabled={actionDisabled(a)}
-                data-action-kind={a}
-                onClick={() => onAction(a)}
-              >
-                {ACTION_LABELS[a]}
-              </Button>
-            ),
-          )}
+          {actions.map((a) => (
+            <Button
+              key={a}
+              variant={a === 'confirm' || a === 'approve_issue_edit' ? 'default' : 'outline'}
+              disabled={actionDisabled(a)}
+              data-action-kind={a}
+              onClick={() => onAction(a, a === 'confirm' ? { publishMaterialIds } : undefined)}
+            >
+              {ACTION_LABELS[a]}
+            </Button>
+          ))}
         </div>
       ) : null}
 

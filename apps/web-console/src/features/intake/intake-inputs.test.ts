@@ -56,12 +56,11 @@ describe('intake input builders', () => {
     expect(blank.decisions).toBeUndefined()
   })
 
-  it('builds formal action inputs bound to the current revision with an optional create-only scope', () => {
-    expect(buildActionInput(session, 'confirm', 'a1', { createOnly: true })).toEqual({
+  it('builds formal action inputs bound to the current revision', () => {
+    expect(buildActionInput(session, 'confirm', 'a1')).toEqual({
       id: 'a1',
       kind: 'confirm',
       revision: 4,
-      create_only: true,
     } satisfies Input)
     const plain = buildActionInput(session, 'approve_issue_edit', 'a2')
     expect(plain).toEqual({ id: 'a2', kind: 'approve_issue_edit', revision: 4 })
