@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -154,15 +155,14 @@ func Admits(repo config.Repo, is Issue) bool {
 	if repo.RequiredLabel != "" && !hasLabel(is.Labels, repo.RequiredLabel) {
 		return false
 	}
-	for _, want := range [...]string{"clickvibe:ignore", "clickvibe:ignored", "draft", "wontfix", "question"} {
+	for _, want := range [...]string{issue.IgnoreLabel, "clickvibe:ignored", "draft", "wontfix", "question"} {
 		if hasLabel(is.Labels, want) {
 			return false
 		}
 	}
 
 	title := strings.ToLower(is.Title)
-	return !strings.HasPrefix(title, "[wip]") && !strings.HasPrefix(title, "[draft]") &&
-		!strings.Contains(is.Body, "<!-- clickvibe:ignore -->")
+	return !strings.HasPrefix(title, "[wip]") && !strings.HasPrefix(title, "[draft]")
 }
 
 func hasLabel(labels []string, want string) bool {
@@ -382,7 +382,12 @@ func (s *Scanner) Scan(ctx context.Context, repo config.Repo) error {
 
 	var unblockIDs []string
 	for _, wt := range waiting {
-		if _, refreshed := admitted[wt.IssueKey]; repo.RequireSpec && refreshed {
+		if _, ignored := deferred[wt.IssueKey]; ignored {
+			continue
+		}
+		// Re-admission refreshes dependencies in CommitDiscovery. Never undo
+		// that decision using a waiting task's pre-scan dependencies.
+		if _, refreshed := admitted[wt.IssueKey]; refreshed && (repo.RequireSpec || slices.Contains(prevDeferred, wt.IssueKey)) {
 			continue
 		}
 		if s.depsSatisfied(ctx, repo, wt.IssueKey, wt.DependsOn, &checks) {

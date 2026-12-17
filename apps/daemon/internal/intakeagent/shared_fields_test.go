@@ -123,7 +123,7 @@ func TestArtifactFeedbackValidationAcceptsOnlyCorrectionOrReply(t *testing.T) {
 		{MaterialIDs: []string{"mat_1"}},
 		{Investigate: true, Reply: "需要查"},
 		{SearchIssues: true, Reply: "查一下"},
-		{CreateOnly: true, Reply: "只建单"},
+		{Draft: &Draft{Labels: []string{"clickvibe:ignore"}}, Reply: "只建单"},
 		{Design: &SpecResult{}, Reply: "出方案"},
 		{PreflightEvidence: []PreflightEvidence{{Path: "a", Fact: "b"}}, Reply: "r"},
 	} {

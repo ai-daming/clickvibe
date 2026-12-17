@@ -128,7 +128,7 @@ func (c *Client) FindIntakeIssuesForReconciliation(ctx context.Context, repo con
 			return nil, fmt.Errorf("intake marker lookup: GitHub returned a marker match outside the target repository")
 		}
 		results = append(results, IntakeIssue{
-			Number: row.Number, Title: row.Title, State: row.State, Body: row.Body,
+			Number: row.Number, Title: row.Title, State: row.State, Body: row.Body, Labels: labelNames(row.Labels),
 			URL: fmt.Sprintf("https://github.com/%s/issues/%d", repo.Repo, row.Number),
 		})
 	}
@@ -188,5 +188,5 @@ func toIntakeIssue(repo config.Repo, row issuePayload) IntakeIssue {
 		body = body[:600]
 	}
 	return IntakeIssue{Number: row.Number, Title: row.Title, URL: fmt.Sprintf("https://github.com/%s/issues/%d", repo.Repo, row.Number),
-		Body: string(body), State: row.State}
+		Body: string(body), State: row.State, Labels: labelNames(row.Labels)}
 }

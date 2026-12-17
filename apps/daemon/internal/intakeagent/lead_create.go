@@ -15,7 +15,6 @@ type leadCreateArg struct {
 	Difference     string `json:"difference"`
 	Source         int    `json:"source_turn"`
 	DuplicateIssue *int   `json:"duplicate_issue"`
-	Only           bool   `json:"create_only"`
 }
 
 // applyDraftArg applies Lead draft values with a bounded

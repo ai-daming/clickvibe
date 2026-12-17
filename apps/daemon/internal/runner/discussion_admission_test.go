@@ -60,7 +60,7 @@ func TestDiscussionLeadAdmission(t *testing.T) {
 							return err
 						}
 					}
-					return tx.BindIssue(task.IssueKey, "topic", 1, false, false)
+					return tx.BindIssue(task.IssueKey, "topic", 1, false)
 				})
 				if err != nil {
 					t.Fatal(err)

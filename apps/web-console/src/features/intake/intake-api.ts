@@ -28,7 +28,6 @@ export interface Session {
   spec_status?: string
   spec_summary?: string
   spec_question?: string
-  create_only?: boolean
   issue_key?: string
   issue_url?: string
   error?: string
@@ -37,15 +36,31 @@ export interface Session {
 
 const TERMINAL = new Set(['completed', 'cancelled'])
 
+// Idle linked discussions use the existing task stream. Re-read the
+// session on admission rather than treating an event as the source of truth.
+export function isLinkedTaskUpdate(message: { event: string; data: string }, issueKey: string) {
+  if (message.event !== 'task.updated') return false
+  try {
+    const task: unknown = JSON.parse(message.data)
+    return (
+      typeof task === 'object' &&
+      task !== null &&
+      'issue_key' in task &&
+      typeof task.issue_key === 'string' &&
+      task.issue_key.toLowerCase() === issueKey.toLowerCase()
+    )
+  } catch {
+    return false
+  }
+}
+
 export function intakeRefreshInterval(session?: Session) {
   if (!session) return false
   if (!TERMINAL.has(session.status)) return 2000
-  if (session.create_only && !session.spec_enabled && session.spec_status === 'pending') {
+  if (!session.spec_enabled && session.spec_status === 'pending') {
     return session.unanalyzed_inputs ? 2000 : false
   }
-  return session.spec_status === 'pending' ||
-    session.spec_status === 'analyzing' ||
-    (session.spec_status === 'ready' && !session.create_only)
+  return session.spec_status === 'pending' || session.spec_status === 'analyzing' || session.spec_status === 'ready'
     ? 2000
     : false
 }
@@ -113,7 +128,6 @@ export interface Input {
   parent_message_id?: string
   replaces_message_id?: string
   decisions?: InputDecision[]
-  create_only?: boolean
   publish_material_ids?: string[]
   attachments?: InputAttachment[]
 }

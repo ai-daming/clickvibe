@@ -174,7 +174,7 @@ func (service *Service) routeSupplement(ctx context.Context, tx *store.Tx, rec *
 		rec.UnanalyzedInputs++
 		return tx.QueueSupplement(rec.IssueKey, rec.ID, input.ID, linkedSupplementText(input))
 	}
-	return tx.BindSpec(rec.IssueKey, rec.ID, rec.SpecRevision, rec.CreateOnly)
+	return tx.BindSpec(rec.IssueKey, rec.ID, rec.SpecRevision)
 }
 
 func linkedSupplementText(input Input) string {

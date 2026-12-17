@@ -283,7 +283,6 @@ func (s *Service) Start(ctx context.Context, owner, key string, req Create) (Ses
 			Branch:  repo.BaseBranch,
 			Pending: pendingDiscussion,
 		}
-		r.CreateOnly = input.CreateOnly
 		r.markMaterialVersions(input)
 		branch, selected, malformed := intakeagent.ParseTargetBranch(input.Text)
 		if malformed {

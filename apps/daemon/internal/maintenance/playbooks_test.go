@@ -170,8 +170,6 @@ func TestRenderRejectsInvalidRequests(t *testing.T) {
 		}, "extra_constraints[0]"},
 		{"Unicode line separator", func(r *maintenance.Request) { r.NonGoals = []string{"ok\u2028# heading"} }, "non_goals[0]"},
 		{"Unicode paragraph separator", func(r *maintenance.Request) { r.NonGoals = []string{"ok\u2029# heading"} }, "non_goals[0]"},
-		{"opt-out with backticks", func(r *maintenance.Request) { r.TargetScope = "`<!-- clickvibe:ignore -->`" }, "target_scope"},
-		{"opt-out in option", func(r *maintenance.Request) { r.ExtraConstraints = []string{"prefix <!-- CLICKVIBE:IGNORE -->"} }, "extra_constraints[0]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := maintenance.Request{Repo: "owner/repo", PlaybookID: "prune-code", TargetScope: "path"}
@@ -250,4 +248,13 @@ func jsonObject(t *testing.T, value any) map[string]any {
 		t.Fatal(err)
 	}
 	return result
+}
+
+func TestLegacyIgnoreCommentIsLiteral(t *testing.T) {
+	for _, marker := range []string{"<!-- clickvibe:ignore -->", "<!-- CLICKVIBE:IGNORE -->"} {
+		draft := render(t, maintenance.Request{Repo: "owner/repo", PlaybookID: "prune-code", TargetScope: marker, ExtraConstraints: []string{marker}})
+		if !strings.Contains(draft.Body, marker) {
+			t.Fatal("literal comment lost")
+		}
+	}
 }

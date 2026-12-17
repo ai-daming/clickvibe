@@ -19,4 +19,4 @@ Use the existing conversation, screenshots, files and repository to answer the q
 
 ## Agree on the scope
 
-Explain a proposed change in plain language. The requester can keep discussing it, ask to create an Issue only, or authorize implementation. A previously displayed proposal can be referenced in follow-up questions without giving permission to act. Check corrections, quoted replies, and who is speaking before requesting a business action.
+Explain a proposed change in plain language. Creating an Issue starts normal project processing. Include the `clickvibe:ignore` label at creation only when the requester explicitly asks to defer work. A previously displayed proposal can be referenced in follow-up questions without giving permission to act. Check corrections, quoted replies, and who is speaking before requesting a business action.

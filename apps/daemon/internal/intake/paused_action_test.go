@@ -29,7 +29,7 @@ func TestPausedDiscussionAction(t *testing.T) {
 			t.Fatal(err)
 		}
 		row, r := loadIntakeRecord(t, db, session.ID)
-		actions, _ := discussionActions(r, true)
+		actions := discussionActions(r, true)
 		if !slices.Contains(actions, "resume") || slices.Contains(actions, "direct") || slices.Contains(actions, "confirm") {
 			t.Fatalf("actions = %v", actions)
 		}

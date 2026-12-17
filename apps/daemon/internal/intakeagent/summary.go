@@ -179,14 +179,10 @@ func applyTool(ctx context.Context, res *Result, req Request, call toolCall) err
 			if *arg.DuplicateIssue < 0 {
 				return errors.New("negative duplicate_issue")
 			}
-			if arg.Only && !req.CreateOnlyAllowed {
-				return errors.New("issue-only action unavailable")
-			}
 			draft, err := applyDraftArg(req, res, arg.Draft, arg.Difference, arg.Source)
 			if err != nil {
 				return err
 			}
-			res.CreateOnly = arg.Only
 			res.Intent, res.Draft = IntentComplete, &draft
 			res.DuplicateIssue = *arg.DuplicateIssue
 		} else if err := parseBoundedJSON(call.args, &struct{}{}); err != nil {

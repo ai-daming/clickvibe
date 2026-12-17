@@ -10,6 +10,7 @@ import {
   type Input,
   type InputDecision,
   intakeRefreshInterval,
+  isLinkedTaskUpdate,
   listSessionMaterials,
   type MaterialSummary,
   type Session,
@@ -34,18 +35,23 @@ export function IntakeDetail({ id }: { id: string }) {
   })
 
   const session = detail.data
+  const waitingIssue = session?.spec_status === 'pending' && !session.spec_enabled ? session.issue_key : undefined
   const messages = Array.isArray(session?.messages) ? session.messages : []
 
   useEffect(
     () =>
       subscribeToEvents(
-        () => {},
+        (message) => {
+          if (waitingIssue && isLinkedTaskUpdate(message, waitingIssue)) {
+            void queryClient.invalidateQueries({ queryKey: ['intake', id] })
+          }
+        },
         () => {
           queryClient.invalidateQueries({ queryKey: ['intake', id] })
           queryClient.invalidateQueries({ queryKey: ['intake-materials', id] })
         },
       ),
-    [id, queryClient],
+    [id, queryClient, waitingIssue],
   )
 
   const materialsQuery = useQuery({

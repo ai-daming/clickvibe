@@ -97,7 +97,7 @@ func (s *Service) prepareAuthorizedDraft(ctx context.Context, o WorkerOptions, r
 	req.Observe = obs.receive
 	res, reads, err := s.discussLead(ctx, o, row, r, repo, req)
 	create := res.Action == "confirm"
-	if err == nil && ((create && (res.DecisionMessageID != r.ApprovedID || res.CreateOnly)) || (!create && (res.Action != "" || (res.Reply == "" && len(res.Artifacts) == 0) || res.Draft != nil))) {
+	if err == nil && ((create && res.DecisionMessageID != r.ApprovedID) || (!create && (res.Action != "" || (res.Reply == "" && len(res.Artifacts) == 0) || res.Draft != nil))) {
 		err = errors.New("Lead 未提交有效的建单草稿")
 	}
 	row = s.finishRun(ctx, row, obs, err)

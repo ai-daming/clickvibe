@@ -19,7 +19,7 @@ type IssueClient interface {
 	// creation. errors.Is(err, github.ErrIntakeIssueUnsent) positively proves
 	// the request never began and is the only typed basis for one automatic
 	// retry; every other outcome is ambiguous and must reconcile first.
-	CreateIntakeIssue(context.Context, config.Repo, string, string) (codehost.CreatedIssue, error)
+	CreateIntakeIssue(context.Context, config.Repo, string, string, ...string) (codehost.CreatedIssue, error)
 	// FindIntakeIssuesForReconciliation is the bounded pure marker lookup for
 	// unknown create outcomes. It is only ever called from unknown-create
 	// recovery with the exact recorded repository, marker and dispatch time.
@@ -176,7 +176,7 @@ func (s *Service) mutateTx(ctx context.Context, expected store.IntakeRow, update
 			}
 			if !wasLinked && r.IssueKey != "" {
 				r.SpecRevision = max(1, r.SpecRevision)
-				err := tx.BindIssue(r.IssueKey, r.ID, r.SpecRevision, r.CreateOnly, r.SpecEnabled)
+				err := tx.BindIssue(r.IssueKey, r.ID, r.SpecRevision, r.SpecEnabled)
 				if r.IssueReused && errors.Is(err, store.ErrConflict) {
 					resetReusedIssue(&r, &row)
 				} else if err != nil {
@@ -185,9 +185,6 @@ func (s *Service) mutateTx(ctx context.Context, expected store.IntakeRow, update
 					r.SpecStatus = store.SpecPending
 					r.SpecSummary = "已关联 Issue，等待准入和依赖核对，尚未启动实施。"
 					if !r.SpecEnabled {
-						if r.CreateOnly {
-							r.SpecSummary = "仅建单，未启动实施。"
-						}
 						for _, item := range pending {
 							if err := tx.QueueSupplement(r.IssueKey, r.ID, item.Input.ID, linkedSupplementText(item.Input)); err != nil {
 								return err

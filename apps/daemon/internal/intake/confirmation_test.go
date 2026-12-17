@@ -22,7 +22,7 @@ func confirmRecordedReply(t *testing.T, s *Service, id string) {
 		t.Fatal("text bypassed the agent")
 	}
 	m := r.Messages[len(r.Messages)-1]
-	allowed, _ := discussionActions(r, row.Owner == "")
+	allowed := discussionActions(r, row.Owner == "")
 	if !slices.Contains(allowed, "confirm") {
 		t.Fatalf("no confirm action: %v", allowed)
 	}

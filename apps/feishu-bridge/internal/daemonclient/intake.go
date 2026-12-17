@@ -56,12 +56,9 @@ type IntakeInput struct {
 	// ArtifactID names the intake material an artifact_receipt input
 	// reports about; DeliveryState is its transport outcome. Optional;
 	// payloads without an artifact receipt omit both.
-	ArtifactID    string `json:"artifact_id,omitempty"`
-	DeliveryState string `json:"delivery_state,omitempty"`
-	// CreateOnly marks a confirm that only creates the Issue without
-	// starting execution. Optional; ordinary inputs omit it.
-	CreateOnly     bool `json:"create_only,omitempty"`
-	MentionsOthers bool `json:"mentions_others,omitempty"`
+	ArtifactID     string `json:"artifact_id,omitempty"`
+	DeliveryState  string `json:"delivery_state,omitempty"`
+	MentionsOthers bool   `json:"mentions_others,omitempty"`
 	// ParentMessageID carries the Feishu reply/quote target of the source
 	// message as platform-side quote evidence. An ordinary thread reply
 	// answers the routed topic root itself, so senders normalize that case to
@@ -91,26 +88,23 @@ type IntakeMessage struct {
 // data may be omitted by the daemon; callers must default missing arrays to
 // empty and render the server-provided status.
 type IntakeSession struct {
-	ID          string          `json:"id"`
-	Repo        string          `json:"repo"`
-	Revision    int64           `json:"revision"`
-	Status      string          `json:"status"`
-	Origin      *IntakeOrigin   `json:"origin,omitempty"`
-	Messages    []IntakeMessage `json:"messages,omitempty"`
-	Actions     []string        `json:"actions,omitempty"`
-	DeliveryID  string          `json:"delivery_id,omitempty"`
-	IssueKey    string          `json:"issue_key,omitempty"`
-	IssueURL    string          `json:"issue_url,omitempty"`
-	IssueReused bool            `json:"issue_reused,omitempty"`
-	Error       string          `json:"error,omitempty"`
-	// Spec negotiation fields (requirement-spec phase). CreateOnly marks a
-	// session that only collects and never self-creates an Issue.
-	SpecStatus    string `json:"spec_status,omitempty"`
-	SpecSummary   string `json:"spec_summary,omitempty"`
-	SpecQuestion  string `json:"spec_question,omitempty"`
-	CreateOnly    bool   `json:"create_only,omitempty"`
-	SpecRevision  int64  `json:"spec_revision,omitempty"`
-	ScopeRevision int64  `json:"scope_revision,omitempty"`
+	ID            string          `json:"id"`
+	Repo          string          `json:"repo"`
+	Revision      int64           `json:"revision"`
+	Status        string          `json:"status"`
+	Origin        *IntakeOrigin   `json:"origin,omitempty"`
+	Messages      []IntakeMessage `json:"messages,omitempty"`
+	Actions       []string        `json:"actions,omitempty"`
+	DeliveryID    string          `json:"delivery_id,omitempty"`
+	IssueKey      string          `json:"issue_key,omitempty"`
+	IssueURL      string          `json:"issue_url,omitempty"`
+	IssueReused   bool            `json:"issue_reused,omitempty"`
+	Error         string          `json:"error,omitempty"`
+	SpecStatus    string          `json:"spec_status,omitempty"`
+	SpecSummary   string          `json:"spec_summary,omitempty"`
+	SpecQuestion  string          `json:"spec_question,omitempty"`
+	SpecRevision  int64           `json:"spec_revision,omitempty"`
+	ScopeRevision int64           `json:"scope_revision,omitempty"`
 }
 
 // CreateIntake starts a new intake session for repo on behalf of origin,

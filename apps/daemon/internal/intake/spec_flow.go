@@ -271,11 +271,7 @@ func (service *Service) finishSpec(ctx context.Context, job store.SpecJob, resul
 			rec.IssueEdit = edit
 		}
 		if result.Status == store.SpecReady {
-			if rec.CreateOnly {
-				text += "\n仅建单，未启动实施。"
-			} else {
-				text += "\n规格已就绪，按项目策略排队。"
-			}
+			text += "\n规格已就绪，按项目策略排队。"
 		}
 		rec.UnanalyzedInputs = 0
 		rec.clearOffer()

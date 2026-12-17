@@ -30,7 +30,7 @@ func TestSpecDiscoveryAndReceipt(t *testing.T) {
 				}
 			}
 			bind := func() {
-				if err := db.Change(ctx, func(tx *Tx) error { return tx.BindSpec(key, "source", 3, false) }); err != nil {
+				if err := db.Change(ctx, func(tx *Tx) error { return tx.BindSpec(key, "source", 3) }); err != nil {
 					t.Error(err)
 				}
 			}
@@ -61,10 +61,10 @@ func TestSpecDiscoveryAndReceipt(t *testing.T) {
 			if _, ok, err := db.ClaimSpec(ctx, repo); ok || err != nil {
 				t.Fatalf("claimed twice: %v %v", ok, err)
 			}
-			if err := db.Change(ctx, func(tx *Tx) error { return tx.BindSpec(key, "other", 4, false) }); !errors.Is(err, ErrConflict) {
+			if err := db.Change(ctx, func(tx *Tx) error { return tx.BindSpec(key, "other", 4) }); !errors.Is(err, ErrConflict) {
 				t.Fatalf("foreign origin: %v", err)
 			}
-			if err := db.Change(ctx, func(tx *Tx) error { return tx.BindSpec(key, "source", 4, false) }); err != nil {
+			if err := db.Change(ctx, func(tx *Tx) error { return tx.BindSpec(key, "source", 4) }); err != nil {
 				t.Fatal(err)
 			}
 			result := SpecResult{Status: SpecReady, BaseSHA: "abc", IssueDigest: "digest", Specification: "verify the original screen"}
@@ -89,7 +89,7 @@ func TestSpecDiscoveryAndReceipt(t *testing.T) {
 	}
 }
 
-func TestSpecWaitingAndCreateOnlySurviveRestart(t *testing.T) {
+func TestSpecWaitingAndDeferralSurviveRestart(t *testing.T) {
 	ctx := t.Context()
 	path := t.TempDir() + "/spec.sqlite"
 	db, err := Open(path, 25)
@@ -110,7 +110,7 @@ func TestSpecWaitingAndCreateOnlySurviveRestart(t *testing.T) {
 	if err := db.CommitDiscovery(ctx, repo, now, tasks, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Change(ctx, func(tx *Tx) error { return tx.BindSpec(repo+"#2", "source", 1, true) }); err != nil {
+	if err := db.Change(ctx, func(tx *Tx) error { return tx.BindSpec(repo+"#2", "source", 1) }); err != nil {
 		t.Fatal(err)
 	}
 	old, ok, err := db.ClaimSpec(ctx, repo)
@@ -133,11 +133,27 @@ func TestSpecWaitingAndCreateOnlySurviveRestart(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := db.CommitDiscovery(ctx, repo, now, nil, []string{repo + "#2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(path, 25)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if task, ok, err := db.Claim(ctx, 1, []string{repo}); !ok || err != nil || task.IssueNumber != 3 {
-		t.Fatalf("create only bypassed or waiting occupied slot: %+v %v", task, err)
+		t.Fatalf("deferral bypassed or waiting occupied slot: %+v %v", task, err)
 	}
 	if _, ok, err := db.Claim(ctx, 2, []string{repo}); err != nil || ok {
-		t.Fatalf("create only started: %v %v", ok, err)
+		t.Fatalf("deferred task started: %v %v", ok, err)
+	}
+	if err := db.CommitDiscovery(ctx, repo, now, tasks[1:2], nil); err != nil {
+		t.Fatal(err)
+	}
+	if task, ok, err := db.Claim(ctx, 2, []string{repo}); err != nil || !ok || task.IssueNumber != 2 {
+		t.Fatalf("re-admit ready spec: %+v %v %v", task, ok, err)
 	}
 }
 

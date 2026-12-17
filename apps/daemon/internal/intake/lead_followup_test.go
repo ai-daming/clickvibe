@@ -129,7 +129,7 @@ func TestLeadDirectAfterPlainDiscussionExcludesStaleInput(t *testing.T) {
 		{Role: intakeagent.RoleAssistant, ID: "a", SentAt: 2},
 		{Role: intakeagent.RoleUser, ID: "request", Actor: "owner", SentAt: 3},
 	}}}
-	if a, _ := discussionActions(r, true); !hasAction(a, "direct") {
+	if a := discussionActions(r, true); !hasAction(a, "direct") {
 		t.Fatalf("no direct action: %v", a)
 	}
 	for _, change := range []func(*record){
@@ -145,7 +145,7 @@ func TestLeadDirectAfterPlainDiscussionExcludesStaleInput(t *testing.T) {
 		c := r
 		c.Messages = append([]Message(nil), r.Messages...)
 		change(&c)
-		if a, _ := discussionActions(c, true); hasAction(a, "direct") || hasAction(a, "confirm") {
+		if a := discussionActions(c, true); hasAction(a, "direct") || hasAction(a, "confirm") {
 			t.Fatalf("unsafe action: %+v %v", c.Messages[2], a)
 		}
 	}

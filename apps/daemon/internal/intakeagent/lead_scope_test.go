@@ -60,16 +60,13 @@ func TestLeadScopeIsolation(t *testing.T) {
 		t.Fatalf("appending turn changed path: got %q want %q", got, base)
 	}
 
-	// Action availability and CreateOnlyAllowed are turn-level gates, not
-	// workspace identity: switching direct to confirm/cancel or toggling
-	// CreateOnlyAllowed must reuse the same prepared checkout.
+	// Action availability must not change the prepared checkout.
 	for _, tc := range []struct {
 		name   string
 		mutate func(*Request)
 	}{
 		{"actions_confirm", func(r *Request) { r.Actions = []string{"confirm"} }},
 		{"actions_cancel", func(r *Request) { r.Actions = []string{"cancel"} }},
-		{"create_only_allowed", func(r *Request) { r.CreateOnlyAllowed = true }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := cloneReq(req)

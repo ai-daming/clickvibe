@@ -191,39 +191,38 @@ describe('intake conversation rendering', () => {
     expect(parsing).toContain('解析中')
   })
 
-  it('renders the spec panel with status, summary, question and create-only mode', () => {
+  it('renders the spec panel with status, summary, question', () => {
     const session = baseSession({
       spec_status: 'question',
       spec_summary: '修复登录超时',
       spec_question: '超时阈值是多少秒？',
-      create_only: true,
     })
     const html = render(session)
     expect(html).toContain('等待补充')
     expect(html).toContain('修复登录超时')
     expect(html).toContain('超时阈值是多少秒？')
     expect(html).toContain('请直接在下方输入框补充')
-    expect(html).toContain('只建单，不进入实施')
+    expect(html).not.toContain('只建单，不进入实施')
   })
 
   it('hides the spec panel for legacy sessions without spec fields', () => {
     expect(render(baseSession())).not.toContain('规格摘要')
   })
 
-  it('offers the formal diff approval action and both confirm scopes', () => {
+  it('offers the formal diff approval action and one confirm action', () => {
     const html = render(baseSession({ spec_enabled: true, actions: ['confirm', 'approve_issue_edit', 'pause'] }))
     expect(html).toContain('确认正文修改')
     expect(html).toContain('确认并实施')
-    expect(html).toContain('只建单')
+    expect(html).not.toContain('只建单')
     expect(html).toContain('暂停')
     expect(html).toContain('data-action-kind="approve_issue_edit"')
   })
 
-  it('offers both execution choices without requiring a design and identifies the Lead', () => {
+  it('offers one confirm action without requiring a design and identifies the Lead', () => {
     const topic = render(
       baseSession({ spec_enabled: false, messages: [{ id: 'm1', role: 'assistant', text: '你想保留编号吗？' }] }),
     )
-    expect(topic).toContain('只建单')
+    expect(topic).not.toContain('只建单')
     expect(topic).toContain('确认并实施')
     expect(topic).toContain('Lead')
     expect(topic).not.toContain('确认建单')
@@ -355,16 +354,15 @@ describe('material kind classification', () => {
   })
 })
 
-it('does not offer work or label a settled issue-only conversation as pending design', () => {
+it('does not offer work or label a settled linked conversation as pending design', () => {
   const idle = baseSession({
     status: 'completed',
     actions: [],
     spec_status: 'pending',
-    create_only: true,
-    spec_summary: '仅建单，未启动实施。',
+    spec_summary: '已关联',
   })
   const html = render(idle)
-  expect(html).toContain('本会话只建单')
+  expect(html).not.toContain('本会话只建单')
   expect(html).not.toContain('待处理')
   expect(html).not.toContain('规格摘要')
   expect(render({ ...idle, unanalyzed_inputs: 1 })).toContain('Lead 正在处理补充')

@@ -11,7 +11,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
-func TestLinkedIntakeCreateOnly(t *testing.T) {
+func TestIntakePreservesMentionsBeforeLink(t *testing.T) {
 	db, _ := openIntakeStore(t)
 	s := New(db, testResolve)
 	session, err := s.Start(t.Context(), "", "", Create{
@@ -19,10 +19,10 @@ func TestLinkedIntakeCreateOnly(t *testing.T) {
 		Origin: &Origin{
 			Connector: "feishu:bot", Conversation: "conv-1", Requester: "requester",
 		},
-		Input: Input{ID: "linked", Kind: "message", Text: "请处理", MentionsOthers: true, CreateOnly: true},
+		Input: Input{ID: "linked", Kind: "message", Text: "请处理", MentionsOthers: true},
 	})
 	if err != nil {
-		t.Fatalf("start create-only without spec: %v", err)
+		t.Fatalf("start without spec: %v", err)
 	}
 	_, r := loadIntakeRecord(t, db, session.ID)
 	count, mentions := 0, false
@@ -33,8 +33,8 @@ func TestLinkedIntakeCreateOnly(t *testing.T) {
 	if count != 1 || !mentions {
 		t.Fatalf("messages = %+v, want one message with MentionsOthers saved", r.Messages)
 	}
-	if !r.CreateOnly {
-		t.Fatal("CreateOnly = false, want true")
+	if actions := discussionActions(r, true); len(actions) != 0 {
+		t.Fatalf("mentions must not authorize actions, got %v", actions)
 	}
 }
 

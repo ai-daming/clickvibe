@@ -49,7 +49,7 @@ func TestIssueBindingClaimHandoff(t *testing.T) {
 	}
 
 	if err := db.Change(ctx, func(tx *Tx) error {
-		if err := tx.BindIssue(key, "s", 1, false, false); err != nil {
+		if err := tx.BindIssue(key, "s", 1, false); err != nil {
 			return err
 		}
 		if err := tx.QueueSupplement(key, "s", "m1", "hello"); err != nil {
@@ -99,6 +99,7 @@ func TestIssueBindingUpgrade(t *testing.T) {
 	}
 	if _, err := db.db.Exec(`DROP TABLE issue_supplements;
 DROP TABLE issue_bindings;
+ALTER TABLE task_specs ADD COLUMN create_only INTEGER NOT NULL DEFAULT 0;
 INSERT INTO task_specs(issue_key,intake_id,create_only,status) VALUES('acme/repo#1','old-spec',1,'analyzing');
 INSERT INTO intake_sessions(id,owner,connector,conversation,repo,status,next_at,data) VALUES('old-topic','','feishu:bot','thread','acme/repo','completed',0,'{"issue_key":"acme/repo#2","create_only":true}');
 PRAGMA user_version=40;`); err != nil {
@@ -122,8 +123,8 @@ PRAGMA user_version=40;`); err != nil {
 			if err != nil {
 				t.Fatalf("round %d: ReadIssueBinding(%q): %v", round, key, err)
 			}
-			if binding.IntakeID != wantIntakeID || !binding.CreateOnly {
-				t.Errorf("round %d: ReadIssueBinding(%q) = %+v, want IntakeID %q CreateOnly true", round, key, binding, wantIntakeID)
+			if binding.IntakeID != wantIntakeID || binding.Admitted || binding.RequireSpec != (key == "acme/repo#1") {
+				t.Errorf("round %d: ReadIssueBinding(%q) = %+v, want IntakeID %q not admitted and correct spec policy", round, key, binding, wantIntakeID)
 			}
 		}
 		spec, err := db.ReadSpec(ctx, "acme/repo#1")
@@ -151,7 +152,7 @@ PRAGMA user_version=40;`); err != nil {
 	}
 }
 
-func TestIssueBindingCreateOnly(t *testing.T) {
+func TestIssueBindingDeferredUntilRediscovery(t *testing.T) {
 	ctx := t.Context()
 	db := openTestStore(t, 25)
 	now := time.Now().UTC()
@@ -165,11 +166,13 @@ func TestIssueBindingCreateOnly(t *testing.T) {
 		t.Fatalf("CommitDiscovery: %v", err)
 	}
 	if err := db.Change(ctx, func(tx *Tx) error {
-		return tx.BindIssue(key, "source", 1, true, false)
+		return tx.BindIssue(key, "source", 1, false)
 	}); err != nil {
 		t.Fatalf("Change: %v", err)
 	}
-
+	if err := db.CommitDiscovery(ctx, repo, now, nil, []string{key}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := db.ReadSpec(ctx, key); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("ReadSpec: want ErrNotFound, got %v", err)
 	}
@@ -179,5 +182,63 @@ func TestIssueBindingCreateOnly(t *testing.T) {
 	}
 	if ok {
 		t.Fatalf("Claim: want ok=false, got true")
+	}
+	if err := db.CommitDiscovery(ctx, repo, now, []Task{{Repo: repo, IssueNumber: 1, IssueKey: key, State: Queued, CreatedAt: now}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if task, ok, err := db.Claim(ctx, 2, []string{repo}); err != nil || !ok || task.IssueKey != key {
+		t.Fatalf("claim after removal: %+v %v %v", task, ok, err)
+	}
+	if _, ok, err := db.Claim(ctx, 2, []string{repo}); err != nil || ok {
+		t.Fatalf("duplicate claim: %v %v", ok, err)
+	}
+}
+
+func TestDeferredReAdmissionRechecksDependencies(t *testing.T) {
+	db := openTestStore(t, 25)
+	ctx := t.Context()
+	const repo = "team/board"
+	task := discoverTask(t, db, repo, repo+"#1", 1, Task{BaseBranch: "dev"})
+	now := task.CreatedAt.Add(time.Second)
+	if err := db.CommitDiscovery(ctx, repo, now, nil, []string{task.IssueKey}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := db.Claim(ctx, 1, []string{repo}); err != nil || ok {
+		t.Fatalf("excluded unbound task: %v %v", ok, err)
+	}
+	task.State, task.DependsOn, task.BaseBranch = WaitingDeps, []string{repo + "#2"}, "other"
+	if err := db.CommitDiscovery(ctx, repo, now, []Task{task}, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.Task(ctx, task.ID)
+	if err != nil || got.State != WaitingDeps || len(got.DependsOn) != 1 || got.DependsOn[0] != repo+"#2" || got.BaseBranch != "dev" {
+		t.Fatalf("re-admission: %+v %v", got, err)
+	}
+	if _, ok, err := db.Claim(ctx, 1, []string{repo}); err != nil || ok {
+		t.Fatalf("claimed before dependency: %v %v", ok, err)
+	}
+	if ok, err := db.Unblock(ctx, task.ID); err != nil || !ok {
+		t.Fatalf("unblock: %v %v", ok, err)
+	}
+	if got, ok, err := db.Claim(ctx, 1, []string{repo}); err != nil || !ok || got.ID != task.ID {
+		t.Fatalf("resume: %+v %v %v", got, ok, err)
+	}
+}
+
+func TestDeferredDoesNotBlockParkedTasks(t *testing.T) {
+	for _, phase := range []string{Running, Merging} {
+		t.Run(phase, func(t *testing.T) {
+			db := openTestStore(t, 25)
+			ctx := t.Context()
+			const repo = "team/board"
+			task := discoverTask(t, db, repo, repo+"#1", 1, Task{})
+			parkResume(t, db, task.IssueKey, phase)
+			if err := db.CommitDiscovery(ctx, repo, task.CreatedAt.Add(time.Second), nil, []string{task.IssueKey}); err != nil {
+				t.Fatal(err)
+			}
+			if got, ok, err := db.Claim(ctx, 1, []string{repo}); err != nil || !ok || got.ID != task.ID || got.State != phase {
+				t.Fatalf("resume: %+v %v %v", got, ok, err)
+			}
+		})
 	}
 }

@@ -4,9 +4,9 @@ Repository-level guardrails for all coding and review agents working in `ai-dami
 
 ## Design principles
 
-- **Occam’s razor.** Give each decision one source of truth. Reuse existing mechanisms and remove redundant rules before introducing another state, field, tool, or prompt constraint.
+- **Occam’s razor.** Minimize complexity across the whole system. Reuse or simplify existing concepts, workflows, and data. Use one concept when one suffices. Give each business fact and decision a single authoritative source. Local convenience alone never justifies added complexity elsewhere.
 - **KISS.** Follow the user's natural workflow. Use conversation context, carry forward decisions that still apply, and ask again only when a material change, ambiguity, or missing authorization requires it. Keep internal bookkeeping out of the user's instructions.
-- **YAGNI.** Before adding a concept or step, ask which current user need would fail without it. If there is no concrete answer, leave it out. Verify the simplest solution against the actual user journey, including relevant failure and recovery paths.
+- **YAGNI.** Remove redundant rules first. Before adding a concept, step, state, field, tool, or prompt constraint, ask which confirmed need would still go unmet after reusing or simplifying what exists. If none, leave it out. Verify the simplest solution against the actual user journey, including relevant failure and recovery paths.
 
 ## Requirement sources and decision authority
 

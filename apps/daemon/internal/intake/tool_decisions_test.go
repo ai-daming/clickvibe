@@ -55,15 +55,15 @@ func TestAgentOfferControls(t *testing.T) {
 			t.Fatal(err)
 		}
 		r.Status, r.Pending = statusCollecting, ""
-		if err := applyAgentAction(&r, &row, intakeagent.Result{Action: action, DecisionMessageID: "choice", DecisionSenderOpenID: "requester", CreateOnly: action == "confirm"}); err != nil {
+		if err := applyAgentAction(&r, &row, intakeagent.Result{Action: action, DecisionMessageID: "choice", DecisionSenderOpenID: "requester"}); err != nil {
 			t.Fatal(err)
 		}
 		if r.ApprovedID != "choice" {
 			t.Fatalf("%s approved=%q", action, r.ApprovedID)
 		}
 		if action == "confirm" {
-			if !r.CreateOnly {
-				t.Fatal("confirm: CreateOnly not set")
+			if r.Pending != pendingSummary {
+				t.Fatalf("confirm did not proceed to issue draft: %s", r.Pending)
 			}
 		} else if r.DuplicateChoice != action {
 			t.Fatalf("%s duplicate choice=%q", action, r.DuplicateChoice)

@@ -559,7 +559,8 @@ func intakeCreateRequest(ctx context.Context, base string, repo config.Repo, tok
 }
 
 // CreateIntakeIssue creates the intake issue with one positively instrumented
-// single-shot POST, including the configured admission label when present.
+// single-shot POST. Include the project admission label and requested labels
+// together so discovery never observes a create-then-label gap.
 //
 // The POST runs on a fresh single-use transport whose httptrace hooks
 // positively record the resolve/dial/handshake/write stages. When the
@@ -573,7 +574,7 @@ func intakeCreateRequest(ctx context.Context, base string, repo config.Repo, tok
 //
 // The caller owns reconciliation via the persisted intake marker before it
 // may repeat the create.
-func (c *Client) CreateIntakeIssue(ctx context.Context, repo config.Repo, title, body string) (CreatedIssue, error) {
+func (c *Client) CreateIntakeIssue(ctx context.Context, repo config.Repo, title, body string, labels ...string) (CreatedIssue, error) {
 	if !validRepo(repo.Repo) {
 		return CreatedIssue{}, fmt.Errorf("create intake issue: invalid GitHub repository identity")
 	}
@@ -592,6 +593,11 @@ func (c *Client) CreateIntakeIssue(ctx context.Context, repo config.Repo, title,
 	}{Title: title, Body: body}
 	if repo.RequiredLabel != "" {
 		payload.Labels = []string{repo.RequiredLabel}
+	}
+	for _, label := range labels {
+		if !strings.EqualFold(label, repo.RequiredLabel) {
+			payload.Labels = append(payload.Labels, label)
+		}
 	}
 	raw, err := json.Marshal(&payload)
 	if err != nil {
@@ -665,7 +671,7 @@ func (c *Client) CreateIntakeIssue(ctx context.Context, repo config.Repo, title,
 	if strings.TrimSpace(p.Title) == "" || p.Labels == nil {
 		return CreatedIssue{}, errors.New("create intake issue: outcome uncertain: GitHub omitted the intake issue title or labels")
 	}
-	labels := labelNames(p.Labels)
+	labels = labelNames(p.Labels)
 	for _, name := range labels {
 		if strings.TrimSpace(name) == "" {
 			return CreatedIssue{}, errors.New("create intake issue: outcome uncertain: GitHub returned an invalid intake issue label")

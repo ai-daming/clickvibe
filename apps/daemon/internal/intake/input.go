@@ -240,7 +240,6 @@ func applyCurrentDecision(r *record, row *store.IntakeRow, in Input, bearer, rec
 		}
 		r.LeadDraft = nil
 		r.PublishMaterialIDs = append([]string(nil), in.PublishMaterialIDs...)
-		r.CreateOnly = r.CreateOnly || in.CreateOnly
 		r.Pending = pendingSummary
 		r.ConfirmedOfferID = r.DeliveryID
 		r.ScopeRevision++

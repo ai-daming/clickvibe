@@ -14,7 +14,6 @@ func migrateV41(tx *Tx) error {
 			issue_key TEXT PRIMARY KEY COLLATE NOCASE,
 			intake_id TEXT UNIQUE,
 			admitted INTEGER NOT NULL DEFAULT 0,
-			create_only INTEGER NOT NULL DEFAULT 0,
 			require_spec INTEGER NOT NULL DEFAULT 0,
 			linking INTEGER NOT NULL DEFAULT 0
 		);
@@ -25,16 +24,15 @@ func migrateV41(tx *Tx) error {
 			body TEXT,
 			UNIQUE(intake_id,message_id)
 		);
-		INSERT OR IGNORE INTO issue_bindings(issue_key,intake_id,admitted,create_only,require_spec)
-		SELECT issue_key,intake_id,status='admitted',create_only,1
+		INSERT OR IGNORE INTO issue_bindings(issue_key,intake_id,admitted,require_spec)
+		SELECT issue_key,intake_id,status='admitted',1
 		FROM task_specs
 		WHERE intake_id!='';
-		INSERT OR IGNORE INTO issue_bindings(issue_key,intake_id,admitted,create_only,require_spec)
+		INSERT OR IGNORE INTO issue_bindings(issue_key,intake_id,admitted,require_spec)
 		SELECT
 			json_extract(CAST(data AS TEXT),'$.issue_key'),
 			intake_sessions.id,
 			EXISTS(SELECT 1 FROM tasks t WHERE t.issue_key=json_extract(CAST(intake_sessions.data AS TEXT),'$.issue_key') AND (t.state NOT IN ('queued','waiting_deps') OR t.branch!='' OR t.session_id!='' OR t.lead_session_id!='' OR t.pr_number>0)),
-			COALESCE(json_extract(CAST(data AS TEXT),'$.create_only'),0),
 			COALESCE(json_extract(CAST(data AS TEXT),'$.spec_enabled'),0)
 		FROM intake_sessions
 		WHERE status='completed'
@@ -50,45 +48,30 @@ func migrateV41(tx *Tx) error {
 type IssueBinding struct {
 	IntakeID    string
 	Admitted    bool
-	CreateOnly  bool
 	RequireSpec bool
 }
 
 // BindIssue binds the issue key to the intake record, reusing an existing
 // binding only when it belongs to the same intake.
-func (tx *Tx) BindIssue(key, intakeID string, revision int64, createOnly, requireSpec bool) error {
+func (tx *Tx) BindIssue(key, intakeID string, revision int64, requireSpec bool) error {
 	if key == "" || intakeID == "" || revision < 1 {
 		return ErrConflict
 	}
 
 	res, err := tx.Exec(`
-		INSERT INTO issue_bindings (issue_key, intake_id, admitted, create_only, require_spec)
+		INSERT INTO issue_bindings (issue_key, intake_id, admitted, require_spec)
 		VALUES (
 			?,
 			?,
-			EXISTS(
-				SELECT 1 FROM tasks
-				WHERE issue_key = ?
-				  AND (
-					state NOT IN ('queued', 'waiting_deps')
-					OR branch != ''
-					OR resume_state != ''
-					OR session_id != ''
-					OR lead_session_id != ''
-					OR effective_base_branch != ''
-					OR pr_number > 0
-				  )
-			),
-			?,
+			EXISTS(SELECT 1 FROM tasks WHERE issue_key=? AND NOT (`+unstartedTask+`)),
 			?
 		)
 		ON CONFLICT(issue_key) DO UPDATE SET
 			linking = 0,
-			create_only = max(issue_bindings.create_only, excluded.create_only),
 			require_spec = excluded.require_spec,
 			admitted = max(issue_bindings.admitted, excluded.admitted)
 		WHERE issue_bindings.intake_id = excluded.intake_id
-	`, key, intakeID, key, createOnly, requireSpec)
+	`, key, intakeID, key, requireSpec)
 	if err != nil {
 		return err
 	}
@@ -97,7 +80,7 @@ func (tx *Tx) BindIssue(key, intakeID string, revision int64, createOnly, requir
 	}
 
 	if requireSpec {
-		return tx.BindSpec(key, intakeID, revision, createOnly)
+		return tx.BindSpec(key, intakeID, revision)
 	}
 	return nil
 }
@@ -113,7 +96,7 @@ func (s *Store) ReadIssueBinding(ctx context.Context, key string) (IssueBinding,
 }
 
 const sqlIssueBindingSelect = `
-	SELECT intake_id, admitted, create_only, require_spec
+	SELECT intake_id, admitted, require_spec
 	FROM issue_bindings
 	WHERE issue_key = ?
 `
@@ -123,7 +106,6 @@ func readIssueBinding(row rowScanner) (IssueBinding, error) {
 	err := row.Scan(
 		&binding.IntakeID,
 		&binding.Admitted,
-		&binding.CreateOnly,
 		&binding.RequireSpec,
 	)
 	if err != nil {
@@ -196,7 +178,7 @@ func (s *Store) DiscussionLead(ctx context.Context, repo, key string) (*leadsess
 	err := s.db.QueryRowContext(ctx, `SELECT json_extract(CAST(i.data AS TEXT),'$.native_lead')
  FROM issue_bindings b JOIN intake_sessions i ON i.id=b.intake_id
  WHERE b.issue_key=? AND i.repo=? COLLATE NOCASE
- AND b.admitted=1 AND b.create_only=0 AND b.linking=0
+ AND b.admitted=1 AND b.linking=0
  AND json_extract(CAST(i.data AS TEXT),'$.issue_key')=b.issue_key`, key, repo).Scan(&raw)
 	if err == sql.ErrNoRows || err == nil && len(raw) == 0 {
 		return nil, nil

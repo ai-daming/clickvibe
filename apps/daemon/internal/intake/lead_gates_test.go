@@ -34,14 +34,14 @@ func TestLeadGatesMentionsOthersBlocksDiscussionActions(t *testing.T) {
 		}
 	}
 
-	actions, _ := discussionActions(base(false), false)
+	actions := discussionActions(base(false), false)
 	if !hasAction(actions, "direct") || !hasAction(actions, "cancel") {
 		t.Fatalf("ordinary discussion should allow direct and cancel, got %v", actions)
 	}
 
-	actions, allow := discussionActions(base(true), false)
-	if len(actions) != 0 || allow {
-		t.Fatalf("mentions_others message must not authorize any action, got actions=%v allowCreateOnly=%v", actions, allow)
+	actions = discussionActions(base(true), false)
+	if len(actions) != 0 {
+		t.Fatalf("mentions_others message must not authorize any action, got actions=%v", actions)
 	}
 
 	// A later control turn must not escape the mentions_others gate either.
@@ -54,13 +54,13 @@ func TestLeadGatesMentionsOthersBlocksDiscussionActions(t *testing.T) {
 		Text:           "resume",
 		MentionsOthers: true,
 	})
-	actions, allow = discussionActions(r, false)
-	if len(actions) != 0 || allow {
-		t.Fatalf("mentions_others control message must not authorize actions, got actions=%v allowCreateOnly=%v", actions, allow)
+	actions = discussionActions(r, false)
+	if len(actions) != 0 {
+		t.Fatalf("mentions_others control message must not authorize actions, got actions=%v", actions)
 	}
 }
 
-func TestLeadGatesCreateOnlyIndependentOfSpecEnabled(t *testing.T) {
+func TestLeadDirectDoesNotRequireSpec(t *testing.T) {
 	r := record{
 		Session: Session{
 			Origin:      &Origin{Requester: "ou_user"},
@@ -74,12 +74,12 @@ func TestLeadGatesCreateOnlyIndependentOfSpecEnabled(t *testing.T) {
 			UnanalyzedInputs: 1,
 		},
 	}
-	actions, allow := discussionActions(r, false)
+	actions := discussionActions(r, false)
 	if !hasAction(actions, "direct") {
 		t.Fatalf("expected direct action, got %v", actions)
 	}
-	if !allow {
-		t.Fatalf("create-only must be allowed on direct even when spec is disabled")
+	if hasAction(actions, "confirm") {
+		t.Fatalf("direct creation needs no second confirmation: %v", actions)
 	}
 }
 

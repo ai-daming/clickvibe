@@ -15,8 +15,8 @@ import (
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version. On the merged
 // line v39 is the published #515 hosted-CI wait column and v40 appends
-// the #517 CI rerun recovery journal.
-const schemaVersion = 41
+// the #517 CI rerun recovery journal. V42 retires local intake opt-outs.
+const schemaVersion = 42
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -986,6 +986,11 @@ func (s *Store) migrate() error {
 				return err
 			}
 			fallthrough
+		case 41:
+			if err := migrateV42(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case schemaVersion:
 			return nil
 		default:
@@ -1518,4 +1523,46 @@ func migrateV3(tx *Tx) error {
 		}
 	}
 	return nil
+}
+
+// migrateV42 defers unstarted legacy tasks for the scanner to re-read before
+// any claim. A subsequent scan uses the current GitHub labels, never a past
+// conversation. No remote writes take place during a schema upgrade.
+func migrateV42(tx *Tx) error {
+	const recheck = `INSERT OR IGNORE INTO deferred_issues(repo,issue_key)
+		SELECT tasks.repo,tasks.issue_key FROM tasks
+		JOIN discovery_cursors c ON c.repo=tasks.repo
+		WHERE ` + unadmittedTask + ` AND tasks.issue_key IN `
+	for _, table := range []string{"issue_bindings", "task_specs"} {
+		var legacy bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name='create_only')`, table).Scan(&legacy); err != nil {
+			return err
+		}
+		if !legacy {
+			continue
+		}
+		if _, err := tx.Exec(recheck + `(SELECT issue_key FROM ` + table + ` WHERE create_only!=0)`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`ALTER TABLE ` + table + ` DROP COLUMN create_only`); err != nil {
+			return err
+		}
+	}
+	// Older installations may only have the original conversation. Preserve
+	// an unposted draft's requested label as part of that one write.
+	if _, err := tx.Exec(recheck + `(SELECT json_extract(CAST(data AS TEXT),'$.issue_key') FROM intake_sessions
+		WHERE json_valid(CAST(data AS TEXT)) AND json_extract(CAST(data AS TEXT),'$.create_only')=1)`); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`
+		UPDATE intake_sessions
+		SET data=CAST(json_remove(
+			CASE WHEN json_extract(CAST(data AS TEXT),'$.create_only')=1
+				AND COALESCE(json_extract(CAST(data AS TEXT),'$.issue_key'),'')=''
+				AND json_type(CAST(data AS TEXT),'$.lead_draft')='object'
+			THEN json_set(CAST(data AS TEXT),'$.lead_draft.labels',json_array('clickvibe:ignore'))
+			ELSE CAST(data AS TEXT) END, '$.create_only') AS BLOB)
+		WHERE json_valid(CAST(data AS TEXT)) AND json_type(CAST(data AS TEXT),'$.create_only') IS NOT NULL;
+		PRAGMA user_version=42;`)
+	return err
 }

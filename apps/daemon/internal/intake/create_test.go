@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/intakeagent"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -41,6 +42,8 @@ type createGitHub struct {
 	posts      int
 	postTitles []string
 	postBodies []string
+	postLabels [][]string
+	omitLabels bool
 
 	lookups        int
 	lookupRepos    []string
@@ -49,8 +52,9 @@ type createGitHub struct {
 	lookupDeadline bool
 }
 
-func (g *createGitHub) CreateIntakeIssue(_ context.Context, _ config.Repo, title, body string) (github.CreatedIssue, error) {
+func (g *createGitHub) CreateIntakeIssue(_ context.Context, _ config.Repo, title, body string, labels ...string) (github.CreatedIssue, error) {
 	g.posts++
+	g.postLabels = append(g.postLabels, labels)
 	g.postTitles = append(g.postTitles, title)
 	g.postBodies = append(g.postBodies, body)
 	if g.postErr != nil {
@@ -58,7 +62,10 @@ func (g *createGitHub) CreateIntakeIssue(_ context.Context, _ config.Repo, title
 			return github.CreatedIssue{}, err
 		}
 	}
-	return github.CreatedIssue{Number: 42, URL: "https://github.com/acme/app/issues/42"}, nil
+	if g.omitLabels {
+		labels = nil
+	}
+	return github.CreatedIssue{Number: 42, Labels: labels, URL: "https://github.com/acme/app/issues/42"}, nil
 }
 
 func (g *createGitHub) FindIntakeIssuesForReconciliation(ctx context.Context, repo config.Repo, marker string, startedAt time.Time) ([]github.IntakeIssue, error) {
@@ -1178,5 +1185,121 @@ func TestIntakeCreateMissingUnsentProofFailsClosedToUnknown(t *testing.T) {
 	}
 	if !strings.Contains(r.Error, "缺少未发送证明") || rowNextAt(t, s, session.ID) <= 0 {
 		t.Fatalf("guard cause or lookup schedule missing: %q next=%d", r.Error, rowNextAt(t, s, session.ID))
+	}
+}
+
+// createdSource exposes exactly the issue the simulated create POST wrote.
+// Its first scan includes the new issue. Later scans can only find it by key.
+type createdSource struct{ issue discovery.Issue }
+
+func (src *createdSource) ListIssues(_ context.Context, _ config.Repo, since time.Time) ([]discovery.Issue, error) {
+	if src.issue.CreatedAt.Before(since) {
+		return nil, nil
+	}
+	return []discovery.Issue{src.issue}, nil
+}
+func (src *createdSource) GetIssue(_ context.Context, _ config.Repo, key string) (discovery.Issue, error) {
+	if key != "acme/app#42" {
+		return discovery.Issue{}, fmt.Errorf("unexpected issue %s", key)
+	}
+	return src.issue, nil
+}
+func (src *createdSource) GetIssueWithDependencies(ctx context.Context, repo config.Repo, key string) (discovery.Issue, error) {
+	return src.GetIssue(ctx, repo, key)
+}
+
+func TestIntakeCreateUsesGitHubLabelOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name, text string
+		labels     []string
+		missing    bool
+	}{
+		{"normal", "建", nil, false},
+		{"followup", "建", nil, false},
+		{"explicit", "建单，先不要执行", []string{"clickvibe:ignore"}, false},
+		{"unconfirmed label", "只建单", []string{"clickvibe:ignore"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, _ := openIntakeStore(t)
+			s := New(db, testResolve)
+			session, err := s.Start(t.Context(), "", "", Create{Repo: "acme/app", Origin: &Origin{Connector: "feishu:bot", Conversation: "chat/root", Requester: "requester"}, Input: Input{ID: "original", Kind: "message", Text: tc.text}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			g := &createGitHub{omitLabels: tc.missing}
+			draft := summaryDraft()
+			draft.Labels = tc.labels
+			a := &recoveryAgent{results: []intakeagent.Result{{Intent: intakeagent.IntentComplete, Draft: draft}}}
+			scans := 0
+			work := WorkerOptions{GitHub: g, Agent: a, Scan: func(repo string) {
+				if repo != "acme/app" {
+					t.Fatalf("wrong scan target %q", repo)
+				}
+				scans++
+			}}
+			s.runDue(t.Context(), work)
+			s.runDue(t.Context(), work)
+			_, r := loadIntakeRecord(t, db, session.ID)
+			if g.posts != 1 || strings.Join(g.postLabels[0], ",") != strings.Join(tc.labels, ",") || strings.Contains(g.postBodies[0], "<!-- clickvibe:ignore -->") {
+				t.Fatalf("post labels %v, state %s, error %v", g.postLabels, r.Status, r.Error)
+			}
+			if tc.missing {
+				if r.Status != statusWriteUnknown || r.IssueKey != "" {
+					t.Fatalf("missing label reported as success: %s %s", r.Status, r.IssueKey)
+				}
+				g.matches = []github.IntakeIssue{{Number: 42, URL: "https://github.com/acme/app/issues/42"}}
+				rewindDue(t, s, session.ID)
+				runCreateWorker(t, s, g, a)
+				_, r = loadIntakeRecord(t, db, session.ID)
+				if r.Status != statusWriteUnknown || r.IssueKey != "" || g.posts != 1 || g.lookups != 1 || !strings.Contains(r.Error, "clickvibe:ignore") {
+					t.Fatalf("reconciliation %s %v %d %d", r.Status, r.Error, g.posts, g.lookups)
+				}
+				return
+			}
+			if r.Status != statusCompleted || r.IssueKey != "acme/app#42" || a.intakes != 1 {
+				t.Fatalf("did not complete on one decision: %s %q calls=%d", r.Status, r.Error, a.intakes)
+			}
+			if len(tc.labels) > 0 && !strings.Contains(r.Messages[len(r.Messages)-1].Text, "clickvibe:ignore") {
+				t.Fatal("missing explanation of how to enable issue")
+			}
+			if scans != 1 {
+				t.Fatalf("want a single discovery request, got %d", scans)
+			}
+			now := time.Now().UTC()
+			repo, _ := testResolve(t.Context(), "acme/app")
+			src := &createdSource{issue: discovery.Issue{Repo: repo.Repo, Number: 42, Title: g.postTitles[0], Body: g.postBodies[0], Labels: g.postLabels[0], State: "open", CreatedAt: now}}
+			scanner := discovery.Scanner{Store: db, Source: src, Now: func() time.Time { return now }}
+			scan := func() {
+				if err := scanner.Scan(t.Context(), repo); err != nil {
+					t.Fatal(err)
+				}
+			}
+			scan()
+			if tc.name == "followup" {
+				if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "message2", Kind: "message", Text: "启动", Actor: "requester", ParentMessageID: "original"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(tc.labels) > 0 {
+				if _, ok, err := db.Claim(t.Context(), 2, []string{repo.Repo}); err != nil || ok {
+					t.Fatalf("claimed ignored task: %v %v", ok, err)
+				}
+				now = now.Add(time.Hour)
+				scan()
+				if held, err := db.GetDeferred(t.Context(), repo.Repo); err != nil || len(held) != 1 || held[0] != r.IssueKey {
+					t.Fatalf("lost ignored issue %v %v", held, err)
+				}
+				src.issue.Labels = nil
+				scan()
+			}
+			claimed, ok, err := db.Claim(t.Context(), 2, []string{repo.Repo})
+			if err != nil || !ok || claimed.IssueKey != r.IssueKey {
+				t.Fatalf("claim of original issue: %v %v %v", claimed.IssueKey, ok, err)
+			}
+			scan()
+			if _, dup, err := db.Claim(t.Context(), 2, []string{repo.Repo}); err != nil || dup || g.posts != 1 {
+				t.Fatalf("duplicate work: %v %v posts=%d", dup, err, g.posts)
+			}
+		})
 	}
 }

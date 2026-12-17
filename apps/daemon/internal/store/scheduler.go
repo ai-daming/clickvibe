@@ -351,7 +351,7 @@ func (s *Store) ClaimReposExcludingWith(ctx context.Context, capacity int,
 		// next-attempt times; parked external waits that are not yet due stay
 		// out of both admission passes.
 		now := s.nowUTC()
-		candidatesCond := deferredCond + trackedCond + externalWaitDueGate + specAdmissionGate + issueBindingAdmissionGate
+		candidatesCond := deferredCond + trackedCond + externalWaitDueGate + deferredIssueGate + specAdmissionGate + issueBindingAdmissionGate
 		candidatesArgs := append(append(deferredArgs, trackedArgs...), ns(now))
 		// The merge pass scans every enabled repo, so gate it on one global
 		// existence probe: ordinary claims with no parked hand-off anywhere
@@ -394,13 +394,27 @@ func (tx *Tx) hasQueuedMergeHandoff(deferredCond, dueCond string, args ...any) (
 	return pending, err
 }
 
+// A parked run or merge handoff can be queued again. Admission, spec
+// preparation and rediscovery need the same definition of unstarted work.
+const unstartedTask = `tasks.state IN ('queued','waiting_deps')
+	AND tasks.branch='' AND tasks.resume_state='' AND tasks.session_id=''
+	AND tasks.lead_session_id='' AND tasks.effective_base_branch='' AND tasks.pr_number=0`
+
+const unadmittedTask = unstartedTask + `
+	AND NOT EXISTS (SELECT 1 FROM issue_bindings b WHERE b.issue_key=tasks.issue_key AND b.admitted=1)
+	AND NOT EXISTS (SELECT 1 FROM task_specs s WHERE s.issue_key=tasks.issue_key AND s.status='admitted')`
+
+const deferredUnstartedIssue = `EXISTS (SELECT 1 FROM deferred_issues d
+	WHERE d.repo=tasks.repo AND d.issue_key=tasks.issue_key AND ` + unadmittedTask + `)`
+
+const deferredIssueGate = " AND NOT " + deferredUnstartedIssue
+
 const issueBindingAdmissionGate = `
 	AND NOT EXISTS (
 		SELECT 1 FROM issue_bindings b
 		WHERE b.issue_key=tasks.issue_key AND b.admitted=0
 		AND (
 			b.linking!=0
-			OR b.create_only!=0
 			OR EXISTS (
 				SELECT 1 FROM intake_sessions src
 				WHERE src.id=b.intake_id
@@ -483,7 +497,7 @@ func admitQueued(tx *Tx, admissions []RepoAdmission, mergeOnly bool,
 	if err := tx.admitIssue(&selected); err != nil {
 		return Task{}, err
 	}
-	if _, err := tx.Exec(`UPDATE task_specs SET status='admitted' WHERE issue_key=? AND status='ready' AND create_only=0`, selected.IssueKey); err != nil {
+	if _, err := tx.Exec(`UPDATE task_specs SET status='admitted' WHERE issue_key=? AND status='ready'`, selected.IssueKey); err != nil {
 		return Task{}, err
 	}
 	if err := tx.SaveTask(&selected); err != nil {

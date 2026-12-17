@@ -46,7 +46,6 @@ type Input struct {
 	PublishMaterialIDs []string `json:"publish_material_ids,omitempty"`
 	ArtifactID         string   `json:"artifact_id,omitempty"`
 	DeliveryState      string   `json:"delivery_state,omitempty"`
-	CreateOnly         bool     `json:"create_only,omitempty"`
 	MentionsOthers     bool     `json:"mentions_others,omitempty"`
 
 	ID         string `json:"id"`
@@ -125,7 +124,6 @@ type Session struct {
 	SpecStatus   string `json:"spec_status,omitempty"`
 	SpecSummary  string `json:"spec_summary,omitempty"`
 	SpecQuestion string `json:"spec_question,omitempty"`
-	CreateOnly   bool   `json:"create_only,omitempty"`
 
 	ID          string    `json:"id"`
 	Repo        string    `json:"repo"`
