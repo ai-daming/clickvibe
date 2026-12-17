@@ -13,7 +13,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
+	issueadm "github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
@@ -165,6 +165,16 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 			t.ReconcileReason, t.ReconcileAction = "", ""
 		})
 	}
+	// Re-check the admission rules on the issue just fetched (no extra
+	// remote read): a queued task whose issue was opted out or lost its
+	// required label while waiting must cancel before any worktree, agent
+	// session or PR exists.
+	if !issueadm.Admits(repo, issue) {
+		return e.update(ctx, task, func(t *store.Task) {
+			t.State = store.Cancelled
+			t.ReconcileReason, t.ReconcileAction = "", ""
+		})
+	}
 	ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber, taskDeliveryRound(task))
 	if err != nil {
 		return err
@@ -198,7 +208,7 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 }
 
 func resumeLeadPrompt(repo config.Repo, task store.Task, base string) string {
-	issue := issue.Issue{
+	issue := issueadm.Issue{
 		Number: task.IssueNumber,
 		Title:  task.Title,
 		Body:   "Use the existing Lead conversation for the original requirements if it is available.",
@@ -220,7 +230,7 @@ func resumeLeadPrompt(repo config.Repo, task store.Task, base string) string {
 // actor left; a hot detach preserves it. The issue is nil on hot takeover,
 // which skips the remote issue read.
 func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.Repo,
-	issue *issue.Issue, ws Workspace, before string, startupPR merge.PullRequest, det *DetachedSessions,
+	issue *issueadm.Issue, ws Workspace, before string, startupPR merge.PullRequest, det *DetachedSessions,
 	adopted map[string]shim.Meta, ready func(error), checkpoint string, checkPendingDelivery bool) error {
 	// The opaque snapshot proofs published by this control phase belong to
 	// it alone; a later phase re-publishes them from its own reads.
