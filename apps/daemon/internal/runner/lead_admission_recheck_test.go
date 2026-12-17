@@ -38,7 +38,10 @@ func TestLeadCancelsOptedOutIssueBeforeWorktree(t *testing.T) {
 			rw := &reconWorktrees{Worktrees: w}
 			repo := testRepo("unused")
 			host := &reconHost{t: t, issue: tc.issue}
-			task := newReconTask(t, db, "clickvibe/issue-47", nil)
+			task := newQueuedReconTask(t, db)
+			if task.Branch != "" {
+				t.Fatal("fixture must model a queued task with no recorded branch")
+			}
 			repo.Repo = task.Repo
 			engine := &Engine{Store: db, GitHub: host, Worktrees: rw, LogRoot: logs}
 			if err := engine.lead(ctx, &task, repo); err != nil {
@@ -74,7 +77,7 @@ func TestLeadCancelsIssueMissingRequiredLabel(t *testing.T) {
 	repo := testRepo("unused")
 	repo.RequiredLabel = "clickvibe:go"
 	host := &reconHost{t: t, issue: discovery.Issue{Labels: []string{"unrelated"}}}
-	task := newReconTask(t, db, "clickvibe/issue-47", nil)
+	task := newQueuedReconTask(t, db)
 	repo.Repo = task.Repo
 	engine := &Engine{Store: db, GitHub: host, Worktrees: rw, LogRoot: logs}
 	if err := engine.lead(ctx, &task, repo); err != nil {
@@ -106,7 +109,7 @@ func TestLeadAdmittedIssueKeepsRunning(t *testing.T) {
 	// test observes that the admission gate passed without driving a full
 	// Lead session.
 	rw.failPrepare = errors.New("stop after the admission recheck")
-	task := newReconTask(t, db, "clickvibe/issue-47", nil)
+	task := newQueuedReconTask(t, db)
 	repo.Repo = task.Repo
 	engine := &Engine{Store: db, GitHub: host, Worktrees: rw, LogRoot: logs}
 	if err := engine.lead(ctx, &task, repo); err == nil {
@@ -135,7 +138,7 @@ func TestLeadIssueReadFailureKeepsTaskForReconcile(t *testing.T) {
 	rw := &reconWorktrees{Worktrees: w}
 	repo := testRepo("unused")
 	host := &reconHost{t: t, issueErr: errors.New("gh: network unreachable")}
-	task := newReconTask(t, db, "clickvibe/issue-47", nil)
+	task := newQueuedReconTask(t, db)
 	repo.Repo = task.Repo
 	engine := &Engine{Store: db, GitHub: host, Worktrees: rw, LogRoot: logs}
 	err = engine.lead(ctx, &task, repo)
@@ -148,4 +151,46 @@ func TestLeadIssueReadFailureKeepsTaskForReconcile(t *testing.T) {
 	if rw.prepares != 0 {
 		t.Fatalf("worktree was prepared on a failed issue read: %d", rw.prepares)
 	}
+}
+
+// TestLeadResumeOfStartedTaskIgnoresOptOut covers the non-goal edge: a task
+// that already started Lead execution (it has a recorded branch) and is
+// resumed re-enters lead(); the admission recheck must not cancel it, since
+// #246 only scopes the gate to tasks queued before their first execution.
+func TestLeadResumeOfStartedTaskIgnoresOptOut(t *testing.T) {
+	ctx := t.Context()
+	root, logs := checkpointDir(t)
+	db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	w := newWorktrees(t, newOriginRepo(t))
+	rw := &reconWorktrees{Worktrees: w}
+	// Stop the flow right after the gate with a worktree failure, so the
+	// test observes the gate outcome without driving a full Lead session.
+	rw.failPrepare = errors.New("stop after the admission recheck")
+	repo := testRepo("unused")
+	host := &reconHost{t: t, issue: discovery.Issue{Labels: []string{"clickvibe:ignore"}}}
+	task := newReconTask(t, db, "clickvibe/issue-47", nil)
+	repo.Repo = task.Repo
+	engine := &Engine{Store: db, GitHub: host, Worktrees: rw, LogRoot: logs}
+	if err := engine.lead(ctx, &task, repo); err == nil {
+		t.Fatal("expected the injected worktree failure to stop the flow")
+	}
+	if task.State == store.Cancelled {
+		t.Fatalf("resumed task that already started Lead was cancelled by the admission gate: %+v", task)
+	}
+	if rw.prepares != 1 {
+		t.Fatalf("resumed task did not reach worktree preparation: %d", rw.prepares)
+	}
+}
+
+// newQueuedReconTask seeds a task that was claimed but never executed: no
+// recorded branch, so it models the queued-before-first-execution state the
+// admission gate targets.
+func newQueuedReconTask(t *testing.T, db *store.Store) store.Task {
+	t.Helper()
+	task := newResumeTask(t, db, "testorg/project", "", 47)
+	return task
 }

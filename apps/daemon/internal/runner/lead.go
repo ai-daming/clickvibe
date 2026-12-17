@@ -166,10 +166,13 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 		})
 	}
 	// Re-check the admission rules on the issue just fetched (no extra
-	// remote read): a queued task whose issue was opted out or lost its
-	// required label while waiting must cancel before any worktree, agent
-	// session or PR exists.
-	if !issueadm.Admits(repo, issue) {
+	// remote read): a task queued before its first execution whose issue was
+	// opted out or lost its required label must cancel before any worktree,
+	// agent session or PR exists. Tasks that already started Lead keep the
+	// ordinary resume flow (#246 non-goal: never kill a Lead that began
+	// working) — they are identified by the branch recorded at first
+	// preparation.
+	if task.Branch == "" && !issueadm.Admits(repo, issue) {
 		return e.update(ctx, task, func(t *store.Task) {
 			t.State = store.Cancelled
 			t.ReconcileReason, t.ReconcileAction = "", ""
