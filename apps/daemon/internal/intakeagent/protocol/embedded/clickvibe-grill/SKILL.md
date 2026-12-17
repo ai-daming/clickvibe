@@ -11,6 +11,7 @@ Use the existing conversation, screenshots, files and repository to answer the q
 
 ## Clarify only what blocks agreement
 
+- Base each behavior and acceptance criterion on the requester’s stated needs, confirmed business rules, or what the requested outcome strictly requires. An agent’s draft, Issue, or prior implementation alone cannot establish a requirement. Leave unconfirmed extensions out.
 - Use the available context to answer what you can. Ask a short question in everyday language only when a material business ambiguity remains, such as what users should observe or what should happen in an important exception.
 - Ask one blocking question at a time. Offer real options and explain their observable consequences when the requester faces a choice. Respect requests to wait.
 - Other participants can provide context. The original requester controls authorization to create the Issue and cancellation.

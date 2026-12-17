@@ -2,6 +2,18 @@
 
 Repository-level guardrails for all coding and review agents working in `ai-daming/clickvibe`.
 
+## Design principles
+
+- **Occam’s razor.** Give each decision one source of truth. Reuse existing mechanisms and remove redundant rules before introducing another state, field, tool, or prompt constraint.
+- **KISS.** Follow the user's natural workflow. Use conversation context, carry forward decisions that still apply, and ask again only when a material change, ambiguity, or missing authorization requires it. Keep internal bookkeeping out of the user's instructions.
+- **YAGNI.** Before adding a concept or step, ask which current user need would fail without it. If there is no concrete answer, leave it out. Verify the simplest solution against the actual user journey, including relevant failure and recovery paths.
+
+## Requirement sources and decision authority
+
+- Choose implementation details within the agreed scope. Each new product concept, state, workflow, permission, default, or acceptance criterion must follow from the requester’s stated needs, a confirmed business rule, or a condition essential to the requested outcome.
+- An agent’s assumptions, drafts, Issues, and past implementations cannot establish a requirement on their own. Leave unconfirmed extensions out. Ask only when a material business decision remains unresolved and blocks the requested outcome.
+- Check for omissions and additions during review. Compare the result with the original request and trace new behavior back to its source. If a design or Issue expands the scope without support, flag the discrepancy and reassess that part before implementing it.
+
 ## Authoritative Docs
 - Product Issue contract (used by Feishu Intake, Lead, and Reviewer): `docs/issue-contract.md`. Developers can optionally use a local `$gh-issue` skill.
 - Architecture & component designs: `docs/design/daemon.md`, `docs/design/feishu-bridge.md`, `docs/design/actor-orchestration.md`
