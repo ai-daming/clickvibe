@@ -128,6 +128,14 @@ type Draft struct {
 	// Technical Constraints section, absent for legacy drafts.
 	DesignModuleAnchors  []string `json:"design_module_anchors,omitempty"`
 	TechnicalConstraints []string `json:"technical_constraints,omitempty"`
+	// Full-contract guardrails filled by the phase-2 read-only repo checkup
+	// when the architecture impact is not "none": external I/O lifecycle and
+	// failure handling, schema/API compatibility, and reviewer verification
+	// guidance. All optional; legacy drafts and "none"-impact drafts render
+	// without them.
+	ExternalIOFailureContract string `json:"external_io_failure_contract,omitempty"`
+	ContractCompatibility     string `json:"contract_compatibility,omitempty"`
+	Verification              string `json:"verification,omitempty"`
 }
 
 // PreflightEvidence is one observed fact backing an already_satisfied

@@ -103,6 +103,17 @@ func appendAttachmentsSection(body string, imgs []issueAttachment) string {
 var criterionPrefix = regexp.MustCompile(`(?i)^(?:(?:[-*+]|[0-9]+[.)])[ \t]+)?(?:\[[ x]\](?:[ \t]+|$))?`)
 var dependencyDirective = regexp.MustCompile(`(?im)^([ \t]*(?:[-*][ \t]+)?depends-on):`)
 
+// fullContract reports whether the draft's graded contract requires the
+// complete engineering sections (External I/O & Failure Contract, Contract
+// & Compatibility, Verification): whenever an architecture impact is
+// declared and it is not explicitly "none". An absent impact (legacy
+// drafts) stays light; unknown facts render as explicit "None"/"unknown"
+// placeholders instead of invented content.
+func fullContract(d *Draft) bool {
+	impact := strings.ToLower(strings.TrimSpace(d.ArchitectureImpact))
+	return impact != "" && impact != "none"
+}
+
 func validDraft(d *Draft) bool {
 	if d == nil || strings.TrimSpace(d.Title) == "" || strings.TrimSpace(d.Goal) == "" ||
 		len(acceptanceItems(d.AcceptanceCriteria)) == 0 {
@@ -159,9 +170,19 @@ func buildIssueBody(in *store.Intake, d *Draft, overrideBranch ...string) string
 			fmt.Fprintf(&b, "  - %s\n", item)
 		}
 	}
+	full := fullContract(d)
+	if txt := strings.TrimSpace(d.ExternalIOFailureContract); txt != "" || full {
+		fmt.Fprintf(&b, "- **External I/O & Failure Contract**: %s\n", draftProse(orNone(txt)))
+	}
+	if txt := strings.TrimSpace(d.ContractCompatibility); txt != "" || full {
+		fmt.Fprintf(&b, "- **Contract & Compatibility**: %s\n", draftProse(orNone(txt)))
+	}
 	b.WriteString("\n## Acceptance Criteria\n\n")
 	for _, item := range acceptanceItems(d.AcceptanceCriteria) {
 		fmt.Fprintf(&b, "- [ ] %s\n", draftProse(item))
+	}
+	if txt := strings.TrimSpace(d.Verification); txt != "" || full {
+		fmt.Fprintf(&b, "\n## Verification\n\n%s\n", draftProse(orUnknown(txt)))
 	}
 	b.WriteString("\n## Dependencies\n\n")
 	if len(d.Dependencies) == 0 {
@@ -220,4 +241,11 @@ func orUnknown(s string) string {
 		return text
 	}
 	return "unknown"
+}
+
+func orNone(s string) string {
+	if text := strings.TrimSpace(s); text != "" {
+		return text
+	}
+	return "None"
 }
