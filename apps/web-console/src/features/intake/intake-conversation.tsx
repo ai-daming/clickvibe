@@ -14,7 +14,7 @@ import {
 } from './material-preview'
 
 const ACTION_LABELS: Record<string, string> = {
-  confirm: '确认并实施',
+  confirm: '确认建单',
   approve_issue_edit: '确认正文修改',
   pause: '暂停',
   cancel: '取消',

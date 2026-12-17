@@ -298,13 +298,13 @@ func (s *Service) reuseIssue(ctx context.Context, o WorkerOptions, row store.Int
 	if issue.Number != r.DuplicateNumber || !strings.EqualFold(issue.State, "open") {
 		return s.failRead(ctx, row, "读取沿用的 Issue", errors.New("目标 Issue 已无法沿用"), false)
 	}
-	_, err = s.mutate(ctx, row, func(row *store.IntakeRow, r *record) error {
+	updated, err := s.mutate(ctx, row, func(row *store.IntakeRow, r *record) error {
 		finishIssue(row, r, issue.Number, issue.URL, issue.Labels...)
 		r.IssueReused = true
 		return nil
 	})
-	if err == nil && o.Scan != nil {
-		o.Scan(repo.Repo)
+	if err == nil {
+		scanWebIssue(updated, o.Scan)
 	}
 	return err
 }
@@ -352,6 +352,13 @@ func setWriteUnknown(row *store.IntakeRow, r *record, err error) {
 	// reconciliation read; anything else waits for the operator.
 	if r.WritePhase == writeIssue && !r.LookedUp && validCreateJournal(*r) {
 		row.NextAt = nowMilli() + createLookupDelay.Milliseconds()
+	}
+}
+
+// Feishu queues the scan with its topic binding. Web has no bridge.
+func scanWebIssue(row store.IntakeRow, scan func(string)) {
+	if row.Owner != "" && row.Status == statusCompleted && scan != nil {
+		scan(row.Repo)
 	}
 }
 

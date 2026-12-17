@@ -178,6 +178,11 @@ func (s *Service) mutateTx(ctx context.Context, expected store.IntakeRow, update
 				r.SpecRevision = max(1, r.SpecRevision)
 				err := tx.BindIssue(r.IssueKey, r.ID, r.SpecRevision, r.SpecEnabled)
 				if r.IssueReused && errors.Is(err, store.ErrConflict) {
+					// Discard the uncommitted receipt before offering a new issue.
+					r, err = unpack(row)
+					if err != nil {
+						return err
+					}
 					resetReusedIssue(&r, &row)
 				} else if err != nil {
 					return err

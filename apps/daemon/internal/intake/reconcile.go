@@ -54,9 +54,7 @@ func (s *Service) Reconcile(ctx context.Context, id string, decision Reconciliat
 		if err != nil {
 			return Session{}, fmt.Errorf("%w: %s", ErrReconcileLookup, github.SummarizeDiagnostic(err.Error()))
 		}
-		if err := r.checkCreatedLabels(issue.Labels); err != nil {
-			return Session{}, fmt.Errorf("%w: %s", ErrReconcileLookup, err)
-		}
+		// The operator confirms the issue identity. Labels may have changed since creation.
 		if issue.Number != decision.IssueNumber || issue.URL == "" {
 			return Session{}, store.ErrConflict
 		}
@@ -123,9 +121,7 @@ func (s *Service) Reconcile(ctx context.Context, id string, decision Reconciliat
 	if err != nil {
 		return Session{}, err
 	}
-	if issue.Number > 0 && s.Scan != nil {
-		s.Scan(r.Repo)
-	}
+	scanWebIssue(updated, s.Scan)
 	result, err := unpack(updated)
 	if err != nil {
 		return Session{}, err

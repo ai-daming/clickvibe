@@ -5,6 +5,54 @@ import (
 	"time"
 )
 
+func TestUpgradePreservesWebApprovalBeforeDraft(t *testing.T) {
+	path := t.TempDir() + "/state.db"
+	db, err := Open(path, 25)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.Exec(`
+		INSERT INTO intake_sessions(id,owner,connector,conversation,repo,status,next_at,data) VALUES
+		('button','owner','web','one','acme/app','processing',1,
+		 '{"create_only":true,"pending":"summary","approved_id":"yes","messages":[
+			{"id":"ask","role":"user","text":"原需求"},{"id":"yes","role":"user","text":"确认建单"},
+			{"id":"other","role":"assistant","text":"其他消息"}]}'),
+		('typed','owner','web','two','acme/app','paused',0,
+		 '{"create_only":true,"pending":"summary","approved_id":"typed","messages":[
+			{"id":"typed","role":"user","text":"按刚才的方案，保留导出功能"}]}'),
+		('missing','owner','web','four','acme/app','paused',0,
+		 '{"create_only":true,"pending":"summary","approved_id":"gone","messages":[
+			{"id":"ask","role":"user","text":"原需求"}]}'),
+		('normal','owner','web','three','acme/app','processing',1,
+		 '{"create_only":false,"pending":"summary","approved_id":"yes","messages":[
+			{"id":"yes","role":"user","text":"确认建单"}]}');
+		PRAGMA user_version=41;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(path, 25)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for id, want := range map[string]string{
+		"button":  "原需求|确认建单\n只建单，暂缓执行|其他消息",
+		"typed":   "按刚才的方案，保留导出功能\n只建单，暂缓执行",
+		"missing": "原需求",
+		"normal":  "确认建单",
+	} {
+		var got string
+		err := db.db.QueryRow(`SELECT group_concat(json_extract(m.value,'$.text'),'|' ORDER BY m.key)
+			FROM intake_sessions s, json_each(CAST(s.data AS TEXT),'$.messages') m
+			WHERE s.id=? AND json_type(CAST(s.data AS TEXT),'$.create_only') IS NULL`, id).Scan(&got)
+		if err != nil || got != want {
+			t.Errorf("%s: got %q, want %q: %v", id, got, want, err)
+		}
+	}
+}
+
 func TestUpgradeRechecksUnstartedIssuesAgainstGitHub(t *testing.T) {
 	ctx := t.Context()
 	path := t.TempDir() + "/state.db"

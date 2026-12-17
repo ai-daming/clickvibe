@@ -1554,14 +1554,27 @@ func migrateV42(tx *Tx) error {
 		WHERE json_valid(CAST(data AS TEXT)) AND json_extract(CAST(data AS TEXT),'$.create_only')=1)`); err != nil {
 		return err
 	}
+	// Before the draft existed the Web button stored its choice separately
+	// from the confirmation text. Keep both on the original approving turn.
 	_, err := tx.Exec(`
 		UPDATE intake_sessions
 		SET data=CAST(json_remove(
-			CASE WHEN json_extract(CAST(data AS TEXT),'$.create_only')=1
-				AND COALESCE(json_extract(CAST(data AS TEXT),'$.issue_key'),'')=''
-				AND json_type(CAST(data AS TEXT),'$.lead_draft')='object'
-			THEN json_set(CAST(data AS TEXT),'$.lead_draft.labels',json_array('clickvibe:ignore'))
-			ELSE CAST(data AS TEXT) END, '$.create_only') AS BLOB)
+			CASE
+				WHEN json_extract(CAST(data AS TEXT),'$.create_only') IS NOT 1
+					OR COALESCE(json_extract(CAST(data AS TEXT),'$.issue_key'),'')!=''
+				THEN CAST(data AS TEXT)
+				WHEN json_type(CAST(data AS TEXT),'$.lead_draft')='object'
+				THEN json_set(CAST(data AS TEXT),'$.lead_draft.labels',json_array('clickvibe:ignore'))
+				WHEN json_extract(CAST(data AS TEXT),'$.pending')='summary'
+				THEN COALESCE((
+					SELECT json_set(CAST(data AS TEXT),m.fullkey||'.text',
+						COALESCE(json_extract(m.value,'$.text'),'')||char(10)||'只建单，暂缓执行')
+					FROM json_each(CAST(data AS TEXT),'$.messages') AS m
+					WHERE json_extract(m.value,'$.role')='user'
+					  AND json_extract(m.value,'$.id')=NULLIF(json_extract(CAST(data AS TEXT),'$.approved_id'),'')
+				), CAST(data AS TEXT))
+				ELSE CAST(data AS TEXT)
+			END, '$.create_only') AS BLOB)
 		WHERE json_valid(CAST(data AS TEXT)) AND json_type(CAST(data AS TEXT),'$.create_only') IS NOT NULL;
 		PRAGMA user_version=42;`)
 	return err

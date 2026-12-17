@@ -281,12 +281,12 @@ func (s *Service) postCreate(ctx context.Context, o WorkerOptions, row store.Int
 		writeErr = pending.checkCreatedLabels(issue.Labels)
 	}
 	if writeErr == nil {
-		_, err := s.mutate(settle, row, func(row *store.IntakeRow, r *record) error {
+		updated, err := s.mutate(settle, row, func(row *store.IntakeRow, r *record) error {
 			finishIssue(row, r, issue.Number, issue.URL, issue.Labels...)
 			return nil
 		})
-		if err == nil && o.Scan != nil {
-			o.Scan(repo.Repo)
+		if err == nil {
+			scanWebIssue(updated, o.Scan)
 		}
 		return err
 	}
@@ -404,7 +404,7 @@ func (s *Service) lookupCreateOutcome(ctx context.Context, o WorkerOptions, row 
 // an administrator who settled or reopened concurrently wins, and the
 // automated bind quietly stands down.
 func (s *Service) bindFoundCreate(ctx context.Context, o WorkerOptions, row store.IntakeRow, observed record, issue github.IntakeIssue) error {
-	_, err := s.mutate(ctx, row, func(row *store.IntakeRow, r *record) error {
+	updated, err := s.mutate(ctx, row, func(row *store.IntakeRow, r *record) error {
 		if r.Status != statusWriteUnknown || r.Writing || r.CreateMarker != observed.CreateMarker {
 			return store.ErrConflict
 		}
@@ -417,9 +417,7 @@ func (s *Service) bindFoundCreate(ctx context.Context, o WorkerOptions, row stor
 		}
 		return err
 	}
-	if o.Scan != nil {
-		o.Scan(observed.Repo)
-	}
+	scanWebIssue(updated, o.Scan)
 	return nil
 }
 

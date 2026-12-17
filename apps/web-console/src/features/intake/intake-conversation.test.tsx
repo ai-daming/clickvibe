@@ -212,7 +212,7 @@ describe('intake conversation rendering', () => {
   it('offers the formal diff approval action and one confirm action', () => {
     const html = render(baseSession({ spec_enabled: true, actions: ['confirm', 'approve_issue_edit', 'pause'] }))
     expect(html).toContain('确认正文修改')
-    expect(html).toContain('确认并实施')
+    expect(html).toContain('确认建单')
     expect(html).not.toContain('只建单')
     expect(html).toContain('暂停')
     expect(html).toContain('data-action-kind="approve_issue_edit"')
@@ -223,9 +223,9 @@ describe('intake conversation rendering', () => {
       baseSession({ spec_enabled: false, messages: [{ id: 'm1', role: 'assistant', text: '你想保留编号吗？' }] }),
     )
     expect(topic).not.toContain('只建单')
-    expect(topic).toContain('确认并实施')
+    expect(topic).toContain('确认建单')
     expect(topic).toContain('Lead')
-    expect(topic).not.toContain('确认建单')
+    expect(topic).not.toContain('确认并实施')
     expect(render(baseSession({ actions: [] }))).not.toContain('只建单')
     const html = render(baseSession({ status: 'completed', actions: [], spec_status: 'question' }))
     expect(html).toContain('已建单')

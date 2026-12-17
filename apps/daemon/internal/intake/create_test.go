@@ -1208,6 +1208,64 @@ func (src *createdSource) GetIssueWithDependencies(ctx context.Context, repo con
 	return src.GetIssue(ctx, repo, key)
 }
 
+func TestReconcileAfterLostReceiptAndIgnoreLabelRemoval(t *testing.T) {
+	ctx := t.Context()
+	db, _ := openIntakeStore(t)
+	s := New(db, testResolve)
+	session, err := s.Start(ctx, "", "", Create{Repo: "acme/app", Origin: &Origin{
+		Connector: "feishu:bot", Conversation: "chat/root", Requester: "requester",
+	}, Input: Input{ID: "original", Kind: "message", Text: "建单，先不要执行"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	draft := summaryDraft()
+	draft.Labels = []string{"clickvibe:ignore"}
+	a := &recoveryAgent{results: []intakeagent.Result{{Intent: intakeagent.IntentComplete, Draft: draft}}}
+	g := &createGitHub{postErr: func(int) error { return errors.New("lost POST receipt") }}
+	runCreateWorker(t, s, g, a)
+	runCreateWorker(t, s, g, a)
+	_, r := loadIntakeRecord(t, db, session.ID)
+	if r.Status != statusWriteUnknown || g.posts != 1 || strings.Join(g.postLabels[0], ",") != "clickvibe:ignore" {
+		t.Fatalf("create: status=%s posts=%d labels=%v", r.Status, g.posts, g.postLabels)
+	}
+
+	// GitHub created the issue, but someone removed the label before the marker lookup.
+	issue := github.IntakeIssue{Number: 42, URL: "https://github.com/acme/app/issues/42", Title: g.postTitles[0], Body: g.postBodies[0], State: "open"}
+	g.matches = []github.IntakeIssue{issue}
+	rewindDue(t, s, session.ID)
+	runCreateWorker(t, s, g, a)
+	_, r = loadIntakeRecord(t, db, session.ID)
+	if r.Status != statusWriteUnknown || r.IssueKey != "" || g.lookups != 1 || !strings.Contains(r.Error, "clickvibe:ignore") {
+		t.Fatalf("automatic lookup: status=%s issue=%q lookups=%d error=%q", r.Status, r.IssueKey, g.lookups, r.Error)
+	}
+	repo, _ := testResolve(ctx, "acme/app")
+	now := time.Now().UTC()
+	src := &createdSource{issue: discovery.Issue{Repo: repo.Repo, Number: issue.Number, Title: issue.Title, Body: issue.Body, State: issue.State, CreatedAt: now}}
+	scanner := discovery.Scanner{Store: db, Source: src, Now: func() time.Time { return now }}
+	if err := scanner.Scan(ctx, repo); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := db.Claim(ctx, 2, []string{repo.Repo}); err != nil || ok {
+		t.Fatalf("claimed before operator verification: ok=%v err=%v", ok, err)
+	}
+
+	s.LookupIssue = func(_ context.Context, target config.Repo, number int) (github.IntakeIssue, error) {
+		if target.Repo != repo.Repo || number != issue.Number {
+			t.Fatalf("unexpected lookup: %s#%d", target.Repo, number)
+		}
+		return issue, nil
+	}
+	bound, err := s.Reconcile(ctx, session.ID, Reconciliation{Revision: r.Revision, IssueNumber: issue.Number})
+	if err != nil || bound.Status != statusCompleted || bound.IssueKey != "acme/app#42" {
+		t.Fatalf("operator reconciliation: status=%s issue=%q err=%v", bound.Status, bound.IssueKey, err)
+	}
+	runCreateWorker(t, s, g, a)
+	claimed, ok, err := db.Claim(ctx, 2, []string{repo.Repo})
+	if err != nil || !ok || claimed.IssueKey != bound.IssueKey || g.posts != 1 || g.lookups != 1 {
+		t.Fatalf("after binding: issue=%q ok=%v err=%v posts=%d lookups=%d", claimed.IssueKey, ok, err, g.posts, g.lookups)
+	}
+}
+
 func TestIntakeCreateUsesGitHubLabelOnly(t *testing.T) {
 	for _, tc := range []struct {
 		name, text string
@@ -1215,6 +1273,7 @@ func TestIntakeCreateUsesGitHubLabelOnly(t *testing.T) {
 		missing    bool
 	}{
 		{"normal", "建", nil, false},
+		{"web", "建", nil, false},
 		{"followup", "建", nil, false},
 		{"explicit", "建单，先不要执行", []string{"clickvibe:ignore"}, false},
 		{"unconfirmed label", "只建单", []string{"clickvibe:ignore"}, true},
@@ -1222,7 +1281,14 @@ func TestIntakeCreateUsesGitHubLabelOnly(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			db, _ := openIntakeStore(t)
 			s := New(db, testResolve)
-			session, err := s.Start(t.Context(), "", "", Create{Repo: "acme/app", Origin: &Origin{Connector: "feishu:bot", Conversation: "chat/root", Requester: "requester"}, Input: Input{ID: "original", Kind: "message", Text: tc.text}})
+			req := Create{Repo: "acme/app", Input: Input{ID: "original", Kind: "message", Text: tc.text}}
+			owner, key, wantScans := "", "", 0
+			if tc.name == "web" {
+				owner, key, wantScans = "requester", "web-original", 1
+			} else {
+				req.Origin = &Origin{Connector: "feishu:bot", Conversation: "chat/root", Requester: "requester"}
+			}
+			session, err := s.Start(t.Context(), owner, key, req)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1262,8 +1328,8 @@ func TestIntakeCreateUsesGitHubLabelOnly(t *testing.T) {
 			if len(tc.labels) > 0 && !strings.Contains(r.Messages[len(r.Messages)-1].Text, "clickvibe:ignore") {
 				t.Fatal("missing explanation of how to enable issue")
 			}
-			if scans != 1 {
-				t.Fatalf("want a single discovery request, got %d", scans)
+			if scans != wantScans {
+				t.Errorf("daemon scans before channel binding = %d, want %d", scans, wantScans)
 			}
 			now := time.Now().UTC()
 			repo, _ := testResolve(t.Context(), "acme/app")
@@ -1295,6 +1361,10 @@ func TestIntakeCreateUsesGitHubLabelOnly(t *testing.T) {
 			claimed, ok, err := db.Claim(t.Context(), 2, []string{repo.Repo})
 			if err != nil || !ok || claimed.IssueKey != r.IssueKey {
 				t.Fatalf("claim of original issue: %v %v %v", claimed.IssueKey, ok, err)
+			}
+			view, err := s.Get(t.Context(), owner, session.ID)
+			if err != nil || view.SpecStatus != store.SpecAdmitted || view.SpecSummary != "已进入实施任务。" {
+				t.Fatalf("after claim: %q %q %v", view.SpecStatus, view.SpecSummary, err)
 			}
 			scan()
 			if _, dup, err := db.Claim(t.Context(), 2, []string{repo.Repo}); err != nil || dup || g.posts != 1 {
