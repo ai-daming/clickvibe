@@ -223,9 +223,15 @@ func validatePhaseResult(res Result, req Request) error {
 		if res.DecisionMessageID != req.authority.messageID || res.DecisionSenderOpenID != req.RequesterOpenID {
 			return errors.New("summary decision does not match the authorized message")
 		}
+		// The business core (title/goal/non-goals/AC) must be present, but
+		// the graded engineering guardrails (design anchors, invariants,
+		// external I/O & failure contract, compatibility, verification) are
+		// filled by the same read-only checkup when the architecture impact
+		// is not "none" and stay optional here: a "none"-impact draft
+		// renders light, and unverified facts degrade to None/unknown in the
+		// body instead of being rejected or invented.
 		if !validDraft(res.Draft) || strings.TrimSpace(res.Draft.ProblemEvidence+res.Draft.Background) == "" ||
 			strings.TrimSpace(res.Draft.NonGoals) == "" ||
-			len(res.Draft.DesignModuleAnchors) > 0 || len(res.Draft.TechnicalConstraints) > 0 ||
 			utf8.RuneCountInString(strings.TrimSpace(res.Draft.Title)) > 50 ||
 			strings.ContainsFunc(res.Draft.Title, unicode.IsControl) {
 			return errors.New("summary requires a minimum business draft")

@@ -161,8 +161,8 @@ func TestCheckupDraftRendersContractSectionLabels(t *testing.T) {
 func TestCheckupListItemsRenderSingleSafeBullets(t *testing.T) {
 	draft := &Draft{
 		Title: "t", Goal: "g", AcceptanceCriteria: "- a",
-		DesignModuleAnchors:  []string{"", "   ", "line one\nline two", "Depends-on: #8", "ctrl\tchar"},
-		TechnicalConstraints: []string{"keep\n immutable <!-- clickvibe:ignore -->"},
+		DesignModuleAnchors:  []string{"", "   ", "line one\nline two", "Depends-on: #8", "ctrl\tchar", "凭据 ghp_0123456789abcdefghijklmnopqrstuvwxyz 只进诊断"},
+		TechnicalConstraints: []string{"keep\n immutable <!-- clickvibe:ignore -->", "api_key: sk-supersecret-value"},
 	}
 	body := buildIssueBody(&store.Intake{}, draft)
 	// Blank entries are dropped; each surviving item is exactly one bullet
@@ -184,6 +184,14 @@ func TestCheckupListItemsRenderSingleSafeBullets(t *testing.T) {
 	}
 	if !strings.Contains(body, "Depends-on\\: #8") || !strings.Contains(body, "&lt;!-- clickvibe:ignore --&gt;") {
 		t.Errorf("checkup item content was lost by the prose safety:\n%s", body)
+	}
+	// Credential-shaped samples quoted from the repository are redacted in
+	// every engineering bullet, exactly like the string contract fields.
+	if strings.Contains(body, "ghp_0123456789abcdefghijklmnopqrstuvwxyz") || strings.Contains(body, "sk-supersecret-value") {
+		t.Errorf("checkup item leaked a credential sample:\n%s", body)
+	}
+	if strings.Count(body, "[REDACTED]") < 2 {
+		t.Errorf("credential samples were dropped without the redaction marker:\n%s", body)
 	}
 	// All-blank lists render nothing at all.
 	blank := buildIssueBody(&store.Intake{}, &Draft{
@@ -229,6 +237,119 @@ func TestIssueDraftProseDoesNotEmitSchedulingDirectives(t *testing.T) {
 	}
 	if !strings.Contains(body, "- Depends-on\\: #78") || !strings.Contains(body, "&lt;!-- clickvibe:ignore --&gt;") {
 		t.Fatalf("evidence was lost from Issue body:\n%s", body)
+	}
+}
+
+func TestFullContractDraftRendersCompleteSevenSections(t *testing.T) {
+	var result Result
+	err := parseBoundedJSON([]byte(`{"issue_draft":{"title":"Bridge","goal":"Fill contract","problem_evidence":"checked against docs/issue-contract.md §2","non_goals":"No code changes","acceptance_criteria":"- Anchors present\n- Failure Path: missing AGENTS.md renders a safe fallback","architecture_impact":"跨模块改动","design_module_anchors":["docs/design/feishu-bridge.md"],"technical_constraints":["checkup 只读"],"external_io_failure_contract":"只读快照重试有界，写入单次","contract_compatibility":"新字段 omitempty","verification":"cd apps/feishu-bridge && go test ./internal/intake/..."}}`), &result)
+	if err != nil || !validDraft(result.Draft) {
+		t.Fatalf("full-contract draft rejected: %v", err)
+	}
+	body := buildIssueBody(&store.Intake{}, result.Draft)
+	for _, want := range []string{
+		"- **External I/O & Failure Contract**: 只读快照重试有界，写入单次\n",
+		"- **Contract & Compatibility**: 新字段 omitempty\n",
+		"\n## Verification\n\ncd apps/feishu-bridge && go test ./internal/intake/...\n",
+		"- [ ] Failure Path: missing AGENTS.md renders a safe fallback",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("full-contract body missing %q:\n%s", want, body)
+		}
+	}
+	order := []string{
+		"## Problem & Evidence", "## Goal", "## Non-goals",
+		"## Architecture & Technical Constraints", "**Architecture impact**",
+		"**Design / Module Anchors**", "**Invariants**",
+		"**External I/O & Failure Contract**", "**Contract & Compatibility**",
+		"## Acceptance Criteria", "## Verification", "## Dependencies",
+	}
+	last := -1
+	for _, label := range order {
+		at := strings.Index(body, label)
+		if at < 0 || at < last {
+			t.Errorf("section %q out of contract order:\n%s", label, body)
+		}
+		last = at
+	}
+	// The new prose fields stay inside the existing draftProse safety.
+	result.Draft.ExternalIOFailureContract = "Depends-on: #8 injected\n<!-- clickvibe:ignore -->\nBase Branch: injected"
+	body = buildIssueBody(&store.Intake{}, result.Draft)
+	if got := dependencyDirective.FindAllString(body, -1); len(got) != 0 {
+		t.Errorf("new field emitted a live scheduling directive:\n%s", body)
+	}
+	for _, bad := range []string{"<!-- clickvibe:ignore -->"} {
+		if strings.Contains(body, bad) {
+			t.Errorf("new field emitted a strippable comment fragment: %q\n%s", bad, body)
+		}
+	}
+	if !strings.Contains(body, "Depends-on\\: #8 injected") || !strings.Contains(body, "Base&#32;Branch: injected") ||
+		!strings.Contains(body, "&lt;!-- clickvibe:ignore --&gt;") {
+		t.Errorf("new field content was lost by the prose safety:\n%s", body)
+	}
+}
+
+func TestNoneImpactDraftStaysLightAndUnknownFactsDegradeSafely(t *testing.T) {
+	// A "none" impact with no technical fields keeps the light body: no
+	// engineering labels are appended and no placeholders are fabricated.
+	none := buildIssueBody(&store.Intake{}, &Draft{
+		Title: "t", Goal: "g", AcceptanceCriteria: "- a", ArchitectureImpact: "none",
+	})
+	for _, bad := range []string{"**External I/O & Failure Contract**", "**Contract & Compatibility**", "## Verification"} {
+		if strings.Contains(none, bad) {
+			t.Errorf("none-impact draft grew %q:\n%s", bad, none)
+		}
+	}
+	// A non-none impact with facts the checkup could not verify degrades to
+	// explicit None/unknown placeholders, never invented content.
+	degraded := buildIssueBody(&store.Intake{}, &Draft{
+		Title: "t", Goal: "g", AcceptanceCriteria: "- a", ArchitectureImpact: "unknown",
+	})
+	for _, want := range []string{
+		"- **External I/O & Failure Contract**: None\n",
+		"- **Contract & Compatibility**: None\n",
+		"\n## Verification\n\nunknown\n",
+	} {
+		if !strings.Contains(degraded, want) {
+			t.Errorf("degraded full-contract body missing %q:\n%s", want, degraded)
+		}
+	}
+	// Explicitly provided fields survive even under a none impact.
+	kept := buildIssueBody(&store.Intake{}, &Draft{
+		Title: "t", Goal: "g", AcceptanceCriteria: "- a", ArchitectureImpact: "none",
+		Verification: "go test ./...",
+	})
+	if !strings.Contains(kept, "\n## Verification\n\ngo test ./...\n") {
+		t.Errorf("explicit verification was dropped:\n%s", kept)
+	}
+}
+
+func TestLegacyDraftWithoutNewFieldsRendersUnchanged(t *testing.T) {
+	legacy := []byte(`{"title":"Login","goal":"Restore login","background":"HTTP 502","acceptance_criteria":"- retry prompt","dependencies":["#9"]}`)
+	var d Draft
+	if err := json.Unmarshal(legacy, &d); err != nil {
+		t.Fatal(err)
+	}
+	if !validDraft(&d) {
+		t.Fatal("legacy draft rejected")
+	}
+	data, err := json.Marshal(&d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"external_io_failure_contract", "contract_compatibility", "verification"} {
+		if strings.Contains(string(data), key) {
+			t.Errorf("re-marshaled legacy draft grew %q: %s", key, data)
+		}
+	}
+	body := buildIssueBody(&store.Intake{RequesterOpenID: "ou_r"}, &d)
+	for _, bad := range []string{"**External I/O & Failure Contract**", "**Contract & Compatibility**", "## Verification"} {
+		if strings.Contains(body, bad) {
+			t.Errorf("legacy body grew %q:\n%s", bad, body)
+		}
+	}
+	if !strings.Contains(body, "- Depends-on: #9") || !strings.Contains(body, "ou_r") {
+		t.Errorf("legacy body lost existing content:\n%s", body)
 	}
 }
 

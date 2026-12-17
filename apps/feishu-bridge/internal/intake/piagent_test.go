@@ -644,7 +644,7 @@ func TestBuildIntakePromptKeepsProtocolsAndBatchFlags(t *testing.T) {
 	req.phase = phaseSummary
 	req.authority = summaryAuthority{messageID: "om_5", choice: "new"}
 	prompt := buildIntakePrompt(req, nil, protocols)
-	for _, want := range []string{"# Contract", "沿用还是新建", "[当前批次]", "[历史]", "message_id=om_5", "sender_open_id=ou_req", "技术设计交给 Lead", "issue_draft"} {
+	for _, want := range []string{"# Contract", "沿用还是新建", "[当前批次]", "[历史]", "message_id=om_5", "sender_open_id=ou_req", "不在群聊追问技术细节", "external_io_failure_contract", "issue_draft"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt missing %q:\n%s", want, prompt)
 		}
@@ -1133,7 +1133,7 @@ func TestIntakeLoadsProductProtocols(t *testing.T) {
 			if strings.Contains(string(prompt), wantGrill) {
 				t.Fatal("clarification override leaked into summary")
 			}
-			for _, want := range []string{"# ClickVibe Issue Contract", "problem_evidence", "失败", "技术设计交给 Lead"} {
+			for _, want := range []string{"# ClickVibe Issue Contract", "problem_evidence", "失败", "不在群聊追问技术细节"} {
 				if !strings.Contains(string(prompt), want) {
 					t.Errorf("Pi prompt missing %q", want)
 				}

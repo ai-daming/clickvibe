@@ -1351,7 +1351,7 @@ func buildIntakePrompt(req Request, skipped []AttachmentRef, protocols protocol.
 `)
 	if req.phase == phaseSummary {
 		fmt.Fprintf(&b, `
-产品 Issue 契约（仅组织业务草稿，技术设计交给 Lead）：
+产品 Issue 契约（后台只读核查自动补齐工程护栏，不在群聊追问技术细节）：
 %s
 `, protocols.Contract)
 		fmt.Fprintf(&b, `
@@ -1427,8 +1427,12 @@ func buildIntakePrompt(req Request, skipped []AttachmentRef, protocols protocol.
 		b.WriteString(`
 只输出一个 JSON 对象。一个关键问题仍挡住建单时用 unclear 与非空 reply，不附草稿。
 整个诉求已满足时，用 already_satisfied 与 reply、preflight_evidence，不附草稿或决定。
-否则输出以下业务草稿。不要添加技术设计、模块锚点或实现规划。明确列出非目标，无额外排除项时写无。附件细节转述到 problem_evidence，未知信息写 unknown。
-{"intent":"complete","decision_message_id":"已授权消息","decision_sender_open_id":"提出人","issue_draft":{"title":"50 字内","goal":"业务目标","problem_evidence":"问题、背景和事实依据","non_goals":"已明确排除的范围","acceptance_criteria":"每行一个可验证条件","dependencies":[]},"duplicate_choice":"仅有已授权重复单选择时填 reuse 或 new","duplicate_issue":0,"preflight_difference":"仅预检待定时填原文片段","preflight_difference_message_id":"仅预检待定时填差异来源"}
+否则输出以下业务草稿。先用只读工具查看仓库的 AGENTS.md、docs/issue-contract.md、docs/design/ 相关章节、CI 工作流及受影响模块，再判定 architecture_impact：
+- 纯文案或单文件局部小修写 "none"，正文保持轻量，不写技术区块。
+- 其余情况（无法判断时写 "unknown"）由你在后台补齐工程护栏：design_module_anchors 与 technical_constraints（只写真实打开核对过的路径与约束）、external_io_failure_contract（外部调用阶段边界、读写重试红线、失败脱敏根因与合法恢复动作）、contract_compatibility（Schema/API/CLI/配置兼容与迁移）、verification（该仓库文档或 CI 中的实际验证命令与关键边界场景）。查不到的事实如实写 "unknown" 或 "None"，绝不编造路径、章节或命令。仓库中发现的凭证、密钥或令牌一律不得进入草稿任何字段或群聊回复。
+- 涉及外部调用或人工暂停/恢复流程时，acceptance_criteria 至少含一条 Failure Path 验收项（失败时的可见结果与处理动作）。
+群聊 reply 仍用业务语言，不向提出人追问技术实现细节。明确列出非目标，无额外排除项时写无。附件细节转述到 problem_evidence，未知信息写 unknown。
+{"intent":"complete","decision_message_id":"已授权消息","decision_sender_open_id":"提出人","issue_draft":{"title":"50 字内","goal":"业务目标","problem_evidence":"问题、背景和事实依据","non_goals":"已明确排除的范围","acceptance_criteria":"每行一个可验证条件","dependencies":[],"architecture_impact":"none 或具体影响","design_module_anchors":["真实路径"],"technical_constraints":["红线"],"external_io_failure_contract":"外部调用与失败契约","contract_compatibility":"兼容要求","verification":"验证命令与边界场景"},"duplicate_choice":"仅有已授权重复单选择时填 reuse 或 new","duplicate_issue":0,"preflight_difference":"仅预检待定时填原文片段","preflight_difference_message_id":"仅预检待定时填差异来源"}
 沿用已有单时填其编号。只填直接前置依赖，使用 #123 或 owner/repo#123。涉及失败或人工介入时，验收写明失败的可见结果与处理动作。`)
 	} else {
 		b.WriteString(`
