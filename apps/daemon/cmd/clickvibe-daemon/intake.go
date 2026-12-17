@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/cliauth"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/intakeagent"
 )
@@ -30,6 +31,7 @@ func newDiscussionLead(cfg config.Config, lead config.Role) intakeagent.Agent {
 func newDiscussionLeadOptions(cfg config.Config, lead config.Role) intakeagent.PiOptions {
 	opts := intakeagent.PiOptions{
 		Model:            lead.Model,
+		ReservedEnv:      cliauth.ReservedEnv(config.ControlTokenEnv, cfg.ModelConnections),
 		WorkCacheDir:     filepath.Join(cfg.StateDir, "intake", "repos"),
 		SkillsDir:        cfg.SkillsDir,
 		Timeout:          leadTimeout(lead.TimeoutSeconds),

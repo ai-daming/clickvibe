@@ -12,12 +12,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/cliauth"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/intakeagent/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
@@ -42,10 +44,11 @@ type PiOptions struct {
 	// Nothing else from the app/daemon environment is inherited; GitHub/gh
 	// credential variables are never passed.
 	PassEnv []string
-	Proxy   config.Proxy
+	// ReservedEnv names credentials owned by the daemon or named connections.
+	ReservedEnv map[string]bool
+	Proxy       config.Proxy
 	// Connection optionally selects a non-native model provider endpoint
-	// for backends that support one (Claude). Nil uses the backend's
-	// native provider credentials from the ambient environment.
+	// for the selected backend. Nil keeps the CLI's native credentials.
 	Connection *ModelConnection
 	// Env is the explicit environment map used to resolve connection
 	// credentials; nil falls back to the daemon's native environment.
@@ -95,17 +98,18 @@ const maxPromptBytes = 512 << 10
 // PiAgent runs each Lead turn in the topic's native session. Reads are
 // scoped to its checkout and the selected attachment directories.
 type PiAgent struct {
-	model      string
-	cacheDir   string
-	skillsDir  string
-	timeout    time.Duration
-	fetchMin   time.Duration
-	passEnv    []string
-	proxy      config.Proxy
-	conn       *ModelConnection
-	env        map[string]string
-	bin        string // overridable for tests
-	githubRepo func(repo string) string
+	model       string
+	cacheDir    string
+	skillsDir   string
+	timeout     time.Duration
+	fetchMin    time.Duration
+	passEnv     []string
+	reservedEnv map[string]bool
+	proxy       config.Proxy
+	conn        *ModelConnection
+	env         map[string]string
+	bin         string // overridable for tests
+	githubRepo  func(repo string) string
 
 	fetchMu   sync.Mutex
 	lastFetch map[fetchKey]time.Time
@@ -134,19 +138,20 @@ func NewPiAgent(opts PiOptions) *PiAgent {
 		fetchMin = 60 * time.Second
 	}
 	return &PiAgent{
-		model:      model,
-		cacheDir:   opts.WorkCacheDir,
-		skillsDir:  opts.SkillsDir,
-		timeout:    timeout,
-		fetchMin:   fetchMin,
-		conn:       opts.Connection,
-		env:        opts.Env,
-		passEnv:    append([]string(nil), opts.PassEnv...),
-		proxy:      opts.Proxy,
-		bin:        "pi",
-		githubRepo: defaultGitHubCloneURL,
-		lastFetch:  map[fetchKey]time.Time{},
-		locks:      map[string]chan struct{}{},
+		model:       model,
+		cacheDir:    opts.WorkCacheDir,
+		skillsDir:   opts.SkillsDir,
+		timeout:     timeout,
+		fetchMin:    fetchMin,
+		conn:        opts.Connection,
+		env:         opts.Env,
+		reservedEnv: opts.ReservedEnv,
+		passEnv:     append([]string(nil), opts.PassEnv...),
+		proxy:       opts.Proxy,
+		bin:         "pi",
+		githubRepo:  defaultGitHubCloneURL,
+		lastFetch:   map[fetchKey]time.Time{},
+		locks:       map[string]chan struct{}{},
 	}
 }
 
@@ -848,31 +853,76 @@ func firstEnv(names ...string) string {
 	return ""
 }
 
-// piEnv builds a sanitized environment for the Pi process: a small core
-// allowlist plus explicitly configured provider credential names (PassEnv).
-// GitHub/gh and Feishu variables are never inherited implicitly.
+var piAPIKeyRef = regexp.MustCompile(`^\$(?:([a-zA-Z_][a-zA-Z0-9_]*)|\{([a-zA-Z_][a-zA-Z0-9_]*)\})$`)
+
+// Pi owns parsing and reporting invalid settings. Discover only direct apiKey
+// environment references here, without evaluating commands or reading auth.json.
+func piModelKeyNames(dir, model string) []string {
+	if dir == "" {
+		dir = "~/.pi/agent"
+	}
+	if dir == "~" || strings.HasPrefix(dir, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil
+		}
+		dir = filepath.Join(home, dir[1:])
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "models.json"))
+	if err != nil {
+		return nil
+	}
+	var models struct {
+		Providers map[string]struct {
+			APIKey string `json:"apiKey"`
+		} `json:"providers"`
+	}
+	if json.Unmarshal(data, &models) != nil {
+		return nil
+	}
+	provider, _, qualified := strings.Cut(model, "/")
+	var keys []string
+	for id, entry := range models.Providers {
+		if qualified && provider != id {
+			continue
+		}
+		if ref := piAPIKeyRef.FindStringSubmatch(entry.APIKey); ref != nil {
+			keys = append(keys, ref[1]+ref[2])
+		}
+	}
+	return keys
+}
+
+// piEnv lets Pi resolve native credentials without inheriting arbitrary service
+// secrets. Keep built-in names out of passEnv: it is part of the persisted
+// discussion identity. A named connection supplies its own isolated agent
+// directory and credential via extra instead.
 func (p *PiAgent) piEnv(extra [][2]string) []string {
 	allowed := map[string]bool{
 		"PATH": true, "HOME": true, "TMPDIR": true, "USER": true,
 		"LOGNAME": true, "LANG": true, "LC_ALL": true,
 	}
-	var out []string
-	for _, name := range p.passEnv {
-		// With an explicit connection only the selected credential is
-		// injected; unrelated provider keys must never reach the process.
-		if p.conn == nil && !credentialEnvForbidden(name) {
-			if v, ok := os.LookupEnv(name); ok && !allowed[name] {
-				allowed[name] = true
-				out = append(out, name+"="+v)
+	if p.conn == nil {
+		for _, name := range cliauth.PiCredentialEnv {
+			allowed[name] = true
+		}
+		var dir string
+		if !p.reservedEnv["PI_CODING_AGENT_DIR"] && slices.Contains(p.passEnv, "PI_CODING_AGENT_DIR") {
+			dir = os.Getenv("PI_CODING_AGENT_DIR")
+		}
+		for _, name := range append(piModelKeyNames(dir, p.model), p.passEnv...) {
+			upper := strings.ToUpper(name)
+			if credentialEnvForbidden(name) || upper == "GH_CONFIG_DIR" ||
+				strings.HasPrefix(upper, "FEISHU_") || strings.HasPrefix(upper, "LARK_") {
+				continue
 			}
+			allowed[name] = true
 		}
 	}
+	var out []string
 	for _, kv := range os.Environ() {
-		name := kv
-		if i := strings.IndexByte(kv, '='); i >= 0 {
-			name = kv[:i]
-		}
-		if allowed[name] {
+		name, _, _ := strings.Cut(kv, "=")
+		if allowed[name] && !p.reservedEnv[name] {
 			out = append(out, kv)
 		}
 	}
@@ -904,17 +954,23 @@ func piIntakeArgs(model, guard string) []string {
 	return append(args, "--print")
 }
 
+// getenv is shared by the discussion adapters. Only an explicitly
+// selected profile may read its own reserved credential.
+func (p *PiAgent) getenv(name string) string {
+	if p.reservedEnv[name] && (p.conn == nil || name != p.conn.CredentialEnv) {
+		return ""
+	}
+	if p.env != nil {
+		return p.env[name]
+	}
+	return os.Getenv(name)
+}
+
 // resolveConnection validates the explicit connection before any process
 // launch: supported protocol, endpoint, concrete model, credential name,
 // and a resolvable key. It returns the protocol API id and the selected
 // key. Failure is unconditional even when ambient provider keys are present.
 func (p *PiAgent) resolveConnection() (api, key string, err error) {
-	get := func(name string) string {
-		if p.env != nil {
-			return p.env[name]
-		}
-		return os.Getenv(name)
-	}
 	c := p.conn
 	api, ok := piConnectionProtocols[c.Protocol]
 	if !ok {
@@ -932,8 +988,8 @@ func (p *PiAgent) resolveConnection() (api, key string, err error) {
 	if c.CredentialEnv == "" {
 		return "", "", errors.New("credential env required")
 	}
-	key = get(c.CredentialEnv)
-	if key == "" {
+	key = p.getenv(c.CredentialEnv)
+	if strings.TrimSpace(key) == "" {
 		return "", "", fmt.Errorf("credential %s unavailable", c.CredentialEnv)
 	}
 	return api, key, nil

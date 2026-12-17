@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/cliauth"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 )
@@ -37,11 +38,11 @@ type AgentRequest struct {
 	// Env supplies daemon-owned overrides such as the active worker context.
 	Env map[string]string
 
-	// credentialEnv carries the explicitly selected provider connection's
-	// variables. It is computed by the driver from the validated
-	// model_connections profile at start time; callers cannot set it.
-	credentialEnv  map[string]string
-	claudeSettings string
+	// The driver resolves connection settings at startup. Credential values
+	// belong only in the child's environment, never in the provider flags.
+	credentialEnv   map[string]string
+	codexConnection *config.ModelConnection
+	claudeSettings  string
 
 	// Optional daemon-owned schema for the Claude terminal result.
 	claudeOutputSchema string
@@ -147,21 +148,24 @@ func (cli CLI) childEnv(req AgentRequest) ([]string, error) {
 	if key != "" {
 		env := make(map[string]string, len(req.Env)+1)
 		maps.Copy(env, req.Env)
+		if req.Role.Provider == "" {
+			if err := cli.restoreDiscussionLogin(req, value, env); err != nil {
+				return nil, err
+			}
+		}
 		env[key] = value
 		req.Env = env
 	}
 	parent := os.Environ()
-	credentials := cli.credentialEnvNames()
+	credentials := cliauth.ReservedEnv(cli.ControlTokenEnv, cli.ModelConnections)
 	stripped := make(map[string]bool, len(credentials)+len(req.credentialEnv)+4)
 	for key := range credentials {
 		stripped[key] = true
 	}
 	explicit := make([]string, 0, len(req.credentialEnv))
-	selected := make(map[string]bool, len(req.credentialEnv))
 	if len(req.credentialEnv) != 0 {
 		for key, value := range req.credentialEnv {
 			stripped[key] = true
-			selected[key] = true
 			explicit = append(explicit, key+"="+value)
 		}
 		switch req.Role.Backend {
@@ -184,7 +188,7 @@ func (cli CLI) childEnv(req AgentRequest) ([]string, error) {
 		key, _, _ := strings.Cut(entry, "=")
 		_, overridden := req.Env[key]
 		if overridden || req.managed.ownsEnv(key) || blockedChildEnv[key] || stripped[key] ||
-			key == cli.ControlTokenEnv || strings.HasPrefix(key, "CLICKVIBE_") {
+			strings.HasPrefix(key, "CLICKVIBE_") {
 			continue
 		}
 		env = append(env, entry)
@@ -197,10 +201,10 @@ func (cli CLI) childEnv(req AgentRequest) ([]string, error) {
 		if req.managed.ownsEnv(key) {
 			continue
 		}
-		if blockedChildEnv[key] || credentials[key] || key == cli.ControlTokenEnv || strings.HasPrefix(key, "CLICKVIBE_") && !workerContextEnv[key] {
+		if blockedChildEnv[key] || credentials[key] || strings.HasPrefix(key, "CLICKVIBE_") && !workerContextEnv[key] {
 			return nil, fmt.Errorf("refusing protected child env override %q", key)
 		}
-		if selected[key] {
+		if stripped[key] {
 			// The selected connection owns this route variable; a task-supplied
 			// rival value must fail loudly, not silently win by append order.
 			return nil, fmt.Errorf("refusing competing child env override %q of the selected model connection", key)

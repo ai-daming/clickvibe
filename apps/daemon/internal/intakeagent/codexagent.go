@@ -23,10 +23,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/intakeagent/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/codexhome"
 )
 
 const (
-	codexVersion     = "codex-cli 0.174.0"
 	codexOutputLimit = 256 << 10
 	codexReadLimit   = 64 << 10
 	codexEventLimit  = 1 << 20
@@ -41,11 +41,10 @@ type CodexAgent struct {
 	model         string
 	bin           string
 	conn          *ModelConnection
-	env           map[string]string
 }
 
 func NewCodexAgent(opts PiOptions, attachmentDir string) *CodexAgent {
-	return &CodexAgent{snapshots: NewPiAgent(opts), attachmentDir: attachmentDir, model: opts.Model, bin: "codex", conn: opts.Connection, env: opts.Env}
+	return &CodexAgent{snapshots: NewPiAgent(opts), attachmentDir: attachmentDir, model: opts.Model, bin: "codex", conn: opts.Connection}
 }
 
 // resolveConnection validates the explicit connection before any process
@@ -54,12 +53,6 @@ func NewCodexAgent(opts PiOptions, attachmentDir string) *CodexAgent {
 // Failure is unconditional even when ambient OPENAI_API_KEY / CODEX_API_KEY
 // are present.
 func (a *CodexAgent) resolveConnection() (key string, err error) {
-	get := func(name string) string {
-		if a.env != nil {
-			return a.env[name]
-		}
-		return os.Getenv(name)
-	}
 	c := a.conn
 	if c.Protocol != "openai-responses" {
 		return "", fmt.Errorf("unsupported protocol %q for codex", c.Protocol)
@@ -76,8 +69,8 @@ func (a *CodexAgent) resolveConnection() (key string, err error) {
 	if c.CredentialEnv == "" {
 		return "", errors.New("credential env required")
 	}
-	key = get(c.CredentialEnv)
-	if key == "" {
+	key = a.snapshots.getenv(c.CredentialEnv)
+	if strings.TrimSpace(key) == "" {
 		return "", fmt.Errorf("credential %s unavailable", c.CredentialEnv)
 	}
 	return key, nil
@@ -161,7 +154,7 @@ const codexProviderAuthCause = "Codex model provider authentication failed (HTTP
 var errCodexProviderAuth = errors.New(codexProviderAuthCause)
 
 // codexProviderServerFailure marks the Codex model provider 5xx category.
-// A zero status represents the pinned CLI's terminal category without an
+// A zero status represents the CLI's terminal category without an
 // upstream numeric status.
 type codexProviderServerFailure struct{ status int }
 
@@ -442,8 +435,8 @@ func (s *codexScope) tool(name string, raw json.RawMessage) (string, bool) {
 	return unavailable, false
 }
 
-// Version-pin the experimental dynamic tool protocol and its tool-disable
-// switches. The private config also denies project config at the snapshot.
+// Verify the effective policy and protocol during the handshake.
+// The private config also denies project config at the snapshot.
 const codexConfig = `
 approval_policy = "never"
 default_permissions = "intake"
@@ -537,15 +530,20 @@ func (a *CodexAgent) invoke(ctx context.Context, phase, snap string, report func
 		return nil, codexFailure(phase, "session journal unavailable")
 	}
 	scope.journal = journal
-	connKey := ""
 	config := codexConfig
+	var loginEnv []string
 	if a.conn != nil {
 		key, err := a.resolveConnection()
 		if err != nil {
 			return nil, codexFailure(phase, "explicit connection misconfigured: "+err.Error())
 		}
-		connKey = key
+		loginEnv = []string{"CLICKVIBE_INTAKE_PROVIDER_KEY=" + key}
 		config = codexConnectionConfig(a.conn.BaseURL)
+	} else {
+		config, loginEnv, err = codexhome.Discussion(home, config, a.snapshots.getenv)
+		if err != nil {
+			return nil, codexFailure(phase, err.Error())
+		}
 	}
 	config += "\n[projects." + strconv.Quote(snap) + "]\ntrust_level = \"untrusted\"\n"
 	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0600); err != nil {
@@ -560,48 +558,7 @@ func (a *CodexAgent) invoke(ctx context.Context, phase, snap string, report func
 
 	env = a.snapshots.proxy.ApplyEnv(env)
 
-	versionCtx, versionCancel := context.WithTimeout(ctx, 5*time.Second)
-	versionCmd := codexCommand(versionCtx, bin, snap, env, "--version")
-	var version limitedBuffer
-	version.limit = 128
-	versionCmd.Stdout = &version
-	versionErr := versionCmd.Run()
-	versionCancel()
-	if versionCmd.Process != nil {
-		_ = syscall.Kill(-versionCmd.Process.Pid, syscall.SIGKILL)
-	}
-	if err := contextFailure(); err != nil {
-		return nil, err
-	}
-	if versionErr != nil {
-		if versionCmd.Process == nil {
-			return nil, codexFailure(phase, "CLI failed to start")
-		}
-		if versionCtx.Err() == context.DeadlineExceeded {
-			return nil, fmt.Errorf("codex %s: CLI version probe timed out: %w", phase, context.DeadlineExceeded)
-		}
-		return nil, codexFailure(phase, codexExitCause("CLI version probe failed", versionErr))
-	}
-	if version.limitExceeded || strings.TrimSpace(version.String()) != codexVersion {
-		return nil, codexFailure(phase, "unsupported CLI version for the read-only policy")
-	}
-	// Use the pinned CLI's API-key login format with its built-in provider.
-	// The key stays out of subprocess arguments and environment. With an
-	// explicit connection, legacy auth.json is skipped entirely: the only
-	// credential reaching the process is the selected connection key via its
-	// dedicated env_key variable.
-	if a.conn != nil {
-		env = append(env, "CLICKVIBE_INTAKE_PROVIDER_KEY="+connKey)
-	} else {
-		key := firstEnv("OPENAI_API_KEY", "CODEX_API_KEY")
-		if key == "" {
-			return nil, codexFailure(phase, "Codex service API key unavailable")
-		}
-		auth, _ := json.Marshal(map[string]string{"auth_mode": "apikey", "OPENAI_API_KEY": key})
-		if err := os.WriteFile(filepath.Join(home, "auth.json"), auth, 0600); err != nil {
-			return nil, codexFailure(phase, "private CLI credentials unavailable")
-		}
-	}
+	env = append(loginEnv, env...)
 	inputs := input(scope)
 	if err := contextFailure(); err != nil {
 		return nil, err
@@ -929,7 +886,7 @@ func codexToolSpec(name, description string) map[string]any {
 }
 
 func codexProviderFailure(turnError json.RawMessage, terminal bool) error {
-	// The pinned CLI reports exhausted provider 5xx responses as the
+	// The CLI reports exhausted provider 5xx responses as the
 	// terminal internalServerError variant without an upstream status.
 	// Message and additionalDetails may contain provider-controlled text.
 	var failure struct {

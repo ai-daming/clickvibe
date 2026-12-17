@@ -256,7 +256,7 @@ func (d *stdioDriver) Start(ctx context.Context, cfg SessionConfig) error {
 	if err != nil {
 		return err
 	}
-	if connName != "" {
+	if conn.CredentialEnv != "" {
 		credentialEnv, err := d.cli.applyConnection(&cfg, connName, conn, credValue)
 		if err != nil {
 			return err

@@ -12,6 +12,9 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/cliauth"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/internal/codexhome"
 	"github.com/google/uuid"
 )
 
@@ -413,4 +416,26 @@ func discussionNativeHome(req AgentRequest) (key, value string, err error) {
 		return "CODEX_HOME", home, nil
 	}
 	return "CLAUDE_CONFIG_DIR", home, nil
+}
+
+// The actor directory owns the imported transcript, but the original CLI
+// still owns its settings and refreshable login. Never copy these into a task.
+func (cli CLI) restoreDiscussionLogin(req AgentRequest, home string, env map[string]string) error {
+	switch req.Role.Backend {
+	case config.BackendCodex:
+		src, err := codexhome.NativeDir(cli.nativeEnv)
+		if err != nil || codexhome.LinkConfig(home, src) != nil {
+			return errors.New("restore Codex discussion: native configuration unavailable")
+		}
+		if len(req.credentialEnv) == 0 && codexhome.LinkLogin(home, src) != nil {
+			return errors.New("restore Codex discussion: native login unavailable")
+		}
+	case config.BackendClaude:
+		env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] = cliauth.ClaudeStorageDir(cli.nativeEnv)
+		src := cliauth.ClaudeConfigDir(cli.nativeEnv)
+		if err := codexhome.LinkOptional(home, src, "settings.json"); err != nil {
+			return errors.New("restore Claude discussion: native configuration unavailable")
+		}
+	}
+	return nil
 }

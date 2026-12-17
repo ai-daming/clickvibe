@@ -95,3 +95,55 @@ func TestDiscussionNativeChildEnv(t *testing.T) {
 		}
 	})
 }
+
+func TestDiscussionRejectsPreviousNativeHome(t *testing.T) {
+	for _, tc := range []struct{ backend, env, file string }{
+		{"codex", "CODEX_HOME", "auth.json"},
+		{"codex", "CODEX_HOME", "config.toml"},
+		{"claude", "CLAUDE_CONFIG_DIR", "settings.json"},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			source, empty := t.TempDir(), t.TempDir()
+			t.Setenv("HOME", "")
+			t.Setenv(tc.env, empty)
+			req := AgentRequest{
+				Role:       config.Role{Backend: tc.backend},
+				SessionDir: t.TempDir(), SessionID: dnTestID,
+			}
+			home := filepath.Join(req.SessionDir, tc.backend)
+			if tc.backend == "codex" {
+				dnWriteCodexSource(t, req.SessionDir, "2026/12/17", "rollout-x-"+dnTestID+".jsonl", dnTestID)
+			} else {
+				dnWrite(t, filepath.Join(home, "projects", "p", dnTestID+".jsonl"), []byte("{}\n"), 0600)
+			}
+			if _, err := (CLI{}).childEnv(req); err != nil {
+				t.Fatalf("fresh empty home: %v", err)
+			}
+			t.Setenv(tc.env, source)
+			original := filepath.Join(source, tc.file)
+			dnWrite(t, original, []byte("fixture"), 0600)
+			if _, err := (CLI{}).childEnv(req); err != nil {
+				t.Fatal(err)
+			}
+			for _, next := range []string{empty, ""} {
+				t.Setenv(tc.env, next)
+				if _, err := (CLI{}).childEnv(req); err == nil {
+					t.Errorf("resumed with %s from the previous home", tc.file)
+				}
+			}
+			if link, err := os.Readlink(filepath.Join(home, tc.file)); err != nil || link != original {
+				t.Fatal("conflicting link was modified")
+			}
+			t.Setenv(tc.env, source)
+			if _, err := (CLI{}).childEnv(req); err != nil {
+				t.Fatalf("original home could not be restored: %v", err)
+			}
+			if err := os.Remove(original); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := (CLI{}).childEnv(req); err != nil {
+				t.Fatalf("removed file in the same home was mistaken for a switch: %v", err)
+			}
+		})
+	}
+}
