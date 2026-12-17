@@ -60,7 +60,8 @@ export function boardScopeSearchParams(searchParams: URLSearchParams, next: stri
   return params
 }
 
-const BoardPageContext = createContext<BoardPageContextValue | null>(null)
+/** Test and shell seam: renders BoardPostsView without the full BoardPage. */
+export const BoardPageContext = createContext<BoardPageContextValue | null>(null)
 
 export function useBoardPage(): BoardPageContextValue {
   const value = useContext(BoardPageContext)

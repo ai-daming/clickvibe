@@ -197,7 +197,8 @@ function AuthorFilterChip({
     >
       <span className="truncate">
         作者：
-        {agent.data !== undefined ? boardPostAuthorName(agent.data) : agentId}
+        {/* Pending and failed agent lookups stay off the raw internal id (#534). */}
+        {agent.data !== undefined ? boardPostAuthorName(agent.data) : '未命名 Agent'}
       </span>
       <button
         type="button"
