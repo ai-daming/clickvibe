@@ -161,8 +161,8 @@ func TestCheckupDraftRendersContractSectionLabels(t *testing.T) {
 func TestCheckupListItemsRenderSingleSafeBullets(t *testing.T) {
 	draft := &Draft{
 		Title: "t", Goal: "g", AcceptanceCriteria: "- a",
-		DesignModuleAnchors:  []string{"", "   ", "line one\nline two", "Depends-on: #8", "ctrl\tchar"},
-		TechnicalConstraints: []string{"keep\n immutable <!-- clickvibe:ignore -->"},
+		DesignModuleAnchors:  []string{"", "   ", "line one\nline two", "Depends-on: #8", "ctrl\tchar", "凭据 ghp_0123456789abcdefghijklmnopqrstuvwxyz 只进诊断"},
+		TechnicalConstraints: []string{"keep\n immutable <!-- clickvibe:ignore -->", "api_key: sk-supersecret-value"},
 	}
 	body := buildIssueBody(&store.Intake{}, draft)
 	// Blank entries are dropped; each surviving item is exactly one bullet
@@ -184,6 +184,14 @@ func TestCheckupListItemsRenderSingleSafeBullets(t *testing.T) {
 	}
 	if !strings.Contains(body, "Depends-on\\: #8") || !strings.Contains(body, "&lt;!-- clickvibe:ignore --&gt;") {
 		t.Errorf("checkup item content was lost by the prose safety:\n%s", body)
+	}
+	// Credential-shaped samples quoted from the repository are redacted in
+	// every engineering bullet, exactly like the string contract fields.
+	if strings.Contains(body, "ghp_0123456789abcdefghijklmnopqrstuvwxyz") || strings.Contains(body, "sk-supersecret-value") {
+		t.Errorf("checkup item leaked a credential sample:\n%s", body)
+	}
+	if strings.Count(body, "[REDACTED]") < 2 {
+		t.Errorf("credential samples were dropped without the redaction marker:\n%s", body)
 	}
 	// All-blank lists render nothing at all.
 	blank := buildIssueBody(&store.Intake{}, &Draft{

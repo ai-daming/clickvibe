@@ -226,7 +226,8 @@ func draftProse(text string) string {
 // draftListItems renders structured checkup items (anchors/constraints) as
 // safely formatted single-line bullets: blank entries are dropped, control
 // characters (including newlines) collapse to spaces so an item can never
-// break out of its bullet, and the existing prose safety keeps quoted
+// break out of its bullet, credential-shaped samples quoted from the
+// repository are redacted, and the existing prose safety keeps quoted
 // scheduling directives inert.
 func draftListItems(items []string) []string {
 	var out []string
@@ -239,7 +240,7 @@ func draftListItems(items []string) []string {
 			}
 			b.WriteRune(r)
 		}
-		if safe := strings.TrimSpace(draftProse(b.String())); safe != "" {
+		if safe := strings.TrimSpace(draftProse(SanitizeSecretsKeepLinks(b.String()))); safe != "" {
 			out = append(out, safe)
 		}
 	}

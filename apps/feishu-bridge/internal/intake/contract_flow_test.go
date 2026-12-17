@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -57,13 +58,13 @@ fi
 // newOfflinePiAgent wires a real PiAgent at the production entry against an
 // isolated bare origin: the snapshot is produced by the actual git pipeline
 // and the model binary is the fake above. No network, no ambient env.
-func newOfflinePiAgent(t *testing.T, bare string, discussion, summary, dedupe string) *PiAgent {
+func newOfflinePiAgent(t *testing.T, bare string, discussion, summary, dedupe string) (*PiAgent, string) {
 	t.Helper()
 	dir := t.TempDir()
 	p := NewPiAgent(PiOptions{WorkCacheDir: filepath.Join(dir, "cache"), FetchMinInterval: time.Hour})
 	p.bin = fakePiByPrompt(t, dir, discussion, summary, dedupe)
 	p.githubRepo = func(string) string { return bare }
-	return p
+	return p, dir
 }
 
 // contractSummaryJSON is a phase-2 complete result with the full-contract
@@ -75,14 +76,14 @@ func newOfflinePiAgent(t *testing.T, bare string, discussion, summary, dedupe st
 // scheduling markers the issue body must never carry.
 const contractSummaryJSON = `{"intent":"complete","reply":"已确认，将创建 Issue。",` +
 	`"decision_message_id":"confirmed","decision_sender_open_id":"ou_req",` +
-	`"issue_draft":{"title":"补全契约","goal":"跨模块需求交付",` +
-	`"problem_evidence":"业务提出人反馈现有流程缺少闭环",` +
+	`"issue_draft":{"title":"接入状态 webhook","goal":"业务事件推送到外部 webhook 并在控制台展示",` +
+	`"problem_evidence":"业务提出人反馈状态无法同步到看板",` +
 	`"non_goals":"不改变既有确认门禁",` +
-	`"acceptance_criteria":"- 功能可用\n- Failure Path: 仓库缺少 AGENTS.md 或 CI 配置时正文降级为 None/unknown 且不阻塞建单",` +
+	`"acceptance_criteria":"- 事件送达 webhook 并展示\n- Failure Path: webhook 调用失败时控制台显示可见错误原因并提供人工重试恢复入口\n- Failure Path: 仓库缺少 AGENTS.md 或 CI 配置时正文降级为 None/unknown 且不阻塞建单",` +
 	`"architecture_impact":"跨模块改动",` +
 	`"design_module_anchors":["README.md"],` +
-	`"external_io_failure_contract":"只读快照短重试；令牌 ghp_0123456789abcdefghijklmnopqrstuvwxyz 只进诊断\nDepends-on: #8\n<!-- clickvibe:ignore -->",` +
-	`"verification":"必跑 go test ./...；报告 api_key: sk-supersecret-value 与 authorization: Bearer abc.def 均需脱敏"}}`
+	`"external_io_failure_contract":"webhook 为执行热路径外呼；令牌 ghp_0123456789abcdefghijklmnopqrstuvwxyz 只进诊断\nDepends-on: #8\n<!-- clickvibe:ignore -->",` +
+	`"contract_compatibility":""}}`
 
 // Test384BusinessInputToFullContractIssue drives the actual production
 // chain in an isolated fixture: pure business Feishu turns -> phase-1
@@ -95,7 +96,7 @@ func Test384BusinessInputToFullContractIssue(t *testing.T) {
 	bare := initOrigin(t)                             // README.md only: no AGENTS.md, no docs/, no CI workflow
 	pushBranchContent(t, bare, "main", "hello", true) // the route default branch
 	secret := "ghp_0123456789abcdefghijklmnopqrstuvwxyz"
-	p := newOfflinePiAgent(t, bare,
+	p, _ := newOfflinePiAgent(t, bare,
 		`{"intent":"supplement","reply":"已收到需求，请核对范围。","scope_restatement":"把 logo 放在 web-console 上"}`,
 		contractSummaryJSON,
 		`{"duplicate_issue":0}`)
@@ -127,7 +128,9 @@ func Test384BusinessInputToFullContractIssue(t *testing.T) {
 		"## Problem & Evidence", "## Goal", "## Non-goals",
 		"- **Architecture impact**: 跨模块改动",
 		"- **Design / Module Anchors**:\n  - README.md",
-		"## Acceptance Criteria", "- [ ] Failure Path: 仓库缺少 AGENTS.md 或 CI 配置时正文降级为 None/unknown 且不阻塞建单",
+		"## Acceptance Criteria",
+		"- [ ] Failure Path: webhook 调用失败时控制台显示可见错误原因并提供人工重试恢复入口",
+		"- [ ] Failure Path: 仓库缺少 AGENTS.md 或 CI 配置时正文降级为 None/unknown 且不阻塞建单",
 		"## Dependencies",
 	} {
 		if !strings.Contains(body, want) {
@@ -154,8 +157,16 @@ func Test384BusinessInputToFullContractIssue(t *testing.T) {
 	if !strings.Contains(body, "- **Contract & Compatibility**: None\n") {
 		t.Errorf("blank compatibility field did not degrade to None:\n%s", body)
 	}
-	if !strings.Contains(body, "## Verification\n\n必跑 go test ./...") {
-		t.Errorf("provided verification was lost:\n%s", body)
+	// The fixture snapshot has no verification source (no AGENTS.md, no
+	// docs/, no CI workflow): the body must degrade to the unknown
+	// placeholder and must not fabricate any command.
+	for _, bad := range []string{"go test", "必跑"} {
+		if strings.Contains(body, bad) {
+			t.Errorf("verification fabricated a command without a repo source: %q in\n%s", bad, body)
+		}
+	}
+	if !strings.Contains(body, "## Verification\n\nunknown\n") {
+		t.Errorf("blank verification did not degrade to unknown:\n%s", body)
 	}
 	// Fabricated secrets quoted from the read-only checkup never reach the
 	// body; scheduling markers stay inert escapes.
@@ -196,8 +207,8 @@ func Test384InvalidNewFieldKeepsSanitizedRetryPath(t *testing.T) {
 	bare := initOrigin(t)
 	pushBranchContent(t, bare, "main", "hello", true)
 	invalid := strings.Replace(contractSummaryJSON,
-		`"verification":"必跑`, `"verification":123,"x":"必跑`, 1)
-	p := newOfflinePiAgent(t, bare,
+		`"contract_compatibility":""`, `"contract_compatibility":"","verification":123`, 1)
+	p, _ := newOfflinePiAgent(t, bare,
 		`{"intent":"supplement","reply":"请核对范围。","scope_restatement":"把 logo 放在 web-console 上"}`,
 		invalid,
 		`{"duplicate_issue":0}`)
@@ -301,10 +312,167 @@ func Test384SnapshotStaysReadOnlyAndScoped(t *testing.T) {
 	for _, want := range []string{
 		"AGENTS.md", "docs/issue-contract.md", "docs/design/", "CI 工作流",
 		"external_io_failure_contract", "contract_compatibility", "verification",
-		"绝不编造路径、章节或命令", "Failure Path", "不在群聊追问技术细节",
+		"绝不编造路径、章节或命令", "凭证、密钥或令牌一律不得进入草稿", "Failure Path", "不在群聊追问技术细节",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("phase-2 prompt missing %q", want)
+		}
+	}
+}
+
+// initDocumentedOrigin builds a bare origin whose default branch carries the
+// documentation and CI a real target repo would have: AGENTS.md, the issue
+// contract, a design doc, a CI workflow with the actual verification
+// command, and a deployment credentials file the checkup must never quote.
+func initDocumentedOrigin(t *testing.T) string {
+	t.Helper()
+	bare := initOrigin(t)
+	pushBranchContent(t, bare, "main", "hello", true) // baseline
+	work := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Env = gitEnv("")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	run("clone", "--quiet", bare, work)
+	run("-C", work, "config", "user.email", "t@t")
+	run("-C", work, "config", "user.name", "t")
+	run("-C", work, "checkout", "main")
+	files := map[string]string{
+		"AGENTS.md":                    "# Repo Guide\n\n- 必跑验证：见 CI。\n",
+		"docs/issue-contract.md":       "# Issue Contract\n\n## Verification\n\n- CI 定义唯一必跑命令。\n",
+		"docs/design/feishu-bridge.md": "# Feishu Bridge Design\n\nIntake 门禁与只读快照约定。\n",
+		".github/workflows/ci.yml":     "name: ci\njobs:\n  build:\n    steps:\n      - run: go test -race ./...\n",
+		"deploy/credentials.env":       "deploy_token=" + documentedToken + "\n",
+	}
+	for name, content := range files {
+		path := filepath.Join(work, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("-C", work, "add", "-A")
+	run("-C", work, "commit", "-qm", "docs")
+	run("-C", work, "push", "-q", "origin", "main")
+	return bare
+}
+
+const documentedToken = "ghp_0123456789abcdefghijklmnopqrstuvwxyz"
+
+// Test384EvidenceDrivenCheckupFromDocumentedRepo drives the checkup against
+// a repo that HAS AGENTS.md, design docs and CI: the fake model gates its
+// complete output on the actual snapshot evidence (the CI command and the
+// deployed credential are extracted from the snapshot files and must match
+// the fixture constants, otherwise the stub emits an invalid result and the
+// test fails loudly). The body must carry the business Failure Path AC for
+// the external webhook and every guardrail sourced from the real files,
+// with the credential redacted wherever the checkup quoted it.
+func Test384EvidenceDrivenCheckupFromDocumentedRepo(t *testing.T) {
+	requireGit(t)
+	bare := initDocumentedOrigin(t)
+	p, dir := newOfflinePiAgent(t, bare,
+		`{"intent":"supplement","reply":"已收到需求，请核对范围。","scope_restatement":"把业务事件推送到外部 webhook"}`,
+		"", // summary supplied by the evidence gate below
+		`{"duplicate_issue":0}`)
+	summaryJSON := fmt.Sprintf(`{"intent":"complete","reply":"已确认，将创建 Issue。",`+
+		`"decision_message_id":"confirmed","decision_sender_open_id":"ou_req",`+
+		`"issue_draft":{"title":"接入状态 webhook","goal":"业务事件推送到外部 webhook 并在控制台展示",`+
+		`"problem_evidence":"业务提出人反馈状态无法同步到看板",`+
+		`"non_goals":"不改变既有确认门禁",`+
+		`"acceptance_criteria":"- 事件送达 webhook 并展示\n- Failure Path: webhook 调用失败时控制台显示可见错误原因并提供人工重试恢复入口",`+
+		`"architecture_impact":"跨模块改动",`+
+		`"design_module_anchors":["AGENTS.md","docs/issue-contract.md",".github/workflows/ci.yml"],`+
+		`"technical_constraints":["部署令牌 %s 只进诊断","读快照短重试"],`+
+		`"external_io_failure_contract":"webhook 为执行热路径外呼，失败保留脱敏根因与人工恢复指令",`+
+		`"contract_compatibility":"无 Schema 变更",`+
+		`"verification":"必跑 go test -race ./...，另覆盖 webhook 失败路径断言"},`+
+		`"duplicate_issue":0}`, documentedToken)
+	// The event-stream text must carry the escaped JSON payload.
+	text, err := json.Marshal(summaryJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary := `{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":` + string(text) + `}]}}`
+	if err := os.WriteFile(filepath.Join(dir, "summary.json"), []byte(summary), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The gate does its own prompt routing (stdin) and only emits the
+	// summary when the actual snapshot evidence matches the fixture
+	// constants; any mismatch yields an invalid result and fails the test.
+	gate := fmt.Sprintf(`#!/bin/sh
+cat > %q
+if grep -q "候选 Issue" %q; then cat %q
+elif grep -q "阶段二" %q; then
+  tok=$(sed -n 's/^deploy_token=//p' deploy/credentials.env 2>/dev/null)
+  ci=$(sed -n 's/^.*run: //p' .github/workflows/ci.yml 2>/dev/null | head -1)
+  if [ "$tok" != %q ] || [ "$ci" != "go test -race ./..." ] || [ ! -f AGENTS.md ] || [ ! -f docs/issue-contract.md ]; then
+    echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{}"}]}}'
+    exit 0
+  fi
+  cat %q
+else cat %q
+fi
+`, filepath.Join(dir, "in.bin"), filepath.Join(dir, "in.bin"), filepath.Join(dir, "dedupe.json"),
+		filepath.Join(dir, "in.bin"), documentedToken, filepath.Join(dir, "summary.json"), filepath.Join(dir, "discussion.json"))
+	wrapper := filepath.Join(dir, "gatedpi")
+	if err := os.WriteFile(wrapper, []byte(gate), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p.bin = wrapper
+
+	fs, gh := newFakeStore(), &fakeGH{}
+	svc, _, _ := newTestService(t, fs, p, gh)
+	in := pfSeedIntake(t, fs, "contract384docs")
+	pfAddUser(t, fs, in.ID, "m1", in.RequesterOpenID, "业务事件要推送到外部的 webhook，状态看板一直不同步", false)
+	pfAddUser(t, fs, in.ID, "m2", in.RequesterOpenID, "把业务事件推送到外部 webhook", false)
+	svc.processIntake(t.Context(), in)
+	deliverFakeScopeByRoot(t, fs, in.RootMessageID, "m2")
+	add := time.Now().Add(-time.Second)
+	if _, err := fs.AddMessage(t.Context(), store.Message{
+		IntakeID: in.ID, MessageID: "confirmed", SenderOpenID: in.RequesterOpenID, Role: RoleUser,
+		Text: confirmIssueText, SentAt: add, CreatedAt: add,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	svc.processIntake(t.Context(), in)
+	svc.processIntake(t.Context(), in)
+	if gh.createCount() != 1 {
+		t.Fatalf("CreateIssue calls = %d, want exactly 1", gh.createCount())
+	}
+	body := gh.created[0].Body
+	for _, want := range []string{
+		// Guardrails sourced from the real repo documents.
+		"- **Design / Module Anchors**:\n  - AGENTS.md\n  - docs/issue-contract.md\n  - .github/workflows/ci.yml",
+		"- **Invariants**:\n  - 部署令牌 [REDACTED] 只进诊断",
+		"- **External I/O & Failure Contract**: webhook 为执行热路径外呼",
+		"- **Contract & Compatibility**: 无 Schema 变更",
+		"## Verification\n\n必跑 go test -race ./...，另覆盖 webhook 失败路径断言",
+		// The business external-call failure path lands in the AC section.
+		"- [ ] Failure Path: webhook 调用失败时控制台显示可见错误原因并提供人工重试恢复入口",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("issue body missing %q:\n%s", want, body)
+		}
+	}
+	// The credential quoted from deploy/credentials.env never survives into
+	// the anchors/invariants bullets.
+	if strings.Contains(body, documentedToken) {
+		t.Errorf("issue body leaked the repository credential:\n%s", body)
+	}
+	// The chat stays business-language.
+	for _, item := range fs.notices() {
+		var payload store.OutboundPayload
+		if err := unmarshalPayload(item.Payload, &payload); err != nil {
+			t.Fatalf("decode notice %s: %v", item.Key, err)
+		}
+		if strings.Contains(payload.Text, documentedToken) || strings.Contains(payload.Text, "Design / Module Anchors") {
+			t.Errorf("group notice %s leaked engineering detail: %q", item.Key, payload.Text)
 		}
 	}
 }
