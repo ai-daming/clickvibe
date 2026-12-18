@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/ai-daming/clickvibe/apps/standalone/internal/connector"
 	p "github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
 )
 
@@ -52,5 +54,25 @@ func TestNoAccidentalPushToOtherProject(t *testing.T) {
 	pr.Base = "HEAD:refs/heads/other"
 	if err := validate(); err == nil {
 		t.Fatal("bad ref accepted")
+	}
+}
+
+func TestIntakeTokenCannotReuseOtherCredentials(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.json")
+	b, err := json.Marshal(config{DataDir: dir, Intake: connector.Endpoint{URL: "http://127.0.0.1:8788"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(cfg, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CV_ADMIN_PASSWORD", "web-secret")
+	t.Setenv("CV_SERVER_TOKEN", "runner-secret")
+	for _, token := range []string{"web-secret", "runner-secret"} {
+		t.Setenv("CV_INTAKE_TOKEN", token)
+		if err := serve(cfg); err == nil || !strings.Contains(err.Error(), "separate CV_INTAKE_TOKEN") || strings.Contains(err.Error(), token) {
+			t.Fatal(err)
+		}
 	}
 }

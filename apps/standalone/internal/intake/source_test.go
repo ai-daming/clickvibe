@@ -10,10 +10,10 @@ import (
 )
 
 type scopedDesk struct {
-	*mockDesk
-	opens   int
-	project string
-	fail    error
+	projects []string
+	opens    int
+	project  string
+	fail     error
 }
 
 func (s *scopedDesk) IntakeSource(_ context.Context, project string) (protocol.Source, error) {
@@ -26,16 +26,10 @@ func (*scopedDesk) Read(_ context.Context, p string, _ int) (string, error) { re
 func (*scopedDesk) Search(_ context.Context, q string) (string, error)      { return "search " + q, nil }
 
 func TestDiscussionSourceBoundToGroupAndTurn(t *testing.T) {
-	desk := &scopedDesk{mockDesk: newMockDesk()}
+	desk := &scopedDesk{}
 	desk.projects = []string{"demo", "other"}
-	cfg := SocketConfig{AppID: "app", OpenID: "bot", Groups: map[string]SocketGroup{"chat": {Project: "demo"}}}
-	routes, err := socketRoutes(desk, Config{}, cfg, "secret")
-	if err != nil {
-		t.Fatal(err)
-	}
-	e := routes["chat"].eng
 	var capture proposal
-	open := e.source(e.cfg.Feishu.Project)
+	open := func(ctx context.Context) (protocol.Source, error) { return desk.IntakeSource(ctx, "demo") }
 	h := discussionTools(t.Context(), &capture, open)
 	for _, test := range []struct{ name, args string }{
 		{"cv_read", `{"path":"readme","project":"other"}`},

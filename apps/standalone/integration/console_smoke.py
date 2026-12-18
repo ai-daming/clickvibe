@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import socket
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,7 @@ def tool(method, out):
 
 
 if role == "intake":
+    assert not any(k in os.environ for k in ("CV_INTAKE_TOKEN", "CV_SERVER_TOKEN", "CV_ADMIN_PASSWORD", "GH_TOKEN", "SSH_AUTH_SOCK"))
     names = [t["name"] for t in json.loads(os.environ["CLICKVIBE_TOOLS"])]
     assert "开发对话" not in prompt
     if "cv_authorize_issue" in names:
@@ -138,10 +140,15 @@ def smoke(root, binaries, browser):
     cfg = dict(listen="127.0.0.1:0", data_dir=str(root.parent / "data"), projects=[project], board=True)
     draft = root.parent / "draft.py"
     draft.write_text(MODEL)
-    cfg["intake"] = dict(model=[sys.executable, str(draft), "intake"])
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        address = "127.0.0.1:" + str(sock.getsockname()[1])
+    cfg["intake"] = dict(url="http://" + address)
+    intake_token = secrets.token_hex(24)
+    intake_proc = None
     env = dict(os.environ, CV_SERVER_TOKEN=secrets.token_hex(24), CV_ADMIN_PASSWORD=secrets.token_hex(16))
     (root.parent / "server.json").write_text(json.dumps(cfg))
-    proc = subprocess.Popen([binaries / "clickvibe-server"], cwd=root.parent, env=env,
+    proc = subprocess.Popen([binaries / "clickvibe-server"], cwd=root.parent, env=dict(env, CV_INTAKE_TOKEN=intake_token),
                             stderr=subprocess.PIPE, text=True)
     try:
         line = proc.stderr.readline()
@@ -256,6 +263,14 @@ def smoke(root, binaries, browser):
         page.click("#tab-talk")
         page.click("#conv-new")
         page.select_option("#talk-project", "demo")
+        # The entire first delivery ran with the optional process offline.
+        icfg = dict(listen=address, server=url, model=[sys.executable, str(draft), "intake"])
+        (root.parent / "intake.json").write_text(json.dumps(icfg))
+        intake_proc = subprocess.Popen([binaries / "clickvibe-intake"], cwd=root.parent,
+                                        env=dict(os.environ, CV_INTAKE_TOKEN=intake_token),
+                                        stderr=subprocess.PIPE, text=True)
+        line = intake_proc.stderr.readline()
+        assert line.strip() == "ClickVibe Intake http://" + address, line
         page.fill("#talk-text", "请先预览草稿，搜索时支持多语言分词。")
         page.click("#talk-submit")
         confirm = page.get_by_role("button", name="确认建单")
@@ -318,7 +333,8 @@ def smoke(root, binaries, browser):
             if count == 3:
                 page.locator("#item-detail", has_text="追加第三份文件").wait_for()
                 page.click("#tab-talk")
-            page.locator("#conv-messages .assistant", has_text=answer).wait_for()
+            role = "server" if count == 3 else "assistant"
+            page.locator(f"#conv-messages .{role}", has_text=answer).wait_for()
             assert page.locator("#conv-draftbox button").count() == 0
             assert len(page.request.get(url + "/api/items").json()["items"]) == count
         assert not page.locator("#talk-form").is_visible()
@@ -349,9 +365,30 @@ def smoke(root, binaries, browser):
             else:
                 assert data == expected
         assert len(page.request.get(url + "/api/items").json()["items"]) == 3
+        intake_proc.terminate()
+        intake_proc.wait(timeout=10)
+        retry = page.request.post(receipt.url, data=receipt.request.post_data_json)
+        assert retry.ok and retry.json()["issue"]["id"] == original
+        talk_url = url + "/api/conversations/talk"
+        failed = page.request.post(talk_url, data=dict(project="demo", text="请讨论"))
+        assert failed.status == 503 and "服务暂时不可用" in failed.text()
+        assert intake_token not in failed.text() and address not in failed.text()
+        body = dict(project="demo", issue=original, text="离线后补充")
+        sent = page.request.post(talk_url, multipart=dict(payload=json.dumps(body), files=dict(
+            name="补充.txt", mimeType="text/plain", buffer=b"private supplement")))
+        assert sent.ok and "等待 Team 领取" in sent.json()["reply"], sent.text()
+        history = page.request.get(url + "/api/issues/discussion", params=dict(project="demo", issue=original))
+        message = next(m for m in history.json()["messages"] if m["text"] == body["text"])
+        assert page.request.get(url + message["attachments"][0]["ref"]).body() == b"private supplement"
+        direct = page.request.post(url + "/api/issues", data=dict(project="demo", title="离线直建", body="新问题"))
+        assert direct.ok and direct.json()["issue"]["id"] != original
+        print("OK stopped Intake, confirmation replay, bound attachments, status and direct creation")
         print("OK image and text upload, annotated preview and binary downloads")
         print("OK code discussion, deferral, natural start and duplicate confirmation. OK Issue comments + same Lead after three restarts + board + messages. Web -> Issue -> runner -> two workers -> review -> manual approval -> merge -> export", len(events))
     finally:
+        if intake_proc and intake_proc.poll() is None:
+            intake_proc.terminate()
+            intake_proc.wait(timeout=10)
         proc.terminate()
         proc.wait(timeout=15)
 

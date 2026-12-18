@@ -5,7 +5,7 @@
 - **Issue 是需求阶段与执行阶段的分界线。** 无论谁建单，执行都从同一张 Issue 开始。界面里的 Task 或「任务」指这张单，不另建业务对象或状态机。
 - **Team 是任务管理与具体开发的分界线。** Server 决定哪张单可以领、能否交付。Team 里的 Lead 决定怎么做。
 
-下图是已确定的目标架构。[当前实现与差距](#当前实现与差距)单独列出可运行的程序和待完成的工作。当前只需按[运行手册](../../apps/standalone/README.md)在同一台机器启动 Server 和 Runner。
+下图是已确定的目标架构。[当前实现与差距](#当前实现与差距)单独列出可运行的程序和待完成的工作。当前只需按[运行手册](../../apps/standalone/README.md)在同一台机器启动 Server、Runner 和可选的 Intake。
 
 ## 目标架构
 
@@ -263,14 +263,14 @@ Runner 有空位时请求一张单。Server 在项目范围内检查准入条件
 
 ## 当前实现与差距
 
-**当前独立版可以在同一台机器运行 `clickvibe-server` 和 `clickvibe-runner`。** 建单后不调用 Intake。Worker 专指 Team 内负责实现的 Agent。
+**当前独立版可以在同一台机器运行 `clickvibe-server`、`clickvibe-runner` 和可选的 `clickvibe-intake`。** 建单后不调用 Intake，Server 不运行模型。Worker 专指 Team 内负责实现的 Agent。
 
 | 关注点 | 现在能做什么 | 还需改造什么 |
 |---|---|---|
-| Intake 与 Connector | [Server 入口](../../apps/standalone/cmd/clickvibe-server/main.go)装配 Web、飞书和[对话引擎](../../apps/standalone/internal/intake/engine.go)。两端均可收发图片和文件。飞书长连接按群关联项目，也支持单项目 Webhook | 独立部署的 `clickvibe-intake` 还不存在。渠道、管理入口与建单前的讨论仍在同一进程内 |
-| 建单后接话 | [对话入口](../../apps/standalone/internal/intake/development.go)把原话写入 Issue 评论。正在工作的 Lead 通过[评论接口](../../apps/standalone/internal/server/comments.go)读取、回复和提问。没有活跃 Team 时，Server [按状态回复](../../apps/standalone/internal/protocol/item.go)，不调用模型。原始附件留在原会话 | 评论在轮次之间或等待期间读取。正在执行的模型调用不会被新消息中断 |
-| 通知与操作 | Server 在建单成功、Team 开始执行及交回后通知[原会话](../../apps/standalone/internal/intake/lead_notify.go)。Lead 工作区准备好后，Server 在有效领取权上记录首次启动，重启和日志重放不重复通知。飞书卡片和 Web 按钮提交操作 | 飞书需订阅卡片回调。Web 打开工单时定时刷新。渠道送达不明时记录错误，不能据此重复执行工单操作 |
-| Web Console | [现有页面](../../apps/standalone/internal/intake/console.html)随 Server 提供，能选项目、看工单、读写评论、查 PR、操作审批、看留言板和导出日志 | 需要补齐项目配置、Runner 容量、活跃 Team、成员状态及通信的集中展示。关闭 Intake 后仍要能使用管理、观察和工单对话 |
+| Intake 与 Connector | [Server 入口](../../apps/standalone/cmd/clickvibe-server/main.go)装配 Web、飞书渠道接入（`internal/connector`）；可选进程 `clickvibe-intake`（`internal/intake`）提供 `POST /v1/discuss` 讨论服务，两端以独立于 Runner 令牌和控制台密码的 `CV_INTAKE_TOKEN` 相互认证。Intake 没有本地仓库，每轮经 `/api/v1/intake/` 由 Server 授权读取项目名称、开放工单、目标分支只读快照和私有附件。确认建单时按 `request_id` 幂等：同一请求重发只产生一张单，成功后由 Server 保存会话到 Issue 的绑定。配置细节（`intake.url`、`timeout`、`feishu`、连接状态文件等）见[运行手册](../../apps/standalone/README.md)。两端均可收发图片和文件 | 渠道仍随 Server 进程运行，不按渠道另起进程；Intake 按单机普通进程管理，停用或异常只关闭建单前讨论，直接建单、工单沟通和交付不受影响 |
+| 建单后接话 | [对话入口](../../apps/standalone/internal/connector/development.go)把原话写入 Issue 评论。正在工作的 Lead 通过[评论接口](../../apps/standalone/internal/server/comments.go)读取、回复和提问。没有活跃 Team 时，Server [按状态回复](../../apps/standalone/internal/protocol/item.go)，不调用模型。原始附件留在原会话 | 评论在轮次之间或等待期间读取。正在执行的模型调用不会被新消息中断 |
+| 通知与操作 | Server 在建单成功、Team 开始执行及交回后通知[原会话](../../apps/standalone/internal/connector/lead_notify.go)。Lead 工作区准备好后，Server 在有效领取权上记录首次启动，重启和日志重放不重复通知。飞书卡片和 Web 按钮提交操作 | 飞书需订阅卡片回调。Web 打开工单时定时刷新。渠道送达不明时记录错误，不能据此重复执行工单操作 |
+| Web Console | [现有页面](../../apps/standalone/internal/connector/console.html)随 Server 提供，能选项目、看工单、读写评论、查 PR、操作审批、看留言板和导出日志 | 需要补齐项目配置、Runner 容量、活跃 Team、成员状态及通信的集中展示。关闭 Intake 后仍要能使用管理、观察和工单对话 |
 | Runner 与并发 | [Runner](../../apps/standalone/cmd/clickvibe-runner/main.go)主动领单，按容量启动同一可执行文件的[临时 Team 子进程](../../apps/standalone/internal/node/node.go)。子进程持有工作区、通信、文件锁和续期责任。支持同机多 Team、多 Worker 及常驻进程热升级 | 当前按同机运行设计，Server 和 Runner 依赖同一项目路径和 Git 对象。多机还需按 Runner 身份限制项目范围，解决跨机器取代码、交回 Git 成果和核实交付的问题 |
 | 项目与交付 | [Server](../../apps/standalone/internal/server/server.go)按项目轮转，一次返回一张单。按状态、标签和依赖准入。Local 串行写入 GitSocial 并读回，索引可重建。GitHub 使用 Git 与 `gh`。项目中的 `refs/clickvibe/decisions/*` 保存人工决定、候选和待核对的[交付操作](../../apps/standalone/internal/server/delivery.go) | 远程 Runner 无法直接使用 Server 的本地路径或引用。普通 Git 克隆不能保证带回所有项目记录。当前没有 GitLab 适配 |
 | 日志与可见范围 | Team 暂存未确认事件，Runner 可补送已退出 Team 的记录，[Server 去重归档](../../apps/standalone/internal/server/archive.go)。Web 用管理员凭据，飞书核对群、话题、发送者和审批人，Runner 使用执行令牌 | 当前按一个管理域运行。留言板覆盖同一实例的项目。机器彻底丢失时尚未送达的日志可能丢失。工作目录约定无法提供操作系统级隔离 |
@@ -279,13 +279,13 @@ Runner 有空位时请求一张单。Server 在项目范围内检查准入条件
 
 当前模型用自然语言沟通。Codex 和 Claude Code 通过 MCP 调用工具，Pi 通过扩展调用工具。
 
-安装和切换见[独立版运行手册](../../apps/standalone/README.md)。[渠道与对话](../../apps/standalone/internal/intake/README.md)和 [Team 工具](../../apps/standalone/internal/team/README.md)描述可用接口。旧版 [daemon](daemon.md)、[角色编排](actor-orchestration.md)和[热升级](hot-upgrade.md)仅供历史对照。
+安装和切换见[独立版运行手册](../../apps/standalone/README.md)。[讨论服务](../../apps/standalone/internal/intake/README.md)和 [Team 工具](../../apps/standalone/internal/team/README.md)描述可用接口。旧版 [daemon](daemon.md)、[角色编排](actor-orchestration.md)和[热升级](hot-upgrade.md)仅供历史对照。
 
 ## 实现建议
 
 以下是建议的改造顺序，不增加新的任务状态或调度服务。
 
-1. **分离 Intake。** 把建单前的项目读取、讨论与生成 Issue 留给 Intake，把渠道收发和管理入口留在 Server 一侧。停用 Intake 做验收，确认已有单的附件传递、沟通、审批和交付仍可用。
+1. **分离 Intake。** 建单前的讨论与生成 Issue 已移入可选进程 `clickvibe-intake`，渠道收发和管理入口留在 Server 一侧（`internal/connector`）。停用或异常时只关闭建单前讨论，确认已有单的附件传递、沟通、审批和交付仍可用。
 2. **用当前事实补齐观察能力。** 从领取权、执行记录、项目交付和 Runner 实际容量展示当前情况。日志用来查经过，不作为判定谁能交付的依据。
 3. **最后验证跨机器交接。** 先解决两个问题。Server 如何验证 Runner 有权领取哪些项目，另一台机器如何取得目标分支和已有成果、交回可核实的 Git 提交。可先用 Ubuntu 常驻、Mac 间歇上线验证。继续使用主动领活、续期和过期重领，无需中心推送或额外排班。
 
@@ -299,7 +299,7 @@ Runner 有空位时请求一张单。Server 在项目范围内检查准入条件
 | 现场丢失 | 在旧领取权失效后重新组队，沿用 Issue、评论、Git 和有效人工决定。暂停、取消和已合入的事实不会因重启消失。历史日志仍可查看和导出 |
 | 按话题分发 | 在同一个 Connector 的不同话题发「怎么样了」。未绑单的走 Intake，活跃单由当前 Lead 回答，待领取、已暂停、待批准和已完成的单分别得到真实状态。无活跃 Team 时不调用模型、不产生领取、不执行操作 |
 | 主动通知 | 原话题收到建单结果。只领到单但启动失败时不报开工。成功启动后通知一次，升级不重发，未知机器名不虚构。执行结束区分待答、待批和已完成，其他话题收不到通知 |
-| 停掉独立 Intake 后（目标） | 原飞书话题和 Web 工单仍能收发附件、联系当前 Lead 或获取状态。无 Team 时通过飞书卡片和 Web 操作入口核对授权，普通文字不恢复或批准。管理与观察保留，建单前的模型讨论停用 |
+| 停掉独立 Intake 后 | 原飞书话题和 Web 工单仍能收发附件、联系当前 Lead 或获取状态。无 Team 时通过飞书卡片和 Web 操作入口核对授权，普通文字不恢复或批准。管理与观察保留，建单前的模型讨论停用 |
 | 多机运行（目标） | Runner 只能领获准的项目。Mac 离线不再领单，失去领取权后不能交付。其他有权的 Runner 可在重新领取后取回已有成果。两台机器不会同时持有同一张单的有效领取权 |
 
-已有测试覆盖[本地交付](../../apps/standalone/integration/local_test.go)、[跨入口评论](../../apps/standalone/integration/comments_test.go)、[进程替换](../../apps/standalone/internal/node/upgrade_test.go)、[返工与外部合入](../../apps/standalone/integration/rework_test.go)和[浏览器交互](../../apps/standalone/integration/console_smoke.py)。跨入口测试使用真实 GitSocial、模拟飞书接口和模拟模型。独立 Intake、只由 Lead 接话、跨机器 Runner 需要在实现后分别验收。
+已有测试覆盖[本地交付](../../apps/standalone/integration/local_test.go)、[跨入口评论](../../apps/standalone/integration/comments_test.go)、[进程替换](../../apps/standalone/internal/node/upgrade_test.go)、[返工与外部合入](../../apps/standalone/integration/rework_test.go)和[浏览器交互](../../apps/standalone/integration/console_smoke.py)。跨入口测试使用真实 GitSocial、模拟飞书接口和模拟模型。只由 Lead 接话、跨机器 Runner 需要在实现后分别验收。

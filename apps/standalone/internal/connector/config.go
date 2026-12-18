@@ -1,0 +1,91 @@
+package connector
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/standalone/internal/intakeapi"
+)
+
+// FeishuConfig enables the /feishu/webhook channel when any field is set;
+// a partially filled block is rejected at startup instead of half-open.
+type FeishuConfig struct {
+	socketChat        string   // internal SDK channel, never configurable on the public webhook
+	BaseURL           string   `json:"base_url"` // optional; mock endpoints for tests
+	AppID             string   `json:"app_id"`
+	AppSecret         string   `json:"app_secret"`
+	VerificationToken string   `json:"verification_token"`
+	Project           string   `json:"project"`
+	AllowedUsers      []string `json:"allowed_users"`
+	Approvers         []string `json:"approvers"`
+}
+
+func (f *FeishuConfig) enabled() bool {
+	return f.AppID != "" || f.AppSecret != "" || f.VerificationToken != "" ||
+		f.Project != "" || len(f.AllowedUsers) > 0 || len(f.Approvers) > 0
+}
+
+func (f *FeishuConfig) validate() error {
+	if !f.enabled() {
+		return nil
+	}
+	var missing []string
+	if f.AppID == "" {
+		missing = append(missing, "app_id")
+	}
+	if f.AppSecret == "" {
+		missing = append(missing, "app_secret")
+	}
+	if f.VerificationToken == "" && f.socketChat == "" {
+		missing = append(missing, "verification_token")
+	}
+	if f.Project == "" {
+		missing = append(missing, "project")
+	}
+	if len(f.AllowedUsers) == 0 && f.socketChat == "" {
+		missing = append(missing, "allowed_users")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("feishu 配置不完整，缺少 %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+type Endpoint struct {
+	URL     string `json:"url"`
+	Timeout int    `json:"timeout"`
+}
+type Config struct {
+	DataDir  string
+	Feishu   FeishuConfig
+	Intake   Endpoint
+	Token    string
+	Registry *intakeapi.Registry
+}
+
+func (c Config) timeout() time.Duration {
+	if c.Intake.Timeout <= 0 {
+		return 210 * time.Second
+	}
+	return time.Duration(c.Intake.Timeout) * time.Second
+}
+
+const maxMessageRunes = 16000
+
+func validateConversationInput(project, text string, atts []Attachment) error {
+	if strings.TrimSpace(project) == "" {
+		return errors.New("缺少项目")
+	}
+	if strings.TrimSpace(text) == "" && len(atts) == 0 {
+		return errors.New("消息内容为空")
+	}
+	if len([]rune(text)) > maxMessageRunes {
+		return fmt.Errorf("消息超过 %d 字上限", maxMessageRunes)
+	}
+	if len(atts) > maxAttachments {
+		return fmt.Errorf("附件引用最多 %d 个", maxAttachments)
+	}
+	return nil
+}

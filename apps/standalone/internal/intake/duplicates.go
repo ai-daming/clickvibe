@@ -70,12 +70,12 @@ func validateDuplicates(items []protocol.Item, ids []string) ([]Duplicate, error
 // The model sees only cv_draft and the digest data (open issue id/title/body
 // plus the draft itself); the title/body it returns are ignored, and no
 // other tool is offered.
-func (e *Engine) recheckDuplicates(ctx context.Context, project, title, body string, items []protocol.Item) ([]string, error) {
-	ctx, cancel := context.WithTimeout(ctx, e.model.timeout)
+func (m *modelRunner) recheckDuplicates(ctx context.Context, project, title, body string, items []protocol.Item) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, m.timeout)
 	defer cancel()
 	var capture proposal
 	h := modeltools.Handler{Definitions: []modeltools.Definition{draftTool}, Call: capture.call}
-	if _, err := e.model.invoke(ctx, recheckPrompt(project, title, body, items), h); err != nil {
+	if _, err := m.invoke(ctx, recheckPrompt(project, title, body, items), h); err != nil {
 		return nil, err
 	}
 	capture.mu.Lock()

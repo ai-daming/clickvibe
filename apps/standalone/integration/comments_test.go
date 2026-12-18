@@ -10,10 +10,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/standalone/internal/connector"
 	"github.com/ai-daming/clickvibe/apps/standalone/internal/intake"
+	"github.com/ai-daming/clickvibe/apps/standalone/internal/intakeapi"
 	"github.com/ai-daming/clickvibe/apps/standalone/internal/node"
 	p "github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
 )
@@ -25,6 +28,7 @@ func TestFeishuIssueCommentsAcrossChannels(t *testing.T) {
 	pr.Manual = true
 	desk, _ := open(t, pr, t.TempDir())
 	replies := make(chan string, 6)
+	var downloads atomic.Int32
 	fs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/open-apis/auth/v3/tenant_access_token/internal":
@@ -37,6 +41,13 @@ func TestFeishuIssueCommentsAcrossChannels(t *testing.T) {
 			}
 			replies <- filepath.Base(r.URL.Path) + ":" + m.Content
 			fmt.Fprint(w, `{"code":0}`)
+		case "/open-apis/im/v1/messages/m2/resources/file_v2_note":
+			if r.Method != "GET" || r.URL.Query().Get("type") != "file" {
+				t.Error("unexpected file request")
+			}
+			downloads.Add(1)
+			w.Header().Set("Content-Type", "application/octet-stream")
+			fmt.Fprint(w, "private attachment")
 		case "/open-apis/im/v1/messages/topic/reply":
 			var m struct {
 				Content string
@@ -67,7 +78,12 @@ case "$CLICKVIBE_TOOLS" in
 esac
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"'"$name"'","arguments":'"$args"'}}' "$CLICKVIBE_MCP" >/dev/null
 `)
-	ui, err := intake.New(desk, intake.Config{Model: model, Feishu: intake.FeishuConfig{
+	registry := intakeapi.NewRegistry("separate")
+	callbacks := httptest.NewServer(registry)
+	defer callbacks.Close()
+	discussion := httptest.NewServer(intake.Handler(intake.Config{Server: callbacks.URL, Model: model}, "separate"))
+	defer discussion.Close()
+	ui, err := connector.New(desk, connector.Config{Registry: registry, Token: "separate", Intake: connector.Endpoint{URL: discussion.URL}, Feishu: connector.FeishuConfig{
 		AppID: "app", AppSecret: "secret", VerificationToken: "verify", Project: pr.Name, BaseURL: fs.URL, AllowedUsers: []string{"uid"}, Approvers: []string{"uid"},
 	}})
 	if err != nil {
@@ -77,8 +93,13 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	defer srv.Close()
 	send := func(id, text string) {
 		t.Helper()
+		kind := "text"
 		c, _ := json.Marshal(map[string]string{"text": text})
-		b := fmt.Sprintf(`{"header":{"token":"verify","event_id":%q,"event_type":"im.message.receive_v1"},"event":{"sender":{"sender_type":"user","sender_id":{"open_id":"uid"}},"message":{"message_id":%q,"root_id":"topic","chat_id":"group","chat_type":"group","message_type":"text","content":%q}}}`, id, id, c)
+		if id == "m2" {
+			kind = "post"
+			c = []byte(fmt.Sprintf(`{"zh_cn":{"content":[[{"tag":"text","text":%q},{"tag":"file","file_key":"file_v2_note","file_name":"private.txt"}]]}}`, text))
+		}
+		b := fmt.Sprintf(`{"header":{"token":"verify","event_id":%q,"event_type":"im.message.receive_v1"},"event":{"sender":{"sender_type":"user","sender_id":{"open_id":"uid"}},"message":{"message_id":%q,"root_id":"topic","chat_id":"group","chat_type":"group","message_type":%q,"content":%q}}}`, id, id, kind, c)
 		r, e := http.Post(srv.URL+"/feishu/webhook", "application/json", bytes.NewBufferString(b))
 		if e != nil {
 			t.Fatal(e)
@@ -104,6 +125,7 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	ctx := t.Context()
 	send("m1", "私聊草稿已确认，可以开始了")
 	receive("等待 Team 领取")
+	discussion.Close() // Stop Intake before the first Lead interaction.
 	j, err := desk.Claim(ctx)
 	if err != nil || j.Claim == "" {
 		t.Fatal(err, j)
@@ -134,7 +156,7 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 		}
 		time.Sleep(40 * time.Millisecond)
 	}
-	if err != nil || len(got) != 2 || got[0].Text != question || got[1].Text != answer || got[1].Role != "user" {
+	if err != nil || downloads.Load() != 1 || len(got) != 2 || got[0].Text != question || got[1].Text != answer || got[1].Role != "user" {
 		t.Fatal(err, got)
 	}
 	if err = cli.Comment(ctx, p.Comment{RequestID: "lead-reply", Role: "lead", Text: "收到，改用浅蓝色"}); err != nil {
@@ -154,7 +176,7 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(resp.Body)
-	if err != nil || resp.StatusCode != 200 || !bytes.Contains(data, []byte(question)) || bytes.Count(data, []byte(answer)) != 1 || bytes.Contains(data, []byte("私聊草稿")) {
+	if err != nil || resp.StatusCode != 200 || !bytes.Contains(data, []byte(question)) || bytes.Count(data, []byte(answer)) != 1 || bytes.Contains(data, []byte("私聊草稿")) || bytes.Contains(data, []byte("private")) {
 		t.Fatal(err, string(data))
 	}
 	got, err = cli.Comments(ctx)
@@ -227,7 +249,7 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 func TestWebIssueLifecycleWithoutIntake(t *testing.T) {
 	pr := repo(t)
 	desk, _ := open(t, pr, t.TempDir())
-	ui, err := intake.New(desk, intake.Config{DataDir: t.TempDir()})
+	ui, err := connector.New(desk, connector.Config{DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +317,7 @@ func TestWebIssueLifecycleWithoutIntake(t *testing.T) {
 		}
 	}
 	waitFor("running", 2, "开始干活")
-	var turn intake.Turn
+	var turn connector.Turn
 	call("conversations/talk", map[string]string{"issue": id, "project": pr.Name, "text": "进展如何？"}, &turn)
 	if turn.Reply != "" || turn.Item == nil || turn.Item.Status != "running" {
 		t.Fatal(turn)
