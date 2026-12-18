@@ -36,6 +36,10 @@ passes it to Codex as an MCP server and loads a temporary extension in Pi.
 Codex runs unattended with [per-tool approval](https://developers.openai.com/codex/config-reference/)
 limited to the current role's ClickVibe tools for this invocation. The sandbox,
 unrelated tools and human project approval rules stay in effect.
+For Claude Code use a `claude` command with `-p`, the selected model and
+the built-in tools appropriate for this role. The runtime supplies a private
+MCP configuration and explicitly allows each of this role's ClickVibe tools.
+The temporary file is removed at the end of the invocation.
 Other wrappers need to invoke these tools. They receive `CLICKVIBE_MCP` and
 the machine-readable definitions in `CLICKVIBE_TOOLS`. The underlying JSON-RPC
 envelope belongs to the client library. The tool arguments carry free-form task

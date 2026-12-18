@@ -57,3 +57,102 @@ func TestOnlyToolRequestsInvoke(t *testing.T) {
 		t.Fatal(count)
 	}
 }
+
+func TestClaudeAdvertise(t *testing.T) {
+	defs := []Definition{{Name: "cv_talk"}, {Name: "cv_approve"}, {Name: "cv_changes"}, {Name: "cv_wait"}}
+	h := Handler{Definitions: defs}
+	dir := t.TempDir()
+	args, env, cleanup, err := h.advertise([]string{"/usr/local/bin/claude", "-p", "hello"}, dir, "http://127.0.0.1:1/mcp/turn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if len(env) != 0 {
+		t.Fatal("env set", env)
+	}
+	i := 0
+	for j, a := range args {
+		if a == "--strict-mcp-config" {
+			i = j
+		}
+	}
+	if i == 0 {
+		t.Fatal("missing --strict-mcp-config")
+	}
+	if !strings.HasPrefix(strings.Join(args[i+1:], " "), "-p hello") {
+		t.Fatal("prefix not terminated", args)
+	}
+	want := []string{"--mcp-config", "", "--allowedTools", "mcp__clickvibe__cv_talk", "mcp__clickvibe__cv_approve", "mcp__clickvibe__cv_changes", "mcp__clickvibe__cv_wait", "--strict-mcp-config"}
+	if len(args) != 1+len(want)+2 {
+		t.Fatal("unexpected args", args)
+	}
+	for j, w := range want {
+		if w != "" && args[1+j] != w {
+			t.Fatal(args)
+		}
+	}
+	path := args[2]
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		MCPServers map[string]struct {
+			Type string `json:"type"`
+			URL  string `json:"url"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	srv := cfg.MCPServers["clickvibe"]
+	if srv.Type != "http" || srv.URL != "http://127.0.0.1:1/mcp/turn" {
+		t.Fatalf("%+v", cfg)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0600 {
+		t.Fatal(fi.Mode())
+	}
+	cleanup()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("config not removed")
+	}
+}
+
+func TestClaudeAdvertiseErrors(t *testing.T) {
+	h := Handler{Definitions: []Definition{{Name: "cv_ok"}}}
+
+	tests := []struct {
+		tools string
+	}{
+		{"cv_*"},
+		{"cv_ok,Bash"},
+		{"Other"},
+	}
+	for _, tt := range tests {
+		h.Definitions[0].Name = tt.tools
+		dir := t.TempDir()
+		_, _, cleanup, err := h.advertise([]string{"claude", "-p"}, dir, "http://127.0.0.1:1/mcp/turn")
+		if err == nil {
+			t.Errorf("advertise(%q): expected error", tt.tools)
+		}
+		cleanup()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Errorf("advertise(%q): ReadDir error: %v", tt.tools, err)
+		}
+		if len(entries) != 0 {
+			t.Errorf("advertise(%q): expected empty dir, got %d entries", tt.tools, len(entries))
+		}
+	}
+
+	h.Definitions[0].Name = "cv_ok"
+	_, _, cleanup, err := h.advertise([]string{"claude", "-p"}, t.TempDir()+"/missing", "http://127.0.0.1:1/mcp/turn")
+	if err == nil {
+		t.Error("advertise with missing dir: expected error")
+	}
+	cleanup()
+}

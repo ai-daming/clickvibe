@@ -109,8 +109,10 @@ func newFeishuHub(eng *Engine, cfg FeishuConfig) *feishuHub {
 		queue:   make(chan fsJob, max(fsQueueSize, len(eng.st.st.Queue))),
 		secrets: []string{cfg.AppSecret, cfg.VerificationToken},
 	}
-	h.restore()
-	go h.loop()
+	if cfg.socketChat == "" {
+		h.restore()
+		go h.loop()
+	}
 	return h
 }
 
@@ -189,38 +191,35 @@ func (h *feishuHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		MsgID: m.MessageID,
 		Text:  text,
 	}
-	// Queue admission, dedup mark and enqueue happen atomically under one
-	// lock: a 503 on a full queue leaves nothing marked, so the platform's
-	// retry can actually enqueue once a slot frees up.
-	h.mu.Lock()
-	if len(h.queue) >= cap(h.queue) {
-		// Check the queue under the same lock, BEFORE the dedup mark: a 503
-		// here must not consume the event, so the platform's retry can
-		// actually enqueue once a slot frees up.
-		h.mu.Unlock()
-		log.Printf("intake: feishu 队列已满，返回 503 等待平台重试，来自 %s", clipRunes(openID, 16))
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "队列暂时已满，请稍后重试"})
-		return
-	}
-	first, err := h.eng.accept(&job, eventID, fsDedupMid+m.MessageID)
+	first, err := h.enqueue(job, eventID)
 	if err != nil {
-		h.mu.Unlock()
-		log.Printf("intake: feishu 事件去重写入失败，等待平台重试：%s", errMessage(err, h.secrets))
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "事件去重暂时不可用，请稍后重试"})
+		log.Printf("intake: feishu admission: %s", errMessage(err, h.secrets))
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "事件队列暂时不可用，请稍后重试"})
 		return
 	}
 	if !first {
-		h.mu.Unlock()
 		writeJSON(w, 200, map[string]any{"ok": true, "dedup": true})
 		return
 	}
-	h.queue <- job
-	h.mu.Unlock()
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
+// Persist before acknowledging either transport. A full queue must not consume the dedup key.
+func (h *feishuHub) enqueue(job fsJob, eventID string) (bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.queue) >= cap(h.queue) {
+		return false, fmt.Errorf("feishu queue full")
+	}
+	first, err := h.eng.accept(&job, eventID, fsDedupMid+job.MsgID)
+	if err == nil && first {
+		h.queue <- job
+	}
+	return first, err
+}
+
 func (h *feishuHub) allowedUser(openID string) bool {
-	return containsID(h.cfg.AllowedUsers, openID)
+	return (h.cfg.socketChat != "" && openID != "") || containsID(h.cfg.AllowedUsers, openID)
 }
 
 // fsStripMention removes the leading @-bot placeholders Feishu embeds in
@@ -253,7 +252,7 @@ func (h *feishuHub) restore() {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
 	for _, job := range h.eng.st.st.Queue {
-		if job.Project == h.cfg.Project && job.AppID == h.cfg.AppID && h.allowedUser(job.User) {
+		if job.Project == h.cfg.Project && job.AppID == h.cfg.AppID && h.allowedUser(job.User) && (h.cfg.socketChat == "" || h.cfg.socketChat == job.Chat) {
 			h.queue <- job
 		}
 	}

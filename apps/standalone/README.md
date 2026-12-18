@@ -29,7 +29,7 @@ cp examples/worker.json worker.json
 ```
 
 1. 编辑 [server.json 示例](examples/server.json)。设置绝对路径 `data_dir` 和 `projects[].path`，把 `base` 设为真实分支。把 `checks` 改为该项目的测试命令参数数组。示例只检查最近一次提交的格式，不能证明业务正确。保持 `manual: true` 可在合入前由人确认。
-2. 编辑 [worker.json 示例](examples/worker.json)。设置绝对路径 `runtime`。示例对三个角色均使用已登录的 Codex CLI。也可以使用 Pi。每个参数独占数组一项。Agent 用自然语言沟通，派工、发信、读写留言板、交付和正式评审调用工具。自定义命令需要接入[团队工具](internal/team/README.md)。单纯打印文字或 JSON 无法请求操作。
+2. 编辑 [worker.json 示例](examples/worker.json)。设置绝对路径 `runtime`。示例对三个角色均使用已登录的 Codex CLI。也可以使用 Pi 或 Claude Code。每个参数独占数组一项。Agent 用自然语言沟通，派工、发信、读写留言板、交付和正式评审调用工具。自定义命令需要接入[团队工具](internal/team/README.md)。单纯打印文字或 JSON 无法请求操作。
 3. 两个进程通过环境变量共享一个随机值 `CV_SERVER_TOKEN`，只有 Server 需要 `CV_ADMIN_PASSWORD`。以下示例在同一个终端运行，值由终端私下输入，进程均不要求把凭据写入 JSON。
 
 ```bash
@@ -58,7 +58,22 @@ worker_pid=$!
 - `board` 控制团队能否读写同一 Server 已配置项目的留言板。当前信任边界是一个管理域。不要把互不应看到彼此帖子的项目放入同一实例。日志、模型输入和回复可能含用户材料，应保护数据目录及导出文件。仅用于查询的日志不参与恢复授权。
 - 可以在项目下设置 `"worker_profiles":{"api":{"id":"backend","name":"服务端开发","description":"负责 Go 服务"}}`。Lead 选用 `api` 时，Server 会把该次派工的身份快照记入日志和帖子。多个项目可使用相同档案 ID。日志页支持按 ID 筛选及导出。未配置映射的临时角色不会凭同名自动合并。
 - GitHub 项目设置 `kind: "github"`、`repo: "owner/name"`，并配置相应本地仓库及指向它的 `origin`。Server 侧需可用的 Git 认证与已登录的 `gh`。启动前建好接管标签，默认 `clickvibe`。用 `required_ci` 配置要等待的检查名。GitHub 分支保护仍然生效。独立 Reviewer 的记录以关联提交的 PR 评论保存，不能替代平台要求的人员 Review。
-- 飞书入口使用 `POST /feishu/webhook`。在 `intake.feishu` 下配置 `app_id`、`project`、`allowed_users` 和 `approvers`（用户 open_id 列表），Server 环境设置 `CV_FEISHU_SECRET`、`CV_FEISHU_VERIFICATION_TOKEN`。当前接收文本消息，需按话题和草稿版本确认。Web 可引用材料名称及地址，不自动下载引用。旧版飞书服务无需同时接入同一事件。
+- GitHub 项目默认按 `clickvibe` 标签接管。若原来没有标签约定，可在项目上设置 `all_new_issues: true` 并省略 `required_label`，首次接入时将已有开放单暂停，随后新建的普通单可直接进入队列。初次切换要在启动 Worker 前核对实际待办数量，确保没有旧任务留在可领取状态。
+- 飞书单项目 Webhook 使用 `POST /feishu/webhook`。在 `intake.feishu` 下配置 `app_id`、`project`、`allowed_users` 和 `approvers`（用户 open_id 列表），Server 环境设置 `CV_FEISHU_SECRET`、`CV_FEISHU_VERIFICATION_TOKEN`。当前接收文本消息，需按话题和草稿版本确认。Web 可引用材料名称及地址，不自动下载引用。旧版飞书服务无需同时接入同一事件。
+
+- 使用飞书长连接时，在 Server 配置顶层添加 `feishu_socket`，与上述 Webhook 二选一。设置 `CV_FEISHU_SECRET` 后，每个群按 `chat_id` 路由到指定项目。群成员通过 @ 机器人发起文本需求，原提问者可以在同话题继续回复。审批名单只对该群有效。切换前停止同一机器人的旧连接，核对连接日志中的群数量。
+
+```json
+{
+  "feishu_socket": {
+    "app_id": "cli_example",
+    "open_id": "ou_bot",
+    "groups": {
+      "oc_example": {"project":"demo","approvers":["ou_reviewer"]}
+    }
+  }
+}
+```
 
 ## 运行、升级和恢复
 

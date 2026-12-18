@@ -1,4 +1,4 @@
-// Package modeltools exposes per-turn native tools to Pi and Codex.
+// Package modeltools exposes per-turn native tools to Pi, Codex and Claude Code.
 package modeltools
 
 import (
@@ -138,6 +138,39 @@ func (s Handler) advertise(argv []string, dir, url string) ([]string, []string, 
 	}
 	env := []string{"CLICKVIBE_MCP=" + url, "CLICKVIBE_TOOLS=" + string(raw)}
 	switch filepath.Base(args[0]) {
+	case "claude":
+		for _, d := range s.Definitions {
+			if !strings.HasPrefix(d.Name, "cv_") || len(d.Name) < 4 {
+				return nil, nil, cleanup, fmt.Errorf("invalid tool name %q", d.Name)
+			}
+			for _, r := range d.Name[3:] {
+				if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_') {
+					return nil, nil, cleanup, fmt.Errorf("invalid tool name %q", d.Name)
+				}
+			}
+		}
+		f, e := os.CreateTemp(dir, "clickvibe-*.json")
+		if e != nil {
+			return nil, nil, cleanup, e
+		}
+		path := f.Name()
+		cleanup = func() { os.Remove(path) }
+		if e = json.NewEncoder(f).Encode(map[string]any{"mcpServers": map[string]any{"clickvibe": map[string]string{"type": "http", "url": url}}}); e != nil {
+			f.Close()
+			return nil, nil, cleanup, e
+		}
+		if e = f.Close(); e != nil {
+			return nil, nil, cleanup, e
+		}
+		prefix := []string{args[0], "--mcp-config", path}
+		if len(s.Definitions) > 0 {
+			prefix = append(prefix, "--allowedTools")
+			for _, d := range s.Definitions {
+				prefix = append(prefix, "mcp__clickvibe__"+d.Name)
+			}
+		}
+		prefix = append(prefix, "--strict-mcp-config")
+		args, env = append(prefix, args[1:]...), nil
 	case "codex":
 		prefix := []string{args[0], "-c", fmt.Sprintf("mcp_servers.clickvibe.url=%q", url), "-c", "mcp_servers.clickvibe.required=true"}
 		// Only this role's ephemeral ClickVibe tools are usable without

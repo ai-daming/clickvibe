@@ -24,12 +24,13 @@ import (
 )
 
 type config struct {
-	Listen   string        `json:"listen"`
-	DataDir  string        `json:"data_dir"`
-	Admin    string        `json:"admin"`
-	Projects []p.Project   `json:"projects"`
-	Board    bool          `json:"board"`
-	Intake   intake.Config `json:"intake"`
+	Listen   string               `json:"listen"`
+	DataDir  string               `json:"data_dir"`
+	Admin    string               `json:"admin"`
+	Projects []p.Project          `json:"projects"`
+	Board    bool                 `json:"board"`
+	Socket   *intake.SocketConfig `json:"feishu_socket"`
+	Intake   intake.Config        `json:"intake"`
 }
 
 func main() {
@@ -78,8 +79,9 @@ func serve(file string) error {
 	}
 	defer guard.Close()
 	cfg.Intake.DataDir = filepath.Join(cfg.DataDir, "intake")
-	if secret := os.Getenv("CV_FEISHU_SECRET"); secret != "" {
-		cfg.Intake.Feishu.AppSecret = secret
+	socketSecret := os.Getenv("CV_FEISHU_SECRET")
+	if socketSecret != "" && cfg.Socket == nil {
+		cfg.Intake.Feishu.AppSecret = socketSecret
 	}
 	if token := os.Getenv("CV_FEISHU_VERIFICATION_TOKEN"); token != "" {
 		cfg.Intake.Feishu.VerificationToken = token
@@ -90,7 +92,7 @@ func serve(file string) error {
 	hosts := map[string]p.Host{}
 	paths := map[string]bool{}
 	for idx, pr := range cfg.Projects {
-		if pr.Kind == "github" && pr.RequiredLabel == "" {
+		if pr.Kind == "github" && pr.RequiredLabel == "" && !pr.AllNewIssues {
 			pr.RequiredLabel = "clickvibe"
 			cfg.Projects[idx] = pr
 		}
@@ -139,7 +141,10 @@ func serve(file string) error {
 	fmt.Fprintf(os.Stderr, "ClickVibe http://%s\n", ln.Addr())
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer cancel()
-	done := make(chan error, 1)
+	done := make(chan error, 2)
+	if cfg.Socket != nil {
+		go func() { done <- cfg.Socket.Listen(ctx, s, cfg.Intake, socketSecret) }()
+	}
 	go func() { done <- srv.Serve(ln) }()
 	select {
 	case <-ctx.Done():

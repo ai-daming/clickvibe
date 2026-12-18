@@ -17,7 +17,8 @@ type Project struct {
 	Path              string             `json:"path"`           // absolute path of an existing local checkout
 	Repo              string             `json:"repo,omitempty"` // GitHub owner/name
 	Base              string             `json:"base"`
-	Checks            [][]string         `json:"checks"` // argv, run on the candidate
+	Checks            [][]string         `json:"checks"`                   // argv, run on the candidate
+	AllNewIssues      bool               `json:"all_new_issues,omitempty"` // GitHub: snapshot existing issues, accept new ones without a label
 	RequiredLabel     string             `json:"required_label,omitempty"`
 	Manual            bool               `json:"manual,omitempty"`
 	ProtectedPaths    []string           `json:"protected_paths,omitempty"`

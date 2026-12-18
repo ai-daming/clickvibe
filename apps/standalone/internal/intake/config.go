@@ -24,6 +24,7 @@ type Config struct {
 // FeishuConfig enables the /feishu/webhook channel when any field is set;
 // a partially filled block is rejected at startup instead of half-open.
 type FeishuConfig struct {
+	socketChat        string   // internal SDK channel, never configurable on the public webhook
 	BaseURL           string   `json:"base_url"` // optional; mock endpoints for tests
 	AppID             string   `json:"app_id"`
 	AppSecret         string   `json:"app_secret"`
@@ -49,13 +50,13 @@ func (f *FeishuConfig) validate() error {
 	if f.AppSecret == "" {
 		missing = append(missing, "app_secret")
 	}
-	if f.VerificationToken == "" {
+	if f.VerificationToken == "" && f.socketChat == "" {
 		missing = append(missing, "verification_token")
 	}
 	if f.Project == "" {
 		missing = append(missing, "project")
 	}
-	if len(f.AllowedUsers) == 0 {
+	if len(f.AllowedUsers) == 0 && f.socketChat == "" {
 		missing = append(missing, "allowed_users")
 	}
 	if len(missing) > 0 {
