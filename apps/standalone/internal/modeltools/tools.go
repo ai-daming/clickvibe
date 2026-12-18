@@ -39,6 +39,7 @@ func Reply(text string, err error) Result {
 }
 
 type Handler struct {
+	Command     func(command, stage, output string) bool
 	Definitions []Definition
 	Call        func(id, name string, args json.RawMessage) Result
 }
@@ -77,9 +78,10 @@ type rpcRequest struct {
 	ID      json.RawMessage `json:"id"`
 	Method  string          `json:"method"`
 	Params  struct {
-		Name      string          `json:"name"`
-		Arguments json.RawMessage `json:"arguments"`
-		Protocol  string          `json:"protocolVersion"`
+		Name                   string          `json:"name"`
+		Arguments              json.RawMessage `json:"arguments"`
+		Protocol               string          `json:"protocolVersion"`
+		Command, Stage, Output string
 	} `json:"params"`
 }
 
@@ -100,6 +102,9 @@ func (s Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(req.ID) == 0 {
+		if s.Command != nil && req.Method == "notifications/clickvibe/command" && s.Command(req.Params.Command, req.Params.Stage, req.Params.Output) {
+			w.Header().Set("ClickVibe-Inbox", "pending")
+		}
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}

@@ -3,10 +3,13 @@ package server
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -108,7 +111,42 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler) http.
 				return
 			}
 		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/logs/artifact" {
+			s.downloadArtifact(w, r)
+			return
+		}
 		desk.ServeHTTP(w, r)
 	})
 	return mux
+}
+
+func (s *Server) artifactDir(project, issue string) string {
+	return filepath.Join(s.root, "artifacts", hash(project, issue))
+}
+
+// Served through the same authenticated console as the corresponding log.
+func (s *Server) downloadArtifact(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	project, issue, digest := q.Get("project"), q.Get("issue"), q.Get("digest")
+	_, ok := s.projects[project]
+	if _, err := hex.DecodeString(digest); !ok || issue == "" || len(digest) != 64 || err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	f, err := os.OpenInRoot(s.artifactDir(project, issue), digest)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Disposition", "attachment")
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	http.ServeContent(w, r, digest, info.ModTime(), f)
 }

@@ -48,7 +48,7 @@ func runCommand(ctx context.Context, argv []string, dir, stdin string, env []str
 	if err != nil {
 		cause := oneLine(err.Error())
 		if ee, ok := err.(*exec.ExitError); ok && len(ee.Stderr) > 0 {
-			cause = oneLine(string(ee.Stderr))
+			cause = oneLine(cause + ": " + string(ee.Stderr))
 		}
 		return string(out), fmt.Errorf("%s: %s", filepath.Base(argv[0]), redactSecrets(cause))
 	}
@@ -274,18 +274,16 @@ func (t *team) flushInboxes(ctx context.Context) {
 
 func (t *team) worktree(ctx context.Context, at, name string) (string, error) {
 	wt := filepath.Join(t.dir, "wt", name+"-"+hexID(3))
-	argv := []string{"git", "-C", t.repo, "worktree", "add"}
-	start := name == "lead" && t.job.Head == ""
-	if start {
-		argv = append(argv, "-b", t.branch)
-	} else {
-		argv = append(argv, "--detach")
-	}
-	if _, err := runCmd(ctx, append(argv, wt, at), t.dir, ""); err != nil {
-		return "", fmt.Errorf("phase worktree-add: %v", err)
-	}
-	if start {
+	// Reserve the publication ref once, but never check it out for an agent.
+	// Local experiments must not move the expected old value for publish.
+	if name == "lead" && t.job.Head == "" && t.oldRef == "" {
+		if _, err := runCmd(ctx, []string{"git", "-C", t.repo, "update-ref", "refs/heads/" + t.branch, at, ""}, t.dir, ""); err != nil {
+			return "", fmt.Errorf("phase worktree-add: reserve branch: %w", err)
+		}
 		t.oldRef = at
+	}
+	if _, err := runCmd(ctx, []string{"git", "-C", t.repo, "worktree", "add", "--detach", wt, at}, t.dir, ""); err != nil {
+		return "", fmt.Errorf("phase worktree-add: %v", err)
 	}
 	t.mu.Lock()
 	t.wts = append(t.wts, wt)
@@ -347,7 +345,8 @@ func integrate(ctx context.Context, repo, dir, base string, commits []string) (s
 	for _, c := range commits {
 		if out, err := runCmd(ctx, []string{"git", "-c", "user.name=clickvibe", "-c", "user.email=clickvibe@local", "-c", "commit.gpgsign=false", "merge", "--ff", "--no-edit", c}, wt, ""); err != nil {
 			if files, _ := runCmd(ctx, []string{"git", "diff", "--name-only", "--diff-filter=U"}, wt, ""); files != "" {
-				return "", fmt.Errorf("%w with %s in %s. Delegate resolution to a Worker and integrate the result", errConflict, c, redactSecrets(oneLine(files)))
+				ours, _ := revParse(ctx, wt, "HEAD")
+				return "", fmt.Errorf("%w between %s and %s in %s. Delegate resolution to a Worker and integrate the result", errConflict, ours, c, redactSecrets(oneLine(files)))
 			}
 			return "", fmt.Errorf("phase integrate: merge %s: %w %s", short(c), err, redactSecrets(oneLine(out)))
 		}
@@ -359,26 +358,66 @@ func integrate(ctx context.Context, repo, dir, base string, commits []string) (s
 	return strings.TrimSpace(out), nil
 }
 
-func (t *team) checks(ctx context.Context, wt string) error {
-	for i, argv := range t.job.Project.Checks {
-		names := make([]string, len(argv))
-		for j, a := range argv {
-			names[j] = filepath.Base(a)
+// syncLead keeps experiments available for diagnosis, without carrying
+// tracked or untracked edits into a different integration snapshot.
+func (t *team) syncLead(ctx context.Context, lead *member, cand string) error {
+	if err := t.verifyCandidate(lead.wt, t.base); err == nil {
+		if cand == t.base {
+			return nil
 		}
-		desc := strings.Join(names, " ")
+		_, err = runCmd(ctx, []string{"git", "checkout", "--detach", cand}, lead.wt, "")
+		return err
+	}
+	wt, err := t.worktree(ctx, cand, "lead")
+	if err != nil {
+		return err
+	}
+	previous := lead.wt
+	lead.wt = wt
+	t.note("lead", "Previous investigation preserved in "+previous+". Continue on the clean candidate.")
+	return nil
+}
+
+func checkCommand(argv []string) string {
+	return oneLine(redactSecrets(strings.Join(argv, " ")))
+}
+
+func (t *team) checks(ctx context.Context, wt string) error {
+	var passed []string
+	for i, argv := range t.job.Project.Checks {
+		desc := fmt.Sprintf("check %d (%s)", i, checkCommand(argv))
+		location := fmt.Sprintf(" at %s in %s", t.base, wt)
 		timeout := defTimeout
 		if t.models.TimeoutSeconds > 0 {
 			timeout = time.Duration(t.models.TimeoutSeconds) * time.Second
 		}
 		cctx, cancel := context.WithTimeout(ctx, timeout)
-		_, err := runCmd(cctx, argv, wt, "")
-		cancel()
-		if err != nil {
-			t.logf(ctx, "team", "system", "check", "", oneLine(fmt.Sprintf("check %d (%s) failed: %v", i, desc, err)))
-			return fmt.Errorf("check %d: %v", i, err)
+		output, err := runCmd(cctx, argv, wt, "")
+		if cctx.Err() != nil {
+			err = cctx.Err()
 		}
-		t.logf(ctx, "team", "system", "check", "", fmt.Sprintf("check %d (%s) passed", i, desc))
+		cancel()
+		detail := ""
+		if out := strings.TrimSpace(redactSecrets(output)); out != "" {
+			// Preserve both the first failure and the final test summary.
+			const side = textBound / 4
+			if len(out) > 2*side {
+				out = out[:side] + " … " + out[len(out)-side:]
+			}
+			detail = " — " + oneLine(out)
+		}
+		if err != nil {
+			failure := oneLine(fmt.Sprintf("%s failed: %v%s", desc+location, err, detail))
+			t.logf(ctx, "team", "system", "check", "", failure)
+			return errors.New(failure)
+		}
+		line := oneLine(desc + " passed" + location + detail)
+		if err := t.logf(ctx, "team", "system", "check", "", line); err != nil {
+			return err
+		}
+		passed = append(passed, line)
 	}
+	t.checksDesc = strings.Join(passed, "\n")
 	return nil
 }
 
@@ -427,18 +466,13 @@ func (t *team) publish(ctx context.Context, base, cand, summary string) (protoco
 		Status: "ready", Summary: summary, Head: cand, Spec: t.spec,
 		Review: protocol.Review{Decision: "approve", Message: summary, Head: cand, Base: t.job.Base, Digest: t.job.Digest},
 	}
-	var ev []string
-	for _, id := range t.order {
-		if r := t.result(id); r != nil && r.err == nil {
-			ev = append(ev, id+": "+r.summary)
-		}
-	}
+	ev := t.workerEvidence(cand)
 	ev = append(ev, "reviewer: "+summary, "candidate "+cand, "changed files: "+strings.Join(files, ", "))
 	if len(t.job.Project.Checks) == 0 {
 		ev = append(ev, "checks: none configured")
 	} else {
 		for i := range t.job.Project.Checks {
-			ev = append(ev, fmt.Sprintf("check %d passed", i))
+			ev = append(ev, fmt.Sprintf("check %d passed (%s)", i, checkCommand(t.job.Project.Checks[i])))
 		}
 	}
 	res.Evidence = strings.Join(ev, "\n")
@@ -446,4 +480,39 @@ func (t *team) publish(ctx context.Context, base, cand, summary string) (protoco
 		return protocol.Result{}, err
 	}
 	return res, nil
+}
+
+// Native observations describe the checkout at command start. A subsequent
+// commit cannot retroactively establish which files the command exercised.
+func (s *toolSession) observeCommand(command, stage, output string) bool {
+	m, t := s.me, s.team
+	var line string
+	switch stage {
+	case "started":
+		head, err := revParse(s.ctx, m.wt, "HEAD")
+		if err != nil || head == "" {
+			head = "unknown"
+		}
+		status, err := runCmd(s.ctx, []string{"git", "status", "--porcelain"}, m.wt, "")
+		if err != nil {
+			head += " (status unknown)"
+		} else if status != "" {
+			head += " (dirty)"
+		}
+		line = fmt.Sprintf("started in %s at %s: %s", m.wt, head, command)
+	case "completed", "failed":
+		line = fmt.Sprintf("%s %s — %s", stage, command, output)
+	default:
+		return false
+	}
+	line = oneLine(redactSecrets(line))
+	t.mu.Lock()
+	m.progress = append(m.progress, line)
+	if len(m.progress) > 6 {
+		m.progress = m.progress[len(m.progress)-6:]
+	}
+	pending := len(t.inbox[m.id]) > 0
+	t.mu.Unlock()
+	t.logf(s.ctx, m.id, m.role, "command", "", line)
+	return pending
 }

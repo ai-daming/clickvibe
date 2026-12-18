@@ -24,6 +24,31 @@ export default function pi_register(pi) {
 
   validateEndpoint(ENDPOINT);
   const specs = JSON.parse(process.env.CLICKVIBE_TOOLS);
+  // Native Shell telemetry is separate from formal tool calls. A missing
+  // observer must never change a command's result or trigger a replay.
+  if (pi.on && specs.some(t => t.name === "cv_team")) {
+    const clean = value => String(value ?? "").replaceAll(ENDPOINT, "[redacted]").replaceAll(new URL(ENDPOINT).pathname, "[redacted]");
+    async function report(e, stage, output) {
+      const command = clean(e.input?.command ?? e.args?.command).slice(0, 2048);
+      const res = await fetch(ENDPOINT, {
+        method: "POST", redirect: "error", signal: AbortSignal.timeout(3000),
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/clickvibe/command", params: { command, stage, output } }),
+      }).catch(() => {});
+      if (stage !== "started" && res?.headers.get("ClickVibe-Inbox") === "pending") {
+        return { content: [...(e.content ?? []), { type: "text", text: "[Team] New messages in cv_inbox." }] };
+      }
+    }
+    pi.on("tool_execution_start", async e => {
+      if (e.toolName !== "bash") return;
+      await report(e, "started", "");
+    });
+    pi.on("tool_result", e => {
+      if (e.toolName !== "bash") return;
+      const output = clean(e.content?.filter(c => c.type === "text").map(c => c.text).join("\n")).slice(-2048);
+      return report(e, e.isError ? "failed" : "completed", output);
+    });
+  }
   for (const { name, description, inputSchema } of specs) {
     pi.registerTool({
       name,

@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -28,6 +30,8 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 				props[key] = map[string]any{"type": "array", "minItems": 1, "items": map[string]any{
 					"type": "object", "additionalProperties": false, "required": []string{"id", "task"},
 					"properties": map[string]any{"id": map[string]string{"type": "string"}, "task": map[string]string{"type": "string"}}}}
+			case "offset":
+				props[key] = map[string]any{"type": "integer"}
 			case "quotes", "integrate":
 				props[key] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
 			default:
@@ -37,7 +41,7 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 		schema, _ := json.Marshal(map[string]any{"type": "object", "properties": props, "required": required, "additionalProperties": false})
 		defs = append(defs, modeltools.Definition{Name: "cv_" + name, Description: description, Schema: schema})
 	}
-	add("team", "See the team, roles, availability and worker capacity.")
+	add("team", "See the team, roles, availability and worker capacity. Pass member to see a teammate's task, status, latest completed result and shared files. Pass member and artifact with an optional byte offset to read a page of a file from a member's shared artifacts directory; repeated calls with the returned offset page through large or UTF-8 text, and binary files come back as base64.", "member?", "artifact?", "offset?")
 	add("talk", "Send a private, free-form message to a teammate by ID (including lead and review).", "to", "message")
 	add("inbox", "Read your new messages.")
 	if board {
@@ -85,7 +89,13 @@ type receipt struct {
 }
 
 func newSession(ctx context.Context, t *team, m *member, reply bool) *toolSession {
-	return &toolSession{ctx: ctx, team: t, me: m, reply: reply, defs: toolsFor(m.role, t.job.Board, reply), receipts: map[string]receipt{}}
+	defs := toolsFor(m.role, t.job.Board, reply)
+	// A wrapper must explicitly opt in. Native CLI restrictions are never a
+	// reason to offer a second path to the shell.
+	if len(m.argv) > 0 && slices.Contains(t.models.ShellFallback, m.argv[0]) && !slices.Contains([]string{"codex", "pi", "claude"}, filepath.Base(m.argv[0])) {
+		defs = append(defs, modeltools.Definition{Name: "cv_exec", Description: "Run a shell command in your own checkout. Use the project's authorized environment and tools.", Schema: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}`)})
+	}
+	return &toolSession{ctx: ctx, team: t, me: m, reply: reply, defs: defs, receipts: map[string]receipt{}}
 }
 
 func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Result {
@@ -105,7 +115,11 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 		return rec.result
 	}
 	t, m := s.team, s.me
-	if err := t.logf(s.ctx, m.id, m.role, "tool_call", name, string(args)); err != nil {
+	request := string(args)
+	if name == "cv_exec" {
+		request = redactSecrets(request)
+	}
+	if err := t.logf(s.ctx, m.id, m.role, "tool_call", name, request); err != nil {
 		return modeltools.Reply("", err)
 	}
 	text, err := s.invoke(name, args)
@@ -166,6 +180,50 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			}
 		}
 	}
+	if name == "cv_exec" {
+		var cmd string
+		if err := json.Unmarshal(fields["command"], &cmd); err != nil {
+			return "", err
+		}
+		env, err := s.team.memberEnv(s.me)
+		if err != nil {
+			return "", err
+		}
+		s.observeCommand(cmd, "started", "")
+		out, err := runCommand(s.ctx, []string{"sh", "-c", cmd}, s.me.wt, "", env)
+		out = bound(redactSecrets(out))
+		if err != nil {
+			err = fmt.Errorf("%w %s", err, oneLine(out))
+			if s.observeCommand(cmd, "failed", err.Error()) {
+				err = fmt.Errorf("[Team] New messages in cv_inbox. %w", err)
+			}
+			return "", err
+		}
+		if s.observeCommand(cmd, "completed", out) {
+			out += "\n[Team] New messages in cv_inbox."
+		}
+		return out, nil
+	}
+	if name == "cv_team" {
+		var req struct {
+			Member   string `json:"member"`
+			Artifact string `json:"artifact"`
+			Offset   *int64 `json:"offset"`
+		}
+		decoder := json.NewDecoder(bytes.NewReader(args))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&req); err != nil {
+			return "", fmt.Errorf("tool arguments: %w", err)
+		}
+		if req.Member == "" && req.Artifact == "" && req.Offset == nil {
+			return s.team.roster(), nil
+		}
+		id := req.Member
+		if id == "" {
+			id = s.me.id
+		}
+		return s.team.queryTeam(id, req.Artifact, req.Offset)
+	}
 	var op operation
 	decoder := json.NewDecoder(bytes.NewReader(args))
 	decoder.DisallowUnknownFields()
@@ -194,8 +252,6 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 				return "", fmt.Errorf("each assignment needs a worker ID and task")
 			}
 		}
-	case "team":
-		return t.roster(), nil
 	case "inbox":
 		msgs := t.drain(m.id)
 		var lines []string

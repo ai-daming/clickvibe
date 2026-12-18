@@ -421,7 +421,7 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	if e != nil {
 		return p.Job{}, e
 	}
-	return p.Job{PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, Feedback: p.Transcript(comments), Board: s.board}, nil
+	return p.Job{ArtifactDir: s.artifactDir(pr.Name, i.ID), PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, Feedback: p.Transcript(comments), Board: s.board}, nil
 }
 func (s *Server) Act(ctx context.Context, a p.Action) error {
 	s.mu.Lock()

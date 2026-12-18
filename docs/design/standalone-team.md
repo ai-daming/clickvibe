@@ -1,6 +1,6 @@
 # 独立版 Team 的职责、权限与工具
 
-设计草案 · 2026-12-19 · 基于 dev `3c33660d`。范围从 Team 接到已交办的 Issue 开始，到向 Server 交回成果为止。沿用[独立版架构](standalone.md)和[交付与恢复原则](execution-principles.md)。以下是目标设计，尚未应用到运行环境。
+2026-12-19 · 独立版 Team 设计。范围从 Team 接到已交办的 Issue 开始，到向 Server 交回成果为止。沿用[独立版架构](standalone.md)和[交付与恢复原则](execution-principles.md)。升级需同时更新 Server、Runner 和角色启动参数。已经启动的 Team 沿用原来的程序。
 
 **Lead 组织交付，Worker 实现所有交付改动，Reviewer 独立判断。三种角色都具备完整的调查、调试和验证能力。** 人给出目标、验收条件和授权。团队自己决定怎么分工、用什么工具、怎样证明结果成立，遇到失败时怎样继续。
 
@@ -153,10 +153,10 @@
 | 已有可信结果和缺失结果并存 | 复用等价结果，只补有疑问的检查。角色能看到证据来源和真实失败原因。没有形式上的重复全量回归。 |
 | 进度询问、真实业务歧义、任务恢复 | 询问进度后继续。只有确实缺决定才等待，答复后沿用已有成果。失去运行现场时从项目事实恢复。 |
 
-## 八、落到现有代码
+## 八、实现与运行边界
 
-- [角色说明](../../apps/standalone/internal/team/session.go) 与 [工具定义](../../apps/standalone/internal/team/tools.go) 负责职责、可调用动作和简短的工具说明。删掉 Lead 整个工作区只读的要求，保留 Worker 的交付职责。不要在提示词中复述工具协议。
-- [工作调度和上下文](../../apps/standalone/internal/team/team.go) 直接把送审说明、选中成果、上轮发现和检查结果传给 Reviewer。现有送审调用将任务文本传为空，Worker 摘要只送给 Lead。同一成员再次派工会替换结果，整合时会清空待处理提交列表。保留实际采用的贡献时要区分已整合记录和待整合列表。
-- [工作区与检查](../../apps/standalone/internal/team/exec.go) 继续只收集 Worker 成果。当前新任务的 Lead 目录直接检出任务分支。改为与恢复任务相同的 detached 检出，发布仍按实际旧引用核对。同步只从 Team 记录的提交推进。若有验证文件影响切换，保留原目录供查证，从新候选另建干净目录。Reviewer 需要临时修改源码时也从原候选另取副本，避免污染批准前的检查。项目检查保留实际命令、工作目录、结果和诊断，复用统一命令执行路径。
-- [模型工具接入](../../apps/standalone/internal/modeltools/tools.go)、[Runner 示例](../../apps/standalone/examples/runner.json)、[另一套示例](../../apps/standalone/examples/runner-pi.json) 和线上启动配置都要满足同样的工程能力。仅修改示例不会改变已部署环境。测试用实际工作目录、真实 CLI 和代表性项目验证三种角色能执行命令、使用工具、交接材料和完成一轮返工。
-- 发布、合入、领取权和人工决定继续由 [Server](../../apps/standalone/internal/server/delivery.go) 负责。无需新增常驻服务、角色、审批阶段、强制模型轮次或独立的验证数据库。
+- [角色说明](../../apps/standalone/internal/team/session.go)与[角色工具](../../apps/standalone/internal/team/tools.go)分别描述职责和动作。工作目录、临时目录、报告目录及缓存由[成员环境](../../apps/standalone/internal/team/memberenv.go)提供。Pi 的原生命令通过现有扩展报告开始与结束，其他原生工具没有报告的操作仍按作者说明处理。
+- [调度](../../apps/standalone/internal/team/team.go)只收集 Worker 的交付，[证据](../../apps/standalone/internal/team/evidence.go)随选中的成果移交。Lead 和 Reviewer 使用可写的独立检出目录，项目检查与批准前的版本核对使用同一份单独检出的候选。各检出目录仍共享 Git 引用。
+- [查询](../../apps/standalone/internal/team/team_query.go)可按成员查看近期命令、任务、结果和共享文件。Server 和 Runner 共享绝对路径。成员放入 `CV_ARTIFACT_DIR` 的文件随工作轮[归档](../../apps/standalone/internal/team/archive.go)，控制台日志提供下载。材料会对项目控制台读者可见。
+- [Runner 配置](../../apps/standalone/internal/team/README.md#cli-integration)说明原生工具、缺少命令能力的自定义执行器和显式权限限制。[Codex](../../apps/standalone/examples/runner.json)与[Pi](../../apps/standalone/examples/runner-pi.json)示例只影响使用这些配置启动的新团队。Intake 单独配置。
+- 发布、审批、合入和托管检查仍归 [Server](../../apps/standalone/internal/server/delivery.go) 管理。已取得的托管检查失败原因沿现有反馈通道回到团队。

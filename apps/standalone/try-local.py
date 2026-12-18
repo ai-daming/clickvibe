@@ -52,7 +52,13 @@ if opts.no_intake:
 else:
     ic = json.loads((examples / "intake.json").read_text())
     if cli == "pi":
-        ic["model"] = w["models"]["lead"]
+        # The Intake model only reads and discusses; keep it on the old read-only
+        # argv instead of reusing the team Lead's command above.
+        ic["model"] = [
+            "pi", "--provider", "zai-coding-cn", "--model", "glm-5.3-flash",
+            "--thinking", "off", "--no-session", "--no-extensions",
+            "--no-skills", "--no-context-files", "--tools", "read", "-p",
+        ]
     configs.append(("intake", ic))
 for name, cfg in configs:
     (work / (name + ".json")).write_text(json.dumps(cfg, indent=2))

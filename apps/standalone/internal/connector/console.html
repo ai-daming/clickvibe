@@ -1098,7 +1098,7 @@ $('logs-search').addEventListener('click', function() {
       var el = document.createElement('div'); el.className = 'event';
       var meta = document.createElement('div'); meta.className = 'm';
       meta.textContent = new Date(e.time).toLocaleString() + ' · ' + e.agent + '（' + e.role + '） · ' + e.kind +
-        (e.to ? ' → ' + e.to : '') + (e.project ? ' · ' + e.project : '') + (e.issue ? ' · #' + e.issue : '');
+        (e.to && e.kind !== 'artifact' ? ' → ' + e.to : '') + (e.project ? ' · ' + e.project : '') + (e.issue ? ' · #' + e.issue : '');
       if (e.profile) {
         var profile = e.profile;
         var filter = actionButton(profile.name + ' · ' + profile.id, '', function() {
@@ -1109,7 +1109,14 @@ $('logs-search').addEventListener('click', function() {
         meta.appendChild(document.createTextNode(' '));
         meta.appendChild(filter);
       }
-      var body = document.createElement('div'); body.textContent = e.text;
+      var body = document.createElement('div');
+      if (e.kind === 'artifact' && e.to) {
+        var link = document.createElement('a');
+        link.textContent = e.text;
+        link.download = e.text.split('/').pop();
+        link.href = '/api/logs/artifact?' + new URLSearchParams({project:e.project, issue:e.issue, digest:e.to});
+        body.appendChild(link);
+      } else body.textContent = e.text;
       el.appendChild(meta); el.appendChild(body);
       list.appendChild(el);
     });

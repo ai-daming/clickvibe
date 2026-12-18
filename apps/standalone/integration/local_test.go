@@ -149,9 +149,11 @@ if test -f "$0.assigned"; then
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_review","arguments":{"summary":"integrate"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo 'I finished this turn.'
 else
- branch=$(git branch --show-current)
+ test -z "$(git branch --show-current)" || exit 27
+ branch=$(git for-each-ref --format='%(refname:short)' refs/heads/clickvibe)
  case "$branch" in clickvibe/*) ;; *) echo "no independent task branch" >&2; exit 25 ;; esac
  test "$(git rev-parse HEAD)" = "$(git rev-parse main)" || exit 26
+ test "$(git rev-parse "$branch")" = "$(git rev-parse main)" || exit 28
  touch "$0.assigned"
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_assign","arguments":{"assignments":[{"id":"one","task":"create feature.txt"},{"id":"two","task":"create docs.txt"}],"spec":"file pair"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo 'I finished this turn.'

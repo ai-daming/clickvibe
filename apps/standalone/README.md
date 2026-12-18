@@ -37,7 +37,7 @@ cp examples/intake.json intake.json
 
 1. 编辑 [server.json 示例](examples/server.json)。设置绝对路径 `data_dir` 和 `projects[].path`，把 `base` 设为项目的目标分支，讨论和开发都跟随它。`intake` 指向可选的讨论服务，填 `url` 和 `timeout`（Server 等待 Intake 一轮回复的秒数）；不需要讨论时删除整个 `intake` 块。升级旧配置时请删除 `intake.sources` 和 `intake.model`，把 `intake.feishu` 移到顶层 `feishu`（`feishu_socket` 不变）；连接状态改存 `data_dir/connector/connector-state.json`，旧数据不自动迁移。把 `checks` 改为该项目的测试命令参数数组。示例只检查最近一次提交的格式，不能证明业务正确。保持 `manual: true` 可在合入前由人确认。
 2. 编辑 [intake.json 示例](examples/intake.json)。`listen` 是 Intake 监听地址，需与 server.json 的 `intake.url` 一致；`server` 指回 Server 地址。`model` 是讨论使用的模型 CLI，每个参数独占数组一项；`model_timeout` 限制单次模型调用（秒，默认 90），应小于 `intake.timeout`。只监听本机即可，无需对外开放端口。
-3. 编辑 [runner.json 示例](examples/runner.json)。设置绝对路径 `runtime`。示例对三个角色均使用已登录的 Codex CLI。也可以使用 Pi 或 Claude Code。每个参数独占数组一项。Agent 用自然语言沟通，派工、发信、读写留言板、交付和正式评审调用工具。自定义命令需要接入[团队工具](internal/team/README.md)。单纯打印文字或 JSON 无法请求操作。
+3. 编辑 [runner.json 示例](examples/runner.json)。设置绝对路径 `runtime`。三个角色各自有可写工作区。Codex 示例使用 `workspace-write` 并启用网络，供依赖下载、本地服务和浏览器测试使用。请按项目实际授权配置网络。Team 提供成员独立的临时目录和共享材料目录，并复用 Go 构建缓存。旧配置中的显式只读限制继续生效，升级时需同步更新 Runner 的角色命令。也可以使用 Pi 或 Claude Code。每个参数独占数组一项。Agent 用自然语言沟通，派工、发信、读写留言板、交付和正式评审调用工具。自定义命令需要接入[团队工具](internal/team/README.md)。单纯打印文字或 JSON 无法请求操作。
 4. Server 与 Runner 通过环境变量共享一个随机值 `CV_SERVER_TOKEN`；Server 与 Intake 共享另一个独立随机值 `CV_INTAKE_TOKEN`，它与 Runner 令牌、控制台密码互不相同，也不传给 Runner；只有 Server 需要 `CV_ADMIN_PASSWORD`。若上一个终端 `export` 过这些变量，本终端的子进程会继承旧值并传给错误的进程，因此示例先用 `unset` 清空再读入。每个值只传给需要的进程，进程均不要求把凭据写入 JSON。
 
 ```bash
@@ -67,7 +67,7 @@ Intake 只通过 Server HTTP 接口获取项目名称、开放工单、目标分
 
 在「工单」中直接建单，或者在「需求会话」中先一起看代码、聊需求，明确说可以开工后才建单。需要预览时可以直接提出。已有有效 Issue 可以跳过 Intake，未配置 `intake` 或未启动 Intake 进程时也能领取。刷新查看执行情况，点开待批准的单核实版本后批准。审批针对页面中显示的提交。若需求、基线或候选变化，须重新检查、评审。建单后，开发对话会写入项目 Issue 评论，项目中有评论阅读权限的人可以看到原话。Lead 提问时会保留工作区等回复，也可以继续安排其他工作。等人时仍占一个 Team 名额。部分交付需写明剩余内容，合入后原单保留，明确继续才会创建下一条分支。取消或暂停会撤销当前领取权。
 
-也可用 [Pi 配置示例](examples/runner-pi.json) 替换 Runner 配置。示例对 Lead 和 Reviewer 仅给文件读取工具，Worker 可读写，不开放 Shell。已配置的项目检查由团队程序独立执行。Pi 工具列表本身不构成文件系统隔离。已在空白本地项目用 `zai-coding-cn` 的 `glm-5.3-flash` 验证过该配置。模型服务需要单独准备，独立运行指无需代码托管平台。
+也可用 [Pi 配置示例](examples/runner-pi.json) 替换 Runner 配置。示例对三个角色均提供 `read,bash,edit,write,grep,find,ls` 工具，并保留 `--no-extensions`。Lead 不得亲自改交付代码，任何小修改、返工和冲突都派给 Worker。成员的临时文件和供复核的材料分别放在私有的 `TMPDIR` 和 `CV_ARTIFACT_DIR`（见[团队工具](internal/team/README.md#cli-integration)），工作区本身按角色职责可读写。Pi 工具列表本身不构成系统权限隔离，敏感边界需自行用系统权限控制。模型服务需要单独准备，独立运行指无需代码托管平台。
 
 ## 讨论中收发图片和文件
 

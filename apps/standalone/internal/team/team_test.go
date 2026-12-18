@@ -250,7 +250,7 @@ func TestWorkerModelSeesScrubbedEnvAndMarkdownStdin(t *testing.T) {
 d=%q
 n=$(cat "$d.n" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$d.n"
 cat > "$d.in-$n.md"
-env | grep -E '^(CV_|CLICKVIBE_)' | grep -vE '^CLICKVIBE_(TOOLS|MCP)=' >> "$d.env" || true
+env | grep -E '^(CV_|CLICKVIBE_)' | grep -vE '^(CLICKVIBE_(TOOLS|MCP)=|CV_ARTIFACT_DIR=)' >> "$d.env" || true
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_done","arguments":{"summary":"ok"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo 'I finished this turn.'
 `, data)), 0o755)

@@ -1,0 +1,246 @@
+package team
+
+import (
+	"bytes"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"strings"
+	"syscall"
+	"unicode/utf8"
+
+	"github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
+)
+
+const queryChunk = 8192
+
+const maxSharedEntries = 100
+
+// openArtifact opens a regular file under dir/artifacts/<member>/<name>.
+// member must be a single path element and name a valid slash-relative
+// path. The artifacts directory and the member directory are resolved
+// with Lstat to reject symlinked members; the per-member os.Root then
+// rejects any file symlink escaping the member directory, including
+// relative ones. O_NONBLOCK keeps named pipes from blocking on open;
+// they are rejected by the regular-file check afterwards.
+func openArtifact(dir, member, name string) (*os.File, error) {
+	if member == "" || name == "" || name == "." {
+		return nil, fmt.Errorf("member and artifact name required")
+	}
+	if member == "." || !fs.ValidPath(member) || strings.Contains(member, "/") {
+		return nil, fmt.Errorf("invalid member %q", member)
+	}
+	if !fs.ValidPath(name) {
+		return nil, fmt.Errorf("invalid artifact name %q", name)
+	}
+	mroot, err := artifactRoot(dir, member)
+	if err != nil {
+		return nil, err
+	}
+	defer mroot.Close()
+	f, err := mroot.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open artifact: %s", protocol.Diagnostic(err.Error()))
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, fmt.Errorf("stat artifact: %s", protocol.Diagnostic(err.Error()))
+	}
+	if !st.Mode().IsRegular() {
+		f.Close()
+		return nil, fmt.Errorf("artifact %q is not a regular file", name)
+	}
+	return f, nil
+}
+
+// queryTeam answers a cv_team call with member and/or artifact set. Memory
+// state is read under t.mu; filesystem access happens after the lock is
+// released.
+func (t *team) queryTeam(id, artifact string, offset *int64) (string, error) {
+	if offset != nil && (*offset < 0 || artifact == "") {
+		return "", fmt.Errorf("offset requires an artifact and must not be negative")
+	}
+	t.mu.Lock()
+	mem := t.members[id]
+	if mem == nil {
+		t.mu.Unlock()
+		return "", fmt.Errorf("unknown member %q", id)
+	}
+	task, busy := mem.task, t.busy[id]
+	progress := strings.Join(mem.progress, "\n")
+	var res *workResult
+	if r := t.res[id]; r != nil {
+		cp := *r
+		res = &cp
+	}
+	t.mu.Unlock()
+
+	if artifact != "" {
+		return t.readArtifactPage(id, artifact, offset)
+	}
+	var lines []string
+	state := "idle"
+	if busy {
+		state = "working"
+	}
+	lines = append(lines, fmt.Sprintf("%s (%s, %s)", id, mem.role, state))
+	if task != "" {
+		lines = append(lines, "task: "+task)
+	}
+	if res != nil {
+		if res.summary != "" {
+			lines = append(lines, "last result: "+res.summary)
+		}
+		if len(res.commits) > 0 {
+			lines = append(lines, "commits: "+strings.Join(res.commits, ", "))
+		}
+		if res.err != nil {
+			lines = append(lines, "last failure: "+protocol.Diagnostic(res.err.Error()))
+		}
+	}
+	files, err := t.sharedFiles(id)
+	if err != nil {
+		return "", err
+	}
+	if len(files) > 0 {
+		lines = append(lines, "shared files:", strings.Join(files, "\n"))
+	} else {
+		lines = append(lines, "shared files: none")
+	}
+	if progress != "" {
+		lines = append(lines, "recent commands:", progress)
+	}
+	return bound(strings.Join(lines, "\n")), nil
+}
+
+func (t *team) readArtifactPage(id, name string, offset *int64) (string, error) {
+	var at int64
+	if offset != nil {
+		at = *offset
+	}
+	f, err := openArtifact(t.dir, id, name)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("stat artifact: %s", protocol.Diagnostic(err.Error()))
+	}
+	if at >= st.Size() {
+		return fmt.Sprintf("%s: offset %d is past end of file (%d bytes)", name, at, st.Size()), nil
+	}
+	buf := make([]byte, min(queryChunk, st.Size()-at))
+	n, err := f.ReadAt(buf, at)
+	if err != nil && err != io.EOF {
+		return "", fmt.Errorf("read artifact: %s", protocol.Diagnostic(err.Error()))
+	}
+	buf = buf[:n]
+	next := at + int64(len(buf))
+	if next < st.Size() && len(buf) > 0 {
+		// Trim an incomplete trailing UTF-8 rune split by the page
+		// boundary; the next page starts at the rune. Only a valid
+		// leading byte (0xC2-0xF4) with an incomplete rune counts;
+		// invalid binary bytes are never trimmed.
+		i := len(buf) - 1
+		for i > 0 && len(buf)-i < utf8.UTFMax && buf[i]&0xC0 == 0x80 {
+			i--
+		}
+		if b := buf[i]; b >= 0xC2 && b <= 0xF4 && !utf8.FullRune(buf[i:]) {
+			buf = buf[:i]
+			next = at + int64(len(buf))
+		}
+	}
+	binary := bytes.IndexByte(buf, 0) >= 0 || (len(buf) > 0 && !utf8.Valid(buf))
+	var out strings.Builder
+	if binary {
+		fmt.Fprintf(&out, "%s (binary, base64, bytes %d-%d):\n%s", name, at, next, base64.StdEncoding.EncodeToString(buf))
+	} else {
+		fmt.Fprintf(&out, "%s (bytes %d-%d):\n%s", name, at, next, buf)
+	}
+	if next < st.Size() {
+		fmt.Fprintf(&out, "\n[next offset: %d]", next)
+	}
+	return out.String(), nil
+}
+
+// artifactRoot resolves dir/artifacts/<member> as an os.Root, rejecting
+// symlinked artifacts or member directories along the way. Each level is
+// opened through the previous root rather than by path, so a symlinked
+// artifacts directory cannot anchor the lookup elsewhere.
+func artifactRoot(dir, member string) (*os.Root, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("open workspace: %w", err)
+	}
+	defer root.Close()
+	art, err := root.OpenRoot("artifacts")
+	if err != nil {
+		return nil, fmt.Errorf("open artifacts: %w", err)
+	}
+	defer art.Close()
+	st, err := root.Lstat("artifacts")
+	if err != nil {
+		return nil, fmt.Errorf("artifacts directory: %w", err)
+	}
+	if !st.Mode().IsDir() {
+		return nil, fmt.Errorf("artifacts is not a directory")
+	}
+	st, err = art.Lstat(member)
+	if err != nil {
+		return nil, fmt.Errorf("member artifacts %q: %w", member, err)
+	}
+	if !st.Mode().IsDir() {
+		return nil, fmt.Errorf("member artifacts %q is not a directory", member)
+	}
+	mroot, err := art.OpenRoot(member)
+	if err != nil {
+		return nil, fmt.Errorf("open member artifacts %q: %w", member, err)
+	}
+	return mroot, nil
+}
+
+// sharedFiles lists regular files under the member's artifacts directory
+// through the member root, capped at maxSharedEntries. I/O errors are
+// surfaced; a missing directory simply means no shared files.
+func (t *team) sharedFiles(id string) ([]string, error) {
+	mroot, err := artifactRoot(t.dir, id)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("list shared files: %s", protocol.Diagnostic(err.Error()))
+	}
+	defer mroot.Close()
+	var files []string
+	capped := false
+	err = fs.WalkDir(mroot.FS(), ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return fmt.Errorf("walk shared files: %w", err)
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if len(files) >= maxSharedEntries {
+			capped = true
+			return fs.SkipAll
+		}
+		info, err := d.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			return nil
+		}
+		files = append(files, fmt.Sprintf("%s (%d bytes)", path, info.Size()))
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list shared files: %s", protocol.Diagnostic(err.Error()))
+	}
+	if capped {
+		files = append(files, fmt.Sprintf("…[capped at %d entries]", maxSharedEntries))
+	}
+	return files, nil
+}

@@ -14,10 +14,8 @@
       "off",
       "--no-session",
       "--no-extensions",
-      "--no-skills",
-      "--no-context-files",
       "--tools",
-      "read",
+      "read,bash,edit,write,grep,find,ls",
       "-p"
     ],
     "worker": [
@@ -30,10 +28,8 @@
       "off",
       "--no-session",
       "--no-extensions",
-      "--no-skills",
-      "--no-context-files",
       "--tools",
-      "read,edit,write",
+      "read,bash,edit,write,grep,find,ls",
       "-p"
     ],
     "reviewer": [
@@ -46,13 +42,11 @@
       "off",
       "--no-session",
       "--no-extensions",
-      "--no-skills",
-      "--no-context-files",
       "--tools",
-      "read",
+      "read,bash,edit,write,grep,find,ls",
       "-p"
     ],
     "max_workers": 2,
-    "timeout_seconds": 180
+    "timeout_seconds": 1800
   }
 }

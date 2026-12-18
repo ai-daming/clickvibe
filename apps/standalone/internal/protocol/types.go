@@ -67,16 +67,17 @@ type Review struct {
 	Digest   string `json:"digest"`
 }
 type Job struct {
-	PriorPR  PR      `json:"prior_pr"` // read at claim, independent of the local candidate branch
-	Claim    string  `json:"claim"`
-	Project  Project `json:"project"`
-	Issue    Issue   `json:"issue"`
-	Branch   string  `json:"branch"`         // stable local submission branch
-	Base     string  `json:"base"`           // SHA
-	Head     string  `json:"head,omitempty"` // last saved SHA, may be empty
-	Digest   string  `json:"digest"`
-	Feedback string  `json:"-"` // In-process rendering only. A Team reads the Issue before its first turn.
-	Board    bool    `json:"board"`
+	ArtifactDir string  `json:"artifact_dir,omitempty"` // shared host, permanent issue outputs
+	PriorPR     PR      `json:"prior_pr"`               // read at claim, independent of the local candidate branch
+	Claim       string  `json:"claim"`
+	Project     Project `json:"project"`
+	Issue       Issue   `json:"issue"`
+	Branch      string  `json:"branch"`         // stable local submission branch
+	Base        string  `json:"base"`           // SHA
+	Head        string  `json:"head,omitempty"` // last saved SHA, may be empty
+	Digest      string  `json:"digest"`
+	Feedback    string  `json:"-"` // In-process rendering only. A Team reads the Issue before its first turn.
+	Board       bool    `json:"board"`
 }
 type Event struct {
 	Profile *Profile `json:"profile,omitempty"`
@@ -140,6 +141,7 @@ type Sink interface {
 	Board(context.Context, BoardRequest) ([]Post, error)
 }
 type Models struct {
+	ShellFallback  []string `json:"shell_fallback,omitempty"` // authorized wrapper executable paths without native commands
 	Lead           []string `json:"lead"`
 	Worker         []string `json:"worker"`
 	Reviewer       []string `json:"reviewer"`
