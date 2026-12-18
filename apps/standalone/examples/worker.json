@@ -1,0 +1,13 @@
+{
+  "server": "http://127.0.0.1:8787",
+  "runtime": "/absolute/path/to/clickvibe-runtime",
+  "capacity": 2,
+  "poll_seconds": 5,
+  "models": {
+    "lead": ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"],
+    "worker": ["codex", "exec", "--sandbox", "workspace-write", "-"],
+    "reviewer": ["codex", "exec", "--sandbox", "read-only", "-"],
+    "max_workers": 3,
+    "timeout_seconds": 1800
+  }
+}

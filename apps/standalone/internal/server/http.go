@@ -1,0 +1,104 @@
+package server
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	p "github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
+)
+
+const execPath = "/api/v1/exec/"
+
+func matches(got, want string) bool {
+	return want != "" && subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+}
+func (s *Server) Handler(secret, user, password string, desk http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc(execPath, func(w http.ResponseWriter, r *http.Request) {
+		if secret == "" || !matches(r.Header.Get("Authorization"), "Bearer "+secret) {
+			http.Error(w, "execution authentication required", 401)
+			return
+		}
+		if r.Method != "POST" {
+			http.Error(w, "POST required", 405)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 16<<20)
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		decode := func(dst any) error {
+			if err := dec.Decode(dst); err != nil {
+				return errors.New("invalid execution request")
+			}
+			if dec.Decode(new(any)) != io.EOF {
+				return errors.New("trailing payload")
+			}
+			return nil
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
+		defer cancel()
+		key := r.Header.Get("X-ClickVibe-Claim")
+		var response any = struct{}{}
+		var e error
+		switch strings.TrimPrefix(r.URL.Path, execPath) {
+		case "claim":
+			var j p.Job
+			j, e = s.Claim(ctx)
+			if e == nil && j.Claim == "" {
+				w.WriteHeader(204)
+				return
+			}
+			response = j
+		case "base":
+			response, e = s.base(ctx, key)
+		case "tick":
+			_, e = s.current(key, true)
+		case "event":
+			var v p.Event
+			if e = decode(&v); e == nil {
+				e = s.Log(ctx, key, v)
+			}
+		case "board":
+			var v p.BoardRequest
+			if e = decode(&v); e == nil {
+				response, e = s.Board(ctx, key, v)
+			}
+		case "result":
+			var v p.Result
+			if e = decode(&v); e == nil {
+				e = s.Finish(ctx, key, v)
+			}
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		if e != nil {
+			code := http.StatusUnprocessableEntity
+			if errors.Is(e, ErrStale) {
+				code = http.StatusConflict
+			}
+			http.Error(w, Safe(e), code)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(response)
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/feishu/webhook" {
+			u, pw, ok := r.BasicAuth()
+			if !ok || !matches(u, user) || !matches(pw, password) {
+				w.Header().Set("WWW-Authenticate", `Basic realm="ClickVibe", charset="UTF-8"`)
+				http.Error(w, "console authentication required", 401)
+				return
+			}
+		}
+		desk.ServeHTTP(w, r)
+	})
+	return mux
+}

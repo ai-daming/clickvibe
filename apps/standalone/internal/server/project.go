@@ -1,0 +1,237 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	p "github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
+)
+
+func hash(parts ...string) string {
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return hex.EncodeToString(sum[:])
+}
+func digest(i p.Issue) string { return hash(i.ID, i.Title, i.Body) }
+func branch(id string) string { return "clickvibe/" + hash(id)[:24] }
+
+func Safe(err error) string {
+	if err == nil {
+		return ""
+	}
+	return p.Diagnostic(err.Error())
+}
+func git(ctx context.Context, dir string, input []byte, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	c := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	c.Stdin = bytes.NewReader(input)
+	var out, diag bytes.Buffer
+	c.Stdout = &out
+	c.Stderr = &diag
+	if err := c.Run(); err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", fmt.Errorf("git %s: %w (%s)", args[0], err, Safe(errors.New(diag.String())))
+	}
+	return strings.TrimSpace(out.String()), nil
+}
+
+// Decisions live alongside Git, independently of logs, the daemon, or the
+// host's disposable index. update-ref guards against a second writer.
+type decision struct {
+	revision string
+	Hold     string    `json:"hold,omitempty"`
+	Detail   string    `json:"detail,omitempty"`
+	Feedback string    `json:"feedback,omitempty"`
+	Partial  string    `json:"partial,omitempty"`
+	Branch   string    `json:"branch,omitempty"`
+	Delivery *delivery `json:"delivery,omitempty"`
+}
+
+func policy(pr p.Project) string {
+	// Worker profiles and initial discovery do not govern delivery.
+	pr.WorkerProfiles = nil
+	pr.AllNewIssues = false
+	data, _ := json.Marshal(pr)
+	return hash(string(data))
+}
+
+type delivery struct {
+	Policy     string
+	PR         p.PR
+	Review     p.Review
+	Summary    string
+	Evidence   string
+	Spec       string
+	Pending    string
+	Authorized bool
+}
+
+func decisionRef(id string) string { return "refs/clickvibe/decisions/" + hash(id) }
+func readDecision(ctx context.Context, pr p.Project, id string) (decision, error) {
+	var d decision
+	rev, e := git(ctx, pr.Path, nil, "for-each-ref", "--format=%(objectname)", decisionRef(id))
+	if e != nil || rev == "" {
+		return d, e
+	}
+	content, e := git(ctx, pr.Path, nil, "cat-file", "blob", rev)
+	if e != nil {
+		return d, e
+	}
+	if e = json.Unmarshal([]byte(content), &d); e != nil {
+		return d, fmt.Errorf("decode project decision: %w", e)
+	}
+	d.revision = rev
+	return d, nil
+}
+func (d *decision) save(ctx context.Context, pr p.Project, id string) error {
+	data, err := json.Marshal(d)
+	if err != nil {
+		return err
+	}
+	rev, err := git(ctx, pr.Path, data, "hash-object", "-w", "--stdin")
+	if err != nil {
+		return err
+	}
+	if _, err = git(ctx, pr.Path, nil, "update-ref", decisionRef(id), rev, d.revision); err != nil {
+		return err
+	}
+	d.revision = rev
+	return nil
+}
+
+var errBlocked = errors.New("waiting for dependency")
+var dep = regexp.MustCompile(`(?im)^[ \t]*depends-on:[ \t]*(.*)$`)
+var depID = regexp.MustCompile(`(?:([\w./-]+))?#([\w.-]+)`)
+
+func dependencies(i p.Issue) []string {
+	result := append([]string{}, i.Dependencies...)
+	for _, m := range dep.FindAllStringSubmatch(i.Body, -1) {
+		for _, match := range depID.FindAllStringSubmatch(m[1], -1) {
+			result = append(result, match[1]+"#"+match[2])
+		}
+	}
+	return result
+}
+func admits(pr p.Project, i p.Issue) bool {
+	title := strings.ToLower(strings.TrimSpace(i.Title))
+	if i.Closed || strings.HasPrefix(title, "[draft]") || strings.HasPrefix(title, "[wip]") {
+		return false
+	}
+	required := pr.RequiredLabel == ""
+	for _, v := range i.Labels {
+		if strings.EqualFold(v, pr.RequiredLabel) {
+			required = true
+		}
+		switch strings.ToLower(v) {
+		case "clickvibe:ignore", "clickvibe:ignored", "draft", "question", "wontfix":
+			return false
+		}
+	}
+	return required
+}
+func (s *Server) eligible(ctx context.Context, pr p.Project, i p.Issue) error {
+	if !admits(pr, i) {
+		return errors.New("not admitted by project rules")
+	}
+	if native, ok := s.hosts[pr.Name].(interface {
+		Blockers(context.Context, string) ([]string, error)
+	}); ok {
+		refs, e := native.Blockers(ctx, i.ID)
+		if e != nil {
+			return fmt.Errorf("native blockers: %w", e)
+		}
+		if len(refs) > 0 {
+			return fmt.Errorf("%w: %s", errBlocked, strings.Join(refs, ", "))
+		}
+	}
+	for _, ref := range dependencies(i) {
+		key, id, ok := strings.Cut(ref, "#")
+		if !ok {
+			key = ""
+			id = ref
+		}
+		name := pr.Name
+		if key != "" && key != pr.Repo && key != name {
+			name = key
+			for _, other := range s.projects {
+				if other.Repo == key {
+					name = other.Name
+					break
+				}
+			}
+		}
+		h := s.hosts[name]
+		if h == nil {
+			return fmt.Errorf("dependency project not available: %s", key)
+		}
+		target, e := h.Get(ctx, id)
+		if e != nil {
+			return fmt.Errorf("dependency %s: %w", ref, e)
+		}
+		if !target.Closed {
+			return fmt.Errorf("%w: %s", errBlocked, ref)
+		}
+	}
+	return nil
+}
+
+func protected(ctx context.Context, pr p.Project, base, head string) (bool, error) {
+	if pr.Manual {
+		return true, nil
+	}
+	for _, v := range pr.ProtectedBranches {
+		if ok, e := filepath.Match(v, pr.Base); e != nil || ok {
+			return ok, e
+		}
+	}
+	if len(pr.ProtectedPaths) == 0 {
+		return false, nil
+	}
+	paths, e := git(ctx, pr.Path, nil, "diff", "--no-renames", "--name-only", "-z", base, head, "--")
+	if e != nil {
+		return false, e
+	}
+	for _, name := range strings.Split(paths, "\x00") {
+		for _, v := range pr.ProtectedPaths {
+			prefix := strings.TrimSuffix(strings.TrimSuffix(v, "/**"), "/")
+			if ok, e := filepath.Match(v, name); e != nil || ok || strings.HasPrefix(name, prefix+"/") || name == prefix {
+				return true, e
+			}
+		}
+	}
+	return false, nil
+}
+func verify(ctx context.Context, pr p.Project, head, base string) error {
+	for _, sha := range []string{head, base} {
+		if b, e := hex.DecodeString(sha); e != nil || (len(b) != 20 && len(b) != 32) {
+			return errors.New("invalid candidate revision")
+		}
+	}
+	if _, err := git(ctx, pr.Path, nil, "merge-base", "--is-ancestor", base, head); err != nil {
+		return fmt.Errorf("candidate base: %w", err)
+	}
+	if head == base {
+		return errors.New("candidate has no new commits")
+	}
+	return nil
+}
+
+func verifyObject(ctx context.Context, dir, sha string) error {
+	if b, e := hex.DecodeString(sha); e != nil || (len(b) != 20 && len(b) != 32) {
+		return errors.New("invalid commit revision")
+	}
+	_, e := git(ctx, dir, nil, "cat-file", "-e", sha+"^{commit}")
+	return e
+}

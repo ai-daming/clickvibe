@@ -1,0 +1,871 @@
+// Package github implements protocol.Host on top of the gh and git
+// command line tools. It never talks to the GitHub API through a library,
+// never runs a shell, and never force pushes. Every remote write is a
+// single attempt whose outcome is confirmed by reading the remote back.
+package github
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
+)
+
+var (
+	ghBin  = "gh"
+	gitBin = "git"
+	// Bounded timeout for every external command; the caller's ctx may
+	// cut short earlier.
+	commandTimeout = 60 * time.Second
+)
+
+// ciStateError reports why a required CI check blocks the merge. Its
+// CIState is exactly "pending" (missing or still running) or "failed"
+// (completed unsuccessfully).
+type ciStateError struct {
+	job   string
+	state string // pending or failed
+	cause string
+}
+
+func (e *ciStateError) Error() string {
+	return "github verify merge state: required check " + e.job + " " + e.cause
+}
+
+func (e *ciStateError) CIState() string { return e.state }
+
+// failure carries a bounded, single-line, secret-redacted cause for a
+// failed gh or git invocation, named by its lifecycle phase.
+type failure struct {
+	phase string
+	cause string
+}
+
+func (f *failure) Error() string { return "github " + f.phase + ": " + f.cause }
+
+var (
+	tokenPattern = regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{16,}`)
+	patPattern   = regexp.MustCompile(`github_pat_[A-Za-z0-9_]{20,}`)
+	keyPattern   = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.{0,1000}?-----END [A-Z ]*PRIVATE KEY-----`)
+	urlCreds     = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)[^/\s:@]+:[^@\s]+@`)
+	controlChars = regexp.MustCompile(`[\x00-\x1f\x7f]`)
+
+	maxCauseChars = 200
+)
+
+// newFailure builds the bounded cause from the meaningful stderr text,
+// never from a bare exit status.
+func newFailure(phase string, err error, stderr string) error {
+	cause := lastMeaningful(stderr)
+	if cause == "" {
+		cause = lastMeaningful(errString(err))
+	}
+	if cause == "" {
+		cause = "command failed"
+	}
+	cause = redact(cause)
+	if len(cause) > maxCauseChars {
+		cause = cause[:maxCauseChars] + "…"
+	}
+	return &failure{phase: phase, cause: cause}
+}
+
+// lastMeaningful returns the last non-empty line that is not a bare
+// process exit status.
+func lastMeaningful(s string) string {
+	cause := ""
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "exit status ") || line == "signal: killed" {
+			continue
+		}
+		cause = line
+	}
+	return cause
+}
+
+func redact(s string) string {
+	s = keyPattern.ReplaceAllString(s, "[redacted-private-key]")
+	s = tokenPattern.ReplaceAllString(s, "[redacted]")
+	s = patPattern.ReplaceAllString(s, "[redacted]")
+	s = urlCreds.ReplaceAllString(s, "$1[redacted]@")
+	s = controlChars.ReplaceAllString(s, " ")
+	return s
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// ---- gh JSON shapes (only the fields we consume) ----
+
+type ghLabel struct {
+	Name string `json:"name"`
+}
+
+type ghIssue struct {
+	Number int       `json:"number"`
+	Title  string    `json:"title"`
+	Body   string    `json:"body"`
+	URL    string    `json:"url"`
+	State  string    `json:"state"`
+	Labels []ghLabel `json:"labels"`
+}
+
+func (i ghIssue) toIssue() protocol.Issue {
+	out := protocol.Issue{
+		ID:     strconv.Itoa(i.Number),
+		Title:  i.Title,
+		Body:   i.Body,
+		URL:    i.URL,
+		Closed: strings.EqualFold(i.State, "CLOSED"),
+	}
+	for _, l := range i.Labels {
+		out.Labels = append(out.Labels, l.Name)
+	}
+	return out
+}
+
+type ghPR struct {
+	Number      int    `json:"number"`
+	URL         string `json:"url"`
+	HeadRefName string `json:"headRefName"`
+	BaseRefName string `json:"baseRefName"`
+	HeadRefOid  string `json:"headRefOid"`
+	BaseRefOid  string `json:"baseRefOid"`
+	Body        string `json:"body"`
+	State       string `json:"state"`
+
+	// False for PRs that live in this repo. A cross-repository PR must
+	// never satisfy a lookup or read back: its head branch is not ours.
+	IsCrossRepository bool `json:"isCrossRepository"`
+}
+
+func (p ghPR) toPR() protocol.PR {
+	return protocol.PR{
+		ID:     strconv.Itoa(p.Number),
+		URL:    p.URL,
+		Branch: p.HeadRefName,
+		Head:   p.HeadRefOid,
+		Base:   p.BaseRefOid,
+		Merged: strings.EqualFold(p.State, "MERGED"),
+		Closed: strings.EqualFold(p.State, "CLOSED"),
+	}
+}
+
+type ghCheck struct {
+	Name       string `json:"name"`
+	Context    string `json:"context"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+	State      string `json:"state"`
+}
+
+// checkName is the check run or status context name.
+func (c ghCheck) checkName() string {
+	if c.Name != "" {
+		return c.Name
+	}
+	return c.Context
+}
+
+// verdict reports ok / failed / pending for one rollup entry, supporting
+// both check runs (status + conclusion) and commit statuses (state).
+func (c ghCheck) verdict() string {
+	if c.State != "" { // StatusContext
+		switch c.State {
+		case "SUCCESS":
+			return "ok"
+		case "FAILURE", "ERROR":
+			return "failed"
+		default: // PENDING, EXPECTED
+			return "pending"
+		}
+	}
+	if c.Status != "COMPLETED" {
+		return "pending"
+	}
+	if c.Conclusion == "SUCCESS" {
+		return "ok"
+	}
+	return "failed"
+}
+
+// Host is bound to exactly one GitHub project.
+type Host struct {
+	project protocol.Project
+	login   string
+}
+
+// Open verifies the gh identity and returns a host bound to the project.
+func Open(p protocol.Project) (protocol.Host, error) {
+	if p.Kind != "github" {
+		return nil, &failure{phase: "open", cause: fmt.Sprintf("project kind %q is not github", p.Kind)}
+	}
+	if p.Repo == "" {
+		return nil, &failure{phase: "open", cause: "project repo is empty"}
+	}
+	if p.Path == "" {
+		return nil, &failure{phase: "open", cause: "project path is empty"}
+	}
+	if _, err := os.Stat(p.Path); err != nil {
+		return nil, &failure{phase: "open", cause: "project path is not accessible"}
+	}
+	h := &Host{project: p}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := h.run(ctx, "auth", "", ghBin, "auth", "status"); err != nil {
+		return nil, err
+	}
+	login, err := h.run(ctx, "identity", "", ghBin, "api", "user", "--jq", ".login")
+	if err != nil {
+		return nil, err
+	}
+	h.login = strings.TrimSpace(login)
+	if h.login == "" {
+		return nil, &failure{phase: "identity", cause: "gh identity is empty"}
+	}
+	return h, nil
+}
+
+func (h *Host) run(ctx context.Context, phase, dir, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return "", &failure{phase: phase, cause: "command timed out"}
+		}
+		return "", newFailure(phase, err, errb.String())
+	}
+	return out.String(), nil
+}
+
+func (h *Host) gh(ctx context.Context, phase string, args ...string) (string, error) {
+	return h.run(ctx, phase, "", ghBin, args...)
+}
+
+func (h *Host) git(ctx context.Context, phase string, args ...string) (string, error) {
+	return h.run(ctx, phase, h.project.Path, gitBin, args...)
+}
+
+// ---- reads ----
+
+func (h *Host) List(ctx context.Context) ([]protocol.Issue, error) {
+	args := []string{"issue", "list", "--repo", h.project.Repo, "--state", "open"}
+	if h.project.RequiredLabel != "" {
+		args = append(args, "--label", h.project.RequiredLabel)
+	}
+	args = append(args, "--limit", "200",
+		"--json", "number,title,body,url,state,labels")
+	out, err := h.gh(ctx, "list issues", args...)
+	if err != nil {
+		return nil, err
+	}
+	var issues []ghIssue
+	if err := json.Unmarshal([]byte(out), &issues); err != nil {
+		return nil, &failure{phase: "list issues", cause: "unparsable issue list"}
+	}
+	result := make([]protocol.Issue, 0, len(issues))
+	for _, i := range issues {
+		result = append(result, i.toIssue())
+	}
+	return result, nil
+}
+
+func (h *Host) Get(ctx context.Context, id string) (protocol.Issue, error) {
+	num, err := issueNumber(id)
+	if err != nil {
+		return protocol.Issue{}, err
+	}
+	out, err := h.gh(ctx, "get issue",
+		"issue", "view", num, "--repo", h.project.Repo,
+		"--json", "number,title,body,url,state,labels")
+	if err != nil {
+		return protocol.Issue{}, err
+	}
+	var i ghIssue
+	if err := json.Unmarshal([]byte(out), &i); err != nil {
+		return protocol.Issue{}, &failure{phase: "get issue", cause: "unparsable issue"}
+	}
+	// gh issue view also resolves pull requests; an issue id must never
+	// be satisfied by a PR.
+	if strings.Contains(i.URL, "/pull/") {
+		return protocol.Issue{}, &failure{phase: "get issue", cause: fmt.Sprintf("id %s refers to a pull request, not an issue", num)}
+	}
+	return i.toIssue(), nil
+}
+
+func issueNumber(id string) (string, error) {
+	n, err := strconv.Atoi(strings.TrimSpace(id))
+	if err != nil || n <= 0 {
+		return "", &failure{phase: "get issue", cause: "issue id must be a positive number"}
+	}
+	return strconv.Itoa(n), nil
+}
+
+// issueRefPattern matches "#7" but not "#17" or "#70".
+func issueRefPattern(id string) *regexp.Regexp {
+	return regexp.MustCompile(`(^|[^0-9])#` + regexp.QuoteMeta(id) + `([^0-9]|$)`)
+}
+
+// ---- writes ----
+
+const requestMarkerPrefix = "clickvibe:request:"
+
+func requestMarker(requestID string) string {
+	return "<!-- " + requestMarkerPrefix + requestID + " -->"
+}
+
+func (h *Host) Create(ctx context.Context, title, body, requestID string) (protocol.Issue, error) {
+	if requestID == "" {
+		return protocol.Issue{}, &failure{phase: "create issue", cause: "request id is empty"}
+	}
+	marker := requestMarker(requestID)
+	fullBody := strings.TrimSpace(body) + "\n\n" + marker
+
+	// Idempotency: reuse an existing issue that already carries the marker.
+	// An unparsable search is a failure; writing without the read result
+	// would risk a duplicate issue.
+	out, err := h.gh(ctx, "create issue",
+		"issue", "list", "--repo", h.project.Repo, "--state", "all",
+		"--search", markerPrefixQuery(requestID), "--limit", "10",
+		"--json", "number,title,body,url,state,labels")
+	if err != nil {
+		return protocol.Issue{}, err
+	}
+	var existing []ghIssue
+	if err := json.Unmarshal([]byte(out), &existing); err != nil {
+		return protocol.Issue{}, &failure{phase: "create issue", cause: "idempotency search returned unparsable output"}
+	}
+	for _, i := range existing {
+		if strings.Contains(i.Body, marker) {
+			return i.toIssue(), nil
+		}
+	}
+
+	args := []string{"issue", "create", "--repo", h.project.Repo,
+		"--title", title, "--body", fullBody}
+	if h.project.RequiredLabel != "" {
+		args = append(args, "--label", h.project.RequiredLabel)
+	}
+	out, err = h.gh(ctx, "create issue", args...)
+	if err != nil || issueNumberFromURL(out) == "" {
+		// Uncertain write (CLI error or lost URL receipt): re-read the same
+		// marker once before failing; never blind-write a duplicate issue.
+		retryOut, retryErr := h.gh(ctx, "create issue",
+			"issue", "list", "--repo", h.project.Repo, "--state", "all",
+			"--search", markerPrefixQuery(requestID), "--limit", "10",
+			"--json", "number,title,body,url,state,labels")
+		if retryErr == nil {
+			var retry []ghIssue
+			if json.Unmarshal([]byte(retryOut), &retry) == nil {
+				for _, i := range retry {
+					if strings.Contains(i.Body, marker) {
+						return i.toIssue(), nil
+					}
+				}
+			}
+		}
+	}
+	if err != nil {
+		return protocol.Issue{}, err
+	}
+	num := issueNumberFromURL(out)
+	if num == "" {
+		return protocol.Issue{}, &failure{phase: "create issue", cause: "create did not return an issue URL to read back"}
+	}
+	issue, err := h.Get(ctx, num)
+	if err != nil {
+		return protocol.Issue{}, err
+	}
+	if !strings.Contains(issue.Body, marker) {
+		return protocol.Issue{}, &failure{phase: "create issue", cause: "read back missing the idempotency marker"}
+	}
+	if h.project.RequiredLabel != "" && !hasLabel(issue.Labels, h.project.RequiredLabel) {
+		return protocol.Issue{}, &failure{phase: "create issue", cause: "read back missing required label " + h.project.RequiredLabel}
+	}
+	return issue, nil
+}
+
+func hasLabel(labels []string, want string) bool {
+	for _, l := range labels {
+		if l == want {
+			return true
+		}
+	}
+	return false
+}
+
+func markerPrefixQuery(requestID string) string {
+	return requestMarkerPrefix + requestID + " in:body"
+}
+
+var issueURLNum = regexp.MustCompile(`/issues/(\d+)`)
+
+func issueNumberFromURL(out string) string {
+	m := issueURLNum.FindStringSubmatch(out)
+	if m == nil {
+		return ""
+	}
+	return m[1]
+}
+
+// Base returns the SHA of the latest GitHub baseline and fetches it into
+// the local checkout so subsequent operations find the objects locally.
+func (h *Host) Base(ctx context.Context) (string, error) {
+	if _, err := h.git(ctx, "fetch base", "fetch", "origin",
+		"+refs/heads/"+h.project.Base+":refs/remotes/origin/"+h.project.Base); err != nil {
+		return "", err
+	}
+	out, err := h.git(ctx, "resolve base", "rev-parse", "refs/remotes/origin/"+h.project.Base)
+	if err != nil {
+		return "", err
+	}
+	sha := strings.TrimSpace(out)
+	if sha == "" {
+		return "", &failure{phase: "resolve base", cause: "empty base revision"}
+	}
+	return sha, nil
+}
+
+func (h *Host) Lookup(ctx context.Context, issueID, branch string) (protocol.PR, error) {
+	p, err := h.lookupPR(ctx, issueID, branch)
+	if err != nil {
+		return protocol.PR{}, err
+	}
+	if p.Number == 0 {
+		return protocol.PR{}, nil
+	}
+	return p.toPR(), nil
+}
+
+// lookupPR finds the PR of this repo on the branch that targets the
+// project base and references the issue. Everything else on the branch is
+// unrelated and treated as absent.
+func (h *Host) lookupPR(ctx context.Context, issueID, branch string) (ghPR, error) {
+	out, err := h.gh(ctx, "lookup pr",
+		"pr", "list", "--repo", h.project.Repo, "--state", "all",
+		"--head", branch, "--limit", "50",
+		"--json", "number,url,headRefName,baseRefName,headRefOid,baseRefOid,body,state,isCrossRepository")
+	if err != nil {
+		return ghPR{}, err
+	}
+	var prs []ghPR
+	if err := json.Unmarshal([]byte(out), &prs); err != nil {
+		return ghPR{}, &failure{phase: "lookup pr", cause: "unparsable PR list"}
+	}
+	ref := issueRefPattern(issueID)
+	for _, p := range prs {
+		if p.IsCrossRepository || p.HeadRefName != branch ||
+			p.BaseRefName != h.project.Base || !ref.MatchString(p.Body) {
+			continue
+		}
+		return p, nil
+	}
+	return ghPR{}, nil
+}
+
+// Publish pushes the existing local branch from the given head object
+// (plain push, never force, never a moved branch) and opens or reuses a PR
+// with the given head and base. The base SHA must still be the GitHub tip
+// of the project's base branch. The body references the issue without
+// auto-close keywords, so a partial delivery never closes the issue.
+func (h *Host) Publish(ctx context.Context, issue protocol.Issue, branch, head, base, summary string) (protocol.PR, error) {
+	if branch == "" {
+		return protocol.PR{}, &failure{phase: "publish", cause: "branch is empty"}
+	}
+	if head == "" || base == "" {
+		return protocol.PR{}, &failure{phase: "publish", cause: "head and base must be set"}
+	}
+	if branch == h.project.Base {
+		return protocol.PR{}, &failure{phase: "publish",
+			cause: fmt.Sprintf("branch %q must not be the base branch", branch)}
+	}
+	tip, err := h.remoteBranchTip(ctx, "verify base", h.project.Base)
+	if err != nil {
+		return protocol.PR{}, err
+	}
+	if tip != base {
+		return protocol.PR{}, fmt.Errorf("github verify base: %w (%s at %s, reviewed %s)", protocol.ErrBaseChanged, h.project.Base, tip, base)
+	}
+
+	remote, err := h.remoteBranchTip(ctx, "push branch", branch)
+	if err != nil {
+		return protocol.PR{}, err
+	}
+	if remote != head {
+		// Plain push only: git rejects a moved branch (non-fast-forward)
+		// on its own; we never pass force flags.
+		// Push the exact head object into the branch ref; never the mutable
+		// branch name as source.
+		if _, err := h.git(ctx, "push branch", "push", "origin", head+":refs/heads/"+branch); err != nil {
+			return protocol.PR{}, err
+		}
+	}
+
+	existing, err := h.lookupPR(ctx, issue.ID, branch)
+	if err != nil {
+		return protocol.PR{}, err
+	}
+	if existing.Number != 0 {
+		if existing.State == "MERGED" {
+			return existing.toPR(), nil
+		}
+		return h.readBackPR(ctx, existing.Number, branch, head, base, issue.ID)
+	}
+
+	// The body only references the issue. The summary may carry auto-close
+	// keywords such as "Closes #7"; including it would close the issue on
+	// delivery instead of after a confirmed merge.
+	body := "Refs #" + issue.ID
+	out, err := h.gh(ctx, "create pr",
+		"pr", "create", "--repo", h.project.Repo,
+		"--head", branch, "--base", h.project.Base,
+		"--title", issue.Title, "--body", body)
+	if err != nil {
+		return protocol.PR{}, err
+	}
+	num := prNumberFromURL(out)
+	if num == 0 {
+		return protocol.PR{}, &failure{phase: "create pr", cause: "create did not return a PR URL to read back"}
+	}
+	return h.readBackPR(ctx, num, branch, head, base, issue.ID)
+}
+
+var prURLNum = regexp.MustCompile(`/pull/(\d+)`)
+
+func prNumberFromURL(out string) int {
+	m := prURLNum.FindStringSubmatch(out)
+	if m == nil {
+		return 0
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+func (h *Host) remoteBranchTip(ctx context.Context, phase, branch string) (string, error) {
+	out, err := h.git(ctx, phase, "ls-remote", "origin", "refs/heads/"+branch)
+	if err != nil {
+		return "", err
+	}
+	fields := strings.Fields(out)
+	if len(fields) == 0 {
+		return "", nil
+	}
+	return fields[0], nil
+}
+
+// readBackPR confirms an uncertain PR write by reading the remote back and
+// verifying that the PR now points at the exact head that was pushed.
+func (h *Host) readBackPR(ctx context.Context, num int, branch, head, base, issueID string) (protocol.PR, error) {
+	out, err := h.gh(ctx, "read back pr",
+		"pr", "view", strconv.Itoa(num), "--repo", h.project.Repo,
+		"--json", "number,url,headRefName,baseRefName,headRefOid,baseRefOid,state,isCrossRepository,body")
+	if err != nil {
+		return protocol.PR{}, err
+	}
+	var p ghPR
+	if err := json.Unmarshal([]byte(out), &p); err != nil {
+		return protocol.PR{}, &failure{phase: "read back pr", cause: "unparsable PR"}
+	}
+	if p.IsCrossRepository {
+		return protocol.PR{}, &failure{phase: "read back pr",
+			cause: fmt.Sprintf("PR %d is cross-repository", num)}
+	}
+	if p.BaseRefName != h.project.Base {
+		return protocol.PR{}, &failure{phase: "read back pr",
+			cause: fmt.Sprintf("PR targets %s, expected %s", p.BaseRefName, h.project.Base)}
+	}
+	if p.HeadRefName != branch {
+		return protocol.PR{}, &failure{phase: "read back pr",
+			cause: fmt.Sprintf("PR head branch is %s, expected %s", p.HeadRefName, branch)}
+	}
+	if p.Number != num {
+		return protocol.PR{}, &failure{phase: "read back pr",
+			cause: fmt.Sprintf("PR number is %d, expected %d", p.Number, num)}
+	}
+	if !issueRefPattern(issueID).MatchString(p.Body) {
+		return protocol.PR{}, &failure{phase: "read back pr",
+			cause: fmt.Sprintf("PR body does not reference issue #%s", issueID)}
+	}
+	if p.State == "CLOSED" {
+		return protocol.PR{}, &failure{phase: "read back pr",
+			cause: fmt.Sprintf("PR is %s, not open", strings.ToLower(p.State))}
+	}
+	if base != "" && p.BaseRefOid != base {
+		return protocol.PR{}, &failure{phase: "read back pr",
+			cause: fmt.Sprintf("PR base is %s, expected %s", p.BaseRefOid, base)}
+	}
+	pr := p.toPR()
+	if head != "" && pr.Head != head {
+		return protocol.PR{}, &failure{phase: "read back pr",
+			cause: fmt.Sprintf("PR head is %s, expected %s", pr.Head, head)}
+	}
+	return pr, nil
+}
+
+// normalizeText collapses whitespace runs so a multi-line comment body can
+// be compared as a whole without substring fuzzy matching.
+func normalizeText(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// reviewCommentBody binds the review to the PR's current head and base.
+func reviewCommentBody(pr protocol.PR, login string, v protocol.Review) string {
+	return fmt.Sprintf("Review **%s** by @%s for #%s (head %s, base %s)\n\n%s\n\nDigest: %s",
+		v.Decision, login, pr.ID, pr.Head, pr.Base,
+		strings.TrimSpace(v.Message), v.Digest)
+}
+
+// ReviewRecorded reports whether a comment by this identity, bound to the
+// PR's current head and base and carrying the review digest and decision,
+// already exists on the PR.
+func (h *Host) ReviewRecorded(ctx context.Context, pr protocol.PR, v protocol.Review) (bool, error) {
+	// The review is bound to one exact candidate; a mismatch is never
+	// recorded even if a same-looking comment exists.
+	if v.Head != pr.Head || v.Base != pr.Base {
+		return false, nil
+	}
+	want := normalizeText(reviewCommentBody(pr, h.login, v))
+	out, err := h.gh(ctx, "read review comments", "api", "--paginate",
+		fmt.Sprintf("repos/%s/issues/%s/comments", h.project.Repo, pr.ID),
+		"--jq", `.[] | .user.login + "\t" + (.body | gsub("\n"; " "))`)
+	if err != nil {
+		return false, err
+	}
+	for _, line := range strings.Split(out, "\n") {
+		parts := strings.SplitN(strings.TrimSpace(line), "\t", 2)
+		if len(parts) != 2 || parts[0] != h.login {
+			continue
+		}
+		if normalizeText(parts[1]) == want {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// RecordReview records the reviewer decision as a PR comment bound to the
+// PR's current head and base and the authenticated identity. It skips the
+// write when the review is already recorded and confirms the write by
+// reading the comments back. A comment is used instead of an approve
+// review to avoid self-review restrictions.
+func (h *Host) RecordReview(ctx context.Context, pr protocol.PR, v protocol.Review) error {
+	recorded, err := h.ReviewRecorded(ctx, pr, v)
+	if err != nil {
+		return err
+	}
+	if recorded {
+		return nil
+	}
+	if _, err := h.gh(ctx, "record review",
+		"pr", "comment", pr.ID, "--repo", h.project.Repo,
+		"--body", reviewCommentBody(pr, h.login, v)); err != nil {
+		// Uncertain outcome: the comment may exist despite the error.
+		// Confirm by reading the comments back before failing.
+		confirmed, cerr := h.ReviewRecorded(ctx, pr, v)
+		if cerr == nil && confirmed {
+			return nil
+		}
+		return err
+	}
+	confirmed, err := h.ReviewRecorded(ctx, pr, v)
+	if err != nil {
+		return err
+	}
+	if !confirmed {
+		return &failure{phase: "record review", cause: "comment not found after write"}
+	}
+	return nil
+}
+
+type mergeView struct {
+	Number            int       `json:"number"`
+	HeadRefName       string    `json:"headRefName"`
+	BaseRefName       string    `json:"baseRefName"`
+	HeadRefOid        string    `json:"headRefOid"`
+	BaseRefOid        string    `json:"baseRefOid"`
+	State             string    `json:"state"`
+	MergeStateStatus  string    `json:"mergeStateStatus"`
+	Mergeable         string    `json:"mergeable"`
+	IsDraft           bool      `json:"isDraft"`
+	IsCrossRepository bool      `json:"isCrossRepository"`
+	StatusCheckRollup []ghCheck `json:"statusCheckRollup"`
+}
+
+// Merge merges the PR only after re-verifying its identity on this repo's
+// branch, base and head SHA, that it is open, not a draft and free of
+// conflicts, that GitHub reports no blocking state, and that every
+// required CI check passes. An already merged PR is success. Issues are
+// never closed automatically.
+func (h *Host) Merge(ctx context.Context, pr protocol.PR) error {
+	// Identity of the PR itself first: repo branch, base, head SHA, state.
+	out, err := h.gh(ctx, "verify merge state",
+		"pr", "view", pr.ID, "--repo", h.project.Repo,
+		"--json", "number,headRefName,baseRefName,headRefOid,state,mergeStateStatus,mergeable,isDraft,statusCheckRollup,baseRefOid,isCrossRepository")
+	if err != nil {
+		return err
+	}
+	var view mergeView
+	if err := json.Unmarshal([]byte(out), &view); err != nil {
+		return &failure{phase: "verify merge state", cause: "unparsable PR state"}
+	}
+	if fmt.Sprintf("%d", view.Number) != pr.ID {
+		return &failure{phase: "verify merge state",
+			cause: fmt.Sprintf("PR number is %d, expected %s", view.Number, pr.ID)}
+	}
+	if view.HeadRefName != pr.Branch {
+		return &failure{phase: "verify merge state",
+			cause: fmt.Sprintf("PR head branch is %s, expected %s", view.HeadRefName, pr.Branch)}
+	}
+	if view.BaseRefName != h.project.Base {
+		return &failure{phase: "verify merge state",
+			cause: fmt.Sprintf("PR targets %s, expected %s", view.BaseRefName, h.project.Base)}
+	}
+	if view.HeadRefOid != pr.Head {
+		return &failure{phase: "verify merge state",
+			cause: fmt.Sprintf("PR head is %s, expected %s", view.HeadRefOid, pr.Head)}
+	}
+	if view.IsCrossRepository {
+		return &failure{phase: "verify merge state", cause: "PR is cross-repository"}
+	}
+	if view.BaseRefOid != pr.Base {
+		if view.State == "OPEN" && view.BaseRefOid != "" {
+			return fmt.Errorf("github verify merge state: %w (PR base is %s, reviewed %s)", protocol.ErrBaseChanged, view.BaseRefOid, pr.Base)
+		}
+		return &failure{phase: "verify merge state",
+			cause: fmt.Sprintf("PR base is %s, expected %s", view.BaseRefOid, pr.Base)}
+	}
+	if view.State == "MERGED" {
+		return nil // already merged elsewhere; identity verified above
+	}
+	if view.State != "OPEN" {
+		return &failure{phase: "verify merge state", cause: "PR is " + strings.ToLower(view.State) + ", not open"}
+	}
+	if view.IsDraft {
+		return &ciStateError{job: "merge state", state: "failed", cause: "PR is a draft"}
+	}
+	if view.Mergeable == "CONFLICTING" || view.MergeStateStatus == "DIRTY" {
+		return &ciStateError{job: "merge state", state: "failed", cause: "PR has conflicts with the base branch"}
+	}
+	// Required CI is diagnosed before the generic blocked and not-yet-written
+	// states so the caller sees which check is pending or failed.
+	if err := h.checkRequiredCI(view.StatusCheckRollup); err != nil {
+		return err
+	}
+	if view.MergeStateStatus == "BLOCKED" {
+		return &ciStateError{job: "merge state", state: "pending", cause: "blocked by GitHub"}
+	}
+	if view.MergeStateStatus == "UNKNOWN" || view.MergeStateStatus == "BEHIND" || view.Mergeable == "UNKNOWN" {
+		return &ciStateError{job: "merge state", state: "pending",
+			cause: fmt.Sprintf("is %s (mergeable %s), not yet writable", view.MergeStateStatus, view.Mergeable)}
+	}
+
+	// The remote tips must still match the reviewed head and base.
+	head, err := h.remoteBranchTip(ctx, "verify head", pr.Branch)
+	if err != nil {
+		return err
+	}
+	if head != pr.Head {
+		return &failure{phase: "verify head",
+			cause: fmt.Sprintf("head %s is no longer the tip of %s (remote is %s)", pr.Head, pr.Branch, head)}
+	}
+	base, err := h.remoteBranchTip(ctx, "verify base", h.project.Base)
+	if err != nil {
+		return err
+	}
+	if base != pr.Base {
+		return fmt.Errorf("github verify base: %w (%s at %s, reviewed %s)", protocol.ErrBaseChanged, h.project.Base, base, pr.Base)
+	}
+
+	if _, err := h.gh(ctx, "merge pr",
+		"pr", "merge", pr.ID, "--repo", h.project.Repo,
+		"--merge", "--match-head-commit", pr.Head); err != nil {
+		return err
+	}
+	out, err = h.gh(ctx, "verify merge",
+		"pr", "view", pr.ID, "--repo", h.project.Repo,
+		"--json", "state")
+	if err != nil {
+		return err
+	}
+	var readBack struct {
+		State string `json:"state"`
+	}
+	if err := json.Unmarshal([]byte(out), &readBack); err != nil {
+		return &failure{phase: "verify merge", cause: "unparsable merge read back"}
+	}
+	if readBack.State != "MERGED" {
+		return &failure{phase: "verify merge", cause: "merge command succeeded but the PR is not merged"}
+	}
+	return nil
+}
+
+// checkRequiredCI examines every rollup entry of a required job; a single
+// failed or still-running entry blocks the merge even when another entry
+// of the same name already succeeded.
+func (h *Host) checkRequiredCI(rollup []ghCheck) error {
+	for _, required := range h.project.RequiredCI {
+		found := false
+		worst := "ok"
+		for _, c := range rollup {
+			if c.checkName() != required {
+				continue
+			}
+			found = true
+			switch c.verdict() {
+			case "failed":
+				return &ciStateError{job: required, state: "failed", cause: "completed unsuccessfully"}
+			case "pending":
+				worst = "pending"
+			}
+		}
+		if !found {
+			return &ciStateError{job: required, state: "pending", cause: "is not reported by GitHub"}
+		}
+		if worst == "pending" {
+			return &ciStateError{job: required, state: "pending", cause: "is still running"}
+		}
+	}
+	return nil
+}
+
+// Close closes the issue and reads the state back. It is a single attempt;
+// the caller decides on retries.
+func (h *Host) Close(ctx context.Context, id string) error {
+	num, err := issueNumber(id)
+	if err != nil {
+		return &failure{phase: "close issue", cause: "issue id must be a positive number"}
+	}
+	if _, err := h.gh(ctx, "close issue", "issue", "close", num, "--repo", h.project.Repo); err != nil {
+		return err
+	}
+	out, err := h.gh(ctx, "verify close",
+		"issue", "view", num, "--repo", h.project.Repo, "--json", "state")
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(out, `"CLOSED"`) {
+		return &failure{phase: "verify close", cause: "close command succeeded but the issue is not closed"}
+	}
+	return nil
+}

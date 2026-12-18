@@ -1,0 +1,148 @@
+package intake
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
+)
+
+// mockDesk is an in-memory protocol.Desk faithful to the documented contract:
+// Create deduplicates by request ID (a retry with the same ID never creates a
+// second issue), Act validates the approve head, and every call is recorded
+// for assertions.
+type mockDesk struct {
+	mu         sync.Mutex
+	projects   []string
+	items      map[string][]protocol.Item
+	created    []protocol.Issue
+	createReqs []string
+	acts       []protocol.Action
+	events     []protocol.Event
+	posts      []protocol.Post
+	createErr  error
+	actErr     error
+	createHook func()
+}
+
+func newMockDesk() *mockDesk {
+	return &mockDesk{items: map[string][]protocol.Item{}}
+}
+
+func (m *mockDesk) Projects() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.projects...)
+}
+
+func (m *mockDesk) Items(_ context.Context, project string) ([]protocol.Item, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if project == "" {
+		var out []protocol.Item
+		for _, list := range m.items {
+			out = append(out, list...)
+		}
+		return out, nil
+	}
+	return append([]protocol.Item(nil), m.items[project]...), nil
+}
+
+func (m *mockDesk) Create(_ context.Context, project, title, body, requestID string) (protocol.Issue, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.createErr != nil {
+		return protocol.Issue{}, m.createErr
+	}
+	for i, id := range m.createReqs {
+		if id == project+"/"+requestID {
+			return m.created[i], nil
+		}
+	}
+	if m.createHook != nil {
+		m.createHook()
+	}
+	issue := protocol.Issue{
+		ID:    fmt.Sprintf("%s-%d", project, len(m.created)+1),
+		Title: title,
+		Body:  body,
+		URL:   "https://example.test/" + project + "/issues/" + fmt.Sprint(len(m.created)+1),
+	}
+	m.created = append(m.created, issue)
+	m.createReqs = append(m.createReqs, project+"/"+requestID)
+	return issue, nil
+}
+
+func (m *mockDesk) Act(_ context.Context, a protocol.Action) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.actErr != nil {
+		return m.actErr
+	}
+	if a.Action == "approve" {
+		for _, it := range m.items[a.Project] {
+			if it.Issue.ID == a.Issue {
+				if it.Status != "approval" {
+					return fmt.Errorf("approve requires approval status, got %s", it.Status)
+				}
+				if a.Head != it.PR.Head {
+					return fmt.Errorf("approve head mismatch")
+				}
+			}
+		}
+	}
+	if (a.Action == "reply" || a.Action == "partial") && strings.TrimSpace(a.Text) == "" {
+		return fmt.Errorf("%s requires text", a.Action)
+	}
+	m.acts = append(m.acts, a)
+	return nil
+}
+
+func (m *mockDesk) Logs(_ context.Context, project, issue string) ([]protocol.Event, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if project == "" && issue == "" {
+		return append([]protocol.Event(nil), m.events...), nil
+	}
+	var out []protocol.Event
+	for _, e := range m.events {
+		if strings.Contains(e.Text, project) || strings.Contains(e.Text, issue) {
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+func (m *mockDesk) Posts(_ context.Context, query string) ([]protocol.Post, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if query == "" {
+		return append([]protocol.Post(nil), m.posts...), nil
+	}
+	var out []protocol.Post
+	for _, p := range m.posts {
+		if strings.Contains(p.Text, query) {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+func (m *mockDesk) addItem(project string, it protocol.Item) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.projects = appendUnique(m.projects, project)
+	it.Project = project
+	m.items[project] = append(m.items[project], it)
+}
+
+func appendUnique(list []string, v string) []string {
+	for _, s := range list {
+		if s == v {
+			return list
+		}
+	}
+	return append(list, v)
+}
