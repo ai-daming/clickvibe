@@ -2,7 +2,7 @@
 
 [统一架构](../../docs/design/standalone.md) · [Issue 契约](../../docs/issue-contract.md) · [团队命令协议](internal/team/README.md)
 
-一台 macOS 或 Linux 主机，两个程序。Server 内置 Web Console，管理项目入口、授权、执行记录和可选 Intake。`clickvibe-daemon` 主动领活，启动可以跨进程升级继续运行的团队。Worker 指团队中负责写代码的 Agent。两个程序需访问同一组本地路径。以下步骤不需要旧版服务、旧库、GitHub 账号或 GitLab。
+当前版本在同一台 macOS 或 Linux 主机运行两个程序。`clickvibe-server` 内置 Web Console、飞书接入和可选的需求讨论能力，管理项目、授权和执行记录。`clickvibe-runner` 主动领活并托管 Team，替换 Runner 主进程时，活跃 Team 可继续运行。Worker 指团队中负责写代码的 Agent。两个程序需访问同一组本地路径。以下步骤不需要旧版服务、旧库、GitHub 账号或 GitLab。
 
 ## 快速试用
 
@@ -19,7 +19,11 @@ Pi 示例使用 `zai-coding-cn` 的 `glm-5.3-flash`。终端会显示本机地�
 
 ## 跑一个本地项目
 
-独立版与旧版程序同名。使用本目录的 `./dist/clickvibe-daemon`，部署时给独立版单独的目录和服务名（例如 `clickvibe-standalone-daemon.service`），保留旧版独立的安装路径。之前的独立版可将配置文件从 `worker.json` 改名为 `daemon.json`，或用 `-config` 指定原文件。只切换原领活进程，保持 `runtime` 路径和 `models.worker` 等角色配置不变。
+运行本目录构建的 `./dist/clickvibe-runner`。从较早的独立版切换时，按以下顺序操作。
+
+1. 保留原 `runtime`、项目路径、Server 地址、执行令牌和 `models.worker` 等配置。将独立版的 `daemon.json` 或更早的 `worker.json` 复制为 `runner.json`，也可通过 `-config` 指定原文件。
+2. 先停独立版原领活主进程，保留 Team 子进程。主锁已改为 `runner.lock`，旧主进程和新主进程不能同时领单。使用 systemd 时同步更新启动路径、配置和自启动服务（例如 `clickvibe-standalone-runner.service`），仅终止主进程。
+3. 启动 Runner，核对已有 Team 数、可用名额和日志。原 Team 继续用启动时的版本运行。旧版应用的 `clickvibe-daemon.service` 不参与此次切换。
 
 准备 Go（版本见 [go.mod](go.mod)）、Git 和已经可用的模型 CLI。服务运行在可信主机，模型和项目检查能执行本地代码。先使用独立的、已有初始提交且工作区干净的普通仓库。为仓库配置 Git 提交身份。数据、运行目录都放在项目之外。
 
@@ -27,30 +31,32 @@ Pi 示例使用 `zai-coding-cn` 的 `glm-5.3-flash`。终端会显示本机地�
 cd apps/standalone
 ./build.sh
 cp examples/server.json server.json
-cp examples/daemon.json daemon.json
+cp examples/runner.json runner.json
 ```
 
 1. 编辑 [server.json 示例](examples/server.json)。设置绝对路径 `data_dir` 和 `projects[].path`，把 `base` 设为项目的目标分支，讨论和开发都跟随它。升级旧配置时请删除 `intake.sources`。把 `checks` 改为该项目的测试命令参数数组。示例只检查最近一次提交的格式，不能证明业务正确。保持 `manual: true` 可在合入前由人确认。
-2. 编辑 [daemon.json 示例](examples/daemon.json)。设置绝对路径 `runtime`。示例对三个角色均使用已登录的 Codex CLI。也可以使用 Pi 或 Claude Code。每个参数独占数组一项。Agent 用自然语言沟通，派工、发信、读写留言板、交付和正式评审调用工具。自定义命令需要接入[团队工具](internal/team/README.md)。单纯打印文字或 JSON 无法请求操作。
+2. 编辑 [runner.json 示例](examples/runner.json)。设置绝对路径 `runtime`。示例对三个角色均使用已登录的 Codex CLI。也可以使用 Pi 或 Claude Code。每个参数独占数组一项。Agent 用自然语言沟通，派工、发信、读写留言板、交付和正式评审调用工具。自定义命令需要接入[团队工具](internal/team/README.md)。单纯打印文字或 JSON 无法请求操作。
 3. 两个进程通过环境变量共享一个随机值 `CV_SERVER_TOKEN`，只有 Server 需要 `CV_ADMIN_PASSWORD`。以下示例在同一个终端运行，值由终端私下输入，进程均不要求把凭据写入 JSON。
 
 ```bash
-read -rs -p 'Daemon token: ' CV_SERVER_TOKEN
+read -rs -p 'Runner token: ' CV_SERVER_TOKEN
 echo
 read -rs -p 'Console password: ' CV_ADMIN_PASSWORD
 echo
 export CV_SERVER_TOKEN
 CV_ADMIN_PASSWORD="$CV_ADMIN_PASSWORD" ./dist/clickvibe-server -config server.json &
 server_pid=$!
-./dist/clickvibe-daemon -config daemon.json &
-daemon_pid=$!
+./dist/clickvibe-runner -config runner.json &
+runner_pid=$!
 ```
 
 使用 Bash 运行这段示例。打开 [本机控制台](http://127.0.0.1:8787/)，用配置的管理员用户名（默认 `admin`）和输入的密码登录。默认只监听本机。若通过反向代理开放访问，自行配置 HTTPS，限定访问范围。执行令牌只可访问执行接口。
 
+当前版本的对话模型随 Server 配置。[目标架构](../../docs/design/standalone.md)中的独立 Intake、按活跃 Team 分发对话以及多机 Runner 仍待实现。
+
 在「工单」中直接建单，或者在「需求会话」中先一起看代码、聊需求，明确说可以开工后才建单。需要预览时可以直接提出。已有有效 Issue 可以跳过 Intake，不配置 `intake.model` 也能领取。刷新查看执行情况，点开待批准的单核实版本后批准。审批针对页面中显示的提交。若需求、基线或候选变化，须重新检查、评审。建单后，开发对话会写入项目 Issue 评论，项目中有评论阅读权限的人可以看到原话。Lead 提问时会保留工作区等回复，也可以继续安排其他工作。等人时仍占一个 Team 名额。部分交付需写明剩余内容，合入后原单保留，明确继续才会创建下一条分支。取消或暂停会撤销当前领取权。
 
-也可用 [Pi 配置示例](examples/daemon-pi.json) 替换 daemon 配置。示例对 Lead 和 Reviewer 仅给文件读取工具，Worker 可读写，不开放 Shell。已配置的项目检查由团队程序独立执行。Pi 工具列表本身不构成文件系统隔离。已在空白本地项目用 `zai-coding-cn` 的 `glm-5.3-flash` 验证过该配置。模型服务需要单独准备，独立运行指无需代码托管平台。
+也可用 [Pi 配置示例](examples/runner-pi.json) 替换 Runner 配置。示例对 Lead 和 Reviewer 仅给文件读取工具，Worker 可读写，不开放 Shell。已配置的项目检查由团队程序独立执行。Pi 工具列表本身不构成文件系统隔离。已在空白本地项目用 `zai-coding-cn` 的 `glm-5.3-flash` 验证过该配置。模型服务需要单独准备，独立运行指无需代码托管平台。
 
 ## 讨论中收发图片和文件
 
@@ -58,13 +64,13 @@ daemon_pid=$!
 
 ## 配置边界
 
-- `capacity` 限制同一台 daemon 同时活跃的团队，`max_workers` 限制一张单内的并行 Worker。角色不设轮数上限。升级时请从 daemon 配置删除旧的 `models.max_rounds`，保留单次调用超时 `timeout_seconds`。普通启动常驻轮询。临时验收可用 `-once` 前台领取至多一单。前台模式与常驻进程共用运行目录时互斥。
+- `capacity` 限制同一台 Runner 同时活跃的团队，`max_workers` 限制一张单内的并行 Worker。角色不设轮数上限。升级时请从 Runner 配置删除旧的 `models.max_rounds`，保留单次调用超时 `timeout_seconds`。普通启动常驻轮询。临时验收可用 `-once` 前台领取至多一单。前台模式与常驻进程共用运行目录时互斥。
 - 初次启动时，Local 仓库中此前未接管的开放单先暂停，可在列表里逐一恢复。显式指定 `required_label` 的项目只接管带该标签的单，已有带标签的单也在范围内。Server 建单会带上项目标签。仅按工单状态和显式标签过滤，不解析标题。以前靠 `[WIP]`、`[Draft]` 暂缓的单，请在升级前添加 `draft` 或 `clickvibe:ignore` 标签。正文独立一行 `Depends-on: #ID other-project#ID` 可声明直接依赖。GitHub 会在领取和提交成果时额外读取原生阻塞关系。
 - `protected_branches` 按目标分支匹配，`protected_paths` 支持具体路径、目录前缀及文件名匹配。命中时要求人工批准。开启 `require_spec` 要求 Lead 提供实施说明。每个候选都在单独检出的工作区执行项目检查与独立审查。并行完成的不同任务按当前目标分支逐一校验，基线移动会使之前的检查失效。
 - `board` 控制团队能否读写同一 Server 已配置项目的留言板。当前信任边界是一个管理域。不要把互不应看到彼此帖子的项目放入同一实例。日志、模型输入和回复可能含用户材料，应保护数据目录及导出文件。仅用于查询的日志不参与恢复授权。
 - 可以在项目下设置 `"worker_profiles":{"api":{"id":"backend","name":"服务端开发","description":"负责 Go 服务"}}`。Lead 选用 `api` 时，Server 会把该次派工的身份快照记入日志和帖子。多个项目可使用相同档案 ID。日志页支持按 ID 筛选及导出。未配置映射的临时角色不会凭同名自动合并。
 - GitHub 项目设置 `kind: "github"`、`repo: "owner/name"`，并配置相应本地仓库及指向它的 `origin`。Server 侧需可用的 Git 认证与已登录的 `gh`。启动前建好接管标签，默认 `clickvibe`。用 `required_ci` 配置要等待的检查名。GitHub 分支保护仍然生效。独立 Reviewer 的记录以关联提交的 PR 评论保存，不能替代平台要求的人员 Review。
-- GitHub 项目默认按 `clickvibe` 标签接管。若原来没有标签约定，可在项目上设置 `all_new_issues: true` 并省略 `required_label`，首次接入时将已有开放单暂停，随后新建的普通单可直接进入队列。初次切换要在启动 daemon 前核对实际待办数量，确保没有旧任务留在可领取状态。
+- GitHub 项目默认按 `clickvibe` 标签接管。若原来没有标签约定，可在项目上设置 `all_new_issues: true` 并省略 `required_label`，首次接入时将已有开放单暂停，随后新建的普通单可直接进入队列。初次切换要在启动 Runner 前核对实际待办数量，确保没有旧任务留在可领取状态。
 - 飞书单项目 Webhook 使用 `POST /feishu/webhook`。在 `intake.feishu` 下配置 `app_id`、`project`、`allowed_users` 和 `approvers`（用户 open_id 列表），Server 环境设置 `CV_FEISHU_SECRET`、`CV_FEISHU_VERIFICATION_TOKEN`。建单后在原话题或 Web 工单详情继续用自然语言讨论进度、追加要求或决定下一步，无需操作口令。飞书和 Web 都支持收发图片和文件，发送材料不会自动开工。Web 也支持手工填入材料引用，不自动下载链接。旧版飞书服务无需同时接入同一事件。
 
 - 使用飞书长连接时，在 Server 配置顶层添加 `feishu_socket`，与上述 Webhook 二选一。设置 `CV_FEISHU_SECRET` 后，每个群按 `chat_id` 路由到指定项目。群成员通过 @ 机器人发起需求，原提问者可以在同一话题继续发文字、图片或文件。审批名单只对该群有效。切换前停止同一机器人的旧连接，核对连接日志中的群数量。
@@ -83,7 +89,7 @@ daemon_pid=$!
 
 ## 运行、升级和恢复
 
-- 替换轮询进程前保持 Server、项目、`runtime` 路径不变。执行 `./build.sh`，只停止主进程 `kill -TERM "$daemon_pid"`，等待 `wait "$daemon_pid"` 后重新运行 daemon。正在做的团队留在原版本直到结束，子进程负责续约、收发消息和上报，新进程统计这些团队的名额。若使用进程管理器，应只终止主进程，整组终止会变成故障恢复。
+- 替换轮询进程前保持 Server、项目、`runtime` 路径不变。执行 `./build.sh`，只停止主进程 `kill -TERM "$runner_pid"`，等待 `wait "$runner_pid"` 后重新运行 Runner。正在做的团队留在原版本直到结束，子进程负责续约、收发消息和上报，新进程统计这些团队的名额。若使用进程管理器，应只终止主进程，整组终止会变成故障恢复。
 - 飞书先持久化已接收消息，再返回成功。只恢复同一应用、同一项目、仍有权限且尚未开始处理的消息。已开始处理的请求突然中断时先查工单，确认结果后再决定是否重发，详情见 [Intake 说明](internal/intake/README.md)。
 - 使用相同的 `data_dir` 重启 Server。丢失执行现场后，存活的领取权过期才可重新派发。已交回的分支、Issue 及评论、PR、评审与人工决定会被重新检查，未交回的工作可能重做。暂时没送达的日志在运行目录排队，重启会补送。归档不可用时，在 `runtime/teams.log` 查看原因。
 - GitSocial 在项目仓库中写入 Issue 与 PR。Git 下的 `refs/clickvibe/decisions/*` 保存少量控制决定和待核实操作。GitSocial 的 SQLite 索引位于 Server 侧，可以重建。迁机时保存整个项目仓库（含本地引用）和 Server 数据目录。普通 clone 不保证包含这些引用。每个仓库只启用一个 Server 写入者。遇到不确定写入先查项目事实，恢复操作不会盲目重发。

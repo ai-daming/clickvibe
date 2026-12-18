@@ -20,7 +20,7 @@ func cleanFailure(msg, token string) string {
 }
 
 // drain sends unacknowledged event IDs only. An interrupted result is never
-// resubmitted by a replacement daemon. The Server decides who owns the work.
+// resubmitted by a replacement runner. The Server decides who owns the work.
 func (c *Client) drain(ctx context.Context) error {
 	dirs, err := os.ReadDir(c.dir)
 	if err != nil {

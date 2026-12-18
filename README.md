@@ -8,7 +8,7 @@
 
 # ClickVibe 1.0
 
-独立运行版可从 [启动与验收说明](apps/standalone/README.md) 进入。它使用本地 Git 和 GitSocial，也可接入 GitHub。职责、状态归属和决策记录见[统一架构设计](docs/design/standalone.md)。独立版领活进程使用 `apps/standalone/dist/clickvibe-daemon`，Worker 指团队内的开发 Agent。下文介绍原有版本，同名程序需分目录安装。
+独立运行版可从 [启动与验收说明](apps/standalone/README.md) 进入。它使用本地 Git 和 GitSocial，也可接入 GitHub。职责、状态归属和决策记录见[统一架构设计](docs/design/standalone.md)。当前独立版启动 `clickvibe-server` 和 `clickvibe-runner`。Runner 主动领活并托管 Team，Worker 指 Team 里负责实现的 Agent。下文介绍原有版本，旧版 `clickvibe-daemon` 保持原名。
 
 > **Wish-to-Delivery（从许愿到交付）**：把「写代码、修 CI、做审查、合并交付」沉到水面以下，做成 7×24 无人值守的异构多 Agent 自治工程生产线——让人类回收注意力，只保留契约与业务判断力。
 
@@ -70,7 +70,7 @@ pnpm --dir apps/web-console check
 - Daemon 详细设计：[docs/design/daemon.md](docs/design/daemon.md)
 - Actor + Mailbox 多 Agent 编排：[docs/design/actor-orchestration.md](docs/design/actor-orchestration.md)
 - 飞书桥接设计：[docs/design/feishu-bridge.md](docs/design/feishu-bridge.md)
-- Web Console 设计：[docs/design/web-console.md](docs/design/web-console.md)
+- Web Console 说明：[原版控制台](apps/web-console/README.md) · [独立版控制台](docs/design/standalone.md#web-console-的两部分)
 - 无头浏览器 QA：[docs/design/browser-qa.md](docs/design/browser-qa.md)
 - 热升级设计：[docs/design/hot-upgrade.md](docs/design/hot-upgrade.md)
 - Control API & SSE OpenAPI 契约：[docs/contracts/daemon-api.openapi.yaml](docs/contracts/daemon-api.openapi.yaml)

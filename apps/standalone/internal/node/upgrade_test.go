@@ -48,7 +48,7 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func TestDaemonReplacementKeepsTeam(t *testing.T) {
+func TestRunnerReplacementKeepsTeam(t *testing.T) {
 	runtime := t.TempDir()
 	proj := t.TempDir()
 	if e := os.Mkdir(filepath.Join(proj, ".git"), 0700); e != nil {
@@ -56,7 +56,7 @@ func TestDaemonReplacementKeepsTeam(t *testing.T) {
 	}
 	ready := make(chan struct{}, 1)
 	done := make(chan struct{}, 1)
-	var claims, posts atomic.Int32
+	var claims, posts, nodeStarts, nodeFinishes atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/exec/claim":
@@ -72,6 +72,12 @@ func TestDaemonReplacementKeepsTeam(t *testing.T) {
 			if event.ID == "working" {
 				ready <- struct{}{}
 			}
+			if event.ID == "node.start" && event.Role == "runner" && event.Agent == "runner" && event.Kind == "start" {
+				nodeStarts.Add(1)
+			}
+			if event.ID == "node.finish" && event.Role == "runner" && event.Agent == "runner" && event.Kind == "decision" {
+				nodeFinishes.Add(1)
+			}
 		case "/api/v1/exec/board":
 			posts.Add(1)
 			w.Write([]byte("[]"))
@@ -83,7 +89,7 @@ func TestDaemonReplacementKeepsTeam(t *testing.T) {
 	}))
 	defer srv.Close()
 	cfg := Config{Server: srv.URL, Runtime: runtime, Capacity: 1, PollSeconds: 1, Models: p.Models{Lead: []string{"lead"}, Reviewer: []string{"review"}, Worker: []string{"worker"}}}
-	path := filepath.Join(runtime, "node.json")
+	path := filepath.Join(runtime, "runner.json")
 	if err := store(path, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +110,7 @@ func TestDaemonReplacementKeepsTeam(t *testing.T) {
 		t.Fatal(e)
 	}
 	if e := Serve(t.Context(), cfg, "secret", path, true, nil); e == nil || e.Error() != "no free team slot" {
-		t.Fatalf("new daemon lost active count: %v", e)
+		t.Fatalf("new runner lost active count: %v", e)
 	}
 	if e := os.WriteFile(filepath.Join(runtime, "continue"), nil, 0600); e != nil {
 		t.Fatal(e)
@@ -129,5 +135,8 @@ func TestDaemonReplacementKeepsTeam(t *testing.T) {
 	}
 	if claims.Load() != 1 || posts.Load() != 1 {
 		t.Fatal(claims.Load(), posts.Load())
+	}
+	if nodeStarts.Load() != 1 || nodeFinishes.Load() != 1 {
+		t.Fatalf("node events over HTTP: start=%d finish=%d", nodeStarts.Load(), nodeFinishes.Load())
 	}
 }

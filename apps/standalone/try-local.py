@@ -18,8 +18,8 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("cli", choices=["codex", "pi"])
 cli = parser.parse_args().cli
 server = root / "dist/clickvibe-server"
-daemon = root / "dist/clickvibe-daemon"
-if not server.is_file() or not daemon.is_file():
+runner = root / "dist/clickvibe-runner"
+if not server.is_file() or not runner.is_file():
     sys.exit("缺少 dist 下的程序，请先运行 ./build.sh")
 for exe in ("git", cli):
     if not shutil.which(exe):
@@ -35,13 +35,13 @@ for args in (["init", "-q", "-b", "main"], ["config", "user.name", "Demo"],
 
 examples = root / "examples"
 s = json.loads((examples / "server.json").read_text())
-w = json.loads((examples / ("daemon-pi.json" if cli == "pi" else "daemon.json")).read_text())
+w = json.loads((examples / ("runner-pi.json" if cli == "pi" else "runner.json")).read_text())
 s["projects"][0]["path"] = str(repo)
 s["data_dir"] = str(work / "data")
 w["runtime"] = str(work / "runtime")
 if cli == "pi":
     s["intake"]["model"] = w["models"]["lead"]
-for name, cfg in (("server", s), ("daemon", w)):
+for name, cfg in (("server", s), ("runner", w)):
     (work / (name + ".json")).write_text(json.dumps(cfg, indent=2))
 
 password = secrets.token_urlsafe(16)
@@ -66,7 +66,7 @@ try:
             time.sleep(0.1)
     else:
         sys.exit("无法连接试用服务。")
-    children.append(subprocess.Popen([daemon], cwd=work, env=env))
+    children.append(subprocess.Popen([runner], cwd=work, env=env))
     print(url, "admin", password)
     print(work, flush=True)
     while all(child.poll() is None for child in children):

@@ -102,7 +102,7 @@ func (s *Server) comments(ctx context.Context, key string) ([]p.Comment, error) 
 	return teamComments(ctx, s.hosts[j.Project.Name], j.Issue.ID, d)
 }
 
-// Old teams still running through a daemon upgrade read the same thread.
+// Old teams still running through a runner upgrade read the same thread.
 func (s *Server) feedback(ctx context.Context, key string) (string, error) {
 	cs, err := s.comments(ctx, key)
 	return p.Transcript(cs), err
