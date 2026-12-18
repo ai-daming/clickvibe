@@ -155,8 +155,8 @@
 
 ## 八、实现与运行边界
 
-- [角色说明](../../apps/standalone/internal/team/session.go)与[角色工具](../../apps/standalone/internal/team/tools.go)分别描述职责和动作。工作目录、临时目录、报告目录及缓存由[成员环境](../../apps/standalone/internal/team/memberenv.go)提供。Pi 的原生命令通过现有扩展报告开始与结束，其他原生工具没有报告的操作仍按作者说明处理。
-- [调度](../../apps/standalone/internal/team/team.go)只收集 Worker 的交付，[证据](../../apps/standalone/internal/team/evidence.go)随选中的成果移交。Lead 和 Reviewer 使用可写的独立检出目录，项目检查与批准前的版本核对使用同一份单独检出的候选。各检出目录仍共享 Git 引用。
-- [查询](../../apps/standalone/internal/team/team_query.go)可按成员查看近期命令、任务、结果和共享文件。Server 和 Runner 共享绝对路径。成员放入 `CV_ARTIFACT_DIR` 的文件随工作轮[归档](../../apps/standalone/internal/team/archive.go)，控制台日志提供下载。材料会对项目控制台读者可见。
-- [Runner 配置](../../apps/standalone/internal/team/README.md#cli-integration)说明原生工具、缺少命令能力的自定义执行器和显式权限限制。[Codex](../../apps/standalone/examples/runner.json)与[Pi](../../apps/standalone/examples/runner-pi.json)示例只影响使用这些配置启动的新团队。Intake 单独配置。
-- 发布、审批、合入和托管检查仍归 [Server](../../apps/standalone/internal/server/delivery.go) 管理。已取得的托管检查失败原因沿现有反馈通道回到团队。
+- [角色说明](../../apps/internal/team/session.go)与[角色工具](../../apps/internal/team/tools.go)分别描述职责和动作。工作目录、临时目录、报告目录及缓存由[成员环境](../../apps/internal/team/memberenv.go)提供。Pi 的原生命令通过现有扩展报告开始与结束，其他原生工具没有报告的操作仍按作者说明处理。
+- [调度](../../apps/internal/team/team.go)只收集 Worker 的交付，[证据](../../apps/internal/team/evidence.go)随选中的成果移交。Lead 和 Reviewer 使用可写的独立检出目录，项目检查与批准前的版本核对使用同一份单独检出的候选。各检出目录仍共享 Git 引用。
+- [查询](../../apps/internal/team/team_query.go)可按成员查看近期命令、任务、结果和共享文件。Server 和 Runner 共享绝对路径。成员放入 `CV_ARTIFACT_DIR` 的文件随工作轮[归档](../../apps/internal/team/archive.go)，控制台日志提供下载。材料会对项目控制台读者可见。
+- [Runner 配置](../../apps/internal/team/README.md#cli-integration)说明原生工具、缺少命令能力的自定义执行器和显式权限限制。[Codex](../../apps/examples/runner.json)与[Pi](../../apps/examples/runner-pi.json)示例只影响使用这些配置启动的新团队。Intake 单独配置。
+- 发布、审批、合入和托管检查仍归 [Server](../../apps/internal/server/delivery.go) 管理。已取得的托管检查失败原因沿现有反馈通道回到团队。

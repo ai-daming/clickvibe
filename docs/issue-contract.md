@@ -6,7 +6,7 @@ Daemon 保留 Opt-out 准入，人工手写的普通 Issue 照常可入队。产
 
 ### Lead 从讨论到实施
 
-- 飞书和 Web 通过[同一会话服务](./design/intake.md)接入仓库的 Lead。普通问答直接使用自然语言。原提出人确认建单后，Issue 默认按项目规则自动处理。
+- 飞书和 Web 通过同一会话服务（`docs/design/intake.md`）接入仓库的 Lead。普通问答直接使用自然语言。原提出人确认建单后，Issue 默认按项目规则自动处理。
 - Lead 根据已确认的范围、附件和可核实的事实提供第 1 节的最小业务草稿，按需查询候选，遇到可能重复的 Issue 时请用户选择。Daemon 核对授权、版本和查重依据后执行写入。
 - 草稿在已知无架构影响时写 `Architecture impact: none`，缺少判断依据时写 `unknown`。Lead 按第 2 节补齐适用的技术约束和验证方法，供独立 Reviewer 核对。
 - 启用 `require_spec` 的项目由 Lead 在首次实施前记录设计和证据。手写单从当前 Issue 开始。已开工任务继续使用原任务。
@@ -57,7 +57,7 @@ Daemon 保留 Opt-out 准入，人工手写的普通 Issue 照常可入队。产
 | :--- | :--- |
 | **Design / Module Anchors**：关联的已拍板设计文档与章节（如 `docs/design/daemon.md` §6.3），以及必须复用的已有模块、表或字段 | 具体局部变量名、函数内部怎么拆、逐行代码修改步骤 |
 | **Architecture Invariants**：绝不能破坏的工程红线（如“Worker 保持不可变 `base_sha`，不提供 `cv-worker sync`”“外部基线漂移不消耗 `max_review_rounds`”“外部副作用不明必须进 `reconcile`”） | 可通过 `rg` / 读代码直接查到的冗长现状复述 |
-| **External I/O & Failure Contract**：外部调用所属生命周期阶段（调度准入 vs 执行热路径，禁止跨阶段耦合）、只读可短退避重试、写入单次执行红线（结果不明时由系统自动对账，确认未生效且通过门禁才补做；证据缺失或冲突时暂停）、可等待类外部失败按任务等待处理而非人工待办（见 [Daemon 设计 §5.1](./design/daemon.md#51-状态机)）、以及失败时的可观测性与 Failure UX（保留脱敏截断后的根因，仅展示当前阶段合法操作指令） | 具体重试循环写法或逐字日志模板 |
+| **External I/O & Failure Contract**：外部调用所属生命周期阶段（调度准入 vs 执行热路径，禁止跨阶段耦合）、只读可短退避重试、写入单次执行红线（结果不明时由系统自动对账，确认未生效且通过门禁才补做；证据缺失或冲突时暂停）、可等待类外部失败按任务等待处理而非人工待办（见 `docs/design/daemon.md` §5.1）、以及失败时的可观测性与 Failure UX（保留脱敏截断后的根因，仅展示当前阶段合法操作指令） | 具体重试循环写法或逐字日志模板 |
 | **Contract & Compatibility Impact**：Schema 迁移兼容策略、API/CLI/配置字段增删及向后兼容要求 | 内部辅助结构体的字段排布 |
 | **Verification**：必跑验证命令（如 `go test ./...`）及必须覆盖的关键边界测试场景（含失败路径断言） | 冗长的手工操作流水账 |
 
@@ -78,22 +78,11 @@ Daemon 保留 Opt-out 准入，人工手写的普通 Issue 照常可入队。产
 
 涉及 Lead 对话和通知的 Issue 应定义公开答复的持久化、客户端重连读回、原任务与话题绑定以及投递去重。验收需覆盖事件淘汰、任务进入终态、投递回执丢失及重启，并分别记录实际发送、已接受答复和 Attention 数量。升级证据需注明版本、排空和单所有者交接，回滚证据需涵盖快照之后的远端效果与游标核对。
 
-## 3. Daemon 调度与准入约定
+## 3. 独立版准入
 
-以下是直接影响 `clickvibe-daemon` 领单与执行的契约元数据。修改它们属于 `contractAffecting`。详见 [Daemon 准入规则](./design/daemon.md#4-issue-发现与-opt-out-准入规则)。
+Server 按项目配置、工单状态、明确的标签和依赖判断是否可以领取。工单标题不控制执行。使用 `draft`、`question`、`wontfix`、`clickvibe:ignore` 或 `clickvibe:ignored` 标签可以排除工单。项目设置了 `required_label` 时还需要对应标签。显式依赖可以独立一行写 `Depends-on: #123`，也可以使用平台原生阻塞关系。
 
-- **默认入队（Opt-out）**：新创建的 Open Issue 默认进入托管仓库队列，按多 Repo 公平轮询 + FIFO + 依赖顺序消化。
-- **排除标记**（满足任一即跳过自动领单）：
-  - 标签包含 `clickvibe:ignore`、`draft`、`wontfix` 或 `question`；
-  - 标题以 `[WIP]` 或 `[Draft]` 开头。
-- 只有提出人明确要求暂缓执行时，才在创建 Issue 的同一请求中附加 `clickvibe:ignore`。从 GitHub 移除标签后，下一次扫描自动按原规则接手。正文注释和对话记录不决定是否开工。
-- **准入标签**：若目标仓库配置了 `required_label`，则仅在打上该标签后进入队列。
-- **依赖门控**：正文中的 `Depends-on: #N`（或跨仓 `owner/repo#N`）与原生 Sub-Issues 未关闭前，任务停留在 `waiting_deps`（不占并发槽位）。
-- **目标分支**。可在 Issue 正文中添加一条独立的纯文本元数据行 `Base Branch: <branch>`，例如 `Base Branch: release/2.x`。分支名写成一个无空白的值，元数据行放在列表、引用、代码块和 HTML 注释之外。沿用仓库的 `base_branch` 时省略整行。显式留空、重复声明或格式错误会在执行时进入 Attention。
-  若任务因声明格式或 Git 分支名无效而暂停，且尚未绑定目标、开始依赖目标分支的工作或留下待核对的远端操作，请修正 Issue 正文（使用有效的短分支名，或删除整行以使用仓库默认值），然后对该 Attention 发送 `/resume`。恢复时会重新读取 Issue 正文并校验声明，再获取并绑定目标。若声明有效但远端分支不存在，请先恢复同名远端分支，再发送 `/resume`。已经绑定的目标随任务保留。
-  - Discovery 首次保存任务时记录该声明。请在 Issue 首次进入调度前确定目标；后续重扫和正文编辑不会改写已记录的声明。执行阶段校验目标分支的格式和远端存在性，并持久化绑定实际目标。详见 Daemon 设计 §3.3 和 §6.4。
-
----
+在飞书原话题或 Web 工单中自然表达意愿即可，工具负责提交操作，Server 负责核实和执行。无需提供口令、草稿版本或提交号。
 
 ## 4. 变更影响分类与兼容规则
 
@@ -160,7 +149,7 @@ Daemon 保留 Opt-out 准入，人工手写的普通 Issue 照常可入队。产
 - [ ] <在已确认的场景下，执行什么操作后，应能观察到什么结果>
 
 ## Verification
-- <写给独立 Reviewer 的验证指引，例如必跑 `cd apps/daemon && go test ./...`，以及需覆盖的关键边界场景>
+- <写给独立 Reviewer 的验证指引，例如必跑 `cd apps && go test ./...`，以及需覆盖的关键边界场景>
 <!-- 可选。需要机器证据门禁时用 `- CI: build` 或 `- Manual: <名称> | <命令>` 显式声明 -->
 
 ## Dependencies

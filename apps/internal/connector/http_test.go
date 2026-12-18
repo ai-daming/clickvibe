@@ -1,0 +1,629 @@
+package connector
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+func testConfig(t *testing.T, model string) Config {
+	var cfg Config
+
+	cfg.Feishu = FeishuConfig{AppID: "cli_a", AppSecret: "s3cret", VerificationToken: "vtok", Project: "demo", AllowedUsers: []string{"ou_a"}, Approvers: []string{"ou_app"}}
+	// An empty model really means Model is nil, so the fixture exercises the
+	// model-disabled path instead of a shell that echoes nothing.
+	if model != "" {
+		cfg.setModel(t, draftScript(model))
+	}
+	return cfg
+}
+
+// newTestServer starts a real HTTP server over the intake handler.
+func newTestServer(t *testing.T, mutate func(*mockDesk), model string) *httptest.Server {
+	t.Helper()
+	desk := newMockDesk()
+	if mutate != nil {
+		mutate(desk)
+	}
+	if model == "" {
+		model = `目标分支？`
+	}
+	h, err := New(desk, testConfig(t, model))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// client is a cookie-preserving test client for one browser user.
+type client struct {
+	t    *testing.T
+	url  string
+	http *http.Client
+}
+
+func newClient(t *testing.T, srv *httptest.Server) *client {
+	return &client{t: t, url: srv.URL, http: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+}
+
+func (c *client) do(method, path, contentType, body string, basicUser string) (*http.Response, []byte) {
+	c.t.Helper()
+	var rd *strings.Reader
+	if body == "" {
+		rd = strings.NewReader("")
+	} else {
+		rd = strings.NewReader(body)
+	}
+	req, err := http.NewRequest(method, c.url+path, rd)
+	if err != nil {
+		c.t.Fatalf("request: %v", err)
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	if basicUser != "" {
+		req.SetBasicAuth(basicUser, "pw")
+	}
+	res, err := c.http.Do(req)
+	if err != nil {
+		c.t.Fatalf("do %s %s: %v", method, path, err)
+	}
+	defer res.Body.Close()
+	var buf bytes.Buffer
+	buf.ReadFrom(res.Body)
+	return res, buf.Bytes()
+}
+
+func TestConsoleServed(t *testing.T) {
+	srv := newTestServer(t, nil, "")
+	res, body := newClient(t, srv).do("GET", "/", "", "", "")
+	if res.StatusCode != 200 {
+		t.Fatalf("status %d", res.StatusCode)
+	}
+	if !strings.Contains(string(body), "ClickVibe 控制台") {
+		t.Fatal("console title missing")
+	}
+	if ct := res.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
+		t.Fatalf("content type %q", ct)
+	}
+	// Parent keeps /api/v1/exec/: intake must not route it.
+	res, _ = newClient(t, srv).do("GET", "/api/v1/exec/tasks", "", "", "")
+	if res.StatusCode != 404 {
+		t.Fatalf("exec path must 404, got %d", res.StatusCode)
+	}
+}
+
+func TestIdentityBasicVsCookie(t *testing.T) {
+	srv := newTestServer(t, nil, "")
+	c := newClient(t, srv)
+	res, _ := c.do("GET", "/api/projects", "", "", "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("basic status %d", res.StatusCode)
+	}
+	// Anonymous browser gets an HttpOnly sid cookie.
+	res, _ = c.do("GET", "/api/projects", "", "", "")
+	var sid *http.Cookie
+	for _, ck := range res.Cookies() {
+		if ck.Name == sidCookie {
+			sid = ck
+		}
+	}
+	if sid == nil || !sid.HttpOnly {
+		t.Fatalf("expected HttpOnly sid cookie, got %v", res.Cookies())
+	}
+	if sid.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("cookie must be SameSite=Strict, got %v", sid.SameSite)
+	}
+	// The test model answers with a question, so alice ends up with a
+	// conversation; the anonymous sid user must not see it.
+	body, _ := json.Marshal(map[string]any{"project": "demo", "text": "需求"})
+	resTalk, rawTalk := c.do("POST", "/api/conversations/talk", "application/json", string(body), "alice")
+	if resTalk.StatusCode != 200 {
+		t.Fatalf("alice talk failed: %d %s", resTalk.StatusCode, rawTalk)
+	}
+	res, raw := c.do("GET", "/api/conversations", "", "", "alice")
+	var aliceOut struct {
+		Conversations []ConvView `json:"conversations"`
+	}
+	if err := json.Unmarshal(raw, &aliceOut); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(aliceOut.Conversations) == 0 {
+		t.Fatal("alice should see her conversation")
+	}
+	c2 := newClient(t, srv)
+	res2, raw2 := c2.do("GET", "/api/conversations", "", "", "")
+	if res2.StatusCode != 200 {
+		t.Fatalf("sid user status %d", res2.StatusCode)
+	}
+	var sidOut struct {
+		Conversations []ConvView `json:"conversations"`
+	}
+	json.Unmarshal(raw2, &sidOut)
+	for _, conv := range sidOut.Conversations {
+		for _, a := range aliceOut.Conversations {
+			if conv.ID == a.ID {
+				t.Fatalf("sid user must not see alice's conversation %s", a.ID)
+			}
+		}
+	}
+}
+
+func TestTalkAndConfirmViaHTTP(t *testing.T) {
+	var createCalls int
+	desk := newMockDesk()
+	desk.addItem("demo", protocol.Item{Issue: protocol.Issue{ID: "d1", Title: "登录超时修复记录"}})
+	desk.createHook = func() { createCalls++ }
+	srv := newTestServer(t, func(d *mockDesk) {
+		d.items = desk.items
+		d.projects = desk.projects
+		d.createHook = desk.createHook
+	}, `{"title":"修复登录超时","body":"## Goal","duplicates":["d1"]}`)
+	// Point the hook at our local counter.
+	desk.createHook = func() { createCalls++ }
+	d := desk
+	_ = d
+	c := newClient(t, srv)
+	body, _ := json.Marshal(map[string]any{"project": "demo", "text": "登录超时需要修复"})
+	res, raw := c.do("POST", "/api/conversations/talk", "application/json", string(body), "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("talk status %d body %s", res.StatusCode, raw)
+	}
+	var turn Turn
+	if err := json.Unmarshal(raw, &turn); err != nil {
+		t.Fatalf("decode turn: %v", err)
+	}
+	if turn.Draft == nil || turn.Draft.Version != 1 || len(turn.Draft.Duplicates) != 1 {
+		t.Fatalf("unexpected turn %+v", turn)
+	}
+
+	// Confirm without ack → 409.
+	cbody, _ := json.Marshal(map[string]any{"conversation_id": turn.ConversationID, "version": 1})
+	res, _ = c.do("POST", "/api/conversations/confirm", "application/json", string(cbody), "alice")
+	if res.StatusCode != 409 {
+		t.Fatalf("unacked confirm must 409, got %d", res.StatusCode)
+	}
+
+	// Acknowledged confirm → issue.
+	cbody, _ = json.Marshal(map[string]any{"conversation_id": turn.ConversationID, "version": 1, "ack": []string{"d1"}})
+	res, raw = c.do("POST", "/api/conversations/confirm", "application/json", string(cbody), "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("confirm status %d body %s", res.StatusCode, raw)
+	}
+	// Double click: same request again → same issue, still one create.
+	res, raw = c.do("POST", "/api/conversations/confirm", "application/json", string(cbody), "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("repeat confirm status %d", res.StatusCode)
+	}
+	if createCalls != 1 {
+		t.Fatalf("expected one desk create, got %d", createCalls)
+	}
+	var out struct {
+		Issue protocol.Issue `json:"issue"`
+	}
+	json.Unmarshal(raw, &out)
+	if out.Issue.ID == "" {
+		t.Fatal("missing issue id")
+	}
+}
+
+func TestHTTPGuards(t *testing.T) {
+	srv := newTestServer(t, nil, "")
+	c := newClient(t, srv)
+	body := `{"project":"demo","title":"t","body":"b"}`
+	// Wrong content type → 415.
+	res, _ := c.do("POST", "/api/issues", "text/plain", body, "alice")
+	if res.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("content-type must 415, got %d", res.StatusCode)
+	}
+	// Cross-site Origin → 403.
+	req, _ := http.NewRequest("POST", c.url+"/api/issues", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "https://evil.example")
+	req.SetBasicAuth("alice", "pw")
+	res2, err := c.http.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2.Body.Close()
+	if res2.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-site origin must 403, got %d", res2.StatusCode)
+	}
+	// Sec-Fetch-Site cross-site → 403.
+	req, _ = http.NewRequest("POST", c.url+"/api/issues", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	req.SetBasicAuth("alice", "pw")
+	res3, err := c.http.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res3.Body.Close()
+	if res3.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-site fetch must 403, got %d", res3.StatusCode)
+	}
+	// Body over the cap → 413 from MaxBytesReader.
+	huge := `{"project":"demo","title":"t","body":"` + strings.Repeat("长", 1<<21) + `"}`
+	res4, raw := c.do("POST", "/api/issues", "application/json", huge, "alice")
+	if res4.StatusCode == 200 {
+		t.Fatalf("oversized body must fail, got %s", raw)
+	}
+}
+
+func TestDirectCreateAndGuards(t *testing.T) {
+	srv := newTestServer(t, nil, "")
+	c := newClient(t, srv)
+	body := `{"project":"demo","title":"标题","body":"正文"}`
+	res, raw := c.do("POST", "/api/issues", "application/json", body, "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("create status %d body %s", res.StatusCode, raw)
+	}
+	res2, raw2 := c.do("POST", "/api/issues", "application/json", body, "alice")
+	if res2.StatusCode != 200 || !bytes.Equal(bytes.TrimSpace(raw), bytes.TrimSpace(raw2)) {
+		t.Fatalf("repeat create must be idempotent:\n%s\n%s", raw, raw2)
+	}
+	// Missing fields → 400.
+	res3, _ := c.do("POST", "/api/issues", "application/json", `{"project":"demo"}`, "alice")
+	if res3.StatusCode != 400 {
+		t.Fatalf("invalid create must 400, got %d", res3.StatusCode)
+	}
+}
+
+func TestActionsApproveUsesActualHead(t *testing.T) {
+	desk := newMockDesk()
+	head := "abc123def456"
+	desk.addItem("demo", protocol.Item{
+		Status: "approval",
+		Issue:  protocol.Issue{ID: "d1", Title: "t"},
+		PR:     protocol.PR{ID: "pr1", Branch: "cv/d1", Head: head, Base: "bas"},
+	})
+	h, err := New(desk, testConfig(t, ""))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	c := newClient(t, srv)
+	// Approve passes the head the console showed; server verifies it against
+	// the desk's actual candidate head.
+	body, _ := json.Marshal(map[string]any{"project": "demo", "issue": "d1", "action": "approve", "head": head})
+	res, raw := c.do("POST", "/api/actions", "application/json", string(body), "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("approve status %d body %s", res.StatusCode, raw)
+	}
+	if len(desk.acts) != 1 || desk.acts[0].Head != head {
+		t.Fatalf("approve must pass actual head, got %+v", desk.acts)
+	}
+	// Reply without text → 400.
+	body2, _ := json.Marshal(map[string]any{"project": "demo", "issue": "d1", "action": "reply"})
+	res2, _ := c.do("POST", "/api/actions", "application/json", string(body2), "alice")
+	if res2.StatusCode != 400 {
+		t.Fatalf("reply without text must 400, got %d", res2.StatusCode)
+	}
+	// Unknown action → 400.
+	body3, _ := json.Marshal(map[string]any{"project": "demo", "issue": "d1", "action": "merge"})
+	res3, _ := c.do("POST", "/api/actions", "application/json", string(body3), "alice")
+	if res3.StatusCode != 400 {
+		t.Fatalf("unknown action must 400, got %d", res3.StatusCode)
+	}
+}
+
+func TestActionsApproveRejectsStaleOrMissingHead(t *testing.T) {
+	desk := newMockDesk()
+	head := "abc123def456"
+	desk.addItem("demo", protocol.Item{
+		Status: "approval",
+		Issue:  protocol.Issue{ID: "d1", Title: "t"},
+		PR:     protocol.PR{ID: "pr1", Branch: "cv/d1", Head: head, Base: "bas"},
+	})
+	for name, sent := range map[string]string{"missing": "", "stale": "old000aaa111", "padded": head + "x"} {
+		h, err := New(desk, testConfig(t, ""))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		srv := httptest.NewServer(h)
+		c := newClient(t, srv)
+		body, _ := json.Marshal(map[string]any{"project": "demo", "issue": "d1", "action": "approve", "head": sent})
+		res, raw := c.do("POST", "/api/actions", "application/json", string(body), "alice")
+		if res.StatusCode != http.StatusConflict {
+			t.Fatalf("%s head: must 409, got %d body %s", name, res.StatusCode, raw)
+		}
+		if len(desk.acts) != 0 {
+			t.Fatalf("%s head: desk.Act must not run, got %+v", name, desk.acts)
+		}
+		srv.Close()
+	}
+}
+
+func TestContentTypeStrictAndTrailingJSON(t *testing.T) {
+	srv := newTestServer(t, nil, "")
+	c := newClient(t, srv)
+	body := `{"project":"demo","title":"t","body":"b"}`
+	// Parameters on the media type are fine.
+	res, _ := c.do("POST", "/api/issues", "application/json; charset=utf-8", body, "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("application/json with params must pass, got %d", res.StatusCode)
+	}
+	// Non-JSON media types are rejected even with a json-ish prefix.
+	res, _ = c.do("POST", "/api/issues", "application/jsonp", body, "alice")
+	if res.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("application/jsonp must 415, got %d", res.StatusCode)
+	}
+	// Trailing non-whitespace after the JSON value is rejected.
+	res, raw := c.do("POST", "/api/issues", "application/json", body+` {"x":1}`, "alice")
+	if res.StatusCode != 400 {
+		t.Fatalf("trailing JSON must 400, got %d body %s", res.StatusCode, raw)
+	}
+	// A stray closing bracket or brace after a valid value is also rejected:
+	// dec.More() alone accepts it as the start of the next value.
+	for _, suffix := range []string{"]", "}"} {
+		res, raw = c.do("POST", "/api/issues", "application/json", body+suffix, "alice")
+		if res.StatusCode != 400 {
+			t.Fatalf("trailing %q must 400, got %d body %s", suffix, res.StatusCode, raw)
+		}
+	}
+	// Trailing whitespace only is fine.
+	res, _ = c.do("POST", "/api/issues", "application/json", body+"\n\t ", "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("trailing whitespace must pass, got %d", res.StatusCode)
+	}
+	// Sec-Fetch-Site same-site (e.g. one subdomain to another) is refused.
+	req, _ := http.NewRequest("POST", c.url+"/api/issues", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Sec-Fetch-Site", "same-site")
+	req.SetBasicAuth("alice", "pw")
+	res2, err := c.http.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2.Body.Close()
+	if res2.StatusCode != http.StatusForbidden {
+		t.Fatalf("same-site fetch must 403, got %d", res2.StatusCode)
+	}
+}
+
+func TestIdentityPrefixesDoNotCollide(t *testing.T) {
+	srv := newTestServer(t, nil, "")
+	// alice via Basic creates a conversation.
+	c := newClient(t, srv)
+	body, _ := json.Marshal(map[string]any{"project": "demo", "text": "需求"})
+	res, raw := c.do("POST", "/api/conversations/talk", "application/json", string(body), "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("talk: %s", raw)
+	}
+	var turn Turn
+	json.Unmarshal(raw, &turn)
+	// The same name via Bearer is a different identity key.
+	req, _ := http.NewRequest("GET", c.url+"/api/conversations/"+turn.ConversationID, nil)
+	req.Header.Set("Authorization", "Bearer alice")
+	res2, err := c.http.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2.Body.Close()
+	if res2.StatusCode != 403 {
+		t.Fatalf("bearer alice must not read basic alice's conversation, got %d", res2.StatusCode)
+	}
+	// Basic alice still reads her own conversation.
+	res3, _ := c.do("GET", "/api/conversations/"+turn.ConversationID, "", "", "alice")
+	if res3.StatusCode != 200 {
+		t.Fatalf("owner must keep access, got %d", res3.StatusCode)
+	}
+	// An anonymous sid user is a third identity.
+	res4, _ := newClient(t, srv).do("GET", "/api/conversations/"+turn.ConversationID, "", "", "")
+	if res4.StatusCode != 403 {
+		t.Fatalf("sid user must not read basic alice's conversation, got %d", res4.StatusCode)
+	}
+}
+
+func TestTalkAttachmentLimits(t *testing.T) {
+	srv := newTestServer(t, nil, "")
+	c := newClient(t, srv)
+	mk := func(n int, name, ref string) string {
+		atts := make([]map[string]string, n)
+		for i := range atts {
+			atts[i] = map[string]string{"name": name, "ref": ref}
+		}
+		b, _ := json.Marshal(map[string]any{"project": "demo", "text": "需求", "attachments": atts})
+		return string(b)
+	}
+	res, _ := c.do("POST", "/api/conversations/talk", "application/json", mk(11, "a", "https://e/x"), "alice")
+	if res.StatusCode != 400 {
+		t.Fatalf("over-count attachments must 400, got %d", res.StatusCode)
+	}
+	res, _ = c.do("POST", "/api/conversations/talk", "application/json", mk(1, strings.Repeat("名", 201), "https://e/x"), "alice")
+	if res.StatusCode != 400 {
+		t.Fatalf("over-long attachment name must 400, got %d", res.StatusCode)
+	}
+	res, _ = c.do("POST", "/api/conversations/talk", "application/json", mk(1, "a", "https://e/"+strings.Repeat("r", 2000)), "alice")
+	if res.StatusCode != 400 {
+		t.Fatalf("over-long attachment ref must 400, got %d", res.StatusCode)
+	}
+	res, _ = c.do("POST", "/api/conversations/talk", "application/json", mk(2, "a", "https://e/x"), "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("valid attachments must pass, got %d", res.StatusCode)
+	}
+}
+
+func TestConfirmReuseDuplicate(t *testing.T) {
+	var createCalls int
+	desk := newMockDesk()
+	desk.addItem("demo", protocol.Item{Issue: protocol.Issue{ID: "d1", Title: "登录超时修复记录"}})
+	srv := newTestServer(t, func(d *mockDesk) {
+		d.items = desk.items
+		d.projects = desk.projects
+		d.createHook = func() { createCalls++ }
+	}, `{"title":"修复登录超时","body":"## Goal","duplicates":["d1"]}`)
+	c := newClient(t, srv)
+	body, _ := json.Marshal(map[string]any{"project": "demo", "text": "登录超时需要修复"})
+	res, raw := c.do("POST", "/api/conversations/talk", "application/json", string(body), "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("talk: %s", raw)
+	}
+	var turn Turn
+	json.Unmarshal(raw, &turn)
+	if turn.Draft == nil || len(turn.Draft.Duplicates) != 1 {
+		t.Fatalf("expected one duplicate, got %+v", turn.Draft)
+	}
+	// Reuse adopts the existing issue without a desk create.
+	cbody, _ := json.Marshal(map[string]any{
+		"conversation_id": turn.ConversationID, "version": turn.Draft.Version, "reuse": "d1",
+	})
+	res, raw = c.do("POST", "/api/conversations/confirm", "application/json", string(cbody), "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("reuse confirm status %d body %s", res.StatusCode, raw)
+	}
+	var out struct {
+		Issue protocol.Issue `json:"issue"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if out.Issue.ID != "d1" {
+		t.Fatalf("reuse must return the adopted issue, got %+v", out.Issue)
+	}
+	if createCalls != 0 {
+		t.Fatalf("reuse must not create, got %d creates", createCalls)
+	}
+}
+
+func TestProjectsModelEnabled(t *testing.T) {
+	mk := func(model string) *httptest.Server {
+		h, err := New(newMockDesk(), testConfig(t, model))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		srv := httptest.NewServer(h)
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	var out struct {
+		ModelEnabled bool `json:"model_enabled"`
+	}
+	res, raw := newClient(t, mk(`{"title":"t","body":"b"}`)).do("GET", "/api/projects", "", "", "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("status %d", res.StatusCode)
+	}
+	json.Unmarshal(raw, &out)
+	if !out.ModelEnabled {
+		t.Fatal("model configured must report model_enabled=true")
+	}
+	res, raw = newClient(t, mk("")).do("GET", "/api/projects", "", "", "alice")
+	json.Unmarshal(raw, &out)
+	if out.ModelEnabled {
+		t.Fatal("model unset must report model_enabled=false")
+	}
+}
+
+func TestLogsExportAndPosts(t *testing.T) {
+	desk := newMockDesk()
+	desk.events = []protocol.Event{{ID: "e1", Time: time.Now().Format(time.RFC3339Nano), Agent: "lead", Role: "lead", Kind: "progress", Text: "开始实现"}}
+	desk.posts = []protocol.Post{{BoardRequest: protocol.BoardRequest{ID: "p1", Agent: "worker-1", Role: "worker", Text: "进度同步"}, Time: time.Now().Format(time.RFC3339Nano), Project: "demo"}}
+	srv := newTestServer(t, func(d *mockDesk) {
+		d.events = desk.events
+		d.posts = desk.posts
+	}, "")
+	c := newClient(t, srv)
+	res, raw := c.do("GET", "/api/logs?project=demo&issue=", "", "", "alice")
+	if res.StatusCode != 200 || !strings.Contains(string(raw), "开始实现") {
+		t.Fatalf("logs status %d body %s", res.StatusCode, raw)
+	}
+	res, raw = c.do("GET", "/api/logs/export?project=demo&issue=", "", "", "alice")
+	if res.StatusCode != 200 || !strings.Contains(string(raw), "开始实现") {
+		t.Fatalf("export status %d", res.StatusCode)
+	}
+	if cd := res.Header.Get("Content-Disposition"); !strings.Contains(cd, "attachment") {
+		t.Fatalf("export must be an attachment, got %q", cd)
+	}
+	res, raw = c.do("GET", "/api/posts?q=", "", "", "alice")
+	if res.StatusCode != 200 || !strings.Contains(string(raw), "进度同步") {
+		t.Fatalf("posts status %d body %s", res.StatusCode, raw)
+	}
+}
+
+func TestCrossUserConversationIsolation(t *testing.T) {
+	var convID string
+	// A fake model so the talk creates a draft.
+	srv := newTestServer(t, nil, "")
+	c := newClient(t, srv)
+	body, _ := json.Marshal(map[string]any{"project": "demo", "text": "需求"})
+	res, raw := c.do("POST", "/api/conversations/talk", "application/json", string(body), "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("talk status %d body %s", res.StatusCode, raw)
+	}
+	var turn Turn
+	json.Unmarshal(raw, &turn)
+	convID = turn.ConversationID
+	// bob (another Basic user) cannot see or confirm it.
+	resBob, _ := c.do("GET", "/api/conversations/"+convID, "", "", "bob")
+	if resBob.StatusCode != 403 {
+		t.Fatalf("bob read must 403, got %d", resBob.StatusCode)
+	}
+	cbody, _ := json.Marshal(map[string]any{"conversation_id": convID, "version": 1})
+	res3, _ := c.do("POST", "/api/conversations/confirm", "application/json", string(cbody), "bob")
+	if res3.StatusCode != 403 {
+		t.Fatalf("bob confirm must 403, got %d", res3.StatusCode)
+	}
+	// Draft v1 confirmable by alice once the model question round tripped.
+	// The default test model returns a question, so no draft exists yet —
+	// confirm must report 409 missing version, not a crash.
+	res4, _ := c.do("POST", "/api/conversations/confirm", "application/json", string(cbody), "alice")
+	if res4.StatusCode != 409 {
+		t.Fatalf("alice confirm without draft must 409, got %d", res4.StatusCode)
+	}
+}
+
+func TestPersistenceAcrossRestart(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	desk := newMockDesk()
+	cfg := testConfig(t, `{"title":"T1","body":"B1"}`)
+	cfg.DataDir = dir
+	h1, err := New(desk, cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	srv1 := httptest.NewServer(h1)
+	t.Cleanup(srv1.Close)
+	c1 := newClient(t, srv1)
+	body, _ := json.Marshal(map[string]any{"project": "demo", "text": "需求"})
+	res, raw := c1.do("POST", "/api/conversations/talk", "application/json", string(body), "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("talk: %s", raw)
+	}
+	var turn Turn
+	json.Unmarshal(raw, &turn)
+	cbody, _ := json.Marshal(map[string]any{"conversation_id": turn.ConversationID, "version": 1})
+	res, _ = c1.do("POST", "/api/conversations/confirm", "application/json", string(cbody), "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("confirm failed")
+	}
+
+	// Simulated restart: same desk & config, fresh handler.
+	h2, err := New(desk, cfg)
+	if err != nil {
+		t.Fatalf("New2: %v", err)
+	}
+	srv2 := httptest.NewServer(h2)
+	t.Cleanup(srv2.Close)
+	c2 := newClient(t, srv2)
+	res, raw = c2.do("GET", "/api/conversations/"+turn.ConversationID, "", "", "alice")
+	if res.StatusCode != 200 || !strings.Contains(string(raw), turn.ConversationID) {
+		t.Fatalf("conversation lost after restart: %d %s", res.StatusCode, raw)
+	}
+	res, _ = c2.do("POST", "/api/conversations/confirm", "application/json", string(cbody), "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("confirm after restart must stay idempotent, got %d", res.StatusCode)
+	}
+	if len(desk.created) != 1 {
+		t.Fatalf("expected one create total, got %d", len(desk.created))
+	}
+}

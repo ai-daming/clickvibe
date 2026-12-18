@@ -1,0 +1,152 @@
+package server
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+const execPath = "/api/v1/exec/"
+
+func matches(got, want string) bool {
+	return want != "" && subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+}
+func (s *Server) Handler(secret, user, password string, desk http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc(execPath, func(w http.ResponseWriter, r *http.Request) {
+		if secret == "" || !matches(r.Header.Get("Authorization"), "Bearer "+secret) {
+			http.Error(w, "execution authentication required", 401)
+			return
+		}
+		if r.Method != "POST" {
+			http.Error(w, "POST required", 405)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 16<<20)
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		decode := func(dst any) error {
+			if err := dec.Decode(dst); err != nil {
+				return errors.New("invalid execution request")
+			}
+			if dec.Decode(new(any)) != io.EOF {
+				return errors.New("trailing payload")
+			}
+			return nil
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
+		defer cancel()
+		key := r.Header.Get("X-ClickVibe-Claim")
+		var response any = struct{}{}
+		var e error
+		switch strings.TrimPrefix(r.URL.Path, execPath) {
+		case "claim":
+			var j p.Job
+			j, e = s.Claim(ctx)
+			if e == nil && j.Claim == "" {
+				w.WriteHeader(204)
+				return
+			}
+			response = j
+		case "base":
+			response, e = s.base(ctx, key)
+		case "comments":
+			response, e = s.comments(ctx, key)
+		case "comment":
+			var v p.Comment
+			if e = decode(&v); e == nil {
+				v.NeedsInput = r.URL.Query().Get("needs_input") == "1"
+				e = s.leadComment(ctx, key, v)
+			}
+		case "feedback":
+			response, e = s.feedback(ctx, key)
+		case "tick":
+			_, e = s.current(key, true)
+		case "event":
+			var v p.Event
+			if e = decode(&v); e == nil {
+				e = s.Log(ctx, key, v)
+			}
+		case "board":
+			var v p.BoardRequest
+			if e = decode(&v); e == nil {
+				response, e = s.Board(ctx, key, v)
+			}
+		case "result":
+			var v p.Result
+			if e = decode(&v); e == nil {
+				e = s.Finish(ctx, key, v)
+			}
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		if e != nil {
+			code := http.StatusUnprocessableEntity
+			if errors.Is(e, ErrStale) {
+				code = http.StatusConflict
+			}
+			http.Error(w, Safe(e), code)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(response)
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/feishu/webhook" {
+			u, pw, ok := r.BasicAuth()
+			if !ok || !matches(u, user) || !matches(pw, password) {
+				w.Header().Set("WWW-Authenticate", `Basic realm="ClickVibe", charset="UTF-8"`)
+				http.Error(w, "console authentication required", 401)
+				return
+			}
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/logs/artifact" {
+			s.downloadArtifact(w, r)
+			return
+		}
+		desk.ServeHTTP(w, r)
+	})
+	return mux
+}
+
+func (s *Server) artifactDir(project, issue string) string {
+	return filepath.Join(s.root, "artifacts", hash(project, issue))
+}
+
+// Served through the same authenticated console as the corresponding log.
+func (s *Server) downloadArtifact(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	project, issue, digest := q.Get("project"), q.Get("issue"), q.Get("digest")
+	_, ok := s.projects[project]
+	if _, err := hex.DecodeString(digest); !ok || issue == "" || len(digest) != 64 || err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	f, err := os.OpenInRoot(s.artifactDir(project, issue), digest)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Disposition", "attachment")
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	http.ServeContent(w, r, digest, info.ModTime(), f)
+}

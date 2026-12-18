@@ -2,75 +2,53 @@ name: CI
 
 on:
   push:
-    branches: [main, v2]
+    branches: [dev, main]
+    paths: &app_paths
+      - 'apps/**'
+      - '!apps/**/*.md'
+      - 'apps/internal/intake/issue-contract.md'
+      - 'docs/issue-contract.md'
+      - '.github/workflows/ci.yml'
+      - 'scripts/sync-embedded-protocols.sh'
   pull_request:
+    paths: *app_paths
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  apps-web-console:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        with:
-          package_json_file: apps/web-console/package.json
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
-          cache-dependency-path: apps/web-console/pnpm-lock.yaml
-      - run: pnpm --dir apps/web-console install --frozen-lockfile
-      - run: pnpm --dir apps/web-console check
-      - run: pnpm --dir apps/web-console build
-
-  apps-daemon:
+  apps:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: apps/daemon
+        working-directory: apps
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-go@v6
         with:
-          go-version-file: apps/daemon/go.mod
-          cache-dependency-path: apps/daemon/go.sum
-      - name: Restore daemon shard build cache
-        id: daemon-build-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.cache/go-build
-          key: daemon-shards-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/daemon/go.mod', 'apps/daemon/go.sum') }}
-      - name: Vet, test in 12 parallel lanes, and build
+          go-version-file: apps/go.mod
+          cache: true
+          cache-dependency-path: apps/go.sum
+      - name: Vet, build, and test
+        shell: bash
         run: |
-          go vet ./... &
-          vet_pid=$!
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$RUNNER_TEMP/clickvibe-daemon" ./cmd/clickvibe-daemon &
-          build_pid=$!
           status=0
-          python3 ../../.github/scripts/daemon-test-shards.py \
-            --fixture "$RUNNER_TEMP/clickvibe-daemon-fixture" || status=1
-          wait "$vet_pid" || status=1
-          wait "$build_pid" || status=1
-          exit "$status"
-      - name: Save daemon shard build cache
-        if: ${{ !cancelled() && steps.daemon-build-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.cache/go-build
-          key: ${{ steps.daemon-build-cache.outputs.cache-primary-key }}
 
-  apps-feishu-bridge:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: apps/feishu-bridge
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: apps/feishu-bridge/go.mod
-          cache-dependency-path: apps/feishu-bridge/go.sum
-      - run: go vet ./...
-      - run: go test -race -count=1 ./...
-      - run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/clickvibe-feishu
+          cmp ../docs/issue-contract.md internal/intake/issue-contract.md
+
+          (go vet ./... && ./build.sh) &
+          vet_build_pid=$!
+
+          (go list ./cmd/... ./internal/... | grep -v '/internal/host' | xargs go test -race -timeout 240s) &
+          core_tests_pid=$!
+
+          go test -timeout 240s ./internal/host/... ./integration &
+          host_integration_tests_pid=$!
+
+          wait "$vet_build_pid" || status=1
+          wait "$core_tests_pid" || status=1
+          wait "$host_integration_tests_pid" || status=1
+          exit "$status"

@@ -1,6 +1,8 @@
 # ClickVibe 热部署、热升级与节点动态配置架构设计
 
-> **文档定位**：`apps/daemon` 与 `apps/feishu-bridge` 的零中断热升级（Detached Runner + Re-attach）、节点级配置热更新（含 `max_concurrent_tasks`）、优雅排空（Drain）及跨平台 OS 抽象设计规格书。
+> 本文记录 v1.x 设计，旧版源码路径相对于 [main 分支的 apps 目录](https://github.com/ai-daming/clickvibe/tree/main/apps)。
+
+> **文档定位**：`daemon` 与 `feishu-bridge` 的零中断热升级（Detached Runner + Re-attach）、节点级配置热更新（含 `max_concurrent_tasks`）、优雅排空（Drain）及跨平台 OS 抽象设计规格书。
 >
 > **关联文档**：[daemon.md](./daemon.md) · [actor-orchestration.md](./actor-orchestration.md) · [feishu-bridge.md](./feishu-bridge.md) · [issue-contract.md](../issue-contract.md)
 
@@ -10,9 +12,9 @@
 
 引入热升级之前，部署新版 `clickvibe-daemon` 存在 4 个互相耦合的运维痛点：
 
-1. **队列持续有单时永远等不到空闲窗口**：[scheduler/dispatch.go](../../apps/daemon/internal/scheduler/dispatch.go) 只要有空闲槽位就会在 250ms 内立即领走下一个 `queued` 任务，人工无法在不杀进程的前提下等待自然空闲。
-2. **控制面与执行面生死绑定**：[main.go](../../apps/daemon/cmd/clickvibe-daemon/main.go) 收到 `SIGTERM` 后立刻取消根 `ctx` 掐断所有运行中的 Lead / Worker / Reviewer，且 [clickvibe-daemon.service](../../apps/daemon/deploy/clickvibe-daemon.service) 配置了 `KillMode=mixed`，systemd 会连子进程组一并终止。
-3. **无副作用阶段被误判进 `reconcile`**：[recovery/recovery.go](../../apps/daemon/internal/recovery/recovery.go) 在启动恢复时将 `reviewing` 与 `merging` 一并转入 `reconcile` 等待人工确认，即使 Reviewer 运行在一次性 detached worktree 中且没有任何远端写副作用（`pending_effect == ""`）。
+1. **队列持续有单时永远等不到空闲窗口**：`daemon/internal/scheduler/dispatch.go` 只要有空闲槽位就会在 250ms 内立即领走下一个 `queued` 任务，人工无法在不杀进程的前提下等待自然空闲。
+2. **控制面与执行面生死绑定**：`daemon/cmd/clickvibe-daemon/main.go` 收到 `SIGTERM` 后立刻取消根 `ctx` 掐断所有运行中的 Lead / Worker / Reviewer，且 `daemon/deploy/clickvibe-daemon.service` 配置了 `KillMode=mixed`，systemd 会连子进程组一并终止。
+3. **无副作用阶段被误判进 `reconcile`**：`daemon/internal/recovery/recovery.go` 在启动恢复时将 `reviewing` 与 `merging` 一并转入 `reconcile` 等待人工确认，即使 Reviewer 运行在一次性 detached worktree 中且没有任何远端写副作用（`pending_effect == ""`）。
 4. **节点级配置修改与数据库迁移依赖人工停机窗口**：修改 `max_concurrent_tasks` 必须重启 Daemon；Daemon 与 Feishu Bridge 的 SQLite 迁移前缺乏自动快照备份机制。
 
 ---
@@ -49,7 +51,7 @@
 
 ## 4. 跨平台 OS 抽象层（`internal/sysproc`）
 
-将当前散落在 `store/`、`runner/`、`recovery/`、`worker/` 中的 `syscall.*` 统一收口到 `apps/daemon/internal/sysproc`（初期实现 `linux` 与 `darwin` 两个目标平台）：
+将当前散落在 `store/`、`runner/`、`recovery/`、`worker/` 中的 `syscall.*` 统一收口到 `daemon/internal/sysproc`（初期实现 `linux` 与 `darwin` 两个目标平台）：
 
 | 抽象能力 | Linux 实现 | macOS (`darwin`) 实现 | 备注 |
 |---|---|---|---|
@@ -165,7 +167,7 @@ sequenceDiagram
 
 ## 7. `cv-worker` 抗闪断持久化
 
-当前 [worker/manager.go](../../apps/daemon/internal/worker/manager.go) 在启动时使用 `os.MkdirTemp("", "cv-worker-")` 创建临时目录并在退出时删除，这会导致存活的 Lead 在 Daemon 重启后无法调用 `cv-worker`。改造如下：
+当前 `daemon/internal/worker/manager.go` 在启动时使用 `os.MkdirTemp("", "cv-worker-")` 创建临时目录并在退出时删除，这会导致存活的 Lead 在 Daemon 重启后无法调用 `cv-worker`。改造如下：
 
 1. **固定可执行入口**：`cv-worker` 软链放在固定路径（如 `<state_dir>/runtime/bin/cv-worker -> /opt/clickvibe/bin/clickvibe-daemon`），不再每次启动生成随机临时目录，也不在 Daemon 退出时删除。
 2. **任务级控制通道持久化**：
@@ -181,7 +183,7 @@ sequenceDiagram
 ## 8. 节点级热配置（`max_concurrent_tasks`）与优雅排空（Drain）
 
 ### 8.1 动态调度容量
-- 将 [service/runtime.go](../../apps/daemon/internal/service/runtime.go) 与 [scheduler/dispatch.go](../../apps/daemon/internal/scheduler/dispatch.go) 中静态传入的 `capacity int` 改为动态读取（并发安全的 `NodeConfig` / `EffectiveCapacity() int`）。
+- 将 `daemon/internal/service/runtime.go` 与 `daemon/internal/scheduler/dispatch.go` 中静态传入的 `capacity int` 改为动态读取（并发安全的 `NodeConfig` / `EffectiveCapacity() int`）。
 - 支持两种热更新方式（均无需重启 Daemon）：
   1. **Control API**：`PUT /api/v1/node/config`（支持 `max_concurrent_tasks` 校验 `> 0`，持久化到 SQLite `node_overrides` 表，与 `repo_overrides` 保持同构）。
   2. **信号重载**：`SIGHUP` 重新读取并校验 `config.json` 中允许热更新的节点级字段（校验失败则记录脱敏错误日志并保持原值不变，不影响运行中任务）。
@@ -229,7 +231,7 @@ Daemon SQLite 从 v14 逐级迁移到 v17。v15 新增 `lead_turn_inputs`、`lea
 ## 10. 宿主机服务配置与部署契约
 
 ### Linux（`systemd`）
-更新 [apps/daemon/deploy/clickvibe-daemon.service](../../apps/daemon/deploy/clickvibe-daemon.service)：
+更新 `daemon/deploy/clickvibe-daemon.service`：
 ```ini
 [Service]
 ExecStart=/opt/clickvibe/bin/clickvibe-daemon --config /etc/clickvibe/config.json
@@ -245,7 +247,7 @@ RestartSec=3
 - **仅重载配置（如改 `max_concurrent_tasks`）**：`systemctl reload clickvibe-daemon`
 
 ### macOS（`launchd`）
-新增 `apps/daemon/deploy/com.clickvibe.daemon.plist.example`：
+新增 `daemon/deploy/com.clickvibe.daemon.plist.example`：
 - 使用 `AbandonProcessGroup=true` 保留独立 Shim。原子替换后发送 `launchctl kill SIGTERM system/com.clickvibe.daemon`，确认旧 Daemon 退出，再执行 `launchctl kickstart system/com.clickvibe.daemon`。
 
 ---
@@ -282,4 +284,4 @@ flowchart TD
    - `merging` + `pending_effect="merge:..."` → 进入 `reconcile` 且仅展示合法恢复指令。
 6. **热调并发与 Drain 测试**：运行中将 `max_concurrent_tasks` 从 2 调到 4（立即领单），再从 4 调到 1（不杀运行中任务、不领新单）；开启 `drain` 后队列中任务不被领取。
 7. **SQLite 迁移自动热备测试**：旧版本库启动升级时自动生成 `.bak.<ts>` 且可用 `sqlite3` 校验完整；模拟只读目录导致备份失败时，启动报错且原库未被修改。
-8. **双端回归**：Linux + macOS 均通过 `cd apps/daemon && go test ./...` 与 `cd apps/feishu-bridge && go test ./...`（重点覆盖 macOS 104 字节 Unix Socket 路径约束）。
+8. **双端回归**：Linux + macOS 均通过 `cd daemon && go test ./...` 与 `cd feishu-bridge && go test ./...`（重点覆盖 macOS 104 字节 Unix Socket 路径约束）。

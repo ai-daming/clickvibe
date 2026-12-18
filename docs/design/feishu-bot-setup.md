@@ -1,6 +1,8 @@
 # 飞书机器人（`clickvibe-feishu`）开放平台配置与权限清单
 
-> 本文档列出 `apps/feishu-bridge` 运行与运维所需的**全部飞书开放平台应用能力、权限（Scopes）、事件订阅与一键批量导入 JSON**，新建机器人或迁移新租户时直接照此核对即可。
+> 本文记录 v1.x 设计，旧版源码路径相对于 [main 分支的 apps 目录](https://github.com/ai-daming/clickvibe/tree/main/apps)。
+
+> 本文档列出 `feishu-bridge` 运行与运维所需的**全部飞书开放平台应用能力、权限（Scopes）、事件订阅与一键批量导入 JSON**，新建机器人或迁移新租户时直接照此核对即可。
 
 ---
 

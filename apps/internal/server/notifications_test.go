@@ -1,0 +1,181 @@
+package server
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+func startEvent(id string) p.Event {
+	return p.Event{Agent: "team", Role: "system", Kind: "start", ID: id}
+}
+
+func nextNotice(t *testing.T, ch <-chan p.Comment) p.Comment {
+	t.Helper()
+	select {
+	case c := <-ch:
+		return c
+	case <-time.After(3 * time.Second):
+		t.Fatal("no notification")
+		return p.Comment{}
+	}
+}
+
+func TestActualTeamAndResultNotifications(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		s, f, pr, root := setup(t, manual)
+		ch := make(chan p.Comment, 8)
+		notify := func(i p.Item, c p.Comment) {
+			if i.Issue.ID == "opaque" && i.Project == pr.Name {
+				ch <- c
+			}
+		}
+		s.OnIssueMessage(notify)
+		j, r := ready(t, s)
+		ctx := t.Context()
+		item, e := s.Item(ctx, pr.Name, j.Issue.ID)
+		if e != nil || item.Status != "starting" || item.Reply() == "" {
+			t.Fatal(e, item)
+		}
+		if err := s.Log(ctx, j.Claim, p.Event{Role: "runner", Agent: "runner", ID: "node.start", Kind: "start"}); err != nil {
+			t.Fatal(err)
+		}
+		if len(ch) != 0 {
+			t.Fatal("announced on claim")
+		}
+		if err := s.Log(ctx, j.Claim, startEvent("team1")); err != nil {
+			t.Fatal(err)
+		}
+		a := nextNotice(t, ch)
+		if a.Role != "server" || !strings.Contains(a.Text, "开始干活") || !strings.Contains(a.Text, "#opaque") || strings.Contains(a.Text, "Ubuntu") {
+			t.Fatal(a)
+		}
+		restarted, err := New(root, []p.Project{pr}, map[string]p.Host{pr.Name: f}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s = restarted
+		s.OnIssueMessage(notify)
+		for _, id := range []string{"team1", "team2"} {
+			if err = s.Log(ctx, j.Claim, startEvent(id)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		item, e = s.Item(ctx, pr.Name, j.Issue.ID)
+		if e != nil || item.Status != "running" || item.Reply() != "" {
+			t.Fatal(item, e)
+		}
+		if err = s.Finish(ctx, j.Claim, r); err != nil {
+			t.Fatal(err)
+		}
+		b := nextNotice(t, ch)
+		if b.Role != "server" || !strings.Contains(b.Text, "#opaque") || !strings.Contains(b.Text, "执行结束") || a.RequestID == b.RequestID {
+			t.Fatal(b)
+		}
+		if manual && (!strings.Contains(b.Text, "等待批准") || strings.Contains(b.Text, "#opaque 已完成")) || !manual && !strings.Contains(b.Text, "已完成") {
+			t.Fatal(b)
+		}
+		if err = s.Finish(ctx, j.Claim, r); !errors.Is(err, ErrStale) {
+			t.Fatal(err)
+		}
+		if err = s.Log(ctx, j.Claim, startEvent("late")); err != nil {
+			t.Fatal(err)
+		}
+		if len(f.comments[j.Issue.ID]) != 0 || len(ch) > 0 {
+			t.Fatal("duplicated or published an internal notice")
+		}
+	}
+}
+func TestFailedStartAndStaleAction(t *testing.T) {
+	s, f, pr, _ := setup(t, false)
+	ctx := t.Context()
+	ch := make(chan p.Comment, 4)
+	s.OnIssueMessage(func(_ p.Item, c p.Comment) { ch <- c })
+	j, _ := s.Claim(ctx)
+	if e := s.Finish(ctx, j.Claim, p.Result{Status: "failed", Summary: "workspace not ready"}); e != nil {
+		t.Fatal(e)
+	}
+	note := nextNotice(t, ch)
+	if strings.Contains(note.Text, "开始干活") || !strings.Contains(note.Text, "workspace not ready") || !strings.Contains(note.Text, "答复") {
+		t.Fatal(note)
+	}
+	a := p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "resume", ExpectedStatus: "needs_input"}
+	if e := s.Act(ctx, a); e != nil {
+		t.Fatal(e)
+	}
+	j, _ = s.Claim(ctx)
+	if e := s.Act(ctx, a); e == nil || s.owner(pr.Name, j.Issue.ID) != j.Claim {
+		t.Fatal("old control revoked a new Team", e)
+	}
+	if err := s.Log(ctx, j.Claim, startEvent("started")); err != nil {
+		t.Fatal(err)
+	}
+	nextNotice(t, ch)
+	if e := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "pause"}); e != nil {
+		t.Fatal(e)
+	}
+	if got := nextNotice(t, ch); !strings.Contains(got.Text, "暂停") || f.merges != 0 {
+		t.Fatal(got)
+	}
+}
+
+func TestExpiredTeamCannotAnnounceOrDeliverAgain(t *testing.T) {
+	s, _, pr, _ := setup(t, false)
+	ctx := t.Context()
+	ch := make(chan p.Comment, 8)
+	s.OnIssueMessage(func(_ p.Item, c p.Comment) { ch <- c })
+	j, err := s.Claim(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Log(ctx, j.Claim, startEvent("live")); err != nil {
+		t.Fatal(err)
+	}
+	nextNotice(t, ch)
+	now := s.now().Add(ttl + time.Second)
+	s.now = func() time.Time { return now }
+	if it, err := s.Item(ctx, pr.Name, j.Issue.ID); err != nil || it.Status != "available" {
+		t.Fatal(it, err)
+	}
+	if got := nextNotice(t, ch); !strings.Contains(got.Text, "过期") || strings.Contains(got.Text, "已完成") {
+		t.Fatal(got)
+	}
+	if err = s.Log(ctx, j.Claim, startEvent("delayed")); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Finish(ctx, j.Claim, p.Result{Status: "failed"}); !errors.Is(err, ErrStale) {
+		t.Fatal(err)
+	}
+	other, err := s.Claim(ctx)
+	if err != nil || other.Claim == j.Claim {
+		t.Fatal(err, other)
+	}
+	if err = s.Log(ctx, other.Claim, startEvent("again")); err != nil {
+		t.Fatal(err)
+	}
+	if got := nextNotice(t, ch); !strings.Contains(got.Text, "开始干活") {
+		t.Fatal(got)
+	}
+}
+func TestReworkOfOldCandidateLeavesNewHeadInReview(t *testing.T) {
+	s, f, pr, _ := setup(t, true)
+	j, res := ready(t, s)
+	ctx := t.Context()
+	if err := s.Finish(ctx, j.Claim, res); err != nil {
+		t.Fatal(err)
+	}
+	a := p.Action{Action: "reply", ExpectedStatus: "approval", Project: pr.Name, Issue: j.Issue.ID, Text: "请继续改", Head: "old"}
+	if err := s.Act(ctx, a); err == nil {
+		t.Fatal("stale rework accepted")
+	}
+	if it, err := s.Item(ctx, pr.Name, j.Issue.ID); err != nil || it.Status != "approval" || it.PR.Head != res.Head || len(f.comments[a.Issue]) != 0 {
+		t.Fatal(err, it)
+	}
+	a.Head = res.Head
+	if err := s.Act(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+}

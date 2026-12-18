@@ -1,10 +1,12 @@
-# `apps/daemon` 架构重构设计：Actor + Mailbox + 全双工调度（废除 `cv-worker wait`）
+# `daemon` 架构重构设计：Actor + Mailbox + 全双工调度（废除 `cv-worker wait`）
+
+> 本文记录 v1.x 设计，旧版源码路径相对于 [main 分支的 apps 目录](https://github.com/ai-daming/clickvibe/tree/main/apps)。
 
 用户在飞书或 Web 直接与项目 Lead 讨论。启用 `require_spec` 时，由 Lead 在首次实施前完成[设计与验收记录](intake.md#规格交接与恢复)。分析不占用执行名额；等待用户答复不创建 Worker。首次派工固定规格代次，Lead 和 Reviewer 从存储读取同一份验收映射；按任务分工提供必要证据，不整体转发会话材料。派工后的补充仍走既有人工回复与 Lead 信箱。
 
 Reviewer 在独立检出目录核对冻结的提交。Codex 使用 `submit_review`，Claude Code 使用原生结构化结果，其他后端通过本轮的 `worker review` 命令提交审查结论和自然语言报告。Daemon 核对回执、实际 HEAD 和基线，恢复时按原回合的协议读取已有记录。已保存的历史审查可按原提交回放。旧回合没有正式提交通道且尚未保存结论时，需要重新审查。旧审查不能批准新的候选提交。
 
-> **文档定位**：`apps/daemon` 调度与执行层的“一步到位”重构规格书，替代 [daemon.md](./daemon.md) 中原有的“一次性进程 + `cv-worker wait` 同步阻塞 + `leadLease` 强杀”设计。\
+> **文档定位**：`daemon` 调度与执行层的“一步到位”重构规格书，替代 [daemon.md](./daemon.md) 中原有的“一次性进程 + `cv-worker wait` 同步阻塞 + `leadLease` 强杀”设计。\
 > **实施定位**：当前处于开发阶段、无历史包袱，不保留过渡态兼容层，直接按本规格一次性落地。
 
 ---
@@ -73,7 +75,7 @@ stateDiagram-v2
 
 ### 3.2 核心实体与 SQLite Schema
 
-在 `apps/daemon/internal/store/` 中引入持久化三层结构（保留现有 `tasks`、`attentions`、`api_events`；若 `control_api` / 看板依赖 Run Tree，由 `task_actors` + `actor_turns` 视图/查询承接）：
+在 `daemon/internal/store/` 中引入持久化三层结构（保留现有 `tasks`、`attentions`、`api_events`；若 `control_api` / 看板依赖 Run Tree，由 `task_actors` + `actor_turns` 视图/查询承接）：
 
 ```sql
 -- 1. 长会话 Actor（归属 Task，替代原 leadLease 内存态）
@@ -142,7 +144,7 @@ CREATE INDEX idx_mailbox_pending ON actor_mailbox (to_actor_id, status, id);
 
 ## 4. Runner 层：全双工 `SessionDriver` 协议
 
-彻底替换 `apps/daemon/internal/runner/agent.go` 中“一次性写入 stdin + EOF”的进程模型，统一抽象为全双工 `SessionDriver`。
+彻底替换 `daemon/internal/runner/agent.go` 中“一次性写入 stdin + EOF”的进程模型，统一抽象为全双工 `SessionDriver`。
 
 ### 4.1 统一 Go 接口
 
@@ -311,7 +313,7 @@ Worker mailbox 从 `pending` 原子移出。该检查位于驱动启动和 Pi �
 恢复检查继续适用。运行中的 Worker 仍由既有 `abort` 和 `close` 控制，已执行的 GitHub 写入
 仍由各自的读取核对日志处理。
 
-通过私有目录 IPC（沿用并升级 `apps/daemon/internal/worker/mailbox.go` 的 Task 级 endpoint，不再随单次 Lead 退出销毁）与 Daemon 通信。
+通过私有目录 IPC（沿用并升级 `daemon/internal/worker/mailbox.go` 的 Task 级 endpoint，不再随单次 Lead 退出销毁）与 Daemon 通信。
 
 ### 6.1 命令全集
 
@@ -394,7 +396,7 @@ Usage: cv-worker <command> [arguments]
 
 ## 8. 启动恢复（Crash Recovery）
 
-在 `apps/daemon/internal/recovery/recovery.go` 中：
+在 `daemon/internal/recovery/recovery.go` 中：
 1. Daemon 重启时扫描所有非终态 Task 下 `state='running'` 的 `task_actors`：
    - 用 `pid + process_start_time` 核对真实进程存活（因双工 stdio 管道已随旧 daemon 断开，存活的孤儿进程统一清理终止）。
    - 将中断的 `running` Worker 标为 `failed`（保留 worktree 和 `session_id`），并向 Lead Mailbox 投递 `worker_failed`（reason: daemon restarted）事件。
@@ -408,14 +410,14 @@ Usage: cv-worker <command> [arguments]
 
 | 模块路径 | 改动类型 | 核心职责 |
 | :--- | :--- | :--- |
-| `apps/daemon/internal/store/` | 新增/重构 | 新增 `task_actors`、`actor_turns`、`actor_mailbox` 表及事务读写方法；提供 Run Tree 兼容查询供 API 使用 |
-| `apps/daemon/internal/runner/driver_*.go` | 新增 | 实现 `SessionDriver` 接口及 4 个双工驱动：`driver_pi.go`（`--mode rpc`）、`driver_codex.go`（`app-server`）、`driver_claude.go`（`stream-json`）、`driver_acp.go` |
-| `apps/daemon/internal/runner/agent.go`, `adapters.go` | 精简/替换 | 废弃一次性 `-p` / `codex exec` 启动路径（Reviewer 若仅单轮也可复用 `SessionDriver` 的单 turn 能力，保持全系统只有一套执行通道） |
-| `apps/daemon/internal/worker/` | 重构 | 移除 `leadLease` 强杀逻辑、`wait`、`resume`、`run`；改为 Task 级 IPC Endpoint + `spawn`/`send`/`talk`/`team`/`abort`/`close`/`list`/`status`/`logs` |
-| `apps/daemon/internal/runner/lead.go`, `prompts.go` | 重构 | 替换为 `TaskController` 事件驱动主循环（Mailbox 消费、Wake-on-Any、5 分支判定、Watchdog、透明休眠）及新版 Lead Prompt |
-| `apps/daemon/internal/config/` | 更新 | 配置全局任务并发、Worker 并发及独立审查轮次 |
-| `apps/daemon/internal/recovery/` | 更新 | 适配 `task_actors` 与 `actor_mailbox` 的重启恢复逻辑 |
-| `apps/daemon/internal/api/` | 适配 | 将 `/tasks/{id}/runs`、SSE 事件流、人类回复/steering 端点对接到 `task_actors` / `actor_turns` / `actor_mailbox` |
+| `daemon/internal/store/` | 新增/重构 | 新增 `task_actors`、`actor_turns`、`actor_mailbox` 表及事务读写方法；提供 Run Tree 兼容查询供 API 使用 |
+| `daemon/internal/runner/driver_*.go` | 新增 | 实现 `SessionDriver` 接口及 4 个双工驱动：`driver_pi.go`（`--mode rpc`）、`driver_codex.go`（`app-server`）、`driver_claude.go`（`stream-json`）、`driver_acp.go` |
+| `daemon/internal/runner/agent.go`, `adapters.go` | 精简/替换 | 废弃一次性 `-p` / `codex exec` 启动路径（Reviewer 若仅单轮也可复用 `SessionDriver` 的单 turn 能力，保持全系统只有一套执行通道） |
+| `daemon/internal/worker/` | 重构 | 移除 `leadLease` 强杀逻辑、`wait`、`resume`、`run`；改为 Task 级 IPC Endpoint + `spawn`/`send`/`talk`/`team`/`abort`/`close`/`list`/`status`/`logs` |
+| `daemon/internal/runner/lead.go`, `prompts.go` | 重构 | 替换为 `TaskController` 事件驱动主循环（Mailbox 消费、Wake-on-Any、5 分支判定、Watchdog、透明休眠）及新版 Lead Prompt |
+| `daemon/internal/config/` | 更新 | 配置全局任务并发、Worker 并发及独立审查轮次 |
+| `daemon/internal/recovery/` | 更新 | 适配 `task_actors` 与 `actor_mailbox` 的重启恢复逻辑 |
+| `daemon/internal/api/` | 适配 | 将 `/tasks/{id}/runs`、SSE 事件流、人类回复/steering 端点对接到 `task_actors` / `actor_turns` / `actor_mailbox` |
 
 ---
 

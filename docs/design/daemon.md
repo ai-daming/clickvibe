@@ -1,9 +1,11 @@
-# 组件 2：`apps/daemon`（Go 单二进制自治调度与执行引擎）详细设计
+# 组件 2：`daemon`（Go 单二进制自治调度与执行引擎）详细设计
+
+> 本文记录 v1.x 设计，旧版源码路径相对于 [main 分支的 apps 目录](https://github.com/ai-daming/clickvibe/tree/main/apps)。
 
 仓库 `require_spec` 默认关闭。启用后，由 Lead 在首次实施前生成设计，`task_specs` 保存版本和证据。两种配置都遵守实施许可、排除规则与依赖检查。详见[规格交接与恢复](intake.md#规格交接与恢复)。
 
 > **文档定位**：组件 2 的独立详细设计规格书（总纲见 [architecture-and-daemon-design.md](../architecture-and-daemon-design.md)）。  
-> **当前代码基线**：`codex/clickvibe-v2-fusion` 分支 `apps/daemon/`（已完成基础 Go Daemon 底座；本规格包含最新的 **Lead Agent + `cv-worker` 异构动态调度** 与 **双层日志 / Run Tree 可观测性** 演进设计，供后续迭代直接实施）。
+> **当前代码基线**：`codex/clickvibe-v2-fusion` 分支 `daemon/`（已完成基础 Go Daemon 底座；本规格包含最新的 **Lead Agent + `cv-worker` 异构动态调度** 与 **双层日志 / Run Tree 可观测性** 演进设计，供后续迭代直接实施）。
 
 ---
 
@@ -20,7 +22,7 @@
 
 ### 非目标（Out of Scope）
 - 不支持优先级插队与「现在开始」；
-- 不内置飞书 SDK（飞书由独立可选的 `apps/feishu-bridge` 通过 SSE + HTTP 接入）。
+- 不内置飞书 SDK（飞书由独立可选的 `feishu-bridge` 通过 SSE + HTTP 接入）。
 
 ### 技术选型与 6 条核心工程不变量
 - **语言与存储**：Go `1.23+` + 纯 Go SQLite（`modernc.org/sqlite`，**零 CGO**，WAL 模式），支持一条命令静态交叉编译 `linux/amd64`、`linux/arm64`、`darwin/arm64`。
@@ -35,10 +37,10 @@
 
 ---
 
-## 2. 包结构规划（`apps/daemon/`）
+## 2. 包结构规划（`daemon/`）
 
 ```text
-apps/daemon/
+daemon/
 ├── cmd/clickvibe-daemon/
 │   └── main.go                  # 统一入口：常驻服务 / --status / 恢复命令 / worker 子命令（cv-worker）
 ├── internal/
@@ -205,7 +207,7 @@ Pi Worker 和 Lead 的 daemon 托管重试需要 Node 版 `@earendil-works/pi-co
 
 1. 创建专用代理组，只允许受信的代理服务账号加入。将套接字的父目录预先建为 Daemon 账号所有、代理组所属、权限 `2750`。路径必须为绝对路径且各级目录均为实际目录，由 root 或 Daemon 账号所有。确保上级目录允许代理服务遍历，且没有额外的 ACL 授权（含可继承 ACL）扩大套接字访问权限。例如，以管理员身份运行 `install -d -o clickvibe -g clickvibe-proxy -m 2750 /run/clickvibe-proxy`。如果目录位于 `/run`，安排系统在每次开机后、Daemon 启动前创建它。
 2. 写入配置后重启 Daemon。Daemon 校验目录权限并创建 `0660` 套接字，组从 setgid 目录继承。若为代理账号新加了组，重启对应服务以加载组成员身份。
-3. 确认套接字就绪后，把独立 Caddy 的整个站点上游改为 `unix//run/clickvibe-proxy/control.sock`，并按 [Caddy 示例](../../apps/daemon/deploy/Caddyfile.example) 覆写 `X-Forwarded-For` 为 Caddy 直连对端 IP。使用 Cloudflare Tunnel 时，将公开主机名的源服务改为 `unix:/run/clickvibe-proxy/control.sock`，保留 Cloudflare 边缘提供的 `CF-Connecting-IP`。边缘路由和同区域 Worker 须由受信方管理，以保持该头的来源。示例见 [cloudflared 配置](../../apps/daemon/deploy/cloudflared.example.yml) 和 [Cloudflare 请求头文档](https://developers.cloudflare.com/fundamentals/reference/http-headers/#cf-connecting-ip)。
+3. 确认套接字就绪后，把独立 Caddy 的整个站点上游改为 `unix//run/clickvibe-proxy/control.sock`，并按 Caddy 示例 `daemon/deploy/Caddyfile.example` 覆写 `X-Forwarded-For` 为 Caddy 直连对端 IP。使用 Cloudflare Tunnel 时，将公开主机名的源服务改为 `unix:/run/clickvibe-proxy/control.sock`，保留 Cloudflare 边缘提供的 `CF-Connecting-IP`。边缘路由和同区域 Worker 须由受信方管理，以保持该头的来源。示例见 cloudflared 配置 `daemon/deploy/cloudflared.example.yml` 和 [Cloudflare 请求头文档](https://developers.cloudflare.com/fundamentals/reference/http-headers/#cf-connecting-ip)。
 
 Unix 监听器的信任边界是套接字的本地访问权限。登录限流只采用所选代理头中的单个裸 IP。缺失、重复、列表或无效值使用共享计数桶。TCP（包括回环）始终按连接对端 IP 计数。代理头仅用于登录限流。
 
@@ -306,7 +308,7 @@ stateDiagram-v2
 - **知会**：同一等待期累计满 1 小时产出一条无需回复的知会事件（含任务、阶段、脱敏原因与已尝试次数；下次尝试时间只在停泊等待时存在，尝试进行中省略）；等待持续时不重复，任务恢复后重新计时。知会的远端投递由各反馈通路自行承接：启用 `github_comment_feedback` 的仓库在原 Issue 发布一条知会评论（含 Issue 编号、阶段、脱敏原因、已等待时长、已尝试次数与下次尝试时间，尝试进行中说明正在尝试且无排期），以「无需操作，恢复后自动继续」收尾，不邀请回复、不列出任何指令；同一等待期只发一条，自动恢复不发布评论，等待期间也不产出「paused for reconciliation」。投递身份是评论尾部的保留标记行 `<!-- clickvibe:wait-notice task=<id> failed=<首次失败纳秒> -->`：发布前先在等待期上持久化"已尝试"状态，POST 结果不明时下一轮先按完整评论列表读回，读到标记即结算、不再重发；证明缺席且既有门禁（仓库仍启用评论反馈、等待期未变化，均在慢速读回之后重新核验）仍然成立时，才原子认领唯一一次重发（独立的持久状态，同时栅栏并发对账），由认领它的那一轮执行唯一一次补发 POST；补发结果同样按读回对账——读到标记即结算，结论仍缺席则停泊（不再发出任何 POST），读回失败只保持纯读暂停；只有正面识别的确定性拒绝（完整类型化 CLI 证据）可以绕过读回直接关闭投递，写入预算固定为一次首发加一次重发。投递状态随等待期存活：领单与重新停泊不丢失，等待期结束（含自动恢复）时一并消失，重启或重放不会重复发布，已确认恢复的等待也不会再补发未送出的知会；发布主体始终取认领事务内的任务快照，绝不回落到轮询快照。
 - **需要人工处理类的通知**：进入等待时产出一条说明「修什么」的通知事件；同一原因影响多个任务时合并为一条并列出成员，每组只通知一次。修复后任务在下一次尝试时自动继续，不需要 `/resume`；Control API 提供把下次尝试时间提前到当前的立即重试。
 - **与纯读短重试的边界**：只读调用的秒级有界重试（如 Git 执行层与模型 HTTP 的既有退避）仍在阶段内消化瞬时故障；`external_wait` 是任务级的分钟级、跨重启退避，两者互不替代。Git 执行层的分层见 [统一 Git 执行层设计](../plans/2026-12-11-git-operations-design.md)。
-- **审查阶段 CI 重跑恢复（`ci_rerun`，Issue #517）**：审查阶段所需 CI 因基础设施形态失败（准备步骤命中固定 runner 超时标记、声明测试步骤从未执行、并行作业绿、仅聚合变红）时，Daemon 可代表审查发起有限次对精确失败作业的重跑。配置默认安全：`ci_rerun` 策略默认关闭，按仓库显式启用且必须以内容哈希钉住工作流文件、声明准备/测试步骤、聚合作业与超时标记；此外执行不可变步骤引用策略：每个步骤级 `uses:` 引用都必须钉在完整长度 commit SHA 上，tag/分支/本地（./）引用属于可变传递执行、一律拒绝——文件级审计只覆盖被钉住的字节本身，action 在运行时另行拉取或执行的内容在任何文件级审计之外，只能由运营者声明覆盖（运营者声明传递执行无发布、部署等副作用）；策略缺失、未启用或目标工作流未被当前策略钉住时，写入在任何请求前拒绝，整个通路降级回原有修复流程。状态机（`apps/daemon/internal/runner`）在 `tasks.ci_rerun_json` 里维护一份对其他阶段不透明的持久化日志（store schema v40 新增列；旧任务或无法解码的日志按空日志处理，行为与升级前完全一致）：先读日志再评估，未证实的一次发送只会触发纯读回（Observe，只绑定精确 run/attempt 作业身份），绝不会盲目重发；每次发送前在记账之后、本地栅栏与单次 POST 之前再做一次新鲜的认证远端复核（顺序固定：远端复核 → 本地任务代际栅栏 → 恰好一次 POST）：候选已移动或 PR 已关闭/前进时零 POST 停止陈旧恢复，外部已推进到严格更新的 attempt 时只读采纳（绿）或按真实红降级回修复流程，传输失败或证据不明时零 POST 停泊，只有审计的失败仍在精确审计 attempt 上原样可见才放行发送。这是「写前先读」，不是提供方的原子性：读回与 POST 之间仍无上游文档化的原子前置条件（见下文残余风险）。只有严格更新且 run-ID 绑定、候选检查新鲜的观测才采纳结论；候选漂移、取消或同 attempt 状态变化一律停止且不把陈旧失败抛给 Lead。执行字节证据的边界须区分「不可变证据」与「保守历史界」：内容哈希钉与全 SHA 钉的 `uses:` 是审计时不可变的证据；而 pull_request 运行实际执行的字节来自 merge ref，GitHub 对其历史版本没有任何证据接口，因此只建立保守界——钉住内容在候选 HEAD、当前 base 顶与当前 merge 解析处逐一相同，且 run 创建时刻之后 base 分支上无触及该工作流路径的提交（List Commits 按 per_page=1 读、空数组为唯一通过，且承诺保护该合格 base 历史不被改写）；在 base 历史稳定时该界是精确的，base 在 run 与评估之间被强制改写可以逃逸该界——这一残余只被如实披露，绝不宣称是不可变证明。持久等待与预算：每次发送前由单赢家 CAS 事务记账，发送间固定 30 秒、每候选最多 2 次 POST、观测窗口默认 15 分钟（`CIWaitLimit`），等待以 `Queued + ResumeState=Reviewing + WaitDue` 的持久队门停泊、跨重启存活且不消耗 `ci_repair_rounds`、不产生外部失败等待覆盖层；窗口用尽、明确拒绝（完整类型化 403/404 证据）或预算耗尽各只做一次事务性升级（`needs_input`），区分「测试被跳过」与真实失败文案，只提供当前状态合法的恢复动作（如 `/resume`），绝不自动二次 POST。残余风险：GitHub Actions 的作业重跑端点没有公开文档化的原子前置条件，被接受的唯一重叠窗口是「最后一次读回与 POST 之间」GitHub 自家界面侧的独立推进；任何其它外部推进、其它写入方或更宽的窗口都不在系统容忍范围内，且该窗口无法用任何测试夹具证明其不存在，系统只能事后通过读回对账（采纳严格更新的外部推进、对不确定结果停泊或升级），并在文档层面如实记录。发布边界：生产 Daemon 构造器已在 `serve`（`apps/daemon/cmd/clickvibe-daemon/main.go`）接入该通路：`Engine.CIRerun = runner.NewCIRerunGateway(client, repos.Resolve)`，与其它引擎边界共用同一个 `github.Client` 与仓库解析器；通路本身在仓库没有已启用的 `ci_rerun` 策略时惰性（策略缺失或 `enabled=false` 在任何请求前拒绝），因此默认配置下行为与接入前逐字节一致，本仓库不包含任何已启用的配置。单次写入语义保持：每次远端写入只尝试一次，结果不明时通过读回对账，绝不自动二次 POST；自动恢复无法继续（明确拒绝、已证实的暂态重试耗尽或写结果未证实）时只发一次可执行的、区分「测试被跳过」与权限/目标缺失措辞的安全通知，且结果未知期间绝不提示人工重跑。测试通过类型化桥接（`NewCIRerunGateway`）在隔离的 fake gh 上覆盖真实审查入口端到端行为，并在构造器层面验证接线与「默认禁用配置零新读」的失败闭合语义。
+- **审查阶段 CI 重跑恢复（`ci_rerun`，Issue #517）**：审查阶段所需 CI 因基础设施形态失败（准备步骤命中固定 runner 超时标记、声明测试步骤从未执行、并行作业绿、仅聚合变红）时，Daemon 可代表审查发起有限次对精确失败作业的重跑。配置默认安全：`ci_rerun` 策略默认关闭，按仓库显式启用且必须以内容哈希钉住工作流文件、声明准备/测试步骤、聚合作业与超时标记；此外执行不可变步骤引用策略：每个步骤级 `uses:` 引用都必须钉在完整长度 commit SHA 上，tag/分支/本地（./）引用属于可变传递执行、一律拒绝——文件级审计只覆盖被钉住的字节本身，action 在运行时另行拉取或执行的内容在任何文件级审计之外，只能由运营者声明覆盖（运营者声明传递执行无发布、部署等副作用）；策略缺失、未启用或目标工作流未被当前策略钉住时，写入在任何请求前拒绝，整个通路降级回原有修复流程。状态机（`daemon/internal/runner`）在 `tasks.ci_rerun_json` 里维护一份对其他阶段不透明的持久化日志（store schema v40 新增列；旧任务或无法解码的日志按空日志处理，行为与升级前完全一致）：先读日志再评估，未证实的一次发送只会触发纯读回（Observe，只绑定精确 run/attempt 作业身份），绝不会盲目重发；每次发送前在记账之后、本地栅栏与单次 POST 之前再做一次新鲜的认证远端复核（顺序固定：远端复核 → 本地任务代际栅栏 → 恰好一次 POST）：候选已移动或 PR 已关闭/前进时零 POST 停止陈旧恢复，外部已推进到严格更新的 attempt 时只读采纳（绿）或按真实红降级回修复流程，传输失败或证据不明时零 POST 停泊，只有审计的失败仍在精确审计 attempt 上原样可见才放行发送。这是「写前先读」，不是提供方的原子性：读回与 POST 之间仍无上游文档化的原子前置条件（见下文残余风险）。只有严格更新且 run-ID 绑定、候选检查新鲜的观测才采纳结论；候选漂移、取消或同 attempt 状态变化一律停止且不把陈旧失败抛给 Lead。执行字节证据的边界须区分「不可变证据」与「保守历史界」：内容哈希钉与全 SHA 钉的 `uses:` 是审计时不可变的证据；而 pull_request 运行实际执行的字节来自 merge ref，GitHub 对其历史版本没有任何证据接口，因此只建立保守界——钉住内容在候选 HEAD、当前 base 顶与当前 merge 解析处逐一相同，且 run 创建时刻之后 base 分支上无触及该工作流路径的提交（List Commits 按 per_page=1 读、空数组为唯一通过，且承诺保护该合格 base 历史不被改写）；在 base 历史稳定时该界是精确的，base 在 run 与评估之间被强制改写可以逃逸该界——这一残余只被如实披露，绝不宣称是不可变证明。持久等待与预算：每次发送前由单赢家 CAS 事务记账，发送间固定 30 秒、每候选最多 2 次 POST、观测窗口默认 15 分钟（`CIWaitLimit`），等待以 `Queued + ResumeState=Reviewing + WaitDue` 的持久队门停泊、跨重启存活且不消耗 `ci_repair_rounds`、不产生外部失败等待覆盖层；窗口用尽、明确拒绝（完整类型化 403/404 证据）或预算耗尽各只做一次事务性升级（`needs_input`），区分「测试被跳过」与真实失败文案，只提供当前状态合法的恢复动作（如 `/resume`），绝不自动二次 POST。残余风险：GitHub Actions 的作业重跑端点没有公开文档化的原子前置条件，被接受的唯一重叠窗口是「最后一次读回与 POST 之间」GitHub 自家界面侧的独立推进；任何其它外部推进、其它写入方或更宽的窗口都不在系统容忍范围内，且该窗口无法用任何测试夹具证明其不存在，系统只能事后通过读回对账（采纳严格更新的外部推进、对不确定结果停泊或升级），并在文档层面如实记录。发布边界：生产 Daemon 构造器已在 `serve`（`daemon/cmd/clickvibe-daemon/main.go`）接入该通路：`Engine.CIRerun = runner.NewCIRerunGateway(client, repos.Resolve)`，与其它引擎边界共用同一个 `github.Client` 与仓库解析器；通路本身在仓库没有已启用的 `ci_rerun` 策略时惰性（策略缺失或 `enabled=false` 在任何请求前拒绝），因此默认配置下行为与接入前逐字节一致，本仓库不包含任何已启用的配置。单次写入语义保持：每次远端写入只尝试一次，结果不明时通过读回对账，绝不自动二次 POST；自动恢复无法继续（明确拒绝、已证实的暂态重试耗尽或写结果未证实）时只发一次可执行的、区分「测试被跳过」与权限/目标缺失措辞的安全通知，且结果未知期间绝不提示人工重跑。测试通过类型化桥接（`NewCIRerunGateway`）在隔离的 fake gh 上覆盖真实审查入口端到端行为，并在构造器层面验证接线与「默认禁用配置零新读」的失败闭合语义。
 - **独立审查员的临时模型限流等待（#516）**：分离式独立审查员回合以可信的终止事件收尾（`terminalTurnError` 包裹的错误链通过 `errors.As` 暴露结构化接口 `{ error; ReviewerRetryNotBefore() time.Time }`；提示为零值表示服务商未给出排期，类型化分类仍然成立，退避序列单独生效）。当且仅当该类型化分类存在时，审查回合按共享的受守卫收尾路径处理（新启动与重启后接管的失败走同一路径）：先验证关闭已结算的审查会话，再在单一事务内完成旧运行并把任务停泊到普通 `queued` + `resume_state=reviewing`（复用本节的 `external_wait` 覆盖层，`class=waitable`、原因键 `reviewer_rate_limit`，槽位释放、知会、取消、恢复指引全部沿用既有等待语义），准入守卫在停泊事务之前取得（与普通接手路径一致），并持有到旧临时审查工作树与冻结续接件的清理验证完成，已到期或手动提前的等待都不会在清理窗口内开新审查。到期领单重新进入普通审查入口，重核任务、PR、候选 HEAD、目标基线与 Issue 契约后按现有策略重新审查（基线已推进时走既有漂移路由，不沿用旧证据）。审查等待的退避与预算独立于 `external_retry_backoff`、审查轮次与 CI 返修轮次，记录在等待期的专用模型记账上（`model_retry_attempts` / `model_first_failed_at`；服务商给出的明确重试时刻持久化为 `model_not_before`，到点前 Control API 的立即重试（retry-now）按类型化冲突拒绝（409，单行注明阶段、该时刻与仍有效的选项：等待自动恢复或该等待的专用 `/cancel`），到点后与无提示的模型等待一样恢复普通 retry-now）：最多三次重审（30s、2m、5m），从首次失败起的有限总时限 15 分钟；期间发生的不相关等待（如 GitHub 等待）保留该记账，预算跨重启、领单与穿插等待连续；明确的服务商重试时刻在总时限内被尊重，超出总时限（或次数用尽）时只升级一次：原子完成旧运行并按普通 `review_takeover`（同一 `review_takeover_v1` 引用与既有 HITL/API 处理）停到人工接手，原因注明已尝试次数与脱敏最近原因，模型预算随之结束不可重启。没有类型化分类的终止（确定性错误、未知原因、取消、正文包含 429 但已交付有效结论的回合）不进入本路径，沿用既有接手或正常应用；已生效的人工接手与待确认副作用优先，收尾写入以版本号与执行代守卫，并发移动的行一律让位。
 
 **托管 CI 健康等待（`ci_wait` 记录，#515）**：托管 GitHub CI 的必需检查仍在运行时，任务是健康推进而非外部服务故障：reviewing（审查批准的 CI 门禁，含 #380 并行审查期间观察到的 pending）与 merging（合并守卫的 CI 核对）阶段在本地轮询窗口（`CIPollInterval`/`CIWaitLimit`，默认 15s/15m）内正常 pending 到期时，任务自动停泊为 legacy `queued` 并携带内部 `ci_wait` 记录（Schema v39 的 `ci_wait_json`（dev v37 intake 材料与 v38 Specs 之上追加的 v39 迁移列），无公开投影、无 SSE/事件、无 `task.wait_notice`、不进入 needs-human 组、不新增恢复指令），`resume_state` 钉住被打断的阶段，经既有 #454 准入 due 门控（`wait_next_attempt_at`）在下次轮询到期时自动重取，等待期间释放并发槽位，不持任何锁或写屏障。记录绑定阶段、PR 号、候选 HEAD、冻结基线 SHA/分支及 Issue/PR 摘要；任何绑定变化（候选或基线移动、阶段流转、pending effect 出现）在同一保存中原子作废记录，过期证据绝不授权后续阶段。重取的尝试优先应用记录中冻结的已验证审查批准（原始判定文本 + run/轮次溯源指针：判定文本保存在 `ci_wait` 记录内直至恰好应用一次后随记录清除；detached Reviewer 的 continuation sidecar 始终是原始判定文本的持久出处，记录内副本是经校验的应用副本，二者指向同一 run，不存在第二次发布），经既有审查结果事务恰好应用一次，不重复 Reviewer、不计修复轮次；绑定不再匹配时丢弃并按新快照重走。已知失败与未完成检查作为诊断证据随记录保存，仅在当前快照确认门禁失败（`!ChecksGreen && !ChecksPending`）时触发既有 CI 失败交接（一次，禁用/额度耗尽规则不变）；合并阶段永不路由审查修复。区分正常 pending 窗口到期与父取消及已分类 GitHub/I/O 错误（含进程已退出携带 stderr 的 close 竞态）：只有本地窗口纯超时才停泊，取消按取消处理，读错误保留既有失败路径与 unknown-effect 审计/对账行为。升级界限（自首次观察到 pending 起计，含首个 in-slot 窗口）：缺失预期证据（pending 且无任何预期失败或未完成检查）满 30m、无可观察检查状态进展满 60m、总等待满 4h（有进展也升级）——升级前先做一次新鲜快照并保持既有 green/failure/identity 门禁优先级，然后转入当前阶段的普通 `reconcile` 暂停，单行脱敏提示含阶段、已等待、已知失败与未完成检查，不嵌命令；人工 `/resume` 即普通恢复准入，开启全新等待 episode。既有外部失败等待与 CI 等待的 due 归属：可等待/需人工失败停泊时外部 overlay 独占下一次尝试的 due 调度；绑定仍然匹配（同阶段、同 PR、同候选且无 pending effect）的 CI 记录连同其时钟与已验证 deferred 批准在停泊中保留，因此一次已分类的间歇性读故障不会重置 CI 4h 等待界限或在故障恢复后迫使第二次 Reviewer。绑定失效、pending 写意图（对账优先）原子作废 CI 记录，终态与人工暂停照旧清除；外部 episode 结束后回到健康 pending 时，CI 停泊重建（沿用原 CI 时钟）并清掉外部 episode 的残留记账（含通知标记）。调度器唤醒与重启都读取持久 due 瞬间，不提前也不丢失。本地窗口到期若已跨过任一升级界限，停泊把下一次新鲜读取安排为有界非零的逾期重检（1 分钟），既不无限等待也不高频空转；升级仍只发生在新鲜 pending 快照上。
@@ -492,13 +494,13 @@ clickvibe-daemon git-deliver --config config.json --repo local/example \
 
 ### 8.1 统一 HITL 接口与内置双通路
 - **4 类触发事件**：`needs_input`、`ready_to_merge`、`reconcile_required`、`completed`（可选静默）。
-- **内置通路 ① `control_api`（始终启用）**：写 `attentions` 表并推送 `attention.changed` SSE，供 `apps/dsh-plugin` 或 `apps/feishu-bridge` 消费并回传 `/reply` 或 `/actions/{action}`。
+- **内置通路 ① `control_api`（始终启用）**：写 `attentions` 表并推送 `attention.changed` SSE，供 `apps/dsh-plugin` 或 `feishu-bridge` 消费并回传 `/reply` 或 `/actions/{action}`。
 - **内置通路 ② `github_comment`** 由 Repo 级 `github_comment_feedback` 开关启用，默认关闭。启用后，Daemon 在原 Issue 发布带隐藏标记 `<!-- clickvibe:attention id=<id> rev=<rev> kind=<kind> -->` 的评论，轮询 `authorized_responders` 的回复并忽略机器人自身评论。关闭开关后，已发出的问题仍可通过原评论回复。
   - `authorized_responders` 随 `SIGHUP` 快照生效后，新处理的 GitHub 回复和控制评论在全部远端读取完成之后、受理事务之前按当前仓库快照重新校验授权名单，重载无法插在授权判定与受理落库之间；被移除作者的评论保持未消费（不写回执），后续轮询中来自当前授权回复人的合格评论仍可受理。已受理并持久化的操作保留现有记录，重载本身不重复执行已完成的操作。
   - 等待知会评论（§5.1）是本通路唯一的非待办发布：嵌入 `<!-- clickvibe:wait-notice ` 保留标记的评论（含引用转发）永远不是回复正文，不进入反馈回执；发布走同一观察循环，投递失败只记录带阶段与脱敏原因的诊断，不影响 Daemon 的自动恢复。
   - 自然语言任务回复先进入 Lead 邮箱。Lead 根据当前阶段、已确认的决定和执行证据判断是答疑、派发修改、核实外部事实还是请求独立复审。收到回复本身只证明送达。
   - `ready_to_merge` 的 `/approve`、`/merge` 和其他显式动作继续走现有授权和状态校验。自然语言回复交给 Lead 处理。
-  - `reconcile_required` 持久化暂停阶段与故障原因。原因同时记录失败类别（`class`）：`waitable`（等待即可恢复：连接失败、超时、HTTP 5xx/429）、`needs_human`（凭据、权限、代理认证、证书）或 `deterministic`（其余失败，含无法识别的输出）。类别由 Git 与 GitHub CLI 的脱敏证据统一判定并随错误链透传，错误链不带外部失败证据时省略。类别决定处理方式：`waitable` 与 `needs_human` 不产生待办，任务按 §5.1 的 `external_wait` 等待并在到点自动恢复，`needs_human` 另产出按原因分组、列出成员的修复通知；`deterministic` 沿用现有 `reconcile` 暂停与恢复指令集合，缺少类别字段的旧记录也按确定性失败处理。GitHub 和 Feishu 用 `apps/internal/reconcile` 从 `kind:identity` 记录选择指令并精确匹配回复，Daemon 用同一策略校验操作。已有运行须先完成对账。没有待确认操作时，`/resume` 继续暂停的阶段。记录损坏或类型未知时，只提示检查记录和 `/cancel`。
+  - `reconcile_required` 持久化暂停阶段与故障原因。原因同时记录失败类别（`class`）：`waitable`（等待即可恢复：连接失败、超时、HTTP 5xx/429）、`needs_human`（凭据、权限、代理认证、证书）或 `deterministic`（其余失败，含无法识别的输出）。类别由 Git 与 GitHub CLI 的脱敏证据统一判定并随错误链透传，错误链不带外部失败证据时省略。类别决定处理方式：`waitable` 与 `needs_human` 不产生待办，任务按 §5.1 的 `external_wait` 等待并在到点自动恢复，`needs_human` 另产出按原因分组、列出成员的修复通知；`deterministic` 沿用现有 `reconcile` 暂停与恢复指令集合，缺少类别字段的旧记录也按确定性失败处理。GitHub 和 Feishu 用 `internal/reconcile` 从 `kind:identity` 记录选择指令并精确匹配回复，Daemon 用同一策略校验操作。已有运行须先完成对账。没有待确认操作时，`/resume` 继续暂停的阶段。记录损坏或类型未知时，只提示检查记录和 `/cancel`。
   - 对 `push`、`create_pr`、`update_pr_body` 和 `update_github_metadata`，`/resume` 先回查远端。操作已生效时直接推进，确认未生效且通过安全检查时补做。证据缺失或冲突时保留记录并暂停。可等待类失败触发的自动恢复复用同一「先读后补」语义（§5.1）：远端写入每次尝试只执行一次，确认未生效且通过既有门禁才补做；`merge` 的自动恢复只核对，PR 仍开放的既有合并需要显式人工恢复；`/resume --confirm`、`/retry-merge`、`/resolve-unmerged` 仍只能由人发出。对于 `merge`，`/resume` 只核对已记录的合并结果。确认匹配的 PR 仍开放时可用 `/retry-merge` 重试合并，历史指令 `/resolve-unmerged` 仍可用于这一操作。已知合并的核验和关闭源 Issue 阶段继续使用 `/resume`。
   - 恢复写入前先核对任务、配置基线和候选 HEAD（基线过期时原子作废意图并退回 Lead 重新同步，保留已发现的 PR 身份）。关闭未合并的 PR 保留记录，重开同一 PR 后可再次核对。合并写入仍受审批、审查 HEAD、CI 和冻结基线约束。推送确认后可继续正常交付，后续写入各自记录，授权只适用于当前操作。PR 正文按 CRLF 归一化并去首尾空白后比较；正文写入仅在网络或 HTTP 499/5xx 类不确定失败时，先经同号开放 PR 窄读确认目标正文仍缺失后按有界、感知 `ctx` 的退避重试，永久失败立即返回并保留脱敏限长原因。
   - PR 创建回执未落库时，按分支查找唯一 PR，再窄读身份、状态和正文。只有 PR 身份、任务分支、配置基线及候选 HEAD 一致才可结算。若已合并，Daemon 在同一事务中保存 PR 号与 URL、关闭 Lead 并清理其邮箱，任务进入 `merged`，清除待确认操作、对账及漂移状态。事务校验任务版本和操作记录，完成后清理过期 Lead checkpoint。这个路径没有远端写入。打开的 PR 正文一致时进入审查。正文有偏差时登记 `update_pr_body` 并暂停，等待针对正文再次回复 `/resume`。
@@ -587,7 +589,7 @@ Cookie 鉴权的 `POST`、`PUT`、`PATCH`、`DELETE` 需要 `Sec-Fetch-Site: sam
 
 - **交叉编译**：`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/clickvibe-daemon-linux-amd64 ./cmd/clickvibe-daemon`
 - **部署清单**。含内置审查协议的单二进制 `/opt/clickvibe/bin/clickvibe-daemon`、配置 `/etc/clickvibe/config.json`（`0600`）、凭据文件 `/etc/clickvibe/env`、状态与日志目录 `/var/lib/clickvibe/`。Daemon 在 `state_dir/runtime/bin/` 维护 Lead 使用的 `cv-worker` 入口。
-- **维护协议**：修改仓库根 `skills/` 或 `docs/issue-contract.md` 后运行 `scripts/sync-embedded-protocols.sh`。两个 Go 模块的测试核对内嵌资产与原文件的字节一致性。构建直接使用随源码提交的内嵌资产。
+- **维护协议（仅适用于 `main` 分支）**：修改仓库根 `skills/` 或 `docs/issue-contract.md` 后运行 `scripts/sync-embedded-protocols.sh`。两个 Go 模块的测试核对内嵌资产与原文件的字节一致性。构建直接使用随源码提交的内嵌资产。
 - **主机代理**：通过 §3.1 的顶层 `proxy` 为 Daemon 子进程配置代理。systemd `EnvironmentFile` 中已有的 `NO_PROXY` / `no_proxy` 条目会合并到绕过列表。
 - **离线运维**。`--status` 只读查看状态与 Run Tree。`--resume <task-id>` 和 `--resolve-unmerged <task-id>` 支持离线恢复。`--resolve-unmerged` 专用于已记录的合并操作。
 
@@ -597,17 +599,17 @@ Cookie 鉴权的 `POST`、`PUT`、`PATCH`、`DELETE` 需要 `Sec-Fetch-Site: sam
 
 启动日志出现 `scheduler claims paused` 时，仍有未接管的旧执行，节点保留控制 API 并暂停领单。旧执行确认退出后自动恢复领单。运维需要结束残留执行时可使用下文的彻底停机接口。
 
-Linux 使用 [systemd 单元模板](../../apps/daemon/deploy/clickvibe-daemon.service)。更新单元后运行 `systemctl daemon-reload`。使用同目录的临时文件原子替换二进制，再重启服务。
+Linux 使用 systemd 单元模板 `daemon/deploy/clickvibe-daemon.service`。更新单元后运行 `systemctl daemon-reload`。使用同目录的临时文件原子替换二进制，再重启服务。
 
 ```sh
-install -m 0755 apps/daemon/dist/clickvibe-daemon-linux-amd64 /opt/clickvibe/bin/clickvibe-daemon.new
+install -m 0755 daemon/dist/clickvibe-daemon-linux-amd64 /opt/clickvibe/bin/clickvibe-daemon.new
 mv -f /opt/clickvibe/bin/clickvibe-daemon.new /opt/clickvibe/bin/clickvibe-daemon
 systemctl restart clickvibe-daemon
 ```
 
 `systemctl reload clickvibe-daemon` 通过 `SIGHUP` 应用配置文件中的热字段：节点并发值、Pi 轮次上限、节点队列检查预算 `git_merge_queue_max_checks`、各托管 Repo 的文件上限与保护列表（`protected_paths`、`protected_branches`、`authorized_responders`），以及启用队列仓库的检查命令与合批参数。Daemon 先整体校验，再原子应用同一份快照；任一适用字段非法或应用、持久化失败时保留上一份完整生效配置，日志给出字段和脱敏限长原因，涉及 `repos[]` 条目时附条目序号。其余字段（如 `proxy`、`login_proxy`、`roles`）仍只在启动时读取。远端写入超过服务停止时限时，旧进程继续持锁，直到写入结算。查看服务日志即可确认当前等待状态。
 
-macOS 使用 [launchd 模板](../../apps/daemon/deploy/com.clickvibe.daemon.plist.example)。把服务用户、工作目录、配置和可用 CLI 路径替换为本机值，凭据文件须使用该服务用户可读的 shell 变量定义。原子替换后发送 `launchctl kill SIGTERM system/com.clickvibe.daemon`。确认旧 Daemon 退出，再执行 `launchctl kickstart system/com.clickvibe.daemon`。修改并发、保护规则或队列检查参数等热配置后发送 `launchctl kill SIGHUP system/com.clickvibe.daemon`。
+macOS 使用 launchd 模板 `daemon/deploy/com.clickvibe.daemon.plist.example`。把服务用户、工作目录、配置和可用 CLI 路径替换为本机值，凭据文件须使用该服务用户可读的 shell 变量定义。原子替换后发送 `launchctl kill SIGTERM system/com.clickvibe.daemon`。确认旧 Daemon 退出，再执行 `launchctl kickstart system/com.clickvibe.daemon`。修改并发、保护规则或队列检查参数等热配置后发送 `launchctl kill SIGHUP system/com.clickvibe.daemon`。
 
 宿主机维护前用 `POST /api/v1/node/drain` 排空，轮询 `GET /api/v1/node/info` 直到 `active_runners=0`。排空跨重启保留，恢复服务后调用 `POST /api/v1/node/undrain`。需要终止执行进程时，使用经过 Bearer 鉴权的 `POST /api/v1/node/shutdown?kill_runners=true`。
 

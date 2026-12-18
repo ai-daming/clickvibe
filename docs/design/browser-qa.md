@@ -1,5 +1,7 @@
 # Browser QA
 
+> 本文记录 v1.x 设计，旧版源码路径相对于 [main 分支的 apps 目录](https://github.com/ai-daming/clickvibe/tree/main/apps)。
+
 Lead、Worker 和 Reviewer 可以在各自的 Git worktree 中按需运行无头 Chromium。使用仓库原有的应用启动命令和本地测试数据，按 Issue 的验收条件编写场景。
 
 ## 准备 Linux 节点
@@ -59,7 +61,7 @@ Lead 和 Worker 汇报时附上场景路径、提交、断言结果及产物路�
 
 ## 真实浏览器测试
 
-在已准备 Chromium 的 Linux 节点，从 `apps/daemon` 运行真实 CLI 用例。
+在已准备 Chromium 的 Linux 节点，从 `daemon` 运行真实 CLI 用例。
 
 ```sh
 BROWSER_QA_REAL_TEST=1 go test ./internal/browserqa -run '^TestRealPlaywrightCLI$' -v

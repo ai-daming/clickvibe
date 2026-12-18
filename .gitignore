@@ -4,14 +4,6 @@ node_modules/
 
 # build output
 /dist/
-/apps/daemon/dist/
-/apps/feishu-bridge/dist/
-
-# Web Console build output is generated into the daemon embed dir.
-# Only the embed-keep marker stays tracked so `go:embed all:dist` compiles
-# in a fresh checkout; the bundles themselves never enter Git.
-/apps/daemon/internal/webui/dist/*
-!/apps/daemon/internal/webui/dist/.gitkeep
 
 # logs
 *.log

@@ -1,0 +1,228 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"os/exec"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+type fixture struct {
+	comments                map[string][]p.Comment
+	commentErr              error
+	issues                  []p.Issue
+	base                    string
+	pr                      p.PR
+	merges, records, closes int
+	loseAck, failMerge      bool
+}
+
+func (f *fixture) List(context.Context) ([]p.Issue, error) { return f.issues, nil }
+func (f *fixture) Get(_ context.Context, id string) (p.Issue, error) {
+	for _, i := range f.issues {
+		if i.ID == id {
+			return i, nil
+		}
+	}
+	return p.Issue{}, errors.New("missing")
+}
+func (f *fixture) Create(_ context.Context, t, b, k string) (p.Issue, error) {
+	i := p.Issue{ID: k, Title: t, Body: b}
+	f.issues = append(f.issues, i)
+	return i, nil
+}
+func (f *fixture) Base(context.Context) (string, error)                 { return f.base, nil }
+func (f *fixture) Lookup(context.Context, string, string) (p.PR, error) { return f.pr, nil }
+func (f *fixture) Publish(_ context.Context, i p.Issue, b, h, a, s string) (p.PR, error) {
+	f.pr = p.PR{ID: "pr", Head: h, Base: a, Branch: b}
+	return f.pr, nil
+}
+func (f *fixture) RecordReview(context.Context, p.PR, p.Review) error { f.records++; return nil }
+func (f *fixture) Merge(context.Context, p.PR) error {
+	f.merges++
+	if f.failMerge {
+		return errors.New("merge unknown")
+	}
+	f.pr.Merged = true
+	if f.loseAck {
+		return errors.New("response lost")
+	}
+	return nil
+}
+func (f *fixture) Close(context.Context, string) error {
+	f.closes++
+	f.issues[0].Closed = true
+	return nil
+}
+func gitTest(t *testing.T, d string, args ...string) string {
+	t.Helper()
+	c := exec.Command("git", append([]string{"-C", d, "-c", "user.name=Test", "-c", "user.email=dev@example.org", "-c", "commit.gpgsign=false"}, args...)...)
+	b, e := c.CombinedOutput()
+	if e != nil {
+		t.Fatal(string(b), e)
+	}
+	return strings.TrimSpace(string(b))
+}
+func setup(t *testing.T, manual bool) (*Server, *fixture, p.Project, string) {
+	d := t.TempDir()
+	gitTest(t, d, "init", "-b", "main")
+	gitTest(t, d, "commit", "--allow-empty", "-m", "base")
+	project := p.Project{Name: "demo", Kind: "local", Path: d, Base: "main", Manual: manual}
+	f := &fixture{issues: []p.Issue{{ID: "opaque", Title: "work", Body: "goal"}}, base: gitTest(t, d, "rev-parse", "HEAD")}
+	root := t.TempDir()
+	s, err := New(root, []p.Project{project}, map[string]p.Host{"demo": f}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, f, project, root
+}
+func ready(t *testing.T, s *Server) (p.Job, p.Result) {
+	j, err := s.Claim(t.Context())
+	if err != nil || j.Claim == "" {
+		t.Fatalf("claim: %+v %v", j, err)
+	}
+	h := gitTest(t, j.Project.Path, "commit-tree", gitTest(t, j.Project.Path, "rev-parse", "HEAD^{tree}"), "-p", j.Base, "-m", "candidate")
+	gitTest(t, j.Project.Path, "update-ref", "refs/heads/"+j.Branch, h)
+	return j, p.Result{Status: "ready", Summary: "done", Head: h, Review: p.Review{Decision: "approve", Message: "ok", Head: h, Base: j.Base, Digest: j.Digest}}
+}
+func TestOwnershipAndUncertainMerge(t *testing.T) {
+	s, f, _, _ := setup(t, false)
+	ctx := t.Context()
+	j, r := ready(t, s)
+	if other, err := s.Claim(ctx); err != nil || other.Claim != "" {
+		t.Fatal(other, err)
+	}
+	f.loseAck = true
+	if err := s.Finish(ctx, j.Claim, r); err != nil {
+		t.Fatal(err)
+	}
+	if f.merges != 1 || f.closes != 1 || f.records != 1 {
+		t.Fatal(f)
+	}
+	_ = s.Finish(ctx, j.Claim, r)
+	if f.merges != 1 || f.closes != 1 {
+		t.Fatal("duplicate write")
+	}
+}
+func TestStaleAndRevoked(t *testing.T) {
+	for _, reason := range []string{"review", "issue", "base", "pause", "head"} {
+		t.Run(reason, func(t *testing.T) {
+			s, f, _, _ := setup(t, false)
+			ctx := t.Context()
+			j, r := ready(t, s)
+			switch reason {
+			case "review":
+				r.Review.Digest = "bad"
+			case "issue":
+				f.issues[0].Body = "new"
+			case "base":
+				f.base = "another"
+			case "pause":
+				if err := s.Act(ctx, p.Action{Project: "demo", Issue: j.Issue.ID, Action: "pause"}); err != nil {
+					t.Fatal(err)
+				}
+			case "head":
+				gitTest(t, j.Project.Path, "update-ref", "refs/heads/"+j.Branch, j.Base)
+			}
+			_ = s.Finish(ctx, j.Claim, r)
+			if f.merges != 0 || f.closes != 0 {
+				t.Fatal(f)
+			}
+		})
+	}
+}
+func TestApprovalAndArchiveSurviveReplacement(t *testing.T) {
+	s, f, proj, dir := setup(t, true)
+	ctx := t.Context()
+	j, r := ready(t, s)
+	e := p.Event{ID: "x", Agent: "w", Role: "worker", Kind: "talk", Text: "hello"}
+	for range 2 {
+		if err := s.Log(ctx, j.Claim, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := p.BoardRequest{ID: "post", Role: "reviewer", Agent: "r", Op: "post", Text: "one"}
+	for range 2 {
+		if _, err := s.Board(ctx, j.Claim, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Finish(ctx, j.Claim, r); err != nil || f.merges != 0 {
+		t.Fatal(f, err)
+	}
+	s, err := New(dir, []p.Project{proj}, map[string]p.Host{"demo": f}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if es, err := s.Logs(ctx, "demo", j.Issue.ID); err != nil || len(es) < 1 || es[0].Text != "hello" && es[len(es)-1].Text != "hello" && !strings.Contains(strings.Join(eventTexts(es), "/"), "hello") {
+		t.Fatal(es, err)
+	}
+	ps, err := s.Posts(ctx, "")
+	if err != nil || len(ps) != 1 {
+		t.Fatal(ps, err)
+	}
+	a := p.Action{Action: "approve", Project: "demo", Issue: j.Issue.ID, Head: "bad"}
+	if err := s.Act(ctx, a); err == nil {
+		t.Fatal("stale approval")
+	}
+	a.Head = r.Head
+	if err := s.Act(ctx, a); err != nil || f.merges != 1 || f.closes != 1 {
+		t.Fatal(f, err)
+	}
+}
+func eventTexts(es []p.Event) (xs []string) {
+	for _, v := range es {
+		xs = append(xs, v.Text)
+	}
+	return
+}
+func TestProjectControlsAndDependencies(t *testing.T) {
+	s, f, project, _ := setup(t, false)
+	ctx := t.Context()
+	f.issues[0].Body = "Depends-on: #2"
+	f.issues = append(f.issues, p.Issue{ID: "2", Title: "等待核实", Labels: []string{"draft"}})
+	if j, e := s.Claim(ctx); j.Claim != "" || e != nil {
+		t.Fatal(j, e)
+	}
+	f.issues[1].Closed = true
+	j, r := ready(t, s)
+	if err := s.Act(ctx, p.Action{Project: "demo", Issue: "opaque", Action: "cancel"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Finish(ctx, j.Claim, r)
+	s, err := New(t.TempDir(), []p.Project{project}, map[string]p.Host{"demo": f}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j, e := s.Claim(ctx); !reflect.DeepEqual(j, p.Job{}) || e != nil {
+		t.Fatal(j, e)
+	}
+}
+func TestExpiredOwnerCannotPublish(t *testing.T) {
+	s, f, _, _ := setup(t, false)
+	j, r := ready(t, s)
+	s.now = func() time.Time { return time.Now().Add(time.Hour) }
+	_ = s.Finish(t.Context(), j.Claim, r)
+	if f.merges != 0 {
+		t.Fatal("expired owner")
+	}
+}
+
+func TestAdmissionIgnoresTitle(t *testing.T) {
+	for _, text := range []string{"[draft] 括号在标题里的展示", "[WIP] 修改标识", "取消", "恢复"} {
+		i := p.Issue{Title: text, Labels: []string{"ready"}}
+		pr := p.Project{RequiredLabel: "ready"}
+		if !admits(pr, i) {
+			t.Fatalf("title interfered with explicit admission %q", text)
+		}
+		i.Labels = append(i.Labels, "draft")
+		if admits(pr, i) {
+			t.Fatal("draft label ignored")
+		}
+	}
+}
