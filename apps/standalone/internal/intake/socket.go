@@ -12,6 +12,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
+	larkcallback "github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
 )
@@ -102,6 +103,22 @@ func (c SocketConfig) deliver(routes map[string]*feishuHub, ev *larkim.P2Message
 	return err
 }
 
+// deliverCard routes one card.action.trigger callback to the hub bound to
+// the callback's chat; other chats and other apps are refused.
+func (c SocketConfig) deliverCard(routes map[string]*feishuHub, ev *larkcallback.CardActionTriggerEvent) *larkcallback.CardActionTriggerResponse {
+	if ev == nil || ev.EventV2Base == nil || ev.EventV2Base.Header == nil || ev.Event == nil || ev.Event.Context == nil || ev.Event.Action == nil || ev.Event.Operator == nil {
+		return cardToast("error", "卡片回调内容不完整")
+	}
+	if ev.EventV2Base.Header.AppID == "" || ev.EventV2Base.Header.AppID != c.AppID {
+		return cardToast("error", "回调应用不匹配")
+	}
+	h := routes[ev.Event.Context.OpenChatID]
+	if h == nil {
+		return cardToast("error", "当前群未绑定工单操作")
+	}
+	return h.handleCardAction(ev)
+}
+
 func (c SocketConfig) Listen(ctx context.Context, desk protocol.Desk, cfg Config, secret string) error {
 	hubs, err := socketRoutes(desk, cfg, c, secret)
 	if err != nil {
@@ -111,11 +128,7 @@ func (c SocketConfig) Listen(ctx context.Context, desk protocol.Desk, cfg Config
 		h.restore()
 		go h.loop()
 	}
-	d := dispatcher.NewEventDispatcher("", "")
-	d.OnP2MessageReceiveV1(func(_ context.Context, ev *larkim.P2MessageReceiveV1) error {
-		return c.deliver(hubs, ev)
-	})
-	cli := larkws.NewClient(c.AppID, secret, larkws.WithEventHandler(d), larkws.WithLogLevel(larkcore.LogLevelError),
+	cli := larkws.NewClient(c.AppID, secret, larkws.WithEventHandler(c.dispatcher(hubs)), larkws.WithLogLevel(larkcore.LogLevelError),
 		larkws.WithOnReady(func() { log.Printf("feishu connected groups=%d", len(hubs)) }),
 		larkws.WithOnDisconnected(func() { log.Print("feishu disconnected") }),
 		larkws.WithOnReconnected(func() { log.Print("feishu reconnected") }))
@@ -123,4 +136,15 @@ func (c SocketConfig) Listen(ctx context.Context, desk protocol.Desk, cfg Config
 		return causef("feishu socket", []string{secret}, err)
 	}
 	return nil
+}
+
+func (c SocketConfig) dispatcher(hubs map[string]*feishuHub) *dispatcher.EventDispatcher {
+	d := dispatcher.NewEventDispatcher("", "")
+	d.OnP2MessageReceiveV1(func(_ context.Context, ev *larkim.P2MessageReceiveV1) error {
+		return c.deliver(hubs, ev)
+	})
+	d.OnP2CardActionTrigger(func(ctx context.Context, ev *larkcallback.CardActionTriggerEvent) (*larkcallback.CardActionTriggerResponse, error) {
+		return c.deliverCard(hubs, ev), nil
+	})
+	return d
 }

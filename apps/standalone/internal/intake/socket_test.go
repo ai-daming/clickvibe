@@ -14,7 +14,7 @@ func TestSocketOnlyRoutesMentionedGroup(t *testing.T) {
 	desk := newMockDesk()
 	desk.projects = []string{"demo", "second"}
 	cfg := SocketConfig{AppID: "example", OpenID: "bot", Groups: map[string]SocketGroup{"A": {Project: "demo", Approvers: []string{"ou_a"}}, "B": {Project: "second"}}}
-	r, e := socketRoutes(desk, Config{DataDir: t.TempDir(), Model: toolCLI(t, "cv_issue_action", `{"action":"approve"}`, true), ModelTimeout: 10}, cfg, "very-secret")
+	r, e := socketRoutes(desk, Config{DataDir: t.TempDir()}, cfg, "very-secret")
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -57,8 +57,14 @@ func TestSocketOnlyRoutesMentionedGroup(t *testing.T) {
 	h.eng.mu.Unlock()
 	desk.addItem("second", protocol.Item{Issue: protocol.Issue{ID: "2"}, Status: "approval", PR: protocol.PR{Head: "abc"}})
 	job.Text = "同意合入这一版"
-	if _, _, err := h.handle(t.Context(), job); err == nil || !strings.Contains(err.Error(), "审批人名单") || len(desk.acts) != 0 {
-		t.Fatal("another group approved", err, desk.acts)
+	if _, err := h.eng.TalkByFeishu(t.Context(), FeishuRef{OpenID: job.User, Chat: job.Chat, Root: job.Root}, job.Who, job.Text); err != nil {
+		t.Fatal("another group rejected plain text", err)
+	}
+	if len(desk.acts) != 0 {
+		t.Fatal("another group approved", desk.acts)
+	}
+	if len(desk.comments) != 1 || desk.comments[0].Role != "user" || desk.comments[0].Text != job.Text {
+		t.Fatal("plain text must stay a user comment", desk.comments)
 	}
 	send("followup", "B", "else", "m")
 	if len(h.queue) != 1 {
@@ -83,7 +89,7 @@ func TestSocketAcceptsMediaWhileTopicIsStillQueued(t *testing.T) {
 	desk := newMockDesk()
 	desk.projects = []string{"demo"}
 	cfg := SocketConfig{AppID: "app", OpenID: "bot", Groups: map[string]SocketGroup{"g": {Project: "demo"}}}
-	hubs, err := socketRoutes(desk, Config{DataDir: t.TempDir(), Model: toolCLI(t, "cv_issue_action", `{"action":"approve"}`, true), ModelTimeout: 10}, cfg, "fake")
+	hubs, err := socketRoutes(desk, Config{DataDir: t.TempDir()}, cfg, "fake")
 	if err != nil {
 		t.Fatal(err)
 	}

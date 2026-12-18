@@ -52,7 +52,7 @@ runner_pid=$!
 
 使用 Bash 运行这段示例。打开 [本机控制台](http://127.0.0.1:8787/)，用配置的管理员用户名（默认 `admin`）和输入的密码登录。默认只监听本机。若通过反向代理开放访问，自行配置 HTTPS，限定访问范围。执行令牌只可访问执行接口。
 
-当前版本的对话模型随 Server 配置。[目标架构](../../docs/design/standalone.md)中的独立 Intake、按活跃 Team 分发对话以及多机 Runner 仍待实现。
+建单前的需求模型随 Server 配置。建单后，当前 Team 的 Lead 接话。没有活跃 Team 时，Server 按工单事实回复。建单、Team 启动和本次执行结束都会通知原会话。[目标架构](../../docs/design/standalone.md)中的独立 Intake 和多机 Runner 仍待实现。
 
 在「工单」中直接建单，或者在「需求会话」中先一起看代码、聊需求，明确说可以开工后才建单。需要预览时可以直接提出。已有有效 Issue 可以跳过 Intake，不配置 `intake.model` 也能领取。刷新查看执行情况，点开待批准的单核实版本后批准。审批针对页面中显示的提交。若需求、基线或候选变化，须重新检查、评审。建单后，开发对话会写入项目 Issue 评论，项目中有评论阅读权限的人可以看到原话。Lead 提问时会保留工作区等回复，也可以继续安排其他工作。等人时仍占一个 Team 名额。部分交付需写明剩余内容，合入后原单保留，明确继续才会创建下一条分支。取消或暂停会撤销当前领取权。
 
@@ -71,7 +71,7 @@ runner_pid=$!
 - 可以在项目下设置 `"worker_profiles":{"api":{"id":"backend","name":"服务端开发","description":"负责 Go 服务"}}`。Lead 选用 `api` 时，Server 会把该次派工的身份快照记入日志和帖子。多个项目可使用相同档案 ID。日志页支持按 ID 筛选及导出。未配置映射的临时角色不会凭同名自动合并。
 - GitHub 项目设置 `kind: "github"`、`repo: "owner/name"`，并配置相应本地仓库及指向它的 `origin`。Server 侧需可用的 Git 认证与已登录的 `gh`。启动前建好接管标签，默认 `clickvibe`。用 `required_ci` 配置要等待的检查名。GitHub 分支保护仍然生效。独立 Reviewer 的记录以关联提交的 PR 评论保存，不能替代平台要求的人员 Review。
 - GitHub 项目默认按 `clickvibe` 标签接管。若原来没有标签约定，可在项目上设置 `all_new_issues: true` 并省略 `required_label`，首次接入时将已有开放单暂停，随后新建的普通单可直接进入队列。初次切换要在启动 Runner 前核对实际待办数量，确保没有旧任务留在可领取状态。
-- 飞书单项目 Webhook 使用 `POST /feishu/webhook`。在 `intake.feishu` 下配置 `app_id`、`project`、`allowed_users` 和 `approvers`（用户 open_id 列表），Server 环境设置 `CV_FEISHU_SECRET`、`CV_FEISHU_VERIFICATION_TOKEN`。建单后在原话题或 Web 工单详情继续用自然语言讨论进度、追加要求或决定下一步，无需操作口令。飞书和 Web 都支持收发图片和文件，发送材料不会自动开工。Web 也支持手工填入材料引用，不自动下载链接。旧版飞书服务无需同时接入同一事件。
+- 飞书单项目 Webhook 使用 `POST /feishu/webhook`。在 `intake.feishu` 下配置 `app_id`、`project`、`allowed_users` 和 `approvers`（用户 open_id 列表），Server 环境设置 `CV_FEISHU_SECRET`、`CV_FEISHU_VERIFICATION_TOKEN`。建单后在原话题或 Web 工单详情继续讨论。普通文字不会恢复、暂停或批准工单。使用飞书卡片需在应用中订阅 [卡片回传交互](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/receive-and-handle-callbacks)（`card.action.trigger`），也可在 Web 工单页操作。飞书和 Web 都支持收发图片和文件，发送材料不会自动开工。Web 也支持手工填入材料引用，不自动下载链接。旧版飞书服务无需同时接入同一事件。
 
 - 使用飞书长连接时，在 Server 配置顶层添加 `feishu_socket`，与上述 Webhook 二选一。设置 `CV_FEISHU_SECRET` 后，每个群按 `chat_id` 路由到指定项目。群成员通过 @ 机器人发起需求，原提问者可以在同一话题继续发文字、图片或文件。审批名单只对该群有效。切换前停止同一机器人的旧连接，核对连接日志中的群数量。
 

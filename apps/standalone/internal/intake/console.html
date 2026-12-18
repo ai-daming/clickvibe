@@ -66,6 +66,7 @@
   .msg.user { background:var(--accent-weak); margin-left:auto; }
   .msg.assistant { background:#f0f2f4; }
   .msg.lead { background:var(--ok-weak); }
+  .msg.server { background:var(--accent-weak); }
   .msg .who { font-size:11px; color:var(--muted); margin-bottom:2px; }
   .draft { border:1px solid var(--line); border-left:3px solid var(--accent); border-radius:8px; padding:12px; margin:10px 0; }
   .dup { background:var(--warn-weak); color:var(--warn); border-radius:8px; padding:8px 12px; font-size:13px; margin:8px 0; }
@@ -139,7 +140,7 @@
       <div id="discussion-error" class="banner" role="alert"></div>
       <form id="discussion-form">
         <textarea id="discussion-text" aria-label="开发对话" placeholder="询问进展、补充要求，或告诉团队接下来怎么做"></textarea>
-        <div class="kv" id="discussion-hint">开发消息会写入本项目的 Issue 评论。建单前的对话不会公布，附件仅原会话可见。</div>
+        <div class="kv" id="discussion-hint">消息写入 Issue 评论。Team 工作时由 Lead 回答，其他时候显示工单状态。恢复、批准等请使用下方按钮。附件仅原会话可见。</div>
         <div class="row">
           <input type="file" multiple id="discussion-files" aria-label="添加图片或文件">
           <button type="submit" class="btn primary" id="discussion-send" disabled>发送</button>
@@ -245,7 +246,7 @@ function busy(btn, on, label) {
   else { btn.disabled = false; btn.textContent = btn.dataset.label || btn.textContent; }
 }
 function statusText(s) {
-  var m = {available:'待领取',running:'进行中',blocked:'受阻',needs_input:'等待输入',approval:'待批准',closed:'已关闭',paused:'已暂停',cancelled:'已取消'};
+  var m = {available:'待领取',starting:'启动中',running:'进行中',blocked:'受阻',needs_input:'等待输入',approval:'待批准',closed:'已关闭',paused:'已暂停',cancelled:'已取消'};
   return m[s] || s;
 }
 function statusBadge(s) {
@@ -343,11 +344,12 @@ function loadItems() {
   return api('/api/items?project=' + encodeURIComponent($('items-project').value)).then(function(d) {
     if (ticket !== itemTicket) return;
     state.items = d.items || [];
-    if (!state.items.length) { banner('items-banner','empty','暂无工单'); return; }
+    if (!state.items.length) banner('items-banner','empty','暂无开放工单');
     state.items.forEach(function(it) {
       var card = document.createElement('div'); card.className = 'item';
       var head = document.createElement('div'); head.className = 'row';
-      head.appendChild(statusBadge(it.status));
+      it.badge = statusBadge(it.status);
+      head.appendChild(it.badge);
       var prj = document.createElement('span'); prj.className = 'm';
       prj.textContent = it.project; head.appendChild(prj);
       var title = document.createElement('div'); title.className = 't'; title.textContent = it.issue.title;
@@ -361,6 +363,12 @@ function loadItems() {
       return it.project === selectedItem.project && it.issue.id === selectedItem.id;
     });
     if (current) showItem(current);
+    else if (selectedItem && (!$('items-project').value || selectedItem.project === $('items-project').value)) {
+      var selected = selectedItem;
+      return api('/api/issues/discussion?project=' + encodeURIComponent(selected.project) + '&issue=' + encodeURIComponent(selected.id)).then(function(c) {
+        if (ticket === itemTicket && selected === selectedItem && c.item) showItem(c.item);
+      });
+    }
   }).catch(function(e){ if (ticket === itemTicket) banner('items-banner','error', e.message); });
 }
 function kvLine(parent, label, value) {
@@ -394,9 +402,6 @@ function mountDiscussion(box, it) {
   box.appendChild($('discussion-template').content.cloneNode(true));
   var messages = $('discussion-messages'), form = $('discussion-form');
   var input = $('discussion-text'), files = $('discussion-files'), btn = $('discussion-send');
-  if (!state.modelEnabled) {
-    banner('discussion-error', 'empty', '模型未启用，仍可直接回复 Lead。暂停、批准等操作请使用下方按钮。');
-  }
   var lastPayload = null, refreshErrored = false;
   function draw(c) {
     var atBottom = messages.scrollTop + messages.clientHeight >= messages.scrollHeight - 4;
@@ -405,23 +410,35 @@ function mountDiscussion(box, it) {
     (c.messages || []).forEach(function(m) { appendMessage(messages, m, c.id, false); });
     messages.scrollTop = atBottom ? messages.scrollHeight : top;
   }
+  var timer, revision = 0;
   async function refresh() {
+    var current = ++revision;
+    clearTimeout(timer);
     try {
       if (!form.isConnected || form.inert || document.hidden || !$('sec-items').classList.contains('active')) return;
       const c = await api('/api/issues/discussion?project=' + encodeURIComponent(it.project) +
           '&issue=' + encodeURIComponent(it.issue.id));
-      if (!form.isConnected || form.inert) return;
+      if (!form.isConnected || form.inert || current !== revision) return;
+      if (c.item && (c.item.status !== it.status || c.item.detail !== it.detail || c.item.pr.head !== it.pr.head)) {
+        Object.assign(it, c.item, {detail:c.item.detail});
+        if (it.badge) {
+          var next = statusBadge(it.status);
+          it.badge.replaceWith(next);
+          it.badge = next;
+        }
+        updateDetails(box, it);
+      }
       var payload = JSON.stringify(c.messages || []);
       if (payload !== lastPayload) draw(c);
       lastPayload = payload;
       if (refreshErrored) { clearBanner('discussion-error'); refreshErrored = false; }
       btn.disabled = false;
     } catch (e) {
-      if (!form.isConnected || form.inert) return;
+      if (!form.isConnected || form.inert || current !== revision) return;
       refreshErrored = true;
       banner('discussion-error', 'error', '刷新开发对话失败，' + e.message);
     } finally {
-      if (form.isConnected) setTimeout(refresh, 10000);
+      if (current === revision && form.isConnected) timer = setTimeout(refresh, 10000);
     }
   }
   refresh();
@@ -436,9 +453,13 @@ function mountDiscussion(box, it) {
     clearBanner('discussion-error');
     refreshErrored = false;
     form.inert = true;
-    busy(btn, true, '讨论中…');
+    busy(btn, true, '发送中…');
     sendTalk({project: it.project, issue: it.issue.id, text: text}, uploads).then(function() {
-      if (form.isConnected) loadItems();
+      if (!form.isConnected) return;
+      form.reset();
+      form.inert = false;
+      busy(btn, false);
+      refresh();
     }).catch(function(e) {
       if (!form.isConnected) return;
       form.inert = false;
@@ -451,6 +472,15 @@ function showItem(it) {
   selectedItem = {project: it.project, id: it.issue.id};
   var box = $('item-detail');
   box.textContent = ''; box.style.display = 'block';
+  box.appendChild(document.createElement('div'));
+  mountDiscussion(box, it);
+  box.appendChild(document.createElement('div'));
+  updateDetails(box, it);
+  if ($('sec-items').classList.contains('active')) box.scrollIntoView({block:'start'});
+}
+function updateDetails(container, it) {
+  var box = container.firstElementChild;
+  box.textContent = '';
   var h = document.createElement('h2');
   h.appendChild(statusBadge(it.status));
   var sp = document.createElement('span'); sp.textContent = '　' + it.issue.title; h.appendChild(sp);
@@ -462,7 +492,8 @@ function showItem(it) {
     var u = document.createElement('div'); u.className = 'kv'; u.textContent = '链接：';
     u.appendChild(safeLink(it.issue.url)); box.appendChild(u);
   }
-  mountDiscussion(box, it);
+  box = container.lastElementChild;
+  box.textContent = '';
   var body = document.createElement('h3'); body.textContent = 'Issue 正文'; box.appendChild(body);
   var pre = document.createElement('pre'); pre.textContent = it.issue.body || '（空）'; box.appendChild(pre);
   if (it.pr && it.pr.id) {
@@ -479,7 +510,7 @@ function showItem(it) {
   }
   var act = document.createElement('h3'); act.textContent = '操作'; box.appendChild(act);
   var row = document.createElement('div'); row.className = 'row'; box.appendChild(row);
-  var baseReq = {project: it.project, issue: it.issue.id};
+  var baseReq = {project: it.project, issue: it.issue.id, expected_status:it.status, head:it.pr.head};
   if (it.status === 'approval' && it.pr && it.pr.head) {
     var seenHead = it.pr.head;
     var appr = actionButton('批准候选 ' + seenHead.slice(0,10), 'primary', function() {
@@ -487,7 +518,7 @@ function showItem(it) {
     });
     row.appendChild(appr);
   }
-  if (['available','running','blocked','approval'].includes(it.status)) {
+  if (['available','starting','running','blocked','approval'].includes(it.status)) {
     var pause = actionButton('暂停', '', function() {
       doAction(Object.assign({}, baseReq, {action:'pause'}), pause);
     });
@@ -499,7 +530,7 @@ function showItem(it) {
     });
     row.appendChild(resume);
   }
-  if (['needs_input','approval','running'].includes(it.status)) {
+  if (['needs_input','paused','approval','running'].includes(it.status)) {
     // 答复与部分交付各自跟随自己的按钮，互不混淆。
     var wrap1 = document.createElement('div'); wrap1.className = 'row';
     var ta = document.createElement('textarea');
@@ -528,7 +559,6 @@ function showItem(it) {
     });
     row.appendChild(cancel);
   }
-  if ($('sec-items').classList.contains('active')) box.scrollIntoView({block:'start'});
 }
 $('items-refresh').addEventListener('click', loadItems);
 $('items-project').addEventListener('change', function(){ selectedItem = null; loadItems(); });
@@ -610,8 +640,8 @@ function appendMessage(msgs, m, convID, inDraft) {
   var el = document.createElement('div'); el.className = 'msg ' + m.role;
   var who = document.createElement('div'); who.className = 'who';
   who.textContent = msgs.id === 'discussion-messages'
-    ? (m.role === 'lead' ? 'Lead' : m.role === 'assistant' ? '助手' : '用户')
-    : (m.role === 'user' ? '我' : '助手');
+    ? (m.role === 'server' ? 'Server' : m.role === 'lead' ? 'Lead' : m.role === 'assistant' ? '助手' : '用户')
+    : (m.role === 'user' ? '我' : m.role === 'server' ? 'Server' : '助手');
   var body = document.createElement('div'); body.textContent = inDraft ? '' : m.text;
   el.appendChild(who); el.appendChild(body);
   (m.attachments || []).forEach(function(a) { renderMaterial(el, a, convID); });

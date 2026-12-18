@@ -65,6 +65,15 @@ func profile(profiles map[string]p.Profile, role, agent string) *p.Profile {
 }
 
 func (s *Server) Log(ctx context.Context, key string, event p.Event) error {
+	if err := s.archiveEvent(key, event); err != nil {
+		return err
+	}
+	if event.Agent == "team" && event.Role == "system" && event.Kind == "start" {
+		return s.started(key)
+	}
+	return nil
+}
+func (s *Server) archiveEvent(key string, event p.Event) error {
 	b, e := os.ReadFile(filepath.Join(s.root, "origins", hash(key)))
 	if os.IsNotExist(e) {
 		return ErrStale

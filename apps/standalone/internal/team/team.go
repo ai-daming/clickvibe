@@ -128,7 +128,7 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 		job: job, models: models, dir: dir, sink: sink, repo: job.Project.Path,
 		base: job.Head, branch: branch,
 		members: map[string]*member{}, inbox: map[string][]msg{},
-		busy: map[string]bool{}, res: map[string]*workResult{}, seen: map[string]string{},
+		busy: map[string]bool{}, res: map[string]*workResult{},
 		wake: make(chan struct{}, 1),
 	}
 	t.wctx, t.cancel = context.WithCancel(ctx)
@@ -167,9 +167,6 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 			res.FeedbackDigest = protocol.FeedbackDigest(t.job.Feedback)
 		}
 	}()
-	if err := t.logf(ctx, "team", "system", "start", "", branch+" "+t.base); err != nil {
-		return protocol.Result{}, err
-	}
 	// A resumed candidate may predate this claim's target branch.
 	if job.Head != "" && job.Base != "" && job.Head != job.Base {
 		head, err := integrate(ctx, t.repo, t.dir, job.Head, []string{job.Base})
@@ -197,6 +194,11 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 	t.mu.Lock()
 	t.members["lead"] = lead
 	t.mu.Unlock()
+	// The run only exists once the Lead workspace does; a worktree failure
+	// above must leave no start event behind.
+	if err := t.logf(ctx, "team", "system", "start", "", branch+" "+t.base); err != nil {
+		return protocol.Result{}, err
+	}
 	for {
 		prior, e := revParse(ctx, lead.wt, "HEAD")
 		if e != nil {
@@ -242,10 +244,12 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 			t.mu.Unlock()
 			t.logf(ctx, "lead", "lead", "stop", out.To, out.Summary)
 		case "wait":
-			t.waitEvent(ctx)
+			t.waitWorkers(ctx, false)
 		case "integrate", "review":
-			if out.Action == "review" && out.Integrate == nil {
-				t.waitAll(ctx)
+			if out.Action == "review" && out.Integrate == nil && t.waitWorkers(ctx, true) {
+				// Fresh human input arrived while waiting: the Lead reads it
+				// in the next turn; the review is not started over it.
+				continue
 			}
 			res, done, err := t.integrateResults(ctx, out)
 			if err != nil {
@@ -308,21 +312,32 @@ func freshUser(cs []protocol.Comment, seen map[string]string) bool {
 }
 
 // absorbComments reads the comment channel at the start of each Lead turn
-// and digests it: it clears t.seen and records every current user comment
-// (ID -> text), then refreshes the shared transcript under t.mu.
+// and digests it: every current user comment (ID -> text) is recorded, and
+// new or edited ones are announced to the Lead as system notes in the same
+// critical section that refreshes the shared transcript. The user text is
+// never duplicated into the inbox — the transcript already carries it.
 func (t *team) absorbComments(ctx context.Context) error {
 	cs, err := t.sink.Comments(ctx)
 	if err != nil {
 		return err
 	}
-	clear(t.seen)
-	for _, c := range cs {
-		if c.Role == "user" {
-			t.seen[c.ID] = c.Text
+	seen := make(map[string]string, len(t.seen))
+	var unread []msg
+	for i, c := range cs {
+		if c.Role != "user" {
+			continue
 		}
+		if old, ok := t.seen[c.ID]; t.seen != nil && (!ok || old != c.Text) {
+			unread = append(unread, msg{From: "system", Text: fmt.Sprintf("Feedback entry %d is a new or edited user message.", i+1)})
+		}
+		seen[c.ID] = c.Text
 	}
 	t.mu.Lock()
+	t.seen = seen
 	t.job.Feedback = protocol.Transcript(cs)
+	if len(unread) > 0 {
+		t.inbox["lead"] = append(t.inbox["lead"], unread...)
+	}
 	t.mu.Unlock()
 	return nil
 }
@@ -492,7 +507,7 @@ func (t *team) assign(ctx context.Context, out operation) error {
 			t.runWorker(work, s.a, s.m, baseSnap)
 		}(s)
 	}
-	t.waitEvent(ctx)
+	t.waitWorkers(ctx, false)
 	return nil
 }
 
@@ -524,38 +539,36 @@ func (t *team) finishWorker(ctx context.Context, r *workResult) {
 	}
 }
 
-// waitEvent blocks until the Lead has an inbox message or a worker completes.
-// Stale wakeups are tolerated: the predicate is rechecked under the mutex.
-func (t *team) waitEvent(ctx context.Context) {
+// waitWorkers blocks until the Lead may proceed: a worker completion or an
+// inbox message ends it (all=false); no active worker session ends it. While
+// waiting it polls the comment channel every commentPoll; only a new or
+// edited user comment ends the wait early with true (left undigested). A
+// transient read failure is logged (sanitized) and the wait continues. Stale
+// wakeups are tolerated: the predicate is rechecked under the mutex.
+func (t *team) waitWorkers(ctx context.Context, all bool) bool {
+	ticker := time.NewTicker(commentPoll)
+	defer ticker.Stop()
 	for {
 		t.mu.Lock()
 		in := len(t.inbox["lead"]) > 0
 		act := t.active
 		t.mu.Unlock()
-		if in || act == 0 {
-			return
+		if act == 0 || (!all && in) {
+			return false
 		}
 		select {
 		case <-t.wake:
 		case <-ctx.Done():
-			return
-		}
-	}
-}
-
-// waitAll blocks until no worker session is active.
-func (t *team) waitAll(ctx context.Context) {
-	for {
-		t.mu.Lock()
-		act := t.active
-		t.mu.Unlock()
-		if act == 0 {
-			return
-		}
-		select {
-		case <-t.wake:
-		case <-ctx.Done():
-			return
+			return true
+		case <-ticker.C:
+			cs, err := t.sink.Comments(ctx)
+			if err != nil {
+				t.logf(ctx, "team", "system", "note", "lead", "comment read failed, retrying: "+protocol.Diagnostic(err.Error()))
+				continue
+			}
+			if freshUser(cs, t.seen) {
+				return true
+			}
 		}
 	}
 }

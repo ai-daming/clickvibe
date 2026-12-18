@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ai-daming/clickvibe/apps/standalone/internal/modeltools"
 )
 
 // writeScript drops an executable fake model CLI into the test directory.
@@ -199,6 +201,33 @@ func TestChatCannotSubmitDraft(t *testing.T) {
 		if err != nil || out.Question != reply || out.Title != "" || out.Body != "" {
 			t.Fatal(out, err)
 		}
+	}
+}
+
+// The chat can confirm or reuse its own pending draft; it is never offered
+// an issue-action tool, because no chat message may operate an issue.
+func TestChatToolsOfferOnlyTheDraft(t *testing.T) {
+	c := &conversation{ID: "c1", Project: "demo", Drafts: []draft{{Version: 3, Title: "t", Body: "b"}}}
+	nop := func(string, string, json.RawMessage) modeltools.Result { return modeltools.Reply("", nil) }
+	a := newChatActions(c, 3)
+	h := a.tools(modeltools.Handler{Call: nop})
+	names := map[string]bool{}
+	for _, d := range h.Definitions {
+		names[d.Name] = true
+	}
+	if !names["cv_use_draft"] || names["cv_issue_action"] || names["cv_authorize_action"] || names["cv_authorize_draft"] {
+		t.Fatalf("chat tools must offer cv_use_draft only, got %v", names)
+	}
+	// Without a pending draft the chat offers no action tool at all, and a
+	// cv_use_draft call is refused instead of acting.
+	bare := newChatActions(c, 0)
+	hb := bare.tools(modeltools.Handler{Call: nop})
+	if len(hb.Definitions) != 0 {
+		t.Fatalf("no pending draft must mean no extra tools, got %v", hb.Definitions)
+	}
+	res := hb.Call("1", "cv_use_draft", json.RawMessage(`{}`))
+	if !res.IsError {
+		t.Fatal("cv_use_draft without a draft must be refused")
 	}
 }
 

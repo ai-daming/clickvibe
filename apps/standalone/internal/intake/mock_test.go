@@ -191,3 +191,30 @@ func TestMockDeskCommentsAreScopedToIssue(t *testing.T) {
 		t.Fatalf("other project saw comments: %v", cs)
 	}
 }
+
+func (m *mockDesk) Item(ctx context.Context, project, issue string) (protocol.Item, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, it := range m.items[project] {
+		if it.Issue.ID == issue {
+			return it, nil
+		}
+	}
+	for _, i := range m.created {
+		if i.ID == issue {
+			return protocol.Item{Project: project, Issue: i, Status: "available"}, nil
+		}
+	}
+	return protocol.Item{}, protocol.ErrIssueNotFound
+}
+
+func (*mockDesk) OnIssueMessage(func(protocol.Item, protocol.Comment)) {}
+
+func (m *mockDesk) Discussion(ctx context.Context, project, issue string) (protocol.Item, []protocol.Comment, error) {
+	it, err := m.Item(ctx, project, issue)
+	if err != nil {
+		return it, nil, err
+	}
+	cs, err := m.Comments(ctx, project, issue)
+	return it, cs, err
+}

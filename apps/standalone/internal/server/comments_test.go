@@ -86,7 +86,7 @@ func TestClaimCommentsHTTP(t *testing.T) {
 	defer web.Close()
 	cli := node.NewClient(web.URL, "key", j.Claim, t.TempDir())
 	notified := make(chan string, 1)
-	s.OnLeadComment(func(project, issue string, c p.Comment) { notified <- project + "/" + issue + "/" + c.Text })
+	s.OnIssueMessage(func(it p.Item, c p.Comment) { notified <- it.Project + "/" + it.Issue.ID + "/" + c.Text })
 	question := p.Comment{RequestID: "ask1", Text: "方案 A 还是 B？", Role: "lead"}
 	if err := cli.Comment(ctx, question); err != nil {
 		t.Fatal(err)

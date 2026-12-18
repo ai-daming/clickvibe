@@ -148,17 +148,21 @@ func TestBuildPromptContextBounds(t *testing.T) {
 	if strings.Contains(raw, "TAILTAIL") || strings.Contains(raw, "\n第一行") {
 		t.Fatalf("issue fields must be clipped and fully quoted: %s", raw)
 	}
+	// The builder stays a pre-create discussion prompt: bound development
+	// conversations never reach the model, so there is no bound variant —
+	// no dedicated issue section and no full body of any single issue.
 	conv.IssueID = "d2"
-	bound := buildPrompt(conv, items, conv.Messages[:len(conv.Messages)-1], cur, nil, "契约内容")
-	if !strings.HasPrefix(bound, developmentInstructions) || !strings.Contains(bound, "d2") || !strings.Contains(bound, "TAILTAIL") || strings.Contains(bound, "多行工单") || strings.Contains(bound, "契约内容") {
-		t.Fatal("development prompt lost the current issue or included other issues")
+	bound := buildPrompt(conv, items, nil, cur, nil, "契约内容")
+	if strings.Contains(bound, "关联 Issue") || strings.Contains(bound, "TAILTAIL") {
+		t.Fatal("the prompt builder must not have a bound variant", bound)
 	}
 
 }
 
-// Reproduction: a talk round for a conversation already bound to an issue
-// must return the existing bound error before calling the model, without
-// appending any user message or clearing Confirmable.
+// Reproduction: a talk round for a Web private conversation already bound
+// to an issue must return the existing bound error before calling the model,
+// without appending any user message or clearing Confirmable. Only the
+// explicit project+issue page and Feishu deliver bound words as comments.
 func TestBoundIssueTalkReturnsBeforeModelWithoutMutation(t *testing.T) {
 	desk := newMockDesk()
 	e := mustEngine(t, desk, draftScript(testDraftJSON), "")
@@ -265,8 +269,8 @@ func TestCrossProjectTalkForbidden(t *testing.T) {
 	}
 }
 
-// A conversation already bound to an issue must not accept a new draft
-// version.
+// A Web private conversation already bound to an issue must not accept a
+// new draft version: the round is refused before any model or desk call.
 func TestBoundIssueRejectsNewDraftVersion(t *testing.T) {
 	desk := newMockDesk()
 	e := mustEngine(t, desk, draftScript(testDraftJSON), "")

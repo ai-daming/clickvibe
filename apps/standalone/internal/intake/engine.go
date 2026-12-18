@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	_ "embed"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -30,11 +31,12 @@ type TalkInput struct {
 
 // Turn is the assistant-side result of one talk round.
 type Turn struct {
-	Attachments    []Attachment `json:"attachments,omitempty"`
-	ConversationID string       `json:"conversation_id"`
-	Question       string       `json:"question,omitempty"`
-	Draft          *DraftView   `json:"draft,omitempty"`
-	Reply          string       `json:"reply"`
+	Attachments    []Attachment   `json:"attachments,omitempty"`
+	ConversationID string         `json:"conversation_id"`
+	Question       string         `json:"question,omitempty"`
+	Draft          *DraftView     `json:"draft,omitempty"`
+	Item           *protocol.Item `json:"item,omitempty"`
+	Reply          string         `json:"reply"`
 }
 
 // DraftView is what the Web/Feishu channels show for one draft version.
@@ -47,6 +49,7 @@ type DraftView struct {
 
 // ConvView is an owner-readable snapshot of a conversation.
 type ConvView struct {
+	Item      *protocol.Item        `json:"item,omitempty"`
 	ID        string                `json:"id"`
 	Kind      string                `json:"kind"`
 	User      string                `json:"-"`
@@ -99,6 +102,8 @@ func newEngine(desk protocol.Desk, cfg Config) (*Engine, error) {
 }
 
 // Talk appends one user message and runs one model round (when configured).
+// A conversation already bound to an issue never reaches the model: the
+// words go to the desk as a comment and the reply is the status template.
 func (e *Engine) Talk(ctx context.Context, in TalkInput) (Turn, error) {
 	if err := validateConversationInput(in.Project, in.Text, in.Attachments); err != nil {
 		return Turn{}, failStatus(400, "input", "%v", err)
@@ -117,10 +122,13 @@ func (e *Engine) Talk(ctx context.Context, in TalkInput) (Turn, error) {
 		return Turn{}, failStatus(403, "query", "会话属于其他项目，禁止跨项目操作")
 	}
 	if conv.IssueID != "" {
+		// An old Web private conversation never turns later words into a
+		// public comment: the issue page address is the only Web route that
+		// delivers them to the desk.
 		e.mu.Unlock()
 		return Turn{}, failStatus(409, "talk", "会话已绑定 Issue #%s，请在工单中继续讨论开发", conv.IssueID)
 	}
-	return e.talkLocked(ctx, conv, in.Text, in.Attachments, false, nil)
+	return e.talkLocked(ctx, conv, in.Text, in.Attachments)
 }
 
 // TalkByFeishu routes a Feishu message into the conversation bound to
@@ -135,7 +143,20 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 		e.mu.Unlock()
 		return Turn{}, failStatus(403, "query", "会话不存在或当前用户无权操作")
 	}
-	return e.talkLocked(ctx, conv, text, atts, containsID(e.cfg.Feishu.Approvers, ref.OpenID), nil)
+	// Group participants keep separate private drafts and uploads, but
+	// once the topic is bound an addressed follow-up belongs to that Issue.
+	if conv.IssueID == "" && ref.Root != "" && strings.HasPrefix(user, fsIDPre+fsChatGrp+":") {
+		for _, owner := range e.st.st.Convs {
+			if owner.Kind == "feishu" && owner.Project == conv.Project && owner.Chat == conv.Chat && owner.Root == ref.Root && owner.IssueID != "" {
+				conv.IssueID, conv.IssueURL, conv.Reused = owner.IssueID, owner.IssueURL, true
+				break
+			}
+		}
+	}
+	if conv.IssueID != "" {
+		return e.boundTurnLocked(ctx, conv, text, atts, nil)
+	}
+	return e.talkLocked(ctx, conv, text, atts)
 }
 
 // FeishuRef locates a Feishu topic for replies.
@@ -145,13 +166,64 @@ type FeishuRef struct {
 	Root   string // root message id; empty on the very first message
 }
 
-// talkLocked runs one model round. Callers enter holding e.mu. The talk lock
-// is released across the slow model call: a second message for the same
-// conversation is refused as busy instead of queueing, and no mutable
-// conversation field is read outside the lock. Any new user message
-// immediately invalidates the previously drafted version, even when this
-// round ends in a question or an error.
-func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string, atts []Attachment, approver bool, items []protocol.Item) (Turn, error) {
+// After binding only the original words are posted. Keep attachment
+// references and Server replies private to the sender. Enter with e.mu held.
+func (e *Engine) boundTurnLocked(ctx context.Context, conv *conversation, text string, atts []Attachment, known *protocol.Item) (Turn, error) {
+	if conv.busy {
+		e.mu.Unlock()
+		return Turn{}, failStatus(409, "talk", "会话正在处理上一条消息，请稍后再试")
+	}
+	conv.busy = true
+	id, project, issue := conv.ID, conv.Project, conv.IssueID
+	e.mu.Unlock()
+	defer func() {
+		e.mu.Lock()
+		conv.busy = false
+		e.mu.Unlock()
+	}()
+	if err := e.saveFiles(id, atts); err != nil {
+		return Turn{}, err
+	}
+	if strings.TrimSpace(text) == "" && len(atts) > 0 {
+		text = "[附件]"
+	}
+	round := rand.Text()
+	if err := e.desk.Comment(ctx, project, issue, protocol.Comment{Role: "user", Text: text, RequestID: round}); err != nil {
+		return Turn{}, causef("发送评论", e.secrets, err)
+	}
+	var err error
+	if known == nil {
+		var current protocol.Item
+		current, err = e.desk.Item(ctx, project, issue)
+		known = &current
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(atts) > 0 {
+		conv.Messages = append(conv.Messages, message{At: e.st.now(), Role: "user", RequestID: round, Attachments: atts})
+	}
+	reply := known.Reply()
+	if err == nil && conv.Kind != "feishu" && reply != "" {
+		conv.Messages = append(conv.Messages, message{At: e.st.now(), Role: "server", Text: reply})
+	}
+	trimMessages(conv)
+	conv.UpdatedAt = e.st.now()
+	if saveErr := e.st.save(); saveErr != nil {
+		return Turn{}, causef("评论已发送，本地记录", e.secrets, saveErr)
+	}
+	if err != nil {
+		return Turn{}, causef("评论已发送，读取工单状态", e.secrets, err)
+	}
+	return Turn{ConversationID: id, Item: known, Reply: reply}, nil
+}
+
+// talkLocked runs one model round for an unbound conversation. Callers enter
+// holding e.mu. The talk lock is released across the slow model call: a
+// second message for the same conversation is refused as busy instead of
+// queueing, and no mutable conversation field is read outside the lock. Any
+// new user message immediately invalidates the previously drafted version,
+// even when this round ends in a question or an error.
+func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string, atts []Attachment) (Turn, error) {
 	if conv.busy {
 		e.mu.Unlock()
 		return Turn{}, failStatus(409, "talk", "会话正在处理上一条消息，请稍后再试")
@@ -161,18 +233,6 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 		return Turn{}, err
 	}
 	conv.busy = true
-	// Bound development conversations — including reused issues on which
-	// the user may discuss but not act — keep their history in desk comments:
-	// the user's words are written as a comment before the model runs, so a
-	// model failure or misjudgement never loses them.
-	bound := conv.IssueID != ""
-	var comments []protocol.Comment
-	round := rand.Text()
-	replyID := rand.Text()
-	commentText := text
-	if commentText == "" && len(atts) > 0 {
-		commentText = "[附件]"
-	}
 	pending := conv.Confirmable
 	conv.Confirmable = 0
 	conv.UpdatedAt = e.st.now()
@@ -181,25 +241,8 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 		e.mu.Unlock()
 		return Turn{}, err
 	}
-	if bound {
-		var err error
-		comments, err = e.desk.Comments(ctx, conv.Project, conv.IssueID)
-		if err != nil {
-			return release(causef("desk", e.secrets, err))
-		}
-		if err := e.desk.Comment(ctx, conv.Project, conv.IssueID, protocol.Comment{Role: "user", RequestID: round, Text: commentText}); err != nil {
-			return release(causef("发送评论", e.secrets, err))
-		}
-		// Attachment bytes stay local; only the round request ID links them
-		// to the comment. Development text itself is not stored locally.
-		if len(atts) > 0 {
-			conv.Messages = append(conv.Messages, message{At: e.st.now(), Role: "user", RequestID: round, Attachments: atts})
-			trimMessages(conv)
-		}
-	} else {
-		conv.Messages = append(conv.Messages, message{At: e.st.now(), Role: "user", Text: text, Attachments: atts})
-		trimMessages(conv)
-	}
+	conv.Messages = append(conv.Messages, message{At: e.st.now(), Role: "user", Text: text, Attachments: atts})
+	trimMessages(conv)
 	if len(e.cfg.Model) == 0 {
 		saveErr := e.st.save()
 		conv.busy = false
@@ -207,24 +250,15 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 		if saveErr != nil {
 			return Turn{}, saveErr
 		}
-		if bound {
-			return Turn{ConversationID: conv.ID, Reply: "已将你的消息作为评论发送给开发团队。"}, nil
-		}
 		return Turn{ConversationID: conv.ID}, failStatus(400, "model", "模型未配置，无法自动起草；请使用直接建单")
 	}
-	var err error
-	if items == nil {
-		items, err = e.items(ctx, conv.Project)
-		if err != nil {
-			return release(err)
-		}
+	items, err := e.items(ctx, conv.Project)
+	if err != nil {
+		return release(err)
 	}
-	actions := newChatActions(conv, pending, items, approver)
-	actions.requestID = round
+	actions := newChatActions(conv, pending)
 	var hist []message
-	if bound {
-		hist = commentMessages(comments, conv.Messages)
-	} else if n := len(conv.Messages); n > 0 {
+	if n := len(conv.Messages); n > 0 {
 		hist = conv.Messages[:n-1] // 最新一条已作为当前消息写入
 	}
 	prompt := buildPrompt(conv, items, hist, text, atts, issueContract) + actions.context()
@@ -244,9 +278,6 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 	defer e.mu.Unlock()
 	conv.busy = false
 	if runErr != nil {
-		if bound {
-			return Turn{}, causef("评论已发送，助手回复失败", e.secrets, runErr)
-		}
 		return Turn{}, runErr
 	}
 	turn := Turn{ConversationID: conv.ID, Attachments: media.result()}
@@ -254,21 +285,17 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 		return Turn{}, err
 	}
 	var preview int
-	applied := false
 	switch {
-	case actions.request.Action != "" && out.Question == "":
-		applied = true
-		turn.Reply, err = actions.apply(ctx, e, conv, commentText)
-		if err != nil {
-			return Turn{}, err
+	case actions.request.Action != "" && strings.TrimSpace(out.Question) == "":
+		item, reply, aerr := actions.apply(ctx, e, conv)
+		if aerr != nil {
+			return Turn{}, aerr
 		}
+		turn.Item, turn.Reply = item, reply
 	case strings.TrimSpace(out.Question) != "":
 		turn.Question = strings.TrimSpace(out.Question)
 		turn.Reply = turn.Question
 	case strings.TrimSpace(out.Title) != "" || strings.TrimSpace(out.Body) != "":
-		if conv.IssueID != "" {
-			return Turn{}, failStatus(409, "talk", "会话已绑定 Issue #%s，不允许再提交新版本", conv.IssueID)
-		}
 		if err := validateIssueDraft(out.Title, out.Body); err != nil {
 			return Turn{}, failStatus(422, "model", "草稿不完整: %v", err)
 		}
@@ -296,7 +323,11 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 			}
 			issue, err := e.confirmLocked(ctx, conv.User, conv.ID, d.Version, nil)
 			if err == nil {
-				turn.Reply = "已创建 Issue " + issueRef(confirmRecord{IssueID: issue.ID, URL: issue.URL}) + " · " + issue.Title
+				// The create already succeeded; one status read keeps the reply
+				// honest, and a failed read still reports the created issue.
+				item := e.statusItem(ctx, conv.Project, issue)
+				turn.Item = &item
+				turn.Reply = item.Created()
 				break
 			}
 			// Another matching issue may have appeared during the discussion.
@@ -312,28 +343,11 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 	default:
 		return Turn{}, failStatus(422, "model", "模型未返回回复或提案")
 	}
-	if bound {
-		reply := turn.Reply
-		if strings.TrimSpace(reply) == "" && len(turn.Attachments) > 0 {
-			reply = "[附件]"
-		}
-		if err := e.desk.Comment(ctx, conv.Project, conv.IssueID, protocol.Comment{Role: "assistant", RequestID: replyID, Text: reply}); err != nil {
-			// The user comment is on the desk and, when an action ran, the
-			// operation is already executed: a retry must not re-run it.
-			phase := "评论已发送，助手回复写入失败"
-			if applied {
-				phase = "评论已发送，操作已执行，助手回复写入失败"
-			}
-			return Turn{}, causef(phase, e.secrets, err)
-		}
-		// Only attachment bytes are stored locally, linked by their own round
-		// request ID; the development conversation itself lives in desk comments.
-		if len(turn.Attachments) > 0 {
-			conv.Messages = append(conv.Messages, message{At: e.st.now(), Role: "assistant", RequestID: replyID, Attachments: turn.Attachments})
-		}
-	} else {
-		conv.Messages = append(conv.Messages, message{At: e.st.now(), Role: "assistant", Text: turn.Reply, DraftVersion: preview, Attachments: turn.Attachments})
+	role := "assistant"
+	if turn.Item != nil {
+		role = "server"
 	}
+	conv.Messages = append(conv.Messages, message{At: e.st.now(), Role: role, Text: turn.Reply, DraftVersion: preview, Attachments: turn.Attachments})
 	trimMessages(conv)
 	conv.UpdatedAt = e.st.now()
 	if err := e.st.save(); err != nil {
@@ -363,7 +377,14 @@ func draftReplyText(d *DraftView) string {
 func (e *Engine) Confirm(ctx context.Context, user, convID string, version int, ack []string) (protocol.Issue, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.confirmLocked(ctx, user, convID, version, ack)
+	c := e.st.st.Convs[convID]
+	fresh := c != nil && c.IssueID == ""
+	issue, err := e.confirmLocked(ctx, user, convID, version, ack)
+	if err == nil && fresh {
+		e.createdWeb(ctx, c, issue)
+		err = e.st.save()
+	}
+	return issue, err
 }
 
 func (e *Engine) confirmLocked(ctx context.Context, user, convID string, version int, ack []string) (protocol.Issue, error) {
@@ -448,7 +469,20 @@ func (e *Engine) confirmLocked(ctx context.Context, user, convID string, version
 	if err := e.st.save(); err != nil {
 		return issue, err
 	}
+	// The create is the answer here; callers that need the current status
+	// read it once through statusItem and report a failed read honestly.
 	return issue, nil
+}
+
+// statusItem reads the desk's current item for one issue. A failed read
+// never invents a status: the returned item keeps an empty status, so the
+// fixed replies say the status is unconfirmed instead of guessing.
+func (e *Engine) statusItem(ctx context.Context, project string, issue protocol.Issue) protocol.Item {
+	it, err := e.desk.Item(ctx, project, issue.ID)
+	if err != nil {
+		return protocol.Item{Project: project, Issue: issue}
+	}
+	return it
 }
 
 func ackDuplicates(d *draft, ack []string) error {
@@ -474,6 +508,10 @@ func ackDuplicates(d *draft, ack []string) error {
 // DirectCreate creates an issue without the model. Content-hash request IDs
 // make repeated submissions of identical content idempotent.
 func (e *Engine) DirectCreate(ctx context.Context, project, title, body string) (protocol.Issue, error) {
+	return e.directCreate(ctx, project, title, body, "")
+}
+
+func (e *Engine) directCreate(ctx context.Context, project, title, body, user string) (protocol.Issue, error) {
 	if err := validateIssueDraft(title, body); err != nil {
 		return protocol.Issue{}, failStatus(400, "input", "%v", err)
 	}
@@ -490,6 +528,11 @@ func (e *Engine) DirectCreate(ctx context.Context, project, title, body string) 
 	issue, err := e.desk.Create(ctx, project, strings.TrimSpace(title), strings.TrimSpace(body), reqID)
 	if err != nil {
 		return protocol.Issue{}, causef("建单", e.secrets, err)
+	}
+	if user != "" {
+		c := e.st.newConversation("web", user, project, "")
+		c.IssueID, c.IssueURL = issue.ID, issue.URL
+		e.createdWeb(ctx, c, issue)
 	}
 	e.st.st.Creates[reqID] = createRecord{IssueID: issue.ID, URL: issue.URL, Title: issue.Title, Body: issue.Body, At: e.st.now()}
 	e.st.evict()
@@ -567,14 +610,18 @@ func (e *Engine) items(ctx context.Context, project string) ([]protocol.Item, er
 	return list, nil
 }
 
-// itemOf finds one item by issue id within a project.
+// itemOf fetches one issue's current item through the desk's single-issue
+// query — never a project-wide scan. found is false only when the desk says
+// the issue is unknown; any other read failure is returned as an error.
 func (e *Engine) itemOf(ctx context.Context, project, issueID string) (protocol.Item, bool, error) {
-	list, err := e.items(ctx, project)
+	it, err := e.desk.Item(ctx, project, issueID)
 	if err != nil {
-		return protocol.Item{}, false, err
+		if errors.Is(err, protocol.ErrIssueNotFound) {
+			return protocol.Item{}, false, nil
+		}
+		return protocol.Item{}, false, causef("desk", e.secrets, err)
 	}
-	item, ok := findItem(list, issueID)
-	return item, ok, nil
+	return it, true, nil
 }
 
 func findItem(list []protocol.Item, issueID string) (protocol.Item, bool) {
@@ -632,6 +679,12 @@ func (e *Engine) SeeEvent(eventIDs ...string) (bool, error) {
 	return e.accept(nil, eventIDs...)
 }
 func (e *Engine) accept(job *fsJob, eventIDs ...string) (bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.acceptLocked(job, eventIDs...)
+}
+
+func (e *Engine) acceptLocked(job *fsJob, eventIDs ...string) (bool, error) {
 	var keys []string
 	for _, id := range eventIDs {
 		if id != "" {
@@ -641,8 +694,6 @@ func (e *Engine) accept(job *fsJob, eventIDs ...string) (bool, error) {
 	if len(keys) == 0 {
 		return true, nil
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	var fresh []string
 	for _, k := range keys {
 		if _, ok := e.st.st.Events[k]; ok {
@@ -685,13 +736,14 @@ func (e *Engine) accept(job *fsJob, eventIDs ...string) (bool, error) {
 func (e *Engine) Reuse(ctx context.Context, user, convID string, version int, issueID string) (protocol.Issue, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.reuseLocked(ctx, user, convID, version, issueID)
+	item, err := e.reuseLocked(ctx, user, convID, version, issueID)
+	return item.Issue, err
 }
 
-func (e *Engine) reuseLocked(ctx context.Context, user, convID string, version int, issueID string) (protocol.Issue, error) {
+func (e *Engine) reuseLocked(ctx context.Context, user, convID string, version int, issueID string) (protocol.Item, error) {
 	conv := e.st.st.Convs[convID]
 	if conv == nil || conv.User != user {
-		return protocol.Issue{}, failStatus(403, "reuse", "会话不存在或当前用户无权操作")
+		return protocol.Item{}, failStatus(403, "reuse", "会话不存在或当前用户无权操作")
 	}
 	var d *draft
 	for i := range conv.Drafts {
@@ -700,10 +752,10 @@ func (e *Engine) reuseLocked(ctx context.Context, user, convID string, version i
 		}
 	}
 	if d == nil || version != conv.Confirmable {
-		return protocol.Issue{}, failStatus(409, "reuse", "草稿版本不存在或已过期")
+		return protocol.Item{}, failStatus(409, "reuse", "草稿版本不存在或已过期")
 	}
 	if conv.IssueID != "" {
-		return protocol.Issue{}, failStatus(409, "reuse", "会话已绑定 Issue #%s", conv.IssueID)
+		return protocol.Item{}, failStatus(409, "reuse", "会话已绑定 Issue #%s", conv.IssueID)
 	}
 	candidate := false
 	for _, dup := range d.Duplicates {
@@ -713,26 +765,26 @@ func (e *Engine) reuseLocked(ctx context.Context, user, convID string, version i
 		}
 	}
 	if !candidate {
-		return protocol.Issue{}, failStatus(409, "reuse", "该 Issue 不在本版相似候选中，请核对后选择或确认新建")
+		return protocol.Item{}, failStatus(409, "reuse", "该 Issue 不在本版相似候选中，请核对后选择或确认新建")
 	}
 	item, found, err := e.itemOf(ctx, conv.Project, issueID)
 	if err != nil {
-		return protocol.Issue{}, err
+		return protocol.Item{}, err
 	}
 	if !found {
-		return protocol.Issue{}, failStatus(404, "reuse", "未找到该 Issue")
+		return protocol.Item{}, failStatus(404, "reuse", "未找到该 Issue")
 	}
 	if item.Issue.Closed {
-		return protocol.Issue{}, failStatus(409, "reuse", "该 Issue 已关闭，不能再沿用")
+		return protocol.Item{}, failStatus(409, "reuse", "该 Issue 已关闭，不能再沿用")
 	}
 	conv.IssueID = item.Issue.ID
 	conv.IssueURL = item.Issue.URL
 	conv.Reused = true
 	conv.UpdatedAt = e.st.now()
 	if err := e.st.save(); err != nil {
-		return protocol.Issue{}, err
+		return protocol.Item{}, err
 	}
-	return item.Issue, nil
+	return item, nil
 }
 
 // Act performs one desk action on behalf of an identified user.
@@ -765,6 +817,8 @@ func statusText(s string) string {
 	switch s {
 	case "available":
 		return "待领取"
+	case "starting":
+		return "启动中"
 	case "running":
 		return "进行中"
 	case "blocked":
@@ -833,7 +887,7 @@ func (e *Engine) lockedConversation(id, project, user, chat, root string) *conve
 // reader's own local attachment bytes onto their comment round by the unique
 // request ID. Returned messages carry no request ID: attachments are attached
 // in place and private identities are never exposed.
-// Empty comments carry nothing the model needs and are skipped.
+// Private Server replies appear only in their owner’s Web thread.
 func commentMessages(cs []protocol.Comment, local []message) []message {
 	atts := map[string][]Attachment{}
 	for _, m := range local {
@@ -848,12 +902,18 @@ func commentMessages(cs []protocol.Comment, local []message) []message {
 		}
 		out = append(out, message{At: c.At, Role: c.Role, Text: c.Text, Attachments: atts[c.RequestID]})
 	}
+	for _, m := range local {
+		if m.Role == "server" {
+			out = append(out, message{At: m.At, Role: m.Role, Text: m.Text})
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].At.Before(out[j].At) })
 	return out
 }
 
-// buildPrompt 渲染中文 Markdown 提示词：指令、契约原文、项目、关联 Issue、开放工单、最近 20 条裁剪历史与完整当前消息。
-// hist is the history excluding the current input; it comes from desk
-// comments for bound development conversations, from local messages otherwise.
+// buildPrompt 渲染中文 Markdown 提示词：指令、契约原文、项目、开放工单、最近 20 条裁剪历史与完整当前消息。
+// Only unbound conversations reach the model; there is no bound variant.
+// hist is the history excluding the current input.
 func buildPrompt(conv *conversation, items []protocol.Item, hist []message, text string, atts []Attachment, contract string) string {
 	var b strings.Builder
 	quote := func(s string) string { return "> " + strings.ReplaceAll(s, "\n", "\n> ") }
@@ -879,25 +939,16 @@ func buildPrompt(conv *conversation, items []protocol.Item, hist []message, text
 		b.WriteString("\n")
 	}
 
-	if conv.IssueID == "" {
-		b.WriteString(modelInstructions)
-		b.WriteString("\n\n# 背景\n\n## 契约\n\n" + contract + "\n\n")
-	} else {
-		b.WriteString(developmentInstructions)
-	}
+	b.WriteString(modelInstructions)
+	b.WriteString("\n\n# 背景\n\n## 契约\n\n" + contract + "\n\n")
 	b.WriteString("## 项目\n\n" + conv.Project + "\n\n")
-	if conv.IssueID != "" {
-		b.WriteString("## 关联 Issue\n\n" + conv.IssueID + "\n\n")
-	}
 	first := true
 	for _, it := range items {
-		if (conv.IssueID == "" && it.Issue.Closed) || (conv.IssueID != "" && conv.IssueID != it.Issue.ID) {
+		if it.Issue.Closed {
 			continue
 		}
 		if first {
-			if conv.IssueID == "" {
-				b.WriteString("## 开放工单\n\n")
-			}
+			b.WriteString("## 开放工单\n\n")
 			first = false
 		}
 		b.WriteString("### Issue " + it.Issue.ID + "\n")
@@ -905,11 +956,7 @@ func buildPrompt(conv *conversation, items []protocol.Item, hist []message, text
 		if len(it.Issue.Labels) > 0 {
 			b.WriteString(quote("标签："+strings.Join(it.Issue.Labels, ", ")) + "\n")
 		}
-		if conv.IssueID == it.Issue.ID {
-			b.WriteString(quote(it.Issue.Body) + "\n")
-		} else {
-			b.WriteString(quote(clipRunes(it.Issue.Body, 300)) + "\n")
-		}
+		b.WriteString(quote(clipRunes(it.Issue.Body, 300)) + "\n")
 		b.WriteString(quote("状态："+statusText(it.Status)+" "+it.Status+" "+clipRunes(it.Detail, 1200)) + "\n")
 		if it.PR.Head != "" {
 			b.WriteString(quote("PR："+it.PR.URL+" 候选 "+it.PR.Head) + "\n")

@@ -37,6 +37,7 @@ func New(desk protocol.Desk, cfg Config) (http.Handler, error) {
 		return nil, err
 	}
 	h := &Handler{eng: eng, cfg: cfg}
+	eng.desk.OnIssueMessage(eng.notifyWeb)
 	if cfg.Feishu.enabled() {
 		h.feishu = newFeishuHub(eng, cfg.Feishu)
 	}
@@ -356,13 +357,13 @@ type createRequest struct {
 	Body    string `json:"body"`
 }
 
-func (h *Handler) directCreate(w http.ResponseWriter, r *http.Request, _ string) {
+func (h *Handler) directCreate(w http.ResponseWriter, r *http.Request, user string) {
 	var req createRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, err)
 		return
 	}
-	issue, err := h.eng.DirectCreate(r.Context(), strings.TrimSpace(req.Project), req.Title, req.Body)
+	issue, err := h.eng.directCreate(r.Context(), strings.TrimSpace(req.Project), req.Title, req.Body, user)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -377,7 +378,8 @@ type actionRequest struct {
 	Text    string `json:"text"`
 	// Head is the candidate head the user saw in the console. Approve is
 	// only executed when it exactly matches the current desk head.
-	Head string `json:"head"`
+	ExpectedStatus string `json:"expected_status"`
+	Head           string `json:"head"`
 }
 
 // actions performs one desk action. Approve requires the head the user saw
@@ -393,7 +395,7 @@ func (h *Handler) actions(w http.ResponseWriter, r *http.Request, _ string) {
 		Project: strings.TrimSpace(req.Project),
 		Issue:   strings.TrimSpace(req.Issue),
 		Action:  strings.TrimSpace(req.Action),
-		Text:    req.Text,
+		Text:    req.Text, ExpectedStatus: req.ExpectedStatus, Head: req.Head,
 	}
 	if a.Action == "approve" {
 		item, err := h.eng.ResolveApprove(r.Context(), a.Project, a.Issue)
