@@ -30,9 +30,18 @@ There is no fixed turn count. Per-call timeouts and cancellation still apply.
 | --- | --- |
 | Every member | `cv_team` lists teammates, `cv_talk` sends a message by ID and `cv_inbox` reads replies. The Reviewer has ID `review`. |
 | Every member when the board is open | `cv_read` searches, `cv_post` publishes a message and optional references. |
-| Lead | `cv_assign`, `cv_stop`, `cv_wait`, `cv_integrate`, `cv_review`, `cv_needs_input`, `cv_no_changes` |
+| Lead | `cv_assign`, `cv_stop`, `cv_wait`, `cv_integrate`, `cv_review`, `cv_comment`, `cv_needs_input`, `cv_no_changes` |
 | Worker | `cv_done` returns results and evidence. The harness collects commits. |
 | Reviewer | `cv_approve`, `cv_changes`, `cv_wait` apply to the inspected candidate. |
+
+### Issue comments
+
+The Lead reads Issue comments before each turn. Use `cv_comment` to share progress
+or `cv_needs_input` to ask a question and wait. The Team keeps its claim and
+workspace, including during a daemon upgrade. While waiting it reads the Issue
+every 10 seconds without running a model. Only a new or edited user comment wakes
+the Lead. Before publishing a candidate or reporting no changes, the Lead gets
+another turn if new human input arrived. A comment alone cannot approve a merge.
 
 The harness binds identity and revision. Reply-only turns allow discussion
 without a formal handoff. A role-specific handoff ends the turn and is processed

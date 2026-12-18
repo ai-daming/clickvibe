@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"testing"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
 )
@@ -22,6 +24,7 @@ type mockDesk struct {
 	acts       []protocol.Action
 	events     []protocol.Event
 	posts      []protocol.Post
+	comments   []protocol.Comment // keyed by project/issue prefix
 	createErr  error
 	actErr     error
 	createHook func()
@@ -100,6 +103,30 @@ func (m *mockDesk) Act(_ context.Context, a protocol.Action) error {
 	return nil
 }
 
+func (m *mockDesk) Comments(_ context.Context, project, issue string) ([]protocol.Comment, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	prefix := project + "/" + issue + "/"
+	var out []protocol.Comment
+	for _, c := range m.comments {
+		if strings.HasPrefix(c.ID, prefix) {
+			out = append(out, c)
+		}
+	}
+	return out, nil
+}
+
+func (m *mockDesk) Comment(_ context.Context, project, issue string, c protocol.Comment) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c.ID = project + "/" + issue + "/" + fmt.Sprint(len(m.comments)+1)
+	if c.At.IsZero() {
+		c.At = time.Now()
+	}
+	m.comments = append(m.comments, c)
+	return nil
+}
+
 func (m *mockDesk) Logs(_ context.Context, project, issue string) ([]protocol.Event, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -145,4 +172,22 @@ func appendUnique(list []string, v string) []string {
 		}
 	}
 	return append(list, v)
+}
+
+func TestMockDeskCommentsAreScopedToIssue(t *testing.T) {
+	d := newMockDesk()
+	ctx := context.Background()
+	if err := d.Comment(ctx, "proj", "1", protocol.Comment{Role: "user", Text: "hello"}); err != nil {
+		t.Fatalf("Comment: %v", err)
+	}
+	cs, err := d.Comments(ctx, "proj", "1")
+	if err != nil || len(cs) != 1 || cs[0].Text != "hello" {
+		t.Fatalf("Comments(proj,1) = %v, %v", cs, err)
+	}
+	if cs, _ := d.Comments(ctx, "proj", "2"); len(cs) != 0 {
+		t.Fatalf("other issue saw comments: %v", cs)
+	}
+	if cs, _ := d.Comments(ctx, "other", "1"); len(cs) != 0 {
+		t.Fatalf("other project saw comments: %v", cs)
+	}
 }

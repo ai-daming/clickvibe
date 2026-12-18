@@ -161,15 +161,44 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 		return Turn{}, err
 	}
 	conv.busy = true
-	conv.Messages = append(conv.Messages, message{At: e.st.now(), Role: "user", Text: text, Attachments: atts})
+	// Bound development conversations — including reused issues on which
+	// the user may discuss but not act — keep their history in desk comments:
+	// the user's words are written as a comment before the model runs, so a
+	// model failure or misjudgement never loses them.
+	bound := conv.IssueID != ""
+	var comments []protocol.Comment
+	round := rand.Text()
+	replyID := rand.Text()
+	commentText := text
+	if commentText == "" && len(atts) > 0 {
+		commentText = "[附件]"
+	}
 	pending := conv.Confirmable
 	conv.Confirmable = 0
 	conv.UpdatedAt = e.st.now()
-	trimMessages(conv)
 	release := func(err error) (Turn, error) {
 		conv.busy = false
 		e.mu.Unlock()
 		return Turn{}, err
+	}
+	if bound {
+		var err error
+		comments, err = e.desk.Comments(ctx, conv.Project, conv.IssueID)
+		if err != nil {
+			return release(causef("desk", e.secrets, err))
+		}
+		if err := e.desk.Comment(ctx, conv.Project, conv.IssueID, protocol.Comment{Role: "user", RequestID: round, Text: commentText}); err != nil {
+			return release(causef("发送评论", e.secrets, err))
+		}
+		// Attachment bytes stay local; only the round request ID links them
+		// to the comment. Development text itself is not stored locally.
+		if len(atts) > 0 {
+			conv.Messages = append(conv.Messages, message{At: e.st.now(), Role: "user", RequestID: round, Attachments: atts})
+			trimMessages(conv)
+		}
+	} else {
+		conv.Messages = append(conv.Messages, message{At: e.st.now(), Role: "user", Text: text, Attachments: atts})
+		trimMessages(conv)
 	}
 	if len(e.cfg.Model) == 0 {
 		saveErr := e.st.save()
@@ -177,6 +206,9 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 		e.mu.Unlock()
 		if saveErr != nil {
 			return Turn{}, saveErr
+		}
+		if bound {
+			return Turn{ConversationID: conv.ID, Reply: "已将你的消息作为评论发送给开发团队。"}, nil
 		}
 		return Turn{ConversationID: conv.ID}, failStatus(400, "model", "模型未配置，无法自动起草；请使用直接建单")
 	}
@@ -188,7 +220,14 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 		}
 	}
 	actions := newChatActions(conv, pending, items, approver)
-	prompt := buildPrompt(conv, items, text, atts, issueContract) + actions.context()
+	actions.requestID = round
+	var hist []message
+	if bound {
+		hist = commentMessages(comments, conv.Messages)
+	} else if n := len(conv.Messages); n > 0 {
+		hist = conv.Messages[:n-1] // 最新一条已作为当前消息写入
+	}
+	prompt := buildPrompt(conv, items, hist, text, atts, issueContract) + actions.context()
 	open := e.source(conv.Project)
 	media := &materialTurn{engine: e, inputs: materialIndex(conv.Messages), limit: webMaterialBytes}
 	if conv.Kind == "feishu" {
@@ -205,6 +244,9 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 	defer e.mu.Unlock()
 	conv.busy = false
 	if runErr != nil {
+		if bound {
+			return Turn{}, causef("评论已发送，助手回复失败", e.secrets, runErr)
+		}
 		return Turn{}, runErr
 	}
 	turn := Turn{ConversationID: conv.ID, Attachments: media.result()}
@@ -212,9 +254,11 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 		return Turn{}, err
 	}
 	var preview int
+	applied := false
 	switch {
 	case actions.request.Action != "" && out.Question == "":
-		turn.Reply, err = actions.apply(ctx, e, conv, text)
+		applied = true
+		turn.Reply, err = actions.apply(ctx, e, conv, commentText)
 		if err != nil {
 			return Turn{}, err
 		}
@@ -268,7 +312,28 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 	default:
 		return Turn{}, failStatus(422, "model", "模型未返回回复或提案")
 	}
-	conv.Messages = append(conv.Messages, message{At: e.st.now(), Role: "assistant", Text: turn.Reply, DraftVersion: preview, Attachments: turn.Attachments})
+	if bound {
+		reply := turn.Reply
+		if strings.TrimSpace(reply) == "" && len(turn.Attachments) > 0 {
+			reply = "[附件]"
+		}
+		if err := e.desk.Comment(ctx, conv.Project, conv.IssueID, protocol.Comment{Role: "assistant", RequestID: replyID, Text: reply}); err != nil {
+			// The user comment is on the desk and, when an action ran, the
+			// operation is already executed: a retry must not re-run it.
+			phase := "评论已发送，助手回复写入失败"
+			if applied {
+				phase = "评论已发送，操作已执行，助手回复写入失败"
+			}
+			return Turn{}, causef(phase, e.secrets, err)
+		}
+		// Only attachment bytes are stored locally, linked by their own round
+		// request ID; the development conversation itself lives in desk comments.
+		if len(turn.Attachments) > 0 {
+			conv.Messages = append(conv.Messages, message{At: e.st.now(), Role: "assistant", RequestID: replyID, Attachments: turn.Attachments})
+		}
+	} else {
+		conv.Messages = append(conv.Messages, message{At: e.st.now(), Role: "assistant", Text: turn.Reply, DraftVersion: preview, Attachments: turn.Attachments})
+	}
 	trimMessages(conv)
 	conv.UpdatedAt = e.st.now()
 	if err := e.st.save(); err != nil {
@@ -764,15 +829,43 @@ func (e *Engine) lockedConversation(id, project, user, chat, root string) *conve
 	return conv
 }
 
+// commentMessages converts desk comments into history messages, merging the
+// reader's own local attachment bytes onto their comment round by the unique
+// request ID. Returned messages carry no request ID: attachments are attached
+// in place and private identities are never exposed.
+// Empty comments carry nothing the model needs and are skipped.
+func commentMessages(cs []protocol.Comment, local []message) []message {
+	atts := map[string][]Attachment{}
+	for _, m := range local {
+		if m.RequestID != "" && len(m.Attachments) > 0 {
+			atts[m.RequestID] = append(atts[m.RequestID], m.Attachments...)
+		}
+	}
+	out := make([]message, 0, len(cs))
+	for _, c := range cs {
+		if strings.TrimSpace(c.Text) == "" {
+			continue
+		}
+		out = append(out, message{At: c.At, Role: c.Role, Text: c.Text, Attachments: atts[c.RequestID]})
+	}
+	return out
+}
+
 // buildPrompt 渲染中文 Markdown 提示词：指令、契约原文、项目、关联 Issue、开放工单、最近 20 条裁剪历史与完整当前消息。
-func buildPrompt(conv *conversation, items []protocol.Item, text string, atts []Attachment, contract string) string {
+// hist is the history excluding the current input; it comes from desk
+// comments for bound development conversations, from local messages otherwise.
+func buildPrompt(conv *conversation, items []protocol.Item, hist []message, text string, atts []Attachment, contract string) string {
 	var b strings.Builder
 	quote := func(s string) string { return "> " + strings.ReplaceAll(s, "\n", "\n> ") }
 	role := func(r string) string {
-		if r == "assistant" {
+		switch r {
+		case "assistant":
 			return "助手"
+		case "lead":
+			return "开发"
+		default:
+			return "用户"
 		}
-		return "用户"
 	}
 	writeMsg := func(label string, m message) {
 		b.WriteString(label + "：\n" + quote(m.Text) + "\n")
@@ -821,10 +914,6 @@ func buildPrompt(conv *conversation, items []protocol.Item, text string, atts []
 		if it.PR.Head != "" {
 			b.WriteString(quote("PR："+it.PR.URL+" 候选 "+it.PR.Head) + "\n")
 		}
-	}
-	hist := conv.Messages
-	if len(hist) > 0 {
-		hist = hist[:len(hist)-1] // 最新一条已作为当前消息写入
 	}
 	if len(hist) > 20 {
 		hist = hist[len(hist)-20:]

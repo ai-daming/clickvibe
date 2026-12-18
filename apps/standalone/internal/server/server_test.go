@@ -13,6 +13,8 @@ import (
 )
 
 type fixture struct {
+	comments                map[string][]p.Comment
+	commentErr              error
 	issues                  []p.Issue
 	base                    string
 	pr                      p.PR

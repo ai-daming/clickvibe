@@ -8,6 +8,7 @@ package team
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
@@ -22,9 +23,10 @@ import (
 )
 
 const (
-	textBound  = 8 << 10 // sink payload bound per event (except model logs)
-	histCap    = 24      // per-member context bound (lines)
-	defTimeout = 10 * time.Minute
+	textBound   = 8 << 10 // sink payload bound per event (except model logs)
+	histCap     = 24      // per-member context bound (lines)
+	defTimeout  = 10 * time.Minute
+	commentPoll = 10 * time.Second
 )
 
 // modelLogChunk splits oversized model_in/model_out log events; the sink
@@ -87,6 +89,7 @@ type team struct {
 	wts     []string
 	res     map[string]*workResult
 	order   []string
+	seen    map[string]string // digested user comment ID -> text (Lead goroutine only)
 	evSeq   int
 	logErr  error
 
@@ -125,7 +128,7 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 		job: job, models: models, dir: dir, sink: sink, repo: job.Project.Path,
 		base: job.Head, branch: branch,
 		members: map[string]*member{}, inbox: map[string][]msg{},
-		busy: map[string]bool{}, res: map[string]*workResult{},
+		busy: map[string]bool{}, res: map[string]*workResult{}, seen: map[string]string{},
 		wake: make(chan struct{}, 1),
 	}
 	t.wctx, t.cancel = context.WithCancel(ctx)
@@ -199,16 +202,12 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 		if e != nil {
 			return protocol.Result{}, e
 		}
-		// Pull the latest human feedback before each formal turn; t.call
-		// carries it in the prompt. A failed read stops the run before any
-		// model call so undigested feedback is never silently ignored.
-		fb, err := sink.Feedback(ctx)
-		if err != nil {
-			return protocol.Result{}, t.failf(ctx, "lead", "%v", err)
+		// Pull the latest comments before each formal turn; t.call carries the
+		// full transcript in the prompt. A failed read stops the run before any
+		// model call so unseen human input is never silently ignored.
+		if err := t.absorbComments(ctx); err != nil {
+			return protocol.Result{}, t.failf(ctx, "lead", "read comments: %s", protocol.Diagnostic(err.Error()))
 		}
-		t.mu.Lock()
-		t.job.Feedback = fb
-		t.mu.Unlock()
 		in := t.drain("lead")
 		out, err := t.call(ctx, lead, in, "", "", false)
 		if err != nil {
@@ -256,7 +255,20 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 				return res, nil
 			}
 		case "needs_input":
-			return protocol.Result{Status: "needs_input", Summary: out.Summary, Spec: t.spec}, t.logf(ctx, "lead", "lead", "decision", "", "needs_input: "+out.Summary)
+			// Ask the human on the comment channel and keep the whole team and
+			// workspace alive until a user comment arrives. A transient
+			// read failure while waiting does not end the claim.
+			q := protocol.Comment{RequestID: rand.Text(), Role: "lead", Text: out.Summary}
+			if err := t.sink.Comment(ctx, q); err != nil {
+				return protocol.Result{}, t.failf(ctx, "lead", "post comment: %s", protocol.Diagnostic(err.Error()))
+			}
+			if err := t.logf(ctx, "lead", "lead", "decision", "", "needs_input: "+out.Summary); err != nil {
+				return protocol.Result{}, err
+			}
+			if err := t.awaitReply(ctx); err != nil {
+				// The wait only ends early on cancellation, not a model failure.
+				return protocol.Result{}, err
+			}
 		case "no_changes":
 			if err := t.verifyCandidate(lead.wt, prior); err != nil {
 				t.note("lead", "Your own workspace is for inspection only. Delegate any necessary changes to a Worker and request review.")
@@ -266,8 +278,103 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 				t.note("lead", "Your integrated changes have not been reviewed or delivered. Request review when ready, or report what still needs human input.")
 				continue
 			}
+			// Do not exit over unseen or edited human input: let the Lead
+			// digest it first (the check itself never marks anything read).
+			if fresh, err := t.humanUpdated(ctx); err != nil {
+				return protocol.Result{}, t.failf(ctx, "lead", "read comments: %s", protocol.Diagnostic(err.Error()))
+			} else if fresh {
+				t.note("lead", "New human comments arrived; handle them before reporting no changes.")
+				continue
+			}
 			return protocol.Result{Status: "no_changes", Summary: out.Summary, Spec: t.spec}, t.logf(ctx, "lead", "lead", "decision", "", "no_changes: "+out.Summary)
 
+		}
+	}
+}
+
+// freshUser reports whether any user comment in cs is new or was edited
+// relative to the Lead's digested map. The Lead's own questions and other
+// assistant comments never count.
+func freshUser(cs []protocol.Comment, seen map[string]string) bool {
+	for _, c := range cs {
+		if c.Role != "user" {
+			continue
+		}
+		if old, ok := seen[c.ID]; !ok || old != c.Text {
+			return true
+		}
+	}
+	return false
+}
+
+// absorbComments reads the comment channel at the start of each Lead turn
+// and digests it: it clears t.seen and records every current user comment
+// (ID -> text), then refreshes the shared transcript under t.mu.
+func (t *team) absorbComments(ctx context.Context) error {
+	cs, err := t.sink.Comments(ctx)
+	if err != nil {
+		return err
+	}
+	clear(t.seen)
+	for _, c := range cs {
+		if c.Role == "user" {
+			t.seen[c.ID] = c.Text
+		}
+	}
+	t.mu.Lock()
+	t.job.Feedback = protocol.Transcript(cs)
+	t.mu.Unlock()
+	return nil
+}
+
+// humanUpdated checks the comment channel without digesting it. If a user
+// comment is new or was edited since the Lead last read, it reports fresh
+// and leaves t.seen untouched. Otherwise it refreshes the shared transcript
+// once (under t.mu) so a Lead question followed by a review still sees the
+// current summary at delivery time.
+func (t *team) humanUpdated(ctx context.Context) (bool, error) {
+	cs, err := t.sink.Comments(ctx)
+	if err != nil {
+		return false, err
+	}
+	if freshUser(cs, t.seen) {
+		return true, nil
+	}
+	t.mu.Lock()
+	t.job.Feedback = protocol.Transcript(cs)
+	t.mu.Unlock()
+	return false, nil
+}
+
+// awaitReply blocks after cv_needs_input until a human answers: only a new
+// or edited user comment wakes it; the Lead's own question and assistant
+// comments never do. The first read is immediate, so a reply posted right
+// after the question never incurs a wait. Transient read failures are
+// tolerated indefinitely; only the first consecutive failure is noted
+// (sanitized). A successful read resets the note. Context cancellation or
+// a canceled channel returns immediately.
+func (t *team) awaitReply(ctx context.Context) error {
+	noted := false
+	for {
+		cs, err := t.sink.Comments(ctx)
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+				return err
+			}
+			if !noted {
+				noted = true
+				t.note("lead", "comment channel read failed, retrying: "+protocol.Diagnostic(err.Error()))
+			}
+		} else {
+			noted = false
+			if freshUser(cs, t.seen) {
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(commentPoll):
 		}
 	}
 }
@@ -617,6 +724,18 @@ func (t *team) reviewCandidate(ctx context.Context, cand string) (protocol.Resul
 			}
 			if t.outstanding() {
 				t.note("lead", fmt.Sprintf("Reviewer approved %s: %s. Other work is active or not integrated. Include it or withdraw it with cv_stop before final review.", short(cand), o.Summary))
+				return protocol.Result{}, false, nil
+			}
+			// Never publish over unseen or edited human input: return control
+			// to the Lead first so the comments are digested before the final
+			// compare-and-swap, avoiding a stale ref after publication. The
+			// gate never marks the comments as read; the next Lead turn does.
+			fresh, err := t.humanUpdated(ctx)
+			if err != nil {
+				return protocol.Result{}, false, t.failf(ctx, "lead", "read comments: %s", protocol.Diagnostic(err.Error()))
+			}
+			if fresh {
+				t.note("lead", "New human comments arrived during review; the candidate was not published. Read them and run cv_review again when ready.")
 				return protocol.Result{}, false, nil
 			}
 			res, err := t.publish(ctx, t.job.Base, cand, o.Summary)

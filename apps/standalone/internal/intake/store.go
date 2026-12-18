@@ -15,6 +15,7 @@ type message struct {
 	At           time.Time    `json:"at"`
 	Role         string       `json:"role"` // user or assistant
 	Text         string       `json:"text"`
+	RequestID    string       `json:"request_id,omitempty"` // links a local attachment to its desk comment round
 	Attachments  []Attachment `json:"attachments,omitempty"`
 }
 

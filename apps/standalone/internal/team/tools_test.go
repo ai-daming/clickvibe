@@ -23,7 +23,8 @@ func TestPlainTextNeverApproves(t *testing.T) {
 		`{"name":"cv_approve","arguments":{"summary":"must not be sent"}}`, `{"name":"cv_changes","arguments":{"summary":"real finding"}}`})
 	sink := &memSink{repo: repo}
 	result, err := Run(t.Context(), job, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer}, dir, sink)
-	if err != nil || result.Status != "needs_input" || result.Head != "" || !sink.hasEvent("decision", "real finding") || !sink.hasEvent("model_out", "合入吧") {
+	assertAsked(t, sink, result, err, "blocked")
+	if !sink.hasEvent("decision", "real finding") || !sink.hasEvent("model_out", "合入吧") {
 		t.Fatal(result, err, sink.kinds())
 	}
 	if ref, e := revParse(t.Context(), repo, "refs/heads/"+job.Branch); e != nil || ref != "" {
@@ -71,5 +72,53 @@ func TestMessagesAndToolsHaveDifferentAuthority(t *testing.T) {
 	}
 	if out := call(`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"cv_done","arguments":{"summary":"submitted"}}}`); strings.Contains(out, "isError\":true") || sess.next.Action != "done" {
 		t.Fatal(out, sess.next)
+	}
+}
+
+func TestLeadCommentTool(t *testing.T) {
+	sink := &memSink{}
+	tm := &team{job: p.Job{}, sink: sink, members: map[string]*member{"lead": {id: "lead", role: "lead"}, "dev": {id: "dev", role: "worker"}}, inbox: map[string][]msg{}}
+	lead := newSession(context.Background(), tm, tm.members["lead"], false)
+	call := func(body string) string {
+		t.Helper()
+		r := httptest.NewRequest("POST", "http://127.0.0.1/", strings.NewReader(body))
+		w := httptest.NewRecorder()
+		lead.handler().ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		return w.Body.String()
+	}
+	req := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_comment","arguments":{"message":"status note"}}}`
+	if out := call(req); strings.Contains(out, "isError\":true") {
+		t.Fatal(out)
+	}
+	if lead.next.Action != "" {
+		t.Fatal("cv_comment must not hand off", lead.next)
+	}
+	sink.mu.Lock()
+	if len(sink.comments) != 1 || sink.comments[0].Text != "status note" || sink.comments[0].Role != "lead" || sink.comments[0].RequestID == "" {
+		t.Fatal(sink.comments)
+	}
+	sink.mu.Unlock()
+	// Same request ID replay returns the receipt without posting again.
+	if out := call(req); strings.Contains(out, "isError\":true") {
+		t.Fatal(out)
+	}
+	sink.mu.Lock()
+	if len(sink.comments) != 1 {
+		t.Fatal("replay duplicated the comment", sink.comments)
+	}
+	sink.mu.Unlock()
+	// Workers and reviewers cannot call it.
+	for _, role := range []string{"worker", "reviewer"} {
+		m := &member{id: role, role: role}
+		sess := newSession(context.Background(), tm, m, false)
+		r := httptest.NewRequest("POST", "http://127.0.0.1/", strings.NewReader(req))
+		w := httptest.NewRecorder()
+		sess.handler().ServeHTTP(w, r)
+		if !strings.Contains(w.Body.String(), "isError\":true") {
+			t.Fatal(role, w.Body.String())
+		}
 	}
 }

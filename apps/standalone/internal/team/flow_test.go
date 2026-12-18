@@ -118,12 +118,7 @@ func TestReviewerLeadTalkReply(t *testing.T) {
 	job.Base = base
 	job.Branch = "clickvibe/revq"
 	res, err := Run(context.Background(), job, models, dir, sink)
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if res.Status != "needs_input" {
-		t.Fatalf("status %+v", res)
-	}
+	assertAsked(t, sink, res, err, "done answering")
 	if !sink.hasEvent("message", "it is the helper module") || !sink.hasEvent("message", "thanks, that explains it") {
 		t.Fatalf("reviewer-lead talk not delivered both ways: %v", sink.kinds())
 	}

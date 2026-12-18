@@ -88,6 +88,13 @@ func (c *Client) Feedback(ctx context.Context) (string, error) {
 	err := c.post(ctx, "feedback", nil, &fb)
 	return fb, err
 }
+func (c *Client) Comments(ctx context.Context) (out []p.Comment, err error) {
+	err = c.post(ctx, "comments", nil, &out)
+	return
+}
+func (c *Client) Comment(ctx context.Context, cm p.Comment) error {
+	return c.post(ctx, "comment", cm, nil)
+}
 func (c *Client) Board(ctx context.Context, r p.BoardRequest) (out []p.Post, e error) {
 	e = c.post(ctx, "board", r, &out)
 	return

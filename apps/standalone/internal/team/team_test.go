@@ -103,13 +103,18 @@ echo 'I finished this turn.'
 }
 
 type memSink struct {
-	repo     string
-	readBase func() (string, error)
-	mu       sync.Mutex
-	events   []protocol.Event
-	failOn   int  // if >0, return error on the n-th log call
-	boardErr bool // if true, Board always fails
-	calls    int
+	repo         string
+	readBase     func() (string, error)
+	mu           sync.Mutex
+	events       []protocol.Event
+	failOn       int  // if >0, return error on the n-th log call
+	boardErr     bool // if true, Board always fails
+	calls        int
+	comments     []protocol.Comment             // posted comments, in order
+	onComment    func(c protocol.Comment) error // optional hook when the team posts a comment
+	onRead       func(n int)                    // optional hook on each Comments read
+	reads        int
+	readCanceled bool // if true, Comments returns context.Canceled (simulates the channel going away after a question)
 }
 
 func (s *memSink) Base(ctx context.Context) (string, error) {
@@ -257,12 +262,7 @@ echo 'I finished this turn.'
 	job.Base = base
 	job.Branch = "clickvibe/p1"
 	res, err := Run(context.Background(), job, models, dir, sink)
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if res.Status != "needs_input" {
-		t.Fatalf("status: %+v", res)
-	}
+	assertAsked(t, sink, res, err, "stopped")
 	envBytes, _ := os.ReadFile(data + ".env")
 	if len(envBytes) != 0 {
 		t.Fatalf("model process saw forbidden env: %s", envBytes)
@@ -399,12 +399,7 @@ func TestWorkerModelFailureReturnsToLead(t *testing.T) {
 	job.Base = base
 	job.Branch = "clickvibe/f1"
 	res, err := Run(context.Background(), job, models, dir, sink)
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if res.Status != "needs_input" {
-		t.Fatalf("status %+v", res)
-	}
+	assertAsked(t, sink, res, err, "worker died")
 	if !sink.hasEvent("failure", "api") {
 		t.Fatalf("worker failure not logged with id: %v", sink.kinds())
 	}
@@ -446,12 +441,7 @@ func TestFailedChecksReturnToLead(t *testing.T) {
 	job.Branch = "clickvibe/c1"
 	job.Project.Checks = [][]string{{"sh", "-c", "echo checks fail; exit 1"}}
 	res, err := Run(context.Background(), job, models, dir, sink)
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if res.Status != "needs_input" {
-		t.Fatalf("status %+v", res)
-	}
+	assertAsked(t, sink, res, err, "checks red")
 	if !sink.hasEvent("check", "fail") {
 		t.Fatalf("check failure not logged: %v", sink.kinds())
 	}
@@ -463,15 +453,18 @@ func TestFailedChecksReturnToLead(t *testing.T) {
 	}
 }
 
-func hasPublish(s *memSink) bool {
+func hasPublish(s *memSink) bool { return len(publishes(s)) > 0 }
+
+func publishes(s *memSink) []protocol.Event {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var out []protocol.Event
 	for _, e := range s.events {
 		if e.Kind == "publish" {
-			return true
+			out = append(out, e)
 		}
 	}
-	return false
+	return out
 }
 
 func TestRefusePublishToProtectedBranch(t *testing.T) {
@@ -565,12 +558,7 @@ echo 'I finished this turn.'
 	job.Base = base
 	job.Branch = "clickvibe/conf"
 	res, err := Run(context.Background(), job, models, dir, sink)
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if res.Status != "needs_input" {
-		t.Fatalf("status %+v", res)
-	}
+	assertAsked(t, sink, res, err, "conflict")
 	if !sink.hasEvent("note", "conflict") {
 		t.Fatalf("integration conflict not reported to lead: %v", sink.kinds())
 	}
@@ -653,12 +641,7 @@ exec sleep 300
 	job.Base = base
 	job.Branch = "clickvibe/to"
 	res, err := Run(context.Background(), job, models, dir, sink)
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if res.Status != "needs_input" {
-		t.Fatalf("status %+v", res)
-	}
+	assertAsked(t, sink, res, err, "worker hung")
 	if !sink.hasEvent("failure", "api") {
 		t.Fatalf("hung worker failure not logged with id: %v", sink.kinds())
 	}
@@ -716,12 +699,7 @@ func TestWorkerIDValidation(t *testing.T) {
 	job.Base = base
 	job.Branch = "clickvibe/ids"
 	res, err := Run(context.Background(), job, models, dir, sink)
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if res.Status != "needs_input" {
-		t.Fatalf("status %+v", res)
-	}
+	assertAsked(t, sink, res, err, "bad ids")
 	for _, bad := range []string{"lead", "review", "../evil", "dup"} {
 		if !sink.hasEvent("note", "rejected worker id") || !sink.hasEvent("note", bad) {
 			t.Fatalf("rejection of %q not reported to lead", bad)
@@ -953,12 +931,10 @@ func TestRepeatedReviewerWaitGoesBackToLead(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	res, err := Run(ctx, job, models, dir, sink)
-	if err != nil {
-		t.Fatalf("Run: %v", err)
+	if !sink.hasEvent("decision", "Lead needs clarification") || !sink.hasEvent("note", "reviewer wait: hold again") {
+		t.Fatal("the Lead did not receive the second reviewer wait and ask the human", sink.kinds())
 	}
-	if res.Status != "needs_input" || res.Summary != "Lead needs clarification" || !sink.hasEvent("note", "reviewer wait: hold again") {
-		t.Fatalf("the Lead must receive the second wait and decide whether to stop, got %+v", res)
-	}
+	assertAsked(t, sink, res, err, "Lead needs clarification")
 	if hasPublish(sink) {
 		t.Fatalf("published despite reviewer wait")
 	}
@@ -1001,12 +977,7 @@ func TestResumedHeadWithNoChangesNotPublished(t *testing.T) {
 	job.Head = empty
 	job.Branch = "clickvibe/empty"
 	res, err := Run(context.Background(), job, models, dir, sink)
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if res.Status != "needs_input" {
-		t.Fatalf("result %+v", res)
-	}
+	assertAsked(t, sink, res, err, "nothing to publish")
 	if !sink.hasEvent("note", "no changes") {
 		t.Fatalf("empty change not reported to lead: %v", sink.kinds())
 	}

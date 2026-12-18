@@ -3,6 +3,7 @@ package team
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -53,7 +54,8 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 		add("wait", "Wait for a message or a worker result.")
 		add("integrate", "Refresh the target branch and merge finished work. Select worker IDs, omit integrate for all finished work, or pass [] to sync only.", "integrate?")
 		add("review", "Run checks and independent review. Select finished workers to review now, or omit integrate to wait for all. Approval returns to you while other work is pending. Supply or update the plan in spec as needed.", "integrate?", "summary?", "spec?")
-		add("needs_input", "Request a decision from the human with the specific blocker.", "summary")
+		add("needs_input", "Ask the human a question on the comment channel. The run pauses here until a human reply arrives.", "summary")
+		add("comment", "Post a comment to the human without waiting for a reply.", "message")
 		add("no_changes", "Report that the original target already satisfies the request.", "summary")
 	case "worker":
 		add("done", "Submit your work and describe the result and checks. The harness records the commits.", "summary")
@@ -230,6 +232,12 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			lines = append(lines, fmt.Sprintf("[%s] %s/%s: %s", v.ID, v.Project, v.Agent, v.Text))
 		}
 		return strings.Join(lines, "\n"), nil
+	case "comment":
+		if err := t.sink.Comment(s.ctx, protocol.Comment{RequestID: rand.Text(), Role: m.role, Text: op.Message}); err != nil {
+			return "", fmt.Errorf("post comment: %s", protocol.Diagnostic(err.Error()))
+		}
+		t.logf(s.ctx, m.id, m.role, "comment", "", op.Message)
+		return "Comment sent to the human.", nil
 	}
 	s.next = op
 	return "Handoff recorded. Finish this turn. The team will process it on return.", nil

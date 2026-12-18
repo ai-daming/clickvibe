@@ -1,0 +1,30 @@
+package protocol
+
+import (
+	"fmt"
+	"strings"
+	"time"
+)
+
+// Comment is a message on the project's Issue. Native comments have no RequestID.
+type Comment struct {
+	ID        string    `json:"id,omitempty"`
+	RequestID string    `json:"request_id,omitempty"`
+	Role      string    `json:"role"` // user, lead, assistant
+	Author    string    `json:"author,omitempty"`
+	Text      string    `json:"text"`
+	At        time.Time `json:"at,omitempty"`
+}
+
+// Transcript renders the comments for the agents. Only the host owns the history.
+func Transcript(comments []Comment) string {
+	var b strings.Builder
+	for _, c := range comments {
+		label := c.Role
+		if c.Author != "" {
+			label += " " + c.Author
+		}
+		fmt.Fprintf(&b, "[%s] %s\n", label, c.Text)
+	}
+	return b.String()
+}

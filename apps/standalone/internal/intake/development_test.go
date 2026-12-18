@@ -112,15 +112,22 @@ func TestWebDevelopmentIsScoped(t *testing.T) {
 	if send(`{"project":"demo","issue":"541","text":"私有讨论"}`) != 200 {
 		t.Fatal("no chat for existing issue")
 	}
-	for _, tc := range []struct {
-		user, path string
-		canRead    bool
-	}{
-		{"alice", path, true}, {"bob", path, false}, {"alice", strings.Replace(path, "demo", "other", 1), false},
-	} {
-		res, b := c.do("GET", tc.path, "", "", tc.user)
-		if res.StatusCode != 200 || strings.Contains(string(b), "私有讨论") != tc.canRead {
+	// Development comments on the same issue are shared; drafts and
+	// pre-binding private chat never appear in the discussion view.
+	for _, u := range []string{"alice", "bob"} {
+		res, b := c.do("GET", path, "", "", u)
+		if res.StatusCode != 200 || !strings.Contains(string(b), "私有讨论") || strings.Contains(string(b), "\"drafts\":[") {
 			t.Fatal(res.StatusCode, string(b))
+		}
+	}
+	// Comments are scoped exactly to project/issue, never a prefix match.
+	for _, tc := range []string{
+		"/api/issues/discussion?project=demo&issue=5410",
+		"/api/issues/discussion?project=other&issue=541",
+		"/api/issues/discussion?project=demo&issue=542",
+	} {
+		if _, b := c.do("GET", tc, "", "", "alice"); strings.Contains(string(b), "私有讨论") {
+			t.Fatal("comment leaked across issues:", tc, string(b))
 		}
 	}
 	if send(`{"project":"demo","issue":"542","text":"缺失"}`) != 404 || send(`{"project":"other","issue":"541","conversation_id":"c1","text":"混用"}`) != 400 {

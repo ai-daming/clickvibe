@@ -37,6 +37,7 @@ type Server struct {
 	leases   sync.Mutex
 	active   map[string]*lease
 	archive  sync.Mutex
+	notify   []func(string, string, p.Comment)
 }
 
 func New(root string, projects []p.Project, hosts map[string]p.Host, board bool) (*Server, error) {
@@ -315,21 +316,6 @@ func (s *Server) base(ctx context.Context, key string) (string, error) {
 	return s.projectBase(ctx, j.Project)
 }
 
-// Feedback reads the latest human decision feedback bound to a live claim.
-func (s *Server) feedback(ctx context.Context, key string) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	j, err := s.current(key, false)
-	if err != nil {
-		return "", err
-	}
-	d, err := readDecision(ctx, j.Project, j.Issue.ID)
-	if err != nil {
-		return "", err
-	}
-	return d.Feedback, nil
-}
-
 // Read the configured branch through its host. Caller holds s.mu.
 func (s *Server) projectBase(ctx context.Context, pr p.Project) (string, error) {
 	tip, err := s.hosts[pr.Name].Base(ctx)
@@ -373,7 +359,11 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 			return p.Job{}, e
 		}
 	}
-	return p.Job{PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, Feedback: d.Feedback, Board: s.board}, nil
+	comments, e := teamComments(ctx, h, i.ID, d)
+	if e != nil {
+		return p.Job{}, e
+	}
+	return p.Job{PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, Feedback: p.Transcript(comments), Board: s.board}, nil
 }
 func (s *Server) Act(ctx context.Context, a p.Action) error {
 	s.mu.Lock()
@@ -435,6 +425,14 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		if d.Hold == "approval" && a.Action == "resume" {
 			return errors.New("approve the current candidate or provide feedback")
 		}
+		if a.Text != "" {
+			if err := postComment(ctx, s.hosts[pr.Name], i.ID, p.Comment{Role: "user", Text: a.Text, RequestID: a.RequestID}); err != nil {
+				return err
+			}
+		}
+		if a.Action == "reply" && d.Hold == "" {
+			return s.audit(a)
+		}
 		if a.Action == "resume" && d.Hold == "paused" && d.Delivery != nil && !d.Delivery.PR.Merged && d.Delivery.Policy == policy(pr) && d.Delivery.Review.Digest == digest(i) {
 			d.Hold = "approval"
 			d.Detail = d.Delivery.Summary
@@ -447,9 +445,6 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		if a.Action == "partial" {
 			d.Partial = a.Text
 		}
-		if a.Text != "" {
-			d.Feedback += "\n" + a.Action + ": " + a.Text
-		}
 		d.Hold = ""
 		d.Detail = ""
 		d.Delivery = nil
@@ -461,10 +456,6 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	}
 	if err := d.save(ctx, pr, i.ID); err != nil {
 		return err
-	}
-	if a.Action == "reply" {
-		// A reply feeds the running team; its claim stays valid.
-		return nil
 	}
 	return s.release(s.owner(pr.Name, i.ID))
 }
