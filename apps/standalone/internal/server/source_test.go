@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,7 +20,7 @@ func commitAll(t *testing.T, pr p.Project) string {
 
 func TestIntakeSourceRejectsUnknownProject(t *testing.T) {
 	s, _, _, _ := setup(t, false)
-	if _, err := s.IntakeSource(context.Background(), "nope", ""); err == nil {
+	if _, err := s.IntakeSource(context.Background(), "nope"); err == nil {
 		t.Fatal("expected error for unknown project")
 	}
 }
@@ -27,7 +28,7 @@ func TestIntakeSourceRejectsUnknownProject(t *testing.T) {
 func TestIntakeSourceRejectsInvalidSHA(t *testing.T) {
 	s, f, _, _ := setup(t, false)
 	f.base = "not-a-sha"
-	if _, err := s.IntakeSource(context.Background(), "demo", ""); err == nil {
+	if _, err := s.IntakeSource(context.Background(), "demo"); err == nil {
 		t.Fatal("expected error for invalid sha")
 	}
 }
@@ -36,7 +37,7 @@ func TestIntakeSourceCanceledContext(t *testing.T) {
 	s, _, _, _ := setup(t, false)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := s.IntakeSource(ctx, "demo", ""); err == nil {
+	if _, err := s.IntakeSource(ctx, "demo"); err == nil {
 		t.Fatal("expected error on canceled context")
 	}
 }
@@ -47,7 +48,7 @@ func TestIntakeSourceFilesFilter(t *testing.T) {
 	write(t, pr.Path, "c.txt", "other\n")
 	f.base = commitAll(t, pr)
 
-	src, err := s.IntakeSource(context.Background(), "demo", "")
+	src, err := s.IntakeSource(context.Background(), "demo")
 	if err != nil {
 		t.Fatalf("IntakeSource: %v", err)
 	}
@@ -68,7 +69,7 @@ func TestIntakeSourceSearchLiteral(t *testing.T) {
 	s, f, pr, _ := setup(t, false)
 	write(t, pr.Path, "a/b.txt", "hello\na.b\naxb\n")
 	f.base = commitAll(t, pr)
-	src, err := s.IntakeSource(context.Background(), "demo", "")
+	src, err := s.IntakeSource(context.Background(), "demo")
 	if err != nil {
 		t.Fatalf("IntakeSource: %v", err)
 	}
@@ -91,7 +92,7 @@ func TestIntakeSourceRead(t *testing.T) {
 	s, f, pr, _ := setup(t, false)
 	write(t, pr.Path, "a/b.txt", "l1\nl2\nl3\n")
 	f.base = commitAll(t, pr)
-	src, err := s.IntakeSource(context.Background(), "demo", "")
+	src, err := s.IntakeSource(context.Background(), "demo")
 	if err != nil {
 		t.Fatalf("IntakeSource: %v", err)
 	}
@@ -116,7 +117,7 @@ func TestIntakeSourceRejectsUntrackedSymlinkEscape(t *testing.T) {
 	s, f, pr, _ := setup(t, false)
 	write(t, pr.Path, "keep.txt", "keep\n")
 	f.base = commitAll(t, pr)
-	src, err := s.IntakeSource(context.Background(), "demo", "")
+	src, err := s.IntakeSource(context.Background(), "demo")
 	if err != nil {
 		t.Fatalf("IntakeSource: %v", err)
 	}
@@ -142,7 +143,7 @@ func TestIntakeSourceSnapshotStableAcrossCommits(t *testing.T) {
 	s, f, pr, _ := setup(t, false)
 	write(t, pr.Path, "a/b.txt", "old1\nold2\n")
 	f.base = commitAll(t, pr)
-	src, err := s.IntakeSource(context.Background(), "demo", "")
+	src, err := s.IntakeSource(context.Background(), "demo")
 	if err != nil {
 		t.Fatalf("IntakeSource: %v", err)
 	}
@@ -151,7 +152,7 @@ func TestIntakeSourceSnapshotStableAcrossCommits(t *testing.T) {
 	if out, _ := src.Read(context.Background(), "a/b.txt", 1); !strings.Contains(out, "old1") || strings.Contains(out, "changed") {
 		t.Fatalf("snapshot not stable: %q", out)
 	}
-	fresh, err := s.IntakeSource(context.Background(), "demo", "")
+	fresh, err := s.IntakeSource(context.Background(), "demo")
 	if err != nil {
 		t.Fatalf("second IntakeSource: %v", err)
 	}
@@ -169,7 +170,7 @@ func TestIntakeSourceTruncation(t *testing.T) {
 	}
 	write(t, pr.Path, "big.txt", b.String())
 	f.base = commitAll(t, pr)
-	src, err := s.IntakeSource(context.Background(), "demo", "")
+	src, err := s.IntakeSource(context.Background(), "demo")
 	if err != nil {
 		t.Fatalf("IntakeSource: %v", err)
 	}
@@ -192,43 +193,59 @@ func write(t *testing.T, dir, rel, content string) {
 	}
 }
 
-func TestIntakeSourceDeployedRevisionDiffersFromMain(t *testing.T) {
+type failingBase struct{ *fixture }
+
+func (f *failingBase) Base(context.Context) (string, error) {
+	return f.base, errors.New("fetch failed")
+}
+
+func TestIntakeSourcePrefersProjectCommitAndFailsOnFetchError(t *testing.T) {
 	s, f, pr, _ := setup(t, false)
-	write(t, pr.Path, "file.txt", "old\n")
+	ctx := t.Context()
+	write(t, pr.Path, "file.txt", "old deployed")
+	deployed := commitAll(t, pr)
+	gitTest(t, pr.Path, "branch", "deployed")
+	write(t, pr.Path, "file.txt", "project version")
+	write(t, pr.Path, "base-only.txt", "tracked")
 	f.base = commitAll(t, pr)
-	deployed := gitTest(t, pr.Path, "rev-parse", "HEAD")
-	write(t, pr.Path, "file.txt", "new\n")
-	f.base = commitAll(t, pr)
+	gitTest(t, pr.Path, "checkout", "deployed")
+	write(t, pr.Path, "file.txt", "dirty worktree")
+	write(t, pr.Path, "other.txt", "untracked")
 
-	src, err := s.IntakeSource(context.Background(), pr.Name, deployed)
+	src, err := s.IntakeSource(ctx, pr.Name)
 	if err != nil {
-		t.Fatalf("IntakeSource(deployed): %v", err)
+		t.Fatalf("IntakeSource: %v", err)
 	}
-	got, err := src.Read(context.Background(), "file.txt", 0)
-	if err != nil {
-		t.Fatalf("Read: %v", err)
+	if got, err := src.Read(ctx, "file.txt", 0); err != nil || got != "project version" {
+		t.Fatalf("Read = %q, %v, want project version", got, err)
 	}
-	if got != "old" {
-		t.Fatalf("deployed revision content = %q, want %q", got, "old")
+	if hits, err := src.Search(ctx, "project version"); err != nil || hits != "file.txt:1:project version" {
+		t.Fatalf("Search = %v, %v", hits, err)
+	}
+	files, err := src.Files(ctx, "")
+	if err != nil || files != "base-only.txt\nfile.txt" {
+		t.Fatalf("Files = %v, %v", files, err)
+	}
+	if head := gitTest(t, pr.Path, "rev-parse", "HEAD"); head != deployed {
+		t.Fatal("HEAD moved during IntakeSource")
+	}
+	if dirty, err := os.ReadFile(filepath.Join(pr.Path, "file.txt")); err != nil || string(dirty) != "dirty worktree" {
+		t.Fatal("dirty worktree modified")
 	}
 
-	src2, err := s.IntakeSource(context.Background(), pr.Name, "")
-	if err != nil {
-		t.Fatalf("IntakeSource(empty revision): %v", err)
-	}
-	got2, err := src2.Read(context.Background(), "file.txt", 0)
-	if err != nil {
-		t.Fatalf("Read: %v", err)
-	}
-	if got2 != "new" {
-		t.Fatalf("base revision content = %q, want %q", got2, "new")
+	s.hosts[pr.Name] = &failingBase{f}
+	if stale, err := s.IntakeSource(ctx, pr.Name); stale != nil || err == nil || !strings.Contains(err.Error(), "fetch failed") {
+		t.Fatalf("IntakeSource with failing base = %v, want fetch failed error", err)
 	}
 }
 
-func TestIntakeSourceInvalidRevision(t *testing.T) {
-	s, _, pr, _ := setup(t, false)
-	if _, err := s.IntakeSource(context.Background(), pr.Name, "not-a-sha"); err == nil {
-		t.Fatal("expected error for invalid revision")
+func TestIntakeSourceRejectsNonCommitBase(t *testing.T) {
+	s, f, pr, _ := setup(t, false)
+	write(t, pr.Path, "file.txt", "x")
+	commitAll(t, pr)
+	f.base = gitTest(t, pr.Path, "rev-parse", "HEAD:file.txt")
+	if _, err := s.IntakeSource(t.Context(), pr.Name); err == nil {
+		t.Fatal("blob SHA accepted as base")
 	}
 }
 
@@ -237,7 +254,7 @@ func TestIntakeSourceRejectsNonRepo(t *testing.T) {
 	plain := t.TempDir()
 	pr.Path = plain
 	s.projects[pr.Name] = pr
-	if _, err := s.IntakeSource(context.Background(), pr.Name, ""); err == nil {
+	if _, err := s.IntakeSource(context.Background(), pr.Name); err == nil {
 		t.Fatal("expected error for non-checkout directory")
 	}
 }
@@ -251,7 +268,7 @@ func TestIntakeSourceRejectsRepoSubdirectory(t *testing.T) {
 	if err := os.MkdirAll(pr.Path, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.IntakeSource(context.Background(), pr.Name, ""); err == nil {
+	if _, err := s.IntakeSource(context.Background(), pr.Name); err == nil {
 		t.Fatal("expected error for subdirectory of repo")
 	}
 }
@@ -261,7 +278,7 @@ func TestIntakeSourceChinesePath(t *testing.T) {
 	write(t, filepath.Join(pr.Path, "中文目录"), "文件.txt", "needle\n")
 	f.base = commitAll(t, pr)
 
-	src, err := s.IntakeSource(context.Background(), pr.Name, "")
+	src, err := s.IntakeSource(context.Background(), pr.Name)
 	if err != nil {
 		t.Fatalf("IntakeSource: %v", err)
 	}
@@ -285,7 +302,7 @@ func TestIntakeSourceReadPreservesIndentationAndBlankLines(t *testing.T) {
 	s, f, pr, _ := setup(t, false)
 	write(t, pr.Path, "file.txt", "  indented\n\n\ttab\n")
 	f.base = commitAll(t, pr)
-	src, err := s.IntakeSource(context.Background(), pr.Name, "")
+	src, err := s.IntakeSource(context.Background(), pr.Name)
 	if err != nil {
 		t.Fatalf("IntakeSource: %v", err)
 	}
@@ -309,7 +326,7 @@ func TestIntakeSourceBinaryRejected(t *testing.T) {
 	s, f, pr, _ := setup(t, false)
 	write(t, pr.Path, "bin.dat", string([]byte{'a', 0x00, 'b'}))
 	f.base = commitAll(t, pr)
-	src, err := s.IntakeSource(context.Background(), pr.Name, "")
+	src, err := s.IntakeSource(context.Background(), pr.Name)
 	if err != nil {
 		t.Fatalf("IntakeSource: %v", err)
 	}
@@ -325,7 +342,7 @@ func TestIntakeSourceSymlinkRejected(t *testing.T) {
 		t.Fatalf("symlink unsupported: %v", err)
 	}
 	f.base = commitAll(t, pr)
-	src, err := s.IntakeSource(context.Background(), pr.Name, "")
+	src, err := s.IntakeSource(context.Background(), pr.Name)
 	if err != nil {
 		t.Fatalf("IntakeSource: %v", err)
 	}
@@ -361,7 +378,7 @@ func TestIntakeSourceFailureCauseAndLiteralFlag(t *testing.T) {
 	write(t, pr.Path, "flag.go", "-n\n")
 	f.base = commitAll(t, pr)
 
-	src, err := s.IntakeSource(t.Context(), pr.Name, "")
+	src, err := s.IntakeSource(t.Context(), pr.Name)
 	if err != nil {
 		t.Fatalf("IntakeSource: %v", err)
 	}

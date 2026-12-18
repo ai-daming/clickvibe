@@ -11,7 +11,7 @@ import (
 )
 
 func TestHTTPExecutionBoundary(t *testing.T) {
-	s, _, _, _ := setup(t, false)
+	s, f, pr, _ := setup(t, false)
 	ui := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
 	h := s.Handler("private", "admin", "pass", ui)
 	call := func(path, token, claim string) *httptest.ResponseRecorder {
@@ -45,6 +45,20 @@ func TestHTTPExecutionBoundary(t *testing.T) {
 	}
 	if w := call("/api/v1/exec/tick", "private", j.Claim); w.Code != 200 {
 		t.Fatal(w.Code)
+	}
+	if w := call("/api/v1/exec/base", "private", "bad"); w.Code != 409 {
+		t.Fatal("invalid claim could refresh target", w.Code)
+	}
+	gitTest(t, pr.Path, "commit", "--allow-empty", "-m", "target advanced")
+	f.base = gitTest(t, pr.Path, "rev-parse", "HEAD")
+	w := call("/api/v1/exec/base", "private", j.Claim)
+	var tip string
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &tip) != nil || tip != f.base || tip == j.Base {
+		t.Fatal("did not get the latest project target", w.Code, w.Body.String())
+	}
+	f.base = "not-a-revision"
+	if w := call("/api/v1/exec/base", "private", j.Claim); w.Code != 422 {
+		t.Fatal("invalid branch target must fail", w.Code)
 	}
 	if w := call("/api/v1/exec/tick", "private", "bad"); w.Code != 409 {
 		t.Fatal(w.Code)

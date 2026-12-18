@@ -2,7 +2,14 @@
 // its intake channels and a replaceable execution team. All IDs are opaque.
 package protocol
 
-import "context"
+import (
+	"context"
+	"errors"
+)
+
+// ErrBaseChanged is returned only when the host detected a moved target
+// before attempting the write. Never use it for an ambiguous write.
+var ErrBaseChanged = errors.New("target branch advanced")
 
 // A profile is optional. Team-local names alone never establish a shared identity.
 type Profile struct {
@@ -115,6 +122,7 @@ type Host interface {
 
 // Sink is already bound to the current claim. Calls must be safe concurrently.
 type Sink interface {
+	Base(context.Context) (string, error)
 	Log(context.Context, Event) error
 	Board(context.Context, BoardRequest) ([]Post, error)
 }

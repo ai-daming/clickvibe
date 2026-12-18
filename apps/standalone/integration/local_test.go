@@ -123,6 +123,10 @@ func fake(t *testing.T, dir, name, script string) []string {
 }
 func TestPullToMerge(t *testing.T) {
 	pr := repo(t)
+	// Advance main after the two worktrees were assigned. Neither worker
+	// should chase it, but checks and review must include it in this run.
+	t.Setenv("TEST_UPSTREAM", pr.Path)
+	pr.Checks = append(pr.Checks, []string{"test", "-f", "upstream.txt"})
 	archive := t.TempDir()
 	desk, _ := open(t, pr, archive)
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
@@ -140,6 +144,9 @@ if test -f "$0.assigned"; then
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_review","arguments":{"summary":"integrate"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo 'I finished this turn.'
 else
+ branch=$(git branch --show-current)
+ case "$branch" in clickvibe/*) ;; *) echo "no independent task branch" >&2; exit 25 ;; esac
+ test "$(git rev-parse HEAD)" = "$(git rev-parse main)" || exit 26
  touch "$0.assigned"
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_assign","arguments":{"assignments":[{"id":"one","task":"create feature.txt"},{"id":"two","task":"create docs.txt"}],"spec":"file pair"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo 'I finished this turn.'
@@ -147,15 +154,20 @@ fi
 `),
 		Worker: fake(t, bin, "worker", `input=$(cat)
 case "$input" in
- *'Agent: one'*) echo complete > feature.txt ;;
+ *'Agent: one'*)
+   echo upstream > "$TEST_UPSTREAM/upstream.txt"
+   git -C "$TEST_UPSTREAM" add upstream.txt
+   git -C "$TEST_UPSTREAM" commit -qm upstream
+   echo complete > feature.txt ;;
  *'Agent: two'*) echo docs > docs.txt ;;
  *) exit 21 ;;
 esac
+test ! -f upstream.txt || exit 24
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_done","arguments":{"summary":"wrote file"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo 'I finished this turn.'
 `),
 		Reviewer: fake(t, bin, "reviewer", `cat >/dev/null
-test -f feature.txt && test -f docs.txt || exit 22
+test -f feature.txt && test -f docs.txt && test -f upstream.txt || exit 22
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_approve","arguments":{"summary":"verified both"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo 'I finished this turn.'
 `), MaxRounds: 5, MaxWorkers: 2, TimeoutSeconds: 10}
@@ -182,6 +194,9 @@ echo 'I finished this turn.'
 		}
 	}
 	if got := git(t, pr.Path, "show", "main:docs.txt"); got != "docs" {
+		t.Fatal(got)
+	}
+	if got := git(t, pr.Path, "show", "main:upstream.txt"); got != "upstream" {
 		t.Fatal(got)
 	}
 	verifyClosed(t, pr, i.ID, archive, "")

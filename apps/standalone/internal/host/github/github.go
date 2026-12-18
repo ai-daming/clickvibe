@@ -502,8 +502,7 @@ func (h *Host) Publish(ctx context.Context, issue protocol.Issue, branch, head, 
 		return protocol.PR{}, err
 	}
 	if tip != base {
-		return protocol.PR{}, &failure{phase: "verify base",
-			cause: fmt.Sprintf("base %s is no longer the tip of %s (remote is %s)", base, h.project.Base, tip)}
+		return protocol.PR{}, fmt.Errorf("github verify base: %w (%s at %s, reviewed %s)", protocol.ErrBaseChanged, h.project.Base, tip, base)
 	}
 
 	remote, err := h.remoteBranchTip(ctx, "push branch", branch)
@@ -750,6 +749,9 @@ func (h *Host) Merge(ctx context.Context, pr protocol.PR) error {
 		return &failure{phase: "verify merge state", cause: "PR is cross-repository"}
 	}
 	if view.BaseRefOid != pr.Base {
+		if view.State == "OPEN" && view.BaseRefOid != "" {
+			return fmt.Errorf("github verify merge state: %w (PR base is %s, reviewed %s)", protocol.ErrBaseChanged, view.BaseRefOid, pr.Base)
+		}
 		return &failure{phase: "verify merge state",
 			cause: fmt.Sprintf("PR base is %s, expected %s", view.BaseRefOid, pr.Base)}
 	}
@@ -792,8 +794,7 @@ func (h *Host) Merge(ctx context.Context, pr protocol.PR) error {
 		return err
 	}
 	if base != pr.Base {
-		return &failure{phase: "verify base",
-			cause: fmt.Sprintf("base %s is no longer the tip of %s (remote is %s)", pr.Base, h.project.Base, base)}
+		return fmt.Errorf("github verify base: %w (%s at %s, reviewed %s)", protocol.ErrBaseChanged, h.project.Base, base, pr.Base)
 	}
 
 	if _, err := h.gh(ctx, "merge pr",

@@ -299,6 +299,30 @@ func (s *Server) Claim(ctx context.Context) (p.Job, error) {
 	}
 	return p.Job{}, failures
 }
+
+// The server owns the remote. A team can only refresh its own target.
+func (s *Server) base(ctx context.Context, key string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, err := s.current(key, false)
+	if err != nil {
+		return "", err
+	}
+	return s.projectBase(ctx, j.Project)
+}
+
+// Read the configured branch through its host. Caller holds s.mu.
+func (s *Server) projectBase(ctx context.Context, pr p.Project) (string, error) {
+	tip, err := s.hosts[pr.Name].Base(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := verifyObject(ctx, pr.Path, tip); err != nil {
+		return "", err
+	}
+	return tip, nil
+}
+
 func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decision) (p.Job, error) {
 	h := s.hosts[pr.Name]
 	fresh, e := h.Get(ctx, i.ID)
@@ -308,7 +332,7 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	if !admits(pr, fresh) || digest(i) != digest(fresh) {
 		return p.Job{}, nil
 	}
-	base, e := h.Base(ctx)
+	base, e := s.projectBase(ctx, pr)
 	if e != nil {
 		return p.Job{}, e
 	}
@@ -336,9 +360,6 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 		if e := verifyObject(ctx, pr.Path, head); e != nil {
 			return p.Job{}, e
 		}
-	}
-	if e := verifyObject(ctx, pr.Path, base); e != nil {
-		return p.Job{}, e
 	}
 	return p.Job{PriorPR: old, Claim: token(), Project: pr, Issue: fresh, Digest: digest(fresh), Branch: b, Base: base, Head: head, Feedback: d.Feedback, Board: s.board}, nil
 }
@@ -378,7 +399,13 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			return e
 		}
 		d.Delivery.Authorized = true
-		return s.land(ctx, pr, i, &d)
+		if err := s.land(ctx, pr, i, &d); err != nil {
+			return err
+		}
+		if d.Delivery == nil {
+			return errors.New(d.Detail)
+		}
+		return nil
 	case "pause", "cancel":
 		if d.Delivery != nil {
 			d.Delivery.Pending = ""

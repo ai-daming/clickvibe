@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"testing"
 
 	p "github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
@@ -60,5 +61,105 @@ func TestBaselineAdvanceQueuesNewReview(t *testing.T) {
 	next, e := s.Claim(t.Context())
 	if e != nil || next.Claim == "" || next.Head != r.Head || next.Base != f.base || f.merges != 0 {
 		t.Fatal(e, next)
+	}
+}
+
+func TestFinishUsesReviewedBranchTip(t *testing.T) {
+	for _, scenario := range []string{"updated", "stale review", "missing upstream", "changed again"} {
+		t.Run(scenario, func(t *testing.T) {
+			s, f, pr, _ := setup(t, false)
+			j, r := ready(t, s)
+			gitTest(t, pr.Path, "commit", "--allow-empty", "-m", "upstream")
+			f.base = gitTest(t, pr.Path, "rev-parse", "HEAD")
+			if scenario != "missing upstream" {
+				r.Head = gitTest(t, pr.Path, "commit-tree", "HEAD^{tree}", "-p", r.Head, "-p", f.base, "-m", "integrate")
+				gitTest(t, pr.Path, "update-ref", "refs/heads/"+j.Branch, r.Head)
+				r.Review.Head = r.Head
+			}
+			if scenario != "stale review" {
+				r.Review.Base = f.base
+			}
+			if scenario == "changed again" {
+				gitTest(t, pr.Path, "commit", "--allow-empty", "-m", "after review")
+				f.base = gitTest(t, pr.Path, "rev-parse", "HEAD")
+			}
+			err := s.Finish(t.Context(), j.Claim, r)
+			if scenario == "updated" {
+				if err != nil || f.merges != 1 || f.pr.Base != f.base || f.pr.Head != r.Head {
+					t.Fatal(err, f.pr, f.merges)
+				}
+				return
+			}
+			if f.pr.ID != "" || f.merges != 0 {
+				t.Fatal("published stale or unreviewed result", err, f.pr)
+			}
+			if scenario == "missing upstream" {
+				if err == nil {
+					t.Fatal("candidate does not contain its reviewed base")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal("target moved during review, should continue with saved work", err)
+			}
+			next, err := s.Claim(t.Context())
+			if err != nil || next.Claim == "" || next.Head != r.Head || next.Base != f.base {
+				t.Fatal("did not hand saved work and latest branch back to Lead", next, err)
+			}
+		})
+	}
+}
+
+type advancingHost struct {
+	*fixture
+	atPublish bool
+	next      string
+}
+
+func (h advancingHost) Publish(ctx context.Context, i p.Issue, branch, head, base, summary string) (p.PR, error) {
+	if h.atPublish {
+		h.base = h.next
+		return p.PR{}, p.ErrBaseChanged
+	}
+	return h.fixture.Publish(ctx, i, branch, head, base, summary)
+}
+
+func (h advancingHost) Merge(context.Context, p.PR) error {
+	h.base = h.next
+	return p.ErrBaseChanged
+}
+
+func TestAdvanceJustBeforeWriteKeepsWork(t *testing.T) {
+	for _, phase := range []string{"publish", "merge"} {
+		t.Run(phase, func(t *testing.T) {
+			s, f, pr, _ := setup(t, false)
+			j, r := ready(t, s)
+			gitTest(t, pr.Path, "commit", "--allow-empty", "-m", "parallel work")
+			s.hosts[pr.Name] = advancingHost{f, phase == "publish", gitTest(t, pr.Path, "rev-parse", "HEAD")}
+			if err := s.Finish(t.Context(), j.Claim, r); err != nil {
+				t.Fatal(err)
+			}
+			next, err := s.Claim(t.Context())
+			if err != nil || next.Claim == "" || next.Head != r.Head || next.Base != f.base || f.closes != 0 || f.merges != 0 {
+				t.Fatal("expected saved candidate on updated branch", err, next, f)
+			}
+		})
+	}
+}
+
+func TestManualApprovalAfterAdvanceReturnsSavedBranchToLead(t *testing.T) {
+	s, f, pr, _ := setup(t, true)
+	j, r := ready(t, s)
+	if err := s.Finish(t.Context(), j.Claim, r); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, pr.Path, "commit", "--allow-empty", "-m", "advance")
+	f.base = gitTest(t, pr.Path, "rev-parse", "HEAD")
+	if err := s.Act(t.Context(), p.Action{Action: "approve", Project: pr.Name, Issue: j.Issue.ID, Head: r.Head}); err == nil {
+		t.Fatal("reported approval of an outdated version")
+	}
+	next, err := s.Claim(t.Context())
+	if err != nil || next.Head != r.Head || next.Base != f.base || f.merges != 0 || f.closes != 0 {
+		t.Fatal(err, next, f)
 	}
 }

@@ -103,11 +103,20 @@ echo 'I finished this turn.'
 }
 
 type memSink struct {
+	repo     string
+	readBase func() (string, error)
 	mu       sync.Mutex
 	events   []protocol.Event
 	failOn   int  // if >0, return error on the n-th log call
 	boardErr bool // if true, Board always fails
 	calls    int
+}
+
+func (s *memSink) Base(ctx context.Context) (string, error) {
+	if s.readBase != nil {
+		return s.readBase()
+	}
+	return revParse(ctx, s.repo, "refs/heads/main")
 }
 
 func (s *memSink) Log(_ context.Context, e protocol.Event) error {
@@ -173,7 +182,7 @@ func TestHappyPathAssignReviewApprovePublish(t *testing.T) {
 	reviewer := fakeModel(t, dir, "reviewer", "", []string{
 		`{"name":"cv_approve","arguments":{"summary":"looks good"}}`,
 	})
-	sink := &memSink{}
+	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, MaxWorkers: 2, MaxRounds: 5, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base
@@ -242,7 +251,7 @@ echo 'I finished this turn.'
 `, data)), 0o755)
 	os.Chmod(filepath.Join(bin, "worker"), 0o755)
 	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
-	sink := &memSink{}
+	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: []string{filepath.Join(bin, "worker")}, Reviewer: reviewer, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base
@@ -288,7 +297,7 @@ func TestReviewChangesReworkThenApprove(t *testing.T) {
 		`{"name":"cv_changes","arguments":{"summary":"missing fix"}}`,
 		`{"name":"cv_approve","arguments":{"summary":"now good"}}`,
 	})
-	sink := &memSink{}
+	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base
@@ -337,7 +346,7 @@ func TestDirectTalkReviewerToIdleWorkerReplyInjected(t *testing.T) {
 		`{"name":"cv_talk","arguments":{"to":"api","message":"why no test for x?"}}`,
 		`{"name":"cv_approve","arguments":{"summary":"answered"}}`,
 	})
-	sink := &memSink{}
+	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base
@@ -384,7 +393,7 @@ func TestWorkerModelFailureReturnsToLead(t *testing.T) {
 	})
 	dead := fakeModel(t, dir, "worker", "exit 3", []string{})
 	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
-	sink := &memSink{}
+	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: dead, Reviewer: reviewer, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base
@@ -409,7 +418,7 @@ func TestNoChanges(t *testing.T) {
 	job.Branch = "clickvibe/n1"
 	lead := fakeModel(t, dir, "lead", "", []string{`{"name":"cv_no_changes","arguments":{"summary":"already done"}}`})
 	models := protocol.Models{Lead: lead, Worker: []string{"true"}, Reviewer: []string{"true"}, TimeoutSeconds: 30}
-	sink := &memSink{}
+	sink := &memSink{repo: repo}
 	res, err := Run(context.Background(), job, models, dir, sink)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -430,7 +439,7 @@ func TestFailedChecksReturnToLead(t *testing.T) {
 	})
 	worker := fakeModel(t, dir, "worker", `echo x > f.txt`, []string{`{"name":"cv_done","arguments":{"summary":"did it"}}`})
 	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
-	sink := &memSink{}
+	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base
@@ -475,7 +484,7 @@ func TestRefusePublishToProtectedBranch(t *testing.T) {
 	})
 	worker := fakeModel(t, dir, "worker", `echo x > f.txt`, []string{`{"name":"cv_done","arguments":{"summary":"did it"}}`})
 	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
-	sink := &memSink{}
+	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base
@@ -505,7 +514,7 @@ func TestParallelWorkersCapped(t *testing.T) {
 	})
 	worker := idModel(t, dir, "worker", barrier, 2)
 	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
-	sink := &memSink{}
+	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, MaxWorkers: 2, TimeoutSeconds: 20}
 	job := baseJob(repo)
 	job.Base = base
@@ -550,7 +559,7 @@ echo 'I finished this turn.'
 `), 0o755)
 	os.Chmod(worker, 0o755)
 	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
-	sink := &memSink{}
+	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: []string{worker}, Reviewer: reviewer, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base
@@ -638,7 +647,7 @@ exec sleep 300
 `), 0o755)
 	os.Chmod(hang, 0o755)
 	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
-	sink := &memSink{}
+	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: []string{hang}, Reviewer: reviewer, TimeoutSeconds: 2}
 	job := baseJob(repo)
 	job.Base = base
@@ -676,7 +685,7 @@ func TestBranchGeneratedWhenEmpty(t *testing.T) {
 	job := baseJob(repo)
 	job.Base = base
 	job.Branch = ""
-	sink := &memSink{}
+	sink := &memSink{repo: repo}
 	if _, err := Run(context.Background(), job, models, dir, sink); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -701,7 +710,7 @@ func TestWorkerIDValidation(t *testing.T) {
 	})
 	worker := fakeModel(t, dir, "worker", `echo x > f.txt`, []string{`{"name":"cv_done","arguments":{"summary":"should never run"}}`})
 	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
-	sink := &memSink{}
+	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base
@@ -753,7 +762,7 @@ func TestModelLogFullNotTruncatedAndChunked(t *testing.T) {
 	)
 	want := long + "Completed the tool request\n"
 	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
-	sink := &memSink{}
+	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base
@@ -805,7 +814,7 @@ func TestStaleBranchRefused(t *testing.T) {
 	job := baseJob(repo)
 	job.Base = base
 	job.Branch = "clickvibe/stale"
-	sink := &memSink{}
+	sink := &memSink{repo: repo}
 	_, err := Run(context.Background(), job, models, dir, sink)
 	if err == nil || !strings.Contains(err.Error(), "stale") {
 		t.Fatalf("expected stale branch refusal, got %v", err)
@@ -831,7 +840,7 @@ func TestStaleBranchHeadMismatchRefused(t *testing.T) {
 	job.Base = base
 	job.Head = c2 // claims the branch is at c2, but it is at base
 	job.Branch = "clickvibe/x"
-	sink := &memSink{}
+	sink := &memSink{repo: repo}
 	_, err := Run(context.Background(), job, models, dir, sink)
 	if err == nil || !strings.Contains(err.Error(), "stale") {
 		t.Fatalf("expected stale branch refusal, got %v", err)
@@ -848,7 +857,7 @@ func TestBoardFailureDoesNotBlock(t *testing.T) {
 	})
 	worker := fakeModel(t, dir, "worker", `echo x > f.txt`, []string{`{"name":"cv_read","arguments":{"query":"q"}}`, `{"name":"cv_done","arguments":{"summary":"ok"}}`})
 	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
-	sink := &memSink{boardErr: true}
+	sink := &memSink{repo: repo, boardErr: true}
 	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base
@@ -875,7 +884,7 @@ func TestReviewerSeesSpecBaseCandidateChecksRoster(t *testing.T) {
 	os.WriteFile(worker[0]+".lines", []byte(`{"name":"cv_done","arguments":{"summary":"did it"}}`), 0o644)
 	reviewer := fakeModel(t, dir, "reviewer", "", []string{"ok"})
 	os.WriteFile(reviewer[0]+".lines", []byte(`{"name":"cv_approve","arguments":{"summary":"good"}}`), 0o644)
-	sink := &memSink{}
+	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base
@@ -936,7 +945,7 @@ func TestReviewerWaitLoopReturnsNeedsInput(t *testing.T) {
 		`{"name":"cv_wait","arguments":{"summary":"hold"}}`,
 		`{"name":"cv_wait","arguments":{"summary":"hold again"}}`,
 	})
-	sink := &memSink{}
+	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base
@@ -983,7 +992,7 @@ func TestResumedHeadWithNoChangesNotPublished(t *testing.T) {
 	os.WriteFile(worker[0]+".lines", []byte(`{"name":"cv_done","arguments":{"summary":"did it"}}`), 0o644)
 	reviewer := fakeModel(t, dir, "reviewer", "", []string{"ok"})
 	os.WriteFile(reviewer[0]+".lines", []byte(`{"name":"cv_approve","arguments":{"summary":"good"}}`), 0o644)
-	sink := &memSink{}
+	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base

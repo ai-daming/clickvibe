@@ -15,17 +15,10 @@ type Config struct {
 	// Model is the model CLI argv. Empty disables AI drafting; direct
 	// issue creation and desk queries keep working.
 	Model []string `json:"model"`
-	// Optional hints for projects with multiple versions or applications.
-	Sources map[string]SourceConfig `json:"sources,omitempty"`
 	// ModelTimeout bounds one model CLI execution, seconds. 0 selects the
 	// default (90s).
 	ModelTimeout int          `json:"model_timeout"`
 	Feishu       FeishuConfig `json:"feishu"`
-}
-
-type SourceConfig struct {
-	Revision string `json:"revision,omitempty"` // full deployed commit SHA, otherwise use the project base
-	Entry    string `json:"entry,omitempty"`    // repository path of the deployed entry point
 }
 
 // FeishuConfig enables the /feishu/webhook channel when any field is set;

@@ -78,6 +78,11 @@ func (c *Client) claim(ctx context.Context) (job p.Job, err error) {
 	return
 }
 func (c *Client) tick(ctx context.Context) error { return c.post(ctx, "tick", nil, nil) }
+func (c *Client) Base(ctx context.Context) (string, error) {
+	var tip string
+	err := c.post(ctx, "base", nil, &tip)
+	return tip, err
+}
 func (c *Client) Board(ctx context.Context, r p.BoardRequest) (out []p.Post, e error) {
 	e = c.post(ctx, "board", r, &out)
 	return

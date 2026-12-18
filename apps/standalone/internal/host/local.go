@@ -329,7 +329,7 @@ func (h *localHost) Publish(ctx context.Context, issue protocol.Issue, branch, h
 		return h.recordMergedLocked(ws, h.localPR(res.Data))
 	}
 	if !sameCommit(baseTip, base) {
-		return protocol.PR{}, errCause("pr publish", fmt.Sprintf("baseline of project %q advanced: branch %q is at %s, not %s", h.project.Name, h.project.Base, baseTip, base))
+		return protocol.PR{}, fmt.Errorf("pr publish: %w (%s)", protocol.ErrBaseChanged, protocol.Diagnostic(h.project.Base))
 	}
 	if existing.ID != "" {
 		// A reworked candidate moves the recorded head tip of the existing
@@ -529,7 +529,7 @@ func (h *localHost) Merge(ctx context.Context, pr protocol.PR) error {
 	// The approval also binds one baseline; an advanced baseline needs a
 	// fresh review, never a rewrite of history.
 	if !sameCommit(baseTip, pr.Base) {
-		return errCause("merge", fmt.Sprintf("baseline of project %q advanced after review: branch %q is at %s, not %s", h.project.Name, h.project.Base, baseTip, pr.Base))
+		return fmt.Errorf("merge: %w (%s)", protocol.ErrBaseChanged, protocol.Diagnostic(h.project.Base))
 	}
 	// A standard merge is a fast-forward only; a diverged candidate needs a
 	// new baseline and a new review.

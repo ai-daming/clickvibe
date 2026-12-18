@@ -25,7 +25,9 @@ id=$(sed -n '1s/^Agent: //p'); [ -n "$id" ] || { echo "missing id" >&2; exit 1; 
 echo "$id" > "$id.txt"
 if [ "$id" = slow ]; then
   i=0
+  before=$(git rev-parse HEAD)
   while [ ! -f %q ] && [ $i -lt 2400 ]; do sleep 0.05; i=$((i+1)); done
+  [ "$before" = "$(git rev-parse HEAD)" ] || exit 11
 fi
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_done","arguments":{"summary":"ok"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo 'I finished this turn.'
@@ -44,14 +46,26 @@ func TestEarlyLeadPartialIntegration(t *testing.T) {
 	dir := t.TempDir()
 	base := headSHA(t, repo)
 	marker := filepath.Join(dir, "lead-marker")
-	lead := fakeModel(t, dir, "lead", fmt.Sprintf(`[ "$n" = 2 ] && touch %q`, marker), []string{
+	first := commitTree(t, repo, base, "upstream during work")
+	second := commitTree(t, repo, first, "upstream before review")
+	lead := fakeModel(t, dir, "lead", fmt.Sprintf(`if [ "$n" = 3 ]; then
+  touch %q
+  git merge-base --is-ancestor %q HEAD && test -f fast.txt || exit 10
+fi`, marker, first), []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"slow","task":"s"},{"id":"fast","task":"f"}]}}`,
 		`{"name":"cv_integrate","arguments":{"integrate":["fast"]}}`,
 		`{"name":"cv_review","arguments":{}}`,
 	})
 	worker := slowFastWorker(t, dir, marker)
 	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
-	sink := &memSink{}
+	calls := 0
+	sink := &memSink{readBase: func() (string, error) {
+		calls++
+		if calls == 1 {
+			return first, nil
+		}
+		return second, nil
+	}}
 	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base
@@ -62,6 +76,12 @@ func TestEarlyLeadPartialIntegration(t *testing.T) {
 	}
 	if res.Status != "ready" {
 		t.Fatalf("status %+v", res)
+	}
+	if calls != 2 || res.Review.Base != second {
+		t.Fatalf("expected one sync per Lead integration, calls=%d review=%+v", calls, res.Review)
+	}
+	if ok, err := gitIsAncestor(t.Context(), repo, second, res.Head); err != nil || !ok {
+		t.Fatal("reviewed candidate lacks updated target", err)
 	}
 	// the fast completion must have reached the Lead before the slow one
 	if !sink.hasEvent("note", "worker fast done") {
@@ -92,7 +112,7 @@ func TestReviewerLeadTalkReply(t *testing.T) {
 		`{"name":"cv_wait","arguments":{"summary":"need scope"}}`,
 		`{"name":"cv_talk","arguments":{"to":"lead","message":"thanks, that explains it"}}`,
 	})
-	sink := &memSink{}
+	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base
@@ -133,7 +153,7 @@ func TestWorkerToReviewerQueuedBeforeReview(t *testing.T) {
 		`{"name":"cv_done","arguments":{"summary":"did it"}}`,
 	})
 	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
-	sink := &memSink{}
+	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base
@@ -164,7 +184,7 @@ func TestChecksFieldNoneWhenUnconfigured(t *testing.T) {
 	})
 	worker := fakeModel(t, dir, "worker", `echo x > f.txt`, []string{`{"name":"cv_done","arguments":{"summary":"did it"}}`})
 	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
-	sink := &memSink{}
+	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base

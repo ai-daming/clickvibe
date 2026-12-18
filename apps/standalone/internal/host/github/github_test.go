@@ -545,6 +545,9 @@ func TestPublishRejectsStaleBase(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "base") {
 		t.Fatalf("expected stale base failure, got %v", err)
 	}
+	if !errors.Is(err, protocol.ErrBaseChanged) {
+		t.Fatalf("not identified as target advance: %v", err)
+	}
 	if hasCall(t, "pr create") || hasCall(t, "push origin") {
 		t.Fatal("must not write against stale base")
 	}
@@ -1049,5 +1052,23 @@ func TestProjectPathMustExist(t *testing.T) {
 	p.Path = filepath.Join(os.TempDir(), "clickvibe-github-nonexistent-zzz")
 	if _, err := Open(p); err == nil {
 		t.Fatal("expected error for missing project path")
+	}
+}
+
+func TestMergeAdvancedTargetBeforeWrite(t *testing.T) {
+	for _, atView := range []bool{true, false} {
+		t.Run(fmt.Sprint(atView), func(t *testing.T) {
+			rules := mergeRules("OPEN", "CLEAN", "MERGEABLE", false, okRollup())
+			if atView {
+				rules = mergeRulesFull("OPEN", "CLEAN", "MERGEABLE", false, okRollup(), "newer0", false)
+			}
+			rules[0][2] = "newer0\\trefs/heads/main\\n"
+			fakeBin(t, append(authRules(), rules...)...)
+			h := mustOpen(t, testProject(t))
+			err := h.Merge(t.Context(), protocol.PR{ID: "12", Branch: "fix-1", Head: "aaa111", Base: "bbb000"})
+			if !errors.Is(err, protocol.ErrBaseChanged) || hasCall(t, "pr merge") {
+				t.Fatal(err)
+			}
+		})
 	}
 }

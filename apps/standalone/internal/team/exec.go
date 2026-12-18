@@ -280,8 +280,18 @@ func (t *team) flushInboxes(ctx context.Context) {
 
 func (t *team) worktree(ctx context.Context, at, name string) (string, error) {
 	wt := filepath.Join(t.dir, "wt", name+"-"+hexID(3))
-	if _, err := runCmd(ctx, []string{"git", "-C", t.repo, "worktree", "add", "--detach", wt, at}, t.dir, ""); err != nil {
+	argv := []string{"git", "-C", t.repo, "worktree", "add"}
+	start := name == "lead" && t.job.Head == ""
+	if start {
+		argv = append(argv, "-b", t.branch)
+	} else {
+		argv = append(argv, "--detach")
+	}
+	if _, err := runCmd(ctx, append(argv, wt, at), t.dir, ""); err != nil {
 		return "", fmt.Errorf("phase worktree-add: %v", err)
+	}
+	if start {
+		t.oldRef = at
 	}
 	t.mu.Lock()
 	t.wts = append(t.wts, wt)
@@ -406,14 +416,6 @@ func (t *team) verifyCandidate(wt, cand string) error {
 // is always passed, so an unexpected concurrent change is never overwritten.
 func (t *team) publish(ctx context.Context, base, cand, summary string) (protocol.Result, error) {
 	name := t.branch
-	for _, p := range t.job.Project.ProtectedBranches {
-		if p == name {
-			return protocol.Result{}, fmt.Errorf("team publish: refusing protected branch %s", name)
-		}
-	}
-	if name == t.job.Project.Base {
-		return protocol.Result{}, fmt.Errorf("team publish: refusing base branch %s", name)
-	}
 	argv := []string{"git", "-C", t.repo, "update-ref", "refs/heads/" + name, cand, t.oldRef}
 	if _, err := runCmd(ctx, argv, t.dir, ""); err != nil {
 		return protocol.Result{}, fmt.Errorf("team publish phase update-ref: %v", err)

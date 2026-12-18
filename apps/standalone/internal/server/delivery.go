@@ -9,7 +9,8 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
 )
 
-// One submission is tied to the original requirements, branch and base.
+// The target may advance between claim and review. Verify ancestry against
+// the reviewed commit and compare it to the actual branch before publishing.
 // Running project commands must not block heartbeats or other projects.
 func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	j, err := s.current(key, true)
@@ -20,7 +21,7 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 		if e := validate(j, r); e != nil {
 			return e
 		}
-		if e := verify(ctx, j.Project, r.Head, j.Base); e != nil {
+		if e := verify(ctx, j.Project, r.Head, r.Review.Base); e != nil {
 			return e
 		}
 		if len(j.Project.Checks) > 0 && strings.TrimSpace(r.Evidence) == "" {
@@ -67,14 +68,14 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	if e != nil {
 		return e
 	}
-	if base != j.Base {
-		_ = s.release(key)
-		return errors.New("submission: base changed")
-	}
 	if err := currentHead(ctx, pr, j.Branch, r.Head); err != nil {
 		return err
 	}
-	needsApproval, e := protected(ctx, pr, j.Base, r.Head)
+	if base != r.Review.Base {
+		defer s.release(key)
+		return continueOnBranch(ctx, pr, i, &d)
+	}
+	needsApproval, e := protected(ctx, pr, base, r.Head)
 	if e != nil {
 		return e
 	}
@@ -88,14 +89,17 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	if old.ID != j.PriorPR.ID || (old.Head != j.PriorPR.Head && old.Head != r.Head) {
 		return errors.New("submission: PR head changed externally")
 	}
-	d.Delivery = &delivery{Policy: policy(pr), Review: r.Review, PR: p.PR{Branch: j.Branch, Head: r.Head, Base: j.Base}, Evidence: r.Evidence, Spec: r.Spec, Summary: r.Summary, Pending: "publish", Authorized: !needsApproval}
+	d.Delivery = &delivery{Policy: policy(pr), Review: r.Review, PR: p.PR{Branch: j.Branch, Head: r.Head, Base: base}, Evidence: r.Evidence, Spec: r.Spec, Summary: r.Summary, Pending: "publish", Authorized: !needsApproval}
 	d.Hold = "needs_input"
 	d.Detail = "Checking PR publication"
 	if e := d.save(ctx, pr, i.ID); e != nil {
 		return e
 	}
 	defer s.release(key)
-	published, e := h.Publish(ctx, i, j.Branch, r.Head, j.Base, r.Summary)
+	published, e := h.Publish(ctx, i, j.Branch, r.Head, base, r.Summary)
+	if errors.Is(e, p.ErrBaseChanged) {
+		return continueOnBranch(ctx, pr, i, &d)
+	}
 	if e != nil {
 		actual, readErr := h.Lookup(ctx, i.ID, j.Branch)
 		if readErr != nil || actual.ID == "" || actual.Head != r.Head || actual.Merged {
@@ -108,7 +112,7 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 
 func validate(j p.Job, r p.Result) error {
 	v := r.Review
-	if v.Decision != "approve" || v.Digest != j.Digest || v.Base != j.Base || v.Head != r.Head || strings.TrimSpace(v.Message) == "" {
+	if v.Decision != "approve" || v.Digest != j.Digest || v.Base == "" || v.Head != r.Head || strings.TrimSpace(v.Message) == "" {
 		return errors.New("submission: need independent approval for exact candidate, base and issue")
 	}
 	if j.Project.RequireSpec && strings.TrimSpace(r.Spec) == "" {
@@ -162,6 +166,18 @@ func (s *Server) afterReview(ctx context.Context, pr p.Project, i p.Issue, d *de
 	}
 	return s.land(ctx, pr, i, d)
 }
+
+// Keep the task branch, but never reuse approval of an earlier candidate.
+func continueOnBranch(ctx context.Context, pr p.Project, i p.Issue, d *decision) error {
+	d.Delivery = nil
+	d.Hold = ""
+	d.Detail = "目标分支已推进，等待重新集成、测试和评审。"
+	if !strings.HasSuffix(d.Feedback, d.Detail) {
+		d.Feedback += "\n" + d.Detail
+	}
+	return d.save(ctx, pr, i.ID)
+}
+
 func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision) error {
 	x := d.Delivery
 	h := s.hosts[pr.Name]
@@ -190,18 +206,7 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision)
 		return e
 	}
 	if base != x.Review.Base {
-		x.Pending = ""
-		x.Authorized = false
-		d.Hold = ""
-		d.Detail = "目标分支已推进，等待重新集成、测试和评审。"
-		d.Feedback += "\n" + d.Detail
-		if e := d.save(ctx, pr, i.ID); e != nil {
-			return e
-		}
-		if pr.Manual {
-			return errors.New("delivery: base changed, review queued")
-		}
-		return nil
+		return continueOnBranch(ctx, pr, i, d)
 	}
 	actual, e := h.Lookup(ctx, i.ID, x.PR.Branch)
 	if e != nil {
@@ -223,6 +228,9 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision)
 		return e
 	}
 	writeErr := h.Merge(ctx, x.PR)
+	if errors.Is(writeErr, p.ErrBaseChanged) {
+		return continueOnBranch(ctx, pr, i, d)
+	}
 	// CIState is only returned before the adapter issues a merge.
 	var ci interface{ CIState() string }
 	if errors.As(writeErr, &ci) {

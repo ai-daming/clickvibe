@@ -22,7 +22,7 @@ func TestReviewerCanAskLeadDuringReview(t *testing.T) {
 		`{"name":"cv_talk","arguments":{"to":"reviewer","message":"yes, file x"}}`})
 	worker := fakeModel(t, dir, "worker", "echo created > x", []string{`{"name":"cv_done","arguments":{"summary":"created"}}`})
 	review := fakeModel(t, dir, "review", "", []string{`{"name":"cv_talk","arguments":{"to":"lead","message":"which file?"}}`, `{"name":"cv_approve","arguments":{"summary":"ok"}}`})
-	if r, e := Run(t.Context(), job, p.Models{Lead: lead, Worker: worker, Reviewer: review}, dir, &memSink{}); e != nil || r.Status != "ready" {
+	if r, e := Run(t.Context(), job, p.Models{Lead: lead, Worker: worker, Reviewer: review}, dir, &memSink{repo: repo}); e != nil || r.Status != "ready" {
 		t.Fatal(e, r)
 	}
 	for file, text := range map[string]string{"lead.lines.in-3.md": "which file?", "review.lines.in-2.md": "yes, file x", "worker.lines.in-1.md": "pending"} {

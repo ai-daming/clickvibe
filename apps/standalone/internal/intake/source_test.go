@@ -11,14 +11,14 @@ import (
 
 type scopedDesk struct {
 	*mockDesk
-	opens             int
-	project, revision string
-	fail              error
+	opens   int
+	project string
+	fail    error
 }
 
-func (s *scopedDesk) IntakeSource(_ context.Context, project, revision string) (protocol.Source, error) {
+func (s *scopedDesk) IntakeSource(_ context.Context, project string) (protocol.Source, error) {
 	s.opens++
-	s.project, s.revision = project, revision
+	s.project = project
 	return s, s.fail
 }
 func (*scopedDesk) Files(_ context.Context, f string) (string, error)       { return "files " + f, nil }
@@ -29,8 +29,7 @@ func TestDiscussionSourceBoundToGroupAndTurn(t *testing.T) {
 	desk := &scopedDesk{mockDesk: newMockDesk()}
 	desk.projects = []string{"demo", "other"}
 	cfg := SocketConfig{AppID: "app", OpenID: "bot", Groups: map[string]SocketGroup{"chat": {Project: "demo"}}}
-	src := SourceConfig{Revision: strings.Repeat("a", 40), Entry: "console/main.go"}
-	routes, err := socketRoutes(desk, Config{Sources: map[string]SourceConfig{"demo": src, "other": {Entry: "elsewhere"}}}, cfg, "secret")
+	routes, err := socketRoutes(desk, Config{}, cfg, "secret")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,6 +40,7 @@ func TestDiscussionSourceBoundToGroupAndTurn(t *testing.T) {
 	for _, test := range []struct{ name, args string }{
 		{"cv_read", `{"path":"readme","project":"other"}`},
 		{"cv_search", `{"query":"hello","revision":"HEAD"}`},
+		{"cv_files", `{"entry":"other"}`},
 		{"cv_authorize_issue", `{}`},
 	} {
 		if got := h.Call("1", test.name, []byte(test.args)); !got.IsError {
@@ -60,17 +60,23 @@ func TestDiscussionSourceBoundToGroupAndTurn(t *testing.T) {
 			t.Fatal(got)
 		}
 	}
-	if desk.opens != 1 || desk.project != "demo" || desk.revision != src.Revision {
-		t.Fatalf("wrong source %+v", desk)
+	if desk.opens != 1 || desk.project != "demo" {
+		t.Fatalf("wrong source opens=%d project=%q", desk.opens, desk.project)
 	}
-	prompt := buildPrompt(&conversation{Project: "demo"}, nil, "聊聊", nil, "contract", src)
-	if !strings.Contains(prompt, src.Entry) || !strings.Contains(prompt, src.Revision) {
-		t.Fatal("missing deployed app context")
-	}
+	// Failure: one sync per turn, error redacted, cached for the rest of the turn.
 	desk.fail = errors.New("fetch failed\ntoken=nope")
 	h = discussionTools(t.Context(), &capture, open)
 	got := h.Call("1", "cv_files", []byte("{}"))
 	if !got.IsError || desk.opens != 2 || !strings.Contains(got.Content[0]["text"], "fetch failed") || strings.Contains(got.Content[0]["text"], "nope") {
 		t.Fatal(got)
+	}
+	if got := h.Call("2", "cv_files", []byte("{}")); !got.IsError || desk.opens != 2 {
+		t.Fatalf("same turn re-synced: opens=%d", desk.opens)
+	}
+	// Next turn re-syncs and recovers; no fallback to a stale snapshot.
+	desk.fail = nil
+	h = discussionTools(t.Context(), &capture, open)
+	if got := h.Call("3", "cv_read", []byte(`{"path":"x"}`)); got.IsError || desk.opens != 3 {
+		t.Fatalf("next turn did not re-sync: %v opens=%d", got, desk.opens)
 	}
 }

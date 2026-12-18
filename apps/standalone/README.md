@@ -28,7 +28,7 @@ cp examples/server.json server.json
 cp examples/worker.json worker.json
 ```
 
-1. 编辑 [server.json 示例](examples/server.json)。设置绝对路径 `data_dir` 和 `projects[].path`，把 `base` 设为真实分支。把 `checks` 改为该项目的测试命令参数数组。示例只检查最近一次提交的格式，不能证明业务正确。保持 `manual: true` 可在合入前由人确认。
+1. 编辑 [server.json 示例](examples/server.json)。设置绝对路径 `data_dir` 和 `projects[].path`，把 `base` 设为项目的目标分支，讨论和开发都跟随它。升级旧配置时请删除 `intake.sources`。把 `checks` 改为该项目的测试命令参数数组。示例只检查最近一次提交的格式，不能证明业务正确。保持 `manual: true` 可在合入前由人确认。
 2. 编辑 [worker.json 示例](examples/worker.json)。设置绝对路径 `runtime`。示例对三个角色均使用已登录的 Codex CLI。也可以使用 Pi 或 Claude Code。每个参数独占数组一项。Agent 用自然语言沟通，派工、发信、读写留言板、交付和正式评审调用工具。自定义命令需要接入[团队工具](internal/team/README.md)。单纯打印文字或 JSON 无法请求操作。
 3. 两个进程通过环境变量共享一个随机值 `CV_SERVER_TOKEN`，只有 Server 需要 `CV_ADMIN_PASSWORD`。以下示例在同一个终端运行，值由终端私下输入，进程均不要求把凭据写入 JSON。
 

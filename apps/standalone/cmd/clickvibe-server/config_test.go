@@ -2,12 +2,24 @@ package main
 
 import (
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	p "github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
 )
+
+func TestSourceUnknownFieldRejected(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "server.json")
+	if err := os.WriteFile(path, []byte(`{"intake":{"sources":{}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := serve(path); err == nil || !strings.Contains(err.Error(), `unknown field "sources"`) {
+		t.Fatalf("want unknown field error for intake.sources, got %v", err)
+	}
+}
 
 func TestNoAccidentalPushToOtherProject(t *testing.T) {
 	t.Setenv("GH_HOST", "")

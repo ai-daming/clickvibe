@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -541,6 +542,8 @@ func TestLocalMergeGuards(t *testing.T) {
 		gitRunT(t, p.Path, "commit", "--allow-empty", "-m", "unrelated advance")
 		if err := h.Merge(context.Background(), pr); err == nil {
 			t.Fatal("Merge onto an advanced baseline succeeded, want an error")
+		} else if !errors.Is(err, protocol.ErrBaseChanged) {
+			t.Fatal("expected branch advance", err)
 		}
 		if tip := gitRevParse(t, p.Path, "refs/heads/main"); tip == base {
 			t.Fatal("main did not advance, fixture is broken")
@@ -784,6 +787,25 @@ func TestLocalMergeAlreadyRecordedMergedSkipsWrite(t *testing.T) {
 // branch and baseline, and a closed record is refused.
 func TestLocalPublishGuards(t *testing.T) {
 	ctx := context.Background()
+
+	t.Run("advanced before publish", func(t *testing.T) {
+		p, dataDir := newLocalProject(t, nil)
+		h := openHost(t, p, dataDir)
+		i, err := h.Create(ctx, "task", "description", "request")
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := gitRevParse(t, p.Path, "main")
+		head := commitOnBranch(t, p.Path, "task", "change.txt", "task")
+		gitRunT(t, p.Path, "switch", "main")
+		gitRunT(t, p.Path, "commit", "--allow-empty", "-m", "advance")
+		if _, err := h.Publish(ctx, i, "task", head, base, "summary"); !errors.Is(err, protocol.ErrBaseChanged) {
+			t.Fatal("expected target advance before write", err)
+		}
+		if pr := mustLookup(t, h, ctx, i.ID, "task"); pr.ID != "" {
+			t.Fatal("unexpected PR", pr)
+		}
+	})
 
 	t.Run("empty baseline", func(t *testing.T) {
 		p, dataDir := newLocalProject(t, nil)

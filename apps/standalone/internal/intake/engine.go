@@ -192,7 +192,7 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 	if err != nil {
 		return release(causef("desk", e.secrets, err))
 	}
-	prompt := buildPrompt(conv, items, text, atts, issueContract, e.cfg.Sources[conv.Project])
+	prompt := buildPrompt(conv, items, text, atts, issueContract)
 	open := e.source(conv.Project)
 	media := &materialTurn{engine: e, inputs: materialIndex(conv.Messages), limit: webMaterialBytes}
 	if conv.Kind == "feishu" {
@@ -759,7 +759,7 @@ func (e *Engine) lockedConversation(id, project, user, chat, root string) *conve
 }
 
 // buildPrompt 渲染中文 Markdown 提示词：指令、契约原文、项目、关联 Issue、开放工单、最近 20 条裁剪历史与完整当前消息。
-func buildPrompt(conv *conversation, items []protocol.Item, text string, atts []Attachment, contract string, sources ...SourceConfig) string {
+func buildPrompt(conv *conversation, items []protocol.Item, text string, atts []Attachment, contract string) string {
 	var b strings.Builder
 	quote := func(s string) string { return "> " + strings.ReplaceAll(s, "\n", "\n> ") }
 	role := func(r string) string {
@@ -783,15 +783,6 @@ func buildPrompt(conv *conversation, items []protocol.Item, text string, atts []
 	b.WriteString(modelInstructions)
 	b.WriteString("\n\n# 背景\n\n## 契约\n\n" + contract + "\n\n")
 	b.WriteString("## 项目\n\n" + conv.Project + "\n\n")
-	if len(sources) > 0 {
-		src := sources[0]
-		if src.Revision != "" {
-			b.WriteString("这里看到的是部署提交 " + src.Revision + "，可能尚未合入任务执行分支。涉及部署版本时，在工单中注明版本。\n")
-		}
-		if src.Entry != "" {
-			b.WriteString("当前运行的应用入口在 " + src.Entry + "。以这个入口的实际引用为准。\n")
-		}
-	}
 	if conv.IssueID != "" {
 		b.WriteString("## 关联 Issue\n\n" + conv.IssueID + "\n\n")
 	}

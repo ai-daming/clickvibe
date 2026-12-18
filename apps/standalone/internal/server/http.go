@@ -55,6 +55,8 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler) http.
 				return
 			}
 			response = j
+		case "base":
+			response, e = s.base(ctx, key)
 		case "tick":
 			_, e = s.current(key, true)
 		case "event":

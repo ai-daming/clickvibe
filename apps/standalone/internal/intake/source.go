@@ -12,7 +12,7 @@ import (
 )
 
 type sourceDesk interface {
-	IntakeSource(context.Context, string, string) (protocol.Source, error)
+	IntakeSource(context.Context, string) (protocol.Source, error)
 }
 
 var sourceTools = []modeltools.Definition{
@@ -21,16 +21,16 @@ var sourceTools = []modeltools.Definition{
 	{Name: "cv_read", Description: "读取项目中的文本文件。path 是仓库相对路径，start 可选，从第几行开始。", Schema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"start":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}`)},
 }
 
-// Bind before handing the tools to the model. Only the first read resolves a
-// revision, even if the CLI issues parallel searches.
+// Bind before handing the tools to the model. The first query of a turn
+// syncs the project base once; later queries in the same turn reuse it,
+// even if the CLI issues parallel searches.
 func (e *Engine) source(project string) func(context.Context) (protocol.Source, error) {
 	desk, ok := e.desk.(sourceDesk)
 	if !ok {
 		return nil
 	}
-	revision := e.cfg.Sources[project].Revision
 	return func(ctx context.Context) (protocol.Source, error) {
-		return desk.IntakeSource(ctx, project, revision)
+		return desk.IntakeSource(ctx, project)
 	}
 }
 

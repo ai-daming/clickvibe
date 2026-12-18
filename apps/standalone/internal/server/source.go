@@ -23,11 +23,9 @@ const (
 	intakeTruncated = "\n... (truncated)"
 )
 
-// IntakeSource returns a read-only Git snapshot of the project at the given
-// trusted revision, or at the commit reported by the host when revision is
-// empty. It never writes to the repo or worktree, never reads uncommitted
-// content, and refuses directories that are not a checkout toplevel.
-func (s *Server) IntakeSource(ctx context.Context, project, revision string) (p.Source, error) {
+// IntakeSource reads the commit reported by the project host. Base may fetch
+// new objects, but the snapshot never checks out files or reads the worktree.
+func (s *Server) IntakeSource(ctx context.Context, project string) (p.Source, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -35,32 +33,21 @@ func (s *Server) IntakeSource(ctx context.Context, project, revision string) (p.
 	if !ok {
 		return nil, errors.New("intake: unknown project")
 	}
-	host, ok := s.hosts[project]
-	if !ok {
-		return nil, errors.New("intake: unknown host")
-	}
 	if err := intakeCheckToplevel(ctx, pr.Path); err != nil {
 		return nil, err
 	}
-	sha := revision
-	if sha == "" {
-		s.mu.Lock()
-		var err error
-		sha, err = host.Base(ctx)
-		s.mu.Unlock()
-		if err != nil {
-			return nil, fmt.Errorf("intake: base: %s", Safe(err))
-		}
-	}
-	if err := verifyObject(ctx, pr.Path, sha); err != nil {
-		return nil, fmt.Errorf("intake: verify: %s", Safe(err))
+	s.mu.Lock()
+	sha, err := s.projectBase(ctx, pr)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, fmt.Errorf("intake: base: %s", Safe(err))
 	}
 	typ, err := git(ctx, pr.Path, nil, "--no-replace-objects", "cat-file", "-t", sha)
 	if err != nil {
 		return nil, fmt.Errorf("intake: cat-file -t: %s", Safe(err))
 	}
 	if typ != "commit" {
-		return nil, errors.New("intake: revision is not a commit")
+		return nil, errors.New("intake: project base is not a commit")
 	}
 	out, err := git(ctx, pr.Path, nil, "-c", "core.quotePath=false",
 		"--no-replace-objects", "ls-tree", "-r", "-z", sha)

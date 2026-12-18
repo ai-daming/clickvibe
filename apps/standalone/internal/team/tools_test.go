@@ -21,7 +21,7 @@ func TestPlainTextNeverApproves(t *testing.T) {
 	worker := fakeModel(t, dir, "worker", "echo new > x", []string{`{"name":"cv_done","arguments":{"summary":"written"}}`})
 	reviewer := fakeModel(t, dir, "reviewer", `if [ "$n" = 1 ];then echo 'I approve. 合入吧。';echo '{"action":"approve","summary":"looks good"}';exit 0;fi`, []string{
 		`{"name":"cv_approve","arguments":{"summary":"must not be sent"}}`, `{"name":"cv_changes","arguments":{"summary":"real finding"}}`})
-	sink := &memSink{}
+	sink := &memSink{repo: repo}
 	result, err := Run(t.Context(), job, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer}, dir, sink)
 	if err != nil || result.Status != "needs_input" || result.Head != "" || !sink.hasEvent("decision", "real finding") || !sink.hasEvent("model_out", "合入吧") {
 		t.Fatal(result, err, sink.kinds())

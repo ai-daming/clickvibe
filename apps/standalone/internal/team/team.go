@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -79,7 +80,7 @@ type team struct {
 	repo   string
 	base   string // current assignment/integration base (advances after rework)
 	branch string
-	oldRef string // local branch head captured at startup ("" if absent)
+	oldRef string // expected task branch tip before publication
 
 	mu       sync.Mutex
 	members  map[string]*member
@@ -122,6 +123,9 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 	if !strings.HasPrefix(branch, "clickvibe/") {
 		return protocol.Result{}, fmt.Errorf("team: branch %q is not a clickvibe/ branch", branch)
 	}
+	if branch == job.Project.Base || slices.Contains(job.Project.ProtectedBranches, branch) {
+		return protocol.Result{}, fmt.Errorf("team: refusing protected branch %s", branch)
+	}
 	t := &team{
 		job: job, models: models, dir: dir, sink: sink, repo: job.Project.Path,
 		base: job.Head, branch: branch,
@@ -151,6 +155,11 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 		t.wg.Wait() // join running workers before cleanup
 		t.flushInboxes(context.Background())
 		t.cleanup(context.Background())
+		// Drop only the unchanged starting point that we created. A prior
+		// candidate or a branch moved by another process must survive.
+		if res.Status != "ready" && job.Head == "" && t.oldRef != "" {
+			runCmd(context.Background(), []string{"git", "-C", t.repo, "update-ref", "-d", "refs/heads/" + branch, t.oldRef}, dir, "")
+		}
 		if err == nil {
 			err = t.firstLogErr()
 		}
@@ -158,12 +167,17 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 	if err := t.logf(ctx, "team", "system", "start", "", branch+" "+t.base); err != nil {
 		return protocol.Result{}, err
 	}
-	// Job.Base may have advanced past the saved candidate: replay the
-	// candidate's own commits onto the new base in a detached checkout so the
-	// resulting base is an ancestor of everything that follows. On conflict
-	// this reports explicitly and never publishes the stale candidate.
-	if err := t.settleBase(ctx); err != nil {
-		return protocol.Result{}, t.failf(ctx, "team", "%v", err)
+	// A resumed candidate may predate this claim's target branch.
+	if job.Head != "" {
+		t.base, err = t.settleBase(ctx, job.Head, job.Base)
+		if err != nil {
+			return protocol.Result{}, t.failf(ctx, "team", "%v", err)
+		}
+		if t.base != job.Head {
+			if err := t.logf(ctx, "team", "system", "candidate", "", t.base); err != nil {
+				return protocol.Result{}, err
+			}
+		}
 	}
 	rounds := models.MaxRounds
 	if rounds <= 0 {
@@ -204,15 +218,13 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 			}
 			t.mu.Unlock()
 			t.logf(ctx, "lead", "lead", "stop", out.To, out.Summary)
-		case "integrate":
-			if err := t.integratePartial(ctx, out); err != nil {
-				return protocol.Result{}, err
-			}
 		case "wait":
 			t.waitEvent(ctx)
-		case "review":
-			t.waitAll(ctx)
-			res, done, err := t.review(ctx, out)
+		case "integrate", "review":
+			if out.Action == "review" {
+				t.waitAll(ctx)
+			}
+			res, done, err := t.integrateResults(ctx, out)
 			if err != nil {
 				return protocol.Result{}, err
 			}
@@ -239,28 +251,26 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 
 // Keep the published candidate in the history so rework can be pushed
 // without rewriting anyone's branch.
-func (t *team) settleBase(ctx context.Context) error {
-	if t.job.Head == "" || t.job.Base == "" || t.job.Head == t.job.Base {
-		return nil
+func (t *team) settleBase(ctx context.Context, head, target string) (string, error) {
+	if head == target || target == "" {
+		return head, nil
 	}
-	if ok, err := gitIsAncestor(ctx, t.repo, t.job.Base, t.job.Head); err != nil {
-		return fmt.Errorf("phase settle-ancestor: %v", err)
+	if ok, err := gitIsAncestor(ctx, t.repo, target, head); err != nil {
+		return "", fmt.Errorf("phase settle-ancestor: %v", err)
 	} else if ok {
-		return nil // base is already an ancestor of the candidate
+		return head, nil
 	}
-	wt, err := t.worktree(ctx, t.job.Head, "synchronize")
+	wt, err := t.worktree(ctx, head, "synchronize")
 	if err != nil {
-		return err
+		return "", err
 	}
-	if _, err = runCmd(ctx, []string{"git", "-c", "user.name=ClickVibe", "-c", "user.email=clickvibe@local", "-c", "commit.gpgsign=false", "merge", "--no-edit", t.job.Base}, wt, ""); err != nil {
-		return fmt.Errorf("integrate latest target into saved candidate: %w", err)
+	if out, err := runCmd(ctx, []string{"git", "-c", "user.name=ClickVibe", "-c", "user.email=clickvibe@local", "-c", "commit.gpgsign=false", "merge", "--no-edit", target}, wt, ""); err != nil {
+		if strings.Contains(out, "CONFLICT") {
+			return "", fmt.Errorf("target conflict: %s", redactSecrets(oneLine(out)))
+		}
+		return "", fmt.Errorf("merge latest target into candidate: %w", err)
 	}
-	cand, err := revParse(ctx, wt, "HEAD")
-	if err != nil {
-		return err
-	}
-	t.base = cand
-	return t.logf(ctx, "team", "system", "candidate", "", cand)
+	return revParse(ctx, wt, "HEAD")
 }
 
 func validWorkerID(id string) bool {
@@ -437,63 +447,83 @@ func (t *team) waitAll(ctx context.Context) {
 	}
 }
 
-// integratePartial integrates the chosen completed worker commits onto the
-// current base now, without checks or review, and reports the updated
-// baseline to the Lead. Consumed commits are never replayed; the Lead's
-// detached checkout is moved to the new base as well.
-func (t *team) integratePartial(ctx context.Context, out operation) error {
+// integrateResults merges the selected completed worker commits onto the
+// latest project target and, when asked to review, runs the checks and the
+// independent reviewer. It returns (result, true) when the job is finished.
+// Consume results only after the integration and Lead checkout succeed.
+func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Result, bool, error) {
+	t.mu.Lock()
 	var ids []string
 	if len(out.Integrate) > 0 {
 		ids = out.Integrate
 	} else {
-		t.mu.Lock()
 		for _, id := range t.order {
 			if r := t.res[id]; r != nil && r.err == nil && len(r.commits) > 0 {
 				ids = append(ids, id)
 			}
 		}
-		t.mu.Unlock()
 	}
+	head, lead := t.base, t.members["lead"]
+	t.mu.Unlock()
+
 	var all []string
 	for _, id := range ids {
 		r := t.result(id)
-		if r == nil || r.err != nil || len(r.commits) == 0 {
+		if r == nil || r.err != nil || (out.Action == "integrate" && len(r.commits) == 0) {
 			t.note("lead", fmt.Sprintf("cannot integrate %s: no completed result", id))
-			return nil
+			return protocol.Result{}, false, nil
 		}
 		all = append(all, r.commits...)
 	}
-	if len(all) == 0 {
-		t.note("lead", "integrate: no completed commits")
-		return nil
+
+	if len(all) == 0 && (head == t.job.Base || out.Action != "review") {
+		t.note("lead", "no completed commits to integrate")
+		return protocol.Result{}, false, nil
 	}
-	t.mu.Lock()
-	base := t.base
-	lead := t.members["lead"]
-	t.mu.Unlock()
-	cand, err := integrate(ctx, t.repo, t.dir, base, all)
+
+	// A previous integration can need a refresh even with no new results.
+	target, err := t.sink.Base(ctx)
+	if err != nil {
+		t.note("lead", fmt.Sprintf("read project target failed: %s", redactSecrets(err.Error())))
+		return protocol.Result{}, false, nil
+	}
+	if target == "" {
+		t.note("lead", "read project target failed: empty revision")
+		return protocol.Result{}, false, nil
+	}
+	cand := head
+	if head == t.job.Base {
+		cand = target
+	} else if target != t.job.Base {
+		cand, err = t.settleBase(ctx, head, target)
+	}
+	if err == nil && len(all) > 0 {
+		cand, err = integrate(ctx, t.repo, t.dir, cand, all)
+	}
 	if err != nil {
 		t.note("lead", fmt.Sprintf("integrate failed: %v", err))
-		return nil
+		return protocol.Result{}, false, nil
 	}
+	if _, err := runCmd(ctx, []string{"git", "checkout", "--detach", cand}, lead.wt, ""); err != nil {
+		t.note("lead", fmt.Sprintf("lead checkout update failed: %v", err))
+		return protocol.Result{}, false, nil
+	}
+
 	t.mu.Lock()
-	t.base = cand
+	t.base, t.job.Base = cand, target
 	for _, id := range ids {
-		if r := t.res[id]; r != nil {
-			r.commits = nil
-		}
+		t.res[id].commits = nil
 	}
 	t.mu.Unlock()
-	if lead != nil && lead.wt != "" {
-		if _, err := runCmd(ctx, []string{"git", "-C", lead.wt, "checkout", "--detach", cand}, lead.wt, ""); err != nil {
-			t.note("lead", fmt.Sprintf("lead checkout update failed: %v", err))
-		}
-	}
+
 	if err := t.logf(ctx, "team", "system", "candidate", "", cand); err != nil {
-		return err
+		return protocol.Result{}, false, err
+	}
+	if out.Action == "review" {
+		return t.reviewCandidate(ctx, cand)
 	}
 	t.note("lead", fmt.Sprintf("integrated %s locally; new base %s. Request review when ready to deliver.", strings.Join(ids, ","), short(cand)))
-	return nil
+	return protocol.Result{}, false, nil
 }
 
 func (t *team) result(id string) *workResult {
@@ -536,67 +566,11 @@ func (t *team) runWorker(ctx context.Context, a assignment, m *member, base stri
 	res.err = fmt.Errorf("worker exceeded %d turns", workerTurns)
 }
 
-// review integrates the selected (default: all) worker commits onto the
-// current base, runs the project checks and asks the independent reviewer to
-// decide. It returns (result, true) when the job is finished. On failed
-// checks or a changes decision the candidate stays as the next assignment
-// base, so already-integrated work is never cherry-picked twice.
-func (t *team) review(ctx context.Context, out operation) (protocol.Result, bool, error) {
-	var ids []string
-	if len(out.Integrate) > 0 {
-		ids = out.Integrate
-	} else {
-		for _, id := range t.order {
-			if r := t.result(id); r != nil && r.err == nil && len(r.commits) > 0 {
-				ids = append(ids, id)
-			}
-		}
-	}
-	var all []string
-	for _, id := range ids {
-		r := t.result(id)
-		if r == nil || r.err != nil {
-			t.note("lead", fmt.Sprintf("cannot integrate %s: no successful result", id))
-			return protocol.Result{}, false, nil
-		}
-		all = append(all, r.commits...)
-	}
-	base := t.base
-	if len(all) == 0 {
-		if base == t.job.Base {
-			t.note("lead", "review requested but no new commits to integrate")
-			return protocol.Result{}, false, nil
-		}
-		// Nothing fresh, but the current base is a candidate from an earlier
-		// round (failed checks, rework or a resumed head): review it as is.
-		return t.reviewCandidate(ctx, base)
-	}
-	cand, err := integrate(ctx, t.repo, t.dir, base, all)
-	if err != nil {
-		t.note("lead", fmt.Sprintf("integrate failed: %v", err))
-		return protocol.Result{}, false, nil
-	}
-	// The candidate is the new assignment base; the integrated work is
-	// consumed and never cherry-picked again.
-	t.base = cand
-	t.mu.Lock()
-	for _, id := range ids {
-		if r := t.res[id]; r != nil {
-			r.commits = nil
-		}
-	}
-	t.mu.Unlock()
-	return t.reviewCandidate(ctx, cand)
-}
-
 // reviewCandidate runs the project checks on the candidate and asks the
 // independent reviewer to decide. It returns (result, true) when the job is
 // finished. On failed checks or a changes decision the candidate stays as the
 // next assignment base, so already-integrated work is never replayed.
 func (t *team) reviewCandidate(ctx context.Context, cand string) (protocol.Result, bool, error) {
-	if err := t.logf(ctx, "team", "system", "candidate", "", cand); err != nil {
-		return protocol.Result{}, false, err
-	}
 	if len(t.models.Reviewer) == 0 {
 		t.note("lead", "no reviewer model configured")
 		return protocol.Result{}, false, nil
@@ -617,7 +591,6 @@ func (t *team) reviewCandidate(ctx context.Context, cand string) (protocol.Resul
 		t.mu.Unlock()
 	}()
 	if err := t.checks(ctx, wt); err != nil {
-		t.base = cand // keep candidate as next assignment base
 		t.note("lead", fmt.Sprintf("checks failed on candidate %s: %v", short(cand), err))
 		return protocol.Result{}, false, nil
 	}
@@ -641,7 +614,6 @@ func (t *team) reviewCandidate(ctx context.Context, cand string) (protocol.Resul
 			}
 			return res, true, nil
 		case "changes", "wait":
-			t.base = cand // rework continues from the reviewed candidate
 			t.logf(ctx, rev.id, "reviewer", "decision", "", o.Action+": "+o.Summary)
 			if o.Action == "wait" {
 				t.mu.Lock()
@@ -667,7 +639,7 @@ func (t *team) reviewCandidate(ctx context.Context, cand string) (protocol.Resul
 }
 
 // ensureNetChange refuses to publish a candidate whose tree is identical to
-// the original job base: review must never publish a net empty change.
+// the latest integrated target: never publish a net empty change.
 func (t *team) ensureNetChange(ctx context.Context, cand string) error {
 	if t.job.Base == "" || cand == t.job.Base {
 		return fmt.Errorf("candidate %s has no changes relative to job base; refusing to publish", short(cand))
@@ -753,7 +725,7 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		return operation{}, fmt.Errorf("member %s exceeded call cap", m.id)
 	}
 	t.mu.Lock()
-	base, spec := t.base, t.spec
+	base, target, spec := t.base, t.job.Base, t.spec
 	roster := append([]string(nil), t.order...)
 	roles := map[string]string{}
 	for id, mm := range t.members {
@@ -822,7 +794,7 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 			fmt.Fprintf(&b, "\n%s: %s (%s) — %s\n", id, pr.Name, pr.ID, pr.Description)
 		}
 	}
-	fmt.Fprintf(&b, "\n# Shared context\n\nSpec: %s\nOriginal base: %s\nCurrent base: %s\n", spec, t.job.Base, base)
+	fmt.Fprintf(&b, "\n# Shared context\n\nSpec: %s\nOriginal base: %s\nCurrent base: %s\n", spec, target, base)
 	switch {
 	case len(t.job.Project.Checks) == 0:
 		fmt.Fprintf(&b, "Checks: none\n")
@@ -859,7 +831,7 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	}
 	if cand != "" {
 		fmt.Fprintf(&b, "\nCandidate: %s\n", cand)
-		changed, err := runCmd(ctx, []string{"git", "diff", "--name-status", t.job.Base, cand, "--"}, m.wt, "")
+		changed, err := runCmd(ctx, []string{"git", "diff", "--name-status", target, cand, "--"}, m.wt, "")
 		if err != nil {
 			return operation{}, fmt.Errorf("review changes: %w", err)
 		}

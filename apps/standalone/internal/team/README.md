@@ -13,7 +13,10 @@ the assignment, issue, checkout, roster, history, inbox and check evidence.
 Standard output is free text and is logged. A sentence, a code block or a JSON
 example can never submit a change or approve it. Send messages explicitly to
 deliver them to teammates. The Lead decides how to split, integrate and rework
-the job within the configured capacity.
+the job within the configured capacity. A new task gets a branch off the latest project
+target when the Lead starts. A resumed task keeps its previous work. Both `cv_integrate` and `cv_review` refresh that
+branch and combine it with the selected work. Running Workers keep their
+own checkouts. Checks and review cover the resulting candidate.
 
 | Caller | Available tools |
 | --- | --- |

@@ -18,7 +18,7 @@ func TestIntegratedWorkStillNeedsReview(t *testing.T) {
 		`{"name":"cv_review","arguments":{}}`})
 	worker := fakeModel(t, dir, "worker", "echo new > file", []string{`{"name":"cv_done","arguments":{"summary":"ready"}}`})
 	reviewer := fakeModel(t, dir, "review", "", []string{`{"name":"cv_approve","arguments":{"summary":"approved"}}`})
-	result, e := Run(t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer}, dir, &memSink{})
+	result, e := Run(t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer}, dir, &memSink{repo: repo})
 	if e != nil || result.Status != "ready" || result.Review.Head != result.Head {
 		t.Fatal(result, e)
 	}
