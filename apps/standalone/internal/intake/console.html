@@ -76,6 +76,35 @@
   #item-detail textarea { width:100%; min-height:72px; }
   @media (max-width:760px){ .split { grid-template-columns:1fr; } main { padding:12px; } header { padding:12px; } .row button, .row select, .row input[type=text] { flex:1 1 auto; } }
   a { color:var(--accent); word-break:break-all; }
+  #sec-talk .card, #talk-atts input { min-width: 0; }
+  #talk-file-list button { padding: 3px 8px; }
+  #talk-file-list img { max-width: 44px; max-height: 44px; }
+  .material button { background: none; padding: 0; border: 0; display: flex; }
+  #talk-file-list { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+  #talk-file-list:empty { display: none; }
+  #talk-file-list .file-row { display: flex; align-items: center; gap: 6px; font-size: 12px;
+    color: var(--muted); background: var(--card); border: 1px solid var(--line);
+    border-radius: var(--radius); padding: 3px 8px; min-width: 0; }
+  #talk-file-list .file-row .fname { flex: 1; min-width: 0; overflow-wrap: anywhere; color: var(--text); }
+  .material { display: flex; flex-direction: column; gap: 2px; align-items: flex-start;
+    border: 1px solid var(--line); background: var(--card); border-radius: var(--radius);
+    padding: 6px 8px; margin-top: 4px; max-width: 100%; min-width: 0; }
+  .material .material-name { font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
+  .material .material-desc { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; white-space: pre-line; }
+  .material .material-warn { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+  .material .material-download { font-size: 12px; color: var(--accent); overflow-wrap: anywhere; }
+  .material img.material-thumb { max-width: 120px; max-height: 90px; border-radius: var(--radius);
+    border: 1px solid var(--line); cursor: zoom-in; object-fit: cover; }
+  #material-preview { border: 1px solid var(--line); border-radius: var(--radius);
+    background: var(--card); padding: 12px; max-width: 92vw; }
+  #material-preview::backdrop { background: rgba(0, 0, 0, 0.65); }
+  #material-preview img { display: block; max-width: 100%; max-height: 70vh;
+    border-radius: var(--radius); background: var(--card); }
+  #material-preview .row { display: flex; justify-content: flex-end; gap: 6px; margin-top: 8px; }
+  @media (max-width: 640px) {
+    .material img.material-thumb { max-width: 88px; max-height: 66px; }
+    #material-preview { max-width: 96vw; padding: 8px; }
+  }
 </style>
 </head>
 <body>
@@ -138,13 +167,23 @@
           <label for="talk-text">消息</label>
           <textarea id="talk-text" placeholder="描述你想解决的问题，或先问问项目现在是怎么做的"></textarea>
           <div id="talk-atts"></div>
+          <input type="file" id="talk-files" multiple hidden aria-label="上传文件">
           <div class="row" style="margin-top:8px">
-            <button type="button" class="btn" id="talk-add-att">添加附件引用</button>
-            <select id="talk-project"></select>
+            <button type="button" class="btn" id="talk-add-files">添加文件</button>
+            <button type="button" class="btn" id="talk-add-att">添加引用</button>
+            <select id="talk-project" aria-label="项目"></select>
             <button type="submit" class="btn primary" id="talk-submit">发送</button>
           </div>
+          <div id="talk-file-list"></div>
+          <div style="font-size:12px;color:var(--muted);margin-top:4px">可粘贴截图或拖放文件。含引用最多 10 项，文件合计不超过 50 MiB。</div>
         </form>
         <div class="banner" id="talk-banner" role="status"></div>
+        <dialog id="material-preview">
+          <img id="material-preview-image" alt="材料预览">
+          <div class="row">
+            <button type="button" class="btn" id="material-preview-close">关闭</button>
+          </div>
+        </dialog>
       </div>
     </div>
   </section>
@@ -214,8 +253,12 @@ function api(path, opts) {
   var init = { method: opts.method || 'GET', headers: {}, credentials: 'same-origin' };
   if (opts.body !== undefined) {
     init.method = 'POST';
-    init.headers['Content-Type'] = 'application/json';
-    init.body = JSON.stringify(opts.body);
+    if (opts.body instanceof FormData) {
+      init.body = opts.body;
+    } else {
+      init.headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(opts.body);
+    }
   }
   return fetch(path, init).then(function(res) {
     return res.json().catch(function(){ return {}; }).then(function(data) {
@@ -432,12 +475,21 @@ function loadConvs() {
     });
   }).catch(function(e){ banner('convlist-banner','error', e.message); });
 }
+var convTicket = 0;
+
+function unlockTalk() {
+  $('talk-form').inert = false;
+  busy($('talk-submit'), false);
+  $('talk-submit').disabled = !state.modelEnabled;
+}
+
 function openConv(id) {
-  api('/api/conversations/' + encodeURIComponent(id)).then(function(c) {
+  $('talk-form').inert = true;
+  var t = ++convTicket;
+  api('/api/conversations/' + encodeURIComponent(id)).then(function (c) {
+    if (t !== convTicket) return; // 期间已切换/新建，丢弃旧响应
+    unlockTalk();
     state.conv = c;
-    // A conversation stays bound to its original project; switching into it
-    // must not let the user change the project, and pending attachment rows
-    // from another conversation are cleared.
     fillProjects($('talk-project'), false);
     $('talk-project').value = c.project;
     $('talk-project').disabled = true;
@@ -445,8 +497,13 @@ function openConv(id) {
     $('talk-text').value = '';
     renderConv();
     loadConvs();
-  }).catch(function(e){ banner('convlist-banner','error', e.message); });
+  }).catch(function (e) {
+    if (t !== convTicket) return;
+    unlockTalk();
+    banner('convlist-banner', 'error', e.message);
+  });
 }
+
 function issueStatus(c) {
   return (c.reused ? '已沿用 #' : '已建单 #') + c.issue_id;
 }
@@ -484,18 +541,14 @@ function renderConv() {
     }
   }
   list.forEach(function(m) {
-    if (preview && m === last) return;
+    var inDraft = preview && m === last;
+    if (inDraft && !(m.attachments || []).length) return;
     var el = document.createElement('div'); el.className = 'msg ' + m.role;
     var who = document.createElement('div'); who.className = 'who';
     who.textContent = m.role === 'user' ? '我' : '助手';
-    var body = document.createElement('div'); body.textContent = m.text;
+    var body = document.createElement('div'); body.textContent = inDraft ? '' : m.text;
     el.appendChild(who); el.appendChild(body);
-    (m.attachments || []).forEach(function(a) {
-      var att = document.createElement('div'); att.className = 'kv';
-      att.textContent = '附件引用：' + a.name + ' — ';
-      att.appendChild(safeLink(a.ref, a.ref));
-      el.appendChild(att);
-    });
+    (m.attachments || []).forEach(function(a) { renderMaterial(el, a, c.id); });
     msgs.appendChild(el);
   });
   renderDraft(c, preview);
@@ -546,15 +599,19 @@ function setDraftBusy(disabled) {
 }
 function doConfirm(c, version, reuseID, ackIDs) {
   clearBanner('talk-banner');
+  var ticket = convTicket;
   setDraftBusy(true);
   var body = {conversation_id: c.id, version: version, ack: ackIDs || []};
   if (reuseID) body.reuse = reuseID;
   api('/api/conversations/confirm', {body: body}).then(function(r) {
+    if (ticket !== convTicket) return;
     banner('talk-banner','ok', reuseID ? ('已沿用 Issue #' + r.issue.id) : ('已建单 #' + r.issue.id));
     openConv(c.id);
-  }).catch(function(e){ setDraftBusy(false); banner('talk-banner','error', e.message); });
+  }).catch(function(e){ if (ticket !== convTicket) return; setDraftBusy(false); banner('talk-banner','error', e.message); });
 }
 $('conv-new').addEventListener('click', function() {
+  convTicket++;
+  unlockTalk();
   state.conv = null;
   fillProjects($('talk-project'), false);
   $('talk-project').disabled = false;
@@ -565,46 +622,211 @@ $('conv-new').addEventListener('click', function() {
   renderConv();
   $('talk-text').focus();
 });
-function clearAttRows(){ $('talk-atts').textContent = ''; }
+function clearAttRows() {
+  pendingFiles = [];
+  $('talk-files').value = '';
+  $('talk-atts').textContent = '';
+  renderPendingFiles();
+  clearBanner('talk-banner');
+}
+
+var pendingFiles = [];
+var MATERIAL_LIMIT_COUNT = 10;
+var MATERIAL_LIMIT_BYTES = 50 * 1024 * 1024;
+var RENDERABLE_MIMES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+
 function addAttRow(name, ref) {
   var box = $('talk-atts');
+  if (box.children.length + pendingFiles.length >= MATERIAL_LIMIT_COUNT) {
+    banner('talk-banner', 'error', '最多添加 10 项，包括文件和引用'); return;
+  }
   var row = document.createElement('div'); row.className = 'row';
   var n = document.createElement('input'); n.type = 'text'; n.placeholder = '附件名称'; n.value = name || ''; n.style.flex = '1';
   var r = document.createElement('input'); r.type = 'text'; r.placeholder = '可核实的引用（仓库路径或 URL）'; r.value = ref || ''; r.style.flex = '2';
-  var del = actionButton('删除', 'danger', function(){ row.remove(); });
+  var del = actionButton('删除', 'danger', function(){ row.remove(); clearBanner('talk-banner'); });
   row.appendChild(n); row.appendChild(r); row.appendChild(del);
   box.appendChild(row);
 }
 $('talk-add-att').addEventListener('click', function(){ addAttRow('', ''); });
-$('talk-form').addEventListener('submit', function(ev) {
+
+function fileSize(size) {
+  if (size < 1024) return size + ' 字节';
+  if (size < 1048576) return (size / 1024).toFixed(1) + ' KiB';
+  return (size / 1048576).toFixed(1) + ' MiB';
+}
+
+function addPendingFiles(list) {
+  var files = Array.prototype.slice.call(list || []);
+  if (!files.length) return;
+  clearBanner('talk-banner');
+  var next = pendingFiles.concat(files);
+  if (next.length + $('talk-atts').children.length > MATERIAL_LIMIT_COUNT) {
+    banner('talk-banner', 'error', '附件上限 10 个（含引用），请先移除部分再添加');
+    return;
+  }
+  var bytes = next.reduce(function (s, f) { return s + f.size; }, 0);
+  if (bytes > MATERIAL_LIMIT_BYTES) {
+    banner('talk-banner', 'error', '文件总计超过 50 MiB 上限，请先移除部分文件');
+    return;
+  }
+  pendingFiles = next;
+  renderPendingFiles();
+}
+
+function renderPendingFiles() {
+  var box = $('talk-file-list');
+  box.textContent = '';
+  pendingFiles.forEach(function (f, idx) {
+    var row = document.createElement('div'); row.className = 'file-row';
+    if (RENDERABLE_MIMES.indexOf(f.type) >= 0) {
+      var img = document.createElement('img');
+      img.alt = '';
+      var url = URL.createObjectURL(f);
+      img.onload = img.onerror = function () { URL.revokeObjectURL(url); if (!img.naturalWidth) img.remove(); };
+      img.src = url;
+      row.appendChild(img);
+    }
+    var name = document.createElement('span'); name.className = 'fname';
+    name.textContent = f.name + '（' + fileSize(f.size) + '）';
+    var del = actionButton('移除', 'danger', function () {
+      pendingFiles.splice(idx, 1);
+      clearBanner('talk-banner');
+      renderPendingFiles();
+    });
+    del.setAttribute('aria-label', '移除 ' + f.name);
+    row.appendChild(name); row.appendChild(del);
+    box.appendChild(row);
+  });
+}
+
+function openMaterialPreview(src, name) {
+  var dlg = $('material-preview');
+  var img = $('material-preview-image');
+  img.alt = name;
+  img.onerror = function () { dlg.close(); };
+  img.src = src;
+  dlg.showModal();
+}
+
+function renderMaterial(parent, a, convID) {
+  var d = document.createElement('div'); d.className = 'material';
+  var name = document.createElement('div'); name.className = 'material-name';
+  name.textContent = (a.name || '附件') + (typeof a.size === 'number' ? '（' + fileSize(a.size) + '）' : '');
+  d.appendChild(name);
+  if (a.description) {
+    var desc = document.createElement('div'); desc.className = 'material-desc';
+    desc.textContent = a.description;
+    d.appendChild(desc);
+  }
+  if (a.id) {
+    var expected = '/api/conversations/' + encodeURIComponent(convID) +
+      '/materials/' + encodeURIComponent(a.id);
+    if (a.ref !== expected) {
+      var warn = document.createElement('div'); warn.className = 'material-warn';
+      warn.textContent = '材料地址校验失败，已禁止展示或下载';
+      d.appendChild(warn);
+      parent.appendChild(d);
+      return;
+    }
+    var kind = (a.content_type || '').split(';')[0].trim().toLowerCase();
+    var link = document.createElement('a');
+    link.className = 'material-download';
+    link.href = expected + '?download=1';
+    link.download = a.name || 'material';
+    link.textContent = '下载';
+    link.setAttribute('aria-label', '下载 ' + (a.name || '附件'));
+    if (RENDERABLE_MIMES.indexOf(kind) >= 0) {
+      var img = document.createElement('img');
+      img.className = 'material-thumb'; img.alt = a.name || ''; img.loading = 'lazy';
+      img.src = expected;
+      var preview = document.createElement('button');
+      preview.type = 'button';
+      preview.setAttribute('aria-label', '放大 ' + (a.name || '图片'));
+      preview.addEventListener('click', function () { openMaterialPreview(expected, a.name); });
+      img.addEventListener('error', function () {
+        var tip = document.createElement('div'); tip.className = 'material-warn';
+        tip.textContent = '缩略图加载失败，可下载原文件';
+        preview.remove();
+        d.insertBefore(tip, link);
+      });
+      preview.appendChild(img);
+      d.appendChild(preview);
+    }
+    d.appendChild(link);
+  } else if (a.ref) {
+    d.appendChild(safeLink(a.ref, a.ref));
+  }
+  parent.appendChild(d);
+}
+
+$('talk-add-files').addEventListener('click', function () { $('talk-files').click(); });
+$('talk-files').addEventListener('change', function (ev) {
+  addPendingFiles(ev.target.files);
+  ev.target.value = '';
+});
+$('talk-text').addEventListener('paste', function (ev) {
+  var files = ev.clipboardData && ev.clipboardData.files;
+  if (files && files.length > 0) {
+    ev.preventDefault();
+    addPendingFiles(files);
+  }
+});
+$('talk-form').addEventListener('dragover', function (ev) { ev.preventDefault(); });
+$('talk-form').addEventListener('drop', function (ev) {
+  ev.preventDefault();
+  if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length > 0) {
+    addPendingFiles(ev.dataTransfer.files);
+  }
+});
+$('material-preview-close').addEventListener('click', function () { $('material-preview').close(); });
+
+$('talk-form').addEventListener('submit', function (ev) {
   ev.preventDefault();
   clearBanner('talk-banner');
+  var btn = $('talk-submit');
+  if (btn.disabled) return; // 防止提交重复
   var text = $('talk-text').value.trim();
   var project = $('talk-project').value;
-  if (!project) { banner('talk-banner','error','请选择项目'); return; }
-  if (!text) { banner('talk-banner','error','消息不能为空'); return; }
+  var convID = state.conv ? state.conv.id : '';
+  if (!project) { banner('talk-banner', 'error', '请选择项目'); return; }
   var atts = [];
   var rows = $('talk-atts').children;
   for (var i = 0; i < rows.length; i++) {
     var inputs = rows[i].querySelectorAll('input');
     var name = inputs[0].value.trim(), ref = inputs[1].value.trim();
     if ((name && !ref) || (!name && ref)) {
-      banner('talk-banner','error','第 ' + (i+1) + ' 条附件引用的名称与地址必须同时填写');
+      banner('talk-banner', 'error', '第 ' + (i + 1) + ' 条附件引用的名称与地址必须同时填写');
       return;
     }
-    if (name && ref) atts.push({name: name, ref: ref});
+    if (name && ref) atts.push({ name: name, ref: ref });
   }
-  var btn = $('talk-submit');
+  if (!text && !atts.length && !pendingFiles.length) {
+    banner('talk-banner', 'error', '请输入消息或添加附件'); return;
+  }
+  if (atts.length + pendingFiles.length > MATERIAL_LIMIT_COUNT) {
+    banner('talk-banner', 'error', '附件上限 10 个（含引用）'); return;
+  }
+  var payload = { conversation_id: convID, project: project, text: text, attachments: atts };
+  var body = payload;
+  if (pendingFiles.length) {
+    body = new FormData();
+    body.append('payload', JSON.stringify(payload));
+    pendingFiles.forEach(function (f) { body.append('files', f); });
+  }
+  var t = ++convTicket; // 提交同样递增，期间切换即作废本次响应
   busy(btn, true, '讨论中…');
+  $('talk-form').inert = true;
   $('conv-draftbox').textContent = '';
-  api('/api/conversations/talk', {body: {
-    conversation_id: state.conv ? state.conv.id : '',
-    project: project, text: text, attachments: atts
-  }}).then(function(turn) {
-    busy(btn, false);
+  api('/api/conversations/talk', {body: body}).then(function (turn) {
+    if (t !== convTicket) return; // 请求未完成已切换会话/新建，不写回
+    clearAttRows();
     $('talk-text').value = '';
     openConv(turn.conversation_id);
-  }).catch(function(e){ busy(btn, false); banner('talk-banner','error', e.message); });
+  }).catch(function (e) {
+    if (t !== convTicket) return;
+    unlockTalk();
+    banner('talk-banner', 'error', e.message); // 错误时保留当前消息与文件
+  });
 });
 
 /* ---- board ---- */

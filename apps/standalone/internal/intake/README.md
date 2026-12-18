@@ -2,18 +2,21 @@
 
 Web 控制台、飞书长连接和 Webhook 共用同一个对话引擎。提出人可以先问现状，讨论实现和取舍，随时修订范围。明确说可以开工后，Server 才通过 `protocol.Desk` 提交 Issue。确认开工与批准合并分别处理。
 
+独立版讨论使用 Server 配置的 `intake.model`，每轮带入当前会话上下文。执行 Lead 使用 daemon 配置的 `models.lead`，领取后依据 Issue 开工。即使两个角色都用同一款 CLI，执行阶段也不会自动获得讨论原文或附件原件。
+
 ## Web / API
 
 独立版由 Server 验证 Web 管理员的 Basic 凭据。飞书入口独立核对事件令牌与用户白名单。Worker 的令牌不能进入 Web Console。
 
-主要端点（请求体均为 `application/json`，拒绝多余尾部内容）：
+主要端点默认接收 `application/json`，带文件的会话消息使用 `multipart/form-data`。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/projects` | 项目列表与 `model_enabled` |
 | GET | `/api/items?project=` | 工单列表 |
 | GET | `/api/conversations` / `/api/conversations/{id}` | 本人会话列表 / 详情 |
-| POST | `/api/conversations/talk` | 发送一条需求消息 |
+| POST | `/api/conversations/talk` | 发送一条消息，可带图片、文件或引用 |
+| GET | `/api/conversations/{id}/materials/{mid}` | 本人会话中的附件。图片可内联查看，追加 `?download=1` 下载原件 |
 | POST | `/api/conversations/confirm` | 确认草稿（`ack` 勾选相似单，或 `reuse` 沿用已有单） |
 | POST | `/api/issues` | 直接建单（模型关闭时仍可用） |
 | POST | `/api/actions` | `reply` / `partial` / `approve`（需与当前候选一致的 `head`）/ `pause` / `resume` / `cancel` |
@@ -42,9 +45,17 @@ Web 控制台、飞书长连接和 Webhook 共用同一个对话引擎。提出�
 
 ## 输入内容
 
-- 消息：项目 + 正文，可附附件引用；每条附件必须**同时**提供名称与可核实地址（仓库路径或 URL），缺一即 400。
+- 选择项目后可发文字、附件或两者一起发。手工填写的材料引用须同时提供名称与地址（仓库路径或 URL）。
 - 日常消息返回自然语言。请求预览或查到疑似重复时可返回草稿和候选。建单成功后返回实际工单编号和可用链接。
-- 附件内容不会被自动下载或转发原文，仅作为引用随对话传递。
+- 外部引用只作为文本传给模型。原件和生成物在 Server 的 Intake 数据目录保存，消息记录只存元数据。附件不会随建单自动发布到 GitHub。
+
+### 图片和文件
+
+Web 可以选择多个文件、拖放文件或粘贴截图。上传时 `payload` 是原会话请求的 JSON 字符串，`files` 可重复。每次含引用最多 10 项，文件总计最多 50 MiB。返回的 `attachments` 及会话历史包含文件名、类型、大小和会话内链接。PNG、JPEG、GIF、WebP 可在网页中放大，HTML 等其他文件仅供下载。
+
+飞书群首次 @ 机器人，可发图文消息。随后由原提出人在同一话题发送图片或文件，单条消息最多 10 件、文件总计 20 MiB。机器人需具备接收消息、读取消息资源、上传图片与文件及回复的权限。服务将媒体索引与事件一并入队，下载成功才进入讨论。图片和文件逐件上传并回复到原话题，发送结果不明时提示核对，不自动重复发送。
+
+`cv_material` 从当前会话按 ID 读取图片或 UTF-8 文本，文本最多返回前 64 KiB。其他二进制文件可原样收发。通过 `cv_attach` 可直接回传原件，也可生成 Markdown、纯文本、净化后的离线 HTML 和 PNG 示意图或标注图。文字正文不会触发附件发送。生成的文本文件源内容最多 512 KiB。PNG 标注复用原来的框选渲染器，接受 1 到 20 个归一化标注框。
 
 ## 飞书最小设置
 

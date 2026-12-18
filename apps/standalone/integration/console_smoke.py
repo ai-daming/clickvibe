@@ -33,7 +33,7 @@ def tool(method, out):
     with urllib.request.urlopen(r, timeout=15) as response:
         result = json.load(response)["result"]
         assert not result.get("isError"), result
-    return result["content"][0]["text"]
+    return result["content"][0].get("text", result["content"][0])
 
 
 if role == "intake":
@@ -43,6 +43,17 @@ if role == "intake":
         out = dict(action="authorize_issue")
     else:
         assert "cv_draft" in prompt and "##" in prompt
+        if "material_id=" in prompt:
+            import re
+            refs = re.findall("material_id=([a-zA-Z0-9_-]+)", prompt)
+            shot = tool("cv_material", dict(id=refs[0]))
+            assert shot["type"] == "image" and shot["mimeType"] == "image/png"
+            assert tool("cv_material", dict(id=refs[1])) == "blueprint-294"
+            tool("cv_attach", dict(source_id=refs[0], name="圈图.png",
+                                   boxes=[dict(x=50, y=50, w=600, h=400)], description="演示区域"))
+            tool("cv_attach", dict(source_id=refs[1]))
+            tool("cv_attach", dict(name="方案.md", content="# 测试文档"))
+            sys.exit()
         if "查一下当前文件" in prompt:
             if "可以干了" in prompt:
                 assert "保持第一份不变" in prompt
@@ -235,6 +246,34 @@ def smoke(root, binaries, browser):
             assert page.locator("#conv-draftbox button").count() == 0
             assert len(page.request.get(url + "/api/items").json()["items"]) == count
         assert not page.locator("#talk-form").is_visible()
+        page.click("#conv-new")
+        page.select_option("#talk-project", "demo")
+        shot = page.locator("#talk-form").screenshot()
+        page.set_input_files("#talk-files", [
+            dict(name="截图.png", mimeType="image/png", buffer=shot),
+            dict(name="需求.txt", mimeType="text/plain", buffer=b"blueprint-294"),
+        ])
+        assert page.locator("#talk-file-list .file-row").count() == 2
+        with page.expect_response("**/api/conversations/talk") as sent:
+            page.click("#talk-submit")
+        assert sent.value.ok, sent.value.text()
+        files = sent.value.json()["attachments"]
+        assert [f["name"] for f in files] == ["圈图.png", "需求.txt", "方案.md"]
+        page.locator(".assistant .material-thumb").click()
+        page.wait_for_function("document.querySelector('#material-preview-image').naturalWidth > 0")
+        page.click("#material-preview-close")
+        assert page.locator(".user .material-thumb").count() == 1
+        for link, expected in zip(page.locator(".assistant .material-download").all(),
+                                  [None, b"blueprint-294", "# 测试文档".encode()], strict=True):
+            with page.expect_download() as delivery:
+                link.click()
+            data = delivery.value.path().read_bytes()
+            if expected is None:
+                assert data.startswith(b"\x89PNG") and data != shot
+            else:
+                assert data == expected
+        assert len(page.request.get(url + "/api/items").json()["items"]) == 3
+        print("OK image and text upload, annotated preview and binary downloads")
         print("OK code discussion, deferral, natural start and duplicate confirmation. OK two restarts + board + messages. Web -> Issue -> daemon -> two workers -> review -> manual approval -> merge -> export", len(events))
     finally:
         proc.terminate()

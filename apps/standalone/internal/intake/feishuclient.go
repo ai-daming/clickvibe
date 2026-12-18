@@ -22,7 +22,7 @@ const (
 )
 
 // fsClient is a minimal Feishu REST client: tenant_access_token cache plus
-// the single write path this package needs, the in-thread text reply. Every
+// in-thread replies and attachment transfers. Every
 // failure renders as a bounded, redacted, single-line cause; response bodies
 // are never echoed.
 type fsClient struct {
@@ -48,7 +48,7 @@ func newFSClient(cfg FeishuConfig) *fsClient {
 		appID:     cfg.AppID,
 		appSecret: cfg.AppSecret,
 		secrets:   []string{cfg.AppSecret},
-		http:      &http.Client{Timeout: fsHTTPTimeout},
+		http:      &http.Client{Timeout: fsHTTPTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		now:       time.Now,
 	}
 }

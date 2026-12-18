@@ -80,13 +80,6 @@ const (
 	maxAttachments      = 10
 )
 
-// Attachment is a verifiable reference the proposer explicitly provides
-// (a repo path, a URL). Contents are never fetched or auto-published.
-type Attachment struct {
-	Name string `json:"name"`
-	Ref  string `json:"ref"`
-}
-
 func (c Config) modelTimeout() time.Duration {
 	if c.ModelTimeout <= 0 {
 		return defaultModelTimeout

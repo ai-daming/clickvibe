@@ -54,12 +54,13 @@ export default function pi_register(pi) {
         if (payload?.jsonrpc !== "2.0" || payload?.id !== toolCallId) throw safeError("invalid JSON-RPC response");
         if (payload?.error) throw safeError("tool error " + payload.error.code + ": " + redact(payload.error.message).slice(0, 120));
         const content = payload?.result?.content;
-        if (!Array.isArray(content) || content.some((c) => c?.type !== "text" || typeof c?.text !== "string")) {
+        const image = c => c?.type === "image" && typeof c.data === "string" && typeof c.mimeType === "string" && c.mimeType.startsWith("image/");
+        if (!Array.isArray(content) || content.some((c) => !image(c) && (c?.type !== "text" || typeof c?.text !== "string"))) {
           throw safeError("invalid tool result shape");
         }
         if (payload.result.isError) throw safeError(redact(content[0]?.text ?? "tool failed"));
         return {
-          content: content.map((c) => ({ type: "text", text: c.text.replaceAll(ENDPOINT, "[redacted]") })),
+          content: content.map((c) => image(c) ? c : ({ type: "text", text: c.text.replaceAll(ENDPOINT, "[redacted]") })),
           details: {},
         };
       },

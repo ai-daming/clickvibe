@@ -50,6 +50,10 @@ worker_pid=$!
 
 也可用 [Pi 配置示例](examples/worker-pi.json) 替换 Worker 配置。示例对 Lead 和 Reviewer 仅给文件读取工具，Worker 可读写，不开放 Shell。已配置的项目检查由团队程序独立执行。Pi 工具列表本身不构成文件系统隔离。已在空白本地项目用 `zai-coding-cn` 的 `glm-5.3-flash` 验证过该配置。模型服务需要单独准备，独立运行指无需代码托管平台。
 
+## 讨论中收发图片和文件
+
+在飞书同一话题里发送截图，或在 Web「需求会话」粘贴截图、拖入文件。可以请助手“在截图上圈出入口，再把方案整理成 Markdown 附件发回来”，也可以让它回传之前的原件。Web 支持点击放大和下载。大文件按原件传递，模型可直接查看图片和 UTF-8 文本。详细限制见 [Intake 附件说明](internal/intake/README.md#图片和文件)。
+
 ## 配置边界
 
 - `capacity` 限制同一台 daemon 同时活跃的团队，`max_workers` 限制一张单内的并行 Worker。普通启动常驻轮询。临时验收可用 `-once` 前台领取至多一单。前台模式与常驻进程共用运行目录时互斥。
@@ -59,9 +63,9 @@ worker_pid=$!
 - 可以在项目下设置 `"worker_profiles":{"api":{"id":"backend","name":"服务端开发","description":"负责 Go 服务"}}`。Lead 选用 `api` 时，Server 会把该次派工的身份快照记入日志和帖子。多个项目可使用相同档案 ID。日志页支持按 ID 筛选及导出。未配置映射的临时角色不会凭同名自动合并。
 - GitHub 项目设置 `kind: "github"`、`repo: "owner/name"`，并配置相应本地仓库及指向它的 `origin`。Server 侧需可用的 Git 认证与已登录的 `gh`。启动前建好接管标签，默认 `clickvibe`。用 `required_ci` 配置要等待的检查名。GitHub 分支保护仍然生效。独立 Reviewer 的记录以关联提交的 PR 评论保存，不能替代平台要求的人员 Review。
 - GitHub 项目默认按 `clickvibe` 标签接管。若原来没有标签约定，可在项目上设置 `all_new_issues: true` 并省略 `required_label`，首次接入时将已有开放单暂停，随后新建的普通单可直接进入队列。初次切换要在启动 Worker 前核对实际待办数量，确保没有旧任务留在可领取状态。
-- 飞书单项目 Webhook 使用 `POST /feishu/webhook`。在 `intake.feishu` 下配置 `app_id`、`project`、`allowed_users` 和 `approvers`（用户 open_id 列表），Server 环境设置 `CV_FEISHU_SECRET`、`CV_FEISHU_VERIFICATION_TOKEN`。在同一话题下用文字讨论和确认开工，与 Web 共用同一套逻辑。Web 可引用材料名称及地址，不自动下载引用。旧版飞书服务无需同时接入同一事件。
+- 飞书单项目 Webhook 使用 `POST /feishu/webhook`。在 `intake.feishu` 下配置 `app_id`、`project`、`allowed_users` 和 `approvers`（用户 open_id 列表），Server 环境设置 `CV_FEISHU_SECRET`、`CV_FEISHU_VERIFICATION_TOKEN`。飞书和 Web 都支持收发图片和文件，发送材料不会自动开工。Web 也支持手工填入材料引用，不自动下载链接。旧版飞书服务无需同时接入同一事件。
 
-- 使用飞书长连接时，在 Server 配置顶层添加 `feishu_socket`，与上述 Webhook 二选一。设置 `CV_FEISHU_SECRET` 后，每个群按 `chat_id` 路由到指定项目。群成员通过 @ 机器人发起文本需求，原提问者可以在同话题继续回复。审批名单只对该群有效。切换前停止同一机器人的旧连接，核对连接日志中的群数量。
+- 使用飞书长连接时，在 Server 配置顶层添加 `feishu_socket`，与上述 Webhook 二选一。设置 `CV_FEISHU_SECRET` 后，每个群按 `chat_id` 路由到指定项目。群成员通过 @ 机器人发起需求，原提问者可以在同一话题继续发文字、图片或文件。审批名单只对该群有效。切换前停止同一机器人的旧连接，核对连接日志中的群数量。
 
 ```json
 {

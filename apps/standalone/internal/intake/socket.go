@@ -64,7 +64,7 @@ func (c SocketConfig) deliver(routes map[string]*feishuHub, ev *larkim.P2Message
 		return nil
 	}
 	m, s := ev.Event.Message, ev.Event.Sender
-	if m == nil || s == nil || s.SenderId == nil || val(s.SenderType) != fsUserPre || val(m.ChatType) != fsChatGrp || val(m.MessageType) != "text" {
+	if m == nil || s == nil || s.SenderId == nil || val(s.SenderType) != fsUserPre || val(m.ChatType) != fsChatGrp {
 		return nil
 	}
 	chat, id, uid := val(m.ChatId), val(m.MessageId), val(s.SenderId.OpenId)
@@ -94,11 +94,11 @@ func (c SocketConfig) deliver(routes map[string]*feishuHub, ev *larkim.P2Message
 			return nil
 		}
 	}
-	text := fsText("text", val(m.Content))
-	if strings.TrimSpace(text) == "" {
+	text, resources := fsContent(val(m.MessageType), val(m.Content))
+	if strings.TrimSpace(text) == "" && len(resources) == 0 {
 		return nil
 	}
-	_, err := h.enqueue(fsJob{AppID: c.AppID, Project: h.cfg.Project, Chat: chat, Root: root, User: uid, Who: who, Kind: fsChatGrp, MsgID: id, Text: text}, ev.EventV2Base.Header.EventID)
+	_, err := h.enqueue(fsJob{AppID: c.AppID, Project: h.cfg.Project, Chat: chat, Root: root, User: uid, Who: who, Kind: fsChatGrp, MsgID: id, Text: text, Resources: resources}, ev.EventV2Base.Header.EventID)
 	return err
 }
 

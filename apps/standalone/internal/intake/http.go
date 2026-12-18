@@ -46,6 +46,7 @@ func New(desk protocol.Desk, cfg Config) (http.Handler, error) {
 	mux.HandleFunc("GET /api/items", h.api(h.items))
 	mux.HandleFunc("GET /api/conversations", h.api(h.conversations))
 	mux.HandleFunc("GET /api/conversations/{id}", h.api(h.conversation))
+	mux.HandleFunc("GET /api/conversations/{id}/materials/{mid}", h.api(h.material))
 	mux.HandleFunc("POST /api/conversations/talk", h.api(h.talk))
 	mux.HandleFunc("POST /api/conversations/confirm", h.api(h.confirm))
 	mux.HandleFunc("POST /api/issues", h.api(h.directCreate))
@@ -72,7 +73,11 @@ type Handler struct {
 func limitBody(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Body != nil {
-			r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+			limit := int64(maxBody)
+			if isUpload(r) {
+				limit += webMaterialBytes
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -100,7 +105,7 @@ func (h *Handler) api(fn func(http.ResponseWriter, *http.Request, string)) http.
 			}
 			ct := r.Header.Get("Content-Type")
 			mediaType, _, err := mime.ParseMediaType(ct)
-			if err != nil || mediaType != "application/json" {
+			if err != nil || mediaType != "application/json" && !isUpload(r) {
 				writeErr(w, failStatus(415, "http", "请求体必须为 application/json"))
 				return
 			}
@@ -204,7 +209,10 @@ func writeErr(w http.ResponseWriter, err error) {
 }
 
 func decodeJSON(r *http.Request, v any) error {
-	dec := json.NewDecoder(r.Body)
+	return decodeSingle(r.Body, v)
+}
+func decodeSingle(rd io.Reader, v any) error {
+	dec := json.NewDecoder(rd)
 	if err := dec.Decode(v); err != nil {
 		return failStatus(400, "http", "请求体不是有效 JSON")
 	}
@@ -264,13 +272,14 @@ type attachment struct {
 
 func (h *Handler) talk(w http.ResponseWriter, r *http.Request, user string) {
 	var req talkRequest
-	if err := decodeJSON(r, &req); err != nil {
+	files, err := parseTalk(r, &req)
+	if err != nil {
 		writeErr(w, err)
 		return
 	}
 	// Attachment names and refs are validated, never silently clipped: an
 	// over-long or over-many submission is rejected so the user can fix it.
-	if len(req.Attachments) > maxAttachments {
+	if len(req.Attachments)+len(files) > maxAttachments {
 		writeErr(w, failStatus(400, "input", "附件引用最多 %d 个", maxAttachments))
 		return
 	}
@@ -298,7 +307,7 @@ func (h *Handler) talk(w http.ResponseWriter, r *http.Request, user string) {
 		Project:        strings.TrimSpace(req.Project),
 		User:           user,
 		Text:           req.Text,
-		Attachments:    atts,
+		Attachments:    append(atts, files...),
 	})
 	if err != nil {
 		writeErr(w, err)

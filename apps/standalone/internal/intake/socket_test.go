@@ -71,3 +71,50 @@ func TestSocketOnlyRoutesMentionedGroup(t *testing.T) {
 		t.Fatal("accepted bad mapping")
 	}
 }
+
+func TestSocketAcceptsMediaWhileTopicIsStillQueued(t *testing.T) {
+	desk := newMockDesk()
+	desk.projects = []string{"demo"}
+	cfg := SocketConfig{AppID: "app", OpenID: "bot", Groups: map[string]SocketGroup{"g": {Project: "demo"}}}
+	hubs, err := socketRoutes(desk, Config{DataDir: t.TempDir()}, cfg, "fake")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := hubs["g"]
+	send := func(id, root, kind, content, user string, mention bool) {
+		raw := fsMsgBody("e-"+id, id, root, "g", "group", "user", user, "")
+		raw = strings.Replace(raw, `"header":{`, `"header":{"app_id":"app",`, 1)
+		if mention {
+			raw = strings.Replace(raw, `"message":{`, `"message":{"mentions":[{"id":{"open_id":"bot"}}],`, 1)
+		}
+		var ev larkim.P2MessageReceiveV1
+		if err := json.Unmarshal([]byte(raw), &ev); err != nil {
+			t.Fatal(err)
+		}
+		ev.Event.Message.MessageType = &kind
+		ev.Event.Message.Content = &content
+		if err := cfg.deliver(hubs, &ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send("start", "", "post", `{"content":[[{"tag":"text","text":"看看这里"},{"tag":"img","image_key":"img_A"}]]}`, fsOIDA, true)
+	send("wrong", "start", "file", `{"file_key":"file_other"}`, fsOIDB, false)
+	send("file", "start", "file", `{"file_key":"file_B","file_name":"需求.md"}`, fsOIDA, false)
+	if len(h.queue) != 2 {
+		t.Fatalf("wanted post and matching follow-up before first reply, got %d", len(h.queue))
+	}
+	job := <-h.queue
+	if job.Text != "看看这里" || len(job.Resources) != 1 || job.Resources[0].Key != "img_A" {
+		t.Fatal(job)
+	}
+	if err := h.begin(job); err != nil {
+		t.Fatal(err)
+	}
+	if next := <-h.queue; next.Root != job.Root || next.Who != job.Who || len(next.Resources) != 1 || next.Resources[0].Name != "需求.md" {
+		t.Fatal(next)
+	}
+	send("pic", "start", "image", `{"image_key":"img_C"}`, fsOIDA, false)
+	if len(h.queue) != 1 {
+		t.Fatal("lost image during download")
+	}
+}

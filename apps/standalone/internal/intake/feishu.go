@@ -82,6 +82,7 @@ func fsIdentity(chatType, chat, root, openID string) string {
 // the worker runs the (possibly slow) model or desk call and replies in the
 // original thread.
 type fsJob struct {
+	Resources      []fsResource `json:"resources,omitempty"`
 	AppID, Project string
 	Chat           string
 	Root           string // topic root message id used for replies
@@ -177,7 +178,7 @@ func (h *feishuHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if eventID == "" {
 		eventID = m.MessageID
 	}
-	text := fsText(m.MessageType, m.Content)
+	text, resources := fsContent(m.MessageType, m.Content)
 	root := strings.TrimSpace(m.RootID)
 	if root == "" {
 		root = m.MessageID // the first message anchors the topic
@@ -189,7 +190,7 @@ func (h *feishuHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Who:   fsIdentity(m.ChatType, m.ChatID, root, openID),
 		Kind:  m.ChatType,
 		MsgID: m.MessageID,
-		Text:  text,
+		Text:  text, Resources: resources,
 	}
 	first, err := h.enqueue(job, eventID)
 	if err != nil {
@@ -290,9 +291,9 @@ func (h *feishuHub) loop() {
 }
 
 func (h *feishuHub) process(job fsJob) {
-	ctx, cancel := context.WithTimeout(context.Background(), h.eng.cfg.modelTimeout()+30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), h.eng.cfg.modelTimeout()+2*time.Minute)
 	defer cancel()
-	reply, err := h.handle(ctx, job)
+	reply, files, err := h.handle(ctx, job)
 	if err != nil {
 		reply = []string{"处理失败：" + errMessage(err, h.secrets)}
 	}
@@ -309,24 +310,57 @@ func (h *feishuHub) process(job fsJob) {
 			break
 		}
 	}
+	for i, a := range files {
+		b, err := h.eng.readFile(a)
+		key := "feishu-" + job.MsgID + "-material-" + strconv.Itoa(i)
+		if err == nil {
+			err = h.cli.sendMedia(ctx, job.Root, key, a.Name, a.ContentType, b)
+		}
+		if err != nil {
+			notice := "附件「" + a.Name + "」未确认送达，请先核对话题。" + errMessage(err, h.secrets)
+			if sendErr := h.cli.reply(ctx, job.Root, key+"-notice", notice); sendErr != nil {
+				log.Printf("intake: feishu 附件结果通知失败 %s", errMessage(sendErr, h.secrets))
+			}
+		}
+	}
 }
 
 // handle resolves one job into its reply segments. Long model drafts are
 // split into complete, sequential segments so nothing is truncated before
 // the user is asked to confirm.
-func (h *feishuHub) handle(ctx context.Context, job fsJob) ([]string, error) {
-	if cmd, rest := parseCommand(job.Text); cmd != "" {
+func (h *feishuHub) handle(ctx context.Context, job fsJob) ([]string, []Attachment, error) {
+	if cmd, rest := parseCommand(job.Text); cmd != "" && len(job.Resources) == 0 {
 		r, err := h.command(ctx, job, cmd, rest)
-		return []string{r}, err
+		return []string{r}, nil, err
 	}
-	turn, err := h.eng.TalkByFeishu(ctx, FeishuRef{Chat: job.Chat, Root: job.Root}, job.Who, job.Text)
+	if len(job.Resources) > maxAttachments {
+		return nil, nil, failf("飞书附件", "一次最多接收 %d 个附件", maxAttachments)
+	}
+	var files []Attachment
+	left := int64(fsMaterialBytes)
+	for _, ref := range job.Resources {
+		if left <= 0 {
+			return nil, nil, failf("飞书附件", "附件总计超过 20 MiB")
+		}
+		name, _, b, err := h.cli.download(ctx, job.MsgID, ref, left)
+		if err != nil {
+			return nil, nil, err
+		}
+		a, err := uploaded(name, b)
+		if err != nil {
+			return nil, nil, err
+		}
+		files = append(files, a)
+		left -= int64(len(b))
+	}
+	turn, err := h.eng.TalkByFeishu(ctx, FeishuRef{Chat: job.Chat, Root: job.Root}, job.Who, job.Text, files...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if turn.Draft != nil {
-		return fsDraftSegments(turn.Draft, fsMaxReply-fsSegBudget), nil
+		return fsDraftSegments(turn.Draft, fsMaxReply-fsSegBudget), turn.Attachments, nil
 	}
-	return []string{turn.Reply}, nil
+	return []string{turn.Reply}, turn.Attachments, nil
 }
 
 // fsDraftSegments renders one draft into 1..n complete text segments, each

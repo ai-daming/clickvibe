@@ -30,10 +30,11 @@ type TalkInput struct {
 
 // Turn is the assistant-side result of one talk round.
 type Turn struct {
-	ConversationID string     `json:"conversation_id"`
-	Question       string     `json:"question,omitempty"`
-	Draft          *DraftView `json:"draft,omitempty"`
-	Reply          string     `json:"reply"`
+	Attachments    []Attachment `json:"attachments,omitempty"`
+	ConversationID string       `json:"conversation_id"`
+	Question       string       `json:"question,omitempty"`
+	Draft          *DraftView   `json:"draft,omitempty"`
+	Reply          string       `json:"reply"`
 }
 
 // DraftView is what the Web/Feishu channels show for one draft version.
@@ -117,8 +118,8 @@ func (e *Engine) Talk(ctx context.Context, in TalkInput) (Turn, error) {
 
 // TalkByFeishu routes a Feishu message into the conversation bound to
 // (chat, sender); the topic root follows the first message of the chat.
-func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text string) (Turn, error) {
-	if err := validateConversationInput(e.cfg.Feishu.Project, text, nil); err != nil {
+func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text string, atts ...Attachment) (Turn, error) {
+	if err := validateConversationInput(e.cfg.Feishu.Project, text, atts); err != nil {
 		return Turn{}, failStatus(400, "input", "%v", err)
 	}
 	e.mu.Lock()
@@ -138,7 +139,7 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 		e.st.evict()
 		conv = nc
 	}
-	return e.talkLocked(ctx, conv, text, nil)
+	return e.talkLocked(ctx, conv, text, atts)
 }
 
 // FeishuRef locates a Feishu topic for replies.
@@ -163,6 +164,10 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 	if conv.IssueID != "" {
 		e.mu.Unlock()
 		return Turn{}, failStatus(409, "talk", "会话已绑定 Issue #%s，不允许再提交新版本", conv.IssueID)
+	}
+	if err := e.saveFiles(conv.ID, atts); err != nil {
+		e.mu.Unlock()
+		return Turn{}, err
 	}
 	conv.busy = true
 	conv.Messages = append(conv.Messages, message{At: e.st.now(), Role: "user", Text: text, Attachments: atts})
@@ -189,12 +194,16 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 	}
 	prompt := buildPrompt(conv, items, text, atts, issueContract, e.cfg.Sources[conv.Project])
 	open := e.source(conv.Project)
+	media := &materialTurn{engine: e, inputs: materialIndex(conv.Messages), limit: webMaterialBytes}
+	if conv.Kind == "feishu" {
+		media.limit = fsMaterialBytes
+	}
 	if err := e.st.save(); err != nil {
 		return release(err)
 	}
 	// Slow phase: the model runs without the talk lock held.
 	e.mu.Unlock()
-	out, runErr := e.model.discuss(ctx, prompt, text, open)
+	out, runErr := e.model.discuss(ctx, prompt, text, open, media)
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -202,7 +211,10 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 	if runErr != nil {
 		return Turn{}, runErr
 	}
-	turn := Turn{ConversationID: conv.ID}
+	turn := Turn{ConversationID: conv.ID, Attachments: media.result()}
+	if err := e.saveFiles(conv.ID, turn.Attachments); err != nil {
+		return Turn{}, err
+	}
 	var preview int
 	switch {
 	case strings.TrimSpace(out.Question) != "":
@@ -247,10 +259,11 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 		preview = d.Version
 		turn.Draft = &DraftView{Version: d.Version, Title: d.Title, Body: d.Body, Duplicates: d.Duplicates}
 		turn.Reply = draftReplyText(turn.Draft)
+	case len(turn.Attachments) > 0:
 	default:
 		return Turn{}, failStatus(422, "model", "模型未返回回复或提案")
 	}
-	conv.Messages = append(conv.Messages, message{At: e.st.now(), Role: "assistant", Text: turn.Reply, DraftVersion: preview})
+	conv.Messages = append(conv.Messages, message{At: e.st.now(), Role: "assistant", Text: turn.Reply, DraftVersion: preview, Attachments: turn.Attachments})
 	trimMessages(conv)
 	conv.UpdatedAt = e.st.now()
 	if err := e.st.save(); err != nil {
@@ -551,12 +564,24 @@ func (e *Engine) accept(job *fsJob, eventIDs ...string) (bool, error) {
 		e.st.st.Events[k] = eventRecord{At: e.st.now()}
 	}
 	prev := e.st.st.Queue
+	var started *conversation
 	if job != nil {
 		e.st.st.Queue = append(prev, *job)
+		// Bind the first mentioned message before ACK. An unmentioned upload
+		// can follow immediately, while this job is queued or downloading.
+		if e.cfg.Feishu.socketChat != "" && e.st.st.Feishu[job.Chat+"\x00"+job.Who] == "" {
+			if cmd, _ := parseCommand(job.Text); cmd == "" || len(job.Resources) > 0 {
+				started = e.st.newConversation("feishu", job.Who, job.Project, job.Chat)
+				started.Root = job.Root
+			}
+		}
 	}
 	e.st.evict()
 	if err := e.st.save(); err != nil {
 		e.st.st.Queue = prev
+		if started != nil {
+			e.st.dropConv(started.ID)
+		}
 		for _, k := range fresh {
 			delete(e.st.st.Events, k)
 		}
@@ -746,7 +771,11 @@ func buildPrompt(conv *conversation, items []protocol.Item, text string, atts []
 	writeMsg := func(label string, m message) {
 		b.WriteString(label + "：\n" + quote(m.Text) + "\n")
 		for _, a := range m.Attachments {
-			b.WriteString(quote("[附件] "+a.Name+"="+a.Ref) + "\n")
+			if a.ID != "" {
+				b.WriteString(quote(fmt.Sprintf("[附件] %s (%s, %d bytes) material_id=%s %s", a.Name, a.ContentType, a.Size, a.ID, a.Description)) + "\n")
+			} else {
+				b.WriteString(quote("[附件] "+a.Name+"="+a.Ref) + "\n")
+			}
 		}
 		b.WriteString("\n")
 	}
