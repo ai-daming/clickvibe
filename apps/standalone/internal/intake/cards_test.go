@@ -218,7 +218,10 @@ func cardButtons(t *testing.T, raw string) map[string]cardBind {
 	t.Helper()
 	var doc struct {
 		Schema string `json:"schema"`
-		Body   struct {
+		Config struct {
+			Shared *bool `json:"update_multi"`
+		} `json:"config"`
+		Body struct {
 			Elements []struct {
 				Tag       string `json:"tag"`
 				FormAs    string `json:"form_action_type"`
@@ -238,6 +241,9 @@ func cardButtons(t *testing.T, raw string) map[string]cardBind {
 	}
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
 		t.Fatalf("card json: %v", err)
+	}
+	if doc.Config.Shared != nil && !*doc.Config.Shared {
+		t.Fatal("Feishu Card JSON 2.0 only accepts shared cards")
 	}
 	if doc.Schema != "2.0" {
 		t.Fatalf("card schema: %s", doc.Schema)

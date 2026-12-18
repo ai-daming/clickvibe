@@ -131,7 +131,6 @@ func (h *feishuHub) cardPayload(item protocol.Item, root string) (map[string]any
 	}
 	return map[string]any{
 		"schema": "2.0",
-		"config": map[string]any{"update_multi": false},
 		"header": map[string]any{
 			"title":    map[string]any{"tag": "plain_text", "content": line + " " + title},
 			"template": color,
