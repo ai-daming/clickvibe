@@ -47,7 +47,7 @@ func git(ctx context.Context, dir string, input []byte, args ...string) (string,
 	return strings.TrimSpace(out.String()), nil
 }
 
-// Decisions live alongside Git, independently of logs, the daemon, or the
+// Decisions live alongside Git, independently of logs, the runner, or the
 // host's disposable index. update-ref guards against a second writer.
 type decision struct {
 	revision string

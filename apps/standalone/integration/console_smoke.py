@@ -182,9 +182,9 @@ def smoke(root, binaries, browser):
         models = {name: [sys.executable, str(model), name] for name in ("worker", "lead", "reviewer")}
         models["max_workers"] = 2
         config = dict(server=url, runtime=str(root.parent / "runtime"), models=models, capacity=1, poll_seconds=1)
-        (root.parent / "daemon.json").write_text(json.dumps(config))
-        def start_daemon():
-            return subprocess.Popen([binaries / "clickvibe-daemon"], cwd=root.parent, env=env,
+        (root.parent / "runner.json").write_text(json.dumps(config))
+        def start_runner():
+            return subprocess.Popen([binaries / "clickvibe-runner"], cwd=root.parent, env=env,
                                     stderr=subprocess.PIPE, text=True)
 
         def check(expected):
@@ -192,23 +192,23 @@ def smoke(root, binaries, browser):
             for _ in range(300):
                 if expected():
                     return
-                assert daemon_proc.poll() is None, daemon_proc.stderr.read()
+                assert runner_proc.poll() is None, runner_proc.stderr.read()
                 time.sleep(.1)
-            raise TimeoutError(log.read_text() if log.exists() else "daemon did not start")
+            raise TimeoutError(log.read_text() if log.exists() else "runner did not start")
 
-        daemon_proc = start_daemon()
+        runner_proc = start_runner()
         try:
             for step in ("working", "question", "review"):
                 if step == "question":
                     page.locator("#discussion-messages", has_text="哪个文件先检查").wait_for()
                 else:
                     check(lambda: (root.parent / step).is_file())
-                daemon_proc.terminate()
-                assert daemon_proc.wait(timeout=10) == 0
-                daemon_proc = start_daemon()
+                runner_proc.terminate()
+                assert runner_proc.wait(timeout=10) == 0
+                runner_proc = start_runner()
                 # Confirm the replacement sees the live inherited slot.
                 def owned():
-                    with (root.parent / "runtime/daemon.lock").open("rb") as lock:
+                    with (root.parent / "runtime/runner.lock").open("rb") as lock:
                         try:
                             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
                         except BlockingIOError:
@@ -230,9 +230,9 @@ def smoke(root, binaries, browser):
         finally:
             for step in ("working", "review"):
                 (root.parent / (step + ".release")).touch()
-            if daemon_proc.poll() is None:
-                daemon_proc.terminate()
-                daemon_proc.wait(timeout=10)
+            if runner_proc.poll() is None:
+                runner_proc.terminate()
+                runner_proc.wait(timeout=10)
         assert git("rev-parse", "HEAD").stdout == base
         page.click("#items-refresh")
         page.locator(".item", has_text="待批准").click()
@@ -258,8 +258,8 @@ def smoke(root, binaries, browser):
             page.click("#logs-export")
         events = [json.loads(row) for row in Path(download.value.path()).read_text().splitlines()]
         assert {e["role"] for e in events} >= {"lead", "worker", "reviewer"}
-        assert sum(e["role"] == "daemon" and e["kind"] == "start" for e in events) == 1
-        assert sum(e["role"] == "daemon" and e["kind"] == "decision" for e in events) == 1
+        assert sum(e["role"] == "runner" and e["kind"] == "start" for e in events) == 1
+        assert sum(e["role"] == "runner" and e["kind"] == "decision" for e in events) == 1
         with page.expect_response("**/api/logs?**profile=example-author") as filtered:
             page.get_by_role("button", name="First author · example-author").first.click()
         selected = filtered.value.json()["events"]
@@ -361,7 +361,7 @@ def smoke(root, binaries, browser):
                 assert data == expected
         assert len(page.request.get(url + "/api/items").json()["items"]) == 3
         print("OK image and text upload, annotated preview and binary downloads")
-        print("OK code discussion, deferral, natural start and duplicate confirmation. OK Issue comments + same Lead after three restarts + board + messages. Web -> Issue -> daemon -> two workers -> review -> manual approval -> merge -> export", len(events))
+        print("OK code discussion, deferral, natural start and duplicate confirmation. OK Issue comments + same Lead after three restarts + board + messages. Web -> Issue -> runner -> two workers -> review -> manual approval -> merge -> export", len(events))
     finally:
         proc.terminate()
         proc.wait(timeout=15)

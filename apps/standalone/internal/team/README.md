@@ -6,6 +6,10 @@ integrates their commits into a candidate, runs the project checks and asks an
 independent Reviewer to decide. An approved, clean candidate is published to
 the job's stable branch with a compare-and-swap `git update-ref`.
 
+`clickvibe-runner` requests work from Server and starts one Team per active
+claim. Runner capacity counts Teams. Each Lead chooses how to use that Team’s
+Worker slots within `models.max_workers`.
+
 ## Conversation and operations
 
 Each turn starts a CLI in the member's checkout. The input is readable Markdown with
@@ -38,7 +42,7 @@ There is no fixed turn count. Per-call timeouts and cancellation still apply.
 
 The Lead reads Issue comments before each turn. Use `cv_comment` to share progress
 or `cv_needs_input` to ask a question and wait. The Team keeps its claim and
-workspace, including during a daemon upgrade. While waiting it reads the Issue
+workspace, including during a Runner upgrade. While waiting it reads the Issue
 every 10 seconds without running a model. Only a new or edited user comment wakes
 the Lead. Before publishing a candidate or reporting no changes, the Lead gets
 another turn if new human input arrived. A comment alone cannot approve a merge.
@@ -50,7 +54,7 @@ checks and any required human approval.
 
 ### CLI integration
 
-Use the [Codex](../../examples/daemon.json) or [Pi](../../examples/daemon-pi.json)
+Use the [Codex](../../examples/runner.json) or [Pi](../../examples/runner-pi.json)
 configuration. Each invocation has a temporary local MCP endpoint. ClickVibe
 passes it to Codex as an MCP server and loads a temporary extension in Pi.
 Codex runs unattended with [per-tool approval](https://developers.openai.com/codex/config-reference/)

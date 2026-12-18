@@ -59,7 +59,7 @@ func (c *Config) Validate() error {
 	return os.MkdirAll(c.Runtime, 0700)
 }
 
-// Each active team owns a lock inherited across exec. A new daemon counts
+// Each active team owns a lock inherited across exec. A new runner counts
 // the live processes before claiming more work. An empty lock file is inert.
 func activeCount(dir string) (int, error) {
 	entries, e := os.ReadDir(dir)
@@ -95,9 +95,9 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 	if err := c.Validate(); err != nil {
 		return err
 	}
-	guard, err := Lock(filepath.Join(c.Runtime, "daemon.lock"))
+	guard, err := Lock(filepath.Join(c.Runtime, "runner.lock"))
 	if err != nil {
-		return fmt.Errorf("daemon already running: %w", err)
+		return fmt.Errorf("runner already running: %w", err)
 	}
 	defer guard.Close()
 	client := NewClient(c.Server, token, "", c.Runtime)
@@ -269,7 +269,7 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 			}
 		}
 	}()
-	if err := client.Log(work, p.Event{ID: "node.start", Role: "daemon", Kind: "start", Agent: "daemon", Text: j.Project.Name + "/" + j.Issue.ID}); err != nil {
+	if err := client.Log(work, p.Event{ID: "node.start", Role: "runner", Kind: "start", Agent: "runner", Text: j.Project.Name + "/" + j.Issue.ID}); err != nil {
 		return err
 	}
 	result, err := run(work, j, c.Models, dir, client)
@@ -284,7 +284,7 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 	if e != nil {
 		return e
 	}
-	if e = client.Log(work, p.Event{ID: "node.finish", Role: "daemon", Agent: "daemon", Kind: "decision", Text: string(data)}); e != nil {
+	if e = client.Log(work, p.Event{ID: "node.finish", Role: "runner", Agent: "runner", Kind: "decision", Text: string(data)}); e != nil {
 		return e
 	}
 	// Flush confirmed, idempotent archive events before releasing ownership.

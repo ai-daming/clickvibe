@@ -13,7 +13,7 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
 )
 
-func TestDaemonHandoffLock(t *testing.T) {
+func TestRunnerHandoffLock(t *testing.T) {
 	dir := t.TempDir()
 	lock, e := Lock(filepath.Join(dir, "owner"))
 	if e != nil {
