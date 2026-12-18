@@ -61,7 +61,9 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	body := c.Text
-	if c.Role == "lead" {
+	if c.Role == "lead" && it.QuestionID != "" && it.QuestionID == c.RequestID {
+		body = "🟠 等待你答复 · #" + issue + " · Lead\n" + body + "\n\n请在本话题直接回复，原 Team 会继续。"
+	} else if c.Role == "lead" {
 		body = "Lead · #" + issue + "\n" + body
 	}
 	text := []rune(body)

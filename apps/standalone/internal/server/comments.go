@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"log"
 	"strings"
 
 	p "github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
@@ -18,6 +19,14 @@ func (s *Server) Discussion(ctx context.Context, project, id string) (p.Item, []
 		return p.Item{}, nil, err
 	}
 	cs, err := s.hosts[project].Comments(ctx, id)
+	if it.QuestionID != "" {
+		for _, c := range cs {
+			if c.Role == "lead" && c.RequestID == it.QuestionID {
+				it.Detail = c.Text
+				break
+			}
+		}
+	}
 	return it, cs, err
 }
 
@@ -31,17 +40,23 @@ func (s *Server) Comment(ctx context.Context, project, id string, c p.Comment) e
 	if _, err := h.Get(ctx, id); err != nil {
 		return err
 	}
-	return postComment(ctx, h, id, c)
+	return s.postComment(ctx, project, id, c)
 }
 
-func postComment(ctx context.Context, h p.Host, id string, c p.Comment) error {
+func (s *Server) postComment(ctx context.Context, project, id string, c p.Comment) error {
 	if strings.TrimSpace(c.Text) == "" {
 		return errors.New("empty issue comment")
 	}
 	if c.RequestID == "" {
 		c.RequestID = token()
 	}
-	return h.Comment(ctx, id, c)
+	if err := s.hosts[project].Comment(ctx, id, c); err != nil {
+		return err
+	}
+	if c.Role == "user" {
+		s.setQuestion(s.owner(project, id), "", "")
+	}
+	return nil
 }
 
 // Only a current Team can write as Lead, and only to its own Issue.
@@ -56,11 +71,33 @@ func (s *Server) leadComment(ctx context.Context, key string, c p.Comment) error
 		return errors.New("invalid Lead comment")
 	}
 	msg := p.Comment{Role: "lead", Text: c.Text, RequestID: c.RequestID}
-	if err = postComment(ctx, s.hosts[j.Project.Name], j.Issue.ID, msg); err != nil {
+	if err = s.postComment(ctx, j.Project.Name, j.Issue.ID, msg); err != nil {
 		return err
 	}
-	s.emit(p.Item{Project: j.Project.Name, Issue: j.Issue, Status: "running"}, msg)
+	it := p.Item{Project: j.Project.Name, Issue: j.Issue, Status: "running"}
+	if c.NeedsInput {
+		it.QuestionID = msg.RequestID
+		s.setQuestion(key, "", msg.RequestID)
+	}
+	s.emit(it, msg)
 	return nil
+}
+
+// Keep only a reference to the unanswered Issue comment, scoped to this claim.
+// A late receipt from an earlier question must never clear the next one.
+func (s *Server) setQuestion(key, answered, question string) {
+	s.leases.Lock()
+	defer s.leases.Unlock()
+	l := s.active[key]
+	if l == nil || l.QuestionID == question || (answered != "" && l.QuestionID != answered) {
+		return
+	}
+	l.QuestionID = question
+	// The comment has already been delivered. Never invite a duplicate write
+	// on a display failure. The next heartbeat persists the same lease again.
+	if err := s.persist(l); err != nil {
+		log.Printf("save Lead question reference: %s", strings.ReplaceAll(Safe(err), key, "[claim]"))
+	}
 }
 
 // Deliver in order per channel. A slow connector must not delay execution,

@@ -56,6 +56,14 @@
   .item .m { color:var(--muted); font-size:12px; }
   .badge { display:inline-block; font-size:12px; padding:2px 10px; border-radius:999px; background:var(--accent-weak); color:var(--accent); }
   .badge.available { background:#eceef1; color:#57606a; }
+  .item:has(.badge.waiting) { order:-1; background:#fff7ed; border-color:#fb923c; }
+  .badge.waiting { background:#c2410c; color:white; font-weight:600; }
+  .question { color:#7c2d12; background:#fff7ed; border-left:4px solid #ea580c;
+    border-radius:6px; white-space:pre-wrap; overflow-wrap:anywhere; margin:10px 0; padding:10px 14px; }
+  .discussion { display:flex; flex-direction:column; }
+  .discussion.waiting #discussion-form { order:-1; }
+  .discussion.waiting #discussion-error { order:-2; }
+  .discussion.waiting #discussion-text { border-color:#ea580c; }
   .badge.running { background:var(--accent-weak); color:var(--accent); }
   .badge.blocked { background:var(--warn-weak); color:var(--warn); }
   .badge.needs_input { background:#fbefff; color:var(--violet); }
@@ -180,17 +188,19 @@
     </div>
     <div class="card" id="item-detail" style="display:none"></div>
     <template id="discussion-template">
-      <h3>开发对话</h3>
-      <div id="discussion-messages" role="log">正在加载对话…</div>
-      <div id="discussion-error" class="banner" role="alert"></div>
-      <form id="discussion-form">
-        <textarea id="discussion-text" aria-label="开发对话" placeholder="询问进展、补充要求，或告诉团队接下来怎么做"></textarea>
-        <div class="kv" id="discussion-hint">消息写入 Issue 评论。Team 工作时由 Lead 回答，其他时候显示工单状态。恢复、批准等请使用下方按钮。附件仅原会话可见。</div>
-        <div class="row">
-          <input type="file" multiple id="discussion-files" aria-label="添加图片或文件">
-          <button type="submit" class="btn primary" id="discussion-send" disabled>发送</button>
-        </div>
-      </form>
+      <div class="discussion">
+        <h3>开发对话</h3>
+        <div id="discussion-messages" role="log">正在加载对话…</div>
+        <div id="discussion-error" class="banner" role="alert"></div>
+        <form id="discussion-form">
+          <textarea id="discussion-text" aria-label="开发对话" placeholder="询问进展、补充要求，或告诉团队接下来怎么做"></textarea>
+          <div class="kv" id="discussion-hint">消息写入 Issue 评论。Team 工作时由 Lead 回答，其他时候显示工单状态。恢复、批准等请使用下方按钮。附件仅原会话可见。</div>
+          <div class="row">
+            <input type="file" multiple id="discussion-files" aria-label="添加图片或文件">
+            <button type="submit" class="btn primary" id="discussion-send" disabled>发送</button>
+          </div>
+        </form>
+      </div>
     </template>
     <div class="card">
       <h2>直接建单</h2>
@@ -294,10 +304,10 @@ function statusText(s) {
   var m = {available:'待领取',starting:'启动中',running:'进行中',blocked:'受阻',needs_input:'等待输入',approval:'待批准',closed:'已关闭',paused:'已暂停',cancelled:'已取消'};
   return m[s] || s;
 }
-function statusBadge(s) {
+function statusBadge(it) {
   var b = document.createElement('span');
-  b.className = 'badge ' + s;
-  b.textContent = statusText(s);
+  b.className = 'badge ' + (it.question_id ? 'waiting' : it.status);
+  b.textContent = it.question_id ? '等待你答复' : statusText(it.status);
   return b;
 }
 function safeLink(url, text) {
@@ -380,20 +390,28 @@ function openDiscussion(project, issue) {
   selectedItem = {project: project, id: issue};
   $('tab-items').click();
 }
-function loadItems() {
+var listTimer;
+function loadItems(background) {
+  clearTimeout(listTimer);
   var ticket = ++itemTicket;
-  clearBanner('items-banner');
-  $('items-list').textContent = '';
-  $('item-detail').textContent = '';
-  $('item-detail').style.display = 'none';
+  if (!background) {
+    clearBanner('items-banner');
+    $('items-list').textContent = '';
+    $('item-detail').textContent = '';
+    $('item-detail').style.display = 'none';
+  }
   return api('/api/items?project=' + encodeURIComponent($('items-project').value)).then(function(d) {
     if (ticket !== itemTicket) return;
-    state.items = d.items || [];
+    // The open discussion refreshes itself. Keep its form, attachments and draft.
+    var active = background && state.items.find(isSelected);
+    state.items = (d.items || []).map(it => active && isSelected(it) ? active : it);
+    $('items-list').textContent = '';
+    clearBanner('items-banner');
     if (!state.items.length) banner('items-banner','empty','暂无开放工单');
     state.items.forEach(function(it) {
       var card = document.createElement('div'); card.className = 'item';
       var head = document.createElement('div'); head.className = 'row';
-      it.badge = statusBadge(it.status);
+      it.badge = statusBadge(it);
       head.appendChild(it.badge);
       var prj = document.createElement('span'); prj.className = 'm';
       prj.textContent = it.project; head.appendChild(prj);
@@ -404,9 +422,8 @@ function loadItems() {
       card.addEventListener('click', function(){ showItem(it); });
       $('items-list').appendChild(card);
     });
-    var current = selectedItem && state.items.find(function(it) {
-      return it.project === selectedItem.project && it.issue.id === selectedItem.id;
-    });
+    if (background) return;
+    var current = state.items.find(isSelected);
     if (current) showItem(current);
     else if (selectedItem && (!$('items-project').value || selectedItem.project === $('items-project').value)) {
       var selected = selectedItem;
@@ -414,7 +431,18 @@ function loadItems() {
         if (ticket === itemTicket && selected === selectedItem && c.item) showItem(c.item);
       });
     }
-  }).catch(function(e){ if (ticket === itemTicket) banner('items-banner','error', e.message); });
+  }).catch(function(e){ if (ticket === itemTicket) banner('items-banner','error', e.message); })
+    .finally(function(){ if (ticket === itemTicket) listTimer = setTimeout(refreshList, 30000); });
+}
+function isSelected(it) {
+  return selectedItem && it.project === selectedItem.project && it.issue.id === selectedItem.id;
+}
+function refreshList() {
+  if (document.hidden || !$('sec-items').classList.contains('active')) {
+    listTimer = setTimeout(refreshList, 30000);
+    return;
+  }
+  loadItems(true);
 }
 function kvLine(parent, label, value) {
   var el = document.createElement('div'); el.className = 'kv';
@@ -464,10 +492,11 @@ function mountDiscussion(box, it) {
       const c = await api('/api/issues/discussion?project=' + encodeURIComponent(it.project) +
           '&issue=' + encodeURIComponent(it.issue.id));
       if (!form.isConnected || form.inert || current !== revision) return;
-      if (c.item && (c.item.status !== it.status || c.item.detail !== it.detail || c.item.pr.head !== it.pr.head)) {
-        Object.assign(it, c.item, {detail:c.item.detail});
+      if (c.item && (c.item.status !== it.status || c.item.question_id !== it.question_id ||
+          c.item.detail !== it.detail || c.item.pr.head !== it.pr.head)) {
+        Object.assign(it, c.item, {detail:c.item.detail, question_id:c.item.question_id});
         if (it.badge) {
-          var next = statusBadge(it.status);
+          var next = statusBadge(it);
           it.badge.replaceWith(next);
           it.badge = next;
         }
@@ -527,15 +556,26 @@ function updateDetails(container, it) {
   var box = container.firstElementChild;
   box.textContent = '';
   var h = document.createElement('h2');
-  h.appendChild(statusBadge(it.status));
+  h.appendChild(statusBadge(it));
   var sp = document.createElement('span'); sp.textContent = '　' + it.issue.title; h.appendChild(sp);
   box.appendChild(h);
   kvLine(box, '项目', it.project);
   kvLine(box, 'Issue', it.issue.id);
-  kvLine(box, '状态说明', it.detail || '');
+  if (!it.question_id) kvLine(box, '状态说明', it.detail || '');
   if (it.issue.url) {
     var u = document.createElement('div'); u.className = 'kv'; u.textContent = '链接：';
     u.appendChild(safeLink(it.issue.url)); box.appendChild(u);
+  }
+  var input = $('discussion-text');
+  $('discussion-form').parentElement.classList.toggle('waiting', !!it.question_id);
+  $('discussion-send').textContent = it.question_id ? '回复 Lead' : '发送';
+  input.placeholder = it.question_id ? '在这里答复 Lead，原 Team 会继续工作' : $('discussion-template').content.querySelector('textarea').placeholder;
+  if (it.question_id) {
+    var q = document.createElement('div');
+    q.className = 'question';
+    q.setAttribute('role', 'status');
+    q.textContent = it.detail || 'Lead 正在等待你的答复，请查看开发对话。';
+    box.appendChild(q);
   }
   box = container.lastElementChild;
   box.textContent = '';
@@ -575,7 +615,7 @@ function updateDetails(container, it) {
     });
     row.appendChild(resume);
   }
-  if (['needs_input','paused','approval','running'].includes(it.status)) {
+  if (['needs_input','paused','approval'].includes(it.status)) {
     // 答复与部分交付各自跟随自己的按钮，互不混淆。
     var wrap1 = document.createElement('div'); wrap1.className = 'row';
     var ta = document.createElement('textarea');
@@ -586,6 +626,9 @@ function updateDetails(container, it) {
       doAction(Object.assign({}, baseReq, {action:'reply', text: ta.value}), send);
     });
     wrap1.appendChild(ta); wrap1.appendChild(send);
+    box.appendChild(wrap1);
+  }
+  if (['needs_input','paused','approval','running'].includes(it.status)) {
     var wrap2 = document.createElement('div'); wrap2.className = 'row';
     var part = document.createElement('textarea');
     part.placeholder = '部分交付：本轮剩余事项说明';
@@ -595,7 +638,7 @@ function updateDetails(container, it) {
       doAction(Object.assign({}, baseReq, {action:'partial', text: part.value}), partBtn);
     });
     wrap2.appendChild(part); wrap2.appendChild(partBtn);
-    box.appendChild(wrap1); box.appendChild(wrap2);
+    box.appendChild(wrap2);
   }
   if (it.status !== 'closed' && it.status !== 'cancelled') {
     var cancel = actionButton('取消工单', 'danger', function() {
@@ -605,7 +648,7 @@ function updateDetails(container, it) {
     row.appendChild(cancel);
   }
 }
-$('items-refresh').addEventListener('click', loadItems);
+$('items-refresh').addEventListener('click', function(){ loadItems(); });
 $('items-project').addEventListener('change', function(){ selectedItem = null; loadItems(); });
 
 /* ---- direct create ---- */
@@ -1073,7 +1116,7 @@ $('logs-search').addEventListener('click', function() {
   }).catch(function(e){ busy(btn, false); banner('logs-banner','error', e.message); });
 });
 
-loadProjects().then(loadItems);
+loadProjects().then(function(){ loadItems(); });
 </script>
 </body>
 </html>

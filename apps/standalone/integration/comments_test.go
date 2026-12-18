@@ -137,10 +137,15 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	receive("开始干活")
 	const question = "用绿色还是蓝色？"
 	const answer = "第二个，浅一些"
-	if err = cli.Comment(ctx, p.Comment{RequestID: "ask123", Role: "lead", Text: question}); err != nil {
+	if err = cli.Comment(ctx, p.Comment{RequestID: "ask123", Role: "lead", Text: question, NeedsInput: true}); err != nil {
 		t.Fatal(err)
 	}
-	receive(question)
+	if alert := receive(question); !strings.HasPrefix(alert, "🟠 等待你答复") || !strings.Contains(alert, "#"+j.Issue.ID) || !strings.Contains(alert, "直接回复") {
+		t.Fatal(alert)
+	}
+	if it, cs, err := desk.Discussion(ctx, pr.Name, j.Issue.ID); err != nil || it.Status != "running" || it.QuestionID != "ask123" || it.Detail != question || len(cs) != 1 || cs[0].RequestID != it.QuestionID {
+		t.Fatal("missing live question", it, cs, err)
+	}
 	send("m2", answer)
 	send("m2", answer)
 	var got []p.Comment
@@ -157,7 +162,12 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	if err = cli.Comment(ctx, p.Comment{RequestID: "lead-reply", Role: "lead", Text: "收到，改用浅蓝色"}); err != nil {
 		t.Fatal(err)
 	}
-	receive("浅蓝色")
+	if msg := receive("浅蓝色"); strings.Contains(msg, "等待你答复") {
+		t.Fatal("ordinary progress was marked as a question", msg)
+	}
+	if it, err := desk.Item(ctx, pr.Name, j.Issue.ID); err != nil || it.QuestionID != "" || it.Status != "running" {
+		t.Fatal("Feishu reply did not clear the question", it, err)
+	}
 	req, _ := http.NewRequest("GET", srv.URL+"/api/issues/discussion?project="+pr.Name+"&issue="+j.Issue.ID, nil)
 	req.SetBasicAuth("admin", "pw")
 	resp, err := http.DefaultClient.Do(req)

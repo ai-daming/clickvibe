@@ -22,9 +22,10 @@ var ErrStale = errors.New("execution no longer owns issue")
 const ttl = 90 * time.Second
 
 type lease struct {
-	Job     p.Job
-	Until   time.Time
-	Started bool // The Lead has a worktree and can receive comments.
+	QuestionID string `json:",omitempty"`
+	Job        p.Job
+	Until      time.Time
+	Started    bool // The Lead has a worktree and can receive comments.
 }
 type Server struct {
 	root     string
@@ -110,10 +111,10 @@ func (s *Server) persist(l *lease) error {
 	return atomicWrite(filepath.Join(s.root, "leases", l.Job.Claim+".json"), l)
 }
 func (s *Server) owner(name, id string) string {
-	key, _ := s.ownership(name, id)
+	key, _, _ := s.ownership(name, id)
 	return key
 }
-func (s *Server) ownership(name, id string) (string, bool) {
+func (s *Server) ownership(name, id string) (string, bool, string) {
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	for k, l := range s.active {
@@ -127,10 +128,10 @@ func (s *Server) ownership(name, id string) (string, bool) {
 			continue
 		}
 		if l.Job.Project.Name == name && l.Job.Issue.ID == id {
-			return k, l.Started
+			return k, l.Started, l.QuestionID
 		}
 	}
-	return "", false
+	return "", false, ""
 }
 func (s *Server) current(key string, renew bool) (p.Job, error) {
 	s.leases.Lock()
@@ -201,13 +202,17 @@ func (s *Server) item(n string, i p.Issue, d decision) p.Item {
 		x.PR = d.Delivery.PR
 		x.TargetBranch = s.projects[n].Base
 	}
-	key, started := s.ownership(n, i.ID)
+	key, started, question := s.ownership(n, i.ID)
 	switch {
 	case i.Closed:
 		x.Status = "closed"
 	case d.Hold != "":
 	case started:
 		x.Status = "running"
+		x.QuestionID = question
+		if question != "" {
+			x.Detail = "" // Only Discussion loads the original question from the Issue.
+		}
 	case key != "":
 		x.Status = "starting"
 	case s.waits[hash(n, i.ID)] != "":
@@ -487,7 +492,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			return errors.New("approve the current candidate or provide feedback")
 		}
 		if a.Text != "" {
-			if err := postComment(ctx, s.hosts[pr.Name], i.ID, p.Comment{Role: "user", Text: a.Text, RequestID: a.RequestID}); err != nil {
+			if err := s.postComment(ctx, pr.Name, i.ID, p.Comment{Role: "user", Text: a.Text, RequestID: a.RequestID}); err != nil {
 				return err
 			}
 		}

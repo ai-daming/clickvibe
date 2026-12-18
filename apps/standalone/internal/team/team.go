@@ -262,7 +262,7 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 			// Ask the human on the comment channel and keep the whole team and
 			// workspace alive until a user comment arrives. A transient
 			// read failure while waiting does not end the claim.
-			q := protocol.Comment{RequestID: rand.Text(), Role: "lead", Text: out.Summary}
+			q := protocol.Comment{RequestID: rand.Text(), Role: "lead", Text: out.Summary, NeedsInput: true}
 			if err := t.sink.Comment(ctx, q); err != nil {
 				return protocol.Result{}, t.failf(ctx, "lead", "post comment: %s", protocol.Diagnostic(err.Error()))
 			}
@@ -271,6 +271,10 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 			}
 			if err := t.awaitReply(ctx); err != nil {
 				// The wait only ends early on cancellation, not a model failure.
+				return protocol.Result{}, err
+			}
+			// A reply can also be a native Issue comment or edit, outside the connectors.
+			if err := t.logf(ctx, "lead", "lead", "answered", q.RequestID, "Human reply received"); err != nil {
 				return protocol.Result{}, err
 			}
 		case "no_changes":
