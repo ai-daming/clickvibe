@@ -12,6 +12,11 @@ Worker slots within `models.max_workers`.
 
 ## Conversation and operations
 
+After setup the Team reports its start once. The Lead reads Issue comments
+between turns and while waiting. Use `cv_comment` to reply to the user,
+including progress questions. Project status changes require explicit
+operations in the channel. The Intake model is never part of the Team.
+
 Each turn starts a CLI in the member's checkout. The input is readable Markdown with
 the assignment, issue, checkout, roster, history, inbox and check evidence.
 Standard output is free text and is logged. A sentence, a code block or a JSON

@@ -11,8 +11,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
 )
 
 // mentionRe matches the @-mention placeholders Feishu embeds in text content.
@@ -94,12 +92,13 @@ type fsJob struct {
 }
 
 type feishuHub struct {
-	eng     *Engine
-	cfg     FeishuConfig
-	cli     *fsClient
-	queue   chan fsJob
-	secrets []string
-	mu      sync.Mutex // serializes see-event + enqueue so a slot is never lost after marking
+	eng      *Engine
+	cfg      FeishuConfig
+	cli      *fsClient
+	queue    chan fsJob
+	secrets  []string
+	delivery sync.Mutex // preserve the order of replies and Team events
+	mu       sync.Mutex // serializes see-event + enqueue so a slot is never lost after marking
 }
 
 func newFeishuHub(eng *Engine, cfg FeishuConfig) *feishuHub {
@@ -110,11 +109,7 @@ func newFeishuHub(eng *Engine, cfg FeishuConfig) *feishuHub {
 		queue:   make(chan fsJob, max(fsQueueSize, len(eng.st.st.Queue))),
 		secrets: []string{cfg.AppSecret, cfg.VerificationToken},
 	}
-	if desk, ok := eng.desk.(interface {
-		OnLeadComment(func(string, string, protocol.Comment))
-	}); ok {
-		desk.OnLeadComment(h.notifyLead)
-	}
+	eng.desk.OnIssueMessage(h.notifyIssue)
 	if cfg.socketChat == "" {
 		h.restore()
 		go h.loop()
@@ -130,8 +125,16 @@ func (h *feishuHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "webhook 请求体必须为 application/json"})
 		return
 	}
+	var raw json.RawMessage
+	if json.NewDecoder(r.Body).Decode(&raw) != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "事件不是有效 JSON"})
+		return
+	}
+	if h.cardWebhook(w, raw) {
+		return
+	}
 	var ev fsEvent
-	if err := json.NewDecoder(r.Body).Decode(&ev); err != nil {
+	if json.Unmarshal(raw, &ev) != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "事件不是有效 JSON"})
 		return
 	}
@@ -265,7 +268,7 @@ func (h *feishuHub) restore() {
 }
 
 // Once execution begins its effects could be uncertain. Never automatically
-// replay an approval or reply after crossing this boundary.
+// replay a creation or reply after crossing this boundary.
 func (h *feishuHub) begin(job fsJob) error {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
@@ -298,7 +301,13 @@ func (h *feishuHub) loop() {
 func (h *feishuHub) process(job fsJob) {
 	ctx, cancel := context.WithTimeout(context.Background(), h.eng.cfg.modelTimeout()+2*time.Minute)
 	defer cancel()
-	reply, files, err := h.handle(ctx, job)
+	h.delivery.Lock()
+	defer h.delivery.Unlock()
+	turn, err := h.handle(ctx, job)
+	reply := []string{turn.Reply}
+	if turn.Draft != nil && turn.Item == nil {
+		reply = fsDraftSegments(turn.Draft, fsMaxReply-fsSegBudget)
+	}
 	if err != nil {
 		reply = []string{"处理失败：" + errMessage(err, h.secrets)}
 	}
@@ -315,7 +324,18 @@ func (h *feishuHub) process(job fsJob) {
 			break
 		}
 	}
-	for i, a := range files {
+	if err == nil && turn.Item != nil && turn.Reply != "" {
+		root := job.Root
+		if job.Kind == fsChatP2P {
+			h.eng.mu.Lock()
+			if c := h.eng.st.st.Convs[turn.ConversationID]; c != nil {
+				root = c.Root
+			}
+			h.eng.mu.Unlock()
+		}
+		h.actions(ctx, root, "feishu-"+job.MsgID, *turn.Item)
+	}
+	for i, a := range turn.Attachments {
 		b, err := h.eng.readFile(a)
 		key := "feishu-" + job.MsgID + "-material-" + strconv.Itoa(i)
 		if err == nil {
@@ -330,38 +350,28 @@ func (h *feishuHub) process(job fsJob) {
 	}
 }
 
-// handle resolves one job into its reply segments. Long model drafts are
-// split into complete, sequential segments so nothing is truncated before
-// the user is asked to confirm.
-func (h *feishuHub) handle(ctx context.Context, job fsJob) ([]string, []Attachment, error) {
+func (h *feishuHub) handle(ctx context.Context, job fsJob) (Turn, error) {
 	if len(job.Resources) > maxAttachments {
-		return nil, nil, failf("飞书附件", "一次最多接收 %d 个附件", maxAttachments)
+		return Turn{}, failf("飞书附件", "一次最多接收 %d 个附件", maxAttachments)
 	}
 	var files []Attachment
 	left := int64(fsMaterialBytes)
 	for _, ref := range job.Resources {
 		if left <= 0 {
-			return nil, nil, failf("飞书附件", "附件总计超过 20 MiB")
+			return Turn{}, failf("飞书附件", "附件总计超过 20 MiB")
 		}
 		name, _, b, err := h.cli.download(ctx, job.MsgID, ref, left)
 		if err != nil {
-			return nil, nil, err
+			return Turn{}, err
 		}
 		a, err := uploaded(name, b)
 		if err != nil {
-			return nil, nil, err
+			return Turn{}, err
 		}
 		files = append(files, a)
 		left -= int64(len(b))
 	}
-	turn, err := h.eng.TalkByFeishu(ctx, FeishuRef{Chat: job.Chat, Root: job.Root, OpenID: job.User}, job.Who, job.Text, files...)
-	if err != nil {
-		return nil, nil, err
-	}
-	if turn.Draft != nil {
-		return fsDraftSegments(turn.Draft, fsMaxReply-fsSegBudget), turn.Attachments, nil
-	}
-	return []string{turn.Reply}, turn.Attachments, nil
+	return h.eng.TalkByFeishu(ctx, FeishuRef{Chat: job.Chat, Root: job.Root, OpenID: job.User}, job.Who, job.Text, files...)
 }
 
 // fsDraftSegments renders one draft into 1..n complete text segments, each

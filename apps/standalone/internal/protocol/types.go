@@ -149,22 +149,25 @@ type Models struct {
 type Item struct {
 	Project string `json:"project"`
 	Issue   Issue  `json:"issue"`
-	Status  string `json:"status"` // available,running,blocked,needs_input,approval,closed,paused
+	Status  string `json:"status"` // available,starting,running,blocked,needs_input,approval,closed,paused
 	Detail  string `json:"detail,omitempty"`
 	PR      PR     `json:"pr"`
 }
 type Action struct {
-	RequestID string `json:"request_id,omitempty"`
-	Project   string `json:"project"`
-	Issue     string `json:"issue"`
-	Action    string `json:"action"` // reply,approve,pause,resume,cancel,partial
-	Text      string `json:"text"`
-	Head      string `json:"head,omitempty"`
+	ExpectedStatus string `json:"expected_status,omitempty"`
+	RequestID      string `json:"request_id,omitempty"`
+	Project        string `json:"project"`
+	Issue          string `json:"issue"`
+	Action         string `json:"action"` // reply,approve,pause,resume,cancel,partial
+	Text           string `json:"text"`
+	Head           string `json:"head,omitempty"`
 }
 
 // Desk is the server's authenticated intake and console facade.
 type Desk interface {
-	Comments(ctx context.Context, project, issue string) ([]Comment, error)
+	OnIssueMessage(func(Item, Comment))
+	Item(context.Context, string, string) (Item, error)
+	Discussion(ctx context.Context, project, issue string) (Item, []Comment, error)
 	Comment(ctx context.Context, project, issue string, c Comment) error
 	Projects() []string
 	Items(context.Context, string) ([]Item, error)                         // empty name selects all projects

@@ -51,7 +51,7 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	}
 	latest := p.Transcript(comments)
 	if latest != j.Feedback && r.FeedbackDigest != p.FeedbackDigest(latest) {
-		return s.release(key)
+		return s.release(key, i, &d)
 	}
 	if r.Status != "ready" {
 		switch r.Status {
@@ -64,14 +64,14 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 		if e := d.save(ctx, pr, i.ID); e != nil {
 			return e
 		}
-		return s.release(key)
+		return s.release(key, i, &d)
 	}
 	fresh, e := h.Get(ctx, i.ID)
 	if e != nil {
 		return e
 	}
 	if err := s.eligible(ctx, pr, fresh); err != nil {
-		_ = s.release(key)
+		_ = s.release(key, fresh, &d)
 		return fmt.Errorf("submission: %w", err)
 	}
 	base, e := h.Base(ctx)
@@ -82,11 +82,11 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 		return err
 	}
 	if digest(fresh) != j.Digest {
-		defer s.release(key)
+		defer s.release(key, i, &d)
 		return returnToLead(ctx, pr, i, &d, issueEdited)
 	}
 	if base != r.Review.Base {
-		defer s.release(key)
+		defer s.release(key, i, &d)
 		return returnToLead(ctx, pr, i, &d, targetMoved)
 	}
 	needsApproval, e := protected(ctx, pr, base, r.Head)
@@ -109,7 +109,7 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	if e := d.save(ctx, pr, i.ID); e != nil {
 		return e
 	}
-	defer s.release(key)
+	defer s.release(key, i, &d)
 	published, e := h.Publish(ctx, i, j.Branch, r.Head, base, r.Summary)
 	if errors.Is(e, p.ErrBaseChanged) {
 		return returnToLead(ctx, pr, i, &d, targetMoved)

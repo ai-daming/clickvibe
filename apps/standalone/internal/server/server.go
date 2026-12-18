@@ -22,8 +22,9 @@ var ErrStale = errors.New("execution no longer owns issue")
 const ttl = 90 * time.Second
 
 type lease struct {
-	Job   p.Job
-	Until time.Time
+	Job     p.Job
+	Until   time.Time
+	Started bool // The Lead has a worktree and can receive comments.
 }
 type Server struct {
 	root     string
@@ -37,7 +38,7 @@ type Server struct {
 	leases   sync.Mutex
 	active   map[string]*lease
 	archive  sync.Mutex
-	notify   []func(string, string, p.Comment)
+	notify   []func(p.Item, p.Comment)
 }
 
 func New(root string, projects []p.Project, hosts map[string]p.Host, board bool) (*Server, error) {
@@ -109,19 +110,27 @@ func (s *Server) persist(l *lease) error {
 	return atomicWrite(filepath.Join(s.root, "leases", l.Job.Claim+".json"), l)
 }
 func (s *Server) owner(name, id string) string {
+	key, _ := s.ownership(name, id)
+	return key
+}
+func (s *Server) ownership(name, id string) (string, bool) {
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	for k, l := range s.active {
 		if !s.now().Before(l.Until) {
+			if l.Started {
+				it := p.Item{Project: l.Job.Project.Name, Issue: l.Job.Issue}
+				s.announce(k, "finish", it, "#"+it.Issue.ID+" 本次执行中断，Team 的领取权已过期，尚未确认交付。")
+			}
 			delete(s.active, k)
 			_ = os.Remove(filepath.Join(s.root, "leases", k+".json"))
 			continue
 		}
 		if l.Job.Project.Name == name && l.Job.Issue.ID == id {
-			return k
+			return k, l.Started
 		}
 	}
-	return ""
+	return "", false
 }
 func (s *Server) current(key string, renew bool) (p.Job, error) {
 	s.leases.Lock()
@@ -140,20 +149,75 @@ func (s *Server) current(key string, renew bool) (p.Job, error) {
 	}
 	return l.Job, nil
 }
-func (s *Server) release(key string) error {
+
+// Caller holds mu. Announce the result only once the project decision
+// has been saved and the claim has actually been released.
+func (s *Server) release(key string, issue p.Issue, d *decision) error {
 	if key == "" {
 		return nil
 	}
 	s.leases.Lock()
-	defer s.leases.Unlock()
-	if _, ok := s.active[key]; !ok {
+	l := s.active[key]
+	if l == nil {
+		s.leases.Unlock()
 		return nil
 	}
 	if e := os.Remove(filepath.Join(s.root, "leases", key+".json")); e != nil && !os.IsNotExist(e) {
+		s.leases.Unlock()
 		return e
 	}
 	delete(s.active, key)
+	s.leases.Unlock()
+	it := s.item(l.Job.Project.Name, issue, *d)
+	s.announce(key, "finish", it, "本次执行结束。"+it.Reply())
 	return nil
+}
+
+// Item reads just the bound issue, including a closed one absent from List.
+func (s *Server) Item(ctx context.Context, name, id string) (p.Item, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readItem(ctx, name, id)
+}
+
+func (s *Server) readItem(ctx context.Context, name, id string) (p.Item, error) {
+	h := s.hosts[name]
+	if h == nil || id == "" {
+		return p.Item{}, errors.New("unknown project or issue")
+	}
+	issue, err := h.Get(ctx, id)
+	if err != nil {
+		return p.Item{}, err
+	}
+	d, err := readDecision(ctx, s.projects[name], id)
+	if err != nil {
+		return p.Item{}, err
+	}
+	return s.item(name, issue, d), nil
+}
+func (s *Server) item(n string, i p.Issue, d decision) p.Item {
+	x := p.Item{Project: n, Issue: i, Status: d.Hold, Detail: d.Detail}
+	if d.Delivery != nil {
+		x.PR = d.Delivery.PR
+	}
+	key, started := s.ownership(n, i.ID)
+	switch {
+	case i.Closed:
+		x.Status = "closed"
+	case d.Hold != "":
+	case started:
+		x.Status = "running"
+	case key != "":
+		x.Status = "starting"
+	case s.waits[hash(n, i.ID)] != "":
+		x.Status = "blocked"
+		x.Detail = s.waits[hash(n, i.ID)]
+	case !admits(s.projects[n], i):
+		x.Status = "blocked"
+	default:
+		x.Status = "available"
+	}
+	return x
 }
 func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 	s.mu.Lock()
@@ -175,25 +239,7 @@ func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 			if e != nil {
 				return nil, e
 			}
-			x := p.Item{Project: n, Issue: i, Status: d.Hold, Detail: d.Detail}
-			if d.Delivery != nil {
-				x.PR = d.Delivery.PR
-			}
-			switch {
-			case i.Closed:
-				x.Status = "closed"
-			case d.Hold != "":
-			case s.owner(n, i.ID) != "":
-				x.Status = "running"
-			case s.waits[hash(n, i.ID)] != "":
-				x.Status = "blocked"
-				x.Detail = s.waits[hash(n, i.ID)]
-			case !admits(s.projects[n], i):
-				x.Status = "blocked"
-			default:
-				x.Status = "available"
-			}
-			items = append(items, x)
+			items = append(items, s.item(n, i, d))
 		}
 	}
 	return items, nil
@@ -383,6 +429,12 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if e != nil {
 		return e
 	}
+	if a.ExpectedStatus != "" && a.ExpectedStatus != s.item(pr.Name, i, d).Status {
+		return errors.New("工单状态已变化，请核对最新状态")
+	}
+	if a.ExpectedStatus == "approval" && a.Action == "reply" && (d.Delivery == nil || a.Head == "" || d.Delivery.PR.Head != a.Head) {
+		return errors.New("候选已变化，请核对最新版本")
+	}
 	if d.Hold == "cancelled" && a.Action != "cancel" {
 		return errors.New("work on this issue was cancelled")
 	}
@@ -457,5 +509,5 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if err := d.save(ctx, pr, i.ID); err != nil {
 		return err
 	}
-	return s.release(s.owner(pr.Name, i.ID))
+	return s.release(s.owner(pr.Name, i.ID), i, &d)
 }

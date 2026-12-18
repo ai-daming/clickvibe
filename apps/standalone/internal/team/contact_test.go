@@ -37,7 +37,7 @@ func TestLeadWakesForWorkerQuestion(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	done := make(chan bool, 1)
-	go func() { tm.waitEvent(ctx); done <- ctx.Err() == nil }()
+	go func() { tm.waitWorkers(ctx, false); done <- ctx.Err() == nil }()
 	tm.deliver(ctx, "api", "lead", "what?")
 	if !<-done || len(tm.wake) == 0 && len(tm.drain("lead")) != 1 {
 		t.Fatal("message lost")

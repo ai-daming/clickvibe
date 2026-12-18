@@ -130,48 +130,64 @@ func validFsID(s string) bool {
 	return !strings.ContainsAny(s, "/?#")
 }
 
-// reply posts one in-thread text reply. Single attempt; the stable uuid key
-// lets Feishu dedup a redelivery of the same logical reply.
-func (c *fsClient) reply(ctx context.Context, rootID, key, text string) error {
+// post is the single in-thread reply transport shared by text replies and
+// interactive cards. One attempt; the caller's stable key derives the dedup
+// uuid so a redelivery of the same logical message never posts twice.
+func (c *fsClient) post(ctx context.Context, phase, rootID, key, msgType, content string) error {
 	if !validFsID(rootID) || key == "" {
-		return failf("feishu reply", "非法的消息 ID")
+		return failf(phase, "非法的消息 ID")
 	}
 	tok, err := c.accessToken(ctx)
 	if err != nil {
 		return err
 	}
-	content, _ := json.Marshal(map[string]string{"text": clipRunes(text, fsMaxReply)})
 	payload, _ := json.Marshal(map[string]any{
-		"msg_type":        "text",
-		"content":         string(content),
+		"msg_type":        msgType,
+		"content":         content,
 		"reply_in_thread": true,
 		"uuid":            replyUUID(key),
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		c.base+"/open-apis/im/v1/messages/"+url.PathEscape(rootID)+"/reply", bytes.NewReader(payload))
 	if err != nil {
-		return failf("feishu reply", "构造请求失败")
+		return failf(phase, "构造请求失败")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+tok)
 	res, err := c.http.Do(req)
 	if err != nil {
-		return causef("feishu reply", c.secrets, err)
+		return causef(phase, c.secrets, err)
 	}
 	defer res.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
 	if res.StatusCode != http.StatusOK {
-		return failf("feishu reply", "http %d", res.StatusCode)
+		return failf(phase, "http %d", res.StatusCode)
 	}
 	var ack struct {
 		Code *int   `json:"code"`
 		Msg  string `json:"msg"`
 	}
 	if err := json.Unmarshal(raw, &ack); err != nil {
-		return failf("feishu reply", "响应不是有效 JSON")
+		return failf(phase, "响应不是有效 JSON")
 	}
 	if ack.Code == nil || *ack.Code != 0 {
-		return failf("feishu reply", "服务返回错误 %s", clipRunes(ack.Msg, 80))
+		return failf(phase, "服务返回错误 %s", clipRunes(ack.Msg, 80))
 	}
 	return nil
+}
+
+// reply posts one in-thread text reply.
+func (c *fsClient) reply(ctx context.Context, rootID, key, text string) error {
+	content, _ := json.Marshal(map[string]string{"text": clipRunes(text, fsMaxReply)})
+	return c.post(ctx, "feishu reply", rootID, key, "text", string(content))
+}
+
+// sendCard posts one interactive card JSON (schema 2.0) into the thread with
+// the same single-attempt, stable-uuid transport as text replies.
+func (c *fsClient) sendCard(ctx context.Context, rootID, key string, card any) error {
+	raw, err := json.Marshal(card)
+	if err != nil {
+		return failf("feishu card", "卡片渲染失败")
+	}
+	return c.post(ctx, "feishu card", rootID, key, "interactive", string(raw))
 }

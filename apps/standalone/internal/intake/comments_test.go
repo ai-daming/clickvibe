@@ -11,45 +11,52 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
 )
 
-// Real integration: once a conversation is bound to an issue, every user
-// message reaches the desk as a comment before the model runs — even when
-// the model is disabled or fails — so the original words always arrive at
-// the development team, and no desk action runs without the model.
-func TestBoundIssueUserCommentReachesDeskBeforeModel(t *testing.T) {
+// Once a conversation is bound to an issue, every user message reaches the
+// desk as a comment exactly once — even when the model is disabled or would
+// fail — and no desk action ever runs. The status template is the only reply.
+func TestBoundIssueUserCommentReachesDesk(t *testing.T) {
 	d := newMockDesk()
 	d.addItem("demo", p.Item{Issue: p.Issue{ID: "541", Title: "logo"}, Status: "running"})
 	e := mustEngine(t, d, nil, t.TempDir()) // model disabled
 	ctx := context.Background()
 	text := "登录页在 Safari 下按钮错位，附截图说明"
 	turn, err := e.Talk(ctx, TalkInput{Project: "demo", Issue: "541", User: "alice", Text: text})
-	if err != nil || turn.Reply == "" || len(d.acts) != 0 {
+	if err != nil || len(d.acts) != 0 {
 		t.Fatalf("model-off round %+v %v %+v", turn, err, d.acts)
+	}
+	if turn.Item == nil || turn.Reply != "" {
+		t.Fatalf("a running issue must return the item with an empty reply: %+v %q", turn.Item, turn.Reply)
 	}
 	if len(d.comments) != 1 || d.comments[0].Role != "user" || d.comments[0].Text != text || d.comments[0].RequestID == "" {
 		t.Fatalf("user comment missing: %+v", d.comments)
 	}
 
-	// A failing model must not lose or duplicate the user's words, and the
-	// error must stay redacted.
+	// A failing model never blocks or duplicates delivery: the bound path
+	// must not invoke the model at all.
 	e.cfg.Model = []string{"/bin/sh", "-c", `cat >/dev/null; echo boom >&2; exit 7`}
 	e.model.argv = e.cfg.Model
-	if _, err := e.Talk(ctx, TalkInput{Project: "demo", Issue: "541", User: "alice", Text: "第二次补充"}); err == nil || strings.Contains(err.Error(), "s3cret") || strings.Contains(err.Error(), "sup3rsecret") {
-		t.Fatalf("expected redacted model failure, got %v", err)
+	turn2, err := e.Talk(ctx, TalkInput{Project: "demo", Issue: "541", User: "alice", Text: "第二次补充"})
+	if err != nil {
+		t.Fatalf("a bound round must not depend on the model: %v", err)
 	}
 	if len(d.comments) != 2 || d.comments[1].Text != "第二次补充" || d.comments[1].RequestID == d.comments[0].RequestID {
-		t.Fatalf("failed round must still write the user comment: %+v", d.comments)
+		t.Fatalf("each round delivers its own comment: %+v", d.comments)
+	}
+	if turn2.Item == nil || turn2.Item.Issue.ID != "541" || len(d.acts) != 0 {
+		t.Fatalf("expected the issue item and no action: %+v %+v", turn2.Item, d.acts)
 	}
 }
 
 // A bound web development round keeps attachment bytes on the uploader's
-// side only: after reopening, the discussion view merges them back onto
-// their own comment for the owner, while other users see the shared
-// comments with no attachments and no private identity.
+// side only: the turn carries no model-produced attachments, the comment
+// reaches the desk without the bytes, and after reopening, the discussion
+// view merges them back onto their own comment for the owner, while other
+// users see the shared comments with no attachments and no private identity.
 func TestWebBoundDiscussionMaterialsPerUser(t *testing.T) {
 	dir := t.TempDir()
 	desk := newMockDesk()
 	desk.addItem("demo", p.Item{Issue: p.Issue{ID: "541", Title: "logo"}, Status: "running"})
-	cfg := Config{DataDir: dir, Model: materialCLI(t), ModelTimeout: 10}
+	cfg := Config{DataDir: dir, Model: materialCLI(t), ModelTimeout: 10} // must never run on a bound round
 	open := func() http.Handler {
 		h, err := New(desk, cfg)
 		if err != nil {
@@ -66,9 +73,29 @@ func TestWebBoundDiscussionMaterialsPerUser(t *testing.T) {
 	var turn struct {
 		ConversationID string `json:"conversation_id"`
 		Attachments    []struct{ Name string }
+		Item           *struct {
+			Issue struct{ ID string }
+		}
 	}
-	if err := json.Unmarshal(res.Body.Bytes(), &turn); err != nil || turn.ConversationID == "" || len(turn.Attachments) != 2 {
+	if err := json.Unmarshal(res.Body.Bytes(), &turn); err != nil || turn.ConversationID == "" {
 		t.Fatalf("turn %s %v", res.Body, err)
+	}
+	if len(turn.Attachments) != 0 {
+		t.Fatalf("a bound turn must carry no model attachments: %+v", turn.Attachments)
+	}
+	if turn.Item == nil || turn.Item.Issue.ID != "541" {
+		t.Fatalf("a bound turn must return the desk item: %+v", turn.Item)
+	}
+	if len(desk.comments) != 1 || desk.comments[0].Role != "user" || desk.comments[0].Text != "截图说明" {
+		t.Fatalf("the words must reach the desk as one user comment: %+v", desk.comments)
+	}
+	// A second round delivers its own comment under its own request ID.
+	res = upload(t, h, `{"project":"demo","issue":"541","text":"补充一张"}`, "补充.png", pic)
+	if res.Code != 200 {
+		t.Fatalf("second upload %d %s", res.Code, res.Body)
+	}
+	if len(desk.comments) != 2 || desk.comments[0].RequestID == "" || desk.comments[1].RequestID == "" || desk.comments[0].RequestID == desk.comments[1].RequestID {
+		t.Fatalf("round IDs must differ: %+v", desk.comments)
 	}
 	// Reopen from the persisted journal before reading the discussion.
 	h = open()
@@ -86,6 +113,7 @@ func TestWebBoundDiscussionMaterialsPerUser(t *testing.T) {
 		ID       string `json:"id"`
 		Messages []struct {
 			Role        string                  `json:"role"`
+			Text        string                  `json:"text"`
 			Attachments []struct{ Name string } `json:"attachments"`
 		} `json:"messages"`
 	}
@@ -95,17 +123,20 @@ func TestWebBoundDiscussionMaterialsPerUser(t *testing.T) {
 	if v.ID != turn.ConversationID {
 		t.Fatalf("conversation id %q != %q", v.ID, turn.ConversationID)
 	}
-	var userAtts, botAtts int
+	var userAtts, userTexts, others int
 	for _, m := range v.Messages {
 		if m.Role == "user" {
-			userAtts = len(m.Attachments)
-		}
-		if m.Role == "assistant" {
-			botAtts = len(m.Attachments)
+			userTexts++
+			userAtts += len(m.Attachments)
+		} else {
+			others++
 		}
 	}
-	if userAtts != 1 || botAtts != 2 {
-		t.Fatalf("alice attachments user=%d assistant=%d %+v", userAtts, botAtts, v.Messages)
+	if userTexts != 2 || others != 0 {
+		t.Fatalf("the view must hold only the two user comments: %+v", v.Messages)
+	}
+	if userAtts != 2 {
+		t.Fatalf("alice must see her own attachment bytes back: %d", userAtts)
 	}
 	// Bob shares the comments but never sees Alice's attachment bytes.
 	bob := get("bob")
@@ -128,13 +159,5 @@ func TestWebBoundDiscussionMaterialsPerUser(t *testing.T) {
 		if strings.Contains(body, "alice") || strings.Contains(body, "author") {
 			t.Fatal("private identity leaked", body)
 		}
-	}
-	// Each round keeps its own unique request ID on the desk.
-	if len(desk.comments) < 2 {
-		t.Fatalf("comments %+v", desk.comments)
-	}
-	u, a := desk.comments[len(desk.comments)-2], desk.comments[len(desk.comments)-1]
-	if u.Role != "user" || a.Role != "assistant" || u.RequestID == "" || a.RequestID == "" || u.RequestID == a.RequestID {
-		t.Fatalf("round IDs must differ: %+v", desk.comments)
 	}
 }

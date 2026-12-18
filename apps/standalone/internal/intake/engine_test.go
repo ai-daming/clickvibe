@@ -302,3 +302,92 @@ func TestFeishuConversationBinding(t *testing.T) {
 		t.Fatal("expected cross-user confirm refusal for feishu conversation")
 	}
 }
+
+// The bound reply is the desk's fixed status template for every status but
+// running, where the Lead answers in the thread itself and the reply stays
+// empty. The user's words always reach the issue as one comment; no action
+// ever runs.
+func TestBoundTalkStatusTemplates(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name  string
+		item  protocol.Item
+		want  []string
+		empty bool
+	}{
+		{"running", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "running"}, nil, true},
+		{"available", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "available"}, []string{"#d1", "等待 Team 领取"}, false},
+		{"needs_input", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "needs_input", Detail: "缺少测试账号"}, []string{"#d1", "正在等待你的答复", "缺少测试账号"}, false},
+		{"approval", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "approval", PR: protocol.PR{URL: "https://pr"}}, []string{"#d1", "等待批准合并", "https://pr"}, false},
+		{"paused", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "paused"}, []string{"#d1", "已暂停"}, false},
+		{"closed", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "closed"}, []string{"#d1", "已关闭"}, false},
+		{"done", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "closed", PR: protocol.PR{Merged: true, URL: "https://pr"}}, []string{"#d1", "已完成", "https://pr"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			desk := newMockDesk()
+			desk.addItem("demo", tc.item)
+			e := mustEngine(t, desk, nil, "")
+			e.mu.Lock()
+			c := e.st.newConversation("web", "alice", "demo", "")
+			c.IssueID = "d1"
+			e.mu.Unlock()
+			// The bound status template is served on the issue page address;
+			// the old private conversation_id path is refused instead.
+			turn, err := e.Talk(ctx, TalkInput{Project: "demo", Issue: c.IssueID, User: "alice", Text: "怎么样了？"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if turn.Item == nil || turn.Item.Issue.ID != "d1" {
+				t.Fatalf("expected the desk item, got %+v", turn.Item)
+			}
+			if tc.empty {
+				if turn.Reply != "" {
+					t.Fatalf("a running issue must not reply, got %q", turn.Reply)
+				}
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(turn.Reply, w) {
+					t.Fatalf("reply %q missing %q", turn.Reply, w)
+				}
+			}
+			if len(desk.comments) != 1 || desk.comments[0].Text != "怎么样了？" || desk.comments[0].Role != "user" {
+				t.Fatalf("comment: %+v", desk.comments)
+			}
+			if len(desk.acts) != 0 {
+				t.Fatal(desk.acts)
+			}
+		})
+	}
+}
+
+// After a successful create, a failed status read must neither re-create
+// nor invent a status: the reply reports the create honestly and says the
+// status is unconfirmed.
+func TestCreateStatusReadFailureIsHonest(t *testing.T) {
+	desk := newMockDesk()
+	e := mustEngine(t, desk, discussionModel(t), "")
+	fd := &failDesk{mockDesk: desk, itemErr: errors.New("desk unavailable\nauth failed with s3cret")}
+	e.desk = fd
+	ctx := context.Background()
+	turn, err := e.Talk(ctx, TalkInput{Project: "demo", User: "alice", Text: "按这个方案开始吧"})
+	if err != nil {
+		t.Fatalf("talk: %v", err)
+	}
+	if len(desk.created) != 1 {
+		t.Fatalf("expected one create, got %d", len(desk.created))
+	}
+	if turn.Item == nil || turn.Item.Issue.ID != desk.created[0].ID || turn.Item.Status != "" {
+		t.Fatalf("expected the created item without an invented status: %+v", turn.Item)
+	}
+	if !strings.Contains(turn.Reply, "已创建 Issue") || !strings.Contains(turn.Reply, "状态暂时无法确认") || strings.Contains(turn.Reply, "s3cret") {
+		t.Fatalf("honest create reply: %q", turn.Reply)
+	}
+	// The recorded confirm keeps the retry idempotent: no second create.
+	if _, err := e.Confirm(ctx, "alice", turn.ConversationID, 1, nil); err != nil {
+		t.Fatalf("confirm: %v", err)
+	}
+	if len(desk.created) != 1 {
+		t.Fatalf("a status failure must not re-create: %d", len(desk.created))
+	}
+}

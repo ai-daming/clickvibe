@@ -10,24 +10,22 @@ import (
 
 // The channels see only the Issue thread. No private draft, work log or
 // delivery diagnostic is copied into it.
-func (s *Server) Comments(ctx context.Context, project, id string) ([]p.Comment, error) {
+func (s *Server) Discussion(ctx context.Context, project, id string) (p.Item, []p.Comment, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	h := s.hosts[project]
-	if h == nil || id == "" {
-		return nil, errors.New("unknown project or issue")
+	it, err := s.readItem(ctx, project, id)
+	if err != nil {
+		return p.Item{}, nil, err
 	}
-	if _, err := h.Get(ctx, id); err != nil {
-		return nil, err
-	}
-	return h.Comments(ctx, id)
+	cs, err := s.hosts[project].Comments(ctx, id)
+	return it, cs, err
 }
 
 func (s *Server) Comment(ctx context.Context, project, id string, c p.Comment) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	h := s.hosts[project]
-	if h == nil || id == "" || (c.Role != "user" && c.Role != "assistant") {
+	if h == nil || id == "" || c.Role != "user" {
 		return errors.New("invalid issue comment")
 	}
 	if _, err := h.Get(ctx, id); err != nil {
@@ -61,18 +59,60 @@ func (s *Server) leadComment(ctx context.Context, key string, c p.Comment) error
 	if err = postComment(ctx, s.hosts[j.Project.Name], j.Issue.ID, msg); err != nil {
 		return err
 	}
-	for _, notify := range s.notify {
-		go notify(j.Project.Name, j.Issue.ID, msg)
-	}
+	s.emit(p.Item{Project: j.Project.Name, Issue: j.Issue, Status: "running"}, msg)
 	return nil
 }
 
-// Feishu mirrors a posted Lead message to the original topic. Delivery of a
-// notification never controls the claim or causes another Issue write.
-func (s *Server) OnLeadComment(notify func(string, string, p.Comment)) {
+// Deliver in order per channel. A slow connector must not delay execution,
+// hold the project lock over network I/O or cause an Issue write to repeat.
+func (s *Server) OnIssueMessage(notify func(p.Item, p.Comment)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.notify = append(s.notify, notify)
+	var last chan struct{}
+	s.notify = append(s.notify, func(it p.Item, c p.Comment) {
+		prev := last
+		done := make(chan struct{})
+		last = done
+		go func() {
+			defer close(done)
+			if prev != nil {
+				<-prev
+			}
+			notify(it, c)
+		}()
+	})
+}
+
+func (s *Server) emit(it p.Item, c p.Comment) {
+	for _, send := range s.notify {
+		send(it, c)
+	}
+}
+func (s *Server) announce(key, when string, it p.Item, text string) {
+	s.emit(it, p.Comment{Role: "server", Text: text, RequestID: hash(key, when), At: s.now().UTC()})
+}
+
+// A claim or a Runner process alone does not mean a Team started.
+// Record the actual start with the live claim so replays and restarts
+// neither re-announce nor grant an expired Team any rights.
+func (s *Server) started(key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.leases.Lock()
+	defer s.leases.Unlock()
+	l := s.active[key]
+	if l == nil || l.Started || !s.now().Before(l.Until) {
+		return nil
+	}
+	n := *l
+	n.Started = true
+	if err := s.persist(&n); err != nil {
+		return err
+	}
+	*l = n
+	it := p.Item{Project: l.Job.Project.Name, Issue: l.Job.Issue, Status: "running"}
+	s.announce(key, "start", it, "✅ Team 已领取 Issue #"+it.Issue.ID+"，开始干活了。")
+	return nil
 }
 
 // A returned candidate can also have a check or integration failure for the

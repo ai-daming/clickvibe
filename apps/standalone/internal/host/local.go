@@ -162,6 +162,9 @@ func (h *localHost) Get(ctx context.Context, id string) (protocol.Issue, error) 
 	ws := h.workspace()
 	res := pm.GetIssue(ws, id)
 	if !res.Success {
+		if res.Error.Code == "NOT_FOUND" {
+			return protocol.Issue{}, fmt.Errorf("issue get: %w", protocol.ErrIssueNotFound)
+		}
 		return protocol.Issue{}, errCause("issue get", fmt.Sprintf("project %q: %s: %s", h.project.Name, res.Error.Code, res.Error.Message))
 	}
 	return localIssue(res.Data), nil

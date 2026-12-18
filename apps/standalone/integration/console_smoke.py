@@ -38,25 +38,8 @@ def tool(method, out):
 
 if role == "intake":
     names = [t["name"] for t in json.loads(os.environ["CLICKVIBE_TOOLS"])]
-    if "cv_authorize_action" in names:
-        assert any(text in prompt for text in ("请补充语种筛选", "请确保文件末尾没有换行", "用第二个"))
-        out = dict(action="authorize_action")
-    elif "开发对话" in prompt:
-        assert "cv_create_issue" not in names
-        if "用第二个" in prompt:
-            assert "哪个文件先检查" in prompt
-            tool("cv_issue_action", dict(action="reply", text="先检查 two.txt"))
-        elif "请确保文件末尾没有换行" in prompt:
-            assert "running" in prompt
-            tool("cv_issue_action", dict(action="reply", text="请确保文件末尾没有换行"))
-        elif "请补充语种筛选" in prompt:
-            assert "cv_issue_action" in names
-            tool("cv_issue_action", dict(action="reply", text="请补充语种筛选"))
-        else:
-            assert "多语言搜索" in prompt and "这个工单做什么" in prompt
-            print("这个工单支持多语言分词。")
-        sys.exit()
-    elif "cv_authorize_issue" in names:
+    assert "开发对话" not in prompt
+    if "cv_authorize_issue" in names:
         assert names == ["cv_authorize_issue"] and "可以干了" in prompt and "one.txt" not in prompt
         out = dict(action="authorize_issue")
     else:
@@ -222,7 +205,7 @@ def smoke(root, binaries, browser):
                     with page.expect_response("**/api/conversations/talk") as feedback:
                         page.click("#discussion-send")
                     assert feedback.value.ok, feedback.value.text()
-                    page.locator("#discussion-messages .assistant", has_text="已将补充要求交给开发团队").last.wait_for()
+                    assert not feedback.value.json().get("reply")
                     page.locator("#discussion-messages .user", has_text=text).wait_for()
                     assert page.request.get(url + "/api/items").json()["items"][0]["status"] == "running"
                 (root.parent / (step + ".release")).touch()
@@ -292,13 +275,13 @@ def smoke(root, binaries, browser):
             page.locator("#discussion-messages .user", has_text=text).wait_for()
 
         discuss("这个工单做什么？")
-        page.locator("#discussion-messages .assistant", has_text="这个工单支持多语言分词。").wait_for()
+        page.locator("#discussion-messages .server", has_text="等待 Team 领取").last.wait_for()
         discuss("请补充语种筛选")
-        page.locator("#discussion-messages .assistant", has_text="已将补充要求交给开发团队").wait_for()
+        assert not page.locator("#discussion-messages .assistant").count()
         page.reload()
         page.locator(".item", has_text="多语言搜索").click()
         page.locator("#discussion-messages .user", has_text="请补充语种筛选").wait_for()
-        page.locator("#discussion-messages .assistant", has_text="这个工单支持多语言分词。").wait_for()
+        page.locator("#discussion-messages .server", has_text="等待 Team 领取").last.wait_for()
         page.click("#tab-talk")
         page.locator(".conv", has_text="已建单 #" + original).click()
         page.locator("#conv-issue", has_text="已建单").wait_for()

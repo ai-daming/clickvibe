@@ -1,6 +1,8 @@
 package intake
 
 import (
+	"encoding/json"
+	larkcallback "github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
 	"strings"
 	"testing"
 
@@ -9,10 +11,10 @@ import (
 
 type notifyDesk struct {
 	*mockDesk
-	send func(string, string, protocol.Comment)
+	send func(protocol.Item, protocol.Comment)
 }
 
-func (d *notifyDesk) OnLeadComment(fn func(string, string, protocol.Comment)) { d.send = fn }
+func (d *notifyDesk) OnIssueMessage(fn func(protocol.Item, protocol.Comment)) { d.send = fn }
 
 func TestLeadNotifiesOnlyOriginalFeishuTopic(t *testing.T) {
 	f := newFakeFeishu("secret")
@@ -39,10 +41,99 @@ func TestLeadNotifiesOnlyOriginalFeishuTopic(t *testing.T) {
 		}
 	}
 	msg := protocol.Comment{Role: "lead", RequestID: "turn", Text: strings.Repeat("问", fsMaxReply) + "末尾"}
-	d.send("other", "7", msg)
-	d.send("demo", "7", msg)
+	it := protocol.Item{Project: "other", Issue: protocol.Issue{ID: "7"}, Status: "running"}
+	d.send(it, msg)
+	it.Project = "demo"
+	d.send(it, msg)
 	a, b := f.waitReply(t), f.waitReply(t)
 	if a.rootID != "original" || b.rootID != "original" || !strings.Contains(a.text+b.text, msg.Text) || len(f.replies) != 0 {
 		t.Fatal(a.rootID, b.rootID, len(f.replies))
 	}
+	d.send(it, protocol.Comment{Role: "server", Text: "开始干活了", RequestID: "event"})
+	if got := f.waitReply(t); got.rootID != "original" || got.text != "开始干活了" {
+		t.Fatal(got)
+	}
+}
+
+func TestNoticesPrivateToOriginalWebConversation(t *testing.T) {
+	d := &notifyDesk{mockDesk: newMockDesk()}
+	e, err := newEngine(d, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := e.lockedConversation("", "demo", "alice", "", "")
+	orig.IssueID = "7"
+	other := e.st.newConversation("development", "bob", "demo", "")
+	other.IssueID = "7"
+	dup := e.lockedConversation("", "demo", "lucy", "", "")
+	dup.IssueID = "7"
+	dup.Reused = true
+	it := protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "7"}}
+	e.notifyWeb(it, protocol.Comment{Role: "lead", Text: "不重复推送"})
+	e.notifyWeb(it, protocol.Comment{Role: "server", Text: "本次执行结束"})
+	if len(orig.Messages) != 1 || orig.Messages[0].Text != "本次执行结束" || len(other.Messages) != 0 || len(dup.Messages) != 0 || len(d.comments) > 0 {
+		t.Fatal(orig.Messages, other.Messages, dup.Messages)
+	}
+}
+
+func TestOtherParticipantInBoundTopicCannotRestartIntake(t *testing.T) {
+	d := newMockDesk()
+	d.addItem("demo", protocol.Item{Issue: protocol.Issue{ID: "7"}, Status: "running"})
+	e, err := newEngine(d, Config{Feishu: FeishuConfig{AppID: "a", AppSecret: "b", VerificationToken: "c", Project: "demo", AllowedUsers: []string{"alice", "bob"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	topic := func(user string) string { return fsIdentity(fsChatGrp, "group", "topic", user) }
+	c := e.lockedConversation("", "demo", topic("alice"), "group", "topic")
+	c.IssueID = "7"
+	c.Messages = []message{{Role: "user", Text: "private draft"}}
+	ref := FeishuRef{Chat: "group", Root: "topic", OpenID: "bob"}
+	turn, err := e.TalkByFeishu(t.Context(), ref, topic("bob"), "怎么样了？")
+	if err != nil || turn.Item == nil || turn.Item.Issue.ID != "7" || turn.Reply != "" {
+		t.Fatal(err, turn)
+	}
+	other := e.st.st.Convs[turn.ConversationID]
+	if !other.Reused || other == c || len(other.Messages) != 0 || len(d.comments) != 1 || d.comments[0].Role != "user" {
+		t.Fatal(other, d.comments)
+	}
+}
+
+// Feed the same JSON that the long-connection SDK delivers. A direct call
+// to the callback would not detect an omitted or misregistered event type.
+func TestSocketCardThroughSDK(t *testing.T) {
+	d := newMockDesk()
+	d.addItem("demo", protocol.Item{Issue: protocol.Issue{ID: "541"}, Status: "needs_input"})
+	cfg := SocketConfig{AppID: "app", OpenID: "bot", Groups: map[string]SocketGroup{"group": {Project: "demo"}}}
+	hubs, err := socketRoutes(d, Config{}, cfg, "test-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := hubs["group"]
+	fake := newCardFake()
+	h.cli.base = fake.server(t).URL
+	bindConv(t, h, "group", "topic", "owner", "541", false)
+	item, err := d.Item(t.Context(), "demo", "541")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.notifyIssue(item, protocol.Comment{Role: "server", Text: "正在等待你的答复", RequestID: "evt"})
+	waitChan(t, fake.replies)
+	card := cardButtons(t, waitChan(t, fake.cards).cardRaw)
+	ev := cardEvent(t, "sdk-call", "app", "group", "card-id", "owner", bindMap(t, card["resume"]), nil)
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := cfg.dispatcher(hubs).Do(t.Context(), raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, ok := res.(*larkcallback.CardActionTriggerResponse)
+	if !ok || !wantToast(out, "success", "已受理") {
+		t.Fatalf("unexpected SDK response %+v", res)
+	}
+	if a := waitActs(t, d, 1)[0]; a.Issue != "541" || a.Action != "resume" || a.ExpectedStatus != "needs_input" {
+		t.Fatal(a)
+	}
+	waitChan(t, fake.replies)
 }

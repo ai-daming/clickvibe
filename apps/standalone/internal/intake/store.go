@@ -13,7 +13,7 @@ import (
 type message struct {
 	DraftVersion int          `json:"draft_version,omitempty"`
 	At           time.Time    `json:"at"`
-	Role         string       `json:"role"` // user or assistant
+	Role         string       `json:"role"` // user, assistant or private Server notification
 	Text         string       `json:"text"`
 	RequestID    string       `json:"request_id,omitempty"` // links a local attachment to its desk comment round
 	Attachments  []Attachment `json:"attachments,omitempty"`
