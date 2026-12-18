@@ -57,6 +57,51 @@ func TestHostedCheckRetryIsNotASecondAttempt(t *testing.T) {
 		t.Fatal(f)
 	}
 }
+
+func TestApprovalCardFollowsDeferredChecks(t *testing.T) {
+	for _, verdict := range []string{"", "failed"} {
+		t.Run("checks_"+verdict, func(t *testing.T) {
+			s, f, pr, root := setup(t, true)
+			gate := &gated{fixture: f, state: "pending"}
+			s.hosts[pr.Name] = gate
+			ctx := t.Context()
+			j, r := ready(t, s)
+			if err := s.Finish(ctx, j.Claim, r); err != nil {
+				t.Fatal(err)
+			}
+			a := p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "approve", Head: r.Head, RequestID: "original-card"}
+			if err := s.Act(ctx, a); err != nil {
+				t.Fatal(err)
+			}
+			it, err := s.Item(ctx, pr.Name, j.Issue.ID)
+			if err != nil || it.Status != "blocked" || it.PR.Merged {
+				t.Fatal(err, it)
+			}
+			// The requester must not have to press approve again, even after a restart.
+			s, err = New(root, []p.Project{pr}, map[string]p.Host{pr.Name: gate}, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			messages := make(chan p.Comment, 3)
+			s.OnIssueMessage(func(it p.Item, c p.Comment) {
+				if it.Issue.ID != j.Issue.ID || it.PR.Merged != (verdict == "") || it.Status == "blocked" {
+					t.Errorf("wrong receipt: %+v", it)
+				}
+				messages <- c
+			})
+			for _, state := range []string{"pending", verdict} {
+				gate.state = state
+				if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
+					t.Fatal(err, job)
+				}
+			}
+			c := nextNotice(t, messages)
+			if c.Role != "server" || c.ID != a.RequestID || (verdict == "") != (f.merges == 1 && f.closes == 1) {
+				t.Fatal(c, f)
+			}
+		})
+	}
+}
 func TestReadBackReviewLostReceipt(t *testing.T) {
 	s, f, _, _ := setup(t, false)
 	s.hosts["demo"] = &gated{fixture: f, lost: true}

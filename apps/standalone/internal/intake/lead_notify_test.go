@@ -2,11 +2,13 @@ package intake
 
 import (
 	"encoding/json"
-	larkcallback "github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
+	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
+	larkcallback "github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
 )
 
 type notifyDesk struct {
@@ -70,9 +72,57 @@ func TestNoticesPrivateToOriginalWebConversation(t *testing.T) {
 	dup.Reused = true
 	it := protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "7"}}
 	e.notifyWeb(it, protocol.Comment{Role: "lead", Text: "不重复推送"})
+	e.notifyWeb(it, protocol.Comment{Role: "server", ID: "feishu-card", Text: "只更新点过的卡片"})
 	e.notifyWeb(it, protocol.Comment{Role: "server", Text: "本次执行结束"})
 	if len(orig.Messages) != 1 || orig.Messages[0].Text != "本次执行结束" || len(other.Messages) != 0 || len(dup.Messages) != 0 || len(d.comments) > 0 {
 		t.Fatal(orig.Messages, other.Messages, dup.Messages)
+	}
+}
+
+func TestCardDeferredApprovalOnlyUpdatesOriginAfterRestart(t *testing.T) {
+	d := newMockDesk()
+	d.projects = []string{"demo"}
+	socket := SocketConfig{AppID: "app", OpenID: "bot", Groups: map[string]SocketGroup{
+		"a": {Project: "demo"}, "b": {Project: "demo"},
+	}}
+	cfg := Config{DataDir: t.TempDir()}
+	hubs, err := socketRoutes(d, cfg, socket, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for chat, h := range hubs {
+		bindConv(t, h, chat, "root-"+chat, "owner", "541", false)
+		if ok, err := h.eng.accept(nil, fsDedupMid+"card-"+chat); err != nil || !ok {
+			t.Fatal(err, ok)
+		}
+	}
+	hubs, err = socketRoutes(d, cfg, socket, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "541", Closed: true}, Status: "closed",
+		PR: protocol.PR{Merged: true, URL: "https://example.org/pr/546", Head: "abc"}, TargetBranch: "release"}
+	updates := make(chan string, 4)
+	for chat, h := range hubs {
+		h.cli = newPatchTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct{ Content string }
+			if chat != "a" || r.Method != http.MethodPatch || r.URL.Path != "/open-apis/im/v1/messages/card-a" || json.NewDecoder(r.Body).Decode(&body) != nil {
+				t.Errorf("unexpected %s %s in group %s", r.Method, r.URL.Path, chat)
+			}
+			updates <- body.Content
+			fmt.Fprint(w, `{"code":0}`)
+		}))
+		cachePatchToken(h.cli)
+		h.notifyIssue(item, protocol.Comment{Role: "server", ID: "card-a", Text: item.Reply()})
+	}
+	if len(updates) != 1 {
+		t.Fatalf("got %d updates", len(updates))
+	}
+	body := <-updates
+	for _, want := range []string{"已合并", "已完成", item.TargetBranch, item.PR.URL} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in %s", want, body)
+		}
 	}
 }
 
@@ -129,11 +179,13 @@ func TestSocketCardThroughSDK(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, ok := res.(*larkcallback.CardActionTriggerResponse)
-	if !ok || !wantToast(out, "success", "已受理") {
+	if !ok || !wantToast(out, "success", "已受理") || out.Card == nil || out.Card.Type != "raw" {
 		t.Fatalf("unexpected SDK response %+v", res)
 	}
 	if a := waitActs(t, d, 1)[0]; a.Issue != "541" || a.Action != "resume" || a.ExpectedStatus != "needs_input" {
 		t.Fatal(a)
 	}
-	waitChan(t, fake.replies)
+	if got := fake.waitPatch(t, "card-id"); !strings.Contains(got, "已提交恢复请求") || len(fake.replies) != 0 {
+		t.Fatalf("unexpected card result %s, replies %d", got, len(fake.replies))
+	}
 }

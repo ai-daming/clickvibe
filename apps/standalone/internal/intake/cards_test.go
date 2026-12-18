@@ -23,14 +23,17 @@ type cardPost struct {
 }
 
 type cardFake struct {
-	mu      sync.Mutex
-	fail    bool
-	cards   chan cardPost
-	replies chan string
+	mu         sync.Mutex
+	fail       bool
+	patchFail  bool
+	patches    chan cardPost
+	replyRoots chan string
+	cards      chan cardPost
+	replies    chan string
 }
 
 func newCardFake() *cardFake {
-	return &cardFake{cards: make(chan cardPost, 16), replies: make(chan string, 16)}
+	return &cardFake{patches: make(chan cardPost, 16), replyRoots: make(chan string, 16), cards: make(chan cardPost, 16), replies: make(chan string, 16)}
 }
 
 func (f *cardFake) server(t *testing.T) *httptest.Server {
@@ -68,13 +71,59 @@ func (f *cardFake) server(t *testing.T) *httptest.Server {
 			if err := json.Unmarshal([]byte(req.Content), &obj); err != nil {
 				t.Errorf("notice content: %v", err)
 			}
+			f.replyRoots <- strings.Split(strings.Trim(r.URL.Path, "/"), "/")[4]
 			f.replies <- obj.Text
 		}
 		fmt.Fprint(w, `{"code":0,"data":{"message_id":"om_card"}}`)
 	})
+	mux.HandleFunc("PATCH /open-apis/im/v1/messages/{id}", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Content string `json:"content"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Content == "" {
+			t.Errorf("bad PATCH envelope: %v", err)
+		}
+		f.patches <- cardPost{root: r.PathValue("id"), cardRaw: req.Content}
+		w.Header().Set("Content-Type", "application/json")
+		if f.patchFail {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprint(w, `{"code":1}`)
+			return
+		}
+		fmt.Fprint(w, `{"code":0}`)
+	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+func (f *cardFake) waitPatch(t *testing.T, msgID string) string {
+	t.Helper()
+	p := waitChan(t, f.patches)
+	if p.root != msgID {
+		t.Fatalf("PATCH to %q, want %q", p.root, msgID)
+	}
+	checkReadOnlyCard(t, p.cardRaw)
+	return p.cardRaw
+}
+
+func checkReadOnlyCard(t *testing.T, raw string) {
+	t.Helper()
+	var doc struct {
+		Schema string
+		Config struct {
+			Shared bool `json:"update_multi"`
+		}
+		Body struct{ Elements []json.RawMessage }
+	}
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil || doc.Schema != "2.0" || !doc.Config.Shared || len(doc.Body.Elements) == 0 {
+		t.Fatalf("invalid result card: %v %s", err, raw)
+	}
+	for _, bad := range []string{`"button"`, `"form"`, `"input"`, `"behaviors"`, `"sig"`} {
+		if strings.Contains(raw, bad) {
+			t.Fatalf("card still interactive: %s", raw)
+		}
+	}
 }
 
 func (f *cardFake) setFail(v bool) { f.mu.Lock(); f.fail = v; f.mu.Unlock() }
@@ -196,7 +245,7 @@ func cardEvent(t *testing.T, eventID, appID, chat, msgID, openID string, value, 
 }
 
 func wantToast(resp *larkcallback.CardActionTriggerResponse, kind, content string) bool {
-	return resp != nil && resp.Toast != nil && resp.Toast.Type == kind && strings.Contains(resp.Toast.Content, content)
+	return resp != nil && resp.Toast != nil && resp.Toast.Type == kind && strings.Contains(resp.Toast.Content, content) && (kind != "error" || resp.Card == nil)
 }
 
 func bindMap(t *testing.T, b cardBind) map[string]any {
@@ -242,7 +291,7 @@ func cardButtons(t *testing.T, raw string) map[string]cardBind {
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
 		t.Fatalf("card json: %v", err)
 	}
-	if doc.Config.Shared != nil && !*doc.Config.Shared {
+	if doc.Config.Shared == nil || !*doc.Config.Shared {
 		t.Fatal("Feishu Card JSON 2.0 only accepts shared cards")
 	}
 	if doc.Schema != "2.0" {
@@ -365,10 +414,10 @@ func TestCardApproveFlow(t *testing.T) {
 	if resp := h.handleCardAction(cardEvent(t, "ev-a1", "cli_card", "oc_g", "om_c1", "ou_app", bindMap(t, buttons["approve"]), nil)); !wantToast(resp, "success", "已受理") {
 		t.Fatalf("approve toast: %+v", resp)
 	}
-	if a := waitActs(t, desk, 1)[0]; a.Action != "approve" || a.Issue != "d1" || a.Head != "h1full" || a.ExpectedStatus != "approval" || a.RequestID != "card-ev-a1" {
+	if a := waitActs(t, desk, 1)[0]; a.Action != "approve" || a.Issue != "d1" || a.Head != "h1full" || a.ExpectedStatus != "approval" || a.RequestID != "om_c1" {
 		t.Fatalf("approve act: %+v", a)
 	}
-	if n := waitChan(t, fake.replies); !strings.Contains(n, "已批准当前候选") || !strings.Contains(n, "#d1") {
+	if n := fake.waitPatch(t, "om_c1"); !strings.Contains(n, "已批准当前候选") || !strings.Contains(n, "#d1") {
 		t.Fatalf("result notice: %q", n)
 	}
 	// Redelivery of the same event, and any replay reusing the card message, refused.
@@ -384,7 +433,7 @@ func TestCardApproveFlow(t *testing.T) {
 	if a := waitActs(t, desk, 2)[1]; a.Action != "reply" || a.Head != "h1full" || a.ExpectedStatus != "approval" || a.Text != "请补回归测试" {
 		t.Fatalf("rework act: %+v", a)
 	}
-	if n := waitChan(t, fake.replies); !strings.Contains(n, "已提交补充要求") || strings.Contains(n, "团队") {
+	if n := fake.waitPatch(t, "om_c3"); !strings.Contains(n, "已提交补充要求") || strings.Contains(n, "团队") {
 		t.Fatalf("rework notice: %q", n)
 	}
 	// A candidate that moved after the card was sent is never approved.
@@ -392,7 +441,7 @@ func TestCardApproveFlow(t *testing.T) {
 	if resp := h.handleCardAction(cardEvent(t, "ev-a4", "cli_card", "oc_g", "om_c4", "ou_app", bindMap(t, buttons["approve"]), nil)); !wantToast(resp, "success", "已受理") {
 		t.Fatalf("stale-head toast: %+v", resp)
 	}
-	if n := waitChan(t, fake.replies); !strings.Contains(n, "候选已更新") || strings.Contains(n, "已批准") {
+	if n := fake.waitPatch(t, "om_c4"); !strings.Contains(n, "候选已更新") || strings.Contains(n, "已批准") {
 		t.Fatalf("stale-head notice: %q", n)
 	}
 	assertActCount(t, desk, 2)
@@ -421,7 +470,7 @@ func TestCardResumeAndReply(t *testing.T) {
 	if a := waitActs(t, desk, 1)[0]; a.Action != "resume" || a.ExpectedStatus != "needs_input" || a.Text != "" {
 		t.Fatalf("resume act: %+v", a)
 	}
-	if n := waitChan(t, fake.replies); !strings.Contains(n, "已提交恢复请求") {
+	if n := fake.waitPatch(t, "om_c1"); !strings.Contains(n, "已提交恢复请求") {
 		t.Fatalf("resume notice: %q", n)
 	}
 	// The form text reaches the desk verbatim, never truncated.
@@ -431,13 +480,13 @@ func TestCardResumeAndReply(t *testing.T) {
 	if a := waitActs(t, desk, 2)[1]; a.Action != "reply" || a.ExpectedStatus != "needs_input" || a.Text != long {
 		t.Fatalf("reply act lost text: len=%d", len([]rune(a.Text)))
 	}
-	waitChan(t, fake.replies)
+	fake.waitPatch(t, "om_c2")
 	// A status move after the card was sent blocks the stale answer.
 	patchItem(t, desk, "demo", "d1", func(it *protocol.Item) { it.Status = "running" })
 	if resp := h.handleCardAction(cardEvent(t, "ev-r3", "cli_card", "oc_g", "om_c3", "ou_a", bindMap(t, buttons["resume"]), nil)); !wantToast(resp, "success", "已受理") {
 		t.Fatalf("stale toast: %+v", resp)
 	}
-	if n := waitChan(t, fake.replies); !strings.Contains(n, "进行中") || !strings.Contains(n, "操作未执行") {
+	if n := fake.waitPatch(t, "om_c3"); !strings.Contains(n, "进行中") || !strings.Contains(n, "操作未执行") {
 		t.Fatalf("stale notice: %q", n)
 	}
 	patchItem(t, desk, "demo", "d1", func(it *protocol.Item) { it.Status = "needs_input" })
@@ -486,12 +535,12 @@ func TestCardFailureRedacted(t *testing.T) {
 	}
 	buttons := cardButtons(t, waitChan(t, fake.cards).cardRaw)
 	desk.mu.Lock()
-	desk.actErr = errors.New("upstream down app_secret=card-secret token=vtok-card")
+	desk.actErr = errors.New("upstream down\napp_secret=card-secret token=vtok-card")
 	desk.mu.Unlock()
 	if resp := h.handleCardAction(cardEvent(t, "ev-f1", "cli_card", "oc_g", "om_c1", "ou_a", bindMap(t, buttons["resume"]), nil)); !wantToast(resp, "success", "已受理") {
 		t.Fatalf("accept toast: %+v", resp)
 	}
-	if n := waitChan(t, fake.replies); !strings.Contains(n, "操作失败") || strings.Contains(n, "card-secret") || strings.Contains(n, "vtok-card") || strings.Contains(n, "\n") {
+	if n := fake.waitPatch(t, "om_c1"); !strings.Contains(n, "操作失败") || strings.Contains(n, "card-secret") || strings.Contains(n, "vtok-card") || strings.Contains(n, "\n") || strings.Contains(n, `\n`) {
 		t.Fatalf("failure notice must be redacted and single-line: %q", n)
 	}
 	assertActCount(t, desk, 0)
@@ -543,8 +592,17 @@ func TestCardWebhookVerification(t *testing.T) {
 	if !h.cardWebhook(rec, body(nil)) || rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "已受理") {
 		t.Fatalf("verified callback: %d %s", rec.Code, rec.Body.String())
 	}
+	var resp larkcallback.CardActionTriggerResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Card == nil || resp.Card.Type != "raw" {
+		t.Fatal(rec.Body.String())
+	}
+	doc, _ := json.Marshal(resp.Card.Data)
+	checkReadOnlyCard(t, string(doc))
+	if !strings.Contains(string(doc), "正在处理恢复执行") {
+		t.Fatal(string(doc))
+	}
 	waitActs(t, desk, 1)
-	waitChan(t, fake.replies)
+	fake.waitPatch(t, "om_cw")
 }
 
 // ---- socket transport routes signed callbacks per chat ----
@@ -597,7 +655,7 @@ func TestSocketCardRoute(t *testing.T) {
 	if a := waitActs(t, desk, 1)[0]; a.Action != "approve" || a.Head != "h1full" || a.Project != "demo" {
 		t.Fatalf("socket approve act: %+v", a)
 	}
-	if n := waitChan(t, fake.replies); !strings.Contains(n, "已批准当前候选") || !strings.Contains(n, "#d1") {
+	if n := fake.waitPatch(t, "om_c4"); !strings.Contains(n, "已批准当前候选") || !strings.Contains(n, "#d1") {
 		t.Fatalf("socket notice: %q", n)
 	}
 	// A socket-mode hub never accepts HTTP card webhooks: no token exists.
@@ -658,4 +716,55 @@ func TestCardActionBusyLock(t *testing.T) {
 		t.Fatalf("retry after release: %+v", resp)
 	}
 	waitActs(t, desk, 1)
+	fake.waitPatch(t, "om_l2")
+}
+
+func TestCardProcessingResponse(t *testing.T) {
+	fake := newCardFake()
+	h, desk := newCardHub(t, fake, t.TempDir())
+	it := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "541"}, Status: "approval", PR: protocol.PR{Head: "h1"}})
+	bindConv(t, h, "group", "root", "ou_a", "541", false)
+	b := h.sign(it, "root", "approve")
+	payload := bindMap(t, b)
+
+	// 未授权用户点击：卡片不变
+	resp := h.handleCardAction(cardEvent(t, "ev-x", "cli_card", "group", "msg-1", "ou_b", payload, nil))
+	if !wantToast(resp, "error", "") || resp.Card != nil {
+		t.Fatalf("unauthorized user should not update card")
+	}
+
+	// 提出人（非审批者）：仅 toast error
+	resp = h.handleCardAction(cardEvent(t, "ev-y", "cli_card", "group", "msg-1", "ou_a", payload, nil))
+	if !wantToast(resp, "error", "") || resp.Card != nil {
+		t.Fatalf("proposer should not update card")
+	}
+
+	// 有效审批：toast success + raw 卡片
+	resp = h.handleCardAction(cardEvent(t, "ev-1", "cli_card", "group", "msg-1", "ou_app", payload, nil))
+	if !wantToast(resp, "success", "已受理") {
+		t.Fatal(resp)
+	}
+	if resp.Card == nil || resp.Card.Type != "raw" {
+		t.Fatalf("expected raw card, got %+v", resp.Card)
+	}
+	raw, err := json.Marshal(resp.Card.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkReadOnlyCard(t, string(raw))
+	if !strings.Contains(string(raw), "正在处理批准") {
+		t.Fatalf("card should show processing text: %s", raw)
+	}
+
+	// 相同消息 ID 不同 event ID 重复点击：不更新卡片
+	resp = h.handleCardAction(cardEvent(t, "ev-2", "cli_card", "group", "msg-1", "ou_app", payload, nil))
+	if !wantToast(resp, "error", "") || resp.Card != nil {
+		t.Fatalf("duplicate click should not update card")
+	}
+
+	fake.waitPatch(t, "msg-1")
+	assertActCount(t, desk, 1)
+	if len(fake.replies) != 0 || len(fake.patches) != 0 || len(fake.cards) != 0 {
+		t.Fatal("extra update or reply")
+	}
 }

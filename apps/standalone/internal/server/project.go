@@ -67,6 +67,9 @@ func policy(pr p.Project) string {
 }
 
 type delivery struct {
+	// Destination of the original approval if checks finish asynchronously.
+	ApprovalMessage string `json:",omitempty"`
+
 	Policy     string
 	PR         p.PR
 	Review     p.Review

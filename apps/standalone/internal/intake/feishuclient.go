@@ -22,9 +22,9 @@ const (
 )
 
 // fsClient is a minimal Feishu REST client: tenant_access_token cache plus
-// in-thread replies and attachment transfers. Every
-// failure renders as a bounded, redacted, single-line cause; response bodies
-// are never echoed.
+// in-thread replies, card sends, card patches and attachment transfers.
+// Every failure renders as a bounded, redacted, single-line cause; response
+// bodies are never echoed.
 type fsClient struct {
 	base      string
 	appID     string
@@ -53,10 +53,23 @@ func newFSClient(cfg FeishuConfig) *fsClient {
 	}
 }
 
-// fsTokenAck is the bounded token endpoint envelope.
+// Report Feishu's code without echoing arbitrary provider text.
+type fsAck struct {
+	Code *int `json:"code"`
+}
+
+func (a fsAck) check(phase string) error {
+	if a.Code == nil {
+		return failf(phase, "服务返回错误，缺少响应码")
+	}
+	if *a.Code != 0 {
+		return failf(phase, "服务返回错误 %d", *a.Code)
+	}
+	return nil
+}
+
 type fsTokenAck struct {
-	Code              *int   `json:"code"`
-	Msg               string `json:"msg"`
+	fsAck
 	TenantAccessToken string `json:"tenant_access_token"`
 	Expire            int64  `json:"expire"`
 }
@@ -89,10 +102,11 @@ func (c *fsClient) accessToken(ctx context.Context) (string, error) {
 	if err := json.Unmarshal(raw, &ack); err != nil {
 		return "", failf("feishu token", "响应不是有效 JSON")
 	}
-	if ack.Code == nil || *ack.Code != 0 || ack.TenantAccessToken == "" {
-		// The msg field is bounded before use: it is provider text, never
-		// echoed with credentials, and the app secret stays redacted.
-		return "", failf("feishu token", "服务返回错误 %s", clipRunes(ack.Msg, 80))
+	if err := ack.check("feishu token"); err != nil {
+		return "", err
+	}
+	if ack.TenantAccessToken == "" {
+		return "", failf("feishu token", "响应缺少 tenant_access_token")
 	}
 	expire := time.Duration(ack.Expire) * time.Second
 	if expire <= fsTokenGap {
@@ -130,25 +144,16 @@ func validFsID(s string) bool {
 	return !strings.ContainsAny(s, "/?#")
 }
 
-// post is the single in-thread reply transport shared by text replies and
-// interactive cards. One attempt; the caller's stable key derives the dedup
-// uuid so a redelivery of the same logical message never posts twice.
-func (c *fsClient) post(ctx context.Context, phase, rootID, key, msgType, content string) error {
-	if !validFsID(rootID) || key == "" {
-		return failf(phase, "非法的消息 ID")
-	}
+// send is the shared authenticated JSON transport for message endpoints: one
+// attempt, cached tenant token, no redirect following (client-level policy),
+// bounded response read, and a numeric-code-only receipt. Raw response text
+// never reaches the caller; failures are bounded single-line phase errors.
+func (c *fsClient) send(ctx context.Context, phase, method, apiPath string, body []byte) error {
 	tok, err := c.accessToken(ctx)
 	if err != nil {
 		return err
 	}
-	payload, _ := json.Marshal(map[string]any{
-		"msg_type":        msgType,
-		"content":         content,
-		"reply_in_thread": true,
-		"uuid":            replyUUID(key),
-	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		c.base+"/open-apis/im/v1/messages/"+url.PathEscape(rootID)+"/reply", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, method, c.base+apiPath, bytes.NewReader(body))
 	if err != nil {
 		return failf(phase, "构造请求失败")
 	}
@@ -156,24 +161,52 @@ func (c *fsClient) post(ctx context.Context, phase, rootID, key, msgType, conten
 	req.Header.Set("Authorization", "Bearer "+tok)
 	res, err := c.http.Do(req)
 	if err != nil {
-		return causef(phase, c.secrets, err)
+		return causef(phase, append(c.secrets, tok), err)
 	}
 	defer res.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
+	raw, err := io.ReadAll(io.LimitReader(res.Body, 64<<10))
+	if err != nil {
+		return causef(phase, append(c.secrets, tok), err)
+	}
 	if res.StatusCode != http.StatusOK {
 		return failf(phase, "http %d", res.StatusCode)
 	}
-	var ack struct {
-		Code *int   `json:"code"`
-		Msg  string `json:"msg"`
-	}
+	var ack fsAck
 	if err := json.Unmarshal(raw, &ack); err != nil {
 		return failf(phase, "响应不是有效 JSON")
 	}
-	if ack.Code == nil || *ack.Code != 0 {
-		return failf(phase, "服务返回错误 %s", clipRunes(ack.Msg, 80))
+	return ack.check(phase)
+}
+
+// post is the single in-thread reply transport shared by text replies and
+// interactive cards. One attempt; the caller's stable key derives the dedup
+// uuid so a redelivery of the same logical message never posts twice.
+func (c *fsClient) post(ctx context.Context, phase, rootID, key, msgType, content string) error {
+	if !validFsID(rootID) || key == "" {
+		return failf(phase, "非法的消息 ID")
 	}
-	return nil
+	payload, _ := json.Marshal(map[string]any{
+		"msg_type":        msgType,
+		"content":         content,
+		"reply_in_thread": true,
+		"uuid":            replyUUID(key),
+	})
+	return c.send(ctx, phase, http.MethodPost,
+		"/open-apis/im/v1/messages/"+url.PathEscape(rootID)+"/reply", payload)
+}
+
+// PATCH takes the clicked message ID, not the topic root.
+func (c *fsClient) patchCard(ctx context.Context, messageID string, card any) error {
+	raw, err := json.Marshal(card)
+	if err != nil {
+		return failf("feishu card patch", "卡片渲染失败")
+	}
+	if !validFsID(messageID) {
+		return failf("feishu card patch", "非法的消息 ID")
+	}
+	payload, _ := json.Marshal(map[string]any{"content": string(raw)})
+	return c.send(ctx, "feishu card patch", http.MethodPatch,
+		"/open-apis/im/v1/messages/"+url.PathEscape(messageID), payload)
 }
 
 // reply posts one in-thread text reply.

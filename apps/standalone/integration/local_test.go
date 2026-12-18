@@ -70,6 +70,15 @@ func TestLocalProjectDelivery(t *testing.T) {
 	if e != nil || j.Claim == "" {
 		t.Fatal(j, e)
 	}
+	if err := desk.Finish(ctx, j.Claim, featureResult(t, j)); err != nil {
+		t.Fatal(err)
+	}
+	verifyClosed(t, project, i.ID, archive, j.Branch)
+}
+
+func featureResult(t *testing.T, j p.Job) p.Result {
+	t.Helper()
+	project := j.Project
 	wt := t.TempDir()
 	git(t, project.Path, "worktree", "add", "-b", j.Branch, wt, j.Base)
 	if e := os.WriteFile(filepath.Join(wt, "feature.txt"), []byte("complete"), 0600); e != nil {
@@ -79,11 +88,7 @@ func TestLocalProjectDelivery(t *testing.T) {
 	git(t, wt, "commit", "-m", "feature")
 	head := git(t, wt, "rev-parse", "HEAD")
 	git(t, project.Path, "worktree", "remove", wt)
-	result := p.Result{Head: head, Status: "ready", Summary: "feature works", Evidence: "verified", Review: p.Review{Head: head, Base: j.Base, Digest: j.Digest, Message: "feature verified", Decision: "approve"}}
-	if err := desk.Finish(ctx, j.Claim, result); err != nil {
-		t.Fatal(err)
-	}
-	verifyClosed(t, project, i.ID, archive, j.Branch)
+	return p.Result{Head: head, Status: "ready", Summary: "feature works", Evidence: "verified", Review: p.Review{Head: head, Base: j.Base, Digest: j.Digest, Message: "feature verified", Decision: "approve"}}
 }
 func verifyClosed(t *testing.T, pr p.Project, issue, archive, branch string) {
 	t.Helper()

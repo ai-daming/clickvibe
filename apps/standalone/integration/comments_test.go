@@ -22,12 +22,21 @@ import (
 // public web, webhook and claim endpoints throughout the conversation.
 func TestFeishuIssueCommentsAcrossChannels(t *testing.T) {
 	pr := repo(t)
+	pr.Manual = true
 	desk, _ := open(t, pr, t.TempDir())
 	replies := make(chan string, 6)
 	fs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/open-apis/auth/v3/tenant_access_token/internal":
 			fmt.Fprint(w, `{"code":0,"tenant_access_token":"test","expire":3600}`)
+		case "/open-apis/im/v1/messages/om_resume", "/open-apis/im/v1/messages/om_approve":
+			var m struct{ Content string }
+			if r.Method != http.MethodPatch || json.NewDecoder(r.Body).Decode(&m) != nil || !json.Valid([]byte(m.Content)) {
+				t.Error("expected original card update")
+				return
+			}
+			replies <- filepath.Base(r.URL.Path) + ":" + m.Content
+			fmt.Fprint(w, `{"code":0}`)
 		case "/open-apis/im/v1/messages/topic/reply":
 			var m struct {
 				Content string
@@ -59,7 +68,7 @@ esac
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"'"$name"'","arguments":'"$args"'}}' "$CLICKVIBE_MCP" >/dev/null
 `)
 	ui, err := intake.New(desk, intake.Config{Model: model, Feishu: intake.FeishuConfig{
-		AppID: "app", AppSecret: "secret", VerificationToken: "verify", Project: pr.Name, BaseURL: fs.URL, AllowedUsers: []string{"uid"},
+		AppID: "app", AppSecret: "secret", VerificationToken: "verify", Project: pr.Name, BaseURL: fs.URL, AllowedUsers: []string{"uid"}, Approvers: []string{"uid"},
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -79,15 +88,17 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 			t.Fatal(r.Status)
 		}
 	}
-	receive := func(want string) {
+	receive := func(want string) string {
 		t.Helper()
 		select {
 		case got := <-replies:
 			if !strings.Contains(got, want) {
 				t.Fatalf("Feishu wanted %q, got %q", want, got)
 			}
+			return got
 		case <-time.After(15 * time.Second):
 			t.Fatal("Feishu reply timed out", want)
+			return ""
 		}
 	}
 	ctx := t.Context()
@@ -147,9 +158,55 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	receive("card:")
 	send("m3", "恢复，批准合并")
 	receive("正在等待你的答复")
-	receive("card:")
+	resume := receive("card:")
 	it, err := desk.Item(ctx, pr.Name, j.Issue.ID)
 	if err != nil || it.Status != "needs_input" {
+		t.Fatal(err, it)
+	}
+	// Drive the real signed buttons through the public webhook. A callback
+	// updates its own card, never the thread root or a second message.
+	click := func(card, action string) string {
+		t.Helper()
+		var doc struct {
+			Body struct {
+				Elements []struct {
+					Behaviors []struct{ Value json.RawMessage }
+				}
+			}
+		}
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(card, "card:")), &doc); err != nil {
+			t.Fatal(err)
+		}
+		value := doc.Body.Elements[0].Behaviors[0].Value
+		body := fmt.Sprintf(`{"schema":"2.0","header":{"event_id":"evt_%s","app_id":"app","token":"verify","event_type":"card.action.trigger"},"event":{"operator":{"open_id":"uid"},"context":{"open_chat_id":"group","open_message_id":"om_%s"},"action":{"value":%s}}}`, action, action, value)
+		res, err := http.Post(srv.URL+"/feishu/webhook", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		ack, err := io.ReadAll(res.Body)
+		if err != nil || res.StatusCode != 200 || !bytes.Contains(ack, []byte(`"type":"raw"`)) || bytes.Contains(ack, []byte(`"behaviors"`)) {
+			t.Fatalf("expected immediate non-actionable card, got %s %v", ack, err)
+		}
+		return receive("om_" + action + ":")
+	}
+	if result := click(resume, "resume"); !strings.Contains(result, "恢复") {
+		t.Fatal(result)
+	}
+	next, err := desk.Claim(ctx)
+	if err != nil || next.Issue.ID != j.Issue.ID || next.Claim == "" {
+		t.Fatal(err, next)
+	}
+	if err := desk.Finish(ctx, next.Claim, featureResult(t, next)); err != nil {
+		t.Fatal(err)
+	}
+	receive("等待批准")
+	result := click(receive("card:"), "approve")
+	if !strings.Contains(result, pr.Base) || !strings.Contains(result, "已合并") || !strings.Contains(result, "已完成") {
+		t.Fatal(result)
+	}
+	it, err = desk.Item(ctx, pr.Name, j.Issue.ID)
+	if err != nil || !it.Issue.Closed || !it.PR.Merged || git(t, pr.Path, "rev-parse", pr.Base) != it.PR.Head {
 		t.Fatal(err, it)
 	}
 	if b, err := os.ReadFile(calls); err != nil || strings.Count(string(b), "called") != 2 {

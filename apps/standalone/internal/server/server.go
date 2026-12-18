@@ -199,6 +199,7 @@ func (s *Server) item(n string, i p.Issue, d decision) p.Item {
 	x := p.Item{Project: n, Issue: i, Status: d.Hold, Detail: d.Detail}
 	if d.Delivery != nil {
 		x.PR = d.Delivery.PR
+		x.TargetBranch = s.projects[n].Base
 	}
 	key, started := s.ownership(n, i.ID)
 	switch {
@@ -302,8 +303,14 @@ func (s *Server) Claim(ctx context.Context) (p.Job, error) {
 			}
 			if d.Hold != "" {
 				if d.Delivery != nil && (d.Delivery.Pending != "" || d.Hold == "approval") {
+					receipt := d.Delivery.ApprovalMessage
 					if err := s.recover(ctx, pr, i, &d); err != nil {
 						failures = errors.Join(failures, err)
+					} else if receipt != "" && (d.Delivery == nil || d.Delivery.Pending == "") && d.Hold != "approval" {
+						// Reuse the normal delivery check. No separate card polling loop.
+						i.Closed = d.Hold == "closed"
+						it := s.item(n, i, d)
+						s.emit(it, p.Comment{Role: "server", ID: receipt, Text: it.Reply(), At: s.now().UTC()})
 					}
 				}
 				continue
@@ -453,6 +460,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			return e
 		}
 		d.Delivery.Authorized = true
+		d.Delivery.ApprovalMessage = a.RequestID
 		if err := s.land(ctx, pr, i, &d); err != nil {
 			return err
 		}
@@ -464,6 +472,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		if d.Delivery != nil {
 			d.Delivery.Pending = ""
 			d.Delivery.Authorized = false
+			d.Delivery.ApprovalMessage = ""
 		}
 		d.Hold = "paused"
 		if a.Action == "cancel" {
