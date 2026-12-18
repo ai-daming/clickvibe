@@ -21,6 +21,15 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 	defer h.delivery.Unlock()
 	var root string
 	h.eng.mu.Lock()
+	// A deferred approval result edits an existing message. Only its
+	// receiving hub has the original click in the persisted dedup records.
+	update := c.Role == "server" && c.ID != ""
+	if update {
+		if _, ok := h.eng.st.st.Events[fsDedupMid+c.ID]; !ok {
+			h.eng.mu.Unlock()
+			return
+		}
+	}
 	for _, conv := range h.eng.st.st.Convs {
 		if conv.Kind != "feishu" || conv.Project != project || conv.IssueID != issue || conv.Reused || conv.Root == "" {
 			continue
@@ -36,6 +45,16 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 	}
 	h.eng.mu.Unlock()
 	if root == "" {
+		return
+	}
+	if update {
+		b := cardBind{Root: root, Issue: issue, Head: it.PR.Head, Action: "approve"}
+		result := h.approvalResult(b, it, nil, nil)
+		if it.PR.Head == "" {
+			// The server withdrew the candidate for another pass by Lead.
+			result = cardResult{title: "#" + issue + " 已退回开发", body: protocol.Diagnostic(it.Detail), color: "orange"}
+		}
+		h.updateCard(b, c.ID, "finish-"+c.ID, result)
 		return
 	}
 
@@ -66,7 +85,7 @@ func (h *feishuHub) actions(ctx context.Context, root, key string, it protocol.I
 // Lifecycle notices stay in the original Web conversation. Lead replies
 // already come from the Issue itself.
 func (e *Engine) notifyWeb(it protocol.Item, c protocol.Comment) {
-	if c.Role != "server" {
+	if c.Role != "server" || c.ID != "" {
 		return
 	}
 	e.mu.Lock()

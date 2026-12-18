@@ -131,6 +131,7 @@ func (h *feishuHub) cardPayload(item protocol.Item, root string) (map[string]any
 	}
 	return map[string]any{
 		"schema": "2.0",
+		"config": map[string]any{"update_multi": true},
 		"header": map[string]any{
 			"title":    map[string]any{"tag": "plain_text", "content": line + " " + title},
 			"template": color,
@@ -218,7 +219,7 @@ func (h *feishuHub) reject(openID, chat string, b cardBind, text string) string 
 
 // handleCardAction answers one card.action.trigger callback: bounded parsing
 // and prechecks plus dedup run inline; the desk read and the action run
-// asynchronously under a fixed bound, reported once in the original topic.
+// asynchronously under a fixed bound and replace the original card.
 func (h *feishuHub) handleCardAction(ev *larkcallback.CardActionTriggerEvent) *larkcallback.CardActionTriggerResponse {
 	if ev == nil || ev.EventV2Base == nil || ev.EventV2Base.Header == nil || ev.Event == nil ||
 		ev.Event.Action == nil || ev.Event.Operator == nil || ev.Event.Context == nil {
@@ -255,28 +256,32 @@ func (h *feishuHub) handleCardAction(ev *larkcallback.CardActionTriggerEvent) *l
 	if !first {
 		return cardToast("error", "该卡片操作已提交过，请勿重复提交")
 	}
-	go h.runCardAction(b, text, hd.EventID)
-	return cardToast("success", "已受理，正在校验工单状态并执行")
+	resp := cardToast("success", "已受理，正在校验工单状态并执行")
+	resp.Card = &larkcallback.Card{Type: "raw", Data: processingCard(b)}
+	go h.runCardAction(b, text, hd.EventID, msgID)
+	return resp
 }
 
 // runCardAction re-reads the item, refuses a stale card, and only then
 // performs one explicit desk action with the expected status bound; the
-// server re-checks both at write time.
-func (h *feishuHub) runCardAction(b cardBind, text, eventID string) {
+// server re-checks both at write time. All outcomes update the same card.
+func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), fsCardTimeout)
 	defer cancel()
-	refuse := func(msg string) { h.cardNotice(b.Root, eventID, msg) }
+	fail := func(title, body string) {
+		h.updateCard(b, msgID, eventID, cardResult{title: title, body: body + " " + cardGuidance, color: "red"})
+	}
 	item, err := h.eng.desk.Item(ctx, b.Project, b.Issue)
 	if err != nil {
-		refuse("卡片操作未执行：读取工单失败，" + errMessage(causef("desk", h.secrets, err), h.secrets))
+		fail("#"+b.Issue+" 操作未执行", "读取工单失败，"+errMessage(err, h.secrets))
 		return
 	}
 	if item.Issue.Closed {
-		refuse("卡片操作未执行：工单已关闭")
+		fail("#"+b.Issue+" 操作未执行", "工单已关闭。")
 		return
 	}
 	if item.Status != b.Status {
-		refuse("操作未执行：工单当前为" + statusText(item.Status) + "，请通过最新状态对应的入口操作")
+		fail("#"+b.Issue+" 操作未执行", "工单当前为"+statusText(item.Status)+"，请通过最新状态对应的入口操作。")
 		return
 	}
 	a := protocol.Action{Project: b.Project, Issue: b.Issue, RequestID: "card-" + eventID, ExpectedStatus: b.Status, Action: b.Action, Text: text}
@@ -284,17 +289,36 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID string) {
 	// both the approve and the rework reply; older candidates carry no head.
 	if b.Status == "approval" {
 		if checkCandidate(item) != nil || item.PR.Head != b.Head {
-			refuse("操作未执行：候选已更新，请以最新卡片或 Web 工单操作为准")
+			fail("#"+b.Issue+" 操作未执行", "候选已更新，请以最新卡片或 Web 工单操作为准。")
 			return
 		}
 		a.Head = b.Head
 	}
-	if err := h.eng.Act(ctx, a); err != nil {
-		refuse("卡片操作失败：" + errMessage(err, h.secrets))
+	if b.Action == "approve" {
+		// The same approval can finish after CI, even across a restart.
+		a.RequestID = msgID
+	}
+	actErr := h.eng.Act(ctx, a)
+	if b.Action == "approve" {
+		// Serialize the readback and patch with any deferred CI result.
+		h.delivery.Lock()
+		defer h.delivery.Unlock()
+		it, readErr := h.eng.desk.Item(ctx, b.Project, b.Issue)
+		h.updateCard(b, msgID, eventID, h.approvalResult(b, it, actErr, readErr))
 		return
 	}
-	done := map[string]string{"resume": "已提交恢复请求。", "reply": "已提交补充要求。", "approve": "已批准当前候选。"}
-	h.cardNotice(b.Root, eventID, "#"+b.Issue+" "+done[b.Action])
+	if actErr != nil {
+		fail("#"+b.Issue+" 操作失败", errMessage(actErr, h.secrets))
+		return
+	}
+	done := "已提交恢复请求"
+	if b.Action == "reply" {
+		done = "已提交补充要求"
+		if b.Status == "approval" {
+			done += "，申请返工"
+		}
+	}
+	h.updateCard(b, msgID, eventID, cardResult{title: "#" + b.Issue + " " + done, body: "请在原话题查看后续进展。", color: "green"})
 }
 
 // cardNotice reports one outcome in the original topic under its own timeout.

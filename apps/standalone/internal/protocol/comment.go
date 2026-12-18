@@ -6,7 +6,8 @@ import (
 	"time"
 )
 
-// Comment is a message on the project's Issue. Native comments have no RequestID.
+// Native comments have no RequestID. For server notices, a non-empty ID
+// identifies an existing channel message to update in place.
 type Comment struct {
 	ID        string    `json:"id,omitempty"`
 	RequestID string    `json:"request_id,omitempty"`

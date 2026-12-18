@@ -152,6 +152,9 @@ type Item struct {
 	Status  string `json:"status"` // available,starting,running,blocked,needs_input,approval,closed,paused
 	Detail  string `json:"detail,omitempty"`
 	PR      PR     `json:"pr"`
+
+	// The configured destination for delivery notices. PR.Base is a commit.
+	TargetBranch string `json:"-"`
 }
 type Action struct {
 	ExpectedStatus string `json:"expected_status,omitempty"`
