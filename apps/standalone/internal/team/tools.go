@@ -49,10 +49,10 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 	switch role {
 	case "lead":
 		add("assign", "Delegate tasks to one or more workers in isolated checkouts. Supply the plan in spec if the project requires it.", "assignments", "spec?")
-		add("stop", "Withdraw work assigned to a worker.", "to", "summary?")
+		add("stop", "Stop a worker and withdraw its unintegrated result. Integrated code stays.", "to", "summary?")
 		add("wait", "Wait for a message or a worker result.")
-		add("integrate", "Integrate finished workers locally. Optionally select worker IDs. Review is still required.", "integrate?")
-		add("review", "Send the candidate to the independent Reviewer after checks. Optionally select workers to integrate first.", "integrate?", "summary?")
+		add("integrate", "Refresh the target branch and merge finished work. Select worker IDs, omit integrate for all finished work, or pass [] to sync only.", "integrate?")
+		add("review", "Run checks and independent review. Select finished workers to review now, or omit integrate to wait for all. Approval returns to you while other work is pending. Supply or update the plan in spec as needed.", "integrate?", "summary?", "spec?")
 		add("needs_input", "Request a decision from the human with the specific blocker.", "summary")
 		add("no_changes", "Report that the original target already satisfies the request.", "summary")
 	case "worker":

@@ -16,7 +16,15 @@ deliver them to teammates. The Lead decides how to split, integrate and rework
 the job within the configured capacity. A new task gets a branch off the latest project
 target when the Lead starts. A resumed task keeps its previous work. Both `cv_integrate` and `cv_review` refresh that
 branch and combine it with the selected work. Running Workers keep their
-own checkouts. Checks and review cover the resulting candidate.
+own checkouts. Pass an empty list to sync without consuming any results.
+Omit the list for all finished work on integration, or to wait for all on review.
+A selected subset can be reviewed while others work. Its approval goes back to
+the Lead when work is outstanding. The Lead can include or explicitly withdraw
+remaining work with `cv_stop` before final review. Reassigning the same Worker
+continues from its pending changes. A merge conflict returns to the Lead for
+resolution by a Worker. The Lead can supply or update a required plan on
+assignment or review. Repeated requests for evidence also go back to the Lead.
+There is no fixed turn count. Per-call timeouts and cancellation still apply.
 
 | Caller | Available tools |
 | --- | --- |

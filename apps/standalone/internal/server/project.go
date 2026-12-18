@@ -50,17 +50,19 @@ func git(ctx context.Context, dir string, input []byte, args ...string) (string,
 // Decisions live alongside Git, independently of logs, the daemon, or the
 // host's disposable index. update-ref guards against a second writer.
 type decision struct {
-	revision    string
-	LastFailure string    `json:"last_failure,omitempty"`
-	Hold        string    `json:"hold,omitempty"`
-	Detail      string    `json:"detail,omitempty"`
-	Feedback    string    `json:"feedback,omitempty"`
-	Partial     string    `json:"partial,omitempty"`
-	Branch      string    `json:"branch,omitempty"`
-	Delivery    *delivery `json:"delivery,omitempty"`
+	revision string
+	Hold     string    `json:"hold,omitempty"`
+	Detail   string    `json:"detail,omitempty"`
+	Feedback string    `json:"feedback,omitempty"`
+	Partial  string    `json:"partial,omitempty"`
+	Branch   string    `json:"branch,omitempty"`
+	Delivery *delivery `json:"delivery,omitempty"`
 }
 
 func policy(pr p.Project) string {
+	// Worker profiles and initial discovery do not govern delivery.
+	pr.WorkerProfiles = nil
+	pr.AllNewIssues = false
 	data, _ := json.Marshal(pr)
 	return hash(string(data))
 }

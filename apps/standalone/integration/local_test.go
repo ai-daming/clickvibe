@@ -170,7 +170,7 @@ echo 'I finished this turn.'
 test -f feature.txt && test -f docs.txt && test -f upstream.txt || exit 22
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_approve","arguments":{"summary":"verified both"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo 'I finished this turn.'
-`), MaxRounds: 5, MaxWorkers: 2, TimeoutSeconds: 10}
+`), MaxWorkers: 2, TimeoutSeconds: 10}
 	cfg := node.Config{Server: httpd.URL, Runtime: t.TempDir(), Models: models}
 	if err := node.Serve(ctx, cfg, "secret", "", true, team.Run); err != nil {
 		logs, _ := desk.Logs(ctx, pr.Name, i.ID)

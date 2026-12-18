@@ -53,7 +53,6 @@
       "-p"
     ],
     "max_workers": 2,
-    "max_rounds": 12,
     "timeout_seconds": 180
   }
 }

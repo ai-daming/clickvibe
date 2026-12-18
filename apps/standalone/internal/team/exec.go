@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -255,13 +256,6 @@ func (t *team) drain(id string) []msg {
 	return in
 }
 
-func (t *team) record(r *workResult) {
-	t.mu.Lock()
-	copyResult := *r
-	t.res[r.id] = &copyResult
-	t.mu.Unlock()
-}
-
 // flushInboxes logs any message left unanswered when the team finishes, so no
 // cross-team message silently disappears.
 func (t *team) flushInboxes(ctx context.Context) {
@@ -311,10 +305,7 @@ func (t *team) cleanup(ctx context.Context) {
 	}
 }
 
-// captureCommits stages all changes in the worker worktree (including
-// uncommitted ones), commits them if any, and returns the new commits oldest
-// first. Every returned commit is a descendant of base. No network, no
-// checkout of other branches.
+// A worker tip includes all its commits, including any conflict resolution.
 func captureCommits(ctx context.Context, repo, wt, base, id string) ([]string, error) {
 	ident := []string{"-c", "user.name=clickvibe", "-c", "user.email=clickvibe@local"}
 	if _, err := runCmd(ctx, append(append([]string{"git", "-C", wt}, ident...), "add", "-A"), wt, ""); err != nil {
@@ -329,25 +320,24 @@ func captureCommits(ctx context.Context, repo, wt, base, id string) ([]string, e
 			return nil, fmt.Errorf("phase commit: %v", err)
 		}
 	}
-	out, err := runCmd(ctx, []string{"git", "-C", wt, "rev-list", "--reverse", base + "..HEAD"}, wt, "")
+	head, err := revParse(ctx, wt, "HEAD")
 	if err != nil {
-		return nil, fmt.Errorf("phase rev-list: %v", err)
+		return nil, fmt.Errorf("phase head: %w", err)
 	}
-	fields := strings.Fields(out)
-	if len(fields) == 0 {
-		head, e := runCmd(ctx, []string{"git", "-C", wt, "rev-parse", "HEAD"}, wt, "")
-		if e != nil {
-			return nil, fmt.Errorf("phase head: %v", e)
-		}
-		if h := strings.TrimSpace(head); h != base {
-			return nil, fmt.Errorf("phase ancestry: head %s is not on base %s", short(h), short(base))
-		}
+	if head == base {
+		return nil, nil
 	}
-	return fields, nil
+	if ok, err := gitIsAncestor(ctx, repo, base, head); err != nil {
+		return nil, fmt.Errorf("phase ancestry: %w", err)
+	} else if !ok {
+		return nil, fmt.Errorf("phase ancestry: head %s is not on base %s", short(head), short(base))
+	}
+	return []string{head}, nil
 }
 
-// integrate cherry-picks the commits onto a detached base in a throwaway
-// worktree and returns the candidate SHA. Any conflict is a bounded failure.
+var errConflict = errors.New("merge conflict")
+
+// Merge in scratch space, leaving every original tip intact on conflict.
 func integrate(ctx context.Context, repo, dir, base string, commits []string) (string, error) {
 	wt := filepath.Join(dir, "integrate-"+hexID(3))
 	if _, err := runCmd(ctx, []string{"git", "-C", repo, "worktree", "add", "--detach", wt, base}, dir, ""); err != nil {
@@ -355,8 +345,11 @@ func integrate(ctx context.Context, repo, dir, base string, commits []string) (s
 	}
 	defer runCmd(ctx, []string{"git", "-C", repo, "worktree", "remove", "--force", wt}, dir, "")
 	for _, c := range commits {
-		if _, err := runCmd(ctx, []string{"git", "-C", wt, "-c", "user.name=clickvibe", "-c", "user.email=clickvibe@local", "cherry-pick", c}, wt, ""); err != nil {
-			return "", fmt.Errorf("phase integrate: cherry-pick %s conflicted: %v", short(c), err)
+		if out, err := runCmd(ctx, []string{"git", "-c", "user.name=clickvibe", "-c", "user.email=clickvibe@local", "-c", "commit.gpgsign=false", "merge", "--ff", "--no-edit", c}, wt, ""); err != nil {
+			if files, _ := runCmd(ctx, []string{"git", "diff", "--name-only", "--diff-filter=U"}, wt, ""); files != "" {
+				return "", fmt.Errorf("%w with %s in %s. Delegate resolution to a Worker and integrate the result", errConflict, c, redactSecrets(oneLine(files)))
+			}
+			return "", fmt.Errorf("phase integrate: merge %s: %w %s", short(c), err, redactSecrets(oneLine(out)))
 		}
 	}
 	out, err := runCmd(ctx, []string{"git", "-C", wt, "rev-parse", "HEAD"}, wt, "")

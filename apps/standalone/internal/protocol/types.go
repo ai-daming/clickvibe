@@ -131,7 +131,6 @@ type Models struct {
 	Worker         []string `json:"worker"`
 	Reviewer       []string `json:"reviewer"`
 	MaxWorkers     int      `json:"max_workers"`
-	MaxRounds      int      `json:"max_rounds"`
 	TimeoutSeconds int      `json:"timeout_seconds"`
 }
 type Item struct {

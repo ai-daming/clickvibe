@@ -60,9 +60,9 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	if e != nil {
 		return e
 	}
-	if digest(fresh) != j.Digest || s.eligible(ctx, pr, fresh) != nil {
+	if err := s.eligible(ctx, pr, fresh); err != nil {
 		_ = s.release(key)
-		return errors.New("submission: issue changed or blocked")
+		return fmt.Errorf("submission: %w", err)
 	}
 	base, e := h.Base(ctx)
 	if e != nil {
@@ -71,9 +71,13 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	if err := currentHead(ctx, pr, j.Branch, r.Head); err != nil {
 		return err
 	}
+	if digest(fresh) != j.Digest {
+		defer s.release(key)
+		return returnToLead(ctx, pr, i, &d, issueEdited)
+	}
 	if base != r.Review.Base {
 		defer s.release(key)
-		return continueOnBranch(ctx, pr, i, &d)
+		return returnToLead(ctx, pr, i, &d, targetMoved)
 	}
 	needsApproval, e := protected(ctx, pr, base, r.Head)
 	if e != nil {
@@ -98,7 +102,7 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	defer s.release(key)
 	published, e := h.Publish(ctx, i, j.Branch, r.Head, base, r.Summary)
 	if errors.Is(e, p.ErrBaseChanged) {
-		return continueOnBranch(ctx, pr, i, &d)
+		return returnToLead(ctx, pr, i, &d, targetMoved)
 	}
 	if e != nil {
 		actual, readErr := h.Lookup(ctx, i.ID, j.Branch)
@@ -167,11 +171,16 @@ func (s *Server) afterReview(ctx context.Context, pr p.Project, i p.Issue, d *de
 	return s.land(ctx, pr, i, d)
 }
 
+const (
+	targetMoved = "目标分支已推进，等待重新集成、测试和评审。"
+	issueEdited = "Issue 已更新。请对照最新需求检查任务分支，决定是否调整实现，已有成果可直接送审。"
+)
+
 // Keep the task branch, but never reuse approval of an earlier candidate.
-func continueOnBranch(ctx context.Context, pr p.Project, i p.Issue, d *decision) error {
+func returnToLead(ctx context.Context, pr p.Project, i p.Issue, d *decision, reason string) error {
 	d.Delivery = nil
 	d.Hold = ""
-	d.Detail = "目标分支已推进，等待重新集成、测试和评审。"
+	d.Detail = reason
 	if !strings.HasSuffix(d.Feedback, d.Detail) {
 		d.Feedback += "\n" + d.Detail
 	}
@@ -196,7 +205,7 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision)
 		return e
 	}
 	if digest(fresh) != x.Review.Digest {
-		return errors.New("delivery: issue changed")
+		return returnToLead(ctx, pr, i, d, issueEdited)
 	}
 	if e = s.eligible(ctx, pr, fresh); e != nil {
 		return e
@@ -206,7 +215,7 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision)
 		return e
 	}
 	if base != x.Review.Base {
-		return continueOnBranch(ctx, pr, i, d)
+		return returnToLead(ctx, pr, i, d, targetMoved)
 	}
 	actual, e := h.Lookup(ctx, i.ID, x.PR.Branch)
 	if e != nil {
@@ -229,7 +238,7 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision)
 	}
 	writeErr := h.Merge(ctx, x.PR)
 	if errors.Is(writeErr, p.ErrBaseChanged) {
-		return continueOnBranch(ctx, pr, i, d)
+		return returnToLead(ctx, pr, i, d, targetMoved)
 	}
 	// CIState is only returned before the adapter issues a merge.
 	var ci interface{ CIState() string }
@@ -239,13 +248,8 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision)
 		if ci.CIState() == "pending" {
 			x.Pending = "checks"
 			d.Hold = "blocked"
-		} else if ci.CIState() == "failed" && d.LastFailure != d.Detail {
-			// Preserve the branch, invalidate the authorization and give the
-			// next Lead the failure. Repeating it stops unattended cycling.
-			d.LastFailure = d.Detail
-			d.Feedback += "\n" + d.Detail
-			d.Hold = ""
-			x.Authorized = false
+		} else if ci.CIState() == "failed" {
+			return returnToLead(ctx, pr, i, d, d.Detail)
 		}
 		return d.save(ctx, pr, i.ID)
 	}
@@ -316,6 +320,9 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 			return s.afterMerge(ctx, pr, i, d)
 		}
 	}
+	if !actual.Merged && !actual.Closed && (x.Pending == "" || x.Pending == "publish") && digest(i) != x.Review.Digest {
+		return returnToLead(ctx, pr, i, d, issueEdited)
+	}
 	switch x.Pending {
 	case "checks":
 		return s.land(ctx, pr, i, d)
@@ -335,9 +342,6 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 		}
 		return s.afterReview(ctx, pr, i, d)
 	case "publish":
-		if digest(i) != x.Review.Digest {
-			return errors.New("publish: issue changed")
-		}
 		return s.review(ctx, pr, i, d, actual)
 	case "merge", "close":
 		if actual.ID == x.PR.ID && actual.Merged {

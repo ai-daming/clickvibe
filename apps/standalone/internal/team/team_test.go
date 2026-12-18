@@ -183,7 +183,7 @@ func TestHappyPathAssignReviewApprovePublish(t *testing.T) {
 		`{"name":"cv_approve","arguments":{"summary":"looks good"}}`,
 	})
 	sink := &memSink{repo: repo}
-	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, MaxWorkers: 2, MaxRounds: 5, TimeoutSeconds: 30}
+	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, MaxWorkers: 2, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base
 	job.Digest = "job-digest-1"
@@ -930,7 +930,7 @@ func TestReviewerSeesSpecBaseCandidateChecksRoster(t *testing.T) {
 	}
 }
 
-func TestReviewerWaitLoopReturnsNeedsInput(t *testing.T) {
+func TestRepeatedReviewerWaitGoesBackToLead(t *testing.T) {
 	repo := initRepo(t)
 	dir := t.TempDir()
 	base := headSHA(t, repo)
@@ -938,9 +938,9 @@ func TestReviewerWaitLoopReturnsNeedsInput(t *testing.T) {
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"a"}],"spec":"s"}}`,
 		`{"name":"cv_review","arguments":{}}`,
 		`{"name":"cv_review","arguments":{}}`,
+		`{"name":"cv_needs_input","arguments":{"summary":"Lead needs clarification"}}`,
 	})
-	worker := fakeModel(t, dir, "worker", `echo x > f.txt`, []string{"d"})
-	os.WriteFile(worker[0]+".lines", []byte(`{"name":"cv_done","arguments":{"summary":"did it"}}`), 0o644)
+	worker := fakeModel(t, dir, "worker", `echo x > f.txt`, []string{`{"name":"cv_done","arguments":{"summary":"did it"}}`})
 	reviewer := fakeModel(t, dir, "reviewer", "", []string{
 		`{"name":"cv_wait","arguments":{"summary":"hold"}}`,
 		`{"name":"cv_wait","arguments":{"summary":"hold again"}}`,
@@ -950,12 +950,14 @@ func TestReviewerWaitLoopReturnsNeedsInput(t *testing.T) {
 	job := baseJob(repo)
 	job.Base = base
 	job.Branch = "clickvibe/wait"
-	res, err := Run(context.Background(), job, models, dir, sink)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	res, err := Run(ctx, job, models, dir, sink)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if res.Status != "needs_input" || res.Summary != "hold again" {
-		t.Fatalf("second wait on same SHA must end the job with the reviewer summary, got %+v", res)
+	if res.Status != "needs_input" || res.Summary != "Lead needs clarification" || !sink.hasEvent("note", "reviewer wait: hold again") {
+		t.Fatalf("the Lead must receive the second wait and decide whether to stop, got %+v", res)
 	}
 	if hasPublish(sink) {
 		t.Fatalf("published despite reviewer wait")
@@ -1063,4 +1065,64 @@ func commitTree(t *testing.T, repo, parent, msg string) string {
 		t.Fatal(err)
 	}
 	return strings.TrimSpace(string(c))
+}
+
+func TestLongAgentDiscussion(t *testing.T) {
+	repo := initRepo(t)
+	dir := t.TempDir()
+	// Keep discussing past the old per-role and per-member caps.
+	discuss := func(count int, actions ...string) []string {
+		lines := make([]string, count)
+		for i := range lines {
+			lines[i] = `{"name":"cv_inbox","arguments":{}}`
+		}
+		return append(lines, actions...)
+	}
+	const review = `{"name":"cv_review","arguments":{}}`
+	lead := fakeModel(t, dir, "lead", "", discuss(40,
+		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"add a file"}],"spec":"s"}}`,
+		review, review, review))
+	worker := fakeModel(t, dir, "worker", "echo x > feature.txt", discuss(8,
+		`{"name":"cv_done","arguments":{"summary":"did it"}}`))
+	reviewer := fakeModel(t, dir, "reviewer", "", discuss(6,
+		`{"name":"cv_wait","arguments":{"summary":"hold"}}`,
+		`{"name":"cv_wait","arguments":{"summary":"hold again"}}`,
+		`{"name":"cv_approve","arguments":{"summary":"ok"}}`))
+	sink := &memSink{repo: repo}
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	job := baseJob(repo)
+	job.Base = headSHA(t, repo)
+	res, err := Run(ctx, job, protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer}, dir, sink)
+	if err != nil || res.Status != "ready" || res.Review.Decision != "approve" || res.Review.Head != res.Head || !hasPublish(sink) {
+		t.Fatalf("expected reviewed and published work after discussion: %+v, %v", res, err)
+	}
+	if !strings.Contains(res.Evidence, "feature.txt") {
+		t.Fatalf("missing worker evidence: %s", res.Evidence)
+	}
+}
+
+type cancelOnOutput struct {
+	*memSink
+	cancel context.CancelFunc
+}
+
+func (s cancelOnOutput) Log(ctx context.Context, e protocol.Event) error {
+	if e.Kind == "model_out" {
+		s.cancel()
+	}
+	return s.memSink.Log(ctx, e)
+}
+
+func TestIdleTurnHonorsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	sink := cancelOnOutput{&memSink{}, cancel}
+	dir := t.TempDir()
+	m := &member{id: "lead", role: "lead", argv: fakeModel(t, dir, "lead", "echo 'still thinking'; exit 0", nil)}
+	tm := &team{dir: dir, sink: sink, inbox: map[string][]msg{}}
+	out, err := tm.call(ctx, m, nil, "", "", false)
+	if err != context.Canceled || out.Action != "" || !sink.hasEvent("model_out", "still thinking") {
+		t.Fatalf("idle call ignored cancellation or lost the comment: %+v %v", out, err)
+	}
 }

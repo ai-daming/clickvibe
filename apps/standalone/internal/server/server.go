@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -72,7 +71,7 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 		if e = json.Unmarshal(data, &l); e != nil {
 			return nil, e
 		}
-		if pr, ok := s.projects[l.Job.Project.Name]; ok && reflect.DeepEqual(pr, l.Job.Project) && s.now().Before(l.Until) {
+		if pr, ok := s.projects[l.Job.Project.Name]; ok && policy(pr) == policy(l.Job.Project) && s.now().Before(l.Until) {
 			s.active[l.Job.Claim] = &l
 		}
 	}
@@ -263,14 +262,19 @@ func (s *Server) Claim(ctx context.Context) (p.Job, error) {
 				continue
 			}
 			delete(s.waits, hash(n, i.ID))
-			if err := s.eligible(ctx, pr, i); err != nil {
+			fresh, e := h.Get(ctx, i.ID)
+			if e != nil {
+				failures = errors.Join(failures, e)
+				continue
+			}
+			if err := s.eligible(ctx, pr, fresh); err != nil {
 				s.waits[hash(n, i.ID)] = Safe(err)
 				if !errors.Is(err, errBlocked) {
 					failures = errors.Join(failures, err)
 				}
 				continue
 			}
-			j, e := s.prepare(ctx, pr, i, d)
+			j, e := s.prepare(ctx, pr, fresh, d)
 			if e != nil {
 				failures = errors.Join(failures, e)
 				continue
@@ -325,13 +329,6 @@ func (s *Server) projectBase(ctx context.Context, pr p.Project) (string, error) 
 
 func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decision) (p.Job, error) {
 	h := s.hosts[pr.Name]
-	fresh, e := h.Get(ctx, i.ID)
-	if e != nil {
-		return p.Job{}, e
-	}
-	if !admits(pr, fresh) || digest(i) != digest(fresh) {
-		return p.Job{}, nil
-	}
 	base, e := s.projectBase(ctx, pr)
 	if e != nil {
 		return p.Job{}, e
@@ -361,7 +358,7 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 			return p.Job{}, e
 		}
 	}
-	return p.Job{PriorPR: old, Claim: token(), Project: pr, Issue: fresh, Digest: digest(fresh), Branch: b, Base: base, Head: head, Feedback: d.Feedback, Board: s.board}, nil
+	return p.Job{PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, Feedback: d.Feedback, Board: s.board}, nil
 }
 func (s *Server) Act(ctx context.Context, a p.Action) error {
 	s.mu.Lock()
@@ -427,9 +424,6 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			d.Hold = "approval"
 			d.Detail = d.Delivery.Summary
 			break
-		}
-		if a.Action == "reply" || a.Action == "resume" {
-			d.LastFailure = ""
 		}
 		if d.Delivery != nil && d.Delivery.PR.Merged && d.Partial != "" {
 			d.Branch = branch(i.ID + "-" + d.Delivery.PR.Head)

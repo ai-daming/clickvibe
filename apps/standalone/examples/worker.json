@@ -8,7 +8,6 @@
     "worker": ["codex", "exec", "--sandbox", "workspace-write", "-"],
     "reviewer": ["codex", "exec", "--sandbox", "read-only", "-"],
     "max_workers": 3,
-    "max_rounds": 12,
     "timeout_seconds": 1800
   }
 }

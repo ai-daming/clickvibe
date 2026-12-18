@@ -22,6 +22,7 @@ func TestUpdatedBaseKeepsPublishedHistory(t *testing.T) {
 	}
 	job := baseJob(repo)
 	job.Branch = "clickvibe/published"
+	job.Project.RequireSpec = true
 	run("checkout", "-b", job.Branch)
 	run("mv", "base.txt", "renamed.txt")
 	run("commit", "-m", "published")
@@ -30,10 +31,12 @@ func TestUpdatedBaseKeepsPublishedHistory(t *testing.T) {
 	run("commit", "--allow-empty", "-m", "advanced")
 	job.Base = headSHA(t, repo)
 	models := p.Models{
-		Lead:     fakeModel(t, dir, "lead", "", []string{`{"name":"cv_review","arguments":{}}`}),
+		Lead: fakeModel(t, dir, "lead", "", []string{
+			`{"name":"cv_review","arguments":{"spec":"keep the rename"}}`,
+			`{"name":"cv_needs_input","arguments":{"summary":"could not review saved work"}}`}),
 		Reviewer: fakeModel(t, dir, "review", "test -f renamed.txt || exit 3", []string{`{"name":"cv_approve","arguments":{"summary":"renamed"}}`})}
 	result, e := Run(t.Context(), job, models, dir, &memSink{repo: repo})
-	if e != nil || result.Status != "ready" {
+	if e != nil || result.Status != "ready" || result.Spec != "keep the rename" {
 		t.Fatal(e, result)
 	}
 	for _, sha := range []string{job.Base, job.Head} {
@@ -138,5 +141,61 @@ func TestLeadTracksBranchAtIntegration(t *testing.T) {
 	}
 	if _, err := os.Stat(models.Reviewer[0] + ".lines.in-2.md"); !os.IsNotExist(err) {
 		t.Fatal("failed sync also triggered review")
+	}
+}
+
+func TestLeadSyncWithoutAnyWorker(t *testing.T) {
+	repo, dir := initRepo(t), t.TempDir()
+	j := baseJob(repo)
+	j.Base = headSHA(t, repo)
+	if b, e := exec.Command("git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "advance").CombinedOutput(); e != nil {
+		t.Fatal(e, string(b))
+	}
+	lead := fakeModel(t, dir, "lead", `if [ "$n" = 2 ]; then test "$(git rev-parse HEAD)" = `+headSHA(t, repo)+` || exit 9; fi`, []string{
+		`{"name":"cv_integrate","arguments":{}}`,
+		`{"name":"cv_no_changes","arguments":{"summary":"already done"}}`})
+	r, e := Run(t.Context(), j, p.Models{Lead: lead}, dir, &memSink{repo: repo})
+	if e != nil || r.Status != "no_changes" {
+		t.Fatal(e, r)
+	}
+}
+
+func TestResumedConflictCanBeResolvedByTeam(t *testing.T) {
+	repo, dir := initRepo(t), t.TempDir()
+	j := baseJob(repo)
+	j.Branch = "clickvibe/resolve"
+	run := func(args ...string) {
+		t.Helper()
+		if b, e := exec.Command("git", append([]string{"-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"}, args...)...).CombinedOutput(); e != nil {
+			t.Fatal(e, string(b))
+		}
+	}
+	change := func(s string) string {
+		if e := os.WriteFile(filepath.Join(repo, "base.txt"), []byte(s+"\n"), 0644); e != nil {
+			t.Fatal(e)
+		}
+		run("commit", "-am", s)
+		return headSHA(t, repo)
+	}
+	run("checkout", "-b", j.Branch)
+	j.Head = change("candidate")
+	run("checkout", "main")
+	j.Base = change("upstream")
+	lead := fakeModel(t, dir, "lead", `if [ "$n" = 1 ]; then grep -qi conflict "$d.in-1.md" && grep -q `+j.Base+` "$d.in-1.md" || exit 10; fi`, []string{
+		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"resolve conflict"}]}}`,
+		`{"name":"cv_review","arguments":{}}`})
+	worker := fakeModel(t, dir, "worker", `
+grep -q candidate base.txt || exit 9
+git -c user.name=t -c user.email=t@t merge --no-commit `+j.Base+` || test -n "$(git ls-files -u)" || exit 10
+echo "candidate and upstream" >base.txt`, []string{`{"name":"cv_done","arguments":{"summary":"resolved"}}`})
+	reviewer := fakeModel(t, dir, "reviewer", `grep -q 'candidate and upstream' base.txt || exit 9`, []string{`{"name":"cv_approve","arguments":{"summary":"both kept"}}`})
+	r, e := Run(t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer}, dir, &memSink{repo: repo})
+	if e != nil || r.Status != "ready" || r.Review.Base != j.Base {
+		t.Fatal(e, r)
+	}
+	for _, sha := range []string{j.Head, j.Base} {
+		if ok, err := gitIsAncestor(t.Context(), repo, sha, r.Head); err != nil || !ok {
+			t.Fatal(err, sha, r.Head)
+		}
 	}
 }

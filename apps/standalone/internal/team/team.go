@@ -8,6 +8,7 @@ package team
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,12 +22,9 @@ import (
 )
 
 const (
-	textBound   = 8 << 10 // sink payload bound per event (except model logs)
-	histCap     = 24      // per-member context bound (lines)
-	workerTurns = 8       // model turns per worker session
-	reviewTurns = 6       // model turns per reviewer session
-	defRounds   = 12      // lead turns when MaxRounds is zero
-	defTimeout  = 10 * time.Minute
+	textBound  = 8 << 10 // sink payload bound per event (except model logs)
+	histCap    = 24      // per-member context bound (lines)
+	defTimeout = 10 * time.Minute
 )
 
 // modelLogChunk splits oversized model_in/model_out log events; the sink
@@ -60,7 +58,6 @@ type member struct {
 	argv     []string
 	wt       string
 	hist     []string
-	calls    int
 	stop     context.CancelFunc
 }
 
@@ -82,18 +79,16 @@ type team struct {
 	branch string
 	oldRef string // expected task branch tip before publication
 
-	mu       sync.Mutex
-	members  map[string]*member
-	inbox    map[string][]msg
-	busy     map[string]bool // member currently inside a model session
-	spec     string
-	specSet  bool
-	wts      []string
-	res      map[string]*workResult
-	order    []string
-	lastWait string // candidate SHA the reviewer already waited on
-	evSeq    int
-	logErr   error
+	mu      sync.Mutex
+	members map[string]*member
+	inbox   map[string][]msg
+	busy    map[string]bool // member currently inside a model session
+	spec    string
+	wts     []string
+	res     map[string]*workResult
+	order   []string
+	evSeq   int
+	logErr  error
 
 	wctx   context.Context
 	cancel context.CancelFunc
@@ -168,20 +163,19 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 		return protocol.Result{}, err
 	}
 	// A resumed candidate may predate this claim's target branch.
-	if job.Head != "" {
-		t.base, err = t.settleBase(ctx, job.Head, job.Base)
-		if err != nil {
+	if job.Head != "" && job.Base != "" && job.Head != job.Base {
+		head, err := integrate(ctx, t.repo, t.dir, job.Head, []string{job.Base})
+		switch {
+		case errors.Is(err, errConflict):
+			t.note("lead", err.Error())
+		case err != nil:
 			return protocol.Result{}, t.failf(ctx, "team", "%v", err)
-		}
-		if t.base != job.Head {
-			if err := t.logf(ctx, "team", "system", "candidate", "", t.base); err != nil {
+		case head != job.Head:
+			t.base = head
+			if err := t.logf(ctx, "team", "system", "candidate", "", head); err != nil {
 				return protocol.Result{}, err
 			}
 		}
-	}
-	rounds := models.MaxRounds
-	if rounds <= 0 {
-		rounds = defRounds
 	}
 	if len(models.Lead) == 0 {
 		return protocol.Result{}, t.failf(ctx, "lead", "no lead model configured")
@@ -195,7 +189,7 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 	t.mu.Lock()
 	t.members["lead"] = lead
 	t.mu.Unlock()
-	for turn := 0; turn < rounds; turn++ {
+	for {
 		prior, e := revParse(ctx, lead.wt, "HEAD")
 		if e != nil {
 			return protocol.Result{}, e
@@ -205,6 +199,15 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 		if err != nil {
 			return protocol.Result{}, t.failf(ctx, "lead", "lead turn: %v", err)
 		}
+		if strings.TrimSpace(out.Spec) != "" {
+			t.mu.Lock()
+			t.spec = out.Spec
+			t.mu.Unlock()
+		}
+		if out.Action == "review" && t.job.Project.RequireSpec && t.spec == "" {
+			t.note("lead", "Supply the required implementation plan in the spec argument of cv_review.")
+			continue
+		}
 		switch out.Action {
 		case "assign":
 			if err := t.assign(ctx, out); err != nil {
@@ -213,15 +216,21 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 		case "stop":
 			t.mu.Lock()
 			member := t.members[out.To]
-			if member != nil && member.role == "worker" && member.stop != nil {
-				member.stop()
+			if member != nil && member.role == "worker" {
+				if t.busy[out.To] && member.stop != nil {
+					member.stop()
+					member.stop = nil
+				}
+				if r := t.res[out.To]; r != nil && len(r.commits) > 0 {
+					delete(t.res, out.To)
+				}
 			}
 			t.mu.Unlock()
 			t.logf(ctx, "lead", "lead", "stop", out.To, out.Summary)
 		case "wait":
 			t.waitEvent(ctx)
 		case "integrate", "review":
-			if out.Action == "review" {
+			if out.Action == "review" && out.Integrate == nil {
 				t.waitAll(ctx)
 			}
 			res, done, err := t.integrateResults(ctx, out)
@@ -246,31 +255,6 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 
 		}
 	}
-	return protocol.Result{}, t.failf(ctx, "lead", "lead exceeded max rounds (%d)", rounds)
-}
-
-// Keep the published candidate in the history so rework can be pushed
-// without rewriting anyone's branch.
-func (t *team) settleBase(ctx context.Context, head, target string) (string, error) {
-	if head == target || target == "" {
-		return head, nil
-	}
-	if ok, err := gitIsAncestor(ctx, t.repo, target, head); err != nil {
-		return "", fmt.Errorf("phase settle-ancestor: %v", err)
-	} else if ok {
-		return head, nil
-	}
-	wt, err := t.worktree(ctx, head, "synchronize")
-	if err != nil {
-		return "", err
-	}
-	if out, err := runCmd(ctx, []string{"git", "-c", "user.name=ClickVibe", "-c", "user.email=clickvibe@local", "-c", "commit.gpgsign=false", "merge", "--no-edit", target}, wt, ""); err != nil {
-		if strings.Contains(out, "CONFLICT") {
-			return "", fmt.Errorf("target conflict: %s", redactSecrets(oneLine(out)))
-		}
-		return "", fmt.Errorf("merge latest target into candidate: %w", err)
-	}
-	return revParse(ctx, wt, "HEAD")
 }
 
 func validWorkerID(id string) bool {
@@ -297,17 +281,6 @@ func validWorkerID(id string) bool {
 func (t *team) assign(ctx context.Context, out operation) error {
 	if len(out.Assignments) == 0 {
 		t.note("lead", "no assignments given")
-		return nil
-	}
-	t.mu.Lock()
-	if !t.specSet && strings.TrimSpace(out.Spec) != "" {
-		t.spec = out.Spec
-		t.specSet = true
-	}
-	missing := t.job.Project.RequireSpec && !t.specSet
-	t.mu.Unlock()
-	if missing {
-		t.note("lead", "spec is required on the first assignment")
 		return nil
 	}
 	if len(t.models.Worker) == 0 {
@@ -350,10 +323,9 @@ func (t *team) assign(ctx context.Context, out operation) error {
 		}
 		t.busy[a.ID] = true
 		t.active++
-		delete(t.res, a.ID)
+		prior := t.res[a.ID]
 		m, ok := t.members[a.ID]
-		if ok { // rework starts from the current integrated base
-			m.calls = 0
+		if ok {
 			m.hist = nil
 		} else {
 			m = &member{id: a.ID, role: "worker", argv: t.models.Worker}
@@ -361,7 +333,18 @@ func (t *team) assign(ctx context.Context, out operation) error {
 			t.order = append(t.order, a.ID)
 		}
 		t.mu.Unlock()
-		wt, err := t.worktree(ctx, baseSnap, a.ID)
+		// Keep pending work private to this worker until the Lead integrates it.
+		// Capture against baseSnap so the result includes both rounds of edits.
+		start := baseSnap
+		if prior != nil && len(prior.commits) > 0 {
+			var err error
+			start, err = integrate(ctx, t.repo, t.dir, baseSnap, prior.commits)
+			if err != nil {
+				t.finishWorker(ctx, &workResult{id: a.ID, base: baseSnap, err: fmt.Errorf("resume earlier edits: %w", err)})
+				continue
+			}
+		}
+		wt, err := t.worktree(ctx, start, a.ID)
 		if err != nil {
 			r := &workResult{id: a.ID, base: baseSnap, err: fmt.Errorf("worktree: %v", err)}
 			t.finishWorker(ctx, r)
@@ -393,8 +376,16 @@ func (t *team) assign(ctx context.Context, out operation) error {
 
 // finishWorker reports one worker outcome to the Lead and emits a wakeup.
 func (t *team) finishWorker(ctx context.Context, r *workResult) {
-	t.record(r)
 	t.mu.Lock()
+	// Stop can race a completed model call while the worker records its commit.
+	if m := t.members[r.id]; m != nil && m.stop == nil && r.err == nil {
+		r.err, r.commits = context.Canceled, nil
+	}
+	// A failed retry must not erase the last completed changes.
+	if prior := t.res[r.id]; r.err == nil || prior == nil || len(prior.commits) == 0 {
+		copyResult := *r
+		t.res[r.id] = &copyResult
+	}
 	delete(t.busy, r.id)
 	t.mu.Unlock()
 	if r.err != nil {
@@ -454,11 +445,11 @@ func (t *team) waitAll(ctx context.Context) {
 func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Result, bool, error) {
 	t.mu.Lock()
 	var ids []string
-	if len(out.Integrate) > 0 {
+	if out.Integrate != nil {
 		ids = out.Integrate
 	} else {
 		for _, id := range t.order {
-			if r := t.res[id]; r != nil && r.err == nil && len(r.commits) > 0 {
+			if r := t.res[id]; !t.busy[id] && r != nil && r.err == nil && len(r.commits) > 0 {
 				ids = append(ids, id)
 			}
 		}
@@ -476,11 +467,6 @@ func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Re
 		all = append(all, r.commits...)
 	}
 
-	if len(all) == 0 && (head == t.job.Base || out.Action != "review") {
-		t.note("lead", "no completed commits to integrate")
-		return protocol.Result{}, false, nil
-	}
-
 	// A previous integration can need a refresh even with no new results.
 	target, err := t.sink.Base(ctx)
 	if err != nil {
@@ -491,15 +477,9 @@ func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Re
 		t.note("lead", "read project target failed: empty revision")
 		return protocol.Result{}, false, nil
 	}
-	cand := head
-	if head == t.job.Base {
-		cand = target
-	} else if target != t.job.Base {
-		cand, err = t.settleBase(ctx, head, target)
-	}
-	if err == nil && len(all) > 0 {
-		cand, err = integrate(ctx, t.repo, t.dir, cand, all)
-	}
+	// A Worker may already have resolved a conflict against the target.
+	// Include that resolution before trying the target again.
+	cand, err := integrate(ctx, t.repo, t.dir, head, append(all, target))
 	if err != nil {
 		t.note("lead", fmt.Sprintf("integrate failed: %v", err))
 		return protocol.Result{}, false, nil
@@ -520,16 +500,20 @@ func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Re
 		return protocol.Result{}, false, err
 	}
 	if out.Action == "review" {
+		if err := t.ensureNetChange(ctx, cand); err != nil {
+			t.note("lead", err.Error())
+			return protocol.Result{}, false, nil
+		}
 		return t.reviewCandidate(ctx, cand)
 	}
-	t.note("lead", fmt.Sprintf("integrated %s locally; new base %s. Request review when ready to deliver.", strings.Join(ids, ","), short(cand)))
+	t.note("lead", fmt.Sprintf("synced target %s, local candidate %s. Request review when ready to deliver.", short(target), short(cand)))
 	return protocol.Result{}, false, nil
 }
 
 func (t *team) result(id string) *workResult {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if r := t.res[id]; r != nil {
+	if r := t.res[id]; !t.busy[id] && r != nil {
 		v := *r
 		return &v
 	}
@@ -544,14 +528,13 @@ func (t *team) runWorker(ctx context.Context, a assignment, m *member, base stri
 		}
 		t.finishWorker(ctx, res)
 	}()
-	for turn := 0; turn < workerTurns; turn++ {
+	for {
 		out, err := t.call(ctx, m, t.drain(m.id), a.Task, "", false)
 		if err != nil {
 			res.err = fmt.Errorf("model: %v", err)
 			return
 		}
-		switch out.Action {
-		case "done":
+		if out.Action == "done" {
 			commits, err := captureCommits(ctx, t.repo, m.wt, base, m.id)
 			if err != nil {
 				res.err = err
@@ -560,10 +543,23 @@ func (t *team) runWorker(ctx context.Context, a assignment, m *member, base stri
 			res.summary, res.commits = out.Summary, commits
 			t.logf(ctx, m.id, "worker", "done", "", out.Summary)
 			return
-
 		}
 	}
-	res.err = fmt.Errorf("worker exceeded %d turns", workerTurns)
+}
+
+// A partial approval covers only the integrated candidate.
+func (t *team) outstanding() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.active > 0 {
+		return true
+	}
+	for _, r := range t.res {
+		if len(r.commits) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // reviewCandidate runs the project checks on the candidate and asks the
@@ -594,7 +590,7 @@ func (t *team) reviewCandidate(ctx context.Context, cand string) (protocol.Resul
 		t.note("lead", fmt.Sprintf("checks failed on candidate %s: %v", short(cand), err))
 		return protocol.Result{}, false, nil
 	}
-	for turn := 0; turn < reviewTurns; turn++ {
+	for {
 		o, err := t.call(ctx, rev, t.drain(rev.id), "", cand, false)
 		if err != nil {
 			return protocol.Result{}, false, t.failf(ctx, "review", "reviewer turn: %v", err)
@@ -604,8 +600,8 @@ func (t *team) reviewCandidate(ctx context.Context, cand string) (protocol.Resul
 			if err := t.verifyCandidate(wt, cand); err != nil {
 				return protocol.Result{}, false, t.failf(ctx, "review", "candidate changed during review: %v", err)
 			}
-			if err := t.ensureNetChange(ctx, cand); err != nil {
-				t.note("lead", err.Error())
+			if t.outstanding() {
+				t.note("lead", fmt.Sprintf("Reviewer approved %s: %s. Other work is active or not integrated. Include it or withdraw it with cv_stop before final review.", short(cand), o.Summary))
 				return protocol.Result{}, false, nil
 			}
 			res, err := t.publish(ctx, t.job.Base, cand, o.Summary)
@@ -615,27 +611,11 @@ func (t *team) reviewCandidate(ctx context.Context, cand string) (protocol.Resul
 			return res, true, nil
 		case "changes", "wait":
 			t.logf(ctx, rev.id, "reviewer", "decision", "", o.Action+": "+o.Summary)
-			if o.Action == "wait" {
-				t.mu.Lock()
-				same := t.lastWait == cand
-				t.lastWait = cand
-				t.mu.Unlock()
-				if same {
-					// A repeated wait on the same candidate is a dead end:
-					// stop and surface the reviewer summary as needs_input.
-					if err := t.logf(ctx, rev.id, "reviewer", "decision", "", "wait repeated on "+short(cand)); err != nil {
-						return protocol.Result{}, false, err
-					}
-					return protocol.Result{Status: "needs_input", Summary: o.Summary, Spec: t.spec}, true, nil
-				}
-			}
 			t.note("lead", fmt.Sprintf("reviewer %s: %s", o.Action, o.Summary))
 			return protocol.Result{}, false, nil
 
 		}
 	}
-	t.note("lead", fmt.Sprintf("reviewer exceeded %d turns", reviewTurns))
-	return protocol.Result{}, false, nil
 }
 
 // ensureNetChange refuses to publish a candidate whose tree is identical to
@@ -717,13 +697,6 @@ func (t *team) queueMessage(ctx context.Context, from, to, text string) {
 // ---- model invocation ----
 
 func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand string, reply bool) (operation, error) {
-	t.mu.Lock()
-	m.calls++
-	calls := m.calls
-	t.mu.Unlock()
-	if calls > 40 {
-		return operation{}, fmt.Errorf("member %s exceeded call cap", m.id)
-	}
 	t.mu.Lock()
 	base, target, spec := t.base, t.job.Base, t.spec
 	roster := append([]string(nil), t.order...)
@@ -858,7 +831,8 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	if m.wt != "" {
 		dir = m.wt // every member with a worktree runs inside it
 	}
-	out, stdout, err := newSession(cctx, t, m, reply).run(dir, in)
+	session := newSession(cctx, t, m, reply)
+	out, stdout, err := session.run(dir, in)
 	cancel()
 	// model_out is logged even when the call failed; full contents.
 	if logErr := t.logModel(ctx, m.id, m.role, "model_out", stdout); logErr != nil {
@@ -868,5 +842,13 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		return operation{}, fmt.Errorf("phase model-call: %v", err)
 	}
 	t.remember(m, fmt.Sprintf("%s: %s", m.role, oneLine(stdout)))
+	// A comment or rejected tool may be retried, but never in a hot loop.
+	if !reply && !session.used {
+		select {
+		case <-ctx.Done():
+			return operation{}, ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 	return out, nil
 }

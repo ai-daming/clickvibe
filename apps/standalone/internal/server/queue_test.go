@@ -29,7 +29,7 @@ func TestPolicyRefreshWhileWaiting(t *testing.T) {
 		t.Fatal(e, items)
 	}
 }
-func TestFailedChecksReturnToLeadOnce(t *testing.T) {
+func TestFailedChecksReturnToLeadAfterRework(t *testing.T) {
 	s, f, _, _ := setup(t, false)
 	gate := &gated{fixture: f, state: "failed"}
 	s.hosts["demo"] = gate
@@ -41,7 +41,7 @@ func TestFailedChecksReturnToLeadOnce(t *testing.T) {
 	if e != nil || next.Claim == "" || next.Head != r.Head || !strings.Contains(next.Feedback, "failed") {
 		t.Fatal(e, next)
 	}
-	// A second identical hosted failure requires a concrete intervention.
+	// The same check can still fail after a new commit. Let Lead decide how to proceed.
 	newHead := gitTest(t, next.Project.Path, "commit-tree", gitTest(t, next.Project.Path, "rev-parse", "HEAD^{tree}"), "-p", r.Head, "-m", "rework")
 	gitTest(t, next.Project.Path, "update-ref", "refs/heads/"+j.Branch, newHead)
 	r.Review.Head = newHead
@@ -49,7 +49,7 @@ func TestFailedChecksReturnToLeadOnce(t *testing.T) {
 	if e := s.Finish(t.Context(), next.Claim, r); e != nil {
 		t.Fatal(e)
 	}
-	if attempt, e := s.Claim(t.Context()); e != nil || attempt.Claim != "" || f.merges != 0 {
+	if attempt, e := s.Claim(t.Context()); e != nil || attempt.Claim == "" || attempt.Head != newHead || !strings.Contains(attempt.Feedback, "failed") || f.merges != 0 || f.closes != 0 {
 		t.Fatal(attempt, e)
 	}
 }

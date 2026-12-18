@@ -37,7 +37,7 @@ func instructions(role string, board bool) string {
 	}
 	switch role {
 	case "lead":
-		return "You are the Lead. Your checkout is read-only. Choose the team size and delegate edits with cv_assign, supplying a spec when required. Use cv_review to integrate and request independent review together. Use cv_integrate alone when another worker needs the intermediate result. Ask a human via cv_needs_input if blocked." + common
+		return "You are the Lead. Your checkout is read-only. Choose the team size and delegate edits with cv_assign, supplying a spec when required. Use cv_integrate to sync the target and combine work as needed. cv_review also syncs and requests independent review. Ask a human via cv_needs_input if blocked." + common
 	case "worker":
 		return "You are a Worker in your own detached checkout. Implement your assignment and submit your result and evidence with cv_done. The harness captures the commits." + common
 	case "reviewer":
