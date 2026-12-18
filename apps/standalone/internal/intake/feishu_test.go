@@ -329,35 +329,27 @@ func TestFeishuDraftConfirmHTTP(t *testing.T) {
 	if req.rootID != "om-c1" {
 		t.Fatalf("p2p reply must target the message itself, got %q", req.rootID)
 	}
-	if !strings.Contains(req.text, "修复登录超时") || !strings.Contains(req.text, "确认 v1") {
+	if !strings.Contains(req.text, "修复登录超时") || !strings.Contains(req.text, "可以继续讨论") {
 		t.Fatalf("draft reply missing draft or confirm hint: %q", req.text)
 	}
-	// Explicit-version confirm creates the issue via real desk.Create.
-	if res, _ := ft.postEvent(fsMsgBody("evt-c2", "om-c2", "", "oc-c", "p2p", "user", fsOIDA, "确认 v1")); res != 200 {
+	// The model identifies consent. The server supplies the actual draft.
+	ft.eng.model.argv = toolCLI(t, "cv_use_draft", "{}", true)
+	if res, _ := ft.postEvent(fsMsgBody("evt-c2", "om-c2", "", "oc-c", "p2p", "user", fsOIDA, "就按刚才这个做吧")); res != 200 {
 		t.Fatalf("confirm message: %d", res)
 	}
 	req = ft.feishu.waitReply(t)
-	if !strings.Contains(req.text, "已建单") {
+	if !strings.Contains(req.text, "已创建 Issue") {
 		t.Fatalf("confirm reply: %q", req.text)
 	}
 	if createCalls != 1 || len(ft.desk.created) != 1 || ft.desk.created[0].Title != "修复登录超时" {
 		t.Fatalf("create calls %d, created %+v", createCalls, ft.desk.created)
 	}
-	// Confirming the same version again never creates a second issue.
-	if res, _ := ft.postEvent(fsMsgBody("evt-c3", "om-c3", "", "oc-c", "p2p", "user", fsOIDA, "确认 v1")); res != 200 {
-		t.Fatalf("re-confirm message: %d", res)
-	}
+	// A subsequent message cannot submit the same draft again.
+	ft.desk.addItem("demo", protocol.Item{Issue: ft.desk.created[0], Status: "running"})
+	ft.postEvent(fsMsgBody("evt-c3", "om-c3", "", "oc-c", "p2p", "user", fsOIDA, "就按刚才这个做吧"))
 	req = ft.feishu.waitReply(t)
-	if !strings.Contains(req.text, "已建单") || createCalls != 1 {
-		t.Fatalf("re-confirm must be idempotent: reply %q, creates %d", req.text, createCalls)
-	}
-	// Confirming without a version is refused and lists the versions.
-	if res, _ := ft.postEvent(fsMsgBody("evt-c4", "om-c4", "", "oc-c", "p2p", "user", fsOIDA, "确认")); res != 200 {
-		t.Fatalf("bare confirm message: %d", res)
-	}
-	req = ft.feishu.waitReply(t)
-	if !strings.Contains(req.text, "v1") {
-		t.Fatalf("bare confirm must name the available version: %q", req.text)
+	if !strings.Contains(req.text, "只是讨论") || createCalls != 1 || len(ft.desk.acts) > 0 {
+		t.Fatal(req.text, createCalls, ft.desk.acts)
 	}
 }
 
@@ -382,16 +374,16 @@ func TestFeishuLongDraftSegments(t *testing.T) {
 		if !ok {
 			t.Fatalf("segment missing draft header: %q", req.text)
 		}
-		if strings.Contains(req.text, "确认 v1") {
+		if strings.Contains(req.text, "可以继续讨论") {
 			var found bool
-			body, found = strings.CutSuffix(body, "\n可以继续讨论，或直接说可以开工。要按预览原文建单，可回复「确认 v1」。")
+			body, found = strings.CutSuffix(body, "\n可以继续讨论，确定后直接告诉我是否开工。")
 			if !found {
-				t.Fatal("final segment must offer natural discussion and exact-version confirmation")
+				t.Fatal("final segment must offer natural discussion and confirmation")
 			}
 		}
 		joined.WriteString(body)
 		segments++
-		if strings.Contains(req.text, "确认 v1") {
+		if strings.Contains(req.text, "可以继续讨论") {
 			break
 		}
 		if segments > 20 {
@@ -456,36 +448,31 @@ func TestFeishuApproveAuthAndExactHead(t *testing.T) {
 			PR:     protocol.PR{Branch: "cv/demo-1", Head: "abc123fullhead", Base: "base1"},
 		})
 	})
-	// Status lists the pending candidate with its full head even when the
-	// sender is a plain allowed user with no bound conversation.
-	ft.postEvent(fsMsgBody("evt-a1", "om-a1", "", "oc-a", "p2p", "user", fsOIDA, "状态"))
+	// A status question is answered by the agent with actual project context.
+	ft.eng.model.argv = []string{"/bin/sh", "-c", `case "$(cat)" in *demo-1*abc123fullhead*) echo "demo-1 在等你审核";; *) exit 5;; esac`}
+	ft.postEvent(fsMsgBody("evt-a1", "om-a1", "", "oc-a", "p2p", "user", fsOIDA, "有什么待批的吗？"))
+	if req := ft.feishu.waitReply(t); !strings.Contains(req.text, "demo-1 在等你审核") {
+		t.Fatal(req.text)
+	}
+	ft.eng.model.argv = toolCLI(t, "cv_issue_action", `{"action":"approve","issue":"demo-1"}`, true)
+	ft.postEvent(fsMsgBody("evt-a2", "om-a2", "", "oc-a", "p2p", "user", fsOIDA, "我觉得 demo-1 可以合入了"))
+	if req := ft.feishu.waitReply(t); strings.Contains(req.text, "已批准") || len(ft.desk.acts) != 0 {
+		t.Fatal(req.text, ft.desk.acts)
+	}
+	// If a new candidate appears during the discussion, the original
+	// candidate is never silently substituted by the server.
+	items, _ := ft.desk.Items(t.Context(), "demo")
+	items[0].PR.Head = "stalehead"
+	c := &conversation{Project: "demo"}
+	a := newChatActions(c, 0, items, true)
+	a.request = protocol.Action{Action: "approve", Issue: "demo-1"}
+	if _, err := a.apply(t.Context(), ft.eng, c, "确认合入 demo-1"); err == nil || len(ft.desk.acts) != 0 {
+		t.Fatal(err, ft.desk.acts)
+	}
+	ft.postEvent(fsMsgBody("evt-a4", "om-a4", "", "oc-a", "p2p", "user", fsOIDApp, "把 demo-1 当前的改动合进去吧"))
 	req := ft.feishu.waitReply(t)
-	if !strings.Contains(req.text, "demo-1") || !strings.Contains(req.text, "abc123fullhead") {
-		t.Fatalf("status must list pending id and full head: %q", req.text)
-	}
-	// A non-approver can never approve.
-	ft.postEvent(fsMsgBody("evt-a2", "om-a2", "", "oc-a", "p2p", "user", fsOIDA, "批准 demo-1 abc123fullhead"))
-	req = ft.feishu.waitReply(t)
-	if !strings.Contains(req.text, "审批人名单") {
-		t.Fatalf("non-approver must be rejected: %q", req.text)
-	}
-	// The approver with a stale/wrong head is rejected without acting.
-	ft.postEvent(fsMsgBody("evt-a3", "om-a3", "", "oc-a", "p2p", "user", fsOIDApp, "批准 demo-1 stalehead"))
-	req = ft.feishu.waitReply(t)
-	if !strings.Contains(req.text, "不一致") {
-		t.Fatalf("wrong head must be rejected: %q", req.text)
-	}
-	if len(ft.desk.acts) != 0 {
-		t.Fatalf("no approve action may run on a mismatched head, got %+v", ft.desk.acts)
-	}
-	// Exact issue id and exact full head approve.
-	ft.postEvent(fsMsgBody("evt-a4", "om-a4", "", "oc-a", "p2p", "user", fsOIDApp, "批准 demo-1 abc123fullhead"))
-	req = ft.feishu.waitReply(t)
-	if !strings.Contains(req.text, "已批准") {
-		t.Fatalf("exact approve must succeed: %q", req.text)
-	}
-	if len(ft.desk.acts) != 1 || ft.desk.acts[0].Action != "approve" || ft.desk.acts[0].Head != "abc123fullhead" {
-		t.Fatalf("approve act: %+v", ft.desk.acts)
+	if !strings.Contains(req.text, "已批准") || len(ft.desk.acts) != 1 || ft.desk.acts[0].Action != "approve" || ft.desk.acts[0].Head != "abc123fullhead" {
+		t.Fatal(req.text, ft.desk.acts)
 	}
 }
 
@@ -522,18 +509,18 @@ func TestFeishuReplyFailureRedacted(t *testing.T) {
 // ---- reuse blocks controlling someone else's issue ----
 
 func TestFeishuReuseBlocksControl(t *testing.T) {
-	ft := newFeishuTest(t, `{"title":"修复登录超时","body":"## Goal"}`, func(d *mockDesk) {
+	ft := newFeishuTest(t, `{"title":"修复登录超时","body":"## Goal","duplicates":["d1"]}`, func(d *mockDesk) {
 		d.addItem("demo", protocol.Item{Issue: protocol.Issue{ID: "d1", Title: "登录超时修复记录"}})
 	})
 	if res, _ := ft.postEvent(fsMsgBody("evt-r1", "om-r1", "", "oc-r", "p2p", "user", fsOIDA, "登录超时需要修复")); res != 200 {
 		t.Fatalf("draft message: %d", res)
 	}
 	req := ft.feishu.waitReply(t)
-	if !strings.Contains(req.text, "d1") || !strings.Contains(req.text, "沿用 v1") {
+	if !strings.Contains(req.text, "d1") || !strings.Contains(req.text, "沿用已有工单") {
 		t.Fatalf("draft must flag the similar issue: %q", req.text)
 	}
-	// 沿用 with a version and the flagged issue id adopts it without creating.
-	if res, _ := ft.postEvent(fsMsgBody("evt-r2", "om-r2", "", "oc-r", "p2p", "user", fsOIDA, "沿用 v1 d1")); res != 200 {
+	ft.eng.model.argv = toolCLI(t, "cv_use_draft", `{"reuse":"d1"}`, true)
+	if res, _ := ft.postEvent(fsMsgBody("evt-r2", "om-r2", "", "oc-r", "p2p", "user", fsOIDA, "那就用已有的那一张吧")); res != 200 {
 		t.Fatalf("reuse message: %d", res)
 	}
 	req = ft.feishu.waitReply(t)
@@ -549,9 +536,10 @@ func TestFeishuReuseBlocksControl(t *testing.T) {
 		t.Fatalf("reused conversation state: ok=%v reused=%v issue=%q", ok, conv.Reused, conv.IssueID)
 	}
 	// 沿用 another user's issue via this conversation: control is blocked.
+	ft.eng.model.argv = toolCLI(t, "cv_issue_action", `{"action":"cancel"}`, true)
 	ft.postEvent(fsMsgBody("evt-r3", "om-r3", "", "oc-r", "p2p", "user", fsOIDA, "取消"))
 	req = ft.feishu.waitReply(t)
-	if !strings.Contains(req.text, "不能控制") {
+	if !strings.Contains(req.text, "不能替原提出人操作") {
 		t.Fatalf("control on a reused issue must be blocked: %q", req.text)
 	}
 	if len(ft.desk.acts) != 0 {
@@ -559,71 +547,34 @@ func TestFeishuReuseBlocksControl(t *testing.T) {
 	}
 }
 
-// ---- a bound p2p chat starts a fresh conversation on the next need ----
-
-func TestFeishuP2PNewConversationAfterBind(t *testing.T) {
-	var createCalls int
-	ft := newFeishuTest(t, `{"title":"修复登录超时","body":"## Goal\n- 修复"}`, func(d *mockDesk) {
-		d.createHook = func() { createCalls++ }
-	})
-	// First draft in the p2p chat and its confirmation.
-	if res, _ := ft.postEvent(fsMsgBody("evt-n1", "om-n1", "", "oc-n", "p2p", "user", fsOIDA, "登录超时需要修复")); res != 200 {
-		t.Fatalf("draft message: %d", res)
+func TestFeishuP2PStaysInDevelopmentAfterBind(t *testing.T) {
+	ft := newFeishuTest(t, testDraftJSON, nil)
+	send := func(id, text string) string {
+		t.Helper()
+		if status, _ := ft.postEvent(fsMsgBody("ev"+id, id, "", "oc-n", "p2p", "user", fsOIDA, text)); status != 200 {
+			t.Fatal(status)
+		}
+		return ft.feishu.waitReply(t).text
 	}
-	req := ft.feishu.waitReply(t)
-	if !strings.Contains(req.text, "确认 v1") {
-		t.Fatalf("first draft reply: %q", req.text)
+	if got := send("n1", "先看看方案"); !strings.Contains(got, "草稿 v1") {
+		t.Fatal(got)
 	}
-	if res, _ := ft.postEvent(fsMsgBody("evt-n2", "om-n2", "", "oc-n", "p2p", "user", fsOIDA, "确认 v1")); res != 200 {
-		t.Fatalf("confirm message: %d", res)
+	ft.eng.model.argv = toolCLI(t, "cv_use_draft", "{}", true)
+	if got := send("n2", "可以开工了"); !strings.Contains(got, "已创建 Issue") {
+		t.Fatal(got)
 	}
-	req = ft.feishu.waitReply(t)
-	if !strings.Contains(req.text, "已建单") || createCalls != 1 {
-		t.Fatalf("confirm reply: %q, creates %d", req.text, createCalls)
+	ft.desk.addItem("demo", protocol.Item{Issue: ft.desk.created[0], Status: "running"})
+	ft.eng.model.argv = toolCLI(t, "", "", false)
+	for n, text := range []string{"确认 v1", "再想想有没有别的办法", "确认新建 v1"} {
+		if got := send(fmt.Sprint("n", n+3), text); !strings.Contains(got, "只是讨论") {
+			t.Fatal(got)
+		}
 	}
-	// Repeat confirm stays idempotent.
-	if res, _ := ft.postEvent(fsMsgBody("evt-n3", "om-n3", "", "oc-n", "p2p", "user", fsOIDA, "确认 v1")); res != 200 {
-		t.Fatalf("re-confirm message: %d", res)
-	}
-	req = ft.feishu.waitReply(t)
-	if !strings.Contains(req.text, "已建单") || createCalls != 1 {
-		t.Fatalf("re-confirm must be idempotent: %q, creates %d", req.text, createCalls)
-	}
-	// A second natural-language need (no root_id) must start a NEW
-	// conversation: the draft continues at v2, it must not restart at v1
-	// (a stale confirm of v1 would silently create a duplicate issue).
-	if res, _ := ft.postEvent(fsMsgBody("evt-n4", "om-n4", "", "oc-n", "p2p", "user", fsOIDA, "图标颜色也要修一下")); res != 200 {
-		t.Fatalf("second need message: %d", res)
-	}
-	req = ft.feishu.waitReply(t)
-	if !strings.Contains(req.text, "确认 v2") || strings.Contains(req.text, "确认 v1」") {
-		t.Fatalf("second need must draft v2, got %q", req.text)
-	}
-	// The chat index now points at the new conversation.
-	who := fsIdentity("p2p", "oc-n", "om-n4", "ou_a")
-	conv, ok := ft.eng.ConversationByFeishu("oc-n", who)
-	if !ok || conv.IssueID != "" || len(conv.Drafts) != 1 || conv.Drafts[0].Version != 2 {
-		t.Fatalf("chat must map to the fresh conversation, got ok=%v %+v", ok, conv)
-	}
-	// 确认 v1 must no longer create anything.
-	if res, _ := ft.postEvent(fsMsgBody("evt-n5", "om-n5", "", "oc-n", "p2p", "user", fsOIDA, "确认 v1")); res != 200 {
-		t.Fatalf("stale confirm message: %d", res)
-	}
-	req = ft.feishu.waitReply(t)
-	if createCalls != 1 {
-		t.Fatalf("stale 确认 v1 must not create, reply %q, creates %d", req.text, createCalls)
-	}
-	// 确认 v2 creates the second issue.
-	if res, _ := ft.postEvent(fsMsgBody("evt-n6", "om-n6", "", "oc-n", "p2p", "user", fsOIDA, "确认 v2")); res != 200 {
-		t.Fatalf("v2 confirm message: %d", res)
-	}
-	req = ft.feishu.waitReply(t)
-	if !strings.Contains(req.text, "已建单") || createCalls != 2 || len(ft.desk.created) != 2 {
-		t.Fatalf("v2 confirm must create the second issue: %q, creates %d", req.text, createCalls)
+	c, ok := ft.eng.ConversationByFeishu("oc-n", fsIdentity("p2p", "oc-n", "n1", "ou_a"))
+	if !ok || len(c.Messages) != 10 || len(c.Drafts) != 1 || c.IssueID != "demo-1" || len(ft.desk.created) != 1 || len(ft.desk.acts) != 0 {
+		t.Fatal(c, ft.desk.created, ft.desk.acts)
 	}
 }
-
-// ---- unit: draft segmentation stays within the reply budget ----
 
 func TestFsDraftSegmentsUnit(t *testing.T) {
 	d := &DraftView{Version: 2, Title: "T", Body: strings.Repeat("字", fsMaxReply*2)}
@@ -639,7 +590,7 @@ func TestFsDraftSegmentsUnit(t *testing.T) {
 			t.Fatalf("segment %d lost the version marker: %q", i, s)
 		}
 	}
-	if !strings.Contains(segs[len(segs)-1], "确认 v2") {
+	if !strings.Contains(segs[len(segs)-1], "可以继续讨论") {
 		t.Fatalf("last segment must carry the confirm hint: %q", segs[len(segs)-1])
 	}
 }

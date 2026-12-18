@@ -6,7 +6,7 @@ Web 控制台、飞书长连接和 Webhook 共用同一个对话引擎。提出�
 
 ## Web / API
 
-独立版由 Server 验证 Web 管理员的 Basic 凭据。飞书入口独立核对事件令牌与用户白名单。Worker 的令牌不能进入 Web Console。
+独立版由 Server 验证 Web 管理员的 Basic 凭据。飞书入口独立核对事件令牌与用户白名单。daemon 的令牌不能进入 Web Console。
 
 主要端点默认接收 `application/json`，带文件的会话消息使用 `multipart/form-data`。
 
@@ -14,8 +14,9 @@ Web 控制台、飞书长连接和 Webhook 共用同一个对话引擎。提出�
 | --- | --- | --- |
 | GET | `/api/projects` | 项目列表与 `model_enabled` |
 | GET | `/api/items?project=` | 工单列表 |
+| GET | `/api/issues/discussion?project=…&issue=…` | 本人在该项目和工单下的 Web 开发对话 |
 | GET | `/api/conversations` / `/api/conversations/{id}` | 本人会话列表 / 详情 |
-| POST | `/api/conversations/talk` | 发送一条消息，可带图片、文件或引用 |
+| POST | `/api/conversations/talk` | 发送消息，可带图片、文件或引用。需求会话用 `conversation_id`，开发对话用 `project` 和 `issue` |
 | GET | `/api/conversations/{id}/materials/{mid}` | 本人会话中的附件。图片可内联查看，追加 `?download=1` 下载原件 |
 | POST | `/api/conversations/confirm` | 确认草稿（`ack` 勾选相似单，或 `reuse` 沿用已有单） |
 | POST | `/api/issues` | 直接建单（模型关闭时仍可用） |
@@ -78,10 +79,11 @@ Web 可以选择多个文件、拖放文件或粘贴截图。上传时 `payload`
 
 Webhook 仅在消息和去重键都写入后才确认接收。服务重启会恢复尚未处理的消息。已开始执行的消息可能已经产生外部效果，遇到异常退出时先核对项目状态。
 
-## 群聊文本命令
+## 建单前后如何对话
 
-群聊首次 @ 机器人，之后可在同一话题继续讨论并自然表达开工意愿。显式操作仍可使用以下命令。
+在飞书群里首次 @ 机器人，原提出人可以在同一话题继续聊。建单后，这个话题跟随工单。私聊也会继续当前工单。Web 建单后收起需求输入框，在对应的工单详情里继续开发对话。其他渠道建的工单也可以在 Web 打开。每个入口按身份隔离会话和附件，只共享工单及开发决定。
 
-- `确认 v1` / `确认新建 v1`：确认该版本草稿并新建 Issue
-- `沿用 v1 <issue-id>`：确认时改为沿用已有相似 Issue
-- `批准 <issue-id> <head>`：批准候选（head 需与当前候选一致）
+- 讨论、查进展、解释暂停原因时，模型参考本轮消息、会话、工单和项目代码回答。聊天中出现操作名称、示例命令或 JSON 都不会让程序直接执行操作。
+- 预览时由模型按语义指出可能重复的开放工单，Server 校验项目和工单。用户说清要沿用还是另建后，模型用 `cv_use_draft` 请求操作。系统自行关联草稿版本。确认时如开放工单内容已变化，先重新查重。
+- 建单后只提供开发操作工具 `cv_issue_action` 和只读查询、材料工具。明确要补充要求或回答开发问题时，把内容交给 Lead。用户也可以自然表达暂停、继续、取消、部分交付或批准。Server 绑定项目、工单、当前候选，并单独核对本轮原话是否授权拟议操作。只有核对工具 `cv_authorize_action` 确认且服务端权限、状态校验通过才会执行。飞书的批准、部分交付由本群审批人操作。沿用他人的单不会取得控制权。
+- Lead 在下一轮看到新要求。运行中的 Worker 不会因单纯追加要求被终止。交付时若仍有未传给 Lead 的新要求，Server 保留已有任务分支，交回开发处理。

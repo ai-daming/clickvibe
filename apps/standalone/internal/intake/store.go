@@ -32,6 +32,10 @@ type draft struct {
 	Body       string      `json:"body"`
 	At         time.Time   `json:"at"`
 	Duplicates []Duplicate `json:"duplicates,omitempty"`
+	// IssueDigest is the sha256 of the project's open issues (id, title,
+	// body, sorted by id) at draft time; it is internal bookkeeping and is
+	// never exposed in ConvView.
+	IssueDigest string `json:"issue_digest,omitempty"`
 }
 
 // confirmRecord keeps the outcome of one draft version confirmation so a
@@ -47,7 +51,7 @@ type confirmRecord struct {
 // conversation is the shared Web/Feishu intake dialogue for one proposer.
 type conversation struct {
 	ID          string                `json:"id"`
-	Kind        string                `json:"kind"` // web or feishu
+	Kind        string                `json:"kind"` // web, development or feishu
 	User        string                `json:"user"` // web username/sid or feishu open_id
 	Project     string                `json:"project"`
 	Chat        string                `json:"chat,omitempty"` // feishu chat_id

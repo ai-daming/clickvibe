@@ -38,7 +38,22 @@ def tool(method, out):
 
 if role == "intake":
     names = [t["name"] for t in json.loads(os.environ["CLICKVIBE_TOOLS"])]
-    if "cv_authorize_issue" in names:
+    if "cv_authorize_action" in names:
+        assert "请补充语种筛选" in prompt or "请确保文件末尾没有换行" in prompt
+        out = dict(action="authorize_action")
+    elif "开发对话" in prompt:
+        assert "cv_create_issue" not in names
+        if "请确保文件末尾没有换行" in prompt:
+            assert "running" in prompt
+            tool("cv_issue_action", dict(action="reply", text="请确保文件末尾没有换行"))
+        elif "请补充语种筛选" in prompt:
+            assert "cv_issue_action" in names
+            tool("cv_issue_action", dict(action="reply", text="请补充语种筛选"))
+        else:
+            assert "多语言搜索" in prompt and "这个工单做什么" in prompt
+            print("这个工单支持多语言分词。")
+        sys.exit()
+    elif "cv_authorize_issue" in names:
         assert names == ["cv_authorize_issue"] and "可以干了" in prompt and "one.txt" not in prompt
         out = dict(action="authorize_issue")
     else:
@@ -68,9 +83,18 @@ if role == "intake":
                 print("当前 one.txt 里写着 one。")
                 sys.exit()
         else:
-            out = dict(action="draft", title="多语言搜索", body="搜索时支持多语言分词。")
+            if "不同语种" in prompt:
+                import re
+                # Let the test model resolve a differently worded request to the open issue.
+                prior = re.search(r"### Issue ([^\\s]+)\\n> 标题：多语言搜索", prompt)
+                assert prior
+                out = dict(action="draft", title="跨语种查询", body="用不同语种的文字查找内容。",
+                           duplicates=[prior.group(1)])
+            else:
+                out = dict(action="draft", title="多语言搜索", body="搜索时支持多语言分词。")
 elif role == "lead":
     if marker.exists():
+        assert "请确保文件末尾没有换行" in prompt
         out = dict(action="review", summary="review the combined change")
     else:
         marker.touch()
@@ -81,8 +105,7 @@ elif role == "worker":
     if "contents?" in prompt:
         out = dict(action="talk", to="review", message="checked one")
     else:
-        if name == "two":
-            sync_gate("working")
+        sync_gate("working")
         Path(name + ".txt").write_text(name)
         out = dict(action="done", summary="created " + name)
 else:
@@ -147,9 +170,9 @@ def smoke(root, binaries, browser):
         models = {name: [sys.executable, str(model), name] for name in ("worker", "lead", "reviewer")}
         models["max_workers"] = 2
         config = dict(server=url, runtime=str(root.parent / "runtime"), models=models, capacity=1, poll_seconds=1)
-        (root.parent / "worker.json").write_text(json.dumps(config))
-        def daemon():
-            return subprocess.Popen([binaries / "clickvibe-worker"], cwd=root.parent, env=env,
+        (root.parent / "daemon.json").write_text(json.dumps(config))
+        def start_daemon():
+            return subprocess.Popen([binaries / "clickvibe-daemon"], cwd=root.parent, env=env,
                                     stderr=subprocess.PIPE, text=True)
 
         def check(expected):
@@ -157,17 +180,17 @@ def smoke(root, binaries, browser):
             for _ in range(300):
                 if expected():
                     return
-                assert worker.poll() is None, worker.stderr.read()
+                assert daemon_proc.poll() is None, daemon_proc.stderr.read()
                 time.sleep(.1)
-            raise TimeoutError(log.read_text() if log.exists() else "worker did not start")
+            raise TimeoutError(log.read_text() if log.exists() else "daemon did not start")
 
-        worker = daemon()
+        daemon_proc = start_daemon()
         try:
             for step in ("working", "review"):
                 check(lambda: (root.parent / step).is_file())
-                worker.terminate()
-                assert worker.wait(timeout=10) == 0
-                worker = daemon()
+                daemon_proc.terminate()
+                assert daemon_proc.wait(timeout=10) == 0
+                daemon_proc = start_daemon()
                 # Confirm the replacement sees the live inherited slot.
                 def owned():
                     with (root.parent / "runtime/daemon.lock").open("rb") as lock:
@@ -178,14 +201,21 @@ def smoke(root, binaries, browser):
                     return False
 
                 check(owned)
+                if step == "working":
+                    page.fill("#discussion-text", "请确保文件末尾没有换行")
+                    with page.expect_response("**/api/conversations/talk") as feedback:
+                        page.click("#discussion-send")
+                    assert feedback.value.ok, feedback.value.text()
+                    page.locator("#discussion-messages .assistant", has_text="已将补充要求交给开发团队").wait_for()
+                    assert page.request.get(url + "/api/items").json()["items"][0]["status"] == "running"
                 (root.parent / (step + ".release")).touch()
             check(lambda: any(i["status"] == "approval" for i in page.request.get(url + "/api/items").json()["items"]))
         finally:
             for step in ("working", "review"):
                 (root.parent / (step + ".release")).touch()
-            if worker.poll() is None:
-                worker.terminate()
-                worker.wait(timeout=10)
+            if daemon_proc.poll() is None:
+                daemon_proc.terminate()
+                daemon_proc.wait(timeout=10)
         assert git("rev-parse", "HEAD").stdout == base
         page.click("#items-refresh")
         page.locator(".item", has_text="待批准").click()
@@ -232,7 +262,44 @@ def smoke(root, binaries, browser):
         repeat = page.request.post(receipt.url, data=receipt.request.post_data_json)
         assert repeat.ok and repeat.json()["issue"]["id"] == receipt.json()["issue"]["id"]
         assert len(page.request.get(url + "/api/items").json()["items"]) == 2
+        original = receipt.json()["issue"]["id"]
+        page.locator("#item-detail", has_text="多语言搜索").wait_for()
+        def discuss(text):
+            page.fill("#discussion-text", text)
+            with page.expect_response("**/api/conversations/talk") as sent:
+                page.click("#discussion-send")
+            res = sent.value
+            assert res.ok, res.text()
+            assert res.request.post_data_json["issue"] == original
+            assert res.request.post_data_json["project"] == "demo"
+            page.locator("#discussion-messages .user", has_text=text).wait_for()
+
+        discuss("这个工单做什么？")
+        page.locator("#discussion-messages .assistant", has_text="这个工单支持多语言分词。").wait_for()
+        discuss("请补充语种筛选")
+        page.locator("#discussion-messages .assistant", has_text="已将补充要求交给开发团队").wait_for()
+        page.reload()
+        page.locator(".item", has_text="多语言搜索").click()
+        page.locator("#discussion-messages .user", has_text="请补充语种筛选").wait_for()
+        page.locator("#discussion-messages .assistant", has_text="这个工单支持多语言分词。").wait_for()
+        page.click("#tab-talk")
+        page.locator(".conv", has_text="已建单 #" + original).click()
         page.locator("#conv-issue", has_text="已建单").wait_for()
+        assert not page.locator("#talk-form").is_visible()
+        page.click("#discussion-open")
+        page.locator("#discussion-messages .user", has_text="请补充语种筛选").wait_for()
+        page.click("#tab-talk")
+        page.click("#conv-new")
+        page.select_option("#talk-project", "demo")
+        page.fill("#talk-text", "请先预览草稿，用不同语种的文字查找内容。")
+        page.click("#talk-submit")
+        with page.expect_response("**/api/conversations/confirm") as reuse:
+            page.locator("#conv-draftbox").get_by_role("button", name="沿用已有单 #" + original).click()
+        assert reuse.value.ok and reuse.value.json()["issue"]["id"] == original
+        page.locator("#item-detail", has_text="多语言搜索").wait_for()
+        page.click("#tab-talk")
+        page.locator("#conv-issue", has_text="已沿用").wait_for()
+        assert len(page.request.get(url + "/api/items").json()["items"]) == 2
         page.click("#conv-new")
         page.select_option("#talk-project", "demo")
         for text, answer, count in [
@@ -242,6 +309,9 @@ def smoke(root, binaries, browser):
         ]:
             page.fill("#talk-text", text)
             page.click("#talk-submit")
+            if count == 3:
+                page.locator("#item-detail", has_text="追加第三份文件").wait_for()
+                page.click("#tab-talk")
             page.locator("#conv-messages .assistant", has_text=answer).wait_for()
             assert page.locator("#conv-draftbox button").count() == 0
             assert len(page.request.get(url + "/api/items").json()["items"]) == count
@@ -274,7 +344,7 @@ def smoke(root, binaries, browser):
                 assert data == expected
         assert len(page.request.get(url + "/api/items").json()["items"]) == 3
         print("OK image and text upload, annotated preview and binary downloads")
-        print("OK code discussion, deferral, natural start and duplicate confirmation. OK two restarts + board + messages. Web -> Issue -> daemon -> two workers -> review -> manual approval -> merge -> export", len(events))
+        print("OK code discussion, deferral, natural start and duplicate confirmation. OK live Lead feedback + two restarts + board + messages. Web -> Issue -> daemon -> two workers -> review -> manual approval -> merge -> export", len(events))
     finally:
         proc.terminate()
         proc.wait(timeout=15)

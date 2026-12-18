@@ -315,6 +315,21 @@ func (s *Server) base(ctx context.Context, key string) (string, error) {
 	return s.projectBase(ctx, j.Project)
 }
 
+// Feedback reads the latest human decision feedback bound to a live claim.
+func (s *Server) feedback(ctx context.Context, key string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, err := s.current(key, false)
+	if err != nil {
+		return "", err
+	}
+	d, err := readDecision(ctx, j.Project, j.Issue.ID)
+	if err != nil {
+		return "", err
+	}
+	return d.Feedback, nil
+}
+
 // Read the configured branch through its host. Caller holds s.mu.
 func (s *Server) projectBase(ctx context.Context, pr p.Project) (string, error) {
 	tip, err := s.hosts[pr.Name].Base(ctx)
@@ -446,6 +461,10 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	}
 	if err := d.save(ctx, pr, i.ID); err != nil {
 		return err
+	}
+	if a.Action == "reply" {
+		// A reply feeds the running team; its claim stays valid.
+		return nil
 	}
 	return s.release(s.owner(pr.Name, i.ID))
 }

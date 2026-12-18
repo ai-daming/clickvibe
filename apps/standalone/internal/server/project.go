@@ -125,8 +125,7 @@ func dependencies(i p.Issue) []string {
 	return result
 }
 func admits(pr p.Project, i p.Issue) bool {
-	title := strings.ToLower(strings.TrimSpace(i.Title))
-	if i.Closed || strings.HasPrefix(title, "[draft]") || strings.HasPrefix(title, "[wip]") {
+	if i.Closed {
 		return false
 	}
 	required := pr.RequiredLabel == ""

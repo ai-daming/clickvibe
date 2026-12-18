@@ -2,6 +2,7 @@ package intake
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -11,6 +12,13 @@ import (
 )
 
 const testDraftJSON = `{"title":"修复登录超时","body":"## Problem & Evidence\n- unknown\n\n## Goal\n- 修复登录超时\n\n## Non-goals\n- 无\n\n## Acceptance Criteria\n- [ ] 登录不再超时\n\n## Dependencies\n- None\n\nArchitecture impact: none"}`
+
+// duplicateDraftJSON returns testDraftJSON augmented with a machine-provided
+// "duplicates" array of issue IDs, simulating model-judged duplicates.
+func duplicateDraftJSON(ids ...string) string {
+	buf, _ := json.Marshal(ids)
+	return `{"duplicates":` + string(buf) + `,` + strings.TrimPrefix(testDraftJSON, "{")
+}
 
 func draftScript(reply string) []string {
 	if !strings.HasPrefix(reply, "{") {
@@ -35,7 +43,7 @@ func mustEngine(t *testing.T, desk *mockDesk, argv []string, dataDir string) *En
 func TestTalkDraftAndConfirm(t *testing.T) {
 	desk := newMockDesk()
 	desk.addItem("demo", protocol.Item{Issue: protocol.Issue{ID: "d1", Title: "修复登录超时问题"}})
-	e := mustEngine(t, desk, draftScript(testDraftJSON), "")
+	e := mustEngine(t, desk, draftScript(duplicateDraftJSON("d1")), "")
 
 	turn, err := e.Talk(context.Background(), TalkInput{Project: "demo", User: "alice", Text: "登录总是超时，需要修复"})
 	if err != nil {

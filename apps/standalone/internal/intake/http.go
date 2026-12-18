@@ -49,6 +49,7 @@ func New(desk protocol.Desk, cfg Config) (http.Handler, error) {
 	mux.HandleFunc("GET /api/conversations/{id}/materials/{mid}", h.api(h.material))
 	mux.HandleFunc("POST /api/conversations/talk", h.api(h.talk))
 	mux.HandleFunc("POST /api/conversations/confirm", h.api(h.confirm))
+	mux.HandleFunc("GET /api/issues/discussion", h.api(h.discussion))
 	mux.HandleFunc("POST /api/issues", h.api(h.directCreate))
 	mux.HandleFunc("POST /api/actions", h.api(h.actions))
 	mux.HandleFunc("GET /api/logs", h.api(h.logs))
@@ -259,6 +260,7 @@ func (h *Handler) conversation(w http.ResponseWriter, r *http.Request, user stri
 }
 
 type talkRequest struct {
+	Issue          string       `json:"issue"`
 	Project        string       `json:"project"`
 	ConversationID string       `json:"conversation_id"`
 	Text           string       `json:"text"`
@@ -304,6 +306,7 @@ func (h *Handler) talk(w http.ResponseWriter, r *http.Request, user string) {
 	defer cancel()
 	turn, err := h.eng.Talk(ctx, TalkInput{
 		ConversationID: req.ConversationID,
+		Issue:          strings.TrimSpace(req.Issue),
 		Project:        strings.TrimSpace(req.Project),
 		User:           user,
 		Text:           req.Text,

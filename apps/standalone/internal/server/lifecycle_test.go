@@ -67,7 +67,7 @@ func TestStaleManualReviewFailsOnNewIssue(t *testing.T) {
 func TestClaimChecksNativeBlocks(t *testing.T) {
 	s, f, _, _ := setup(t, false)
 	f.issues[0].Dependencies = []string{"two"}
-	f.issues = append(f.issues, p.Issue{ID: "two", Title: "[WIP] needs work"})
+	f.issues = append(f.issues, p.Issue{ID: "two", Title: "needs work", Labels: []string{"draft"}})
 	if j, e := s.Claim(t.Context()); e != nil || j.Claim != "" {
 		t.Fatal(j, e)
 	}

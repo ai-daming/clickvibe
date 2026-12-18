@@ -73,6 +73,8 @@
   .post, .event { border-bottom:1px solid var(--line); padding:10px 2px; }
   .post .m, .event .m { color:var(--muted); font-size:12px; }
   .split { display:grid; grid-template-columns:260px 1fr; gap:16px; }
+  #discussion-messages { max-height:40vh; overflow:auto; }
+  #discussion-files { max-width:100%; }
   #item-detail textarea { width:100%; min-height:72px; }
   @media (max-width:760px){ .split { grid-template-columns:1fr; } main { padding:12px; } header { padding:12px; } .row button, .row select, .row input[type=text] { flex:1 1 auto; } }
   a { color:var(--accent); word-break:break-all; }
@@ -130,6 +132,18 @@
       <div class="grid" id="items-list" style="margin-top:12px"></div>
     </div>
     <div class="card" id="item-detail" style="display:none"></div>
+    <template id="discussion-template">
+      <h3>开发对话</h3>
+      <div id="discussion-messages" role="log">正在加载对话…</div>
+      <div id="discussion-error" class="banner" role="alert"></div>
+      <form id="discussion-form">
+        <textarea id="discussion-text" aria-label="开发对话" placeholder="询问进展、补充要求，或告诉团队接下来怎么做"></textarea>
+        <div class="row">
+          <input type="file" multiple id="discussion-files" aria-label="添加图片或文件">
+          <button type="submit" class="btn primary" id="discussion-send" disabled>发送</button>
+        </div>
+      </form>
+    </template>
     <div class="card">
       <h2>直接建单</h2>
       <form id="create-form">
@@ -311,11 +325,21 @@ function loadProjects() {
 }
 
 /* ---- items ---- */
+var itemTicket = 0;
+var selectedItem;
+function openDiscussion(project, issue) {
+  $('items-project').value = project;
+  selectedItem = {project: project, id: issue};
+  $('tab-items').click();
+}
 function loadItems() {
+  var ticket = ++itemTicket;
   clearBanner('items-banner');
   $('items-list').textContent = '';
+  $('item-detail').textContent = '';
   $('item-detail').style.display = 'none';
   return api('/api/items?project=' + encodeURIComponent($('items-project').value)).then(function(d) {
+    if (ticket !== itemTicket) return;
     state.items = d.items || [];
     if (!state.items.length) { banner('items-banner','empty','暂无工单'); return; }
     state.items.forEach(function(it) {
@@ -331,7 +355,11 @@ function loadItems() {
       card.addEventListener('click', function(){ showItem(it); });
       $('items-list').appendChild(card);
     });
-  }).catch(function(e){ banner('items-banner','error', e.message); });
+    var current = selectedItem && state.items.find(function(it) {
+      return it.project === selectedItem.project && it.issue.id === selectedItem.id;
+    });
+    if (current) showItem(current);
+  }).catch(function(e){ if (ticket === itemTicket) banner('items-banner','error', e.message); });
 }
 function kvLine(parent, label, value) {
   var el = document.createElement('div'); el.className = 'kv';
@@ -351,7 +379,58 @@ function doAction(req, btn) {
     loadItems();
   }).catch(function(e){ busy(btn, false); banner('items-banner','error', e.message); });
 }
+function sendTalk(payload, uploads) {
+  var body = payload;
+  if (uploads.length) {
+    body = new FormData();
+    body.append('payload', JSON.stringify(payload));
+    uploads.forEach(function (f) { body.append('files', f); });
+  }
+  return api('/api/conversations/talk', {body: body});
+}
+function mountDiscussion(box, it) {
+  box.appendChild($('discussion-template').content.cloneNode(true));
+  var messages = $('discussion-messages'), form = $('discussion-form');
+  var input = $('discussion-text'), files = $('discussion-files'), btn = $('discussion-send');
+  if (!state.modelEnabled) {
+    form.hidden = true;
+    banner('discussion-error', 'empty', '模型未启用，暂时无法进行开发对话。');
+  }
+  api('/api/issues/discussion?project=' + encodeURIComponent(it.project) +
+      '&issue=' + encodeURIComponent(it.issue.id)).then(function(c) {
+    if (!form.isConnected) return;
+    messages.textContent = '';
+    (c.messages || []).forEach(function(m) { appendMessage(messages, m, c.id); });
+    messages.scrollTop = messages.scrollHeight;
+    btn.disabled = false;
+  }).catch(function(e) {
+    if (!form.isConnected) return;
+    messages.textContent = '';
+    banner('discussion-error', 'error', '加载开发对话失败，刷新后重试。' + e.message);
+  });
+  form.addEventListener('submit', function(ev) {
+    ev.preventDefault();
+    if (btn.disabled || !form.isConnected) return;
+    var text = input.value.trim(), uploads = Array.from(files.files);
+    if (!text && !uploads.length) { banner('discussion-error','error','请输入消息或添加附件'); return; }
+    if (uploads.length > MATERIAL_LIMIT_COUNT || uploads.reduce(function(n,f){ return n + f.size; }, 0) > MATERIAL_LIMIT_BYTES) {
+      banner('discussion-error','error','最多添加 10 个文件，总大小不能超过 50 MiB'); return;
+    }
+    clearBanner('discussion-error');
+    form.inert = true;
+    busy(btn, true, '讨论中…');
+    sendTalk({project: it.project, issue: it.issue.id, text: text}, uploads).then(function() {
+      if (form.isConnected) loadItems();
+    }).catch(function(e) {
+      if (!form.isConnected) return;
+      form.inert = false;
+      busy(btn, false);
+      banner('discussion-error','error',e.message);
+    });
+  });
+}
 function showItem(it) {
+  selectedItem = {project: it.project, id: it.issue.id};
   var box = $('item-detail');
   box.textContent = ''; box.style.display = 'block';
   var h = document.createElement('h2');
@@ -365,6 +444,7 @@ function showItem(it) {
     var u = document.createElement('div'); u.className = 'kv'; u.textContent = '链接：';
     u.appendChild(safeLink(it.issue.url)); box.appendChild(u);
   }
+  mountDiscussion(box, it);
   var body = document.createElement('h3'); body.textContent = 'Issue 正文'; box.appendChild(body);
   var pre = document.createElement('pre'); pre.textContent = it.issue.body || '（空）'; box.appendChild(pre);
   if (it.pr && it.pr.id) {
@@ -405,7 +485,7 @@ function showItem(it) {
     // 答复与部分交付各自跟随自己的按钮，互不混淆。
     var wrap1 = document.createElement('div'); wrap1.className = 'row';
     var ta = document.createElement('textarea');
-    ta.placeholder = '提供反馈或补充要求，交给团队重新执行';
+    ta.placeholder = '直接将补充要求发送给开发团队';
     ta.style.flex = '1';
     var send = actionButton('发送答复', 'primary', function() {
       if (!ta.value.trim()) { banner('items-banner','error','答复内容不能为空'); return; }
@@ -430,19 +510,19 @@ function showItem(it) {
     });
     row.appendChild(cancel);
   }
-  box.scrollIntoView({behavior:'smooth', block:'nearest'});
+  if ($('sec-items').classList.contains('active')) box.scrollIntoView({block:'start'});
 }
 $('items-refresh').addEventListener('click', loadItems);
-$('items-project').addEventListener('change', loadItems);
+$('items-project').addEventListener('change', function(){ selectedItem = null; loadItems(); });
 
 /* ---- direct create ---- */
 $('create-form').addEventListener('submit', function(ev) {
   ev.preventDefault();
   clearBanner('create-banner');
-  var btn = $('create-submit');
+  var btn = $('create-submit'), project = $('create-project').value;
   busy(btn, true);
   api('/api/issues', {body: {
-    project: $('create-project').value, title: $('create-title').value, body: $('create-body').value
+    project: project, title: $('create-title').value, body: $('create-body').value
   }}).then(function(d) {
     busy(btn, false);
     banner('create-banner','ok','已创建 Issue #' + d.issue.id);
@@ -451,7 +531,7 @@ $('create-form').addEventListener('submit', function(ev) {
     $('create-banner').textContent = '已创建 Issue #' + d.issue.id + '　';
     $('create-banner').appendChild(lnk);
     $('create-banner').className = 'banner ok';
-    loadItems();
+    if ($('sec-items').classList.contains('active')) openDiscussion(project, d.issue.id);
   }).catch(function(e){ busy(btn, false); banner('create-banner','error', e.message); });
 });
 
@@ -483,7 +563,7 @@ function unlockTalk() {
   $('talk-submit').disabled = !state.modelEnabled;
 }
 
-function openConv(id) {
+function openConv(id, afterSend) {
   $('talk-form').inert = true;
   var t = ++convTicket;
   api('/api/conversations/' + encodeURIComponent(id)).then(function (c) {
@@ -497,6 +577,7 @@ function openConv(id) {
     $('talk-text').value = '';
     renderConv();
     loadConvs();
+    if (afterSend && c.issue_id && $('sec-talk').classList.contains('active')) openDiscussion(c.project, c.issue_id);
   }).catch(function (e) {
     if (t !== convTicket) return;
     unlockTalk();
@@ -506,6 +587,15 @@ function openConv(id) {
 
 function issueStatus(c) {
   return (c.reused ? '已沿用 #' : '已建单 #') + c.issue_id;
+}
+function appendMessage(msgs, m, convID, inDraft) {
+  var el = document.createElement('div'); el.className = 'msg ' + m.role;
+  var who = document.createElement('div'); who.className = 'who';
+  who.textContent = m.role === 'user' ? '我' : '助手';
+  var body = document.createElement('div'); body.textContent = inDraft ? '' : m.text;
+  el.appendChild(who); el.appendChild(body);
+  (m.attachments || []).forEach(function(a) { renderMaterial(el, a, convID); });
+  msgs.appendChild(el);
 }
 function renderConv() {
   var c = state.conv;
@@ -525,7 +615,10 @@ function renderConv() {
   }
   $('talk-form').style.display = c.issue_id ? 'none' : '';
   if (c.issue_id) {
-    banner('talk-banner','empty','要讨论另一项需求，请新建会话。');
+    var open = actionButton('进入开发对话', 'primary', function() { openDiscussion(c.project, c.issue_id); });
+    open.id = 'discussion-open';
+    $('conv-issue').appendChild(open);
+    banner('talk-banner','empty','可在工单中继续讨论。其他需求请新建会话。');
   } else {
     clearBanner('talk-banner');
   }
@@ -543,13 +636,7 @@ function renderConv() {
   list.forEach(function(m) {
     var inDraft = preview && m === last;
     if (inDraft && !(m.attachments || []).length) return;
-    var el = document.createElement('div'); el.className = 'msg ' + m.role;
-    var who = document.createElement('div'); who.className = 'who';
-    who.textContent = m.role === 'user' ? '我' : '助手';
-    var body = document.createElement('div'); body.textContent = inDraft ? '' : m.text;
-    el.appendChild(who); el.appendChild(body);
-    (m.attachments || []).forEach(function(a) { renderMaterial(el, a, c.id); });
-    msgs.appendChild(el);
+    appendMessage(msgs, m, c.id, inDraft);
   });
   renderDraft(c, preview);
 }
@@ -606,7 +693,7 @@ function doConfirm(c, version, reuseID, ackIDs) {
   api('/api/conversations/confirm', {body: body}).then(function(r) {
     if (ticket !== convTicket) return;
     banner('talk-banner','ok', reuseID ? ('已沿用 Issue #' + r.issue.id) : ('已建单 #' + r.issue.id));
-    openConv(c.id);
+    openConv(c.id, true);
   }).catch(function(e){ if (ticket !== convTicket) return; setDraftBusy(false); banner('talk-banner','error', e.message); });
 }
 $('conv-new').addEventListener('click', function() {
@@ -807,21 +894,15 @@ $('talk-form').addEventListener('submit', function (ev) {
     banner('talk-banner', 'error', '附件上限 10 个（含引用）'); return;
   }
   var payload = { conversation_id: convID, project: project, text: text, attachments: atts };
-  var body = payload;
-  if (pendingFiles.length) {
-    body = new FormData();
-    body.append('payload', JSON.stringify(payload));
-    pendingFiles.forEach(function (f) { body.append('files', f); });
-  }
   var t = ++convTicket; // 提交同样递增，期间切换即作废本次响应
   busy(btn, true, '讨论中…');
   $('talk-form').inert = true;
   $('conv-draftbox').textContent = '';
-  api('/api/conversations/talk', {body: body}).then(function (turn) {
+  sendTalk(payload, pendingFiles).then(function (turn) {
     if (t !== convTicket) return; // 请求未完成已切换会话/新建，不写回
     clearAttRows();
     $('talk-text').value = '';
-    openConv(turn.conversation_id);
+    openConv(turn.conversation_id, true);
   }).catch(function (e) {
     if (t !== convTicket) return;
     unlockTalk();

@@ -36,9 +36,13 @@ func (e *Engine) source(project string) func(context.Context) (protocol.Source, 
 
 func discussionTools(ctx context.Context, capture *proposal, open func(context.Context) (protocol.Source, error)) modeltools.Handler {
 	h := modeltools.Handler{Definitions: []modeltools.Definition{draftTool, createTool}, Call: capture.call}
+	return projectTools(ctx, h, open)
+}
+func projectTools(ctx context.Context, h modeltools.Handler, open func(context.Context) (protocol.Source, error)) modeltools.Handler {
 	if open == nil {
 		return h
 	}
+	next := h.Call
 	snapshot := sync.OnceValues(func() (protocol.Source, error) { return open(ctx) })
 	h.Definitions = append(h.Definitions, sourceTools...)
 	h.Call = func(id, name string, args json.RawMessage) modeltools.Result {
@@ -66,7 +70,7 @@ func discussionTools(ctx context.Context, capture *proposal, open func(context.C
 				return modeltools.Reply(src.Read(ctx, a.Path, a.Start))
 			}
 		default:
-			return capture.call(id, name, args)
+			return next(id, name, args)
 		}
 	}
 	return h
