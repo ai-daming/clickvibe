@@ -1,5 +1,6 @@
 /dist/
 /server.json
+/daemon.json
 /worker.json
 /.env
 /.runtime/

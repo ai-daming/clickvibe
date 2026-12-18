@@ -167,7 +167,7 @@ func TestTalkAndConfirmViaHTTP(t *testing.T) {
 		d.items = desk.items
 		d.projects = desk.projects
 		d.createHook = desk.createHook
-	}, `{"title":"修复登录超时","body":"## Goal"}`)
+	}, `{"title":"修复登录超时","body":"## Goal","duplicates":["d1"]}`)
 	// Point the hook at our local counter.
 	desk.createHook = func() { createCalls++ }
 	d := desk
@@ -462,7 +462,7 @@ func TestConfirmReuseDuplicate(t *testing.T) {
 		d.items = desk.items
 		d.projects = desk.projects
 		d.createHook = func() { createCalls++ }
-	}, `{"title":"修复登录超时","body":"## Goal"}`)
+	}, `{"title":"修复登录超时","body":"## Goal","duplicates":["d1"]}`)
 	c := newClient(t, srv)
 	body, _ := json.Marshal(map[string]any{"project": "demo", "text": "登录超时需要修复"})
 	res, raw := c.do("POST", "/api/conversations/talk", "application/json", string(body), "alice")

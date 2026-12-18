@@ -1,4 +1,4 @@
-// clickvibe-worker is a pull-only node. Its hidden team process keeps
+// clickvibe-daemon is a pull-only node. Its hidden team process keeps
 // running across replacement of the polling process.
 package main
 
@@ -20,7 +20,7 @@ import (
 
 func main() {
 	if e := run(); e != nil {
-		fmt.Fprintln(os.Stderr, "worker:", e)
+		fmt.Fprintln(os.Stderr, "daemon:", e)
 		os.Exit(1)
 	}
 }
@@ -30,14 +30,14 @@ func run() error {
 	if child {
 		args = args[1:]
 	}
-	flags := flag.NewFlagSet("clickvibe-worker", flag.ContinueOnError)
-	file := flags.String("config", "worker.json", "worker configuration")
+	flags := flag.NewFlagSet("clickvibe-daemon", flag.ContinueOnError)
+	file := flags.String("config", "daemon.json", "daemon configuration")
 	once := flags.Bool("once", false, "pull once, run in foreground and exit")
 	if e := flags.Parse(args); e != nil {
 		return e
 	}
 	if flags.NArg() != 0 {
-		return errors.New("unexpected worker arguments")
+		return errors.New("unexpected daemon arguments")
 	}
 	path, e := filepath.Abs(*file)
 	if e != nil {
@@ -52,7 +52,7 @@ func run() error {
 	d.DisallowUnknownFields()
 	e = d.Decode(&cfg)
 	if e == nil && d.Decode(new(any)) != io.EOF {
-		e = errors.New("unexpected worker configuration content")
+		e = errors.New("unexpected daemon configuration content")
 	}
 	f.Close()
 	if e != nil {

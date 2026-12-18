@@ -1,10 +1,11 @@
 package intake
 
 import (
-	"context"
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
 
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
@@ -13,7 +14,7 @@ func TestSocketOnlyRoutesMentionedGroup(t *testing.T) {
 	desk := newMockDesk()
 	desk.projects = []string{"demo", "second"}
 	cfg := SocketConfig{AppID: "example", OpenID: "bot", Groups: map[string]SocketGroup{"A": {Project: "demo", Approvers: []string{"ou_a"}}, "B": {Project: "second"}}}
-	r, e := socketRoutes(desk, Config{DataDir: t.TempDir()}, cfg, "very-secret")
+	r, e := socketRoutes(desk, Config{DataDir: t.TempDir(), Model: toolCLI(t, "cv_issue_action", `{"action":"approve"}`, true), ModelTimeout: 10}, cfg, "very-secret")
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -45,14 +46,20 @@ func TestSocketOnlyRoutesMentionedGroup(t *testing.T) {
 	if job.Project != "second" || job.Root != "m" || job.Text != "请帮我提需求" {
 		t.Fatal(job)
 	}
-	if _, e := r["B"].approve(context.Background(), job, "2 abc"); e == nil {
+	if containsID(r["B"].cfg.Approvers, job.User) {
 		t.Fatal("another group's approval leaked")
 	}
 	// An unmentioned follow-up must belong to the original topic and sender.
 	h := r["B"]
 	h.eng.mu.Lock()
-	h.eng.lockedConversation("", job.Project, job.Who, job.Chat, job.Root)
+	c := h.eng.lockedConversation("", job.Project, job.Who, job.Chat, job.Root)
+	c.IssueID = "2"
 	h.eng.mu.Unlock()
+	desk.addItem("second", protocol.Item{Issue: protocol.Issue{ID: "2"}, Status: "approval", PR: protocol.PR{Head: "abc"}})
+	job.Text = "同意合入这一版"
+	if _, _, err := h.handle(t.Context(), job); err == nil || !strings.Contains(err.Error(), "审批人名单") || len(desk.acts) != 0 {
+		t.Fatal("another group approved", err, desk.acts)
+	}
 	send("followup", "B", "else", "m")
 	if len(h.queue) != 1 {
 		t.Fatal("lost follow-up in an active conversation")
@@ -76,7 +83,7 @@ func TestSocketAcceptsMediaWhileTopicIsStillQueued(t *testing.T) {
 	desk := newMockDesk()
 	desk.projects = []string{"demo"}
 	cfg := SocketConfig{AppID: "app", OpenID: "bot", Groups: map[string]SocketGroup{"g": {Project: "demo"}}}
-	hubs, err := socketRoutes(desk, Config{DataDir: t.TempDir()}, cfg, "fake")
+	hubs, err := socketRoutes(desk, Config{DataDir: t.TempDir(), Model: toolCLI(t, "cv_issue_action", `{"action":"approve"}`, true), ModelTimeout: 10}, cfg, "fake")
 	if err != nil {
 		t.Fatal(err)
 	}

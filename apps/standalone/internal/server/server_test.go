@@ -183,7 +183,7 @@ func TestProjectControlsAndDependencies(t *testing.T) {
 	s, f, project, _ := setup(t, false)
 	ctx := t.Context()
 	f.issues[0].Body = "Depends-on: #2"
-	f.issues = append(f.issues, p.Issue{ID: "2", Title: "[draft] stop"})
+	f.issues = append(f.issues, p.Issue{ID: "2", Title: "等待核实", Labels: []string{"draft"}})
 	if j, e := s.Claim(ctx); j.Claim != "" || e != nil {
 		t.Fatal(j, e)
 	}
@@ -208,5 +208,19 @@ func TestExpiredOwnerCannotPublish(t *testing.T) {
 	_ = s.Finish(t.Context(), j.Claim, r)
 	if f.merges != 0 {
 		t.Fatal("expired owner")
+	}
+}
+
+func TestAdmissionIgnoresTitle(t *testing.T) {
+	for _, text := range []string{"[draft] 括号在标题里的展示", "[WIP] 修改标识", "取消", "恢复"} {
+		i := p.Issue{Title: text, Labels: []string{"ready"}}
+		pr := p.Project{RequiredLabel: "ready"}
+		if !admits(pr, i) {
+			t.Fatalf("title interfered with explicit admission %q", text)
+		}
+		i.Labels = append(i.Labels, "draft")
+		if admits(pr, i) {
+			t.Fatal("draft label ignored")
+		}
 	}
 }

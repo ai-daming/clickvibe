@@ -12,6 +12,10 @@ import (
 // The first model deliberately requests creation even for a negative turn.
 // The isolated check only sees the current sender's message. Its prose never commits.
 func discussionModel(t *testing.T) []string {
+	return discussionDraftModel(t, testDraftJSON)
+}
+
+func discussionDraftModel(t *testing.T, draftJSON string) []string {
 	return []string{writeScript(t, "discussion.sh", `set -eu
 prompt=$(cat)
 call() {
@@ -29,7 +33,7 @@ case "$CLICKVIBE_TOOLS" in
  *)
    case "$prompt" in
      *先别做*|*核验故障*|*按这个方案开始吧*)
-       call cv_create_issue '`+testDraftJSON+`' >/dev/null
+       call cv_create_issue '`+draftJSON+`' >/dev/null
        echo "已创建 #fake";;
      *) echo 'private-history：我建议复用现有组件。';;
    esac;;
@@ -72,15 +76,19 @@ func TestDiscussionCreateFailureAndDuplicate(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			desk := newMockDesk()
 			in := TalkInput{Project: "demo", User: "alice", Text: "按这个方案开始吧"}
+			model := discussionModel(t)
 			switch mode {
 			case "duplicate":
+				// The model itself judges the duplicate and reports it in its
+				// machine arguments; the desk item only makes ID 42 resolvable.
 				desk.addItem("demo", protocol.Item{Issue: protocol.Issue{ID: "42", Title: "修复登录超时"}})
+				model = discussionDraftModel(t, duplicateDraftJSON("42"))
 			case "authorization failure":
 				in.Text = "核验故障"
 			case "write failure":
 				desk.createErr = errors.New("remote failed token=nope")
 			}
-			e := mustEngine(t, desk, discussionModel(t), "")
+			e := mustEngine(t, desk, model, "")
 			turn, err := e.Talk(context.Background(), in)
 			if len(desk.created) != 0 {
 				t.Fatal("unexpected write")

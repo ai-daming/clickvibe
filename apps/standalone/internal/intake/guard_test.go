@@ -76,7 +76,7 @@ func TestTalkBusyRejectsConcurrentSameConversation(t *testing.T) {
 
 func TestBuildPromptCarriesInstructionsAndTwoRounds(t *testing.T) {
 	atts := []Attachment{{Name: "shot", Ref: "repo://b/shot"}}
-	conv := &conversation{ID: "c1", Project: "demo", IssueID: "i9", Messages: []message{
+	conv := &conversation{ID: "c1", Project: "demo", Messages: []message{
 		{Role: "user", Text: "第一轮描述", Attachments: []Attachment{{Name: "log", Ref: "repo://a/log"}}},
 		{Role: "assistant", Text: "缺少信息\n请补充截图"},
 		{Role: "user", Text: "第三轮消息", Attachments: atts},
@@ -88,7 +88,7 @@ func TestBuildPromptCarriesInstructionsAndTwoRounds(t *testing.T) {
 	if json.Valid([]byte(raw)) {
 		t.Fatalf("prompt must be readable Markdown, got JSON: %s", raw)
 	}
-	for _, want := range []string{"contract-text", "demo", "i9", "repo://a/log", "第一轮描述", "缺少信息\n> 请补充截图", "第三轮消息", "repo://b/shot"} {
+	for _, want := range []string{"contract-text", "demo", "repo://a/log", "第一轮描述", "缺少信息\n> 请补充截图", "第三轮消息", "repo://b/shot"} {
 		if !strings.Contains(raw, want) {
 			t.Fatalf("prompt missing %q: %s", want, raw)
 		}
@@ -107,7 +107,7 @@ func TestBuildPromptCarriesInstructionsAndTwoRounds(t *testing.T) {
 }
 
 func TestBuildPromptContextBounds(t *testing.T) {
-	conv := &conversation{ID: "c1", Project: "demo", IssueID: "i1"}
+	conv := &conversation{ID: "c1", Project: "demo"}
 	for i := 0; i < 25; i++ {
 		conv.Messages = append(conv.Messages, message{Role: "user", Text: "历史消息-" + string(rune('a'+i))})
 	}
@@ -137,8 +137,8 @@ func TestBuildPromptContextBounds(t *testing.T) {
 	if strings.Count(raw, cur) != 1 {
 		t.Fatalf("current message over 2000 runes must be kept whole and once: %s", raw)
 	}
-	if strings.Contains(raw, "d1") || strings.Contains(raw, "已关闭工单") || !strings.Contains(raw, "i1") {
-		t.Fatalf("closed issues must be excluded and bound issue kept: %s", raw)
+	if strings.Contains(raw, "d1") || strings.Contains(raw, "已关闭工单") {
+		t.Fatalf("closed issues must be excluded: %s", raw)
 	}
 	for _, want := range []string{"d2", "仍然开放", "bug", "p0", strings.Repeat("x", 300) + "…", "契约内容", "d3", "多行工单", "\n> 第一行\n> 第二行"} {
 		if !strings.Contains(raw, want) {
@@ -148,6 +148,12 @@ func TestBuildPromptContextBounds(t *testing.T) {
 	if strings.Contains(raw, "TAILTAIL") || strings.Contains(raw, "\n第一行") {
 		t.Fatalf("issue fields must be clipped and fully quoted: %s", raw)
 	}
+	conv.IssueID = "d2"
+	bound := buildPrompt(conv, items, cur, nil, "契约内容")
+	if !strings.HasPrefix(bound, developmentInstructions) || !strings.Contains(bound, "d2") || !strings.Contains(bound, "TAILTAIL") || strings.Contains(bound, "多行工单") || strings.Contains(bound, "契约内容") {
+		t.Fatal("development prompt lost the current issue or included other issues")
+	}
+
 }
 
 // Reproduction: a talk round for a conversation already bound to an issue
@@ -295,8 +301,12 @@ func TestConfirmRequeriesDuplicatesBeforeCreate(t *testing.T) {
 	if len(turn.Draft.Duplicates) != 0 {
 		t.Fatalf("expected no duplicates at draft time, got %+v", turn.Draft.Duplicates)
 	}
-	// A similar issue appears after the draft.
+	// A similar issue appears after the draft; the confirm-time recheck runs
+	// the model read-only and its machine arguments now report d9.
 	desk.addItem("demo", protocol.Item{Issue: protocol.Issue{ID: "d9", Title: "修复登录超时"}})
+	e.mu.Lock()
+	e.model.argv = draftScript(duplicateDraftJSON("d9"))
+	e.mu.Unlock()
 	if _, err := e.Confirm(context.Background(), "alice", turn.ConversationID, 1, nil); err == nil || !strings.Contains(err.Error(), "d9") {
 		t.Fatalf("expected fresh-duplicate ack error, got %v", err)
 	}
@@ -321,7 +331,7 @@ func TestConfirmRequeriesDuplicatesBeforeCreate(t *testing.T) {
 func TestReuseBindsClaimedCandidate(t *testing.T) {
 	desk := newMockDesk()
 	desk.addItem("demo", protocol.Item{Issue: protocol.Issue{ID: "d1", Title: "修复登录超时"}})
-	e := mustEngine(t, desk, draftScript(testDraftJSON), "")
+	e := mustEngine(t, desk, draftScript(duplicateDraftJSON("d1")), "")
 	ctx := context.Background()
 	turn, err := e.Talk(ctx, TalkInput{Project: "demo", User: "alice", Text: "登录总是超时，需要修复"})
 	if err != nil {
@@ -396,18 +406,18 @@ func TestSeeEventPersistFailureUndoes(t *testing.T) {
 	}
 }
 
-// draftReplyText must carry the full body and version-explicit commands.
-func TestDraftReplyTextFullBodyAndVersionCommands(t *testing.T) {
+// draftReplyText must carry the full body and natural choices.
+func TestDraftReplyTextFullBodyAndChoices(t *testing.T) {
 	long := strings.Repeat("正", 1000)
 	reply := draftReplyText(&DraftView{Version: 1, Title: "标题", Body: long})
 	if !strings.Contains(reply, long) {
 		t.Fatal("expected full body without clipping")
 	}
-	if !strings.Contains(reply, "确认 v1") {
-		t.Fatalf("expected explicit confirm command, got %q", reply)
+	if !strings.Contains(reply, "可以继续讨论") || strings.Contains(reply, "确认 v1") {
+		t.Fatalf("expected natural confirmation, got %q", reply)
 	}
 	dup := draftReplyText(&DraftView{Version: 2, Title: "标题", Body: "正文", Duplicates: []Duplicate{{ID: "d7", Title: "已有单"}}})
-	if !strings.Contains(dup, "确认新建 v2") || !strings.Contains(dup, "沿用 v2") || !strings.Contains(dup, "#d7") {
-		t.Fatalf("expected explicit reuse/new commands, got %q", dup)
+	if !strings.Contains(dup, "单独新建") || !strings.Contains(dup, "沿用已有工单") || strings.Contains(dup, "沿用 v2") || !strings.Contains(dup, "#d7") {
+		t.Fatalf("expected reuse/new choices, got %q", dup)
 	}
 }

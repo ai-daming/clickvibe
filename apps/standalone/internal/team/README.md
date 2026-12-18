@@ -41,7 +41,7 @@ checks and any required human approval.
 
 ### CLI integration
 
-Use the [Codex](../../examples/worker.json) or [Pi](../../examples/worker-pi.json)
+Use the [Codex](../../examples/daemon.json) or [Pi](../../examples/daemon-pi.json)
 configuration. Each invocation has a temporary local MCP endpoint. ClickVibe
 passes it to Codex as an MCP server and loads a temporary extension in Pi.
 Codex runs unattended with [per-tool approval](https://developers.openai.com/codex/config-reference/)

@@ -43,6 +43,12 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	if d.Hold != "" {
 		return ErrStale
 	}
+	// Undigested feedback must not be merged over. Act(reply) already saved
+	// the full text and cleared the hold, so keep the branch and just
+	// release the claim for the next round.
+	if d.Feedback != j.Feedback && r.FeedbackDigest != p.FeedbackDigest(d.Feedback) {
+		return s.release(key)
+	}
 	if r.Status != "ready" {
 		switch r.Status {
 		case "failed", "needs_input", "no_changes":

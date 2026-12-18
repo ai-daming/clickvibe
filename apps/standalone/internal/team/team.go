@@ -155,8 +155,13 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 		if res.Status != "ready" && job.Head == "" && t.oldRef != "" {
 			runCmd(context.Background(), []string{"git", "-C", t.repo, "update-ref", "-d", "refs/heads/" + branch, t.oldRef}, dir, "")
 		}
+		// Only a Lead turn that formally digested new feedback confirms it.
+		// Workers are joined above, so t.job.Feedback is settled to read.
 		if err == nil {
 			err = t.firstLogErr()
+		}
+		if err == nil && t.job.Feedback != job.Feedback {
+			res.FeedbackDigest = protocol.FeedbackDigest(t.job.Feedback)
 		}
 	}()
 	if err := t.logf(ctx, "team", "system", "start", "", branch+" "+t.base); err != nil {
@@ -194,6 +199,16 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 		if e != nil {
 			return protocol.Result{}, e
 		}
+		// Pull the latest human feedback before each formal turn; t.call
+		// carries it in the prompt. A failed read stops the run before any
+		// model call so undigested feedback is never silently ignored.
+		fb, err := sink.Feedback(ctx)
+		if err != nil {
+			return protocol.Result{}, t.failf(ctx, "lead", "%v", err)
+		}
+		t.mu.Lock()
+		t.job.Feedback = fb
+		t.mu.Unlock()
 		in := t.drain("lead")
 		out, err := t.call(ctx, lead, in, "", "", false)
 		if err != nil {
@@ -698,7 +713,7 @@ func (t *team) queueMessage(ctx context.Context, from, to, text string) {
 
 func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand string, reply bool) (operation, error) {
 	t.mu.Lock()
-	base, target, spec := t.base, t.job.Base, t.spec
+	base, target, spec, fb := t.base, t.job.Base, t.spec, t.job.Feedback
 	roster := append([]string(nil), t.order...)
 	roles := map[string]string{}
 	for id, mm := range t.members {
@@ -787,8 +802,8 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	} else {
 		fmt.Fprintf(&b, "Board: disabled\n")
 	}
-	if t.job.Feedback != "" {
-		fmt.Fprintf(&b, "Feedback: %s\n", t.job.Feedback)
+	if fb != "" {
+		fmt.Fprintf(&b, "Feedback: %s\n", fb)
 	}
 	if hist := t.hist(m); len(hist) > 0 {
 		fmt.Fprintf(&b, "\n# History\n\n")

@@ -4,8 +4,16 @@ package protocol
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 )
+
+// FeedbackDigest identifies the feedback content a result acknowledged.
+func FeedbackDigest(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
 
 // ErrBaseChanged is returned only when the host detected a moved target
 // before attempting the write. Never use it for an ambiguous write.
@@ -83,12 +91,13 @@ type Event struct {
 	Text    string   `json:"text"`
 }
 type Result struct {
-	Status   string `json:"status"` // ready, needs_input, failed, no_changes
-	Summary  string `json:"summary"`
-	Head     string `json:"head,omitempty"`
-	Review   Review `json:"review,omitempty"`
-	Evidence string `json:"evidence,omitempty"`
-	Spec     string `json:"spec,omitempty"`
+	Status         string `json:"status"` // ready, needs_input, failed, no_changes
+	Summary        string `json:"summary"`
+	Head           string `json:"head,omitempty"`
+	Review         Review `json:"review,omitempty"`
+	Evidence       string `json:"evidence,omitempty"`
+	Spec           string `json:"spec,omitempty"`
+	FeedbackDigest string `json:"feedback_digest,omitempty"`
 }
 type BoardRequest struct {
 	ID     string   `json:"id"`
@@ -123,6 +132,7 @@ type Host interface {
 // Sink is already bound to the current claim. Calls must be safe concurrently.
 type Sink interface {
 	Base(context.Context) (string, error)
+	Feedback(context.Context) (string, error)
 	Log(context.Context, Event) error
 	Board(context.Context, BoardRequest) ([]Post, error)
 }

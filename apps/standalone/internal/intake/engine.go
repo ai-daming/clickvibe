@@ -11,7 +11,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
 )
@@ -21,6 +20,7 @@ var issueContract string
 
 // TalkInput is one user message into the shared intake dialogue.
 type TalkInput struct {
+	Issue          string       `json:"issue,omitempty"`
 	ConversationID string       `json:"conversation_id"`
 	Project        string       `json:"project"`
 	User           string       `json:"-"`
@@ -103,6 +103,9 @@ func (e *Engine) Talk(ctx context.Context, in TalkInput) (Turn, error) {
 	if err := validateConversationInput(in.Project, in.Text, in.Attachments); err != nil {
 		return Turn{}, failStatus(400, "input", "%v", err)
 	}
+	if in.Issue != "" {
+		return e.webDevelopment(ctx, in)
+	}
 	e.mu.Lock()
 	conv := e.lockedConversation(in.ConversationID, in.Project, in.User, "", "")
 	if conv == nil {
@@ -113,7 +116,11 @@ func (e *Engine) Talk(ctx context.Context, in TalkInput) (Turn, error) {
 		e.mu.Unlock()
 		return Turn{}, failStatus(403, "query", "会话属于其他项目，禁止跨项目操作")
 	}
-	return e.talkLocked(ctx, conv, in.Text, in.Attachments)
+	if conv.IssueID != "" {
+		e.mu.Unlock()
+		return Turn{}, failStatus(409, "talk", "会话已绑定 Issue #%s，请在工单中继续讨论开发", conv.IssueID)
+	}
+	return e.talkLocked(ctx, conv, in.Text, in.Attachments, false, nil)
 }
 
 // TalkByFeishu routes a Feishu message into the conversation bound to
@@ -128,24 +135,14 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 		e.mu.Unlock()
 		return Turn{}, failStatus(403, "query", "会话不存在或当前用户无权操作")
 	}
-	// A bound p2p chat never reopens its old conversation: the next natural
-	// language need starts a fresh one. The old conversation keeps its
-	// drafts and confirm records; the version counter is inherited so a
-	// stale confirm of the old draft can never create a new issue.
-	if strings.HasPrefix(user, fsIDPre+fsChatP2P+":") && conv.IssueID != "" {
-		nc := e.st.newConversation("feishu", user, e.cfg.Feishu.Project, ref.Chat)
-		nc.Root = ref.Root
-		nc.NextVersion = conv.NextVersion
-		e.st.evict()
-		conv = nc
-	}
-	return e.talkLocked(ctx, conv, text, atts)
+	return e.talkLocked(ctx, conv, text, atts, containsID(e.cfg.Feishu.Approvers, ref.OpenID), nil)
 }
 
 // FeishuRef locates a Feishu topic for replies.
 type FeishuRef struct {
-	Chat string
-	Root string // root message id; empty on the very first message
+	OpenID string // authenticated sender from Feishu
+	Chat   string
+	Root   string // root message id; empty on the very first message
 }
 
 // talkLocked runs one model round. Callers enter holding e.mu. The talk lock
@@ -154,16 +151,10 @@ type FeishuRef struct {
 // conversation field is read outside the lock. Any new user message
 // immediately invalidates the previously drafted version, even when this
 // round ends in a question or an error.
-func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string, atts []Attachment) (Turn, error) {
+func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string, atts []Attachment, approver bool, items []protocol.Item) (Turn, error) {
 	if conv.busy {
 		e.mu.Unlock()
 		return Turn{}, failStatus(409, "talk", "会话正在处理上一条消息，请稍后再试")
-	}
-	// A bound conversation takes no further talk rounds at all: return the
-	// existing error before touching history, Confirmable or the model.
-	if conv.IssueID != "" {
-		e.mu.Unlock()
-		return Turn{}, failStatus(409, "talk", "会话已绑定 Issue #%s，不允许再提交新版本", conv.IssueID)
 	}
 	if err := e.saveFiles(conv.ID, atts); err != nil {
 		e.mu.Unlock()
@@ -171,6 +162,7 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 	}
 	conv.busy = true
 	conv.Messages = append(conv.Messages, message{At: e.st.now(), Role: "user", Text: text, Attachments: atts})
+	pending := conv.Confirmable
 	conv.Confirmable = 0
 	conv.UpdatedAt = e.st.now()
 	trimMessages(conv)
@@ -188,11 +180,15 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 		}
 		return Turn{ConversationID: conv.ID}, failStatus(400, "model", "模型未配置，无法自动起草；请使用直接建单")
 	}
-	items, err := e.desk.Items(ctx, conv.Project)
-	if err != nil {
-		return release(causef("desk", e.secrets, err))
+	var err error
+	if items == nil {
+		items, err = e.items(ctx, conv.Project)
+		if err != nil {
+			return release(err)
+		}
 	}
-	prompt := buildPrompt(conv, items, text, atts, issueContract)
+	actions := newChatActions(conv, pending, items, approver)
+	prompt := buildPrompt(conv, items, text, atts, issueContract) + actions.context()
 	open := e.source(conv.Project)
 	media := &materialTurn{engine: e, inputs: materialIndex(conv.Messages), limit: webMaterialBytes}
 	if conv.Kind == "feishu" {
@@ -203,7 +199,7 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 	}
 	// Slow phase: the model runs without the talk lock held.
 	e.mu.Unlock()
-	out, runErr := e.model.discuss(ctx, prompt, text, open, media)
+	out, runErr := e.model.discuss(ctx, prompt, text, open, media, actions)
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -217,6 +213,11 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 	}
 	var preview int
 	switch {
+	case actions.request.Action != "" && out.Question == "":
+		turn.Reply, err = actions.apply(ctx, e, conv, text)
+		if err != nil {
+			return Turn{}, err
+		}
 	case strings.TrimSpace(out.Question) != "":
 		turn.Question = strings.TrimSpace(out.Question)
 		turn.Reply = turn.Question
@@ -227,14 +228,18 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 		if err := validateIssueDraft(out.Title, out.Body); err != nil {
 			return Turn{}, failStatus(422, "model", "草稿不完整: %v", err)
 		}
-		dups := similarIssues(items, "", out.Title, out.Body)
+		dups, derr := validateDuplicates(items, out.Duplicates)
+		if derr != nil {
+			return Turn{}, derr
+		}
 		d := draft{
-			Version:    conv.NextVersion,
-			RequestID:  rand.Text(),
-			Title:      strings.TrimSpace(out.Title),
-			Body:       strings.TrimSpace(out.Body),
-			At:         e.st.now(),
-			Duplicates: dups,
+			Version:     conv.NextVersion,
+			RequestID:   rand.Text(),
+			Title:       strings.TrimSpace(out.Title),
+			Body:        strings.TrimSpace(out.Body),
+			At:          e.st.now(),
+			Duplicates:  dups,
+			IssueDigest: issueDigest(items),
 		}
 		conv.NextVersion++
 		conv.Confirmable = d.Version
@@ -272,21 +277,19 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 	return turn, nil
 }
 
-// draftReplyText renders a draft preview for plain-text channels (Feishu).
-// It carries the full body and version-explicit commands.
-func draftReplyText(d *DraftView) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "【草稿 v%d】\n标题：%s\n正文：\n%s\n", d.Version, d.Title, d.Body)
-	if len(d.Duplicates) > 0 {
-		ids := make([]string, 0, len(d.Duplicates))
-		for _, dup := range d.Duplicates {
-			ids = append(ids, "#"+dup.ID+" "+clipRunes(dup.Title, 40))
-		}
-		fmt.Fprintf(&b, "相似 Issue：%s\n如确为同一需求，请回复「沿用 v%d <Issue编号>」；若仍要新建，请回复「确认新建 v%d」。\n", strings.Join(ids, "、"), d.Version, d.Version)
-	} else {
-		fmt.Fprintf(&b, "可以继续讨论，或直接说可以开工。要按预览原文建单，可回复「确认 v%d」。\n", d.Version)
+func draftHint(d *DraftView) string {
+	if len(d.Duplicates) == 0 {
+		return "\n可以继续讨论，确定后直接告诉我是否开工。"
 	}
-	return b.String()
+	var ids []string
+	for _, dup := range d.Duplicates {
+		ids = append(ids, "#"+dup.ID+" "+clipRunes(dup.Title, 40))
+	}
+	return "\n相似 Issue：" + strings.Join(ids, "、") + "。是沿用已有工单，还是单独新建？"
+}
+
+func draftReplyText(d *DraftView) string {
+	return fmt.Sprintf("【草稿 v%d】\n标题：%s\n正文：\n%s%s", d.Version, d.Title, d.Body, draftHint(d))
 }
 
 // Confirm creates the issue for one draft version. The same version always
@@ -302,6 +305,9 @@ func (e *Engine) confirmLocked(ctx context.Context, user, convID string, version
 	conv := e.st.st.Convs[convID]
 	if conv == nil || conv.User != user {
 		return protocol.Issue{}, failStatus(403, "confirm", "会话不存在或当前用户无权操作")
+	}
+	if conv.busy {
+		return protocol.Issue{}, failStatus(409, "confirm", "正在复核查重结果，请稍后重试")
 	}
 	var d *draft
 	for i := range conv.Drafts {
@@ -321,20 +327,47 @@ func (e *Engine) confirmLocked(ctx context.Context, user, convID string, version
 	if err := ackDuplicates(d, ack); err != nil {
 		return protocol.Issue{}, err
 	}
-	// Re-run duplicate detection right before creating: candidates that
-	// appeared after the draft are only allowed with an explicit ack.
 	items, err := e.desk.Items(ctx, conv.Project)
 	if err != nil {
 		return protocol.Issue{}, causef("desk", e.secrets, err)
 	}
-	if fresh := similarIssues(items, "", d.Title, d.Body); len(fresh) > 0 {
-		d.Duplicates = mergeDuplicates(d.Duplicates, fresh)
+	if digest := issueDigest(items); digest != d.IssueDigest {
+		project, title, body := conv.Project, d.Title, d.Body
+		conv.busy = true
+		e.mu.Unlock()
+		ids, err := e.recheckDuplicates(ctx, project, title, body, items)
+		e.mu.Lock()
+		if e.st.st.Convs[convID] != conv {
+			return protocol.Issue{}, failStatus(409, "confirm", "复核期间会话发生变化，请稍后重试")
+		}
+		conv.busy = false
+		if err != nil {
+			return protocol.Issue{}, err
+		}
+		if version != conv.Confirmable || conv.IssueID != "" {
+			return protocol.Issue{}, failStatus(409, "confirm", "草稿版本不存在或已过期")
+		}
+		latest, err := e.desk.Items(ctx, conv.Project)
+		if err != nil {
+			return protocol.Issue{}, causef("desk", e.secrets, err)
+		}
+		latestDigest := issueDigest(latest)
+		if latestDigest != digest {
+			return protocol.Issue{}, failStatus(409, "confirm", "复核期间工单列表再次变化，请稍后重试")
+		}
+		dups, err := validateDuplicates(latest, ids)
+		if err != nil {
+			return protocol.Issue{}, err
+		}
+		d.Duplicates = dups
+		d.IssueDigest = latestDigest
+		if err := e.st.save(); err != nil {
+			return protocol.Issue{}, err
+		}
+		if err := ackDuplicates(d, ack); err != nil {
+			return protocol.Issue{}, err
+		}
 	}
-	if err := ackDuplicates(d, ack); err != nil {
-		return protocol.Issue{}, err
-	}
-	// Separate channel stores can each have a c1:v1. Keep the old key
-	// only for pre-upgrade drafts, in case a write already reached the host.
 	key := d.RequestID
 	if key == "" {
 		key = conv.ID + ":v" + strconv.Itoa(version)
@@ -351,23 +384,6 @@ func (e *Engine) confirmLocked(ctx context.Context, user, convID string, version
 		return issue, err
 	}
 	return issue, nil
-}
-
-// mergeDuplicates unions stored and freshly discovered candidates by ID,
-// preserving the stored order first.
-func mergeDuplicates(stored, fresh []Duplicate) []Duplicate {
-	out := stored
-	seen := map[string]bool{}
-	for _, d := range stored {
-		seen[d.ID] = true
-	}
-	for _, d := range fresh {
-		if !seen[d.ID] {
-			out = append(out, d)
-			seen[d.ID] = true
-		}
-	}
-	return out
 }
 
 func ackDuplicates(d *draft, ack []string) error {
@@ -436,7 +452,7 @@ func (e *Engine) Conversations(user string) []ConvView {
 	defer e.mu.Unlock()
 	var out []ConvView
 	for _, c := range e.st.st.Convs {
-		if c.User == user {
+		if c.User == user && c.Kind != "development" {
 			out = append(out, *convView(c))
 		}
 	}
@@ -461,6 +477,7 @@ func convView(c *conversation) *ConvView {
 	// older expired versions must not keep showing a confirm button.
 	for _, d := range c.Drafts {
 		d.RequestID = ""
+		d.IssueDigest = ""
 		d.Duplicates = append([]Duplicate(nil), d.Duplicates...)
 		if d.Version == c.Confirmable {
 			v.Drafts = append(v.Drafts, d)
@@ -491,12 +508,17 @@ func (e *Engine) itemOf(ctx context.Context, project, issueID string) (protocol.
 	if err != nil {
 		return protocol.Item{}, false, err
 	}
+	item, ok := findItem(list, issueID)
+	return item, ok, nil
+}
+
+func findItem(list []protocol.Item, issueID string) (protocol.Item, bool) {
 	for _, it := range list {
 		if it.Issue.ID == issueID {
-			return it, true, nil
+			return it, true
 		}
 	}
-	return protocol.Item{}, false, nil
+	return protocol.Item{}, false
 }
 
 // ConversationByFeishu returns the conversation bound to (chat, sender).
@@ -514,25 +536,28 @@ func (e *Engine) ConversationByFeishu(chat, user string) (*ConvView, bool) {
 	return convView(conv), true
 }
 
-// ResolveApprove finds the current candidate head for one issue. Both the Web
-// console and Feishu approvals must pass this actual head, never user input.
+// ResolveApprove finds the candidate shown in the Web Console.
 func (e *Engine) ResolveApprove(ctx context.Context, project, issueID string) (protocol.Item, error) {
-	items, err := e.desk.Items(ctx, project)
+	item, found, err := e.itemOf(ctx, project, issueID)
 	if err != nil {
-		return protocol.Item{}, causef("desk", e.secrets, err)
+		return protocol.Item{}, err
 	}
-	for _, it := range items {
-		if it.Issue.ID == issueID {
-			if it.Status != "approval" {
-				return protocol.Item{}, failStatus(409, "approve", "当前状态 %s 不支持批准", statusText(it.Status))
-			}
-			if it.PR.Head == "" || it.PR.Merged || it.PR.Closed {
-				return protocol.Item{}, failStatus(409, "approve", "没有可批准的候选版本")
-			}
-			return it, nil
-		}
+	if !found {
+		return protocol.Item{}, failStatus(404, "approve", "未找到该 Issue")
 	}
-	return protocol.Item{}, failStatus(404, "approve", "未找到该 Issue")
+	return item, checkCandidate(item)
+}
+
+// Both chat and explicit approvals bind the version the user is acting on.
+// Server.Act checks the same candidate again at write time.
+func checkCandidate(it protocol.Item) error {
+	if it.Status != "approval" {
+		return failStatus(409, "approve", "当前状态 %s 不支持批准", statusText(it.Status))
+	}
+	if it.PR.Head == "" || it.PR.Merged || it.PR.Closed {
+		return failStatus(409, "approve", "没有可批准的候选版本")
+	}
+	return nil
 }
 
 // SeeEvent records channel event ids; true means all keys were first
@@ -570,10 +595,8 @@ func (e *Engine) accept(job *fsJob, eventIDs ...string) (bool, error) {
 		// Bind the first mentioned message before ACK. An unmentioned upload
 		// can follow immediately, while this job is queued or downloading.
 		if e.cfg.Feishu.socketChat != "" && e.st.st.Feishu[job.Chat+"\x00"+job.Who] == "" {
-			if cmd, _ := parseCommand(job.Text); cmd == "" || len(job.Resources) > 0 {
-				started = e.st.newConversation("feishu", job.Who, job.Project, job.Chat)
-				started.Root = job.Root
-			}
+			started = e.st.newConversation("feishu", job.Who, job.Project, job.Chat)
+			started.Root = job.Root
 		}
 	}
 	e.st.evict()
@@ -597,6 +620,10 @@ func (e *Engine) accept(job *fsJob, eventIDs ...string) (bool, error) {
 func (e *Engine) Reuse(ctx context.Context, user, convID string, version int, issueID string) (protocol.Issue, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.reuseLocked(ctx, user, convID, version, issueID)
+}
+
+func (e *Engine) reuseLocked(ctx context.Context, user, convID string, version int, issueID string) (protocol.Issue, error) {
 	conv := e.st.st.Convs[convID]
 	if conv == nil || conv.User != user {
 		return protocol.Issue{}, failStatus(403, "reuse", "会话不存在或当前用户无权操作")
@@ -643,29 +670,6 @@ func (e *Engine) Reuse(ctx context.Context, user, convID string, version int, is
 	return item.Issue, nil
 }
 
-// StatusSummary renders one project's open items for plain-text channels.
-func (e *Engine) StatusSummary(ctx context.Context, project string) (string, error) {
-	items, err := e.desk.Items(ctx, project)
-	if err != nil {
-		return "", causef("desk", e.secrets, err)
-	}
-	if len(items) == 0 {
-		return "项目 " + project + " 暂无工单", nil
-	}
-	sort.Slice(items, func(i, j int) bool { return items[i].Issue.ID < items[j].Issue.ID })
-	var b strings.Builder
-	fmt.Fprintf(&b, "项目 %s 共 %d 张工单：\n", project, len(items))
-	for i, it := range items {
-		if i >= 8 {
-			fmt.Fprintf(&b, "…其余 %d 张略\n", len(items)-8)
-			break
-		}
-		state := statusText(it.Status)
-		fmt.Fprintf(&b, "#%s [%s] %s\n", it.Issue.ID, state, clipRunes(it.Issue.Title, 60))
-	}
-	return strings.TrimSpace(b.String()), nil
-}
-
 // Act performs one desk action on behalf of an identified user.
 func (e *Engine) Act(ctx context.Context, a protocol.Action) error {
 	if err := validAction(a); err != nil {
@@ -706,6 +710,8 @@ func statusText(s string) string {
 		return "待批准"
 	case "closed":
 		return "已关闭"
+	case "cancelled":
+		return "已取消"
 	case "paused":
 		return "已暂停"
 	default:
@@ -780,19 +786,25 @@ func buildPrompt(conv *conversation, items []protocol.Item, text string, atts []
 		b.WriteString("\n")
 	}
 
-	b.WriteString(modelInstructions)
-	b.WriteString("\n\n# 背景\n\n## 契约\n\n" + contract + "\n\n")
+	if conv.IssueID == "" {
+		b.WriteString(modelInstructions)
+		b.WriteString("\n\n# 背景\n\n## 契约\n\n" + contract + "\n\n")
+	} else {
+		b.WriteString(developmentInstructions)
+	}
 	b.WriteString("## 项目\n\n" + conv.Project + "\n\n")
 	if conv.IssueID != "" {
 		b.WriteString("## 关联 Issue\n\n" + conv.IssueID + "\n\n")
 	}
 	first := true
 	for _, it := range items {
-		if it.Issue.Closed {
+		if (conv.IssueID == "" && it.Issue.Closed) || (conv.IssueID != "" && conv.IssueID != it.Issue.ID) {
 			continue
 		}
 		if first {
-			b.WriteString("## 开放工单\n\n")
+			if conv.IssueID == "" {
+				b.WriteString("## 开放工单\n\n")
+			}
 			first = false
 		}
 		b.WriteString("### Issue " + it.Issue.ID + "\n")
@@ -800,7 +812,15 @@ func buildPrompt(conv *conversation, items []protocol.Item, text string, atts []
 		if len(it.Issue.Labels) > 0 {
 			b.WriteString(quote("标签："+strings.Join(it.Issue.Labels, ", ")) + "\n")
 		}
-		b.WriteString(quote(clipRunes(it.Issue.Body, 300)) + "\n\n")
+		if conv.IssueID == it.Issue.ID {
+			b.WriteString(quote(it.Issue.Body) + "\n")
+		} else {
+			b.WriteString(quote(clipRunes(it.Issue.Body, 300)) + "\n")
+		}
+		b.WriteString(quote("状态："+statusText(it.Status)+" "+it.Status+" "+clipRunes(it.Detail, 1200)) + "\n")
+		if it.PR.Head != "" {
+			b.WriteString(quote("PR："+it.PR.URL+" 候选 "+it.PR.Head) + "\n")
+		}
 	}
 	hist := conv.Messages
 	if len(hist) > 0 {
@@ -819,73 +839,4 @@ func buildPrompt(conv *conversation, items []protocol.Item, text string, atts []
 	b.WriteString("## 当前消息\n\n")
 	writeMsg("用户", message{Role: "user", Text: text, Attachments: atts})
 	return b.String()
-}
-
-// similarIssues flags open issues whose title/body overlap the draft enough
-// to plausibly be the same need. The draft's own created issue is skipped.
-func similarIssues(items []protocol.Item, ownIssueID, title, body string) []Duplicate {
-	dt := tokens(title + " " + clipRunes(body, 300))
-	if len(dt) == 0 {
-		return nil
-	}
-	var out []Duplicate
-	seen := map[string]bool{}
-	for _, it := range items {
-		if it.Issue.Closed || it.Issue.ID == ownIssueID || seen[it.Issue.ID] {
-			continue
-		}
-		it2 := tokens(it.Issue.Title + " " + clipRunes(it.Issue.Body, 300))
-		if jaccard(dt, it2) >= 0.3 ||
-			(it.Issue.Title != "" && (strings.Contains(title, it.Issue.Title) || strings.Contains(it.Issue.Title, title))) {
-			out = append(out, Duplicate{ID: it.Issue.ID, Title: it.Issue.Title})
-			seen[it.Issue.ID] = true
-		}
-	}
-	if len(out) > 5 {
-		out = out[:5]
-	}
-	return out
-}
-
-// tokens lowercases and splits text into CJK single runes plus latin/digit
-// word runs, so both Chinese and English titles compare sensibly.
-func tokens(s string) map[string]bool {
-	out := map[string]bool{}
-	var word []rune
-	flush := func() {
-		if len(word) > 0 {
-			out[string(word)] = true
-			word = word[:0]
-		}
-	}
-	for _, r := range strings.ToLower(s) {
-		switch {
-		case unicode.Is(unicode.Han, r):
-			flush()
-			out[string(r)] = true
-		case unicode.IsLetter(r) || unicode.IsDigit(r):
-			word = append(word, r)
-		default:
-			flush()
-		}
-	}
-	flush()
-	return out
-}
-
-func jaccard(a, b map[string]bool) float64 {
-	if len(a) == 0 || len(b) == 0 {
-		return 0
-	}
-	inter := 0
-	for t := range a {
-		if b[t] {
-			inter++
-		}
-	}
-	union := len(a) + len(b) - inter
-	if union == 0 {
-		return 0
-	}
-	return float64(inter) / float64(union)
 }
