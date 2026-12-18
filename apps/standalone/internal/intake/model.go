@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -108,7 +109,7 @@ func (m *modelRunner) discuss(ctx context.Context, prompt, text string, open fun
 	capture.mu.Unlock()
 	if actions != nil && actions.request.Action != "" {
 		if out.Title != "" {
-			return modelOutput{}, errors.New("同一轮不能同时提交草稿和工单操作")
+			return modelOutput{}, errConflict
 		}
 		// The model that read untrusted project material cannot approve its
 		// own draft request: an independent check re-reads only the sender's
@@ -234,25 +235,29 @@ func (m *modelRunner) invoke(ctx context.Context, prompt string, tools modeltool
 	return strings.TrimSpace(out.String()), nil
 }
 
-// modelEnv builds a filtered environment for the model CLI: credential
-// variables are dropped so a prompt-injected command cannot read them.
-func modelEnv() []string {
-	var out []string
-	for _, kv := range os.Environ() {
-		key := kv
-		if i := strings.IndexByte(kv, '='); i >= 0 {
-			key = kv[:i]
+// Do not pass channel, repository or inter-service credentials to the CLI.
+func credential(kv string) bool {
+	key, _, _ := strings.Cut(kv, "=")
+	for _, prefix := range []string{"CV_", "CLICKVIBE_", "FEISHU_", "GH_", "GITHUB_", "GIT_", "SSH_"} {
+		if strings.HasPrefix(key, prefix) {
+			return true
 		}
-		switch key {
-		case "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN":
-			continue
-		}
-		if strings.HasPrefix(key, "CV_") || strings.HasPrefix(key, "CLICKVIBE_") || strings.HasPrefix(key, "FEISHU_") {
-			continue
-		}
-		out = append(out, kv)
 	}
-	return out
+	return false
+}
+
+// ClearCredentials runs once at startup, after reading the service token.
+func ClearCredentials() {
+	for _, kv := range os.Environ() {
+		if credential(kv) {
+			key, _, _ := strings.Cut(kv, "=")
+			os.Unsetenv(key)
+		}
+	}
+}
+
+func modelEnv() []string {
+	return slices.DeleteFunc(os.Environ(), credential)
 }
 
 // limitedWriter keeps at most n bytes and silently drops the excess;
@@ -271,13 +276,4 @@ func (l *limitedWriter) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	return l.w.Write(p)
-}
-
-// clipRunes clips text to n runes with an ellipsis, for chat previews.
-func clipRunes(text string, n int) string {
-	r := []rune(text)
-	if len(r) <= n {
-		return text
-	}
-	return string(r[:n]) + "…"
 }

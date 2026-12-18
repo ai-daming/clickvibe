@@ -1,0 +1,167 @@
+// Package intake executes one private, pre-issue turn at a time. The
+// connector owns the journal. No local repository or channel state lives here.
+package intake
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/standalone/internal/dialog"
+	"github.com/ai-daming/clickvibe/apps/standalone/internal/intakeapi"
+	"github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
+)
+
+type Config struct {
+	Listen       string   `json:"listen"`
+	Server       string   `json:"server"`
+	Model        []string `json:"model"`
+	ModelTimeout int      `json:"model_timeout"`
+}
+
+var errConflict = errors.New("同一轮不能同时提交草稿和工单操作")
+
+func Handler(cfg Config, token string) http.Handler {
+	timeout := time.Duration(cfg.ModelTimeout) * time.Second
+	if timeout <= 0 {
+		timeout = 90 * time.Second
+	}
+	model := modelRunner{argv: cfg.Model, timeout: timeout, secrets: []string{token}}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/discuss", func(w http.ResponseWriter, r *http.Request) {
+		if token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+			w.WriteHeader(401)
+			return
+		}
+		var q dialog.Request
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<20))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&q) != nil || decoder.Decode(new(any)) != io.EOF || q.Scope == "" || q.Project == "" || q.NextVersion < 1 || q.Confirm && q.Pending == nil || !q.Confirm && len(q.Messages) == 0 {
+			w.WriteHeader(400)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 2*timeout+time.Minute)
+		defer cancel()
+		result, err := model.turn(ctx, intakeapi.NewClient(cfg.Server, token, q.Scope), q)
+		if errors.Is(err, errConflict) {
+			result = dialog.Response{Conflict: "mixed"}
+		} else if err != nil {
+			w.WriteHeader(502)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(result)
+	})
+	return mux
+}
+
+func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog.Request) (dialog.Response, error) {
+	var result dialog.Response
+	projects, err := desk.Projects(ctx)
+	if err != nil || !slices.Contains(projects, q.Project) {
+		return result, errors.New("project unavailable")
+	}
+	items, err := desk.Items(ctx, q.Project)
+	if err != nil {
+		return result, err
+	}
+	if q.Confirm {
+		result.Draft = q.Pending
+		err = m.confirm(ctx, desk, q, items, &result)
+		return result, err
+	}
+	last := len(q.Messages) - 1
+	cur := q.Messages[last]
+	actions := &chatActions{pending: q.Pending}
+	prompt := buildPrompt(q.Project, items, q.Messages[:last], cur.Text, cur.Attachments, issueContract) + actions.context()
+	media := &materialTurn{inputs: map[string]Attachment{}, limit: dialog.WebMaterialBytes, readFile: func(a Attachment) ([]byte, error) { return desk.Material(ctx, a.ID) }}
+	if q.Feishu {
+		media.limit = dialog.FsMaterialBytes
+	}
+	for _, msg := range q.Messages {
+		for _, a := range msg.Attachments {
+			if a.ID != "" {
+				media.inputs[a.ID] = a
+			}
+		}
+	}
+	open := func(ctx context.Context) (protocol.Source, error) { return desk.IntakeSource(ctx, q.Project) }
+	out, err := m.discuss(ctx, prompt, cur.Text, open, media, actions)
+	if err != nil {
+		return result, err
+	}
+	result.Files = media.result()
+	for _, file := range result.Files {
+		result.Content = append(result.Content, file.Data)
+	}
+	switch {
+	case strings.TrimSpace(out.Question) != "":
+		result.Question = strings.TrimSpace(out.Question)
+	case actions.request.Action == "reuse":
+		result.Reuse = actions.request.Issue
+	case actions.request.Action == "confirm":
+		result.Draft = q.Pending
+		for _, dup := range q.Pending.Duplicates {
+			q.Ack = append(q.Ack, dup.ID)
+		}
+		items, err = desk.Items(ctx, q.Project)
+		if err == nil {
+			err = m.confirm(ctx, desk, q, items, &result)
+		}
+	case out.Title != "":
+		dups, e := validateDuplicates(items, out.Duplicates)
+		if e != nil {
+			return result, e
+		}
+		result.Draft = &draft{Version: q.NextVersion, RequestID: rand.Text(), Title: strings.TrimSpace(out.Title), Body: strings.TrimSpace(out.Body), At: time.Now(), Duplicates: dups, IssueDigest: issueDigest(items)}
+		if out.Create && len(dups) == 0 {
+			items, err = desk.Items(ctx, q.Project)
+			if err == nil {
+				err = m.confirm(ctx, desk, q, items, &result)
+			}
+		}
+	case len(result.Files) == 0:
+		return result, errors.New("empty result")
+	}
+	return result, err
+}
+
+// A changed open set invalidates the model's earlier comparison. Recheck
+// without write tools and ensure the snapshot is still current before create.
+func (m *modelRunner) confirm(ctx context.Context, desk *intakeapi.Client, q dialog.Request, items []protocol.Item, result *dialog.Response) error {
+	d := result.Draft
+	if digest := issueDigest(items); digest != d.IssueDigest {
+		ids, err := m.recheckDuplicates(ctx, q.Project, d.Title, d.Body, items)
+		if err != nil {
+			return err
+		}
+		latest, err := desk.Items(ctx, q.Project)
+		if err != nil {
+			return err
+		}
+		if issueDigest(latest) != digest {
+			result.Conflict = "changed"
+			return nil
+		}
+		d.Duplicates, err = validateDuplicates(latest, ids)
+		if err != nil {
+			return err
+		}
+		d.IssueDigest = digest
+	}
+	for _, dup := range d.Duplicates {
+		if !slices.Contains(q.Ack, dup.ID) {
+			result.Conflict = "duplicates"
+			return nil
+		}
+	}
+	_, err := desk.Create(ctx, q.Project, d.Title, d.Body, d.RequestID)
+	return err
+}

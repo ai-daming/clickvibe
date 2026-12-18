@@ -1,5 +1,6 @@
 /dist/
 /server.json
+/intake.json
 /daemon.json
 /runner.json
 /worker.json

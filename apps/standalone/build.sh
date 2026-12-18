@@ -5,9 +5,10 @@ dest=${1:-./dist}
 mkdir -p "$dest"
 # Do not overwrite a running image in place. The polling process can be
 # restarted separately while existing teams keep their descriptors.
-for name in clickvibe-runner clickvibe-server; do
+# clickvibe-intake is optional: it only serves pre-issue discussions.
+for name in clickvibe-runner clickvibe-server clickvibe-intake; do
   go build -trimpath -ldflags="-s -w" -o "$dest/$name.new" "./cmd/$name"
 done
-for name in clickvibe-runner clickvibe-server; do
+for name in clickvibe-runner clickvibe-server clickvibe-intake; do
   mv -f "$dest/$name.new" "$dest/$name"
 done

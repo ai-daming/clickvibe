@@ -18,21 +18,24 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/standalone/internal/connector"
+	"github.com/ai-daming/clickvibe/apps/standalone/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/standalone/internal/host"
-	"github.com/ai-daming/clickvibe/apps/standalone/internal/intake"
+	"github.com/ai-daming/clickvibe/apps/standalone/internal/intakeapi"
 	"github.com/ai-daming/clickvibe/apps/standalone/internal/node"
 	p "github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/standalone/internal/server"
 )
 
 type config struct {
-	Listen   string               `json:"listen"`
-	DataDir  string               `json:"data_dir"`
-	Admin    string               `json:"admin"`
-	Projects []p.Project          `json:"projects"`
-	Board    bool                 `json:"board"`
-	Socket   *intake.SocketConfig `json:"feishu_socket"`
-	Intake   intake.Config        `json:"intake"`
+	Feishu   connector.FeishuConfig  `json:"feishu"`
+	Listen   string                  `json:"listen"`
+	DataDir  string                  `json:"data_dir"`
+	Admin    string                  `json:"admin"`
+	Projects []p.Project             `json:"projects"`
+	Board    bool                    `json:"board"`
+	Socket   *connector.SocketConfig `json:"feishu_socket"`
+	Intake   connector.Endpoint      `json:"intake"`
 }
 
 func main() {
@@ -80,15 +83,29 @@ func serve(file string) error {
 		return fmt.Errorf("data directory: %w", e)
 	}
 	defer guard.Close()
-	cfg.Intake.DataDir = filepath.Join(cfg.DataDir, "intake")
+	channels := connector.Config{DataDir: filepath.Join(cfg.DataDir, "connector"), Feishu: cfg.Feishu, Intake: cfg.Intake}
+	if cfg.Intake.URL != "" && os.Getenv("CV_INTAKE_TOKEN") == "" {
+		fmt.Fprintln(os.Stderr, "Intake disabled: CV_INTAKE_TOKEN is unset")
+		channels.Intake = connector.Endpoint{}
+	}
+	if channels.Intake.URL != "" {
+		channels.Token = os.Getenv("CV_INTAKE_TOKEN")
+		if !dialog.ValidURL(cfg.Intake.URL) || cfg.Intake.Timeout < 0 {
+			return errors.New("invalid intake endpoint")
+		}
+		if channels.Token == token || channels.Token == pw {
+			return errors.New("set a separate CV_INTAKE_TOKEN")
+		}
+		channels.Registry = intakeapi.NewRegistry(channels.Token)
+	}
 	socketSecret := os.Getenv("CV_FEISHU_SECRET")
 	if socketSecret != "" && cfg.Socket == nil {
-		cfg.Intake.Feishu.AppSecret = socketSecret
+		channels.Feishu.AppSecret = socketSecret
 	}
 	if token := os.Getenv("CV_FEISHU_VERIFICATION_TOKEN"); token != "" {
-		cfg.Intake.Feishu.VerificationToken = token
+		channels.Feishu.VerificationToken = token
 	}
-	for _, name := range []string{"CV_SERVER_TOKEN", "CV_ADMIN_PASSWORD", "CV_FEISHU_SECRET", "CV_FEISHU_VERIFICATION_TOKEN"} {
+	for _, name := range []string{"CV_INTAKE_TOKEN", "CV_SERVER_TOKEN", "CV_ADMIN_PASSWORD", "CV_FEISHU_SECRET", "CV_FEISHU_VERIFICATION_TOKEN"} {
 		os.Unsetenv(name)
 	}
 	hosts := map[string]p.Host{}
@@ -131,11 +148,16 @@ func serve(file string) error {
 	if e = s.Enroll(enroll); e != nil {
 		return fmt.Errorf("project enrollment: %w", e)
 	}
-	ui, e := intake.New(s, cfg.Intake)
+	ui, e := connector.New(s, channels)
 	if e != nil {
 		return e
 	}
-	srv := &http.Server{Handler: s.Handler(token, cfg.Admin, pw, ui), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 60 * time.Second, IdleTimeout: 90 * time.Second}
+	mux := http.NewServeMux()
+	mux.Handle("/", s.Handler(token, cfg.Admin, pw, ui))
+	if channels.Registry != nil {
+		mux.Handle(intakeapi.Prefix, channels.Registry)
+	}
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 60 * time.Second, IdleTimeout: 90 * time.Second}
 	ln, e := net.Listen("tcp", cfg.Listen)
 	if e != nil {
 		return e
@@ -145,7 +167,7 @@ func serve(file string) error {
 	defer cancel()
 	done := make(chan error, 2)
 	if cfg.Socket != nil {
-		go func() { done <- cfg.Socket.Listen(ctx, s, cfg.Intake, socketSecret) }()
+		go func() { done <- cfg.Socket.Listen(ctx, s, channels, socketSecret) }()
 	}
 	return runHTTP(ctx, srv, ln, done)
 }
