@@ -13,6 +13,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -145,13 +147,63 @@ func serve(file string) error {
 	if cfg.Socket != nil {
 		go func() { done <- cfg.Socket.Listen(ctx, s, cfg.Intake, socketSecret) }()
 	}
+	return runHTTP(ctx, srv, ln, done)
+}
+
+func runHTTP(ctx context.Context, srv *http.Server, ln net.Listener, done chan error) error {
+	defer ln.Close()
+	var mu sync.Mutex
+	var active int
+	var idle chan struct{} // nil until drain begins; closed when active hits zero
+
+	orig := srv.Handler
+	srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/exec/tick" {
+			orig.ServeHTTP(w, r)
+			return
+		}
+		mu.Lock()
+		if idle != nil {
+			mu.Unlock()
+			if strings.HasPrefix(r.URL.Path, "/api/v1/exec/") {
+				w.Header().Set("X-ClickVibe-Restart", "1")
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		active++
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			active--
+			if idle != nil && active == 0 {
+				close(idle)
+			}
+			mu.Unlock()
+		}()
+		orig.ServeHTTP(w, r)
+	})
+
 	go func() { done <- srv.Serve(ln) }()
+
+	var err error
 	select {
 	case <-ctx.Done():
-		drain, stop := context.WithTimeout(context.Background(), 30*time.Minute)
-		defer stop()
-		return srv.Shutdown(drain)
-	case e := <-done:
-		return e
+	case err = <-done:
 	}
+
+	mu.Lock()
+	idle = make(chan struct{})
+	if active == 0 {
+		close(idle)
+	}
+	mu.Unlock()
+
+	dctx, stop := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer stop()
+	select {
+	case <-idle:
+	case <-dctx.Done():
+	}
+	return errors.Join(err, srv.Shutdown(dctx))
 }
