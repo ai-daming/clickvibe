@@ -2,11 +2,11 @@
 
 [统一架构](../../docs/design/standalone.md) · [Issue 契约](../../docs/issue-contract.md) · [团队命令协议](internal/team/README.md)
 
-当前版本在同一台 macOS 或 Linux 主机运行两个程序。`clickvibe-server` 内置 Web Console、飞书接入和可选的需求讨论能力，管理项目、授权和执行记录。`clickvibe-runner` 主动领活并托管 Team，替换 Runner 主进程时，活跃 Team 可继续运行。Worker 指团队中负责写代码的 Agent。两个程序需访问同一组本地路径。以下步骤不需要旧版服务、旧库、GitHub 账号或 GitLab。
+当前版本在同一台 macOS 或 Linux 主机运行三个程序。`clickvibe-server` 内置 Web Console 和飞书接入，管理项目、授权和执行记录，不运行模型。可选的 `clickvibe-intake` 独立进程提供建单前的需求讨论。`clickvibe-runner` 主动领活并托管 Team，替换 Runner 主进程时，活跃 Team 可继续运行。Worker 指团队中负责写代码的 Agent。Server 和 Runner 需访问同一组本地路径。以下步骤不需要旧版服务、旧库、GitHub 账号或 GitLab。
 
 ## 快速试用
 
-在独立版目录 `apps/standalone` 运行。预编译包已经包含 `dist/`，从源码试用时需先运行 `./build.sh`。准备 Python 3、Git 和已登录的模型 CLI。试用时只启动下面两个命令中的一个。
+在独立版目录 `apps/standalone` 运行。预编译包已经包含 `dist/`，从源码试用时需先运行 `./build.sh`。准备 Python 3、Git 和已登录的模型 CLI。试用时只启动下面两个命令中的一个；脚本默认同时启动可选的 Intake，加 `--no-intake` 则不启动，建单前的模型讨论随之停用。
 
 ```sh
 python3 try-local.py codex
@@ -32,29 +32,40 @@ cd apps/standalone
 ./build.sh
 cp examples/server.json server.json
 cp examples/runner.json runner.json
+cp examples/intake.json intake.json
 ```
 
-1. 编辑 [server.json 示例](examples/server.json)。设置绝对路径 `data_dir` 和 `projects[].path`，把 `base` 设为项目的目标分支，讨论和开发都跟随它。升级旧配置时请删除 `intake.sources`。把 `checks` 改为该项目的测试命令参数数组。示例只检查最近一次提交的格式，不能证明业务正确。保持 `manual: true` 可在合入前由人确认。
-2. 编辑 [runner.json 示例](examples/runner.json)。设置绝对路径 `runtime`。示例对三个角色均使用已登录的 Codex CLI。也可以使用 Pi 或 Claude Code。每个参数独占数组一项。Agent 用自然语言沟通，派工、发信、读写留言板、交付和正式评审调用工具。自定义命令需要接入[团队工具](internal/team/README.md)。单纯打印文字或 JSON 无法请求操作。
-3. 两个进程通过环境变量共享一个随机值 `CV_SERVER_TOKEN`，只有 Server 需要 `CV_ADMIN_PASSWORD`。以下示例在同一个终端运行，值由终端私下输入，进程均不要求把凭据写入 JSON。
+1. 编辑 [server.json 示例](examples/server.json)。设置绝对路径 `data_dir` 和 `projects[].path`，把 `base` 设为项目的目标分支，讨论和开发都跟随它。`intake` 指向可选的讨论服务，填 `url` 和 `timeout`（Server 等待 Intake 一轮回复的秒数）；不需要讨论时删除整个 `intake` 块。升级旧配置时请删除 `intake.sources` 和 `intake.model`，把 `intake.feishu` 移到顶层 `feishu`（`feishu_socket` 不变）；连接状态改存 `data_dir/connector/connector-state.json`，旧数据不自动迁移。把 `checks` 改为该项目的测试命令参数数组。示例只检查最近一次提交的格式，不能证明业务正确。保持 `manual: true` 可在合入前由人确认。
+2. 编辑 [intake.json 示例](examples/intake.json)。`listen` 是 Intake 监听地址，需与 server.json 的 `intake.url` 一致；`server` 指回 Server 地址。`model` 是讨论使用的模型 CLI，每个参数独占数组一项；`model_timeout` 限制单次模型调用（秒，默认 90），应小于 `intake.timeout`。只监听本机即可，无需对外开放端口。
+3. 编辑 [runner.json 示例](examples/runner.json)。设置绝对路径 `runtime`。示例对三个角色均使用已登录的 Codex CLI。也可以使用 Pi 或 Claude Code。每个参数独占数组一项。Agent 用自然语言沟通，派工、发信、读写留言板、交付和正式评审调用工具。自定义命令需要接入[团队工具](internal/team/README.md)。单纯打印文字或 JSON 无法请求操作。
+4. Server 与 Runner 通过环境变量共享一个随机值 `CV_SERVER_TOKEN`；Server 与 Intake 共享另一个独立随机值 `CV_INTAKE_TOKEN`，它与 Runner 令牌、控制台密码互不相同，也不传给 Runner；只有 Server 需要 `CV_ADMIN_PASSWORD`。若上一个终端 `export` 过这些变量，本终端的子进程会继承旧值并传给错误的进程，因此示例先用 `unset` 清空再读入。每个值只传给需要的进程，进程均不要求把凭据写入 JSON。
 
 ```bash
+unset CV_SERVER_TOKEN CV_INTAKE_TOKEN CV_ADMIN_PASSWORD
 read -rs -p 'Runner token: ' CV_SERVER_TOKEN
+echo
+read -rs -p 'Intake token: ' CV_INTAKE_TOKEN
 echo
 read -rs -p 'Console password: ' CV_ADMIN_PASSWORD
 echo
-export CV_SERVER_TOKEN
-CV_ADMIN_PASSWORD="$CV_ADMIN_PASSWORD" ./dist/clickvibe-server -config server.json &
+CV_SERVER_TOKEN="$CV_SERVER_TOKEN" CV_INTAKE_TOKEN="$CV_INTAKE_TOKEN" \
+  CV_ADMIN_PASSWORD="$CV_ADMIN_PASSWORD" ./dist/clickvibe-server -config server.json &
 server_pid=$!
-./dist/clickvibe-runner -config runner.json &
+CV_INTAKE_TOKEN="$CV_INTAKE_TOKEN" ./dist/clickvibe-intake -config intake.json &
+intake_pid=$!
+CV_SERVER_TOKEN="$CV_SERVER_TOKEN" ./dist/clickvibe-runner -config runner.json &
 runner_pid=$!
 ```
 
-使用 Bash 运行这段示例。打开 [本机控制台](http://127.0.0.1:8787/)，用配置的管理员用户名（默认 `admin`）和输入的密码登录。默认只监听本机。若通过反向代理开放访问，自行配置 HTTPS，限定访问范围。执行令牌只可访问执行接口。
+使用 Bash 运行这段示例。打开 [本机控制台](http://127.0.0.1:8787/)，用配置的管理员用户名（默认 `admin`）和输入的密码登录。默认只监听本机。若通过反向代理开放访问，自行配置 HTTPS，限定访问范围。执行令牌只可访问执行接口。Intake 令牌只用于 Server 与 Intake 之间的调用。
 
-建单前的需求模型随 Server 配置。建单后，当前 Team 的 Lead 接话。没有活跃 Team 时，Server 按工单事实回复。建单、Team 启动和本次执行结束都会通知原会话。[目标架构](../../docs/design/standalone.md)中的独立 Intake 和多机 Runner 仍待实现。
+Intake 只通过 Server HTTP 接口获取项目名称、开放工单、目标分支快照及会话附件。请用无 Git 凭据、无需访问项目目录的账号运行 Intake。进程会清除 Git、GitHub、SSH 和 ClickVibe 的凭据环境变量，模型 CLI 也收不到 `CV_INTAKE_TOKEN`。环境变量过滤无法隔离同一系统账号保存在磁盘上的凭据。
 
-在「工单」中直接建单，或者在「需求会话」中先一起看代码、聊需求，明确说可以开工后才建单。需要预览时可以直接提出。已有有效 Issue 可以跳过 Intake，不配置 `intake.model` 也能领取。刷新查看执行情况，点开待批准的单核实版本后批准。审批针对页面中显示的提交。若需求、基线或候选变化，须重新检查、评审。建单后，开发对话会写入项目 Issue 评论，项目中有评论阅读权限的人可以看到原话。Lead 提问时会保留工作区等回复，也可以继续安排其他工作。等人时仍占一个 Team 名额。部分交付需写明剩余内容，合入后原单保留，明确继续才会创建下一条分支。取消或暂停会撤销当前领取权。
+缺少 `CV_INTAKE_TOKEN` 时 Server 关闭讨论并继续运行。令牌与管理员密码或 Runner 令牌相同时，Server 拒绝使用这份配置。不需要讨论时，删除 `server.json` 中的 `intake` 块，省略 `intake.json`、Intake 令牌和启动命令。试用脚本可直接加 `--no-intake`。Server 用 `data_dir/connector/connector-state.json` 保存绑定和会话，飞书长连接按群与项目分目录。旧的 `intake-state.json` 不迁移，升级前的会话与绑定需要重建。
+
+建单前的需求讨论由可选的 Intake 进程按 `intake.json` 的 `model` 运行；Server 不运行模型，只按轮次转发会话并授权 Intake 读取项目和材料。建单后，当前 Team 的 Lead 接话。没有活跃 Team 时，Server 按工单事实回复。建单、Team 启动和本次执行结束都会通知原会话。Intake 未启动、中途退出或单轮回复超过 `intake.timeout` 时，只有建单前的讨论不可用；直接建单、工单沟通、审批和交付照常。[目标架构](../../docs/design/standalone.md)中的多机 Runner 仍待实现。
+
+在「工单」中直接建单，或者在「需求会话」中先一起看代码、聊需求，明确说可以开工后才建单。需要预览时可以直接提出。已有有效 Issue 可以跳过 Intake，未配置 `intake` 或未启动 Intake 进程时也能领取。刷新查看执行情况，点开待批准的单核实版本后批准。审批针对页面中显示的提交。若需求、基线或候选变化，须重新检查、评审。建单后，开发对话会写入项目 Issue 评论，项目中有评论阅读权限的人可以看到原话。Lead 提问时会保留工作区等回复，也可以继续安排其他工作。等人时仍占一个 Team 名额。部分交付需写明剩余内容，合入后原单保留，明确继续才会创建下一条分支。取消或暂停会撤销当前领取权。
 
 也可用 [Pi 配置示例](examples/runner-pi.json) 替换 Runner 配置。示例对 Lead 和 Reviewer 仅给文件读取工具，Worker 可读写，不开放 Shell。已配置的项目检查由团队程序独立执行。Pi 工具列表本身不构成文件系统隔离。已在空白本地项目用 `zai-coding-cn` 的 `glm-5.3-flash` 验证过该配置。模型服务需要单独准备，独立运行指无需代码托管平台。
 
@@ -71,7 +82,7 @@ runner_pid=$!
 - 可以在项目下设置 `"worker_profiles":{"api":{"id":"backend","name":"服务端开发","description":"负责 Go 服务"}}`。Lead 选用 `api` 时，Server 会把该次派工的身份快照记入日志和帖子。多个项目可使用相同档案 ID。日志页支持按 ID 筛选及导出。未配置映射的临时角色不会凭同名自动合并。
 - GitHub 项目设置 `kind: "github"`、`repo: "owner/name"`，并配置相应本地仓库及指向它的 `origin`。Server 侧需可用的 Git 认证与已登录的 `gh`。启动前建好接管标签，默认 `clickvibe`。用 `required_ci` 配置要等待的检查名。GitHub 分支保护仍然生效。独立 Reviewer 的记录以关联提交的 PR 评论保存，不能替代平台要求的人员 Review。
 - GitHub 项目默认按 `clickvibe` 标签接管。若原来没有标签约定，可在项目上设置 `all_new_issues: true` 并省略 `required_label`，首次接入时将已有开放单暂停，随后新建的普通单可直接进入队列。初次切换要在启动 Runner 前核对实际待办数量，确保没有旧任务留在可领取状态。
-- 飞书单项目 Webhook 使用 `POST /feishu/webhook`。在 `intake.feishu` 下配置 `app_id`、`project`、`allowed_users` 和 `approvers`（用户 open_id 列表），Server 环境设置 `CV_FEISHU_SECRET`、`CV_FEISHU_VERIFICATION_TOKEN`。建单后在原话题或 Web 工单详情继续讨论。普通文字不会恢复、暂停或批准工单。使用飞书卡片需在应用中订阅 [卡片回传交互](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/receive-and-handle-callbacks)（`card.action.trigger`），也可在 Web 工单页操作。飞书和 Web 都支持收发图片和文件，发送材料不会自动开工。Web 也支持手工填入材料引用，不自动下载链接。旧版飞书服务无需同时接入同一事件。
+- 飞书单项目 Webhook 使用 `POST /feishu/webhook`。在顶层 `feishu` 下配置 `app_id`、`project`、`allowed_users` 和 `approvers`（用户 open_id 列表），Server 环境设置 `CV_FEISHU_SECRET`、`CV_FEISHU_VERIFICATION_TOKEN`。建单后在原话题或 Web 工单详情继续讨论。普通文字不会恢复、暂停或批准工单。使用飞书卡片需在应用中订阅 [卡片回传交互](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/receive-and-handle-callbacks)（`card.action.trigger`），也可在 Web 工单页操作。飞书和 Web 都支持收发图片和文件，发送材料不会自动开工。Web 也支持手工填入材料引用，不自动下载链接。旧版飞书服务无需同时接入同一事件。
 
 - 使用飞书长连接时，在 Server 配置顶层添加 `feishu_socket`，与上述 Webhook 二选一。设置 `CV_FEISHU_SECRET` 后，每个群按 `chat_id` 路由到指定项目。群成员通过 @ 机器人发起需求，原提问者可以在同一话题继续发文字、图片或文件。审批名单只对该群有效。切换前停止同一机器人的旧连接，核对连接日志中的群数量。
 
@@ -106,9 +117,10 @@ runner_pid=$!
 ## 针对性验收
 
 ```sh
-go test -race -timeout 240s ./cmd/clickvibe-server ./internal/server ./internal/node ./internal/team ./internal/modeltools ./internal/intake
-go test -timeout 240s ./internal/host ./internal/host/github ./integration
-go vet ./internal/... ./cmd/... ./integration
+go test -race -timeout 240s ./cmd/... ./internal/...
+go test -timeout 240s ./integration
+go vet ./cmd/... ./internal/... ./integration
+go list -deps ./cmd/clickvibe-intake
 ./build.sh
 python3 integration/console_smoke.py dist
 ```

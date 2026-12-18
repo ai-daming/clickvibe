@@ -18,11 +18,11 @@ var attachTool = modeltools.Definition{Name: "cv_attach", Description: "把一�
 // The snapshot is built under the conversation lock. Native calls can run
 // concurrently, but cannot address a different user, conversation or path.
 type materialTurn struct {
-	engine  *Engine
-	inputs  map[string]Attachment
-	mu      sync.Mutex
-	outputs []Attachment
-	limit   int
+	readFile func(Attachment) ([]byte, error)
+	inputs   map[string]Attachment
+	mu       sync.Mutex
+	outputs  []Attachment
+	limit    int
 }
 
 func (t *materialTurn) tools(h modeltools.Handler) modeltools.Handler {
@@ -54,8 +54,11 @@ func (t *materialTurn) tools(h modeltools.Handler) modeltools.Handler {
 }
 
 func (t *materialTurn) read(id string) modeltools.Result {
-	a := t.inputs[id]
-	b, err := t.engine.readFile(a)
+	a, ok := t.inputs[id]
+	if !ok {
+		return modeltools.Reply("", errors.New("附件不在当前会话中"))
+	}
+	b, err := t.readFile(a)
 	if err != nil {
 		return modeltools.Reply("", err)
 	}
@@ -108,7 +111,7 @@ func (t *materialTurn) attach(args json.RawMessage) error {
 			if !previewImage(a.ContentType) {
 				return errors.New("只能在图片上标注")
 			}
-			b, err := t.engine.readFile(a)
+			b, err := t.readFile(a)
 			if err != nil {
 				return err
 			}
@@ -118,10 +121,10 @@ func (t *materialTurn) attach(args json.RawMessage) error {
 		if err != nil {
 			return err
 		}
-		a = Attachment{Name: arg.Name, ContentType: mime, Size: len(data), data: data}
+		a = Attachment{Name: arg.Name, ContentType: mime, Size: len(data), Data: data}
 	}
 	for _, sent := range t.outputs {
-		if a.ID != "" && a.ID == sent.ID || a.ID == "" && a.Name == sent.Name && bytes.Equal(a.data, sent.data) {
+		if a.ID != "" && a.ID == sent.ID || a.ID == "" && a.Name == sent.Name && bytes.Equal(a.Data, sent.Data) {
 			return nil
 		}
 	}

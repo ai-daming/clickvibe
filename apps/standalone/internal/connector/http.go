@@ -1,0 +1,482 @@
+package connector
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
+)
+
+//go:embed console.html
+var consoleHTML []byte
+
+const (
+	sidCookie = "cv_intake_sid"
+	maxBody   = 2 << 20 // 2 MiB request body cap
+
+	maxAttachmentNameRunes = 200
+	maxAttachmentRefRunes  = 2000
+)
+
+// New builds the standalone intake handler mounted at the parent server's
+// root. The parent performs Bearer/Basic authentication on everything except
+// /feishu/webhook, whose verification token this package checks itself.
+func New(desk protocol.Desk, cfg Config) (http.Handler, error) {
+	eng, err := newEngine(desk, cfg)
+	if err != nil {
+		return nil, err
+	}
+	h := &Handler{eng: eng, cfg: cfg}
+	eng.desk.OnIssueMessage(eng.notifyWeb)
+	if cfg.Feishu.enabled() {
+		h.feishu = newFeishuHub(eng, cfg.Feishu)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", h.console)
+	mux.HandleFunc("GET /api/projects", h.api(h.projects))
+	mux.HandleFunc("GET /api/items", h.api(h.items))
+	mux.HandleFunc("GET /api/conversations", h.api(h.conversations))
+	mux.HandleFunc("GET /api/conversations/{id}", h.api(h.conversation))
+	mux.HandleFunc("GET /api/conversations/{id}/materials/{mid}", h.api(h.material))
+	mux.HandleFunc("POST /api/conversations/talk", h.api(h.talk))
+	mux.HandleFunc("POST /api/conversations/confirm", h.api(h.confirm))
+	mux.HandleFunc("GET /api/issues/discussion", h.api(h.discussion))
+	mux.HandleFunc("POST /api/issues", h.api(h.directCreate))
+	mux.HandleFunc("POST /api/actions", h.api(h.actions))
+	mux.HandleFunc("GET /api/logs", h.api(h.logs))
+	mux.HandleFunc("GET /api/logs/export", h.api(h.logsExport))
+	mux.HandleFunc("GET /api/posts", h.api(h.posts))
+	mux.HandleFunc("POST /feishu/webhook", h.feishuWebhook)
+	mux.HandleFunc("GET /feishu/webhook", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", "POST")
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "webhook 仅接受 POST"})
+	})
+	return limitBody(mux), nil
+}
+
+// Handler serves the Web console and the Feishu webhook on shared engine
+// state.
+type Handler struct {
+	eng    *Engine
+	cfg    Config
+	feishu *feishuHub // nil when the Feishu channel is disabled
+}
+
+func limitBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil {
+			limit := int64(maxBody)
+			if isUpload(r) {
+				limit += webMaterialBytes
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// console serves the embedded single-page console.
+func (h *Handler) console(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Write(consoleHTML)
+}
+
+// api wraps an authenticated-by-parent API endpoint: it resolves the caller's
+// identity (Basic username, Bearer digest or a random HttpOnly sid cookie) and
+// enforces the same-site, JSON-content-type contract for state-changing
+// requests.
+func (h *Handler) api(fn func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		user, _ := identify(w, r)
+		if r.Method == http.MethodPost {
+			if !sameSiteOK(r) {
+				writeErr(w, failStatus(403, "http", "拒绝跨站请求"))
+				return
+			}
+			ct := r.Header.Get("Content-Type")
+			mediaType, _, err := mime.ParseMediaType(ct)
+			if err != nil || mediaType != "application/json" && !isUpload(r) {
+				writeErr(w, failStatus(415, "http", "请求体必须为 application/json"))
+				return
+			}
+		}
+		fn(w, r, user)
+	}
+}
+
+// identify resolves the web user from the parent server's preserved Basic
+// username, a Bearer token digest, or a server-issued sid cookie. The client
+// can never claim an identity. Identity keys carry distinct prefixes
+// (web:basic: / web:bearer: / web:sid:) so Basic users, token callers and
+// browser sessions can never collide with each other or with feishu:
+// identities.
+const (
+	prefixBasic  = "web:basic:"
+	prefixBearer = "web:bearer:"
+	prefixSID    = "web:sid:"
+)
+
+func identify(w http.ResponseWriter, r *http.Request) (user string, setCookie bool) {
+	if user, _, ok := r.BasicAuth(); ok && user != "" {
+		return prefixBasic + user, false
+	}
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+		token := strings.TrimPrefix(auth, "Bearer ")
+		if token != "" {
+			sum := sha256.Sum256([]byte(token))
+			return prefixBearer + hex.EncodeToString(sum[:6]), false
+		}
+	}
+	if c, err := r.Cookie(sidCookie); err == nil && validSID(c.Value) {
+		return prefixSID + c.Value, false
+	}
+	sid, err := newSID()
+	if err != nil {
+		return "", false
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sidCookie,
+		Value:    sid,
+		Path:     "/",
+		MaxAge:   180 * 24 * 3600,
+		HttpOnly: true,
+		Secure:   r.TLS != nil,
+		SameSite: http.SameSiteStrictMode,
+	})
+	return sid, true
+}
+
+func newSID() (string, error) {
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func validSID(s string) bool {
+	if len(s) != 48 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+// sameSiteOK rejects cross-site state-changing requests: browsers send
+// Sec-Fetch-Site, non-browser JSON callers usually send a same-origin Origin
+// or none at all.
+func sameSiteOK(r *http.Request) bool {
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "", "same-origin", "none":
+	default:
+		return false
+	}
+	if o := r.Header.Get("Origin"); o != "" {
+		u, err := url.Parse(o)
+		if err != nil || u.Host != r.Host {
+			return false
+		}
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(status)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, err error) {
+	status := http.StatusInternalServerError
+	if pe, ok := err.(*phaseErr); ok && pe.Status > 0 {
+		status = pe.Status
+	}
+	writeJSON(w, status, map[string]string{"error": errMessage(err, nil)})
+}
+
+func decodeJSON(r *http.Request, v any) error {
+	return decodeSingle(r.Body, v)
+}
+func decodeSingle(rd io.Reader, v any) error {
+	dec := json.NewDecoder(rd)
+	if err := dec.Decode(v); err != nil {
+		return failStatus(400, "http", "请求体不是有效 JSON")
+	}
+	// A second Decode must hit EOF: dec.More() alone lets trailing "]" or
+	// "}" through because they look like the start of another value.
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return failStatus(400, "http", "请求体在 JSON 之后有多余内容")
+	}
+	return nil
+}
+
+// ---- API handlers ----
+
+func (h *Handler) projects(w http.ResponseWriter, r *http.Request, _ string) {
+	writeJSON(w, 200, map[string]any{
+		"projects":      h.eng.desk.Projects(),
+		"model_enabled": h.eng.cfg.Intake.URL != "",
+	})
+}
+
+func (h *Handler) items(w http.ResponseWriter, r *http.Request, _ string) {
+	items, err := h.eng.desk.Items(r.Context(), r.URL.Query().Get("project"))
+	if err != nil {
+		writeErr(w, causef("desk", nil, err))
+		return
+	}
+	if items == nil {
+		items = []protocol.Item{}
+	}
+	writeJSON(w, 200, map[string]any{"items": items})
+}
+
+func (h *Handler) conversations(w http.ResponseWriter, r *http.Request, user string) {
+	writeJSON(w, 200, map[string]any{"conversations": h.eng.Conversations(user)})
+}
+
+func (h *Handler) conversation(w http.ResponseWriter, r *http.Request, user string) {
+	conv, err := h.eng.Conversation(user, r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, conv)
+}
+
+type talkRequest struct {
+	Issue          string       `json:"issue"`
+	Project        string       `json:"project"`
+	ConversationID string       `json:"conversation_id"`
+	Text           string       `json:"text"`
+	Attachments    []attachment `json:"attachments"`
+}
+
+type attachment struct {
+	Name string `json:"name"`
+	Ref  string `json:"ref"`
+}
+
+func (h *Handler) talk(w http.ResponseWriter, r *http.Request, user string) {
+	var req talkRequest
+	files, err := parseTalk(r, &req)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	// Attachment names and refs are validated, never silently clipped: an
+	// over-long or over-many submission is rejected so the user can fix it.
+	if len(req.Attachments)+len(files) > maxAttachments {
+		writeErr(w, failStatus(400, "input", "附件引用最多 %d 个", maxAttachments))
+		return
+	}
+	atts := make([]Attachment, 0, len(req.Attachments))
+	for _, a := range req.Attachments {
+		name, ref := strings.TrimSpace(a.Name), strings.TrimSpace(a.Ref)
+		if name == "" || ref == "" {
+			writeErr(w, failStatus(400, "input", "附件引用必须同时包含名称与可核实地址"))
+			return
+		}
+		if len([]rune(name)) > maxAttachmentNameRunes {
+			writeErr(w, failStatus(400, "input", "附件名称超过 %d 字上限", maxAttachmentNameRunes))
+			return
+		}
+		if len([]rune(ref)) > maxAttachmentRefRunes {
+			writeErr(w, failStatus(400, "input", "附件引用超过 %d 字上限", maxAttachmentRefRunes))
+			return
+		}
+		atts = append(atts, Attachment{Name: name, Ref: ref})
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), h.eng.cfg.timeout()+10*time.Second)
+	defer cancel()
+	turn, err := h.eng.Talk(ctx, TalkInput{
+		ConversationID: req.ConversationID,
+		Issue:          strings.TrimSpace(req.Issue),
+		Project:        strings.TrimSpace(req.Project),
+		User:           user,
+		Text:           req.Text,
+		Attachments:    append(atts, files...),
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, turn)
+}
+
+type confirmRequest struct {
+	ConversationID string   `json:"conversation_id"`
+	Version        int      `json:"version"`
+	Ack            []string `json:"ack"`
+	// Reuse selects an existing duplicate issue to adopt instead of creating
+	// a new one. Empty means explicit new creation.
+	Reuse string `json:"reuse"`
+}
+
+func (h *Handler) confirm(w http.ResponseWriter, r *http.Request, user string) {
+	var req confirmRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	var (
+		issue protocol.Issue
+		err   error
+	)
+	if strings.TrimSpace(req.Reuse) != "" {
+		issue, err = h.eng.Reuse(r.Context(), user, req.ConversationID, req.Version, strings.TrimSpace(req.Reuse))
+	} else {
+		issue, err = h.eng.Confirm(r.Context(), user, req.ConversationID, req.Version, req.Ack)
+	}
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"issue": issue})
+}
+
+type createRequest struct {
+	Project string `json:"project"`
+	Title   string `json:"title"`
+	Body    string `json:"body"`
+}
+
+func (h *Handler) directCreate(w http.ResponseWriter, r *http.Request, user string) {
+	var req createRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	issue, err := h.eng.directCreate(r.Context(), strings.TrimSpace(req.Project), req.Title, req.Body, user)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"issue": issue})
+}
+
+type actionRequest struct {
+	Project string `json:"project"`
+	Issue   string `json:"issue"`
+	Action  string `json:"action"`
+	Text    string `json:"text"`
+	// Head is the candidate head the user saw in the console. Approve is
+	// only executed when it exactly matches the current desk head.
+	ExpectedStatus string `json:"expected_status"`
+	Head           string `json:"head"`
+}
+
+// actions performs one desk action. Approve requires the head the user saw
+// to still be the desk's actual candidate head; any mismatch is rejected
+// before desk.Act runs.
+func (h *Handler) actions(w http.ResponseWriter, r *http.Request, _ string) {
+	var req actionRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	a := protocol.Action{
+		Project: strings.TrimSpace(req.Project),
+		Issue:   strings.TrimSpace(req.Issue),
+		Action:  strings.TrimSpace(req.Action),
+		Text:    req.Text, ExpectedStatus: req.ExpectedStatus, Head: req.Head,
+	}
+	if a.Action == "approve" {
+		item, err := h.eng.ResolveApprove(r.Context(), a.Project, a.Issue)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		if strings.TrimSpace(req.Head) != item.PR.Head {
+			writeErr(w, failStatus(409, "approve", "提交的 head 与当前候选不一致（候选 %s），请刷新后重试", clipRunes(item.PR.Head, 12)))
+			return
+		}
+		a.Head = item.PR.Head
+	}
+	if err := h.eng.Act(r.Context(), a); err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func byProfile(events []protocol.Event, id string) []protocol.Event {
+	if id == "" {
+		return events
+	}
+	out := []protocol.Event{}
+	for _, row := range events {
+		if row.Profile != nil && row.Profile.ID == id {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+func (h *Handler) logs(w http.ResponseWriter, r *http.Request, _ string) {
+	q := r.URL.Query()
+	events, err := h.eng.desk.Logs(r.Context(), q.Get("project"), q.Get("issue"))
+	if err != nil {
+		writeErr(w, causef("desk", nil, err))
+		return
+	}
+	if events == nil {
+		events = []protocol.Event{}
+	}
+	writeJSON(w, 200, map[string]any{"events": byProfile(events, q.Get("profile"))})
+}
+
+// logsExport streams the same filtered log as NDJSON for download.
+func (h *Handler) logsExport(w http.ResponseWriter, r *http.Request, _ string) {
+	q := r.URL.Query()
+	events, err := h.eng.desk.Logs(r.Context(), q.Get("project"), q.Get("issue"))
+	if err != nil {
+		writeErr(w, causef("desk", nil, err))
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="clickvibe-logs.ndjson"`)
+	w.Header().Set("Cache-Control", "no-store")
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	for _, e := range byProfile(events, q.Get("profile")) {
+		_ = enc.Encode(&e)
+	}
+}
+
+func (h *Handler) posts(w http.ResponseWriter, r *http.Request, _ string) {
+	posts, err := h.eng.desk.Posts(r.Context(), r.URL.Query().Get("q"))
+	if err != nil {
+		writeErr(w, causef("desk", nil, err))
+		return
+	}
+	if posts == nil {
+		posts = []protocol.Post{}
+	}
+	writeJSON(w, 200, map[string]any{"posts": posts})
+}
+
+// feishuWebhook dispatches to the hub; explicit rejection when disabled.
+func (h *Handler) feishuWebhook(w http.ResponseWriter, r *http.Request) {
+	if h.feishu == nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "飞书入口未启用"})
+		return
+	}
+	h.feishu.ServeHTTP(w, r)
+}
