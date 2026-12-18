@@ -382,7 +382,13 @@ func TestFeishuLongDraftSegments(t *testing.T) {
 		if !ok {
 			t.Fatalf("segment missing draft header: %q", req.text)
 		}
-		body = strings.TrimSuffix(body, "\n确认无误请回复「确认 v1」。")
+		if strings.Contains(req.text, "确认 v1") {
+			var found bool
+			body, found = strings.CutSuffix(body, "\n可以继续讨论，或直接说可以开工。要按预览原文建单，可回复「确认 v1」。")
+			if !found {
+				t.Fatal("final segment must offer natural discussion and exact-version confirmation")
+			}
+		}
 		joined.WriteString(body)
 		segments++
 		if strings.Contains(req.text, "确认 v1") {

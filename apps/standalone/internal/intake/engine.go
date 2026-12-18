@@ -2,6 +2,7 @@ package intake
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	_ "embed"
 	"fmt"
@@ -186,13 +187,14 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 	if err != nil {
 		return release(causef("desk", e.secrets, err))
 	}
-	prompt := buildPrompt(conv, items, text, atts, issueContract)
+	prompt := buildPrompt(conv, items, text, atts, issueContract, e.cfg.Sources[conv.Project])
+	open := e.source(conv.Project)
 	if err := e.st.save(); err != nil {
 		return release(err)
 	}
 	// Slow phase: the model runs without the talk lock held.
 	e.mu.Unlock()
-	out, runErr := e.model.run(ctx, prompt)
+	out, runErr := e.model.discuss(ctx, prompt, text, open)
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -201,11 +203,11 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 		return Turn{}, runErr
 	}
 	turn := Turn{ConversationID: conv.ID}
+	var preview int
 	switch {
 	case strings.TrimSpace(out.Question) != "":
 		turn.Question = strings.TrimSpace(out.Question)
 		turn.Reply = turn.Question
-		conv.Messages = append(conv.Messages, message{At: e.st.now(), Role: "assistant", Text: turn.Reply})
 	case strings.TrimSpace(out.Title) != "" || strings.TrimSpace(out.Body) != "":
 		if conv.IssueID != "" {
 			return Turn{}, failStatus(409, "talk", "会话已绑定 Issue #%s，不允许再提交新版本", conv.IssueID)
@@ -216,6 +218,7 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 		dups := similarIssues(items, "", out.Title, out.Body)
 		d := draft{
 			Version:    conv.NextVersion,
+			RequestID:  rand.Text(),
 			Title:      strings.TrimSpace(out.Title),
 			Body:       strings.TrimSpace(out.Body),
 			At:         e.st.now(),
@@ -225,12 +228,29 @@ func (e *Engine) talkLocked(ctx context.Context, conv *conversation, text string
 		conv.Confirmable = d.Version
 		conv.Drafts = append(conv.Drafts, d)
 		trimDrafts(conv)
-		turn.Draft = &DraftView{Version: d.Version, Title: d.Title, Body: d.Body, Duplicates: dups}
+		if out.Create && len(dups) == 0 {
+			// Persist the request identity before attempting the external write.
+			if err := e.st.save(); err != nil {
+				return Turn{}, err
+			}
+			issue, err := e.confirmLocked(ctx, conv.User, conv.ID, d.Version, nil)
+			if err == nil {
+				turn.Reply = "已创建 Issue " + issueRef(confirmRecord{IssueID: issue.ID, URL: issue.URL}) + " · " + issue.Title
+				break
+			}
+			// Another matching issue may have appeared during the discussion.
+			d = conv.Drafts[len(conv.Drafts)-1]
+			if len(d.Duplicates) == 0 {
+				return Turn{}, err
+			}
+		}
+		preview = d.Version
+		turn.Draft = &DraftView{Version: d.Version, Title: d.Title, Body: d.Body, Duplicates: d.Duplicates}
 		turn.Reply = draftReplyText(turn.Draft)
-		conv.Messages = append(conv.Messages, message{At: e.st.now(), Role: "assistant", Text: turn.Reply})
 	default:
-		return Turn{}, failStatus(422, "model", "输出既无提问也无草稿")
+		return Turn{}, failStatus(422, "model", "模型未返回回复或提案")
 	}
+	conv.Messages = append(conv.Messages, message{At: e.st.now(), Role: "assistant", Text: turn.Reply, DraftVersion: preview})
 	trimMessages(conv)
 	conv.UpdatedAt = e.st.now()
 	if err := e.st.save(); err != nil {
@@ -251,7 +271,7 @@ func draftReplyText(d *DraftView) string {
 		}
 		fmt.Fprintf(&b, "相似 Issue：%s\n如确为同一需求，请回复「沿用 v%d <Issue编号>」；若仍要新建，请回复「确认新建 v%d」。\n", strings.Join(ids, "、"), d.Version, d.Version)
 	} else {
-		fmt.Fprintf(&b, "确认无误请回复「确认 v%d」。\n", d.Version)
+		fmt.Fprintf(&b, "可以继续讨论，或直接说可以开工。要按预览原文建单，可回复「确认 v%d」。\n", d.Version)
 	}
 	return b.String()
 }
@@ -262,6 +282,10 @@ func draftReplyText(d *DraftView) string {
 func (e *Engine) Confirm(ctx context.Context, user, convID string, version int, ack []string) (protocol.Issue, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.confirmLocked(ctx, user, convID, version, ack)
+}
+
+func (e *Engine) confirmLocked(ctx context.Context, user, convID string, version int, ack []string) (protocol.Issue, error) {
 	conv := e.st.st.Convs[convID]
 	if conv == nil || conv.User != user {
 		return protocol.Issue{}, failStatus(403, "confirm", "会话不存在或当前用户无权操作")
@@ -296,7 +320,13 @@ func (e *Engine) Confirm(ctx context.Context, user, convID string, version int, 
 	if err := ackDuplicates(d, ack); err != nil {
 		return protocol.Issue{}, err
 	}
-	issue, err := e.desk.Create(ctx, conv.Project, d.Title, d.Body, conv.ID+":v"+strconv.FormatInt(int64(version), 10))
+	// Separate channel stores can each have a c1:v1. Keep the old key
+	// only for pre-upgrade drafts, in case a write already reached the host.
+	key := d.RequestID
+	if key == "" {
+		key = conv.ID + ":v" + strconv.Itoa(version)
+	}
+	issue, err := e.desk.Create(ctx, conv.Project, d.Title, d.Body, key)
 	if err != nil {
 		return protocol.Issue{}, causef("建单", e.secrets, err)
 	}
@@ -417,6 +447,8 @@ func convView(c *conversation) *ConvView {
 	// Only the confirmable draft or already confirmed drafts are visible;
 	// older expired versions must not keep showing a confirm button.
 	for _, d := range c.Drafts {
+		d.RequestID = ""
+		d.Duplicates = append([]Duplicate(nil), d.Duplicates...)
 		if d.Version == c.Confirmable {
 			v.Drafts = append(v.Drafts, d)
 			continue
@@ -702,7 +734,7 @@ func (e *Engine) lockedConversation(id, project, user, chat, root string) *conve
 }
 
 // buildPrompt 渲染中文 Markdown 提示词：指令、契约原文、项目、关联 Issue、开放工单、最近 20 条裁剪历史与完整当前消息。
-func buildPrompt(conv *conversation, items []protocol.Item, text string, atts []Attachment, contract string) string {
+func buildPrompt(conv *conversation, items []protocol.Item, text string, atts []Attachment, contract string, sources ...SourceConfig) string {
 	var b strings.Builder
 	quote := func(s string) string { return "> " + strings.ReplaceAll(s, "\n", "\n> ") }
 	role := func(r string) string {
@@ -722,6 +754,15 @@ func buildPrompt(conv *conversation, items []protocol.Item, text string, atts []
 	b.WriteString(modelInstructions)
 	b.WriteString("\n\n# 背景\n\n## 契约\n\n" + contract + "\n\n")
 	b.WriteString("## 项目\n\n" + conv.Project + "\n\n")
+	if len(sources) > 0 {
+		src := sources[0]
+		if src.Revision != "" {
+			b.WriteString("这里看到的是部署提交 " + src.Revision + "，可能尚未合入任务执行分支。涉及部署版本时，在工单中注明版本。\n")
+		}
+		if src.Entry != "" {
+			b.WriteString("当前运行的应用入口在 " + src.Entry + "。以这个入口的实际引用为准。\n")
+		}
+	}
 	if conv.IssueID != "" {
 		b.WriteString("## 关联 Issue\n\n" + conv.IssueID + "\n\n")
 	}

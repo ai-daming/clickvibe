@@ -130,21 +130,21 @@
           <span id="conv-title" style="font-weight:600"></span>
           <span id="conv-issue" class="muted"></span>
         </div>
-        <div class="banner empty" id="conv-empty">选择左侧会话或新建一个，描述你的需求。</div>
+        <div id="conv-empty" class="banner empty">选好项目后，先和助手一起看代码、聊需求。想先核对内容可以要求预览，明确同意开始后才会建单。</div>
         <div id="conv-messages"></div>
         <div id="conv-draftbox"></div>
         <div class="banner empty" id="talk-model-hint" style="display:none"></div>
         <form id="talk-form">
           <label for="talk-text">消息</label>
-          <textarea id="talk-text" placeholder="描述需求、提出追问或要求修改草稿"></textarea>
+          <textarea id="talk-text" placeholder="描述你想解决的问题，或先问问项目现在是怎么做的"></textarea>
           <div id="talk-atts"></div>
           <div class="row" style="margin-top:8px">
             <button type="button" class="btn" id="talk-add-att">添加附件引用</button>
             <select id="talk-project"></select>
             <button type="submit" class="btn primary" id="talk-submit">发送</button>
           </div>
-          <div class="banner" id="talk-banner"></div>
         </form>
+        <div class="banner" id="talk-banner" role="status"></div>
       </div>
     </div>
   </section>
@@ -260,7 +260,7 @@ function loadProjects() {
     fillProjects($('logs-project'), true);
     var hint = $('talk-model-hint');
     if (!state.modelEnabled) {
-      hint.textContent = '模型未启用：无法自动起草，需求会话发送已停用；可直接在「工单」页使用直接建单。';
+      hint.textContent = '模型未启用，暂时无法讨论需求。你可以在「工单」页直接建单。';
       hint.style.display = 'block';
       $('talk-submit').disabled = true;
     }
@@ -425,7 +425,7 @@ function loadConvs() {
       var t = document.createElement('div'); t.style.fontWeight = '600';
       t.textContent = (c.project || '未选项目') + ' · ' + new Date(c.updated_at).toLocaleString();
       var m = document.createElement('div'); m.className = 'kv';
-      m.textContent = c.issue_id ? ('已建单 #' + c.issue_id) : '讨论中';
+      m.textContent = c.issue_id ? issueStatus(c) : '讨论中';
       el.appendChild(t); el.appendChild(m);
       el.addEventListener('click', function(){ openConv(c.id); });
       list.appendChild(el);
@@ -447,35 +447,44 @@ function openConv(id) {
     loadConvs();
   }).catch(function(e){ banner('convlist-banner','error', e.message); });
 }
+function issueStatus(c) {
+  return (c.reused ? '已沿用 #' : '已建单 #') + c.issue_id;
+}
 function renderConv() {
   var c = state.conv;
-  // 输入框未发送的文本不跨会话残留：进入这里前已清空，这里只负责按
-  // 会话状态展示或隐藏提交区。
+  $('conv-empty').style.display = c ? 'none' : '';
   if (!c) {
     $('conv-title').textContent = ''; $('conv-issue').textContent = '';
     $('conv-messages').textContent = ''; $('conv-draftbox').textContent = '';
-    banner('conv-empty','empty','选择左侧会话或新建一个，描述你的需求。');
     return;
   }
-  banner('conv-empty','empty','');
   $('conv-title').textContent = '项目：' + c.project;
   $('conv-issue').textContent = '';
   if (c.issue_id) {
-    $('conv-issue').textContent = '已建单 #' + c.issue_id + '　';
-    $('conv-issue').appendChild(safeLink(c.issue_url, '打开'));
+    $('conv-issue').textContent = issueStatus(c) + '　';
+    if (c.issue_url && /^https?:\/\//i.test(c.issue_url)) {
+      $('conv-issue').appendChild(safeLink(c.issue_url, '打开'));
+    }
   }
-  // 已确认建单的会话不再接受输入：提示新建会话，隐藏无效的提交表单和
-  // 项目切换。
-  var confirmed = !!c.issue_id;
-  $('talk-form').style.display = confirmed ? 'none' : '';
-  $('talk-project').style.display = confirmed ? 'none' : '';
-  if (confirmed) {
-    banner('talk-banner','empty','该会话已建单 #' + c.issue_id + '。继续提新需求请新建会话。');
+  $('talk-form').style.display = c.issue_id ? 'none' : '';
+  if (c.issue_id) {
+    banner('talk-banner','empty','要讨论另一项需求，请新建会话。');
   } else {
     clearBanner('talk-banner');
   }
   var msgs = $('conv-messages'); msgs.textContent = '';
-  (c.messages || []).forEach(function(m) {
+  var list = c.messages || [];
+  var last = list[list.length - 1];
+  // 只将本轮未确认的预览移到操作区，历史消息保留原文。
+  var preview;
+  if (!c.issue_id && last && last.role === 'assistant' && last.draft_version) {
+    var receipt = c.confirms && c.confirms[last.draft_version];
+    if (!receipt || !receipt.issue_id) {
+      preview = (c.drafts || []).find(function(d) { return d.version === last.draft_version; });
+    }
+  }
+  list.forEach(function(m) {
+    if (preview && m === last) return;
     var el = document.createElement('div'); el.className = 'msg ' + m.role;
     var who = document.createElement('div'); who.className = 'who';
     who.textContent = m.role === 'user' ? '我' : '助手';
@@ -489,16 +498,13 @@ function renderConv() {
     });
     msgs.appendChild(el);
   });
-  renderDraft(c);
+  renderDraft(c, preview);
 }
-function renderDraft(c) {
+function renderDraft(c, d) {
   var box = $('conv-draftbox'); box.textContent = '';
-  var drafts = c.drafts || [];
-  if (!drafts.length) return;
-  var d = drafts[drafts.length - 1];
-  var confirmed = c.issue_id || (c.confirms && c.confirms[d.version] && c.confirms[d.version].issue_id);
+  if (!d) return;
   var el = document.createElement('div'); el.className = 'draft';
-  var h = document.createElement('h3'); h.textContent = '草稿 v' + d.version + (confirmed ? '（已建单 #' + confirmed + '）' : '');
+  var h = document.createElement('h3'); h.textContent = '草稿 v' + d.version;
   el.appendChild(h);
   var tl = document.createElement('div'); tl.className = 'kv'; tl.textContent = '标题：' + d.title; el.appendChild(tl);
   var body = document.createElement('pre'); body.textContent = d.body; el.appendChild(body);
@@ -507,58 +513,56 @@ function renderDraft(c) {
     dup.textContent = '发现相似 Issue：' + d.duplicates.map(function(x){ return '#' + x.id + ' ' + x.title; }).join('；');
     el.appendChild(dup);
   }
-  if (!confirmed) {
-    var dups = d.duplicates || [];
-    if (dups.length) {
-      dups.forEach(function(x) {
-        var use = actionButton('沿用已有单 #' + x.id + ' ' + x.title, '', function() {
-          doConfirm(c, d.version, x.id, []);
-        });
-        el.appendChild(use);
+  var dups = d.duplicates || [];
+  if (dups.length) {
+    dups.forEach(function(x) {
+      var use = actionButton('沿用已有单 #' + x.id + ' ' + x.title, '', function() {
+        doConfirm(c, d.version, x.id, []);
       });
-    }
-    var ack = null;
-    if (dups.length) {
-      ack = document.createElement('label');
-      var cb = document.createElement('input'); cb.type = 'checkbox';
-      ack.appendChild(cb);
-      ack.appendChild(document.createTextNode(' 已核对以上相似 Issue，确认为不同需求'));
-      el.appendChild(ack);
-    }
-    var btn = actionButton(dups.length ? '确认新建' : '确认建单', 'primary', function() {
-      clearBanner('talk-banner');
-      if (ack && !ack.querySelector('input').checked) {
-        banner('talk-banner','error','请先核对相似 Issue 并勾选确认'); return;
-      }
-      doConfirm(c, d.version, '', dups.map(function(x){ return x.id; }));
+      el.appendChild(use);
     });
-    el.appendChild(btn);
   }
+  var ack = null;
+  if (dups.length) {
+    ack = document.createElement('label');
+    var cb = document.createElement('input'); cb.type = 'checkbox';
+    ack.appendChild(cb);
+    ack.appendChild(document.createTextNode(' 已核对以上相似 Issue，确认为不同需求'));
+    el.appendChild(ack);
+  }
+  var btn = actionButton(dups.length ? '确认新建' : '确认建单', 'primary', function() {
+    clearBanner('talk-banner');
+    if (ack && !ack.querySelector('input').checked) {
+      banner('talk-banner','error','请先核对相似 Issue 并勾选确认'); return;
+    }
+    doConfirm(c, d.version, '', dups.map(function(x){ return x.id; }));
+  });
+  el.appendChild(btn);
   box.appendChild(el);
+}
+function setDraftBusy(disabled) {
+  var btns = $('conv-draftbox').querySelectorAll('button');
+  for (var i = 0; i < btns.length; i++) btns[i].disabled = disabled;
 }
 function doConfirm(c, version, reuseID, ackIDs) {
   clearBanner('talk-banner');
+  setDraftBusy(true);
   var body = {conversation_id: c.id, version: version, ack: ackIDs || []};
   if (reuseID) body.reuse = reuseID;
   api('/api/conversations/confirm', {body: body}).then(function(r) {
     banner('talk-banner','ok', reuseID ? ('已沿用 Issue #' + r.issue.id) : ('已建单 #' + r.issue.id));
     openConv(c.id);
-  }).catch(function(e){ banner('talk-banner','error', e.message); });
+  }).catch(function(e){ setDraftBusy(false); banner('talk-banner','error', e.message); });
 }
 $('conv-new').addEventListener('click', function() {
   state.conv = null;
   fillProjects($('talk-project'), false);
   $('talk-project').disabled = false;
-  $('talk-project').style.display = '';
   $('talk-form').style.display = '';
   clearAttRows();
   $('talk-text').value = '';
   clearBanner('talk-banner');
-  banner('conv-empty','empty','选择左侧会话或新建一个，描述你的需求。');
-  $('conv-title').textContent = '';
-  $('conv-issue').textContent = '';
-  $('conv-messages').textContent = '';
-  $('conv-draftbox').textContent = '';
+  renderConv();
   $('talk-text').focus();
 });
 function clearAttRows(){ $('talk-atts').textContent = ''; }
@@ -591,7 +595,8 @@ $('talk-form').addEventListener('submit', function(ev) {
     if (name && ref) atts.push({name: name, ref: ref});
   }
   var btn = $('talk-submit');
-  busy(btn, true, '模型处理中…');
+  busy(btn, true, '讨论中…');
+  $('conv-draftbox').textContent = '';
   api('/api/conversations/talk', {body: {
     conversation_id: state.conv ? state.conv.id : '',
     project: project, text: text, attachments: atts

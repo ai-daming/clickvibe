@@ -26,9 +26,38 @@ def sync_gate(step):
     raise TimeoutError(step)
 
 
+def tool(method, out):
+    req = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name=method, arguments=out))
+    r = urllib.request.Request(os.environ["CLICKVIBE_MCP"], data=json.dumps(req).encode(),
+                               headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(r, timeout=15) as response:
+        result = json.load(response)["result"]
+        assert not result.get("isError"), result
+    return result["content"][0]["text"]
+
+
 if role == "intake":
-    assert "cv_draft" in prompt and "##" in prompt
-    out = dict(action="draft", title="多语言搜索", body="搜索时支持多语言分词。")
+    names = [t["name"] for t in json.loads(os.environ["CLICKVIBE_TOOLS"])]
+    if "cv_authorize_issue" in names:
+        assert names == ["cv_authorize_issue"] and "可以干了" in prompt and "one.txt" not in prompt
+        out = dict(action="authorize_issue")
+    else:
+        assert "cv_draft" in prompt and "##" in prompt
+        if "查一下当前文件" in prompt:
+            if "可以干了" in prompt:
+                assert "保持第一份不变" in prompt
+                out = dict(action="create_issue", title="追加第三份文件", body="只增加 third.txt。")
+            elif "先别做" in prompt:
+                print("保持第一份不变，等你决定。")
+                sys.exit()
+            else:
+                assert "one.txt" in tool("cv_files", dict(filter="one"))
+                assert "one.txt" in tool("cv_search", dict(query="one"))
+                assert tool("cv_read", dict(path="one.txt")).strip() == "one"
+                print("当前 one.txt 里写着 one。")
+                sys.exit()
+        else:
+            out = dict(action="draft", title="多语言搜索", body="搜索时支持多语言分词。")
 elif role == "lead":
     if marker.exists():
         out = dict(action="review", summary="review the combined change")
@@ -60,12 +89,7 @@ else:
     else:
         out = dict(action="approve", summary="verified both files")
 method = "cv_" + out.pop("action")
-req = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name=method, arguments=out))
-r = urllib.request.Request(os.environ["CLICKVIBE_MCP"], data=json.dumps(req).encode(),
-                           headers={"Content-Type": "application/json"})
-with urllib.request.urlopen(r, timeout=15) as response:
-    result = json.load(response)["result"]
-    assert not result.get("isError"), result
+tool(method, out)
 print("工具已调用。这句话只是交谈。")
 """
 
@@ -185,7 +209,7 @@ def smoke(root, binaries, browser):
         page.click("#tab-talk")
         page.click("#conv-new")
         page.select_option("#talk-project", "demo")
-        page.fill("#talk-text", "搜索时支持多语言分词。")
+        page.fill("#talk-text", "请先预览草稿，搜索时支持多语言分词。")
         page.click("#talk-submit")
         confirm = page.get_by_role("button", name="确认建单")
         confirm.wait_for()
@@ -197,7 +221,21 @@ def smoke(root, binaries, browser):
         repeat = page.request.post(receipt.url, data=receipt.request.post_data_json)
         assert repeat.ok and repeat.json()["issue"]["id"] == receipt.json()["issue"]["id"]
         assert len(page.request.get(url + "/api/items").json()["items"]) == 2
-        print("OK Intake with duplicate confirmation. OK two restarts + board + messages. Web -> Issue -> daemon -> two workers -> review -> manual approval -> merge -> export", len(events))
+        page.locator("#conv-issue", has_text="已建单").wait_for()
+        page.click("#conv-new")
+        page.select_option("#talk-project", "demo")
+        for text, answer, count in [
+            ("查一下当前文件，能否再增加一份？", "当前 one.txt 里写着 one", 2),
+            ("先别做，保留已有文件", "保持第一份不变", 2),
+            ("可以干了", "已创建 Issue", 3),
+        ]:
+            page.fill("#talk-text", text)
+            page.click("#talk-submit")
+            page.locator("#conv-messages .assistant", has_text=answer).wait_for()
+            assert page.locator("#conv-draftbox button").count() == 0
+            assert len(page.request.get(url + "/api/items").json()["items"]) == count
+        assert not page.locator("#talk-form").is_visible()
+        print("OK code discussion, deferral, natural start and duplicate confirmation. OK two restarts + board + messages. Web -> Issue -> daemon -> two workers -> review -> manual approval -> merge -> export", len(events))
     finally:
         proc.terminate()
         proc.wait(timeout=15)

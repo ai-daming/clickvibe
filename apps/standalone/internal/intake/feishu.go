@@ -361,7 +361,7 @@ func fsDraftSegments(d *DraftView, limit int) []string {
 				}
 				seg += "\n相似 Issue：" + strings.Join(ids, "、") + "\n如确为同一需求请回复「沿用 v" + strconv.Itoa(d.Version) + " <issue_id>」；若仍要新建，请回复「确认新建 v" + strconv.Itoa(d.Version) + "」。"
 			} else {
-				seg += "\n确认无误请回复「确认 v" + strconv.Itoa(d.Version) + "」。"
+				seg += "\n可以继续讨论，或直接说可以开工。要按预览原文建单，可回复「确认 v" + strconv.Itoa(d.Version) + "」。"
 			}
 		}
 		out = append(out, seg)
@@ -387,7 +387,7 @@ func parseCommand(text string) (cmd, rest string) {
 		return "取消", ""
 	case strings.HasPrefix(t, "确认新建 v"):
 		return "确认新建", strings.TrimSpace(strings.TrimPrefix(t, "确认新建 v"))
-	case strings.HasPrefix(t, "确认新建"):
+	case t == "确认新建":
 		return "确认新建", ""
 	case strings.HasPrefix(t, "确认 v"):
 		return "确认", strings.TrimSpace(strings.TrimPrefix(t, "确认 v"))
@@ -414,7 +414,7 @@ const fsHelp = `可用指令：
 确认 v<版本> — 确认指定草稿建单
 确认新建 v<版本> — 忽略相似 Issue 强制新建
 沿用 v<版本> <issue_id> — 沿用已有相似 Issue
-其他文字 — 直接讨论需求，我会自动起草`
+其他文字 — 一起看代码、讨论需求。明确说可以开工后才建单，也可以先让我预览草稿`
 
 // command executes one Feishu command against the shared engine. job.User
 // is the raw open_id (whitelist / approver authority); the isolated topic

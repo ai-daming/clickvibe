@@ -11,10 +11,11 @@ import (
 
 // message is one turn of a shared intake conversation.
 type message struct {
-	At          time.Time    `json:"at"`
-	Role        string       `json:"role"` // user or assistant
-	Text        string       `json:"text"`
-	Attachments []Attachment `json:"attachments,omitempty"`
+	DraftVersion int          `json:"draft_version,omitempty"`
+	At           time.Time    `json:"at"`
+	Role         string       `json:"role"` // user or assistant
+	Text         string       `json:"text"`
+	Attachments  []Attachment `json:"attachments,omitempty"`
 }
 
 // Duplicate is one similar existing issue surfaced at draft time.
@@ -25,6 +26,7 @@ type Duplicate struct {
 
 // draft is a versioned issue proposal; the original proposer owns it.
 type draft struct {
+	RequestID  string      `json:"request_id,omitempty"`
 	Version    int         `json:"version"`
 	Title      string      `json:"title"`
 	Body       string      `json:"body"`
@@ -184,6 +186,9 @@ func (s *store) evict() {
 		oldest := ""
 		var oldestAt time.Time
 		for id, c := range s.st.Convs {
+			if c.busy {
+				continue
+			}
 			if oldest == "" || c.UpdatedAt.Before(oldestAt) {
 				oldest, oldestAt = id, c.UpdatedAt
 			}
