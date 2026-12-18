@@ -90,7 +90,8 @@ func TestUpdatedTargetConflictReturnsToLead(t *testing.T) {
 		return headSHA(t, repo), nil
 	}}
 	got, err := Run(t.Context(), job, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer}, dir, sink)
-	if err != nil || got.Status != "needs_input" || calls != 2 || !sink.hasEvent("note", "conflict") || hasPublish(sink) || sink.hasEvent("check", "passed") {
+	assertAsked(t, sink, got, err, "conflict on base.txt")
+	if calls != 2 || !sink.hasEvent("note", "conflict") || sink.hasEvent("check", "passed") {
 		t.Fatalf("did not stop for target conflict: %v, %+v calls=%d events=%v", err, got, calls, sink.kinds())
 	}
 }

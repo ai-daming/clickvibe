@@ -81,7 +81,7 @@ func TestBuildPromptCarriesInstructionsAndTwoRounds(t *testing.T) {
 		{Role: "assistant", Text: "缺少信息\n请补充截图"},
 		{Role: "user", Text: "第三轮消息", Attachments: atts},
 	}}
-	raw := buildPrompt(conv, nil, "第三轮消息", atts, "contract-text")
+	raw := buildPrompt(conv, nil, conv.Messages[:len(conv.Messages)-1], "第三轮消息", atts, "contract-text")
 	if !strings.HasPrefix(raw, modelInstructions) {
 		t.Fatalf("prompt must start with standing instructions")
 	}
@@ -120,7 +120,7 @@ func TestBuildPromptContextBounds(t *testing.T) {
 		{Issue: protocol.Issue{ID: "d2", Title: "仍然开放", Body: strings.Repeat("x", 300) + "TAILTAIL", Labels: []string{"bug", "p0"}}},
 		{Issue: protocol.Issue{ID: "d3", Title: "多行工单", Body: "第一行\n第二行"}},
 	}
-	raw := buildPrompt(conv, items, cur, nil, "契约内容")
+	raw := buildPrompt(conv, items, conv.Messages[:len(conv.Messages)-1], cur, nil, "契约内容")
 	if strings.Contains(raw, "历史消息-a") || strings.Contains(raw, "历史消息-f") || !strings.Contains(raw, "历史消息-g") {
 		t.Fatalf("history must drop the 6 oldest of 26 turns: %s", raw)
 	}
@@ -149,7 +149,7 @@ func TestBuildPromptContextBounds(t *testing.T) {
 		t.Fatalf("issue fields must be clipped and fully quoted: %s", raw)
 	}
 	conv.IssueID = "d2"
-	bound := buildPrompt(conv, items, cur, nil, "契约内容")
+	bound := buildPrompt(conv, items, conv.Messages[:len(conv.Messages)-1], cur, nil, "契约内容")
 	if !strings.HasPrefix(bound, developmentInstructions) || !strings.Contains(bound, "d2") || !strings.Contains(bound, "TAILTAIL") || strings.Contains(bound, "多行工单") || strings.Contains(bound, "契约内容") {
 		t.Fatal("development prompt lost the current issue or included other issues")
 	}

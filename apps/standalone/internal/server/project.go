@@ -53,7 +53,6 @@ type decision struct {
 	revision string
 	Hold     string    `json:"hold,omitempty"`
 	Detail   string    `json:"detail,omitempty"`
-	Feedback string    `json:"feedback,omitempty"`
 	Partial  string    `json:"partial,omitempty"`
 	Branch   string    `json:"branch,omitempty"`
 	Delivery *delivery `json:"delivery,omitempty"`

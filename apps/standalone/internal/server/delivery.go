@@ -43,10 +43,14 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	if d.Hold != "" {
 		return ErrStale
 	}
-	// Undigested feedback must not be merged over. Act(reply) already saved
-	// the full text and cleared the hold, so keep the branch and just
-	// release the claim for the next round.
-	if d.Feedback != j.Feedback && r.FeedbackDigest != p.FeedbackDigest(d.Feedback) {
+	// A late human comment, including one posted directly on the host,
+	// must not be silently overwritten by a result that never saw it.
+	comments, err := teamComments(ctx, h, i.ID, d)
+	if err != nil {
+		return err
+	}
+	latest := p.Transcript(comments)
+	if latest != j.Feedback && r.FeedbackDigest != p.FeedbackDigest(latest) {
 		return s.release(key)
 	}
 	if r.Status != "ready" {
@@ -187,9 +191,6 @@ func returnToLead(ctx context.Context, pr p.Project, i p.Issue, d *decision, rea
 	d.Delivery = nil
 	d.Hold = ""
 	d.Detail = reason
-	if !strings.HasSuffix(d.Feedback, d.Detail) {
-		d.Feedback += "\n" + d.Detail
-	}
 	return d.save(ctx, pr, i.ID)
 }
 

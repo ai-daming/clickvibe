@@ -57,6 +57,13 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler) http.
 			response = j
 		case "base":
 			response, e = s.base(ctx, key)
+		case "comments":
+			response, e = s.comments(ctx, key)
+		case "comment":
+			var v p.Comment
+			if e = decode(&v); e == nil {
+				e = s.leadComment(ctx, key, v)
+			}
 		case "feedback":
 			response, e = s.feedback(ctx, key)
 		case "tick":

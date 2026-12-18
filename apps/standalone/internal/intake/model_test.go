@@ -95,7 +95,7 @@ func TestModelPromptCarriesInstructions(t *testing.T) {
 			t.Fatalf("modelInstructions missing %q", want)
 		}
 	}
-	prompt := buildPrompt(&conversation{Project: "demo"}, nil, "怎么做？", nil, "Issue contract")
+	prompt := buildPrompt(&conversation{Project: "demo"}, nil, nil, "怎么做？", nil, "Issue contract")
 	if json.Valid([]byte(prompt)) || !strings.Contains(prompt, modelInstructions) {
 		t.Fatalf("expected plain instructions, got %s", prompt)
 	}

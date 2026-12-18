@@ -65,6 +65,7 @@
   .msg { border-radius:var(--radius); padding:10px 12px; margin:8px 0; max-width:92%; white-space:pre-wrap; word-break:break-word; }
   .msg.user { background:var(--accent-weak); margin-left:auto; }
   .msg.assistant { background:#f0f2f4; }
+  .msg.lead { background:var(--ok-weak); }
   .msg .who { font-size:11px; color:var(--muted); margin-bottom:2px; }
   .draft { border:1px solid var(--line); border-left:3px solid var(--accent); border-radius:8px; padding:12px; margin:10px 0; }
   .dup { background:var(--warn-weak); color:var(--warn); border-radius:8px; padding:8px 12px; font-size:13px; margin:8px 0; }
@@ -138,6 +139,7 @@
       <div id="discussion-error" class="banner" role="alert"></div>
       <form id="discussion-form">
         <textarea id="discussion-text" aria-label="开发对话" placeholder="询问进展、补充要求，或告诉团队接下来怎么做"></textarea>
+        <div class="kv" id="discussion-hint">开发消息会写入本项目的 Issue 评论。建单前的对话不会公布，附件仅原会话可见。</div>
         <div class="row">
           <input type="file" multiple id="discussion-files" aria-label="添加图片或文件">
           <button type="submit" class="btn primary" id="discussion-send" disabled>发送</button>
@@ -393,21 +395,36 @@ function mountDiscussion(box, it) {
   var messages = $('discussion-messages'), form = $('discussion-form');
   var input = $('discussion-text'), files = $('discussion-files'), btn = $('discussion-send');
   if (!state.modelEnabled) {
-    form.hidden = true;
-    banner('discussion-error', 'empty', '模型未启用，暂时无法进行开发对话。');
+    banner('discussion-error', 'empty', '模型未启用，仍可直接回复 Lead。暂停、批准等操作请使用下方按钮。');
   }
-  api('/api/issues/discussion?project=' + encodeURIComponent(it.project) +
-      '&issue=' + encodeURIComponent(it.issue.id)).then(function(c) {
-    if (!form.isConnected) return;
+  var lastPayload = null, refreshErrored = false;
+  function draw(c) {
+    var atBottom = messages.scrollTop + messages.clientHeight >= messages.scrollHeight - 4;
+    var top = messages.scrollTop;
     messages.textContent = '';
-    (c.messages || []).forEach(function(m) { appendMessage(messages, m, c.id); });
-    messages.scrollTop = messages.scrollHeight;
-    btn.disabled = false;
-  }).catch(function(e) {
-    if (!form.isConnected) return;
-    messages.textContent = '';
-    banner('discussion-error', 'error', '加载开发对话失败，刷新后重试。' + e.message);
-  });
+    (c.messages || []).forEach(function(m) { appendMessage(messages, m, c.id, false); });
+    messages.scrollTop = atBottom ? messages.scrollHeight : top;
+  }
+  async function refresh() {
+    try {
+      if (!form.isConnected || form.inert || document.hidden || !$('sec-items').classList.contains('active')) return;
+      const c = await api('/api/issues/discussion?project=' + encodeURIComponent(it.project) +
+          '&issue=' + encodeURIComponent(it.issue.id));
+      if (!form.isConnected || form.inert) return;
+      var payload = JSON.stringify(c.messages || []);
+      if (payload !== lastPayload) draw(c);
+      lastPayload = payload;
+      if (refreshErrored) { clearBanner('discussion-error'); refreshErrored = false; }
+      btn.disabled = false;
+    } catch (e) {
+      if (!form.isConnected || form.inert) return;
+      refreshErrored = true;
+      banner('discussion-error', 'error', '刷新开发对话失败，' + e.message);
+    } finally {
+      if (form.isConnected) setTimeout(refresh, 10000);
+    }
+  }
+  refresh();
   form.addEventListener('submit', function(ev) {
     ev.preventDefault();
     if (btn.disabled || !form.isConnected) return;
@@ -417,6 +434,7 @@ function mountDiscussion(box, it) {
       banner('discussion-error','error','最多添加 10 个文件，总大小不能超过 50 MiB'); return;
     }
     clearBanner('discussion-error');
+    refreshErrored = false;
     form.inert = true;
     busy(btn, true, '讨论中…');
     sendTalk({project: it.project, issue: it.issue.id, text: text}, uploads).then(function() {
@@ -591,7 +609,9 @@ function issueStatus(c) {
 function appendMessage(msgs, m, convID, inDraft) {
   var el = document.createElement('div'); el.className = 'msg ' + m.role;
   var who = document.createElement('div'); who.className = 'who';
-  who.textContent = m.role === 'user' ? '我' : '助手';
+  who.textContent = msgs.id === 'discussion-messages'
+    ? (m.role === 'lead' ? 'Lead' : m.role === 'assistant' ? '助手' : '用户')
+    : (m.role === 'user' ? '我' : '助手');
   var body = document.createElement('div'); body.textContent = inDraft ? '' : m.text;
   el.appendChild(who); el.appendChild(body);
   (m.attachments || []).forEach(function(a) { renderMaterial(el, a, convID); });

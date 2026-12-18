@@ -571,8 +571,27 @@ func TestFeishuP2PStaysInDevelopmentAfterBind(t *testing.T) {
 		}
 	}
 	c, ok := ft.eng.ConversationByFeishu("oc-n", fsIdentity("p2p", "oc-n", "n1", "ou_a"))
-	if !ok || len(c.Messages) != 10 || len(c.Drafts) != 1 || c.IssueID != "demo-1" || len(ft.desk.created) != 1 || len(ft.desk.acts) != 0 {
+	// 4 pre-binding private messages stay local; the 3 development rounds
+	// (user + assistant each) live as desk comments on the issue.
+	if !ok || len(c.Messages) != 4 || len(c.Drafts) != 1 || c.IssueID != "demo-1" || len(ft.desk.created) != 1 || len(ft.desk.acts) != 0 {
 		t.Fatal(c, ft.desk.created, ft.desk.acts)
+	}
+	if len(ft.desk.comments) != 6 {
+		t.Fatalf("development rounds must be comments: %+v", ft.desk.comments)
+	}
+	for i, cm := range ft.desk.comments {
+		wantRole := "user"
+		if i%2 == 1 {
+			wantRole = "assistant"
+		}
+		if cm.Role != wantRole || cm.RequestID == "" {
+			t.Fatalf("comment %d must carry its round request ID: %+v", i, cm)
+		}
+		for j, other := range ft.desk.comments {
+			if j != i && other.RequestID == cm.RequestID {
+				t.Fatalf("comment %d request ID duplicates %d: %+v", i, j, cm)
+			}
+		}
 	}
 }
 

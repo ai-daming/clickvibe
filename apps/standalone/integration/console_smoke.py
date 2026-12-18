@@ -39,11 +39,14 @@ def tool(method, out):
 if role == "intake":
     names = [t["name"] for t in json.loads(os.environ["CLICKVIBE_TOOLS"])]
     if "cv_authorize_action" in names:
-        assert "请补充语种筛选" in prompt or "请确保文件末尾没有换行" in prompt
+        assert any(text in prompt for text in ("请补充语种筛选", "请确保文件末尾没有换行", "用第二个"))
         out = dict(action="authorize_action")
     elif "开发对话" in prompt:
         assert "cv_create_issue" not in names
-        if "请确保文件末尾没有换行" in prompt:
+        if "用第二个" in prompt:
+            assert "哪个文件先检查" in prompt
+            tool("cv_issue_action", dict(action="reply", text="先检查 two.txt"))
+        elif "请确保文件末尾没有换行" in prompt:
             assert "running" in prompt
             tool("cv_issue_action", dict(action="reply", text="请确保文件末尾没有换行"))
         elif "请补充语种筛选" in prompt:
@@ -95,7 +98,16 @@ if role == "intake":
 elif role == "lead":
     if marker.exists():
         assert "请确保文件末尾没有换行" in prompt
-        out = dict(action="review", summary="review the combined change")
+        work = marker.with_name("integrated")
+        if not any(Path(n + ".txt").exists() for n in ("one", "two")):
+            out = dict(action="integrate")
+        elif not work.exists():
+            work.write_text(str(Path.cwd()))
+            out = dict(action="needs_input", summary="哪个文件先检查，one 还是 two？")
+        else:
+            assert str(Path.cwd()) == work.read_text()
+            assert "用第二个" in prompt and "哪个文件先检查" in prompt
+            out = dict(action="review", summary="review the combined change")
     else:
         marker.touch()
         out = dict(action="assign", assignments=[dict(id=n, task="create " + n + ".txt") for n in ("one", "two")], spec="two files")
@@ -186,8 +198,11 @@ def smoke(root, binaries, browser):
 
         daemon_proc = start_daemon()
         try:
-            for step in ("working", "review"):
-                check(lambda: (root.parent / step).is_file())
+            for step in ("working", "question", "review"):
+                if step == "question":
+                    page.locator("#discussion-messages", has_text="哪个文件先检查").wait_for()
+                else:
+                    check(lambda: (root.parent / step).is_file())
                 daemon_proc.terminate()
                 assert daemon_proc.wait(timeout=10) == 0
                 daemon_proc = start_daemon()
@@ -201,12 +216,14 @@ def smoke(root, binaries, browser):
                     return False
 
                 check(owned)
-                if step == "working":
-                    page.fill("#discussion-text", "请确保文件末尾没有换行")
+                if step in ("working", "question"):
+                    text = "请确保文件末尾没有换行" if step == "working" else "用第二个"
+                    page.fill("#discussion-text", text)
                     with page.expect_response("**/api/conversations/talk") as feedback:
                         page.click("#discussion-send")
                     assert feedback.value.ok, feedback.value.text()
-                    page.locator("#discussion-messages .assistant", has_text="已将补充要求交给开发团队").wait_for()
+                    page.locator("#discussion-messages .assistant", has_text="已将补充要求交给开发团队").last.wait_for()
+                    page.locator("#discussion-messages .user", has_text=text).wait_for()
                     assert page.request.get(url + "/api/items").json()["items"][0]["status"] == "running"
                 (root.parent / (step + ".release")).touch()
             check(lambda: any(i["status"] == "approval" for i in page.request.get(url + "/api/items").json()["items"]))
@@ -344,7 +361,7 @@ def smoke(root, binaries, browser):
                 assert data == expected
         assert len(page.request.get(url + "/api/items").json()["items"]) == 3
         print("OK image and text upload, annotated preview and binary downloads")
-        print("OK code discussion, deferral, natural start and duplicate confirmation. OK live Lead feedback + two restarts + board + messages. Web -> Issue -> daemon -> two workers -> review -> manual approval -> merge -> export", len(events))
+        print("OK code discussion, deferral, natural start and duplicate confirmation. OK Issue comments + same Lead after three restarts + board + messages. Web -> Issue -> daemon -> two workers -> review -> manual approval -> merge -> export", len(events))
     finally:
         proc.terminate()
         proc.wait(timeout=15)

@@ -75,7 +75,7 @@ type Job struct {
 	Base     string  `json:"base"`           // SHA
 	Head     string  `json:"head,omitempty"` // last saved SHA, may be empty
 	Digest   string  `json:"digest"`
-	Feedback string  `json:"feedback,omitempty"`
+	Feedback string  `json:"-"` // In-process rendering only. A Team reads the Issue before its first turn.
 	Board    bool    `json:"board"`
 }
 type Event struct {
@@ -118,6 +118,8 @@ type Post struct {
 
 // Host is always bound to exactly one project. The caller serializes writes.
 type Host interface {
+	Comments(ctx context.Context, issue string) ([]Comment, error)
+	Comment(ctx context.Context, issue string, c Comment) error
 	List(ctx context.Context) ([]Issue, error)
 	Get(ctx context.Context, id string) (Issue, error)
 	Create(ctx context.Context, title, body, requestID string) (Issue, error)
@@ -132,7 +134,8 @@ type Host interface {
 // Sink is already bound to the current claim. Calls must be safe concurrently.
 type Sink interface {
 	Base(context.Context) (string, error)
-	Feedback(context.Context) (string, error)
+	Comments(context.Context) ([]Comment, error)
+	Comment(context.Context, Comment) error
 	Log(context.Context, Event) error
 	Board(context.Context, BoardRequest) ([]Post, error)
 }
@@ -151,15 +154,18 @@ type Item struct {
 	PR      PR     `json:"pr"`
 }
 type Action struct {
-	Project string `json:"project"`
-	Issue   string `json:"issue"`
-	Action  string `json:"action"` // reply,approve,pause,resume,cancel,partial
-	Text    string `json:"text"`
-	Head    string `json:"head,omitempty"`
+	RequestID string `json:"request_id,omitempty"`
+	Project   string `json:"project"`
+	Issue     string `json:"issue"`
+	Action    string `json:"action"` // reply,approve,pause,resume,cancel,partial
+	Text      string `json:"text"`
+	Head      string `json:"head,omitempty"`
 }
 
 // Desk is the server's authenticated intake and console facade.
 type Desk interface {
+	Comments(ctx context.Context, project, issue string) ([]Comment, error)
+	Comment(ctx context.Context, project, issue string, c Comment) error
 	Projects() []string
 	Items(context.Context, string) ([]Item, error)                         // empty name selects all projects
 	Create(context.Context, string, string, string, string) (Issue, error) // project,title,body,request ID

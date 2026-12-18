@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
 )
 
 // mentionRe matches the @-mention placeholders Feishu embeds in text content.
@@ -107,6 +109,11 @@ func newFeishuHub(eng *Engine, cfg FeishuConfig) *feishuHub {
 		cli:     newFSClient(cfg),
 		queue:   make(chan fsJob, max(fsQueueSize, len(eng.st.st.Queue))),
 		secrets: []string{cfg.AppSecret, cfg.VerificationToken},
+	}
+	if desk, ok := eng.desk.(interface {
+		OnLeadComment(func(string, string, protocol.Comment))
+	}); ok {
+		desk.OnLeadComment(h.notifyLead)
 	}
 	if cfg.socketChat == "" {
 		h.restore()
