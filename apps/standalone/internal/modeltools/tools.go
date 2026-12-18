@@ -1,0 +1,179 @@
+// Package modeltools exposes per-turn native tools to Pi and Codex.
+package modeltools
+
+import (
+	"crypto/rand"
+	_ "embed"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
+)
+
+//go:embed pi-tools.mjs
+var extension []byte
+
+type Definition struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Schema      json.RawMessage `json:"inputSchema"`
+}
+
+type Result struct {
+	Content []map[string]string `json:"content"`
+	IsError bool                `json:"isError,omitempty"`
+}
+
+func Reply(text string, err error) Result {
+	if err != nil {
+		text = protocol.Diagnostic(err.Error())
+	}
+	return Result{[]map[string]string{{"type": "text", "text": text}}, err != nil}
+}
+
+type Handler struct {
+	Definitions []Definition
+	Call        func(id, name string, args json.RawMessage) Result
+}
+
+type Endpoint struct {
+	Args, Env []string
+	URL       string
+	Close     func()
+}
+
+// Start opens a private loopback endpoint for one CLI invocation.
+func (s Handler) Start(dir string, argv []string) (*Endpoint, error) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+
+	path := "/mcp/" + rand.Text()
+	url := "http://" + ln.Addr().String() + path
+	args, env, cleanup, err := s.advertise(argv, dir, url)
+	if err != nil {
+		cleanup()
+		ln.Close()
+		return nil, err
+	}
+	mux := http.NewServeMux()
+	mux.Handle(path, s)
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 15 * time.Second}
+	go server.Serve(ln)
+
+	return &Endpoint{Args: args, Env: env, URL: url, Close: func() { _ = server.Close(); _ = ln.Close(); cleanup() }}, nil
+}
+
+type rpcRequest struct {
+	Version string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Method  string          `json:"method"`
+	Params  struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+		Protocol  string          `json:"protocolVersion"`
+	} `json:"params"`
+}
+
+// Stateless Streamable HTTP MCP. JSON is confined to the transport.
+func (s Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if r.Header.Get("Origin") != "" {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	var req rpcRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))
+	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF || req.Version != "2.0" {
+		http.Error(w, "invalid MCP request", 400)
+		return
+	}
+	if len(req.ID) == 0 {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	res := map[string]any{"jsonrpc": "2.0", "id": req.ID}
+	switch req.Method {
+	case "initialize":
+		version := req.Params.Protocol
+		if version == "" {
+			version = "2025-03-26"
+		}
+		res["result"] = map[string]any{"protocolVersion": version, "capabilities": map[string]any{"tools": struct{}{}}, "serverInfo": map[string]string{"name": "clickvibe", "version": "1"}}
+	case "ping":
+		res["result"] = struct{}{}
+	case "tools/list":
+		res["result"] = map[string]any{"tools": s.Definitions}
+	case "tools/call":
+		res["result"] = s.Call(string(req.ID), req.Params.Name, req.Params.Arguments)
+	default:
+		res["error"] = map[string]any{"code": -32601, "message": "Unknown MCP method"}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(res)
+}
+
+// advertise configures native tools for the CLI. Wrapper CLIs may use the
+// same ephemeral MCP transport through the two environment variables.
+func (s Handler) advertise(argv []string, dir, url string) ([]string, []string, func(), error) {
+	cleanup := func() {}
+	if len(argv) == 0 {
+		return nil, nil, cleanup, fmt.Errorf("missing model command")
+	}
+	args := append([]string(nil), argv...)
+	raw, e := json.Marshal(s.Definitions)
+	if e != nil {
+		return nil, nil, cleanup, e
+	}
+	env := []string{"CLICKVIBE_MCP=" + url, "CLICKVIBE_TOOLS=" + string(raw)}
+	switch filepath.Base(args[0]) {
+	case "codex":
+		prefix := []string{args[0], "-c", fmt.Sprintf("mcp_servers.clickvibe.url=%q", url), "-c", "mcp_servers.clickvibe.required=true"}
+		// Only this role's ephemeral ClickVibe tools are usable without
+		// an interactive prompt. Keep the configured sandbox and other tools intact.
+		for _, d := range s.Definitions {
+			prefix = append(prefix, "-c", fmt.Sprintf("mcp_servers.clickvibe.tools.%s.approval_mode=%q", d.Name, "approve"))
+		}
+		args = append(prefix, args[1:]...)
+		env = nil
+	case "pi":
+		f, e := os.CreateTemp(dir, "clickvibe-*.mjs")
+		if e != nil {
+			return nil, nil, cleanup, e
+		}
+		path := f.Name()
+		cleanup = func() { _ = os.Remove(path) }
+		_, e = f.Write(extension)
+		if closeErr := f.Close(); e == nil {
+			e = closeErr
+		}
+		if e != nil {
+			return nil, nil, cleanup, e
+		}
+		var names []string
+		for _, tool := range s.Definitions {
+			names = append(names, tool.Name)
+		}
+		for i := 1; i < len(args); i++ {
+			switch {
+			case (args[i] == "--tools" || args[i] == "-t") && i+1 < len(args):
+				args[i+1] += "," + strings.Join(names, ",")
+			case strings.HasPrefix(args[i], "--tools="):
+				args[i] += "," + strings.Join(names, ",")
+			}
+		}
+		args = append([]string{args[0], "-e", path}, args[1:]...)
+	}
+	return args, env, cleanup, nil
+}

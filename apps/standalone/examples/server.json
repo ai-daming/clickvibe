@@ -1,0 +1,19 @@
+{
+  "listen": "127.0.0.1:8787",
+  "admin": "admin",
+  "data_dir": "/absolute/path/to/clickvibe-data",
+  "board": true,
+  "projects": [
+    {
+      "name": "demo",
+      "kind": "local",
+      "path": "/absolute/path/to/repo",
+      "base": "main",
+      "manual": true,
+      "checks": [["git", "diff", "--check", "HEAD^", "HEAD"]]
+    }
+  ],
+  "intake": {
+    "model": ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"]
+  }
+}

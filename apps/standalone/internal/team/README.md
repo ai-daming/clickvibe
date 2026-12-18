@@ -1,0 +1,53 @@
+# team — standalone execution team
+
+`team.Run(ctx, job, models, dir, sink)` runs one job: a Lead model assigns
+Workers, each Worker develops in its own detached git worktree, the harness
+integrates their commits into a candidate, runs the project checks and asks an
+independent Reviewer to decide. An approved, clean candidate is published to
+the job's stable branch with a compare-and-swap `git update-ref`.
+
+## Conversation and operations
+
+Each turn starts a CLI in the member's checkout. The input is readable Markdown with
+the assignment, issue, checkout, roster, history, inbox and check evidence.
+Standard output is free text and is logged. A sentence, a code block or a JSON
+example can never submit a change or approve it. Send messages explicitly to
+deliver them to teammates. The Lead decides how to split, integrate and rework
+the job within the configured capacity.
+
+| Caller | Available tools |
+| --- | --- |
+| Every member | `cv_team` lists teammates, `cv_talk` sends a message by ID and `cv_inbox` reads replies. The Reviewer has ID `review`. |
+| Every member when the board is open | `cv_read` searches, `cv_post` publishes a message and optional references. |
+| Lead | `cv_assign`, `cv_stop`, `cv_wait`, `cv_integrate`, `cv_review`, `cv_needs_input`, `cv_no_changes` |
+| Worker | `cv_done` returns results and evidence. The harness collects commits. |
+| Reviewer | `cv_approve`, `cv_changes`, `cv_wait` apply to the inspected candidate. |
+
+The harness binds identity and revision. Reply-only turns allow discussion
+without a formal handoff. A role-specific handoff ends the turn and is processed
+after the CLI exits successfully. A reviewer approval still goes through Server
+checks and any required human approval.
+
+### CLI integration
+
+Use the [Codex](../../examples/worker.json) or [Pi](../../examples/worker-pi.json)
+configuration. Each invocation has a temporary local MCP endpoint. ClickVibe
+passes it to Codex as an MCP server and loads a temporary extension in Pi.
+Codex runs unattended with [per-tool approval](https://developers.openai.com/codex/config-reference/)
+limited to the current role's ClickVibe tools for this invocation. The sandbox,
+unrelated tools and human project approval rules stay in effect.
+Other wrappers need to invoke these tools. They receive `CLICKVIBE_MCP` and
+the machine-readable definitions in `CLICKVIBE_TOOLS`. The underlying JSON-RPC
+envelope belongs to the client library. The tool arguments carry free-form task
+descriptions, explanations and messages. Never include endpoint addresses in
+the prompt or log.
+
+## Logging
+
+The team logs `start`, per-turn `model_in` (before the call) and `model_out`
+(even on error, full contents — oversized payloads are split into
+`part i/n` events), `tool_call` and tool results, `message` for every direct delivery, `note`, `check`,
+`candidate`, `decision`, `failure` (bounded, redacted, no raw argv) and
+`publish` events through the Sink. Log-write failures surface on Run's error
+even when a terminal state is returned. Unanswered inbox messages are logged
+as `undelivered` when the team finishes.

@@ -8,6 +8,8 @@
 
 # ClickVibe 1.0
 
+独立运行版可从 [启动与验收说明](apps/standalone/README.md) 进入。它使用本地 Git 和 GitSocial，也可接入 GitHub。职责、状态归属和决策记录见[统一架构设计](docs/design/standalone.md)。下文介绍原有版本。
+
 > **Wish-to-Delivery（从许愿到交付）**：把「写代码、修 CI、做审查、合并交付」沉到水面以下，做成 7×24 无人值守的异构多 Agent 自治工程生产线——让人类回收注意力，只保留契约与业务判断力。
 
 ## 为什么做 ClickVibe？

@@ -1,0 +1,59 @@
+{
+  "server": "http://127.0.0.1:8787",
+  "runtime": "/absolute/path/to/clickvibe-runtime",
+  "capacity": 1,
+  "poll_seconds": 5,
+  "models": {
+    "lead": [
+      "pi",
+      "--provider",
+      "zai-coding-cn",
+      "--model",
+      "glm-5.3-flash",
+      "--thinking",
+      "off",
+      "--no-session",
+      "--no-extensions",
+      "--no-skills",
+      "--no-context-files",
+      "--tools",
+      "read",
+      "-p"
+    ],
+    "worker": [
+      "pi",
+      "--provider",
+      "zai-coding-cn",
+      "--model",
+      "glm-5.3-flash",
+      "--thinking",
+      "off",
+      "--no-session",
+      "--no-extensions",
+      "--no-skills",
+      "--no-context-files",
+      "--tools",
+      "read,edit,write",
+      "-p"
+    ],
+    "reviewer": [
+      "pi",
+      "--provider",
+      "zai-coding-cn",
+      "--model",
+      "glm-5.3-flash",
+      "--thinking",
+      "off",
+      "--no-session",
+      "--no-extensions",
+      "--no-skills",
+      "--no-context-files",
+      "--tools",
+      "read",
+      "-p"
+    ],
+    "max_workers": 2,
+    "max_rounds": 12,
+    "timeout_seconds": 180
+  }
+}

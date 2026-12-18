@@ -1,0 +1,152 @@
+// clickvibe-server hosts project decisions and optional discussion channels.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/standalone/internal/host"
+	"github.com/ai-daming/clickvibe/apps/standalone/internal/intake"
+	"github.com/ai-daming/clickvibe/apps/standalone/internal/node"
+	p "github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/standalone/internal/server"
+)
+
+type config struct {
+	Listen   string        `json:"listen"`
+	DataDir  string        `json:"data_dir"`
+	Admin    string        `json:"admin"`
+	Projects []p.Project   `json:"projects"`
+	Board    bool          `json:"board"`
+	Intake   intake.Config `json:"intake"`
+}
+
+func main() {
+	file := flag.String("config", "server.json", "server configuration")
+	flag.Parse()
+	if err := serve(*file); err != nil {
+		fmt.Fprintln(os.Stderr, "server:", server.Safe(err))
+		os.Exit(1)
+	}
+}
+func serve(file string) error {
+	f, e := os.Open(file)
+	if e != nil {
+		return e
+	}
+	var cfg config
+	d := json.NewDecoder(f)
+	d.DisallowUnknownFields()
+	e = d.Decode(&cfg)
+	if e == nil && d.Decode(new(any)) != io.EOF {
+		e = errors.New("unexpected server configuration content")
+	}
+	f.Close()
+	if e != nil {
+		return e
+	}
+	if cfg.Listen == "" {
+		cfg.Listen = "127.0.0.1:8787"
+	}
+	if cfg.Admin == "" {
+		cfg.Admin = "admin"
+	}
+	token, pw := os.Getenv("CV_SERVER_TOKEN"), os.Getenv("CV_ADMIN_PASSWORD")
+	if token == "" || pw == "" {
+		return errors.New("set CV_SERVER_TOKEN and CV_ADMIN_PASSWORD")
+	}
+	if !filepath.IsAbs(cfg.DataDir) {
+		return errors.New("data_dir must be absolute")
+	}
+	if e = os.MkdirAll(cfg.DataDir, 0700); e != nil {
+		return e
+	}
+	guard, e := node.Lock(filepath.Join(cfg.DataDir, "server.lock"))
+	if e != nil {
+		return fmt.Errorf("data directory: %w", e)
+	}
+	defer guard.Close()
+	cfg.Intake.DataDir = filepath.Join(cfg.DataDir, "intake")
+	if secret := os.Getenv("CV_FEISHU_SECRET"); secret != "" {
+		cfg.Intake.Feishu.AppSecret = secret
+	}
+	if token := os.Getenv("CV_FEISHU_VERIFICATION_TOKEN"); token != "" {
+		cfg.Intake.Feishu.VerificationToken = token
+	}
+	for _, name := range []string{"CV_SERVER_TOKEN", "CV_ADMIN_PASSWORD", "CV_FEISHU_SECRET", "CV_FEISHU_VERIFICATION_TOKEN"} {
+		os.Unsetenv(name)
+	}
+	hosts := map[string]p.Host{}
+	paths := map[string]bool{}
+	for idx, pr := range cfg.Projects {
+		if pr.Kind == "github" && pr.RequiredLabel == "" {
+			pr.RequiredLabel = "clickvibe"
+			cfg.Projects[idx] = pr
+		}
+		if pr.Name == "" || pr.Name == "." || pr.Name == ".." || filepath.Base(pr.Name) != pr.Name || !filepath.IsAbs(pr.Path) {
+			return errors.New("project requires name and absolute path")
+		}
+		path, e := filepath.EvalSymlinks(pr.Path)
+		if e != nil {
+			return e
+		}
+		if paths[path] || hosts[pr.Name] != nil {
+			return errors.New("project path or name already configured")
+		}
+		if err := validateProject(context.Background(), pr); err != nil {
+			return fmt.Errorf("project %s: %w", pr.Name, err)
+		}
+		paths[path] = true
+		root := filepath.Join(cfg.DataDir, "hosts", pr.Name)
+		if e = os.MkdirAll(root, 0700); e != nil {
+			return e
+		}
+		h, e := host.Open(pr, root)
+		if e != nil {
+			return fmt.Errorf("open %s: %w", pr.Name, e)
+		}
+		hosts[pr.Name] = h
+	}
+	s, e := server.New(cfg.DataDir, cfg.Projects, hosts, cfg.Board)
+	if e != nil {
+		return e
+	}
+	enroll, stopEnroll := context.WithTimeout(context.Background(), 60*time.Second)
+	defer stopEnroll()
+	if e = s.Enroll(enroll); e != nil {
+		return fmt.Errorf("project enrollment: %w", e)
+	}
+	ui, e := intake.New(s, cfg.Intake)
+	if e != nil {
+		return e
+	}
+	srv := &http.Server{Handler: s.Handler(token, cfg.Admin, pw, ui), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 60 * time.Second, IdleTimeout: 90 * time.Second}
+	ln, e := net.Listen("tcp", cfg.Listen)
+	if e != nil {
+		return e
+	}
+	fmt.Fprintf(os.Stderr, "ClickVibe http://%s\n", ln.Addr())
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	select {
+	case <-ctx.Done():
+		drain, stop := context.WithTimeout(context.Background(), 30*time.Minute)
+		defer stop()
+		return srv.Shutdown(drain)
+	case e := <-done:
+		return e
+	}
+}

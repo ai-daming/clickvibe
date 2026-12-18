@@ -1,0 +1,177 @@
+package intake
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	fsTokenPath   = "/open-apis/auth/v3/tenant_access_token/internal"
+	fsHTTPTimeout = 10 * time.Second
+	fsTokenGap    = 60 * time.Second
+	fsMaxReply    = 3400 // plain-text reply budget, runes
+)
+
+// fsClient is a minimal Feishu REST client: tenant_access_token cache plus
+// the single write path this package needs, the in-thread text reply. Every
+// failure renders as a bounded, redacted, single-line cause; response bodies
+// are never echoed.
+type fsClient struct {
+	base      string
+	appID     string
+	appSecret string
+	secrets   []string
+	http      *http.Client
+
+	mu       sync.Mutex
+	token    string
+	tokenExp time.Time
+	now      func() time.Time
+}
+
+func newFSClient(cfg FeishuConfig) *fsClient {
+	base := strings.TrimRight(cfg.BaseURL, "/")
+	if base == "" {
+		base = "https://open.feishu.cn"
+	}
+	return &fsClient{
+		base:      base,
+		appID:     cfg.AppID,
+		appSecret: cfg.AppSecret,
+		secrets:   []string{cfg.AppSecret},
+		http:      &http.Client{Timeout: fsHTTPTimeout},
+		now:       time.Now,
+	}
+}
+
+// fsTokenAck is the bounded token endpoint envelope.
+type fsTokenAck struct {
+	Code              *int   `json:"code"`
+	Msg               string `json:"msg"`
+	TenantAccessToken string `json:"tenant_access_token"`
+	Expire            int64  `json:"expire"`
+}
+
+func (c *fsClient) accessToken(ctx context.Context) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.token != "" && c.now().Before(c.tokenExp) {
+		return c.token, nil
+	}
+	payload, _ := json.Marshal(map[string]string{"app_id": c.appID, "app_secret": c.appSecret})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+fsTokenPath, bytes.NewReader(payload))
+	if err != nil {
+		return "", failf("feishu token", "构造请求失败")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := c.http.Do(req)
+	if err != nil {
+		return "", causef("feishu token", c.secrets, err)
+	}
+	defer res.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if err != nil {
+		return "", causef("feishu token", c.secrets, err)
+	}
+	if res.StatusCode != http.StatusOK {
+		return "", failf("feishu token", "http %d", res.StatusCode)
+	}
+	var ack fsTokenAck
+	if err := json.Unmarshal(raw, &ack); err != nil {
+		return "", failf("feishu token", "响应不是有效 JSON")
+	}
+	if ack.Code == nil || *ack.Code != 0 || ack.TenantAccessToken == "" {
+		// The msg field is bounded before use: it is provider text, never
+		// echoed with credentials, and the app secret stays redacted.
+		return "", failf("feishu token", "服务返回错误 %s", clipRunes(ack.Msg, 80))
+	}
+	expire := time.Duration(ack.Expire) * time.Second
+	if expire <= fsTokenGap {
+		expire = fsTokenGap
+	}
+	c.token = ack.TenantAccessToken
+	c.tokenExp = c.now().Add(expire - fsTokenGap)
+	return c.token, nil
+}
+
+// replyUUID derives the stable dedup UUID Feishu expects: a non-revealable
+// SHA-256 hex digest of the caller's stable key, like the production bridge.
+func replyUUID(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	uuid := hex.EncodeToString(sum[:])
+	if len(uuid) > 50 {
+		uuid = uuid[:50]
+	}
+	return uuid
+}
+
+// validFsID bounds a Feishu message id used in a URL path segment.
+func validFsID(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	if s == "." || s == ".." {
+		return false
+	}
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f || r == '%' {
+			return false
+		}
+	}
+	return !strings.ContainsAny(s, "/?#")
+}
+
+// reply posts one in-thread text reply. Single attempt; the stable uuid key
+// lets Feishu dedup a redelivery of the same logical reply.
+func (c *fsClient) reply(ctx context.Context, rootID, key, text string) error {
+	if !validFsID(rootID) || key == "" {
+		return failf("feishu reply", "非法的消息 ID")
+	}
+	tok, err := c.accessToken(ctx)
+	if err != nil {
+		return err
+	}
+	content, _ := json.Marshal(map[string]string{"text": clipRunes(text, fsMaxReply)})
+	payload, _ := json.Marshal(map[string]any{
+		"msg_type":        "text",
+		"content":         string(content),
+		"reply_in_thread": true,
+		"uuid":            replyUUID(key),
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		c.base+"/open-apis/im/v1/messages/"+url.PathEscape(rootID)+"/reply", bytes.NewReader(payload))
+	if err != nil {
+		return failf("feishu reply", "构造请求失败")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	res, err := c.http.Do(req)
+	if err != nil {
+		return causef("feishu reply", c.secrets, err)
+	}
+	defer res.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
+	if res.StatusCode != http.StatusOK {
+		return failf("feishu reply", "http %d", res.StatusCode)
+	}
+	var ack struct {
+		Code *int   `json:"code"`
+		Msg  string `json:"msg"`
+	}
+	if err := json.Unmarshal(raw, &ack); err != nil {
+		return failf("feishu reply", "响应不是有效 JSON")
+	}
+	if ack.Code == nil || *ack.Code != 0 {
+		return failf("feishu reply", "服务返回错误 %s", clipRunes(ack.Msg, 80))
+	}
+	return nil
+}
