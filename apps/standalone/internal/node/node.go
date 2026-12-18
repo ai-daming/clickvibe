@@ -257,8 +257,11 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 			case <-work.Done():
 				return
 			case <-ticker.C:
-				if e := client.tick(work); e != nil {
-					if errors.Is(e, ErrRevoked) || time.Since(last) > 50*time.Second {
+				tickAttempt, tickCancel := context.WithDeadline(work, last.Add(heartbeatGrace))
+				e := client.tick(tickAttempt)
+				tickCancel()
+				if e != nil {
+					if errors.Is(e, ErrRevoked) || time.Since(last) > heartbeatGrace {
 						cancel()
 						return
 					}
@@ -287,21 +290,11 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 	if e = client.Log(work, p.Event{ID: "node.finish", Role: "runner", Agent: "runner", Kind: "decision", Text: string(data)}); e != nil {
 		return e
 	}
-	// Flush confirmed, idempotent archive events before releasing ownership.
-	for attempt := 0; attempt < 3; attempt++ {
-		if e = client.flush(work); e == nil {
-			break
-		}
+	// flush handles reconnects. Pending events remain on disk for the next drain.
+	if e = client.flush(work); e != nil {
 		if errors.Is(e, ErrRevoked) {
 			return e
 		}
-		select {
-		case <-time.After(time.Second):
-		case <-work.Done():
-			return work.Err()
-		}
-	}
-	if e != nil {
 		return fmt.Errorf("archive pending: %w", e)
 	}
 	if e = client.post(work, "result", result, nil); e != nil {

@@ -10,17 +10,23 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/standalone/internal/protocol"
 )
 
+const heartbeatGrace = 50 * time.Second
+
 var ErrRevoked = errors.New("server revoked execution claim")
+
+var errRestart = errors.New("server restart marker")
 
 type Client struct {
 	server, token, key, dir string
@@ -29,15 +35,80 @@ type Client struct {
 }
 
 func NewClient(url, token, claim, dir string) *Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	// Each POST dials a fresh connection so a stale idle socket cannot lose a write during shutdown.
+	tr.DisableKeepAlives = true
 	return &Client{server: strings.TrimSuffix(url, "/"), token: token, key: claim, dir: dir, http: &http.Client{
+		Transport:     tr,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
 }
+
 func (c *Client) post(ctx context.Context, op string, in, out any) error {
-	data, e := json.Marshal(in)
-	if e != nil {
-		return e
+	return c.send(ctx, op, in, out, true)
+}
+
+// canRetry permits retries only for transport-level EOF/reset/refused/broken-pipe
+// errors that match a retry-safe operation class (reads, heartbeat renewal, deduped writes).
+func canRetry(op string, err error) bool {
+	transport := errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EPIPE)
+	if !transport {
+		return false
 	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true // connection never established: nothing was written
+	}
+	switch op {
+	case "base", "feedback", "comments", "tick", "event", "board":
+		return true // reads, claim renewal, and dedup-ID-guarded writes
+	}
+	return false // ambiguous writes must never be replayed
+}
+
+func (c *Client) send(ctx context.Context, op string, in, out any, wait bool) error {
+	data, err := json.Marshal(in)
+	if err != nil {
+		return fmt.Errorf("%s: %w", op, err)
+	}
+	// Cap only the waiting-to-reconnect window: the server may drain ~30min before
+	// admitting us; once admitted, doOnce applies its own full 31-min timeout.
+	deadline := time.Now().Add(31 * time.Minute)
+	lastContact := time.Now()
+	if op == "tick" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, heartbeatGrace)
+		defer cancel()
+	}
+	for delay := 100 * time.Millisecond; ; delay = min(delay*2, time.Second) {
+		err = c.doOnce(ctx, op, data, out)
+		if err == nil || err == ErrRevoked {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// The server refused the request before dispatch and still serves renewals.
+		if err == errRestart {
+			lastContact = time.Now()
+		}
+		if !wait || time.Since(lastContact) >= heartbeatGrace ||
+			(err != errRestart && !canRetry(op, err)) || time.Now().After(deadline) {
+			return fmt.Errorf("%s: %s", op, cleanFailure(err.Error(), c.token))
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+}
+
+func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any) error {
 	timeout := 30 * time.Second
 	if op == "result" {
 		timeout = 31 * time.Minute
@@ -53,7 +124,7 @@ func (c *Client) post(ctx context.Context, op string, in, out any) error {
 	req.Header.Set("X-ClickVibe-Claim", c.key)
 	resp, e := c.http.Do(req)
 	if e != nil {
-		return fmt.Errorf("%s: %w", op, e)
+		return e
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == 409 {
@@ -62,16 +133,24 @@ func (c *Client) post(ctx context.Context, op string, in, out any) error {
 	if resp.StatusCode == 204 && op == "claim" {
 		return nil
 	}
+	if resp.StatusCode == 503 && resp.Header.Get("X-ClickVibe-Restart") == "1" {
+		return errRestart
+	}
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		msg := cleanFailure(string(b), c.token)
-		return fmt.Errorf("%s HTTP %d: %s", op, resp.StatusCode, msg)
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, b)
+	}
+	b, e := io.ReadAll(io.LimitReader(resp.Body, 16<<20+1))
+	if e != nil {
+		return e
+	}
+	if len(b) > 16<<20 {
+		return errors.New("response exceeds 16 MiB")
 	}
 	if out != nil {
-		return json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(out)
+		return json.Unmarshal(b, out)
 	}
-	_, e = io.Copy(io.Discard, resp.Body)
-	return e
+	return nil
 }
 func (c *Client) claim(ctx context.Context) (job p.Job, err error) {
 	err = c.post(ctx, "claim", nil, &job)
@@ -137,7 +216,8 @@ func (c *Client) Log(ctx context.Context, event p.Event) error {
 	if err := store(path, event); err != nil {
 		return err
 	}
-	if err := c.sendLogs(ctx); err != nil {
+	// Log is durable already. Only wait for reconnection on final flush.
+	if err := c.sendLogs(ctx, false); err != nil {
 		if errors.Is(err, ErrRevoked) {
 			return err
 		}
@@ -148,9 +228,9 @@ func (c *Client) Log(ctx context.Context, event p.Event) error {
 func (c *Client) flush(ctx context.Context) error {
 	c.logs.Lock()
 	defer c.logs.Unlock()
-	return c.sendLogs(ctx)
+	return c.sendLogs(ctx, true)
 }
-func (c *Client) sendLogs(ctx context.Context) error {
+func (c *Client) sendLogs(ctx context.Context, wait bool) error {
 	files, e := os.ReadDir(c.dir)
 	if e != nil {
 		return e
@@ -164,7 +244,7 @@ func (c *Client) sendLogs(ctx context.Context) error {
 		if err := load(path, &event); err != nil {
 			return err
 		}
-		if err := c.post(ctx, "event", event, nil); err != nil {
+		if err := c.send(ctx, "event", event, nil, wait); err != nil {
 			return err
 		}
 		if err := os.Remove(path); err != nil {
