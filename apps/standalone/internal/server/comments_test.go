@@ -148,3 +148,132 @@ func TestIssueHistoryIsNotCopiedIntoLease(t *testing.T) {
 		t.Fatal(err, f.merges)
 	}
 }
+
+func TestLiveQuestionTracksOnlyCurrentTeam(t *testing.T) {
+	s, f, pr, root := setup(t, false)
+	ctx := t.Context()
+	j, err := s.Claim(ctx)
+	if err != nil || j.Claim == "" {
+		t.Fatal(err, j)
+	}
+	if err = s.Log(ctx, j.Claim, startEvent("team")); err != nil {
+		t.Fatal(err)
+	}
+	id := j.Issue.ID
+	check := func(want string) {
+		t.Helper()
+		items, err := s.Items(ctx, pr.Name)
+		if err != nil || len(items) != 1 || items[0].Status != "running" || items[0].QuestionID != want || items[0].Reply() != "" {
+			t.Fatal(want, items, err)
+		}
+		it, _, err := s.Discussion(ctx, pr.Name, id)
+		if err != nil || it.QuestionID != want || (want != "" && it.Detail != "等待你答复？") || it.Status != "running" || s.owner(pr.Name, id) != j.Claim {
+			t.Fatal(want, it, err)
+		}
+	}
+	ask := func(qid string, wait bool) error {
+		return s.leadComment(ctx, j.Claim, p.Comment{RequestID: qid, Role: "lead", Text: "等待你答复？", NeedsInput: wait})
+	}
+	if err = ask("progress", false); err != nil {
+		t.Fatal(err)
+	}
+	check("")
+	f.commentErr = errors.New("failed to send")
+	if err = ask("failed", true); err == nil {
+		t.Fatal("question write must fail")
+	}
+	f.commentErr = nil
+	check("")
+	if err = ask("question1", true); err != nil {
+		t.Fatal(err)
+	}
+	check("question1")
+	data, err := os.ReadFile(filepath.Join(root, "leases", j.Claim+".json"))
+	if err != nil || strings.Contains(string(data), "等待你答复") {
+		t.Fatal("lease must only reference the comment", err)
+	}
+	s, err = New(root, []p.Project{pr}, map[string]p.Host{pr.Name: f}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("question1")
+	f.commentErr = errors.New("failed to answer")
+	reply := p.Comment{Role: "user", Text: "先检查第二个", RequestID: "r1"}
+	if err = s.Comment(ctx, pr.Name, id, reply); err == nil {
+		t.Fatal("reply write must fail")
+	}
+	f.commentErr = nil
+	check("question1")
+	if err = s.Comment(ctx, pr.Name, id, reply); err != nil {
+		t.Fatal(err)
+	}
+	check("")
+	if err = ask("question2", true); err != nil {
+		t.Fatal(err)
+	}
+	// A delayed receipt for the first question must not hide the second.
+	answered := func(qid string) {
+		t.Helper()
+		if err := s.Log(ctx, j.Claim, p.Event{ID: "answer-" + qid, Agent: "lead", Role: "lead", Kind: "answered", To: qid}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	answered("question1")
+	check("question2")
+	// A native edit is observed by the Lead in its existing comment poll.
+	f.comments[id][2].Text = "改用第一个"
+	answered("question2")
+	check("")
+	if err = ask("question3", true); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Act(ctx, p.Action{Action: "reply", Project: pr.Name, Issue: id, Text: "好"}); err != nil {
+		t.Fatal(err)
+	}
+	check("")
+	if err = ask("question4", true); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Act(ctx, p.Action{Action: "pause", Project: pr.Name, Issue: id}); err != nil {
+		t.Fatal(err)
+	}
+	it, err := s.Item(ctx, pr.Name, id)
+	if err != nil || it.Status != "paused" || it.QuestionID != "" {
+		t.Fatal(it, err)
+	}
+}
+
+func TestWaitingDisplayWriteFailureDoesNotRepeatComment(t *testing.T) {
+	s, f, pr, root := setup(t, false)
+	ctx := t.Context()
+	j, err := s.Claim(ctx)
+	if err != nil || j.Claim == "" {
+		t.Fatal(err, j)
+	}
+	if err := s.Log(ctx, j.Claim, startEvent("start")); err != nil {
+		t.Fatal(err)
+	}
+	// The host accepts the Issue comment while the lease directory is unavailable.
+	s.root = t.TempDir()
+	err = s.leadComment(ctx, j.Claim, p.Comment{Role: "lead", RequestID: "wait1", Text: "Choose one", NeedsInput: true})
+	s.root = root
+	if err != nil || len(f.comments[j.Issue.ID]) != 1 {
+		t.Fatal(err, f.comments)
+	}
+	if _, err = s.current(j.Claim, true); err != nil {
+		t.Fatal(err)
+	}
+	s, err = New(root, []p.Project{pr}, map[string]p.Host{pr.Name: f}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	it, err := s.Item(ctx, pr.Name, j.Issue.ID)
+	if err != nil || it.QuestionID != "wait1" || len(f.comments[j.Issue.ID]) != 1 {
+		t.Fatal(err, it)
+	}
+	s.now = func() time.Time { return time.Now().Add(2 * ttl) }
+	it, err = s.Item(ctx, pr.Name, j.Issue.ID)
+	if err != nil || it.QuestionID != "" || it.Status == "running" {
+		t.Fatal(err, it)
+	}
+}

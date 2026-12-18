@@ -147,11 +147,12 @@ type Models struct {
 	TimeoutSeconds int      `json:"timeout_seconds"`
 }
 type Item struct {
-	Project string `json:"project"`
-	Issue   Issue  `json:"issue"`
-	Status  string `json:"status"` // available,starting,running,blocked,needs_input,approval,closed,paused
-	Detail  string `json:"detail,omitempty"`
-	PR      PR     `json:"pr"`
+	QuestionID string `json:"question_id,omitempty"` // Active Lead's unanswered comment request ID.
+	Project    string `json:"project"`
+	Issue      Issue  `json:"issue"`
+	Status     string `json:"status"` // available,starting,running,blocked,needs_input,approval,closed,paused
+	Detail     string `json:"detail,omitempty"`
+	PR         PR     `json:"pr"`
 
 	// The configured destination for delivery notices. PR.Base is a commit.
 	TargetBranch string `json:"-"`

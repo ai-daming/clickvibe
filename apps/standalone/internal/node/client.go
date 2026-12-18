@@ -172,7 +172,13 @@ func (c *Client) Comments(ctx context.Context) (out []p.Comment, err error) {
 	return
 }
 func (c *Client) Comment(ctx context.Context, cm p.Comment) error {
-	return c.post(ctx, "comment", cm, nil)
+	// Older Servers strictly decode the body. During a rolling upgrade they
+	// can ignore the optional signal and still deliver the question.
+	op := "comment"
+	if cm.NeedsInput {
+		op += "?needs_input=1"
+	}
+	return c.post(ctx, op, cm, nil)
 }
 func (c *Client) Board(ctx context.Context, r p.BoardRequest) (out []p.Post, e error) {
 	e = c.post(ctx, "board", r, &out)

@@ -184,6 +184,10 @@ def smoke(root, binaries, browser):
             for step in ("working", "question", "review"):
                 if step == "question":
                     page.locator("#discussion-messages", has_text="哪个文件先检查").wait_for()
+                    page.locator(".item .badge", has_text="等待你答复").wait_for()
+                    page.locator("#item-detail .question", has_text="哪个文件先检查").wait_for()
+                    assert page.locator("#discussion-send").inner_text() == "回复 Lead"
+                    assert page.locator("#discussion-text").bounding_box()["y"] < page.locator("#discussion-messages").bounding_box()["y"]
                 else:
                     check(lambda: (root.parent / step).is_file())
                 runner_proc.terminate()
@@ -207,6 +211,8 @@ def smoke(root, binaries, browser):
                     assert feedback.value.ok, feedback.value.text()
                     assert not feedback.value.json().get("reply")
                     page.locator("#discussion-messages .user", has_text=text).wait_for()
+                    page.locator(".item .badge", has_text="进行中").wait_for()
+                    assert not page.locator("#item-detail .question").count()
                     assert page.request.get(url + "/api/items").json()["items"][0]["status"] == "running"
                 (root.parent / (step + ".release")).touch()
             check(lambda: any(i["status"] == "approval" for i in page.request.get(url + "/api/items").json()["items"]))

@@ -258,3 +258,25 @@ func TestRestartFinishDenial(t *testing.T) {
 		t.Fatalf("denials = %d, want 2", n)
 	}
 }
+
+func TestLeadQuestionCompatibleWithOldServer(t *testing.T) {
+	// A Runner may be upgraded first. The old Server rejects unknown JSON fields.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var cm struct {
+			RequestID      string `json:"request_id"`
+			Role, Text, At string
+		}
+		d := json.NewDecoder(r.Body)
+		d.DisallowUnknownFields()
+		if err := d.Decode(&cm); err != nil || cm.Role != "lead" || cm.Text != "which one?" || r.URL.Path != "/api/v1/exec/comment" {
+			http.Error(w, "rejected by old Server", 422)
+			return
+		}
+		io.WriteString(w, "{}")
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL, "tok", "claim", t.TempDir())
+	if err := c.Comment(t.Context(), p.Comment{Role: "lead", Text: "which one?", RequestID: "ask", NeedsInput: true}); err != nil {
+		t.Fatal(err)
+	}
+}

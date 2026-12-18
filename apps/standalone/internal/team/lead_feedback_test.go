@@ -131,7 +131,7 @@ echo yes > "$n.txt"`, []string{
 		t.Fatal("expected the lead question and the human reply", sink.comments)
 	}
 	q := sink.comments[0]
-	if q.Text != "Which edits remain?" || q.Role != "lead" || q.RequestID == "" || q.ID != "c-lead-1" {
+	if q.Text != "Which edits remain?" || q.Role != "lead" || q.RequestID == "" || q.ID != "c-lead-1" || !q.NeedsInput {
 		t.Fatal("bad question", q)
 	}
 	// The question is not mistaken for a human reply and the reply is in the
@@ -139,7 +139,7 @@ echo yes > "$n.txt"`, []string{
 	if e != nil || r.Status != "ready" || r.FeedbackDigest != p.FeedbackDigest(p.Transcript(sink.comments)) || !strings.Contains(r.Evidence, "first") || !strings.Contains(r.Evidence, "more") {
 		t.Fatal(e, r, sink.turns)
 	}
-	if !sink.hasEvent("decision", "needs_input: Which edits remain?") {
+	if !sink.hasEvent("answered", "") || !sink.hasEvent("decision", "needs_input: Which edits remain?") {
 		t.Fatal("question not logged", sink.kinds())
 	}
 }

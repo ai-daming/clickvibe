@@ -62,6 +62,7 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler) http.
 		case "comment":
 			var v p.Comment
 			if e = decode(&v); e == nil {
+				v.NeedsInput = r.URL.Query().Get("needs_input") == "1"
 				e = s.leadComment(ctx, key, v)
 			}
 		case "feedback":

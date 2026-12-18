@@ -15,6 +15,8 @@ type Comment struct {
 	Author    string    `json:"author,omitempty"`
 	Text      string    `json:"text"`
 	At        time.Time `json:"at,omitempty"`
+
+	NeedsInput bool `json:"-"` // Live Team signal, never part of the stored comment.
 }
 
 // Transcript renders the comments for the agents. Only the host owns the history.

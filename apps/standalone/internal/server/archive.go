@@ -71,6 +71,9 @@ func (s *Server) Log(ctx context.Context, key string, event p.Event) error {
 	if event.Agent == "team" && event.Role == "system" && event.Kind == "start" {
 		return s.started(key)
 	}
+	if event.Agent == "lead" && event.Role == "lead" && event.Kind == "answered" && event.To != "" {
+		s.setQuestion(key, event.To, "")
+	}
 	return nil
 }
 func (s *Server) archiveEvent(key string, event p.Event) error {
