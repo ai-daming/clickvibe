@@ -50,8 +50,6 @@ type operation struct {
 	Summary     string       `json:"summary"`
 	Message     string       `json:"message"`
 	To          string       `json:"to"`
-	Query       string       `json:"query"`
-	Quotes      []string     `json:"quotes"`
 	Integrate   []string     `json:"integrate"`
 }
 

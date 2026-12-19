@@ -47,7 +47,7 @@ func TestMessagesAndToolsHaveDifferentAuthority(t *testing.T) {
 		return w.Body.String()
 	}
 	list := call(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
-	if strings.Contains(list, "cv_approve") || !strings.Contains(list, "cv_talk") || !strings.Contains(list, "cv_post") {
+	if strings.Contains(list, "cv_approve") || !strings.Contains(list, "cv_talk") || !strings.Contains(list, "cv_board_post") {
 		t.Fatal(list)
 	}
 	for _, s := range []string{

@@ -116,9 +116,10 @@ type memSink struct {
 	failOn       int  // if >0, return error on the n-th log call
 	boardErr     bool // if true, Board always fails
 	calls        int
-	comments     []protocol.Comment             // posted comments, in order
-	onComment    func(c protocol.Comment) error // optional hook when the team posts a comment
-	onRead       func(n int)                    // optional hook on each Comments read
+	comments     []protocol.Comment                                   // posted comments, in order
+	onComment    func(c protocol.Comment) error                       // optional hook when the team posts a comment
+	onBoard      func(protocol.BoardRequest) ([]protocol.Post, error) // optional hook for board reads and posts
+	onRead       func(n int)                                          // optional hook on each Comments read
 	reads        int
 	readCanceled bool // if true, Comments returns context.Canceled (simulates the channel going away after a question)
 }
@@ -143,6 +144,9 @@ func (s *memSink) Log(_ context.Context, e protocol.Event) error {
 func (s *memSink) Board(_ context.Context, r protocol.BoardRequest) ([]protocol.Post, error) {
 	if s.boardErr {
 		return nil, fmt.Errorf("board down")
+	}
+	if s.onBoard != nil {
+		return s.onBoard(r)
 	}
 	return nil, nil
 }
@@ -830,6 +834,17 @@ func TestStaleBranchHeadMismatchRefused(t *testing.T) {
 	}
 }
 
+func TestBoardInvitation(t *testing.T) {
+	for _, role := range []string{"lead", "worker", "reviewer"} {
+		enabled, disabled := instructions(role, true), instructions(role, false)
+		for _, phrase := range []string{"所有项目的 Agent", "没有预设的主题", "由你们自己决定", "cv_board_read", "cv_board_post"} {
+			if !strings.Contains(enabled, phrase) || strings.Contains(disabled, phrase) {
+				t.Errorf("%s: expected %q only when the board is enabled", role, phrase)
+			}
+		}
+	}
+}
+
 func TestBoardFailureDoesNotBlock(t *testing.T) {
 	repo := initRepo(t)
 	dir := t.TempDir()
@@ -838,7 +853,7 @@ func TestBoardFailureDoesNotBlock(t *testing.T) {
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"a"}],"spec":"s"}}`,
 		`{"name":"cv_review","arguments":{}}`,
 	})
-	worker := fakeModel(t, dir, "worker", `echo x > f.txt`, []string{`{"name":"cv_read","arguments":{"query":"q"}}`, `{"name":"cv_done","arguments":{"summary":"ok"}}`})
+	worker := fakeModel(t, dir, "worker", `echo x > f.txt`, []string{`{"name":"cv_board_read","arguments":{"query":"q"}}`, `{"name":"cv_done","arguments":{"summary":"ok"}}`})
 	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
 	sink := &memSink{repo: repo, boardErr: true}
 	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
