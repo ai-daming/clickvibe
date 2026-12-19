@@ -33,6 +33,8 @@ func initRepo(t *testing.T) string {
 		}
 	}
 	run("init", "-q", "-b", "main")
+	// Keep Git maintenance from racing TempDir cleanup.
+	run("config", "--local", "maintenance.autoDetach", "false")
 	os.WriteFile(filepath.Join(repo, "base.txt"), []byte("base\n"), 0o644)
 	run("add", ".")
 	run("commit", "-qm", "base")
