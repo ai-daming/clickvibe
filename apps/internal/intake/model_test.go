@@ -98,6 +98,24 @@ func TestModelPromptCarriesInstructions(t *testing.T) {
 			t.Fatalf("modelInstructions missing %q", want)
 		}
 	}
+	// The prompt must inject the repo contract verbatim plus project
+	// context, history and the user's current words, so confirmed scope and
+	// user-specified constraints actually reach the model unchanged.
+	items := []protocol.Item{{Issue: protocol.Issue{ID: "7", Title: "已有工单", Body: "既有需求正文"}, Status: "available"}}
+	hist := []message{
+		{Role: "user", Text: "上一轮确认过：只交付结果，不引入新依赖"},
+		{Role: "assistant", Text: "已确认这个范围。"},
+	}
+	cur := "做导出功能；验证场景是导出文件可再次导入；未知事实标记 unknown"
+	full := buildPrompt("demo 项目快照", items, hist, cur, nil, issueContract)
+	for _, want := range []string{
+		issueContract, "demo 项目快照", "已有工单", "既有需求正文",
+		"上一轮确认过：只交付结果，不引入新依赖", "已确认这个范围", cur,
+	} {
+		if !strings.Contains(full, want) {
+			t.Fatalf("prompt missing %q", want)
+		}
+	}
 	prompt := buildPrompt("demo", nil, nil, "怎么做？", nil, "Issue contract")
 	if json.Valid([]byte(prompt)) || !strings.Contains(prompt, modelInstructions) {
 		t.Fatalf("expected plain instructions, got %s", prompt)
