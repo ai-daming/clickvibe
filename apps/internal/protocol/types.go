@@ -100,21 +100,46 @@ type Result struct {
 	Spec           string `json:"spec,omitempty"`
 	FeedbackDigest string `json:"feedback_digest,omitempty"`
 }
-type BoardRequest struct {
-	ID     string   `json:"id"`
-	Agent  string   `json:"agent"`
-	Role   string   `json:"role"`
-	Op     string   `json:"op"` // read or post
-	Text   string   `json:"text,omitempty"`
-	Query  string   `json:"query,omitempty"`
-	Quotes []string `json:"quotes,omitempty"`
+
+// BoardFilter narrows a shared-board read. IDs, including the cursor, are opaque.
+type BoardFilter struct {
+	Project string `json:"project,omitempty"`
+	Issue   string `json:"issue,omitempty"`
+	Worker  string `json:"worker,omitempty"`
+	Mine    bool   `json:"mine,omitempty"`
+	Limit   int    `json:"limit,omitempty"`
+	Before  string `json:"before,omitempty"`
 }
+
+type BoardRequest struct {
+	ID     string       `json:"id"`
+	Agent  string       `json:"agent"`
+	Role   string       `json:"role"`
+	Op     string       `json:"op"` // read or post
+	Text   string       `json:"text,omitempty"`
+	Query  string       `json:"query,omitempty"`
+	Filter *BoardFilter `json:"filter,omitempty"`
+	Quotes []string     `json:"quotes,omitempty"`
+}
+type BoardQuote struct {
+	ID            string `json:"id"`
+	Project       string `json:"project"`
+	Issue         string `json:"issue"`
+	AuthorDisplay string `json:"author_display"`
+	Role          string `json:"role"`
+	Excerpt       string `json:"excerpt"`
+}
+
 type Post struct {
 	Profile *Profile `json:"profile,omitempty"`
 	BoardRequest
 	Time    string `json:"time"`
 	Project string `json:"project"`
 	Issue   string `json:"issue"`
+	// Read-only metadata. Keep the execution API's array response for existing clients.
+	AuthorDisplay string       `json:"author_display,omitempty"`
+	QuotePreviews []BoardQuote `json:"quote_previews,omitempty"`
+	NextBefore    string       `json:"next_before,omitempty"` // last returned post only, if another page exists
 }
 
 // Host is always bound to exactly one project. The caller serializes writes.
