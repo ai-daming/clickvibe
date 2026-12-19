@@ -87,7 +87,7 @@ func TestBindRolesValidatesRoleTools(t *testing.T) {
 		{"strips lead handoff", p.Models{Specialists: []p.Specialist{{ID: "l", Tools: []string{"cv_team", "cv_talk", "cv_inbox", "cv_stop", "cv_wait", "cv_integrate", "cv_review", "cv_needs_input", "cv_comment", "cv_no_changes"}}}, Bindings: map[string]string{"lead": "l"}}, "cv_assign"},
 	}
 	for _, tc := range cases {
-		if _, err := bindRoles(tc.models); err == nil || !strings.Contains(err.Error(), tc.want) {
+		if _, err := bindRoles(tc.models, newSkillCache()); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("%s: got %v, want error containing %q", tc.name, err, tc.want)
 		}
 	}
@@ -96,7 +96,7 @@ func TestBindRolesValidatesRoleTools(t *testing.T) {
 	ok := p.Models{Specialists: []p.Specialist{{ID: "d", Tools: []string{
 		"cv_team", "cv_talk", "cv_inbox", "cv_done", "cv_board_read", "cv_board_post", "cv_exec",
 	}}}, Bindings: map[string]string{"worker": "d"}}
-	binds, err := bindRoles(ok)
+	binds, err := bindRoles(ok, newSkillCache())
 	if err != nil {
 		t.Fatalf("bindRoles: %v", err)
 	}
@@ -121,7 +121,7 @@ func TestCrossRoleReuseAndDisplayNameCollisions(t *testing.T) {
 		},
 		Bindings: map[string]string{"worker": "build", "reviewer": "thorough", "lead": "thorough"},
 	}
-	binds, err := bindRoles(models)
+	binds, err := bindRoles(models, newSkillCache())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +166,7 @@ func TestSnapshotIsolationAndNewTeamSeesNewVersion(t *testing.T) {
 		Specialists: []p.Specialist{{ID: "designer", Name: "设计师", Prompt: "第一版指引。", Skills: []string{skill}}},
 		Bindings:    map[string]string{"worker": "designer"},
 	}
-	oldBinds, err := bindRoles(models)
+	oldBinds, err := bindRoles(models, newSkillCache())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +196,7 @@ func TestSnapshotIsolationAndNewTeamSeesNewVersion(t *testing.T) {
 	}
 
 	// A new team sees the new guidance and the new command.
-	textBinds, err := bindRoles(models)
+	textBinds, err := bindRoles(models, newSkillCache())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +215,7 @@ func TestSnapshotIsolationAndNewTeamSeesNewVersion(t *testing.T) {
 
 	// A command-only change also moves the version and the resolved command.
 	models.Worker[0] = "second-cli"
-	cmdBinds, err := bindRoles(models)
+	cmdBinds, err := bindRoles(models, newSkillCache())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,7 +289,9 @@ func TestAllowlistNarrowsRepliesBoardAndFallback(t *testing.T) {
 // board read in round one, hands off with cv_done in round two and answers a
 // reply round through cv_talk. Every stdin payload is saved under the data
 // directory and every assertion failure reports its cause on stderr, which
-// the harness carries in the worker failure diagnosis.
+// the harness carries in the worker failure diagnosis. Every member derives
+// from its own prompt header, so no round of one instance depends on another
+// instance's progress or on scheduling order.
 func designerModel(t *testing.T, skillBody string) []string {
 	t.Helper()
 	bin := filepath.Join(os.Getenv("GOCACHE"), "fakebin")
@@ -314,7 +316,8 @@ grep -q '通用工程师' "$f" && { echo "round $n: default worker section leake
 grep -q '独立评审' "$f" && { echo "round $n: default reviewer section leaked" >&2; exit 14; }
 call() { curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" "$CLICKVIBE_MCP" >/dev/null || { echo "round $n: tool call failed" >&2; exit 23; }; }
 case $n in
-1) printf '%%s\n' "$id-designed" > "design-$id.txt"; call cv_board_read '{}' ;;
+1) printf '%%s\n' "$id-designed" > "design-$id.txt"
+   call cv_board_read '{}' ;;
 2) call cv_done '{"summary":"designed"}' ;;
 3) grep -q 'private discussion' "$f" || { echo "round $n: reply notice missing" >&2; exit 11; }
    call cv_talk '{"to":"lead","message":"kept the grid, adjusted contrast"}' ;;

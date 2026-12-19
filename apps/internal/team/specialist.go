@@ -51,12 +51,14 @@ type roleBinding struct {
 // unknown binding key or reference, an unreadable skill file and an
 // allowlist that conflicts with the role fail here with a diagnosis, before
 // any member or log event exists. Roles without a binding keep their role
-// defaults.
-func bindRoles(models protocol.Models) (map[string]*roleBinding, error) {
+// defaults. The skills map is the run's shared skill cache: definitions
+// bound to a role and definitions the Lead picks dynamically for members
+// read every skill file once and freeze to the same content version.
+func bindRoles(models protocol.Models, skills map[string][]skill) (map[string]*roleBinding, error) {
 	if err := models.ValidateSpecialists(); err != nil {
 		return nil, err
 	}
-	loaded := map[string][]skill{} // definition ID → skill contents, read once per team start
+	loaded := skills
 	binds := make(map[string]*roleBinding, len(bindingRoles))
 	for _, role := range bindingRoles {
 		b := &roleBinding{argv: slices.Clone(models.Command(role))}
@@ -161,6 +163,67 @@ func bindMember(id, role, task string, binds map[string]*roleBinding) *member {
 		m.prof, m.argv = b.prof, b.argv
 	}
 	return m
+}
+
+// boundWorker caches one Lead-chosen definition's resolution for the whole
+// team run: the frozen snapshot, the resolved command and, on failure, the
+// redacted diagnosis. Every member bound to the same definition carries the
+// same snapshot and version, and a repeated attempt reproduces the same
+// diagnosis without re-reading skill files.
+type boundWorker struct {
+	sp   specialist
+	argv []string
+	err  error
+}
+
+// bindWorkerSpecialist snapshots one definition the Lead picked for a new
+// worker member: the frozen definition, its resolved command — the
+// definition's own model when it carries one, otherwise the worker role's
+// frozen command — and a content version covering both. The result is cached
+// per run, so two members of one specialty are two instances of one frozen
+// identity, never two readings of a moving configuration. Only the Lead
+// goroutine resolves assignments, so the caches need no extra lock. A
+// definition the worker role can never satisfy fails with a diagnosis; the
+// assignment is rejected and the run continues.
+func (t *team) bindWorkerSpecialist(id string) (specialist, []string, error) {
+	if b, ok := t.specs[id]; ok {
+		return b.sp, b.argv, b.err
+	}
+	sp, err := bindSpecialist(t.models, id, t.skills)
+	if err == nil {
+		err = checkRoleTools("worker", &sp)
+	}
+	var argv []string
+	if err == nil {
+		if len(sp.def.Model) > 0 {
+			argv = slices.Clone(sp.def.Model)
+		} else {
+			argv = slices.Clone(t.binds["worker"].argv)
+		}
+		sp.version = definitionVersion(sp, argv)
+	}
+	t.specs[id] = boundWorker{sp: sp, argv: argv, err: err}
+	return sp, argv, err
+}
+
+// specialistList renders the definitions the Lead may staff new members
+// with: one line per definition, ID first. Only the ID, display name and
+// description are shown — commands, skill paths and other private
+// configuration never reach a prompt or a log.
+func specialistList(models protocol.Models) []string {
+	lines := make([]string, 0, len(models.Specialists))
+	for _, s := range models.Specialists {
+		name := s.Name
+		if name == "" {
+			name = s.ID
+		}
+		line := fmt.Sprintf("%s (%s)", s.ID, name)
+		if s.Description != "" {
+			line += " — " + s.Description
+		}
+		lines = append(lines, line)
+	}
+	return lines
 }
 
 // checkRoleTools validates one definition's optional tool allowlist against
