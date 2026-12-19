@@ -7,6 +7,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"sort"
+	"strings"
 )
 
 // FeedbackDigest identifies the feedback content a result acknowledged.
@@ -25,6 +28,134 @@ type Profile struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 }
+
+// A Specialist is a Runner-side professional definition for one of the
+// three actual roles, bound per role via Models.Bindings: what members of
+// that role are good at, their own guidance, model command, skill files and
+// an optional narrowing of the team tools they may call. Definitions never
+// grant permissions beyond the member's actual role — the role set is the
+// ceiling, and the effective capability is the intersection of declared and
+// role tools. The same definition may serve several roles.
+type Specialist struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name,omitempty"`
+	Description string   `json:"description,omitempty"`
+	Prompt      string   `json:"prompt,omitempty"`
+	Model       []string `json:"model,omitempty"`  // argv; empty keeps the role's configured command
+	Skills      []string `json:"skills,omitempty"` // paths of trusted skill files; contents load at Team start
+	Tools       []string `json:"tools,omitempty"`  // team tool allowlist; empty keeps the role's set
+}
+
+// reservedIDs name built-in participants. They are never valid identifiers
+// for members or definitions, so no configuration can impersonate them.
+var reservedIDs = map[string]bool{"lead": true, "review": true, "reviewer": true, "team": true, "system": true}
+
+// ValidID reports whether id is a safe opaque identifier: 1–64 characters of
+// [A-Za-z0-9._-], never "." or "..", never a reserved participant name.
+func ValidID(id string) bool {
+	if id == "" || len(id) > 64 || id == "." || id == ".." || reservedIDs[id] {
+		return false
+	}
+	for _, c := range id {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidToolName reports whether name is a well-formed team tool name.
+func ValidToolName(name string) bool {
+	if !strings.HasPrefix(name, "cv_") || len(name) < 4 {
+		return false
+	}
+	for _, r := range name[3:] {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// bindingRoles are the actual team roles a definition can be bound to.
+var bindingRoles = map[string]bool{"lead": true, "worker": true, "reviewer": true}
+
+// ValidateSpecialists checks the structural safety of professional
+// definitions and role bindings: unique safe IDs, non-empty model arguments
+// and skill paths, well-formed tool names, and binding keys that name an
+// actual role with references that resolve. Checks against a role's tool
+// ceiling happen where the Team binds definitions, never here.
+func (m Models) ValidateSpecialists() error {
+	seen := map[string]bool{}
+	for i := range m.Specialists {
+		s := &m.Specialists[i]
+		switch {
+		case !ValidID(s.ID):
+			return fmt.Errorf("specialist %d: invalid id %q", i, s.ID)
+		case seen[s.ID]:
+			return fmt.Errorf("specialist id %q is defined more than once", s.ID)
+		}
+		seen[s.ID] = true
+		for _, a := range s.Model {
+			if a == "" {
+				return fmt.Errorf("specialist %q: empty model command argument", s.ID)
+			}
+		}
+		for _, path := range s.Skills {
+			if path == "" {
+				return fmt.Errorf("specialist %q: empty skill file path", s.ID)
+			}
+		}
+		for _, name := range s.Tools {
+			if !ValidToolName(name) {
+				return fmt.Errorf("specialist %q: invalid tool name %q", s.ID, name)
+			}
+		}
+	}
+	roles := make([]string, 0, len(m.Bindings))
+	for role := range m.Bindings {
+		roles = append(roles, role)
+	}
+	sort.Strings(roles)
+	for _, role := range roles {
+		id := m.Bindings[role]
+		if id == "" {
+			continue // an empty binding keeps the role default
+		}
+		if !bindingRoles[role] {
+			return fmt.Errorf("binding %q: unknown role", role)
+		}
+		if !seen[id] {
+			return fmt.Errorf("binding %q: references undefined specialist %q", role, id)
+		}
+	}
+	return nil
+}
+
+// Command returns the argv one role runs with: the bound specialist's own
+// model command when it carries one, otherwise the role's configured
+// command. Runner validation and Team.Run resolve every role through this
+// one source, so a definition's model replaces the empty role default and
+// a definition without one keeps it.
+func (m Models) Command(role string) []string {
+	if id := m.Bindings[role]; id != "" {
+		for i := range m.Specialists {
+			if m.Specialists[i].ID == id && len(m.Specialists[i].Model) > 0 {
+				return m.Specialists[i].Model
+			}
+		}
+	}
+	switch role {
+	case "lead":
+		return m.Lead
+	case "worker":
+		return m.Worker
+	case "reviewer":
+		return m.Reviewer
+	}
+	return nil
+}
+
 type Project struct {
 	WorkerProfiles    map[string]Profile `json:"worker_profiles,omitempty"`
 	Name              string             `json:"name"`
@@ -183,12 +314,14 @@ type Sink interface {
 	Board(context.Context, BoardRequest) ([]Post, error)
 }
 type Models struct {
-	ShellFallback  []string `json:"shell_fallback,omitempty"` // authorized wrapper executable paths without native commands
-	Lead           []string `json:"lead"`
-	Worker         []string `json:"worker"`
-	Reviewer       []string `json:"reviewer"`
-	MaxWorkers     int      `json:"max_workers"`
-	TimeoutSeconds int      `json:"timeout_seconds"`
+	ShellFallback  []string          `json:"shell_fallback,omitempty"` // authorized wrapper executable paths without native commands
+	Lead           []string          `json:"lead"`
+	Worker         []string          `json:"worker"`
+	Reviewer       []string          `json:"reviewer"`
+	MaxWorkers     int               `json:"max_workers"`
+	TimeoutSeconds int               `json:"timeout_seconds"`
+	Specialists    []Specialist      `json:"specialists,omitempty"` // Runner-side professional definitions
+	Bindings       map[string]string `json:"bindings,omitempty"`    // role (lead|worker|reviewer) → specialist ID
 }
 type Item struct {
 	QuestionID string `json:"question_id,omitempty"` // Active Lead's unanswered comment request ID.

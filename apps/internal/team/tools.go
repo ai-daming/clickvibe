@@ -98,14 +98,31 @@ type receipt struct {
 	result modeltools.Result
 }
 
-func newSession(ctx context.Context, t *team, m *member, reply bool) *toolSession {
+// memberTools returns the tool definitions one member is offered for a
+// round: the role set, the shell fallback when its command opts in, then
+// the specialist allowlist narrowing. Prompt rendering and the tool session
+// both derive from this one declaration, so no prompt invites a tool the
+// member cannot call.
+func memberTools(t *team, m *member, reply bool) []modeltools.Definition {
 	defs := toolsFor(m.role, t.job.Board, reply)
 	// A wrapper must explicitly opt in. Native CLI restrictions are never a
 	// reason to offer a second path to the shell.
 	if len(m.argv) > 0 && slices.Contains(t.models.ShellFallback, m.argv[0]) && !slices.Contains([]string{"codex", "pi", "claude"}, filepath.Base(m.argv[0])) {
 		defs = append(defs, modeltools.Definition{Name: "cv_exec", Description: "Run a shell command in your own checkout. Use the project's authorized environment and tools.", Schema: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}`)})
 	}
-	return &toolSession{ctx: ctx, team: t, me: m, reply: reply, defs: defs, receipts: map[string]receipt{}}
+	// A specialist's allowlist narrows what this instance may call, applied
+	// last so it covers the board tools, cv_exec and the reply rounds alike.
+	// Narrowing can only remove capabilities; validation at Team start already
+	// rejected allowlists that strip the role's formal handoffs or name tools
+	// the role is never offered.
+	if m.prof != nil && len(m.prof.def.Tools) > 0 {
+		defs = narrowTools(defs, m.prof.def.Tools)
+	}
+	return defs
+}
+
+func newSession(ctx context.Context, t *team, m *member, reply bool) *toolSession {
+	return &toolSession{ctx: ctx, team: t, me: m, reply: reply, defs: memberTools(t, m, reply), receipts: map[string]receipt{}}
 }
 
 func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Result {

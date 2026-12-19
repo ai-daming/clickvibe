@@ -53,8 +53,15 @@ func (c *Config) Validate() error {
 	if c.PollSeconds < 1 {
 		c.PollSeconds = 5
 	}
-	if len(c.Models.Lead) == 0 || len(c.Models.Worker) == 0 || len(c.Models.Reviewer) == 0 {
-		return errors.New("configure lead, worker and reviewer commands")
+	if err := c.Models.ValidateSpecialists(); err != nil {
+		return err
+	}
+	// A role needs a runnable command: its own configured one, or the model
+	// of the specialist bound to it. Both resolve through Models.Command.
+	for _, role := range []string{"lead", "worker", "reviewer"} {
+		if len(c.Models.Command(role)) == 0 {
+			return fmt.Errorf("configure a %s command or bind a specialist that carries its own model", role)
+		}
 	}
 	return os.MkdirAll(c.Runtime, 0700)
 }

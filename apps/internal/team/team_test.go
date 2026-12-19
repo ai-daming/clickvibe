@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -834,13 +835,94 @@ func TestStaleBranchHeadMismatchRefused(t *testing.T) {
 	}
 }
 
+// TestBoardInvitation keeps the original regression: every role sees the
+// shared-board invitation exactly when the board is enabled, with all five
+// established phrases; with the board off none of them appear.
 func TestBoardInvitation(t *testing.T) {
+	enabled := &team{job: protocol.Job{Board: true}}
+	disabled := &team{}
 	for _, role := range []string{"lead", "worker", "reviewer"} {
-		enabled, disabled := instructions(role, true), instructions(role, false)
+		on := memberInstructions(enabled, &member{id: "m", role: role})
+		off := memberInstructions(disabled, &member{id: "m", role: role})
 		for _, phrase := range []string{"所有项目的 Agent", "没有预设的主题", "由你们自己决定", "cv_board_read", "cv_board_post"} {
-			if !strings.Contains(enabled, phrase) || strings.Contains(disabled, phrase) {
+			if !strings.Contains(on, phrase) || strings.Contains(off, phrase) {
 				t.Errorf("%s: expected %q only when the board is enabled", role, phrase)
 			}
+		}
+	}
+}
+
+// TestSpecialistBoardInvitation renders the invitation from the tools a
+// member actually owns: the unchanged full text with both tools, read-only or
+// post-only variants when narrowed, nothing without board tools — and the
+// Board status line and session defs agree with the prompt in formal and
+// reply rounds alike.
+func TestSpecialistBoardInvitation(t *testing.T) {
+	tm := &team{job: protocol.Job{Board: true}, models: protocol.Models{ShellFallback: []string{"/opt/bin/wrapper"}}}
+	comm := []string{"cv_team", "cv_talk", "cv_inbox", "cv_done"}
+	loaded := map[string][]skill{}
+	memberWith := func(id string, extra ...string) *member {
+		sp, err := bindSpecialist(protocol.Models{Specialists: []protocol.Specialist{{ID: id, Tools: append(append([]string{}, comm...), extra...)}}}, id, loaded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &member{id: id, role: "worker", prof: &sp, argv: []string{"/opt/bin/wrapper"}}
+	}
+	cases := []struct {
+		name   string
+		m      *member
+		status string
+		invite []string
+		banned []string
+		board  []string // board tools the session must offer, no others
+	}{
+		{"full", memberWith("full", "cv_board_read", "cv_board_post"), "Board: enabled",
+			[]string{"这里有一块留言板", "cv_board_read", "cv_board_post", "引用其他留言"}, nil,
+			[]string{"cv_board_read", "cv_board_post"}},
+		{"read-only", memberWith("ro", "cv_board_read"), "Board: enabled (read-only)",
+			[]string{"这里有一块留言板", "cv_board_read"}, []string{"cv_board_post"},
+			[]string{"cv_board_read"}},
+		{"post-only", memberWith("po", "cv_board_post"), "Board: enabled (post-only)",
+			[]string{"这里有一块留言板", "cv_board_post", "引用其他留言"}, []string{"cv_board_read"},
+			[]string{"cv_board_post"}},
+		{"none", memberWith("nb"), "Board: disabled", nil,
+			[]string{"留言板", "cv_board_read", "cv_board_post"}, nil},
+	}
+	for _, tc := range cases {
+		text := memberInstructions(tm, tc.m)
+		for _, want := range tc.invite {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s: invitation misses %q", tc.name, want)
+			}
+		}
+		for _, banned := range tc.banned {
+			if strings.Contains(text, banned) {
+				t.Errorf("%s: invitation advertises %q", tc.name, banned)
+			}
+		}
+		for _, reply := range []bool{false, true} {
+			owned := toolNames(memberTools(tm, tc.m, reply))
+			if got := boardStatus(owned["cv_board_read"], owned["cv_board_post"]); got != tc.status {
+				t.Errorf("%s reply=%v: status %q, want %q", tc.name, reply, got, tc.status)
+			}
+			defs := defNames(newSession(t.Context(), tm, tc.m, reply))
+			for _, tool := range tc.board {
+				if !slices.Contains(defs, tool) {
+					t.Errorf("%s reply=%v: session lacks %s", tc.name, reply, tool)
+				}
+			}
+			for _, tool := range []string{"cv_board_read", "cv_board_post"} {
+				if !slices.Contains(tc.board, tool) && slices.Contains(defs, tool) {
+					t.Errorf("%s reply=%v: session offers %s but status is %q", tc.name, reply, tool, tc.status)
+				}
+			}
+		}
+	}
+	// An unbound member keeps the unchanged full invitation.
+	text := memberInstructions(tm, &member{id: "u", role: "worker", argv: []string{"/opt/bin/wrapper"}})
+	for _, want := range []string{"这里有一块留言板", "cv_board_read 阅读和搜索留言，使用 cv_board_post 留下自己的文字"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("unbound member lost %q", want)
 		}
 	}
 }

@@ -59,6 +59,7 @@ type member struct {
 	progress []string
 	archived map[string]string // last published digest by shared filename
 	argv     []string
+	prof     *specialist // professional definition snapshot bound at creation
 	wt       string
 	start    string // real base of the member's worktree
 	hist     []string
@@ -77,6 +78,7 @@ type workResult struct {
 type team struct {
 	job        protocol.Job
 	models     protocol.Models
+	binds      map[string]*roleBinding // per-role frozen definition snapshot and resolved command
 	dir        string
 	sink       protocol.Sink
 	repo       string
@@ -137,6 +139,15 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 		busy: map[string]bool{}, res: map[string]*workResult{},
 		wake: make(chan struct{}, 1),
 	}
+	// Freeze, once for this run, what each role runs with: the professional
+	// definition snapshot and the resolved command. Conflicts, missing skill
+	// files and over-broad allowlists fail here with a diagnosis, before any
+	// member, worktree or log event exists.
+	binds, err := bindRoles(models)
+	if err != nil {
+		return protocol.Result{}, err
+	}
+	t.binds = binds
 	t.wctx, t.cancel = context.WithCancel(ctx)
 	if models.MaxWorkers > 0 {
 		t.sem = make(chan struct{}, models.MaxWorkers)
@@ -188,10 +199,10 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 			}
 		}
 	}
-	if len(models.Lead) == 0 {
+	if len(t.binds["lead"].argv) == 0 {
 		return protocol.Result{}, t.failf(ctx, "lead", "no lead model configured")
 	}
-	lead := &member{id: "lead", role: "lead", task: t.job.Issue.Title, argv: models.Lead}
+	lead := bindMember("lead", "lead", t.job.Issue.Title, t.binds)
 	leadWt, err := t.worktree(ctx, t.base, "lead")
 	if err != nil {
 		return protocol.Result{}, t.failf(ctx, "lead", "worktree: %v", err)
@@ -205,6 +216,7 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 	if err := t.logf(ctx, "team", "system", "start", "", branch+" "+t.base); err != nil {
 		return protocol.Result{}, err
 	}
+	_ = t.logIdentity(ctx, lead) // a failed write is kept in t.logErr and ends the run
 	for {
 		// Pull the latest comments before each formal turn; t.call carries the
 		// full transcript in the prompt. A failed read stops the run before any
@@ -305,6 +317,10 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 	}
 }
 
+// discussionNotice opens a reply-only round: no formal decisions or edits,
+// answering through cv_talk.
+const discussionNotice = "You are participating in a private discussion. You can use cv_talk to reply. No formal decisions or edits."
+
 // freshUser reports whether any user comment in cs is new or was edited
 // relative to the Lead's digested map. The Lead's own questions and other
 // assistant comments never count.
@@ -404,19 +420,7 @@ func (t *team) awaitReply(ctx context.Context) error {
 }
 
 func validWorkerID(id string) bool {
-	if id == "" || len(id) > 64 || id == "." || id == ".." {
-		return false
-	}
-	switch id {
-	case "lead", "review", "reviewer", "team", "system":
-		return false
-	}
-	for _, c := range id {
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
-			return false
-		}
-	}
-	return true
+	return protocol.ValidID(id)
 }
 
 // assign validates the batch (rejecting duplicate IDs entirely, before any
@@ -429,7 +433,7 @@ func (t *team) assign(ctx context.Context, out operation) error {
 		t.note("lead", "no assignments given")
 		return nil
 	}
-	if len(t.models.Worker) == 0 {
+	if len(t.binds["worker"].argv) == 0 {
 		t.note("lead", "no worker model configured")
 		return nil
 	}
@@ -471,15 +475,20 @@ func (t *team) assign(ctx context.Context, out operation) error {
 		t.active++
 		prior := t.res[a.ID]
 		m, ok := t.members[a.ID]
+		isNew := false
 		if ok {
 			m.hist = nil
 		} else {
-			m = &member{id: a.ID, role: "worker", argv: t.models.Worker}
+			m = bindMember(a.ID, "worker", a.Task, t.binds)
 			t.members[a.ID] = m
 			t.order = append(t.order, a.ID)
+			isNew = true
 		}
 		m.task, m.progress = a.Task, nil
 		t.mu.Unlock()
+		if isNew {
+			_ = t.logIdentity(ctx, m) // failures are kept in t.logErr and end the run
+		}
 		// Keep pending work private to this worker until the Lead integrates it.
 		// Capture against baseSnap so the result includes both rounds of edits.
 		start := baseSnap
@@ -721,11 +730,11 @@ func (t *team) outstanding() bool {
 // finished. On failed checks or a changes decision the candidate stays as the
 // next assignment base, so already-integrated work is never replayed.
 func (t *team) reviewCandidate(ctx context.Context, cand, brief string) (protocol.Result, bool, error) {
-	if len(t.models.Reviewer) == 0 {
+	if len(t.binds["reviewer"].argv) == 0 {
 		t.note("lead", "no reviewer model configured")
 		return protocol.Result{}, false, nil
 	}
-	rev := &member{id: "review", role: "reviewer", task: brief, argv: t.models.Reviewer}
+	rev := bindMember("review", "reviewer", brief, t.binds)
 	wt, err := t.worktree(ctx, cand, "checks")
 	if err != nil {
 		return protocol.Result{}, false, t.failf(ctx, "review", "worktree: %v", err)
@@ -740,6 +749,7 @@ func (t *team) reviewCandidate(ctx context.Context, cand, brief string) (protoco
 	t.members["review"] = rev
 	t.busy["review"] = true
 	t.mu.Unlock()
+	_ = t.logIdentity(ctx, rev) // failures are kept in t.logErr and end the run
 	defer func() {
 		t.mu.Lock()
 		delete(t.busy, "review")
@@ -890,10 +900,14 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	}
 	t.mu.Unlock()
 
-	role := instructions(m.role, t.job.Board)
+	role := memberInstructions(t, m)
 	if reply {
-		role = "You are participating in a private discussion. You can use cv_talk to reply. No formal decisions or edits."
+		// A reply round is discussion-only: the notice replaces the role text
+		// but the professional section stays, so the round still carries the
+		// same guidance identity and version as the formal rounds.
+		role = discussionNotice + professionalSection(m)
 	}
+	owned := toolNames(memberTools(t, m, reply))
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "Agent: %s\n\n", m.id)
@@ -967,7 +981,7 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	fmt.Fprintf(&b, "review:reviewer\n")
 	fmt.Fprintf(&b, "\nWorker capacity: %d\n", t.models.MaxWorkers)
 	if t.job.Board {
-		fmt.Fprintf(&b, "Board: enabled\n")
+		fmt.Fprintf(&b, "%s\n", boardStatus(owned["cv_board_read"], owned["cv_board_post"]))
 	} else {
 		fmt.Fprintf(&b, "Board: disabled\n")
 	}
