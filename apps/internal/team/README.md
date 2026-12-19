@@ -21,16 +21,40 @@ Each turn starts a CLI in the member's checkout. The input is readable Markdown 
 the assignment, issue, checkout, roster, history, inbox and check evidence.
 Standard output is free text and is logged. A sentence, a code block or a JSON
 example can never submit a change or approve it. Send messages explicitly to
-deliver them to teammates. The Lead decides how to split, integrate and rework
-the job within the configured capacity. A new task gets a branch off the latest project
+deliver them to teammates. Members talk directly by ID: a message lands in the
+addressed member's inbox, never behind a fixed name or a Lead relay. An idle
+member with a completed result answers at once in a read-only discussion
+round — ordinary conversation never delivers or decides. A worker's answer
+round is a model process too: it takes a free worker slot, and at full
+capacity it queues for the next free slot instead of exceeding it, while the
+asking worker's tool call returns immediately. Lead and reviewer answers
+never take a worker slot. A review and the wait for all workers hold until
+queued answers finished, so a completed result never silently misses its
+integration window. The Lead decides how to split, integrate and rework
+the job within the configured capacity.
+
+The Lead composes the team itself. `cv_assign` staffs each new member with any
+available specialist definition by ID; several instances of one specialty are
+independent members distinguished by their IDs, and member counts may exceed
+the worker capacity — queued members run as slots free, stay visible in
+`cv_team` and can be stopped while queued. A member ID keeps one specialty for
+the whole run: changing it means stopping the member and assigning a new ID,
+while re-assignment without a specialist continues the frozen identity.
+A new task gets a branch off the latest project
 target when the Lead starts. A resumed task keeps its previous work. Both `cv_integrate` and `cv_review` refresh that
 branch and combine it with the selected work. Running Workers keep their
 own checkouts. Pass an empty list to sync without consuming any results.
 Omit the list for all finished work on integration, or to wait for all on review.
 A selected subset can be reviewed while others work. Its approval goes back to
 the Lead when work is outstanding. The Lead can include or explicitly withdraw
-remaining work with `cv_stop` before final review. Reassigning the same Worker
-continues from its pending changes. A merge conflict returns to the Lead for
+remaining work with `cv_stop` before final review. `cv_stop` takes effect at
+once on a working or queued member: the model session ends, the unintegrated
+result is withdrawn and the inbox is closed and cleared — later messages fail
+instead of reporting success. Integrated work and its adoption records
+survive. Reassigning the same Worker continues from its pending changes;
+reviving a stopped member under the same ID runs the new task with its frozen
+identity, isolated from the stopped round's messages and history. A merge
+conflict returns to the Lead for
 resolution by a Worker. The Lead can supply or update a required plan on
 assignment or review; each recorded plan is stored with the issue version it
 was written for, so a new Team taking over reads the same applicable plan, a

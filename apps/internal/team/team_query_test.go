@@ -40,6 +40,7 @@ func TestTeamQueryMemberStatus(t *testing.T) {
 	tm, _, sess := newQuerySession(t)
 	tm.members["dev"].task = "修复登录表单"
 	tm.busy = map[string]bool{"dev": true}
+	tm.members["dev"].running = true // inside its model session
 	tm.res["dev"] = &workResult{id: "dev", summary: "done: form fixed", commits: []string{"abc123"}, err: context.DeadlineExceeded}
 	files := filepath.Join(tm.dir, "artifacts", "dev", "子目录")
 	if err := os.MkdirAll(files, 0o755); err != nil {
@@ -66,6 +67,39 @@ func TestTeamQueryMemberStatus(t *testing.T) {
 	}
 	if _, err := sess.invoke("cv_team", []byte(`{"member":"ghost"}`)); err == nil {
 		t.Fatal("unknown member accepted")
+	}
+}
+
+// memberState distinguishes the states staffing beyond the capacity
+// produces: registered but queued, running, stopped and idle never blur.
+func TestTeamQueryMemberStates(t *testing.T) {
+	tm, _, sess := newQuerySession(t)
+	line := func() string {
+		t.Helper()
+		out, err := sess.invoke("cv_team", []byte(`{"member":"dev"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		first, _, _ := strings.Cut(out, "\n")
+		return first
+	}
+	tm.busy = map[string]bool{"dev": true}
+	if got, want := line(), "dev (worker, queued)"; got != want {
+		t.Fatalf("registered member misreported as %q, want %q", got, want)
+	}
+	tm.members["dev"].running = true
+	if got, want := line(), "dev (worker, working)"; got != want {
+		t.Fatalf("running member misreported as %q, want %q", got, want)
+	}
+	tm.members["dev"].stopped = true
+	if got, want := line(), "dev (worker, stopped)"; got != want {
+		t.Fatalf("stopped member misreported as %q, want %q", got, want)
+	}
+	tm.busy = map[string]bool{}
+	tm.members["dev"].running = false
+	tm.members["dev"].stopped = false
+	if got, want := line(), "dev (worker, idle)"; got != want {
+		t.Fatalf("idle member misreported as %q, want %q", got, want)
 	}
 }
 
