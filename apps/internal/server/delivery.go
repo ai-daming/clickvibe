@@ -43,6 +43,16 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	if d.Hold != "" {
 		return ErrStale
 	}
+	// The delivered approval must be the conclusion this claim already
+	// recorded: a structured round must be newer than the claim-time
+	// snapshot and the latest one in the recorded history, and a legacy
+	// approval must not publish over its still-open findings. Checked
+	// before anything else touches the round.
+	if r.Status == "ready" {
+		if e := deliveredRound(&d, len(j.Rounds), r); e != nil {
+			return e
+		}
+	}
 	// While a body write is unresolved or a correction still awaits the
 	// proposer's decision, the acceptance basis may be changing: a ready
 	// candidate must not publish until the basis settles. A failure or
@@ -95,6 +105,9 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 			if err := currentHead(ctx, pr, j.Branch, r.Head); err != nil {
 				return err
 			}
+			// The returned round's conclusion joins the issue's review
+			// history with its handoff facts.
+			d.Rounds = appendRound(d.Rounds, r.Review)
 			defer s.release(key, i, &d)
 			d.Handoff = roundFromResult(r, reviewed, j.Issue, commentArrived)
 			return returnToLead(ctx, pr, i, &d, commentArrived)
@@ -141,11 +154,13 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	}
 	bind := digest(fresh)
 	if bind != r.Review.Digest {
+		d.Rounds = appendRound(d.Rounds, r.Review)
 		defer s.release(key, i, &d)
 		d.Handoff = roundFromResult(r, reviewed, j.Issue, issueEdited)
 		return returnToLead(ctx, pr, i, &d, issueEdited)
 	}
 	if base != r.Review.Base {
+		d.Rounds = appendRound(d.Rounds, r.Review)
 		defer s.release(key, i, &d)
 		d.Handoff = roundFromResult(r, reviewed, j.Issue, targetMoved)
 		return returnToLead(ctx, pr, i, &d, targetMoved)
@@ -199,6 +214,10 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 		return errors.New("submission: the delivered result drops the plan recorded for the reviewed issue version; the recorded plan stays authoritative — request review carrying the recorded plan")
 	}
 	d.Delivery = &delivery{Policy: policy(pr), Review: r.Review, PR: p.PR{Branch: j.Branch, Head: r.Head, Base: base}, Evidence: r.Evidence, Spec: deliveredSpec, Summary: r.Summary, Pending: "publish", Authorized: !needsApproval, IssueTitle: fresh.Title, IssueBody: fresh.Body}
+	// The delivered round's review enters the issue's history next to the
+	// conclusions recorded while the run was live. A result from an older
+	// team carries no round number; the Server numbers it here.
+	d.Rounds = appendRound(d.Rounds, r.Review)
 	d.Hold = "needs_input"
 	d.Detail = "Checking PR publication"
 	if e := d.save(ctx, pr, i.ID); e != nil {

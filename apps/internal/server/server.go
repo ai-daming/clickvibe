@@ -436,9 +436,10 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	// Hand over the recorded plan together with the digest it was recorded
 	// against: the taking-over Team keeps it applicable on a match and shows
 	// it as superseded context on a mismatch. The previous round's facts
-	// travel with it, so the new Lead and Reviewer can judge what a change
-	// invalidated without redoing verified work.
-	return p.Job{ArtifactDir: s.artifactDir(pr.Name, i.ID), PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, Spec: d.Spec, SpecDigest: d.SpecDigest, Handoff: d.Handoff, Feedback: p.Transcript(comments), Board: s.board}, nil
+	// travel with it, and so does the issue's full review history, so the
+	// new Lead and Reviewer can judge what a change invalidated, what
+	// previous reviewers found, and what is still unresolved.
+	return p.Job{ArtifactDir: s.artifactDir(pr.Name, i.ID), PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, Spec: d.Spec, SpecDigest: d.SpecDigest, Handoff: d.Handoff, Rounds: d.Rounds, Feedback: p.Transcript(comments), Board: s.board}, nil
 }
 func (s *Server) Act(ctx context.Context, a p.Action) error {
 	s.mu.Lock()

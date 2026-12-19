@@ -72,7 +72,73 @@ timeouts and cancellation still apply.
 | Every member when the board is open | `cv_board_read` searches shared posts, `cv_board_post` publishes one. Sharing is voluntary and never automatic. Details in the Shared board section below. |
 | Lead | `cv_assign`, `cv_stop`, `cv_wait`, `cv_integrate`, `cv_review`, `cv_comment`, `cv_needs_input`, `cv_no_changes` |
 | Worker | `cv_done` returns results and evidence. The harness collects commits. |
-| Reviewer | `cv_approve`, `cv_changes`, `cv_wait` apply to the inspected candidate. |
+| Reviewer | `cv_approve`, `cv_changes`, `cv_wait` apply to the inspected candidate. All three accept the structured review fields described below; a minimal decision may carry only the summary. |
+
+### Formal review records
+
+Every formal reviewer conclusion is one review record. The program binds the
+objective facts — the per-issue round number, the reviewer identity (specialist
+ID or `builtin`), the content version of the guidance in force, and the exact
+candidate, baseline and issue version — so identity and version never depend on
+the model transcribing them. The reviewer states the judgment itself: `scope`
+(what was actually reviewed), `acceptance` (the acceptance situation),
+`evidence` (the verification basis), `architecture` (the architecture judgment),
+and `findings`. The review discipline lives in the Reviewer's professional
+definition (`reviewer_default.md` by default; a bound specialist replaces it
+wholesale) — the tools and records above never prescribe a review method.
+
+A finding carries a severity — `blocker` (must be resolved before approval),
+`suggestion` (non-blocking), `gap` (cannot be judged for missing evidence) — a
+title, an optional detail, and, when re-judging, a `status` and the `basis`
+behind it. New findings get their tracker ID (`F1`, `F2`, …) from the program;
+a later reviewer references an existing ID to state what became of it:
+`resolved` or `overturned` always with this round's basis, and a finding nobody
+mentions stays open. The severity a finding was first recorded with stays: an
+approval is refused while an open blocker or gap — replayed from the recorded
+history plus this round's own judgments — is not resolved or overturned with
+this round's basis, so silence never becomes a silent approval and restating a
+blocker as a lesser severity never closes it. A handoff is refused outright for
+an unknown tracker ID, a finding stated twice, or an object the archive does
+not hold exactly once. Non-code deliverables are judged through the same
+contract: `object` names the reviewed artifact and the program binds its
+content digest from the shared archive instead of trusting a stated digest —
+unknown names, conflicting names and stale digests are refused. An approval
+naming an object is a partial pass of that object: the Team records it as its
+own round and tells the Lead the full candidate still needs a formal approval,
+and the delivery gate refuses an object round outright, so a partial pass can
+never publish the candidate.
+
+Each conclusion is also pushed to the Server while the run continues
+(`/api/v1/exec/review` under the live claim), so an interrupted run never loses
+what a reviewer already concluded. The Server accepts only the next
+consecutive round of the recorded history, validates an approval against the
+same finding replay the Team uses, and keeps history append-only: the claim's
+own exact tail re-submitted is an idempotent duplicate (the retry path for an
+ambiguous write), a different record under a recorded round is a refused
+rewrite, and a round the claim-time snapshot already holds — another
+execution's conclusion — is never accepted again. A failed or ambiguous
+record write is a visible gap, never retried, and never a false approval —
+an approval whose record did not land is not published and cannot be carried;
+the run returns to the Lead with the diagnosis, the round's number stays
+unconsumed, and the next claim reads the Server's records back. An approval
+submitted while one of this claim's earlier conclusions never reached the
+Server aborts the run with the diagnosis instead of publishing over an
+unwritten round. Delivery verifies the same binding against the claim-time
+snapshot in `job.rounds`: a result's review must be a round this claim
+recorded — strictly newer than the snapshot — and exactly the latest recorded
+round, so a stale, rewritten, never-recorded or replayed approval cannot
+publish, and an unnumbered review keeps its legacy delivery semantics only
+when it is the genuine old format — no structured field set — and this claim
+recorded no structured rounds; while the recorded history holds still-open
+findings, no unnumbered approval publishes. The Lead and Reviewer prompts
+render the recorded history as `# Review history` plus the tracked `# Previous findings`, so a changed
+reviewer, a restart or a re-formed team restores the earlier findings, their
+basis and what is still unresolved. A handoff from an older Server that kept
+no history stays context (`# Previous round`) — it is never fabricated into a
+round, so the recorded numbering stays consecutive. The recorded history is
+also queryable read-only by the console's authenticated reader under
+`GET /api/logs/review?project=&issue=`; it is never broadcast to members or
+written to public comments.
 
 ### Shared board
 

@@ -13,6 +13,11 @@ import (
 // Only files deliberately put in the member's shared output directory leave
 // the worktree. Keep immutable content with the Server's issue archive, so a
 // log reference survives another turn overwriting an output or Team cleanup.
+//
+// It runs in the member's own goroutine while a Reviewer session may be
+// resolving archived objects through the MCP endpoint on another one, so
+// the m.archived map is read and written under t.mu — the same lock the
+// read side holds. All IO stays outside the critical section.
 func (t *team) archiveOutputs(ctx context.Context, m *member) error {
 	dir := t.job.ArtifactDir
 	if dir == "" {
@@ -48,16 +53,21 @@ func (t *team) archiveOutputs(ctx context.Context, m *member) error {
 		if err != nil {
 			return err
 		}
-		if m.archived[name] == digest {
+		t.mu.Lock()
+		archived := m.archived[name] == digest
+		t.mu.Unlock()
+		if archived {
 			return nil
 		}
 		if err := t.logf(ctx, m.id, m.role, "artifact", digest, filepath.ToSlash(name)); err != nil {
 			return err
 		}
+		t.mu.Lock()
 		if m.archived == nil {
 			m.archived = make(map[string]string)
 		}
 		m.archived[name] = digest
+		t.mu.Unlock()
 		return nil
 	})
 }

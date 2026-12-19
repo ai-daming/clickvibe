@@ -17,10 +17,22 @@ import (
 
 // ---- fixtures ----
 
+// initRepo gives a serial test its own private GOCACHE and puts the repo
+// under a separate temporary directory: the Team resolves this GOCACHE for
+// its sandbox and refuses a cache that overlaps the repo, so the repo must
+// never live inside the cache.
 func initRepo(t *testing.T) string {
 	t.Helper()
 	t.Setenv("GOCACHE", t.TempDir())
-	repo := filepath.Join(t.TempDir(), "repo")
+	return initRepoIn(t, t.TempDir())
+}
+
+// initRepoIn creates the fixture repo under root without touching the
+// process environment, so a parallel test passes its own private temporary
+// directory and never shares repo paths with another test.
+func initRepoIn(t *testing.T, root string) string {
+	t.Helper()
+	repo := filepath.Join(root, "repo")
 	if err := os.MkdirAll(repo, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +69,16 @@ func headSHA(t *testing.T, repo string) string {
 // file is shared, so fakeModel models must only be used from serial phases.
 func fakeModel(t *testing.T, dir, name, pre string, lines []string) []string {
 	t.Helper()
-	bin := filepath.Join(os.Getenv("GOCACHE"), "fakebin")
+	return fakeModelIn(t, filepath.Join(os.Getenv("GOCACHE"), "fakebin"), name, pre, lines)
+}
+
+// fakeModelIn writes the same fake model into an explicit bin directory.
+// It never touches process state, so parallel tests pass a bin under the
+// GOCACHE root the Team itself resolves and cannot overwrite each other's
+// scripts or invocation counters. A counter or stdin write that fails makes
+// the model exit non-zero instead of looping forever on invocation one.
+func fakeModelIn(t *testing.T, bin, name, pre string, lines []string) []string {
+	t.Helper()
 	os.MkdirAll(bin, 0o755)
 	script := filepath.Join(bin, name)
 	data := filepath.Join(bin, name+".lines")
@@ -65,8 +86,9 @@ func fakeModel(t *testing.T, dir, name, pre string, lines []string) []string {
 	os.WriteFile(data, []byte(strings.Join(lines, "\n")+"\n"), 0o644)
 	sh := fmt.Sprintf(`#!/bin/sh
 d=%q
-n=$(cat "$d.n" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$d.n"
-cat > "$d.in-$n.md"
+n=$(cat "$d.n" 2>/dev/null || echo 0); n=$((n+1))
+echo "$n" > "$d.n" || { echo "fake model: cannot write $d.n" >&2; exit 21; }
+cat > "$d.in-$n.md" || { echo "fake model: cannot save stdin $d.in-$n.md" >&2; exit 21; }
 %s
 params=$(sed -n "${n}p" %q)
 if [ -n "$params" ]; then

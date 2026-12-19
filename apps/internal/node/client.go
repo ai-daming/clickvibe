@@ -50,7 +50,10 @@ func (c *Client) post(ctx context.Context, op string, in, out any) error {
 }
 
 // canRetry permits retries only for transport-level EOF/reset/refused/broken-pipe
-// errors that match a retry-safe operation class (reads, heartbeat renewal, deduped writes).
+// errors that match a retry-safe operation class: reads, claim renewal, and
+// the event write (deduplicated by its request ID). A dial failure retries
+// for every operation — nothing was written — while ambiguous writes
+// (spec, propose, review, result) are never replayed.
 func canRetry(op string, err error) bool {
 	transport := errors.Is(err, io.EOF) ||
 		errors.Is(err, io.ErrUnexpectedEOF) ||
@@ -218,6 +221,16 @@ func (c *Client) Spec(ctx context.Context, digest, spec string) error {
 // verifiable proposal before the question reaches the proposer.
 func (c *Client) Propose(ctx context.Context, prop p.Proposal) error {
 	return c.post(ctx, "propose", prop, nil)
+}
+
+// RecordReview persists one formal review conclusion on the claim while the
+// run continues, so an interrupted run never loses what the reviewer already
+// concluded. Like Spec and Propose it is an ambiguous write: a transport
+// failure after dispatch is never replayed. The Team treats a failed record
+// as a visible gap: an approval whose record did not land is never published
+// and never carried, and the next claim reads the Server's records back.
+func (c *Client) RecordReview(ctx context.Context, r p.Review) error {
+	return c.post(ctx, "review", r, nil)
 }
 func (c *Client) Board(ctx context.Context, r p.BoardRequest) (out []p.Post, e error) {
 	e = c.post(ctx, "board", r, &out)
