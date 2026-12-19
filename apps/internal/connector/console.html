@@ -202,21 +202,6 @@
         </form>
       </div>
     </template>
-    <div class="card">
-      <h2>直接建单</h2>
-      <form id="create-form">
-        <label for="create-project">项目</label>
-        <select id="create-project"></select>
-        <label for="create-title">标题</label>
-        <input type="text" id="create-title" maxlength="300" required>
-        <label for="create-body">正文（Issue 契约格式）</label>
-        <textarea id="create-body" required></textarea>
-        <div class="row" style="margin-top:10px">
-          <button type="submit" class="btn primary" id="create-submit">创建 Issue</button>
-        </div>
-        <div class="banner" id="create-banner"></div>
-      </form>
-    </div>
   </section>
 
   <section id="sec-talk">
@@ -370,12 +355,11 @@ function loadProjects() {
     state.projects = d.projects || [];
     state.modelEnabled = !!d.model_enabled;
     fillProjects($('items-project'), true);
-    fillProjects($('create-project'), false);
     fillProjects($('talk-project'), false);
     fillProjects($('logs-project'), true);
     var hint = $('talk-model-hint');
     if (!state.modelEnabled) {
-      hint.textContent = '模型未启用，暂时无法讨论需求。你可以在「工单」页直接建单。';
+      hint.textContent = '模型未启用，暂时无法讨论需求。';
       hint.style.display = 'block';
       $('talk-submit').disabled = true;
     }
@@ -650,26 +634,6 @@ function updateDetails(container, it) {
 }
 $('items-refresh').addEventListener('click', function(){ loadItems(); });
 $('items-project').addEventListener('change', function(){ selectedItem = null; loadItems(); });
-
-/* ---- direct create ---- */
-$('create-form').addEventListener('submit', function(ev) {
-  ev.preventDefault();
-  clearBanner('create-banner');
-  var btn = $('create-submit'), project = $('create-project').value;
-  busy(btn, true);
-  api('/api/issues', {body: {
-    project: project, title: $('create-title').value, body: $('create-body').value
-  }}).then(function(d) {
-    busy(btn, false);
-    banner('create-banner','ok','已创建 Issue #' + d.issue.id);
-    var lnk = document.createElement('span');
-    lnk.appendChild(safeLink(d.issue.url, '打开 Issue'));
-    $('create-banner').textContent = '已创建 Issue #' + d.issue.id + '　';
-    $('create-banner').appendChild(lnk);
-    $('create-banner').className = 'banner ok';
-    if ($('sec-items').classList.contains('active')) openDiscussion(project, d.issue.id);
-  }).catch(function(e){ busy(btn, false); banner('create-banner','error', e.message); });
-});
 
 /* ---- conversations ---- */
 function loadConvs() {

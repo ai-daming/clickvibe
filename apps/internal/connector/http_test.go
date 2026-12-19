@@ -83,6 +83,20 @@ func (c *client) do(method, path, contentType, body string, basicUser string) (*
 	return res, buf.Bytes()
 }
 
+// items reads the desk's current items through the API.
+func (c *client) items() []protocol.Item {
+	c.t.Helper()
+	res, raw := c.do("GET", "/api/items", "", "", "")
+	if res.StatusCode != 200 {
+		c.t.Fatalf("items status %d body %s", res.StatusCode, raw)
+	}
+	var out struct {
+		Items []protocol.Item `json:"items"`
+	}
+	json.Unmarshal(raw, &out)
+	return out.Items
+}
+
 func TestConsoleServed(t *testing.T) {
 	srv := newTestServer(t, nil, "")
 	res, body := newClient(t, srv).do("GET", "/", "", "", "")
@@ -219,14 +233,14 @@ func TestTalkAndConfirmViaHTTP(t *testing.T) {
 func TestHTTPGuards(t *testing.T) {
 	srv := newTestServer(t, nil, "")
 	c := newClient(t, srv)
-	body := `{"project":"demo","title":"t","body":"b"}`
+	body := `{"project":"demo","text":"需求"}`
 	// Wrong content type → 415.
-	res, _ := c.do("POST", "/api/issues", "text/plain", body, "alice")
+	res, _ := c.do("POST", "/api/conversations/talk", "text/plain", body, "alice")
 	if res.StatusCode != http.StatusUnsupportedMediaType {
 		t.Fatalf("content-type must 415, got %d", res.StatusCode)
 	}
 	// Cross-site Origin → 403.
-	req, _ := http.NewRequest("POST", c.url+"/api/issues", strings.NewReader(body))
+	req, _ := http.NewRequest("POST", c.url+"/api/conversations/talk", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Origin", "https://evil.example")
 	req.SetBasicAuth("alice", "pw")
@@ -239,7 +253,7 @@ func TestHTTPGuards(t *testing.T) {
 		t.Fatalf("cross-site origin must 403, got %d", res2.StatusCode)
 	}
 	// Sec-Fetch-Site cross-site → 403.
-	req, _ = http.NewRequest("POST", c.url+"/api/issues", strings.NewReader(body))
+	req, _ = http.NewRequest("POST", c.url+"/api/conversations/talk", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Sec-Fetch-Site", "cross-site")
 	req.SetBasicAuth("alice", "pw")
@@ -253,28 +267,24 @@ func TestHTTPGuards(t *testing.T) {
 	}
 	// Body over the cap → 413 from MaxBytesReader.
 	huge := `{"project":"demo","title":"t","body":"` + strings.Repeat("长", 1<<21) + `"}`
-	res4, raw := c.do("POST", "/api/issues", "application/json", huge, "alice")
+	res4, raw := c.do("POST", "/api/conversations/talk", "application/json", huge, "alice")
 	if res4.StatusCode == 200 {
 		t.Fatalf("oversized body must fail, got %s", raw)
 	}
 }
 
-func TestDirectCreateAndGuards(t *testing.T) {
+func TestDirectCreateRouteRetired(t *testing.T) {
 	srv := newTestServer(t, nil, "")
 	c := newClient(t, srv)
+	// The direct-create endpoint is gone: a formerly valid POST must 404 and
+	// never reach the desk.
 	body := `{"project":"demo","title":"标题","body":"正文"}`
 	res, raw := c.do("POST", "/api/issues", "application/json", body, "alice")
-	if res.StatusCode != 200 {
-		t.Fatalf("create status %d body %s", res.StatusCode, raw)
+	if res.StatusCode != http.StatusNotFound {
+		t.Fatalf("retired direct create must 404, got %d body %s", res.StatusCode, raw)
 	}
-	res2, raw2 := c.do("POST", "/api/issues", "application/json", body, "alice")
-	if res2.StatusCode != 200 || !bytes.Equal(bytes.TrimSpace(raw), bytes.TrimSpace(raw2)) {
-		t.Fatalf("repeat create must be idempotent:\n%s\n%s", raw, raw2)
-	}
-	// Missing fields → 400.
-	res3, _ := c.do("POST", "/api/issues", "application/json", `{"project":"demo"}`, "alice")
-	if res3.StatusCode != 400 {
-		t.Fatalf("invalid create must 400, got %d", res3.StatusCode)
+	if items := c.items(); len(items) != 0 {
+		t.Fatalf("retired route must not create issues, got %d", len(items))
 	}
 }
 
@@ -347,37 +357,37 @@ func TestActionsApproveRejectsStaleOrMissingHead(t *testing.T) {
 func TestContentTypeStrictAndTrailingJSON(t *testing.T) {
 	srv := newTestServer(t, nil, "")
 	c := newClient(t, srv)
-	body := `{"project":"demo","title":"t","body":"b"}`
+	body := `{"project":"demo","text":"需求"}`
 	// Parameters on the media type are fine.
-	res, _ := c.do("POST", "/api/issues", "application/json; charset=utf-8", body, "alice")
+	res, _ := c.do("POST", "/api/conversations/talk", "application/json; charset=utf-8", body, "alice")
 	if res.StatusCode != 200 {
 		t.Fatalf("application/json with params must pass, got %d", res.StatusCode)
 	}
 	// Non-JSON media types are rejected even with a json-ish prefix.
-	res, _ = c.do("POST", "/api/issues", "application/jsonp", body, "alice")
+	res, _ = c.do("POST", "/api/conversations/talk", "application/jsonp", body, "alice")
 	if res.StatusCode != http.StatusUnsupportedMediaType {
 		t.Fatalf("application/jsonp must 415, got %d", res.StatusCode)
 	}
 	// Trailing non-whitespace after the JSON value is rejected.
-	res, raw := c.do("POST", "/api/issues", "application/json", body+` {"x":1}`, "alice")
+	res, raw := c.do("POST", "/api/conversations/talk", "application/json", body+` {"x":1}`, "alice")
 	if res.StatusCode != 400 {
 		t.Fatalf("trailing JSON must 400, got %d body %s", res.StatusCode, raw)
 	}
 	// A stray closing bracket or brace after a valid value is also rejected:
 	// dec.More() alone accepts it as the start of the next value.
 	for _, suffix := range []string{"]", "}"} {
-		res, raw = c.do("POST", "/api/issues", "application/json", body+suffix, "alice")
+		res, raw = c.do("POST", "/api/conversations/talk", "application/json", body+suffix, "alice")
 		if res.StatusCode != 400 {
 			t.Fatalf("trailing %q must 400, got %d body %s", suffix, res.StatusCode, raw)
 		}
 	}
 	// Trailing whitespace only is fine.
-	res, _ = c.do("POST", "/api/issues", "application/json", body+"\n\t ", "alice")
+	res, _ = c.do("POST", "/api/conversations/talk", "application/json", body+"\n\t ", "alice")
 	if res.StatusCode != 200 {
 		t.Fatalf("trailing whitespace must pass, got %d", res.StatusCode)
 	}
 	// Sec-Fetch-Site same-site (e.g. one subdomain to another) is refused.
-	req, _ := http.NewRequest("POST", c.url+"/api/issues", strings.NewReader(body))
+	req, _ := http.NewRequest("POST", c.url+"/api/conversations/talk", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Sec-Fetch-Site", "same-site")
 	req.SetBasicAuth("alice", "pw")

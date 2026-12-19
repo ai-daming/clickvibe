@@ -93,7 +93,7 @@ Codex ──▶│         │          │                                 │
 
 ### Web Console 的两部分
 
-**Web Connector** 和飞书提供一致的需求讨论与开发对话。用户在原飞书话题里仍然面对「点点」，在 Web 建单后转入工单详情。换了接话的 Agent，用户也不必重述需求。Intake 未接通时，只关闭依赖它的建单前讨论。直接建单、查看和讨论已有 Issue 都应可用。
+**Web Connector** 和飞书提供一致的需求讨论与开发对话。用户在原飞书话题里仍然面对「点点」，在 Web 建单后转入工单详情。换了接话的 Agent，用户也不必重述需求。Intake 未接通时，只关闭依赖它的建单前讨论。查看和讨论已有 Issue 都应可用。
 
 **管理与观察** 始终由 Server 提供。这里要能看项目及配置、Issue 进度、Runner 和剩余容量、活跃 Team 及各成员的工作情况、人与 Team 的问答、Agent 间通信、PR 与审批交付、留言板、历史日志和导出。按现有页面组织这些信息即可，每类信息无需单开一个页面。
 
@@ -267,7 +267,7 @@ Runner 有空位时请求一张单。Server 在项目范围内检查准入条件
 
 | 关注点 | 现在能做什么 | 还需改造什么 |
 |---|---|---|
-| Intake 与 Connector | [Server 入口](../../apps/cmd/clickvibe-server/main.go)装配 Web、飞书渠道接入（`internal/connector`）；可选进程 `clickvibe-intake`（`internal/intake`）提供 `POST /v1/discuss` 讨论服务，两端以独立于 Runner 令牌和控制台密码的 `CV_INTAKE_TOKEN` 相互认证。Intake 没有本地仓库，每轮经 `/api/v1/intake/` 由 Server 授权读取项目名称、开放工单、目标分支只读快照和私有附件。确认建单时按 `request_id` 幂等：同一请求重发只产生一张单，成功后由 Server 保存会话到 Issue 的绑定。配置细节（`intake.url`、`timeout`、`feishu`、连接状态文件等）见[运行手册](../../apps/README.md)。两端均可收发图片和文件 | 渠道仍随 Server 进程运行，不按渠道另起进程；Intake 按单机普通进程管理，停用或异常只关闭建单前讨论，直接建单、工单沟通和交付不受影响 |
+| Intake 与 Connector | [Server 入口](../../apps/cmd/clickvibe-server/main.go)装配 Web、飞书渠道接入（`internal/connector`）；可选进程 `clickvibe-intake`（`internal/intake`）提供 `POST /v1/discuss` 讨论服务，两端以独立于 Runner 令牌和控制台密码的 `CV_INTAKE_TOKEN` 相互认证。Intake 没有本地仓库，每轮经 `/api/v1/intake/` 由 Server 授权读取项目名称、开放工单、目标分支只读快照和私有附件。确认建单时按 `request_id` 幂等：同一请求重发只产生一张单，成功后由 Server 保存会话到 Issue 的绑定。配置细节（`intake.url`、`timeout`、`feishu`、连接状态文件等）见[运行手册](../../apps/README.md)。两端均可收发图片和文件 | 渠道仍随 Server 进程运行，不按渠道另起进程；Intake 按单机普通进程管理，停用或异常只关闭建单前讨论，已有工单的沟通和交付不受影响 |
 | 建单后接话 | [对话入口](../../apps/internal/connector/development.go)把原话写入 Issue 评论。正在工作的 Lead 通过[评论接口](../../apps/internal/server/comments.go)读取、回复和提问。没有活跃 Team 时，Server [按状态回复](../../apps/internal/protocol/item.go)，不调用模型。原始附件留在原会话 | 评论在轮次之间或等待期间读取。正在执行的模型调用不会被新消息中断 |
 | 通知与操作 | Server 在建单成功、Team 开始执行及交回后通知[原会话](../../apps/internal/connector/lead_notify.go)。Lead 工作区准备好后，Server 在有效领取权上记录首次启动，重启和日志重放不重复通知。飞书卡片和 Web 按钮提交操作 | 飞书需订阅卡片回调。Web 打开工单时定时刷新。渠道送达不明时记录错误，不能据此重复执行工单操作 |
 | Web Console | [现有页面](../../apps/internal/connector/console.html)随 Server 提供，能选项目、看工单、读写评论、查 PR、操作审批、看留言板和导出日志 | 需要补齐项目配置、Runner 容量、活跃 Team、成员状态及通信的集中展示。关闭 Intake 后仍要能使用管理、观察和工单对话 |

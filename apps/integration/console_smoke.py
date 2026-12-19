@@ -71,7 +71,9 @@ if role == "intake":
                 print("当前 one.txt 里写着 one。")
                 sys.exit()
         else:
-            if "不同语种" in prompt:
+            if "two.txt" in prompt:
+                out = dict(action="draft", title="生成两份独立的文件", body="请生成 one.txt 和 two.txt，内容分别为 one 和 two。")
+            elif "不同语种" in prompt:
                 import re
                 # Let the test model resolve a differently worded request to the open issue.
                 prior = re.search(r"### Issue ([^\\s]+)\\n> 标题：多语言搜索", prompt)
@@ -157,16 +159,31 @@ def smoke(root, binaries, browser):
         line = proc.stderr.readline()
         assert line.startswith("ClickVibe http://127.0.0.1:"), line
         url = line.strip().split()[1]
+        icfg = dict(listen=address, server=url, model=[sys.executable, str(draft), "intake"])
+        (root.parent / "intake.json").write_text(json.dumps(icfg))
+        intake_proc = subprocess.Popen([binaries / "clickvibe-intake"], cwd=root.parent,
+                                        env=dict(os.environ, CV_INTAKE_TOKEN=intake_token),
+                                        stderr=subprocess.PIPE, text=True)
+        line = intake_proc.stderr.readline()
+        assert line.strip() == "ClickVibe Intake http://" + address, line
         page = browser.new_page(http_credentials=dict(username="admin", password=env["CV_ADMIN_PASSWORD"]))
         page.set_default_timeout(15000)
         page.on("pageerror", lambda e: print("Page error", e))
         page.on("dialog", lambda dialog: dialog.accept())
         page.goto(url)
-        page.select_option("#create-project", "demo")
-        page.fill("#create-title", "生成两份独立的文件")
-        page.fill("#create-body", "请生成 one.txt 和 two.txt，内容分别为 one 和 two。")
-        with page.expect_response("**/api/issues") as created:
-            page.click("#create-submit")
+        # The first issue is created only through an authorized Intake
+        # conversation; the direct-create endpoint no longer exists.
+        page.click("#tab-talk")
+        page.click("#conv-new")
+        page.select_option("#talk-project", "demo")
+        page.fill("#talk-text", "请生成 one.txt 和 two.txt，内容分别为 one 和 two。")
+        with page.expect_response("**/api/conversations/talk") as sent:
+            page.click("#talk-submit")
+        assert sent.value.ok, sent.value.text()
+        confirm = page.get_by_role("button", name="确认建单")
+        confirm.wait_for()
+        with page.expect_response("**/api/conversations/confirm") as created:
+            confirm.click()
         assert created.value.ok, created.value.text()
         issue = created.value.json()["issue"]["id"]
         page.wait_for_selector(".item")
@@ -266,14 +283,7 @@ def smoke(root, binaries, browser):
         page.click("#tab-talk")
         page.click("#conv-new")
         page.select_option("#talk-project", "demo")
-        # The entire first delivery ran with the optional process offline.
-        icfg = dict(listen=address, server=url, model=[sys.executable, str(draft), "intake"])
-        (root.parent / "intake.json").write_text(json.dumps(icfg))
-        intake_proc = subprocess.Popen([binaries / "clickvibe-intake"], cwd=root.parent,
-                                        env=dict(os.environ, CV_INTAKE_TOKEN=intake_token),
-                                        stderr=subprocess.PIPE, text=True)
-        line = intake_proc.stderr.readline()
-        assert line.strip() == "ClickVibe Intake http://" + address, line
+        # The optional Intake process has served every conversation so far.
         page.fill("#talk-text", "请先预览草稿，搜索时支持多语言分词。")
         page.click("#talk-submit")
         confirm = page.get_by_role("button", name="确认建单")
@@ -383,9 +393,10 @@ def smoke(root, binaries, browser):
         history = page.request.get(url + "/api/issues/discussion", params=dict(project="demo", issue=original))
         message = next(m for m in history.json()["messages"] if m["text"] == body["text"])
         assert page.request.get(url + message["attachments"][0]["ref"]).body() == b"private supplement"
-        direct = page.request.post(url + "/api/issues", data=dict(project="demo", title="离线直建", body="新问题"))
-        assert direct.ok and direct.json()["issue"]["id"] != original
-        print("OK stopped Intake, confirmation replay, bound attachments, status and direct creation")
+        retired = page.request.post(url + "/api/issues", data=dict(project="demo", title="离线直建", body="新问题"))
+        assert retired.status == 404, retired.text()
+        assert len(page.request.get(url + "/api/items").json()["items"]) == 3
+        print("OK stopped Intake, confirmation replay, bound attachments, status and retired direct creation")
         print("OK image and text upload, annotated preview and binary downloads")
         print("OK code discussion, deferral, natural start and duplicate confirmation. OK Issue comments + same Lead after three restarts + board + messages. Web -> Issue -> runner -> two workers -> review -> manual approval -> merge -> export", len(events))
     finally:
