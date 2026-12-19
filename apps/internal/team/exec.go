@@ -499,8 +499,12 @@ func (t *team) publish(ctx context.Context, base, cand, summary string) (protoco
 		return protocol.Result{}, fmt.Errorf("team publish evidence diff: %v", err)
 	}
 	files := strings.Fields(diff)
+	// The result carries the exact issue version the review judged, so the
+	// Server can verify the digest pairing and a returned round hands over
+	// the true reviewed version instead of the claimed one.
 	res := protocol.Result{
 		Status: "ready", Summary: summary, Head: cand, Spec: t.spec,
+		IssueTitle: t.job.Issue.Title, IssueBody: t.job.Issue.Body,
 		Review: protocol.Review{Decision: "approve", Message: summary, Head: cand, Base: t.job.Base, Digest: t.job.Digest},
 	}
 	ev := t.workerEvidence(cand)

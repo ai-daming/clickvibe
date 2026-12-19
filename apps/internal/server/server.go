@@ -374,6 +374,18 @@ func (s *Server) base(ctx context.Context, key string) (string, error) {
 	return s.projectBase(ctx, j.Project)
 }
 
+// issue reads the issue as the platform holds it right now, so a Team can
+// detect an edit that arrived after its claim. Same lock discipline as base.
+func (s *Server) issue(ctx context.Context, key string) (p.Issue, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, err := s.current(key, false)
+	if err != nil {
+		return p.Issue{}, err
+	}
+	return s.hosts[j.Project.Name].Get(ctx, j.Issue.ID)
+}
+
 // Read the configured branch through its host. Caller holds s.mu.
 func (s *Server) projectBase(ctx context.Context, pr p.Project) (string, error) {
 	tip, err := s.hosts[pr.Name].Base(ctx)
@@ -423,8 +435,10 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	}
 	// Hand over the recorded plan together with the digest it was recorded
 	// against: the taking-over Team keeps it applicable on a match and shows
-	// it as superseded context on a mismatch.
-	return p.Job{ArtifactDir: s.artifactDir(pr.Name, i.ID), PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, Spec: d.Spec, SpecDigest: d.SpecDigest, Feedback: p.Transcript(comments), Board: s.board}, nil
+	// it as superseded context on a mismatch. The previous round's facts
+	// travel with it, so the new Lead and Reviewer can judge what a change
+	// invalidated without redoing verified work.
+	return p.Job{ArtifactDir: s.artifactDir(pr.Name, i.ID), PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, Spec: d.Spec, SpecDigest: d.SpecDigest, Handoff: d.Handoff, Feedback: p.Transcript(comments), Board: s.board}, nil
 }
 func (s *Server) Act(ctx context.Context, a p.Action) error {
 	s.mu.Lock()
@@ -458,7 +472,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	}
 	if d.Delivery != nil && d.Delivery.Pending != "" && d.Delivery.Pending != "checks" {
 		if a.Action != "resume" {
-			return errors.New("上一次交付写入结果未核实，请先恢复核对实际结果，再确认正文修改")
+			return errors.New("上一次交付写入结果未核实，请先恢复以核对实际结果")
 		}
 		return s.recover(ctx, pr, i, &d)
 	}
@@ -519,7 +533,11 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		if a.Action == "reply" && d.Hold == "" {
 			return s.audit(a)
 		}
-		if a.Action == "resume" && d.Hold == "paused" && d.Delivery != nil && !d.Delivery.PR.Merged && d.Delivery.Policy == policy(pr) && d.Delivery.Review.Digest == digest(i) {
+		if a.Action == "resume" && d.Hold == "paused" && d.Delivery != nil && !d.Delivery.PR.Merged && d.Delivery.Policy == policy(pr) &&
+			d.Delivery.Review.Digest == digest(i) {
+			// Only the exact version its review judged resumes into approval;
+			// a changed issue falls through and the round is withdrawn below
+			// with its facts kept for the next claim.
 			d.Hold = "approval"
 			d.Detail = d.Delivery.Summary
 			break
@@ -531,6 +549,9 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		if a.Action == "partial" {
 			d.Partial = a.Text
 		}
+		// The round is withdrawn: keep its verifiable facts for the next
+		// claim before the delivery record goes away.
+		keepRound(&d, "人工在对话中提出了新的要求，上一轮交付已退回。")
 		d.Hold = ""
 		d.Detail = ""
 		d.Delivery = nil

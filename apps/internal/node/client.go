@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,7 +65,7 @@ func canRetry(op string, err error) bool {
 		return true // connection never established: nothing was written
 	}
 	switch op {
-	case "base", "feedback", "comments", "tick", "event", "board":
+	case "base", "feedback", "comments", "issue", "tick", "event", "board":
 		return true // reads, claim renewal, and dedup-ID-guarded writes
 	}
 	return false // ambiguous writes must never be replayed
@@ -171,6 +172,20 @@ func (c *Client) Comments(ctx context.Context) (out []p.Comment, err error) {
 	err = c.post(ctx, "comments", nil, &out)
 	return
 }
+
+// Issue reads the platform's current issue state for this claim, so the Team
+// can detect an edit that arrived after the claim. Servers older than the
+// issue endpoint answer 404 during a rolling upgrade: the Team then skips
+// the check and the Server's delivery-time verification stays authoritative.
+func (c *Client) Issue(ctx context.Context) (iss p.Issue, err error) {
+	if err = c.post(ctx, "issue", nil, &iss); err != nil {
+		if strings.Contains(err.Error(), "HTTP 404") {
+			return p.Issue{}, p.ErrIssueUnavailable
+		}
+		return p.Issue{}, err
+	}
+	return iss, nil
+}
 func (c *Client) Comment(ctx context.Context, cm p.Comment) error {
 	// Older Servers strictly decode the body. During a rolling upgrade they
 	// can ignore the optional signal and still deliver the question.
@@ -181,11 +196,18 @@ func (c *Client) Comment(ctx context.Context, cm p.Comment) error {
 	return c.post(ctx, op, cm, nil)
 }
 
-// Spec records the Lead's implementation plan on the claim. The write result
-// is authoritative: an ambiguous transport failure is never replayed, so a
+// Spec records the Lead's implementation plan on the claim together with
+// the digest of the issue version the Lead actually saw. The version
+// travels as a query parameter: servers older than versioned specs ignore
+// it and keep binding to the claimed version. The write result is
+// authoritative: an ambiguous transport failure is never replayed, so a
 // lost plan fails the run and the next claim re-records it.
-func (c *Client) Spec(ctx context.Context, spec string) error {
-	return c.post(ctx, "spec", spec, nil)
+func (c *Client) Spec(ctx context.Context, digest, spec string) error {
+	op := "spec"
+	if digest != "" {
+		op += "?digest=" + url.QueryEscape(digest)
+	}
+	return c.post(ctx, op, spec, nil)
 }
 
 // Propose records the Lead's body-change proposal on the claim. Like Spec,

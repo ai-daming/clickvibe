@@ -21,7 +21,10 @@ func hash(parts ...string) string {
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(sum[:])
 }
-func digest(i p.Issue) string { return hash(i.ID, i.Title, i.Body) }
+
+// digest identifies the exact issue version; teams reconcile their working
+// copy against the platform through protocol.Digest, so both must agree.
+func digest(i p.Issue) string { return p.Digest(i) }
 func branch(id string) string { return "clickvibe/" + hash(id)[:24] }
 
 func Safe(err error) string {
@@ -62,6 +65,10 @@ type decision struct {
 	Spec       string    `json:"spec,omitempty"`
 	SpecDigest string    `json:"spec_digest,omitempty"`
 	Delivery   *delivery `json:"delivery,omitempty"`
+	// Handoff is the previous delivery round's verifiable context, handed to
+	// the next claim's Job. It informs the next Lead and Reviewer; it never
+	// authorizes anything.
+	Handoff *p.Handoff `json:"handoff,omitempty"`
 	// Proposal is the open body correction awaiting the original proposer's
 	// explicit decision. See body.go for the state machine.
 	Proposal *proposal `json:"proposal,omitempty"`
@@ -87,6 +94,12 @@ type delivery struct {
 	Spec       string
 	Pending    string
 	Authorized bool
+	// The exact issue version Review.Digest binds: title and body as the
+	// platform held them when this round was delivered, and the version its
+	// review actually judged. Version checks compare against this snapshot;
+	// a handoff keeps it verbatim so the next claim sees what was judged.
+	IssueTitle string `json:",omitempty"`
+	IssueBody  string `json:",omitempty"`
 }
 
 func decisionRef(id string) string { return "refs/clickvibe/decisions/" + hash(id) }

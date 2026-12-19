@@ -130,6 +130,23 @@ func (s *Server) rejectBody(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	if d.Proposal.Status == "applying" {
 		return errors.New("正文修改正在写入，请先核对写入结果再拒绝")
 	}
+	if i.Closed {
+		// A closed or merged issue takes no more external writes: discard
+		// the leftover proposal and report the actual state honestly.
+		where := "已关闭"
+		if d.Delivery != nil && d.Delivery.PR.Merged {
+			where = "已合入交付"
+		}
+		detail := "正文修改提案未执行：工单" + where + "，正文保持不变，不再对外写入。"
+		d.Proposal = nil
+		if d.Hold == "" {
+			d.Detail = detail
+		}
+		if e := d.save(ctx, pr, i.ID); e != nil {
+			return e
+		}
+		return errors.New(detail)
+	}
 	text := strings.TrimSpace(a.Text)
 	if text == "" {
 		text = "已拒绝正文修改提案，按当前正文继续。"
@@ -256,7 +273,9 @@ func (s *Server) finishBody(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	switch {
 	case d.Delivery != nil && !d.Delivery.PR.Merged:
 		// Reviews, approvals and the delivered plan were bound to the old
-		// body; they no longer apply.
+		// body; they no longer apply. The round's facts are kept for the
+		// next claim, which re-checks against the new body.
+		keepRound(d, "正文已按原提出人确认更新，上一轮候选与审查基于旧正文。")
 		d.Delivery = nil
 		d.Hold = ""
 		d.Detail = "正文已按原提出人确认更新，需对照新正文重新检查、评审并送审。"

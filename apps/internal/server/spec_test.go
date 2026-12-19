@@ -23,24 +23,34 @@ func TestClaimCarriesRecordedSpec(t *testing.T) {
 	if j.Spec != "" || j.SpecDigest != "" {
 		t.Fatalf("a fresh claim carries no plan: %+v", j)
 	}
-	if err := s.recordSpec(ctx, j.Claim, "plan v1"); err != nil {
+	if err := s.recordSpec(ctx, j.Claim, j.Digest, "plan v1"); err != nil {
 		t.Fatal(err)
 	}
 	d, err := readDecision(ctx, pr, j.Issue.ID)
 	if err != nil || d.Spec != "plan v1" || d.SpecDigest != j.Digest {
 		t.Fatal(d, err)
 	}
+	// A plan is accepted only for the version the platform currently holds:
+	// a missing or unknown digest never binds, so a new-version plan cannot
+	// masquerade as an old one and an old plan cannot continue under a new
+	// acceptance basis.
+	if err := s.recordSpec(ctx, j.Claim, "", "plan v1"); err == nil || !strings.Contains(err.Error(), "actually saw") {
+		t.Fatalf("an unbound plan must be refused: %v", err)
+	}
+	if err := s.recordSpec(ctx, j.Claim, "digest-unknown", "plan v1"); err == nil || !strings.Contains(err.Error(), "different version") {
+		t.Fatalf("a plan for a foreign version must be refused: %v", err)
+	}
 	rev := d.revision
-	if err := s.recordSpec(ctx, j.Claim, "plan v1"); err != nil {
+	if err := s.recordSpec(ctx, j.Claim, j.Digest, "plan v1"); err != nil {
 		t.Fatal(err)
 	}
 	if d2, _ := readDecision(ctx, pr, j.Issue.ID); d2.revision != rev {
 		t.Fatal("an identical plan rewrote the decision")
 	}
-	if err := s.recordSpec(ctx, "foreign-claim", "x"); err == nil {
+	if err := s.recordSpec(ctx, "foreign-claim", j.Digest, "x"); err == nil {
 		t.Fatal("accepted a spec outside the active claim")
 	}
-	if err := s.recordSpec(ctx, j.Claim, "   "); err == nil {
+	if err := s.recordSpec(ctx, j.Claim, j.Digest, "   "); err == nil {
 		t.Fatal("accepted an empty spec")
 	}
 	// The claim expires (a stopped team or lost runner): the recorded plan
@@ -65,7 +75,7 @@ func TestIssueEditSupersedesRecordedSpec(t *testing.T) {
 	if err != nil || j.Claim == "" {
 		t.Fatal(err, j)
 	}
-	if err := s.recordSpec(ctx, j.Claim, "plan v1"); err != nil {
+	if err := s.recordSpec(ctx, j.Claim, j.Digest, "plan v1"); err != nil {
 		t.Fatal(err)
 	}
 	oldDigest := j.Digest
@@ -75,6 +85,19 @@ func TestIssueEditSupersedesRecordedSpec(t *testing.T) {
 	next, err := s.Claim(ctx)
 	if err != nil || next.Claim == "" {
 		t.Fatal(err, next)
+	}
+	// The moved body refuses the old binding: the taking-over Lead can only
+	// record a plan against the version it actually sees.
+	if err := s.recordSpec(ctx, next.Claim, oldDigest, "late plan"); err == nil ||
+		!strings.Contains(err.Error(), "different version") {
+		t.Fatalf("the stale digest must not bind after the edit: %v", err)
+	}
+	if err := s.recordSpec(ctx, next.Claim, next.Digest, "plan v2"); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := readDecision(ctx, s.projects[next.Project.Name], next.Issue.ID)
+	if d.Spec != "plan v2" || d.SpecDigest != next.Digest {
+		t.Fatalf("only the plan for the current version may bind: %+v", d)
 	}
 	if next.Spec != "plan v1" {
 		t.Fatalf("the superseded plan must still be handed over as context: %+v", next)
@@ -184,8 +207,8 @@ func TestSpecEndpointIsClaimScoped(t *testing.T) {
 	s, _, pr, _ := setup(t, false)
 	ui := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
 	h := s.Handler("private", "admin", "pass", ui)
-	call := func(body, token, claim string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest("POST", "/api/v1/exec/spec", strings.NewReader(body))
+	call := func(query, body, token, claim string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/api/v1/exec/spec"+query, strings.NewReader(body))
 		if token == "admin" {
 			r.SetBasicAuth("admin", "pass")
 		} else {
@@ -200,20 +223,25 @@ func TestSpecEndpointIsClaimScoped(t *testing.T) {
 	if err != nil || j.Claim == "" {
 		t.Fatal(err, j)
 	}
-	if w := call(`"plan via http"`, "private", j.Claim); w.Code != 200 {
+	// A plan without a version binding is never accepted: it could not be
+	// told apart from a plan recorded for a moved body.
+	if w := call("", `"plan via http"`, "private", j.Claim); w.Code != 422 {
+		t.Fatal("an unbound plan must be refused", w.Code, w.Body.String())
+	}
+	if w := call("?digest="+j.Digest, `"plan via http"`, "private", j.Claim); w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	d, err := readDecision(t.Context(), pr, j.Issue.ID)
-	if err != nil || d.Spec != "plan via http" {
+	if err != nil || d.Spec != "plan via http" || d.SpecDigest != j.Digest {
 		t.Fatal(d, err)
 	}
-	if w := call(`"x"`, "private", "bad"); w.Code != 409 {
+	if w := call("?digest="+j.Digest, `"x"`, "private", "bad"); w.Code != 409 {
 		t.Fatal("invalid claim could record a spec", w.Code)
 	}
-	if w := call(`"x"`, "admin", j.Claim); w.Code != 401 {
+	if w := call("?digest="+j.Digest, `"x"`, "admin", j.Claim); w.Code != 401 {
 		t.Fatal(w.Code)
 	}
-	if w := call(`"  "`, "private", j.Claim); w.Code != 422 {
+	if w := call("?digest="+j.Digest, `"  "`, "private", j.Claim); w.Code != 422 {
 		t.Fatal("an empty plan must be refused", w.Code)
 	}
 }

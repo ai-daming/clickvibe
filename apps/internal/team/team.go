@@ -159,14 +159,15 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 		t.sem = make(chan struct{}, models.MaxWorkers)
 	}
 	// A new process taking over keeps the plan recorded for this exact issue
-	// version applicable. A plan recorded for an older version is context
-	// only: it never satisfies require_spec, and a fresh plan must be
-	// recorded before review.
+	// version applicable: only an exact digest match counts. A plan with a
+	// missing or mismatched digest — recorded for another version, or by an
+	// older server — is context only: it never satisfies require_spec, and a
+	// fresh plan must be recorded before review.
 	if job.Spec != "" {
-		if job.SpecDigest != "" && job.SpecDigest != job.Digest {
-			t.priorSpec = job.Spec
-		} else {
+		if job.SpecDigest == job.Digest {
 			t.spec = job.Spec
+		} else {
+			t.priorSpec = job.Spec
 		}
 	}
 	if t.base == "" {
@@ -241,20 +242,31 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 		if err := t.absorbComments(ctx); err != nil {
 			return protocol.Result{}, t.failf(ctx, "lead", "read comments: %s", protocol.Diagnostic(err.Error()))
 		}
+		// Observe the platform before each Lead turn: a confirmed correction
+		// or a direct platform edit must reach the Lead as the current body,
+		// so work is never dispatched against a replaced version. A failed
+		// read is noted (sanitized) and the turn proceeds on the adopted
+		// version; the review and report gates still refuse stale actions.
+		if _, err := t.observeIssue(ctx); err != nil {
+			t.note("lead", "current issue read failed, retrying: "+protocol.Diagnostic(err.Error()))
+		}
 		in := t.drain("lead")
 		out, err := t.call(ctx, lead, in, "", "", false)
 		if err != nil {
 			return protocol.Result{}, t.failf(ctx, "lead", "lead turn: %v", err)
 		}
-		if strings.TrimSpace(out.Spec) != "" {
-			// Persist the plan before further work: a new process taking over
-			// must find the same applicable spec for this issue version. A
-			// failed write stops the run instead of losing the plan silently.
-			if err := t.sink.Spec(ctx, out.Spec); err != nil {
+		if spec := strings.TrimSpace(out.Spec); spec != "" {
+			// Persist the plan for the exact version the Lead actually saw
+			// before further work: a new process taking over must find the
+			// same applicable spec for that version. The Server verifies the
+			// version against the platform's current one; a moved version
+			// fails the run with a bounded cause instead of misbinding the
+			// plan. A failed write stops the run instead of losing the plan.
+			if err := t.sink.Spec(ctx, t.job.Digest, spec); err != nil {
 				return protocol.Result{}, t.failf(ctx, "lead", "record spec: %s", protocol.Diagnostic(err.Error()))
 			}
 			t.mu.Lock()
-			t.spec, t.priorSpec = out.Spec, ""
+			t.spec, t.priorSpec = spec, ""
 			t.mu.Unlock()
 			if err := t.logf(ctx, "lead", "lead", "decision", "", "spec recorded"); err != nil {
 				return protocol.Result{}, err
@@ -290,6 +302,16 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 				// in the next turn; the review is not started over it.
 				continue
 			}
+			if out.Action == "review" {
+				// Never bind a review to a stale version: reconcile with the
+				// platform first. A read failure skips this attempt with a
+				// bounded cause; a semantic change sends the note back to
+				// the Lead instead of starting a review over old materials.
+				if err := t.reviewGate(ctx); err != nil {
+					t.note("lead", err.Error())
+					continue
+				}
+			}
 			res, done, err := t.integrateResults(ctx, out)
 			if err != nil {
 				return protocol.Result{}, err
@@ -319,12 +341,18 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 			if err := t.logf(ctx, "lead", "lead", "decision", "", "needs_input: "+out.Summary); err != nil {
 				return protocol.Result{}, err
 			}
-			if err := t.awaitReply(ctx); err != nil {
+			woken, err := t.awaitReply(ctx)
+			if err != nil {
 				// The wait only ends early on cancellation, not a model failure.
 				return protocol.Result{}, err
 			}
-			// A reply can also be a native Issue comment or edit, outside the connectors.
-			if err := t.logf(ctx, "lead", "lead", "answered", q.RequestID, "Human reply received"); err != nil {
+			// A reply can also be a native Issue comment or a direct platform
+			// edit, outside the connectors.
+			answered := "Human reply received"
+			if woken != "reply" {
+				answered = "The Issue changed on the platform; ending the wait"
+			}
+			if err := t.logf(ctx, "lead", "lead", "answered", q.RequestID, answered); err != nil {
 				return protocol.Result{}, err
 			}
 		case "no_changes":
@@ -346,6 +374,14 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 				return protocol.Result{}, t.failf(ctx, "lead", "read comments: %s", protocol.Diagnostic(err.Error()))
 			} else if fresh {
 				t.note("lead", "New human comments arrived; handle them before reporting no changes.")
+				continue
+			}
+			// The report must answer the current requirements, not the ones
+			// this run claimed: a platform change suspends it until the Lead
+			// has judged the change note in the next turn.
+			if changed, err := t.observeIssue(ctx); err != nil {
+				return protocol.Result{}, t.failf(ctx, "lead", "read current issue: %s", protocol.Diagnostic(err.Error()))
+			} else if changed {
 				continue
 			}
 			return protocol.Result{Status: "no_changes", Summary: out.Summary, Spec: t.spec}, t.logf(ctx, "lead", "lead", "decision", "", "no_changes: "+out.Summary)
@@ -423,20 +459,22 @@ func (t *team) humanUpdated(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
-// awaitReply blocks after cv_needs_input until a human answers: only a new
-// or edited user comment wakes it; the Lead's own question and assistant
-// comments never do. The first read is immediate, so a reply posted right
-// after the question never incurs a wait. Transient read failures are
-// tolerated indefinitely; only the first consecutive failure is noted
-// (sanitized). A successful read resets the note. Context cancellation or
-// a canceled channel returns immediately.
-func (t *team) awaitReply(ctx context.Context) error {
+// awaitReply blocks after cv_needs_input until the wait can end: a new or
+// edited user comment, or a platform edit of the issue itself (a human
+// working directly on the tracker instead of the thread). The first read is
+// immediate, so a reply posted right after the question never incurs a wait.
+// It returns "reply" or "issue" for what ended the wait. Transient read
+// failures are tolerated indefinitely; only the first consecutive failure
+// is noted (sanitized) per channel. A successful read resets the note.
+// Context cancellation or a canceled channel returns immediately.
+func (t *team) awaitReply(ctx context.Context) (string, error) {
 	noted := false
+	issueNoted := false
 	for {
 		cs, err := t.sink.Comments(ctx)
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
-				return err
+				return "", err
 			}
 			if !noted {
 				noted = true
@@ -445,12 +483,26 @@ func (t *team) awaitReply(ctx context.Context) error {
 		} else {
 			noted = false
 			if freshUser(cs, t.seen) {
-				return nil
+				return "reply", nil
+			}
+		}
+		if kind, err := t.observeIssue(ctx); err != nil {
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+				return "", err
+			}
+			if !issueNoted {
+				issueNoted = true
+				t.note("lead", "current issue read failed, retrying: "+protocol.Diagnostic(err.Error()))
+			}
+		} else {
+			issueNoted = false
+			if kind {
+				return "issue", nil
 			}
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return "", ctx.Err()
 		case <-time.After(commentPoll):
 		}
 	}
@@ -922,6 +974,8 @@ func (t *team) queueMessage(ctx context.Context, from, to, text string) {
 func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand string, reply bool) (operation, error) {
 	t.mu.Lock()
 	base, target, spec, superseded, fb := t.base, t.job.Base, t.spec, t.priorSpec, t.job.Feedback
+	iss := t.job.Issue
+	hand := t.job.Handoff
 	lastReview := t.lastReview
 	var ownPrior *workResult
 	if m.role == "worker" {
@@ -954,7 +1008,6 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	}
 	p := t.job.Project
 	fmt.Fprintf(&b, "\n# Project\n\nName: %s\nKind: %s\nCheckout: %s\nBranch: %s\n", p.Name, p.Kind, m.wt, t.branch)
-	iss := t.job.Issue
 	fmt.Fprintf(&b, "Target branch: %s\nRepo: %s\n", p.Base, p.Repo)
 	if p.RequiredLabel != "" {
 		fmt.Fprintf(&b, "Label: %s\n", p.RequiredLabel)
@@ -980,6 +1033,10 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	if iss.Closed {
 		fmt.Fprintf(&b, "Issue closed\n")
 	}
+	if hand != nil && (m.role == "lead" || m.role == "reviewer") {
+		fmt.Fprintf(&b, "\n# Previous round\n\nA prior delivery round returned to the Lead. Judge for yourself what has since been invalidated and what still applies; this record never restores an expired approval.\nReason: %s\nIssue version then (%s): %s\n%s\nCandidate: %s (merged: %v)\nBaseline: %s\nReview: %s: %s\nVerified facts: %s\nRound summary: %s\n",
+			hand.Reason, hand.Digest, hand.Title, hand.Body, hand.Head, hand.Merged, hand.Base, hand.Decision, hand.Message, hand.Evidence, hand.Summary)
+	}
 	fmt.Fprintf(&b, "\n# Issue\n\nIssue: %s\nTitle: %s\n%s\n", iss.ID, iss.Title, iss.Body)
 	if iss.URL != "" {
 		fmt.Fprintf(&b, "URL: %s\n", iss.URL)
@@ -1004,7 +1061,10 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	}
 	fmt.Fprintf(&b, "\n# Shared context\n\nSpec: %s\n", spec)
 	if superseded != "" && m.role != "worker" {
-		fmt.Fprintf(&b, "Superseded spec (recorded for a previous version of this issue; judge against the current Issue body and record a fresh plan before review): %s\n", superseded)
+		fmt.Fprintf(&b, "Superseded spec (not confirmed for the current issue version; judge it against the current Issue body and record a fresh plan before review): %s\n", superseded)
+	}
+	if (spec != "" || superseded != "") && (m.role == "lead" || m.role == "reviewer") {
+		fmt.Fprintf(&b, "The Issue body above decides acceptance. Where a recorded spec disagrees with it, the body wins: the Lead records a fresh plan before review, and the Reviewer may return the work.\n")
 	}
 	fmt.Fprintf(&b, "Original base: %s\nCurrent base: %s\n", target, base)
 	switch {
@@ -1026,7 +1086,10 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	} else {
 		fmt.Fprintf(&b, "Board: disabled\n")
 	}
-	if fb != "" {
+	if fb != "" && (m.role == "lead" || m.role == "reviewer") {
+		// The comment transcript is decision material: the Lead and the
+		// independent Reviewer read it in full, Workers only receive their
+		// own assignment materials and rework findings.
 		fmt.Fprintf(&b, "Feedback: %s\n", fb)
 	}
 	if m.role == "worker" {

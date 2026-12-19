@@ -43,11 +43,29 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	if d.Hold != "" {
 		return ErrStale
 	}
-	// While a body write is unresolved the acceptance basis may be changing:
-	// a ready candidate must not publish until the result is checked. A
-	// failure or progress report may still pass.
-	if r.Status == "ready" && d.Proposal != nil && d.Proposal.Status == "applying" {
-		return errors.New("正文修改写入尚未核对完成，请先确认其结果再交付")
+	// While a body write is unresolved or a correction still awaits the
+	// proposer's decision, the acceptance basis may be changing: a ready
+	// candidate must not publish until the basis settles. A failure or
+	// progress report may still pass. The proposer's confirm and reject
+	// entries always decide an open proposal, so the pause is never permanent.
+	fresh := i
+	if r.Status == "ready" {
+		var e error
+		if fresh, e = h.Get(ctx, i.ID); e != nil {
+			return e
+		}
+		if d.Proposal != nil {
+			if d.Proposal.Status == "applying" {
+				return errors.New("正文修改写入尚未核对完成，请先确认其结果再交付")
+			}
+			if liveProposal(&d, fresh) {
+				return errors.New("正文修改提案待原提出人确认：请先在其确认入口接受或拒绝提案，再交付候选")
+			}
+			// Unbound or expired: the proposer already moved the body
+			// elsewhere, so this proposal cannot decide the current basis
+			// and must not block the delivery the new requirements asked for.
+			d.Proposal = nil
+		}
 	}
 	// A late human comment, including one posted directly on the host,
 	// must not be silently overwritten by a result that never saw it.
@@ -80,10 +98,6 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 		}
 		return s.release(key, i, &d)
 	}
-	fresh, e := h.Get(ctx, i.ID)
-	if e != nil {
-		return e
-	}
 	if err := s.eligible(ctx, pr, fresh); err != nil {
 		_ = s.release(key, fresh, &d)
 		return fmt.Errorf("submission: %w", err)
@@ -92,15 +106,24 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	if e != nil {
 		return e
 	}
-	if err := currentHead(ctx, pr, j.Branch, r.Head); err != nil {
-		return err
+	// The delivered round must carry the exact issue version its review
+	// judged, and that version must be the platform's current one. The
+	// Server verifies the pairing instead of trusting it and never rewrites
+	// a review onto a newer version: any drift returns the round to the
+	// Lead with its facts preserved for the next claim.
+	reviewed, e := reviewedVersion(i.ID, r)
+	if e != nil {
+		return e
 	}
-	if digest(fresh) != j.Digest {
+	bind := digest(fresh)
+	if bind != r.Review.Digest {
 		defer s.release(key, i, &d)
+		d.Handoff = roundFromResult(r, reviewed, j.Issue, issueEdited)
 		return returnToLead(ctx, pr, i, &d, issueEdited)
 	}
 	if base != r.Review.Base {
 		defer s.release(key, i, &d)
+		d.Handoff = roundFromResult(r, reviewed, j.Issue, targetMoved)
 		return returnToLead(ctx, pr, i, &d, targetMoved)
 	}
 	needsApproval, e := protected(ctx, pr, base, r.Head)
@@ -117,12 +140,21 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	if old.ID != j.PriorPR.ID || (old.Head != j.PriorPR.Head && old.Head != r.Head) {
 		return errors.New("submission: PR head changed externally")
 	}
+	deliveredSpec := ""
 	if r.Spec != "" {
-		// Keep the decision's plan identical to the delivered one and bound
-		// to the delivered issue version (j.Digest == digest(fresh) here).
-		d.Spec, d.SpecDigest = r.Spec, j.Digest
+		// The delivered plan must be exactly the plan recorded for the
+		// version that was actually sent to review, compared and stored
+		// trimmed; a record bound to another version is replaced by what
+		// this round delivered, never silently rebound.
+		deliveredSpec = strings.TrimSpace(r.Spec)
+		if d.Spec != "" && d.SpecDigest == r.Review.Digest && deliveredSpec != d.Spec {
+			return errors.New("submission: the delivered plan does not match the plan recorded for the reviewed issue version; the recorded plan stays authoritative — request review carrying the recorded plan, or record the corrected plan first and review again")
+		}
+		d.Spec, d.SpecDigest = deliveredSpec, bind
+	} else if d.Spec != "" && d.SpecDigest == r.Review.Digest {
+		return errors.New("submission: the delivered result drops the plan recorded for the reviewed issue version; the recorded plan stays authoritative — request review carrying the recorded plan")
 	}
-	d.Delivery = &delivery{Policy: policy(pr), Review: r.Review, PR: p.PR{Branch: j.Branch, Head: r.Head, Base: base}, Evidence: r.Evidence, Spec: r.Spec, Summary: r.Summary, Pending: "publish", Authorized: !needsApproval}
+	d.Delivery = &delivery{Policy: policy(pr), Review: r.Review, PR: p.PR{Branch: j.Branch, Head: r.Head, Base: base}, Evidence: r.Evidence, Spec: deliveredSpec, Summary: r.Summary, Pending: "publish", Authorized: !needsApproval, IssueTitle: fresh.Title, IssueBody: fresh.Body}
 	d.Hold = "needs_input"
 	d.Detail = "Checking PR publication"
 	if e := d.save(ctx, pr, i.ID); e != nil {
@@ -145,9 +177,12 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 
 func validate(j p.Job, r p.Result) error {
 	v := r.Review
-	if v.Decision != "approve" || v.Digest != j.Digest || v.Base == "" || v.Head != r.Head || strings.TrimSpace(v.Message) == "" {
+	if v.Decision != "approve" || v.Digest == "" || v.Base == "" || v.Head != r.Head || strings.TrimSpace(v.Message) == "" {
 		return errors.New("submission: need independent approval for exact candidate, base and issue")
 	}
+	// The review's issue version is checked against the platform's current
+	// state after the fresh read below, so an edit after the claim never
+	// passes silently and a review never gets rewritten onto a newer version.
 	if j.Project.RequireSpec && strings.TrimSpace(r.Spec) == "" {
 		return errors.New("submission: required spec missing")
 	}
@@ -205,18 +240,84 @@ const (
 	issueEdited = "Issue 已更新。请对照最新需求检查任务分支，决定是否调整实现，已有成果可直接送审。"
 )
 
-// Keep the task branch, but never reuse approval of an earlier candidate.
+// reviewedVersion reconstructs the exact issue version a delivered round's
+// review bound to. A result that carries its worked version must pair with
+// Review.Digest byte for byte — anything else is a forged pairing the
+// Server refuses instead of delivering over an unverified version. Results
+// from older teams during a rolling upgrade carry no version; their digest
+// is still checked against the platform below.
+func reviewedVersion(id string, r p.Result) (p.Issue, error) {
+	if r.IssueTitle == "" && r.IssueBody == "" {
+		return p.Issue{}, nil
+	}
+	v := p.Issue{ID: id, Title: r.IssueTitle, Body: r.IssueBody}
+	if p.Digest(v) != r.Review.Digest {
+		return v, errors.New("submission: the delivered issue version does not match the reviewed version digest")
+	}
+	return v, nil
+}
+
+// liveProposal reports whether an open body correction still decides the
+// current acceptance basis: a proposal is live only while the platform
+// still holds the body version it was bound to. A proposal bound to another
+// version — or to none — expired when the body moved and cannot block a
+// delivery; "applying" is never expired here, because its write outcome
+// must be reconciled first.
+func liveProposal(d *decision, current p.Issue) bool {
+	if d.Proposal == nil {
+		return false
+	}
+	if d.Proposal.Status == "applying" {
+		return true
+	}
+	return d.Proposal.Base != "" && d.Proposal.Base == digest(current)
+}
+
+// Keep the task branch, keep the round's verifiable facts for the next
+// Lead and Reviewer, and never reuse approval of an earlier candidate.
 func returnToLead(ctx context.Context, pr p.Project, i p.Issue, d *decision, reason string) error {
+	keepRound(d, reason)
 	d.Delivery = nil
 	d.Hold = ""
 	d.Detail = reason
 	return d.save(ctx, pr, i.ID)
 }
 
-func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision) error {
-	if d.Proposal != nil && d.Proposal.Status == "applying" {
-		return errors.New("正文修改写入尚未核对完成，请先确认其结果再交付")
+// roundFromResult snapshots a finished round the Server refused to deliver:
+// its candidate, review, evidence and the exact issue version it was judged
+// against stay available to the next claim. The reviewed version comes from
+// the carried copy when the result has one; otherwise the claimed copy is
+// used only when the digests agree — an unknown body is never fabricated.
+func roundFromResult(r p.Result, reviewed, claimed p.Issue, reason string) *p.Handoff {
+	v := reviewed
+	if v.Title == "" && v.Body == "" {
+		if r.Review.Digest == digest(claimed) {
+			v = claimed
+		} else {
+			v = p.Issue{}
+		}
 	}
+	return &p.Handoff{Reason: reason, Digest: r.Review.Digest, Title: v.Title, Body: v.Body,
+		Head: r.Head, Base: r.Review.Base, Decision: r.Review.Decision, Message: r.Review.Message,
+		Evidence: r.Evidence, Summary: r.Summary}
+}
+
+// keepRound preserves a finished delivery round's facts — the issue version
+// it was reviewed against, the candidate, baseline, review conclusion and
+// verified evidence — so the next claim can judge what a requirement or
+// baseline change invalidated and what still applies. A snapshot never
+// authorizes anything: only a live d.Delivery can.
+func keepRound(d *decision, reason string) {
+	x := d.Delivery
+	if x == nil {
+		return
+	}
+	d.Handoff = &p.Handoff{Reason: reason, Digest: x.Review.Digest, Title: x.IssueTitle, Body: x.IssueBody,
+		Head: x.PR.Head, Base: x.PR.Base, Merged: x.PR.Merged,
+		Decision: x.Review.Decision, Message: x.Review.Message, Evidence: x.Evidence, Summary: x.Summary}
+}
+
+func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision) error {
 	x := d.Delivery
 	h := s.hosts[pr.Name]
 	if x.Policy != policy(pr) {
@@ -233,6 +334,19 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision)
 	if e != nil {
 		return e
 	}
+	// A correction still deciding the current basis pauses the merge; an
+	// unbound or expired one cannot decide it and releases the delivery.
+	if d.Proposal != nil {
+		if d.Proposal.Status == "applying" {
+			return errors.New("正文修改写入尚未核对完成，请先确认其结果再交付")
+		}
+		if liveProposal(d, fresh) {
+			return errors.New("正文修改提案待原提出人确认：请先在其确认入口接受或拒绝提案，再合入候选")
+		}
+		d.Proposal = nil
+	}
+	// The approval lands only over the exact version its review judged;
+	// anything else returns the round to the Lead with its facts preserved.
 	if digest(fresh) != x.Review.Digest {
 		return returnToLead(ctx, pr, i, d, issueEdited)
 	}
@@ -349,8 +463,10 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 			return s.afterMerge(ctx, pr, i, d)
 		}
 	}
-	if !actual.Merged && !actual.Closed && (x.Pending == "" || x.Pending == "publish") && digest(i) != x.Review.Digest {
-		return returnToLead(ctx, pr, i, d, issueEdited)
+	if !actual.Merged && !actual.Closed && (x.Pending == "" || x.Pending == "publish") {
+		if digest(i) != x.Review.Digest {
+			return returnToLead(ctx, pr, i, d, issueEdited)
+		}
 	}
 	switch x.Pending {
 	case "checks":

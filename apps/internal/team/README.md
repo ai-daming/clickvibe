@@ -34,8 +34,11 @@ continues from its pending changes. A merge conflict returns to the Lead for
 resolution by a Worker. The Lead can supply or update a required plan on
 assignment or review; each recorded plan is stored with the issue version it
 was written for, so a new Team taking over reads the same applicable plan, a
-plan predating a body edit is shown as superseded context only, and require_spec
-stays unsatisfied until a fresh plan is recorded. Repeated requests for
+plan predating a body edit — or carried without a matching version binding —
+is shown as superseded context only, and require_spec stays unsatisfied until a
+fresh plan is recorded. A finished delivery must carry exactly the plan recorded
+for the delivered issue version: a diverging or dropped plan is refused, and the
+delivery rebinds the record to the version it actually delivered. Repeated requests for
 evidence also go back to the Lead. There is no fixed turn count. Per-call
 timeouts and cancellation still apply.
 
@@ -75,9 +78,23 @@ only if the original text is longer.
 The Lead reads Issue comments before each turn. Use `cv_comment` to share progress
 or `cv_needs_input` to ask a question and wait. The Team keeps its claim and
 workspace, including during a Runner upgrade. While waiting it reads the Issue
-every 10 seconds without running a model. Only a new or edited user comment wakes
-the Lead. Before publishing a candidate or reporting no changes, the Lead gets
-another turn if new human input arrived. A comment alone cannot approve a merge.
+every 10 seconds without running a model. A new or edited user comment wakes
+the Lead, and so does an edit of the Issue itself on the platform. Before
+publishing a candidate or reporting no changes, the Lead gets another turn if
+new human input arrived. A comment alone cannot approve a merge.
+
+The Team binds every review and delivery to the issue version it actually works
+from. Before a review starts — and again before a no-changes report or while
+waiting for a human — it reads the platform's current issue. A forward checkbox
+tick is evidence only: the review proceeds and the Lead is told to check the new
+evidence. Any other change stops the attempt: the note shows the claimed version
+next to the current one, the Lead compares goal, acceptance and design, keeps
+what still applies, and an explicit re-request binds the next review to the
+adopted current version. The Server re-checks the same classification at
+delivery and merge: an evidence tick rebinds the record to the current version,
+a semantic change returns the round to the Lead with its facts preserved, and a
+delivery never proceeds while a body correction still awaits the proposer's
+decision.
 
 `cv_needs_input` may carry `proposed_title` and `proposed_body` to propose a
 concrete correction of the Issue body. The harness records the proposal on the
@@ -92,6 +109,17 @@ the Server re-checks it under its lock, so a proposal replaced on the same
 body version cannot be adopted through an older entry, and the generic action
 endpoint never decides proposals. A merged or closed issue takes no further
 body write: the decision refuses it and reports the real delivery state.
+
+When a round returns to the Lead — a semantic change, a correction arriving
+before the merge, or feedback on a waiting approval — its verifiable facts are
+kept for the next claim: the exact issue version it was judged against, the
+candidate and baseline, the review conclusion and the recorded evidence. The
+new Lead and Reviewer each read this previous-round record and judge for
+themselves what the change invalidated and what still applies; it never
+restores an expired approval, and Workers only receive their own assignment
+materials. Where a recorded plan disagrees with the current body, the prompts
+say plainly that the body decides acceptance: the Lead records a fresh plan
+before review and the Reviewer may return the work.
 
 The harness binds identity and revision. Reply-only turns allow discussion
 without a formal handoff. A role-specific handoff ends the turn and is processed

@@ -55,6 +55,23 @@ func openProposalID(t *testing.T, s *Server, pr p.Project, id string) string {
 	return prop.ID
 }
 
+// injectProposal records a proposal the way a live claim would have. It is
+// for gates whose product path can no longer create the coexistence state:
+// once a delivery exists the claim is over, so a leftover or undecidable
+// proposal can only be observed, never created.
+func injectProposal(t *testing.T, s *Server, pr p.Project, id, digest, body, status string) string {
+	t.Helper()
+	d, err := readDecision(t.Context(), pr, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Proposal = &proposal{Title: "work", Body: body, Reason: "验收方式改了", Base: digest, ID: token(), Status: status, At: s.now().UTC()}
+	if err := d.save(t.Context(), pr, id); err != nil {
+		t.Fatal(err)
+	}
+	return d.Proposal.ID
+}
+
 // adopt is the decision entry: it binds the action to the proposal token the
 // user confirmed, the way both channel entries do.
 func adopt(t *testing.T, s *Server, pr p.Project, id, digest, requestID string) error {
@@ -214,21 +231,18 @@ func TestBodyProposalDecisionRespectsHoldOwnership(t *testing.T) {
 // While a body write is unresolved the stale delivery paths stand down: no
 // running Finish may publish and no approval may land until the result is
 // checked; a confirmed correction returns the stale candidate to the Lead.
+// While a body write is unresolved, an approval must not land: the
+// candidate was judged against the old body. Confirming the write withdraws
+// the delivery, and the stale approval is refused again.
 func TestBodyProposalApplyingBlocksStaleFinishAndLand(t *testing.T) {
 	s, f, pr, _ := setup(t, true) // manual approval keeps the candidate at the hold
 	ctx := t.Context()
 	j, r := ready(t, s)
-	propose(t, s, j.Claim, j.Digest, "work", "changed body")
 	if err := s.Finish(ctx, j.Claim, r); err != nil || f.merges != 0 {
 		t.Fatalf("manual delivery must wait for approval: %v", err)
 	}
-	id := openProposalID(t, s, pr, j.Issue.ID)
-	f.loseEdit = true
-	f.failGetAfterEdit = true
-	if err := adopt(t, s, pr, j.Issue.ID, id, ""); err == nil {
-		t.Fatal("the first adopt must stay unresolved")
-	}
-	// The stale approval must not land while the write is unresolved.
+	id := injectProposal(t, s, pr, j.Issue.ID, j.Digest, "changed body", "applying")
+	// The unresolved write must block the approval from landing.
 	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "approve", Head: r.Head}); err == nil || !strings.Contains(err.Error(), "尚未核对完成") {
 		t.Fatalf("an unresolved body write must block approval: %v", err)
 	}
@@ -293,7 +307,6 @@ func TestBodyProposalPendingMergeKeepsReconciliation(t *testing.T) {
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, r := ready(t, s)
-	propose(t, s, j.Claim, j.Digest, "work", "new body")
 	f.loseAck = true              // the merge lands but its receipt is lost
 	f.failLookupOnceMerged = true // and the confirming lookup fails once
 	if err := s.Finish(ctx, j.Claim, r); err == nil || !strings.Contains(err.Error(), "merge") {
@@ -303,7 +316,9 @@ func TestBodyProposalPendingMergeKeepsReconciliation(t *testing.T) {
 	if d.Delivery == nil || d.Delivery.Pending != "merge" {
 		t.Fatalf("expected the unresolved merge record: %+v", d)
 	}
-	if err := adopt(t, s, pr, j.Issue.ID, d.Proposal.ID, ""); err == nil || !strings.Contains(err.Error(), "核对") {
+	// A leftover open correction cannot act while a delivery write is pending.
+	injectProposal(t, s, pr, j.Issue.ID, j.Digest, "new body", "")
+	if err := adopt(t, s, pr, j.Issue.ID, openProposalID(t, s, pr, j.Issue.ID), ""); err == nil || !strings.Contains(err.Error(), "核对") {
 		t.Fatalf("a pending write must block the correction: %v", err)
 	}
 	d, _ = readDecision(ctx, pr, j.Issue.ID)
@@ -569,8 +584,6 @@ func TestBodyProposalAfterMergeReportsHonestly(t *testing.T) {
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, r := ready(t, s)
-	propose(t, s, j.Claim, j.Digest, "work", "corrected record")
-	id := openProposalID(t, s, pr, j.Issue.ID)
 	// Auto-approved delivery: Finish publishes, reviews, merges and closes.
 	if err := s.Finish(ctx, j.Claim, r); err != nil {
 		t.Fatal(err)
@@ -578,6 +591,8 @@ func TestBodyProposalAfterMergeReportsHonestly(t *testing.T) {
 	if f.merges != 1 || f.closes != 1 {
 		t.Fatalf("merges=%d closes=%d", f.merges, f.closes)
 	}
+	// A correction that arrives only after the merge can never apply.
+	id := injectProposal(t, s, pr, j.Issue.ID, j.Digest, "corrected record", "")
 	before, _ := f.Get(ctx, j.Issue.ID)
 	if err := adopt(t, s, pr, j.Issue.ID, id, "card-1"); err == nil ||
 		!strings.Contains(err.Error(), "已合入交付") || !strings.Contains(err.Error(), "不再接受新的正文写入") || !strings.Contains(err.Error(), "不会重新交付") {
@@ -700,7 +715,6 @@ func TestBodyProposalInvalidatesPendingApproval(t *testing.T) {
 	s, f, pr, _ := setup(t, true) // manual approval
 	ctx := t.Context()
 	j, r := ready(t, s)
-	propose(t, s, j.Claim, j.Digest, "work", "body approved against is gone")
 	if err := s.Finish(ctx, j.Claim, r); err != nil || f.merges != 0 {
 		t.Fatalf("manual delivery must wait for approval: %v", err)
 	}
@@ -708,13 +722,20 @@ func TestBodyProposalInvalidatesPendingApproval(t *testing.T) {
 	if d.Hold != "approval" || d.Delivery == nil {
 		t.Fatalf("expected the approval hold: %+v", d)
 	}
-	// The claim is over; the recorded proposal is still decidable.
-	if err := adopt(t, s, pr, j.Issue.ID, d.Proposal.ID, "web-adopt-3"); err != nil {
+	// The claim is over, so the leftover proposal is decidable but never
+	// creatable through the claim again; injecting mirrors that state.
+	injectProposal(t, s, pr, j.Issue.ID, j.Digest, "body approved against is gone", "")
+	id := openProposalID(t, s, pr, j.Issue.ID)
+	if err := adopt(t, s, pr, j.Issue.ID, id, "web-adopt-3"); err != nil {
 		t.Fatal(err)
 	}
 	d, _ = readDecision(ctx, pr, j.Issue.ID)
 	if d.Delivery != nil || d.Hold != "" || !strings.Contains(d.Detail, "重新检查、评审并送审") {
 		t.Fatalf("the approval must be dropped with the old body: %+v", d)
+	}
+	// The corrected round's facts stay available to the next claim.
+	if d.Handoff == nil || d.Handoff.Head != r.Head || d.Handoff.Body != "goal" || d.Handoff.Decision != "approve" {
+		t.Fatalf("the withdrawn round must be handed over: %+v", d.Handoff)
 	}
 	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "approve", Head: r.Head}); err == nil {
 		t.Fatal("the withdrawn approval must not land anything")
