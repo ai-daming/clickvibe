@@ -18,6 +18,7 @@ type fixture struct {
 	issues                  []p.Issue
 	base                    string
 	pr                      p.PR
+	publishedIssue          p.Issue // issue payload the last Publish received
 	merges, records, closes int
 	loseAck, failMerge      bool
 	// failLookupOnceMerged makes exactly one Lookup fail after a merge has
@@ -63,6 +64,7 @@ func (f *fixture) Lookup(context.Context, string, string) (p.PR, error) {
 	return f.pr, nil
 }
 func (f *fixture) Publish(_ context.Context, i p.Issue, b, h, a, s string) (p.PR, error) {
+	f.publishedIssue = i
 	f.pr = p.PR{ID: "pr", Head: h, Base: a, Branch: b}
 	return f.pr, nil
 }

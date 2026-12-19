@@ -54,6 +54,9 @@ func (t *team) observeIssue(ctx context.Context) (bool, error) {
 	// A plan recorded for the earlier version no longer counts as current:
 	// only an exact binding to the adopted version may satisfy require_spec.
 	t.priorSpec, t.spec = spec, ""
+	// The adopted version voids the standing approval at this moment, so
+	// restoring the earlier text later cannot revive it.
+	t.invalidateApproval()
 	t.mu.Unlock()
 	t.note("lead", issueChangedNote(claimed, fresh))
 	return true, nil
