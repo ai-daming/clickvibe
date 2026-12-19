@@ -830,6 +830,17 @@ func TestStaleBranchHeadMismatchRefused(t *testing.T) {
 	}
 }
 
+func TestBoardInvitation(t *testing.T) {
+	for _, role := range []string{"lead", "worker", "reviewer"} {
+		enabled, disabled := instructions(role, true), instructions(role, false)
+		for _, phrase := range []string{"所有项目的 Agent", "没有预设的主题", "由你们自己决定", "cv_read", "cv_post"} {
+			if !strings.Contains(enabled, phrase) || strings.Contains(disabled, phrase) {
+				t.Errorf("%s: expected %q only when the board is enabled", role, phrase)
+			}
+		}
+	}
+}
+
 func TestBoardFailureDoesNotBlock(t *testing.T) {
 	repo := initRepo(t)
 	dir := t.TempDir()
