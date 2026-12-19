@@ -29,7 +29,7 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 			case "assignments":
 				props[key] = map[string]any{"type": "array", "minItems": 1, "items": map[string]any{
 					"type": "object", "additionalProperties": false, "required": []string{"id", "task"},
-					"properties": map[string]any{"id": map[string]string{"type": "string"}, "task": map[string]string{"type": "string"}}}}
+					"properties": map[string]any{"id": map[string]string{"type": "string"}, "task": map[string]string{"type": "string"}, "specialist": map[string]string{"type": "string"}}}}
 			case "offset":
 				props[key] = map[string]any{"type": "integer"}
 			case "limit":
@@ -63,7 +63,7 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 	}
 	switch role {
 	case "lead":
-		add("assign", "Delegate tasks to one or more workers in isolated checkouts. Supply the plan in spec if the project requires it.", "assignments", "spec?")
+		add("assign", "Delegate tasks to one or more workers in isolated checkouts. Each assignment needs a unique member ID and a task; a new member may also name an available specialist definition by ID in specialist (members of one specialty are distinguished by their IDs). Supply the plan in spec if the project requires it.", "assignments", "spec?")
 		add("stop", "Stop a worker and withdraw its unintegrated result. Integrated code stays.", "to", "summary?")
 		add("wait", "Wait for a message or a worker result.")
 		add("integrate", "Refresh the target branch and merge finished work. Select worker IDs, omit integrate for all finished work, or pass [] to sync only.", "integrate?")
@@ -295,15 +295,22 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			op.To = "review"
 		}
 		t.mu.Lock()
-		valid := op.To == "review" || t.members[op.To] != nil
+		target := t.members[op.To]
+		valid := op.To == "review" || target != nil
+		stopped := target != nil && target.stopped
 		t.mu.Unlock()
 		if !valid || op.To == m.id {
 			return "", fmt.Errorf("unknown teammate or self")
 		}
+		if stopped {
+			return "", stoppedMemberMsg(op.To)
+		}
 		if s.reply {
-			t.queueMessage(s.ctx, m.id, op.To, op.Message)
-		} else {
-			t.deliver(s.ctx, m.id, op.To, op.Message)
+			if err := t.queueMessage(s.ctx, m.id, op.To, op.Message); err != nil {
+				return "", err
+			}
+		} else if err := t.deliver(s.ctx, m.id, op.To, op.Message); err != nil {
+			return "", err
 		}
 		return "Message sent. Check your inbox for replies.", nil
 	case "comment":
@@ -319,14 +326,19 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 
 func (t *team) roster() string {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	lines := []string{fmt.Sprintf("lead (lead), review (reviewer), workers active: %d, capacity: %d", t.active, t.models.MaxWorkers)}
 	for _, id := range t.order {
-		state := "idle"
-		if t.busy[id] {
-			state = "working"
+		m := t.members[id]
+		spec := ""
+		if m != nil && m.prof != nil {
+			spec = ", specialist " + m.prof.def.ID
 		}
-		lines = append(lines, fmt.Sprintf("%s (worker, %s)", id, state))
+		lines = append(lines, fmt.Sprintf("%s (worker, %s%s)", id, memberState(m, t.busy[id]), spec))
+	}
+	t.mu.Unlock()
+	if defs := specialistList(t.models); len(defs) > 0 {
+		lines = append(lines, "available specialists:")
+		lines = append(lines, defs...)
 	}
 	return strings.Join(lines, "\n")
 }

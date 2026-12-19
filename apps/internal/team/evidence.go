@@ -7,17 +7,23 @@ import (
 	"time"
 )
 
-// adoptedLine renders one integrated worker contribution for the reviewer and
-// the final evidence. It names the source and flags the summary as
-// self-reported so a worker's own claim is never presented as team-verified
-// fact.
+// adoptedLine renders one integrated worker contribution for the reviewer,
+// the final evidence and the adoption log. It names the source and flags the
+// summary as self-reported so a worker's own claim is never presented as
+// team-verified fact. A commit-free result — a report, investigation or
+// verification delivered without Git commits — records "commits none", so
+// its adoption stays queryable like any code result.
 func adoptedLine(r workResult) string {
 	var shas []string
 	for _, c := range r.commits {
 		shas = append(shas, short(c))
 	}
+	commits := strings.Join(shas, " ")
+	if commits == "" {
+		commits = "none"
+	}
 	return fmt.Sprintf("worker %s (self-reported summary, commits %s, based on %s): %s",
-		r.id, strings.Join(shas, " "), short(r.base), r.summary)
+		r.id, commits, short(r.base), r.summary)
 }
 
 // workerEvidence returns the evidence lines for worker contributions the Lead
