@@ -20,19 +20,19 @@ ClickVibe Issue 契约(docs/issue-contract.md)。正文是验收依据:只写已
 - <本次要达成的清晰交付目标>
 
 ## Non-goals
-- <明确不在本次范围内的事项>
+- <明确排除的事项；未确认是否排除的标 unknown>
 
 ## Architecture & Technical Constraints
 <!-- 若不涉及跨模块/Schema/协议/状态机/外部调用/核心不变量，直接写：Architecture impact: none -->
 - **Architecture impact**: <影响及其约束锚点 | none | unknown>
 - **Design / Module Anchors**: <关联设计文档章节、涉及包路径、必须复用的既有字段/组件>
-- **Invariants**: <不可违背的工程红线与状态机不变量；无则写 None>
-- **External I/O & Failure Contract**: <外部调用所属阶段边界、读写重试红线、失败时脱敏根因与合法恢复指令；不涉及外部调用则写 None>
+- **Invariants**: <项目自身不可违背的工程约束与状态机不变量；无则写 None>
+- **External I/O & Failure Contract**: <项目自身外部调用的边界与必要约束、失败时的可诊断性与提示要求；不涉及外部调用则写 None>
 - **Contract & Compatibility**: <Schema / API / CLI / 配置变更及迁移兼容要求；无则写 None>
 
 ## Acceptance Criteria
-- [ ] <在已确认的场景下，执行什么操作后，应能观察到什么结果>
-<!-- 涉及外部调用或人工介入流程时至少一条 Failure Path：失败时错误可诊断、提示明确 -->
+- [ ] <在已确认的场景下，应能观察到提出人确认的结果，并附可观察证据>
+<!-- 结果沿用提出人已确认的说法，补全必要的场景与可观察证据即可，结果本身不补写；一个符合原意的方案不因其他可选行为不同而被拒收。涉及外部调用或人工介入流程时至少一条 Failure Path：失败时错误可诊断、提示明确 -->
 
 ## Verification
 - <写给独立 Reviewer 的验证指引：需覆盖的验收场景、预期结果与判断依据（含失败路径）；用户指定了验证方法或命令时如实保留，未指定时不代为指定>
