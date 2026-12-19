@@ -108,13 +108,13 @@ func TestLeadSeesAdditionAfterWorkerReturns(t *testing.T) {
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/with-feedback"
-	lead := fakeModel(t, dir, "lead", `if [ "$n" -gt 2 ]; then test "$(grep -c 'keep both changes' "$d.in-$n.md")" = 1 || exit 13; fi`, []string{
+	lead := fakeModel(t, dir, "lead", `if [ "$n" -gt 2 ]; then test "$(grep -c '\[user pm\] keep both changes' "$d.in-$n.md")" = 1 || exit 13; fi`, []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"first","task":"make initial change"}]}}`,
 		`{"name":"cv_needs_input","arguments":{"summary":"Which edits remain?"}}`,
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"more","task":"implement addition"}]}}`,
+		`{"name":"cv_assign","arguments":{"assignments":[{"id":"more","task":"implement addition and keep both changes"}]}}`,
 		`{"name":"cv_review","arguments":{}}`,
 	})
-	worker := fakeModel(t, dir, "worker", `if [ "$n" = 2 ]; then grep -q 'keep both changes' "$d.in-2.md" || exit 14; fi
+	worker := fakeModel(t, dir, "worker", `if [ "$n" = 2 ]; then grep -q 'keep both changes' "$d.in-2.md" || exit 14; grep -q 'Feedback:' "$d.in-2.md" && exit 16; fi
 echo yes > "$n.txt"`, []string{
 		`{"name":"cv_done","arguments":{"summary":"first"}}`,
 		`{"name":"cv_done","arguments":{"summary":"more"}}`,
@@ -291,7 +291,7 @@ func TestAwaitReply(t *testing.T) {
 		sink := &pollSink{memSink: memSink{repo: "r"}}
 		sink.comments = []p.Comment{{ID: "u1", Role: "user", Text: "already there"}}
 		tm := &team{sink: sink, seen: map[string]string{}, inbox: map[string][]msg{}}
-		if err := tm.awaitReply(t.Context()); err != nil {
+		if _, err := tm.awaitReply(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		if sink.reads != 1 {
@@ -302,7 +302,7 @@ func TestAwaitReply(t *testing.T) {
 		sink2 := &pollSink{memSink: memSink{repo: "r"}}
 		tm2 := &team{sink: sink2, seen: map[string]string{}, inbox: map[string][]msg{}}
 		done := make(chan error, 1)
-		go func() { done <- tm2.awaitReply(context.Background()) }()
+		go func() { _, err := tm2.awaitReply(context.Background()); done <- err }()
 		time.Sleep(commentPoll / 2)
 		sink2.mu.Lock()
 		sink2.comments = append(sink2.comments, p.Comment{ID: "q1", Role: "lead", Text: "?"}, p.Comment{ID: "a1", Role: "assistant", Text: "thinking"})
@@ -331,7 +331,7 @@ func TestAwaitReplyReadFailures(t *testing.T) {
 		sink := &pollSink{memSink: memSink{repo: "r"}, fail: 4}
 		tm := &team{sink: sink, seen: map[string]string{}, inbox: map[string][]msg{}}
 		done := make(chan error, 1)
-		go func() { done <- tm.awaitReply(context.Background()) }()
+		go func() { _, err := tm.awaitReply(context.Background()); done <- err }()
 		time.Sleep(5 * commentPoll) // virtual time spans the failing reads
 		sink.mu.Lock()
 		sink.comments = append(sink.comments, p.Comment{ID: "u1", Role: "user", Text: "answer"})
@@ -348,7 +348,7 @@ func TestAwaitReplyReadFailures(t *testing.T) {
 			}
 		}
 		gone := &memSink{repo: "r", readCanceled: true}
-		if err := (&team{sink: gone}).awaitReply(t.Context()); !errors.Is(err, context.Canceled) {
+		if _, err := (&team{sink: gone}).awaitReply(t.Context()); !errors.Is(err, context.Canceled) {
 			t.Fatal("canceled channel must return immediately", err)
 		}
 	})

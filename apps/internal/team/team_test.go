@@ -114,8 +114,13 @@ type memSink struct {
 	readBase     func() (string, error)
 	mu           sync.Mutex
 	events       []protocol.Event
-	failOn       int  // if >0, return error on the n-th log call
-	boardErr     bool // if true, Board always fails
+	failOn       int                 // if >0, return error on the n-th log call
+	boardErr     bool                // if true, Board always fails
+	specErr      bool                // if true, Spec always fails
+	specs        []string            // recorded specs, in order
+	specVersions []string            // the issue digest each spec was recorded against, in order
+	proposals    []protocol.Proposal // recorded body proposals, in order
+	proposeErr   bool                // if true, Propose always fails
 	calls        int
 	comments     []protocol.Comment                                   // posted comments, in order
 	onComment    func(c protocol.Comment) error                       // optional hook when the team posts a comment
@@ -123,6 +128,37 @@ type memSink struct {
 	onRead       func(n int)                                          // optional hook on each Comments read
 	reads        int
 	readCanceled bool // if true, Comments returns context.Canceled (simulates the channel going away after a question)
+	// issue is served as the platform's current issue state; nil (the
+	// default) reports the state unavailable so runs without a fixture skip
+	// their version checks.
+	issue    *protocol.Issue
+	issueErr error
+}
+
+// Spec records the Lead's implementation plan on the claim together with
+// the issue digest the Lead saw, the way the execution API persists it into
+// the issue's decision ref.
+func (s *memSink) Spec(_ context.Context, digest, spec string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.specErr {
+		return fmt.Errorf("decision ref unavailable")
+	}
+	s.specs = append(s.specs, spec)
+	s.specVersions = append(s.specVersions, digest)
+	return nil
+}
+
+// Propose records the Lead's body proposal the way the execution API
+// persists it into the issue's decision ref.
+func (s *memSink) Propose(_ context.Context, prop protocol.Proposal) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.proposeErr {
+		return fmt.Errorf("decision ref unavailable")
+	}
+	s.proposals = append(s.proposals, prop)
+	return nil
 }
 
 func (s *memSink) Base(ctx context.Context) (string, error) {
@@ -130,6 +166,20 @@ func (s *memSink) Base(ctx context.Context) (string, error) {
 		return s.readBase()
 	}
 	return revParse(ctx, s.repo, "refs/heads/main")
+}
+
+// Issue serves the platform's current issue state for the Team's version
+// checks. The default reports the state unavailable.
+func (s *memSink) Issue(_ context.Context) (protocol.Issue, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.issueErr != nil {
+		return protocol.Issue{}, s.issueErr
+	}
+	if s.issue == nil {
+		return protocol.Issue{}, protocol.ErrIssueUnavailable
+	}
+	return *s.issue, nil
 }
 
 func (s *memSink) Log(_ context.Context, e protocol.Event) error {

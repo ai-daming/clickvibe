@@ -457,6 +457,8 @@ func (e *Engine) Act(ctx context.Context, a protocol.Action) error {
 func validAction(a protocol.Action) error {
 	switch a.Action {
 	case "reply", "approve", "pause", "resume", "cancel", "partial":
+	case "adopt_body", "reject_body":
+		return fmt.Errorf("正文修改须由原提出人通过工单确认入口处理")
 	default:
 		return fmt.Errorf("未知操作 %q", a.Action)
 	}

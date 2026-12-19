@@ -164,8 +164,11 @@ func (s *Server) Logs(ctx context.Context, name, id string) ([]p.Event, error) {
 // Keep the human instruction even if its subsequent external effect fails.
 func (s *Server) audit(a p.Action) error {
 	e := p.Event{ID: token(), Project: a.Project, Issue: a.Issue, Role: "human", Agent: "operator", Kind: a.Action, Time: s.now().UTC().Format(time.RFC3339Nano), Text: a.Text}
-	if a.Action == "approve" {
+	switch a.Action {
+	case "approve":
 		e.Text = a.Head
+	case "adopt_body", "reject_body":
+		e.Text = a.Digest // the proposal version the decision was bound to
 	}
 	return record(s.logdir(a.Project, a.Issue), e.ID, e)
 }

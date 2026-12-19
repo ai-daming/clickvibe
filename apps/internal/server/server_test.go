@@ -18,12 +18,31 @@ type fixture struct {
 	issues                  []p.Issue
 	base                    string
 	pr                      p.PR
+	publishedIssue          p.Issue // issue payload the last Publish received
 	merges, records, closes int
 	loseAck, failMerge      bool
+	// failLookupOnceMerged makes exactly one Lookup fail after a merge has
+	// landed: the write succeeded but its confirmation read is lost.
+	failLookupOnceMerged bool
+	// Body-edit injection: loseEdit reports failure after the write landed;
+	// failGet makes the next n Get reads fail; failGetAfterEdit makes the
+	// first read after a landed write fail (an unresolved outcome).
+	edits            int
+	loseEdit         bool
+	failGet          int
+	failGetAfterEdit bool
 }
 
 func (f *fixture) List(context.Context) ([]p.Issue, error) { return f.issues, nil }
 func (f *fixture) Get(_ context.Context, id string) (p.Issue, error) {
+	if f.failGet > 0 {
+		f.failGet--
+		return p.Issue{}, errors.New("read lost")
+	}
+	if f.failGetAfterEdit && f.edits > 0 {
+		f.failGetAfterEdit = false
+		return p.Issue{}, errors.New("read lost")
+	}
 	for _, i := range f.issues {
 		if i.ID == id {
 			return i, nil
@@ -36,9 +55,16 @@ func (f *fixture) Create(_ context.Context, t, b, k string) (p.Issue, error) {
 	f.issues = append(f.issues, i)
 	return i, nil
 }
-func (f *fixture) Base(context.Context) (string, error)                 { return f.base, nil }
-func (f *fixture) Lookup(context.Context, string, string) (p.PR, error) { return f.pr, nil }
+func (f *fixture) Base(context.Context) (string, error) { return f.base, nil }
+func (f *fixture) Lookup(context.Context, string, string) (p.PR, error) {
+	if f.failLookupOnceMerged && f.pr.Merged {
+		f.failLookupOnceMerged = false
+		return p.PR{}, errors.New("lookup lost")
+	}
+	return f.pr, nil
+}
 func (f *fixture) Publish(_ context.Context, i p.Issue, b, h, a, s string) (p.PR, error) {
+	f.publishedIssue = i
 	f.pr = p.PR{ID: "pr", Head: h, Base: a, Branch: b}
 	return f.pr, nil
 }

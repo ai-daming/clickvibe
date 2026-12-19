@@ -1072,3 +1072,46 @@ func TestMergeAdvancedTargetBeforeWrite(t *testing.T) {
 		})
 	}
 }
+
+// UpdateBody writes the confirmed correction and treats its own read-back as
+// the receipt: a lost CLI return after a visible write succeeds, and a write
+// that never landed is an error — never a second write.
+func TestUpdateBody(t *testing.T) {
+	view := func(title, body string) fakeRule {
+		return fakeRule{"issue view 7 --repo acme/demo --json number,title,body,url,state,labels*", "0",
+			`{"number":7,"title":"` + title + `","body":"` + body + `","url":"https://github.com/acme/demo/issues/7","state":"OPEN","labels":[{"name":"clickvibe"}]}` + "\\n", ""}
+	}
+	newBody := "corrected goal"
+	t.Run("write confirmed by read-back", func(t *testing.T) {
+		fakeBin(t, append(authRules(),
+			fakeRule{"issue edit 7 --repo acme/demo --title* --body*", "0", "", ""},
+			view("corrected title", newBody),
+		)...)
+		h := mustOpen(t, testProject(t))
+		got, err := h.UpdateBody(context.Background(), "7", "corrected title", newBody)
+		if err != nil || got.Title != "corrected title" || got.Body != newBody {
+			t.Fatalf("UpdateBody = %+v, %v", got, err)
+		}
+	})
+	t.Run("lost receipt after a landed write", func(t *testing.T) {
+		fakeBin(t, append(authRules(),
+			fakeRule{"issue edit 7 --repo acme/demo --title* --body*", "1", "", "gh: connection reset"},
+			view("corrected title", newBody),
+		)...)
+		h := mustOpen(t, testProject(t))
+		got, err := h.UpdateBody(context.Background(), "7", "corrected title", newBody)
+		if err != nil || got.Body != newBody {
+			t.Fatalf("a landed write with a lost receipt must succeed: %+v, %v", got, err)
+		}
+	})
+	t.Run("write never landed", func(t *testing.T) {
+		fakeBin(t, append(authRules(),
+			fakeRule{"issue edit 7 --repo acme/demo --title* --body*", "1", "", "gh: connection reset"},
+			view("old title", "old body"),
+		)...)
+		h := mustOpen(t, testProject(t))
+		if _, err := h.UpdateBody(context.Background(), "7", "corrected title", newBody); err == nil {
+			t.Fatal("an unresolved edit must be an error for the caller to reconcile")
+		}
+	})
+}

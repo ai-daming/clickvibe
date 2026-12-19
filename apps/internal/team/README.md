@@ -56,8 +56,15 @@ reviving a stopped member under the same ID runs the new task with its frozen
 identity, isolated from the stopped round's messages and history. A merge
 conflict returns to the Lead for
 resolution by a Worker. The Lead can supply or update a required plan on
-assignment or review. Repeated requests for evidence also go back to the Lead.
-There is no fixed turn count. Per-call timeouts and cancellation still apply.
+assignment or review; each recorded plan is stored with the issue version it
+was written for, so a new Team taking over reads the same applicable plan, a
+plan predating a body edit — or carried without a matching version binding —
+is shown as superseded context only, and require_spec stays unsatisfied until a
+fresh plan is recorded. A finished delivery must carry exactly the plan recorded
+for the delivered issue version: a diverging or dropped plan is refused, and the
+delivery rebinds the record to the version it actually delivered. Repeated requests for
+evidence also go back to the Lead. There is no fixed turn count. Per-call
+timeouts and cancellation still apply.
 
 | Caller | Available tools |
 | --- | --- |
@@ -95,9 +102,76 @@ only if the original text is longer.
 The Lead reads Issue comments before each turn. Use `cv_comment` to share progress
 or `cv_needs_input` to ask a question and wait. The Team keeps its claim and
 workspace, including during a Runner upgrade. While waiting it reads the Issue
-every 10 seconds without running a model. Only a new or edited user comment wakes
-the Lead. Before publishing a candidate or reporting no changes, the Lead gets
-another turn if new human input arrived. A comment alone cannot approve a merge.
+every 10 seconds without running a model. A new or edited user comment wakes
+the Lead, and so does an edit of the Issue itself on the platform. Before
+publishing a candidate or reporting no changes, the Lead gets another turn if
+new human input arrived. A comment alone cannot approve a merge.
+
+The Team binds every review and delivery to the issue version it actually works
+from. Before a review starts — and again before a no-changes report or while
+waiting for a human — it reads the platform's current issue. Any platform edit
+is adopted and reported to the Lead with the claimed version next to the
+current one, and the program never classifies the change, so a checkbox tick is
+judged like any other edit. The Lead and the independent Reviewer compare
+goal, acceptance and design themselves and keep the work and evidence that
+still apply. An evidence addition then calls for checking only the new
+evidence, never a whole-order redo, and an explicit re-request binds the next
+review to the adopted current version. The Lead judges a fresh comment from
+context: a pure progress inquiry needs no rework, and `cv_review` with
+carry=true then repeats the reviewer's standing approval of the unchanged
+candidate without re-running checks or the review; the program honours it only
+while the candidate, its baseline, the issue version, the recorded plan, the
+check set and the integrated work are all unchanged, so a real change request
+still gets new work and a fresh review. Such a standing approval exists only
+when publication was stopped by the very last comment alone: an approve of a
+partial round — other work still active or unintegrated — never stands, and
+once the round moves (a new candidate or target, more adopted work, an adopted
+version or plan change) the approval is voided at that moment, so restoring
+the earlier values afterwards cannot revive it. Starting any formal review
+destroys the earlier approval for good, even when that review's checks fail
+or its reviewer turn errors. Using carry consumes the approval and keeps it
+only when the carry itself is interrupted by a new comment. On an explicit
+re-request without carry, checks that already passed on the same candidate at
+the same baseline and issue version are reused instead of mechanically
+re-run — also after newly adopted evidence-only results, whose adoption never
+changes the candidate — while the Reviewer re-judges with the earlier finding
+and the new evidence. At the
+delivery and merge gate the round must carry the exact issue version its
+review judged and that version must still be current. Any drift preserves the
+prior candidate, evidence and judgments and returns the round to the Lead.
+The independent review and the approval must match the version exactly, and a
+delivery never proceeds while a body correction still awaits the proposer's
+decision.
+
+`cv_needs_input` may carry `proposed_title` and `proposed_body` to propose a
+concrete correction of the Issue body. The harness records the proposal on the
+Server, bound to the claimed issue version, before posting the question; the
+original proposer then accepts or rejects it through an explicit confirmation
+entry (Web 工单 or the Feishu proposal card). Only that confirmation changes the
+body — replies, progress questions and model claims never do. After a confirmed
+adoption the Server applies the change as the single writer, verifies it by
+reading back, and everything bound to the old body (review, approval, recorded
+plan) stops applying. Each decision names the proposal's own version token and
+the Server re-checks it under its lock, so a proposal replaced on the same
+body version cannot be adopted through an older entry, and the generic action
+endpoint never decides proposals. A merged or closed issue takes no further
+body write: the decision refuses it and reports the real delivery state.
+
+When a round returns to the Lead — a version drift, a correction arriving
+before the merge, feedback on a waiting approval, or a comment the Team never
+saw before the delivery gate — its verifiable facts are kept for the next
+claim: the exact issue version it was judged against, the candidate and
+baseline, the review conclusion and the recorded evidence. The carried issue
+version is always verified against the review digest, and a comment the Team
+never saw additionally has the task branch read back: a branch that no longer
+holds the candidate is a conflict, reported with its bounded cause instead of
+a snapshot that would record an unverifiable head. The new Lead and
+Reviewer each read this previous-round record together with the unread
+comment and judge for themselves what the change invalidated and what still
+applies; it never restores an expired approval, and Workers only receive
+their own assignment materials. Where a recorded plan disagrees with the
+current body, the prompts say plainly that the body decides acceptance: the
+Lead records a fresh plan before review and the Reviewer may return the work.
 
 The harness binds identity and revision. Reply-only turns allow discussion
 without a formal handoff. A role-specific handoff ends the turn and is processed

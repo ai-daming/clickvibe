@@ -22,6 +22,19 @@ func FeedbackDigest(s string) string {
 // before attempting the write. Never use it for an ambiguous write.
 var ErrBaseChanged = errors.New("target branch advanced")
 
+// ErrIssueUnavailable reports that a sink cannot serve the platform's
+// current issue state — a server older than the issue endpoint during a
+// rolling upgrade. The Team then relies on delivery-time verification.
+var ErrIssueUnavailable = errors.New("issue state unavailable")
+
+// Digest identifies the exact version of an issue: its ID, title and body.
+// The Server binds claims, recorded plans, reviews and proposals to it, and
+// the Team compares it against the platform's current state.
+func Digest(i Issue) string {
+	sum := sha256.Sum256([]byte(i.ID + "\x00" + i.Title + "\x00" + i.Body))
+	return hex.EncodeToString(sum[:])
+}
+
 // A profile is optional. Team-local names alone never establish a shared identity.
 type Profile struct {
 	ID          string `json:"id"`
@@ -197,6 +210,21 @@ type Review struct {
 	Base     string `json:"base"`
 	Digest   string `json:"digest"`
 }
+
+// Proposal is the Lead's proposed correction of an Issue body, bound to the
+// issue digest it was written against. The body only changes after the
+// original proposer explicitly accepts it through a channel's confirmation
+// entry; no words in comments or chat can confirm it. ID is the proposal's
+// own version token: a proposal replaced on the same issue version gets a
+// new one, so an entry bound to an older proposal can never act on the
+// replacement.
+type Proposal struct {
+	Title  string `json:"title"`
+	Body   string `json:"body"`
+	Reason string `json:"reason,omitempty"`
+	Digest string `json:"digest"`       // issue digest the proposal is bound to
+	ID     string `json:"id,omitempty"` // proposal version token, set by the Server
+}
 type Job struct {
 	ArtifactDir string  `json:"artifact_dir,omitempty"` // shared host, permanent issue outputs
 	PriorPR     PR      `json:"prior_pr"`               // read at claim, independent of the local candidate branch
@@ -207,8 +235,38 @@ type Job struct {
 	Base        string  `json:"base"`           // SHA
 	Head        string  `json:"head,omitempty"` // last saved SHA, may be empty
 	Digest      string  `json:"digest"`
-	Feedback    string  `json:"-"` // In-process rendering only. A Team reads the Issue before its first turn.
-	Board       bool    `json:"board"`
+	// Spec is the implementation plan recorded for the issue version Digest
+	// identifies. SpecDigest is the issue digest the plan was recorded
+	// against; a mismatch means the plan predates the current body and is
+	// handed over as superseded context only. A missing digest is never
+	// applicable either: only an exact match counts.
+	Spec       string `json:"spec,omitempty"`
+	SpecDigest string `json:"spec_digest,omitempty"`
+	// Handoff is the previous delivery round's verifiable context for this
+	// issue, kept across claims: the round's issue version, candidate,
+	// baseline, review conclusion and evidence. Lead and Reviewer read it to
+	// judge what a change invalidated and what still applies; Workers only
+	// receive their own assignment materials. A handoff never revives an
+	// expired approval.
+	Handoff  *Handoff `json:"handoff,omitempty"`
+	Feedback string   `json:"-"` // In-process rendering only. A Team reads the Issue before its first turn.
+	Board    bool     `json:"board"`
+}
+
+// Handoff carries one finished delivery round's facts to the next claim.
+// It is context for independent judgment, never an authorization.
+type Handoff struct {
+	Reason   string `json:"reason,omitempty"`   // why the round returned to the Lead
+	Digest   string `json:"digest,omitempty"`   // issue version the round was reviewed against
+	Title    string `json:"title,omitempty"`    // issue title of that version
+	Body     string `json:"body,omitempty"`     // issue body of that version
+	Head     string `json:"head,omitempty"`     // delivered candidate
+	Base     string `json:"base,omitempty"`     // target baseline it was built on
+	Merged   bool   `json:"merged,omitempty"`   // whether that candidate was already merged
+	Decision string `json:"decision,omitempty"` // independent review decision
+	Message  string `json:"message,omitempty"`  // reviewer conclusion
+	Evidence string `json:"evidence,omitempty"` // verified facts of the round
+	Summary  string `json:"summary,omitempty"`  // delivery summary
 }
 type Event struct {
 	Profile *Profile `json:"profile,omitempty"`
@@ -230,6 +288,13 @@ type Result struct {
 	Evidence       string `json:"evidence,omitempty"`
 	Spec           string `json:"spec,omitempty"`
 	FeedbackDigest string `json:"feedback_digest,omitempty"`
+	// IssueTitle and IssueBody carry the exact issue version this run's
+	// review judged, so the Server can verify the review's digest pairing
+	// instead of trusting it, and a returned round hands over the version
+	// it was actually judged against. Older results without them are still
+	// checked against the platform's current version.
+	IssueTitle string `json:"issue_title,omitempty"`
+	IssueBody  string `json:"issue_body,omitempty"`
 }
 
 const (
@@ -309,9 +374,32 @@ type Host interface {
 type Sink interface {
 	Base(context.Context) (string, error)
 	Comments(context.Context) ([]Comment, error)
+	// Issue reads the issue as the platform holds it right now, so the Team
+	// can detect an edit that arrived after the claim. Sinks that cannot
+	// serve it return ErrIssueUnavailable; delivery-time checks stay
+	// authoritative then.
+	Issue(context.Context) (Issue, error)
 	Comment(context.Context, Comment) error
+	// Spec persists the Lead's implementation plan for the issue version
+	// digest identifies — the exact version the Lead actually saw. The
+	// Server accepts it only while that version is the platform's current
+	// one. A failed write must stop the run: an unpersisted plan would
+	// silently vanish on the next takeover.
+	Spec(ctx context.Context, digest, spec string) error
+	// Propose records the Lead's body-change proposal bound to the claimed
+	// issue version, before the question is posted. A failed record must
+	// stop the run: asking without a recorded proposal would invite a
+	// confirmation the Server cannot honour.
+	Propose(context.Context, Proposal) error
 	Log(context.Context, Event) error
 	Board(context.Context, BoardRequest) ([]Post, error)
+}
+
+// BodyEditor is implemented by hosts whose backend can edit an issue's
+// title and body. The Server is the single writer of confirmed body
+// corrections; an unknown write outcome is resolved by reading back.
+type BodyEditor interface {
+	UpdateBody(ctx context.Context, id, title, body string) (Issue, error)
 }
 type Models struct {
 	ShellFallback  []string          `json:"shell_fallback,omitempty"` // authorized wrapper executable paths without native commands
@@ -330,6 +418,9 @@ type Item struct {
 	Status     string `json:"status"` // available,starting,running,blocked,needs_input,approval,closed,paused
 	Detail     string `json:"detail,omitempty"`
 	PR         PR     `json:"pr"`
+	// Proposal is the open body correction awaiting the original proposer's
+	// explicit accept or reject; nil when none is pending.
+	Proposal *Proposal `json:"proposal,omitempty"`
 
 	// The configured destination for delivery notices. PR.Base is a commit.
 	TargetBranch string `json:"-"`
@@ -339,9 +430,12 @@ type Action struct {
 	RequestID      string `json:"request_id,omitempty"`
 	Project        string `json:"project"`
 	Issue          string `json:"issue"`
-	Action         string `json:"action"` // reply,approve,pause,resume,cancel,partial
+	Action         string `json:"action"` // reply,approve,pause,resume,cancel,partial,adopt_body,reject_body
 	Text           string `json:"text"`
 	Head           string `json:"head,omitempty"`
+	// Digest binds adopt_body/reject_body to the exact proposal token the
+	// proposer confirmed; the Server re-checks it inside its lock.
+	Digest string `json:"digest,omitempty"`
 }
 
 // Desk is the server's authenticated intake and console facade.

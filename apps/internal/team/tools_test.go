@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -119,6 +120,46 @@ func TestLeadCommentTool(t *testing.T) {
 		sess.handler().ServeHTTP(w, r)
 		if !strings.Contains(w.Body.String(), "isError\":true") {
 			t.Fatal(role, w.Body.String())
+		}
+	}
+}
+
+// The carry argument rides the existing #563 tool-schema shapes: an optional
+// boolean on the Lead's cv_review only — never on the Reviewer's formal
+// decisions, and never required.
+func TestReviewCarrySchema(t *testing.T) {
+	var review *modeltools.Definition
+	for _, d := range toolsFor("lead", false, false) {
+		if d.Name == "cv_review" {
+			review = &d
+		}
+	}
+	if review == nil {
+		t.Fatal("the lead has no cv_review tool")
+	}
+	var schema struct {
+		Properties map[string]struct {
+			Type string `json:"type"`
+		} `json:"properties"`
+		Required []string `json:"required"`
+	}
+	if err := json.Unmarshal(review.Schema, &schema); err != nil {
+		t.Fatal(err)
+	}
+	if c := schema.Properties["carry"]; c.Type != "boolean" {
+		t.Fatalf("carry must be an optional boolean property: %+v", schema.Properties["carry"])
+	}
+	for _, r := range schema.Required {
+		if r == "carry" {
+			t.Fatal("carry must stay optional")
+		}
+	}
+	for _, d := range toolsFor("reviewer", false, false) {
+		if d.Name == "cv_review" {
+			t.Fatal("the reviewer must not carry approvals")
+		}
+		if strings.Contains(string(d.Schema), "carry") {
+			t.Fatalf("%s must not expose carry", d.Name)
 		}
 	}
 }

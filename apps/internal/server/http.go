@@ -62,6 +62,18 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler) http.
 			response, e = s.base(ctx, key)
 		case "comments":
 			response, e = s.comments(ctx, key)
+		case "issue":
+			response, e = s.issue(ctx, key)
+		case "spec":
+			var v string
+			if e = decode(&v); e == nil {
+				e = s.recordSpec(ctx, key, r.URL.Query().Get("digest"), v)
+			}
+		case "propose":
+			var v p.Proposal
+			if e = decode(&v); e == nil {
+				e = s.proposeBody(ctx, key, v)
+			}
 		case "comment":
 			var v p.Comment
 			if e = decode(&v); e == nil {

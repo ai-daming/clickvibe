@@ -319,6 +319,34 @@ func issueNumber(id string) (string, error) {
 	return strconv.Itoa(n), nil
 }
 
+// UpdateBody edits an issue's title and body on GitHub. Only the Server, as
+// the single writer of confirmed body corrections, calls it. The read-back
+// is the receipt: an edit whose effect is visible counts as done even when
+// the CLI return was lost, and an unresolved outcome is an error for the
+// caller to reconcile — never a second write.
+func (h *Host) UpdateBody(ctx context.Context, id, title, body string) (protocol.Issue, error) {
+	num, err := issueNumber(id)
+	if err != nil {
+		return protocol.Issue{}, err
+	}
+	_, werr := h.gh(ctx, "edit issue", "issue", "edit", num, "--repo", h.project.Repo, "--title", title, "--body", body)
+	fresh, rerr := h.Get(ctx, id)
+	if rerr != nil {
+		if werr == nil {
+			return protocol.Issue{}, &failure{phase: "edit issue", cause: "write accepted but read-back failed: " + errString(rerr)}
+		}
+		return protocol.Issue{}, werr
+	}
+	if werr != nil && !bodyMatches(fresh, title, body) {
+		return protocol.Issue{}, werr
+	}
+	return fresh, nil
+}
+
+func bodyMatches(got protocol.Issue, title, body string) bool {
+	return strings.TrimSpace(got.Title) == strings.TrimSpace(title) && strings.TrimSpace(got.Body) == strings.TrimSpace(body)
+}
+
 // issueRefPattern matches "#7" but not "#17" or "#70".
 func issueRefPattern(id string) *regexp.Regexp {
 	return regexp.MustCompile(`(^|[^0-9])#` + regexp.QuoteMeta(id) + `([^0-9]|$)`)
