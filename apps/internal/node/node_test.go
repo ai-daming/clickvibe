@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -79,6 +80,30 @@ func TestClientAndSpool(t *testing.T) {
 	}
 	if err := c.tick(t.Context()); err != ErrRevoked {
 		t.Fatal(err)
+	}
+}
+
+// A Server 422 whose diagnostic quotes an upstream "HTTP 404" must never
+// pass for the endpoint's own 404: only a real 404 from the issue endpoint
+// lets the Team skip the check, any other status keeps the run from
+// continuing on a stale issue version.
+func TestIssueServer422DiagnosticIsNotOldServer404(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/exec/issue", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "gh: Not Found (HTTP 404)", http.StatusUnprocessableEntity)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	c := NewClient(srv.URL, "key", "claim", t.TempDir())
+	iss, err := c.Issue(t.Context())
+	if errors.Is(err, p.ErrIssueUnavailable) {
+		t.Fatal("a Server 422 quoting an upstream HTTP 404 must not read as an old server without the endpoint")
+	}
+	if iss.ID != "" {
+		t.Fatalf("no issue may be adopted: %+v", iss)
+	}
+	if err == nil || !strings.Contains(err.Error(), "HTTP 422") || !strings.Contains(err.Error(), "gh: Not Found (HTTP 404)") {
+		t.Fatalf("the original failure with its diagnostic must be preserved: %v", err)
 	}
 }
 

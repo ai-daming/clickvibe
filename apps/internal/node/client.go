@@ -87,7 +87,7 @@ func (c *Client) send(ctx context.Context, op string, in, out any, wait bool) er
 	}
 	for delay := 100 * time.Millisecond; ; delay = min(delay*2, time.Second) {
 		err = c.doOnce(ctx, op, data, out)
-		if err == nil || err == ErrRevoked {
+		if err == nil || err == ErrRevoked || err == p.ErrIssueUnavailable {
 			return err
 		}
 		if ctx.Err() != nil {
@@ -130,6 +130,9 @@ func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any) er
 	defer resp.Body.Close()
 	if resp.StatusCode == 409 {
 		return ErrRevoked
+	}
+	if op == "issue" && resp.StatusCode == http.StatusNotFound {
+		return p.ErrIssueUnavailable
 	}
 	if resp.StatusCode == 204 && op == "claim" {
 		return nil
@@ -177,11 +180,11 @@ func (c *Client) Comments(ctx context.Context) (out []p.Comment, err error) {
 // can detect an edit that arrived after the claim. Servers older than the
 // issue endpoint answer 404 during a rolling upgrade: the Team then skips
 // the check and the Server's delivery-time verification stays authoritative.
+// Only the endpoint's own 404 means an old Server; a 422 whose diagnostic
+// quotes an upstream "HTTP 404" keeps the original failure so the run never
+// continues on a stale issue version.
 func (c *Client) Issue(ctx context.Context) (iss p.Issue, err error) {
 	if err = c.post(ctx, "issue", nil, &iss); err != nil {
-		if strings.Contains(err.Error(), "HTTP 404") {
-			return p.Issue{}, p.ErrIssueUnavailable
-		}
 		return p.Issue{}, err
 	}
 	return iss, nil
