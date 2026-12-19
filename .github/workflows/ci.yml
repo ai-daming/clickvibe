@@ -32,6 +32,13 @@ jobs:
           go-version-file: apps/go.mod
           cache: true
           cache-dependency-path: apps/go.sum
+      - name: Prepare Runner filesystem isolation
+        run: |
+          if [ ! -x /usr/bin/bwrap ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          /usr/bin/bwrap --ro-bind / / --unshare-pid --proc /proc --dev /dev -- /bin/true
       - name: Vet, build, and test
         shell: bash
         run: |

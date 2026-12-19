@@ -97,7 +97,9 @@ func TestUpdatedTargetConflictReturnsToLead(t *testing.T) {
 }
 
 func TestLeadTracksBranchAtIntegration(t *testing.T) {
-	repo, dir, barrier := initRepo(t), t.TempDir(), t.TempDir()
+	repo := initRepo(t)
+	dir := t.TempDir()
+	barrier := filepath.Join(os.Getenv("GOCACHE"), "barrier")
 	job := baseJob(repo)
 	job.Base = headSHA(t, repo)
 	job.Branch = "clickvibe/track"

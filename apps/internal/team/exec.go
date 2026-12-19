@@ -29,6 +29,20 @@ func runCommand(ctx context.Context, argv []string, dir, stdin string, env []str
 	if len(argv) == 0 || argv[0] == "" {
 		return "", fmt.Errorf("empty argv")
 	}
+	cmd := newCommand(ctx, argv, dir, env)
+	cmd.Stdin = strings.NewReader(stdin)
+	out, err := cmd.Output()
+	if err != nil {
+		cause := oneLine(err.Error())
+		if ee, ok := err.(*exec.ExitError); ok && len(ee.Stderr) > 0 {
+			cause = oneLine(cause + ": " + string(ee.Stderr))
+		}
+		return string(out), fmt.Errorf("%s: %s", filepath.Base(argv[0]), redactSecrets(cause))
+	}
+	return string(out), nil
+}
+
+func newCommand(ctx context.Context, argv []string, dir string, env []string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = dir
 	cmd.Env = append(scrubEnv(), env...)
@@ -43,16 +57,7 @@ func runCommand(ctx context.Context, argv []string, dir, stdin string, env []str
 		return nil
 	}
 	cmd.WaitDelay = 2 * time.Second
-	cmd.Stdin = strings.NewReader(stdin)
-	out, err := cmd.Output()
-	if err != nil {
-		cause := oneLine(err.Error())
-		if ee, ok := err.(*exec.ExitError); ok && len(ee.Stderr) > 0 {
-			cause = oneLine(cause + ": " + string(ee.Stderr))
-		}
-		return string(out), fmt.Errorf("%s: %s", filepath.Base(argv[0]), redactSecrets(cause))
-	}
-	return string(out), nil
+	return cmd
 }
 
 // secretPattern matches credential-shaped values in arbitrary stderr, e.g.
@@ -273,7 +278,6 @@ func (t *team) flushInboxes(ctx context.Context) {
 // ---- git helpers ----
 
 func (t *team) worktree(ctx context.Context, at, name string) (string, error) {
-	wt := filepath.Join(t.dir, "wt", name+"-"+hexID(3))
 	// Reserve the publication ref once, but never check it out for an agent.
 	// Local experiments must not move the expected old value for publish.
 	if name == "lead" && t.job.Head == "" && t.oldRef == "" {
@@ -282,48 +286,81 @@ func (t *team) worktree(ctx context.Context, at, name string) (string, error) {
 		}
 		t.oldRef = at
 	}
-	if _, err := runCmd(ctx, []string{"git", "-C", t.repo, "worktree", "add", "--detach", wt, at}, t.dir, ""); err != nil {
+	root := filepath.Join(t.dir, "wt")
+	if err := os.MkdirAll(root, 0o700); err != nil {
 		return "", fmt.Errorf("phase worktree-add: %v", err)
 	}
+	wt, err := os.MkdirTemp(root, name+"-")
+	if err != nil {
+		return "", fmt.Errorf("phase worktree-add: %v", err)
+	}
+	created := false
+	defer func() {
+		if !created {
+			_ = os.RemoveAll(wt)
+		}
+	}()
+	if _, err := runCmd(ctx, []string{"git", "clone", "--shared", "--no-checkout", "--", t.repo, wt}, t.dir, ""); err != nil {
+		return "", fmt.Errorf("phase worktree-add: %v", err)
+	}
+	if err := preparePrivateRepo(ctx, t.repo, wt, at); err != nil {
+		return "", fmt.Errorf("phase worktree-add: %v", err)
+	}
+	created = true
 	t.mu.Lock()
 	t.wts = append(t.wts, wt)
 	t.mu.Unlock()
 	return wt, nil
 }
 
-// cleanup removes only the worktrees this team created. It never prunes, so
-// unrelated worktree administration in a shared repository is untouched.
+// cleanup removes only the private copies this team created, including any
+// partially created copy. It never touches source repository metadata or
+// unrelated directories.
 func (t *team) cleanup(ctx context.Context) {
 	t.mu.Lock()
 	wts := t.wts
 	t.wts = nil
 	t.mu.Unlock()
+	root := filepath.Join(t.dir, "wt")
 	for _, wt := range wts {
-		runCmd(ctx, []string{"git", "-C", t.repo, "worktree", "remove", "--force", wt}, t.dir, "")
+		rel, err := filepath.Rel(root, wt)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		_ = os.RemoveAll(wt)
 	}
 }
 
 // A worker tip includes all its commits, including any conflict resolution.
 func captureCommits(ctx context.Context, repo, wt, base, id string) ([]string, error) {
-	ident := []string{"-c", "user.name=clickvibe", "-c", "user.email=clickvibe@local"}
-	if _, err := runCmd(ctx, append(append([]string{"git", "-C", wt}, ident...), "add", "-A"), wt, ""); err != nil {
+	if !fullGitSHA(base) {
+		return nil, fmt.Errorf("phase base: invalid full commit SHA")
+	}
+	if _, err := privateGit(ctx, wt, "", "add", "-A"); err != nil {
 		return nil, fmt.Errorf("phase stage: %v", err)
 	}
-	st, err := runCmd(ctx, []string{"git", "-C", wt, "status", "--porcelain"}, wt, "")
+	st, err := privateGit(ctx, wt, "", "status", "--porcelain")
 	if err != nil {
 		return nil, fmt.Errorf("phase status: %v", err)
 	}
 	if strings.TrimSpace(st) != "" {
-		if _, err := runCmd(ctx, append(append([]string{"git", "-C", wt}, ident...), "commit", "-qm", "task: "+id), wt, ""); err != nil {
+		if _, err := privateGit(ctx, wt, "", "-c", "user.name=clickvibe", "-c", "user.email=clickvibe@local", "commit", "-qm", "task: "+id); err != nil {
 			return nil, fmt.Errorf("phase commit: %v", err)
 		}
 	}
-	head, err := revParse(ctx, wt, "HEAD")
+	rawHead, err := privateGit(ctx, wt, "", "rev-parse", "HEAD")
 	if err != nil {
 		return nil, fmt.Errorf("phase head: %w", err)
 	}
+	head := strings.TrimSpace(rawHead)
+	if !fullGitSHA(head) || len(head) != len(base) {
+		return nil, fmt.Errorf("phase head: invalid full commit SHA")
+	}
 	if head == base {
 		return nil, nil
+	}
+	if err := importPrivateCommits(ctx, repo, wt, base, head); err != nil {
+		return nil, fmt.Errorf("phase import: %v", err)
 	}
 	if ok, err := gitIsAncestor(ctx, repo, base, head); err != nil {
 		return nil, fmt.Errorf("phase ancestry: %w", err)
@@ -351,7 +388,7 @@ func integrate(ctx context.Context, repo, dir, base string, commits []string) (s
 			return "", fmt.Errorf("phase integrate: merge %s: %w %s", short(c), err, redactSecrets(oneLine(out)))
 		}
 	}
-	out, err := runCmd(ctx, []string{"git", "-C", wt, "rev-parse", "HEAD"}, wt, "")
+	out, err := privateGit(ctx, wt, "", "rev-parse", "HEAD")
 	if err != nil {
 		return "", fmt.Errorf("phase integrate-head: %v", err)
 	}
@@ -365,7 +402,7 @@ func (t *team) syncLead(ctx context.Context, lead *member, cand string) error {
 		if cand == t.base {
 			return nil
 		}
-		_, err = runCmd(ctx, []string{"git", "checkout", "--detach", cand}, lead.wt, "")
+		_, err = privateGit(ctx, lead.wt, "", "checkout", "--detach", cand)
 		return err
 	}
 	wt, err := t.worktree(ctx, cand, "lead")
@@ -392,7 +429,7 @@ func (t *team) checks(ctx context.Context, wt string) error {
 			timeout = time.Duration(t.models.TimeoutSeconds) * time.Second
 		}
 		cctx, cancel := context.WithTimeout(ctx, timeout)
-		output, err := runCmd(cctx, argv, wt, "")
+		output, err := t.runCheck(cctx, argv, wt)
 		if cctx.Err() != nil {
 			err = cctx.Err()
 		}
@@ -426,14 +463,14 @@ func (t *team) checks(ctx context.Context, wt string) error {
 func (t *team) verifyCandidate(wt, cand string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	st, err := runCmd(ctx, []string{"git", "-C", wt, "status", "--porcelain"}, wt, "")
+	st, err := privateGit(ctx, wt, "", "status", "--porcelain")
 	if err != nil {
 		return err
 	}
 	if strings.TrimSpace(st) != "" {
 		return fmt.Errorf("worktree dirty: %s", oneLine(st))
 	}
-	head, err := runCmd(ctx, []string{"git", "-C", wt, "rev-parse", "HEAD"}, wt, "")
+	head, err := privateGit(ctx, wt, "", "rev-parse", "HEAD")
 	if err != nil {
 		return err
 	}
@@ -489,11 +526,12 @@ func (s *toolSession) observeCommand(command, stage, output string) bool {
 	var line string
 	switch stage {
 	case "started":
-		head, err := revParse(s.ctx, m.wt, "HEAD")
+		head, err := privateGit(s.ctx, m.wt, "", "rev-parse", "HEAD")
+		head = strings.TrimSpace(head)
 		if err != nil || head == "" {
 			head = "unknown"
 		}
-		status, err := runCmd(s.ctx, []string{"git", "status", "--porcelain"}, m.wt, "")
+		status, err := privateGit(s.ctx, m.wt, "", "status", "--porcelain")
 		if err != nil {
 			head += " (status unknown)"
 		} else if status != "" {

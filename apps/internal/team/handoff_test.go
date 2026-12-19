@@ -3,6 +3,7 @@ package team
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -62,11 +63,11 @@ func TestLeadCanReviewSubsetBeforeAnotherWorkerEnds(t *testing.T) {
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/early"
-	marker := filepath.Join(dir, "release-slow")
+	marker := filepath.Join(os.Getenv("GOCACHE"), "release-slow")
 	lead := fakeModel(t, dir, "lead", fmt.Sprintf(`if [ "$n" = 3 ]; then
-  [ "$(git rev-parse refs/heads/clickvibe/early)" = "$(git rev-parse main)" ] || exit 24
+  [ "$(git -C %q rev-parse refs/heads/clickvibe/early)" = "$(git -C %q rev-parse main)" ] || exit 24
   touch %q
-fi`, marker), []string{
+fi`, repo, repo, marker), []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"slow","task":"slow"},{"id":"fast","task":"fast"}]}}`,
 		`{"name":"cv_review","arguments":{"integrate":["fast"]}}`,
 		`{"name":"cv_review","arguments":{}}`,

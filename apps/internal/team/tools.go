@@ -190,7 +190,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			return "", err
 		}
 		s.observeCommand(cmd, "started", "")
-		out, err := runCommand(s.ctx, []string{"sh", "-c", cmd}, s.me.wt, "", env)
+		out, err := runIsolated(s.ctx, []string{"sh", "-c", cmd}, s.me.wt, "", env, nil)
 		out = bound(redactSecrets(out))
 		if err != nil {
 			err = fmt.Errorf("%w %s", err, oneLine(out))

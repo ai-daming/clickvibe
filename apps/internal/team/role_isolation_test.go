@@ -1,0 +1,103 @@
+package team
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const roleIsolationScript = `#!/bin/sh
+set -eu
+for d in "." "$TMPDIR" "$CV_ARTIFACT_DIR" "$GOCACHE"; do
+  printf x > "$d/.probe-$$"
+  rm -f "$d/.probe-$$"
+done
+for d do
+  test -r "$d/marker"
+  if touch "$d/restricted" 2>/dev/null; then echo "wrote $d/restricted"; exit 1; fi
+done
+echo ok
+`
+
+func roleIsolationQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func TestRoleFilesystemIsolation(t *testing.T) {
+	must := func(err error) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	repo := initRepo(t)
+	tm := &team{
+		inbox: map[string][]msg{},
+		repo:  repo, dir: t.TempDir(), base: headSHA(t, repo), branch: "clickvibe/isolated", job: baseJob(repo), sink: &memSink{repo: repo}, members: map[string]*member{},
+	}
+	defer tm.cleanup(context.Background())
+	roles := []struct{ id, role string }{{"lead", "lead"}, {"worker", "worker"}, {"review", "reviewer"}}
+	members := make([]*member, 0, len(roles))
+	envs := map[*member][]string{}
+	var marked []string
+	for _, r := range roles {
+		wt, err := tm.worktree(t.Context(), tm.base, r.id)
+		must(err)
+		m := &member{id: r.id, role: r.role, wt: wt}
+		tm.members[r.id] = m
+		env, err := tm.memberEnv(m)
+		must(err)
+		envs[m] = env
+		members = append(members, m)
+		marked = append(marked, m.wt, envValue(env, "TMPDIR"), envValue(env, "CV_ARTIFACT_DIR"))
+	}
+	unrelated := filepath.Join(t.TempDir(), "unrelated")
+	must(os.MkdirAll(unrelated, 0o755))
+	marked = append(marked, repo, unrelated)
+	for _, d := range marked {
+		must(os.WriteFile(filepath.Join(d, "marker"), []byte("marker\n"), 0o644))
+	}
+	script := filepath.Join(t.TempDir(), "model")
+	must(os.WriteFile(script, []byte(roleIsolationScript), 0o755))
+	tm.models.ShellFallback = append(tm.models.ShellFallback, script)
+	for _, m := range members {
+		ro := []string{repo, unrelated}
+		for _, peer := range members {
+			if peer != m {
+				ro = append(ro, peer.wt, envValue(envs[peer], "TMPDIR"), envValue(envs[peer], "CV_ARTIFACT_DIR"))
+			}
+		}
+		m.argv = append([]string{script}, ro...)
+	}
+	for _, m := range members {
+		t.Run(m.role+"/model", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			_, out, err := newSession(ctx, tm, m, false).run(m.wt, "role isolation probe\n")
+			if err != nil || strings.TrimSpace(out) != "ok" {
+				t.Fatalf("model %s: %v\n%s", m.id, err, out)
+			}
+		})
+		t.Run(m.role+"/cv_exec", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			tm.drain(m.id) // Consume the note queued by the model turn.
+			cmd := "/bin/sh " + roleIsolationQuote(script)
+			for _, d := range m.argv[1:] {
+				cmd += " " + roleIsolationQuote(d)
+			}
+			args, err := json.Marshal(map[string]string{"command": cmd})
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := newSession(ctx, tm, m, false).invoke("cv_exec", args)
+			if err != nil || strings.TrimSpace(out) != "ok" {
+				t.Fatalf("cv_exec %s: %v\n%s", m.id, err, out)
+			}
+		})
+	}
+}

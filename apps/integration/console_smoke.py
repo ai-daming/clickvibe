@@ -16,9 +16,9 @@ import json, sys, time, os, urllib.request
 from pathlib import Path
 role = sys.argv[1]
 prompt = sys.stdin.read()
-marker = Path(__file__).with_name("assigned")
+marker = Path(os.environ["TMPDIR"]) / "assigned" if "CV_ARTIFACT_DIR" in os.environ else Path(__file__).with_name("assigned")
 def sync_gate(step):
-    here = marker.with_name(step)
+    here = Path(os.environ["GOCACHE"]) / step
     here.touch()
     for _ in range(300):
         if here.with_suffix(".release").exists():
@@ -146,7 +146,10 @@ def smoke(root, binaries, browser):
     cfg["intake"] = dict(url="http://" + address)
     intake_token = secrets.token_hex(24)
     intake_proc = None
-    env = dict(os.environ, CV_SERVER_TOKEN=secrets.token_hex(24), CV_ADMIN_PASSWORD=secrets.token_hex(16))
+    # A test-only shared directory synchronizes the external browser with the team.
+    gates = root.parent / "go-cache"
+    gates.mkdir()
+    env = dict(os.environ, GOCACHE=str(gates), CV_SERVER_TOKEN=secrets.token_hex(24), CV_ADMIN_PASSWORD=secrets.token_hex(16))
     (root.parent / "server.json").write_text(json.dumps(cfg))
     proc = subprocess.Popen([binaries / "clickvibe-server"], cwd=root.parent, env=dict(env, CV_INTAKE_TOKEN=intake_token),
                             stderr=subprocess.PIPE, text=True)
@@ -196,7 +199,7 @@ def smoke(root, binaries, browser):
                     assert page.locator("#discussion-send").inner_text() == "回复 Lead"
                     assert page.locator("#discussion-text").bounding_box()["y"] < page.locator("#discussion-messages").bounding_box()["y"]
                 else:
-                    check(lambda: (root.parent / step).is_file())
+                    check(lambda: (gates / step).is_file())
                 runner_proc.terminate()
                 assert runner_proc.wait(timeout=10) == 0
                 runner_proc = start_runner()
@@ -221,11 +224,11 @@ def smoke(root, binaries, browser):
                     page.locator(".item .badge", has_text="进行中").wait_for()
                     assert not page.locator("#item-detail .question").count()
                     assert page.request.get(url + "/api/items").json()["items"][0]["status"] == "running"
-                (root.parent / (step + ".release")).touch()
+                (gates / (step + ".release")).touch()
             check(lambda: any(i["status"] == "approval" for i in page.request.get(url + "/api/items").json()["items"]))
         finally:
             for step in ("working", "review"):
-                (root.parent / (step + ".release")).touch()
+                (gates / (step + ".release")).touch()
             if runner_proc.poll() is None:
                 runner_proc.terminate()
                 runner_proc.wait(timeout=10)

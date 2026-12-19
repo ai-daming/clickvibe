@@ -135,9 +135,10 @@ func TestMemberEnvPiArgs(t *testing.T) {
 		t.Fatal(err)
 	}
 	tm := &team{dir: dir}
-	m := &member{id: "dev", role: "worker", argv: []string{cmd, "--tools", "read,bash", "-p"}}
+	wt := t.TempDir()
+	m := &member{id: "dev", role: "worker", wt: wt, argv: []string{cmd, "--tools", "read,bash", "-p"}}
 	s := newSession(t.Context(), tm, m, true)
-	_, res, err := s.run(dir, "")
+	_, res, err := s.run(wt, "")
 	if err != nil || !strings.Contains(res, "cv_talk") {
 		t.Fatalf("Pi command %q dropped extension or writable env: %v", res, err)
 	}

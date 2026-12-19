@@ -17,7 +17,7 @@ import (
 // after its assignment id.
 func slowFastWorker(t *testing.T, dir, marker string) []string {
 	t.Helper()
-	bin := filepath.Join(dir, "fakebin")
+	bin := filepath.Join(os.Getenv("GOCACHE"), "fakebin")
 	os.MkdirAll(bin, 0o755)
 	script := filepath.Join(bin, "worker")
 	sh := fmt.Sprintf(`#!/bin/sh
@@ -45,7 +45,7 @@ func TestEarlyLeadPartialIntegration(t *testing.T) {
 	repo := initRepo(t)
 	dir := t.TempDir()
 	base := headSHA(t, repo)
-	marker := filepath.Join(dir, "lead-marker")
+	marker := filepath.Join(os.Getenv("GOCACHE"), "lead-marker")
 	first := commitTree(t, repo, base, "upstream during work")
 	second := commitTree(t, repo, first, "upstream before review")
 	lead := fakeModel(t, dir, "lead", fmt.Sprintf(`if [ "$n" = 3 ]; then
