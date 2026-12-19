@@ -2,6 +2,7 @@ package team
 
 import (
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
@@ -20,8 +21,17 @@ func (s *toolSession) run(dir, input string) (operation, string, error) {
 	if err != nil {
 		return operation{}, "", err
 	}
-	stdout, err := runCommand(s.ctx, writableArgv(ep.Args, env), dir, input, append(ep.Env, env...))
-	ep.Close()
+	defer ep.Close()
+	key, state, err := privateCLI(s.team.dir, ep.Args)
+	if err != nil {
+		return operation{}, "", fmt.Errorf("CLI state: %s", redactSecrets(oneLine(err.Error())))
+	}
+	args := writableArgv(ep.Args, env)
+	if state != "" {
+		defer os.RemoveAll(state)
+		env = append(env, key+"="+state)
+	}
+	stdout, err := runIsolated(s.ctx, args, dir, input, env, ep.Env)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = true
@@ -48,7 +58,7 @@ func instructions(role string, board bool) string {
 只在自己的工作区和授权环境中工作。按项目约定使用外部服务。涉及正式发布、审批或合入的动作由系统按授权执行。`
 	common += `
 
-当前工作区可按角色职责读写，实际权限以项目授权和当前工具为准。临时文件放在 TMPDIR，供团队复核的材料放在 CV_ARTIFACT_DIR，用 cv_team 查阅成员及其材料。使用独立的端口和测试数据，离开前停止自己启动的本地服务。按项目指引使用技能。用 cv_talk 给同伴发消息，用 cv_inbox 查收。交付和正式决定通过团队工具生效，交接后结束本轮。`
+仅在自己的独立 Git 副本中修改代码，主仓库和同伴的副本只读。临时文件放在 TMPDIR，供团队复核的材料放在 CV_ARTIFACT_DIR，用 cv_team 查阅成员及其材料。使用独立的端口和测试数据，离开前停止自己启动的本地服务。按项目指引使用技能。用 cv_talk 给同伴发消息，用 cv_inbox 查收。交付和正式决定通过团队工具生效，交接后结束本轮。`
 	if board {
 		common += " 可以用 cv_read 和 cv_post 查询和发布共享留言板。"
 	}

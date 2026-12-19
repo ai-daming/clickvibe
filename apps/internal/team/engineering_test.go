@@ -49,8 +49,9 @@ func TestSyncPreservesLeadScratchAndShowsCleanCandidate(t *testing.T) {
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/investigate"
-	lead := fakeModel(t, dir, "lead", `if [ "$n" = 1 ];then echo scratch > base.txt; echo "$PWD" > "`+dir+`/lead-original";fi
- if [ "$n" = 3 ];then grep -q '^candidate$' base.txt || exit 6; grep -q scratch "$(cat "`+dir+`/lead-original")/base.txt" || exit 7;fi`, []string{
+	leadOriginal := filepath.Join(os.Getenv("GOCACHE"), "lead-original")
+	lead := fakeModel(t, dir, "lead", `if [ "$n" = 1 ];then echo scratch > base.txt; echo "$PWD" > "`+leadOriginal+`";fi
+ if [ "$n" = 3 ];then grep -q '^candidate$' base.txt || exit 6; grep -q scratch "$(cat "`+leadOriginal+`")/base.txt" || exit 7;fi`, []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"change base"}]}}`,
 		`{"name":"cv_integrate","arguments":{}}`,
 		`{"name":"cv_review","arguments":{}}`})
@@ -66,7 +67,7 @@ func TestSyncPreservesLeadScratchAndShowsCleanCandidate(t *testing.T) {
 	if got, err := exec.Command("git", "-C", repo, "show", result.Head+":base.txt").Output(); err != nil || string(got) != "candidate\n" {
 		t.Fatalf("reviewer experiment entered delivery: %s, %v", got, err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "lead-original")); err != nil {
+	if _, err := os.Stat(leadOriginal); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -115,11 +116,18 @@ func TestArchiveMemberOutput(t *testing.T) {
 func TestNativeCommandProgress(t *testing.T) {
 	repo := initRepo(t)
 	sink := &memSink{repo: repo}
-	m := &member{id: "w", role: "worker", wt: repo}
-	tm := &team{repo: repo, dir: t.TempDir(), members: map[string]*member{"w": m}, sink: sink}
+	base := headSHA(t, repo)
+	tm := &team{repo: repo, dir: t.TempDir(), base: base, members: map[string]*member{}, sink: sink}
+	defer tm.cleanup(context.Background())
+	wt, err := tm.worktree(t.Context(), base, "w")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &member{id: "w", role: "worker", wt: wt}
+	tm.members["w"] = m
 	session := newSession(t.Context(), tm, m, false)
 	tm.inbox = map[string][]msg{"w": {{From: "lead", Text: "private feedback"}}}
-	if err := os.WriteFile(filepath.Join(repo, "draft"), []byte("wip"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(wt, "draft"), []byte("wip"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	for _, raw := range []string{`{"command":"go test ./...","stage":"started"}`, `{"command":"go test ./...","stage":"failed","output":"timeout token=notpublic"}`} {
@@ -140,8 +148,14 @@ func TestNativeCommandProgress(t *testing.T) {
 
 func TestCommandForShelllessWrapperOnly(t *testing.T) {
 	repo := initRepo(t)
-	tm := &team{repo: repo, dir: t.TempDir(), sink: &memSink{repo: repo}}
-	m := &member{id: "lead", role: "lead", wt: repo, argv: []string{"custom-wrapper"}}
+	base := headSHA(t, repo)
+	tm := &team{repo: repo, dir: t.TempDir(), branch: "clickvibe/scratch", base: base, sink: &memSink{repo: repo}}
+	defer tm.cleanup(context.Background())
+	wt, err := tm.worktree(t.Context(), base, "lead")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &member{id: "lead", role: "lead", wt: wt, argv: []string{"custom-wrapper"}}
 	call := func(raw string) (string, error) {
 		return newSession(t.Context(), tm, m, false).invoke("cv_exec", []byte(raw))
 	}
@@ -152,7 +166,7 @@ func TestCommandForShelllessWrapperOnly(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"shell_fallback":["custom-wrapper","pi","codex","claude"]}`), &tm.models); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := call(req); err != nil || !strings.Contains(out, filepath.Base(repo)) {
+	if out, err := call(req); err != nil || !strings.Contains(out, filepath.Base(wt)) || strings.Contains(out, filepath.Base(repo)) {
 		t.Fatalf("wrapper cannot run in own checkout: %q %v", out, err)
 	}
 	if out, err := call(`{"command":"echo 'failed assertion token=hiddenvalue'; exit 7"}`); err == nil || !strings.Contains(err.Error(), "failed assertion") || strings.Contains(out+err.Error(), "hiddenvalue") {

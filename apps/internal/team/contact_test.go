@@ -26,7 +26,7 @@ func TestReviewerCanAskLeadDuringReview(t *testing.T) {
 		t.Fatal(e, r)
 	}
 	for file, text := range map[string]string{"lead.lines.in-3.md": "which file?", "review.lines.in-2.md": "yes, file x", "worker.lines.in-1.md": "pending"} {
-		raw, e := os.ReadFile(filepath.Join(dir, "fakebin", file))
+		raw, e := os.ReadFile(filepath.Join(os.Getenv("GOCACHE"), "fakebin", file))
 		if e != nil || !strings.Contains(string(raw), text) {
 			t.Fatal(file, text, e)
 		}

@@ -26,21 +26,9 @@ func (t *team) memberEnv(m *member) ([]string, error) {
 		}
 	}
 	env := []string{"TMPDIR=" + tmp, "CV_ARTIFACT_DIR=" + art}
-	cache := os.Getenv("GOCACHE")
-	if cache != "" && !filepath.IsAbs(cache) {
-		return nil, fmt.Errorf("member %s env: inherited GOCACHE %q is not an absolute path", m.id, redactSecrets(oneLine(cache)))
-	}
-	if cache == "" {
-		cache = filepath.Join(t.dir, "gocache")
-		if root, err := os.UserCacheDir(); err == nil && filepath.IsAbs(root) {
-			candidate := filepath.Join(root, "go-build")
-			if os.MkdirAll(candidate, 0o700) == nil {
-				return append(env, "GOCACHE="+candidate), nil
-			}
-		}
-	}
-	if err := os.MkdirAll(cache, 0o700); err != nil {
-		return nil, fmt.Errorf("member %s env: %s", m.id, redactSecrets(oneLine(fmt.Sprintf("create cache %s: %v", cache, err))))
+	cache, err := t.buildCache()
+	if err != nil {
+		return nil, fmt.Errorf("member %s env: %s", m.id, redactSecrets(oneLine(err.Error())))
 	}
 	return append(env, "GOCACHE="+cache), nil
 }
@@ -53,13 +41,7 @@ func writableArgv(argv, env []string) []string {
 	if !isCodexWorkspaceWrite(argv) {
 		return argv
 	}
-	var dirs []string
-	for _, kv := range env {
-		k, v, ok := strings.Cut(kv, "=")
-		if ok && (k == "TMPDIR" || k == "CV_ARTIFACT_DIR" || k == "GOCACHE") && v != "" {
-			dirs = append(dirs, v)
-		}
-	}
+	dirs := writableDirs(env)
 	i := slices.Index(argv, "exec")
 	if len(dirs) == 0 || i < 0 {
 		return argv
@@ -81,4 +63,15 @@ func isCodexWorkspaceWrite(argv []string) bool {
 		}
 	}
 	return false
+}
+
+func writableDirs(env []string) []string {
+	var dirs []string
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok && (k == "TMPDIR" || k == "CV_ARTIFACT_DIR" || k == "GOCACHE" || k == "PI_CODING_AGENT_DIR" || k == "CODEX_HOME" || k == "CLAUDE_CONFIG_DIR") && v != "" {
+			dirs = append(dirs, v)
+		}
+	}
+	return dirs
 }

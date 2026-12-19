@@ -1,7 +1,7 @@
 # team — standalone execution team
 
 `team.Run(ctx, job, models, dir, sink)` runs one job: a Lead model assigns
-Workers, each Worker develops in its own detached git worktree, the harness
+Workers, each Worker develops in a private Git clone with a detached HEAD, the harness
 integrates their commits into a candidate, runs the project checks and asks an
 independent Reviewer to decide. An approved, clean candidate is published to
 the job's stable branch with a compare-and-swap `git update-ref`.
@@ -66,23 +66,40 @@ Codex runs unattended with [per-tool approval](https://developers.openai.com/cod
 limited to the current role's ClickVibe tools for this invocation. The sandbox,
 unrelated tools and human project approval rules stay in effect.
 
-Each member turn runs with a member-private environment layered over the
-host environment with `CV_*` and `CLICKVIBE_*` variables removed. The harness
-creates a writable `TMPDIR` and `CV_ARTIFACT_DIR` under the team directory
-(one pair per member, mode 0700; use `TMPDIR` for scratch files and
-`CV_ARTIFACT_DIR` for artifacts, evidence and reports). An explicitly set
-`GOCACHE` is carried into the invocation so a writable sandbox can access
-it; when unset, `GOCACHE` points at the standard user-level Go build cache
-(`os.UserCacheDir()/go-build`, falling back to a team-local directory), so
-repeated turns do not recompile and no per-task cache directories
-accumulate on disk. Codex commands whose
-sandbox is `workspace-write` get `--add-dir` entries for temporary, artifact and
-cache paths; explicitly `read-only` roles are never escalated. Migrating an
-older Runner configuration means adjusting these role argvs yourself: a
-read-only Codex cannot write artifacts, and a Pi or Claude Code role is only
-bounded by what its own tools and this prompt allow. Browser sessions and
-other CLI subprocesses run outside these directories and are not sandboxed
-by the team harness.
+## Filesystem write isolation
+
+Team runs each model CLI and its subprocesses, fallback `cv_exec`, and project
+checks under the same OS write policy. Linux requires a working
+`/usr/bin/bwrap` (bubblewrap) with user and PID namespaces. macOS requires
+`/usr/bin/sandbox-exec`. Startup errors fail the command without a host retry.
+Members can write in their own checkout, private `TMPDIR` and
+`CV_ARTIFACT_DIR`, and a shared Go build cache. Use a dedicated absolute
+`GOCACHE` outside project and runtime directories. Module, npm and pip
+downloads use member scratch. Checks have their own checkout and scratch.
+This policy permits reads and networking. Use trusted projects and a host
+account scoped to them. It does not isolate secrets, shared cache contents,
+external services or actions over the network.
+
+Each clone has local refs, index and objects. It reads existing objects
+through Git alternates. Worker delivery imports the commit range through
+a pack and verifies ancestry. Only Team integrates and publishes the candidate.
+Lead and Reviewer can commit experiments without moving any project refs.
+The pinned checks copy is verified again after approval.
+
+The CLI receives the host environment without `CV_*` or `CLICKVIBE_*` values
+before the harness supplies per-turn variables. Codex, Claude Code and Pi get disposable
+CLI state directories, using the configured settings and skills. Pi requires
+a private copy of its credential store for its adjacent lock. Changes to
+per-turn state do not persist back to the host.
+
+For Codex, `--sandbox runner` in the Runner example delegates write enforcement
+to the outer OS sandbox. The wrapped process uses Codex's `danger-full-access`
+mode **inside that sandbox only**, avoiding a second namespace or Seatbelt
+profile. Never put that mode directly in host configuration. Existing
+`read-only` or `workspace-write` policies are retained. The latter also receives
+`--add-dir` for scratch, artifacts and the build cache and needs nested sandbox
+support. Intake has its own command and policy.
+
 For Claude Code use a `claude` command with `-p`, the selected model and
 the built-in tools appropriate for this role. The runtime supplies a private
 MCP configuration and explicitly allows each of this role's ClickVibe tools.

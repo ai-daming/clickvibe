@@ -1002,7 +1002,7 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	}
 	if cand != "" {
 		fmt.Fprintf(&b, "\nCandidate: %s\n", cand)
-		changed, err := runCmd(ctx, []string{"git", "diff", "--name-status", target, cand, "--"}, m.wt, "")
+		changed, err := privateGit(ctx, m.wt, "", "diff", "--name-status", target, cand, "--")
 		if err != nil {
 			return operation{}, fmt.Errorf("review changes: %w", err)
 		}
@@ -1036,12 +1036,8 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		timeout = time.Duration(t.models.TimeoutSeconds) * time.Second
 	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
-	dir := t.dir
-	if m.wt != "" {
-		dir = m.wt // every member with a worktree runs inside it
-	}
 	session := newSession(cctx, t, m, reply)
-	out, stdout, err := session.run(dir, in)
+	out, stdout, err := session.run(m.wt, in)
 	if !reply {
 		if archiveErr := t.archiveOutputs(ctx, m); archiveErr != nil {
 			t.note("lead", "Cannot retain "+m.id+" outputs: "+protocol.Diagnostic(archiveErr.Error()))

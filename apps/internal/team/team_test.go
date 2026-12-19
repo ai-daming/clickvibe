@@ -18,6 +18,7 @@ import (
 
 func initRepo(t *testing.T) string {
 	t.Helper()
+	t.Setenv("GOCACHE", t.TempDir())
 	repo := filepath.Join(t.TempDir(), "repo")
 	if err := os.MkdirAll(repo, 0o755); err != nil {
 		t.Fatal(err)
@@ -53,7 +54,7 @@ func headSHA(t *testing.T, repo string) string {
 // file is shared, so fakeModel models must only be used from serial phases.
 func fakeModel(t *testing.T, dir, name, pre string, lines []string) []string {
 	t.Helper()
-	bin := filepath.Join(dir, "fakebin")
+	bin := filepath.Join(os.Getenv("GOCACHE"), "fakebin")
 	os.MkdirAll(bin, 0o755)
 	script := filepath.Join(bin, name)
 	data := filepath.Join(bin, name+".lines")
@@ -82,8 +83,11 @@ echo "Completed the tool request"
 // after its assignment id in its worktree.
 func idModel(t *testing.T, dir, name, barrier string, wanted int) []string {
 	t.Helper()
-	bin := filepath.Join(dir, "fakebin")
+	bin := filepath.Join(os.Getenv("GOCACHE"), "fakebin")
 	os.MkdirAll(bin, 0o755)
+	if err := os.MkdirAll(barrier, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	script := filepath.Join(bin, name)
 	sh := fmt.Sprintf(`#!/bin/sh
 id=$(sed -n '1s/^Agent: //p'); [ -n "$id" ] || { echo "missing id" >&2; exit 1; }
@@ -239,7 +243,7 @@ func TestWorkerModelSeesScrubbedEnvAndMarkdownStdin(t *testing.T) {
 	t.Setenv("CV_SECRET", "x")
 	t.Setenv("CLICKVIBE_TOKEN", "y")
 	t.Setenv("PATH_KEEP", "z")
-	bin := filepath.Join(dir, "probe")
+	bin := filepath.Join(os.Getenv("GOCACHE"), "probe")
 	os.MkdirAll(bin, 0o755)
 	data := filepath.Join(bin, "worker")
 	lead := fakeModel(t, dir, "lead", "", []string{
@@ -499,7 +503,7 @@ func TestParallelWorkersCapped(t *testing.T) {
 	repo := initRepo(t)
 	dir := t.TempDir()
 	base := headSHA(t, repo)
-	barrier := filepath.Join(dir, "barrier")
+	barrier := filepath.Join(os.Getenv("GOCACHE"), "barrier")
 	os.MkdirAll(barrier, 0o755)
 	lead := fakeModel(t, dir, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w1","task":"a"},{"id":"w2","task":"b"}],"spec":"s"}}`,
@@ -541,7 +545,7 @@ func TestCherryPickConflictReportedToLead(t *testing.T) {
 		`{"name":"cv_needs_input","arguments":{"summary":"conflict"}}`,
 	})
 	// both workers edit base.txt with distinct content derived from their id
-	bin := filepath.Join(dir, "fakebin")
+	bin := filepath.Join(os.Getenv("GOCACHE"), "fakebin")
 	os.MkdirAll(bin, 0o755)
 	worker := filepath.Join(bin, "worker")
 	os.WriteFile(worker, []byte(`#!/bin/sh
@@ -571,18 +575,17 @@ echo 'I finished this turn.'
 
 func testConflictUnit(t *testing.T, repo string) {
 	t.Helper()
-	dir := t.TempDir()
 	base := headSHA(t, repo)
-	wt1 := filepath.Join(dir, "wt1")
-	wt2 := filepath.Join(dir, "wt2")
-	if out, err := exec.Command("git", "-C", repo, "worktree", "add", "--detach", wt1, base).CombinedOutput(); err != nil {
-		t.Fatalf("wt1: %s", out)
+	tm := &team{repo: repo, dir: t.TempDir()}
+	defer tm.cleanup(context.Background())
+	wt1, err := tm.worktree(context.Background(), base, "w1")
+	if err != nil {
+		t.Fatalf("wt1: %v", err)
 	}
-	defer exec.Command("git", "-C", repo, "worktree", "remove", "--force", wt1).Run()
-	if out, err := exec.Command("git", "-C", repo, "worktree", "add", "--detach", wt2, base).CombinedOutput(); err != nil {
-		t.Fatalf("wt2: %s", out)
+	wt2, err := tm.worktree(context.Background(), base, "w2")
+	if err != nil {
+		t.Fatalf("wt2: %v", err)
 	}
-	defer exec.Command("git", "-C", repo, "worktree", "remove", "--force", wt2).Run()
 	os.WriteFile(filepath.Join(wt1, "base.txt"), []byte("one\n"), 0o644)
 	os.WriteFile(filepath.Join(wt2, "base.txt"), []byte("two\n"), 0o644)
 	c1, err := captureCommits(context.Background(), repo, wt1, base, "w1")
@@ -593,7 +596,7 @@ func testConflictUnit(t *testing.T, repo string) {
 	if err != nil {
 		t.Fatalf("capture2: %v", err)
 	}
-	_, err = integrate(context.Background(), repo, dir, base, append(c1, c2...))
+	_, err = integrate(context.Background(), repo, tm.dir, base, append(c1, c2...))
 	if err == nil {
 		t.Fatalf("expected conflict")
 	}
@@ -625,7 +628,7 @@ func TestTimeoutCancelsModelProcessAndDescendants(t *testing.T) {
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"a"}],"spec":"s"}}`,
 		`{"name":"cv_needs_input","arguments":{"summary":"worker hung"}}`,
 	})
-	bin := filepath.Join(dir, "fakebin")
+	bin := filepath.Join(os.Getenv("GOCACHE"), "fakebin")
 	os.MkdirAll(bin, 0o755)
 	hang := filepath.Join(bin, "worker")
 	os.WriteFile(hang, []byte(`#!/bin/sh
@@ -1086,11 +1089,12 @@ func (s cancelOnOutput) Log(ctx context.Context, e protocol.Event) error {
 }
 
 func TestIdleTurnHonorsCancellation(t *testing.T) {
+	t.Setenv("GOCACHE", t.TempDir())
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	sink := cancelOnOutput{&memSink{}, cancel}
 	dir := t.TempDir()
-	m := &member{id: "lead", role: "lead", argv: fakeModel(t, dir, "lead", "echo 'still thinking'; exit 0", nil)}
+	m := &member{id: "lead", role: "lead", wt: t.TempDir(), argv: fakeModel(t, dir, "lead", "echo 'still thinking'; exit 0", nil)}
 	tm := &team{dir: dir, sink: sink, inbox: map[string][]msg{}}
 	out, err := tm.call(ctx, m, nil, "", "", false)
 	if err != context.Canceled || out.Action != "" || !sink.hasEvent("model_out", "still thinking") {

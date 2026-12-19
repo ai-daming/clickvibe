@@ -4,9 +4,9 @@
   "capacity": 2,
   "poll_seconds": 5,
   "models": {
-    "lead": ["codex", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=true", "-"],
-    "worker": ["codex", "exec", "--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=true", "-"],
-    "reviewer": ["codex", "exec", "--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=true", "-"],
+    "lead": ["codex", "exec", "--skip-git-repo-check", "--sandbox", "runner", "-"],
+    "worker": ["codex", "exec", "--sandbox", "runner", "-"],
+    "reviewer": ["codex", "exec", "--sandbox", "runner", "-"],
     "max_workers": 3,
     "timeout_seconds": 1800
   }

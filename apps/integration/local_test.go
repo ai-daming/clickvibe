@@ -130,7 +130,25 @@ func TestPullToMerge(t *testing.T) {
 	pr := repo(t)
 	// Advance main after the two worktrees were assigned. Neither worker
 	// should chase it, but checks and review must include it in this run.
-	t.Setenv("TEST_UPSTREAM", pr.Path)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if err := os.WriteFile(filepath.Join(pr.Path, "upstream.txt"), []byte("upstream\n"), 0600); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if out, err := exec.Command("git", "-C", pr.Path, "add", "upstream.txt").CombinedOutput(); err != nil {
+			http.Error(w, string(out), http.StatusInternalServerError)
+			return
+		}
+		if out, err := exec.Command("git", "-C", pr.Path, "commit", "-qm", "upstream").CombinedOutput(); err != nil {
+			http.Error(w, string(out), http.StatusInternalServerError)
+		}
+	}))
+	defer upstream.Close()
+	t.Setenv("TEST_UPSTREAM", upstream.URL)
 	pr.Checks = append(pr.Checks, []string{"test", "-f", "upstream.txt"})
 	archive := t.TempDir()
 	desk, _ := open(t, pr, archive)
@@ -145,7 +163,7 @@ func TestPullToMerge(t *testing.T) {
 	bin := t.TempDir()
 	models := p.Models{
 		Lead: fake(t, bin, "lead", `cat >/dev/null
-if test -f "$0.assigned"; then
+if test -f "$TMPDIR/assigned"; then
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_review","arguments":{"summary":"integrate"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo 'I finished this turn.'
 else
@@ -154,7 +172,7 @@ else
  case "$branch" in clickvibe/*) ;; *) echo "no independent task branch" >&2; exit 25 ;; esac
  test "$(git rev-parse HEAD)" = "$(git rev-parse main)" || exit 26
  test "$(git rev-parse "$branch")" = "$(git rev-parse main)" || exit 28
- touch "$0.assigned"
+ touch "$TMPDIR/assigned"
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_assign","arguments":{"assignments":[{"id":"one","task":"create feature.txt"},{"id":"two","task":"create docs.txt"}],"spec":"file pair"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo 'I finished this turn.'
 fi
@@ -162,9 +180,7 @@ fi
 		Worker: fake(t, bin, "worker", `input=$(cat)
 case "$input" in
  *'Agent: one'*)
-   echo upstream > "$TEST_UPSTREAM/upstream.txt"
-   git -C "$TEST_UPSTREAM" add upstream.txt
-   git -C "$TEST_UPSTREAM" commit -qm upstream
+   curl -fsS --noproxy '*' -X POST "$TEST_UPSTREAM"
    echo complete > feature.txt ;;
  *'Agent: two'*) echo docs > docs.txt ;;
  *) exit 21 ;;
