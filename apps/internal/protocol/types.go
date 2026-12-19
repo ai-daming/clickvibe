@@ -203,13 +203,6 @@ type PR struct {
 	Merged bool   `json:"merged"`
 	Closed bool   `json:"closed"`
 }
-type Review struct {
-	Decision string `json:"decision"` // approve, changes, wait
-	Message  string `json:"message"`
-	Head     string `json:"head"`
-	Base     string `json:"base"`
-	Digest   string `json:"digest"`
-}
 
 // Proposal is the Lead's proposed correction of an Issue body, bound to the
 // issue digest it was written against. The body only changes after the
@@ -248,7 +241,14 @@ type Job struct {
 	// judge what a change invalidated and what still applies; Workers only
 	// receive their own assignment materials. A handoff never revives an
 	// expired approval.
-	Handoff  *Handoff `json:"handoff,omitempty"`
+	Handoff *Handoff `json:"handoff,omitempty"`
+	// Rounds is the issue's formal review history the Server already holds,
+	// oldest first: every recorded conclusion with its round number,
+	// reviewer identity, guidance version, scope, findings and evidence. It
+	// lets a changed or re-formed team restore what previous reviewers
+	// found, on what basis, and what is still unresolved. It informs
+	// independent judgment; it never authorizes anything.
+	Rounds   []Review `json:"rounds,omitempty"`
 	Feedback string   `json:"-"` // In-process rendering only. A Team reads the Issue before its first turn.
 	Board    bool     `json:"board"`
 }
@@ -393,6 +393,16 @@ type Sink interface {
 	Propose(context.Context, Proposal) error
 	Log(context.Context, Event) error
 	Board(context.Context, BoardRequest) ([]Post, error)
+}
+
+// ReviewRecorder is implemented by sinks that persist formal review
+// conclusions while the run continues, so an interrupted run never loses
+// what a reviewer already concluded. Unlike Spec or Propose, a failed or
+// unsupported record is a visible gap, never a false approval: the Team
+// notes it and the delivered result still carries the last conclusion. The
+// Server accepts a record only under the live claim.
+type ReviewRecorder interface {
+	RecordReview(ctx context.Context, r Review) error
 }
 
 // BodyEditor is implemented by hosts whose backend can edit an issue's

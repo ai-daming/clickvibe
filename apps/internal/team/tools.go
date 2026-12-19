@@ -40,6 +40,17 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 				props[key] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
 			case "carry":
 				props[key] = map[string]any{"type": "boolean"}
+			case "findings":
+				props[key] = map[string]any{"type": "array", "items": map[string]any{
+					"type": "object", "additionalProperties": false, "required": []string{"severity", "title"},
+					"properties": map[string]any{
+						"id":       map[string]string{"type": "string", "description": "tracker ID of an existing finding; omit for a new one"},
+						"severity": map[string]string{"type": "string", "description": "blocker, suggestion or gap"},
+						"title":    map[string]string{"type": "string"},
+						"detail":   map[string]string{"type": "string", "description": "location, trigger, impact, reproduction basis"},
+						"status":   map[string]string{"type": "string", "description": "open, resolved or overturned"},
+						"basis":    map[string]string{"type": "string", "description": "evidence behind this round's judgment"},
+					}}}
 			default:
 				props[key] = map[string]string{"type": "string"}
 			}
@@ -76,9 +87,12 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 	case "worker":
 		add("done", "Submit your work and describe the result and checks. The harness records the commits.", "summary")
 	case "reviewer":
-		add("approve", "Formally approve the inspected candidate. Include review evidence.", "summary")
-		add("changes", "Return findings and request changes.", "summary")
-		add("wait", "Identify missing evidence that prevents a decision.", "summary")
+		reviewFields := func(required ...string) []string {
+			return append(required, "scope?", "acceptance?", "evidence?", "architecture?", "object?", "object_digest?", "findings?")
+		}
+		add("approve", "Formally approve the inspected candidate. State in scope what you actually reviewed, the acceptance situation, the evidence and architecture judgments your approval rests on, and any non-blocking suggestions. Reference every open blocker and evidence gap by id, resolved or overturned with this round's basis: silence never closes a finding and an approval cannot stand on one. A simple task may carry only the summary.", reviewFields("summary")...)
+		add("changes", "Return findings and request changes. Report each defect as a finding — severity blocker for what must be fixed, suggestion for an improvement, gap for what you could not judge — with location, trigger, impact and reproduction basis. Re-judge tracked findings by id with their new status and basis. State in scope what you actually reviewed and the acceptance situation.", reviewFields("summary")...)
+		add("wait", "Identify the evidence that is missing before a decision is possible. Report each unknown as a finding with severity gap, naming what is missing, the facts already established and a workable next step. State in scope what you actually reviewed so far.", reviewFields("summary")...)
 	}
 	return defs
 }
@@ -270,6 +284,9 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			details = append(details, a.ID+" — "+a.Task)
 		}
 		details = append(details, op.Spec, strings.Join(op.Integrate, ", "), op.Summary, op.To, op.Message, op.ProposedTitle, op.ProposedBody)
+		for _, f := range op.Findings {
+			details = append(details, f.ID+" "+f.Severity+" "+f.Title)
+		}
 		if line := strings.TrimSpace(strings.Join(details, " ")); line != "" {
 			t.remember(m, name+" request — "+line)
 		}
@@ -321,6 +338,14 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		}
 		t.logf(s.ctx, m.id, m.role, "comment", "", op.Message)
 		return "Comment sent to the human.", nil
+	case "approve", "changes", "wait":
+		// Validate the structured contract at the tool boundary, before any
+		// handoff is recorded: the reviewer gets the diagnosis and can
+		// restate it in this session or the next turn. The program-resolved
+		// object digest is locked into the accepted handoff.
+		if err := t.validateReviewHandoff(&op); err != nil {
+			return "", err
+		}
 	}
 	s.next = op
 	return "Handoff recorded. Finish this turn. The team will process it on return.", nil

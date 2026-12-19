@@ -74,6 +74,11 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler) http.
 			if e = decode(&v); e == nil {
 				e = s.proposeBody(ctx, key, v)
 			}
+		case "review":
+			var v p.Review
+			if e = decode(&v); e == nil {
+				e = s.recordRound(ctx, key, v)
+			}
 		case "comment":
 			var v p.Comment
 			if e = decode(&v); e == nil {
@@ -125,6 +130,10 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler) http.
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/api/logs/artifact" {
 			s.downloadArtifact(w, r)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/logs/review" {
+			s.reviewLog(w, r)
 			return
 		}
 		desk.ServeHTTP(w, r)

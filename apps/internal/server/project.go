@@ -69,6 +69,14 @@ type decision struct {
 	// the next claim's Job. It informs the next Lead and Reviewer; it never
 	// authorizes anything.
 	Handoff *p.Handoff `json:"handoff,omitempty"`
+	// Rounds is the issue's formal review history, oldest first: every
+	// conclusion recorded while a run was live plus every delivered round's
+	// review. Each entry binds its program-assigned round, reviewer identity,
+	// guidance version and the exact versions it judged. It informs
+	// independent judgment and finding tracking across claims; it never
+	// authorizes anything, so an interrupted or expired execution cannot
+	// turn history into an approval.
+	Rounds []p.Review `json:"rounds,omitempty"`
 	// Proposal is the open body correction awaiting the original proposer's
 	// explicit decision. See body.go for the state machine.
 	Proposal *proposal `json:"proposal,omitempty"`
