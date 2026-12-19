@@ -1,12 +1,14 @@
 # ClickVibe 多入口 Lead 对话
 
+> 本文记录 v1.x 设计，旧版源码路径相对于 [main 分支的 apps 目录](https://github.com/ai-daming/clickvibe/tree/main/apps)。
+
 切换前的架构依据为生产 v1.5.0 对应提交 `58dc3829`。
 
 ## 1. 一条业务链路，多个入口
 
 **将需求处理迁入仓库所属 Daemon。首版交付飞书和 Web Console 两个可用入口。** Daemon 托管会话、授权、仓库读取、查重和建单。飞书 Bridge 负责收发消息、下载平台附件、维护原话题及任务通知。Web Console 用同一套接口提供网页需求会话。以后接入钉钉、Slack 等平台时，沿用这两个入口验证过的契约。Issue 创建或沿用后进入现有执行链路。
 
-当前 Bridge 自行运行 `git`、模型 CLI 和 GitHub 写入，Daemon 则已掌握仓库归属、基线、凭据和出站代理。生产上已经观察到 Bridge 直连 GitHub 超时而同机代理成功。迁入现有 Daemon 复用这些运行配置，也让恢复策略只维护一套。保留现有飞书和 Daemon 两个部署，Intake 在 Daemon 内部运行，后台工作与代码执行任务独立限并发。[现有 Bridge 分工](https://github.com/ai-daming/clickvibe/blob/58dc3829/docs/design/feishu-bridge.md#L9-L25) · [Daemon 现有代理接线](https://github.com/ai-daming/clickvibe/blob/58dc3829/apps/daemon/cmd/clickvibe-daemon/main.go#L203-L223)
+当前 Bridge 自行运行 `git`、模型 CLI 和 GitHub 写入，Daemon 则已掌握仓库归属、基线、凭据和出站代理。生产上已经观察到 Bridge 直连 GitHub 超时而同机代理成功。迁入现有 Daemon 复用这些运行配置，也让恢复策略只维护一套。保留现有飞书和 Daemon 两个部署，Intake 在 Daemon 内部运行，后台工作与代码执行任务独立限并发。[现有 Bridge 分工](https://github.com/ai-daming/clickvibe/blob/58dc3829/docs/design/feishu-bridge.md#L9-L25) · Daemon 现有代理接线 `daemon/cmd/clickvibe-daemon/main.go`（提交 58dc3829，L203-L223）
 
 ### 讨论与执行使用同一个 Lead 角色
 
@@ -73,7 +75,7 @@ Daemon 接受确认时，同一事务保存**确认人、来源动作、当前�
 | GitHub 附件上传或建单已经可能发出 | Daemon 记录写入阶段并进入 `write_unknown`。管理员核对远端结果后才可恢复。超时、重启和并发请求都不能直接触发第二次创建。 |
 | Issue 已确认，飞书通知未送达或网页断开 | 飞书重放原话题的绑定或投递。Web 重新打开会话即可读到保存的 Issue 编号。 |
 
-初版沿用现有写入前记录和人工对账能力，由 Daemon 复用其语义。为这次改造新增的重点是**持久化授权和只读故障后的续跑**，以及建单阶段的恢复：建单 POST 之前，同一事务持久化一次性随机标记行（`<!-- clickvibe-intake-create:<32 位小写十六进制> -->`）、精确正文（含已渲染附件和标记的长度预算）、目标身份、授权版本和首次派发时间，并标记派发进行中。只有适配器正向证明请求未发出的瞬时失败才允许同一标记重试一次；其余一律 `write_unknown`。自动核对只在未知建单恢复中运行，绑定唯一核实身份时沿用普通完成流程（飞书原话题经 Bridge 绑定，Web 触发刷新不变），不会重放附件工作。reopen 带来的版本推进让后续再次失败能绕开 Bridge 按状态与版本去重的投递键，把新的 `write_unknown` 提示送到原话题；同版本滞留的管理员请求被 CAS 拒绝。[现有写入前记录与超时处理](https://github.com/ai-daming/clickvibe/blob/58dc3829/apps/feishu-bridge/internal/intake/runner.go#L897-L959)
+初版沿用现有写入前记录和人工对账能力，由 Daemon 复用其语义。为这次改造新增的重点是**持久化授权和只读故障后的续跑**，以及建单阶段的恢复：建单 POST 之前，同一事务持久化一次性随机标记行（`<!-- clickvibe-intake-create:<32 位小写十六进制> -->`）、精确正文（含已渲染附件和标记的长度预算）、目标身份、授权版本和首次派发时间，并标记派发进行中。只有适配器正向证明请求未发出的瞬时失败才允许同一标记重试一次；其余一律 `write_unknown`。自动核对只在未知建单恢复中运行，绑定唯一核实身份时沿用普通完成流程（飞书原话题经 Bridge 绑定，Web 触发刷新不变），不会重放附件工作。reopen 带来的版本推进让后续再次失败能绕开 Bridge 按状态与版本去重的投递键，把新的 `write_unknown` 提示送到原话题；同版本滞留的管理员请求被 CAS 拒绝。现有写入前记录与超时处理 `feishu-bridge/internal/intake/runner.go`（提交 58dc3829，L897-L959）
 
 管理员核对后使用 Daemon Bearer 调用 `POST /api/v1/intakes/{id}/reconcile`，带上会话的 `revision`。确认已建单时提供 `issue_number`，Daemon 读取同仓库的 Issue 并关联结果。确认未建单时用 `reopen: true` 重新收集范围和授权。只有附件上传结果不明时，恢复操作会保留已确认的图片链接，把结果不明的文件标成需人工补传。
 
@@ -81,11 +83,11 @@ Daemon 接受确认时，同一事务保存**确认人、来源动作、当前�
 
 1. **上线前验收两个入口。** 在试点环境验证新链路，并核对 Daemon 的 GitHub 账号、仓库权限和代理与拟启用的飞书路由匹配。
 2. **停旧 Intake，启用新入口。** 切换时停止旧 Bridge 领取未建单工作，保留已发出 GitHub 写入的结果或待核对记录。随后启用 Daemon Intake 和转发版 Bridge，飞书与 Web Console 都从新会话开始。Bridge 沿用消息去重，只把切换后的新提需求事件建成 Intake。若上线受阻，可暂时关闭新需求入口，修复后恢复 Daemon 处理。
-3. **旧 Intake 直接结束。** 旧会话、授权和草稿留在原处。旧话题上的补充或确认不再启动建单，仍需办理的需求由提出人在飞书开新话题，或从 Web Console 新建。本次已确认后超时的旧需求也按此规则处理。已有 Issue 的话题绑定仍由 Bridge 用于执行通知。旧写入结果不明时先用原记录核对 GitHub，确认结果后再处理同一需求。[现有 Bridge 停机处理](https://github.com/ai-daming/clickvibe/blob/58dc3829/apps/feishu-bridge/internal/app/app.go#L235-L248) · [现有写入状态记录](https://github.com/ai-daming/clickvibe/blob/58dc3829/apps/feishu-bridge/internal/store/intake.go#L481-L490)
+3. **旧 Intake 直接结束。** 旧会话、授权和草稿留在原处。旧话题上的补充或确认不再启动建单，仍需办理的需求由提出人在飞书开新话题，或从 Web Console 新建。本次已确认后超时的旧需求也按此规则处理。已有 Issue 的话题绑定仍由 Bridge 用于执行通知。旧写入结果不明时先用原记录核对 GitHub，确认结果后再处理同一需求。现有 Bridge 停机处理 `feishu-bridge/internal/app/app.go`（提交 58dc3829，L235-L248） · 现有写入状态记录 `feishu-bridge/internal/store/intake.go`（提交 58dc3829，L481-L490）
 
 模型和连接由 Daemon 的 `defaults.roles.lead` 和 `repos[].roles.lead` 决定。讨论支持 Pi、Codex 和 Claude Code。讨论超时和 Git 拉取间隔也由 [Daemon 的 Lead 配置](daemon.md) 控制。Bridge 无需模型配置。旧 Daemon 会话保留原记录和操作日志，外写未决时先对账。
 
-**新飞书会话仍用原话题接收结果。** Bridge 复用已有的延后开话题和待投递机制。任务早于话题绑定被发现时，先等待 Daemon 的建单结果和原话题绑定，再投递执行消息。[现有延后建话题规则](https://github.com/ai-daming/clickvibe/blob/58dc3829/apps/feishu-bridge/internal/store/binding.go#L128-L169) · [现有延后任务续投](https://github.com/ai-daming/clickvibe/blob/58dc3829/apps/feishu-bridge/internal/bridge/stream.go#L784-L827)
+**新飞书会话仍用原话题接收结果。** Bridge 复用已有的延后开话题和待投递机制。任务早于话题绑定被发现时，先等待 Daemon 的建单结果和原话题绑定，再投递执行消息。现有延后建话题规则 `feishu-bridge/internal/store/binding.go`（提交 58dc3829，L128-L169） · 现有延后任务续投 `feishu-bridge/internal/bridge/stream.go`（提交 58dc3829，L784-L827）
 
 ## 5. 发布验收
 

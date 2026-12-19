@@ -1,0 +1,186 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"log"
+	"strings"
+
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+// The channels see only the Issue thread. No private draft, work log or
+// delivery diagnostic is copied into it.
+func (s *Server) Discussion(ctx context.Context, project, id string) (p.Item, []p.Comment, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	it, err := s.readItem(ctx, project, id)
+	if err != nil {
+		return p.Item{}, nil, err
+	}
+	cs, err := s.hosts[project].Comments(ctx, id)
+	if it.QuestionID != "" {
+		for _, c := range cs {
+			if c.Role == "lead" && c.RequestID == it.QuestionID {
+				it.Detail = c.Text
+				break
+			}
+		}
+	}
+	return it, cs, err
+}
+
+func (s *Server) Comment(ctx context.Context, project, id string, c p.Comment) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	h := s.hosts[project]
+	if h == nil || id == "" || c.Role != "user" {
+		return errors.New("invalid issue comment")
+	}
+	if _, err := h.Get(ctx, id); err != nil {
+		return err
+	}
+	return s.postComment(ctx, project, id, c)
+}
+
+func (s *Server) postComment(ctx context.Context, project, id string, c p.Comment) error {
+	if strings.TrimSpace(c.Text) == "" {
+		return errors.New("empty issue comment")
+	}
+	if c.RequestID == "" {
+		c.RequestID = token()
+	}
+	if err := s.hosts[project].Comment(ctx, id, c); err != nil {
+		return err
+	}
+	if c.Role == "user" {
+		s.setQuestion(s.owner(project, id), "", "")
+	}
+	return nil
+}
+
+// Only a current Team can write as Lead, and only to its own Issue.
+func (s *Server) leadComment(ctx context.Context, key string, c p.Comment) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, err := s.current(key, false)
+	if err != nil {
+		return err
+	}
+	if c.RequestID == "" || (c.Role != "" && c.Role != "lead") {
+		return errors.New("invalid Lead comment")
+	}
+	msg := p.Comment{Role: "lead", Text: c.Text, RequestID: c.RequestID}
+	if err = s.postComment(ctx, j.Project.Name, j.Issue.ID, msg); err != nil {
+		return err
+	}
+	it := p.Item{Project: j.Project.Name, Issue: j.Issue, Status: "running"}
+	if c.NeedsInput {
+		it.QuestionID = msg.RequestID
+		s.setQuestion(key, "", msg.RequestID)
+	}
+	s.emit(it, msg)
+	return nil
+}
+
+// Keep only a reference to the unanswered Issue comment, scoped to this claim.
+// A late receipt from an earlier question must never clear the next one.
+func (s *Server) setQuestion(key, answered, question string) {
+	s.leases.Lock()
+	defer s.leases.Unlock()
+	l := s.active[key]
+	if l == nil || l.QuestionID == question || (answered != "" && l.QuestionID != answered) {
+		return
+	}
+	l.QuestionID = question
+	// The comment has already been delivered. Never invite a duplicate write
+	// on a display failure. The next heartbeat persists the same lease again.
+	if err := s.persist(l); err != nil {
+		log.Printf("save Lead question reference: %s", strings.ReplaceAll(Safe(err), key, "[claim]"))
+	}
+}
+
+// Deliver in order per channel. A slow connector must not delay execution,
+// hold the project lock over network I/O or cause an Issue write to repeat.
+func (s *Server) OnIssueMessage(notify func(p.Item, p.Comment)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var last chan struct{}
+	s.notify = append(s.notify, func(it p.Item, c p.Comment) {
+		prev := last
+		done := make(chan struct{})
+		last = done
+		go func() {
+			defer close(done)
+			if prev != nil {
+				<-prev
+			}
+			notify(it, c)
+		}()
+	})
+}
+
+func (s *Server) emit(it p.Item, c p.Comment) {
+	for _, send := range s.notify {
+		send(it, c)
+	}
+}
+func (s *Server) announce(key, when string, it p.Item, text string) {
+	s.emit(it, p.Comment{Role: "server", Text: text, RequestID: hash(key, when), At: s.now().UTC()})
+}
+
+// A claim or a Runner process alone does not mean a Team started.
+// Record the actual start with the live claim so replays and restarts
+// neither re-announce nor grant an expired Team any rights.
+func (s *Server) started(key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.leases.Lock()
+	defer s.leases.Unlock()
+	l := s.active[key]
+	if l == nil || l.Started || !s.now().Before(l.Until) {
+		return nil
+	}
+	n := *l
+	n.Started = true
+	if err := s.persist(&n); err != nil {
+		return err
+	}
+	*l = n
+	it := p.Item{Project: l.Job.Project.Name, Issue: l.Job.Issue, Status: "running"}
+	s.announce(key, "start", it, "✅ Team 已领取 Issue #"+it.Issue.ID+"，开始干活了。")
+	return nil
+}
+
+// A returned candidate can also have a check or integration failure for the
+// team to handle. It is local execution context, never a public comment.
+func teamComments(ctx context.Context, h p.Host, id string, d decision) ([]p.Comment, error) {
+	cs, err := h.Comments(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if d.Hold == "" && d.Detail != "" {
+		cs = append(cs, p.Comment{Role: "system", Text: d.Detail})
+	}
+	return cs, nil
+}
+
+func (s *Server) comments(ctx context.Context, key string) ([]p.Comment, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, err := s.current(key, false)
+	if err != nil {
+		return nil, err
+	}
+	d, err := readDecision(ctx, j.Project, j.Issue.ID)
+	if err != nil {
+		return nil, err
+	}
+	return teamComments(ctx, s.hosts[j.Project.Name], j.Issue.ID, d)
+}
+
+// Old teams still running through a runner upgrade read the same thread.
+func (s *Server) feedback(ctx context.Context, key string) (string, error) {
+	cs, err := s.comments(ctx, key)
+	return p.Transcript(cs), err
+}

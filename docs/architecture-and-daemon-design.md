@@ -1,5 +1,7 @@
 # ClickVibe 整体架构总纲
 
+> 本文记录 v1.x 设计，旧版源码路径相对于 [main 分支的 apps 目录](https://github.com/ai-daming/clickvibe/tree/main/apps)。
+
 > **文档定位**：ClickVibe 整体架构说明与模块索引；各独立组件的详细设计与实施规格分别维护在 `docs/design/` 下的独立文档中。  
 > **适用仓库**：`ai-daming/clickvibe`（单仓 `/apps/` 分模块）
 
@@ -36,7 +38,7 @@ flowchart LR
 
   GH["GitHub Issues & PRs (唯一真源 / 队列 / 交付物)"]
 
-  subgraph C2["组件 2: 自治调度与执行引擎 (apps/daemon · Go 单二进制)"]
+  subgraph C2["组件 2: 自治调度与执行引擎 (daemon · Go 单二进制)"]
     Discover["Opt-out Issue 发现 & 多 Repo 公平调度"]
     Lead["Lead Agent (强模型动态总控) + cv-worker (便宜并行)"]
     Gate["独立 Review 门禁 & 合并守卫"]
@@ -45,7 +47,7 @@ flowchart LR
 
   subgraph C3["组件 3: 人机反馈通路 (HITL)"]
     GHComment["GitHub 评论 (内置零依赖兜底)"]
-    Feishu["apps/feishu-bridge (可选)"]
+    Feishu["feishu-bridge (可选)"]
   end
 
   subgraph C4["组件 4: 可视化控制台 (apps/dsh-plugin)"]
@@ -68,8 +70,8 @@ flowchart LR
 | 组件 | 仓内路径 | 核心职责 | 独立可交付 Output | 详细设计文档 |
 |---|---|---|---|---|
 | **组件 1：需求澄清与建单** | `skills/` | 跨仓预研、澄清需求、拆分 Sub-Issues 与 `Depends-on` 依赖 | **标准化的 GitHub Issue**（工具无关，DSH / Codex / Claude 通用） | `docs/design/skills.md`（待编写） |
-| **组件 2：自治调度与执行引擎** | `apps/daemon/` | Go 单二进制常驻引擎：多 Repo 发现与公平调度、Lead + `cv-worker` 异构动态调度、独立 Review 门禁、双层日志/Run Tree、崩溃恢复、Control API + SSE | ① **GitHub PR / 合并代码**<br>② **Control HTTP API + SSE**<br>③ **单静态二进制 + systemd 服务** | **[docs/design/daemon.md](design/daemon.md)**（已定稿） |
-| **组件 3：外部人机反馈桥接** | `apps/feishu-bridge/`（可选） | Go 单二进制独立薄服务：支持非技术人员在飞书群多轮聊天/发截图建 Issue（继承小苹果体验），并订阅 Daemon SSE 按 `quiet / compact(默认) / verbose` 三档推送进展、收回复/插话/审批合并 | ① **飞书多轮建单 → GitHub Issue**<br>② **人类回复 / 审批 / Steering 指令** | **[docs/design/feishu-bridge.md](design/feishu-bridge.md)**（已定稿） |
+| **组件 2：自治调度与执行引擎** | `daemon/` | Go 单二进制常驻引擎：多 Repo 发现与公平调度、Lead + `cv-worker` 异构动态调度、独立 Review 门禁、双层日志/Run Tree、崩溃恢复、Control API + SSE | ① **GitHub PR / 合并代码**<br>② **Control HTTP API + SSE**<br>③ **单静态二进制 + systemd 服务** | **[docs/design/daemon.md](design/daemon.md)**（已定稿） |
+| **组件 3：外部人机反馈桥接** | `feishu-bridge/`（可选） | Go 单二进制独立薄服务：支持非技术人员在飞书群多轮聊天/发截图建 Issue（继承小苹果体验），并订阅 Daemon SSE 按 `quiet / compact(默认) / verbose` 三档推送进展、收回复/插话/审批合并 | ① **飞书多轮建单 → GitHub Issue**<br>② **人类回复 / 审批 / Steering 指令** | **[docs/design/feishu-bridge.md](design/feishu-bridge.md)**（已定稿） |
 | **组件 4：可视化控制台** | `apps/dsh-plugin/` | DSH 插件前端：多节点全局看板、Lead/Worker Run Tree 实时过程流、Steering 插话、Repo 级模型与策略热配置、统计 | **多节点观测与控制 UI**（纯无状态消费者，关闭不影响后台） | `docs/design/dsh-plugin.md`（待编写） |
 
 ---
@@ -99,7 +101,7 @@ clickvibe/
 
 1. **砍掉 Daemon 侧 Intake 对话托管**：移除 `intakes` 表、聊天同步与 `/api/v1/intakes/*`，建单归上游任意工具。
 2. **砍掉优先级与「现在开始」插队**：无 `priority`、无 `now_label`，统一多 Repo 公平轮询 + FIFO。
-3. **砍掉飞书强耦合**：`apps/daemon` 零飞书 SDK 依赖，飞书降级为独立可选的 `apps/feishu-bridge`。
+3. **砍掉飞书强耦合**：`daemon` 零飞书 SDK 依赖，飞书降级为独立可选的 `feishu-bridge`。
 4. **砍掉 Go 侧静态 Wave 编排器**：由强模型 **Lead Agent** 通过内置 **`cv-worker`** 动态调度便宜 Worker（`glm-5.3-flash` 等），外层 Go 只守确定性骨架与独立 Review/合并门禁。
 5. **Daemon 切换为 Go 单二进制**：零 CGO 纯 Go SQLite，一条命令交叉编译分发至多台服务器。
 
@@ -108,4 +110,4 @@ clickvibe/
 ## 5. 自举交付路线图
 
 1. **Stage 1（优先）**：交付并部署 **组件 2（[docs/design/daemon.md](design/daemon.md)）** 至 `daming-ubuntu`，跑通 `lead(强模型) + cv-worker(便宜模型) + reviewer(独立强模型)` 闭环。
-2. **Stage 2（进入自举）**：后续的 **组件 1（`skills/`）**、**组件 3（`apps/feishu-bridge`）** 与 **组件 4（`apps/dsh-plugin`）** 均可直接通过建 GitHub Issue 交给 `daming-ubuntu` 上的 `clickvibe-daemon` 自主开发交付。
+2. **Stage 2（进入自举）**：后续的 **组件 1（`skills/`）**、**组件 3（`feishu-bridge`）** 与 **组件 4（`apps/dsh-plugin`）** 均可直接通过建 GitHub Issue 交给 `daming-ubuntu` 上的 `clickvibe-daemon` 自主开发交付。

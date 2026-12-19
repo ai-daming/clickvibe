@@ -1,12 +1,14 @@
 # ClickVibe 统一 Git 执行层设计
 
+> 本文记录 v1.x 设计，旧版源码路径相对于 [main 分支的 apps 目录](https://github.com/ai-daming/clickvibe/tree/main/apps)。
+
 状态：设计提案。基线为 2026-12-11 的 `main` 和 `dev`，提交 `ccf5bf60`。
 
 ## 决策与范围
 
 PR #439 在合并前拉取代码时收到 `curl 56 / GnuTLS recv error / early EOF`，合并队列随即暂停。任务工作树会重试同类错误，Daemon Intake 和飞书本地 Intake 各有重试规则，但漏掉该报文。代理已经接入，日志只能确定传输中断。
 
-在 `apps/internal` 下建立共享 Go 模块，作为 **ClickVibe 自己发起的 Git 命令的统一执行入口**。Daemon 和飞书 Bridge 在各自的进程内调用它，继续使用系统 Git、当前进程的仓库目录和凭据。沿用已有共享模块的部署方式，无需额外部署 Git 服务。 [现有共享模块](https://github.com/ai-daming/clickvibe/blob/ccf5bf60/apps/daemon/go.mod#L5-L12)
+在 `internal` 下建立共享 Go 模块，作为 **ClickVibe 自己发起的 Git 命令的统一执行入口**。Daemon 和飞书 Bridge 在各自的进程内调用它，继续使用系统 Git、当前进程的仓库目录和凭据。沿用已有共享模块的部署方式，无需额外部署 Git 服务。 现有共享模块 `daemon/go.mod`（提交 ccf5bf60，L5-L12）
 
 ## 执行契约
 
@@ -18,7 +20,7 @@ PR #439 在合并前拉取代码时收到 `curl 56 / GnuTLS recv error / early E
 ## Proxy 和凭据
 
 - 执行层统一应用代理环境，沿用现有 `proxy` 和 `NO_PROXY` 的配置语义，保留 HTTP、HTTPS、SOCKS 和回环绕过。Daemon 传入现有代理配置，飞书本地 Intake 沿用 Bridge 的服务环境。
-- Git 仍按现有配置决定路由。`http.proxy`、URL 作用域配置和 `remote.<name>.proxy` 可覆盖环境代理，SSH 沿用现有配置。每次尝试使用同一份代理和仓库身份，例如当前路由的 `GH_CONFIG_DIR`。代理认证失败时直接报告，保持当前线路及 TLS 校验。 [Daemon 代理实现](https://github.com/ai-daming/clickvibe/blob/ccf5bf60/apps/daemon/internal/config/proxy.go#L80-L118) · [Git 代理配置](https://git-scm.com/docs/git-config#Documentation/git-config.txt-httpproxy)
+- Git 仍按现有配置决定路由。`http.proxy`、URL 作用域配置和 `remote.<name>.proxy` 可覆盖环境代理，SSH 沿用现有配置。每次尝试使用同一份代理和仓库身份，例如当前路由的 `GH_CONFIG_DIR`。代理认证失败时直接报告，保持当前线路及 TLS 校验。 Daemon 代理实现 `daemon/internal/config/proxy.go`（提交 ccf5bf60，L80-L118） · [Git 代理配置](https://git-scm.com/docs/git-config#Documentation/git-config.txt-httpproxy)
 - 日志只提供脱敏的阶段、操作、尝试次数、耗时和原因。可附已知的代理配置来源，实际出站路线通过需要时的只读连接探测核对。
 
 ## 重试与 Timeout
@@ -41,7 +43,7 @@ PR #439 在合并前拉取代码时收到 `curl 56 / GnuTLS recv error / early E
 
 ## 发布对账
 
-合并队列继续记录目标分支、预期 base 和候选 head，再由执行层发起单次条件 `push`。回执丢失时通过现有路径读取远端。候选已落地就确认成功；仍在原 base 时，核对审批和候选再决定是否重发；目标已前移或远端不可读时，按当前队列状态重新评估或保留待查。执行层可重试对账所需的读取。 [合并队列对账](https://github.com/ai-daming/clickvibe/blob/ccf5bf60/apps/daemon/internal/mergequeue/queue.go#L222-L260)
+合并队列继续记录目标分支、预期 base 和候选 head，再由执行层发起单次条件 `push`。回执丢失时通过现有路径读取远端。候选已落地就确认成功；仍在原 base 时，核对审批和候选再决定是否重发；目标已前移或远端不可读时，按当前队列状态重新评估或保留待查。执行层可重试对账所需的读取。 合并队列对账 `daemon/internal/mergequeue/queue.go`（提交 ccf5bf60，L222-L260）
 
 队列条目按持久化身份与任务关联：可等待类失败时条目不丢弃，任务按 [Daemon 设计 §5.1](../design/daemon.md#51-状态机) 等待，恢复后同一条目继续处理；已落地的候选不重复发布。
 

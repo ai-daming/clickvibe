@@ -1,5 +1,7 @@
 # ClickVibe 代码托管平台接入设计
 
+> 本文记录 v1.x 设计，旧版源码路径相对于 [main 分支的 apps 目录](https://github.com/ai-daming/clickvibe/tree/main/apps)。
+
 状态为设计提案。基线为 `dev` 的 `6e5ebd8d`。对应 [Issue #445](https://github.com/ai-daming/clickvibe/issues/445)。
 
 ## 决策
@@ -8,7 +10,7 @@
 
 Git 执行层继续处理本地仓库、`fetch`、`push` 和 Git 提交对象。托管平台适配器处理 Issue、PR/MR、评论、审查、CI 和托管平台的合并证据。任务授权、状态机、冻结候选、写入对账和最终交付判定仍由业务层拥有。 [Git 执行层设计](2026-12-11-git-operations-design.md)
 
-目前 [PR #423](https://github.com/ai-daming/clickvibe/pull/423) 的事故记录证明了两个问题。GitHub 对 `gh pr edit` 返回 GraphQL 内部错误，系统在读取与正文更新时采用不同分类。正文更新随后暂停在 `update_pr_body`。当时的只读核对发现 PR 开放、HEAD 匹配、正文与待写正文不同。现有测试将该无 HTTP 状态的报文列为正文写入不可进入自动重试，因此设计需要明确改变的是**进入写入对账的条件**。先从这一条路径验证公共错误契约，再归并其他调用。 [只读错误处理 #368](https://github.com/ai-daming/clickvibe/issues/368) · [适配器现有测试](../../apps/daemon/internal/github/client_test.go) · [正文更新与对账](../../apps/daemon/internal/runner/delivery.go)
+目前 [PR #423](https://github.com/ai-daming/clickvibe/pull/423) 的事故记录证明了两个问题。GitHub 对 `gh pr edit` 返回 GraphQL 内部错误，系统在读取与正文更新时采用不同分类。正文更新随后暂停在 `update_pr_body`。当时的只读核对发现 PR 开放、HEAD 匹配、正文与待写正文不同。现有测试将该无 HTTP 状态的报文列为正文写入不可进入自动重试，因此设计需要明确改变的是**进入写入对账的条件**。先从这一条路径验证公共错误契约，再归并其他调用。 [只读错误处理 #368](https://github.com/ai-daming/clickvibe/issues/368) · 适配器现有测试 `daemon/internal/github/client_test.go` · 正文更新与对账 `daemon/internal/runner/delivery.go`
 
 独立部署托管平台服务会新增 RPC 和远端写入授权的边界，当前设计采用进程内适配。各阶段仍可只拿自己的接口和证据；平台专属字段在 GitHub 或 GitLab 适配器内解释。
 
@@ -27,7 +29,7 @@ flowchart LR
 
 ## 调用接口与仓库身份
 
-由 Daemon 的组装入口把适配器注入到已有调用方。沿用 Discovery `Source` 和 Intake `IssueClient` 的职责，把 Intake 的 `github.CreatedIssue` 与 `github.IntakeIssue` 收敛为业务投影。Runner 保留交付回读、生命周期读取、合并与查证的边界；Reviewer 通过自己的接口取候选和独立检查证据。平台适配器可以实现多个接口，每个调用方只依赖其所需的方法和返回字段。 [Daemon 组装入口](../../apps/daemon/cmd/clickvibe-daemon/main.go) · [Discovery](../../apps/daemon/internal/discovery/discovery.go) · [Intake](../../apps/daemon/internal/intake/worker.go) · [Runner](../../apps/daemon/internal/runner/execute.go)
+由 Daemon 的组装入口把适配器注入到已有调用方。沿用 Discovery `Source` 和 Intake `IssueClient` 的职责，把 Intake 的 `github.CreatedIssue` 与 `github.IntakeIssue` 收敛为业务投影。Runner 保留交付回读、生命周期读取、合并与查证的边界；Reviewer 通过自己的接口取候选和独立检查证据。平台适配器可以实现多个接口，每个调用方只依赖其所需的方法和返回字段。 Daemon 组装入口 `daemon/cmd/clickvibe-daemon/main.go` · Discovery `daemon/internal/discovery/discovery.go` · Intake `daemon/internal/intake/worker.go` · Runner `daemon/internal/runner/execute.go`
 
 | 调用入口 | 进入该阶段才读取或执行的能力 | 保留的边界 |
 | --- | --- | --- |
@@ -35,8 +37,8 @@ flowchart LR
 | Intake | 查相似 Issue，读取单一已有 Issue，创建 Issue 及上传所需附件 | 保留查重范围和写入身份。附件按操作类型区分读取及写入；GitLab 附件能否满足现有生命周期需另验。 |
 | Runner 交付和恢复 | 按项目及分支查唯一变更请求，创建变更请求、更新正文，读取其身份、状态和正文 | `FindPR` 找到候选后使用 `GetPRDelivery` 回读。交付回读不查 CI。生命周期读取可包含合并对象，正文和必需检查由各自阶段读取。 |
 | Reviewer 与 CI | 冻结的源及目标、候选版本、文件/差异、审查结果、审批规则和流水线/检查；按需读取关联失败日志 | 平台批准、ClickVibe 独立审查判定与必需检查是不同证据。只接受与冻结候选及适用目标基线匹配的证据。 |
-| HITL | 读取和发布评论、查证用户身份、确认对应项目与话题 | 授权者与恢复指令仍由 ClickVibe 判断。平台动作和评论仅作为输入及投递确认。 [HITL 评论入口](../../apps/daemon/internal/hitl/github.go) |
-| 合并与收尾 | 执行授权的原生合并或读取外部合并结果；精确回读合并对象、已验证的父提交和目标 ref | 平台“已合并”可记录为状态。关闭 Issue、清理分支和交付完成仍以现有策略的 Git/平台证明为准。 [合并与收尾](../../apps/daemon/internal/runner/delivery.go) |
+| HITL | 读取和发布评论、查证用户身份、确认对应项目与话题 | 授权者与恢复指令仍由 ClickVibe 判断。平台动作和评论仅作为输入及投递确认。 HITL 评论入口 `daemon/internal/hitl/github.go` |
+| 合并与收尾 | 执行授权的原生合并或读取外部合并结果；精确回读合并对象、已验证的父提交和目标 ref | 平台“已合并”可记录为状态。关闭 Issue、清理分支和交付完成仍以现有策略的 Git/平台证明为准。 合并与收尾 `daemon/internal/runner/delivery.go` |
 
 平台身份由供应商类型与已配置实例区分，项目身份采用该实例内可验证的稳定项目 ID。项目路径只是解析与显示用的别名。对象引用再绑定 `Issue` 或 `ChangeRequest` 类型和项目内编号。源项目、目标项目、源分支、目标分支、源 HEAD、冻结基线分别绑定。对象路径、显示名、跳转链接及凭据引用与身份分开保存。GitHub 的 `owner/repo` 仍可解析到现有默认实例。GitLab 的项目 ID 和 URL 编码的项目路径、MR IID 在各自语义下解析，支持多级 namespace。 [GitLab Issue 字段](https://docs.gitlab.com/api/issues/) · [GitLab MR 路径](https://docs.gitlab.com/api/merge_requests/)
 
@@ -61,11 +63,11 @@ flowchart LR
 
 - 适配器为每次调用提供适用的实例、凭据引用、代理环境、操作类型和证据投影，使用调用方给定的截止时间。GitHub 首轮保留当前 CLI 的单次上限（60 秒）以及现有只读退避（500 毫秒、1.5 秒），后续统一记录实际耗时和尝试次数。只读临时错误可在总预算内重试。认证、授权、证书或其他明确拒绝直接返回。限流保留服务端已知的重试提示，服从父期限。取消和超时保留语义与脱敏原因。
 - 对写入分别返回已确认的回执、明确拒绝、结果未知。写入只发一次，由业务接管结果未知后的回读。HTTP 状态、GraphQL 错误、响应截断以及进程取消发生在哪个阶段，由适配器解释。只有特定操作对应的可识别证据才触发相应分支。发生连接错误时，能否证明请求尚未送达由实际执行证据决定。错误消息保留阶段、操作、提供方及有界脱敏原因，凭据和原始响应留在适配边界内。
-- 先统一 `github.Client.Command`、`runReadOnly` 和 `apiGET` 的调用契约。迁移 `readCIEvidence` 时保留流式 stdout/stderr 上限与精确候选校验。迁移 `intakeAttachmentAPI` 时保留每仓库 `GH_CONFIG_DIR`、上传所需的响应帧校验和读写区分。收敛 HTTP/CLI 执行入口时保留各阶段访问边界、相应平台可信主机和凭据范围。 [GitHub CLI 客户端](../../apps/daemon/internal/github/client.go) · [CI 专项读取](../../apps/daemon/internal/github/ci_diagnostics.go) · [附件执行路径](../../apps/daemon/internal/github/intake_attachment.go)
+- 先统一 `github.Client.Command`、`runReadOnly` 和 `apiGET` 的调用契约。迁移 `readCIEvidence` 时保留流式 stdout/stderr 上限与精确候选校验。迁移 `intakeAttachmentAPI` 时保留每仓库 `GH_CONFIG_DIR`、上传所需的响应帧校验和读写区分。收敛 HTTP/CLI 执行入口时保留各阶段访问边界、相应平台可信主机和凭据范围。 GitHub CLI 客户端 `daemon/internal/github/client.go` · CI 专项读取 `daemon/internal/github/ci_diagnostics.go` · 附件执行路径 `daemon/internal/github/intake_attachment.go`
 
 ### PR #423 的恢复设计
 
-现有 `updatePRBody` 对已识别的暂态写入错误最多发起三个写请求。第一次写后才回读；后续写前必须检查正文和本地授权。设计保留这条已有路径的范围，将 #423 的无 HTTP 状态 GraphQL 内部报文明确纳入 **写入未知**，使第一次写后执行窄回读。请求 ID 作为诊断，不当作目标或操作已生效的证据。 [现有正文更新与恢复](../../apps/daemon/internal/runner/delivery.go)
+现有 `updatePRBody` 对已识别的暂态写入错误最多发起三个写请求。第一次写后才回读；后续写前必须检查正文和本地授权。设计保留这条已有路径的范围，将 #423 的无 HTTP 状态 GraphQL 内部报文明确纳入 **写入未知**，使第一次写后执行窄回读。请求 ID 作为诊断，不当作目标或操作已生效的证据。 现有正文更新与恢复 `daemon/internal/runner/delivery.go`
 
 1. 发出写请求前，在任务操作记录上绑定实例、项目、对象编号、源/目标项目及分支、精确 HEAD、适用的目标基线、要写入的正文摘要及可取得的正文前像摘要。保留任务修订和授权记录。正文比较沿用 CRLF 归一化与端点空白处理。带在途写入的旧记录缺少前像时仍可通过回读确认已送达。
 2. 回读精确对象的身份、状态与正文。正文已达到意图且身份仍匹配，按既有规则确认并推进审查。同 HEAD 的候选也可能换了目标项目或分支，身份及基线应分别校验。正文与前像及预期均不一致时保留观察到的外部编辑并交业务处置。读不全或未读到时保留原操作。
@@ -97,7 +99,7 @@ flowchart LR
 
 在真实 GitLab 试点需要持久化新身份时，再做附加迁移。先增加可空的托管平台绑定或旁表，读取时把缺失绑定解释为当前 GitHub 默认实例。保留已有 `repo`、`issue_key`、`pr_number`、`pr_url`、Feishu 路由和审查记录。新项目使用自动合成且不可碰撞的内部键，绑定由实例与供应商稳定项目 ID 决定。显示名或项目路径重命名只更新别名和链接。旧记录能无歧义地解析到默认 GitHub，新的显式绑定有校验冲突的唯一约束。
 
-首次升级时盘点并分别验证普通任务、已有审查证据、待确认写入、游标/依赖四类记录。代表样本通过后按实例与项目批次验证引用完整性、总量和重复键。GitHub 存量任务在迁移前后仍指向同一仓库、Issue、候选与发布目标。老格式 `kind:identity` 对账记录按任务原绑定解释，已有待确认操作不能随配置修改改认另一个平台。存量任务要跨平台迁移时是显式映射流程，须核对 Issue/MR 身份和证据，期间保留原任务和原发布记录。 [任务持久化](../../apps/daemon/internal/store/tasks.go) · [游标和唯一键](../../apps/daemon/internal/store/schema.go) · [待核对操作格式](../../apps/internal/reconcile/effect.go)
+首次升级时盘点并分别验证普通任务、已有审查证据、待确认写入、游标/依赖四类记录。代表样本通过后按实例与项目批次验证引用完整性、总量和重复键。GitHub 存量任务在迁移前后仍指向同一仓库、Issue、候选与发布目标。老格式 `kind:identity` 对账记录按任务原绑定解释，已有待确认操作不能随配置修改改认另一个平台。存量任务要跨平台迁移时是显式映射流程，须核对 Issue/MR 身份和证据，期间保留原任务和原发布记录。 任务持久化 `daemon/internal/store/tasks.go` · 游标和唯一键 `daemon/internal/store/schema.go` · 待核对操作格式 `internal/reconcile/effect.go`
 
 有在途写入时，恢复或回滚依赖可读的持久化状态和实际远端读回。只有已排空或有兼容处理器时才切换执行所有者。不能用旧 SQLite 快照覆盖可能已经生效的远端操作。恢复时复核远端效果、事件游标和去重键，保证任务未被另一个实例重复领单。 [热升级与单所有者交接](../design/hot-upgrade.md)
 

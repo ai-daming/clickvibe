@@ -1,26 +1,28 @@
-# 组件 3：`apps/feishu-bridge`（飞书需求入口与人机反馈桥接）详细设计
+# 组件 3：`feishu-bridge`（飞书需求入口与人机反馈桥接）详细设计
+
+> 本文记录 v1.x 设计，旧版源码路径相对于 [main 分支的 apps 目录](https://github.com/ai-daming/clickvibe/tree/main/apps)。
 
 > **文档定位**：组件 3 的独立详细设计规格书（总纲见 [architecture-and-daemon-design.md](../architecture-and-daemon-design.md)，组件 2 见 [daemon.md](daemon.md)）。  
-> **核心场景**：面向非技术协作者（如 `1b-coach/mr-1b` 团队）的完整飞书交互闭环——**在飞书群里聊天/发截图提需求 → 自动建 GitHub Issue → 驱动 `apps/daemon` 无人值守改代码 → 精简汇报进展、追问、返工与审批合并（或 `auto-if-green` 自动合并交付）**，全程无需接触 GitHub 或命令行。  
+> **核心场景**：面向非技术协作者（如 `1b-coach/mr-1b` 团队）的完整飞书交互闭环——**在飞书群里聊天/发截图提需求 → 自动建 GitHub Issue → 驱动 `daemon` 无人值守改代码 → 精简汇报进展、追问、返工与审批合并（或 `auto-if-green` 自动合并交付）**，全程无需接触 GitHub 或命令行。
 > **实施原则**：本文档已将飞书长连接、图文附件、防连发抢答、防重复建话题、审批防误伤、断线重放防刷屏等**实战必踩坑**全部定死为硬规格，Coding Agent 必须严格按规格落地，不得自行猜测或省略。
 
 ---
 
 ## 1. 定位与解耦边界
 
-`apps/feishu-bridge` 是一个**独立运行的 Go 单二进制服务**，同时承担两个角色，且对 `apps/daemon` **零代码侵入、零共享数据库**：
+`feishu-bridge` 是一个**独立运行的 Go 单二进制服务**，同时承担两个角色，且对 `daemon` **零代码侵入、零共享数据库**：
 
 1. **上游需求入口（Feishu → Daemon Intake）**
    - 群内 `@Bot` 开话题，可继续补充文字、图文混排、截图和文件。Bridge 转发消息和可信送达回执，在原话题呈现 [Daemon Intake](intake.md) 的澄清、确认、恢复状态和 Issue 链接。
    - Daemon 托管授权、模型调用、仓库读取、查重和建单。Bridge 保存 GitHub Issue 与原话题的绑定，沿用既有任务发现及通知机制。
 2. **下游反馈与审批通路（Daemon SSE ↔ 飞书话题）**：
-   - 订阅一个或多个 `apps/daemon` 节点的 `GET /api/v1/events/stream`（`Last-Event-ID` 断点续传）；
+   - 订阅一个或多个 `daemon` 节点的 `GET /api/v1/events/stream`（`Last-Event-ID` 断点续传）；
    - 按 `quiet / compact(默认) / verbose` 三档通知模式将进展推回对应飞书话题（**1 Issue = 1 话题**），并将群成员在话题内的回复翻译为 Daemon Control API 调用（`/reply`、`/steer`、`/actions/*`）。
 
 ```mermaid
 flowchart LR
-  User["飞书群成员 (含非技术人员)"] <-->|"WebSocket 长连接 (无需公网域名)"| Bridge["apps/feishu-bridge (Go 单二进制)"]
-  Bridge <-->|"HTTP Intake、Control API 与 SSE"| Daemon["apps/daemon (N 台节点)"]
+  User["飞书群成员 (含非技术人员)"] <-->|"WebSocket 长连接 (无需公网域名)"| Bridge["feishu-bridge (Go 单二进制)"]
+  Bridge <-->|"HTTP Intake、Control API 与 SSE"| Daemon["daemon (N 台节点)"]
   Daemon -->|"授权后查重、创建 Issue"| GH["GitHub Issues"]
   GH <-->|"自动发现 / 交付 PR / 自动或人工合并"| Daemon
 ```
@@ -30,14 +32,14 @@ flowchart LR
 ## 2. 技术选型、包结构与工程不变量
 
 ### 2.1 技术选型
-- **语言**：Go `1.23+`（与 `apps/daemon` 同构，交叉编译单静态二进制，零 Python 依赖）。
+- **语言**：Go `1.23+`（与 `daemon` 同构，交叉编译单静态二进制，零 Python 依赖）。
 - **飞书接入**：官方 Go SDK `github.com/larksuite/oapi-sdk-go/v3`（WebSocket 长连接模式，直接部署在 `daming-ubuntu`，无需公网 IP/域名/Webhook）。
 - **存储**：纯 Go SQLite（`modernc.org/sqlite`，**零 CGO**，WAL 模式），独立数据库文件，启动即对 `<database>.lock` 加 `flock` 单实例独占锁。
 
-### 2.2 包结构（`apps/feishu-bridge/`）
+### 2.2 包结构（`feishu-bridge/`）
 
 ```text
-apps/feishu-bridge/
+feishu-bridge/
 ├── cmd/clickvibe-feishu/
 │   └── main.go                  # CLI：常驻服务 / --config / --status / --resolve-promotion
 ├── internal/
