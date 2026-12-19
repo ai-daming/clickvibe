@@ -1,0 +1,116 @@
+package team
+
+// Model-facing types and dispatch of the shared-board tools cv_board_read
+// and cv_board_post. Filtering, paging and quote previews are resolved by
+// the server, which owns the final permission decisions; the client maps
+// the arguments, keeps identity bound to the current member and renders
+// only the fields the model needs.
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+// boardArgs are the model-facing arguments of the board tools. The read
+// filter is embedded so both tools share one decoder; Limit is preset to
+// the documented default before decoding. Identity is never accepted from
+// the model: Agent and Role always come from the member that owns the
+// session.
+type boardArgs struct {
+	protocol.BoardFilter
+	Query   string   `json:"query"`
+	Message string   `json:"message"`
+	Quotes  []string `json:"quotes"`
+}
+
+// boardPostView is one rendered board post for the model: the public fields
+// only, with source IDs and one-layer quote excerpts.
+type boardPostView struct {
+	ID            string                `json:"id"`
+	Project       string                `json:"project"`
+	Issue         string                `json:"issue"`
+	Role          string                `json:"role"`
+	Agent         string                `json:"agent"`
+	AuthorDisplay string                `json:"author_display,omitempty"`
+	Time          string                `json:"time"`
+	Text          string                `json:"text"`
+	Quotes        []string              `json:"quotes,omitempty"`
+	QuotePreviews []protocol.BoardQuote `json:"quote_previews,omitempty"`
+}
+
+type boardReadView struct {
+	Posts      []boardPostView `json:"posts"`
+	NextBefore string          `json:"next_before,omitempty"`
+}
+
+func (s *toolSession) invokeBoard(name string, args json.RawMessage) (string, error) {
+	req := boardArgs{BoardFilter: protocol.BoardFilter{Limit: protocol.BoardDefaultLimit}}
+	decoder := json.NewDecoder(bytes.NewReader(args))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil {
+		return "", fmt.Errorf("tool arguments: %w", err)
+	}
+	read := name == "cv_board_read"
+	if read {
+		if req.Limit < 1 || req.Limit > protocol.BoardMaxLimit {
+			return "", fmt.Errorf("limit must be between 1 and %d", protocol.BoardMaxLimit)
+		}
+		if req.Worker != "" {
+			if req.Mine {
+				return "", fmt.Errorf("worker and mine cannot be combined")
+			}
+			if req.Project != "" && req.Project != s.team.job.Project.Name {
+				return "", fmt.Errorf("worker only filters the current project")
+			}
+			req.Project = s.team.job.Project.Name
+		}
+	}
+	// Keep the request context in the member's history, like every other tool.
+	defer func() {
+		details := []string{req.Message, req.Query, req.Project, req.Issue, req.Worker, req.Before}
+		if !read {
+			details = append(details, strings.Join(req.Quotes, ", "))
+		}
+		if line := strings.TrimSpace(strings.Join(details, " ")); line != "" {
+			s.team.remember(s.me, name+" request — "+line)
+		}
+	}()
+	var filter *protocol.BoardFilter
+	action, text, query := "post", req.Message, ""
+	if read {
+		action, text, query, filter = "read", "", req.Query, &req.BoardFilter
+	}
+	posts, err := s.team.sink.Board(s.ctx, protocol.BoardRequest{
+		ID: hexID(12), Agent: s.me.id, Role: s.me.role, Op: action,
+		Text: text, Query: query, Filter: filter, Quotes: req.Quotes,
+	})
+	if err != nil {
+		s.team.note(s.me.id, "board "+action+" failed: "+protocol.Diagnostic(err.Error())+". Continue without the board.")
+		return "", err
+	}
+	s.team.logf(s.ctx, s.me.id, s.me.role, "board", "", oneLine(action+" "+text+query))
+	if !read {
+		if len(posts) == 0 || posts[0].ID == "" {
+			return "", fmt.Errorf("board post returned no id")
+		}
+		out, e := json.Marshal(map[string]string{"id": posts[0].ID})
+		return string(out), e
+	}
+	view := boardReadView{Posts: make([]boardPostView, 0, len(posts))}
+	for _, post := range posts {
+		view.Posts = append(view.Posts, boardPostView{
+			ID: post.ID, Project: post.Project, Issue: post.Issue, Role: post.Role, Agent: post.Agent,
+			AuthorDisplay: post.DisplayAuthor(), Time: post.Time, Text: post.Text,
+			Quotes: post.Quotes, QuotePreviews: post.QuotePreviews,
+		})
+	}
+	if len(posts) > 0 {
+		view.NextBefore = posts[len(posts)-1].NextBefore // cursor of the last returned post only
+	}
+	out, err := json.Marshal(view)
+	return string(out), err
+}

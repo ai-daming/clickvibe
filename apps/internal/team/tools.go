@@ -32,6 +32,10 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 					"properties": map[string]any{"id": map[string]string{"type": "string"}, "task": map[string]string{"type": "string"}}}}
 			case "offset":
 				props[key] = map[string]any{"type": "integer"}
+			case "limit":
+				props[key] = map[string]any{"type": "integer", "minimum": 1, "maximum": protocol.BoardMaxLimit, "default": protocol.BoardDefaultLimit}
+			case "mine":
+				props[key] = map[string]any{"type": "boolean"}
 			case "quotes", "integrate":
 				props[key] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
 			default:
@@ -45,8 +49,14 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 	add("talk", "Send a private, free-form message to a teammate by ID (including lead and review).", "to", "message")
 	add("inbox", "Read your new messages.")
 	if board {
-		add("read", "Search the shared board for posts and IDs.", "query?")
-		add("post", "Share a public post. Optional quotes are post IDs.", "message", "quotes?")
+		readDesc := "Read public posts newest first across managed projects. Filter by query (text), project, issue or mine. Pass next_before as before with the same filters to continue. Posts include quoted excerpts."
+		readFields := []string{"query?", "project?", "issue?", "before?", "mine?", "limit?"}
+		if role == "lead" {
+			readDesc += " Use worker for a stable Worker profile ID in this project. Omit mine when using worker."
+			readFields = append(readFields, "worker?")
+		}
+		add("board_read", readDesc, readFields...)
+		add("board_post", "Publish a public message (up to 64 KiB) and return its ID. Optionally cite up to 20 posts by ID in quotes.", "message", "quotes?")
 	}
 	if reply {
 		return defs
@@ -180,6 +190,9 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			}
 		}
 	}
+	if name == "cv_board_read" || name == "cv_board_post" {
+		return s.invokeBoard(name, args)
+	}
 	if name == "cv_exec" {
 		var cmd string
 		if err := json.Unmarshal(fields["command"], &cmd); err != nil {
@@ -237,7 +250,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		for _, a := range op.Assignments {
 			details = append(details, a.ID+" — "+a.Task)
 		}
-		details = append(details, op.Spec, strings.Join(op.Integrate, ", "), op.Summary, op.To, op.Message, op.Query, strings.Join(op.Quotes, ", "))
+		details = append(details, op.Spec, strings.Join(op.Integrate, ", "), op.Summary, op.To, op.Message)
 		if line := strings.TrimSpace(strings.Join(details, " ")); line != "" {
 			t.remember(m, name+" request — "+line)
 		}
@@ -276,18 +289,6 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			t.deliver(s.ctx, m.id, op.To, op.Message)
 		}
 		return "Message sent. Check your inbox for replies.", nil
-	case "read", "post":
-		posts, e := t.sink.Board(s.ctx, protocol.BoardRequest{ID: hexID(12), Agent: m.id, Role: m.role, Op: op.Action, Text: op.Message, Query: op.Query, Quotes: op.Quotes})
-		if e != nil {
-			t.note(m.id, "board "+op.Action+" failed: "+protocol.Diagnostic(e.Error())+". Continue without the board.")
-			return "", e
-		}
-		t.logf(s.ctx, m.id, m.role, "board", "", op.Action+" "+op.Message+op.Query)
-		var lines []string
-		for _, v := range posts {
-			lines = append(lines, fmt.Sprintf("[%s] %s/%s: %s", v.ID, v.Project, v.Agent, v.Text))
-		}
-		return strings.Join(lines, "\n"), nil
 	case "comment":
 		if err := t.sink.Comment(s.ctx, protocol.Comment{RequestID: rand.Text(), Role: m.role, Text: op.Message}); err != nil {
 			return "", fmt.Errorf("post comment: %s", protocol.Diagnostic(err.Error()))

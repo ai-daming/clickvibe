@@ -12,7 +12,7 @@ import time
 from playwright.sync_api import sync_playwright
 
 MODEL = """
-import json, sys, time, os, urllib.request
+import itertools, json, sys, time, os, urllib.request
 from pathlib import Path
 role = sys.argv[1]
 prompt = sys.stdin.read()
@@ -27,8 +27,9 @@ def sync_gate(step):
     raise TimeoutError(step)
 
 
+_ids = itertools.count(1)
 def tool(method, out):
-    req = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name=method, arguments=out))
+    req = dict(jsonrpc="2.0", id=next(_ids), method="tools/call", params=dict(name=method, arguments=out))
     r = urllib.request.Request(os.environ["CLICKVIBE_MCP"], data=json.dumps(req).encode(),
                                headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(r, timeout=15) as response:
@@ -115,8 +116,19 @@ else:
         out = dict(action="talk", to="one", message="contents?")
     elif not marker.with_name("posted").exists():
         assert "checked one" in prompt
+        first = json.loads(tool("cv_board_post", dict(message="verified both files")))
+        second = json.loads(tool("cv_board_post", dict(message="board pagination check", quotes=[first["id"]])))
+        latest = json.loads(tool("cv_board_read", dict(limit=1)))
+        assert len(latest["posts"]) == 1
+        assert latest["posts"][0]["id"] == second["id"] and latest["posts"][0]["quotes"] == [first["id"]]
+        assert latest["next_before"] == second["id"]
+        quoted = latest["posts"][0]["quote_previews"][0]
+        assert quoted["id"] == first["id"] and quoted["excerpt"] == "verified both files"
+        older = json.loads(tool("cv_board_read", dict(before=latest["next_before"], limit=1)))
+        assert len(older["posts"]) == 1
+        assert older["posts"][0]["id"] == first["id"] and not older.get("next_before")
         marker.with_name("posted").touch()
-        out = dict(action="post", message="verified both files")
+        sys.exit()
     else:
         out = dict(action="approve", summary="verified both files")
 method = "cv_" + out.pop("action")

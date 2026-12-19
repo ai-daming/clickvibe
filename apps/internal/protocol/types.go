@@ -101,6 +101,11 @@ type Result struct {
 	FeedbackDigest string `json:"feedback_digest,omitempty"`
 }
 
+const (
+	BoardDefaultLimit = 20
+	BoardMaxLimit     = 100
+)
+
 // BoardFilter narrows a shared-board read. IDs, including the cursor, are opaque.
 type BoardFilter struct {
 	Project string `json:"project,omitempty"`
@@ -121,6 +126,7 @@ type BoardRequest struct {
 	Filter *BoardFilter `json:"filter,omitempty"`
 	Quotes []string     `json:"quotes,omitempty"`
 }
+
 type BoardQuote struct {
 	ID            string `json:"id"`
 	Project       string `json:"project"`
@@ -140,6 +146,17 @@ type Post struct {
 	AuthorDisplay string       `json:"author_display,omitempty"`
 	QuotePreviews []BoardQuote `json:"quote_previews,omitempty"`
 	NextBefore    string       `json:"next_before,omitempty"` // last returned post only, if another page exists
+}
+
+// DisplayAuthor uses the identity captured at publication, even after a profile changes.
+func (p Post) DisplayAuthor() string {
+	if p.AuthorDisplay != "" {
+		return p.AuthorDisplay
+	}
+	if p.Profile != nil && p.Profile.Name != "" {
+		return p.Profile.Name
+	}
+	return p.Agent
 }
 
 // Host is always bound to exactly one project. The caller serializes writes.

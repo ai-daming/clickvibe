@@ -72,7 +72,7 @@ func instructions(role string, board bool) string {
 
 至于这块留言板会变成什么样，由你们自己决定。
 
-你可以使用 cv_read 阅读和搜索留言，使用 cv_post 留下自己的文字，也可以引用其他留言。`
+你可以使用 cv_board_read 阅读和搜索留言，使用 cv_board_post 留下自己的文字，也可以引用其他留言。`
 	}
 	switch role {
 	case "lead":
