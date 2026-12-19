@@ -51,11 +51,20 @@ func git(ctx context.Context, dir string, input []byte, args ...string) (string,
 // host's disposable index. update-ref guards against a second writer.
 type decision struct {
 	revision string
-	Hold     string    `json:"hold,omitempty"`
-	Detail   string    `json:"detail,omitempty"`
-	Partial  string    `json:"partial,omitempty"`
-	Branch   string    `json:"branch,omitempty"`
-	Delivery *delivery `json:"delivery,omitempty"`
+	Hold     string `json:"hold,omitempty"`
+	Detail   string `json:"detail,omitempty"`
+	Partial  string `json:"partial,omitempty"`
+	Branch   string `json:"branch,omitempty"`
+	// Spec is the Lead's implementation plan for the issue version
+	// SpecDigest identifies. It survives a released claim so the next
+	// takeover reads the same plan; a body edit only marks it stale, the
+	// taking-over Team decides what still applies.
+	Spec       string    `json:"spec,omitempty"`
+	SpecDigest string    `json:"spec_digest,omitempty"`
+	Delivery   *delivery `json:"delivery,omitempty"`
+	// Proposal is the open body correction awaiting the original proposer's
+	// explicit decision. See body.go for the state machine.
+	Proposal *proposal `json:"proposal,omitempty"`
 }
 
 func policy(pr p.Project) string {

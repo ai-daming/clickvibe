@@ -157,6 +157,8 @@
 
 - [角色说明](../../apps/internal/team/session.go)与[角色工具](../../apps/internal/team/tools.go)分别描述职责和动作。工作目录、临时目录、报告目录及缓存由[成员环境](../../apps/internal/team/memberenv.go)提供。Pi 的原生命令通过现有扩展报告开始与结束，其他原生工具没有报告的操作仍按作者说明处理。
 - [调度](../../apps/internal/team/team.go)只收集 Worker 的交付，[证据](../../apps/internal/team/evidence.go)随选中的成果移交。Lead 和 Reviewer 使用可写的独立检出目录，项目检查与批准前的版本核对使用同一份单独检出的候选。各检出目录仍共享 Git 引用。
+- Lead 记录的实施说明随决定引用（`refs/clickvibe/decisions/*`）保存，并绑定当时的正文版本。新进程接手时 Server 把同一份说明交给 Lead 和独立 Reviewer；正文变更后旧说明只作上下文展示，`require_spec` 在重新记录前不予放行，交付也不会沿用已失效的规格。
+- Lead 可在 `cv_needs_input` 中附带 `proposed_title`/`proposed_body` 提议正文修改：Server 先把提案绑定当时正文版本再提问，完整展示修改前后与理由，原提出人在 Web 工单或飞书提案卡片上明确接受或拒绝。只有该确认会改变正文；每次确认绑定具体提案的版本标识并在 Server 锁内核对，同一正文上的新提案使旧绑定失效；Server 作为唯一写者校验版本、写 Local 与 GitHub、回读核实后才按新版本交接，丢失回执或重启时先核对实际正文再补做，已合入或已关闭的单不再写入正文、如实反馈且不重复合入；提案失效（确认前正文又变）作废不覆盖，并释放它自己发起的等待。
 - [查询](../../apps/internal/team/team_query.go)可按成员查看近期命令、任务、结果和共享文件。Server 和 Runner 共享绝对路径。成员放入 `CV_ARTIFACT_DIR` 的文件随工作轮[归档](../../apps/internal/team/archive.go)，控制台日志提供下载。材料会对项目控制台读者可见。
 - [Runner 配置](../../apps/internal/team/README.md#cli-integration)说明原生工具、缺少命令能力的自定义执行器和显式权限限制。[Codex](../../apps/examples/runner.json)与[Pi](../../apps/examples/runner-pi.json)示例只影响使用这些配置启动的新团队。Intake 单独配置。
 - 发布、审批、合入和托管检查仍归 [Server](../../apps/internal/server/delivery.go) 管理。已取得的托管检查失败原因沿现有反馈通道回到团队。

@@ -32,8 +32,12 @@ the Lead when work is outstanding. The Lead can include or explicitly withdraw
 remaining work with `cv_stop` before final review. Reassigning the same Worker
 continues from its pending changes. A merge conflict returns to the Lead for
 resolution by a Worker. The Lead can supply or update a required plan on
-assignment or review. Repeated requests for evidence also go back to the Lead.
-There is no fixed turn count. Per-call timeouts and cancellation still apply.
+assignment or review; each recorded plan is stored with the issue version it
+was written for, so a new Team taking over reads the same applicable plan, a
+plan predating a body edit is shown as superseded context only, and require_spec
+stays unsatisfied until a fresh plan is recorded. Repeated requests for
+evidence also go back to the Lead. There is no fixed turn count. Per-call
+timeouts and cancellation still apply.
 
 | Caller | Available tools |
 | --- | --- |
@@ -74,6 +78,20 @@ workspace, including during a Runner upgrade. While waiting it reads the Issue
 every 10 seconds without running a model. Only a new or edited user comment wakes
 the Lead. Before publishing a candidate or reporting no changes, the Lead gets
 another turn if new human input arrived. A comment alone cannot approve a merge.
+
+`cv_needs_input` may carry `proposed_title` and `proposed_body` to propose a
+concrete correction of the Issue body. The harness records the proposal on the
+Server, bound to the claimed issue version, before posting the question; the
+original proposer then accepts or rejects it through an explicit confirmation
+entry (Web 工单 or the Feishu proposal card). Only that confirmation changes the
+body — replies, progress questions and model claims never do. After a confirmed
+adoption the Server applies the change as the single writer, verifies it by
+reading back, and everything bound to the old body (review, approval, recorded
+plan) stops applying. Each decision names the proposal's own version token and
+the Server re-checks it under its lock, so a proposal replaced on the same
+body version cannot be adopted through an older entry, and the generic action
+endpoint never decides proposals. A merged or closed issue takes no further
+body write: the decision refuses it and reports the real delivery state.
 
 The harness binds identity and revision. Reply-only turns allow discussion
 without a formal handoff. A role-specific handoff ends the turn and is processed

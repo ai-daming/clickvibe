@@ -114,8 +114,12 @@ type memSink struct {
 	readBase     func() (string, error)
 	mu           sync.Mutex
 	events       []protocol.Event
-	failOn       int  // if >0, return error on the n-th log call
-	boardErr     bool // if true, Board always fails
+	failOn       int                 // if >0, return error on the n-th log call
+	boardErr     bool                // if true, Board always fails
+	specErr      bool                // if true, Spec always fails
+	specs        []string            // recorded specs, in order
+	proposals    []protocol.Proposal // recorded body proposals, in order
+	proposeErr   bool                // if true, Propose always fails
 	calls        int
 	comments     []protocol.Comment                                   // posted comments, in order
 	onComment    func(c protocol.Comment) error                       // optional hook when the team posts a comment
@@ -123,6 +127,30 @@ type memSink struct {
 	onRead       func(n int)                                          // optional hook on each Comments read
 	reads        int
 	readCanceled bool // if true, Comments returns context.Canceled (simulates the channel going away after a question)
+}
+
+// Spec records the Lead's implementation plan on the claim, the way the
+// execution API persists it into the issue's decision ref.
+func (s *memSink) Spec(_ context.Context, spec string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.specErr {
+		return fmt.Errorf("decision ref unavailable")
+	}
+	s.specs = append(s.specs, spec)
+	return nil
+}
+
+// Propose records the Lead's body proposal the way the execution API
+// persists it into the issue's decision ref.
+func (s *memSink) Propose(_ context.Context, prop protocol.Proposal) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.proposeErr {
+		return fmt.Errorf("decision ref unavailable")
+	}
+	s.proposals = append(s.proposals, prop)
+	return nil
 }
 
 func (s *memSink) Base(ctx context.Context) (string, error) {

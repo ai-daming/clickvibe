@@ -26,7 +26,8 @@ const (
 )
 
 // cardBind is the signed payload inside every card button: no secret, no
-// user id, and never the form feedback text.
+// user id, and never the form feedback text. Digest binds a body-proposal
+// decision to the exact proposal version the card showed.
 type cardBind struct {
 	App     string `json:"app"`
 	Project string `json:"project"`
@@ -34,6 +35,7 @@ type cardBind struct {
 	Root    string `json:"root"`
 	Status  string `json:"status"`
 	Head    string `json:"head,omitempty"`
+	Digest  string `json:"digest,omitempty"`
 	Action  string `json:"action"`
 	Sig     string `json:"sig,omitempty"`
 }
@@ -53,8 +55,14 @@ func (b cardBind) verify(secret string) bool {
 }
 
 // cardAllowed fixes the status/action pairing: needs_input and paused offer
-// resume and reply, approval offers approve and rework reply.
+// resume and reply, approval offers approve and rework reply. A body-proposal
+// decision is signed only against a proposal the card carried; the digest
+// check at run time, not the status, is its validity rule.
 func cardAllowed(status, action string) bool {
+	switch action {
+	case "adopt_body", "reject_body":
+		return true
+	}
 	switch status {
 	case "needs_input", "paused":
 		return action == "resume" || action == "reply"
@@ -105,8 +113,13 @@ func (h *feishuHub) sign(item protocol.Item, root, action string) cardBind {
 
 // cardPayload renders one card JSON 2.0 document, or reports that the item's
 // status needs no card. It carries only the issue number, the candidate head
-// for approvals, the signed actions and the Web Console fallback note.
+// for approvals, the signed actions and the Web Console fallback note. An
+// open body proposal replaces the regular card: the proposer must see the
+// proposed title and body with the reason, and decide explicitly.
 func (h *feishuHub) cardPayload(item protocol.Item, root string) (map[string]any, bool) {
+	if item.Proposal != nil {
+		return h.proposalCard(item, root), true
+	}
 	switch item.Status {
 	case "needs_input", "paused":
 	case "approval":
@@ -148,6 +161,43 @@ func (h *feishuHub) cardPayload(item protocol.Item, root string) (map[string]any
 	}, true
 }
 
+// proposalCard renders the body-proposal decision card below the full
+// before/after message the Server announces: reason, proposed title and a
+// short excerpt, with two signed decision buttons bound to the proposal
+// token. There is no reply form here — ordinary words never decide, and a
+// running item takes no card form.
+func (h *feishuHub) proposalCard(item protocol.Item, root string) map[string]any {
+	prop := item.Proposal
+	var md []string
+	if prop.Reason != "" {
+		md = append(md, "原因："+clipRunes(prop.Reason, 600))
+	}
+	md = append(md,
+		"提议标题："+clipRunes(prop.Title, 150),
+		"提议正文（完整修改前后见上方消息）：\n"+clipRunes(prop.Body, 1200),
+		"只有下方按钮会确认或拒绝；普通回复不构成确认。")
+	sign := func(action string) cardBind {
+		return cardBind{App: h.cfg.AppID, Project: item.Project, Issue: item.Issue.ID,
+			Root: root, Status: item.Status, Digest: prop.ID, Action: action}.signed(h.cfg.AppSecret)
+	}
+	return map[string]any{
+		"schema": "2.0",
+		"config": map[string]any{"update_multi": true},
+		"header": map[string]any{
+			"title":    map[string]any{"tag": "plain_text", "content": "#" + item.Issue.ID + " 正文修改提案"},
+			"template": "orange",
+		},
+		"body": map[string]any{"elements": []any{
+			map[string]any{"tag": "markdown", "content": strings.Join(md, "\n\n")},
+			map[string]any{"tag": "action_group", "elements": []any{
+				cardButton("adopt_body_btn", "采纳修改", sign("adopt_body"), false),
+				cardButton("reject_body_btn", "拒绝修改", sign("reject_body"), false),
+			}},
+			map[string]any{"tag": "markdown", "content": "若卡片未启用，请到 Web Console 这张工单操作。"},
+		}},
+	}
+}
+
 // cardButton renders one button; a form submit button sets form_action_type.
 func cardButton(name, label string, v cardBind, formSubmit bool) map[string]any {
 	b := map[string]any{
@@ -174,7 +224,7 @@ func parseCardAction(v, form map[string]interface{}) (cardBind, string) {
 		return cardBind{}, ""
 	}
 	b := cardBind{App: str(v, "app"), Project: str(v, "project"), Issue: str(v, "issue"), Root: str(v, "root"),
-		Status: str(v, "status"), Head: str(v, "head"), Action: str(v, "action"), Sig: str(v, "sig")}
+		Status: str(v, "status"), Head: str(v, "head"), Digest: str(v, "digest"), Action: str(v, "action"), Sig: str(v, "sig")}
 	text := ""
 	if b.Action == "reply" {
 		text = str(form, "feedback")
@@ -274,6 +324,26 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID string) {
 	item, err := h.eng.desk.Item(ctx, b.Project, b.Issue)
 	if err != nil {
 		fail("#"+b.Issue+" 操作未执行", "读取工单失败，"+errMessage(err, h.secrets))
+		return
+	}
+	// A body-proposal decision is bound to the exact proposal token the card
+	// showed; the desk re-checks proposer rules and the token inside its lock
+	// at write time. It applies even on a closed issue — the honest refusal.
+	if b.Action == "adopt_body" || b.Action == "reject_body" {
+		if item.Proposal == nil || item.Proposal.ID == "" || item.Proposal.ID != b.Digest {
+			fail("#"+b.Issue+" 操作未执行", "提案已处理或有更新，请使用最新卡片。")
+			return
+		}
+		a := protocol.Action{Project: b.Project, Issue: b.Issue, RequestID: "card-" + eventID, Action: b.Action, Digest: b.Digest}
+		if actErr := h.eng.desk.Act(ctx, a); actErr != nil {
+			fail("#"+b.Issue+" 操作失败", errMessage(causef("操作", h.eng.secrets, actErr), h.secrets))
+			return
+		}
+		done := "已确认采纳正文修改"
+		if b.Action == "reject_body" {
+			done = "已拒绝正文修改提案"
+		}
+		h.updateCard(b, msgID, eventID, cardResult{title: "#" + b.Issue + " " + done, body: "请在原话题查看后续进展。", color: "green"})
 		return
 	}
 	if item.Issue.Closed {

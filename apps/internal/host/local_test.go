@@ -163,6 +163,44 @@ func TestLocalIssueLifecycle(t *testing.T) {
 	}
 }
 
+// UpdateBody edits the title and body as one GitSocial commit, keeps the
+// create-time idempotency marker intact, and refuses unknown issues.
+func TestLocalUpdateBody(t *testing.T) {
+	p, dataDir := newLocalProject(t, nil)
+	h := openHost(t, p, dataDir)
+	ctx := context.Background()
+
+	created, err := h.Create(ctx, "Fix the login bug", "steps: reproduce, then fix", "req-1")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	editor, ok := h.(protocol.BodyEditor)
+	if !ok {
+		t.Fatal("the local host must edit issue bodies")
+	}
+	updated, err := editor.UpdateBody(ctx, created.ID, "Fix the login bug", "## Acceptance Criteria\n- [ ] no timeout on Safari")
+	if err != nil {
+		t.Fatalf("UpdateBody: %v", err)
+	}
+	got, err := h.Get(ctx, created.ID)
+	if err != nil || got.Title != "Fix the login bug" || got.Body != "## Acceptance Criteria\n- [ ] no timeout on Safari" {
+		t.Fatalf("Get after UpdateBody = %+v, %v", got, err)
+	}
+	_ = updated
+	// The create-time request marker survives the correction: replaying the
+	// original create request still resolves to the same single issue.
+	again, err := h.Create(ctx, "Fix the login bug", "steps: reproduce, then fix", "req-1")
+	if err != nil || again.ID != created.ID {
+		t.Fatalf("idempotency marker lost after the edit: %+v %v", again, err)
+	}
+	if list, err := h.List(ctx); err != nil || len(list) != 1 {
+		t.Fatalf("the edit must not duplicate the issue: %+v %v", list, err)
+	}
+	if _, err := editor.UpdateBody(ctx, "no-such-issue", "t", "b"); err == nil {
+		t.Fatal("UpdateBody of an unknown issue must fail")
+	}
+}
+
 func TestLocalCreateRefusesInjectionAndReadFailure(t *testing.T) {
 	p, dataDir := newLocalProject(t, nil)
 	h := openHost(t, p, dataDir)

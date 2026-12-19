@@ -52,6 +52,7 @@ func New(desk protocol.Desk, cfg Config) (http.Handler, error) {
 	mux.HandleFunc("POST /api/conversations/confirm", h.api(h.confirm))
 	mux.HandleFunc("GET /api/issues/discussion", h.api(h.discussion))
 	mux.HandleFunc("POST /api/issues", h.api(h.directCreate))
+	mux.HandleFunc("POST /api/issues/body", h.api(h.bodyDecision))
 	mux.HandleFunc("POST /api/actions", h.api(h.actions))
 	mux.HandleFunc("GET /api/logs", h.api(h.logs))
 	mux.HandleFunc("GET /api/logs/export", h.api(h.logsExport))
@@ -380,6 +381,39 @@ type actionRequest struct {
 	// only executed when it exactly matches the current desk head.
 	ExpectedStatus string `json:"expected_status"`
 	Head           string `json:"head"`
+}
+
+// bodyDecision is the explicit Web entry for the original proposer's body
+// proposal decision. Identity comes from the authenticated session, never
+// from the request body. Accept must be explicit: a request that does not
+// clearly say accept or reject is refused, never defaulted.
+type bodyDecisionRequest struct {
+	Project string `json:"project"`
+	Issue   string `json:"issue"`
+	Accept  *bool  `json:"accept"`
+	// Digest is the proposal token the user saw; it binds the decision to
+	// that exact proposal.
+	Digest string `json:"digest"`
+	Text   string `json:"text"`
+}
+
+func (h *Handler) bodyDecision(w http.ResponseWriter, r *http.Request, user string) {
+	var req bodyDecisionRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	if req.Accept == nil {
+		writeErr(w, failStatus(400, "body", "缺少明确的接受或拒绝"))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), h.eng.cfg.timeout()+10*time.Second)
+	defer cancel()
+	if err := h.eng.DecideBody(ctx, user, req.Project, req.Issue, *req.Accept, strings.TrimSpace(req.Digest), req.Text); err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 // actions performs one desk action. Approve requires the head the user saw

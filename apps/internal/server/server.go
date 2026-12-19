@@ -197,7 +197,7 @@ func (s *Server) readItem(ctx context.Context, name, id string) (p.Item, error) 
 	return s.item(name, issue, d), nil
 }
 func (s *Server) item(n string, i p.Issue, d decision) p.Item {
-	x := p.Item{Project: n, Issue: i, Status: d.Hold, Detail: d.Detail}
+	x := p.Item{Project: n, Issue: i, Status: d.Hold, Detail: d.Detail, Proposal: itemProposal(&d)}
 	if d.Delivery != nil {
 		x.PR = d.Delivery.PR
 		x.TargetBranch = s.projects[n].Base
@@ -421,7 +421,10 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	if e != nil {
 		return p.Job{}, e
 	}
-	return p.Job{ArtifactDir: s.artifactDir(pr.Name, i.ID), PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, Feedback: p.Transcript(comments), Board: s.board}, nil
+	// Hand over the recorded plan together with the digest it was recorded
+	// against: the taking-over Team keeps it applicable on a match and shows
+	// it as superseded context on a mismatch.
+	return p.Job{ArtifactDir: s.artifactDir(pr.Name, i.ID), PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, Spec: d.Spec, SpecDigest: d.SpecDigest, Feedback: p.Transcript(comments), Board: s.board}, nil
 }
 func (s *Server) Act(ctx context.Context, a p.Action) error {
 	s.mu.Lock()
@@ -434,7 +437,10 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if e != nil {
 		return e
 	}
-	if i.Closed {
+	// A closed issue takes no more execution actions. Body decisions stay
+	// reachable: adopt is refused honestly inside the decision, and reject
+	// cleans up a leftover proposal without any external write.
+	if i.Closed && a.Action != "adopt_body" && a.Action != "reject_body" {
 		return errors.New("issue already closed")
 	}
 	d, e := readDecision(ctx, pr, i.ID)
@@ -452,11 +458,25 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	}
 	if d.Delivery != nil && d.Delivery.Pending != "" && d.Delivery.Pending != "checks" {
 		if a.Action != "resume" {
-			return errors.New("verify the pending write before changing the decision")
+			return errors.New("上一次交付写入结果未核实，请先恢复核对实际结果，再确认正文修改")
 		}
 		return s.recover(ctx, pr, i, &d)
 	}
 	switch a.Action {
+	case "adopt_body", "reject_body":
+		if d.Proposal == nil {
+			return errors.New("没有待确认的正文修改提案")
+		}
+		// Bind the decision to the exact proposal inside the server lock: a
+		// proposal replaced on the same body version carries a new token, so
+		// an entry bound to an older proposal can never act on the replacement.
+		if a.Digest == "" || a.Digest != d.Proposal.ID {
+			return errors.New("提案已更新或已处理，请刷新后以最新提案为准")
+		}
+		if e := s.audit(a); e != nil {
+			return e
+		}
+		return s.decideBody(ctx, pr, i, &d, a)
 	case "approve":
 		if d.Hold != "approval" || d.Delivery == nil || a.Head == "" || a.Head != d.Delivery.PR.Head {
 			return errors.New("approval requires the currently reviewed head")

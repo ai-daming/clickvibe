@@ -197,6 +197,21 @@ type Review struct {
 	Base     string `json:"base"`
 	Digest   string `json:"digest"`
 }
+
+// Proposal is the Lead's proposed correction of an Issue body, bound to the
+// issue digest it was written against. The body only changes after the
+// original proposer explicitly accepts it through a channel's confirmation
+// entry; no words in comments or chat can confirm it. ID is the proposal's
+// own version token: a proposal replaced on the same issue version gets a
+// new one, so an entry bound to an older proposal can never act on the
+// replacement.
+type Proposal struct {
+	Title  string `json:"title"`
+	Body   string `json:"body"`
+	Reason string `json:"reason,omitempty"`
+	Digest string `json:"digest"`       // issue digest the proposal is bound to
+	ID     string `json:"id,omitempty"` // proposal version token, set by the Server
+}
 type Job struct {
 	ArtifactDir string  `json:"artifact_dir,omitempty"` // shared host, permanent issue outputs
 	PriorPR     PR      `json:"prior_pr"`               // read at claim, independent of the local candidate branch
@@ -207,8 +222,14 @@ type Job struct {
 	Base        string  `json:"base"`           // SHA
 	Head        string  `json:"head,omitempty"` // last saved SHA, may be empty
 	Digest      string  `json:"digest"`
-	Feedback    string  `json:"-"` // In-process rendering only. A Team reads the Issue before its first turn.
-	Board       bool    `json:"board"`
+	// Spec is the implementation plan recorded for the issue version Digest
+	// identifies. SpecDigest is the issue digest the plan was recorded
+	// against; a mismatch means the plan predates the current body and is
+	// handed over as superseded context only.
+	Spec       string `json:"spec,omitempty"`
+	SpecDigest string `json:"spec_digest,omitempty"`
+	Feedback   string `json:"-"` // In-process rendering only. A Team reads the Issue before its first turn.
+	Board      bool   `json:"board"`
 }
 type Event struct {
 	Profile *Profile `json:"profile,omitempty"`
@@ -310,8 +331,24 @@ type Sink interface {
 	Base(context.Context) (string, error)
 	Comments(context.Context) ([]Comment, error)
 	Comment(context.Context, Comment) error
+	// Spec persists the Lead's implementation plan for the claimed issue
+	// version. A failed write must stop the run: an unpersisted plan would
+	// silently vanish on the next takeover.
+	Spec(context.Context, string) error
+	// Propose records the Lead's body-change proposal bound to the claimed
+	// issue version, before the question is posted. A failed record must
+	// stop the run: asking without a recorded proposal would invite a
+	// confirmation the Server cannot honour.
+	Propose(context.Context, Proposal) error
 	Log(context.Context, Event) error
 	Board(context.Context, BoardRequest) ([]Post, error)
+}
+
+// BodyEditor is implemented by hosts whose backend can edit an issue's
+// title and body. The Server is the single writer of confirmed body
+// corrections; an unknown write outcome is resolved by reading back.
+type BodyEditor interface {
+	UpdateBody(ctx context.Context, id, title, body string) (Issue, error)
 }
 type Models struct {
 	ShellFallback  []string          `json:"shell_fallback,omitempty"` // authorized wrapper executable paths without native commands
@@ -330,6 +367,9 @@ type Item struct {
 	Status     string `json:"status"` // available,starting,running,blocked,needs_input,approval,closed,paused
 	Detail     string `json:"detail,omitempty"`
 	PR         PR     `json:"pr"`
+	// Proposal is the open body correction awaiting the original proposer's
+	// explicit accept or reject; nil when none is pending.
+	Proposal *Proposal `json:"proposal,omitempty"`
 
 	// The configured destination for delivery notices. PR.Base is a commit.
 	TargetBranch string `json:"-"`
@@ -339,9 +379,12 @@ type Action struct {
 	RequestID      string `json:"request_id,omitempty"`
 	Project        string `json:"project"`
 	Issue          string `json:"issue"`
-	Action         string `json:"action"` // reply,approve,pause,resume,cancel,partial
+	Action         string `json:"action"` // reply,approve,pause,resume,cancel,partial,adopt_body,reject_body
 	Text           string `json:"text"`
 	Head           string `json:"head,omitempty"`
+	// Digest binds adopt_body/reject_body to the exact proposal token the
+	// proposer confirmed; the Server re-checks it inside its lock.
+	Digest string `json:"digest,omitempty"`
 }
 
 // Desk is the server's authenticated intake and console facade.

@@ -77,7 +77,7 @@ Intake 只通过 Server HTTP 接口获取项目名称、开放工单、目标分
 
 - `capacity` 限制同一台 Runner 同时活跃的团队，`max_workers` 限制一张单内的并行 Worker。角色不设轮数上限。升级时请从 Runner 配置删除旧的 `models.max_rounds`，保留单次调用超时 `timeout_seconds`。普通启动常驻轮询。临时验收可用 `-once` 前台领取至多一单。前台模式与常驻进程共用运行目录时互斥。
 - 初次启动时，Local 仓库中此前未接管的开放单先暂停，可在列表里逐一恢复。显式指定 `required_label` 的项目只接管带该标签的单，已有带标签的单也在范围内。Server 建单会带上项目标签。仅按工单状态和显式标签过滤，不解析标题。以前靠 `[WIP]`、`[Draft]` 暂缓的单，请在升级前添加 `draft` 或 `clickvibe:ignore` 标签。正文独立一行 `Depends-on: #ID other-project#ID` 可声明直接依赖。GitHub 会在领取和提交成果时额外读取原生阻塞关系。
-- `protected_branches` 按目标分支匹配，`protected_paths` 支持具体路径、目录前缀及文件名匹配。命中时要求人工批准。开启 `require_spec` 要求 Lead 提供实施说明。每个候选都在单独检出的工作区执行项目检查与独立审查。并行完成的不同任务按当前目标分支逐一校验，基线移动会使之前的检查失效。
+- `protected_branches` 按目标分支匹配，`protected_paths` 支持具体路径、目录前缀及文件名匹配。命中时要求人工批准。开启 `require_spec` 要求 Lead 提供实施说明，说明随工单决定引用保存并绑定当时的正文版本：新团队接手时 Lead 和 Reviewer 读到同一份适用说明，正文变更后旧说明只作上下文，重新记录前不得送审。每个候选都在单独检出的工作区执行项目检查与独立审查。并行完成的不同任务按当前目标分支逐一校验，基线移动会使之前的检查失效。
 - `board` 控制团队能否读写同一 Server 已配置项目的留言板。当前信任边界是一个管理域。不要把互不应看到彼此帖子的项目放入同一实例。日志、模型输入和回复可能含用户材料，应保护数据目录及导出文件。仅用于查询的日志不参与恢复授权。
 - 可以在项目下设置 `"worker_profiles":{"api":{"id":"backend","name":"服务端开发","description":"负责 Go 服务"}}`。Lead 选用 `api` 时，Server 会把该次派工的身份快照记入日志和帖子。多个项目可使用相同档案 ID。日志页支持按 ID 筛选及导出。未配置映射的临时角色不会凭同名自动合并。
 - Runner 配置的 `models` 可包含 `specialists` 和 `bindings`：`specialists` 是按 `id` 引用的专业定义，`bindings` 把定义静态绑定到 `lead`、`worker` 或 `reviewer` 角色，替代该角色的内置专业说明（通用工程师、独立评审）。定义按 `id` 解析，显示名相同不合并；未绑定的角色保持内置默认。

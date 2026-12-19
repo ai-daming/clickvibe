@@ -68,7 +68,7 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 		add("wait", "Wait for a message or a worker result.")
 		add("integrate", "Refresh the target branch and merge finished work. Select worker IDs, omit integrate for all finished work, or pass [] to sync only.", "integrate?")
 		add("review", "Run checks and independent review. Select finished workers to review now, or omit integrate to wait for all. Approval returns to you while other work is pending. Supply or update the plan in spec as needed.", "integrate?", "summary?", "spec?")
-		add("needs_input", "Ask the human a question on the comment channel. The run pauses here until a human reply arrives.", "summary")
+		add("needs_input", "Ask the human a question on the comment channel. The run pauses here until a human reply arrives. To change the Issue body itself, pass proposed_title and proposed_body (the complete new text) together with the reason in summary; the Server binds the proposal to the current body version and only applies it after the original proposer explicitly accepts it on their channel. Never claim or accept a body change yourself: only the proposer's explicit confirmation entry counts, and ordinary replies or progress questions never authorize it.", "summary", "proposed_title?", "proposed_body?")
 		add("comment", "Post a comment to the human without waiting for a reply.", "message")
 		add("no_changes", "Report that the original target already satisfies the request.", "summary")
 	case "worker":
@@ -267,7 +267,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		for _, a := range op.Assignments {
 			details = append(details, a.ID+" — "+a.Task)
 		}
-		details = append(details, op.Spec, strings.Join(op.Integrate, ", "), op.Summary, op.To, op.Message)
+		details = append(details, op.Spec, strings.Join(op.Integrate, ", "), op.Summary, op.To, op.Message, op.ProposedTitle, op.ProposedBody)
 		if line := strings.TrimSpace(strings.Join(details, " ")); line != "" {
 			t.remember(m, name+" request — "+line)
 		}

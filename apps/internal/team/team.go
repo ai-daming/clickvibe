@@ -51,6 +51,11 @@ type operation struct {
 	Message     string       `json:"message"`
 	To          string       `json:"to"`
 	Integrate   []string     `json:"integrate"`
+	// ProposedTitle/ProposedBody extend cv_needs_input with a concrete Issue
+	// body correction. The Team records the proposal with the Server, bound
+	// to the claimed issue version, before asking the human.
+	ProposedTitle string `json:"proposed_title"`
+	ProposedBody  string `json:"proposed_body"`
 }
 
 type member struct {
@@ -91,7 +96,8 @@ type team struct {
 	members    map[string]*member
 	inbox      map[string][]msg
 	busy       map[string]bool // member currently inside a model session
-	spec       string
+	spec       string          // applicable plan, bound to the current issue version
+	priorSpec  string          // plan recorded for an older issue version: context only
 	wts        []string
 	res        map[string]*workResult
 	order      []string
@@ -151,6 +157,17 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 	t.wctx, t.cancel = context.WithCancel(ctx)
 	if models.MaxWorkers > 0 {
 		t.sem = make(chan struct{}, models.MaxWorkers)
+	}
+	// A new process taking over keeps the plan recorded for this exact issue
+	// version applicable. A plan recorded for an older version is context
+	// only: it never satisfies require_spec, and a fresh plan must be
+	// recorded before review.
+	if job.Spec != "" {
+		if job.SpecDigest != "" && job.SpecDigest != job.Digest {
+			t.priorSpec = job.Spec
+		} else {
+			t.spec = job.Spec
+		}
 	}
 	if t.base == "" {
 		t.base = job.Base
@@ -230,9 +247,18 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 			return protocol.Result{}, t.failf(ctx, "lead", "lead turn: %v", err)
 		}
 		if strings.TrimSpace(out.Spec) != "" {
+			// Persist the plan before further work: a new process taking over
+			// must find the same applicable spec for this issue version. A
+			// failed write stops the run instead of losing the plan silently.
+			if err := t.sink.Spec(ctx, out.Spec); err != nil {
+				return protocol.Result{}, t.failf(ctx, "lead", "record spec: %s", protocol.Diagnostic(err.Error()))
+			}
 			t.mu.Lock()
-			t.spec = out.Spec
+			t.spec, t.priorSpec = out.Spec, ""
 			t.mu.Unlock()
+			if err := t.logf(ctx, "lead", "lead", "decision", "", "spec recorded"); err != nil {
+				return protocol.Result{}, err
+			}
 		}
 		if out.Action == "review" && t.job.Project.RequireSpec && t.spec == "" {
 			t.note("lead", "Supply the required implementation plan in the spec argument of cv_review.")
@@ -275,7 +301,18 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 			// Ask the human on the comment channel and keep the whole team and
 			// workspace alive until a user comment arrives. A transient
 			// read failure while waiting does not end the claim.
-			q := protocol.Comment{RequestID: rand.Text(), Role: "lead", Text: out.Summary, NeedsInput: true}
+			prop := protocol.Proposal{Digest: t.job.Digest, Title: out.ProposedTitle, Body: out.ProposedBody, Reason: out.Summary}
+			text := out.Summary
+			if out.ProposedBody != "" || out.ProposedTitle != "" {
+				// Record the proposal before asking: a question that promises a
+				// body change without a verifiable proposal behind it would
+				// invite a confirmation the Server cannot honour.
+				if err := t.sink.Propose(ctx, prop); err != nil {
+					return protocol.Result{}, t.failf(ctx, "lead", "propose body: %s", protocol.Diagnostic(err.Error()))
+				}
+				text += "\n\n" + proposalText(prop)
+			}
+			q := protocol.Comment{RequestID: rand.Text(), Role: "lead", Text: text, NeedsInput: true}
 			if err := t.sink.Comment(ctx, q); err != nil {
 				return protocol.Result{}, t.failf(ctx, "lead", "post comment: %s", protocol.Diagnostic(err.Error()))
 			}
@@ -884,7 +921,7 @@ func (t *team) queueMessage(ctx context.Context, from, to, text string) {
 
 func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand string, reply bool) (operation, error) {
 	t.mu.Lock()
-	base, target, spec, fb := t.base, t.job.Base, t.spec, t.job.Feedback
+	base, target, spec, superseded, fb := t.base, t.job.Base, t.spec, t.priorSpec, t.job.Feedback
 	lastReview := t.lastReview
 	var ownPrior *workResult
 	if m.role == "worker" {
@@ -965,7 +1002,11 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 			fmt.Fprintf(&b, "\n%s: %s (%s) — %s\n", id, pr.Name, pr.ID, pr.Description)
 		}
 	}
-	fmt.Fprintf(&b, "\n# Shared context\n\nSpec: %s\nOriginal base: %s\nCurrent base: %s\n", spec, target, base)
+	fmt.Fprintf(&b, "\n# Shared context\n\nSpec: %s\n", spec)
+	if superseded != "" && m.role != "worker" {
+		fmt.Fprintf(&b, "Superseded spec (recorded for a previous version of this issue; judge against the current Issue body and record a fresh plan before review): %s\n", superseded)
+	}
+	fmt.Fprintf(&b, "Original base: %s\nCurrent base: %s\n", target, base)
 	switch {
 	case len(t.job.Project.Checks) == 0:
 		fmt.Fprintf(&b, "Checks: none\n")

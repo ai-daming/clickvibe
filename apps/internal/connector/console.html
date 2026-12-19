@@ -596,6 +596,33 @@ function updateDetails(container, it) {
   var act = document.createElement('h3'); act.textContent = '操作'; box.appendChild(act);
   var row = document.createElement('div'); row.className = 'row'; box.appendChild(row);
   var baseReq = {project: it.project, issue: it.issue.id, expected_status:it.status, head:it.pr.head};
+  if (it.proposal && it.proposal.id) {
+    // 正文修改提案：只有原提出人的明确确认会改变正文，普通答复不会。
+    // 修改前后与理由必须完整可见，不能只显示指针或截断的提案。
+    var prop = it.proposal;
+    if (prop.reason) kvLine(box, '提案原因', prop.reason);
+    kvLine(box, '修改前标题', it.issue.title);
+    var bbody = document.createElement('div'); bbody.className = 'kv'; bbody.textContent = '修改前正文：';
+    var bpre = document.createElement('pre'); bpre.style.whiteSpace = 'pre-wrap'; bpre.textContent = it.issue.body || '（空）';
+    bbody.appendChild(bpre); box.appendChild(bbody);
+    kvLine(box, '修改后标题', prop.title);
+    var pbody = document.createElement('div'); pbody.className = 'kv'; pbody.textContent = '修改后正文：';
+    var ppre = document.createElement('pre'); ppre.style.whiteSpace = 'pre-wrap'; ppre.textContent = prop.body || '';
+    pbody.appendChild(ppre); box.appendChild(pbody);
+    var prow = document.createElement('div'); prow.className = 'row'; box.appendChild(prow);
+    var decide = function(accept, label, cls) {
+      var b = actionButton(label, cls, function() {
+        busy(b, true);
+        api('/api/issues/body', {body: {project: it.project, issue: it.issue.id, accept: accept, digest: prop.id}}).then(function() {
+          busy(b, false);
+          loadItems();
+        }).catch(function(e){ busy(b, false); banner('items-banner','error', e.message); });
+      });
+      prow.appendChild(b);
+    };
+    decide(true, '采纳修改', 'primary');
+    decide(false, '拒绝修改', '');
+  }
   if (it.status === 'approval' && it.pr && it.pr.head) {
     var seenHead = it.pr.head;
     var appr = actionButton('批准候选 ' + seenHead.slice(0,10), 'primary', function() {

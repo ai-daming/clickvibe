@@ -180,6 +180,20 @@ func (c *Client) Comment(ctx context.Context, cm p.Comment) error {
 	}
 	return c.post(ctx, op, cm, nil)
 }
+
+// Spec records the Lead's implementation plan on the claim. The write result
+// is authoritative: an ambiguous transport failure is never replayed, so a
+// lost plan fails the run and the next claim re-records it.
+func (c *Client) Spec(ctx context.Context, spec string) error {
+	return c.post(ctx, "spec", spec, nil)
+}
+
+// Propose records the Lead's body-change proposal on the claim. Like Spec,
+// an ambiguous transport failure is never replayed: the ask must exist as a
+// verifiable proposal before the question reaches the proposer.
+func (c *Client) Propose(ctx context.Context, prop p.Proposal) error {
+	return c.post(ctx, "propose", prop, nil)
+}
 func (c *Client) Board(ctx context.Context, r p.BoardRequest) (out []p.Post, e error) {
 	e = c.post(ctx, "board", r, &out)
 	return

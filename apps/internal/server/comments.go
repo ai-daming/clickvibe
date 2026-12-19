@@ -78,9 +78,28 @@ func (s *Server) leadComment(ctx context.Context, key string, c p.Comment) error
 	if c.NeedsInput {
 		it.QuestionID = msg.RequestID
 		s.setQuestion(key, "", msg.RequestID)
+		s.linkProposalQuestion(ctx, j, msg.RequestID)
 	}
 	s.emit(it, msg)
 	return nil
+}
+
+// linkProposalQuestion remembers the ask that carried an open proposal, so a
+// later rejection, adoption or expiry releases exactly that ask's wait and
+// never an unrelated hold. The comment is already delivered: a failed link
+// only loses the release-on-decide convenience, so it is logged, not fatal.
+func (s *Server) linkProposalQuestion(ctx context.Context, j p.Job, question string) {
+	d, err := readDecision(ctx, j.Project, j.Issue.ID)
+	if err != nil {
+		return
+	}
+	if d.Proposal == nil || d.Proposal.Status != "" || d.Proposal.Question != "" {
+		return
+	}
+	d.Proposal.Question = question
+	if err := d.save(ctx, j.Project, j.Issue.ID); err != nil {
+		log.Printf("save body proposal ask reference: %s", Safe(err))
+	}
 }
 
 // Keep only a reference to the unanswered Issue comment, scoped to this claim.

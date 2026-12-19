@@ -209,6 +209,25 @@ func (h *localHost) Create(ctx context.Context, title, body, requestID string) (
 	return localIssue(res.Data), nil
 }
 
+// UpdateBody edits an issue's title and body in GitSocial. Only the Server,
+// as the single writer of confirmed body corrections, calls it.
+func (h *localHost) UpdateBody(ctx context.Context, id, title, body string) (protocol.Issue, error) {
+	if err := ctx.Err(); err != nil {
+		return protocol.Issue{}, err
+	}
+	cacheMu.Lock()
+	defer cacheMu.Unlock()
+	if err := h.prepareLocked(); err != nil {
+		return protocol.Issue{}, err
+	}
+	ws := h.workspace()
+	res := pm.UpdateIssue(ws, id, pm.UpdateIssueOptions{Subject: &title, Body: &body})
+	if !res.Success {
+		return protocol.Issue{}, errCause("issue edit", fmt.Sprintf("project %q: %s: %s", h.project.Name, res.Error.Code, res.Error.Message))
+	}
+	return localIssue(res.Data), nil
+}
+
 func (h *localHost) Base(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err

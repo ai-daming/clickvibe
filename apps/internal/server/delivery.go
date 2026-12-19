@@ -43,6 +43,12 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	if d.Hold != "" {
 		return ErrStale
 	}
+	// While a body write is unresolved the acceptance basis may be changing:
+	// a ready candidate must not publish until the result is checked. A
+	// failure or progress report may still pass.
+	if r.Status == "ready" && d.Proposal != nil && d.Proposal.Status == "applying" {
+		return errors.New("正文修改写入尚未核对完成，请先确认其结果再交付")
+	}
 	// A late human comment, including one posted directly on the host,
 	// must not be silently overwritten by a result that never saw it.
 	comments, err := teamComments(ctx, h, i.ID, d)
@@ -58,6 +64,14 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 		case "failed", "needs_input", "no_changes":
 		default:
 			return errors.New("unknown execution result")
+		}
+		if r.Status == "needs_input" && d.Proposal != nil && d.Proposal.Status == "" && d.Proposal.Question != "" {
+			// The run is ending on the ask that carried the proposal: the
+			// needs_input hold now waits on that proposal, so deciding it
+			// later releases exactly this wait.
+			if _, started, question := s.ownership(pr.Name, i.ID); started && question == d.Proposal.Question {
+				d.Proposal.Waiting = true
+			}
 		}
 		d.Hold = "needs_input"
 		d.Detail = r.Status + ": " + r.Summary
@@ -102,6 +116,11 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	}
 	if old.ID != j.PriorPR.ID || (old.Head != j.PriorPR.Head && old.Head != r.Head) {
 		return errors.New("submission: PR head changed externally")
+	}
+	if r.Spec != "" {
+		// Keep the decision's plan identical to the delivered one and bound
+		// to the delivered issue version (j.Digest == digest(fresh) here).
+		d.Spec, d.SpecDigest = r.Spec, j.Digest
 	}
 	d.Delivery = &delivery{Policy: policy(pr), Review: r.Review, PR: p.PR{Branch: j.Branch, Head: r.Head, Base: base}, Evidence: r.Evidence, Spec: r.Spec, Summary: r.Summary, Pending: "publish", Authorized: !needsApproval}
 	d.Hold = "needs_input"
@@ -195,6 +214,9 @@ func returnToLead(ctx context.Context, pr p.Project, i p.Issue, d *decision, rea
 }
 
 func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision) error {
+	if d.Proposal != nil && d.Proposal.Status == "applying" {
+		return errors.New("正文修改写入尚未核对完成，请先确认其结果再交付")
+	}
 	x := d.Delivery
 	h := s.hosts[pr.Name]
 	if x.Policy != policy(pr) {
