@@ -80,6 +80,34 @@ Intake 只通过 Server HTTP 接口获取项目名称、开放工单、目标分
 - `protected_branches` 按目标分支匹配，`protected_paths` 支持具体路径、目录前缀及文件名匹配。命中时要求人工批准。开启 `require_spec` 要求 Lead 提供实施说明。每个候选都在单独检出的工作区执行项目检查与独立审查。并行完成的不同任务按当前目标分支逐一校验，基线移动会使之前的检查失效。
 - `board` 控制团队能否读写同一 Server 已配置项目的留言板。当前信任边界是一个管理域。不要把互不应看到彼此帖子的项目放入同一实例。日志、模型输入和回复可能含用户材料，应保护数据目录及导出文件。仅用于查询的日志不参与恢复授权。
 - 可以在项目下设置 `"worker_profiles":{"api":{"id":"backend","name":"服务端开发","description":"负责 Go 服务"}}`。Lead 选用 `api` 时，Server 会把该次派工的身份快照记入日志和帖子。多个项目可使用相同档案 ID。日志页支持按 ID 筛选及导出。未配置映射的临时角色不会凭同名自动合并。
+- Runner 配置的 `models` 可包含 `specialists` 和 `bindings`：`specialists` 是按 `id` 引用的专业定义，`bindings` 把定义静态绑定到 `lead`、`worker` 或 `reviewer` 角色，替代该角色的内置专业说明（通用工程师、独立评审）。定义按 `id` 解析，显示名相同不合并；未绑定的角色保持内置默认。
+  - 每轮模型输入和执行日志都记录定义 ID 与内容版本，可追溯每轮采用的指引。
+  - `model` 是该角色实际运行的命令，配置后可省略对应角色的默认命令；同一定义可绑定多个角色，角色决定权限。
+  - `skills` 引用 Runner 本机技能文件，内容在团队启动时载入并冻结，之后修改定义、技能或模型只影响新启动的团队。技能内容会完整进入模型输入和执行日志，不要在技能文件里放密钥、令牌或私人路径。
+  - `tools` 只能收窄该角色本就拥有的工具（留言板、备用 Shell 可省）。移除沟通或正式交付工具、声明角色没有的工具、未知引用或缺失技能文件都会让启动失败，失败原因只报技能文件名，不含完整路径。
+
+```json
+{
+  "models": {
+    "lead": ["codex", "exec", "--skip-git-repo-check", "--sandbox", "runner", "-"],
+    "reviewer": ["codex", "exec", "--sandbox", "runner", "-"],
+    "max_workers": 3,
+    "timeout_seconds": 1800,
+    "specialists": [
+      {
+        "id": "designer",
+        "name": "设计师",
+        "description": "界面与视觉实现",
+        "prompt": "以栅格系统为先，遵循现有设计语言。",
+        "model": ["codex", "exec", "--sandbox", "runner", "-"],
+        "skills": ["/opt/clickvibe/skills/design-checklist.md"],
+        "tools": ["cv_team", "cv_talk", "cv_inbox", "cv_done"]
+      }
+    ],
+    "bindings": {"worker": "designer"}
+  }
+}
+```
 - GitHub 项目设置 `kind: "github"`、`repo: "owner/name"`，并配置相应本地仓库及指向它的 `origin`。Server 侧需可用的 Git 认证与已登录的 `gh`。启动前建好接管标签，默认 `clickvibe`。用 `required_ci` 配置要等待的检查名。GitHub 分支保护仍然生效。独立 Reviewer 的记录以关联提交的 PR 评论保存，不能替代平台要求的人员 Review。
 - GitHub 项目默认按 `clickvibe` 标签接管。若原来没有标签约定，可在项目上设置 `all_new_issues: true` 并省略 `required_label`，首次接入时将已有开放单暂停，随后新建的普通单可直接进入队列。初次切换要在启动 Runner 前核对实际待办数量，确保没有旧任务留在可领取状态。
 - 飞书单项目 Webhook 使用 `POST /feishu/webhook`。在顶层 `feishu` 下配置 `app_id`、`project`、`allowed_users` 和 `approvers`（用户 open_id 列表），Server 环境设置 `CV_FEISHU_SECRET`、`CV_FEISHU_VERIFICATION_TOKEN`。建单后在原话题或 Web 工单详情继续讨论。普通文字不会恢复、暂停或批准工单。使用飞书卡片需在应用中订阅 [卡片回传交互](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/receive-and-handle-callbacks)（`card.action.trigger`），也可在 Web 工单页操作。飞书和 Web 都支持收发图片和文件，发送材料不会自动开工。Web 也支持手工填入材料引用，不自动下载链接。旧版飞书服务无需同时接入同一事件。
