@@ -18,11 +18,17 @@ import (
 
 // Finding severities separate what the Lead must treat differently: a
 // blocker must be resolved before an approval, a suggestion never blocks,
-// and a gap is a matter the reviewer could not judge for lack of evidence.
+// a gap is a matter the reviewer could not judge for lack of evidence, and
+// a reset demands a systematic rework: the same business rule fails across
+// entry points, so patching the current case is not the fix. A reset is
+// gated like a blocker and is settled only by a formal review — the
+// complete candidate's delivery review, or a formally delegated specialist
+// recheck with this round's basis.
 const (
 	SeverityBlocker    = "blocker"
 	SeveritySuggestion = "suggestion"
 	SeverityGap        = "gap"
+	SeverityReset      = "reset"
 )
 
 // Finding statuses are one finding's latest judgment: open until a reviewer
@@ -47,7 +53,15 @@ const (
 // instead of misreading the new format.
 const DecisionInvite = "invite"
 
-// A review history carries two kinds of records. A conclusion answers
+// DecisionReset marks the Lead's design-reset record: one operational
+// record that opens a systematic rework or states its progress, bound to
+// the candidate it was opened on. It states the reset finding itself and
+// no verdict, so it can never pose as a reviewer's conclusion or override
+// a delivery judgment, and an old Server's contract refuses the unknown
+// decision outright instead of misreading the new format.
+const DecisionReset = "reset"
+
+// A review history carries three kinds of records. A conclusion answers
 // Decision approve/changes/wait. An invitation record — the Lead opening one
 // review batch before any session starts — carries DecisionInvite and one
 // assignment per invited reviewer: one atomic record binding the whole
@@ -56,7 +70,11 @@ const DecisionInvite = "invite"
 // together and only an independent re-review supersedes them. An invitation
 // states no judgment, so it can never pose as a reviewer's conclusion, and
 // an old contract refuses the unknown decision outright instead of
-// misreading the new format.
+// misreading the new format. A design-reset record — the Lead opening a
+// systematic rework or stating its progress — carries DecisionReset and the
+// reset finding itself, still without a verdict: only a reviewer's formal
+// conclusion can settle a reset, so the Lead can open, restate and keep
+// one, never wave it away.
 
 // A ReviewAssignment is one reviewer's entry in the Lead's invitation: the
 // member id the reviewer runs under, the frozen definition and version it
@@ -119,9 +137,9 @@ type Finding struct {
 // judgment — the basis behind either.
 func (f Finding) Validate() error {
 	switch f.Severity {
-	case SeverityBlocker, SeveritySuggestion, SeverityGap:
+	case SeverityBlocker, SeveritySuggestion, SeverityGap, SeverityReset:
 	default:
-		return fmt.Errorf("severity %q is not blocker, suggestion or gap", f.Severity)
+		return fmt.Errorf("severity %q is not blocker, suggestion, gap or reset", f.Severity)
 	}
 	if strings.TrimSpace(f.Title) == "" {
 		return errors.New("a finding needs a title")
@@ -205,10 +223,17 @@ func (r *Review) Assignment(member string) *ReviewAssignment {
 // Validate checks one formal review record's completeness: a real decision
 // with a stated conclusion, the program-bound identity and round, findings
 // that carry their own contract and reference each tracker ID once, and —
-// for a full candidate approval — no unresolved blockers or evidence gaps.
-// An approval naming an object is a partial pass of that object: the
-// unresolved-finding gate does not apply to it, and delivery refuses an
-// object round outright, so it can never publish the candidate. It applies
+// when the record approves — no open finding of a severity its kind must
+// answer (gatesApproval). An approval naming an object is a partial pass
+// of that object: the unresolved-finding gate does not apply to it, and
+// delivery refuses an object round outright, so it can never publish the
+// candidate. A specialist approval may hold a design reset open — it
+// approves its own scope, and the reset gates the delivery, not its scope
+// — while a delivery approval cannot: it settles the reset first. A reset
+// is settled only by a formal review: the complete candidate's delivery
+// review, or a specialist under its formal delegation that states the
+// scope this recheck actually covered; a consult, a partial object pass
+// and the Lead's reset record never settle one. It applies
 // to records written while a run is live; delivered results from older
 // teams are checked by the delivery gates instead.
 func (r Review) Validate() error {
@@ -216,8 +241,10 @@ func (r Review) Validate() error {
 	case "approve", "changes", "wait":
 	case DecisionInvite:
 		return r.validateInvite()
+	case DecisionReset:
+		return r.validateReset()
 	default:
-		return fmt.Errorf("decision %q is not approve, changes, wait or %s", r.Decision, DecisionInvite)
+		return fmt.Errorf("decision %q is not approve, changes, wait, %s or %s", r.Decision, DecisionInvite, DecisionReset)
 	}
 	switch r.Kind {
 	case "", KindSpecialist, KindConsult:
@@ -235,6 +262,9 @@ func (r Review) Validate() error {
 	}
 	if r.Invite > 0 && r.Member == "" {
 		return errors.New("an invited conclusion binds the member that made it")
+	}
+	if r.Member == "lead" {
+		return fmt.Errorf("member %q is the built-in Lead: it records design resets only, never a reviewer's conclusion — no reviewer assignment can hold that identity, so no conclusion can settle a reset under it", r.Member)
 	}
 	if len(r.Assignments) > 0 {
 		return errors.New("assignments live on the invitation record; a conclusion judges, it organizes nobody")
@@ -266,7 +296,12 @@ func (r Review) Validate() error {
 			}
 			seen[f.ID] = true
 		}
-		if r.Object == "" && r.Decision == "approve" && (f.Severity == SeverityBlocker || f.Severity == SeverityGap) && (f.Status == "" || f.Status == StatusOpen) {
+		if f.Severity == SeverityReset && (f.Status == StatusResolved || f.Status == StatusOverturned) {
+			if msg := SettleResetRefusal(r.Kind, r.Object, r.Assigned, r.Scope); msg != "" {
+				return fmt.Errorf("finding %q: %s", f.ID, msg)
+			}
+		}
+		if r.Object == "" && r.Decision == "approve" && (f.Status == "" || f.Status == StatusOpen) && gatesApproval(r.Kind, f.Severity) {
 			return fmt.Errorf("an approval cannot stand on the unresolved %s finding %q", f.Severity, f.Title)
 		}
 	}

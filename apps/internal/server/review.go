@@ -16,8 +16,9 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// recordRound persists one formal review conclusion — or one invitation
-// event of a review roster — the current claim made while its run continues.
+// recordRound persists one formal review conclusion — one invitation event
+// of a review roster, or the Lead's design-reset record — the current claim
+// made while its run continues.
 // The Server checks that the claim is still the valid one, that the record
 // is complete and well-formed, that it binds the exact candidate and
 // baseline it judged and a version this execution could actually have seen
@@ -146,7 +147,7 @@ func (s *Server) recordRound(ctx context.Context, key string, r p.Review) error 
 			if later.Decision == p.DecisionInvite {
 				return fmt.Errorf("review round %d answers invitation %d, but the invitation at round %d re-organized the review; that batch is superseded and its late conclusions are refused — a fresh invitation decides now", r.Round, r.Invite, later.Round)
 			}
-			if later.Kind == "" && later.Invite == 0 && later.Decision != p.DecisionInvite {
+			if later.Kind == "" && later.Invite == 0 && later.Decision != p.DecisionInvite && later.Decision != p.DecisionReset {
 				return fmt.Errorf("review round %d answers invitation %d, but the independent conclusion at round %d already superseded that batch; a late conclusion cannot overturn it — invite a fresh review instead", r.Round, r.Invite, later.Round)
 			}
 		}
@@ -183,12 +184,13 @@ func (s *Server) recordRound(ctx context.Context, key string, r p.Review) error 
 			}
 		}
 		gate = p.SnapshotBefore(d.Rounds, r.Invite)
-	} else if r.Kind == "" && r.Decision != p.DecisionInvite {
+	} else if r.Kind == "" && r.Decision != p.DecisionInvite && r.Decision != p.DecisionReset {
 		// The default single reviewer can follow a completed review unit as
 		// its independent re-review, but it can never cover a delivery
 		// invitation the history still holds open: the invited reviewers
 		// stand or fall together, and a default vote must not step in front
-		// of the group that has not spoken.
+		// of the group that has not spoken. The Lead's design-reset record
+		// organizes nobody and supersedes nothing, so it lands any time.
 		if open := openDeliveryInvite(d.Rounds); open > 0 {
 			return fmt.Errorf("the delivery invitation at round %d is still open — its invited reviewers have not all concluded; a conclusion without an invitation cannot stand in for the invited review unit", open)
 		}
@@ -205,8 +207,14 @@ func (s *Server) recordRound(ctx context.Context, key string, r p.Review) error 
 			return err
 		}
 	}
-	if r.Decision == "approve" && r.Object == "" && r.Kind != p.KindConsult {
-		if open := p.UnresolvedGating(gate, r.Findings); len(open) > 0 {
+	if r.Decision == "approve" {
+		// The shared kind rule: a consult conclusion gates on nothing, a
+		// partial object pass never gates the candidate, a specialist
+		// answers the snapshot's open blockers and evidence gaps — it is
+		// never required to adjudicate another reviewer's systemic finding
+		// — and the delivery review answers every open blocker, gap and
+		// design reset.
+		if open := p.UnresolvedForReview(r.Kind, r.Object, gate, r.Findings); len(open) > 0 {
 			return fmt.Errorf("approval over unresolved findings %s: state each one's fate — resolved or overturned with this round's basis", p.FormatFindings(open))
 		}
 	}
@@ -254,7 +262,7 @@ func openDeliveryInvite(rounds []p.Review) int {
 			open = r.Round
 			continue
 		}
-		if r.Kind == "" && r.Invite == 0 && r.Decision != p.DecisionInvite {
+		if r.Kind == "" && r.Invite == 0 && r.Decision != p.DecisionInvite && r.Decision != p.DecisionReset {
 			open = 0 // an independent default conclusion supersedes the open unit
 		}
 	}
@@ -410,12 +418,6 @@ func deliveredRound(d *decision, snap int, r p.Result) error {
 	return nil
 }
 
-// modernRound reports whether a recorded round carries a field the legacy
-// review contract cannot express: the invitation event itself, an invited
-// organizational kind, the invitation round a conclusion answers or the
-// formal scope it was assigned. A history holding any of these is beyond
-// what an unnumbered legacy approval can answer.
-
 // verifyArchivedObject confirms a record's non-code object binds content
 // this task actually archived: the digest must be a 64-character lowercase
 // SHA-256 naming a file in this claim's artifact archive, and the archived
@@ -459,11 +461,28 @@ func legacyReview(v p.Review) bool {
 		v.Scope == "" && v.Acceptance == "" && v.Evidence == "" && v.Architecture == "" &&
 		v.Object == "" && v.ObjectDigest == "" && len(v.Findings) == 0 &&
 		v.Kind == "" && v.Assigned == "" && v.Invite == 0 && len(v.Assignments) == 0 &&
-		v.Decision != p.DecisionInvite
+		v.Decision != p.DecisionInvite && v.Decision != p.DecisionReset
 }
 
+// modernRound reports whether a recorded round carries a field the legacy
+// review contract cannot express: the invitation event, the Lead's
+// design-reset record, a reset finding, an invited organizational kind, the
+// invitation round a conclusion answers or the formal scope it was
+// assigned. A history holding any of these is beyond what an unnumbered
+// legacy approval can answer, so an old team can never bypass the newer
+// gates — including the design reset, which a legacy review can neither
+// see nor settle.
 func modernRound(r p.Review) bool {
-	return r.Decision == p.DecisionInvite || r.Kind != "" || r.Invite != 0 || r.Assigned != "" || len(r.Assignments) > 0
+	if r.Decision == p.DecisionInvite || r.Decision == p.DecisionReset || r.Kind != "" ||
+		r.Invite != 0 || r.Assigned != "" || len(r.Assignments) > 0 {
+		return true
+	}
+	for i := range r.Findings {
+		if r.Findings[i].Severity == p.SeverityReset {
+			return true
+		}
+	}
+	return false
 }
 
 // reviewLog serves the issue's recorded review history to the console's
@@ -513,7 +532,7 @@ func (s *Server) reviewLog(w http.ResponseWriter, r *http.Request) {
 	for i := range d.Rounds {
 		rr := d.Rounds[i]
 		switch {
-		case rr.Kind == "" && rr.Decision != p.DecisionInvite:
+		case rr.Kind == "" && rr.Decision != p.DecisionInvite && rr.Decision != p.DecisionReset:
 			head, base, digest = rr.Head, rr.Base, rr.Digest
 		case rr.Decision == p.DecisionInvite && len(p.InvitedDelivery(&rr)) > 0:
 			head, base, digest = rr.Head, rr.Base, rr.Digest
@@ -521,13 +540,21 @@ func (s *Server) reviewLog(w http.ResponseWriter, r *http.Request) {
 	}
 	rec, reasons := p.DeliveryReadiness(d.Rounds, head, base, digest)
 	agg := struct {
-		Ready    bool       `json:"ready"`
-		Reasons  []string   `json:"reasons,omitempty"`
-		Approval *p.Review  `json:"approval,omitempty"`
-		Rounds   []p.Review `json:"rounds"`
+		Ready       bool        `json:"ready"`
+		Reasons     []string    `json:"reasons,omitempty"`
+		Approval    *p.Review   `json:"approval,omitempty"`
+		StaleResets []p.Finding `json:"stale_resets,omitempty"`
+		Rounds      []p.Review  `json:"rounds"`
 	}{Ready: len(reasons) == 0, Reasons: reasons, Rounds: d.Rounds}
 	if len(reasons) == 0 {
 		agg.Approval = &rec
+	}
+	// The design resets whose settlement does not apply to this candidate
+	// and issue version, with their original tracker IDs: the next reviewer
+	// picks each ID up, states this round's basis, and settles it again on
+	// the work actually delivered.
+	if head != "" {
+		agg.StaleResets = p.UnsettledResets(d.Rounds, head, base, digest)
 	}
 	_ = json.NewEncoder(w).Encode(agg)
 }

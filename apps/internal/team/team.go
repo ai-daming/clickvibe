@@ -422,6 +422,14 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 			if done {
 				return res, nil
 			}
+		case "reset":
+			// The Lead's design-reset record: opens the systematic rework or
+			// states its progress. It organizes nobody by itself — the Lead
+			// keeps assigning, integrating and reviewing around it — and it
+			// never settles the reset it states.
+			if err := t.recordReset(ctx, out); err != nil {
+				return protocol.Result{}, err
+			}
 		case "needs_input":
 			// Ask the human on the comment channel and keep the whole team and
 			// workspace alive until a user comment arrives. A transient
@@ -1354,6 +1362,16 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	if hist := t.reviewHistory(view); hist != "" && (m.role == "lead" || m.role == "reviewer") {
 		fmt.Fprintf(&b, "\n%s\n", hist)
 	}
+	if m.role == "lead" {
+		// The design-reset standing is what the Lead organizes around: the
+		// open resets and, bound to the current candidate, the settlements
+		// that no longer apply. The review history above carries the rounds.
+		// The guidance names the record tool only when this Lead owns it, so
+		// a narrowed allowlist is never told cv_reset is available.
+		if rs := t.resetStatus(base, owned["cv_reset"]); rs != "" {
+			fmt.Fprintf(&b, "\n%s\n", rs)
+		}
+	}
 	fmt.Fprintf(&b, "\n# Issue\n\nIssue: %s\nTitle: %s\n%s\n", iss.ID, iss.Title, iss.Body)
 	if iss.URL != "" {
 		fmt.Fprintf(&b, "URL: %s\n", iss.URL)
@@ -1469,7 +1487,7 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		if lastReview != "" {
 			fmt.Fprintf(&b, "\n# Previous review\n\n%s\n", lastReview)
 		}
-		if prev := t.previousFindings(view); prev != "" {
+		if prev := t.previousFindings(view, cand); prev != "" {
 			fmt.Fprintf(&b, "\n%s\n", prev)
 		}
 	}
