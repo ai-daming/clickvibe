@@ -221,6 +221,23 @@ func (c *fsClient) patchCard(ctx context.Context, messageID string, card any) er
 	return err
 }
 
+// postTop sends one top-level group message that opens a new topic. The
+// caller's stable key derives the dedup uuid, so Feishu returns the original
+// message id instead of reposting when the same logical send is retried.
+func (c *fsClient) postTop(ctx context.Context, chatID, key, msgType, content string) (string, error) {
+	if chatID == "" || key == "" {
+		return "", failf("feishu topic", "缺少目标群")
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"receive_id": chatID,
+		"msg_type":   msgType,
+		"content":    content,
+		"uuid":       replyUUID(key),
+	})
+	return c.send(ctx, "feishu topic", http.MethodPost,
+		"/open-apis/im/v1/messages?receive_id_type=chat_id", payload)
+}
+
 // reply posts one in-thread text reply.
 func (c *fsClient) reply(ctx context.Context, rootID, key, text string) error {
 	content, _ := json.Marshal(map[string]string{"text": clipRunes(text, fsMaxReply)})

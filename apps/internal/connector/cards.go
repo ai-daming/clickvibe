@@ -262,7 +262,10 @@ func (h *feishuHub) reject(openID, chat string, b cardBind, text string) string 
 	if b.Action == "reply" && validateConversationInput(b.Project, text, nil) != nil {
 		return "请输入补充内容后再提交"
 	}
-	if owner == "" || owner != fsIdentity(fsChatGrp, chat, b.Root, openID) && owner != fsIdentity(fsChatP2P, chat, b.Root, openID) {
+	// The auto-created announcement topic has no original proposer: any
+	// allowedUser member of the bound group may reply and resume there.
+	if owner == "" || owner != fsBroadcastUser &&
+		owner != fsIdentity(fsChatGrp, chat, b.Root, openID) && owner != fsIdentity(fsChatP2P, chat, b.Root, openID) {
 		return "仅原提出人可在原绑定话题中执行该操作"
 	}
 	return ""

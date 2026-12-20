@@ -25,7 +25,9 @@ func (h *feishuHub) topicTargetLocked(project, issue string) *conversation {
 			continue
 		}
 		uid := conv.User[strings.LastIndexByte(conv.User, ':')+1:]
-		if !h.allowedUser(uid) {
+		// The auto-created group announcement conversation has no original
+		// proposer; the bound group's allowedUser rule already gates it.
+		if conv.User != fsBroadcastUser && !h.allowedUser(uid) {
 			continue
 		}
 		if conv.ProgressCardID != "" {
@@ -63,7 +65,16 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 	}
 	h.eng.mu.Unlock()
 	if root == "" {
-		return
+		if update {
+			// A deferred approval result patches an existing card message; a
+			// fresh announcement topic has no card to patch.
+			return
+		}
+		// Non-Feishu issue in a bound group: open the announcement topic.
+		root = h.ensureTopicRoot(project, issue, it)
+		if root == "" {
+			return
+		}
 	}
 	if update {
 		b := cardBind{Root: root, Issue: issue, Head: it.PR.Head, Action: "approve"}
