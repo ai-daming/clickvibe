@@ -23,9 +23,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -87,10 +89,50 @@ func sweepRuntime(c Config, now time.Time, note func(string)) {
 // remove function is handed down to both the normal and the residue
 // reclamation paths.
 func sweepRuntimeWith(c Config, now time.Time, note func(string), remove func(string) error) {
+	sweepRuntimeFacts(c, now, note, remove)
+}
+
+// sweepRuntimeFacts is sweepRuntime with the round's structured outcome:
+// failed is true when any reclamation this round failed — one failed
+// round per failing sweep, however many individual failures it held;
+// rec is the round's reclaim fact: Happened when the round reclaimed
+// something, Known only when every reclaimed tree's freed byte count was
+// fully measurable — a tree still sharing an inode with a kept directory
+// frees an unknowable amount, and the fact stays unknown instead of
+// inventing a number.
+func sweepRuntimeFacts(c Config, now time.Time, note func(string), remove func(string) error) (failed bool, lastFail string, rec roundReclaim) {
+	// Every reclamation failure marks the round once, at its own call
+	// site — never derived from note text afterwards.
+	noteFail := func(dir, label, format string, args ...any) {
+		failed = true
+		line := sweepNote(dir, label, format, args...)
+		lastFail = line
+		note(line)
+	}
+	noteFailRaw := func(format string, args ...any) {
+		failed = true
+		line := p.Diagnostic(fmt.Sprintf(format, args...))
+		lastFail = line
+		note(line)
+	}
+	// merge folds one reclaimed tree into the round's reclaim fact. The
+	// freed amount is known only when every reclaimed tree's measurement
+	// was complete — one unknowable tree, visited before or after any
+	// other, keeps the whole round's freed fact unknown, never a partial
+	// guess.
+	rec.Known = true
+	merge := func(bytes int64, known bool) {
+		rec.Happened = true
+		if !known {
+			rec.Known = false
+		} else if rec.Known {
+			rec.Bytes += bytes
+		}
+	}
 	entries, err := os.ReadDir(c.Runtime)
 	if err != nil {
-		note(p.Diagnostic(err.Error()))
-		return
+		noteFailRaw("%v", err)
+		return failed, lastFail, roundReclaim{}
 	}
 	grace := sweepGrace(c)
 	for _, e := range entries {
@@ -107,21 +149,32 @@ func sweepRuntimeWith(c Config, now time.Time, note func(string), remove func(st
 		if errors.Is(err, os.ErrNotExist) {
 			// No spool lock: not a claim with a live lock, so nothing here
 			// is ours unless it is pure read-only Go module cache residue
-			// from an earlier interrupted reclamation.
-			sweepResidue(dir, label, now, grace, note, remove)
+			// from an earlier interrupted reclamation. A failed residue
+			// cleanup is a real failed reclamation of this round. The log
+			// note keeps its original redacted line; the round's structured
+			// failure carries only the fixed safe classification, never the
+			// claim label or the raw IO cause.
+			residueFail := func(line string) {
+				failed = true
+				lastFail = "reclaim failed"
+				note(line)
+			}
+			if freedN, measured, ok := sweepResidue(dir, label, now, grace, note, residueFail, remove); ok {
+				merge(freedN, measured)
+			}
 			continue
 		}
 		if err != nil {
-			note(sweepNote(dir, label, "spool lock of %s unreadable, keeping the directory: %v", label, err))
+			noteFail(dir, label, "spool lock of %s unreadable, keeping the directory: %v", label, err)
 			continue
 		}
 		if !fi.Mode().IsRegular() {
-			note(sweepNote(dir, label, "spool lock of %s is not a regular file, keeping the directory", label))
+			noteFail(dir, label, "spool lock of %s is not a regular file, keeping the directory", label)
 			continue
 		}
 		info, err := e.Info()
 		if err != nil {
-			note(sweepNote(dir, label, "stat %s: %v", label, err))
+			noteFail(dir, label, "stat %s: %v", label, err)
 			continue
 		}
 		// A starting team creates its directory and takes the spool lock
@@ -135,7 +188,7 @@ func sweepRuntimeWith(c Config, now time.Time, note func(string), remove func(st
 			continue // a live team — its workspace survives hot upgrades
 		}
 		if err != nil {
-			note(sweepNote(dir, label, "lock %s: %v", label, err))
+			noteFail(dir, label, "lock %s: %v", label, err)
 			continue
 		}
 		// The lock is ours: no team process owns this claim anymore. The
@@ -145,12 +198,12 @@ func sweepRuntimeWith(c Config, now time.Time, note func(string), remove func(st
 		// events keep the directory itself for another sweep.
 		if err := reapSessions(dir, killGroup, label, note); err != nil {
 			lock.Close()
-			note(sweepNote(dir, label, "%s", err))
+			noteFail(dir, label, "%s", err)
 			continue
 		}
 		if err := releaseIntegrations(dir, label); err != nil {
 			lock.Close()
-			note(sweepNote(dir, label, "%s", err))
+			noteFail(dir, label, "%s", err)
 			continue
 		}
 		// Unarchived pending events outlive the team: the drain owns them,
@@ -161,7 +214,7 @@ func sweepRuntimeWith(c Config, now time.Time, note func(string), remove func(st
 		inside, err := os.ReadDir(dir)
 		if err != nil {
 			lock.Close()
-			note(sweepNote(dir, label, "entries of %s unreadable, keeping the directory: %v", label, err))
+			noteFail(dir, label, "entries of %s unreadable, keeping the directory: %v", label, err)
 			continue
 		}
 		pending := false
@@ -185,16 +238,90 @@ func sweepRuntimeWith(c Config, now time.Time, note func(string), remove func(st
 			lock.Close()
 			continue // unarchived events first; a later sweep reclaims the rest
 		}
+		freedN, measured := treeSize(dir)
 		if err := reclaimClaim(dir, remove); err != nil {
+			// The note keeps the bounded, redacted line; the structured
+			// failure stays the fixed safe classification.
+			failed = true
+			lastFail = "reclaim failed"
 			note(sweepNote(dir, label, "reclaim %s: %v", label, err))
 		} else {
+			merge(freedN, measured)
 			note(fmt.Sprintf("reclaimed %s", label))
 		}
 		lock.Close()
 	}
-	if n := sweepIdleTeamLocks(c.Runtime, entries, now, note, os.OpenFile); n > 0 {
+	// The idle-team-lock reclaimer only ever reports failures itself — its
+	// success line is emitted here — so every note it produces is a failed
+	// reclamation of this round. The slot locks themselves are empty
+	// files: their release adds no bytes and no measurement either way.
+	lockFailed := false
+	if n := sweepIdleTeamLocks(c.Runtime, entries, now, func(msg string) {
+		lockFailed = true
+		note(msg)
+	}, os.OpenFile); n > 0 {
+		failed = failed || lockFailed
+		rec.Happened = true
 		note(fmt.Sprintf("reclaimed %d idle team lock(s)", n))
+	} else {
+		failed = failed || lockFailed
 	}
+	return failed, lastFail, rec
+}
+
+// treeSize measures a directory tree's deduplicated logical file size.
+// The second result is false — the freed fact stays unknown — when any
+// part could not be read, or when any inode in the tree is hard-linked
+// beyond the tree itself: the shared bytes survive under the other name,
+// so their release cannot be counted. Links fully inside the tree are
+// deduplicated and counted once.
+func treeSize(dir string) (int64, bool) {
+	var n int64
+	seen := map[string]int{}  // "dev/ino" -> links of that inode inside the tree
+	nlink := map[string]int{} // the inode's total link count
+	outside := false
+	err := filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok {
+			n += fi.Size()
+			return nil
+		}
+		key := strconv.FormatUint(uint64(st.Dev), 10) + ":" + strconv.FormatUint(uint64(st.Ino), 10)
+		seen[key]++
+		if int(st.Nlink) > 1 {
+			nlink[key] = int(st.Nlink)
+		}
+		if seen[key] == 1 {
+			n += fi.Size()
+		}
+		return nil
+	})
+	if err != nil {
+		return n, false
+	}
+	// Only after the whole tree is read can a link count be judged: a
+	// second same-inode entry may sit anywhere below the root. More links
+	// than the tree holds means bytes survive under another name outside.
+	for key, count := range nlink {
+		if seen[key] < count {
+			outside = true
+			break
+		}
+	}
+	if outside {
+		return n, false
+	}
+	return n, true
 }
 
 // validTeamLockName reports whether a runtime-root file name is a team

@@ -223,6 +223,13 @@ func ownedMarker(root *os.Root, path string) error {
 	return nil
 }
 
+// Owned validates the cache's ownership read-only: the marker must be a
+// regular, singly linked file carrying exactly this installation's content,
+// reached without traversing any symlink. It never creates, adopts or
+// writes anything, so an observer may use it to decide whether a cache is
+// this installation's without affecting it.
+func (l Layout) Owned() error { return l.owned() }
+
 // Ensure creates a managed cache and its ownership marker. An existing
 // directory is only adopted when it already carries this installation's
 // exact marker: a foreign or unmarked directory — however empty — is
@@ -446,19 +453,24 @@ func isGoShard(s string) bool {
 // removed, so a partial round can be retried truthfully. Symlinks are
 // never followed and never removed; objects that do not match the real Go
 // cache layout stay untouched.
-func Trim(l Layout, o Options, now time.Time, note func(string)) {
+// amount. It returns the reclaimed bytes, whether the round hit a real
+// failure, and the failure's own cause. Protective skips — a foreign or
+// unmarked cache, a held lease, a missing directory — are not failures:
+// they return no failure and the caller retries them next round. Existing
+// callers may ignore the results.
+func Trim(l Layout, o Options, now time.Time, note func(string)) (reclaimed int64, failed bool, lastErr error) {
 	// The production trim never injects a remove seam: every deletion goes
 	// through the same os.Root that validated the marker and the lease, so
 	// nothing can escape the managed cache.
-	trimWith(l, o, now, note, nil)
+	return trimWith(l, o, now, note, nil)
 }
 
-func trimWith(l Layout, o Options, now time.Time, note func(string), remove func(string) error) {
+func trimWith(l Layout, o Options, now time.Time, note func(string), remove func(string) error) (reclaimed int64, failed bool, lastErr error) {
 	if note == nil {
 		note = func(string) {}
 	}
 	if !l.Managed {
-		return
+		return 0, false, nil
 	}
 	o = o.withDefaults()
 	// Ownership first, without writing anything: a trim never creates a
@@ -467,7 +479,7 @@ func trimWith(l Layout, o Options, now time.Time, note func(string), remove func
 	// it first; an existing directory without a readable, exact marker is
 	// an ownership-unknown case ops must be able to locate.
 	if _, err := os.Lstat(l.Path); errors.Is(err, fs.ErrNotExist) {
-		return
+		return 0, false, nil
 	}
 	// One root serves the whole trim: validate the path, verify the
 	// marker, take the exclusive lease and remove entries — all through
@@ -475,17 +487,17 @@ func trimWith(l Layout, o Options, now time.Time, note func(string), remove func
 	// adopted and no second OpenRoot can land somewhere else.
 	if err := validateManagedPath(l.Path); err != nil {
 		note(fmt.Sprintf("go build cache ownership unknown (%s), not trimming", oneLine(err)))
-		return
+		return 0, false, nil
 	}
 	root, err := os.OpenRoot(l.Path)
 	if err != nil {
 		note(fmt.Sprintf("go build cache open: %s", oneLineErr(err)))
-		return
+		return 0, true, err
 	}
 	defer root.Close()
 	if err := ownedMarker(root, l.Path); err != nil {
 		note(fmt.Sprintf("go build cache ownership unknown (%s), not trimming", oneLine(err)))
-		return
+		return 0, false, nil
 	}
 	// Lease priority: a shared lease held by any active team beats both
 	// the age and the capacity rules. Contention is a skip, retried by the
@@ -493,11 +505,11 @@ func trimWith(l Layout, o Options, now time.Time, note func(string), remove func
 	ex, err := leaseOn(root, syscall.LOCK_EX)
 	if errors.Is(err, errLeaseBusy) {
 		note("go build cache trim skipped: an active lease is held")
-		return
+		return 0, false, nil
 	}
 	if err != nil {
 		note(fmt.Sprintf("go build cache trim failed: %s", oneLine(err)))
-		return
+		return 0, true, err
 	}
 	defer ex.Close()
 
@@ -577,7 +589,7 @@ func trimWith(l Layout, o Options, now time.Time, note func(string), remove func
 	})
 	if err != nil {
 		note(fmt.Sprintf("go build cache walk: %s", oneLineErr(err)))
-		return
+		return reclaimed, true, err
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		if entries[i].mtime.Equal(entries[j].mtime) {
@@ -585,9 +597,8 @@ func trimWith(l Layout, o Options, now time.Time, note func(string), remove func
 		}
 		return entries[i].mtime.Before(entries[j].mtime)
 	})
-	var reclaimed int64
 	var removed int
-	var failed bool
+	var lastFailure error
 	removeEntry := func(e entry) {
 		if e.isDir {
 			// Remove the single executable first, then the directory: the
@@ -602,18 +613,25 @@ func trimWith(l Layout, o Options, now time.Time, note func(string), remove func
 			relDir, relErr := filepath.Rel(l.Path, e.path)
 			if relErr != nil || !filepath.IsLocal(relDir) {
 				failed = true
+				lastFailure = fmt.Errorf("malformed -d entry %s", filepath.Base(e.path))
 				return
 			}
 			df, err := root.Open(relDir)
 			if err != nil {
 				note(fmt.Sprintf("go build cache reclaim %s: %s (kept for retry)", filepath.Base(e.path), oneLineErr(err)))
 				failed = true
+				lastFailure = err
 				return
 			}
 			inner, rerr := df.ReadDir(-1)
 			df.Close()
 			if rerr != nil || len(inner) != 1 {
 				failed = true
+				if rerr != nil {
+					lastFailure = rerr
+				} else {
+					lastFailure = fmt.Errorf("malformed -d entry %s", filepath.Base(e.path))
+				}
 				return
 			}
 			entryName := filepath.Base(e.path)
@@ -643,12 +661,14 @@ func trimWith(l Layout, o Options, now time.Time, note func(string), remove func
 			}
 			if !ok {
 				failed = true
+				lastFailure = fmt.Errorf("malformed -d entry %s", filepath.Base(e.path))
 				return
 			}
 			innerPath := filepath.Join(e.path, inner[0].Name())
 			if err := remover(innerPath); err != nil {
 				note(fmt.Sprintf("go build cache reclaim %s: %s (kept for retry)", filepath.Base(innerPath), oneLineErr(err)))
 				failed = true
+				lastFailure = err
 				return
 			}
 			// The executable's bytes are already gone: count them now, so
@@ -658,6 +678,7 @@ func trimWith(l Layout, o Options, now time.Time, note func(string), remove func
 				msg := strings.ReplaceAll(oneLineErr(err), e.path, filepath.Base(e.path))
 				note(fmt.Sprintf("go build cache reclaim %s: %s (kept for retry)", filepath.Base(e.path), msg))
 				failed = true
+				lastFailure = err
 				return
 			}
 			removed++
@@ -667,6 +688,7 @@ func trimWith(l Layout, o Options, now time.Time, note func(string), remove func
 			msg := strings.ReplaceAll(oneLineErr(err), e.path, filepath.Base(e.path))
 			note(fmt.Sprintf("go build cache reclaim %s: %s (kept for retry)", filepath.Base(e.path), msg))
 			failed = true
+			lastFailure = err
 			return
 		}
 		reclaimed += e.size
@@ -707,6 +729,7 @@ func trimWith(l Layout, o Options, now time.Time, note func(string), remove func
 			note(fmt.Sprintf("go build cache still holds %d bytes above the %d byte target; the remaining entries are recent and protected", remaining, o.Capacity))
 		}
 	}
+	return reclaimed, failed, lastFailure
 }
 
 // verifyDEntryOutputID streams the named file inside root and reports

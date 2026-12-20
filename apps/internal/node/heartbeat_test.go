@@ -289,7 +289,7 @@ func TestServeStuckHeartbeatDoesNotDelayClaimOrRenewal(t *testing.T) {
 	}
 	select {
 	case s := <-snaps: // the parked beat's snapshot: the true first report
-		if s.ID != runnerID(cfg.Runtime) || s.ID == runnerID(t.TempDir()) ||
+		if s.ID != RunnerID(cfg.Runtime) || s.ID == RunnerID(t.TempDir()) ||
 			!regexp.MustCompile(`^[0-9a-f]{16}$`).MatchString(s.ID) || s.Capacity != 2 || s.Active != 1 ||
 			s.Version != runnerVersion() || s.StartedAt.IsZero() || time.Since(s.StartedAt) > 5*time.Second {
 			t.Fatalf("first beat: id %q, active %d of %d, started_at %v, version %q",

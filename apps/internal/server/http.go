@@ -115,6 +115,14 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			if e = decode(&v); e == nil {
 				e = s.heartbeat(v, secret, password)
 			}
+		case "storage":
+			// #597: the Runner's asynchronous storage facts, on their own
+			// route so a slow or failed report can never disturb the
+			// heartbeat's cadence.
+			var v p.StorageReport
+			if e = decode(&v); e == nil {
+				e = s.ingestStorage(v)
+			}
 		case "event":
 			var v p.Event
 			if e = decode(&v); e == nil {
@@ -195,6 +203,10 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/api/status" {
 			s.serveStatus(w, r, desk)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/storage" {
+			s.serveStorage(w, r)
 			return
 		}
 		desk.ServeHTTP(w, r)
