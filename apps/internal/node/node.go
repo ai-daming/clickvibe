@@ -325,7 +325,7 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 				// A failed refresh is reported, never silent and never fatal:
 				// the verified flock keeps guarding the team.
 				if err := touchTeamLock(teamPath(c, job), lock); err != nil {
-					log.Printf("team lock refresh failed: %s", p.Diagnostic(err.Error()))
+					logger.Warn("team lock refresh failed", "err", sweepNote(teamPath(c, job), "[team-lock]", "%v", err))
 				}
 				if once {
 					defer lock.Close()
