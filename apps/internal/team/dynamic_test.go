@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -272,6 +273,89 @@ func TestLeadComposesDynamicSpecialists(t *testing.T) {
 	if !strings.Contains(res.Evidence, "designed") {
 		t.Fatalf("final evidence misses the delivered work: %s", res.Evidence)
 	}
+
+	// Structured collaboration facts: one non-secret session marker groups
+	// the run, every member instance carries its frozen professional
+	// identity, and each actual delegation, result and adoption is
+	// machine-readable without parsing log wording. The claim credential
+	// never appears in any recorded field.
+	assertSessionMarker(t, sink, job.Claim)
+	if inst := profileInstance(t, sink, "lead"); inst.Specialist != "builtin" {
+		t.Fatalf("lead identity: %+v", inst)
+	}
+	if inst := profileInstance(t, sink, "review"); inst.Specialist != "builtin" {
+		t.Fatalf("reviewer identity: %+v", inst)
+	}
+	for agent, want := range map[string]p.MemberInstance{
+		"ui":       {Specialist: "designer", Name: "设计师"},
+		"ui2":      {Specialist: "designer", Name: "设计师"},
+		"research": {Specialist: "investigator", Name: "调查员"},
+	} {
+		if got := profileInstance(t, sink, agent); got.Specialist != want.Specialist || got.Name != want.Name || got.Version == "" {
+			t.Fatalf("member %s identity = %+v, want %+v with a version", agent, got, want)
+		}
+	}
+	if got, want := profileInstance(t, sink, "ui").Version, strings.TrimPrefix(vd, "specialist designer version "); got != want {
+		t.Fatalf("structured designer version %q disagrees with the guidance version %q", got, want)
+	}
+	var assigns []p.Event
+	for _, e := range eventsOfKind(t, sink, "assign") {
+		if e.Agent != "lead" || e.To == "" || e.Text == "" || e.Delegation != 1 {
+			t.Fatalf("assign event malformed: %+v", e)
+		}
+		assigns = append(assigns, e)
+	}
+	if len(assigns) != 3 {
+		t.Fatalf("want the three actual delegations recorded, got %d: %+v", len(assigns), assigns)
+	}
+	doneCommits := map[string][]string{}
+	for _, e := range eventsOfKind(t, sink, "done") {
+		if e.Delegation != 1 {
+			t.Fatalf("done event of %s lost its delegation: %+v", e.Agent, e)
+		}
+		for _, c := range e.Commits {
+			if len(c) != 40 {
+				t.Fatalf("done event of %s carries a partial SHA %q", e.Agent, c)
+			}
+		}
+		doneCommits[e.Agent] = e.Commits
+	}
+	if len(doneCommits["ui"]) == 0 || len(doneCommits["ui2"]) == 0 {
+		t.Fatalf("code results lost their commits: %+v", doneCommits)
+	}
+	if len(doneCommits["research"]) != 0 {
+		t.Fatalf("commit-free report invented commits: %+v", doneCommits["research"])
+	}
+	for _, e := range eventsOfKind(t, sink, "adopt") {
+		if e.Candidate != res.Head {
+			t.Fatalf("adopt event for %s binds candidate %q, delivered %q", e.To, e.Candidate, res.Head)
+		}
+		if e.Delegation != 1 {
+			t.Fatalf("adopt event for %s lost its delegation: %+v", e.To, e)
+		}
+		if e.To == "research" && len(e.Commits) != 0 {
+			t.Fatalf("commit-free adoption invented commits: %+v", e)
+		}
+		if (e.To == "ui" || e.To == "ui2") && !slices.Equal(e.Commits, doneCommits[e.To]) {
+			t.Fatalf("adoption of %s disagrees with the delivered commits: %+v vs %+v", e.To, e.Commits, doneCommits[e.To])
+		}
+	}
+	// The reviewer's conclusion event links its member instance to the
+	// formal round it recorded — the structured attribution a Server-side
+	// projection reads, by session and member id, never by name or wording.
+	decisions := 0
+	for _, e := range eventsOfKind(t, sink, "decision") {
+		if e.Role != "reviewer" {
+			continue // the Lead's own decisions carry no review-round linkage
+		}
+		if e.Agent != "review" || e.ReviewRound != 1 {
+			t.Fatalf("reviewer decision not linked to its member and formal round: %+v", e)
+		}
+		decisions++
+	}
+	if decisions != 1 {
+		t.Fatalf("want the one recorded conclusion linked, got %d: %v", decisions, sink.kinds())
+	}
 	assertNoLogLeak(t, sink, "private-model-flag", skillDir)
 }
 
@@ -370,6 +454,24 @@ fi`, []string{
 	}
 	if !overBroad || !brokenSkill {
 		t.Fatalf("over-broad or broken definitions not rejected: %v", notes)
+	}
+	// Only actual delegations are recorded: the rejected batch entries (a's
+	// specialty change, c, d, e) leave no assign event, while a's accepted
+	// rework is its second delegation under the frozen identity.
+	assertSessionMarker(t, sink, j.Claim)
+	var assigns []p.Event
+	for _, e := range eventsOfKind(t, sink, "assign") {
+		assigns = append(assigns, e)
+		switch {
+		case e.To == "a" && e.Delegation == 1 && e.Text == "t1":
+		case e.To == "a" && e.Delegation == 2 && e.Text == "t2":
+		case e.To == "b" && e.Delegation == 1 && e.Text == "plan it":
+		default:
+			t.Fatalf("unexpected or rejected assignment recorded: %+v", e)
+		}
+	}
+	if len(assigns) != 3 {
+		t.Fatalf("only the three accepted delegations must be recorded: %+v", assigns)
 	}
 	// The rework round still ran the frozen definition: same identity, same
 	// version, no default stacking.

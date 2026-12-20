@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -76,6 +77,28 @@ func (s *Server) Log(ctx context.Context, key string, event p.Event) error {
 	}
 	return nil
 }
+
+// sameTeamEvent compares the fields the Team authors, including the
+// structured collaboration facts (session marker, delegation round, member
+// identity, commits, candidate, linked review round). The Server fills ID,
+// Time and Profile itself, so a replay is judged on exactly what the Team
+// sent: an event ID resent with a differing fact is a conflict, never a
+// silent replacement.
+func sameTeamEvent(a, b p.Event) bool {
+	if a.Agent != b.Agent || a.Role != b.Role || a.Kind != b.Kind ||
+		a.To != b.To || a.Text != b.Text ||
+		a.Session != b.Session || a.Delegation != b.Delegation ||
+		a.ReviewRound != b.ReviewRound || a.Candidate != b.Candidate {
+		return false
+	}
+	if !slices.Equal(a.Commits, b.Commits) {
+		return false
+	}
+	if (a.Member == nil) != (b.Member == nil) {
+		return false
+	}
+	return a.Member == nil || *a.Member == *b.Member
+}
 func (s *Server) archiveEvent(key string, event p.Event) error {
 	b, e := os.ReadFile(filepath.Join(s.root, "origins", hash(key)))
 	if os.IsNotExist(e) {
@@ -94,6 +117,13 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 	if event.ID == "" || event.Kind == "" {
 		return errors.New("missing event identifier or kind")
 	}
+	// A non-empty session marker must be this claim's own: the marker is
+	// what ties one run's events together, so a foreign or stale one would
+	// cross-link two runs' members in the display. Older runners record no
+	// marker at all; their events stay unattributed history, never refused.
+	if event.Session != "" && event.Session != p.RunSession(key) {
+		return errors.New("event session does not match this claim")
+	}
 	s.archive.Lock()
 	defer s.archive.Unlock()
 	dir := s.logdir(target.Project, target.Issue)
@@ -107,7 +137,7 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 		if e = json.Unmarshal(b, &old); e != nil {
 			return e
 		}
-		if old.Text != event.Text || old.Kind != event.Kind || old.To != event.To || old.Agent != event.Agent || old.Role != event.Role {
+		if !sameTeamEvent(old, event) {
 			return errors.New("event ID conflict")
 		}
 		return nil

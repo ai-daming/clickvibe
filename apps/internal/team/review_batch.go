@@ -307,7 +307,12 @@ func (t *team) noteConclusion(ctx context.Context, s reviewerSlot, rec protocol.
 	if s.kind != "" {
 		kind = s.kind + " "
 	}
-	t.logf(ctx, s.id, "reviewer", "decision", "", rec.Decision+": "+rec.Message)
+	// The recorded conclusion's event links this member instance to the
+	// formal round it just recorded (the record is already persisted here),
+	// so the Server's projection attributes the round to the reviewer that
+	// made it — by session and member id, never by name or wording.
+	_ = t.logEvent(ctx, protocol.Event{Agent: s.id, Role: "reviewer", Kind: "decision",
+		Text: rec.Decision + ": " + rec.Message, ReviewRound: rec.Round})
 	t.mu.Lock()
 	t.lastReview = fmt.Sprintf("%sreviewer %s%s: %s", name, kind, rec.Decision, rec.Message)
 	if cand != "" {

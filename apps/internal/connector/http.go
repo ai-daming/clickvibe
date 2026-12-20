@@ -20,6 +20,15 @@ import (
 //go:embed console.html
 var consoleHTML []byte
 
+//go:embed console.css
+var consoleCSS []byte
+
+//go:embed console.js
+var consoleJS []byte
+
+//go:embed collaboration.js
+var collaborationJS []byte
+
 const (
 	sidCookie = "cv_intake_sid"
 	maxBody   = 2 << 20 // 2 MiB request body cap
@@ -43,6 +52,9 @@ func New(desk protocol.Desk, cfg Config) (http.Handler, error) {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", h.console)
+	mux.HandleFunc("GET /console.css", h.asset("text/css; charset=utf-8", consoleCSS))
+	mux.HandleFunc("GET /console.js", h.asset("text/javascript; charset=utf-8", consoleJS))
+	mux.HandleFunc("GET /collaboration.js", h.asset("text/javascript; charset=utf-8", collaborationJS))
 	mux.HandleFunc("GET /api/projects", h.api(h.projects))
 	mux.HandleFunc("GET /api/items", h.api(h.items))
 	mux.HandleFunc("GET /api/conversations", h.api(h.conversations))
@@ -86,12 +98,25 @@ func limitBody(next http.Handler) http.Handler {
 	})
 }
 
-// console serves the embedded single-page console.
+// console serves the embedded single-page console. Its stylesheet and
+// scripts are embedded assets served beside it, so no page grows into one
+// unmaintainable file.
 func (h *Handler) console(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Write(consoleHTML)
+}
+
+// asset serves one embedded console asset. The console hot-upgrades with the
+// server, so assets reload on every navigation and are never sniffed.
+func (h *Handler) asset(contentType string, b []byte) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Write(b)
+	}
 }
 
 // api wraps an authenticated-by-parent API endpoint: it resolves the caller's
