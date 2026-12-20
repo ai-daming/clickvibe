@@ -56,12 +56,12 @@ func entries[T any](dir string) ([]T, error) {
 	}
 	return rows, nil
 }
-func record(dir, id string, v any) error {
+func (s *Server) record(dir, id string, v any) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
 	path := filepath.Join(dir, fmt.Sprintf("%020d-%s.json", time.Now().UnixNano(), hash(id)))
-	return atomicWrite(path, v)
+	return s.atomicWrite(path, v)
 }
 func (s *Server) logdir(name, id string) string {
 	return filepath.Join(s.root, "events", hash(name, id))
@@ -164,7 +164,7 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 	event.Profile = profile(target.Profiles, event.Role, event.Agent)
 	event.Project, event.Issue = target.Project, target.Issue
 	event.ID = id
-	if err := atomicWrite(path, event); err != nil {
+	if err := s.atomicWrite(path, event); err != nil {
 		return err
 	}
 	// Replays returned above. Only a newly durable event changes the view.
@@ -242,5 +242,5 @@ func (s *Server) audit(a p.Action) error {
 	case "adopt_body", "reject_body":
 		e.Text = a.Digest // the proposal version the decision was bound to
 	}
-	return record(s.logdir(a.Project, a.Issue), e.ID, e)
+	return s.record(s.logdir(a.Project, a.Issue), e.ID, e)
 }

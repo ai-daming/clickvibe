@@ -6,6 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/ai-daming/clickvibe/apps/internal/gocache"
+	protocol "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
 // Model CLIs, their fallback shell and the project's own checks all launch
@@ -41,16 +44,105 @@ func (t *team) runCheck(ctx context.Context, argv []string, wt string) (string, 
 	return runIsolatedNotify(ctx, argv, wt, "", env, nil, t.recordSession, nil)
 }
 
+// buildCache resolves the cache one member environment is built around:
+// an inherited GOCACHE keeps its original behaviour and is never adopted
+// for cleanup; otherwise the managed cache from the run context is used
+// only after its ownership is established and it is proven not to overlap
+// the repo or the team directory — no marker or lease is ever written at
+// an unvalidated path; otherwise the team-local fallback serves. The
+// mutex keeps concurrent memberEnv calls from racing the lease and keeps
+// the path stable for the whole team.
 func (t *team) buildCache() (string, error) {
+	t.cacheMu.Lock()
+	defer t.cacheMu.Unlock()
+	// Once this run has already recorded why the managed cache was
+	// refused, every later member serves the team-local fallback
+	// directly: re-validating the same failed directory per member buys
+	// nothing and repeats the same checks under the lock.
+	if t.cacheIssue != "" {
+		return t.prepareCache(filepath.Join(t.dir, "gocache"))
+	}
 	if cache := os.Getenv("GOCACHE"); cache != "" {
 		return t.prepareCache(cache)
 	}
-	if root, err := os.UserCacheDir(); err == nil && filepath.IsAbs(root) {
-		if path, err := t.prepareCache(filepath.Join(root, "go-build")); err == nil {
-			return path, nil
+	if t.cachePath != "" {
+		if layout, err := gocache.Resolve("", t.cachePath); err == nil {
+			if real, rerr := expectedSandboxPath(layout.Path); rerr == nil && !t.overlapsWorkspace(real) {
+				if err := layout.Ensure(); err == nil {
+					// A shared lease shields the cache from the runner's
+					// trim while this team is alive; the fd keeps
+					// close-on-exec and dies with the process tree. A
+					// lease failure means the managed directory is used
+					// unshielded — not allowed: the team-local fallback
+					// serves instead.
+					if t.cacheLease == nil {
+						if lease, lerr := layout.SharedLease(); lerr == nil {
+							t.cacheLease = lease
+						} else {
+							return t.cacheFallback(lerr)
+						}
+					}
+					return layout.Path, nil
+				} else {
+					return t.cacheFallback(err)
+				}
+			}
 		}
 	}
 	return t.prepareCache(filepath.Join(t.dir, "gocache"))
+}
+
+// cacheFallback serves the team-local cache and records why the managed
+// one was refused: the cause stays, the cache path — which may sit under
+// the user's home — never appears, and the note reaches the run log once
+// per team — the same refusal later in the run is deduplicated by the
+// recorded cacheIssue under the cache lock, so the log carries the cause
+// exactly once while the fallback keeps serving.
+func (t *team) cacheFallback(err error) (string, error) {
+	if t.cacheIssue == "" {
+		reason := protocol.Diagnostic(oneLine(strings.ReplaceAll(err.Error(), t.cachePath, "[go-build-cache]")))
+		t.cacheIssue = reason
+		if t.sink != nil {
+			_ = t.logf(context.Background(), "system", "system", "note", "lead",
+				"managed go build cache unavailable, using the team-local cache: "+reason)
+		}
+	}
+	return t.prepareCache(filepath.Join(t.dir, "gocache"))
+}
+
+// releaseCacheLease drops the shared lease at the end of the run, so the
+// runner's trim can proceed once no team is alive.
+func (t *team) releaseCacheLease() {
+	t.cacheMu.Lock()
+	defer t.cacheMu.Unlock()
+	if t.cacheLease != nil {
+		t.cacheLease.Close()
+		t.cacheLease = nil
+	}
+}
+
+// overlapsWorkspace reports whether real — an already sandbox-normalized
+// cache path — overlaps the repo or the team directory, except the
+// team-local gocache itself, which lives inside the team directory by
+// design. An unresolvable workspace root counts as overlapping: an
+// unproven path is never adopted.
+func (t *team) overlapsWorkspace(real string) bool {
+	for _, path := range []string{t.repo, t.dir} {
+		if path == "" {
+			continue
+		}
+		protected, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return true
+		}
+		if path == t.dir && real == filepath.Join(protected, "gocache") {
+			continue
+		}
+		if containsPath(real, protected) || containsPath(protected, real) {
+			return true
+		}
+	}
+	return false
 }
 
 // Validate before MkdirAll: a bad inherited cache must not even create
@@ -75,20 +167,8 @@ func (t *team) prepareCache(cache string) (string, error) {
 		}
 		break
 	}
-	for _, path := range []string{t.repo, t.dir} {
-		if path == "" {
-			continue
-		}
-		protected, err := filepath.EvalSymlinks(path)
-		if err != nil {
-			return "", err
-		}
-		if path == t.dir && real == filepath.Join(protected, "gocache") {
-			continue
-		}
-		if containsPath(real, protected) || containsPath(protected, real) {
-			return "", fmt.Errorf("GOCACHE %s overlaps %s", cache, path)
-		}
+	if t.overlapsWorkspace(real) {
+		return "", fmt.Errorf("GOCACHE %s overlaps the repo or team directory", cache)
 	}
 	if err := os.MkdirAll(cache, 0700); err != nil {
 		return "", fmt.Errorf("create cache %s: %w", cache, err)

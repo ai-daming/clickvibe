@@ -17,6 +17,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+	tw "github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
 
 const (
@@ -199,13 +200,25 @@ func (m *modelRunner) invoke(ctx context.Context, prompt string, tools modeltool
 		return "", failf("model", "提示内容超过上限")
 	}
 
+	// Reclaim work directories abandoned by a previous crash; every model
+	// call performs one bounded scan, so residue younger than 24 hours at
+	// crash time is still collected on a long-running system.
+	reclaimModelTemp(os.TempDir(), time.Now(), modelTempNote)
 	// Keep the checkout out of the working directory. The snapshot tools
 	// resolve paths against the bound project, independent of the CLI.
-	dir, err := os.MkdirTemp("", "cv-model-")
+	// The marked directory carries a flock the model subprocess inherits
+	// through ExtraFiles, so a parent crash cannot make a live run look
+	// abandoned; a failed call cleans up, a killed one leaves a marked,
+	// reclaimable directory.
+	lock, dir, err := tw.Create(os.TempDir(), modelTempPrefix)
 	if err != nil {
 		return "", failf("model", "无法创建临时工作目录: %v", err)
 	}
-	defer os.RemoveAll(dir)
+	defer func() {
+		if err := tw.Finish(lock, dir); err != nil {
+			modelTempNote("cleanup: " + err.Error())
+		}
+	}()
 	ep, err := tools.Start(dir, m.argv)
 	if err != nil {
 		return "", causef("model tools", m.secrets, err)
@@ -215,6 +228,9 @@ func (m *modelRunner) invoke(ctx context.Context, prompt string, tools modeltool
 	cmd.Env = append(modelEnv(), ep.Env...)
 	cmd.Dir = dir
 	cmd.Stdin = bytes.NewReader([]byte(prompt))
+	// fd 3: the marker lock. As long as the CLI lives, the directory it
+	// works in stays locked even if this process dies.
+	cmd.ExtraFiles = []*os.File{lock}
 	var out, errBuf bytes.Buffer
 	// One extra byte is buffered past the limit so an over-limit output is
 	// detected even if the CLI exits successfully.

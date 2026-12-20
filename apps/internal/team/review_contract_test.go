@@ -7,24 +7,22 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// parallelFixture gives each parallel test a private repo and fake-bin
-// tree. The fake models run inside the product's write sandbox, which
+// newFixtureDir gives each test a private fake-bin tree rooted in the
+// Team's resolved cache directory. The fake models run inside the product's write sandbox, which
 // whitelists only the member env's writable dirs — the GOCACHE the Team
 // itself resolves among them — so the fake bin is created under that same
 // resolved root with MkdirTemp: the unique name cannot collide with the
 // same test name in another workspace, with a leftover from an earlier
 // timed-out run, or with a directory another test is still using, and the
 // cleanup removes exactly this test's directory.
-func parallelFixture(t *testing.T) (repo, bin, dir string) {
+func newFixtureDir(t *testing.T) (bin, dir string) {
 	t.Helper()
-	t.Parallel()
 	dir = t.TempDir()
 	root, err := (&team{dir: dir}).buildCache()
 	if err != nil {
@@ -34,6 +32,13 @@ func parallelFixture(t *testing.T) (repo, bin, dir string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(bin) })
+	return bin, dir
+}
+
+func parallelFixture(t *testing.T) (repo, bin, dir string) {
+	t.Helper()
+	t.Parallel()
+	bin, dir = newFixtureDir(t)
 	return initRepoIn(t, t.TempDir()), bin, dir
 }
 
@@ -404,9 +409,10 @@ func TestPartialObjectApprovalNeverPublishes(t *testing.T) {
 
 // An uncertain write cannot be retried. The missing review blocks publication.
 func TestUnwrittenReviewPreventsPublication(t *testing.T) {
-	repo, root, _ := parallelFixture(t)
+	t.Parallel()
+	repo := initRepoIn(t, t.TempDir())
 	for _, first := range []string{"changes", "approval"} {
-		bin, dir := filepath.Join(root, first), t.TempDir()
+		bin, dir := newFixtureDir(t)
 		j := baseJob(repo)
 		j.Base = headSHA(t, repo)
 		j.Branch = "clickvibe/unrecorded-" + first

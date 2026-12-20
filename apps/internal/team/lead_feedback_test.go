@@ -150,7 +150,8 @@ echo yes > "$n.txt"`, []string{
 }
 
 func TestRunStopsAtFirstSinkFailure(t *testing.T) {
-	repo, bin, _ := parallelFixture(t)
+	t.Parallel()
+	repo := initRepoIn(t, t.TempDir())
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	const ask = `{"name":"cv_needs_input","arguments":{"summary":"Which edits remain?"}}`
@@ -173,8 +174,9 @@ func TestRunStopsAtFirstSinkFailure(t *testing.T) {
 		if tc.phase == "feedback" {
 			sink = &feedbackSink{memSink: s, err: errors.New(tc.want)}
 		}
+		bin, dir := newFixtureDir(t)
 		lead := fakeModelIn(t, bin, tc.phase, "", []string{tc.action, ask})
-		result, err := Run(t.Context(), j, p.Models{Lead: lead, Worker: []string{"false"}, TimeoutSeconds: 30}, t.TempDir(), sink)
+		result, err := Run(t.Context(), j, p.Models{Lead: lead, Worker: []string{"false"}, TimeoutSeconds: 30}, dir, sink)
 		if err == nil || !strings.Contains(err.Error(), tc.want) || strings.ContainsAny(err.Error(), "\r\n") || strings.Contains(err.Error(), "tok_secret") || tc.phase == "plan" && !strings.Contains(err.Error(), "team lead phase") {
 			t.Fatalf("%s: wrong failure: %v", tc.phase, err)
 		}

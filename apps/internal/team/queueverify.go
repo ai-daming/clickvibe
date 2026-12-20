@@ -35,6 +35,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	protocol "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -69,13 +70,15 @@ func QueueVerify(ctx context.Context, job protocol.Job, models protocol.Models, 
 	t := &team{
 		job: job, models: models, dir: dir, sink: sink, repo: job.Project.Path,
 		session: protocol.RunSession(job.Claim), base: job.Base, branch: branch,
-		members: map[string]*member{}, inbox: map[string][]msg{}, busy: map[string]bool{},
+		cachePath: gocache.FromContext(ctx),
+		members:   map[string]*member{}, inbox: map[string][]msg{}, busy: map[string]bool{},
 	}
 	if t.session == "" {
 		t.session = hexID(8)
 	}
 	t.wctx, t.cancel = context.WithCancel(ctx)
 	defer t.cancel()
+	defer t.releaseCacheLease()
 
 	// Work in a private clone of the project repository: no source ref is
 	// touched, ever.
