@@ -72,14 +72,14 @@ function el(tag) {
   node.scrollIntoView = () => {};
   node.cloneNode = (deep) => (deep ? cloneNode(node) : el(node.tagName));
   node.querySelector = (sel) => {
-    const t = sel.toUpperCase();
+    const t = sel.toLowerCase();
     const out = [];
     (function walkNode(n) { (n.children || []).forEach((c) => { if (c.tagName === t) out.push(c); walkNode(c); }); })(node);
     return out[0] || null;
   };
   node.querySelectorAll = (sel) => {
     const out = [];
-    const t = sel.toUpperCase();
+    const t = sel.toLowerCase();
     (function walkNode(n) { (n.children || []).forEach((c) => { if (c.tagName === t) out.push(c); walkNode(c); }); })(node);
     return out;
   };
@@ -271,6 +271,90 @@ const itemEntry = (project, id) => ({ project, status: 'running', question_id: '
 
 const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
+test('无租约时讨论刷新工单摘要，审批入口和同单展开保持可用', async () => {
+  const s = makeSandbox(), it = itemEntry('foo', '12');
+  it.status = 'queue';
+  it.progress = {stage:'等待合入',pulse:'最近进展时间未知',needs_action:false};
+  async function open(item) {
+    s.window.CV.openDiscussion(item.project,item.issue.id);
+    itemsCalls(s).at(-1).resolveJSON(200,{items:[item]});
+    await settle();
+    collabCalls(s).at(-1).resolveJSON(200, report({active_session:'',issue:item.issue.id}));
+    await settle();
+    return s.registry['item-detail'];
+  }
+  const engine = box => walk(box).find(n => n.tagName === 'details' && n.firstChild.textContent === '展开工程细节');
+  let box = await open(it);
+  assert.match(textOf(box.firstElementChild), /等待合入.*最近进展时间未知/);
+  engine(box).open = true;
+  engine(box).fire('toggle');
+  const approval = {...it,status:'approval',pr:{id:'25',head:'abcd0123456789'},progress:{stage:'等待批准',pulse:'最近进展时间未知',needs_action:true}};
+  s.fetcher.calls.filter(c=>c.url.startsWith('/api/issues/discussion')).at(-1).resolveJSON(200,{item:approval,messages:[]});
+  await settle();
+  assert.match(textOf(box.firstElementChild), /等待批准.*需要你拍板/);
+  assert.match(textOf(box.lastElementChild), /批准候选/);
+  assert.ok(engine(box).open);
+  async function poll(item, status = 200) {
+    s.clock.advance(10000);
+    await settle();
+    s.fetcher.calls.filter(c => c.url.startsWith('/api/issues/discussion')).at(-1)
+      .resolveJSON(status, {item, messages:[]});
+    await settle();
+  }
+  const draft = walk(box.lastElementChild).find(n => n.tagName === 'textarea');
+  draft.value = '答复草稿';
+  await poll(approval);
+  assert.ok(walk(box.lastElementChild).includes(draft));
+  assert.equal(draft.value, '答复草稿');
+  await poll({...approval, proposal:{id:'prop1',title:'新标题',body:'新内容'}});
+  assert.match(textOf(box.lastElementChild), /采纳修改/);
+  await poll(approval);
+  assert.doesNotMatch(textOf(box.lastElementChild), /采纳修改/);
+  await poll(null, 500);
+  assert.match(textOf(box.firstElementChild), /进展暂不可用/);
+  box = await open(approval);
+  assert.ok(engine(box).open);
+  box = await open(itemEntry('foo','13'));
+  assert.ok(!engine(box).open);
+  assert.match(textOf(box.firstElementChild),/进展暂不可用/);
+});
+
+test('工单摘要随 SSE 更新，工程明细折叠并记住选择', async () => {
+  const s = makeSandbox(), it = itemEntry('foo', '12');
+  it.progress = {stage:'方案与开发验证', pulse:'已投入 5 分钟', needs_action:false};
+  it.pr = {id:'23', branch:'hidden-branch', head:'20261220ab', base:'bbb'};
+  it.detail = '内部状态说明';
+  s.window.CV.openDiscussion('foo','12');
+  itemsCalls(s).at(-1).resolveJSON(200, {items:[it]});
+  await settle();
+  collabCalls(s).at(-1).resolveJSON(200, report({progress:it.progress, snapshot:SNAP}));
+  await settle();
+  const box = s.registry['item-detail'];
+  const summary = box.firstElementChild;
+  assert.match(textOf(summary), /方案与开发验证.*当前无需你操作/);
+  const engine = walk(box).find(n => n.tagName==='details' && n.firstChild.textContent==='展开工程细节');
+  assert.ok(engine && !engine.open);
+  for (const detail of ['go test','看门狗','hidden-branch','内部状态说明','审查与交付']) {
+    assert.ok(textOf(engine).includes(detail));
+    assert.ok(!textOf(summary).includes(detail));
+  }
+  engine.open=true; engine.fire('toggle');
+  async function update(status, rep) {
+    s.es[0].emit('{"type":"update"}');
+    s.clock.advance(1000); await settle();
+    collabCalls(s).at(-1).resolveJSON(status,rep); await settle();
+  }
+  await update(200, report({progress:{stage:'等待答复',pulse:'最近进展时间未知',needs_action:true}}));
+  assert.match(textOf(summary), /需要你拍板/);
+  assert.ok(engine.open);
+  engine.open=false; engine.fire('toggle');
+  await update(500,{error:'boom'});
+  assert.match(textOf(summary), /进展暂不可用/);
+  assert.doesNotMatch(textOf(summary), /需要你拍板|已投入/);
+  assert.ok(!engine.open);
+  await update(200,report({active_session:''}));
+  assert.doesNotMatch(textOf(summary), /已投入/);
+});
 
 test('挂载生命周期：真实 mount 读取并渲染团队与审查，横幅含更新时间', async () => {
   const s = makeSandbox();

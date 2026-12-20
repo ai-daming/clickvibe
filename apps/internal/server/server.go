@@ -30,6 +30,7 @@ type lease struct {
 	// only (unexported fields are never persisted), replaced wholesale
 	// by the next tick, gone when the lease expires or is released.
 	snapshot *p.TeamSnapshot
+	observed time.Time // receipt time of that snapshot, never refreshed by an empty tick
 }
 type projectLock struct{ sync.Mutex }
 
@@ -57,6 +58,9 @@ type Server struct {
 	runners   map[string]runnerRecord // observation only, never consulted by scheduling
 	subsMu    sync.Mutex
 	subs      map[[2]string][]*eventStream // live SSE stream subscribers, display only
+
+	progressSinks   []func(string, string, p.ProgressSummary, bool)
+	pendingProgress map[[2]string]*progressWake
 }
 
 func New(root string, projects []p.Project, hosts map[string]p.Host, board bool) (*Server, error) {
@@ -176,12 +180,18 @@ func (s *Server) activeLease(name, id string) (lease, bool) {
 	return lease{}, false
 }
 func (s *Server) ownership(name, id string) (string, bool, string) {
+	key, l := s.ownedLease(name, id)
+	return key, l.Started, l.QuestionID
+}
+
+func (s *Server) ownedLease(name, id string) (string, lease) {
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	for k, l := range s.active {
 		if !s.now().Before(l.Until) {
 			if l.Started {
 				it := p.Item{Project: l.Job.Project.Name, Issue: l.Job.Issue}
+				s.progressChanged(it.Project, it.Issue, false)
 				s.announce(k, "finish", it, "#"+it.Issue.ID+" 本次执行中断，Team 的领取权已过期，尚未确认交付。")
 			}
 			delete(s.active, k)
@@ -189,10 +199,10 @@ func (s *Server) ownership(name, id string) (string, bool, string) {
 			continue
 		}
 		if l.Job.Project.Name == name && l.Job.Issue.ID == id {
-			return k, l.Started, l.QuestionID
+			return k, *l
 		}
 	}
-	return "", false, ""
+	return "", lease{}
 }
 func (s *Server) current(key string, renew bool) (p.Job, error) {
 	s.leases.Lock()
@@ -253,6 +263,7 @@ func (s *Server) release(key string, issue p.Issue, d *decision) error {
 	delete(s.active, key)
 	s.leases.Unlock()
 	it := s.item(l.Job.Project.Name, issue, *d)
+	s.progressChanged(it.Project, issue, false)
 	s.announce(key, "finish", it, "本次执行结束。"+it.Reply())
 	return nil
 }
@@ -284,22 +295,28 @@ func (s *Server) readItem(ctx context.Context, name, id string) (p.Item, error) 
 	return s.item(name, issue, d), nil
 }
 func (s *Server) item(n string, i p.Issue, d decision) p.Item {
+	_, l := s.ownedLease(n, i.ID)
+	return s.displayItem(n, i, d, l)
+}
+
+// displayItem is also used by read-only progress observers. The caller
+// selects one lease snapshot for status, question and activity together.
+func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 	x := p.Item{Project: n, Issue: i, Status: d.Hold, Detail: d.Detail, Proposal: itemProposal(&d)}
 	if d.Delivery != nil {
 		x.PR = d.Delivery.PR
 		x.TargetBranch = s.projects[n].Base
 	}
-	key, started, question := s.ownership(n, i.ID)
 	switch {
 	case i.Closed:
 		x.Status = "closed"
-	case started:
+	case l.Started:
 		x.Status = "running"
-		x.QuestionID = question
-		if question != "" {
+		x.QuestionID = l.QuestionID
+		if l.QuestionID != "" {
 			x.Detail = "" // Only Discussion loads the original question from the Issue.
 		}
-	case key != "":
+	case l.Job.Claim != "":
 		x.Status = "starting"
 	case autoWaiting(&d):
 		// A persisted auto-wait — running, or already due but not yet
@@ -318,6 +335,18 @@ func (s *Server) item(n string, i p.Issue, d decision) p.Item {
 	default:
 		x.Status = "available"
 	}
+	// A mechanical queue verification holds a lease without a Lead.
+	view := x
+	if l.Job.Queue != nil && !i.Closed {
+		view.Status = "queue"
+	}
+	// A tick renews a claim even before Team confirms its start. Such a
+	// sample remains visible for inspection but cannot announce activity.
+	if view.Status != "running" {
+		l.snapshot = nil
+	}
+	summary := progress(view, l.snapshot, l.observed, d.Rounds)
+	x.Progress = &summary
 	return x
 }
 func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
@@ -721,6 +750,7 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 		}
 		return
 	}
+	defer s.progressOnSave(pr.Name, i, d, d.revision)
 	receipt := d.Delivery.ApprovalMessage
 	if err := s.recover(ctx, pr, i, d); err != nil {
 		*failures = errors.Join(*failures, err)
@@ -848,6 +878,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if e != nil {
 		return e
 	}
+	defer s.progressOnSave(pr.Name, i, &d, d.revision)
 	if a.ExpectedStatus != "" && a.ExpectedStatus != s.item(pr.Name, i, d).Status {
 		return errors.New("工单状态已变化，请核对最新状态")
 	}

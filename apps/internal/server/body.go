@@ -104,6 +104,7 @@ func (s *Server) proposeBody(ctx context.Context, key string, prop p.Proposal) e
 	it := s.item(pr.Name, fresh, d)
 	// The token, not the issue digest, keys the announcement: a proposal
 	// replaced on the same body version is announced again, never deduped.
+	s.progressChanged(pr.Name, fresh, false)
 	s.announce(key, "propose-"+d.Proposal.ID, it, proposalAnnounce(j.Issue.ID, fresh, d.Proposal))
 	return nil
 }

@@ -56,7 +56,8 @@ type collaborationReport struct {
 	// attached to its lease tick, display-sanitized. Memory-only on the
 	// Server side: absent until the team's next tick after a restart, and
 	// gone the moment the lease expires or is released.
-	Snapshot *p.TeamSnapshot `json:"snapshot,omitempty"`
+	Snapshot *p.TeamSnapshot    `json:"snapshot,omitempty"`
+	Progress *p.ProgressSummary `json:"progress,omitempty"`
 	// LatestEvent carries only the newest archived event's safe metadata —
 	// time, agent and kind. The body stays in the archive; whoever needs
 	// it reads the log.
@@ -256,6 +257,7 @@ func (s *Server) collaborationLog(w http.ResponseWriter, r *http.Request, token,
 			report.ActiveSession = p.RunSession(l.Job.Claim)
 		}
 		report.Snapshot = l.snapshot
+		report.Progress = s.displayItem(project, l.Job.Issue, d, l).Progress
 	}
 	report.Members, report.Unattributed = projectMembers(es, report.ActiveSession)
 	report.Review = projectReview(d)

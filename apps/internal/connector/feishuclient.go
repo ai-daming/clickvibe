@@ -148,42 +148,53 @@ func validFsID(s string) bool {
 // attempt, cached tenant token, no redirect following (client-level policy),
 // bounded response read, and a numeric-code-only receipt. Raw response text
 // never reaches the caller; failures are bounded single-line phase errors.
-func (c *fsClient) send(ctx context.Context, phase, method, apiPath string, body []byte) error {
+// A successful message endpoint echoes its new message id, returned so the
+// caller can patch the same message in place later.
+func (c *fsClient) send(ctx context.Context, phase, method, apiPath string, body []byte) (string, error) {
 	tok, err := c.accessToken(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.base+apiPath, bytes.NewReader(body))
 	if err != nil {
-		return failf(phase, "构造请求失败")
+		return "", failf(phase, "构造请求失败")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+tok)
 	res, err := c.http.Do(req)
 	if err != nil {
-		return causef(phase, append(c.secrets, tok), err)
+		return "", causef(phase, append(c.secrets, tok), err)
 	}
 	defer res.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(res.Body, 64<<10))
 	if err != nil {
-		return causef(phase, append(c.secrets, tok), err)
+		return "", causef(phase, append(c.secrets, tok), err)
 	}
 	if res.StatusCode != http.StatusOK {
-		return failf(phase, "http %d", res.StatusCode)
+		return "", failf(phase, "http %d", res.StatusCode)
 	}
-	var ack fsAck
+	var ack struct {
+		fsAck
+		Data struct {
+			MessageID string `json:"message_id"`
+		} `json:"data"`
+	}
 	if err := json.Unmarshal(raw, &ack); err != nil {
-		return failf(phase, "响应不是有效 JSON")
+		return "", failf(phase, "响应不是有效 JSON")
 	}
-	return ack.check(phase)
+	if err := ack.check(phase); err != nil {
+		return "", err
+	}
+	return ack.Data.MessageID, nil
 }
 
 // post is the single in-thread reply transport shared by text replies and
 // interactive cards. One attempt; the caller's stable key derives the dedup
-// uuid so a redelivery of the same logical message never posts twice.
-func (c *fsClient) post(ctx context.Context, phase, rootID, key, msgType, content string) error {
+// uuid so a redelivery of the same logical message never posts twice. The
+// echoed message id lets callers patch the message in place later.
+func (c *fsClient) post(ctx context.Context, phase, rootID, key, msgType, content string) (string, error) {
 	if !validFsID(rootID) || key == "" {
-		return failf(phase, "非法的消息 ID")
+		return "", failf(phase, "非法的消息 ID")
 	}
 	payload, _ := json.Marshal(map[string]any{
 		"msg_type":        msgType,
@@ -205,22 +216,25 @@ func (c *fsClient) patchCard(ctx context.Context, messageID string, card any) er
 		return failf("feishu card patch", "非法的消息 ID")
 	}
 	payload, _ := json.Marshal(map[string]any{"content": string(raw)})
-	return c.send(ctx, "feishu card patch", http.MethodPatch,
+	_, err = c.send(ctx, "feishu card patch", http.MethodPatch,
 		"/open-apis/im/v1/messages/"+url.PathEscape(messageID), payload)
+	return err
 }
 
 // reply posts one in-thread text reply.
 func (c *fsClient) reply(ctx context.Context, rootID, key, text string) error {
 	content, _ := json.Marshal(map[string]string{"text": clipRunes(text, fsMaxReply)})
-	return c.post(ctx, "feishu reply", rootID, key, "text", string(content))
+	_, err := c.post(ctx, "feishu reply", rootID, key, "text", string(content))
+	return err
 }
 
 // sendCard posts one interactive card JSON (schema 2.0) into the thread with
-// the same single-attempt, stable-uuid transport as text replies.
-func (c *fsClient) sendCard(ctx context.Context, rootID, key string, card any) error {
+// the same single-attempt, stable-uuid transport as text replies, and returns
+// the new message id for callers that keep patching the card in place.
+func (c *fsClient) sendCard(ctx context.Context, rootID, key string, card any) (string, error) {
 	raw, err := json.Marshal(card)
 	if err != nil {
-		return failf("feishu card", "卡片渲染失败")
+		return "", failf("feishu card", "卡片渲染失败")
 	}
 	return c.post(ctx, "feishu card", rootID, key, "interactive", string(raw))
 }

@@ -82,6 +82,15 @@
   #discussion-messages { max-height:40vh; overflow:auto; }
   #discussion-files { max-width:100%; }
   #item-detail textarea { width:100%; min-height:72px; }
+  .progress-summary { display:flex; align-items:center; gap:6px 12px; flex-wrap:wrap;
+    margin-bottom:16px; padding:14px 16px; border-radius:var(--radius);
+    background:var(--accent-weak); overflow-wrap:anywhere; }
+  .progress-summary strong { font-size:17px; }
+  .progress-summary > div { flex-basis:100%; font-size:13px; }
+  .progress-summary .badge.running { background:var(--card); }
+  .engineering { margin:16px 0; border-block:1px solid var(--line); overflow-wrap:anywhere; }
+  .engineering > summary { cursor:pointer; padding:10px 0; color:var(--accent); font-weight:600; }
+  .engineering > .card { margin-top:12px; }
   /* jumpTo 的两个目标：scrollIntoView 按 scroll-margin 对齐，分数行高布局
      下标题不再贴到 y≈-0.x 的视口边缘，顶部留出 12px。 */
   #item-detail > :last-child, .collab h3 { scroll-margin-top: 12px; }
