@@ -1,0 +1,300 @@
+package server
+
+// The read-only system overview (GET /api/status) and the Runner node
+// registry behind POST /api/v1/exec/heartbeat. Both are pure observation:
+// they never write, never clean up an expired lease, never renew one and
+// never touch the claim, approval or merge state machines. Runner views and
+// channel health live in memory alone.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+// A runner that has not reported for runnerOfflineAfter is shown offline.
+// Runners report every 10s, so three missed reports mark the node lost.
+const runnerOfflineAfter = 35 * time.Second
+
+// runnerRetention bounds the lost-node history by time, not by count: a
+// record silent beyond it is reclaimable, and only a new arriving ID
+// reclaims such history — a GET never cleans up.
+const runnerRetention = 24 * time.Hour
+
+// statusScanTimeout bounds the whole snapshot's lane traversal: one shared
+// context for every project's scan keeps a stuck git read from stalling a
+// console read indefinitely; the affected project degrades to queue_error.
+const statusScanTimeout = 5 * time.Second
+
+// Heartbeat fields are echoed verbatim by the overview, so they accept only
+// the shapes the real Runner produces: the id is the 16 lowercase hex
+// characters of SHA256(hostname+NUL+runtime), the version is dev, a short
+// hex VCS revision, or a v-prefixed Go module version in a safe short
+// charset. Anything else — free-form text, credentials, claim keys — is
+// refused instead of redacted after the fact.
+var (
+	runnerIDPattern      = regexp.MustCompile(`^[0-9a-f]{16}$`)
+	runnerVersionPattern = regexp.MustCompile(`^(?:dev|[0-9a-f]{7,12}|v[0-9][0-9A-Za-z.~+-]{0,62})$`)
+	claimKeyPattern      = regexp.MustCompile(`[0-9a-f]{48}`)
+)
+
+type runnerRecord struct {
+	snap     p.RunnerSnapshot
+	lastSeen time.Time
+}
+
+// heartbeat records one Runner's self-reported snapshot. It is independent
+// of claims and ticks: neither creates nor refreshes a runner record, and a
+// heartbeat never creates or touches a lease.
+func (s *Server) heartbeat(snap p.RunnerSnapshot, execToken, adminPassword string) error {
+	if !runnerIDPattern.MatchString(snap.ID) {
+		return errors.New("runner id must be 16 lowercase hex characters")
+	}
+	if !runnerVersionPattern.MatchString(snap.Version) || claimKeyPattern.MatchString(snap.Version) {
+		return errors.New("runner version must be a build identifier")
+	}
+	if snap.Capacity <= 0 {
+		return errors.New("runner capacity must be positive")
+	}
+	if snap.Active < 0 {
+		return errors.New("runner active count must not be negative")
+	}
+	if snap.StartedAt.IsZero() {
+		return errors.New("runner started_at is required")
+	}
+	// Go parses an RFC3339 offset it can never marshal back (e.g. +24:00);
+	// storing such an instant would break the whole overview JSON, so it is
+	// refused before it reaches the registry.
+	if _, err := snap.StartedAt.MarshalJSON(); err != nil {
+		return errors.New("runner started_at is not representable")
+	}
+	// The id and the fixed-shape versions are compared by equality only: a
+	// short credential that merely appears as one character inside the
+	// 16-hex id, a dev version or a short hex revision is no leak. A
+	// v-prefixed module version is free-form enough that a credential may
+	// be embedded inside it, so the substring check stays for that shape.
+	for _, cred := range []string{execToken, adminPassword} {
+		if cred == "" {
+			continue
+		}
+		if snap.ID == cred || snap.Version == cred {
+			return errors.New("runner fields must not carry credentials")
+		}
+		if strings.HasPrefix(snap.Version, "v") && strings.Contains(snap.Version, cred) {
+			return errors.New("runner fields must not carry credentials")
+		}
+	}
+	now := s.now()
+	s.runnersMu.Lock()
+	defer s.runnersMu.Unlock()
+	if _, known := s.runners[snap.ID]; !known {
+		// A new ID reclaims the stale history, so no live node is ever
+		// dropped to make room while lost nodes stay visible long past
+		// every reasonable outage.
+		for id, rec := range s.runners {
+			if now.Sub(rec.lastSeen) > runnerRetention {
+				delete(s.runners, id)
+			}
+		}
+	}
+	s.runners[snap.ID] = runnerRecord{snap: snap, lastSeen: now}
+	return nil
+}
+
+type runnerView struct {
+	p.RunnerSnapshot
+	LastSeen time.Time `json:"last_seen"`
+	Online   bool      `json:"online"`
+}
+
+type teamView struct {
+	Project    string `json:"project"`
+	Issue      string `json:"issue"`
+	TTLSeconds int    `json:"ttl_seconds"`
+	Waiting    bool   `json:"waiting"`
+	Started    bool   `json:"started"`
+}
+
+type queueEntryView struct {
+	Issue  string `json:"issue"`
+	Stage  string `json:"stage"`
+	Drifts int    `json:"drifts"`
+	Note   string `json:"note,omitempty"`
+}
+
+type projectView struct {
+	Name        string           `json:"name"`
+	Kind        string           `json:"kind"`
+	Base        string           `json:"base"`
+	Manual      bool             `json:"manual"`
+	RequireSpec bool             `json:"require_spec"`
+	Queue       []queueEntryView `json:"queue"`
+	QueueError  bool             `json:"queue_error,omitempty"`
+}
+
+type statusView struct {
+	Runners  []runnerView  `json:"runners"`
+	Teams    []teamView    `json:"teams"`
+	Projects []projectView `json:"projects"`
+	Channels p.Channels    `json:"channels"`
+}
+
+// runnerViews projects the registry: the copies happen inside the lock, the
+// ordering outside, and freshness is judged against the snapshot's now.
+func (s *Server) runnerViews(now time.Time) []runnerView {
+	s.runnersMu.Lock()
+	out := make([]runnerView, 0, len(s.runners))
+	for _, rec := range s.runners {
+		out = append(out, runnerView{
+			RunnerSnapshot: rec.snap,
+			LastSeen:       rec.lastSeen,
+			Online:         now.Before(rec.lastSeen.Add(runnerOfflineAfter)),
+		})
+	}
+	s.runnersMu.Unlock()
+	sort.Slice(out, func(a, b int) bool { return out[a].ID < out[b].ID })
+	return out
+}
+
+// issueRef renders an issue id for the overview: a raw 48-hex claim key is
+// replaced before p.Diagnostic bounds the rest, so neither a claim key nor
+// an oversized field reaches the wire. Queue entries and lease views share
+// one helper so the two paths cannot drift apart.
+func issueRef(id string) string {
+	return p.Diagnostic(claimKeyPattern.ReplaceAllString(id, "[redacted]"))
+}
+
+// activeTeams snapshots the leases that are still alive right now. Like
+// activeLease, an expired lease is simply absent — never cleaned up,
+// announced or removed here, and TTL seconds are counted up to the next
+// full second, never renewed.
+func (s *Server) activeTeams(now time.Time) []teamView {
+	s.leases.Lock()
+	out := make([]teamView, 0, len(s.active))
+	for _, l := range s.active {
+		if !now.Before(l.Until) {
+			continue
+		}
+		out = append(out, teamView{
+			Project:    l.Job.Project.Name,
+			Issue:      issueRef(l.Job.Issue.ID),
+			TTLSeconds: int((l.Until.Sub(now) + time.Second - 1) / time.Second),
+			Waiting:    l.QuestionID != "",
+			Started:    l.Started,
+		})
+	}
+	s.leases.Unlock()
+	sort.Slice(out, func(a, b int) bool {
+		if out[a].Project != out[b].Project {
+			return out[a].Project < out[b].Project
+		}
+		return out[a].Issue < out[b].Issue
+	})
+	return out
+}
+
+// laneNote derives a slot's display note from the record's current facts.
+// The stage is validated first, so an unknown stage is refused even when an
+// external wait is armed; every known stage reports an armed wait ahead of
+// its fixed line, and the wait stage follows the candidate facts. The
+// slot's stored note is never echoed: it may carry older copy or
+// diagnostics. The second return reports whether the stage is known at all.
+func laneNote(d *decision, now time.Time) (string, bool) {
+	var fixed string
+	switch d.Lane.Stage {
+	case laneWait:
+		fixed = "目标分支推进，等待按序重验"
+	case laneVerify:
+		fixed = "队列重验进行中"
+	case laneChecks:
+		fixed = "等待托管 CI 结果"
+	case lanePublish:
+		fixed = "正在按序合入"
+	default:
+		return "", false
+	}
+	if waiting(d, now) {
+		return "等待外部重试", true
+	}
+	if d.Lane.Stage == laneWait && d.Delivery != nil {
+		return "等待前序候选", true
+	}
+	return fixed, true
+}
+
+// projectViews summarizes each project and scans its merge lane. The scan
+// is the existing read-only laneEntries Git traversal, run without the
+// project lock: a status read must never hold a project lock or delay a
+// claim or delivery, and every record the scan reads is an immutable blob
+// reached through an atomically updated ref, so a concurrent save is
+// either fully visible or not yet — the display simply shows the moment's
+// snapshot. A failed scan degrades that one project to queue_error instead
+// of pretending the queue is empty; an unknown stage degrades it too,
+// empties the whole queue and stays off the wire — never a partial one.
+func (s *Server) projectViews(ctx context.Context, now time.Time) []projectView {
+	names := s.Projects()
+	out := make([]projectView, 0, len(names))
+	for _, n := range names {
+		pr := s.projects[n]
+		v := projectView{Name: n, Kind: pr.Kind, Base: pr.Base, Manual: pr.Manual, RequireSpec: pr.RequireSpec, Queue: []queueEntryView{}}
+		lane, err := laneEntries(ctx, pr)
+		if err != nil {
+			v.QueueError = true
+		} else {
+			for i := range lane {
+				note, ok := laneNote(&lane[i].d, now)
+				if !ok {
+					// An unknown stage poisons the whole lane: the project
+					// degrades and nothing partial goes on the wire.
+					v.QueueError = true
+					v.Queue = []queueEntryView{}
+					break
+				}
+				v.Queue = append(v.Queue, queueEntryView{
+					Issue:  issueRef(lane[i].id),
+					Stage:  lane[i].d.Lane.Stage,
+					Drifts: lane[i].d.Drifts,
+					Note:   note,
+				})
+			}
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+// statusSnapshot assembles the whole overview at a single instant. The
+// channel health comes from the desk's optional ChannelStatus; without it
+// both channels report disabled, exactly what "not enabled" means here.
+func (s *Server) statusSnapshot(ctx context.Context, desk http.Handler) statusView {
+	channels := p.Channels{Intake: p.ChannelStatus{State: "disabled"}, Feishu: p.ChannelStatus{State: "disabled"}}
+	if c, ok := desk.(interface{ ChannelStatus() p.Channels }); ok {
+		channels = c.ChannelStatus()
+	}
+	now := s.now()
+	return statusView{
+		Runners:  s.runnerViews(now),
+		Teams:    s.activeTeams(now),
+		Projects: s.projectViews(ctx, now),
+		Channels: channels,
+	}
+}
+
+// serveStatus answers the authenticated overview. The response is a
+// point-in-time snapshot: no-store keeps a console from presenting stale
+// observations as current, and the shared scan timeout keeps a stuck Git
+// read from holding the request open.
+func (s *Server) serveStatus(w http.ResponseWriter, r *http.Request, desk http.Handler) {
+	ctx, cancel := context.WithTimeout(r.Context(), statusScanTimeout)
+	defer cancel()
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(s.statusSnapshot(ctx, desk))
+}

@@ -119,6 +119,11 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 	}
 	defer guard.Close()
 	client := NewClient(c.Server, token, "", c.Runtime)
+	// Every exit path stops the reporter with the runner itself.
+	beatCtx, stopBeats := context.WithCancel(ctx)
+	defer stopBeats()
+	var active atomic.Int64
+	beating := false
 	var retry time.Time
 	var sweeping atomic.Bool // a stuck reclamation never overlaps itself
 	nextSweep := time.Time{} // the first loop pass sweeps a restart's leftovers
@@ -149,6 +154,18 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 		n, e := activeCount(c.Runtime)
 		if e != nil {
 			return e
+		}
+		active.Store(int64(n))
+		if !once && !beating {
+			// The first beat follows this first successful count, so it
+			// reports the true occupancy; later beats just read the atomic.
+			beating = true
+			go reportLoop(beatCtx, client, p.RunnerSnapshot{
+				ID:        runnerID(c.Runtime),
+				Capacity:  c.Capacity,
+				Version:   runnerVersion(),
+				StartedAt: time.Now().UTC(),
+			}, &active)
 		}
 		if n < c.Capacity {
 			job, err := client.claim(ctx)

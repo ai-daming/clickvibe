@@ -58,6 +58,7 @@ type Endpoint struct {
 	Timeout int    `json:"timeout"`
 }
 type Config struct {
+	health   *channelHealth
 	DataDir  string
 	Feishu   FeishuConfig
 	Intake   Endpoint

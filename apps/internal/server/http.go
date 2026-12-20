@@ -23,6 +23,10 @@ func matches(got, want string) bool {
 }
 func (s *Server) Handler(secret, user, password string, desk http.Handler) http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write([]byte("ok\n"))
+	})
 	mux.HandleFunc(execPath, func(w http.ResponseWriter, r *http.Request) {
 		if secret == "" || !matches(r.Header.Get("Authorization"), "Bearer "+secret) {
 			http.Error(w, "execution authentication required", 401)
@@ -90,6 +94,11 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler) http.
 			response, e = s.feedback(ctx, key)
 		case "tick":
 			_, e = s.current(key, true)
+		case "heartbeat":
+			var v p.RunnerSnapshot
+			if e = decode(&v); e == nil {
+				e = s.heartbeat(v, secret, password)
+			}
 		case "event":
 			var v p.Event
 			if e = decode(&v); e == nil {
@@ -151,6 +160,10 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler) http.
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/api/logs/collaboration" {
 			s.collaborationLog(w, r)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/status" {
+			s.serveStatus(w, r, desk)
 			return
 		}
 		desk.ServeHTTP(w, r)

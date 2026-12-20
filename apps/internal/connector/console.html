@@ -51,7 +51,7 @@
       </text>
     </svg>
   </span>控制台</h1>
-  <p>需求讨论 · 工单 · 留言板 · 日志</p>
+  <p>需求讨论 · 工单 · 留言板 · 日志 · 运行态</p>
 </header>
 <main>
   <nav>
@@ -59,6 +59,7 @@
     <button id="tab-talk">需求会话</button>
     <button id="tab-board">留言板</button>
     <button id="tab-logs">日志</button>
+    <button id="tab-status">运行态</button>
   </nav>
 
   <section id="sec-items" class="active">
@@ -155,6 +156,17 @@
     </div>
   </section>
 
+  <section id="sec-status">
+    <div class="card">
+      <div class="row">
+        <span id="status-meta">运行态每 10 秒自动刷新。</span>
+        <button class="btn" id="status-refresh">刷新</button>
+      </div>
+      <div class="banner" id="status-banner" role="alert"></div>
+      <div id="status-body"></div>
+    </div>
+  </section>
+
   <section id="sec-logs">
     <div class="card">
       <div class="row">
@@ -172,5 +184,6 @@
 </main>
 <script src="/console.js" defer></script>
 <script src="/collaboration.js" defer></script>
+<script src="/status.js" defer></script>
 </body>
 </html>

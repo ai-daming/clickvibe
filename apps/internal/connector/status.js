@@ -1,0 +1,274 @@
+'use strict';
+/* 运行态视图：只读展示系统级运行事实 —— 在线 Runner 总数与合计可用名额、
+   活跃 Team、项目合并队列与渠道健康。唯一数据来源是受控制台鉴权的
+   GET /api/status，用本模块独立的 fetch（GET、no-store）发起，不复用
+   共享 api；本模块不产生任何写入。
+   生命周期由 CV.setStatusActive(是否处于运行态标签页) 驱动：切走或浏览器
+   隐藏时取消定时器并中止在途请求，绝不后台唤醒；返回或恢复可见时立即
+   刷新。刷新计票使晚到、被中止的响应一律作废，旧响应永不覆盖新快照。
+   失败即清除旧快照：HTTP 失败只显示固定文案与数字状态码（不读响应体），超时（含读
+   body 时）、网络错误或数据畸形（负数、小数、无效日期、未知阶段与渠道状态）同理，
+   绝不展示异常响应原文，横幅提供重试入口。全部内容经 textContent 渲染。 */
+(function () {
+  var CV = window.CV;
+  if (!CV || !CV.$) return;
+  var REFRESH_MS = 10000;
+  var TIMEOUT_MS = 10000;
+  var rev = 0;       // 计票：新刷新、切走或隐藏都使旧响应作废
+  var timer = null;
+  var ctl = null;    // 在途请求的 AbortController
+  var body = null;
+  var tabOn = false; // 运行态标签页是否处于前台
+
+  var STAGE_NAMES = { wait: '排队等待', verify: '验证中', checks: '检查中', publish: '发布中' };
+  var INTAKE_NAMES = { disabled: '未启用', unknown: '未知', ok: '正常', error: '异常' };
+  var FEISHU_NAMES = { disabled: '未启用', webhook: 'Webhook', connecting: '长连接建立中',
+    connected: '长连接已连接', disconnected: '长连接已断开' };
+
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined && text !== null && text !== '') e.textContent = text;
+    return e;
+  }
+  function badge(text, cls) { return el('span', 'badge ' + (cls || ''), text); }
+  function mono(text) { return el('code', 'mono', text); }
+  function kv(parent, label, value) { CV.kvLine(parent, label, value); }
+  function fmtTime(iso) { return iso ? new Date(iso).toLocaleString() : '—'; }
+  function emptyLine(text) { return el('div', 'emptyline', text); }
+
+  /* ---- 响应形状校验：缺省、类型不符、负数、无效日期或未知枚举都算畸形 ---- */
+  function isCount(n) { return Number.isSafeInteger(n) && n >= 0; }
+  function isDate(s) { return typeof s === 'string' && !isNaN(new Date(s).getTime()); }
+  function isChan(c, states) {
+    return !!c && typeof c === 'object' && !Array.isArray(c) &&
+      typeof c.state === 'string' && Object.hasOwn(states, c.state) &&
+      (c.at === undefined || isDate(c.at));
+  }
+  function validStatus(d) {
+    if (!d || typeof d !== 'object' || Array.isArray(d)) return false;
+    if (!Array.isArray(d.runners) || !Array.isArray(d.teams) || !Array.isArray(d.projects)) return false;
+    if (!d.channels || typeof d.channels !== 'object' || Array.isArray(d.channels) ||
+        !isChan(d.channels.intake, INTAKE_NAMES) || !isChan(d.channels.feishu, FEISHU_NAMES)) return false;
+    var i, j, r, tm, p, q;
+    for (i = 0; i < d.runners.length; i++) {
+      r = d.runners[i];
+      if (!r || typeof r !== 'object' || Array.isArray(r)) return false;
+      if (typeof r.id !== 'string' || typeof r.version !== 'string') return false;
+      if (!isCount(r.capacity) || !isCount(r.active) || typeof r.online !== 'boolean') return false;
+      if (!isDate(r.started_at) || !isDate(r.last_seen)) return false;
+    }
+    for (i = 0; i < d.teams.length; i++) {
+      tm = d.teams[i];
+      if (!tm || typeof tm !== 'object' || Array.isArray(tm)) return false;
+      if (typeof tm.project !== 'string' || typeof tm.issue !== 'string' ||
+          !isCount(tm.ttl_seconds) ||
+          typeof tm.waiting !== 'boolean' || typeof tm.started !== 'boolean') return false;
+    }
+    for (i = 0; i < d.projects.length; i++) {
+      p = d.projects[i];
+      if (!p || typeof p !== 'object' || Array.isArray(p)) return false;
+      if (typeof p.name !== 'string' || typeof p.kind !== 'string' ||
+          typeof p.base !== 'string' ||
+          typeof p.manual !== 'boolean' || typeof p.require_spec !== 'boolean') return false;
+      if (!Array.isArray(p.queue)) return false;
+      if (p.queue_error !== undefined && typeof p.queue_error !== 'boolean') return false;
+      for (j = 0; j < p.queue.length; j++) {
+        q = p.queue[j];
+        if (!q || typeof q !== 'object' || Array.isArray(q)) return false;
+        if (typeof q.issue !== 'string' || typeof q.stage !== 'string' ||
+            !Object.hasOwn(STAGE_NAMES, q.stage) || !isCount(q.drifts)) return false;
+        if (q.note !== undefined && typeof q.note !== 'string') return false;
+      }
+    }
+    return true;
+  }
+
+  /* ---- 渲染：全部经 textContent ---- */
+  /* 只统计在线 Runner；失联节点完全排除；活跃超过容量按剩余 0 计。 */
+  function summaryLine(runners) {
+    var online = 0, slots = 0;
+    runners.forEach(function (r) {
+      if (!r.online) return;
+      online++;
+      slots += Math.max(0, r.capacity - r.active);
+    });
+    return '在线 Runner ' + online + ' 台 · 合计可用名额 ' + slots;
+  }
+
+  function renderRunners(runners, root) {
+    root.appendChild(el('h2', '', 'Runner 节点与容量'));
+    if (!runners.length) { root.appendChild(emptyLine('暂无在线 Runner。')); return; }
+    var grid = el('div', 'grid');
+    runners.forEach(function (r) {
+      var card = el('div', 'runner' + (r.online ? '' : ' offline'));
+      var head = el('div', 'r-head');
+      head.appendChild(mono(r.id));
+      head.appendChild(r.online ? badge('在线', 'st-online') : badge('失联', 'st-offline'));
+      card.appendChild(head);
+      kv(card, '版本', r.version || '—');
+      kv(card, '容量', r.capacity + ' · 活跃 ' + r.active);
+      if (r.online) kv(card, '剩余容量', String(Math.max(0, r.capacity - r.active)));
+      kv(card, '启动时间', fmtTime(r.started_at));
+      kv(card, '最近上报', fmtTime(r.last_seen));
+      if (!r.online) card.appendChild(el('div', 'warnline', '超过失联阈值未上报。'));
+      grid.appendChild(card);
+    });
+    root.appendChild(grid);
+  }
+
+  function renderTeams(teams, root) {
+    root.appendChild(el('h2', '', '活跃 Team'));
+    if (!teams.length) { root.appendChild(emptyLine('当前没有活跃 Team。')); return; }
+    var grid = el('div', 'grid');
+    teams.forEach(function (tm) {
+      var card = el('div', 'team');
+      var head = el('div', 'r-head');
+      head.appendChild(el('span', 'r-name', tm.project + ' · #' + tm.issue));
+      head.appendChild(tm.started ? badge('已启动', 'st-online') : badge('未启动', 'st-disabled'));
+      if (tm.waiting) head.appendChild(badge('等待答复', 'waiting'));
+      card.appendChild(head);
+      kv(card, '剩余 TTL', tm.ttl_seconds + ' 秒');
+      grid.appendChild(card);
+    });
+    root.appendChild(grid);
+  }
+
+  function renderProjects(projects, root) {
+    root.appendChild(el('h2', '', '项目与合并队列'));
+    if (!projects.length) { root.appendChild(emptyLine('暂无项目。')); return; }
+    var grid = el('div', 'grid');
+    projects.forEach(function (p) {
+      var card = el('div', 'project');
+      card.appendChild(el('div', 'r-name', p.name));
+      kv(card, '类型', p.kind);
+      kv(card, '目标分支', p.base);
+      kv(card, '人工审批', p.manual ? '是' : '否');
+      kv(card, '要求实施说明', p.require_spec ? '是' : '否');
+      if (p.queue_error) {
+        card.appendChild(el('div', 'warnline', '合并队列暂不可用。'));
+      } else if (!p.queue.length) {
+        card.appendChild(emptyLine('队列为空。'));
+      } else {
+        p.queue.forEach(function (q, i) {
+          var line = el('div', 'q-row');
+          line.appendChild(el('span', 'q-pos', '第 ' + (i + 1) + ' 位'));
+          line.appendChild(mono('#' + q.issue));
+          line.appendChild(badge(STAGE_NAMES[q.stage], 'stage-' + q.stage));
+          line.appendChild(el('span', 'q-drift', '漂移 ' + q.drifts + ' 次'));
+          if (q.note) line.appendChild(el('span', 'q-note', '说明：' + q.note));
+          card.appendChild(line);
+        });
+      }
+      grid.appendChild(card);
+    });
+    root.appendChild(grid);
+  }
+
+  function channelRow(label, c, names, atLabel) {
+    var row = el('div', 'channel');
+    row.appendChild(el('span', 'r-name', label));
+    row.appendChild(badge(names[c.state], 'st-' + c.state));
+    if (c.at) kv(row, atLabel, fmtTime(c.at));
+    return row;
+  }
+
+  function renderChannels(channels, root) {
+    root.appendChild(el('h2', '', '渠道健康'));
+    root.appendChild(channelRow('Intake 讨论服务', channels.intake, INTAKE_NAMES, '最近调用'));
+    root.appendChild(channelRow('飞书', channels.feishu, FEISHU_NAMES, '最近状态时间'));
+  }
+
+  function render(d) {
+    body.textContent = '';
+    body.appendChild(el('div', 'status-summary', summaryLine(d.runners)));
+    renderRunners(d.runners, body);
+    renderTeams(d.teams, body);
+    renderProjects(d.projects, body);
+    renderChannels(d.channels, body);
+  }
+
+  /* ---- 横幅与失败处理：文案固定，绝不携带响应原文 ---- */
+  function setMeta(text) { CV.$('status-meta').textContent = text; }
+  function showError(msg) {
+    CV.banner('status-banner', 'error', msg);
+    var bar = CV.$('status-banner');
+    bar.appendChild(document.createTextNode(' '));
+    bar.appendChild(CV.actionButton('重试', '', function () { refresh(); }));
+  }
+  function fail(msg) {
+    body.textContent = '';
+    setMeta('未显示运行态数据。');
+    showError(msg);
+  }
+
+  /* ---- 生命周期：运行态可见才拉取，切走或隐藏立即停止 ---- */
+  function running() { return tabOn && !document.hidden; }
+  function stop() {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (ctl) { ctl.abort(); ctl = null; }
+    rev++; // 在途响应随之作废
+  }
+  function schedule() {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(function () { timer = null; refresh(); }, REFRESH_MS);
+  }
+
+  function refresh() {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (ctl) ctl.abort();
+    var t = ++rev;
+    var c = new AbortController();
+    ctl = c;
+    var timedOut = false;
+    var to = setTimeout(function () { timedOut = true; c.abort(); }, TIMEOUT_MS);
+    var done = function () {
+      clearTimeout(to);
+      if (ctl === c) ctl = null;
+    };
+    fetch('/api/status', { method: 'GET', cache: 'no-store', credentials: 'same-origin', signal: c.signal })
+      .then(function (res) {
+        if (!res.ok) { // 非 2xx：直接给固定 HTTP 提示，不读响应体
+          done();
+          if (t !== rev || !running()) return;
+          fail('运行态读取失败（HTTP ' + res.status + '）。已清除旧快照，可点击重试。');
+          return;
+        }
+        return res.json().then(function (d) {
+          done();
+          if (t !== rev || !running()) return; // 晚到、已切走或已隐藏：作废
+          if (!validStatus(d)) fail('运行态数据格式异常，已清除旧快照，可点击重试。'); // null 亦然
+          else {
+            render(d);
+            CV.clearBanner('status-banner');
+            setMeta('更新于 ' + new Date().toLocaleTimeString() + '，每 10 秒自动刷新。');
+          }
+        }, function () { // 200 读取 body 失败：超时与解析异常分开说
+          done();
+          if (t !== rev || !running()) return;
+          fail(timedOut ? '运行态读取失败：响应超时。已清除旧快照，可点击重试。'
+                        : '运行态数据格式异常，已清除旧快照，可点击重试。');
+        });
+      }).catch(function () {
+        done();
+        if (t !== rev || !running()) return;
+        fail(timedOut ? '运行态读取失败：响应超时。已清除旧快照，可点击重试。'
+                      : '运行态读取失败：网络异常。已清除旧快照，可点击重试。');
+      }).then(function () {
+        if (t === rev && running()) schedule();
+      });
+  }
+
+  function onVisibility() { if (tabOn) { running() ? refresh() : stop(); } }
+
+  CV.setStatusActive = function (on) {
+    if (!body) {
+      body = CV.$('status-body');
+      CV.$('status-refresh').addEventListener('click', function () { refresh(); });
+      document.addEventListener('visibilitychange', onVisibility);
+    }
+    tabOn = !!on;
+    if (tabOn) refresh();
+    else stop();
+  };
+})();

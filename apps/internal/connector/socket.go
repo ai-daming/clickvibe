@@ -122,8 +122,11 @@ func (c SocketConfig) deliverCard(routes map[string]*feishuHub, ev *larkcallback
 	return h.handleCardAction(ev)
 }
 
-func (c SocketConfig) Listen(ctx context.Context, desk protocol.Desk, cfg Config, secret string) error {
-	hubs, err := socketRoutes(desk, cfg, c, secret)
+func (c SocketConfig) Listen(ctx context.Context, web *Handler, secret string) error {
+	health := web.cfg.health
+	health.socket("connecting")
+	defer health.socket("disconnected")
+	hubs, err := socketRoutes(web.eng.desk, web.cfg, c, secret)
 	if err != nil {
 		return err
 	}
@@ -131,14 +134,28 @@ func (c SocketConfig) Listen(ctx context.Context, desk protocol.Desk, cfg Config
 		h.restore()
 		go h.loop()
 	}
-	cli := larkws.NewClient(c.AppID, secret, larkws.WithEventHandler(c.dispatcher(hubs)), larkws.WithLogLevel(larkcore.LogLevelError),
-		larkws.WithOnReady(func() { log.Printf("feishu connected groups=%d", len(hubs)) }),
-		larkws.WithOnDisconnected(func() { log.Print("feishu disconnected") }),
-		larkws.WithOnReconnected(func() { log.Print("feishu reconnected") }))
+	cli := c.socketClient(hubs, secret, health)
 	if err := cli.Start(ctx); err != nil && ctx.Err() == nil {
 		return causef("feishu socket", []string{secret}, err)
 	}
 	return nil
+}
+
+func (c SocketConfig) socketClient(hubs map[string]*feishuHub, secret string, health *channelHealth) *larkws.Client {
+	return larkws.NewClient(c.AppID, secret, larkws.WithEventHandler(c.dispatcher(hubs)), larkws.WithLogLevel(larkcore.LogLevelError),
+		larkws.WithOnReady(func() {
+			health.socket("connected")
+			log.Printf("feishu connected groups=%d", len(hubs))
+		}),
+		larkws.WithOnReconnecting(func() { health.socket("disconnected") }),
+		larkws.WithOnDisconnected(func() {
+			health.socket("disconnected")
+			log.Print("feishu disconnected")
+		}),
+		larkws.WithOnReconnected(func() {
+			health.socket("connected")
+			log.Print("feishu reconnected")
+		}))
 }
 
 func (c SocketConfig) dispatcher(hubs map[string]*feishuHub) *dispatcher.EventDispatcher {

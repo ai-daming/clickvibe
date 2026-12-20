@@ -23,6 +23,10 @@ func TestOldTeamExitingDoesNotStopPolling(t *testing.T) {
 	defer f.Close()
 	called := make(chan bool, 2)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/exec/heartbeat" {
+			w.Write([]byte("{}"))
+			return
+		}
 		if r.URL.Path != "/api/v1/exec/claim" {
 			t.Error("unexpected request", r.URL.Path)
 		}

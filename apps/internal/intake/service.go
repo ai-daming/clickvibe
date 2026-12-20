@@ -35,6 +35,10 @@ func Handler(cfg Config, token string) http.Handler {
 	}
 	model := modelRunner{argv: cfg.Model, timeout: timeout, secrets: []string{token}}
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write([]byte("ok\n"))
+	})
 	mux.HandleFunc("POST /v1/discuss", func(w http.ResponseWriter, r *http.Request) {
 		if token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
 			w.WriteHeader(401)

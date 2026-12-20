@@ -1,0 +1,86 @@
+package node
+
+// Liveness reporting: an independent loop posts a RunnerSnapshot to
+// /api/v1/exec/heartbeat — first immediately, then one per interval. It
+// reuses the client's single-shot send (wait=false), so every failure — an
+// old Server's 404, a stuck Server — stays one bounded, sanitized attempt
+// that never affects claiming or renewal. The active sample comes from
+// Serve's atomic; this loop never probes the .team locks itself. once mode
+// has no claim loop and never registers.
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"log"
+	"os"
+	"runtime/debug"
+	"sync/atomic"
+	"time"
+
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+const (
+	heartbeatInterval = 10 * time.Second // the contract's cadence
+	heartbeatTimeout  = 3 * time.Second  // each attempt's own bound
+)
+
+// runnerID is the opaque node identity: the 16 lower hex chars of
+// SHA256(hostname+NUL+runtime) — stable across restarts of one runtime,
+// distinct across hosts and runtime roots.
+func runnerID(runtime string) string {
+	host, _ := os.Hostname()
+	sum := sha256.Sum256([]byte(host + "\x00" + runtime))
+	return hex.EncodeToString(sum[:8])
+}
+
+// runnerVersion follows the contract's order: the build's VCS short
+// revision, else the module version, else dev.
+func runnerVersion() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "dev"
+	}
+	for _, s := range info.Settings {
+		if s.Key == "vcs.revision" && len(s.Value) >= 7 {
+			return s.Value[:7]
+		}
+	}
+	if v := info.Main.Version; v != "" && v != "(devel)" {
+		return v
+	}
+	return "dev"
+}
+
+// reportLoop beats until ctx is done. The identity fields are fixed once by
+// Serve; every beat reads Serve's latest active sample and logs one line
+// per failure episode.
+func reportLoop(ctx context.Context, c *Client, base p.RunnerSnapshot, active *atomic.Int64) {
+	ticker := time.NewTicker(heartbeatInterval)
+	defer ticker.Stop()
+	logged := false
+	for {
+		snap := base
+		snap.Active = int(active.Load())
+		attempt, cancel := context.WithTimeout(ctx, heartbeatTimeout)
+		err := c.send(attempt, "heartbeat", snap, nil, false)
+		cancel()
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			if !logged {
+				log.Printf("heartbeat: %v", err)
+				logged = true
+			}
+		} else {
+			logged = false
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}

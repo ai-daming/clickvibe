@@ -201,7 +201,7 @@ func putDraft(c *conversation, d draft) {
 
 // Enter and return with e.mu held. The per-round lock closes the create
 // capability against a late callback, without waiting on any other topic.
-func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Request) (Turn, error) {
+func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Request) (_ Turn, turnErr error) {
 	cfg := e.cfg
 	if cfg.Registry == nil || cfg.Token == "" {
 		return Turn{}, unavailable
@@ -235,6 +235,9 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 	gate.Lock()
 	closed = true
 	gate.Unlock()
+	// A 200 response can still be unusable. Conversely a lost response
+	// after a successful create is a failed call even when the user gets an Issue.
+	defer func() { cfg.health.discussion(err == nil && turnErr != unavailable) }()
 	var item protocol.Item
 	if issue.ID != "" && createErr == nil {
 		item = e.statusItem(ctx, q.Project, issue)

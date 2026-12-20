@@ -50,6 +50,14 @@ Intake 只通过 Server HTTP 接口获取项目名称、开放工单、目标分
 
 也可用 [Pi 配置示例](examples/runner-pi.json) 替换 Runner 配置。示例对三个角色均提供 `read,bash,edit,write,grep,find,ls` 工具，并保留 `--no-extensions`。Lead 不得亲自改交付代码，任何小修改、返工和冲突都派给 Worker。成员的临时文件和供复核的材料分别放在私有的 `TMPDIR` 和 `CV_ARTIFACT_DIR`（见[团队工具](internal/team/README.md#cli-integration)），工作区本身按角色职责可读写。Pi 工具列表本身不构成系统权限隔离，敏感边界需自行用系统权限控制。模型服务需要单独准备，独立运行指无需代码托管平台。
 
+### 查看运行态
+
+在控制台打开「运行态」，或用控制台管理员凭据读取 `GET /api/status`。这里汇总在线 Runner 的容量、各项目有效租约的剩余秒数和待答情况、按顺序排列的合并队列及项目配置摘要。队列读取失败时该项目显示未知。查看总览不会触发领单、续期、队列推进或外部探测。
+
+常驻 Runner 每 10 秒独立上报一次，活跃数取自最近一次领单轮询统计的 Team 锁。轮询间隔较长时，已退出的 Team 要到下次统计才会释放显示的名额。连续 35 秒没有新上报即标为失联。新节点首次上报时会移除超过 24 小时没有上报的旧节点记录。失联节点的容量不计入可用名额。原 Team 可能仍在续期，旧版 Runner 也可以继续领单，所以请单独看活跃租约。节点和渠道记录只保存在内存中，Server 重启后随新事件更新。Intake 显示最近一次讨论调用的结果，飞书长连接显示 SDK 报告的连接状态，Webhook 仅表示已配置。
+
+Server 和可选的 Intake 均可通过各自监听地址的 `GET /healthz` 检查进程存活。此接口无须登录，正常返回 HTTP 200 和 `ok`，不检查模型、项目平台或其他进程。
+
 ### Ubuntu 安装目录与迁移
 
 Ubuntu 标准安装目录为 `~/.local/clickvibe/`，服务名沿用 `clickvibe-standalone-{server,runner,intake}.service`。程序从配置读取绝对路径。已有安装从 `~/.local/clickvibe-standalone/` 迁入时，保留原版本并按以下顺序切换。
