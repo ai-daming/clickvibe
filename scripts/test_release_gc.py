@@ -1765,6 +1765,174 @@ class ReleaseGCTest(unittest.TestCase):
             occupied = mod.occupied_dirs(str(proc))   # 不得抛 PermissionError
         self.assertIn((env.root.stat().st_dev, env.root.stat().st_ino), occupied)
 
+    def test_cwd_deep_inside_preflight_scene_keeps_scene(self):
+        """cwd 在受管现场深层子目录时，空闲满 24h 的现场顶层也必须保留。"""
+        env = self.env
+        scene = env.managed("pf-deep", firstseen_hours=25)
+        (scene / "repo" / "subdir").mkdir(parents=True)
+        proc = env.proc
+        proc.mkdir(parents=True)
+        (proc / "81").mkdir()
+        os.symlink(scene / "repo" / "subdir", proc / "81" / "cwd")
+        plan = env.plan(keep=1)
+        self.assertEqual(env.action(plan, "preflight", "pf-deep"), "keep",
+                         "cwd 在受管现场深层子目录也必须保护该现场顶层")
+        env.apply(plan)
+        self.assertTrue(scene.exists(), "被 cwd 深层占用的现场不得被删除")
+
+    def test_fd_deep_inside_release_snapshot_keeps_release(self):
+        """fd 打开旧包快照深层文件时，旧包顶层也必须保留。"""
+        env = self.env
+        env.release("v-old", revision=REV_A)
+        env.release("v-cur", revision=REV_B)
+        env.deploy(env.root / "releases" / "v-cur")
+        target = (env.root / "releases" / "v-old" / "snapshot" / "etc"
+                  / "server.json")
+        self.assertTrue(target.is_file(), "前置：快照内应有 etc/server.json")
+        proc = env.proc
+        proc.mkdir(parents=True)
+        (proc / "82").mkdir()
+        (proc / "82" / "fd").mkdir()
+        os.symlink(target, proc / "82" / "fd" / "5")
+        plan = env.plan(keep=1)
+        self.assertEqual(env.action(plan, "release", "v-old"), "keep",
+                         "fd 在旧包快照深层也必须保护该旧包顶层")
+        env.apply(plan)
+        self.assertTrue((env.root / "releases" / "v-old").exists())
+
+    def test_cwd_nested_same_name_releases_beyond_depth_keeps_release(self):
+        """嵌套同名目录（含内层同名 releases、超过 8 级）时，仍按相对安装根
+        的前两段保护真实目标顶层；内层同名结构不得顶替身份。"""
+        env = self.env
+        env.release("v-old", revision=REV_A)
+        env.release("v-cur", revision=REV_B)
+        env.deploy(env.root / "releases" / "v-cur")
+        deep = (env.root / "releases" / "v-old" / "snapshot" / "repo"
+                / "releases" / "inner" / "a" / "b" / "c" / "d" / "e" / "f")
+        deep.mkdir(parents=True)
+        proc = env.proc
+        proc.mkdir(parents=True)
+        (proc / "84").mkdir()
+        os.symlink(deep, proc / "84" / "cwd")
+        plan = env.plan(keep=1)
+        self.assertEqual(env.action(plan, "release", "v-old"), "keep",
+                         "深于 8 级且含内层同名 releases 的真实目标仍必须保护")
+        self.assertEqual(env.action(plan, "release", "v-cur"), "keep")
+        env.apply(plan)
+        self.assertTrue((env.root / "releases" / "v-old").exists())
+
+    def test_cwd_outside_managed_tree_does_not_protect_idle_scene(self):
+        """cwd 在 releases/preflight 之外的深层目录不得保护空闲受管现场。"""
+        env = self.env
+        scene = env.managed("pf-idle", firstseen_hours=25)
+        other = env.base / "elsewhere" / "deep"
+        other.mkdir(parents=True)
+        proc = env.proc
+        proc.mkdir(parents=True)
+        (proc / "83").mkdir()
+        os.symlink(other, proc / "83" / "cwd")
+        plan = env.plan(keep=1)
+        self.assertEqual(env.action(plan, "preflight", "pf-idle"), "reclaim",
+                         "无关占用不得粗暴保护空闲受管现场")
+
+    def _plan_with_read_failure(self, fail_predicate, setup=None):
+        """mock Path.read_text：命中 fail_predicate 的文件读取抛 OSError。"""
+        env = self.env
+        env.release("v-old", revision=REV_A)
+        env.release("v-cur", revision=REV_B)
+        env.deploy(env.root / "releases" / "v-cur")
+        if setup is not None:
+            setup(env)
+        real_read_text = Path.read_text
+
+        def fake_read_text(self, *a, **k):
+            if fail_predicate(self):
+                raise OSError(13, "simulated unreadable reference file")
+            return real_read_text(self, *a, **k)
+
+        with mock.patch.object(Path, "read_text", fake_read_text):
+            plan = env.plan(keep=1)
+        return env, plan
+
+    @staticmethod
+    def _is_relevant_ref_file(p):
+        name = p.name
+        parent = p.parent.name
+        return (name in mod.APP_ETC
+                or bool(mod.UNIT_NAME.fullmatch(name))
+                or (name.endswith(".conf") and parent.endswith(".service.d")
+                    and bool(mod.UNIT_NAME.fullmatch(parent[:-len(".d")]))))
+
+    def test_unreadable_config_reference_keeps_conservatively(self):
+        """现役 APP_ETC 应用配置读不到时不得静默跳过继续删除：整体保守
+        保留 + 有界脱敏诊断，不误报清理成功。"""
+        env, plan = self._plan_with_read_failure(
+            lambda p: p.name in mod.APP_ETC)
+        self.assertIsNotNone(plan.aborted,
+                             "相关配置读取失败不得静默跳过")
+        self.assertIn("reference scan blocked", plan.aborted)
+        self.assertIn("unreadable", plan.aborted)
+        self.assertLessEqual(len(plan.aborted), mod.REASON_LIMIT + 64,
+                             "诊断必须有界")
+        self.assertEqual(env.action(plan, "release", "v-old"), "keep")
+        self.assertEqual(env.action(plan, "release", "v-cur"), "keep")
+        env.apply(plan)
+        self.assertTrue((env.root / "releases" / "v-old").exists())
+        self.assertTrue((env.root / "releases" / "v-cur").exists(),
+                        "不确定范围时不得误报清理成功")
+
+    def test_unit_dir_iterdir_failure_aborts_with_sanitized_diagnostic(self):
+        """unit 目录 iterdir 失败（如权限）同样中止，诊断脱敏：只含文件名与
+        异常类型，不含绝对路径；不能用 glob 吞掉权限错误。"""
+        env = self.env
+        env.release("v-old", revision=REV_A)
+        env.release("v-cur", revision=REV_B)
+        env.deploy(env.root / "releases" / "v-cur")
+        env.unit("server", env.root / "releases" / "v-cur")
+        real_iterdir = Path.iterdir
+
+        def fake_iterdir(self, *a, **k):
+            if self == Path(env.unit_dir):
+                raise PermissionError(13, f"simulated {self}")
+            return real_iterdir(self, *a, **k)
+
+        with mock.patch.object(Path, "iterdir", fake_iterdir):
+            plan = env.plan(keep=1)
+        self.assertIsNotNone(plan.aborted, "unit 目录列举失败不得静默跳过")
+        self.assertIn("reference scan blocked", plan.aborted)
+        self.assertIn("PermissionError", plan.aborted)
+        self.assertNotIn(str(env.root), plan.aborted,
+                         "诊断不得泄露绝对路径")
+        self.assertEqual(env.action(plan, "release", "v-old"), "keep")
+        self.assertEqual(env.action(plan, "release", "v-cur"), "keep")
+
+    def test_unreadable_snapshot_dropin_reference_keeps_conservatively(self):
+        """快照内三角色 unit drop-in 读不到时同样保守保留。"""
+        def setup(env):
+            drop = (env.root / "releases" / "v-old" / "snapshot" / "units"
+                    / "clickvibe-standalone-server.service.d")
+            drop.mkdir(parents=True)
+            (drop / "override.conf").write_text(
+                f"[Service]\nEnvironment=CV_OLD={env.root}/releases/v-old\n")
+        env, plan = self._plan_with_read_failure(
+            lambda p: p.name == "override.conf"
+            and p.parent.name.endswith(".service.d"), setup=setup)
+        self.assertIsNotNone(plan.aborted,
+                             "快照 drop-in 读取失败不得静默跳过")
+        self.assertEqual(env.action(plan, "release", "v-old"), "keep")
+        env.apply(plan)
+        self.assertTrue((env.root / "releases" / "v-old").exists())
+
+    def test_unreadable_unrelated_file_does_not_block_reclaim(self):
+        """无关文件读不到不计入：不得因无关文件失败而阻断回收。"""
+        env, plan = self._plan_with_read_failure(
+            lambda p: p.name == "unrelated.conf",
+            setup=lambda env: (env.root / "etc" / "unrelated.conf").write_text(
+                f"x={env.root}/releases/v-old\n"))
+        self.assertIsNone(plan.aborted, "无关文件不得阻断回收")
+        self.assertEqual(env.action(plan, "release", "v-old"), "reclaim",
+                         "无关文件中的引用不计入保护")
+
     def test_unmarked_stage_matching_running_image_does_not_block_reclaim(self):
         env = self.env
         env.release("v-old", revision=REV_A)

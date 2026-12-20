@@ -387,8 +387,19 @@ def proc_images(root, proc_root="/proc"):
     return images
 
 
-def occupied_dirs(proc_root="/proc"):
-    """收集所有进程 cwd / fd 指向的目录身份集合 {(dev, ino)}。"""
+MANAGED_PARENTS = {"releases", "preflight"}
+
+
+def occupied_dirs(proc_root="/proc", install_root=None):
+    """收集所有进程 cwd / fd 指向的目录身份集合 {(dev, ino)}。
+
+    除目标目录本身外，install_root 给定时按真实路径相对安装根的前两段判定
+    受管顶层：真实路径位于 <install_root>/releases/<名>/… 或
+    <install_root>/preflight/<名>/… 之下时，该受管顶层对象视为被占用。
+    否则 cwd=<root>/preflight/pf/repo/subdir 或 fd=<root>/releases/v/snapshot/
+    etc/server.json 的空闲受管现场/旧包会被误删。不遍历安装全树，
+    不做有界向上猜测，也不保护安装根外的同名结构。
+    """
     root = Path(proc_root)
     occupied = set()
     if not root.is_dir():
@@ -408,17 +419,46 @@ def occupied_dirs(proc_root="/proc"):
                 st = os.stat(link)
             except OSError:
                 continue
+            try:
+                real = os.path.realpath(os.readlink(link))
+            except OSError:
+                real = None
             if stat.S_ISDIR(st.st_mode):
                 occupied.add((st.st_dev, st.st_ino))
-                continue
-            # 打开的文件或子目录：占用其所在目录（不局限正好打开根目录句柄）。
-            try:
-                pst = os.stat(os.path.dirname(os.readlink(link)))
-                if stat.S_ISDIR(pst.st_mode):
-                    occupied.add((pst.st_dev, pst.st_ino))
-            except OSError:
-                pass
+            else:
+                # 打开的文件或子目录：占用其所在目录（不局限正好打开根目录句柄）。
+                try:
+                    pst = os.stat(os.path.dirname(os.readlink(link)))
+                    if stat.S_ISDIR(pst.st_mode):
+                        occupied.add((pst.st_dev, pst.st_ino))
+                except OSError:
+                    pass
+            if real and install_root is not None:
+                _add_managed_top(real, stat.S_ISDIR(st.st_mode),
+                                 occupied, install_root)
     return occupied
+
+
+def _add_managed_top(real, is_dir, occupied, install_root):
+    """真实路径相对 install_root 的前两段为 releases|preflight/<名> 时，
+    把对应受管顶层目录的身份加入 occupied；根外或非受管父目录不保护任何
+    东西，不向上猜测目录名。"""
+    p = Path(real)
+    if not is_dir:
+        p = p.parent
+    try:
+        rel = p.relative_to(install_root)
+    except ValueError:
+        return
+    if len(rel.parts) < 2 or rel.parts[0] not in MANAGED_PARENTS:
+        return
+    top = Path(install_root) / rel.parts[0] / rel.parts[1]
+    try:
+        pst = os.stat(top)
+        if stat.S_ISDIR(pst.st_mode):
+            occupied.add((pst.st_dev, pst.st_ino))
+    except OSError:
+        pass
 
 
 def lock_state(path):
@@ -547,24 +587,56 @@ class Plan:
         raise KeyError(f"{kind}/{name}")
 
 
+def _refs_from_file(path):
+    """读取一个相关文件并抽取 releases/<名> 引用；读取失败绝不能静默
+    跳过（否则可能误删被引用对象），保守抛出有界脱敏诊断。"""
+    try:
+        text = Path(path).read_text()
+    except (OSError, UnicodeDecodeError) as exc:
+        # 只报文件名与异常类型：原始异常消息可能含绝对路径，不得外泄。
+        raise RuntimeError("unreadable clickvibe reference file "
+                           + Path(path).name + " ("
+                           + type(exc).__name__ + ")") from None
+    return set(UNIT_REF.findall(text))
+
+
 def unit_reference_names(paths):
+    """只认实际三角色 unit 与其 drop-in（<unit>.service.d/*.conf）；
+    无关文件不计。相关文件读取失败 → RuntimeError（保守保护）。"""
     names = set()
     for path in paths:
-        if path is None or not Path(path).is_dir():
+        base = Path(path) if path is not None else None
+        if base is None or base.is_symlink() or not base.is_dir():
             continue
-        for unit in sorted(Path(path).rglob("*")):
-            if unit.is_symlink() or not unit.is_file():
+        try:
+            units = sorted(base.iterdir())
+        except OSError as exc:
+            raise RuntimeError("unreadable clickvibe reference directory "
+                               + base.name + " (" + type(exc).__name__ + ")") from None
+        for unit in units:
+            if unit.is_symlink():
                 continue
-            try:
-                text = unit.read_text()
-            except (OSError, UnicodeDecodeError):
-                continue
-            names.update(UNIT_REF.findall(text))
+            if unit.is_file() and UNIT_NAME.fullmatch(unit.name):
+                names.update(_refs_from_file(unit))
+            elif unit.is_dir() and unit.name.endswith(".service.d") \
+                    and UNIT_NAME.fullmatch(unit.name[:-len(".d")]):
+                try:
+                    confs = sorted(unit.iterdir())
+                except OSError as exc:
+                    raise RuntimeError("unreadable clickvibe reference directory "
+                                       + unit.name + " ("
+                                       + type(exc).__name__ + ")") from None
+                for conf in confs:
+                    if conf.is_symlink() or not conf.is_file() \
+                            or not conf.name.endswith(".conf"):
+                        continue
+                    names.update(_refs_from_file(conf))
     return names
 
 
 def config_reference_names(etc_dir):
-    """应用配置（etc/ 白名单文件）中 releases/<名>/ 的引用；不扫无关文件。"""
+    """应用配置（etc/ 白名单文件）中 releases/<名>/ 的引用；不扫无关文件。
+    相关文件读取失败 → RuntimeError（保守保护），不静默跳过。"""
     names = set()
     etc = Path(etc_dir)
     if etc.is_symlink() or not etc.is_dir():
@@ -573,11 +645,7 @@ def config_reference_names(etc_dir):
         entry = etc / name
         if entry.is_symlink() or not entry.is_file():
             continue
-        try:
-            text = entry.read_text()
-        except (OSError, UnicodeDecodeError):
-            continue
-        names.update(UNIT_REF.findall(text))
+        names.update(_refs_from_file(entry))
     return names
 
 
@@ -682,13 +750,20 @@ def build_plan(root, *, running=(), protect=(), unit_dir=None, keep=KEEP,
         # 引用扫描只做一次：当前 unit 目录与各已验证发布的快照 unit，加上
         # 现役 etc/ 与各已验证发布快照 etc/ 的应用配置白名单文件（只扫
         # APP_ETC 白名单，不扫无关文件）。
-        refs = set(unit_reference_names([unit_dir]))
-        refs.update(unit_reference_names(
-            [releases_dir / name / "snapshot" / "units" for name, _m in verified]))
-        refs.update(config_reference_names(root / "etc"))
-        for name, _m in verified:
-            refs.update(config_reference_names(
-                releases_dir / name / "snapshot" / "etc"))
+        refs = set()
+        try:
+            refs = set(unit_reference_names([unit_dir]))
+            refs.update(unit_reference_names(
+                [releases_dir / name / "snapshot" / "units" for name, _m in verified]))
+            refs.update(config_reference_names(root / "etc"))
+            for name, _m in verified:
+                refs.update(config_reference_names(
+                    releases_dir / name / "snapshot" / "etc"))
+        except RuntimeError as exc:
+            # 相关引用文件读不到时范围不确定：整体保守保留，绝不误报清理成功。
+            aborted = "reference scan blocked: " + str(exc)
+            refs = set()
+    if aborted is None:
         keep_names.update(n for n in refs if n in entry_names)
         for pinned in protect:
             if pinned not in entry_names:
@@ -718,7 +793,7 @@ def build_plan(root, *, running=(), protect=(), unit_dir=None, keep=KEEP,
                 except OSError:
                     pass
     run_shas = {sha for _n, sha in (running or ())}
-    occupied = occupied_dirs(proc_root)
+    occupied = occupied_dirs(proc_root, install_root=root.resolve())
     for name, marker in verified:
         if name in keep_names:
             attr = []
