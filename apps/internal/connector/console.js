@@ -111,7 +111,7 @@ function loadItems(background) {
   clearTimeout(listTimer);
   var ticket = ++itemTicket;
   if (!background) {
-    clearBanner('items-banner');
+    banner('items-banner', 'info', '正在加载工单…');
     $('items-list').textContent = '';
     $('item-detail').textContent = '';
     $('item-detail').style.display = 'none';
