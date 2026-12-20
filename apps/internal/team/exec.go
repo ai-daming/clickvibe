@@ -265,12 +265,15 @@ func (t *team) logf(ctx context.Context, agent, role, kind, to, text string) err
 
 // logEvent stamps one team event with the run's identity facts — the
 // non-secret session marker and the per-run sequence — and writes it. A
+// caller may pre-allocate the ID (an artifact publish binds its pending
+// flag to the ID before any IO); otherwise one is allocated here. A
 // failed write is kept in t.logErr and ends the run at its next gate,
 // exactly like every other lost log line.
 func (t *team) logEvent(ctx context.Context, ev protocol.Event) error {
+	if ev.ID == "" {
+		ev.ID = t.newEventID()
+	}
 	t.mu.Lock()
-	t.evSeq++
-	ev.ID = fmt.Sprintf("ev-%s-%04d", hexID(4), t.evSeq)
 	ev.Time = time.Now().UTC().Format(time.RFC3339Nano)
 	ev.Session = t.session
 	t.mu.Unlock()
@@ -283,6 +286,16 @@ func (t *team) logEvent(ctx context.Context, ev protocol.Event) error {
 		t.mu.Unlock()
 	}
 	return err
+}
+
+// newEventID allocates the next unique event ID under the team lock, so
+// a publish can bind its pending protection to an ID before its event
+// exists.
+func (t *team) newEventID() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.evSeq++
+	return fmt.Sprintf("ev-%s-%04d", hexID(4), t.evSeq)
 }
 
 // logMemberEvent writes one member-scoped event and stamps the member's

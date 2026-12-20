@@ -16,7 +16,7 @@ import (
 
 func TestStoreOutputWritesDigestAtomically(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "artifacts", strings.Repeat("ab", 32))
-	digest, err := storeOutput(dir, strings.NewReader("output body"))
+	digest, err := storeOutput(dir, "temporary/x.bin", strings.NewReader("output body"), "", "sess", "ev-1")
 	if err != nil {
 		t.Fatalf("storeOutput: %v", err)
 	}
@@ -38,8 +38,19 @@ func TestStoreOutputWritesDigestAtomically(t *testing.T) {
 	if err != nil || len(entries) != 1 || entries[0].Name() != filepath.Base(dir) {
 		t.Fatalf("artifacts root must hold only the hash directory after a successful store: %v %v", entries, err)
 	}
-	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
-		t.Fatalf("hash directory must hold only the archive: %v %v", entries, err)
+	if entries, err := os.ReadDir(dir); err != nil {
+		t.Fatal(err)
+	} else {
+		// The hash directory holds the archive plus exactly the managed
+		// bookkeeping the #599 retention shares with the Server: the
+		// pending-protection directory and the reflock. Nothing else.
+		seen := map[string]bool{}
+		for _, e := range entries {
+			seen[e.Name()] = true
+		}
+		if len(seen) != 3 || !seen[".pending"] || !seen[".reflock"] || !seen[digest] {
+			t.Fatalf("hash directory must hold only the archive and its managed bookkeeping: %v", entries)
+		}
 	}
 }
 
@@ -48,7 +59,7 @@ func TestStoreOutputWritesDigestAtomically(t *testing.T) {
 func TestStoreOutputWriteFailureKeepsNoDigest(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "artifacts", strings.Repeat("ab", 32))
 	boom := errors.New("stream boom")
-	_, err := storeOutput(dir, errReader{boom})
+	_, err := storeOutput(dir, "temporary/x.bin", errReader{boom}, "", "sess", "ev-1")
 	if !errors.Is(err, boom) {
 		t.Fatalf("write error must surface: %v", err)
 	}
@@ -66,11 +77,11 @@ func TestStoreOutputWriteFailureKeepsNoDigest(t *testing.T) {
 // immutable content keeps its name.
 func TestStoreOutputDigestIsStable(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "artifacts", strings.Repeat("ab", 32))
-	first, err := storeOutput(dir, strings.NewReader("same"))
+	first, err := storeOutput(dir, "temporary/x.bin", strings.NewReader("same"), "", "sess", "ev-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := storeOutput(dir, strings.NewReader("same"))
+	second, err := storeOutput(dir, "temporary/x.bin", strings.NewReader("same"), "", "sess", "ev-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +113,7 @@ func TestStoreOutputRejectsLinkedArchiveDirs(t *testing.T) {
 	if err := os.Symlink(external, link); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := storeOutput(link, strings.NewReader("x")); err == nil {
+	if _, err := storeOutput(link, "temporary/x.bin", strings.NewReader("x"), "", "sess", "ev-1"); err == nil {
 		t.Fatalf("storeOutput must refuse a symlinked hash directory")
 	}
 	// The artifacts root itself is a link; the hash directory below it is
@@ -111,7 +122,7 @@ func TestStoreOutputRejectsLinkedArchiveDirs(t *testing.T) {
 	if err := os.Symlink(external, linkedRoot); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := storeOutput(filepath.Join(linkedRoot, strings.Repeat("cd", 32)), strings.NewReader("x")); err == nil {
+	if _, err := storeOutput(filepath.Join(linkedRoot, strings.Repeat("cd", 32)), "temporary/x.bin", strings.NewReader("x"), "", "sess", "ev-1"); err == nil {
 		t.Fatalf("storeOutput must refuse a hash directory under a linked artifacts root")
 	}
 	if entries, err := os.ReadDir(external); err != nil || len(entries) != 1 || entries[0].Name() != "victim" {

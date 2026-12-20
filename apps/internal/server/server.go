@@ -96,7 +96,7 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 	if len(projects) == 0 {
 		return nil, errors.New("no projects")
 	}
-	for _, dir := range []string{"leases", "events", "requests", "origins", "tmp"} {
+	for _, dir := range []string{"leases", "events", "requests", "origins", "tmp", "ends", "issuearchive"} {
 		if e := os.MkdirAll(filepath.Join(root, dir), 0700); e != nil {
 			return nil, e
 		}
@@ -273,6 +273,16 @@ func (s *Server) release(key string, issue p.Issue, d *decision) error {
 	if l == nil {
 		s.leases.Unlock()
 		return nil
+	}
+	// The real terminal time is written only by afterMerge, once the
+	// merge, the closure and the decision save have all verified. The
+	// release never rewrites it — the issue parameter here is the
+	// claim-time copy and a later stamp would shift the archival clock —
+	// it only withdraws the mark when this release is not terminal.
+	project := l.Job.Project.Name
+	if !(d.Hold == "closed" && d.Delivery != nil &&
+		d.Delivery.Pending == "" && d.Wait == nil && d.Proposal == nil) {
+		s.clearIssueEnd(project, issue.ID)
 	}
 	if e := os.Remove(filepath.Join(s.root, "leases", key+".json")); e != nil && !os.IsNotExist(e) {
 		s.leases.Unlock()
@@ -783,6 +793,9 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 // admit creates the lease, the archive origin routing and the active
 // entry for one handed-out job. The caller holds the project lock.
 func (s *Server) admit(name string, j p.Job, id string) error {
+	// A fresh claim reactivates the issue: withdraw any archival end mark
+	// so the protected window stays closed behind the active work.
+	s.clearIssueEnd(name, id)
 	l := &lease{Job: j, Until: s.now().Add(ttl)}
 	s.leases.Lock()
 	defer s.leases.Unlock()

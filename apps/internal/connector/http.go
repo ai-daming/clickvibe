@@ -7,10 +7,12 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -82,6 +84,7 @@ func New(desk protocol.Desk, cfg Config) (*Handler, error) {
 	mux.HandleFunc("POST /api/actions", h.api(h.actions))
 	mux.HandleFunc("GET /api/logs", h.api(h.logs))
 	mux.HandleFunc("GET /api/logs/export", h.api(h.logsExport))
+	mux.HandleFunc("POST /api/logs/artifact/pin", h.api(h.artifactPin))
 	mux.HandleFunc("GET /api/posts", h.api(h.posts))
 	mux.HandleFunc("POST /feishu/webhook", h.feishuWebhook)
 	mux.HandleFunc("GET /feishu/webhook", func(w http.ResponseWriter, r *http.Request) {
@@ -232,6 +235,46 @@ func sameSiteOK(r *http.Request) bool {
 		}
 	}
 	return true
+}
+
+// artifactPinner is the small desk capability the pin action delegates
+// to: the Server implements it; other Desk implementers simply do not.
+type artifactPinner interface {
+	PinArtifact(project, issue, digest string) error
+}
+
+// artifactPin marks one artifact digest for explicit long-term keep. The
+// action rides the same authenticated, same-site, JSON contract as every
+// other state-changing endpoint; the console posts {}. Each artifact
+// state answers distinctly: success 200, gone 410, a damaged archive 500,
+// an unknown digest 404 — each with one bounded, redacted reason.
+func (h *Handler) artifactPin(w http.ResponseWriter, r *http.Request, _ string) {
+	pin, ok := h.eng.desk.(artifactPinner)
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "此部署不支持长期保留标记"})
+		return
+	}
+	q := r.URL.Query()
+	digest := q.Get("digest")
+	if len(digest) != 64 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "无效的成果摘要"})
+		return
+	}
+	if _, err := hex.DecodeString(digest); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "无效的成果摘要"})
+		return
+	}
+	err := pin.PinArtifact(q.Get("project"), q.Get("issue"), digest)
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	case errors.Is(err, os.ErrNotExist):
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到该成果"})
+	case errors.Is(err, protocol.ErrArtifactGone):
+		writeJSON(w, http.StatusGone, map[string]string{"error": "成果已过期"})
+	default:
+		writeErr(w, err)
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

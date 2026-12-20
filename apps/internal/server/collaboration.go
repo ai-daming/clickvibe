@@ -142,11 +142,16 @@ type collabAdoption struct {
 }
 
 // collabArtifact is one shared file's display fact: its shared filename
-// (redacted) and the archive digest it is served under.
+// (redacted), the archive digest it is served under, its retention state
+// (artifact_status: online, archived, expired, corrupt or missing) and
+// its explicit long-term keep marker (artifact_pinned) the console shows.
 type collabArtifact struct {
-	File   string `json:"file,omitempty"`
-	Digest string `json:"digest,omitempty"`
-	Round  int    `json:"round,omitempty"`
+	File           string `json:"file,omitempty"`
+	Digest         string `json:"digest,omitempty"`
+	Round          int    `json:"round,omitempty"`
+	Status         string `json:"status,omitempty"`
+	ArtifactStatus string `json:"artifact_status,omitempty"`
+	ArtifactPinned bool   `json:"artifact_pinned,omitempty"`
 }
 
 // collabLink counts one member's messages with one counterparty, by
@@ -261,7 +266,7 @@ func (s *Server) collaborationLog(w http.ResponseWriter, r *http.Request, token,
 		report.Snapshot = l.snapshot
 		report.Progress = s.displayItem(project, l.Job.Issue, d, l).Progress
 	}
-	report.Members, report.Unattributed = projectMembers(es, report.ActiveSession)
+	report.Members, report.Unattributed = projectMembers(es, report.ActiveSession, s.artifactProjectionOf)
 	report.Review = projectReview(d)
 	report.Delivery = projectDelivery(d)
 	report.LatestEvent = latestEvent(es, token, password)
@@ -292,7 +297,7 @@ var collaborationKinds = map[string]bool{
 // members, and a member whose identity event was lost still shows its own
 // progression as unknown-identity instead of merging into a same-named
 // member.
-func projectMembers(es []p.Event, active string) ([]collabMember, int) {
+func projectMembers(es []p.Event, active string, projection func(project, issue, digest string) (string, bool)) ([]collabMember, int) {
 	members := map[[2]string]*collabMember{}
 	var order [][2]string
 	ensure := func(session, id, role string) *collabMember {
@@ -366,8 +371,14 @@ func projectMembers(es []p.Event, active string) ([]collabMember, int) {
 			}
 		case "artifact":
 			if m := ensure(e.Session, e.Agent, e.Role); m != nil {
+				st, pinned := "", false
+				if projection != nil {
+					st, pinned = projection(e.Project, e.Issue, e.To)
+				}
 				m.Artifacts = append(m.Artifacts, collabArtifact{
 					File: p.Diagnostic(e.Text), Digest: e.To, Round: e.Delegation,
+					Status: st, ArtifactStatus: st,
+					ArtifactPinned: pinned,
 				})
 			}
 		case "adopt":

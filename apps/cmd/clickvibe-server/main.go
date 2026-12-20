@@ -175,9 +175,12 @@ func serve(file string) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer cancel()
 	// #597: the read-only storage scope collector runs off its own
-	// context; a GET never scans.
+	// context; a GET never scans. Issue-archive maintenance runs on the
+	// server's own lifecycle: hourly, started before serving, ended with
+	// the signal context.
 	go s.RunStorageCollector(ctx, file)
 	go s.MaintainGit(ctx)
+	go s.MaintainIssueArchives(ctx)
 	done := make(chan error, 2)
 	if cfg.Socket != nil {
 		go func() { done <- cfg.Socket.Listen(ctx, ui, socketSecret) }()

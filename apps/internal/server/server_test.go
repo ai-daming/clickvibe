@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -31,6 +32,7 @@ type fixture struct {
 	// Body-edit injection: loseEdit reports failure after the write landed;
 	// failGet makes the next n Get reads fail; failGetAfterEdit makes the
 	// first read after a landed write fail (an unresolved outcome).
+	gets             atomic.Int64
 	edits            int
 	loseEdit         bool
 	failGet          int
@@ -39,6 +41,7 @@ type fixture struct {
 
 func (f *fixture) List(context.Context) ([]p.Issue, error) { return f.issues, nil }
 func (f *fixture) Get(_ context.Context, id string) (p.Issue, error) {
+	f.gets.Add(1)
 	if f.failGet > 0 {
 		f.failGet--
 		return p.Issue{}, errors.New("read lost")
