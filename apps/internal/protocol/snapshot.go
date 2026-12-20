@@ -1,5 +1,10 @@
 package protocol
 
+import (
+	"path"
+	"strings"
+)
+
 // TeamSnapshot is the optional body of a lease tick. It describes one
 // observation only. Lease identity and expiry come from the Server.
 type TeamSnapshot struct {
@@ -21,4 +26,41 @@ type MemberSnapshot struct {
 	ToolActive     bool   `json:"tool_active"` // the watchdog exempts an in-flight tool
 	ContextBytes   int    `json:"context_bytes"`
 	Rotations      int    `json:"rotations"`
+}
+
+// CommandActivity keeps only a recognized executable and, where useful,
+// a known subcommand. Even a short argument can be a secret or prompt.
+// Do not parse or echo arbitrary shell code, paths, assignments or flags.
+func CommandActivity(command string) string {
+	line, _, _ := strings.Cut(command, "\n")
+	fields := strings.Fields(Diagnostic(line[:min(len(line), 256)]))
+	if len(fields) > 0 {
+		name := path.Base(fields[0])
+		if len(fields) > 1 {
+			if label := SafeActivity(name + " " + fields[1]); label != "" {
+				return label
+			}
+		}
+		if label := SafeActivity(name); label != "" {
+			return label
+		}
+	}
+	return "command"
+}
+
+// SafeActivity is the common display vocabulary at both ends of the tick.
+// An unrecognized label is omitted without rejecting the observation.
+func SafeActivity(label string) string {
+	switch label {
+	case "cv_team", "cv_talk", "cv_inbox", "cv_board_read", "cv_board_post",
+		"cv_assign", "cv_stop", "cv_wait", "cv_integrate", "cv_review", "cv_reset",
+		"cv_needs_input", "cv_comment", "cv_no_changes", "cv_done", "cv_approve", "cv_changes", "cv_exec",
+		"command", "go", "go test", "go build", "go vet", "go run", "gofmt",
+		"git", "git status", "git diff", "git log", "git show", "git commit",
+		"npm", "npm test", "npm run", "pnpm", "pnpm test", "pnpm run", "node",
+		"make", "cargo", "cargo test", "cargo build", "python", "python3", "pytest",
+		"curl", "rg", "grep", "find", "ls", "cat", "sed", "sh", "bash":
+		return label
+	}
+	return ""
 }
