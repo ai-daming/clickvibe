@@ -37,15 +37,6 @@ Repository-level guardrails for all coding and review agents working in `ai-dami
 - An agent runs under a managed `TMPDIR` about 103 bytes long and inside a live worker environment, and the suite is run by agents. A test never hosts a Unix socket under `t.TempDir()`: it uses a short isolated root or the product's own socket path. A test that applies a task environment to the process replaces the worker endpoint, socket and credential rather than merging over the ambient ones. A diagnostic keeps its trailing cause when a managed path fills the line.
 - Make the load you start on purpose stop at a fixed time. On a machine that other agents and the person working on it share, a command you start in order to load that machine (a stress or soak run, a loop of busy processes, a suite run repeated in a loop) runs under `timeout` with a bound you state when you start it, or under a watchdog that was started before it and detached from the shell that runs the command. Either way the stop comes at a fixed time and reaches every process the command started. A `kill` at the end of the command or an `EXIT` trap does not count, because a command that is moved to the background, interrupted or cut off may never get to them. Write down the load's process group before it starts (or every process ID when the parts run in separate sessions), so that what does not stop can be found and stopped.
 
-## Verification Commands
+## Verification
 
-Run from `apps/`:
-
-```sh
-go vet ./cmd/... ./internal/... ./integration
-go test -race -timeout 240s $(go list ./cmd/... ./internal/... | grep -v '/internal/host')
-go test -timeout 240s ./internal/host/... ./integration
-./build.sh
-```
-
-Run `python3 integration/console_smoke.py dist` only when a local Playwright + Chromium is available.
+The [CI workflow](.github/workflows/ci.yml) defines automated checks. The [acceptance goals](docs/design/standalone.md#验收重点) describe observable outcomes. Implementers and reviewers choose how to verify them. Report what passed, failed, or remains unverified. Partial results cannot establish end-to-end success.

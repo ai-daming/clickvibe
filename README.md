@@ -22,20 +22,9 @@ v1.x 版本保留在 [`main` 分支](https://github.com/ai-daming/clickvibe/tree
 
 ## 快速试用
 
-在仓库根目录构建三个程序到 `apps/dist/`：
+准备 Git、可用的模型 CLI 和一个独立的本地仓库。按[本地项目配置与启动说明](apps/README.md#跑一个本地项目)运行 Server 和 Runner。从源码构建还需要 [Go](apps/go.mod)。
 
-```sh
-cd apps
-./build.sh
-```
-
-留在当前目录试用（前置 Go 版本见 [go.mod](apps/go.mod)，需要 Git、Python 3，以及已登录的模型 CLI，`codex` 或 `pi`）：
-
-```sh
-python3 try-local.py codex
-# 或
-python3 try-local.py pi
-```
+控制台可以直接建单。启用可选的 Intake 后，也可以先讨论需求、预览草稿，再决定是否开工。示例项目默认需要人工批准候选才会合入。
 
 ## 文档入口
 
