@@ -38,21 +38,23 @@ type Server struct {
 	// locks serializes each project's decisions and deliveries. A slow
 	// write of one project never blocks another project's claims,
 	// heartbeats or deliveries.
-	locks    map[string]*projectLock
-	cursorMu sync.Mutex
-	cursor   int
-	laneTurn bool // the last handed-out job was a queue verification
-	waitsMu  sync.Mutex
-	waits    map[string]string // most recent admission failure, display only
-	leases   sync.Mutex
-	active   map[string]*lease
-	archive  sync.Mutex
-	notifyMu sync.Mutex
-	notify   []func(p.Item, p.Comment)
+	locks     map[string]*projectLock
+	cursorMu  sync.Mutex
+	cursor    int
+	laneTurn  bool // the last handed-out job was a queue verification
+	waitsMu   sync.Mutex
+	waits     map[string]string // most recent admission failure, display only
+	leases    sync.Mutex
+	active    map[string]*lease
+	archive   sync.Mutex
+	notifyMu  sync.Mutex
+	notify    []func(p.Item, p.Comment)
+	runnersMu sync.Mutex
+	runners   map[string]runnerRecord // observation only, never consulted by scheduling
 }
 
 func New(root string, projects []p.Project, hosts map[string]p.Host, board bool) (*Server, error) {
-	s := &Server{waits: map[string]string{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}}
+	s := &Server{waits: map[string]string{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}, runners: map[string]runnerRecord{}}
 	for _, pr := range projects {
 		if _, ok := s.projects[pr.Name]; ok || pr.Name == "" || hosts[pr.Name] == nil || pr.Base == "" || !filepath.IsAbs(pr.Path) {
 			return nil, errors.New("invalid or duplicate project")

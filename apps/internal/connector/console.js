@@ -57,7 +57,7 @@ function api(path, opts) {
 }
 
 /* ---- tabs ---- */
-var tabs = ['items','talk','board','logs'];
+var tabs = ['items','talk','board','logs','status'];
 tabs.forEach(function(t) {
   $('tab-' + t).addEventListener('click', function() {
     tabs.forEach(function(u) {
@@ -68,6 +68,7 @@ tabs.forEach(function(t) {
     if (t === 'talk') loadConvs();
     if (t === 'board') { $('board-search').click(); }
     if (t === 'logs') $('logs-search').click();
+    if (CV.setStatusActive) CV.setStatusActive(t === 'status');
   });
 });
 

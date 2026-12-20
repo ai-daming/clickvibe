@@ -172,7 +172,7 @@ func serve(file string) error {
 	defer cancel()
 	done := make(chan error, 2)
 	if cfg.Socket != nil {
-		go func() { done <- cfg.Socket.Listen(ctx, s, channels, socketSecret) }()
+		go func() { done <- cfg.Socket.Listen(ctx, ui, socketSecret) }()
 	}
 	return runHTTP(ctx, srv, ln, done)
 }

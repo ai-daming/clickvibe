@@ -16,6 +16,7 @@ func TestConsoleAssetsServed(t *testing.T) {
 		{"/console.css", "text/css"},
 		{"/console.js", "text/javascript"},
 		{"/collaboration.js", "text/javascript"},
+		{"/status.js", "text/javascript"},
 	} {
 		res, body := c.do("GET", tc.path, "", "", "")
 		if res.StatusCode != http.StatusOK {
@@ -38,6 +39,22 @@ func TestConsoleAssetsServed(t *testing.T) {
 			for _, forbidden := range []string{"POST", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"} {
 				if strings.Contains(s, forbidden) {
 					t.Fatalf("collaboration view must never write or build HTML from strings: contains %q", forbidden)
+				}
+			}
+		}
+		// 运行态是独立只读入口：脚本必须只读 /api/status、以 no-store 发起，
+		// 并且永远经 textContent 渲染，不得出现任何字符串拼 HTML 的路径。
+		if tc.path == "/status.js" {
+			s := string(body)
+			if !strings.Contains(s, "/api/status") {
+				t.Fatal("status view must read GET /api/status")
+			}
+			if !strings.Contains(s, "no-store") {
+				t.Fatal("status view must fetch with cache no-store")
+			}
+			for _, forbidden := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"} {
+				if strings.Contains(s, forbidden) {
+					t.Fatalf("status view must never write HTML from strings: contains %q", forbidden)
 				}
 			}
 		}
@@ -67,7 +84,7 @@ func TestConsoleAssetsServed(t *testing.T) {
 		t.Fatalf("exec path must 404, got %d", res.StatusCode)
 	}
 
-	for _, ref := range []string{`/console.css`, `/console.js`, `/collaboration.js`} {
+	for _, ref := range []string{`/console.css`, `/console.js`, `/collaboration.js`, `/status.js`} {
 		if !strings.Contains(string(html), ref) {
 			t.Fatalf("served page must reference %s so the split is real", ref)
 		}
@@ -76,6 +93,12 @@ func TestConsoleAssetsServed(t *testing.T) {
 	// their IDs: the real-browser acceptance drives these selectors.
 	for _, id := range []string{"discussion-form", "discussion-messages", "discussion-send",
 		"item-detail", "logs-project", "logs-issue", "logs-collab"} {
+		if !strings.Contains(string(html), `id="`+id+`"`) {
+			t.Fatalf(`served page must keep id="%s"`, id)
+		}
+	}
+	// 运行态的标签页、区块与全部挂载点必须留在页面里。
+	for _, id := range []string{"tab-status", "sec-status", "status-body", "status-banner", "status-meta", "status-refresh"} {
 		if !strings.Contains(string(html), `id="`+id+`"`) {
 			t.Fatalf(`served page must keep id="%s"`, id)
 		}

@@ -45,6 +45,7 @@ jobs:
           status=0
 
           cmp ../docs/issue-contract.md internal/intake/issue-contract.md
+          node internal/connector/status_test.mjs
 
           (go vet ./... && ./build.sh) &
           vet_build_pid=$!

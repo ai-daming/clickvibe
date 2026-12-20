@@ -29,6 +29,9 @@ var consoleJS []byte
 //go:embed collaboration.js
 var collaborationJS []byte
 
+//go:embed status.js
+var statusJS []byte
+
 const (
 	sidCookie = "cv_intake_sid"
 	maxBody   = 2 << 20 // 2 MiB request body cap
@@ -40,7 +43,8 @@ const (
 // New builds the standalone intake handler mounted at the parent server's
 // root. The parent performs Bearer/Basic authentication on everything except
 // /feishu/webhook, whose verification token this package checks itself.
-func New(desk protocol.Desk, cfg Config) (http.Handler, error) {
+func New(desk protocol.Desk, cfg Config) (*Handler, error) {
+	cfg.health = newChannelHealth(cfg)
 	eng, err := newEngine(desk, cfg)
 	if err != nil {
 		return nil, err
@@ -55,6 +59,7 @@ func New(desk protocol.Desk, cfg Config) (http.Handler, error) {
 	mux.HandleFunc("GET /console.css", h.asset("text/css; charset=utf-8", consoleCSS))
 	mux.HandleFunc("GET /console.js", h.asset("text/javascript; charset=utf-8", consoleJS))
 	mux.HandleFunc("GET /collaboration.js", h.asset("text/javascript; charset=utf-8", collaborationJS))
+	mux.HandleFunc("GET /status.js", h.asset("text/javascript; charset=utf-8", statusJS))
 	mux.HandleFunc("GET /api/projects", h.api(h.projects))
 	mux.HandleFunc("GET /api/items", h.api(h.items))
 	mux.HandleFunc("GET /api/conversations", h.api(h.conversations))
@@ -74,12 +79,14 @@ func New(desk protocol.Desk, cfg Config) (http.Handler, error) {
 		w.Header().Set("Allow", "POST")
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "webhook 仅接受 POST"})
 	})
-	return limitBody(mux), nil
+	h.Handler = limitBody(mux)
+	return h, nil
 }
 
 // Handler serves the Web console and the Feishu webhook on shared engine
 // state.
 type Handler struct {
+	http.Handler
 	eng    *Engine
 	cfg    Config
 	feishu *feishuHub // nil when the Feishu channel is disabled
