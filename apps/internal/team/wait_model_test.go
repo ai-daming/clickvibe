@@ -63,8 +63,13 @@ func invocations(t *testing.T, bin, name string) int {
 // slow member's start; the "slow" worker streams progress for minutes —
 // the member watchdog counts streaming output as activity, so nothing but
 // the run's own cancellation can stop it — and writes its done marker only
-// when it survives to the end. Input files carry the PID, so concurrent
-// workers never race on a shared counter.
+// when it survives to the end. Prompt files get a mktemp-minted unique
+// name — minted with mktemp, the prompt written into the private temp
+// file first and only then moved into its .md name — so concurrent
+// workers never race on a shared name even when sandbox PID namespaces
+// hand both shells the same $$, and the handshake glob only ever sees
+// fully written prompts (never an empty file exposed early by a
+// premature mv).
 func rateLimitPairModel(t *testing.T, bin, name string) []string {
 	t.Helper()
 	os.MkdirAll(bin, 0o755)
@@ -74,8 +79,10 @@ func rateLimitPairModel(t *testing.T, bin, name string) []string {
 	sh := fmt.Sprintf(`#!/bin/sh
 d=%q
 : > "$d.n"
-cat > "$d.in-$$.md" || exit 22
-id=$(sed -n '1s/^Agent: //p' "$d.in-$$.md")
+tmp=$(mktemp "$d.in-XXXXXXXX") || exit 22
+cat > "$tmp" || exit 22
+mv "$tmp" "$tmp.md" || exit 22
+id=$(sed -n '1s/^Agent: //p' "$tmp.md")
 if [ "$id" = "fast" ]; then
   i=0
   while [ $i -lt 300 ]; do
@@ -104,7 +111,10 @@ func roundsStarted(t *testing.T, bin, name string) int {
 }
 
 // slowReviewerModel builds a reviewer CLI that saves its prompt where the
-// bounded handshake can see it, then streams progress for minutes — the
+// bounded handshake can see it — the prompt is written to a private
+// mktemp file first and only then moved to its .md name, so the handshake
+// never sees a partially written or empty prompt — then it
+// streams progress for minutes — the
 // member watchdog counts streaming output as activity, so nothing but the
 // run's own cancellation stops it — and writes its done marker only when
 // it survives to the end. A marker left absent after the run proves the
@@ -117,7 +127,9 @@ func slowReviewerModel(t *testing.T, bin, name string) []string {
 	os.WriteFile(data, nil, 0o644)
 	sh := fmt.Sprintf(`#!/bin/sh
 d=%q
-cat > "$d.in-$$.md" || exit 22
+tmp=$(mktemp "$d.in-XXXXXXXX") || exit 22
+cat > "$tmp" || exit 22
+mv "$tmp" "$tmp.md" || exit 22
 i=0
 while [ $i -lt 400 ]; do echo "tick $i"; sleep 0.5; i=$((i+1)); done
 : > %q
@@ -251,6 +263,24 @@ func TestWorkerRateLimitEndsTheRunAndCancelsSlowMembers(t *testing.T) {
 	}
 	if n := roundsStarted(t, bin, "worker"); n != 2 {
 		t.Fatalf("one failed and one cancelled round, not %d", n)
+	}
+	// Both members must have actually started: read back their saved prompts
+	// and require one first line reading "Agent: fast" and one "Agent: slow".
+	prompts, _ := filepath.Glob(filepath.Join(bin, "worker.lines.in-*.md"))
+	agents := map[string]bool{}
+	for _, p := range prompts {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("read %s: %v", p, err)
+		}
+		first, _, _ := strings.Cut(string(b), "\n")
+		if !strings.HasPrefix(first, "Agent: ") {
+			t.Fatalf("prompt %s must start with an Agent line, got %q", p, first)
+		}
+		agents[strings.TrimSpace(strings.TrimPrefix(first, "Agent: "))] = true
+	}
+	if !agents["fast"] || !agents["slow"] {
+		t.Fatalf("both workers must have started and saved their prompts, got agents %v from %v", agents, prompts)
 	}
 	if n := invocations(t, bin, "lead"); n != 1 {
 		t.Fatalf("the Lead must not loop into another round: %d turns", n)
