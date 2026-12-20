@@ -994,7 +994,16 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	d.Detail = x.Summary
 	x.Pending = ""
 	d.Wait = nil
-	return d.save(ctx, pr, i.ID)
+	if e := d.save(ctx, pr, i.ID); e != nil {
+		return e
+	}
+	// The real terminal time is recorded only here, after the merge, the
+	// issue closure and the decision save have all verified — never from
+	// the release of a lease alone. An approval, an asynchronous pending
+	// receipt recovery and a reconciliation of a pre-close issue copy all
+	// converge on this path, so every real closure marks the same way.
+	s.markIssueEnd(pr.Name, i.ID, s.now())
+	return nil
 }
 
 // Only move past a pending write when the provider confirms its effect.

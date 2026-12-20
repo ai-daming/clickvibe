@@ -575,19 +575,25 @@
     return wrap;
   }
 
+  /* 成果渲染为纯只读展示：与日志页共享同一份归档状态解释（CV.artifactState）。
+     状态缺省的旧数据仍可下载；已过期、归档损坏、文件缺失或缺 digest 时
+     保留文件名，不给下载链接，也不提供任何标记动作。 */
   function renderArtifact(rep, a) {
     var line = el('div', 'kv');
     line.appendChild(document.createTextNode('共享材料：'));
-    if (a.digest) {
+    var st = CV.artifactState(a);
+    if (st.downloadable) {
       var link = document.createElement('a');
       link.textContent = a.file || '(未命名)';
       link.download = String(a.file || 'artifact').split('/').pop();
       link.href = '/api/logs/artifact?' + new URLSearchParams({ project: rep.project, issue: rep.issue, digest: a.digest });
       line.appendChild(link);
+      line.appendChild(document.createTextNode('（' + st.text + (st.pinned ? ' · 长期保留' : '') + '）'));
       line.appendChild(document.createTextNode(' '));
       line.appendChild(mono(a.digest));
     } else {
-      line.appendChild(document.createTextNode((a.file || '(未命名)') + '（归档摘要缺失，无法下载）'));
+      var why = a.digest ? st.text + '，无法下载' : '归档摘要缺失，无法下载';
+      line.appendChild(document.createTextNode((a.file || '(未命名)') + '（' + why + (st.pinned ? ' · 长期保留' : '') + '）'));
     }
     if (a.round > 0) line.appendChild(document.createTextNode('（第 ' + a.round + ' 轮）'));
     return line;

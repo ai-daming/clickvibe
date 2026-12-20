@@ -8,7 +8,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -219,6 +218,10 @@ func (s *Server) artifactDir(project, issue string) string {
 }
 
 // Served through the same authenticated console as the corresponding log.
+// The digest's exact state answers: online or kept serves the original
+// bytes, compressed serves the verified decompressed content, expired
+// answers 410 Gone, missing 404, and a damaged archive a distinct 500 —
+// each state distinguishable, never a silent substitution.
 func (s *Server) downloadArtifact(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	project, issue, digest := q.Get("project"), q.Get("issue"), q.Get("digest")
@@ -227,20 +230,10 @@ func (s *Server) downloadArtifact(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	f, err := os.OpenInRoot(s.artifactDir(project, issue), digest)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		http.NotFound(w, r)
-		return
-	}
-	w.Header().Set("Content-Disposition", "attachment")
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	http.ServeContent(w, r, digest, info.ModTime(), f)
+	s.serveArtifact(w, r, project, issue, digest)
 }
+
+// The only write path for a long-term keep is the connector's same-site,
+// JSON POST /api/logs/artifact/pin behind this BasicAuth — the legacy
+// console keep route and its handler are removed, so no console POST can
+// bypass the connector's same-site guard.

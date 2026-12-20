@@ -50,10 +50,71 @@ function api(path, opts) {
   }
   return fetch(path, init).then(function(res) {
     return res.json().catch(function(){ return {}; }).then(function(data) {
-      if (!res.ok) { throw new Error(data.error || ('请求失败（' + res.status + '）')); }
+      if (!res.ok) {
+        var err = new Error(data.error || ('请求失败（' + res.status + '）'));
+        err.status = res.status;
+        throw err;
+      }
       return data;
     });
   });
+}
+
+/* 成果归档状态的共享解释：日志页与协作视图（collaboration.js）共用同一
+   份语义。状态缺省的旧数据仍视为在线、可下载；已过期、归档损坏、文件
+   缺失或缺 digest 时一律不给下载链接，也不提供标记动作。 */
+var ARTIFACT_STATUS_TEXT = {
+  online: '在线', archived: '已归档', expired: '已过期',
+  corrupt: '归档损坏', missing: '文件缺失',
+};
+function artifactState(a) {
+  var s = (a && a.artifact_status) || 'online';
+  return {
+    status: s,
+    text: Object.hasOwn(ARTIFACT_STATUS_TEXT, s) ? ARTIFACT_STATUS_TEXT[s] : '状态未知',
+    downloadable: !!a && !!a.digest && (s === 'online' || s === 'archived'),
+    pinned: !!a && a.artifact_pinned === true,
+  };
+}
+/* 协作视图在本脚本之后立即加载，共享解释必须此刻就可用。 */
+CV.artifactState = artifactState;
+var ARCHIVE_PHASE_TEXT = { online: '在线', compressed: '已归档', compacted: '已精简' };
+function archivePhaseText(e) {
+  var ph = e && e.archive_phase;
+  return Object.hasOwn(ARCHIVE_PHASE_TEXT, ph) ? ARCHIVE_PHASE_TEXT[ph] : '在线';
+}
+/* 长期保留：仅日志页提供，同站 POST JSON；200 且 {ok:true} 才算成功并
+   防重复点击；失败恢复可操作性，展示按状态区分的安全固定诊断，不展示
+   响应原文或凭据，不自动重试。 */
+var logsGen = 0; // 每次新日志查询递增：晚到的旧 pin 回调据此自我作废
+function pinDiagnosis(err) {
+  if (err && err.status === 410) return '该成果已过期，无法标记长期保留';
+  if (err && err.status === 500) return '长期保留失败，归档可能损坏或暂时无法写入';
+  if (err && (err.status === 401 || err.status === 403)) return '无访问权限，无法标记长期保留';
+  return '标记长期保留失败，请稍后手动重试';
+}
+function pinArtifactButton(e) {
+  var params = new URLSearchParams({ project: e.project, issue: e.issue, digest: e.to });
+  var gen = logsGen;
+  var btn = actionButton('长期保留', '', function() {
+    if (btn.disabled) return;
+    btn.disabled = true;
+    api('/api/logs/artifact/pin?' + params, { body: {} }).then(function(d) {
+      if (gen !== logsGen) return; // 晚到成功：不覆盖下一次查询的横幅
+      if (d && d.ok === true) {
+        btn.textContent = '已长期保留'; // 保持 disabled：防重复点击
+        banner('logs-banner', 'ok', '已标记长期保留');
+      } else {
+        btn.disabled = false;
+        banner('logs-banner', 'error', pinDiagnosis(null));
+      }
+    }).catch(function(err) {
+      if (gen !== logsGen) return; // 晚到失败：不覆盖下一次查询的横幅
+      btn.disabled = false;
+      banner('logs-banner', 'error', pinDiagnosis(err));
+    });
+  });
+  return btn;
 }
 
 /* ---- tabs ---- */
@@ -480,7 +541,7 @@ function loadConvs() {
       var t = document.createElement('div'); t.style.fontWeight = '600';
       t.textContent = (c.project || '未选项目') + ' · ' + new Date(c.updated_at).toLocaleString();
       var m = document.createElement('div'); m.className = 'kv';
-      m.textContent = c.issue_id ? issueStatus(c) : '讨论中';
+      m.textContent = c.issue_id ? issueStatus(c) : (c.archived_at ? '已归档' : '讨论中');
       el.appendChild(t); el.appendChild(m);
       el.addEventListener('click', function(){ openConv(c.id); });
       list.appendChild(el);
@@ -539,7 +600,7 @@ function renderConv() {
     $('conv-messages').textContent = ''; $('conv-draftbox').textContent = '';
     return;
   }
-  $('conv-title').textContent = '项目：' + c.project;
+  $('conv-title').textContent = '项目：' + c.project + (c.archived_at ? '（已归档）' : '');
   $('conv-issue').textContent = '';
   if (c.issue_id) {
     $('conv-issue').textContent = issueStatus(c) + '　';
@@ -893,6 +954,7 @@ function logsQuery() {
    .join('&');
 }
 $('logs-search').addEventListener('click', function() {
+  logsGen++; // 新查询开始：在途 pin 回调全部作废
   clearBanner('logs-banner');
   var btn = $('logs-search');
   busy(btn, true);
@@ -911,7 +973,8 @@ $('logs-search').addEventListener('click', function() {
       var el = document.createElement('div'); el.className = 'event';
       var meta = document.createElement('div'); meta.className = 'm';
       meta.textContent = new Date(e.time).toLocaleString() + ' · ' + e.agent + '（' + e.role + '） · ' + e.kind +
-        (e.to && e.kind !== 'artifact' ? ' → ' + e.to : '') + (e.project ? ' · ' + e.project : '') + (e.issue ? ' · #' + e.issue : '');
+        (e.to && e.kind !== 'artifact' ? ' → ' + e.to : '') + (e.project ? ' · ' + e.project : '') + (e.issue ? ' · #' + e.issue : '') +
+        ' · 归档：' + archivePhaseText(e);
       if (e.profile) {
         var profile = e.profile;
         var filter = actionButton(profile.name + ' · ' + profile.id, '', function() {
@@ -924,11 +987,23 @@ $('logs-search').addEventListener('click', function() {
       }
       var body = document.createElement('div');
       if (e.kind === 'artifact' && e.to) {
-        var link = document.createElement('a');
-        link.textContent = e.text;
-        link.download = e.text.split('/').pop();
-        link.href = '/api/logs/artifact?' + new URLSearchParams({project:e.project, issue:e.issue, digest:e.to});
-        body.appendChild(link);
+        var st = artifactState({ digest: e.to, artifact_status: e.artifact_status, artifact_pinned: e.artifact_pinned });
+        var holder = document.createElement('span');
+        if (st.downloadable) {
+          var link = document.createElement('a');
+          link.textContent = e.text;
+          link.download = e.text.split('/').pop();
+          link.href = '/api/logs/artifact?' + new URLSearchParams({project:e.project, issue:e.issue, digest:e.to});
+          holder.appendChild(link);
+        } else {
+          holder.appendChild(document.createTextNode(e.text));
+        }
+        holder.appendChild(document.createTextNode('（' + st.text + (st.pinned ? ' · 长期保留' : '') + '）'));
+        body.appendChild(holder);
+        if (st.downloadable && !st.pinned) {
+          body.appendChild(document.createTextNode(' '));
+          body.appendChild(pinArtifactButton(e));
+        }
       } else body.textContent = e.text;
       el.appendChild(meta); el.appendChild(body);
       list.appendChild(el);

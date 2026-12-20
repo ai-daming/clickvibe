@@ -1,11 +1,19 @@
 package server
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/connector"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -181,4 +189,246 @@ func TestLogsQueryLimitWindows(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantClocks(plain, all...)
+}
+
+// A limit trim during the online scan must not leave the dedup index
+// pointing past the trimmed slice: residue left after an interrupted
+// source reclaim then dedupes against the correct record — the archived
+// original wins — never a panic, a wrong replacement or a duplicate.
+func TestLogsQueryLimitTrimResidueOrder(t *testing.T) {
+	s, f, _, _ := setup(t, false)
+	j, _ := finishIssue(t, s, f)
+	logEvent(t, s, j.Claim, "e1", "done", "first result", seed.head)
+	logEvent(t, s, j.Claim, "e2", "note", "second result", seed.head)
+	base := s.now()
+	s.now = func() time.Time { return base.Add(31 * day) }
+	s.sweepIssueArchives(context.Background())
+	stored, _, err := loadArchive(filepath.Join(s.iaDir("demo", "opaque"), issueArchiveFile))
+	if err != nil || len(stored.Events) != 2 {
+		t.Fatalf("pack: %v %d", err, len(stored.Events))
+	}
+	// Both events restored online: the interrupted-reclaim residue.
+	for _, e := range stored.Events {
+		writeOnline(t, s, "demo", "opaque", e)
+	}
+	logs, err := s.LogsQuery(t.Context(), p.LogQuery{Project: "demo", Issue: "opaque", Limit: 1})
+	if err != nil {
+		t.Fatalf("limit query over residue: %v", err)
+	}
+	if len(logs) != 1 {
+		t.Fatalf("limit window: %d events", len(logs))
+	}
+	var second string
+	for _, e := range stored.Events {
+		if e.Text == "second result" {
+			second = e.ID
+		}
+	}
+	if second == "" {
+		t.Fatal("second event missing from the archive")
+	}
+	if logs[0].ID != second || logs[0].Text != "second result" {
+		t.Fatalf("wrong record served: %+v", logs[0])
+	}
+}
+
+// #599: an interrupted source reclaim can leave one event online while
+// its peers stayed archived. The filtered console read and the NDJSON
+// export must then serve exactly the record set — the two distinct
+// artifacts, never a residue substitution by the restored done event —
+// an absent kind answers empty without a panic, and a positive limit
+// agrees with the same query's newest answer.
+func TestLogsQueryArtifactExportResidue(t *testing.T) {
+	s, f, _, _ := setup(t, false)
+	j, _ := finishIssue(t, s, f)
+	d1 := putArtifact(t, s, "demo", "opaque", "temporary/a.png", "shot bytes")
+	d2 := putArtifact(t, s, "demo", "opaque", "delivery/b.pdf", "report bytes")
+	if err := s.Log(t.Context(), j.Claim, pEventArtifact(d1, "temporary/a.png")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Log(t.Context(), j.Claim, pEventArtifact(d2, "delivery/b.pdf")); err != nil {
+		t.Fatal(err)
+	}
+	logEvent(t, s, j.Claim, "e-done", "done", "the result", seed.head)
+
+	base := s.now()
+	s.now = func() time.Time { return base.Add(31 * day) }
+	s.sweepIssueArchives(context.Background())
+	a, _, err := loadArchive(filepath.Join(s.iaDir("demo", "opaque"), issueArchiveFile))
+	if err != nil || len(a.Events) != 3 {
+		t.Fatalf("pack: %v %d", err, len(a.Events))
+	}
+	var done p.Event
+	for _, e := range a.Events {
+		if e.Kind == "done" {
+			done = e
+		}
+	}
+	if done.Kind != "done" {
+		t.Fatal("done event missing from the archive")
+	}
+	// Only the done event restored online: the interrupted-reclaim residue.
+	writeOnline(t, s, "demo", "opaque", done)
+
+	conn, err := connector.New(s, connector.Config{})
+	if err != nil {
+		t.Fatalf("connector: %v", err)
+	}
+	h := s.Handler("exec", "admin", "pw", conn)
+	get := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", path, nil)
+		req.SetBasicAuth("admin", "pw")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	ndjson := func(rec *httptest.ResponseRecorder, path string) []p.Event {
+		t.Helper()
+		if rec.Code != 200 {
+			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body.String())
+		}
+		var out []p.Event
+		dec := json.NewDecoder(strings.NewReader(rec.Body.String()))
+		for {
+			var e p.Event
+			if err := dec.Decode(&e); err == io.EOF {
+				break
+			} else if err != nil {
+				t.Fatalf("%s: bad NDJSON: %v", path, err)
+			}
+			out = append(out, e)
+		}
+		return out
+	}
+	jsonEvents := func(rec *httptest.ResponseRecorder, path string) []p.Event {
+		t.Helper()
+		if rec.Code != 200 {
+			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body.String())
+		}
+		var body struct {
+			Events []p.Event `json:"events"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		return body.Events
+	}
+	for _, path := range []string{
+		"/api/logs/export?project=demo&issue=opaque&kind=artifact",
+		"/api/logs?project=demo&issue=opaque&kind=artifact",
+	} {
+		var es []p.Event
+		if strings.HasPrefix(path, "/api/logs/export") {
+			es = ndjson(get(path), path)
+		} else {
+			es = jsonEvents(get(path), path)
+		}
+		if len(es) != 2 {
+			t.Fatalf("%s: %d events, want exactly the two artifacts", path, len(es))
+		}
+		seen := map[string]bool{}
+		for _, e := range es {
+			if e.Kind != "artifact" {
+				t.Fatalf("%s: non-artifact served: %+v", path, e)
+			}
+			if seen[e.To] {
+				t.Fatalf("%s: duplicate digest %s", path, e.To)
+			}
+			seen[e.To] = true
+		}
+		if !seen[d1] || !seen[d2] {
+			t.Fatalf("%s: digests %v, want %s and %s", path, seen, d1, d2)
+		}
+	}
+
+	// An absent kind answers empty — never a panic.
+	if es := ndjson(get("/api/logs/export?project=demo&issue=opaque&kind=chat"), "export chat"); len(es) != 0 {
+		t.Fatalf("export of an absent kind: %+v", es)
+	}
+	if es := jsonEvents(get("/api/logs?project=demo&issue=opaque&kind=chat"), "logs chat"); len(es) != 0 {
+		t.Fatalf("read of an absent kind: %+v", es)
+	}
+
+	// A positive limit agrees with the aggregate query's newest answer.
+	es := ndjson(get("/api/logs/export?project=demo&issue=opaque&kind=artifact&limit=1"), "export limit")
+	all, err := s.LogsQuery(t.Context(), p.LogQuery{Project: "demo", Issue: "opaque", Kind: "artifact", Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(es) != 1 || len(all) != 1 || es[0].To != all[0].To || es[0].ID != all[0].ID {
+		t.Fatalf("limit=1 export %+v disagrees with query %+v", es, all)
+	}
+}
+
+// #599: after the 210-day compaction a residue must never resurrect what
+// the archive no longer carries: a stripped model_in's original body and
+// a compacted-away command stay out of the answer when their identical
+// authored content appears online, while the same ID with different
+// content is still a conflict — in the query and in a replay alike.
+func TestCompactionResidueNoResurrect(t *testing.T) {
+	s, f, _, _ := setup(t, false)
+	j, _ := finishIssue(t, s, f)
+	cmd := logEvent(t, s, j.Claim, "c1", "command", "rm -rf build")
+	logEvent(t, s, j.Claim, "e1", "done", "result", seed.head)
+	m1 := p.Event{ID: "m1", Agent: "w", Role: "worker", Kind: "model_in", To: "1/2", Text: "secret prompt body", Session: p.RunSession(j.Claim)}
+	if err := s.Log(t.Context(), j.Claim, m1); err != nil {
+		t.Fatal(err)
+	}
+
+	base := s.now()
+	s.now = func() time.Time { return base.Add(211 * day) }
+	s.sweepIssueArchives(context.Background())
+	a, _, err := loadArchive(filepath.Join(s.iaDir("demo", "opaque"), issueArchiveFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Phase != "compacted" {
+		t.Fatalf("phase: %q", a.Phase)
+	}
+	// Identical authored residues: the stripped model_in with its original
+	// body and the byte-identical command the compaction dropped.
+	mres := m1
+	mres.ID = archived(j.Claim, "m1")
+	mres.Project, mres.Issue = "demo", "opaque"
+	writeOnline(t, s, "demo", "opaque", mres)
+	cres := cmd
+	cres.ID = archived(j.Claim, "c1")
+	cres.Project, cres.Issue = "demo", "opaque"
+	writeOnline(t, s, "demo", "opaque", cres)
+
+	logs, err := s.LogsQuery(t.Context(), p.LogQuery{Project: "demo", Issue: "opaque"})
+	if err != nil {
+		t.Fatalf("query over identical residues: %v", err)
+	}
+	for _, e := range logs {
+		if e.Kind == "model_in" || e.Kind == "model_out" {
+			if e.Text != "" {
+				t.Fatalf("residue resurrected a model body: %+v", e)
+			}
+		}
+		if e.Kind == "command" {
+			t.Fatalf("residue resurrected a compacted command: %+v", e)
+		}
+	}
+	if err := s.Log(t.Context(), j.Claim, p.Event{ID: "c1", Agent: "w", Role: "worker", Kind: "command", Text: "rm -rf build"}); err != nil {
+		t.Fatalf("identical command replay after compaction: %v", err)
+	}
+
+	// The same IDs with different authored content stay conflicts.
+	writeOnline(t, s, "demo", "opaque", p.Event{ID: cres.ID, Project: "demo", Issue: "opaque", Agent: "w", Role: "worker", Kind: "command", Text: "rewritten", Session: cres.Session})
+	if _, err := s.LogsQuery(t.Context(), p.LogQuery{Project: "demo", Issue: "opaque"}); err == nil || !strings.Contains(err.Error(), "conflict") {
+		t.Fatalf("conflicting command residue not reported: %v", err)
+	}
+	if err := os.Remove(filepath.Join(s.logdir("demo", "opaque"), cres.ID+".json")); err != nil {
+		t.Fatal(err)
+	}
+	mconf := mres
+	mconf.Text = "another body"
+	writeOnline(t, s, "demo", "opaque", mconf)
+	if _, err := s.LogsQuery(t.Context(), p.LogQuery{Project: "demo", Issue: "opaque"}); err == nil || !strings.Contains(err.Error(), "conflict") {
+		t.Fatalf("conflicting model_in residue not reported: %v", err)
+	}
+	if err := s.Log(t.Context(), j.Claim, p.Event{ID: "c1", Agent: "w", Role: "worker", Kind: "command", Text: "rewritten"}); err == nil || !strings.Contains(err.Error(), "conflict") {
+		t.Fatalf("conflicting command replay not reported: %v", err)
+	}
 }

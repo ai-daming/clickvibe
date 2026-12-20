@@ -433,6 +433,12 @@ func verifyArchivedObject(dir, name, digest string) error {
 	}
 	f, err := os.OpenInRoot(dir, digest)
 	if err != nil {
+		// An already-compressed formal artifact verifies through its
+		// archived copy: the decompressed content must hash back too.
+		adir := dir
+		if cerr := decompressArtifact(adir, digest, io.Discard); cerr == nil {
+			return nil
+		}
 		return fmt.Errorf("object %s: no archived content %s in this task's artifact archive; a review object binds content a member published through CV_ARTIFACT_DIR, never a stated digest", name, digest)
 	}
 	defer f.Close()

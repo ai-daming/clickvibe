@@ -26,6 +26,8 @@ type mockDesk struct {
 	comments   []protocol.Comment // keyed by project/issue prefix
 	createErr  error
 	actErr     error
+	pinErr     error
+	pinned     []string
 	createHook func()
 	progressFn func(project, issue string, summary protocol.ProgressSummary, started bool)
 }
@@ -76,6 +78,18 @@ func (m *mockDesk) Create(_ context.Context, project, title, body, requestID str
 	m.created = append(m.created, issue)
 	m.createReqs = append(m.createReqs, project+"/"+requestID)
 	return issue, nil
+}
+
+// PinArtifact records the long-term keep marks the console's pin action
+// requested, honouring the configured error for the failure paths.
+func (m *mockDesk) PinArtifact(project, issue, digest string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.pinErr != nil {
+		return m.pinErr
+	}
+	m.pinned = append(m.pinned, project+"/"+issue+"/"+digest)
+	return nil
 }
 
 func (m *mockDesk) Act(_ context.Context, a protocol.Action) error {
