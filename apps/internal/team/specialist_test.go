@@ -22,20 +22,6 @@ func defNames(s *toolSession) []string {
 	return names
 }
 
-func TestDefaultProfessionalSections(t *testing.T) {
-	worker := memberInstructions(&team{}, &member{id: "w", role: "worker"})
-	if !strings.Contains(worker, "## 专业说明：通用工程师") || !strings.Contains(worker, "使用真实入口验证用户能否完成操作") {
-		t.Fatal("unbound worker misses the generic engineer default", worker)
-	}
-	review := memberInstructions(&team{}, &member{id: "review", role: "reviewer"})
-	if !strings.Contains(review, "## 专业说明：独立评审") || !strings.Contains(review, "亲自做有区分度的验证") {
-		t.Fatal("unbound reviewer misses its embedded professional spec", review)
-	}
-	if strings.Contains(memberInstructions(&team{}, &member{id: "lead", role: "lead"}), "## 专业说明") {
-		t.Fatal("lead must carry no professional section by default")
-	}
-}
-
 // TestNarrowedLeadResetPrompt: a full Lead keeps the design-reset paragraph,
 // while a Lead whose allowlist narrows cv_reset away — an allowlist written
 // before the tool existed binds unchanged — is never told the tool exists:
@@ -63,9 +49,34 @@ func TestNarrowedLeadResetPrompt(t *testing.T) {
 			t.Fatalf("the narrowed Lead keeps its other formal handoffs (%s): %s", kept, narrow)
 		}
 	}
+	tm := &team{}
+	tm.rounds = []p.Review{{
+		Decision: p.DecisionReset, Round: 1, Message: "opened", Member: "lead",
+		Head: "c1", Base: "b1", Digest: "d1",
+		Findings: []p.Finding{{ID: "F1", Severity: p.SeverityReset, Title: "retry policy contradicts idempotency"}},
+	}}
+	own := tm.resetStatus("c1", true)
+	if !strings.Contains(own, "# Design resets") || !strings.Contains(own, "F1") || !strings.Contains(own, "design-reset record") {
+		t.Fatalf("a Lead that owns cv_reset is told how to record: %s", own)
+	}
+	status := tm.resetStatus("c1", false)
+	if !strings.Contains(status, "F1") || !strings.Contains(status, "blocks every delivery") || strings.Contains(status, "design-reset record") || strings.Contains(status, "cv_reset") {
+		t.Fatalf("a statused Lead sees the standing block without the record tool: %s", status)
+	}
 }
 
 func TestSpecialistSectionReplacesDefaultAndCarriesSkills(t *testing.T) {
+	worker := memberInstructions(&team{}, &member{id: "w", role: "worker"})
+	if !strings.Contains(worker, "## 专业说明：通用工程师") || !strings.Contains(worker, "使用真实入口验证用户能否完成操作") {
+		t.Fatal("unbound worker misses the generic engineer default", worker)
+	}
+	review := memberInstructions(&team{}, &member{id: "review", role: "reviewer"})
+	if !strings.Contains(review, "## 专业说明：独立评审") || !strings.Contains(review, "亲自做有区分度的验证") {
+		t.Fatal("unbound reviewer misses its embedded professional spec", review)
+	}
+	if strings.Contains(memberInstructions(&team{}, &member{id: "lead", role: "lead"}), "## 专业说明") {
+		t.Fatal("lead must carry no professional section by default")
+	}
 	skillDir := filepath.Join(t.TempDir(), "host-skills")
 	path := filepath.Join(skillDir, "design-checklist.md")
 	if err := os.MkdirAll(skillDir, 0o700); err != nil {
@@ -92,45 +103,6 @@ func TestSpecialistSectionReplacesDefaultAndCarriesSkills(t *testing.T) {
 		if strings.Contains(text, banned) {
 			t.Fatalf("specialist section leaks or stacks %q:\n%s", banned, text)
 		}
-	}
-}
-
-func TestBindRolesValidatesRoleTools(t *testing.T) {
-	skill := filepath.Join(t.TempDir(), "skill.md")
-	if err := os.WriteFile(skill, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	comm := []string{"cv_team", "cv_talk", "cv_inbox"}
-	cases := []struct {
-		name   string
-		models p.Models
-		want   string
-	}{
-		{"unknown role", p.Models{Bindings: map[string]string{"designer": "x"}}, `binding "designer": unknown role`},
-		{"unknown reference", p.Models{Bindings: map[string]string{"worker": "ghost"}}, `binding "worker": references undefined specialist "ghost"`},
-		{"missing skill", p.Models{Specialists: []p.Specialist{{ID: "d", Skills: []string{filepath.Join(t.TempDir(), "absent.md")}}}, Bindings: map[string]string{"worker": "d"}}, "absent.md"},
-		{"strips worker handoff", p.Models{Specialists: []p.Specialist{{ID: "d", Tools: comm}}, Bindings: map[string]string{"worker": "d"}}, "cv_done"},
-		{"foreign tool", p.Models{Specialists: []p.Specialist{{ID: "d", Tools: append(comm, "cv_approve")}}, Bindings: map[string]string{"worker": "d"}}, "never offers"},
-		{"strips reviewer handoff", p.Models{Specialists: []p.Specialist{{ID: "r", Tools: []string{"cv_team", "cv_talk", "cv_inbox", "cv_changes"}}}, Bindings: map[string]string{"reviewer": "r"}}, "cv_approve"},
-		{"strips reviewer wait", p.Models{Specialists: []p.Specialist{{ID: "r", Tools: []string{"cv_team", "cv_talk", "cv_inbox", "cv_approve", "cv_changes"}}}, Bindings: map[string]string{"reviewer": "r"}}, "cv_wait"},
-		{"strips lead handoff", p.Models{Specialists: []p.Specialist{{ID: "l", Tools: []string{"cv_team", "cv_talk", "cv_inbox", "cv_stop", "cv_wait", "cv_integrate", "cv_review", "cv_needs_input", "cv_comment", "cv_no_changes"}}}, Bindings: map[string]string{"lead": "l"}}, "cv_assign"},
-	}
-	for _, tc := range cases {
-		if _, err := bindRoles(tc.models, newSkillCache()); err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Fatalf("%s: got %v, want error containing %q", tc.name, err, tc.want)
-		}
-	}
-	// A valid allowlist may name board tools and the shell fallback: the role
-	// can be offered them, and the runtime grants only what actually exists.
-	ok := p.Models{Specialists: []p.Specialist{{ID: "d", Tools: []string{
-		"cv_team", "cv_talk", "cv_inbox", "cv_done", "cv_board_read", "cv_board_post", "cv_exec",
-	}}}, Bindings: map[string]string{"worker": "d"}}
-	binds, err := bindRoles(ok, newSkillCache())
-	if err != nil {
-		t.Fatalf("bindRoles: %v", err)
-	}
-	if binds["worker"].prof == nil || binds["worker"].argv != nil || binds["lead"].prof != nil || binds["reviewer"].prof != nil {
-		t.Fatalf("wrong binding result: %+v", binds)
 	}
 }
 
@@ -176,6 +148,18 @@ func TestCrossRoleReuseAndDisplayNameCollisions(t *testing.T) {
 	rt := memberInstructions(noBoard, &member{id: "review", role: "reviewer", prof: binds["reviewer"].prof})
 	if !strings.Contains(rt, "ID thorough，版本") || !strings.Contains(rt, "以完备证据为先") || strings.Contains(rt, "通用方法论") {
 		t.Fatalf("reviewer section wrong:\n%s", rt)
+	}
+	// A valid allowlist may name board tools and the shell fallback: the role
+	// can be offered them, and the runtime grants only what actually exists.
+	ok := p.Models{Specialists: []p.Specialist{{ID: "d", Tools: []string{
+		"cv_team", "cv_talk", "cv_inbox", "cv_done", "cv_board_read", "cv_board_post", "cv_exec",
+	}}}, Bindings: map[string]string{"worker": "d"}}
+	binds, err = bindRoles(ok, newSkillCache())
+	if err != nil {
+		t.Fatalf("bindRoles: %v", err)
+	}
+	if binds["worker"].prof == nil || binds["worker"].argv != nil || binds["lead"].prof != nil || binds["reviewer"].prof != nil {
+		t.Fatalf("wrong binding result: %+v", binds)
 	}
 }
 
@@ -614,26 +598,21 @@ grep -q '独立评审' "$d.in-$n.md" && exit 6`, []string{
 func TestTeamRunBindingFailures(t *testing.T) {
 	repo := initRepo(t)
 	base := headSHA(t, repo)
+	missingRoot := t.TempDir()
 	comm := []string{"cv_team", "cv_talk", "cv_inbox"}
 	cases := []struct {
 		name   string
-		models func(dir string) p.Models
+		models p.Models
 		want   string
 	}{
-		{"unknown reference", func(string) p.Models { return p.Models{Bindings: map[string]string{"worker": "ghost"}} }, `binding "worker": references undefined specialist "ghost"`},
-		{"missing skill file", func(dir string) p.Models {
-			return p.Models{Specialists: []p.Specialist{{ID: "d", Skills: []string{filepath.Join(dir, "absent.md")}}}, Bindings: map[string]string{"worker": "d"}}
-		}, "absent.md"},
-		{"strips worker handoff", func(string) p.Models {
-			return p.Models{Specialists: []p.Specialist{{ID: "d", Tools: comm}}, Bindings: map[string]string{"worker": "d"}}
-		}, "cv_done"},
-		{"foreign tool", func(string) p.Models {
-			return p.Models{Specialists: []p.Specialist{{ID: "d", Tools: append(append([]string{}, comm...), "cv_approve")}}, Bindings: map[string]string{"worker": "d"}}
-		}, "never offers"},
-		{"strips reviewer handoff", func(string) p.Models {
-			return p.Models{Specialists: []p.Specialist{{ID: "r", Tools: []string{"cv_team", "cv_talk", "cv_inbox", "cv_changes"}}}, Bindings: map[string]string{"reviewer": "r"}}
-		}, "cv_approve"},
-		{"unknown binding role", func(string) p.Models { return p.Models{Bindings: map[string]string{"designer": "x"}} }, `binding "designer": unknown role`},
+		{"unknown role", p.Models{Bindings: map[string]string{"designer": "x"}}, `binding "designer": unknown role`},
+		{"unknown reference", p.Models{Bindings: map[string]string{"worker": "ghost"}}, `binding "worker": references undefined specialist "ghost"`},
+		{"missing skill", p.Models{Specialists: []p.Specialist{{ID: "d", Skills: []string{filepath.Join(missingRoot, "absent.md")}}}, Bindings: map[string]string{"worker": "d"}}, "absent.md"},
+		{"strips worker handoff", p.Models{Specialists: []p.Specialist{{ID: "d", Tools: comm}}, Bindings: map[string]string{"worker": "d"}}, "cv_done"},
+		{"foreign tool", p.Models{Specialists: []p.Specialist{{ID: "d", Tools: append(comm, "cv_approve")}}, Bindings: map[string]string{"worker": "d"}}, "never offers"},
+		{"strips reviewer handoff", p.Models{Specialists: []p.Specialist{{ID: "r", Tools: []string{"cv_team", "cv_talk", "cv_inbox", "cv_changes"}}}, Bindings: map[string]string{"reviewer": "r"}}, "cv_approve"},
+		{"strips reviewer wait", p.Models{Specialists: []p.Specialist{{ID: "r", Tools: []string{"cv_team", "cv_talk", "cv_inbox", "cv_approve", "cv_changes"}}}, Bindings: map[string]string{"reviewer": "r"}}, "cv_wait"},
+		{"strips lead handoff", p.Models{Specialists: []p.Specialist{{ID: "l", Tools: []string{"cv_team", "cv_talk", "cv_inbox", "cv_stop", "cv_wait", "cv_integrate", "cv_review", "cv_needs_input", "cv_comment", "cv_no_changes"}}}, Bindings: map[string]string{"lead": "l"}}, "cv_assign"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -642,11 +621,11 @@ func TestTeamRunBindingFailures(t *testing.T) {
 			job.Base = base
 			job.Branch = "clickvibe/bindfail"
 			sink := &memSink{repo: repo}
-			res, err := Run(t.Context(), job, tc.models(dir), dir, sink)
+			res, err := Run(t.Context(), job, tc.models, dir, sink)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("got %v, want error containing %q", err, tc.want)
 			}
-			if strings.Contains(err.Error(), dir) {
+			if strings.Contains(err.Error(), dir) || strings.Contains(err.Error(), missingRoot) {
 				t.Fatalf("binding diagnosis leaks the private directory: %v", err)
 			}
 			if res.Status != "" || res.Head != "" {

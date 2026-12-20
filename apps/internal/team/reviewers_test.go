@@ -349,6 +349,7 @@ func TestDesignObjectReviewWithoutCommits(t *testing.T) {
 		`{"name":"cv_needs_input","arguments":{"summary":"design reviewed, waiting for approval to build"}}`,
 	})
 	arch := fakeModelIn(t, bin, "arch", "", []string{
+		`{"name":"cv_approve","arguments":{"summary":"wrong object"}}`,
 		`{"name":"cv_approve","arguments":{"summary":"the design holds","object":"design.md"}}`,
 	})
 	sink := &recSink{memSink: memSink{repo: repo}}
@@ -386,9 +387,12 @@ func TestDesignObjectReviewWithoutCommits(t *testing.T) {
 		t.Fatalf("the record still binds the issue version it judged: %+v", rec1)
 	}
 	// The reviewer worked in its own workspace, read the shared object
-	// through cv_team as the brief says, and ran one session.
-	if n := modelTurns(&sink.memSink, "arch"); n != 1 {
-		t.Fatalf("the specialist ran one session: %d", n)
+	// through cv_team as the brief says, and corrected its rejected handoff.
+	if !sink.hasEvent("tool_error", "bound to object") {
+		t.Fatal("missing object accepted")
+	}
+	if n := modelTurns(&sink.memSink, "arch"); n != 2 {
+		t.Fatalf("expected a refusal and a corrected handoff, got %d turns", n)
 	}
 	in := promptOf(t, bin, "arch", 1)
 	if !strings.Contains(in, "Review object: design.md") || !strings.Contains(in, "cv_team") {
@@ -397,34 +401,6 @@ func TestDesignObjectReviewWithoutCommits(t *testing.T) {
 	// The lead is told a partial pass never publishes.
 	if !sink.hasEvent("note", "partial pass") {
 		t.Fatal("the lead must see that an object pass never publishes", sink.kinds())
-	}
-}
-
-// TestDesignObjectReviewHoldsReviewerToTheObject: in an object review every
-// formal decision must name the bound object, so no session can slip a
-// full-candidate approval out of a design review.
-func TestDesignObjectReviewHoldsReviewerToTheObject(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
-	j := baseJob(repo)
-	j.Base = headSHA(t, repo)
-	j.Branch = "clickvibe/object-bound"
-	j.ArtifactDir = t.TempDir()
-	lead := fakeModelIn(t, bin, "lead", `printf '%%s' "the design" > "$CV_ARTIFACT_DIR/design.md"`, []string{
-		`{"name":"cv_review","arguments":{"integrate":[],"object":"design.md","summary":"review the design"}}`,
-		`{"name":"cv_needs_input","arguments":{"summary":"unexpected"}}`,
-	})
-	review := fakeModelIn(t, bin, "review", "", []string{
-		`{"name":"cv_approve","arguments":{"summary":"approving the wrong thing"}}`,
-		`{"name":"cv_approve","arguments":{"summary":"the design holds","object":"design.md"}}`,
-	})
-	sink := &recSink{memSink: memSink{repo: repo}}
-	runOK(t, t.Context(), j, p.Models{Lead: lead, Reviewer: review, TimeoutSeconds: 30}, dir, sink)
-	if !sink.hasEvent("tool_error", "bound to object") {
-		t.Fatal("an approval without the object is refused at the tool boundary", sink.kinds())
-	}
-	rec := rounds(sink)
-	if len(rec) != 1 || rec[0].Object != "design.md" {
-		t.Fatalf("only the object-bound approval records: %+v", rec)
 	}
 }
 
@@ -471,22 +447,20 @@ func TestSpecialistSessionFailureNamesTheReviewer(t *testing.T) {
 // the whole roster, so no review ever runs on a filtered remainder; when
 // nothing is invited, no session starts and the lead keeps control.
 func TestReviewRosterValidationRejects(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
-	j := baseJob(repo)
-	j.Base = headSHA(t, repo)
-	j.Digest = "roster-invalid-digest-1"
-	j.Branch = "clickvibe/roster-invalid"
-	lead := fakeModelIn(t, bin, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"add feature"}]}}`,
-		`{"name":"cv_review","arguments":{"reviewers":[{"id":"lead"},{"id":"team"},{"id":"sec","kind":"vote"},{"id":"noscope","kind":"specialist"},{"id":"peer","specialist":"nosuch"},{"id":"dup"},{"id":"dup"}],"summary":"bad roster"}}`,
-		`{"name":"cv_needs_input","arguments":{"summary":"stop here"}}`,
-	})
-	worker := fakeModelIn(t, bin, "w", `echo x > f.txt`, []string{
-		`{"name":"cv_done","arguments":{"summary":"did it"}}`,
-	})
-	sec := fakeModelIn(t, bin, "sec", `exit 9`, nil)
-	sink := &recSink{memSink: memSink{repo: repo}}
-	runOK(t, t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: sec, TimeoutSeconds: 30}, dir, sink)
+	sink := &recSink{}
+	binds, err := bindRoles(p.Models{Reviewer: []string{"review"}}, newSkillCache())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tm := &team{rspecs: map[string]boundWorker{}, skills: newSkillCache(), binds: binds, inbox: map[string][]msg{}, sink: sink}
+	good := reviewInvite{ID: "good"}
+	if len(tm.resolveReviewers([]reviewInvite{good})) != 1 {
+		t.Fatal("valid reviewer rejected")
+	}
+	slots := tm.resolveReviewers([]reviewInvite{good, {ID: "lead"}, {ID: "team"}, {ID: "sec", Kind: "vote"}, {ID: "noscope", Kind: "specialist"}, {ID: "peer", Specialist: "nosuch"}, {ID: "dup"}, {ID: "dup"}})
+	if len(slots) != 0 {
+		t.Fatalf("partial roster: %+v", slots)
+	}
 	for _, want := range []string{
 		`rejected reviewer id "lead": reserved or unsafe`,
 		`rejected reviewer id "team": reserved or unsafe`,
@@ -500,11 +474,9 @@ func TestReviewRosterValidationRejects(t *testing.T) {
 			t.Fatal("the lead must see the roster rejection:", want, sink.kinds())
 		}
 	}
-	if n := modelTurns(&sink.memSink, "sec"); n != 0 {
-		t.Fatalf("no rejected reviewer starts a session: %d", n)
-	}
-	if len(rounds(sink)) != 0 || len(publishes(&sink.memSink)) != 0 {
-		t.Fatal("an invalid roster records nothing and publishes nothing")
+
+	if slots := tm.resolveReviewers([]reviewInvite{good, {ID: "sec", Kind: "specialist"}}); len(slots) != 0 || !sink.hasEvent("note", `rejected reviewer id "sec": a specialist review names the formal scope`) {
+		t.Fatalf("scope-less invitation: %v %v", slots, sink.events)
 	}
 }
 
@@ -633,42 +605,6 @@ func TestReviewRosterIdentityFrozen(t *testing.T) {
 	}
 }
 
-// TestReviewRosterSpecialistWithoutScopeRejects: one roster entry missing
-// its formal scope rejects the whole invitation — the valid consult is not
-// filtered out and run without the specialist it was invited with.
-func TestReviewRosterSpecialistWithoutScopeRejects(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
-	j := baseJob(repo)
-	j.Base = headSHA(t, repo)
-	j.Digest = "noscope-digest-1"
-	j.Branch = "clickvibe/roster-noscope"
-	lead := fakeModelIn(t, bin, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"add feature"}]}}`,
-		`{"name":"cv_review","arguments":{"reviewers":[{"id":"good","kind":"consult"},{"id":"sec","kind":"specialist"}],"summary":"one entry misses its formal scope"}}`,
-		`{"name":"cv_needs_input","arguments":{"summary":"stop here"}}`,
-	})
-	worker := fakeModelIn(t, bin, "w", `echo x > f.txt`, []string{
-		`{"name":"cv_done","arguments":{"summary":"did it"}}`,
-	})
-	// The consult has no model script at all: a filtered remainder would try
-	// to start a session with a missing command and fail the run, so a
-	// passing run proves nothing was invited.
-	sink := &recSink{memSink: memSink{repo: repo}}
-	runOK(t, t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: fakeModelIn(t, bin, "unused", "", nil), TimeoutSeconds: 30}, dir, sink)
-	if !sink.hasEvent("note", `rejected reviewer id "sec": a specialist review names the formal scope the delivery must satisfy`) {
-		t.Fatal("the missing formal scope is diagnosed", sink.kinds())
-	}
-	if !sink.hasEvent("note", "the whole roster is rejected") {
-		t.Fatal("the whole roster is rejected, not filtered", sink.kinds())
-	}
-	if len(rounds(sink)) != 0 || len(publishes(&sink.memSink)) != 0 {
-		t.Fatal("a rejected roster records nothing and publishes nothing")
-	}
-	if n := modelTurns(&sink.memSink, "good"); n != 0 {
-		t.Fatalf("no reviewer of a rejected roster starts a session: %d", n)
-	}
-}
-
 // TestReviewRosterStaticSpecialistBinding: a specialist reviewer invited
 // without an explicit definition runs the reviewer role's statically bound
 // definition — the invitation freezes that definition and its version, and
@@ -764,42 +700,21 @@ func TestConsultFindingsFromLiveConsultNeverGate(t *testing.T) {
 // findings it must answer, so a consult conclusion can never masquerade as
 // a delivery blocker.
 func TestConsultFindingsStayAdvisoryForReviewers(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
-	j := baseJob(repo)
-	j.Base = headSHA(t, repo)
-	j.Branch = "clickvibe/advisory-render"
-	j.Rounds = []p.Review{
+	view := []p.Review{
 		{Round: 1, Decision: "changes", Message: "formal", Reviewer: "builtin", Guidance: "g",
 			Findings: []p.Finding{{ID: "F1", Severity: "blocker", Title: "races on close"}}},
 		{Round: 2, Decision: "changes", Message: "advisory", Kind: "consult", Member: "peer", Reviewer: "peer", Guidance: "g",
 			Findings: []p.Finding{{ID: "F2", Severity: "blocker", Title: "naming"}}},
 	}
-	lead := fakeModelIn(t, bin, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"add feature"}]}}`,
-		`{"name":"cv_review","arguments":{"summary":"review"}}`,
-		`{"name":"cv_needs_input","arguments":{"summary":"unexpected"}}`,
-	})
-	worker := fakeModelIn(t, bin, "w", `echo x > f.txt`, []string{
-		`{"name":"cv_done","arguments":{"summary":"did it"}}`,
-	})
-	review := fakeModelIn(t, bin, "review", `test -f f.txt || exit 15`, []string{
-		`{"name":"cv_approve","arguments":{"summary":"ok","findings":[{"id":"F1","severity":"blocker","title":"races on close","status":"resolved","basis":"lock added"}]}}`,
-	})
-	sink := &recSink{memSink: memSink{repo: repo}}
-	r := runOK(t, t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: review, TimeoutSeconds: 30}, dir, sink)
-	if r.Status != "ready" {
-		t.Fatalf("the consult blocker must not stand in a resolved delivery: %+v %v", r, sink.kinds())
+
+	tm := &team{rounds: view}
+	formal, advisory, ok := strings.Cut(tm.previousFindings(view, "candidate"), "Advisory findings")
+	if !ok || !strings.Contains(formal, "# Previous findings") || !strings.Contains(formal, "F1") || strings.Contains(formal, "F2") || !strings.Contains(advisory, "F2") || !strings.Contains(advisory, "never gate approvals or delivery") || !strings.Contains(tm.reviewHistory(view), "[consult]") {
+		t.Fatalf("mixed findings: %s %s", formal, advisory)
 	}
-	in := promptOf(t, bin, "review", 1)
-	if !strings.Contains(in, "Advisory findings") || !strings.Contains(in, "never gate approvals or delivery") {
-		t.Fatal("consult-origin findings render as advisory context for the reviewer")
-	}
-	if !strings.Contains(in, "F1") || !strings.Contains(in, "# Previous findings") {
-		t.Fatal("the formal finding stays in the must-answer section")
-	}
-	// The full history keeps both rounds, with the consult kind visible.
-	if hist := promptOf(t, bin, "review", 1); !strings.Contains(hist, "[consult]") {
-		t.Fatal("the consult round is marked in the review history")
+	op := operation{Action: "approve", Findings: []p.Finding{{ID: "F1", Severity: "blocker", Title: "races on close", Status: "resolved", Basis: "lock added"}}}
+	if err := tm.validateReviewHandoff(&member{id: "review", role: "reviewer"}, &op); err != nil {
+		t.Fatal(err)
 	}
 }
 

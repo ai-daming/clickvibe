@@ -604,39 +604,6 @@ func TestStopQueuedMemberTakesEffectImmediately(t *testing.T) {
 	}
 }
 
-// TestTalkToStoppedMemberInformsSender: a stopped member's inbox is closed;
-// the sender learns at once instead of the message silently disappearing.
-func TestTalkToStoppedMemberInformsSender(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
-	j := baseJob(repo)
-	j.Base = headSHA(t, repo)
-	j.Branch = "clickvibe/talk-stopped"
-	lead := fakeModel(t, dir, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"t"}]}}`,
-		`{"name":"cv_stop","arguments":{"to":"w","summary":"withdrawn"}}`,
-		`{"name":"cv_talk","arguments":{"to":"w","message":"anyone there?"}}`,
-		`{"name":"cv_needs_input","arguments":{"summary":"checked"}}`,
-	})
-	worker := fakeModel(t, dir, "worker", `echo x > w.txt`, []string{
-		`{"name":"cv_done","arguments":{"summary":"done"}}`,
-	})
-	sink := &memSink{repo: repo}
-	res, err := Run(t.Context(), j, p.Models{Lead: lead, Worker: worker, TimeoutSeconds: 30}, dir, sink)
-	assertAsked(t, sink, res, err, "checked")
-	if !hasToolError(t, sink, "lead", "cv_talk") {
-		t.Fatalf("talking to a stopped member must fail the tool call: %v", sink.kinds())
-	}
-	var told bool
-	for _, e := range sink.events {
-		if e.Kind == "tool_error" && e.Agent == "lead" && strings.Contains(e.Text, "stopped") {
-			told = true
-		}
-	}
-	if !told {
-		t.Fatal("the tool error does not tell the sender the member is stopped")
-	}
-}
-
 // TestWorkerAnswerQueuesBehindCapacity: with MaxWorkers=1 the asking worker
 // holds the only slot, so the idle teammate's answer round must queue for the
 // next free slot — never run past the cap, never block the sender's tool

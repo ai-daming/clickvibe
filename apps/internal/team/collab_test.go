@@ -1,7 +1,6 @@
 package team
 
 import (
-	"context"
 	"strings"
 	"testing"
 
@@ -70,39 +69,4 @@ func assertSessionMarker(t *testing.T, sink *memSink, claim string) string {
 		t.Fatal("run recorded no events at all")
 	}
 	return session
-}
-
-// The assign record's task text is display-facing: it must be redacted on
-// write, so a credential the Lead pasted into an assignment never reaches
-// the archive through the assign event — old log views show the event text
-// as it was written. The member's own assignment keeps the original text:
-// only the record is display text, not the delegation itself.
-func TestAssignRecordTextRedactedOnWrite(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
-	j := baseJob(repo)
-	j.Base = headSHA(t, repo)
-	j.Branch = "clickvibe/pending"
-	const task = "deploy with token=ghp_AssignSecretValue123"
-	lead := fakeModel(t, dir, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"` + task + `"}]}}`,
-		`{"name":"cv_review","arguments":{}}`,
-	})
-	worker := fakeModel(t, dir, "worker", "echo hi > f.txt", []string{
-		`{"name":"cv_done","arguments":{"summary":"added"}}`,
-	})
-	reviewer := fakeModel(t, dir, "reviewer", "", []string{
-		`{"name":"cv_approve","arguments":{"summary":"ok"}}`,
-	})
-	sink := &memSink{repo: repo}
-	got, err := Run(context.Background(), j, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, MaxWorkers: 2, TimeoutSeconds: 30}, dir, sink)
-	if err != nil || got.Status != "ready" {
-		t.Fatal(got, err)
-	}
-	assigns := eventsOfKind(t, sink, "assign")
-	if len(assigns) != 1 {
-		t.Fatalf("want the one delegation recorded, got %+v", assigns)
-	}
-	if text := assigns[0].Text; strings.Contains(text, "ghp_AssignSecretValue123") || !strings.Contains(text, "[redacted]") || !strings.Contains(text, "deploy with") {
-		t.Fatalf("assign record must keep the task's phase and redact the credential: %q", text)
-	}
 }

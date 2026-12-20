@@ -514,27 +514,6 @@ func TestResetLeadOpensNewFindingBeforeAnyCommit(t *testing.T) {
 	}
 }
 
-// TestResetStatusNamesRecordOnlyWhenOwned: the standing view always shows
-// the open reset and its delivery block; the design-reset record is named
-// only to a Lead that owns cv_reset, so a narrowed allowlist is never told
-// the tool is available.
-func TestResetStatusNamesRecordOnlyWhenOwned(t *testing.T) {
-	tm := &team{}
-	tm.rounds = []p.Review{{
-		Decision: p.DecisionReset, Round: 1, Message: "opened", Member: "lead",
-		Head: "c1", Base: "b1", Digest: "d1",
-		Findings: []p.Finding{{ID: "F1", Severity: p.SeverityReset, Title: "retry policy contradicts idempotency"}},
-	}}
-	own := tm.resetStatus("c1", true)
-	if !strings.Contains(own, "# Design resets") || !strings.Contains(own, "F1") || !strings.Contains(own, "design-reset record") {
-		t.Fatalf("a Lead that owns cv_reset is told how to record: %s", own)
-	}
-	narrow := tm.resetStatus("c1", false)
-	if !strings.Contains(narrow, "F1") || !strings.Contains(narrow, "blocks every delivery") || strings.Contains(narrow, "design-reset record") || strings.Contains(narrow, "cv_reset") {
-		t.Fatalf("a narrowed Lead sees the standing block without the record tool: %s", narrow)
-	}
-}
-
 // failResetWrite fails exactly the design-reset record write, so the
 // record's outcome on the Server stays unknown while the run continues.
 type failResetWrite struct {

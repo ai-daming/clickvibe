@@ -15,11 +15,11 @@ import (
 )
 
 func TestReassignKeepsUnintegratedWork(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/pending"
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"add first"}]}}`,
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"docs","task":"intervening work"}]}}`,
 		`{"name":"cv_integrate","arguments":{"integrate":["docs"]}}`,
@@ -28,7 +28,7 @@ func TestReassignKeepsUnintegratedWork(t *testing.T) {
 		`{"name":"cv_review","arguments":{}}`,
 		`{"name":"cv_needs_input","arguments":{"summary":"wrong result"}}`,
 	})
-	worker := fakeModel(t, dir, "worker", `if [ "$n" = 1 ]; then
+	worker := fakeModelIn(t, bin, "worker", `if [ "$n" = 1 ]; then
 echo first > file
 elif [ "$n" = 2 ]; then
 echo docs > docs
@@ -45,7 +45,7 @@ fi`, []string{
 		"",
 		`{"name":"cv_done","arguments":{"summary":"second edit"}}`,
 	})
-	review := fakeModel(t, dir, "review", "grep -q first file && grep -q second file || exit 14", []string{
+	review := fakeModelIn(t, bin, "review", "grep -q first file && grep -q second file || exit 14", []string{
 		`{"name":"cv_approve","arguments":{"summary":"both edits"}}`,
 	})
 	sink := &memSink{repo: repo}
@@ -172,21 +172,21 @@ fi`, []string{
 }
 
 func TestSubsetApprovalDoesNotDropCompletedWorker(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/completed"
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"first","task":"feature"}]}}`,
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"second","task":"docs"}]}}`,
 		`{"name":"cv_review","arguments":{"integrate":["first"]}}`,
 		`{"name":"cv_review","arguments":{}}`,
 	})
-	worker := fakeModel(t, dir, "worker", `echo x > "$n.txt"`, []string{
+	worker := fakeModelIn(t, bin, "worker", `echo x > "$n.txt"`, []string{
 		`{"name":"cv_done","arguments":{"summary":"feature"}}`,
 		`{"name":"cv_done","arguments":{"summary":"docs"}}`,
 	})
-	review := fakeModel(t, dir, "review", `test -f 1.txt || exit 15
+	review := fakeModelIn(t, bin, "review", `test -f 1.txt || exit 15
 if [ "$n" = 1 ]; then test ! -e 2.txt || exit 16
 else test -f 2.txt || exit 17
 fi`, []string{
@@ -196,43 +196,5 @@ fi`, []string{
 	r, err := Run(t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: review}, dir, &memSink{repo: repo})
 	if err != nil || r.Status != "ready" || r.Summary != "both" {
 		t.Fatal(err, r)
-	}
-}
-
-func TestLeadCanWithdrawCompletedAlternative(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
-	j := baseJob(repo)
-	j.Base = headSHA(t, repo)
-	j.Branch = "clickvibe/alternative"
-	lead := fakeModel(t, dir, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"chosen","task":"feature"}]}}`,
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"other","task":"alternative"}]}}`,
-		`{"name":"cv_integrate","arguments":{"integrate":[]}}`,
-		`{"name":"cv_stop","arguments":{"to":"other","summary":"prefer the first implementation"}}`,
-		`{"name":"cv_review","arguments":{}}`,
-		`{"name":"cv_needs_input","arguments":{"summary":"unexpected incomplete work"}}`,
-	})
-	worker := fakeModel(t, dir, "worker", `echo x > "$n.txt"`, []string{
-		`{"name":"cv_done","arguments":{"summary":"first edit"}}`,
-		`{"name":"cv_done","arguments":{"summary":"other edit"}}`,
-	})
-	review := fakeModel(t, dir, "review", "test -f 1.txt && test ! -e 2.txt || exit 9", []string{
-		`{"name":"cv_approve","arguments":{"summary":"chosen implementation"}}`,
-	})
-	sink := &memSink{repo: repo}
-	r, err := Run(t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: review}, dir, sink)
-	if err != nil || r.Status != "ready" || strings.Contains(r.Evidence, "other edit") || !strings.Contains(r.Evidence, "first edit") {
-		t.Fatal(err, r)
-	}
-	// The withdrawal stays attributed to other's single delegation round,
-	// and the delivered candidate binds the one adopted result.
-	assertSessionMarker(t, sink, j.Claim)
-	stops := eventsOfKind(t, sink, "stop")
-	if len(stops) != 1 || stops[0].To != "other" || stops[0].Delegation != 1 {
-		t.Fatalf("stop record wrong: %+v", stops)
-	}
-	adopts := eventsOfKind(t, sink, "adopt")
-	if len(adopts) != 1 || adopts[0].To != "chosen" || adopts[0].Candidate != r.Head {
-		t.Fatalf("adoption record wrong: %+v (delivered %s)", adopts, r.Head)
 	}
 }

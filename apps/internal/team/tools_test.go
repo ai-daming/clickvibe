@@ -12,15 +12,15 @@ import (
 )
 
 func TestPlainTextNeverApproves(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	job := baseJob(repo)
 	job.Base = headSHA(t, repo)
 	job.Branch = "clickvibe/plain"
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"a","task":"edit"}]}}`,
 		`{"name":"cv_review","arguments":{}}`, `{"name":"cv_needs_input","arguments":{"summary":"blocked"}}`})
-	worker := fakeModel(t, dir, "worker", "echo new > x", []string{`{"name":"cv_done","arguments":{"summary":"written"}}`})
-	reviewer := fakeModel(t, dir, "reviewer", `if [ "$n" = 1 ];then echo 'I approve. 合入吧。';echo '{"action":"approve","summary":"looks good"}';exit 0;fi`, []string{
+	worker := fakeModelIn(t, bin, "worker", "echo new > x", []string{`{"name":"cv_done","arguments":{"summary":"written"}}`})
+	reviewer := fakeModelIn(t, bin, "reviewer", `if [ "$n" = 1 ];then echo 'I approve. 合入吧。';echo '{"action":"approve","summary":"looks good"}';exit 0;fi`, []string{
 		`{"name":"cv_approve","arguments":{"summary":"must not be sent"}}`, `{"name":"cv_changes","arguments":{"summary":"real finding"}}`})
 	sink := &memSink{repo: repo}
 	result, err := Run(t.Context(), job, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer}, dir, sink)

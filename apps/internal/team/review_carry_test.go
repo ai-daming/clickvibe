@@ -44,30 +44,35 @@ func modelTurns(s *memSink, agent string) int {
 // approval of the unchanged candidate. The configured checks run once, the
 // reviewer judges once, and no worker is re-dispatched.
 func TestCarryApprovalAvoidsRework(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
-	j.Branch = "clickvibe/carry-progress"
-	lead := fakeModel(t, dir, "lead", "", []string{
+	j.Branch = "clickvibe/carry-blocked"
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"add feature"}]}}`,
 		`{"name":"cv_review","arguments":{}}`,
 		`{"name":"cv_review","arguments":{"carry":true}}`,
+		`{"name":"cv_review","arguments":{"carry":true}}`,
 	})
-	worker := fakeModel(t, dir, "w", `echo x > f.txt`, []string{
+	worker := fakeModelIn(t, bin, "w", `echo x > f.txt`, []string{
 		`{"name":"cv_done","arguments":{"summary":"did it"}}`,
 	})
-	review := fakeModel(t, dir, "review", `test -f f.txt || exit 15`, []string{
+	review := fakeModelIn(t, bin, "review", `test -f f.txt || exit 15`, []string{
 		`{"name":"cv_approve","arguments":{"summary":"ok"}}`,
 	})
-	var sink *memSink
-	sink = &memSink{repo: repo, onRead: func(n int) {
-		if n == 3 { // the approve gate (after the turn-start reads): a pure progress inquiry lands
+	records := &recSink{memSink: memSink{repo: repo}}
+	sink := &records.memSink
+	sink.onRead = func(n int) {
+		switch n {
+		case 3: // the approve gate (after the turn-start reads): a pure progress inquiry lands
 			sink.comments = append(sink.comments, p.Comment{ID: "c-user-1", Role: "user", Author: "pm", Text: "how is it going?"})
+		case 5: // the carried approval's own gate: one more comment just landed
+			sink.comments = append(sink.comments, p.Comment{ID: "c-user-2", Role: "user", Author: "pm", Text: "any failing checks left?"})
 		}
-	}}
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	r, e := Run(ctx, j, p.Models{Lead: lead, Worker: worker, Reviewer: review, TimeoutSeconds: 30}, dir, sink)
+	r, e := Run(ctx, j, p.Models{Lead: lead, Worker: worker, Reviewer: review, TimeoutSeconds: 30}, dir, records)
 	if e != nil || r.Status != "ready" || r.Head == "" {
 		t.Fatal(e, r)
 	}
@@ -91,6 +96,16 @@ func TestCarryApprovalAvoidsRework(t *testing.T) {
 	}
 	if !strings.Contains(r.Evidence, "reviewer: ok") || !strings.Contains(r.Evidence, "check 0 passed") {
 		t.Fatalf("the carried round keeps its real evidence: %s", r.Evidence)
+	}
+	if n := countEvents(sink, "note", "not published"); n != 2 {
+		t.Fatalf("expected both comments to block delivery: %v", sink.kinds())
+	}
+	rec := rounds(records)
+	if len(rec) != 1 || rec[0].Round != 1 {
+		t.Fatalf("the carry repeats the original round's record: %+v", rec)
+	}
+	if r.Review.Round != 1 || r.Review.Message != "ok" {
+		t.Fatalf("the published review is the original record: %+v", r.Review)
 	}
 }
 
@@ -165,7 +180,7 @@ echo 'I finished this turn.'
 // not revive it. The restored version gets a fresh independent review, and
 // the checks of the byte-identical version are reused.
 func TestCarryDoesNotReviveAfterVersionRestore(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/carry-restore"
@@ -182,16 +197,16 @@ func TestCarryDoesNotReviveAfterVersionRestore(t *testing.T) {
 			sink.comments = append(sink.comments, p.Comment{ID: "c-user-1", Role: "user", Author: "pm", Text: "how is it going?"})
 		}
 	}
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"add feature"}]}}`,
 		`{"name":"cv_review","arguments":{}}`,
 		`{"name":"cv_review","arguments":{"carry":true}}`, // refused: the edit just landed
 		`{"name":"cv_review","arguments":{"carry":true}}`, // the restored text must not revive the approval
 	})
-	worker := fakeModel(t, dir, "w", `echo x > f.txt`, []string{
+	worker := fakeModelIn(t, bin, "w", `echo x > f.txt`, []string{
 		`{"name":"cv_done","arguments":{"summary":"did it"}}`,
 	})
-	review := fakeModel(t, dir, "review", `test -f f.txt || exit 15`, []string{
+	review := fakeModelIn(t, bin, "review", `test -f f.txt || exit 15`, []string{
 		`{"name":"cv_approve","arguments":{"summary":"ok"}}`,
 		`{"name":"cv_approve","arguments":{"summary":"restored version re-reviewed"}}`,
 	})
@@ -223,11 +238,11 @@ func TestCarryDoesNotReviveAfterVersionRestore(t *testing.T) {
 // cv_assign and cv_review carry a spec, so the plan rides on re-assignments
 // whose reworked commits are withdrawn again before the carry.
 func TestCarryDoesNotReviveAfterSpecRestore(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/carry-spec-restore"
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"add feature"}]}}`,
 		`{"name":"cv_review","arguments":{"spec":"plan v1"}}`,
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"same feature"}],"spec":"plan v2"}}`,
@@ -236,12 +251,12 @@ func TestCarryDoesNotReviveAfterSpecRestore(t *testing.T) {
 		`{"name":"cv_stop","arguments":{"to":"w","summary":"withdraw again"}}`,
 		`{"name":"cv_review","arguments":{"carry":true}}`,
 	})
-	worker := fakeModel(t, dir, "w", `echo x > f.txt`, []string{
+	worker := fakeModelIn(t, bin, "w", `echo x > f.txt`, []string{
 		`{"name":"cv_done","arguments":{"summary":"did it"}}`,
 		`{"name":"cv_done","arguments":{"summary":"did it"}}`,
 		`{"name":"cv_done","arguments":{"summary":"did it"}}`,
 	})
-	review := fakeModel(t, dir, "review", `test -f f.txt || exit 15`, []string{
+	review := fakeModelIn(t, bin, "review", `test -f f.txt || exit 15`, []string{
 		`{"name":"cv_approve","arguments":{"summary":"ok"}}`,
 		`{"name":"cv_approve","arguments":{"summary":"re-reviewed with the restored plan"}}`,
 	})
@@ -301,11 +316,11 @@ func TestCheckSetDistinguishesCheckGrouping(t *testing.T) {
 // that already passed on it are not re-run, while the Reviewer re-judges
 // with the adopted evidence and the earlier wait finding.
 func TestAdoptedEvidenceReusesPassedChecks(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/adopted-evidence"
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"add feature"}]}}`,
 		`{"name":"cv_review","arguments":{"summary":"first review"}}`,
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"qa","task":"verify on real hardware"}]}}`,
@@ -314,16 +329,21 @@ func TestAdoptedEvidenceReusesPassedChecks(t *testing.T) {
 	})
 	// dev and qa share one model script and run strictly in sequence: dev is
 	// waited for before the first review, qa is assigned only afterwards.
-	worker := fakeModel(t, dir, "worker", `if [ "$n" = 1 ]; then echo code > dev.txt
+	worker := fakeModelIn(t, bin, "worker", `if [ "$n" = 1 ]; then echo code > dev.txt
 fi`, []string{
 		`{"name":"cv_done","arguments":{"summary":"feature done"}}`,
 		`{"name":"cv_done","arguments":{"summary":"hardware log: bench 10x, all green"}}`,
 	})
-	review := fakeModel(t, dir, "review", `test -f dev.txt || exit 21`, []string{
+	review := fakeModelIn(t, bin, "review", `test -f dev.txt || exit 21`, []string{
 		`{"name":"cv_wait","arguments":{"summary":"need the runtime log"}}`,
 		`{"name":"cv_approve","arguments":{"summary":"log confirms"}}`,
 	})
 	sink := &memSink{repo: repo}
+	sink.onRead = func(n int) {
+		if n == 3 {
+			sink.comments = append(sink.comments, p.Comment{ID: "user-log", Role: "user", Text: "manual benchmark: 10x"})
+		}
+	}
 	r, e := Run(t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: review, TimeoutSeconds: 30}, dir, sink)
 	if e != nil || r.Status != "ready" {
 		t.Fatal(e, r)
@@ -338,7 +358,7 @@ fi`, []string{
 		t.Fatalf("the Reviewer must re-judge with the new evidence: %d reviewer sessions", n)
 	}
 	in2 := reviewerInput(t, review[0], 2)
-	if !strings.Contains(in2, "hardware log: bench 10x, all green") || !strings.Contains(in2, "wait: need the runtime log") {
+	if !strings.Contains(in2, "manual benchmark: 10x") || !strings.Contains(in2, "hardware log: bench 10x, all green") || !strings.Contains(in2, "wait: need the runtime log") {
 		t.Fatalf("the re-review must carry the adopted evidence and the earlier finding: %s", in2)
 	}
 	if len(publishes(sink)) != 1 || !strings.Contains(r.Evidence, "log confirms") {
@@ -351,23 +371,23 @@ fi`, []string{
 // matching approval and the full review runs: checks again on the new
 // candidate and a fresh independent judgment.
 func TestCarryRefusedForChangedWork(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/carry-refused"
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"add feature"}]}}`,
 		`{"name":"cv_review","arguments":{}}`,
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"also update the docs"}]}}`,
 		`{"name":"cv_review","arguments":{"carry":true}}`,
 	})
-	worker := fakeModel(t, dir, "w", `if [ "$n" = 1 ]; then echo x > f.txt
+	worker := fakeModelIn(t, bin, "w", `if [ "$n" = 1 ]; then echo x > f.txt
 else echo docs >> f.txt
 fi`, []string{
 		`{"name":"cv_done","arguments":{"summary":"did it"}}`,
 		`{"name":"cv_done","arguments":{"summary":"docs added"}}`,
 	})
-	review := fakeModel(t, dir, "review", `if [ "$n" = 2 ]; then
+	review := fakeModelIn(t, bin, "review", `if [ "$n" = 2 ]; then
   grep -q docs f.txt || exit 15
 fi`, []string{
 		`{"name":"cv_approve","arguments":{"summary":"ok"}}`,
@@ -395,54 +415,8 @@ fi`, []string{
 	if len(publishes(sink)) != 1 || !strings.Contains(r.Evidence, "docs verified") {
 		t.Fatal("expected one publish of the reworked candidate", sink.kinds(), r.Evidence)
 	}
-}
-
-// TestSupplementEvidenceReusesPassedChecks: the reviewer waits for missing
-// evidence; the human supplies it as a comment and the Lead re-requests
-// review of the same candidate. The re-review reads the new evidence and
-// re-judges, but the checks that already passed on the same candidate at
-// the same baseline and issue version are not mechanically re-run.
-func TestSupplementEvidenceReusesPassedChecks(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
-	j := baseJob(repo)
-	j.Base = headSHA(t, repo)
-	j.Branch = "clickvibe/supplement-evidence"
-	lead := fakeModel(t, dir, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"add feature"}]}}`,
-		`{"name":"cv_review","arguments":{"summary":"first review"}}`,
-		`{"name":"cv_review","arguments":{"summary":"the human supplied the bench log: bench: 10x"}}`,
-	})
-	worker := fakeModel(t, dir, "w", `echo x > f.txt`, []string{
-		`{"name":"cv_done","arguments":{"summary":"did it"}}`,
-	})
-	review := fakeModel(t, dir, "review", `if [ "$n" = 2 ]; then
-  grep -q "bench: 10x" "$d.in-2.md" || exit 15
-fi`, []string{
-		`{"name":"cv_wait","arguments":{"summary":"need the benchmark log"}}`,
-		`{"name":"cv_approve","arguments":{"summary":"log confirms"}}`,
-	})
-	var sink *memSink
-	sink = &memSink{repo: repo, onRead: func(n int) {
-		if n == 3 { // the lead's next turn-start read: the human supplies the evidence
-			sink.comments = append(sink.comments, p.Comment{ID: "c-user-1", Role: "user", Author: "pm", Text: "bench: 10x"})
-		}
-	}}
-	r, e := Run(t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: review, TimeoutSeconds: 30}, dir, sink)
-	if e != nil || r.Status != "ready" {
-		t.Fatal(e, r)
-	}
-	if n := countEvents(sink, "check", "passed"); n != 1 {
-		t.Fatalf("the same candidate must not re-run its passed checks: %d check rounds", n)
-	}
-	if n := modelTurns(sink, "review"); n != 2 {
-		t.Fatalf("supplementary evidence still needs an independent judgment: %d reviewer sessions", n)
-	}
-	in2 := reviewerInput(t, review[0], 2)
-	if !strings.Contains(in2, "bench: 10x") || !strings.Contains(in2, "wait: need the benchmark log") {
-		t.Fatalf("the re-review must read the new evidence and the earlier finding: %s", in2)
-	}
-	if len(publishes(sink)) != 1 || !strings.Contains(r.Evidence, "log confirms") {
-		t.Fatal("expected one publish after the supplement", sink.kinds(), r.Evidence)
+	if !sink.hasEvent("note", "New human comments arrived during review") || !sink.hasEvent("note", "not published") {
+		t.Fatalf("new request did not stop publication: %v", sink.kinds())
 	}
 }
 
@@ -452,7 +426,7 @@ fi`, []string{
 // matches the new version: the full review binds the delivered result to
 // the current requirements.
 func TestCarryCannotBypassIssueChange(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/carry-issue-change"
@@ -467,16 +441,16 @@ func TestCarryCannotBypassIssueChange(t *testing.T) {
 			sink.issue = &edited
 		}
 	}
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"add feature"}]}}`,
 		`{"name":"cv_review","arguments":{}}`,
 		`{"name":"cv_review","arguments":{"carry":true}}`,
 		`{"name":"cv_review","arguments":{"carry":true}}`,
 	})
-	worker := fakeModel(t, dir, "w", `echo x > f.txt`, []string{
+	worker := fakeModelIn(t, bin, "w", `echo x > f.txt`, []string{
 		`{"name":"cv_done","arguments":{"summary":"did it"}}`,
 	})
-	review := fakeModel(t, dir, "review", `test -f f.txt || exit 15`, []string{
+	review := fakeModelIn(t, bin, "review", `test -f f.txt || exit 15`, []string{
 		`{"name":"cv_approve","arguments":{"summary":"ok"}}`,
 		`{"name":"cv_approve","arguments":{"summary":"re-reviewed against the edited issue"}}`,
 	})
@@ -506,20 +480,20 @@ func TestCarryCannotBypassIssueChange(t *testing.T) {
 // candidate. The later judgment voids the standing approval: carry=true
 // finds nothing to carry and a fresh review decides.
 func TestCarryCannotOverrideLaterChanges(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/carry-vs-changes"
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"add feature"}]}}`,
 		`{"name":"cv_review","arguments":{}}`,
 		`{"name":"cv_review","arguments":{}}`,
 		`{"name":"cv_review","arguments":{"carry":true}}`,
 	})
-	worker := fakeModel(t, dir, "w", `echo x > f.txt`, []string{
+	worker := fakeModelIn(t, bin, "w", `echo x > f.txt`, []string{
 		`{"name":"cv_done","arguments":{"summary":"did it"}}`,
 	})
-	review := fakeModel(t, dir, "review", `test -f f.txt || exit 15`, []string{
+	review := fakeModelIn(t, bin, "review", `test -f f.txt || exit 15`, []string{
 		`{"name":"cv_approve","arguments":{"summary":"ok"}}`,
 		`{"name":"cv_changes","arguments":{"summary":"handle the race"}}`,
 		`{"name":"cv_approve","arguments":{"summary":"race addressed"}}`,
@@ -545,52 +519,5 @@ func TestCarryCannotOverrideLaterChanges(t *testing.T) {
 	}
 	if len(publishes(sink)) != 1 || !strings.Contains(r.Evidence, "race addressed") {
 		t.Fatal("expected one publish from the fresh review", sink.kinds(), r.Evidence)
-	}
-}
-
-// TestCarryBlockedByUnreadComment: another comment lands during the carry
-// itself. The publish gate still refuses to publish over unseen input, and
-// the next carry — after the Lead digested it — publishes once.
-func TestCarryBlockedByUnreadComment(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
-	j := baseJob(repo)
-	j.Base = headSHA(t, repo)
-	j.Branch = "clickvibe/carry-blocked"
-	lead := fakeModel(t, dir, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"add feature"}]}}`,
-		`{"name":"cv_review","arguments":{}}`,
-		`{"name":"cv_review","arguments":{"carry":true}}`,
-		`{"name":"cv_review","arguments":{"carry":true}}`,
-	})
-	worker := fakeModel(t, dir, "w", `echo x > f.txt`, []string{
-		`{"name":"cv_done","arguments":{"summary":"did it"}}`,
-	})
-	review := fakeModel(t, dir, "review", `test -f f.txt || exit 15`, []string{
-		`{"name":"cv_approve","arguments":{"summary":"ok"}}`,
-	})
-	var sink *memSink
-	sink = &memSink{repo: repo, onRead: func(n int) {
-		switch n {
-		case 3: // the approve gate (after the turn-start reads): a pure progress inquiry lands
-			sink.comments = append(sink.comments, p.Comment{ID: "c-user-1", Role: "user", Author: "pm", Text: "how is it going?"})
-		case 5: // the carried approval's own gate: one more comment just landed
-			sink.comments = append(sink.comments, p.Comment{ID: "c-user-2", Role: "user", Author: "pm", Text: "any failing checks left?"})
-		}
-	}}
-	r, e := Run(t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: review, TimeoutSeconds: 30}, dir, sink)
-	if e != nil || r.Status != "ready" || r.Head == "" {
-		t.Fatal(e, r)
-	}
-	if n := countEvents(sink, "note", "not published"); n != 2 {
-		t.Fatalf("both unread arrivals must stop the publish: %d gate notes", n)
-	}
-	if len(publishes(sink)) != 1 {
-		t.Fatal("expected exactly one publish", sink.kinds())
-	}
-	if n := countEvents(sink, "check", "passed"); n != 1 {
-		t.Fatalf("carrying must not re-run checks: %d check rounds", n)
-	}
-	if n := modelTurns(sink, "review"); n != 1 {
-		t.Fatalf("carrying must not restart the review: %d reviewer sessions", n)
 	}
 }
