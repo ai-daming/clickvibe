@@ -178,6 +178,7 @@ func (s *Server) pauseWait(ctx context.Context, pr p.Project, i p.Issue, d *deci
 		// a re-claim, may resolve it.
 		x.Pending = ""
 	}
+	defer s.progressOnSave(pr.Name, i, d, d.revision)
 	laneClear(d)
 	d.Wait = w
 	d.Hold = "paused"

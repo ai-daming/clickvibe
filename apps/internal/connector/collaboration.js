@@ -101,7 +101,7 @@
     return true;
   }
 
-  function mount(card, it) {
+  function mount(card, it, onReport) {
     if (current) current.dispose(); // 重新挂载先完整卸载前一张
     var key = it.project + '#' + it.issue.id;
     card.dataset.collabKey = key;
@@ -186,6 +186,7 @@
        未知，等待用户重试；绝不留下过期的绿色判定。 */
     function clearStale(msg) {
       lastReport = null;
+      if (onReport) onReport(null);
       body.textContent = '';
       body.appendChild(el('div', 'warnline', msg));
     }
@@ -310,6 +311,7 @@
         }
         lastReport = rep;
         render(rep, body);
+        if (onReport) onReport(rep);
         if (rep.active_session) ensureStream();
         else { closeStream(); degraded = ''; } // 新租约可重新连接
         setMode();
@@ -865,6 +867,7 @@
 
   CV.collab = {
     mount: mount,
+    makeDetails: makeDetails,
     /* console.js 在清空工单详情（项目切换、刷新、工单关闭）时同步调用。 */
     unmount: function () { if (current) current.dispose(); },
   };

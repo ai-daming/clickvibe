@@ -635,6 +635,8 @@ type Item struct {
 	// explicit accept or reject; nil when none is pending.
 	Proposal *Proposal `json:"proposal,omitempty"`
 
+	Progress *ProgressSummary `json:"progress,omitempty"`
+
 	// The configured destination for delivery notices. PR.Base is a commit.
 	TargetBranch string `json:"-"`
 }

@@ -116,6 +116,7 @@ func (s *Server) setQuestion(key, answered, question string) {
 		return
 	}
 	l.QuestionID = question
+	s.progressChanged(l.Job.Project.Name, l.Job.Issue, false)
 	// The comment has already been delivered. Never invite a duplicate write
 	// on a display failure. The next heartbeat persists the same lease again.
 	if err := s.persist(l); err != nil {
@@ -179,6 +180,7 @@ func (s *Server) started(key string) error {
 	}
 	*l = n
 	it := p.Item{Project: l.Job.Project.Name, Issue: l.Job.Issue, Status: "running"}
+	s.progressChanged(it.Project, it.Issue, true)
 	s.announce(key, "start", it, "✅ Team 已领取 Issue #"+it.Issue.ID+"，开始干活了。")
 	return nil
 }

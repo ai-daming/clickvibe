@@ -90,7 +90,8 @@ func (h *feishuHub) sendActions(ctx context.Context, root, key string, item prot
 	if owner == "" {
 		return nil
 	}
-	return h.cli.sendCard(ctx, root, key+"/actions", card)
+	_, err := h.cli.sendCard(ctx, root, key+"/actions", card)
+	return err
 }
 
 // cardOwnerLocked returns the owner identity of the original (non-reused)

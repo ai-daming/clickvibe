@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
 // confirmRecord keeps the outcome of one draft version confirmation so a
@@ -34,6 +36,19 @@ type conversation struct {
 	Drafts      []draft               `json:"drafts"`
 	Confirms    map[int]confirmRecord `json:"confirms"`
 	NextVersion int                   `json:"next_version"`
+	// ProgressCardID is the Feishu message id of the single progress status
+	// card in the original topic; empty means no card was ever sent, so the
+	// first progress tick after a restart cannot duplicate it. The reserved
+	// sentinel "-" is persisted before the first POST and replaced by the
+	// echoed message id, so an unknown outcome never reposts either.
+	ProgressCardID string `json:"progress_card_id,omitempty"`
+	// Runtime-only progress attempt bookkeeping (never persisted): progLast
+	// and progAt drive the identical-summary skip and the 30s same-stage
+	// throttle; progFailed suppresses same-stage retries until the stage or
+	// the NeedsAction flag changes.
+	progLast   protocol.ProgressSummary `json:"-"`
+	progAt     time.Time                `json:"-"`
+	progFailed bool                     `json:"-"`
 	// Confirmable is the one draft version a new user message has not yet
 	// invalidated; 0 means no confirmable draft. busy is runtime-only.
 	Confirmable int           `json:"confirmable"`

@@ -106,6 +106,7 @@ call '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_no_chan
 		resp := get("/api/logs/collaboration" + query)
 		var report struct {
 			Snapshot    *p.TeamSnapshot
+			Progress    *p.ProgressSummary
 			LatestEvent struct{ Kind string } `json:"latest_event"`
 		}
 		err := json.NewDecoder(resp.Body).Decode(&report)
@@ -123,6 +124,16 @@ call '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_no_chan
 		m := s.Members[0]
 		if m.ID != "lead" || m.State != "running" || !m.ToolActive || m.Activity != "curl" || m.ElapsedSeconds <= 0 || m.ContextBytes <= 0 {
 			t.Fatalf("unexpected active member: %+v", m)
+		}
+		if report.Progress == nil || report.Progress.NeedsAction || report.Progress.Stage == "" ||
+			!strings.Contains(report.Progress.Pulse, "最近活跃") || strings.Contains(report.Progress.Pulse, "未知") {
+			t.Fatalf("missing business pulse for the active tool: %+v", report.Progress)
+		}
+		business := report.Progress.Stage + report.Progress.Pulse
+		for _, hidden := range []string{"curl", "private-canary", job.Claim, job.Branch, job.Head, "console-key", "exec-key"} {
+			if hidden != "" && strings.Contains(business, hidden) {
+				t.Fatalf("engineering data in progress summary: %s", business)
+			}
 		}
 		close(release)
 		<-done

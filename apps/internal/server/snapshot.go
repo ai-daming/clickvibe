@@ -90,8 +90,11 @@ func (s *Server) setSnapshot(key string, body io.Reader, token, password string)
 		s.leases.Unlock()
 		return
 	}
-	l.snapshot = &snap
-	project, issue := l.Job.Project.Name, l.Job.Issue.ID
+	l.snapshot, l.observed = &snap, s.now()
+	if l.Started {
+		s.progressChanged(l.Job.Project.Name, l.Job.Issue, true)
+	} else {
+		s.notifyEvents(l.Job.Project.Name, l.Job.Issue.ID)
+	}
 	s.leases.Unlock()
-	s.notifyEvents(project, issue)
 }

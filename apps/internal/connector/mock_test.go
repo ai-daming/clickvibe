@@ -27,6 +27,7 @@ type mockDesk struct {
 	createErr  error
 	actErr     error
 	createHook func()
+	progressFn func(project, issue string, summary protocol.ProgressSummary, started bool)
 }
 
 func newMockDesk() *mockDesk {
@@ -190,6 +191,24 @@ func (m *mockDesk) Item(ctx context.Context, project, issue string) (protocol.It
 }
 
 func (*mockDesk) OnIssueMessage(func(protocol.Item, protocol.Comment)) {}
+
+// OnProgress implements the frozen progress-tick interface the connector
+// asserts on eng.desk; tests fire ticks through emitProgress exactly as the
+// Server would: one synchronous, ordered call.
+func (m *mockDesk) OnProgress(fn func(project, issue string, summary protocol.ProgressSummary, started bool)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.progressFn = fn
+}
+
+func (m *mockDesk) emitProgress(project, issue string, s protocol.ProgressSummary, started bool) {
+	m.mu.Lock()
+	fn := m.progressFn
+	m.mu.Unlock()
+	if fn != nil {
+		fn(project, issue, s, started)
+	}
+}
 
 func (m *mockDesk) Discussion(ctx context.Context, project, issue string) (protocol.Item, []protocol.Comment, error) {
 	it, err := m.Item(ctx, project, issue)

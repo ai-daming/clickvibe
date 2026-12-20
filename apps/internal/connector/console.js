@@ -192,7 +192,7 @@ function sendTalk(payload, uploads) {
   }
   return api('/api/conversations/talk', {body: body});
 }
-function mountDiscussion(box, it) {
+function mountDiscussion(box, it, changed) {
   box.appendChild($('discussion-template').content.cloneNode(true));
   var messages = $('discussion-messages'), form = $('discussion-form');
   var input = $('discussion-text'), files = $('discussion-files'), btn = $('discussion-send');
@@ -213,16 +213,21 @@ function mountDiscussion(box, it) {
       const c = await api('/api/issues/discussion?project=' + encodeURIComponent(it.project) +
           '&issue=' + encodeURIComponent(it.issue.id));
       if (!form.isConnected || form.inert || current !== revision) return;
-      if (c.item && (c.item.status !== it.status || c.item.question_id !== it.question_id ||
-          c.item.detail !== it.detail || c.item.pr.head !== it.pr.head)) {
-        Object.assign(it, c.item, {detail:c.item.detail, question_id:c.item.question_id});
+      if (!c.item || c.item.project !== it.project || !c.item.issue || c.item.issue.id !== it.issue.id) {
+        throw new Error('工单数据不完整或与当前工单不符');
+      }
+      it.progress = c.item.progress;
+      if (c.item.status !== it.status || c.item.question_id !== it.question_id ||
+          (c.item.proposal || {}).id !== (it.proposal || {}).id ||
+          c.item.detail !== it.detail || c.item.pr.head !== it.pr.head) {
+        Object.assign(it, c.item, {detail:c.item.detail, question_id:c.item.question_id, proposal:c.item.proposal});
         if (it.badge) {
           var next = statusBadge(it);
           it.badge.replaceWith(next);
           it.badge = next;
         }
-        updateDetails(box, it);
-      }
+        changed(true);
+      } else { changed(false); }
       var payload = JSON.stringify(c.messages || []);
       if (payload !== lastPayload) draw(c);
       lastPayload = payload;
@@ -230,6 +235,7 @@ function mountDiscussion(box, it) {
       btn.disabled = false;
     } catch (e) {
       if (!form.isConnected || form.inert || current !== revision) return;
+      it.progress = null; changed(false);
       refreshErrored = true;
       banner('discussion-error', 'error', '刷新开发对话失败，' + e.message);
     } finally {
@@ -267,21 +273,55 @@ function showItem(it) {
   selectedItem = {project: it.project, id: it.issue.id};
   var box = $('item-detail');
   box.textContent = ''; box.style.display = 'block';
-  box.appendChild(document.createElement('div'));
-  mountDiscussion(box, it);
-  // 协作与审查卡片插在讨论卡与正文卡之间：updateDetails 只重写首尾两个容器，
-  // 卡片自身按工单详情的真实 project + issue 独立刷新，不被讨论轮询重置。
-  var collab = document.createElement('div');
+  var summary = box.appendChild(document.createElement('div'));
+  var header = box.appendChild(document.createElement('div'));
+  // 首次读取用列表快照，失败时清空，租约消失后不能回退到旧的在途脉搏。
+  var report;
+  function drawProgress() {
+    var p = it.progress;
+    if (report === null) p = null;
+    else if (report && report.active_session) p = report.progress;
+    else if (report && (it.status === 'running' || it.status === 'starting')) p = null;
+    summary.className = 'progress-summary';
+    summary.textContent = '';
+    if (!p || typeof p.stage !== 'string' || !p.stage.trim() ||
+        typeof p.pulse !== 'string' || !p.pulse.trim() || typeof p.needs_action !== 'boolean') {
+      summary.textContent = '进展暂不可用';
+      return;
+    }
+    summary.appendChild(document.createElement('strong')).textContent = p.stage;
+    var tag = summary.appendChild(document.createElement('span'));
+    tag.className = 'badge ' + (p.needs_action ? 'waiting' : 'running');
+    tag.textContent = p.needs_action ? '需要你拍板' : '当前无需你操作';
+    summary.appendChild(document.createElement('div')).textContent = p.pulse;
+  }
+  mountDiscussion(box, it, function (changed) {
+    if (changed) {
+      if (report && report.active_session && it.status !== 'running' && it.status !== 'starting') report = undefined;
+      updateDetails(box, it, header, technical);
+    }
+    drawProgress();
+  });
+  var engineering = CV.collab ? CV.collab.makeDetails(it.project + '#' + it.issue.id, 'engineering', '展开工程细节') : document.createElement('details');
+  if (!CV.collab) engineering.appendChild(document.createElement('summary')).textContent = '展开工程细节';
+  engineering.className = 'engineering';
+  box.appendChild(engineering);
+  var technical = engineering.appendChild(document.createElement('div'));
+  var collab = engineering.appendChild(document.createElement('div'));
   collab.className = 'card collab';
   collab.textContent = '协作与审查组件加载中…';
-  box.appendChild(collab);
-  if (CV.collab) CV.collab.mount(collab, it);
+  if (CV.collab) CV.collab.mount(collab, it, function (rep) {
+    report = rep;
+    drawProgress();
+  });
   box.appendChild(document.createElement('div'));
-  updateDetails(box, it);
+  updateDetails(box, it, header, technical);
+  drawProgress();
   if ($('sec-items').classList.contains('active')) box.scrollIntoView({block:'start'});
 }
-function updateDetails(container, it) {
-  var box = container.firstElementChild;
+function updateDetails(container, it, header, technical) {
+  var box = header;
+  technical.textContent = '';
   box.textContent = '';
   var h = document.createElement('h2');
   h.appendChild(statusBadge(it));
@@ -289,7 +329,7 @@ function updateDetails(container, it) {
   box.appendChild(h);
   kvLine(box, '项目', it.project);
   kvLine(box, 'Issue', it.issue.id);
-  if (!it.question_id) kvLine(box, '状态说明', it.detail || '');
+  if (!it.question_id) kvLine(technical, '状态说明', it.detail || '');
   if (it.issue.url) {
     var u = document.createElement('div'); u.className = 'kv'; u.textContent = '链接：';
     u.appendChild(safeLink(it.issue.url)); box.appendChild(u);
@@ -310,15 +350,15 @@ function updateDetails(container, it) {
   var body = document.createElement('h3'); body.textContent = 'Issue 正文'; box.appendChild(body);
   var pre = document.createElement('pre'); pre.textContent = it.issue.body || '（空）'; box.appendChild(pre);
   if (it.pr && it.pr.id) {
-    var pr = document.createElement('h3'); pr.textContent = '候选 PR'; box.appendChild(pr);
-    kvLine(box, '分支', it.pr.branch);
-    kvLine(box, 'head', it.pr.head);
-    kvLine(box, 'base', it.pr.base);
-    kvLine(box, '已合入', it.pr.merged ? '是' : '否');
-    kvLine(box, '已关闭', it.pr.closed ? '是' : '否');
+    var pr = document.createElement('h3'); pr.textContent = '候选 PR'; technical.appendChild(pr);
+    kvLine(technical, '分支', it.pr.branch);
+    kvLine(technical, 'head', it.pr.head);
+    kvLine(technical, 'base', it.pr.base);
+    kvLine(technical, '已合入', it.pr.merged ? '是' : '否');
+    kvLine(technical, '已关闭', it.pr.closed ? '是' : '否');
     if (it.pr.url) {
       var pu = document.createElement('div'); pu.className = 'kv'; pu.textContent = 'PR 链接：';
-      pu.appendChild(safeLink(it.pr.url)); box.appendChild(pu);
+      pu.appendChild(safeLink(it.pr.url)); technical.appendChild(pu);
     }
   }
   var act = document.createElement('h3'); act.textContent = '操作'; box.appendChild(act);

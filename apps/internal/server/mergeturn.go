@@ -66,6 +66,7 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project) (p.Job, error) {
 		}
 		return p.Job{}, nil
 	}
+	defer s.progressOnSave(pr.Name, fresh, &d, d.revision)
 	if fresh.Closed {
 		laneClear(&d)
 		return p.Job{}, d.save(ctx, pr, head.id)
@@ -337,6 +338,7 @@ func (s *Server) queueReclaim(ctx context.Context, pr p.Project, head laneRef) (
 		}
 		return p.Job{}, err
 	}
+	defer s.progressOnSave(pr.Name, i, &d, d.revision)
 	d.Lane.Stage, d.Lane.Claim = laneWait, ""
 	paused, err := s.queueCharge(ctx, pr, i, &d, "重验任务在 Runner 上中断，未能给出结果。", "")
 	if err != nil || paused {
