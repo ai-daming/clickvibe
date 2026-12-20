@@ -234,6 +234,12 @@
   .badge.st-offline, .badge.st-error, .badge.st-disconnected { background:var(--danger-weak); color:var(--danger); }
   .badge.st-disabled, .badge.st-unknown { background:#eceef1; color:#57606a; }
   .badge.st-connecting { background:var(--warn-weak); color:var(--warn); }
+  /* #597 存储与回收：告警必须真实可见，绝不用默认 display:none 的 banner 类。 */
+  #sec-storage .emptyline { color:var(--muted); font-size:13px; margin:4px 0; }
+  #sec-storage .kv { overflow-wrap:anywhere; }
+  #sec-storage .alertline { color:var(--danger); background:var(--danger-weak);
+    border-radius:8px; padding:6px 10px; font-size:13px; margin:6px 0 0; overflow-wrap:anywhere; }
+  #sec-storage #storage-body .card { margin-top:12px; }
   .badge.st-webhook { background:var(--accent-weak); color:var(--accent); }
   .badge.stage-wait { background:#eceef1; color:#57606a; }
   .badge.stage-verify, .badge.stage-checks { background:var(--accent-weak); color:var(--accent); }

@@ -49,6 +49,20 @@ func TestConsoleAssetsServed(t *testing.T) {
 				}
 			}
 		}
+		if tc.path == "/storage.js" {
+			s := string(body)
+			if !strings.Contains(s, "/api/storage") {
+				t.Fatal("storage view must query /api/storage")
+			}
+			if !strings.Contains(s, "alertline") {
+				t.Fatal("storage alerts must render in the visible alertline class, never the hidden banner class")
+			}
+			for _, forbidden := range []string{"POST", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"} {
+				if strings.Contains(s, forbidden) {
+					t.Fatalf("storage view must never write HTML from strings: contains %q", forbidden)
+				}
+			}
+		}
 		if tc.path == "/collaboration.js" {
 			s := string(body)
 			if !strings.Contains(s, "/api/logs/collaboration") {
@@ -95,6 +109,10 @@ func TestConsoleAssetsServed(t *testing.T) {
 	}
 	if !strings.Contains(string(html), "ClickVibe 控制台") {
 		t.Fatal("console title missing")
+	}
+	// #597：页面头部副标题必须列出「存储与回收」标签页。
+	if !strings.Contains(string(html), "需求讨论 · 工单 · 留言板 · 日志 · 运行态 · 存储与回收") {
+		t.Fatal("console subtitle must list 存储与回收")
 	}
 	if ct := res.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
 		t.Fatalf("content type %q", ct)
