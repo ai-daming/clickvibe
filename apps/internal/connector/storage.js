@@ -139,6 +139,19 @@
     return (base > 0 && bytes > 0)
       ? '，占运行目录 ' + Math.round(1000 * bytes / base) / 10 + '%' : '';
   }
+  /* 独立缓存（counted_in_admin 非 true）的占比分母是全局总量 total_bytes：
+     仅当 Runner 未过期、总量为实测/估算（或缺省的旧数据）且为正数、
+     且缓存不超过总量时才计算百分比；否则绝不编造百分比，标记占比未知。 */
+  function globalCacheShare(bc, r, d) {
+    var ts = d.total_state;
+    var totalUsable = !r.stale &&
+      (ts === undefined || ts === '' ||
+      ts === 'measured' || ts === 'estimated') && isInt(d.total_bytes) &&
+      d.total_bytes > 0 && d.total_bytes >= bc.bytes;
+    return totalUsable
+      ? '，占全局总量 ' + Math.round(1000 * bc.bytes / d.total_bytes) / 10 + '%'
+      : '，占全局总量未知';
+  }
 
   /* ---- 响应形状校验：缺省、类型不符、负数、无效日期都算畸形 ----
      Go nil slice/map 序列化为 null：runners/trend/alerts/notes/git/deploy
@@ -185,6 +198,12 @@
     for (var i = 0; i < r.workspaces.length; i++) { if (!isEntry(r.workspaces[i])) return false; }
     if (r.stale !== undefined && typeof r.stale !== 'boolean') return false;
     // 新字段出现即必须合法（缺省视为旧后端，优雅兼容）。
+    if (r.build_cache !== undefined && r.build_cache !== null) {
+      if (!r.build_cache || typeof r.build_cache !== 'object' || Array.isArray(r.build_cache)) return false;
+      // counted_in_admin 出现时必须是布尔值：仅 true 表示嵌套在运行目录之内。
+      if (r.build_cache.counted_in_admin !== undefined &&
+          typeof r.build_cache.counted_in_admin !== 'boolean') return false;
+    }
     if (r.last_reclaim_at !== undefined && r.last_reclaim_at !== null && !isDate(r.last_reclaim_at)) return false;
     if (r.freed_bytes !== undefined && r.freed_bytes !== null && !isInt(r.freed_bytes)) return false;
     if (r.truncated !== undefined && typeof r.truncated !== 'boolean') return false;
@@ -271,7 +290,7 @@
     body.appendChild(card);
   }
 
-  function renderRunner(r) {
+  function renderRunner(r, d) {
     var card = el('div', 'card');
     card.appendChild(el('h3', '', 'Runner ' + r.id + (r.stale ? '（采集已过期）' : '')));
     kv(card, '采集时间', fmtTime(r.at));
@@ -311,10 +330,22 @@
     if (r.build_cache) {
       var bc = r.build_cache;
       var bcb = entryBytes(bc);
-      kv(card, '专用构建缓存' + (bc.label ? ' ' + bc.label : '') + '（' + (STATE_NAMES[bc.state] || '未知') + '）',
-        (bcb ? bcb : '') + (bcb && bc.bytes > 0 ? shareText(bc.bytes, adminShown ? r.admin_bytes : 0) : '') +
-        (bc.reason ? ' · ' + reasonText(bc.reason) : ''));
-      if (ws.some(function (w) { return w.bytes > 0 && isMeasured(w); }))
+      // 仅显式 true 表示嵌套在运行目录之内，占比按运行目录列出；false 或
+      // 缺省都表示独立于运行目录，占比按全局总量列出并明确分母，绝不显示
+      // 占运行目录的误导百分比。
+      var nested = bc.counted_in_admin === true;
+      kv(card, '专用构建缓存' + (bc.label ? ' ' + bc.label : '') +
+        '（' + (STATE_NAMES[bc.state] || '未知') + '）',
+        (bcb ? bcb : '') +
+        (bcb && bc.bytes > 0
+          ? nested
+            ? shareText(bc.bytes, adminShown ? r.admin_bytes : 0)
+            : globalCacheShare(bc, r, d)
+          : '') +
+        (bc.reason ? ' · ' + reasonText(bc.reason) : '') +
+        (nested ? '' : ' · 独立于运行目录'));
+      var wsNested = ws.some(function (w) { return w.bytes > 0 && isMeasured(w); });
+      if (nested && wsNested)
         card.appendChild(el('div', 'emptyline',
           '工作区与构建缓存位于运行目录之内，占比按运行目录分别列出，存在嵌套，不与总量重复累加。'));
     }
@@ -463,7 +494,7 @@
     }
     renderSummary(d);
     renderServer(d.server);
-    runners.forEach(renderRunner);
+    runners.forEach(function (r) { renderRunner(r, d); });
     renderTrend(Array.isArray(d.trend) ? d.trend : [], d.generated_at);
     renderDeploy(d.deploy);
     renderReclaim('Git 维护回收', d.git || {});

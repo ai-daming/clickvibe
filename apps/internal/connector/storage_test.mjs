@@ -151,7 +151,8 @@ const RUNNER = {
       age_seconds: 60, confirmed_dead: false },
   ],
   build_cache: { label: 'go-build', kind: 'build_cache', bytes: 30,
-    state: 'measured', age_seconds: 0, confirmed_dead: false },
+    state: 'measured', age_seconds: 0, confirmed_dead: false,
+    counted_in_admin: true },
   disk: { state: 'measured', total_bytes: 1000, free_bytes: 500,
     inodes_total: 100, inodes_free: 50 },
   consecutive_failures: 1, last_failure: 'reclaim failed: lock held',
@@ -772,6 +773,118 @@ test('告警 label 中文不再附带英文括号；go build cache 译为构建�
     'known reason must keep the raw English');
   assert.ok(t.includes('Git 项目 myproj') && t.includes('Git 清理失败') && t.includes('prune failed'),
     'project name and reason raw text must stay');
+});
+
+/* ---- #597 UI 严重错误修复：build_cache.counted_in_admin 布尔契约 ----
+   仅显式 true 表示嵌套在运行目录之内；false 或缺省都表示独立于运行目录，
+   占比按有效全局 total_bytes 计算（分母明确）；总量未知/0 时绝不显示
+   误导百分比，标记占比未知但保留实测字节。工作区占比始终按运行目录。 */
+const GiB = 1024 * 1024 * 1024;
+/* 独立缓存场景夹具：11 GiB 缓存 + 24 GiB 运行目录 + 35 GiB 全局总量。
+   误导值：11/24 = 45.8%（不得出现）；正确值：11/35 = 31.4%。 */
+function independentCacheFixture(countedInAdmin) {
+  const d = JSON.parse(JSON.stringify(SAMPLE));
+  const r = d.runners[0];
+  r.admin_bytes = 24 * GiB;
+  r.workspaces = [{ label: 'task-12', kind: 'workspace', bytes: 3 * GiB,
+    state: 'measured', age_seconds: 10800, confirmed_dead: true }];
+  r.build_cache = { label: 'go-build', kind: 'build_cache', bytes: 11 * GiB,
+    state: 'measured', age_seconds: 0, confirmed_dead: false };
+  if (countedInAdmin !== undefined) r.build_cache.counted_in_admin = countedInAdmin;
+  else delete r.build_cache.counted_in_admin;
+  d.total_bytes = 35 * GiB; d.total_state = 'measured';
+  return d;
+}
+
+test('counted_in_admin=true 契约：缓存嵌套在运行目录之内，占比按运行目录列出并注明嵌套', async () => {
+  const s = await openStorage(independentCacheFixture(true));
+  const t = textOf(s.doc.registry['storage-body']);
+  assert.ok(t.includes('占运行目录 45.8%'),
+    'nested cache share must be of the runtime dir, got: ' + t);
+  assert.ok(t.includes('工作区与构建缓存位于运行目录之内') && t.includes('重复累加'),
+    'nested layout must keep the original nesting annotation');
+  assert.ok(t.includes('11 GiB'), 'measured cache bytes must stay visible');
+});
+
+test('counted_in_admin=false：缓存独立于运行目录，占全局总量 31.4%（分母明确），绝无误导的运行目录占比', async () => {
+  const s = await openStorage(independentCacheFixture(false));
+  const t = textOf(s.doc.registry['storage-body']);
+  assert.ok(t.includes('11 GiB'), 'measured cache bytes must stay visible');
+  assert.ok(t.includes('占全局总量 31.4%'),
+    'independent cache must show its share of the global total, got: ' + t);
+  assert.ok(t.includes('35 GiB'), 'the denominator (global total) must be explicit');
+  assert.ok(t.includes('独立于运行目录'),
+    'the separation must be stated on the cache line even with a reason');
+  assert.ok(!t.includes('位于运行目录之内'), 'no false nesting claim');
+  assert.ok(!t.includes('45.8%'),
+    'the misleading share of the runtime dir must never appear');
+  // 工作区占比保持按运行目录不变
+  assert.ok(t.includes('占运行目录 12.5%'),
+    'workspace share of the runtime dir must stay unchanged');
+  assert.strictEqual(s.doc.registry['storage-banner'].className, 'banner empty');
+});
+
+test('独立缓存失败路径：Runner 过期或缓存超过全局总量时占全局总量未知，绝不显示错误百分比', async () => {
+  for (const [name, mutate] of [
+    ['runner stale', function (d) { d.runners[0].stale = true; }],
+    ['cache bytes exceed global total', function (d) { d.total_bytes = 5 * GiB; }],
+  ]) {
+    const d = independentCacheFixture(false);
+    mutate(d);
+    const s = await openStorage(d);
+    const t = textOf(s.doc.registry['storage-body']);
+    assert.ok(t.includes('占全局总量未知'),
+      name + ': an uncomputable share must be marked unknown, got: ' + t);
+    assert.ok(t.includes('11 GiB'), name + ': measured cache bytes must stay visible');
+    assert.ok(!t.includes('31.4%') && !t.includes('45.8%') && !t.includes('220%'),
+      name + ': no fabricated percentage may appear');
+    assert.strictEqual(s.doc.registry['storage-banner'].className, 'banner empty',
+      name + ': valid shape must not raise an error');
+  }
+});
+
+test('counted_in_admin 缺省（旧后端）：同样按独立于运行目录渲染', async () => {
+  const s = await openStorage(independentCacheFixture(undefined));
+  const t = textOf(s.doc.registry['storage-body']);
+  assert.ok(t.includes('11 GiB'), 'measured cache bytes must stay visible');
+  assert.ok(t.includes('占全局总量 31.4%') && t.includes('35 GiB'),
+    'legacy absence must render as independent with an explicit denominator');
+  assert.ok(t.includes('独立于运行目录'),
+    'legacy absence must state the separation on the cache line');
+  assert.ok(!t.includes('45.8%'), 'no misleading runtime-dir share');
+  assert.ok(!t.includes('位于运行目录之内'), 'no false nesting claim');
+  assert.strictEqual(s.doc.registry['storage-banner'].className, 'banner empty');
+});
+
+test('独立缓存失败路径：全局总量未知或 0 时标记占比未知，保留实测值，绝不显示百分比', async () => {
+  for (const [name, totalState, totalBytes] of [
+    ['total_state unknown', 'unknown', 0],
+    ['total_bytes zero', 'measured', 0],
+  ]) {
+    const d = independentCacheFixture(false);
+    d.total_state = totalState; d.total_bytes = totalBytes;
+    const s = await openStorage(d);
+    const t = textOf(s.doc.registry['storage-body']);
+    assert.ok(t.includes('占全局总量未知'),
+      name + ': an uncomputable share must be marked unknown, got: ' + t);
+    assert.ok(t.includes('11 GiB'), name + ': measured bytes must stay visible');
+    assert.ok(!t.includes('31.4%') && !t.includes('45.8%'),
+      name + ': no misleading percentage may appear');
+    assert.ok(!t.includes('构建缓存位于运行目录之内'),
+      name + ': no false nesting claim');
+    assert.strictEqual(s.doc.registry['storage-banner'].className, 'banner empty',
+      name + ': valid shape must not raise an error');
+  }
+});
+
+test('畸形失败路径：counted_in_admin 非布尔清除旧画面并报格式异常', async () => {
+  const d = independentCacheFixture(false);
+  d.runners[0].build_cache.counted_in_admin = 'yes';
+  const s = await openStorage(d);
+  assert.strictEqual(textOf(s.doc.registry['storage-body']).trim(), '',
+    'a non-boolean counted_in_admin must clear the snapshot');
+  assert.ok(String(s.doc.registry['storage-banner'].className).includes('error'));
+  assert.ok(textOf(s.doc.registry['storage-banner']).includes('格式异常'));
 });
 
 (async () => {
