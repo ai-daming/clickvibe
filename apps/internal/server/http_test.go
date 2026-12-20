@@ -12,6 +12,7 @@ import (
 )
 
 func TestHTTPExecutionBoundary(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ui := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
 	h := s.Handler("private", "admin", "pass", ui)
@@ -66,6 +67,7 @@ func TestHTTPExecutionBoundary(t *testing.T) {
 	}
 }
 func TestNoRepeatOnUnconfirmedMerge(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, r := ready(t, s)
 	f.failMerge = true
@@ -83,6 +85,7 @@ func TestNoRepeatOnUnconfirmedMerge(t *testing.T) {
 	}
 }
 func TestArchiveRefusesIDConflict(t *testing.T) {
+	t.Parallel()
 	s, _, _, _ := setup(t, false)
 	j, _ := ready(t, s)
 	ctx := t.Context()

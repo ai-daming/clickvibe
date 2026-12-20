@@ -8,6 +8,7 @@ import (
 )
 
 func TestPolicyRefreshWhileWaiting(t *testing.T) {
+	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	gate := &gated{fixture: f, state: "pending"}
 	s.hosts["demo"] = gate
@@ -30,6 +31,7 @@ func TestPolicyRefreshWhileWaiting(t *testing.T) {
 	}
 }
 func TestFailedChecksReturnToLeadAfterRework(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	gate := &gated{fixture: f, state: "failed"}
 	s.hosts["demo"] = gate
@@ -54,6 +56,7 @@ func TestFailedChecksReturnToLeadAfterRework(t *testing.T) {
 	}
 }
 func TestLocalPauseBeforeMergeDoesNotLoseApproval(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, true)
 	j, r := ready(t, s)
 	if e := s.Finish(t.Context(), j.Claim, r); e != nil {

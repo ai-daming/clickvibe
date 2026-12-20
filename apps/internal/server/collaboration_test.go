@@ -103,6 +103,7 @@ func runEvents(t *testing.T, s *Server, j p.Job, session string, done map[string
 // Server, and a queued reviewer is never invented as a member. After the
 // claim is released the run is history: no active session is reported.
 func TestCollaborationProjectsTeamRun(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	j, _ := ready(t, s)
 	done := map[string][]string{"dev": {sha('a'), sha('b')}, "dev2": {sha('d')}}
@@ -236,6 +237,7 @@ func TestCollaborationProjectsTeamRun(t *testing.T) {
 // its own run's instance. An expired lease disappears from the display
 // without being cleaned up or announced: a read never writes.
 func TestCollaborationSeparatesParallelSameNamedMembers(t *testing.T) {
+	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	j1, _ := ready(t, s)
 	session1 := p.RunSession(j1.Claim)
@@ -351,6 +353,7 @@ func TestCollaborationSeparatesParallelSameNamedMembers(t *testing.T) {
 // settled reset binds its candidate, and every reviewer-stated text is
 // redacted. Reviewer replacements never erase the original record.
 func TestCollaborationReviewFacts(t *testing.T) {
+	t.Parallel()
 	t.Run("unresolved blocker and consult stay apart", func(t *testing.T) {
 		s, _, pr, _ := setup(t, false)
 		j, cand := ready(t, s)
@@ -494,6 +497,7 @@ func TestCollaborationReviewFacts(t *testing.T) {
 // without a session marker still counts when a reviewer recorded it: that
 // really is team history the display cannot attribute.
 func TestCollaborationRunnerAndHumanRecordsAreNotTeamHistory(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	j, _ := ready(t, s)
 	// Exactly the records node/node.go writes around one run: no marker.
@@ -543,6 +547,7 @@ func TestCollaborationRunnerAndHumanRecordsAreNotTeamHistory(t *testing.T) {
 // judgment included. The recorded /api/logs/review basis and the formal
 // #565/#566 judgments stay untouched by this display view.
 func TestCollaborationDisplayFollowsLatestFormalJudgment(t *testing.T) {
+	t.Parallel()
 	t.Run("recheck on the reworked candidate releases, delivery stays unsupported", func(t *testing.T) {
 		s, _, pr, _ := setup(t, false)
 		j, cand := ready(t, s)
@@ -641,6 +646,7 @@ func TestCollaborationDisplayFollowsLatestFormalJudgment(t *testing.T) {
 // is annotated as legacy, its delivered review stays the visible delivery
 // basis, and the display never poses the old approval as a current one.
 func TestCollaborationLegacyDelivery(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, true) // manual: the round stays in the approval hold
 	j, cand := ready(t, s)
 	if err := s.Finish(t.Context(), j.Claim, cand); err != nil {
@@ -687,6 +693,7 @@ func TestCollaborationLegacyDelivery(t *testing.T) {
 // and the read changes nothing: the archive keeps its files, the decision
 // keeps its revision, and no external write happens.
 func TestCollaborationReadFailureWritesNothing(t *testing.T) {
+	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	j, cand := ready(t, s)
 	rec := cand.Review
@@ -773,6 +780,7 @@ func TestCollaborationReadFailureWritesNothing(t *testing.T) {
 // parameter find nothing, and one issue's events never leak into another's
 // response. An issue with no history reads as an empty, explicit report.
 func TestCollaborationScopedToExactIssue(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	f.issues[0].Closed = true
 	f.issues = append(f.issues, p.Issue{ID: "beta", Title: "other work", Body: "another goal"})

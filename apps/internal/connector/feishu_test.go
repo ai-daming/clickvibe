@@ -203,12 +203,6 @@ func TestFeishuChallengeAndToken(t *testing.T) {
 	if res != http.StatusForbidden {
 		t.Fatalf("event token must 403, got %d", res)
 	}
-}
-
-// ---- malformed fields never panic and never act ----
-
-func TestFeishuMalformedFields(t *testing.T) {
-	ft := newFeishuTest(t, `？`, nil)
 	cases := map[string]string{
 		"missing message":  `{"schema":"2.0","header":{"event_id":"e","event_type":"im.message.receive_v1","token":"vtok-1"},"event":{"sender":{"sender_type":"user"}}}`,
 		"missing sender":   `{"schema":"2.0","header":{"event_id":"e","event_type":"im.message.receive_v1","token":"vtok-1"},"event":{"message":{"message_id":"om","chat_id":"oc","chat_type":"p2p"}}}`,
@@ -235,8 +229,6 @@ func TestFeishuMalformedFields(t *testing.T) {
 		t.Fatalf("malformed/unauthorized events must not create conversations, got %d", n)
 	}
 }
-
-// ---- double dedup on event_id and message_id ----
 
 func TestFeishuDedupEventAndMessage(t *testing.T) {
 	ft := newFeishuTest(t, `目标分支？`, nil)

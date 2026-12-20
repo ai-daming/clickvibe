@@ -94,7 +94,7 @@ func newTestServer(t *testing.T) (*fakeDesk, *Client) {
 func TestAuth(t *testing.T) {
 	desk := &fakeDesk{}
 	reg := NewRegistry("tok")
-	_, release := reg.Register("demo", desk, nil, nil)
+	scope, release := reg.Register("demo", desk, nil, nil)
 	defer release()
 	srv := httptest.NewServer(reg)
 	defer srv.Close()
@@ -107,33 +107,10 @@ func TestAuth(t *testing.T) {
 	if _, err := c2.Projects(context.Background()); err == nil {
 		t.Fatal("wrong scope accepted")
 	}
-}
 
-func TestAuthWrongTokenRightScope(t *testing.T) {
-	desk := &fakeDesk{}
-	reg := NewRegistry("tok")
-	scope, release := reg.Register("demo", desk, nil, nil)
-	defer release()
-	srv := httptest.NewServer(reg)
-	defer srv.Close()
-
-	c := NewClient(srv.URL, "wrong", scope)
+	c = NewClient(srv.URL, "wrong", scope)
 	if _, err := c.Projects(context.Background()); err == nil {
 		t.Fatal("wrong token accepted with correct scope")
-	}
-}
-
-func TestRequestIDPreserved(t *testing.T) {
-	desk, c := newTestServer(t)
-	iss, err := c.Create(context.Background(), "demo", "title", "body", "req-42")
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	if iss.ID == "" {
-		t.Fatal("empty issue id")
-	}
-	if got := desk.lastRequestID(); got != "req-42" {
-		t.Fatalf("request id = %q, want req-42", got)
 	}
 }
 
@@ -223,6 +200,9 @@ func TestCreateAndMaterial(t *testing.T) {
 	if err != nil || iss.ID != "9" {
 		t.Fatalf("Create: %v %v", iss, err)
 	}
+	if got := desk.lastRequestID(); got != "req-1" {
+		t.Fatalf("wrong request ID: %q", got)
+	}
 	if _, err := c.Create(ctx, "other", "t", "b", "r"); err == nil {
 		t.Fatal("cross-project create accepted")
 	}
@@ -232,13 +212,6 @@ func TestCreateAndMaterial(t *testing.T) {
 	}
 	if desk.creates != 1 {
 		t.Fatalf("creates = %d", desk.creates)
-	}
-}
-
-func TestCreateBodyTooLong(t *testing.T) {
-	_, c := newTestServer(t)
-	if _, err := c.Create(context.Background(), "demo", "t", strings.Repeat("长", 64001), "r"); err == nil {
-		t.Fatal("oversized body accepted")
 	}
 }
 

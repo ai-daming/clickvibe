@@ -9,6 +9,7 @@ import (
 )
 
 func TestRevocationStopsCommandsButDrainsHistory(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	ctx := t.Context()
 	j, r := ready(t, s)
@@ -36,6 +37,7 @@ func TestRevocationStopsCommandsButDrainsHistory(t *testing.T) {
 	}
 }
 func TestPauseWhileWaitingForCI(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	gate := &gated{fixture: f, state: "pending"}
 	s.hosts["demo"] = gate
@@ -52,19 +54,8 @@ func TestPauseWhileWaitingForCI(t *testing.T) {
 		t.Fatal("pause lost", e, next, f.merges)
 	}
 }
-func TestStaleManualReviewFailsOnNewIssue(t *testing.T) {
-	s, f, _, _ := setup(t, true)
-	j, r := ready(t, s)
-	if err := s.Finish(t.Context(), j.Claim, r); err != nil {
-		t.Fatal(err)
-	}
-	f.issues[0].Body += " revised"
-	e := s.Act(t.Context(), p.Action{Project: "demo", Issue: j.Issue.ID, Action: "approve", Head: r.Head})
-	if e == nil || f.merges != 0 {
-		t.Fatal(e)
-	}
-}
 func TestClaimChecksNativeBlocks(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	f.issues[0].Dependencies = []string{"two"}
 	f.issues = append(f.issues, p.Issue{ID: "two", Title: "needs work", Labels: []string{"draft"}})

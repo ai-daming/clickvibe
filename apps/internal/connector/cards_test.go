@@ -213,7 +213,7 @@ func waitActs(t *testing.T, desk *mockDesk, n int) []protocol.Action {
 
 func assertActCount(t *testing.T, desk *mockDesk, want int) {
 	t.Helper()
-	time.Sleep(200 * time.Millisecond)
+	// Callers have the HTTP response, a synchronous rejection, or the final card update.
 	desk.mu.Lock()
 	defer desk.mu.Unlock()
 	if len(desk.acts) != want {

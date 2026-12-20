@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"testing"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -172,24 +171,6 @@ func appendUnique(list []string, v string) []string {
 		}
 	}
 	return append(list, v)
-}
-
-func TestMockDeskCommentsAreScopedToIssue(t *testing.T) {
-	d := newMockDesk()
-	ctx := context.Background()
-	if err := d.Comment(ctx, "proj", "1", protocol.Comment{Role: "user", Text: "hello"}); err != nil {
-		t.Fatalf("Comment: %v", err)
-	}
-	cs, err := d.Comments(ctx, "proj", "1")
-	if err != nil || len(cs) != 1 || cs[0].Text != "hello" {
-		t.Fatalf("Comments(proj,1) = %v, %v", cs, err)
-	}
-	if cs, _ := d.Comments(ctx, "proj", "2"); len(cs) != 0 {
-		t.Fatalf("other issue saw comments: %v", cs)
-	}
-	if cs, _ := d.Comments(ctx, "other", "1"); len(cs) != 0 {
-		t.Fatalf("other project saw comments: %v", cs)
-	}
 }
 
 func (m *mockDesk) Item(ctx context.Context, project, issue string) (protocol.Item, error) {

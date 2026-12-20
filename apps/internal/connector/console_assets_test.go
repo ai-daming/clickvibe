@@ -30,6 +30,17 @@ func TestConsoleAssetsServed(t *testing.T) {
 		if res.Header.Get("X-Content-Type-Options") != "nosniff" {
 			t.Fatalf("%s: missing nosniff", tc.path)
 		}
+		if tc.path == "/collaboration.js" {
+			s := string(body)
+			if !strings.Contains(s, "/api/logs/collaboration") {
+				t.Fatal("collaboration view must query /api/logs/collaboration")
+			}
+			for _, forbidden := range []string{"POST", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"} {
+				if strings.Contains(s, forbidden) {
+					t.Fatalf("collaboration view must never write or build HTML from strings: contains %q", forbidden)
+				}
+			}
+		}
 		if len(body) == 0 {
 			t.Fatalf("%s: empty asset", tc.path)
 		}
@@ -40,7 +51,22 @@ func TestConsoleAssetsServed(t *testing.T) {
 		t.Fatalf("console assets must refuse non-GET, got %d", res.StatusCode)
 	}
 
-	_, html := c.do("GET", "/", "", "", "")
+	res, html := c.do("GET", "/", "", "", "")
+	if res.StatusCode != 200 {
+		t.Fatalf("status %d", res.StatusCode)
+	}
+	if !strings.Contains(string(html), "ClickVibe 控制台") {
+		t.Fatal("console title missing")
+	}
+	if ct := res.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
+		t.Fatalf("content type %q", ct)
+	}
+	// Parent keeps /api/v1/exec/: intake must not route it.
+	res, _ = c.do("GET", "/api/v1/exec/tasks", "", "", "")
+	if res.StatusCode != 404 {
+		t.Fatalf("exec path must 404, got %d", res.StatusCode)
+	}
+
 	for _, ref := range []string{`/console.css`, `/console.js`, `/collaboration.js`} {
 		if !strings.Contains(string(html), ref) {
 			t.Fatalf("served page must reference %s so the split is real", ref)
@@ -52,24 +78,6 @@ func TestConsoleAssetsServed(t *testing.T) {
 		"item-detail", "logs-project", "logs-issue", "logs-collab"} {
 		if !strings.Contains(string(html), `id="`+id+`"`) {
 			t.Fatalf(`served page must keep id="%s"`, id)
-		}
-	}
-}
-
-// The collaboration view is read-only by contract: it fetches one GET path
-// through the shared api() helper (which only sends a write when handed a
-// body, which the module never passes), and renders exclusively through DOM
-// text nodes — no HTML built from strings.
-func TestCollaborationViewReadOnly(t *testing.T) {
-	srv := newTestServer(t, nil, "")
-	_, js := newClient(t, srv).do("GET", "/collaboration.js", "", "", "")
-	s := string(js)
-	if !strings.Contains(s, "/api/logs/collaboration") {
-		t.Fatal("collaboration view must query /api/logs/collaboration")
-	}
-	for _, forbidden := range []string{"POST", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"} {
-		if strings.Contains(s, forbidden) {
-			t.Fatalf("collaboration view must never write or build HTML from strings: contains %q", forbidden)
 		}
 	}
 }
