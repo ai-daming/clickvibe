@@ -174,6 +174,10 @@ func serve(file string) error {
 	slog.Info("listening", "address", ln.Addr().String())
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer cancel()
+	// #597: the read-only storage scope collector runs off its own
+	// context; a GET never scans.
+	go s.RunStorageCollector(ctx, file)
+	go s.MaintainGit(ctx)
 	done := make(chan error, 2)
 	if cfg.Socket != nil {
 		go func() { done <- cfg.Socket.Listen(ctx, ui, socketSecret) }()

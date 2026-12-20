@@ -18,6 +18,7 @@ import (
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"io/fs"
 )
 
 type Config struct {
@@ -38,6 +39,13 @@ type Config struct {
 	GoCacheMaxMB      int      `json:"go_build_cache_max_mb,omitempty"`
 	GoCacheRetainDays int      `json:"go_build_cache_retain_days,omitempty"`
 	Models            p.Models `json:"models"`
+
+	// walkOverride and startOverride are test hooks for the storage
+	// collector's I/O and session-failure paths, so the failures are
+	// exercised under root too without permission bits or real process
+	// probes. Both are nil in production.
+	walkOverride  func(string, fs.WalkDirFunc) error
+	startOverride func(int) (string, error)
 }
 type RunTeam func(context.Context, p.Job, p.Models, string, p.Sink) (p.Result, error)
 
@@ -241,6 +249,7 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 	beatCtx, stopBeats := context.WithCancel(ctx)
 	defer stopBeats()
 	var active atomic.Int64
+	facts := newStorageFacts() // the sweep's failure facts, reported on their own route
 	beating := false
 	var retry time.Time
 	var sweeping atomic.Bool // a stuck reclamation never overlaps itself
@@ -255,15 +264,38 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 			if sweeping.CompareAndSwap(false, true) {
 				go func() {
 					defer sweeping.Store(false)
-					sweepRuntime(c, time.Now(), func(msg string) {
+					// The sweep reports one structured round outcome: one
+					// failed round per failing sweep, whatever it held, the
+					// last redacted failure line, and the bytes its reclaims
+					// actually measured. The cache trim's outcome joins the
+					// same round: its failures, and its exact reclaims (the
+					// trim never removes a hard-linked entry, so its byte
+					// counts are complete). A clean combined round clears
+					// the consecutive count.
+					failed, lastFail, sRec := sweepRuntimeFacts(c, time.Now(), func(msg string) {
 						logger.Info("sweep", "detail", msg)
+					}, os.RemoveAll)
+					tRec, trimFailed, trimFailMsg := trimGoBuildCacheFacts(c, time.Now(), func(msg string) {
+						logger.Info("gocache", "detail", msg)
 					})
+					rec := roundReclaim{Happened: sRec.Happened || tRec.Happened}
+					switch {
+					case sRec.Happened && tRec.Happened:
+						rec.Known = sRec.Known && tRec.Known
+						rec.Bytes = sRec.Bytes + tRec.Bytes
+					case sRec.Happened:
+						rec.Known, rec.Bytes = sRec.Known, sRec.Bytes
+					case tRec.Happened:
+						rec.Known, rec.Bytes = tRec.Known, tRec.Bytes
+					}
+					if trimFailed && trimFailMsg != "" {
+						lastFail = trimFailMsg
+					}
+					facts.endRound(failed || trimFailed, lastFail, rec)
 					// The cache trim runs beside the claim loop like the
 					// claim sweep, under the lease and never blocking a
 					// claim; an active team's shared lease skips it.
-					trimGoBuildCache(c, time.Now(), func(msg string) {
-						logger.Info("gocache", "detail", msg)
-					})
+					// (Its outcome is folded into the round above.)
 				}()
 			}
 		}
@@ -288,8 +320,9 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 			// The first beat follows this first successful count, so it
 			// reports the true occupancy; later beats just read the atomic.
 			beating = true
+			go storageLoop(beatCtx, client, c, facts, logger)
 			go reportLoop(beatCtx, client, p.RunnerSnapshot{
-				ID:        runnerID(c.Runtime),
+				ID:        RunnerID(c.Runtime),
 				Capacity:  c.Capacity,
 				Version:   runnerVersion(),
 				StartedAt: time.Now().UTC(),

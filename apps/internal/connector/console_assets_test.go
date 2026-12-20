@@ -18,6 +18,7 @@ func TestConsoleAssetsServed(t *testing.T) {
 		{"/snapshot.js", "text/javascript"},
 		{"/collaboration.js", "text/javascript"},
 		{"/status.js", "text/javascript"},
+		{"/storage.js", "text/javascript"},
 	} {
 		res, body := c.do("GET", tc.path, "", "", "")
 		if res.StatusCode != http.StatusOK {
@@ -45,6 +46,20 @@ func TestConsoleAssetsServed(t *testing.T) {
 			for _, forbidden := range []string{"POST", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "fetch("} {
 				if strings.Contains(s, forbidden) {
 					t.Fatalf("snapshot view must never write HTML from strings or fetch: contains %q", forbidden)
+				}
+			}
+		}
+		if tc.path == "/storage.js" {
+			s := string(body)
+			if !strings.Contains(s, "/api/storage") {
+				t.Fatal("storage view must query /api/storage")
+			}
+			if !strings.Contains(s, "alertline") {
+				t.Fatal("storage alerts must render in the visible alertline class, never the hidden banner class")
+			}
+			for _, forbidden := range []string{"POST", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"} {
+				if strings.Contains(s, forbidden) {
+					t.Fatalf("storage view must never write HTML from strings: contains %q", forbidden)
 				}
 			}
 		}
@@ -95,6 +110,10 @@ func TestConsoleAssetsServed(t *testing.T) {
 	if !strings.Contains(string(html), "ClickVibe 控制台") {
 		t.Fatal("console title missing")
 	}
+	// #597：页面头部副标题必须列出「存储与回收」标签页。
+	if !strings.Contains(string(html), "需求讨论 · 工单 · 留言板 · 日志 · 运行态 · 存储与回收") {
+		t.Fatal("console subtitle must list 存储与回收")
+	}
 	if ct := res.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
 		t.Fatalf("content type %q", ct)
 	}
@@ -104,7 +123,7 @@ func TestConsoleAssetsServed(t *testing.T) {
 		t.Fatalf("exec path must 404, got %d", res.StatusCode)
 	}
 
-	for _, ref := range []string{`/console.css`, `/console.js`, `/snapshot.js`, `/collaboration.js`, `/status.js`} {
+	for _, ref := range []string{`/console.css`, `/console.js`, `/snapshot.js`, `/collaboration.js`, `/status.js`, `/storage.js`} {
 		if !strings.Contains(string(html), ref) {
 			t.Fatalf("served page must reference %s so the split is real", ref)
 		}
@@ -126,7 +145,7 @@ func TestConsoleAssetsServed(t *testing.T) {
 		}
 	}
 	// 运行态的标签页、区块与全部挂载点必须留在页面里。
-	for _, id := range []string{"tab-status", "sec-status", "status-body", "status-banner", "status-meta", "status-refresh"} {
+	for _, id := range []string{"tab-status", "sec-status", "status-body", "status-banner", "status-meta", "status-refresh", "tab-storage", "sec-storage", "storage-body", "storage-banner", "storage-meta", "storage-refresh"} {
 		if !strings.Contains(string(html), `id="`+id+`"`) {
 			t.Fatalf(`served page must keep id="%s"`, id)
 		}

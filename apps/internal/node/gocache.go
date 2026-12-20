@@ -52,6 +52,16 @@ func withCacheContext(ctx context.Context, c Config) context.Context {
 // left behind — the trim is skipped: the sweep's own lock and session facts
 // decide, and a trim never races a build that outlived its team.
 func trimGoBuildCache(c Config, now time.Time, note func(string)) {
+	trimGoBuildCacheFacts(c, now, note)
+}
+
+// trimGoBuildCacheFacts is trimGoBuildCache with the round's structured
+// outcome: protective skips — an inherited GOCACHE, an unreachable cache,
+// an active claim or lease — record nothing (they are not failures), a
+// real trim failure returns failed with its redacted cause, and a
+// successful reclaim returns its exact freed bytes: the trim never
+// removes a hard-linked entry, so its byte counts are always complete.
+func trimGoBuildCacheFacts(c Config, now time.Time, note func(string)) (rec roundReclaim, failed bool, lastFail string) {
 	layout, err := gocache.Resolve(os.Getenv("GOCACHE"), c.GoBuildCache)
 	if err != nil || !layout.Managed {
 		note("go build cache trim skipped: the inherited GOCACHE keeps its cache out of cleanup")
@@ -60,6 +70,7 @@ func trimGoBuildCache(c Config, now time.Time, note func(string)) {
 	if _, err := os.Stat(layout.Path); err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
 			note(cacheNote(layout, "go build cache unreachable, not trimming this round: %s", err))
+			return roundReclaim{}, true, cacheNote(layout, "go build cache unreachable: %s", err)
 		}
 		return
 	}
@@ -74,7 +85,18 @@ func trimGoBuildCache(c Config, now time.Time, note func(string)) {
 	if c.GoCacheMaxMB > 0 {
 		o.Capacity = int64(c.GoCacheMaxMB) << 20
 	}
-	gocache.Trim(layout, o, now, func(msg string) { note(cacheNote(layout, "%s", fmt.Errorf("%s", msg))) })
+	reclaimed, trimFailed, lastErr := gocache.Trim(layout, o, now, func(msg string) { note(cacheNote(layout, "%s", fmt.Errorf("%s", msg))) })
+	if trimFailed {
+		fail := cacheNote(layout, "go build cache trim failed: %s", lastErr)
+		if reclaimed > 0 {
+			rec = roundReclaim{Happened: true, Bytes: reclaimed, Known: true}
+		}
+		return rec, true, fail
+	}
+	if reclaimed > 0 {
+		rec = roundReclaim{Happened: true, Bytes: reclaimed, Known: true}
+	}
+	return rec, false, ""
 }
 
 // cacheNote renders one bounded, single-line, redacted cache diagnostic:

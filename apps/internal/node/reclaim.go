@@ -34,7 +34,10 @@ import (
 // reclamation finishes, so a concurrent reclaimer that created the lock
 // first is never robbed of it — and an interrupted reclamation is retried
 // by the normal sweep mechanism instead of being re-derived from scratch.
-func sweepResidue(dir, label string, now time.Time, grace time.Duration, note func(string), remove func(string) error) {
+// It returns the freed bytes measured before the removal, whether that
+// measurement was complete, and whether the reclamation actually happened;
+// freed is only meaningful when measured is true.
+func sweepResidue(dir, label string, now time.Time, grace time.Duration, note func(string), noteFail func(string), remove func(string) error) (freed int64, measured, reclaimed bool) {
 	info, err := os.Lstat(dir)
 	if err != nil || !info.IsDir() {
 		return // foreign or vanished state, never touched
@@ -58,13 +61,20 @@ func sweepResidue(dir, label string, now time.Time, grace time.Duration, note fu
 		f.Close()
 		return
 	}
+	freedN, measured := treeSize(dir)
 	if err := reclaimClaim(dir, remove); err != nil {
 		f.Close()
-		note(sweepNote(dir, label, "reclaim %s: %v", label, err))
-		return
+		// A failed cleanup is a real failed reclamation: the round's
+		// failure fact carries the bounded, redacted line.
+		noteFail(sweepNote(dir, label, "reclaim %s: %v", label, err))
+		return 0, false, false
 	}
 	f.Close()
 	note(fmt.Sprintf("reclaimed %s", label))
+	if !measured {
+		return 0, false, true // reclaimed, but the freed amount stayed unknown
+	}
+	return freedN, true, true
 }
 
 // reclaimClaim removes a dead claim tree while its spool lock is held:

@@ -25,10 +25,11 @@ const (
 	heartbeatTimeout  = 3 * time.Second  // each attempt's own bound
 )
 
-// runnerID is the opaque node identity: the 16 lower hex chars of
+// RunnerID is the opaque node identity, shared with the Server so a
+// colocated install can be recognised by id alone (never by path).: the 16 lower hex chars of
 // SHA256(hostname+NUL+runtime) — stable across restarts of one runtime,
 // distinct across hosts and runtime roots.
-func runnerID(runtime string) string {
+func RunnerID(runtime string) string {
 	host, _ := os.Hostname()
 	sum := sha256.Sum256([]byte(host + "\x00" + runtime))
 	return hex.EncodeToString(sum[:8])

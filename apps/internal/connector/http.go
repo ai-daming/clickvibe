@@ -36,6 +36,9 @@ var collaborationJS []byte
 //go:embed status.js
 var statusJS []byte
 
+//go:embed storage.js
+var storageJS []byte
+
 const (
 	sidCookie = "cv_intake_sid"
 	maxBody   = 2 << 20 // 2 MiB request body cap
@@ -65,6 +68,7 @@ func New(desk protocol.Desk, cfg Config) (*Handler, error) {
 	mux.HandleFunc("GET /snapshot.js", h.asset("text/javascript; charset=utf-8", snapshotJS))
 	mux.HandleFunc("GET /collaboration.js", h.asset("text/javascript; charset=utf-8", collaborationJS))
 	mux.HandleFunc("GET /status.js", h.asset("text/javascript; charset=utf-8", statusJS))
+	mux.HandleFunc("GET /storage.js", h.asset("text/javascript; charset=utf-8", storageJS))
 	mux.HandleFunc("GET /api/projects", h.api(h.projects))
 	mux.HandleFunc("GET /api/items", h.api(h.items))
 	mux.HandleFunc("GET /api/conversations", h.api(h.conversations))

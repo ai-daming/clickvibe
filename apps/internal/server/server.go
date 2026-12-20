@@ -58,8 +58,22 @@ type Server struct {
 	notify    []func(p.Item, p.Comment)
 	runnersMu sync.Mutex
 	runners   map[string]runnerRecord // observation only, never consulted by scheduling
-	subsMu    sync.Mutex
-	subs      map[[2]string][]*eventStream // live SSE stream subscribers, display only
+
+	// Storage & reclaim observation (#597): memory view plus a bounded
+	// persisted trend. Ingest writes; the GET path never does.
+	storageMu               sync.Mutex
+	storageReports          map[string]p.StorageReport
+	storageTrend            []trendPoint
+	storageTrendLoaded      bool
+	storageTrendCorrupt     bool
+	serverStorage           *serverStorageScope
+	storageInstallDir       string
+	localRunner             *localRunnerScope
+	localRunnerLoaded       bool
+	storageCollectInterval  time.Duration
+	storageCollectFirstWait time.Duration
+	subsMu                  sync.Mutex
+	subs                    map[[2]string][]*eventStream // live SSE stream subscribers, display only
 
 	progressSinks   []func(string, string, p.ProgressSummary, bool)
 	pendingProgress map[[2]string]*progressWake
@@ -71,6 +85,7 @@ type Server struct {
 
 func New(root string, projects []p.Project, hosts map[string]p.Host, board bool) (*Server, error) {
 	s := &Server{waits: map[string]string{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}, runners: map[string]runnerRecord{}, subs: map[[2]string][]*eventStream{}}
+	s.initStorageState()
 	for _, pr := range projects {
 		if _, ok := s.projects[pr.Name]; ok || pr.Name == "" || hosts[pr.Name] == nil || pr.Base == "" || !filepath.IsAbs(pr.Path) {
 			return nil, errors.New("invalid or duplicate project")

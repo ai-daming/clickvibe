@@ -57,7 +57,7 @@ function api(path, opts) {
 }
 
 /* ---- tabs ---- */
-var tabs = ['items','talk','board','logs','status'];
+var tabs = ['items','talk','board','logs','status','storage'];
 tabs.forEach(function(t) {
   $('tab-' + t).addEventListener('click', function() {
     tabs.forEach(function(u) {
@@ -69,6 +69,7 @@ tabs.forEach(function(t) {
     if (t === 'board') { $('board-search').click(); }
     if (t === 'logs') $('logs-search').click();
     if (CV.setStatusActive) CV.setStatusActive(t === 'status');
+    if (CV.setStorageActive) CV.setStorageActive(t === 'storage');
     if (CV.setCollabActive) CV.setCollabActive(t === 'items');
   });
 });
