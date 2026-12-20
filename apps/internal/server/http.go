@@ -93,7 +93,12 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler) http.
 		case "feedback":
 			response, e = s.feedback(ctx, key)
 		case "tick":
-			_, e = s.current(key, true)
+			// The renewal is the whole contract and happens first: any
+			// optional snapshot body is parsed best-effort afterwards and
+			// can never fail a tick the lease already answered.
+			if _, e = s.current(key, true); e == nil {
+				s.setSnapshot(key, r.Body, secret, password)
+			}
 		case "heartbeat":
 			var v p.RunnerSnapshot
 			if e = decode(&v); e == nil {
@@ -159,7 +164,11 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler) http.
 			return
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/api/logs/collaboration" {
-			s.collaborationLog(w, r)
+			s.collaborationLog(w, r, secret, password)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/events/stream" {
+			s.serveEvents(w, r)
 			return
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/api/status" {

@@ -15,6 +15,7 @@ func TestConsoleAssetsServed(t *testing.T) {
 	for _, tc := range []struct{ path, ct string }{
 		{"/console.css", "text/css"},
 		{"/console.js", "text/javascript"},
+		{"/snapshot.js", "text/javascript"},
 		{"/collaboration.js", "text/javascript"},
 		{"/status.js", "text/javascript"},
 	} {
@@ -31,10 +32,29 @@ func TestConsoleAssetsServed(t *testing.T) {
 		if res.Header.Get("X-Content-Type-Options") != "nosniff" {
 			t.Fatalf("%s: missing nosniff", tc.path)
 		}
+		// 运行快照是全局运行态与单工单协作共用的只读渲染：契约校验与
+		// 渲染只写一次，永远经 textContent，不得出现任何字符串拼 HTML 的路径。
+		if tc.path == "/snapshot.js" {
+			s := string(body)
+			if !strings.Contains(s, "CV.snapshot") {
+				t.Fatal("snapshot view must publish the shared CV.snapshot entry")
+			}
+			if !strings.Contains(s, "used_seconds") || !strings.Contains(s, "tool_active") {
+				t.Fatal("snapshot view must render the frozen TeamSnapshot contract")
+			}
+			for _, forbidden := range []string{"POST", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "fetch("} {
+				if strings.Contains(s, forbidden) {
+					t.Fatalf("snapshot view must never write HTML from strings or fetch: contains %q", forbidden)
+				}
+			}
+		}
 		if tc.path == "/collaboration.js" {
 			s := string(body)
 			if !strings.Contains(s, "/api/logs/collaboration") {
 				t.Fatal("collaboration view must query /api/logs/collaboration")
+			}
+			if !strings.Contains(s, "/api/events/stream") {
+				t.Fatal("collaboration view must subscribe to /api/events/stream for in-flight issues")
 			}
 			for _, forbidden := range []string{"POST", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"} {
 				if strings.Contains(s, forbidden) {
@@ -84,7 +104,7 @@ func TestConsoleAssetsServed(t *testing.T) {
 		t.Fatalf("exec path must 404, got %d", res.StatusCode)
 	}
 
-	for _, ref := range []string{`/console.css`, `/console.js`, `/collaboration.js`, `/status.js`} {
+	for _, ref := range []string{`/console.css`, `/console.js`, `/snapshot.js`, `/collaboration.js`, `/status.js`} {
 		if !strings.Contains(string(html), ref) {
 			t.Fatalf("served page must reference %s so the split is real", ref)
 		}

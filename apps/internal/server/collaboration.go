@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -51,6 +52,25 @@ type collaborationReport struct {
 	// Delivery holds the recorded delivery facts, kept separate from the
 	// review-derived facts above. Nil before a first delivery.
 	Delivery *collabDelivery `json:"delivery,omitempty"`
+	// Snapshot is the live execution observation the in-flight team last
+	// attached to its lease tick, display-sanitized. Memory-only on the
+	// Server side: absent until the team's next tick after a restart, and
+	// gone the moment the lease expires or is released.
+	Snapshot *p.TeamSnapshot `json:"snapshot,omitempty"`
+	// LatestEvent carries only the newest archived event's safe metadata —
+	// time, agent and kind. The body stays in the archive; whoever needs
+	// it reads the log.
+	LatestEvent *collabLatestEvent `json:"latest_event,omitempty"`
+}
+
+// collabLatestEvent is the newest archived event's display metadata: three
+// bounded, redacted strings and nothing else. Time is the recorded archive
+// instant; an event whose recorded time is not RFC3339 is bad data and is
+// stepped over, never surfaced.
+type collabLatestEvent struct {
+	Time  string `json:"time"`
+	Agent string `json:"agent"`
+	Kind  string `json:"kind"`
 }
 
 // collabMember is one member instance: a member id inside one run, with
@@ -188,13 +208,30 @@ type collabDelivery struct {
 	Review *p.Review `json:"review,omitempty"`
 }
 
+// Logs already sorts by timestamp. Skip invalid clocks and expose only
+// the newest event's metadata, even for model and private-message events.
+func latestEvent(es []p.Event, token, password string) *collabLatestEvent {
+	for i := len(es) - 1; i >= 0; i-- {
+		e := es[i]
+		at, err := time.Parse(time.RFC3339Nano, e.Time)
+		if err == nil {
+			return &collabLatestEvent{
+				Time:  at.UTC().Format(time.RFC3339Nano),
+				Agent: snapshotText(e.Agent, token, password),
+				Kind:  snapshotText(e.Kind, token, password),
+			}
+		}
+	}
+	return nil
+}
+
 // collaborationLog serves GET /api/logs/collaboration?project=&issue=.
 // Both parameters are mandatory and exact — the endpoint never answers a
 // whole project or everything. Every source is read before anything is
 // written back, so a failed read answers one bounded error and never a
 // partial success, and the read performs no write anywhere: no lease
 // cleanup or announcement, no decision change, no platform call.
-func (s *Server) collaborationLog(w http.ResponseWriter, r *http.Request) {
+func (s *Server) collaborationLog(w http.ResponseWriter, r *http.Request, token, password string) {
 	q := r.URL.Query()
 	project, issue := q.Get("project"), q.Get("issue")
 	pr, ok := s.projects[project]
@@ -214,12 +251,16 @@ func (s *Server) collaborationLog(w http.ResponseWriter, r *http.Request) {
 	}
 	l, running := s.activeLease(project, issue)
 	report := collaborationReport{Project: project, Issue: issue}
-	if running && l.Job.Claim != "" {
-		report.ActiveSession = p.RunSession(l.Job.Claim)
+	if running {
+		if l.Job.Claim != "" {
+			report.ActiveSession = p.RunSession(l.Job.Claim)
+		}
+		report.Snapshot = l.snapshot
 	}
 	report.Members, report.Unattributed = projectMembers(es, report.ActiveSession)
 	report.Review = projectReview(d)
 	report.Delivery = projectDelivery(d)
+	report.LatestEvent = latestEvent(es, token, password)
 	b, err := json.Marshal(report)
 	if err != nil {
 		http.Error(w, Safe(err), http.StatusInternalServerError)

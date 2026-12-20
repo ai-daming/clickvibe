@@ -150,7 +150,12 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 	event.Profile = profile(target.Profiles, event.Role, event.Agent)
 	event.Project, event.Issue = target.Project, target.Issue
 	event.ID = id
-	return atomicWrite(path, event)
+	if err := atomicWrite(path, event); err != nil {
+		return err
+	}
+	// Replays returned above. Only a newly durable event changes the view.
+	s.notifyEvents(target.Project, target.Issue)
+	return nil
 }
 func (s *Server) Logs(ctx context.Context, name, id string) ([]p.Event, error) {
 	if _, ok := s.projects[name]; name != "" && !ok {

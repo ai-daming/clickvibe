@@ -119,9 +119,13 @@
 
   /* ---- 协作与审查卡片 ---- */
   .collab .collab-bar { display:flex; gap:8px; align-items:center; flex-wrap:wrap;
-    color:var(--muted); font-size:12px; margin:-2px 0 10px; min-height:18px; }
+    color:var(--muted); font-size:12px; margin:-2px 0 10px; min-height:18px; min-width:0; }
   .collab .collab-bar.err { color:var(--danger); }
   .collab .collab-bar button { padding:1px 10px; font-size:12px; }
+  /* 连接状态独立成行：建连中 / 已连接 / 降级回退各有措辞，不会被读取
+     错误条或重渲染覆盖。 */
+  .collab .collab-mode { color:var(--muted); font-size:12px; margin:-2px 0 10px;
+    overflow-wrap:anywhere; }
   /* 卡片开头的轻量跳转：纯锚点滚动的小按钮，窄屏换行不横溢。 */
   .collab .collab-jumps { display:flex; gap:8px; align-items:center; flex-wrap:wrap;
     margin:0 0 10px; }
@@ -150,6 +154,16 @@
     background:#f6f8fa; border-radius:4px; padding:1px 4px; }
   .collab .sub { color:var(--muted); font-size:12px; margin:2px 0; overflow-wrap:anywhere; white-space:pre-wrap; }
   .collab .note { color:var(--muted); font-size:12px; margin:4px 0; }
+  /* 运行快照（与运行态共用）：左强调条的盒内预算与逐成员状态。 */
+  .snapshot { border:1px solid var(--line); border-left:4px solid var(--accent);
+    border-radius:8px; padding:10px 12px; margin:8px 0; min-width:0; }
+  .snapshot .snap-head { display:flex; gap:8px; align-items:center; flex-wrap:wrap;
+    font-weight:600; margin-bottom:4px; }
+  .snapshot .grid { margin-top:8px; margin-bottom:2px;
+    grid-template-columns:repeat(auto-fill,minmax(min(260px,100%),1fr)); }
+  /* 窄屏长字段换行：成员卡与行内值不撑破快照盒。 */
+  .snapshot .member { min-width:0; }
+  .snapshot .kv, .snapshot .m-name { overflow-wrap:anywhere; }
   .collab .warnline { color:var(--warn); background:var(--warn-weak); border-radius:8px;
     padding:6px 10px; font-size:13px; margin:6px 0; overflow-wrap:anywhere; }
   .collab .dangerline { color:var(--danger); background:var(--danger-weak); border-radius:8px;

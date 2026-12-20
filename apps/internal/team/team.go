@@ -144,6 +144,14 @@ type member struct {
 	invite           int
 	assigned         string
 	view             []protocol.Review
+	// Tick-snapshot observations, all written under mu: the live round's
+	// start and progress tracker, the latest in-flight tool or whitelisted
+	// command summary (set by the session, already snapshot-safe), and the
+	// last composed prompt's size.
+	sessStart    time.Time
+	prog         *progressTracker
+	activity     string
+	contextBytes int
 }
 
 type workResult struct {
@@ -333,6 +341,14 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			}
 		}
 	}()
+	// Register the tick snapshot sampler with the Node client when its sink
+	// offers it, and withdraw it on exit. Defers run last-in-first-out, so
+	// the withdrawal lands before the cleanup above joins the workers: a
+	// tick renewed after the run returned never samples again.
+	if reg, ok := sink.(snapshotRegistrar); ok {
+		reg.SetTeamSnapshot(t.sampleSnapshot)
+		defer reg.SetTeamSnapshot(nil)
+	}
 	// Freeze, once for this run, what each role runs with: the professional
 	// definition snapshot and the resolved command. Conflicts, missing skill
 	// files and over-broad allowlists fail here with a diagnosis, before any
@@ -1800,6 +1816,18 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	session := newSession(cctx, t, m, reply)
+	// The tick snapshot samples this live round under mu, and the size of
+	// the prompt it actually runs with is the member's context occupancy.
+	// The clear runs on every path after this point, so no finished round
+	// ever reads as live.
+	t.mu.Lock()
+	m.contextBytes, m.sessStart, m.prog = len(in), time.Now(), session.prog
+	t.mu.Unlock()
+	defer func() {
+		t.mu.Lock()
+		m.sessStart, m.prog = time.Time{}, nil
+		t.mu.Unlock()
+	}()
 	// Two hard bounds cover one member round: the configured round timeout
 	// through the context, and the no-progress watchdog — a silent process
 	// with no tool activity is terminated with its whole process group

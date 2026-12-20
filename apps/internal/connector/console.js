@@ -69,6 +69,7 @@ tabs.forEach(function(t) {
     if (t === 'board') { $('board-search').click(); }
     if (t === 'logs') $('logs-search').click();
     if (CV.setStatusActive) CV.setStatusActive(t === 'status');
+    if (CV.setCollabActive) CV.setCollabActive(t === 'items');
   });
 });
 
@@ -113,6 +114,9 @@ function loadItems(background) {
   var ticket = ++itemTicket;
   if (!background) {
     clearBanner('items-banner');
+    // 清空详情前同步卸载协作卡：项目切换、刷新与工单操作后的重渲染都经
+    // 这里，旧卡的连接、定时器与在途请求立即让位，绝不留给已卸载的 DOM。
+    if (CV.collab && CV.collab.unmount) CV.collab.unmount();
     $('items-list').textContent = '';
     $('item-detail').textContent = '';
     $('item-detail').style.display = 'none';
