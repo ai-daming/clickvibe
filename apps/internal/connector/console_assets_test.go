@@ -117,6 +117,14 @@ func TestConsoleAssetsServed(t *testing.T) {
 			t.Fatalf(`served page must keep id="%s"`, id)
 		}
 	}
+	// 日志页的组合查询条件（含 kind/agent/session/since/limit）与导出链接
+	// 也必须留在页面里：前端行为测试与真实浏览器验收都驱动这些选择器。
+	for _, id := range []string{"logs-kind", "logs-agent", "logs-session", "logs-since",
+		"logs-limit", "logs-search", "logs-export"} {
+		if !strings.Contains(string(html), `id="`+id+`"`) {
+			t.Fatalf(`served page must keep id=%q`, id)
+		}
+	}
 	// 运行态的标签页、区块与全部挂载点必须留在页面里。
 	for _, id := range []string{"tab-status", "sec-status", "status-body", "status-banner", "status-meta", "status-refresh"} {
 		if !strings.Contains(string(html), `id="`+id+`"`) {

@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net/url"
 	"os"
 	"os/exec"
@@ -118,6 +118,11 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 		return fmt.Errorf("runner already running: %w", err)
 	}
 	defer guard.Close()
+	// The main process logs to the process default — the loggers here are
+	// explicit locals, so nothing in this package ever touches the global
+	// handler; the team process alone swaps its client's logger for the
+	// claim's team.log, before any goroutine shares that client.
+	logger := slog.Default()
 	client := NewClient(c.Server, token, "", c.Runtime)
 	// Every exit path stops the reporter with the runner itself.
 	beatCtx, stopBeats := context.WithCancel(ctx)
@@ -138,7 +143,7 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 				go func() {
 					defer sweeping.Store(false)
 					sweepRuntime(c, time.Now(), func(msg string) {
-						log.Printf("sweep: %s", msg)
+						logger.Info("sweep", "detail", msg)
 					})
 				}()
 			}
@@ -146,7 +151,11 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 		if time.Now().After(retry) {
 			drain, stop := context.WithTimeout(ctx, 5*time.Second)
 			if err := client.drain(drain); err != nil {
-				log.Printf("archive recovery: %s", cleanFailure(err.Error(), token))
+				var failure *serverFailure
+				if errors.As(err, &failure) {
+					err = failure
+				}
+				logger.Warn("archive recovery", "err", err)
 			}
 			stop()
 			retry = time.Now().Add(time.Minute)
@@ -173,14 +182,14 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 				if once {
 					return err
 				}
-				log.Printf("claim failed: %v", err)
+				logger.Warn("claim failed", "err", err)
 			} else if job.Claim != "" {
 				lock, err := Lock(teamPath(c, job))
 				if errors.Is(err, syscall.EWOULDBLOCK) && !once {
 					// A revoked team may still be finishing its final turn.
 					// Its slot remains counted. Leave the unused claim to
 					// expire while other issues continue to be served.
-					log.Printf("waiting for prior team to exit for %s/%s", job.Project.Name, job.Issue.ID)
+					logger.Info("waiting for prior team to exit", "project", job.Project.Name, "issue", job.Issue.ID, "session", p.RunSession(job.Claim))
 					select {
 					case <-ctx.Done():
 						return nil
@@ -195,12 +204,12 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 					defer lock.Close()
 					return Execute(ctx, c, token, job, run)
 				}
-				e = start(configPath, c, job, lock)
+				e = start(logger, configPath, job, lock)
 				lock.Close()
 				if e != nil {
 					return e
 				}
-				log.Printf("started %s/%s", job.Project.Name, job.Issue.ID)
+				logger.Info("team launched", "project", job.Project.Name, "issue", job.Issue.ID, "session", p.RunSession(job.Claim))
 				continue
 			} else if once {
 				return nil
@@ -216,7 +225,7 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 	}
 	return nil
 }
-func start(configPath string, c Config, j p.Job, lock *os.File) error {
+func start(logger *slog.Logger, configPath string, j p.Job, lock *os.File) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -229,19 +238,16 @@ func start(configPath string, c Config, j p.Job, lock *os.File) error {
 	cmd.Stdin = strings.NewReader(string(b))
 	cmd.ExtraFiles = []*os.File{lock}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	output, e := os.OpenFile(filepath.Join(c.Runtime, "teams.log"), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0600)
-	if e != nil {
-		return e
-	}
-	defer output.Close()
-	cmd.Stdout = output
-	cmd.Stderr = output
+	// No parent-side log handle at all: the child records its own bounded,
+	// redacted team.log under its spool lock, raw child stdout is discarded
+	// so private chat and model output never reach disk unfiltered, and a
+	// hot upgrade never depends on opening a file here.
 	if e = cmd.Start(); e != nil {
 		return e
 	}
 	go func() {
 		if e := cmd.Wait(); e != nil {
-			log.Printf("team exit: %v", e)
+			logger.Warn("team exit", "project", j.Project.Name, "issue", j.Issue.ID, "session", p.RunSession(j.Claim), "err", e)
 		}
 	}()
 	return nil
@@ -270,7 +276,7 @@ func Child(ctx context.Context, c Config, token string, stdin io.Reader, run Run
 	}
 	return Execute(ctx, c, token, job, run)
 }
-func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) error {
+func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) (err error) {
 	if j.Claim == "" || filepath.Base(j.Claim) != j.Claim || strings.HasPrefix(j.Claim, ".") {
 		return errors.New("bad claim")
 	}
@@ -283,9 +289,34 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 		return e
 	}
 	defer spool.Close()
+	// The team's own record, held for as long as this process holds the
+	// spool lock: safe lifecycle and failure facts only — never raw chat,
+	// prompts or model output — redacted and bounded by the obs boundary.
+	// An unavailable log degrades to silence inside openTeamLog.
+	tlog, closeTeamLog := openTeamLog(dir, token, j.Claim)
+	defer closeTeamLog.Close()
+	session := p.RunSession(j.Claim)
+	tlog = tlog.With("project", j.Project.Name, "issue", j.Issue.ID, "session", session)
+	tlog.Info("team started")
+	var result p.Result
+	started := time.Now()
+	defer func() {
+		if err != nil {
+			// The run's error is untrusted — it may carry private chat,
+			// model prompts or an HTTP body — so the record keeps only the
+			// fixed operation category and the allowed context classes;
+			// the redacted cause stays in the result summary alone.
+			tlog.Warn("team finished", "status", "failed", "duration_ms", time.Since(started).Milliseconds(), "err", teamFailureClass(err))
+			return
+		}
+		tlog.Info("team finished", "status", result.Status, "duration_ms", time.Since(started).Milliseconds())
+	}()
 	client := NewClient(c.Server, token, j.Claim, dir)
-	if err := client.tick(ctx); err != nil {
-		return err
+	// The only logger swap, made before the client reaches the heartbeat
+	// goroutine or the run.
+	client.bgLog = tlog
+	if e := client.tick(ctx); e != nil {
+		return e
 	}
 	// This extra lock protects the local branch even if a new runtime root
 	// is used or an expired team has not yet observed a revoked lease.
@@ -317,17 +348,21 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 						cancel()
 						return
 					}
-					log.Printf("claim heartbeat: %v", e)
+					// A canceled run is ending anyway; its shutdown noise
+					// stays out of the record.
+					if work.Err() == nil {
+						tlog.Warn("claim heartbeat", "err", e)
+					}
 				} else {
 					last = time.Now()
 				}
 			}
 		}
 	}()
-	if err := client.Log(work, p.Event{ID: "node.start", Role: "runner", Kind: "start", Agent: "runner", Text: j.Project.Name + "/" + j.Issue.ID}); err != nil {
-		return err
+	if e := client.Log(work, p.Event{ID: "node.start", Role: "runner", Kind: "start", Agent: "runner", Session: session, Text: j.Project.Name + "/" + j.Issue.ID}); e != nil {
+		return e
 	}
-	result, err := run(work, j, c.Models, dir, client)
+	result, err = run(work, j, c.Models, dir, client)
 	if work.Err() != nil {
 		return work.Err()
 	}
@@ -339,7 +374,7 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 	if e != nil {
 		return e
 	}
-	if e = client.Log(work, p.Event{ID: "node.finish", Role: "runner", Agent: "runner", Kind: "decision", Text: string(data)}); e != nil {
+	if e = client.Log(work, p.Event{ID: "node.finish", Role: "runner", Agent: "runner", Kind: "decision", Session: session, Text: string(data)}); e != nil {
 		return e
 	}
 	// flush handles reconnects. Pending events remain on disk for the next drain.
@@ -353,7 +388,7 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 		return fmt.Errorf("check project after result submission: %w", e)
 	}
 	if err != nil {
-		return err
+		return runFailure{err}
 	}
 	if result.Status == "failed" {
 		return errors.New("team reported failure; check execution log")

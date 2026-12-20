@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -18,7 +19,9 @@ func validateProject(ctx context.Context, pr p.Project) error {
 	ctx, stop := context.WithTimeout(ctx, 10*time.Second)
 	defer stop()
 	git := func(args ...string) (string, error) {
+		start := time.Now()
 		data, e := exec.CommandContext(ctx, "git", append([]string{"-C", pr.Path}, args...)...).Output()
+		obs.External(ctx, "git "+args[0], pr.Name, start, e)
 		return strings.TrimSpace(string(data)), e
 	}
 	if _, err := git("check-ref-format", "refs/heads/"+pr.Base); err != nil || pr.Base == "" || strings.HasPrefix(pr.Base, "-") {

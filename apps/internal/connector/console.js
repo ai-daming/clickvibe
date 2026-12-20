@@ -873,21 +873,38 @@ $('board-search').addEventListener('click', function() {
 });
 
 /* ---- logs ---- */
+/* 查询条件在提交时刻形成快照：列表请求与 NDJSON 导出链接共用同一份参数
+   串，期间编辑输入框不影响已提交的查询与其导出，下一次查询才采用新值。
+   除 project（恒传）外空条件不发送，值一律 encodeURIComponent；since/limit
+   的合法性由服务端裁决，400 诊断经 api() 上横幅。 */
 function logsQuery() {
-  return '/api/logs?project=' + encodeURIComponent($('logs-project').value) +
-    '&issue=' + encodeURIComponent($('logs-issue').value.trim()) +
-    '&profile=' + encodeURIComponent($('logs-profile').value.trim());
+  return '/api/logs?' + [
+    ['project', $('logs-project').value],
+    ['issue', $('logs-issue').value.trim()],
+    ['profile', $('logs-profile').value.trim()],
+    ['kind', $('logs-kind').value.trim()],
+    ['agent', $('logs-agent').value.trim()],
+    ['session', $('logs-session').value.trim()],
+    ['since', $('logs-since').value.trim()],
+    ['limit', $('logs-limit').value.trim()],
+  ].filter(function (p) { return p[0] === 'project' || p[1] !== ''; })
+   .map(function (p) { return p[0] + '=' + encodeURIComponent(p[1]); })
+   .join('&');
 }
 $('logs-search').addEventListener('click', function() {
   clearBanner('logs-banner');
-  var btn = $('logs-search'); busy(btn, true);
-  api(logsQuery()).then(function(d) {
+  var btn = $('logs-search');
+  busy(btn, true);
+  var exp = $('logs-export');
+  exp.style.display = 'none'; // 新查询开始即隐藏旧导出
+  $('logs-list').textContent = ''; // 并清空旧列表，失败或空结果不留旧数据
+  var q = logsQuery(); // 提交时刻快照：列表与导出链接共用
+  api(q).then(function(d) {
     busy(btn, false);
-    var list = $('logs-list'); list.textContent = '';
+    var list = $('logs-list');
     var events = d.events || [];
-    var exp = $('logs-export');
     exp.style.display = 'inline';
-    exp.href = logsQuery().replace('/api/logs?', '/api/logs/export?');
+    exp.href = q.replace('/api/logs?', '/api/logs/export?');
     if (!events.length) { banner('logs-banner','empty','暂无日志'); return; }
     events.forEach(function(e) {
       var el = document.createElement('div'); el.className = 'event';
@@ -915,7 +932,10 @@ $('logs-search').addEventListener('click', function() {
       el.appendChild(meta); el.appendChild(body);
       list.appendChild(el);
     });
-  }).catch(function(e){ busy(btn, false); banner('logs-banner','error', e.message); });
+  }).catch(function(e){
+    busy(btn, false);
+    banner('logs-banner','error', e.message); // 列表与旧导出已在开始时清掉
+  });
 });
 
 /* ---- 供协作视图复用的帮助函数 ---- */

@@ -23,6 +23,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -62,6 +63,7 @@ type collaborationReport struct {
 	// time, agent and kind. The body stays in the archive; whoever needs
 	// it reads the log.
 	LatestEvent *collabLatestEvent `json:"latest_event,omitempty"`
+	Recap       recapReport        `json:"recap"`
 }
 
 // collabLatestEvent is the newest archived event's display metadata: three
@@ -242,12 +244,12 @@ func (s *Server) collaborationLog(w http.ResponseWriter, r *http.Request, token,
 	}
 	es, err := s.Logs(r.Context(), project, issue)
 	if err != nil {
-		http.Error(w, Safe(err), http.StatusUnprocessableEntity)
+		http.Error(w, obs.HTTPError(w, err.Error()), http.StatusUnprocessableEntity)
 		return
 	}
 	d, err := readDecision(r.Context(), pr, issue)
 	if err != nil {
-		http.Error(w, Safe(err), http.StatusUnprocessableEntity)
+		http.Error(w, obs.HTTPError(w, err.Error()), http.StatusUnprocessableEntity)
 		return
 	}
 	l, running := s.activeLease(project, issue)
@@ -263,9 +265,10 @@ func (s *Server) collaborationLog(w http.ResponseWriter, r *http.Request, token,
 	report.Review = projectReview(d)
 	report.Delivery = projectDelivery(d)
 	report.LatestEvent = latestEvent(es, token, password)
+	report.Recap = projectRecap(es, d.Drifts)
 	b, err := json.Marshal(report)
 	if err != nil {
-		http.Error(w, Safe(err), http.StatusInternalServerError)
+		http.Error(w, obs.HTTPError(w, err.Error()), http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -317,7 +320,7 @@ func projectMembers(es []p.Event, active string) ([]collabMember, int) {
 		}
 		// A decision event is team history only when a reviewer recorded it:
 		// the Runner's own finish record (node.finish: role runner, kind
-		// decision, no session) and any other role's decision are neither a
+		// decision) and any other role's decision are neither a
 		// member nor missing history — counting them would report every
 		// node-executed issue as insufficient. Human audit records never
 		// carry a team kind and are filtered above; they are no members.

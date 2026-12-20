@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -110,7 +111,9 @@ func (h *Host) diagRun(ctx context.Context, phase string, stdout io.Writer, limi
 	stderr := &logTail{}
 	cmd.Stderr = stderr
 	cmd.WaitDelay = diagWaitDelay
+	start := time.Now()
 	if err := cmd.Start(); err != nil {
+		obs.External(ctx, phase, h.project.Name, start, err)
 		return diagCmdErr(ctx, phase, err, stderr.Tail())
 	}
 	waitErr := cmd.Wait()
@@ -119,14 +122,17 @@ func (h *Host) diagRun(ctx context.Context, phase string, stdout io.Writer, limi
 	}
 	stderr.Close()
 	if bound != nil && bound.hit {
+		obs.External(ctx, phase, h.project.Name, start, errDiagBound)
 		return &failure{phase: phase, cause: "output exceeded its read bound"}
 	}
 	// ErrWaitDelay reports only the forced close of pipes a lingering
 	// grandchild kept open: the output and exit state were already
 	// observed in full.
 	if waitErr != nil && !errors.Is(waitErr, exec.ErrWaitDelay) {
+		obs.External(ctx, phase, h.project.Name, start, waitErr)
 		return diagCmdErr(ctx, phase, waitErr, stderr.Tail())
 	}
+	obs.External(ctx, phase, h.project.Name, start, nil)
 	return nil
 }
 

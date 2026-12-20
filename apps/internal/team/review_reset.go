@@ -140,11 +140,16 @@ func (t *team) recordReset(ctx context.Context, op operation) error {
 	// identity and task continue unchanged. The generation bump drops any
 	// still-finishing call's stale output instead of writing it back.
 	t.mu.Lock()
+	rotated := make([]*member, 0, len(t.members))
 	for _, m := range t.members {
 		m.hist = []string{designResetSessionNote}
 		m.histGen++
+		rotated = append(rotated, m)
 	}
 	t.mu.Unlock()
+	for _, m := range rotated {
+		_ = t.logf(ctx, m.id, m.role, "context_rotation", "", "design reset")
+	}
 	return t.logf(ctx, "lead", "lead", "decision", "", "reset: "+op.Summary)
 }
 

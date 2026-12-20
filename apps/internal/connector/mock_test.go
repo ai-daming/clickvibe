@@ -127,17 +127,17 @@ func (m *mockDesk) Comment(_ context.Context, project, issue string, c protocol.
 	return nil
 }
 
-func (m *mockDesk) Logs(_ context.Context, project, issue string) ([]protocol.Event, error) {
+func (m *mockDesk) LogsQuery(_ context.Context, q protocol.LogQuery) ([]protocol.Event, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if project == "" && issue == "" {
-		return append([]protocol.Event(nil), m.events...), nil
-	}
 	var out []protocol.Event
 	for _, e := range m.events {
-		if strings.Contains(e.Text, project) || strings.Contains(e.Text, issue) {
+		if (q.Project == "" || q.Project == e.Project) && (q.Issue == "" || q.Issue == e.Issue) && q.Match(e) {
 			out = append(out, e)
 		}
+	}
+	if q.Limit > 0 && q.Limit < len(out) {
+		out = out[len(out)-q.Limit:]
 	}
 	return out, nil
 }

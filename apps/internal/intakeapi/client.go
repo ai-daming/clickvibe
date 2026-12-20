@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -16,6 +17,26 @@ import (
 // errFailed is the fixed client-side error. It never carries a status,
 // a URL or any other detail of the failed exchange.
 var errFailed = errors.New("intake: request failed")
+
+// Failure exposes only fixed diagnostic categories to the Intake process.
+// Preserve the opaque client error returned to model tools.
+type Failure struct {
+	Operation, Reason string
+}
+
+func (*Failure) Error() string { return errFailed.Error() }
+func (*Failure) Unwrap() error { return errFailed }
+
+func requestFailure(path string, err error) error {
+	reason := "upstream request failed"
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		reason = "upstream timeout"
+	case errors.Is(err, context.Canceled):
+		reason = "request canceled"
+	}
+	return &Failure{strings.TrimPrefix(path, Prefix), reason}
+}
 
 // Client calls a Registry over HTTP for exactly one active scope.
 type Client struct {
@@ -64,7 +85,7 @@ func (c *Client) do(ctx context.Context, method, path string, query string, in a
 	}
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return nil, errFailed
+		return nil, requestFailure(path, err)
 	}
 	defer resp.Body.Close()
 	// One byte more than the limit distinguishes an oversized response
@@ -72,13 +93,13 @@ func (c *Client) do(ctx context.Context, method, path string, query string, in a
 	// silently truncated data.
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
-		return nil, errFailed
+		return nil, requestFailure(path, err)
 	}
 	if len(data) > maxBody {
-		return nil, errFailed
+		return nil, &Failure{strings.TrimPrefix(path, Prefix), "upstream response too large"}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, errFailed
+		return nil, &Failure{strings.TrimPrefix(path, Prefix), fmt.Sprintf("upstream HTTP %d", resp.StatusCode)}
 	}
 	return data, nil
 }
@@ -95,7 +116,7 @@ func (c *Client) call(ctx context.Context, path, query string, in, out any) erro
 		return err
 	}
 	if err := json.Unmarshal(data, out); err != nil {
-		return errFailed
+		return &Failure{strings.TrimPrefix(path, Prefix), "invalid upstream JSON"}
 	}
 	return nil
 }
@@ -110,7 +131,7 @@ func (c *Client) Projects(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	if out.Projects == nil {
-		return nil, errFailed
+		return nil, &Failure{"projects", "missing projects"}
 	}
 	return *out.Projects, nil
 }
@@ -126,7 +147,7 @@ func (c *Client) Items(ctx context.Context, project string) ([]p.Item, error) {
 		return nil, err
 	}
 	if out.Items == nil {
-		return nil, errFailed
+		return nil, &Failure{"items", "missing items"}
 	}
 	return *out.Items, nil
 }
@@ -139,7 +160,7 @@ func (c *Client) Item(ctx context.Context, project, issue string) (p.Item, error
 		return p.Item{}, err
 	}
 	if it.Issue.ID == "" {
-		return p.Item{}, errFailed
+		return p.Item{}, &Failure{"item", "missing issue ID"}
 	}
 	return it, nil
 }
@@ -152,7 +173,7 @@ func (c *Client) Create(ctx context.Context, project, title, body, requestID str
 		return p.Issue{}, err
 	}
 	if iss.ID == "" {
-		return p.Issue{}, errFailed
+		return p.Issue{}, &Failure{"create", "missing issue ID"}
 	}
 	return iss, nil
 }

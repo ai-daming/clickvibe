@@ -5,13 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/connector"
 	"github.com/ai-daming/clickvibe/apps/internal/node"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/team"
@@ -33,7 +36,11 @@ func TestLiveTeamProgress(t *testing.T) {
 	if err != nil || job.Claim == "" {
 		t.Fatal("claim", err)
 	}
-	srv := httptest.NewServer(desk.Handler("exec-key", "admin", "console-key", http.NotFoundHandler()))
+	ui, err := connector.New(desk, connector.Config{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(desk.Handler("exec-key", "admin", "console-key", ui))
 	defer srv.Close()
 	query := "?project=" + url.QueryEscape(pr.Name) + "&issue=" + url.QueryEscape(issue.ID)
 	get := func(path string) *http.Response {
@@ -133,7 +140,56 @@ call '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_no_chan
 		if runErr != nil {
 			t.Fatal(runErr)
 		}
+		verifyArchivedRun(t, get, query, p.RunSession(job.Claim))
 		return
 	}
 	t.Fatal("no live progress before command finished", scanner.Err())
+}
+
+// Re-read the very same run after the final result has released its lease.
+// No synthetic events or decision fixtures stand in for the runner here.
+func verifyArchivedRun(t *testing.T, get func(string) *http.Response, query, session string) {
+	t.Helper()
+	filters := query + "&kind=model_in&agent=lead&session=" + session + "&since=2000-01-01T00:00:00Z&limit=1"
+	resp := get("/api/logs" + filters)
+	defer resp.Body.Close()
+	var list struct{ Events []p.Event }
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil || len(list.Events) != 1 {
+		t.Fatalf("filtered logs: %d events, err %v", len(list.Events), err)
+	}
+	event := list.Events[0]
+	if event.Kind != "model_in" || event.Agent != "lead" || event.Session != session {
+		t.Fatalf("incorrect archived event: %s %s %s", event.Kind, event.Agent, event.Session)
+	}
+	export := get("/api/logs/export" + filters)
+	defer export.Body.Close()
+	dec := json.NewDecoder(export.Body)
+	var row p.Event
+	if !strings.HasPrefix(export.Header.Get("Content-Type"), "application/x-ndjson") || dec.Decode(&row) != nil || !reflect.DeepEqual(event, row) || dec.Decode(&row) != io.EOF {
+		t.Fatal("NDJSON must contain exactly the visible event")
+	}
+	report := get("/api/logs/collaboration" + query)
+	defer report.Body.Close()
+	var view struct {
+		ActiveSession string `json:"active_session"`
+		Recap         struct {
+			Phase     map[string]int64 `json:"phase_ms"`
+			Rounds    int              `json:"model_rounds"`
+			Watchdog  *int             `json:"watchdog_terminations"`
+			Rotations *int             `json:"context_rotations"`
+			Breaks    *int             `json:"circuit_breaks"`
+		}
+	}
+	if err := json.NewDecoder(report.Body).Decode(&view); err != nil {
+		t.Fatal(err)
+	}
+	recap := view.Recap
+	if view.ActiveSession != "" || recap.Phase["lead"] <= 0 || recap.Rounds != 1 {
+		t.Fatalf("wrong recap after release: %+v", view)
+	}
+	for _, count := range []*int{recap.Watchdog, recap.Rotations, recap.Breaks} {
+		if count == nil || *count != 0 {
+			t.Fatalf("expected explicit zero guardrail counts: %+v", recap)
+		}
+	}
 }

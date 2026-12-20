@@ -74,6 +74,9 @@ func TestContextRotatesWhenPromptExceedsBound(t *testing.T) {
 	if res.Status != "ready" {
 		t.Fatalf("the run must deliver right through the rotated sessions, got %q (%s)", res.Status, res.Summary)
 	}
+	if !sink.hasEvent("context_rotation", "context rotated") {
+		t.Fatal("missing context rotation marker")
+	}
 	// The second Lead session starts rotated.
 	if got, ok := leadModelIn(sink, 2); !ok || !strings.Contains(got, "上下文已轮换") {
 		t.Fatalf("the second Lead session must start rotated: ok=%v", ok)
@@ -270,6 +273,9 @@ func TestResetRotatesActiveWorkers(t *testing.T) {
 	_, err := Run(ctx, j, models, dir, sink)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("the run must stop at the sink's designed cancel after the question: %v", err)
+	}
+	if countEvents(sink, "context_rotation", "design reset") < 2 {
+		t.Fatal("missing per-member rotations on design reset")
 	}
 	// The worker's first reply round still carries its earlier chat line.
 	first, ok := modelInOf(sink, "dev", 2)

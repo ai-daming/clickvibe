@@ -3,7 +3,7 @@ package server
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"strings"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -102,7 +102,7 @@ func (s *Server) linkProposalQuestion(ctx context.Context, j p.Job, question str
 	}
 	d.Proposal.Question = question
 	if err := d.save(ctx, j.Project, j.Issue.ID); err != nil {
-		log.Printf("save body proposal ask reference: %s", Safe(err))
+		slog.Error("save body proposal ask reference", "project", j.Project.Name, "issue", j.Issue.ID, "err", err)
 	}
 }
 
@@ -120,7 +120,7 @@ func (s *Server) setQuestion(key, answered, question string) {
 	// The comment has already been delivered. Never invite a duplicate write
 	// on a display failure. The next heartbeat persists the same lease again.
 	if err := s.persist(l); err != nil {
-		log.Printf("save Lead question reference: %s", strings.ReplaceAll(Safe(err), key, "[claim]"))
+		slog.Error("save Lead question reference", "session", p.RunSession(key), "err", strings.ReplaceAll(Safe(err), key, "[claim]"))
 	}
 }
 
