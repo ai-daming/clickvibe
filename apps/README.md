@@ -50,6 +50,15 @@ Intake 只通过 Server HTTP 接口获取项目名称、开放工单、目标分
 
 也可用 [Pi 配置示例](examples/runner-pi.json) 替换 Runner 配置。示例对三个角色均提供 `read,bash,edit,write,grep,find,ls` 工具，并保留 `--no-extensions`。Lead 不得亲自改交付代码，任何小修改、返工和冲突都派给 Worker。成员的临时文件和供复核的材料分别放在私有的 `TMPDIR` 和 `CV_ARTIFACT_DIR`（见[团队工具](internal/team/README.md#cli-integration)），工作区本身按角色职责可读写。Pi 工具列表本身不构成系统权限隔离，敏感边界需自行用系统权限控制。模型服务需要单独准备，独立运行指无需代码托管平台。
 
+### Ubuntu 安装目录与迁移
+
+Ubuntu 标准安装目录为 `~/.local/clickvibe/`，服务名沿用 `clickvibe-standalone-{server,runner,intake}.service`。程序从配置读取绝对路径。已有安装从 `~/.local/clickvibe-standalone/` 迁入时，保留原版本并按以下顺序切换。
+
+1. 持有两处的 `switch.lock`，备份程序、配置和 systemd 单元及其覆盖配置。核对 Runner 的 `KillMode=process`，执行 `systemctl --user stop clickvibe-standalone-runner.service` 停止领单。保持 Server 在线，核对实际持锁的 Team、租约和讨论请求，等在途工作交回后再停 Server 和 Intake。
+2. 停写后逐项迁移仓库、业务状态、运行目录与发布文件。保留目标目录里代理的 `etc/clickvibe-proxy.yaml` 和 `state/proxy/`，勿整目录覆盖。更新 `data_dir`、`projects[].path`、`runtime`、模型命令及 systemd 中的绝对路径。
+3. 项目路径参与[接入标记](internal/server/enroll.go)的[哈希计算](internal/server/project.go)。核对项目与仓库身份后，将已有标记原样转存至新数据目录，以新路径计算文件名。名称为 `enrolled-` 加上 `name + "\x00" + path + "\x00" + repo` 的 UTF-8 字节的 SHA-256 小写十六进制值。缺省 `repo` 取空串。设置了 `required_label` 的项目跳过自动登记。遇到应有标记缺失或目标冲突时先查明原因，避免重新登记。
+4. 比对 Git 决策引用、租约、会话及附件。执行 `systemctl --user daemon-reload`，按依赖启动已配置的 Intake、Server，核对项目和鉴权后再启动 Runner。回退时保留切换后产生的数据。
+
 ### 从早期独立版升级
 
 运行本目录构建的 `./dist/clickvibe-runner`。从较早的独立版切换时，按以下顺序操作。
