@@ -25,14 +25,9 @@ func TestProjectChecksStayInTheirCopy(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(repo, "from-check")); !os.IsNotExist(err) {
 		t.Fatalf("source touched: %v", err)
 	}
-}
-
-func TestRefuseSharedCacheOverlappingCheckout(t *testing.T) {
-	repo := t.TempDir()
-	tm := &team{repo: repo, dir: t.TempDir()}
 	for _, path := range []string{repo, filepath.Dir(repo), filepath.Join(repo, "cache", "new"), tm.dir, filepath.Join(tm.dir, "wt")} {
 		t.Setenv("GOCACHE", path)
-		if _, err := tm.memberEnv(&member{id: "lead"}); err == nil {
+		if _, err := (&team{repo: repo, dir: tm.dir}).memberEnv(&member{id: "lead"}); err == nil {
 			t.Errorf("unsafe writable cache %s", path)
 		}
 	}

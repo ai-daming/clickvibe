@@ -30,7 +30,8 @@ func privateGitTestRefs(t *testing.T, repo string) string {
 }
 
 func TestPrivateGitWorktreeMetadataIsolationAndBranchVisibility(t *testing.T) {
-	repo := initRepo(t)
+	t.Parallel()
+	repo := initRepoIn(t, t.TempDir())
 	base := headSHA(t, repo)
 	privateGitTestRun(t, repo, "config", "--local", "user.name", "Project User")
 	privateGitTestRun(t, repo, "config", "--local", "user.email", "project@example.org")
@@ -40,11 +41,25 @@ func TestPrivateGitWorktreeMetadataIsolationAndBranchVisibility(t *testing.T) {
 	beforeRefs := privateGitTestRefs(t, repo)
 
 	dir := t.TempDir()
+	tm := &team{repo: repo, dir: dir, branch: "clickvibe/task", base: base, oldRef: base}
+	if _, err := tm.worktree(t.Context(), strings.Repeat("0", 40), "w"); err == nil {
+		t.Fatal("checkout of a missing commit unexpectedly succeeded")
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "wt"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("failed worktree creation left partial copy: %v", entries)
+	}
+	if after := privateGitTestRefs(t, repo); !strings.Contains(after, base+" refs/heads/main") {
+		t.Fatalf("source repository damaged after failed creation:\n%s", after)
+	}
 	unrelated := filepath.Join(dir, "wt", "unrelated")
 	if err := os.MkdirAll(unrelated, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	tm := &team{repo: repo, dir: dir, branch: "clickvibe/task", base: base, oldRef: base}
+
 	wt, err := tm.worktree(t.Context(), base, "lead")
 	if err != nil {
 		t.Fatal(err)
@@ -122,28 +137,9 @@ func TestPrivateGitWorktreeMetadataIsolationAndBranchVisibility(t *testing.T) {
 	}
 }
 
-func TestPrivateGitWorktreeFailureCleansPartialCopy(t *testing.T) {
-	repo := initRepo(t)
-	base := headSHA(t, repo)
-	dir := t.TempDir()
-	tm := &team{repo: repo, dir: dir, branch: "clickvibe/task", base: base}
-	if _, err := tm.worktree(t.Context(), strings.Repeat("0", 40), "w"); err == nil {
-		t.Fatal("checkout of a missing commit unexpectedly succeeded")
-	}
-	entries, err := os.ReadDir(filepath.Join(dir, "wt"))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		t.Fatal(err)
-	}
-	if len(entries) != 0 {
-		t.Fatalf("failed worktree creation left partial copy: %v", entries)
-	}
-	if after := privateGitTestRefs(t, repo); !strings.Contains(after, base+" refs/heads/main") {
-		t.Fatalf("source repository damaged after failed creation:\n%s", after)
-	}
-}
-
 func TestPrivateGitCaptureImportsWorkerCommitAndDirtyChanges(t *testing.T) {
-	repo := initRepo(t)
+	t.Parallel()
+	repo := initRepoIn(t, t.TempDir())
 	base := headSHA(t, repo)
 	privateGitTestRun(t, repo, "branch", "clickvibe/task", base)
 	beforeRefs := privateGitTestRefs(t, repo)
@@ -166,6 +162,17 @@ func TestPrivateGitCaptureImportsWorkerCommitAndDirtyChanges(t *testing.T) {
 		t.Fatalf("worker commit = %q %v", workerCommit, err)
 	}
 
+	// Capture must ignore private hooks and signing.
+	hooks := filepath.Join(wt, ".git", "hooks")
+	if err := os.MkdirAll(hooks, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hooks, "pre-commit"), []byte("#!/bin/sh\nexit 9\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	privateGitTestRun(t, wt, "config", "--local", "core.hooksPath", hooks)
+	privateGitTestRun(t, wt, "config", "--local", "commit.gpgsign", "true")
+	privateGitTestRun(t, wt, "config", "--local", "gpg.program", "/bin/false")
 	// Plus an uncommitted edit and an untracked file.
 	if err := os.WriteFile(filepath.Join(wt, "base.txt"), []byte("dirty\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -207,38 +214,6 @@ func TestPrivateGitCaptureImportsWorkerCommitAndDirtyChanges(t *testing.T) {
 	}
 	if status := privateGitTestRun(t, wt, "status", "--porcelain"); status != "" {
 		t.Fatalf("private checkout still dirty after capture: %q", status)
-	}
-}
-
-func TestPrivateGitDisablesPrivateHooksAndSigning(t *testing.T) {
-	repo := initRepo(t)
-	base := headSHA(t, repo)
-	dir := t.TempDir()
-	tm := &team{repo: repo, dir: dir, branch: "clickvibe/task", base: base}
-	wt, err := tm.worktree(t.Context(), base, "w")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tm.cleanup(context.Background())
-	hooks := filepath.Join(wt, ".git", "hooks")
-	if err := os.MkdirAll(hooks, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(hooks, "pre-commit"), []byte("#!/bin/sh\nexit 9\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	privateGitTestRun(t, wt, "config", "--local", "core.hooksPath", hooks)
-	privateGitTestRun(t, wt, "config", "--local", "commit.gpgsign", "true")
-	privateGitTestRun(t, wt, "config", "--local", "gpg.program", "/bin/false")
-	if err := os.WriteFile(filepath.Join(wt, "base.txt"), []byte("changed\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	commits, err := captureCommits(t.Context(), repo, wt, base, "w2")
-	if err != nil {
-		t.Fatalf("privateGit did not disable private hooks/signing: %v", err)
-	}
-	if len(commits) != 1 || !privateGitFullSHA.MatchString(commits[0]) {
-		t.Fatalf("captured commits = %v", commits)
 	}
 }
 

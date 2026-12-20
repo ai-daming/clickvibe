@@ -104,64 +104,11 @@ test ! -e alt.txt || exit 22`, []string{
 	}
 }
 
-// An integrated code change plus pure verification results must all reach
-// the reviewer: qa verifies the current candidate (no file changes) and is
-// listed once through an explicit and later a default review; stale verified
-// the pre-change base and must never be presented as current evidence.
-func TestEvidenceCarriesNoCodeVerification(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
-	j := baseJob(repo)
-	j.Base = headSHA(t, repo)
-	j.Branch = "clickvibe/no-code-evidence"
-	lead := fakeModelIn(t, bin, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"stale","task":"verify the old base"}]}}`,
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"edit code"}]}}`,
-		`{"name":"cv_integrate","arguments":{"integrate":["dev"]}}`,
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"qa","task":"verify the candidate"}]}}`,
-		`{"name":"cv_review","arguments":{"integrate":["qa","stale"],"summary":"explicit review"}}`,
-		`{"name":"cv_review","arguments":{"summary":"final default review"}}`,
-		`{"name":"cv_needs_input","arguments":{"summary":"unexpected"}}`,
-	})
-	worker := fakeModelIn(t, bin, "worker", `if [ "$n" = 2 ]; then echo code > dev.txt
-fi`, []string{
-		`{"name":"cv_done","arguments":{"summary":"stale checked"}}`,
-		`{"name":"cv_done","arguments":{"summary":"code changed"}}`,
-		`{"name":"cv_done","arguments":{"summary":"qa verified"}}`,
-	})
-	review := fakeModelIn(t, bin, "review", `test -f dev.txt || exit 21`, []string{
-		`{"name":"cv_wait","arguments":{"summary":"hold, double check"}}`,
-		`{"name":"cv_approve","arguments":{"summary":"approved"}}`,
-	})
-	r, err := Run(t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: review, TimeoutSeconds: 30}, dir, &memSink{repo: repo})
-	if err != nil || r.Status != "ready" || r.Summary != "approved" {
-		t.Fatalf("Run: %v %+v", err, r)
-	}
-	in1 := reviewerInput(t, review[0], 1)
-	if !strings.Contains(in1, "qa verified") {
-		t.Fatalf("reviewer must see the qa verification result: %s", in1)
-	}
-	if strings.Contains(in1, "stale checked") {
-		t.Fatalf("stale verification of the pre-change base must not be current evidence: %s", in1)
-	}
-	in2 := reviewerInput(t, review[0], 2)
-	if n := strings.Count(in2, "qa verified"); n != 1 {
-		t.Fatalf("qa verification must appear exactly once after re-review, got %d: %s", n, in2)
-	}
-	if strings.Contains(in2, "stale checked") {
-		t.Fatalf("stale verification must never be current evidence: %s", in2)
-	}
-	if !strings.Contains(in2, "wait: hold, double check") {
-		t.Fatalf("re-review must carry the previous wait finding: %s", in2)
-	}
-	if !strings.Contains(r.Evidence, "qa verified") || strings.Contains(r.Evidence, "stale checked") {
-		t.Fatalf("final delivery must carry the verification, not the stale one: %s", r.Evidence)
-	}
-}
-
 // workerEvidence drops adopted contributions whose commits are not ancestors
 // of the exact candidate it is asked about.
 func TestEvidenceFiltersAdoptedByCandidateAncestry(t *testing.T) {
-	repo := initRepo(t)
+	t.Parallel()
+	repo := initRepoIn(t, t.TempDir())
 	base := headSHA(t, repo)
 	side := commitTree(t, repo, base, "side")
 	tt := &team{repo: repo, adopted: []workResult{

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -77,77 +76,57 @@ func TestTeamQueryMemberStatus(t *testing.T) {
 func TestTeamQueryArtifactPagination(t *testing.T) {
 	tm, _, sess := newQuerySession(t)
 	tm.members["成员"] = &member{id: "成员", role: "worker"}
-	name := filepath.Join(tm.dir, "artifacts", "成员", "结果", "笔记.txt")
-	if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	body := strings.Repeat("甲乙丙丁", 4096) // 48 KiB UTF-8 text
-	if err := os.WriteFile(name, []byte(body), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	var got strings.Builder
-	offset := ""
-	pages := 0
-	for {
-		args := `{"member":"成员","artifact":"结果/笔记.txt"`
-		if offset != "" {
-			args += `,"offset":` + offset
-		}
-		page, err := sess.invoke("cv_team", []byte(args+`}`))
-		if err != nil {
+	for _, tc := range []struct {
+		member, path string
+		raw          []byte
+		binary       bool
+	}{
+		{"成员", "结果/笔记.txt", []byte(strings.Repeat("甲乙丙丁", 4096)), false},
+		{"lead", "bin.bin", append(bytes.Repeat([]byte{0xff}, queryChunk), 0, 1, 2, 0), true},
+	} {
+		name := filepath.Join(tm.dir, "artifacts", tc.member, tc.path)
+		if err := os.MkdirAll(filepath.Dir(name), 0755); err != nil {
 			t.Fatal(err)
 		}
-		pages++
-		got.WriteString(pageBody(t, page))
-		next, more := nextOffset(t, page)
-		if !more {
-			break
+		if err := os.WriteFile(name, tc.raw, 0644); err != nil {
+			t.Fatal(err)
 		}
-		offset = strconv.FormatInt(next, 10)
-		if pages > 20 {
-			t.Fatal("pagination did not terminate")
+		offset := 0
+		for {
+			args := fmt.Sprintf(`{"member":%q,"artifact":%q`, tc.member, tc.path)
+			if offset != 0 {
+				args += fmt.Sprintf(`,"offset":%d`, offset)
+			}
+			out, err := sess.invoke("cv_team", []byte(args+"}"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := []byte(pageBody(t, out))
+			if tc.binary {
+				if !strings.Contains(out, "base64") {
+					t.Fatalf("unmarked binary page: %s", out)
+				}
+				data, err = base64.StdEncoding.DecodeString(strings.TrimSpace(string(data)))
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			end := offset + len(data)
+			if end <= offset || end > len(tc.raw) || !bytes.Equal(data, tc.raw[offset:end]) {
+				t.Fatalf("%s invalid data at %d", tc.path, offset)
+			}
+			next, more := nextOffset(t, out)
+			if tc.binary && offset == 0 && end != queryChunk {
+				t.Fatalf("binary page ended at %d", end)
+			}
+			if more != (end < len(tc.raw)) || more && next != int64(end) {
+				t.Fatalf("%s page end=%d next=%d more=%v", tc.path, end, next, more)
+			}
+			if !more {
+				break
+			}
+			offset = end
 		}
-	}
-	if got.String() != body {
-		t.Fatalf("reconstructed %d bytes, want %d bytes exact", got.Len(), len(body))
-	}
-}
-
-func TestTeamQueryBinaryPageBoundaryBase64(t *testing.T) {
-	tm, _, sess := newQuerySession(t)
-	name := filepath.Join(tm.dir, "artifacts", "lead", "bin.bin")
-	if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	raw := append(bytes.Repeat([]byte{0xff}, queryChunk), 0, 1, 2, 0)
-	if err := os.WriteFile(name, raw, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	out, err := sess.invoke("cv_team", []byte(`{"member":"lead","artifact":"bin.bin"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(out, "base64") {
-		t.Fatalf("binary page not marked base64: %q", out)
-	}
-	next, more := nextOffset(t, out)
-	if !more {
-		t.Fatalf("no continuation marker on page 1: %q", out)
-	}
-	if next != queryChunk {
-		t.Fatalf("next offset = %d, want %d", next, queryChunk)
-	}
-	body := pageBody(t, out)
-	dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(body))
-	if err != nil {
-		t.Fatalf("page 1 not valid base64 (%v): %q", err, body)
-	}
-	if len(dec) != queryChunk || !bytes.Equal(dec, raw[:queryChunk]) {
-		t.Fatalf("page 1 decoded %d bytes, want %d exact 0xff bytes", len(dec), queryChunk)
-	}
-	last, err := sess.invoke("cv_team", []byte(fmt.Sprintf(`{"member":"lead","artifact":"bin.bin","offset":%d}`, next)))
-	if err != nil || strings.Contains(last, "next offset") || strings.TrimSpace(pageBody(t, last)) != base64.StdEncoding.EncodeToString(raw[next:]) {
-		t.Fatalf("bad final binary page %q: %v", last, err)
 	}
 }
 

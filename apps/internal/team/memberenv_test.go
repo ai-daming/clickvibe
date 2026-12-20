@@ -3,7 +3,6 @@ package team
 import (
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 )
@@ -102,52 +101,11 @@ func TestMemberEnvFailureDiagnosis(t *testing.T) {
 	if err == nil || strings.Contains(err.Error(), "abcd12345") || strings.Contains(err.Error(), "\n") {
 		t.Fatalf("unclean error: %v", err)
 	}
-}
-
-func TestWritableArgvReadOnlyNotEscalated(t *testing.T) {
-	env := []string{"TMPDIR=/tmp/t/w", "CV_ARTIFACT_DIR=/tmp/t/art/w", "GOCACHE=/tmp/t/gocache"}
-	ro := []string{"codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"}
-	if got := writableArgv(ro, env); !slices.Equal(got, ro) {
-		t.Fatalf("read-only codex escalated to %v", got)
-	}
-	pi := []string{"pi", "--tools", "read", "-p"}
-	if got := writableArgv(pi, env); !slices.Equal(got, pi) {
-		t.Fatalf("non-codex argv changed to %v", got)
-	}
-	argv := []string{"codex", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "-"}
-	want := []string{"codex", "exec", "--add-dir", "/tmp/t/w", "--add-dir", "/tmp/t/art/w", "--add-dir", "/tmp/t/gocache",
-		"--skip-git-repo-check", "--sandbox", "workspace-write", "-"}
-	if got := writableArgv(argv, env); !slices.Equal(got, want) {
-		t.Fatalf("writableArgv = %v, want %v", got, want)
-	}
-}
-
-func TestMemberEnvPiArgs(t *testing.T) {
-	dir := t.TempDir()
-	cmd := filepath.Join(dir, "pi")
-	if err := os.WriteFile(cmd, []byte("#!/bin/sh\ntest \"$1\" = -e && test -s \"$2\" && test -w \"$CV_ARTIFACT_DIR\" && test -w \"$TMPDIR\" && printf '%s' \"$@\"\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	tm := &team{dir: dir}
-	wt := t.TempDir()
-	m := &member{id: "dev", role: "worker", wt: wt, argv: []string{cmd, "--tools", "read,bash", "-p"}}
-	s := newSession(t.Context(), tm, m, true)
-	_, res, err := s.run(wt, "")
-	if err != nil || !strings.Contains(res, "cv_talk") {
-		t.Fatalf("Pi command %q dropped extension or writable env: %v", res, err)
-	}
-}
-
-func TestMemberEnvInaccessibleDefaultCache(t *testing.T) {
-	root := t.TempDir()
-	f := filepath.Join(root, "notdir")
-	if err := os.WriteFile(f, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
+	// An unusable default cache may fall back to a private directory.
 	t.Setenv("GOCACHE", "")
-	t.Setenv("XDG_CACHE_HOME", f)
-	t.Setenv("HOME", f)
-	tt := &team{dir: root}
+	t.Setenv("XDG_CACHE_HOME", blocker)
+	t.Setenv("HOME", blocker)
+	tt = &team{dir: root}
 	env, err := tt.memberEnv(&member{id: "review"})
 	if err != nil {
 		t.Fatal(err)

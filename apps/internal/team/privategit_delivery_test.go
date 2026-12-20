@@ -12,7 +12,8 @@ import (
 // publication belongs to Team. A second Worker can use an imported
 // predecessor as its base before that commit has a branch name.
 func TestPrivateGitUnpublishedBase(t *testing.T) {
-	repo := initRepo(t)
+	t.Parallel()
+	repo := initRepoIn(t, t.TempDir())
 	base := headSHA(t, repo)
 	tm := &team{repo: repo, dir: t.TempDir(), branch: "clickvibe/local-copy", base: base}
 	defer tm.cleanup(context.Background())

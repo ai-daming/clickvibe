@@ -156,11 +156,6 @@ func TestFSBoxValidationRejectsUnsafeInputs(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestFSBoxUnavailableToolFailsClosed(t *testing.T) {
-	base := t.TempDir()
-	dir := mustMkdir(t, filepath.Join(base, "work"))
 	old := fsboxToolPath
 	defer func() { fsboxToolPath = old }()
 
@@ -237,16 +232,9 @@ func TestFSBoxWritesOnlyAuthorizedDirectories(t *testing.T) {
 	if data, err := os.ReadFile(outsideFile); err != nil || string(data) != "original" {
 		t.Fatalf("symlink target changed: %q err=%v", data, err)
 	}
-}
-
-func TestFSBoxChildProcessInheritsSandbox(t *testing.T) {
-	requireFSBoxTool(t)
-	base := t.TempDir()
-	work := mustMkdir(t, filepath.Join(base, "work"))
-	outside := mustMkdir(t, filepath.Join(base, "outside"))
 	childAllowed := filepath.Join(work, "child")
 	childDenied := filepath.Join(outside, "child")
-	out, errOut, err := runFSBox(t, work, nil, shSpawn(childAllowed, childDenied), "")
+	out, errOut, err = runFSBox(t, work, nil, shSpawn(childAllowed, childDenied), "")
 	if err != nil {
 		t.Fatalf("child sandbox test failed: out=%q stderr=%q err=%v", out, errOut, err)
 	}

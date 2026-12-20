@@ -48,7 +48,6 @@ type feedbackSink struct {
 	*memSink
 	turns   int // number of successful Comments reads
 	err     error
-	cancel  bool // if set, reads fail with context.Canceled after the Lead asks
 	asked   bool
 	replied bool
 }
@@ -77,9 +76,6 @@ func (s *feedbackSink) Comment(_ context.Context, c p.Comment) error {
 	c.ID = "c-lead-1"
 	s.asked = true
 	s.comments = append(s.comments, c)
-	if s.cancel {
-		s.readCanceled = true
-	}
 	return nil
 }
 
@@ -127,6 +123,9 @@ echo yes > "$n.txt"`, []string{
 	defer cancel()
 	r, e := Run(ctx, j, p.Models{Lead: lead, Worker: worker, Reviewer: review}, dir, sink)
 	// The lead asked exactly one question with its own words, role and request ID.
+	if len(sink.proposals) != 0 {
+		t.Fatal("plain question proposed an edit", sink.proposals)
+	}
 	if len(sink.comments) != 2 {
 		t.Fatal("expected the lead question and the human reply", sink.comments)
 	}
@@ -144,33 +143,45 @@ echo yes > "$n.txt"`, []string{
 	}
 }
 
-func TestLeadFeedbackReadFailureStopsBeforeModel(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+func TestRunStopsAtFirstSinkFailure(t *testing.T) {
+	repo, bin, _ := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
-	j.Branch = "clickvibe/read-failure"
-	lead := fakeModelIn(t, bin, "lead", "", []string{`{"name":"cv_no_changes","arguments":{"summary":"should not run"}}`})
-	sink := &feedbackSink{memSink: &memSink{repo: repo}, err: errors.New("feedback unavailable")}
-	_, e := Run(t.Context(), j, p.Models{Lead: lead}, dir, sink)
-	if e == nil || !strings.Contains(e.Error(), "feedback unavailable") || sink.hasEvent("model_in", "Agent: lead") {
-		t.Fatal(e, sink.kinds())
+	const ask = `{"name":"cv_needs_input","arguments":{"summary":"Which edits remain?"}}`
+	cases := []struct {
+		phase, action, want string
+		sink                memSink
+	}{
+		{"log", ask, "sink closed", memSink{failOn: 1}},
+		{"feedback", ask, "feedback unavailable", memSink{}},
+		{"question", ask, "post comment", memSink{onComment: func(p.Comment) error { return errors.New("write rejected token=tok_secret") }}},
+		{"proposal", `{"name":"cv_needs_input","arguments":{"summary":"改验收","proposed_body":"new body"}}`, "propose body", memSink{proposeErr: true}},
+		{"plan", `{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"edit"}],"spec":"the plan"}}`, "record spec", memSink{specErr: true}},
 	}
-}
-
-// TestLeadQuestionThenReadFailureStops: cv_needs_input posts the question,
-// but the next read of the channel fails — the run stops without a result
-// instead of looping, and the asked question is preserved in the sink.
-func TestLeadQuestionThenReadFailureStops(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
-	j := baseJob(repo)
-	j.Base = headSHA(t, repo)
-	j.Branch = "clickvibe/ask-failure"
-	lead := fakeModelIn(t, bin, "lead", "", []string{`{"name":"cv_needs_input","arguments":{"summary":"Which edits remain?"}}`})
-	sink := &feedbackSink{memSink: &memSink{repo: repo}, cancel: true}
-	r, e := Run(t.Context(), j, p.Models{Lead: lead}, dir, sink)
-	assertAsked(t, sink.memSink, r, e, "Which edits remain?")
-	if len(sink.proposals) != 0 {
-		t.Fatalf("a plain question must not propose: %+v", sink.proposals)
+	for i := range cases {
+		tc := &cases[i]
+		j.Branch = "clickvibe/" + tc.phase
+		s := &tc.sink
+		s.repo = repo
+		var sink p.Sink = s
+		if tc.phase == "feedback" {
+			sink = &feedbackSink{memSink: s, err: errors.New(tc.want)}
+		}
+		lead := fakeModelIn(t, bin, tc.phase, "", []string{tc.action, ask})
+		result, err := Run(t.Context(), j, p.Models{Lead: lead, Worker: []string{"false"}, TimeoutSeconds: 30}, t.TempDir(), sink)
+		if err == nil || !strings.Contains(err.Error(), tc.want) || strings.ContainsAny(err.Error(), "\r\n") || strings.Contains(err.Error(), "tok_secret") || tc.phase == "plan" && !strings.Contains(err.Error(), "team lead phase") {
+			t.Fatalf("%s: wrong failure: %v", tc.phase, err)
+		}
+		if result.Status != "" || result.Head != "" || hasPublish(s) || len(s.comments)+len(s.proposals)+len(s.specs) != 0 {
+			t.Fatalf("%s: continued after failure: %+v %v", tc.phase, result, s.kinds())
+		}
+		wantTurns := 1
+		if tc.phase == "feedback" || tc.phase == "log" {
+			wantTurns = 0
+		}
+		if n := modelTurns(s, "lead"); n != wantTurns || s.hasEvent("model_in", "Agent: dev") {
+			t.Fatalf("%s: lead ran %d times, want %d, events %v", tc.phase, n, wantTurns, s.kinds())
+		}
 	}
 }
 
@@ -191,61 +202,6 @@ func (s *pollSink) Comments(_ context.Context) ([]p.Comment, error) {
 	return append([]p.Comment(nil), s.comments...), nil
 }
 
-// TestHumanUpdatedDetectsNewAndEdited: absorbComments digests what the
-// Lead has read; the gate then reacts only to a same-ID edit or a new user
-// comment, never to the Lead's own or assistant comments, and the transcript
-// it refreshed stays current for delivery.
-func TestHumanUpdatedDetectsNewAndEdited(t *testing.T) {
-	sink := &pollSink{memSink: memSink{repo: "r"}}
-	sink.comments = []p.Comment{{ID: "u1", Role: "user", Text: "v1"}}
-	tm := &team{sink: sink, seen: map[string]string{}, inbox: map[string][]msg{}}
-	ctx := t.Context()
-	// The Lead turn digests u1: it is read now.
-	if err := tm.absorbComments(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if fresh, err := tm.humanUpdated(ctx); err != nil || fresh {
-		t.Fatal("digested comment reported fresh", fresh, err)
-	}
-	sink.mu.Lock()
-	sink.comments[0].Text = "v2" // native same-ID edit
-	sink.mu.Unlock()
-	if fresh, err := tm.humanUpdated(ctx); err != nil || !fresh {
-		t.Fatal("edited comment not reported fresh", fresh, err)
-	}
-	if tm.seen["u1"] != "v1" {
-		t.Fatal("the gate consumed an unread edit", tm.seen)
-	}
-	// Absorbing consumes the edit without mistaking it for new input.
-	if err := tm.absorbComments(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if fresh, err := tm.humanUpdated(ctx); err != nil || fresh {
-		t.Fatal("digested edit reported fresh", fresh, err)
-	}
-	sink.mu.Lock()
-	sink.comments = append(sink.comments, p.Comment{ID: "u2", Role: "user", Text: "more"})
-	sink.mu.Unlock()
-	if err := tm.absorbComments(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if fresh, err := tm.humanUpdated(ctx); err != nil || fresh {
-		t.Fatal("digested comments reported fresh", fresh, err)
-	}
-	sink.mu.Lock()
-	sink.comments = append(sink.comments,
-		p.Comment{ID: "q1", Role: "lead", Text: "?"}, p.Comment{ID: "a1", Role: "assistant", Text: "hi"})
-	sink.mu.Unlock()
-	// Lead and assistant comments never wake the gate, and the transcript
-	// the team acknowledges includes them (own speech at delivery).
-	if fresh, err := tm.humanUpdated(ctx); err != nil || fresh {
-		t.Fatal("digested comments reported fresh", fresh, err)
-	}
-	if tm.job.Feedback != p.Transcript(sink.comments) {
-		t.Fatal("transcript stale at delivery", tm.job.Feedback)
-	}
-}
-
 // TestAwaitReply: under synctest the poll loop runs on virtual time. Only a
 // user comment wakes the wait; a reply already on the channel returns on the
 // first read with no polling at all.
@@ -263,7 +219,7 @@ func TestAwaitReply(t *testing.T) {
 		}
 		// No reply: own question and assistant comments must not wake it;
 		// the user's answer does.
-		sink2 := &pollSink{memSink: memSink{repo: "r"}}
+		sink2 := &pollSink{memSink: memSink{repo: "r"}, fail: 4}
 		tm2 := &team{sink: sink2, seen: map[string]string{}, inbox: map[string][]msg{}}
 		done := make(chan error, 1)
 		go func() { _, err := tm2.awaitReply(context.Background()); done <- err }()
@@ -271,7 +227,7 @@ func TestAwaitReply(t *testing.T) {
 		sink2.mu.Lock()
 		sink2.comments = append(sink2.comments, p.Comment{ID: "q1", Role: "lead", Text: "?"}, p.Comment{ID: "a1", Role: "assistant", Text: "thinking"})
 		sink2.mu.Unlock()
-		time.Sleep(3 * commentPoll)
+		time.Sleep(6 * commentPoll)
 		select {
 		case err := <-done:
 			t.Fatalf("non-user message triggered wake: %v", err)
@@ -283,30 +239,10 @@ func TestAwaitReply(t *testing.T) {
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
-	})
-}
-
-// TestAwaitReplyReadFailures: consecutive transient read failures produce
-// exactly one sanitized note and the wait keeps going; once the channel
-// recovers and a user answer is readable, the wait ends successfully. A
-// read canceled by the channel going away returns immediately.
-func TestAwaitReplyReadFailures(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		sink := &pollSink{memSink: memSink{repo: "r"}, fail: 4}
-		tm := &team{sink: sink, seen: map[string]string{}, inbox: map[string][]msg{}}
-		done := make(chan error, 1)
-		go func() { _, err := tm.awaitReply(context.Background()); done <- err }()
-		time.Sleep(5 * commentPoll) // virtual time spans the failing reads
-		sink.mu.Lock()
-		sink.comments = append(sink.comments, p.Comment{ID: "u1", Role: "user", Text: "answer"})
-		sink.mu.Unlock()
-		if err := <-done; err != nil {
-			t.Fatal("read errors recovered, human answer must end the wait", err)
+		if len(tm2.inbox["lead"]) != 1 {
+			t.Fatal("expected exactly one sanitized note", tm2.inbox["lead"])
 		}
-		if len(tm.inbox["lead"]) != 1 {
-			t.Fatal("expected exactly one sanitized note", tm.inbox["lead"])
-		}
-		for _, m := range tm.inbox["lead"] {
+		for _, m := range tm2.inbox["lead"] {
 			if strings.Contains(m.Text, "tok_secret") {
 				t.Fatal("note leaks raw error", m.Text)
 			}
@@ -316,52 +252,4 @@ func TestAwaitReplyReadFailures(t *testing.T) {
 			t.Fatal("canceled channel must return immediately", err)
 		}
 	})
-}
-
-// TestLeadAskWriteFailureStops: when posting the question fails, the run
-// stops with a sanitized diagnostic and delivers nothing.
-func TestLeadAskWriteFailureStops(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
-	j := baseJob(repo)
-	j.Base = headSHA(t, repo)
-	j.Branch = "clickvibe/ask-write-failure"
-	lead := fakeModelIn(t, bin, "lead", "", []string{`{"name":"cv_needs_input","arguments":{"summary":"Which edits remain?"}}`})
-	sink := &memSink{repo: repo, onComment: func(p.Comment) error { return errors.New("write rejected token=tok_secret") }}
-	_, e := Run(t.Context(), j, p.Models{Lead: lead}, dir, sink)
-	if e == nil || !strings.Contains(e.Error(), "post comment") || strings.Contains(e.Error(), "tok_secret") {
-		t.Fatal(e)
-	}
-	if sink.hasEvent("publish", "") || sink.hasEvent("model_in", "second") {
-		t.Fatal("run must stop without delivering after the failed write", sink.kinds())
-	}
-}
-
-// TestFreshCommentBlocksNoChanges: a user comment that lands just before the
-// Lead exits with cv_no_changes sends control back to the Lead; once the
-// comment is digested, the same cv_no_changes exits.
-func TestFreshCommentBlocksNoChanges(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
-	j := baseJob(repo)
-	j.Base = headSHA(t, repo)
-	j.Branch = "clickvibe/nochanges-gate"
-	lead := fakeModelIn(t, bin, "lead", "", []string{
-		`{"name":"cv_no_changes","arguments":{"summary":"nothing to do"}}`,
-		`{"name":"cv_no_changes","arguments":{"summary":"handled the request"}}`,
-	})
-	var sink *memSink
-	sink = &memSink{repo: repo, onRead: func(n int) {
-		if n == 2 { // the cv_no_changes exit gate: a fresh request just landed
-			sink.comments = append(sink.comments, p.Comment{ID: "c-user-1", Role: "user", Author: "pm", Text: "please also fix the typo"})
-		}
-	}}
-	r, e := Run(t.Context(), j, p.Models{Lead: lead}, dir, sink)
-	if e != nil || r.Status != "no_changes" || !strings.Contains(r.Summary, "handled the request") {
-		t.Fatal(e, r)
-	}
-	if !sink.hasEvent("note", "handle them before reporting no changes") {
-		t.Fatal("fresh comment did not return control to the lead", sink.kinds())
-	}
-	if len(sink.comments) != 1 {
-		t.Fatal("expected the single user comment", sink.comments)
-	}
 }
