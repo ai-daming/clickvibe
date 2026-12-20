@@ -347,7 +347,15 @@ func TestTeamLockClaimConfirmsInode(t *testing.T) {
 	if err := os.WriteFile(path, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	staleInfo, err := os.Stat(path)
+	stale, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Hold the old inode open for the whole test: between the stat below
+	// and the claim's retry, the sweeper may unlink and the system may
+	// recycle the inode, which would make the SameFile checks meaningless.
+	defer stale.Close()
+	staleInfo, err := stale.Stat()
 	if err != nil {
 		t.Fatal(err)
 	}
