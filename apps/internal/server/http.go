@@ -136,6 +136,10 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler) http.
 			s.reviewLog(w, r)
 			return
 		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/logs/collaboration" {
+			s.collaborationLog(w, r)
+			return
+		}
 		desk.ServeHTTP(w, r)
 	})
 	return mux

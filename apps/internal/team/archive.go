@@ -8,6 +8,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
 // Only files deliberately put in the member's shared output directory leave
@@ -59,7 +61,7 @@ func (t *team) archiveOutputs(ctx context.Context, m *member) error {
 		if archived {
 			return nil
 		}
-		if err := t.logf(ctx, m.id, m.role, "artifact", digest, filepath.ToSlash(name)); err != nil {
+		if err := t.logMemberEvent(ctx, m, protocol.Event{Kind: "artifact", To: digest, Text: filepath.ToSlash(name)}); err != nil {
 			return err
 		}
 		t.mu.Lock()

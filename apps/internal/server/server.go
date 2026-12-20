@@ -114,6 +114,21 @@ func (s *Server) owner(name, id string) string {
 	key, _, _ := s.ownership(name, id)
 	return key
 }
+
+// activeLease returns a copy of the lease currently holding the issue, if
+// any, without ownership()'s side effects: this is a read for display, so
+// an expired lease is simply absent — never cleaned up, announced or
+// removed here, and no business state changes.
+func (s *Server) activeLease(name, id string) (lease, bool) {
+	s.leases.Lock()
+	defer s.leases.Unlock()
+	for _, l := range s.active {
+		if s.now().Before(l.Until) && l.Job.Project.Name == name && l.Job.Issue.ID == id {
+			return *l, true
+		}
+	}
+	return lease{}, false
+}
 func (s *Server) ownership(name, id string) (string, bool, string) {
 	s.leases.Lock()
 	defer s.leases.Unlock()

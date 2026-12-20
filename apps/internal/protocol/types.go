@@ -279,7 +279,72 @@ type Event struct {
 	Kind    string   `json:"kind"`
 	To      string   `json:"to,omitempty"`
 	Text    string   `json:"text"`
+	// Collaboration facts the Team adds so a Server-side projection can
+	// show who did what without parsing log wording. All are optional and
+	// additive: older events leave them empty, and kinds outside the
+	// recorded facts never invent them. They carry only identifiers,
+	// display names, content versions and commit SHAs — never a claim key,
+	// a model command, a skill body or other private configuration.
+	//
+	// Session groups the events of one Team run under a non-secret marker
+	// derived from the run's claim (RunSession), so same-named member
+	// identities of different claims stay distinguishable without exposing
+	// the claim credential, and the Server can tie an archived run to the
+	// active lease it came from. Delegation is
+	// the member's delegation round within that run, 1-based, recorded on
+	// the events a worker round produces (assign, done, failure, command,
+	// artifact, adopt, stop and the worker's profile). Member is the frozen
+	// professional identity a member registered with (profile events).
+	// Commits lists the full commit SHAs a result delivered (done) or that
+	// were merged into a candidate (adopt), and Candidate names the exact
+	// candidate SHA an adoption landed in (adopt). Messages and artifacts
+	// keep their existing parties and digest; nothing duplicates their
+	// bodies here.
+	//
+	// ReviewRound is the formal round number (the decision record's Round)
+	// that one reviewer conclusion event answers, set by the Team on its own
+	// decision events so the Server's projection can attribute the round to
+	// the member instance that concluded it — by session and member id, never
+	// by name. Zero on every other event and on records from before the
+	// linkage existed: the round's body always stays in the decision record,
+	// and a missing linkage is shown as missing, never guessed.
+	Session     string          `json:"session,omitempty"`
+	Delegation  int             `json:"delegation,omitempty"`
+	Member      *MemberInstance `json:"member,omitempty"`
+	Commits     []string        `json:"commits,omitempty"`
+	Candidate   string          `json:"candidate,omitempty"`
+	ReviewRound int             `json:"review_round,omitempty"`
 }
+
+// MemberInstance identifies the frozen professional guidance one member
+// instance runs with: the definition's ID, its display name and the
+// snapshot's content version. Specialist reuses the recorded review
+// contract's convention: the definition ID, or "builtin" when the member
+// runs the role's built-in guidance, whose own content version Version
+// carries. Display names never resolve an identity — the ID and version do.
+type MemberInstance struct {
+	Specialist string `json:"specialist,omitempty"`
+	Name       string `json:"name,omitempty"`
+	Version    string `json:"version,omitempty"`
+}
+
+// RunSession derives the non-secret session marker a Team run records on
+// its events from the run's claim key: a one-way, claim-sized derivation
+// that lets the Server tie archived events to the active lease they came
+// from — the authoritative current-team fact — without exposing, reusing
+// or guessing the claim credential. It is stable for the run and unique
+// per claim, so a re-claim or a parallel run never shares a marker, and
+// recent events are never needed to identify the current team. An empty
+// claim — the Team package's own tests — derives nothing and keeps a
+// random marker.
+func RunSession(claim string) string {
+	if claim == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("clickvibe team session\x00" + claim))
+	return hex.EncodeToString(sum[:16])
+}
+
 type Result struct {
 	Status         string `json:"status"` // ready, needs_input, failed, no_changes
 	Summary        string `json:"summary"`

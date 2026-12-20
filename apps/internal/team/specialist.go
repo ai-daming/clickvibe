@@ -307,16 +307,20 @@ func (s *specialist) section() string {
 // logIdentity records, once per member, the professional guidance it runs
 // with: the bound definition's ID and content version — which covers the
 // resolved command — or the role's built-in guidance with its own version.
-// Every formal round's model input embeds the same section and version, so
-// the archived log attributes each round — including reply-only turns — to
-// the exact guidance and model in force. Model commands and other private
-// configuration never appear in the log.
+// The structured MemberInstance carries the same facts as fields — the
+// definition ID, display name and snapshot version, or "builtin" with its
+// version — so the record attributes each round, including reply-only
+// turns, to the exact guidance and model in force without reading the
+// wording. Model commands and other private configuration never appear in
+// the log.
 func (t *team) logIdentity(ctx context.Context, m *member) error {
-	guidance := fmt.Sprintf("built-in %s guidance version %s", m.role, defaultVersion(m.role, m.argv))
+	inst := &protocol.MemberInstance{Specialist: "builtin", Version: defaultVersion(m.role, m.argv)}
+	guidance := fmt.Sprintf("built-in %s guidance version %s", m.role, inst.Version)
 	if m.prof != nil {
+		inst = &protocol.MemberInstance{Specialist: m.prof.def.ID, Name: m.prof.def.Name, Version: m.prof.version}
 		guidance = fmt.Sprintf("specialist %s version %s", m.prof.def.ID, m.prof.version)
 	}
-	return t.logf(ctx, m.id, m.role, "profile", "", guidance)
+	return t.logMemberEvent(ctx, m, protocol.Event{Kind: "profile", Text: guidance, Member: inst})
 }
 
 // defaultVersion content-hashes a role's built-in guidance and its actual

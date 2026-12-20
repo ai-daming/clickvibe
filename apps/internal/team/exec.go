@@ -170,13 +170,19 @@ func (t *team) roleOf(id string) string {
 // ---- logging ----
 
 func (t *team) logf(ctx context.Context, agent, role, kind, to, text string) error {
+	return t.logEvent(ctx, protocol.Event{Agent: agent, Role: role, Kind: kind, To: to, Text: text})
+}
+
+// logEvent stamps one team event with the run's identity facts — the
+// non-secret session marker and the per-run sequence — and writes it. A
+// failed write is kept in t.logErr and ends the run at its next gate,
+// exactly like every other lost log line.
+func (t *team) logEvent(ctx context.Context, ev protocol.Event) error {
 	t.mu.Lock()
 	t.evSeq++
-	ev := protocol.Event{
-		ID:    fmt.Sprintf("ev-%s-%04d", hexID(4), t.evSeq),
-		Time:  time.Now().UTC().Format(time.RFC3339Nano),
-		Agent: agent, Role: role, Kind: kind, To: to, Text: text,
-	}
+	ev.ID = fmt.Sprintf("ev-%s-%04d", hexID(4), t.evSeq)
+	ev.Time = time.Now().UTC().Format(time.RFC3339Nano)
+	ev.Session = t.session
 	t.mu.Unlock()
 	err := t.sink.Log(ctx, ev)
 	if err != nil {
@@ -187,6 +193,18 @@ func (t *team) logf(ctx context.Context, agent, role, kind, to, text string) err
 		t.mu.Unlock()
 	}
 	return err
+}
+
+// logMemberEvent writes one member-scoped event and stamps the member's
+// current delegation round, so a re-assigned member's results, failures,
+// command progress and artifacts stay attributable to the exact delegation
+// that produced them without relying on event order or log wording.
+func (t *team) logMemberEvent(ctx context.Context, m *member, ev protocol.Event) error {
+	ev.Agent, ev.Role = m.id, m.role
+	t.mu.Lock()
+	ev.Delegation = m.deleg
+	t.mu.Unlock()
+	return t.logEvent(ctx, ev)
 }
 
 func (t *team) firstLogErr() error {
@@ -559,6 +577,6 @@ func (s *toolSession) observeCommand(command, stage, output string) bool {
 	}
 	pending := len(t.inbox[m.id]) > 0
 	t.mu.Unlock()
-	t.logf(s.ctx, m.id, m.role, "command", "", line)
+	_ = t.logMemberEvent(s.ctx, m, protocol.Event{Kind: "command", Text: line})
 	return pending
 }

@@ -115,6 +115,7 @@ type member struct {
 	id, role string
 	task     string
 	progress []string
+	deleg    int               // this member's delegation round within the run, 1-based; 0 = no delegation (Lead, reviewers)
 	archived map[string]string // last published digest by shared filename
 	argv     []string
 	prof     *specialist // professional definition snapshot bound at creation
@@ -147,6 +148,7 @@ type member struct {
 type workResult struct {
 	id      string
 	base    string // worktree base the worker worked on
+	deleg   int    // the delegation round that produced this result
 	summary string
 	commits []string
 	adopted bool // selected by the Lead and copied into t.adopted
@@ -156,6 +158,7 @@ type workResult struct {
 type team struct {
 	job        protocol.Job
 	models     protocol.Models
+	session    string                  // non-secret per-run marker recorded on every event; derived from the claim, never the claim itself
 	binds      map[string]*roleBinding // per-role frozen definition snapshot and resolved command
 	skills     map[string][]skill      // shared skill cache: one read per definition per run
 	specs      map[string]boundWorker  // Lead-chosen definitions resolved so far (Lead goroutine only)
@@ -223,9 +226,17 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 	if branch == job.Project.Base || slices.Contains(job.Project.ProtectedBranches, branch) {
 		return protocol.Result{}, fmt.Errorf("team: refusing protected branch %s", branch)
 	}
+	// The session marker is derived from the claim, so the Server ties this
+	// run's archived events to the active lease without seeing the claim;
+	// a test with no claim keeps a random marker.
+	session := protocol.RunSession(job.Claim)
+	if session == "" {
+		session = hexID(8)
+	}
 	t := &team{
 		job: job, models: models, dir: dir, sink: sink, repo: job.Project.Path,
-		base: job.Head, branch: branch,
+		session: session,
+		base:    job.Head, branch: branch,
 		members: map[string]*member{}, inbox: map[string][]msg{},
 		busy: map[string]bool{}, res: map[string]*workResult{},
 		skills: map[string][]skill{}, specs: map[string]boundWorker{}, rspecs: map[string]boundWorker{},
@@ -380,7 +391,9 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 		case "stop":
 			t.mu.Lock()
 			member := t.members[out.To]
+			d := 0
 			if member != nil && member.role == "worker" {
+				d = member.deleg
 				if t.busy[out.To] && member.stop != nil {
 					member.stop()
 					member.stop = nil
@@ -394,7 +407,10 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 				delete(t.inbox, out.To)
 			}
 			t.mu.Unlock()
-			t.logf(ctx, "lead", "lead", "stop", out.To, out.Summary)
+			// The withdrawal is recorded against the delegation round it
+			// stopped, so history stays attributed after a later revival of
+			// the same member ID.
+			_ = t.logEvent(ctx, protocol.Event{Agent: "lead", Role: "lead", Kind: "stop", To: out.To, Text: out.Summary, Delegation: d})
 		case "wait":
 			t.waitWorkers(ctx, false)
 		case "integrate", "review":
@@ -753,10 +769,21 @@ func (t *team) assign(ctx context.Context, out operation) error {
 		t.active++
 		pending := t.res[a.ID] // unintegrated result of this member's last round
 		m.task, m.progress = a.Task, nil
+		m.deleg++ // one more delegation of this member identity within this run
+		d := m.deleg
 		t.mu.Unlock()
 		if isNew {
 			_ = t.logIdentity(ctx, m) // failures are kept in t.logErr and end the run
 		}
+		// Record the actual delegation: the member, its round within this run
+		// and the task it took on. Rejected batch entries never reach here, so
+		// the record holds only the delegations a member actually accepted. A
+		// failed write is kept in t.logErr and ends the run like every other
+		// lost log line. The task is display-facing here — it is redacted on
+		// write, so the archived event can never carry a credential the Lead
+		// pasted into the assignment; the member's own prompt keeps the
+		// original text.
+		_ = t.logEvent(ctx, protocol.Event{Agent: "lead", Role: "lead", Kind: "assign", To: a.ID, Text: protocol.Diagnostic(a.Task), Delegation: d})
 		// Keep pending work private to this worker until the Lead integrates it.
 		// Capture against baseSnap so the result includes both rounds of edits.
 		start := baseSnap
@@ -941,7 +968,10 @@ func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Re
 	t.mu.Lock()
 	t.base, t.job.Base = cand, target
 	type adoption struct {
-		id, line string
+		id      string
+		line    string
+		deleg   int
+		commits []string
 	}
 	var notes []adoption
 	for _, id := range ids {
@@ -958,15 +988,17 @@ func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Re
 		// Render the adoption line before the copy in t.res forgets its
 		// commits, so the log keeps the exact merged versions.
 		line := adoptedLine(*r)
+		notes = append(notes, adoption{id: id, line: line, deleg: r.deleg, commits: r.commits})
 		r.commits = nil
-		notes = append(notes, adoption{id, line})
 	}
 	// A new candidate, target or adopted set voids the standing approval at
 	// this moment, so later restores of the old values cannot revive it.
 	t.invalidateApproval()
 	t.mu.Unlock()
 	for _, n := range notes {
-		if err := t.logf(ctx, "team", "system", "adopt", n.id, n.line); err != nil {
+		// The adoption record binds the result to the exact candidate it
+		// entered and to the delegation round that produced it.
+		if err := t.logEvent(ctx, protocol.Event{Agent: "team", Role: "system", Kind: "adopt", To: n.id, Text: n.line, Delegation: n.deleg, Commits: n.commits, Candidate: cand}); err != nil {
 			return protocol.Result{}, false, err
 		}
 	}
@@ -1003,9 +1035,12 @@ func (t *team) result(id string) *workResult {
 
 func (t *team) runWorker(ctx context.Context, a assignment, m *member, base string) {
 	res := &workResult{id: a.ID, base: base}
+	t.mu.Lock()
+	res.deleg = m.deleg // the delegation round this result belongs to
+	t.mu.Unlock()
 	defer func() {
 		if res.err != nil {
-			t.logf(ctx, m.id, "worker", "failure", "", oneLine(m.id+": "+res.err.Error()))
+			_ = t.logMemberEvent(ctx, m, protocol.Event{Kind: "failure", Text: oneLine(m.id + ": " + res.err.Error())})
 		}
 		t.finishWorker(ctx, res)
 	}()
@@ -1022,7 +1057,10 @@ func (t *team) runWorker(ctx context.Context, a assignment, m *member, base stri
 				return
 			}
 			res.summary, res.commits = out.Summary, commits
-			t.logf(ctx, m.id, "worker", "done", "", out.Summary)
+			// The result record carries the exact delivered commits, so the
+			// adoption and the projection can bind them without parsing the
+			// summary.
+			_ = t.logMemberEvent(ctx, m, protocol.Event{Kind: "done", Text: out.Summary, Commits: commits})
 			return
 		}
 	}

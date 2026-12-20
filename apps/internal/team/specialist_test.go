@@ -511,6 +511,22 @@ grep -q '独立评审' "$d.in-$n.md" && exit 6`, []string{
 	if got := profileText(t, sink, "w2"); got != vw {
 		t.Fatalf("instances of one definition disagree: %q vs %q", vw, got)
 	}
+	// The structured identity record: role-bound members carry their
+	// definition's ID, display name and frozen version; the Lead carries
+	// the role's built-in guidance with its own version.
+	assertSessionMarker(t, sink, job.Claim)
+	if got := profileInstance(t, sink, "w1"); got.Specialist != "designer" || got.Name != "设计师" || got.Version == "" {
+		t.Fatalf("w1 identity: %+v", got)
+	}
+	if got, want := profileInstance(t, sink, "w2"), profileInstance(t, sink, "w1"); got != want {
+		t.Fatalf("instances disagree: %+v vs %+v", got, want)
+	}
+	if got := profileInstance(t, sink, "review"); got.Specialist != "auditor" || got.Name != "复核评审" || got.Version == "" {
+		t.Fatalf("reviewer identity: %+v", got)
+	}
+	if got := profileInstance(t, sink, "lead"); got.Specialist != "builtin" || got.Version == "" {
+		t.Fatalf("lead identity: %+v", got)
+	}
 	w1 := designerInput(t, "w1", "1")
 	for _, want := range []string{"## 专业说明：设计师", "以栅格系统为先", skillBody, strings.TrimPrefix(vw, "specialist designer version ")} {
 		if !strings.Contains(w1, want) {

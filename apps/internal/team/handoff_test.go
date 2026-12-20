@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -55,6 +56,82 @@ fi`, []string{
 	out, err := exec.Command("git", "-C", repo, "show", got.Head+":file").Output()
 	if err != nil || string(out) != "first\nsecond\n" {
 		t.Fatalf("worker lost prior edit: %q %v", string(out), err)
+	}
+
+	// The structured collaboration record distinguishes dev's three
+	// delegations and attributes every result and interruption to the
+	// exact round that produced it — no log wording needed.
+	assertSessionMarker(t, sink, j.Claim)
+	wantAssigns := []struct {
+		to, task   string
+		delegation int
+	}{{"dev", "add first", 1}, {"docs", "intervening work", 1},
+		{"dev", "extend first", 2}, {"dev", "retry failed extension", 3}}
+	var assigns []p.Event
+	for _, e := range eventsOfKind(t, sink, "assign") {
+		if e.Agent != "lead" {
+			t.Fatalf("assign event not the Lead's: %+v", e)
+		}
+		assigns = append(assigns, e)
+	}
+	if !slices.EqualFunc(assigns, wantAssigns, func(e p.Event, w struct {
+		to, task   string
+		delegation int
+	}) bool {
+		return e.To == w.to && e.Text == w.task && e.Delegation == w.delegation
+	}) {
+		t.Fatalf("assignment record wrong: %+v, want %+v", assigns, wantAssigns)
+	}
+	doneByDeleg := map[int][]string{}
+	for _, e := range eventsOfKind(t, sink, "done") {
+		if e.Agent == "dev" {
+			doneByDeleg[e.Delegation] = e.Commits
+		}
+	}
+	if len(doneByDeleg) != 2 || len(doneByDeleg[1]) == 0 || len(doneByDeleg[3]) == 0 {
+		t.Fatalf("dev done events wrong: %+v", doneByDeleg)
+	}
+	var devFailure *p.Event
+	for _, e := range eventsOfKind(t, sink, "failure") {
+		if e.Agent == "dev" {
+			e := e
+			devFailure = &e
+		}
+	}
+	if devFailure == nil || devFailure.Delegation != 2 {
+		t.Fatalf("dev failure not attributed to delegation 2: %+v", devFailure)
+	}
+	// dev's newest round was adopted into the delivered candidate; its
+	// earlier round was carried forward by the re-assignment, so its
+	// delivered commit stays traceable into the final candidate by
+	// ancestry, attributed to the round's own done record.
+	devAdopted := 0
+	for _, e := range eventsOfKind(t, sink, "adopt") {
+		switch e.To {
+		case "dev":
+			devAdopted++
+			if e.Delegation != 3 || e.Candidate != got.Head || !slices.Equal(e.Commits, doneByDeleg[e.Delegation]) {
+				t.Fatalf("dev adoption wrong: %+v (delivered %s, commits %v)", e, got.Head, doneByDeleg[e.Delegation])
+			}
+		case "docs":
+			if e.Delegation != 1 || e.Candidate == "" || e.Candidate == got.Head {
+				t.Fatalf("docs adoption bound the wrong candidate: %+v (delivered %s)", e, got.Head)
+			}
+		default:
+			t.Fatalf("unexpected adoption: %+v", e)
+		}
+	}
+	if devAdopted != 1 {
+		t.Fatalf("dev's newest round must be the traceable adoption: %d", devAdopted)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	for _, d := range []int{1, 3} {
+		for _, c := range doneByDeleg[d] {
+			if ok, err := gitIsAncestor(ctx, repo, c, got.Head); err != nil || !ok {
+				t.Fatalf("dev round %d commit %s is not traceable into the delivered candidate: %v", d, c, err)
+			}
+		}
 	}
 }
 
@@ -142,8 +219,20 @@ func TestLeadCanWithdrawCompletedAlternative(t *testing.T) {
 	review := fakeModel(t, dir, "review", "test -f 1.txt && test ! -e 2.txt || exit 9", []string{
 		`{"name":"cv_approve","arguments":{"summary":"chosen implementation"}}`,
 	})
-	r, err := Run(t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: review}, dir, &memSink{repo: repo})
+	sink := &memSink{repo: repo}
+	r, err := Run(t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: review}, dir, sink)
 	if err != nil || r.Status != "ready" || strings.Contains(r.Evidence, "other edit") || !strings.Contains(r.Evidence, "first edit") {
 		t.Fatal(err, r)
+	}
+	// The withdrawal stays attributed to other's single delegation round,
+	// and the delivered candidate binds the one adopted result.
+	assertSessionMarker(t, sink, j.Claim)
+	stops := eventsOfKind(t, sink, "stop")
+	if len(stops) != 1 || stops[0].To != "other" || stops[0].Delegation != 1 {
+		t.Fatalf("stop record wrong: %+v", stops)
+	}
+	adopts := eventsOfKind(t, sink, "adopt")
+	if len(adopts) != 1 || adopts[0].To != "chosen" || adopts[0].Candidate != r.Head {
+		t.Fatalf("adoption record wrong: %+v (delivered %s)", adopts, r.Head)
 	}
 }

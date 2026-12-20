@@ -301,7 +301,8 @@ fi`, []string{
 		`{"name":"cv_changes","arguments":{"summary":"check the edge case"}}`,
 		`{"name":"cv_approve","arguments":{"summary":"both rounds good"}}`,
 	})
-	r, err := Run(t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: review, TimeoutSeconds: 30}, dir, &memSink{repo: repo})
+	sink := &memSink{repo: repo}
+	r, err := Run(t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: review, TimeoutSeconds: 30}, dir, sink)
 	if err != nil || r.Status != "ready" || r.Summary != "both rounds good" {
 		t.Fatalf("Run: %v %+v", err, r)
 	}
@@ -336,5 +337,44 @@ fi`, []string{
 		if !strings.Contains(in2, want) {
 			t.Fatalf("final review must carry %q: %s", want, in2)
 		}
+	}
+
+	// Collaboration record: dev's two delegations and extra's two, extra's
+	// stop attributed to its second round, and each adoption bound to the
+	// exact candidate it entered.
+	assertSessionMarker(t, sink, j.Claim)
+	perMember := map[string]int{}
+	for _, e := range eventsOfKind(t, sink, "assign") {
+		if e.Delegation != perMember[e.To]+1 {
+			t.Fatalf("assign rounds of %s not consecutive from 1: %+v", e.To, e)
+		}
+		perMember[e.To]++
+	}
+	if perMember["dev"] != 2 || perMember["extra"] != 2 {
+		t.Fatalf("assignment record wrong: %+v", perMember)
+	}
+	stops := eventsOfKind(t, sink, "stop")
+	if len(stops) != 1 || stops[0].To != "extra" || stops[0].Delegation != 2 {
+		t.Fatalf("extra's stop must name its second delegation: %+v", stops)
+	}
+	var cands []string
+	for _, e := range eventsOfKind(t, sink, "candidate") {
+		cands = append(cands, e.Text)
+	}
+	devDone := map[int][]string{}
+	for _, e := range eventsOfKind(t, sink, "done") {
+		if e.Agent == "dev" {
+			devDone[e.Delegation] = e.Commits
+		}
+	}
+	adopts := map[int]string{} // dev delegation -> candidate it entered
+	for _, e := range eventsOfKind(t, sink, "adopt") {
+		if e.To != "dev" {
+			t.Fatalf("only dev's work was ever adopted: %+v", e)
+		}
+		adopts[e.Delegation] = e.Candidate
+	}
+	if len(cands) != 2 || adopts[1] != cands[0] || adopts[2] != r.Head || len(devDone[1]) == 0 || len(devDone[2]) == 0 {
+		t.Fatalf("dev adoption chain wrong: candidates %v, adoptions %v, done %v", cands, adopts, devDone)
 	}
 }
