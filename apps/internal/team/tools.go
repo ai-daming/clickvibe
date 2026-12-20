@@ -112,6 +112,8 @@ type toolSession struct {
 	team     *team
 	me       *member
 	defs     []modeltools.Definition
+	prog     *progressTracker // tool-call activity signal for the member watchdog
+	gen      int              // the member history generation this session was born in
 	reply    bool
 	mu       sync.Mutex
 	receipts map[string]receipt
@@ -148,12 +150,22 @@ func memberTools(t *team, m *member, reply bool) []modeltools.Definition {
 }
 
 func newSession(ctx context.Context, t *team, m *member, reply bool) *toolSession {
-	return &toolSession{ctx: ctx, team: t, me: m, reply: reply, defs: memberTools(t, m, reply), receipts: map[string]receipt{}}
+	// The session is born into one history generation: a rotation that
+	// lands while this session runs must not receive its stale output.
+	t.mu.Lock()
+	gen := m.histGen
+	t.mu.Unlock()
+	return &toolSession{ctx: ctx, team: t, me: m, gen: gen, reply: reply, defs: memberTools(t, m, reply), prog: newProgressTracker(), receipts: map[string]receipt{}}
 }
 
 func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Result {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// A tool call is the session's visible work: mark it in flight so the
+	// watchdog spares a member running a long command, and mark the event
+	// on both ends.
+	s.prog.begin()
+	defer s.prog.end()
 	if s.closed || s.ctx.Err() != nil {
 		return modeltools.Reply("", fmt.Errorf("turn ended"))
 	}
@@ -183,7 +195,7 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 		kind = "tool_error"
 	}
 	t.logf(s.ctx, m.id, m.role, kind, name, reply.Content[0]["text"])
-	t.remember(m, name+" → "+reply.Content[0]["text"])
+	t.rememberCurrent(m, s.gen, name+" → "+reply.Content[0]["text"])
 	if err == nil {
 		s.used = true
 	}
@@ -246,7 +258,10 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			return "", err
 		}
 		s.observeCommand(cmd, "started", "")
-		out, err := runIsolated(s.ctx, []string{"sh", "-c", cmd}, s.me.wt, "", env, nil)
+		// The command is a subprocess of this claim too: record its group for
+		// the crash sweep, like every model session — a fallback shell, a
+		// build or a test run left behind by a crash is reaped the same way.
+		out, err := runIsolatedNotify(s.ctx, []string{"sh", "-c", cmd}, s.me.wt, "", env, nil, s.team.recordSession, s.prog.touch)
 		out = bound(redactSecrets(out))
 		if err != nil {
 			err = fmt.Errorf("%w %s", err, oneLine(out))
@@ -298,7 +313,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			details = append(details, f.ID+" "+f.Severity+" "+f.Title)
 		}
 		if line := strings.TrimSpace(strings.Join(details, " ")); line != "" {
-			t.remember(m, name+" request — "+line)
+			t.rememberCurrent(m, s.gen, name+" request — "+line)
 		}
 	}()
 	switch op.Action {

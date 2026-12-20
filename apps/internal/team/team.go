@@ -124,6 +124,7 @@ type member struct {
 	wt       string
 	start    string // real base of the member's worktree
 	hist     []string
+	histGen  int // bumped on every context rotation; a finishing call with an older generation never writes back
 	stop     context.CancelFunc
 	// kind is the organizational role the Lead invited this reviewer with
 	// (empty delivery, specialist, consult), mustObject binds an
@@ -201,12 +202,20 @@ type team struct {
 	sem    chan struct{} // global MaxWorkers cap across all spawns
 	wake   chan struct{}
 	active int
+
+	guard  guard       // resolved unattended-run hard-stop thresholds, set once at run start
+	budget timeBudget  // active-work clock; paused while the job waits for a human answer
+	halt   *haltReason // the fired breaker, set once under mu and never cleared
+
+	sessMu sync.Mutex // serializes the claim directory's session record file
+
+	reserved bool // this run reserved the publication branch at t.oldRef; only then may cleanup drop it
 }
 
 // Run executes one job with a fresh team. dir is private scratch space; the
 // parent retains the process across hot upgrades, so Run leaves no state
 // behind beyond the published branch and the sink log.
-func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir string, sink protocol.Sink) (res protocol.Result, err error) {
+func Run(parent context.Context, job protocol.Job, models protocol.Models, dir string, sink protocol.Sink) (res protocol.Result, err error) {
 	if sink == nil {
 		return protocol.Result{}, fmt.Errorf("team: nil sink")
 	}
@@ -242,6 +251,64 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 		skills: map[string][]skill{}, specs: map[string]boundWorker{}, rspecs: map[string]boundWorker{},
 		wake: make(chan struct{}, 1),
 	}
+	// Freeze the unattended-run hard-stop thresholds once for this run: the
+	// safe defaults, the node-level configuration and the project's
+	// overrides, and start the active-work budget clock.
+	t.guard = resolveGuard(job.Project.Guardrails, models)
+	t.budget.start = time.Now()
+	t.budget.wake = make(chan struct{}, 1)
+	// Every active call — model sessions, worker rounds, reviews, project
+	// checks and integrations — runs under ctx, the budget context: when
+	// the budget watcher sees the active-work clock reach its bound, it
+	// fires the breaker and cancels this context, which terminates each
+	// in-flight call and its whole process group. The watcher arms a timer
+	// for exactly the unused budget and re-arms on every pause and resume
+	// of a human wait, so the bound is reached on the dot — no polling
+	// gap a late delivery could slip through. The parent context stays
+	// untouched, so an external revoke keeps its own cancellation semantics.
+	ctx, cancel := context.WithCancel(parent)
+	bwDone := make(chan struct{})
+	go t.watchBudget(ctx, cancel, bwDone)
+	// The watcher never outlives the run: the cleanup below is registered
+	// before the first fallible step, so even an early validation failure —
+	// a stale branch — cancels and joins the watcher instead of leaking a
+	// goroutine that polls a run that no longer exists.
+	defer func() {
+		cancel()
+		if t.cancel != nil {
+			t.cancel()
+		}
+		<-bwDone    // the budget watcher exits once the budget context is cancelled
+		t.wg.Wait() // join running workers before cleanup
+		t.flushInboxes(context.Background())
+		t.cleanup(context.Background())
+		// Drop only the unchanged starting point that we created. A prior
+		// candidate or a branch moved by another process must survive.
+		if res.Status != "ready" && t.reserved {
+			runCmd(context.Background(), []string{"git", "-C", t.repo, "update-ref", "-d", "refs/heads/" + branch, t.oldRef}, dir, "")
+		}
+		// Only a Lead turn that formally digested new feedback confirms it.
+		// Workers are joined above, so t.job.Feedback is settled to read.
+		if err == nil {
+			err = t.firstLogErr()
+		}
+		if err == nil && t.job.Feedback != job.Feedback {
+			res.FeedbackDigest = protocol.FeedbackDigest(t.job.Feedback)
+		}
+		// A fired breaker converts a failed run into the structured needs_input
+		// stop: the budget expiry interrupted an in-flight call and the
+		// interruption surfaced as an error, so the summary still reaches the
+		// parent — written through the still-writable parent context, never
+		// the cancelled budget context a real log sink would report as failed.
+		// An externally cancelled parent — a revoke — keeps its own
+		// cancellation semantics and is never overridden; and a halt that was
+		// never fired cannot be manufactured here after the fact.
+		if h := t.firedHalt(); h != nil && err != nil && parent.Err() == nil {
+			if hres, herr := t.haltResult(parent, h); herr == nil {
+				res, err = hres, nil
+			}
+		}
+	}()
 	// Freeze, once for this run, what each role runs with: the professional
 	// definition snapshot and the resolved command. Conflicts, missing skill
 	// files and over-broad allowlists fail here with a diagnosis, before any
@@ -287,25 +354,6 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 	if old != "" && old != job.Head {
 		return protocol.Result{}, fmt.Errorf("team: stale branch %s at %s, expected %q; refusing to run", branch, short(old), job.Head)
 	}
-	defer func() {
-		t.cancel()
-		t.wg.Wait() // join running workers before cleanup
-		t.flushInboxes(context.Background())
-		t.cleanup(context.Background())
-		// Drop only the unchanged starting point that we created. A prior
-		// candidate or a branch moved by another process must survive.
-		if res.Status != "ready" && job.Head == "" && t.oldRef != "" {
-			runCmd(context.Background(), []string{"git", "-C", t.repo, "update-ref", "-d", "refs/heads/" + branch, t.oldRef}, dir, "")
-		}
-		// Only a Lead turn that formally digested new feedback confirms it.
-		// Workers are joined above, so t.job.Feedback is settled to read.
-		if err == nil {
-			err = t.firstLogErr()
-		}
-		if err == nil && t.job.Feedback != job.Feedback {
-			res.FeedbackDigest = protocol.FeedbackDigest(t.job.Feedback)
-		}
-	}()
 	// A resumed candidate may predate this claim's target branch.
 	if job.Head != "" && job.Base != "" && job.Head != job.Base {
 		head, err := integrate(ctx, t.repo, t.dir, job.Head, []string{job.Base})
@@ -340,6 +388,17 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 	}
 	_ = t.logIdentity(ctx, lead) // a failed write is kept in t.logErr and ends the run
 	for {
+		// A fired hard breaker ends the run before any further model call:
+		// the structured stop summary becomes a needs_input result, the
+		// Server holds the issue for a human decision and the claim — the
+		// Runner's concurrency slot — is released as this process exits.
+		if h := t.haltPending(); h != nil {
+			res, err := t.haltResult(parent, h)
+			if err != nil {
+				return protocol.Result{}, err
+			}
+			return res, nil
+		}
 		// Pull the latest comments before each formal turn; t.call carries the
 		// full transcript in the prompt. A failed read stops the run before any
 		// model call so unseen human input is never silently ignored.
@@ -595,6 +654,12 @@ func (t *team) humanUpdated(ctx context.Context) (bool, error) {
 // is noted (sanitized) per channel. A successful read resets the note.
 // Context cancellation or a canceled channel returns immediately.
 func (t *team) awaitReply(ctx context.Context) (string, error) {
+	// The wait for a human answer is not active work: hold the run budget
+	// clock for the whole wait, however long the human takes. The resume
+	// must read the clock when the wait actually ends, not when it starts,
+	// so the defer defers the evaluation itself.
+	t.budget.pause(time.Now())
+	defer func() { t.budget.resume(time.Now()) }()
 	noted := false
 	issueNoted := false
 	for {
@@ -1320,6 +1385,35 @@ func (t *team) queueMessage(ctx context.Context, from, to, text string) error {
 	return nil
 }
 
+// contextRotatedNote and designResetSessionNote tell a member why its
+// fresh session carries no earlier chat lines: every fact that matters is
+// rebuilt from the recorded history in the prompt, never from memory.
+const (
+	contextRotatedNote     = "上下文已轮换：更早的过程记录已归档于执行日志；本会话只保留持久化事实（最新 Issue、适用 Spec、未解发现、重置状态与成果版本），身份与任务保持不变。"
+	designResetSessionNote = "设计重置已记录：本会话重新开始，只保留持久化事实（最新 Issue、适用 Spec、未解发现、重置状态与成果版本）；已完成的工作与版本不受影响。"
+)
+
+func historyLen(hist []string) int {
+	n := 0
+	for _, h := range hist {
+		n += len(h) + 4
+	}
+	return n
+}
+
+// rotateContext replaces one member's chat history with the rotation note,
+// bumps the member's history generation — so a call that was still finishing
+// cannot write its stale output into the fresh session — and records the
+// rotation in the execution log.
+func (t *team) rotateContext(ctx context.Context, m *member, note string) []string {
+	t.mu.Lock()
+	m.hist = []string{note}
+	m.histGen++
+	t.mu.Unlock()
+	_ = t.logf(ctx, m.id, m.role, "note", "", "context rotated")
+	return []string{note}
+}
+
 // ---- model invocation ----
 
 func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand string, reply bool) (operation, error) {
@@ -1470,6 +1564,17 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	} else {
 		fmt.Fprintf(&b, "Board: disabled\n")
 	}
+	if m.role == "lead" {
+		// The integrated result versions are persisted team facts, not chat
+		// memory: a rotated Lead session still sees exactly which member
+		// delivered what, with which commits and on which base.
+		if lines := t.workerEvidence(base); len(lines) > 0 {
+			fmt.Fprintf(&b, "\n# Integrated work\n\n")
+			for _, l := range lines {
+				fmt.Fprintf(&b, "- %s\n", l)
+			}
+		}
+	}
 	if fb != "" && (m.role == "lead" || m.role == "reviewer") {
 		// The comment transcript is decision material: the Lead and the
 		// independent Reviewer read it in full, Workers only receive their
@@ -1491,30 +1596,28 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 			fmt.Fprintf(&b, "%s\n", open)
 		}
 	}
-	if hist := t.hist(m); len(hist) > 0 {
-		fmt.Fprintf(&b, "\n# History\n\n")
-		for _, h := range hist {
-			fmt.Fprintf(&b, "- %s\n", h)
-		}
-	}
+	// The tail sections are built first, so the rotation decision below
+	// sees the whole round input — the inbox, the candidate diff and the
+	// reviewer context — and not just the part composed before history.
+	var tail strings.Builder
 	if len(inbox) > 0 {
-		fmt.Fprintf(&b, "\n# Inbox\n\n")
+		fmt.Fprintf(&tail, "\n# Inbox\n\n")
 		for _, msg := range inbox {
-			fmt.Fprintf(&b, "- From %s: %s\n", msg.From, msg.Text)
+			fmt.Fprintf(&tail, "- From %s: %s\n", msg.From, msg.Text)
 		}
 	}
 	if cand != "" {
-		fmt.Fprintf(&b, "\nCandidate: %s\n", cand)
+		fmt.Fprintf(&tail, "\nCandidate: %s\n", cand)
 		changed, err := privateGit(ctx, m.wt, "", "diff", "--name-status", target, cand, "--")
 		if err != nil {
 			return operation{}, fmt.Errorf("review changes: %w", err)
 		}
-		fmt.Fprintf(&b, "\n# Changed files\n\n%s\n", strings.TrimSpace(changed))
+		fmt.Fprintf(&tail, "\n# Changed files\n\n%s\n", strings.TrimSpace(changed))
 		if m.role == "reviewer" {
 			if lines := t.workerEvidence(cand); len(lines) > 0 {
-				fmt.Fprintf(&b, "\n# Integrated work\n\n")
+				fmt.Fprintf(&tail, "\n# Integrated work\n\n")
 				for _, l := range lines {
-					fmt.Fprintf(&b, "- %s\n", l)
+					fmt.Fprintf(&tail, "- %s\n", l)
 				}
 			}
 		}
@@ -1523,12 +1626,31 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		// A reviewer's tracked findings and the latest conclusion are review
 		// facts, not candidate facts: an object-only review sees them too.
 		if lastReview != "" {
-			fmt.Fprintf(&b, "\n# Previous review\n\n%s\n", lastReview)
+			fmt.Fprintf(&tail, "\n# Previous review\n\n%s\n", lastReview)
 		}
 		if prev := t.previousFindings(view, cand); prev != "" {
-			fmt.Fprintf(&b, "\n%s\n", prev)
+			fmt.Fprintf(&tail, "\n%s\n", prev)
 		}
 	}
+	hist := t.hist(m)
+	// Context rotation: when the whole composed prompt — head, history,
+	// inbox, candidate diff and reviewer context together — is close to the
+	// configured bound, this member's next session starts clean. Everything
+	// that matters is rebuilt from persisted facts — the latest issue, the
+	// applicable spec, the unresolved findings, the design-reset status and
+	// the adopted result versions all stay in the sections around the
+	// history — so only the member's own stale chat lines are dropped, and
+	// identity and task continue unchanged.
+	if t.guard.rotateBytes > 0 && len(hist) > 0 && b.Len()+historyLen(hist)+tail.Len() > t.guard.rotateBytes {
+		hist = t.rotateContext(ctx, m, contextRotatedNote)
+	}
+	if len(hist) > 0 {
+		fmt.Fprintf(&b, "\n# History\n\n")
+		for _, h := range hist {
+			fmt.Fprintf(&b, "- %s\n", h)
+		}
+	}
+	b.WriteString(tail.String())
 	in := b.String()
 	// model_in is logged before the call, full contents, never truncated.
 	for _, v := range inbox {
@@ -1547,7 +1669,16 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	session := newSession(cctx, t, m, reply)
+	// Two hard bounds cover one member round: the configured round timeout
+	// through the context, and the no-progress watchdog — a silent process
+	// with no tool activity is terminated with its whole process group
+	// before the round timeout, while an in-flight tool call counts as
+	// progress and is never interrupted.
+	stopWatch := t.watchRound(cctx, cancel, session.prog)
 	out, stdout, err := session.run(m.wt, in)
+	watchCause := stopWatch()
+	// Sample the round-timeout cause before the deferred cancel erases it.
+	timedOut := cctx.Err() == context.DeadlineExceeded
 	if !reply {
 		if archiveErr := t.archiveOutputs(ctx, m); archiveErr != nil {
 			t.note("lead", "Cannot retain "+m.id+" outputs: "+protocol.Diagnostic(archiveErr.Error()))
@@ -1559,9 +1690,19 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		return operation{}, logErr
 	}
 	if err != nil {
+		if watchCause != "" {
+			return operation{}, fmt.Errorf("phase model-call: %s", watchCause)
+		}
+		// A round that ran into its hard timeout says so plainly: the cause
+		// names the bound and the terminated process group, so the Lead (and
+		// the log reader) never mistakes a killed CLI for a model that
+		// simply failed.
+		if timedOut {
+			return operation{}, fmt.Errorf("phase model-call: the member round timed out after %s; the member's whole process group was terminated", timeout)
+		}
 		return operation{}, fmt.Errorf("phase model-call: %v", err)
 	}
-	t.remember(m, fmt.Sprintf("%s: %s", m.role, oneLine(stdout)))
+	t.rememberCurrent(m, session.gen, fmt.Sprintf("%s: %s", m.role, oneLine(stdout)))
 	// A comment or rejected tool may be retried, but never in a hot loop.
 	if !reply && !session.used {
 		select {

@@ -184,6 +184,11 @@ type Project struct {
 	ProtectedBranches []string           `json:"protected_branches,omitempty"`
 	RequireSpec       bool               `json:"require_spec,omitempty"`
 	RequiredCI        []string           `json:"required_ci,omitempty"`
+	// Guardrails overrides the job-level unattended-run hard-stop
+	// thresholds for this project; nil keeps the node-level configuration
+	// and the safe defaults. A pointer keeps the projection (and the lease
+	// policy hash) unchanged for configurations that never set it.
+	Guardrails *Guardrails `json:"guardrails,omitempty"`
 }
 type Issue struct {
 	ID           string   `json:"id"`
@@ -477,15 +482,70 @@ type BodyEditor interface {
 	UpdateBody(ctx context.Context, id, title, body string) (Issue, error)
 }
 type Models struct {
-	ShellFallback  []string          `json:"shell_fallback,omitempty"` // authorized wrapper executable paths without native commands
-	Lead           []string          `json:"lead"`
-	Worker         []string          `json:"worker"`
-	Reviewer       []string          `json:"reviewer"`
-	MaxWorkers     int               `json:"max_workers"`
-	TimeoutSeconds int               `json:"timeout_seconds"`
-	Specialists    []Specialist      `json:"specialists,omitempty"` // Runner-side professional definitions
-	Bindings       map[string]string `json:"bindings,omitempty"`    // role (lead|worker|reviewer) → specialist ID
+	ShellFallback  []string `json:"shell_fallback,omitempty"` // authorized wrapper executable paths without native commands
+	Lead           []string `json:"lead"`
+	Worker         []string `json:"worker"`
+	Reviewer       []string `json:"reviewer"`
+	MaxWorkers     int      `json:"max_workers"`
+	TimeoutSeconds int      `json:"timeout_seconds"`
+	// Unattended-run guardrails. Zero keeps the safe default; a negative
+	// value is rejected when the configuration loads (ValidateGuardrails).
+	// The three job-level breakers can be overridden per project
+	// (Project.Guardrails), which wins over the node-level value here.
+	MaxRunSeconds     int               `json:"max_run_seconds,omitempty"`         // total active work per job, human waits excluded
+	MaxConsecReviews  int               `json:"max_consecutive_reviews,omitempty"` // consecutive formal conclusions without an approval
+	MaxConsecResets   int               `json:"max_consecutive_resets,omitempty"`  // design resets since the last settling approval
+	NoProgressSeconds int               `json:"no_progress_seconds,omitempty"`     // member watchdog: kill a silent model session
+	RotateContextKB   int               `json:"rotate_context_kb,omitempty"`       // member prompt size that rotates its chat history
+	Specialists       []Specialist      `json:"specialists,omitempty"`             // Runner-side professional definitions
+	Bindings          map[string]string `json:"bindings,omitempty"`                // role (lead|worker|reviewer) → specialist ID
 }
+
+// Guardrails are the job-level hard-stop thresholds a project may override.
+// A zero field keeps the node-level value (or the safe default); a negative
+// value is rejected when the configuration loads. The struct ships as a
+// pointer on Project, so configurations that never set it keep their exact
+// projection — and therefore their lease policy hash — across upgrades.
+type Guardrails struct {
+	MaxRunSeconds    int `json:"max_run_seconds,omitempty"`
+	MaxConsecReviews int `json:"max_consecutive_reviews,omitempty"`
+	MaxConsecResets  int `json:"max_consecutive_resets,omitempty"`
+}
+
+func (g Guardrails) Validate() error {
+	switch {
+	case g.MaxRunSeconds < 0:
+		return errors.New("guardrails.max_run_seconds must not be negative")
+	case g.MaxConsecReviews < 0:
+		return errors.New("guardrails.max_consecutive_reviews must not be negative")
+	case g.MaxConsecResets < 0:
+		return errors.New("guardrails.max_consecutive_resets must not be negative")
+	}
+	return nil
+}
+
+// ValidateGuardrails rejects negative guardrail thresholds at load: a
+// silently ignored negative value would read as "disabled" and remove the
+// unattended-run protection the defaults exist to provide.
+func (m Models) ValidateGuardrails() error {
+	for _, c := range []struct {
+		name  string
+		value int
+	}{
+		{"timeout_seconds", m.TimeoutSeconds},
+		{"max_run_seconds", m.MaxRunSeconds},
+		{"max_consecutive_reviews", m.MaxConsecReviews},
+		{"max_consecutive_resets", m.MaxConsecResets},
+		{"no_progress_seconds", m.NoProgressSeconds},
+		{"rotate_context_kb", m.RotateContextKB},
+	} {
+		if c.value < 0 {
+			return fmt.Errorf("%s must not be negative", c.name)
+		}
+	}
+	return nil
+}
+
 type Item struct {
 	QuestionID string `json:"question_id,omitempty"` // Active Lead's unanswered comment request ID.
 	Project    string `json:"project"`

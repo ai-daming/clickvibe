@@ -128,6 +128,11 @@ func serve(file string) error {
 		if err := validateProject(context.Background(), pr); err != nil {
 			return fmt.Errorf("project %s: %w", pr.Name, err)
 		}
+		if pr.Guardrails != nil {
+			if err := pr.Guardrails.Validate(); err != nil {
+				return fmt.Errorf("project %s: %w", pr.Name, err)
+			}
+		}
 		paths[path] = true
 		root := filepath.Join(cfg.DataDir, "hosts", pr.Name)
 		if e = os.MkdirAll(root, 0700); e != nil {

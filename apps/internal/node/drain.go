@@ -19,6 +19,18 @@ func cleanFailure(msg, token string) string {
 	return p.Diagnostic(msg)
 }
 
+// validClaimName reports whether a runtime directory name is a claim this
+// system created: 48 hex characters, the same format the Server mints and
+// the drain recovers. Anything else in the runtime root is foreign state
+// and is never touched by recovery paths.
+func validClaimName(name string) bool {
+	if len(name) != 48 {
+		return false
+	}
+	_, err := hex.DecodeString(name)
+	return err == nil
+}
+
 // drain sends unacknowledged event IDs only. An interrupted result is never
 // resubmitted by a replacement runner. The Server decides who owns the work.
 func (c *Client) drain(ctx context.Context) error {
@@ -31,10 +43,7 @@ func (c *Client) drain(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if !entry.IsDir() || len(entry.Name()) != 48 {
-			continue
-		}
-		if _, err := hex.DecodeString(entry.Name()); err != nil {
+		if !entry.IsDir() || !validClaimName(entry.Name()) {
 			continue
 		}
 		dir := filepath.Join(c.dir, entry.Name())

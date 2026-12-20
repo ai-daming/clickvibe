@@ -11,6 +11,10 @@ import (
 // Model CLIs, their fallback shell and the project's own checks all launch
 // inside the same write boundary. Endpoint variables never grant paths.
 func runIsolated(ctx context.Context, argv []string, dir, input string, env, endpoint []string) (string, error) {
+	return runIsolatedNotify(ctx, argv, dir, input, env, endpoint, nil, nil)
+}
+
+func runIsolatedNotify(ctx context.Context, argv []string, dir, input string, env, endpoint []string, notify func(pid int), onOutput func()) (string, error) {
 	boxed, err := sandboxArgv(argv, dir, writableDirs(env))
 	if err != nil {
 		return "", fmt.Errorf("filesystem isolation: %w", err)
@@ -22,7 +26,7 @@ func runIsolated(ctx context.Context, argv []string, dir, input string, env, end
 			break
 		}
 	}
-	return runCommand(ctx, boxed, dir, input, append(endpoint, env...))
+	return runCommandNotify(ctx, boxed, dir, input, append(endpoint, env...), notify, onOutput)
 }
 
 func (t *team) runCheck(ctx context.Context, argv []string, wt string) (string, error) {
@@ -31,7 +35,10 @@ func (t *team) runCheck(ctx context.Context, argv []string, wt string) (string, 
 	if err != nil {
 		return "", err
 	}
-	return runIsolated(ctx, argv, wt, "", env, nil)
+	// A check is a subprocess of this claim too: record its group for the
+	// crash sweep, like every model session. The check command runs in its
+	// own group (Setpgid), so its pid is the group id.
+	return runIsolatedNotify(ctx, argv, wt, "", env, nil, t.recordSession, nil)
 }
 
 func (t *team) buildCache() (string, error) {

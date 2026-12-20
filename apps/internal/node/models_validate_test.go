@@ -64,3 +64,45 @@ func TestValidateSpecialistCommands(t *testing.T) {
 		}
 	}
 }
+
+// TestValidateGuardrailThresholds: unattended-run guardrail thresholds take
+// safe defaults when unset and are rejected when negative, at runner load.
+func TestValidateGuardrailThresholds(t *testing.T) {
+	base := p.Models{Lead: []string{"l"}, Worker: []string{"w"}, Reviewer: []string{"r"}}
+	cfg := Config{Server: "http://127.0.0.1:8787", Runtime: t.TempDir()}
+	cfg.Models = base
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("unset guardrails must keep safe defaults: %v", err)
+	}
+	positive := base
+	positive.TimeoutSeconds, positive.MaxWorkers = 90, 2
+	positive.MaxRunSeconds, positive.MaxConsecReviews, positive.MaxConsecResets = 3600, 4, 2
+	positive.NoProgressSeconds, positive.RotateContextKB = 120, 64
+	cfg.Models = positive
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("positive guardrails must be accepted: %v", err)
+	}
+	for _, field := range []string{"timeout_seconds", "max_run_seconds", "max_consecutive_reviews", "max_consecutive_resets", "no_progress_seconds", "rotate_context_kb"} {
+		neg := base
+		neg.TimeoutSeconds = 90
+		switch field {
+		case "timeout_seconds":
+			neg.TimeoutSeconds = -1
+		case "max_run_seconds":
+			neg.MaxRunSeconds = -1
+		case "max_consecutive_reviews":
+			neg.MaxConsecReviews = -1
+		case "max_consecutive_resets":
+			neg.MaxConsecResets = -1
+		case "no_progress_seconds":
+			neg.NoProgressSeconds = -1
+		case "rotate_context_kb":
+			neg.RotateContextKB = -1
+		}
+		cfg.Models = neg
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), field) || !strings.Contains(err.Error(), "negative") {
+			t.Fatalf("%s = -1 must be rejected at load: got %v", field, err)
+		}
+	}
+}

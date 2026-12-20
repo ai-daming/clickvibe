@@ -131,6 +131,20 @@ func (t *team) recordReset(ctx context.Context, op operation) error {
 		return nil
 	}
 	t.note("lead", fmt.Sprintf("Design reset recorded (round %d): %s. It blocks every delivery until a formal review — the complete candidate's delivery review or a formally delegated specialist recheck — settles it. Organize the rework and request review when the reworked candidate is ready.", rec.Round, protocol.FormatFindings(rec.Findings)))
+	// Design-reset rotation: every member's next session starts clean — the
+	// Lead reorganizes from facts, and a worker or reviewer still active in
+	// a longer session also continues from the persisted facts instead of
+	// stale chat memory. The prompt is rebuilt from what is recorded — the
+	// latest issue, the applicable spec, the unresolved findings, the reset
+	// status and the adopted result versions — never from memory, while
+	// identity and task continue unchanged. The generation bump drops any
+	// still-finishing call's stale output instead of writing it back.
+	t.mu.Lock()
+	for _, m := range t.members {
+		m.hist = []string{designResetSessionNote}
+		m.histGen++
+	}
+	t.mu.Unlock()
 	return t.logf(ctx, "lead", "lead", "decision", "", "reset: "+op.Summary)
 }
 
