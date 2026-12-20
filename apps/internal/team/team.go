@@ -47,6 +47,24 @@ type assignment struct {
 	Specialist string `json:"specialist,omitempty"` // definition ID a NEW member runs with
 }
 
+// reviewInvite is one reviewer the Lead invites through cv_review: its own
+// member ID, the organizational kind (empty for the delivery review that
+// can publish, specialist for a formal scope review the delivery must
+// satisfy, consult for an advisory opinion that never gates), an optional
+// specialist definition, and the scope the Lead assigned. The kind is the
+// Lead's explicit decision — a specialist definition alone never makes a
+// review formal, and inviting a consult never adds a delivery gate. Before
+// any session starts, every invitation of a roster is persisted as an
+// invitation event in the review history, so the formal scopes survive
+// renaming, replacing or removing the member: the requirement lives in the
+// recorded history, never in the live roster.
+type reviewInvite struct {
+	ID         string `json:"id"`
+	Kind       string `json:"kind,omitempty"`
+	Specialist string `json:"specialist,omitempty"`
+	Scope      string `json:"scope,omitempty"`
+}
+
 type operation struct {
 	Action      string       `json:"-"`
 	Assignments []assignment `json:"assignments"`
@@ -76,6 +94,15 @@ type operation struct {
 	Object       string             `json:"object"`
 	ObjectDigest string             `json:"object_digest"`
 	Findings     []protocol.Finding `json:"findings"`
+	// Reviewers extends cv_review to a real review organization: the Lead
+	// invites one or more named reviewers — in parallel, each with its own
+	// member ID and workspace — and states what each one judges and whether
+	// its conclusions are a formal specialist scope, an advisory consult, or
+	// the delivery review itself. Omitting the field keeps the single
+	// default reviewer. Object names a shared archived artifact the whole
+	// review judges instead of a Git candidate: designs and partial results
+	// review without commits, bind their content digest, and never publish.
+	Reviewers []reviewInvite `json:"reviewers"`
 	// lockedDigest is the object digest the program resolved when the tool
 	// accepted this handoff. It is never model input: the record must bind
 	// exactly the archived content the judgment was stated over, so an
@@ -97,6 +124,24 @@ type member struct {
 	start    string // real base of the member's worktree
 	hist     []string
 	stop     context.CancelFunc
+	// kind is the organizational role the Lead invited this reviewer with
+	// (empty delivery, specialist, consult), mustObject binds an
+	// object-only review: every formal handoff of that review must name
+	// exactly this object, mustObjectDigest is the content digest the
+	// invitation locked at review start — a replaced object refuses the
+	// handoff instead of rebinding — invite is the recorded invitation
+	// round the reviewer answers (zero for the default single reviewer) and
+	// assigned is the formal scope that invitation bound. All are
+	// program-bound from the invitation; view is the invitation-time
+	// snapshot of the review history the member's whole session judges —
+	// a reviewer never sees a conclusion a co-member landed after the
+	// invitation.
+	kind             string
+	mustObject       string
+	mustObjectDigest string
+	invite           int
+	assigned         string
+	view             []protocol.Review
 }
 
 type workResult struct {
@@ -114,6 +159,7 @@ type team struct {
 	binds      map[string]*roleBinding // per-role frozen definition snapshot and resolved command
 	skills     map[string][]skill      // shared skill cache: one read per definition per run
 	specs      map[string]boundWorker  // Lead-chosen definitions resolved so far (Lead goroutine only)
+	rspecs     map[string]boundWorker  // Lead-chosen reviewer definitions resolved so far
 	dir        string
 	sink       protocol.Sink
 	repo       string
@@ -128,7 +174,9 @@ type team struct {
 	passed      *roundBinding    // the round the configured checks last passed on
 
 	mu         sync.Mutex
+	recMu      sync.Mutex // serializes one conclusion's build→persist→track across reviewer sessions
 	members    map[string]*member
+	revOrder   []string // reviewer member ids in invitation order
 	inbox      map[string][]msg
 	busy       map[string]bool // member currently inside a model session
 	spec       string          // applicable plan, bound to the current issue version
@@ -180,7 +228,7 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 		base: job.Head, branch: branch,
 		members: map[string]*member{}, inbox: map[string][]msg{},
 		busy: map[string]bool{}, res: map[string]*workResult{},
-		skills: map[string][]skill{}, specs: map[string]boundWorker{},
+		skills: map[string][]skill{}, specs: map[string]boundWorker{}, rspecs: map[string]boundWorker{},
 		wake: make(chan struct{}, 1),
 	}
 	// Freeze, once for this run, what each role runs with: the professional
@@ -350,9 +398,11 @@ func Run(ctx context.Context, job protocol.Job, models protocol.Models, dir stri
 		case "wait":
 			t.waitWorkers(ctx, false)
 		case "integrate", "review":
-			if out.Action == "review" && out.Integrate == nil && t.waitWorkers(ctx, true) {
+			if out.Action == "review" && out.Integrate == nil && out.Object == "" && t.waitWorkers(ctx, true) {
 				// Fresh human input arrived while waiting: the Lead reads it
-				// in the next turn; the review is not started over it.
+				// in the next turn; the review is not started over it. An object
+				// review judges a shared artifact instead of the candidate, so
+				// it never waits for worker results.
 				continue
 			}
 			if out.Action == "review" {
@@ -629,6 +679,8 @@ func (t *team) assign(ctx context.Context, out operation) error {
 			t.note("lead", fmt.Sprintf("rejected worker id %q: duplicate within batch", a.ID))
 		case !validWorkerID(a.ID):
 			t.note("lead", fmt.Sprintf("rejected worker id %q: reserved or unsafe", a.ID))
+		case t.reviewerOccupies(a.ID):
+			t.note("lead", fmt.Sprintf("rejected worker id %q: a reviewer already runs under this id; assign a fresh worker id", a.ID))
 		case a.Specialist != "" && t.rejectSpecialist(a.ID, a.Specialist):
 		case t.specialtyChanged(a.ID, a.Specialist):
 			t.note("lead", fmt.Sprintf("rejected worker id %q: specialty change on an existing member; stop it and assign a new member ID", a.ID))
@@ -915,11 +967,17 @@ func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Re
 		return protocol.Result{}, false, err
 	}
 	if out.Action == "review" {
+		if out.Object != "" {
+			// An object review judges a shared archived artifact — a design,
+			// prototype or report — and needs no Git change: nothing is
+			// fabricated, no checks run, and nothing publishes.
+			return t.reviewObject(ctx, out)
+		}
 		if err := t.ensureNetChange(ctx, cand); err != nil {
 			t.note("lead", err.Error())
 			return protocol.Result{}, false, nil
 		}
-		return t.reviewCandidate(ctx, cand, out.Summary, out.Carry)
+		return t.reviewCandidate(ctx, cand, out.Summary, out.Carry, out.Reviewers)
 	}
 	t.note("lead", fmt.Sprintf("synced target %s, local candidate %s. Request review when ready to deliver.", short(target), short(cand)))
 	return protocol.Result{}, false, nil
@@ -1040,205 +1098,6 @@ func (t *team) binding(cand string) roundBinding {
 		checks: checkSet(t.job.Project.Checks), adopted: len(t.adopted)}
 }
 
-// reviewCandidate runs the project checks on the candidate and asks the
-// independent reviewer to decide. It returns (result, true) when the job is
-// finished. On failed checks or a changes decision the candidate stays as the
-// next assignment base, so already-integrated work is never replayed.
-func (t *team) reviewCandidate(ctx context.Context, cand, brief string, carry bool) (protocol.Result, bool, error) {
-	if len(t.binds["reviewer"].argv) == 0 {
-		t.note("lead", "no reviewer model configured")
-		return protocol.Result{}, false, nil
-	}
-	wt, err := t.worktree(ctx, cand, "checks")
-	if err != nil {
-		return protocol.Result{}, false, t.failf(ctx, "review", "worktree: %v", err)
-	}
-	// A pure progress inquiry must not cost a second full review: when the
-	// Lead confirms the new comments need no rework, the standing approval
-	// of the unchanged round is repeated as-is — same candidate, baseline,
-	// issue version, plan, check set and integrated work. Any mismatch, a
-	// later changes or wait decision, or new work falls through to the full
-	// review below; the carried approval never covers a changed round.
-	b := t.binding(cand)
-	if carry && t.approval != nil && *t.approval == b {
-		// Consume the approval before using it: only the fresh comment gate
-		// below may keep it again, and only when the carry itself is
-		// interrupted by new human input. The carried publish repeats the
-		// original approving round's record — the carry adds no new round.
-		msg, rec := t.approvalMsg, *t.approvalRec
-		t.mu.Lock()
-		t.approval, t.approvalMsg, t.approvalRec = nil, "", nil
-		t.mu.Unlock()
-		t.note("lead", fmt.Sprintf("Carried the standing approval of %s: %s.", short(cand), msg))
-		t.passed = &b // the round's check results stay exactly as valid as before
-		return t.finishApproval(ctx, wt, cand, rec, false)
-	}
-	if carry {
-		t.note("lead", fmt.Sprintf("Nothing to carry for %s: no standing approval matches this candidate, baseline, issue version, plan, check set and integrated work. Running checks and independent review.", short(cand)))
-	}
-	// A formal review starts: the reviewer's earlier approval is destroyed
-	// here and can never revive — not when this round's checks fail, not
-	// when the reviewer turn errors, and not over a later changes or wait.
-	t.mu.Lock()
-	t.approval, t.approvalMsg, t.approvalRec = nil, "", nil
-	t.mu.Unlock()
-	rev := bindMember("review", "reviewer", brief, t.binds)
-	// Checks and final verification use the pinned tree. The reviewer can
-	// keep experiments in a separate copy without changing that tree.
-	rev.wt, err = t.worktree(ctx, cand, "review")
-	if err != nil {
-		return protocol.Result{}, false, t.failf(ctx, "review", "experiment worktree: %v", err)
-	}
-	t.mu.Lock()
-	t.members["review"] = rev
-	t.busy["review"] = true
-	rev.running = true // member queries show the reviewer as working, not queued
-	t.mu.Unlock()
-	_ = t.logIdentity(ctx, rev) // failures are kept in t.logErr and end the run
-	defer func() {
-		t.mu.Lock()
-		delete(t.busy, "review")
-		if cur := t.members["review"]; cur == rev {
-			cur.running = false
-		}
-		t.mu.Unlock()
-	}()
-	// The same candidate on the same baseline and issue version already
-	// passed these exact checks; repeating them proves nothing new. Any
-	// change to the candidate, the target, the requirements or the check
-	// list makes the stamp mismatch and the checks run again.
-	if t.passed != nil && t.passed.sameWork(b) {
-		t.note("lead", fmt.Sprintf("Checks already passed on candidate %s for the same baseline and issue version; reusing their results.", short(cand)))
-	} else if err := t.checks(ctx, wt); err != nil {
-		t.note("lead", fmt.Sprintf("checks failed on candidate %s: %v", short(cand), err))
-		return protocol.Result{}, false, nil
-	} else {
-		stamp := t.binding(cand)
-		t.passed = &stamp
-	}
-	for {
-		o, err := t.call(ctx, rev, t.drain(rev.id), brief, cand, false)
-		if err != nil {
-			return protocol.Result{}, false, t.failf(ctx, "review", "reviewer turn: %v", err)
-		}
-		if o.Action != "approve" && o.Action != "changes" && o.Action != "wait" {
-			continue
-		}
-		// One gate for every formal decision: a conclusion this claim made
-		// earlier that never reached the Server stays a gap. A later
-		// conclusion over it could overwrite the unwritten round or collide
-		// with the round that did land — neither may the run continue past.
-		// It ends with the diagnosis instead: the next claim reads the
-		// Server's records back and reviews afresh.
-		t.mu.Lock()
-		gap := t.unrecorded
-		t.mu.Unlock()
-		if gap {
-			return protocol.Result{}, false, t.failf(ctx, "review", "an earlier conclusion of this claim could not be recorded; a later conclusion must not skip an unwritten round — ending the run so the next claim reads the Server's records and reviews afresh")
-		}
-		// The contract was validated at the tool boundary; the record is
-		// assembled and persisted here, where the program binds the round,
-		// identity and exact candidate. One persist path serves all three
-		// decisions: a write that did not reach the Server is a visible gap
-		// for each of them — the gap stays set for the rest of this claim, no
-		// retry happens because the write may have landed, and the round's
-		// number is not consumed locally. Nothing publishes over an unwritten
-		// round: the recorded round is exactly what the Server's delivery
-		// gate checks against.
-		rec, err := t.buildReviewRecord(rev, o, cand, o.Action)
-		if err != nil {
-			return protocol.Result{}, false, t.failf(ctx, "review", "record %s: %v", o.Action, err)
-		}
-		if err := t.persistRound(ctx, rec); err != nil {
-			t.mu.Lock()
-			t.unrecorded = true
-			t.mu.Unlock()
-			switch {
-			case o.Action == "approve" && o.Object == "":
-				t.note("lead", fmt.Sprintf("Approval of %s (round %d) could not be recorded: %s. It is not published and cannot be carried; the next claim reads the Server's review records and a fresh review decides.", short(cand), rec.Round, protocol.Diagnostic(err.Error())))
-			case o.Action == "approve":
-				t.note("lead", fmt.Sprintf("Partial approval of %s (round %d) could not be recorded for the next claim: %s", o.Object, rec.Round, protocol.Diagnostic(err.Error())))
-			default:
-				t.note("lead", fmt.Sprintf("Review round %d (%s) could not be recorded for the next claim: %s", rec.Round, o.Action, protocol.Diagnostic(err.Error())))
-			}
-			return protocol.Result{}, false, nil
-		}
-		t.trackRound(rec)
-		if o.Action == "approve" && o.Object == "" {
-			// The gates in finishApproval decide whether this approval stays
-			// standing; an approval of a partial round never does.
-			return t.finishApproval(ctx, wt, cand, rec, true)
-		}
-		if o.Action == "approve" {
-			// A partial pass: the reviewer approved one named non-code
-			// object, not the candidate. Tell the Lead, and leave publication
-			// to a later full review of the candidate; the approval binding
-			// stays nil, so nothing can carry it.
-			t.logf(ctx, rev.id, "reviewer", "decision", "", "approve (object "+o.Object+"): "+o.Summary)
-			t.mu.Lock()
-			t.lastReview = fmt.Sprintf("approve (object %s): %s (candidate %s)", o.Object, o.Summary, short(cand))
-			t.mu.Unlock()
-			t.note("lead", fmt.Sprintf("Reviewer approved object %s (round %d): a partial pass of the named object only. The candidate %s still needs a formal approval before delivery.", o.Object, rec.Round, short(cand)))
-			return protocol.Result{}, false, nil
-		}
-		// The review start already destroyed any earlier approval, and a
-		// changes or wait establishes none: a later carry cannot lean on
-		// this round.
-		// Keep the finding, its reason and the candidate for the next
-		// review and the re-assigned workers' context.
-		t.logf(ctx, rev.id, "reviewer", "decision", "", o.Action+": "+o.Summary)
-		t.mu.Lock()
-		t.lastReview = fmt.Sprintf("%s: %s (candidate %s)", o.Action, o.Summary, short(cand))
-		t.mu.Unlock()
-		t.note("lead", fmt.Sprintf("reviewer %s: %s", o.Action, o.Summary))
-		return protocol.Result{}, false, nil
-	}
-}
-
-// finishApproval holds the gates every approval passes right before
-// publication, fresh or carried: the pinned tree still holds the candidate,
-// nothing else is active or unintegrated, and no human comment went unread.
-// The approval travels with its full round record, so the published result
-// carries the approving round's contract. An approval stays standing only
-// when publication was stopped by the very last human input; an approval of
-// a partial round — other work still active or unintegrated — never does,
-// and a carried approval stays consumed unless the same interruption
-// happens.
-func (t *team) finishApproval(ctx context.Context, wt, cand string, rec protocol.Review, freshReview bool) (protocol.Result, bool, error) {
-	summary := rec.Message
-	if err := t.verifyCandidate(wt, cand); err != nil {
-		return protocol.Result{}, false, t.failf(ctx, "review", "candidate changed during review: %v", err)
-	}
-	if t.outstanding() {
-		t.note("lead", fmt.Sprintf("Reviewer approved %s: %s. Other work is active or not integrated. Include it or withdraw it with cv_stop before final review.", short(cand), summary))
-		return protocol.Result{}, false, nil
-	}
-	// Never publish over unseen or edited human input: return control
-	// to the Lead first so the comments are digested before the final
-	// compare-and-swap, avoiding a stale ref after publication. The
-	// gate never marks the comments as read; the next Lead turn does.
-	fresh, err := t.humanUpdated(ctx)
-	if err != nil {
-		return protocol.Result{}, false, t.failf(ctx, "lead", "read comments: %s", protocol.Diagnostic(err.Error()))
-	}
-	if fresh {
-		// Publication stopped on the last input alone: this exact round's
-		// approval may be carried once the Lead has judged the comment. A
-		// carried approval that is interrupted the same way stays standing.
-		ab := t.binding(cand)
-		t.mu.Lock()
-		t.approval, t.approvalMsg, t.approvalRec = &ab, summary, &rec
-		t.mu.Unlock()
-		t.note("lead", "New human comments arrived during review; the candidate was not published. Read them and run cv_review again when ready — carry the standing approval only when they merely asked about progress.")
-		return protocol.Result{}, false, nil
-	}
-	res, err := t.publish(ctx, t.job.Base, cand, rec)
-	if err != nil {
-		return protocol.Result{}, false, err
-	}
-	return res, true, nil
-}
-
 // ensureNetChange refuses to publish a candidate whose tree is identical to
 // the latest integrated target: never publish a net empty change.
 func (t *team) ensureNetChange(ctx context.Context, cand string) error {
@@ -1280,8 +1139,14 @@ func (t *team) deliver(ctx context.Context, from, to, text string) error {
 	if m != nil && !t.busy[to] && !m.stopped {
 		switch m.role {
 		case "lead":
-			// The normal Lead turn is suspended during a review only.
-			canWake = from == "review"
+			// The normal Lead turn is suspended during a review only: the
+			// default reviewer answers through the reserved id, and an
+			// invited reviewer wakes the Lead through its own member id —
+			// the actual reviewer role decides, never one id.
+			canWake = from == "review" || func() bool {
+				sender := t.members[from]
+				return sender != nil && sender.role == "reviewer"
+			}()
 		case "worker":
 			if r := t.res[m.id]; r != nil && r.err == nil {
 				canWake, slot = true, true
@@ -1417,6 +1282,7 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	iss := t.job.Issue
 	hand := t.job.Handoff
 	lastReview := t.lastReview
+	view := m.view
 	var ownPrior *workResult
 	if m.role == "worker" {
 		if r := t.res[m.id]; r != nil && r.summary != "" {
@@ -1425,11 +1291,15 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		}
 	}
 	roster := append([]string(nil), t.order...)
+	revs := append([]string(nil), t.revOrder...)
 	roles := map[string]string{}
 	for id, mm := range t.members {
 		r := mm.role
 		if mm.prof != nil {
 			r += " (specialist " + mm.prof.def.ID + ")"
+		}
+		if mm.kind != "" {
+			r += ", " + mm.kind + " review"
 		}
 		roles[id] = r
 	}
@@ -1481,7 +1351,7 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		fmt.Fprintf(&b, "\n# Previous round\n\nA prior delivery round returned to the Lead. Judge for yourself what has since been invalidated and what still applies; this record never restores an expired approval.\nReason: %s\nIssue version then (%s): %s\n%s\nCandidate: %s (merged: %v)\nBaseline: %s\nReview: %s: %s\nVerified facts: %s\nRound summary: %s\n",
 			hand.Reason, hand.Digest, hand.Title, hand.Body, hand.Head, hand.Merged, hand.Base, hand.Decision, hand.Message, hand.Evidence, hand.Summary)
 	}
-	if hist := t.reviewHistory(); hist != "" && (m.role == "lead" || m.role == "reviewer") {
+	if hist := t.reviewHistory(view); hist != "" && (m.role == "lead" || m.role == "reviewer") {
 		fmt.Fprintf(&b, "\n%s\n", hist)
 	}
 	fmt.Fprintf(&b, "\n# Issue\n\nIssue: %s\nTitle: %s\n%s\n", iss.ID, iss.Title, iss.Body)
@@ -1527,6 +1397,11 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		fmt.Fprintf(&b, "%s:%s\n", id, roles[id])
 	}
 	fmt.Fprintf(&b, "review:reviewer\n")
+	for _, id := range revs {
+		if id != "review" {
+			fmt.Fprintf(&b, "%s:%s\n", id, roles[id])
+		}
+	}
 	if m.role == "lead" && len(t.models.Specialists) > 0 {
 		fmt.Fprintf(&b, "\n# Specialists\n\n新成员可以用下面任一专业定义组建：在 cv_assign 的 specialist 字段填其 ID，同一专业可有多个实例，用不同成员 ID 区分。已存在的成员不换专业，需要换时停止它再用新成员 ID 另派。\n\n")
 		for _, line := range specialistList(t.models) {
@@ -1586,12 +1461,16 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 					fmt.Fprintf(&b, "- %s\n", l)
 				}
 			}
-			if lastReview != "" {
-				fmt.Fprintf(&b, "\n# Previous review\n\n%s\n", lastReview)
-			}
-			if prev := t.previousFindings(); prev != "" {
-				fmt.Fprintf(&b, "\n%s\n", prev)
-			}
+		}
+	}
+	if m.role == "reviewer" {
+		// A reviewer's tracked findings and the latest conclusion are review
+		// facts, not candidate facts: an object-only review sees them too.
+		if lastReview != "" {
+			fmt.Fprintf(&b, "\n# Previous review\n\n%s\n", lastReview)
+		}
+		if prev := t.previousFindings(view); prev != "" {
+			fmt.Fprintf(&b, "\n%s\n", prev)
 		}
 	}
 	in := b.String()

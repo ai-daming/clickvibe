@@ -68,11 +68,81 @@ timeouts and cancellation still apply.
 
 | Caller | Available tools |
 | --- | --- |
-| Every member | `cv_team` lists teammates, `cv_talk` sends a message by ID and `cv_inbox` reads replies. The Reviewer has ID `review`. |
+| Every member | `cv_team` lists teammates, `cv_talk` sends a message by ID and `cv_inbox` reads replies. The default Reviewer has ID `review`; reviewers the Lead invites carry their own IDs. |
 | Every member when the board is open | `cv_board_read` searches shared posts, `cv_board_post` publishes one. Sharing is voluntary and never automatic. Details in the Shared board section below. |
-| Lead | `cv_assign`, `cv_stop`, `cv_wait`, `cv_integrate`, `cv_review`, `cv_comment`, `cv_needs_input`, `cv_no_changes` |
+| Lead | `cv_assign`, `cv_stop`, `cv_wait`, `cv_integrate`, `cv_review`, `cv_comment`, `cv_needs_input`, `cv_no_changes`. `cv_review` organizes one review or a whole roster: `reviewers` invites one or more named reviewers in parallel — recorded as one atomic invitation before any session starts — each with its own member ID, independent workspace and optional specialist definition, `kind` marks each conclusion `specialist` (a formal scope the delivery must satisfy; declared only from the confirmed user request, the project rules or the Lead's explicit decision to include it in this delivery) or `consult` (advisory, never adds a gate), and `object` reviews an archived non-code artifact — a design, prototype or report — without any Git change, bound to its content digest, never publishing. |
 | Worker | `cv_done` returns results and evidence. The harness collects commits. |
 | Reviewer | `cv_approve`, `cv_changes`, `cv_wait` apply to the inspected candidate. All three accept the structured review fields described below; a minimal decision may carry only the summary. |
+
+### Organizing reviews: kinds, rosters and objects
+
+`cv_review` without a roster keeps the single default reviewer with the reserved
+ID `review`, so existing single-reviewer projects work unchanged. With a
+`reviewers` list the Lead organizes a real review: every entry carries its own
+member ID, an optional specialist definition (validated against the reviewer
+role's tool ceiling and frozen for the run) and a `kind`. An empty kind is the
+delivery review of the complete candidate and the only kind that can publish
+it; `specialist` is a formal review of one declared scope the delivery must
+satisfy — its open blockers and gaps gate until a formal round resolves or
+overturns them — and a scope is declared only from the confirmed user request,
+the project rules or the Lead's explicit decision to include it in this
+delivery; `consult` informs the Lead without ever adding a gate, so an invite
+can never quietly make delivery harder. A roster with no unkinded reviewer —
+only consults and specialists — records its conclusions and returns to the
+Lead with the missing complete-candidate reviewer named: nothing publishes
+from such a request, whatever the history holds. Invited reviewers run in
+parallel, each in its own workspace, each free to question the author directly
+through `cv_talk`, each concluding independently. The kind is the Lead's
+program-bound decision per review — a specialist definition alone never makes
+a review formal, and the member actually implementing a result can never
+approve its own work as an independent reviewer. Stopping or renaming a member
+never erases a recorded conclusion: the requirement lives in the history, not
+the roster.
+
+`object` reviews a shared archived artifact instead of the candidate: no
+commits are fabricated, no checks run, nothing publishes, and every formal
+handoff in that review must name the bound object, so the record always binds
+the exact content digest. Designs, prototypes and partial results therefore
+review before any code exists.
+
+An explicit roster is recorded as one atomic invitation event before any
+session starts: the event (`decision: invite`) states no judgment, freezes
+the whole roster in its assignments — each reviewer's member id, the frozen
+definition and guidance version it runs with, the organizational kind and,
+for a specialist, the formal scope — and binds the exact candidate context
+or the archived object with its content digest. Every conclusion of the
+batch answers that invitation round, so the Server can hold each reviewer to
+exactly the organization it was invited under, and once a newer invitation
+or an independent conclusion stands in the history, a late answer to an
+older batch is refused — a slow reviewer can never override the newer
+organization's verdict. The reviewers judge the same invitation-time
+snapshot independently and do not see each other's conclusions of the
+batch; an invitation whose reviewers never all concluded stays recorded as
+an open review, and the Lead re-invites it — a fresh invitation supersedes
+the interrupted one. An invalid roster entry — a worker id reused to
+approve its own work, a reviewer id re-assigned as a worker, an unknown
+kind, a specialist without its formal scope, an unresolvable definition, an
+expertise swap under an invited identity (the same reviewer may be
+re-invited with a different kind for a later review; what stays frozen is
+its expertise) — rejects the whole invitation with every diagnosis, so no
+review ever runs on a filtered remainder.
+
+The delivery decision is one shared rule, recomputed by the Team from the
+recorded history and recomputed again by the Server at submission: the latest
+delivery-kind conclusion must approve the complete candidate, every invited
+delivery reviewer of the standing batch must have concluded (a missing vote
+blocks and is named), and no formal blocker or evidence gap may stay open. A
+specialist approval recorded after the delivery approval does not stand in
+the way; a specialist blocker does; any valid blocker survives every other
+reviewer's approval, and an independent re-review can retire it only by
+resolving or overturning it with this round's basis. Consult conclusions
+never appear in this rule — they inform the Lead and stay in the history as
+advisory context, rendered to reviewers separately from the findings an
+approval must answer. The console's read-only `GET /api/logs/review` with
+`decision=1` serves the same rule recomputed over the recorded history —
+the readiness verdict, every blocking reason and the publishing round —
+and a pure consult, specialist or object invitation never displaces the
+candidate that approval would publish.
 
 ### Formal review records
 
@@ -123,11 +193,14 @@ the run returns to the Lead with the diagnosis, the round's number stays
 unconsumed, and the next claim reads the Server's records back. An approval
 submitted while one of this claim's earlier conclusions never reached the
 Server aborts the run with the diagnosis instead of publishing over an
-unwritten round. Delivery verifies the same binding against the claim-time
-snapshot in `job.rounds`: a result's review must be a round this claim
-recorded — strictly newer than the snapshot — and exactly the latest recorded
-round, so a stale, rewritten, never-recorded or replayed approval cannot
-publish, and an unnumbered review keeps its legacy delivery semantics only
+unwritten round. Delivery recomputes the readiness rule against the
+claim-time snapshot in `job.rounds`: a result's review must be a round this
+claim recorded — strictly newer than the snapshot — byte-identical to its
+recorded form, and exactly the latest delivery-kind conclusion the full
+history still supports, so a stale, rewritten, never-recorded or replayed
+approval cannot publish, a consult conclusion never supersedes or gates, and
+open formal findings block any delivery; an unnumbered review keeps its
+legacy delivery semantics only
 when it is the genuine old format — no structured field set — and this claim
 recorded no structured rounds; while the recorded history holds still-open
 findings, no unnumbered approval publishes. The Lead and Reviewer prompts

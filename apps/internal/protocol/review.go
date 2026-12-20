@@ -1,16 +1,18 @@
 package protocol
 
-// The review contract shared by the Team and the Server: one formal
-// conclusion's record, the tracked finding it states, and the replay that
-// turns a round history into each finding's latest judgment. Both sides
-// validate approvals against the same replay, so neither a reviewer nor a
-// delivery can silence, downgrade or forge its way past an unresolved
-// blocker or evidence gap. Suggestions never block.
+// The record contract of the review protocol shared by the Team and the
+// Server: one formal conclusion's record, the tracked finding it states,
+// the Lead's atomic invitation that opens one review batch, and the
+// assignment that binds each invited reviewer. The gating half — the replay
+// that turns a round history into each finding's latest judgment and the
+// delivery rule — lives in review_gate.go, so both sides validate approvals
+// against exactly the same functions and neither a reviewer nor a delivery
+// can silence, downgrade or forge its way past an unresolved blocker or
+// evidence gap. Suggestions never block.
 
 import (
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 )
 
@@ -32,6 +34,66 @@ const (
 	StatusResolved   = "resolved"
 	StatusOverturned = "overturned"
 )
+
+const (
+	KindSpecialist = "specialist"
+	KindConsult    = "consult"
+)
+
+// DecisionInvite marks the Lead's invitation record: one atomic record that
+// opens a review batch and binds its whole roster before any session starts.
+// It states no judgment, so it can never pose as a reviewer's conclusion,
+// and an old Server's contract refuses the unknown decision outright
+// instead of misreading the new format.
+const DecisionInvite = "invite"
+
+// A review history carries two kinds of records. A conclusion answers
+// Decision approve/changes/wait. An invitation record — the Lead opening one
+// review batch before any session starts — carries DecisionInvite and one
+// assignment per invited reviewer: one atomic record binding the whole
+// roster. Every conclusion of the batch answers the same invitation round in
+// Invite, so the batch stands as one review unit: its verdicts are judged
+// together and only an independent re-review supersedes them. An invitation
+// states no judgment, so it can never pose as a reviewer's conclusion, and
+// an old contract refuses the unknown decision outright instead of
+// misreading the new format.
+
+// A ReviewAssignment is one reviewer's entry in the Lead's invitation: the
+// member id the reviewer runs under, the frozen definition and version it
+// will run with, the organizational kind it is commissioned with (empty for
+// the delivery review that can publish, specialist, consult), and — for a
+// specialist — the formal scope the delivery must satisfy. The record is
+// the single authoritative source of the review organization: renaming,
+// replacing or removing the member never erases what was invited, because
+// the requirement lives in the recorded history, never in the live roster.
+type ReviewAssignment struct {
+	Member   string `json:"member"`             // team member id that reviews
+	Reviewer string `json:"reviewer,omitempty"` // definition ID or builtin
+	Guidance string `json:"guidance,omitempty"` // content version of that definition
+	Kind     string `json:"kind,omitempty"`     // empty delivery, specialist, consult
+	Scope    string `json:"scope,omitempty"`    // formal scope a specialist is held to
+}
+
+// Validate checks one assignment's contract: a member that will review, the
+// exact definition and version it runs with, a known organizational kind,
+// and — for a specialist — the formal scope the delivery must satisfy.
+func (a ReviewAssignment) Validate() error {
+	if strings.TrimSpace(a.Member) == "" {
+		return errors.New("an assignment names the member that will review")
+	}
+	if a.Reviewer == "" || a.Guidance == "" {
+		return fmt.Errorf("assignment %q binds the definition and the version it will run with", a.Member)
+	}
+	switch a.Kind {
+	case "", KindSpecialist, KindConsult:
+	default:
+		return fmt.Errorf("kind %q is not specialist or consult", a.Kind)
+	}
+	if a.Kind == KindSpecialist && strings.TrimSpace(a.Scope) == "" {
+		return fmt.Errorf("specialist assignment %q names the formal scope the delivery must satisfy", a.Member)
+	}
+	return nil
+}
 
 // A Finding is one tracked review finding. ID is assigned by the program
 // when the finding is first reported and stays its identity across rounds
@@ -76,7 +138,10 @@ func (f Finding) Validate() error {
 }
 
 type Review struct {
-	Decision string `json:"decision"` // approve, changes, wait
+	// Decision marks the record type: approve, changes or wait for a
+	// conclusion; DecisionInvite for the Lead's atomic event that opens one
+	// review batch and binds its whole roster before any session starts.
+	Decision string `json:"decision"`
 	Message  string `json:"message"`
 	Head     string `json:"head"`
 	Base     string `json:"base"`
@@ -89,17 +154,52 @@ type Review struct {
 	// judgment and the tracked findings. Everything here is optional so
 	// minimal decisions and older teams keep working; the review-record
 	// endpoint enforces the complete contract.
-	Round        int       `json:"round,omitempty"`         // program-assigned per-issue sequence
-	Reviewer     string    `json:"reviewer,omitempty"`      // specialist ID or builtin
-	Member       string    `json:"member,omitempty"`        // team member id that made this record
-	Guidance     string    `json:"guidance,omitempty"`      // content version of the guidance in force
-	Scope        string    `json:"scope,omitempty"`         // what this review actually covered
+	Round    int    `json:"round,omitempty"`    // program-assigned per-issue sequence
+	Reviewer string `json:"reviewer,omitempty"` // specialist ID or builtin
+	Member   string `json:"member,omitempty"`   // team member id that made this record
+	Guidance string `json:"guidance,omitempty"` // content version of the guidance in force
+	// Kind is the organizational role bound by the program on a conclusion:
+	// empty reviews the complete candidate and is the only kind that can
+	// publish it, specialist is a formal review of one declared scope the
+	// delivery must satisfy, and consult informs the Lead without ever
+	// gating a delivery. Older records without a kind are delivery reviews.
+	// An invitation binds each reviewer's kind inside its assignments, never
+	// at the record level.
+	Kind  string `json:"kind,omitempty"`
+	Scope string `json:"scope,omitempty"` // what this review actually covered
+	// Assigned is the formal scope the Lead's invitation bound this
+	// conclusion to. The program copies it from the invitation event, never
+	// from the reviewer's word, so the delivery check can demand exactly the
+	// scope that was invited — Scope stays what the reviewer says it covered.
+	Assigned string `json:"assigned,omitempty"`
+	// Invite is the round of the invitation record this conclusion answers;
+	// zero for the default single reviewer and every record from before the
+	// roster protocol. All conclusions answering one invitation form one
+	// review unit: they judged the same invitation-time snapshot, so their
+	// disagreements stand until an independent re-review judges them.
+	Invite       int       `json:"invite,omitempty"`
 	Acceptance   string    `json:"acceptance,omitempty"`    // acceptance situation against the requirements
 	Object       string    `json:"object,omitempty"`        // reviewed object when no Git diff names it; an approval naming one is a partial pass and never publishes the candidate
 	ObjectDigest string    `json:"object_digest,omitempty"` // content digest of that object
 	Evidence     string    `json:"evidence,omitempty"`      // verification basis
 	Architecture string    `json:"architecture,omitempty"`  // architecture judgment
 	Findings     []Finding `json:"findings,omitempty"`      // this round's judgments
+	// Assignments carries the invited roster on the invitation record only:
+	// one entry per reviewer, all sharing this record's round as their
+	// batch's invitation. A conclusion never carries assignments — it
+	// judges, it organizes nobody.
+	Assignments []ReviewAssignment `json:"assignments,omitempty"`
+}
+
+// Assignment returns the invitation's assignment for the named member, or
+// nil when this invitation binds no reviewer under that member id.
+func (r *Review) Assignment(member string) *ReviewAssignment {
+	for i := range r.Assignments {
+		if r.Assignments[i].Member == member {
+			return &r.Assignments[i]
+		}
+	}
+	return nil
 }
 
 // Validate checks one formal review record's completeness: a real decision
@@ -114,8 +214,30 @@ type Review struct {
 func (r Review) Validate() error {
 	switch r.Decision {
 	case "approve", "changes", "wait":
+	case DecisionInvite:
+		return r.validateInvite()
 	default:
-		return fmt.Errorf("decision %q is not approve, changes or wait", r.Decision)
+		return fmt.Errorf("decision %q is not approve, changes, wait or %s", r.Decision, DecisionInvite)
+	}
+	switch r.Kind {
+	case "", KindSpecialist, KindConsult:
+	default:
+		return fmt.Errorf("kind %q is not specialist or consult", r.Kind)
+	}
+	if (r.Kind == KindSpecialist || r.Kind == KindConsult) && r.Invite <= 0 {
+		return fmt.Errorf("a %s conclusion answers its recorded invitation; carry the invitation round it was commissioned by", r.Kind)
+	}
+	if r.Invite < 0 {
+		return errors.New("an invitation round is a positive round number")
+	}
+	if r.Assigned != "" && r.Invite <= 0 {
+		return errors.New("an assigned scope is bound by the recorded invitation the conclusion answers; a conclusion without an invitation carries no assigned scope")
+	}
+	if r.Invite > 0 && r.Member == "" {
+		return errors.New("an invited conclusion binds the member that made it")
+	}
+	if len(r.Assignments) > 0 {
+		return errors.New("assignments live on the invitation record; a conclusion judges, it organizes nobody")
 	}
 	if strings.TrimSpace(r.Message) == "" {
 		return errors.New("a review record needs the reviewer's conclusion")
@@ -151,151 +273,68 @@ func (r Review) Validate() error {
 	return nil
 }
 
-// ReplayFindings reconstructs the finding tracker from a round history:
-// each finding's latest stated status wins, so a resolved or overturned
-// judgment from a later round — this claim or a previous one — is what the
-// next reviewer sees. Findings nobody ever mentioned stay open. A later
-// reference updates only what it states; the severity the finding was first
-// recorded with stays, so no restatement can downgrade it.
-func ReplayFindings(rounds []Review) map[string]Finding {
-	state := map[string]Finding{}
-	for _, r := range rounds {
-		for _, f := range r.Findings {
-			if f.ID == "" {
-				continue
-			}
-			applyJudgment(state, f.ID, f)
+// validateInvite checks one invitation record: the Lead's atomic opening of
+// one review batch before any session starts. It binds the whole roster —
+// each reviewer's member id, definition version, organizational kind and
+// formal scope live per assignment — plus the candidate or archived object
+// the batch judges, and states no judgment: no findings, no record-level
+// kind, member or reviewer, so it can never pose as a reviewer's
+// conclusion. Every reviewer of the batch shares this record's round as the
+// invitation its conclusion answers.
+func (r Review) validateInvite() error {
+	switch {
+	case r.Kind != "":
+		return errors.New("an invitation binds each reviewer's kind inside its assignments, not at the record level")
+	case r.Member != "":
+		return errors.New("an invitation is the Lead's one record for the whole roster; its assignments name the reviewers, not the record")
+	case r.Reviewer != "" || r.Guidance != "":
+		return errors.New("an invitation binds each reviewer's definition and guidance version inside its assignments, not at the record level")
+	case r.Scope != "" || r.Assigned != "":
+		return errors.New("an invitation binds each specialist's formal scope inside its assignments, not at the record level")
+	}
+	if r.Round < 1 {
+		return errors.New("an invitation event needs its program-assigned round")
+	}
+	if r.Invite != 0 {
+		return errors.New("an invitation event answers no invitation")
+	}
+	if strings.TrimSpace(r.Message) == "" {
+		return errors.New("an invitation event states the brief the roster was invited with")
+	}
+	if len(r.Findings) > 0 {
+		return errors.New("an invitation event states no findings; only a reviewer's conclusion judges")
+	}
+	if len(r.Assignments) == 0 {
+		return errors.New("an invitation binds its reviewers; the assignment list cannot be empty")
+	}
+	seen := map[string]bool{}
+	for i := range r.Assignments {
+		if err := r.Assignments[i].Validate(); err != nil {
+			return fmt.Errorf("assignment %d: %w", i+1, err)
 		}
-	}
-	return state
-}
-
-// applyJudgment is the one update rule both replays share: a finding whose
-// judgment was never recorded enters the tracker open, and a later judgment
-// carries the same finding forward, updating only what this round stated.
-// The severity the finding was first recorded with never changes, so no
-// restatement can downgrade it. key is the tracker entry the judgment
-// updates; a stated finding without an ID is judged under a synthetic key
-// and keeps its empty ID.
-func applyJudgment(state map[string]Finding, key string, f Finding) {
-	if f.Status == "" {
-		f.Status = StatusOpen
-	}
-	prev, ok := state[key]
-	if !ok {
-		state[key] = f
-		return
-	}
-	next := prev
-	if f.Status != "" {
-		next.Status = f.Status
-	}
-	if f.Basis != "" {
-		next.Basis = f.Basis
-	}
-	if f.Title != "" {
-		next.Title = f.Title
-	}
-	if f.Detail != "" {
-		next.Detail = f.Detail
-	}
-	state[key] = next
-}
-
-// UnresolvedFindings replays the recorded rounds, applies this round's own
-// judgments on top — a stated reference carries its finding forward, a new
-// finding enters the tracker — and returns every blocker or evidence gap
-// whose replayed judgment is still open, sorted by tracker ID. Stating a
-// known finding as still open keeps it unresolved: only resolved or
-// overturned with this round's basis closes it, and a restated severity
-// never downgrades the original one. Suggestions never appear; they do not
-// block.
-func UnresolvedFindings(rounds []Review, stated []Finding) []Finding {
-	state := ReplayFindings(rounds)
-	for i, f := range stated {
-		key := f.ID
-		if key == "" {
-			key = fmt.Sprintf("\x00new%d", i)
+		m := r.Assignments[i].Member
+		if !ValidID(m) {
+			return fmt.Errorf("member %q is reserved or unsafe: an invited reviewer runs under its own safe member id, never a built-in participant name", m)
 		}
-		applyJudgment(state, key, f)
-	}
-	ids := make([]string, 0, len(state))
-	for id := range state {
-		ids = append(ids, id)
-	}
-	SortFindingIDs(ids)
-	var open []Finding
-	for _, id := range ids {
-		f := state[id]
-		if f.Status == StatusOpen && (f.Severity == SeverityBlocker || f.Severity == SeverityGap) {
-			open = append(open, f)
+		if seen[m] {
+			return fmt.Errorf("member %q is assigned twice in one invitation; every reviewer of a batch runs under its own member id", m)
 		}
+		seen[m] = true
 	}
-	return open
-}
-
-// ValidateFindingRefs checks that every finding reference names an ID the
-// recorded history tracks: a fabricated, stale or mistyped ID can neither
-// restate nor close someone else's finding, and a new finding omits the ID.
-func ValidateFindingRefs(rounds []Review, stated []Finding) error {
-	tracked := ReplayFindings(rounds)
-	for _, f := range stated {
-		if f.ID == "" {
-			continue
+	if r.ObjectDigest != "" && r.Object == "" {
+		return errors.New("an object digest needs the object it digests")
+	}
+	if r.Object != "" {
+		if r.ObjectDigest == "" {
+			return errors.New("a reviewed object binds the content digest it was judged at")
 		}
-		if _, ok := tracked[f.ID]; !ok {
-			return fmt.Errorf("unknown finding %q: judge the ids the recorded history holds, or omit the id for a new finding", f.ID)
+		if r.Head != "" {
+			return errors.New("an object invitation binds the archived object, not a Git candidate; the conclusions of its batch bind the object too")
 		}
+		return nil
+	}
+	if r.Head == "" || r.Base == "" || r.Digest == "" {
+		return errors.New("an invitation binds the exact candidate it opens review for — head, baseline and issue version — or one archived object with its digest")
 	}
 	return nil
-}
-
-// NextFindingID continues the per-issue tracker numbering across rounds,
-// claims and reviewers: the highest F-number ever recorded, plus one.
-func NextFindingID(rounds []Review) string {
-	max := 0
-	for _, r := range rounds {
-		for _, f := range r.Findings {
-			var n int
-			if _, err := fmt.Sscanf(f.ID, "F%d", &n); err == nil && n > max {
-				max = n
-			}
-		}
-	}
-	return fmt.Sprintf("F%d", max+1)
-}
-
-// SortFindingIDs orders tracker IDs by their number so F10 follows F9;
-// unknown shapes keep a stable, deterministic tail.
-func SortFindingIDs(ids []string) {
-	nums := make(map[string]int, len(ids))
-	for _, id := range ids {
-		var n int
-		if cnt, _ := fmt.Sscanf(id, "F%d", &n); cnt == 1 && n > 0 {
-			nums[id] = n
-		} else {
-			nums[id] = -1
-		}
-	}
-	sort.Slice(ids, func(i, j int) bool {
-		a, b := ids[i], ids[j]
-		if nums[a] != nums[b] {
-			return nums[a] < nums[b]
-		}
-		return a < b
-	})
-}
-
-// FormatFindings names findings for a diagnosis: the tracker ID when one is
-// bound, always the title.
-func FormatFindings(fs []Finding) string {
-	parts := make([]string, len(fs))
-	for i, f := range fs {
-		if f.ID != "" {
-			parts[i] = f.ID + " (" + f.Title + ")"
-			continue
-		}
-		parts[i] = "(" + f.Title + ")"
-	}
-	return strings.Join(parts, ", ")
 }

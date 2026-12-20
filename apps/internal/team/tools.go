@@ -40,6 +40,15 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 				props[key] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
 			case "carry":
 				props[key] = map[string]any{"type": "boolean"}
+			case "reviewers":
+				props[key] = map[string]any{"type": "array", "minItems": 1, "items": map[string]any{
+					"type": "object", "additionalProperties": false, "required": []string{"id"},
+					"properties": map[string]any{
+						"id":         map[string]string{"type": "string", "description": "this reviewer's own team member id"},
+						"kind":       map[string]string{"type": "string", "description": "empty for the delivery review that can publish, specialist for a formal scope review the delivery must satisfy, consult for an advisory opinion that never gates"},
+						"specialist": map[string]string{"type": "string", "description": "specialist definition ID this reviewer runs with"},
+						"scope":      map[string]string{"type": "string", "description": "what this reviewer formally judges"},
+					}}}
 			case "findings":
 				props[key] = map[string]any{"type": "array", "items": map[string]any{
 					"type": "object", "additionalProperties": false, "required": []string{"severity", "title"},
@@ -80,7 +89,7 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 		add("stop", "Stop a worker and withdraw its unintegrated result. Integrated code stays.", "to", "summary?")
 		add("wait", "Wait for a message or a worker result.")
 		add("integrate", "Refresh the target branch and merge finished work. Select worker IDs, omit integrate for all finished work, or pass [] to sync only.", "integrate?")
-		add("review", "Run checks and independent review. Select finished workers to review now, or omit integrate to wait for all. Approval returns to you while other work is pending. Supply or update the plan in spec as needed. After fresh human comments, pass carry=true only when they merely asked about progress and nothing else changed: the standing approval of the unchanged candidate is then repeated without re-running checks or review; a real change request needs new work and a fresh review.", "integrate?", "summary?", "spec?", "carry?")
+		add("review", "Run checks and independent review, or organize a real review roster. Select finished workers to review now, or omit integrate to wait for all. reviewers invites one or more named reviewers in parallel, and the whole roster is recorded as one atomic invitation event before any session starts, each reviewer with its own member id and independent workspace: kind specialist marks a formal scope review the delivery must satisfy — declare a scope only from the confirmed user request, the project rules, or your own explicit decision to include it in this delivery —, kind consult an advisory opinion that never adds a delivery gate, and an empty kind (or omitting reviewers) is the delivery review that can publish. A roster with no unkinded reviewer records its conclusions but runs no delivery: request a delivery review when the complete candidate should be judged. The same invited reviewer may be re-invited with a different kind for a later review — its expertise stays frozen, its member id can never cross into the worker role, and a formal scope already invited stays in the recorded history until satisfied. object names a shared archived artifact (published through CV_ARTIFACT_DIR) to review instead of the candidate: designs and partial results review without any Git change, bound to the content digest, and never publish — pass integrate [] to review now. Supply or update the plan in spec as needed. After fresh human comments, pass carry=true only when they merely asked about progress and nothing else changed: the standing approval of the unchanged candidate is then repeated without re-running checks or review; with reviewers present the review always runs, and the carry is refused when the recorded history no longer supports delivery on its own — a real change request needs new work and a fresh review.", "integrate?", "summary?", "spec?", "carry?", "object?", "reviewers?")
 		add("needs_input", "Ask the human a question on the comment channel. The run pauses here until a human reply arrives. To change the Issue body itself, pass proposed_title and proposed_body (the complete new text) together with the reason in summary; the Server binds the proposal to the current body version and only applies it after the original proposer explicitly accepts it on their channel. Never claim or accept a body change yourself: only the proposer's explicit confirmation entry counts, and ordinary replies or progress questions never authorize it.", "summary", "proposed_title?", "proposed_body?")
 		add("comment", "Post a comment to the human without waiting for a reply.", "message")
 		add("no_changes", "Report that the original target already satisfies the request.", "summary")
@@ -343,8 +352,14 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		// handoff is recorded: the reviewer gets the diagnosis and can
 		// restate it in this session or the next turn. The program-resolved
 		// object digest is locked into the accepted handoff.
-		if err := t.validateReviewHandoff(&op); err != nil {
+		if err := t.validateReviewHandoff(m, &op); err != nil {
 			return "", err
+		}
+	case "review":
+		for i := range op.Reviewers {
+			if op.Reviewers[i].ID == "" {
+				return "", fmt.Errorf("reviewer %d needs a member id", i+1)
+			}
 		}
 	}
 	s.next = op
@@ -361,6 +376,23 @@ func (t *team) roster() string {
 			spec = ", specialist " + m.prof.def.ID
 		}
 		lines = append(lines, fmt.Sprintf("%s (worker, %s%s)", id, memberState(m, t.busy[id]), spec))
+	}
+	for _, id := range t.revOrder {
+		if id == "review" {
+			continue // already named in the header line
+		}
+		m := t.members[id]
+		if m == nil {
+			continue
+		}
+		desc := memberState(m, t.busy[id])
+		if m.prof != nil {
+			desc += ", specialist " + m.prof.def.ID
+		}
+		if m.kind != "" {
+			desc += ", " + m.kind + " review"
+		}
+		lines = append(lines, fmt.Sprintf("%s (reviewer, %s)", id, desc))
 	}
 	t.mu.Unlock()
 	if defs := specialistList(t.models); len(defs) > 0 {
