@@ -7,20 +7,22 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
-	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"syscall"
 
 	"github.com/ai-daming/clickvibe/apps/internal/node"
+	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
 func main() {
+	obs.Install("runner")
 	if e := run(); e != nil {
-		fmt.Fprintln(os.Stderr, "runner:", e)
+		slog.Error("runner stopped", "err", e)
 		os.Exit(1)
 	}
 }

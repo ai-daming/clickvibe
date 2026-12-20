@@ -9,7 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -29,15 +29,19 @@ var ErrRevoked = errors.New("server revoked execution claim")
 
 var errRestart = errors.New("server restart marker")
 
-// transientOpFailure carries the sanitized, bounded message of a
-// server-signalled transient read failure (HTTP 503 with
-// X-ClickVibe-Transient: 1 on the issue, base or comments reads) while
-// keeping the typed marker itself, so the Team's wait decision keys on
-// the type and never re-guesses from the message text.
-type transientOpFailure struct{ msg string }
+// Keep the bounded diagnostic for the Team and its typed retry decision.
+// A remote HTTP body is never suitable for a process log.
+type serverFailure struct {
+	msg       string
+	status    int
+	transient bool
+}
 
-func (e *transientOpFailure) Error() string   { return e.msg }
-func (e *transientOpFailure) Transient() bool { return true }
+func (e *serverFailure) Error() string   { return e.msg }
+func (e *serverFailure) Transient() bool { return e.transient }
+func (e *serverFailure) LogValue() slog.Value {
+	return slog.StringValue(fmt.Sprintf("HTTP %d", e.status))
+}
 
 type Client struct {
 	server, token, key, dir string
@@ -45,13 +49,17 @@ type Client struct {
 	logs                    sync.Mutex
 	snapMu                  sync.Mutex // serializes the tick sampler registration
 	teamSample              func() *p.TeamSnapshot
+	// bgLog receives the background failures that never reach an error
+	// return. NewClient seeds it with the process default; only Execute
+	// replaces it, before the client is shared with any goroutine.
+	bgLog *slog.Logger
 }
 
 func NewClient(url, token, claim, dir string) *Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	// Each POST dials a fresh connection so a stale idle socket cannot lose a write during shutdown.
 	tr.DisableKeepAlives = true
-	return &Client{server: strings.TrimSuffix(url, "/"), token: token, key: claim, dir: dir, http: &http.Client{
+	return &Client{server: strings.TrimSuffix(url, "/"), token: token, key: claim, dir: dir, bgLog: slog.Default(), http: &http.Client{
 		Transport:     tr,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
@@ -127,8 +135,9 @@ func (c *Client) send(ctx context.Context, op string, in, out any, wait bool) er
 			if validClaimName(c.key) {
 				msg = strings.ReplaceAll(msg, c.key, "[redacted]")
 			}
-			if p.IsTransient(err) {
-				return &transientOpFailure{msg: msg}
+			if failure, ok := err.(*serverFailure); ok {
+				failure.msg = msg
+				return failure
 			}
 			return errors.New(msg)
 		}
@@ -174,14 +183,14 @@ func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any) er
 	// Only the three project-state reads, only on the Server's own signal:
 	// the restart marker above keeps its priority, every other op and every
 	// other status keeps the plain failure semantics.
-	if resp.StatusCode == 503 && resp.Header.Get("X-ClickVibe-Transient") == "1" &&
-		(op == "issue" || op == "base" || op == "comments") {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return &transientOpFailure{msg: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, b)}
-	}
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, b)
+		return &serverFailure{
+			msg:    fmt.Sprintf("HTTP %d: %s", resp.StatusCode, b),
+			status: resp.StatusCode,
+			transient: resp.StatusCode == 503 && resp.Header.Get("X-ClickVibe-Transient") == "1" &&
+				(op == "issue" || op == "base" || op == "comments"),
+		}
 	}
 	b, e := io.ReadAll(io.LimitReader(resp.Body, 16<<20+1))
 	if e != nil {
@@ -346,7 +355,7 @@ func (c *Client) Log(ctx context.Context, event p.Event) error {
 		if errors.Is(err, ErrRevoked) {
 			return err
 		}
-		log.Printf("log archive pending: %v", err)
+		c.bgLog.Warn("log archive pending", "err", err)
 	}
 	return nil
 }

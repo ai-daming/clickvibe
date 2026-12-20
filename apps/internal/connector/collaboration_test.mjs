@@ -8,7 +8,11 @@
    看门狗、旧 SSE 保存 handler 强制回放、切标签与隐藏时的连接与定时器清理、
    同单刷新保留展开状态、可选运行快照（protocol/snapshot.go 冻结契约）与
    最新事件的渲染、看门狗余量只由 running 且非 tool_active 样本验证、未知
-   角色/状态不读对象原型、全局运行态与单工单协作复用同一快照渲染。
+   角色/状态不读对象原型、全局运行态与单工单协作复用同一快照渲染、
+   日志页组合查询与提交条件快照（列表与 NDJSON 导出同条件，无效条件
+   由服务端裁决，查询开始即清空旧列表并隐藏旧导出）、顶层 recap 复盘
+   指标（完整 / 缺失 / 负数与非安全整数 / 损坏 / 旧报告一律明确未知，
+   零显示 0，毫秒耗时适合人读）。
    运行：node apps/internal/connector/collaboration_test.mjs */
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -849,6 +853,208 @@ test('无快照旧数据在运行态正常显示（快照可选，不缺席即�
   assert.ok(t.includes('old · #7') && t.includes('剩余 TTL：30 秒'));
   assert.ok(!t.includes('运行快照'), 'legacy team must not show a snapshot');
   assert.strictEqual(String(s.registry['status-banner'].className), 'banner empty');
+});
+
+/* ---- 日志页：组合查询、提交条件快照与导出一致（console.js 真实接线） ---- */
+const logCalls = (s) => s.fetcher.calls.filter((c) => c.url.startsWith('/api/logs?'));
+/* 沙箱按需注册元素：经 getElementById 取用（含新增输入框与导出链接）。 */
+const E = (s, id) => s.doc.getElementById(id);
+const paramsOf = (call) => [...new URLSearchParams(call.url.split('?')[1])];
+const ev = (text, extra) => Object.assign({ time: '2026-01-02T15:04:05Z', agent: 'Lead',
+  role: 'lead', kind: 'message', to: '', project: 'foo', issue: '12', text }, extra || {});
+
+/* 导出链接与列表请求必须携带同一份提交条件（同一快照串，不绑定参数顺序）。 */
+function assertExport(s, call) {
+  assert.strictEqual(E(s, 'logs-export').style.display, 'inline', 'a successful query shows the export link');
+  assert.strictEqual(E(s, 'logs-export').href, '/api/logs/export?' + call.url.split('?')[1],
+    'the export link must carry the same submitted condition as the list');
+}
+
+test('日志组合查询：新增 kind/agent/session/since/limit 进入请求，敏感字符正确编码', async () => {
+  const s = makeSandbox();
+  E(s, 'logs-project').value = 'foo';
+  const fields = { 'logs-issue': ' 12 ', 'logs-profile': 'wk-1', 'logs-kind': 'command',
+    'logs-agent': ' Lead & Co ', 'logs-session': 'run/1?x=1',
+    'logs-since': '2026-01-02T15:04:05Z', 'logs-limit': '50' };
+  for (const [id, v] of Object.entries(fields)) E(s, id).value = v;
+  E(s, 'logs-search').click();
+  await settle();
+  assert.strictEqual(logCalls(s).length, 1, 'one request per query');
+  assert.deepEqual(Object.fromEntries(paramsOf(logCalls(s)[0])),
+    Object.assign({ project: 'foo' },
+      Object.fromEntries(Object.entries(fields).map(([id, v]) => [id.replace('logs-', ''), v.trim()]))),
+    'every condition must be sent trimmed and correctly encoded');
+  logCalls(s)[0].resolveJSON(200, { events: [ev('开始实现')] });
+  await settle();
+  assert.ok(textOf(E(s, 'logs-list')).includes('开始实现'), 'events must render');
+  assertExport(s, logCalls(s)[0]);
+});
+
+test('日志默认与边界条件：空条件只传 project，limit=0 显式传 0', async () => {
+  const s = makeSandbox();
+  E(s, 'logs-search').click();
+  await settle();
+  assert.strictEqual(logCalls(s).length, 1);
+  assert.deepEqual(paramsOf(logCalls(s)[0]), [['project', '']], 'empty condition sends only project');
+  logCalls(s)[0].resolveJSON(200, { events: [] });
+  await settle();
+  assertExport(s, logCalls(s)[0]);
+  E(s, 'logs-limit').value = '0';
+  E(s, 'logs-search').click();
+  await settle();
+  assert.deepEqual(paramsOf(logCalls(s)[1]).sort(), [['limit', '0'], ['project', '']],
+    'limit=0 is an explicit valid condition');
+  logCalls(s)[1].resolveJSON(200, { events: [] });
+  await settle();
+  assertExport(s, logCalls(s)[1]);
+});
+
+test('日志提交快照：查询在途时编辑输入，列表与导出链接仍对应当次提交条件', async () => {
+  const s = makeSandbox();
+  E(s, 'logs-project').value = 'foo';
+  E(s, 'logs-agent').value = 'lead';
+  E(s, 'logs-search').click();
+  await settle();
+  E(s, 'logs-agent').value = 'worker'; // 在途期间编辑
+  E(s, 'logs-limit').value = '5';
+  const first = logCalls(s)[0];
+  first.resolveJSON(200, { events: [ev('lead 的记录')] });
+  await settle();
+  assert.strictEqual(logCalls(s).length, 1, 'editing during flight must not fire requests');
+  assert.ok(textOf(E(s, 'logs-list')).includes('lead 的记录'), 'the response still renders');
+  assertExport(s, first); // 导出对应提交快照，而非在途期间编辑后的输入
+  E(s, 'logs-search').click(); // 下一次查询才采用新值
+  await settle();
+  assert.deepEqual(paramsOf(logCalls(s)[1]).sort(),
+    [['agent', 'worker'], ['limit', '5'], ['project', 'foo']]);
+  logCalls(s)[1].resolveJSON(200, { events: [] });
+  await settle();
+  assertExport(s, logCalls(s)[1]);
+});
+
+test('无效条件由服务端裁决：400 诊断上横幅，新查询开始即清空旧列表并隐藏旧导出', async () => {
+  const s = makeSandbox();
+  E(s, 'logs-project').value = 'foo';
+  E(s, 'logs-search').click();
+  await settle();
+  logCalls(s)[0].resolveJSON(200, { events: [ev('旧记录')] });
+  await settle();
+  assert.ok(textOf(E(s, 'logs-list')).includes('旧记录'), 'precondition: a successful query first');
+
+  E(s, 'logs-since').value = '2026-01-02t15:04:05Z'; // 小写 t：Go time.Parse 不接受
+  E(s, 'logs-search').click();
+  await settle();
+  assert.strictEqual(logCalls(s).length, 2, 'validation belongs to the server, not the page');
+  assert.strictEqual(textOf(E(s, 'logs-list')), '', 'a new query clears the stale list immediately');
+  assert.strictEqual(E(s, 'logs-export').style.display, 'none',
+    'a new query hides the stale export immediately');
+  logCalls(s)[1].resolveJSON(400, { error: 'since 不是合法的 RFC3339 时间' });
+  await settle();
+  const b = E(s, 'logs-banner');
+  assert.ok(String(b.className).includes('error') && textOf(b).includes('RFC3339'),
+    'the backend diagnosis must be stated clearly');
+  assert.strictEqual(E(s, 'logs-export').style.display, 'none',
+    'a failed query must not leave a misleading export link');
+
+  E(s, 'logs-since').value = '';
+  E(s, 'logs-limit').value = '-1';
+  E(s, 'logs-search').click();
+  await settle();
+  assert.strictEqual(logCalls(s).length, 3);
+  logCalls(s)[2].resolveJSON(400, { error: 'limit 需为非负整数' });
+  await settle();
+  assert.ok(String(E(s, 'logs-banner').className).includes('error') &&
+    textOf(E(s, 'logs-banner')).includes('limit'), 'the limit diagnosis likewise');
+  assert.strictEqual(E(s, 'logs-export').style.display, 'none');
+});
+
+test('日志查询失败：横幅明确报错，且不残留误导性导出链接', async () => {
+  const s = makeSandbox();
+  E(s, 'logs-project').value = 'foo';
+  E(s, 'logs-search').click();
+  await settle();
+  logCalls(s)[0].resolveJSON(200, { events: [] });
+  await settle();
+  assert.strictEqual(E(s, 'logs-export').style.display, 'inline');
+  E(s, 'logs-project').value = 'bar';
+  E(s, 'logs-search').click();
+  await settle();
+  logCalls(s)[1].resolveJSON(500, { error: 'boom' });
+  await settle();
+  const b = E(s, 'logs-banner');
+  assert.ok(String(b.className).includes('error') && textOf(b).includes('boom'),
+    'the failure must be stated clearly on the banner');
+  assert.strictEqual(E(s, 'logs-export').style.display, 'none',
+    'a failed query must not leave a misleading export link');
+});
+
+/* ---- 协作视图顶层 recap 复盘指标 ---- */
+
+test('复盘指标：完整 recap 全量中文渲染，零显示为 0，毫秒耗时适合人读', async () => {
+  const s = makeSandbox();
+  const rep = report({ recap: {
+    phase_ms: { lead: 1200, worker: 0, reviewer: 3400 },
+    model_rounds: 3, watchdog_terminations: 0, context_rotations: 2,
+    circuit_breaks: 1, queue_drifts: 0,
+  } });
+  const card = await mountCard(s, itFor('foo', '12'), rep);
+  const t = textOf(card);
+  assert.ok(t.includes('复盘指标'), 'recap section missing');
+  assert.ok(t.includes('角色模型累计耗时') && t.includes('Lead 1.2 秒') &&
+    t.includes('Worker 0 毫秒') && t.includes('Reviewer 3.4 秒'),
+    'phase_ms must render per role, human-readable, zeros included');
+  assert.ok(t.includes('模型轮次：3 次'));
+  assert.ok(t.includes('看门狗终止：0 次'), 'zero must show as 0, never as unknown');
+  assert.ok(t.includes('上下文轮换：2 次'));
+  assert.ok(t.includes('熔断：1 次'));
+  assert.ok(t.includes('合并队列当前连续退回：0 次'), 'queue_drifts is the current return streak');
+  assert.ok(!t.includes('：未知'), 'a complete recap must not claim unknown');
+});
+
+test('复盘指标：缺失、null、负数与非安全整数按未知显示；旧报告无 recap 也可见未知', async () => {
+  const legacy = await mountCard(makeSandbox(), itFor('foo', '12'), report());
+  const t0 = textOf(legacy);
+  assert.ok(t0.includes('复盘指标') && t0.includes('未知'),
+    'a legacy report without recap must visibly show unknown');
+  assert.ok(t0.includes('小明'), 'recap absence must not break the rest of the view');
+
+  const s2 = makeSandbox();
+  const card2 = await mountCard(s2, itFor('foo', '12'), report({ recap: {
+    phase_ms: { lead: null, worker: 'x' }, // null、损坏与缺失角色一律未知
+    model_rounds: 2, watchdog_terminations: -1, circuit_breaks: 1.5,
+    context_rotations: 9007199254740992, // 2^53：越界的非安全整数
+  } }));
+  const t2 = textOf(card2);
+  assert.ok(t2.includes('Lead 未知') && t2.includes('Worker 未知') && t2.includes('Reviewer 未知'));
+  assert.ok(t2.includes('模型轮次：2 次'), 'present numbers still render');
+  assert.ok(t2.includes('看门狗终止：未知') && t2.includes('上下文轮换：未知') &&
+    t2.includes('熔断：未知') && t2.includes('合并队列当前连续退回：未知'),
+    'missing, negative and non-safe-integer metrics are unknown, never zero');
+
+  const s3 = makeSandbox();
+  const card3 = await mountCard(s3, itFor('foo', '12'), report({ recap: 'toString' }));
+  const t3 = textOf(card3);
+  assert.ok(t3.includes('复盘指标：未知'), 'a corrupted recap is unknown as a whole');
+  assert.ok(!t3.includes('native code') && !t3.includes('function'),
+    'prototype values must never render');
+  assert.ok(t3.includes('小明'), 'a corrupted recap must not break the report');
+});
+
+test('复盘耗时格式：不足 1 秒原值毫秒，秒带毫秒小数，60 秒以上分秒，1 小时以上时分秒', async () => {
+  const s = makeSandbox();
+  const card = await mountCard(s, itFor('foo', '12'), report({ recap: {
+    phase_ms: { lead: 999, worker: 65123, reviewer: 3661000 },
+  } }));
+  const t = textOf(card);
+  assert.ok(t.includes('Lead 999 毫秒') && t.includes('Worker 1 分 5 秒') &&
+    t.includes('Reviewer 1 小时 1 分 1 秒'), 'raw ms / min-sec / hour-min-sec');
+
+  const card2 = await mountCard(s, itFor('foo', '12'), report({ recap: {
+    phase_ms: { lead: 1234, worker: 60000, reviewer: 3600000 },
+  } }));
+  const t2 = textOf(card2);
+  assert.ok(t2.includes('Lead 1.234 秒') && t2.includes('Worker 1 分 0 秒') &&
+    t2.includes('Reviewer 1 小时 0 分 0 秒'), 'exact boundaries: 1s, 1min, 1h');
 });
 
 (async () => {

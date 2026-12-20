@@ -16,7 +16,9 @@
    响应；返回数据先校验形状与归属，失败、错单、缺字段或超时都清除旧数据并
    保留重试按钮。刷新只重写本卡片；全部内容经 textContent 渲染。可选的顶层
    snapshot（冻结契约 protocol/snapshot.go）与 latest_event 由共享的
-   CV.snapshot 渲染。 */
+   CV.snapshot 渲染；顶层可选的 recap 复盘指标逐项渲染，非负安全整数
+   如实显示（0 显示 0），缺失、null、负数或损坏的数值显示未知，旧报告
+   没有 recap 也明确可见未知，毫秒耗时适合人读。 */
 (function () {
   var CV = window.CV;
   if (!CV || !CV.api) return;
@@ -365,8 +367,52 @@
     var key = rep.project + '#' + rep.issue;
     body.textContent = '';
     renderTeam(rep, key, body);
+    renderRecap(rep, body);
     renderReview(rep, key, body);
     renderDelivery(rep, key, body);
+  }
+
+  /* ---- 复盘指标：报告顶层可选 recap ---- */
+
+  /* 单个复盘数值：非负安全整数如实显示（0 显示 0），null、缺失、负数或
+     类型损坏一律未知；不读对象原型，不凭缺失猜零。 */
+  function recapMetric(v, unit, human) {
+    if (!Number.isSafeInteger(v) || v < 0) return '未知';
+    return human ? recapDuration(v) : v + ' ' + unit;
+  }
+  /* 毫秒耗时适合人读：不足 1 秒显示原值毫秒，1 秒以上显示带毫秒小数的秒，
+     60 秒以上显示分秒，1 小时以上显示时分秒。 */
+  function recapDuration(ms) {
+    if (ms < 1000) return ms + ' 毫秒';
+    if (ms < 60000) return String(ms / 1000) + ' 秒';
+    var s = Math.round(ms / 1000);
+    if (s < 3600) return Math.floor(s / 60) + ' 分 ' + (s % 60) + ' 秒';
+    return Math.floor(s / 3600) + ' 小时 ' + Math.floor((s % 3600) / 60) + ' 分 ' + (s % 60) + ' 秒';
+  }
+  /* phase_ms：各角色模型累计耗时，逐角色独立判定。 */
+  function recapPhaseMs(p) {
+    if (!p || typeof p !== 'object' || Array.isArray(p)) return '未知';
+    var names = { lead: 'Lead', worker: 'Worker', reviewer: 'Reviewer' };
+    return Object.keys(names).map(function (role) {
+      return names[role] + ' ' + recapMetric(p[role], '毫秒', true);
+    }).join(' · ');
+  }
+  /* 顶层 recap 可选：旧报告没有时也明确显示未知，不让读者误以为无数据
+     即为零；recap 损坏不拖垮整张报告，其余部分照常渲染，不暴露正文或
+     凭据。沿用现有 kv/note 样式，窄屏与刷新行为不变。 */
+  function renderRecap(rep, body) {
+    body.appendChild(el('h3', '', '复盘指标'));
+    var r = rep.recap;
+    if (!r || typeof r !== 'object' || Array.isArray(r)) {
+      body.appendChild(el('div', 'note', '复盘指标：未知（本报告未提供复盘数据）。'));
+      return;
+    }
+    kv(body, '角色模型累计耗时', recapPhaseMs(r.phase_ms));
+    kv(body, '模型轮次', recapMetric(r.model_rounds, '次'));
+    kv(body, '看门狗终止', recapMetric(r.watchdog_terminations, '次'));
+    kv(body, '上下文轮换', recapMetric(r.context_rotations, '次'));
+    kv(body, '熔断', recapMetric(r.circuit_breaks, '次'));
+    kv(body, '合并队列当前连续退回', recapMetric(r.queue_drifts, '次'));
   }
 
   /* ---- (a) 团队与分工 ---- */
