@@ -84,9 +84,13 @@ func (f *fixture) Merge(context.Context, p.PR) error {
 	}
 	return nil
 }
-func (f *fixture) Close(context.Context, string) error {
+func (f *fixture) Close(_ context.Context, id string) error {
 	f.closes++
-	f.issues[0].Closed = true
+	for i := range f.issues {
+		if f.issues[i].ID == id {
+			f.issues[i].Closed = true
+		}
+	}
 	return nil
 }
 func gitTest(t *testing.T, d string, args ...string) string {

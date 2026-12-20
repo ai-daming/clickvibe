@@ -15,12 +15,11 @@ import (
 // The decision ref is the single authoritative copy: the same text under
 // the same digest is accepted silently, never rewritten.
 func (s *Server) recordSpec(ctx context.Context, key, version, spec string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	j, err := s.current(key, false)
+	j, unlock, err := s.locked(key)
 	if err != nil {
 		return err
 	}
+	defer unlock()
 	spec = strings.TrimSpace(spec)
 	if spec == "" {
 		return errors.New("empty spec")

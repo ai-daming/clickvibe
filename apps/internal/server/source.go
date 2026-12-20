@@ -36,9 +36,10 @@ func (s *Server) IntakeSource(ctx context.Context, project string) (p.Source, er
 	if err := intakeCheckToplevel(ctx, pr.Path); err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
+	unlock := s.pl(project)
+	unlock.Lock()
 	sha, err := s.projectBase(ctx, pr)
-	s.mu.Unlock()
+	unlock.Unlock()
 	if err != nil {
 		return nil, fmt.Errorf("intake: base: %s", Safe(err))
 	}

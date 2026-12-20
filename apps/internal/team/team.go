@@ -1490,6 +1490,10 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	if hand != nil && (m.role == "lead" || m.role == "reviewer") {
 		fmt.Fprintf(&b, "\n# Previous round\n\nA prior delivery round returned to the Lead. Judge for yourself what has since been invalidated and what still applies; this record never restores an expired approval.\nReason: %s\nIssue version then (%s): %s\n%s\nCandidate: %s (merged: %v)\nBaseline: %s\nReview: %s: %s\nVerified facts: %s\nRound summary: %s\n",
 			hand.Reason, hand.Digest, hand.Title, hand.Body, hand.Head, hand.Merged, hand.Base, hand.Decision, hand.Message, hand.Evidence, hand.Summary)
+		if hand.Queue != nil {
+			fmt.Fprintf(&b, "\nMachine re-verification: the reviewed candidate %s on baseline %s was mechanically synthesized as %s on baseline %s; the verified facts above describe the synthesis, not the reviewed commit, and imply no review or approval of it.\n",
+				hand.Queue.Origin, hand.Queue.OriginBase, hand.Queue.Synth, hand.Queue.SynthBase)
+		}
 	}
 	if hist := t.reviewHistory(view); hist != "" && (m.role == "lead" || m.role == "reviewer") {
 		fmt.Fprintf(&b, "\n%s\n", hist)

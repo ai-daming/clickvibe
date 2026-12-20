@@ -12,8 +12,12 @@ import (
 // The channels see only the Issue thread. No private draft, work log or
 // delivery diagnostic is copied into it.
 func (s *Server) Discussion(ctx context.Context, project, id string) (p.Item, []p.Comment, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if s.hosts[project] == nil {
+		return p.Item{}, nil, errors.New("unknown project or issue")
+	}
+	unlock := s.pl(project)
+	unlock.Lock()
+	defer unlock.Unlock()
 	it, err := s.readItem(ctx, project, id)
 	if err != nil {
 		return p.Item{}, nil, err
@@ -31,8 +35,9 @@ func (s *Server) Discussion(ctx context.Context, project, id string) (p.Item, []
 }
 
 func (s *Server) Comment(ctx context.Context, project, id string, c p.Comment) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock := s.pl(project)
+	unlock.Lock()
+	defer unlock.Unlock()
 	h := s.hosts[project]
 	if h == nil || id == "" || c.Role != "user" {
 		return errors.New("invalid issue comment")
@@ -61,12 +66,11 @@ func (s *Server) postComment(ctx context.Context, project, id string, c p.Commen
 
 // Only a current Team can write as Lead, and only to its own Issue.
 func (s *Server) leadComment(ctx context.Context, key string, c p.Comment) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	j, err := s.current(key, false)
+	j, unlock, err := s.locked(key)
 	if err != nil {
 		return err
 	}
+	defer unlock()
 	if c.RequestID == "" || (c.Role != "" && c.Role != "lead") {
 		return errors.New("invalid Lead comment")
 	}
@@ -122,13 +126,20 @@ func (s *Server) setQuestion(key, answered, question string) {
 // Deliver in order per channel. A slow connector must not delay execution,
 // hold the project lock over network I/O or cause an Issue write to repeat.
 func (s *Server) OnIssueMessage(notify func(p.Item, p.Comment)) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.notifyMu.Lock()
+	defer s.notifyMu.Unlock()
 	var last chan struct{}
 	s.notify = append(s.notify, func(it p.Item, c p.Comment) {
+		// Concurrent emits from different projects serialize only the
+		// enqueue into this channel's chain, under the same mutex that
+		// guards the registry. The callback itself stays asynchronous and
+		// outside every lock, so a slow connector never blocks an Issue
+		// write, a claim or the next emit's booking.
+		s.notifyMu.Lock()
 		prev := last
 		done := make(chan struct{})
 		last = done
+		s.notifyMu.Unlock()
 		go func() {
 			defer close(done)
 			if prev != nil {
@@ -140,7 +151,10 @@ func (s *Server) OnIssueMessage(notify func(p.Item, p.Comment)) {
 }
 
 func (s *Server) emit(it p.Item, c p.Comment) {
-	for _, send := range s.notify {
+	s.notifyMu.Lock()
+	senders := append([]func(p.Item, p.Comment){}, s.notify...)
+	s.notifyMu.Unlock()
+	for _, send := range senders {
 		send(it, c)
 	}
 }
@@ -152,8 +166,6 @@ func (s *Server) announce(key, when string, it p.Item, text string) {
 // Record the actual start with the live claim so replays and restarts
 // neither re-announce nor grant an expired Team any rights.
 func (s *Server) started(key string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	l := s.active[key]
@@ -184,13 +196,26 @@ func teamComments(ctx context.Context, h p.Host, id string, d decision) ([]p.Com
 	return cs, nil
 }
 
+// humanFeedback renders the transcript a round's read state binds to: the
+// platform's own notices (system role) are never unread feedback, so a
+// queue dispatch compares human comments only against what the round had
+// actually seen.
+func humanFeedback(cs []p.Comment) string {
+	var keep []p.Comment
+	for _, c := range cs {
+		if c.Role != "system" {
+			keep = append(keep, c)
+		}
+	}
+	return p.Transcript(keep)
+}
+
 func (s *Server) comments(ctx context.Context, key string) ([]p.Comment, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	j, err := s.current(key, false)
+	j, unlock, err := s.locked(key)
 	if err != nil {
 		return nil, err
 	}
+	defer unlock()
 	d, err := readDecision(ctx, j.Project, j.Issue.ID)
 	if err != nil {
 		return nil, err

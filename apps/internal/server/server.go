@@ -27,28 +27,38 @@ type lease struct {
 	Until      time.Time
 	Started    bool // The Lead has a worktree and can receive comments.
 }
+type projectLock struct{ sync.Mutex }
+
 type Server struct {
 	root     string
-	projects map[string]p.Project
+	projects map[string]p.Project // read-only after New
 	hosts    map[string]p.Host
 	board    bool
 	now      func() time.Time
-	mu       sync.Mutex // serialize short project-side decisions, never model calls or heartbeats
+	// locks serializes each project's decisions and deliveries. A slow
+	// write of one project never blocks another project's claims,
+	// heartbeats or deliveries.
+	locks    map[string]*projectLock
+	cursorMu sync.Mutex
 	cursor   int
+	laneTurn bool // the last handed-out job was a queue verification
+	waitsMu  sync.Mutex
 	waits    map[string]string // most recent admission failure, display only
 	leases   sync.Mutex
 	active   map[string]*lease
 	archive  sync.Mutex
+	notifyMu sync.Mutex
 	notify   []func(p.Item, p.Comment)
 }
 
 func New(root string, projects []p.Project, hosts map[string]p.Host, board bool) (*Server, error) {
-	s := &Server{waits: map[string]string{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}}
+	s := &Server{waits: map[string]string{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}}
 	for _, pr := range projects {
 		if _, ok := s.projects[pr.Name]; ok || pr.Name == "" || hosts[pr.Name] == nil || pr.Base == "" || !filepath.IsAbs(pr.Path) {
 			return nil, errors.New("invalid or duplicate project")
 		}
 		s.projects[pr.Name] = pr
+		s.locks[pr.Name] = &projectLock{}
 	}
 	if len(projects) == 0 {
 		return nil, errors.New("no projects")
@@ -107,12 +117,40 @@ func (s *Server) Projects() []string {
 	sort.Strings(names)
 	return names
 }
+
+// pl returns the project's serialization lock. An unknown name — only
+// reachable through a stale console request — falls back to a lock nobody
+// else holds, so it can never deadlock a valid flow.
+func (s *Server) pl(name string) *projectLock {
+	if lk, ok := s.locks[name]; ok {
+		return lk
+	}
+	return &projectLock{}
+}
 func (s *Server) persist(l *lease) error {
 	return atomicWrite(filepath.Join(s.root, "leases", l.Job.Claim+".json"), l)
 }
 func (s *Server) owner(name, id string) string {
 	key, _, _ := s.ownership(name, id)
 	return key
+}
+
+func (s *Server) wait(name, id string) string {
+	s.waitsMu.Lock()
+	defer s.waitsMu.Unlock()
+	return s.waits[hash(name, id)]
+}
+
+func (s *Server) setWait(name, id, text string) {
+	s.waitsMu.Lock()
+	s.waits[hash(name, id)] = text
+	s.waitsMu.Unlock()
+}
+
+func (s *Server) clearWait(name, id string) {
+	s.waitsMu.Lock()
+	delete(s.waits, hash(name, id))
+	s.waitsMu.Unlock()
 }
 
 // activeLease returns a copy of the lease currently holding the issue, if
@@ -166,6 +204,28 @@ func (s *Server) current(key string, renew bool) (p.Job, error) {
 	return l.Job, nil
 }
 
+// locked resolves the claim's job and holds its project's serialization
+// lock with the lease re-checked under that lock: a lease revoked or
+// expired while this goroutine waited for a busy project lock fails with
+// ErrStale instead of reading or writing with a dead claim. The lock order
+// is project lock, then leases — never the reverse. The returned unlock
+// releases the project lock and callers defer it on every path. Heartbeat
+// keeps renewing outside the project lock, and Finish keeps its own
+// renewing re-check, because delivery extends the lease it confirms.
+func (s *Server) locked(key string) (p.Job, func(), error) {
+	j, err := s.current(key, false)
+	if err != nil {
+		return p.Job{}, nil, err
+	}
+	unlock := s.pl(j.Project.Name)
+	unlock.Lock()
+	if _, err := s.current(key, false); err != nil {
+		unlock.Unlock()
+		return p.Job{}, nil, err
+	}
+	return j, unlock.Unlock, nil
+}
+
 // Caller holds mu. Announce the result only once the project decision
 // has been saved and the claim has actually been released.
 func (s *Server) release(key string, issue p.Issue, d *decision) error {
@@ -191,8 +251,12 @@ func (s *Server) release(key string, issue p.Issue, d *decision) error {
 
 // Item reads just the bound issue, including a closed one absent from List.
 func (s *Server) Item(ctx context.Context, name, id string) (p.Item, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if s.hosts[name] == nil {
+		return p.Item{}, errors.New("unknown project or issue")
+	}
+	unlock := s.pl(name)
+	unlock.Lock()
+	defer unlock.Unlock()
 	return s.readItem(ctx, name, id)
 }
 
@@ -230,9 +294,9 @@ func (s *Server) item(n string, i p.Issue, d decision) p.Item {
 		}
 	case key != "":
 		x.Status = "starting"
-	case s.waits[hash(n, i.ID)] != "":
+	case s.wait(n, i.ID) != "":
 		x.Status = "blocked"
-		x.Detail = s.waits[hash(n, i.ID)]
+		x.Detail = s.wait(n, i.ID)
 	case !admits(s.projects[n], i):
 		x.Status = "blocked"
 	default:
@@ -241,8 +305,6 @@ func (s *Server) item(n string, i p.Issue, d decision) p.Item {
 	return x
 }
 func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if name != "" && s.hosts[name] == nil {
 		return nil, errors.New("unknown project")
 	}
@@ -251,23 +313,29 @@ func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 		if name != "" && name != n {
 			continue
 		}
+		unlock := s.pl(n)
+		unlock.Lock()
 		issues, e := s.hosts[n].List(ctx)
 		if e != nil {
+			unlock.Unlock()
 			return nil, e
 		}
 		for _, i := range issues {
 			d, e := readDecision(ctx, s.projects[n], i.ID)
 			if e != nil {
+				unlock.Unlock()
 				return nil, e
 			}
 			items = append(items, s.item(n, i, d))
 		}
+		unlock.Unlock()
 	}
 	return items, nil
 }
 func (s *Server) Create(ctx context.Context, name, title, body, id string) (p.Issue, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock := s.pl(name)
+	unlock.Lock()
+	defer unlock.Unlock()
 	h := s.hosts[name]
 	if h == nil || strings.TrimSpace(title) == "" || id == "" {
 		return p.Issue{}, errors.New("project, title and request ID required")
@@ -298,110 +366,236 @@ func (s *Server) Create(ctx context.Context, name, title, body, id string) (p.Is
 	prev.Issue = issue
 	return issue, atomicWrite(path, prev)
 }
+
+// Claim hands out at most one job per call. Lane steps come first — a
+// parked head's mechanical re-verification dispatches before any team
+// round — and the queue polling shares the claim cursor: the sweep starts
+// where the last handed-out job left off and a dispatched lane step
+// advances the turn, so a project whose lane continuously holds work
+// cannot starve another project's lane or team round. After an ordinary
+// team round that priority stands; after a served queue job, the very
+// next pass instead walks the projects from the cursor once, checking
+// each project's queue before its own ordinary round — a queue that
+// re-parks while it runs must not re-preempt the ordinary work of the
+// projects it only outranks until its next turn. Every project is
+// scheduled under its own lock with a try: a project busy in a delivery
+// or another claim never blocks the others' scheduling.
 func (s *Server) Claim(ctx context.Context) (p.Job, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	names := s.Projects()
 	var failures error
+	s.cursorMu.Lock()
+	start, laneTurn := s.cursor, s.laneTurn
+	s.cursorMu.Unlock()
+	hand := func(idx int, lane bool) {
+		s.cursorMu.Lock()
+		s.cursor = (idx + 1) % len(names)
+		s.laneTurn = lane
+		s.cursorMu.Unlock()
+	}
+	// A queue job was just served: the busy lane may not re-preempt, so
+	// the pass visits each project once, queue first, ordinary round next.
+	if laneTurn {
+		for offset := range names {
+			idx := (start + offset) % len(names)
+			n := names[idx]
+			lk := s.pl(n)
+			if !lk.TryLock() {
+				continue // the busy project is simply skipped this round
+			}
+			j, e := s.queueTurn(ctx, s.projects[n])
+			if j.Claim == "" {
+				var e2 error
+				j, e2 = s.claimProject(ctx, s.projects[n])
+				e = errors.Join(e, e2)
+			}
+			lk.Unlock()
+			if j.Claim != "" {
+				// An admitted job reaches its Runner even when unrelated
+				// records failed recovery this round — the lease exists, so
+				// dropping the job would only strand it.
+				hand(idx, j.Queue != nil)
+				return j, nil
+			}
+			if e != nil {
+				failures = errors.Join(failures, e)
+			}
+		}
+		return p.Job{}, failures
+	}
 	for offset := range names {
-		idx := (s.cursor + offset) % len(names)
+		idx := (start + offset) % len(names)
 		n := names[idx]
-		h := s.hosts[n]
-		pr := s.projects[n]
-		issues, e := h.List(ctx)
+		lk := s.pl(n)
+		if !lk.TryLock() {
+			continue // the busy project is simply skipped this round
+		}
+		j, e := s.queueTurn(ctx, s.projects[n])
+		lk.Unlock()
+		if j.Claim != "" {
+			// A dispatched lane step reaches its Runner: errors of earlier
+			// projects' lanes never swallow an admitted lease.
+			hand(idx, true)
+			return j, nil
+		}
 		if e != nil {
 			failures = errors.Join(failures, e)
-			continue
 		}
-		for _, i := range issues {
-			if !admits(pr, i) || s.owner(n, i.ID) != "" {
-				continue
-			}
-			d, e := readDecision(ctx, pr, i.ID)
-			if e != nil {
-				return p.Job{}, e
-			}
-			if d.Hold != "" {
-				if d.Delivery != nil && (d.Delivery.Pending != "" || d.Hold == "approval") {
-					receipt := d.Delivery.ApprovalMessage
-					if err := s.recover(ctx, pr, i, &d); err != nil {
-						failures = errors.Join(failures, err)
-					} else if receipt != "" && (d.Delivery == nil || d.Delivery.Pending == "") && d.Hold != "approval" {
-						// Reuse the normal delivery check. No separate card polling loop.
-						i.Closed = d.Hold == "closed"
-						it := s.item(n, i, d)
-						s.emit(it, p.Comment{Role: "server", ID: receipt, Text: it.Reply(), At: s.now().UTC()})
-					}
-				}
-				continue
-			}
-			delete(s.waits, hash(n, i.ID))
-			fresh, e := h.Get(ctx, i.ID)
-			if e != nil {
-				failures = errors.Join(failures, e)
-				continue
-			}
-			if err := s.eligible(ctx, pr, fresh); err != nil {
-				s.waits[hash(n, i.ID)] = Safe(err)
-				if !errors.Is(err, errBlocked) {
-					failures = errors.Join(failures, err)
-				}
-				continue
-			}
-			j, e := s.prepare(ctx, pr, fresh, d)
-			if e != nil {
-				failures = errors.Join(failures, e)
-				continue
-			}
-			if j.Claim == "" {
-				continue
-			}
-			l := &lease{Job: j, Until: s.now().Add(ttl)}
-			s.leases.Lock()
-			// Archive routing outlives a lease. No historical record can
-			// restore permission to act on the issue.
-			err := atomicWrite(filepath.Join(s.root, "origins", hash(j.Claim)), origin{Project: n, Issue: i.ID, Profiles: pr.WorkerProfiles})
-			if err == nil {
-				err = s.persist(l)
-			}
-			if err == nil {
-				s.active[j.Claim] = l
-			}
-			s.leases.Unlock()
-			if err != nil {
-				return p.Job{}, err
-			}
-			s.cursor = (idx + 1) % len(names)
+	}
+	for offset := range names {
+		idx := (start + offset) % len(names)
+		n := names[idx]
+		lk := s.pl(n)
+		if !lk.TryLock() {
+			continue // the busy project is simply skipped this round
+		}
+		j, e := s.claimProject(ctx, s.projects[n])
+		lk.Unlock()
+		if j.Claim != "" {
+			// An admitted job reaches its Runner even when unrelated records
+			// failed recovery this round — the lease exists, so dropping the
+			// job would only strand it in an empty occupation until the TTL
+			// expires.
+			hand(idx, false)
 			return j, nil
+		}
+		if e != nil {
+			failures = errors.Join(failures, e)
 		}
 	}
 	return p.Job{}, failures
 }
 
+// claimProject resolves the project's pending deliveries and prepares one
+// normal team round. The persisted lane head resolves first — through its
+// decision record and one Get, whether or not the host's issue list serves
+// it — so a capped, filtered or stale list can never strand it behind a
+// claimable round. The issue this resolution just handled neither recovers
+// nor re-claims again in the same pass: a check failure or an issue edit
+// returned its round to the Lead, and the next claim hands it out fresh.
+// Caller holds the project lock.
+func (s *Server) claimProject(ctx context.Context, pr p.Project) (p.Job, error) {
+	var failures error
+	h := s.hosts[pr.Name]
+	issues, e := h.List(ctx)
+	if e != nil {
+		return p.Job{}, errors.Join(failures, e)
+	}
+	// The queue head goes first, exactly once per pass.
+	resolved := map[string]bool{}
+	lane, err := s.laneScan(ctx, pr)
+	if err != nil {
+		return p.Job{}, errors.Join(failures, err)
+	}
+	if len(lane) > 0 && lane[0].d.Delivery != nil {
+		fresh, err := h.Get(ctx, lane[0].id)
+		if err != nil {
+			failures = errors.Join(failures, err)
+		} else {
+			d := lane[0].d
+			resolved[lane[0].id] = true
+			s.resolvePending(ctx, pr, fresh, &d, &failures)
+		}
+	}
+	for _, i := range issues {
+		if resolved[i.ID] {
+			continue
+		}
+		if !admits(pr, i) || s.owner(pr.Name, i.ID) != "" {
+			continue
+		}
+		d, e := readDecision(ctx, pr, i.ID)
+		if e != nil {
+			return p.Job{}, errors.Join(failures, e)
+		}
+		if d.Hold != "" {
+			if d.Delivery != nil && (d.Delivery.Pending != "" || d.Hold == "approval") {
+				s.resolvePending(ctx, pr, i, &d, &failures)
+			}
+			continue
+		}
+		s.clearWait(pr.Name, i.ID)
+		fresh, e := h.Get(ctx, i.ID)
+		if e != nil {
+			failures = errors.Join(failures, e)
+			continue
+		}
+		if err := s.eligible(ctx, pr, fresh); err != nil {
+			s.setWait(pr.Name, i.ID, Safe(err))
+			if !errors.Is(err, errBlocked) {
+				failures = errors.Join(failures, err)
+			}
+			continue
+		}
+		j, e := s.prepare(ctx, pr, fresh, d)
+		if e != nil {
+			failures = errors.Join(failures, e)
+			continue
+		}
+		if j.Claim == "" {
+			continue
+		}
+		if err := s.admit(pr.Name, j, i.ID); err != nil {
+			return p.Job{}, err
+		}
+		return j, failures
+	}
+	return p.Job{}, failures
+}
+
+// resolvePending resolves one pending delivery and emits the approval
+// receipt it completed. Caller holds the project lock.
+func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d *decision, failures *error) {
+	receipt := d.Delivery.ApprovalMessage
+	if err := s.recover(ctx, pr, i, d); err != nil {
+		*failures = errors.Join(*failures, err)
+	} else if receipt != "" && (d.Delivery == nil || d.Delivery.Pending == "") && d.Hold != "approval" {
+		// Reuse the normal delivery check. No separate card polling loop.
+		i.Closed = d.Hold == "closed"
+		it := s.item(pr.Name, i, *d)
+		s.emit(it, p.Comment{Role: "server", ID: receipt, Text: it.Reply(), At: s.now().UTC()})
+	}
+}
+
+// admit creates the lease, the archive origin routing and the active
+// entry for one handed-out job. The caller holds the project lock.
+func (s *Server) admit(name string, j p.Job, id string) error {
+	l := &lease{Job: j, Until: s.now().Add(ttl)}
+	s.leases.Lock()
+	defer s.leases.Unlock()
+	// Archive routing outlives a lease. No historical record can
+	// restore permission to act on the issue.
+	err := atomicWrite(filepath.Join(s.root, "origins", hash(j.Claim)), origin{Project: name, Issue: id, Profiles: j.Project.WorkerProfiles})
+	if err == nil {
+		err = s.persist(l)
+	}
+	if err == nil {
+		s.active[j.Claim] = l
+	}
+	return err
+}
+
 // The server owns the remote. A team can only refresh its own target.
 func (s *Server) base(ctx context.Context, key string) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	j, err := s.current(key, false)
+	j, unlock, err := s.locked(key)
 	if err != nil {
 		return "", err
 	}
+	defer unlock()
 	return s.projectBase(ctx, j.Project)
 }
 
 // issue reads the issue as the platform holds it right now, so a Team can
 // detect an edit that arrived after its claim. Same lock discipline as base.
 func (s *Server) issue(ctx context.Context, key string) (p.Issue, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	j, err := s.current(key, false)
+	j, unlock, err := s.locked(key)
 	if err != nil {
 		return p.Issue{}, err
 	}
+	defer unlock()
 	return s.hosts[j.Project.Name].Get(ctx, j.Issue.ID)
 }
 
-// Read the configured branch through its host. Caller holds s.mu.
+// Read the configured branch through its host. Caller holds the project lock.
 func (s *Server) projectBase(ctx context.Context, pr p.Project) (string, error) {
 	tip, err := s.hosts[pr.Name].Base(ctx)
 	if err != nil {
@@ -457,12 +651,13 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	return p.Job{ArtifactDir: s.artifactDir(pr.Name, i.ID), PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, Spec: d.Spec, SpecDigest: d.SpecDigest, Handoff: d.Handoff, Rounds: d.Rounds, Feedback: p.Transcript(comments), Board: s.board}, nil
 }
 func (s *Server) Act(ctx context.Context, a p.Action) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	pr, ok := s.projects[a.Project]
 	if !ok {
 		return errors.New("unknown project")
 	}
+	unlock := s.pl(a.Project)
+	unlock.Lock()
+	defer unlock.Unlock()
 	i, e := s.hosts[pr.Name].Get(ctx, a.Issue)
 	if e != nil {
 		return e
@@ -534,6 +729,9 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			d.Hold = "cancelled"
 		}
 		d.Detail = a.Text
+		d.Drifts = 0
+		d.DriftBase = ""
+		laneClear(&d)
 	case "resume", "reply", "partial":
 		if a.Action != "resume" && strings.TrimSpace(a.Text) == "" {
 			return errors.New("human decision requires text")
@@ -566,11 +764,15 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			d.Partial = a.Text
 		}
 		// The round is withdrawn: keep its verifiable facts for the next
-		// claim before the delivery record goes away.
+		// claim before the delivery record goes away. A lane position goes
+		// with it, and the human decision resets the drift budget.
 		keepRound(&d, "人工在对话中提出了新的要求，上一轮交付已退回。")
 		d.Hold = ""
 		d.Detail = ""
 		d.Delivery = nil
+		d.Drifts = 0
+		d.DriftBase = ""
+		laneClear(&d)
 	default:
 		return fmt.Errorf("unknown action %q", a.Action)
 	}

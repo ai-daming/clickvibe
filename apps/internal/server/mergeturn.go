@@ -1,0 +1,575 @@
+package server
+
+// One bounded merge-lane step: dispatching the head candidate's mechanical
+// re-verification, and accepting its result back into the normal publish,
+// CI, approval and merge chain. Both run under the project lock and never
+// under the server-wide state: lanes of different projects never block each
+// other's claims, heartbeats or deliveries.
+//
+// The acceptance side proves the synthesis itself: the result must echo the
+// recorded review untouched, the synthesized commit must have exactly the
+// current tip and the carried candidate as its two parents, and its tree
+// delta must equal the carried candidate's own patch. The review is never
+// rebound onto the synthesized commit — the delivery keeps the original
+// round as its review, records the derivation in the queue trace, and the
+// synthesized head is published and merged under its own exact identity.
+// The task branch is moved by the Server alone, one compare-and-swap from
+// the dispatched tip after every proof has passed.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+// queueTurn advances one project's lane by at most one bounded step: it
+// dispatches the head candidate's mechanical re-verification when the lane
+// is free, reclaims a dead verify lease, or leaves a published head to the
+// scheduling scan's Get-driven pass, which carries the receipt emission and
+// never depends on the host's issue list. Caller holds the project lock.
+func (s *Server) queueTurn(ctx context.Context, pr p.Project) (p.Job, error) {
+	lane, err := s.laneScan(ctx, pr)
+	if err != nil || len(lane) == 0 {
+		return p.Job{}, err
+	}
+	head := lane[0]
+	if head.d.Delivery != nil {
+		// A published head resolves through the scheduling scan's Get-driven
+		// pass, which carries the receipt emission and never depends on the
+		// host's issue list serving the head.
+		return p.Job{}, nil
+	}
+	slot := head.d.Lane
+	if slot.Stage == laneVerify {
+		return s.queueReclaim(ctx, pr, head)
+	}
+	h := s.hosts[pr.Name]
+	fresh, err := h.Get(ctx, head.id)
+	if err != nil {
+		return p.Job{}, err
+	}
+	d := head.d
+	if fresh.Closed {
+		laneClear(&d)
+		return p.Job{}, d.save(ctx, pr, head.id)
+	}
+	// The acceptance basis is the exact version the review judged; an edited
+	// issue invalidates the parked candidate outright.
+	if digest(fresh) != slot.Digest {
+		return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, issueEdited)
+	}
+	if err := s.eligible(ctx, pr, fresh); err != nil {
+		return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, "项目准入已变化："+Safe(err))
+	}
+	// A pending body proposal leaves the acceptance basis undecided: the
+	// round returns to the Lead instead of dispatching a synthesis the
+	// proposal may invalidate.
+	if d.Proposal != nil && (d.Proposal.Status == "applying" || liveProposal(&d, fresh)) {
+		return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, "正文修改提案仍待确认，验收依据未定，候选退回独立处理。")
+	}
+	// One policy snapshot decides: any delivery-rule change while the
+	// candidate waited — the checks, the spec requirement, the target, the
+	// manual gate, the protected branches and paths — returns the candidate
+	// to a real team round before any dispatch or publish.
+	if policy(pr) != slot.Policy {
+		return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, "项目交付规则已变更，候选脱离队列交回审查。")
+	}
+	// Human feedback that arrived while the candidate waited is unread: the
+	// round returns to the Lead instead of the dispatch silently marking it
+	// read. The platform's own notices are not feedback.
+	comments, err := teamComments(ctx, h, fresh.ID, d)
+	if err != nil {
+		return p.Job{}, err
+	}
+	if p.FeedbackDigest(humanFeedback(comments)) != slot.FeedbackDigest {
+		return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, queueCommentArrived)
+	}
+	base, err := s.projectBase(ctx, pr)
+	if err != nil {
+		return p.Job{}, err
+	}
+	tip, err := git(ctx, pr.Path, nil, "for-each-ref", "--format=%(objectname)", "refs/heads/"+slot.Branch)
+	if err != nil {
+		return p.Job{}, err
+	}
+	if err := verifyObject(ctx, pr.Path, tip); err != nil {
+		return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, "候选分支不存在或不可解析，无法继续队列合入。")
+	}
+	// The carried candidate's baseline must still descend from the reviewed
+	// baseline and sit in the current target's history: a rewritten state
+	// can never be integrated safely.
+	if ok, err := isAncestorSHA(ctx, pr, slot.Review.Base, slot.Base); err != nil {
+		return p.Job{}, err
+	} else if !ok {
+		return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, "重验基线偏离原始审查基线，退回独立处理。")
+	}
+	if ok, err := isAncestorSHA(ctx, pr, slot.Base, base); err != nil {
+		return p.Job{}, err
+	} else if !ok {
+		return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, "候选基线已不在当前目标分支历史上，退回独立处理。")
+	}
+	// One bounded read decides how the remote PR truth resolves the head:
+	// merged into the project's target, closed, moved, or standing — every
+	// identity judged against the exact PriorPR snapshot the candidate
+	// parked with, never against a live base or a moved tip.
+	old, err := h.Lookup(ctx, head.id, slot.Branch)
+	if err != nil {
+		return p.Job{}, err
+	}
+	if old.Merged {
+		// A claimed merge is a delivery only over the project's exact target
+		// and the exact parked candidate: a PR merged into another branch,
+		// or with any other head — including one that merely equals an
+		// externally moved tip — never closes this candidate. The exact
+		// candidate merged into the exact target is decisive, whoever holds
+		// the PR record.
+		inTarget := false
+		if old.Base != "" {
+			if old.Base == base {
+				inTarget = true
+			} else if ok, err := isAncestorSHA(ctx, pr, old.Base, base); err != nil {
+				return p.Job{}, err
+			} else {
+				inTarget = ok
+			}
+		}
+		if !inTarget {
+			return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, "候选 PR 的合入记录不指向当前目标分支，无法确认交付，退回独立核对。")
+		}
+		if old.Head != slot.Head {
+			return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, "候选 PR 在队列等待期间被外部以其他提交合入，退回独立核对。")
+		}
+		return p.Job{}, s.laneResolveDelivered(ctx, pr, fresh, &d, old)
+	}
+	// A candidate the target already contains was delivered externally;
+	// without a merged PR record naming the exact candidate, the local tip
+	// alone proves nothing.
+	if contained, err := isAncestorSHA(ctx, pr, tip, base); err != nil {
+		return p.Job{}, err
+	} else if contained {
+		return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, "候选分支虽已在目标分支中，但没有可核对的已合入 PR 记录，退回独立核对。")
+	}
+	// Below the merge resolution, the PR record itself is judged against
+	// the exact PriorPR snapshot the candidate parked with: a PR that was
+	// established or replaced while the candidate waited is external.
+	if slot.PriorPR.ID == "" {
+		if old.ID != "" {
+			return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, "候选 PR 在队列等待期间被外部建立，退回独立核对。")
+		}
+	} else if old.ID != slot.PriorPR.ID {
+		return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, "候选 PR 在队列等待期间被外部替换，退回独立核对。")
+	}
+	if old.Closed {
+		laneHandoff(&d, "队列等待期间候选 PR 已在外部关闭。")
+		laneClear(&d)
+		d.Delivery = nil
+		d.Hold = "needs_input"
+		d.Detail = "Prior PR is closed. Verify external delivery before continuing."
+		return p.Job{}, d.save(ctx, pr, fresh.ID)
+	}
+	if old.ID != "" && old.Head != slot.PriorPR.Head && old.Head != slot.Head {
+		return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, "候选 PR 在队列等待期间被外部改动（head 已变化），退回独立处理。")
+	}
+	if tip != slot.Head {
+		// An externally moved branch is an unknown state: the lane refuses
+		// to synthesize over it and returns the round with its facts kept.
+		return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, "候选分支被外部改动，无法确认队列候选，退回独立处理。")
+	}
+	// #557 scope guard, rooted at the exact baseline the review judged: a
+	// baseline change touching the candidate's own patch is inside the
+	// affected scope a mechanical pass cannot judge. The carried patch and
+	// the reviewed-baseline range are well-defined without any merge-base.
+	affected, err := laneAffectedScope(ctx, pr, slot.Review.Base, slot.Base, tip, base)
+	if err != nil {
+		return p.Job{}, err
+	}
+	if len(affected) > 0 {
+		reason := "目标分支新改动触及本候选的受影响范围（" + strings.Join(affected, ", ") + "），需独立重审。"
+		if paused, err := s.queueCharge(ctx, pr, fresh, &d, reason, base); err != nil || paused {
+			return p.Job{}, err
+		}
+		return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, reason)
+	}
+	// The recorded review history still has to support this candidate: a
+	// specialist scope, a pending delivery invitation, an open finding or a
+	// design reset recorded after the approval superseded it, and a
+	// synthesis may never inherit such a superseded judgment (#566).
+	if err := laneReviewBasis(&d); err != nil {
+		return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, err.Error())
+	}
+	job := p.Job{
+		ArtifactDir: s.artifactDir(pr.Name, fresh.ID), Claim: token(),
+		Project: pr, Issue: fresh, Branch: slot.Branch, Base: base, Head: tip,
+		Digest: slot.Digest, PriorPR: old,
+		Queue: &p.QueueVerify{Review: slot.Review, Base: base, CandidateBase: slot.Base},
+		Board: s.board,
+	}
+	d.Lane.Stage, d.Lane.Claim = laneVerify, job.Claim
+	if err := d.save(ctx, pr, head.id); err != nil {
+		return p.Job{}, err
+	}
+	if err := s.admit(pr.Name, job, fresh.ID); err != nil {
+		d.Lane.Stage, d.Lane.Claim = laneWait, ""
+		return p.Job{}, errors.Join(err, d.save(ctx, pr, head.id))
+	}
+	return job, nil
+}
+
+// laneReviewBasis re-runs the shared readiness rule over the recorded
+// history for the exact round the slot stands on: the history's standing
+// conclusion must be this very approval. A round whose formal support
+// includes a settled design reset or a formal specialist scope carries
+// judgments bound to the exact candidate, baseline and issue version they
+// judged — a mechanical synthesis can neither re-settle a reset nor
+// re-approve a scope, so such rounds return to a real review. Missing
+// support is a conservative return, never a merge.
+func laneReviewBasis(d *decision) error {
+	slot := d.Lane
+	if slot == nil || slot.Review.Decision != "approve" {
+		return errors.New("队列候选缺少可核对的审批依据，退回独立审查。")
+	}
+	rec, reasons := p.DeliveryReadiness(d.Rounds, slot.Review.Head, slot.Review.Base, slot.Review.Digest)
+	if len(reasons) > 0 {
+		return errors.New("队列候选的审批依据已被审查历史取代，退回独立审查：" + Safe(errors.New(strings.Join(reasons, "; "))))
+	}
+	// The standing conclusion must be this very round: a numbered round is
+	// identified by its program-assigned number, an older team's unnumbered
+	// echo by the exact candidate, baseline and version it binds.
+	if slot.Review.Round > 0 && !sameReview(rec, slot.Review) {
+		return errors.New("队列候选的审批依据已被更新的正式审查结论取代，退回独立审查。")
+	}
+	if slot.Review.Round == 0 && (rec.Head != slot.Review.Head || rec.Base != slot.Review.Base || rec.Digest != slot.Review.Digest) {
+		return errors.New("队列候选的审批依据已被更新的正式审查结论取代，退回独立审查。")
+	}
+	if laneCarriesFormalBasis(d.Rounds) {
+		return errors.New("队列候选的审查依据包含设计重置解除或正式专项范围结论，其判断只绑定受审候选本身，机械合成无法继承，退回独立审查。")
+	}
+	return nil
+}
+
+// laneCarriesFormalBasis reports whether the recorded history contains a
+// settled design reset or a formal specialist scope. Only the protocol's
+// own records decide — a settlement is a formally settleable round stating
+// a reset finding resolved or overturned, and a specialist scope is an
+// invitation binding specialist assignments or a specialist conclusion; no
+// prompt, no lexical parsing of scope text, no language special-cases.
+func laneCarriesFormalBasis(rounds []p.Review) bool {
+	for i := range rounds {
+		r := rounds[i]
+		if r.Kind == p.KindSpecialist {
+			return true
+		}
+		if r.Decision == p.DecisionInvite {
+			for _, a := range r.Assignments {
+				if a.Kind == p.KindSpecialist && strings.TrimSpace(a.Scope) != "" {
+					return true
+				}
+			}
+			continue
+		}
+		if r.Decision == p.DecisionReset || r.Object != "" ||
+			p.SettleResetRefusal(r.Kind, r.Object, r.Assigned, r.Scope) != "" {
+			continue
+		}
+		for _, f := range r.Findings {
+			if f.Severity == p.SeverityReset && (f.Status == p.StatusResolved || f.Status == p.StatusOverturned) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// queueReclaim handles a dispatched verify job whose lease died without a
+// result: the lane charges one drift of the independent budget and puts the
+// candidate back into the wait, ready for a fresh dispatch. The branch
+// still holds the exact reviewed candidate — the Runner moved nothing — so
+// the re-dispatch is always safe.
+func (s *Server) queueReclaim(ctx context.Context, pr p.Project, head laneRef) (p.Job, error) {
+	s.leases.Lock()
+	l := s.active[head.d.Lane.Claim]
+	live := l != nil && s.now().Before(l.Until)
+	s.leases.Unlock()
+	if live {
+		return p.Job{}, nil // the dispatched job is still running
+	}
+	d := head.d
+	i, err := s.hosts[pr.Name].Get(ctx, head.id)
+	if err != nil {
+		return p.Job{}, err
+	}
+	d.Lane.Stage, d.Lane.Claim = laneWait, ""
+	paused, err := s.queueCharge(ctx, pr, i, &d, "重验任务在 Runner 上中断，未能给出结果。", "")
+	if err != nil || paused {
+		return p.Job{}, err
+	}
+	d.Hold = "queue"
+	d.Detail = "已进入合并队列：" + d.Lane.Note
+	return p.Job{}, d.save(ctx, pr, head.id)
+}
+
+// queueFinish processes a re-verification result. The claim is the lane's
+// dispatched job; the Server validates the synthesized candidate against
+// the lane position and the current remote truth before it re-enters the
+// normal publish and merge chain. Nothing here wakes a model or reuses an
+// approval. Caller holds the project lock.
+func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error {
+	j, err := s.current(key, true)
+	if err != nil {
+		return err
+	}
+	pr := j.Project
+	qv := j.Queue
+	// The lease's project snapshot is the dispatch-time configuration: the
+	// rules the server holds right now decide what may publish. A project
+	// dropped from the configuration leaves nothing to publish into, and a
+	// policy that moved between dispatch and acceptance — with or without
+	// a restart — is the same rule change the dispatch refuses.
+	cur, ok := s.projects[pr.Name]
+	if !ok {
+		return fmt.Errorf("queue finish: project %s is no longer configured", pr.Name)
+	}
+	pr = cur
+	h := s.hosts[pr.Name]
+	lane, err := s.laneScan(ctx, pr)
+	if err != nil {
+		return err
+	}
+	var head *laneRef
+	for k := range lane {
+		if lane[k].id == j.Issue.ID && lane[k].d.Lane != nil && lane[k].d.Lane.Claim == key {
+			head = &lane[k]
+			break
+		}
+	}
+	if head == nil {
+		// The position was resolved under the running job (human cancel or
+		// pause): the result must not resurrect it.
+		d, err := readDecision(ctx, pr, j.Issue.ID)
+		if err != nil {
+			return err
+		}
+		return s.release(key, j.Issue, &d)
+	}
+	d := head.d
+	slot := d.Lane
+	i := j.Issue
+	fresh, err := h.Get(ctx, i.ID)
+	if err != nil {
+		return err
+	}
+	if policy(pr) != policy(j.Project) || policy(pr) != slot.Policy {
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "项目交付规则已变更，候选脱离队列交回审查。"), s.release(key, fresh, &d))
+	}
+	base, err := s.projectBase(ctx, pr)
+	if err != nil {
+		return err
+	}
+	if r.Status != "ready" {
+		// A re-verification that failed on its dispatch baseline — conflict,
+		// failed check or refused synthesis — is the drift the park already
+		// charged; it is never spent twice. The cause is machine output: it
+		// travels redacted, single-line and bounded.
+		cause := ""
+		if strings.TrimSpace(r.Summary) != "" {
+			cause = "队列重验失败：" + p.Diagnostic(r.Summary)
+		} else {
+			cause = "队列重验失败：未给出原因。"
+		}
+		if paused, err := s.queueCharge(ctx, pr, fresh, &d, cause, qv.Base); err != nil || paused {
+			return errors.Join(err, s.release(key, fresh, &d))
+		}
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, cause), s.release(key, fresh, &d))
+	}
+	// The target advanced while the checks ran: this synthesis is stale and
+	// the candidate re-queues for a fresh one. The branch still holds the
+	// exact reviewed candidate — the Runner moved nothing — so the
+	// re-dispatch is safe and no state is fabricated or rebound. The check
+	// comes before any acceptance, so a stale result is never judged
+	// against a baseline it never ran on.
+	if base != qv.Base {
+		slot.Stage, slot.Claim = laneWait, ""
+		if paused, err := s.queueCharge(ctx, pr, fresh, &d, "重验期间目标分支再次推进。", base); err != nil {
+			return err
+		} else if paused {
+			return s.release(key, fresh, &d)
+		}
+		d.Hold = "queue"
+		d.Detail = "已进入合并队列：重验期间目标分支再次推进，将重新合成。"
+		if err := d.save(ctx, pr, i.ID); err != nil {
+			return err
+		}
+		return s.release(key, fresh, &d)
+	}
+	// The result must echo the recorded review byte for byte. A rewritten
+	// review would attribute a human judgment to a commit no human saw;
+	// the synthesized head is bound by the proofs below instead.
+	if r.Head == "" || !sameReview(slot.Review, r.Review) {
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "队列重验结果与派发的重验不一致，退回独立处理。"), s.release(key, fresh, &d))
+	}
+	// Provenance proof. The synthesized commit must have exactly the
+	// current tip and the carried candidate as its two parents, and its
+	// tree delta must equal the reviewed candidate's own patch — measured
+	// from the original reviewed baseline to the original reviewed commit,
+	// so a carried chain of earlier syntheses can never drift away from
+	// what the reviewer judged. A clean git merge that still diverges —
+	// renamed paths, line-level merges, deletions, directory conflicts —
+	// is refused here; so is any replay on a rewritten baseline.
+	parents, err := commitParents(ctx, pr, r.Head)
+	if err != nil {
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "队列重验候选不可解析，退回独立处理："+Safe(err)), s.release(key, fresh, &d))
+	}
+	if len(parents) != 2 || parents[0] != base || parents[1] != slot.Head {
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "队列合成提交的父提交与派发不符，退回独立处理。"), s.release(key, fresh, &d))
+	}
+	reviewed, err := rawTreeDelta(ctx, pr, slot.Review.Base, slot.Review.Head)
+	if err != nil {
+		return err
+	}
+	synthed, err := rawTreeDelta(ctx, pr, base, r.Head)
+	if err != nil {
+		return err
+	}
+	if reviewed != synthed {
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "队列合成引入了候选补丁之外的树变更，退回独立处理。"), s.release(key, fresh, &d))
+	}
+	// The candidate itself is re-judged against the platform's current
+	// rules: eligibility may have moved while the checks ran.
+	if err := s.eligible(ctx, pr, fresh); err != nil {
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "项目准入已变化："+Safe(err)), s.release(key, fresh, &d))
+	}
+	if err := currentHead(ctx, pr, slot.Branch, slot.Head); err != nil {
+		// The compare-and-swap precondition is gone: the branch was moved
+		// externally while the job ran. Nothing is published over it.
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "任务分支在重验期间被外部改动，退回独立处理："+Safe(err)), s.release(key, fresh, &d))
+	}
+	if len(pr.Checks) > 0 && strings.TrimSpace(r.Evidence) == "" {
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "队列重验缺少必跑检查证据，退回独立处理。"), s.release(key, fresh, &d))
+	}
+	// The PR the dispatch saw is the write's precondition: the read below
+	// is repeated right before the compare-and-swap and the publish, so a
+	// PR established, replaced, merged or closed externally while the job
+	// ran is never published over. The dispatch-time truth travels in the
+	// job's PriorPR, which covers a standing local PR and a remote branch PR
+	// alike.
+	actual, err := h.Lookup(ctx, i.ID, slot.Branch)
+	if err != nil {
+		return err
+	}
+	if prior := j.PriorPR; prior.ID == "" {
+		if actual.ID != "" {
+			return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "候选 PR 在重验期间被外部建立，退回独立核对。"), s.release(key, fresh, &d))
+		}
+	} else if actual.ID != prior.ID || actual.Merged || actual.Closed || actual.Head != slot.Head {
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "候选 PR 在重验期间被外部改动，退回独立核对。"), s.release(key, fresh, &d))
+	}
+	// A late comment must never be silently overwritten: a candidate that
+	// never saw it returns to the Lead with its facts kept. The parked
+	// round's verified read state decides — not the dispatch job's copy.
+	comments, err := teamComments(ctx, h, i.ID, d)
+	if err != nil {
+		return err
+	}
+	if p.FeedbackDigest(humanFeedback(comments)) != slot.FeedbackDigest {
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, queueCommentArrived), s.release(key, fresh, &d))
+	}
+	// A pending body proposal leaves the acceptance basis undecided: the
+	// synthesis waits for its proposer instead of publishing over a basis
+	// that may still change under it.
+	if d.Proposal != nil && (d.Proposal.Status == "applying" || liveProposal(&d, fresh)) {
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "正文修改提案仍待确认，验收依据未定，候选退回独立处理。"), s.release(key, fresh, &d))
+	}
+	// The acceptance basis is still the reviewed issue version.
+	if digest(fresh) != slot.Digest {
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, issueEdited), s.release(key, fresh, &d))
+	}
+	// The recorded review history must still support this round: a later
+	// formal conclusion supersedes the approval the synthesis stands on,
+	// and a synthesis may never inherit a superseded judgment (#566).
+	if err := laneReviewBasis(&d); err != nil {
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, err.Error()), s.release(key, fresh, &d))
+	}
+	// Every proof passed: publish the synthesized commit with one
+	// compare-and-swap from the dispatched tip.
+	if _, err := git(ctx, pr.Path, nil, "update-ref", "refs/heads/"+slot.Branch, r.Head, slot.Head); err != nil {
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "任务分支在重验期间被外部改动，退回独立处理："+Safe(err)), s.release(key, fresh, &d))
+	}
+	// Accept: bind the delivery to the exact synthesized head and re-enter
+	// the normal chain — publish, approval hold, merge. The recorded review
+	// stays the original round with its original binding; the derivation is
+	// documented in the queue trace, and the protected-path/manual decision
+	// is re-judged for the synthesized head. No approval is inherited.
+	needsApproval, err := protected(ctx, pr, base, r.Head)
+	if err != nil {
+		return err
+	}
+	spec := ""
+	if d.Spec != "" && d.SpecDigest == slot.Digest {
+		spec = d.Spec
+	}
+	// The recorded plan is part of the delivery contract: a project that
+	// requires one cannot publish a synthesis without the plan bound to the
+	// reviewed version, and a plan that meanwhile binds another version is
+	// neither dropped nor silently rebound — the round returns.
+	if pr.RequireSpec && strings.TrimSpace(spec) == "" {
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "项目要求备案交付计划，队列候选缺少绑定受审版本的计划，退回独立处理。"), s.release(key, fresh, &d))
+	}
+	if !pr.RequireSpec && d.Spec != "" && d.SpecDigest != slot.Digest {
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "备案计划已绑定其他工单版本，队列候选不得静默丢弃或重绑，退回独立处理。"), s.release(key, fresh, &d))
+	}
+	x := &delivery{
+		Policy: slot.Policy, Review: slot.Review,
+		PR:       p.PR{Branch: slot.Branch, Head: r.Head, Base: base},
+		Evidence: r.Evidence, Spec: spec, Summary: slot.Summary,
+		Pending: "publish", Authorized: !needsApproval, Manual: needsApproval,
+		IssueTitle: slot.Title, IssueBody: slot.Body,
+		FeedbackDigest: slot.FeedbackDigest,
+	}
+	// The derivation names the reviewed origin the chain stands on — through
+	// earlier carried syntheses when this is a composite re-verification —
+	// and the final synthesized commit the checks just re-ran on.
+	origin, originBase := slot.Head, slot.Base
+	if slot.Queue != nil {
+		origin, originBase = slot.Queue.Origin, slot.Queue.OriginBase
+	}
+	x.Queue = &queueTrace{Origin: origin, OriginBase: originBase, Synth: r.Head, SynthBase: base}
+	d.Delivery = x
+	if needsApproval {
+		// The synthesized head waits for a fresh approval outside the lane:
+		// a human gate never holds the position.
+		laneClear(&d)
+	}
+	slot.Stage, slot.Claim = lanePublish, ""
+	if err := d.save(ctx, pr, i.ID); err != nil {
+		return err
+	}
+	defer s.release(key, fresh, &d)
+	published, err := h.Publish(ctx, fresh, slot.Branch, r.Head, base, x.Summary)
+	if errors.Is(err, p.ErrBaseChanged) {
+		// The target moved again before the record landed. The branch
+		// legitimately holds this synthesized commit and its checks ran, so
+		// the lane position advances to it and re-parks in place: the next
+		// verification integrates this exact commit onto the newer tip.
+		if d.Lane == nil {
+			// A manual candidate already left the lane: it lost its turn to
+			// the candidates parked meanwhile, so it re-enters behind them
+			// with a fresh position.
+			laneClear(&d)
+			if err := s.laneEnsureSeq(ctx, pr, &d); err != nil {
+				return err
+			}
+		}
+		return s.parkDelivery(ctx, pr, fresh, &d, "发布时目标分支再次推进。", true)
+	}
+	if err != nil {
+		written, readErr := h.Lookup(ctx, i.ID, slot.Branch)
+		if readErr != nil || written.ID == "" || written.Head != r.Head || written.Merged {
+			return s.uncertain(pr, i, &d, err)
+		}
+		published = written
+	}
+	return s.review(ctx, pr, fresh, &d, published)
+}

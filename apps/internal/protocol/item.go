@@ -44,6 +44,8 @@ func (it Item) description() string {
 		}
 	case "cancelled":
 		msg = "已取消。"
+	case "queue":
+		msg = "已通过独立审查，正在合并队列中等待按序合入。"
 	case "blocked":
 		msg = "当前受阻。"
 	case "closed":
@@ -55,7 +57,7 @@ func (it Item) description() string {
 		msg = "状态暂时无法确认。"
 	}
 	switch it.Status {
-	case "blocked", "needs_input", "paused", "cancelled", "available":
+	case "blocked", "needs_input", "paused", "cancelled", "available", "queue":
 		if detail := strings.TrimSpace(Diagnostic(it.Detail)); detail != "" {
 			msg += "\n" + detail
 		}
