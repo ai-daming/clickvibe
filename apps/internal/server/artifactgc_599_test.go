@@ -860,18 +860,50 @@ func TestArtifactPinAndGCLockContention(t *testing.T) {
 		if !errIsGone(pinErr) {
 			t.Fatalf("reclaim won but pin did not see the gone sentinel: %v", pinErr)
 		}
+		if st := s.artifactStatus("demo", "opaque", digest); st != "expired" {
+			t.Fatalf("reclaim won but status is %q", st)
+		}
+		if _, err := os.Stat(filepath.Join(adir, digest)); !os.IsNotExist(err) {
+			t.Fatalf("reclaim won but the original survived: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(adir, artifactKeeps, digest)); !os.IsNotExist(err) {
+			t.Fatalf("reclaim won but a keep landed: %v", err)
+		}
 	default:
 		t.Fatalf("torn contested state: %q", st)
 	}
-	// Repeated rounds: the keep always survives the sweep.
+	// The contested digest may have been reclaimed to expired — its
+	// original file is gone — so the five repeated rounds run on an
+	// independent fixture with a different digest that is online and
+	// pinnable from the start; their outcome never depends on which
+	// contender won above.
+	body2 := "post-contention body"
+	sum2 := sha256.Sum256([]byte(body2))
+	digest2 := fmt.Sprintf("%x", sum2)
+	putArtifact(t, s, "demo", "opaque", "temporary/contended2.png", body2)
+	if err := s.Log(t.Context(), j.Claim, pEventArtifact(digest2, "temporary/contended2.png")); err != nil {
+		t.Fatal(err)
+	}
+	a2, _, err := loadArchive(filepath.Join(s.iaDir("demo", "opaque"), issueArchiveFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runPinGCRounds(t, s, "demo", "opaque", digest2, body2, m, &a2)
+}
+
+// runPinGCRounds drives five pin-then-GC rounds on one artifact and
+// asserts the keep and the exact content survive every round.
+func runPinGCRounds(t *testing.T, s *Server, project, issue, digest, body string, m endMark, a *issueArchive) {
+	t.Helper()
+	adir := s.artifactDir(project, issue)
 	for i := 0; i < 5; i++ {
-		if err := s.PinArtifact("demo", "opaque", digest); err != nil {
+		if err := s.PinArtifact(project, issue, digest); err != nil {
 			t.Fatalf("round %d pin: %v", i, err)
 		}
-		if err := s.reclaimArtifacts(t.Context(), m, &a, nil); err != nil {
+		if err := s.reclaimArtifacts(t.Context(), m, a, nil); err != nil {
 			t.Fatalf("round %d GC: %v", i, err)
 		}
-		if st := s.artifactStatus("demo", "opaque", digest); st != "keep" {
+		if st := s.artifactStatus(project, issue, digest); st != "keep" {
 			t.Fatalf("round %d lost the keep: %q", i, st)
 		}
 		raw, err := os.ReadFile(filepath.Join(adir, digest))
@@ -879,6 +911,65 @@ func TestArtifactPinAndGCLockContention(t *testing.T) {
 			t.Fatalf("round %d content: %q %v", i, raw, err)
 		}
 	}
+}
+
+// GC deterministically wins when it runs before the pin on an expired
+// temporary: the pin observes the gone sentinel, the state stays expired
+// with no original and no keep, and an independent fixture still
+// completes five pin-then-GC rounds — the GC-first outcome never leaks
+// into later rounds.
+func TestArtifactGCWinsBeforePin(t *testing.T) {
+	s, f, _, _ := setup(t, false)
+	j, _ := finishIssue(t, s, f)
+	body := "gc-first body"
+	sum := sha256.Sum256([]byte(body))
+	digest := fmt.Sprintf("%x", sum)
+	putArtifact(t, s, "demo", "opaque", "temporary/gcfirst.png", body)
+	if err := s.Log(t.Context(), j.Claim, pEventArtifact(digest, "temporary/gcfirst.png")); err != nil {
+		t.Fatal(err)
+	}
+	base := s.now()
+	s.now = func() time.Time { return base.Add(31 * day) }
+	m := endMark{Project: "demo", Issue: "opaque", EndedAt: base}
+	a, _, err := loadArchive(filepath.Join(s.iaDir("demo", "opaque"), issueArchiveFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// GC first, unconditionally: the artifact is expired, so the sweep
+	// reclaims it before any pin can protect it.
+	if err := s.reclaimArtifacts(t.Context(), m, &a, nil); err != nil {
+		t.Fatalf("GC: %v", err)
+	}
+	adir := s.artifactDir("demo", "opaque")
+	if _, err := os.Stat(filepath.Join(adir, digest)); !os.IsNotExist(err) {
+		t.Fatalf("GC-first original survived: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(adir, artifactKeeps, digest)); !os.IsNotExist(err) {
+		t.Fatalf("GC-first keep landed without a pin: %v", err)
+	}
+	if st := s.artifactStatus("demo", "opaque", digest); st != "expired" {
+		t.Fatalf("GC-first status: %q", st)
+	}
+	if err := s.PinArtifact("demo", "opaque", digest); !errIsGone(err) {
+		t.Fatalf("GC-first pin did not see the gone sentinel: %v", err)
+	}
+	if st := s.artifactStatus("demo", "opaque", digest); st != "expired" {
+		t.Fatalf("post-pin status: %q", st)
+	}
+	// An independent fixture with a different digest is online and
+	// pinnable from the start.
+	body2 := "gc-first successor body"
+	sum2 := sha256.Sum256([]byte(body2))
+	digest2 := fmt.Sprintf("%x", sum2)
+	putArtifact(t, s, "demo", "opaque", "temporary/gcfirst2.png", body2)
+	if err := s.Log(t.Context(), j.Claim, pEventArtifact(digest2, "temporary/gcfirst2.png")); err != nil {
+		t.Fatal(err)
+	}
+	a2, _, err := loadArchive(filepath.Join(s.iaDir("demo", "opaque"), issueArchiveFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runPinGCRounds(t, s, "demo", "opaque", digest2, body2, m, &a2)
 }
 
 // Planted links and FIFOs never redirect a read: a symlinked gzip entry
