@@ -70,12 +70,11 @@ func proposalAnnounce(id string, current p.Issue, prop *proposal) string {
 // it holds. An in-flight write is never replaced, and a closed issue — which
 // can never take another body write — accepts no proposal at all.
 func (s *Server) proposeBody(ctx context.Context, key string, prop p.Proposal) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	j, err := s.current(key, false)
+	j, unlock, err := s.locked(key)
 	if err != nil {
 		return err
 	}
+	defer unlock()
 	title, body := strings.TrimSpace(prop.Title), strings.TrimSpace(prop.Body)
 	if err := dialog.ValidateIssueDraft(title, body); err != nil {
 		return err

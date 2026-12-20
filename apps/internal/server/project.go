@@ -69,6 +69,29 @@ type decision struct {
 	// the next claim's Job. It informs the next Lead and Reviewer; it never
 	// authorizes anything.
 	Handoff *p.Handoff `json:"handoff,omitempty"`
+	// Seq is the merge-order number of the current delivery round: it is
+	// assigned once when the candidate first becomes merge-eligible and is
+	// preserved through parks and re-verifications, so the lane order and
+	// its head survive a restart. Zero marks a legacy record, which neither
+	// blocks nor is blocked.
+	Seq int64 `json:"seq,omitempty"`
+	// Lane is this issue's merge-lane position while the candidate waits to
+	// merge. It lives inside the decision, so the atomic git-ref save is
+	// the only write and a restarted Server rebuilds the exact order and
+	// head from these records alone — there is no second queue file.
+	Lane *laneSlot `json:"lane,omitempty"`
+	// Drifts counts this issue's consecutive merge-queue returns — baseline
+	// moves it was parked under and queue re-verifications that failed. It
+	// is independent of the review rounds and resets only on a confirmed
+	// merge or a human decision — a fresh submitted round never resets it —
+	// so repeated baseline churn cannot livelock the queue without a
+	// bounded pause.
+	Drifts int `json:"drifts,omitempty"`
+	// DriftBase is the target tip the last charged drift pushed the
+	// candidate to. A re-verification failure caused by that same baseline
+	// is the same drift the park already charged and never spends the
+	// budget twice; only a further advance of the target charges again.
+	DriftBase string `json:"drift_base,omitempty"`
 	// Rounds is the issue's formal review history, oldest first: every
 	// conclusion recorded while a run was live plus every delivered round's
 	// review. Each entry binds its program-assigned round, reviewer identity,
@@ -102,12 +125,43 @@ type delivery struct {
 	Spec       string
 	Pending    string
 	Authorized bool
+	// Manual records that this delivery required a human approval by
+	// project rule or protected path. A queue-synthesized head never
+	// inherits the approval of the old candidate when this is set.
+	Manual bool `json:",omitempty"`
+	// FeedbackDigest identifies the human feedback the delivering round had
+	// verified as read: a queue re-park carries it into its slot, so the
+	// lane dispatch never silently marks later human comments as read.
+	FeedbackDigest string `json:",omitempty"`
 	// The exact issue version Review.Digest binds: title and body as the
 	// platform held them when this round was delivered, and the version its
 	// review actually judged. Version checks compare against this snapshot;
 	// a handoff keeps it verbatim so the next claim sees what was judged.
 	IssueTitle string `json:",omitempty"`
 	IssueBody  string `json:",omitempty"`
+	// Queue documents a merge queue's mechanical derivation of the merged
+	// candidate: the reviewed candidate it stands on and the synthesized
+	// candidate the checks re-ran on. It is a diagnosis, not an
+	// authorization; the recorded review history keeps the origin facts.
+	Queue *queueTrace `json:",omitempty"`
+}
+
+// queueTrace records one merge queue synthesis: the reviewed origin
+// candidate and baseline, and the synthesized commit the queue re-verified
+// and merged on the current baseline.
+type queueTrace struct {
+	Origin     string
+	OriginBase string
+	Synth      string
+	SynthBase  string
+}
+
+// derivation presents the trace in the protocol's handoff form.
+func (t *queueTrace) derivation() *p.QueueDerivation {
+	if t == nil {
+		return nil
+	}
+	return &p.QueueDerivation{Origin: t.Origin, OriginBase: t.OriginBase, Synth: t.Synth, SynthBase: t.SynthBase}
 }
 
 func decisionRef(id string) string { return "refs/clickvibe/decisions/" + hash(id) }

@@ -73,12 +73,11 @@ import (
 // a stale one that still holds a valid-looking claim — can rewrite what
 // earlier reviewers concluded or re-own another claim's round.
 func (s *Server) recordRound(ctx context.Context, key string, r p.Review) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	j, err := s.current(key, false)
+	j, unlock, err := s.locked(key)
 	if err != nil {
 		return err
 	}
+	defer unlock()
 	if err := r.Validate(); err != nil {
 		return err
 	}
@@ -501,9 +500,7 @@ func modernRound(r p.Review) bool {
 func (s *Server) reviewLog(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	project, issue := q.Get("project"), q.Get("issue")
-	s.mu.Lock()
 	pr, ok := s.projects[project]
-	s.mu.Unlock()
 	if !ok || issue == "" {
 		http.NotFound(w, r)
 		return

@@ -247,6 +247,12 @@ type Job struct {
 	// receive their own assignment materials. A handoff never revives an
 	// expired approval.
 	Handoff *Handoff `json:"handoff,omitempty"`
+	// Queue turns this claim into the merge queue's mechanical
+	// re-verification of one reviewed candidate: integrate the exact
+	// candidate onto the current target tip and re-run the project checks
+	// in the Runner's isolated checkout. No model runs and no approval is
+	// implied; the Server keeps gating the synthesized candidate.
+	Queue *QueueVerify `json:"queue_verify,omitempty"`
 	// Rounds is the issue's formal review history the Server already holds,
 	// oldest first: every recorded conclusion with its round number,
 	// reviewer identity, guidance version, scope, findings and evidence. It
@@ -272,7 +278,44 @@ type Handoff struct {
 	Message  string `json:"message,omitempty"`  // reviewer conclusion
 	Evidence string `json:"evidence,omitempty"` // verified facts of the round
 	Summary  string `json:"summary,omitempty"`  // delivery summary
+	// Queue documents a merge queue's mechanical derivation when the
+	// round's verified facts were produced by one: the reviewed candidate
+	// and baseline the round stands on, and the synthesized candidate and
+	// baseline the checks actually re-ran on. It keeps the machine evidence
+	// from masquerading as facts of the reviewed commit — and never
+	// authorizes anything.
+	Queue *QueueDerivation `json:"queue,omitempty"`
 }
+
+// QueueDerivation names one merge-queue synthesis: the reviewed origin
+// candidate the round was judged on and the synthesized candidate the
+// checks re-ran on, each with its exact baseline.
+type QueueDerivation struct {
+	Origin     string `json:"origin"`
+	OriginBase string `json:"origin_base"`
+	Synth      string `json:"synth"`
+	SynthBase  string `json:"synth_base"`
+}
+
+// QueueVerify is the merge queue's re-verification directive. Review is
+// the recorded approving round the synthesized candidate stands on: the
+// Runner echoes it back untouched — rewriting its Head or Base to the
+// synthesized candidate is a forgery of the reviewer's judgment and is
+// refused. CandidateBase is the exact baseline the carried candidate was
+// verified or synthesized on, and Base is the target tip read at dispatch:
+// the patch identity — CandidateBase→Head must equal Base→synthesized — is
+// what proves the synthesis introduces nothing beyond the reviewed patch.
+// If the target moved while the checks ran, the result is stale and the
+// queue re-dispatches instead of merging. The Runner imports the
+// synthesized commit as objects only and moves no ref: the branch is
+// published by the Server with one compare-and-swap after the evidence is
+// verified, so an interrupted or stale job can never strand a candidate.
+type QueueVerify struct {
+	Review        Review `json:"review"`
+	Base          string `json:"base"`
+	CandidateBase string `json:"candidate_base"`
+}
+
 type Event struct {
 	Profile *Profile `json:"profile,omitempty"`
 	Project string   `json:"project,omitempty"`

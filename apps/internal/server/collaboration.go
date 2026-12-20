@@ -197,9 +197,7 @@ type collabDelivery struct {
 func (s *Server) collaborationLog(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	project, issue := q.Get("project"), q.Get("issue")
-	s.mu.Lock()
 	pr, ok := s.projects[project]
-	s.mu.Unlock()
 	if !ok || issue == "" {
 		http.NotFound(w, r)
 		return

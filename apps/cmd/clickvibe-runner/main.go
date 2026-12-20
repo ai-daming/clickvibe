@@ -70,7 +70,7 @@ func run() error {
 		}
 	}
 	if child {
-		return node.Child(ctx, cfg, token, os.Stdin, team.Run)
+		return node.Child(ctx, cfg, token, os.Stdin, team.Dispatch)
 	}
-	return node.Serve(ctx, cfg, token, path, *once, team.Run)
+	return node.Serve(ctx, cfg, token, path, *once, team.Dispatch)
 }
