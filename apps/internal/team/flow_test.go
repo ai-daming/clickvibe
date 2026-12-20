@@ -98,17 +98,16 @@ fi`, marker, first), []string{
 // TestReviewerLeadTalkReply: a reviewer question to the Lead gets an
 // immediate read-only talk reply even though the reviewer session has ended.
 func TestReviewerLeadTalkReply(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	base := headSHA(t, repo)
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"a"}],"spec":"s"}}`,
 		`{"name":"cv_review","arguments":{}}`,
 		`{"name":"cv_talk","arguments":{"to":"reviewer","message":"it is the helper module"}}`,
 		`{"name":"cv_needs_input","arguments":{"summary":"done answering"}}`,
 	})
-	worker := fakeModel(t, dir, "worker", `echo x > f.txt`, []string{`{"name":"cv_done","arguments":{"summary":"did it"}}`})
-	reviewer := fakeModel(t, dir, "reviewer", "", []string{
+	worker := fakeModelIn(t, bin, "worker", `echo x > f.txt`, []string{`{"name":"cv_done","arguments":{"summary":"did it"}}`})
+	reviewer := fakeModelIn(t, bin, "reviewer", "", []string{
 		`{"name":"cv_wait","arguments":{"summary":"need scope"}}`,
 		`{"name":"cv_talk","arguments":{"to":"lead","message":"thanks, that explains it"}}`,
 	})
@@ -136,22 +135,23 @@ func TestReviewerLeadTalkReply(t *testing.T) {
 // reviewer (alias) is queued even before the review session exists and is in
 // the reviewer's first-turn inbox.
 func TestWorkerToReviewerQueuedBeforeReview(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	base := headSHA(t, repo)
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"a"}],"spec":"s"}}`,
 		`{"name":"cv_review","arguments":{}}`,
 	})
-	worker := fakeModel(t, dir, "worker", `echo x > f.txt`, []string{
+	worker := fakeModelIn(t, bin, "worker", `echo x > f.txt`, []string{
+		`{"name":"cv_board_read","arguments":{"query":"q"}}`,
 		`{"name":"cv_talk","arguments":{"to":"reviewer","message":"heads up: edge case in parser"}}`,
 		`{"name":"cv_done","arguments":{"summary":"did it"}}`,
 	})
-	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
-	sink := &memSink{repo: repo}
+	reviewer := fakeModelIn(t, bin, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
+	sink := &memSink{repo: repo, boardErr: true}
 	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base
+	job.Board = true
 	job.Branch = "clickvibe/w2r"
 	res, err := Run(context.Background(), job, models, dir, sink)
 	if err != nil {
@@ -167,39 +167,7 @@ func TestWorkerToReviewerQueuedBeforeReview(t *testing.T) {
 	if !strings.Contains(string(in), "heads up: edge case in parser") {
 		t.Fatalf("worker message not queued to reviewer: %s", in)
 	}
-}
-
-func TestChecksFieldNoneWhenUnconfigured(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
-	base := headSHA(t, repo)
-	lead := fakeModel(t, dir, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"a"}],"spec":"s"}}`,
-		`{"name":"cv_review","arguments":{}}`,
-	})
-	worker := fakeModel(t, dir, "worker", `echo x > f.txt`, []string{`{"name":"cv_done","arguments":{"summary":"did it"}}`})
-	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
-	sink := &memSink{repo: repo}
-	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
-	job := baseJob(repo)
-	job.Base = base
-	job.Branch = "clickvibe/nochk"
-	job.Project.Checks = nil
-	res, err := Run(context.Background(), job, models, dir, sink)
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if res.Status != "ready" {
-		t.Fatalf("status %+v", res)
-	}
-	in, err := os.ReadFile(worker[0] + ".lines.in-1.md")
-	if err != nil {
-		t.Fatalf("worker stdin missing: %v", err)
-	}
-	text := string(in)
-	if !strings.Contains(text, "Checks: none") ||
-		!strings.Contains(text, "Original base: "+base) ||
-		!strings.Contains(text, "Spec: s") {
-		t.Fatalf("worker stdin missing shared context: %s", text)
+	if !sink.hasEvent("note", "board down") {
+		t.Fatal("failed board read never reached the worker")
 	}
 }

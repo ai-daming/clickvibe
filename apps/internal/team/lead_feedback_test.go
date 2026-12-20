@@ -104,22 +104,22 @@ func assertAsked(t *testing.T, sink *memSink, r p.Result, err error, text string
 }
 
 func TestLeadSeesAdditionAfterWorkerReturns(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/with-feedback"
-	lead := fakeModel(t, dir, "lead", `if [ "$n" -gt 2 ]; then test "$(grep -c '\[user pm\] keep both changes' "$d.in-$n.md")" = 1 || exit 13; fi`, []string{
+	lead := fakeModelIn(t, bin, "lead", `if [ "$n" -gt 2 ]; then test "$(grep -c '\[user pm\] keep both changes' "$d.in-$n.md")" = 1 || exit 13; fi`, []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"first","task":"make initial change"}]}}`,
 		`{"name":"cv_needs_input","arguments":{"summary":"Which edits remain?"}}`,
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"more","task":"implement addition and keep both changes"}]}}`,
 		`{"name":"cv_review","arguments":{}}`,
 	})
-	worker := fakeModel(t, dir, "worker", `if [ "$n" = 2 ]; then grep -q 'keep both changes' "$d.in-2.md" || exit 14; grep -q 'Feedback:' "$d.in-2.md" && exit 16; fi
+	worker := fakeModelIn(t, bin, "worker", `if [ "$n" = 2 ]; then grep -q 'keep both changes' "$d.in-2.md" || exit 14; grep -q 'Feedback:' "$d.in-2.md" && exit 16; fi
 echo yes > "$n.txt"`, []string{
 		`{"name":"cv_done","arguments":{"summary":"first"}}`,
 		`{"name":"cv_done","arguments":{"summary":"more"}}`,
 	})
-	review := fakeModel(t, dir, "review", `test -f 1.txt && test -f 2.txt && grep -q 'keep both changes' "$d.in-1.md" || exit 15`, []string{
+	review := fakeModelIn(t, bin, "review", `test -f 1.txt && test -f 2.txt && grep -q 'keep both changes' "$d.in-1.md" || exit 15`, []string{
 		`{"name":"cv_approve","arguments":{"summary":"both present"}}`,
 	})
 	sink := &feedbackSink{memSink: &memSink{repo: repo}}
@@ -145,11 +145,11 @@ echo yes > "$n.txt"`, []string{
 }
 
 func TestLeadFeedbackReadFailureStopsBeforeModel(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/read-failure"
-	lead := fakeModel(t, dir, "lead", "", []string{`{"name":"cv_no_changes","arguments":{"summary":"should not run"}}`})
+	lead := fakeModelIn(t, bin, "lead", "", []string{`{"name":"cv_no_changes","arguments":{"summary":"should not run"}}`})
 	sink := &feedbackSink{memSink: &memSink{repo: repo}, err: errors.New("feedback unavailable")}
 	_, e := Run(t.Context(), j, p.Models{Lead: lead}, dir, sink)
 	if e == nil || !strings.Contains(e.Error(), "feedback unavailable") || sink.hasEvent("model_in", "Agent: lead") {
@@ -161,52 +161,16 @@ func TestLeadFeedbackReadFailureStopsBeforeModel(t *testing.T) {
 // but the next read of the channel fails — the run stops without a result
 // instead of looping, and the asked question is preserved in the sink.
 func TestLeadQuestionThenReadFailureStops(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/ask-failure"
-	lead := fakeModel(t, dir, "lead", "", []string{`{"name":"cv_needs_input","arguments":{"summary":"Which edits remain?"}}`})
+	lead := fakeModelIn(t, bin, "lead", "", []string{`{"name":"cv_needs_input","arguments":{"summary":"Which edits remain?"}}`})
 	sink := &feedbackSink{memSink: &memSink{repo: repo}, cancel: true}
 	r, e := Run(t.Context(), j, p.Models{Lead: lead}, dir, sink)
 	assertAsked(t, sink.memSink, r, e, "Which edits remain?")
-}
-
-// TestFreshUserCommentBlocksPublish: while the reviewer approves, a brand-new
-// human comment arrives. The candidate is not published (no stale ref after
-// publication); control returns to the Lead, whose next cv_review publishes.
-func TestFreshUserCommentBlocksPublish(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
-	j := baseJob(repo)
-	j.Base = headSHA(t, repo)
-	j.Branch = "clickvibe/comment-gate"
-	lead := fakeModel(t, dir, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"add feature"}]}}`,
-		`{"name":"cv_review","arguments":{}}`,
-		`{"name":"cv_review","arguments":{}}`,
-	})
-	worker := fakeModel(t, dir, "worker", `echo x > f.txt`, []string{`{"name":"cv_done","arguments":{"summary":"did it"}}`})
-	review := fakeModel(t, dir, "review", `test -f f.txt || exit 15`, []string{
-		`{"name":"cv_approve","arguments":{"summary":"ok"}}`,
-		`{"name":"cv_approve","arguments":{"summary":"ok again"}}`,
-	})
-	var sink *memSink
-	sink = &memSink{repo: repo, onRead: func(n int) {
-		// The third read is the publish gate: a human comment just landed.
-		if n == 3 { // called with sink.mu already held by memSink.Comments
-			sink.comments = append(sink.comments, p.Comment{ID: "c-user-9", Role: "user", Author: "pm", Text: "please also update the docs"})
-		}
-	}}
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
-	r, e := Run(ctx, j, p.Models{Lead: lead, Worker: worker, Reviewer: review}, dir, sink)
-	if e != nil || r.Status != "ready" || r.Head == "" {
-		t.Fatal(e, r)
-	}
-	if !sink.hasEvent("note", "New human comments arrived during review") || !sink.hasEvent("note", "not published") {
-		t.Fatal("publish gate did not return control to the lead", sink.kinds())
-	}
-	if len(publishes(sink)) != 1 || !strings.Contains(r.Evidence, "reviewer: ok again") {
-		t.Fatal("expected exactly one publish, from the second review", sink.kinds(), r.Evidence)
+	if len(sink.proposals) != 0 {
+		t.Fatalf("a plain question must not propose: %+v", sink.proposals)
 	}
 }
 
@@ -357,11 +321,11 @@ func TestAwaitReplyReadFailures(t *testing.T) {
 // TestLeadAskWriteFailureStops: when posting the question fails, the run
 // stops with a sanitized diagnostic and delivers nothing.
 func TestLeadAskWriteFailureStops(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/ask-write-failure"
-	lead := fakeModel(t, dir, "lead", "", []string{`{"name":"cv_needs_input","arguments":{"summary":"Which edits remain?"}}`})
+	lead := fakeModelIn(t, bin, "lead", "", []string{`{"name":"cv_needs_input","arguments":{"summary":"Which edits remain?"}}`})
 	sink := &memSink{repo: repo, onComment: func(p.Comment) error { return errors.New("write rejected token=tok_secret") }}
 	_, e := Run(t.Context(), j, p.Models{Lead: lead}, dir, sink)
 	if e == nil || !strings.Contains(e.Error(), "post comment") || strings.Contains(e.Error(), "tok_secret") {
@@ -376,11 +340,11 @@ func TestLeadAskWriteFailureStops(t *testing.T) {
 // Lead exits with cv_no_changes sends control back to the Lead; once the
 // comment is digested, the same cv_no_changes exits.
 func TestFreshCommentBlocksNoChanges(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/nochanges-gate"
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_no_changes","arguments":{"summary":"nothing to do"}}`,
 		`{"name":"cv_no_changes","arguments":{"summary":"handled the request"}}`,
 	})

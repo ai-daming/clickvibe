@@ -13,11 +13,11 @@ import (
 // posted question shows the proposed title and body with the explicit
 // confirmation note. Ordinary words never authorize the change.
 func TestNeedsInputRecordsBodyProposalBeforeAsking(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/proposal"
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_needs_input","arguments":{"summary":"验收标准需要修正","proposed_title":"修正后的验收","proposed_body":"## Acceptance Criteria\n- [ ] 修复登录超时"}}`,
 	})
 	sink := &memSink{repo: repo}
@@ -33,33 +33,15 @@ func TestNeedsInputRecordsBodyProposalBeforeAsking(t *testing.T) {
 	}
 }
 
-// A plain progress question never records a proposal.
-func TestPlainNeedsInputRecordsNoProposal(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
-	j := baseJob(repo)
-	j.Base = headSHA(t, repo)
-	j.Branch = "clickvibe/plain"
-	lead := fakeModel(t, dir, "lead", "", []string{
-		`{"name":"cv_needs_input","arguments":{"summary":"测试账号还没有提供"}}`,
-	})
-	sink := &memSink{repo: repo}
-	models := p.Models{Lead: lead, TimeoutSeconds: 30}
-	_, err := Run(context.Background(), j, models, dir, sink)
-	assertAsked(t, sink, p.Result{}, err, "测试账号还没有提供")
-	if len(sink.proposals) != 0 {
-		t.Fatalf("a plain question must not propose: %+v", sink.proposals)
-	}
-}
-
 // The proposal is recorded before the question: a failed record stops the
 // run with a bounded cause and posts nothing the proposer could mistake for
 // a pending proposal.
 func TestProposalRecordFailureStopsBeforeAsking(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/proposal-fail"
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_needs_input","arguments":{"summary":"改验收","proposed_body":"new body"}}`,
 	})
 	sink := &memSink{repo: repo, proposeErr: true}

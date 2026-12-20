@@ -23,24 +23,28 @@ func newQuerySession(t *testing.T) (*team, *member, *toolSession) {
 	return tm, me, sess
 }
 
-func TestTeamQueryNoArgRosterUnchanged(t *testing.T) {
-	tm, _, sess := newQuerySession(t)
-	tm.busy = map[string]bool{"dev": true}
-	want := tm.roster()
-	out, err := sess.invoke("cv_team", []byte(`{}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if out != want {
-		t.Fatalf("roster changed:\nwant %q\ngot  %q", want, out)
-	}
-}
-
 func TestTeamQueryMemberStatus(t *testing.T) {
 	tm, _, sess := newQuerySession(t)
 	tm.members["dev"].task = "修复登录表单"
 	tm.busy = map[string]bool{"dev": true}
-	tm.members["dev"].running = true // inside its model session
+	if out, err := sess.invoke("cv_team", []byte("{}")); err != nil || out != tm.roster() {
+		t.Fatalf("roster %q: %v", out, err)
+	}
+	for _, state := range []struct {
+		busy, running, stopped bool
+		want                   string
+	}{
+		{false, false, false, "idle"}, {true, true, true, "stopped"}, {true, false, false, "queued"}, {true, true, false, "working"},
+	} {
+		tm.busy["dev"] = state.busy
+		tm.members["dev"].running = state.running
+		tm.members["dev"].stopped = state.stopped
+		out, err := sess.invoke("cv_team", []byte(`{"member":"dev"}`))
+		first, _, _ := strings.Cut(out, "\n")
+		if err != nil || first != "dev (worker, "+state.want+")" {
+			t.Fatalf("member %+v: %q %v", state, out, err)
+		}
+	}
 	tm.res["dev"] = &workResult{id: "dev", summary: "done: form fixed", commits: []string{"abc123"}, err: context.DeadlineExceeded}
 	files := filepath.Join(tm.dir, "artifacts", "dev", "子目录")
 	if err := os.MkdirAll(files, 0o755); err != nil {
@@ -70,49 +74,10 @@ func TestTeamQueryMemberStatus(t *testing.T) {
 	}
 }
 
-// memberState distinguishes the states staffing beyond the capacity
-// produces: registered but queued, running, stopped and idle never blur.
-func TestTeamQueryMemberStates(t *testing.T) {
-	tm, _, sess := newQuerySession(t)
-	line := func() string {
-		t.Helper()
-		out, err := sess.invoke("cv_team", []byte(`{"member":"dev"}`))
-		if err != nil {
-			t.Fatal(err)
-		}
-		first, _, _ := strings.Cut(out, "\n")
-		return first
-	}
-	tm.busy = map[string]bool{"dev": true}
-	if got, want := line(), "dev (worker, queued)"; got != want {
-		t.Fatalf("registered member misreported as %q, want %q", got, want)
-	}
-	tm.members["dev"].running = true
-	if got, want := line(), "dev (worker, working)"; got != want {
-		t.Fatalf("running member misreported as %q, want %q", got, want)
-	}
-	tm.members["dev"].stopped = true
-	if got, want := line(), "dev (worker, stopped)"; got != want {
-		t.Fatalf("stopped member misreported as %q, want %q", got, want)
-	}
-	tm.busy = map[string]bool{}
-	tm.members["dev"].running = false
-	tm.members["dev"].stopped = false
-	if got, want := line(), "dev (worker, idle)"; got != want {
-		t.Fatalf("idle member misreported as %q, want %q", got, want)
-	}
-}
-
-func TestTeamQueryInvalidOffsetType(t *testing.T) {
-	_, _, sess := newQuerySession(t)
-	if _, err := sess.invoke("cv_team", []byte(`{"member":"dev","offset":"5"}`)); err == nil {
-		t.Fatal("string offset accepted")
-	}
-}
-
 func TestTeamQueryArtifactPagination(t *testing.T) {
 	tm, _, sess := newQuerySession(t)
-	name := filepath.Join(tm.dir, "artifacts", "lead", "结果", "笔记.txt")
+	tm.members["成员"] = &member{id: "成员", role: "worker"}
+	name := filepath.Join(tm.dir, "artifacts", "成员", "结果", "笔记.txt")
 	if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +89,7 @@ func TestTeamQueryArtifactPagination(t *testing.T) {
 	offset := ""
 	pages := 0
 	for {
-		args := `{"member":"lead","artifact":"结果/笔记.txt"`
+		args := `{"member":"成员","artifact":"结果/笔记.txt"`
 		if offset != "" {
 			args += `,"offset":` + offset
 		}
@@ -148,35 +113,13 @@ func TestTeamQueryArtifactPagination(t *testing.T) {
 	}
 }
 
-func TestTeamQueryArtifactBinary(t *testing.T) {
-	tm, _, sess := newQuerySession(t)
-	name := filepath.Join(tm.dir, "artifacts", "lead", "blob.bin")
-	if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	raw := append([]byte{0, 1, 2, 0}, []byte("payload")...)
-	if err := os.WriteFile(name, raw, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	out, err := sess.invoke("cv_team", []byte(`{"member":"lead","artifact":"blob.bin"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(out, base64.StdEncoding.EncodeToString(raw)) {
-		t.Fatalf("binary not base64: %q", out)
-	}
-	if strings.Contains(out, "next offset") {
-		t.Fatal("final binary page should have no continuation marker")
-	}
-}
-
 func TestTeamQueryBinaryPageBoundaryBase64(t *testing.T) {
 	tm, _, sess := newQuerySession(t)
 	name := filepath.Join(tm.dir, "artifacts", "lead", "bin.bin")
 	if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	raw := bytes.Repeat([]byte{0xff}, queryChunk+1)
+	raw := append(bytes.Repeat([]byte{0xff}, queryChunk), 0, 1, 2, 0)
 	if err := os.WriteFile(name, raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -202,166 +145,74 @@ func TestTeamQueryBinaryPageBoundaryBase64(t *testing.T) {
 	if len(dec) != queryChunk || !bytes.Equal(dec, raw[:queryChunk]) {
 		t.Fatalf("page 1 decoded %d bytes, want %d exact 0xff bytes", len(dec), queryChunk)
 	}
-}
-
-func TestTeamQuerySymlinkedArtifactsDirRejected(t *testing.T) {
-	tm, _, sess := newQuerySession(t)
-	outside := filepath.Join(tm.dir, "unshared")
-	if err := os.MkdirAll(filepath.Join(outside, "dev"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(outside, "dev", "secret.txt"), []byte("金丝雀秘密"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(tm.dir, "members"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("../unshared", filepath.Join(tm.dir, "artifacts")); err != nil {
-		t.Fatal("symlink unsupported", err)
-	}
-	out, err := sess.invoke("cv_team", []byte(`{"member":"dev"}`))
-	if err == nil {
-		t.Fatalf("symlinked artifacts dir accepted: %q", out)
-	}
-	if strings.Contains(out, "secret.txt") || strings.Contains(out, "金丝雀秘密") {
-		t.Fatalf("leaked unshared entries: %q", out)
-	}
-	if _, err := openArtifact(tm.dir, ".", "secret.txt"); err == nil {
-		t.Fatal("member \".\" accepted")
+	last, err := sess.invoke("cv_team", []byte(fmt.Sprintf(`{"member":"lead","artifact":"bin.bin","offset":%d}`, next)))
+	if err != nil || strings.Contains(last, "next offset") || strings.TrimSpace(pageBody(t, last)) != base64.StdEncoding.EncodeToString(raw[next:]) {
+		t.Fatalf("bad final binary page %q: %v", last, err)
 	}
 }
 
 func TestTeamQueryArtifactRejected(t *testing.T) {
 	tm, _, sess := newQuerySession(t)
-	dir := filepath.Join(tm.dir, "artifacts", "lead")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	outside := filepath.Join(tm.dir, "secret.txt")
-	if err := os.WriteFile(outside, []byte("nope"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outside, filepath.Join(dir, "escape.txt")); err != nil {
-		t.Fatal("symlink unsupported", err)
-	}
-	if err := os.Symlink(outside, filepath.Join(tm.dir, "artifacts", "evil")); err != nil {
-		t.Fatal("symlink unsupported", err)
-	}
-	if err := mkFifo(filepath.Join(dir, "pipe")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(tm.dir, "artifacts", "plain.txt"), []byte("root file"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"../secret.txt", "/etc/passwd", "escape.txt", "sub/../plain.txt", "pipe"} {
-		if _, err := sess.invoke("cv_team", []byte(`{"member":"lead","artifact":`+quoteJSON(name)+`}`)); err == nil {
-			t.Fatalf("accepted %q", name)
-		} else if strings.Contains(err.Error(), "nope") {
-			t.Fatalf("leaked outside content for %q", name)
+	root := filepath.Join(tm.dir, "artifacts")
+	lead := mustMkdir(t, filepath.Join(root, "lead"))
+	dev := mustMkdir(t, filepath.Join(root, "dev"))
+	write := func(path string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte("金丝雀"), 0600); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if _, err := sess.invoke("cv_team", []byte(`{"member":"lead","artifact":"plain.txt","offset":-1}`)); err == nil {
-		t.Fatal("negative offset accepted")
-	}
-}
-
-// TestTeamQuerySiblingTraversalRejected checks that a member cannot read a
-// sibling member's artifacts via ../ traversal.
-func TestTeamQuerySiblingTraversalRejected(t *testing.T) {
-	tm, _, sess := newQuerySession(t)
-	sib := filepath.Join(tm.dir, "artifacts", "dev", "机密.txt")
-	if err := os.MkdirAll(filepath.Dir(sib), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(sib, []byte("金丝雀机密"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	out, err := sess.invoke("cv_team", []byte(`{"member":"lead","artifact":"../dev/机密.txt"}`))
-	if err == nil {
-		t.Fatalf("sibling traversal accepted: %q", out)
-	}
-	if strings.Contains(out, "金丝雀机密") {
-		t.Fatalf("leaked sibling content: %q", out)
-	}
-}
-
-// TestTeamQueryRelativeSymlinkEscapeRejected checks that a relative symlink
-// inside the member directory pointing outside it is rejected.
-func TestTeamQueryRelativeSymlinkEscapeRejected(t *testing.T) {
-	tm, _, sess := newQuerySession(t)
-	dir := filepath.Join(tm.dir, "artifacts", "lead")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
+	link := func(target, path string) {
+		t.Helper()
+		if err := os.Symlink(target, path); err != nil {
+			t.Fatal(err)
+		}
 	}
 	outside := filepath.Join(tm.dir, "secret.txt")
-	if err := os.WriteFile(outside, []byte("金丝雀外泄"), 0o644); err != nil {
+	write(outside)
+	write(filepath.Join(lead, "plain.txt"))
+	write(filepath.Join(dev, "机密.txt"))
+	link(outside, filepath.Join(lead, "absolute"))
+	link("../../secret.txt", filepath.Join(lead, "relative"))
+	if err := mkFifo(filepath.Join(lead, "pipe")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("../../secret.txt", filepath.Join(dir, "esc.txt")); err != nil {
-		t.Fatal("symlink unsupported", err)
+	reject := func(args string) {
+		t.Helper()
+		out, err := sess.invoke("cv_team", []byte(args))
+		if err == nil || strings.Contains(out+err.Error(), "金丝雀") || strings.Contains(out, "机密.txt") {
+			t.Fatalf("unsafe query %s: %q %v", args, out, err)
+		}
 	}
-	out, err := sess.invoke("cv_team", []byte(`{"member":"lead","artifact":"esc.txt"}`))
-	if err == nil {
-		t.Fatalf("relative symlink escape accepted: %q", out)
+	for _, name := range []string{"../secret.txt", "../dev/机密.txt", "/etc/passwd", "absolute", "relative", "sub/../plain.txt", "pipe"} {
+		reject(`{"member":"lead","artifact":` + quoteJSON(name) + `}`)
 	}
-	if strings.Contains(out, "金丝雀外泄") {
-		t.Fatalf("leaked outside content: %q", out)
+	reject(`{"member":"lead","artifact":"plain.txt","offset":-1}`)
+	reject(`{"member":"dev","offset":"5"}`)
+	for _, bad := range [][2]string{{"lead", "../../secret.txt"}, {"lead", "/etc/passwd"}, {"", ""}, {".", "secret.txt"}} {
+		if f, err := openArtifact(tm.dir, bad[0], bad[1]); err == nil {
+			f.Close()
+			t.Fatalf("opened %q", bad)
+		}
 	}
-}
-
-// TestTeamQuerySymlinkedMemberRejected checks that a symlink standing in for
-// a member's artifacts directory is rejected.
-func TestTeamQuerySymlinkedMemberRejected(t *testing.T) {
-	tm, _, sess := newQuerySession(t)
-	outside := filepath.Join(tm.dir, "outside")
-	if err := os.MkdirAll(outside, 0o755); err != nil {
+	// Each link points at a real, readable target.
+	if err := os.Rename(dev, filepath.Join(tm.dir, "private")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(outside, "机密.txt"), []byte("金丝雀成员"), 0o644); err != nil {
+	link("../private", dev)
+	reject(`{"member":"dev","artifact":"机密.txt"}`)
+	if err := os.Remove(dev); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(tm.dir, "artifacts"), 0o755); err != nil {
+	if err := os.Rename(filepath.Join(tm.dir, "private"), dev); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("../outside", filepath.Join(tm.dir, "artifacts", "lead")); err != nil {
-		t.Fatal("symlink unsupported", err)
-	}
-	out, err := sess.invoke("cv_team", []byte(`{"member":"lead","artifact":"机密.txt"}`))
-	if err == nil {
-		t.Fatalf("symlinked member accepted: %q", out)
-	}
-	if strings.Contains(out, "金丝雀成员") {
-		t.Fatalf("leaked outside content: %q", out)
-	}
-}
-
-func TestOpenArtifact(t *testing.T) {
-	dir := t.TempDir()
-	member := "成员"
-	if err := os.MkdirAll(filepath.Join(dir, "artifacts", member), 0o755); err != nil {
+	if err := os.Rename(root, filepath.Join(tm.dir, "hidden")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "artifacts", member, "文件.txt"), []byte("内容"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	f, err := openArtifact(dir, member, "文件.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	buf := make([]byte, 6)
-	if _, err := f.Read(buf); err != nil || string(buf) != "内容" {
-		t.Fatal(err, string(buf))
-	}
-	if _, err := openArtifact(dir, member, "../../etc/passwd"); err == nil {
-		t.Fatal("traversal accepted")
-	}
-	if _, err := openArtifact(dir, member, "/etc/passwd"); err == nil {
-		t.Fatal("absolute accepted")
-	}
-	if _, err := openArtifact(dir, "", ""); err == nil {
-		t.Fatal("empty member accepted")
-	}
+	link("hidden", root)
+	reject(`{"member":"dev"}`)
+	reject(`{"member":"dev","artifact":"机密.txt"}`)
 }
 
 // nextOffset parses the trailing "[next offset: %d]" continuation marker.

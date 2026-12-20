@@ -257,20 +257,20 @@ func baseJob(repo string) protocol.Job {
 // ---- tests ----
 
 func TestHappyPathAssignReviewApprovePublish(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	base := headSHA(t, repo)
-	lead := fakeModel(t, dir, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"add feature"}],"spec":"add a file"}}`,
+	lead := fakeModelIn(t, bin, "lead", "", []string{
+		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"deploy with token=ghp_AssignSecretValue123"}],"spec":"add a file"}}`,
 		`{"name":"cv_review","arguments":{}}`,
 	})
-	worker := fakeModel(t, dir, "worker", `echo hello > feature.txt`, []string{
+	long := strings.Repeat("long plain prose line for the handoff\n", 500)
+	worker := fakeModelIn(t, bin, "worker", "cat <<'PROSE'\n"+long+"PROSE\necho hello > feature.txt", []string{
 		`{"name":"cv_done","arguments":{"summary":"added feature"}}`,
 	})
-	reviewer := fakeModel(t, dir, "reviewer", "", []string{
+	reviewer := fakeModelIn(t, bin, "reviewer", "", []string{
 		`{"name":"cv_approve","arguments":{"summary":"looks good"}}`,
 	})
-	sink := &memSink{repo: repo}
+	sink := &recSink{memSink: memSink{repo: repo}}
 	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, MaxWorkers: 2, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base
@@ -312,6 +312,38 @@ func TestHappyPathAssignReviewApprovePublish(t *testing.T) {
 	}
 	if strings.Contains(res.Evidence, "checks passed") {
 		t.Fatalf("evidence must not contain fake aggregate claim: %q", res.Evidence)
+	}
+	assigns := eventsOfKind(t, &sink.memSink, "assign")
+	if len(assigns) != 1 {
+		t.Fatalf("want the one delegation recorded, got %+v", assigns)
+	}
+	if text := assigns[0].Text; strings.Contains(text, "ghp_AssignSecretValue123") || !strings.Contains(text, "[redacted]") || !strings.Contains(text, "deploy with") {
+		t.Fatalf("assign record must keep the task's phase and redact the credential: %q", text)
+	}
+	rec := rounds(sink)
+	if len(rec) != 1 || rec[0].Round != 1 || rec[0].Reviewer == "" || rec[0].Guidance == "" || len(rec[0].Findings) != 0 {
+		t.Fatalf("a simple approval keeps its program-bound record: %+v", rec)
+	}
+	if res.Review.Round != 1 || res.Review.Message != "looks good" {
+		t.Fatalf("the delivered review stays natural: %+v", res.Review)
+	}
+	input := readMemberInput(t, reviewer[0]+".lines.in-1.md")
+	for _, want := range []string{"Spec: add a file", "Original base: " + base, "Candidate: " + res.Head, "Checks: passed", "review:reviewer", "feature.txt"} {
+		if !strings.Contains(input, want) {
+			t.Fatalf("missing %q in reviewer input %s", want, input)
+		}
+	}
+	var wt string
+	for _, l := range strings.Split(input, "\n") {
+		if s, ok := strings.CutPrefix(l, "Checkout: "); ok {
+			wt = s
+		}
+	}
+	if wt == "" || wt == repo {
+		t.Fatalf("reviewer must see its own checkout, not the original repo: %s", input)
+	}
+	if !sink.hasEvent("model_out", long+"Completed the tool request\n") {
+		t.Fatal("worker output lost before logging")
 	}
 }
 
@@ -363,20 +395,19 @@ echo 'I finished this turn.'
 }
 
 func TestReviewChangesReworkThenApprove(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	base := headSHA(t, repo)
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"a"}],"spec":"s"}}`,
 		`{"name":"cv_review","arguments":{}}`,
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api2","task":"fix per review"}]}}`,
 		`{"name":"cv_review","arguments":{}}`,
 	})
-	worker := fakeModel(t, dir, "worker", `if [ -f f.txt ]; then echo two > g.txt; else echo one > f.txt; fi`, []string{
+	worker := fakeModelIn(t, bin, "worker", `if [ -f f.txt ]; then echo two > g.txt; else echo one > f.txt; fi`, []string{
 		`{"name":"cv_done","arguments":{"summary":"first"}}`,
 		`{"name":"cv_done","arguments":{"summary":"fixed"}}`,
 	})
-	reviewer := fakeModel(t, dir, "reviewer", "", []string{
+	reviewer := fakeModelIn(t, bin, "reviewer", "", []string{
 		`{"name":"cv_changes","arguments":{"summary":"missing fix"}}`,
 		`{"name":"cv_approve","arguments":{"summary":"now good"}}`,
 	})
@@ -413,10 +444,9 @@ func TestReviewChangesReworkThenApprove(t *testing.T) {
 }
 
 func TestDirectTalkReviewerToIdleWorkerReplyInjected(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	base := headSHA(t, repo)
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"a"}],"spec":"s"}}`,
 		`{"name":"cv_review","arguments":{}}`,
 	})
@@ -424,8 +454,8 @@ func TestDirectTalkReviewerToIdleWorkerReplyInjected(t *testing.T) {
 		`{"name":"cv_done","arguments":{"summary":"first"}}`,
 		`{"name":"cv_talk","arguments":{"to":"review","message":"because tests cover it"}}`,
 	}
-	worker := fakeModel(t, dir, "worker", `echo x > f.txt`, workerLines)
-	reviewer := fakeModel(t, dir, "reviewer", "", []string{
+	worker := fakeModelIn(t, bin, "worker", `echo x > f.txt`, workerLines)
+	reviewer := fakeModelIn(t, bin, "reviewer", "", []string{
 		`{"name":"cv_talk","arguments":{"to":"api","message":"why no test for x?"}}`,
 		`{"name":"cv_approve","arguments":{"summary":"answered"}}`,
 	})
@@ -467,15 +497,14 @@ func TestDirectTalkReviewerToIdleWorkerReplyInjected(t *testing.T) {
 }
 
 func TestWorkerModelFailureReturnsToLead(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	base := headSHA(t, repo)
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"a"}],"spec":"s"}}`,
 		`{"name":"cv_needs_input","arguments":{"summary":"worker died"}}`,
 	})
-	dead := fakeModel(t, dir, "worker", "exit 3", []string{})
-	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
+	dead := fakeModelIn(t, bin, "worker", "exit 3", []string{})
+	reviewer := fakeModelIn(t, bin, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
 	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: dead, Reviewer: reviewer, TimeoutSeconds: 30}
 	job := baseJob(repo)
@@ -488,47 +517,34 @@ func TestWorkerModelFailureReturnsToLead(t *testing.T) {
 	}
 }
 
-func TestNoChanges(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
-	job := baseJob(repo)
-	job.Base = headSHA(t, repo)
-	job.Branch = "clickvibe/n1"
-	lead := fakeModel(t, dir, "lead", "", []string{`{"name":"cv_no_changes","arguments":{"summary":"already done"}}`})
-	models := protocol.Models{Lead: lead, Worker: []string{"true"}, Reviewer: []string{"true"}, TimeoutSeconds: 30}
-	sink := &memSink{repo: repo}
-	res, err := Run(context.Background(), job, models, dir, sink)
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if res.Status != "no_changes" || res.Summary != "already done" {
-		t.Fatalf("result %+v", res)
-	}
-}
-
 func TestFailedChecksReturnToLead(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	base := headSHA(t, repo)
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"a"}],"spec":"s"}}`,
 		`{"name":"cv_review","arguments":{}}`,
 		`{"name":"cv_needs_input","arguments":{"summary":"checks red"}}`,
 	})
-	worker := fakeModel(t, dir, "worker", `echo x > f.txt`, []string{`{"name":"cv_done","arguments":{"summary":"did it"}}`})
-	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
+	worker := fakeModelIn(t, bin, "worker", `echo x > f.txt`, []string{`{"name":"cv_done","arguments":{"summary":"did it"}}`})
+	reviewer := fakeModelIn(t, bin, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
 	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base
 	job.Branch = "clickvibe/c1"
-	job.Project.Checks = [][]string{{"sh", "-c", "echo checks fail; exit 1"}}
+	job.Project.Checks = [][]string{{"sh", "-c", "echo ok; exit 0"}, {"sh", "-c", "printf 'start%10000s' foo; printf '%s%s' 'build failed at ' 'src/routes.go token=notpublic'; echo 'compiler error' >&2; exit 2"}}
 	res, err := Run(context.Background(), job, models, dir, sink)
 	assertAsked(t, sink, res, err, "checks red")
-	if !sink.hasEvent("check", "fail") {
-		t.Fatalf("check failure not logged: %v", sink.kinds())
+	candidates := eventsOfKind(t, sink, "candidate")
+	if len(candidates) != 1 || candidates[0].Text == "" || candidates[0].Text == base {
+		t.Fatalf("expected new candidate: %v", candidates)
 	}
-	if sink.hasEvent("check", "check 0 (sh -c exit 0) passed") || hasPublish(sink) {
+	for _, want := range []string{candidates[0].Text, "build failed at src/routes.go", "exit status 2", "compiler error"} {
+		if !sink.hasEvent("check", want) {
+			t.Fatalf("lost %q in check evidence: %+v", want, eventsOfKind(t, sink, "check"))
+		}
+	}
+	if sink.hasEvent("check", "notpublic") || sink.hasEvent("check", "check 0 (sh -c exit 0) passed") || hasPublish(sink) {
 		t.Fatalf("fake pass or publish after failed checks")
 	}
 	if _, err := os.Stat(filepath.Join(repo, ".git", "refs", "heads", "clickvibe", "c1")); err == nil {
@@ -551,15 +567,14 @@ func publishes(s *memSink) []protocol.Event {
 }
 
 func TestRefusePublishToProtectedBranch(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	base := headSHA(t, repo)
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"a"}],"spec":"s"}}`,
 		`{"name":"cv_review","arguments":{}}`,
 	})
-	worker := fakeModel(t, dir, "worker", `echo x > f.txt`, []string{`{"name":"cv_done","arguments":{"summary":"did it"}}`})
-	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
+	worker := fakeModelIn(t, bin, "worker", `echo x > f.txt`, []string{`{"name":"cv_done","arguments":{"summary":"did it"}}`})
+	reviewer := fakeModelIn(t, bin, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
 	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
 	job := baseJob(repo)
@@ -685,12 +700,11 @@ func testConflictUnit(t *testing.T, repo string) {
 }
 
 func TestSinkErrorPropagates(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	job := baseJob(repo)
 	job.Base = headSHA(t, repo)
 	job.Branch = "clickvibe/s1"
-	lead := fakeModel(t, dir, "lead", "", []string{`{"name":"cv_no_changes","arguments":{"summary":"x"}}`})
+	lead := fakeModelIn(t, bin, "lead", "", []string{`{"name":"cv_no_changes","arguments":{"summary":"x"}}`})
 	models := protocol.Models{Lead: lead, TimeoutSeconds: 30}
 	sink := &memSink{failOn: 1}
 	_, err := Run(context.Background(), job, models, dir, sink)
@@ -742,17 +756,17 @@ exec sleep 300
 }
 
 func TestBranchGeneratedWhenEmpty(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	base := headSHA(t, repo)
-	lead := fakeModel(t, dir, "lead", "", []string{`{"name":"cv_no_changes","arguments":{"summary":"x"}}`})
+	lead := fakeModelIn(t, bin, "lead", "", []string{`{"name":"cv_no_changes","arguments":{"summary":"already done"}}`})
 	models := protocol.Models{Lead: lead, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base
 	job.Branch = ""
 	sink := &memSink{repo: repo}
-	if _, err := Run(context.Background(), job, models, dir, sink); err != nil {
-		t.Fatalf("Run: %v", err)
+	res, err := Run(t.Context(), job, models, dir, sink)
+	if err != nil || res.Status != "no_changes" || res.Summary != "already done" || hasPublish(sink) {
+		t.Fatalf("unexpected result %+v: %v", res, err)
 	}
 	found := false
 	for _, e := range sink.events {
@@ -766,24 +780,17 @@ func TestBranchGeneratedWhenEmpty(t *testing.T) {
 }
 
 func TestWorkerIDValidation(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
-	base := headSHA(t, repo)
-	lead := fakeModel(t, dir, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"lead","task":"a"},{"id":"review","task":"a"},{"id":"../evil","task":"a"},{"id":"dup","task":"a"},{"id":"dup","task":"b"}],"spec":"s"}}`,
-		`{"name":"cv_needs_input","arguments":{"summary":"bad ids"}}`,
-	})
-	worker := fakeModel(t, dir, "worker", `echo x > f.txt`, []string{`{"name":"cv_done","arguments":{"summary":"should never run"}}`})
-	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
-	sink := &memSink{repo: repo}
-	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
-	job := baseJob(repo)
-	job.Base = base
-	job.Branch = "clickvibe/ids"
-	res, err := Run(context.Background(), job, models, dir, sink)
-	assertAsked(t, sink, res, err, "bad ids")
+	sink := &memSink{}
+	tm := &team{dir: t.TempDir(), sink: sink, inbox: map[string][]msg{}, members: map[string]*member{}}
+	var batch operation
+	for _, id := range []string{"lead", "review", "../evil", "dup", "dup"} {
+		batch.Assignments = append(batch.Assignments, assignment{ID: id, Task: "x"})
+	}
+	if err := tm.assign(t.Context(), batch); err != nil {
+		t.Fatal(err)
+	}
 	for _, bad := range []string{"lead", "review", "../evil", "dup"} {
-		if !sink.hasEvent("note", "rejected worker id") || !sink.hasEvent("note", bad) {
+		if !sink.hasEvent("note", fmt.Sprintf("rejected worker id %q", bad)) {
 			t.Fatalf("rejection of %q not reported to lead", bad)
 		}
 	}
@@ -792,52 +799,19 @@ func TestWorkerIDValidation(t *testing.T) {
 			t.Fatalf("invalid worker was spawned: %+v", e)
 		}
 	}
-	entries, err := os.ReadDir(filepath.Join(dir, "wt"))
-	if err != nil {
-		t.Fatalf("worktree root missing: %v", err)
-	}
-	for _, en := range entries {
-		if !strings.HasPrefix(en.Name(), "lead-") {
-			t.Fatalf("worktree created for invalid assignment: %s", en.Name())
-		}
+
+	if _, err := os.Stat(filepath.Join(tm.dir, "wt")); !os.IsNotExist(err) || len(tm.members) != 0 {
+		t.Fatalf("invalid batch created workers: %v %v", tm.members, err)
 	}
 }
 
 func TestModelLogFullNotTruncatedAndChunked(t *testing.T) {
-	oldChunk := modelLogChunk
-	modelLogChunk = 300
-	defer func() { modelLogChunk = oldChunk }()
-
-	repo := initRepo(t)
-	dir := t.TempDir()
-	base := headSHA(t, repo)
-	lead := fakeModel(t, dir, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"a"}],"spec":"s"}}`,
-		`{"name":"cv_review","arguments":{}}`,
-	})
-	long := strings.Repeat("long plain prose line for the handoff\n", 500)
-	worker := fakeModel(t, dir, "worker",
-		"cat <<'PROSE'\n"+long+"PROSE\necho hi > f.txt",
-		[]string{`{"name":"cv_done","arguments":{"summary":"done"}}`},
-	)
-	want := long + "Completed the tool request\n"
-	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
-	sink := &memSink{repo: repo}
-	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
-	job := baseJob(repo)
-	job.Base = base
-	job.Digest = "dg-log"
-	job.Branch = "clickvibe/log"
-	res, err := Run(context.Background(), job, models, dir, sink)
-	if err != nil {
-		t.Fatalf("Run: %v", err)
+	sink := &memSink{}
+	tm := &team{sink: sink}
+	want := strings.Repeat("x", modelLogChunk) + "end of output"
+	if err := tm.logModel(t.Context(), "api", "worker", "model_out", want); err != nil {
+		t.Fatal(err)
 	}
-	if res.Status != "ready" {
-		t.Fatalf("status %+v", res)
-	}
-
-	sink.mu.Lock()
-	defer sink.mu.Unlock()
 	var got []byte
 	parts := 0
 	for _, e := range sink.events {
@@ -847,80 +821,45 @@ func TestModelLogFullNotTruncatedAndChunked(t *testing.T) {
 		if strings.Contains(e.Text, "…[truncated]") {
 			t.Fatalf("model_out was truncated: %d bytes", len(e.Text))
 		}
-		if e.To != "" {
-			parts++
+		parts++
+		if e.To != fmt.Sprintf("part %d/2", parts) {
+			t.Fatalf("unexpected chunk %q", e.To)
 		}
 		got = append(got, e.Text...)
 	}
 	if string(got) != want {
 		t.Fatalf("model_out not preserved in full: got %d bytes want %d", len(got), len(want))
 	}
-	if parts < 2 {
+	if parts != 2 {
 		t.Fatalf("expected chunked model_out events, got %d parts", parts)
 	}
 }
 
 func TestStaleBranchRefused(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	base := headSHA(t, repo)
 	// an unexpected local branch exists: its head differs from job.Head ("")
 	c2 := commitTree(t, repo, base, "unexpected")
 	if out, err := exec.Command("git", "-C", repo, "update-ref", "refs/heads/clickvibe/stale", c2).CombinedOutput(); err != nil {
 		t.Fatalf("create stale branch: %s", out)
 	}
-	lead := fakeModel(t, dir, "lead", "", []string{`{"name":"cv_no_changes","arguments":{"summary":"x"}}`})
+	lead := fakeModelIn(t, bin, "lead", "", []string{`{"name":"cv_no_changes","arguments":{"summary":"x"}}`})
 	models := protocol.Models{Lead: lead, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base
 	job.Branch = "clickvibe/stale"
-	sink := &memSink{repo: repo}
-	_, err := Run(context.Background(), job, models, dir, sink)
-	if err == nil || !strings.Contains(err.Error(), "stale") {
-		t.Fatalf("expected stale branch refusal, got %v", err)
+	for _, claimed := range []string{"", base} {
+		job.Head = claimed
+		sink := &memSink{repo: repo}
+		_, err := Run(context.Background(), job, models, dir, sink)
+		if err == nil || !strings.Contains(err.Error(), "stale") {
+			t.Fatalf("expected stale branch refusal, got %v", err)
+		}
 	}
 	// the unexpected branch was not touched
 	out, err := exec.Command("git", "-C", repo, "rev-parse", "refs/heads/clickvibe/stale").Output()
 	if err != nil || strings.TrimSpace(string(out)) != c2 {
 		t.Fatalf("stale branch was modified: %v %s", err, out)
-	}
-}
-
-func TestStaleBranchHeadMismatchRefused(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
-	base := headSHA(t, repo)
-	c2 := commitTree(t, repo, base, "second")
-	if out, err := exec.Command("git", "-C", repo, "update-ref", "refs/heads/clickvibe/x", base).CombinedOutput(); err != nil {
-		t.Fatalf("create branch: %s", out)
-	}
-	lead := fakeModel(t, dir, "lead", "", []string{`{"name":"cv_no_changes","arguments":{"summary":"x"}}`})
-	models := protocol.Models{Lead: lead, TimeoutSeconds: 30}
-	job := baseJob(repo)
-	job.Base = base
-	job.Head = c2 // claims the branch is at c2, but it is at base
-	job.Branch = "clickvibe/x"
-	sink := &memSink{repo: repo}
-	_, err := Run(context.Background(), job, models, dir, sink)
-	if err == nil || !strings.Contains(err.Error(), "stale") {
-		t.Fatalf("expected stale branch refusal, got %v", err)
-	}
-}
-
-// TestBoardInvitation keeps the original regression: every role sees the
-// shared-board invitation exactly when the board is enabled, with all five
-// established phrases; with the board off none of them appear.
-func TestBoardInvitation(t *testing.T) {
-	enabled := &team{job: protocol.Job{Board: true}}
-	disabled := &team{}
-	for _, role := range []string{"lead", "worker", "reviewer"} {
-		on := memberInstructions(enabled, &member{id: "m", role: role})
-		off := memberInstructions(disabled, &member{id: "m", role: role})
-		for _, phrase := range []string{"所有项目的 Agent", "没有预设的主题", "由你们自己决定", "cv_board_read", "cv_board_post"} {
-			if !strings.Contains(on, phrase) || strings.Contains(off, phrase) {
-				t.Errorf("%s: expected %q only when the board is enabled", role, phrase)
-			}
-		}
 	}
 }
 
@@ -931,6 +870,16 @@ func TestBoardInvitation(t *testing.T) {
 // reply rounds alike.
 func TestSpecialistBoardInvitation(t *testing.T) {
 	tm := &team{job: protocol.Job{Board: true}, models: protocol.Models{ShellFallback: []string{"/opt/bin/wrapper"}}}
+	disabled := &team{}
+	for _, role := range []string{"lead", "worker", "reviewer"} {
+		on := memberInstructions(tm, &member{id: "m", role: role})
+		off := memberInstructions(disabled, &member{id: "m", role: role})
+		for _, phrase := range []string{"所有项目的 Agent", "没有预设的主题", "由你们自己决定", "cv_board_read", "cv_board_post"} {
+			if !strings.Contains(on, phrase) || strings.Contains(off, phrase) {
+				t.Errorf("%s: expected %q only when the board is enabled", role, phrase)
+			}
+		}
+	}
 	comm := []string{"cv_team", "cv_talk", "cv_inbox", "cv_done"}
 	loaded := map[string][]skill{}
 	memberWith := func(id string, extra ...string) *member {
@@ -999,101 +948,17 @@ func TestSpecialistBoardInvitation(t *testing.T) {
 	}
 }
 
-func TestBoardFailureDoesNotBlock(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
-	base := headSHA(t, repo)
-	lead := fakeModel(t, dir, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"a"}],"spec":"s"}}`,
-		`{"name":"cv_review","arguments":{}}`,
-	})
-	worker := fakeModel(t, dir, "worker", `echo x > f.txt`, []string{`{"name":"cv_board_read","arguments":{"query":"q"}}`, `{"name":"cv_done","arguments":{"summary":"ok"}}`})
-	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
-	sink := &memSink{repo: repo, boardErr: true}
-	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
-	job := baseJob(repo)
-	job.Base = base
-	job.Board = true
-	job.Branch = "clickvibe/b1"
-	res, err := Run(context.Background(), job, models, dir, sink)
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if res.Status != "ready" {
-		t.Fatalf("board failure blocked development: %+v", res)
-	}
-}
-
-func TestReviewerSeesSpecBaseCandidateChecksRoster(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
-	base := headSHA(t, repo)
-	lead := fakeModel(t, dir, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"a"}],"spec":"review spec"}}`,
-		`{"name":"cv_review","arguments":{}}`,
-	})
-	worker := fakeModel(t, dir, "worker", `echo x > f.txt`, []string{"done"})
-	os.WriteFile(worker[0]+".lines", []byte(`{"name":"cv_done","arguments":{"summary":"did it"}}`), 0o644)
-	reviewer := fakeModel(t, dir, "reviewer", "", []string{"ok"})
-	os.WriteFile(reviewer[0]+".lines", []byte(`{"name":"cv_approve","arguments":{"summary":"good"}}`), 0o644)
-	sink := &memSink{repo: repo}
-	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
-	job := baseJob(repo)
-	job.Base = base
-	job.Branch = "clickvibe/ctx"
-	res, err := Run(context.Background(), job, models, dir, sink)
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if res.Status != "ready" {
-		t.Fatalf("status %+v", res)
-	}
-	in, err := os.ReadFile(reviewer[0] + ".lines.in-1.md")
-	if err != nil {
-		t.Fatalf("reviewer stdin missing: %v", err)
-	}
-	text := string(in)
-	if !strings.Contains(text, "Spec: review spec") {
-		t.Fatalf("reviewer must see spec: %s", text)
-	}
-	if !strings.Contains(text, "Original base: "+base) {
-		t.Fatalf("reviewer must see original job.Base %s: %s", base, text)
-	}
-	if !strings.Contains(text, "Candidate: "+res.Head) {
-		t.Fatalf("reviewer must see candidate head: %s", text)
-	}
-	if !strings.Contains(text, "Checks: passed") {
-		t.Fatalf("reviewer must see successful checks: %s", text)
-	}
-	if !strings.Contains(text, "review:reviewer") {
-		t.Fatalf("roster must include reviewer: %s", text)
-	}
-	if !strings.Contains(text, "f.txt") {
-		t.Fatalf("reviewer must see changed paths: %s", text)
-	}
-	var wt string
-	for _, l := range strings.Split(text, "\n") {
-		if s, ok := strings.CutPrefix(l, "Checkout: "); ok {
-			wt = s
-		}
-	}
-	if wt == "" || wt == repo {
-		t.Fatalf("reviewer must see its own checkout, not the original repo: %s", text)
-	}
-}
-
 func TestRepeatedReviewerWaitGoesBackToLead(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	base := headSHA(t, repo)
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"a"}],"spec":"s"}}`,
 		`{"name":"cv_review","arguments":{}}`,
 		`{"name":"cv_review","arguments":{}}`,
 		`{"name":"cv_needs_input","arguments":{"summary":"Lead needs clarification"}}`,
 	})
-	worker := fakeModel(t, dir, "worker", `echo x > f.txt`, []string{`{"name":"cv_done","arguments":{"summary":"did it"}}`})
-	reviewer := fakeModel(t, dir, "reviewer", "", []string{
+	worker := fakeModelIn(t, bin, "worker", `echo x > f.txt`, []string{`{"name":"cv_done","arguments":{"summary":"did it"}}`})
+	reviewer := fakeModelIn(t, bin, "reviewer", "", []string{
 		`{"name":"cv_wait","arguments":{"summary":"hold"}}`,
 		`{"name":"cv_wait","arguments":{"summary":"hold again"}}`,
 	})
@@ -1132,17 +997,16 @@ func TestRepeatedReviewerWaitGoesBackToLead(t *testing.T) {
 }
 
 func TestResumedHeadWithNoChangesNotPublished(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	base := headSHA(t, repo)
 	empty := commitTree(t, repo, base, "empty resume")
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_review","arguments":{}}`,
 		`{"name":"cv_needs_input","arguments":{"summary":"nothing to publish"}}`,
 	})
-	worker := fakeModel(t, dir, "worker", `echo x > f.txt`, []string{"d"})
+	worker := fakeModelIn(t, bin, "worker", `echo x > f.txt`, []string{"d"})
 	os.WriteFile(worker[0]+".lines", []byte(`{"name":"cv_done","arguments":{"summary":"did it"}}`), 0o644)
-	reviewer := fakeModel(t, dir, "reviewer", "", []string{"ok"})
+	reviewer := fakeModelIn(t, bin, "reviewer", "", []string{"ok"})
 	os.WriteFile(reviewer[0]+".lines", []byte(`{"name":"cv_approve","arguments":{"summary":"good"}}`), 0o644)
 	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
@@ -1165,7 +1029,7 @@ func TestRunCmdRedactsSecretsOneLine(t *testing.T) {
 	t.Setenv("CLICKVIBE_KEY", "kv-secret-9")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_, err := runCmd(ctx, []string{"sh", "-c", `echo "tok hunter2secret key kv-secret-9" >&2; exit 3`}, ".", "")
+	_, err := runCmd(ctx, []string{"sh", "-c", `echo "tok hunter2secret key kv-secret-9 Bearer abc123XYZ and password=pw12345" >&2; exit 3`}, ".", "")
 	if err == nil {
 		t.Fatal("expected failure")
 	}
@@ -1173,27 +1037,11 @@ func TestRunCmdRedactsSecretsOneLine(t *testing.T) {
 	if strings.Contains(msg, "hunter2secret") || strings.Contains(msg, "kv-secret-9") {
 		t.Fatalf("secret leaked in cause: %s", msg)
 	}
-	if !strings.Contains(msg, "[redacted]") {
+	if strings.Contains(msg, "abc123XYZ") || strings.Contains(msg, "pw12345") || strings.Count(msg, "[redacted]") < 4 {
 		t.Fatalf("cause not redacted: %s", msg)
 	}
 	if strings.ContainsAny(msg, "\n\r\t") {
 		t.Fatalf("cause is not one line: %q", msg)
-	}
-}
-
-func TestRunCmdRedactsPatternSecrets(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	_, err := runCmd(ctx, []string{"sh", "-c", `echo "auth failed: Bearer abc123XYZ and password=pw12345" >&2; exit 3`}, ".", "")
-	if err == nil {
-		t.Fatal("expected failure")
-	}
-	msg := err.Error()
-	if strings.Contains(msg, "abc123XYZ") || strings.Contains(msg, "pw12345") {
-		t.Fatalf("pattern secret leaked in cause: %s", msg)
-	}
-	if strings.Count(msg, "[redacted]") < 2 {
-		t.Fatalf("both secrets not redacted: %s", msg)
 	}
 }
 
@@ -1213,8 +1061,7 @@ func commitTree(t *testing.T, repo, parent, msg string) string {
 }
 
 func TestLongAgentDiscussion(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	// Keep discussing past the old per-role and per-member caps.
 	discuss := func(count int, actions ...string) []string {
 		lines := make([]string, count)
@@ -1224,12 +1071,12 @@ func TestLongAgentDiscussion(t *testing.T) {
 		return append(lines, actions...)
 	}
 	const review = `{"name":"cv_review","arguments":{}}`
-	lead := fakeModel(t, dir, "lead", "", discuss(40,
+	lead := fakeModelIn(t, bin, "lead", "", discuss(40,
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"add a file"}],"spec":"s"}}`,
 		review, review, review))
-	worker := fakeModel(t, dir, "worker", "echo x > feature.txt", discuss(8,
+	worker := fakeModelIn(t, bin, "worker", "echo x > feature.txt", discuss(8,
 		`{"name":"cv_done","arguments":{"summary":"did it"}}`))
-	reviewer := fakeModel(t, dir, "reviewer", "", discuss(6,
+	reviewer := fakeModelIn(t, bin, "reviewer", "", discuss(6,
 		`{"name":"cv_wait","arguments":{"summary":"hold"}}`,
 		`{"name":"cv_wait","arguments":{"summary":"hold again"}}`,
 		`{"name":"cv_approve","arguments":{"summary":"ok"}}`))
