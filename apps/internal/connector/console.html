@@ -60,6 +60,7 @@
     <button id="tab-board">留言板</button>
     <button id="tab-logs">日志</button>
     <button id="tab-status">运行态</button>
+    <button id="tab-storage">存储与回收</button>
   </nav>
 
   <section id="sec-items" class="active">
@@ -167,6 +168,17 @@
     </div>
   </section>
 
+  <section id="sec-storage">
+    <div class="card">
+      <div class="row">
+        <span id="storage-meta">存储与回收每 30 秒自动刷新。</span>
+        <button class="btn" id="storage-refresh">刷新</button>
+      </div>
+      <div class="banner" id="storage-banner" role="alert"></div>
+      <div id="storage-body"></div>
+    </div>
+  </section>
+
   <section id="sec-logs">
     <div class="card">
       <div class="row">
@@ -191,5 +203,6 @@
 <script src="/snapshot.js" defer></script>
 <script src="/collaboration.js" defer></script>
 <script src="/status.js" defer></script>
+<script src="/storage.js" defer></script>
 </body>
 </html>
