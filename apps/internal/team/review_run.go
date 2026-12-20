@@ -47,6 +47,15 @@ func (t *team) reviewCandidate(ctx context.Context, cand, brief string, carry bo
 		base, digest := t.bindingContext()
 		pub, reasons := protocol.DeliveryReadiness(t.roundsSnapshot(), cand, base, digest)
 		switch {
+		case t.reviewGapFailed():
+			// A record of this claim — the Lead's design reset above all —
+			// never confirmed its write, so the local history cannot say
+			// what the Server holds: the standing approval is neither
+			// carried nor spent on a fresh round. The refusal keeps the
+			// earlier diagnosis standing and retries nothing; the next
+			// claim reads the Server's records back.
+			t.note("lead", fmt.Sprintf("Not carrying the standing approval of %s: a formal record of this claim could not be written and may or may not be recorded — nothing publishes or carries over an unwritten round. Keep the diagnosis above; the next claim reads the Server's review records back.", short(cand)))
+			return protocol.Result{}, false, nil
 		case len(reasons) > 0:
 			t.note("lead", fmt.Sprintf("Not carrying the standing approval of %s: the recorded review history no longer supports delivery on its own (%s). Running checks and independent review.", short(cand), strings.Join(reasons, "; ")))
 		case pub.Round != rec.Round:

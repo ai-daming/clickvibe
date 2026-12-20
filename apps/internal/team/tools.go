@@ -54,7 +54,7 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 					"type": "object", "additionalProperties": false, "required": []string{"severity", "title"},
 					"properties": map[string]any{
 						"id":       map[string]string{"type": "string", "description": "tracker ID of an existing finding; omit for a new one"},
-						"severity": map[string]string{"type": "string", "description": "blocker, suggestion or gap"},
+						"severity": map[string]string{"type": "string", "description": "blocker, suggestion, gap, or reset for a systemic defect — the same business rule failing across entry points, where patching the current case is not the fix"},
 						"title":    map[string]string{"type": "string"},
 						"detail":   map[string]string{"type": "string", "description": "location, trigger, impact, reproduction basis"},
 						"status":   map[string]string{"type": "string", "description": "open, resolved or overturned"},
@@ -90,6 +90,7 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 		add("wait", "Wait for a message or a worker result.")
 		add("integrate", "Refresh the target branch and merge finished work. Select worker IDs, omit integrate for all finished work, or pass [] to sync only.", "integrate?")
 		add("review", "Run checks and independent review, or organize a real review roster. Select finished workers to review now, or omit integrate to wait for all. reviewers invites one or more named reviewers in parallel, and the whole roster is recorded as one atomic invitation event before any session starts, each reviewer with its own member id and independent workspace: kind specialist marks a formal scope review the delivery must satisfy — declare a scope only from the confirmed user request, the project rules, or your own explicit decision to include it in this delivery —, kind consult an advisory opinion that never adds a delivery gate, and an empty kind (or omitting reviewers) is the delivery review that can publish. A roster with no unkinded reviewer records its conclusions but runs no delivery: request a delivery review when the complete candidate should be judged. The same invited reviewer may be re-invited with a different kind for a later review — its expertise stays frozen, its member id can never cross into the worker role, and a formal scope already invited stays in the recorded history until satisfied. object names a shared archived artifact (published through CV_ARTIFACT_DIR) to review instead of the candidate: designs and partial results review without any Git change, bound to the content digest, and never publish — pass integrate [] to review now. Supply or update the plan in spec as needed. After fresh human comments, pass carry=true only when they merely asked about progress and nothing else changed: the standing approval of the unchanged candidate is then repeated without re-running checks or review; with reviewers present the review always runs, and the carry is refused when the recorded history no longer supports delivery on its own — a real change request needs new work and a fresh review.", "integrate?", "summary?", "spec?", "carry?", "object?", "reviewers?")
+		add("reset", "Record a design reset or its progress: when the same business rule fails across entry points and patching the current case is not the fix, open the systematic rework — state the trigger reason, the affected scope and the current progress in summary, and the reset finding itself in findings (severity reset; omit the id for a new finding, restate an existing reset finding by id and keep it open). The record binds the current candidate and blocks every delivery until a formal review settles it; it organizes nobody by itself. Ordinary talk never records one, and the record can never settle the reset it states.", "summary", "findings")
 		add("needs_input", "Ask the human a question on the comment channel. The run pauses here until a human reply arrives. To change the Issue body itself, pass proposed_title and proposed_body (the complete new text) together with the reason in summary; the Server binds the proposal to the current body version and only applies it after the original proposer explicitly accepts it on their channel. Never claim or accept a body change yourself: only the proposer's explicit confirmation entry counts, and ordinary replies or progress questions never authorize it.", "summary", "proposed_title?", "proposed_body?")
 		add("comment", "Post a comment to the human without waiting for a reply.", "message")
 		add("no_changes", "Report that the original target already satisfies the request.", "summary")
@@ -353,6 +354,13 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		// restate it in this session or the next turn. The program-resolved
 		// object digest is locked into the accepted handoff.
 		if err := t.validateReviewHandoff(m, &op); err != nil {
+			return "", err
+		}
+	case "reset":
+		// The Lead's design-reset record is validated at the tool boundary
+		// for the same reason: the diagnosis reaches the Lead's session, and
+		// the record itself is built and persisted when the turn returns.
+		if err := t.validateResetHandoff(&op); err != nil {
 			return "", err
 		}
 	case "review":

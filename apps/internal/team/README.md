@@ -70,7 +70,7 @@ timeouts and cancellation still apply.
 | --- | --- |
 | Every member | `cv_team` lists teammates, `cv_talk` sends a message by ID and `cv_inbox` reads replies. The default Reviewer has ID `review`; reviewers the Lead invites carry their own IDs. |
 | Every member when the board is open | `cv_board_read` searches shared posts, `cv_board_post` publishes one. Sharing is voluntary and never automatic. Details in the Shared board section below. |
-| Lead | `cv_assign`, `cv_stop`, `cv_wait`, `cv_integrate`, `cv_review`, `cv_comment`, `cv_needs_input`, `cv_no_changes`. `cv_review` organizes one review or a whole roster: `reviewers` invites one or more named reviewers in parallel — recorded as one atomic invitation before any session starts — each with its own member ID, independent workspace and optional specialist definition, `kind` marks each conclusion `specialist` (a formal scope the delivery must satisfy; declared only from the confirmed user request, the project rules or the Lead's explicit decision to include it in this delivery) or `consult` (advisory, never adds a gate), and `object` reviews an archived non-code artifact — a design, prototype or report — without any Git change, bound to its content digest, never publishing. |
+| Lead | `cv_assign`, `cv_stop`, `cv_wait`, `cv_integrate`, `cv_review`, `cv_reset`, `cv_comment`, `cv_needs_input`, `cv_no_changes`. `cv_review` organizes one review or a whole roster: `reviewers` invites one or more named reviewers in parallel — recorded as one atomic invitation before any session starts — each with its own member ID, independent workspace and optional specialist definition, `kind` marks each conclusion `specialist` (a formal scope the delivery must satisfy; declared only from the confirmed user request, the project rules or the Lead's explicit decision to include it in this delivery) or `consult` (advisory, never adds a gate), and `object` reviews an archived non-code artifact — a design, prototype or report — without any Git change, bound to its content digest, never publishing. `cv_reset` records a design reset or its progress when the same business rule fails across entry points: it states the trigger reason, affected scope and current progress, binds the current candidate without fabricating any commit, and blocks every delivery until a formal review settles it; ordinary talk never records one, and the record itself never settles the reset. An allowlist may narrow `cv_reset` away from a Lead like the board tools; the role text and the standing-reset view then stop naming it. |
 | Worker | `cv_done` returns results and evidence. The harness collects commits. |
 | Reviewer | `cv_approve`, `cv_changes`, `cv_wait` apply to the inspected candidate. All three accept the structured review fields described below; a minimal decision may carry only the summary. |
 
@@ -131,7 +131,8 @@ The delivery decision is one shared rule, recomputed by the Team from the
 recorded history and recomputed again by the Server at submission: the latest
 delivery-kind conclusion must approve the complete candidate, every invited
 delivery reviewer of the standing batch must have concluded (a missing vote
-blocks and is named), and no formal blocker or evidence gap may stay open. A
+blocks and is named), and no formal blocker, evidence gap or unsettled design
+reset may stay open. A
 specialist approval recorded after the delivery approval does not stand in
 the way; a specialist blocker does; any valid blocker survives every other
 reviewer's approval, and an independent re-review can retire it only by
@@ -143,6 +144,28 @@ approval must answer. The console's read-only `GET /api/logs/review` with
 the readiness verdict, every blocking reason and the publishing round —
 and a pure consult, specialist or object invitation never displaces the
 candidate that approval would publish.
+
+A design reset organizes the rework around a systemic defect without ever
+expanding the authorized scope: a reviewer raises the `reset` finding, the
+Lead can also open or restate the rework with `cv_reset` — needing neither a
+fixed round count nor repeated failures — and then re-divides the work
+freely; a business-scope change or a new authorization still follows the
+project's existing rules. Only a formal review settles a reset: the
+complete candidate's delivery review, or a formally delegated specialist
+recheck stating the scope it actually covered — a consult conclusion, a
+partial object pass and the Lead's record never lift one, and the original
+raiser need not return, since any independent formal review settles or
+overturns with its own round's basis. Inside one invited batch the unit
+replays together: a reviewer restating the reset open stands over a
+co-member's settlement, and Lead progress recorded after an invitation
+disqualifies settlement conclusions that never saw it, while an independent
+re-review that judged the progress itself settles on top as before. A
+settlement binds exactly the candidate and issue version its review judged:
+reworked work or an adopted body change expires it, the reset returns under
+its original tracker ID to the next reviewer, and a fresh settlement
+restores delivery. A standing reset survives approvals, absent or withdrawn
+reviewers, restarts and new claims, and lifting it is still not an approval —
+the delivery gate keeps applying to the complete candidate.
 
 ### Formal review records
 
@@ -158,13 +181,15 @@ definition (`reviewer_default.md` by default; a bound specialist replaces it
 wholesale) — the tools and records above never prescribe a review method.
 
 A finding carries a severity — `blocker` (must be resolved before approval),
-`suggestion` (non-blocking), `gap` (cannot be judged for missing evidence) — a
+`suggestion` (non-blocking), `gap` (cannot be judged for missing evidence),
+`reset` (a systemic defect: the same business rule failing across entry
+points, where patching the current case is not the fix) — a
 title, an optional detail, and, when re-judging, a `status` and the `basis`
 behind it. New findings get their tracker ID (`F1`, `F2`, …) from the program;
 a later reviewer references an existing ID to state what became of it:
 `resolved` or `overturned` always with this round's basis, and a finding nobody
 mentions stays open. The severity a finding was first recorded with stays: an
-approval is refused while an open blocker or gap — replayed from the recorded
+approval is refused while an open blocker, gap or design reset — replayed from the recorded
 history plus this round's own judgments — is not resolved or overturned with
 this round's basis, so silence never becomes a silent approval and restating a
 blocker as a lesser severity never closes it. A handoff is refused outright for
@@ -180,7 +205,12 @@ never publish the candidate.
 
 Each conclusion is also pushed to the Server while the run continues
 (`/api/v1/exec/review` under the live claim), so an interrupted run never loses
-what a reviewer already concluded. The Server accepts only the next
+what a reviewer already concluded. The Lead's design-reset record
+(`decision: reset`) rides the same endpoint and the same rules — a
+consecutive, append-only round that states the reset finding and no verdict,
+with the built-in lead member as its only identity; a Server without the
+record contract refuses the unknown decision outright instead of misreading
+it. The Server accepts only the next
 consecutive round of the recorded history, validates an approval against the
 same finding replay the Team uses, and keeps history append-only: the claim's
 own exact tail re-submitted is an idempotent duplicate (the retry path for an

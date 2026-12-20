@@ -36,6 +36,35 @@ func TestDefaultProfessionalSections(t *testing.T) {
 	}
 }
 
+// TestNarrowedLeadResetPrompt: a full Lead keeps the design-reset paragraph,
+// while a Lead whose allowlist narrows cv_reset away — an allowlist written
+// before the tool existed binds unchanged — is never told the tool exists:
+// no reset paragraph, no cv_reset mention, every other formal handoff kept.
+func TestNarrowedLeadResetPrompt(t *testing.T) {
+	full := memberInstructions(&team{}, &member{id: "lead", role: "lead"})
+	if !strings.Contains(full, "cv_reset") || !strings.Contains(full, "系统性返工") {
+		t.Fatal("a full Lead keeps the design-reset paragraph", full)
+	}
+	allow := []string{"cv_team", "cv_talk", "cv_inbox", "cv_assign", "cv_stop", "cv_wait",
+		"cv_integrate", "cv_review", "cv_needs_input", "cv_comment", "cv_no_changes"}
+	sp, err := bindSpecialist(p.Models{Specialists: []p.Specialist{{ID: "narrow-lead", Tools: allow}}}, "narrow-lead", map[string][]skill{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkRoleTools("lead", &sp); err != nil {
+		t.Fatal("the pre-reset allowlist keeps binding for the lead role:", err)
+	}
+	narrow := memberInstructions(&team{}, &member{id: "lead", role: "lead", prof: &sp})
+	if strings.Contains(narrow, "cv_reset") {
+		t.Fatalf("a narrowed Lead must not be told cv_reset is available: %s", narrow)
+	}
+	for _, kept := range []string{"cv_integrate", "cv_review", "cv_needs_input"} {
+		if !strings.Contains(narrow, kept) {
+			t.Fatalf("the narrowed Lead keeps its other formal handoffs (%s): %s", kept, narrow)
+		}
+	}
+}
+
 func TestSpecialistSectionReplacesDefaultAndCarriesSkills(t *testing.T) {
 	skillDir := filepath.Join(t.TempDir(), "host-skills")
 	path := filepath.Join(skillDir, "design-checklist.md")

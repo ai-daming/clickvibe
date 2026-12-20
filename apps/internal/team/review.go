@@ -36,14 +36,19 @@ func openFindings(rounds []protocol.Review) []protocol.Finding {
 // tracked and cannot restate the severity a finding was recorded with, a
 // new finding enters open, a non-code object must resolve to exactly one
 // archived content, and an object-only review is held to its bound object.
-// A full approval must answer for every open formal blocker and evidence
-// gap after this round's own judgments — silence never closes a finding, a
-// restated severity never downgrades one. Findings first recorded in
-// consult rounds are advisory: they stay in the history but never gate, so
-// an approval need not answer them, and a consult round is never gated at
-// all — inviting one must not add a delivery gate. An approval naming an
-// object is a partial pass: it is recorded, never published, so it is not
-// gated by the candidate's open findings.
+// A full approval must answer every open finding its review kind must
+// answer after this round's own judgments — silence never closes a finding,
+// a restated severity never downgrades one, and a design reset binds the
+// complete-candidate delivery review. A conclusion claiming a design reset
+// settled is held to the settlement contract here, so a consult, a partial
+// object pass and a specialist without its delegation or covered scope
+// restate the handoff in this session instead of failing at record build.
+// Findings first recorded in consult rounds are advisory: they stay in the
+// history but never gate, so an approval need not answer them, and a
+// consult round is never gated at all — inviting one must not add a
+// delivery gate. An approval naming an object is a partial pass: it is
+// recorded, never published, so it is not gated by the candidate's open
+// findings.
 func (t *team) validateReviewHandoff(m *member, op *operation) error {
 	// An invited reviewer judges its invitation-time snapshot: the tracked
 	// findings, the severity bindings and the approval gate all read the
@@ -102,10 +107,24 @@ func (t *team) validateReviewHandoff(m *member, op *operation) error {
 			return fmt.Errorf("a new finding enters the tracker open; state its id to judge one the history holds: %q", f.Title)
 		}
 	}
-	if op.Action != "approve" || op.Object != "" || m.kind == protocol.KindConsult {
+	// A design reset is settled only by a formal review — the same shared
+	// shape judgment the record contract and the settlement replay run, so
+	// a consult, a partial object pass and a specialist without its
+	// delegation or covered scope restate the handoff in this session
+	// instead of failing at record build.
+	for i := range op.Findings {
+		f := op.Findings[i]
+		if f.Severity != protocol.SeverityReset || (f.Status != protocol.StatusResolved && f.Status != protocol.StatusOverturned) {
+			continue
+		}
+		if msg := protocol.SettleResetRefusal(m.kind, op.Object, m.assigned, op.Scope); msg != "" {
+			return fmt.Errorf("finding %q: %s", f.ID, msg)
+		}
+	}
+	if op.Action != "approve" {
 		return nil
 	}
-	if open := protocol.UnresolvedGating(rounds, op.Findings); len(open) > 0 {
+	if open := protocol.UnresolvedForReview(m.kind, op.Object, rounds, op.Findings); len(open) > 0 {
 		return fmt.Errorf("approval over unresolved findings %s: state each one's fate — resolved or overturned with this round's basis", protocol.FormatFindings(open))
 	}
 	return nil
@@ -274,6 +293,23 @@ func renderRound(r protocol.Review) string {
 		}
 		return b.String()
 	}
+	if r.Decision == protocol.DecisionReset {
+		fmt.Fprintf(&b, "Round %d — design reset by the Lead", r.Round)
+		if r.Head != "" {
+			fmt.Fprintf(&b, ", candidate %s", short(r.Head))
+		}
+		if r.Base != "" {
+			fmt.Fprintf(&b, ", baseline %s", short(r.Base))
+		}
+		if r.Digest != "" {
+			fmt.Fprintf(&b, ", issue version %s", short(r.Digest))
+		}
+		b.WriteString("\n")
+		writeFindings(&b, r.Findings)
+		fmt.Fprintf(&b, "Trigger, scope and progress: %s\n", cutText(r.Message, 800))
+		b.WriteString("This record opens or maintains the reset; it never settles one. The reset blocks every delivery until a formal review — the complete candidate's delivery review or a formally delegated specialist recheck — resolves or overturns the finding with its own basis.\n")
+		return b.String()
+	}
 	kind := ""
 	if r.Kind != "" {
 		kind = " [" + r.Kind + "]"
@@ -304,25 +340,31 @@ func renderRound(r protocol.Review) string {
 			fmt.Fprintf(&b, "%s: %s\n", pair[0], cutText(pair[1], 800))
 		}
 	}
-	for _, f := range r.Findings {
-		fmt.Fprintf(&b, "- %s (%s", f.ID, f.Severity)
-		if f.Status != "" && f.Status != protocol.StatusOpen {
-			fmt.Fprintf(&b, ", %s", f.Status)
-		} else {
-			b.WriteString(", open")
-		}
-		fmt.Fprintf(&b, "): %s\n", f.Title)
-		if f.Detail != "" {
-			fmt.Fprintf(&b, "  detail: %s\n", cutText(f.Detail, 400))
-		}
-		if f.Basis != "" {
-			fmt.Fprintf(&b, "  basis: %s\n", cutText(f.Basis, 400))
-		}
-	}
+	writeFindings(&b, r.Findings)
 	if r.Message != "" {
 		fmt.Fprintf(&b, "Conclusion: %s\n", cutText(r.Message, 800))
 	}
 	return b.String()
+}
+
+// writeFindings renders one record's findings for the prompts: the tracker
+// ID and severity, the latest judgment, and the detail and basis behind it.
+func writeFindings(b *strings.Builder, fs []protocol.Finding) {
+	for _, f := range fs {
+		fmt.Fprintf(b, "- %s (%s", f.ID, f.Severity)
+		if f.Status != "" && f.Status != protocol.StatusOpen {
+			fmt.Fprintf(b, ", %s", f.Status)
+		} else {
+			b.WriteString(", open")
+		}
+		fmt.Fprintf(b, "): %s\n", f.Title)
+		if f.Detail != "" {
+			fmt.Fprintf(b, "  detail: %s\n", cutText(f.Detail, 400))
+		}
+		if f.Basis != "" {
+			fmt.Fprintf(b, "  basis: %s\n", cutText(f.Basis, 400))
+		}
+	}
 }
 
 func renderObject(r protocol.Review) string {
@@ -374,10 +416,11 @@ func (t *team) reviewHistory(view []protocol.Review) string {
 // previousFindings renders the tracked findings for the Reviewer: each
 // formal finding's latest state and the basis behind it, with what a
 // re-review must state about each one — and the advisory consult findings
-// separately, clearly marked as context that never gates. A reviewer
-// session passes its own invitation-time snapshot; a nil view reads the
-// live history.
-func (t *team) previousFindings(view []protocol.Review) string {
+// separately, clearly marked as context that never gates. cand binds the
+// settled design resets that no longer apply to the candidate under review;
+// an object review passes none. A reviewer session passes its own
+// invitation-time snapshot; a nil view reads the live history.
+func (t *team) previousFindings(view []protocol.Review, cand string) string {
 	rounds := view
 	if rounds == nil {
 		t.mu.Lock()
@@ -393,7 +436,7 @@ func (t *team) previousFindings(view []protocol.Review) string {
 			ids = append(ids, id)
 		}
 		protocol.SortFindingIDs(ids)
-		b.WriteString("# Previous findings\n\nThese findings are tracked across rounds. Re-judge each one on this candidate: reference it by ID with status open, resolved or overturned and this round's basis. A finding you do not mention stays open. An approval must answer for every open blocker and evidence gap.\n\n")
+		b.WriteString("# Previous findings\n\nThese findings are tracked across rounds. Re-judge each one on this candidate: reference it by ID with status open, resolved or overturned and this round's basis. A finding you do not mention stays open. An approval of the complete candidate must answer for every open blocker, evidence gap and design reset; a specialist approval answers its own formal scope.\n\n")
 		for _, id := range ids {
 			f := formal[id]
 			fmt.Fprintf(&b, "- %s (%s, %s): %s\n", f.ID, f.Severity, f.Status, f.Title)
@@ -423,6 +466,11 @@ func (t *team) previousFindings(view []protocol.Review) string {
 			if f.Detail != "" {
 				fmt.Fprintf(&b, "  detail: %s\n", cutText(f.Detail, 400))
 			}
+		}
+	}
+	if cand != "" {
+		if sec := t.staleResets(rounds, cand); sec != "" {
+			b.WriteString("\n" + sec)
 		}
 	}
 	if b.Len() == 0 {

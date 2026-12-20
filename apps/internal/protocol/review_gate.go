@@ -59,14 +59,97 @@ func Gating(rounds []Review) []Review {
 }
 
 // UnresolvedGating replays the gating history, applies this round's own
-// judgments on top, and returns every blocker or evidence gap whose
-// replayed judgment is still open. Consult rounds never enter the replay:
-// their findings stay advisory in the history, a consult judgment can never
-// close a formal finding, and a consult approval is not gated at all. A
-// formal round that restates a consult-origin finding asserts it formally,
-// and from that round on it gates like any formal finding.
+// judgments on top, and returns every blocker, evidence gap or design reset
+// whose replayed judgment is still open. Consult rounds never enter the
+// replay: their findings stay advisory in the history, a consult judgment
+// can never close a formal finding, and a consult approval is not gated at
+// all. A formal round that restates a consult-origin finding asserts it
+// formally, and from that round on it gates like any formal finding.
 func UnresolvedGating(rounds []Review, stated []Finding) []Finding {
-	return UnresolvedFindings(Gating(rounds), stated)
+	return UnresolvedForReview("", "", rounds, stated)
+}
+
+// gatesApproval is the one severity rule by review kind: whether an
+// approval of this kind must settle a finding of this severity to stand.
+// A blocker or an evidence gap binds every formal approval; a design reset
+// binds only the complete-candidate delivery review — a specialist approves
+// its own scope and is never required to adjudicate another reviewer's
+// systemic finding, though a formally delegated recheck may settle one.
+// Consult conclusions and partial object passes gate on nothing at all.
+func gatesApproval(kind, severity string) bool {
+	switch severity {
+	case SeverityBlocker, SeverityGap:
+		return true
+	case SeverityReset:
+		return kind == ""
+	}
+	return false
+}
+
+// UnresolvedForReview is the shared rule the Server and the Team gate
+// approvals with: it replays the recorded history, applies this round's own
+// judgments on top, and returns the open findings an approving record of
+// this review kind must answer — a consult conclusion gates on nothing, a
+// partial pass of an object never gates the candidate, a formal specialist
+// answers the snapshot's open blockers and evidence gaps, and the
+// complete-candidate delivery review answers every open blocker, gap and
+// design reset. Stating a known finding as still open keeps it unresolved:
+// only resolved or overturned with this round's basis closes it, and a
+// restated severity never downgrades the original one. Suggestions never
+// appear; they do not block.
+func UnresolvedForReview(kind, object string, rounds []Review, stated []Finding) []Finding {
+	if kind == KindConsult || object != "" {
+		return nil
+	}
+	state := ReplayFindings(Gating(rounds))
+	for i, f := range stated {
+		key := f.ID
+		if key == "" {
+			key = fmt.Sprintf("\x00new%d", i)
+		}
+		applyJudgment(state, key, f)
+	}
+	ids := make([]string, 0, len(state))
+	for id := range state {
+		ids = append(ids, id)
+	}
+	SortFindingIDs(ids)
+	var open []Finding
+	for _, id := range ids {
+		f := state[id]
+		if f.Status == StatusOpen && gatesApproval(kind, f.Severity) {
+			open = append(open, f)
+		}
+	}
+	return open
+}
+
+// replayUnits walks the recorded history one review unit at a time, in
+// order: a default conclusion and a design-reset record are a unit of
+// their own, the conclusions answering one invitation arrive together as
+// one unit, and invitation events organize the review without judging it,
+// so they yield no unit. Both replays — the finding tracker and the reset
+// settlements — share this walker, so they read one history the same way.
+func replayUnits(rounds []Review, apply func([]Review)) {
+	applied := map[int]bool{}
+	for i := range rounds {
+		r := rounds[i]
+		switch {
+		case r.Decision == DecisionInvite:
+			// An invitation organizes; it never judges.
+		case r.Invite == 0:
+			apply([]Review{r})
+		case !applied[r.Invite]:
+			applied[r.Invite] = true
+			var rs []Review
+			for j := i; j < len(rounds); j++ {
+				if rounds[j].Invite == r.Invite {
+					rs = append(rs, rounds[j])
+				}
+			}
+			apply(rs)
+		}
+	}
 }
 
 // ReplayFindings reconstructs the finding tracker from a round history:
@@ -85,53 +168,37 @@ func UnresolvedGating(rounds []Review, stated []Finding) []Finding {
 // the replay.
 func ReplayFindings(rounds []Review) map[string]Finding {
 	state := map[string]Finding{}
-	applied := map[int]bool{}
-	applyUnit := func(rs []Review) {
-		opens := map[string]Finding{}
-		for _, r := range rs {
-			for _, f := range r.Findings {
-				if f.ID == "" {
-					continue
-				}
-				if f.Status == "" || f.Status == StatusOpen {
-					opens[f.ID] = f
-				}
-				applyJudgment(state, f.ID, f)
-			}
-		}
-		for id, f := range opens {
-			if cur, ok := state[id]; ok && cur.Status != StatusOpen {
-				// The unit disagreed about this finding: the open judgment
-				// stands over the same-unit retirement, with the open
-				// judgment's own wording and basis.
-				open := f
-				open.Status = StatusOpen
-				state[id] = open
-			}
-		}
-	}
-	for i := range rounds {
-		r := rounds[i]
-		switch {
-		case r.Decision == DecisionInvite:
-			// An invitation organizes; it never judges.
-		case r.Invite == 0:
-			applyUnit([]Review{r})
-		case !applied[r.Invite]:
-			applied[r.Invite] = true
-			var rs []Review
-			for j := i; j < len(rounds); j++ {
-				if rounds[j].Invite == r.Invite {
-					rs = append(rs, rounds[j])
-				}
-			}
-			applyUnit(rs)
-		}
-	}
+	replayUnits(rounds, func(rs []Review) { applyUnit(state, rs) })
 	return state
 }
 
-// applyJudgment is the one update rule both replays share: a finding whose
+// applyUnit applies one review unit's judgments to the tracker: every
+// stated judgment updates its finding, and a disagreement inside the unit —
+// one member stating the finding open while another retires it — keeps the
+// finding open, with the open judgment's own wording and basis.
+func applyUnit(state map[string]Finding, rs []Review) {
+	opens := map[string]Finding{}
+	for _, r := range rs {
+		for _, f := range r.Findings {
+			if f.ID == "" {
+				continue
+			}
+			if f.Status == "" || f.Status == StatusOpen {
+				opens[f.ID] = f
+			}
+			applyJudgment(state, f.ID, f)
+		}
+	}
+	for id, f := range opens {
+		if cur, ok := state[id]; ok && cur.Status != StatusOpen {
+			open := f
+			open.Status = StatusOpen
+			state[id] = open
+		}
+	}
+}
+
+// applyJudgment is the finding tracker's update rule: a finding whose
 // judgment was never recorded enters the tracker open, and a later judgment
 // carries the same finding forward, updating only what this round stated.
 // The severity the finding was first recorded with never changes, so no
@@ -163,36 +230,12 @@ func applyJudgment(state map[string]Finding, key string, f Finding) {
 	state[key] = next
 }
 
-// UnresolvedFindings replays the recorded rounds, applies this round's own
-// judgments on top — a stated reference carries its finding forward, a new
-// finding enters the tracker — and returns every blocker or evidence gap
-// whose replayed judgment is still open, sorted by tracker ID. Stating a
-// known finding as still open keeps it unresolved: only resolved or
-// overturned with this round's basis closes it, and a restated severity
-// never downgrades the original one. Suggestions never appear; they do not
-// block.
+// UnresolvedFindings replays the gating rounds and returns every blocker,
+// evidence gap or design reset whose replayed judgment is still open,
+// sorted by tracker ID — the complete-candidate gate the delivery rule
+// replays.
 func UnresolvedFindings(rounds []Review, stated []Finding) []Finding {
-	state := ReplayFindings(rounds)
-	for i, f := range stated {
-		key := f.ID
-		if key == "" {
-			key = fmt.Sprintf("\x00new%d", i)
-		}
-		applyJudgment(state, key, f)
-	}
-	ids := make([]string, 0, len(state))
-	for id := range state {
-		ids = append(ids, id)
-	}
-	SortFindingIDs(ids)
-	var open []Finding
-	for _, id := range ids {
-		f := state[id]
-		if f.Status == StatusOpen && (f.Severity == SeverityBlocker || f.Severity == SeverityGap) {
-			open = append(open, f)
-		}
-	}
-	return open
+	return UnresolvedForReview("", "", rounds, stated)
 }
 
 // ValidateFindingRefs checks that every finding reference names an ID the
@@ -321,6 +364,14 @@ func InvitedDelivery(inv *Review) []string {
 //   - no formal blocker or evidence gap may remain open; a same-unit
 //     disagreement keeps the finding open until an independent re-review
 //     resolves or overturns it with basis.
+//   - no design reset may stand unsettled on the candidate being delivered.
+//     A reset — a formal review's reset finding or the Lead's reset record —
+//     blocks every delivery and is never silenced by other reviewers'
+//     approvals; only a formal review settles it — the complete candidate's
+//     delivery review, or a formally delegated specialist recheck with this
+//     round's basis — and the settlement binds exactly the candidate and
+//     issue version that review judged, so reworked work needs a fresh
+//     settlement of its own.
 //
 // Consult conclusions never appear in this rule. The returned reasons name
 // what blocks; nil means the history supports publishing pub.
@@ -330,7 +381,7 @@ func DeliveryReadiness(rounds []Review, head, base, digest string) (Review, []st
 	for i := range rounds {
 		r := rounds[i]
 		switch {
-		case r.Kind == "" && r.Decision != DecisionInvite:
+		case r.Kind == "" && r.Decision != DecisionInvite && r.Decision != DecisionReset:
 			last, found = r, true
 		case r.Decision == DecisionInvite && len(InvitedDelivery(&r)) > 0:
 			last, found = r, true
@@ -399,6 +450,10 @@ func DeliveryReadiness(rounds []Review, head, base, digest string) (Review, []st
 	reasons = append(reasons, unmetScopes(rounds, head, base, digest)...)
 	if open := UnresolvedGating(rounds, nil); len(open) > 0 {
 		reasons = append(reasons, fmt.Sprintf("unresolved findings %s", FormatFindings(open)))
+	}
+	if stale := UnsettledResets(rounds, head, base, digest); len(stale) > 0 {
+		reasons = append(reasons, fmt.Sprintf("the design reset %s stands unsettled on the candidate being delivered (%s on %s at %s): a settlement applies only on the candidate the settling review bound, so a formal review — of the complete candidate or a formally delegated specialist recheck — settles it here",
+			FormatFindings(stale), shortSHA(head), shortSHA(base), shortSHA(digest)))
 	}
 	if len(reasons) > 0 {
 		return Review{}, reasons

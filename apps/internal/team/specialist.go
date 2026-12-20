@@ -245,6 +245,12 @@ func checkRoleTools(role string, sp *specialist) error {
 		}
 	}
 	for _, d := range toolsFor(role, false, false) {
+		// The Lead's design-reset record stays narrowable like the board
+		// tools: an allowlist written before it keeps binding unchanged, and
+		// a narrowed Lead can still run every other formal handoff.
+		if d.Name == "cv_reset" {
+			continue
+		}
 		if !slices.Contains(sp.def.Tools, d.Name) {
 			return fmt.Errorf("specialist %q would remove %s, which the %s role needs for communication or formal delivery", sp.def.ID, d.Name, role)
 		}
@@ -315,13 +321,15 @@ func (t *team) logIdentity(ctx context.Context, m *member) error {
 
 // defaultVersion content-hashes a role's built-in guidance and its actual
 // command, so archived profile events attribute default-role rounds to the
-// exact guidance and model in force. Commands are never printed.
+// exact guidance and model in force. The full-permission role toolset keys
+// the text, matching the unbound member that runs it. Commands are never
+// printed.
 func defaultVersion(role string, argv []string) string {
 	b, err := json.Marshal(struct {
 		Role    string   `json:"role"`
 		Text    string   `json:"text"`
 		Command []string `json:"command,omitempty"`
-	}{role, instructions(role) + defaultSection(role), argv})
+	}{role, instructions(role, toolNames(toolsFor(role, true, false))) + defaultSection(role), argv})
 	if err != nil {
 		return "unknown"
 	}
