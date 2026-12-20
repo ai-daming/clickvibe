@@ -300,3 +300,120 @@ func TestTrimNotesStatFailure(t *testing.T) {
 		t.Fatalf("the cache path must not leak into the note: %q", joined)
 	}
 }
+
+// A claim's session record file is only a fact when it is a plain,
+// readable, well-formed file: a symlinked file is never read through its
+// link, a FIFO never blocks, an unreadable or corrupt file with mixed bad
+// lines counts as live, and the note never discloses the claim's path.
+func TestTrimSkipsSuspiciousSessionFiles(t *testing.T) {
+	t.Setenv("GOCACHE", "")
+	old := time.Now().Add(-2 * time.Hour)
+	dead := p.FormatSessionRecord(999999, "gone")
+	live := p.FormatSessionRecord(syscall.Getpgrp(), "started-marker")
+	var notes []string
+	note := func(s string) { notes = append(notes, s) }
+
+	// Each sample runs in its own runtime, so no claim can colour another
+	// sample's verdict; a busy sample must produce a redacted diagnostic.
+	sample := func(name, record string) string {
+		t.Helper()
+		runtime := t.TempDir()
+		claim := filepath.Join(runtime, name)
+		if err := os.MkdirAll(claim, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(claim, "spool.lock"), []byte(""), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if record != "" {
+			if err := os.WriteFile(filepath.Join(claim, p.SessionsFile), []byte(record), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return runtime
+	}
+	ageClaim := func(runtime, name string) {
+		t.Helper()
+		if err := os.Chtimes(filepath.Join(runtime, name), old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expectBusy := func(runtime string, why string) {
+		t.Helper()
+		notes = nil
+		cfg := Config{Runtime: runtime, GoBuildCache: filepath.Join(t.TempDir(), "c")}
+		if !cacheInUseWith(cfg, time.Now(), note, func(int) (string, error) { return "started-marker", nil }) {
+			t.Fatalf("%s must keep the cache busy", why)
+		}
+		if len(notes) == 0 {
+			t.Fatalf("%s must produce a diagnostic", why)
+		}
+		for _, n := range notes {
+			if strings.Contains(n, runtime) {
+				t.Fatalf("%s: the note must not disclose the claim path: %q", why, n)
+			}
+		}
+	}
+	start := func(int) (string, error) { return "started-marker", nil }
+
+	// A symlinked sessions file: the link is never followed, so the dead
+	// group recorded inside the target is never trusted as quiet evidence,
+	// and the claim counts as busy.
+	linkRuntime := sample(strings.Repeat("ef", 24), "")
+	target := filepath.Join(linkRuntime, "target", "sessions")
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte(dead), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	claim := filepath.Join(linkRuntime, strings.Repeat("ef", 24))
+	if err := os.Symlink(target, filepath.Join(claim, p.SessionsFile)); err != nil {
+		t.Fatal(err)
+	}
+	ageClaim(linkRuntime, strings.Repeat("ef", 24))
+	expectBusy(linkRuntime, "a symlinked sessions file")
+
+	// A FIFO where the sessions file belongs must be refused without
+	// ever being opened for reading — this sample only runs once the
+	// implementation Lstats before opening, or it would block here.
+	fifoRuntime := sample(strings.Repeat("ab", 24), "")
+	if err := syscall.Mkfifo(filepath.Join(fifoRuntime, strings.Repeat("ab", 24), p.SessionsFile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ageClaim(fifoRuntime, strings.Repeat("ab", 24))
+	expectBusy(fifoRuntime, "a FIFO sessions file")
+
+	// A corrupt file mixing bad lines into the record format is not a
+	// trusted fact: the claim counts as busy.
+	corruptRuntime := sample(strings.Repeat("cd", 24), "pgid not-a-number x\npgid 99999 y\njunk line\n"+live)
+	ageClaim(corruptRuntime, strings.Repeat("cd", 24))
+	expectBusy(corruptRuntime, "a corrupt sessions file")
+
+	// A record whose start marker is empty is not a verifiable fact.
+	emptyRuntime := sample(strings.Repeat("34", 24), "pgid 999999 \n")
+	ageClaim(emptyRuntime, strings.Repeat("34", 24))
+	expectBusy(emptyRuntime, "an empty start marker")
+
+	// A torn file without its trailing newline is not a trusted fact.
+	tornRuntime := sample(strings.Repeat("56", 24), strings.TrimSuffix(live, "\n"))
+	ageClaim(tornRuntime, strings.Repeat("56", 24))
+	expectBusy(tornRuntime, "a torn sessions file")
+
+	// A well-formed record naming a dead group keeps the trim running:
+	// the conservative rule must not freeze every claim.
+	deadRuntime := sample(strings.Repeat("12", 24), dead)
+	ageClaim(deadRuntime, strings.Repeat("12", 24))
+	notes = nil
+	cfg := Config{Runtime: deadRuntime, GoBuildCache: filepath.Join(t.TempDir(), "c")}
+	if cacheInUseWith(cfg, time.Now(), note, start) {
+		t.Fatal("a well-formed record of a dead group must not keep the cache busy")
+	}
+
+	// No note may disclose a claim directory's path.
+	for _, n := range notes {
+		if strings.Contains(n, deadRuntime) {
+			t.Fatalf("the note must not disclose the claim path: %q", n)
+		}
+	}
+}

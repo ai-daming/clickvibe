@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -152,20 +153,66 @@ func cacheInUseWith(c Config, now time.Time, note func(string), start func(int) 
 	return false
 }
 
+// sessionRecordLimit bounds how much of a sessions file is ever read: a
+// runaway or foreign file never turns a skip decision into an unbounded read.
+const sessionRecordLimit = 1 << 20
+
 // straySessionsLive reports whether a dead claim's recorded session groups
 // still hold live processes — the sweep's session facts, reused so a stray
-// builder outliving its team keeps the cache shielded. An unreadable or
-// torn record counts as live: the trim never runs on unverifiable facts.
+// builder outliving its team keeps the cache shielded. The file is Lstat'ed
+// first: a symlink is never followed, a FIFO or any other special file is
+// never opened, and only a plain, complete, well-formed record file counts
+// as a fact. Anything else — unreadable, torn, missing its trailing newline,
+// carrying bad lines or records without a start marker — counts as live: the
+// trim never runs on unverifiable facts. Only ENOENT proves quiet.
 func straySessionsLive(dir, label string, note func(string), start func(int) (string, error)) bool {
-	data, err := os.ReadFile(filepath.Join(dir, p.SessionsFile))
+	path := filepath.Join(dir, p.SessionsFile)
+	fi, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return false
 	}
 	if err != nil {
-		note(p.Diagnostic(fmt.Sprintf("go build cache skip: %s session log unreadable: %s", label, oneLineString(err.Error()))))
+		note(p.Diagnostic(fmt.Sprintf("go build cache skip: %s session log unreadable", label)))
 		return true
 	}
-	for _, rec := range p.ParseSessionRecords(data) {
+	if fi.Mode()&os.ModeSymlink != 0 {
+		note(p.Diagnostic(fmt.Sprintf("go build cache skip: %s session log is a symlink", label)))
+		return true
+	}
+	if !fi.Mode().IsRegular() {
+		note(p.Diagnostic(fmt.Sprintf("go build cache skip: %s session log is not a regular file", label)))
+		return true
+	}
+	// The open itself refuses links and never blocks: O_NOFOLLOW fails a
+	// swapped-in link outright, O_NONBLOCK fails a FIFO instead of
+	// hanging. The descriptor is then checked against the Lstat: only the
+	// same plain file counts as a fact.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		note(p.Diagnostic(fmt.Sprintf("go build cache skip: %s session log unreadable", label)))
+		return true
+	}
+	defer f.Close()
+	fi2, err := f.Stat()
+	if err != nil {
+		note(p.Diagnostic(fmt.Sprintf("go build cache skip: %s session log unreadable", label)))
+		return true
+	}
+	if !fi2.Mode().IsRegular() || !sameFile(fi, fi2) {
+		note(p.Diagnostic(fmt.Sprintf("go build cache skip: %s session log is a symlink", label)))
+		return true
+	}
+	data, err := io.ReadAll(io.LimitReader(f, sessionRecordLimit))
+	if err != nil {
+		note(p.Diagnostic(fmt.Sprintf("go build cache skip: %s session log unreadable", label)))
+		return true
+	}
+	recs := p.ParseSessionRecords(data)
+	if !sessionDataTrusted(data, recs) {
+		note(p.Diagnostic(fmt.Sprintf("go build cache skip: %s session log is corrupt or torn", label)))
+		return true
+	}
+	for _, rec := range recs {
 		if !groupAlive(rec.Pgid) {
 			continue
 		}
@@ -180,6 +227,37 @@ func straySessionsLive(dir, label string, note func(string), start func(int) (st
 		}
 	}
 	return false
+}
+
+// sameFile reports whether the two stat results name one file, comparing
+// device and inode when the platform carries them.
+func sameFile(a, b fs.FileInfo) bool {
+	sa, aok := a.Sys().(*syscall.Stat_t)
+	sb, bok := b.Sys().(*syscall.Stat_t)
+	if !aok || !bok {
+		return os.SameFile(a, b)
+	}
+	return sa.Dev == sb.Dev && sa.Ino == sb.Ino
+}
+
+// sessionDataTrusted reports whether the parsed records faithfully represent
+// the whole file: it must end with a newline, fit the read bound, carry no
+// line the parser skipped, and every record needs a real group and a start
+// marker. Anything less is not a fact a trim may act on.
+func sessionDataTrusted(data []byte, recs []p.SessionRecord) bool {
+	if len(data) == 0 || len(data) >= sessionRecordLimit || data[len(data)-1] != '\n' {
+		return false
+	}
+	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	if len(lines) != len(recs) {
+		return false // a malformed or empty line was skipped: torn data
+	}
+	for _, rec := range recs {
+		if rec.Pgid <= 1 || rec.Started == "" {
+			return false
+		}
+	}
+	return true
 }
 
 func oneLineString(s string) string {

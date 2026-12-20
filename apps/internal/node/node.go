@@ -170,7 +170,7 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 					// claim sweep, under the lease and never blocking a
 					// claim; an active team's shared lease skips it.
 					trimGoBuildCache(c, time.Now(), func(msg string) {
-						log.Printf("gocache: %s", msg)
+						logger.Info("gocache", "detail", msg)
 					})
 				}()
 			}

@@ -12,6 +12,8 @@ package gocache
 // accounting.
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -969,5 +971,155 @@ func TestRealGoBuildCacheHitAndTrimSafety(t *testing.T) {
 	}
 	if after := count(); after != first {
 		t.Fatalf("fresh entries must survive a trim: %d before, %d after", first, after)
+	}
+}
+
+// sha256HexFile returns the lowercase hex SHA256 of content: the value a
+// real Go OutputID carries for that content.
+func sha256HexFile(t *testing.T, _, content string) string {
+	t.Helper()
+	sum := sha256.Sum256([]byte(content))
+	return hex.EncodeToString(sum[:])
+}
+
+// ProgramNameDEntry writes a real Go "-d" executable entry whose single
+// inner file carries an arbitrary program name (Go's PutExecutable copies
+// the output under any name), with content whose SHA256 equals the entry's
+// OutputID.
+func programNameDEntry(t *testing.T, l Layout, name, content string, age time.Duration) string {
+	t.Helper()
+	sum := sha256HexFile(t, name, content)
+	shard := sum[:2]
+	d := filepath.Join(l.Path, shard, sum+"-d")
+	if err := os.MkdirAll(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(d, name)
+	if err := os.WriteFile(bin, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-age)
+	if err := os.Chtimes(d, old, old); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+// A "-d" entry's inner file may carry any program name Go's PutExecutable
+// chose: a non-hash inner name belongs to the entry exactly when its
+// streamed SHA256 equals the entry's OutputID, and such a real entry is
+// reclaimable like any other.
+func TestTrimRemovesDEntryWithRealProgramName(t *testing.T) {
+	l := tempCache(t)
+	d := programNameDEntry(t, l, "cv-check-1.2.3", "real program bytes", 30*24*time.Hour)
+	Trim(l, Options{}, time.Now(), func(string) {})
+	if _, err := os.Lstat(d); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("a -d entry whose program-name file hashes to the entry's OutputID must be reclaimed")
+	}
+}
+
+// A non-hash inner name whose content does not hash to the entry's
+// OutputID is foreign: the entry stays untouched.
+func TestTrimKeepsDEntryWithMismatchedContent(t *testing.T) {
+	l := tempCache(t)
+	shard := "ab"
+	d := filepath.Join(l.Path, shard, "ab"+hex62+"-d")
+	if err := os.MkdirAll(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(d, "cv-check-1.2.3"), []byte("wrong bytes"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-30 * 24 * time.Hour)
+	if err := os.Chtimes(d, old, old); err != nil {
+		t.Fatal(err)
+	}
+	Trim(l, Options{}, time.Now(), func(string) {})
+	if _, err := os.Lstat(d); err != nil {
+		t.Fatal("a -d entry whose non-hash inner file does not match the OutputID must stay")
+	}
+}
+
+// A multiply linked "-a" entry may share bytes with unknown data outside
+// the cache: it stays untouched, like links and specials.
+func TestTrimKeepsHardLinkedEntries(t *testing.T) {
+	base := t.TempDir()
+	l := Layout{Path: filepath.Join(base, "cache", "go-build"), Managed: true}
+	if err := l.Ensure(); err != nil {
+		t.Fatal(err)
+	}
+	shard := filepath.Join(l.Path, "ab")
+	if err := os.MkdirAll(shard, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(shard, "ab"+hex62+"-a")
+	if err := os.WriteFile(p, []byte("shared bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	twin := filepath.Join(base, "twin")
+	if err := os.Link(p, twin); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(twin)
+	old := time.Now().Add(-30 * 24 * time.Hour)
+	if err := os.Chtimes(p, old, old); err != nil {
+		t.Fatal(err)
+	}
+	Trim(l, Options{}, time.Now(), func(string) {})
+	if _, err := os.Lstat(p); err != nil {
+		t.Fatal("a hard-linked entry must stay: removing it could drop shared data")
+	}
+	if _, err := os.Lstat(twin); err != nil {
+		t.Fatal("the hard link's twin must survive")
+	}
+}
+
+// The marker, the lease and the trim must all operate on the same root:
+// a root swapped for a symlink after the cache was established is
+// ownership-unknown and is never trimmed.
+// A root swapped for a symlink must never gain a lease: creating the lock
+// through the link would place lease.lock in whatever the link points at,
+// outside the managed cache.
+func TestSharedLeaseRefusesSwappedSymlinkRoot(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	l := Layout{Path: filepath.Join(base, "link"), Managed: true}
+	if err := l.Ensure(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(l.Path, real); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, l.Path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.SharedLease(); err == nil {
+		t.Fatal("a swapped symlink root must be refused a lease")
+	}
+	if _, err := os.Lstat(filepath.Join(real, LeaseName)); !os.IsNotExist(err) {
+		t.Fatalf("no lease file may be created behind the link: %v", err)
+	}
+}
+
+func TestTrimRefusesSwappedSymlinkRoot(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	l := Layout{Path: filepath.Join(base, "link"), Managed: true}
+	if err := l.Ensure(); err != nil {
+		t.Fatal(err)
+	}
+	// Swap: the validated directory moves aside and a symlink takes its
+	// place at the configured path.
+	if err := os.Rename(l.Path, real); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, l.Path); err != nil {
+		t.Fatal(err)
+	}
+	note, lines := noteLines()
+	Trim(l, Options{}, time.Now(), note)
+	joined := strings.Join(*lines, "\n")
+	if !strings.Contains(joined, "not trimming") {
+		t.Fatalf("a swapped symlink root must be refused with a note: %q", joined)
 	}
 }

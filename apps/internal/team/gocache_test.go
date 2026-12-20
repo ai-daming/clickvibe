@@ -9,6 +9,7 @@ package team
 // GOCACHE keeps its original behaviour and is never adopted for cleanup.
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -170,6 +171,35 @@ func TestBuildCacheConcurrentIsStableAndLeasesOnce(t *testing.T) {
 	}
 }
 
+// TestCacheLeaseProbe runs only inside a fake-model subprocess: it checks
+// that the managed cache it inherited is the expected one and that its
+// shared lease blocks an exclusive trim with EWOULDBLOCK.
+func TestCacheLeaseProbe(t *testing.T) {
+	want := os.Getenv("EXPECT_MANAGED_CACHE")
+	if want == "" {
+		return
+	}
+	if got := os.Getenv("GOCACHE"); got != want {
+		t.Fatalf("GOCACHE %q, want the managed cache %q", got, want)
+	}
+	probe, err := os.OpenFile(filepath.Join(want, gocache.LeaseName), os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	err = syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if err == nil {
+		syscall.Flock(int(probe.Fd()), syscall.LOCK_UN)
+		t.Fatal("the live run must hold a shared lease that blocks an exclusive trim")
+	}
+	if errno, ok := err.(syscall.Errno); !ok || errno != syscall.EWOULDBLOCK {
+		t.Fatalf("the trim probe must be blocked with EWOULDBLOCK, got: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(want, "fakebin", "lead.probe-ran"), []byte("blocked"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestRunReleasesCacheLease: while a run with a configured cache is alive
 // its shared lease blocks the runner's exclusive trim; after the run ends
 // the lease is released and the trim can proceed.
@@ -179,31 +209,28 @@ func TestRunReleasesCacheLease(t *testing.T) {
 	if err := l.Ensure(); err != nil {
 		t.Fatal(err)
 	}
-	repo, bin, dir := parallelFixture(t)
+	t.Setenv("GOCACHE", "") // this case resolves the cache from the context alone
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := initRepoIn(t, t.TempDir())
+	bin := filepath.Join(cache, "fakebin")
+	dir := t.TempDir()
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Head = commitTree(t, repo, j.Base, "empty resume")
 	target := commitTree(t, repo, j.Head, "target advance")
 	privateGitTestRun(t, repo, "update-ref", "refs/heads/main", target)
-	lead := fakeModelIn(t, bin, "lead", "", []string{`{"name":"cv_no_changes","arguments":{"summary":"done"}}`})
+	probeRan := filepath.Join(bin, "lead.probe-ran")
+	lead := fakeModelIn(t, bin, "lead", fmt.Sprintf(
+		"EXPECT_MANAGED_CACHE=%q %q -test.run='^TestCacheLeaseProbe$' >&2 || exit 31",
+		cache, exe), []string{`{"name":"cv_no_changes","arguments":{"summary":"done"}}`})
 	reads := 0
-	leaseHeld := false
 	sink := &memSink{repo: repo, readBase: func() (string, error) {
 		reads++
 		if reads == 1 {
 			return j.Base, nil
-		}
-		// The run is alive here: the runner's exclusive probe must be
-		// blocked by the team's shared lease.
-		probe, err := os.OpenFile(filepath.Join(cache, gocache.LeaseName), os.O_RDWR, 0o600)
-		if err != nil {
-			return "", err
-		}
-		defer probe.Close()
-		if err := syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-			leaseHeld = true
-		} else {
-			syscall.Flock(int(probe.Fd()), syscall.LOCK_UN)
 		}
 		return target, nil
 	}}
@@ -212,8 +239,8 @@ func TestRunReleasesCacheLease(t *testing.T) {
 	if e != nil || r.Status != "no_changes" {
 		t.Fatal(e, r)
 	}
-	if !leaseHeld {
-		t.Fatal("while the run was alive its shared lease must have blocked an exclusive trim")
+	if _, err := os.Stat(probeRan); err != nil {
+		t.Fatalf("the fake model must have executed the lease probe: %v", err)
 	}
 	// After the run ends the lease is released: the runner can trim again.
 	probe, err := os.OpenFile(filepath.Join(cache, gocache.LeaseName), os.O_RDWR, 0o600)
@@ -230,7 +257,10 @@ func TestRunReleasesCacheLease(t *testing.T) {
 // Without a configured cache in the context the run must serve from the
 // team-local fallback and never adopt an install-wide cache.
 func TestRunWithoutContextFallsBackTeamLocal(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	t.Setenv("GOCACHE", "") // no inherited cache: only the team-local fallback
+	dir := t.TempDir()
+	repo := initRepoIn(t, t.TempDir())
+	bin := filepath.Join(dir, "gocache", "fakebin")
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Head = commitTree(t, repo, j.Base, "empty resume")
@@ -325,5 +355,49 @@ func TestBuildCacheEnsureFailureRecordedRedacted(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(cfgCache, gocache.Marker)); !os.IsNotExist(err) {
 		t.Fatal("no marker may be written into the foreign cache")
+	}
+}
+
+// The same team hitting the same managed-cache refusal repeatedly must
+// warn once: cacheFallback records the redacted cause and the run log
+// carries the note only the first time, deduplicated under the cache lock.
+func TestCacheFallbackDeduplicatesNote(t *testing.T) {
+	t.Setenv("GOCACHE", "") // serial test: isolate the ambient environment
+	cfgCache := filepath.Join(t.TempDir(), "go-cache")
+	// A foreign, unmarked directory: every buildCache falls back and
+	// would previously log the same note again.
+	if err := os.MkdirAll(cfgCache, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	sink := &memSink{repo: dir}
+	tk := &team{dir: dir, repo: dir, cachePath: cfgCache, sink: sink}
+	for i := 0; i < 3; i++ {
+		cache, err := tk.buildCache()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cache != filepath.Join(dir, "gocache") {
+			t.Fatalf("a refused cache must fall back, got %s", cache)
+		}
+	}
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	var notes []string
+	for _, ev := range sink.events {
+		if ev.Kind == "note" && strings.Contains(ev.Text, "go build cache unavailable") {
+			notes = append(notes, ev.Text)
+		}
+	}
+	if len(notes) != 1 {
+		t.Fatalf("the same refusal must warn exactly once, got %d: %q", len(notes), notes)
+	}
+	for _, n := range notes {
+		if strings.Contains(n, cfgCache) {
+			t.Fatalf("the cache path must not leak into the note: %q", n)
+		}
+	}
+	if tk.cacheIssue == "" {
+		t.Fatal("the refusal must stay recorded after deduplication")
 	}
 }

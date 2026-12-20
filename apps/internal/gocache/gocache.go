@@ -10,6 +10,8 @@ package gocache
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -179,15 +181,22 @@ func (l Layout) owned() error {
 		return err
 	}
 	defer root.Close()
+	return ownedMarker(root, l.Path)
+}
+
+// ownedMarker validates the ownership marker through one already-open
+// root: the marker must be a regular, singly linked file carrying exactly
+// the expected content, reached without traversing any symlink.
+func ownedMarker(root *os.Root, path string) error {
 	// The marker is validated before it is ever opened: os.Root follows
 	// internal symlinks and a FIFO open would block, so the name is
 	// Lstat'ed first and any link or special file is refused outright.
-	fi, err = root.Lstat(Marker)
+	fi, err := root.Lstat(Marker)
 	if err != nil {
 		return err // includes ErrNotExist: ownership unknown
 	}
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return fmt.Errorf("go build cache %s holds a non-regular ownership marker", l.Path)
+		return fmt.Errorf("go build cache %s holds a non-regular ownership marker", path)
 	}
 	f, err := root.Open(Marker)
 	if err != nil {
@@ -199,17 +208,17 @@ func (l Layout) owned() error {
 		return err
 	}
 	if !fi.Mode().IsRegular() {
-		return fmt.Errorf("go build cache %s holds a non-regular ownership marker", l.Path)
+		return fmt.Errorf("go build cache %s holds a non-regular ownership marker", path)
 	}
 	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Nlink != 1 {
-		return fmt.Errorf("go build cache %s holds a hard-linked ownership marker", l.Path)
+		return fmt.Errorf("go build cache %s holds a hard-linked ownership marker", path)
 	}
 	b, err := io.ReadAll(io.LimitReader(f, int64(len(markerContent))+1))
 	if err != nil {
 		return err
 	}
 	if string(b) != markerContent {
-		return fmt.Errorf("go build cache %s holds a foreign ownership marker", l.Path)
+		return fmt.Errorf("go build cache %s holds a foreign ownership marker", path)
 	}
 	return nil
 }
@@ -312,16 +321,27 @@ func (l Layout) SharedLease() (*Lease, error) {
 }
 
 func acquireLease(l Layout, how int) (*Lease, error) {
-	// The lease file travels through an os.Root and is validated before it
-	// is opened: a symlinked, special or multiply linked lease.lock is
-	// refused outright — opening through a link chain could lock or even
-	// create a file outside the managed cache, and a FIFO open could
-	// block. Nothing here waits: every step fails fast or is LOCK_NB.
+	// The managed path itself is re-validated: a root swapped for a
+	// symlink must never gain a lease — the lock would be created in
+	// whatever the link points at, outside the managed cache.
+	if err := validateManagedPath(l.Path); err != nil {
+		return nil, fmt.Errorf("open lease: %w", err)
+	}
 	root, err := os.OpenRoot(l.Path)
 	if err != nil {
 		return nil, fmt.Errorf("open lease: %w", err)
 	}
 	defer root.Close()
+	return leaseOn(root, how)
+}
+
+// leaseOn acquires the lease through one already-open root: the lease
+// file travels through that root and is validated before it is opened: a
+// symlinked, special or multiply linked lease.lock is refused outright —
+// opening through a link chain could lock or even create a file outside
+// the managed cache, and a FIFO open could block. Nothing here waits:
+// every step fails fast or is LOCK_NB.
+func leaseOn(root *os.Root, how int) (*Lease, error) {
 	fi, err := root.Lstat(LeaseName)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("stat lease: %w", err)
@@ -427,7 +447,10 @@ func isGoShard(s string) bool {
 // never followed and never removed; objects that do not match the real Go
 // cache layout stay untouched.
 func Trim(l Layout, o Options, now time.Time, note func(string)) {
-	trimWith(l, o, now, note, os.Remove)
+	// The production trim never injects a remove seam: every deletion goes
+	// through the same os.Root that validated the marker and the lease, so
+	// nothing can escape the managed cache.
+	trimWith(l, o, now, note, nil)
 }
 
 func trimWith(l Layout, o Options, now time.Time, note func(string), remove func(string) error) {
@@ -446,14 +469,28 @@ func trimWith(l Layout, o Options, now time.Time, note func(string), remove func
 	if _, err := os.Lstat(l.Path); errors.Is(err, fs.ErrNotExist) {
 		return
 	}
-	if err := l.owned(); err != nil {
+	// One root serves the whole trim: validate the path, verify the
+	// marker, take the exclusive lease and remove entries — all through
+	// the same open root, so a root swapped for a link mid-way is never
+	// adopted and no second OpenRoot can land somewhere else.
+	if err := validateManagedPath(l.Path); err != nil {
+		note(fmt.Sprintf("go build cache ownership unknown (%s), not trimming", oneLine(err)))
+		return
+	}
+	root, err := os.OpenRoot(l.Path)
+	if err != nil {
+		note(fmt.Sprintf("go build cache open: %s", oneLineErr(err)))
+		return
+	}
+	defer root.Close()
+	if err := ownedMarker(root, l.Path); err != nil {
 		note(fmt.Sprintf("go build cache ownership unknown (%s), not trimming", oneLine(err)))
 		return
 	}
 	// Lease priority: a shared lease held by any active team beats both
 	// the age and the capacity rules. Contention is a skip, retried by the
 	// next sweep; an I/O failure is reported with its redacted cause.
-	ex, err := acquireLease(l, syscall.LOCK_EX)
+	ex, err := leaseOn(root, syscall.LOCK_EX)
 	if errors.Is(err, errLeaseBusy) {
 		note("go build cache trim skipped: an active lease is held")
 		return
@@ -464,16 +501,10 @@ func trimWith(l Layout, o Options, now time.Time, note func(string), remove func
 	}
 	defer ex.Close()
 
-	// Every removal goes through an os.Root: a path can never resolve
-	// outside the cache root, whatever substitution or race a removed
-	// entry's name carries. An injected remove seam still has to resolve
-	// inside the root.
-	root, err := os.OpenRoot(l.Path)
-	if err != nil {
-		note(fmt.Sprintf("go build cache open: %s", oneLineErr(err)))
-		return
-	}
-	defer root.Close()
+	// Every removal goes through this same os.Root: a path can never
+	// resolve outside the cache root, whatever substitution or race a
+	// removed entry's name carries. An injected remove seam still has to
+	// resolve inside the root.
 	remover := func(p string) error {
 		rel, err := filepath.Rel(l.Path, p)
 		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
@@ -537,6 +568,9 @@ func trimWith(l Layout, o Options, now time.Time, note func(string), remove func
 			note(fmt.Sprintf("go build cache stat %s: %s", filepath.Base(p), oneLineErr(err)))
 			return nil
 		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink != 1 {
+			return nil // a hard link may share bytes with unknown data outside: never removed
+		}
 		entries = append(entries, entry{path: p, size: info.Size(), mtime: info.ModTime()})
 		total += info.Size()
 		return nil
@@ -558,29 +592,60 @@ func trimWith(l Layout, o Options, now time.Time, note func(string), remove func
 		if e.isDir {
 			// Remove the single executable first, then the directory: the
 			// inner object must be a regular, singly linked, executable
-			// file named like the entry itself — a symlink, a hard link,
-			// a missing exec bit, a foreign name or any extra object marks
-			// the entry malformed and it stays untouched for the next
-			// round.
-			inner, err := os.ReadDir(e.path)
-			if err != nil || len(inner) != 1 {
+			// file named like the entry itself, or a program name whose
+			// streamed SHA256 equals the entry's OutputID — a symlink, a
+			// hard link, a missing exec bit, a mismatching program file or
+			// any extra object marks the entry malformed and it stays
+			// untouched for the next round. The directory is listed and
+			// the file is read through the same root that validated the
+			// marker, so a swapped-in link is never followed.
+			relDir, relErr := filepath.Rel(l.Path, e.path)
+			if relErr != nil || !filepath.IsLocal(relDir) {
 				failed = true
 				return
 			}
-			if inner[0].Name() != entryObjectName(filepath.Base(e.path)) || !inner[0].Type().IsRegular() {
+			df, err := root.Open(relDir)
+			if err != nil {
+				note(fmt.Sprintf("go build cache reclaim %s: %s (kept for retry)", filepath.Base(e.path), oneLineErr(err)))
+				failed = true
+				return
+			}
+			inner, rerr := df.ReadDir(-1)
+			df.Close()
+			if rerr != nil || len(inner) != 1 {
+				failed = true
+				return
+			}
+			entryName := filepath.Base(e.path)
+			hash := entryObjectName(entryName)
+			regular := inner[0].Type().IsRegular()
+			ok := false
+			var innerInfo fs.FileInfo
+			if regular {
+				innerInfo, err = inner[0].Info()
+				if err == nil && innerInfo.Mode().IsRegular() && innerInfo.Mode().Perm()&0o111 != 0 {
+					linked := true
+					if st, sok := innerInfo.Sys().(*syscall.Stat_t); sok {
+						linked = st.Nlink == 1
+					}
+					if linked {
+						if inner[0].Name() == hash {
+							ok = true
+						} else if verifyDEntryOutputID(root, filepath.Join(relDir, inner[0].Name()), hash) {
+							// Go's PutExecutable copies the built output
+							// under the program's own name: a non-hash
+							// inner name belongs to this entry only when
+							// its bytes hash to the entry's OutputID.
+							ok = true
+						}
+					}
+				}
+			}
+			if !ok {
 				failed = true
 				return
 			}
 			innerPath := filepath.Join(e.path, inner[0].Name())
-			innerInfo, err := inner[0].Info()
-			if err != nil || !innerInfo.Mode().IsRegular() || innerInfo.Mode().Perm()&0o111 == 0 {
-				failed = true
-				return
-			}
-			if st, ok := innerInfo.Sys().(*syscall.Stat_t); ok && st.Nlink != 1 {
-				failed = true
-				return
-			}
 			if err := remover(innerPath); err != nil {
 				note(fmt.Sprintf("go build cache reclaim %s: %s (kept for retry)", filepath.Base(innerPath), oneLineErr(err)))
 				failed = true
@@ -642,6 +707,23 @@ func trimWith(l Layout, o Options, now time.Time, note func(string), remove func
 			note(fmt.Sprintf("go build cache still holds %d bytes above the %d byte target; the remaining entries are recent and protected", remaining, o.Capacity))
 		}
 	}
+}
+
+// verifyDEntryOutputID streams the named file inside root and reports
+// whether its SHA256 equals the hex OutputID: the file is read through the
+// same root that performs the removal, so a swapped-in symlink is never
+// followed and the bytes can never come from outside the cache.
+func verifyDEntryOutputID(root *os.Root, rel, outputID string) bool {
+	f, err := root.Open(rel)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return false
+	}
+	return hex.EncodeToString(h.Sum(nil)) == outputID
 }
 
 // dDirSize returns the size of a "-d" entry directory's single file; a

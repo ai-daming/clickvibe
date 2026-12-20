@@ -55,6 +55,13 @@ func (t *team) runCheck(ctx context.Context, argv []string, wt string) (string, 
 func (t *team) buildCache() (string, error) {
 	t.cacheMu.Lock()
 	defer t.cacheMu.Unlock()
+	// Once this run has already recorded why the managed cache was
+	// refused, every later member serves the team-local fallback
+	// directly: re-validating the same failed directory per member buys
+	// nothing and repeats the same checks under the lock.
+	if t.cacheIssue != "" {
+		return t.prepareCache(filepath.Join(t.dir, "gocache"))
+	}
 	if cache := os.Getenv("GOCACHE"); cache != "" {
 		return t.prepareCache(cache)
 	}
@@ -87,13 +94,18 @@ func (t *team) buildCache() (string, error) {
 
 // cacheFallback serves the team-local cache and records why the managed
 // one was refused: the cause stays, the cache path — which may sit under
-// the user's home — never appears, and the note reaches the run log once.
+// the user's home — never appears, and the note reaches the run log once
+// per team — the same refusal later in the run is deduplicated by the
+// recorded cacheIssue under the cache lock, so the log carries the cause
+// exactly once while the fallback keeps serving.
 func (t *team) cacheFallback(err error) (string, error) {
-	reason := protocol.Diagnostic(oneLine(strings.ReplaceAll(err.Error(), t.cachePath, "[go-build-cache]")))
-	t.cacheIssue = reason
-	if t.sink != nil {
-		_ = t.logf(context.Background(), "system", "system", "note", "lead",
-			"managed go build cache unavailable, using the team-local cache: "+reason)
+	if t.cacheIssue == "" {
+		reason := protocol.Diagnostic(oneLine(strings.ReplaceAll(err.Error(), t.cachePath, "[go-build-cache]")))
+		t.cacheIssue = reason
+		if t.sink != nil {
+			_ = t.logf(context.Background(), "system", "system", "note", "lead",
+				"managed go build cache unavailable, using the team-local cache: "+reason)
+		}
 	}
 	return t.prepareCache(filepath.Join(t.dir, "gocache"))
 }
