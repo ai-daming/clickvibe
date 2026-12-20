@@ -4,14 +4,15 @@ import (
 	"bytes"
 	"crypto/rand"
 	"errors"
-	"fmt"
 	"image"
 	_ "image/gif"
+	"io"
 	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 func uploaded(name string, data []byte) (Attachment, error) {
@@ -43,9 +44,75 @@ func uploaded(name string, data []byte) (Attachment, error) {
 	return Attachment{Name: name, ContentType: ct, Data: data, Size: len(data)}, nil
 }
 
+// validMaterialID allows only a single safe path component, so a
+// registered id can never traverse out of the materials directory.
+func validMaterialID(id string) bool {
+	return id != "" && id != "." && id != ".." && filepath.Base(id) == id
+}
+
+// openMaterialRoot opens <dataDir>/materials as a scoped root. A directory
+// swapped for a symlink (or anything not a real directory) is refused
+// before anything is read, written or deleted, so no operation can reach
+// outside it. The diagnostic keeps the category only, never the path.
+func openMaterialRoot(dataDir string) (*os.Root, error) {
+	dir := filepath.Join(dataDir, "materials")
+	info, err := os.Lstat(dir)
+	if err != nil || !info.Mode().IsDir() {
+		return nil, errors.New("材料目录不可用")
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, errors.New("材料目录不可用")
+	}
+	// 检查与打开之间目录可能被换根：核对打开后的真实身份。
+	inside, err := root.Stat(".")
+	if err != nil || !os.SameFile(info, inside) {
+		root.Close()
+		return nil, errors.New("材料目录不可用")
+	}
+	return root, nil
+}
+
+// materialRoot opens the materials root, creating the real directory when
+// it does not exist yet. A symlink in its place is never followed.
+func (e *Engine) materialRoot() (*os.Root, error) {
+	root, err := openMaterialRoot(e.cfg.DataDir)
+	if err == nil {
+		return root, nil
+	}
+	if err := os.MkdirAll(filepath.Join(e.cfg.DataDir, "materials"), 0700); err != nil {
+		return nil, errors.New("材料目录不可用")
+	}
+	return openMaterialRoot(e.cfg.DataDir)
+}
+
 // Store the bytes separately from the conversation journal. No user-supplied
 // filename, reference or model argument is used to resolve a local path.
+// Ownership is registered in the state and committed BEFORE any bytes are
+// written, so a crash between the file write and the business save leaves
+// the file owned by this store and reclaimable only through the normal
+// reference-free confirmation window.
+//
+// saveFiles acquires e.mu itself and does registration and the byte write
+// under that one lock, so a concurrent reclamation round can never see a
+// half-admitted material: callers holding the lock (talkLocked,
+// roundLocked and remote.go) call the split halves instead:
+// registerMaterialsLocked first, then writeMaterialFiles on the same slice.
 func (e *Engine) saveFiles(convID string, files []Attachment) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.registerMaterialsLocked(convID, files); err != nil {
+		return err
+	}
+	return e.writeMaterialFiles(files)
+}
+
+// registerMaterialsLocked assigns ids and persists their ownership records
+// before anything is on disk. Caller holds e.mu; a failed registration
+// leaves no new ids and no records behind.
+func (e *Engine) registerMaterialsLocked(convID string, files []Attachment) error {
+	e.freshMats = map[string]bool{}
+	fresh := e.freshMats
 	for i := range files {
 		a := &files[i]
 		if a.ID != "" || a.Data == nil {
@@ -53,15 +120,133 @@ func (e *Engine) saveFiles(convID string, files []Attachment) error {
 		}
 		a.ID = rand.Text()
 		a.Ref = "/api/conversations/" + convID + "/materials/" + a.ID
-		if e.cfg.DataDir == "" {
+		e.st.st.Materials[a.ID] = materialRecord{RegisteredAt: e.st.now(), Conv: convID}
+		fresh[a.ID] = true
+	}
+	if len(fresh) == 0 {
+		return nil
+	}
+	if err := e.st.commit(); err != nil {
+		// Roll the records AND the caller-side ids back: an attachment that
+		// kept its id without a committed ownership record could never be
+		// retried as a whole, and its bytes would be orphaned on disk.
+		for i := range files {
+			a := &files[i]
+			if fresh[a.ID] {
+				delete(e.st.st.Materials, a.ID)
+				a.ID, a.Ref = "", ""
+			}
+		}
+		e.freshMats = nil
+		return causef("保存附件", e.secrets, err)
+	}
+	return nil
+}
+
+// writeMaterialFiles puts the owned bytes in place; it touches no state.
+// Caller holds e.mu (or is otherwise single-synced against reclamation):
+// the freshly registered records have no committed clear time, but the
+// write still shares the one lock so no sweep interleaves with it. Every
+// file operation goes through the scoped root; symlinks and other non
+// regular files at a target id are refused, never followed or replaced.
+// A write failure surfaces to the caller and the residue stays owned,
+// never mistaken for a foreign file. A confirmed target collision is
+// different: the fresh registrations of this round are undone and the
+// caller-side ids cleared, so the retry re-registers and an existing
+// same-named file is never scheduled for later reclamation.
+func (e *Engine) writeMaterialFiles(files []Attachment) error {
+	if e.cfg.DataDir == "" {
+		// Memory mode keeps a.Data: it is the only copy of the bytes.
+		return nil
+	}
+	need := false
+	for i := range files {
+		if files[i].ID != "" && files[i].Data != nil {
+			need = true
+		}
+	}
+	if !need {
+		// 没有附件字节：不创建也不访问材料目录，普通文字不受目录损坏影响。
+		return nil
+	}
+	root, err := e.materialRoot()
+	if err != nil {
+		// 材料根不可用：与半写失败同样处理，仍持有字节的附件回到待登记
+		// 状态以便重试，本轮登记保留在账本等待正常回收或成功后复用。
+		werr := causef("保存附件", e.secrets, err)
+		for i := range files {
+			if a := &files[i]; a.ID != "" && a.Data != nil {
+				a.ID, a.Ref = "", ""
+			}
+		}
+		return werr
+	}
+	defer root.Close()
+	// collide 撤销本轮（freshMats 内）仍持有字节且已登记的附件：已确认的
+	// 目标冲突绝不留下会在 7 天后误删既有同名文件的登记。已写成功的附件
+	//（Data 已清空）保持有效登记；更早登记的既有材料一律不动。
+	collide := func(reason error) error {
+		werr := causef("保存附件", e.secrets, reason)
+		undo := false
+		for i := range files {
+			a := &files[i]
+			if a.ID == "" || a.Data == nil || !e.freshMats[a.ID] {
+				continue
+			}
+			if _, ok := e.st.st.Materials[a.ID]; ok {
+				delete(e.st.st.Materials, a.ID)
+				undo = true
+			}
+			a.ID, a.Ref = "", ""
+		}
+		e.freshMats = nil
+		if undo {
+			if err := e.st.commit(); err != nil {
+				return causef("保存附件", e.secrets, err)
+			}
+		}
+		return werr
+	}
+	for i := range files {
+		a := &files[i]
+		if a.ID == "" || a.Data == nil {
 			continue
 		}
-		dir := filepath.Join(e.cfg.DataDir, "materials")
-		if err := os.MkdirAll(dir, 0700); err != nil {
+		if !validMaterialID(a.ID) {
+			return failStatus(400, "附件", "材料标识无效")
+		}
+		// 只写本轮登记过的路径：外来传入的任意 ID 不落盘，不在未知路径写。
+		if _, ok := e.st.st.Materials[a.ID]; !ok {
+			return failStatus(400, "附件", "材料标识无效")
+		}
+		// 任何已存在的目标（同名普通文件、硬链或外来文件）都拒绝且绝不删除：
+		// O_EXCL 创建，重试一律走新 ID。
+		if _, err := root.Lstat(a.ID); err == nil {
+			return collide(errors.New("目标已被占用，拒绝写入"))
+		} else if !os.IsNotExist(err) {
 			return causef("保存附件", e.secrets, err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, a.ID), a.Data, 0600); err != nil {
-			return causef("保存附件", e.secrets, err)
+		f, err := root.OpenFile(a.ID, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err == nil {
+			_, err = f.Write(a.Data)
+			if cerr := f.Close(); err == nil {
+				err = cerr
+			}
+		}
+		if err != nil {
+			if os.IsExist(err) {
+				// 检查与创建之间的同名碰撞：与冲突同样撤销本轮登记。
+				return collide(err)
+			}
+			// 写入或关闭失败：重置同一 slice 中所有仍有 Data 的附件 ID/Ref，
+			// 下轮注册生成新 ID；登记保留在账本，半写文件满 7 天正常回收。
+			werr := causef("保存附件", e.secrets, err)
+			for j := range files {
+				if b := &files[j]; b.ID != "" && b.Data != nil {
+					b.ID, b.Ref = "", ""
+				}
+			}
+			return werr
 		}
 		a.Data = nil
 	}
@@ -69,15 +254,47 @@ func (e *Engine) saveFiles(convID string, files []Attachment) error {
 }
 
 func (e *Engine) readFile(a Attachment) ([]byte, error) {
-	if a.ID == "" || filepath.Base(a.ID) != a.ID || a.ID == "." || a.ID == ".." {
+	if !validMaterialID(a.ID) {
 		return nil, errors.New("当前会话没有此附件")
 	}
 	b := a.Data
 	if e.cfg.DataDir != "" {
-		var err error
-		b, err = os.ReadFile(filepath.Join(e.cfg.DataDir, "materials", a.ID))
+		// 只读已登记的本地材料，不在未知路径读；目录缺失时保持缺失，不创建。
+		e.mu.Lock()
+		_, registered := e.st.st.Materials[a.ID]
+		e.mu.Unlock()
+		if !registered {
+			return nil, errors.New("当前会话没有此附件")
+		}
+		root, err := openMaterialRoot(e.cfg.DataDir)
 		if err != nil {
-			return nil, fmt.Errorf("读取附件失败: %w", errors.Unwrap(err))
+			return nil, err
+		}
+		defer root.Close()
+		if info, err := root.Lstat(a.ID); err != nil || !info.Mode().IsRegular() {
+			return nil, errors.New("读取附件失败")
+		} else if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
+			// 硬链内容存在库外引用，不可下载。
+			return nil, errors.New("读取附件失败")
+		}
+		// 非阻塞打开避免被 FIFO 等特例挂起；打开后核对文件身份防检查后换文件。
+		f, err := root.OpenFile(a.ID, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return nil, errors.New("读取附件失败")
+		}
+		opened, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return nil, errors.New("读取附件失败")
+		}
+		if info, lerr := root.Lstat(a.ID); lerr != nil || !os.SameFile(info, opened) {
+			f.Close()
+			return nil, errors.New("读取附件失败")
+		}
+		b, err = io.ReadAll(io.LimitReader(f, int64(a.Size)+1))
+		f.Close()
+		if err != nil {
+			return nil, errors.New("读取附件失败")
 		}
 	}
 	if len(b) == 0 || len(b) != a.Size {

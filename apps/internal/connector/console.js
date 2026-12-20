@@ -480,7 +480,7 @@ function loadConvs() {
       var t = document.createElement('div'); t.style.fontWeight = '600';
       t.textContent = (c.project || '未选项目') + ' · ' + new Date(c.updated_at).toLocaleString();
       var m = document.createElement('div'); m.className = 'kv';
-      m.textContent = c.issue_id ? issueStatus(c) : '讨论中';
+      m.textContent = c.issue_id ? issueStatus(c) : (c.archived_at ? '已归档' : '讨论中');
       el.appendChild(t); el.appendChild(m);
       el.addEventListener('click', function(){ openConv(c.id); });
       list.appendChild(el);
@@ -539,7 +539,7 @@ function renderConv() {
     $('conv-messages').textContent = ''; $('conv-draftbox').textContent = '';
     return;
   }
-  $('conv-title').textContent = '项目：' + c.project;
+  $('conv-title').textContent = '项目：' + c.project + (c.archived_at ? '（已归档）' : '');
   $('conv-issue').textContent = '';
   if (c.issue_id) {
     $('conv-issue').textContent = issueStatus(c) + '　';

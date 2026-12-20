@@ -49,7 +49,10 @@ func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, f
 	if e.cfg.Intake.URL == "" {
 		return Turn{}, disabled
 	}
-	if err := e.saveFiles(c.ID, files); err != nil {
+	if err := e.registerMaterialsLocked(c.ID, files); err != nil {
+		return Turn{}, err
+	}
+	if err := e.writeMaterialFiles(files); err != nil {
 		return Turn{}, err
 	}
 	c.busy = true
@@ -57,6 +60,8 @@ func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, f
 	q := dialog.Request{Pending: current(c)}
 	c.Confirmable = 0
 	c.UpdatedAt = e.st.now()
+	// 追加消息是真正的重新激活，归档标记随之清除；仅查看不清。
+	c.ArchivedAt = time.Time{}
 	c.Messages = append(c.Messages, message{At: c.UpdatedAt, Role: "user", Text: text, Attachments: files})
 	trimMessages(c)
 	if err := e.st.save(); err != nil {
@@ -100,6 +105,9 @@ func (e *Engine) Confirm(ctx context.Context, user, id string, version int, ack 
 	}
 	if c.busy {
 		return protocol.Issue{}, busy
+	}
+	if err := e.st.restoreConv(c); err != nil {
+		return protocol.Issue{}, err
 	}
 	d := current(c)
 	if c.IssueID != "" || d == nil || d.Version != version {
@@ -177,6 +185,7 @@ func (e *Engine) create(ctx context.Context, c *conversation, q dialog.Request, 
 		return protocol.Issue{}, failStatus(503, "建单", "结果尚未确认，重试时将核对原请求 [已脱敏]")
 	}
 	c.IssueID, c.IssueURL, c.Pending = issue.ID, issue.URL, nil
+	c.ArchivedAt = time.Time{} // 绑定是真正的重新激活，归档标记随之清除
 	c.UpdatedAt = e.st.now()
 	c.Confirms[d.Version] = confirmRecord{IssueID: issue.ID, URL: issue.URL, Title: issue.Title, Body: issue.Body, At: c.UpdatedAt}
 	if err := e.st.save(); err != nil {
@@ -330,7 +339,10 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		}
 		turn.Attachments = append(turn.Attachments, a)
 	}
-	return turn, e.saveFiles(c.ID, turn.Attachments)
+	if err := e.registerMaterialsLocked(c.ID, turn.Attachments); err != nil {
+		return Turn{}, err
+	}
+	return turn, e.writeMaterialFiles(turn.Attachments)
 }
 
 func (cfg Config) discuss(ctx context.Context, q dialog.Request) (dialog.Response, error) {

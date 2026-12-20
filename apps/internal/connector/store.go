@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -59,16 +60,27 @@ type conversation struct {
 	confirming  chan struct{} `json:"-"`
 	Pending     *draft        `json:"pending,omitempty"`
 	UpdatedAt   time.Time     `json:"updated_at"`
+	// Archived holds the checksummed gzip payload of Messages/Drafts after
+	// 90 idle days. Identity fields above stay live; ArchivedRefs lists
+	// the local material ids the archived messages reference, so
+	// reclamation never needs to decompress an archive.
+	Archived     []byte    `json:"archived,omitempty"`
+	ArchivedAt   time.Time `json:"archived_at,omitzero"`
+	ArchivedRefs []string  `json:"archived_refs,omitempty"`
 }
 
 // state is the whole persisted intake state. One JSON file, atomic rename.
 type state struct {
-	Queue    []fsJob                  `json:"queued_feishu,omitempty"`
-	Convs    map[string]*conversation `json:"convs"`
-	Feishu   map[string]string        `json:"feishu"` // chat+"\x00"+user -> conv id
-	Creates  map[string]createRecord  `json:"creates"`
-	Events   map[string]eventRecord   `json:"events"`
-	NextConv int64                    `json:"next_conv"`
+	Queue   []fsJob                  `json:"queued_feishu,omitempty"`
+	Convs   map[string]*conversation `json:"convs"`
+	Feishu  map[string]string        `json:"feishu"` // chat+"\x00"+user -> conv id
+	Creates map[string]createRecord  `json:"creates"`
+	Events  map[string]eventRecord   `json:"events"`
+	// Materials registers every local attachment file this store owns
+	// before its bytes are written (write-ahead ownership). ClearAt is
+	// the first persisted confirmation that no valid reference remains.
+	Materials map[string]materialRecord `json:"materials,omitempty"`
+	NextConv  int64                     `json:"next_conv"`
 }
 
 type createRecord struct {
@@ -83,12 +95,26 @@ type eventRecord struct {
 	At time.Time `json:"at"`
 }
 
+// materialRecord is the ownership and reclamation ledger entry for one
+// file under <data_dir>/materials. ClearAt is persisted, never derived
+// from file mtime; a re-appearing reference clears it again.
+type materialRecord struct {
+	RegisteredAt time.Time `json:"registered_at"`
+	ClearAt      time.Time `json:"clear_at,omitempty"`
+	// Conv 是登记时的来源会话 ID：业务 save 结束前（busy）在途附件
+	// 不算孤儿，防止被阻塞评论期间提前登记解除时刻。
+	Conv string `json:"conv,omitempty"`
+}
+
 const (
 	maxConvs          = 500
 	maxMessagesPerCov = 200
 	maxDraftsPerConv  = 20
 	maxCreateRecords  = 2000
 	maxEventRecords   = 5000
+	// materialClearAfter is the confirmed reference-free period before a
+	// registered material file is reclaimed.
+	materialClearAfter = 7 * 24 * time.Hour
 )
 
 type store struct {
@@ -100,6 +126,15 @@ type store struct {
 	// per hour, so a long-running process still reclaims residue that was
 	// younger than the window at startup.
 	lastTemp time.Time
+	// lastArchive throttles the idle-conversation archive sweep the same
+	// way; ordinary saves never pay for it.
+	lastArchive time.Time
+	// committedClears mirrors the ClearAt values of the last successful
+	// state commit. A material is only reclaimable once its confirmation
+	// time survived a real atomic commit; removeFile is injectable so the
+	// failure path is testable.
+	committedClears map[string]time.Time
+	removeFile      func(string) error
 }
 
 func storeTempNote(note string) {
@@ -118,10 +153,11 @@ func (s *store) sweepTemp() int {
 
 func newStore(dataDir string) (*store, error) {
 	s := &store{now: time.Now, st: state{
-		Convs:   map[string]*conversation{},
-		Feishu:  map[string]string{},
-		Creates: map[string]createRecord{},
-		Events:  map[string]eventRecord{},
+		Convs:     map[string]*conversation{},
+		Feishu:    map[string]string{},
+		Creates:   map[string]createRecord{},
+		Events:    map[string]eventRecord{},
+		Materials: map[string]materialRecord{},
 	}}
 	if dataDir == "" {
 		return s, nil
@@ -133,31 +169,98 @@ func newStore(dataDir string) (*store, error) {
 	// Residue from an interrupted write of a previous process predates
 	// this one, so it cannot belong to a live writer here.
 	s.lastTemp = s.now()
+	s.lastArchive = s.now()
 	s.sweepTemp()
 	raw, err := os.ReadFile(s.path)
 	if err == nil {
-		if err := json.Unmarshal(raw, &s.st); err != nil {
+		// Unmarshal into a zero state, never into the pre-initialized maps:
+		// a missing reference table must be rejected, not silently turned
+		// into an empty map that mistakes unprovable references for none.
+		var loaded state
+		if err := json.Unmarshal(raw, &loaded); err != nil {
 			return nil, failf("store", "状态文件损坏: %v", err)
 		}
-		if s.st.Convs == nil {
-			s.st.Convs = map[string]*conversation{}
+		if loaded.Convs == nil {
+			return nil, failf("store", "状态文件缺少引用表，拒绝按空引用处理")
 		}
-		if s.st.Feishu == nil {
-			s.st.Feishu = map[string]string{}
+		// 其他非引用字段沿用旧版 nil 时补空，避免无关旧格式启动失败。
+		if loaded.Feishu == nil {
+			loaded.Feishu = map[string]string{}
 		}
-		if s.st.Creates == nil {
-			s.st.Creates = map[string]createRecord{}
+		if loaded.Creates == nil {
+			loaded.Creates = map[string]createRecord{}
 		}
-		if s.st.Events == nil {
-			s.st.Events = map[string]eventRecord{}
+		if loaded.Events == nil {
+			loaded.Events = map[string]eventRecord{}
+		}
+		for id, c := range loaded.Convs {
+			if c == nil {
+				return nil, failf("store", "状态文件会话 %s 指针为空，拒绝加载", id)
+			}
+		}
+		s.st = loaded
+		if s.st.Materials == nil {
+			// Old format: admit only the real materials the old messages
+			// reference through an internal Ref matching their id. Unknown
+			// files on disk are never scanned or registered; unregistered
+			// entries are simply never reclaimed.
+			s.st.Materials = map[string]materialRecord{}
+			for _, c := range s.st.Convs {
+				for _, m := range c.Messages {
+					for _, a := range m.Attachments {
+						if validMaterialID(a.ID) && a.Ref == "/api/conversations/"+c.ID+"/materials/"+a.ID {
+							s.st.Materials[a.ID] = materialRecord{RegisteredAt: s.now()}
+						}
+					}
+				}
+			}
 		}
 	} else if !os.IsNotExist(err) {
 		return nil, causef("store", nil, err)
 	}
+	// ClearAt values loaded from disk were committed by a previous
+	// process; this one may reclaim against them after re-checking.
+	s.committedClears = map[string]time.Time{}
+	for id, rec := range s.st.Materials {
+		if !rec.ClearAt.IsZero() {
+			s.committedClears[id] = rec.ClearAt
+		}
+	}
+	// removeFile stays nil: production deletion goes through the scoped
+	// materials root. Tests may inject their own and restore nil.
+	// Archive idle unarchived conversations loaded from an older format,
+	// then verify every archive's payload against its reference index. A
+	// verification failure only pauses material deletion below; loading,
+	// routing and normal saves continue for every other conversation.
+	if s.path != "" {
+		s.sweepArchive(s.queueWaiting())
+	}
+	if err := s.verifyArchivedMaterials(); err != nil {
+		storeTempNote(fmt.Sprintf("归档核验未通过，材料回收暂停，保留附件: %v", err))
+	} else if err := s.sweepMaterials(); err != nil {
+		storeTempNote(fmt.Sprintf("材料回收暂停，保留原状: %v", err))
+	}
+	// One atomic startup commit persists the sealed archives, the migrated
+	// material ledger and the startup clear confirmations together. A
+	// failure keeps everything in memory for the next save.
+	if s.path != "" {
+		if err := s.commit(); err != nil {
+			storeTempNote(fmt.Sprintf("启动状态未落盘，留待下次保存: %v", err))
+		} else {
+			s.markClearsCommitted()
+		}
+	}
 	return s, nil
 }
 
-// save persists the state atomically; callers hold the lock.
+// save persists the state atomically; callers hold the lock. Every save
+// recomputes material references once: ClearAt is confirmed on the last
+// release and cleared the moment a reference reappears, and sweepMaterials
+// itself never commits — the single atomic commit below persists every
+// marker change together with the business state, and only then do the
+// confirmations become deletable in a later round. Residue reclamation
+// stays throttled to one round per hour; a maintenance failure never
+// blocks the business save.
 func (s *store) save() error {
 	if s.path == "" {
 		return nil
@@ -165,6 +268,63 @@ func (s *store) save() error {
 	if d := s.now().Sub(s.lastTemp); d >= time.Hour {
 		s.lastTemp = s.now()
 		s.sweepTemp()
+	}
+	// Hourly archive maintenance: newly idle conversations are sealed and
+	// persisted by this same atomic save; a failure keeps them live.
+	if d := s.now().Sub(s.lastArchive); d >= time.Hour {
+		s.lastArchive = s.now()
+		_, failed := s.sweepArchive(s.queueWaiting())
+		for _, id := range failed {
+			storeTempNote(fmt.Sprintf("会话 %s 归档失败，保留原内容", id))
+		}
+	}
+	savePrevClears := map[string]time.Time{}
+	for id, rec := range s.st.Materials {
+		if !rec.ClearAt.IsZero() {
+			savePrevClears[id] = rec.ClearAt
+		}
+	}
+	s.sweepMaterials()
+	if err := s.commit(); err != nil {
+		// 提交失败：回滚本次未提交的新 ClearAt，已提交过的旧值不动；
+		// 首次真正成功的提交才重新确认，避免沿用失败时刻的早期确认。
+		for id, rec := range s.st.Materials {
+			old, had := savePrevClears[id]
+			if had {
+				if !rec.ClearAt.Equal(old) {
+					rec.ClearAt = old
+					s.st.Materials[id] = rec
+				}
+			} else if !rec.ClearAt.IsZero() {
+				rec.ClearAt = time.Time{}
+				s.st.Materials[id] = rec
+			}
+		}
+		return err
+	}
+	s.markClearsCommitted()
+	return nil
+}
+
+// markClearsCommitted snapshots the non-zero ClearAt values after a
+// successful atomic commit, so a later deletion can prove its confirmation
+// survived; entries whose ClearAt returned to zero lose their stale
+// committed value, so a re-appearing reference forces a fresh window.
+func (s *store) markClearsCommitted() {
+	for id, rec := range s.st.Materials {
+		if rec.ClearAt.IsZero() {
+			delete(s.committedClears, id)
+			continue
+		}
+		s.committedClears[id] = rec.ClearAt
+	}
+}
+
+// commit marshals and atomically writes the state file; callers hold the
+// lock and no maintenance runs here.
+func (s *store) commit() error {
+	if s.path == "" {
+		return nil
 	}
 	raw, err := json.Marshal(&s.st)
 	if err != nil {
@@ -207,7 +367,27 @@ func (s *store) newConversation(kind, user, project, chat string) *conversation 
 // outlive the cache. Counting them would evict every new discussion as
 // soon as the number of completed handoffs reached maxConvs.
 func (s *store) evict() {
-	eligible := func(c *conversation) bool { return !c.busy && c.IssueID == "" && c.Pending == nil }
+	// Archive idle unbound conversations first: an archived conversation
+	// keeps its identity and confirms but never competes for the cache
+	// and is never dropped by the eviction below. Conversations whose
+	// seal just failed, that hold confirms, that a queued Feishu job will
+	// call back into, or whose time is unknown are protected from the
+	// eviction too.
+	waiting := s.queueWaiting()
+	var failed []string
+	if s.path != "" {
+		// 内存模式跳过归档：负载只驻留内存，压缩反序列化反而可能丢附件。
+		_, failed = s.sweepArchive(waiting)
+	}
+	failedSeal := map[string]bool{}
+	for _, id := range failed {
+		failedSeal[id] = true
+	}
+	eligible := func(c *conversation) bool {
+		return !c.busy && c.IssueID == "" && c.Pending == nil && c.Archived == nil &&
+			len(c.Confirms) == 0 && !waiting[c.ID] && !failedSeal[c.ID] &&
+			!c.UpdatedAt.IsZero()
+	}
 	count := 0
 	for _, c := range s.st.Convs {
 		if eligible(c) {
@@ -278,4 +458,141 @@ func (s *store) dropOldestEvent() {
 	if oldestKey != "" {
 		delete(s.st.Events, oldestKey)
 	}
+}
+
+// materialRefs collects every local material id still referenced by any
+// conversation in this store: live messages and archived reference
+// lists. The state is already in memory, so a scan cannot silently see
+// an empty index; any conversation present contributes its references.
+func (s *store) materialRefs() map[string]bool {
+	refs := map[string]bool{}
+	busy := map[string]bool{}
+	for _, c := range s.st.Convs {
+		if c.busy {
+			busy[c.ID] = true
+		}
+	}
+	for id, rec := range s.st.Materials {
+		if rec.Conv != "" && busy[rec.Conv] {
+			refs[id] = true
+		}
+	}
+	for _, c := range s.st.Convs {
+		for _, m := range c.Messages {
+			for _, a := range m.Attachments {
+				if a.ID != "" {
+					refs[a.ID] = true
+				}
+			}
+		}
+		for _, id := range c.ArchivedRefs {
+			refs[id] = true
+		}
+	}
+	return refs
+}
+
+// sweepMaterials runs one reclamation round over the registered materials
+// of this store's data directory. Enter and leave with e.mu held; the lock
+// is never released inside, so one reference snapshot taken at the top
+// stays valid for the whole round — no per-candidate rescans. No commit
+// happens here: phase one only sets or clears markers in memory and the
+// caller's single atomic save persists them; phase two deletes only
+// confirmations an earlier commit already survived (committedClears), so
+// a commit failure never leads to a deletion. Entries whose disk file is
+// a symlink, hard link, FIFO or other non regular file are never touched,
+// and the scoped root keeps every operation inside the real materials
+// directory even when the directory itself was swapped for a symlink.
+func (s *store) sweepMaterials() error {
+	if s.path == "" {
+		return nil
+	}
+	now := s.now()
+	refs := s.materialRefs()
+	// Phase zero: before any deletion may run, cross-check every archive's
+	// actual payload against its ArchivedRefs index. A missing or corrupt
+	// index can never be trusted as "no reference": deletion pauses with a
+	// redacted diagnostic until verification passes. Ordinary saves with
+	// no deletion candidates never unpack anything.
+	mayDelete := false
+	for id, rec := range s.st.Materials {
+		if rec.ClearAt.IsZero() || refs[id] {
+			continue
+		}
+		committed, ok := s.committedClears[id]
+		if !ok || !committed.Equal(rec.ClearAt) || now.Sub(rec.ClearAt) < materialClearAfter {
+			continue
+		}
+		mayDelete = true
+		break
+	}
+	if mayDelete {
+		if err := s.verifyArchivedMaterials(); err != nil {
+			storeTempNote(fmt.Sprintf("材料回收暂停，保留附件，归档核验未通过: %v", err))
+			return nil
+		}
+	}
+	// Phase one: first confirmation or clear on re-reference. The caller's
+	// commit persists these markers; until then no deletion can run.
+	for id, rec := range s.st.Materials {
+		if refs[id] {
+			rec.ClearAt = time.Time{}
+		} else if rec.ClearAt.IsZero() {
+			rec.ClearAt = now
+		}
+		s.st.Materials[id] = rec
+	}
+	if !mayDelete {
+		return nil
+	}
+	// Phase two: delete only committed, still-unreferenced confirmations.
+	root, err := openMaterialRoot(filepath.Dir(s.path))
+	if err != nil {
+		storeTempNote("材料回收暂停，保留原状")
+		return nil
+	}
+	defer root.Close()
+	for id, rec := range s.st.Materials {
+		if !validMaterialID(id) {
+			continue // a crafted or foreign name is never a deletion target
+		}
+		if rec.ClearAt.IsZero() || refs[id] {
+			continue
+		}
+		committed, ok := s.committedClears[id]
+		if !ok || !committed.Equal(rec.ClearAt) {
+			continue // the confirmation never survived a commit
+		}
+		if now.Sub(rec.ClearAt) < materialClearAfter {
+			continue
+		}
+		info, err := root.Lstat(id)
+		if err != nil {
+			if os.IsNotExist(err) {
+				// Already gone (previous deletion lost its record update):
+				// drop the stale record so the retry loop ends.
+				delete(s.st.Materials, id)
+				delete(s.committedClears, id)
+			}
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			continue // symlinks, hard-link-style specials and FIFOs are never this app's payload
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
+			continue // hard-linked content has references outside this store
+		}
+		remove := s.removeFile
+		if remove == nil {
+			remove = root.Remove
+		}
+		if err := remove(id); err != nil {
+			// err 只含根内相对名，不泄露路径。
+			storeTempNote(fmt.Sprintf("材料回收失败，保留重试: %v", err))
+			continue
+		}
+		delete(s.st.Materials, id)
+		delete(s.committedClears, id)
+	}
+	return nil
 }
