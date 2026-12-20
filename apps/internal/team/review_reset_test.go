@@ -117,7 +117,7 @@ fi`, []string{
 
 // TestResetNotSettleableByConsult: a consult conclusion is advisory — it can
 // never lift the reset. The refusal reaches the consult at the tool
-// boundary; its plain opinion is recorded but gates nothing, and only the
+// boundary; its blocker is advisory, and only the
 // independent delivery review settles the reset and publishes.
 func TestResetNotSettleableByConsult(t *testing.T) {
 	repo, bin, dir := parallelFixture(t)
@@ -137,7 +137,7 @@ func TestResetNotSettleableByConsult(t *testing.T) {
 	})
 	peer := fakeModelIn(t, bin, "peer", `test -f f.txt || exit 15`, []string{
 		`{"name":"cv_approve","arguments":{"summary":"I think it is fine","findings":[{"id":"F1","severity":"reset","title":"retry policy contradicts idempotency","status":"resolved","basis":"my own read"}]}}`,
-		`{"name":"cv_approve","arguments":{"summary":"advisory: the design could centralize retries"}}`,
+		`{"name":"cv_changes","arguments":{"summary":"advisory","findings":[{"severity":"blocker","title":"naming could be clearer"}]}}`,
 	})
 	review := fakeModelIn(t, bin, "review", `test -f f.txt || exit 15`, []string{
 		`{"name":"cv_changes","arguments":{"summary":"the retry rule is wrong across every entry point","findings":[{"severity":"reset","title":"retry policy contradicts idempotency"}]}}`,
@@ -167,74 +167,15 @@ func TestResetNotSettleableByConsult(t *testing.T) {
 	if rec[1].Decision != p.DecisionInvite || len(rec[1].Assignments) != 1 || rec[1].Assignments[0].Kind != p.KindConsult {
 		t.Fatalf("the consult batch is one atomic invitation: %+v", rec[1])
 	}
-	if rec[2].Kind != p.KindConsult || rec[2].Decision != "approve" || len(rec[2].Findings) != 0 {
+	if rec[2].Kind != p.KindConsult || rec[2].Decision != "changes" || rec[2].Member != "peer" || len(rec[2].Findings) != 1 || rec[2].Findings[0].ID != "F2" {
 		t.Fatalf("the consult opinion is recorded without the reset verdict it cannot state: %+v", rec[2])
 	}
 	if rec[3].Decision != "approve" || rec[3].Kind != "" || rec[3].Findings[0].Status != p.StatusResolved {
 		t.Fatalf("the delivery review settles the reset: %+v", rec[3])
 	}
-}
-
-// TestResetSpecialistDelegatedRecheckSettles: the Lead opens the reset and
-// delegates a formal specialist recheck with a declared scope. The
-// specialist's settlement is refused at the tool boundary until it states
-// the scope this recheck actually covered; with it, the settlement stands,
-// and the independent delivery review publishes on top of it.
-func TestResetSpecialistDelegatedRecheckSettles(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
-	j := baseJob(repo)
-	j.Base = headSHA(t, repo)
-	j.Digest = "reset-specialist-digest-1"
-	j.Branch = "clickvibe/reset-specialist"
-	lead := fakeModelIn(t, bin, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"add the retry feature"}]}}`,
-		`{"name":"cv_review","arguments":{"summary":"first review"}}`,
-		`{"name":"cv_reset","arguments":{"summary":"the retry rule fails on web and API with their own backoff; rework covers both","findings":[{"id":"F1","severity":"reset","title":"retry policy contradicts idempotency"}]}}`,
-		`{"name":"cv_review","arguments":{"reviewers":[{"id":"sp","kind":"specialist","specialist":"recheck","scope":"retry semantics"}],"summary":"formal recheck of the reworked retry semantics"}}`,
-		`{"name":"cv_review","arguments":{"summary":"delivery review"}}`,
-		`{"name":"cv_needs_input","arguments":{"summary":"unexpected"}}`,
-	})
-	worker := fakeModelIn(t, bin, "w", `echo x > f.txt`, []string{
-		`{"name":"cv_done","arguments":{"summary":"did it"}}`,
-	})
-	sp := fakeModelIn(t, bin, "sp", `test -f f.txt || exit 15`, []string{
-		`{"name":"cv_approve","arguments":{"summary":"rechecked","findings":[{"id":"F1","severity":"reset","title":"retry policy contradicts idempotency","status":"resolved","basis":"shared layer verified"}]}}`,
-		`{"name":"cv_approve","arguments":{"scope":"re-checked the retry rule across every entry point","summary":"rechecked","findings":[{"id":"F1","severity":"reset","title":"retry policy contradicts idempotency","status":"resolved","basis":"every entry point goes through the shared retry layer; re-ran the retry test"}]}}`,
-	})
-	review := fakeModelIn(t, bin, "review", `test -f f.txt || exit 15`, []string{
-		`{"name":"cv_changes","arguments":{"summary":"the retry rule is wrong across every entry point","findings":[{"severity":"reset","title":"retry policy contradicts idempotency"}]}}`,
-		`{"name":"cv_approve","arguments":{"summary":"looks fine to me"}}`,
-		`{"name":"cv_approve","arguments":{"summary":"delivery confirmed"}}`,
-	})
-	sink := &recSink{memSink: memSink{repo: repo}}
-	models := p.Models{Lead: lead, Worker: worker, Reviewer: review, TimeoutSeconds: 30,
-		Specialists: []p.Specialist{{ID: "recheck", Name: "Retry recheck", Description: "retry semantics", Model: sp}}}
-	r := runOK(t, t.Context(), j, models, dir, sink)
-	if r.Status != "ready" {
-		t.Fatalf("the delivery review publishes on the settled reset: %+v %v", r, sink.kinds())
-	}
-	if !sink.hasEvent("tool_error", "scope") {
-		t.Fatal("a delegated specialist must state the scope this recheck covered to settle the reset", sink.kinds())
-	}
-	if !sink.hasEvent("note", "no complete-candidate reviewer") {
-		t.Fatal("the specialist-only roster runs no delivery", sink.kinds())
-	}
-	rec := rounds(sink)
-	if len(rec) != 5 {
-		t.Fatalf("changes, reset record, invitation, specialist settlement and delivery approval: %+v", rec)
-	}
-	if rec[1].Decision != p.DecisionReset || rec[1].Member != "lead" {
-		t.Fatalf("the Lead's reset record stands: %+v", rec[1])
-	}
-	spRec := rec[3]
-	if spRec.Kind != p.KindSpecialist || spRec.Assigned != "retry semantics" || !strings.Contains(spRec.Scope, "retry") {
-		t.Fatalf("the settlement carries the delegation and the covered scope: %+v", spRec)
-	}
-	if spRec.Findings[0].ID != "F1" || spRec.Findings[0].Status != p.StatusResolved || spRec.Findings[0].Basis == "" {
-		t.Fatalf("the specialist settles the reset with its basis: %+v", spRec.Findings)
-	}
-	if rec[4].Decision != "approve" || r.Review.Round != 5 {
-		t.Fatalf("the delivery review publishes on top of the settlement: %+v %+v", rec[4], r.Review)
+	in := reviewerInput(t, review[0], 2)
+	if !strings.Contains(in, "Advisory findings") || !strings.Contains(in, "naming could be clearer") || len(publishes(&sink.memSink)) != 1 || modelTurns(&sink.memSink, "review") != 3 {
+		t.Fatal("consult finding lost or gated approval", in)
 	}
 }
 
@@ -438,15 +379,8 @@ func TestResetUnitTwoApprovalsOneResetBlocksThenIndependentOverturn(t *testing.T
 	}
 }
 
-// TestResetLeadOpensNewFindingBeforeAnyCommit: the Lead opens the design
-// reset itself, as the run's first action and before any Git change: the
-// record binds the unchanged starting head and fabricates no commit, the
-// program assigns the new reset finding its tracker ID, and the rework can
-// keep adjusting the division by that original ID — the Lead restates F1
-// with fresh progress, hands verification to another member who sees the
-// finding under the same ID, and a formal review settles F1 on the reworked
-// candidate.
-func TestResetLeadOpensNewFindingBeforeAnyCommit(t *testing.T) {
+// A reset opened on the starting head needs a scoped recheck before delivery.
+func TestLeadResetBeforeWorkRequiresScopedRecheck(t *testing.T) {
 	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
@@ -458,6 +392,7 @@ func TestResetLeadOpensNewFindingBeforeAnyCommit(t *testing.T) {
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"rework: one shared retry layer for every entry point"}]}}`,
 		`{"name":"cv_reset","arguments":{"summary":"progress: the shared retry layer is built; verification of every entry point comes next","findings":[{"id":"F1","severity":"reset","title":"retry policy contradicts idempotency"}]}}`,
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"v","task":"verify the shared retry paths on every entry point","specialist":"vdef"}]}}`,
+		`{"name":"cv_review","arguments":{"reviewers":[{"id":"sp","kind":"specialist","specialist":"recheck","scope":"retry semantics"}],"summary":"formal recheck of the reworked retry semantics"}}`,
 		`{"name":"cv_review","arguments":{"summary":"delivery review"}}`,
 		`{"name":"cv_needs_input","arguments":{"summary":"unexpected"}}`,
 	})
@@ -467,18 +402,23 @@ func TestResetLeadOpensNewFindingBeforeAnyCommit(t *testing.T) {
 	verifier := fakeModelIn(t, bin, "v", `echo "verified: web, api, runner" > h.txt`, []string{
 		`{"name":"cv_done","arguments":{"summary":"entry points verified"}}`,
 	})
+	sp := fakeModelIn(t, bin, "sp", `test -f f.txt || exit 15`, []string{
+		`{"name":"cv_approve","arguments":{"summary":"rechecked","findings":[{"id":"F1","severity":"reset","title":"retry policy contradicts idempotency","status":"resolved","basis":"shared layer verified"}]}}`,
+		`{"name":"cv_approve","arguments":{"scope":"re-checked the retry rule across every entry point","summary":"rechecked","findings":[{"id":"F1","severity":"reset","title":"retry policy contradicts idempotency","status":"resolved","basis":"every entry point goes through the shared retry layer; re-ran the retry test"}]}}`,
+	})
 	review := fakeModelIn(t, bin, "review", `test -f f.txt || exit 15`, []string{
-		`{"name":"cv_approve","arguments":{"summary":"the shared retry layer covers every entry point on this candidate","findings":[{"id":"F1","severity":"reset","title":"retry policy contradicts idempotency","status":"resolved","basis":"re-ran the retry test across web, API and the runner on this candidate"}]}}`,
+		`{"name":"cv_approve","arguments":{"summary":"looks fine to me"}}`,
+		`{"name":"cv_approve","arguments":{"summary":"delivery confirmed"}}`,
 	})
 	sink := &recSink{memSink: memSink{repo: repo}}
 	models := p.Models{Lead: lead, Worker: worker, Reviewer: review, TimeoutSeconds: 30,
-		Specialists: []p.Specialist{{ID: "vdef", Name: "Path verifier", Description: "verifies the shared paths", Model: verifier}}}
+		Specialists: []p.Specialist{{ID: "vdef", Name: "Path verifier", Description: "verifies the shared paths", Model: verifier}, {ID: "recheck", Name: "Retry recheck", Description: "retry semantics", Model: sp}}}
 	r := runOK(t, t.Context(), j, models, dir, sink)
 	if r.Status != "ready" {
 		t.Fatalf("the settling delivery review must publish: %+v %v", r, sink.kinds())
 	}
 	rec := rounds(sink)
-	if len(rec) != 3 {
+	if len(rec) != 5 {
 		t.Fatalf("the Lead's reset, its progress restatement and the settling approval are recorded: %+v", rec)
 	}
 	open := rec[0]
@@ -506,11 +446,21 @@ func TestResetLeadOpensNewFindingBeforeAnyCommit(t *testing.T) {
 	if !strings.Contains(inV, "F1") || !strings.Contains(inV, "verify the shared retry paths on every entry point") {
 		t.Fatalf("the verification handoff must carry the finding by its original ID and its own task: %s", inV)
 	}
-	if rec[2].Decision != "approve" || rec[2].Findings[0].ID != "F1" || rec[2].Findings[0].Status != p.StatusResolved || rec[2].Findings[0].Basis == "" {
-		t.Fatalf("the formal review settles the reset by its original ID with basis: %+v", rec[2])
+	if !sink.hasEvent("tool_error", "scope") {
+		t.Fatal("a delegated specialist must state the scope this recheck covered to settle the reset", sink.kinds())
 	}
-	if r.Review.Round != 3 {
-		t.Fatalf("the delivery carries the settling round: %+v", r.Review)
+	if !sink.hasEvent("note", "no complete-candidate reviewer") {
+		t.Fatal("the specialist-only roster runs no delivery", sink.kinds())
+	}
+	spRec := rec[3]
+	if spRec.Kind != p.KindSpecialist || spRec.Assigned != "retry semantics" || !strings.Contains(spRec.Scope, "retry") {
+		t.Fatalf("the settlement carries the delegation and the covered scope: %+v", spRec)
+	}
+	if spRec.Findings[0].ID != "F1" || spRec.Findings[0].Status != p.StatusResolved || spRec.Findings[0].Basis == "" {
+		t.Fatalf("the specialist settles the reset with its basis: %+v", spRec.Findings)
+	}
+	if rec[4].Decision != "approve" || r.Review.Round != 5 {
+		t.Fatalf("the delivery review publishes on top of the settlement: %+v %+v", rec[4], r.Review)
 	}
 }
 

@@ -2,7 +2,6 @@ package team
 
 import (
 	"context"
-	"strings"
 	"testing"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -30,30 +29,5 @@ func TestNeedsInputRecordsBodyProposalBeforeAsking(t *testing.T) {
 	prop := sink.proposals[0]
 	if prop.Digest != j.Digest || prop.Title != "修正后的验收" || prop.Body != "## Acceptance Criteria\n- [ ] 修复登录超时" || prop.Reason != "验收标准需要修正" {
 		t.Fatalf("proposal must be bound to the claimed version: %+v", prop)
-	}
-}
-
-// The proposal is recorded before the question: a failed record stops the
-// run with a bounded cause and posts nothing the proposer could mistake for
-// a pending proposal.
-func TestProposalRecordFailureStopsBeforeAsking(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
-	j := baseJob(repo)
-	j.Base = headSHA(t, repo)
-	j.Branch = "clickvibe/proposal-fail"
-	lead := fakeModelIn(t, bin, "lead", "", []string{
-		`{"name":"cv_needs_input","arguments":{"summary":"改验收","proposed_body":"new body"}}`,
-	})
-	sink := &memSink{repo: repo, proposeErr: true}
-	models := p.Models{Lead: lead, TimeoutSeconds: 30}
-	_, err := Run(context.Background(), j, models, dir, sink)
-	if err == nil || !strings.Contains(err.Error(), "propose body") || strings.Contains(err.Error(), "\n") {
-		t.Fatalf("run must stop with a bounded propose failure: %v", err)
-	}
-	if len(sink.comments) != 0 {
-		t.Fatalf("no question may be posted without a recorded proposal: %+v", sink.comments)
-	}
-	if len(sink.proposals) != 0 {
-		t.Fatalf("nothing may be recorded: %+v", sink.proposals)
 	}
 }

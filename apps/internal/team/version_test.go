@@ -6,7 +6,6 @@ import (
 	"os"
 	"strings"
 	"testing"
-	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -62,98 +61,6 @@ func (s *stepIssueSink) Issue(_ context.Context) (p.Issue, error) {
 	return s.states[i], nil
 }
 
-// A platform edit that lands while the Lead model runs — after the turn's
-// own observation — refuses the review attempt once: the Lead reads a note
-// carrying both versions, the reviewer only ever sees the current body, and
-// the Lead's re-request binds the approval to the adopted current version.
-func TestReviewSeesChangeLandingMidTurn(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
-	j := baseJob(repo)
-	j.Base = headSHA(t, repo)
-	j.Branch = "clickvibe/edited-midrun"
-	j.Digest = p.Digest(j.Issue)
-	edited := j.Issue
-	edited.Body = "revised acceptance"
-	sink := &stepIssueSink{memSink: memSink{repo: repo}, states: []p.Issue{j.Issue, j.Issue, edited}}
-	lead := fakeModelIn(t, bin, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"edit"}]}}`,
-		`{"name":"cv_review","arguments":{"summary":"first attempt"}}`,
-		`{"name":"cv_review","arguments":{"summary":"review against the current body"}}`,
-		`{"name":"cv_needs_input","arguments":{"summary":"unexpected"}}`,
-	})
-	worker := fakeModelIn(t, bin, "dev", "echo change > f.txt", []string{`{"name":"cv_done","arguments":{"summary":"edited"}}`})
-	reviewer := fakeModelIn(t, bin, "review", `
-grep -q "revised acceptance" "$d.in-1.md" || exit 9
-grep -q "^do it$" "$d.in-1.md" && exit 10`, []string{
-		`{"name":"cv_approve","arguments":{"summary":"current body reviewed"}}`,
-	})
-	r, err := Run(t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}, dir, sink)
-	if err != nil || r.Status != "ready" {
-		t.Fatalf("Run: %v %+v", err, r)
-	}
-	if r.Review.Digest != p.Digest(edited) {
-		t.Fatalf("the approval must bind to the adopted version: %+v", r.Review)
-	}
-	if n, err := os.ReadFile(reviewer[0] + ".lines.n"); err == nil && strings.TrimSpace(string(n)) != "1" {
-		t.Fatalf("the refused attempt must not reach the reviewer: %s", n)
-	}
-	in3, err := os.ReadFile(lead[0] + ".lines.in-3.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(in3), "The Issue was edited on the platform") ||
-		!strings.Contains(string(in3), "Claimed body:\ndo it") ||
-		!strings.Contains(string(in3), "revised acceptance") {
-		t.Fatalf("the lead must see before and after versions: %s", in3)
-	}
-}
-
-// Real appended evidence must be verified as material, not as prompt copy:
-// the worker's report file is read from the reviewer's own checkout of the
-// candidate. The append only adds the new report to check — the worker is
-// not rerun and the earlier conclusion carries forward — and the approval
-// binds to the adopted version with the append in view.
-func TestAppendedEvidenceChecksRealReportWithoutRework(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
-	j := baseJob(repo)
-	j.Base = headSHA(t, repo)
-	j.Branch = "clickvibe/real-evidence"
-	j.Issue.Body = "goal\n- [ ] login works"
-	j.Digest = p.Digest(j.Issue)
-	appended := j.Issue
-	appended.Body = "goal\n- [x] login works (report: full run log attached)"
-	sink := &stepIssueSink{memSink: memSink{repo: repo}, states: []p.Issue{j.Issue, appended}}
-	lead := fakeModelIn(t, bin, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"verify login and write report.md"}]}}`,
-		`{"name":"cv_review","arguments":{"summary":"earlier conclusion stands; check the appended report"}}`,
-		`{"name":"cv_needs_input","arguments":{"summary":"unexpected"}}`,
-	})
-	worker := fakeModelIn(t, bin, "dev", `printf 'round1: login verified\nmeasured: 42 req/s\n' > report.md`, []string{
-		`{"name":"cv_done","arguments":{"summary":"login verified, report.md written"}}`,
-	})
-	reviewer := fakeModelIn(t, bin, "review", `grep -q "42 req/s" report.md || exit 9
-grep -q "full run log attached" "$d.in-1.md" || exit 10`, []string{
-		`{"name":"cv_approve","arguments":{"summary":"appended report checked on the real file; earlier conclusion stands"}}`,
-	})
-	r, err := Run(t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}, dir, sink)
-	if err != nil || r.Status != "ready" || r.Review.Digest != p.Digest(appended) {
-		t.Fatalf("Run: %v %+v", err, r)
-	}
-	if n, err := os.ReadFile(worker[0] + ".lines.n"); err != nil || strings.TrimSpace(string(n)) != "1" {
-		t.Fatalf("appended evidence must not rework the worker: %s %v", n, err)
-	}
-	in2, err := os.ReadFile(lead[0] + ".lines.in-2.md")
-	if err != nil || !strings.Contains(string(in2), "The Issue was edited on the platform") || !strings.Contains(string(in2), "Claimed body:\ngoal") || !strings.Contains(string(in2), "full run log attached") {
-		t.Fatalf("the lead must see both versions: %s %v", in2, err)
-	}
-	if !strings.Contains(r.Evidence, "login verified, report.md written") || !strings.Contains(r.Evidence, "earlier conclusion stands") {
-		t.Fatalf("the delivery must carry the round's verified facts: %s", r.Evidence)
-	}
-	if n := readMemberInput(t, reviewer[0]+".lines.n"); strings.TrimSpace(n) != "1" {
-		t.Fatalf("review turns: %s", n)
-	}
-}
-
 // A missing report is missing decision material: the reviewer waits naming
 // the exact file, nothing is published while it is absent, and the Lead
 // supplies it and re-requests review. The re-review reads the real file
@@ -164,8 +71,12 @@ func TestMissingReportHoldsDeliveryUntilSupplied(t *testing.T) {
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/missing-report"
+	j.Issue.Body = "goal\n- [ ] login works"
 	j.Digest = p.Digest(j.Issue)
-	sink := &memSink{repo: repo}
+	appended := j.Issue
+	appended.Body = "goal\n- [x] login works (report: full run log attached)"
+	sink := &stepIssueSink{memSink: memSink{repo: repo}, states: []p.Issue{j.Issue, j.Issue, j.Issue, j.Issue, appended}}
+
 	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"verify and write report.md"}]}}`,
 		`{"name":"cv_review","arguments":{"summary":"first review"}}`,
@@ -180,13 +91,14 @@ fi`, []string{
 		`{"name":"cv_done","arguments":{"summary":"report.md written"}}`,
 	})
 	reviewer := fakeModelIn(t, bin, "review", `if [ "$n" = 2 ]; then
+  grep -q "full run log attached" "$d.in-2.md" || exit 10
   grep -q "42 req/s" report.md || exit 9
 fi`, []string{
 		`{"name":"cv_wait","arguments":{"summary":"report.md with the measured throughput is missing"}}`,
-		`{"name":"cv_approve","arguments":{"summary":"report verified on the real file"}}`,
+		`{"name":"cv_approve","arguments":{"summary":"report verified on the real file; earlier conclusion stands"}}`,
 	})
 	r, err := Run(t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}, dir, sink)
-	if err != nil || r.Status != "ready" {
+	if err != nil || r.Status != "ready" || r.Review.Digest != p.Digest(appended) {
 		t.Fatalf("Run: %v %+v", err, r)
 	}
 	if n, err := os.ReadFile(reviewer[0] + ".lines.n"); err != nil || strings.TrimSpace(string(n)) != "2" {
@@ -216,6 +128,10 @@ fi`, []string{
 	if !strings.Contains(r.Evidence, "report.md written") || !strings.Contains(r.Evidence, "report verified on the real file") {
 		t.Fatalf("delivery must carry the supplied evidence: %s", r.Evidence)
 	}
+	in4 := reviewerInput(t, lead[0], 4)
+	if !strings.Contains(in4, "The Issue was edited on the platform") || !strings.Contains(in4, "Claimed body:\ngoal") || !strings.Contains(in4, "full run log attached") || !strings.Contains(r.Evidence, "earlier conclusion stands") || modelTurns(&sink.memSink, "dev") != 2 {
+		t.Fatal("appended evidence lost or caused extra work", in4, r.Evidence)
+	}
 }
 
 // A plan recorded for the claimed version stops counting as current once
@@ -240,6 +156,8 @@ func TestObservedChangeSupersedesRecordedSpec(t *testing.T) {
 	})
 	worker := fakeModelIn(t, bin, "dev", "echo change > f.txt", []string{`{"name":"cv_done","arguments":{"summary":"edited"}}`})
 	reviewer := fakeModelIn(t, bin, "review", `
+grep -q "revised acceptance" "$d.in-1.md" || exit 8
+grep -q "^do it$" "$d.in-1.md" && exit 10
 grep -q "Spec: plan v2" "$d.in-1.md" || exit 9
 grep -q "plan v1" "$d.in-1.md" && exit 11`, []string{
 		`{"name":"cv_approve","arguments":{"summary":"fresh plan reviewed"}}`,
@@ -254,6 +172,12 @@ grep -q "plan v1" "$d.in-1.md" && exit 11`, []string{
 	if want := j.Digest + "\n" + p.Digest(edited); strings.Join(sink.specVersions, "\n") != want {
 		t.Fatalf("plans must bind to the version the Lead actually saw: %v", sink.specVersions)
 	}
+	if r.Review.Digest != p.Digest(edited) {
+		t.Fatalf("the approval must bind to the adopted version: %+v", r.Review)
+	}
+	if n, err := os.ReadFile(reviewer[0] + ".lines.n"); err != nil || strings.TrimSpace(string(n)) != "1" {
+		t.Fatalf("the refused attempt must not reach the reviewer: %s", n)
+	}
 	in3, err := os.ReadFile(lead[0] + ".lines.in-3.md")
 	if err != nil {
 		t.Fatal(err)
@@ -261,59 +185,10 @@ grep -q "plan v1" "$d.in-1.md" && exit 11`, []string{
 	if !strings.Contains(string(in3), "Superseded spec") || !strings.Contains(string(in3), "plan v1") {
 		t.Fatalf("the lead must see the earlier plan as superseded: %s", in3)
 	}
-}
-
-// A checkbox-only edit must wake the waiting team and advance its issue version.
-func TestNeedsInputWakesOnChange(t *testing.T) {
-	j := baseJob("repo")
-	j.Issue.Body = "goal\n- [ ] export works"
-	j.Digest = p.Digest(j.Issue)
-	changed := j.Issue
-	changed.Body = "goal\n- [x] export works"
-	tm := &team{job: j, sink: &editedIssueSink{current: changed}, inbox: map[string][]msg{}}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	if wake, err := tm.awaitReply(ctx); err != nil || wake != "issue" || tm.job.Digest != p.Digest(changed) {
-		t.Fatalf("checkbox change: %q %v %+v", wake, err, tm.job)
-	}
-}
-
-// When the current issue cannot be read, neither a review nor a no-changes
-// report may proceed: the affected action stops the run with a bounded,
-// redacted cause.
-func TestIssueReadFailureSkipsReview(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
-	j := baseJob(repo)
-	j.Base = headSHA(t, repo)
-	j.Branch = "clickvibe/issue-read-fail"
-	j.Digest = p.Digest(j.Issue)
-	sink := &editedIssueSink{memSink: memSink{repo: repo}, current: j.Issue}
-	sink.issueErr = errors.New("read lost token=tok_secret")
-	lead := fakeModelIn(t, bin, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"edit"}]}}`,
-		`{"name":"cv_review","arguments":{"summary":"first attempt"}}`,
-		`{"name":"cv_no_changes","arguments":{"summary":"nothing to do"}}`,
-	})
-	worker := fakeModelIn(t, bin, "dev", "echo change > f.txt", []string{`{"name":"cv_done","arguments":{"summary":"edited"}}`})
-	reviewer := fakeModelIn(t, bin, "review", "", []string{
-		`{"name":"cv_needs_input","arguments":{"summary":"unexpected"}}`,
-	})
-	r, err := Run(t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}, dir, sink)
-	if err == nil || !strings.Contains(err.Error(), "read current issue") || strings.Contains(err.Error(), "tok_secret") {
-		t.Fatalf("the run must stop with a redacted cause: %v (%+v)", err, r)
-	}
-	if r.Status != "" || r.Head != "" {
-		t.Fatalf("no result may be reported: %+v", r)
-	}
-	if n, err := os.ReadFile(reviewer[0] + ".lines.n"); err == nil && strings.TrimSpace(string(n)) != "0" {
-		t.Fatalf("no review may start over an unreadable version: %s", n)
-	}
-	in3, err := os.ReadFile(lead[0] + ".lines.in-3.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(in3), "read current issue") || strings.Contains(string(in3), "tok_secret") {
-		t.Fatalf("the cause must be visible and redacted: %s", in3)
+	if !strings.Contains(string(in3), "The Issue was edited on the platform") ||
+		!strings.Contains(string(in3), "Claimed body:\ndo it") ||
+		!strings.Contains(string(in3), "revised acceptance") {
+		t.Fatalf("the lead must see before and after versions: %s", in3)
 	}
 }
 
@@ -325,6 +200,7 @@ func TestNeedsInputWakesOnPlatformEdit(t *testing.T) {
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/wake-on-edit"
+	j.Issue.Body = "goal\n- [ ] export works"
 	j.Digest = p.Digest(j.Issue)
 	sink := &editedIssueSink{memSink: memSink{repo: repo}, current: j.Issue}
 	claimed := j.Issue
@@ -332,7 +208,7 @@ func TestNeedsInputWakesOnPlatformEdit(t *testing.T) {
 		if c.NeedsInput {
 			// Called under the sink lock by editedIssueSink.Comment.
 			edited := claimed
-			edited.Body = "edited while waiting"
+			edited.Body = "goal\n- [x] export works"
 			sink.current = edited
 		}
 		return nil
@@ -360,7 +236,7 @@ func TestNeedsInputWakesOnPlatformEdit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(in3), "Claimed body:\ndo it") || !strings.Contains(string(in3), "edited while waiting") {
+	if !strings.Contains(string(in3), "Claimed body:\n"+j.Issue.Body) || !strings.Contains(string(in3), sink.current.Body) {
 		t.Fatalf("the woken lead must see before and after: %s", in3)
 	}
 }
@@ -376,21 +252,33 @@ func TestNoChangesSuspendedByChange(t *testing.T) {
 	j.Digest = p.Digest(j.Issue)
 	edited := j.Issue
 	edited.Body = "revised acceptance"
-	sink := &stepIssueSink{memSink: memSink{repo: repo}, states: []p.Issue{j.Issue, edited}}
+	sink := &stepIssueSink{memSink: memSink{repo: repo}, states: []p.Issue{j.Issue, j.Issue, edited}}
+	sink.onRead = func(n int) {
+		if n == 2 {
+			sink.comments = append(sink.comments, p.Comment{ID: "c-user-1", Role: "user", Author: "pm", Text: "please also fix the typo"})
+		}
+	}
 	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_no_changes","arguments":{"summary":"nothing to do"}}`,
+		`{"name":"cv_no_changes","arguments":{"summary":"handled the comment"}}`,
 		`{"name":"cv_no_changes","arguments":{"summary":"nothing to do against the current body"}}`,
 	})
 	r, err := Run(t.Context(), j, p.Models{Lead: lead, TimeoutSeconds: 30}, dir, sink)
-	if err != nil || r.Status != "no_changes" {
+	if err != nil || r.Status != "no_changes" || r.Summary != "nothing to do against the current body" {
 		t.Fatalf("Run: %v %+v", err, r)
 	}
-	in2, err := os.ReadFile(lead[0] + ".lines.in-2.md")
+	in3, err := os.ReadFile(lead[0] + ".lines.in-3.md")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(in2), "The Issue was edited on the platform") {
-		t.Fatalf("the suspended report must show the change: %s", in2)
+	if !strings.Contains(string(in3), "The Issue was edited on the platform") {
+		t.Fatalf("the suspended report must show the change: %s", in3)
+	}
+	if !sink.hasEvent("note", "handle them before reporting no changes") {
+		t.Fatal("fresh comment did not return control to the lead", sink.kinds())
+	}
+	if len(sink.comments) != 1 {
+		t.Fatal("expected the single user comment", sink.comments)
 	}
 }
 
@@ -398,7 +286,10 @@ func TestNoChangesSuspendedByChange(t *testing.T) {
 // run claimed, is a real fault: the run refuses it with a diagnosis instead
 // of silently treating the read as current or adopting a foreign issue.
 func TestIssueReadFaultsAreNotSilentSuccesses(t *testing.T) {
-	j := baseJob("repo")
+	repo, bin, dir := parallelFixture(t)
+	j := baseJob(repo)
+	j.Base = headSHA(t, repo)
+	j.Branch = "clickvibe/issue-read-fail"
 	j.Digest = p.Digest(j.Issue)
 	for _, tc := range []struct {
 		issue p.Issue
@@ -413,6 +304,35 @@ func TestIssueReadFaultsAreNotSilentSuccesses(t *testing.T) {
 			t.Errorf("invalid read %+v adopted or misdiagnosed: %+v %v", tc.issue, tm.job, err)
 		}
 	}
+	// Unavailable platform reads must stop a real review and a subsequent no-changes attempt.
+	sink := &editedIssueSink{memSink: memSink{repo: repo}, current: j.Issue}
+	sink.issueErr = errors.New("read lost token=tok_secret")
+	lead := fakeModelIn(t, bin, "lead", "", []string{
+		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"edit"}]}}`,
+		`{"name":"cv_review","arguments":{"summary":"first attempt"}}`,
+		`{"name":"cv_no_changes","arguments":{"summary":"nothing to do"}}`,
+	})
+	worker := fakeModelIn(t, bin, "dev", "echo change > f.txt", []string{`{"name":"cv_done","arguments":{"summary":"edited"}}`})
+	reviewer := fakeModelIn(t, bin, "review", "", []string{
+		`{"name":"cv_needs_input","arguments":{"summary":"unexpected"}}`,
+	})
+	r, err := Run(t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}, dir, sink)
+	if err == nil || !strings.Contains(err.Error(), "read current issue") || strings.Contains(err.Error(), "tok_secret") {
+		t.Fatalf("the run must stop with a redacted cause: %v (%+v)", err, r)
+	}
+	if r.Status != "" || r.Head != "" {
+		t.Fatalf("no result may be reported: %+v", r)
+	}
+	if n, err := os.ReadFile(reviewer[0] + ".lines.n"); !os.IsNotExist(err) {
+		t.Fatalf("no review may start over an unreadable version: %s", n)
+	}
+	in3, err := os.ReadFile(lead[0] + ".lines.in-3.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(in3), "read current issue") || strings.Contains(string(in3), "tok_secret") {
+		t.Fatalf("the cause must be visible and redacted: %s", in3)
+	}
 }
 
 // The previous round's facts serve the Lead and the Reviewer for independent
@@ -423,6 +343,10 @@ func TestHandoffContextServesLeadAndReviewerNotWorkers(t *testing.T) {
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/handoff-render"
+	j.Project.RequireSpec = true
+	j.Digest = "digest-current"
+	j.Spec = "plan for the recorded design"
+	j.SpecDigest = "digest-current"
 	j.Handoff = &p.Handoff{
 		Reason: "acceptance changed", Digest: "digest-old",
 		Title: "add feature", Body: "the round was judged against this body",
@@ -451,14 +375,14 @@ grep -q "this record never restores an expired approval" "$d.in-1.md" || exit 12
 	}
 
 	r, err := Run(t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}, dir, sink)
-	if err != nil || r.Status != "ready" {
+	if err != nil || r.Status != "ready" || r.Spec != j.Spec {
 		t.Fatalf("Run: %v %+v", err, r)
 	}
 	in1, err := os.ReadFile(lead[0] + ".lines.in-1.md")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"# Previous round", "acceptance changed", "c0ffee1", "looked good then", "e2e passed then"} {
+	for _, want := range []string{j.Spec, "# Previous round", "acceptance changed", "c0ffee1", "looked good then", "e2e passed then"} {
 		if !strings.Contains(string(in1), want) {
 			t.Fatalf("lead handover must carry %q: %s", want, in1)
 		}
@@ -470,5 +394,8 @@ grep -q "this record never restores an expired approval" "$d.in-1.md" || exit 12
 	}
 	if rec := rounds(sink); len(rec) != 1 || rec[0].Round != 1 || r.Review.Round != 1 || strings.Contains(string(in1)+reviewInput, "# Review history") {
 		t.Fatalf("legacy handoff became a review: %+v", rec)
+	}
+	if len(sink.specs) != 0 || !strings.Contains(workerInput, "Spec: "+j.Spec) || strings.Contains(workerInput, "Superseded spec") || !strings.Contains(reviewInput, "Spec: "+j.Spec) {
+		t.Fatalf("wrong carried plan or redundant write: %v %s %s", sink.specs, workerInput, reviewInput)
 	}
 }

@@ -242,9 +242,11 @@ func TestBoardMCPReadPostQuotesAndPaging(t *testing.T) {
 			Time: "2026-01-03T00:00:00Z", Project: "beta"},
 	}
 	var last p.BoardRequest
+	posts := 0
 	sink := &memSink{onBoard: func(r p.BoardRequest) ([]p.Post, error) {
 		last = r
 		if r.Op == "post" {
+			posts++
 			return []p.Post{{BoardRequest: p.BoardRequest{ID: "new-9", Agent: r.Agent, Role: r.Role, Op: "post", Text: r.Text}}}, nil
 		}
 		if r.Filter.Before == "cur-2" {
@@ -252,7 +254,7 @@ func TestBoardMCPReadPostQuotesAndPaging(t *testing.T) {
 		}
 		return store[0:2], nil
 	}}
-	_, sess := boardSession(t, sink, "dev")
+	tm, sess := boardSession(t, sink, "dev")
 
 	// The rendered page decodes back into the wire post type; an empty
 	// AuthorDisplay falls back to the profile name, then the agent.
@@ -301,13 +303,12 @@ func TestBoardMCPReadPostQuotesAndPaging(t *testing.T) {
 	if res.IsError || !strings.Contains(res.Content[0]["text"], `"id":"new-9"`) {
 		t.Fatal("post must return its id", res)
 	}
-}
-
-func TestBoardMCPFailureReceiptsAndClose(t *testing.T) {
-	sink := &memSink{boardErr: true}
-	tm, sess := boardSession(t, sink, "dev")
-
-	out := boardCall(t, sess, 1, "cv_board_post", `{"message":"hello"}`)
+	replay := boardCall(t, sess, 3, "cv_board_post", `{"message":"posted","quotes":["p1"]}`)
+	if posts != 1 || replay.IsError || replay.Content[0]["text"] != res.Content[0]["text"] {
+		t.Fatal("receipt replay wrote twice", posts, replay)
+	}
+	sink.boardErr = true
+	out := boardCall(t, sess, 4, "cv_board_post", `{"message":"hello"}`)
 	if !out.IsError || !strings.Contains(out.Content[0]["text"], "board down") {
 		t.Fatal(out)
 	}
@@ -315,38 +316,23 @@ func TestBoardMCPFailureReceiptsAndClose(t *testing.T) {
 		t.Fatal("expected a non-blocking note", notes)
 	}
 	// The failure must not block the session: ordinary tools still work.
-	if res := boardCall(t, sess, 2, "cv_talk", `{"to":"lead","message":"still here"}`); res.IsError {
+	if res := boardCall(t, sess, 5, "cv_talk", `{"to":"lead","message":"still here"}`); res.IsError {
 		t.Fatal(res)
 	}
 	if got := tm.drain("lead"); len(got) != 1 || got[0].Text != "still here" {
 		t.Fatal(got)
 	}
 
-	// A repeated post with the same tool request ID replays the receipt and
-	// must not reach the sink twice.
-	hits := 0
-	ok := &memSink{onBoard: func(r p.BoardRequest) ([]p.Post, error) {
-		hits++
-		return []p.Post{{BoardRequest: p.BoardRequest{ID: "kept-1", Agent: r.Agent, Role: r.Role, Op: "post", Text: r.Text}}}, nil
-	}}
-	_, sess2 := boardSession(t, ok, "dev")
-	first := boardCall(t, sess2, 7, "cv_board_post", `{"message":"once"}`)
-	replay := boardCall(t, sess2, 7, "cv_board_post", `{"message":"once"}`)
-	if hits != 1 || first.IsError || replay.IsError || first.Content[0]["text"] != replay.Content[0]["text"] {
-		t.Fatal("receipt replay must not write the post twice", hits, first, replay)
-	}
-
-	// An empty response for a post is an error, not a silent success.
-	empty := &memSink{onBoard: func(p.BoardRequest) ([]p.Post, error) { return nil, nil }}
-	_, sess3 := boardSession(t, empty, "dev")
-	if res := boardCall(t, sess3, 8, "cv_board_post", `{"message":"ghost"}`); !res.IsError || !strings.Contains(res.Content[0]["text"], "no id") {
+	sink.boardErr = false
+	sink.onBoard = nil
+	if res := boardCall(t, sess, 8, "cv_board_post", `{"message":"ghost"}`); !res.IsError || !strings.Contains(res.Content[0]["text"], "no id") {
 		t.Fatal(res)
 	}
 
-	sess2.mu.Lock()
-	sess2.closed = true
-	sess2.mu.Unlock()
-	if res := boardCall(t, sess2, 9, "cv_board_read", `{}`); !res.IsError || !strings.Contains(res.Content[0]["text"], "turn ended") {
+	sess.mu.Lock()
+	sess.closed = true
+	sess.mu.Unlock()
+	if res := boardCall(t, sess, 9, "cv_board_read", `{}`); !res.IsError || !strings.Contains(res.Content[0]["text"], "turn ended") {
 		t.Fatal(res)
 	}
 }

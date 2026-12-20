@@ -79,9 +79,8 @@ func TestUpdatedTargetConflictReturnsToLead(t *testing.T) {
 }
 
 func TestLeadTracksBranchAtIntegration(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
-	barrier := filepath.Join(os.Getenv("GOCACHE"), "barrier")
+	repo, bin, dir := parallelFixture(t)
+	barrier := filepath.Join(bin, "barrier")
 	job := baseJob(repo)
 	job.Base = headSHA(t, repo)
 	job.Branch = "clickvibe/track"
@@ -104,14 +103,14 @@ func TestLeadTracksBranchAtIntegration(t *testing.T) {
 		parallel = headSHA(t, repo)
 		return parallel, nil
 	}}
-	models := p.Models{
-		Lead: fakeModel(t, dir, "lead", "", []string{
+	models := p.Models{MaxWorkers: 2,
+		Lead: fakeModelIn(t, bin, "lead", "", []string{
 			`{"name":"cv_assign","arguments":{"assignments":[{"id":"w1","task":"a"},{"id":"w2","task":"b"}]}}`,
 			`{"name":"cv_review","arguments":{}}`,
 			`{"name":"cv_review","arguments":{}}`,
 		}),
-		Worker:   idModel(t, dir, "dev", barrier, 2),
-		Reviewer: fakeModel(t, dir, "review", "test -f w1.txt || exit 3; test -f w2.txt || exit 4; grep -q advanced base.txt || exit 5", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`}),
+		Worker:   idModel(t, bin, "dev", barrier, 2),
+		Reviewer: fakeModelIn(t, bin, "review", "test -f w1.txt || exit 3; test -f w2.txt || exit 4; grep -q advanced base.txt || exit 5", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`}),
 	}
 	res, err := Run(t.Context(), job, models, dir, sink)
 	if err != nil || res.Status != "ready" {
@@ -127,21 +126,50 @@ func TestLeadTracksBranchAtIntegration(t *testing.T) {
 	if _, err := os.Stat(models.Reviewer[0] + ".lines.in-2.md"); !os.IsNotExist(err) {
 		t.Fatal("failed sync also triggered review")
 	}
+	// both workers passed the two-party barrier, proving concurrency
+	for _, id := range []string{"w1", "w2"} {
+		if _, err := os.Stat(filepath.Join(barrier, "marker-"+id)); err != nil {
+			t.Fatalf("worker %s never reached the barrier: %v", id, err)
+		}
+		out, err := exec.Command("git", "-C", repo, "show", "refs/heads/"+job.Branch+":"+id+".txt").Output()
+		if err != nil || string(out) != id+"\n" {
+			t.Fatalf("real edit by %s not published: %v %q", id, err, out)
+		}
+	}
 }
 
 func TestLeadSyncWithoutAnyWorker(t *testing.T) {
 	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
-	if b, e := exec.Command("git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "advance").CombinedOutput(); e != nil {
-		t.Fatal(e, string(b))
-	}
-	lead := fakeModelIn(t, bin, "lead", `if [ "$n" = 2 ]; then test "$(git rev-parse HEAD)" = `+headSHA(t, repo)+` || exit 9; fi`, []string{
+	j.Head = commitTree(t, repo, j.Base, "empty resume")
+	target := commitTree(t, repo, j.Head, "target advance")
+	privateGitTestRun(t, repo, "update-ref", "refs/heads/main", target)
+	lead := fakeModelIn(t, bin, "lead", `if [ "$n" = 3 ]; then test "$(git rev-parse HEAD)" = `+headSHA(t, repo)+` || exit 9; fi`, []string{
+		`{"name":"cv_review","arguments":{}}`,
 		`{"name":"cv_integrate","arguments":{}}`,
 		`{"name":"cv_no_changes","arguments":{"summary":"already done"}}`})
-	r, e := Run(t.Context(), j, p.Models{Lead: lead}, dir, &memSink{repo: repo})
-	if e != nil || r.Status != "no_changes" {
+	reads := 0
+	sink := &memSink{repo: repo, readBase: func() (string, error) {
+		reads++
+		if reads == 1 {
+			return j.Base, nil
+		}
+		return target, nil
+	}}
+	j.Branch = ""
+	r, e := Run(t.Context(), j, p.Models{Lead: lead}, dir, sink)
+	if e != nil || r.Status != "no_changes" || r.Summary != "already done" || hasPublish(sink) || !sink.hasEvent("note", "no changes") || reads != 2 {
 		t.Fatal(e, r)
+	}
+	found := false
+	for _, e := range sink.events {
+		if e.Kind == "start" && strings.HasPrefix(e.Text, "clickvibe/") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("generated clickvibe/ branch not logged: %+v", sink.events)
 	}
 }
 

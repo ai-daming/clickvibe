@@ -28,13 +28,14 @@ func roleIsolationQuote(s string) string {
 }
 
 func TestRoleFilesystemIsolation(t *testing.T) {
+	t.Parallel()
 	must := func(err error) {
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	repo := initRepo(t)
+	repo := initRepoIn(t, t.TempDir())
 	tm := &team{
 		inbox: map[string][]msg{},
 		repo:  repo, dir: t.TempDir(), base: headSHA(t, repo), branch: "clickvibe/isolated", job: baseJob(repo), sink: &memSink{repo: repo}, members: map[string]*member{},

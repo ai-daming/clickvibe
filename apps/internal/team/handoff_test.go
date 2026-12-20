@@ -3,7 +3,6 @@ package team
 import (
 	"context"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -136,12 +135,12 @@ fi`, []string{
 }
 
 func TestLeadCanReviewSubsetBeforeAnotherWorkerEnds(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/early"
-	marker := filepath.Join(os.Getenv("GOCACHE"), "release-slow")
-	lead := fakeModel(t, dir, "lead", fmt.Sprintf(`if [ "$n" = 3 ]; then
+	marker := filepath.Join(bin, "release-slow")
+	lead := fakeModelIn(t, bin, "lead", fmt.Sprintf(`if [ "$n" = 3 ]; then
   [ "$(git -C %q rev-parse refs/heads/clickvibe/early)" = "$(git -C %q rev-parse main)" ] || exit 24
   touch %q
 fi`, repo, repo, marker), []string{
@@ -149,7 +148,7 @@ fi`, repo, repo, marker), []string{
 		`{"name":"cv_review","arguments":{"integrate":["fast"]}}`,
 		`{"name":"cv_review","arguments":{}}`,
 	})
-	review := fakeModel(t, dir, "review", `test -f fast.txt || exit 21
+	review := fakeModelIn(t, bin, "review", `test -f fast.txt || exit 21
 if [ "$n" = 1 ]; then test ! -e slow.txt || exit 22
 else test -f slow.txt || exit 23
 fi`, []string{
@@ -159,7 +158,7 @@ fi`, []string{
 	sink := &memSink{repo: repo}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	r, err := Run(ctx, j, p.Models{Lead: lead, Worker: slowFastWorker(t, dir, marker), Reviewer: review, MaxWorkers: 2}, dir, sink)
+	r, err := Run(ctx, j, p.Models{Lead: lead, Worker: slowFastWorker(t, bin, marker), Reviewer: review, MaxWorkers: 2}, dir, sink)
 	if err != nil || r.Status != "ready" || !strings.Contains(r.Summary, "everything checked") || !sink.hasEvent("note", "fast only") {
 		t.Fatalf("partial review did not hand back to Lead: %v %+v %v", err, r, sink.kinds())
 	}

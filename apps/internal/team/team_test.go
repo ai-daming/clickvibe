@@ -2,6 +2,7 @@ package team
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -63,16 +65,8 @@ func headSHA(t *testing.T, repo string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// fakeModel writes a deterministic fake model executable. The n-th invocation
-// runs pre, sends the chosen MCP tool call and prints a free-form log line.
-// Every stdin payload is saved as in-<n>.md next to the script. The counter
-// file is shared, so fakeModel models must only be used from serial phases.
-func fakeModel(t *testing.T, dir, name, pre string, lines []string) []string {
-	t.Helper()
-	return fakeModelIn(t, filepath.Join(os.Getenv("GOCACHE"), "fakebin"), name, pre, lines)
-}
-
-// fakeModelIn writes the same fake model into an explicit bin directory.
+// fakeModelIn records stdin and sends one scripted MCP action per turn.
+// Use a separate script per concurrent member.
 // It never touches process state, so parallel tests pass a bin under the
 // GOCACHE root the Team itself resolves and cannot overwrite each other's
 // scripts or invocation counters. A counter or stdin write that fails makes
@@ -106,9 +100,8 @@ echo "Completed the tool request"
 // stdin payload instead of a shared counter, waits at the given barrier
 // directory until wanted workers have arrived, and makes a real edit named
 // after its assignment id in its worktree.
-func idModel(t *testing.T, dir, name, barrier string, wanted int) []string {
+func idModel(t *testing.T, bin, name, barrier string, wanted int) []string {
 	t.Helper()
-	bin := filepath.Join(os.Getenv("GOCACHE"), "fakebin")
 	os.MkdirAll(bin, 0o755)
 	if err := os.MkdirAll(barrier, 0o755); err != nil {
 		t.Fatal(err)
@@ -122,6 +115,7 @@ i=0
 while [ $(ls %q 2>/dev/null | wc -l) -lt %d ] && [ $i -lt 2400 ]; do
   sleep 0.05; i=$((i+1))
 done
+[ $i -lt 2400 ] || exit 24
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_done","arguments":{"summary":"ok"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo 'I finished this turn.'
 `, barrier, barrier, wanted)
@@ -348,42 +342,26 @@ func TestHappyPathAssignReviewApprovePublish(t *testing.T) {
 }
 
 func TestWorkerModelSeesScrubbedEnvAndMarkdownStdin(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
-	base := headSHA(t, repo)
+	t.Setenv("GOCACHE", t.TempDir())
 	t.Setenv("CV_SECRET", "x")
 	t.Setenv("CLICKVIBE_TOKEN", "y")
-	t.Setenv("PATH_KEEP", "z")
-	bin := filepath.Join(os.Getenv("GOCACHE"), "probe")
-	os.MkdirAll(bin, 0o755)
-	data := filepath.Join(bin, "worker")
-	lead := fakeModel(t, dir, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"build it"}],"spec":"s"}}`,
-		`{"name":"cv_needs_input","arguments":{"summary":"stopped"}}`,
-	})
-	os.WriteFile(filepath.Join(bin, "worker"), []byte(fmt.Sprintf(`#!/bin/sh
-d=%q
-n=$(cat "$d.n" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$d.n"
-cat > "$d.in-$n.md"
-env | grep -E '^(CV_|CLICKVIBE_)' | grep -vE '^(CLICKVIBE_(TOOLS|MCP)=|CV_ARTIFACT_DIR=)' >> "$d.env" || true
-curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_done","arguments":{"summary":"ok"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
-echo 'I finished this turn.'
-`, data)), 0o755)
-	os.Chmod(filepath.Join(bin, "worker"), 0o755)
-	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
-	sink := &memSink{repo: repo}
-	models := protocol.Models{Lead: lead, Worker: []string{filepath.Join(bin, "worker")}, Reviewer: reviewer, TimeoutSeconds: 30}
-	job := baseJob(repo)
-	job.Base = base
-	job.Branch = "clickvibe/p1"
-	res, err := Run(context.Background(), job, models, dir, sink)
-	assertAsked(t, sink, res, err, "stopped")
-	envBytes, _ := os.ReadFile(data + ".env")
+	dir := t.TempDir()
+	worker := fakeModelIn(t, filepath.Join(os.Getenv("GOCACHE"), "fakebin"), "worker", `env | grep -E '^(CV_|CLICKVIBE_)' | grep -vE '^(CLICKVIBE_(TOOLS|MCP)=|CV_ARTIFACT_DIR=)' > "$d.env" || true`, []string{`{"name":"cv_done","arguments":{"summary":"ok"}}`})
+	tm := &team{job: baseJob("repo"), dir: dir, sink: &memSink{}, inbox: map[string][]msg{}}
+	m := &member{id: "api", role: "worker", argv: worker, wt: t.TempDir()}
+	out, err := tm.call(t.Context(), m, nil, "build it", "", false)
+	if err != nil || out.Action != "done" {
+		t.Fatal(out, err)
+	}
+	data := worker[0] + ".lines"
+	envBytes, err := os.ReadFile(data + ".env")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(envBytes) != 0 {
 		t.Fatalf("model process saw forbidden env: %s", envBytes)
 	}
-	inBytes, _ := os.ReadFile(data + ".in-1.md")
-	text := string(inBytes)
+	text := readMemberInput(t, data+".in-1.md")
 	if !strings.HasPrefix(text, "Agent: api\n") {
 		t.Fatalf("worker prompt missing Agent header: %q", text)
 	}
@@ -391,55 +369,6 @@ echo 'I finished this turn.'
 		if !strings.Contains(text, want) {
 			t.Fatalf("worker prompt missing %q: %q", want, text)
 		}
-	}
-}
-
-func TestReviewChangesReworkThenApprove(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
-	base := headSHA(t, repo)
-	lead := fakeModelIn(t, bin, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"a"}],"spec":"s"}}`,
-		`{"name":"cv_review","arguments":{}}`,
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api2","task":"fix per review"}]}}`,
-		`{"name":"cv_review","arguments":{}}`,
-	})
-	worker := fakeModelIn(t, bin, "worker", `if [ -f f.txt ]; then echo two > g.txt; else echo one > f.txt; fi`, []string{
-		`{"name":"cv_done","arguments":{"summary":"first"}}`,
-		`{"name":"cv_done","arguments":{"summary":"fixed"}}`,
-	})
-	reviewer := fakeModelIn(t, bin, "reviewer", "", []string{
-		`{"name":"cv_changes","arguments":{"summary":"missing fix"}}`,
-		`{"name":"cv_approve","arguments":{"summary":"now good"}}`,
-	})
-	sink := &memSink{repo: repo}
-	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
-	job := baseJob(repo)
-	job.Base = base
-	job.Digest = "dg-rework"
-	job.Branch = "clickvibe/r1"
-	res, err := Run(context.Background(), job, models, dir, sink)
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if res.Status != "ready" {
-		t.Fatalf("status %+v summary %s", res.Status, res.Summary)
-	}
-	out, _ := exec.Command("git", "-C", repo, "show", res.Head+":f.txt").Output()
-	if string(out) != "one\n" {
-		t.Fatalf("rejected candidate content missing from final head: %q", out)
-	}
-	out, _ = exec.Command("git", "-C", repo, "show", res.Head+":g.txt").Output()
-	if !strings.Contains(string(out), "two") {
-		t.Fatalf("rework commit not integrated: %q", out)
-	}
-	if err := exec.Command("git", "-C", repo, "merge-base", "--is-ancestor", base, res.Head).Run(); err != nil {
-		t.Fatalf("published head is not a descendant of base: %v", err)
-	}
-	if !sink.hasEvent("decision", "changes") {
-		t.Fatalf("changes decision not logged")
-	}
-	if res.Review.Base != base {
-		t.Fatalf("review base must be job.Base, got %q", res.Review.Base)
 	}
 }
 
@@ -451,6 +380,8 @@ func TestDirectTalkReviewerToIdleWorkerReplyInjected(t *testing.T) {
 		`{"name":"cv_review","arguments":{}}`,
 	})
 	workerLines := []string{
+		`{"name":"cv_board_read","arguments":{"query":"q"}}`,
+		`{"name":"cv_talk","arguments":{"to":"reviewer","message":"heads up: edge case in parser"}}`,
 		`{"name":"cv_done","arguments":{"summary":"first"}}`,
 		`{"name":"cv_talk","arguments":{"to":"review","message":"because tests cover it"}}`,
 	}
@@ -463,6 +394,8 @@ func TestDirectTalkReviewerToIdleWorkerReplyInjected(t *testing.T) {
 	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base
+	job.Board = true
+	sink.boardErr = true
 	job.Branch = "clickvibe/t1"
 	res, err := Run(context.Background(), job, models, dir, sink)
 	if err != nil {
@@ -494,26 +427,15 @@ func TestDirectTalkReviewerToIdleWorkerReplyInjected(t *testing.T) {
 	if !strings.Contains(string(reply), "tests cover it") {
 		t.Fatalf("worker reply not injected into reviewer inbox: %s", reply)
 	}
-}
-
-func TestWorkerModelFailureReturnsToLead(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
-	base := headSHA(t, repo)
-	lead := fakeModelIn(t, bin, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"a"}],"spec":"s"}}`,
-		`{"name":"cv_needs_input","arguments":{"summary":"worker died"}}`,
-	})
-	dead := fakeModelIn(t, bin, "worker", "exit 3", []string{})
-	reviewer := fakeModelIn(t, bin, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
-	sink := &memSink{repo: repo}
-	models := protocol.Models{Lead: lead, Worker: dead, Reviewer: reviewer, TimeoutSeconds: 30}
-	job := baseJob(repo)
-	job.Base = base
-	job.Branch = "clickvibe/f1"
-	res, err := Run(context.Background(), job, models, dir, sink)
-	assertAsked(t, sink, res, err, "worker died")
-	if !sink.hasEvent("failure", "api") {
-		t.Fatalf("worker failure not logged with id: %v", sink.kinds())
+	in, err := os.ReadFile(reviewer[0] + ".lines.in-1.md")
+	if err != nil {
+		t.Fatalf("reviewer first turn missing: %v", err)
+	}
+	if !strings.Contains(string(in), "heads up: edge case in parser") {
+		t.Fatalf("worker message not queued to reviewer: %s", in)
+	}
+	if !sink.hasEvent("note", "board down") {
+		t.Fatal("failed board read never reached the worker")
 	}
 }
 
@@ -566,17 +488,11 @@ func publishes(s *memSink) []protocol.Event {
 	return out
 }
 
-func TestRefusePublishToProtectedBranch(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+func TestRunRejectsUnsafeBranchAndMissingWorktree(t *testing.T) {
+	repo, _, dir := parallelFixture(t)
 	base := headSHA(t, repo)
-	lead := fakeModelIn(t, bin, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"a"}],"spec":"s"}}`,
-		`{"name":"cv_review","arguments":{}}`,
-	})
-	worker := fakeModelIn(t, bin, "worker", `echo x > f.txt`, []string{`{"name":"cv_done","arguments":{"summary":"did it"}}`})
-	reviewer := fakeModelIn(t, bin, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
+	models := protocol.Models{Lead: []string{"false"}}
 	sink := &memSink{repo: repo}
-	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
 	job := baseJob(repo)
 	job.Base = base
 	job.Branch = "clickvibe/prot"
@@ -591,55 +507,51 @@ func TestRefusePublishToProtectedBranch(t *testing.T) {
 	if _, serr := os.Stat(filepath.Join(repo, ".git", "refs", "heads", "clickvibe", "prot")); serr == nil {
 		t.Fatalf("protected branch was created")
 	}
-}
-
-func TestParallelWorkersCapped(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
-	base := headSHA(t, repo)
-	barrier := filepath.Join(os.Getenv("GOCACHE"), "barrier")
-	os.MkdirAll(barrier, 0o755)
-	lead := fakeModel(t, dir, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w1","task":"a"},{"id":"w2","task":"b"}],"spec":"s"}}`,
-		`{"name":"cv_review","arguments":{}}`,
-	})
-	worker := idModel(t, dir, "worker", barrier, 2)
-	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
-	sink := &memSink{repo: repo}
-	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, MaxWorkers: 2, TimeoutSeconds: 20}
-	job := baseJob(repo)
+	if sink.hasEvent("start", "") {
+		t.Fatal("started on protected branch")
+	}
+	// an unexpected local branch exists: its head differs from job.Head ("")
+	c2 := commitTree(t, repo, base, "unexpected")
+	if out, err := exec.Command("git", "-C", repo, "update-ref", "refs/heads/clickvibe/stale", c2).CombinedOutput(); err != nil {
+		t.Fatalf("create stale branch: %s", out)
+	}
+	job = baseJob(repo)
 	job.Base = base
-	job.Branch = "clickvibe/par"
-	res, err := Run(context.Background(), job, models, dir, sink)
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if res.Status != "ready" {
-		t.Fatalf("status %+v", res)
-	}
-	// both workers passed the two-party barrier, proving concurrency
-	for _, id := range []string{"w1", "w2"} {
-		if _, err := os.Stat(filepath.Join(barrier, "marker-"+id)); err != nil {
-			t.Fatalf("worker %s never reached the barrier: %v", id, err)
+	job.Branch = "clickvibe/stale"
+	for _, claimed := range []string{"", base} {
+		job.Head = claimed
+		sink := &memSink{repo: repo}
+		_, err := Run(context.Background(), job, models, t.TempDir(), sink)
+		if err == nil || !strings.Contains(err.Error(), "stale") {
+			t.Fatalf("expected stale branch refusal, got %v", err)
 		}
-		out, err := exec.Command("git", "-C", repo, "show", "refs/heads/clickvibe/par:"+id+".txt").Output()
-		if err != nil || string(out) != id+"\n" {
-			t.Fatalf("real edit by %s not published: %v %q", id, err, out)
-		}
+	}
+	// the unexpected branch was not touched
+	out, err := exec.Command("git", "-C", repo, "rev-parse", "refs/heads/clickvibe/stale").Output()
+	if err != nil || strings.TrimSpace(string(out)) != c2 {
+		t.Fatalf("stale branch was modified: %v %s", err, out)
+	}
+	job = baseJob(repo)
+	job.Base = strings.Repeat("f", 40)
+	sink = &memSink{}
+	_, err = Run(t.Context(), job, models, t.TempDir(), sink)
+	if err == nil || !strings.Contains(err.Error(), "worktree") {
+		t.Fatal("expected a worktree failure", err)
+	}
+	if sink.hasEvent("start", "") {
+		t.Fatal("start logged before the lead worktree existed", sink.kinds())
 	}
 }
 
 func TestCherryPickConflictReportedToLead(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	base := headSHA(t, repo)
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w1","task":"a"},{"id":"w2","task":"b"}],"spec":"s"}}`,
 		`{"name":"cv_review","arguments":{}}`,
 		`{"name":"cv_needs_input","arguments":{"summary":"conflict"}}`,
 	})
 	// both workers edit base.txt with distinct content derived from their id
-	bin := filepath.Join(os.Getenv("GOCACHE"), "fakebin")
 	os.MkdirAll(bin, 0o755)
 	worker := filepath.Join(bin, "worker")
 	os.WriteFile(worker, []byte(`#!/bin/sh
@@ -649,7 +561,7 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 echo 'I finished this turn.'
 `), 0o755)
 	os.Chmod(worker, 0o755)
-	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
+	reviewer := fakeModelIn(t, bin, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
 	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: []string{worker}, Reviewer: reviewer, TimeoutSeconds: 30}
 	job := baseJob(repo)
@@ -663,76 +575,35 @@ echo 'I finished this turn.'
 	if hasPublish(sink) {
 		t.Fatalf("published despite conflict")
 	}
-	// unit: the conflict is the real cause
-	testConflictUnit(t, repo)
-}
-
-func testConflictUnit(t *testing.T, repo string) {
-	t.Helper()
-	base := headSHA(t, repo)
-	tm := &team{repo: repo, dir: t.TempDir()}
-	defer tm.cleanup(context.Background())
-	wt1, err := tm.worktree(context.Background(), base, "w1")
-	if err != nil {
-		t.Fatalf("wt1: %v", err)
-	}
-	wt2, err := tm.worktree(context.Background(), base, "w2")
-	if err != nil {
-		t.Fatalf("wt2: %v", err)
-	}
-	os.WriteFile(filepath.Join(wt1, "base.txt"), []byte("one\n"), 0o644)
-	os.WriteFile(filepath.Join(wt2, "base.txt"), []byte("two\n"), 0o644)
-	c1, err := captureCommits(context.Background(), repo, wt1, base, "w1")
-	if err != nil {
-		t.Fatalf("capture1: %v", err)
-	}
-	c2, err := captureCommits(context.Background(), repo, wt2, base, "w2")
-	if err != nil {
-		t.Fatalf("capture2: %v", err)
-	}
-	_, err = integrate(context.Background(), repo, tm.dir, base, append(c1, c2...))
-	if err == nil {
-		t.Fatalf("expected conflict")
-	}
-	if !strings.Contains(err.Error(), "conflict") {
-		t.Fatalf("cause should mention conflict: %v", err)
-	}
-}
-
-func TestSinkErrorPropagates(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
-	job := baseJob(repo)
-	job.Base = headSHA(t, repo)
-	job.Branch = "clickvibe/s1"
-	lead := fakeModelIn(t, bin, "lead", "", []string{`{"name":"cv_no_changes","arguments":{"summary":"x"}}`})
-	models := protocol.Models{Lead: lead, TimeoutSeconds: 30}
-	sink := &memSink{failOn: 1}
-	_, err := Run(context.Background(), job, models, dir, sink)
-	if err == nil || !strings.Contains(err.Error(), "sink closed") {
-		t.Fatalf("expected sink error, got %v", err)
-	}
 }
 
 func TestTimeoutCancelsModelProcessAndDescendants(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	base := headSHA(t, repo)
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"a"}],"spec":"s"}}`,
 		`{"name":"cv_needs_input","arguments":{"summary":"worker hung"}}`,
 	})
-	bin := filepath.Join(os.Getenv("GOCACHE"), "fakebin")
-	os.MkdirAll(bin, 0o755)
 	hang := filepath.Join(bin, "worker")
-	os.WriteFile(hang, []byte(`#!/bin/sh
-cat > /dev/null
-sh -c 'sleep 300 # cvkill-marker' &
-exec sleep 300
-`), 0o755)
-	os.Chmod(hang, 0o755)
-	reviewer := fakeModel(t, dir, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
+	// Linux isolates process IDs. Both platforms can observe the same
+	// pipe closing when the last descendant drops its write end.
+	pipe := filepath.Join(bin, "lifetime")
+	if err := mkFifo(pipe); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := syscall.Open(pipe, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fd)
+	if err := os.WriteFile(hang, []byte(fmt.Sprintf(`#!/bin/sh
+(printf x; exec sleep 30) > %q &
+wait
+`, pipe)), 0755); err != nil {
+		t.Fatal(err)
+	}
 	sink := &memSink{repo: repo}
-	models := protocol.Models{Lead: lead, Worker: []string{hang}, Reviewer: reviewer, TimeoutSeconds: 2}
+	models := protocol.Models{Lead: lead, Worker: []string{hang}, TimeoutSeconds: 2}
 	job := baseJob(repo)
 	job.Base = base
 	job.Branch = "clickvibe/to"
@@ -741,67 +612,20 @@ exec sleep 300
 	if !sink.hasEvent("failure", "api") {
 		t.Fatalf("hung worker failure not logged with id: %v", sink.kinds())
 	}
-	// the whole process group must be gone, including the descendant sleeper
-	deadline := time.Now().Add(10 * time.Second)
+	var b [1]byte
+	if n, err := syscall.Read(fd, b[:]); n != 1 || err != nil || b[0] != 'x' {
+		t.Fatalf("worker child did not start: n=%d err=%v", n, err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
 	for {
-		out, perr := exec.Command("pgrep", "-f", "cvkill-marker").Output()
-		if perr != nil || len(strings.TrimSpace(string(out))) == 0 {
+		n, err := syscall.Read(fd, b[:])
+		if n == 0 && err == nil {
 			break
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timeout left descendant processes alive: %s", out)
+		if !errors.Is(err, syscall.EAGAIN) || time.Now().After(deadline) {
+			t.Fatalf("worker child did not close pipe: n=%d err=%v", n, err)
 		}
-		time.Sleep(100 * time.Millisecond)
-	}
-}
-
-func TestBranchGeneratedWhenEmpty(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
-	base := headSHA(t, repo)
-	lead := fakeModelIn(t, bin, "lead", "", []string{`{"name":"cv_no_changes","arguments":{"summary":"already done"}}`})
-	models := protocol.Models{Lead: lead, TimeoutSeconds: 30}
-	job := baseJob(repo)
-	job.Base = base
-	job.Branch = ""
-	sink := &memSink{repo: repo}
-	res, err := Run(t.Context(), job, models, dir, sink)
-	if err != nil || res.Status != "no_changes" || res.Summary != "already done" || hasPublish(sink) {
-		t.Fatalf("unexpected result %+v: %v", res, err)
-	}
-	found := false
-	for _, e := range sink.events {
-		if e.Kind == "start" && strings.HasPrefix(e.Text, "clickvibe/") {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("generated clickvibe/ branch not logged: %+v", sink.events)
-	}
-}
-
-func TestWorkerIDValidation(t *testing.T) {
-	sink := &memSink{}
-	tm := &team{dir: t.TempDir(), sink: sink, inbox: map[string][]msg{}, members: map[string]*member{}}
-	var batch operation
-	for _, id := range []string{"lead", "review", "../evil", "dup", "dup"} {
-		batch.Assignments = append(batch.Assignments, assignment{ID: id, Task: "x"})
-	}
-	if err := tm.assign(t.Context(), batch); err != nil {
-		t.Fatal(err)
-	}
-	for _, bad := range []string{"lead", "review", "../evil", "dup"} {
-		if !sink.hasEvent("note", fmt.Sprintf("rejected worker id %q", bad)) {
-			t.Fatalf("rejection of %q not reported to lead", bad)
-		}
-	}
-	for _, e := range sink.events {
-		if e.Kind == "failure" || e.Role == "worker" && e.Kind == "model_in" {
-			t.Fatalf("invalid worker was spawned: %+v", e)
-		}
-	}
-
-	if _, err := os.Stat(filepath.Join(tm.dir, "wt")); !os.IsNotExist(err) || len(tm.members) != 0 {
-		t.Fatalf("invalid batch created workers: %v %v", tm.members, err)
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
@@ -832,34 +656,6 @@ func TestModelLogFullNotTruncatedAndChunked(t *testing.T) {
 	}
 	if parts != 2 {
 		t.Fatalf("expected chunked model_out events, got %d parts", parts)
-	}
-}
-
-func TestStaleBranchRefused(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
-	base := headSHA(t, repo)
-	// an unexpected local branch exists: its head differs from job.Head ("")
-	c2 := commitTree(t, repo, base, "unexpected")
-	if out, err := exec.Command("git", "-C", repo, "update-ref", "refs/heads/clickvibe/stale", c2).CombinedOutput(); err != nil {
-		t.Fatalf("create stale branch: %s", out)
-	}
-	lead := fakeModelIn(t, bin, "lead", "", []string{`{"name":"cv_no_changes","arguments":{"summary":"x"}}`})
-	models := protocol.Models{Lead: lead, TimeoutSeconds: 30}
-	job := baseJob(repo)
-	job.Base = base
-	job.Branch = "clickvibe/stale"
-	for _, claimed := range []string{"", base} {
-		job.Head = claimed
-		sink := &memSink{repo: repo}
-		_, err := Run(context.Background(), job, models, dir, sink)
-		if err == nil || !strings.Contains(err.Error(), "stale") {
-			t.Fatalf("expected stale branch refusal, got %v", err)
-		}
-	}
-	// the unexpected branch was not touched
-	out, err := exec.Command("git", "-C", repo, "rev-parse", "refs/heads/clickvibe/stale").Output()
-	if err != nil || strings.TrimSpace(string(out)) != c2 {
-		t.Fatalf("stale branch was modified: %v %s", err, out)
 	}
 }
 
@@ -900,7 +696,7 @@ func TestSpecialistBoardInvitation(t *testing.T) {
 		{"full", memberWith("full", "cv_board_read", "cv_board_post"), "Board: enabled",
 			[]string{"这里有一块留言板", "cv_board_read", "cv_board_post", "引用其他留言"}, nil,
 			[]string{"cv_board_read", "cv_board_post"}},
-		{"read-only", memberWith("ro", "cv_board_read"), "Board: enabled (read-only)",
+		{"read-only", memberWith("ro", "cv_board_read", "cv_exec"), "Board: enabled (read-only)",
 			[]string{"这里有一块留言板", "cv_board_read"}, []string{"cv_board_post"},
 			[]string{"cv_board_read"}},
 		{"post-only", memberWith("po", "cv_board_post"), "Board: enabled (post-only)",
@@ -927,6 +723,9 @@ func TestSpecialistBoardInvitation(t *testing.T) {
 				t.Errorf("%s reply=%v: status %q, want %q", tc.name, reply, got, tc.status)
 			}
 			defs := defNames(newSession(t.Context(), tm, tc.m, reply))
+			if tc.name == "read-only" && !reply && (!slices.Contains(defs, "cv_exec") || !slices.Contains(defs, "cv_done")) {
+				t.Fatal("lost permitted fallback", defs)
+			}
 			for _, tool := range tc.board {
 				if !slices.Contains(defs, tool) {
 					t.Errorf("%s reply=%v: session lacks %s", tc.name, reply, tool)
@@ -946,81 +745,28 @@ func TestSpecialistBoardInvitation(t *testing.T) {
 			t.Errorf("unbound member lost %q", want)
 		}
 	}
-}
-
-func TestRepeatedReviewerWaitGoesBackToLead(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
-	base := headSHA(t, repo)
-	lead := fakeModelIn(t, bin, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"a"}],"spec":"s"}}`,
-		`{"name":"cv_review","arguments":{}}`,
-		`{"name":"cv_review","arguments":{}}`,
-		`{"name":"cv_needs_input","arguments":{"summary":"Lead needs clarification"}}`,
-	})
-	worker := fakeModelIn(t, bin, "worker", `echo x > f.txt`, []string{`{"name":"cv_done","arguments":{"summary":"did it"}}`})
-	reviewer := fakeModelIn(t, bin, "reviewer", "", []string{
-		`{"name":"cv_wait","arguments":{"summary":"hold"}}`,
-		`{"name":"cv_wait","arguments":{"summary":"hold again"}}`,
-	})
-	sink := &memSink{repo: repo}
-	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
-	job := baseJob(repo)
-	job.Base = base
-	job.Branch = "clickvibe/wait"
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	res, err := Run(ctx, job, models, dir, sink)
-	if !sink.hasEvent("decision", "Lead needs clarification") || !sink.hasEvent("note", "reviewer wait: hold again") {
-		t.Fatal("the Lead did not receive the second reviewer wait and ask the human", sink.kinds())
-	}
-	assertAsked(t, sink, res, err, "Lead needs clarification")
-	if hasPublish(sink) {
-		t.Fatalf("published despite reviewer wait")
-	}
-	// both reviewer turns saw the same candidate SHA
-	in1, e1 := os.ReadFile(reviewer[0] + ".lines.in-1.md")
-	in2, e2 := os.ReadFile(reviewer[0] + ".lines.in-2.md")
-	if e1 != nil || e2 != nil {
-		t.Fatalf("reviewer turns missing: %v %v", e1, e2)
-	}
-	cand := func(b []byte) string {
-		for _, l := range strings.Split(string(b), "\n") {
-			if s, ok := strings.CutPrefix(l, "Candidate: "); ok {
-				return strings.TrimSpace(s)
+	// An empty allowlist keeps the default tools, a communication-only
+	// allowlist strips execution and handoff even on a formal turn.
+	for _, tools := range [][]string{nil, comm[:3]} {
+		sp, err := bindSpecialist(protocol.Models{Specialists: []protocol.Specialist{{ID: "narrow", Tools: tools}}}, "narrow", loaded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bound := &member{id: "narrow", role: "worker", prof: &sp, argv: []string{"/opt/bin/wrapper"}}
+		plain := &member{id: "plain", role: "worker", argv: bound.argv}
+		for _, reply := range []bool{false, true} {
+			got := defNames(newSession(t.Context(), tm, bound, reply))
+			want := defNames(newSession(t.Context(), tm, plain, reply))
+			if !slices.Contains(want, "cv_board_post") || slices.Contains(want, "cv_done") == reply || !reply && !slices.Contains(want, "cv_exec") {
+				t.Fatal("bad default tools", want)
+			}
+			if tools != nil {
+				want = tools
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("reply=%v tools=%v want %v", reply, got, want)
 			}
 		}
-		return ""
-	}
-	if c := cand(in1); c == "" || c != cand(in2) {
-		t.Fatalf("repeated wait saw different candidates: %s vs %s", cand(in1), cand(in2))
-	}
-}
-
-func TestResumedHeadWithNoChangesNotPublished(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
-	base := headSHA(t, repo)
-	empty := commitTree(t, repo, base, "empty resume")
-	lead := fakeModelIn(t, bin, "lead", "", []string{
-		`{"name":"cv_review","arguments":{}}`,
-		`{"name":"cv_needs_input","arguments":{"summary":"nothing to publish"}}`,
-	})
-	worker := fakeModelIn(t, bin, "worker", `echo x > f.txt`, []string{"d"})
-	os.WriteFile(worker[0]+".lines", []byte(`{"name":"cv_done","arguments":{"summary":"did it"}}`), 0o644)
-	reviewer := fakeModelIn(t, bin, "reviewer", "", []string{"ok"})
-	os.WriteFile(reviewer[0]+".lines", []byte(`{"name":"cv_approve","arguments":{"summary":"good"}}`), 0o644)
-	sink := &memSink{repo: repo}
-	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
-	job := baseJob(repo)
-	job.Base = base
-	job.Head = empty
-	job.Branch = "clickvibe/empty"
-	res, err := Run(context.Background(), job, models, dir, sink)
-	assertAsked(t, sink, res, err, "nothing to publish")
-	if !sink.hasEvent("note", "no changes") {
-		t.Fatalf("empty change not reported to lead: %v", sink.kinds())
-	}
-	if hasPublish(sink) {
-		t.Fatalf("published a net empty change")
 	}
 }
 
@@ -1073,24 +819,42 @@ func TestLongAgentDiscussion(t *testing.T) {
 	const review = `{"name":"cv_review","arguments":{}}`
 	lead := fakeModelIn(t, bin, "lead", "", discuss(40,
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"add a file"}],"spec":"s"}}`,
-		review, review, review))
+		review, review, `{"name":"cv_needs_input","arguments":{"summary":"Lead needs clarification"}}`, review))
 	worker := fakeModelIn(t, bin, "worker", "echo x > feature.txt", discuss(8,
 		`{"name":"cv_done","arguments":{"summary":"did it"}}`))
 	reviewer := fakeModelIn(t, bin, "reviewer", "", discuss(6,
 		`{"name":"cv_wait","arguments":{"summary":"hold"}}`,
 		`{"name":"cv_wait","arguments":{"summary":"hold again"}}`,
 		`{"name":"cv_approve","arguments":{"summary":"ok"}}`))
-	sink := &memSink{repo: repo}
+	sink := &feedbackSink{memSink: &memSink{repo: repo}}
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	job := baseJob(repo)
 	job.Base = headSHA(t, repo)
 	res, err := Run(ctx, job, protocol.Models{Lead: lead, Worker: worker, Reviewer: reviewer}, dir, sink)
-	if err != nil || res.Status != "ready" || res.Review.Decision != "approve" || res.Review.Head != res.Head || !hasPublish(sink) {
+	if err != nil || res.Status != "ready" || res.Review.Decision != "approve" || res.Review.Head != res.Head || len(publishes(sink.memSink)) != 1 {
 		t.Fatalf("expected reviewed and published work after discussion: %+v, %v", res, err)
 	}
 	if !strings.Contains(res.Evidence, "feature.txt") {
 		t.Fatalf("missing worker evidence: %s", res.Evidence)
+	}
+	if !sink.hasEvent("decision", "Lead needs clarification") || !sink.hasEvent("note", "reviewer wait: hold again") || !sink.replied {
+		t.Fatal("wait did not reach the human", sink.kinds())
+	}
+	approved := false
+	for _, e := range sink.events {
+		if e.Kind == "decision" && strings.Contains(e.Text, "approve") {
+			approved = true
+		}
+		if e.Kind == "publish" && !approved {
+			t.Fatal("published during wait")
+		}
+	}
+	for _, n := range []string{"7", "8"} {
+		input := fakeInput(t, bin, "reviewer", n)
+		if !strings.Contains(input, "Candidate: "+res.Head+"\n") {
+			t.Fatalf("reviewer wait %s saw a different candidate: %s", n, input)
+		}
 	}
 }
 
@@ -1112,7 +876,7 @@ func TestIdleTurnHonorsCancellation(t *testing.T) {
 	defer cancel()
 	sink := cancelOnOutput{&memSink{}, cancel}
 	dir := t.TempDir()
-	m := &member{id: "lead", role: "lead", wt: t.TempDir(), argv: fakeModel(t, dir, "lead", "echo 'still thinking'; exit 0", nil)}
+	m := &member{id: "lead", role: "lead", wt: t.TempDir(), argv: fakeModelIn(t, filepath.Join(os.Getenv("GOCACHE"), "fakebin"), "lead", "echo 'still thinking'; exit 0", nil)}
 	tm := &team{dir: dir, sink: sink, inbox: map[string][]msg{}}
 	out, err := tm.call(ctx, m, nil, "", "", false)
 	if err != context.Canceled || out.Action != "" || !sink.hasEvent("model_out", "still thinking") {

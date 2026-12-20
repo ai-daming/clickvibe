@@ -65,47 +65,6 @@ func TestNarrowedLeadResetPrompt(t *testing.T) {
 	}
 }
 
-func TestSpecialistSectionReplacesDefaultAndCarriesSkills(t *testing.T) {
-	worker := memberInstructions(&team{}, &member{id: "w", role: "worker"})
-	if !strings.Contains(worker, "## 专业说明：通用工程师") || !strings.Contains(worker, "使用真实入口验证用户能否完成操作") {
-		t.Fatal("unbound worker misses the generic engineer default", worker)
-	}
-	review := memberInstructions(&team{}, &member{id: "review", role: "reviewer"})
-	if !strings.Contains(review, "## 专业说明：独立评审") || !strings.Contains(review, "亲自做有区分度的验证") {
-		t.Fatal("unbound reviewer misses its embedded professional spec", review)
-	}
-	if strings.Contains(memberInstructions(&team{}, &member{id: "lead", role: "lead"}), "## 专业说明") {
-		t.Fatal("lead must carry no professional section by default")
-	}
-	skillDir := filepath.Join(t.TempDir(), "host-skills")
-	path := filepath.Join(skillDir, "design-checklist.md")
-	if err := os.MkdirAll(skillDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte("收尾前核对间距、对比度与层级。"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	sp, err := bindSpecialist(p.Models{Specialists: []p.Specialist{{
-		ID: "designer", Name: "设计师", Prompt: "以栅格系统为先。", Skills: []string{path},
-	}}}, "designer", map[string][]skill{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	prof := &sp
-	m := &member{id: "w", role: "worker", prof: prof}
-	text := memberInstructions(&team{}, m)
-	for _, want := range []string{"## 专业说明：设计师", "ID designer，版本 ", prof.version, "以栅格系统为先。", "### 技能：design-checklist.md", "收尾前核对间距、对比度与层级。"} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("specialist section misses %q:\n%s", want, text)
-		}
-	}
-	for _, banned := range []string{"通用工程师", skillDir} {
-		if strings.Contains(text, banned) {
-			t.Fatalf("specialist section leaks or stacks %q:\n%s", banned, text)
-		}
-	}
-}
-
 // TestCrossRoleReuseAndDisplayNameCollisions covers one definition serving
 // several roles — the role always decides tools and authority — and two
 // definitions sharing one display name: resolution is by ID alone, so equal
@@ -170,6 +129,17 @@ func TestCrossRoleReuseAndDisplayNameCollisions(t *testing.T) {
 // new content, and the version moves with a command change even when the
 // definition rides on the role's default model.
 func TestSnapshotIsolationAndNewTeamSeesNewVersion(t *testing.T) {
+	worker := memberInstructions(&team{}, &member{id: "w", role: "worker"})
+	if !strings.Contains(worker, "## 专业说明：通用工程师") || !strings.Contains(worker, "使用真实入口验证用户能否完成操作") {
+		t.Fatal("unbound worker misses the generic engineer default", worker)
+	}
+	review := memberInstructions(&team{}, &member{id: "review", role: "reviewer"})
+	if !strings.Contains(review, "## 专业说明：独立评审") || !strings.Contains(review, "亲自做有区分度的验证") {
+		t.Fatal("unbound reviewer misses its embedded professional spec", review)
+	}
+	if strings.Contains(memberInstructions(&team{}, &member{id: "lead", role: "lead"}), "## 专业说明") {
+		t.Fatal("lead must carry no professional section by default")
+	}
 	skill := filepath.Join(t.TempDir(), "guide.md")
 	if err := os.WriteFile(skill, []byte("第一版方法论。"), 0o600); err != nil {
 		t.Fatal(err)
@@ -194,6 +164,14 @@ func TestSnapshotIsolationAndNewTeamSeesNewVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	oldText := memberInstructions(&team{}, oldMember)
+	if strings.Contains(oldText, "通用工程师") || strings.Contains(oldText, filepath.Dir(skill)) {
+		t.Fatal("built-in prompt or host skill path leaked", oldText)
+	}
+	for _, want := range []string{"## 专业说明：设计师", "ID designer，版本 ", oldMember.prof.version, "### 技能：guide.md"} {
+		if !strings.Contains(oldText, want) {
+			t.Fatalf("missing %q in %s", want, oldText)
+		}
+	}
 	for _, banned := range []string{"第二版指引", "第二版方法论"} {
 		if strings.Contains(oldText, banned) {
 			t.Fatalf("snapshot polluted by later edits:\n%s", oldText)
@@ -241,60 +219,6 @@ func TestSnapshotIsolationAndNewTeamSeesNewVersion(t *testing.T) {
 	}
 }
 
-func TestAllowlistNarrowsRepliesBoardAndFallback(t *testing.T) {
-	tm := &team{job: p.Job{Board: true}, models: p.Models{ShellFallback: []string{"/opt/bin/wrapper"}}}
-	comm := []string{"cv_team", "cv_talk", "cv_inbox"}
-	loaded := map[string][]skill{}
-	sp, err := bindSpecialist(p.Models{Specialists: []p.Specialist{{ID: "d", Tools: comm}}}, "d", loaded)
-	if err != nil {
-		t.Fatal(err)
-	}
-	bound := &member{id: "w", role: "worker", prof: &sp, argv: []string{"/opt/bin/wrapper"}}
-	plain := &member{id: "p", role: "worker", argv: []string{"/opt/bin/wrapper"}}
-
-	formal := defNames(newSession(t.Context(), tm, bound, false))
-	if !slices.Equal(formal, []string{"cv_team", "cv_talk", "cv_inbox"}) {
-		t.Fatalf("allowlist must strip board and fallback from formal rounds: %v", formal)
-	}
-	reply := defNames(newSession(t.Context(), tm, bound, true))
-	if !slices.Equal(reply, formal) {
-		t.Fatalf("allowlist must apply to reply rounds too: %v", reply)
-	}
-	if got := defNames(newSession(t.Context(), tm, plain, false)); !slices.Contains(got, "cv_board_read") || !slices.Contains(got, "cv_exec") || !slices.Contains(got, "cv_done") {
-		t.Fatalf("unbound member keeps the role set: %v", got)
-	}
-	if got := defNames(newSession(t.Context(), tm, plain, true)); slices.Contains(got, "cv_done") || !slices.Contains(got, "cv_board_post") {
-		t.Fatalf("reply rounds keep communication only: %v", got)
-	}
-	// An allowlist may include what the role is offered; cv_exec appears only
-	// when the command opts into the fallback.
-	sp2, err := bindSpecialist(p.Models{Specialists: []p.Specialist{{ID: "d2", Tools: []string{
-		"cv_team", "cv_talk", "cv_inbox", "cv_done", "cv_board_read", "cv_exec",
-	}}}}, "d2", loaded)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wide := &member{id: "w2", role: "worker", prof: &sp2, argv: []string{"/opt/bin/wrapper"}}
-	got := defNames(newSession(t.Context(), tm, wide, false))
-	for _, want := range []string{"cv_board_read", "cv_exec", "cv_done"} {
-		if !slices.Contains(got, want) {
-			t.Fatalf("allowlist lost %s: %v", want, got)
-		}
-	}
-	if slices.Contains(got, "cv_board_post") {
-		t.Fatalf("unlisted tool present: %v", got)
-	}
-	// A definition without tools keeps the role set untouched.
-	sp3, err := bindSpecialist(p.Models{Specialists: []p.Specialist{{ID: "d3"}}}, "d3", loaded)
-	if err != nil {
-		t.Fatal(err)
-	}
-	loose := &member{id: "w3", role: "worker", prof: &sp3, argv: []string{"/opt/bin/wrapper"}}
-	if got := defNames(newSession(t.Context(), tm, loose, false)); !slices.Contains(got, "cv_board_read") || !slices.Contains(got, "cv_exec") {
-		t.Fatalf("empty allowlist must not narrow: %v", got)
-	}
-}
-
 // designerModel writes the specialist's own fake model command. It derives
 // the member from the prompt, requires the designer guidance, the frozen
 // skill content and the snapshot version in every round — formal and reply
@@ -305,9 +229,8 @@ func TestAllowlistNarrowsRepliesBoardAndFallback(t *testing.T) {
 // the harness carries in the worker failure diagnosis. Every member derives
 // from its own prompt header, so no round of one instance depends on another
 // instance's progress or on scheduling order.
-func designerModel(t *testing.T, skillBody string) []string {
+func designerModel(t *testing.T, bin, skillBody string) []string {
 	t.Helper()
-	bin := filepath.Join(os.Getenv("GOCACHE"), "fakebin")
 	if err := os.MkdirAll(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -355,14 +278,14 @@ func readMemberInput(t *testing.T, path string) string {
 	return string(b)
 }
 
-func fakeInput(t *testing.T, name, n string) string {
+func fakeInput(t *testing.T, bin, name, n string) string {
 	t.Helper()
-	return readMemberInput(t, filepath.Join(os.Getenv("GOCACHE"), "fakebin", name+".lines.in-"+n+".md"))
+	return readMemberInput(t, filepath.Join(bin, name+".lines.in-"+n+".md"))
 }
 
-func designerInput(t *testing.T, id, n string) string {
+func designerInput(t *testing.T, bin, id, n string) string {
 	t.Helper()
-	return readMemberInput(t, filepath.Join(os.Getenv("GOCACHE"), "fakebin", "designer.data", id+".in-"+n+".md"))
+	return readMemberInput(t, filepath.Join(bin, "designer.data", id+".in-"+n+".md"))
 }
 
 // profileText returns the single profile event text for one agent; every
@@ -427,8 +350,7 @@ func eventTail(t *testing.T, sink *memSink, n int) string {
 // built-in defaults. It checks the guidance actually received, the frozen
 // versions, the narrowed tools, the reply round and the log attribution.
 func TestTeamRunRoleBindingsEvidence(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	base := headSHA(t, repo)
 
 	// Trusted skill file provided by the Runner configuration.
@@ -442,17 +364,17 @@ func TestTeamRunRoleBindingsEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	defaultWorkerRan := filepath.Join(os.Getenv("GOCACHE"), "default-worker-ran")
-	lead := fakeModel(t, dir, "lead", "", []string{
+	defaultWorkerRan := filepath.Join(bin, "default-worker-ran")
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w1","task":"design a"},{"id":"w2","task":"design b"}]}}`,
 		`{"name":"cv_review","arguments":{}}`,
 		`{"name":"cv_talk","arguments":{"to":"w1","message":"question about the design"}}`,
 		`{"name":"cv_review","arguments":{}}`,
 	})
-	worker := fakeModel(t, dir, "worker", `echo default-ran > '`+defaultWorkerRan+`'`, []string{
+	worker := fakeModelIn(t, bin, "worker", `echo default-ran > '`+defaultWorkerRan+`'`, []string{
 		`{"name":"cv_done","arguments":{"summary":"must not run"}}`,
 	})
-	reviewer := fakeModel(t, dir, "reviewer", `grep -q '## 专业说明：复核评审' "$d.in-$n.md" || exit 4
+	reviewer := fakeModelIn(t, bin, "reviewer", `grep -q '## 专业说明：复核评审' "$d.in-$n.md" || exit 4
 grep -q '先独立复跑项目检查' "$d.in-$n.md" || exit 5
 grep -q '独立评审' "$d.in-$n.md" && exit 6`, []string{
 		`{"name":"cv_changes","arguments":{"summary":"fix the contrast"}}`,
@@ -464,7 +386,7 @@ grep -q '独立评审' "$d.in-$n.md" && exit 6`, []string{
 		Specialists: []p.Specialist{
 			{ID: "designer", Name: "设计师", Description: "界面与视觉实现",
 				Prompt: "以栅格系统为先，遵循现有设计语言。",
-				Model:  designerModel(t, skillBody),
+				Model:  designerModel(t, bin, skillBody),
 				Skills: []string{skillPath},
 				Tools:  []string{"cv_team", "cv_talk", "cv_inbox", "cv_done"}},
 			{ID: "auditor", Name: "复核评审", Prompt: "先独立复跑项目检查，再核对差异与需求。"},
@@ -511,7 +433,7 @@ grep -q '独立评审' "$d.in-$n.md" && exit 6`, []string{
 	if got := profileInstance(t, sink, "lead"); got.Specialist != "builtin" || got.Version == "" {
 		t.Fatalf("lead identity: %+v", got)
 	}
-	w1 := designerInput(t, "w1", "1")
+	w1 := designerInput(t, bin, "w1", "1")
 	for _, want := range []string{"## 专业说明：设计师", "以栅格系统为先", skillBody, strings.TrimPrefix(vw, "specialist designer version ")} {
 		if !strings.Contains(w1, want) {
 			t.Fatalf("worker guidance misses %q", want)
@@ -533,7 +455,7 @@ grep -q '独立评审' "$d.in-$n.md" && exit 6`, []string{
 	if !strings.Contains(w1, "Board: disabled") {
 		t.Fatal("board-less worker input lacks its board status", w1)
 	}
-	if w2 := designerInput(t, "w2", "1"); !strings.Contains(w2, strings.TrimPrefix(vw, "specialist designer version ")) || !strings.Contains(w2, "Agent: w2") {
+	if w2 := designerInput(t, bin, "w2", "1"); !strings.Contains(w2, strings.TrimPrefix(vw, "specialist designer version ")) || !strings.Contains(w2, "Agent: w2") {
 		t.Fatal("second instance is not an independent member with the same snapshot")
 	}
 
@@ -542,7 +464,7 @@ grep -q '独立评审' "$d.in-$n.md" && exit 6`, []string{
 	if !strings.HasPrefix(vr, "specialist auditor version ") || strings.HasSuffix(vr, strings.TrimPrefix(vw, "specialist designer version ")) {
 		t.Fatalf("reviewer profile: %q", vr)
 	}
-	revIn := fakeInput(t, "reviewer", "1")
+	revIn := fakeInput(t, bin, "reviewer", "1")
 	if !strings.Contains(revIn, "## 专业说明：复核评审") || !strings.Contains(revIn, "先独立复跑项目检查") || strings.Contains(revIn, "亲自做有区分度的验证") {
 		t.Fatal("bound reviewer kept the built-in default instead of its definition")
 	}
@@ -553,7 +475,7 @@ grep -q '独立评审' "$d.in-$n.md" && exit 6`, []string{
 	if got := profileText(t, sink, "lead"); !strings.HasPrefix(got, "built-in lead guidance version ") {
 		t.Fatalf("lead profile: %q", got)
 	}
-	if leadIn := fakeInput(t, "lead", "1"); strings.Contains(leadIn, "## 专业说明") {
+	if leadIn := fakeInput(t, bin, "lead", "1"); strings.Contains(leadIn, "## 专业说明") {
 		t.Fatal("unbound lead gained a professional section")
 	}
 
@@ -566,7 +488,7 @@ grep -q '独立评审' "$d.in-$n.md" && exit 6`, []string{
 	// operation — but still carries the professional section with the same
 	// frozen version, so every round records its guidance identity. Its
 	// board status matches its narrowed tools too.
-	reply := designerInput(t, "w1", "3")
+	reply := designerInput(t, bin, "w1", "3")
 	if !strings.Contains(reply, "private discussion") || !strings.Contains(reply, "## 专业说明：设计师") {
 		t.Fatalf("reply round input unexpected:\n%s", reply)
 	}
@@ -596,7 +518,8 @@ grep -q '独立评审' "$d.in-$n.md" && exit 6`, []string{
 // TestTeamRunBindingFailures fails the run at the real entry with a
 // diagnosis, before any member, worktree or log event exists.
 func TestTeamRunBindingFailures(t *testing.T) {
-	repo := initRepo(t)
+	t.Parallel()
+	repo := initRepoIn(t, t.TempDir())
 	base := headSHA(t, repo)
 	missingRoot := t.TempDir()
 	comm := []string{"cv_team", "cv_talk", "cv_inbox"}

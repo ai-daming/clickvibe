@@ -14,21 +14,20 @@ import (
 )
 
 func TestSyncPreservesLeadScratchAndShowsCleanCandidate(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/investigate"
-	leadOriginal := filepath.Join(os.Getenv("GOCACHE"), "lead-original")
-	lead := fakeModel(t, dir, "lead", `if [ "$n" = 1 ];then echo scratch > base.txt; echo "$PWD" > "`+leadOriginal+`";fi
+	leadOriginal := filepath.Join(bin, "lead-original")
+	lead := fakeModelIn(t, bin, "lead", `if [ "$n" = 1 ];then echo scratch > base.txt; echo "$PWD" > "`+leadOriginal+`";fi
  if [ "$n" = 4 ];then grep -q '^candidate$' base.txt || exit 6; grep -q scratch "$(cat "`+leadOriginal+`")/base.txt" || exit 7;fi`, []string{
 		`{"name":"cv_no_changes","arguments":{"summary":"scratch only"}}`,
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"change base"}],"spec":"replace base"}}`,
 		`{"name":"cv_integrate","arguments":{}}`,
 		`{"name":"cv_no_changes","arguments":{"summary":"integrated"}}`,
 		`{"name":"cv_review","arguments":{}}`})
-	worker := fakeModel(t, dir, "w", "echo candidate > base.txt", []string{`{"name":"cv_done","arguments":{"summary":"changed base"}}`})
-	review := fakeModel(t, dir, "review", "grep -q '^candidate$' base.txt || exit 8; echo reviewer-experiment > base.txt", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
+	worker := fakeModelIn(t, bin, "w", "echo candidate > base.txt", []string{`{"name":"cv_done","arguments":{"summary":"changed base"}}`})
+	review := fakeModelIn(t, bin, "review", "grep -q '^candidate$' base.txt || exit 8; echo reviewer-experiment > base.txt", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
 	j.Project.Checks = nil
 	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: review}
@@ -94,8 +93,9 @@ func TestArchiveMemberOutput(t *testing.T) {
 	}
 }
 
-func TestNativeCommandProgress(t *testing.T) {
-	repo := initRepo(t)
+func TestNativeCommandProgressAndShellFallback(t *testing.T) {
+	t.Parallel()
+	repo := initRepoIn(t, t.TempDir())
 	sink := &memSink{repo: repo}
 	base := headSHA(t, repo)
 	tm := &team{repo: repo, dir: t.TempDir(), base: base, members: map[string]*member{}, sink: sink}
@@ -125,18 +125,8 @@ func TestNativeCommandProgress(t *testing.T) {
 	if err != nil || !strings.Contains(text, "dirty") || !strings.Contains(text, headSHA(t, repo)) || !strings.Contains(text, "failed") || !strings.Contains(text, "timeout") || !strings.Contains(text, "go test") || strings.Contains(text, "notpublic") || !sink.hasEvent("command", "timeout") || sink.hasEvent("command", "notpublic") {
 		t.Fatalf("progress %v %q", err, text)
 	}
-}
-
-func TestCommandForShelllessWrapperOnly(t *testing.T) {
-	repo := initRepo(t)
-	base := headSHA(t, repo)
-	tm := &team{repo: repo, dir: t.TempDir(), branch: "clickvibe/scratch", base: base, sink: &memSink{repo: repo}}
-	defer tm.cleanup(context.Background())
-	wt, err := tm.worktree(t.Context(), base, "lead")
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := &member{id: "lead", role: "lead", wt: wt, argv: []string{"custom-wrapper"}}
+	// Only a configured shell-less wrapper can execute through the fallback.
+	m.argv = []string{"custom-wrapper"}
 	call := func(raw string) (string, error) {
 		return newSession(t.Context(), tm, m, false).invoke("cv_exec", []byte(raw))
 	}

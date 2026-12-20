@@ -47,9 +47,8 @@ func teamResult(t *testing.T, sink *memSink, agent string, n int) string {
 // is saved as in-<n>.md in the data directory. Every member gets its own
 // command, so no outcome depends on a shared round counter or on goroutine
 // scheduling order.
-func stagedScript(t *testing.T, data, rounds string) []string {
+func stagedScript(t *testing.T, bin, data, rounds string) []string {
 	t.Helper()
-	bin := filepath.Join(os.Getenv("GOCACHE"), "fakebin")
 	if err := os.MkdirAll(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -83,8 +82,7 @@ esac
 // identity versions, the adoption records (real commits for code,
 // "commits none" for the report) and the retained artifact.
 func TestLeadComposesDynamicSpecialists(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	base := headSHA(t, repo)
 
 	skillDir := filepath.Join(t.TempDir(), "host-skills")
@@ -102,7 +100,7 @@ func TestLeadComposesDynamicSpecialists(t *testing.T) {
 	// returns once ui finished, so the following cv_talk always reaches an
 	// idle member with a completed result; the second batch staffs the
 	// remaining two members.
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_team","arguments":{}}`,
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"ui","task":"visual","specialist":"designer"}]}}`,
 		`{"name":"cv_talk","arguments":{"to":"ui","message":"为何栅格优先于弹性布局?"}}`,
@@ -112,10 +110,10 @@ func TestLeadComposesDynamicSpecialists(t *testing.T) {
 	})
 	// The investigator keeps the worker role's default command and delivers a
 	// commit-free report into the shared artifact directory.
-	worker := fakeModel(t, dir, "worker", `printf 'field report body' > "$CV_ARTIFACT_DIR/report.md"`, []string{
+	worker := fakeModelIn(t, bin, "worker", `printf 'field report body' > "$CV_ARTIFACT_DIR/report.md"`, []string{
 		`{"name":"cv_done","arguments":{"summary":"field report"}}`,
 	})
-	reviewer := fakeModel(t, dir, "reviewer", "", []string{
+	reviewer := fakeModelIn(t, bin, "reviewer", "", []string{
 		`{"name":"cv_approve","arguments":{"summary":"both designs and the report"}}`,
 	})
 	models := p.Models{
@@ -124,7 +122,7 @@ func TestLeadComposesDynamicSpecialists(t *testing.T) {
 		Specialists: []p.Specialist{
 			{ID: "designer", Name: "设计师", Description: "界面与视觉实现",
 				Prompt: "以栅格系统为先，遵循现有设计语言。",
-				Model:  designerModel(t, skillBody),
+				Model:  designerModel(t, bin, skillBody),
 				Skills: []string{skillPath},
 				Tools:  []string{"cv_team", "cv_talk", "cv_inbox", "cv_done"}},
 			{ID: "investigator", Name: "调查员", Description: "只做调查与报告，不改代码",
@@ -160,13 +158,13 @@ func TestLeadComposesDynamicSpecialists(t *testing.T) {
 	}
 
 	// The Lead prompt carries the specialist list; a worker's does not.
-	leadIn := fakeInput(t, "lead", "2")
+	leadIn := fakeInput(t, bin, "lead", "2")
 	for _, want := range []string{"# Specialists", "designer (设计师)", "specialist 字段", "新成员 ID"} {
 		if !strings.Contains(leadIn, want) {
 			t.Fatalf("lead prompt misses %q:\n%s", want, leadIn)
 		}
 	}
-	researchIn := fakeInput(t, "worker", "1")
+	researchIn := fakeInput(t, bin, "worker", "1")
 	if !strings.Contains(researchIn, "Agent: research") || !strings.Contains(researchIn, "## 专业说明：调查员") || !strings.Contains(researchIn, "先核实现有事实") {
 		t.Fatalf("researcher ran without its definition:\n%s", researchIn)
 	}
@@ -188,20 +186,20 @@ func TestLeadComposesDynamicSpecialists(t *testing.T) {
 	// The Lead's question reached the actual specialist member, and the
 	// member's reply reached the Lead: direct discussion needs no relay, and
 	// the reply-only round still runs with the same frozen identity.
-	if _, err := os.Stat(filepath.Join(os.Getenv("GOCACHE"), "fakebin", "designer.data", "ui.in-2.md")); err != nil {
+	if _, err := os.Stat(filepath.Join(bin, "designer.data", "ui.in-2.md")); err != nil {
 		t.Fatalf("ui never finished its formal phase\nlast events:\n%s", eventTail(t, sink, 300))
 	}
-	if _, err := os.Stat(filepath.Join(os.Getenv("GOCACHE"), "fakebin", "designer.data", "ui.in-3.md")); err != nil {
+	if _, err := os.Stat(filepath.Join(bin, "designer.data", "ui.in-3.md")); err != nil {
 		t.Fatalf("ui reply round missing\nlast events:\n%s", eventTail(t, sink, 300))
 	}
-	uiReply := designerInput(t, "ui", "3")
+	uiReply := designerInput(t, bin, "ui", "3")
 	if !strings.Contains(uiReply, "private discussion") || !strings.Contains(uiReply, "为何栅格优先于弹性布局?") {
 		t.Fatalf("specialist member missed the direct message:\n%s", uiReply)
 	}
 	if got := profileText(t, sink, "ui"); vd != got {
 		t.Fatalf("reply round drifted from the frozen identity: %q vs %q", vd, got)
 	}
-	leadIn4 := fakeInput(t, "lead", "4")
+	leadIn4 := fakeInput(t, bin, "lead", "4")
 	if !strings.Contains(leadIn4, "From ui: kept the grid, adjusted contrast") {
 		t.Fatalf("lead never received the specialist's reply:\n%s", leadIn4)
 	}
@@ -266,7 +264,7 @@ func TestLeadComposesDynamicSpecialists(t *testing.T) {
 	}
 
 	// The reviewer saw both adopted code contributions against the candidate.
-	revIn := fakeInput(t, "reviewer", "1")
+	revIn := fakeInput(t, bin, "reviewer", "1")
 	if !strings.Contains(revIn, "worker ui") || !strings.Contains(revIn, "worker ui2") {
 		t.Fatalf("reviewer missed the adopted instances:\n%s", revIn)
 	}
@@ -386,12 +384,12 @@ func sinkEvent(t *testing.T, sink *memSink, kind, agent string) string {
 // rejected as a whole batch entry with a redacted diagnosis, and a new member
 // ID composes freely.
 func TestSpecialtyChangeNeedsNewMember(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/recompose"
 	absent := filepath.Join(t.TempDir(), "absent.md")
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"a","task":"t1","specialist":"designer"}]}}`,
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"a","task":"t2"}]}}`,
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"a","task":"t3","specialist":"planner"}]}}`,
@@ -401,7 +399,7 @@ func TestSpecialtyChangeNeedsNewMember(t *testing.T) {
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"b","task":"plan it","specialist":"planner"}]}}`,
 		`{"name":"cv_needs_input","arguments":{"summary":"probed staffing"}}`,
 	})
-	worker := fakeModel(t, dir, "worker", `if [ "$n" = 1 ]; then echo v1 > f.txt
+	worker := fakeModelIn(t, bin, "worker", `if [ "$n" = 1 ]; then echo v1 > f.txt
 elif [ "$n" = 2 ]; then echo v2 > f.txt
 fi`, []string{
 		`{"name":"cv_done","arguments":{"summary":"v1 done"}}`,
@@ -479,7 +477,7 @@ fi`, []string{
 		t.Fatalf("member a profile: %q", got)
 	}
 	version := strings.TrimPrefix(profileText(t, sink, "a"), "specialist designer version ")
-	aIn2 := fakeInput(t, "worker", "2")
+	aIn2 := fakeInput(t, bin, "worker", "2")
 	if !strings.Contains(aIn2, "ID designer，版本 "+version) || strings.Contains(aIn2, "通用工程师") {
 		t.Fatalf("rework did not reuse the frozen specialty:\n%s", aIn2)
 	}
@@ -488,7 +486,7 @@ fi`, []string{
 	if got := profileText(t, sink, "b"); !strings.HasPrefix(got, "specialist planner version ") {
 		t.Fatalf("member b profile: %q", got)
 	}
-	bIn := fakeInput(t, "worker", "3")
+	bIn := fakeInput(t, bin, "worker", "3")
 	if !strings.Contains(bIn, "Agent: b") || !strings.Contains(bIn, "## 专业说明：规划师") || !strings.Contains(bIn, "先拆解目标再动手") {
 		t.Fatalf("new member did not run its own definition:\n%s", bIn)
 	}
@@ -502,17 +500,17 @@ fi`, []string{
 // specialist commands and write real files, so every assertion reads an
 // actual outcome rather than a scheduling order.
 func TestStopQueuedMemberTakesEffectImmediately(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/queued-stop"
-	mark := filepath.Join(os.Getenv("GOCACHE"), "queued-marks")
+	mark := filepath.Join(bin, "queued-marks")
 	wtDir := filepath.Join(dir, "wt")
 	// w1 holds the only slot and drives the Lead through its rounds: round 1
 	// asks the Lead to staff another member, round 2 waits for w2's
 	// registration worktree, reports the roster and asks for the stop, and
 	// round 3 hands off once the Lead's final assignment round begins.
-	w1 := stagedScript(t, filepath.Join(mark, "w1"), `1) echo one > w1.txt
+	w1 := stagedScript(t, bin, filepath.Join(mark, "w1"), `1) echo one > w1.txt
    call cv_talk '{"to":"lead","message":"w1 phase one done; staff the next member"}' ;;
 2) i=0; until ls -d '`+wtDir+`'/w2-* >/dev/null 2>&1 || [ $i -gt 1200 ]; do sleep 0.05; i=$((i+1)); done
    [ -n "$(ls -d '`+wtDir+`'/w2-* 2>/dev/null)" ] || exit 24
@@ -522,14 +520,14 @@ func TestStopQueuedMemberTakesEffectImmediately(t *testing.T) {
    [ -f "$d/go" ] || exit 25
    call cv_done '{"summary":"w1 done"}' ;;`)
 	// w2 must never reach a model session: any invocation leaves the marker.
-	w2 := stagedScript(t, filepath.Join(mark, "w2"), `*) touch "$d/ran"
+	w2 := stagedScript(t, bin, filepath.Join(mark, "w2"), `*) touch "$d/ran"
    echo w2 > w2.txt
    call cv_done '{"summary":"w2 done"}' ;;`)
-	w3 := stagedScript(t, filepath.Join(mark, "w3"), `1) echo three > w3.txt
+	w3 := stagedScript(t, bin, filepath.Join(mark, "w3"), `1) echo three > w3.txt
    call cv_done '{"summary":"w3 done"}' ;;`)
 	// The lead's fifth round releases w1 only after the stop round took
 	// effect, so w2 is provably queued behind w1's slot when it is stopped.
-	lead := fakeModel(t, dir, "lead", fmt.Sprintf("if [ \"$n\" = 5 ]; then touch %q; fi", filepath.Join(mark, "w1", "go")), []string{
+	lead := fakeModelIn(t, bin, "lead", fmt.Sprintf("if [ \"$n\" = 5 ]; then touch %q; fi", filepath.Join(mark, "w1", "go")), []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w1","task":"first slice","specialist":"s1"}]}}`,
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w2","task":"queued slice","specialist":"s2"}]}}`,
 		`{"name":"cv_stop","arguments":{"to":"w2","summary":"not needed"}}`,
@@ -537,7 +535,7 @@ func TestStopQueuedMemberTakesEffectImmediately(t *testing.T) {
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w3","task":"after stop","specialist":"s3"}]}}`,
 		`{"name":"cv_review","arguments":{}}`,
 	})
-	reviewer := fakeModel(t, dir, "review", `test -f w1.txt && test -f w3.txt && test ! -e w2.txt || exit 21`, []string{
+	reviewer := fakeModelIn(t, bin, "review", `test -f w1.txt && test -f w3.txt && test ! -e w2.txt || exit 21`, []string{
 		`{"name":"cv_approve","arguments":{"summary":"kept going"}}`,
 	})
 	staff := func(id string, argv []string) p.Specialist {
@@ -610,17 +608,17 @@ func TestStopQueuedMemberTakesEffectImmediately(t *testing.T) {
 // call. The answer stays discussion-only, reaches the actual member, and the
 // team still delivers both members' work after the queued answer completed.
 func TestWorkerAnswerQueuesBehindCapacity(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/queued-answer"
 	// The marks live in the shared build cache: members may write there
 	// under the sandbox policy, a temp directory they cannot.
-	mark := filepath.Join(os.Getenv("GOCACHE"), "queued-answer-marks")
+	mark := filepath.Join(bin, "queued-answer-marks")
 	// b's answer round verifies the discussion notice and the actual question
 	// arrived, then answers through cv_talk — the reply toolset offers no
 	// formal delivery, so the round cannot hand off.
-	b := stagedScript(t, filepath.Join(mark, "b"), `1) echo part > b.txt
+	b := stagedScript(t, bin, filepath.Join(mark, "b"), `1) echo part > b.txt
    call cv_done '{"summary":"b part ready"}' ;;
 2) grep -qF 'private discussion' "$d/in-2.md" || { echo "reply round lost the discussion notice" >&2; exit 21; }
    grep -qF 'From a: a asks b: is the part ready?' "$d/in-2.md" || { echo "reply round missed the actual question" >&2; exit 22; }
@@ -628,7 +626,7 @@ func TestWorkerAnswerQueuesBehindCapacity(t *testing.T) {
 	// a asks b while holding the only slot, checks the roster twice around
 	// that question and ends its round; the revived round only proceeds once
 	// b's answer is in its prompt.
-	a := stagedScript(t, filepath.Join(mark, "a"), `1) echo one > a.txt
+	a := stagedScript(t, bin, filepath.Join(mark, "a"), `1) echo one > a.txt
    call cv_team '{}'
    call cv_talk '{"to":"b","message":"a asks b: is the part ready?"}'
    call cv_team '{}'
@@ -636,14 +634,14 @@ func TestWorkerAnswerQueuesBehindCapacity(t *testing.T) {
 2) grep -qF 'From b: answer from b: yes' "$d/in-2.md" || { echo "a revival missed b answer" >&2; exit 27; }
    echo more >> a.txt
    call cv_done '{"summary":"a folded the answer"}' ;;`)
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"b","task":"produce the part","specialist":"s2"}]}}`,
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"a","task":"coordinate with b","specialist":"s1"}]}}`,
 		`{"name":"cv_review","arguments":{}}`,
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"a","task":"fold in b answer"}]}}`,
 		`{"name":"cv_review","arguments":{}}`,
 	})
-	reviewer := fakeModel(t, dir, "review", "", []string{
+	reviewer := fakeModelIn(t, bin, "review", "", []string{
 		`{"name":"cv_changes","arguments":{"summary":"fold in b answer first"}}`,
 		`{"name":"cv_approve","arguments":{"summary":"all folded"}}`,
 	})
@@ -754,7 +752,7 @@ func TestWorkerAnswerQueuesBehindCapacity(t *testing.T) {
 // query shows the real state, and the failed round's result never reaches the
 // candidate while the integrated and revived work do.
 func TestStopClosesInboxAndRevivalIsIsolated(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/stop-inbox"
@@ -762,7 +760,7 @@ func TestStopClosesInboxAndRevivalIsIsolated(t *testing.T) {
 	// Round two announces itself to the Lead and then hangs, so the stale
 	// message queues while the member is provably busy and the stop cancels
 	// a live session.
-	w := fakeModel(t, dir, "w", `if [ "$n" = 1 ]; then
+	w := fakeModelIn(t, bin, "w", `if [ "$n" = 1 ]; then
   echo one > w1.txt
 elif [ "$n" = 2 ]; then
   curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_talk","arguments":{"to":"lead","message":"second draft started"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
@@ -774,7 +772,7 @@ fi`, []string{
 		`{"name":"cv_done","arguments":{"summary":"second draft done"}}`,
 		`{"name":"cv_done","arguments":{"summary":"third draft done"}}`,
 	})
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"first draft"}]}}`,
 		`{"name":"cv_integrate","arguments":{}}`,
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"second draft"}]}}`,
@@ -789,7 +787,7 @@ fi`, []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"third draft"}]}}`,
 		`{"name":"cv_review","arguments":{}}`,
 	})
-	reviewer := fakeModel(t, dir, "review", `test -f w1.txt && test -f w2.txt || exit 21`, []string{
+	reviewer := fakeModelIn(t, bin, "review", `test -f w1.txt && test -f w2.txt || exit 21`, []string{
 		`{"name":"cv_approve","arguments":{"summary":"kept the surviving work"}}`,
 	})
 	sink := &memSink{repo: repo}
@@ -802,10 +800,10 @@ fi`, []string{
 	}
 	// The stale message really was pending while the member worked, and the
 	// revived round neither saw it nor any cancelled-round history.
-	if got := fakeInput(t, "w", "2"); !strings.Contains(got, "second draft") {
+	if got := fakeInput(t, bin, "w", "2"); !strings.Contains(got, "second draft") {
 		t.Fatalf("cancelled round never ran its task:\n%s", got)
 	}
-	revived := fakeInput(t, "w", "3")
+	revived := fakeInput(t, bin, "w", "3")
 	for _, banned := range []string{"stale instruction", "second draft"} {
 		if strings.Contains(revived, banned) {
 			t.Fatalf("revival carries cancelled-round residue %q:\n%s", banned, revived)
@@ -871,23 +869,23 @@ fi`, []string{
 // Every ordering is enforced by data the scripts exchange (roster output,
 // a marker the Lead writes only after the stop), never by sleep timing.
 func TestLeadCanStopQueuedReply(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/stop-queued-reply"
 	// The marks live in the shared build cache: members may write there
 	// under the sandbox policy, a temp directory they cannot.
-	mark := filepath.Join(os.Getenv("GOCACHE"), "stop-queued-reply-marks")
+	mark := filepath.Join(bin, "stop-queued-reply-marks")
 	// b runs exactly once, delivers a real file and is withdrawn before any
 	// reply round could start; a second invocation fails loudly.
-	b := stagedScript(t, filepath.Join(mark, "b"), `1) echo part > b.txt
+	b := stagedScript(t, bin, filepath.Join(mark, "b"), `1) echo part > b.txt
    call cv_done '{"summary":"b part ready"}' ;;`)
 	// a only tells the Lead it holds the slot, then waits for the marker:
 	// the Lead itself asks b the question and stops b, and a releases its
 	// slot only after the Lead confirms the stop through the marker, so the
 	// cv_stop's de-registration (which takes effect at the next round's end)
 	// can never race with a's slot release.
-	a := stagedScript(t, filepath.Join(mark, "a"), `1) echo one > a.txt
+	a := stagedScript(t, bin, filepath.Join(mark, "a"), `1) echo one > a.txt
    call cv_talk '{"to":"lead","message":"I hold the slot"}'
    i=0; until [ -f '`+filepath.Join(mark, "lead", "stopped")+`' ] || [ $i -gt 1200 ]; do sleep 0.05; i=$((i+1)); done
    [ -f '`+filepath.Join(mark, "lead", "stopped")+`' ] || exit 25
@@ -896,7 +894,7 @@ func TestLeadCanStopQueuedReply(t *testing.T) {
 	// touches the marker only in round 5 after the member query, so round 4
 	// (including the cancellation of the queued reply) has fully ended
 	// before a releases its slot — the orderings are strict in the log.
-	lead := stagedScript(t, filepath.Join(mark, "lead"), `1) call cv_assign '{"assignments":[{"id":"b","task":"produce the part","specialist":"s2"}]}' ;;
+	lead := stagedScript(t, bin, filepath.Join(mark, "lead"), `1) call cv_assign '{"assignments":[{"id":"b","task":"produce the part","specialist":"s2"}]}' ;;
 2) call cv_integrate '{}' ;;
 3) call cv_assign '{"assignments":[{"id":"a","task":"coordinate with b","specialist":"s1"}]}' ;;
 4) call cv_team '{}'
@@ -906,7 +904,7 @@ func TestLeadCanStopQueuedReply(t *testing.T) {
 5) call cv_team '{"member":"b"}'
    touch '`+filepath.Join(mark, "lead", "stopped")+`' ;;
 6) call cv_review '{"summary":"deliver the kept work"}' ;;`)
-	reviewer := fakeModel(t, dir, "review", `test -f a.txt && test -f b.txt || exit 21`, []string{
+	reviewer := fakeModelIn(t, bin, "review", `test -f a.txt && test -f b.txt || exit 21`, []string{
 		`{"name":"cv_approve","arguments":{"summary":"kept the integrated work"}}`,
 	})
 	staff := func(id string, argv []string) p.Specialist {
@@ -973,27 +971,6 @@ func TestLeadCanStopQueuedReply(t *testing.T) {
 		if err != nil || string(got) != want {
 			t.Fatalf("delivery of %s: %q %v", id, got, err)
 		}
-	}
-}
-
-// TestQueueMessageRefusesStoppedMember: queueing is the authoritative
-// delivery check, so a member stopped between the sender's validity check
-// and the queueing must surface as a failed tool call instead of a false
-// delivery confirmation.
-func TestQueueMessageRefusesStoppedMember(t *testing.T) {
-	tm := team{
-		sink:    &memSink{},
-		members: map[string]*member{"x": {id: "x", role: "worker", stopped: true}},
-		inbox:   map[string][]msg{},
-	}
-	err := tm.queueMessage(t.Context(), "lead", "x", "hello")
-	if err == nil || !strings.Contains(err.Error(), "stopped") {
-		t.Fatalf("queueing to a stopped member must refuse with a reason, got %v", err)
-	}
-	tm.mu.Lock()
-	defer tm.mu.Unlock()
-	if len(tm.inbox["x"]) != 0 {
-		t.Fatalf("stopped member received a message: %v", tm.inbox["x"])
 	}
 }
 

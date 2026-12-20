@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -61,15 +63,11 @@ func rounds(s *recSink) []p.Review {
 type recSink struct {
 	memSink
 	reviewRounds []p.Review
-	reviewErr    error // if set, RecordReview always fails
 }
 
 func (s *recSink) RecordReview(_ context.Context, r p.Review) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.reviewErr != nil {
-		return s.reviewErr
-	}
 	s.reviewRounds = append(s.reviewRounds, r)
 	return nil
 }
@@ -89,13 +87,13 @@ func TestFindingsCarryAcrossRoundsAndReviewers(t *testing.T) {
 	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"add feature"}]}}`,
 		`{"name":"cv_review","arguments":{"summary":"first look"}}`,
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"fix the race"}]}}`,
+		`{"name":"cv_assign","arguments":{"assignments":[{"id":"fixer","task":"fix the race"}]}}`,
 		`{"name":"cv_review","arguments":{"summary":"rework review"}}`,
 		`{"name":"cv_review","arguments":{"summary":"approve when ready"}}`,
 		`{"name":"cv_needs_input","arguments":{"summary":"unexpected"}}`,
 	})
-	worker := fakeModelIn(t, bin, "w", `if [ "$n" = 1 ]; then echo x > f.txt
-else grep -q fix f.txt || echo fix >> f.txt
+	worker := fakeModelIn(t, bin, "w", `if [ "$n" = 1 ]; then echo one > f.txt
+else grep -q one f.txt || exit 15; echo two > g.txt
 fi`, []string{
 		`{"name":"cv_done","arguments":{"summary":"did it"}}`,
 		`{"name":"cv_done","arguments":{"summary":"race fixed"}}`,
@@ -173,6 +171,23 @@ fi`, []string{
 	if !observedChanges {
 		t.Fatal("no Lead read after the changes decision")
 	}
+	out, _ := exec.Command("git", "-C", repo, "show", r.Head+":f.txt").Output()
+	if string(out) != "one\n" {
+		t.Fatalf("rejected candidate content missing from final head: %q", out)
+	}
+	out, _ = exec.Command("git", "-C", repo, "show", r.Head+":g.txt").Output()
+	if !strings.Contains(string(out), "two") {
+		t.Fatalf("rework commit not integrated: %q", out)
+	}
+	if err := exec.Command("git", "-C", repo, "merge-base", "--is-ancestor", j.Base, r.Head).Run(); err != nil {
+		t.Fatalf("published head is not a descendant of base: %v", err)
+	}
+	if !sink.hasEvent("decision", "changes") {
+		t.Fatalf("changes decision not logged")
+	}
+	if r.Review.Base != j.Base {
+		t.Fatalf("review base must be job.Base, got %q", r.Review.Base)
+	}
 }
 
 // TestUnresolvedFindingBlocksNextReviewer: a new claim seeds its tracker
@@ -192,6 +207,7 @@ func TestUnresolvedFindingBlocksNextReviewer(t *testing.T) {
 		{Round: 2, Decision: "wait", Message: "need the perf numbers", Head: "cafe000", Base: j.Base,
 			Reviewer: "qa-eye", Guidance: "bb220002",
 			Findings: []p.Finding{{ID: "F2", Severity: "gap", Title: "no perf evidence"}}},
+		{Round: 3, Decision: "changes", Kind: "consult", Member: "peer", Reviewer: "peer", Guidance: "g", Findings: []p.Finding{{ID: "F3", Severity: "blocker", Title: "naming"}}},
 	}
 	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"add feature"}]}}`,
@@ -219,15 +235,20 @@ func TestUnresolvedFindingBlocksNextReviewer(t *testing.T) {
 			t.Fatalf("the new reviewer must inherit the findings and their origin: missing %q in %s", want, in1)
 		}
 	}
+	_, findings, _ := strings.Cut(in1, "# Previous findings")
+	formal, advisory, ok := strings.Cut(findings, "Advisory findings")
+	if !ok || !strings.Contains(formal, "F1") || strings.Contains(formal, "F3") || !strings.Contains(advisory, "F3") || !strings.Contains(advisory, "never gate approvals or delivery") || !strings.Contains(in1, "[consult]") {
+		t.Fatal("mixed formal and advisory findings", in1)
+	}
 	inw := workerInput(t, worker[0], 1)
 	if !strings.Contains(inw, "export drops rows") {
 		t.Fatalf("the reworking worker must see the open blocker: %s", inw)
 	}
 	rec := rounds(sink)
-	if len(rec) != 1 || rec[0].Round != 3 {
+	if len(rec) != 1 || rec[0].Round != 4 {
 		t.Fatalf("round numbering continues across claims: %+v", rec)
 	}
-	if r.Review.Round != 3 || len(r.Review.Findings) != 2 {
+	if r.Review.Round != 4 || len(r.Review.Findings) != 2 {
 		t.Fatalf("the delivery continues the history: %+v", r.Review)
 	}
 }
@@ -236,44 +257,6 @@ func TestUnresolvedFindingBlocksNextReviewer(t *testing.T) {
 func workerInput(t *testing.T, script string, n int) string {
 	t.Helper()
 	return reviewerInput(t, script, n)
-}
-
-// TestUnrecordedApprovalCannotPublish: when the approval's record write
-// fails, the candidate is not published and the approval cannot be carried —
-// the Lead sees the gap, and the next claim reads the Server's records back.
-// No retry happens: the failed round's number is not consumed.
-func TestUnrecordedApprovalCannotPublish(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
-	j := baseJob(repo)
-	j.Base = headSHA(t, repo)
-	j.Branch = "clickvibe/unrecorded"
-	lead := fakeModelIn(t, bin, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"add feature"}]}}`,
-		`{"name":"cv_review","arguments":{}}`,
-		`{"name":"cv_needs_input","arguments":{"summary":"stop here"}}`,
-	})
-	worker := fakeModelIn(t, bin, "w", `echo x > f.txt`, []string{
-		`{"name":"cv_done","arguments":{"summary":"did it"}}`,
-	})
-	review := fakeModelIn(t, bin, "review", `test -f f.txt || exit 15`, []string{
-		`{"name":"cv_approve","arguments":{"summary":"ok"}}`,
-	})
-	sink := &recSink{memSink: memSink{repo: repo}, reviewErr: fmt.Errorf("decision ref unavailable")}
-	r := runOK(t, t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: review, TimeoutSeconds: 30}, dir, sink)
-	if r.Status == "ready" {
-		t.Fatalf("an unrecorded approval must not publish: %+v", r)
-	}
-	if !sink.hasEvent("note", "could not be recorded") || !sink.hasEvent("note", "cannot be carried") {
-		t.Fatal("the lead must see why the approval cannot proceed", sink.kinds())
-	}
-	if rec := rounds(sink); len(rec) != 0 {
-		t.Fatalf("the failed write recorded nothing: %+v", rec)
-	}
-	// The approving round consumed no history: the recorded reviewer turn is
-	// the only one, and no record exists for the next claim to inherit.
-	if n := modelTurns(&sink.memSink, "review"); n != 1 {
-		t.Fatalf("the approval must not be silently retried: %d sessions", n)
-	}
 }
 
 // failFirstReview fails only the first record write, so a later conclusion
@@ -321,9 +304,11 @@ func TestHandoffRestateRefusals(t *testing.T) {
 			t.Errorf("%+v: %v", tc, err)
 		}
 	}
+	// A partial review may approve the artifact even with a candidate blocker.
 	if err := tr.validateReviewHandoff(rev, &operation{Action: "approve", Object: "report.md", ObjectDigest: "aa"}); err != nil {
 		t.Fatal(err)
 	}
+
 	gap := operation{Action: "wait", Summary: "waiting", Findings: []p.Finding{{Severity: "gap", Title: "missing log"}}}
 	if err := tr.validateReviewHandoff(rev, &gap); err != nil {
 		t.Fatal(err)
@@ -345,29 +330,17 @@ func TestHandoffRestateRefusals(t *testing.T) {
 	if err != nil || rec.Round != 3 || len(rec.Findings) != 2 || rec.Findings[0].Status != "resolved" {
 		t.Fatalf("corrected approval: %+v %v", rec, err)
 	}
-}
-
-// TestObjectDigestLocksAtHandoff: the digest the program resolves when the
-// tool accepts the handoff is locked into the operation, and the record is
-// built only from exactly that content. A same-named object republished
-// between acceptance and the record is refused — the review never silently
-// rebinds new content — and an operation the tool never validated binds no
-// object at all. The record binds the actual team member explicitly while
-// Reviewer keeps the definition the judgment ran under.
-func TestObjectDigestLocksAtHandoff(t *testing.T) {
-	tr := &team{members: map[string]*member{"qa": {id: "qa", archived: map[string]string{"report.md": "aa"}}}}
-	rev := &member{id: "review", role: "reviewer"}
 	if err := tr.validateReviewHandoff(rev, &operation{Action: "changes", Object: "report.md", ObjectDigest: "wrong"}); err == nil || !strings.Contains(err.Error(), "digest") {
 		t.Fatalf("wrong digest: %v", err)
 	}
-	op := operation{Action: "approve", Summary: "the report holds", Object: "report.md"}
+	op = operation{Action: "approve", Summary: "the report holds", Object: "report.md"}
 	if err := tr.validateReviewHandoff(rev, &op); err != nil {
 		t.Fatalf("the accepted handoff resolves the archived digest: %v", err)
 	}
 	if op.lockedDigest != "aa" {
 		t.Fatalf("tool acceptance locks the program-resolved digest: %q", op.lockedDigest)
 	}
-	rec, err := tr.buildReviewRecord(rev, op, "cand000", "approve")
+	rec, err = tr.buildReviewRecord(rev, op, "cand000", "approve")
 	if err != nil || rec.ObjectDigest != "aa" || rec.Member != "review" || rec.Reviewer != "builtin" {
 		t.Fatalf("the record binds the locked digest, the member and the definition: %+v %v", rec, err)
 	}
@@ -429,45 +402,47 @@ func TestPartialObjectApprovalNeverPublishes(t *testing.T) {
 	sink.mu.Unlock()
 }
 
-// TestApprovalAfterUnrecordedRoundInterrupts: when a changes conclusion
-// fails to reach the Server, the run may go on — but an approval must not
-// skip the unwritten blocker. The run ends with the diagnosis instead of
-// publishing, nothing is recorded for the aborted approval, and the next
-// claim reads the Server's records and reviews afresh.
-func TestApprovalAfterUnrecordedRoundInterrupts(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
-	j := baseJob(repo)
-	j.Base = headSHA(t, repo)
-	j.Branch = "clickvibe/unrecorded-approve"
-	lead := fakeModelIn(t, bin, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"add feature"}]}}`,
-		`{"name":"cv_review","arguments":{}}`,
-		`{"name":"cv_review","arguments":{"summary":"rework review"}}`,
-		`{"name":"cv_needs_input","arguments":{"summary":"unexpected"}}`,
-	})
-	worker := fakeModelIn(t, bin, "w", `echo x > f.txt`, []string{
-		`{"name":"cv_done","arguments":{"summary":"did it"}}`,
-	})
-	review := fakeModelIn(t, bin, "review", `test -f f.txt || exit 15`, []string{
-		`{"name":"cv_changes","arguments":{"summary":"needs error handling","findings":[{"severity":"blocker","title":"error path panics"}]}}`,
-		`{"name":"cv_approve","arguments":{"summary":"fixed for real"}}`,
-	})
-	inner := &recSink{memSink: memSink{repo: repo}}
-	sink := &failFirstReview{recSink: inner}
-	r, err := Run(t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: review, TimeoutSeconds: 30}, dir, sink)
-	if err == nil || !strings.Contains(err.Error(), "must not skip") {
-		t.Fatalf("the approval over an unwritten round must abort the run: %v %+v %v", err, r, sink.kinds())
-	}
-	if r.Status == "ready" {
-		t.Fatalf("nothing may publish: %+v", r)
-	}
-	if !inner.hasEvent("note", "could not be recorded") {
-		t.Fatal("the failed changes write stays a visible gap to the lead", sink.kinds())
-	}
-	if rec := rounds(inner); len(rec) != 0 {
-		t.Fatalf("the aborted approval records nothing: %+v", rec)
-	}
-	if n := modelTurns(&inner.memSink, "review"); n != 2 {
-		t.Fatalf("the second reviewer session happened before the abort: %d", n)
+// An uncertain write cannot be retried. The missing review blocks publication.
+func TestUnwrittenReviewPreventsPublication(t *testing.T) {
+	repo, root, _ := parallelFixture(t)
+	for _, first := range []string{"changes", "approval"} {
+		bin, dir := filepath.Join(root, first), t.TempDir()
+		j := baseJob(repo)
+		j.Base = headSHA(t, repo)
+		j.Branch = "clickvibe/unrecorded-" + first
+		leads := []string{`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"add feature"}]}}`, `{"name":"cv_review","arguments":{}}`}
+		reviews := []string{}
+		if first == "changes" {
+			leads = append(leads, `{"name":"cv_review","arguments":{"summary":"rework review"}}`)
+			reviews = append(reviews, `{"name":"cv_changes","arguments":{"summary":"needs error handling","findings":[{"severity":"blocker","title":"error path panics"}]}}`)
+		}
+		lead := fakeModelIn(t, bin, "lead", "", append(leads, `{"name":"cv_needs_input","arguments":{"summary":"stop here"}}`))
+		worker := fakeModelIn(t, bin, "w", `echo x > f.txt`, []string{
+			`{"name":"cv_done","arguments":{"summary":"did it"}}`,
+		})
+		review := fakeModelIn(t, bin, "review", "test -f f.txt || exit 15", append(reviews, `{"name":"cv_approve","arguments":{"summary":"ok"}}`))
+		inner := &recSink{memSink: memSink{repo: repo}}
+		sink := &failFirstReview{recSink: inner}
+		r, err := Run(t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: review, TimeoutSeconds: 30}, dir, sink)
+		if first == "approval" {
+			assertAsked(t, &inner.memSink, r, err, "stop here")
+			if !inner.hasEvent("note", "cannot be carried") {
+				t.Fatal(inner.kinds())
+			}
+		} else if err == nil || !strings.Contains(err.Error(), "must not skip") {
+			t.Fatalf("the approval over an unwritten round must abort the run: %v %+v %v", err, r, sink.kinds())
+		}
+		if r.Status == "ready" || hasPublish(&inner.memSink) || sink.calls != 1 {
+			t.Fatalf("nothing may publish: %+v", r)
+		}
+		if !inner.hasEvent("note", "could not be recorded") {
+			t.Fatal("the failed changes write stays a visible gap to the lead", sink.kinds())
+		}
+		if rec := rounds(inner); len(rec) != 0 {
+			t.Fatalf("the aborted approval records nothing: %+v", rec)
+		}
+		if n := modelTurns(&inner.memSink, "review"); n != len(reviews)+1 {
+			t.Fatalf("wrong number of reviewer calls: %d", n)
+		}
 	}
 }

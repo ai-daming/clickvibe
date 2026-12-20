@@ -116,11 +116,11 @@ func TestCarryApprovalAvoidsRework(t *testing.T) {
 // the whole round gets a fresh independent review, while the checks already
 // passed on the unchanged candidate are not re-run.
 func TestOutstandingApprovalCannotCarry(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/carry-outstanding"
-	lead := fakeModel(t, dir, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w1","task":"feature"},{"id":"w2","task":"other"}]}}`,
 		`{"name":"cv_wait","arguments":{}}`,
 		`{"name":"cv_review","arguments":{"integrate":["w1"]}}`,
@@ -130,7 +130,6 @@ func TestOutstandingApprovalCannotCarry(t *testing.T) {
 	// Both workers share one hand-written script: fakeModel's pre cannot
 	// read the payload (its cat consumes stdin first), so the id is derived
 	// from the payload's first line here instead.
-	bin := filepath.Join(os.Getenv("GOCACHE"), "fakebin")
 	os.MkdirAll(bin, 0o755)
 	script := filepath.Join(bin, "worker")
 	sh := `#!/bin/sh
@@ -143,7 +142,7 @@ echo 'I finished this turn.'
 		t.Fatal(err)
 	}
 	worker := []string{script}
-	review := fakeModel(t, dir, "review", `test -f w1.txt || exit 15`, []string{
+	review := fakeModelIn(t, bin, "review", `test -f w1.txt || exit 15`, []string{
 		`{"name":"cv_approve","arguments":{"summary":"partial round ok"}}`,
 		`{"name":"cv_approve","arguments":{"summary":"whole round ok"}}`,
 	})
@@ -174,60 +173,56 @@ echo 'I finished this turn.'
 	}
 }
 
-// TestCarryDoesNotReviveAfterVersionRestore: a platform edit is adopted and
-// then the very same original text is restored. The standing approval was
-// invalidated the moment the edit was adopted; restoring the old text must
-// not revive it. The restored version gets a fresh independent review, and
-// the checks of the byte-identical version are reused.
-func TestCarryDoesNotReviveAfterVersionRestore(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
-	j := baseJob(repo)
-	j.Base = headSHA(t, repo)
-	j.Branch = "clickvibe/carry-restore"
+// Restoring the old issue restores check eligibility only.
+func TestApprovalAndCheckReuseBindings(t *testing.T) {
+	j := baseJob("repo")
 	j.Digest = p.Digest(j.Issue)
 	edited := j.Issue
-	edited.Body = "do it, and keep the docs in sync"
-	// Issue reads: four observations of the original (two lead turns, the
-	// first review gate, the next lead turn), the edit lands at the carry's
-	// review gate, and the platform restores the original from then on.
-	orig, orig2, orig3, orig4 := j.Issue, j.Issue, j.Issue, j.Issue
-	sink := &stepIssueSink{memSink: memSink{repo: repo}, states: []p.Issue{orig, orig2, orig3, orig4, edited, j.Issue}}
-	sink.onRead = func(n int) {
-		if n == 3 { // the approve gate: a pure progress inquiry lands
-			sink.comments = append(sink.comments, p.Comment{ID: "c-user-1", Role: "user", Author: "pm", Text: "how is it going?"})
+	edited.Body = "revised acceptance"
+	sink := &stepIssueSink{states: []p.Issue{j.Issue, edited, j.Issue}}
+	tm := &team{job: j, sink: sink, inbox: map[string][]msg{}}
+	original := tm.binding("candidate")
+	tm.approval, tm.approvalMsg, tm.approvalRec = &original, "ok", &p.Review{Decision: "approve"}
+	for i, want := range []bool{false, true, true} {
+		changed, err := tm.observeIssue(t.Context())
+		if err != nil || changed != want {
+			t.Fatalf("observation %d: changed=%v err=%v", i, changed, err)
+		}
+		if !changed && tm.approval == nil {
+			t.Fatal("unchanged issue lost approval")
+		}
+		if changed && (tm.approval != nil || tm.approvalMsg != "" || tm.approvalRec != nil) {
+			t.Fatalf("approval survived observation %d", i)
+		}
+		if original.sameWork(tm.binding("candidate")) != (i != 1) {
+			t.Fatalf("wrong check reuse on observation %d", i)
 		}
 	}
-	lead := fakeModelIn(t, bin, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"add feature"}]}}`,
-		`{"name":"cv_review","arguments":{}}`,
-		`{"name":"cv_review","arguments":{"carry":true}}`, // refused: the edit just landed
-		`{"name":"cv_review","arguments":{"carry":true}}`, // the restored text must not revive the approval
-	})
-	worker := fakeModelIn(t, bin, "w", `echo x > f.txt`, []string{
-		`{"name":"cv_done","arguments":{"summary":"did it"}}`,
-	})
-	review := fakeModelIn(t, bin, "review", `test -f f.txt || exit 15`, []string{
-		`{"name":"cv_approve","arguments":{"summary":"ok"}}`,
-		`{"name":"cv_approve","arguments":{"summary":"restored version re-reviewed"}}`,
-	})
-	r, e := Run(t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: review, TimeoutSeconds: 30}, dir, sink)
-	if e != nil || r.Status != "ready" {
-		t.Fatal(e, r)
+	if tm.job.Digest != j.Digest || tm.job.Issue.Body != j.Issue.Body {
+		t.Fatal("issue was not restored", tm.job)
 	}
-	if n := countEvents(&sink.memSink, "note", "Nothing to carry"); n != 1 {
-		t.Fatalf("the restored version must not revive the invalidated approval: %d refusals", n)
+	// Only the same ordered, grouped checks can carry either result.
+
+	j.Project.Checks = [][]string{{"a", "b"}}
+	tm = &team{job: j}
+	original = tm.binding("candidate")
+	for _, tc := range []struct {
+		checks [][]string
+		same   bool
+	}{
+		{[][]string{{"a", "b"}}, true},
+		{[][]string{{"a"}, {"b"}}, false},
+		{[][]string{{"b"}, {"a"}}, false},
+	} {
+		tm.job.Project.Checks = tc.checks
+		tm.approval = &original
+		tm.invalidateApproval()
+		if (tm.approval != nil) != tc.same || original.sameWork(tm.binding("candidate")) != tc.same {
+			t.Fatal(tc)
+		}
 	}
-	if n := modelTurns(&sink.memSink, "review"); n != 2 {
-		t.Fatalf("the restored version needs a fresh independent review: %d reviewer sessions", n)
-	}
-	if n := countEvents(&sink.memSink, "check", "passed"); n != 1 {
-		t.Fatalf("the byte-identical version must reuse its passed checks: %d check rounds", n)
-	}
-	if r.Review.Digest != p.Digest(j.Issue) || r.IssueBody != j.Issue.Body {
-		t.Fatalf("the delivery must bind the restored version: %+v", r.Review)
-	}
-	if len(publishes(&sink.memSink)) != 1 || !strings.Contains(r.Evidence, "restored version re-reviewed") {
-		t.Fatal("expected one publish from the fresh review", sink.kinds(), r.Evidence)
+	if checkSet([][]string{{"a"}, {"b"}}) == checkSet([][]string{{"b"}, {"a"}}) || checkSet(nil) != checkSet([][]string{}) {
+		t.Fatal("wrong check order or empty checks")
 	}
 }
 
@@ -290,26 +285,6 @@ func TestCarryDoesNotReviveAfterSpecRestore(t *testing.T) {
 	}
 }
 
-// TestCheckSetDistinguishesCheckGrouping: the fingerprint of the configured
-// checks must not concatenate commands into one byte stream, or [["a","b"]]
-// and [["a"],["b"]] would count as the same check set.
-func TestCheckSetDistinguishesCheckGrouping(t *testing.T) {
-	grouped := checkSet([][]string{{"a", "b"}})
-	split := checkSet([][]string{{"a"}, {"b"}})
-	if grouped == split {
-		t.Fatal("different check groupings must not share a fingerprint")
-	}
-	if grouped != checkSet([][]string{{"a", "b"}}) {
-		t.Fatal("the same check list must keep one fingerprint")
-	}
-	if checkSet([][]string{{"a"}, {"b"}}) == checkSet([][]string{{"b"}, {"a"}}) {
-		t.Fatal("a different check order is a different list")
-	}
-	if checkSet(nil) != checkSet([][]string{}) {
-		t.Fatal("no checks and an empty list are the same set")
-	}
-}
-
 // TestAdoptedEvidenceReusesPassedChecks: in a dynamically assembled team a
 // worker hands in pure evidence — no commits — after the first review. The
 // Lead adopts it into the round: the candidate is unchanged, so the checks
@@ -321,16 +296,17 @@ func TestAdoptedEvidenceReusesPassedChecks(t *testing.T) {
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/adopted-evidence"
 	lead := fakeModelIn(t, bin, "lead", "", []string{
+		`{"name":"cv_assign","arguments":{"assignments":[{"id":"stale","task":"verify the old base"}]}}`,
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"add feature"}]}}`,
-		`{"name":"cv_review","arguments":{"summary":"first review"}}`,
+		`{"name":"cv_review","arguments":{"integrate":["dev"],"summary":"first review"}}`,
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"qa","task":"verify on real hardware"}]}}`,
-		`{"name":"cv_review","arguments":{"integrate":["qa"],"summary":"re-review with the adopted hardware log"}}`,
+		`{"name":"cv_review","arguments":{"integrate":["qa","stale"],"summary":"re-review with the adopted hardware log"}}`,
 		`{"name":"cv_needs_input","arguments":{"summary":"unexpected"}}`,
 	})
-	// dev and qa share one model script and run strictly in sequence: dev is
-	// waited for before the first review, qa is assigned only afterwards.
-	worker := fakeModelIn(t, bin, "worker", `if [ "$n" = 1 ]; then echo code > dev.txt
+	// Only dev changes the tree. Verification on the old base cannot attest the new candidate.
+	worker := fakeModelIn(t, bin, "worker", `if [ "$n" = 2 ]; then echo code > dev.txt
 fi`, []string{
+		`{"name":"cv_done","arguments":{"summary":"stale checked"}}`,
 		`{"name":"cv_done","arguments":{"summary":"feature done"}}`,
 		`{"name":"cv_done","arguments":{"summary":"hardware log: bench 10x, all green"}}`,
 	})
@@ -340,7 +316,7 @@ fi`, []string{
 	})
 	sink := &memSink{repo: repo}
 	sink.onRead = func(n int) {
-		if n == 3 {
+		if n == 4 {
 			sink.comments = append(sink.comments, p.Comment{ID: "user-log", Role: "user", Text: "manual benchmark: 10x"})
 		}
 	}
@@ -363,6 +339,9 @@ fi`, []string{
 	}
 	if len(publishes(sink)) != 1 || !strings.Contains(r.Evidence, "log confirms") {
 		t.Fatal("expected one publish after the evidence was adopted", sink.kinds(), r.Evidence)
+	}
+	if strings.Contains(in2+r.Evidence, "stale checked") || strings.Count(in2, "hardware log: bench 10x, all green") != 1 || !strings.Contains(r.Evidence, "hardware log: bench 10x, all green") {
+		t.Fatal("stale, missing or duplicated QA evidence", in2, r.Evidence)
 	}
 }
 
