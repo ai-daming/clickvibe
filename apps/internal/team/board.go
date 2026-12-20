@@ -76,7 +76,7 @@ func (s *toolSession) invokeBoard(name string, args json.RawMessage) (string, er
 			details = append(details, strings.Join(req.Quotes, ", "))
 		}
 		if line := strings.TrimSpace(strings.Join(details, " ")); line != "" {
-			s.team.remember(s.me, name+" request — "+line)
+			s.team.rememberCurrent(s.me, s.gen, name+" request — "+line)
 		}
 	}()
 	var filter *protocol.BoardFilter

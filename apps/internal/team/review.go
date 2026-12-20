@@ -221,14 +221,36 @@ func (t *team) buildReviewRecord(rev *member, op operation, cand, decision strin
 	return rec, rec.Validate()
 }
 
-// trackRound appends one recorded conclusion to the run's history. It runs
-// only after the Server accepted the record: the run's numbering, tracker
-// and prompts mirror what the Server actually holds, so a failed or
-// ambiguous write cannot desynchronize the next round number or silently
-// reuse a finding's fate.
+// trackRound appends one recorded conclusion to the run's history and
+// evaluates the independent hard breakers against it. A breaker fires only
+// when this record's own round pushes its streak to the bound: a streak
+// inherited from earlier claims — restored with the recorded history after
+// a human unlock — may already stand at or over the bound, and a record
+// that adds no counted round (the Lead restating a standing reset's
+// progress, an unrelated specialist pass) must never re-stop the job on
+// that history; a formal reviewer's changes or wait that opens a design
+// reset still counts toward the reset breaker immediately, so this claim's
+// own attempt fires the moment it crosses. It runs only after the Server
+// accepted the record: the run's numbering, tracker and prompts mirror
+// what the Server actually holds, so a failed or ambiguous write cannot
+// desynchronize the next round number or silently reuse a finding's fate.
 func (t *team) trackRound(r protocol.Review) {
 	t.mu.Lock()
 	t.rounds = append(t.rounds, r)
+	if t.halt == nil && r.Kind != protocol.KindConsult && r.Decision != protocol.DecisionInvite {
+		history := t.rounds[:len(t.rounds)-1]
+		beforeReviews, beforeResets := consecNoApprove(history), consecResets(history)
+		if t.guard.maxReviews > 0 {
+			if n := consecNoApprove(t.rounds); n >= t.guard.maxReviews && n > beforeReviews {
+				t.halt = &haltReason{kind: "reviews", detail: fmt.Sprintf("连续 %d 轮正式评审未通过（上限 %d）", n, t.guard.maxReviews)}
+			}
+		}
+		if t.halt == nil && t.guard.maxResets > 0 {
+			if n := consecResets(t.rounds); n >= t.guard.maxResets && n > beforeResets {
+				t.halt = &haltReason{kind: "resets", detail: fmt.Sprintf("连续 %d 轮设计重置未获正式评审解除（上限 %d）", n, t.guard.maxResets)}
+			}
+		}
+	}
 	t.mu.Unlock()
 }
 

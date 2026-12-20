@@ -152,6 +152,19 @@ func replayUnits(rounds []Review, apply func([]Review)) {
 	}
 }
 
+// ReviewUnits splits the recorded history into the independent review units
+// the replays read, in order: a default conclusion and a design-reset record
+// are a unit of their own, the conclusions answering one invitation arrive
+// together as one unit, and invitation events organize the review without
+// judging it, so they yield no unit. The hard-stop counters share this
+// split, so a streak counts exactly what the gate replays: one invitation's
+// rejections are one rejected round, never two.
+func ReviewUnits(rounds []Review) [][]Review {
+	var units [][]Review
+	replayUnits(rounds, func(rs []Review) { units = append(units, rs) })
+	return units
+}
+
 // ReplayFindings reconstructs the finding tracker from a round history:
 // each finding's latest stated judgment wins, so a resolved or overturned
 // judgment from a later round — this claim or a previous one — is what the

@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -20,11 +21,15 @@ import (
 )
 
 type Config struct {
-	Server      string   `json:"server"`
-	Runtime     string   `json:"runtime"`
-	Capacity    int      `json:"capacity"`
-	PollSeconds int      `json:"poll_seconds"`
-	Models      p.Models `json:"models"`
+	Server      string `json:"server"`
+	Runtime     string `json:"runtime"`
+	Capacity    int    `json:"capacity"`
+	PollSeconds int    `json:"poll_seconds"`
+	// SweepAfterSeconds is the grace bound before a claim directory whose
+	// spool lock is free is reclaimed; zero keeps the safe default and a
+	// negative value is rejected at load.
+	SweepAfterSeconds int      `json:"sweep_after_seconds,omitempty"`
+	Models            p.Models `json:"models"`
 }
 type RunTeam func(context.Context, p.Job, p.Models, string, p.Sink) (p.Result, error)
 
@@ -55,6 +60,12 @@ func (c *Config) Validate() error {
 	}
 	if err := c.Models.ValidateSpecialists(); err != nil {
 		return err
+	}
+	if err := c.Models.ValidateGuardrails(); err != nil {
+		return err
+	}
+	if c.SweepAfterSeconds < 0 {
+		return errors.New("sweep_after_seconds must not be negative")
 	}
 	// A role needs a runnable command: its own configured one, or the model
 	// of the specialist bound to it. Both resolve through Models.Command.
@@ -109,7 +120,24 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 	defer guard.Close()
 	client := NewClient(c.Server, token, "", c.Runtime)
 	var retry time.Time
+	var sweeping atomic.Bool // a stuck reclamation never overlaps itself
+	nextSweep := time.Time{} // the first loop pass sweeps a restart's leftovers
 	for ctx.Err() == nil {
+		if time.Now().After(nextSweep) {
+			nextSweep = time.Now().Add(time.Minute)
+			// The sweep runs beside the claim loop, never in front of it: a
+			// reclamation that waits on a stuck git or a hard-to-kill stray
+			// must not delay the next claim. One sweep at a time; the next
+			// tick re-reads whatever is left.
+			if sweeping.CompareAndSwap(false, true) {
+				go func() {
+					defer sweeping.Store(false)
+					sweepRuntime(c, time.Now(), func(msg string) {
+						log.Printf("sweep: %s", msg)
+					})
+				}()
+			}
+		}
 		if time.Now().After(retry) {
 			drain, stop := context.WithTimeout(ctx, 5*time.Second)
 			if err := client.drain(drain); err != nil {

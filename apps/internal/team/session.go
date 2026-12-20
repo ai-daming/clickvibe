@@ -32,7 +32,17 @@ func (s *toolSession) run(dir, input string) (operation, string, error) {
 		defer os.RemoveAll(state)
 		env = append(env, key+"="+state)
 	}
-	stdout, err := runIsolated(s.ctx, args, dir, input, env, ep.Env)
+	stdout, err := runIsolatedNotify(s.ctx, args, dir, input, env, ep.Env, func(pid int) {
+		// Record the process group for crash recovery: a team that dies
+		// without cleanup leaves its member sessions running, and the
+		// Runner's sweep reaps exactly these recorded groups.
+		s.team.recordSession(pid)
+	}, func() {
+		// Streaming stdout/stderr is progress: the member watchdog observes
+		// the process itself, not only its tool calls, so a chatty CLI that
+		// is still working is never killed.
+		s.prog.touch()
+	})
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = true

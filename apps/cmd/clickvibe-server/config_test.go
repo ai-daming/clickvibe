@@ -76,3 +76,20 @@ func TestIntakeTokenCannotReuseOtherCredentials(t *testing.T) {
 		}
 	}
 }
+
+// TestProjectGuardrailsValidatedAtLoad: per-project hard-stop thresholds
+// with negative values reject the whole configuration at server start;
+// unset or positive values load.
+func TestProjectGuardrailsValidatedAtLoad(t *testing.T) {
+	bad := p.Project{Name: "demo", Kind: "local", Path: "/x", Base: "main", Guardrails: &p.Guardrails{MaxRunSeconds: -5}}
+	if err := bad.Guardrails.Validate(); err == nil || !strings.Contains(err.Error(), "max_run_seconds") {
+		t.Fatalf("negative project guardrail must be rejected: %v", err)
+	}
+	ok := p.Project{Name: "demo", Kind: "local", Path: "/x", Base: "main", Guardrails: &p.Guardrails{MaxRunSeconds: 7200, MaxConsecReviews: 5, MaxConsecResets: 3}}
+	if err := ok.Guardrails.Validate(); err != nil {
+		t.Fatalf("positive project guardrails must load: %v", err)
+	}
+	if data, err := json.Marshal(p.Project{Name: "demo"}); err != nil || strings.Contains(string(data), "guardrails") {
+		t.Fatalf("unset guardrails must stay out of the projection (policy stability): %s %v", data, err)
+	}
+}

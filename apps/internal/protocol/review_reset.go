@@ -177,6 +177,27 @@ func resetSettlements(rounds []Review) map[string]resetLift {
 	return lifts
 }
 
+// StandingResets names the design resets the recorded history leaves
+// standing, sorted by tracker ID: every reset finding the gating replay
+// tracks that is still open, or whose settlement the replay no longer
+// holds — a settlement applies only while no Lead progress on the same
+// reset postdates the invitation it answered, and only a formal review of
+// the settling shape lifts a reset at all. The hard-stop streak counts
+// exactly this set, so the breaker and the delivery gate read one history
+// through one replay and can never diverge over a stale conclusion.
+func StandingResets(rounds []Review) []string {
+	state := ReplayFindings(Gating(rounds))
+	lifts := resetSettlements(Gating(rounds))
+	ids := make([]string, 0, len(state))
+	for id, f := range state {
+		if f.Severity == SeverityReset && (f.Status == StatusOpen || lifts[id].review == nil) {
+			ids = append(ids, id)
+		}
+	}
+	SortFindingIDs(ids)
+	return ids
+}
+
 // UnsettledResets names the design resets whose settlement does not apply
 // to a delivery of the exact candidate head on baseline at issue version
 // digest, carrying each reset's original tracker ID, title and detail —

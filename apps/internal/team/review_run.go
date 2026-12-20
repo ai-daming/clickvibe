@@ -206,15 +206,21 @@ func (t *team) decideDelivery(ctx context.Context, wt, cand string) (protocol.Re
 }
 
 // finishApproval holds the gates every approval passes right before
-// publication, fresh or carried: the pinned tree still holds the candidate,
-// nothing else is active or unintegrated, and no human comment went unread.
-// The approval travels with its full round record, so the published result
-// carries the approving round's contract. An approval stays standing only
-// when publication was stopped by the very last human input; an approval of
-// a partial round — other work still active or unintegrated — never does,
-// and a carried approval stays consumed unless the same interruption
-// happens.
+// publication, fresh or carried: a fired hard stop precedes everything —
+// a job that reached a breaker pauses for a human decision, and nothing
+// publishes in the turns after it — then the pinned tree still holds the
+// candidate, nothing else is active or unintegrated, and no human comment
+// went unread. The approval travels with its full round record, so the
+// published result carries the approving round's contract. An approval
+// stays standing only when publication was stopped by the very last human
+// input; an approval of a partial round — other work still active or
+// unintegrated — never does, and a carried approval stays consumed unless
+// the same interruption happens.
 func (t *team) finishApproval(ctx context.Context, wt, cand string, rec protocol.Review, freshReview bool) (protocol.Result, bool, error) {
+	if h := t.firedHalt(); h != nil {
+		t.note("lead", fmt.Sprintf("A hard stop has fired (%s); %s is not published. The job pauses for a human decision.", h.detail, short(cand)))
+		return protocol.Result{}, false, nil
+	}
 	summary := rec.Message
 	if err := t.verifyCandidate(wt, cand); err != nil {
 		return protocol.Result{}, false, t.failf(ctx, "review", "candidate changed during review: %v", err)
