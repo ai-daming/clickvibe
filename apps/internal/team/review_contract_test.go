@@ -713,7 +713,7 @@ func TestHandoffRestateRefusals(t *testing.T) {
 	tr := &team{rounds: rounds, members: map[string]*member{"qa": {id: "qa", archived: map[string]string{"report.md": "aa"}}}}
 	approve := func(op *operation) error {
 		op.Action = "approve"
-		return tr.validateReviewHandoff(op)
+		return tr.validateReviewHandoff(&member{id: "review", role: "reviewer"}, op)
 	}
 	if err := approve(&operation{Findings: []p.Finding{{ID: "F1", Severity: "suggestion", Title: "races on close", Status: "open"}}}); err == nil || !strings.Contains(err.Error(), "severity") {
 		t.Fatalf("a restated severity is refused: %v", err)
@@ -740,7 +740,7 @@ func TestObjectDigestLocksAtHandoff(t *testing.T) {
 	tr := &team{members: map[string]*member{"qa": {id: "qa", archived: map[string]string{"report.md": "aa"}}}}
 	rev := &member{id: "review", role: "reviewer"}
 	op := operation{Action: "approve", Summary: "the report holds", Object: "report.md"}
-	if err := tr.validateReviewHandoff(&op); err != nil {
+	if err := tr.validateReviewHandoff(rev, &op); err != nil {
 		t.Fatalf("the accepted handoff resolves the archived digest: %v", err)
 	}
 	if op.lockedDigest != "aa" {

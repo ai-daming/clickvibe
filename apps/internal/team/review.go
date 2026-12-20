@@ -23,9 +23,10 @@ func findingState(rounds []protocol.Review) map[string]protocol.Finding {
 	return protocol.ReplayFindings(rounds)
 }
 
-// openFindings lists the findings a decision still has to answer for.
+// openFindings lists the formal findings a delivery still has to answer
+// for: consult conclusions inform the Lead but never gate.
 func openFindings(rounds []protocol.Review) []protocol.Finding {
-	return protocol.UnresolvedFindings(rounds, nil)
+	return protocol.UnresolvedGating(rounds, nil)
 }
 
 // validateReviewHandoff checks a reviewer's structured handoff at the tool
@@ -34,14 +35,27 @@ func openFindings(rounds []protocol.Review) []protocol.Finding {
 // contract, each tracked finding is stated once, referenced IDs must be
 // tracked and cannot restate the severity a finding was recorded with, a
 // new finding enters open, a non-code object must resolve to exactly one
-// archived content, and a full approval must answer for every open blocker
-// and evidence gap after this round's own judgments — silence never closes
-// a finding, a restated severity never downgrades one. An approval naming
-// an object is a partial pass: it is recorded, never published, so it is
-// not gated by the candidate's open findings.
-func (t *team) validateReviewHandoff(op *operation) error {
+// archived content, and an object-only review is held to its bound object.
+// A full approval must answer for every open formal blocker and evidence
+// gap after this round's own judgments — silence never closes a finding, a
+// restated severity never downgrades one. Findings first recorded in
+// consult rounds are advisory: they stay in the history but never gate, so
+// an approval need not answer them, and a consult round is never gated at
+// all — inviting one must not add a delivery gate. An approval naming an
+// object is a partial pass: it is recorded, never published, so it is not
+// gated by the candidate's open findings.
+func (t *team) validateReviewHandoff(m *member, op *operation) error {
+	// An invited reviewer judges its invitation-time snapshot: the tracked
+	// findings, the severity bindings and the approval gate all read the
+	// snapshot, so a co-member's conclusion that landed after the
+	// invitation neither blocks this record nor can be referenced from it.
+	// A nil view (the default single reviewer, or a direct call) keeps the
+	// live history.
 	t.mu.Lock()
-	rounds := append([]protocol.Review(nil), t.rounds...)
+	rounds := m.view
+	if rounds == nil {
+		rounds = append([]protocol.Review(nil), t.rounds...)
+	}
 	t.mu.Unlock()
 	if op.ObjectDigest != "" && op.Object == "" {
 		return fmt.Errorf("an object digest needs the object it digests")
@@ -51,6 +65,9 @@ func (t *team) validateReviewHandoff(op *operation) error {
 		if err != nil {
 			return err
 		}
+		if m.mustObjectDigest != "" && archived != m.mustObjectDigest {
+			return fmt.Errorf("object %s: the archived content changed since this review was invited (invited digest %s, now %s); the invited conclusions must bind the invited content", op.Object, short(m.mustObjectDigest), short(archived))
+		}
 		if op.ObjectDigest != "" && op.ObjectDigest != archived {
 			return fmt.Errorf("object %s: the stated digest does not match the archived content", op.Object)
 		}
@@ -59,6 +76,9 @@ func (t *team) validateReviewHandoff(op *operation) error {
 		// object republished before the record is built is refused instead
 		// of silently rebinding the review to different bytes.
 		op.lockedDigest = archived
+	}
+	if m.mustObject != "" && op.Object != m.mustObject {
+		return fmt.Errorf("this review is bound to object %q; state every formal decision through that object so the record binds the reviewed content", m.mustObject)
 	}
 	if err := protocol.ValidateFindingRefs(rounds, op.Findings); err != nil {
 		return err
@@ -82,10 +102,10 @@ func (t *team) validateReviewHandoff(op *operation) error {
 			return fmt.Errorf("a new finding enters the tracker open; state its id to judge one the history holds: %q", f.Title)
 		}
 	}
-	if op.Action != "approve" || op.Object != "" {
+	if op.Action != "approve" || op.Object != "" || m.kind == protocol.KindConsult {
 		return nil
 	}
-	if open := protocol.UnresolvedFindings(rounds, op.Findings); len(open) > 0 {
+	if open := protocol.UnresolvedGating(rounds, op.Findings); len(open) > 0 {
 		return fmt.Errorf("approval over unresolved findings %s: state each one's fate — resolved or overturned with this round's basis", protocol.FormatFindings(open))
 	}
 	return nil
@@ -123,9 +143,11 @@ func (t *team) resolveArtifact(name string) (string, error) {
 }
 
 // buildReviewRecord assembles one formal conclusion's record: the
-// reviewer's judgment plus the facts only the program can bind. Tracked
-// references are validated, new findings get their program-assigned IDs,
-// and a stated non-code object is bound to the archived content digest.
+// reviewer's judgment plus the facts only the program can bind — including
+// the invitation round and the assigned formal scope when the reviewer was
+// invited. Tracked references are validated, new findings get their
+// program-assigned IDs, and a stated non-code object is bound to the
+// archived content digest.
 func (t *team) buildReviewRecord(rev *member, op operation, cand, decision string) (protocol.Review, error) {
 	t.mu.Lock()
 	rounds := append([]protocol.Review(nil), t.rounds...)
@@ -134,7 +156,9 @@ func (t *team) buildReviewRecord(rev *member, op operation, cand, decision strin
 	rec := protocol.Review{
 		Decision: decision, Message: op.Summary,
 		Head: cand, Base: base, Digest: digest,
-		Round: len(rounds) + 1,
+		Round:  len(rounds) + 1,
+		Kind:   rev.kind,
+		Invite: rev.invite, Assigned: rev.assigned,
 		Scope: op.Scope, Acceptance: op.Acceptance,
 		Evidence: op.Evidence, Architecture: op.Architecture,
 	}
@@ -221,12 +245,47 @@ func cutText(s string, max int) string {
 	return s[:cut] + " …"
 }
 
-// renderRound renders one recorded conclusion for the prompts of whoever
+// renderRound renders one recorded record for the prompts of whoever
 // reviews or leads next: the program-bound facts, the stated judgment, and
-// the findings this round dealt with.
+// the findings this round dealt with. An invitation event renders as the
+// registered review organization — each reviewer's role and formal scope —
+// never as a judgment, and states that an invitation whose reviewers never
+// all concluded can be re-invited.
 func renderRound(r protocol.Review) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Round %d — %s by reviewer %s (guidance %s)", r.Round, r.Decision, r.Reviewer, r.Guidance)
+	if r.Decision == protocol.DecisionInvite {
+		fmt.Fprintf(&b, "Round %d — invitation: the Lead opened one review batch; every conclusion of the batch answers this round\n", r.Round)
+		if r.Head != "" {
+			fmt.Fprintf(&b, "Candidate: %s\n", short(r.Head))
+		}
+		if r.Object != "" {
+			fmt.Fprintf(&b, "Object: %s\n", renderObject(r))
+		}
+		for _, a := range r.Assignments {
+			fmt.Fprintf(&b, "- member %s: %s reviewer (definition %s, guidance %s)", a.Member, renderKind(a.Kind), a.Reviewer, a.Guidance)
+			if a.Scope != "" {
+				fmt.Fprintf(&b, " for formal scope %q", a.Scope)
+			}
+			b.WriteString("\n")
+		}
+		b.WriteString("The reviewers judge the same invitation-time snapshot independently and do not see each other's conclusions of this batch; if a member never concluded — the review was interrupted — the Lead can re-invite the review, and a fresh invitation supersedes this one.\n")
+		if r.Message != "" {
+			fmt.Fprintf(&b, "Brief: %s\n", cutText(r.Message, 800))
+		}
+		return b.String()
+	}
+	kind := ""
+	if r.Kind != "" {
+		kind = " [" + r.Kind + "]"
+	}
+	who := r.Reviewer
+	if r.Member != "" {
+		who = "member " + r.Member + " as " + r.Reviewer
+	}
+	fmt.Fprintf(&b, "Round %d — %s%s by %s (guidance %s)", r.Round, r.Decision, kind, who, r.Guidance)
+	if r.Invite > 0 {
+		fmt.Fprintf(&b, ", answering invitation round %d", r.Invite)
+	}
 	if r.Head != "" {
 		fmt.Fprintf(&b, ", candidate %s", short(r.Head))
 	}
@@ -238,7 +297,7 @@ func renderRound(r protocol.Review) string {
 	}
 	b.WriteString("\n")
 	for _, pair := range [][2]string{
-		{"Scope", r.Scope}, {"Acceptance", r.Acceptance}, {"Object", renderObject(r)},
+		{"Scope", r.Scope}, {"Assigned", r.Assigned}, {"Acceptance", r.Acceptance}, {"Object", renderObject(r)},
 		{"Evidence", r.Evidence}, {"Architecture", r.Architecture},
 	} {
 		if pair[1] != "" {
@@ -276,14 +335,30 @@ func renderObject(r protocol.Review) string {
 	return r.Object
 }
 
+// renderKind names an organizational review kind for the prompts: an empty
+// kind is the delivery review that can publish the candidate.
+func renderKind(kind string) string {
+	switch kind {
+	case protocol.KindSpecialist:
+		return "specialist"
+	case protocol.KindConsult:
+		return "consult"
+	}
+	return "delivery"
+}
+
 // reviewHistory renders the issue's formal review history for the Lead and
 // the Reviewer: every recorded conclusion with its scope, findings and
 // basis, so any change of reviewer keeps the other reviewers' findings and
-// how to re-check them.
-func (t *team) reviewHistory() string {
-	t.mu.Lock()
-	rounds := append([]protocol.Review(nil), t.rounds...)
-	t.mu.Unlock()
+// how to re-check them. A reviewer session passes its own invitation-time
+// snapshot; a nil view reads the live history (the Lead's view).
+func (t *team) reviewHistory(view []protocol.Review) string {
+	rounds := view
+	if rounds == nil {
+		t.mu.Lock()
+		rounds = append([]protocol.Review(nil), t.rounds...)
+		t.mu.Unlock()
+	}
 	if len(rounds) == 0 {
 		return ""
 	}
@@ -297,38 +372,68 @@ func (t *team) reviewHistory() string {
 }
 
 // previousFindings renders the tracked findings for the Reviewer: each
-// finding's latest state and the basis behind it, with what a re-review
-// must state about each one.
-func (t *team) previousFindings() string {
-	t.mu.Lock()
-	rounds := append([]protocol.Review(nil), t.rounds...)
-	t.mu.Unlock()
-	state := findingState(rounds)
-	if len(state) == 0 {
-		return ""
+// formal finding's latest state and the basis behind it, with what a
+// re-review must state about each one — and the advisory consult findings
+// separately, clearly marked as context that never gates. A reviewer
+// session passes its own invitation-time snapshot; a nil view reads the
+// live history.
+func (t *team) previousFindings(view []protocol.Review) string {
+	rounds := view
+	if rounds == nil {
+		t.mu.Lock()
+		rounds = append([]protocol.Review(nil), t.rounds...)
+		t.mu.Unlock()
 	}
-	ids := make([]string, 0, len(state))
-	for id := range state {
-		ids = append(ids, id)
-	}
-	protocol.SortFindingIDs(ids)
+	formal := protocol.ReplayFindings(protocol.Gating(rounds))
+	all := protocol.ReplayFindings(rounds)
 	var b strings.Builder
-	b.WriteString("# Previous findings\n\nThese findings are tracked across rounds. Re-judge each one on this candidate: reference it by ID with status open, resolved or overturned and this round's basis. A finding you do not mention stays open. An approval must answer for every open blocker and evidence gap.\n\n")
-	for _, id := range ids {
-		f := state[id]
-		fmt.Fprintf(&b, "- %s (%s, %s): %s\n", f.ID, f.Severity, f.Status, f.Title)
-		if f.Detail != "" {
-			fmt.Fprintf(&b, "  detail: %s\n", cutText(f.Detail, 400))
+	if len(formal) > 0 {
+		ids := make([]string, 0, len(formal))
+		for id := range formal {
+			ids = append(ids, id)
 		}
-		if f.Basis != "" {
-			fmt.Fprintf(&b, "  basis: %s\n", cutText(f.Basis, 400))
+		protocol.SortFindingIDs(ids)
+		b.WriteString("# Previous findings\n\nThese findings are tracked across rounds. Re-judge each one on this candidate: reference it by ID with status open, resolved or overturned and this round's basis. A finding you do not mention stays open. An approval must answer for every open blocker and evidence gap.\n\n")
+		for _, id := range ids {
+			f := formal[id]
+			fmt.Fprintf(&b, "- %s (%s, %s): %s\n", f.ID, f.Severity, f.Status, f.Title)
+			if f.Detail != "" {
+				fmt.Fprintf(&b, "  detail: %s\n", cutText(f.Detail, 400))
+			}
+			if f.Basis != "" {
+				fmt.Fprintf(&b, "  basis: %s\n", cutText(f.Basis, 400))
+			}
 		}
+	}
+	var adv []string
+	for id := range all {
+		if _, gated := formal[id]; gated {
+			continue
+		}
+		if f := all[id]; f.Status == protocol.StatusOpen && (f.Severity == protocol.SeverityBlocker || f.Severity == protocol.SeverityGap) {
+			adv = append(adv, id)
+		}
+	}
+	if len(adv) > 0 {
+		protocol.SortFindingIDs(adv)
+		b.WriteString("\n# Advisory findings\n\nThese findings were first recorded in consult rounds: they inform the Lead but never gate approvals or delivery, and you do not have to answer them. Mention one only when your own judgment confirms or overturns it.\n\n")
+		for _, id := range adv {
+			f := all[id]
+			fmt.Fprintf(&b, "- %s (%s): %s\n", f.ID, f.Severity, f.Title)
+			if f.Detail != "" {
+				fmt.Fprintf(&b, "  detail: %s\n", cutText(f.Detail, 400))
+			}
+		}
+	}
+	if b.Len() == 0 {
+		return ""
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
 
-// workerFindings renders the still-open blockers for a reworking Worker, so
-// rework knows which tracked findings its round has to address.
+// workerFindings renders the still-open formal blockers for a reworking
+// Worker, so rework knows which tracked findings its round has to address.
+// Consult conclusions are advisory context for the Lead, not work items.
 func (t *team) workerFindings() string {
 	t.mu.Lock()
 	rounds := append([]protocol.Review(nil), t.rounds...)
