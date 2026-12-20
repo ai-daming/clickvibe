@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
 
 var ErrStale = errors.New("execution no longer owns issue")
@@ -61,6 +63,10 @@ type Server struct {
 
 	progressSinks   []func(string, string, p.ProgressSummary, bool)
 	pendingProgress map[[2]string]*progressWake
+
+	// tempMu guards the throttled interrupted-write reclamation.
+	tempMu   sync.Mutex
+	lastTemp time.Time
 }
 
 func New(root string, projects []p.Project, hosts map[string]p.Host, board bool) (*Server, error) {
@@ -75,11 +81,15 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 	if len(projects) == 0 {
 		return nil, errors.New("no projects")
 	}
-	for _, dir := range []string{"leases", "events", "requests", "origins"} {
+	for _, dir := range []string{"leases", "events", "requests", "origins", "tmp"} {
 		if e := os.MkdirAll(filepath.Join(root, dir), 0700); e != nil {
 			return nil, e
 		}
 	}
+	// Residue from an interrupted write of a previous process predates
+	// this one, so it cannot belong to a live writer here.
+	s.lastTemp = time.Now()
+	s.reclaimTemp(s.lastTemp)
 	files, e := os.ReadDir(filepath.Join(root, "leases"))
 	if e != nil {
 		return nil, e
@@ -102,23 +112,16 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 	}
 	return s, nil
 }
-func atomicWrite(path string, v any) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".write-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	err = json.NewEncoder(f).Encode(v)
-	if err == nil {
-		err = f.Sync()
-	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), path)
+
+// atomicWrite persists v through the shared tempwrite mechanism: a fresh
+// marked temp directory under the server's own tmp root, fsync before the
+// committing rename, and a marker whose flock a restart can use to tell a
+// crash residue from a live writer.
+func (s *Server) atomicWrite(path string, v any) error {
+	s.sweepTemp()
+	return tempwrite.Save(path, filepath.Join(s.root, "tmp"), 0o600, func(w io.Writer) error {
+		return json.NewEncoder(w).Encode(v)
+	})
 }
 func token() string { var b [24]byte; rand.Read(b[:]); return hex.EncodeToString(b[:]) }
 func (s *Server) Projects() []string {
@@ -140,7 +143,7 @@ func (s *Server) pl(name string) *projectLock {
 	return &projectLock{}
 }
 func (s *Server) persist(l *lease) error {
-	return atomicWrite(filepath.Join(s.root, "leases", l.Job.Claim+".json"), l)
+	return s.atomicWrite(filepath.Join(s.root, "leases", l.Job.Claim+".json"), l)
 }
 func (s *Server) owner(name, id string) string {
 	key, _, _ := s.ownership(name, id)
@@ -409,7 +412,7 @@ func (s *Server) Create(ctx context.Context, name, title, body, id string) (p.Is
 	}
 	prev.Digest = hash(title, body)
 	prev.Issue = issue
-	return issue, atomicWrite(path, prev)
+	return issue, s.atomicWrite(path, prev)
 }
 
 // Claim hands out at most one job per call. Lane steps come first — a
@@ -770,7 +773,7 @@ func (s *Server) admit(name string, j p.Job, id string) error {
 	defer s.leases.Unlock()
 	// Archive routing outlives a lease. No historical record can
 	// restore permission to act on the issue.
-	err := atomicWrite(filepath.Join(s.root, "origins", hash(j.Claim)), origin{Project: name, Issue: id, Profiles: j.Project.WorkerProfiles})
+	err := s.atomicWrite(filepath.Join(s.root, "origins", hash(j.Claim)), origin{Project: name, Issue: id, Profiles: j.Project.WorkerProfiles})
 	if err == nil {
 		err = s.persist(l)
 	}

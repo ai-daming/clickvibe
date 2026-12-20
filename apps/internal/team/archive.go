@@ -3,6 +3,7 @@ package team
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+	tw "github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
 
 // Only files deliberately put in the member's shared output directory leave
@@ -74,24 +76,57 @@ func (t *team) archiveOutputs(ctx context.Context, m *member) error {
 	})
 }
 
-func storeOutput(dir string, src io.Reader) (string, error) {
-	if err := os.MkdirAll(dir, 0700); err != nil {
+// storeOutput streams one output into the issue's archive under its 64-hex
+// digest name. The stream goes through the shared tempwrite mechanism: a
+// private marked temp directory under the artifacts root — a sibling of the
+// hash directory, so the Server's reclaimer never has to descend into
+// archives — held by its flock until the write ends, one streaming pass
+// computing the digest while copying, and an atomic rename by digest. A
+// crash leaves a marked, reclaimable directory; nothing is ever buffered
+// whole in memory.
+func storeOutput(dir string, src io.Reader) (digest string, err error) {
+	// A linked artifacts root is outside the managed archive: refuse
+	// before anything is created or staged behind the link.
+	if info, lerr := os.Lstat(filepath.Dir(dir)); lerr == nil && !info.Mode().IsDir() {
+		return "", fmt.Errorf("archive root is not a managed directory")
+	} else if lerr != nil && !errors.Is(lerr, fs.ErrNotExist) {
+		return "", lerr
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	f, err := os.CreateTemp(dir, ".artifact-*")
+	// A linked hash directory or a hash directory under a linked
+	// artifacts root is outside the managed archive: refuse before
+	// anything is staged or renamed behind the link.
+	if info, lerr := os.Lstat(dir); lerr != nil || !info.Mode().IsDir() {
+		return "", fmt.Errorf("archive directory is not a managed directory")
+	}
+	lock, tmp, err := tw.Create(filepath.Dir(dir), tw.DirPrefix)
 	if err != nil {
 		return "", err
 	}
-	defer os.Remove(f.Name())
+	defer func() { tw.Note(tw.Finish(lock, tmp)) }()
+	payloadPath := filepath.Join(tmp, tw.PayloadName)
+	payload, err := os.OpenFile(payloadPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", err
+	}
 	h := sha256.New()
-	_, err = io.Copy(io.MultiWriter(f, h), src)
-	closeErr := f.Close()
+	_, err = io.Copy(io.MultiWriter(payload, h), src)
+	if err == nil {
+		err = payload.Sync()
+	}
+	if closeErr := payload.Close(); err == nil {
+		err = closeErr
+	}
 	if err != nil {
 		return "", err
 	}
-	if closeErr != nil {
-		return "", closeErr
+	// The mode given to OpenFile passes through the umask; the chmod pins
+	// the archive permissions exactly.
+	if err := os.Chmod(payloadPath, 0o600); err != nil {
+		return "", err
 	}
-	digest := fmt.Sprintf("%x", h.Sum(nil))
-	return digest, os.Rename(f.Name(), filepath.Join(dir, digest))
+	digest = fmt.Sprintf("%x", h.Sum(nil))
+	return digest, os.Rename(payloadPath, filepath.Join(dir, digest))
 }

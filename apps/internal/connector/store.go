@@ -2,6 +2,8 @@ package connector
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -9,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
 
 // confirmRecord keeps the outcome of one draft version confirmation so a
@@ -93,6 +96,24 @@ type store struct {
 	path string // empty: memory only
 	st   state
 	now  func() time.Time
+	// lastTemp throttles the interrupted-write reclamation to one round
+	// per hour, so a long-running process still reclaims residue that was
+	// younger than the window at startup.
+	lastTemp time.Time
+}
+
+func storeTempNote(note string) {
+	fmt.Fprintln(os.Stderr, "connector store:", note)
+}
+
+// sweepTemp runs one reclamation round over the data directory and
+// reports the actual reclaimed count.
+func (s *store) sweepTemp() int {
+	n := tempwrite.Reclaim(filepath.Dir(s.path), s.now(), storeTempNote)
+	if n > 0 {
+		fmt.Fprintf(os.Stderr, "connector store: reclaimed %d\n", n)
+	}
+	return n
 }
 
 func newStore(dataDir string) (*store, error) {
@@ -109,6 +130,10 @@ func newStore(dataDir string) (*store, error) {
 		return nil, causef("store", nil, err)
 	}
 	s.path = filepath.Join(dataDir, "connector-state.json")
+	// Residue from an interrupted write of a previous process predates
+	// this one, so it cannot belong to a live writer here.
+	s.lastTemp = s.now()
+	s.sweepTemp()
 	raw, err := os.ReadFile(s.path)
 	if err == nil {
 		if err := json.Unmarshal(raw, &s.st); err != nil {
@@ -137,15 +162,21 @@ func (s *store) save() error {
 	if s.path == "" {
 		return nil
 	}
+	if d := s.now().Sub(s.lastTemp); d >= time.Hour {
+		s.lastTemp = s.now()
+		s.sweepTemp()
+	}
 	raw, err := json.Marshal(&s.st)
 	if err != nil {
 		return causef("store", nil, err)
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return causef("store", nil, err)
-	}
-	if err := os.Rename(tmp, s.path); err != nil {
+	// The same marked atomic-save mechanism as the server: a crash leaves
+	// a reclaimable .tmpwrite-* directory, never a same-named legacy file.
+	err = tempwrite.Save(s.path, filepath.Dir(s.path), 0o600, func(w io.Writer) error {
+		_, werr := w.Write(raw)
+		return werr
+	})
+	if err != nil {
 		return causef("store", nil, err)
 	}
 	return nil

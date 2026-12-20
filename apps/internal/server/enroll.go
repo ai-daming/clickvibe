@@ -57,5 +57,5 @@ func (s *Server) enrollProject(ctx context.Context, pr p.Project) error {
 			return err
 		}
 	}
-	return atomicWrite(marker, true)
+	return s.atomicWrite(marker, true)
 }
