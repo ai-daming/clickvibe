@@ -206,7 +206,7 @@ function makeSandbox(withES = true) {
     window, document: doc, CV: window.CV,
     fetch: f.fetch,
     setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout,
-    AbortController, DOMException,
+    AbortController, DOMException, URLSearchParams, FormData,
   };
   if (withES) {
     const made = makeEventSource(esState);
@@ -1070,6 +1070,353 @@ test('日志查询失败：横幅明确报错，且不残留误导性导出链�
     'the failure must be stated clearly on the banner');
   assert.strictEqual(E(s, 'logs-export').style.display, 'none',
     'a failed query must not leave a misleading export link');
+});
+
+/* ---- 成果归档状态：日志页与协作视图共享状态解释 ---- */
+const artEv = (text, digest, extra) => ev(text, Object.assign({ kind: 'artifact', to: digest || '' }, extra || {}));
+const logButtons = (s) => walk(E(s, 'logs-list'), []).filter((n) => n.tagName === 'button');
+const pinCalls = (s) => s.fetcher.calls.filter((c) => c.url.includes('/api/logs/artifact/pin'));
+/* 真实日志事件只带 e.to / e.text 与归档状态字段，不含 digest/file 键 */
+const statusExtra = (a) => {
+  const x = {};
+  if (a.artifact_status) x.artifact_status = a.artifact_status;
+  if (a.artifact_pinned) x.artifact_pinned = a.artifact_pinned;
+  return x;
+};
+
+function resolveLastLog(s, events) {
+  logCalls(s)[logCalls(s).length - 1].resolveJSON(200, { events });
+  return settle();
+}
+
+async function mountArtifacts(s, artifacts) {
+  const rep = report();
+  rep.members[0].artifacts = artifacts;
+  return mountCard(s, itFor('foo', '12'), rep);
+}
+
+const collabArtifactLines = (card) => walk(card, []).filter((n) =>
+  String(n.className).split(' ').includes('kv') && textOf(n).includes('共享材料：'));
+
+const STATES = [
+  ['legacy (no status)', { digest: 'dflt', file: 'a.txt' }, '在线', true],
+  ['online', { digest: 'd-on', file: 'on.txt', artifact_status: 'online' }, '在线', true],
+  ['archived', { digest: 'd-arc', file: 'arc.txt', artifact_status: 'archived' }, '已归档', true],
+  ['expired', { digest: 'd-exp', file: 'exp.txt', artifact_status: 'expired' }, '已过期', false],
+  ['corrupt', { digest: 'd-cor', file: 'cor.txt', artifact_status: 'corrupt' }, '归档损坏', false],
+  ['missing', { digest: 'd-mis', file: 'mis.txt', artifact_status: 'missing' }, '文件缺失', false],
+];
+
+function artifactLinkOf(cardOrList, file) {
+  return walk(cardOrList, []).filter((n) => n.tagName === 'a')
+    .find((n) => (n.textContent || '').includes(file));
+}
+
+function assertArtifactRow(root, file, label, downloadable, pinned) {
+  const t = textOf(root);
+  assert.ok(t.includes(file), file + ': filename must always stay visible');
+  assert.ok(t.includes(label), file + ': status label「' + label + '」must be shown');
+  const link = artifactLinkOf(root, file);
+  if (downloadable) {
+    assert.ok(link, file + ': valid artifact keeps a download link');
+  } else {
+    assert.ok(!link, file + ': invalid artifact must not expose a download link');
+  }
+  if (pinned) assert.ok(t.includes('· 长期保留'), file + ': pinned marker must show');
+  else assert.ok(!t.includes('· 长期保留'), file + ': unpinned must not show the pin marker');
+}
+
+function assertArtifactHref(href, project, issue, digest) {
+  const q = new URLSearchParams(href.split('?')[1]);
+  assert.deepEqual([...q], [['project', project], ['issue', issue], ['digest', digest]],
+    'artifact URL must carry exactly project/issue/digest, correctly encoded');
+}
+
+for (const [name, a, label, ok] of STATES.slice(0, 3)) {
+  test('日志成果有效状态可下载并标注「' + label + '」：' + name, async () => {
+    const s = makeSandbox();
+    E(s, 'logs-project').value = 'foo';
+    E(s, 'logs-search').click();
+    await settle();
+    await resolveLastLog(s, [artEv('f.txt', a.digest, statusExtra(a))]);
+    assertArtifactRow(E(s, 'logs-list'), 'f.txt', label, ok, false);
+    const link = artifactLinkOf(E(s, 'logs-list'), 'f.txt');
+    assertArtifactHref(link.href, 'foo', '12', a.digest);
+    assert.ok(logButtons(s).some((b) => (b.textContent || '').includes('长期保留')),
+      'a valid unmarked artifact must offer the pin button');
+  });
+}
+
+for (const [name, a, label] of STATES.slice(3)) {
+  test('日志成果失效状态保留文件名并禁止下载：「' + label + '」', async () => {
+    const s = makeSandbox();
+    E(s, 'logs-project').value = 'foo';
+    E(s, 'logs-search').click();
+    await settle();
+    await resolveLastLog(s, [artEv('f.txt', a.digest, statusExtra(a))]);
+    assertArtifactRow(E(s, 'logs-list'), 'f.txt', label, false, false);
+    assert.strictEqual(pinCalls(s).length, 0, 'invalid artifacts must not offer pin actions');
+    assert.ok(!logButtons(s).some((b) => (b.textContent || '').includes('长期保留')),
+      'invalid artifacts must not render a pin button');
+  });
+}
+
+test('日志成果缺 digest：保留文件名，无下载链接与标记动作', async () => {
+  const s = makeSandbox();
+  E(s, 'logs-project').value = 'foo';
+  E(s, 'logs-search').click();
+  await settle();
+  await resolveLastLog(s, [artEv('f.txt', '', { artifact_status: 'online' })]);
+  assert.ok(textOf(E(s, 'logs-list')).includes('f.txt'), 'filename kept');
+  assert.strictEqual(artifactLinkOf(E(s, 'logs-list'), 'f.txt'), undefined, 'no link without digest');
+  assert.strictEqual(pinCalls(s).length, 0);
+  assert.ok(!logButtons(s).some((b) => (b.textContent || '').includes('长期保留')),
+    'missing digest must not render a pin button');
+});
+
+test('日志成果长期保留：已标记的显示长期保留且不再提供标记按钮', async () => {
+  const s = makeSandbox();
+  E(s, 'logs-project').value = 'foo';
+  E(s, 'logs-search').click();
+  await settle();
+  await resolveLastLog(s, [artEv('f.txt', 'd-pin', { artifact_status: 'online', artifact_pinned: true })]);
+  assertArtifactRow(E(s, 'logs-list'), 'f.txt', '在线', true, true);
+  assert.strictEqual(pinCalls(s).length, 0);
+  assert.ok(!logButtons(s).some((b) => (b.textContent || '').includes('长期保留')),
+    'already-pinned artifacts must not offer the pin action again');
+});
+
+test('日志 archive_phase：缺省在线，compressed 已归档，compacted 已精简', async () => {
+  const s = makeSandbox();
+  E(s, 'logs-project').value = 'foo';
+  E(s, 'logs-search').click();
+  await settle();
+  await resolveLastLog(s, [
+    ev('默认'),
+    ev('压缩的', { archive_phase: 'compressed' }),
+    ev('精简的', { archive_phase: 'compacted' }),
+    ev('在线的', { archive_phase: 'online' }),
+  ]);
+  const t = textOf(E(s, 'logs-list'));
+  assert.ok(t.includes('在线') && t.includes('已归档') && t.includes('已精简'),
+    'each event must state its archive phase explicitly');
+});
+
+test('日志成果标记长期保留：POST JSON、编码参数、成功后防重复点击', async () => {
+  const s = makeSandbox();
+  E(s, 'logs-project').value = 'foo';
+  E(s, 'logs-search').click();
+  await settle();
+  await resolveLastLog(s, [artEv('f.txt', 'd/ok 1', { artifact_status: 'online' })]);
+  const btn = logButtons(s).find((b) => (b.textContent || '').includes('长期保留'));
+  assert.ok(btn, 'a valid unmarked artifact on the log page offers the pin action');
+  btn.click();
+  await settle();
+  assert.strictEqual(pinCalls(s).length, 1, 'one click, one request');
+  const call = pinCalls(s)[0];
+  const q = new URLSearchParams(call.url.split('?')[1]);
+  assert.deepEqual([...q], [['project', 'foo'], ['issue', '12'], ['digest', 'd/ok 1']],
+    'pin URL must encode project/issue/digest');
+  assert.strictEqual(call.init.method, 'POST');
+  assert.strictEqual(call.init.headers['Content-Type'], 'application/json');
+  assert.strictEqual(call.init.credentials, 'same-origin', 'pin must use same-origin credentials');
+  assert.strictEqual(call.init.body, '{}', 'pin must send a real JSON {} body');
+  call.resolveJSON(200, { ok: true });
+  await settle();
+  assert.ok(btn.disabled, 'a successful pin must disable the button');
+  assert.ok((btn.textContent || '').includes('已长期保留'));
+  btn.click(); // 防重复：disabled 守卫下不得再发请求
+  await settle();
+  assert.strictEqual(pinCalls(s).length, 1, 'no duplicate pin request after success');
+  const b = E(s, 'logs-banner');
+  assert.ok(String(b.className).includes('ok') || textOf(b).includes('长期保留'),
+    'success must be stated on the banner');
+});
+
+const PIN_FAILURES = [
+  [410, { error: 'expired secret detail' }, '已过期'],
+  [500, { error: 'corruption secret detail' }, ['归档可能损坏', '暂时无法写入']],
+  [403, { error: 'forbidden secret detail' }, '无访问权限'],
+  [401, { error: 'unauthorized secret detail' }, '无访问权限'],
+  [503, { error: 'other secret detail' }, ''],
+];
+for (const [status, body, expect] of PIN_FAILURES) {
+  test('日志成果标记失败 ' + status + '：安全诊断、可重试、不泄露响应原文', async () => {
+    const s = makeSandbox();
+    E(s, 'logs-project').value = 'foo';
+    E(s, 'logs-search').click();
+    await settle();
+    await resolveLastLog(s, [artEv('f.txt', 'd-err', { artifact_status: 'online' })]);
+    const btn = logButtons(s).find((b) => (b.textContent || '').includes('长期保留'));
+    btn.click();
+    await settle();
+    pinCalls(s)[0].resolveJSON(status, body);
+    await settle();
+    const b = E(s, 'logs-banner');
+    assert.ok(String(b.className).includes('error'), status + ': failure must show an error banner');
+    const t = textOf(b);
+    assert.ok(!t.includes('secret detail'), status + ': response body must never be shown');
+    if (expect) {
+      for (const frag of [].concat(expect))
+        assert.ok(t.includes(frag), status + ': safe diagnosis must include「' + frag + '」');
+    } else assert.ok(t.includes('失败'), status + ': generic safe diagnosis');
+    assert.ok(!btn.disabled, status + ': the button must become operable again');
+    assert.ok((btn.textContent || '').includes('长期保留'), status + ': label restored');
+    btn.click();
+    await settle();
+    assert.strictEqual(pinCalls(s).length, 2, 'no automatic retry: only the manual click fires');
+  });
+}
+
+test('日志成果标记网络故障：安全诊断且可重试，不自动重试', async () => {
+  const s = makeSandbox();
+  E(s, 'logs-project').value = 'foo';
+  E(s, 'logs-search').click();
+  await settle();
+  await resolveLastLog(s, [artEv('f.txt', 'd-net', { artifact_status: 'online' })]);
+  const btn = logButtons(s).find((b) => (b.textContent || '').includes('长期保留'));
+  btn.click();
+  await settle();
+  pinCalls(s)[0].reject(new Error('network down'));
+  await settle();
+  const b = E(s, 'logs-banner');
+  assert.ok(String(b.className).includes('error') && textOf(b).includes('失败'));
+  assert.ok(!btn.disabled, 'network failure must restore operability');
+  assert.strictEqual(pinCalls(s).length, 1, 'no automatic retry');
+});
+
+test('日志成果标记 200 但 ok:false：按失败处理，横幅报错且可重试', async () => {
+  const s = makeSandbox();
+  E(s, 'logs-project').value = 'foo';
+  E(s, 'logs-search').click();
+  await settle();
+  await resolveLastLog(s, [artEv('f.txt', 'd-okf', { artifact_status: 'online' })]);
+  const btn = logButtons(s).find((b) => (b.textContent || '').includes('长期保留'));
+  btn.click();
+  await settle();
+  pinCalls(s)[0].resolveJSON(200, { ok: false });
+  await settle();
+  const b = E(s, 'logs-banner');
+  assert.ok(String(b.className).includes('error'), 'ok:false must be treated as failure');
+  assert.ok(textOf(b).includes('失败'), 'ok:false shows a safe failure diagnosis');
+  assert.ok(!btn.disabled, 'button must become operable again after ok:false');
+  btn.click();
+  await settle();
+  assert.strictEqual(pinCalls(s).length, 2, 'manual retry after ok:false is allowed');
+});
+
+/* 晚到的旧 pin 响应不得覆盖下一次查询的横幅/列表/导出 */
+async function pinSetup() {
+  const s = makeSandbox();
+  E(s, 'logs-project').value = 'foo';
+  E(s, 'logs-search').click();
+  await settle();
+  await resolveLastLog(s, [artEv('f.txt', 'd-late', { artifact_status: 'online' })]);
+  const btn = logButtons(s).find((b) => (b.textContent || '').includes('长期保留'));
+  btn.click();
+  await settle();
+  return { s, btn };
+}
+
+async function requery(s, events) {
+  E(s, 'logs-search').click();
+  await settle();
+  logCalls(s).at(-1).resolveJSON(200, { events });
+  await settle();
+}
+
+const lateEvents = [ev('新事件'), artEv('g.txt', 'd-new', { artifact_status: 'online' })];
+
+for (const [name, resolve] of [
+  ['成功', (c) => c.resolveJSON(200, { ok: true })],
+  ['失败', (c) => c.resolveJSON(500, { error: 'late secret detail' })],
+]) {
+  test('旧 pin 请求晚到' + name + '：不覆盖下一次查询的横幅、列表与导出', async () => {
+    const { s, btn } = await pinSetup();
+    const pinCall = pinCalls(s)[0];
+    await requery(s, lateEvents);
+    resolve(pinCall);
+    await settle();
+    const b = E(s, 'logs-banner');
+    assert.ok(!String(b.className).includes('ok') && !String(b.className).includes('error'),
+      'late pin response must not rewrite the query banner class');
+    assert.ok(!textOf(b).includes('长期保留') && !textOf(b).includes('secret detail'),
+      'late pin response must not overwrite the banner text');
+    assert.ok(textOf(E(s, 'logs-list')).includes('新事件') && textOf(E(s, 'logs-list')).includes('g.txt'),
+      'new query results must stay intact');
+    const exp = E(s, 'logs-export');
+    assert.strictEqual(exp.style.display, 'inline', 'export link stays visible');
+    assert.ok(exp.href.startsWith('/api/logs/export?'), 'export href stays the query export');
+  });
+}
+
+for (const [name, events, bannerText] of [
+  ['新日志', lateEvents, null],
+  ['空列表', [], '暂无日志'],
+]) {
+  test('旧 pin 请求晚到失败：' + name + '场景下横幅与导出不改变', async () => {
+    const { s, btn } = await pinSetup();
+    const pinCall = pinCalls(s)[0];
+    await requery(s, events);
+    pinCall.reject(new Error('late network down'));
+    await settle();
+    const b = E(s, 'logs-banner');
+    if (bannerText) {
+      assert.ok(String(b.className).includes('empty') && textOf(b).includes(bannerText),
+        'empty-list banner must stay');
+    } else {
+      assert.ok(!textOf(b).includes('失败') && !textOf(b).includes('secret'),
+        'query banner must stay untouched by the late pin failure');
+    }
+    assert.ok(!textOf(b).includes('长期保留'), 'late pin failure must not touch the banner');
+    const exp = E(s, 'logs-export');
+    assert.strictEqual(exp.style.display, 'inline', 'export link stays visible');
+    assert.ok(exp.href.startsWith('/api/logs/export?'), 'export href unchanged');
+  });
+}
+
+test('协作成果共享状态解释：有效可下载，失效仅文件名，长期保留标注', async () => {
+  const s = makeSandbox();
+  const card = await mountArtifacts(s, [
+    { digest: 'd1', file: 'a1.txt', round: 1 },
+    { digest: 'd2', file: 'a2.txt', artifact_status: 'archived' },
+    { digest: 'd3', file: 'a3.txt', artifact_status: 'expired' },
+    { digest: 'd4', file: 'a4.txt', artifact_status: 'corrupt', artifact_pinned: true },
+    { file: 'a5.txt' },
+  ]);
+  const lines = collabArtifactLines(card);
+  assert.strictEqual(lines.length, 5, 'each artifact renders its own line');
+  const t = textOf(card);
+  const l1 = artifactLinkOf(card, 'a1.txt');
+  assert.ok(l1, 'legacy artifact stays downloadable');
+  assertArtifactHref(l1.href, 'foo', '12', 'd1');
+  assert.ok(artifactLinkOf(card, 'a2.txt'), 'archived artifact stays downloadable');
+  assert.ok(!artifactLinkOf(card, 'a3.txt'), 'expired artifact must not link');
+  assert.ok(!artifactLinkOf(card, 'a4.txt'), 'corrupt artifact must not link');
+  assert.ok(t.includes('长期保留'), 'pinned marker shows in collaboration view');
+  assert.ok(t.includes('a3.txt') && t.includes('a5.txt'), 'filenames always kept');
+  assert.ok(!artifactLinkOf(card, 'a5.txt'), 'missing digest must not link');
+  assert.ok(textOf(lines[0]).includes('d1'), 'first line must carry the digest d1');
+  assert.ok(textOf(lines[0]).includes('第 1 轮'), 'round 1 must be shown on the first line');
+});
+
+test('协作视图纯只读：渲染成果不产生任何 pin/POST 请求', async () => {
+  const s = makeSandbox();
+  await mountArtifacts(s, [{ digest: 'd1', file: 'a1.txt', artifact_status: 'online' }]);
+  assert.strictEqual(pinCalls(s).length, 0, 'collaboration view must never POST pin');
+  const posts = s.fetcher.calls.filter((c) =>
+    c.init && c.init.method && c.init.method !== 'GET');
+  assert.strictEqual(posts.length, 0, 'collaboration rendering must stay read-only');
+});
+
+test('协作成果特殊字符编码：URLSearchParams 正确编码下载链接', async () => {
+  const s = makeSandbox();
+  const rep = report({ project: 'a b&c', issue: '3/4' });
+  rep.members[0].artifacts = [{ digest: 'd&g=1', file: 'x y.txt' }];
+  const card = await mountCard(s, itFor('a b&c', '3/4'), rep);
+  const link = artifactLinkOf(card, 'x y.txt');
+  assert.ok(link, 'encoded artifact renders a link');
+  assertArtifactHref(link.href, 'a b&c', '3/4', 'd&g=1');
 });
 
 /* ---- 协作视图顶层 recap 复盘指标 ---- */
