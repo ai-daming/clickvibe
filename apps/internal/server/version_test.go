@@ -10,39 +10,10 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// A merged or closed issue takes no more external writes — including the
-// reject entry: the leftover proposal is discarded honestly, the thread is
-// not written, and the body stays untouched.
-func TestRejectBodyOnClosedIssueWritesNothing(t *testing.T) {
-	s, f, pr, _ := setup(t, false)
-	ctx := t.Context()
-	j, _ := ready(t, s)
-	injectProposal(t, s, pr, j.Issue.ID, j.Digest, "late correction", "")
-	f.issues[0].Closed = true // closed externally while the proposal sat open
-	before, _ := f.Get(ctx, j.Issue.ID)
-	id := openProposalID(t, s, pr, j.Issue.ID)
-	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "reject_body", Digest: id, Text: "late reject"}); err == nil ||
-		!strings.Contains(err.Error(), "已关闭") {
-		t.Fatalf("the closed issue must refuse honestly: %v", err)
-	}
-	after, _ := f.Get(ctx, j.Issue.ID)
-	if after.Body != before.Body || !after.Closed {
-		t.Fatalf("the closed issue must stay untouched: %+v", after)
-	}
-	cs, _ := f.Comments(ctx, j.Issue.ID)
-	for _, c := range cs {
-		if c.Role == "user" && strings.Contains(c.Text, "late reject") {
-			t.Fatalf("no comment may be written to a closed issue: %+v", cs)
-		}
-	}
-	if prop := openProposal(t, s, pr, j.Issue.ID); prop != nil {
-		t.Fatalf("the undecidable proposal must be resolved: %+v", prop)
-	}
-}
-
 // The issue endpoint serves the platform's current body for the live claim
 // and nothing to a foreign claim.
 func TestIssueEndpointIsClaimScoped(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	ui := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
 	h := s.Handler("private", "admin", "pass", ui)
@@ -72,6 +43,7 @@ func TestIssueEndpointIsClaimScoped(t *testing.T) {
 // unresolved. Rejecting the proposal settles the basis and the delivery
 // proceeds against the current body.
 func TestOpenProposalBlocksReadyFinishUntilDecided(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, r := ready(t, s)
@@ -102,6 +74,7 @@ func TestOpenProposalBlocksReadyFinishUntilDecided(t *testing.T) {
 // proposer's reject entry releases the hold without any body write, and the
 // approved candidate lands against the unchanged body.
 func TestOpenProposalBlocksLandUntilDecided(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	ctx := t.Context()
 	j, r := ready(t, s)
@@ -131,6 +104,7 @@ func TestOpenProposalBlocksLandUntilDecided(t *testing.T) {
 // judged; the Server never rewrites it onto the newer version, nothing
 // publishes over it, and the recorded plan is handed over superseded.
 func TestVersionChangeAtFinishReturnsRoundWithHandoff(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	f.issues[0].Body = "goal\n- [ ] login works"
@@ -173,6 +147,7 @@ func TestVersionChangeAtFinishReturnsRoundWithHandoff(t *testing.T) {
 // landing, the approval never lands over a version the review did not
 // judge, and the round's facts travel to the next claim.
 func TestVersionChangeBeforeLandReturnsRound(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	ctx := t.Context()
 	f.issues[0].Body = "goal\n- [ ] export works"
@@ -196,6 +171,7 @@ func TestVersionChangeBeforeLandReturnsRound(t *testing.T) {
 // and the exact issue version the round was judged against, and no approval
 // survives the return.
 func TestSemanticEditReturnsRoundWithHandoff(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	f.issues[0].Body = "goal\n- [ ] login works"
@@ -235,6 +211,7 @@ func TestSemanticEditReturnsRoundWithHandoff(t *testing.T) {
 // and refuses to close over the changed version — the change is reported
 // honestly, and no recovery attempt ever issues a second merge.
 func TestRecoveredMergeWithVersionChangeReportsHonestly(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	f.issues[0].Body = "goal\n- [ ] login works"
@@ -267,39 +244,31 @@ func TestRecoveredMergeWithVersionChangeReportsHonestly(t *testing.T) {
 // The delivered plan and the recorded plan must never diverge silently: a
 // differing or dropped plan is refused with the recorded plan kept.
 func TestFinishValidatesSpecAgainstRecord(t *testing.T) {
-	t.Run("conflict", func(t *testing.T) {
+	t.Parallel()
+	t.Run("only the recorded plan can be delivered", func(t *testing.T) {
 		s, f, pr, _ := setup(t, false)
 		ctx := t.Context()
 		j, r := ready(t, s)
 		if err := s.recordSpec(ctx, j.Claim, j.Digest, "plan v1"); err != nil {
 			t.Fatal(err)
 		}
-		r.Spec = "a different plan"
-		if err := s.Finish(ctx, j.Claim, r); err == nil ||
-			!strings.Contains(err.Error(), "does not match the plan recorded") {
-			t.Fatalf("a diverging plan must be refused: %v", err)
+		for _, tc := range []struct{ spec, cause string }{{"a different plan", "does not match the plan recorded"}, {"", "drops the plan recorded"}} {
+			r.Spec = tc.spec
+			if err := s.Finish(ctx, j.Claim, r); err == nil || !strings.Contains(err.Error(), tc.cause) {
+				t.Fatalf("plan %q: %v", tc.spec, err)
+			}
+			d, err := readDecision(ctx, pr, j.Issue.ID)
+			if err != nil || d.Spec != "plan v1" || d.SpecDigest != j.Digest || d.Delivery != nil || f.merges != 0 || f.pr.ID != "" {
+				t.Fatalf("invalid plan changed delivery: %+v %v", d, err)
+			}
 		}
-		if f.merges != 0 || f.pr.ID != "" {
-			t.Fatalf("nothing may publish: %+v", f)
+		r.Spec = "  plan v1  "
+		if err := s.Finish(ctx, j.Claim, r); err != nil || f.merges != 1 {
+			t.Fatalf("an identically trimmed plan must deliver: %v", err)
 		}
 		d, _ := readDecision(ctx, pr, j.Issue.ID)
-		if d.Spec != "plan v1" || d.SpecDigest != j.Digest || d.Delivery != nil {
-			t.Fatalf("the recorded plan stays authoritative: %+v", d)
-		}
-	})
-	t.Run("dropped", func(t *testing.T) {
-		s, f, _, _ := setup(t, false)
-		ctx := t.Context()
-		j, r := ready(t, s)
-		if err := s.recordSpec(ctx, j.Claim, j.Digest, "plan v1"); err != nil {
-			t.Fatal(err)
-		}
-		if err := s.Finish(ctx, j.Claim, r); err == nil ||
-			!strings.Contains(err.Error(), "drops the plan recorded") {
-			t.Fatalf("a dropped plan must be refused: %v", err)
-		}
-		if f.merges != 0 {
-			t.Fatalf("nothing may publish: %+v", f)
+		if d.Spec != "plan v1" || d.Delivery == nil || d.Delivery.Spec != "plan v1" {
+			t.Fatalf("the plan must be stored trimmed: %+v", d)
 		}
 	})
 	t.Run("superseded record replaced by delivered plan", func(t *testing.T) {
@@ -331,6 +300,7 @@ func TestFinishValidatesSpecAgainstRecord(t *testing.T) {
 // pairing, and a round returned after a second change hands over the
 // version it was actually judged against — never the claimed original.
 func TestCarriedVersionIsVerifiedAndHandedOver(t *testing.T) {
+	t.Parallel()
 	t.Run("forged pairing refused", func(t *testing.T) {
 		s, f, _, _ := setup(t, false)
 		ctx := t.Context()
@@ -382,6 +352,7 @@ func TestCarriedVersionIsVerifiedAndHandedOver(t *testing.T) {
 // platform no longer holds, or bound to none — cannot block a delivery: the
 // basis moved on. A proposal still bound to the current body keeps blocking.
 func TestStaleProposalReleasesDelivery(t *testing.T) {
+	t.Parallel()
 	t.Run("expired proposal at finish", func(t *testing.T) {
 		s, f, pr, _ := setup(t, false)
 		ctx := t.Context()
@@ -421,58 +392,4 @@ func TestStaleProposalReleasesDelivery(t *testing.T) {
 			t.Fatalf("the expired proposal must be resolved: %+v", d)
 		}
 	})
-}
-
-// Spec comparison normalizes surrounding whitespace on both sides, so a
-// delivery carrying the recorded plan with different padding matches the
-// record exactly and stores it trimmed.
-func TestFinishComparesSpecTrimmed(t *testing.T) {
-	s, f, pr, _ := setup(t, false)
-	ctx := t.Context()
-	j, r := ready(t, s)
-	if err := s.recordSpec(ctx, j.Claim, j.Digest, "plan v1"); err != nil {
-		t.Fatal(err)
-	}
-	r.Spec = "  plan v1  "
-	if err := s.Finish(ctx, j.Claim, r); err != nil || f.merges != 1 {
-		t.Fatalf("an identically trimmed plan must deliver: %v", err)
-	}
-	d, _ := readDecision(ctx, pr, j.Issue.ID)
-	if d.Spec != "plan v1" || d.Delivery.Spec != "plan v1" {
-		t.Fatalf("the plan must be stored trimmed: %+v", d)
-	}
-}
-
-// The spec endpoint binds a delivered plan to the issue version named in
-// the query: the live claim records it against the platform's current
-// version, a stale digest is refused, and a foreign claim cannot write.
-func TestSpecEndpointVerifiesVersion(t *testing.T) {
-	s, _, pr, _ := setup(t, false)
-	ui := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
-	h := s.Handler("private", "admin", "pass", ui)
-	call := func(claim, query, body string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest("POST", "/api/v1/exec/spec"+query, strings.NewReader(body))
-		r.Header.Set("Authorization", "Bearer private")
-		r.Header.Set("X-ClickVibe-Claim", claim)
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
-		return w
-	}
-	j, err := s.Claim(t.Context())
-	if err != nil || j.Claim == "" {
-		t.Fatal(err, j)
-	}
-	if w := call(j.Claim, "?digest="+j.Digest, `"plan v1"`); w.Code != 200 {
-		t.Fatalf("the live version must record: %d %s", w.Code, w.Body.String())
-	}
-	d, err := readDecision(t.Context(), pr, j.Issue.ID)
-	if err != nil || d.Spec != "plan v1" || d.SpecDigest != j.Digest {
-		t.Fatalf("the plan must bind to the presented version: %+v %v", d, err)
-	}
-	if w := call(j.Claim, "?digest=stale", `"plan v2"`); w.Code != 422 {
-		t.Fatalf("a stale digest must be refused: %d %s", w.Code, w.Body.String())
-	}
-	if w := call("bad", "?digest="+j.Digest, `"x"`); w.Code != 409 {
-		t.Fatal("a foreign claim cannot record a plan", w.Code)
-	}
 }

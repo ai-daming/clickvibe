@@ -36,6 +36,7 @@ func (g *gated) ReviewRecorded(context.Context, p.PR, p.Review) (bool, error) {
 	return g.records > 0, nil
 }
 func TestHostedCheckRetryIsNotASecondAttempt(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	gate := &gated{fixture: f, state: "pending"}
 	s.hosts["demo"] = gate
@@ -59,6 +60,7 @@ func TestHostedCheckRetryIsNotASecondAttempt(t *testing.T) {
 }
 
 func TestApprovalCardFollowsDeferredChecks(t *testing.T) {
+	t.Parallel()
 	for _, verdict := range []string{"", "failed"} {
 		t.Run("checks_"+verdict, func(t *testing.T) {
 			s, f, pr, root := setup(t, true)
@@ -103,6 +105,7 @@ func TestApprovalCardFollowsDeferredChecks(t *testing.T) {
 	}
 }
 func TestReadBackReviewLostReceipt(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	s.hosts["demo"] = &gated{fixture: f, lost: true}
 	j, r := ready(t, s)
@@ -113,6 +116,7 @@ func TestReadBackReviewLostReceipt(t *testing.T) {
 	}
 }
 func TestPartialKeepsIssueOpenAndNextBranchDistinct(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	ctx := t.Context()
 	if err := s.Act(ctx, p.Action{Action: "partial", Text: "manual check pending", Issue: "opaque", Project: "demo"}); err != nil {
@@ -135,6 +139,7 @@ func TestPartialKeepsIssueOpenAndNextBranchDistinct(t *testing.T) {
 	}
 }
 func TestCurrentLeaseSurvivesServerRestart(t *testing.T) {
+	t.Parallel()
 	s, f, pr, dir := setup(t, false)
 	j, _ := ready(t, s)
 	second, err := New(dir, []p.Project{pr}, map[string]p.Host{"demo": f}, false)

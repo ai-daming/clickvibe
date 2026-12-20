@@ -8,6 +8,7 @@ import (
 )
 
 func TestRecoveredCandidateCanReplacePriorReviewedVersion(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	j, r := ready(t, s)
 	if e := s.Finish(t.Context(), j.Claim, r); e != nil {
@@ -30,6 +31,7 @@ func TestRecoveredCandidateCanReplacePriorReviewedVersion(t *testing.T) {
 	}
 }
 func TestCancelledCannotBeReopenedByReply(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	a := p.Action{Project: pr.Name, Issue: "opaque", Action: "cancel"}
 	if e := s.Act(t.Context(), a); e != nil {
@@ -45,6 +47,7 @@ func TestCancelledCannotBeReopenedByReply(t *testing.T) {
 	}
 }
 func TestBaselineAdvanceQueuesNewReview(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	gate := &gated{fixture: f, state: "pending"}
 	s.hosts["demo"] = gate
@@ -65,6 +68,7 @@ func TestBaselineAdvanceQueuesNewReview(t *testing.T) {
 }
 
 func TestFinishUsesReviewedBranchTip(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"updated", "stale review", "missing upstream", "changed again"} {
 		t.Run(scenario, func(t *testing.T) {
 			s, f, pr, _ := setup(t, false)
@@ -130,6 +134,7 @@ func (h advancingHost) Merge(context.Context, p.PR) error {
 }
 
 func TestAdvanceJustBeforeWriteKeepsWork(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []string{"publish", "merge"} {
 		t.Run(phase, func(t *testing.T) {
 			s, f, pr, _ := setup(t, false)
@@ -148,6 +153,7 @@ func TestAdvanceJustBeforeWriteKeepsWork(t *testing.T) {
 }
 
 func TestManualApprovalAfterAdvanceReturnsSavedBranchToLead(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	j, r := ready(t, s)
 	if err := s.Finish(t.Context(), j.Claim, r); err != nil {

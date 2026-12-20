@@ -113,7 +113,10 @@ func TestUnboundTopicCannotOperateViaChat(t *testing.T) {
 			if got.Item != nil || strings.Contains(got.Reply, "已批准") || strings.Contains(got.Reply, "已暂停") || strings.Contains(got.Reply, "已取消") {
 				t.Fatalf("unexpected operation reply: %+v", got)
 			}
-			// Retargeting another issue is equally impossible.
+			// Exercise cross-issue retargeting once, independently of the initial action.
+			if action != "cancel" {
+				return
+			}
 			e.cfg.setModel(t, toolCLI(t, "cv_issue_action", `{"action":"cancel","issue":"542"}`, true))
 			if _, err := run(); err != nil {
 				t.Fatal(err)

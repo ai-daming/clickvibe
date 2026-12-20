@@ -74,7 +74,7 @@ func TestSemanticRecheckOnDigestChange(t *testing.T) {
 	desk.addItem("demo", protocol.Item{Issue: protocol.Issue{ID: "d2", Title: "403 second"}})
 	e := mustEngine(t, desk, draftScript(testDraftJSON), "")
 	turn, err := e.Talk(context.Background(), TalkInput{Project: "demo", User: "alice", Text: "修复登录超时"})
-	if err != nil || turn.Draft == nil {
+	if err != nil || turn.Draft == nil || len(turn.Draft.Duplicates) != 0 {
 		t.Fatal(turn, err)
 	}
 
@@ -93,11 +93,14 @@ func TestSemanticRecheckOnDigestChange(t *testing.T) {
 	// rewritten title. Confirm must demand an explicit ack first, and the
 	// original draft title must survive the recheck untouched.
 	e.cfg.setModel(t, draftScript(strings.Replace(duplicateDraftJSON("d9"), "修复登录超时", "复核改写标题", 1)))
-	if _, err := e.Confirm(context.Background(), "alice", turn.ConversationID, turn.Draft.Version, nil); err == nil || len(desk.created) != 0 {
+	if _, err := e.Confirm(context.Background(), "alice", turn.ConversationID, turn.Draft.Version, nil); err == nil || !strings.Contains(err.Error(), "d9") || len(desk.created) != 0 {
 		t.Fatalf("ack expected: err=%v created=%d", err, len(desk.created))
 	}
 	issue, err := e.Confirm(context.Background(), "alice", turn.ConversationID, turn.Draft.Version, []string{"d9"})
 	if err != nil || len(desk.created) != 1 || issue.Title != "修复登录超时" {
 		t.Fatalf("issue=%+v err=%v created=%+v", issue, err, desk.created)
+	}
+	if again, err := e.Confirm(t.Context(), "alice", turn.ConversationID, turn.Draft.Version, []string{"d9"}); err != nil || issue.ID == "" || again.ID != issue.ID || len(desk.created) != 1 {
+		t.Fatalf("replayed confirmation: %+v %v", again, err)
 	}
 }

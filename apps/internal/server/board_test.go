@@ -23,10 +23,8 @@ type boardEnv struct {
 // boardRepo prepares one local project with the given claimable issues.
 func boardRepo(t *testing.T, name string, ids ...string) (p.Project, *fixture) {
 	t.Helper()
-	d := t.TempDir()
-	gitTest(t, d, "init", "-b", "main")
-	gitTest(t, d, "commit", "--allow-empty", "-m", "base")
-	f := &fixture{base: gitTest(t, d, "rev-parse", "HEAD")}
+	d := testRepo(t)
+	f := &fixture{base: seed.base}
 	for _, id := range ids {
 		f.issues = append(f.issues, p.Issue{ID: id, Title: "work", Body: "goal"})
 	}
@@ -91,6 +89,7 @@ func boardRead(t *testing.T, e boardEnv, key, agent, role, query string, f *p.Bo
 }
 
 func TestBoardReadPagination(t *testing.T) {
+	t.Parallel()
 	e := boardEnvFor(t)
 	j := claimFor(t, e, "demo")
 	for i := range 25 {
@@ -137,6 +136,7 @@ func TestBoardReadPagination(t *testing.T) {
 }
 
 func TestBoardReadLimitCap(t *testing.T) {
+	t.Parallel()
 	e := boardEnvFor(t)
 	j := claimFor(t, e, "demo")
 	for i := range 102 {
@@ -149,6 +149,7 @@ func TestBoardReadLimitCap(t *testing.T) {
 }
 
 func TestBoardReadPageBound(t *testing.T) {
+	t.Parallel()
 	e := boardEnvFor(t)
 	j := claimFor(t, e, "demo")
 	text := strings.Repeat("<", 1<<16) // escapes to 6 bytes per rune in JSON
@@ -213,6 +214,7 @@ func TestBoardReadPageBound(t *testing.T) {
 }
 
 func TestBoardReadFiltersAndVisibility(t *testing.T) {
+	t.Parallel()
 	e := boardEnvFor(t)
 	jd := claimFor(t, e, "demo")
 	jb := claimFor(t, e, "beta")
@@ -261,6 +263,7 @@ func TestBoardReadFiltersAndVisibility(t *testing.T) {
 }
 
 func TestBoardReadIdentity(t *testing.T) {
+	t.Parallel()
 	e := boardEnvFor(t)
 	j1 := claimFor(t, e, "demo")
 	boardPost(t, e, j1.Claim, "api", "worker", "a1", "backend one")
@@ -317,6 +320,7 @@ func TestBoardReadIdentity(t *testing.T) {
 }
 
 func TestBoardQuotePreviews(t *testing.T) {
+	t.Parallel()
 	e := boardEnvFor(t)
 	j := claimFor(t, e, "demo")
 	long := strings.Repeat("用", 130)
@@ -378,6 +382,7 @@ func TestBoardQuotePreviews(t *testing.T) {
 }
 
 func TestBoardIdentityMarkerStaysPrivate(t *testing.T) {
+	t.Parallel()
 	e := boardEnvFor(t)
 	j := claimFor(t, e, "demo")
 	// Read-only request fields must never persist with the post.
@@ -419,6 +424,7 @@ func TestBoardIdentityMarkerStaysPrivate(t *testing.T) {
 }
 
 func TestBoardReadGuards(t *testing.T) {
+	t.Parallel()
 	e := boardEnvFor(t)
 	j := claimFor(t, e, "demo")
 	boardPost(t, e, j.Claim, "api", "worker", "p", "text")

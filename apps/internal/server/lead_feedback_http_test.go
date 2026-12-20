@@ -11,6 +11,7 @@ import (
 )
 
 func TestLeadHTTPFeedbackBoundToClaim(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	srv := httptest.NewServer(s.Handler("key", "admin", "pw", nil))
 	defer srv.Close()
@@ -27,6 +28,9 @@ func TestLeadHTTPFeedbackBoundToClaim(t *testing.T) {
 	if msg, e := fb.Feedback(ctx); e != nil || !strings.Contains(msg, a.Text) {
 		t.Fatal(e, msg)
 	}
+	if other, err := s.Claim(ctx); err != nil || other.Claim != "" {
+		t.Fatal(other, err)
+	}
 	a.Action = "pause"
 	if err = s.Act(ctx, a); err != nil {
 		t.Fatal(err)
@@ -37,6 +41,7 @@ func TestLeadHTTPFeedbackBoundToClaim(t *testing.T) {
 }
 
 func TestLeadLaterReplyOverridesStaleStop(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, err := s.Claim(ctx)
@@ -66,6 +71,7 @@ func TestLeadLaterReplyOverridesStaleStop(t *testing.T) {
 }
 
 func TestLeadReplyStillReopensWaitingForInput(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, err := s.Claim(ctx)

@@ -15,6 +15,7 @@ import (
 // review, no delivery record. The ref check inside land stays — it guards
 // the later merge, a different external write.
 func TestFinishRefusesMovedTaskBranchBeforePublish(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true) // manual approval: a delivered round parks on the approval hold
 	j, r := ready(t, s)
 	// The task branch is replaced after the review approved the candidate.
@@ -41,7 +42,8 @@ func TestFinishRefusesMovedTaskBranchBeforePublish(t *testing.T) {
 // version. A valid latest record plus an old candidate is already refused
 // by the version pairing, and the record keeps its binding.
 func TestFinishNeverRebindsSpecAcrossVersions(t *testing.T) {
-	t.Run("recorded text resubmitted against moved body", func(t *testing.T) {
+	t.Parallel()
+	t.Run("a moved body requires a newly recorded plan", func(t *testing.T) {
 		s, f, pr, _ := setup(t, false)
 		ctx := t.Context()
 		j, _ := ready(t, s)
@@ -63,17 +65,19 @@ func TestFinishNeverRebindsSpecAcrossVersions(t *testing.T) {
 		if d.Spec != "plan v1" || d.SpecDigest != j.Digest || d.Delivery != nil {
 			t.Fatalf("the record must keep its original binding: %+v", d)
 		}
-	})
-	t.Run("recording for the current version then delivering", func(t *testing.T) {
-		s, f, pr, _ := setup(t, false)
-		ctx := t.Context()
-		j, _ := ready(t, s)
-		if err := s.recordSpec(ctx, j.Claim, j.Digest, "plan v1"); err != nil {
-			t.Fatal(err)
+		oldDigest := j.Digest
+		// The moved body refuses the old binding: the taking-over Lead can only
+		// record a plan against the version it actually sees.
+		if err := s.recordSpec(ctx, next.Claim, oldDigest, "late plan"); err == nil ||
+			!strings.Contains(err.Error(), "different version") {
+			t.Fatalf("the stale digest must not bind after the edit: %v", err)
 		}
-		s.now = func() time.Time { return time.Now().Add(time.Hour) }
-		f.issues[0].Body = "revised acceptance"
-		next, r := ready(t, s)
+		if next.Spec != "plan v1" {
+			t.Fatalf("the superseded plan must still be handed over as context: %+v", next)
+		}
+		if next.SpecDigest != oldDigest || next.Digest == oldDigest {
+			t.Fatalf("the plan must be detectably stale: %+v", next)
+		}
 		if err := s.recordSpec(ctx, next.Claim, next.Digest, "plan v2"); err != nil {
 			t.Fatal(err)
 		}
@@ -81,7 +85,7 @@ func TestFinishNeverRebindsSpecAcrossVersions(t *testing.T) {
 		if err := s.Finish(ctx, next.Claim, r); err != nil || f.merges != 1 {
 			t.Fatalf("a plan recorded for the current version must deliver: %v", err)
 		}
-		d, _ := readDecision(ctx, pr, j.Issue.ID)
+		d, _ = readDecision(ctx, pr, j.Issue.ID)
 		if d.Spec != "plan v2" || d.SpecDigest != next.Digest {
 			t.Fatalf("the fresh record must stay binding: %+v", d)
 		}
@@ -100,13 +104,6 @@ func TestFinishNeverRebindsSpecAcrossVersions(t *testing.T) {
 		}
 		if f.merges != 0 || f.pr.ID != "" {
 			t.Fatalf("nothing may publish: %+v", f)
-		}
-	})
-	t.Run("old client delivers the unchanged claimed version", func(t *testing.T) {
-		s, f, _, _ := setup(t, false)
-		j, r := ready(t, s)
-		if err := s.Finish(t.Context(), j.Claim, r); err != nil || f.merges != 1 {
-			t.Fatalf("an old client may deliver the unchanged claimed version: %v", err)
 		}
 	})
 	t.Run("latest record, old candidate", func(t *testing.T) {
@@ -139,6 +136,7 @@ func TestFinishNeverRebindsSpecAcrossVersions(t *testing.T) {
 // review record and the completion announcement describe the platform's
 // current version, never the copy the claim carried.
 func TestDeliveryAnnouncesCurrentVersionOutward(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true) // manual: the delivered round parks on the approval hold
 	ctx := t.Context()
 	j, r := ready(t, s)
@@ -179,6 +177,7 @@ func TestDeliveryAnnouncesCurrentVersionOutward(t *testing.T) {
 // them. The kept snapshot never revives the approval: changed requirements
 // still need their own fresh review.
 func TestFinishKeepsRoundOverLateComment(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, r := ready(t, s)
@@ -216,6 +215,7 @@ func TestFinishKeepsRoundOverLateComment(t *testing.T) {
 // candidate is a conflict, so the result's claimed head must not be
 // snapshotted as a kept fact and nothing publishes.
 func TestFinishLateCommentReadsBackTaskBranch(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, r := ready(t, s)
@@ -242,6 +242,7 @@ func TestFinishLateCommentReadsBackTaskBranch(t *testing.T) {
 }
 
 func TestFinishKeepsRoundOverLateCommentBasis(t *testing.T) {
+	t.Parallel()
 	t.Run("a new requirement cannot ride on the kept approval", func(t *testing.T) {
 		s, f, pr, _ := setup(t, false)
 		ctx := t.Context()

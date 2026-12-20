@@ -2,50 +2,43 @@ package connector
 
 import (
 	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
-
-// Reproduction: any new user message must immediately invalidate the
-// previously drafted version, even when the round ends in a question or an
-// error rather than a new draft.
-func TestNewMessageInvalidatesDraftEvenOnQuestionTurn(t *testing.T) {
-	dir := t.TempDir()
-	desk := newMockDesk()
-	e := mustEngine(t, desk, draftScript(testDraftJSON), dir)
-	turn, err := e.Talk(context.Background(), TalkInput{Project: "demo", User: "alice", Text: "第一版需求"})
-	if err != nil {
-		t.Fatalf("talk1: %v", err)
-	}
-	if turn.Draft == nil || turn.Draft.Version != 1 {
-		t.Fatalf("expected draft v1, got %+v", turn)
-	}
-	// Next round only asks a question; v1 must be dead afterwards.
-	e2 := mustEngine(t, desk, draftScript(`目标分支是什么？`), dir)
-	turn2, err := e2.Talk(context.Background(), TalkInput{ConversationID: turn.ConversationID, Project: "demo", User: "alice", Text: "补充说明"})
-	if err != nil {
-		t.Fatalf("talk2: %v", err)
-	}
-	if turn2.Question == "" || turn2.Draft != nil {
-		t.Fatalf("expected question turn, got %+v", turn2)
-	}
-	if _, err := e2.Confirm(context.Background(), "alice", turn.ConversationID, 1, nil); err == nil || !strings.Contains(err.Error(), "过期") {
-		t.Fatalf("expected stale draft v1 to be refused, got %v", err)
-	}
-}
 
 // Reproduction: the talk lock must be released while the model runs; a second
 // message for the same conversation is refused as busy instead of queueing.
 func TestTalkBusyRejectsConcurrentSameConversation(t *testing.T) {
 	desk := newMockDesk()
-	slow := draftScript(testDraftJSON)
-	slow[2] = "sleep 1; " + slow[2]
-	e := mustEngine(t, desk, slow, "")
+	started, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-started:
+			t.Error("second intake call")
+			return
+		default:
+			close(started)
+		}
+		<-release
+		io.WriteString(w, `{"Draft":{"request_id":"r1","version":1,"title":"draft","body":"goal"}}`)
+	}))
+	defer slow.Close()
+	defer unblock()
+	e := mustEngine(t, desk, nil, "")
+	e.cfg.Token = "test-intake"
+	e.cfg.Registry = intakeapi.NewRegistry(e.cfg.Token)
+	e.cfg.Intake = Endpoint{URL: slow.URL, Timeout: 5}
 	ctx := context.Background()
 	done := make(chan struct{})
 	var first Turn
@@ -53,20 +46,20 @@ func TestTalkBusyRejectsConcurrentSameConversation(t *testing.T) {
 		first, _ = e.Talk(ctx, TalkInput{Project: "demo", User: "alice", Text: "第一条"})
 		close(done)
 	}()
-	var convID string
-	deadline := time.Now().Add(3 * time.Second)
-	for convID == "" && time.Now().Before(deadline) {
-		if vs := e.Conversations("alice"); len(vs) == 1 {
-			convID = vs[0].ID
-		}
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("intake request did not start")
 	}
-	if convID == "" {
+	vs := e.Conversations("alice")
+	if len(vs) != 1 {
 		t.Fatal("conversation not visible while model runs")
 	}
+	convID := vs[0].ID
 	if _, err := e.Talk(ctx, TalkInput{ConversationID: convID, Project: "demo", User: "alice", Text: "第二条"}); err == nil || !strings.Contains(err.Error(), "正在处理") {
 		t.Fatalf("expected busy refusal, got %v", err)
 	}
+	unblock()
 	<-done
 	if first.Draft == nil || first.Draft.Version != 1 {
 		t.Fatalf("expected first talk to draft v1, got %+v", first)
@@ -84,6 +77,16 @@ func TestBoundIssueTalkReturnsBeforeModelWithoutMutation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("talk: %v", err)
 	}
+	if _, err := e.Confirm(context.Background(), "bob", turn.ConversationID, 1, nil); err == nil || !strings.Contains(err.Error(), "无权") {
+		t.Fatalf("expected ownership error, got %v", err)
+	}
+	other, err := e.Conversation("bob", turn.ConversationID)
+	if err == nil || other != nil {
+		t.Fatal("expected conversation read to be forbidden for bob")
+	}
+	if _, err := e.Talk(context.Background(), TalkInput{ConversationID: turn.ConversationID, Project: "other", User: "alice", Text: "跨项目"}); err == nil || !strings.Contains(err.Error(), "跨项目") {
+		t.Fatalf("expected cross-project refusal, got %v", err)
+	}
 	if _, err := e.Confirm(context.Background(), "alice", turn.ConversationID, 1, nil); err != nil {
 		t.Fatalf("confirm: %v", err)
 	}
@@ -91,7 +94,10 @@ func TestBoundIssueTalkReturnsBeforeModelWithoutMutation(t *testing.T) {
 	conv := e.st.st.Convs[turn.ConversationID]
 	msgs, confirmable := len(conv.Messages), conv.Confirmable
 	e.mu.Unlock()
-	_, err = e.Talk(context.Background(), TalkInput{ConversationID: turn.ConversationID, Project: "demo", User: "alice", Text: "再改一版"})
+	turn2, err := e.Talk(context.Background(), TalkInput{ConversationID: turn.ConversationID, Project: "demo", User: "alice", Text: "再改一版"})
+	if turn2.Draft != nil {
+		t.Fatalf("unexpected draft: %+v", turn2.Draft)
+	}
 	if err == nil || !strings.Contains(err.Error(), "已绑定") {
 		t.Fatalf("expected bound-issue refusal, got %v", err)
 	}
@@ -122,7 +128,7 @@ func TestConvViewOnlyShowsConfirmableOrConfirmedDrafts(t *testing.T) {
 	}
 	e2 := mustEngine(t, desk, draftScript(testDraftJSON), dir)
 	turn2, err := e2.Talk(ctx, TalkInput{ConversationID: turn1.ConversationID, Project: "demo", User: "alice", Text: "再改一下"})
-	if err != nil || turn2.Draft == nil {
+	if err != nil || turn2.Draft == nil || turn2.Draft.Version != 2 {
 		t.Fatalf("talk2: %v %+v", err, turn2)
 	}
 	cv, err := e2.Conversation("alice", turn1.ConversationID)
@@ -132,7 +138,10 @@ func TestConvViewOnlyShowsConfirmableOrConfirmedDrafts(t *testing.T) {
 	if len(cv.Drafts) != 1 || cv.Drafts[0].Version != 2 {
 		t.Fatalf("expired v1 must be hidden, got %+v", cv.Drafts)
 	}
-	if _, err := e2.Confirm(ctx, "alice", turn1.ConversationID, 2, nil); err != nil {
+	if _, err := e2.Confirm(ctx, "alice", turn1.ConversationID, 1, nil); err == nil || !strings.Contains(err.Error(), "过期") {
+		t.Fatalf("v1 still confirmable: %v", err)
+	}
+	if issue, err := e2.Confirm(ctx, "alice", turn1.ConversationID, 2, nil); err != nil || issue.ID == "" {
 		t.Fatalf("confirm v2: %v", err)
 	}
 	cv, _ = e2.Conversation("alice", turn1.ConversationID)
@@ -151,8 +160,11 @@ func TestConvViewOnlyShowsConfirmableOrConfirmedDrafts(t *testing.T) {
 		t.Fatalf("new conversation must have a confirmable draft v1, got %+v", turn3.Draft)
 	}
 	e4 := mustEngine(t, desk, draftScript(`还差什么？`), dir)
-	if _, err := e4.Talk(ctx, TalkInput{ConversationID: turn3.ConversationID, Project: "demo", User: "alice", Text: "补充"}); err != nil {
+	if turn, err := e4.Talk(ctx, TalkInput{ConversationID: turn3.ConversationID, Project: "demo", User: "alice", Text: "补充"}); err != nil || turn.Draft != nil || turn.Question == "" {
 		t.Fatalf("talk4 question round: %v", err)
+	}
+	if _, err := e4.Confirm(ctx, "alice", turn3.ConversationID, 1, nil); err == nil || !strings.Contains(err.Error(), "过期") {
+		t.Fatalf("question left draft active: %v", err)
 	}
 	cvNew, err := e4.Conversation("alice", turn3.ConversationID)
 	if err != nil {
@@ -167,80 +179,6 @@ func TestConvViewOnlyShowsConfirmableOrConfirmedDrafts(t *testing.T) {
 	}
 	if len(cv.Messages) == 0 || len(cv.Confirms) != 1 {
 		t.Fatalf("internal history must stay intact: %d messages, %d confirms", len(cv.Messages), len(cv.Confirms))
-	}
-}
-
-// Conversations must not be operated across projects.
-func TestCrossProjectTalkForbidden(t *testing.T) {
-	desk := newMockDesk()
-	e := mustEngine(t, desk, draftScript(testDraftJSON), "")
-	turn, err := e.Talk(context.Background(), TalkInput{Project: "demo", User: "alice", Text: "需求"})
-	if err != nil {
-		t.Fatalf("talk: %v", err)
-	}
-	if _, err := e.Talk(context.Background(), TalkInput{ConversationID: turn.ConversationID, Project: "other", User: "alice", Text: "跨项目"}); err == nil || !strings.Contains(err.Error(), "跨项目") {
-		t.Fatalf("expected cross-project refusal, got %v", err)
-	}
-}
-
-// A Web private conversation already bound to an issue must not accept a
-// new draft version: the round is refused before any model or desk call.
-func TestBoundIssueRejectsNewDraftVersion(t *testing.T) {
-	desk := newMockDesk()
-	e := mustEngine(t, desk, draftScript(testDraftJSON), "")
-	turn, err := e.Talk(context.Background(), TalkInput{Project: "demo", User: "alice", Text: "需求"})
-	if err != nil {
-		t.Fatalf("talk: %v", err)
-	}
-	if _, err := e.Confirm(context.Background(), "alice", turn.ConversationID, 1, nil); err != nil {
-		t.Fatalf("confirm: %v", err)
-	}
-	turn2, err := e.Talk(context.Background(), TalkInput{ConversationID: turn.ConversationID, Project: "demo", User: "alice", Text: "再改一版"})
-	if err == nil || !strings.Contains(err.Error(), "已绑定") {
-		t.Fatalf("expected bound-issue refusal, got turn %+v err %v", turn2, err)
-	}
-	if turn2.Draft != nil {
-		t.Fatalf("expected no new draft, got %+v", turn2.Draft)
-	}
-	if len(desk.created) != 1 {
-		t.Fatalf("expected single create, got %d", len(desk.created))
-	}
-}
-
-// Confirm must re-run duplicate detection right before creating: a candidate
-// that appeared after the draft is only allowed with an explicit ack.
-func TestConfirmRequeriesDuplicatesBeforeCreate(t *testing.T) {
-	desk := newMockDesk()
-	e := mustEngine(t, desk, draftScript(testDraftJSON), "")
-	turn, err := e.Talk(context.Background(), TalkInput{Project: "demo", User: "alice", Text: "登录总是超时，需要修复"})
-	if err != nil {
-		t.Fatalf("talk: %v", err)
-	}
-	if len(turn.Draft.Duplicates) != 0 {
-		t.Fatalf("expected no duplicates at draft time, got %+v", turn.Draft.Duplicates)
-	}
-	// A similar issue appears after the draft; the confirm-time recheck runs
-	// the model read-only and its machine arguments now report d9.
-	desk.addItem("demo", protocol.Item{Issue: protocol.Issue{ID: "d9", Title: "修复登录超时"}})
-	e.mu.Lock()
-	e.cfg.setModel(t, draftScript(duplicateDraftJSON("d9")))
-	e.mu.Unlock()
-	if _, err := e.Confirm(context.Background(), "alice", turn.ConversationID, 1, nil); err == nil || !strings.Contains(err.Error(), "d9") {
-		t.Fatalf("expected fresh-duplicate ack error, got %v", err)
-	}
-	if len(desk.created) != 0 {
-		t.Fatalf("expected no create before ack, got %d", len(desk.created))
-	}
-	issue, err := e.Confirm(context.Background(), "alice", turn.ConversationID, 1, []string{"d9"})
-	if err != nil || issue.ID == "" {
-		t.Fatalf("confirm after ack: %v %v", issue, err)
-	}
-	if len(desk.created) != 1 {
-		t.Fatalf("expected single create, got %d", len(desk.created))
-	}
-	again, err := e.Confirm(context.Background(), "alice", turn.ConversationID, 1, []string{"d9"})
-	if err != nil || again.ID != issue.ID {
-		t.Fatalf("retry confirm must be idempotent: %v %v", again, err)
 	}
 }
 

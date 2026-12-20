@@ -20,6 +20,7 @@ func (b *blocking) Blockers(ctx context.Context, id string) ([]string, error) {
 	return b.refs, b.err
 }
 func TestReadBlockersAtClaimAndDeliveryOnly(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	g := &blocking{fixture: f, refs: []string{"other/repo#4"}}
 	s.hosts["demo"] = g
@@ -43,6 +44,7 @@ func TestReadBlockersAtClaimAndDeliveryOnly(t *testing.T) {
 	}
 }
 func TestEnrollmentAndAggregateLogs(t *testing.T) {
+	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	ctx := t.Context()
 	if err := s.Enroll(ctx); err != nil {
@@ -83,6 +85,7 @@ func TestEnrollmentAndAggregateLogs(t *testing.T) {
 	}
 }
 func TestConfigChangeDisallowsOldChecks(t *testing.T) {
+	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	j, r := ready(t, s)
 	pr.Checks = [][]string{{"test", "-f", "new"}}

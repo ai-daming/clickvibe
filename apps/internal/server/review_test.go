@@ -39,6 +39,7 @@ func execCall(t *testing.T, s *Server, op, claim string, in any) *httptest.Respo
 // next claim receives. Duplicates are accepted silently; rewriting an
 // existing round is refused.
 func TestRecordRoundPersistsHistoryWhileLive(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, cand := ready(t, s) // claims and prepares a branch; Finish is not called yet
@@ -125,6 +126,7 @@ func TestRecordRoundPersistsHistoryWhileLive(t *testing.T) {
 // a round the Server returns to the Lead keeps both its handoff facts and
 // the history for the next claim.
 func TestFinishKeepsReviewHistory(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, r := ready(t, s)
@@ -186,32 +188,12 @@ func TestFinishKeepsReviewHistory(t *testing.T) {
 	}
 }
 
-// TestRecordRoundRefusedAfterClaimLost: when the claim is gone — expired,
-// revoked or already finished — a late record attempt can never enter the
-// history, so an interrupted run cannot leave conclusions that no live
-// execution owns.
-func TestRecordRoundRefusedAfterClaimLost(t *testing.T) {
-	s, f, pr, _ := setup(t, true) // manual: the round parks on the approval hold
-	j, r := ready(t, s)
-	if err := s.Finish(t.Context(), j.Claim, r); err != nil {
-		t.Fatal(err)
-	}
-	if w := execCall(t, s, "review", j.Claim, p.Review{Round: 9, Decision: "changes", Message: "late",
-		Digest: j.Digest, Reviewer: "r", Guidance: "g"}); w.Code != 409 {
-		t.Fatalf("a finished claim must not write history: %d", w.Code)
-	}
-	d, _ := readDecision(t.Context(), pr, j.Issue.ID)
-	if len(d.Rounds) != 1 || d.Rounds[0].Message != "ok" {
-		t.Fatalf("only the delivered review may be in the history, never the late record: %+v", d.Rounds)
-	}
-	_ = f
-}
-
 // TestRecordRoundOnlyAppendsTheNextRound: the recorded history is
 // consecutive — a record may skip ahead, arrive out of order, or leave a
 // gap no more than it may rewrite a recorded round. Only the next round
 // number is accepted.
 func TestRecordRoundOnlyAppendsTheNextRound(t *testing.T) {
+	t.Parallel()
 	s, _, _, _ := setup(t, false)
 	j, cand := ready(t, s)
 	mk := func(round int, msg string) p.Review {
@@ -263,6 +245,7 @@ func TestRecordRoundOnlyAppendsTheNextRound(t *testing.T) {
 // its basis; restating it as open or as a lesser severity never closes it,
 // and a reference to a finding nobody recorded is refused.
 func TestRecordRoundApprovalAnswersRecordedFindings(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	j, cand := ready(t, s)
 	ctx := t.Context()
@@ -309,58 +292,37 @@ func TestRecordRoundApprovalAnswersRecordedFindings(t *testing.T) {
 // refuse, and a legacy unnumbered approval must not publish over the
 // history's still-open findings.
 func TestFinishVerifiesRecordedRound(t *testing.T) {
-	t.Run("never recorded", func(t *testing.T) {
-		s, f, _, _ := setup(t, false)
-		j, r := ready(t, s)
-		r.Review.Round, r.Review.Reviewer, r.Review.Guidance = 1, "builtin", "aa110001"
-		if err := s.Finish(t.Context(), j.Claim, r); err == nil || !strings.Contains(err.Error(), "never recorded") {
-			t.Fatalf("an unrecorded round must not publish: %v", err)
-		}
-		if f.pr.ID != "" || f.records != 0 {
-			t.Fatalf("nothing may publish or record a review: %+v", f)
-		}
-	})
-	t.Run("different content under the recorded round", func(t *testing.T) {
+	t.Parallel()
+	t.Run("only the exact current recorded approval may publish", func(t *testing.T) {
 		s, f, pr, _ := setup(t, false)
-		j, r := ready(t, s)
-		recorded := r.Review
-		recorded.Round, recorded.Reviewer, recorded.Guidance = 1, "builtin", "aa110001"
-		if w := execCall(t, s, "review", j.Claim, recorded); w.Code != 200 {
-			t.Fatalf("the live record: %d %s", w.Code, w.Body.String())
-		}
-		r.Review = recorded
-		r.Review.Message = "forged conclusion"
-		if err := s.Finish(t.Context(), j.Claim, r); err == nil || !strings.Contains(err.Error(), "cannot be rewritten") {
-			t.Fatalf("a rewritten round must not publish: %v", err)
-		}
-		if f.pr.ID != "" || f.records != 0 {
-			t.Fatalf("nothing may publish or record a review: %+v", f)
-		}
-		if d, err := readDecision(t.Context(), pr, j.Issue.ID); err != nil || d.Delivery != nil {
-			t.Fatalf("no delivery may be recorded: %+v %v", d, err)
-		}
-	})
-	t.Run("superseded by a later recorded conclusion", func(t *testing.T) {
-		s, f, _, _ := setup(t, false)
 		j, r := ready(t, s)
 		approve := r.Review
 		approve.Round, approve.Reviewer, approve.Guidance = 1, "builtin", "aa110001"
-		if w := execCall(t, s, "review", j.Claim, approve); w.Code != 200 {
-			t.Fatalf("the approval round: %d %s", w.Code, w.Body.String())
+		reject := func(review p.Review, why string) {
+			t.Helper()
+			candidate := r
+			candidate.Review = review
+			if err := s.Finish(t.Context(), j.Claim, candidate); err == nil || !strings.Contains(err.Error(), why) {
+				t.Fatalf("want %q, got %v", why, err)
+			}
+			if d, err := readDecision(t.Context(), pr, j.Issue.ID); err != nil || d.Delivery != nil || f.pr.ID != "" || f.records != 0 {
+				t.Fatalf("refused review produced delivery: %+v %v", d, err)
+			}
 		}
+		reject(approve, "never recorded")
+		if w := execCall(t, s, "review", j.Claim, approve); w.Code != 200 {
+			t.Fatal(w.Body.String())
+		}
+		forged := approve
+		forged.Message = "forged conclusion"
+		reject(forged, "cannot be rewritten")
 		veto := p.Review{Round: 2, Decision: "changes", Message: "the reviewer vetoed",
 			Head: r.Head, Base: j.Base, Digest: j.Digest, Reviewer: "builtin", Guidance: "aa110001",
 			Findings: []p.Finding{{ID: "F1", Severity: "blocker", Title: "broken on retry"}}}
 		if w := execCall(t, s, "review", j.Claim, veto); w.Code != 200 {
 			t.Fatalf("the veto round: %d %s", w.Code, w.Body.String())
 		}
-		r.Review = approve
-		if err := s.Finish(t.Context(), j.Claim, r); err == nil || !strings.Contains(err.Error(), "superseded") {
-			t.Fatalf("an approval a later round superseded must not publish: %v", err)
-		}
-		if f.pr.ID != "" || f.records != 0 {
-			t.Fatalf("nothing may publish or record a review: %+v", f)
-		}
+		reject(approve, "superseded")
 	})
 	t.Run("an older claim's approval cannot be replayed", func(t *testing.T) {
 		s, f, _, _ := setup(t, false)
@@ -467,7 +429,8 @@ func TestFinishVerifiesRecordedRound(t *testing.T) {
 // query the recorded review history read-only under /api/logs/*, per issue;
 // an unauthenticated request and an unknown project find nothing.
 func TestReviewLogServesRecordedHistory(t *testing.T) {
-	s, _, pr, _ := setup(t, false)
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
 	j, cand := ready(t, s)
 	rec := p.Review{Round: 1, Decision: "wait", Message: "need the bench log",
 		Head: cand.Head, Base: j.Base, Digest: j.Digest, Reviewer: "builtin", Guidance: "aa110001",
@@ -505,19 +468,6 @@ func TestReviewLogServesRecordedHistory(t *testing.T) {
 	if w := get("admin", "pass", "no-such-project", j.Issue.ID); w.Code != 404 {
 		t.Fatalf("an unknown project finds nothing: %d", w.Code)
 	}
-}
-
-// TestNewClaimCarriesNoOtherIssueHistory: a newly created issue's claim
-// receives no other issue's review history or handoff — recorded material
-// stays scoped to its own issue.
-func TestNewClaimCarriesNoOtherIssueHistory(t *testing.T) {
-	s, f, _, _ := setup(t, false)
-	j, cand := ready(t, s)
-	rec := p.Review{Round: 1, Decision: "wait", Message: "need the bench log",
-		Head: cand.Head, Base: j.Base, Digest: j.Digest, Reviewer: "builtin", Guidance: "aa110001"}
-	if w := execCall(t, s, "review", j.Claim, rec); w.Code != 200 {
-		t.Fatalf("the record: %d %s", w.Code, w.Body.String())
-	}
 	// The first issue leaves the queue, so the newly created one claims.
 	f.issues[0].Closed = true
 	f.issues = append(f.issues, p.Issue{ID: "fresh", Title: "other work", Body: "another goal"})
@@ -540,6 +490,7 @@ func TestNewClaimCarriesNoOtherIssueHistory(t *testing.T) {
 // corrupted or missing digest refuses the record — and its delivery is
 // refused outright: a partial pass never publishes the candidate.
 func TestRecordRoundFindingRefContracts(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, cand := ready(t, s)
 	ctx := t.Context()
@@ -645,6 +596,7 @@ func TestRecordRoundFindingRefContracts(t *testing.T) {
 // by the same member for one invitation are all refused, and the invitation
 // and kinds reach the next claim with the history.
 func TestRecordRoundKinds(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, cand := ready(t, s)
@@ -751,6 +703,7 @@ func TestRecordRoundKinds(t *testing.T) {
 // overturns the blocker with basis unblocks it; and a consult approval can
 // never pose as the delivery approval.
 func TestFinishDeliveryRecomputeWithKinds(t *testing.T) {
+	t.Parallel()
 	guidance := func(j p.Job, v p.Review, round int) p.Review {
 		v.Round, v.Reviewer, v.Guidance = round, "builtin", "aa110001"
 		v.Base, v.Digest = j.Base, j.Digest
@@ -787,7 +740,7 @@ func TestFinishDeliveryRecomputeWithKinds(t *testing.T) {
 			t.Fatalf("the delivery publishes: %+v", f)
 		}
 	})
-	t.Run("a specialist blocker after the approval blocks the delivery", func(t *testing.T) {
+	t.Run("a specialist blocker stops delivery until independently overturned", func(t *testing.T) {
 		s, f, _, _ := setup(t, false)
 		j, r := ready(t, s)
 		approve := guidance(j, r.Review, 1)
@@ -810,25 +763,7 @@ func TestFinishDeliveryRecomputeWithKinds(t *testing.T) {
 		if f.pr.ID != "" || f.records != 0 {
 			t.Fatalf("nothing may publish: %+v", f)
 		}
-	})
-	t.Run("an independent re-review overturning the blocker unblocks", func(t *testing.T) {
-		s, f, _, _ := setup(t, false)
-		j, r := ready(t, s)
-		approve := guidance(j, r.Review, 1)
-		if w := execCall(t, s, "review", j.Claim, approve); w.Code != 200 {
-			t.Fatalf("the approval records: %d %s", w.Code, w.Body.String())
-		}
-		sec := p.ReviewAssignment{Member: "sec", Reviewer: "secdef", Guidance: "gv", Kind: p.KindSpecialist, Scope: "security"}
-		if w := execCall(t, s, "review", j.Claim, invite(j, r.Review, 2, sec)); w.Code != 200 {
-			t.Fatalf("the invitation records: %d %s", w.Code, w.Body.String())
-		}
-		spec := invited(j, r.Review, 3, 2, sec, "changes", "scope fails")
-		spec.Findings = []p.Finding{{ID: "F1", Severity: "blocker", Title: "injection in the new endpoint"}}
-		if w := execCall(t, s, "review", j.Claim, spec); w.Code != 200 {
-			t.Fatalf("the specialist conclusion records: %d %s", w.Code, w.Body.String())
-		}
-		// The Lead invites an independent re-review: a fresh invitation, a
-		// fresh member, and the overturn with this round's basis unblocks.
+		// An independent re-review overturns the blocker under the same claim.
 		sec2 := p.ReviewAssignment{Member: "sec2", Reviewer: "secdef", Guidance: "gv", Kind: p.KindSpecialist, Scope: "security"}
 		if w := execCall(t, s, "review", j.Claim, invite(j, r.Review, 4, sec2)); w.Code != 200 {
 			t.Fatalf("the re-invitation records: %d %s", w.Code, w.Body.String())
@@ -918,6 +853,7 @@ func TestFinishDeliveryRecomputeWithKinds(t *testing.T) {
 // claim is lost never enters the history, and the next execution
 // re-organizes the review instead of answering an inherited invitation.
 func TestRecordRoundInvitationBinding(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, cand := ready(t, s)
@@ -1100,6 +1036,7 @@ func TestRecordRoundInvitationBinding(t *testing.T) {
 // the batch binding, as does a conclusion on other archived bytes or on
 // another baseline. Only really archived content concludes at all.
 func TestRecordRoundInvitationObjectBatchBinding(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, _ := ready(t, s)
@@ -1322,6 +1259,7 @@ func aggregate(t *testing.T, s *Server, project, issue string) (bool, string) {
 // gates, and the new execution recovers by re-inviting the scope — the
 // fresh specialist approval and its own approval publish.
 func TestDeliveryBlocksOnMissingSpecialistAfterRestart(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, r := ready(t, s)

@@ -46,14 +46,14 @@ func TestCommentsPaginatesAndMapsRoles(t *testing.T) {
 	nativeBody := "来自用户的原话\n含换行"
 	// Page one: the machine's own, later comment. Page two: earlier foreign
 	// comments. The read must keep the pages' order, oldest first.
-	fakeBin(t, append(authRules(), fakeRule{
+	fakeBin(t, fakeRule{
 		"api --paginate repos/acme/demo/issues/7/comments*", "0",
 		printfSafe(ghPages(
 			"["+commentJSON(102, "octocat", ownBody, "2026-01-01T00:00:01Z")+"]",
 			"["+commentJSON(101, "alice", forged, "2026-01-01T00:00:00Z")+","+commentJSON(100, "bob", nativeBody, "2026-01-01T00:00:00Z")+"]",
 		)) + "\\n", "",
-	})...)
-	h := mustOpen(t, testProject(t))
+	})
+	h := testHost(t)
 
 	cs, err := h.Comments(context.Background(), "7")
 	if err != nil {
@@ -96,15 +96,15 @@ func TestCommentsPaginatesAndMapsRoles(t *testing.T) {
 func TestCommentRepeatedRequestIDIsIdempotentOrRefused(t *testing.T) {
 	applied := commentJSON(101, "octocat", comments.Encode(protocol.Comment{Role: "lead", RequestID: "req-1", Text: "回答一"}), "2026-01-01T00:00:00Z")
 	readApplied := printfSafe("["+applied+"]") + "\\n"
-	fakeBin(t, append(authRules(),
+	fakeBin(t,
 		// The first read is empty; every later read finds the applied lead
 		// comment.
 		fakeRule{"@1:api --paginate repos/acme/demo/issues/7/comments*", "0", "[]\\n", ""},
 		fakeRule{"api --paginate repos/acme/demo/issues/7/comments*", "0", readApplied, ""},
 		// The one write fails (uncertain outcome); the read back decides.
 		fakeRule{"api repos/acme/demo/issues/7/comments --method POST*", "1", "", "boom\\n"},
-	)...)
-	h := mustOpen(t, testProject(t))
+	)
+	h := testHost(t)
 	ctx := context.Background()
 
 	if err := h.Comment(ctx, "7", protocol.Comment{Role: "lead", RequestID: "req-1", Text: "回答一"}); err != nil {
@@ -152,10 +152,10 @@ func TestCommentMalformedListOutputNeverWrites(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			fakeBin(t, append(authRules(),
+			fakeBin(t,
 				fakeRule{"api --paginate repos/acme/demo/issues/7/comments*", "0", tc.out, ""},
-			)...)
-			h := mustOpen(t, testProject(t))
+			)
+			h := testHost(t)
 			ctx := context.Background()
 			if _, err := h.Comments(ctx, "7"); err == nil {
 				t.Fatalf("Comments succeeded on %s, want error", tc.name)
@@ -171,10 +171,10 @@ func TestCommentMalformedListOutputNeverWrites(t *testing.T) {
 		})
 	}
 	// A genuine empty page is a normal empty list.
-	fakeBin(t, append(authRules(),
+	fakeBin(t,
 		fakeRule{"api --paginate repos/acme/demo/issues/7/comments*", "0", "[]\\n", ""},
-	)...)
-	h := mustOpen(t, testProject(t))
+	)
+	h := testHost(t)
 	cs, err := h.Comments(context.Background(), "7")
 	if err != nil || len(cs) != 0 {
 		t.Fatalf("Comments on [] = (%v, %v), want an empty list without error", cs, err)
@@ -185,12 +185,12 @@ func TestCommentMalformedListOutputNeverWrites(t *testing.T) {
 // but the read back cannot find the comment, so the outcome must be an
 // error, never a false success.
 func TestCommentMissingAfterSuccessfulWriteFails(t *testing.T) {
-	fakeBin(t, append(authRules(),
+	fakeBin(t,
 		fakeRule{"@1:api --paginate repos/acme/demo/issues/7/comments*", "0", "[]\\n", ""},
 		fakeRule{"api repos/acme/demo/issues/7/comments --method POST*", "0", "", ""},
 		fakeRule{"@2:api --paginate repos/acme/demo/issues/7/comments*", "0", "[]\\n", ""},
-	)...)
-	h := mustOpen(t, testProject(t))
+	)
+	h := testHost(t)
 	if err := h.Comment(context.Background(), "7", protocol.Comment{Role: "lead", RequestID: "req-1", Text: "回答一"}); err == nil {
 		t.Fatal("Comment succeeded although the read back found nothing, want error")
 	}
@@ -200,12 +200,12 @@ func TestCommentMissingAfterSuccessfulWriteFails(t *testing.T) {
 // so the comment write must report the failure with the read-back context
 // and must not retry the POST.
 func TestCommentReadBackTimeoutReportsAndWritesOnce(t *testing.T) {
-	fakeBin(t, append(authRules(),
+	fakeBin(t,
 		fakeRule{"@1:api --paginate repos/acme/demo/issues/7/comments*", "0", "[]\\n", ""},
 		fakeRule{"api repos/acme/demo/issues/7/comments --method POST*", "0", "", ""},
 		fakeRule{"@2:api --paginate repos/acme/demo/issues/7/comments*", "28", "", "gh: timeout\\n"},
-	)...)
-	h := mustOpen(t, testProject(t))
+	)
+	h := testHost(t)
 	err := h.Comment(context.Background(), "7", protocol.Comment{Role: "lead", RequestID: "req-1", Text: "回答一"})
 	if err == nil {
 		t.Fatal("Comment succeeded although the read back failed, want error")

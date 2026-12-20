@@ -8,6 +8,7 @@ import (
 )
 
 func TestDescriptionEditDoesNotRevokeWork(t *testing.T) {
+	t.Parallel()
 	for _, when := range []string{"working", "approval"} {
 		t.Run(when, func(t *testing.T) {
 			s, f, pr, root := setup(t, true)
@@ -35,6 +36,7 @@ func TestDescriptionEditDoesNotRevokeWork(t *testing.T) {
 }
 
 func TestIssueEditsReturnSavedWorkToLead(t *testing.T) {
+	t.Parallel()
 	for _, when := range []string{"working", "approval", "awaiting approval", "checks"} {
 		t.Run(when, func(t *testing.T) {
 			s, f, pr, _ := setup(t, when != "checks")

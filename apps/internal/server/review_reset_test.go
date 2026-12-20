@@ -54,6 +54,7 @@ func settleRound(round int, cand p.Result, j p.Job, decision, basis string, fs .
 // it open, and only an independent full-candidate review settles it on the
 // exact candidate — settling and approving stay two different judgments.
 func TestReviewResetLifecycle(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, cand := ready(t, s)
@@ -212,6 +213,7 @@ func TestReviewResetLifecycle(t *testing.T) {
 // candidate's approval, and a fresh formal settlement of the same reset is
 // what unblocks the delivery.
 func TestReviewResetSettlementBindsItsCandidate(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, cand := ready(t, s)
@@ -287,6 +289,7 @@ func TestReviewResetSettlementBindsItsCandidate(t *testing.T) {
 // never publish over it, whether the reset stands through a reviewer's
 // reset finding or through the Lead's reset record.
 func TestReviewResetLegacyCannotBypass(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	ctx := t.Context()
 	j, cand := ready(t, s)
@@ -331,6 +334,7 @@ func TestReviewResetLegacyCannotBypass(t *testing.T) {
 // the complete candidate, the delivery approval cannot stand on the open
 // reset, and a settlement without the stated recheck scope refuses.
 func TestReviewResetSpecialistSettlesInBatch(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	ctx := t.Context()
 	j, cand := ready(t, s)
@@ -391,6 +395,7 @@ func TestReviewResetSpecialistSettlesInBatch(t *testing.T) {
 // identity records design resets only, so no crafted conclusion can settle
 // a reset or stand as an approval under it, whatever its findings claim.
 func TestReviewResetCannotBeSelfSettledByLeadIdentity(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, cand := ready(t, s)
 	if w := execCall(t, s, "review", j.Claim, resetOpenRound(1, cand, j)); w.Code != 200 {

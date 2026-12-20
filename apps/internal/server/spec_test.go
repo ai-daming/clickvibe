@@ -14,6 +14,7 @@ import (
 // ends, the next claim hands the same plan to the next Lead and Reviewer,
 // bound to the issue version it was recorded against.
 func TestClaimCarriesRecordedSpec(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, err := s.Claim(ctx)
@@ -65,51 +66,10 @@ func TestClaimCarriesRecordedSpec(t *testing.T) {
 	}
 }
 
-// After a platform edit of the body, the recorded plan is handed over with
-// the digest it was recorded against, so the taking-over Team can tell that
-// it predates the current requirements.
-func TestIssueEditSupersedesRecordedSpec(t *testing.T) {
-	s, f, _, _ := setup(t, false)
-	ctx := t.Context()
-	j, err := s.Claim(ctx)
-	if err != nil || j.Claim == "" {
-		t.Fatal(err, j)
-	}
-	if err := s.recordSpec(ctx, j.Claim, j.Digest, "plan v1"); err != nil {
-		t.Fatal(err)
-	}
-	oldDigest := j.Digest
-	// The claim expires; the platform edit happens before the next takeover.
-	s.now = func() time.Time { return time.Now().Add(time.Hour) }
-	f.issues[0].Body = "revised acceptance"
-	next, err := s.Claim(ctx)
-	if err != nil || next.Claim == "" {
-		t.Fatal(err, next)
-	}
-	// The moved body refuses the old binding: the taking-over Lead can only
-	// record a plan against the version it actually sees.
-	if err := s.recordSpec(ctx, next.Claim, oldDigest, "late plan"); err == nil ||
-		!strings.Contains(err.Error(), "different version") {
-		t.Fatalf("the stale digest must not bind after the edit: %v", err)
-	}
-	if err := s.recordSpec(ctx, next.Claim, next.Digest, "plan v2"); err != nil {
-		t.Fatal(err)
-	}
-	d, _ := readDecision(ctx, s.projects[next.Project.Name], next.Issue.ID)
-	if d.Spec != "plan v2" || d.SpecDigest != next.Digest {
-		t.Fatalf("only the plan for the current version may bind: %+v", d)
-	}
-	if next.Spec != "plan v1" {
-		t.Fatalf("the superseded plan must still be handed over as context: %+v", next)
-	}
-	if next.SpecDigest != oldDigest || next.Digest == oldDigest {
-		t.Fatalf("the plan must be detectably stale: %+v", next)
-	}
-}
-
 // A submitted result re-binds the decision's plan to the delivered issue
 // version, so the delivered spec and the stored spec never diverge.
 func TestFinishBindsSubmittedSpec(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	j, r := ready(t, s)
 	r.Spec = "final plan"
@@ -129,6 +89,7 @@ func TestFinishBindsSubmittedSpec(t *testing.T) {
 // recorded but marked with the old digest, and the next takeover can tell it
 // no longer matches the current acceptance criteria.
 func TestIssueEditBeforeMergeRetiresSpecBinding(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	ctx := t.Context()
 	j, r := ready(t, s)
@@ -164,6 +125,7 @@ func TestIssueEditBeforeMergeRetiresSpecBinding(t *testing.T) {
 // takeover keeps the plan applicable and reads the correction from the
 // comment thread.
 func TestRequesterCorrectionKeepsSpecApplicable(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	ctx := t.Context()
 	j, r := ready(t, s)
@@ -204,6 +166,7 @@ func TestRequesterCorrectionKeepsSpecApplicable(t *testing.T) {
 }
 
 func TestSpecEndpointIsClaimScoped(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	ui := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
 	h := s.Handler("private", "admin", "pass", ui)
@@ -243,5 +206,11 @@ func TestSpecEndpointIsClaimScoped(t *testing.T) {
 	}
 	if w := call("?digest="+j.Digest, `"  "`, "private", j.Claim); w.Code != 422 {
 		t.Fatal("an empty plan must be refused", w.Code)
+	}
+	if w := call("?digest=stale", "\"plan v2\"", "private", j.Claim); w.Code != 422 {
+		t.Fatalf("stale digest: %d %s", w.Code, w.Body.String())
+	}
+	if after, err := readDecision(t.Context(), pr, j.Issue.ID); err != nil || after.revision != d.revision {
+		t.Fatalf("invalid requests changed the plan: %+v %v", after, err)
 	}
 }

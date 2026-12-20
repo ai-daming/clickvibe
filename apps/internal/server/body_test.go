@@ -83,6 +83,7 @@ func adopt(t *testing.T, s *Server, pr p.Project, id, digest, requestID string) 
 // item carries the proposal, the adopt updates Local and invalidates what
 // the old body carried, and the next claim hands over the new version.
 func TestBodyProposalAdoptAppliesAndInvalidates(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	srv := httptest.NewServer(s.Handler("key", "admin", "pw", nil))
 	defer srv.Close()
@@ -146,6 +147,7 @@ func TestBodyProposalAdoptAppliesAndInvalidates(t *testing.T) {
 // A rejection never touches the body, keeps the live claim and wakes the
 // team through the record comment; a repeat finds nothing to reject.
 func TestBodyProposalRejectKeepsBodyAndClaim(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, _ := ready(t, s)
@@ -179,6 +181,7 @@ func TestBodyProposalRejectKeepsBodyAndClaim(t *testing.T) {
 // ask: an unrelated hold (for example a prior-PR verification question)
 // survives a rejection, and a cancelled issue takes no body decisions.
 func TestBodyProposalDecisionRespectsHoldOwnership(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, _ := ready(t, s)
@@ -235,6 +238,7 @@ func TestBodyProposalDecisionRespectsHoldOwnership(t *testing.T) {
 // candidate was judged against the old body. Confirming the write withdraws
 // the delivery, and the stale approval is refused again.
 func TestBodyProposalApplyingBlocksStaleFinishAndLand(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true) // manual approval keeps the candidate at the hold
 	ctx := t.Context()
 	j, r := ready(t, s)
@@ -266,6 +270,7 @@ func TestBodyProposalApplyingBlocksStaleFinishAndLand(t *testing.T) {
 // candidate; after the write is confirmed the stale delivery is returned to
 // the Lead against the new body.
 func TestBodyProposalApplyingBlocksRunningFinish(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, r := ready(t, s)
@@ -304,6 +309,7 @@ func TestBodyProposalApplyingBlocksRunningFinish(t *testing.T) {
 // decision is refused and the reconciliation record stays; after the record
 // is resolved the closed issue reports honestly instead of writing.
 func TestBodyProposalPendingMergeKeepsReconciliation(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, r := ready(t, s)
@@ -346,6 +352,7 @@ func TestBodyProposalPendingMergeKeepsReconciliation(t *testing.T) {
 // refused, and every proposal is announced separately so the replacement
 // notice is never lost to deduplication.
 func TestBodyProposalSwapOnSameBaseRefusesOldBinding(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, _ := ready(t, s)
@@ -404,6 +411,7 @@ func TestBodyProposalSwapOnSameBaseRefusesOldBinding(t *testing.T) {
 // A proposal is void when the body moved: a stale adopt writes nothing, and
 // proposing against a version the Lead never saw is refused outright.
 func TestBodyProposalStaleVersionsAreRefused(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, _ := ready(t, s)
@@ -437,6 +445,7 @@ func TestBodyProposalStaleVersionsAreRefused(t *testing.T) {
 // ask is cleared with a thread record, so no team stays parked on a question
 // whose proposal can no longer apply.
 func TestBodyProposalVoidReleasesItsAsk(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, _ := ready(t, s)
@@ -470,6 +479,7 @@ func TestBodyProposalVoidReleasesItsAsk(t *testing.T) {
 // The write landed but the receipt was lost: the read-back confirms the
 // effect and exactly one write happens — never a blind rewrite.
 func TestBodyProposalLostReceiptConfirmsByReadBack(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, _ := ready(t, s)
 	propose(t, s, j.Claim, j.Digest, "work", "new body")
@@ -490,7 +500,8 @@ func TestBodyProposalLostReceiptConfirmsByReadBack(t *testing.T) {
 // stays applying with a bounded cause, and the next explicit confirmation
 // recovers by reading back — without a second write.
 func TestBodyProposalUncertainRecoversWithoutRewrite(t *testing.T) {
-	s, f, pr, _ := setup(t, false)
+	t.Parallel()
+	s, f, pr, root := setup(t, false)
 	ctx := t.Context()
 	j, _ := ready(t, s)
 	propose(t, s, j.Claim, j.Digest, "work", "new body")
@@ -510,7 +521,14 @@ func TestBodyProposalUncertainRecoversWithoutRewrite(t *testing.T) {
 	if it, _ := s.Item(ctx, pr.Name, j.Issue.ID); it.Proposal == nil {
 		t.Fatal("the item must still carry the applying proposal")
 	}
-	// Restart or retry: the same entry recovers from the actual body.
+	var err error
+	s, err = New(root, []p.Project{pr}, map[string]p.Host{pr.Name: f}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if it, err := s.Item(ctx, pr.Name, j.Issue.ID); err != nil || it.Proposal == nil || it.Proposal.ID != id {
+		t.Fatalf("proposal lost at restart: %+v %v", it, err)
+	}
 	if err := adopt(t, s, pr, j.Issue.ID, id, "web-adopt-2"); err != nil {
 		t.Fatal(err)
 	}
@@ -521,7 +539,7 @@ func TestBodyProposalUncertainRecoversWithoutRewrite(t *testing.T) {
 		t.Fatalf("proposal must be consumed after recovery: %+v", prop)
 	}
 	cs, _ := f.Comments(ctx, j.Issue.ID)
-	if len(cs) == 0 || !strings.Contains(cs[len(cs)-1].Text, "已确认采纳正文修改提案") {
+	if strings.Count(strings.Join(commentTexts(cs), "\n"), "已确认采纳正文修改提案") != 1 || len(cs) == 0 || !strings.Contains(cs[len(cs)-1].Text, "已确认采纳正文修改提案") {
 		t.Fatalf("recovery must record the adoption once: %+v", cs)
 	}
 	if err := adopt(t, s, pr, j.Issue.ID, id, ""); err == nil {
@@ -529,43 +547,6 @@ func TestBodyProposalUncertainRecoversWithoutRewrite(t *testing.T) {
 	}
 	if f.edits != 1 {
 		t.Fatalf("duplicate adoption must not write: %d writes", f.edits)
-	}
-}
-
-// The same recovery works for a process that takes over after a restart:
-// the decision record survives, the new server reads the actual body and
-// finishes the landed write without writing again.
-func TestBodyProposalUncertainRecoversAfterRestart(t *testing.T) {
-	s, f, pr, root := setup(t, false)
-	ctx := t.Context()
-	j, _ := ready(t, s)
-	propose(t, s, j.Claim, j.Digest, "work", "new body")
-	id := openProposalID(t, s, pr, j.Issue.ID)
-	f.loseEdit = true
-	f.failGetAfterEdit = true
-	if err := adopt(t, s, pr, j.Issue.ID, id, ""); err == nil {
-		t.Fatal("the uncertain outcome must refuse the first attempt")
-	}
-	s2, err := New(root, []p.Project{pr}, map[string]p.Host{pr.Name: f}, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	it, err := s2.Item(ctx, pr.Name, j.Issue.ID)
-	if err != nil || it.Proposal == nil || it.Proposal.ID != id {
-		t.Fatalf("the applying proposal must survive the restart: %+v %v", it, err)
-	}
-	if err := adopt(t, s2, pr, j.Issue.ID, it.Proposal.ID, "web-adopt-restart"); err != nil {
-		t.Fatal(err)
-	}
-	if f.edits != 1 {
-		t.Fatalf("the restart recovery must not rewrite: %d writes", f.edits)
-	}
-	if prop := openProposal(t, s2, pr, j.Issue.ID); prop != nil {
-		t.Fatalf("proposal must be consumed: %+v", prop)
-	}
-	cs, _ := f.Comments(ctx, j.Issue.ID)
-	if n := strings.Count(strings.Join(commentTexts(cs), "\n"), "已确认采纳正文修改提案"); n != 1 {
-		t.Fatalf("the adoption must be recorded exactly once: %+v", cs)
 	}
 }
 
@@ -581,6 +562,7 @@ func commentTexts(cs []p.Comment) []string {
 // refused with an honest report, nothing external changes, and the
 // undecidable proposal is resolved instead of lingering.
 func TestBodyProposalAfterMergeReportsHonestly(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, r := ready(t, s)
@@ -616,7 +598,8 @@ func TestBodyProposalAfterMergeReportsHonestly(t *testing.T) {
 
 // A proposal is never accepted for an issue that no longer accepts body
 // edits: a closed issue refuses the proposal outright.
-func TestBodyProposalRefusedOnClosedIssue(t *testing.T) {
+func TestClosedIssueRefusesNewAndPendingProposals(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, _ := ready(t, s)
@@ -627,12 +610,34 @@ func TestBodyProposalRefusedOnClosedIssue(t *testing.T) {
 	if prop := openProposal(t, s, pr, j.Issue.ID); prop != nil || f.edits != 0 {
 		t.Fatalf("nothing may be recorded: %+v edits=%d", prop, f.edits)
 	}
+	injectProposal(t, s, pr, j.Issue.ID, j.Digest, "late correction", "")
+
+	before, _ := f.Get(ctx, j.Issue.ID)
+	id := openProposalID(t, s, pr, j.Issue.ID)
+	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "reject_body", Digest: id, Text: "late reject"}); err == nil ||
+		!strings.Contains(err.Error(), "已关闭") {
+		t.Fatalf("the closed issue must refuse honestly: %v", err)
+	}
+	after, _ := f.Get(ctx, j.Issue.ID)
+	if after.Body != before.Body || !after.Closed {
+		t.Fatalf("the closed issue must stay untouched: %+v", after)
+	}
+	cs, _ := f.Comments(ctx, j.Issue.ID)
+	for _, c := range cs {
+		if c.Role == "user" && strings.Contains(c.Text, "late reject") {
+			t.Fatalf("no comment may be written to a closed issue: %+v", cs)
+		}
+	}
+	if prop := openProposal(t, s, pr, j.Issue.ID); prop != nil {
+		t.Fatalf("the undecidable proposal must be resolved: %+v", prop)
+	}
 }
 
 // The adoption landed but the record comment failed: the proposal stays
 // consumed and the error reports the unrecorded thread entry — never a
 // second write or a resurrected proposal.
 func TestBodyProposalAdoptCommentFailureKeepsConsumed(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, _ := ready(t, s)
 	propose(t, s, j.Claim, j.Digest, "work", "new body")
@@ -660,6 +665,7 @@ func TestBodyProposalAdoptCommentFailureKeepsConsumed(t *testing.T) {
 // item, but proposing twice replaces the open one and an in-flight write
 // refuses replacement.
 func TestBodyProposalSurvivesReleaseAndApplyingGuards(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, _ := ready(t, s)
@@ -712,6 +718,7 @@ func TestBodyProposalPreservesRequestMarker(t *testing.T) {
 // the candidate was judged against the old body and nothing carries over.
 // The proposal itself is recorded while the Lead still holds the claim.
 func TestBodyProposalInvalidatesPendingApproval(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true) // manual approval
 	ctx := t.Context()
 	j, r := ready(t, s)
