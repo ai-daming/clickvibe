@@ -26,6 +26,10 @@ type lease struct {
 	Job        p.Job
 	Until      time.Time
 	Started    bool // The Lead has a worktree and can receive comments.
+	// snapshot is the lease's current optional tick observation: memory
+	// only (unexported fields are never persisted), replaced wholesale
+	// by the next tick, gone when the lease expires or is released.
+	snapshot *p.TeamSnapshot
 }
 type projectLock struct{ sync.Mutex }
 
@@ -51,10 +55,12 @@ type Server struct {
 	notify    []func(p.Item, p.Comment)
 	runnersMu sync.Mutex
 	runners   map[string]runnerRecord // observation only, never consulted by scheduling
+	subsMu    sync.Mutex
+	subs      map[[2]string][]*eventStream // live SSE stream subscribers, display only
 }
 
 func New(root string, projects []p.Project, hosts map[string]p.Host, board bool) (*Server, error) {
-	s := &Server{waits: map[string]string{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}, runners: map[string]runnerRecord{}}
+	s := &Server{waits: map[string]string{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}, runners: map[string]runnerRecord{}, subs: map[[2]string][]*eventStream{}}
 	for _, pr := range projects {
 		if _, ok := s.projects[pr.Name]; ok || pr.Name == "" || hosts[pr.Name] == nil || pr.Base == "" || !filepath.IsAbs(pr.Path) {
 			return nil, errors.New("invalid or duplicate project")

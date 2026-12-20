@@ -669,6 +669,9 @@ func (s *toolSession) observeCommand(command, stage, output string) bool {
 	var line string
 	switch stage {
 	case "started":
+		// The tick snapshot names this command by its recognized head, for
+		// native commands and cv_exec alike; arguments never travel.
+		s.setActivity(protocol.CommandActivity(command))
 		head, err := privateGit(s.ctx, m.wt, "", "rev-parse", "HEAD")
 		head = strings.TrimSpace(head)
 		if err != nil || head == "" {

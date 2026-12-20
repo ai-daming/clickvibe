@@ -43,6 +43,8 @@ type Client struct {
 	server, token, key, dir string
 	http                    *http.Client
 	logs                    sync.Mutex
+	snapMu                  sync.Mutex // serializes the tick sampler registration
+	teamSample              func() *p.TeamSnapshot
 }
 
 func NewClient(url, token, claim, dir string) *Client {
@@ -86,6 +88,9 @@ func canRetry(op string, err error) bool {
 
 func (c *Client) send(ctx context.Context, op string, in, out any, wait bool) error {
 	data, err := json.Marshal(in)
+	if op == "tick" && (err != nil || len(data) > p.MaxSnapshotBytes) {
+		data, err = []byte("null"), nil
+	}
 	if err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
@@ -194,7 +199,38 @@ func (c *Client) claim(ctx context.Context) (job p.Job, err error) {
 	err = c.post(ctx, "claim", nil, &job)
 	return
 }
-func (c *Client) tick(ctx context.Context) error { return c.post(ctx, "tick", nil, nil) }
+
+// SetTeamSnapshot registers (fn non-nil) or withdraws (nil) the sampler the
+// tick loop calls for the optional TeamSnapshot body. The Team registers it
+// when a run starts and withdraws it when the run exits; the swap must be
+// safe against concurrent ticks.
+func (c *Client) SetTeamSnapshot(fn func() *p.TeamSnapshot) {
+	c.snapMu.Lock()
+	c.teamSample = fn
+	c.snapMu.Unlock()
+}
+
+// teamSnapshot samples the registered sampler once. Any sampling failure —
+// a nil result or a panic — degrades to no snapshot: a lease renewal never
+// depends on observability, and the tick loop never crashes on a sampler.
+func (c *Client) teamSnapshot() (snap *p.TeamSnapshot) {
+	c.snapMu.Lock()
+	fn := c.teamSample
+	c.snapMu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	defer func() { _ = recover() }()
+	return fn()
+}
+
+// tick renews the lease, encoding the optional snapshot body once. A nil,
+// unencodable or oversized sample falls back to the plain nil renewal, so
+// any Server — old or new — decodes it unchanged.
+func (c *Client) tick(ctx context.Context) error {
+	return c.post(ctx, "tick", c.teamSnapshot(), nil)
+}
+
 func (c *Client) Base(ctx context.Context) (string, error) {
 	var tip string
 	err := c.post(ctx, "base", nil, &tip)

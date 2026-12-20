@@ -115,11 +115,12 @@ type runnerView struct {
 }
 
 type teamView struct {
-	Project    string `json:"project"`
-	Issue      string `json:"issue"`
-	TTLSeconds int    `json:"ttl_seconds"`
-	Waiting    bool   `json:"waiting"`
-	Started    bool   `json:"started"`
+	Project    string          `json:"project"`
+	Issue      string          `json:"issue"`
+	TTLSeconds int             `json:"ttl_seconds"`
+	Waiting    bool            `json:"waiting"`
+	Started    bool            `json:"started"`
+	Snapshot   *p.TeamSnapshot `json:"snapshot,omitempty"`
 }
 
 type queueEntryView struct {
@@ -188,6 +189,7 @@ func (s *Server) activeTeams(now time.Time) []teamView {
 			TTLSeconds: int((l.Until.Sub(now) + time.Second - 1) / time.Second),
 			Waiting:    l.QuestionID != "",
 			Started:    l.Started,
+			Snapshot:   l.snapshot,
 		})
 	}
 	s.leases.Unlock()

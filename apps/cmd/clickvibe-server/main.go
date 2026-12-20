@@ -184,6 +184,13 @@ func runHTTP(ctx context.Context, srv *http.Server, ln net.Listener, done chan e
 	var idle chan struct{} // nil until drain begins; closed when active hits zero
 
 	orig := srv.Handler
+	// drainCtx ends the SSE progress streams the moment drain begins: a
+	// pinned or slow stream can never hold a restart for its full write
+	// deadline. Each stream gets its own request-scoped context canceled
+	// by either its client going away or drainCtx — ordinary requests and
+	// tick heartbeats are untouched.
+	drainCtx, cancelDrain := context.WithCancel(context.Background())
+	defer cancelDrain()
 	srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/exec/tick" {
 			orig.ServeHTTP(w, r)
@@ -208,6 +215,12 @@ func runHTTP(ctx context.Context, srv *http.Server, ln net.Listener, done chan e
 			}
 			mu.Unlock()
 		}()
+		if r.Method == http.MethodGet && r.URL.Path == "/api/events/stream" {
+			streamCtx, cancel := context.WithCancel(r.Context())
+			stop := context.AfterFunc(drainCtx, cancel)
+			defer func() { stop(); cancel() }()
+			r = r.WithContext(streamCtx)
+		}
 		orig.ServeHTTP(w, r)
 	})
 
@@ -225,6 +238,7 @@ func runHTTP(ctx context.Context, srv *http.Server, ln net.Listener, done chan e
 		close(idle)
 	}
 	mu.Unlock()
+	cancelDrain() // drain begins: the streams it holds must end now
 
 	dctx, stop := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer stop()

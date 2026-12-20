@@ -5,6 +5,9 @@ import (
 	"strings"
 )
 
+// MaxSnapshotBytes bounds both encoding on the Runner and reading on the Server.
+const MaxSnapshotBytes = 64 << 10
+
 // TeamSnapshot is the optional body of a lease tick. It describes one
 // observation only. Lease identity and expiry come from the Server.
 type TeamSnapshot struct {
