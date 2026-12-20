@@ -20,6 +20,7 @@ package node
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -30,9 +31,14 @@ import (
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
 
 const defSweepAfter = 30 * time.Minute
+
+// teamLockIdleAfter bounds how long an unheld team lock (a slot whose
+// team has been gone this long) may sit in the runtime root.
+const teamLockIdleAfter = 30 * 24 * time.Hour
 
 func sweepGrace(c Config) time.Duration {
 	if c.SweepAfterSeconds <= 0 {
@@ -166,6 +172,16 @@ func sweepRuntimeWith(c Config, now time.Time, note func(string), remove func(st
 			}
 		}
 		if pending {
+			// Unarchived events first; the claim stays for the drain. But
+			// interrupted writes of the shared atomic-save mechanism are
+			// reclaimed here, under the claim's own spool lock: only
+			// marked, strictly 24h-past, writer-free directories this
+			// system can prove are removed; anything else keeps waiting
+			// for a later sweep. A long-stuck drain therefore leaves
+			// nothing behind but the events themselves.
+			tempwrite.Reclaim(dir, now, func(msg string) {
+				note(sweepNote(dir, label, "%s", msg))
+			})
 			lock.Close()
 			continue // unarchived events first; a later sweep reclaims the rest
 		}
@@ -176,6 +192,114 @@ func sweepRuntimeWith(c Config, now time.Time, note func(string), remove func(st
 		}
 		lock.Close()
 	}
+	if n := sweepIdleTeamLocks(c.Runtime, entries, now, note, os.OpenFile); n > 0 {
+		note(fmt.Sprintf("reclaimed %d idle team lock(s)", n))
+	}
+}
+
+// validTeamLockName reports whether a runtime-root file name is a team
+// slot lock this system created: exactly 64 strictly lowercase hex
+// characters plus ".team", the format teamPath mints. Uppercase spelling,
+// runner.lock, spool.lock, the project-side "<hash>.team.lock" files, logs
+// and every foreign name fail the check and are never touched by the
+// reclamation.
+func validTeamLockName(name string) bool {
+	if !strings.HasSuffix(name, ".team") || len(name) != 64+5 {
+		return false
+	}
+	hexPart := strings.TrimSuffix(name, ".team")
+	if strings.ToLower(hexPart) != hexPart {
+		return false // uppercase spelling is not a name this system mints
+	}
+	_, err := hex.DecodeString(hexPart)
+	return err == nil
+}
+
+// sweepIdleTeamLocks reclaims idle team slot locks: regular files of this
+// exact naming scheme, strictly past teamLockIdleAfter, whose flock is
+// free — no team holds the slot through its inherited descriptor, and no
+// concurrent reclaimer holds it either. Everything else is kept. The
+// opener is injected so failure paths are testable without permission
+// bits, which root ignores.
+func sweepIdleTeamLocks(root string, entries []os.DirEntry, now time.Time, note func(string), open lockOpener) int {
+	reclaimed := 0
+	for _, e := range entries {
+		if e.IsDir() || !validTeamLockName(e.Name()) {
+			continue // claim directories and every other name are handled elsewhere
+		}
+		path := filepath.Join(root, e.Name())
+		info, err := e.Info()
+		if err != nil {
+			note(p.Diagnostic(fmt.Sprintf("team lock stat: %v", err)))
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			note(p.Diagnostic("team lock is not a regular file, keeping it"))
+			continue // a symlinked name is not this system's state
+		}
+		if age := now.Sub(info.ModTime()); age <= teamLockIdleAfter {
+			continue // strictly past the bound: exactly 30 days still waits
+		}
+		if reclaimIdleTeamLock(path, now, note, open) {
+			reclaimed++
+		}
+	}
+	return reclaimed
+}
+
+// reclaimIdleTeamLock removes one idle team lock and reports whether it
+// was removed. The flock is the live sign: EWOULDBLOCK means a team (or
+// another reclaimer) holds the slot and nothing is touched. The listing
+// snapshot's age can go stale — a team may re-claim the lock and return
+// it between the listing and this call — so the mtime is re-checked under
+// the flock against now, and only a lock still strictly past the bound is
+// touched. The cleanup side never creates: the file is opened for existing
+// descriptors only, and under the lock every ownership fact is re-verified
+// — the descriptor is a regular, empty, singly linked file of this user,
+// still the file at the path (Lstat, so a symlink is never followed). Any
+// doubt keeps the file for the next sweep; a reclaim failure never blocks
+// claiming.
+func reclaimIdleTeamLock(path string, now time.Time, note func(string), open lockOpener) bool {
+	lock, err := open(path, os.O_RDWR|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false // gone already, nothing to reclaim
+		}
+		note(p.Diagnostic(fmt.Sprintf("team lock open: %v", err)))
+		return false
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return false // a live team holds its slot
+		}
+		note(p.Diagnostic(fmt.Sprintf("team lock flock: %v", err)))
+		return false
+	}
+	held, err := lock.Stat()
+	if err != nil {
+		note(p.Diagnostic(fmt.Sprintf("team lock stat: %v", err)))
+		return false
+	}
+	if age := now.Sub(held.ModTime()); age <= teamLockIdleAfter {
+		note(p.Diagnostic("team lock was re-claimed after the sweep looked at it, keeping it"))
+		return false // the idle snapshot went stale under the flock
+	}
+	st, ok := held.Sys().(*syscall.Stat_t)
+	if !held.Mode().IsRegular() || held.Size() != 0 || !ok || st.Nlink != 1 || !tempwrite.SameUser(held) {
+		note(p.Diagnostic("team lock is not a plain empty file of this user, keeping it"))
+		return false
+	}
+	fresh, err := os.Lstat(path)
+	if err != nil || !os.SameFile(held, fresh) {
+		note(p.Diagnostic("team lock changed under the sweep, keeping it"))
+		return false
+	}
+	if err := os.Remove(path); err != nil {
+		note(p.Diagnostic(fmt.Sprintf("team lock remove: %v", err)))
+		return false
+	}
+	return true
 }
 
 // releaseIntegrations releases every integrate scratch worktree directly

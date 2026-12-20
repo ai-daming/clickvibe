@@ -21,6 +21,7 @@ import (
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
 
 const heartbeatGrace = 50 * time.Second
@@ -313,22 +314,13 @@ func (c *Client) Board(ctx context.Context, r p.BoardRequest) (out []p.Post, e e
 	return
 }
 func store(path string, v any) error {
-	f, e := os.CreateTemp(filepath.Dir(path), ".new-*")
-	if e != nil {
-		return e
-	}
-	defer os.Remove(f.Name())
-	e = json.NewEncoder(f).Encode(v)
-	if e == nil {
-		e = f.Sync()
-	}
-	if err := f.Close(); e == nil {
-		e = err
-	}
-	if e != nil {
-		return e
-	}
-	return os.Rename(f.Name(), path)
+	// The one shared atomic-save mechanism: the write holds a marked temp
+	// directory under its own flock until the rename commits, so a crash
+	// leaves provable residue the sweep reclaims (24h, no writer) instead
+	// of a half-written file.
+	return tempwrite.Save(path, filepath.Dir(path), 0o600, func(w io.Writer) error {
+		return json.NewEncoder(w).Encode(v)
+	})
 }
 func load(path string, v any) error {
 	b, e := os.ReadFile(path)
