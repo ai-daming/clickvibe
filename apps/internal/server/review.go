@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -507,7 +508,7 @@ func (s *Server) reviewLog(w http.ResponseWriter, r *http.Request) {
 	}
 	d, err := readDecision(r.Context(), pr, issue)
 	if err != nil {
-		http.Error(w, Safe(err), http.StatusUnprocessableEntity)
+		http.Error(w, obs.HTTPError(w, err.Error()), http.StatusUnprocessableEntity)
 		return
 	}
 	if d.Rounds == nil {

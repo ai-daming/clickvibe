@@ -1510,7 +1510,7 @@ func (t *team) rotateContext(ctx context.Context, m *member, note string) []stri
 	m.hist = []string{note}
 	m.histGen++
 	t.mu.Unlock()
-	_ = t.logf(ctx, m.id, m.role, "note", "", "context rotated")
+	_ = t.logf(ctx, m.id, m.role, "context_rotation", "", "context rotated")
 	return []string{note}
 }
 
@@ -1836,6 +1836,9 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	stopWatch := t.watchRound(cctx, cancel, session.prog)
 	out, stdout, err := session.run(m.wt, in)
 	watchCause := stopWatch()
+	if watchCause != "" {
+		_ = t.logf(ctx, m.id, m.role, "watchdog", "", watchCause)
+	}
 	// Sample the round-timeout cause before the deferred cancel erases it.
 	timedOut := cctx.Err() == context.DeadlineExceeded
 	if !reply {

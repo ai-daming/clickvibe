@@ -421,7 +421,7 @@ func TestProjectsModelEnabled(t *testing.T) {
 
 func TestLogsExportAndPosts(t *testing.T) {
 	desk := newMockDesk()
-	desk.events = []protocol.Event{{ID: "e1", Time: time.Now().Format(time.RFC3339Nano), Agent: "lead", Role: "lead", Kind: "progress", Text: "开始实现"}}
+	desk.events = []protocol.Event{{Project: "demo", ID: "e1", Time: time.Now().Format(time.RFC3339Nano), Agent: "lead", Role: "lead", Kind: "progress", Text: "开始实现"}}
 	desk.posts = []protocol.Post{{BoardRequest: protocol.BoardRequest{ID: "p1", Agent: "worker-1", Role: "worker", Text: "进度同步"}, Time: time.Now().Format(time.RFC3339Nano), Project: "demo"}}
 	srv := newTestServer(t, func(d *mockDesk) {
 		d.events = desk.events

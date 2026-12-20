@@ -173,6 +173,11 @@
         <select id="logs-project"><option value="">全部项目</option></select>
         <input type="text" id="logs-issue" placeholder="Issue ID（可选）">
         <input id="logs-profile" type="text" placeholder="Worker 档案 ID（可选）">
+        <input type="text" id="logs-kind" placeholder="类型 kind（可选）">
+        <input type="text" id="logs-agent" placeholder="Agent（可选）">
+        <input type="text" id="logs-session" placeholder="运行标识 session（可选）">
+        <input type="text" id="logs-since" placeholder="起始时间（RFC3339）" title="带时区的 RFC3339，例：2026-01-02T15:04:05Z 或 2026-01-02T23:04:05+08:00">
+        <input type="text" id="logs-limit" placeholder="最近条数（0 不限）">
         <button class="btn" id="logs-search">查询</button>
         <button class="btn" id="logs-collab" title="按项目和工单号查看该单的协作、审查与交付（含已关闭的历史工单）">协作与审查</button>
         <a id="logs-export" href="#" style="display:none">导出 NDJSON</a>

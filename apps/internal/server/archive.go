@@ -17,14 +17,17 @@ import (
 
 // Immutable archive entries are also the receipt for repeated submissions.
 // Ordered filenames preserve ingestion order; event IDs are scoped to claims.
-func entries[T any](dir string) ([]T, error) {
-	rows := []T{}
+// walkEntries reads one archive directory's JSON records in filename
+// order, handing each decoded record to visit. A missing directory is an
+// empty read; a file that fails to parse fails the whole read — no
+// partial success.
+func walkEntries[T any](dir string, visit func(T)) error {
 	files, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
-		return rows, nil
+		return nil
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
 	for _, entry := range files {
 		if !strings.HasSuffix(entry.Name(), ".json") {
@@ -32,13 +35,24 @@ func entries[T any](dir string) ([]T, error) {
 		}
 		b, err := os.ReadFile(filepath.Join(dir, entry.Name()))
 		if err != nil {
-			return nil, err
+			return err
 		}
 		var row T
 		if err = json.Unmarshal(b, &row); err != nil {
-			return nil, err
+			return err
 		}
-		rows = append(rows, row)
+		visit(row)
+	}
+	return nil
+}
+
+// entries collects the whole directory, for readers that want every
+// record in one slice (the board).
+func entries[T any](dir string) ([]T, error) {
+	rows := []T{}
+	err := walkEntries(dir, func(row T) { rows = append(rows, row) })
+	if err != nil {
+		return nil, err
 	}
 	return rows, nil
 }
@@ -158,41 +172,64 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 	return nil
 }
 func (s *Server) Logs(ctx context.Context, name, id string) ([]p.Event, error) {
-	if _, ok := s.projects[name]; name != "" && !ok {
+	return s.LogsQuery(ctx, p.LogQuery{Project: name, Issue: id})
+}
+
+// LogsQuery scans immutable records in filename order. Keep at most
+// twice the requested number of matching bodies between stable sorts.
+// Never allocate from an unchecked, potentially huge client limit.
+func (s *Server) LogsQuery(ctx context.Context, q p.LogQuery) ([]p.Event, error) {
+	if _, ok := s.projects[q.Project]; q.Project != "" && !ok {
 		return nil, errors.New("unknown project")
 	}
 	es := []p.Event{}
-	if name != "" && id != "" {
-		rows, err := entries[p.Event](s.logdir(name, id))
-		if err != nil {
+	keepNewest := func() {
+		sort.SliceStable(es, func(a, b int) bool {
+			x, _ := time.Parse(time.RFC3339Nano, es[a].Time)
+			y, _ := time.Parse(time.RFC3339Nano, es[b].Time)
+			return x.Before(y)
+		})
+		if q.Limit > 0 && len(es) > q.Limit {
+			es = slices.Delete(es, 0, len(es)-q.Limit)
+		}
+	}
+	add := func(e p.Event) {
+		if !q.Match(e) {
+			return
+		}
+		es = append(es, e)
+		if q.Limit > 0 && len(es)/2 >= q.Limit {
+			keepNewest()
+		}
+	}
+	if q.Project != "" && q.Issue != "" {
+		if err := walkEntries(s.logdir(q.Project, q.Issue), add); err != nil {
 			return nil, err
 		}
-		es = rows
 	} else {
-		dirs, err := os.ReadDir(filepath.Join(s.root, "events"))
+		root := filepath.Join(s.root, "events")
+		dirs, err := os.ReadDir(root)
 		if err != nil {
 			return nil, err
 		}
 		for _, dir := range dirs {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if !dir.IsDir() {
 				continue
 			}
-			rows, err := entries[p.Event](filepath.Join(s.root, "events", dir.Name()))
+			err := walkEntries(filepath.Join(root, dir.Name()), func(e p.Event) {
+				if _, visible := s.projects[e.Project]; visible && (q.Project == "" || q.Project == e.Project) && (q.Issue == "" || q.Issue == e.Issue) {
+					add(e)
+				}
+			})
 			if err != nil {
 				return nil, err
 			}
-			for _, r := range rows {
-				if _, visible := s.projects[r.Project]; visible && (name == "" || name == r.Project) && (id == "" || id == r.Issue) {
-					es = append(es, r)
-				}
-			}
 		}
 	}
-	sort.SliceStable(es, func(a, b int) bool {
-		x, _ := time.Parse(time.RFC3339Nano, es[a].Time)
-		y, _ := time.Parse(time.RFC3339Nano, es[b].Time)
-		return x.Before(y)
-	})
+	keepNewest()
 	return es, nil
 }
 

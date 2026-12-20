@@ -12,7 +12,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"log"
 	"os"
 	"runtime/debug"
 	"sync/atomic"
@@ -71,7 +70,7 @@ func reportLoop(ctx context.Context, c *Client, base p.RunnerSnapshot, active *a
 		}
 		if err != nil {
 			if !logged {
-				log.Printf("heartbeat: %v", err)
+				c.bgLog.Warn("heartbeat", "err", err)
 				logged = true
 			}
 		} else {

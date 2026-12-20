@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -244,7 +245,7 @@ func writeErr(w http.ResponseWriter, err error) {
 	if pe, ok := err.(*phaseErr); ok && pe.Status > 0 {
 		status = pe.Status
 	}
-	writeJSON(w, status, map[string]string{"error": errMessage(err, nil)})
+	writeJSON(w, status, map[string]string{"error": redact(obs.HTTPError(w, err.Error()), nil)})
 }
 
 func decodeJSON(r *http.Request, v any) error {
@@ -486,21 +487,24 @@ func (h *Handler) actions(w http.ResponseWriter, r *http.Request, _ string) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-func byProfile(events []protocol.Event, id string) []protocol.Event {
-	if id == "" {
-		return events
+// logQuery parses the two log endpoints' shared filter (protocol.ParseLogQuery).
+// An invalid since or limit is a client error: one bounded 400 diagnostic
+// that names the parameter without echoing the raw input.
+func logQuery(r *http.Request) (protocol.LogQuery, error) {
+	q, err := protocol.ParseLogQuery(r.URL.Query())
+	if err != nil {
+		return q, failStatus(http.StatusBadRequest, "logs", "%v", err)
 	}
-	out := []protocol.Event{}
-	for _, row := range events {
-		if row.Profile != nil && row.Profile.ID == id {
-			out = append(out, row)
-		}
-	}
-	return out
+	return q, nil
 }
+
 func (h *Handler) logs(w http.ResponseWriter, r *http.Request, _ string) {
-	q := r.URL.Query()
-	events, err := h.eng.desk.Logs(r.Context(), q.Get("project"), q.Get("issue"))
+	q, err := logQuery(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	events, err := h.eng.desk.LogsQuery(r.Context(), q)
 	if err != nil {
 		writeErr(w, causef("desk", nil, err))
 		return
@@ -508,13 +512,18 @@ func (h *Handler) logs(w http.ResponseWriter, r *http.Request, _ string) {
 	if events == nil {
 		events = []protocol.Event{}
 	}
-	writeJSON(w, 200, map[string]any{"events": byProfile(events, q.Get("profile"))})
+	writeJSON(w, 200, map[string]any{"events": events})
 }
 
-// logsExport streams the same filtered log as NDJSON for download.
+// logsExport streams the same filtered log as NDJSON for download: the
+// exact /api/logs selection, one event per line.
 func (h *Handler) logsExport(w http.ResponseWriter, r *http.Request, _ string) {
-	q := r.URL.Query()
-	events, err := h.eng.desk.Logs(r.Context(), q.Get("project"), q.Get("issue"))
+	q, err := logQuery(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	events, err := h.eng.desk.LogsQuery(r.Context(), q)
 	if err != nil {
 		writeErr(w, causef("desk", nil, err))
 		return
@@ -524,8 +533,8 @@ func (h *Handler) logsExport(w http.ResponseWriter, r *http.Request, _ string) {
 	w.Header().Set("Cache-Control", "no-store")
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
-	for _, e := range byProfile(events, q.Get("profile")) {
-		_ = enc.Encode(&e)
+	for i := range events {
+		_ = enc.Encode(&events[i])
 	}
 }
 

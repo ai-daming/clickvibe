@@ -661,6 +661,6 @@ type Desk interface {
 	Items(context.Context, string) ([]Item, error)                         // empty name selects all projects
 	Create(context.Context, string, string, string, string) (Issue, error) // project,title,body,request ID
 	Act(context.Context, Action) error
-	Logs(context.Context, string, string) ([]Event, error)
-	Posts(context.Context, string) ([]Post, error) // query
+	LogsQuery(context.Context, LogQuery) ([]Event, error) // project/issue scope, then the shared filter; empty name selects all projects
+	Posts(context.Context, string) ([]Post, error)        // query
 }

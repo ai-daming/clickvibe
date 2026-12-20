@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
+	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -230,11 +232,14 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 	scope, release := cfg.Registry.Register(c.Project, e.desk, create, read)
 	q.Scope = scope
 	e.mu.Unlock()
+	start := time.Now()
 	result, err := cfg.discuss(ctx, q)
 	release()
 	gate.Lock()
 	closed = true
 	gate.Unlock()
+	// The one-turn callback capability itself must never appear in either log.
+	obs.External(ctx, "intake.discuss", q.Project, start, err, "session", protocol.RunSession(scope))
 	// A 200 response can still be unusable. Conversely a lost response
 	// after a successful create is a failed call even when the user gets an Issue.
 	defer func() { cfg.health.discussion(err == nil && turnErr != unavailable) }()
