@@ -1231,7 +1231,10 @@ func TestGitMaintenanceUntrustedObjectLayoutStopsRound(t *testing.T) {
 		if out, err := git(ctx, proj.Path, nil, "for-each-ref", "refs/heads/"+branchName); err != nil || out == "" {
 			t.Fatalf("%s: branch touched under an untrusted layout: %q %v", tc.name, out, err)
 		}
-		if _, err := git(ctx, proj.Path, nil, "merge-base", "--is-ancestor", head, "refs/heads/main"); err != nil {
+		// Disable the commit-graph so the independent check reads ancestry
+		// straight from the commit objects instead of the deliberately
+		// corrupted commit-graph under the untrusted layout.
+		if _, err := git(ctx, proj.Path, nil, "-c", "core.commitGraph=false", "merge-base", "--is-ancestor", head, "refs/heads/main"); err != nil {
 			t.Fatalf("%s: baseline damaged: %v", tc.name, err)
 		}
 		d, err := readDecision(ctx, proj, "opaque")
