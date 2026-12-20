@@ -11,11 +11,17 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// Comments returns the comments recorded so far. If readCanceled is set the
-// channel has gone away and every read fails with context.Canceled.
+// Comments returns the comments recorded so far. readErr (when set) is
+// returned from the readErrFrom-th read on — a typed transient marker or
+// a plain failure; if readCanceled is set the channel has gone away and
+// every read fails with context.Canceled.
 func (s *memSink) Comments(_ context.Context) ([]p.Comment, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.readCalls++
+	if s.readErr != nil && s.readCalls >= max(s.readErrFrom, 1) {
+		return nil, s.readErr
+	}
 	if s.readCanceled {
 		return nil, context.Canceled
 	}

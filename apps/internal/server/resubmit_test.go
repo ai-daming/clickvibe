@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"testing"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -58,6 +59,9 @@ func TestBaselineAdvanceQueuesNewReview(t *testing.T) {
 	f.base = gitTest(t, pr.Path, "commit", "--allow-empty", "-m", "new base")
 	f.base = gitTest(t, pr.Path, "rev-parse", "HEAD")
 	gate.state = ""
+	// The pending wait's first retry backs off a positive interval; the
+	// simulated clock moves to it.
+	advanceClock(t, s, waitBackoff(1, "checks")+time.Minute)
 	if _, e := s.Claim(t.Context()); e != nil {
 		t.Fatal(e)
 	}

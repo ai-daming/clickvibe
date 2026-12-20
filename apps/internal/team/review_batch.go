@@ -360,7 +360,10 @@ func (t *team) reviewerSession(ctx context.Context, m *member, brief, cand strin
 	for {
 		o, err := t.call(ctx, m, t.drain(m.id), brief, cand, false)
 		if err != nil {
-			return protocol.Review{}, false, fmt.Errorf("turn: %v", err)
+			// t.call already fired the shared wait decision for a typed
+			// transient cause; the session failure unwinds the review and
+			// the run converts at its single wait exit.
+			return protocol.Review{}, false, fmt.Errorf("turn: %w", err)
 		}
 		if o.Action != "approve" && o.Action != "changes" && o.Action != "wait" {
 			continue

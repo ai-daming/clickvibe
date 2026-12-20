@@ -656,6 +656,64 @@ func TestMergeRequiredCIStates(t *testing.T) {
 	}
 }
 
+// CIJobs lists every known failed required job of the judged state, so a
+// diagnosis built from the gate's error names all failing jobs even when
+// only the first could be fetched. The draft and conflict merge-state
+// errors keep their "merge state" semantics and list that pseudo-job.
+func TestCIStateErrorListsAllKnownFailedJobs(t *testing.T) {
+	var checks []ghCheck
+	if err := json.Unmarshal([]byte(`[
+		{"name":"ci/go","status":"COMPLETED","conclusion":"FAILURE"},
+		{"name":"ci/lint","status":"COMPLETED","conclusion":"FAILURE"},
+		{"name":"ci/lint","status":"COMPLETED","conclusion":"SUCCESS"}
+	]`), &checks); err != nil {
+		t.Fatal(err)
+	}
+	err := (&Host{project: protocol.Project{RequiredCI: []string{"ci/go", "ci/lint"}}}).checkRequiredCI(checks)
+	var ci interface {
+		CIState() string
+		CIJob() string
+		CIJobs() []string
+	}
+	if !errors.As(err, &ci) || ci.CIState() != "failed" {
+		t.Fatalf("two failed required jobs must fail the gate: %v", err)
+	}
+	if ci.CIJob() != "ci/go" {
+		t.Fatalf("CIJob keeps naming the first judged job: %q", ci.CIJob())
+	}
+	jobs := ci.CIJobs()
+	if len(jobs) != 2 || jobs[0] != "ci/go" || jobs[1] != "ci/lint" {
+		t.Fatalf("CIJobs must list every known failed job in order: %v", jobs)
+	}
+
+	// A mixed pending gate lists every pending job: unreported and still
+	// running alike.
+	var pending []ghCheck
+	if err := json.Unmarshal([]byte(`[
+		{"name":"ci/go","status":"IN_PROGRESS","conclusion":""}
+	]`), &pending); err != nil {
+		t.Fatal(err)
+	}
+	err = (&Host{project: protocol.Project{RequiredCI: []string{"ci/go", "ci/missing"}}}).checkRequiredCI(pending)
+	ci = nil
+	if !errors.As(err, &ci) || ci.CIState() != "pending" {
+		t.Fatalf("a running and a missing job must both hold the gate: %v", err)
+	}
+	pjobs := ci.CIJobs()
+	if len(pjobs) != 2 || pjobs[0] != "ci/missing" || pjobs[1] != "ci/go" {
+		t.Fatalf("CIJobs must list every pending job: %v", pjobs)
+	}
+
+	// Draft and conflict errors keep naming the merge-state pseudo-job.
+	state := &ciStateError{job: "merge state", state: "failed", cause: "PR has conflicts with the base branch"}
+	if state.CIJob() != "merge state" || state.CIState() != "failed" {
+		t.Fatalf("merge-state semantics must stay: %+v", state)
+	}
+	if mj := state.CIJobs(); len(mj) != 1 || mj[0] != "merge state" {
+		t.Fatalf("the merge-state pseudo-job stays listed: %v", mj)
+	}
+}
+
 func TestMergeChecksRequiredCIBeforeBlockedState(t *testing.T) {
 	// Required jobs must stop an otherwise clean merge, and the job
 	// diagnostic must take precedence over GitHub's generic blocked state.

@@ -92,6 +92,17 @@ type decision struct {
 	// is the same drift the park already charged and never spends the
 	// budget twice; only a further advance of the target charges again.
 	DriftBase string `json:"drift_base,omitempty"`
+	// CIFixes counts this issue's consecutive hosted-CI fix rounds — the
+	// rounds returned because the managed CI failed on their candidate. It
+	// is independent of the review rounds and the drift budget, resets only
+	// on a confirmed merge or a human decision, and at its cap pauses the
+	// issue for a human instead of looping overnight.
+	CIFixes int `json:"ci_fixes,omitempty"`
+	// Wait is the persisted automatic backoff of this issue's delivery
+	// chain: the reason, attempt count and next retry of a typed transient
+	// external failure. It carries no claim and no credential; a restarted
+	// Server resumes the same schedule from this record alone.
+	Wait *extWait `json:"wait,omitempty"`
 	// Rounds is the issue's formal review history, oldest first: every
 	// conclusion recorded while a run was live plus every delivered round's
 	// review. Each entry binds its program-assigned round, reviewer identity,
@@ -116,6 +127,12 @@ func policy(pr p.Project) string {
 type delivery struct {
 	// Destination of the original approval if checks finish asynchronously.
 	ApprovalMessage string `json:",omitempty"`
+
+	// Issue is the issue this delivery belongs to. The decision ref is
+	// keyed by a one-way hash, so a scanned record maps back to its issue
+	// only through this field — the receipt reconciliation reads it when
+	// the issue has left the host's list.
+	Issue string `json:",omitempty"`
 
 	Policy     string
 	PR         p.PR

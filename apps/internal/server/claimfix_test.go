@@ -14,6 +14,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -142,6 +143,11 @@ func TestQueueUnconfirmedMergeReleasesLaneAndReconciles(t *testing.T) {
 	}
 	base.ci[branch("1")] = ""
 	h.failMerge = true
+	// The CI-pending wait armed its next automatic retry; the simulated
+	// clock moves to it so this claim re-drives the head into the lost
+	// merge write.
+	real := s.now
+	s.now = func() time.Time { return real().Add(time.Minute) }
 	// The lost result surfaces through this claim; the record stays
 	// pending reconciliation.
 	_, _ = s.Claim(ctx)
@@ -310,8 +316,11 @@ func TestClaimResolvesQueueHeadBeforeServingListedClaim(t *testing.T) {
 	}
 	h := &headHiddenHost{fifoHost: base, hide: map[string]bool{"1": true}}
 	s.hosts[pr.Name] = h
-	// The list hides the head; issue 2 is claimable. The same claim must
-	// first resolve the head and still serve the listed round.
+	// The list hides the head; issue 2 is claimable. The head's first CI
+	// backoff is positive like every wait, so the clock moves to it: the
+	// same claim must first resolve the head and still serve the listed
+	// round.
+	advanceClock(t, s, waitBackoff(1, "checks")+time.Minute)
 	j, err := s.Claim(ctx)
 	if err != nil || j.Claim == "" || j.Issue.ID != "2" || j.Queue != nil {
 		t.Fatalf("the claimable issue must still be served: %+v %v", j, err)

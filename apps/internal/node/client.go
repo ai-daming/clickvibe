@@ -29,6 +29,16 @@ var ErrRevoked = errors.New("server revoked execution claim")
 
 var errRestart = errors.New("server restart marker")
 
+// transientOpFailure carries the sanitized, bounded message of a
+// server-signalled transient read failure (HTTP 503 with
+// X-ClickVibe-Transient: 1 on the issue, base or comments reads) while
+// keeping the typed marker itself, so the Team's wait decision keys on
+// the type and never re-guesses from the message text.
+type transientOpFailure struct{ msg string }
+
+func (e *transientOpFailure) Error() string   { return e.msg }
+func (e *transientOpFailure) Transient() bool { return true }
+
 type Client struct {
 	server, token, key, dir string
 	http                    *http.Client
@@ -102,7 +112,20 @@ func (c *Client) send(ctx context.Context, op string, in, out any, wait bool) er
 		}
 		if !wait || time.Since(lastContact) >= heartbeatGrace ||
 			(err != errRestart && !canRetry(op, err)) || time.Now().After(deadline) {
-			return fmt.Errorf("%s: %s", op, cleanFailure(err.Error(), c.token))
+			// The final failure is the sanitized, bounded message; a typed
+			// transient cause underneath stays reachable through the
+			// redaction, so no caller ever re-classifies from wording.
+			msg := fmt.Sprintf("%s: %s", op, cleanFailure(err.Error(), c.token))
+			// The claim never survives in a failure either. Only a real
+			// claim-shaped key is replaced, so a short claim like a test's
+			// "id" can never mangle arbitrary words in the cause.
+			if validClaimName(c.key) {
+				msg = strings.ReplaceAll(msg, c.key, "[redacted]")
+			}
+			if p.IsTransient(err) {
+				return &transientOpFailure{msg: msg}
+			}
+			return errors.New(msg)
 		}
 		select {
 		case <-ctx.Done():
@@ -142,6 +165,14 @@ func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any) er
 	}
 	if resp.StatusCode == 503 && resp.Header.Get("X-ClickVibe-Restart") == "1" {
 		return errRestart
+	}
+	// Only the three project-state reads, only on the Server's own signal:
+	// the restart marker above keeps its priority, every other op and every
+	// other status keeps the plain failure semantics.
+	if resp.StatusCode == 503 && resp.Header.Get("X-ClickVibe-Transient") == "1" &&
+		(op == "issue" || op == "base" || op == "comments") {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return &transientOpFailure{msg: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, b)}
 	}
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))

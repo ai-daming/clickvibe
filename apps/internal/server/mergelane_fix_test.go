@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -131,11 +132,15 @@ func TestQueueHeadPendingChecksAdvancesWithoutHostList(t *testing.T) {
 		t.Fatal("the head must wait for its hosted checks")
 	}
 	// The checks turn green while the host list serves nothing at all.
+	// The pending wait's first retry backs off a positive interval like
+	// every wait; the clock moves to it.
 	gate.state = ""
+	real := s.now
 	restarted, err := New(s.root, []p.Project{pr}, map[string]p.Host{pr.Name: &listlessHost{fixture: gate.fixture}}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
+	restarted.now = func() time.Time { return real().Add(waitBackoff(1, "checks") + time.Minute) }
 	if _, err := restarted.Claim(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -560,8 +565,10 @@ func TestQueueExternallyClosedPublishedPRReleasesPosition(t *testing.T) {
 	if err != nil || d.Lane == nil {
 		t.Fatalf("the pending checks hold the position: %+v %+v", d.Lane, err)
 	}
-	// The PR is closed externally while the checks are pending.
+	// The PR is closed externally while the checks are pending. The
+	// pending wait's positive backoff passes under the simulated clock.
 	f.pr.Closed = true
+	advanceClock(t, s, waitBackoff(1, "checks")+time.Minute)
 	if _, err := s.Claim(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -604,6 +611,7 @@ func TestNoRepeatLaneRecoveryWithinOneClaim(t *testing.T) {
 	gate.state = ""
 	counting := &countingLookupHost{gated: gate}
 	s.hosts[pr.Name] = counting
+	advanceClock(t, s, waitBackoff(1, "checks")+time.Minute)
 	if _, err := s.Claim(t.Context()); err != nil {
 		t.Fatal(err)
 	}

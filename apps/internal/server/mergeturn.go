@@ -42,6 +42,18 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project) (p.Job, error) {
 		// host's issue list serving the head.
 		return p.Job{}, nil
 	}
+	d := head.d
+	if waiting(&d, s.now()) {
+		// The lane's persisted backoff holds: the remote is not read again
+		// before the wait is due, and later candidates keep their order
+		// behind this position.
+		return p.Job{}, nil
+	}
+	if waitSpent(&d, s.now()) {
+		// The spent window stops the head before its due step re-drives:
+		// the pause releases the position, never a write past the window.
+		return p.Job{}, s.pauseWait(ctx, pr, p.Issue{ID: head.id}, &d, d.Wait)
+	}
 	slot := head.d.Lane
 	if slot.Stage == laneVerify {
 		return s.queueReclaim(ctx, pr, head)
@@ -49,9 +61,11 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project) (p.Job, error) {
 	h := s.hosts[pr.Name]
 	fresh, err := h.Get(ctx, head.id)
 	if err != nil {
-		return p.Job{}, err
+		if werr := s.laneTransient(ctx, pr, head.id, &d, err); werr != nil {
+			return p.Job{}, werr
+		}
+		return p.Job{}, nil
 	}
-	d := head.d
 	if fresh.Closed {
 		laneClear(&d)
 		return p.Job{}, d.save(ctx, pr, head.id)
@@ -62,6 +76,14 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project) (p.Job, error) {
 		return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, issueEdited)
 	}
 	if err := s.eligible(ctx, pr, fresh); err != nil {
+		// A typed transient probe failure waits like every other read; a
+		// deterministic refusal withdraws visibly.
+		if p.IsTransient(err) {
+			if werr := s.laneTransient(ctx, pr, head.id, &d, err); werr != nil {
+				return p.Job{}, werr
+			}
+			return p.Job{}, nil
+		}
 		return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, "项目准入已变化："+Safe(err))
 	}
 	// A pending body proposal leaves the acceptance basis undecided: the
@@ -82,14 +104,20 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project) (p.Job, error) {
 	// read. The platform's own notices are not feedback.
 	comments, err := teamComments(ctx, h, fresh.ID, d)
 	if err != nil {
-		return p.Job{}, err
+		if werr := s.laneTransient(ctx, pr, head.id, &d, err); werr != nil {
+			return p.Job{}, werr
+		}
+		return p.Job{}, nil
 	}
 	if p.FeedbackDigest(humanFeedback(comments)) != slot.FeedbackDigest {
 		return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, queueCommentArrived)
 	}
 	base, err := s.projectBase(ctx, pr)
 	if err != nil {
-		return p.Job{}, err
+		if werr := s.laneTransient(ctx, pr, head.id, &d, err); werr != nil {
+			return p.Job{}, werr
+		}
+		return p.Job{}, nil
 	}
 	tip, err := git(ctx, pr.Path, nil, "for-each-ref", "--format=%(objectname)", "refs/heads/"+slot.Branch)
 	if err != nil {
@@ -117,7 +145,10 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project) (p.Job, error) {
 	// parked with, never against a live base or a moved tip.
 	old, err := h.Lookup(ctx, head.id, slot.Branch)
 	if err != nil {
-		return p.Job{}, err
+		if werr := s.laneTransient(ctx, pr, head.id, &d, err); werr != nil {
+			return p.Job{}, werr
+		}
+		return p.Job{}, nil
 	}
 	if old.Merged {
 		// A claimed merge is a delivery only over the project's exact target
@@ -299,6 +330,11 @@ func (s *Server) queueReclaim(ctx context.Context, pr p.Project, head laneRef) (
 	d := head.d
 	i, err := s.hosts[pr.Name].Get(ctx, head.id)
 	if err != nil {
+		if p.IsTransient(err) {
+			// A lost read never charges the drift budget: the backoff gates
+			// the reclaim until the remote answers again.
+			return p.Job{}, s.armWait(ctx, pr, p.Issue{ID: head.id}, &d, "queue", Safe(err), proofUnknown)
+		}
 		return p.Job{}, err
 	}
 	d.Lane.Stage, d.Lane.Claim = laneWait, ""
@@ -309,6 +345,18 @@ func (s *Server) queueReclaim(ctx context.Context, pr p.Project, head laneRef) (
 	d.Hold = "queue"
 	d.Detail = "已进入合并队列：" + d.Lane.Note
 	return p.Job{}, d.save(ctx, pr, head.id)
+}
+
+// queueWait hands a dispatched re-verification slot back to its parked
+// wait after a typed transient read failure: the slot is reverted so the
+// due pass re-dispatches the synthesis, and the persisted backoff gates
+// it. No drift is charged for a read that never judged the candidate.
+// Caller holds the project lock.
+func (s *Server) queueWait(ctx context.Context, pr p.Project, i p.Issue, d *decision, cause error) error {
+	if slot := d.Lane; slot != nil {
+		slot.Stage, slot.Claim = laneWait, ""
+	}
+	return s.armWait(ctx, pr, i, d, "queue", Safe(cause), proofUnknown)
 }
 
 // queueFinish processes a re-verification result. The claim is the lane's
@@ -359,6 +407,9 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error 
 	i := j.Issue
 	fresh, err := h.Get(ctx, i.ID)
 	if err != nil {
+		if p.IsTransient(err) {
+			return errors.Join(s.queueWait(ctx, pr, i, &d, err), s.release(key, i, &d))
+		}
 		return err
 	}
 	if policy(pr) != policy(j.Project) || policy(pr) != slot.Policy {
@@ -366,6 +417,9 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error 
 	}
 	base, err := s.projectBase(ctx, pr)
 	if err != nil {
+		if p.IsTransient(err) {
+			return errors.Join(s.queueWait(ctx, pr, i, &d, err), s.release(key, i, &d))
+		}
 		return err
 	}
 	if r.Status != "ready" {
@@ -437,8 +491,13 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error 
 		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "队列合成引入了候选补丁之外的树变更，退回独立处理。"), s.release(key, fresh, &d))
 	}
 	// The candidate itself is re-judged against the platform's current
-	// rules: eligibility may have moved while the checks ran.
+	// rules: eligibility may have moved while the checks ran. A typed
+	// transient probe failure waits like every other read; a deterministic
+	// refusal withdraws visibly.
 	if err := s.eligible(ctx, pr, fresh); err != nil {
+		if p.IsTransient(err) {
+			return errors.Join(s.queueWait(ctx, pr, i, &d, err), s.release(key, i, &d))
+		}
 		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "项目准入已变化："+Safe(err)), s.release(key, fresh, &d))
 	}
 	if err := currentHead(ctx, pr, slot.Branch, slot.Head); err != nil {
@@ -457,6 +516,9 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error 
 	// alike.
 	actual, err := h.Lookup(ctx, i.ID, slot.Branch)
 	if err != nil {
+		if p.IsTransient(err) {
+			return errors.Join(s.queueWait(ctx, pr, i, &d, err), s.release(key, i, &d))
+		}
 		return err
 	}
 	if prior := j.PriorPR; prior.ID == "" {
@@ -471,6 +533,9 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error 
 	// round's verified read state decides — not the dispatch job's copy.
 	comments, err := teamComments(ctx, h, i.ID, d)
 	if err != nil {
+		if p.IsTransient(err) {
+			return errors.Join(s.queueWait(ctx, pr, i, &d, err), s.release(key, i, &d))
+		}
 		return err
 	}
 	if p.FeedbackDigest(humanFeedback(comments)) != slot.FeedbackDigest {
@@ -521,6 +586,7 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error 
 		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "备案计划已绑定其他工单版本，队列候选不得静默丢弃或重绑，退回独立处理。"), s.release(key, fresh, &d))
 	}
 	x := &delivery{
+		Issue:  i.ID,
 		Policy: slot.Policy, Review: slot.Review,
 		PR:       p.PR{Branch: slot.Branch, Head: r.Head, Base: base},
 		Evidence: r.Evidence, Spec: spec, Summary: slot.Summary,
@@ -547,29 +613,10 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error 
 		return err
 	}
 	defer s.release(key, fresh, &d)
-	published, err := h.Publish(ctx, fresh, slot.Branch, r.Head, base, x.Summary)
-	if errors.Is(err, p.ErrBaseChanged) {
-		// The target moved again before the record landed. The branch
-		// legitimately holds this synthesized commit and its checks ran, so
-		// the lane position advances to it and re-parks in place: the next
-		// verification integrates this exact commit onto the newer tip.
-		if d.Lane == nil {
-			// A manual candidate already left the lane: it lost its turn to
-			// the candidates parked meanwhile, so it re-enters behind them
-			// with a fresh position.
-			laneClear(&d)
-			if err := s.laneEnsureSeq(ctx, pr, &d); err != nil {
-				return err
-			}
-		}
-		return s.parkDelivery(ctx, pr, fresh, &d, "发布时目标分支再次推进。", true)
-	}
-	if err != nil {
-		written, readErr := h.Lookup(ctx, i.ID, slot.Branch)
-		if readErr != nil || written.ID == "" || written.Head != r.Head || written.Merged {
-			return s.uncertain(pr, i, &d, err)
-		}
-		published = written
-	}
-	return s.review(ctx, pr, fresh, &d, published)
+	// The same idempotent publish path the fresh delivery uses: its
+	// pre-write waits, its receipt reads and its base-drift parking are
+	// identical for a synthesized candidate, so no chain step is duplicated
+	// and none is missed. The dispatch is a resumed round: its comments are
+	// re-judged before the merge.
+	return s.publishCandidate(ctx, pr, fresh, i, &d, true)
 }

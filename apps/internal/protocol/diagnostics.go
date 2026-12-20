@@ -16,3 +16,17 @@ func Diagnostic(text string) string {
 	}
 	return msg
 }
+
+// DiagnosticTail is the bounded failure summary that keeps the cause's
+// END: a long failure log — a model CLI's stderr, a CI job's console —
+// carries its real root cause at the very end, so a head truncation keeps
+// exactly the padding and loses the one line that decides. The redaction
+// and the single-line collapse are the same as Diagnostic's; only the
+// kept window differs, and it stays bounded either way.
+func DiagnosticTail(text string) string {
+	msg := strings.Join(strings.Fields(credentials.ReplaceAllString(text, "[redacted]")), " ")
+	if r := []rune(msg); len(r) > 400 {
+		return "…" + string(r[len(r)-400:])
+	}
+	return msg
+}
