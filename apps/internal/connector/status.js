@@ -64,6 +64,8 @@
       if (typeof tm.project !== 'string' || typeof tm.issue !== 'string' ||
           !isCount(tm.ttl_seconds) ||
           typeof tm.waiting !== 'boolean' || typeof tm.started !== 'boolean') return false;
+      // 可选的运行快照（与协作视图同一份冻结契约）：出现即必须完整合法。
+      if (tm.snapshot !== undefined && !CV.snapshot.valid(tm.snapshot)) return false;
     }
     for (i = 0; i < d.projects.length; i++) {
       p = d.projects[i];
@@ -129,6 +131,8 @@
       if (tm.waiting) head.appendChild(badge('等待答复', 'waiting'));
       card.appendChild(head);
       kv(card, '剩余 TTL', tm.ttl_seconds + ' 秒');
+      // 在途工单的运行快照：与协作视图共用同一渲染（CV.snapshot）。
+      if (tm.snapshot) CV.snapshot.render(card, tm.snapshot);
       grid.appendChild(card);
     });
     root.appendChild(grid);

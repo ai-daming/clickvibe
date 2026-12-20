@@ -1,23 +1,31 @@
 'use strict';
 /* 协作与审查视图：只读展示一张工单的团队、交付、审查与 Design Reset 事实。
-   唯一的数据来源是 GET /api/logs/collaboration?project=&issue=，经共享的
-   CV.api 发起读取；本模块从不产生任何写入。
-   刷新按工单详情的真实 project + issue 计票：快速切换工单、同单重试或
-   切换项目过滤时，旧响应一律作废；返回数据先校验形状与归属，失败、错单、
-   缺字段或超时都清除已显示的旧数据并保留重试按钮。刷新只重写本卡片，
-   讨论草稿与工单状态 UI（it.status / question_id）不受影响。
-   全部内容经 textContent 渲染，提交、候选与摘要以全长可查看，长证据折叠在
-   原生 details 中，展开状态按工单记录，数据刷新不会重置。 */
+   数据来源：GET /api/logs/collaboration?project=&issue=（共享 CV.api）；本
+   模块从不产生任何写入。在途工单（active_session 有值）另接 SSE
+   GET /api/events/stream：type=update 合并突发后重新 GET，type=ping 只证明
+   存活并重置静默看门狗；无效包不算存活。连接状态（连接中 / 已连接 / 降级
+   回退）显示在专属行上，读取失败与重试只写状态条，互不覆盖；建连失败、
+   断流、完全静默、环境不支持 EventSource 或构造抛出时降级到每 15 秒轮询。
+   生命周期：同一时刻至多一张挂载卡片持有连接、定时器与在途 GET，全部状态
+   属于 mount 闭包，经 current.dispose 一个入口整体卸载；console.js 在清空
+   工单详情（项目切换、刷新、工单关闭）时同步调用 CV.collab.unmount，重新
+   mount 先完整卸载前一张。切标签或浏览器隐藏同步停止，停止后旧回调、旧流
+   与旧超时一律失效；隐藏或工单标签未激活时挂载不发请求不建流，可见后再刷。
+   请求私有 AbortController，停止同步清掉本轮超时并中止，旧超时不会再访问
+   已卸载状态或误杀新请求。刷新按工单详情的真实 project + issue 计票作废旧
+   响应；返回数据先校验形状与归属，失败、错单、缺字段或超时都清除旧数据并
+   保留重试按钮。刷新只重写本卡片；全部内容经 textContent 渲染。可选的顶层
+   snapshot（冻结契约 protocol/snapshot.go）与 latest_event 由共享的
+   CV.snapshot 渲染。 */
 (function () {
   var CV = window.CV;
   if (!CV || !CV.api) return;
-  var rev = 0;            // 全局计票：新挂载或新刷新使旧响应作废
   var REFRESH_MS = 15000;
   var TIMEOUT_MS = 12000;
+  var MERGE_MS = 1000;    // update 突发合并窗口
+  var SILENCE_MS = 45000; // 任何事件（含 ping）都未到达的超时，3 倍 ping 间隔
   var openMap = {};       // 工单键 -> { details 键: 是否展开 }
-  // 同一时刻只有当前挂载的卡片持有 visibilitychange 监听：新挂载先摘除
-  // 上一张卡片的监听，长期不切换标签页也不会累积旧卡片的监听链。
-  var detachVisible = null;
+  var current = null;     // 当前挂载卡片的生命周期入口
 
   var ROLE_NAMES = { lead: 'Lead', worker: 'Worker', reviewer: 'Reviewer' };
   var DEC_NAMES = { approve: '批准', changes: '要求修改', wait: '等待外部条件',
@@ -64,8 +72,16 @@
     return null;
   }
 
+  /* collaboration 顶层可选的 latest_event：{time(RFC3339), agent, kind}。 */
+  function validLatest(le) {
+    if (!le || typeof le !== 'object' || Array.isArray(le)) return false;
+    if (typeof le.agent !== 'string' || typeof le.kind !== 'string') return false;
+    return typeof le.time === 'string' && !isNaN(new Date(le.time).getTime());
+  }
+
   /* 响应形状校验：渲染路径读到的每个字段必须类型正确，且归属与所查工单
-     一致。不符合即按失败处理，旧数据一律清除。 */
+     一致。顶层可选的 snapshot 与 latest_event 一旦出现就必须完整合法；
+     不符合即按失败处理，旧数据一律清除。 */
   function validReport(rep, project, issue) {
     if (!rep || typeof rep !== 'object' || Array.isArray(rep)) return false;
     if (rep.project !== project || rep.issue !== issue) return false;
@@ -78,13 +94,17 @@
     if (rv.stale_resets !== undefined && !Array.isArray(rv.stale_resets)) return false;
     if (rep.delivery !== null && rep.delivery !== undefined &&
         (typeof rep.delivery !== 'object' || Array.isArray(rep.delivery))) return false;
+    if (rep.snapshot !== undefined && !CV.snapshot.valid(rep.snapshot)) return false;
+    if (rep.latest_event !== undefined && !validLatest(rep.latest_event)) return false;
     return true;
   }
 
   function mount(card, it) {
+    if (current) current.dispose(); // 重新挂载先完整卸载前一张
     var key = it.project + '#' + it.issue.id;
     card.dataset.collabKey = key;
     var bar = el('div', 'collab-bar');
+    var modeLine = el('div', 'collab-mode');
     var body = el('div', 'collab-body');
     card.textContent = '';
     card.appendChild(el('h2', '', '协作与审查'));
@@ -101,11 +121,56 @@
     }));
     card.appendChild(jumps);
     card.appendChild(bar);
+    card.appendChild(modeLine);
     card.appendChild(body);
 
-    var timer = null, lastReport = null;
-    function alive(t) {
-      return card.isConnected && card.dataset.collabKey === key && t === rev;
+    // —— 本挂载的全部生命周期状态（mount 闭包私有）——
+    var disposed = false, active = true;
+    var rev = 0;         // 本挂载计票：新刷新或停止都使旧响应作废
+    var timer = null, mergeTimer = null;
+    var ctl = null, ctlTimer = null; // 在途请求的 AbortController 与本轮超时
+    var stream = null;   // { es, silence, live }：至多一条，属于本挂载
+    var degraded = '';   // 非空 = 本挂载已降级的原因，不再尝试重连
+    var lastReport = null, inFlight = false, wantMore = false;
+
+    function liveUI() {
+      return !document.hidden && !!CV.$('sec-items').classList.contains('active');
+    }
+    function alive(t) { return !disposed && active && t === rev && card.isConnected; }
+    /* 停止一切本挂载启动的活动：定时器、合并窗口、在途 GET（含本轮超时）
+       与实时连接。停止后旧回调不可再连、旧超时不会再触发。 */
+    function halt() {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (mergeTimer) { clearTimeout(mergeTimer); mergeTimer = null; }
+      if (ctlTimer) { clearTimeout(ctlTimer); ctlTimer = null; }
+      if (ctl) { ctl.abort(); ctl = null; }
+      wantMore = false;
+      inFlight = false;
+      closeStream();
+      setMode();
+    }
+    /* 切标签或浏览器隐藏：同步停止，恢复时再刷。 */
+    function suspend() {
+      if (disposed) return;
+      active = false;
+      rev++;
+      halt();
+    }
+    /* 整体卸载：console.js 清空工单详情或重新挂载时调用，幂等。 */
+    function dispose() {
+      if (disposed) return;
+      disposed = true;
+      active = false;
+      rev++;
+      halt();
+      document.removeEventListener('visibilitychange', onVisible);
+      if (current && current.dispose === dispose) current = null;
+    }
+    function wake() {
+      if (disposed) return;
+      if (!card.isConnected) { dispose(); return; }
+      active = true;
+      if (liveUI()) refresh();
     }
     function setBar(kind, text, retry) {
       bar.className = 'collab-bar' + (kind === 'error' ? ' err' : '');
@@ -122,27 +187,119 @@
       body.textContent = '';
       body.appendChild(el('div', 'warnline', msg));
     }
+    /* 连接状态独立成行：建连中、已连接与降级回退各有措辞；读取失败的
+       错误条与重渲染只写 bar / body，永远不覆盖这一行。 */
+    function setMode() {
+      if (stream) {
+        modeLine.textContent = stream.live
+          ? '实时推送已连接，每 15 秒自动刷新。'
+          : '实时推送连接中…每 15 秒自动刷新。';
+      } else if (degraded) {
+        modeLine.textContent = '实时推送不可用（' + degraded + '），已回退到每 15 秒自动刷新。';
+      } else {
+        modeLine.textContent = '每 15 秒自动刷新。';
+      }
+    }
+    /* 降级：关闭连接、记录原因并在连接状态行说明；之后由对账轮询接管，
+       本挂载不再尝试重连，直到切换工单重新挂载。 */
+    function degrade(reason) {
+      degraded = reason;
+      closeStream();
+      setMode();
+    }
+    function closeStream() {
+      if (!stream) return;
+      clearTimeout(stream.silence);
+      stream.es.close();
+      stream = null;
+    }
+    /* SSE 实时推送：仅在 active_session 有值时接入。服务端在建立后立即
+       推一次 update，Log 新事件和 tick 存快照时也推 update，空闲时每 15
+       秒 ping；update 合并突发后重新 GET，连接保持不重连。首个有效消息
+       （update/ping）或 onopen 之前只说连接中；无效包既不算已连接也不
+       重置静默看门狗，完全收不到任何有效事件时触发降级。 */
+    function ensureStream() {
+      if (stream || degraded || disposed) return;
+      if (typeof EventSource === 'undefined') { degrade('环境不支持 EventSource'); return; }
+      var es;
+      try {
+        es = new EventSource('/api/events/stream?project=' + encodeURIComponent(it.project) +
+          '&issue=' + encodeURIComponent(it.issue.id));
+      } catch (e) { degrade('连接建立失败'); return; }
+      var s = { es: es, silence: null, live: false };
+      function onSilence() {
+        if (stream !== s || disposed) return;
+        if (!card.isConnected) { dispose(); return; }
+        degrade('连接静默超时');
+      }
+      function bump() {
+        clearTimeout(s.silence);
+        s.silence = setTimeout(onSilence, SILENCE_MS);
+      }
+      s.silence = setTimeout(onSilence, SILENCE_MS);
+      stream = s;
+      setMode();
+      es.onopen = function () {
+        if (stream !== s || disposed) return;
+        s.live = true;
+        setMode();
+      };
+      es.onmessage = function (ev) {
+        if (stream !== s || disposed) { es.close(); return; }
+        if (!card.isConnected) { closeStream(); return; }
+        var m = null;
+        try { m = JSON.parse(ev.data); } catch (e) { return; } // 无效包不喂狗
+        if (!m || (m.type !== 'update' && m.type !== 'ping')) return;
+        if (!s.live) { s.live = true; setMode(); }
+        bump();
+        if (m.type === 'update') poke();
+      };
+      es.onerror = function () {
+        if (stream !== s || disposed) { es.close(); return; }
+        degrade('连接中断');
+      };
+    }
+    /* update 合并突发：合并窗口内的多条 update 只发一次 GET；GET 在途时
+       只记一次待补，收尾后补发，任何时刻至多一个在途请求。 */
+    function poke() {
+      if (inFlight) { wantMore = true; return; }
+      if (mergeTimer) return;
+      mergeTimer = setTimeout(function () {
+        mergeTimer = null;
+        if (!disposed && card.isConnected && liveUI()) refresh();
+      }, MERGE_MS);
+    }
     /* 单一定时器：每次调度先取消上一个，重试或后台返回恢复都不会叠加
-       多条刷新链。 */
+       多条刷新链。隐藏或切走时不再安排，恢复可见时立即刷新。 */
     function schedule() {
       if (timer) clearTimeout(timer);
       timer = setTimeout(function () {
         timer = null;
-        if (!card.isConnected) return;
-        if (document.hidden || !CV.$('sec-items').classList.contains('active')) { schedule(); return; }
-        refresh();
+        if (!disposed && card.isConnected && liveUI()) {
+          if (mergeTimer) return; // 合并窗口即将发出的请求足够新鲜
+          refresh();
+        }
       }, REFRESH_MS);
     }
     function refresh() {
+      if (disposed || !card.isConnected) return;
+      if (mergeTimer) { clearTimeout(mergeTimer); mergeTimer = null; }
       if (timer) { clearTimeout(timer); timer = null; }
+      if (inFlight) { wantMore = true; return; }
+      inFlight = true;
       var t = ++rev;
       if (!lastReport) setBar('load', '正在读取协作与审查记录…');
-      var ctl = new AbortController();
+      var c = new AbortController(); // 请求私有：停止只中止本次请求
+      ctl = c;
       var timedOut = false;
-      var to = setTimeout(function () { timedOut = true; ctl.abort(); }, TIMEOUT_MS);
+      ctlTimer = setTimeout(function () {
+        if (ctl !== c) return; // 已被停止或取代：旧超时不误杀新请求
+        timedOut = true;
+        c.abort();
+      }, TIMEOUT_MS);
       CV.api('/api/logs/collaboration?project=' + encodeURIComponent(it.project) +
-        '&issue=' + encodeURIComponent(it.issue.id), { signal: ctl.signal }).then(function (rep) {
-        clearTimeout(to);
+        '&issue=' + encodeURIComponent(it.issue.id), { signal: c.signal }).then(function (rep) {
+        if (ctl === c) { clearTimeout(ctlTimer); ctlTimer = null; ctl = null; }
         if (!alive(t)) return;
         if (!validReport(rep, it.project, it.issue.id)) {
           clearStale('返回数据不完整或与工单不符，已丢弃旧数据。');
@@ -151,27 +308,44 @@
         }
         lastReport = rep;
         render(rep, body);
-        setBar('ok', '更新于 ' + new Date().toLocaleTimeString() + '，每 15 秒自动刷新。');
+        if (rep.active_session) ensureStream();
+        else { closeStream(); degraded = ''; } // 新租约可重新连接
+        setMode();
+        setBar('ok', '更新于 ' + new Date().toLocaleTimeString() + '。');
       }).catch(function (e) {
-        clearTimeout(to);
+        if (ctl === c) { clearTimeout(ctlTimer); ctlTimer = null; ctl = null; }
         if (!alive(t)) return;
         clearStale('最近一次读取未成功，已清除可能过期的旧数据；点击重试重新加载。');
         setBar('error', '读取协作与审查记录失败：' + (timedOut ? '响应超时' : e.message), true);
       }).then(function () {
-        if (t === rev && card.isConnected) schedule();
+        if (!alive(t)) return; // 被停止或卸载取代：不碰本挂载状态
+        inFlight = false;
+        if (wantMore) { wantMore = false; refresh(); return; }
+        schedule();
       });
     }
-    /* 后台页签返回时立即恢复刷新，而不是等下一轮 15 秒。监听随挂载
-       登记、随下一次挂载摘除，同一时刻全页至多一条。 */
+    /* 后台页签返回时立即恢复刷新，隐藏或切走时彻底停止。监听随挂载
+       登记、随卸载摘除，同一时刻全页至多一条。 */
     function onVisible() {
-      if (!card.isConnected || document.hidden || !CV.$('sec-items').classList.contains('active')) return;
+      if (disposed) return;
+      if (!liveUI()) { suspend(); return; }
+      active = true;
       refresh();
     }
-    if (detachVisible) detachVisible();
+    current = { card: card, wake: wake, suspend: suspend, dispose: dispose };
     document.addEventListener('visibilitychange', onVisible);
-    detachVisible = function () { document.removeEventListener('visibilitychange', onVisible); };
-    refresh();
+    setMode();
+    if (liveUI()) refresh();
+    else setBar('load', '等待页面可见后开始读取。');
   }
+
+  /* 切走「工单」标签页或浏览器隐藏时由 console.js / visibilitychange 调用：
+     停止当前卡片的轮询与连接，恢复时立即刷新。 */
+  CV.setCollabActive = function (on) {
+    if (!current) return;
+    if (on) current.wake();
+    else current.suspend();
+  };
 
   /* ---- 展开状态：按工单记录，刷新不重置 ---- */
 
@@ -208,6 +382,21 @@
       act.textContent = '当前没有持有工单的团队，以下为历史运行记录。';
     }
     body.appendChild(act);
+    /* 可选的最新事件与运行快照：在途工单的事实放在当前团队下面最显眼处；
+       渲染复用共享的 CV.snapshot（与运行态同一份代码）。 */
+    if (rep.latest_event) {
+      var le = el('div', 'kv latest-event');
+      le.textContent = '最新事件：' + new Date(rep.latest_event.time).toLocaleString() + ' · ' +
+        rep.latest_event.agent + ' · ' + rep.latest_event.kind;
+      body.appendChild(le);
+    }
+    if (rep.snapshot) {
+      var snapBox = el('div', 'snapshot-wrap');
+      CV.snapshot.render(snapBox, rep.snapshot);
+      body.appendChild(snapBox);
+    } else if (rep.active_session) {
+      body.appendChild(el('div', 'note', '当前运行尚未上报运行快照。'));
+    }
     var members = rep.members || [];
     if (!members.length) {
       body.appendChild(el('div', 'warnline',
@@ -239,7 +428,9 @@
     var card = el('div', 'member' + (m.active ? ' current' : ''));
     var head = el('div', 'm-head');
     head.appendChild(el('span', 'm-name', memberName(m)));
-    head.appendChild(badge(ROLE_NAMES[m.role] || '角色未记录', 'role-' + (m.role || 'unknown')));
+    // 角色是开放字符串：未知值按「角色未记录」显示，不读取对象原型。
+    head.appendChild(badge(Object.hasOwn(ROLE_NAMES, m.role) ? ROLE_NAMES[m.role] : '角色未记录',
+      'role-' + (m.role || 'unknown')));
     if (m.active) head.appendChild(badge('当前轮', 'current-run'));
     card.appendChild(head);
     kv(card, '成员 ID', m.id);
@@ -626,5 +817,9 @@
     });
   }
 
-  CV.collab = { mount: mount };
+  CV.collab = {
+    mount: mount,
+    /* console.js 在清空工单详情（项目切换、刷新、工单关闭）时同步调用。 */
+    unmount: function () { if (current) current.dispose(); },
+  };
 })();

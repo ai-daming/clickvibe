@@ -26,6 +26,9 @@ var consoleCSS []byte
 //go:embed console.js
 var consoleJS []byte
 
+//go:embed snapshot.js
+var snapshotJS []byte
+
 //go:embed collaboration.js
 var collaborationJS []byte
 
@@ -58,6 +61,7 @@ func New(desk protocol.Desk, cfg Config) (*Handler, error) {
 	mux.HandleFunc("GET /{$}", h.console)
 	mux.HandleFunc("GET /console.css", h.asset("text/css; charset=utf-8", consoleCSS))
 	mux.HandleFunc("GET /console.js", h.asset("text/javascript; charset=utf-8", consoleJS))
+	mux.HandleFunc("GET /snapshot.js", h.asset("text/javascript; charset=utf-8", snapshotJS))
 	mux.HandleFunc("GET /collaboration.js", h.asset("text/javascript; charset=utf-8", collaborationJS))
 	mux.HandleFunc("GET /status.js", h.asset("text/javascript; charset=utf-8", statusJS))
 	mux.HandleFunc("GET /api/projects", h.api(h.projects))

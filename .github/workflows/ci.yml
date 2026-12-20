@@ -46,6 +46,7 @@ jobs:
 
           cmp ../docs/issue-contract.md internal/intake/issue-contract.md
           node internal/connector/status_test.mjs
+          node internal/connector/collaboration_test.mjs
 
           (go vet ./... && ./build.sh) &
           vet_build_pid=$!
