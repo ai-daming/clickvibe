@@ -72,6 +72,15 @@ func sweepNote(dir, label, format string, args ...any) string {
 // for tests; note receives one bounded, redacted line per failure and per
 // reclamation, so a successful cleanup is queryable too.
 func sweepRuntime(c Config, now time.Time, note func(string)) {
+	sweepRuntimeWith(c, now, note, os.RemoveAll)
+}
+
+// sweepRuntimeWith is sweepRuntime with the tree remover injected, so the
+// one-delete-failure recovery path is testable without relying on
+// permission bits and without touching any shared variable: the same
+// remove function is handed down to both the normal and the residue
+// reclamation paths.
+func sweepRuntimeWith(c Config, now time.Time, note func(string), remove func(string) error) {
 	entries, err := os.ReadDir(c.Runtime)
 	if err != nil {
 		note(p.Diagnostic(err.Error()))
@@ -90,7 +99,11 @@ func sweepRuntime(c Config, now time.Time, note func(string)) {
 		spool := filepath.Join(dir, "spool.lock")
 		fi, err := os.Lstat(spool)
 		if errors.Is(err, os.ErrNotExist) {
-			continue // not a claim with a spool; nothing here is ours
+			// No spool lock: not a claim with a live lock, so nothing here
+			// is ours unless it is pure read-only Go module cache residue
+			// from an earlier interrupted reclamation.
+			sweepResidue(dir, label, now, grace, note, remove)
+			continue
 		}
 		if err != nil {
 			note(sweepNote(dir, label, "spool lock of %s unreadable, keeping the directory: %v", label, err))
@@ -156,7 +169,7 @@ func sweepRuntime(c Config, now time.Time, note func(string)) {
 			lock.Close()
 			continue // unarchived events first; a later sweep reclaims the rest
 		}
-		if err := os.RemoveAll(dir); err != nil {
+		if err := reclaimClaim(dir, remove); err != nil {
 			note(sweepNote(dir, label, "reclaim %s: %v", label, err))
 		} else {
 			note(fmt.Sprintf("reclaimed %s", label))
