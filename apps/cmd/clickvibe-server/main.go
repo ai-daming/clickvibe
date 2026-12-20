@@ -177,6 +177,7 @@ func serve(file string) error {
 	// #597: the read-only storage scope collector runs off its own
 	// context; a GET never scans.
 	go s.RunStorageCollector(ctx, file)
+	go s.MaintainGit(ctx)
 	done := make(chan error, 2)
 	if cfg.Socket != nil {
 		go func() { done <- cfg.Socket.Listen(ctx, ui, socketSecret) }()
