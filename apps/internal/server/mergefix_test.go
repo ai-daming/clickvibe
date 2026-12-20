@@ -16,6 +16,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -395,6 +396,10 @@ func TestQueuePolicyRefusalReleasesQueuePosition(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The CI-pending wait armed its next automatic retry; the simulated
+	// clock moves to it so the claim re-drives the head into the refusal.
+	real := s.now
+	changed.now = func() time.Time { return real().Add(time.Minute) }
 	if _, err := changed.Claim(ctx); err != nil {
 		t.Fatal(err)
 	}

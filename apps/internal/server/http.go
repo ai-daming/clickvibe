@@ -47,9 +47,10 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler) http.
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
 		defer cancel()
 		key := r.Header.Get("X-ClickVibe-Claim")
+		op := strings.TrimPrefix(r.URL.Path, execPath)
 		var response any = struct{}{}
 		var e error
-		switch strings.TrimPrefix(r.URL.Path, execPath) {
+		switch op {
 		case "claim":
 			var j p.Job
 			j, e = s.Claim(ctx)
@@ -109,11 +110,23 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler) http.
 			return
 		}
 		if e != nil {
-			code := http.StatusUnprocessableEntity
+			// A stale claim conflicts before anything else: the Runner first
+			// learns its claim is gone. The three read-only operations then
+			// mark typed transient failures for the Runner's bounded wait —
+			// status 503 with X-ClickVibe-Transient, never conflated with
+			// the restart marker. No write operation is ever marked
+			// retryable: a write whose outcome is unknown must reconcile by
+			// reading back, not by blind repetition.
 			if errors.Is(e, ErrStale) {
-				code = http.StatusConflict
+				http.Error(w, Safe(e), http.StatusConflict)
+				return
 			}
-			http.Error(w, Safe(e), code)
+			if p.IsTransient(e) && (op == "issue" || op == "base" || op == "comments") {
+				w.Header().Set("X-ClickVibe-Transient", "1")
+				http.Error(w, Safe(e), http.StatusServiceUnavailable)
+				return
+			}
+			http.Error(w, Safe(e), http.StatusUnprocessableEntity)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

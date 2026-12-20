@@ -3,6 +3,7 @@ package server
 import (
 	"strings"
 	"testing"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -61,6 +62,11 @@ func TestIssueEditsReturnSavedWorkToLead(t *testing.T) {
 					t.Fatal("stale approval succeeded")
 				}
 			case "checks", "awaiting approval":
+				if when == "checks" {
+					// The pending wait's first retry backs off a positive
+					// interval; the simulated clock moves to it.
+					advanceClock(t, s, waitBackoff(1, "checks")+time.Minute)
+				}
 				if _, err := s.Claim(t.Context()); err != nil {
 					t.Fatal(err)
 				}

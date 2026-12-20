@@ -250,12 +250,22 @@ func TestQueueMergeLaneOrdersAllMergeableCandidates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The CI-pending wait armed its next automatic retry; the simulated
+	// clock moves to it. The bumps chain off the current clock, so every
+	// later arm stays inside its recovery window and its retry stays
+	// reachable.
+	bump := func(d time.Duration) {
+		real := s.now
+		s.now = func() time.Time { return real().Add(d) }
+	}
+	bump(2 * time.Minute)
 	if j, err := s.Claim(ctx); err != nil || j.Claim != "" {
 		t.Fatalf("nothing may be scheduled behind the unresolved head: %+v %v", j, err)
 	}
 
 	// The head's CI turns green: the head merges first, in order.
 	h.ci[branch("1")] = ""
+	bump(2 * time.Minute)
 	if _, err := s.Claim(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -296,6 +306,7 @@ func TestQueueMergeLaneOrdersAllMergeableCandidates(t *testing.T) {
 		t.Fatalf("the PR must bind the synthesized commit for hosted CI: %+v", published)
 	}
 	h.ci[branch("2")] = ""
+	bump(2 * time.Minute)
 	if _, err := s.Claim(ctx); err != nil {
 		t.Fatal(err)
 	}

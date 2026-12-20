@@ -47,7 +47,13 @@ func (s *toolSession) run(dir, input string) (operation, string, error) {
 	defer s.mu.Unlock()
 	s.closed = true
 	if err != nil {
-		return operation{}, stdout, fmt.Errorf("%s", strings.ReplaceAll(err.Error(), ep.URL, "[tool endpoint]"))
+		// The endpoint URL is bounded out of the message, but the typed
+		// cause underneath stays reachable: the auto-wait decision keys on
+		// the type, not on re-matched text.
+		return operation{}, stdout, &redactedSessionError{
+			msg: strings.ReplaceAll(err.Error(), ep.URL, "[tool endpoint]"),
+			err: err,
+		}
 	}
 	if !s.used && !s.reply {
 		s.team.note(s.me.id, "Your comment was logged. Use the team tools for any work, delivery or formal review.")

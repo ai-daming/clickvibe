@@ -105,19 +105,18 @@ type laneRef struct {
 	d   decision
 }
 
-// laneEntries rebuilds the project's lane from the decision refs alone.
-// Two bounded git reads — one for-each-ref over the decision namespace, one
-// cat-file --batch over the blobs — replace the issue list entirely: a
-// capped, filtered or stale host list can never hide a position, reorder
-// the lane or hand one candidate another's turn. A record without a lane
-// slot, or with a slot that names no issue, holds no position. A record
-// that cannot be read or parsed may be a position nobody can see, so the
-// whole scan fails closed — no candidate ever jumps an unreadable slot.
-// Caller holds the project lock.
-func laneEntries(ctx context.Context, pr p.Project) ([]laneRef, error) {
+// scanDecisions reads every decision record: one for-each-ref over the
+// decision namespace and one cat-file --batch over the blobs replace the
+// issue list entirely — a capped, filtered or stale host list can never
+// hide a position or a receipt, reorder the lane or hand one candidate
+// another's turn. Each record is mapped back to its revision, so a save
+// against it stays exact. A record that cannot be read or parsed may be a
+// position or a receipt nobody can see, so the scan fails closed — the
+// caller names the pass in its errors. Caller holds the project lock.
+func scanDecisions(ctx context.Context, pr p.Project, what string) ([]decision, error) {
 	out, err := git(ctx, pr.Path, nil, "for-each-ref", "--format=%(objectname)", "refs/clickvibe/decisions/")
 	if err != nil {
-		return nil, fmt.Errorf("merge queue: %w", err)
+		return nil, fmt.Errorf("%s: %w", what, err)
 	}
 	shas := strings.Fields(out)
 	if len(shas) == 0 {
@@ -134,21 +133,36 @@ func laneEntries(ctx context.Context, pr p.Project) ([]laneRef, error) {
 	shas = unique
 	blobs, err := readBlobs(ctx, pr.Path, shas)
 	if err != nil {
-		return nil, fmt.Errorf("merge queue: %w", err)
+		return nil, fmt.Errorf("%s: %w", what, err)
 	}
 	if len(blobs) != len(shas) {
-		return nil, errors.New("merge queue: a decision record could not be read; the lane refuses to advance over an unreadable position")
+		return nil, fmt.Errorf("%s: a decision record could not be read; the scan refuses to advance over an unreadable position", what)
 	}
-	var lane []laneRef
+	var records []decision
 	for sha, blob := range blobs {
 		var d decision
 		if err := json.Unmarshal([]byte(blob), &d); err != nil {
-			return nil, fmt.Errorf("merge queue: decision record %s is unreadable: %w", sha[:8], err)
+			return nil, fmt.Errorf("%s: decision record %s is unreadable: %w", what, sha[:8], err)
 		}
+		d.revision = sha
+		records = append(records, d)
+	}
+	return records, nil
+}
+
+// laneEntries rebuilds the project's lane from the decision refs alone. A
+// record without a lane slot, or with a slot that names no issue, holds no
+// position. Caller holds the project lock.
+func laneEntries(ctx context.Context, pr p.Project) ([]laneRef, error) {
+	records, err := scanDecisions(ctx, pr, "merge queue")
+	if err != nil {
+		return nil, err
+	}
+	var lane []laneRef
+	for _, d := range records {
 		if d.Lane == nil || d.Lane.Issue == "" {
 			continue
 		}
-		d.revision = sha
 		lane = append(lane, laneRef{id: d.Lane.Issue, seq: d.Seq, d: d})
 	}
 	sort.SliceStable(lane, func(a, b int) bool { return lane[a].seq < lane[b].seq })
@@ -204,6 +218,36 @@ func cutBatchObject(out string) (header, body, tail string, ok bool) {
 // laneScan returns the project's lane in merge order.
 func (s *Server) laneScan(ctx context.Context, pr p.Project) ([]laneRef, error) {
 	return laneEntries(ctx, pr)
+}
+
+// receiptEntry is one decision record with an unresolved delivery write
+// receipt, mapped back to its issue through the record's own issue field.
+type receiptEntry struct {
+	id string
+	d  decision
+}
+
+// receiptEntries scans the decision refs for records whose delivery still
+// carries a pending write receipt. It exists for the receipts the host's
+// issue list can no longer serve — a close that removed the issue, a
+// capped or filtered list — so a receipt never strands behind a missing
+// list entry. The scan shares the lane's traversal and fails closed like
+// it: an unreadable record may hide a receipt, so the pass stops instead
+// of skipping it.
+func receiptEntries(ctx context.Context, pr p.Project) ([]receiptEntry, error) {
+	records, err := scanDecisions(ctx, pr, "delivery receipts")
+	if err != nil {
+		return nil, err
+	}
+	var entries []receiptEntry
+	for _, d := range records {
+		x := d.Delivery
+		if x == nil || x.Issue == "" || x.Pending == "" || d.Hold == "paused" || d.Hold == "cancelled" {
+			continue
+		}
+		entries = append(entries, receiptEntry{id: x.Issue, d: d})
+	}
+	return entries, nil
 }
 
 // laneEnsureSeq assigns the merge-order number when a candidate actually
@@ -335,6 +379,10 @@ func (s *Server) parkCandidate(ctx context.Context, pr p.Project, i p.Issue, d *
 	d.Delivery = nil
 	d.Hold = "queue"
 	d.Detail = "已进入合并队列：" + d.Lane.Note
+	// The park is a queue position, not a failure wait: any armed wait
+	// described an interrupted step that no longer exists, and a stale one
+	// would mask the queue state or gate the turn on an old schedule.
+	d.Wait = nil
 	return d.save(ctx, pr, i.ID)
 }
 
@@ -387,16 +435,22 @@ func (s *Server) parkDelivery(ctx context.Context, pr p.Project, i p.Issue, d *d
 	d.Lane = slot
 	d.Hold = "queue"
 	d.Detail = "已进入合并队列：" + note
+	// The park is a queue position, not a failure wait: any armed wait
+	// described an interrupted step that no longer exists, and a stale one
+	// would mask the queue state or gate the turn on an old schedule.
+	d.Wait = nil
 	return d.save(ctx, pr, i.ID)
 }
 
 // queueWithdraw returns a lane candidate to the Lead with its round facts
 // kept in the handoff, releases the position and lets the next claim
 // re-integrate through a real team round. A queue return never reuses the
-// expired approval.
+// expired approval, and the spent wait goes with it: a deterministic
+// return must be visible as what it is, never masked as an automatic wait.
 func (s *Server) queueWithdraw(ctx context.Context, pr p.Project, i p.Issue, d *decision, reason string) error {
 	laneHandoff(d, reason)
 	d.Delivery = nil
+	d.Wait = nil
 	laneClear(d)
 	d.Hold = ""
 	d.Detail = reason
@@ -421,7 +475,7 @@ func (s *Server) laneResolveDelivered(ctx context.Context, pr p.Project, i p.Iss
 		// The remote PR identity was verified against the parked candidate;
 		// the recorded round rebuilds the delivery the merge completed — with
 		// the exact candidate facts, policy and derivation chain the lane held.
-		replacement := &delivery{Policy: slot.Policy, Review: slot.Review, Summary: slot.Summary, IssueTitle: slot.Title, IssueBody: slot.Body, Queue: slot.Queue}
+		replacement := &delivery{Issue: i.ID, Policy: slot.Policy, Review: slot.Review, Summary: slot.Summary, IssueTitle: slot.Title, IssueBody: slot.Body, Queue: slot.Queue}
 		replacement.PR = p.PR{Branch: slot.Branch, Head: slot.Head, Base: slot.Base}
 		if replacement.Policy == "" {
 			replacement.Policy = policy(pr)

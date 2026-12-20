@@ -235,6 +235,12 @@ func (t *team) finishApproval(ctx context.Context, wt, cand string, rec protocol
 	// gate never marks the comments as read; the next Lead turn does.
 	fresh, err := t.humanUpdated(ctx)
 	if err != nil {
+		if protocol.IsTransient(err) {
+			// The shared wait decision already fired (humanUpdated marks
+			// it); unwinding with the typed error lets the run convert
+			// without recording a failure for an auto-wait.
+			return protocol.Result{}, false, err
+		}
 		return protocol.Result{}, false, t.failf(ctx, "lead", "read comments: %s", protocol.Diagnostic(err.Error()))
 	}
 	if fresh {

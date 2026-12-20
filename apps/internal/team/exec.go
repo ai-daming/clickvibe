@@ -64,11 +64,24 @@ func runCommandNotify(ctx context.Context, argv []string, dir, stdin string, env
 		if ee, ok := err.(*exec.ExitError); ok {
 			ee.Stderr = bounded.bytes()
 		}
-		cause := oneLine(err.Error())
-		if ee, ok := err.(*exec.ExitError); ok && len(ee.Stderr) > 0 {
-			cause = oneLine(cause + ": " + string(ee.Stderr))
+		// The classification reads the command's real cause before any
+		// bounding, and the kept cause carries the tail of it: oneLine
+		// flattens the line, and a rate-limit wording usually sits at the
+		// very end of a long failure log — a head truncation would keep
+		// exactly the padding and lose the fragment that decides.
+		causeSource := err.Error()
+		if len(bounded.bytes()) > 0 {
+			causeSource += "\n" + string(bounded.bytes())
 		}
-		return stdout.String(), fmt.Errorf("%s: %s", filepath.Base(argv[0]), redactSecrets(cause))
+		e := fmt.Errorf("%s: %s", filepath.Base(argv[0]), redactSecrets(tailLine(causeSource)))
+		// One judgment over the combined real cause, never per-fragment
+		// or-merging: a refusal in either side outranks a retryable
+		// fragment in the other. Only the stderr the tool itself printed
+		// may claim a rate limit or an outage, never any downstream text.
+		if protocol.TransientWording(causeSource) {
+			return stdout.String(), &transientCommand{err: e}
+		}
+		return stdout.String(), e
 	}
 	return stdout.String(), nil
 }
@@ -194,6 +207,23 @@ func oneLine(s string) string {
 		return r
 	}, s)
 	return bound(s)
+}
+
+// tailLine flattens s to one line and keeps its LAST textBound bytes: a
+// long failure log's root cause sits at the end, so the kept cause carries
+// the tail and marks what was dropped, never just the head. The bound
+// stays the same memory bound as bound's.
+func tailLine(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == '\t' {
+			return ' '
+		}
+		return r
+	}, s)
+	if len(s) > textBound {
+		return "…[truncated]" + s[len(s)-textBound:]
+	}
+	return s
 }
 
 func bound(s string) string {

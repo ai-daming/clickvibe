@@ -3,6 +3,7 @@ package server
 import (
 	"strings"
 	"testing"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -22,6 +23,10 @@ func TestPolicyRefreshWhileWaiting(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	// The pending wait's first retry backs off a positive interval like
+	// every wait; the restarted clock moves to it.
+	real := s.now
+	changed.now = func() time.Time { return real().Add(waitBackoff(1, "checks") + time.Minute) }
 	if got, e := changed.Claim(t.Context()); e != nil || got.Claim != "" || f.merges != 0 {
 		t.Fatal(e, got, f.merges)
 	}

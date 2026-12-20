@@ -143,12 +143,17 @@ type memSink struct {
 	onBoard      func(protocol.BoardRequest) ([]protocol.Post, error) // optional hook for board reads and posts
 	onRead       func(n int)                                          // optional hook on each Comments read
 	reads        int
-	readCanceled bool // if true, Comments returns context.Canceled (simulates the channel going away after a question)
+	readCalls    int   // every Comments read, counted
+	readCanceled bool  // if true, Comments returns context.Canceled (simulates the channel going away after a question)
+	readErr      error // if set, Comments returns it (typed transient or plain)
+	readErrFrom  int   // if >0, readErr applies from this 1-based Comments read on; earlier reads succeed
 	// issue is served as the platform's current issue state; nil (the
 	// default) reports the state unavailable so runs without a fixture skip
 	// their version checks.
-	issue    *protocol.Issue
-	issueErr error
+	issue        *protocol.Issue
+	issueErr     error
+	issueErrFrom int // if >0, issueErr applies from this 1-based Issue read on; earlier reads keep the default behaviour
+	issueReads   int
 }
 
 // Spec records the Lead's implementation plan on the claim together with
@@ -185,11 +190,18 @@ func (s *memSink) Base(ctx context.Context) (string, error) {
 }
 
 // Issue serves the platform's current issue state for the Team's version
-// checks. The default reports the state unavailable.
+// checks. The default reports the state unavailable; issueErrFrom lets a
+// fixture fail only from a chosen read on, so the loop-top read and a
+// later gate read can be exercised separately.
 func (s *memSink) Issue(_ context.Context) (protocol.Issue, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.issueErr != nil {
+	if s.issueErrFrom > 0 {
+		s.issueReads++
+		if s.issueReads >= s.issueErrFrom && s.issueErr != nil {
+			return protocol.Issue{}, s.issueErr
+		}
+	} else if s.issueErr != nil {
 		return protocol.Issue{}, s.issueErr
 	}
 	if s.issue == nil {

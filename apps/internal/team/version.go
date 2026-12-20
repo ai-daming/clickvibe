@@ -34,6 +34,11 @@ func (t *team) observeIssue(ctx context.Context) (bool, error) {
 		if errors.Is(err, protocol.ErrIssueUnavailable) {
 			return false, nil
 		}
+		if protocol.IsTransient(err) {
+			// The Server's own transient signal: the shared set-once wait
+			// decision, so every caller of this read converts the same way.
+			t.markExtReadWait(err)
+		}
 		return false, err
 	}
 	t.mu.Lock()

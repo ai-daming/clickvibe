@@ -285,6 +285,41 @@ type Handoff struct {
 	// from masquerading as facts of the reviewed commit — and never
 	// authorizes anything.
 	Queue *QueueDerivation `json:"queue,omitempty"`
+	// CI is the structured, secret-redacted hosted-CI failure diagnosis of
+	// the exact candidate whose checks failed. It tells the next Lead which
+	// required jobs failed and what their bounded root-cause tails show; it
+	// is machine evidence bound to CI.Head and never an authorization.
+	CI *CIDiagnosis `json:"ci,omitempty"`
+}
+
+// CIDiagnosis is the platform-neutral shape of a hosted-CI failure
+// diagnosis. Head is the exact candidate the failed checks ran on — a
+// diagnosis naming another head is stale evidence, never presented.
+// Note carries a bounded, redacted fetch limitation when the evidence is
+// incomplete, so a diagnosis without logs still names what is known.
+type CIDiagnosis struct {
+	Head   string      `json:"head"`
+	Failed []CIFailure `json:"failed,omitempty"`
+	Note   string      `json:"note,omitempty"`
+}
+
+// CIFailure names one failed required check with what is known about it.
+// Cause is the platform-neutral known reason; Log is the bounded,
+// secret-redacted tail of the failure evidence, empty when it could not
+// be fetched.
+type CIFailure struct {
+	Job   string `json:"job"`
+	Cause string `json:"cause,omitempty"`
+	Log   string `json:"log,omitempty"`
+}
+
+// CIDiagnoser is implemented by hosts that can diagnose a hosted-CI
+// failure on one exact candidate. It is a read-only capability: every
+// call only reads remote state under a bounded timeout, and a failed
+// fetch returns a diagnosis that keeps what is already known instead of
+// blocking the caller. Hosts without hosted CI do not implement it.
+type CIDiagnoser interface {
+	CIDiag(ctx context.Context, pr PR) (CIDiagnosis, error)
 }
 
 // QueueDerivation names one merge-queue synthesis: the reviewed origin
@@ -394,7 +429,7 @@ func RunSession(claim string) string {
 }
 
 type Result struct {
-	Status         string `json:"status"` // ready, needs_input, failed, no_changes
+	Status         string `json:"status"` // ready, needs_input, failed, no_changes, wait
 	Summary        string `json:"summary"`
 	Head           string `json:"head,omitempty"`
 	Review         Review `json:"review,omitempty"`

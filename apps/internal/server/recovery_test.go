@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -51,6 +52,10 @@ func TestHostedCheckRetryIsNotASecondAttempt(t *testing.T) {
 		t.Fatal(e, j)
 	}
 	gate.state = ""
+	// The pending wait armed its next automatic retry; the simulated clock
+	// moves to it. Nothing else changes.
+	real := s.now
+	s.now = func() time.Time { return real().Add(time.Minute) }
 	if j, e := s.Claim(t.Context()); e != nil || j.Claim != "" {
 		t.Fatal(e, j)
 	}
@@ -91,8 +96,17 @@ func TestApprovalCardFollowsDeferredChecks(t *testing.T) {
 				}
 				messages <- c
 			})
-			for _, state := range []string{"pending", verdict} {
+			bump := func(d time.Duration) {
+				real := s.now
+				s.now = func() time.Time { return real().Add(d) }
+			}
+			for i, state := range []string{"pending", verdict} {
 				gate.state = state
+				if i > 0 {
+					// The CI-pending wait armed its next automatic retry; the
+					// simulated clock moves to it. Nothing else changes.
+					bump(time.Minute)
+				}
 				if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
 					t.Fatal(err, job)
 				}
