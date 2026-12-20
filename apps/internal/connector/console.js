@@ -634,6 +634,40 @@ function renderConv() {
     appendMessage(msgs, m, c.id, inDraft);
   });
   renderDraft(c, preview);
+  renderStart(c);
+}
+// 「开始开发」按钮只在当前轮次收敛标记仍有效时出现：会话未建单、
+// 最新一条消息是本轮回复，且会话携带未过期的 dev_round 令牌。
+function renderStart(c) {
+  var list = c.messages || [];
+  var last = list[list.length - 1];
+  if (c.issue_id || !c.dev_round || !last || (last.role !== 'assistant' && last.role !== 'server')) return;
+  var box = $('conv-draftbox');
+  var tip = document.createElement('div'); tip.className = 'kv';
+  tip.textContent = '需求看起来已经清楚了，点击「开始开发」即整理契约并创建 Issue。';
+  box.appendChild(tip);
+  var btn = actionButton('开始开发', 'primary', function() { doStart(c); });
+  btn.dataset.startBtn = '1';
+  box.appendChild(btn);
+}
+function setStartBusy(disabled) {
+  var btns = $('conv-draftbox').querySelectorAll('button[data-start-btn]');
+  for (var i = 0; i < btns.length; i++) btns[i].disabled = disabled;
+}
+function doStart(c) {
+  clearBanner('talk-banner');
+  setStartBusy(true);
+  api('/api/conversations/start', {body: {conversation_id: c.id, round: c.dev_round}}).then(function(r) {
+    if (r.item && r.item.issue && r.item.issue.id) {
+      banner('talk-banner','ok','已建单 #' + r.item.issue.id + '，进入开发流程');
+    } else {
+      banner('talk-banner','ok', r.reply || '已受理');
+    }
+    openConv(c.id, true);
+  }).catch(function(e){
+    banner('talk-banner','error', e.message);
+    openConv(c.id, true);
+  });
 }
 function renderDraft(c, d) {
   var box = $('conv-draftbox'); box.textContent = '';

@@ -18,7 +18,7 @@ var sourceTools = []modeltools.Definition{
 }
 
 func discussionTools(ctx context.Context, capture *proposal, open func(context.Context) (protocol.Source, error)) modeltools.Handler {
-	h := modeltools.Handler{Definitions: []modeltools.Definition{draftTool, createTool}, Call: capture.call}
+	h := modeltools.Handler{Definitions: []modeltools.Definition{draftTool, createTool, readyTool}, Call: capture.call}
 	return projectTools(ctx, h, open)
 }
 func projectTools(ctx context.Context, h modeltools.Handler, open func(context.Context) (protocol.Source, error)) modeltools.Handler {

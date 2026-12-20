@@ -36,8 +36,11 @@ type cardBind struct {
 	Status  string `json:"status"`
 	Head    string `json:"head,omitempty"`
 	Digest  string `json:"digest,omitempty"`
-	Action  string `json:"action"`
-	Sig     string `json:"sig,omitempty"`
+	// Round binds a pre-issue「开始开发」button to the exact discussion
+	// round that showed it; a stale token is refused at run time.
+	Round  string `json:"round,omitempty"`
+	Action string `json:"action"`
+	Sig    string `json:"sig,omitempty"`
 }
 
 func (b cardBind) signed(secret string) cardBind {
@@ -199,6 +202,28 @@ func (h *feishuHub) proposalCard(item protocol.Item, root string) map[string]any
 	}
 }
 
+// startCard renders the discussion-converged「开始开发」card: a short human
+// summary line and one signed button bound to the exact round token. There
+// is no form — only the original proposer's click authorizes the create.
+func (h *feishuHub) startCard(root, round string) map[string]any {
+	bind := cardBind{App: h.cfg.AppID, Project: h.cfg.Project, Root: root, Round: round, Action: "start"}.signed(h.cfg.AppSecret)
+	return map[string]any{
+		"schema": "2.0",
+		"config": map[string]any{"update_multi": true},
+		"header": map[string]any{
+			"title":    map[string]any{"tag": "plain_text", "content": "需求讨论已收敛"},
+			"template": "green",
+		},
+		"body": map[string]any{"elements": []any{
+			map[string]any{"tag": "markdown", "content": "需求范围看起来已经清楚了。点击下方按钮，我会整理当前讨论并创建 Issue 开始开发；若继续补充需求，此按钮即失效。"},
+			map[string]any{"tag": "action_group", "elements": []any{
+				cardButton("start_dev_btn", "开始开发", bind, false),
+			}},
+			map[string]any{"tag": "markdown", "content": "若卡片未启用，请到 Web Console 该会话操作。"},
+		}},
+	}
+}
+
 // cardButton renders one button; a form submit button sets form_action_type.
 func cardButton(name, label string, v cardBind, formSubmit bool) map[string]any {
 	b := map[string]any{
@@ -225,7 +250,8 @@ func parseCardAction(v, form map[string]interface{}) (cardBind, string) {
 		return cardBind{}, ""
 	}
 	b := cardBind{App: str(v, "app"), Project: str(v, "project"), Issue: str(v, "issue"), Root: str(v, "root"),
-		Status: str(v, "status"), Head: str(v, "head"), Digest: str(v, "digest"), Action: str(v, "action"), Sig: str(v, "sig")}
+		Status: str(v, "status"), Head: str(v, "head"), Digest: str(v, "digest"), Round: str(v, "round"),
+		Action: str(v, "action"), Sig: str(v, "sig")}
 	text := ""
 	if b.Action == "reply" {
 		text = str(form, "feedback")
@@ -242,8 +268,18 @@ func cardToast(kind, content string) *larkcallback.CardActionTriggerResponse {
 // and the same original-topic binding for every action (approve additionally
 // needs the group approval list; resume and reply the original proposer).
 func (h *feishuHub) reject(openID, chat string, b cardBind, text string) string {
-	if !b.verify(h.cfg.AppSecret) || b.App != h.cfg.AppID || b.Project != h.cfg.Project || b.Issue == "" ||
-		!validFsID(b.Root) || !cardAllowed(b.Status, b.Action) || b.Action == "reply" && b.Status == "approval" && b.Head == "" {
+	if !b.verify(h.cfg.AppSecret) || b.App != h.cfg.AppID || b.Project != h.cfg.Project ||
+		!validFsID(b.Root) || b.Action == "" {
+		return "卡片数据校验失败，请使用最新卡片"
+	}
+	// A start button is pre-issue: it carries a round token instead of an
+	// issue number and status, and only the original proposer may click it.
+	if b.Action == "start" {
+		if b.Issue != "" || b.Status != "" || b.Head != "" || b.Digest != "" || b.Round == "" {
+			return "卡片数据校验失败，请使用最新卡片"
+		}
+	} else if b.Issue == "" || !cardAllowed(b.Status, b.Action) ||
+		b.Action == "reply" && b.Status == "approval" && b.Head == "" {
 		return "卡片数据校验失败，请使用最新卡片"
 	}
 	if !h.allowedUser(openID) {
@@ -309,16 +345,20 @@ func (h *feishuHub) handleCardAction(ev *larkcallback.CardActionTriggerEvent) *l
 	}
 	resp := cardToast("success", "已受理，正在校验工单状态并执行")
 	resp.Card = &larkcallback.Card{Type: "raw", Data: processingCard(b)}
-	go h.runCardAction(b, text, hd.EventID, msgID)
+	go h.runCardAction(b, text, hd.EventID, msgID, openID, chat)
 	return resp
 }
 
 // runCardAction re-reads the item, refuses a stale card, and only then
 // performs one explicit desk action with the expected status bound; the
 // server re-checks both at write time. All outcomes update the same card.
-func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID string) {
+func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat string) {
 	ctx, cancel := context.WithTimeout(context.Background(), fsCardTimeout)
 	defer cancel()
+	if b.Action == "start" {
+		h.runStartAction(b, openID, chat, ctx, msgID, eventID)
+		return
+	}
 	fail := func(title, body string) {
 		h.updateCard(b, msgID, eventID, cardResult{title: title, body: body + " " + cardGuidance, color: "red"})
 	}
@@ -390,6 +430,55 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID string) {
 		}
 	}
 	h.updateCard(b, msgID, eventID, cardResult{title: "#" + b.Issue + " " + done, body: "请在原话题查看后续进展。", color: "green"})
+}
+
+// runStartAction executes one explicitly authorized「开始开发」click: it
+// re-locates the still-unbound discussion conversation for the original
+// proposer and delegates to the engine, which re-checks the proposer, the
+// round token and every create guard inside its lock.
+func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.Context, msgID, eventID string) {
+	fail := func(title, body string) {
+		// No issue was created, so the ticket-progress guidance would
+		// mislead. The original card's buttons are already replaced and its
+		// message id is consumed by dedup, so the only real recovery is the
+		// existing flow: continue the conversation in the original topic and
+		// click a fresh「开始开发」entry on a newly delivered card.
+		h.updateCard(b, msgID, eventID, cardResult{title: title,
+			body:  body + " 本次未创建 Issue，工单无变化；本卡片的按钮已失效，请在本话题继续发送消息，讨论收敛后会收到新的「开始开发」入口。",
+			color: "red"})
+	}
+	user := fsIdentity(fsChatGrp, chat, b.Root, openID)
+	h.eng.mu.Lock()
+	id, owner := "", ""
+	for _, c := range h.eng.st.st.Convs {
+		if c.Kind == "feishu" && c.Root == b.Root && !c.Reused && c.Project == h.cfg.Project && c.IssueID == "" &&
+			(c.User == user || c.User == fsIdentity(fsChatP2P, chat, b.Root, openID)) {
+			id, owner = c.ID, c.User
+			break
+		}
+	}
+	h.eng.mu.Unlock()
+	if id == "" {
+		fail("开工入口未执行", "未找到仍有效的需求讨论会话，请继续发送消息后再试。")
+		return
+	}
+	// The contract round runs the model: it needs the discussion budget,
+	// not the short desk-action one.
+	long, cancel := context.WithTimeout(context.Background(), h.eng.cfg.timeout()+2*time.Minute)
+	defer cancel()
+	turn, err := h.eng.StartDevelopment(long, owner, id, b.Round)
+	if err != nil {
+		fail("开工入口未执行", errMessage(err, h.secrets))
+		return
+	}
+	if turn.Item != nil {
+		h.updateCard(b, msgID, eventID, cardResult{title: "已建单 #" + turn.Item.Issue.ID + "，开始开发",
+			body: clipRunes(turn.Reply, 600), color: "green"})
+		return
+	}
+	// The create was refused by an existing guard (duplicates awaiting
+	// confirmation, already-bound issue): the reply carries the next step.
+	h.updateCard(b, msgID, eventID, cardResult{title: "尚未创建 Issue", body: clipRunes(turn.Reply, 900), color: "orange"})
 }
 
 // cardNotice reports one outcome in the original topic under its own timeout.

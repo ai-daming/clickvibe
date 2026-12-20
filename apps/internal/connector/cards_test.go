@@ -20,12 +20,14 @@ import (
 // cardFake is a fake Feishu endpoint capturing interactive cards and notices.
 type cardPost struct {
 	uuid, root, cardRaw string
+	msgID               string // the platform-assigned message id of this delivered card
 }
 
 type cardFake struct {
 	mu         sync.Mutex
 	fail       bool
 	patchFail  bool
+	sent       int // delivered message counter for platform-assigned ids
 	patches    chan cardPost
 	replyRoots chan string
 	cards      chan cardPost
@@ -55,6 +57,10 @@ func (f *cardFake) server(t *testing.T) *httptest.Server {
 		}
 		f.mu.Lock()
 		fail := f.fail
+		f.sent++
+		// The platform assigns a fresh message id to every delivered message;
+		// a retry after a failure must ride on a card that was really sent.
+		msgID := fmt.Sprintf("om_card%d", f.sent)
 		f.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		if fail {
@@ -63,7 +69,7 @@ func (f *cardFake) server(t *testing.T) *httptest.Server {
 			return
 		}
 		if req.MsgType == "interactive" {
-			f.cards <- cardPost{uuid: req.UUID, root: strings.Split(strings.Trim(r.URL.Path, "/"), "/")[4], cardRaw: req.Content}
+			f.cards <- cardPost{uuid: req.UUID, root: strings.Split(strings.Trim(r.URL.Path, "/"), "/")[4], cardRaw: req.Content, msgID: msgID}
 		} else {
 			var obj struct {
 				Text string `json:"text"`
@@ -74,7 +80,7 @@ func (f *cardFake) server(t *testing.T) *httptest.Server {
 			f.replyRoots <- strings.Split(strings.Trim(r.URL.Path, "/"), "/")[4]
 			f.replies <- obj.Text
 		}
-		fmt.Fprint(w, `{"code":0,"data":{"message_id":"om_card"}}`)
+		fmt.Fprintf(w, `{"code":0,"data":{"message_id":%q}}`, msgID)
 	})
 	mux.HandleFunc("PATCH /open-apis/im/v1/messages/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
