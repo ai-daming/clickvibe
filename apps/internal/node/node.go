@@ -28,7 +28,15 @@ type Config struct {
 	// SweepAfterSeconds is the grace bound before a claim directory whose
 	// spool lock is free is reclaimed; zero keeps the safe default and a
 	// negative value is rejected at load.
-	SweepAfterSeconds int      `json:"sweep_after_seconds,omitempty"`
+	SweepAfterSeconds int `json:"sweep_after_seconds,omitempty"`
+	// GoBuildCache is the absolute path of this installation's managed Go
+	// build cache; empty keeps the install default under ~/.local/clickvibe/.
+	// GoCacheMaxMB and GoCacheRetainDays bound the cache's capacity target
+	// (default 10 GB) and retention (default 14 days); negatives are
+	// rejected at load.
+	GoBuildCache      string   `json:"go_build_cache,omitempty"`
+	GoCacheMaxMB      int      `json:"go_build_cache_max_mb,omitempty"`
+	GoCacheRetainDays int      `json:"go_build_cache_retain_days,omitempty"`
 	Models            p.Models `json:"models"`
 }
 type RunTeam func(context.Context, p.Job, p.Models, string, p.Sink) (p.Result, error)
@@ -66,6 +74,17 @@ func (c *Config) Validate() error {
 	}
 	if c.SweepAfterSeconds < 0 {
 		return errors.New("sweep_after_seconds must not be negative")
+	}
+	if c.GoCacheMaxMB < 0 {
+		return errors.New("go_build_cache_max_mb must not be negative")
+	}
+	if c.GoCacheRetainDays < 0 {
+		return errors.New("go_build_cache_retain_days must not be negative")
+	}
+	if c.GoBuildCache != "" {
+		if p2 := filepath.Clean(c.GoBuildCache); !filepath.IsAbs(p2) {
+			return errors.New("go_build_cache must be an absolute path")
+		}
 	}
 	// A role needs a runnable command: its own configured one, or the model
 	// of the specialist bound to it. Both resolve through Models.Command.
@@ -113,6 +132,8 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 	if err := c.Validate(); err != nil {
 		return err
 	}
+	// The cache path is applied per run in Execute, never to the whole
+	// process environment.
 	guard, err := Lock(filepath.Join(c.Runtime, "runner.lock"))
 	if err != nil {
 		return fmt.Errorf("runner already running: %w", err)
@@ -144,6 +165,12 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 					defer sweeping.Store(false)
 					sweepRuntime(c, time.Now(), func(msg string) {
 						logger.Info("sweep", "detail", msg)
+					})
+					// The cache trim runs beside the claim loop like the
+					// claim sweep, under the lease and never blocking a
+					// claim; an active team's shared lease skips it.
+					trimGoBuildCache(c, time.Now(), func(msg string) {
+						log.Printf("gocache: %s", msg)
 					})
 				}()
 			}
@@ -331,6 +358,10 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 	defer owner.Close()
 	work, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// The managed build cache travels with the run context, so Serve never
+	// mutates the process environment and every flow of this installation
+	// resolves the same cache as the runner's trim.
+	work = withCacheContext(work, c)
 	go func() {
 		last := time.Now()
 		ticker := time.NewTicker(12 * time.Second)

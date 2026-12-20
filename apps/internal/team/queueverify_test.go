@@ -12,8 +12,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
+	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	protocol "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -67,6 +69,11 @@ func queueJob(t *testing.T, repo, branch, head, candBase, tip string) protocol.J
 
 func TestQueueVerifySynthesizesChecksAndImportsWithoutMovingRefs(t *testing.T) {
 	repo := initRepo(t)
+	// initRepo isolates the environment at a fresh GOCACHE: that would
+	// send this verification down the inherited, unmanaged path. This
+	// serial case must exercise the managed cache, so the ambient
+	// GOCACHE is cleared and the context-carried cache below is used.
+	t.Setenv("GOCACHE", "")
 	candBase := gitOut2(t, repo, "rev-parse", "main")
 	newCandidateBranch(t, repo, "clickvibe/t1")
 	cand := commitFile(t, repo, "clickvibe/t1", "cand.txt", "candidate\n", "candidate")
@@ -74,13 +81,32 @@ func TestQueueVerifySynthesizesChecksAndImportsWithoutMovingRefs(t *testing.T) {
 	branch := "clickvibe/t1"
 	j := queueJob(t, repo, branch, cand, candBase, main)
 	j.Project.Checks = [][]string{{"sh", "-c", "test -f cand.txt && test -f par.txt"}}
-	res, err := QueueVerify(t.Context(), j, protocol.Models{}, t.TempDir(), &memSink{repo: repo})
+	// The managed build cache reaches the queue verification through the
+	// same run context as a team round, and its shared lease is released
+	// once the verification ends, so the runner's trim can proceed.
+	cache := filepath.Join(t.TempDir(), "go-cache")
+	l := gocache.Layout{Path: cache, Managed: true}
+	if err := l.Ensure(); err != nil {
+		t.Fatal(err)
+	}
+	res, err := QueueVerify(gocache.WithCache(t.Context(), cache), j, protocol.Models{}, t.TempDir(), &memSink{repo: repo})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if res.Status != "ready" || res.Head == "" || res.Head == cand {
 		t.Fatalf("the synthesized candidate must be a new commit: %+v", res)
 	}
+	// After the verification ends the cache lease must be released: an
+	// exclusive acquirer (the runner's trim) can take the lock again.
+	probe, err := os.OpenFile(filepath.Join(cache, gocache.LeaseName), os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	if err := syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("the queue verification must release its cache lease when it ends: %v", err)
+	}
+	syscall.Flock(int(probe.Fd()), syscall.LOCK_UN)
 	if parents := gitOut2(t, repo, "log", "--format=%P", "-1", res.Head); parents != main+" "+cand {
 		t.Fatalf("the synthesis merges the current tip with the candidate: %q", parents)
 	}

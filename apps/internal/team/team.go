@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -195,6 +196,10 @@ type team struct {
 	priorSpec  string          // plan recorded for an older issue version: context only
 	wts        []string
 	res        map[string]*workResult
+	cachePath  string         // managed build cache from the run context; empty keeps the team-local fallback
+	cacheMu    sync.Mutex     // guards the cache resolution and the lease against concurrent memberEnv calls
+	cacheLease *gocache.Lease // shared lease on the managed Go build cache, held for the team's lifetime
+	cacheIssue string         // redacted reason the managed cache was refused, "" while it serves
 	order      []string
 	seen       map[string]string // digested user comment ID -> text (Lead goroutine only)
 	adopted    []workResult      // integrated worker contributions, provenance kept
@@ -260,7 +265,8 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		job: job, models: models, dir: dir, sink: sink, repo: job.Project.Path,
 		session: session,
 		base:    job.Head, branch: branch,
-		members: map[string]*member{}, inbox: map[string][]msg{},
+		cachePath: gocache.FromContext(parent),
+		members:   map[string]*member{}, inbox: map[string][]msg{},
 		busy: map[string]bool{}, res: map[string]*workResult{},
 		skills: map[string][]skill{}, specs: map[string]boundWorker{}, rspecs: map[string]boundWorker{},
 		wake: make(chan struct{}, 1),
@@ -300,6 +306,7 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		}
 		<-bwDone    // the budget watcher exits once the budget context is cancelled
 		t.wg.Wait() // join running workers before cleanup
+		t.releaseCacheLease()
 		t.flushInboxes(context.Background())
 		t.cleanup(context.Background())
 		// Drop only the unchanged starting point that we created. A prior

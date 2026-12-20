@@ -1,0 +1,329 @@
+package team
+
+// Managed Go build cache integration: buildCache resolves the install's
+// dedicated cache delivered through the run context (never the process
+// environment), refuses a managed path that overlaps the repo or team
+// directory before writing any marker, holds a shared lease so the
+// runner's trim never overlaps a live team, releases the lease when the
+// run ends, and is safe under concurrent memberEnv calls. An inherited
+// GOCACHE keeps its original behaviour and is never adopted for cleanup.
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/ai-daming/clickvibe/apps/internal/gocache"
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+func TestBuildCacheContextPathIsManaged(t *testing.T) {
+	t.Setenv("GOCACHE", "") // serial test: isolate the ambient environment
+	cfgCache := filepath.Join(t.TempDir(), "go-cache")
+	tk := &team{dir: t.TempDir(), cachePath: cfgCache}
+	cache, err := tk.buildCache()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cache != cfgCache {
+		t.Fatalf("cache %s, want the configured %s", cache, cfgCache)
+	}
+	if _, err := os.Stat(filepath.Join(cache, gocache.Marker)); err != nil {
+		t.Fatalf("the configured cache must be marked as owned: %v", err)
+	}
+	if tk.cacheLease == nil {
+		t.Fatal("a managed cache must be leased by the team")
+	}
+	// The lease is real: an exclusive acquirer (the runner's trim) is
+	// blocked while the team holds it.
+	other, err := os.OpenFile(filepath.Join(cache, gocache.LeaseName), os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if err := syscall.Flock(int(other.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
+		syscall.Flock(int(other.Fd()), syscall.LOCK_UN)
+		t.Fatal("the team must hold a shared lease on the managed cache")
+	}
+}
+
+func TestBuildCacheTwoTeamsShareLease(t *testing.T) {
+	t.Setenv("GOCACHE", "") // serial test: isolate the ambient environment
+	cfgCache := filepath.Join(t.TempDir(), "go-cache")
+	first := &team{dir: t.TempDir(), cachePath: cfgCache}
+	second := &team{dir: t.TempDir(), cachePath: cfgCache}
+	a, err := first.buildCache()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := second.buildCache()
+	if err != nil {
+		t.Fatalf("a second team must share the cache lease: %v", err)
+	}
+	if a != b {
+		t.Fatalf("both teams must resolve the same cache: %s vs %s", a, b)
+	}
+}
+
+func TestBuildCacheInheritedEnvUntouched(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("GOCACHE", dir)
+	managed := filepath.Join(t.TempDir(), "managed")
+	tk := &team{dir: t.TempDir(), cachePath: managed}
+	cache, err := tk.buildCache()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cache != dir {
+		t.Fatalf("an inherited GOCACHE must keep its original behaviour: %s", cache)
+	}
+	if _, err := os.Stat(filepath.Join(dir, gocache.Marker)); err == nil {
+		t.Fatal("an inherited GOCACHE must never be marked as this install's cache")
+	}
+	// No lease is taken on an unmanaged cache, and the configured managed
+	// path is not created either: the environment wins outright.
+	if tk.cacheLease != nil {
+		t.Fatal("no lease belongs on an unmanaged cache")
+	}
+	if _, err := os.Stat(managed); err == nil {
+		t.Fatal("the managed path must not be created while GOCACHE is inherited")
+	}
+}
+
+func TestBuildCacheEmptyContextFallsBackTeamLocal(t *testing.T) {
+	t.Setenv("GOCACHE", "") // serial test: isolate the ambient environment
+	dir := t.TempDir()
+	tk := &team{dir: dir}
+	cache, err := tk.buildCache()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cache != filepath.Join(dir, "gocache") {
+		t.Fatalf("without a configured cache the team-local fallback must serve: %s", cache)
+	}
+	if tk.cacheLease != nil {
+		t.Fatal("no lease belongs on the team-local fallback")
+	}
+}
+
+func TestBuildCacheRefusesOverlapWithRepo(t *testing.T) {
+	t.Setenv("GOCACHE", "") // serial test: isolate the ambient environment
+	repo := t.TempDir()
+	dir := t.TempDir()
+	cfgCache := filepath.Join(repo, "cache", "go-build")
+	tk := &team{dir: dir, repo: repo, cachePath: cfgCache}
+	cache, err := tk.buildCache()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cache != filepath.Join(dir, "gocache") {
+		t.Fatalf("a managed cache overlapping the repo must fall back to the team-local cache, got %s", cache)
+	}
+	if _, err := os.Lstat(filepath.Join(cfgCache, gocache.Marker)); !os.IsNotExist(err) {
+		t.Fatal("no marker may be written into a path overlapping the repo")
+	}
+}
+
+func TestBuildCacheRefusesOverlapWithTeamDir(t *testing.T) {
+	t.Setenv("GOCACHE", "") // serial test: isolate the ambient environment
+	dir := t.TempDir()
+	cfgCache := filepath.Join(dir, "nested", "go-build")
+	tk := &team{dir: dir, cachePath: cfgCache}
+	cache, err := tk.buildCache()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cache != filepath.Join(dir, "gocache") {
+		t.Fatalf("a managed cache inside the team directory must fall back to its own gocache, got %s", cache)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "nested")); !os.IsNotExist(err) {
+		t.Fatal("nothing may be created at the overlapping managed path before validation")
+	}
+}
+
+func TestBuildCacheConcurrentIsStableAndLeasesOnce(t *testing.T) {
+	t.Setenv("GOCACHE", "") // serial test: isolate the ambient environment
+	cfgCache := filepath.Join(t.TempDir(), "go-cache")
+	tk := &team{dir: t.TempDir(), cachePath: cfgCache}
+	const n = 8
+	paths := make(chan string, n)
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		go func() {
+			p, err := tk.buildCache()
+			paths <- p
+			errs <- err
+		}()
+	}
+	for i := 0; i < n; i++ {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+		if got := <-paths; got != cfgCache {
+			t.Fatalf("concurrent buildCache must be stable: %s", got)
+		}
+	}
+	if tk.cacheLease == nil {
+		t.Fatal("the team must end up holding exactly one shared lease")
+	}
+}
+
+// TestRunReleasesCacheLease: while a run with a configured cache is alive
+// its shared lease blocks the runner's exclusive trim; after the run ends
+// the lease is released and the trim can proceed.
+func TestRunReleasesCacheLease(t *testing.T) {
+	cache := filepath.Join(t.TempDir(), "go-cache")
+	l := gocache.Layout{Path: cache, Managed: true}
+	if err := l.Ensure(); err != nil {
+		t.Fatal(err)
+	}
+	repo, bin, dir := parallelFixture(t)
+	j := baseJob(repo)
+	j.Base = headSHA(t, repo)
+	j.Head = commitTree(t, repo, j.Base, "empty resume")
+	target := commitTree(t, repo, j.Head, "target advance")
+	privateGitTestRun(t, repo, "update-ref", "refs/heads/main", target)
+	lead := fakeModelIn(t, bin, "lead", "", []string{`{"name":"cv_no_changes","arguments":{"summary":"done"}}`})
+	reads := 0
+	leaseHeld := false
+	sink := &memSink{repo: repo, readBase: func() (string, error) {
+		reads++
+		if reads == 1 {
+			return j.Base, nil
+		}
+		// The run is alive here: the runner's exclusive probe must be
+		// blocked by the team's shared lease.
+		probe, err := os.OpenFile(filepath.Join(cache, gocache.LeaseName), os.O_RDWR, 0o600)
+		if err != nil {
+			return "", err
+		}
+		defer probe.Close()
+		if err := syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			leaseHeld = true
+		} else {
+			syscall.Flock(int(probe.Fd()), syscall.LOCK_UN)
+		}
+		return target, nil
+	}}
+	models := p.Models{Lead: lead}
+	r, e := Run(gocache.WithCache(t.Context(), cache), j, models, dir, sink)
+	if e != nil || r.Status != "no_changes" {
+		t.Fatal(e, r)
+	}
+	if !leaseHeld {
+		t.Fatal("while the run was alive its shared lease must have blocked an exclusive trim")
+	}
+	// After the run ends the lease is released: the runner can trim again.
+	probe, err := os.OpenFile(filepath.Join(cache, gocache.LeaseName), os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	if err := syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("the run must release its cache lease when it ends: %v", err)
+	}
+	syscall.Flock(int(probe.Fd()), syscall.LOCK_UN)
+}
+
+// Without a configured cache in the context the run must serve from the
+// team-local fallback and never adopt an install-wide cache.
+func TestRunWithoutContextFallsBackTeamLocal(t *testing.T) {
+	repo, bin, dir := parallelFixture(t)
+	j := baseJob(repo)
+	j.Base = headSHA(t, repo)
+	j.Head = commitTree(t, repo, j.Base, "empty resume")
+	target := commitTree(t, repo, j.Head, "target advance")
+	privateGitTestRun(t, repo, "update-ref", "refs/heads/main", target)
+	lead := fakeModelIn(t, bin, "lead", "", []string{`{"name":"cv_no_changes","arguments":{"summary":"done"}}`})
+	reads := 0
+	sink := &memSink{repo: repo, readBase: func() (string, error) {
+		reads++
+		if reads == 1 {
+			return j.Base, nil
+		}
+		return target, nil
+	}}
+	r, e := Run(t.Context(), j, p.Models{Lead: lead}, dir, sink)
+	if e != nil || r.Status != "no_changes" {
+		t.Fatal(e, r)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "gocache")); err != nil {
+		t.Fatalf("the run must have used the team-local fallback: %v", err)
+	}
+}
+
+// If the shared lease cannot be acquired, the managed directory must not
+// be used unshielded: the team-local fallback serves instead.
+func TestBuildCacheLeaseFailureFallsBackTeamLocal(t *testing.T) {
+	t.Setenv("GOCACHE", "") // serial test: isolate the ambient environment
+	cfgCache := filepath.Join(t.TempDir(), "go-cache")
+	l := gocache.Layout{Path: cfgCache, Managed: true}
+	if err := l.Ensure(); err != nil {
+		t.Fatal(err)
+	}
+	// Hold the lease file open without locking does not block shared
+	// acquisition; make acquisition fail by breaking the lease file
+	// itself: an exclusive foreign lock is contention, which buildCache
+	// must treat as unusable and fall back rather than serve unshielded.
+	blocker, err := os.OpenFile(filepath.Join(cfgCache, gocache.LeaseName), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Close()
+	if err := syscall.Flock(int(blocker.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	tk := &team{dir: dir, cachePath: cfgCache}
+	cache, err := tk.buildCache()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cache != filepath.Join(dir, "gocache") {
+		t.Fatalf("a contended lease must fall back to the team-local cache, got %s", cache)
+	}
+	if tk.cacheLease != nil {
+		t.Fatal("no lease may be attributed to the fallback path")
+	}
+	if tk.cacheIssue == "" {
+		t.Fatal("a failed lease must be recorded, not silent")
+	}
+	if strings.Contains(tk.cacheIssue, cfgCache) {
+		t.Fatalf("the cache path must not leak into the record: %q", tk.cacheIssue)
+	}
+	syscall.Flock(int(blocker.Fd()), syscall.LOCK_UN)
+}
+
+// A managed cache Ensure refuses — a foreign, unmarked directory — must
+// not be a silent fallback: the reason is recorded redacted, without
+// disclosing the cache path, so operations can locate the blocked cache.
+func TestBuildCacheEnsureFailureRecordedRedacted(t *testing.T) {
+	t.Setenv("GOCACHE", "") // serial test: isolate the ambient environment
+	cfgCache := filepath.Join(t.TempDir(), "go-cache")
+	if err := os.MkdirAll(filepath.Join(cfgCache, "00"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgCache, "00", "data"), []byte("user data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	tk := &team{dir: dir, cachePath: cfgCache}
+	cache, err := tk.buildCache()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cache != filepath.Join(dir, "gocache") {
+		t.Fatalf("a refused cache must fall back to the team-local one, got %s", cache)
+	}
+	if tk.cacheIssue == "" {
+		t.Fatal("the refused Ensure must be recorded, not silent")
+	}
+	if strings.Contains(tk.cacheIssue, cfgCache) {
+		t.Fatalf("the cache path must not leak into the record: %q", tk.cacheIssue)
+	}
+	if _, err := os.Lstat(filepath.Join(cfgCache, gocache.Marker)); !os.IsNotExist(err) {
+		t.Fatal("no marker may be written into the foreign cache")
+	}
+}
