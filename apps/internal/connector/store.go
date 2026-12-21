@@ -82,8 +82,11 @@ type conversation struct {
 	// travels the ordinary reliable reply path.
 	IntakeCardID string `json:"intake_card_id,omitempty"`
 	// round is the live action stream of the current/last intake round.
-	// Runtime-only on purpose (see RoundState).
+	// Runtime-only on purpose (see RoundState). roundRef holds the client
+	// reference of a new conversation's first talk submission until the
+	// round opens; only the Web console supplies it.
 	round      *RoundState   `json:"-"`
+	roundRef   string        `json:"-"`
 	busy       bool          `json:"-"`
 	confirming chan struct{} `json:"-"`
 	Pending    *draft        `json:"pending,omitempty"`

@@ -29,30 +29,46 @@ const (
 	// Fixed safe phase names. Events from the model layer carry only these
 	// stages and bounded summaries (relative path, tool name); unknown
 	// phases collapse to the generic action phase instead of being trusted.
-	roundPhaseReadFile   = "read_file"
-	roundPhaseSearch     = "search"
-	roundPhaseAttachment = "read_attachment"
-	roundPhaseOrganize   = "organize"
-	roundPhaseCreate     = "create_issue"
-	roundPhaseAction     = "action"
+	// Fixed safe phase names, shared with the Intake transport's fixed
+	// summary table (one entry per real discussion tool). Events from the
+	// model layer carry only these stages and bounded summaries (relative
+	// path, tool name); unknown phases collapse to the generic action phase
+	// instead of being trusted.
+	roundPhaseViewFile    = "查看文件"
+	roundPhaseSearch      = "搜索代码"
+	roundPhaseReadFile    = "读取文件"
+	roundPhaseCode        = "查看代码"
+	roundPhaseAttachment  = "查看附件"
+	roundPhaseOrganizeAtt = "整理附件"
+	roundPhaseOrganize    = "整理需求"
+	roundPhaseCreate      = "创建工单"
+	roundPhaseAction      = "action"
 
 	maxRoundEvents       = 100
 	maxRoundSummaryRunes = 120
 	maxRoundPhaseRunes   = 40
+
+	// maxRoundRefRunes bounds the client-supplied first-round correlation
+	// reference (a random UUID on the Web console); anything longer or
+	// non-single-line is rejected, never guessed or clipped into a claim.
+	maxRoundRefRunes = 64
 )
 
 var roundPhases = map[string]bool{
-	roundPhaseReadFile:   true,
-	roundPhaseSearch:     true,
-	roundPhaseAttachment: true,
-	roundPhaseOrganize:   true,
-	roundPhaseCreate:     true,
-	roundPhaseAction:     true,
+	roundPhaseViewFile:    true,
+	roundPhaseSearch:      true,
+	roundPhaseReadFile:    true,
+	roundPhaseCode:        true,
+	roundPhaseAttachment:  true,
+	roundPhaseOrganizeAtt: true,
+	roundPhaseOrganize:    true,
+	roundPhaseCreate:      true,
+	roundPhaseAction:      true,
 }
 
 // RoundEvent is one sanitized step of the current round.
 type RoundEvent struct {
-	N       int       `json:"n"` // 1-based order within the round
+	Seq     int       `json:"seq"` // 1-based order within the round
 	Phase   string    `json:"phase"`
 	Summary string    `json:"summary"`
 	At      time.Time `json:"at"`
@@ -62,8 +78,14 @@ type RoundEvent struct {
 // Once State leaves running, late events are dropped engine-side; channels
 // never need to decide terminality themselves.
 type RoundState struct {
-	Seq       int64        `json:"seq"` // 1-based round counter per conversation
-	State     string       `json:"state"`
+	Seq   int64  `json:"seq"` // 1-based round counter per conversation
+	State string `json:"state"`
+	// Ref echoes the client_ref the Web console generated for this round's
+	// first talk submission. It exists only on a new conversation's first
+	// round: the console claims its own round by exact reference, never by
+	// project or start time, and matching an already terminal round is
+	// allowed so a short round is never missed.
+	Ref       string       `json:"ref,omitempty"`
 	Error     string       `json:"error,omitempty"` // failed only: one sanitized line
 	Events    []RoundEvent `json:"events,omitempty"`
 	StartedAt time.Time    `json:"started_at"`
@@ -87,7 +109,11 @@ func (e *Engine) beginRoundLocked(c *conversation) {
 	if c.round != nil {
 		seq = c.round.Seq + 1
 	}
-	c.round = &RoundState{Seq: seq, State: RoundRunning, StartedAt: e.st.now()}
+	// The client reference belongs to exactly one round: consume it here so
+	// a later round of the same conversation can never reclaim it.
+	ref := c.roundRef
+	c.roundRef = ""
+	c.round = &RoundState{Seq: seq, State: RoundRunning, Ref: ref, StartedAt: e.st.now()}
 	e.notifyRound(c)
 }
 
@@ -115,9 +141,9 @@ func (e *Engine) roundEvent(c *conversation, phase, summary string) {
 	}
 	n := 1
 	if len(r.Events) > 0 {
-		n = r.Events[len(r.Events)-1].N + 1
+		n = r.Events[len(r.Events)-1].Seq + 1
 	}
-	r.Events = append(r.Events, RoundEvent{N: n, Phase: phase, Summary: summary, At: e.st.now()})
+	r.Events = append(r.Events, RoundEvent{Seq: n, Phase: phase, Summary: summary, At: e.st.now()})
 	if len(r.Events) > maxRoundEvents {
 		r.Events = r.Events[len(r.Events)-maxRoundEvents:]
 	}

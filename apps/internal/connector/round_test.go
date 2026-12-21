@@ -69,11 +69,11 @@ func drainRound(t *testing.T, notes <-chan roundNote, convID, terminal string) [
 func TestRoundStreamOrderedEventsAndTerminal(t *testing.T) {
 	desk := newMockDesk()
 	fn := func(_ context.Context, _ dialog.Request, emit func(string, string)) (dialog.Response, error) {
-		emit("read_file", "apps/internal/connector/engine.go")
-		emit("search", "关键词 discuss")
-		emit("read_attachment", "需求截图.png")
-		emit("organize", "整理需求")
-		emit("create_issue", "demo")
+		emit("查看代码", "apps/internal/connector/engine.go")
+		emit("查看代码", "关键词 discuss")
+		emit("查看附件", "需求截图.png")
+		emit("整理需求", "整理需求")
+		emit("创建工单", "demo")
 		return dialog.Response{Question: "范围还有一点模糊。", Ready: false}, nil
 	}
 	e, notes := stubStreamEngine(t, desk, fn, "")
@@ -91,14 +91,14 @@ func TestRoundStreamOrderedEventsAndTerminal(t *testing.T) {
 		t.Fatalf("round view: %+v", r)
 	}
 	for i, ev := range r.Events {
-		if ev.N != i+1 || ev.At.IsZero() {
+		if ev.Seq != i+1 || ev.At.IsZero() {
 			t.Fatalf("event %d out of order or untimestamped: %+v", i, ev)
 		}
 	}
-	if r.Events[0].Phase != "read_file" || r.Events[0].Summary != "apps/internal/connector/engine.go" {
+	if r.Events[0].Phase != "查看代码" || r.Events[0].Summary != "apps/internal/connector/engine.go" {
 		t.Fatalf("first event wrong: %+v", r.Events[0])
 	}
-	if r.Events[4].Phase != "create_issue" {
+	if r.Events[4].Phase != "创建工单" {
 		t.Fatalf("last phase wrong: %+v", r.Events[4])
 	}
 	if !r.EndedAt.After(r.StartedAt) && r.EndedAt.Equal(r.StartedAt) && r.EndedAt.IsZero() {
@@ -179,7 +179,7 @@ func TestRoundTerminalNotOverwritten(t *testing.T) {
 func TestRoundFailurePath(t *testing.T) {
 	desk := newMockDesk()
 	fn := func(_ context.Context, _ dialog.Request, emit func(string, string)) (dialog.Response, error) {
-		emit("search", "查一半")
+		emit("查看代码", "查一半")
 		return dialog.Response{}, errors.New("upstream 挂了: Bearer abc123 泄漏\n第二行")
 	}
 	e, notes := stubStreamEngine(t, desk, fn, "")
@@ -218,8 +218,8 @@ func TestStartDevelopmentRoundStream(t *testing.T) {
 		start := q.Start
 		mu.Unlock()
 		if start {
-			emit("organize", "整理建单契约")
-			emit("create_issue", "demo")
+			emit("整理需求", "整理建单契约")
+			emit("创建工单", "demo")
 		}
 		return dialog.Response{Question: "范围清楚了吗？", Ready: true}, nil
 	}
@@ -240,7 +240,7 @@ func TestStartDevelopmentRoundStream(t *testing.T) {
 	drainRound(t, notes, turn.ConversationID, RoundDone)
 	v, _ := e.Conversation("alice", turn.ConversationID)
 	r := v.Round
-	if r.Seq != 2 || r.State != RoundDone || len(r.Events) != 2 || r.Events[1].Phase != "create_issue" {
+	if r.Seq != 2 || r.State != RoundDone || len(r.Events) != 2 || r.Events[1].Phase != "创建工单" {
 		t.Fatalf("start round stream: %+v", r)
 	}
 }
@@ -266,8 +266,8 @@ func TestRoundEventsBounded(t *testing.T) {
 	if len(evs) != maxRoundEvents {
 		t.Fatalf("kept %d events, want %d", len(evs), maxRoundEvents)
 	}
-	if evs[0].N != 31 || evs[len(evs)-1].N != maxRoundEvents+30 {
-		t.Fatalf("kept the wrong window: first N=%d last N=%d", evs[0].N, evs[len(evs)-1].N)
+	if evs[0].Seq != 31 || evs[len(evs)-1].Seq != maxRoundEvents+30 {
+		t.Fatalf("kept the wrong window: first seq=%d last seq=%d", evs[0].Seq, evs[len(evs)-1].Seq)
 	}
 }
 
@@ -337,7 +337,7 @@ func TestRoundNotPersistedAndCardFieldRoundTrip(t *testing.T) {
 func TestConversationViewRoundJSON(t *testing.T) {
 	desk := newMockDesk()
 	fn := func(_ context.Context, _ dialog.Request, emit func(string, string)) (dialog.Response, error) {
-		emit("read_file", "apps/x.go")
+		emit("unknown-stage", "apps/x.go")
 		return dialog.Response{}, errors.New("超时")
 	}
 	e, notes := stubStreamEngine(t, desk, fn, "")
@@ -366,7 +366,7 @@ func TestConversationViewRoundJSON(t *testing.T) {
 			Error     string `json:"error"`
 			StartedAt string `json:"started_at"`
 			Events    []struct {
-				N       int    `json:"n"`
+				Seq     int    `json:"seq"`
 				Phase   string `json:"phase"`
 				Summary string `json:"summary"`
 				At      string `json:"at"`
@@ -379,7 +379,7 @@ func TestConversationViewRoundJSON(t *testing.T) {
 	if doc.Round.State != "failed" || doc.Round.Error == "" || doc.Round.Seq != 1 || doc.Round.StartedAt == "" {
 		t.Fatalf("round JSON: %+v", doc.Round)
 	}
-	if len(doc.Round.Events) != 1 || doc.Round.Events[0].Phase != "read_file" || doc.Round.Events[0].N != 1 || doc.Round.Events[0].At == "" {
+	if len(doc.Round.Events) != 1 || doc.Round.Events[0].Phase != "action" || doc.Round.Events[0].Seq != 1 || doc.Round.Events[0].At == "" {
 		t.Fatalf("events JSON: %+v", doc.Round.Events)
 	}
 }
@@ -403,7 +403,7 @@ func TestRoundNotificationsOrdered(t *testing.T) {
 	for _, n := range seen {
 		cur := 0
 		if len(n.rs.Events) > 0 {
-			cur = n.rs.Events[len(n.rs.Events)-1].N
+			cur = n.rs.Events[len(n.rs.Events)-1].Seq
 		}
 		if cur < prevN {
 			t.Fatalf("notifications out of order: %d after %d", cur, prevN)
