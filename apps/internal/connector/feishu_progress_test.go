@@ -1499,3 +1499,31 @@ func TestFeishuProgressMilestoneHostileAndDegenerate(t *testing.T) {
 		t.Fatalf("failure diagnostics must stay redacted: %q", logged)
 	}
 }
+
+// ---- the closed terminal state renders green, beyond the throttle ----
+
+func TestFeishuProgressTerminalCardIsGreenAndUnthrottled(t *testing.T) {
+	pt := newProgressTest(t, "", nil)
+	pt.bindConv("demo", "demo-1", "oc1", "om_r1", "ou_a", false)
+	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "等待合入", Pulse: "正在合入"}, true)
+	if r := pt.waitReq(); r.kind != "post" {
+		t.Fatalf("first card must post, got %s", r.kind)
+	}
+	// A same-stage pulse inside the throttle window normally skips; the
+	// terminal transition must never be skipped or swallowed by it.
+	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "等待合入", Pulse: "仍在合入"}, false)
+	pt.assertNoReq()
+	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "已完成", Pulse: "改动已合入，任务完成", Terminal: true}, false)
+	r := pt.waitReq()
+	if r.kind != "patch" || r.id != "om_prog_1" {
+		t.Fatalf("terminal state must patch the existing card in place: %s %s", r.kind, r.id)
+	}
+	card := progressCardOf(t, r)
+	if got := cardHeaderTemplate(t, card); got != "green" {
+		t.Fatalf("terminal header must be green, got %v", got)
+	}
+	if md := cardMarkdown(t, card); !strings.Contains(md, "任务已完成") || strings.Contains(md, "需要你拍板") {
+		t.Fatalf("terminal card must state completion without an action ask: %q", md)
+	}
+	pt.assertNoReq()
+}

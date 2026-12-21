@@ -124,13 +124,35 @@ func (s *Server) setQuestion(key, answered, question string) {
 	}
 }
 
+// notifySink books one asynchronous notification for a channel and returns
+// a channel closed once that channel's callback has finished. The completion
+// signal is what lets the Server keep a terminal notice owed until the
+// subscriber has durably accepted it instead of clearing the pending mark
+// merely because the in-memory queue accepted a callback. A deferred sink
+// (the connector's network-backed channels) never lets the Server wait even
+// briefly for its callback, so no connector I/O ever overlaps a project lock.
+type notifySink struct {
+	send     func(p.Item, p.Comment) <-chan struct{}
+	deferred bool
+}
+
 // Deliver in order per channel. A slow connector must not delay execution,
 // hold the project lock over network I/O or cause an Issue write to repeat.
 func (s *Server) OnIssueMessage(notify func(p.Item, p.Comment)) {
+	s.onIssueMessage(notify, false)
+}
+
+// OnIssueMessageDeferred registers a channel whose callback may perform slow
+// network I/O; terminal-notice settlement never waits for it synchronously.
+func (s *Server) OnIssueMessageDeferred(notify func(p.Item, p.Comment)) {
+	s.onIssueMessage(notify, true)
+}
+
+func (s *Server) onIssueMessage(notify func(p.Item, p.Comment), deferred bool) {
 	s.notifyMu.Lock()
 	defer s.notifyMu.Unlock()
 	var last chan struct{}
-	s.notify = append(s.notify, func(it p.Item, c p.Comment) {
+	send := func(it p.Item, c p.Comment) <-chan struct{} {
 		// Concurrent emits from different projects serialize only the
 		// enqueue into this channel's chain, under the same mutex that
 		// guards the registry. The callback itself stays asynchronous and
@@ -148,16 +170,26 @@ func (s *Server) OnIssueMessage(notify func(p.Item, p.Comment)) {
 			}
 			notify(it, c)
 		}()
-	})
+		return done
+	}
+	s.notify = append(s.notify, notifySink{send: send, deferred: deferred})
+}
+
+func (s *Server) emitAck(it p.Item, c p.Comment) ([]<-chan struct{}, bool) {
+	s.notifyMu.Lock()
+	senders := append([]notifySink{}, s.notify...)
+	s.notifyMu.Unlock()
+	done := make([]<-chan struct{}, 0, len(senders))
+	deferred := false
+	for _, sink := range senders {
+		done = append(done, sink.send(it, c))
+		deferred = deferred || sink.deferred
+	}
+	return done, deferred
 }
 
 func (s *Server) emit(it p.Item, c p.Comment) {
-	s.notifyMu.Lock()
-	senders := append([]func(p.Item, p.Comment){}, s.notify...)
-	s.notifyMu.Unlock()
-	for _, send := range senders {
-		send(it, c)
-	}
+	_, _ = s.emitAck(it, c)
 }
 func (s *Server) announce(key, when string, it p.Item, text string) {
 	s.emit(it, p.Comment{Role: "server", Text: text, RequestID: hash(key, when), At: s.now().UTC()})

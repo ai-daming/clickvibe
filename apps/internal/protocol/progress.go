@@ -8,6 +8,10 @@ type ProgressSummary struct {
 	Stage       string `json:"stage"`
 	Pulse       string `json:"pulse"`
 	NeedsAction bool   `json:"needs_action"`
+	// Terminal marks the closed end state, so channel connectors render the
+	// final status card as an explicit completion instead of a live stage.
+	// Optional: readers written before the field treat its absence as false.
+	Terminal bool `json:"terminal,omitempty"`
 	// ActiveAt is the compact, server-rendered recent-activity time
 	// ("15:04" within the observed day, "01-02 15:04" across midnight).
 	// It is the single authoritative activity-time rendering for every
@@ -42,7 +46,7 @@ type ProgressMilestone struct {
 // comparison use this one authoritative comparison. An absent and an empty
 // list are the same content for the member and milestone slices alike.
 func (s ProgressSummary) Equal(o ProgressSummary) bool {
-	if s.Stage != o.Stage || s.Pulse != o.Pulse || s.NeedsAction != o.NeedsAction ||
+	if s.Stage != o.Stage || s.Pulse != o.Pulse || s.NeedsAction != o.NeedsAction || s.Terminal != o.Terminal ||
 		s.ActiveAt != o.ActiveAt || s.IssueURL != o.IssueURL || s.PRURL != o.PRURL ||
 		len(s.Members) != len(o.Members) || len(s.Milestones) != len(o.Milestones) {
 		return false
