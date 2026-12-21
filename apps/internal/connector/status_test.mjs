@@ -123,6 +123,7 @@ function makeSandbox() {
   };
   vm.createContext(sandbox);
   vm.runInContext(readFileSync(path.join(dir, 'console.js'), 'utf8'), sandbox, { filename: 'console.js' });
+  vm.runInContext(readFileSync(path.join(dir, 'snapshot.js'), 'utf8'), sandbox, { filename: 'snapshot.js' });
   vm.runInContext(readFileSync(path.join(dir, 'status.js'), 'utf8'), sandbox, { filename: 'status.js' });
   return { window, doc, fetcher: f, clock };
 }
@@ -187,7 +188,7 @@ test('读取契约：独立 fetch 只读 GET /api/status，no-store，共享 api
 test('渲染全部契约字段：容量、失联、Team、队列顺序与漂移、中文开关、渠道', async () => {
   const s = await openStatus();
   const t = textOf(s.doc.registry['status-body']);
-  assert.ok(t.includes('在线 Runner 1 台 · 合计可用名额 1'), 'summary line missing');
+  assert.ok(t.includes('在线 Runner 1 台 · 运行中 1 / 2（可再领 1 单）'), 'summary line missing');
   assert.ok(t.includes('runner-a') && t.includes('在线') && t.includes('版本：dev'));
   assert.ok(t.includes('容量：2 · 活跃 1') && t.includes('剩余容量：1'));
   assert.ok(t.includes('启动时间：') && t.includes('最近上报：'));
@@ -199,7 +200,9 @@ test('渲染全部契约字段：容量、失联、Team、队列顺序与漂移�
   assert.ok(String(offline.className).includes('offline'), 'offline card needs offline class');
   assert.ok(!textOf(offline).includes('剩余容量'), 'offline runner must not show remaining capacity');
   assert.ok(t.includes('foo · #12') && t.includes('已启动') && t.includes('等待答复'));
-  assert.ok(t.includes('剩余 TTL：60 秒'));
+  assert.ok(t.includes('租约心跳') && t.includes('剩余 60 秒（续期即刷新）'), 'lease heartbeat line missing');
+  assert.ok(!t.includes('剩余 TTL'), 'raw TTL must not be shown');
+  assert.ok(t.includes('当前运行尚未上报运行快照'), 'empty snapshot placeholder missing');
   assert.ok(t.includes('类型：local') && t.includes('目标分支：main'));
   assert.ok(t.includes('人工审批：否') && t.includes('要求实施说明：否'));
   assert.ok(t.includes('第 1 位') && t.includes('#12') && t.includes('排队等待'));
@@ -212,7 +215,7 @@ test('渲染全部契约字段：容量、失联、Team、队列顺序与漂移�
   assert.ok(s.doc.registry['status-meta'].textContent.includes('更新于'));
 });
 
-test('汇总行：多台在线合计名额，超容量按剩余 0，失联完全排除', async () => {
+test('汇总行：多台在线按活跃合计与逐台剩余相加，超容量与混合场景正确，失联完全排除', async () => {
   const multi = {
     runners: [
       { id: 'r-a', capacity: 2, active: 1, version: 'dev',
@@ -228,11 +231,25 @@ test('汇总行：多台在线合计名额，超容量按剩余 0，失联完全
   };
   const s = await openStatus(multi);
   const t = textOf(s.doc.registry['status-body']);
-  assert.ok(t.includes('在线 Runner 3 台 · 合计可用名额 1'),
-    'remaining 1+0+0 across online runners, offline r-d excluded');
+  // 活跃合计 1+3+4=8 与下方卡片口径一致；可再领逐台 max(0,容-活)=1+0+0=1，
+  // 超容量节点不虚增其它节点的可再领数；失联 r-d 完全排除。
+  assert.ok(t.includes('在线 Runner 3 台 · 运行中 8 / 6（可再领 1 单）'),
+    'run=active total 8, spare=sum(max(0,cap-active))=1, got: ' + t);
   const over = walk(s.doc.registry['status-body'], [])
     .find((e) => String(e.className || '').includes('runner') && textOf(e).includes('r-c'));
   assert.ok(over && textOf(over).includes('剩余容量：0'), 'over-capacity must count as 0 remaining');
+  // 多 Runner 混合：超容量与有余量并存，可再领只累加有余量的节点。
+  const mixed = JSON.parse(JSON.stringify(multi));
+  mixed.runners = [
+    { id: 'r-x', capacity: 1, active: 3, version: 'v1',
+      started_at: '2026-12-20T00:00:00Z', last_seen: '2026-12-20T00:05:00Z', online: true },
+    { id: 'r-y', capacity: 4, active: 1, version: 'v1',
+      started_at: '2026-12-20T00:00:00Z', last_seen: '2026-12-20T00:05:00Z', online: true },
+  ];
+  const s2 = await openStatus(mixed);
+  assert.ok(textOf(s2.doc.registry['status-body'])
+    .includes('在线 Runner 2 台 · 运行中 4 / 5（可再领 3 单）'),
+    'mixed over/under capacity must sum per runner, got: ' + textOf(s2.doc.registry['status-body']));
 });
 
 test('渠道：Intake 标明最近调用，飞书标签固定且 connected/webhook 分别呈现', async () => {
@@ -458,7 +475,7 @@ test('空快照：数组为空给出空态文案与 0 汇总且不报错', async
   const s = await openStatus(empty);
   const t = textOf(s.doc.registry['status-body']);
   assert.ok(t.includes('暂无在线 Runner。') && t.includes('当前没有活跃 Team。') && t.includes('暂无项目。'));
-  assert.ok(t.includes('在线 Runner 0 台 · 合计可用名额 0'));
+  assert.ok(t.includes('在线 Runner 0 台 · 运行中 0 / 0（可再领 0 单）'));
   assert.strictEqual(s.doc.registry['status-banner'].className, 'banner empty');
 });
 
@@ -488,6 +505,76 @@ test('XSS 安全：不可信字段只按文本渲染，不产生元素、不执�
   assert.ok(textOf(s.doc.registry['status-body']).includes('<img src=x onerror=window.__pwned=1>'),
     'data must stay visible as plain text');
   assert.strictEqual(s.window.__pwned, undefined);
+});
+
+test('Team 标题与空/缺失/合法/非法快照：标题可选、空态提示、非法快照仅限本卡', async () => {
+  const snap = {
+    used_seconds: 12, limit_seconds: 600, paused: false, watchdog_seconds: 90, rotate_bytes: 0,
+    members: [{ id: 'lead', role: 'lead', state: 'running', elapsed_seconds: 12,
+      idle_seconds: 0, context_bytes: 100, rotations: 0, tool_active: false }],
+  };
+  const mkTeam = (mutate) => {
+    const d = JSON.parse(JSON.stringify(SAMPLE));
+    d.teams = [
+      { project: 'foo', issue: '12', ttl_seconds: 60, waiting: false, started: true },
+      { project: 'bar', issue: '13', ttl_seconds: 30, waiting: false, started: true },
+    ];
+    if (mutate) mutate(d.teams[0]);
+    return d;
+  };
+  const teamCard = (s, project) => walk(s.doc.registry['status-body'], [])
+    .find((e) => String(e.className || '').includes('team') && textOf(e).includes(project));
+  // 标题可选：存在即展示；非字符串按缺失处理；旧响应缺字段照常渲染。
+  const withTitle = mkTeam((tm) => { tm.title = 'feat: demo'; });
+  let s = await openStatus(withTitle);
+  let t = textOf(s.doc.registry['status-body']);
+  assert.ok(t.includes('feat: demo'), 'team title missing');
+  assert.ok(t.includes('当前运行尚未上报运行快照（刚启动或旧版进程运行中）。'), 'empty placeholder missing');
+  s = await openStatus(mkTeam((tm) => { tm.title = 42; }));
+  assert.ok(!textOf(s.doc.registry['status-body']).includes('42'),
+    'non-string title must be treated as missing');
+  assert.strictEqual(String(s.doc.registry['status-banner'].className), 'banner empty',
+    'non-string title must not fail the page');
+  s = await openStatus();
+  assert.ok(textOf(s.doc.registry['status-body']).includes('foo · #12'),
+    'missing title field (legacy server) must not break rendering');
+  // 合法快照照常渲染，不再留白。
+  const withSnap = mkTeam((tm) => { tm.snapshot = snap; tm.title = 'feat: snap'; });
+  s = await openStatus(withSnap);
+  t = textOf(s.doc.registry['status-body']);
+  assert.ok(t.includes('运行快照') && t.includes('12 秒 / 600 秒'), 'valid snapshot must render');
+  assert.ok(t.includes('lead') && t.includes('本轮耗时：12 秒'));
+  assert.ok(!textOf(teamCard(s, 'foo')).includes('当前运行尚未上报运行快照'),
+    'no placeholder on the card when snapshot exists');
+  // null 与缺失同样视为尚未上报。
+  const withNull = mkTeam((tm) => { tm.snapshot = null; });
+  s = await openStatus(withNull);
+  assert.ok(teamCard(s, 'foo') && textOf(teamCard(s, 'foo')).includes('当前运行尚未上报运行快照'),
+    'null snapshot must show the not-reported placeholder');
+  // 非法快照（含类型错误）：严格拒绝该快照内容，但只在本卡占位，
+  // 其它卡片照常渲染，整页不报错。
+  for (const [name, mutate] of [
+    ['非法快照字段', (tm) => { tm.snapshot = snap; tm.snapshot.used_seconds = -1; }],
+    ['快照类型错误', (tm) => { tm.snapshot = 'snap'; }],
+    ['快照成员畸形', (tm) => { tm.snapshot = { used_seconds: 1, limit_seconds: 2, paused: false,
+      watchdog_seconds: 0, rotate_bytes: 0, members: [{ id: 'x' }] }; }],
+  ]) {
+    const bad = mkTeam(mutate);
+    s = await openStatus(bad);
+    assert.strictEqual(String(s.doc.registry['status-banner'].className), 'banner empty',
+      name + ' must not raise a page error');
+    const card = teamCard(s, 'foo');
+    assert.ok(card && textOf(card).includes('运行快照内容非法，已拒绝展示。'),
+      name + ' must show the illegal-snapshot placeholder, got: ' + (card && textOf(card)));
+    const other = teamCard(s, 'bar');
+    assert.ok(other && textOf(other).includes('当前运行尚未上报运行快照'),
+      name + ' must not affect other team cards');
+    assert.ok(textOf(s.doc.registry['status-body']).includes('runner-a'),
+      name + ' must not break runner cards');
+    t = textOf(card);
+    assert.ok(!t.includes('本轮耗时') && !t.includes('-1'),
+      name + ' must not render any snapshot content');
+  }
 });
 
 (async () => {
