@@ -164,10 +164,10 @@ func TestPromptCarriesLatestCorrectionVerbatim(t *testing.T) {
 	if strings.Count(raw, correction) != 1 {
 		t.Fatalf("correction must appear exactly once as the current message: %s", raw)
 	}
-	if !strings.Contains(raw, "当前消息") || strings.Contains(raw, old+"\n\n# ") {
+	if !strings.Contains(raw, "Current Message") || strings.Contains(raw, old+"\n\n# ") {
 		t.Fatalf("prompt must separate history from the current correction: %s", raw)
 	}
-	for _, want := range []string{"更正", "旧转写", "unknown"} {
+	for _, want := range []string{"corrected", "old transcriptions", "unknown"} {
 		if !strings.Contains(raw, want) {
 			t.Fatalf("standing instructions must demand correction priority (%s): %s", want, raw)
 		}
