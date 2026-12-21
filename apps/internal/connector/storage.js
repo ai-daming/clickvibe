@@ -124,7 +124,8 @@
     'history_corrupt': '趋势历史损坏，保守保留',
     'history_unreadable': '趋势历史不可读，保守保留',
     'history_rewrite_failed': '趋势重写失败',
-    'history_verify_failed': '趋势回读校验失败',
+    'history_verify_failed': '趋势回读校验失败，原件已恢复',
+    'history_restore_failed': '趋势原件恢复失败',
     'history_reconcile_failed': '中断批次核对失败'
   };
   var CJK = /[\u4e00-\u9fff]/;

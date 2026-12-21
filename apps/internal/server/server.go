@@ -74,6 +74,13 @@ type Server struct {
 	storageTrend            []trendPoint
 	storageTrendLoaded      bool
 	storageTrendCorrupt     bool
+	// Test seams, always nil in production. copyTrendPostWrite runs
+	// after the atomic rewrite and before the read-back verification so
+	// a test can corrupt the just-written history and exercise a real
+	// post-write verification failure; copyTrendCompletionFault runs
+	// before the completed execution record is saved.
+	copyTrendPostWrite       func(s *Server)
+	copyTrendCompletionFault func()
 	serverStorage           *serverStorageScope
 	storageInstallDir       string
 	localRunner             *localRunnerScope

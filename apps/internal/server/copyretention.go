@@ -45,6 +45,7 @@ const (
 	copyReasonHistoryUnreadable = "history_unreadable"
 	copyReasonRewriteFailed     = "history_rewrite_failed"
 	copyReasonVerifyFailed      = "history_verify_failed"
+	copyReasonRestoreFailed     = "history_restore_failed"
 	copyReasonReconcileFailed   = "history_reconcile_failed"
 )
 
@@ -351,9 +352,22 @@ func (s *Server) sweepCopyRetention(now time.Time) error {
 	if err := s.atomicWrite(s.copyTrendPath(), kept); err != nil {
 		return fail(reclaimIdx, copyReasonRewriteFailed, err)
 	}
+	if s.copyTrendPostWrite != nil {
+		s.copyTrendPostWrite(s)
+	}
 	afterState := s.readCopyTrendDisk()
 	if !afterState.usable || !reflect.DeepEqual(afterState.points, kept) {
-		return fail(reclaimIdx, copyReasonVerifyFailed, errors.New(copyReasonVerifyFailed))
+		// The rewrite landed wrong or the read-back disagrees: restore
+		// the pre-cleanup original so no point is ever lost, keep the
+		// released count at zero, and record a bounded fixed failure.
+		// Memory reloads from the restored disk on the next read.
+		reason := copyReasonVerifyFailed
+		if rerr := s.atomicWrite(s.copyTrendPath(), st.points); rerr != nil {
+			reason = copyReasonRestoreFailed
+		} else if back := s.readCopyTrendDisk(); !back.usable || !reflect.DeepEqual(back.points, st.points) {
+			reason = copyReasonRestoreFailed
+		}
+		return fail(reclaimIdx, reason, errors.New(reason))
 	}
 	released := before - afterState.bytes
 	if released < 0 {
@@ -366,12 +380,19 @@ func (s *Server) sweepCopyRetention(now time.Time) error {
 	recomputeCopyReleased(&run)
 	run.State = "completed"
 	run.Failure = ""
-	if err := s.saveCopyCleanupRun(run); err != nil {
-		return fmt.Errorf("recording copy cleanup completion: %w", err)
-	}
+	// Adopt the verified history into memory before the completed record
+	// is saved: a completion-record failure must never leave the stale
+	// pre-cleanup trend in memory, or a later observation would write
+	// the reclaimed points back to disk.
 	s.storageTrend = kept
 	s.storageTrendLoaded = true
 	s.storageTrendCorrupt = false
+	if s.copyTrendCompletionFault != nil {
+		s.copyTrendCompletionFault()
+	}
+	if err := s.saveCopyCleanupRun(run); err != nil {
+		return fmt.Errorf("recording copy cleanup completion: %w", err)
+	}
 	return nil
 }
 
