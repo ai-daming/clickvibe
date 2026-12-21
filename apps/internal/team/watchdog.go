@@ -35,6 +35,7 @@ type progressTracker struct {
 	mu       sync.Mutex
 	last     time.Time
 	inflight int
+	pgid     int
 }
 
 func newProgressTracker() *progressTracker {
@@ -61,6 +62,18 @@ func (p *progressTracker) touch() {
 	p.last = time.Now()
 }
 
+func (p *progressTracker) setPGID(pgid int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pgid = pgid
+}
+
+func (p *progressTracker) currentPGID() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.pgid
+}
+
 // idle reports how long no event has arrived and whether a tool call is
 // currently in flight.
 func (p *progressTracker) idle(now time.Time) (time.Duration, bool) {
@@ -74,20 +87,35 @@ func (p *progressTracker) idle(now time.Time) (time.Duration, bool) {
 // watchdog's cause, empty when the session ended on its own (or on the
 // round's hard timeout, which the context itself enforces).
 func (t *team) watchRound(cctx context.Context, cancel context.CancelFunc, prog *progressTracker) func() string {
+	return t.watchRoundWithProbe(cctx, cancel, prog, sampleProcessTree)
+}
+
+func (t *team) watchRoundWithProbe(cctx context.Context, cancel context.CancelFunc, prog *progressTracker, probe func(int) (map[int]time.Duration, error)) func() string {
 	if t.guard.noProgress <= 0 || prog == nil {
 		return func() string { cancel(); return "" }
+	}
+	tickInterval := watchdogTick
+	if half := t.guard.noProgress / 2; half < tickInterval {
+		tickInterval = half
+		if tickInterval < 250*time.Millisecond {
+			tickInterval = 250 * time.Millisecond
+		}
 	}
 	done := make(chan struct{})
 	var cause string
 	go func() {
 		defer close(done)
-		tick := time.NewTicker(watchdogTick)
+		tick := time.NewTicker(tickInterval)
 		defer tick.Stop()
+		activity := processTreeActivity{probe: probe}
 		for {
 			select {
 			case <-cctx.Done():
 				return
 			case <-tick.C:
+				if pgid := prog.currentPGID(); pgid > 0 && activity.check(pgid) {
+					prog.touch()
+				}
 				idle, busy := prog.idle(time.Now())
 				if busy || idle < t.guard.noProgress {
 					continue

@@ -3,6 +3,7 @@ package team
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +19,10 @@ func runIsolated(ctx context.Context, argv []string, dir, input string, env, end
 }
 
 func runIsolatedNotify(ctx context.Context, argv []string, dir, input string, env, endpoint []string, notify func(pid int), onOutput func()) (string, error) {
+	return runIsolatedWithStdout(ctx, argv, dir, input, env, endpoint, nil, notify, onOutput)
+}
+
+func runIsolatedWithStdout(ctx context.Context, argv []string, dir, input string, env, endpoint []string, stdoutW io.Writer, notify func(pid int), onOutput func()) (string, error) {
 	boxed, err := sandboxArgv(argv, dir, writableDirs(env))
 	if err != nil {
 		return "", fmt.Errorf("filesystem isolation: %w", err)
@@ -29,7 +34,7 @@ func runIsolatedNotify(ctx context.Context, argv []string, dir, input string, en
 			break
 		}
 	}
-	return runCommandNotify(ctx, boxed, dir, input, append(endpoint, env...), notify, onOutput)
+	return runCommandWithStdout(ctx, boxed, dir, input, append(endpoint, env...), stdoutW, notify, onOutput)
 }
 
 func (t *team) runCheck(ctx context.Context, argv []string, wt string) (string, error) {

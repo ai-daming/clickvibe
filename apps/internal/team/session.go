@@ -3,6 +3,7 @@ package team
 import (
 	_ "embed"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -28,14 +29,22 @@ func (s *toolSession) run(dir, input string) (operation, string, error) {
 		return operation{}, "", fmt.Errorf("CLI state: %s", redactSecrets(oneLine(err.Error())))
 	}
 	args := writableArgv(ep.Args, env)
+	args, streamClaude := claudeStreamArgv(args)
+	var extractor *claudeStreamExtractor
+	var stdoutW io.Writer
+	if streamClaude {
+		extractor = newClaudeStreamExtractor()
+		stdoutW = extractor
+	}
 	if state != "" {
 		defer os.RemoveAll(state)
 		env = append(env, key+"="+state)
 	}
-	stdout, err := runIsolatedNotify(s.ctx, args, dir, input, env, ep.Env, func(pid int) {
-		// Record the process group for crash recovery: a team that dies
-		// without cleanup leaves its member sessions running, and the
-		// Runner's sweep reaps exactly these recorded groups.
+	stdout, err := runIsolatedWithStdout(s.ctx, args, dir, input, env, ep.Env, stdoutW, func(pid int) {
+		// Record the process group for crash recovery and let the member
+		// watchdog observe process-tree activity during silent built-in
+		// tool execution (e.g. long builds/tests or non-streaming CLIs).
+		s.prog.setPGID(pid)
 		s.team.recordSession(pid)
 	}, func() {
 		// Streaming stdout/stderr is progress: the member watchdog observes
@@ -43,6 +52,9 @@ func (s *toolSession) run(dir, input string) (operation, string, error) {
 		// is still working is never killed.
 		s.prog.touch()
 	})
+	if extractor != nil {
+		stdout = extractor.Text()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = true

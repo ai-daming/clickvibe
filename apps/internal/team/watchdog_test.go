@@ -2,6 +2,7 @@ package team
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -291,5 +292,166 @@ func TestRunCheckRecordsProcessGroup(t *testing.T) {
 	}
 	if alive {
 		t.Fatal("the check already exited; the record exists for crash recovery only")
+	}
+}
+
+// fakeClaudeReviewer creates an executable named "claude" that simulates
+// production `claude -p` reviewer behavior: verifies whether stream-json was
+// injected, runs built-in work longer than NoProgressSeconds, calls cv_approve
+// via the --mcp-config endpoint, and emits either stream-json or plain text.
+func fakeClaudeReviewer(t *testing.T, bin string, mode string) string {
+	t.Helper()
+	script := filepath.Join(bin, "claude")
+	sh := fmt.Sprintf(`#!/bin/sh
+mode=%q
+mcp_cfg=""
+got_stream=0
+got_verbose=0
+got_explicit_text=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --mcp-config) mcp_cfg="$2"; shift 2 ;;
+    --output-format)
+      if [ "$2" = "stream-json" ]; then got_stream=1; fi
+      if [ "$2" = "text" ]; then got_explicit_text=1; fi
+      shift 2
+      ;;
+    --verbose) got_verbose=1; shift ;;
+    *) shift ;;
+  esac
+done
+url=$(sed -n 's/.*"url":"\([^"]*\)".*/\1/p' "$mcp_cfg")
+[ -n "$url" ] || exit 41
+if [ "$mode" = "stream" ]; then
+  [ "$got_stream" = "1" ] && [ "$got_verbose" = "1" ] || exit 42
+  printf '{"type":"system","subtype":"init"}\n'
+  for i in 1 2 3 4; do
+    sleep 0.6
+    printf '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t%%s","name":"Read"}]}}\n' "$i"
+    printf '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t%%s","content":"RAW_STREAM_TOOL_BLOB_%%s"}]}}\n' "$i" "$i"
+  done
+  curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_approve","arguments":{"summary":"claude review ok"}}}' "$url" >/dev/null || exit 43
+  printf '{"type":"result","subtype":"success","is_error":false,"result":"Clean claude review output"}\n'
+  exit 0
+fi
+if [ "$mode" = "silent_cpu" ]; then
+  [ "$got_stream" = "0" ] && [ "$got_explicit_text" = "1" ] || exit 44
+  # Silent built-in work (no stdout, no MCP calls) for ~2.6s (> 1s NoProgressSeconds).
+  for i in 1 2 3 4 5 6; do
+    awk 'BEGIN { s=0; for (j=0; j<350000; j++) s += j; }' </dev/null >/dev/null
+    sleep 0.25
+  done
+  curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_approve","arguments":{"summary":"silent cpu ok"}}}' "$url" >/dev/null || exit 45
+  printf 'Plain text claude output\n'
+  exit 0
+fi
+exit 49
+`, mode)
+	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return script
+}
+
+// TestWatchdogSparesStreamingClaudeBuiltinTools: using a production-style
+// `claude -p` reviewer config (without manually setting --output-format),
+// ClickVibe enables stream-json automatically, keeps the watchdog alive across
+// built-in tool loops longer than NoProgressSeconds, and extracts clean final
+// text without leaking raw stream-json into model_out.
+func TestWatchdogSparesStreamingClaudeBuiltinTools(t *testing.T) {
+	repo, bin, dir := parallelFixture(t)
+	j := baseJob(repo)
+	j.Base = headSHA(t, repo)
+	j.Branch = "clickvibe/watchdog-claude-stream"
+	lead := fakeModelIn(t, bin, "lead", "", []string{
+		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w1","task":"write file"}]}}`,
+		`{"name":"cv_review","arguments":{}}`,
+	})
+	worker := fakeModelIn(t, bin, "worker", `echo ok > q.txt`, []string{`{"name":"cv_done","arguments":{"summary":"done"}}`})
+	claudeBin := fakeClaudeReviewer(t, bin, "stream")
+	reviewer := []string{claudeBin, "-p", "--model", "glm-5.3", "--no-session-persistence", "--setting-sources", "user", "--tools", "Read,Grep,Glob,Bash,Edit,Write,Skill", "--allowedTools", "Read,Grep,Glob,Bash,Edit,Write,Skill"}
+	sink := &memSink{repo: repo}
+	models := p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30, NoProgressSeconds: 1}
+	res, err := Run(context.Background(), j, models, dir, sink)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Status != "ready" {
+		t.Fatalf("expected ready, got %q (%s)", res.Status, res.Summary)
+	}
+	if got := countEvents(sink, "watchdog", "watchdog"); got != 0 {
+		t.Fatalf("active streaming claude reviewer must not be watchdog-killed, got %d", got)
+	}
+	if !sink.hasEvent("model_out", "Clean claude review output") {
+		t.Fatalf("expected extracted clean text in model_out, events=%v", sink.kinds())
+	}
+	if sink.hasEvent("model_out", "RAW_STREAM_TOOL_BLOB_") {
+		t.Fatal("raw stream-json tool_result leaked into model_out")
+	}
+}
+
+// TestWatchdogSparesSilentActiveProcessTree: when a caller explicitly passes
+// `--output-format text` (so ClickVibe respects the flag and does not inject
+// stream-json), an actively working non-streaming CLI running silent built-in
+// commands longer than NoProgressSeconds is still spared via process-tree
+// activity probing.
+func TestWatchdogSparesSilentActiveProcessTree(t *testing.T) {
+	repo, bin, dir := parallelFixture(t)
+	j := baseJob(repo)
+	j.Base = headSHA(t, repo)
+	j.Branch = "clickvibe/watchdog-claude-silent-cpu"
+	lead := fakeModelIn(t, bin, "lead", "", []string{
+		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w1","task":"write file"}]}}`,
+		`{"name":"cv_review","arguments":{}}`,
+	})
+	worker := fakeModelIn(t, bin, "worker", `echo ok > q.txt`, []string{`{"name":"cv_done","arguments":{"summary":"done"}}`})
+	claudeBin := fakeClaudeReviewer(t, bin, "silent_cpu")
+	reviewer := []string{claudeBin, "-p", "--output-format", "text", "--model", "glm-5.3"}
+	sink := &memSink{repo: repo}
+	models := p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30, NoProgressSeconds: 1}
+	res, err := Run(context.Background(), j, models, dir, sink)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Status != "ready" {
+		t.Fatalf("expected ready, got %q (%s)", res.Status, res.Summary)
+	}
+	if got := countEvents(sink, "watchdog", "watchdog"); got != 0 {
+		t.Fatalf("active silent process tree must not be watchdog-killed, got %d", got)
+	}
+	if !sink.hasEvent("model_out", "Plain text claude output") {
+		t.Fatalf("expected plain text model_out preserved, events=%v", sink.kinds())
+	}
+}
+
+// TestWatchdogProbeErrorDegradesSafelyAndKillsHung: if process-tree probing
+// returns errors, the watchdog degrades safely without panic and still
+// terminates a genuinely hung process group at NoProgressSeconds.
+func TestWatchdogProbeErrorDegradesSafelyAndKillsHung(t *testing.T) {
+	t.Parallel()
+	tr := &team{guard: guard{noProgress: time.Second}}
+	cctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	prog := newProgressTracker()
+	stopWatch := tr.watchRoundWithProbe(cctx, cancel, prog, func(int) (map[int]time.Duration, error) {
+		return nil, errors.New("simulated probe error")
+	})
+	var pgid int
+	_, err := runCommandNotify(cctx, []string{"sh", "-c", "sleep 30"}, t.TempDir(), "", nil, func(pid int) {
+		pgid = pid
+		prog.setPGID(pid)
+	}, prog.touch)
+	cause := stopWatch()
+	if err == nil {
+		t.Fatal("expected hung process to be terminated")
+	}
+	if !strings.Contains(cause, "watchdog: no progress") {
+		t.Fatalf("expected watchdog cause, got %q", cause)
+	}
+	if pgid <= 0 {
+		t.Fatal("expected spawned pgid")
+	}
+	if killErr := syscall.Kill(-pgid, 0); killErr == nil {
+		t.Fatalf("process group %d must be terminated after watchdog kill", pgid)
 	}
 }
