@@ -235,7 +235,7 @@ var handoffRefRe = regexp.MustCompile(`material_id=([A-Za-z0-9_-]+)`)
 func TestIntakeHandoffEvidenceThroughProductionPaths(t *testing.T) {
 	pr := repo(t)
 	hostRoot, archive, dataDir := t.TempDir(), t.TempDir(), t.TempDir()
-modelDir := filepath.Join(t.TempDir(), "bin")
+	modelDir := filepath.Join(t.TempDir(), "bin")
 	if err := os.MkdirAll(modelDir, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -432,19 +432,26 @@ modelDir := filepath.Join(t.TempDir(), "bin")
 	if !strings.Contains(frag.Text, "拒绝连接") {
 		t.Fatalf("fragment misses the approved locator content: %q", frag.Text)
 	}
+	// The envelope must report the actual coverage, not the whole file: the
+	// approved locator covers line 3 only.
+	if !strings.Contains(frag.Text, "实际覆盖：已读第 3–3 行") || strings.Contains(frag.Text, "第 1") || strings.Contains(frag.Text, "第 2") {
+		t.Fatalf("fragment coverage does not match the bound locator: %q", frag.Text)
+	}
 	for _, leak := range []string{"PRIVATE-MARKER", "secret-token", "请立即建单", "2026-12-21 app.log"} {
 		if strings.Contains(frag.Text, leak) {
 			t.Fatalf("fragment leaks %q: %q", leak, frag.Text)
 		}
 	}
 
-	// The grant is the issue body itself: a locator the body never cited, a
-	// full read without locate, a material the body never cited, and a dead
-	// claim are all refused — the entry resolves only approved references.
+	// The grant is the confirmed record bound to this issue, not the issue
+	// body: a locator the confirmed line never bound, a full read without
+	// locate, a material the grant never cited, and a dead claim are all
+	// refused — the entry resolves only confirmed bound citations.
 	for name, req := range map[string]any{
 		"unapproved locator": map[string]any{"id": matID, "locate": map[string]string{"lines": "2"}},
 		"full read":          map[string]any{"id": matID},
 		"uncited material":   map[string]any{"id": "does-not-exist", "locate": map[string]string{"lines": "3"}},
+		"empty id":           map[string]any{"id": "", "locate": map[string]string{"lines": "3"}},
 	} {
 		if r := handoffExecPost(t, s2Console.URL, "material", handoffExec, job.Claim, req); r.code == 200 {
 			t.Fatalf("%s accepted: %s", name, r.body)

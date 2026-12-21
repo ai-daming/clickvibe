@@ -5,7 +5,19 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
+
+// EvidenceGrant 是一条确认记录授权事实：工单确认时绑定的来源会话、项目、
+// 草稿版本与确认正文。交接证据读取以它为唯一授权依据；工单正文只是展示，
+// 单独不能授予读取权限。
+type EvidenceGrant struct {
+	SessionID string    `json:"session_id"`
+	Project   string    `json:"project"`
+	Version   int       `json:"version"`
+	Body      string    `json:"body"`
+	At        time.Time `json:"at"`
+}
 
 // LocateImage 是交接读取返回的一张图像片段（裁剪区域或关键帧）。
 type LocateImage struct {

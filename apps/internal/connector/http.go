@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
+	"github.com/ai-daming/clickvibe/apps/internal/intake"
 	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -105,9 +106,15 @@ type Handler struct {
 }
 
 // ApprovedMaterial 转发引擎的按 ID 材料读取，供父 Server 的受 claim 与
-// 工单约束的交接证据入口使用；不暴露会话或其它材料。
+// 确认记录约束的交接证据入口使用；不暴露其它会话或材料。
 func (h *Handler) ApprovedMaterial(id string) (dialog.Attachment, []byte, error) {
 	return h.eng.ApprovedMaterial(id)
+}
+
+// ApprovedGrant 转发引擎的确认记录授权事实：工单确认时的来源会话、项目、
+// 版本与正文。工单正文只用于展示，授权事实以确认记录为准。
+func (h *Handler) ApprovedGrant(issueID string) (intake.EvidenceGrant, error) {
+	return h.eng.ApprovedGrant(issueID)
 }
 
 func limitBody(next http.Handler) http.Handler {
