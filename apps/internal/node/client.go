@@ -152,7 +152,10 @@ func (c *Client) send(ctx context.Context, op string, in, out any, wait bool) er
 
 func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any) error {
 	timeout := 30 * time.Second
-	if op == "result" {
+	switch op {
+	case "claim":
+		timeout = 120 * time.Second
+	case "result":
 		timeout = 31 * time.Minute
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
