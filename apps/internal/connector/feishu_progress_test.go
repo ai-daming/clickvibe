@@ -181,7 +181,7 @@ func (pt *progressTest) bindConv(project, issue, chat, root, openID string, reus
 	pt.t.Helper()
 	pt.eng.mu.Lock()
 	defer pt.eng.mu.Unlock()
-	c := pt.eng.st.newConversation("feishu", fsIdentity(fsChatGrp, chat, root, openID), project, chat)
+	c := fsOwnedConv(pt.eng, fsIdentity(fsChatGrp, chat, root, openID), project, chat)
 	c.Root, c.IssueID, c.Reused = root, issue, reused
 	if err := pt.eng.st.save(); err != nil {
 		pt.t.Fatalf("persist binding: %v", err)
