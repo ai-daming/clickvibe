@@ -1200,7 +1200,7 @@ func memberBlockHarness(t *testing.T, withFooter bool) (measure func(block strin
 		return m
 	}
 	measure = func(block string) int {
-		raw, err := json.Marshal(renderProgressCard("demo-1", "blue", compose(block)))
+		raw, err := json.Marshal(renderProgressCard("demo-1", "blue", compose(block), nil))
 		if err != nil {
 			t.Fatalf("harness card must marshal: %v", err)
 		}
@@ -1289,5 +1289,190 @@ func TestFeishuProgressZeroVisibleKeepsBothNotices(t *testing.T) {
 	}
 	if got := memberBlock(members, measure, fit-1); got != "" {
 		t.Fatalf("when even the notices cannot fit the whole block must drop: %q", got)
+	}
+}
+
+// ---- milestone flow: latest line, default-collapsed panel, bounded cap ----
+
+// cardPanelOf extracts the milestone collapsible_panel element, or nil.
+func cardPanelOf(t *testing.T, card map[string]any) map[string]any {
+	t.Helper()
+	body, _ := card["body"].(map[string]any)
+	elems, _ := body["elements"].([]any)
+	for _, el := range elems {
+		m, _ := el.(map[string]any)
+		if m["tag"] == "collapsible_panel" {
+			return m
+		}
+	}
+	return nil
+}
+
+// panelText flattens the panel's markdown lines for assertions.
+func panelText(t *testing.T, panel map[string]any) string {
+	t.Helper()
+	elems, _ := panel["elements"].([]any)
+	var out string
+	for _, el := range elems {
+		m, _ := el.(map[string]any)
+		if m["tag"] == "markdown" {
+			out += m["content"].(string) + "\n"
+		}
+	}
+	return out
+}
+
+func testMilestones(n int) []protocol.ProgressMilestone {
+	ms := make([]protocol.ProgressMilestone, 0, n)
+	for i := range n {
+		ms = append(ms, protocol.ProgressMilestone{
+			At: "15:0" + strconv.Itoa(i%10), Actor: "lead",
+			Summary: fmt.Sprintf("里程碑 %02d", i)})
+	}
+	return ms
+}
+
+// TestFeishuProgressMilestoneFlow: the newest milestone renders in the
+// default body, the recent flow folds into a default-collapsed Schema 2.0
+// collapsible_panel capped at fsProgressPanelMax lines, everything stays
+// on the single in-place card, and a pulse-only change inside the throttle
+// window stays silent while a new milestone renders immediately.
+func TestFeishuProgressMilestoneFlow(t *testing.T) {
+	pt := newProgressTest(t, "", nil)
+	pt.bindConv("demo", "demo-1", "oc1", "om_r1", "ou_a", false)
+
+	// First card without milestones: no panel, no latest line, no noise.
+	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "development", Pulse: "推进"}, true)
+	card := progressCardOf(t, pt.waitReq())
+	if p := cardPanelOf(t, card); p != nil {
+		t.Fatalf("no milestones must render no panel: %v", p)
+	}
+	if md := cardMarkdown(t, card); strings.Contains(md, "最新进展") {
+		t.Fatalf("no milestones must render no latest line: %q", md)
+	}
+
+	// A new milestone is a key fact but not an urgent action: it stays
+	// inside the 30s same-stage throttle, then renders in place — never a
+	// second card — with the latest line and a collapsed panel.
+	pt.clock.Add(5 * time.Second)
+	s := protocol.ProgressSummary{Stage: "development", Pulse: "推进", Milestones: testMilestones(10)}
+	pt.emit("demo", "demo-1", s, false)
+	pt.assertNoReq()
+	pt.clock.Add(31 * time.Second)
+	pt.emit("demo", "demo-1", s, false)
+	r := pt.waitReq()
+	if r.kind != "patch" || r.id != "om_prog_1" {
+		t.Fatalf("a milestone change must patch in place, got %s %s", r.kind, r.id)
+	}
+	card = progressCardOf(t, r)
+	if p := cardPanelOf(t, card); p == nil {
+		t.Fatalf("milestones must render the panel: %v", card)
+	} else {
+		if p["expanded"] != false {
+			t.Fatalf("the panel must default to collapsed, expanded=%v", p["expanded"])
+		}
+		text := panelText(t, p)
+		if got := strings.Count(text, "- "); got != fsProgressPanelMax {
+			t.Fatalf("the panel must cap at %d lines, got %d: %q", fsProgressPanelMax, got, text)
+		}
+		if !strings.Contains(text, "里程碑 00") || strings.Contains(text, "里程碑 08") {
+			t.Fatalf("the panel must keep the newest first and fold the tail: %q", text)
+		}
+	}
+	if md := cardMarkdown(t, card); !strings.Contains(md, "最新进展 15:00 · lead · 里程碑 00") {
+		t.Fatalf("the newest milestone must render in the body: %q", md)
+	}
+	assertCardWithinBudget(t, card)
+	if n := pt.feishu.posts.Load(); n != 1 {
+		t.Fatalf("milestones must never spawn a card, posts=%d", n)
+	}
+
+	// A pulse-only change with identical milestones inside the throttle
+	// window stays throttled.
+	pt.clock.Add(5 * time.Second)
+	s2 := s
+	s2.Pulse = "仍在推进"
+	pt.emit("demo", "demo-1", s2, false)
+	pt.assertNoReq()
+	if n := pt.feishu.posts.Load(); n != 1 {
+		t.Fatalf("still one card, posts=%d", n)
+	}
+
+	// Identical milestones past the window: the identical-content skip
+	// keeps it silent.
+	pt.clock.Add(31 * time.Second)
+	pt.emit("demo", "demo-1", s, false)
+	pt.assertNoReq()
+}
+
+// TestFeishuProgressMilestoneHostileAndDegenerate: hostile milestone
+// fields never forge card structure or leak their raw content; a
+// milestone whose every field sanitizes empty renders neither a latest
+// line nor a panel; a patch failure on a milestone change keeps the
+// bounded, redacted, suppressed failure contract.
+func TestFeishuProgressMilestoneHostileAndDegenerate(t *testing.T) {
+	logs := captureProgressLogs(t)
+	pf := newProgressFeishu(t)
+	pt := newProgressTest(t, "", pf)
+	pt.bindConv("demo", "demo-1", "oc1", "om_r1", "ou_a", false)
+	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "development", Pulse: "推进"}, true)
+	if r := pt.waitReq(); r.kind != "post" {
+		t.Fatalf("first event must post, got %s", r.kind)
+	}
+
+	// Hostile fields: markdown structure, forged links, control bytes,
+	// embedded credential-looking text and overlong summaries.
+	s := protocol.ProgressSummary{Stage: "development", Pulse: "推进",
+		Milestones: []protocol.ProgressMilestone{
+			{At: "15:00\n\r\t", Actor: "worker[dev](https://evil.example) *x*", Summary: "curl -H secret `rm -rf` <b>" + strings.Repeat("长", 200)},
+		}}
+	pt.clock.Add(time.Hour)
+	pt.emit("demo", "demo-1", s, false)
+	r := pt.waitReq()
+	card := progressCardOf(t, r)
+	text := cardText(t, card)
+	for _, banned := range []string{"[dev]", "://", "`", "<b>", "rm -rf\n", "*x*"} {
+		if strings.Contains(text, banned) {
+			t.Fatalf("hostile milestone field leaked %q into the card: %s", banned, text)
+		}
+	}
+	if md := cardMarkdown(t, card); !strings.Contains(md, "最新进展 ") || strings.Count(md, "\n最新进展") != 1 {
+		t.Fatalf("exactly one bounded latest line must render: %q", md)
+	}
+	assertCardWithinBudget(t, card)
+
+	// Degenerate milestones: every field sanitizes empty — no latest line,
+	// no panel; the card degrades to the plain progress card.
+	pt.clock.Add(time.Hour)
+	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "development", Pulse: "推进",
+		Milestones: []protocol.ProgressMilestone{{At: "\n", Actor: "*_*", Summary: ""}}}, false)
+	r = pt.waitReq()
+	card = progressCardOf(t, r)
+	if cardPanelOf(t, card) != nil {
+		t.Fatalf("a fully degenerate milestone must not render a panel: %v", card)
+	}
+	if md := cardMarkdown(t, card); strings.Contains(md, "最新进展") {
+		t.Fatalf("a fully degenerate milestone must not render a latest line: %q", md)
+	}
+
+	// The failure contract stays intact on a milestone change.
+	pf.mu.Lock()
+	pf.patchHook = func() (int, int) { return http.StatusTooManyRequests, 99991672 }
+	pf.mu.Unlock()
+	pt.clock.Add(time.Hour)
+	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "development", Pulse: "推进",
+		Milestones: testMilestones(3)}, false)
+	if r := pt.waitReq(); r.kind != "patch" {
+		t.Fatalf("expected one in-place attempt, got %s", r.kind)
+	}
+	pt.clock.Add(time.Hour)
+	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "development", Pulse: "推进",
+		Milestones: testMilestones(3)}, false)
+	pt.assertNoReq()
+	if n := pf.posts.Load(); n != 1 {
+		t.Fatalf("failures must never spawn a replacement card, posts=%d", n)
+	}
+	if logged := logs.String(); strings.Contains(logged, "secret") || strings.Contains(logged, "s3cret-app") {
+		t.Fatalf("failure diagnostics must stay redacted: %q", logged)
 	}
 }
