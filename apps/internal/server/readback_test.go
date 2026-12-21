@@ -14,6 +14,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -194,20 +195,23 @@ func TestReadbackBoundaryRecapStable(t *testing.T) {
 	session := p.RunSession(j.Claim)
 	t0 := s.now().UTC()
 	at := func(d int) time.Time { return t0.Add(time.Duration(d) * 24 * time.Hour) }
-	put := func(id, kind, text string, d int) {
+	put := func(id, kind, text string, at time.Time) {
 		t.Helper()
 		e := p.Event{ID: id, Agent: "dev", Role: "worker", Kind: kind, Text: text,
-			Session: session, Time: at(d).UTC().Format(time.RFC3339Nano)}
+			Session: session, Time: at.UTC().Format(time.RFC3339Nano)}
 		if err := s.Log(context.Background(), j.Claim, e); err != nil {
 			t.Fatal(err)
 		}
 	}
-	put("wd1", "watchdog", "watchdog aborted the stuck command", 1)
-	put("cr1", "context_rotation", "rotated the context window", 1)
-	put("h1", "halt", "circuit breaker halted the run", 1)
-	put("mi1", "model_in", "原始模型请求", 1)
-	put("mo1", "model_out", "原始模型回复 ✅", 1)
-	put("cmd1", "command", "go test ./internal/...", 1)
+	// A real server stamps distinct times; the pair here must too, or a
+	// tied timestamp leaves the read order to the hash-sorted filenames
+	// and the model_out can precede its model_in.
+	put("wd1", "watchdog", "watchdog aborted the stuck command", at(1))
+	put("cr1", "context_rotation", "rotated the context window", at(1))
+	put("h1", "halt", "circuit breaker halted the run", at(1))
+	put("mi1", "model_in", "原始模型请求", at(1))
+	put("mo1", "model_out", "原始模型回复 ✅", at(1).Add(time.Second))
+	put("cmd1", "command", "go test ./internal/...", at(1))
 
 	readback := func() {
 		t.Helper()
@@ -263,22 +267,73 @@ func TestReadbackBoundaryRecapStable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(packed) == 0 {
+		t.Fatal("day-31 pack empty")
+	}
 	readback() // day 31: compressed archive, byte-exact record
 
 	s.now = func() time.Time { return base.Add(211 * 24 * time.Hour) }
+	// The day-31 pack, kept for the compaction comparison: compaction may
+	// rewrite the container to add the rebuildable summary (#636 leaves
+	// nothing else to compact away), so the record-level assertion is per
+	// event, fingerprint and segment — every original byte-identical —
+	// never whole-file equality.
+	before, have, err := loadArchive(filepath.Join(s.iaDir(project, issue), issueArchiveFile))
+	if err != nil || !have || before.Phase != "compressed" {
+		t.Fatalf("day-31 archive unreadable: %v %v %s", err, have, before.Phase)
+	}
 	s.sweepIssueArchives(context.Background())
-	after, err := os.ReadFile(filepath.Join(s.iaDir(project, issue), issueArchiveFile))
+	after, have, err := loadArchive(filepath.Join(s.iaDir(project, issue), issueArchiveFile))
+	if err != nil || !have {
+		t.Fatal(err)
+	}
+	marshal := func(e p.Event) string { b, _ := json.Marshal(e); return string(b) }
+	if len(after.Events) < len(before.Events) {
+		t.Fatalf("day-211 compaction lost events: %d -> %d", len(before.Events), len(after.Events))
+	}
+	for i, want := range before.Events {
+		if marshal(after.Events[i]) != marshal(want) {
+			t.Fatalf("day-211 compaction changed original event %s", want.ID)
+		}
+	}
+	for id, fp := range before.Prints {
+		if after.Prints[id] != fp {
+			t.Fatalf("day-211 compaction changed the fingerprint of %s", id)
+		}
+	}
+	if fmt.Sprint(after.Segments) != fmt.Sprint(before.Segments) {
+		t.Fatalf("day-211 compaction changed the segment references")
+	}
+	for _, e := range after.Events[len(before.Events):] {
+		if e.Kind != "summary" || e.Agent != "team" || e.Role != "system" ||
+			e.Time != before.EndedAt.UTC().Format(time.RFC3339Nano) {
+			t.Fatalf("day-211 compaction invented non-summary content: %+v", e)
+		}
+	}
+	if after.Phase != "compacted" {
+		t.Fatalf("day-211 phase %q, want compacted", after.Phase)
+	}
+	// Compaction is one rebuildable summary per delivery cycle: a second
+	// sweep adds nothing and rewrites nothing — the stable export a
+	// collaborator can diff across days.
+	stable, err := os.ReadFile(filepath.Join(s.iaDir(project, issue), issueArchiveFile))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(packed, after) {
-		t.Fatalf("day-211 compaction rewrote the record: permanent content must not be deleted")
+	s.now = func() time.Time { return base.Add(212 * 24 * time.Hour) }
+	s.sweepIssueArchives(context.Background())
+	stable2, err := os.ReadFile(filepath.Join(s.iaDir(project, issue), issueArchiveFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(stable, stable2) {
+		t.Fatalf("day-212 sweep rewrote an already compacted record")
 	}
 	readback() // day 211: byte-exact, three guardrail counts still each 1
 
 	// A reopen appends a new cycle beside the old records.
 	s.clearIssueEnd(project, issue)
-	put("cmd2", "command", "post-reopen command", 220)
+	put("cmd2", "command", "post-reopen command", at(220))
 	es, err := s.LogsQuery(context.Background(), p.LogQuery{Project: project, Issue: issue})
 	if err != nil {
 		t.Fatal(err)
