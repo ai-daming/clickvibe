@@ -310,8 +310,11 @@ func TestReadbackBoundaryRecapStable(t *testing.T) {
 			t.Fatalf("day-211 compaction invented non-summary content: %+v", e)
 		}
 	}
-	if after.Phase != "compacted" {
-		t.Fatalf("day-211 phase %q, want compacted", after.Phase)
+	// #636: compaction keeps every event and adds only the summary; the
+	// header stays "compressed" — "compacted" names only pre-#636
+	// reduced packages, and a complete record keeps its zeros provable.
+	if after.Phase != "compressed" || !after.Summarized {
+		t.Fatalf("day-211 phase %q summarized %v, want compressed+summarized", after.Phase, after.Summarized)
 	}
 	// Compaction is one rebuildable summary per delivery cycle: a second
 	// sweep adds nothing and rewrites nothing — the stable export a
@@ -327,7 +330,7 @@ func TestReadbackBoundaryRecapStable(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(stable, stable2) {
-		t.Fatalf("day-212 sweep rewrote an already compacted record")
+		t.Fatalf("day-212 sweep rewrote an already summarized record")
 	}
 	readback() // day 211: byte-exact, three guardrail counts still each 1
 
@@ -351,4 +354,150 @@ func TestReadbackBoundaryRecapStable(t *testing.T) {
 		t.Fatalf("reopen lost the old or the new record: %d", found)
 	}
 	_ = head
+}
+
+// TestRecapZeroProvabilityAcrossCompaction: the zero/unknown distinction
+// the recap rests on. A complete #636 record — its 210-day boundary adds
+// only the summary — proves its zeros: a run with no guardrail trigger
+// reports 0 on day 211 exactly as on day 1. A pre-#636 reduced package
+// proves nothing: its guardrail counters stay unknown, and the same holds
+// after a reopen packs a new full cycle beside the reduced record — the
+// header leaves the "compacted" phase, but the reduced events keep the
+// projection that names the lost measurement.
+func TestRecapZeroProvabilityAcrossCompaction(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	j, _ := finishIssue(t, s, f)
+	project, issue := pr.Name, j.Issue.ID
+	session := p.RunSession(j.Claim)
+	t0 := s.now().UTC()
+	at := func(d int) time.Time { return t0.Add(time.Duration(d) * 24 * time.Hour) }
+	put := func(id, kind, text string, at time.Time) {
+		t.Helper()
+		e := p.Event{ID: id, Agent: "dev", Role: "worker", Kind: kind, Text: text,
+			Session: session, Time: at.UTC().Format(time.RFC3339Nano)}
+		if err := s.Log(context.Background(), j.Claim, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A real run with a runner-proven start, a paired model round and no
+	// guardrail trigger at all.
+	start := p.Event{ID: "s0", Agent: "runner", Role: "runner", Kind: "start",
+		Session: session, Time: at(1).UTC().Format(time.RFC3339Nano)}
+	if err := s.Log(context.Background(), j.Claim, start); err != nil {
+		t.Fatal(err)
+	}
+	put("mi1", "model_in", "ask", at(1))
+	put("mo1", "model_out", "answer", at(1).Add(time.Second))
+	zero := 0
+	recap := func() {
+		t.Helper()
+		es, err := s.LogsQuery(context.Background(), p.LogQuery{Project: project, Issue: issue})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rep := projectRecap(es, 0)
+		for name, got := range map[string]*int{
+			"watchdog_terminations": rep.WatchdogTerminations,
+			"context_rotations":     rep.ContextRotations,
+			"circuit_breaks":        rep.CircuitBreaks,
+			"model_rounds":          rep.ModelRounds,
+		} {
+			want := &zero
+			if name == "model_rounds" {
+				one := 1
+				want = &one
+			}
+			if got == nil || *got != *want {
+				t.Fatalf("%s: %s, want %d", name, showInt(got), *want)
+			}
+		}
+		for _, e := range es {
+			if e.Kind == "watchdog" || e.Kind == "context_rotation" || e.Kind == "halt" {
+				continue
+			}
+			if e.ArchivePhase == "compacted" {
+				t.Fatalf("complete record event %s projects as compacted: %+v", e.ID, e)
+			}
+		}
+	}
+
+	recap() // day 1: online, zeros real
+	s.now = func() time.Time { return at(211) }
+	s.sweepIssueArchives(context.Background())
+	a, have, err := loadArchive(filepath.Join(s.iaDir(project, issue), issueArchiveFile))
+	if err != nil || !have {
+		t.Fatal(err)
+	}
+	if a.Phase != "compressed" || !a.Summarized {
+		t.Fatalf("day-211 header: phase %q summarized %v", a.Phase, a.Summarized)
+	}
+	recap() // day 211: complete compacted-cycle record still proves zero
+
+	// Now a legacy reduced package reopened by a new full cycle: the new
+	// events prove their own counts, the reduced trail keeps the guards
+	// unknown — one stripped cycle is enough to lose a trigger.
+	legacy := []p.Event{
+		{ID: "s1", Time: at(-1).UTC().Format(time.RFC3339Nano), Agent: "runner", Role: "runner", Kind: "start", Session: session},
+		{ID: "m1l", Time: at(0).UTC().Format(time.RFC3339Nano), Agent: "dev", Role: "worker", Kind: "model_in", To: "part 1/1", Session: session},
+		{ID: "m2l", Time: at(0).Add(time.Second).UTC().Format(time.RFC3339Nano), Agent: "dev", Role: "worker", Kind: "model_out", To: "part 1/1", Session: session},
+	}
+	ends := a.EndedAt
+	if err := os.WriteFile(filepath.Join(s.iaDir(project, issue), issueArchiveFile), func() []byte {
+		t.Helper()
+		prints := map[string]string{}
+		for i := range legacy {
+			legacy[i].Project, legacy[i].Issue = project, issue
+			prints[legacy[i].ID] = eventFingerprint(legacy[i])
+		}
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		if err := json.NewEncoder(gz).Encode(issueArchive{Project: project, Issue: issue,
+			Phase: "compacted", EndedAt: ends.Add(-24 * time.Hour), Events: legacy,
+			Prints: prints}); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Reopen: a late supplement packs beside the reduced record under the
+	// same confirmed end.
+	put("cmd2", "command", "post-reopen command", at(220))
+	s.now = func() time.Time { return at(251) }
+	s.sweepIssueArchives(context.Background())
+	es, err := s.LogsQuery(context.Background(), p.LogQuery{Project: project, Issue: issue})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reduced, full := 0, 0
+	for _, e := range es {
+		switch {
+		case e.ID == "s1" || e.ID == "m1l" || e.ID == "m2l":
+			if e.ArchivePhase != "compacted" {
+				t.Fatalf("reduced event %s projects %q, want compacted", e.ID, e.ArchivePhase)
+			}
+			reduced++
+		case e.ID == hash(j.Claim, "cmd2"):
+			if e.ArchivePhase != "compressed" {
+				t.Fatalf("new cycle event %s projects %q, want compressed", e.ID, e.ArchivePhase)
+			}
+			full++
+		}
+	}
+	if reduced != 3 || full != 1 {
+		t.Fatalf("mixed projection: %d reduced, %d full", reduced, full)
+	}
+	rep := projectRecap(es, 0)
+	if rep.WatchdogTerminations != nil || rep.ContextRotations != nil || rep.CircuitBreaks != nil {
+		t.Fatalf("reopened reduced trail must keep the guards unknown: %+v", rep)
+	}
+	// The reduced trail's round still counts: lost events never turn a
+	// positive measurement into an unknown.
+	if rep.ModelRounds == nil || *rep.ModelRounds != 1 {
+		t.Fatalf("model rounds over the mixed trail: %s, want 1", showInt(rep.ModelRounds))
+	}
 }

@@ -61,11 +61,14 @@ type endMark struct {
 
 // issueArchive is the single per-issue archive: the whole phase lives in
 // one self-describing file, so no separate index or summary can drift
-// apart from the events they describe. Phase is "compressed" while every
-// detail event is kept and "compacted" once only durable evidence
-// remains. Prints maps every archived event ID to the fingerprint of
-// exactly the fields sameTeamEvent judges, so replay dedup and conflict
-// detection survive compression and compaction alike.
+// apart from the events they describe. Since #636 compaction keeps every
+// detail event, a written record stays "compressed" for good and only
+// gains the rebuildable delivery summary; "compacted" names exactly the
+// reduced packages the pre-#636 (#599) compaction wrote, whose missing
+// events and bodies read as unknown, never as measured zeros. Prints
+// maps every archived event ID to the fingerprint of exactly the fields
+// sameTeamEvent judges, so replay dedup and conflict detection survive
+// compression and compaction alike.
 type issueArchive struct {
 	Project, Issue string
 	EndedAt        time.Time
@@ -73,6 +76,20 @@ type issueArchive struct {
 	Events         []p.Event
 	Prints         map[string]string
 	Goal           string
+	// Summarized records that the rebuildable delivery summary for the
+	// current cycle (the EndedAt this archive is bound to) has been
+	// written. It is the sweep's "done, don't redo" gate and resets when
+	// a re-delivery opens a new cycle.
+	Summarized bool `json:"summarized,omitempty"`
+	// Reduced lists the event IDs a pre-#636 compacted package carried:
+	// exactly the events that survived that compaction. Their query
+	// projection stays "compacted" whatever the header's phase is now, so
+	// a missing guardrail event reads as a lost measurement — never as a
+	// real zero — while events of complete records stay provable. Legacy
+	// archives leave the field empty and their "compacted" phase names
+	// the same fact; the list is stamped once, the first time new code
+	// rewrites such a package.
+	Reduced []string `json:"reduced,omitempty"`
 	// Segments lists the permanently kept body segments (#636): bodies
 	// at or above segBodyMin and originals streamed past the transfer
 	// limit live in Zstandard-compressed segment files under segments/,
@@ -345,19 +362,31 @@ func (s *Server) packOnline(project, issue, online string, ended time.Time, a *i
 		return false, nil
 	}
 	sort.Strings(names)
+	// A pre-#636 compacted package is being rewritten by new code for the
+	// first time — judged on the loaded phase, before any reopen flip
+	// below: stamp exactly the events the package already carried as its
+	// reduced record, so their query projection keeps naming the lost
+	// measurement after the header leaves the "compacted" phase. Events
+	// packed from here on are complete originals and never join the list;
+	// a crash before the save simply retries the same stamp next round.
+	if a.Phase == "compacted" && len(a.Reduced) == 0 {
+		for _, e := range a.Events {
+			a.Reduced = append(a.Reduced, e.ID)
+		}
+	}
 	// A re-delivered issue opens a new cycle: the archive re-binds to the
 	// newly confirmed end. The old summary and every original fingerprint
 	// stay untouched; the new cycle's increments rejoin the record in
-	// full and re-earn their own 30-day online window and 180-day
-	// detailed compressed keep — the old compacted phase never absorbs
-	// them.
+	// full and re-earn their own 30-day online window — the old cycle's
+	// phase never absorbs them, and the summary gate re-arms for the new
+	// cycle's own 210-day boundary.
 	if !a.EndedAt.Equal(ended) {
 		a.EndedAt = ended
 		if a.Phase == "compacted" {
 			a.Phase = "compressed"
 		}
+		a.Summarized = false
 	}
-	compacted := a.Phase == "compacted"
 	changed := false
 	reclaim := []string{}
 	segBodies := map[string]string{}
@@ -414,9 +443,6 @@ func (s *Server) packOnline(project, issue, online string, ended time.Time, a *i
 		if err = s.appendSegments(s.segDir(project, issue), segScopeIssue, segBodies, a); err != nil {
 			return false, err
 		}
-		if !compacted {
-			a.Phase = "compressed"
-		}
 		if err = s.saveArchive(s.iaDir(project, issue), *a); err != nil {
 			return false, err
 		}
@@ -429,11 +455,12 @@ func (s *Server) packOnline(project, issue, online string, ended time.Time, a *i
 	return changed, nil
 }
 
-// compactPhase reduces the archive to the issue's durable evidence: goal
+// compactPhase writes the issue's rebuildable delivery summary: the goal
 // (the issue title and body from the delivered decision, never the
 // runner's start text), results, approvals, commits, decisions, artifact
-// references and the #589 model_in/model_out collaboration metadata with
-// the model bodies stripped. The decision is read by the caller before
+// references and the #589 model_in/model_out collaboration metadata. It
+// deletes and strips nothing (#636): every detail event and body is the
+// permanent original. The decision is read by the caller before
 // any archive lock is taken — no Git read ever holds the global archive
 // lock. One system-authored summary event — its own ID, never an
 // approval object — carries the delivered goal, result, evidence, review
@@ -450,9 +477,11 @@ func (s *Server) compactPhase(pr p.Project, d decision, m endMark, a *issueArchi
 	// #636: compaction no longer deletes or strips anything. The record
 	// above is the permanent original; the summary event below is a
 	// rebuildable abstract bound to its own delivery cycle, never a
-	// replacement. Legacy compacted archives written by #599 stay as
-	// they are: their stripped bodies read as unknown, never guessed.
-	a.Phase = "compacted"
+	// replacement. The header stays "compressed": only the pre-#636
+	// packages still carry the "compacted" name, and their reduced
+	// record keeps reading as unknown, never guessed. The summary is
+	// written once per delivery cycle; Summarized gates the sweep.
+	a.Summarized = true
 	if a.Goal == "" {
 		a.Goal = d.Delivery.IssueTitle
 	}
@@ -479,8 +508,8 @@ func (s *Server) compactPhase(pr p.Project, d decision, m endMark, a *issueArchi
 // it. A legacy mark without a time is confirmed once, stamped with the
 // trusted now and returns on the spot; the clock never derives from an
 // mtime. An issue archived with no online increments that is not yet due
-// for compaction, or already compacted with no increments, skips the
-// expensive host confirmation entirely.
+// for compaction, or already summarized for its cycle with no increments,
+// skips the expensive host confirmation entirely.
 func (s *Server) archiveIssue(ctx context.Context, m endMark) {
 	pr, hosted := s.projects[m.Project]
 	if !hosted {
@@ -549,8 +578,8 @@ func (s *Server) archiveIssue(ctx context.Context, m endMark) {
 		return
 	}
 	// Nothing to do: an archived issue with no online increments that is
-	// not due for compaction, or an already compacted one, is skipped
-	// before any host call.
+	// not due for compaction, or already summarized for its cycle, is
+	// skipped before any host call.
 	a, have, err := loadArchive(filepath.Join(s.iaDir(m.Project, m.Issue), issueArchiveFile))
 	if err != nil {
 		unlock.Unlock()
@@ -561,7 +590,7 @@ func (s *Server) archiveIssue(ctx context.Context, m endMark) {
 	// archive and the end mark's time: a read error conservatively wakes
 	// the sweep instead of skipping.
 	refs, refErr := s.artifactRefs(m.Project, m.Issue, &a)
-	if refErr == nil && have && a.EndedAt.Equal(m.EndedAt) && onlineEventCountDir(s.logdir(m.Project, m.Issue)) == 0 && (a.Phase == "compacted" || !compactDue) && !s.artifactWorkPossible(m, refs, &d) {
+	if refErr == nil && have && a.EndedAt.Equal(m.EndedAt) && onlineEventCountDir(s.logdir(m.Project, m.Issue)) == 0 && (a.Summarized || !compactDue) && !s.artifactWorkPossible(m, refs, &d) {
 		unlock.Unlock()
 		return
 	}
@@ -621,7 +650,7 @@ func (s *Server) archiveIssue(ctx context.Context, m endMark) {
 	// decision already read above.
 	s.archive.Lock()
 	changed, err := s.packOnline(m.Project, m.Issue, s.logdir(m.Project, m.Issue), m.EndedAt, &a)
-	if err == nil && compactDue && (changed || a.Phase != "compacted") {
+	if err == nil && compactDue && (changed || !a.Summarized) {
 		err = s.compactPhase(pr, d, m, &a)
 	}
 	if err == nil && !s.now().Before(m.EndedAt.Add(artifactTempKeep)) {
@@ -892,9 +921,11 @@ func (s *Server) lookupArchived(dir, id string, e p.Event) (dedup bool, err erro
 
 // IssueArchiveStatus is the reusable state view for the console and the
 // results round: phase is "" while the issue is active or protected,
-// "online" inside the 30-day window, "compressed" afterwards and
-// "compacted" once only durable evidence remains. "corrupt" reports a
-// damaged archive that conservatively stopped the sweep.
+// "online" inside the 30-day window and "compressed" afterwards — the
+// phase a #636 record keeps for good, summary included. "compacted"
+// names only a pre-#636 reduced package still carried as such.
+// "corrupt" reports a damaged archive that conservatively stopped the
+// sweep.
 func (s *Server) IssueArchiveStatus(project, issue string) IssueArchiveStatus {
 	st := IssueArchiveStatus{}
 	m, ok := s.readIssueEnd(project, issue)

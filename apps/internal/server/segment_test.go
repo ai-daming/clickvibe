@@ -4,12 +4,14 @@ package server
 // above segBodyMin move into Zstandard-compressed, checksummed segments
 // under the issue archive directory; queries reattach them so the
 // result is byte-identical with the online phase; a corrupt or missing
-// segment is a loud error that conservatively stops the sweep; streamed
-// originals publish through staged copies with a full verification and
-// an atomic header publish, dedupe on an identical repost and conflict
-// on the same ID with other content; a re-delivered issue opens a new
-// cycle whose bodies join the store while the old records stay
-// queryable, and legacy gzip archives without segments still read.
+// segment is a loud error that conservatively stops the sweep; a
+// re-delivered issue opens a new cycle whose bodies join the store while
+// the old records stay queryable, and legacy gzip archives without
+// segments still read. Originals streamed past the single-event transfer
+// limit use the originals/<digest> artifact store (protocol original
+// manifest, pending handshake, /api/logs/artifact reassembly) — the
+// production streaming path, tested by the team, protocol and original
+// server tests; this store keeps only the pack-time big bodies.
 
 import (
 	"context"
@@ -161,69 +163,6 @@ func TestSegmentCorruptFailsLoud(t *testing.T) {
 	os.Remove(segs[0])
 	if _, err := s.Logs(t.Context(), "demo", "opaque"); err == nil {
 		t.Fatal("missing segment not refused")
-	}
-}
-
-// Streamed originals publish through staged chunks: verify-then-atomic
-// publish, byte-identical readback, an identical repost dedupes and a
-// same-ID different-content publish is an explicit conflict. Every
-// failure keeps the staged copy recoverable and names its phase.
-func TestSegmentPublishBodies(t *testing.T) {
-	s, f, _, _ := setup(t, false)
-	j, _ := finishIssue(t, s, f)
-	orig, sum := segTestBody(t, 3<<20)
-	id := archived(j.Claim, "b9")
-	half := len(orig) / 2
-	if n, err := s.StageBodyChunk("demo", "opaque", id, 0, strings.NewReader(orig[:half])); err != nil || int(n) != half {
-		t.Fatalf("chunk 1: %d %v", n, err)
-	}
-	if n, err := s.StageBodyChunk("demo", "opaque", id, int64(half), strings.NewReader(orig[half:])); err != nil || int(n) != len(orig)-half {
-		t.Fatalf("chunk 2: %d %v", n, err)
-	}
-	// A mismatched offset is refused without touching the staged copy.
-	if _, err := s.StageBodyChunk("demo", "opaque", id, 1, strings.NewReader("x")); err == nil {
-		t.Fatal("wrong offset accepted")
-	}
-	// A bad manifest digest fails verification and keeps the staged copy.
-	if err := s.publishBodies("demo", "opaque", []bodyManifest{{ID: id, Original: int64(len(orig)), SHA256: strings.Repeat("0", 64)}}); err == nil || !strings.Contains(err.Error(), "verify") {
-		t.Fatalf("bad digest not refused at verify: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(s.segDir("demo", "opaque"), segStagingDir, id)); err != nil {
-		t.Fatalf("staged copy not kept on failure: %v", err)
-	}
-	// The verified publish lands atomically and reads back identically.
-	if err := s.publishBodies("demo", "opaque", []bodyManifest{{ID: id, Original: int64(len(orig)), SHA256: sum}}); err != nil {
-		t.Fatalf("publish: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(s.segDir("demo", "opaque"), segStagingDir, id)); !os.IsNotExist(err) {
-		t.Fatalf("staged copy not reclaimed: %v", err)
-	}
-	got, ok, err := s.ReadBody("demo", "opaque", id)
-	if err != nil || !ok || string(got) != orig {
-		t.Fatalf("readback: ok=%v len=%d err=%v", ok, len(got), err)
-	}
-	// An identical repost is a dedupe, a differing one an explicit
-	// conflict — the published original never changes silently.
-	other, otherSum := segTestBody(t, 1024)
-	if err := s.publishBodies("demo", "opaque", []bodyManifest{{ID: id, Original: int64(len(orig)), SHA256: sum}}); err != nil {
-		t.Fatalf("identical repost: %v", err)
-	}
-	if err := s.publishBodies("demo", "opaque", []bodyManifest{{ID: id, Original: int64(len(other)), SHA256: otherSum}}); err == nil || !strings.Contains(err.Error(), "conflict") {
-		t.Fatalf("same-ID conflict not reported: %v", err)
-	}
-	if got, _, _ := s.ReadBody("demo", "opaque", id); string(got) != orig {
-		t.Fatal("conflicting publish replaced the original")
-	}
-	// An unknown body is an explicit unknown, never a fabricated value.
-	if got, ok, err := s.ReadBody("demo", "opaque", archived(j.Claim, "absent")); got != nil || ok || err != nil {
-		t.Fatalf("absent body: %v %v %v", got, ok, err)
-	}
-	// A foreign or traversing staged name is refused outright.
-	if _, err := s.StageBodyChunk("demo", "opaque", "../escape", 0, strings.NewReader("x")); err == nil {
-		t.Fatal("traversal staged name accepted")
-	}
-	if _, err := s.StageBodyChunk("demo", "opaque", "UPPER", 0, strings.NewReader("x")); err == nil {
-		t.Fatal("non-hex staged name accepted")
 	}
 }
 

@@ -171,7 +171,9 @@ func TestIssueArchiveCompaction(t *testing.T) {
 	s.now = func() time.Time { return base.Add(211 * 24 * time.Hour) }
 	s.sweepIssueArchives(context.Background())
 
-	if st := s.IssueArchiveStatus("demo", "opaque"); st.Phase != "compacted" {
+	// #636: the summary is written once per cycle; the header stays
+	// "compressed" — "compacted" names only pre-#636 reduced packages.
+	if st := s.IssueArchiveStatus("demo", "opaque"); st.Phase != "compressed" {
 		t.Fatalf("status: %+v", st)
 	}
 	logs, err := s.Logs(t.Context(), "demo", "opaque")
@@ -241,7 +243,7 @@ func TestIssueArchiveLateSupplement(t *testing.T) {
 	if !found {
 		t.Fatal("late supplement lost after merge")
 	}
-	if st := s.IssueArchiveStatus("demo", "opaque"); st.Phase != "compacted" {
+	if st := s.IssueArchiveStatus("demo", "opaque"); st.Phase != "compressed" {
 		t.Fatalf("status: %+v", st)
 	}
 	// And never crosses to another issue's query.

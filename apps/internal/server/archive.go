@@ -303,8 +303,24 @@ func (s *Server) LogsQuery(ctx context.Context, q p.LogQuery) ([]p.Event, error)
 			if (q.Project != "" && q.Project != a.Project) || (q.Issue != "" && q.Issue != a.Issue) {
 				return nil
 			}
+			// The reduced record a pre-#636 compacted package carried keeps
+			// the "compacted" projection whatever the header's phase is now:
+			// a missing guardrail kind there is a lost measurement, never a
+			// provable zero (recap reads exactly this phase). Events of
+			// complete records follow the header phase and stay provable.
+			var reduced map[string]bool
+			if len(a.Reduced) != 0 {
+				reduced = make(map[string]bool, len(a.Reduced))
+				for _, id := range a.Reduced {
+					reduced[id] = true
+				}
+			}
 			for _, e := range a.Events {
-				add(e, a.Phase)
+				status := a.Phase
+				if reduced[e.ID] {
+					status = "compacted"
+				}
+				add(e, status)
 			}
 			if scanErr != nil {
 				return scanErr

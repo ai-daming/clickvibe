@@ -720,7 +720,9 @@ func TestArchiveModelMetadataFingerprintGuard(t *testing.T) {
 	}
 	s.now = func() time.Time { return base.Add(211 * 24 * time.Hour) }
 	s.sweepIssueArchives(context.Background())
-	if st := s.IssueArchiveStatus("demo", "opaque"); st.Phase != "compacted" {
+	// #636: the summary is written once per cycle; the header stays
+	// "compressed" — "compacted" names only pre-#636 reduced packages.
+	if st := s.IssueArchiveStatus("demo", "opaque"); st.Phase != "compressed" {
 		t.Fatalf("compaction: %+v", st)
 	}
 	if err := s.Log(t.Context(), j.Claim, p.Event{ID: "m2", Agent: "w", Role: "worker", Kind: "model_out", To: "2/2", Text: "late model output", Session: p.RunSession(j.Claim)}); err != nil {

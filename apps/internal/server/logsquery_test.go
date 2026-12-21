@@ -382,7 +382,7 @@ func TestCompactionResidueNoResurrect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a.Phase != "compacted" {
+	if a.Phase != "compressed" {
 		t.Fatalf("phase: %q", a.Phase)
 	}
 	// Identical authored residues: the model_in with its original body
