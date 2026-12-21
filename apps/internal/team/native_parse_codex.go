@@ -211,14 +211,14 @@ func codexAddCompletedItem(ev *nativeEvidence, file, ts, id, itemType, status st
 	}
 	var argsRaw json.RawMessage
 	if len(args) > 0 {
-		argsRaw = rawJSON(mustJSON(args))
+		argsRaw = rawJSON(nativeMustJSON(args))
 	}
 	ev.ToolCalls = append(ev.ToolCalls, nativeToolCall{
 		ID: id, Name: itemType, Arguments: argsRaw, Timestamp: ts,
 		Status: status, Source: "item_completed", File: file,
 	})
 	res := nativeToolResult{
-		CallID: id, Name: itemType, Output: rawJSONValue(mustJSON(item)),
+		CallID: id, Name: itemType, Output: rawJSONValue(nativeMustJSON(item)),
 		Timestamp: ts, Status: status, Source: "item_completed", File: file,
 	}
 	switch status {
