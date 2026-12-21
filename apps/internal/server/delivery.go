@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -991,6 +993,16 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	d.Detail = x.Summary
 	x.Pending = ""
 	d.Wait = nil
+	// The completion notice is owed only when no live claim will announce
+	// the finish through its own release — the asynchronous merge that a
+	// wait re-drive or the merge queue completes without a Team lease. The
+	// stable notification identifier persists with the terminal decision
+	// itself, before any announcement: the crash window between the save
+	// and the emission re-announces under the same id instead of losing
+	// the notice, and receivers dedupe on it.
+	if key, _ := s.ownedLease(pr.Name, i.ID); key == "" && d.FinishNotice == "" {
+		d.FinishNotice = hash(pr.Name+"/"+i.ID, "finish")
+	}
 	if e := d.save(ctx, pr, i.ID); e != nil {
 		return e
 	}
@@ -1000,7 +1012,136 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	// receipt recovery and a reconciliation of a pre-close issue copy all
 	// converge on this path, so every real closure marks the same way.
 	s.markIssueEnd(pr.Name, i.ID, s.now())
+	if d.FinishNotice != "" && x.ApprovalMessage == "" {
+		// No approval receipt will report this terminal: the notice goes out
+		// here. When a receipt exists, resolvePending emits it and carries
+		// the completion notice with it, so the channels see one card update
+		// plus one completion line, never two competing notices.
+		if err := s.finishNotice(ctx, pr, i, d); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// finishNotice announces the terminal completion of a delivery that ended
+// without a live Team claim: the wait re-drive or the merge queue merged
+// the candidate and closed the issue while nobody held it, so the claim
+// release's own finish line never runs. The notice carries the delivered
+// PR and the merged target branch and goes out under the persisted stable
+// identifier the terminal decision armed — the Web conversation dedupes on
+// the identifier it stores with the message and the Feishu reply derives
+// its dedup key from it, so a crash-window replay of the same identifier
+// never doubles the notice.
+//
+// The identifier clears only after every registered channel callback has
+// returned — not as soon as the in-memory queue accepted the callback. A
+// process that dies while the callback is still queued or in flight leaves
+// the identifier armed, so the restarted Server replays the same id and the
+// receivers' persisted dedup suppresses any duplicate; the delivered state
+// never moves. The wait is bounded to a short grace so a fast subscriber
+// settles synchronously while a slow connector never holds the project lock
+// over its network I/O; past the grace the clear is persisted asynchronously
+// once the callback returns.
+func (s *Server) finishNotice(ctx context.Context, pr p.Project, i p.Issue, d *decision) error {
+	notice := d.FinishNotice
+	if notice == "" {
+		return nil
+	}
+	key := pr.Name + "/" + i.ID
+	s.finishMu.Lock()
+	if s.finishPending == nil {
+		s.finishPending = map[string]bool{}
+	}
+	if s.finishPending[key] {
+		s.finishMu.Unlock()
+		return nil
+	}
+	s.finishPending[key] = true
+	s.finishMu.Unlock()
+	unmark := func() {
+		s.finishMu.Lock()
+		delete(s.finishPending, key)
+		s.finishMu.Unlock()
+	}
+
+	it := s.item(pr.Name, i, *d)
+	// The terminal progress card goes out over the ordinary progress route:
+	// the closed status renders the card's completion state (Terminal), and
+	// the session notice below carries the merged branch and the PR.
+	s.progressChanged(pr.Name, i, false)
+	branch := s.projects[pr.Name].Base
+	prRef := ""
+	if it.PR.ID != "" {
+		prRef = "PR " + it.PR.ID + " "
+	}
+	dones, deferred := s.emitAck(it, p.Comment{Role: "server", RequestID: notice,
+		Text: "本次执行结束：#" + i.ID + " 的改动（" + prRef + "已合入 " + branch + "）已交付，任务关闭。",
+		At:   s.now().UTC()})
+	if len(dones) == 0 {
+		unmark()
+		d.FinishNotice = ""
+		return d.save(ctx, pr, i.ID)
+	}
+	all := make(chan struct{})
+	go func() {
+		defer close(all)
+		for _, done := range dones {
+			if done != nil {
+				<-done
+			}
+		}
+	}()
+	if !deferred {
+		// A fast in-process subscriber (tests, local sinks) usually settles
+		// inside the grace, so the persisted identifier clears before the
+		// pass returns. A deferred connector never waits here: its network
+		// callback runs outside the project lock and settles asynchronously.
+		timer := time.NewTimer(50 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-all:
+			defer unmark()
+			if d.FinishNotice != notice {
+				return nil
+			}
+			d.FinishNotice = ""
+			return d.save(ctx, pr, i.ID)
+		case <-timer.C:
+		}
+	}
+	go func() {
+		<-all
+		s.clearFinishNotice(pr.Name, i.ID, notice, key, unmark)
+	}()
+	return nil
+}
+
+// clearFinishNotice settles the owed identifier once the asynchronous channel
+// callbacks have returned: the notice is no longer only sitting in an in-memory
+// queue, so a crash from here replays nothing. It reads the current decision
+// under the project lock and clears only the exact identifier it observed, so
+// a concurrent state change is never overwritten.
+func (s *Server) clearFinishNotice(project, issue, notice, key string, unmark func()) {
+	defer unmark()
+	unlock := s.pl(project)
+	unlock.Lock()
+	defer unlock.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	pr := s.projects[project]
+	d, err := readDecision(ctx, pr, issue)
+	if err != nil {
+		slog.Error("read decision to clear finish notice", "project", project, "issue", issue, "err", Safe(err))
+		return
+	}
+	if d.FinishNotice != notice {
+		return
+	}
+	d.FinishNotice = ""
+	if err := d.save(ctx, pr, issue); err != nil {
+		slog.Error("clear finish notice", "project", project, "issue", issue, "err", Safe(err))
+	}
 }
 
 // Only move past a pending write when the provider confirms its effect.
