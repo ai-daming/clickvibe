@@ -26,9 +26,10 @@ const (
 
 // StorageEntry kinds.
 const (
-	StorageWorkspace    = "workspace"
-	StorageGoBuildCache = "go_build_cache"
-	StorageRuntimeOther = "runtime_other"
+	StorageWorkspace       = "workspace"
+	StorageTeamDiagnostics = "team_diagnostics"
+	StorageGoBuildCache    = "go_build_cache"
+	StorageRuntimeOther    = "runtime_other"
 )
 
 // A StorageEntry is one bounded fact about one directory class. The label
@@ -50,6 +51,19 @@ type StorageEntry struct {
 	CacheID        string `json:"cache_id,omitempty"`
 	CountedInAdmin bool   `json:"counted_in_admin,omitempty"`
 	Reason         string `json:"reason,omitempty"`
+	// EligibleAt is the earliest reliably derived reclaim time for the
+	// cleanable independent copy this entry names; omitted when no
+	// reliable time exists (a live team, an unarchived pending event, an
+	// unreadable object or a record without trustworthy time). It is a
+	// preview fact: the actual reclaim still verifies ownership, terminal
+	// state and pending protection again at execution time.
+	EligibleAt *time.Time `json:"eligible_at,omitempty"`
+	// EstimatedBytes is the amount this entry is expected to release when
+	// reclaimed; omitted when the amount is unknown (an unreadable walk or
+	// a record without a reliable reclaim time). It is an estimate only:
+	// the execution record's released bytes come from the measured
+	// removal in StorageReport.FreedBytes.
+	EstimatedBytes *int64 `json:"estimated_bytes,omitempty"`
 }
 
 // StorageDisk is one statfs sample of the runtime's filesystem. A failed
