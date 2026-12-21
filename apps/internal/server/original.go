@@ -14,6 +14,7 @@ import (
 	"syscall"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/klauspost/compress/zstd"
 )
 
 // isPublishedKind reports whether an event kind names a durable content
@@ -83,7 +84,28 @@ func (s *Server) verifyAndStageOriginal(adir string, m p.OriginalManifest) (*os.
 			return nil, err
 		}
 		h := sha256.New()
-		n, err := io.Copy(io.MultiWriter(tmp, whole, h), f)
+		var n int64
+		if m.Compression == p.OriginalCompressionZstd {
+			info, ierr := f.Stat()
+			if ierr != nil || info.Size() != seg.Stored {
+				f.Close()
+				tmp.Close()
+				if ierr == nil {
+					ierr = fmt.Errorf("original segment %d holds %d stored bytes, manifest says %d", seg.Index, info.Size(), seg.Stored)
+				}
+				return nil, ierr
+			}
+			z, zerr := zstd.NewReader(f)
+			if zerr != nil {
+				f.Close()
+				tmp.Close()
+				return nil, fmt.Errorf("original segment %d does not decompress: %v", seg.Index, zerr)
+			}
+			n, err = io.Copy(io.MultiWriter(tmp, whole, h), z)
+			z.Close()
+		} else {
+			n, err = io.Copy(io.MultiWriter(tmp, whole, h), f)
+		}
 		f.Close()
 		if err != nil {
 			tmp.Close()

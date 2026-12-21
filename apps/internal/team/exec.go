@@ -412,9 +412,9 @@ func (t *team) logModelOriginal(ctx context.Context, agent, role, kind, text str
 		// only honest transport, never a fake original.
 		return t.logModelParts(ctx, agent, role, kind, text)
 	}
+	evID := t.newEventID()
 	t.mu.Lock()
 	m := t.members[agent]
-	evID := t.newEventID()
 	session := t.session
 	t.mu.Unlock()
 	manifest, err := storeOriginal(dir, session, evID, strings.NewReader(text))

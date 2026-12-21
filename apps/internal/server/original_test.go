@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,9 +11,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/klauspost/compress/zstd"
 )
 
 // stageOriginal publishes one single-segment original into an issue's
@@ -39,6 +42,159 @@ func stageOriginal(t *testing.T, adir, data string) (string, p.OriginalManifest)
 		t.Fatal(err)
 	}
 	return digest, m
+}
+
+// stageCompressedOriginal publishes one multi-segment Zstandard original
+// exactly the way the Team writer's layout describes it, so the Server's
+// download path is exercised against the real compressed format.
+func stageCompressedOriginal(t *testing.T, adir, data string, segSize int) string {
+	t.Helper()
+	whole := sha256.Sum256([]byte(data))
+	digest := hex.EncodeToString(whole[:])
+	dir := filepath.Join(adir, p.OriginalsRoot, digest)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	m := p.OriginalManifest{Version: 1, Compression: p.OriginalCompressionZstd, Digest: digest, Size: int64(len(data))}
+	for off := 0; off < len(data); off += segSize {
+		end := off + segSize
+		if end > len(data) {
+			end = len(data)
+		}
+		chunk := []byte(data[off:end])
+		var buf bytes.Buffer
+		z, err := zstd.NewWriter(&buf, zstd.WithEncoderLevel(zstd.SpeedDefault))
+		if err != nil {
+			t.Fatal(err)
+		}
+		z.Write(chunk)
+		z.Close()
+		segSum := sha256.Sum256(chunk)
+		if err := os.WriteFile(filepath.Join(dir, p.OriginalSegmentFile(len(m.Segments))), buf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		m.Segments = append(m.Segments, p.OriginalSegment{Index: len(m.Segments), Offset: int64(off), Size: int64(len(chunk)), Stored: int64(buf.Len()), Digest: hex.EncodeToString(segSum[:])})
+	}
+	b, _ := json.Marshal(m)
+	if err := os.WriteFile(filepath.Join(dir, p.OriginalManifestName), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return digest
+}
+
+// A real multi-segment compressed original downloads byte-exact, and the
+// legacy raw layout beside it keeps reading — the two formats mix.
+func TestOriginalCompressedMultiSegmentDownload(t *testing.T) {
+	t.Parallel()
+	s, _, _, _ := setup(t, false)
+	j, e := s.Claim(t.Context())
+	if e != nil || j.ArtifactDir == "" {
+		t.Fatalf("missing shared archive %v", e)
+	}
+	data := strings.Repeat("segmented compressed original ", 300)
+	digest := stageCompressedOriginal(t, j.ArtifactDir, data, 1024)
+	ev := p.Event{ID: "ev-o2", Agent: "dev", Role: "worker", Kind: p.OriginalKind, To: digest, Text: p.OriginalRel(digest)}
+	if err := s.Log(t.Context(), j.Claim, ev); err != nil {
+		t.Fatal(err)
+	}
+	h := s.Handler("runner", "admin", "secret", http.NotFoundHandler())
+	q := url.Values{"project": {j.Project.Name}, "issue": {j.Issue.ID}, "digest": {digest}}
+	r := httptest.NewRequest("GET", "/api/logs/artifact?"+q.Encode(), nil)
+	r.SetBasicAuth("admin", "secret")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 200 || w.Body.String() != data {
+		t.Fatalf("compressed original download %d, %d bytes vs %d", w.Code, w.Body.Len(), len(data))
+	}
+}
+
+// A bad package names the failing stage and the exact segment — query and
+// download can locate the failure, never a silent truncation or another
+// segment's content.
+func TestOriginalBadSegmentNamesStageAndSegment(t *testing.T) {
+	t.Parallel()
+	s, _, _, _ := setup(t, false)
+	j, e := s.Claim(t.Context())
+	if e != nil {
+		t.Fatal(e)
+	}
+	data := strings.Repeat("multi segment body ", 400) // > 3 segments at 1024
+	digest := stageCompressedOriginal(t, j.ArtifactDir, data, 1024)
+	// Damage segment 2 of the package: the served failure names it.
+	seg := filepath.Join(j.ArtifactDir, p.OriginalsRoot, digest, p.OriginalSegmentFile(2))
+	if err := os.WriteFile(seg, []byte("not a zstd stream"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := s.Handler("runner", "admin", "secret", http.NotFoundHandler())
+	get := func(d string) *httptest.ResponseRecorder {
+		q := url.Values{"project": {j.Project.Name}, "issue": {j.Issue.ID}, "digest": {d}}
+		r := httptest.NewRequest("GET", "/api/logs/artifact?"+q.Encode(), nil)
+		r.SetBasicAuth("admin", "secret")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	w := get(digest)
+	if w.Code != 500 || !strings.Contains(w.Body.String(), "segment 2") {
+		t.Fatalf("bad package answered %d %q, want a stage-naming diagnostic for segment 2", w.Code, w.Body.String())
+	}
+}
+
+// A streamed original's pending flag is lifted only once its event is
+// durably archived — and only exactly that publish's identity.
+func TestOriginalPendingClearedOnlyAfterDurableArchive(t *testing.T) {
+	t.Parallel()
+	s, _, _, _ := setup(t, false)
+	j, e := s.Claim(t.Context())
+	if e != nil {
+		t.Fatal(e)
+	}
+	data := "pending original payload"
+	digest, _ := stageOriginal(t, j.ArtifactDir, data)
+	rel := p.OriginalRel(digest)
+	flagA := filepath.Join(j.ArtifactDir, ".pending", p.ArtifactPendingName(digest, rel, "", "ev-p1"))
+	flagB := filepath.Join(j.ArtifactDir, ".pending", p.ArtifactPendingName(digest, rel, "", "ev-p2"))
+	if err := os.MkdirAll(filepath.Dir(flagA), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(flagA, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(flagB, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ev := p.Event{ID: "ev-p1", Agent: "dev", Role: "worker", Kind: p.OriginalKind, To: digest, Text: rel}
+	// The genuine durable archive lifts exactly this publish's flag —
+	// never another publish's flag of the same digest.
+	if err := s.Log(t.Context(), j.Claim, ev); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(flagA); !os.IsNotExist(err) {
+		t.Fatalf("pending flag not cleared after durable archive: %v", err)
+	}
+	if _, err := os.Lstat(flagB); err != nil {
+		t.Fatalf("another publish's flag wrongly lifted: %v", err)
+	}
+	// The same ID describing different content conflicts explicitly and
+	// must never lift anything: confirmation is bound to the candidate.
+	other := sha256.Sum256([]byte("other"))
+	conflict := ev
+	conflict.To = hex.EncodeToString(other[:])
+	if err := s.Log(t.Context(), j.Claim, conflict); err == nil {
+		t.Fatal("conflicting replay accepted")
+	}
+	if _, err := os.Lstat(flagB); err != nil {
+		t.Fatalf("conflict lifted a pending flag: %v", err)
+	}
+	// The second publish's own durable event lifts its own flag.
+	ev2 := ev
+	ev2.ID = "ev-p2"
+	if err := s.Log(t.Context(), j.Claim, ev2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(flagB); !os.IsNotExist(err) {
+		t.Fatalf("second pending flag not cleared after its own archive: %v", err)
+	}
 }
 
 func TestOriginalArchiveDedupeConflictDownload(t *testing.T) {

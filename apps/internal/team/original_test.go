@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -12,14 +13,8 @@ import (
 	"testing"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/klauspost/compress/zstd"
 )
-
-func restoreSegmentSize(t *testing.T, size int64) {
-	t.Helper()
-	old := originalSegmentSize
-	originalSegmentSize = size
-	t.Cleanup(func() { originalSegmentSize = old })
-}
 
 func readPublishedOriginal(t *testing.T, adir, digest string) ([]byte, protocol.OriginalManifest) {
 	t.Helper()
@@ -40,15 +35,39 @@ func readPublishedOriginal(t *testing.T, adir, digest string) ([]byte, protocol.
 		if err != nil {
 			t.Fatal(err)
 		}
-		if int64(len(sb)) != seg.Size {
+		if m.Compression == protocol.OriginalCompressionZstd {
+			if int64(len(sb)) != seg.Stored {
+				t.Fatalf("segment %d stored %d bytes, manifest %d", seg.Index, len(sb), seg.Stored)
+			}
+			z, err := zstd.NewReader(bytes.NewReader(sb))
+			if err != nil {
+				t.Fatalf("segment %d does not decompress: %v", seg.Index, err)
+			}
+			var raw bytes.Buffer
+			if _, err := io.Copy(&raw, z); err != nil {
+				t.Fatalf("segment %d decompress: %v", seg.Index, err)
+			}
+			z.Close()
+			sb = raw.Bytes()
+		} else if int64(len(sb)) != seg.Size {
 			t.Fatalf("segment %d size %d, manifest %d", seg.Index, len(sb), seg.Size)
 		}
-		if got := hex.EncodeToString(sha256.New().Sum(append([]byte{}, sb...))); got != seg.Digest && sha256.Sum256(sb) != sha256.Sum256(sb) {
+		// A real checksum: exactly this segment's original bytes against
+		// exactly this segment's recorded digest.
+		sum := sha256.Sum256(sb)
+		if int64(len(sb)) != seg.Size || hex.EncodeToString(sum[:]) != seg.Digest {
 			t.Fatalf("segment %d digest mismatch", seg.Index)
 		}
 		out.Write(sb)
 	}
 	return out.Bytes(), m
+}
+
+func restoreSegmentSize(t *testing.T, size int64) {
+	t.Helper()
+	old := originalSegmentSize
+	originalSegmentSize = size
+	t.Cleanup(func() { originalSegmentSize = old })
 }
 
 func TestStoreOriginalSegmentsAndManifest(t *testing.T) {
@@ -149,4 +168,115 @@ func TestStoreOriginalEmptyAndLinkedRoot(t *testing.T) {
 		t.Fatal("linked archive root accepted")
 	}
 	_ = io.Discard
+}
+
+// A source that fails mid-stream — the write-full / dying-source failure —
+// leaves nothing published: no digest directory, no reclaimable residue
+// under originals/, and the same content stores cleanly on the retry, so
+// the source itself stays the recoverable copy.
+func TestStoreOriginalSourceFailureLeavesNothingPublished(t *testing.T) {
+	restoreSegmentSize(t, 1024)
+	adir := t.TempDir()
+	text := strings.Repeat("partial", 500) // 3500 bytes, spans segments
+	_, err := storeOriginal(adir, "s", "ev-x", &failingReader{r: strings.NewReader(text), failAt: 2000})
+	if err == nil || !strings.Contains(err.Error(), "source failed mid-stream") {
+		t.Fatalf("mid-stream failure not surfaced with its phase: %v", err)
+	}
+	if es, _ := os.ReadDir(filepath.Join(adir, protocol.OriginalsRoot)); len(es) != 0 {
+		t.Fatalf("failed publish left residue under originals: %v", es)
+	}
+	// The source is intact: the retry recovers it byte-exact.
+	m, err := storeOriginal(adir, "s", "ev-y", strings.NewReader(text))
+	if err != nil {
+		t.Fatalf("retry after failure: %v", err)
+	}
+	got, _ := readPublishedOriginal(t, adir, m.Digest)
+	if string(got) != text {
+		t.Fatal("retry did not recover the source byte-exact")
+	}
+}
+
+type failingReader struct {
+	r      io.Reader
+	failAt int
+}
+
+func (r *failingReader) Read(p []byte) (int, error) {
+	if r.failAt <= 0 {
+		return 0, errors.New("phase store: source failed mid-stream")
+	}
+	if len(p) > r.failAt {
+		p = p[:r.failAt]
+	}
+	n, err := r.r.Read(p)
+	r.failAt -= n
+	return n, err
+}
+
+// An unwritable staging root — the write-full case — refuses the publish
+// before anything is created, and the source stays recoverable.
+func TestStoreOriginalUnwritableStagingRefusesAndRecovers(t *testing.T) {
+	restoreSegmentSize(t, 1024)
+	root := t.TempDir()
+	adir := filepath.Join(root, "adir")
+	if err := os.MkdirAll(adir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(root, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	text := strings.Repeat("data", 1000)
+	_, err := storeOriginal(adir, "s", "ev-z", strings.NewReader(text))
+	os.Chmod(root, 0o700) // restore first so the retry can stage again
+	if err == nil {
+		t.Fatal("unwritable staging accepted a publish")
+	}
+	if es, _ := os.ReadDir(filepath.Join(adir, protocol.OriginalsRoot)); len(es) != 0 {
+		t.Fatalf("refused publish left residue: %v", es)
+	}
+	m, err := storeOriginal(adir, "s", "ev-z2", strings.NewReader(text))
+	if err != nil {
+		t.Fatalf("recover after staging restored: %v", err)
+	}
+	got, _ := readPublishedOriginal(t, adir, m.Digest)
+	if string(got) != text {
+		t.Fatal("recovered copy not byte-exact")
+	}
+}
+
+// A real multi-segment compressed original: every segment verified by its
+// own digest against its own decompressed bytes, compression actually
+// shrinking the stored copy, and the pending flag bound to the publish.
+func TestStoreOriginalCompressedMultiSegmentVerified(t *testing.T) {
+	restoreSegmentSize(t, 2048)
+	adir := t.TempDir()
+	text := strings.Repeat("compressible pattern ", 600) // 12600 bytes -> 7 segments
+	m, err := storeOriginal(adir, "sess-9", "ev-9", strings.NewReader(text))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Compression != protocol.OriginalCompressionZstd {
+		t.Fatalf("compression %q, want zstd", m.Compression)
+	}
+	if len(m.Segments) < 2 {
+		t.Fatalf("multi-segment expected, got %d", len(m.Segments))
+	}
+	var stored int64
+	for _, seg := range m.Segments {
+		stored += seg.Stored
+		if seg.Stored <= 0 || seg.Stored > seg.Size {
+			t.Fatalf("segment %d stored %d for %d original bytes", seg.Index, seg.Stored, seg.Size)
+		}
+	}
+	if stored >= m.Size {
+		t.Fatalf("compression gained nothing: %d stored for %d original", stored, m.Size)
+	}
+	got, _ := readPublishedOriginal(t, adir, m.Digest)
+	if string(got) != text {
+		t.Fatal("multi-segment original not byte-exact")
+	}
+	flag := protocol.ArtifactPendingName(m.Digest, protocol.OriginalRel(m.Digest), "sess-9", "ev-9")
+	if _, err := os.Lstat(filepath.Join(adir, ".pending", flag)); err != nil {
+		t.Fatalf("pending flag missing: %v", err)
+	}
 }

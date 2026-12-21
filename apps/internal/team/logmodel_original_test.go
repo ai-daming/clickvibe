@@ -1,9 +1,6 @@
 package team
 
 import (
-	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -34,30 +31,21 @@ func TestLogModelBeyondLimitStreamsOriginal(t *testing.T) {
 	if e.Kind != protocol.OriginalKind || len(e.To) != 64 || e.Text != protocol.OriginalRel(e.To) {
 		t.Fatalf("original event malformed: %+v", e)
 	}
-	// The bytes on disk reassemble to the full body byte-exact.
-	// Read all segments through the manifest for the exact comparison.
-	dir := filepath.Join(tm.job.ArtifactDir, protocol.OriginalsRoot, e.To)
-	mb, err := os.ReadFile(filepath.Join(dir, protocol.OriginalManifestName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var m protocol.OriginalManifest
-	if err := json.Unmarshal(mb, &m); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Valid(); err != nil {
-		t.Fatal(err)
-	}
-	var got []byte
-	for _, seg := range m.Segments {
-		sb, err := os.ReadFile(filepath.Join(dir, protocol.OriginalSegmentFile(seg.Index)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		got = append(got, sb...)
-	}
+	// The bytes on disk decompress and reassemble to the full body byte-exact.
+	got, m := readPublishedOriginal(t, tm.job.ArtifactDir, e.To)
 	if string(got) != text {
 		t.Fatalf("original not byte-exact: %d vs %d bytes", len(got), len(text))
+	}
+	if m.Compression != protocol.OriginalCompressionZstd {
+		t.Fatalf("original stored uncompressed: %q", m.Compression)
+	}
+	if len(m.Segments) < 2 {
+		t.Fatalf("expected a real multi-segment original, got %d segments", len(m.Segments))
+	}
+	for i, seg := range m.Segments {
+		if i < len(m.Segments)-1 && seg.Size != originalSegmentSize {
+			t.Fatalf("segment %d is not full: %d bytes", i, seg.Size)
+		}
 	}
 }
 

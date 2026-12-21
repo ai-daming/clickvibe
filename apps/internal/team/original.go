@@ -14,6 +14,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 	tw "github.com/ai-daming/clickvibe/apps/internal/tempwrite"
+	"github.com/klauspost/compress/zstd"
 )
 
 // originalSegmentSize is the trial segmentation target; the test suite
@@ -22,9 +23,14 @@ var originalSegmentSize = int64(protocol.OriginalSegmentSize)
 
 // storeOriginal streams one large original — unbounded, never buffered
 // whole in memory — into the issue's artifact store under its digest, in
-// fixed-size segments with a manifest. The layout and the manifest live
-// in the protocol package, so the Server's download reassembles the same
-// bytes from the same description without any private convention.
+// fixed-size segments with a manifest. Each segment file holds its
+// original bytes Zstandard level 3 compressed; the manifest records, per
+// segment, the original byte range, the original and compressed byte
+// counts and the SHA-256 over exactly those original bytes. The layout
+// and the manifest live in the protocol package, so the Server's
+// download reassembles the same bytes from the same description without
+// any private convention. Legacy raw manifests (no compression field)
+// stay readable.
 //
 // The publish follows the artifact contract: the staged tree is written
 // inside a marked temp directory under the artifacts root (a sibling of
@@ -68,26 +74,37 @@ func storeOriginal(dir, session, evID string, src io.Reader) (protocol.OriginalM
 	whole := sha256.New()
 	seg := sha256.New()
 	var segF *os.File
+	var zw *zstd.Encoder
 	var w io.Writer
 	manifest.Version = 1
+	manifest.Compression = protocol.OriginalCompressionZstd
 	var off, current int64
 	endSegment := func() error {
 		if segF == nil {
 			return nil
 		}
-		if f, ok := w.(*os.File); ok {
-			if err := f.Sync(); err != nil {
+		if zw != nil {
+			if err := zw.Close(); err != nil {
 				return err
 			}
+			zw = nil
+			w = nil
+		}
+		info, err := segF.Stat()
+		if err != nil {
+			return err
+		}
+		if err := segF.Sync(); err != nil {
+			return err
 		}
 		if err := segF.Close(); err != nil {
 			return err
 		}
 		manifest.Segments = append(manifest.Segments, protocol.OriginalSegment{
 			Index: len(manifest.Segments), Offset: off - current, Size: current,
-			Digest: hex.EncodeToString(seg.Sum(nil)),
+			Stored: info.Size(), Digest: hex.EncodeToString(seg.Sum(nil)),
 		})
-		segF, w = nil, nil
+		segF = nil
 		seg.Reset()
 		current = 0
 		return nil
@@ -97,7 +114,12 @@ func storeOriginal(dir, session, evID string, src io.Reader) (protocol.OriginalM
 		if err != nil {
 			return err
 		}
-		segF, w = f, f
+		z, err := zstd.NewWriter(f, zstd.WithEncoderLevel(zstd.SpeedDefault))
+		if err != nil {
+			f.Close()
+			return err
+		}
+		segF, zw, w = f, z, z
 		return nil
 	}
 	copyBuf := make([]byte, 1<<20)

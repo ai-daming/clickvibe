@@ -14,6 +14,12 @@ import (
 // reassembles the original bytes from it, the pending protection and the
 // replay verdicts use the same digest, and nothing guesses.
 const (
+	// OriginalCompressionZstd marks a manifest whose segment files hold
+	// Zstandard (level 3) compressed bytes. A manifest without the field
+	// holds raw original bytes — the legacy layout every reader keeps
+	// accepting, never a reason to rewrite history.
+	OriginalCompressionZstd = "zstd"
+
 	// OriginalKind is the event kind of a streamed original. Like an
 	// artifact event it carries the content digest in To and the managed
 	// relative path in Text; unlike an artifact it has no retention
@@ -39,23 +45,27 @@ const (
 // OriginalSegment describes one segment of a streamed original: the
 // range of the original bytes it holds, the exact original byte count
 // and the digest of exactly those bytes. The on-disk segment file is
-// uncompressed raw original bytes, so Size is also the stored size and
-// the range is directly checkable.
+// raw original bytes in the legacy layout (Stored absent, equal to
+// Size) or their Zstandard level 3 compression (Stored the compressed
+// byte count) — the manifest's Compression field decides, so Size stays
+// the directly checkable original count either way.
 type OriginalSegment struct {
-	Index  int    `json:"index"`          // 0-based, contiguous
-	Offset int64  `json:"offset"`         // byte offset in the original
-	Size   int64  `json:"size"`           // original bytes in this segment
-	Digest string `json:"digest"`         // lowercase 64-hex of those bytes
+	Index  int    `json:"index"`  // 0-based, contiguous
+	Offset int64  `json:"offset"` // byte offset in the original
+	Size   int64  `json:"size"`
+	Stored int64  `json:"stored,omitempty"` // bytes on disk; absent (== Size) in the legacy raw layout
+	Digest string `json:"digest"`           // lowercase 64-hex of those original bytes
 }
 
 // OriginalManifest describes one streamed original. Digest is the digest
 // of the whole original byte sequence — the identity every event,
 // pending flag and read is bound to.
 type OriginalManifest struct {
-	Version  int               `json:"version"` // 1
-	Digest   string            `json:"digest"`
-	Size     int64             `json:"size"`
-	Segments []OriginalSegment `json:"segments"`
+	Version     int               `json:"version"`               // 1
+	Compression string            `json:"compression,omitempty"` // "" = raw (legacy), OriginalCompressionZstd
+	Digest      string            `json:"digest"`
+	Size        int64             `json:"size"`
+	Segments    []OriginalSegment `json:"segments"`
 }
 
 // OriginalRel returns the managed relative path an original event carries
@@ -90,6 +100,9 @@ func (m *OriginalManifest) Valid() error {
 	if m.Version != 1 {
 		return fmt.Errorf("unsupported original manifest version %d", m.Version)
 	}
+	if m.Compression != "" && m.Compression != OriginalCompressionZstd {
+		return fmt.Errorf("unsupported original compression %q", m.Compression)
+	}
 	if !artifactShape(m.Digest) {
 		return fmt.Errorf("original digest is not a lowercase 64-hex digest")
 	}
@@ -97,6 +110,15 @@ func (m *OriginalManifest) Valid() error {
 	for i, seg := range m.Segments {
 		if seg.Index != i || seg.Offset != off || seg.Size < 0 || !artifactShape(seg.Digest) {
 			return fmt.Errorf("original segment %d is out of range or misdescribed", i)
+		}
+		if seg.Stored < 0 {
+			return fmt.Errorf("original segment %d records a negative stored size", i)
+		}
+		if m.Compression == OriginalCompressionZstd && seg.Stored <= 0 {
+			return fmt.Errorf("compressed original segment %d records no stored size", i)
+		}
+		if m.Compression == "" && seg.Stored != 0 && seg.Stored != seg.Size {
+			return fmt.Errorf("raw original segment %d records %d stored bytes for %d original bytes", i, seg.Stored, seg.Size)
 		}
 		off += seg.Size
 	}
