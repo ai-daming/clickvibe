@@ -322,15 +322,24 @@ func TestResetStreakCountsReviewerStatedResets(t *testing.T) {
 }
 
 // TestGuardDefaultsAndProjectOverride: unset thresholds keep the safe
-// defaults; a project override wins over the node-level value for the
-// job-level breakers; process-level thresholds stay node-level.
+// defaults — max_run_seconds has no default bound: unset or zero means no
+// total-run limit; a project override wins over the node-level value for
+// the job-level breakers; process-level thresholds stay node-level.
 func TestGuardDefaultsAndProjectOverride(t *testing.T) {
 	g := resolveGuard(nil, p.Models{TimeoutSeconds: 90})
-	if g.maxRun != defMaxRun || g.maxReviews != defMaxReviews || g.maxResets != defMaxResets {
-		t.Fatalf("unset guardrails must keep the safe defaults: %+v", g)
+	if g.maxRun != 0 || g.maxReviews != defMaxReviews || g.maxResets != defMaxResets {
+		t.Fatalf("unset guardrails must keep the safe defaults, no run bound: %+v", g)
 	}
 	if g.noProgress != defNoProgress || g.rotateBytes != defRotateKB<<10 {
 		t.Fatalf("unset watchdog and rotation must keep the safe defaults: %+v", g)
+	}
+	g = resolveGuard(nil, p.Models{TimeoutSeconds: 90, MaxRunSeconds: 0})
+	if g.maxRun != 0 {
+		t.Fatalf("explicit max_run_seconds = 0 must mean no limit: %v", g.maxRun)
+	}
+	g = resolveGuard(nil, p.Models{TimeoutSeconds: 90, MaxRunSeconds: 60})
+	if g.maxRun != time.Minute {
+		t.Fatalf("explicit node max_run_seconds must be kept: %v", g.maxRun)
 	}
 	g = resolveGuard(&p.Guardrails{MaxRunSeconds: 60, MaxConsecReviews: 2},
 		p.Models{MaxRunSeconds: 100000, MaxConsecReviews: 9, NoProgressSeconds: 30})
@@ -342,5 +351,17 @@ func TestGuardDefaultsAndProjectOverride(t *testing.T) {
 	}
 	if g.noProgress != 30*time.Second {
 		t.Fatalf("no_progress_seconds stays node-level: %v", g.noProgress)
+	}
+}
+
+// TestHaltPendingIgnoresUnlimitedBudget: with no total-run limit the
+// budget breaker never fires, however long the run clock has been going —
+// the convergence breakers and the member watchdog do the stopping.
+func TestHaltPendingIgnoresUnlimitedBudget(t *testing.T) {
+	tm := &team{}
+	tm.guard = guard{maxRun: 0}
+	tm.budget.start = time.Now().Add(-100 * time.Hour)
+	if tm.haltPending() != nil {
+		t.Fatal("an unlimited budget must never trip the run-budget breaker")
 	}
 }

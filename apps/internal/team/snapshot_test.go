@@ -516,3 +516,30 @@ func TestSnapshotRunWithoutRegistrarUnchanged(t *testing.T) {
 		t.Fatalf("run: %v %+v", err, res)
 	}
 }
+
+// TestTeamSampleSnapshotUnlimitedBudget: with no total-run limit
+// (max_run_seconds unset or 0) the run clock is still reported — the
+// elapsed active time stays visible while limit_seconds stays 0 and must
+// never be misread as a zero-second bound or an immediate stop.
+func TestTeamSampleSnapshotUnlimitedBudget(t *testing.T) {
+	now := time.Now()
+	tm := &team{}
+	tm.guard = guard{maxRun: 0, noProgress: 10 * time.Minute, rotateBytes: 128 << 10}
+	tm.budget.start = now.Add(-2 * time.Hour)
+	tm.members = map[string]*member{
+		"lead": {id: "lead", role: "lead", sessStart: now.Add(-90 * time.Second)},
+	}
+	snap := tm.sampleSnapshot()
+	if snap == nil {
+		t.Fatal("an idle team lock must yield a sample")
+	}
+	if snap.LimitSeconds != 0 {
+		t.Fatalf("limit seconds = %d, want 0 for an unlimited run", snap.LimitSeconds)
+	}
+	if snap.UsedSeconds < 7195 || snap.UsedSeconds > 7205 {
+		t.Fatalf("used seconds = %d, want about 7200", snap.UsedSeconds)
+	}
+	if snap.Paused {
+		t.Fatal("the run clock must not read paused without a human wait")
+	}
+}
