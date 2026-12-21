@@ -157,6 +157,52 @@ describe('apiGet', () => {
     const err = await expectApiError(apiGet('/api/logs'))
     expect(err.message).toContain('无法解析')
   })
+
+  it('reports a timeout during the JSON body phase as a timeout, not a parse failure', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response('{"partial":', {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      ),
+    )
+    // Simulate the abort signal firing mid-body: res.json() rejects with
+    // TimeoutError instead of a parse error.
+    const realJson = Response.prototype.json
+    vi.spyOn(Response.prototype, 'json').mockImplementation(async function (
+      this: Response,
+    ) {
+      await realJson.call(this).catch(() => {})
+      throw new DOMException('The operation timed out.', 'TimeoutError')
+    })
+    try {
+      const err = await expectApiError(apiGet('/api/logs'))
+      expect(err.status).toBe(0)
+      expect(err.message).toContain('请求超时')
+    } finally {
+      vi.restoreAllMocks()
+    }
+  })
+
+  it('returns the local non-2xx error immediately without awaiting the error body', async () => {
+    // A hanging error body (and even a hanging release of the connection)
+    // must not delay the failure: the local wording comes back at once.
+    const never = new Promise<never>(() => {})
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: false,
+        status: 500,
+        body: { cancel: () => never },
+      }) as unknown as Response),
+    )
+    const err = await expectApiError(apiGet('/api/logs'))
+    expect(err.status).toBe(500)
+    expect(err.message).toBe('服务出现内部错误，请稍后重试')
+  })
 })
 
 describe('apiPost', () => {

@@ -75,21 +75,29 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     throw networkError()
   }
   if (!res.ok) {
-    // Drain the body only to release the connection; its content is ignored.
-    try {
-      await res.arrayBuffer()
-    } catch {
-      // The connection is being torn down anyway.
-    }
+    // Return the local wording immediately: the error body is never awaited
+    // or parsed, so a slow or non-contractual error body cannot delay or
+    // influence the failure. The connection is released without reading it.
+    void res.body?.cancel().catch(() => {})
     throw new ApiError(res.status, friendly(res.status))
   }
   const ct = res.headers.get('Content-Type') ?? ''
   if (!ct.includes('json')) {
+    void res.body?.cancel().catch(() => {})
     throw new ApiError(res.status, '服务返回了无法解析的数据格式')
   }
   try {
     return (await res.json()) as T
-  } catch {
+  } catch (err) {
+    // A timeout that fires while the body is still streaming surfaces from
+    // res.json(), not from fetch itself; report it as a timeout, not a
+    // parse failure.
+    if (
+      err instanceof DOMException &&
+      (err.name === 'TimeoutError' || err.name === 'AbortError')
+    ) {
+      throw timeoutError()
+    }
     throw new ApiError(res.status, '服务返回了无法解析的数据内容')
   }
 }
