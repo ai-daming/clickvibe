@@ -12,6 +12,14 @@ import (
 	"strings"
 )
 
+// Artifact retention sentinels shared by the Server's pin action and the
+// console/connector mapping: an expired artifact is gone and a damaged
+// archive is a distinct failure — each answers with its own status.
+var (
+	ErrArtifactGone    = errors.New("artifact expired")
+	ErrArtifactCorrupt = errors.New("工单归档损坏")
+)
+
 // FeedbackDigest identifies the feedback content a result acknowledged.
 func FeedbackDigest(s string) string {
 	sum := sha256.Sum256([]byte(s))
@@ -397,6 +405,22 @@ type Event struct {
 	Commits     []string        `json:"commits,omitempty"`
 	Candidate   string          `json:"candidate,omitempty"`
 	ReviewRound int             `json:"review_round,omitempty"`
+	// ArchivePhase is the read-only archival phase the Server sets when
+	// events are queried or displayed: "online" inside the live record
+	// (also the default when the field is empty), "compressed" once the
+	// issue's events live in the per-issue archive and "compacted" once
+	// only durable evidence remains. It is cleared from anything a client
+	// posts — a caller can never forge its own archival state — and never
+	// stored with a record.
+	ArchivePhase string `json:"archive_phase,omitempty"`
+	// ArtifactStatus is the read-only retention state of the artifact an
+	// "artifact" event points at: "online", "archived" (compressed but
+	// still downloadable), "expired", "corrupt" or "missing". Set only
+	// by the Server at query time, never stored, never client-authored.
+	ArtifactStatus string `json:"artifact_status,omitempty"`
+	// ArtifactPinned reports the explicit long-term keep marker on the
+	// artifact an "artifact" event points at; false by default.
+	ArtifactPinned bool `json:"artifact_pinned,omitempty"`
 }
 
 // MemberInstance identifies the frozen professional guidance one member
@@ -635,6 +659,8 @@ type Item struct {
 	// explicit accept or reject; nil when none is pending.
 	Proposal *Proposal `json:"proposal,omitempty"`
 
+	Progress *ProgressSummary `json:"progress,omitempty"`
+
 	// The configured destination for delivery notices. PR.Base is a commit.
 	TargetBranch string `json:"-"`
 }
@@ -661,6 +687,6 @@ type Desk interface {
 	Items(context.Context, string) ([]Item, error)                         // empty name selects all projects
 	Create(context.Context, string, string, string, string) (Issue, error) // project,title,body,request ID
 	Act(context.Context, Action) error
-	Logs(context.Context, string, string) ([]Event, error)
-	Posts(context.Context, string) ([]Post, error) // query
+	LogsQuery(context.Context, LogQuery) ([]Event, error) // project/issue scope, then the shared filter; empty name selects all projects
+	Posts(context.Context, string) ([]Post, error)        // query
 }

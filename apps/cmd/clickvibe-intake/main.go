@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
-	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -13,13 +13,15 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/intake"
+	"github.com/ai-daming/clickvibe/apps/internal/obs"
 )
 
 func main() {
+	obs.Install("intake")
 	file := flag.String("config", "intake.json", "intake configuration")
 	flag.Parse()
 	if err := serve(*file); err != nil {
-		fmt.Fprintln(os.Stderr, "intake:", err)
+		slog.Error("intake stopped", "err", err)
 		os.Exit(1)
 	}
 }
@@ -48,7 +50,7 @@ func serve(file string) error {
 	if err != nil {
 		return errors.New("cannot listen on intake address")
 	}
-	fmt.Fprintf(os.Stderr, "ClickVibe Intake http://%s\n", ln.Addr())
+	slog.Info("listening", "address", ln.Addr().String())
 	srv := http.Server{Handler: intake.Handler(cfg, token), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 60 * time.Second, IdleTimeout: 90 * time.Second}
 	return srv.Serve(ln)
 }

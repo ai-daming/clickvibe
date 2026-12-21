@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -144,6 +145,14 @@ type member struct {
 	invite           int
 	assigned         string
 	view             []protocol.Review
+	// Tick-snapshot observations, all written under mu: the live round's
+	// start and progress tracker, the latest in-flight tool or whitelisted
+	// command summary (set by the session, already snapshot-safe), and the
+	// last composed prompt's size.
+	sessStart    time.Time
+	prog         *progressTracker
+	activity     string
+	contextBytes int
 }
 
 type workResult struct {
@@ -187,6 +196,10 @@ type team struct {
 	priorSpec  string          // plan recorded for an older issue version: context only
 	wts        []string
 	res        map[string]*workResult
+	cachePath  string         // managed build cache from the run context; empty keeps the team-local fallback
+	cacheMu    sync.Mutex     // guards the cache resolution and the lease against concurrent memberEnv calls
+	cacheLease *gocache.Lease // shared lease on the managed Go build cache, held for the team's lifetime
+	cacheIssue string         // redacted reason the managed cache was refused, "" while it serves
 	order      []string
 	seen       map[string]string // digested user comment ID -> text (Lead goroutine only)
 	adopted    []workResult      // integrated worker contributions, provenance kept
@@ -252,7 +265,8 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		job: job, models: models, dir: dir, sink: sink, repo: job.Project.Path,
 		session: session,
 		base:    job.Head, branch: branch,
-		members: map[string]*member{}, inbox: map[string][]msg{},
+		cachePath: gocache.FromContext(parent),
+		members:   map[string]*member{}, inbox: map[string][]msg{},
 		busy: map[string]bool{}, res: map[string]*workResult{},
 		skills: map[string][]skill{}, specs: map[string]boundWorker{}, rspecs: map[string]boundWorker{},
 		wake: make(chan struct{}, 1),
@@ -292,6 +306,7 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		}
 		<-bwDone    // the budget watcher exits once the budget context is cancelled
 		t.wg.Wait() // join running workers before cleanup
+		t.releaseCacheLease()
 		t.flushInboxes(context.Background())
 		t.cleanup(context.Background())
 		// Drop only the unchanged starting point that we created. A prior
@@ -333,6 +348,14 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			}
 		}
 	}()
+	// Register the tick snapshot sampler with the Node client when its sink
+	// offers it, and withdraw it on exit. Defers run last-in-first-out, so
+	// the withdrawal lands before the cleanup above joins the workers: a
+	// tick renewed after the run returned never samples again.
+	if reg, ok := sink.(snapshotRegistrar); ok {
+		reg.SetTeamSnapshot(t.sampleSnapshot)
+		defer reg.SetTeamSnapshot(nil)
+	}
 	// Freeze, once for this run, what each role runs with: the professional
 	// definition snapshot and the resolved command. Conflicts, missing skill
 	// files and over-broad allowlists fail here with a diagnosis, before any
@@ -1494,7 +1517,7 @@ func (t *team) rotateContext(ctx context.Context, m *member, note string) []stri
 	m.hist = []string{note}
 	m.histGen++
 	t.mu.Unlock()
-	_ = t.logf(ctx, m.id, m.role, "note", "", "context rotated")
+	_ = t.logf(ctx, m.id, m.role, "context_rotation", "", "context rotated")
 	return []string{note}
 }
 
@@ -1800,6 +1823,18 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	session := newSession(cctx, t, m, reply)
+	// The tick snapshot samples this live round under mu, and the size of
+	// the prompt it actually runs with is the member's context occupancy.
+	// The clear runs on every path after this point, so no finished round
+	// ever reads as live.
+	t.mu.Lock()
+	m.contextBytes, m.sessStart, m.prog = len(in), time.Now(), session.prog
+	t.mu.Unlock()
+	defer func() {
+		t.mu.Lock()
+		m.sessStart, m.prog = time.Time{}, nil
+		t.mu.Unlock()
+	}()
 	// Two hard bounds cover one member round: the configured round timeout
 	// through the context, and the no-progress watchdog — a silent process
 	// with no tool activity is terminated with its whole process group
@@ -1808,6 +1843,9 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	stopWatch := t.watchRound(cctx, cancel, session.prog)
 	out, stdout, err := session.run(m.wt, in)
 	watchCause := stopWatch()
+	if watchCause != "" {
+		_ = t.logf(ctx, m.id, m.role, "watchdog", "", watchCause)
+	}
 	// Sample the round-timeout cause before the deferred cancel erases it.
 	timedOut := cctx.Err() == context.DeadlineExceeded
 	if !reply {

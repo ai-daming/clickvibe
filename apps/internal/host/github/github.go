@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -303,7 +304,10 @@ func (h *Host) run(ctx context.Context, phase, dir, name string, args ...string)
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
-	if err := cmd.Run(); err != nil {
+	start := time.Now()
+	err := cmd.Run()
+	obs.External(ctx, phase, h.project.Name, start, err)
+	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
 			return "", &transientFailure{&failure{phase: phase, cause: "command timed out"}}
 		}

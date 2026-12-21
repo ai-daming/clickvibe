@@ -20,19 +20,27 @@ package node
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
 
 const defSweepAfter = 30 * time.Minute
+
+// teamLockIdleAfter bounds how long an unheld team lock (a slot whose
+// team has been gone this long) may sit in the runtime root.
+const teamLockIdleAfter = 30 * 24 * time.Hour
 
 func sweepGrace(c Config) time.Duration {
 	if c.SweepAfterSeconds <= 0 {
@@ -81,10 +89,50 @@ func sweepRuntime(c Config, now time.Time, note func(string)) {
 // remove function is handed down to both the normal and the residue
 // reclamation paths.
 func sweepRuntimeWith(c Config, now time.Time, note func(string), remove func(string) error) {
+	sweepRuntimeFacts(c, now, note, remove)
+}
+
+// sweepRuntimeFacts is sweepRuntime with the round's structured outcome:
+// failed is true when any reclamation this round failed — one failed
+// round per failing sweep, however many individual failures it held;
+// rec is the round's reclaim fact: Happened when the round reclaimed
+// something, Known only when every reclaimed tree's freed byte count was
+// fully measurable — a tree still sharing an inode with a kept directory
+// frees an unknowable amount, and the fact stays unknown instead of
+// inventing a number.
+func sweepRuntimeFacts(c Config, now time.Time, note func(string), remove func(string) error) (failed bool, lastFail string, rec roundReclaim) {
+	// Every reclamation failure marks the round once, at its own call
+	// site — never derived from note text afterwards.
+	noteFail := func(dir, label, format string, args ...any) {
+		failed = true
+		line := sweepNote(dir, label, format, args...)
+		lastFail = line
+		note(line)
+	}
+	noteFailRaw := func(format string, args ...any) {
+		failed = true
+		line := p.Diagnostic(fmt.Sprintf(format, args...))
+		lastFail = line
+		note(line)
+	}
+	// merge folds one reclaimed tree into the round's reclaim fact. The
+	// freed amount is known only when every reclaimed tree's measurement
+	// was complete — one unknowable tree, visited before or after any
+	// other, keeps the whole round's freed fact unknown, never a partial
+	// guess.
+	rec.Known = true
+	merge := func(bytes int64, known bool) {
+		rec.Happened = true
+		if !known {
+			rec.Known = false
+		} else if rec.Known {
+			rec.Bytes += bytes
+		}
+	}
 	entries, err := os.ReadDir(c.Runtime)
 	if err != nil {
-		note(p.Diagnostic(err.Error()))
-		return
+		noteFailRaw("%v", err)
+		return failed, lastFail, roundReclaim{}
 	}
 	grace := sweepGrace(c)
 	for _, e := range entries {
@@ -101,21 +149,32 @@ func sweepRuntimeWith(c Config, now time.Time, note func(string), remove func(st
 		if errors.Is(err, os.ErrNotExist) {
 			// No spool lock: not a claim with a live lock, so nothing here
 			// is ours unless it is pure read-only Go module cache residue
-			// from an earlier interrupted reclamation.
-			sweepResidue(dir, label, now, grace, note, remove)
+			// from an earlier interrupted reclamation. A failed residue
+			// cleanup is a real failed reclamation of this round. The log
+			// note keeps its original redacted line; the round's structured
+			// failure carries only the fixed safe classification, never the
+			// claim label or the raw IO cause.
+			residueFail := func(line string) {
+				failed = true
+				lastFail = "reclaim failed"
+				note(line)
+			}
+			if freedN, measured, ok := sweepResidue(dir, label, now, grace, note, residueFail, remove); ok {
+				merge(freedN, measured)
+			}
 			continue
 		}
 		if err != nil {
-			note(sweepNote(dir, label, "spool lock of %s unreadable, keeping the directory: %v", label, err))
+			noteFail(dir, label, "spool lock of %s unreadable, keeping the directory: %v", label, err)
 			continue
 		}
 		if !fi.Mode().IsRegular() {
-			note(sweepNote(dir, label, "spool lock of %s is not a regular file, keeping the directory", label))
+			noteFail(dir, label, "spool lock of %s is not a regular file, keeping the directory", label)
 			continue
 		}
 		info, err := e.Info()
 		if err != nil {
-			note(sweepNote(dir, label, "stat %s: %v", label, err))
+			noteFail(dir, label, "stat %s: %v", label, err)
 			continue
 		}
 		// A starting team creates its directory and takes the spool lock
@@ -129,7 +188,7 @@ func sweepRuntimeWith(c Config, now time.Time, note func(string), remove func(st
 			continue // a live team — its workspace survives hot upgrades
 		}
 		if err != nil {
-			note(sweepNote(dir, label, "lock %s: %v", label, err))
+			noteFail(dir, label, "lock %s: %v", label, err)
 			continue
 		}
 		// The lock is ours: no team process owns this claim anymore. The
@@ -139,12 +198,12 @@ func sweepRuntimeWith(c Config, now time.Time, note func(string), remove func(st
 		// events keep the directory itself for another sweep.
 		if err := reapSessions(dir, killGroup, label, note); err != nil {
 			lock.Close()
-			note(sweepNote(dir, label, "%s", err))
+			noteFail(dir, label, "%s", err)
 			continue
 		}
 		if err := releaseIntegrations(dir, label); err != nil {
 			lock.Close()
-			note(sweepNote(dir, label, "%s", err))
+			noteFail(dir, label, "%s", err)
 			continue
 		}
 		// Unarchived pending events outlive the team: the drain owns them,
@@ -155,7 +214,7 @@ func sweepRuntimeWith(c Config, now time.Time, note func(string), remove func(st
 		inside, err := os.ReadDir(dir)
 		if err != nil {
 			lock.Close()
-			note(sweepNote(dir, label, "entries of %s unreadable, keeping the directory: %v", label, err))
+			noteFail(dir, label, "entries of %s unreadable, keeping the directory: %v", label, err)
 			continue
 		}
 		pending := false
@@ -166,16 +225,208 @@ func sweepRuntimeWith(c Config, now time.Time, note func(string), remove func(st
 			}
 		}
 		if pending {
+			// Unarchived events first; the claim stays for the drain. But
+			// interrupted writes of the shared atomic-save mechanism are
+			// reclaimed here, under the claim's own spool lock: only
+			// marked, strictly 24h-past, writer-free directories this
+			// system can prove are removed; anything else keeps waiting
+			// for a later sweep. A long-stuck drain therefore leaves
+			// nothing behind but the events themselves.
+			tempwrite.Reclaim(dir, now, func(msg string) {
+				note(sweepNote(dir, label, "%s", msg))
+			})
 			lock.Close()
 			continue // unarchived events first; a later sweep reclaims the rest
 		}
+		freedN, measured := treeSize(dir)
 		if err := reclaimClaim(dir, remove); err != nil {
+			// The note keeps the bounded, redacted line; the structured
+			// failure stays the fixed safe classification.
+			failed = true
+			lastFail = "reclaim failed"
 			note(sweepNote(dir, label, "reclaim %s: %v", label, err))
 		} else {
+			merge(freedN, measured)
 			note(fmt.Sprintf("reclaimed %s", label))
 		}
 		lock.Close()
 	}
+	// The idle-team-lock reclaimer only ever reports failures itself — its
+	// success line is emitted here — so every note it produces is a failed
+	// reclamation of this round. The slot locks themselves are empty
+	// files: their release adds no bytes and no measurement either way.
+	lockFailed := false
+	if n := sweepIdleTeamLocks(c.Runtime, entries, now, func(msg string) {
+		lockFailed = true
+		note(msg)
+	}, os.OpenFile); n > 0 {
+		failed = failed || lockFailed
+		rec.Happened = true
+		note(fmt.Sprintf("reclaimed %d idle team lock(s)", n))
+	} else {
+		failed = failed || lockFailed
+	}
+	return failed, lastFail, rec
+}
+
+// treeSize measures a directory tree's deduplicated logical file size.
+// The second result is false — the freed fact stays unknown — when any
+// part could not be read, or when any inode in the tree is hard-linked
+// beyond the tree itself: the shared bytes survive under the other name,
+// so their release cannot be counted. Links fully inside the tree are
+// deduplicated and counted once.
+func treeSize(dir string) (int64, bool) {
+	var n int64
+	seen := map[string]int{}  // "dev/ino" -> links of that inode inside the tree
+	nlink := map[string]int{} // the inode's total link count
+	outside := false
+	err := filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok {
+			n += fi.Size()
+			return nil
+		}
+		key := strconv.FormatUint(uint64(st.Dev), 10) + ":" + strconv.FormatUint(uint64(st.Ino), 10)
+		seen[key]++
+		if int(st.Nlink) > 1 {
+			nlink[key] = int(st.Nlink)
+		}
+		if seen[key] == 1 {
+			n += fi.Size()
+		}
+		return nil
+	})
+	if err != nil {
+		return n, false
+	}
+	// Only after the whole tree is read can a link count be judged: a
+	// second same-inode entry may sit anywhere below the root. More links
+	// than the tree holds means bytes survive under another name outside.
+	for key, count := range nlink {
+		if seen[key] < count {
+			outside = true
+			break
+		}
+	}
+	if outside {
+		return n, false
+	}
+	return n, true
+}
+
+// validTeamLockName reports whether a runtime-root file name is a team
+// slot lock this system created: exactly 64 strictly lowercase hex
+// characters plus ".team", the format teamPath mints. Uppercase spelling,
+// runner.lock, spool.lock, the project-side "<hash>.team.lock" files, logs
+// and every foreign name fail the check and are never touched by the
+// reclamation.
+func validTeamLockName(name string) bool {
+	if !strings.HasSuffix(name, ".team") || len(name) != 64+5 {
+		return false
+	}
+	hexPart := strings.TrimSuffix(name, ".team")
+	if strings.ToLower(hexPart) != hexPart {
+		return false // uppercase spelling is not a name this system mints
+	}
+	_, err := hex.DecodeString(hexPart)
+	return err == nil
+}
+
+// sweepIdleTeamLocks reclaims idle team slot locks: regular files of this
+// exact naming scheme, strictly past teamLockIdleAfter, whose flock is
+// free — no team holds the slot through its inherited descriptor, and no
+// concurrent reclaimer holds it either. Everything else is kept. The
+// opener is injected so failure paths are testable without permission
+// bits, which root ignores.
+func sweepIdleTeamLocks(root string, entries []os.DirEntry, now time.Time, note func(string), open lockOpener) int {
+	reclaimed := 0
+	for _, e := range entries {
+		if e.IsDir() || !validTeamLockName(e.Name()) {
+			continue // claim directories and every other name are handled elsewhere
+		}
+		path := filepath.Join(root, e.Name())
+		info, err := e.Info()
+		if err != nil {
+			note(p.Diagnostic(fmt.Sprintf("team lock stat: %v", err)))
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			note(p.Diagnostic("team lock is not a regular file, keeping it"))
+			continue // a symlinked name is not this system's state
+		}
+		if age := now.Sub(info.ModTime()); age <= teamLockIdleAfter {
+			continue // strictly past the bound: exactly 30 days still waits
+		}
+		if reclaimIdleTeamLock(path, now, note, open) {
+			reclaimed++
+		}
+	}
+	return reclaimed
+}
+
+// reclaimIdleTeamLock removes one idle team lock and reports whether it
+// was removed. The flock is the live sign: EWOULDBLOCK means a team (or
+// another reclaimer) holds the slot and nothing is touched. The listing
+// snapshot's age can go stale — a team may re-claim the lock and return
+// it between the listing and this call — so the mtime is re-checked under
+// the flock against now, and only a lock still strictly past the bound is
+// touched. The cleanup side never creates: the file is opened for existing
+// descriptors only, and under the lock every ownership fact is re-verified
+// — the descriptor is a regular, empty, singly linked file of this user,
+// still the file at the path (Lstat, so a symlink is never followed). Any
+// doubt keeps the file for the next sweep; a reclaim failure never blocks
+// claiming.
+func reclaimIdleTeamLock(path string, now time.Time, note func(string), open lockOpener) bool {
+	lock, err := open(path, os.O_RDWR|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false // gone already, nothing to reclaim
+		}
+		note(p.Diagnostic(fmt.Sprintf("team lock open: %v", err)))
+		return false
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return false // a live team holds its slot
+		}
+		note(p.Diagnostic(fmt.Sprintf("team lock flock: %v", err)))
+		return false
+	}
+	held, err := lock.Stat()
+	if err != nil {
+		note(p.Diagnostic(fmt.Sprintf("team lock stat: %v", err)))
+		return false
+	}
+	if age := now.Sub(held.ModTime()); age <= teamLockIdleAfter {
+		note(p.Diagnostic("team lock was re-claimed after the sweep looked at it, keeping it"))
+		return false // the idle snapshot went stale under the flock
+	}
+	st, ok := held.Sys().(*syscall.Stat_t)
+	if !held.Mode().IsRegular() || held.Size() != 0 || !ok || st.Nlink != 1 || !tempwrite.SameUser(held) {
+		note(p.Diagnostic("team lock is not a plain empty file of this user, keeping it"))
+		return false
+	}
+	fresh, err := os.Lstat(path)
+	if err != nil || !os.SameFile(held, fresh) {
+		note(p.Diagnostic("team lock changed under the sweep, keeping it"))
+		return false
+	}
+	if err := os.Remove(path); err != nil {
+		note(p.Diagnostic(fmt.Sprintf("team lock remove: %v", err)))
+		return false
+	}
+	return true
 }
 
 // releaseIntegrations releases every integrate scratch worktree directly

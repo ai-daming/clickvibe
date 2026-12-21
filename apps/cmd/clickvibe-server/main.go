@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -23,6 +24,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/host"
 	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
 	"github.com/ai-daming/clickvibe/apps/internal/node"
+	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/server"
 )
@@ -39,10 +41,11 @@ type config struct {
 }
 
 func main() {
+	obs.Install("server")
 	file := flag.String("config", "server.json", "server configuration")
 	flag.Parse()
 	if err := serve(*file); err != nil {
-		fmt.Fprintln(os.Stderr, "server:", server.Safe(err))
+		slog.Error("server stopped", "err", err)
 		os.Exit(1)
 	}
 }
@@ -85,7 +88,7 @@ func serve(file string) error {
 	defer guard.Close()
 	channels := connector.Config{DataDir: filepath.Join(cfg.DataDir, "connector"), Feishu: cfg.Feishu, Intake: cfg.Intake}
 	if cfg.Intake.URL != "" && os.Getenv("CV_INTAKE_TOKEN") == "" {
-		fmt.Fprintln(os.Stderr, "Intake disabled: CV_INTAKE_TOKEN is unset")
+		slog.Warn("Intake disabled: CV_INTAKE_TOKEN is unset")
 		channels.Intake = connector.Endpoint{}
 	}
 	if channels.Intake.URL != "" {
@@ -105,6 +108,7 @@ func serve(file string) error {
 	if token := os.Getenv("CV_FEISHU_VERIFICATION_TOKEN"); token != "" {
 		channels.Feishu.VerificationToken = token
 	}
+	obs.Install("server", channels.Feishu.AppSecret, channels.Feishu.VerificationToken)
 	for _, name := range []string{"CV_INTAKE_TOKEN", "CV_SERVER_TOKEN", "CV_ADMIN_PASSWORD", "CV_FEISHU_SECRET", "CV_FEISHU_VERIFICATION_TOKEN"} {
 		os.Unsetenv(name)
 	}
@@ -158,7 +162,7 @@ func serve(file string) error {
 		return e
 	}
 	mux := http.NewServeMux()
-	mux.Handle("/", s.Handler(token, cfg.Admin, pw, ui))
+	mux.Handle("/", s.Handler(token, cfg.Admin, pw, ui, channels.Token, channels.Feishu.AppSecret, channels.Feishu.VerificationToken, socketSecret))
 	if channels.Registry != nil {
 		mux.Handle(intakeapi.Prefix, channels.Registry)
 	}
@@ -167,12 +171,19 @@ func serve(file string) error {
 	if e != nil {
 		return e
 	}
-	fmt.Fprintf(os.Stderr, "ClickVibe http://%s\n", ln.Addr())
+	slog.Info("listening", "address", ln.Addr().String())
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer cancel()
+	// #597: the read-only storage scope collector runs off its own
+	// context; a GET never scans. Issue-archive maintenance runs on the
+	// server's own lifecycle: hourly, started before serving, ended with
+	// the signal context.
+	go s.RunStorageCollector(ctx, file)
+	go s.MaintainGit(ctx)
+	go s.MaintainIssueArchives(ctx)
 	done := make(chan error, 2)
 	if cfg.Socket != nil {
-		go func() { done <- cfg.Socket.Listen(ctx, s, channels, socketSecret) }()
+		go func() { done <- cfg.Socket.Listen(ctx, ui, socketSecret) }()
 	}
 	return runHTTP(ctx, srv, ln, done)
 }
@@ -184,6 +195,13 @@ func runHTTP(ctx context.Context, srv *http.Server, ln net.Listener, done chan e
 	var idle chan struct{} // nil until drain begins; closed when active hits zero
 
 	orig := srv.Handler
+	// drainCtx ends the SSE progress streams the moment drain begins: a
+	// pinned or slow stream can never hold a restart for its full write
+	// deadline. Each stream gets its own request-scoped context canceled
+	// by either its client going away or drainCtx — ordinary requests and
+	// tick heartbeats are untouched.
+	drainCtx, cancelDrain := context.WithCancel(context.Background())
+	defer cancelDrain()
 	srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/exec/tick" {
 			orig.ServeHTTP(w, r)
@@ -208,6 +226,12 @@ func runHTTP(ctx context.Context, srv *http.Server, ln net.Listener, done chan e
 			}
 			mu.Unlock()
 		}()
+		if r.Method == http.MethodGet && r.URL.Path == "/api/events/stream" {
+			streamCtx, cancel := context.WithCancel(r.Context())
+			stop := context.AfterFunc(drainCtx, cancel)
+			defer func() { stop(); cancel() }()
+			r = r.WithContext(streamCtx)
+		}
 		orig.ServeHTTP(w, r)
 	})
 
@@ -225,6 +249,7 @@ func runHTTP(ctx context.Context, srv *http.Server, ln net.Listener, done chan e
 		close(idle)
 	}
 	mu.Unlock()
+	cancelDrain() // drain begins: the streams it holds must end now
 
 	dctx, stop := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer stop()

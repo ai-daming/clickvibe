@@ -50,14 +50,75 @@ function api(path, opts) {
   }
   return fetch(path, init).then(function(res) {
     return res.json().catch(function(){ return {}; }).then(function(data) {
-      if (!res.ok) { throw new Error(data.error || ('请求失败（' + res.status + '）')); }
+      if (!res.ok) {
+        var err = new Error(data.error || ('请求失败（' + res.status + '）'));
+        err.status = res.status;
+        throw err;
+      }
       return data;
     });
   });
 }
 
+/* 成果归档状态的共享解释：日志页与协作视图（collaboration.js）共用同一
+   份语义。状态缺省的旧数据仍视为在线、可下载；已过期、归档损坏、文件
+   缺失或缺 digest 时一律不给下载链接，也不提供标记动作。 */
+var ARTIFACT_STATUS_TEXT = {
+  online: '在线', archived: '已归档', expired: '已过期',
+  corrupt: '归档损坏', missing: '文件缺失',
+};
+function artifactState(a) {
+  var s = (a && a.artifact_status) || 'online';
+  return {
+    status: s,
+    text: Object.hasOwn(ARTIFACT_STATUS_TEXT, s) ? ARTIFACT_STATUS_TEXT[s] : '状态未知',
+    downloadable: !!a && !!a.digest && (s === 'online' || s === 'archived'),
+    pinned: !!a && a.artifact_pinned === true,
+  };
+}
+/* 协作视图在本脚本之后立即加载，共享解释必须此刻就可用。 */
+CV.artifactState = artifactState;
+var ARCHIVE_PHASE_TEXT = { online: '在线', compressed: '已归档', compacted: '已精简' };
+function archivePhaseText(e) {
+  var ph = e && e.archive_phase;
+  return Object.hasOwn(ARCHIVE_PHASE_TEXT, ph) ? ARCHIVE_PHASE_TEXT[ph] : '在线';
+}
+/* 长期保留：仅日志页提供，同站 POST JSON；200 且 {ok:true} 才算成功并
+   防重复点击；失败恢复可操作性，展示按状态区分的安全固定诊断，不展示
+   响应原文或凭据，不自动重试。 */
+var logsGen = 0; // 每次新日志查询递增：晚到的旧 pin 回调据此自我作废
+function pinDiagnosis(err) {
+  if (err && err.status === 410) return '该成果已过期，无法标记长期保留';
+  if (err && err.status === 500) return '长期保留失败，归档可能损坏或暂时无法写入';
+  if (err && (err.status === 401 || err.status === 403)) return '无访问权限，无法标记长期保留';
+  return '标记长期保留失败，请稍后手动重试';
+}
+function pinArtifactButton(e) {
+  var params = new URLSearchParams({ project: e.project, issue: e.issue, digest: e.to });
+  var gen = logsGen;
+  var btn = actionButton('长期保留', '', function() {
+    if (btn.disabled) return;
+    btn.disabled = true;
+    api('/api/logs/artifact/pin?' + params, { body: {} }).then(function(d) {
+      if (gen !== logsGen) return; // 晚到成功：不覆盖下一次查询的横幅
+      if (d && d.ok === true) {
+        btn.textContent = '已长期保留'; // 保持 disabled：防重复点击
+        banner('logs-banner', 'ok', '已标记长期保留');
+      } else {
+        btn.disabled = false;
+        banner('logs-banner', 'error', pinDiagnosis(null));
+      }
+    }).catch(function(err) {
+      if (gen !== logsGen) return; // 晚到失败：不覆盖下一次查询的横幅
+      btn.disabled = false;
+      banner('logs-banner', 'error', pinDiagnosis(err));
+    });
+  });
+  return btn;
+}
+
 /* ---- tabs ---- */
-var tabs = ['items','talk','board','logs'];
+var tabs = ['items','talk','board','logs','status','storage'];
 tabs.forEach(function(t) {
   $('tab-' + t).addEventListener('click', function() {
     tabs.forEach(function(u) {
@@ -68,6 +129,9 @@ tabs.forEach(function(t) {
     if (t === 'talk') loadConvs();
     if (t === 'board') { $('board-search').click(); }
     if (t === 'logs') $('logs-search').click();
+    if (CV.setStatusActive) CV.setStatusActive(t === 'status');
+    if (CV.setStorageActive) CV.setStorageActive(t === 'storage');
+    if (CV.setCollabActive) CV.setCollabActive(t === 'items');
   });
 });
 
@@ -112,6 +176,9 @@ function loadItems(background) {
   var ticket = ++itemTicket;
   if (!background) {
     banner('items-banner', 'info', '正在加载工单…');
+    // 清空详情前同步卸载协作卡：项目切换、刷新与工单操作后的重渲染都经
+    // 这里，旧卡的连接、定时器与在途请求立即让位，绝不留给已卸载的 DOM。
+    if (CV.collab && CV.collab.unmount) CV.collab.unmount();
     $('items-list').textContent = '';
     $('item-detail').textContent = '';
     $('item-detail').style.display = 'none';
@@ -187,7 +254,7 @@ function sendTalk(payload, uploads) {
   }
   return api('/api/conversations/talk', {body: body});
 }
-function mountDiscussion(box, it) {
+function mountDiscussion(box, it, changed) {
   box.appendChild($('discussion-template').content.cloneNode(true));
   var messages = $('discussion-messages'), form = $('discussion-form');
   var input = $('discussion-text'), files = $('discussion-files'), btn = $('discussion-send');
@@ -208,16 +275,21 @@ function mountDiscussion(box, it) {
       const c = await api('/api/issues/discussion?project=' + encodeURIComponent(it.project) +
           '&issue=' + encodeURIComponent(it.issue.id));
       if (!form.isConnected || form.inert || current !== revision) return;
-      if (c.item && (c.item.status !== it.status || c.item.question_id !== it.question_id ||
-          c.item.detail !== it.detail || c.item.pr.head !== it.pr.head)) {
-        Object.assign(it, c.item, {detail:c.item.detail, question_id:c.item.question_id});
+      if (!c.item || c.item.project !== it.project || !c.item.issue || c.item.issue.id !== it.issue.id) {
+        throw new Error('工单数据不完整或与当前工单不符');
+      }
+      it.progress = c.item.progress;
+      if (c.item.status !== it.status || c.item.question_id !== it.question_id ||
+          (c.item.proposal || {}).id !== (it.proposal || {}).id ||
+          c.item.detail !== it.detail || c.item.pr.head !== it.pr.head) {
+        Object.assign(it, c.item, {detail:c.item.detail, question_id:c.item.question_id, proposal:c.item.proposal});
         if (it.badge) {
           var next = statusBadge(it);
           it.badge.replaceWith(next);
           it.badge = next;
         }
-        updateDetails(box, it);
-      }
+        changed(true);
+      } else { changed(false); }
       var payload = JSON.stringify(c.messages || []);
       if (payload !== lastPayload) draw(c);
       lastPayload = payload;
@@ -225,6 +297,7 @@ function mountDiscussion(box, it) {
       btn.disabled = false;
     } catch (e) {
       if (!form.isConnected || form.inert || current !== revision) return;
+      it.progress = null; changed(false);
       refreshErrored = true;
       banner('discussion-error', 'error', '刷新开发对话失败，' + e.message);
     } finally {
@@ -262,21 +335,55 @@ function showItem(it) {
   selectedItem = {project: it.project, id: it.issue.id};
   var box = $('item-detail');
   box.textContent = ''; box.style.display = 'block';
-  box.appendChild(document.createElement('div'));
-  mountDiscussion(box, it);
-  // 协作与审查卡片插在讨论卡与正文卡之间：updateDetails 只重写首尾两个容器，
-  // 卡片自身按工单详情的真实 project + issue 独立刷新，不被讨论轮询重置。
-  var collab = document.createElement('div');
+  var summary = box.appendChild(document.createElement('div'));
+  var header = box.appendChild(document.createElement('div'));
+  // 首次读取用列表快照，失败时清空，租约消失后不能回退到旧的在途脉搏。
+  var report;
+  function drawProgress() {
+    var p = it.progress;
+    if (report === null) p = null;
+    else if (report && report.active_session) p = report.progress;
+    else if (report && (it.status === 'running' || it.status === 'starting')) p = null;
+    summary.className = 'progress-summary';
+    summary.textContent = '';
+    if (!p || typeof p.stage !== 'string' || !p.stage.trim() ||
+        typeof p.pulse !== 'string' || !p.pulse.trim() || typeof p.needs_action !== 'boolean') {
+      summary.textContent = '进展暂不可用';
+      return;
+    }
+    summary.appendChild(document.createElement('strong')).textContent = p.stage;
+    var tag = summary.appendChild(document.createElement('span'));
+    tag.className = 'badge ' + (p.needs_action ? 'waiting' : 'running');
+    tag.textContent = p.needs_action ? '需要你拍板' : '当前无需你操作';
+    summary.appendChild(document.createElement('div')).textContent = p.pulse;
+  }
+  mountDiscussion(box, it, function (changed) {
+    if (changed) {
+      if (report && report.active_session && it.status !== 'running' && it.status !== 'starting') report = undefined;
+      updateDetails(box, it, header, technical);
+    }
+    drawProgress();
+  });
+  var engineering = CV.collab ? CV.collab.makeDetails(it.project + '#' + it.issue.id, 'engineering', '展开工程细节') : document.createElement('details');
+  if (!CV.collab) engineering.appendChild(document.createElement('summary')).textContent = '展开工程细节';
+  engineering.className = 'engineering';
+  box.appendChild(engineering);
+  var technical = engineering.appendChild(document.createElement('div'));
+  var collab = engineering.appendChild(document.createElement('div'));
   collab.className = 'card collab';
   collab.textContent = '协作与审查组件加载中…';
-  box.appendChild(collab);
-  if (CV.collab) CV.collab.mount(collab, it);
+  if (CV.collab) CV.collab.mount(collab, it, function (rep) {
+    report = rep;
+    drawProgress();
+  });
   box.appendChild(document.createElement('div'));
-  updateDetails(box, it);
+  updateDetails(box, it, header, technical);
+  drawProgress();
   if ($('sec-items').classList.contains('active')) box.scrollIntoView({block:'start'});
 }
-function updateDetails(container, it) {
-  var box = container.firstElementChild;
+function updateDetails(container, it, header, technical) {
+  var box = header;
+  technical.textContent = '';
   box.textContent = '';
   var h = document.createElement('h2');
   h.appendChild(statusBadge(it));
@@ -284,7 +391,7 @@ function updateDetails(container, it) {
   box.appendChild(h);
   kvLine(box, '项目', it.project);
   kvLine(box, 'Issue', it.issue.id);
-  if (!it.question_id) kvLine(box, '状态说明', it.detail || '');
+  if (!it.question_id) kvLine(technical, '状态说明', it.detail || '');
   if (it.issue.url) {
     var u = document.createElement('div'); u.className = 'kv'; u.textContent = '链接：';
     u.appendChild(safeLink(it.issue.url)); box.appendChild(u);
@@ -305,15 +412,15 @@ function updateDetails(container, it) {
   var body = document.createElement('h3'); body.textContent = 'Issue 正文'; box.appendChild(body);
   var pre = document.createElement('pre'); pre.textContent = it.issue.body || '（空）'; box.appendChild(pre);
   if (it.pr && it.pr.id) {
-    var pr = document.createElement('h3'); pr.textContent = '候选 PR'; box.appendChild(pr);
-    kvLine(box, '分支', it.pr.branch);
-    kvLine(box, 'head', it.pr.head);
-    kvLine(box, 'base', it.pr.base);
-    kvLine(box, '已合入', it.pr.merged ? '是' : '否');
-    kvLine(box, '已关闭', it.pr.closed ? '是' : '否');
+    var pr = document.createElement('h3'); pr.textContent = '候选 PR'; technical.appendChild(pr);
+    kvLine(technical, '分支', it.pr.branch);
+    kvLine(technical, 'head', it.pr.head);
+    kvLine(technical, 'base', it.pr.base);
+    kvLine(technical, '已合入', it.pr.merged ? '是' : '否');
+    kvLine(technical, '已关闭', it.pr.closed ? '是' : '否');
     if (it.pr.url) {
       var pu = document.createElement('div'); pu.className = 'kv'; pu.textContent = 'PR 链接：';
-      pu.appendChild(safeLink(it.pr.url)); box.appendChild(pu);
+      pu.appendChild(safeLink(it.pr.url)); technical.appendChild(pu);
     }
   }
   var act = document.createElement('h3'); act.textContent = '操作'; box.appendChild(act);
@@ -434,7 +541,7 @@ function loadConvs() {
       var t = document.createElement('div'); t.style.fontWeight = '600';
       t.textContent = (c.project || '未选项目') + ' · ' + new Date(c.updated_at).toLocaleString();
       var m = document.createElement('div'); m.className = 'kv';
-      m.textContent = c.issue_id ? issueStatus(c) : '讨论中';
+      m.textContent = c.issue_id ? issueStatus(c) : (c.archived_at ? '已归档' : '讨论中');
       el.appendChild(t); el.appendChild(m);
       el.addEventListener('click', function(){ openConv(c.id); });
       list.appendChild(el);
@@ -493,7 +600,7 @@ function renderConv() {
     $('conv-messages').textContent = ''; $('conv-draftbox').textContent = '';
     return;
   }
-  $('conv-title').textContent = '项目：' + c.project;
+  $('conv-title').textContent = '项目：' + c.project + (c.archived_at ? '（已归档）' : '');
   $('conv-issue').textContent = '';
   if (c.issue_id) {
     $('conv-issue').textContent = issueStatus(c) + '　';
@@ -828,27 +935,46 @@ $('board-search').addEventListener('click', function() {
 });
 
 /* ---- logs ---- */
+/* 查询条件在提交时刻形成快照：列表请求与 NDJSON 导出链接共用同一份参数
+   串，期间编辑输入框不影响已提交的查询与其导出，下一次查询才采用新值。
+   除 project（恒传）外空条件不发送，值一律 encodeURIComponent；since/limit
+   的合法性由服务端裁决，400 诊断经 api() 上横幅。 */
 function logsQuery() {
-  return '/api/logs?project=' + encodeURIComponent($('logs-project').value) +
-    '&issue=' + encodeURIComponent($('logs-issue').value.trim()) +
-    '&profile=' + encodeURIComponent($('logs-profile').value.trim());
+  return '/api/logs?' + [
+    ['project', $('logs-project').value],
+    ['issue', $('logs-issue').value.trim()],
+    ['profile', $('logs-profile').value.trim()],
+    ['kind', $('logs-kind').value.trim()],
+    ['agent', $('logs-agent').value.trim()],
+    ['session', $('logs-session').value.trim()],
+    ['since', $('logs-since').value.trim()],
+    ['limit', $('logs-limit').value.trim()],
+  ].filter(function (p) { return p[0] === 'project' || p[1] !== ''; })
+   .map(function (p) { return p[0] + '=' + encodeURIComponent(p[1]); })
+   .join('&');
 }
 $('logs-search').addEventListener('click', function() {
+  logsGen++; // 新查询开始：在途 pin 回调全部作废
   clearBanner('logs-banner');
-  var btn = $('logs-search'); busy(btn, true);
-  api(logsQuery()).then(function(d) {
+  var btn = $('logs-search');
+  busy(btn, true);
+  var exp = $('logs-export');
+  exp.style.display = 'none'; // 新查询开始即隐藏旧导出
+  $('logs-list').textContent = ''; // 并清空旧列表，失败或空结果不留旧数据
+  var q = logsQuery(); // 提交时刻快照：列表与导出链接共用
+  api(q).then(function(d) {
     busy(btn, false);
-    var list = $('logs-list'); list.textContent = '';
+    var list = $('logs-list');
     var events = d.events || [];
-    var exp = $('logs-export');
     exp.style.display = 'inline';
-    exp.href = logsQuery().replace('/api/logs?', '/api/logs/export?');
+    exp.href = q.replace('/api/logs?', '/api/logs/export?');
     if (!events.length) { banner('logs-banner','empty','暂无日志'); return; }
     events.forEach(function(e) {
       var el = document.createElement('div'); el.className = 'event';
       var meta = document.createElement('div'); meta.className = 'm';
       meta.textContent = new Date(e.time).toLocaleString() + ' · ' + e.agent + '（' + e.role + '） · ' + e.kind +
-        (e.to && e.kind !== 'artifact' ? ' → ' + e.to : '') + (e.project ? ' · ' + e.project : '') + (e.issue ? ' · #' + e.issue : '');
+        (e.to && e.kind !== 'artifact' ? ' → ' + e.to : '') + (e.project ? ' · ' + e.project : '') + (e.issue ? ' · #' + e.issue : '') +
+        ' · 归档：' + archivePhaseText(e);
       if (e.profile) {
         var profile = e.profile;
         var filter = actionButton(profile.name + ' · ' + profile.id, '', function() {
@@ -861,16 +987,31 @@ $('logs-search').addEventListener('click', function() {
       }
       var body = document.createElement('div');
       if (e.kind === 'artifact' && e.to) {
-        var link = document.createElement('a');
-        link.textContent = e.text;
-        link.download = e.text.split('/').pop();
-        link.href = '/api/logs/artifact?' + new URLSearchParams({project:e.project, issue:e.issue, digest:e.to});
-        body.appendChild(link);
+        var st = artifactState({ digest: e.to, artifact_status: e.artifact_status, artifact_pinned: e.artifact_pinned });
+        var holder = document.createElement('span');
+        if (st.downloadable) {
+          var link = document.createElement('a');
+          link.textContent = e.text;
+          link.download = e.text.split('/').pop();
+          link.href = '/api/logs/artifact?' + new URLSearchParams({project:e.project, issue:e.issue, digest:e.to});
+          holder.appendChild(link);
+        } else {
+          holder.appendChild(document.createTextNode(e.text));
+        }
+        holder.appendChild(document.createTextNode('（' + st.text + (st.pinned ? ' · 长期保留' : '') + '）'));
+        body.appendChild(holder);
+        if (st.downloadable && !st.pinned) {
+          body.appendChild(document.createTextNode(' '));
+          body.appendChild(pinArtifactButton(e));
+        }
       } else body.textContent = e.text;
       el.appendChild(meta); el.appendChild(body);
       list.appendChild(el);
     });
-  }).catch(function(e){ busy(btn, false); banner('logs-banner','error', e.message); });
+  }).catch(function(e){
+    busy(btn, false);
+    banner('logs-banner','error', e.message); // 列表与旧导出已在开始时清掉
+  });
 });
 
 /* ---- 供协作视图复用的帮助函数 ---- */

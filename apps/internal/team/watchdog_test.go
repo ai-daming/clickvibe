@@ -77,6 +77,9 @@ func TestWatchdogKillsSilentMember(t *testing.T) {
 	if res.Status != "ready" {
 		t.Fatalf("the healthy member's result must still publish, got %q (%s)", res.Status, res.Summary)
 	}
+	if n := countEvents(sink, "watchdog", "watchdog: no progress"); n != 1 {
+		t.Fatalf("expected a single unambiguous termination marker, got %d", n)
+	}
 	if !sink.hasEvent("note", "watchdog: no progress") {
 		t.Fatalf("the watchdog failure must reach the Lead: %v", sink.kinds())
 	}

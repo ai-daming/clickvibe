@@ -10,6 +10,34 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
+// topicTargetLocked returns the original Feishu conversation bound to the
+// issue in this hub's scope: same project, non-reused original binding with
+// a topic root, the hub's socket chat when set, and an allowed sender. When
+// several qualify, the conversation already hosting the progress card wins
+// so an issue keeps exactly one status card. The caller holds eng.mu.
+func (h *feishuHub) topicTargetLocked(project, issue string) *conversation {
+	var plain *conversation
+	for _, conv := range h.eng.st.st.Convs {
+		if conv.Kind != "feishu" || conv.Reused || conv.Root == "" || conv.Project != project || conv.IssueID != issue {
+			continue
+		}
+		if h.cfg.socketChat != "" && h.cfg.socketChat != conv.Chat {
+			continue
+		}
+		uid := conv.User[strings.LastIndexByte(conv.User, ':')+1:]
+		if !h.allowedUser(uid) {
+			continue
+		}
+		if conv.ProgressCardID != "" {
+			return conv
+		}
+		if plain == nil {
+			plain = conv
+		}
+	}
+	return plain
+}
+
 // Only the original Feishu topic gets push replies. Reading an existing
 // Issue from a different topic never subscribes the group to notifications.
 func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
@@ -30,18 +58,8 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 			return
 		}
 	}
-	for _, conv := range h.eng.st.st.Convs {
-		if conv.Kind != "feishu" || conv.Project != project || conv.IssueID != issue || conv.Reused || conv.Root == "" {
-			continue
-		}
-		if h.cfg.socketChat != "" && h.cfg.socketChat != conv.Chat {
-			continue
-		}
-		uid := conv.User[strings.LastIndexByte(conv.User, ':')+1:]
-		if h.allowedUser(uid) {
-			root = conv.Root
-			break
-		}
+	if conv := h.topicTargetLocked(project, issue); conv != nil {
+		root = conv.Root
 	}
 	h.eng.mu.Unlock()
 	if root == "" {

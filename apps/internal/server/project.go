@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -41,7 +42,10 @@ func git(ctx context.Context, dir string, input []byte, args ...string) (string,
 	var out, diag bytes.Buffer
 	c.Stdout = &out
 	c.Stderr = &diag
-	if err := c.Run(); err != nil {
+	start := time.Now()
+	err := c.Run()
+	obs.External(ctx, "git "+args[0], "", start, err)
+	if err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}

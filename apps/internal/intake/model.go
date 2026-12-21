@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"reflect"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+	tw "github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
 
 const (
@@ -28,6 +30,13 @@ type modelOutput struct {
 	Question, Title, Body string
 	Create                bool
 	Duplicates            []string
+}
+
+// The CLI can echo an entire private prompt on stderr. Keep the internal
+// model diagnosis, but give process logs only the independent exit reason.
+type modelFailure struct {
+	error
+	reason string
 }
 
 type modelRunner struct {
@@ -116,7 +125,7 @@ func (m *modelRunner) discuss(ctx context.Context, prompt, text string, open fun
 		// current words before anything executes.
 		ok, err := m.authorizeDraft(ctx, text, actions)
 		if err != nil {
-			return modelOutput{}, causef("核对草稿操作", m.secrets, err)
+			return modelOutput{}, fmt.Errorf("核对草稿操作: %w", err)
 		}
 		if !ok {
 			return modelOutput{Question: "这次没有对草稿做操作。可以继续讨论，或明确告诉我是否开工。"}, nil
@@ -129,7 +138,7 @@ func (m *modelRunner) discuss(ctx context.Context, prompt, text string, open fun
 	if out.Create {
 		ok, err := m.authorized(ctx, text)
 		if err != nil {
-			return modelOutput{}, causef("核对开工意愿", m.secrets, err)
+			return modelOutput{}, fmt.Errorf("核对开工意愿: %w", err)
 		}
 		if !ok {
 			return modelOutput{Question: "我们继续讨论，暂时没有建单。"}, nil
@@ -191,13 +200,25 @@ func (m *modelRunner) invoke(ctx context.Context, prompt string, tools modeltool
 		return "", failf("model", "提示内容超过上限")
 	}
 
+	// Reclaim work directories abandoned by a previous crash; every model
+	// call performs one bounded scan, so residue younger than 24 hours at
+	// crash time is still collected on a long-running system.
+	reclaimModelTemp(os.TempDir(), time.Now(), modelTempNote)
 	// Keep the checkout out of the working directory. The snapshot tools
 	// resolve paths against the bound project, independent of the CLI.
-	dir, err := os.MkdirTemp("", "cv-model-")
+	// The marked directory carries a flock the model subprocess inherits
+	// through ExtraFiles, so a parent crash cannot make a live run look
+	// abandoned; a failed call cleans up, a killed one leaves a marked,
+	// reclaimable directory.
+	lock, dir, err := tw.Create(os.TempDir(), modelTempPrefix)
 	if err != nil {
 		return "", failf("model", "无法创建临时工作目录: %v", err)
 	}
-	defer os.RemoveAll(dir)
+	defer func() {
+		if err := tw.Finish(lock, dir); err != nil {
+			modelTempNote("cleanup: " + err.Error())
+		}
+	}()
 	ep, err := tools.Start(dir, m.argv)
 	if err != nil {
 		return "", causef("model tools", m.secrets, err)
@@ -207,6 +228,9 @@ func (m *modelRunner) invoke(ctx context.Context, prompt string, tools modeltool
 	cmd.Env = append(modelEnv(), ep.Env...)
 	cmd.Dir = dir
 	cmd.Stdin = bytes.NewReader([]byte(prompt))
+	// fd 3: the marker lock. As long as the CLI lives, the directory it
+	// works in stays locked even if this process dies.
+	cmd.ExtraFiles = []*os.File{lock}
 	var out, errBuf bytes.Buffer
 	// One extra byte is buffered past the limit so an over-limit output is
 	// detected even if the CLI exits successfully.
@@ -217,7 +241,7 @@ func (m *modelRunner) invoke(ctx context.Context, prompt string, tools modeltool
 	cmd.WaitDelay = 2 * time.Second
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() == context.DeadlineExceeded || errors.Is(err, exec.ErrWaitDelay) {
-			return "", failf("model", "执行超时（%s）", m.timeout)
+			return "", &modelFailure{failf("model", "执行超时（%s）", m.timeout), "model timeout"}
 		}
 		// Surface the actual stderr diagnostic (bounded and redacted), never
 		// just the bare exit code.
@@ -227,7 +251,12 @@ func (m *modelRunner) invoke(ctx context.Context, prompt string, tools modeltool
 		} else {
 			detail = detail + " (" + err.Error() + ")"
 		}
-		return "", causef("model", m.secrets, errors.New(detail))
+		reason := "model launch failed"
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			reason = exit.Error()
+		}
+		return "", &modelFailure{causef("model", m.secrets, errors.New(detail)), reason}
 	}
 	if out.Len() > modelOutputLimit {
 		return "", failf("model", "输出超过 %d 字节上限，已拒绝", modelOutputLimit)

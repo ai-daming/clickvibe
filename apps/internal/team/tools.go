@@ -180,6 +180,9 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 		return rec.result
 	}
 	t, m := s.team, s.me
+	// The snapshot carries only a recognized fixed tool label; the raw
+	// arguments — and an unrecognized name — never leave the team.
+	s.setActivity(protocol.SafeActivity(name))
 	request := string(args)
 	if name == "cv_exec" {
 		request = redactSecrets(request)

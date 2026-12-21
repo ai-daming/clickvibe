@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -35,6 +36,10 @@ func Handler(cfg Config, token string) http.Handler {
 	}
 	model := modelRunner{argv: cfg.Model, timeout: timeout, secrets: []string{token}}
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write([]byte("ok\n"))
+	})
 	mux.HandleFunc("POST /v1/discuss", func(w http.ResponseWriter, r *http.Request) {
 		if token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
 			w.WriteHeader(401)
@@ -49,10 +54,13 @@ func Handler(cfg Config, token string) http.Handler {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 2*timeout+time.Minute)
 		defer cancel()
+		start := time.Now()
 		result, err := model.turn(ctx, intakeapi.NewClient(cfg.Server, token, q.Scope), q)
 		if errors.Is(err, errConflict) {
 			result = dialog.Response{Conflict: "mixed"}
 		} else if err != nil {
+			phase, cause := turnDiagnostic(err)
+			slog.Error("discussion failed", "phase", phase, "project", q.Project, "req_id", rand.Text(), "session", protocol.RunSession(q.Scope), "status", 502, "duration_ms", time.Since(start).Milliseconds(), "err", cause)
 			w.WriteHeader(502)
 			return
 		}
@@ -62,10 +70,28 @@ func Handler(cfg Config, token string) http.Handler {
 	return mux
 }
 
+func turnDiagnostic(err error) (string, string) {
+	var upstream *intakeapi.Failure
+	var cli *modelFailure
+	switch {
+	case errors.As(err, &upstream):
+		return upstream.Operation, upstream.Reason
+	case errors.As(err, &cli):
+		return "model", cli.reason
+	case errors.Is(err, context.DeadlineExceeded):
+		return "discuss", "timeout"
+	default:
+		return "discuss", err.Error()
+	}
+}
+
 func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog.Request) (dialog.Response, error) {
 	var result dialog.Response
 	projects, err := desk.Projects(ctx)
-	if err != nil || !slices.Contains(projects, q.Project) {
+	if err != nil {
+		return result, err
+	}
+	if !slices.Contains(projects, q.Project) {
 		return result, errors.New("project unavailable")
 	}
 	items, err := desk.Items(ctx, q.Project)

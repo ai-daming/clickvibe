@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -432,6 +433,12 @@ func verifyArchivedObject(dir, name, digest string) error {
 	}
 	f, err := os.OpenInRoot(dir, digest)
 	if err != nil {
+		// An already-compressed formal artifact verifies through its
+		// archived copy: the decompressed content must hash back too.
+		adir := dir
+		if cerr := decompressArtifact(adir, digest, io.Discard); cerr == nil {
+			return nil
+		}
 		return fmt.Errorf("object %s: no archived content %s in this task's artifact archive; a review object binds content a member published through CV_ARTIFACT_DIR, never a stated digest", name, digest)
 	}
 	defer f.Close()
@@ -507,7 +514,7 @@ func (s *Server) reviewLog(w http.ResponseWriter, r *http.Request) {
 	}
 	d, err := readDecision(r.Context(), pr, issue)
 	if err != nil {
-		http.Error(w, Safe(err), http.StatusUnprocessableEntity)
+		http.Error(w, obs.HTTPError(w, err.Error()), http.StatusUnprocessableEntity)
 		return
 	}
 	if d.Rounds == nil {

@@ -51,7 +51,7 @@
       </text>
     </svg>
   </span>控制台</h1>
-  <p>需求讨论 · 工单 · 留言板 · 日志</p>
+  <p>需求讨论 · 工单 · 留言板 · 日志 · 运行态 · 存储与回收</p>
 </header>
 <main>
   <nav>
@@ -59,6 +59,8 @@
     <button id="tab-talk">需求会话</button>
     <button id="tab-board">留言板</button>
     <button id="tab-logs">日志</button>
+    <button id="tab-status">运行态</button>
+    <button id="tab-storage">存储与回收</button>
   </nav>
 
   <section id="sec-items" class="active">
@@ -155,12 +157,39 @@
     </div>
   </section>
 
+  <section id="sec-status">
+    <div class="card">
+      <div class="row">
+        <span id="status-meta">运行态每 10 秒自动刷新。</span>
+        <button class="btn" id="status-refresh">刷新</button>
+      </div>
+      <div class="banner" id="status-banner" role="alert"></div>
+      <div id="status-body"></div>
+    </div>
+  </section>
+
+  <section id="sec-storage">
+    <div class="card">
+      <div class="row">
+        <span id="storage-meta">存储与回收每 30 秒自动刷新。</span>
+        <button class="btn" id="storage-refresh">刷新</button>
+      </div>
+      <div class="banner" id="storage-banner" role="alert"></div>
+      <div id="storage-body"></div>
+    </div>
+  </section>
+
   <section id="sec-logs">
     <div class="card">
       <div class="row">
         <select id="logs-project"><option value="">全部项目</option></select>
         <input type="text" id="logs-issue" placeholder="Issue ID（可选）">
         <input id="logs-profile" type="text" placeholder="Worker 档案 ID（可选）">
+        <input type="text" id="logs-kind" placeholder="类型 kind（可选）">
+        <input type="text" id="logs-agent" placeholder="Agent（可选）">
+        <input type="text" id="logs-session" placeholder="运行标识 session（可选）">
+        <input type="text" id="logs-since" placeholder="起始时间（RFC3339）" title="带时区的 RFC3339，例：2026-01-02T15:04:05Z 或 2026-01-02T23:04:05+08:00">
+        <input type="text" id="logs-limit" placeholder="最近条数（0 不限）">
         <button class="btn" id="logs-search">查询</button>
         <button class="btn" id="logs-collab" title="按项目和工单号查看该单的协作、审查与交付（含已关闭的历史工单）">协作与审查</button>
         <a id="logs-export" href="#" style="display:none">导出 NDJSON</a>
@@ -171,6 +200,9 @@
   </section>
 </main>
 <script src="/console.js" defer></script>
+<script src="/snapshot.js" defer></script>
 <script src="/collaboration.js" defer></script>
+<script src="/status.js" defer></script>
+<script src="/storage.js" defer></script>
 </body>
 </html>

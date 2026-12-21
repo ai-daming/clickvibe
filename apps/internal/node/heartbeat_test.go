@@ -1,0 +1,310 @@
+package node
+
+// Heartbeat rules: the first beat is immediate, one follows every 10s, each
+// attempt is bounded by 3s on its own, and every failure — an old Server's
+// 404, a stuck Server — is tolerated without delaying claiming or renewal.
+// Clock rules run under testing/synctest against the production constants;
+// Serve rules run the real immediate first beat against httptest with
+// bounded waits, without shrunken globals, logger swaps, subprocesses or
+// sleep polling.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+func beatConfig(capacity, poll int) Config {
+	return Config{Capacity: capacity, PollSeconds: poll,
+		Models: p.Models{Lead: []string{"x"}, Worker: []string{"x"}, Reviewer: []string{"x"}}}
+}
+
+func readBody(r *http.Request) []byte { b, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20)); return b }
+
+func serveNode(t *testing.T, cfg Config) (context.CancelFunc, <-chan error) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- Serve(ctx, cfg, "key", "", false, nil) }()
+	return cancel, serveErr
+}
+
+func stopServe(t *testing.T, cancel context.CancelFunc, serveErr <-chan error) {
+	t.Helper()
+	cancel()
+	select {
+	case e := <-serveErr:
+		if e != nil && !errors.Is(e, context.Canceled) {
+			t.Fatal(e)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serve did not stop")
+	}
+}
+
+// beatHandler answers one heartbeat request: decode, require a claimless
+// bearer POST, hand the snapshot to snaps, signal parked, then hold the
+// attempt until release or abort.
+func beatHandler(t *testing.T, snaps chan<- p.RunnerSnapshot, parked chan<- struct{}, release <-chan struct{}) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var s p.RunnerSnapshot
+		err := json.Unmarshal(readBody(r), &s)
+		if r.Method != http.MethodPost || r.Header.Get("Authorization") != "Bearer key" ||
+			r.Header.Get("X-ClickVibe-Claim") != "" || err != nil {
+			t.Errorf("heartbeat must be a claimless bearer POST: %v %v", r.Header, err)
+			w.WriteHeader(401)
+			return
+		}
+		snaps <- s
+		parked <- struct{}{}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+		w.Write([]byte("{}"))
+	}
+}
+
+// Virtual clock against the real constants: beats at 0s/10s/20s with exact
+// 10s spacing, the silent-Server attempt cut at exactly the 3s bound, the
+// old Server's 404 tolerated, Serve's latest active sample and the fixed
+// identity on every beat, cancellation ending the loop.
+func TestHeartbeatFollowsTheContractUnderVirtualTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var beats []p.RunnerSnapshot
+		var ats []time.Time
+		var held time.Duration
+		c := NewClient("http://test.invalid", "tok", "", "")
+		c.http.Transport = restartTransport(func(r *http.Request) (*http.Response, error) {
+			var s p.RunnerSnapshot
+			err := json.Unmarshal(readBody(r), &s)
+			if r.Method != http.MethodPost || r.URL.Path != "/api/v1/exec/heartbeat" ||
+				r.Header.Get("Authorization") != "Bearer tok" || r.Header.Get("X-ClickVibe-Claim") != "" || err != nil {
+				t.Errorf("bad heartbeat request %s %s: %v", r.Method, r.URL.Path, err)
+			}
+			at := time.Now()
+			mu.Lock()
+			beats, ats = append(beats, s), append(ats, at)
+			n := len(beats)
+			mu.Unlock()
+			w := httptest.NewRecorder()
+			switch n {
+			case 1: // a silent Server: the client must cut the attempt off
+				<-r.Context().Done()
+				mu.Lock()
+				held = time.Since(at)
+				mu.Unlock()
+				return nil, r.Context().Err()
+			case 2: // an old Server without the endpoint
+				w.WriteHeader(http.StatusNotFound)
+				w.Write([]byte("no route"))
+			default:
+				w.Write([]byte("{}"))
+			}
+			return w.Result(), nil
+		})
+		var active atomic.Int64
+		active.Store(1)
+		base := p.RunnerSnapshot{ID: "abc", Capacity: 2, Version: "dev", StartedAt: time.Now()}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan struct{})
+		go func() { defer close(done); reportLoop(ctx, c, base, &active) }()
+		synctest.Wait() // the immediate first beat is out
+		active.Store(3)
+		for i := 0; i < 2; i++ {
+			time.Sleep(11 * time.Second) // just past each 10s boundary
+			synctest.Wait()
+		}
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the report loop ignored cancellation")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(beats) != 3 || held != heartbeatTimeout {
+			t.Fatalf("beats=%d held=%v, want 3 attempts and held %v", len(beats), held, heartbeatTimeout)
+		}
+		for i, b := range beats {
+			if b.Active != []int{1, 3, 3}[i] || b.ID != base.ID || b.Capacity != 2 ||
+				b.Version != "dev" || !b.StartedAt.Equal(base.StartedAt) {
+				t.Fatalf("beat %d drifted: %+v", i, b)
+			}
+			if i > 0 && ats[i].Sub(ats[i-1]) != heartbeatInterval {
+				t.Fatalf("beat %d followed the previous one by %v", i, ats[i].Sub(ats[i-1]))
+			}
+		}
+	})
+}
+
+// A full runner — an inherited team lock — beats immediately and claims
+// nothing.
+func TestServeFullRunnerBeatsAndClaimsNothing(t *testing.T) {
+	cfg := beatConfig(1, 1)
+	cfg.Runtime = t.TempDir()
+	held, e := Lock(teamPath(cfg, p.Job{Project: p.Project{Name: "demo"}, Issue: p.Issue{ID: "1"}, Claim: "held"}))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer held.Close()
+	var claims atomic.Int32
+	beats := make(chan struct{}, 4)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/exec/claim", func(w http.ResponseWriter, r *http.Request) { readBody(r); claims.Add(1); w.WriteHeader(204) })
+	mux.HandleFunc("/api/v1/exec/heartbeat", func(w http.ResponseWriter, r *http.Request) { readBody(r); beats <- struct{}{}; w.Write([]byte("{}")) })
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	cfg.Server = srv.URL
+	cancel, serveErr := serveNode(t, cfg)
+	defer cancel()
+	select {
+	case <-beats:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no first heartbeat from a full runner")
+	}
+	if n := claims.Load(); n != 0 {
+		t.Fatalf("a full runner claimed %d times", n)
+	}
+	stopServe(t, cancel, serveErr)
+}
+
+// A claim stuck in a very long poll never hides the runner: the beat goes
+// out anyway and exactly one pull was started.
+func TestServeLongPollStillReports(t *testing.T) {
+	cfg := beatConfig(1, 3600)
+	cfg.Runtime = t.TempDir()
+	beats := make(chan struct{}, 4)
+	release := make(chan struct{})
+	pulled := make(chan struct{})
+	var claims atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/exec/claim", func(w http.ResponseWriter, r *http.Request) {
+		readBody(r)
+		if claims.Add(1) == 1 {
+			close(pulled)
+		}
+		<-release
+	})
+	mux.HandleFunc("/api/v1/exec/heartbeat", func(w http.ResponseWriter, r *http.Request) {
+		readBody(r)
+		beats <- struct{}{}
+		w.Write([]byte("{}"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	defer close(release) // free the parked pull before srv.Close
+	cfg.Server = srv.URL
+	cancel, serveErr := serveNode(t, cfg)
+	defer cancel()
+	select {
+	case <-beats:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no heartbeat during a long poll")
+	}
+	select {
+	case <-pulled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no first claim during a long poll")
+	}
+	stopServe(t, cancel, serveErr)
+	if n := claims.Load(); n != 1 {
+		t.Fatalf("the long poll made %d pulls, want exactly the first", n)
+	}
+}
+
+// A heartbeat parked on a stuck Server delays neither the claim nor the
+// renewal, and the first beat still reports the true, pre-claim occupancy:
+// the claim lands while the beat is parked — answering with a job whose
+// team lock the test holds, so no subprocess starts — and an independent
+// client renews on the same Server.
+func TestServeStuckHeartbeatDoesNotDelayClaimOrRenewal(t *testing.T) {
+	cfg := beatConfig(2, 1)
+	cfg.Runtime = t.TempDir()
+	held, e := Lock(teamPath(cfg, p.Job{Project: p.Project{Name: "demo"}, Issue: p.Issue{ID: "1"}, Claim: "held"}))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer held.Close()
+	snaps := make(chan p.RunnerSnapshot, 4)
+	parked, claimed, release := make(chan struct{}, 1), make(chan time.Time, 1), make(chan struct{})
+	var claims, ticks atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/exec/heartbeat", beatHandler(t, snaps, parked, release))
+	mux.HandleFunc("/api/v1/exec/claim", func(w http.ResponseWriter, r *http.Request) {
+		readBody(r)
+		if claims.Add(1) != 1 {
+			w.WriteHeader(204)
+			return
+		}
+		select { // answer only once the beat is parked
+		case <-parked:
+		case <-r.Context().Done():
+			return
+		case <-time.After(2 * time.Second):
+			t.Error("the first heartbeat never parked")
+			w.WriteHeader(204)
+			return
+		}
+		claimed <- time.Now()
+		_ = json.NewEncoder(w).Encode(p.Job{Project: p.Project{Name: "demo"}, Issue: p.Issue{ID: "1"}, Claim: "held"})
+	})
+	mux.HandleFunc("/api/v1/exec/tick", func(w http.ResponseWriter, r *http.Request) {
+		readBody(r)
+		if r.Header.Get("Authorization") != "Bearer renew" || r.Header.Get("X-ClickVibe-Claim") != "renew" {
+			t.Error("renewal must carry its own claim credential")
+			w.WriteHeader(401)
+			return
+		}
+		ticks.Add(1)
+		w.Write([]byte("{}"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	defer close(release) // free the parked beat before srv.Close
+	cfg.Server = srv.URL
+	began := time.Now()
+	cancel, serveErr := serveNode(t, cfg)
+	defer cancel()
+	select {
+	case at := <-claimed:
+		if d := at.Sub(began); d > 2*time.Second {
+			t.Fatalf("the claim waited %v while the heartbeat was parked", d)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("no claim while the heartbeat was parked")
+	}
+	select {
+	case s := <-snaps: // the parked beat's snapshot: the true first report
+		if s.ID != RunnerID(cfg.Runtime) || s.ID == RunnerID(t.TempDir()) ||
+			!regexp.MustCompile(`^[0-9a-f]{16}$`).MatchString(s.ID) || s.Capacity != 2 || s.Active != 1 ||
+			s.Version != runnerVersion() || s.StartedAt.IsZero() || time.Since(s.StartedAt) > 5*time.Second {
+			t.Fatalf("first beat: id %q, active %d of %d, started_at %v, version %q",
+				s.ID, s.Active, s.Capacity, s.StartedAt, s.Version)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the parked beat delivered no snapshot")
+	}
+	rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer rcancel()
+	if err := NewClient(srv.URL, "renew", "renew", cfg.Runtime).tick(rctx); err != nil {
+		t.Fatalf("renewal while the heartbeat is parked: %v", err)
+	}
+	if n := ticks.Load(); n != 1 {
+		t.Fatalf("ticks = %d, want the one renewal", n)
+	}
+	stopServe(t, cancel, serveErr)
+}

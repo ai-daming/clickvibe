@@ -21,7 +21,9 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -51,6 +53,27 @@ type collaborationReport struct {
 	// Delivery holds the recorded delivery facts, kept separate from the
 	// review-derived facts above. Nil before a first delivery.
 	Delivery *collabDelivery `json:"delivery,omitempty"`
+	// Snapshot is the live execution observation the in-flight team last
+	// attached to its lease tick, display-sanitized. Memory-only on the
+	// Server side: absent until the team's next tick after a restart, and
+	// gone the moment the lease expires or is released.
+	Snapshot *p.TeamSnapshot    `json:"snapshot,omitempty"`
+	Progress *p.ProgressSummary `json:"progress,omitempty"`
+	// LatestEvent carries only the newest archived event's safe metadata —
+	// time, agent and kind. The body stays in the archive; whoever needs
+	// it reads the log.
+	LatestEvent *collabLatestEvent `json:"latest_event,omitempty"`
+	Recap       recapReport        `json:"recap"`
+}
+
+// collabLatestEvent is the newest archived event's display metadata: three
+// bounded, redacted strings and nothing else. Time is the recorded archive
+// instant; an event whose recorded time is not RFC3339 is bad data and is
+// stepped over, never surfaced.
+type collabLatestEvent struct {
+	Time  string `json:"time"`
+	Agent string `json:"agent"`
+	Kind  string `json:"kind"`
 }
 
 // collabMember is one member instance: a member id inside one run, with
@@ -119,11 +142,16 @@ type collabAdoption struct {
 }
 
 // collabArtifact is one shared file's display fact: its shared filename
-// (redacted) and the archive digest it is served under.
+// (redacted), the archive digest it is served under, its retention state
+// (artifact_status: online, archived, expired, corrupt or missing) and
+// its explicit long-term keep marker (artifact_pinned) the console shows.
 type collabArtifact struct {
-	File   string `json:"file,omitempty"`
-	Digest string `json:"digest,omitempty"`
-	Round  int    `json:"round,omitempty"`
+	File           string `json:"file,omitempty"`
+	Digest         string `json:"digest,omitempty"`
+	Round          int    `json:"round,omitempty"`
+	Status         string `json:"status,omitempty"`
+	ArtifactStatus string `json:"artifact_status,omitempty"`
+	ArtifactPinned bool   `json:"artifact_pinned,omitempty"`
 }
 
 // collabLink counts one member's messages with one counterparty, by
@@ -188,13 +216,30 @@ type collabDelivery struct {
 	Review *p.Review `json:"review,omitempty"`
 }
 
+// Logs already sorts by timestamp. Skip invalid clocks and expose only
+// the newest event's metadata, even for model and private-message events.
+func latestEvent(es []p.Event, token, password string) *collabLatestEvent {
+	for i := len(es) - 1; i >= 0; i-- {
+		e := es[i]
+		at, err := time.Parse(time.RFC3339Nano, e.Time)
+		if err == nil {
+			return &collabLatestEvent{
+				Time:  at.UTC().Format(time.RFC3339Nano),
+				Agent: snapshotText(e.Agent, token, password),
+				Kind:  snapshotText(e.Kind, token, password),
+			}
+		}
+	}
+	return nil
+}
+
 // collaborationLog serves GET /api/logs/collaboration?project=&issue=.
 // Both parameters are mandatory and exact — the endpoint never answers a
 // whole project or everything. Every source is read before anything is
 // written back, so a failed read answers one bounded error and never a
 // partial success, and the read performs no write anywhere: no lease
 // cleanup or announcement, no decision change, no platform call.
-func (s *Server) collaborationLog(w http.ResponseWriter, r *http.Request) {
+func (s *Server) collaborationLog(w http.ResponseWriter, r *http.Request, token, password string) {
 	q := r.URL.Query()
 	project, issue := q.Get("project"), q.Get("issue")
 	pr, ok := s.projects[project]
@@ -204,25 +249,31 @@ func (s *Server) collaborationLog(w http.ResponseWriter, r *http.Request) {
 	}
 	es, err := s.Logs(r.Context(), project, issue)
 	if err != nil {
-		http.Error(w, Safe(err), http.StatusUnprocessableEntity)
+		http.Error(w, obs.HTTPError(w, err.Error()), http.StatusUnprocessableEntity)
 		return
 	}
 	d, err := readDecision(r.Context(), pr, issue)
 	if err != nil {
-		http.Error(w, Safe(err), http.StatusUnprocessableEntity)
+		http.Error(w, obs.HTTPError(w, err.Error()), http.StatusUnprocessableEntity)
 		return
 	}
 	l, running := s.activeLease(project, issue)
 	report := collaborationReport{Project: project, Issue: issue}
-	if running && l.Job.Claim != "" {
-		report.ActiveSession = p.RunSession(l.Job.Claim)
+	if running {
+		if l.Job.Claim != "" {
+			report.ActiveSession = p.RunSession(l.Job.Claim)
+		}
+		report.Snapshot = l.snapshot
+		report.Progress = s.displayItem(project, l.Job.Issue, d, l).Progress
 	}
-	report.Members, report.Unattributed = projectMembers(es, report.ActiveSession)
+	report.Members, report.Unattributed = projectMembers(es, report.ActiveSession, s.artifactProjectionOf)
 	report.Review = projectReview(d)
 	report.Delivery = projectDelivery(d)
+	report.LatestEvent = latestEvent(es, token, password)
+	report.Recap = projectRecap(es, d.Drifts)
 	b, err := json.Marshal(report)
 	if err != nil {
-		http.Error(w, Safe(err), http.StatusInternalServerError)
+		http.Error(w, obs.HTTPError(w, err.Error()), http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -246,7 +297,7 @@ var collaborationKinds = map[string]bool{
 // members, and a member whose identity event was lost still shows its own
 // progression as unknown-identity instead of merging into a same-named
 // member.
-func projectMembers(es []p.Event, active string) ([]collabMember, int) {
+func projectMembers(es []p.Event, active string, projection func(project, issue, digest string) (string, bool)) ([]collabMember, int) {
 	members := map[[2]string]*collabMember{}
 	var order [][2]string
 	ensure := func(session, id, role string) *collabMember {
@@ -274,7 +325,7 @@ func projectMembers(es []p.Event, active string) ([]collabMember, int) {
 		}
 		// A decision event is team history only when a reviewer recorded it:
 		// the Runner's own finish record (node.finish: role runner, kind
-		// decision, no session) and any other role's decision are neither a
+		// decision) and any other role's decision are neither a
 		// member nor missing history — counting them would report every
 		// node-executed issue as insufficient. Human audit records never
 		// carry a team kind and are filtered above; they are no members.
@@ -320,8 +371,14 @@ func projectMembers(es []p.Event, active string) ([]collabMember, int) {
 			}
 		case "artifact":
 			if m := ensure(e.Session, e.Agent, e.Role); m != nil {
+				st, pinned := "", false
+				if projection != nil {
+					st, pinned = projection(e.Project, e.Issue, e.To)
+				}
 				m.Artifacts = append(m.Artifacts, collabArtifact{
 					File: p.Diagnostic(e.Text), Digest: e.To, Round: e.Delegation,
+					Status: st, ArtifactStatus: st,
+					ArtifactPinned: pinned,
 				})
 			}
 		case "adopt":

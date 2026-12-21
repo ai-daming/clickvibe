@@ -8,7 +8,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -21,8 +20,12 @@ const execPath = "/api/v1/exec/"
 func matches(got, want string) bool {
 	return want != "" && subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
 }
-func (s *Server) Handler(secret, user, password string, desk http.Handler) http.Handler {
+func (s *Server) Handler(secret, user, password string, desk http.Handler, extraSecrets ...string) http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write([]byte("ok\n"))
+	})
 	mux.HandleFunc(execPath, func(w http.ResponseWriter, r *http.Request) {
 		if secret == "" || !matches(r.Header.Get("Authorization"), "Bearer "+secret) {
 			http.Error(w, "execution authentication required", 401)
@@ -48,6 +51,14 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler) http.
 		defer cancel()
 		key := r.Header.Get("X-ClickVibe-Claim")
 		op := strings.TrimPrefix(r.URL.Path, execPath)
+		log := w.(*requestLog)
+		log.route = execPath + op
+		if key != "" {
+			log.secrets = append([]string{key}, log.secrets...)
+			if j, err := s.current(key, false); err == nil {
+				log.job(j)
+			}
+		}
 		var response any = struct{}{}
 		var e error
 		switch op {
@@ -59,6 +70,9 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler) http.
 				return
 			}
 			response = j
+			if j.Claim != "" {
+				log.job(j)
+			}
 		case "base":
 			response, e = s.base(ctx, key)
 		case "comments":
@@ -89,7 +103,25 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler) http.
 		case "feedback":
 			response, e = s.feedback(ctx, key)
 		case "tick":
-			_, e = s.current(key, true)
+			// The renewal is the whole contract and happens first: any
+			// optional snapshot body is parsed best-effort afterwards and
+			// can never fail a tick the lease already answered.
+			if _, e = s.current(key, true); e == nil {
+				s.setSnapshot(key, r.Body, secret, password)
+			}
+		case "heartbeat":
+			var v p.RunnerSnapshot
+			if e = decode(&v); e == nil {
+				e = s.heartbeat(v, secret, password)
+			}
+		case "storage":
+			// #597: the Runner's asynchronous storage facts, on their own
+			// route so a slow or failed report can never disturb the
+			// heartbeat's cadence.
+			var v p.StorageReport
+			if e = decode(&v); e == nil {
+				e = s.ingestStorage(v)
+			}
 		case "event":
 			var v p.Event
 			if e = decode(&v); e == nil {
@@ -106,10 +138,12 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler) http.
 				e = s.Finish(ctx, key, v)
 			}
 		default:
+			log.route = execPath
 			http.NotFound(w, r)
 			return
 		}
 		if e != nil {
+			log.cause = log.SafeError(e.Error())
 			// A stale claim conflicts before anything else: the Runner first
 			// learns its claim is gone. The three read-only operations then
 			// mark typed transient failures for the Runner's bounded wait —
@@ -118,15 +152,15 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler) http.
 			// retryable: a write whose outcome is unknown must reconcile by
 			// reading back, not by blind repetition.
 			if errors.Is(e, ErrStale) {
-				http.Error(w, Safe(e), http.StatusConflict)
+				http.Error(w, log.cause, http.StatusConflict)
 				return
 			}
 			if p.IsTransient(e) && (op == "issue" || op == "base" || op == "comments") {
 				w.Header().Set("X-ClickVibe-Transient", "1")
-				http.Error(w, Safe(e), http.StatusServiceUnavailable)
+				http.Error(w, log.cause, http.StatusServiceUnavailable)
 				return
 			}
-			http.Error(w, Safe(e), http.StatusUnprocessableEntity)
+			http.Error(w, log.cause, http.StatusUnprocessableEntity)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -141,6 +175,15 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler) http.
 				return
 			}
 		}
+		if log, ok := w.(*requestLog); ok {
+			q := r.URL.Query()
+			if _, known := s.projects[q.Get("project")]; known {
+				log.project = q.Get("project")
+				if issue := q.Get("issue"); issue != "" {
+					log.issue = snapshotText(issue, secret, password)
+				}
+			}
+		}
 		if r.Method == http.MethodGet && r.URL.Path == "/api/logs/artifact" {
 			s.downloadArtifact(w, r)
 			return
@@ -150,12 +193,24 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler) http.
 			return
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/api/logs/collaboration" {
-			s.collaborationLog(w, r)
+			s.collaborationLog(w, r, secret, password)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/events/stream" {
+			s.serveEvents(w, r)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/status" {
+			s.serveStatus(w, r, desk)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/storage" {
+			s.serveStorage(w, r)
 			return
 		}
 		desk.ServeHTTP(w, r)
 	})
-	return mux
+	return s.observe(mux, append([]string{secret, password}, extraSecrets...)...)
 }
 
 func (s *Server) artifactDir(project, issue string) string {
@@ -163,6 +218,10 @@ func (s *Server) artifactDir(project, issue string) string {
 }
 
 // Served through the same authenticated console as the corresponding log.
+// The digest's exact state answers: online or kept serves the original
+// bytes, compressed serves the verified decompressed content, expired
+// answers 410 Gone, missing 404, and a damaged archive a distinct 500 —
+// each state distinguishable, never a silent substitution.
 func (s *Server) downloadArtifact(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	project, issue, digest := q.Get("project"), q.Get("issue"), q.Get("digest")
@@ -171,20 +230,10 @@ func (s *Server) downloadArtifact(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	f, err := os.OpenInRoot(s.artifactDir(project, issue), digest)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		http.NotFound(w, r)
-		return
-	}
-	w.Header().Set("Content-Disposition", "attachment")
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	http.ServeContent(w, r, digest, info.ModTime(), f)
+	s.serveArtifact(w, r, project, issue, digest)
 }
+
+// The only write path for a long-term keep is the connector's same-site,
+// JSON POST /api/logs/artifact/pin behind this BasicAuth — the legacy
+// console keep route and its handler are removed, so no console POST can
+// bypass the connector's same-site guard.

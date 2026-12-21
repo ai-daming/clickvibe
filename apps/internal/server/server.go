@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
 
 var ErrStale = errors.New("execution no longer owns issue")
@@ -26,6 +28,11 @@ type lease struct {
 	Job        p.Job
 	Until      time.Time
 	Started    bool // The Lead has a worktree and can receive comments.
+	// snapshot is the lease's current optional tick observation: memory
+	// only (unexported fields are never persisted), replaced wholesale
+	// by the next tick, gone when the lease expires or is released.
+	snapshot *p.TeamSnapshot
+	observed time.Time // receipt time of that snapshot, never refreshed by an empty tick
 }
 type projectLock struct{ sync.Mutex }
 
@@ -38,21 +45,47 @@ type Server struct {
 	// locks serializes each project's decisions and deliveries. A slow
 	// write of one project never blocks another project's claims,
 	// heartbeats or deliveries.
-	locks    map[string]*projectLock
-	cursorMu sync.Mutex
-	cursor   int
-	laneTurn bool // the last handed-out job was a queue verification
-	waitsMu  sync.Mutex
-	waits    map[string]string // most recent admission failure, display only
-	leases   sync.Mutex
-	active   map[string]*lease
-	archive  sync.Mutex
-	notifyMu sync.Mutex
-	notify   []func(p.Item, p.Comment)
+	locks     map[string]*projectLock
+	cursorMu  sync.Mutex
+	cursor    int
+	laneTurn  bool // the last handed-out job was a queue verification
+	waitsMu   sync.Mutex
+	waits     map[string]string // most recent admission failure, display only
+	leases    sync.Mutex
+	active    map[string]*lease
+	archive   sync.Mutex
+	notifyMu  sync.Mutex
+	notify    []func(p.Item, p.Comment)
+	runnersMu sync.Mutex
+	runners   map[string]runnerRecord // observation only, never consulted by scheduling
+
+	// Storage & reclaim observation (#597): memory view plus a bounded
+	// persisted trend. Ingest writes; the GET path never does.
+	storageMu               sync.Mutex
+	storageReports          map[string]p.StorageReport
+	storageTrend            []trendPoint
+	storageTrendLoaded      bool
+	storageTrendCorrupt     bool
+	serverStorage           *serverStorageScope
+	storageInstallDir       string
+	localRunner             *localRunnerScope
+	localRunnerLoaded       bool
+	storageCollectInterval  time.Duration
+	storageCollectFirstWait time.Duration
+	subsMu                  sync.Mutex
+	subs                    map[[2]string][]*eventStream // live SSE stream subscribers, display only
+
+	progressSinks   []func(string, string, p.ProgressSummary, bool)
+	pendingProgress map[[2]string]*progressWake
+
+	// tempMu guards the throttled interrupted-write reclamation.
+	tempMu   sync.Mutex
+	lastTemp time.Time
 }
 
 func New(root string, projects []p.Project, hosts map[string]p.Host, board bool) (*Server, error) {
-	s := &Server{waits: map[string]string{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}}
+	s := &Server{waits: map[string]string{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}, runners: map[string]runnerRecord{}, subs: map[[2]string][]*eventStream{}}
+	s.initStorageState()
 	for _, pr := range projects {
 		if _, ok := s.projects[pr.Name]; ok || pr.Name == "" || hosts[pr.Name] == nil || pr.Base == "" || !filepath.IsAbs(pr.Path) {
 			return nil, errors.New("invalid or duplicate project")
@@ -63,11 +96,15 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 	if len(projects) == 0 {
 		return nil, errors.New("no projects")
 	}
-	for _, dir := range []string{"leases", "events", "requests", "origins"} {
+	for _, dir := range []string{"leases", "events", "requests", "origins", "tmp", "ends", "issuearchive"} {
 		if e := os.MkdirAll(filepath.Join(root, dir), 0700); e != nil {
 			return nil, e
 		}
 	}
+	// Residue from an interrupted write of a previous process predates
+	// this one, so it cannot belong to a live writer here.
+	s.lastTemp = time.Now()
+	s.reclaimTemp(s.lastTemp)
 	files, e := os.ReadDir(filepath.Join(root, "leases"))
 	if e != nil {
 		return nil, e
@@ -90,23 +127,16 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 	}
 	return s, nil
 }
-func atomicWrite(path string, v any) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".write-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	err = json.NewEncoder(f).Encode(v)
-	if err == nil {
-		err = f.Sync()
-	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), path)
+
+// atomicWrite persists v through the shared tempwrite mechanism: a fresh
+// marked temp directory under the server's own tmp root, fsync before the
+// committing rename, and a marker whose flock a restart can use to tell a
+// crash residue from a live writer.
+func (s *Server) atomicWrite(path string, v any) error {
+	s.sweepTemp()
+	return tempwrite.Save(path, filepath.Join(s.root, "tmp"), 0o600, func(w io.Writer) error {
+		return json.NewEncoder(w).Encode(v)
+	})
 }
 func token() string { var b [24]byte; rand.Read(b[:]); return hex.EncodeToString(b[:]) }
 func (s *Server) Projects() []string {
@@ -128,7 +158,7 @@ func (s *Server) pl(name string) *projectLock {
 	return &projectLock{}
 }
 func (s *Server) persist(l *lease) error {
-	return atomicWrite(filepath.Join(s.root, "leases", l.Job.Claim+".json"), l)
+	return s.atomicWrite(filepath.Join(s.root, "leases", l.Job.Claim+".json"), l)
 }
 func (s *Server) owner(name, id string) string {
 	key, _, _ := s.ownership(name, id)
@@ -168,12 +198,18 @@ func (s *Server) activeLease(name, id string) (lease, bool) {
 	return lease{}, false
 }
 func (s *Server) ownership(name, id string) (string, bool, string) {
+	key, l := s.ownedLease(name, id)
+	return key, l.Started, l.QuestionID
+}
+
+func (s *Server) ownedLease(name, id string) (string, lease) {
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	for k, l := range s.active {
 		if !s.now().Before(l.Until) {
 			if l.Started {
 				it := p.Item{Project: l.Job.Project.Name, Issue: l.Job.Issue}
+				s.progressChanged(it.Project, it.Issue, false)
 				s.announce(k, "finish", it, "#"+it.Issue.ID+" 本次执行中断，Team 的领取权已过期，尚未确认交付。")
 			}
 			delete(s.active, k)
@@ -181,10 +217,10 @@ func (s *Server) ownership(name, id string) (string, bool, string) {
 			continue
 		}
 		if l.Job.Project.Name == name && l.Job.Issue.ID == id {
-			return k, l.Started, l.QuestionID
+			return k, *l
 		}
 	}
-	return "", false, ""
+	return "", lease{}
 }
 func (s *Server) current(key string, renew bool) (p.Job, error) {
 	s.leases.Lock()
@@ -238,6 +274,16 @@ func (s *Server) release(key string, issue p.Issue, d *decision) error {
 		s.leases.Unlock()
 		return nil
 	}
+	// The real terminal time is written only by afterMerge, once the
+	// merge, the closure and the decision save have all verified. The
+	// release never rewrites it — the issue parameter here is the
+	// claim-time copy and a later stamp would shift the archival clock —
+	// it only withdraws the mark when this release is not terminal.
+	project := l.Job.Project.Name
+	if !(d.Hold == "closed" && d.Delivery != nil &&
+		d.Delivery.Pending == "" && d.Wait == nil && d.Proposal == nil) {
+		s.clearIssueEnd(project, issue.ID)
+	}
 	if e := os.Remove(filepath.Join(s.root, "leases", key+".json")); e != nil && !os.IsNotExist(e) {
 		s.leases.Unlock()
 		return e
@@ -245,6 +291,7 @@ func (s *Server) release(key string, issue p.Issue, d *decision) error {
 	delete(s.active, key)
 	s.leases.Unlock()
 	it := s.item(l.Job.Project.Name, issue, *d)
+	s.progressChanged(it.Project, issue, false)
 	s.announce(key, "finish", it, "本次执行结束。"+it.Reply())
 	return nil
 }
@@ -276,22 +323,28 @@ func (s *Server) readItem(ctx context.Context, name, id string) (p.Item, error) 
 	return s.item(name, issue, d), nil
 }
 func (s *Server) item(n string, i p.Issue, d decision) p.Item {
+	_, l := s.ownedLease(n, i.ID)
+	return s.displayItem(n, i, d, l)
+}
+
+// displayItem is also used by read-only progress observers. The caller
+// selects one lease snapshot for status, question and activity together.
+func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 	x := p.Item{Project: n, Issue: i, Status: d.Hold, Detail: d.Detail, Proposal: itemProposal(&d)}
 	if d.Delivery != nil {
 		x.PR = d.Delivery.PR
 		x.TargetBranch = s.projects[n].Base
 	}
-	key, started, question := s.ownership(n, i.ID)
 	switch {
 	case i.Closed:
 		x.Status = "closed"
-	case started:
+	case l.Started:
 		x.Status = "running"
-		x.QuestionID = question
-		if question != "" {
+		x.QuestionID = l.QuestionID
+		if l.QuestionID != "" {
 			x.Detail = "" // Only Discussion loads the original question from the Issue.
 		}
-	case key != "":
+	case l.Job.Claim != "":
 		x.Status = "starting"
 	case autoWaiting(&d):
 		// A persisted auto-wait — running, or already due but not yet
@@ -310,6 +363,18 @@ func (s *Server) item(n string, i p.Issue, d decision) p.Item {
 	default:
 		x.Status = "available"
 	}
+	// A mechanical queue verification holds a lease without a Lead.
+	view := x
+	if l.Job.Queue != nil && !i.Closed {
+		view.Status = "queue"
+	}
+	// A tick renews a claim even before Team confirms its start. Such a
+	// sample remains visible for inspection but cannot announce activity.
+	if view.Status != "running" {
+		l.snapshot = nil
+	}
+	summary := progress(view, l.snapshot, l.observed, d.Rounds)
+	x.Progress = &summary
 	return x
 }
 func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
@@ -372,7 +437,7 @@ func (s *Server) Create(ctx context.Context, name, title, body, id string) (p.Is
 	}
 	prev.Digest = hash(title, body)
 	prev.Issue = issue
-	return issue, atomicWrite(path, prev)
+	return issue, s.atomicWrite(path, prev)
 }
 
 // Claim hands out at most one job per call. Lane steps come first — a
@@ -713,6 +778,7 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 		}
 		return
 	}
+	defer s.progressOnSave(pr.Name, i, d, d.revision)
 	receipt := d.Delivery.ApprovalMessage
 	if err := s.recover(ctx, pr, i, d); err != nil {
 		*failures = errors.Join(*failures, err)
@@ -727,12 +793,15 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 // admit creates the lease, the archive origin routing and the active
 // entry for one handed-out job. The caller holds the project lock.
 func (s *Server) admit(name string, j p.Job, id string) error {
+	// A fresh claim reactivates the issue: withdraw any archival end mark
+	// so the protected window stays closed behind the active work.
+	s.clearIssueEnd(name, id)
 	l := &lease{Job: j, Until: s.now().Add(ttl)}
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	// Archive routing outlives a lease. No historical record can
 	// restore permission to act on the issue.
-	err := atomicWrite(filepath.Join(s.root, "origins", hash(j.Claim)), origin{Project: name, Issue: id, Profiles: j.Project.WorkerProfiles})
+	err := s.atomicWrite(filepath.Join(s.root, "origins", hash(j.Claim)), origin{Project: name, Issue: id, Profiles: j.Project.WorkerProfiles})
 	if err == nil {
 		err = s.persist(l)
 	}
@@ -840,6 +909,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if e != nil {
 		return e
 	}
+	defer s.progressOnSave(pr.Name, i, &d, d.revision)
 	if a.ExpectedStatus != "" && a.ExpectedStatus != s.item(pr.Name, i, d).Status {
 		return errors.New("工单状态已变化，请核对最新状态")
 	}

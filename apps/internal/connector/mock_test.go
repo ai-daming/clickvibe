@@ -26,7 +26,10 @@ type mockDesk struct {
 	comments   []protocol.Comment // keyed by project/issue prefix
 	createErr  error
 	actErr     error
+	pinErr     error
+	pinned     []string
 	createHook func()
+	progressFn func(project, issue string, summary protocol.ProgressSummary, started bool)
 }
 
 func newMockDesk() *mockDesk {
@@ -75,6 +78,18 @@ func (m *mockDesk) Create(_ context.Context, project, title, body, requestID str
 	m.created = append(m.created, issue)
 	m.createReqs = append(m.createReqs, project+"/"+requestID)
 	return issue, nil
+}
+
+// PinArtifact records the long-term keep marks the console's pin action
+// requested, honouring the configured error for the failure paths.
+func (m *mockDesk) PinArtifact(project, issue, digest string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.pinErr != nil {
+		return m.pinErr
+	}
+	m.pinned = append(m.pinned, project+"/"+issue+"/"+digest)
+	return nil
 }
 
 func (m *mockDesk) Act(_ context.Context, a protocol.Action) error {
@@ -126,17 +141,17 @@ func (m *mockDesk) Comment(_ context.Context, project, issue string, c protocol.
 	return nil
 }
 
-func (m *mockDesk) Logs(_ context.Context, project, issue string) ([]protocol.Event, error) {
+func (m *mockDesk) LogsQuery(_ context.Context, q protocol.LogQuery) ([]protocol.Event, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if project == "" && issue == "" {
-		return append([]protocol.Event(nil), m.events...), nil
-	}
 	var out []protocol.Event
 	for _, e := range m.events {
-		if strings.Contains(e.Text, project) || strings.Contains(e.Text, issue) {
+		if (q.Project == "" || q.Project == e.Project) && (q.Issue == "" || q.Issue == e.Issue) && q.Match(e) {
 			out = append(out, e)
 		}
+	}
+	if q.Limit > 0 && q.Limit < len(out) {
+		out = out[len(out)-q.Limit:]
 	}
 	return out, nil
 }
@@ -190,6 +205,24 @@ func (m *mockDesk) Item(ctx context.Context, project, issue string) (protocol.It
 }
 
 func (*mockDesk) OnIssueMessage(func(protocol.Item, protocol.Comment)) {}
+
+// OnProgress implements the frozen progress-tick interface the connector
+// asserts on eng.desk; tests fire ticks through emitProgress exactly as the
+// Server would: one synchronous, ordered call.
+func (m *mockDesk) OnProgress(fn func(project, issue string, summary protocol.ProgressSummary, started bool)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.progressFn = fn
+}
+
+func (m *mockDesk) emitProgress(project, issue string, s protocol.ProgressSummary, started bool) {
+	m.mu.Lock()
+	fn := m.progressFn
+	m.mu.Unlock()
+	if fn != nil {
+		fn(project, issue, s, started)
+	}
+}
 
 func (m *mockDesk) Discussion(ctx context.Context, project, issue string) (protocol.Item, []protocol.Comment, error) {
 	it, err := m.Item(ctx, project, issue)

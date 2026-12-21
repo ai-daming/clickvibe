@@ -163,7 +163,7 @@ func TestBoardReadPageBound(t *testing.T) {
 		stored += len(b)
 		// Write the archived records directly, so the fixture does not re-read
 		// the whole board on every post.
-		if err := record(filepath.Join(e.root, "board"), v.ID, v); err != nil {
+		if err := e.s.record(filepath.Join(e.root, "board"), v.ID, v); err != nil {
 			t.Fatal(err)
 		}
 	}

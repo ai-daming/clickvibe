@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,11 +29,34 @@ func TestFeishuIssueCommentsAcrossChannels(t *testing.T) {
 	pr.Manual = true
 	desk, _ := open(t, pr, t.TempDir())
 	replies := make(chan string, 6)
-	var downloads atomic.Int32
+	var downloads, progressPosts atomic.Int32
+	progress := make(chan string, 16)
+	releasePatch := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(releasePatch) })
+	var firstPatch atomic.Bool
 	fs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/open-apis/auth/v3/tenant_access_token/internal":
 			fmt.Fprint(w, `{"code":0,"tenant_access_token":"test","expire":3600}`)
+		case "/open-apis/im/v1/messages/om_progress":
+			var m struct{ Content string }
+			if r.Method != http.MethodPatch || json.NewDecoder(r.Body).Decode(&m) != nil || !json.Valid([]byte(m.Content)) {
+				t.Error("expected progress update on the original card")
+				return
+			}
+			progress <- m.Content
+			if firstPatch.CompareAndSwap(false, true) {
+				// Keep the progress PATCH in flight across the user's reply,
+				// Team handoff and signed action delivery, then rate-limit it.
+				select {
+				case <-releasePatch:
+					http.Error(w, "slow progress", http.StatusTooManyRequests)
+				case <-r.Context().Done():
+					t.Error("progress timed out before the original conversation could continue")
+				}
+				return
+			}
+			fmt.Fprint(w, `{"code":0}`)
 		case "/open-apis/im/v1/messages/om_resume", "/open-apis/im/v1/messages/om_approve":
 			var m struct{ Content string }
 			if r.Method != http.MethodPatch || json.NewDecoder(r.Body).Decode(&m) != nil || !json.Valid([]byte(m.Content)) {
@@ -59,6 +83,14 @@ func TestFeishuIssueCommentsAcrossChannels(t *testing.T) {
 				return
 			}
 			if m.Type == "interactive" {
+				if strings.Contains(m.Content, "当前无需你操作") || strings.Contains(m.Content, "需要你拍板") {
+					if progressPosts.Add(1) != 1 {
+						t.Error("progress was reposted")
+					}
+					progress <- m.Content
+					fmt.Fprint(w, `{"code":0,"data":{"message_id":"om_progress"}}`)
+					return
+				}
 				replies <- "card:" + m.Content
 			} else {
 				replies <- c.Text
@@ -69,6 +101,7 @@ func TestFeishuIssueCommentsAcrossChannels(t *testing.T) {
 		}
 	}))
 	defer fs.Close()
+	defer unblock()
 	calls := filepath.Join(t.TempDir(), "invocations")
 	model := fake(t, t.TempDir(), "chat", "echo called >> "+calls+"\n"+`input=$(cat)
 case "$CLICKVIBE_TOOLS" in
@@ -135,6 +168,26 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 		t.Fatal(err)
 	}
 	receive("开始干活")
+	expectProgress := func(want string) {
+		t.Helper()
+		deadline := time.After(12 * time.Second)
+		for {
+			select {
+			case card := <-progress:
+				for _, hidden := range []string{j.Claim, j.Branch, "私聊草稿", "用绿色还是蓝色", "private attachment", "behaviors"} {
+					if hidden != "" && strings.Contains(card, hidden) {
+						t.Fatalf("unexpected progress content: %s", card)
+					}
+				}
+				if strings.Contains(card, want) {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("progress card never showed %q", want)
+			}
+		}
+	}
+	expectProgress("当前无需你操作")
 	const question = "用绿色还是蓝色？"
 	const answer = "第二个，浅一些"
 	if err = cli.Comment(ctx, p.Comment{RequestID: "ask123", Role: "lead", Text: question, NeedsInput: true}); err != nil {
@@ -146,6 +199,7 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	if it, cs, err := desk.Discussion(ctx, pr.Name, j.Issue.ID); err != nil || it.Status != "running" || it.QuestionID != "ask123" || it.Detail != question || len(cs) != 1 || cs[0].RequestID != it.QuestionID {
 		t.Fatal("missing live question", it, cs, err)
 	}
+	expectProgress("需要你拍板")
 	send("m2", answer)
 	send("m2", answer)
 	var got []p.Comment
@@ -188,6 +242,7 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	}
 	receive("缺少最终图标")
 	receive("card:")
+	unblock()
 	send("m3", "恢复，批准合并")
 	receive("正在等待你的答复")
 	resume := receive("card:")
@@ -241,6 +296,10 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	if err != nil || !it.Issue.Closed || !it.PR.Merged || git(t, pr.Path, "rev-parse", pr.Base) != it.PR.Head {
 		t.Fatal(err, it)
 	}
+	if it.Progress == nil || it.Progress.NeedsAction || it.Progress.Stage != "已完成" || it.Progress.Pulse == "" {
+		t.Fatalf("unexpected final progress: %+v", it.Progress)
+	}
+	expectProgress(it.Progress.Pulse)
 	if b, err := os.ReadFile(calls); err != nil || strings.Count(string(b), "called") != 2 {
 		t.Fatal("expected only pre-issue intake and creation verification", err, string(b))
 	}

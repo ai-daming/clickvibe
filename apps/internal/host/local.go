@@ -22,6 +22,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	gscache "github.com/gitsocial-org/gitsocial/library/core/cache"
 	"github.com/gitsocial-org/gitsocial/library/core/fetch"
@@ -32,6 +33,7 @@ import (
 	"github.com/gitsocial-org/gitsocial/library/extensions/review"
 	"github.com/gitsocial-org/gitsocial/library/extensions/social"
 
+	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -811,7 +813,10 @@ func firstLine(s string) string {
 func isAncestor(dir, ancestor, descendant string) bool {
 	cmd := exec.Command("git", "merge-base", "--is-ancestor", ancestor, descendant)
 	cmd.Dir = dir
-	return cmd.Run() == nil
+	start := time.Now()
+	err := cmd.Run()
+	obs.External(context.Background(), "git merge-base", "", start, err)
+	return err == nil
 }
 
 // gitOut runs one git command in dir and returns its trimmed stdout; a
@@ -827,7 +832,9 @@ func gitOut(dir string, args ...string) (string, error) {
 func gitRun(dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
+	start := time.Now()
 	out, err := cmd.CombinedOutput()
+	obs.External(context.Background(), "git "+args[0], "", start, err)
 	if err != nil {
 		return redact(string(out)), err
 	}

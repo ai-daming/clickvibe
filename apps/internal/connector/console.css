@@ -83,10 +83,19 @@
   #discussion-messages { max-height:40vh; overflow:auto; }
   #discussion-files { max-width:100%; }
   #item-detail textarea { width:100%; min-height:72px; }
+  .progress-summary { display:flex; align-items:center; gap:6px 12px; flex-wrap:wrap;
+    margin-bottom:16px; padding:14px 16px; border-radius:var(--radius);
+    background:var(--accent-weak); overflow-wrap:anywhere; }
+  .progress-summary strong { font-size:17px; }
+  .progress-summary > div { flex-basis:100%; font-size:13px; }
+  .progress-summary .badge.running { background:var(--card); }
+  .engineering { margin:16px 0; border-block:1px solid var(--line); overflow-wrap:anywhere; }
+  .engineering > summary { cursor:pointer; padding:10px 0; color:var(--accent); font-weight:600; }
+  .engineering > .card { margin-top:12px; }
   /* jumpTo 的两个目标：scrollIntoView 按 scroll-margin 对齐，分数行高布局
      下标题不再贴到 y≈-0.x 的视口边缘，顶部留出 12px。 */
   #item-detail > :last-child, .collab h3 { scroll-margin-top: 12px; }
-  @media (max-width:760px){ .split { grid-template-columns:1fr; } main { padding:12px; } header { padding:12px; } .row button, .row select, .row input[type=text] { flex:1 1 auto; } }
+  @media (max-width:760px){ .split { grid-template-columns:1fr; } main { padding:12px; } header { padding:12px; } .row button, .row select, .row input[type=text] { flex:1 1 auto; } nav { flex-wrap:wrap; } }
   a { color:var(--accent); word-break:break-all; }
   #sec-talk .card, #talk-atts input { min-width: 0; }
   #talk-file-list button { padding: 3px 8px; }
@@ -120,9 +129,13 @@
 
   /* ---- 协作与审查卡片 ---- */
   .collab .collab-bar { display:flex; gap:8px; align-items:center; flex-wrap:wrap;
-    color:var(--muted); font-size:12px; margin:-2px 0 10px; min-height:18px; }
+    color:var(--muted); font-size:12px; margin:-2px 0 10px; min-height:18px; min-width:0; }
   .collab .collab-bar.err { color:var(--danger); }
   .collab .collab-bar button { padding:1px 10px; font-size:12px; }
+  /* 连接状态独立成行：建连中 / 已连接 / 降级回退各有措辞，不会被读取
+     错误条或重渲染覆盖。 */
+  .collab .collab-mode { color:var(--muted); font-size:12px; margin:-2px 0 10px;
+    overflow-wrap:anywhere; }
   /* 卡片开头的轻量跳转：纯锚点滚动的小按钮，窄屏换行不横溢。 */
   .collab .collab-jumps { display:flex; gap:8px; align-items:center; flex-wrap:wrap;
     margin:0 0 10px; }
@@ -151,6 +164,16 @@
     background:#f6f8fa; border-radius:4px; padding:1px 4px; }
   .collab .sub { color:var(--muted); font-size:12px; margin:2px 0; overflow-wrap:anywhere; white-space:pre-wrap; }
   .collab .note { color:var(--muted); font-size:12px; margin:4px 0; }
+  /* 运行快照（与运行态共用）：左强调条的盒内预算与逐成员状态。 */
+  .snapshot { border:1px solid var(--line); border-left:4px solid var(--accent);
+    border-radius:8px; padding:10px 12px; margin:8px 0; min-width:0; }
+  .snapshot .snap-head { display:flex; gap:8px; align-items:center; flex-wrap:wrap;
+    font-weight:600; margin-bottom:4px; }
+  .snapshot .grid { margin-top:8px; margin-bottom:2px;
+    grid-template-columns:repeat(auto-fill,minmax(min(260px,100%),1fr)); }
+  /* 窄屏长字段换行：成员卡与行内值不撑破快照盒。 */
+  .snapshot .member { min-width:0; }
+  .snapshot .kv, .snapshot .m-name { overflow-wrap:anywhere; }
   .collab .warnline { color:var(--warn); background:var(--warn-weak); border-radius:8px;
     padding:6px 10px; font-size:13px; margin:6px 0; overflow-wrap:anywhere; }
   .collab .dangerline { color:var(--danger); background:var(--danger-weak); border-radius:8px;
@@ -181,3 +204,44 @@
   .finding:last-child { border-bottom:0; }
   .finding .f-head { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
   .finding .f-title { font-weight:600; overflow-wrap:anywhere; }
+
+  /* ---- 运行态 ---- */
+  #status-meta { color:var(--muted); font-size:12px; overflow-wrap:anywhere; }
+  /* 汇总行置顶一眼可读；auto-fit 让卡片在桌面端撑满整行空白。 */
+  #sec-status .status-summary { font-weight:600; margin:0 0 6px; }
+  #sec-status h2 { margin:18px 0 10px; }
+  #sec-status .grid { margin-top:8px;
+    grid-template-columns:repeat(auto-fit,minmax(min(280px,100%),1fr)); }
+  #sec-status .runner, #sec-status .team, #sec-status .project {
+    border:1px solid var(--line); border-radius:var(--radius); padding:12px;
+    background:var(--card); min-width:0; }
+  #sec-status .runner.offline { border-color:#f0c4c8; }
+  #sec-status .r-head { display:flex; gap:6px; align-items:center; flex-wrap:wrap;
+    margin-bottom:4px; min-width:0; }
+  #sec-status .r-name { font-weight:600; overflow-wrap:anywhere; }
+  #sec-status .emptyline { color:var(--muted); font-size:13px; margin:4px 0; }
+  #sec-status .warnline { color:var(--warn); background:var(--warn-weak);
+    border-radius:8px; padding:6px 10px; font-size:13px; margin:6px 0 0; overflow-wrap:anywhere; }
+  #sec-status .q-row { display:flex; gap:6px; align-items:baseline; flex-wrap:wrap;
+    font-size:13px; min-width:0; margin-top:8px; }
+  #sec-status .q-pos { font-weight:600; flex:none; }
+  #sec-status .q-drift, #sec-status .q-note { color:var(--muted); font-size:12px; overflow-wrap:anywhere; }
+  #sec-status .channel { display:flex; gap:8px; align-items:center; flex-wrap:wrap;
+    margin-top:8px; min-width:0; }
+  #sec-status .kv { overflow-wrap:anywhere; }
+  #sec-status code.mono { font:12px ui-monospace,Menlo,Consolas,monospace;
+    overflow-wrap:anywhere; background:#f6f8fa; border-radius:4px; padding:1px 4px; }
+  .badge.st-online, .badge.st-ok, .badge.st-connected { background:var(--ok-weak); color:var(--ok); }
+  .badge.st-offline, .badge.st-error, .badge.st-disconnected { background:var(--danger-weak); color:var(--danger); }
+  .badge.st-disabled, .badge.st-unknown { background:#eceef1; color:#57606a; }
+  .badge.st-connecting { background:var(--warn-weak); color:var(--warn); }
+  /* #597 存储与回收：告警必须真实可见，绝不用默认 display:none 的 banner 类。 */
+  #sec-storage .emptyline { color:var(--muted); font-size:13px; margin:4px 0; }
+  #sec-storage .kv { overflow-wrap:anywhere; }
+  #sec-storage .alertline { color:var(--danger); background:var(--danger-weak);
+    border-radius:8px; padding:6px 10px; font-size:13px; margin:6px 0 0; overflow-wrap:anywhere; }
+  #sec-storage #storage-body .card { margin-top:12px; }
+  .badge.st-webhook { background:var(--accent-weak); color:var(--accent); }
+  .badge.stage-wait { background:#eceef1; color:#57606a; }
+  .badge.stage-verify, .badge.stage-checks { background:var(--accent-weak); color:var(--accent); }
+  .badge.stage-publish { background:var(--ok-weak); color:var(--ok); }

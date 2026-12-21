@@ -234,7 +234,7 @@ func (s *Server) Board(ctx context.Context, key string, r p.BoardRequest) ([]p.P
 	r.Filter, r.Query = nil, ""
 	v := p.Post{BoardRequest: r, Profile: profile(j.Project.WorkerProfiles, r.Role, r.Agent), Time: s.now().UTC().Format(time.RFC3339Nano), Project: j.Project.Name, Issue: j.Issue.ID}
 	rec := boardRecord{Post: v, Identity: hash(key, r.Role, r.Agent)}
-	if err := record(filepath.Join(s.root, "board"), r.ID, rec); err != nil {
+	if err := s.record(filepath.Join(s.root, "board"), r.ID, rec); err != nil {
 		return nil, err
 	}
 	return []p.Post{b.rendered(&rec)}, nil

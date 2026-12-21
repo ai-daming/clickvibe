@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
 // mentionRe matches the @-mention placeholders Feishu embeds in text content.
@@ -112,6 +113,14 @@ func newFeishuHub(eng *Engine, cfg FeishuConfig) *feishuHub {
 		secrets: []string{cfg.AppSecret, cfg.VerificationToken},
 	}
 	eng.desk.OnIssueMessage(h.notifyIssue)
+	// Frozen optional interface: a desk may expose progress ticks. The
+	// Server serializes ticks per issue and invokes the callback outside
+	// every lock; the connector only registers h.onProgress for it.
+	if p, ok := eng.desk.(interface {
+		OnProgress(func(project, issue string, summary protocol.ProgressSummary, started bool))
+	}); ok {
+		p.OnProgress(h.onProgress)
+	}
 	if cfg.socketChat == "" {
 		h.restore()
 		go h.loop()
