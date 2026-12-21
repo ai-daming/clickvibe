@@ -125,6 +125,14 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 		return
 	}
 	if update {
+		// The deferred approval result observes the transition whichever
+		// entry approved the candidate. Its producer identity is the
+		// receipt Comment.ID (the server sets no RequestID on this path).
+		key := c.RequestID
+		if key == "" {
+			key = "receipt:" + c.ID
+		}
+		h.observeAttention(root, project, issue, it, key, c.At)
 		b := cardBind{Root: root, Issue: issue, Head: it.PR.Head, Action: "approve"}
 		result := h.approvalResult(b, it, nil, nil)
 		if it.PR.Head == "" {
@@ -138,22 +146,135 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	body := c.Text
+	askConvID, askTok, plainAsk := "", "", ""
+	var askPrev attentionSnapshot
 	if c.Role == "lead" && it.QuestionID != "" && it.QuestionID == c.RequestID {
 		body = "🟠 等待你答复 · #" + issue + " · Lead\n" + body + "\n\n请在本话题直接回复，原 Team 会继续。"
+		plainAsk = body
+		// An unseen Lead question carries no producer stamp. Confirm against
+		// the connector's existing issue read that this exact question is
+		// still the live unanswered one before opening a reminder round; a
+		// delayed old ask or one already answered must stay silent, and a
+		// transient read failure fails closed (plain question still sent).
+		if h.questionCurrent(ctx, project, issue, c.RequestID) {
+			h.eng.mu.Lock()
+			ids, convID, tok, prev, ok := h.attentionAskWithSnapshotLocked(root, project, issue, it.QuestionID)
+			h.eng.mu.Unlock()
+			if ok {
+				body = mentionTextMarkup(ids) + "\n" + body
+				askConvID, askTok, askPrev = convID, tok, prev
+			}
+		}
 	} else if c.Role == "lead" {
 		body = "Lead · #" + issue + "\n" + body
 	}
-	text := []rune(body)
-	for n := 0; n < len(text); n += fsMaxReply {
+	for n, ch := range replyChunks(body) {
 		key := fmt.Sprintf("%s/%s/%s/%d", c.Role, root, c.RequestID, n)
-		if err := h.cli.reply(ctx, root, key, string(text[n:min(n+fsMaxReply, len(text))])); err != nil {
-			log.Printf("intake: 飞书话题通知未确认: %s", errMessage(err, h.secrets))
-			return
+		err := h.cli.reply(ctx, root, key, ch)
+		if err == nil {
+			continue
 		}
+		log.Printf("intake: 飞书话题通知未确认: %s", errMessage(err, h.secrets))
+		if n == 0 && askTok != "" && !fsOutcomeUnknown(err) {
+			// A definite rejection of the first (mention-bearing) chunk
+			// proves the reminder never left. Re-deliver the question as
+			// plain text; once any plain chunk is confirmed the round stays
+			// consumed (a partial or full plain ask must never re-mention).
+			// If the fallback delivers nothing and is definitely rejected
+			// too, restore the pre-ask state so a redelivery may remind.
+			delivered, unknown := h.sendPlainAsk(ctx, root, c, plainAsk)
+			if delivered == 0 && !unknown {
+				h.rollbackAttentionSnapshot(askConvID, askPrev)
+			}
+		}
+		return
 	}
 	if c.Role == "server" {
-		h.actions(ctx, root, c.RequestID, it)
+		h.actions(ctx, root, c.RequestID, it, c.At)
 	}
+	// Every delivered state announcement observes the item — after the
+	// card marked it, so the round's own announcement cannot be mistaken
+	// for a replay: once the item shows no open hold, approval or
+	// unanswered Lead question, the round marker retires, whatever
+	// supported path resolved it — card action, direct topic reply or Web
+	// Console. Lead comments do not observe: their carried status is not
+	// the state announcement.
+	if c.Role == "server" {
+		h.observeAttention(root, project, issue, it, c.RequestID, c.At)
+	}
+}
+
+// questionCurrent confirms through the connector's existing issue read that
+// qid is still the live unanswered Lead question. Any read error or missing
+// lease/question fails closed: the ask text still delivers without a mention.
+func (h *feishuHub) questionCurrent(ctx context.Context, project, issue, qid string) bool {
+	if qid == "" {
+		return false
+	}
+	it, err := h.eng.desk.Item(ctx, project, issue)
+	if err != nil {
+		log.Printf("intake: 飞书 Lead 提问核对未确认，本轮不携带@: %s", errMessage(err, h.secrets))
+		return false
+	}
+	return it.QuestionID == qid && attentionOpen(it)
+}
+
+// sendPlainAsk re-delivers a Lead question as plain text after the
+// mention-bearing first chunk was definitely rejected: the ask itself must
+// still reach the topic even when its mention cannot. It reports how many
+// chunks were confirmed and whether any failure had an unknown outcome, so
+// the caller preserves the consumed round after partial success and restores
+// it only after a total definite failure.
+func (h *feishuHub) sendPlainAsk(ctx context.Context, root string, c protocol.Comment, plain string) (delivered int, unknown bool) {
+	for m, ch := range replyChunks(plain) {
+		key := fmt.Sprintf("%s/%s/%s/%d", c.Role, root, c.RequestID, m)
+		if err := h.cli.reply(ctx, root, key, ch); err != nil {
+			log.Printf("intake: 飞书话题纯文本重发未确认: %s", errMessage(err, h.secrets))
+			return delivered, fsOutcomeUnknown(err)
+		}
+		delivered++
+	}
+	return delivered, false
+}
+
+// replyChunks splits a reply into fsMaxReply-rune chunks, moving a boundary
+// back before an unterminated <at> tag so a mention tag always travels
+// whole in one chunk — a large approver list can never split one across
+// chunks.
+func replyChunks(body string) []string {
+	r := []rune(body)
+	var out []string
+	for len(r) > 0 {
+		cut := len(r)
+		if cut > fsMaxReply {
+			cut = fsMaxReply
+			if lt := lastTagStart(r[:cut]); lt >= 0 {
+				cut = lt
+			}
+			if cut == 0 {
+				cut = fsMaxReply // pathological: a tag alone longer than a chunk
+			}
+		}
+		out = append(out, string(r[:cut]))
+		r = r[cut:]
+	}
+	return out
+}
+
+// lastTagStart returns the index of the last "<at" inside r whose tag is not
+// closed within r, or -1 when every tag in r is complete (the first "<at"
+// found from the end decides: if it closes, every earlier one closes too).
+func lastTagStart(r []rune) int {
+	for i := len(r) - 1; i >= 0; i-- {
+		if r[i] != '<' || i+3 > len(r) || string(r[i:i+3]) != "<at" {
+			continue
+		}
+		if strings.IndexRune(string(r[i:]), '>') >= 0 {
+			return -1
+		}
+		return i
+	}
+	return -1
 }
 
 // ensureAutoRoot returns the auto-created topic root for a non-Feishu issue,
@@ -325,8 +446,8 @@ func (h *feishuHub) autoRootRequest(project, issue, content string) (*conversati
 	return conv, p, rootStart
 }
 
-func (h *feishuHub) actions(ctx context.Context, root, key string, it protocol.Item) {
-	if err := h.sendActions(ctx, root, key, it); err != nil {
+func (h *feishuHub) actions(ctx context.Context, root, key string, it protocol.Item, at ...time.Time) {
+	if err := h.sendActions(ctx, root, key, it, at...); err != nil {
 		log.Printf("飞书工单操作卡片未确认送达 %s", errMessage(err, h.secrets))
 	}
 }
