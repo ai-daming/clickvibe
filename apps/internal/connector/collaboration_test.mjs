@@ -895,7 +895,7 @@ test('同单刷新保留展开状态：details 展开后数据刷新不重置', 
   assert.ok(d2 && d2.open === true, 'expanded state must survive a same-issue refresh');
 });
 
-test('全局运行态复用同一快照渲染；teams[].snapshot 畸形整体判失败', async () => {
+test('全局运行态复用同一快照渲染；teams[].snapshot 畸形仅限本卡拒绝', async () => {
   const withSnap = {
     runners: [], projects: [],
     teams: [{ project: 'foo', issue: '12', ttl_seconds: 60, waiting: false, started: true, snapshot: SNAP }],
@@ -907,19 +907,26 @@ test('全局运行态复用同一快照渲染；teams[].snapshot 畸形整体判
   s.fetcher.calls.filter((c) => c.url === '/api/status')[0].resolveJSON(200, withSnap);
   await settle();
   const t = textOf(s.registry['status-body']);
-  assert.ok(t.includes('foo · #12') && t.includes('剩余 TTL：60 秒'));
+  assert.ok(t.includes('foo · #12') && t.includes('租约心跳') && t.includes('剩余 60 秒（续期即刷新）'));
   assert.ok(t.includes('运行快照'), 'status team card must reuse the shared snapshot renderer');
   assert.ok(t.includes('600 秒 / 3600 秒') && t.includes('余量 180 秒') && t.includes('已轮换 2 次'));
 
+  // 非法快照：严格拒绝该快照内容，但只在本卡占位，不拖垮整页与其它卡片。
   const bad = JSON.parse(JSON.stringify(withSnap));
   bad.teams[0].snapshot.used_seconds = -5;
   s.registry['status-refresh'].click();
   await settle();
   s.fetcher.calls.filter((c) => c.url === '/api/status')[1].resolveJSON(200, bad);
   await settle();
-  assert.strictEqual(textOf(s.registry['status-body']).trim(), '', 'malformed team snapshot must clear the view');
-  const banner = s.registry['status-banner'];
-  assert.ok(String(banner.className).includes('error') && textOf(banner).includes('格式异常'));
+  const t2 = textOf(s.registry['status-body']);
+  assert.ok(t2.includes('foo · #12') && t2.includes('租约心跳'),
+    'team card itself must survive a malformed snapshot');
+  assert.ok(t2.includes('运行快照内容非法，已拒绝展示。'),
+    'malformed snapshot must show the illegal placeholder');
+  assert.ok(!t2.includes('-5') && !t2.includes('600 秒 / 3600 秒'),
+    'malformed snapshot content must not render');
+  assert.strictEqual(String(s.registry['status-banner'].className), 'banner empty',
+    'malformed per-card snapshot must not raise a page error');
 });
 
 test('无快照旧数据在运行态正常显示（快照可选，不缺席即报错）', async () => {
@@ -934,8 +941,9 @@ test('无快照旧数据在运行态正常显示（快照可选，不缺席即�
   s.fetcher.calls.filter((c) => c.url === '/api/status')[0].resolveJSON(200, legacy);
   await settle();
   const t = textOf(s.registry['status-body']);
-  assert.ok(t.includes('old · #7') && t.includes('剩余 TTL：30 秒'));
-  assert.ok(!t.includes('运行快照'), 'legacy team must not show a snapshot');
+  assert.ok(t.includes('old · #7') && t.includes('租约心跳') && t.includes('剩余 30 秒（续期即刷新）'));
+  assert.ok(!t.includes('预算（已用 / 上限）'), 'legacy team must not show a snapshot');
+  assert.ok(t.includes('当前运行尚未上报运行快照'), 'legacy team must show the empty placeholder');
   assert.strictEqual(String(s.registry['status-banner'].className), 'banner empty');
 });
 
@@ -1486,6 +1494,63 @@ test('复盘耗时格式：不足 1 秒原值毫秒，秒带毫秒小数，60 �
   const t2 = textOf(card2);
   assert.ok(t2.includes('Lead 1.234 秒') && t2.includes('Worker 1 分 0 秒') &&
     t2.includes('Reviewer 1 小时 0 分 0 秒'), 'exact boundaries: 1s, 1min, 1h');
+});
+
+/* 列表卡停滞原因摘要：各受阻/等待/审批/暂停态展示一行脱敏摘要，
+   空 detail 安全降级不报错，非停滞态不渲染摘要。 */
+test('工单列表卡展示停滞原因摘要：各状态覆盖，空 detail 与超长截断安全降级', async () => {
+  const s = makeSandbox();
+  const base = itemEntry('foo', '1');
+  const mk = (id, over) => Object.assign(itemEntry('foo', id), over);
+  const items = [
+    mk('1', { status: 'blocked', detail: '等待依赖 #602 完成，暂不领取' }),
+    mk('2', { status: 'paused', detail: '已暂停：CI 修复轮次达上限' }),
+    mk('3', { status: 'approval', detail: '等待批准合并 PR' }),
+    mk('4', { status: 'needs_input', question_id: 'q-1', detail: '' }),
+    mk('5', { status: 'blocked', detail: '' }),   // 旧服务端空 detail：按状态给固定占位
+    mk('6', { status: 'running', detail: '不应出现在列表摘要' }),
+    mk('7', { status: 'needs_input', question_id: 'q-7', detail: '多  \n 行\t空白折叠' }),
+    mk('8', { status: 'blocked', detail: '长'.repeat(200) }),
+  ];
+  s.window.CV.openDiscussion('foo', '1');
+  itemsCalls(s).at(-1).resolveJSON(200, { items });
+  await settle();
+  const cards = s.registry['items-list'].children;
+  assert.equal(cards.length, items.length, 'every item renders a card');
+  const reasonOf = (card) => walk(card, []).find((n) => String(n.className).includes('reason'));
+  assert.equal(textOf(reasonOf(cards[0])), '等待依赖 #602 完成，暂不领取');
+  assert.equal(textOf(reasonOf(cards[1])), '已暂停：CI 修复轮次达上限');
+  assert.equal(textOf(reasonOf(cards[2])), '等待批准合并 PR');
+  assert.equal(textOf(reasonOf(cards[3])), 'Lead 正在等待你的答复，请点开工单处理', 'empty detail waiting falls back');
+  assert.equal(textOf(reasonOf(cards[4])), '等待依赖或项目条件满足，暂不领取', 'old-response empty blocked detail falls back to status placeholder');
+  assert.ok(!reasonOf(cards[5]), 'running never renders a reason line');
+  assert.equal(textOf(reasonOf(cards[6])), '多 行 空白折叠', 'whitespace collapses to one line');
+  const long = textOf(reasonOf(cards[7]));
+  assert.ok(long.length === 161 && long.endsWith('…'), `long detail truncates to 160+ellipsis, got ${long.length}`);
+});
+
+/* 旧服务端响应（未派生摘要）的空 detail：blocked/paused/approval 也按状态
+   给清晰占位，不因缺字段报错或留白；敏感内容永远不会从前端拼接。 */
+test('旧响应空 detail：各停滞态状态占位安全降级', async () => {
+  const s = makeSandbox();
+  const mk = (id, over) => Object.assign(itemEntry('foo', id), over);
+  const items = [
+    mk('1', { status: 'blocked', detail: '' }),
+    mk('2', { status: 'paused', detail: '' }),
+    mk('3', { status: 'approval', detail: '' }),
+    mk('4', { status: 'blocked', detail: null }),
+    mk('5', { status: 'paused', detail: '   \n\t  ' }),
+  ];
+  s.window.CV.openDiscussion('foo', '1');
+  itemsCalls(s).at(-1).resolveJSON(200, { items });
+  await settle();
+  const cards = s.registry['items-list'].children;
+  const reasonOf = (card) => walk(card, []).find((n) => String(n.className).includes('reason'));
+  assert.equal(textOf(reasonOf(cards[0])), '等待依赖或项目条件满足，暂不领取');
+  assert.equal(textOf(reasonOf(cards[1])), '已暂停，等待人工恢复');
+  assert.equal(textOf(reasonOf(cards[2])), '等待批准合并 PR');
+  assert.equal(textOf(reasonOf(cards[3])), '等待依赖或项目条件满足，暂不领取', 'null detail also falls back');
+  assert.equal(textOf(reasonOf(cards[4])), '已暂停，等待人工恢复', 'whitespace-only detail falls back');
 });
 
 (async () => {
