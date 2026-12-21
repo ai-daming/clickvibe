@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -290,5 +291,224 @@ func TestOriginalDownloadFailures(t *testing.T) {
 		if l.Kind == p.OriginalKind && l.To == digest && l.ArtifactStatus == "online" {
 			t.Fatal("damaged original projected as online")
 		}
+	}
+}
+
+// rewriteSegment recompresses one segment's original chunk back into its
+// stored form, the way the Team writer lays it down — the repair step of
+// a fixed-and-resent package.
+func rewriteSegment(t *testing.T, adir, digest, data string, index, segSize int) {
+	t.Helper()
+	off := index * segSize
+	end := off + segSize
+	if end > len(data) {
+		end = len(data)
+	}
+	var buf bytes.Buffer
+	z, err := zstd.NewWriter(&buf, zstd.WithEncoderLevel(zstd.SpeedDefault))
+	if err != nil {
+		t.Fatal(err)
+	}
+	z.Write([]byte(data[off:end]))
+	z.Close()
+	if err := os.WriteFile(filepath.Join(adir, p.OriginalsRoot, digest, p.OriginalSegmentFile(index)), buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The normal log resend entry verifies the in-scope original's full
+// content before it confirms anything: a damaged package fails the log
+// recoverably — no event archived, no pending flag lifted — and after
+// the package is repaired the same resend archives the event and lifts
+// exactly its own flag, online replay and compressed-archive replay
+// alike.
+func TestOriginalLogResendVerifiesBeforeConfirm(t *testing.T) {
+	t.Parallel()
+	s, _, _, _ := setup(t, false)
+	j, e := s.Claim(t.Context())
+	if e != nil {
+		t.Fatal(e)
+	}
+	data := strings.Repeat("verified resend original ", 300) // > 3 segments at 1024
+	digest := stageCompressedOriginal(t, j.ArtifactDir, data, 1024)
+	seg := func() string { return filepath.Join(j.ArtifactDir, p.OriginalsRoot, digest, p.OriginalSegmentFile(1)) }
+	if err := os.WriteFile(seg(), []byte("not a zstd stream"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	flag := filepath.Join(j.ArtifactDir, ".pending", p.ArtifactPendingName(digest, p.OriginalRel(digest), "", "ev-r1"))
+	if err := os.MkdirAll(filepath.Dir(flag), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(flag, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ev := p.Event{ID: "ev-r1", Agent: "dev", Role: "worker", Kind: p.OriginalKind, To: digest, Text: p.OriginalRel(digest)}
+	count := func() int {
+		logs, err := s.Logs(t.Context(), j.Project.Name, j.Issue.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, l := range logs {
+			if l.Kind == p.OriginalKind && l.To == digest {
+				n++
+			}
+		}
+		return n
+	}
+	// The first resend is refused with the failing stage and segment
+	// named; nothing is confirmed.
+	err := s.Log(t.Context(), j.Claim, ev)
+	if err == nil || !strings.Contains(err.Error(), "original verify") || !strings.Contains(err.Error(), "segment 1") {
+		t.Fatalf("damaged resend answered %v, want a stage- and segment-naming refusal", err)
+	}
+	if n := count(); n != 0 {
+		t.Fatalf("damaged resend archived %d events, want none", n)
+	}
+	if _, err := os.Lstat(flag); err != nil {
+		t.Fatalf("failed resend lifted the pending flag: %v", err)
+	}
+	// The repaired package resends under the same ID: the event archives
+	// and exactly its own flag lifts.
+	rewriteSegment(t, j.ArtifactDir, digest, data, 1, 1024)
+	if err := s.Log(t.Context(), j.Claim, ev); err != nil {
+		t.Fatalf("repaired resend: %v", err)
+	}
+	if n := count(); n != 1 {
+		t.Fatalf("repaired resend archived %d events, want 1", n)
+	}
+	if _, err := os.Lstat(flag); !os.IsNotExist(err) {
+		t.Fatalf("confirmed archive did not lift the pending flag: %v", err)
+	}
+	// The online replay with a since-damaged package is refused too; a
+	// replay never confirms unverified content.
+	if err := os.WriteFile(seg(), []byte("corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Log(t.Context(), j.Claim, ev); err == nil {
+		t.Fatal("damaged online replay accepted")
+	}
+	rewriteSegment(t, j.ArtifactDir, digest, data, 1, 1024)
+	if err := s.Log(t.Context(), j.Claim, ev); err != nil {
+		t.Fatalf("repaired online replay: %v", err)
+	}
+	// The compressed-archive replay answers through the same gate: the
+	// event is already packed, but a damaged package still fails the
+	// confirmation until repaired.
+	ctx := t.Context()
+	s.sweepIssueArchives(ctx)
+	if err := os.WriteFile(seg(), []byte("corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Log(ctx, j.Claim, ev); err == nil {
+		t.Fatal("damaged archived replay accepted")
+	}
+	rewriteSegment(t, j.ArtifactDir, digest, data, 1, 1024)
+	if err := s.Log(ctx, j.Claim, ev); err != nil {
+		t.Fatalf("repaired archived replay: %v", err)
+	}
+	if n := count(); n != 1 {
+		t.Fatalf("replays produced %d events, want 1", n)
+	}
+}
+
+// A missing original fails the normal resend entry recoverably: no event
+// archives and no pending flag lifts, with the stage named.
+func TestOriginalLogResendMissingOriginal(t *testing.T) {
+	t.Parallel()
+	s, _, _, _ := setup(t, false)
+	j, e := s.Claim(t.Context())
+	if e != nil {
+		t.Fatal(e)
+	}
+	ghost := fmt.Sprintf("%064x", 7)
+	ev := p.Event{ID: "ev-ghost", Agent: "dev", Role: "worker", Kind: p.OriginalKind, To: ghost, Text: p.OriginalRel(ghost)}
+	if err := s.Log(t.Context(), j.Claim, ev); err == nil || !strings.Contains(err.Error(), "original manifest") {
+		t.Fatalf("missing original answered %v, want an original-manifest refusal", err)
+	}
+	logs, err := s.Logs(t.Context(), j.Project.Name, j.Issue.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range logs {
+		if l.Kind == p.OriginalKind && l.To == ghost {
+			t.Fatal("missing original archived its event")
+		}
+	}
+}
+
+// Same-digest concurrent publishes never blur the same-ID contract: two
+// distinct event IDs over one digest both archive and each lifts only
+// its own flag, while a same-ID different-content resend stays an
+// explicit conflict that lifts nothing.
+func TestSameDigestPublishesKeepSameIDConflict(t *testing.T) {
+	t.Parallel()
+	s, _, _, _ := setup(t, false)
+	j, e := s.Claim(t.Context())
+	if e != nil {
+		t.Fatal(e)
+	}
+	data := "identical concurrent content"
+	digest, _ := stageOriginal(t, j.ArtifactDir, data)
+	rel := p.OriginalRel(digest)
+	mkFlag := func(id string) string {
+		f := filepath.Join(j.ArtifactDir, ".pending", p.ArtifactPendingName(digest, rel, "", id))
+		if err := os.MkdirAll(filepath.Dir(f), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	flagA, flagB := mkFlag("ev-a"), mkFlag("ev-b")
+	evA := p.Event{ID: "ev-a", Agent: "dev", Role: "worker", Kind: p.OriginalKind, To: digest, Text: rel}
+	evB := evA
+	evB.ID = "ev-b"
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	wg.Add(2)
+	go func() { defer wg.Done(); errs[0] = s.Log(t.Context(), j.Claim, evA) }()
+	go func() { defer wg.Done(); errs[1] = s.Log(t.Context(), j.Claim, evB) }()
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent same-digest publish %d failed: %v", i, err)
+		}
+	}
+	logs, err := s.Logs(t.Context(), j.Project.Name, j.Issue.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, l := range logs {
+		if l.Kind == p.OriginalKind && l.To == digest {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Fatalf("same-digest publishes produced %d events, want 2", n)
+	}
+	for _, f := range []string{flagA, flagB} {
+		if _, err := os.Lstat(f); !os.IsNotExist(err) {
+			t.Fatalf("own pending flag not lifted: %v", err)
+		}
+	}
+	// The same-ID contract is untouched by the digest dedupe: a same-ID
+	// different-content resend is a conflict that archives nothing.
+	other := sha256.Sum256([]byte("different content"))
+	conflict := evA
+	conflict.To = hex.EncodeToString(other[:])
+	if err := s.Log(t.Context(), j.Claim, conflict); err == nil {
+		t.Fatal("same-ID different-content resend accepted")
+	}
+	n = 0
+	for _, l := range logs {
+		if l.Kind == p.OriginalKind {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Fatalf("conflict changed the archive: %d events", n)
 	}
 }

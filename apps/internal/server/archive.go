@@ -176,6 +176,14 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 				return errors.New("event ID conflict")
 			}
 		}
+		// The normal resend entry confirms the in-scope original's
+		// content before it confirms anything: no pending flag lifts and
+		// no replay dedupes until the stored original has passed the
+		// full streamed verification — a damaged package fails here,
+		// recoverably.
+		if e := s.verifyScopeOriginal(s.artifactDir(target.Project, target.Issue), event); e != nil {
+			return e
+		}
 		// A replay confirms exactly this event's artifact identity: only
 		// the same digest, path, session and authored event ID lift their
 		// pending flag — a same-ID conflict never reaches here and never
@@ -195,9 +203,15 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 		return e
 	} else if dedup {
 		// An archived replay is still a confirmation of exactly this
-		// event's artifact identity: its pending flag lifts like the
-		// online replay's — the same digest, path, session and authored
-		// event ID, never another publish's.
+		// event's artifact identity — and of its stored original's
+		// content, verified streamed before the confirmation, the same
+		// gate the online replay and the first archive pass through.
+		if e := s.verifyScopeOriginal(s.artifactDir(target.Project, target.Issue), event); e != nil {
+			return e
+		}
+		// Its pending flag lifts like the online replay's — the same
+		// digest, path, session and authored event ID, never another
+		// publish's.
 		if isPublishedKind(event.Kind) && artifactDigest(event.To) && event.Text != "" {
 			if e := clearArtifactPending(s.artifactDir(target.Project, target.Issue), event.To, event.Text, event.Session, event.ID); e != nil {
 				s.issueArchNote("artifact pending "+target.Project+"#"+target.Issue, e)
@@ -207,6 +221,13 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 	}
 	if event.Time == "" {
 		event.Time = s.now().UTC().Format(time.RFC3339Nano)
+	}
+	// First archival confirms the original's content too: the streamed
+	// verification must pass before the event becomes durable and the
+	// pending protection ends — a failing original leaves the source
+	// recoverable for a fixed-and-resent package.
+	if e := s.verifyScopeOriginal(s.artifactDir(target.Project, target.Issue), event); e != nil {
+		return e
 	}
 	event.Profile = profile(target.Profiles, event.Role, event.Agent)
 	event.Project, event.Issue = target.Project, target.Issue

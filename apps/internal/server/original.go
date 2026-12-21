@@ -136,6 +136,29 @@ func (s *Server) verifyAndStageOriginal(adir string, m p.OriginalManifest) (*os.
 	return tmp, nil
 }
 
+// verifyScopeOriginal re-verifies, end to end, the streamed original an
+// in-scope log resend is about to confirm: the manifest, every segment's
+// digest and the whole content's digest, streamed — before the event is
+// archived or any pending flag lifted. A bad or missing original fails
+// the resend recoverably: the event is not archived and the pending
+// protection stays for the retry. Conflict verdicts run before this
+// gate, so an ID conflict keeps its priority over a content fault.
+func (s *Server) verifyScopeOriginal(adir string, event p.Event) error {
+	if event.Kind != p.OriginalKind || !artifactDigest(event.To) {
+		return nil
+	}
+	m, err := openOriginalManifest(adir, event.To)
+	if err != nil {
+		return fmt.Errorf("original manifest: %s", Safe(err))
+	}
+	tmp, err := s.verifyAndStageOriginal(adir, m)
+	if err != nil {
+		return fmt.Errorf("original verify: %s", Safe(err))
+	}
+	tmp.Close()
+	return os.Remove(tmp.Name())
+}
+
 // serveOriginal answers a download for a streamed original: the verified
 // reassembly of its segments, with the artifact response headers intact.
 func (s *Server) serveOriginal(w http.ResponseWriter, r *http.Request, adir, digest string) {
