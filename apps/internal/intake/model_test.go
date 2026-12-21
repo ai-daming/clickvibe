@@ -96,7 +96,7 @@ func TestModelPromptCarriesInstructions(t *testing.T) {
 	if strings.TrimSpace(modelInstructions) == "" {
 		t.Fatal("modelInstructions must not be empty")
 	}
-	for _, want := range []string{"关键", "提案", "创建", "cv_draft"} {
+	for _, want := range []string{"关键", "提案", "创建", "cv_draft", "更正", "locate", "unknown", "只读一次"} {
 		if !strings.Contains(modelInstructions, want) {
 			t.Fatalf("modelInstructions missing %q", want)
 		}
