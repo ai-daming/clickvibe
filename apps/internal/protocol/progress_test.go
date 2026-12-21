@@ -1,6 +1,10 @@
 package protocol
 
-import "testing"
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
 
 // TestSafeLinkVerbatimOrNothing: a valid https link passes through exactly
 // as recorded — never stripped, truncated or otherwise rewritten — while
@@ -72,5 +76,55 @@ func TestProgressSummaryEqualNilEmpty(t *testing.T) {
 	b.Members = append(b.Members, MemberProgress{Role: "reviewer", ID: "rev", State: "idle"})
 	if a.Equal(b) || b.Equal(a) {
 		t.Fatal("a member added or removed is a content change")
+	}
+}
+
+// TestProgressMilestoneContract: the milestone slice is a bounded,
+// display-only projection — its JSON shape is part of the protocol
+// contract, an absent and an empty list are the same content, and any
+// content difference re-renders the card.
+func TestProgressMilestoneContract(t *testing.T) {
+	if MaxProgressMilestones != 8 {
+		t.Fatalf("the milestone budget is fixed at 8, got %d", MaxProgressMilestones)
+	}
+	m := ProgressMilestone{At: "14:52", Actor: "Lead", Summary: "领取任务，开始执行"}
+	b, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"at":"14:52","actor":"Lead","summary":"领取任务，开始执行"}`
+	if string(b) != want {
+		t.Fatalf("milestone json shape changed, got %s", b)
+	}
+	s := ProgressSummary{Stage: "s", Milestones: []ProgressMilestone{m}}
+	b, _ = json.Marshal(ProgressSummary{})
+	if strings.Contains(string(b), "milestones") {
+		t.Fatal("an absent milestone stream must stay off the wire")
+	}
+	if !s.Equal(s) {
+		t.Fatal("identical content compares equal")
+	}
+	nilMilestones := s
+	nilMilestones.Milestones = nil
+	empty := s
+	empty.Milestones = []ProgressMilestone{}
+	if !nilMilestones.Equal(empty) || !empty.Equal(nilMilestones) {
+		t.Fatal("nil and empty milestone lists are the same content")
+	}
+	o := s
+	o.Milestones = []ProgressMilestone{{At: "14:53", Actor: m.Actor, Summary: m.Summary}}
+	if s.Equal(o) || o.Equal(s) {
+		t.Fatal("a different milestone time is a content change")
+	}
+	o = s
+	o.Milestones = append(o.Milestones, m)
+	if s.Equal(o) || o.Equal(s) {
+		t.Fatal("a milestone added or removed is a content change")
+	}
+	o = s
+	o.Milestones = nil
+	o.Members = []MemberProgress{{Role: "worker", ID: "w", State: "running"}}
+	if s.Equal(o) {
+		t.Fatal("the member slice stays part of the comparison")
 	}
 }
