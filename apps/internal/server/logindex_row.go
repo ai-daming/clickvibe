@@ -93,6 +93,16 @@ func multiMatch(col, val string) bool {
 	return strings.Contains(col, "\n"+val+"\n")
 }
 
+// multiValuePattern builds the exact delimiter-bounded needle used both
+// by SQL instr filters and Go-side multiMatch for one filter value.
+func multiValuePattern(val string) string {
+	norm := strings.ReplaceAll(strings.TrimSpace(val), "\n", " ")
+	if norm == "" {
+		return ""
+	}
+	return "\n" + norm + "\n"
+}
+
 type logIndexRow struct {
 	Seq         int64
 	Project     string

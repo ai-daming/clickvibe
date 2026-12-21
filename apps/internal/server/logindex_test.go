@@ -709,3 +709,83 @@ func TestIdx639LegacyHTTPCompatibilityAndExpand(t *testing.T) {
 		t.Fatalf("event expand: storage=%s len=%d decodes=%d", loc.Origin.Storage, len(loc.Event.Text), hookCount.Load())
 	}
 }
+
+// Regression: identifier filters (call/provider/model/result/pr) must
+// restrict inside SQL before LIMIT. With the pre-fix behavior the newest
+// limit rows were pre-selected without the identifier restriction, so
+// newer non-matching events silently crowded matching ones out of the
+// page (and out of the next-cursor probe), reporting complete=true.
+func TestIdx639IdentifierFiltersPaginatePastLimit(t *testing.T) {
+	s, _, pr, _ := setup(t, false)
+	j, _ := ready(t, s)
+	project, issue := pr.Name, j.Issue.ID
+	claim := j.Claim
+	base := time.Date(2025, 4, 2, 9, 0, 0, 0, time.UTC)
+	// Three matching events older than six non-matching ones.
+	for i := 0; i < 3; i++ {
+		idx639Log(t, s, claim, p.Event{ID: fmt.Sprintf("m%d", i),
+			Time: base.Add(time.Duration(i) * time.Second).Format(time.RFC3339Nano),
+			Kind: "command", Text: fmt.Sprintf("match %d", i),
+			Call: "call-x", Provider: "prov-x", Model: "model-x", Result: "ok-x", PR: "org/repo#9"})
+	}
+	for i := 0; i < 6; i++ {
+		idx639Log(t, s, claim, p.Event{ID: fmt.Sprintf("n%d", i),
+			Time: base.Add(time.Minute + time.Duration(i)*time.Second).Format(time.RFC3339Nano),
+			Kind: "note", Text: fmt.Sprintf("noise %d", i)})
+	}
+	want := []string{archived(claim, "m0"), archived(claim, "m1"), archived(claim, "m2")}
+	filters := []struct {
+		name  string
+		apply func(*p.LogQuery)
+	}{
+		{"call", func(q *p.LogQuery) { q.Call = "call-x" }},
+		{"provider", func(q *p.LogQuery) { q.Provider = "prov-x" }},
+		{"model", func(q *p.LogQuery) { q.Model = "model-x" }},
+		{"result", func(q *p.LogQuery) { q.Result = "ok-x" }},
+		{"pr", func(q *p.LogQuery) { q.PR = "org/repo#9" }},
+	}
+	for _, f := range filters {
+		t.Run(f.name, func(t *testing.T) {
+			q := p.LogQuery{Project: project, Issue: issue, Limit: 2}
+			f.apply(&q)
+			var got []string
+			pages := 0
+			for {
+				pg := idx639MustPage(t, s, q)
+				pages++
+				if !pg.Complete {
+					t.Fatalf("%s: page incomplete: %+v", f.name, pg.Incomplete)
+				}
+				for _, it := range pg.Events {
+					got = append(got, it.ID)
+				}
+				if pg.NextCursor == "" {
+					break
+				}
+				q.Cursor = pg.NextCursor
+				if pages > 10 {
+					t.Fatalf("%s: cursor loop", f.name)
+				}
+			}
+			if !slices.Equal(slices.Sorted(slices.Values(got)), slices.Sorted(slices.Values(want))) {
+				t.Fatalf("%s: paged ids %v, want %v", f.name, got, want)
+			}
+			// Export with the same filters (no limit/cursor) stays consistent
+			// with the paged union.
+			q.Cursor = ""
+			q.Limit = 0
+			exp, err := s.ExportLogs(context.Background(), q)
+			if err != nil {
+				t.Fatalf("%s: export: %v", f.name, err)
+			}
+			if !exp.Complete || len(exp.Events) != len(want) {
+				t.Fatalf("%s: export complete=%v n=%d", f.name, exp.Complete, len(exp.Events))
+			}
+			for i, e := range exp.Events {
+				if e.ID != want[i] {
+					t.Fatalf("%s: export id[%d]=%s want %s", f.name, i, e.ID, want[i])
+				}
+			}
+		})
+	}
+}

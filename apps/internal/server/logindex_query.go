@@ -95,6 +95,21 @@ func queryLogIndexRows(ctx context.Context, db *sql.DB, lq logQuery, snap logInd
 		v := "\n" + strings.ReplaceAll(lq.Commit, "\n", " ") + "\n"
 		args = append(args, v, v)
 	}
+	// Multi-valued identifier filters must restrict inside SQL so the
+	// LIMIT sees only matching rows; filtering after LIMIT silently
+	// drops matches crowded out by newer non-matching events.
+	for _, f := range []struct{ col, val string }{
+		{"call_ids", lq.Call},
+		{"providers", lq.Provider},
+		{"models", lq.Model},
+		{"results", lq.Result},
+		{"pr_ids", lq.PR},
+	} {
+		if v := multiValuePattern(f.val); v != "" {
+			where = append(where, "instr("+f.col+", ?) > 0")
+			args = append(args, v)
+		}
+	}
 	if before != nil {
 		where = append(where, "(time_ns < ? OR (time_ns = ? AND (project < ? OR (project = ? AND (issue < ? OR (issue = ? AND id < ?))))))")
 		args = append(args, before.TimeNS, before.TimeNS, before.Project, before.Project, before.Issue, before.Issue, before.ID)
