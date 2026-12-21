@@ -373,7 +373,7 @@ func (h *feishuHub) loop() {
 func (h *feishuHub) process(job fsJob) {
 	ctx, cancel := context.WithTimeout(context.Background(), h.eng.cfg.timeout()+2*time.Minute)
 	defer cancel()
-	turn, err := h.handle(ctx, job)
+	turn, attFailed, err := h.handle(ctx, job)
 	h.delivery.Lock()
 	defer h.delivery.Unlock()
 	reply := []string{turn.Reply}
@@ -394,6 +394,20 @@ func (h *feishuHub) process(job fsJob) {
 		if err := h.cli.reply(ctx, job.Root, key, part); err != nil {
 			log.Printf("intake: feishu 分段 %d 发送失败，后续分段不再发送：%s", i+1, errMessage(err, h.secrets))
 			break
+		}
+	}
+	// Per-item download failures never silence the round: every failed
+	// attachment is named (redacted) with its stage so the user can resend
+	// exactly that item; the successfully received ones stay usable. Only
+	// a successfully processed round promises "the rest was received"; a
+	// failed round already reports its own failure.
+	if err == nil && len(attFailed) > 0 {
+		if len(attFailed) > fsAttFailNames {
+			attFailed = append(attFailed[:fsAttFailNames], fmt.Sprintf("- …另有 %d 件同样失败", len(attFailed)-fsAttFailNames))
+		}
+		notice := "部分附件接收失败，其余内容已按收到处理；请单独重发失败的那几件：\n" + strings.Join(attFailed, "\n")
+		if err := h.cli.reply(ctx, job.Root, "feishu-"+job.MsgID+"-att-fail", notice); err != nil {
+			log.Printf("intake: feishu 附件失败通知发送失败：%s", errMessage(err, h.secrets))
 		}
 	}
 	if err == nil && turn.Item != nil && turn.Reply != "" {
@@ -422,14 +436,35 @@ func (h *feishuHub) process(job fsJob) {
 			log.Printf("intake: feishu 开始开发卡片发送失败：%s", errMessage(err, h.secrets))
 		}
 	}
-	for i, a := range turn.Attachments {
-		b, err := h.eng.readFile(a)
-		key := "feishu-" + job.MsgID + "-material-" + strconv.Itoa(i)
-		if err == nil {
-			err = h.cli.sendMedia(ctx, job.Root, key, a.Name, a.ContentType, b)
+	// Deliver each part separately and record the per-part fact first: a
+	// consent (confirm/reuse) on this draft must not pass while any key
+	// attachment is unconfirmed in the original topic, even after a restart.
+	if len(turn.Attachments) > 0 {
+		delivered := map[string]bool{}
+		type failedAtt struct {
+			a   Attachment
+			err error
 		}
-		if err != nil {
-			notice := "附件「" + a.Name + "」未确认送达，请先核对话题。" + errMessage(err, h.secrets)
+		var failed []failedAtt
+		for i, a := range turn.Attachments {
+			b, err := h.eng.readFile(a)
+			key := "feishu-" + job.MsgID + "-material-" + strconv.Itoa(i)
+			if err == nil {
+				err = h.cli.sendMedia(ctx, job.Root, key, a.Name, a.ContentType, b)
+			}
+			if a.ID != "" {
+				delivered[a.ID] = err == nil
+			}
+			if err != nil {
+				failed = append(failed, failedAtt{a: a, err: err})
+			}
+		}
+		if err := h.eng.SetDelivery(turn.ConversationID, delivered); err != nil {
+			log.Printf("intake: feishu 分项投递事实未持久化 %s", errMessage(err, h.secrets))
+		}
+		for i, f := range failed {
+			key := "feishu-" + job.MsgID + "-material-fail-" + strconv.Itoa(i)
+			notice := "附件「" + f.a.Name + "」未确认送达，请先核对话题。" + errMessage(f.err, h.secrets)
 			if sendErr := h.cli.reply(ctx, job.Root, key+"-notice", notice); sendErr != nil {
 				log.Printf("intake: feishu 附件结果通知失败 %s", errMessage(sendErr, h.secrets))
 			}
@@ -437,28 +472,58 @@ func (h *feishuHub) process(job fsJob) {
 	}
 }
 
-func (h *feishuHub) handle(ctx context.Context, job fsJob) (Turn, error) {
+// fsAttFailNames bounds how many per-attachment failures one reply lists,
+// so a pathological message cannot flood the topic.
+const fsAttFailNames = 5
+
+// fsAttFailName renders one redacted attachment display name for a failure
+// notice: path components and control characters stripped, bounded length.
+func fsAttFailName(name string) string {
+	name = fsSanitizeName(name)
+	r := []rune(name)
+	if len(r) > 40 {
+		name = string(r[:37]) + "…"
+	}
+	if name == "" {
+		name = "（无文件名）"
+	}
+	return name
+}
+
+// handle downloads the message's attachments one by one. A failed download
+// names its item in attFailed and does not abort the rest: the successfully
+// downloaded attachments and the text still run their round, and the caller
+// reports every failed item. Only when nothing at all was received does the
+// whole job fail.
+func (h *feishuHub) handle(ctx context.Context, job fsJob) (Turn, []string, error) {
 	if len(job.Resources) > maxAttachments {
-		return Turn{}, failf("飞书附件", "一次最多接收 %d 个附件", maxAttachments)
+		return Turn{}, nil, failf("飞书附件", "一次最多接收 %d 个附件", maxAttachments)
 	}
 	var files []Attachment
+	var failed []string
 	left := int64(fsMaterialBytes)
-	for _, ref := range job.Resources {
+	for i, ref := range job.Resources {
 		if left <= 0 {
-			return Turn{}, failf("飞书附件", "附件总计超过 20 MiB")
+			failed = append(failed, fmt.Sprintf("- 第 %d 件「%s」：附件总计超过 20 MiB，未接收", i+1, fsAttFailName(ref.Name)))
+			continue
 		}
 		name, _, b, err := h.cli.download(ctx, job.MsgID, ref, left)
 		if err != nil {
-			return Turn{}, err
+			failed = append(failed, fmt.Sprintf("- 第 %d 件「%s」：下载失败（%s）", i+1, fsAttFailName(ref.Name), errMessage(err, h.secrets)))
+			continue
 		}
 		a, err := uploaded(name, b)
 		if err != nil {
-			return Turn{}, err
+			return Turn{}, failed, err
 		}
 		files = append(files, a)
 		left -= int64(len(b))
 	}
-	return h.eng.TalkByFeishu(ctx, FeishuRef{Chat: job.Chat, Root: job.Root, OpenID: job.User}, job.Who, job.Text, files...)
+	if len(files) == 0 && len(failed) > 0 && strings.TrimSpace(job.Text) == "" {
+		return Turn{}, failed, failf("飞书附件", "全部 %d 个附件均未接收成功，消息未进入讨论；请逐件重发", len(job.Resources))
+	}
+	turn, err := h.eng.TalkByFeishu(ctx, FeishuRef{Chat: job.Chat, Root: job.Root, OpenID: job.User}, job.Who, job.Text, files...)
+	return turn, failed, err
 }
 
 // fsDraftSegments renders one draft into 1..n complete text segments, each

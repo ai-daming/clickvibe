@@ -99,9 +99,17 @@ func (c SocketConfig) deliver(routes map[string]*feishuHub, ev *larkim.P2Message
 			return nil
 		}
 		h.eng.mu.Lock()
-		known := h.eng.st.st.Feishu[chat+"\x00"+who] != "" || h.eng.topicBinding(chat, root, who) != nil
+		bound := false
+		if id := h.eng.st.st.Feishu[chat+"\x00"+who]; id != "" {
+			if c := h.eng.st.st.Convs[id]; c != nil && h.eng.fsBotMatch(c) {
+				bound = true
+			}
+		}
+		if !bound {
+			bound = h.eng.topicBinding(chat, root, who) != nil
+		}
 		h.eng.mu.Unlock()
-		if !known {
+		if !bound {
 			return nil
 		}
 	}

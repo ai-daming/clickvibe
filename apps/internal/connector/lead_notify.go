@@ -56,7 +56,7 @@ const (
 func (h *feishuHub) topicTargetLocked(project, issue string) *conversation {
 	var plain *conversation
 	for _, conv := range h.eng.st.st.Convs {
-		if conv.Kind != "feishu" || conv.Reused || conv.Root == "" || conv.Project != project || conv.IssueID != issue {
+		if conv.Kind != "feishu" || conv.Reused || conv.Root == "" || conv.Project != project || conv.IssueID != issue || !h.eng.fsBotMatch(conv) {
 			continue
 		}
 		if h.cfg.socketChat != "" && h.cfg.socketChat != conv.Chat {
@@ -265,7 +265,7 @@ func (h *feishuHub) reconcileAutoRoot(p *fsRootPending) string {
 	h.eng.mu.Lock()
 	bound := false
 	for _, c := range h.eng.st.st.Convs {
-		if c.Kind == "feishu" && c.Auto && c.RootPending == p {
+		if c.Kind == "feishu" && c.Auto && c.RootPending == p && h.eng.fsBotMatch(c) {
 			c.Root, c.RootPending = id, nil
 			if e := h.eng.st.save(); e != nil {
 				log.Printf("intake: feishu 自动开话题绑定未持久化: %s", errMessage(e, h.secrets))
@@ -291,13 +291,14 @@ func (h *feishuHub) autoRootRequest(project, issue, content string) (*conversati
 	defer h.eng.mu.Unlock()
 	var conv *conversation
 	for _, c := range h.eng.st.st.Convs {
-		if c.Kind == "feishu" && c.Auto && !c.Reused && c.Project == project && c.IssueID == issue && c.Chat == h.cfg.socketChat {
+		if c.Kind == "feishu" && c.Auto && !c.Reused && c.Project == project && c.IssueID == issue && c.Chat == h.cfg.socketChat && h.eng.fsBotMatch(c) {
 			conv = c
 			break
 		}
 	}
 	if conv == nil {
 		conv = h.eng.st.newConversation("feishu", fsAutoUser, project, h.cfg.socketChat)
+		conv.Bot = h.cfg.AppID
 		conv.Auto = true
 		conv.IssueID = issue
 	}

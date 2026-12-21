@@ -113,7 +113,8 @@ func (h *feishuHub) cardOwnerLocked(chat, root, project, issue string) string {
 func (h *feishuHub) cardConvLocked(chat, root, project, issue string) *conversation {
 	for _, c := range h.eng.st.st.Convs {
 		if c.Kind == "feishu" && (chat == "" || c.Chat == chat) && c.Root == root && !c.Reused &&
-			c.Project == project && c.IssueID == issue && (h.cfg.socketChat == "" || h.cfg.socketChat == c.Chat) {
+			c.Project == project && c.IssueID == issue && h.eng.fsBotMatch(c) &&
+			(h.cfg.socketChat == "" || h.cfg.socketChat == c.Chat) {
 			return c
 		}
 	}
@@ -467,6 +468,7 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 	id, owner := "", ""
 	for _, c := range h.eng.st.st.Convs {
 		if c.Kind == "feishu" && c.Root == b.Root && !c.Reused && c.Project == h.cfg.Project && c.IssueID == "" &&
+			h.eng.fsBotMatch(c) &&
 			(c.User == user || c.User == fsIdentity(fsChatP2P, chat, b.Root, openID)) {
 			id, owner = c.ID, c.User
 			break
