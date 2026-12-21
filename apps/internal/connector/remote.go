@@ -361,6 +361,17 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 }
 
 func (cfg Config) discuss(ctx context.Context, q dialog.Request) (dialog.Response, error) {
+	return cfg.discussStream(ctx, q, nil)
+}
+
+// discussStream posts the round with explicit streaming negotiation. Action
+// events arrive as NDJSON frames and are forwarded to onAction as they come
+// (nil skips them); an Intake that answers plain JSON — including an old
+// one that ignores the Accept header — is decoded exactly as before. The
+// stream's terminal result or error frame decides the outcome; a stream cut
+// before the terminal frame is a failed call, so no channel can stay stuck
+// in an in-progress state on transport data alone.
+func (cfg Config) discussStream(ctx context.Context, q dialog.Request, onAction func(dialog.Event)) (dialog.Response, error) {
 	if cfg.discussFn != nil {
 		return cfg.discussFn(ctx, q)
 	}
@@ -375,6 +386,7 @@ func (cfg Config) discuss(ctx context.Context, q dialog.Request) (dialog.Respons
 	}
 	req.Header.Set("Authorization", "Bearer "+cfg.Token)
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/x-ndjson, application/json")
 	client := http.Client{Timeout: cfg.timeout(), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	res, err := client.Do(req)
 	if err != nil {
@@ -386,8 +398,39 @@ func (cfg Config) discuss(ctx context.Context, q dialog.Request) (dialog.Respons
 	}
 	dec := json.NewDecoder(io.LimitReader(res.Body, 80<<20))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&result) != nil || dec.Decode(new(any)) != io.EOF {
-		return result, unavailable
+	if !strings.Contains(res.Header.Get("Content-Type"), "ndjson") {
+		if dec.Decode(&result) != nil || dec.Decode(new(any)) != io.EOF {
+			return dialog.Response{}, unavailable
+		}
+		return result, nil
 	}
-	return result, nil
+	for {
+		var f dialog.Frame
+		if err := dec.Decode(&f); err != nil {
+			return dialog.Response{}, unavailable
+		}
+		set := 0
+		if f.Event != nil {
+			set++
+		}
+		if f.Result != nil {
+			set++
+		}
+		if f.Error != "" {
+			set++
+		}
+		if set != 1 {
+			return dialog.Response{}, unavailable
+		}
+		switch {
+		case f.Event != nil:
+			if onAction != nil {
+				onAction(*f.Event)
+			}
+		case f.Result != nil:
+			return *f.Result, nil
+		default:
+			return dialog.Response{}, unavailable
+		}
+	}
 }

@@ -20,7 +20,7 @@ printf '%s' '范围已经清楚，可以点「开始开发」。'`}
 func TestReadyMarksConvergedRound(t *testing.T) {
 	m := &modelRunner{argv: readyScript(), timeout: 10 * time.Second}
 	actions := &chatActions{}
-	out, err := m.discuss(t.Context(), "prompt", "对，就这样", nil, nil, actions)
+	out, err := m.discuss(t.Context(), "prompt", "对，就这样", nil, nil, actions, nil)
 	if err != nil {
 		t.Fatalf("discuss: %v", err)
 	}
@@ -29,7 +29,7 @@ func TestReadyMarksConvergedRound(t *testing.T) {
 	}
 	// The round's own action request suppresses the button offer.
 	blocked := &chatActions{pending: &draft{Title: "t", Body: "b"}}
-	out, err = m.discuss(t.Context(), "prompt", "对", nil, nil, blocked)
+	out, err = m.discuss(t.Context(), "prompt", "对", nil, nil, blocked, nil)
 	if err != nil || out.Ready {
 		t.Fatalf("pending draft round must not offer start, got %+v err=%v", out, err)
 	}
@@ -40,14 +40,14 @@ func TestReadyMarksConvergedRound(t *testing.T) {
 func TestToolsListServesCvReadyOnce(t *testing.T) {
 	m := &modelRunner{argv: []string{"/bin/sh", "-c", `n=$(curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' "$CLICKVIBE_MCP" | grep -o '"name":"cv_ready"' | wc -l)
 [ "$n" = 1 ] || exit 23`}, timeout: 10 * time.Second}
-	if _, err := m.discuss(t.Context(), "prompt", "对", nil, nil, &chatActions{}); err != nil {
+	if _, err := m.discuss(t.Context(), "prompt", "对", nil, nil, &chatActions{}, nil); err != nil {
 		t.Fatalf("discuss: %v", err)
 	}
 }
 
 func TestDraftRoundIsNotReady(t *testing.T) {
 	m := &modelRunner{argv: draftScript(testDraftJSON), timeout: 10 * time.Second}
-	out, err := m.discuss(t.Context(), "prompt", "预览一下", nil, nil, &chatActions{})
+	out, err := m.discuss(t.Context(), "prompt", "预览一下", nil, nil, &chatActions{}, nil)
 	if err != nil {
 		t.Fatalf("discuss: %v", err)
 	}
@@ -71,7 +71,7 @@ func TestStartButtonAuthorizesCreateWithoutRecheck(t *testing.T) {
 	// The button click carries no new words; the natural-language re-check
 	// would refuse empty text, so only the explicit authorization path can
 	// produce this create.
-	out, err := m.discuss(t.Context(), "prompt", "", nil, nil, actions)
+	out, err := m.discuss(t.Context(), "prompt", "", nil, nil, actions, nil)
 	if err != nil {
 		t.Fatalf("discuss: %v", err)
 	}
@@ -94,7 +94,7 @@ func TestStartButtonAuthorizesCreateWithoutRecheck(t *testing.T) {
 func TestEmptyTextWithoutButtonStaysDiscussion(t *testing.T) {
 	promptFile := filepath.Join(t.TempDir(), "prompt.txt")
 	m := &modelRunner{argv: createScript(promptFile), timeout: 10 * time.Second}
-	out, err := m.discuss(t.Context(), "prompt", "", nil, nil, &chatActions{})
+	out, err := m.discuss(t.Context(), "prompt", "", nil, nil, &chatActions{}, nil)
 	if err != nil {
 		t.Fatalf("discuss: %v", err)
 	}

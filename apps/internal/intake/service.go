@@ -55,13 +55,42 @@ func Handler(cfg Config, token string) http.Handler {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*timeout+time.Minute)
 		defer cancel()
 		start := time.Now()
-		result, err := model.turn(ctx, intakeapi.NewClient(cfg.Server, token, q.Scope), q)
+		// Streamed rounds negotiate NDJSON explicitly; the plain JSON path
+		// stays byte-for-byte compatible with an old Connector.
+		stream := strings.Contains(r.Header.Get("Accept"), "application/x-ndjson")
+		var enc *json.Encoder
+		var flusher http.Flusher
+		if stream {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.WriteHeader(200)
+			enc = json.NewEncoder(w)
+			flusher = w.(http.Flusher)
+			flusher.Flush()
+		}
+		var emit func(dialog.Event)
+		if stream {
+			emit = func(ev dialog.Event) {
+				_ = enc.Encode(dialog.Frame{Event: &ev})
+				flusher.Flush()
+			}
+		}
+		result, err := model.turn(ctx, intakeapi.NewClient(cfg.Server, token, q.Scope), q, emit)
 		if errors.Is(err, errConflict) {
 			result = dialog.Response{Conflict: "mixed"}
 		} else if err != nil {
 			phase, cause := turnDiagnostic(err)
 			slog.Error("discussion failed", "phase", phase, "project", q.Project, "req_id", rand.Text(), "session", protocol.RunSession(q.Scope), "status", 502, "duration_ms", time.Since(start).Milliseconds(), "err", cause)
+			if stream {
+				_ = enc.Encode(dialog.Frame{Error: redact("失败："+phase, []string{token})})
+				flusher.Flush()
+				return
+			}
 			w.WriteHeader(502)
+			return
+		}
+		if stream {
+			_ = enc.Encode(dialog.Frame{Result: &result})
+			flusher.Flush()
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -85,7 +114,7 @@ func turnDiagnostic(err error) (string, string) {
 	}
 }
 
-func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog.Request) (dialog.Response, error) {
+func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog.Request, emit func(dialog.Event)) (dialog.Response, error) {
 	var result dialog.Response
 	projects, err := desk.Projects(ctx)
 	if err != nil {
@@ -119,7 +148,7 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 		}
 	}
 	open := func(ctx context.Context) (protocol.Source, error) { return desk.IntakeSource(ctx, q.Project) }
-	out, err := m.discuss(ctx, prompt, cur.Text, open, media, actions)
+	out, err := m.discuss(ctx, prompt, cur.Text, open, media, actions, emit)
 	if err != nil {
 		return result, err
 	}
