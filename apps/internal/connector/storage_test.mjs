@@ -887,6 +887,116 @@ test('畸形失败路径：counted_in_admin 非布尔清除旧画面并报格式
   assert.ok(textOf(s.doc.registry['storage-banner']).includes('格式异常'));
 });
 
+test('Runner 预览字段与临时 Team 诊断：展示可回收时间、预计字节与固定原因，other 条目可见', async () => {
+  const d = JSON.parse(JSON.stringify(SAMPLE));
+  d.runners[0].workspaces[0].reason = 'confirmed dead claim: workspace reclaimable';
+  d.runners[0].workspaces[0].eligible_at = '2026-12-20T00:30:00Z';
+  d.runners[0].workspaces[0].estimated_bytes = 60;
+  d.runners[0].other = [{
+    label: 'session#' + 'ab'.repeat(16), kind: 'team_diagnostics', bytes: 80,
+    state: 'measured', age_seconds: 100, confirmed_dead: false,
+    reason: 'temporary team diagnostics past retention',
+    eligible_at: '2026-12-21T00:00:00Z', estimated_bytes: 80,
+  }];
+  const s = await openStorage(d);
+  const t = textOf(s.doc.registry['storage-body']);
+  assert.ok(t.includes('确认已死的任务') && t.includes('confirmed dead claim: workspace reclaimable'),
+    'fixed workspace reason must be explained and preserved');
+  assert.ok(t.includes('可回收时间') && t.includes('预计可回收 60 B'),
+    'workspace retention preview fields missing: ' + t);
+  assert.ok(t.includes('其他运行目录条目') && t.includes('session#' + 'ab'.repeat(16)),
+    'team diagnostics entry must render from other');
+  assert.ok(t.includes('临时 Team 诊断已到期可回收') &&
+    t.includes('temporary team diagnostics past retention'),
+    'team diagnostics reason must be explained and preserved');
+  assert.ok(t.includes('预计可回收 80 B'), 'team diagnostics estimate missing');
+  assert.strictEqual(s.doc.registry['storage-banner'].className, 'banner empty');
+});
+
+test('统一清理预览与执行记录：计划与实际分开呈现，含归属、原因、可回收时间、预计/实际字节与失败', async () => {
+  const d = JSON.parse(JSON.stringify(SAMPLE));
+  d.retention = {
+    at: '2026-12-20T00:10:00Z',
+    batches: [{
+      batch: 'b-copy', scope: 'server_copy', owner: 'server', at: '2026-12-20T00:10:00Z',
+      estimated_bytes: 1024,
+      entries: [
+        { scope: 'server_copy', owner: 'server', target: 'trend_history/expired',
+          kind: 'trend_snapshot', path: 'storage/trend.json',
+          reason: 'snapshot_expired', action: 'reclaim', reclaimable: true,
+          eligible_at: '2026-12-20T00:00:00Z', estimated_bytes: 1024 },
+        { scope: 'server_copy', owner: 'server', target: 'trend_history/2026-12-19',
+          kind: 'trend_snapshot', path: 'storage/trend.json',
+          reason: 'snapshot_retention', eligible_at: '2026-12-26T00:00:00Z',
+          estimated_bytes: 400 },
+      ],
+    }, {
+      batch: 'b-art', scope: 'server_artifact', owner: 'demo#opaque', project: 'demo', issue: 'opaque',
+      at: '2026-12-20T00:10:00Z', estimated_bytes: 10,
+      entries: [{ scope: 'server_artifact', owner: 'demo#opaque', target: 'abc',
+        kind: 'artifact', path: 'temporary/a.png', reason: 'unconfirmed_pending',
+        estimated_bytes: 10 }],
+    }],
+    runs: [{
+      batch: 'b-copy', scope: 'server_copy', owner: 'server', at: '2026-12-20T00:09:00Z',
+      state: 'completed', reconciled: true, estimated_bytes: 1024, released_bytes: 1024,
+      entries: [{ scope: 'server_copy', owner: 'server', target: 'trend_history/expired',
+        kind: 'trend_snapshot', path: 'storage/trend.json', reason: 'snapshot_expired',
+        estimated_bytes: 1024, released_bytes: 1024 }],
+    }, {
+      batch: 'b-fail', scope: 'server_copy', owner: 'server', at: '2026-12-20T00:08:00Z',
+      state: 'failed', failure: 'history_rewrite_failed', estimated_bytes: 0,
+      entries: [{ scope: 'server_copy', owner: 'server', target: 'trend_history/expired',
+        reason: 'history_rewrite_failed', failure: 'history_rewrite_failed', estimated_bytes: 0 }],
+    }],
+  };
+  const s = await openStorage(d);
+  const t = textOf(s.doc.registry['storage-body']);
+  assert.ok(t.includes('清理预览（计划）') && t.includes('清理执行记录（实际）'),
+    'preview and actual records must be separated');
+  assert.ok(t.includes('重复快照超过 7 天窗口，可回收') && t.includes('snapshot_expired'),
+    'expired preview reason missing');
+  assert.ok(t.includes('重复快照在 7 天窗口内') && t.includes('snapshot_retention'),
+    'retained preview reason missing');
+  assert.ok(t.includes('待补送未确认') && t.includes('unconfirmed_pending'),
+    'artifact preview entry missing from unified display');
+  assert.ok(t.includes('可回收时间') && t.includes('预计可回收 1 KiB'),
+    'eligible time / estimate missing: ' + t);
+  assert.ok(t.includes('实际释放 1 KiB') && t.includes('已核对'),
+    'actual release record missing');
+  assert.ok(t.includes('趋势重写失败') && t.includes('执行失败：history_rewrite_failed'),
+    'execution failure must be readable');
+  assert.ok(t.includes('状态 completed') && t.includes('状态 failed'),
+    'planned vs actual state must be visible');
+  assert.strictEqual(s.doc.registry['storage-banner'].className, 'banner empty');
+});
+
+test('畸形清理预览：非法时间/字节/批次形状清除旧画面并报格式异常', async () => {
+  for (const [name, mutate] of [
+    ['negative estimate', (d) => { d.retention.batches[0].entries[0].estimated_bytes = -1; }],
+    ['bad eligible time', (d) => { d.retention.batches[0].entries[0].eligible_at = 'nope'; }],
+    ['batches not array', (d) => { d.retention.batches = { x: 1 }; }],
+    ['entry reason missing', (d) => { delete d.retention.batches[0].entries[0].reason; }],
+    ['negative released', (d) => { d.retention.runs[0].released_bytes = -5; }],
+  ]) {
+    const d = JSON.parse(JSON.stringify(SAMPLE));
+    d.retention = {
+      at: '2026-12-20T00:10:00Z',
+      batches: [{ scope: 'server_copy', at: '2026-12-20T00:10:00Z', estimated_bytes: 1,
+        entries: [{ target: 'x', reason: 'snapshot_expired', estimated_bytes: 1 }] }],
+      runs: [{ scope: 'server_copy', at: '2026-12-20T00:10:00Z', estimated_bytes: 1,
+        entries: [] }],
+    };
+    mutate(d);
+    const s = await openStorage(d);
+    assert.strictEqual(textOf(s.doc.registry['storage-body']).trim(), '',
+      name + ' must clear the snapshot');
+    assert.ok(String(s.doc.registry['storage-banner'].className).includes('error'),
+      name + ' must raise an error banner');
+    assert.ok(textOf(s.doc.registry['storage-banner']).includes('格式异常'));
+  }
+});
+
 (async () => {
   let failed = 0;
   for (const [name, fn] of tests) {

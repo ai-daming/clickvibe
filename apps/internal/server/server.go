@@ -113,6 +113,11 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 			return nil, e
 		}
 	}
+	// Reconcile any write-ahead copy-cleanup batch interrupted by a
+	// previous process against the real trend file before serving.
+	if e := s.reconcileCopyCleanup(); e != nil {
+		fmt.Fprintln(os.Stderr, "copy cleanup:", Safe(e))
+	}
 	// Residue from an interrupted write of a previous process predates
 	// this one, so it cannot belong to a live writer here.
 	s.lastTemp = time.Now()

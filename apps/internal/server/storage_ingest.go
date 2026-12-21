@@ -49,7 +49,7 @@ func (s *Server) ingestStorage(rep p.StorageReport) error {
 	seenCache := false
 	for i, e := range rep.Entries {
 		switch e.Kind {
-		case p.StorageWorkspace, p.StorageRuntimeOther:
+		case p.StorageWorkspace, p.StorageTeamDiagnostics, p.StorageRuntimeOther:
 		case p.StorageGoBuildCache:
 			if seenCache {
 				return errors.New("duplicate build cache entry")
@@ -63,6 +63,12 @@ func (s *Server) ingestStorage(rep p.StorageReport) error {
 		}
 		if e.Bytes < 0 || e.AgeSeconds < 0 {
 			return errors.New("entry numbers must not be negative")
+		}
+		if e.EligibleAt != nil && e.EligibleAt.IsZero() {
+			return errors.New("eligible_at must be a real time")
+		}
+		if e.EstimatedBytes != nil && *e.EstimatedBytes < 0 {
+			return errors.New("estimated bytes must not be negative")
 		}
 		if !storageLabelOK(e.Kind, e.Label) {
 			return errors.New("entry label does not match its kind's grammar")
@@ -128,7 +134,7 @@ func stalestExpiredLocked(reports map[string]p.StorageReport, now time.Time) str
 // the build cache and runtime-other labels are fixed names.
 func storageLabelOK(kind, label string) bool {
 	switch kind {
-	case p.StorageWorkspace:
+	case p.StorageWorkspace, p.StorageTeamDiagnostics:
 		return storageWorkspaceLabelPattern.MatchString(label)
 	case p.StorageGoBuildCache:
 		return label == storageCacheLabel
