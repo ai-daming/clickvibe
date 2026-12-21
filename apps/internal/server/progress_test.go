@@ -44,80 +44,79 @@ func TestProgressStages(t *testing.T) {
 		stage      string
 		pulseHas   []string
 		pulseLacks []string
+		activeAt   string
 		needs      bool
 	}{
 		{name: "available", it: p.Item{Status: "available"}, stage: "待领取",
-			pulseHas: []string{"等待团队领取", "最近进展时间未知"}},
+			pulseHas: []string{"等待团队领取"}},
 		{name: "starting without snapshot", it: p.Item{Status: "starting"}, stage: "启动中",
-			pulseHas:   []string{"团队已领取，等待启动", "最近进展时间未知"},
+			pulseHas:   []string{"团队已领取，等待启动"},
 			pulseLacks: []string{"已开工"}},
 		{name: "starting with snapshot", it: p.Item{Status: "starting"}, snap: live, stage: "启动中",
-			pulseHas: []string{"团队已领取，等待启动", "已投入 5 分钟", "2 人进行中",
-				"最近活跃约 2026-02-06 09:59:30 (UTC+08:00)"},
-			pulseLacks: []string{"已开工"}},
+			pulseHas:   []string{"团队已领取，等待启动", "已投入 5 分钟", "2 人进行中"},
+			pulseLacks: []string{"已开工", "活跃", "未知"}, activeAt: "09:59"},
 		{name: "plain running", it: p.Item{Status: "running"}, snap: live, stage: "方案与开发验证",
-			pulseHas: []string{"团队正在执行任务", "已投入 5 分钟", "2 人进行中",
-				"最近活跃约 2026-02-06 09:59:30 (UTC+08:00)"}},
+			pulseHas:   []string{"团队正在执行任务", "已投入 5 分钟", "2 人进行中"},
+			pulseLacks: []string{"活跃", "未知"}, activeAt: "09:59"},
 		{name: "running without snapshot", it: p.Item{Status: "running"}, stage: "方案与开发验证",
-			pulseHas:   []string{"团队已开工", "最近进展时间未知"},
+			pulseHas:   []string{"团队已开工"},
 			pulseLacks: []string{"正在执行"}},
 		{name: "running under independent review", it: p.Item{Status: "running"}, snap: reviewerSnap(),
-			stage: "独立审查中", pulseHas: []string{"独立审查"}},
+			stage: "独立审查中", pulseHas: []string{"独立审查"}, activeAt: "09:59"},
 		{name: "running with pending question", it: p.Item{Status: "running", QuestionID: "q1"},
 			stage:      "等待答复",
-			pulseHas:   []string{"团队有一项提问等待答复", "最近进展时间未知"},
+			pulseHas:   []string{"团队有一项提问等待答复"},
 			pulseLacks: []string{"暂缓推进"}, needs: true},
 		{name: "running with open proposal", it: p.Item{Status: "running", Proposal: proposal},
 			stage:      "提案待确认",
-			pulseHas:   []string{"请确认正文修改提案", "最近进展时间未知"},
+			pulseHas:   []string{"请确认正文修改提案"},
 			pulseLacks: []string{"暂缓推进"}, needs: true},
 		{name: "running with proposal and question", it: p.Item{Status: "running", QuestionID: "q1", Proposal: proposal},
 			stage:      "提案与提问待确认",
-			pulseHas:   []string{"正文修改提案等待确认", "团队还有一项提问等待答复", "最近进展时间未知"},
+			pulseHas:   []string{"正文修改提案等待确认", "团队还有一项提问等待答复"},
 			pulseLacks: []string{"暂缓推进"}, needs: true},
 		{name: "pending proposal outranks a live review", it: p.Item{Status: "running", Proposal: proposal},
 			snap: reviewerSnap(), stage: "提案待确认",
 			pulseHas:   []string{"请确认正文修改提案"},
-			pulseLacks: []string{"独立审查", "暂缓推进"}, needs: true},
+			pulseLacks: []string{"独立审查", "暂缓推进"}, activeAt: "09:59", needs: true},
 		{name: "blocked", it: p.Item{Status: "blocked"}, snap: live, stage: "受阻",
-			pulseHas: []string{"受阻", "已投入 5 分钟"}},
+			pulseHas: []string{"受阻", "已投入 5 分钟"}, activeAt: "09:59"},
 		{name: "blocked without snapshot", it: p.Item{Status: "blocked"}, stage: "受阻",
-			pulseHas: []string{"受阻", "最近进展时间未知"}},
+			pulseHas: []string{"受阻"}},
 		{name: "queue", it: p.Item{Status: "queue"}, stage: "等待合入",
-			pulseHas:   []string{"正在排队等待合入", "最近进展时间未知"},
+			pulseHas:   []string{"正在排队等待合入"},
 			pulseLacks: []string{"正式审查结论"}},
 		{name: "queue with recorded conclusions", it: p.Item{Status: "queue"}, rounds: whitelist,
 			stage:      "等待合入",
-			pulseHas:   []string{"正在排队等待合入", "累计有 3 条正式审查结论", "最近进展时间未知"},
+			pulseHas:   []string{"正在排队等待合入", "累计有 3 条正式审查结论"},
 			pulseLacks: []string{"通过结论"}},
 		{name: "approval without recorded conclusions", it: p.Item{Status: "approval"}, stage: "等待批准",
 			needs:      true,
-			pulseHas:   []string{"开发已完成", "等待批准合入", "最近进展时间未知"},
+			pulseHas:   []string{"开发已完成", "等待批准合入"},
 			pulseLacks: []string{"通过结论", "正式审查结论"}},
 		{name: "approval with recorded conclusions", it: p.Item{Status: "approval"}, rounds: whitelist,
 			stage: "等待批准", needs: true,
-			pulseHas:   []string{"等待批准合入", "累计有 3 条正式审查结论", "最近进展时间未知"},
+			pulseHas:   []string{"等待批准合入", "累计有 3 条正式审查结论"},
 			pulseLacks: []string{"通过结论"}},
 		{name: "needs_input", it: p.Item{Status: "needs_input"}, stage: "等待答复",
-			pulseHas: []string{"等待答复", "最近进展时间未知"}, needs: true},
+			pulseHas: []string{"等待答复"}, needs: true},
 		{name: "paused", it: p.Item{Status: "paused"}, stage: "已暂停",
-			pulseHas: []string{"等待确认下一步", "最近进展时间未知"}, needs: true},
+			pulseHas: []string{"等待确认下一步"}, needs: true},
 		{name: "paused after merged candidate", it: p.Item{Status: "paused", PR: p.PR{Merged: true}},
-			stage: "已暂停", pulseHas: []string{"部分交付", "等待确认下一步", "最近进展时间未知"}, needs: true},
+			stage: "已暂停", pulseHas: []string{"部分交付", "等待确认下一步"}, needs: true},
 		{name: "cancelled ignores stale leftovers",
 			it: p.Item{Status: "cancelled", QuestionID: "q1", Proposal: proposal}, stage: "已取消",
-			pulseHas:   []string{"已取消", "最近进展时间未知"},
+			pulseHas:   []string{"已取消"},
 			pulseLacks: []string{"等待答复", "确认正文"}},
 		{name: "closed merged", it: p.Item{Status: "closed", PR: p.PR{Merged: true}},
-			stage: "已完成", pulseHas: []string{"已合入", "最近进展时间未知"}},
+			stage: "已完成", pulseHas: []string{"已合入"}},
 		{name: "closed without merge evidence", it: p.Item{Status: "closed"},
-			stage: "已关闭", pulseHas: []string{"任务已关闭", "最近进展时间未知"}, pulseLacks: []string{"未合入"}},
+			stage: "已关闭", pulseHas: []string{"任务已关闭"}, pulseLacks: []string{"未合入"}},
 		{name: "closed ignores stale leftovers",
 			it: p.Item{Status: "closed", QuestionID: "q1", Proposal: proposal}, stage: "已关闭",
-			pulseHas:   []string{"最近进展时间未知"},
 			pulseLacks: []string{"等待答复", "确认正文"}},
 		{name: "unknown status", it: p.Item{Status: "mystery"}, stage: "状态待确认",
-			pulseHas: []string{"状态暂时无法确认", "最近进展时间未知"}},
+			pulseHas: []string{"状态暂时无法确认"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -134,6 +133,9 @@ func TestProgressStages(t *testing.T) {
 				if strings.Contains(got.Pulse, no) {
 					t.Fatalf("pulse %q must not mention %q", got.Pulse, no)
 				}
+			}
+			if got.ActiveAt != tc.activeAt {
+				t.Fatalf("active_at = %q, want %q", got.ActiveAt, tc.activeAt)
 			}
 			if got.NeedsAction != tc.needs {
 				t.Fatalf("needs_action = %v, want %v", got.NeedsAction, tc.needs)
@@ -206,8 +208,8 @@ func TestProgressRecentActivityEvidence(t *testing.T) {
 		}}, observedCST},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := progress(it, tc.snap, tc.at, nil); !strings.Contains(got.Pulse, "最近进展时间未知") {
-				t.Fatalf("%s must read as unknown, got %q", tc.name, got.Pulse)
+			if got := progress(it, tc.snap, tc.at, nil); got.ActiveAt != "" {
+				t.Fatalf("%s must render no activity time, got %q", tc.name, got.ActiveAt)
 			}
 		})
 	}
@@ -215,14 +217,12 @@ func TestProgressRecentActivityEvidence(t *testing.T) {
 		runningMember("slow", "worker", 600),
 		runningMember("fast", "worker", 45),
 	}}
-	if got := progress(it, pair, observedCST, nil); !strings.Contains(got.Pulse,
-		"最近活跃约 2026-02-06 09:59:15 (UTC+08:00)") {
-		t.Fatalf("smallest running idle names the latest activity, got %q", got.Pulse)
+	if got := progress(it, pair, observedCST, nil); got.ActiveAt != "09:59" {
+		t.Fatalf("smallest running idle names the latest activity, got %q", got.ActiveAt)
 	}
 	ceiling := &p.TeamSnapshot{Members: []p.MemberSnapshot{runningMember("lead", "lead", int(maxIdleSeconds))}}
-	if got := progress(it, ceiling, observedCST, nil); !strings.Contains(got.Pulse, "最近活跃约") ||
-		strings.Contains(got.Pulse, "最近进展时间未知") {
-		t.Fatalf("a reading at the Duration ceiling must render, got %q", got.Pulse)
+	if got := progress(it, ceiling, observedCST, nil); got.ActiveAt == "" {
+		t.Fatalf("a reading at the Duration ceiling must render, got %q", got.ActiveAt)
 	}
 }
 
@@ -282,5 +282,76 @@ func TestProgressInvestedTimeFormatting(t *testing.T) {
 	snap.UsedSeconds = 90 * 60
 	if got := progress(it, snap, observedCST, nil); !strings.Contains(got.Pulse, "已投入 90 分钟") {
 		t.Fatalf("invested minutes must render as a plain number, got %q", got.Pulse)
+	}
+}
+
+// TestProgressMembersProjection: the per-member projection keeps every
+// member, but only display-safe facts: whitelisted activity, bounded id and
+// role, known state, non-negative elapsed, and the existing links.
+func TestProgressMembersProjection(t *testing.T) {
+	long := strings.Repeat("w", 200)
+	it := p.Item{
+		Status: "running",
+		Issue:  p.Issue{URL: "https://github.com/ai-daming/clickvibe/issues/617"},
+		PR:     p.PR{URL: "https://github.com/ai-daming/clickvibe/pull/42"},
+	}
+	snap := &p.TeamSnapshot{Members: []p.MemberSnapshot{
+		{ID: "lead", Role: "lead", State: "running", Activity: "go test", ElapsedSeconds: 95},
+		{ID: long, Role: "worker", State: "queued", Activity: "curl https://internal.example.com -H secret", ElapsedSeconds: -7},
+		{ID: "rev", Role: "reviewer", State: "idle"},
+		{ID: "old", Role: "worker", State: "weird", Activity: "not-a-tool --with args", ElapsedSeconds: 30},
+	}}
+	got := progress(it, snap, observedCST, nil)
+	if len(got.Members) != 4 {
+		t.Fatalf("every member must project, got %d", len(got.Members))
+	}
+	first := got.Members[0]
+	if first.Activity != "go test" || first.ElapsedSeconds != 95 || first.State != "running" {
+		t.Fatalf("a clean member passes through: %+v", first)
+	}
+	second := got.Members[1]
+	if second.ID != strings.Repeat("w", 64) {
+		t.Fatalf("an overlong id must clip, got %d runes", len([]rune(second.ID)))
+	}
+	if second.Activity != "" || second.ElapsedSeconds != 0 {
+		t.Fatalf("a non-whitelist activity drops and a negative elapsed zeroes: %+v", second)
+	}
+	if got.Members[2].State != "idle" {
+		t.Fatalf("an idle reviewer keeps its state: %+v", got.Members[2])
+	}
+	last := got.Members[3]
+	if last.State != "stopped" || last.Activity != "" {
+		t.Fatalf("an unknown state reads as ended and an unknown activity drops: %+v", last)
+	}
+	if got.IssueURL != it.Issue.URL || got.PRURL != it.PR.URL {
+		t.Fatalf("existing links must project: %q %q", got.IssueURL, got.PRURL)
+	}
+
+	// Link safety: markdown delimiters and non-https schemes never project.
+	bad := progress(p.Item{Status: "running",
+		Issue: p.Issue{URL: "https://evil.example.com/a(b) [x] \n javascript:alert(1)"},
+	}, nil, observedCST, nil)
+	if bad.IssueURL != "" {
+		t.Fatalf("a link with delimiters or a foreign scheme never projects: %q", bad.IssueURL)
+	}
+	if bad.Members != nil {
+		t.Fatalf("no snapshot means no members: %+v", bad.Members)
+	}
+}
+
+// TestProgressCompactActivityTime: the compact activity time shows the
+// clock time within the observed day and gains the month and day only
+// across a day boundary.
+func TestProgressCompactActivityTime(t *testing.T) {
+	it := p.Item{Status: "running"}
+	snap := &p.TeamSnapshot{Members: []p.MemberSnapshot{runningMember("lead", "lead", 600)}}
+	got := progress(it, snap, observedCST, nil)
+	if got.ActiveAt != "09:50" || strings.Contains(got.Pulse, "UTC") || strings.Contains(got.Pulse, "活跃") {
+		t.Fatalf("same-day activity must render compactly in ActiveAt only: %q / %q", got.ActiveAt, got.Pulse)
+	}
+	cross := time.Date(2026, 2, 6, 0, 30, 0, 0, observedCST.Location())
+	snap = &p.TeamSnapshot{Members: []p.MemberSnapshot{runningMember("lead", "lead", 3600)}}
+	if got := progress(it, snap, cross, nil); got.ActiveAt != "02-05 23:30" {
+		t.Fatalf("cross-day activity must carry the month and day: %q", got.ActiveAt)
 	}
 }
