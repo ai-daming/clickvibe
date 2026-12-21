@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
 	"strconv"
 	"strings"
 	"time"
@@ -233,7 +232,7 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 			// send landed.
 			h.releaseOutbound(key)
 		}
-		log.Printf("intake: 飞书话题通知未确认: %s", errMessage(err, h.secrets))
+		h.logf("intake: 飞书话题通知未确认: %s", errMessage(err, h.secrets))
 		if done {
 			// The completion reply failed, but the topic still deserves its
 			// terminal reaction mark; markDone is itself deduplicated.
@@ -301,7 +300,7 @@ func (h *feishuHub) questionCurrent(ctx context.Context, project, issue, qid str
 	}
 	it, err := h.eng.desk.Item(ctx, project, issue)
 	if err != nil {
-		log.Printf("intake: 飞书 Lead 提问核对未确认，本轮不携带@: %s", errMessage(err, h.secrets))
+		h.logf("intake: 飞书 Lead 提问核对未确认，本轮不携带@: %s", errMessage(err, h.secrets))
 		return false
 	}
 	return it.QuestionID == qid && attentionOpen(it)
@@ -317,7 +316,7 @@ func (h *feishuHub) sendPlainAsk(ctx context.Context, root string, c protocol.Co
 	for m, ch := range replyChunks(plain) {
 		key := fmt.Sprintf("%s/%s/%s/%d", c.Role, root, c.RequestID, m)
 		if err := h.cli.reply(ctx, root, key, ch); err != nil {
-			log.Printf("intake: 飞书话题纯文本重发未确认: %s", errMessage(err, h.secrets))
+			h.logf("intake: 飞书话题纯文本重发未确认: %s", errMessage(err, h.secrets))
 			return delivered, fsOutcomeUnknown(err)
 		}
 		delivered++
@@ -380,7 +379,7 @@ func (h *feishuHub) claimOutbound(key string) bool {
 	h.eng.st.st.Events[k] = eventRecord{At: h.eng.st.now()}
 	if err := h.eng.st.save(); err != nil {
 		delete(h.eng.st.st.Events, k)
-		log.Printf("intake: feishu 通知去重标识未持久化，本次取消: %s", errMessage(err, h.secrets))
+		h.logf("intake: feishu 通知去重标识未持久化，本次取消: %s", errMessage(err, h.secrets))
 		return false
 	}
 	return true
@@ -394,7 +393,7 @@ func (h *feishuHub) releaseOutbound(key string) {
 	defer h.eng.mu.Unlock()
 	delete(h.eng.st.st.Events, fsDedupOut+key)
 	if err := h.eng.st.save(); err != nil {
-		log.Printf("intake: feishu 通知去重标识释放未持久化: %s", errMessage(err, h.secrets))
+		h.logf("intake: feishu 通知去重标识释放未持久化: %s", errMessage(err, h.secrets))
 	}
 }
 
@@ -435,7 +434,7 @@ func (h *feishuHub) ensureAutoRoot(project, issue string, it protocol.Item) stri
 		return h.sendAutoRoot(p, conv, state == rootStart)
 	case rootExpired:
 		if p.Content == "" {
-			log.Printf("intake: feishu 自动开话题请求缺少正文，无法核对原消息，保留待查")
+			h.logf("intake: feishu 自动开话题请求缺少正文，无法核对原消息，保留待查")
 			return ""
 		}
 		return h.reconcileAutoRoot(p)
@@ -461,7 +460,7 @@ func (h *feishuHub) sendAutoRoot(p *fsRootPending, conv *conversation, first boo
 			if e := h.eng.st.save(); e != nil {
 				// The root exists with this id; the in-memory binding keeps the
 				// topic alive until the process exits.
-				log.Printf("intake: feishu 自动开话题绑定未持久化: %s", errMessage(e, h.secrets))
+				h.logf("intake: feishu 自动开话题绑定未持久化: %s", errMessage(e, h.secrets))
 			}
 		}
 		h.eng.mu.Unlock()
@@ -471,7 +470,7 @@ func (h *feishuHub) sendAutoRoot(p *fsRootPending, conv *conversation, first boo
 		// The provider may have anchored the topic — now or on an earlier
 		// attempt: keep the saved request and its uuid, never resend on a
 		// guess. Past the window reconciliation takes over.
-		log.Printf("intake: feishu 自动开话题结果未确认: %s", errMessage(err, h.secrets))
+		h.logf("intake: feishu 自动开话题结果未确认: %s", errMessage(err, h.secrets))
 		return ""
 	}
 	// Definite non-send of the very first attempt: the message never left
@@ -480,11 +479,11 @@ func (h *feishuHub) sendAutoRoot(p *fsRootPending, conv *conversation, first boo
 	if c := h.eng.st.st.Convs[conv.ID]; c != nil {
 		c.RootPending = nil
 		if e := h.eng.st.save(); e != nil {
-			log.Printf("intake: feishu 自动开话题失败记录未持久化: %s", errMessage(e, h.secrets))
+			h.logf("intake: feishu 自动开话题失败记录未持久化: %s", errMessage(e, h.secrets))
 		}
 	}
 	h.eng.mu.Unlock()
-	log.Printf("intake: feishu 自动开话题未送达: %s", errMessage(err, h.secrets))
+	h.logf("intake: feishu 自动开话题未送达: %s", errMessage(err, h.secrets))
 	return ""
 }
 
@@ -497,11 +496,11 @@ func (h *feishuHub) reconcileAutoRoot(p *fsRootPending) string {
 	defer cancel()
 	id, err := h.cli.findChatMessage(ctx, "feishu 自动开话题核对", h.cfg.socketChat, p.Content, p.First.Add(-fsRootWindow))
 	if err != nil {
-		log.Printf("intake: feishu 自动开话题核对失败: %s", errMessage(err, h.secrets))
+		h.logf("intake: feishu 自动开话题核对失败: %s", errMessage(err, h.secrets))
 		return ""
 	}
 	if id == "" {
-		log.Printf("intake: feishu 自动开话题核对未找到原消息，保留待查")
+		h.logf("intake: feishu 自动开话题核对未找到原消息，保留待查")
 		return ""
 	}
 	h.eng.mu.Lock()
@@ -510,7 +509,7 @@ func (h *feishuHub) reconcileAutoRoot(p *fsRootPending) string {
 		if c.Kind == "feishu" && c.Auto && c.RootPending == p {
 			c.Root, c.RootPending = id, nil
 			if e := h.eng.st.save(); e != nil {
-				log.Printf("intake: feishu 自动开话题绑定未持久化: %s", errMessage(e, h.secrets))
+				h.logf("intake: feishu 自动开话题绑定未持久化: %s", errMessage(e, h.secrets))
 			}
 			bound = true
 			break
@@ -561,7 +560,7 @@ func (h *feishuHub) autoRootRequest(project, issue, content string) (*conversati
 	conv.RootPending = p
 	if err := h.eng.st.save(); err != nil {
 		conv.RootPending = nil // nothing was sent; a later notice may try again
-		log.Printf("intake: feishu 自动开话题请求未持久化，首发取消: %s", errMessage(err, h.secrets))
+		h.logf("intake: feishu 自动开话题请求未持久化，首发取消: %s", errMessage(err, h.secrets))
 		return nil, nil, rootExpired
 	}
 	return conv, p, rootStart
@@ -569,7 +568,7 @@ func (h *feishuHub) autoRootRequest(project, issue, content string) (*conversati
 
 func (h *feishuHub) actions(ctx context.Context, root, key string, it protocol.Item, at ...time.Time) {
 	if err := h.sendActions(ctx, root, key, it, at...); err != nil {
-		log.Printf("飞书工单操作卡片未确认送达 %s", errMessage(err, h.secrets))
+		h.logf("飞书工单操作卡片未确认送达 %s", errMessage(err, h.secrets))
 	}
 }
 
@@ -598,7 +597,7 @@ func (e *Engine) notifyWeb(it protocol.Item, c protocol.Comment) {
 		conv.Messages = append(conv.Messages, message{Role: "server", Text: c.Text, At: c.At, RequestID: c.RequestID})
 		trimMessages(conv)
 		if err := e.st.save(); err != nil {
-			log.Printf("Web 工单通知保存失败 %s", errMessage(err, e.secrets))
+			e.logf("Web 工单通知保存失败 %s", errMessage(err, e.secrets))
 		}
 		return
 	}

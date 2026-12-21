@@ -2,7 +2,6 @@ package connector
 
 import (
 	"context"
-	"log"
 	"net/url"
 	"strings"
 
@@ -117,7 +116,7 @@ func (h *feishuHub) updateCard(b cardBind, msgID, eventID string, result cardRes
 	defer cancel()
 
 	if err := h.cli.patchCard(ctx, msgID, result.card()); err != nil {
-		log.Printf("intake: card update: %s", errMessage(err, h.secrets))
+		h.logf("intake: card update: %s", errMessage(err, h.secrets))
 		text := result.title + "。" + result.body
 		if result.link != "" {
 			text += "\n" + result.link

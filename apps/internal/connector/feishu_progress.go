@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
 	"strings"
 	"time"
 
@@ -84,7 +83,7 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		if err := h.eng.st.save(); err != nil {
 			c.ProgressCardID = "" // nothing was sent; a later tick may try again
 			h.eng.mu.Unlock()
-			log.Printf("intake: feishu 进展卡片未持久化，首发取消: %s", errMessage(err, h.secrets))
+			h.logf("intake: feishu 进展卡片未持久化，首发取消: %s", errMessage(err, h.secrets))
 			return
 		}
 	}
@@ -99,7 +98,7 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 			err = failf("feishu 进展卡片首发", "服务返回非法消息号")
 		}
 		if err != nil {
-			log.Printf("intake: feishu 进展卡片首发未确认: %s", errMessage(err, h.secrets))
+			h.logf("intake: feishu 进展卡片首发未确认: %s", errMessage(err, h.secrets))
 			return
 		}
 		h.eng.mu.Lock()
@@ -112,12 +111,12 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 			// The card exists with this id; in-memory updates keep patching
 			// it until the process exits, and the persisted sentinel still
 			// forbids a repost after a restart.
-			log.Printf("intake: feishu 进展卡片消息号未持久化: %s", errMessage(err, h.secrets))
+			h.logf("intake: feishu 进展卡片消息号未持久化: %s", errMessage(err, h.secrets))
 		}
 		return
 	}
 	if err := h.cli.patchCard(ctx, cardID, progressCard(issue, s)); err != nil {
-		log.Printf("intake: feishu 进展卡片更新未确认: %s", errMessage(err, h.secrets))
+		h.logf("intake: feishu 进展卡片更新未确认: %s", errMessage(err, h.secrets))
 		h.markProgress(cid, s, now, true)
 		return
 	}

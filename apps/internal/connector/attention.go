@@ -1,7 +1,6 @@
 package connector
 
 import (
-	"log"
 	"regexp"
 	"strings"
 	"time"
@@ -284,7 +283,7 @@ func (h *feishuHub) attentionCardLocked(conv *conversation, item protocol.Item, 
 		conv.attentionRecordLocked(notice, stamp)
 		if err := h.eng.st.save(); err != nil {
 			conv.restoreAttentionLocked(prev)
-			log.Printf("intake: feishu 人工介入提醒事件未持久化，本轮不重复@: %s", errMessage(err, h.secrets))
+			h.logf("intake: feishu 人工介入提醒事件未持久化，本轮不重复@: %s", errMessage(err, h.secrets))
 		}
 		return nil, false, attentionSnapshot{}
 	}
@@ -296,7 +295,7 @@ func (h *feishuHub) attentionCardLocked(conv *conversation, item protocol.Item, 
 		// the same round. The notice still goes out, silently, so the
 		// ordinary status text and its actions are never lost.
 		conv.restoreAttentionLocked(prev)
-		log.Printf("intake: feishu 人工介入提醒记录未持久化，本轮不携带@: %s", errMessage(err, h.secrets))
+		h.logf("intake: feishu 人工介入提醒记录未持久化，本轮不携带@: %s", errMessage(err, h.secrets))
 		return nil, false, attentionSnapshot{}
 	}
 	return ids, true, prev
@@ -343,7 +342,7 @@ func (h *feishuHub) attentionAskWithSnapshotLocked(root, project, issue, qid str
 	conv.AttentionAt = qid
 	if err := h.eng.st.save(); err != nil {
 		conv.restoreAttentionLocked(prev)
-		log.Printf("intake: feishu 人工介入提醒记录未持久化，本轮不携带@: %s", errMessage(err, h.secrets))
+		h.logf("intake: feishu 人工介入提醒记录未持久化，本轮不携带@: %s", errMessage(err, h.secrets))
 		return nil, "", "", attentionSnapshot{}, false
 	}
 	return ids, conv.ID, tok, prev, true
@@ -358,7 +357,7 @@ func (h *feishuHub) rollbackAttention(convID, tok string) {
 	if c := h.eng.st.st.Convs[convID]; c != nil && c.Attention == tok {
 		c.Attention, c.AttentionAt = "", ""
 		if err := h.eng.st.save(); err != nil {
-			log.Printf("intake: feishu 人工介入提醒回退未持久化: %s", errMessage(err, h.secrets))
+			h.logf("intake: feishu 人工介入提醒回退未持久化: %s", errMessage(err, h.secrets))
 		}
 	}
 }
@@ -376,7 +375,7 @@ func (h *feishuHub) rollbackAttentionSnapshot(convID string, prev attentionSnaps
 	}
 	c.restoreAttentionLocked(prev)
 	if err := h.eng.st.save(); err != nil {
-		log.Printf("intake: feishu 人工介入提醒回退未持久化: %s", errMessage(err, h.secrets))
+		h.logf("intake: feishu 人工介入提醒回退未持久化: %s", errMessage(err, h.secrets))
 	}
 }
 
@@ -434,7 +433,7 @@ func (h *feishuHub) observeAttention(root, project, issue string, it protocol.It
 			c.Attention, c.AttentionAt = "", ""
 			if err := h.eng.st.save(); err != nil {
 				c.restoreAttentionLocked(prev)
-				log.Printf("intake: feishu 人工介入提醒清除未持久化: %s", errMessage(err, h.secrets))
+				h.logf("intake: feishu 人工介入提醒清除未持久化: %s", errMessage(err, h.secrets))
 			}
 		}
 		return
@@ -459,9 +458,9 @@ func (h *feishuHub) observeAttention(root, project, issue string, it protocol.It
 	if err := h.eng.st.save(); err != nil {
 		c.restoreAttentionLocked(prev)
 		if retired {
-			log.Printf("intake: feishu 人工介入提醒清除未持久化: %s", errMessage(err, h.secrets))
+			h.logf("intake: feishu 人工介入提醒清除未持久化: %s", errMessage(err, h.secrets))
 		} else {
-			log.Printf("intake: feishu 人工介入提醒记录未持久化: %s", errMessage(err, h.secrets))
+			h.logf("intake: feishu 人工介入提醒记录未持久化: %s", errMessage(err, h.secrets))
 		}
 	}
 }

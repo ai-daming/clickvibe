@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -381,7 +380,7 @@ func (h *feishuHub) handleCardAction(ev *larkcallback.CardActionTriggerEvent) *l
 	// redelivery and any replay reusing the same card can never execute twice.
 	first, err := h.eng.acceptLocked(nil, hd.EventID, fsDedupMid+msgID)
 	if err != nil {
-		log.Printf("intake: card dedup persist: %s", errMessage(err, h.secrets))
+		h.logf("intake: card dedup persist: %s", errMessage(err, h.secrets))
 		return cardToast("error", "卡片回调暂时无法处理，请稍后重试")
 	}
 	if !first {
@@ -530,7 +529,7 @@ func (h *feishuHub) cardNotice(root, eventID, text string) {
 	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
 	defer cancel()
 	if err := h.cli.reply(ctx, root, "cardres-"+eventID, text); err != nil {
-		log.Printf("intake: card result notice: %s", errMessage(err, h.secrets))
+		h.logf("intake: card result notice: %s", errMessage(err, h.secrets))
 	}
 }
 

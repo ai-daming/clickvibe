@@ -4,6 +4,7 @@ go 1.27.4
 
 require (
 	github.com/gitsocial-org/gitsocial v0.32.1-0.20261216215847-8e485afcaae8
+	github.com/klauspost/compress v1.18.0
 	github.com/larksuite/oapi-sdk-go/v3 v3.14.0
 	golang.org/x/net v0.43.0
 )

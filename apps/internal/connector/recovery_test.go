@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"log"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -15,7 +16,7 @@ func TestAcknowledgedWebhookSurvivesQueueRestart(t *testing.T) {
 		}
 		return e
 	}
-	h := &feishuHub{eng: open(), cfg: cfg.Feishu, queue: make(chan fsJob, 2)}
+	h := &feishuHub{eng: open(), cfg: cfg.Feishu, queue: make(chan fsJob, 2), logf: log.Printf}
 	send := func() {
 		req := httptest.NewRequest("POST", "/feishu/webhook", strings.NewReader(fsMsgBody("e-one", "om-one", "", "oc-test", "p2p", "user", fsOIDA, "需求")))
 		req.Header.Set("Content-Type", "application/json")

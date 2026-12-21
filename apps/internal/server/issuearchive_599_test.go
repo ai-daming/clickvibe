@@ -309,24 +309,27 @@ func TestCompactionSummaryAndModelMetadata(t *testing.T) {
 		t.Fatalf("summary author: %+v", sum)
 	}
 
-	// Model rounds survive for #589 collaboration counting, their bodies
-	// do not, and the original fingerprints still dedupe a replay.
+	// Model rounds survive with their bodies and metadata (#636 keeps
+	// originals permanently), and the original fingerprints still dedupe
+	// a replay.
 	logs, err = s.Logs(t.Context(), "demo", "opaque")
 	if err != nil {
 		t.Fatal(err)
 	}
+	bodies := 0
 	for _, e := range logs {
 		if e.Kind == "model_in" || e.Kind == "model_out" {
-			if e.Text != "" {
-				t.Fatalf("compaction kept a model body: %q", e.Text)
+			if e.Text == "" {
+				t.Fatalf("compaction stripped a model body: %+v", e)
 			}
 			if e.Session == "" || e.To == "" {
 				t.Fatalf("compaction dropped model metadata: %+v", e)
 			}
+			bodies++
 		}
-		if e.Kind == "talk" {
-			t.Fatal("compaction kept plain talk")
-		}
+	}
+	if bodies != 2 {
+		t.Fatalf("model rounds kept: %d", bodies)
 	}
 	if err := s.Log(t.Context(), j.Claim, p.Event{ID: "m1", Agent: "w", Role: "worker", Kind: "model_in", To: "1/2", Text: "secret prompt body", Session: p.RunSession(j.Claim)}); err != nil {
 		t.Fatalf("replay of original model_in after compaction: %v", err)
@@ -717,7 +720,9 @@ func TestArchiveModelMetadataFingerprintGuard(t *testing.T) {
 	}
 	s.now = func() time.Time { return base.Add(211 * 24 * time.Hour) }
 	s.sweepIssueArchives(context.Background())
-	if st := s.IssueArchiveStatus("demo", "opaque"); st.Phase != "compacted" {
+	// #636: the summary is written once per cycle; the header stays
+	// "compressed" — "compacted" names only pre-#636 reduced packages.
+	if st := s.IssueArchiveStatus("demo", "opaque"); st.Phase != "compressed" {
 		t.Fatalf("compaction: %+v", st)
 	}
 	if err := s.Log(t.Context(), j.Claim, p.Event{ID: "m2", Agent: "w", Role: "worker", Kind: "model_out", To: "2/2", Text: "late model output", Session: p.RunSession(j.Claim)}); err != nil {
@@ -733,9 +738,14 @@ func TestArchiveModelMetadataFingerprintGuard(t *testing.T) {
 		if e.Kind == "model_out" {
 			m2 = e
 		}
-		if (e.Kind == "model_in" || e.Kind == "model_out") && e.Text != "" {
-			t.Fatalf("model body reappeared after compaction: %+v", e)
+		// #636: compaction keeps every original — a late model round's
+		// body stays queryable for good, never stripped by age.
+		if (e.Kind == "model_in" || e.Kind == "model_out") && e.Text == "" {
+			t.Fatalf("compaction stripped a model body: %+v", e)
 		}
+	}
+	if m2.Text != "late model output" {
+		t.Fatalf("late model round lost its body: %+v", m2)
 	}
 	if m2.Session == "" || m2.To != "2/2" {
 		t.Fatalf("late model round lost its collaboration metadata: %+v", m2)

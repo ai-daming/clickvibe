@@ -209,6 +209,7 @@ type team struct {
 	unrecorded bool              // a conclusion this claim made failed to reach the Server
 	evSeq      int
 	logErr     error
+	originals  map[string]string // digests of beyond-limit model originals this team already logged -> event ID
 
 	wctx   context.Context
 	cancel context.CancelFunc
