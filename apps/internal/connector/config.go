@@ -1,11 +1,13 @@
 package connector
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
 )
 
@@ -64,7 +66,14 @@ type Config struct {
 	Intake   Endpoint
 	Token    string
 	Registry *intakeapi.Registry
+	// discussFn, when set, replaces the HTTP /v1/discuss call. Tests use it
+	// to exercise the engine's round handling without a model; production
+	// code never sets it.
+	discussFn discussFunc
 }
+
+// discussFunc is the signature of the intake discuss call.
+type discussFunc func(context.Context, dialog.Request) (dialog.Response, error)
 
 func (c Config) timeout() time.Duration {
 	if c.Intake.Timeout <= 0 {

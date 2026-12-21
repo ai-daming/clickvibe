@@ -136,6 +136,9 @@ func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text str
 	defer func() { c.busy = false }()
 	q := dialog.Request{Pending: current(c)}
 	c.Confirmable = 0
+	// Any new user message invalidates a previous round's「开始开发」
+	// button before the round runs.
+	c.DevRound = ""
 	c.UpdatedAt = e.st.now()
 	// 追加消息是真正的重新激活，归档标记随之清除；仅查看不清。
 	c.ArchivedAt = time.Time{}
@@ -157,6 +160,12 @@ func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text str
 	}
 	if turn.Draft != nil {
 		version = turn.Draft.Version
+	}
+	if turn.ReadyToDevelop {
+		// Bind the button to exactly this round; the next user message
+		// clears it again.
+		c.DevRound = rand.Text()
+		turn.DevRound = c.DevRound
 	}
 	c.UpdatedAt = e.st.now()
 	c.Messages = append(c.Messages, message{Role: role, At: c.UpdatedAt, Text: turn.Reply, DraftVersion: version, Attachments: turn.Attachments})
@@ -357,6 +366,11 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		return Turn{}, createErr
 	}
 	turn := Turn{ConversationID: c.ID}
+	if issue.ID == "" {
+		// The lightweight convergence marker travels on every round that
+		// did not create an issue; talkLocked turns it into a round token.
+		turn.ReadyToDevelop = result.Ready
+	}
 	if issue.ID != "" {
 		turn.Item, turn.Reply = &item, item.Created()
 		if err != nil {
@@ -442,6 +456,9 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 }
 
 func (cfg Config) discuss(ctx context.Context, q dialog.Request) (dialog.Response, error) {
+	if cfg.discussFn != nil {
+		return cfg.discussFn(ctx, q)
+	}
 	var result dialog.Response
 	b, err := json.Marshal(q)
 	if err != nil {

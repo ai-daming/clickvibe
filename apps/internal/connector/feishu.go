@@ -396,6 +396,21 @@ func (h *feishuHub) process(job fsJob) {
 		}
 		h.actions(ctx, root, "feishu-"+job.MsgID, *turn.Item)
 	}
+	// A converged discussion round adds the round-bound「开始开发」card;
+	// the token on it is the only one the engine will still accept.
+	if err == nil && turn.Item == nil && turn.DevRound != "" {
+		root := job.Root
+		if job.Kind == fsChatP2P {
+			h.eng.mu.Lock()
+			if c := h.eng.st.st.Convs[turn.ConversationID]; c != nil {
+				root = c.Root
+			}
+			h.eng.mu.Unlock()
+		}
+		if _, err := h.cli.sendCard(ctx, root, "feishu-"+job.MsgID+"-start", h.startCard(root, turn.DevRound)); err != nil {
+			log.Printf("intake: feishu 开始开发卡片发送失败：%s", errMessage(err, h.secrets))
+		}
+	}
 	for i, a := range turn.Attachments {
 		b, err := h.eng.readFile(a)
 		key := "feishu-" + job.MsgID + "-material-" + strconv.Itoa(i)

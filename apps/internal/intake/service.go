@@ -52,7 +52,7 @@ func Handler(cfg Config, token string) http.Handler {
 		var q dialog.Request
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<20))
 		decoder.DisallowUnknownFields()
-		if decoder.Decode(&q) != nil || decoder.Decode(new(any)) != io.EOF || q.Scope == "" || q.Project == "" || q.NextVersion < 1 || q.Confirm && q.Pending == nil || !q.Confirm && len(q.Messages) == 0 {
+		if decoder.Decode(&q) != nil || decoder.Decode(new(any)) != io.EOF || q.Scope == "" || q.Project == "" || q.NextVersion < 1 || q.Confirm && q.Pending == nil || q.Confirm && q.Start || !q.Confirm && len(q.Messages) == 0 {
 			w.WriteHeader(400)
 			return
 		}
@@ -109,7 +109,7 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	}
 	last := len(q.Messages) - 1
 	cur := q.Messages[last]
-	actions := &chatActions{pending: q.Pending}
+	actions := &chatActions{pending: q.Pending, authorized: q.Start}
 	prompt := buildPrompt(q.Project, items, q.Messages[:last], cur.Text, cur.Attachments, issueContract) + actions.context()
 	media := &materialTurn{inputs: map[string]Attachment{}, limit: dialog.WebMaterialBytes, readFile: func(a Attachment) ([]byte, error) { return desk.Material(ctx, a.ID) }}
 	if q.Feishu {
@@ -134,6 +134,7 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	switch {
 	case strings.TrimSpace(out.Question) != "":
 		result.Question = strings.TrimSpace(out.Question)
+		result.Ready = out.Ready
 	case actions.request.Action == "reuse":
 		result.Reuse = actions.request.Issue
 	case actions.request.Action == "confirm":

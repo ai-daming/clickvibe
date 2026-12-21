@@ -25,6 +25,9 @@ type chatActions struct {
 	// finished flips once the model run has ended; later tool calls are
 	// refused inside the lock instead of mutating the finished round.
 	finished bool
+	// authorized marks an explicit "开始开发" button click on this round;
+	// the click replaces the natural-language authorization re-check.
+	authorized bool
 }
 
 func (a *chatActions) context() string {

@@ -80,6 +80,7 @@ func New(desk protocol.Desk, cfg Config) (*Handler, error) {
 	mux.HandleFunc("GET /api/conversations/{id}/materials/{mid}", h.api(h.material))
 	mux.HandleFunc("POST /api/conversations/talk", h.api(h.talk))
 	mux.HandleFunc("POST /api/conversations/confirm", h.api(h.confirm))
+	mux.HandleFunc("POST /api/conversations/start", h.api(h.start))
 	mux.HandleFunc("GET /api/issues/discussion", h.api(h.discussion))
 	mux.HandleFunc("POST /api/issues/body", h.api(h.bodyDecision))
 	mux.HandleFunc("POST /api/actions", h.api(h.actions))
@@ -411,6 +412,33 @@ func (h *Handler) talk(w http.ResponseWriter, r *http.Request, user string) {
 		Text:           req.Text,
 		Attachments:    append(atts, files...),
 	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, turn)
+}
+
+// startRequest is one explicit「开始开发」button click: the round token
+// binds the click to the exact discussion round the button was shown for.
+type startRequest struct {
+	ConversationID string `json:"conversation_id"`
+	Round          string `json:"round"`
+}
+
+func (h *Handler) start(w http.ResponseWriter, r *http.Request, user string) {
+	var req startRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	if strings.TrimSpace(req.ConversationID) == "" || strings.TrimSpace(req.Round) == "" {
+		writeErr(w, failStatus(400, "input", "缺少会话或按钮标识"))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), h.eng.cfg.timeout()+10*time.Second)
+	defer cancel()
+	turn, err := h.eng.StartDevelopment(ctx, user, strings.TrimSpace(req.ConversationID), strings.TrimSpace(req.Round))
 	if err != nil {
 		writeErr(w, err)
 		return

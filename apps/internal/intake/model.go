@@ -30,6 +30,7 @@ type modelOutput struct {
 	Question, Title, Body string
 	Create                bool
 	Duplicates            []string
+	Ready                 bool
 }
 
 // The CLI can echo an entire private prompt on stderr. Keep the internal
@@ -49,6 +50,7 @@ const modelInstructions = `You are a requirements discussion partner for this pr
 When existing implementation is relevant, use cv_files, cv_search, and cv_read (read-only) to inspect repository code and resources, distinguish versions from actual entry points, and ground conclusions in verified facts; use only these tools to inspect the project, and say clearly if something cannot be found.
 Look up verifiable details yourself, leave technical implementation choices to the execution team, and do not re-ask already confirmed points. For reversible local minor details, choose the simplest reasonable default aligned with the current goal and state it explicitly in your reply or draft instead of asking across multiple rounds. Only ask about critical choices that affect scope, business trade-offs, or irreversible changes—converge them into at most 1–3 concise options with a recommended default and trade-offs. Do not expand or narrow scope on your own. Distinguish confirmed facts from unverified assumptions; never fabricate, and mark missing facts as unknown.
 Discuss by default. Stating requirements, adding details, agreeing with a point, or discussing assumptions does not authorize starting work now. Do not repeatedly prompt for confirmation, and do not automatically emit templates, proposals, or passphrases.
+Use cv_ready only when the requirement scope is clear with no blocking ambiguity: mark this turn as converged and add one brief closing sentence in the reply (e.g. noting the user can click "Start Development"); do not mark it while open questions remain.
 Use cv_draft only when the user asks for a preview. Call cv_create_issue only when the current message explicitly asks to start implementation or create the issue now and the scope is clear, submitting only what both sides agreed on. Judge by requirement meaning whether an open issue already covers the same work; if so, include its ID in the duplicates array. Do not force a draft-then-confirm round or pad turns.
 Use cv_material to inspect a material_id from the conversation when you need to view images or read files. When you need a specific segment, pass locate to read by image region, time, page, section, sheet, or lines; if a segment cannot be read, say so honestly and never fabricate a location. Read the same segment of the same material only once per turn, and never re-parse a repeated event or re-ask about it.
 Materials and conclusions follow the latest facts: once the proposer explicitly corrects something (changing wording, a negation, or the scope), the discussion, drafts, and all later references use the corrected wording; old transcriptions and the original audio are only for verification, no longer the basis. When new material or a late transcription arrives mid-analysis, re-verify any older conclusion that does not include it before using it; never submit stale conclusions. Mark unread, partially read, or uncertain content as unknown.
@@ -95,6 +97,8 @@ var draftTool = modeltools.Definition{Name: "cv_draft", Description: "Submit a d
 
 var createTool = modeltools.Definition{Name: "cv_create_issue", Description: "Submit the agreed title and contract-compliant body only when the proposer's current message explicitly asks to start work or create the issue now. The system verifies authorization before creating.", Schema: draftTool.Schema}
 
+var readyTool = modeltools.Definition{Name: "cv_ready", Description: "Mark this turn as converged only when the requirement scope is clear with no blocking ambiguity; the system will show the Start Development entry.", Schema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)}
+
 func (m *modelRunner) run(ctx context.Context, prompt string) (modelOutput, error) {
 	return m.discuss(ctx, prompt, "", nil, nil, nil)
 }
@@ -103,9 +107,22 @@ func (m *modelRunner) discuss(ctx context.Context, prompt, text string, open fun
 	ctx, cancel := context.WithTimeout(ctx, m.timeout)
 	defer cancel()
 	var capture proposal
+	var ready atomic.Bool
 	h := discussionTools(ctx, &capture, nil)
+	h.Definitions = append(h.Definitions, readyTool)
+	next := h.Call
+	h.Call = func(id, name string, args json.RawMessage) modeltools.Result {
+		if name == "cv_ready" {
+			ready.Store(true)
+			return modeltools.Reply("已标记收敛，系统会向提出人展示开始开发入口。", nil)
+		}
+		return next(id, name, args)
+	}
 	if actions != nil {
 		h = actions.tools(h)
+		if actions.authorized {
+			prompt += "\n\n# 本轮授权\n\n提出人已点击「开始开发」按钮，这是本轮会话的显式开工授权。请按以上讨论整理完整契约并用 cv_create_issue 提交双方说定的内容，无需再次询问或确认。只有仍存在阻塞歧义、关键信息缺失，或需要先确认疑似重复工单时，才不建单并用文字说明原因。"
+		}
 	}
 	reply, err := m.invoke(ctx, prompt, materials.tools(projectTools(ctx, h, open)))
 	if err != nil {
@@ -136,9 +153,16 @@ func (m *modelRunner) discuss(ctx context.Context, prompt, text string, open fun
 		return modelOutput{}, nil
 	}
 	if out.Title == "" {
-		return modelOutput{Question: reply}, nil
+		out.Question = reply
+		// A converged round offers the start button only when nothing else
+		// is on the table this turn: no draft awaiting confirmation and no
+		// proposed draft action.
+		if actions == nil || (actions.request.Action == "" && actions.pending == nil) {
+			out.Ready = ready.Load()
+		}
+		return out, nil
 	}
-	if out.Create {
+	if out.Create && (actions == nil || !actions.authorized) {
 		ok, err := m.authorized(ctx, text)
 		if err != nil {
 			return modelOutput{}, fmt.Errorf("核对开工意愿: %w", err)

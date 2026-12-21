@@ -66,9 +66,16 @@ type conversation struct {
 	progFailed bool                     `json:"-"`
 	// Confirmable is the one draft version a new user message has not yet
 	// invalidated; 0 means no confirmable draft. busy is runtime-only.
-	Confirmable int           `json:"confirmable"`
-	busy        bool          `json:"-"`
-	confirming  chan struct{} `json:"-"`
+	Confirmable int `json:"confirmable"`
+	// DevRound is the still-valid「开始开发」button token for the latest
+	// discussion round; empty means no button. It binds the explicit
+	// start-development authorization to one round: any later user message
+	// clears it, and only a matching token may start the authorized
+	// contract round. Persisted so a restart cannot resurrect an expired
+	// button; absent in older state files reads as none.
+	DevRound   string        `json:"dev_round,omitempty"`
+	busy       bool          `json:"-"`
+	confirming chan struct{} `json:"-"`
 	// roundDone closes when the in-flight analysis round finishes
 	// (runtime-only); queued messages wait on it before running their own round.
 	roundDone chan struct{} `json:"-"`
