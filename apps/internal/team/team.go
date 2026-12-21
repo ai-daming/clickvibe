@@ -114,20 +114,22 @@ type operation struct {
 }
 
 type member struct {
-	id, role string
-	task     string
-	progress []string
-	deleg    int               // this member's delegation round within the run, 1-based; 0 = no delegation (Lead, reviewers)
-	archived map[string]string // last published digest by shared filename
-	argv     []string
-	prof     *specialist // professional definition snapshot bound at creation
-	stopped  bool        // withdrawn by the Lead; its inbox is closed
-	running  bool        // inside a formal model session, past the capacity wait
-	wt       string
-	start    string // real base of the member's worktree
-	hist     []string
-	histGen  int // bumped on every context rotation; a finishing call with an older generation never writes back
-	stop     context.CancelFunc
+	id, role        string
+	task            string
+	progress        []string
+	deleg           int               // this member's delegation round within the run, 1-based; 0 = no delegation (Lead, reviewers)
+	archived        map[string]string // last published digest by shared filename
+	argv            []string
+	prof            *specialist // professional definition snapshot bound at creation
+	stopped         bool        // withdrawn by the Lead; its inbox is closed
+	running         bool        // inside a formal model session, past the capacity wait
+	wt              string
+	start           string // real base of the member's worktree
+	hist            []string
+	histGen         int  // bumped on every context rotation; a finishing call with an older generation never writes back
+	launchSeq       int  // this member's actual CLI launches across the run, 1-based; guarded by t.mu
+	sessionNoteDone bool // the no-session persistence note was already logged once (t.mu)
+	stop            context.CancelFunc
 	// kind is the organizational role the Lead invited this reviewer with
 	// (empty delivery, specialist, consult), mustObject binds an
 	// object-only review: every formal handoff of that review must name
@@ -210,6 +212,7 @@ type team struct {
 	evSeq      int
 	logErr     error
 	originals  map[string]string // digests of beyond-limit model originals this team already logged -> event ID
+	launch     LaunchJournal     // per-CLI-launch journal; nil keeps the run silent about launches
 
 	wctx   context.Context
 	cancel context.CancelFunc
@@ -235,10 +238,20 @@ type team struct {
 	reserved bool // this run reserved the publication branch at t.oldRef; only then may cleanup drop it
 }
 
+// RunOption adjusts one Run's process-local wiring without changing the
+// job's serializable facts.
+type RunOption func(*team)
+
+// WithLaunchJournal attaches the per-CLI-launch journal to the run. A nil
+// journal keeps the run silent about launches, exactly like before.
+func WithLaunchJournal(j LaunchJournal) RunOption {
+	return func(t *team) { t.launch = j }
+}
+
 // Run executes one job with a fresh team. dir is private scratch space; the
 // parent retains the process across hot upgrades, so Run leaves no state
 // behind beyond the published branch and the sink log.
-func Run(parent context.Context, job protocol.Job, models protocol.Models, dir string, sink protocol.Sink) (res protocol.Result, err error) {
+func Run(parent context.Context, job protocol.Job, models protocol.Models, dir string, sink protocol.Sink, opts ...RunOption) (res protocol.Result, err error) {
 	if sink == nil {
 		return protocol.Result{}, fmt.Errorf("team: nil sink")
 	}
@@ -275,6 +288,11 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		busy: map[string]bool{}, res: map[string]*workResult{},
 		skills: map[string][]skill{}, specs: map[string]boundWorker{}, rspecs: map[string]boundWorker{},
 		wake: make(chan struct{}, 1),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(t)
+		}
 	}
 	// Freeze the unattended-run hard-stop thresholds once for this run: the
 	// safe defaults, the node-level configuration and the project's
@@ -1900,6 +1918,7 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	for i, candArgv := range ready {
 		cctx, cancel := context.WithTimeout(ctx, timeout)
 		session := newSession(cctx, t, m, reply)
+		session.attempt = i + 1
 		// The tick snapshot samples this live round under mu, and the size of
 		// the prompt it actually runs with is the member's context occupancy.
 		// The clear runs on every attempt so no finished round ever reads as live.
@@ -1932,6 +1951,11 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		if logErr := t.logModel(ctx, m.id, m.role, "model_out", stdout); logErr != nil {
 			return operation{}, logErr
 		}
+		// The launch record closes on every path below: every actual CLI
+		// launch ends named — success, failover to the next candidate, a
+		// round timeout, a watchdog kill, an external revoke or an error.
+		outcome, cause := classifyLaunchOutcome(err, timedOut, watchCause, i+1 < len(ready), ctx.Err() != nil)
+		t.finishLaunch(session.launch, outcome, cause, stdout, session.used)
 		if err != nil {
 			if watchCause != "" {
 				return operation{}, fmt.Errorf("phase model-call: %s", watchCause)
