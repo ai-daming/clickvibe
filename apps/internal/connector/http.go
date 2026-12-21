@@ -506,6 +506,9 @@ type actionRequest struct {
 	// only executed when it exactly matches the current desk head.
 	ExpectedStatus string `json:"expected_status"`
 	Head           string `json:"head"`
+	// RequestID is the console-generated correlation id for this one
+	// manual operation; absent means the connector assigns a fresh one.
+	RequestID string `json:"request_id"`
 }
 
 // bodyDecision is the explicit Web entry for the original proposer's body
@@ -520,6 +523,8 @@ type bodyDecisionRequest struct {
 	// that exact proposal.
 	Digest string `json:"digest"`
 	Text   string `json:"text"`
+	// RequestID is the console-generated correlation id for this decision.
+	RequestID string `json:"request_id"`
 }
 
 func (h *Handler) bodyDecision(w http.ResponseWriter, r *http.Request, user string) {
@@ -534,7 +539,7 @@ func (h *Handler) bodyDecision(w http.ResponseWriter, r *http.Request, user stri
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), h.eng.cfg.timeout()+10*time.Second)
 	defer cancel()
-	if err := h.eng.DecideBody(ctx, user, req.Project, req.Issue, *req.Accept, strings.TrimSpace(req.Digest), req.Text); err != nil {
+	if err := h.eng.DecideBodyWithRequest(ctx, user, req.Project, req.Issue, *req.Accept, strings.TrimSpace(req.Digest), req.Text, strings.TrimSpace(req.RequestID)); err != nil {
 		writeErr(w, err)
 		return
 	}
@@ -544,29 +549,45 @@ func (h *Handler) bodyDecision(w http.ResponseWriter, r *http.Request, user stri
 // actions performs one desk action. Approve requires the head the user saw
 // to still be the desk's actual candidate head; any mismatch is rejected
 // before desk.Act runs.
-func (h *Handler) actions(w http.ResponseWriter, r *http.Request, _ string) {
+func (h *Handler) actions(w http.ResponseWriter, r *http.Request, user string) {
 	var req actionRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, err)
 		return
 	}
+	requestID := strings.TrimSpace(req.RequestID)
+	if requestID == "" {
+		requestID = newManualRequestID()
+	}
 	a := protocol.Action{
 		Project: strings.TrimSpace(req.Project),
 		Issue:   strings.TrimSpace(req.Issue),
 		Action:  strings.TrimSpace(req.Action),
-		Text:    req.Text, ExpectedStatus: req.ExpectedStatus, Head: req.Head,
+		Text:    req.Text, ExpectedStatus: req.ExpectedStatus,
+		RequestID: requestID, Source: "web", Actor: user,
 	}
 	if a.Action == "approve" {
+		seen := strings.TrimSpace(req.Head)
+		a.Head = seen
 		item, err := h.eng.ResolveApprove(r.Context(), a.Project, a.Issue)
 		if err != nil {
+			recordManualAudit(r.Context(), h.eng.desk,
+				manualAuditEvent(a, "rejected", errMessage(err, h.eng.secrets), "批准未执行"),
+				h.eng.secrets, h.eng.logf)
 			writeErr(w, err)
 			return
 		}
-		if strings.TrimSpace(req.Head) != item.PR.Head {
-			writeErr(w, failStatus(409, "approve", "提交的 head 与当前候选不一致（候选 %s），请刷新后重试", clipRunes(item.PR.Head, 12)))
+		if seen != item.PR.Head {
+			conflict := failStatus(409, "approve", "提交的 head 与当前候选不一致（候选 %s），请刷新后重试", clipRunes(item.PR.Head, 12))
+			recordManualAudit(r.Context(), h.eng.desk,
+				manualAuditEvent(a, "rejected", errMessage(conflict, h.eng.secrets), "当前候选 "+item.PR.Head+"；未写入"),
+				h.eng.secrets, h.eng.logf)
+			writeErr(w, conflict)
 			return
 		}
 		a.Head = item.PR.Head
+	} else {
+		a.Head = strings.TrimSpace(req.Head)
 	}
 	if err := h.eng.Act(r.Context(), a); err != nil {
 		writeErr(w, err)

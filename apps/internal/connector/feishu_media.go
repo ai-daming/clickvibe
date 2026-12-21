@@ -375,22 +375,33 @@ func fsCDAckFilename(header string) string {
 // in-thread reply on the original topic referencing the uploaded key.
 // Single attempt per HTTP operation; no retries.
 func (c *fsClient) sendMedia(ctx context.Context, root, key, name, mimeType string, data []byte) error {
+	_, _, err := c.sendMediaReceipt(ctx, root, key, name, mimeType, data)
+	return err
+}
+
+// sendMediaReceipt is sendMedia plus the platform receipts #638 preserves:
+// the uploaded resource key (when the upload succeeded) and the reply's
+// echoed message id (when the provider returned one). A transport/HTTP/body
+// failure after a request may have reached the provider is an unknown
+// outcome, never a definite non-send; the wrapper above keeps the original
+// error surface for existing callers.
+func (c *fsClient) sendMediaReceipt(ctx context.Context, root, key, name, mimeType string, data []byte) (uploadKey, messageID string, err error) {
 	const phase = "feishu sendMedia"
 	if !validResourceSegment(root) {
-		return failf(phase, "非法的消息 ID")
+		return "", "", failf(phase, "非法的消息 ID")
 	}
 	if key == "" {
-		return failf(phase, "缺少回复去重标识")
+		return "", "", failf(phase, "缺少回复去重标识")
 	}
 	if len(data) == 0 {
-		return failf(phase, "空的媒体内容")
+		return "", "", failf(phase, "空的媒体内容")
 	}
 	if len(data) > fsMediaMaxBytes {
-		return failf(phase, "媒体超过大小限制")
+		return "", "", failf(phase, "媒体超过大小限制")
 	}
 	name = fsSanitizeName(name)
 	if len(name) > 255 {
-		return failf(phase, "附件名超过长度限制")
+		return "", "", failf(phase, "附件名超过长度限制")
 	}
 	if name == "" {
 		name = "file"
@@ -406,7 +417,7 @@ func (c *fsClient) sendMedia(ctx context.Context, root, key, name, mimeType stri
 
 	tok, err := c.accessToken(ctx)
 	if err != nil {
-		return err
+		return "", "", err
 	}
 
 	// Upload: multipart image or file, mirroring the production bridge.
@@ -417,33 +428,33 @@ func (c *fsClient) sendMedia(ctx context.Context, root, key, name, mimeType stri
 	keyField := "image_key"
 	if isImage {
 		if err := mw.WriteField("image_type", "message"); err != nil {
-			return failf(phase, "编码表单失败")
+			return "", "", failf(phase, "编码表单失败")
 		}
 	} else {
 		uploadPath = "/open-apis/im/v1/files"
 		field = "file"
 		keyField = "file_key"
 		if err := mw.WriteField("file_type", "stream"); err != nil {
-			return failf(phase, "编码表单失败")
+			return "", "", failf(phase, "编码表单失败")
 		}
 		if err := mw.WriteField("file_name", name); err != nil {
-			return failf(phase, "编码表单失败")
+			return "", "", failf(phase, "编码表单失败")
 		}
 	}
 	part, err := mw.CreateFormFile(field, name)
 	if err != nil {
-		return failf(phase, "编码表单失败")
+		return "", "", failf(phase, "编码表单失败")
 	}
 	if _, err := part.Write(data); err != nil {
-		return failf(phase, "编码表单失败")
+		return "", "", failf(phase, "编码表单失败")
 	}
 	if err := mw.Close(); err != nil {
-		return failf(phase, "编码表单失败")
+		return "", "", failf(phase, "编码表单失败")
 	}
 
-	uploadKey, err := c.fsUpload(ctx, tok, uploadPath, keyField, mw.FormDataContentType(), buf.Bytes())
+	uploadKey, err = c.fsUpload(ctx, tok, uploadPath, keyField, mw.FormDataContentType(), buf.Bytes())
 	if err != nil {
-		return err
+		return "", "", err
 	}
 
 	// Reply on the original topic referencing the uploaded key. The content
@@ -462,32 +473,35 @@ func (c *fsClient) sendMedia(ctx context.Context, root, key, name, mimeType stri
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		c.base+"/open-apis/im/v1/messages/"+url.PathEscape(root)+"/reply", bytes.NewReader(payload))
 	if err != nil {
-		return failf("feishu reply", "构造请求失败")
+		return uploadKey, "", failf("feishu reply", "构造请求失败")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+tok)
 	res, err := c.mediaRequest(req, "feishu reply")
 	if err != nil {
-		return err
+		return uploadKey, "", err
 	}
 	defer res.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(res.Body, (64<<10)+1))
 	if err != nil || len(raw) > 64<<10 {
-		return failf("feishu reply", "响应读取失败或过长")
+		return uploadKey, "", unknownFailf("feishu reply", "响应读取失败或过长")
 	}
 	if res.StatusCode != http.StatusOK {
-		return failf("feishu reply", "http %d", res.StatusCode)
+		return uploadKey, "", unknownFailf("feishu reply", "http %d", res.StatusCode)
 	}
 	var ack struct {
 		Code *int `json:"code"`
+		Data struct {
+			MessageID string `json:"message_id"`
+		} `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &ack); err != nil {
-		return failf("feishu reply", "响应不是有效 JSON")
+		return uploadKey, "", unknownFailf("feishu reply", "响应不是有效 JSON")
 	}
 	if ack.Code == nil || *ack.Code != 0 {
-		return failf("feishu reply", "回复失败")
+		return uploadKey, "", failf("feishu reply", "回复失败")
 	}
-	return nil
+	return uploadKey, ack.Data.MessageID, nil
 }
 
 // fsUpload performs the single-attempt multipart upload and returns the
@@ -508,17 +522,17 @@ func (c *fsClient) fsUpload(ctx context.Context, tok, uploadPath, keyField, cont
 	defer res.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(res.Body, (64<<10)+1))
 	if err != nil || len(raw) > 64<<10 {
-		return "", failf(phase, "响应读取失败或过长")
+		return "", unknownFailf(phase, "响应读取失败或过长")
 	}
 	if res.StatusCode != http.StatusOK {
-		return "", failf(phase, "http %d", res.StatusCode)
+		return "", unknownFailf(phase, "http %d", res.StatusCode)
 	}
 	var ack struct {
 		Code *int `json:"code"`
 		Data map[string]any
 	}
 	if err := json.Unmarshal(raw, &ack); err != nil {
-		return "", failf(phase, "响应不是有效 JSON")
+		return "", unknownFailf(phase, "响应不是有效 JSON")
 	}
 	if ack.Code == nil || *ack.Code != 0 {
 		return "", failf(phase, "上传失败")
@@ -547,11 +561,11 @@ func (c *fsClient) mediaRequest(req *http.Request, phase string) (*http.Response
 		ctxErr := req.Context().Err()
 		switch {
 		case errors.Is(ctxErr, context.Canceled), errors.Is(err, context.Canceled):
-			return nil, failf(phase, "canceled")
+			return nil, unknownFailf(phase, "canceled")
 		case errors.Is(ctxErr, context.DeadlineExceeded), errors.Is(err, context.DeadlineExceeded):
-			return nil, failf(phase, "timeout")
+			return nil, unknownFailf(phase, "timeout")
 		default:
-			return nil, failf(phase, "request failed")
+			return nil, unknownFailf(phase, "request failed")
 		}
 	}
 	return resp, nil

@@ -42,6 +42,11 @@ func (s *Server) ciDiag(ctx context.Context, h p.Host, x *delivery, jobs []strin
 		default:
 			diag.Note = p.Diagnostic("诊断指向其他候选，已丢弃")
 		}
+	} else {
+		// A host without the diagnosis capability (GitSocial has no hosted
+		// CI at all) leaves the audit only the jobs the gate itself judged:
+		// the record names that limitation instead of an absent evidence.
+		diag.Note = p.Diagnostic("平台未提供托管 CI 诊断，仅记录门禁判定的作业")
 	}
 	known := map[string]bool{}
 	for _, f := range diag.Failed {

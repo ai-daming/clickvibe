@@ -371,6 +371,7 @@ func (s *Server) parkCandidate(ctx context.Context, pr p.Project, i p.Issue, d *
 		Policy: policy(pr), PriorPR: j.PriorPR, FeedbackDigest: feedbackDigest,
 		Title: freshTitle(i, r), Body: freshBody(i, r),
 	}
+	s.auditDelivery(pr, i, d, "lane", attemptNoted, "候选 "+r.Head+" 进入合并队列（序位重验）："+d.Lane.Note)
 	d.Delivery = nil
 	d.Hold = "queue"
 	d.Detail = "已进入合并队列：" + d.Lane.Note
@@ -394,6 +395,7 @@ func (s *Server) parkDelivery(ctx context.Context, pr p.Project, i p.Issue, d *d
 	x := d.Delivery
 	slot := &laneSlot{Stage: laneWait, Issue: i.ID, Note: note,
 		PriorPR: x.PR, FeedbackDigest: x.FeedbackDigest}
+	s.auditDelivery(pr, i, d, "lane", attemptNoted, "候选 "+x.PR.Head+" 进入合并队列："+note)
 	if verifyNext {
 		d.resetQueueFailures()
 		// The carried candidate is the published head with its exact

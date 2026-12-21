@@ -28,14 +28,36 @@ func (e *Engine) proposerConv(user, project, issueID string) *conversation {
 // a replacement proposed on the same body version. The desk re-checks the
 // token inside its own lock at write time.
 func (e *Engine) DecideBody(ctx context.Context, user, project, issueID string, accept bool, digest, text string) error {
+	return e.DecideBodyWithRequest(ctx, user, project, issueID, accept, digest, text, "")
+}
+
+// DecideBodyWithRequest is DecideBody carrying the Web entry's request
+// correlation id so the Server audit can tie the decision and its refusals
+// to one manual operation.
+func (e *Engine) DecideBodyWithRequest(ctx context.Context, user, project, issueID string, accept bool, digest, text, requestID string) error {
 	project, issueID = strings.TrimSpace(project), strings.TrimSpace(issueID)
 	digest = strings.TrimSpace(digest)
+	requestID = strings.TrimSpace(requestID)
+	if requestID == "" {
+		requestID = newManualRequestID()
+	}
+	action := "reject_body"
+	if accept {
+		action = "adopt_body"
+	}
+	a := protocol.Action{Project: project, Issue: issueID, Action: action, Text: text, Digest: digest,
+		RequestID: requestID, Source: "web", Actor: user}
+	auditReject := func(reason, effect string) {
+		recordManualAudit(ctx, e.desk, manualAuditEvent(a, "rejected", reason, effect), e.secrets, e.logf)
+	}
 	if digest == "" {
+		auditReject("缺少提案对应的版本标识", "未执行")
 		return failStatus(400, "body", "缺少提案对应的版本标识")
 	}
 	e.mu.Lock()
 	if e.proposerConv(user, project, issueID) == nil {
 		e.mu.Unlock()
+		auditReject("仅原提出人可以通过该入口确认正文修改", "权限校验未通过，未执行")
 		return failStatus(403, "body", "仅原提出人可以通过该入口确认正文修改")
 	}
 	e.mu.Unlock()
@@ -44,18 +66,16 @@ func (e *Engine) DecideBody(ctx context.Context, user, project, issueID string, 
 		return causef("desk", e.secrets, err)
 	}
 	if it.Proposal == nil {
+		auditReject("当前没有待确认的正文修改提案", "当前没有待确认提案")
 		return failStatus(409, "body", "当前没有待确认的正文修改提案")
 	}
 	if digest != it.Proposal.ID {
+		auditReject("提案已更新或已处理，请刷新后以最新提案为准", "当前提案 "+it.Proposal.ID)
 		return failStatus(409, "body", "提案已更新或已处理，请刷新后以最新提案为准")
 	}
-	action := "reject_body"
-	if accept {
-		action = "adopt_body"
-	}
+	a.Digest = it.Proposal.ID
 	// The dedicated entry, not the generic action path: identity and binding
 	// were checked here, and the desk re-checks the binding at write time.
-	a := protocol.Action{Project: project, Issue: issueID, Action: action, Text: text, Digest: it.Proposal.ID}
 	if err := e.desk.Act(ctx, a); err != nil {
 		return causef("操作", e.secrets, err)
 	}

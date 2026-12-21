@@ -67,17 +67,60 @@ func val(p *string) string {
 	return *p
 }
 
+func (c SocketConfig) socketAudit(routes map[string]*feishuHub, chat string, f auditFact) {
+	if h := routes[chat]; h != nil {
+		h.audit(f)
+		return
+	}
+	// No hub is bound to the chat: pick a deterministic hub's sink so the
+	// ignored fact still reaches the global audit log without attributing
+	// a project or issue (the fact carries neither).
+	keys := make([]string, 0, len(routes))
+	for k := range routes {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	if len(keys) > 0 {
+		routes[keys[0]].audit(f)
+	}
+}
+
 func (c SocketConfig) deliver(routes map[string]*feishuHub, ev *larkim.P2MessageReceiveV1) error {
 	if ev == nil || ev.EventV2Base == nil || ev.EventV2Base.Header == nil || ev.EventV2Base.Header.AppID != c.AppID || ev.EventV2Base.Header.EventType != fsEventBase || ev.Event == nil {
+		c.socketAudit(routes, "", auditFact{Entry: auditEntryWebhook, Outcome: auditRejected,
+			Reason: "socket 回调头校验失败"})
 		return nil
 	}
 	m, s := ev.Event.Message, ev.Event.Sender
 	if m == nil || s == nil || s.SenderId == nil || val(s.SenderType) != fsUserPre || val(m.ChatType) != fsChatGrp {
+		msgID, actor := "", ""
+		if m != nil {
+			msgID = val(m.MessageId)
+		}
+		if s != nil && s.SenderId != nil {
+			actor = feishuActor(val(s.SenderId.OpenId))
+		}
+		chat := ""
+		if m != nil {
+			chat = val(m.ChatId)
+		}
+		c.socketAudit(routes, chat, auditFact{Entry: auditEntryWebhook, Outcome: auditIgnored,
+			Actor: actor, RequestID: ev.EventV2Base.Header.EventID, MessageID: msgID,
+			Reason: "non_user_or_unsupported_chat"})
 		return nil
 	}
 	chat, id, uid := val(m.ChatId), val(m.MessageId), val(s.SenderId.OpenId)
 	h := routes[chat]
 	if h == nil || uid == "" || uid == c.OpenID || id == "" || ev.EventV2Base.Header.EventID == "" {
+		reason := "unknown_chat"
+		if uid == c.OpenID {
+			reason = "self_or_missing_sender"
+		} else if h != nil {
+			reason = "malformed_message"
+		}
+		c.socketAudit(routes, chat, auditFact{Entry: auditEntryWebhook, Outcome: auditRejected,
+			Actor: feishuActor(uid), RequestID: ev.EventV2Base.Header.EventID, MessageID: id,
+			Reason: reason})
 		return nil
 	}
 	root := val(m.RootId)
@@ -96,21 +139,47 @@ func (c SocketConfig) deliver(routes map[string]*feishuHub, ev *larkim.P2Message
 	}
 	if !mentioned {
 		if root == id {
+			h.audit(auditFact{Project: h.cfg.Project, Entry: auditEntryWebhook, Outcome: auditIgnored,
+				Actor: feishuActor(uid), RequestID: ev.EventV2Base.Header.EventID,
+				MessageID: id, Reason: "unmentioned_root", Effect: "chat=" + chat + " root=" + root})
 			return nil
 		}
 		h.eng.mu.Lock()
 		known := h.eng.st.st.Feishu[chat+"\x00"+who] != "" || h.eng.topicBinding(chat, root, who) != nil
 		h.eng.mu.Unlock()
 		if !known {
+			h.audit(auditFact{Project: h.cfg.Project, Entry: auditEntryWebhook, Outcome: auditIgnored,
+				Actor: feishuActor(uid), RequestID: ev.EventV2Base.Header.EventID,
+				MessageID: id, Reason: "unknown_topic", Effect: "chat=" + chat + " root=" + root})
 			return nil
 		}
 	}
 	text, resources := fsContent(val(m.MessageType), val(m.Content))
 	if strings.TrimSpace(text) == "" && len(resources) == 0 {
+		h.audit(auditFact{Project: h.cfg.Project, Entry: auditEntryWebhook, Outcome: auditIgnored,
+			Actor: feishuActor(uid), RequestID: ev.EventV2Base.Header.EventID,
+			MessageID: id, Reason: "empty_content", Effect: "chat=" + chat + " root=" + root})
 		return nil
 	}
-	_, err := h.enqueue(fsJob{AppID: c.AppID, Project: h.cfg.Project, Chat: chat, Root: root, User: uid, Who: who, Kind: fsChatGrp, MsgID: id, Text: text, Resources: resources}, ev.EventV2Base.Header.EventID)
-	return err
+	first, err := h.enqueue(fsJob{AppID: c.AppID, Project: h.cfg.Project, Chat: chat, Root: root, User: uid, Who: who, Kind: fsChatGrp, MsgID: id, Text: text, Resources: resources}, ev.EventV2Base.Header.EventID)
+	if err != nil {
+		h.audit(auditFact{Project: h.cfg.Project, Entry: auditEntryWebhook, Outcome: auditFailed,
+			Actor: feishuActor(uid), RequestID: ev.EventV2Base.Header.EventID,
+			MessageID: id, Reason: errMessage(err, h.secrets),
+			Effect: "chat=" + chat + " root=" + root})
+		return err
+	}
+	if !first {
+		h.audit(auditFact{Project: h.cfg.Project, Entry: auditEntryWebhook, Outcome: auditDedup,
+			Actor: feishuActor(uid), RequestID: ev.EventV2Base.Header.EventID,
+			MessageID: id, Reason: "event_or_message_already_seen",
+			Effect: "chat=" + chat + " root=" + root})
+		return nil
+	}
+	h.audit(auditFact{Project: h.cfg.Project, Entry: auditEntryWebhook, Outcome: auditEnqueued,
+		Actor: feishuActor(uid), RequestID: ev.EventV2Base.Header.EventID,
+		MessageID: id, Effect: "chat=" + chat + " root=" + root})
+	return nil
 }
 
 // deliverCard routes one card.action.trigger callback to the hub bound to
@@ -120,10 +189,16 @@ func (c SocketConfig) deliverCard(routes map[string]*feishuHub, ev *larkcallback
 		return cardToast("error", "卡片回调内容不完整")
 	}
 	if ev.EventV2Base.Header.AppID == "" || ev.EventV2Base.Header.AppID != c.AppID {
+		c.socketAudit(routes, "", auditFact{Entry: auditEntryCardCallback, Outcome: auditRejected,
+			Reason: "回调应用不匹配"})
 		return cardToast("error", "回调应用不匹配")
 	}
 	h := routes[ev.Event.Context.OpenChatID]
 	if h == nil {
+		c.socketAudit(routes, "", auditFact{Entry: auditEntryCardCallback, Outcome: auditRejected,
+			Actor: feishuActor(ev.Event.Operator.OpenID), RequestID: ev.EventV2Base.Header.EventID,
+			MessageID: ev.Event.Context.OpenMessageID, Reason: "当前群未绑定工单操作",
+			Effect: "chat=" + ev.Event.Context.OpenChatID})
 		return cardToast("error", "当前群未绑定工单操作")
 	}
 	return h.handleCardAction(ev)
