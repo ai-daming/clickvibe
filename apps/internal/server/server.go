@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -51,21 +52,24 @@ type Server struct {
 	// locks serializes each project's decisions and deliveries. A slow
 	// write of one project never blocks another project's claims,
 	// heartbeats or deliveries.
-	locks         map[string]*projectLock
-	cursorMu      sync.Mutex
-	cursor        int
-	laneTurn      bool // the last handed-out job was a queue verification
-	waitsMu       sync.Mutex
-	waits         map[string]string // most recent admission failure, display only
-	leases        sync.Mutex
-	active        map[string]*lease
-	archive       sync.Mutex
-	notifyMu      sync.Mutex
-	notify        []notifySink
-	finishMu      sync.Mutex
-	finishPending map[string]bool
-	runnersMu     sync.Mutex
-	runners       map[string]runnerRecord // observation only, never consulted by scheduling
+	locks    map[string]*projectLock
+	cursorMu sync.Mutex
+	cursor   int
+	laneTurn bool // the last handed-out job was a queue verification
+	waitsMu  sync.Mutex
+	waits    map[string]string // most recent admission failure, display only
+	leases   sync.Mutex
+	active   map[string]*lease
+	archive  sync.Mutex
+	// #639 rebuildable SQLite log projection; archive -> index lock order.
+	indexMu           sync.Mutex
+	logSegmentDecodes atomic.Int64
+	notifyMu          sync.Mutex
+	notify            []notifySink
+	finishMu          sync.Mutex
+	finishPending     map[string]bool
+	runnersMu         sync.Mutex
+	runners           map[string]runnerRecord // observation only, never consulted by scheduling
 
 	// Storage & reclaim observation (#597): memory view plus a bounded
 	// persisted trend. Ingest writes; the GET path never does.

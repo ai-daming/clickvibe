@@ -145,6 +145,7 @@ type archivedAuthored struct {
 	Candidate                            string
 	Commits                              []string
 	Member                               *p.MemberInstance
+	Call, Provider, Model, Result, PR    string `json:",omitempty"`
 	// Audit is the optional structured audit payload. The omitempty tag
 	// keeps every pre-#638 event's canonical encoding — and therefore its
 	// archived fingerprint — byte-identical.
@@ -154,7 +155,9 @@ type archivedAuthored struct {
 func eventFingerprint(e p.Event) string {
 	a := archivedAuthored{Agent: e.Agent, Role: e.Role, Kind: e.Kind, To: e.To, Text: e.Text,
 		Session: e.Session, Delegation: e.Delegation, ReviewRound: e.ReviewRound,
-		Candidate: e.Candidate, Commits: e.Commits, Member: e.Member, Audit: e.Audit}
+		Candidate: e.Candidate, Commits: e.Commits, Member: e.Member,
+		Call: e.Call, Provider: e.Provider, Model: e.Model, Result: e.Result, PR: e.PR,
+		Audit: e.Audit}
 	if len(a.Commits) == 0 {
 		a.Commits = nil // nil and empty mean the same to slices.Equal
 	}
@@ -396,6 +399,7 @@ func (s *Server) packOnline(project, issue, online string, ended time.Time, a *i
 	changed := false
 	reclaim := []string{}
 	segBodies := map[string]string{}
+	fullBodies := map[string]p.Event{}
 	// Phase one — read and judge everything, write and delete nothing:
 	// one bad source or one conflicting ID aborts the round with the
 	// record untouched.
@@ -433,6 +437,7 @@ func (s *Server) packOnline(project, issue, online string, ended time.Time, a *i
 			segBodies[e.ID] = e.Text
 			e.Text = ""
 		}
+		fullBodies[e.ID] = full
 		a.Prints[e.ID] = eventFingerprint(full)
 		// Every increment joins the archive in full: the old compacted
 		// phase never deletes new data, and the new cycle's details are
@@ -458,6 +463,9 @@ func (s *Server) packOnline(project, issue, online string, ended time.Time, a *i
 			return false, err
 		}
 	}
+	if changed || len(reclaim) > 0 {
+		s.indexArchiveIssueLocked(project, issue, *a, fullBodies)
+	}
 	return changed, nil
 }
 
@@ -474,6 +482,7 @@ func (s *Server) packOnline(project, issue, online string, ended time.Time, a *i
 // same single archive file is rewritten in place, so no pack, index and
 // summary can disagree.
 func (s *Server) compactPhase(pr p.Project, d decision, m endMark, a *issueArchive) error {
+	fullBodies := map[string]p.Event{}
 	if d.Delivery == nil {
 		return fmt.Errorf("compaction summary: no delivered decision")
 	}
@@ -499,8 +508,13 @@ func (s *Server) compactPhase(pr p.Project, d decision, m endMark, a *issueArchi
 		e := p.Event{ID: id, Project: m.Project, Issue: m.Issue, Agent: "team", Role: "system", Kind: "summary", Time: m.EndedAt.UTC().Format(time.RFC3339Nano), Text: text}
 		a.Events = append(a.Events, e)
 		a.Prints[id] = eventFingerprint(e)
+		fullBodies[id] = e
 	}
-	return s.saveArchive(s.iaDir(m.Project, m.Issue), *a)
+	if err := s.saveArchive(s.iaDir(m.Project, m.Issue), *a); err != nil {
+		return err
+	}
+	s.indexArchiveIssueLocked(m.Project, m.Issue, *a, fullBodies)
+	return nil
 }
 
 // archiveIssue runs the phases for one ended issue. No external host or

@@ -51,6 +51,11 @@ const (
 // segMaxOriginal is the live roll bound; a test may shrink it.
 var segMaxOriginal = int64(segMaxOriginalDef)
 
+// segDecodeHook, when set by a test, observes every segment file that is
+// read for decompression (successful or attempted). Ordinary index
+// listing never calls decodeSegment; expansion/search/rebuild do.
+var segDecodeHook func(path string)
+
 // archiveSegment is one compressed segment's entry in the archive
 // header. File is relative to the issue's segments directory; IDs lists
 // exactly the event IDs whose bodies the segment holds; Original is the
@@ -101,6 +106,9 @@ func encodeSegment(seg segmentBody) ([]byte, error) {
 // header entry. A truncated, corrupt or mismatching segment is an
 // error — never a partial read.
 func decodeSegment(path string, seg archiveSegment) (segmentBody, error) {
+	if segDecodeHook != nil {
+		segDecodeHook(path)
+	}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return segmentBody{}, err
