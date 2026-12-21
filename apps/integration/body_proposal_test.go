@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/connector"
+	"github.com/ai-daming/clickvibe/apps/internal/intake"
+	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
 	"github.com/ai-daming/clickvibe/apps/internal/node"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/server"
@@ -24,7 +26,20 @@ func TestBodyProposalProposerChainOnLocal(t *testing.T) {
 	ctx := t.Context()
 	pr := repo(t)
 	desk, h := open(t, pr, t.TempDir())
-	ui, err := connector.New(desk, connector.Config{})
+	// A real requirement session backs the discussion: the model hands the
+	// draft to the user, and only the user's explicit confirmation creates
+	// the issue bound to that session.
+	token := "intake-integration-test"
+	registry := intakeapi.NewRegistry(token)
+	mcp := httptest.NewServer(registry)
+	t.Cleanup(mcp.Close)
+	draftJSON := `{"title":"分页导出","body":"旧的验收正文"}`
+	model := []string{"/bin/sh", "-c", `cat >/dev/null
+curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_draft","arguments":'"$1"'}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
+echo 草稿已交给你确认。`, "draft", draftJSON}
+	discuss := httptest.NewServer(intake.Handler(intake.Config{Server: mcp.URL, Model: model, ModelTimeout: 10}, token))
+	t.Cleanup(discuss.Close)
+	ui, err := connector.New(desk, connector.Config{Intake: connector.Endpoint{URL: discuss.URL, Timeout: 20}, Token: token, Registry: registry})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,11 +68,25 @@ func TestBodyProposalProposerChainOnLocal(t *testing.T) {
 		return res, buf.Bytes()
 	}
 
-	// The original proposer creates the issue through the console entry; the
-	// binding lives in the connector, not in the request body.
-	res, body := console("POST", "/api/issues", `{"project":"example","title":"分页导出","body":"旧的验收正文"}`)
+	// The original proposer creates the issue through the requirement
+	// session: discuss, then confirm the draft; the binding lives in the
+	// connector session, not in the request body.
+	res, body := console("POST", "/api/conversations/talk", `{"project":"example","text":"分页导出需要修复"}`)
 	if res.StatusCode != 200 {
-		t.Fatalf("create: %d %s", res.StatusCode, body)
+		t.Fatalf("talk: %d %s", res.StatusCode, body)
+	}
+	var turn struct {
+		ConversationID string `json:"conversation_id"`
+		Draft          *struct {
+			Version int `json:"version"`
+		} `json:"draft"`
+	}
+	if e := json.Unmarshal(body, &turn); e != nil || turn.ConversationID == "" || turn.Draft == nil || turn.Draft.Version != 1 {
+		t.Fatalf("talk response: %s %v", body, e)
+	}
+	res, body = console("POST", "/api/conversations/confirm", `{"conversation_id":"`+turn.ConversationID+`","version":1}`)
+	if res.StatusCode != 200 {
+		t.Fatalf("confirm: %d %s", res.StatusCode, body)
 	}
 	var created struct {
 		Issue struct {
@@ -65,7 +94,7 @@ func TestBodyProposalProposerChainOnLocal(t *testing.T) {
 		} `json:"issue"`
 	}
 	if e := json.Unmarshal(body, &created); e != nil || created.Issue.ID == "" {
-		t.Fatalf("create response: %s %v", body, e)
+		t.Fatalf("confirm response: %s %v", body, e)
 	}
 
 	// The Lead claims the issue and proposes the correction on its claim.
