@@ -111,6 +111,7 @@ func (t *materialTurn) readLocated(id string, raw json.RawMessage) modeltools.Re
 	if err != nil {
 		return modeltools.Reply("", err)
 	}
+	a.Data = b // 片段读取器按约定直接拿原件字节，不经手授权通道
 	key := derivationCacheKey(cat, reader.Version, locKey, contentFingerprint(b))
 	t.mu.Lock()
 	cached, hit := t.derived[key]

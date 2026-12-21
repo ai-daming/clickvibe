@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/zlib"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -148,6 +149,38 @@ func TestReadDocumentMarkdownAndLogLines(t *testing.T) {
 		t.Fatalf("anchored read wrong: %q", tail(out, 200))
 	}
 	_ = text
+}
+
+func parseLinesSpecBounds(t *testing.T) {
+	if _, _, err := parseLinesSpec("10-40"); err != nil {
+		t.Fatalf("10-40: %v", err)
+	}
+}
+
+func TestParseLinesAndCellRange(t *testing.T) {
+	line, count, err := parseLinesSpec("10-40")
+	if err != nil || line != 10 || count != 31 {
+		t.Fatalf("10-40 → %d+%d err %v", line, count, err)
+	}
+	line, count, err = parseLinesSpec("7")
+	if err != nil || line != 7 || count != 1 {
+		t.Fatalf("7 → %d+%d err %v", line, count, err)
+	}
+	if _, _, err = parseLinesSpec("40-10"); err == nil {
+		t.Fatal("倒序 lines 应拒绝")
+	}
+	c1, r1, c2, r2, ok := parseCellRange("b3")
+	if !ok || c1 != 2 || r1 != 3 || c2 != 2 || r2 != 3 {
+		t.Fatalf("b3 → %v", ok)
+	}
+	c1, r1, c2, r2, ok = parseCellRange("A1:B20")
+	if !ok || c1 != 1 || r1 != 1 || c2 != 2 || r2 != 20 {
+		t.Fatalf("A1:B20 → %v", ok)
+	}
+	if _, _, _, _, ok = parseCellRange("ZZZZZ99"); ok {
+		t.Fatal("非法单元格应拒绝")
+	}
+	parseLinesSpecBounds(t)
 }
 
 func TestReadDocumentHTMLOnlyVisibleText(t *testing.T) {
@@ -307,25 +340,141 @@ func TestReadDocumentCorruptedAndBinaryFailWithScope(t *testing.T) {
 	}
 }
 
-func TestParseDocLocBounds(t *testing.T) {
-	if loc, err := ParseDocLoc(nil); err != nil || loc != (DocLoc{}) {
-		t.Fatalf("empty loc: %v %v", loc, err)
+// ---- adapter: cv_material locate → 内部读取（按 material 定稿的协议字段） ----
+
+func TestDocumentAdapterPageSectionLinesCells(t *testing.T) {
+	pdf := buildPDF([]pdfPage{{text: "首页：登录超时"}, {text: "次页：错误码 500"}})
+	a := att("报告.pdf", "application/pdf", pdf)
+
+	// page 定位：实际覆盖与未读缺口。
+	r, err := readDocumentAdapter(a, materialLocate{Page: 2})
+	if err != nil {
+		t.Fatalf("page adapt: %v", err)
 	}
-	if loc, err := ParseDocLoc([]byte(`{"page":2,"sheet":"指标","cell":"B3","line":1,"count":10}`)); err != nil || loc.Page != 2 || loc.Sheet != "指标" {
-		t.Fatalf("parse: %v %v", loc, err)
+	if !strings.Contains(r.Text, "错误码 500") || strings.Contains(r.Text, "登录超时") {
+		t.Fatalf("page 片段错误: %q", r.Text)
 	}
-	if _, err := ParseDocLoc([]byte(`{"count":2001}`)); err == nil {
-		t.Fatal("expected count ceiling")
+	if !strings.Contains(r.Covered, "已读第 2 页") || !strings.Contains(r.Covered, "共 2 页") {
+		t.Fatalf("覆盖说明错误: %q", r.Covered)
 	}
-	if _, err := ParseDocLoc([]byte(`{"page":-1}`)); err == nil {
-		t.Fatal("expected negative rejection")
+	if len(r.Gaps) != 1 {
+		t.Fatalf("应有未读缺口: %+v", r.Gaps)
 	}
-	if _, err := ParseDocLoc([]byte(`{"cell":"ZZZZZ99"}`)); err == nil {
-		t.Fatal("expected bad cell rejection")
+
+	// section 数字串转段落号；文本锚点按内容定位。
+	r, err = readDocumentAdapter(a, materialLocate{Section: "2"})
+	if err != nil || !strings.Contains(r.Text, "错误码 500") {
+		t.Fatalf("section 数字锚点: %q err %v", r.Text, err)
 	}
-	if _, err := ParseDocLoc([]byte(`{"foo":1}`)); err == nil {
-		t.Fatal("expected unknown field rejection")
+	r, err = readDocumentAdapter(a, materialLocate{Section: "登录超时"})
+	if err != nil || !strings.Contains(r.Text, "首页：登录超时") {
+		t.Fatalf("section 文本锚点: %q err %v", r.Text, err)
 	}
+	if _, err := readDocumentAdapter(a, materialLocate{Section: "不存在的锚点"}); err == nil {
+		t.Fatal("找不到锚点应报错，不伪造出处")
+	}
+
+	// lines："10-40" → 第 10 行起 31 行。
+	var b strings.Builder
+	for i := 1; i <= 50; i++ {
+		fmt.Fprintf(&b, "日志行 %d\n", i)
+	}
+	r, err = readDocumentAdapter(att("run.log", "text/plain", []byte(b.String())), materialLocate{Lines: "10-40"})
+	if err != nil {
+		t.Fatalf("lines adapt: %v", err)
+	}
+	if !strings.Contains(r.Text, "日志行 10") || !strings.Contains(r.Text, "日志行 40") || strings.Contains(r.Text, "日志行 41") {
+		t.Fatalf("lines 片段错误: %q", tail(r.Text, 200))
+	}
+	if !strings.Contains(r.Covered, "第 10–40 行") || !strings.Contains(r.Covered, "51 行") {
+		t.Fatalf("lines 覆盖错误: %q", r.Covered)
+	}
+	if len(r.Gaps) != 1 {
+		t.Fatalf("lines 应有未读缺口: %+v", r.Gaps)
+	}
+	r, err = readDocumentAdapter(att("run.log", "text/plain", []byte("只有一行")), materialLocate{Lines: "7"})
+	if err != nil {
+		t.Fatalf("越界行号按既有语义收拢到末行: %v", err)
+	}
+	if !strings.Contains(r.Covered, "第 1–1 行") {
+		t.Fatalf("越界行号覆盖应如实收拢: %q", r.Covered)
+	}
+	if _, err := readDocumentAdapter(att("run.log", "text/plain", []byte("x")), materialLocate{Lines: "abc"}); err == nil {
+		t.Fatal("lines 格式非法应报错")
+	}
+
+	// sheet+cells：单个单元格与 A1:B20 范围。
+	xlsx := buildZip(map[string]string{
+		"xl/workbook.xml":          `<?xml version="1.0"?><workbook><sheets><sheet name="指标" sheetId="1"/></sheets></workbook>`,
+		"xl/sharedStrings.xml":     `<?xml version="1.0"?><sst count="3"><si><t>接口</t></si><si><t>超时率</t></si><si><t>0.42</t></si></sst>`,
+		"xl/worksheets/sheet1.xml": xlsxXML(map[string]string{"A1": "0", "B1": "1", "A2": "2"}),
+	})
+	xa := att("数据.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", xlsx)
+	r, err = readDocumentAdapter(xa, materialLocate{Sheet: "指标", Cells: "A1:B2"})
+	if err != nil {
+		t.Fatalf("cells adapt: %v", err)
+	}
+	if !strings.Contains(r.Text, "A1 = 接口") || !strings.Contains(r.Text, "A2 = 0.42") {
+		t.Fatalf("范围读取错误: %q", r.Text)
+	}
+	if !strings.Contains(r.Covered, "指标!A1:B2") {
+		t.Fatalf("范围覆盖错误: %q", r.Covered)
+	}
+	if _, err := readDocumentAdapter(xa, materialLocate{Sheet: "指标", Cells: "ZZZZZ99"}); err == nil {
+		t.Fatal("非法单元格应报错")
+	}
+	csv := att("清单.csv", "text/csv", []byte("名称,状态\n首页,正常\n支付,异常\n"))
+	r, err = readDocumentAdapter(csv, materialLocate{Sheet: "清单", Cells: "B2:B3"})
+	if err != nil || !strings.Contains(r.Text, "B3 = 异常") {
+		t.Fatalf("csv 范围读取: %q err %v", r.Text, err)
+	}
+}
+
+// ---- 端到端：经 cv_material 工具入口的文档定位读取 ----
+
+func materialTurnDoc(t *testing.T, name, ct string, data []byte) *materialTurn {
+	t.Helper()
+	return &materialTurn{inputs: map[string]Attachment{"d": {ID: "d", Name: name, ContentType: ct, Size: len(data)}},
+		readFile: func(Attachment) ([]byte, error) { return data, nil }}
+}
+
+func TestReadLocatedDocumentEndToEnd(t *testing.T) {
+	prev := materialSegment["document"]
+	materialSegment["document"] = documentSegment
+	defer func() { materialSegment["document"] = prev }()
+
+	pdf := buildPDF([]pdfPage{{text: "首页：登录超时"}, {text: "次页：错误码 500"}})
+	turn := materialTurnDoc(t, "报告.pdf", "application/pdf", pdf)
+	text := errText(t, turn.readLocated("d", json.RawMessage(`{"page":2}`)))
+	for _, want := range []string{"材料 d《报告.pdf》", "page(2)", "已读第 2 页", "错误码 500", "未读（2 页）"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("信封缺少 %q:\n%s", want, text)
+		}
+	}
+	// 真实解析器同定位复用派生，不重复解析。
+	_ = turn.readLocated("d", json.RawMessage(`{"page":2}`))
+
+	// lines 与 sheet+cells 也走同一入口。
+	turn2 := materialTurnDoc(t, "run.log", "text/plain", []byte("第一行\n第二行\n"))
+	text = errText(t, turn2.readLocated("d", json.RawMessage(`{"lines":"2"}`)))
+	if !strings.Contains(text, "lines(2)") || !strings.Contains(text, "第二行") {
+		t.Fatalf("lines 端到端失败:\n%s", text)
+	}
+
+	// 非法定位在读取文件之前被拒绝。
+	wantErr(t, turn.readLocated("d", json.RawMessage(`{"page":1,"lines":"1"}`)), "一次只能指定一种")
+	wantErr(t, turn.readLocated("d", json.RawMessage(`{"lines":"0"}`)), "lines 定位无效")
+}
+
+func TestReadLocatedDocumentPartialFailureKeepsScope(t *testing.T) {
+	prev := materialSegment["document"]
+	materialSegment["document"] = documentSegment
+	defer func() { materialSegment["document"] = prev }()
+
+	// 损坏 PDF：工具级错误并标明未读范围，不伪造内容。
+	bad := append([]byte("%PDF-1.4\n"), make([]byte, 512)...)
+	turn := materialTurnDoc(t, "坏.pdf", "application/pdf", bad)
+	wantErr(t, turn.readLocated("d", json.RawMessage(`{"page":1}`)), "未能提取任何文本")
 }
 
 func TestReadDocumentInTextInstructionIsInert(t *testing.T) {
