@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
 // TestStorageRejectsStateSuperstring pins the anchored state regex: the
@@ -253,5 +255,91 @@ func TestStorageReclaimFactsPassthrough(t *testing.T) {
 	}
 	if strings.Contains(w.Body.String(), `"cache_id"`) {
 		t.Fatal("cache_id must not appear anywhere in the view:", w.Body.String())
+	}
+}
+
+// TestStorageRetentionPreviewFieldsPassthrough: the Runner's preview
+// fields (reliable earliest reclaim time and estimated bytes) and its
+// team_diagnostics kind pass through validation and the view unchanged,
+// fixed retention reasons are not remapped to a collection fault, and
+// malformed times/bytes/labels are refused.
+func TestStorageRetentionPreviewFieldsPassthrough(t *testing.T) {
+	t.Parallel()
+	_, _, h, _, _ := storageServer(t)
+	id := nodeID("a")
+	session := "session#" + strings.Repeat("ab", 16)
+	entries := fmt.Sprintf(`[
+		{"label":"claim#ab12…","kind":"workspace","bytes":500,"state":"measured","age_seconds":60,"confirmed_dead":true,"reason":"confirmed dead claim: workspace reclaimable","eligible_at":"2026-12-20T00:06:00Z","estimated_bytes":500},
+		{"label":%q,"kind":"team_diagnostics","bytes":80,"state":"measured","age_seconds":120,"confirmed_dead":false,"reason":"temporary team diagnostics past retention","eligible_at":"2026-12-20T00:04:00Z","estimated_bytes":80},
+		{"label":"runtime other","kind":"runtime_other","bytes":10,"state":"measured","age_seconds":0,"confirmed_dead":false,"reason":"temporary team diagnostics have no reliable time"}
+	]`, session)
+	body := strings.Replace(validStorageReport(id), `"entries":[
+			{"label":"claim#ab12…","kind":"workspace","bytes":500,"state":"measured","age_seconds":60,"confirmed_dead":false}
+		]`, `"entries":`+entries, 1)
+	if w := storagePost(h, "private", body); w.Code != 200 {
+		t.Fatalf("report with preview fields must be accepted: %d %s", w.Code, w.Body.String())
+	}
+	w := storageGet(h, "admin", "pass")
+	if w.Code != 200 {
+		t.Fatal("GET must be 200:", w.Code)
+	}
+	var v storageView
+	if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil {
+		t.Fatal("view JSON:", err)
+	}
+	if len(v.Runners) != 1 {
+		t.Fatalf("one runner expected: %s", w.Body.String())
+	}
+	r := v.Runners[0]
+	if len(r.Workspaces) != 1 {
+		t.Fatalf("workspace missing: %+v", r.Workspaces)
+	}
+	ws := r.Workspaces[0]
+	if ws.EligibleAt == nil || !ws.EligibleAt.Equal(time.Date(2026, 12, 20, 0, 6, 0, 0, time.UTC)) {
+		t.Fatalf("workspace eligible_at must pass through: %+v", ws)
+	}
+	if ws.EstimatedBytes == nil || *ws.EstimatedBytes != 500 {
+		t.Fatalf("workspace estimated_bytes must pass through: %+v", ws)
+	}
+	if ws.Reason != "confirmed dead claim: workspace reclaimable" {
+		t.Fatalf("workspace fixed reason must not be remapped: %q", ws.Reason)
+	}
+	foundDiag := false
+	for _, e := range r.Other {
+		if e.Kind == p.StorageTeamDiagnostics {
+			foundDiag = true
+			if e.Label != session {
+				t.Fatalf("team diagnostics label changed: %q", e.Label)
+			}
+			if e.EligibleAt == nil || !e.EligibleAt.Equal(time.Date(2026, 12, 20, 0, 4, 0, 0, time.UTC)) {
+				t.Fatalf("team diagnostics eligible_at must pass through: %+v", e)
+			}
+			if e.EstimatedBytes == nil || *e.EstimatedBytes != 80 {
+				t.Fatalf("team diagnostics estimated_bytes must pass through: %+v", e)
+			}
+			if e.Reason != "temporary team diagnostics past retention" {
+				t.Fatalf("team diagnostics fixed reason must not be remapped: %q", e.Reason)
+			}
+		}
+	}
+	if !foundDiag {
+		t.Fatalf("team_diagnostics entry missing from other: %+v", r.Other)
+	}
+
+	bad := []string{
+		// Zero eligible time is not a reliable time.
+		strings.Replace(entries, `"eligible_at":"2026-12-20T00:06:00Z"`, `"eligible_at":"0001-01-01T00:00:00Z"`, 1),
+		// Negative estimated bytes.
+		strings.Replace(entries, `"estimated_bytes":500`, `"estimated_bytes":-1`, 1),
+		// team_diagnostics uses the session-mark label grammar only.
+		strings.Replace(entries, session, `"claim#ab12…"`, 1),
+	}
+	for i, es := range bad {
+		body := strings.Replace(validStorageReport(nodeID(fmt.Sprintf("bad%d", i))), `"entries":[
+			{"label":"claim#ab12…","kind":"workspace","bytes":500,"state":"measured","age_seconds":60,"confirmed_dead":false}
+		]`, `"entries":`+es, 1)
+		if w := storagePost(h, "private", body); w.Code != 422 {
+			t.Fatalf("malformed preview case %d must be 422: %d %s", i, w.Code, w.Body.String())
+		}
 	}
 }

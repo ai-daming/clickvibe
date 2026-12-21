@@ -73,19 +73,37 @@ type Server struct {
 
 	// Storage & reclaim observation (#597): memory view plus a bounded
 	// persisted trend. Ingest writes; the GET path never does.
-	storageMu               sync.Mutex
-	storageReports          map[string]p.StorageReport
-	storageTrend            []trendPoint
-	storageTrendLoaded      bool
-	storageTrendCorrupt     bool
-	serverStorage           *serverStorageScope
-	storageInstallDir       string
-	localRunner             *localRunnerScope
-	localRunnerLoaded       bool
-	storageCollectInterval  time.Duration
-	storageCollectFirstWait time.Duration
-	subsMu                  sync.Mutex
-	subs                    map[[2]string][]*eventStream // live SSE stream subscribers, display only
+	storageMu           sync.Mutex
+	storageReports      map[string]p.StorageReport
+	storageTrend        []trendPoint
+	storageTrendLoaded  bool
+	storageTrendCorrupt bool
+	// Test seams, always nil in production. copyTrendPostWrite runs
+	// after the atomic rewrite and before the read-back verification so
+	// a test can corrupt the just-written history and exercise a real
+	// post-write verification failure; copyTrendStagedPayload runs after
+	// the staged replacement is written and before its pre-commit
+	// verification, so a test can corrupt the staged copy in place;
+	// copyTrendCompletionFault runs before the completed execution
+	// record is saved; copyCleanupRecordFault makes the next execution
+	// record is saved; copyCleanupRecordFault makes the next execution
+	// record write fail once, so a test can exercise a history that
+	// cannot be persisted; copyTrendRestoreFault fails a recovery from
+	// the persisted original so a test can exercise a recovery that
+	// must be retried without losing the restore copy.
+	copyTrendPostWrite       func(s *Server)
+	copyTrendStagedPayload   func(path string)
+	copyTrendCompletionFault func()
+	copyCleanupRecordFault   func() error
+	copyTrendRestoreFault    func() error
+	serverStorage            *serverStorageScope
+	storageInstallDir        string
+	localRunner              *localRunnerScope
+	localRunnerLoaded        bool
+	storageCollectInterval   time.Duration
+	storageCollectFirstWait  time.Duration
+	subsMu                   sync.Mutex
+	subs                     map[[2]string][]*eventStream // live SSE stream subscribers, display only
 
 	// 接手侧的获准证据解析后端（#556）：connector 的持久材料存储经
 	// SetEvidenceSource 接入，Server 不自己读材料。
@@ -112,10 +130,15 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 	if len(projects) == 0 {
 		return nil, errors.New("no projects")
 	}
-	for _, dir := range []string{"leases", "events", "requests", "origins", "tmp", "ends", "issuearchive"} {
+	for _, dir := range []string{"leases", "events", "requests", "origins", "tmp", "ends", "issuearchive", artifactCleanupDir} {
 		if e := os.MkdirAll(filepath.Join(root, dir), 0700); e != nil {
 			return nil, e
 		}
+	}
+	// Reconcile any write-ahead copy-cleanup batch interrupted by a
+	// previous process against the real trend file before serving.
+	if e := s.reconcileCopyCleanup(); e != nil {
+		fmt.Fprintln(os.Stderr, "copy cleanup:", Safe(e))
 	}
 	// Residue from an interrupted write of a previous process predates
 	// this one, so it cannot belong to a live writer here.
@@ -149,6 +172,11 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 			continue
 		}
 		reapExpiredLease(filepath.Join(root, "leases"), f.Name(), pre, &l, now, os.Remove)
+	}
+	// Reconcile any cleanup batch interrupted by a previous process
+	// against the real disk state before accepting new work.
+	if err := s.reconcileArtifactCleanup(); err != nil {
+		fmt.Fprintln(os.Stderr, "artifact cleanup:", Safe(err))
 	}
 	return s, nil
 }

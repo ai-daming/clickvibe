@@ -338,6 +338,7 @@ func collectStorage(cfg Config, now time.Time, facts sweepFacts) p.StorageReport
 		rep.AdminBytes = total
 		rep.Entries = claimEntries(cfg, cfg.Runtime, entries, claimSizes, inodeTops, now, grace, nil)
 	}
+	rep.Entries = append(rep.Entries, diagnosticsEntries(cfg, now)...)
 
 	// The managed Go build cache, when configured and owned. It is put in
 	// front of the workspaces so the truncation bound below can never
@@ -437,10 +438,25 @@ func claimEntries(cfg Config, runtime string, entries []os.DirEntry, sizes map[s
 		if claimsSharing(e.Name(), inodeTops) {
 			entry.State = p.StorageEstimated
 		}
-		dead, reason := classifyClaim(cfg, dir, now, grace)
-		entry.ConfirmedDead = dead
-		if reason != "" {
-			entry.Reason = reason
+		facts := classifyClaimDetailed(cfg, dir, now, grace)
+		entry.ConfirmedDead = facts.dead
+		if facts.reason != "" {
+			entry.Reason = facts.reason
+		}
+		if facts.eligibleAt != nil && entry.State != p.StorageUnknown {
+			eligible := *facts.eligibleAt
+			entry.EligibleAt = &eligible
+			est := entry.Bytes
+			if facts.dead && facts.logBytes > 0 {
+				// The diagnostics are preserved out of the workspace, not
+				// released: the preview estimates only what removal frees.
+				if est > facts.logBytes {
+					est -= facts.logBytes
+				} else {
+					est = 0
+				}
+			}
+			entry.EstimatedBytes = &est
 		}
 		out = append(out, entry)
 	}
@@ -467,55 +483,98 @@ func claimsSharing(top string, inodeTops map[string]map[string]bool) bool {
 // when the sweep's own residue proof confirms pure read-only module-cache
 // residue — never from mtime alone. A recorded session group that is live
 // or cannot be verified keeps the claim alive in every case.
+type claimFacts struct {
+	dead       bool
+	reason     string
+	eligibleAt *time.Time
+	logBytes   int64
+}
+
+// classifyClaim mirrors the sweep's decision order and keeps its two-value
+// form for callers that only need death and reason.
 func classifyClaim(cfg Config, dir string, now time.Time, grace time.Duration) (dead bool, reason string) {
+	f := classifyClaimDetailed(cfg, dir, now, grace)
+	return f.dead, f.reason
+}
+
+// classifyClaimDetailed is the shared sweep/collector classification with
+// the preview's reliable earliest reclaim time. A claim directory with no
+// trustworthy timestamp is kept rather than aged out by a bogus old mtime.
+// A dead workspace's recognized diagnostics are validated here because the
+// sweep refuses to delete the claim when it cannot preserve them.
+func classifyClaimDetailed(cfg Config, dir string, now time.Time, grace time.Duration) claimFacts {
 	info, err := os.Lstat(dir)
 	if err != nil {
-		return false, "directory unreadable"
+		return claimFacts{reason: "directory unreadable"}
 	}
-	inGrace := now.Sub(info.ModTime()) < grace
+	mt := info.ModTime()
+	if !reliableRetentionTime(mt, now) {
+		return claimFacts{reason: claimReasonNoTime}
+	}
+	graceAt := func() *time.Time {
+		t := mt.Add(grace)
+		return &t
+	}
+	inGrace := now.Sub(mt) < grace
 	spool := filepath.Join(dir, "spool.lock")
 	fi, err := os.Lstat(spool)
 	if errors.Is(err, os.ErrNotExist) {
 		if inGrace {
-			return false, "inside the startup grace bound"
+			return claimFacts{reason: "inside the startup grace bound", eligibleAt: graceAt()}
 		}
 		if !validateResidue(dir) {
-			return false, "lockless directory is not proven read-only residue"
+			return claimFacts{reason: "lockless directory is not proven read-only residue"}
 		}
 		if straySessionsUnresolved(cfg, dir) {
-			return false, "recorded session groups are live or unverifiable"
+			return claimFacts{reason: "recorded session groups are live or unverifiable"}
 		}
-		return true, "lockless pure module-cache residue past the grace bound"
+		return claimFacts{dead: true, reason: "lockless pure module-cache residue past the grace bound", eligibleAt: graceAt()}
 	}
 	if err != nil {
-		return false, "spool lock unreadable"
+		return claimFacts{reason: "spool lock unreadable"}
 	}
 	if !fi.Mode().IsRegular() {
-		return false, "spool lock is not a regular file"
+		return claimFacts{reason: "spool lock is not a regular file"}
 	}
 	if inGrace {
-		return false, "inside the startup grace bound"
+		// A live holder inside the grace window still has no reliable
+		// future end, so it gets no eligibility preview.
+		if held, herr := lockHeld(spool); herr == nil && !held {
+			return claimFacts{reason: "inside the startup grace bound", eligibleAt: graceAt()}
+		}
+		return claimFacts{reason: "inside the startup grace bound"}
 	}
 	held, err := lockHeld(spool)
 	if err != nil {
-		return false, "spool lock unusable"
+		return claimFacts{reason: "spool lock unusable"}
 	}
 	if held {
-		return false, "spool lock held: live team (active or waiting)"
+		return claimFacts{reason: "spool lock held: live team (active or waiting)"}
 	}
 	inside, err := os.ReadDir(dir)
 	if err != nil {
-		return false, "directory listing unreadable"
+		return claimFacts{reason: "directory listing unreadable"}
 	}
 	for _, de := range inside {
 		if strings.HasPrefix(de.Name(), "pending-") && strings.HasSuffix(de.Name(), ".json") {
-			return false, "unarchived pending events"
+			return claimFacts{reason: "unarchived pending events"}
 		}
 	}
 	if straySessionsUnresolved(cfg, dir) {
-		return false, "recorded session groups are live or unverifiable"
+		return claimFacts{reason: "recorded session groups are live or unverifiable"}
 	}
-	return true, ""
+	artifactStatus, _ := confirmClaimArtifacts(dir)
+	switch artifactStatus {
+	case artifactCopyUnconfirmed:
+		return claimFacts{reason: claimReasonArtifactsUnconfirmed}
+	case artifactCopyCorrupt:
+		return claimFacts{reason: claimReasonArtifactsCorrupt}
+	}
+	_, logBytes, diagErr := claimDiagnostics(dir)
+	if diagErr != nil {
+		return claimFacts{reason: diagReasonClaimUnusable}
+	}
+	return claimFacts{dead: true, reason: claimReasonDead, eligibleAt: graceAt(), logBytes: logBytes}
 }
 
 // lockHeld reports whether an existing spool lock file is currently flocked
@@ -666,9 +725,22 @@ var nodeFixedReasons = map[string]bool{
 	"directory listing unreadable":                            true,
 	"unarchived pending events":                               true,
 	"the configured build cache path does not exist":          true,
-	"walk failed":    true,
-	"statfs failed":  true,
-	"reclaim failed": true,
+	"walk failed":                   true,
+	"statfs failed":                 true,
+	"reclaim failed":                true,
+	claimReasonDead:                 true,
+	claimReasonNoTime:               true,
+	diagReasonWithin:                true,
+	diagReasonPast:                  true,
+	diagReasonNoTime:                true,
+	diagReasonRootInvalid:           true,
+	diagReasonEntryInvalid:          true,
+	diagReasonUnverifiable:          true,
+	diagReasonClaimUnusable:         true,
+	diagReasonKeyFactsKept:          true,
+	diagReasonContentUnknown:        true,
+	claimReasonArtifactsUnconfirmed: true,
+	claimReasonArtifactsCorrupt:     true,
 }
 
 // storageReasonClass binds one report reason onto its fixed safe

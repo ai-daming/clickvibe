@@ -130,6 +130,57 @@ digest、总字节数与各段范围/字节数/校验，类型与校验规则在
   即异常停止、不删原件。
 - 诊断单行、脱敏（`Safe`），不暴露消息正文、附件内容或凭据。
 
+## 非产物独立副本的保留与回收（#640）
+
+Server 侧除工单事件、归档和成果原件外，还存在若干非产物文件。清理只
+处理能证明归属、时间与冗余性的 Server 自有独立副本，不按磁盘压力缩
+短正式材料寿命，不改既有 Git、发布包和构建缓存的独立策略；原始记录
+中已内嵌的片段和关键故障事实一律保留。
+
+### 实际落点与处置
+
+| 类别 | Server 之外/之内的实际落点 | 处置 |
+| --- | --- | --- |
+| 普通心跳 | Runner `/api/v1/exec/heartbeat` 只进入 Server 内存 `runners`（24 小时后由新到达 ID 回收），不落盘；Team `/api/v1/exec/tick` 的租约文件 `leases/<claim>.json` 是活动领取的生命周期协调状态，每次续期覆盖，不是历史副本 | 无独立历史副本可清；保留既有租约过期回收入口与 90 秒 TTL，不延长租约寿命、不新增租约清扫策略 |
+| 重复快照 | Team 执行快照只挂在内存 lease 上，每次 tick 整体替换，不落盘；`storage/trend.json` 是 Server 自己持久化的重复容量采样（10 分钟桶，按 UTC 日保留今天及前 6 天，最多 2016 点） | 超过 UTC 七天窗口的旧采样可由维护清扫从磁盘剪除；只读 GET 不写盘；无时间、未来时间、损坏或不可读的采样保守保留。预览给出旧采样的可回收时间与预计字节，执行记录给出实际释放的文件字节差 |
+| 普通访问/调试 | 工具调用、命令与调试输出写入 canonical 在线事件并进入工单归档（#636 永久原件）；Server 不另存独立副本 | 保留内嵌片段，不删 canonical 原始记录；无合格 Server 侧独立副本 |
+| 冗余成功构建 | 项目检查的成功/失败摘要写入 canonical `check` 事件；Go 构建缓存是 Runner 侧既有独立策略；Team 工作区里的本地成果副本在共享 `ArtifactDir/.reflock` 内逐文件确认本地 digest 与 Server 在线内容或 `archive/<digest>.gz` 同内容可读且该 digest 无 `.pending` 标记后，才由 Runner 回收 | 保留内嵌检查事实；构建缓存与本地成果的确认/回收沿用 Runner 既有入口（无路径、缺失、待补送、未确认或归档损坏时保留整个工作区并报固定原因）；Server 侧无独立可回收副本 |
+| 临时 Team 诊断 | 死 Team 的 `team.log` 与轮转历史位于 Runner runtime 的 claim 目录；Runner 在确认 Team 死亡、无未归档 pending 后把校验归属与 gzip 来源的成功-only 诊断文件封存到 `runtime/diagnostics/<session>`，从封存时间起保留 30 天，再经完整校验后回收；含关键故障事实（WARN/ERROR/status failed/err）或内容/时间不可核实的诊断保守保留并预览固定原因（无 `eligible_at`/`estimated_bytes`，pending 为空本身不足为证）。Server 只收到 canonical `failure`/`note` 等事件 | Server 侧无独立诊断副本，保留 canonical 故障事实；Runner 侧 30 天预览/回收由 Runner 保留策略负责 |
+
+其余 Server 持久文件按契约保守保留：`events/`、`issuearchive/`、
+`artifacts/`（含 `originals/`）是正式记录与成果；`origins/` 与
+`requests/` 是事件路由与建单幂等凭据且没有可靠时间戳；`ends/` 是归档
+时钟；`storage/git.json`、`storage/deploy.json` 与 `enrolled-*` 是调度
+或失败事实的唯一持久状态；`board/` 是用户内容；`hosts/*/gitsocial`
+是可重建缓存但无可靠期限证据；Connector 会话材料与孤儿附件沿用 #599
+的既有保留/核验策略（含 7 天无引用确认窗口与 90 天空闲会话归档），
+不在此模块内改动。
+
+### 清理预览与执行记录
+
+- 只读入口仍是 `GET /api/storage`。响应新增可选顶层 `retention`：
+  `batches` 是同一批清理预览（工单产物与 `server_copy` 批次按
+  `scope`/`kind` 区分，只扫描一次，不重复计量），`runs` 是实际执行
+  记录。字段沿用 `protocol` 的清理类型：归属与范围（`scope`、
+  `owner`、`project`、`issue`）、对象（`target`、`kind`、`path`）、
+  固定原因（`reason`）、动作（`action`）、当前可回收判定
+  （`reclaimable`）、可靠的最早可回收时间（`eligible_at`，未知或受
+  保护时为空）、预计字节（`estimated_bytes`，按内容/序列化存储字节
+  口径）、实际释放字节（`released_bytes`，按文件改写前后大小差）与
+  失败原因（`failure`）。GET 保持纯只读，不写文件、不建锁。
+- 趋势维护在 Server 维护循环中启动时及每小时运行一次：只移除按 UTC
+  七天窗口已到期的旧采样，先完成新内容序列化校验，再经 `tempwrite`
+  原子替换，并将文件改写前后的大小差记为实际释放字节；写入失败保留
+  原文件并记录脱敏诊断。执行记录原子写入 `storage/copycleanup.json`
+  （与产物执行记录 `artifactcleanup/` 分开，避免覆盖）。重启后读取并
+  校验该记录，再次清扫已干净的数据只报告 0 字节，不重复累计先前释放
+  量。
+- Runner 上报的 `StorageEntry` 可带可选的 `eligible_at` 与
+  `estimated_bytes`，Server 严格校验（时间非零、字节非负、原因归入
+  固定词表）后透传给现有 `/api/storage` 视图与控制台；Runner 的
+  `freed_bytes`、`last_reclaim_at`、`last_failure` 继续作为其执行记
+  录。
+
 ## 真实限制
 
 - Connector 会话材料、飞书群材料的独立归档与孤儿附件回收不在本文档范
