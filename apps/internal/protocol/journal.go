@@ -76,6 +76,7 @@ type JournalSummary struct {
 	Delegation   int            `json:"delegation,omitempty"`
 	Launch       int            `json:"launch,omitempty"`
 	Attempt      int            `json:"attempt,omitempty"`
+	Instance     string         `json:"instance,omitempty"` // the run instance that owned the launch; a resumption of the same claim mints its own, so its launches never reuse a dead run's identities
 	CLI          string         `json:"cli,omitempty"`
 	Model        string         `json:"model,omitempty"`
 	ArgvKey      string         `json:"argv_key,omitempty"`

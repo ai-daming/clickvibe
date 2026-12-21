@@ -236,7 +236,7 @@ func TestRunDefaultJournalPersistsLaunchFragments(t *testing.T) {
 	found := false
 	for _, e := range entries {
 		sp := filepath.Join(root, e.Name())
-		if e.Name() != "lead-d0-l1-a1" {
+		if !strings.HasSuffix(e.Name(), "lead-d0-l1-a1") {
 			continue
 		}
 		found = true
@@ -266,5 +266,68 @@ func TestRunDefaultJournalPersistsLaunchFragments(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("the lead launch spool is missing under %s", root)
+	}
+}
+
+// A resumption of the same claim whose interrupted launch could not be
+// archived must never share the dead run's spool directory: a fresh run
+// launches the same member with the same per-member sequence, so a
+// session-blind spool name would overwrite the captured prompt and append
+// its own stream to the killed launch's fragments. The spool name is
+// therefore scoped by the session marker, and the interrupted spool stays
+// exactly as the kill left it until recovery archives it.
+func TestJournalReplayDoesNotClobberInterruptedSpool(t *testing.T) {
+	withoutNamespaceSandbox(t)
+	repo, bin, claim := launchFixture(t)
+	dead, sink, dir := journalTeam(t)
+	if dir != claim {
+		dir = claim
+		dead.dir = claim
+	}
+	id := LaunchIdent{Session: "dead-session", Member: "lead", Deleg: 0, Launch: 1, Attempt: 1}
+	j := &durableJournal{t: dead}
+	if err := j.SpoolBegin(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.SpoolFragment(id, "bodies/input.txt", []byte("the killed run's prompt\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.SpoolFragment(id, "bodies/stdout.raw", []byte("the killed run's partial stream\n")); err != nil {
+		t.Fatal(err)
+	}
+	sp := filepath.Join(claim, protocol.JournalRoot, dirName(id))
+
+	// A fresh resumption of the same claim: a new session, the same member
+	// and launch sequence, a launch that completes.
+	lead := piFakeModel(t, bin, "lead", "", []string{
+		`{"name":"cv_no_changes","arguments":{"summary":"nothing"}}`,
+	})
+	models := p.Models{Lead: lead, Worker: []string{"true"}, Reviewer: []string{"true"}, TimeoutSeconds: 30}
+	jb := baseJob(repo)
+	jb.Base = headSHA(t, repo)
+	jb.Branch = "clickvibe/ljournal-replay"
+	jb.Digest = "d-ljournal-replay"
+	if _, err := Run(context.Background(), jb, models, claim, sink); err != nil {
+		t.Fatalf("the resumption must run: %v", err)
+	}
+
+	input, err := os.ReadFile(filepath.Join(sp, "bodies", "input.txt"))
+	if err != nil || string(input) != "the killed run's prompt\n" {
+		t.Fatalf("the interrupted prompt must survive a resumption byte-exact: %v %q", err, input)
+	}
+	out, err := os.ReadFile(filepath.Join(sp, "bodies", "stdout.raw"))
+	if err != nil || string(out) != "the killed run's partial stream\n" {
+		t.Fatalf("the interrupted stream must not be appended to or overwritten: %v %q", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(sp, protocol.JournalOpenName)); err != nil {
+		t.Fatalf("the interrupted spool must stay open for recovery: %v", err)
+	}
+	var meta protocol.JournalSummary
+	b, err := os.ReadFile(filepath.Join(sp, protocol.JournalMetaName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if json.Unmarshal(b, &meta) != nil || meta.Session != "dead-session" {
+		t.Fatalf("the interrupted spool's identity must stay the dead run's: %s", b)
 	}
 }

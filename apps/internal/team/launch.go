@@ -35,6 +35,11 @@ type LaunchIdent struct {
 	Deleg   int // the member's delegation round within the run; 0 = no delegation (Lead, reviewers)
 	Launch  int
 	Attempt int
+	// Inst is the run instance that owned the launch. The session marker is
+	// deterministic per claim, so a resumption of the same claim would
+	// otherwise re-derive a dead run's identities for its own launches; the
+	// persisted instance scopes both the spool directory and the event IDs.
+	Inst string
 }
 
 // LaunchRecord is one completed CLI launch. RawStdout and RawStderr carry
@@ -208,6 +213,9 @@ func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDi
 	span.model = modelLabel(argv)
 	flag := sessionlessFlag(argv)
 	if t.launch != nil {
+		if dj, ok := t.launch.(interface{ journalInstance() string }); ok {
+			span.ident.Inst = dj.journalInstance()
+		}
 		span.stateDir = stateDir
 		// Attributable before exec: a crash after this point leaves an
 		// open spool the journal can salvage, never a silent hole.
