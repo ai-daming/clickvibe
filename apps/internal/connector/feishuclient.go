@@ -6,9 +6,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -144,6 +146,34 @@ func validFsID(s string) bool {
 	return !strings.ContainsAny(s, "/?#")
 }
 
+// fsUnknownErr marks a failure raised after the request may already have
+// reached the provider — transport errors, HTTP status errors, malformed
+// responses and any response the caller cannot interpret — so the send
+// outcome is unknown rather than a definite non-send.
+type fsUnknownErr struct{ *phaseErr }
+
+// unknownFailf builds an outcome-unknown phase failure.
+func unknownFailf(phase, format string, args ...any) error {
+	pe, _ := failf(phase, format, args...).(*phaseErr)
+	return &fsUnknownErr{phaseErr: pe}
+}
+
+func unknownf(phase string, secrets []string, err error) error {
+	var pe *phaseErr
+	if !errors.As(causef(phase, secrets, err), &pe) {
+		return causef(phase, secrets, err)
+	}
+	return &fsUnknownErr{phaseErr: pe}
+}
+
+// fsOutcomeUnknown reports whether the provider may have processed the
+// request despite the reported failure; only then may a retry reuse the
+// original dedup uuid instead of starting a fresh request.
+func fsOutcomeUnknown(err error) bool {
+	var u *fsUnknownErr
+	return errors.As(err, &u)
+}
+
 // send is the shared authenticated JSON transport for message endpoints: one
 // attempt, cached tenant token, no redirect following (client-level policy),
 // bounded response read, and a numeric-code-only receipt. Raw response text
@@ -163,15 +193,17 @@ func (c *fsClient) send(ctx context.Context, phase, method, apiPath string, body
 	req.Header.Set("Authorization", "Bearer "+tok)
 	res, err := c.http.Do(req)
 	if err != nil {
-		return "", causef(phase, append(c.secrets, tok), err)
+		return "", unknownf(phase, append(c.secrets, tok), err)
 	}
 	defer res.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(res.Body, 64<<10))
 	if err != nil {
-		return "", causef(phase, append(c.secrets, tok), err)
+		return "", unknownf(phase, append(c.secrets, tok), err)
 	}
 	if res.StatusCode != http.StatusOK {
-		return "", failf(phase, "http %d", res.StatusCode)
+		// The provider answers after the message may have been processed;
+		// the caller must treat the outcome as unknown.
+		return "", unknownFailf(phase, "http %d", res.StatusCode)
 	}
 	var ack struct {
 		fsAck
@@ -180,12 +212,119 @@ func (c *fsClient) send(ctx context.Context, phase, method, apiPath string, body
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &ack); err != nil {
-		return "", failf(phase, "响应不是有效 JSON")
+		return "", unknownFailf(phase, "响应不是有效 JSON")
 	}
 	if err := ack.check(phase); err != nil {
-		return "", err
+		var pe *phaseErr
+		if !errors.As(err, &pe) {
+			return "", err
+		}
+		return "", &fsUnknownErr{phaseErr: pe}
 	}
 	return ack.Data.MessageID, nil
+}
+
+// findChatMessage scans the bound chat's history for a top-level text
+// message sent by this very bot whose body content matches want — the exact
+// saved JSON body — created no earlier than since. It paginates the whole
+// relevant time range (newest first) instead of trusting only the latest
+// page, and verifies each candidate's sender is this bot (sender_type app
+// and the configured app id) so a group member's message with a copied body
+// can never be bound as the topic root; it returns "" without error when
+// nothing qualifies. The scan is bounded to fsHistoryMaxPages pages so a
+// reconciliation never walks an unbounded history.
+func (c *fsClient) findChatMessage(ctx context.Context, phase, chatID, want string, since time.Time) (string, error) {
+	if !validFsID(chatID) || want == "" {
+		return "", failf(phase, "非法的会话 ID")
+	}
+	tok, err := c.accessToken(ctx)
+	if err != nil {
+		return "", err
+	}
+	for page, pageToken := 0, ""; page < fsHistoryMaxPages; page++ {
+		q := url.Values{}
+		q.Set("container_id_type", "chat")
+		q.Set("container_id", chatID)
+		q.Set("start_time", strconv.FormatInt(since.Unix(), 10))
+		q.Set("end_time", strconv.FormatInt(time.Now().Unix()+60, 10))
+		q.Set("sort", "ByCreateTimeDesc")
+		q.Set("page_size", "50")
+		if pageToken != "" {
+			q.Set("page_token", pageToken)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/open-apis/im/v1/messages?"+q.Encode(), nil)
+		if err != nil {
+			return "", failf(phase, "构造请求失败")
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		res, err := c.http.Do(req)
+		if err != nil {
+			return "", causef(phase, append(c.secrets, tok), err)
+		}
+		raw, err := func() ([]byte, error) {
+			defer res.Body.Close()
+			return io.ReadAll(io.LimitReader(res.Body, 1<<20))
+		}()
+		if err != nil {
+			return "", causef(phase, append(c.secrets, tok), err)
+		}
+		if res.StatusCode != http.StatusOK {
+			return "", failf(phase, "http %d", res.StatusCode)
+		}
+		var ack struct {
+			fsAck
+			Data struct {
+				Items []struct {
+					MessageID string `json:"message_id"`
+					RootID    string `json:"root_id"`
+					MsgType   string `json:"msg_type"`
+					Body      struct {
+						Content string `json:"content"`
+					} `json:"body"`
+					Sender struct {
+						ID         string `json:"id"`
+						SenderType string `json:"sender_type"`
+					} `json:"sender"`
+				} `json:"items"`
+				HasMore   bool   `json:"has_more"`
+				PageToken string `json:"page_token"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(raw, &ack); err != nil {
+			return "", failf(phase, "响应不是有效 JSON")
+		}
+		if err := ack.check(phase); err != nil {
+			return "", err
+		}
+		for _, it := range ack.Data.Items {
+			if it.MsgType != "text" || it.RootID != "" || !validFsID(it.MessageID) {
+				continue
+			}
+			// Only a message the bot itself sent may be bound: the original
+			// auto-root POST carried this app's credentials, so its history
+			// entry reports sender_type app and this app id. A group member
+			// forwarding the same text stays a user and is skipped.
+			if it.Sender.SenderType != "app" || it.Sender.ID != c.appID {
+				continue
+			}
+			// body.content is the JSON string exactly as the send carried it; the
+			// saved body is byte-identical, so compare it directly.
+			if it.Body.Content != want {
+				continue
+			}
+			return it.MessageID, nil
+		}
+		if !ack.Data.HasMore || ack.Data.PageToken == "" {
+			return "", nil
+		}
+		pageToken = ack.Data.PageToken
+	}
+	// The bounded scan ran out of pages while the API still reported more:
+	// the original may exist but was not proven, so this is not a clean
+	// "not found". Return a distinct error so the caller logs the cap and
+	// keeps the request pending — the next notification re-enters
+	// reconciliation and nothing is ever resent.
+	return "", failf(phase, "核对翻页达到上限(%d)", fsHistoryMaxPages)
 }
 
 // post is the single in-thread reply transport shared by text replies and
@@ -204,6 +343,25 @@ func (c *fsClient) post(ctx context.Context, phase, rootID, key, msgType, conten
 	})
 	return c.send(ctx, phase, http.MethodPost,
 		"/open-apis/im/v1/messages/"+url.PathEscape(rootID)+"/reply", payload)
+}
+
+// postRoot sends one top-level group message that anchors a new topic, with
+// the same single-attempt, stable-uuid transport as in-thread replies. The
+// caller owns the uuid validity window: Feishu only guarantees uuid
+// uniqueness for one hour, so a retry outside the saved request's window
+// must never reuse the key.
+func (c *fsClient) postRoot(ctx context.Context, phase, chatID, key, msgType, content string) (string, error) {
+	if !validFsID(chatID) || key == "" {
+		return "", failf(phase, "非法的会话 ID")
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"receive_id": chatID,
+		"msg_type":   msgType,
+		"content":    content,
+		"uuid":       replyUUID(key),
+	})
+	return c.send(ctx, phase, http.MethodPost,
+		"/open-apis/im/v1/messages?receive_id_type=chat_id", payload)
 }
 
 // PATCH takes the clicked message ID, not the topic root.
