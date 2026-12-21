@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -729,4 +731,563 @@ func TestFeishuProgressOperationalCardsStillWork(t *testing.T) {
 		t.Fatalf("progress flow must not interfere with card flows, posts=%d", n)
 	}
 	pt.assertNoReq()
+}
+
+// ---- member detail: per-member rows, bounded folding, links, fallback ----
+
+func TestFeishuProgressMemberRowsAndLinks(t *testing.T) {
+	pt := newProgressTest(t, "", nil)
+	pt.bindConv("demo", "demo-1", "oc1", "om_r1", "ou_a", false)
+	s := protocol.ProgressSummary{
+		Stage: "方案与开发验证", Pulse: "团队正在执行任务，最近活跃于 14:52。",
+		IssueURL: "https://github.com/ai-daming/clickvibe/issues/617",
+		PRURL:    "https://github.com/ai-daming/clickvibe/pull/42",
+		Members: []protocol.MemberProgress{
+			{Role: "lead", ID: "lead", State: "running", Activity: "go test", ElapsedSeconds: 95},
+			{Role: "worker", ID: "dev-a", State: "queued"},
+			{Role: "worker", ID: "dev-b", State: "running", Activity: "git diff", ElapsedSeconds: 45},
+			{Role: "reviewer", ID: "rev", State: "idle"},
+		},
+	}
+	pt.emit("demo", "demo-1", s, true)
+	card := progressCardOf(t, pt.waitReq())
+	md := cardMarkdown(t, card)
+	for _, want := range []string{
+		"成员动态：",
+		"负责 · lead · 进行中 · go test · 1分35秒",
+		"排队中", "dev-a",
+		"dev-b · 进行中 · git diff · 45秒",
+		"审查 · rev · 等待中",
+		"[查看工单](https://github.com/ai-daming/clickvibe/issues/617)",
+		"[查看 PR](https://github.com/ai-daming/clickvibe/pull/42)",
+	} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("card must expand %q per member, got %q", want, md)
+		}
+	}
+	if strings.Contains(md, "Worker ×") || strings.Contains(md, "UTC+") {
+		t.Fatalf("members must not merge and times must stay compact: %q", md)
+	}
+
+	// Identical content skips; a member change inside the throttle window is
+	// a same-stage pulse and stays throttled; past the window it renders in
+	// place — never a second card.
+	pt.clock.Add(5 * time.Second)
+	pt.emit("demo", "demo-1", s, false)
+	pt.assertNoReq()
+	pt.clock.Add(31 * time.Second)
+	s.Members[2].Activity = "go build"
+	pt.emit("demo", "demo-1", s, false)
+	r := pt.waitReq()
+	if r.kind != "patch" || r.id != "om_prog_1" {
+		t.Fatalf("a member change past the window must patch in place, got %s %s", r.kind, r.id)
+	}
+	if md := cardMarkdown(t, progressCardOf(t, r)); !strings.Contains(md, "go build") {
+		t.Fatalf("member change must render: %q", md)
+	}
+	pt.assertNoReq()
+	if n := pt.feishu.posts.Load(); n != 1 {
+		t.Fatalf("member detail must stay on the one card, posts=%d", n)
+	}
+}
+
+func TestFeishuProgressMembersBoundedFold(t *testing.T) {
+	members := []protocol.MemberProgress{
+		{Role: "worker", ID: "active-1", State: "running", Activity: "go test", ElapsedSeconds: 10},
+		{Role: "worker", ID: "active-2", State: "idle"},
+	}
+	for i := range 16 {
+		members = append(members, protocol.MemberProgress{Role: "worker", ID: fmt.Sprintf("done-%d", i), State: "stopped"})
+	}
+	md := progressMembersTestView(t, protocol.ProgressSummary{Stage: "x", Members: members})
+	for _, want := range []string{"active-1", "active-2", "…另有 4 人已结束"} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("active members must show fully and ended members fold: %q", md)
+		}
+	}
+	for i := 12; i < 16; i++ {
+		if strings.Contains(md, fmt.Sprintf("done-%d", i)) {
+			t.Fatalf("folded ended members must not render: %q", md)
+		}
+	}
+	// The ended history stops at fsProgressEndedLines; every active row is
+	// above the cap and renders whole.
+	if got := strings.Count(md, "done-"); got != fsProgressEndedLines {
+		t.Fatalf("exactly the capped ended members must show, got %d", got)
+	}
+}
+
+// TestFeishuProgressQueuedMembersRenderFully: the issue requires every
+// active member, queued included, to render individually. Twenty queued
+// workers — far beyond the producing team's worker capacity — all appear
+// on the card, with no folding of active rows, and the whole card payload
+// stays within the provider's measured budget.
+func TestFeishuProgressQueuedMembersRenderFully(t *testing.T) {
+	var members []protocol.MemberProgress
+	for i := range 20 {
+		members = append(members, protocol.MemberProgress{
+			Role: "worker", ID: fmt.Sprintf("queued-%02d", i), State: "queued"})
+	}
+	card := progressCard("demo-1", protocol.ProgressSummary{Stage: "x", Members: members})
+	md := cardMarkdown(t, card)
+	for i := range 20 {
+		if !strings.Contains(md, fmt.Sprintf("queued-%02d", i)) {
+			t.Fatalf("queued member %d must render individually: %q", i, md)
+		}
+	}
+	if strings.Contains(md, "未展示") || strings.Contains(md, "已结束") {
+		t.Fatalf("a representable active roster must not fold: %q", md)
+	}
+	assertCardWithinBudget(t, card)
+}
+
+// TestFeishuProgressQueuedAndEndedHistory: twenty queued workers plus a
+// large ended history: every active row renders, the ended history stops
+// at its cap and folds into one remaining-count line, and the card stays
+// within the provider budget.
+func TestFeishuProgressQueuedAndEndedHistory(t *testing.T) {
+	var members []protocol.MemberProgress
+	for i := range 20 {
+		members = append(members, protocol.MemberProgress{
+			Role: "worker", ID: fmt.Sprintf("queued-%02d", i), State: "queued"})
+	}
+	for i := range 40 {
+		members = append(members, protocol.MemberProgress{
+			Role: "worker", ID: fmt.Sprintf("done-%02d", i), State: "stopped"})
+	}
+	card := progressCard("demo-1", protocol.ProgressSummary{Stage: "x", Members: members})
+	md := cardMarkdown(t, card)
+	for i := range 20 {
+		if !strings.Contains(md, fmt.Sprintf("queued-%02d", i)) {
+			t.Fatalf("queued member %d must render while history folds: %q", i, md)
+		}
+	}
+	if !strings.Contains(md, "…另有 28 人已结束") {
+		t.Fatalf("the ended history must fold into a count line: %q", md)
+	}
+	if got := strings.Count(md, "done-"); got != fsProgressEndedLines {
+		t.Fatalf("exactly the capped ended members must show, got %d", got)
+	}
+	if strings.Contains(md, "done-12") {
+		t.Fatalf("a folded ended member must not render: %q", md)
+	}
+	assertCardWithinBudget(t, card)
+}
+
+// TestFeishuProgressImpossibleOverflowFoldsActiveLast: only a roster that
+// is physically unrepresentable within the provider's card payload budget
+// folds at all, and it folds ended rows first — active rows are the very
+// last resort. The delivered card always stays within the measured limit.
+func TestFeishuProgressImpossibleOverflowFoldsActiveLast(t *testing.T) {
+	var members []protocol.MemberProgress
+	for i := range 60 {
+		members = append(members, protocol.MemberProgress{
+			Role: "worker", ID: fmt.Sprintf("done-%02d", i), State: "stopped"})
+	}
+	for i := range 900 {
+		members = append(members, protocol.MemberProgress{
+			Role: "worker", ID: fmt.Sprintf("queued-%03d", i), State: "queued"})
+	}
+	card := progressCard("demo-1", protocol.ProgressSummary{Stage: "x", Members: members})
+	md := cardMarkdown(t, card)
+	assertCardWithinBudget(t, card)
+	if !strings.Contains(md, "成员动态：") {
+		t.Fatalf("the member block must survive the overflow: %q", md)
+	}
+	// Ended rows fold first: active rows only fold once no ended row is
+	// left, so any rendered active row must be the lowest-numbered ones.
+	if !strings.Contains(md, "queued-000") {
+		t.Fatalf("the first active members render before any folding: %q", md)
+	}
+	activeRendered := strings.Count(md, "queued-")
+	if activeRendered >= 900 || activeRendered == 0 {
+		t.Fatalf("the active overflow must fold partially, got %d rows", activeRendered)
+	}
+	for i := activeRendered; i < 900; i++ {
+		if strings.Contains(md, fmt.Sprintf("queued-%03d", i)) {
+			t.Fatalf("a folded active member must not render: %q", md)
+		}
+	}
+	if !strings.Contains(md, "…另有") {
+		t.Fatalf("the overflow must name its remaining count: %q", md)
+	}
+}
+
+// assertCardWithinBudget measures the exact JSON the connector would hand
+// to the provider and holds it below the documented card budget.
+func assertCardWithinBudget(t *testing.T, card map[string]any) {
+	t.Helper()
+	raw, err := json.Marshal(card)
+	if err != nil {
+		t.Fatalf("card must marshal: %v", err)
+	}
+	if len(raw) > fsProgressCardBytes {
+		t.Fatalf("card payload %d exceeds the provider budget %d", len(raw), fsProgressCardBytes)
+	}
+}
+
+// TestFeishuProgressIDRenderingPreservesDistinctIDs: safe rendering keeps
+// identifier characters verbatim, so underscore and non-underscore ids
+// never collapse into the same line, while markdown structure, path
+// separators and schemes still cannot survive into the card.
+func TestFeishuProgressIDRenderingPreservesDistinctIDs(t *testing.T) {
+	members := []protocol.MemberProgress{
+		{Role: "worker", ID: "worker_1", State: "running"},
+		{Role: "worker", ID: "worker1", State: "running"},
+		{Role: "lead", ID: "", State: "running"},
+		{Role: "cupbearer", ID: "/home/daming/secret-env", State: "running"},
+	}
+	md := progressMembersTestView(t, protocol.ProgressSummary{Stage: "x", Members: members})
+	if !strings.Contains(md, "worker_1") || !strings.Contains(md, "worker1") {
+		t.Fatalf("distinct ids must render verbatim: %q", md)
+	}
+	if strings.Count(md, "worker_1 · ") != 1 || strings.Count(md, "· worker1") != 1 {
+		t.Fatalf("the two ids must stay distinguishable: %q", md)
+	}
+	if !strings.Contains(md, "成员 · ") {
+		t.Fatalf("an unknown role must use the fixed neutral label: %q", md)
+	}
+	for _, banned := range []string{"/home", "daming", "secret-env", "https://"} {
+		if strings.Contains(md, banned) {
+			t.Fatalf("a path-like id must not leak its path: %q contains %q", md, banned)
+		}
+	}
+}
+
+func progressMembersTestView(t *testing.T, s protocol.ProgressSummary) string {
+	t.Helper()
+	card := progressCard("demo-1", s)
+	return cardMarkdown(t, card)
+}
+
+// ---- hostile member fields degrade safely and never leak into the card ----
+
+func TestFeishuProgressHostileMemberFieldsDegrade(t *testing.T) {
+	logs := captureProgressLogs(t)
+	pf := newProgressFeishu(t)
+	pt := newProgressTest(t, "", pf)
+	pt.bindConv("demo", "demo-1", "oc1", "om_r1", "ou_a", false)
+	s := protocol.ProgressSummary{
+		Stage: "方案与开发验证", Pulse: "推进",
+		Members: []protocol.MemberProgress{
+			{Role: "worker", ID: "dev[ok](https://evil.example) *bad*", State: "running",
+				Activity: "curl https://internal.example.com -H secret", ElapsedSeconds: -5},
+			{Role: "lead", ID: strings.Repeat("长", 80), State: "stopped", ElapsedSeconds: 3700},
+		},
+	}
+	pt.emit("demo", "demo-1", s, true)
+	card := progressCardOf(t, pt.waitReq())
+	text := cardText(t, card)
+	for _, banned := range []string{"[ok]", "https://evil.example", "internal.example.com", "-H", "secret", "```", "\n\n\n"} {
+		if strings.Contains(text, banned) {
+			t.Fatalf("hostile member field leaked %q into the card: %s", banned, text)
+		}
+	}
+	// A URL-like id never renders verbatim, not even separator-free; the
+	// ordinary long id clips and the elapsed time still renders.
+	if md := cardMarkdown(t, card); !strings.Contains(md, "- 开发 · 成员 · 进行中") ||
+		!strings.Contains(md, strings.Repeat("长", 40)) || !strings.Contains(md, "1小时01分") {
+		t.Fatalf("safe ids and the elapsed time must still render: %q", md)
+	}
+
+	// The render still respects the failure contract: a patch failure stays
+	// bounded, redacted and suppressed, with the members on the same card.
+	pf.mu.Lock()
+	pf.patchHook = func() (int, int) { return http.StatusTooManyRequests, 99991672 }
+	pf.mu.Unlock()
+	pt.clock.Add(time.Hour)
+	s.Members[0].State = "idle"
+	pt.emit("demo", "demo-1", s, false)
+	if r := pt.waitReq(); r.kind != "patch" || r.id != "om_prog_1" {
+		t.Fatalf("expected one in-place attempt, got %s %s", r.kind, r.id)
+	}
+	pt.clock.Add(time.Hour)
+	pt.emit("demo", "demo-1", s, false)
+	pt.assertNoReq()
+	if n := pf.posts.Load(); n != 1 {
+		t.Fatalf("failures must never spawn a replacement card, posts=%d", n)
+	}
+	if logged := logs.String(); strings.Contains(logged, "secret") || strings.Contains(logged, "s3cret-app") {
+		t.Fatalf("failure diagnostics must stay redacted: %q", logged)
+	}
+}
+
+// ---- an empty team degrades to the basic card ----
+
+func TestFeishuProgressWithoutMembersDegrades(t *testing.T) {
+	pt := newProgressTest(t, "", nil)
+	pt.bindConv("demo", "demo-1", "oc1", "om_r1", "ou_a", false)
+	pt.emit("demo", "demo-1", protocol.ProgressSummary{
+		Stage: "待领取", Pulse: "任务已就绪，等待团队领取，最近进展时间未知。",
+		IssueURL: "https://github.com/ai-daming/clickvibe/issues/617",
+	}, true)
+	card := progressCardOf(t, pt.waitReq())
+	md := cardMarkdown(t, card)
+	if strings.Contains(md, "成员动态") {
+		t.Fatalf("no members means no member block: %q", md)
+	}
+	if !strings.Contains(md, "阶段：待领取") || !strings.Contains(md, "[查看工单](https://github.com/ai-daming/clickvibe/issues/617)") {
+		t.Fatalf("the degraded card must keep the stage and the link: %q", md)
+	}
+}
+
+// TestFeishuProgressEmptyAndNilMembersSkipIdentically: the one authoritative
+// equality treats an empty and an absent member list as the same content,
+// so a caller that switches representation never re-renders the card.
+func TestFeishuProgressEmptyAndNilMembersSkipIdentically(t *testing.T) {
+	pt := newProgressTest(t, "", nil)
+	pt.bindConv("demo", "demo-1", "oc1", "om_r1", "ou_a", false)
+	first := protocol.ProgressSummary{Stage: "开发", Pulse: "推进",
+		Members: []protocol.MemberProgress{}}
+	pt.emit("demo", "demo-1", first, true)
+	if r := pt.waitReq(); r.kind != "post" {
+		t.Fatalf("the first tick must post, got %s", r.kind)
+	}
+	pt.clock.Add(time.Hour)
+	second := first
+	second.Members = nil
+	pt.emit("demo", "demo-1", second, false)
+	pt.assertNoReq()
+}
+
+// TestFeishuProgressNearLimitCardMeasuredToEdge: a fixed, oversized roster
+// — 264 active members (lead, two queued workers, an idle reviewer and
+// 260 uniformly rendered running workers) plus 40 ended workers — is
+// folded deterministically against the exact marshaled card JSON until it
+// fits the provider budget. The folded card must stay at or under the
+// 30 KB documented limit yet within one uniform member row of the edge,
+// keep every active row that still fits with an exact remaining count,
+// fold the ended history first into its own exact remaining count, and
+// keep the issue/PR links last on the card.
+func TestFeishuProgressNearLimitCardMeasuredToEdge(t *testing.T) {
+	stage, pulse := strings.Repeat("阶", 32), strings.Repeat("测", 300)
+	issueURL := "https://github.com/ai-daming/clickvibe/issues/617"
+	prURL := "https://github.com/ai-daming/clickvibe/pull/617"
+	const activeWorkers, endedWorkers = 3000, 40
+	members := make([]protocol.MemberProgress, 0, 4+activeWorkers+endedWorkers)
+	members = append(members,
+		protocol.MemberProgress{Role: "lead", ID: "lead-1", State: "running", Activity: "review", ElapsedSeconds: 90},
+		protocol.MemberProgress{Role: "worker", ID: "live-1", State: "queued"},
+		protocol.MemberProgress{Role: "worker", ID: "live-2", State: "queued"},
+		protocol.MemberProgress{Role: "reviewer", ID: "rev-1", State: "idle", Activity: "cv_review", ElapsedSeconds: 30})
+	for i := 0; i < activeWorkers; i++ {
+		members = append(members, protocol.MemberProgress{
+			Role: "worker", ID: fmt.Sprintf("worker-%04d", i), State: "running", Activity: "go test", ElapsedSeconds: 30})
+	}
+	for i := 0; i < endedWorkers; i++ {
+		members = append(members, protocol.MemberProgress{
+			Role: "worker", ID: fmt.Sprintf("done-%04d", i), State: "stopped", Activity: "go test", ElapsedSeconds: 30})
+	}
+	summary := protocol.ProgressSummary{
+		Stage: stage, Pulse: pulse, ActiveAt: "14:52", NeedsAction: true,
+		Members: members, IssueURL: issueURL, PRURL: prURL}
+
+	card := progressCard("demo-1", summary)
+	raw, err := json.Marshal(card)
+	if err != nil {
+		t.Fatalf("card must marshal: %v", err)
+	}
+	if size := len(raw); size > fsProgressCardBytes {
+		t.Fatalf("near-limit card payload %d exceeds the provider budget %d", size, fsProgressCardBytes)
+	}
+	// The exact-fit and one-byte-over boundaries are covered
+	// deterministically by TestFeishuProgressSizingMatchesExactEncodedFit;
+	// this fixture holds the bounded content invariants at production
+	// scale.
+	if again, err := json.Marshal(progressCard("demo-1", summary)); err != nil || len(again) != len(raw) {
+		t.Fatalf("the fixture must fold deterministically: %d then %d (%v)", len(raw), len(again), err)
+	}
+
+	md := cardMarkdown(t, card)
+	for _, id := range []string{"lead-1", "live-1", "live-2", "rev-1"} {
+		if !strings.Contains(md, id) {
+			t.Fatalf("an active member must survive near-limit folding: %q", md)
+		}
+	}
+	// The roster folds from the tail: every shown worker id renders in
+	// order, the first dropped worker id renders nowhere, and the two
+	// omission notices carry the exact remaining counts.
+	activeHidden := activeOmissionCount(t, md)
+	endedShown := strings.Count(md, " · 已结束 · ")
+	if endedShown > fsProgressEndedLines {
+		t.Fatalf("the ended history must stay within its display bound %d: %q", fsProgressEndedLines, md)
+	}
+	endedHidden := endedOmissionCount(t, md)
+	if activeHidden+endedHidden == 0 {
+		t.Fatalf("an oversized roster must fold: %q", md)
+	}
+	activeShown := 4 + activeWorkers - activeHidden
+	for i := 0; i < activeShown-4; i++ {
+		if !strings.Contains(md, fmt.Sprintf("worker-%04d", i)) {
+			t.Fatalf("fitting active row worker-%04d must render: %q", i, md)
+		}
+	}
+	if activeHidden < activeWorkers && strings.Contains(md, fmt.Sprintf("worker-%04d", activeShown-4)) {
+		t.Fatalf("dropped active row worker-%04d must not render: %q", activeShown-4, md)
+	}
+	if activeHidden > 0 && !strings.Contains(md, fmt.Sprintf("…另有 %d 名活跃成员未展示", activeHidden)) {
+		t.Fatalf("the active omission notice must carry the exact remaining count %d: %q", activeHidden, md)
+	}
+	if endedShown > 0 && endedHidden != endedWorkers-endedShown {
+		t.Fatalf("the ended omission notice must carry the exact remaining count %d: %q", endedWorkers-endedShown, md)
+	}
+	if endedShown == 0 && endedHidden != endedWorkers {
+		t.Fatalf("the ended history must fold first on an oversized active roster: got %d hidden, want %d: %q", endedHidden, endedWorkers, md)
+	}
+	if !strings.Contains(md, fmt.Sprintf("…另有 %d 人已结束", endedWorkers)) {
+		t.Fatalf("the ended omission notice must carry the exact remaining count %d: %q", endedWorkers, md)
+	}
+	trimmed := strings.TrimRight(md, " \n")
+	if !strings.HasSuffix(trimmed, "]("+prURL+")") {
+		t.Fatalf("the PR link must render last on the card: %q", md)
+	}
+}
+
+// activeOmissionCount reads the exact count from the active-members
+// omission notice; a missing notice means zero hidden active members.
+func activeOmissionCount(t *testing.T, md string) int {
+	t.Helper()
+	return omissionCount(t, md, "名活跃成员未展示")
+}
+
+// endedOmissionCount reads the exact count from the ended-history
+// omission notice; a missing notice means zero hidden ended members.
+func endedOmissionCount(t *testing.T, md string) int {
+	t.Helper()
+	return omissionCount(t, md, "人已结束")
+}
+
+// omissionCount parses the exact remaining count from the notice
+// "…另有 N" + marker.
+func omissionCount(t *testing.T, md, marker string) int {
+	t.Helper()
+	end := strings.Index(md, marker)
+	if end < 0 {
+		return 0
+	}
+	prefix := "…另有 "
+	start := strings.LastIndex(md[:end], prefix)
+	if start < 0 {
+		t.Fatalf("malformed omission notice in %q", md)
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(md[start+len(prefix) : end]))
+	if err != nil {
+		t.Fatalf("unreadable omission count in %q: %v", md, err)
+	}
+	return n
+}
+
+// memberBlockHarness builds the production composition — the same shape
+// progressCard assembles around a fixed stage line — with or without the
+// footer link, and measures it with an independent json.Marshal of the
+// rendered card skeleton, so no production sizing code participates in
+// the measurement.
+func memberBlockHarness(t *testing.T, withFooter bool) (measure func(block string) int) {
+	t.Helper()
+	md := "阶段：开发\n需要你拍板"
+	links := ""
+	if withFooter {
+		links = "[查看工单](https://github.com/ai-daming/clickvibe/issues/617)"
+	}
+	compose := func(block string) string {
+		m := md
+		if block != "" {
+			m += "\n" + block
+		}
+		if links != "" {
+			m += "\n" + links
+		}
+		return m
+	}
+	measure = func(block string) int {
+		raw, err := json.Marshal(renderProgressCard("demo-1", "blue", compose(block)))
+		if err != nil {
+			t.Fatalf("harness card must marshal: %v", err)
+		}
+		return len(raw)
+	}
+	return measure
+}
+
+// harnessMembers is a small roster with both active rows and ended
+// history, so folding has an ended row to give up first.
+func harnessMembers() []protocol.MemberProgress {
+	return []protocol.MemberProgress{
+		{Role: "lead", ID: "lead-1", State: "running", Activity: "review", ElapsedSeconds: 90},
+		{Role: "worker", ID: "dev-1", State: "running", Activity: "go test", ElapsedSeconds: 30},
+		{Role: "worker", ID: "done-1", State: "stopped", Activity: "go build", ElapsedSeconds: 600},
+		{Role: "worker", ID: "done-2", State: "stopped", Activity: "go vet", ElapsedSeconds: 120},
+	}
+}
+
+// TestFeishuProgressSizingMatchesExactEncodedFit: sizing and rendering
+// share one composition, so the measured bytes are the emitted bytes. A
+// budget equal to the independently marshalled full-card size renders the
+// whole roster exactly at the limit; one byte less folds the last ended
+// row and still fits. Both boundaries hold with and without the footer
+// link — an empty footer adds no phantom newline to the measurement.
+func TestFeishuProgressSizingMatchesExactEncodedFit(t *testing.T) {
+	for _, withFooter := range []bool{true, false} {
+		measure := memberBlockHarness(t, withFooter)
+		members := harnessMembers()
+		full := memberBlock(members, measure, math.MaxInt)
+		if full == "" || !strings.Contains(full, "成员动态：") {
+			t.Fatalf("an unbudgeted roster must render whole: %q", full)
+		}
+		fit := measure(full)
+
+		// Exact fit: every row renders and the composed card measures
+		// exactly the budget under an independent json.Marshal.
+		got := memberBlock(members, measure, fit)
+		if got != full {
+			t.Fatalf("an exact budget must not fold anything (footer=%v): got %q want %q", withFooter, got, full)
+		}
+		if size := measure(got); size != fit {
+			t.Fatalf("exact-fit sizing must match the emitted bytes: measured %d, emitted %d (footer=%v)", fit, size, withFooter)
+		}
+
+		// One byte over: only the last ended row folds, and the emitted
+		// card still fits the reduced budget.
+		folded := memberBlock(members, measure, fit-1)
+		if folded == "" || folded == full {
+			t.Fatalf("one byte over must fold exactly one row (footer=%v): %q", withFooter, folded)
+		}
+		if size := measure(folded); size > fit-1 {
+			t.Fatalf("folded card must fit the reduced budget: %d > %d (footer=%v)", size, fit-1, withFooter)
+		}
+		if !strings.Contains(folded, "…另有 1 人已结束") {
+			t.Fatalf("the folded card must carry the exact ended count (footer=%v): %q", withFooter, folded)
+		}
+		if strings.Contains(folded, "名活跃成员未展示") {
+			t.Fatalf("no active row may fold one byte over (footer=%v): %q", withFooter, folded)
+		}
+		if again := memberBlock(members, measure, fit-1); again != folded {
+			t.Fatalf("folding must be deterministic (footer=%v): %q then %q", withFooter, folded, again)
+		}
+	}
+}
+
+// TestFeishuProgressZeroVisibleKeepsBothNotices: when every row folds,
+// the block still renders the heading and both applicable omission
+// notices at the exact budget, and returns empty only when even that
+// block cannot fit — nothing unmeasured may reach the card.
+func TestFeishuProgressZeroVisibleKeepsBothNotices(t *testing.T) {
+	measure := memberBlockHarness(t, true)
+	members := []protocol.MemberProgress{
+		{Role: "worker", ID: "dev-1", State: "running", Activity: "go test", ElapsedSeconds: 30},
+		{Role: "worker", ID: "done-1", State: "stopped", Activity: "go vet", ElapsedSeconds: 120},
+	}
+	zero := fsMemberHeading + "\n" + activeOmission(1) + "\n" + endedOmission(1)
+	fit := measure(zero)
+
+	got := memberBlock(members, measure, fit)
+	if got != zero {
+		t.Fatalf("the zero-visible block must keep both notices exactly: got %q want %q", got, zero)
+	}
+	if size := measure(got); size != fit {
+		t.Fatalf("zero-visible sizing must match the emitted bytes: measured %d, emitted %d", fit, size)
+	}
+	if got := memberBlock(members, measure, fit-1); got != "" {
+		t.Fatalf("when even the notices cannot fit the whole block must drop: %q", got)
+	}
 }

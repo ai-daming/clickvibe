@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"reflect"
 	"strings"
 	"testing"
@@ -19,6 +20,10 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
+
+// compactClock matches the compact activity rendering: the bare clock time
+// within the observed day, or month-day plus clock time across midnight.
+var compactClock = regexp.MustCompile(`^(?:\d{2}:\d{2}|\d{2}-\d{2} \d{2}:\d{2})$`)
 
 // Hold a real cv_exec call across a normal Runner renewal. The model CLI is
 // scripted, but the tool endpoint, lease, stream and console reads are real.
@@ -125,12 +130,31 @@ call '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_no_chan
 		if m.ID != "lead" || m.State != "running" || !m.ToolActive || m.Activity != "curl" || m.ElapsedSeconds <= 0 || m.ContextBytes <= 0 {
 			t.Fatalf("unexpected active member: %+v", m)
 		}
-		if report.Progress == nil || report.Progress.NeedsAction || report.Progress.Stage == "" ||
-			!strings.Contains(report.Progress.Pulse, "最近活跃") || strings.Contains(report.Progress.Pulse, "未知") {
-			t.Fatalf("missing business pulse for the active tool: %+v", report.Progress)
+		prog := report.Progress
+		if prog == nil || prog.NeedsAction || prog.Stage == "" ||
+			strings.Contains(prog.Pulse, "最近活跃") || strings.Contains(prog.Pulse, "未知") {
+			t.Fatalf("missing business pulse for the active tool: %+v", prog)
 		}
-		business := report.Progress.Stage + report.Progress.Pulse
-		for _, hidden := range []string{"curl", "private-canary", job.Claim, job.Branch, job.Head, "console-key", "exec-key"} {
+		// The activity time renders exactly once, in the compact ActiveAt
+		// field; the Pulse sentence stays time-free and the verbose
+		// timezone format never appears anywhere in the summary.
+		if !compactClock.MatchString(prog.ActiveAt) {
+			t.Fatalf("missing compact ActiveAt for the active tool: %+v", prog)
+		}
+		if !strings.Contains(prog.Pulse, "1 人进行中") {
+			t.Fatalf("pulse must count the running member: %+v", prog)
+		}
+		// The running lead projects into the sanitized member list: role,
+		// state and the whitelisted activity label, nothing else.
+		if len(prog.Members) != 1 {
+			t.Fatalf("expected the running member in the progress summary: %+v", prog)
+		}
+		mp := prog.Members[0]
+		if mp.Role != "lead" || mp.ID != "lead" || mp.State != "running" || mp.Activity != "curl" {
+			t.Fatalf("unexpected progress member: %+v", mp)
+		}
+		business := prog.Stage + prog.Pulse + prog.ActiveAt + mp.Role + mp.ID + mp.State + mp.Activity
+		for _, hidden := range []string{"curl -fsS", "private-canary", job.Claim, job.Branch, job.Head, "console-key", "exec-key", "(UTC"} {
 			if hidden != "" && strings.Contains(business, hidden) {
 				t.Fatalf("engineering data in progress summary: %s", business)
 			}

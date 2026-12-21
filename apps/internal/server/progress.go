@@ -12,13 +12,32 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// progressTimeLayout renders an absolute wall-clock time with a numeric
-// zone offset, so a reader can never mistake it for naive local time.
-const progressTimeLayout = "2006-01-02 15:04:05 (UTC-07:00)"
+// compactActivityTime renders a recent activity time compactly: the clock
+// time alone within the observed calendar day, and with the month and day
+// once the reading crosses a day boundary. It feeds only the ActiveAt
+// display field; the Pulse sentence stays free of any time rendering.
+func compactActivityTime(at, observed time.Time) string {
+	sameDay := at.Year() == observed.Year() && at.YearDay() == observed.YearDay()
+	if sameDay {
+		return at.Format("15:04")
+	}
+	return at.Format("01-02 15:04")
+}
 
 // maxIdleSeconds is the largest idle reading the time arithmetic survives;
 // a corrupted larger reading is discarded, not clamped.
 const maxIdleSeconds = math.MaxInt64 / int64(time.Second)
+
+// memberIDRunes bounds a member identifier on the progress projection.
+const memberIDRunes = 64
+
+// clipRunes keeps a string within a rune budget.
+func clipRunes(s string, n int) string {
+	if r := []rune(s); len(r) > n {
+		return string(r[:n])
+	}
+	return s
+}
 
 // liveFacts is what one pass over the snapshot's running members
 // establishes: how many run, whether a reviewer runs, and the idle facts.
@@ -34,7 +53,62 @@ type liveFacts struct {
 func progress(it p.Item, snap *p.TeamSnapshot, observed time.Time, rounds []p.Review) p.ProgressSummary {
 	live := scanLive(snap)
 	stage, base := progressStage(it, snap, live, rounds)
-	return p.ProgressSummary{Stage: stage, Pulse: withFacts(base, snap, observed, live), NeedsAction: needsAction(it)}
+	return p.ProgressSummary{
+		Stage:       stage,
+		Pulse:       withFacts(base, snap, live),
+		NeedsAction: needsAction(it),
+		ActiveAt:    activeAt(snap, observed, live),
+		IssueURL:    p.SafeLink(it.Issue.URL),
+		PRURL:       p.SafeLink(it.PR.URL),
+		Members:     memberProgress(snap),
+	}
+}
+
+// activeAt renders the compact recent-activity time from the same idle
+// evidence the effort facts use; without usable evidence it stays empty,
+// so consumers never invent a time.
+func activeAt(snap *p.TeamSnapshot, observed time.Time, live liveFacts) string {
+	if !live.hasIdle || observed.IsZero() {
+		return ""
+	}
+	return compactActivityTime(observed.Add(-time.Duration(live.idle)*time.Second), observed)
+}
+
+// memberProgress projects the snapshot's members into sanitized display
+// facts. An unknown state reads as ended, a negative elapsed reading is
+// discarded, and an activity outside the SafeActivity whitelist is omitted
+// without rejecting the member.
+func memberProgress(snap *p.TeamSnapshot) []p.MemberProgress {
+	if snap == nil {
+		return nil
+	}
+	out := make([]p.MemberProgress, 0, len(snap.Members))
+	for _, m := range snap.Members {
+		state := m.State
+		switch state {
+		case "queued", "running", "idle", "stopped":
+		default:
+			state = "stopped"
+		}
+		elapsed := m.ElapsedSeconds
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		mp := p.MemberProgress{
+			Role:           strings.TrimSpace(clipRunes(p.Diagnostic(m.Role), 32)),
+			ID:             strings.TrimSpace(clipRunes(p.Diagnostic(m.ID), memberIDRunes)),
+			State:          state,
+			ElapsedSeconds: elapsed,
+		}
+		if a := p.SafeActivity(strings.TrimSpace(m.Activity)); a != "" {
+			mp.Activity = a
+		}
+		if mp.ID == "" {
+			mp.ID = "成员"
+		}
+		out = append(out, mp)
+	}
+	return out
 }
 
 // needsAction decides the NeedsAction banner: open approval, needs_input
@@ -121,9 +195,10 @@ func scanLive(snap *p.TeamSnapshot) liveFacts {
 	return f
 }
 
-// withFacts appends the effort facts and the trailing period, or says the
-// recent-activity time is unknown when no evidence supports an estimate.
-func withFacts(base string, snap *p.TeamSnapshot, observed time.Time, live liveFacts) string {
+// withFacts appends the effort facts and the trailing period. The
+// recent-activity time is not part of the sentence: it renders once, in
+// the ActiveAt display field, and every consumer reads that field.
+func withFacts(base string, snap *p.TeamSnapshot, live liveFacts) string {
 	facts := []string{}
 	if snap != nil {
 		switch {
@@ -136,11 +211,8 @@ func withFacts(base string, snap *p.TeamSnapshot, observed time.Time, live liveF
 			facts = append(facts, fmt.Sprintf("%d 人进行中", live.running))
 		}
 	}
-	if live.hasIdle && !observed.IsZero() {
-		at := observed.Add(-time.Duration(live.idle) * time.Second)
-		facts = append(facts, "最近活跃约 "+at.Format(progressTimeLayout))
-	} else {
-		facts = append(facts, "最近进展时间未知")
+	if len(facts) == 0 {
+		return base + "。"
 	}
 	return base + "，" + strings.Join(facts, "，") + "。"
 }
