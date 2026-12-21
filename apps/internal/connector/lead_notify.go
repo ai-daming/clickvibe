@@ -127,10 +127,14 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 	// The auto-root anchor must not interleave with a Team event reply on
 	// the same chat, so opening stays inside the delivery lock; it is
 	// released before any provider-bound request that has no shared state
-	// with the process path. The attention windows below (the Lead-ask
-	// round and the server action card) re-acquire the lock for the span of
-	// their snapshot and rollback; the terminal completion send, the topic
-	// reaction and the terminal approval receipt keep running outside it.
+	// with the process path. Every attention window re-acquires the lock
+	// for the span of its snapshot mutation, send and rollback: the Lead-ask
+	// round holds it from before the commit through the replies and any
+	// restore, the server action card holds it across h.actions and its
+	// own observation, and the done/deferred-receipt observations hold it
+	// around the pure state mutation only — the terminal completion send,
+	// the topic reaction, the terminal approval receipt and markDone keep
+	// running outside it (#624).
 	h.delivery.Unlock()
 	if root == "" {
 		return
@@ -139,11 +143,17 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 		// The deferred approval result observes the transition whichever
 		// entry approved the candidate. Its producer identity is the
 		// receipt Comment.ID (the server sets no RequestID on this path).
+		// This observation is an attention writer, so it must not interleave
+		// with a concurrent snapshot window's rollback on the same topic;
+		// it is pure persisted state, so the hold is short and spans no
+		// provider request (the card edit below stays outside the lock).
 		key := c.RequestID
 		if key == "" {
 			key = "receipt:" + c.ID
 		}
+		h.delivery.Lock()
 		h.observeAttention(root, project, issue, it, key, c.At)
+		h.delivery.Unlock()
 		b := cardBind{Root: root, Issue: issue, Head: it.PR.Head, Action: "approve"}
 		result := h.approvalResult(b, it, nil, nil)
 		if it.PR.Head == "" {
@@ -168,22 +178,26 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 		// delayed old ask or one already answered must stay silent, and a
 		// transient read failure fails closed (plain question still sent).
 		if h.questionCurrent(ctx, project, issue, c.RequestID) {
+			// The round commit and its rollback snapshot must sit inside one
+			// delivery-lock hold. Acquiring the lock only after the commit —
+			// as an earlier revision did — leaves a gap in which a card window
+			// holding the delivery lock commits or rolls back a round on the
+			// same topic, and an unconditional snapshot restore then
+			// resurrects the concurrently rolled-back round. The lock spans
+			// the replies and any restore (the defer covers both the success
+			// fall-through and the error return in the chunk loop); the lock
+			// order stays delivery → eng.mu, and the desk read above remains
+			// outside the lock.
+			h.delivery.Lock()
 			h.eng.mu.Lock()
 			ids, convID, tok, prev, ok := h.attentionAskWithSnapshotLocked(root, project, issue, it.QuestionID)
 			h.eng.mu.Unlock()
 			if ok {
 				body = mentionTextMarkup(ids) + "\n" + body
 				askConvID, askTok, askPrev = convID, tok, prev
-				// The committed round's rollback snapshot must stay valid until
-				// the send outcome is known. Hold the delivery lock across the
-				// replies and any restore so no other attention window (the
-				// process path's card window, a server announcement's own card)
-				// can commit or roll back a round on the same topic in between:
-				// an unconditional snapshot restore would otherwise resurrect a
-				// concurrently rolled-back round. The defer covers both the
-				// success fall-through and the error return in the chunk loop.
-				h.delivery.Lock()
 				defer h.delivery.Unlock()
+			} else {
+				h.delivery.Unlock()
 			}
 		}
 	} else if c.Role == "lead" {
@@ -241,12 +255,21 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 	}
 	if c.Role == "server" {
 		if done {
-			// The terminal completion send, the topic reaction and the mark
-			// all run outside the delivery lock so a slow or blocked Feishu
-			// request never keeps Team events waiting. A closed item opens no
-			// attention round and renders no action card, so no snapshot can
-			// span this unlocked window.
+			// The completion send, the topic reaction and the mark all run
+			// outside the delivery lock so a slow or blocked Feishu request
+			// never keeps Team events waiting (#624). The observation itself
+			// is still an attention writer and must not interleave with a
+			// concurrent snapshot window's rollback on the same topic, so it
+			// takes the delivery lock after the provider I/O above, holding
+			// only the pure persisted-state mutation. A closed item opens no
+			// round and renders no card, so the observation never sits
+			// inside a snapshot window itself; holding the lock here only
+			// orders it against one.
+			h.delivery.Lock()
 			h.observeAttention(root, project, issue, it, c.RequestID, c.At)
+			h.delivery.Unlock()
+			// The completion reply failed, but the topic still deserves its
+			// terminal reaction mark; markDone is itself deduplicated.
 			h.markDone(root, issue)
 			return
 		}

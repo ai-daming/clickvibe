@@ -34,9 +34,7 @@ type attnFake struct {
 	postFail      bool
 	postFailAfter int // 1-based: fail text replies from this count on (0 never)
 	postCount     int
-	gateUUID      string // when set, the POST with this uuid blocks until gate closes
-	gate          chan struct{}
-	gateToken     bool        // when set, the token endpoint blocks until gate closes
+	gates         map[string]chan struct{} // per-uuid (or "token") send gates
 	entered       chan string // provider-bound requests that reached their send
 	cards         chan attnCardReq
 	replies       chan string
@@ -44,21 +42,21 @@ type attnFake struct {
 	server        *httptest.Server
 }
 
-// holdGate blocks the caller until the configured gate closes when uuid is
-// the gated request. It reports the request as entered first, so a test can
+// holdGate blocks the caller until its uuid's gate closes when one is
+// configured. It reports the request as entered first, so a test can
 // observe the request sitting inside its send window deterministically.
 func (f *attnFake) holdGate(uuid string) {
 	f.mu.Lock()
-	match := f.gateUUID != "" && uuid == f.gateUUID
+	g := f.gates[uuid]
 	f.mu.Unlock()
-	if !match {
+	if g == nil {
 		return
 	}
 	select {
 	case f.entered <- "post:" + uuid:
 	default:
 	}
-	<-f.gate
+	<-g
 }
 
 func newAttnFake(t *testing.T) *attnFake {
@@ -68,18 +66,19 @@ func newAttnFake(t *testing.T) *attnFake {
 		cards:   make(chan attnCardReq, 128),
 		replies: make(chan string, 512),
 		patches: make(chan string, 128),
+		gates:   map[string]chan struct{}{},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+fsTokenPath, func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
-		waitGate := f.gateToken
+		waitGate := f.gates["token"]
 		f.mu.Unlock()
-		if waitGate {
+		if waitGate != nil {
 			select {
 			case f.entered <- "token":
 			default:
 			}
-			<-f.gate
+			<-waitGate
 		}
 		f.mu.Lock()
 		fail := f.tokenFails > 0
@@ -111,7 +110,7 @@ func newAttnFake(t *testing.T) *attnFake {
 		start := f.postFailAfter
 		f.mu.Unlock()
 		f.mu.Lock()
-		gated := req.UUID != "" && req.UUID == f.gateUUID
+		gated := req.UUID != "" && f.gates[req.UUID] != nil
 		f.mu.Unlock()
 		f.holdGate(req.UUID)
 		if gated {
