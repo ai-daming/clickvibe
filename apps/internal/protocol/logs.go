@@ -512,7 +512,7 @@ func logAttachmentOf(e Event) (LogAttachment, bool) {
 	}, true
 }
 
-func addManifestOriginal(m *LogExportManifest, idx map[string]int, a LogAttachment, eventID string) {
+func addManifestOriginal(m *LogExportManifest, idx map[string]int, a LogAttachment, eventID, project, issue string) {
 	if a.Digest == "" {
 		return
 	}
@@ -524,7 +524,8 @@ func addManifestOriginal(m *LogExportManifest, idx map[string]int, a LogAttachme
 	}
 	idx[a.Digest] = len(m.Originals)
 	entry := LogManifestOriginal{
-		Digest: a.Digest, Kind: a.Kind, Path: a.Path, Size: a.Size, DownloadURL: a.DownloadURL,
+		Digest: a.Digest, Kind: a.Kind, Path: a.Path, Project: project, Issue: issue,
+		Size: a.Size, DownloadURL: a.DownloadURL,
 	}
 	if eventID != "" {
 		entry.EventIDs = []string{eventID}
@@ -550,7 +551,7 @@ func LogManifestFromPage(page LogPage) LogExportManifest {
 			Origin: it.Origin, Attachments: it.Attachments,
 		})
 		for _, a := range it.Attachments {
-			addManifestOriginal(&m, orig, a, e.ID)
+			addManifestOriginal(&m, orig, a, e.ID, e.Project, e.Issue)
 		}
 		if it.Origin != nil && it.Origin.Digest != "" &&
 			(it.Origin.Storage == "artifact" || it.Origin.Storage == "original") {
@@ -561,7 +562,7 @@ func LogManifestFromPage(page LogPage) LogExportManifest {
 					Size: it.Origin.Size, DownloadURL: it.Origin.DownloadURL,
 				}
 			}
-			addManifestOriginal(&m, orig, attr, e.ID)
+			addManifestOriginal(&m, orig, attr, e.ID, e.Project, e.Issue)
 		}
 	}
 	return m
@@ -606,7 +607,7 @@ func LogManifestFromExport(res LogExport) LogExportManifest {
 		if a, ok := logAttachmentOf(e); ok {
 			me.Attachments = []LogAttachment{a}
 			if len(res.Originals) == 0 {
-				addManifestOriginal(&m, orig, a, e.ID)
+				addManifestOriginal(&m, orig, a, e.ID, e.Project, e.Issue)
 			}
 		}
 		m.Events = append(m.Events, me)
