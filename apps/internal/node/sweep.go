@@ -224,6 +224,20 @@ func sweepRuntimeFacts(c Config, now time.Time, note func(string), remove func(s
 				break
 			}
 		}
+		// An unarchived per-launch journal outlives the team the same way
+		// a pending event does: its native session evidence has not been
+		// confirmed into the issue's original store yet, so the claim —
+		// the only place the bytes exist — stays for a resumption. A
+		// listing failure reads as "unarchived" and keeps the claim.
+		if !pending {
+			j, jerr := journalUnarchived(dir)
+			if jerr != nil {
+				noteFail(dir, label, "journal of %s unreadable, keeping the directory: %v", label, jerr)
+				lock.Close()
+				continue
+			}
+			pending = j
+		}
 		if pending {
 			// Unarchived events first; the claim stays for the drain. But
 			// interrupted writes of the shared atomic-save mechanism are
@@ -236,7 +250,7 @@ func sweepRuntimeFacts(c Config, now time.Time, note func(string), remove func(s
 				note(sweepNote(dir, label, "%s", msg))
 			})
 			lock.Close()
-			continue // unarchived events first; a later sweep reclaims the rest
+			continue // unarchived events or native journal first; a later sweep reclaims the rest
 		}
 		freedN, measured := treeSize(dir)
 		if err := reclaimClaim(dir, remove); err != nil {
@@ -590,6 +604,33 @@ func countRecordLines(data []byte) int {
 		}
 	}
 	return n
+}
+
+// journalUnarchived reports whether a claim directory still holds at
+// least one per-launch journal spool whose handoff has not reached its
+// end state: a spool directory under journal/ without its archived
+// marker. The listing decides — a missing journal root is simply no
+// pending journal, any other read failure is reported so the caller can
+// keep the claim instead of silently reading as "nothing pending".
+func journalUnarchived(dir string) (bool, error) {
+	entries, err := os.ReadDir(filepath.Join(dir, p.JournalRoot))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(dir, p.JournalRoot, e.Name(), p.JournalArchivedName)); errors.Is(err, os.ErrNotExist) {
+			return true, nil
+		} else if err != nil {
+			return false, err
+		}
+	}
+	return false, nil
 }
 
 func groupAlive(pgid int) bool {
