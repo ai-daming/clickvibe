@@ -180,6 +180,9 @@ func (e *Engine) Confirm(ctx context.Context, user, id string, version int, ack 
 	if c == nil || c.User != user {
 		return protocol.Issue{}, failStatus(403, "confirm", "会话不存在或当前用户无权操作")
 	}
+	if c.Kind == "feishu" && c.Bot != e.cfg.Feishu.AppID {
+		return protocol.Issue{}, failStatus(403, "confirm", "会话归属未经本 Bot 配置证明，禁止确认")
+	}
 	if done := c.confirming; done != nil {
 		e.mu.Unlock()
 		select {
@@ -200,6 +203,13 @@ func (e *Engine) Confirm(ctx context.Context, user, id string, version int, ack 
 	d := current(c)
 	if c.IssueID != "" || d == nil || d.Version != version {
 		return protocol.Issue{}, failStatus(409, "confirm", "草稿版本不存在或已过期")
+	}
+	// 关键附件未送达时不视为同意：飞书原话题里，草稿消息附带的标注图、
+	// HTML 或文档必须逐件确认送达后，用户的确认才生效。没有任何投递
+	// 事实的旧会话同样无法证明关键附件已送达，Confirm/Reuse 均拦下；
+	// 无关键附件的旧版本保留既有放行行为。
+	if name := undeliveredMaterial(c, version); name != "" {
+		return protocol.Issue{}, failStatus(409, "confirm", "关键附件 %s 尚未确认送达原话题，暂不能视为同意；请核对附件后再确认", name)
 	}
 
 	c.confirming = make(chan struct{})
