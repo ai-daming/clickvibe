@@ -106,10 +106,13 @@ func TestRoundStreamOrderedEventsAndTerminal(t *testing.T) {
 	}
 	// A second round increments the seq counter and starts fresh.
 	e.mu.Lock()
-	e.beginRoundLocked(e.st.st.Convs[turn.ConversationID])
-	seq := e.st.st.Convs[turn.ConversationID].round.Seq
-	e.st.st.Convs[turn.ConversationID].round = nil // do not leak a running round into other assertions
+	c2 := e.st.st.Convs[turn.ConversationID]
+	e.beginRoundLocked(c2)
 	e.mu.Unlock()
+	e.roundMu.Lock()
+	seq := c2.round.Seq
+	c2.round = nil // do not leak a running round into other assertions
+	e.roundMu.Unlock()
 	if seq != 2 {
 		t.Fatalf("second round seq = %d, want 2", seq)
 	}

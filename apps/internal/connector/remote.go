@@ -263,9 +263,9 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 	q.Scope = scope
 	e.mu.Unlock()
 	start := time.Now()
-// Real action events from the negotiated NDJSON stream feed this round's
-// live action stream in arrival order; an Intake answering plain JSON
-// simply emits nothing.
+	// Real action events from the negotiated NDJSON stream feed this round's
+	// live action stream in arrival order; an Intake answering plain JSON
+	// simply emits nothing.
 	onAction := func(ev dialog.Event) { e.roundEvent(c, ev.Phase, ev.Summary) }
 	result, err := cfg.discussStream(ctx, q, onAction)
 	release()
@@ -387,6 +387,15 @@ func (cfg Config) discuss(ctx context.Context, q dialog.Request) (dialog.Respons
 // before the terminal frame is a failed call, so no channel can stay stuck
 // in an in-progress state on transport data alone.
 func (cfg Config) discussStream(ctx context.Context, q dialog.Request, onAction func(dialog.Event)) (dialog.Response, error) {
+	if cfg.streamFn != nil {
+		// Test hook standing in for the HTTP round; production code never
+		// sets it. Its raw (phase, summary) events surface as dialog events.
+		return cfg.streamFn(ctx, q, func(phase, summary string) {
+			if onAction != nil {
+				onAction(dialog.Event{Phase: phase, Summary: summary})
+			}
+		})
+	}
 	if cfg.discussFn != nil {
 		return cfg.discussFn(ctx, q)
 	}

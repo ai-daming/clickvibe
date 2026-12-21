@@ -76,6 +76,11 @@ type Engine struct {
 	// rounds delivers ordered round-update notifications outside the
 	// engine lock; nil until first use.
 	rounds *roundHub
+	// roundMu guards the per-conversation round action stream alone. The
+	// streaming reader appends events while the round goroutine holds e.mu,
+	// so the stream has its own lock; every acquisition of both is in the
+	// e.mu → roundMu order.
+	roundMu sync.Mutex
 
 	secrets  []string
 	mu       sync.Mutex
@@ -339,9 +344,9 @@ func (e *Engine) Conversation(user, id string) (*ConvView, error) {
 		if err := e.st.restoreConv(&view); err != nil {
 			return nil, err
 		}
-		return convView(&view), nil
+		return convView(e, &view), nil
 	}
-	return convView(conv), nil
+	return convView(e, conv), nil
 }
 
 // Conversations lists the caller's conversations, newest first.
@@ -351,14 +356,14 @@ func (e *Engine) Conversations(user string) []ConvView {
 	var out []ConvView
 	for _, c := range e.st.st.Convs {
 		if c.User == user && c.Kind != "development" {
-			out = append(out, *convView(c))
+			out = append(out, *convView(e, c))
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
 	return out
 }
 
-func convView(c *conversation) *ConvView {
+func convView(e *Engine, c *conversation) *ConvView {
 	v := &ConvView{
 		ID:         c.ID,
 		Kind:       c.Kind,
@@ -372,7 +377,9 @@ func convView(c *conversation) *ConvView {
 		Confirms:   map[int]confirmRecord{},
 	}
 	if c.round != nil {
+		e.roundMu.Lock()
 		snap := c.round.snapshot()
+		e.roundMu.Unlock()
 		v.Round = &snap
 	}
 	v.Messages = append(v.Messages, c.Messages...)
@@ -431,11 +438,11 @@ func (e *Engine) ConversationByFeishu(chat, user string) (*ConvView, bool) {
 	if conv.Archived != nil {
 		view := *conv
 		if err := e.st.restoreConv(&view); err != nil {
-			return convView(conv), true
+			return convView(e, conv), true
 		}
-		return convView(&view), true
+		return convView(e, &view), true
 	}
-	return convView(conv), true
+	return convView(e, conv), true
 }
 
 // ResolveApprove finds the candidate shown in the Web Console.

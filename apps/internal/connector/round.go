@@ -103,8 +103,10 @@ func (r *RoundState) snapshot() RoundState {
 }
 
 // beginRoundLocked opens a new running round for the conversation. Caller
-// holds e.mu.
+// holds e.mu and the engine's roundMu is taken inside.
 func (e *Engine) beginRoundLocked(c *conversation) {
+	e.roundMu.Lock()
+	defer e.roundMu.Unlock()
 	seq := int64(1)
 	if c.round != nil {
 		seq = c.round.Seq + 1
@@ -117,13 +119,14 @@ func (e *Engine) beginRoundLocked(c *conversation) {
 	e.notifyRound(c)
 }
 
-// roundEventLocked appends one sanitized action event. Events after the
-// terminal state, or without a live round, are dropped engine-side. Caller
-// does NOT hold e.mu (the model layer emits from its own goroutine while the
-// round is in flight); the engine lock keeps the stream ordered.
+// roundEvent appends one sanitized action event. Events after the terminal
+// state, or without a live round, are dropped engine-side. It runs on the
+// streaming reader while the round goroutine holds e.mu, so it takes only
+// the dedicated roundMu; the e.mu → roundMu order everywhere else keeps the
+// stream ordered and deadlock-free.
 func (e *Engine) roundEvent(c *conversation, phase, summary string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.roundMu.Lock()
+	defer e.roundMu.Unlock()
 	r := c.round
 	if r == nil || r.State != RoundRunning {
 		return
@@ -151,8 +154,11 @@ func (e *Engine) roundEvent(c *conversation, phase, summary string) {
 }
 
 // endRoundLocked closes the round. Terminal state is idempotent: a second
-// end and every later event are ignored. Caller holds e.mu.
+// end and every later event are ignored. Caller holds e.mu and the engine's
+// roundMu is taken inside.
 func (e *Engine) endRoundLocked(c *conversation, state, cause string) {
+	e.roundMu.Lock()
+	defer e.roundMu.Unlock()
 	r := c.round
 	if r == nil || r.State != RoundRunning {
 		return
@@ -168,7 +174,7 @@ func (e *Engine) endRoundLocked(c *conversation, state, cause string) {
 }
 
 // notifyRound enqueues one ordered notification for the registered update
-// callback. Caller holds e.mu; the hub delivers outside any engine lock.
+// callback. Caller holds roundMu; the hub delivers outside any engine lock.
 func (e *Engine) notifyRound(c *conversation) {
 	if e.rounds != nil {
 		e.rounds.push(c.ID, c.round.snapshot())
@@ -176,7 +182,7 @@ func (e *Engine) notifyRound(c *conversation) {
 }
 
 // roundHub serially delivers round updates in arrival order (arrival is
-// already serialized by the engine lock), so channels such as the Feishu
+// already serialized by roundMu), so channels such as the Feishu
 // card hub can patch cards without reordering.
 type roundHub struct {
 	mu    sync.Mutex

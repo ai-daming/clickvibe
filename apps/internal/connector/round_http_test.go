@@ -111,16 +111,21 @@ func TestRoundRealHTTPStreamCutFailsRound(t *testing.T) {
 	for _, c := range e.st.st.Convs {
 		conv = c
 	}
-	r := conv.round.snapshot()
-	e.mu.Unlock()
+	r := func() RoundState {
+		e.roundMu.Lock()
+		defer e.roundMu.Unlock()
+		return conv.round.snapshot()
+	}()
 	if r.State != RoundFailed || r.Error == "" || r.Ref != "" {
 		t.Fatalf("round after cut: %+v", r)
 	}
 	// The failed round stays terminal: a late event is dropped.
 	e.roundEvent(conv, "查看文件", "迟到的动作")
-	e.mu.Lock()
-	r2 := conv.round.snapshot()
-	e.mu.Unlock()
+	r2 := func() RoundState {
+		e.roundMu.Lock()
+		defer e.roundMu.Unlock()
+		return conv.round.snapshot()
+	}()
 	if len(r2.Events) != 1 {
 		t.Fatalf("late event after failure was not dropped: %+v", r2.Events)
 	}
