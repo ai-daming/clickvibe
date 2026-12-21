@@ -84,21 +84,16 @@ type decision struct {
 	// the only write and a restarted Server rebuilds the exact order and
 	// head from these records alone — there is no second queue file.
 	Lane *laneSlot `json:"lane,omitempty"`
-	// Drifts counts this issue's consecutive merge-queue returns — baseline
-	// moves it was parked under and queue re-verifications that failed. It
-	// is independent of the review rounds and resets only on a confirmed
-	// merge or a human decision — a fresh submitted round never resets it —
-	// so repeated baseline churn cannot livelock the queue without a
-	// bounded pause.
+	// Drifts counts consecutive queue failures on one target baseline,
+	// independent of review rounds and hosted CI fixes. A baseline advance,
+	// accepted synthesis, confirmed merge or human recovery clears the streak.
 	Drifts int `json:"drifts,omitempty"`
-	// DriftBase is the target tip the last charged drift pushed the
-	// candidate to. A re-verification failure caused by that same baseline
-	// is the same drift the park already charged and never spends the
-	// budget twice; only a further advance of the target charges again.
+	// DriftBase is the last known baseline in the streak. Interrupted
+	// Runner jobs count without supplying a baseline of their own.
 	DriftBase string `json:"drift_base,omitempty"`
 	// CIFixes counts this issue's consecutive hosted-CI fix rounds — the
 	// rounds returned because the managed CI failed on their candidate. It
-	// is independent of the review rounds and the drift budget, resets only
+	// is independent of the review rounds and queue failures, resets only
 	// on a confirmed merge or a human decision, and at its cap pauses the
 	// issue for a human instead of looping overnight.
 	CIFixes int `json:"ci_fixes,omitempty"`

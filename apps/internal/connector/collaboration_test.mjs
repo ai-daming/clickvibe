@@ -1446,7 +1446,7 @@ test('复盘指标：完整 recap 全量中文渲染，零显示为 0，毫秒�
   assert.ok(t.includes('看门狗终止：0 次'), 'zero must show as 0, never as unknown');
   assert.ok(t.includes('上下文轮换：2 次'));
   assert.ok(t.includes('熔断：1 次'));
-  assert.ok(t.includes('合并队列当前连续退回：0 次'), 'queue_drifts is the current return streak');
+  assert.ok(t.includes('合并队列当前连续失败：0 次'), 'queue_drifts is the current failure streak');
   assert.ok(!t.includes('：未知'), 'a complete recap must not claim unknown');
 });
 
@@ -1467,7 +1467,7 @@ test('复盘指标：缺失、null、负数与非安全整数按未知显示；�
   assert.ok(t2.includes('Lead 未知') && t2.includes('Worker 未知') && t2.includes('Reviewer 未知'));
   assert.ok(t2.includes('模型轮次：2 次'), 'present numbers still render');
   assert.ok(t2.includes('看门狗终止：未知') && t2.includes('上下文轮换：未知') &&
-    t2.includes('熔断：未知') && t2.includes('合并队列当前连续退回：未知'),
+    t2.includes('熔断：未知') && t2.includes('合并队列当前连续失败：未知'),
     'missing, negative and non-safe-integer metrics are unknown, never zero');
 
   const s3 = makeSandbox();

@@ -5,8 +5,8 @@ package server
 // target fetch, eligibility or PR lookup arms the same persisted backoff
 // and releases the claim — the run is safely re-taken when it is due, and
 // no human to-do is manufactured. A queue re-verification that loses a
-// read mid-acceptance returns its slot to the parked wait without charging
-// the drift budget for a read that never judged the candidate.
+// read mid-acceptance returns its slot to the parked wait with the queue
+// failure count unchanged.
 
 import (
 	"context"
@@ -130,7 +130,7 @@ func TestFinishOrdinaryReadTransientWaits(t *testing.T) {
 }
 
 // A queue re-verification that loses a typed-transient read during
-// acceptance hands its slot back to the parked wait: no drift is charged
+// acceptance hands its slot back to the parked wait: no failure is counted
 // for a read that never judged the candidate, the lease is released, and
 // the due pass re-dispatches the synthesis.
 func TestQueueFinishTransientReadRequeuesWithoutDrift(t *testing.T) {
@@ -149,7 +149,7 @@ func TestQueueFinishTransientReadRequeuesWithoutDrift(t *testing.T) {
 		t.Fatal(vj, err)
 	}
 	syn := synth(t, pr, vj.Base, r.Head, j.Branch)
-	parked := readDecisionOr(t, ctx, pr, "opaque")
+	seedQueueFailures(t, pr, 2, vj.Base)
 	// The acceptance read-back fails transiently before anything publishes.
 	tl := &transientLookup{fixture: f, failNext: 1}
 	s.hosts[pr.Name] = tl
@@ -160,8 +160,8 @@ func TestQueueFinishTransientReadRequeuesWithoutDrift(t *testing.T) {
 	if d.Wait == nil {
 		t.Fatalf("the lost acceptance read armed the wait: %+v", d)
 	}
-	if d.Drifts != parked.Drifts {
-		t.Fatalf("a transient read never charges the drift budget: parked=%d now=%d", parked.Drifts, d.Drifts)
+	if d.Drifts != 2 || d.DriftBase != vj.Base {
+		t.Fatalf("a lost acceptance read must preserve the failure streak: %+v", d)
 	}
 	if slot := laneOf(t, pr, "opaque"); slot == nil || slot.Stage != laneWait || slot.Claim != "" {
 		t.Fatalf("the slot returned to the parked wait: %+v", slot)

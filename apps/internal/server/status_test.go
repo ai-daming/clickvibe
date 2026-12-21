@@ -363,10 +363,10 @@ func TestStatusQueueStagesAndCrossProject(t *testing.T) {
 		return &laneSlot{Stage: stage, Issue: issue, Claim: claim}
 	}
 	stages := []decision{
-		{Seq: 1, Drifts: 1, Lane: slot(laneWait, "i1", jd.Claim)},
+		{Seq: 1, Lane: slot(laneWait, "i1", jd.Claim)},
 		{Seq: 2, Drifts: 2, Lane: &laneSlot{Stage: laneWait, Issue: "i2",
 			Note: "已进入合并队列：等待前序候选按序合入。", Title: "私聊 supersecretvalue8"}, Delivery: &delivery{Issue: "i2"}},
-		{Seq: 3, Lane: slot(laneVerify, "i3", "")},
+		{Seq: 3, Drifts: 1, Lane: slot(laneVerify, "i3", "")},
 		{Seq: 4, Lane: slot(laneChecks, "i4", "")},
 		{Seq: 5, Lane: slot(lanePublish, "i5", "")},
 		{Seq: 6, Lane: slot(laneWait, "i6", ""),
@@ -395,9 +395,9 @@ func TestStatusQueueStagesAndCrossProject(t *testing.T) {
 		issue, stage, note string
 		drifts             int
 	}{
-		{"i1", laneWait, "目标分支推进，等待按序重验", 1},
+		{"i1", laneWait, "目标分支推进，等待按序重验", 0},
 		{"i2", laneWait, "等待前序候选", 2},
-		{"i3", laneVerify, "队列重验进行中", 0},
+		{"i3", laneVerify, "队列重验进行中", 1},
 		{"i4", laneChecks, "等待托管 CI 结果", 0},
 		{"i5", lanePublish, "正在按序合入", 0},
 		{"i6", laneWait, "等待外部重试", 0},

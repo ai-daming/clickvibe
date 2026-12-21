@@ -185,7 +185,7 @@ test('读取契约：独立 fetch 只读 GET /api/status，no-store，共享 api
     'shared api must not gain a cache option');
 });
 
-test('渲染全部契约字段：容量、失联、Team、队列顺序与漂移、中文开关、渠道', async () => {
+test('渲染全部契约字段：容量、失联、Team、队列顺序与连续失败、中文开关、渠道', async () => {
   const s = await openStatus();
   const t = textOf(s.doc.registry['status-body']);
   assert.ok(t.includes('在线 Runner 1 台 · 运行中 1 / 2（可再领 1 单）'), 'summary line missing');
@@ -206,8 +206,8 @@ test('渲染全部契约字段：容量、失联、Team、队列顺序与漂移�
   assert.ok(t.includes('类型：local') && t.includes('目标分支：main'));
   assert.ok(t.includes('人工审批：否') && t.includes('要求实施说明：否'));
   assert.ok(t.includes('第 1 位') && t.includes('#12') && t.includes('排队等待'));
-  assert.ok(t.includes('漂移 1 次') && t.includes('说明：等待前序候选'));
-  assert.ok(t.includes('第 2 位') && t.includes('#13') && t.includes('发布中') && t.includes('漂移 0 次'));
+  assert.ok(t.includes('连续失败 1 次') && t.includes('说明：等待前序候选'));
+  assert.ok(t.includes('第 2 位') && t.includes('#13') && t.includes('发布中') && t.includes('连续失败 0 次'));
   assert.ok(t.includes('Intake 讨论服务') && t.includes('未启用'));
   assert.ok(t.includes('飞书') && t.includes('长连接已连接') && t.includes('最近状态时间：'));
   assert.ok(!t.includes('飞书 Webhook'), 'feishu row label must be exactly 飞书');
@@ -352,7 +352,7 @@ test('畸形嵌套字段：负数、小数、数组、toString、未知枚举与
   const bads = [
     ['负数容量', (d) => { d.runners[0].capacity = -1; }],
     ['小数容量', (d) => { d.runners[0].capacity = 1.5; }],
-    ['负数漂移', (d) => { d.projects[0].queue[0].drifts = -2; }],
+    ['负数连续失败', (d) => { d.projects[0].queue[0].drifts = -2; }],
     ['无效日期', (d) => { d.runners[0].last_seen = 'not-a-date'; }],
     ['无效渠道时间', (d) => { d.channels.feishu.at = 'nope'; }],
     ['toString 阶段', (d) => { d.projects[0].queue[0].stage = 'toString'; }],

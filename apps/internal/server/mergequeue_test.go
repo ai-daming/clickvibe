@@ -113,6 +113,16 @@ func laneOf(t *testing.T, pr p.Project, id string) *laneSlot {
 	return d.Lane
 }
 
+// seedQueueFailures restores a persisted streak just before the transition under test.
+func seedQueueFailures(t *testing.T, pr p.Project, count int, base string) {
+	t.Helper()
+	d := readDecisionOr(t, t.Context(), pr, "opaque")
+	d.Drifts, d.DriftBase = count, base
+	if err := d.save(t.Context(), pr, "opaque"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // laneIDs lists the lane order the decisions record right now.
 func laneIDs(t *testing.T, pr p.Project) []string {
 	t.Helper()
@@ -251,10 +261,10 @@ func TestQueueConflictReturnsToLeadAndKeepsLaneMoving(t *testing.T) {
 	if err := s.Finish(ctx, vj.Claim, failed); err != nil {
 		t.Fatal(err)
 	}
-	if d, _ := readDecision(ctx, pr, "opaque"); d.Drifts != 1 {
-		t.Fatalf("a conflict on the parked baseline is the same drift the park charged: %+v", d)
+	d := readDecisionOr(t, ctx, pr, "opaque")
+	if d.Drifts != 1 || d.DriftBase != vj.Base {
+		t.Fatalf("a conflict counts once on the dispatch baseline: %+v", d)
 	}
-	d, _ := readDecision(ctx, pr, "opaque")
 	if d.Hold != "" || d.Delivery != nil || d.Handoff == nil || !strings.Contains(d.Handoff.Reason, "one.txt") || d.Lane != nil {
 		t.Fatalf("a conflicted candidate returns to the Lead with its facts: %+v", d)
 	}
@@ -279,6 +289,7 @@ func TestQueueAffectedScopeReturnsToLeadWithoutDispatch(t *testing.T) {
 	s, f, pr, _ := setup(t, false)
 	candidateFile(t, pr, "one.txt", "one")
 	j, r := readyFor(t, s, "opaque", "one.txt")
+	seedQueueFailures(t, pr, 2, j.Base)
 	// The base's new commits touch the candidate's own path: #557 puts this
 	// inside the affected scope a mechanical pass must not judge.
 	candidateFile(t, pr, "one.txt", "changed by parallel work")
@@ -286,6 +297,10 @@ func TestQueueAffectedScopeReturnsToLeadWithoutDispatch(t *testing.T) {
 	if err := s.Finish(t.Context(), j.Claim, r); err != nil {
 		t.Fatal(err)
 	}
+	if d := readDecisionOr(t, t.Context(), pr, "opaque"); d.Hold != "queue" || d.Drifts != 0 || d.DriftBase != "" {
+		t.Fatalf("parking on a new baseline must clear previous failures: %+v", d)
+	}
+	seedQueueFailures(t, pr, 2, j.Base)
 	next, err := s.Claim(t.Context())
 	if err != nil || next.Claim == "" || next.Queue != nil || next.Issue.ID != "opaque" || next.Handoff == nil {
 		t.Fatalf("an affected candidate must return to a team round, never a verify job: %+v %v", next, err)
@@ -293,8 +308,8 @@ func TestQueueAffectedScopeReturnsToLeadWithoutDispatch(t *testing.T) {
 	if !strings.Contains(next.Handoff.Reason, "受影响范围") || !strings.Contains(next.Handoff.Reason, "one.txt") {
 		t.Fatalf("the return must name the affected scope: %+v", next.Handoff.Reason)
 	}
-	if slot := laneOf(t, pr, "opaque"); slot != nil {
-		t.Fatalf("the lane position is released: %+v", slot)
+	if d := readDecisionOr(t, t.Context(), pr, "opaque"); d.Lane != nil || d.Hold != "" || d.Drifts != 0 || d.DriftBase != "" {
+		t.Fatalf("scope review releases the position and clears previous failures: %+v", d)
 	}
 }
 
@@ -312,35 +327,56 @@ func TestQueueIssueEditWhileParkedReturnsToLead(t *testing.T) {
 	}
 }
 
-func TestQueueDriftCapPausesHeadAndReleasesLane(t *testing.T) {
+func TestQueueAdvancesKeepPositionWithoutFailures(t *testing.T) {
 	s, f, pr, _ := setup(t, false)
-	r1, vj, _, _ := parkTwo(t, f, pr, s)
+	r, vj, _, _ := parkTwo(t, f, pr, s)
 	ctx := t.Context()
-	// The target advances again while the checks run: the synthesis is
-	// stale, the candidate re-queues and spends a second drift.
-	if vj.Queue == nil || vj.Issue.ID != "opaque" {
-		t.Fatalf("verify dispatch: %+v", vj)
+	head := readDecisionOr(t, ctx, pr, "opaque")
+	if head.Drifts != 0 || head.DriftBase != "" || head.Seq == 0 {
+		t.Fatalf("initial queue entry: %+v", head)
 	}
-	advance(t, f, pr, "churn", "")
-	if err := s.Finish(ctx, vj.Claim, verifyResult(r1, r1.Head)); err != nil {
+	seedQueueFailures(t, pr, 2, vj.Base)
+	for n := 0; n <= maxQueueDrifts; n++ {
+		advance(t, f, pr, "churn", strings.Repeat("x", n+1))
+		if err := s.Finish(ctx, vj.Claim, verifyResult(r, r.Head)); err != nil {
+			t.Fatal(err)
+		}
+		d := readDecisionOr(t, ctx, pr, "opaque")
+		if d.Hold != "queue" || d.Seq != head.Seq || d.Drifts != 0 || d.DriftBase != "" || f.merges != 0 {
+			t.Fatalf("advance %d must preserve FIFO and clear failures: %+v", n+1, d)
+		}
+		var err error
+		vj, err = s.Claim(ctx)
+		if err != nil || vj.Queue == nil || vj.Issue.ID != "opaque" || vj.Base != f.base {
+			t.Fatalf("re-dispatch: %+v %v", vj, err)
+		}
+	}
+}
+
+func TestQueueVerifyFailureCapPausesHeadAndReleasesLane(t *testing.T) {
+	s, f, pr, _ := setup(t, false)
+	r, vj, _, _ := parkTwo(t, f, pr, s)
+	ctx := t.Context()
+	// Re-dispatch on the current tip so the failure and the two prior
+	// failures all name the same baseline.
+	if err := s.Finish(ctx, vj.Claim, verifyResult(r, r.Head)); err != nil {
 		t.Fatal(err)
 	}
 	vj, err := s.Claim(ctx)
 	if err != nil || vj.Queue == nil || vj.Issue.ID != "opaque" {
 		t.Fatalf("re-dispatch: %+v %v", vj, err)
 	}
-	// The third drift of the same candidate reaches the independent cap:
-	// the issue pauses for human coordination and the lane moves on at once.
-	advance(t, f, pr, "churn", "")
-	if err := s.Finish(ctx, vj.Claim, verifyResult(r1, r1.Head)); err != nil {
+	seedQueueFailures(t, pr, 2, vj.Base)
+	if err := s.Finish(ctx, vj.Claim, p.Result{Status: "failed", Summary: "check failed\ntoken=private"}); err != nil {
 		t.Fatal(err)
 	}
-	d, _ := readDecision(ctx, pr, "opaque")
-	if d.Hold != "paused" || !strings.Contains(d.Detail, "上限") || !strings.Contains(d.Detail, "人工") {
-		t.Fatalf("the cap must pause the issue for human coordination: %+v", d)
+	d := readDecisionOr(t, ctx, pr, "opaque")
+	if d.Hold != "paused" || !strings.Contains(d.Detail, "合并队列连续失败已达上限（3）") ||
+		!strings.Contains(d.Detail, "人工") || !strings.Contains(d.Detail, "check failed") || strings.ContainsAny(d.Detail, "\r\n") || strings.Contains(d.Detail, "private") {
+		t.Fatalf("the cap must pause with a safe diagnostic: %+v", d)
 	}
-	if d.Drifts != 3 || len(d.Rounds) != 1 {
-		t.Fatalf("the drift budget is independent of the review rounds: %+v", d)
+	if d.Drifts != 3 || d.DriftBase != vj.Base || len(d.Rounds) != 1 || d.Handoff == nil || d.Handoff.Head != r.Head || d.Seq != 0 {
+		t.Fatalf("the pause preserves the original round and releases the position: %+v", d)
 	}
 	if ids := laneIDs(t, pr); len(ids) != 1 || ids[0] != "2" {
 		t.Fatalf("the paused issue must release its lane position: %+v", ids)
@@ -348,6 +384,35 @@ func TestQueueDriftCapPausesHeadAndReleasesLane(t *testing.T) {
 	next, err := s.Claim(ctx)
 	if err != nil || next.Issue.ID != "2" || next.Queue == nil {
 		t.Fatalf("the next candidate continues without the paused head: %+v %v", next, err)
+	}
+}
+
+func TestQueueChargePreservesKnownBaseAcrossInterruption(t *testing.T) {
+	s, f, pr, _ := setup(t, false)
+	var d decision
+	for n, base := range []string{f.base, "", f.base} {
+		paused, err := s.queueCharge(t.Context(), pr, f.issues[0], &d, "verification failed", base)
+		if err != nil || paused != (n == 2) || d.Drifts != n+1 || d.DriftBase != f.base {
+			t.Fatalf("failure %d: paused=%v, drifts=%d, base=%q, err=%v", n+1, paused, d.Drifts, d.DriftBase, err)
+		}
+	}
+}
+
+func TestQueueFailureOnNewBaseStartsFreshStreak(t *testing.T) {
+	s, f, pr, _ := setup(t, false)
+	j, _ := parkOne(t, s, f, pr)
+	ctx := t.Context()
+	vj, err := s.Claim(ctx)
+	if err != nil || vj.Queue == nil || vj.Base == j.Base {
+		t.Fatal(vj, err)
+	}
+	seedQueueFailures(t, pr, 2, j.Base)
+	if err := s.Finish(ctx, vj.Claim, p.Result{Status: "failed", Summary: "conflict"}); err != nil {
+		t.Fatal(err)
+	}
+	d := readDecisionOr(t, ctx, pr, "opaque")
+	if d.Drifts != 1 || d.DriftBase != vj.Base || d.Hold != "" || d.Handoff == nil {
+		t.Fatalf("the new baseline has only one failure: %+v", d)
 	}
 }
 
@@ -364,6 +429,7 @@ func TestQueueManualApprovalBindsExactSynthesizedHead(t *testing.T) {
 	if err != nil || vj.Queue == nil {
 		t.Fatal(vj, err)
 	}
+	seedQueueFailures(t, pr, 2, vj.Base)
 	syn := synth(t, pr, vj.Base, r.Head, j.Branch)
 	if err := s.Finish(ctx, vj.Claim, verifyResult(r, syn)); err != nil {
 		t.Fatal(err)
@@ -372,6 +438,9 @@ func TestQueueManualApprovalBindsExactSynthesizedHead(t *testing.T) {
 	// outside the lane, so it never holds the position hostage; the
 	// approval of the old candidate is not silently reused.
 	d, _ := readDecision(ctx, pr, "opaque")
+	if d.Drifts != 0 || d.DriftBase != "" {
+		t.Fatalf("accepting the synthesis resets failures before approval or merge: %+v", d)
+	}
 	if d.Hold != "approval" || d.Delivery.Authorized || d.Delivery.PR.Head != syn {
 		t.Fatalf("the synthesized head must wait for fresh approval: %+v", d.Delivery)
 	}
@@ -398,6 +467,7 @@ func TestQueueApprovingOldHeadBeforeSynthesisStillNeedsFreshApproval(t *testing.
 	if err := s.Finish(t.Context(), j.Claim, r); err != nil {
 		t.Fatal(err)
 	}
+	seedQueueFailures(t, pr, 2, j.Base)
 	// The target advances after publication, while the old candidate waits
 	// for its approval. The human approves that exact head — legitimately —
 	// and the lane parks it for a mechanical re-verification.
@@ -408,6 +478,9 @@ func TestQueueApprovingOldHeadBeforeSynthesisStillNeedsFreshApproval(t *testing.
 	}
 	if f.merges != 0 {
 		t.Fatal(f)
+	}
+	if d := readDecisionOr(t, ctx, pr, "opaque"); d.Hold != "queue" || d.Drifts != 0 || d.DriftBase != "" {
+		t.Fatalf("a published candidate re-parks with no failures: %+v", d)
 	}
 	vj, err := s.Claim(ctx)
 	if err != nil || vj.Queue == nil || vj.Handoff != nil {
@@ -442,6 +515,7 @@ func TestQueueExternallyMergedCandidateResolvesFromRemote(t *testing.T) {
 	if err := s.Finish(t.Context(), j.Claim, r); err != nil {
 		t.Fatal(err)
 	}
+	seedQueueFailures(t, pr, 2, f.base)
 	// Someone merges the candidate by hand while it waits in the lane; the
 	// fixture records the merged PR truth the resolution must verify.
 	gitTest(t, pr.Path, "merge", "--no-ff", "-m", "external", j.Branch)
@@ -456,8 +530,8 @@ func TestQueueExternallyMergedCandidateResolvesFromRemote(t *testing.T) {
 		t.Fatalf("the remote truth resolves the issue without a second merge: %+v", f)
 	}
 	d, _ := readDecision(ctx, pr, "opaque")
-	if d.Hold != "closed" || d.Drifts != 0 || d.Lane != nil {
-		t.Fatalf("the resolution resets the drift budget and clears the lane: %+v", d)
+	if d.Hold != "closed" || d.Drifts != 0 || d.DriftBase != "" || d.Lane != nil {
+		t.Fatalf("the resolution clears queue failures and the lane: %+v", d)
 	}
 }
 
@@ -616,34 +690,63 @@ func TestQueueCancelReleasesLanePosition(t *testing.T) {
 	_ = r
 }
 
-func TestQueueExpiringVerifyJobSpendsDriftAndRedispatches(t *testing.T) {
+func TestQueueInterruptedVerificationsPauseUntilResume(t *testing.T) {
 	s, f, pr, _ := setup(t, false)
-	j, r := readyFor(t, s, "opaque", "one.txt")
-	advance(t, f, pr, "base0", "0")
-	if err := s.Finish(t.Context(), j.Claim, r); err != nil {
+	_, r := parkOne(t, s, f, pr)
+	ctx := t.Context()
+	for n := 1; n <= 3; n++ {
+		vj, err := s.Claim(ctx)
+		if err != nil || vj.Queue == nil || vj.Head != r.Head {
+			t.Fatalf("dispatch %d: %+v %v", n, vj, err)
+		}
+		advanceClock(t, s, 2*ttl)
+		if _, err := s.Claim(ctx); err != nil {
+			t.Fatal(err)
+		}
+		d := readDecisionOr(t, ctx, pr, "opaque")
+		if d.Drifts != n || d.DriftBase != "" || len(d.Rounds) != 1 {
+			t.Fatalf("interruption %d: %+v", n, d)
+		}
+		if n < 3 {
+			if d.Hold != "queue" || d.Lane == nil || d.Lane.Stage != laneWait {
+				t.Fatalf("the candidate must be dispatchable again: %+v", d)
+			}
+		} else if d.Hold != "paused" || d.Lane != nil || d.Handoff == nil || d.Handoff.Head != r.Head || !strings.Contains(d.Detail, "Runner") {
+			t.Fatalf("third interruption must pause with a handoff: %+v", d)
+		}
+	}
+	if err := s.Act(ctx, p.Action{Action: "resume", Project: pr.Name, Issue: "opaque"}); err != nil {
 		t.Fatal(err)
 	}
-	vj, err := s.Claim(t.Context())
+	d := readDecisionOr(t, ctx, pr, "opaque")
+	if d.Hold != "" || d.Drifts != 0 || d.DriftBase != "" {
+		t.Fatalf("resume must clear the streak: %+v", d)
+	}
+}
+
+func TestQueueMergeRefusalCountsAfterAcceptance(t *testing.T) {
+	s, f, pr, _ := setup(t, false)
+	_, r := parkOne(t, s, f, pr)
+	ctx := t.Context()
+	vj, err := s.Claim(ctx)
 	if err != nil || vj.Queue == nil {
 		t.Fatal(vj, err)
 	}
-	// The verify job's lease dies without a result: the lane charges one
-	// drift of the independent budget and re-dispatches the same candidate.
-	dead := s.now().Add(2 * ttl)
-	s.now = func() time.Time { return dead }
-	if _, err := s.Claim(t.Context()); err != nil {
+	syn := synth(t, pr, vj.Base, r.Head, vj.Branch)
+	s.hosts[pr.Name] = &gated{fixture: f, state: "pending"}
+	if err := s.Finish(ctx, vj.Claim, verifyResult(r, syn)); err != nil {
 		t.Fatal(err)
 	}
-	d, _ := readDecision(t.Context(), pr, "opaque")
-	if d.Drifts != 2 { // the park spent one drift, the dead job another
-		t.Fatalf("an interrupted verify spends the drift budget: %+v", d)
+	seedQueueFailures(t, pr, 2, vj.Base)
+	s.hosts[pr.Name] = &mergeStateGate{&partialDiagnoser{gated: &gated{fixture: f, state: "failed"}}}
+	advanceClock(t, s, waitBackoff(1, "checks")+time.Minute)
+	if _, err := s.Claim(ctx); err != nil {
+		t.Fatal(err)
 	}
-	if d.Hold != "queue" || d.Lane == nil || d.Lane.Stage != laneWait {
-		t.Fatalf("the candidate stays parked for a fresh verification: %+v", d)
-	}
-	again, err := s.Claim(t.Context())
-	if err != nil || again.Queue == nil || again.Issue.ID != "opaque" {
-		t.Fatalf("the candidate re-dispatches: %+v %v", again, err)
+	d := readDecisionOr(t, ctx, pr, "opaque")
+	if d.Hold != "paused" || d.Drifts != 3 || d.DriftBase != vj.Base || d.CIFixes != 0 || d.Wait != nil ||
+		d.Lane != nil || d.Handoff == nil || d.Handoff.Queue == nil || !strings.Contains(d.Detail, "draft") {
+		t.Fatalf("a queue merge refusal must pause on the third failure: %+v", d)
 	}
 }
 
@@ -691,7 +794,7 @@ func TestQueuePublishHittingBaselineMoveReparksInPlace(t *testing.T) {
 	syn := synth(t, pr, vj.Base, r.Head, j.Branch)
 	// The PR record write lands while the target moves again — a real new
 	// tip appears only inside the publish: the same candidate parks in its
-	// original position for one more synthesis, charged as the new drift.
+	// original position for one more synthesis without a failure.
 	tree := gitTest(t, pr.Path, "rev-parse", "refs/heads/main^{tree}")
 	parent := gitTest(t, pr.Path, "rev-parse", "refs/heads/main")
 	next := gitTest(t, pr.Path, "commit-tree", tree, "-p", parent, "-m", "advance during publish")
@@ -705,8 +808,8 @@ func TestQueuePublishHittingBaselineMoveReparksInPlace(t *testing.T) {
 		t.Fatalf("the candidate must re-park in place, dispatchable again: %+v", slot)
 	}
 	d, _ := readDecision(t.Context(), pr, "opaque")
-	if d.Hold != "queue" || d.Drifts != 2 {
-		t.Fatalf("the second drift is charged: %+v", d)
+	if d.Hold != "queue" || d.Drifts != 0 || d.DriftBase != "" {
+		t.Fatalf("a baseline move during publish is not a failure: %+v", d)
 	}
 	again, err := s.Claim(t.Context())
 	if err != nil || again.Queue == nil || again.Issue.ID != "opaque" {
@@ -738,7 +841,7 @@ func TestQueueSurvivesRestartWhileParkedAndRedispatches(t *testing.T) {
 	}
 }
 
-func TestQueueFailedHostedCISpendsDriftAndReturns(t *testing.T) {
+func TestQueueFailedHostedCIReturnsWithoutQueueFailure(t *testing.T) {
 	s, f, pr, _ := setup(t, false)
 	gate := &gated{fixture: f, state: ""}
 	s.hosts[pr.Name] = gate
@@ -754,9 +857,7 @@ func TestQueueFailedHostedCISpendsDriftAndReturns(t *testing.T) {
 	}
 	syn := synth(t, pr, vj.Base, r.Head, j.Branch)
 	// The synthesized candidate passes the local checks but the hosted CI
-	// on the PR fails: the re-verification failed on the same baseline the
-	// park already charged, so the drift budget is not spent twice; the
-	// round still returns to the Lead with the redacted cause.
+	// on the PR fails. Only the CI-fix counter applies.
 	gate.state = "failed"
 	if err := s.Finish(ctx, vj.Claim, verifyResult(r, syn)); err != nil {
 		t.Fatal(err)
@@ -768,8 +869,8 @@ func TestQueueFailedHostedCISpendsDriftAndReturns(t *testing.T) {
 	if d.Hold != "" || d.Delivery != nil || d.Handoff == nil || !strings.Contains(d.Detail, "hosted checks") {
 		t.Fatalf("a failed hosted CI returns the round with its cause: %+v", d)
 	}
-	if d.Drifts != 1 { // the CI failure is the same drift the park charged
-		t.Fatalf("a re-verification failure on the parked baseline must not spend the budget twice: %+v", d)
+	if d.Drifts != 0 || d.DriftBase != "" {
+		t.Fatalf("hosted CI must not count as a queue failure: %+v", d)
 	}
 	if slot := laneOf(t, pr, "opaque"); slot != nil {
 		t.Fatalf("the lane position is released: %+v", slot)

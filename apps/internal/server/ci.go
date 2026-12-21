@@ -15,10 +15,9 @@ import (
 )
 
 // maxCIFixes bounds the consecutive hosted-CI fix rounds of one issue. It
-// is independent of the review rounds and the drift budget: a CI failure
-// never spends either. At the cap the issue pauses for a human instead of
-// looping overnight, and a confirmed merge or a human decision clears the
-// count.
+// is independent of review rounds and queue failures. At the cap the
+// issue pauses for a human. A confirmed merge or human decision clears
+// the count.
 const maxCIFixes = 3
 
 // maxDiagFailed bounds how many failed jobs one diagnosis lists by name;
@@ -98,8 +97,8 @@ func isMergeStateRefusal(err error) bool {
 // returnCIFailed charges one independent CI-fix round for the failed
 // hosted checks and either returns the round to the Lead with the bound
 // diagnosis or, at the independent cap, pauses the issue for a human while
-// releasing its lane position. It never spends the drift budget or a
-// review round.
+// releasing its lane position. It leaves the review and queue failure
+// counters unchanged.
 func (s *Server) returnCIFailed(ctx context.Context, pr p.Project, i p.Issue, d *decision, diag *p.CIDiagnosis, cause string) error {
 	d.CIFixes++
 	// Each component is redacted and bounded on its own, so the user-visible

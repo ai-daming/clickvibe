@@ -220,9 +220,7 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project) (p.Job, error) {
 	}
 	if len(affected) > 0 {
 		reason := "目标分支新改动触及本候选的受影响范围（" + strings.Join(affected, ", ") + "），需独立重审。"
-		if paused, err := s.queueCharge(ctx, pr, fresh, &d, reason, base); err != nil || paused {
-			return p.Job{}, err
-		}
+		d.resetQueueFailures()
 		return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, reason)
 	}
 	// The recorded review history still has to support this candidate: a
@@ -316,10 +314,9 @@ func laneCarriesFormalBasis(rounds []p.Review) bool {
 }
 
 // queueReclaim handles a dispatched verify job whose lease died without a
-// result: the lane charges one drift of the independent budget and puts the
-// candidate back into the wait, ready for a fresh dispatch. The branch
-// still holds the exact reviewed candidate — the Runner moved nothing — so
-// the re-dispatch is always safe.
+// result. Each interruption counts as a failure. Below the limit the
+// candidate can safely wait for a fresh dispatch because the Runner
+// left the reviewed branch untouched.
 func (s *Server) queueReclaim(ctx context.Context, pr p.Project, head laneRef) (p.Job, error) {
 	s.leases.Lock()
 	l := s.active[head.d.Lane.Claim]
@@ -332,7 +329,7 @@ func (s *Server) queueReclaim(ctx context.Context, pr p.Project, head laneRef) (
 	i, err := s.hosts[pr.Name].Get(ctx, head.id)
 	if err != nil {
 		if p.IsTransient(err) {
-			// A lost read never charges the drift budget: the backoff gates
+			// A lost read never counts as a queue failure: the backoff gates
 			// the reclaim until the remote answers again.
 			return p.Job{}, s.armWait(ctx, pr, p.Issue{ID: head.id}, &d, "queue", Safe(err), proofUnknown)
 		}
@@ -352,7 +349,7 @@ func (s *Server) queueReclaim(ctx context.Context, pr p.Project, head laneRef) (
 // queueWait hands a dispatched re-verification slot back to its parked
 // wait after a typed transient read failure: the slot is reverted so the
 // due pass re-dispatches the synthesis, and the persisted backoff gates
-// it. No drift is charged for a read that never judged the candidate.
+// it. A lost read leaves the failure streak unchanged.
 // Caller holds the project lock.
 func (s *Server) queueWait(ctx context.Context, pr p.Project, i p.Issue, d *decision, cause error) error {
 	if slot := d.Lane; slot != nil {
@@ -425,10 +422,8 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error 
 		return err
 	}
 	if r.Status != "ready" {
-		// A re-verification that failed on its dispatch baseline — conflict,
-		// failed check or refused synthesis — is the drift the park already
-		// charged; it is never spent twice. The cause is machine output: it
-		// travels redacted, single-line and bounded.
+		// A conflict, failed check or refused synthesis belongs to the
+		// dispatch baseline. The Runner's diagnostic can contain secrets.
 		cause := ""
 		if strings.TrimSpace(r.Summary) != "" {
 			cause = "队列重验失败：" + p.Diagnostic(r.Summary)
@@ -448,11 +443,7 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error 
 	// against a baseline it never ran on.
 	if base != qv.Base {
 		slot.Stage, slot.Claim = laneWait, ""
-		if paused, err := s.queueCharge(ctx, pr, fresh, &d, "重验期间目标分支再次推进。", base); err != nil {
-			return err
-		} else if paused {
-			return s.release(key, fresh, &d)
-		}
+		d.resetQueueFailures()
 		d.Hold = "queue"
 		d.Detail = "已进入合并队列：重验期间目标分支再次推进，将重新合成。"
 		if err := d.save(ctx, pr, i.ID); err != nil {
@@ -604,6 +595,7 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error 
 		origin, originBase = slot.Queue.Origin, slot.Queue.OriginBase
 	}
 	x.Queue = &queueTrace{Origin: origin, OriginBase: originBase, Synth: r.Head, SynthBase: base}
+	d.resetQueueFailures()
 	d.Delivery = x
 	if needsApproval {
 		// The synthesized head waits for a fresh approval outside the lane:

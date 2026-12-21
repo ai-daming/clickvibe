@@ -97,7 +97,7 @@ func TestCIFailedCarriesStructuredDiagnosis(t *testing.T) {
 		t.Fatalf("one independent CI-fix round is charged: %+v", d)
 	}
 	if d.Drifts != 0 || len(d.Rounds) != 1 {
-		t.Fatalf("the CI loop consumes neither drift budget nor review rounds: %+v", d)
+		t.Fatalf("the CI loop consumes neither queue failures nor review rounds: %+v", d)
 	}
 	if strings.Contains(d.Detail, "\n") {
 		t.Fatalf("the user-visible detail stays one line: %q", d.Detail)
@@ -213,7 +213,7 @@ func TestCIFixLimitPausesThenRecoversPrecisely(t *testing.T) {
 		t.Fatalf("the pause names the limit and the human handoff: %q", d.Detail)
 	}
 	if d.Drifts != 0 || f.merges != 0 {
-		t.Fatalf("the CI cap spends no drift and no merge happened: %+v", d)
+		t.Fatalf("the CI cap adds no queue failures and no merge happened: %+v", d)
 	}
 	if slot := laneOf(t, pr, "opaque"); slot != nil {
 		t.Fatalf("the paused issue holds no lane position: %+v", slot)
@@ -312,8 +312,8 @@ func TestQueueCIFailureChargesItsOwnCounter(t *testing.T) {
 	if d.Hold != "" || d.Delivery != nil || d.Handoff == nil || !strings.Contains(d.Detail, "hosted checks") {
 		t.Fatalf("the queue round returns to the Lead: %+v", d)
 	}
-	if d.Drifts != 1 {
-		t.Fatalf("the re-verification failure is the park's own drift: %+v", d)
+	if d.Drifts != 0 || d.DriftBase != "" {
+		t.Fatalf("hosted CI does not charge the queue failure counter: %+v", d)
 	}
 	if d.CIFixes != 1 {
 		t.Fatalf("the hosted-CI failure charges its own independent counter: %+v", d)

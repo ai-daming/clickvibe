@@ -174,7 +174,7 @@
           line.appendChild(el('span', 'q-pos', '第 ' + (i + 1) + ' 位'));
           line.appendChild(mono('#' + q.issue));
           line.appendChild(badge(STAGE_NAMES[q.stage], 'stage-' + q.stage));
-          line.appendChild(el('span', 'q-drift', '漂移 ' + q.drifts + ' 次'));
+          line.appendChild(el('span', 'q-drift', '连续失败 ' + q.drifts + ' 次'));
           if (q.note) line.appendChild(el('span', 'q-note', '说明：' + q.note));
           card.appendChild(line);
         });

@@ -1052,8 +1052,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			d.Hold = "cancelled"
 		}
 		d.Detail = a.Text
-		d.Drifts = 0
-		d.DriftBase = ""
+		d.resetQueueFailures()
 		d.CIFixes = 0
 		d.Wait = nil
 		laneClear(&d)
@@ -1102,6 +1101,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			// schedule, and the next failure arms a fresh chain.
 			d.Hold = "approval"
 			d.Detail = d.Delivery.Summary
+			d.resetQueueFailures()
 			d.Wait = nil
 			break
 		}
@@ -1114,14 +1114,13 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		}
 		// The round is withdrawn: keep its verifiable facts for the next
 		// claim before the delivery record goes away. A lane position goes
-		// with it, and the human decision resets the drift budget and the
+		// with it, and the human decision clears the queue failures and the
 		// CI-fix count.
 		keepRound(&d, "人工在对话中提出了新的要求，上一轮交付已退回。")
 		d.Hold = ""
 		d.Detail = ""
 		d.Delivery = nil
-		d.Drifts = 0
-		d.DriftBase = ""
+		d.resetQueueFailures()
 		d.CIFixes = 0
 		d.Wait = nil
 		laneClear(&d)

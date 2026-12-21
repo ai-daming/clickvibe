@@ -27,8 +27,8 @@ type recapReport struct {
 	ContextRotations *int `json:"context_rotations"`
 	// CircuitBreaks counts events recorded with kind "halt".
 	CircuitBreaks *int `json:"circuit_breaks"`
-	// QueueDrifts is the decision record's current consecutive drift
-	// count, read back exactly as recorded; a record without the field is
+	// QueueDrifts is the decision record's current consecutive queue
+	// failure count, read back exactly as recorded; a record without the field is
 	// unknown, not zero.
 	QueueDrifts *int `json:"queue_drifts"`
 }

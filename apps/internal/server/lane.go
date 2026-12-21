@@ -21,8 +21,8 @@ package server
 //     — no model runs and no approval carries over.
 //   - Conflicts, failed re-verifications or CI, issue edits and affected
 //     scopes (#557) return the candidate to the Lead and release the
-//     position at once; consecutive queue returns are bounded by an
-//     independent drift budget that a fresh submission never resets.
+//     position at once. Only consecutive queue failures on the same
+//     baseline count toward the independent pause threshold.
 
 import (
 	"context"
@@ -37,9 +37,8 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// maxQueueDrifts bounds the consecutive queue returns of one issue. It is
-// independent of the review rounds: only a confirmed merge or a human
-// decision resets the budget.
+// maxQueueDrifts bounds consecutive queue failures independently of
+// review rounds and hosted CI fixes.
 const maxQueueDrifts = 3
 
 // Lane stages of one position.
@@ -327,28 +326,31 @@ func laneHandoff(d *decision, reason string) {
 	d.Handoff = h
 }
 
-// queueCharge spends one drift of the issue's independent queue budget. A
-// baseline-caused failure (causeBase set) is the same drift the park
-// already charged when it names the baseline the candidate was last pushed
-// to — only a further advance of the target charges again. causeBase empty
-// marks a machinery failure, which always charges. It reports whether the
-// budget is exhausted: the issue then pauses for human coordination,
-// releases its lane position at once and keeps the full diagnostic. The
-// budget never resets because a new round was submitted.
+func (d *decision) resetQueueFailures() {
+	d.Drifts, d.DriftBase = 0, ""
+}
+
+// queueCharge counts each failed verification, interrupted Runner or
+// explicit merge refusal. An interruption has no causeBase and preserves
+// the last known baseline. A different known baseline starts a new streak.
 func (s *Server) queueCharge(ctx context.Context, pr p.Project, i p.Issue, d *decision, cause, causeBase string) (bool, error) {
-	if causeBase == "" || causeBase != d.DriftBase {
-		d.Drifts++
+	if causeBase != "" {
+		if d.DriftBase != "" && d.DriftBase != causeBase {
+			d.Drifts = 0
+		}
 		d.DriftBase = causeBase
 	}
+	d.Drifts++
 	if d.Drifts < maxQueueDrifts {
 		return false, nil
 	}
-	laneHandoff(d, "合并队列连续退回已达上限，等待人工协调。")
+	reason := "合并队列连续失败已达上限（" + strconv.Itoa(d.Drifts) + "），已暂停等待人工协调：" + cause
+	laneHandoff(d, reason)
 	d.Delivery = nil
+	d.Wait = nil
 	laneClear(d)
 	d.Hold = "paused"
-	d.Detail = "合并队列连续退回已达上限（" + strconv.Itoa(d.Drifts) + "），已暂停等待人工协调：" + cause +
-		" 请先确认目标分支的演进与本任务受影响范围的关系，再通过恢复入口继续（将按交接上下文重新组织审查），或取消任务。本暂停不消耗审查轮次。"
+	d.Detail = reason + " 请排查失败原因后通过恢复入口继续（将按交接上下文重新组织审查），或取消任务。本暂停不消耗审查轮次。"
 	return true, d.save(ctx, pr, i.ID)
 }
 
@@ -356,18 +358,15 @@ func (s *Server) queueCharge(ctx context.Context, pr p.Project, i p.Issue, d *de
 // reviewed baseline before any publish: the candidate facts move into the
 // lane slot, no PR exists yet, and the position waits for its mechanical
 // re-verification turn. The sequence is assigned here — the moment the
-// candidate actually enters the queue. base is the target tip the
-// candidate was pushed off — the drift this park charges the budget for.
-func (s *Server) parkCandidate(ctx context.Context, pr p.Project, i p.Issue, d *decision, j p.Job, r p.Result, base, feedbackDigest string) error {
+// candidate actually enters the queue.
+func (s *Server) parkCandidate(ctx context.Context, pr p.Project, i p.Issue, d *decision, j p.Job, r p.Result, feedbackDigest string) error {
 	if err := s.laneEnsureSeq(ctx, pr, d); err != nil {
 		return err
 	}
 	if _, err := bindDeliveredSpec(d, digest(i), r); err != nil {
 		return err
 	}
-	if paused, err := s.queueCharge(ctx, pr, i, d, "目标分支推进，候选已连续多次被移出队列。", base); err != nil || paused {
-		return err
-	}
+	d.resetQueueFailures()
 	d.Lane = &laneSlot{
 		Stage: laneWait, Issue: i.ID,
 		Note:   "目标分支已推进：等待按序合成重验。",
@@ -390,27 +389,17 @@ func (s *Server) parkCandidate(ctx context.Context, pr p.Project, i p.Issue, d *
 // way the candidate now actually enters the queue, so the position — and
 // its sequence — is taken here. When verifyNext is set, the target moved
 // past the candidate's own baseline: the candidate must be re-verified, so
-// the facts move into the slot and the delivery record ends — that drift
-// return spends the budget for the baseline the candidate was pushed off.
-// Otherwise the PR stands and only the merge turn is missing — an older
-// candidate still holds the lane, which is a wait, never a drift.
+// the facts move into the slot and the old failure streak ends. Waiting
+// for an older position alone leaves the delivery and streak intact.
 func (s *Server) parkDelivery(ctx context.Context, pr p.Project, i p.Issue, d *decision, note string, verifyNext bool) error {
 	if err := s.laneEnsureSeq(ctx, pr, d); err != nil {
 		return err
-	}
-	if verifyNext {
-		base, err := s.projectBase(ctx, pr)
-		if err != nil {
-			return err
-		}
-		if paused, err := s.queueCharge(ctx, pr, i, d, note, base); err != nil || paused {
-			return err
-		}
 	}
 	x := d.Delivery
 	slot := &laneSlot{Stage: laneWait, Issue: i.ID, Note: note,
 		PriorPR: x.PR, FeedbackDigest: x.FeedbackDigest}
 	if verifyNext {
+		d.resetQueueFailures()
 		// The carried candidate is the published head with its exact
 		// baseline and its exact policy snapshot: a delivery rule adopted
 		// since the publish still surfaces at the queue turn, which judges
@@ -505,7 +494,6 @@ func (s *Server) laneResolveDelivered(ctx context.Context, pr p.Project, i p.Iss
 		x.Summary = "External merge: " + x.Summary
 	}
 	laneClear(d)
-	d.Drifts = 0
 	d.Hold = "needs_input"
 	d.Detail = "Checking merge"
 	return s.afterMerge(ctx, pr, i, d)

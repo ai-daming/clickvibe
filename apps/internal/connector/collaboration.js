@@ -414,7 +414,7 @@
     kv(body, '看门狗终止', recapMetric(r.watchdog_terminations, '次'));
     kv(body, '上下文轮换', recapMetric(r.context_rotations, '次'));
     kv(body, '熔断', recapMetric(r.circuit_breaks, '次'));
-    kv(body, '合并队列当前连续退回', recapMetric(r.queue_drifts, '次'));
+    kv(body, '合并队列当前连续失败', recapMetric(r.queue_drifts, '次'));
   }
 
   /* ---- (a) 团队与分工 ---- */
