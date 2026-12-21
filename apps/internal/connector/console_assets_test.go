@@ -1,9 +1,12 @@
 package connector
 
 import (
+	"html"
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/ai-daming/clickvibe/apps/internal/buildinfo"
 )
 
 // The console page is split into embedded assets by responsibility. The
@@ -149,5 +152,33 @@ func TestConsoleAssetsServed(t *testing.T) {
 		if !strings.Contains(string(html), `id="`+id+`"`) {
 			t.Fatalf(`served page must keep id="%s"`, id)
 		}
+	}
+}
+
+// The console footer shows the deployed build version injected at build time
+// (Issue #648): the served page must carry the buildinfo value and never the
+// raw placeholder. A git tag may legally contain HTML-special characters
+// (`<`, `>`, `&`, quotes), so the version must be rendered as escaped plain
+// text, never as raw markup.
+func TestConsoleFooterShowsDeployedVersion(t *testing.T) {
+	orig := buildinfo.Version
+	buildinfo.Version = "v9.9.9-rc.1<&>\"'&src=x"
+	t.Cleanup(func() { buildinfo.Version = orig })
+	srv := newTestServer(t, nil, "")
+	c := newClient(t, srv)
+	res, body := c.do("GET", "/", "", "", "")
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("console: status %d", res.StatusCode)
+	}
+	s := string(body)
+	if strings.Contains(s, versionPlaceholder) {
+		t.Fatal("served console must not contain the raw version placeholder")
+	}
+	if strings.Contains(s, buildinfo.Version) {
+		t.Fatal("served console must not embed the raw version value as HTML")
+	}
+	want := `id="cv-version">` + html.EscapeString(buildinfo.Version)
+	if !strings.Contains(s, want) {
+		t.Fatalf("footer must show the escaped version text %q", want)
 	}
 }

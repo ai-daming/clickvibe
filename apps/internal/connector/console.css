@@ -262,3 +262,5 @@
   .badge.stage-wait { background:#eceef1; color:#57606a; }
   .badge.stage-verify, .badge.stage-checks { background:var(--accent-weak); color:var(--accent); }
   .badge.stage-publish { background:var(--ok-weak); color:var(--ok); }
+
+  #console-footer { max-width:1200px; margin:0 auto; padding:0 20px 16px; color:#57606a; font-size:12px; text-align:center; }
