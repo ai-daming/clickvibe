@@ -35,6 +35,16 @@ func TestReadyMarksConvergedRound(t *testing.T) {
 	}
 }
 
+// The served tools/list must advertise cv_ready exactly once: source.go and
+// model.go both touch the tool set, a duplicate registration would show twice.
+func TestToolsListServesCvReadyOnce(t *testing.T) {
+	m := &modelRunner{argv: []string{"/bin/sh", "-c", `n=$(curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' "$CLICKVIBE_MCP" | grep -o '"name":"cv_ready"' | wc -l)
+[ "$n" = 1 ] || exit 23`}, timeout: 10 * time.Second}
+	if _, err := m.discuss(t.Context(), "prompt", "对", nil, nil, &chatActions{}); err != nil {
+		t.Fatalf("discuss: %v", err)
+	}
+}
+
 func TestDraftRoundIsNotReady(t *testing.T) {
 	m := &modelRunner{argv: draftScript(testDraftJSON), timeout: 10 * time.Second}
 	out, err := m.discuss(t.Context(), "prompt", "预览一下", nil, nil, &chatActions{})
