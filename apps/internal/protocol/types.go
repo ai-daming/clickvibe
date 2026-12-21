@@ -710,7 +710,11 @@ type Item struct {
 	Issue      Issue  `json:"issue"`
 	Status     string `json:"status"` // available,starting,running,blocked,needs_input,approval,closed,paused
 	Detail     string `json:"detail,omitempty"`
-	PR         PR     `json:"pr"`
+	// WaitKind names the automatic wait's interrupted step when the blocked
+	// status is a persisted auto-wait; "checks" renders a hosted-CI wait
+	// instead of a fault wording. Optional and backward compatible.
+	WaitKind string `json:"wait_kind,omitempty"`
+	PR       PR     `json:"pr"`
 	// Proposal is the open body correction awaiting the original proposer's
 	// explicit accept or reject; nil when none is pending.
 	Proposal *Proposal `json:"proposal,omitempty"`

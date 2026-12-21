@@ -379,6 +379,23 @@ func (c *fsClient) patchCard(ctx context.Context, messageID string, card any) er
 	return err
 }
 
+// react adds one emoji reaction to a message (Feishu IM Reactions API,
+// POST /open-apis/im/v1/messages/{message_id}/reactions). The API carries no
+// dedup uuid, so idempotency belongs to the caller: persist the intent
+// before this call and never call it twice for the same fact. One bounded
+// attempt; failures render as bounded single-line phase errors.
+func (c *fsClient) react(ctx context.Context, phase, messageID, emoji string) error {
+	if !validFsID(messageID) {
+		return failf(phase, "非法的消息 ID")
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"reaction_type": map[string]string{"emoji_type": emoji},
+	})
+	_, err := c.send(ctx, phase, http.MethodPost,
+		"/open-apis/im/v1/messages/"+url.PathEscape(messageID)+"/reactions", payload)
+	return err
+}
+
 // recallMessage deletes one message this bot sent — Feishu's native recall
 // of its own messages, allowed within one day of sending. The caller uses it
 // only as the last-resort fold degrade: removing a progress card that can no

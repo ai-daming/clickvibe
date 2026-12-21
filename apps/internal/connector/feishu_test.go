@@ -29,10 +29,12 @@ type fakeFeishu struct {
 	mu        sync.Mutex
 	replies   chan fsReplyReq
 	roots     chan fsRootReq
+	reacts    chan string // message ids that received an emoji reaction
 	failReply bool
 	failToken bool
 	failRoot  bool // definite failure: HTTP 500 on a top-level send
 	dropRoot  bool // unknown outcome: connection closed without a response
+	failReact bool // HTTP 500 on a reaction POST
 	rootID    string
 	rootIDSet bool
 	secret    string
@@ -71,7 +73,7 @@ type fsRootReq struct {
 }
 
 func newFakeFeishu(secret string) *fakeFeishu {
-	return &fakeFeishu{replies: make(chan fsReplyReq, 32), roots: make(chan fsRootReq, 32), secret: secret, histBase: time.Now().Add(-89 * time.Minute)}
+	return &fakeFeishu{replies: make(chan fsReplyReq, 32), roots: make(chan fsRootReq, 32), reacts: make(chan string, 32), secret: secret, histBase: time.Now().Add(-89 * time.Minute)}
 }
 
 func (f *fakeFeishu) server(t *testing.T) *httptest.Server {
@@ -253,6 +255,31 @@ func (f *fakeFeishu) server(t *testing.T) *httptest.Server {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(out)
 	})
+	// The Reactions API: a more specific pattern than the reply prefix,
+	// so the mux routes reaction POSTs here.
+	mux.HandleFunc("POST /open-apis/im/v1/messages/{id}/reactions", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		var req struct {
+			ReactionType struct {
+				EmojiType string `json:"emoji_type"`
+			} `json:"reaction_type"`
+		}
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 16<<10))
+		if err := json.Unmarshal(raw, &req); err != nil {
+			t.Errorf("reaction envelope: %v", err)
+		}
+		f.mu.Lock()
+		fail := f.failReact
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if fail {
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprint(w, `{"code":99991672,"msg":"internal error from fake feishu"}`)
+			return
+		}
+		f.reacts <- id + "\x00" + req.ReactionType.EmojiType
+		fmt.Fprint(w, `{"code":0,"data":{"reaction":{"operator_id":"app"}}}`)
+	})
 	mux.HandleFunc("POST /open-apis/im/v1/messages/", func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
 		// The Feishu reply protocol double-encodes message.content: it is a
@@ -299,6 +326,24 @@ func (f *fakeFeishu) setFailReply(v bool) {
 	f.mu.Lock()
 	f.failReply = v
 	f.mu.Unlock()
+}
+
+// setFailReact makes every reaction POST answer HTTP 500.
+func (f *fakeFeishu) setFailReact(v bool) {
+	f.mu.Lock()
+	f.failReact = v
+	f.mu.Unlock()
+}
+
+func (f *fakeFeishu) waitReact(t *testing.T) string {
+	t.Helper()
+	select {
+	case req := <-f.reacts:
+		return req
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for a Feishu reaction")
+		return ""
+	}
 }
 
 func (f *fakeFeishu) setFailRoot(fail, drop bool) {

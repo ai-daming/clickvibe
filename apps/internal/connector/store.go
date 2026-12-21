@@ -57,6 +57,12 @@ type conversation struct {
 	// sentinel "-" is persisted before the first POST and replaced by the
 	// echoed message id, so an unknown outcome never reposts either.
 	ProgressCardID string `json:"progress_card_id,omitempty"`
+	// DoneMarked is the persisted one-attempt marker for the topic root's
+	// completion emoji reaction. It is set to the sentinel BEFORE the POST:
+	// the Reactions API carries no dedup uuid, so a restart, an unknown
+	// outcome or a duplicate completion notice can never post the reaction
+	// a second time. Empty means the completion reaction was never armed.
+	DoneMarked string `json:"done_marked,omitempty"`
 	// Runtime-only progress attempt bookkeeping (never persisted): progLast
 	// and progAt drive the identical-summary skip and the 30s same-stage
 	// throttle; progFailed suppresses same-stage retries until the stage or

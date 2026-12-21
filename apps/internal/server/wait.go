@@ -49,8 +49,8 @@ const (
 // record carries no claim, no credential and no candidate-secret — only
 // what a query about "why is this waiting" needs.
 type extWait struct {
-	Kind   string    `json:"kind"` // checks, merge, publish, review, remote, claim, queue, model
-	Reason string    `json:"reason,omitempty"`
+	Kind          string    `json:"kind"` // checks, merge, publish, review, remote, claim, queue, model
+	Reason        string    `json:"reason,omitempty"`
 	Count         int       `json:"count"`
 	First         time.Time `json:"first"`
 	Next          time.Time `json:"next"`
@@ -80,14 +80,22 @@ type extWait struct {
 // waitBackoff is the delay before retry number n. Every first retry waits
 // the base delay — the failure was just observed live, so even the
 // hosted-CI wait never re-drives in the same breath — and each further
-// retry doubles, bounded at sixteen minutes.
+// retry doubles, bounded at sixteen minutes. A hosted-CI wait keeps a
+// tighter schedule: regular CI finishes within a couple of minutes, so a
+// missed poll must not stretch the next re-drive to minutes of idle wait
+// the CI did not need; the cap keeps it at most two minutes between
+// checks while the recovery window still bounds the whole chain.
 func waitBackoff(n int, kind string) time.Duration {
 	if n <= 1 {
 		return 30 * time.Second
 	}
 	d := time.Duration(1<<uint(n-1)) * 30 * time.Second
-	if d > 16*time.Minute {
-		d = 16 * time.Minute
+	ceiling := 16 * time.Minute
+	if kind == "checks" {
+		ceiling = 2 * time.Minute
+	}
+	if d > ceiling {
+		d = ceiling
 	}
 	return d
 }
@@ -111,6 +119,10 @@ func tailWithin(s string, budget int) string {
 func waitLine(w *extWait) string {
 	head := "外部服务暂时不可用，自动退避等待（第 " + strconv.Itoa(w.Count) + " 次，将于 " +
 		w.Next.Format("2006-01-02 15:04:05") + " 自动重试，无需人工介入）："
+	if w.Kind == "checks" {
+		head = "正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 " + strconv.Itoa(w.Count) + " 次，将于 " +
+			w.Next.Format("2006-01-02 15:04:05") + " 自动复检）："
+	}
 	return head + tailWithin(w.Reason, waitBudget-len([]rune(head)))
 }
 

@@ -88,7 +88,6 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 		return
 	}
 	h.delivery.Lock()
-	defer h.delivery.Unlock()
 	var root string
 	h.eng.mu.Lock()
 	// A deferred approval result edits an existing message. Only its
@@ -97,6 +96,7 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 	if update {
 		if _, ok := h.eng.st.st.Events[fsDedupMid+c.ID]; !ok {
 			h.eng.mu.Unlock()
+			h.delivery.Unlock()
 			return
 		}
 	}
@@ -119,8 +119,16 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 	h.eng.mu.Unlock()
 	if root == "" && auto {
 		// A non-Feishu issue in a bound group: anchor one auto topic root.
+		// The request is persisted and the anchor POST must not interleave
+		// with a Team event reply on the same chat, so opening stays inside
+		// the delivery lock.
 		root = h.ensureAutoRoot(project, issue, it)
 	}
+	// Everything below — the terminal completion send, the topic reaction
+	// and the terminal approval receipt — is a plain network step over a
+	// stable dedup key; it runs outside the delivery lock so a slow or
+	// blocked Feishu request never keeps Team events waiting.
+	h.delivery.Unlock()
 	if root == "" {
 		return
 	}
@@ -167,14 +175,43 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 		}
 	} else if c.Role == "lead" {
 		body = "Lead · #" + issue + "\n" + body
+	} else if c.Role == "server" && it.Status == "closed" && it.PR.Merged {
+		branch := it.TargetBranch
+		if branch == "" {
+			branch = "目标分支"
+		}
+		body = "🎉 已完成：本次改动已合入 " + branch + "，任务关闭。\n" + body
 	}
+	done := c.Role == "server" && it.Status == "closed" && it.PR.Merged
 	for n, ch := range replyChunks(body) {
 		key := fmt.Sprintf("%s/%s/%s/%d", c.Role, root, c.RequestID, n)
+		if done && !h.claimOutbound(key) {
+			// This exact completion chunk was already attempted and its
+			// attempt is persisted: a replay of the same stable finish
+			// RequestID — a terminal re-check after the Feishu uuid window,
+			// a repeated state callback or a restart — must never post a
+			// second copy. Non-completion state announcements keep their
+			// own replay path: they redeliver as plain replies under the
+			// attention ledger's producer-stamp rules.
+			continue
+		}
 		err := h.cli.reply(ctx, root, key, ch)
 		if err == nil {
 			continue
 		}
+		if done && !fsOutcomeUnknown(err) {
+			// A definite non-send released nothing to the provider, so
+			// the redelivered completion notice may retry; an unknown
+			// outcome keeps the claim — no duplicate even when the first
+			// send landed.
+			h.releaseOutbound(key)
+		}
 		log.Printf("intake: 飞书话题通知未确认: %s", errMessage(err, h.secrets))
+		if done {
+			// The completion reply failed, but the topic still deserves its
+			// terminal reaction mark; markDone is itself deduplicated.
+			h.markDone(root, issue)
+		}
 		if n == 0 && askTok != "" && !fsOutcomeUnknown(err) {
 			// A definite rejection of the first (mention-bearing) chunk
 			// proves the reminder never left. Re-deliver the question as
@@ -201,6 +238,9 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 	// the state announcement.
 	if c.Role == "server" {
 		h.observeAttention(root, project, issue, it, c.RequestID, c.At)
+	}
+	if done {
+		h.markDone(root, issue)
 	}
 }
 
@@ -275,6 +315,39 @@ func lastTagStart(r []rune) int {
 		return i
 	}
 	return -1
+}
+
+// claimOutbound persists the intent to send one server notice chunk before
+// its POST and reports whether this caller may proceed. The intent lives in
+// the durable event table under fsDedupOut, so a restart reads back the
+// same suppression. A failed save cancels the send: the Server's terminal
+// re-drive redelivers the same stable RequestID once persistence recovers.
+func (h *feishuHub) claimOutbound(key string) bool {
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	k := fsDedupOut + key
+	if _, ok := h.eng.st.st.Events[k]; ok {
+		return false
+	}
+	h.eng.st.st.Events[k] = eventRecord{At: h.eng.st.now()}
+	if err := h.eng.st.save(); err != nil {
+		delete(h.eng.st.st.Events, k)
+		log.Printf("intake: feishu 通知去重标识未持久化，本次取消: %s", errMessage(err, h.secrets))
+		return false
+	}
+	return true
+}
+
+// releaseOutbound drops one persisted outbound intent after a definite
+// non-send: nothing reached the provider, so a later redelivery of the
+// same stable RequestID may retry with the same key and uuid.
+func (h *feishuHub) releaseOutbound(key string) {
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	delete(h.eng.st.st.Events, fsDedupOut+key)
+	if err := h.eng.st.save(); err != nil {
+		log.Printf("intake: feishu 通知去重标识释放未持久化: %s", errMessage(err, h.secrets))
+	}
 }
 
 // ensureAutoRoot returns the auto-created topic root for a non-Feishu issue,
@@ -453,7 +526,10 @@ func (h *feishuHub) actions(ctx context.Context, root, key string, it protocol.I
 }
 
 // Lifecycle notices stay in the original Web conversation. Lead replies
-// already come from the Issue itself.
+// already come from the Issue itself. A notice carries the server's stable
+// request id: it is stored with the persisted message and a replay of the
+// same id — a restarted server re-announcing an owed completion — never
+// appends a duplicate line.
 func (e *Engine) notifyWeb(it protocol.Item, c protocol.Comment) {
 	if c.Role != "server" || c.ID != "" {
 		return
@@ -464,7 +540,14 @@ func (e *Engine) notifyWeb(it protocol.Item, c protocol.Comment) {
 		if conv.Kind != "web" || conv.Reused || conv.Project != it.Project || conv.IssueID != it.Issue.ID {
 			continue
 		}
-		conv.Messages = append(conv.Messages, message{Role: "server", Text: c.Text, At: c.At})
+		if c.RequestID != "" {
+			for _, m := range conv.Messages {
+				if m.Role == "server" && m.RequestID == c.RequestID {
+					return
+				}
+			}
+		}
+		conv.Messages = append(conv.Messages, message{Role: "server", Text: c.Text, At: c.At, RequestID: c.RequestID})
 		trimMessages(conv)
 		if err := e.st.save(); err != nil {
 			log.Printf("Web 工单通知保存失败 %s", errMessage(err, e.secrets))
