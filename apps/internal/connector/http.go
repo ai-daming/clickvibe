@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -101,6 +102,12 @@ type Handler struct {
 	eng    *Engine
 	cfg    Config
 	feishu *feishuHub // nil when the Feishu channel is disabled
+}
+
+// ApprovedMaterial 转发引擎的按 ID 材料读取，供父 Server 的受 claim 与
+// 工单约束的交接证据入口使用；不暴露会话或其它材料。
+func (h *Handler) ApprovedMaterial(id string) (dialog.Attachment, []byte, error) {
+	return h.eng.ApprovedMaterial(id)
 }
 
 func limitBody(next http.Handler) http.Handler {
