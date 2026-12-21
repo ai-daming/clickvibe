@@ -50,7 +50,9 @@ Issue #637。目标是在 Team 的实际执行入口采集 Lead、Worker、Revie
   - Claude：`$CLAUDE_CONFIG_DIR/projects/<cwd-slug>/<uuid>.jsonl`
   - Pi：`$PI_CODING_AGENT_DIR/sessions/`
 - 采集按白名单只取上述会话位置中 CLI 本次写出的原生会话文件；不采集整个 CLI 家目录、配置或认证文件（`auth.json`、`credentials`、`settings.json` 等）以及环境变量。归档原文（原件）与供成员读取的摘要（`model_in` / `model_out`）分开存放。
-- harvest 由 launch 层 `LaunchJournal` 接口的 `SpoolNative(id LaunchIdent, stateDir string, roots []string) error` 完成，在 `privateCLI` 状态目录清理之前执行：把白名单原生文件拷入该次 CLI launch 的耐久 journal；运行中持续保全已取得的片段。拷贝/采集失败不重发推理，缺口如实写入该次 launch 记录。
+- harvest 由 launch 层 `LaunchJournal` 接口的 `SpoolNative(id LaunchIdent, argv []string, stateDir string, rawStdout []byte) error` 完成，在私有状态目录处理之前执行：把白名单原生文件拷入该次 CLI launch 的耐久 journal；拷贝/采集失败不重发推理，缺口如实写入该次 launch 记录。两类运行中的持续保全均已落地（4df84963 已核实）：
+  - **片段随到随写**：实现 `LaunchFragmentJournal` 的 journal（`SpoolDir` / `SpoolFragment`）在 CLI 运行期间就把提示（`bodies/input.txt`）与原始 stdout/stderr 流式追加写入 spool（`bodies/stdout.raw` / `bodies/stderr.raw`），强杀只丢写入点之后的字节，不再有仅存于内存的丢失；seal 后内存与磁盘同时停止增长。
+  - **耐久源记录**：实现 `LaunchSourceJournal` 的 journal 在 exec 前经 `SpoolSource` 把私有状态目录路径与 CLI 名写入 `meta.json`（`native_source` / `cli` 字段），强杀后恢复可从幸存目录按白名单打捞原生会话文件，不重跑 CLI。
 - 三类缺失原因分开记录，不互相冒充：
   - 采集/spool 写入失败：`LaunchRecord.SpoolErr` 原文进入 meta gaps（前缀 `native session spool: `）；
   - CLI 未产生任何原生文件：`SpoolNative` 明确记为 `the CLI produced no native session files`（meta gaps）；
@@ -60,16 +62,16 @@ Issue #637。目标是在 Team 的实际执行入口采集 Lead、Worker、Revie
 
 - 每次真实 CLI 启动对应一个耐久 journal 目录：`claim/journal/<member>-d<deleg>-l<launch>-a<attempt>/`。目录内容（`protocol/journal.go` 已落定）：
   - `open`（`JournalOpenName`，未完成标记）与 `meta.json`（`JournalMetaName`，`protocol.JournalSummary`）；
-  - `bodies/{input.txt,stdout.raw,stderr.raw,final.txt}`（空 body 不落文件）；
+  - `bodies/{input.txt,stdout.raw,stderr.raw,final.txt}`（空 body 不落文件）；input 与两路 raw 在 CLI 运行期间由片段流式写入，final.txt 及 Record 时的权威 bodies 在 launch 结束后写入；
   - 原生会话文件按私有状态目录相对路径存放（如 `sessions/2026/rollout-1.jsonl`；native 适配器可写 `native/<rel>`、`evidence.json`，落盘即归档）；
   - `handoff.json`（`JournalLedgerName`，`protocol.JournalLedger{version:1,entries[]}`，每项 `protocol.JournalEntry{rel,digest,size}`）；
   - `archived.json`（`JournalArchivedName`，内容 `{"mode":"store"|"none","at":RFC3339Nano}`）。
-- `protocol.JournalSummary` 字段（`Kind="journal"` 摘要事件的 `Text` JSON，也是 `meta.json` 内容）：`version`、`session`、`member`、`role`、`delegation`、`launch`、`attempt`、`cli`、`model`、`argv_key`、`started_at`、`ended_at`、`outcome`、`cause`、`files[]`、`gaps[]`。`meta.json` 的 `files` 不含 `meta.json` 自身；事件与 handoff 的 `files` 由磁盘权威列表生成。摘要事件 `protocol.JournalKind="journal"` 使用确定性 ID（`jrnl-<hash>`）；每个 spool 文件另有确定性 ID 的 `protocol.OriginalKind` 事件（`To`=digest、`Text`=`originals/<digest>`），重放不重复记账。
+- `protocol.JournalSummary` 字段（`Kind="journal"` 摘要事件的 `Text` JSON，也是 `meta.json` 内容）：`version`、`session`、`member`、`role`、`delegation`、`launch`、`attempt`、`cli`、`model`、`argv_key`、`native_source`（exec 前记录的私有状态目录，供恢复打捞）、`started_at`、`ended_at`、`outcome`、`cause`、`files[]`、`gaps[]`。`meta.json` 的 `files` 不含 `meta.json` 自身；事件与 handoff 的 `files` 由磁盘权威列表生成。摘要事件 `protocol.JournalKind="journal"` 使用确定性 ID（`jrnl-<hash>`）；每个 spool 文件另有确定性 ID 的 `protocol.OriginalKind` 事件（`To`=digest、`Text`=`originals/<digest>`），重放不重复记账。
 - 移交确认判据：该次 launch spool 的每个文件都已流式写入 issue 原件库（#636 `storeOriginal` 成功：32 MiB 分段、Zstandard level 3、清单含整体 digest 与逐段校验），且对应的 `protocol.OriginalKind` 事件已按确定性事件 ID 记账（per-launch handoff ledger `handoff.json`），此时才写 `archived.json(mode=store)`。只有 `mode=store` 表示已确认入原件库；`mode=none` 表示该运行没有 artifact store，如实标记不可交接，不伪装成功，spool 保留到 claim 回收。
 - original 事件沿用 #636 已落定契约：`Kind="original"`、`To`=整体 digest、`Text`=`originals/<digest>`、清单 `manifest.json`；pending 保护绑定 digest、相对路径、会话标记与事件 ID，Server 持久归档该事件后才解除。
-- `privateCLI` 临时目录仍按原逻辑在调用返回后删除：harvest 先把原生文件拷入 journal（位于耐久位置，不在该临时目录内），之后私有目录照旧删除，不改变原有隔离。
+- `privateCLI` 临时目录在调用返回后删除的前提是移交成功：harvest（`SpoolNative`）成功才执行 `RemoveAll`；采集失败时私有状态目录保留（fail-closed 清理），note 明示"目录保留、原生文件仍可恢复"，其生命周期由未归档 spool 的清扫守卫约束，不无限堆积。
 - 清扫守卫（`apps/internal/node/sweep.go` 的 `journalUnarchived`）检查 `claim/journal/` 下任何目录：缺少 `archived.json` 即保留整个 claim（与未归档的 `pending-*.json` 同级），journal 根不可读也保留（fail-closed）；不做网络操作，不把缺失当成"无待移交"。
-- 断联、崩溃或归档暂不可用：推理照常（fail-open），未完成移交的私有目录/claim 保留（fail-closed）；恢复后按原事件 ID 补送（drain），沿用 #636 指纹去重与同 ID 异内容 `event ID conflict` 规则，不重复执行工具或推理、不重复记账。
+- 断联、崩溃或归档暂不可用：推理照常（fail-open），未完成移交的私有目录/claim 保留（fail-closed）；恢复（salvage）除补写身份与片段外，还会按 `native_source` 从 exec 前记录、强杀后幸存的私有状态目录打捞白名单原生会话文件进同一 spool——只搬移仍在磁盘上的字节，不重跑 CLI；源目录已消失或不可读时如实记 gap（如 "the private CLI state directory recorded before the launch no longer exists…"、成功打捞时记录恢复的文件数）。身份未记录（无 member）的 spool 同样保留给清扫守卫而不猜测归属。恢复后按原事件 ID 补送（drain），沿用 #636 指纹去重与同 ID 异内容 `event ID conflict` 规则，不重复执行工具或推理、不重复记账。
 - 清扫失败只留单行脱敏诊断（现有 `sweepNote`），不阻塞领取与交付。
 
 ### 各 CLI 迁移
@@ -88,7 +90,7 @@ Issue #637。目标是在 Team 的实际执行入口采集 Lead、Worker、Revie
 ### 已落定契约与集成后核对
 
 - 本文实现描述只引用已落定契约：#636 的 original 事件、`originals/<digest>` 清单与分段、pending 保护、`pending-*.json` durable spool 与补送去重；既有 `Event` 的 `ID` / `Time` / `Agent` / `Role` / `Kind` / `To` / `Text` / `Session` / `Delegation` / `Member` 及 `model_in` / `model_out` 摘要与超限分段；journal 侧的 `protocol.Journal*` 常量、`JournalEntry` / `JournalLedger` / `JournalSummary`、`LaunchJournal`（`SpoolNative`、`Record`）、`LaunchRecord.SpoolErr`、`sessionlessFlag`、`node.journalUnarchived` 及 per-launch 目录布局。
-- journal 侧契约来自 journal 工作项的提交（`internal/protocol/journal.go`、`internal/team/journal.go`），尚未并入当前基线：集成后逐项核对本文引用的常量、字段与目录布局与集成代码一致；未落定的内部字段名不在本文预设。
+- journal 侧契约来自 journal 工作项的提交（`internal/protocol/journal.go`、`internal/team/journal.go`），已并入基线 4df84963（含片段随到随写、`SpoolSource`/`native_source`、失败保留私有目录与源打捞）；集成后核对完成：本文引用的常量（`JournalOpenName`/`JournalMetaName`/`JournalLedgerName`/`JournalArchivedName`）、`JournalEntry` / `JournalLedger` / `JournalSummary`（含 `native_source`）、`LaunchJournal` / `LaunchFragmentJournal` / `LaunchSourceJournal`、`LaunchRecord.SpoolErr` / `NativeSource`、`sessionlessFlag` 委托 `nativeDisabledFlags`、`node.journalUnarchived` 及 per-launch 目录布局均与候选代码一致（本工作区 go build / go vet 通过，journal、native、spool、salvage、harvest 相关单测 22 项全绿）。
 
 ## 调用记录关联方式
 
@@ -126,6 +128,6 @@ Team session → member（角色 id）→ 派工轮次（Delegation）
 
 ## 缺口与未验证项
 
-- 本文的 CLI 事实来自版本 `codex-cli 0.178.0`、`Claude Code 2.1.222`、`pi 1.7.0` 的本机离线核实；未发起真实推理调用，会话文件内部的字段级证据（用量、请求号、结束原因）待 capture 接线后在授权环境补做。
-- 示例 `apps/examples/runner-pi.json` 已移除三角色的 `--no-session` 并通过 JSON 解析与差异检查；journal/launch/native 的采集实现与 `internal/protocol/journal.go`、`internal/team/journal.go` 尚未并入当前基线，集成后逐项核对本文引用的常量、字段与目录布局，以及 Claude `--no-session-persistence` 的 `sessionlessFlag` 覆盖。
+- 本文的 CLI 事实来自版本 `codex-cli 0.178.0`、`Claude Code 2.1.222`、`pi 1.7.0` 的本机离线核实；字段级证据见 `artifacts/docs/acceptance/637/`。
+- **证据层级须如实区分**：`637/README.md` 中 A 组为既有原生样本经生产解析适配器（`planNativeCapture` → `discoverNativeFiles` → `spoolNativeCapture`）的回读，B 组为真实 CLI 的单次调用经同一采集适配器 spool——两组都只覆盖采集适配器本身，**未走完整 Runner 生命周期**（没有 Team 领取、派工、多成员并发、看门狗与清扫参与）。C 组替身覆盖为仓库既有单测；`internal/team` 的 journal 片段流式、`SpoolSource` 打捞、失败保留私有目录等行为（`journal_recovery_test.go`、`journal_test.go`）由单测覆盖，非真实端到端。
 - 真实 CLI 并发、fallback、超时、强杀与清扫竞态的实测证据待采集接线完成后按验证矩阵补齐；当前矩阵未勾选项均视为未验证，不以替身结果冒充真实 CLI。
