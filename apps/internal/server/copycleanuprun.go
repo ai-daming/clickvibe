@@ -114,6 +114,19 @@ func (s *Server) saveCopyCleanupRun(run p.CleanupBatch) error {
 	if len(hist.Runs) > copyCleanupMaxRun {
 		hist.Runs = hist.Runs[len(hist.Runs)-copyCleanupMaxRun:]
 	}
+	return s.saveCopyCleanupHistory(hist)
+}
+
+// saveCopyCleanupHistory is the only write path for the persisted
+// execution history, shared by single-run upserts and restart
+// reconciliation, so a record that cannot be written fails every caller
+// the same way.
+func (s *Server) saveCopyCleanupHistory(hist copyCleanupHistory) error {
+	if s.copyCleanupRecordFault != nil {
+		if err := s.copyCleanupRecordFault(); err != nil {
+			return err
+		}
+	}
 	return s.atomicWrite(s.copyCleanupPath(), hist)
 }
 
@@ -136,6 +149,19 @@ func recomputeCopyReleased(batch *p.CleanupBatch) {
 		total += batch.Entries[i].ReleasedBytes
 	}
 	batch.ReleasedBytes = total
+}
+
+// copyCleanupSuperseded reports whether a batch recorded after run
+// (a later sweep round) exists in the history. Such a batch already
+// wrote the live history this started round planned to write, so the
+// older round must never count the same release again.
+func copyCleanupSuperseded(hist copyCleanupHistory, idx int) bool {
+	for j := idx + 1; j < len(hist.Runs); j++ {
+		if hist.Runs[j].At.After(hist.Runs[idx].At) {
+			return true
+		}
+	}
+	return false
 }
 
 // reconcileCopyCleanup verifies a write-ahead started batch from an
@@ -161,6 +187,7 @@ func (s *Server) reconcileCopyCleanup() error {
 		if run.State != "started" || run.Reconciled {
 			continue
 		}
+		settled := true
 		reclaimIdx := -1
 		for j := range run.Entries {
 			if run.Entries[j].Action == "reclaim" {
@@ -188,6 +215,12 @@ func (s *Server) reconcileCopyCleanup() error {
 					e.Failure = copyReasonReconcileFailed
 					run.Failure = copyReasonReconcileFailed
 				}
+				// The recovery failed and the restore copy stays: keep
+				// the record unsettled so the next reconcile (next
+				// start, or under the sweep lock before its first
+				// write) retries the recovery instead of leaving the
+				// original unrecoverable.
+				settled = false
 			} else {
 				if e.Failure == "" {
 					e.Failure = copyReasonVerifyFailed
@@ -211,6 +244,16 @@ func (s *Server) reconcileCopyCleanup() error {
 				run.Failure = copyReasonReconcileFailed
 			}
 		default:
+			if copyCleanupSuperseded(hist, i) {
+				// A later recorded batch already acted on the same live
+				// history and owns the release attribution: this older
+				// started round settles at zero so the same bytes are
+				// never counted twice. A restore copy still on disk
+				// belongs to the later round and is left for it.
+				e.ReleasedBytes = 0
+				e.Action = ""
+				break
+			}
 			windowStart := copyTrendWindowStart(run.At)
 			oldLeft := false
 			for _, tp := range st.points {
@@ -234,12 +277,14 @@ func (s *Server) reconcileCopyCleanup() error {
 			}
 		}
 		recomputeCopyReleased(run)
-		run.Reconciled = true
-		run.State = "reconciled"
+		if settled {
+			run.Reconciled = true
+			run.State = "reconciled"
+		}
 		changed = true
 	}
 	if !changed {
 		return nil
 	}
-	return s.atomicWrite(s.copyCleanupPath(), hist)
+	return s.saveCopyCleanupHistory(hist)
 }
