@@ -29,12 +29,12 @@ type chatActions struct {
 
 func (a *chatActions) context() string {
 	if a.pending != nil {
-		return fmt.Sprintf("\n\n可选草稿（背景资料）\n%s\n只有本轮明确同意这份草稿时，才用 cv_use_draft。明确要求沿用时提供 reuse 工单号，另建时留空。有修改则重新讨论。", draftReplyText(&DraftView{Title: a.pending.Title, Body: a.pending.Body, Version: a.pending.Version, Duplicates: a.pending.Duplicates}))
+		return fmt.Sprintf("\n\nPending Draft (background context)\n%s\nCall cv_use_draft only when the current message explicitly approves this draft. Pass reuse with the issue ID when the user explicitly asks to reuse a duplicate, or leave it empty to create a new issue. If changes are requested, continue discussing.", draftReplyText(&DraftView{Title: a.pending.Title, Body: a.pending.Body, Version: a.pending.Version, Duplicates: a.pending.Duplicates}))
 	}
 	return ""
 }
 
-var useDraftTool = modeltools.Definition{Name: "cv_use_draft", Description: "依照当前草稿建单，或提供 reuse 沿用草稿列出的相似 Issue。", Schema: json.RawMessage(`{"type":"object","properties":{"reuse":{"type":"string"}},"additionalProperties":false}`)}
+var useDraftTool = modeltools.Definition{Name: "cv_use_draft", Description: "Create an issue from the current draft, or pass reuse to reuse a listed similar issue.", Schema: json.RawMessage(`{"type":"object","properties":{"reuse":{"type":"string"}},"additionalProperties":false}`)}
 
 func (a *chatActions) tools(h modeltools.Handler) modeltools.Handler {
 	if a.pending != nil {

@@ -78,7 +78,7 @@ func TestContextRotatesWhenPromptExceedsBound(t *testing.T) {
 		t.Fatal("missing context rotation marker")
 	}
 	// The second Lead session starts rotated.
-	if got, ok := leadModelIn(sink, 2); !ok || !strings.Contains(got, "上下文已轮换") {
+	if got, ok := leadModelIn(sink, 2); !ok || !strings.Contains(got, "Context rotated") {
 		t.Fatalf("the second Lead session must start rotated: ok=%v", ok)
 	}
 	if got, _ := leadModelIn(sink, 2); strings.Contains(got, "Completed the tool request") {
@@ -93,13 +93,13 @@ func TestContextRotatesWhenPromptExceedsBound(t *testing.T) {
 	if !ok {
 		t.Fatal("the Lead must run a third session (the review round)")
 	}
-	if !strings.Contains(third, "上下文已轮换") {
+	if !strings.Contains(third, "Context rotated") {
 		t.Fatal("the third session must start rotated too")
 	}
 	if !strings.Contains(third, "# Integrated work") || !strings.Contains(third, "commits") {
 		t.Fatalf("the rotated Lead must still see the delivered member result versions: %s", third)
 	}
-	if got, ok := leadModelIn(sink, 1); !ok || strings.Contains(got, "上下文已轮换") {
+	if got, ok := leadModelIn(sink, 1); !ok || strings.Contains(got, "Context rotated") {
 		t.Fatalf("the first session must not claim rotation: ok=%v", ok)
 	}
 	// Identity and version facts stay program-bound on delivery.
@@ -180,7 +180,7 @@ func TestRotationThresholdCoversWholeInput(t *testing.T) {
 		if !ok {
 			t.Fatal("the Lead must run a fourth session over the worker's reply")
 		}
-		if strings.Contains(fourth1, "上下文已轮换") {
+		if strings.Contains(fourth1, "Context rotated") {
 			t.Fatal("phase 1 must not rotate at the safe default bound")
 		}
 		// The bound = the third input rounded up to whole KBs, plus 2 KB of
@@ -198,7 +198,7 @@ func TestRotationThresholdCoversWholeInput(t *testing.T) {
 		if !ok {
 			t.Fatal("the Lead must run a fourth session over the worker's reply")
 		}
-		if !strings.Contains(fourth, "上下文已轮换") {
+		if !strings.Contains(fourth, "Context rotated") {
 			t.Fatalf("the whole-input threshold must rotate the session over the large inbox tail: %s", fourth[:min(400, len(fourth))])
 		}
 		if !strings.Contains(fourth, "这是评审者发来的一段冗长说明。") {
@@ -235,7 +235,7 @@ func TestLeadContextResetsOnDesignReset(t *testing.T) {
 	if got, ok := leadModelIn(sink, 2); !ok || !strings.Contains(got, "Completed the tool request") {
 		t.Fatalf("the pre-reset session carries its history: ok=%v", ok)
 	}
-	if got, ok := leadModelIn(sink, 3); !ok || !strings.Contains(got, "设计重置已记录") {
+	if got, ok := leadModelIn(sink, 3); !ok || !strings.Contains(got, "Design reset recorded") {
 		t.Fatalf("the session after a design reset must start clean with the reset note: ok=%v", ok)
 	}
 	if got, _ := leadModelIn(sink, 3); strings.Contains(got, "Completed the tool request") {
@@ -285,7 +285,7 @@ func TestResetRotatesActiveWorkers(t *testing.T) {
 	// The reply round after the reset starts from the reset note: no stale
 	// chat memory, identity and task intact.
 	second, ok := modelInOf(sink, "dev", 3)
-	if !ok || !strings.Contains(second, "设计重置已记录") {
+	if !ok || !strings.Contains(second, "Design reset recorded") {
 		t.Fatalf("the post-reset reply round must start clean with the reset note: ok=%v", ok)
 	}
 	if strings.Contains(second, "Completed the tool request") || strings.Contains(second, "first reply") {
