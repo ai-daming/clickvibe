@@ -39,13 +39,21 @@ func runCommand(ctx context.Context, argv []string, dir, stdin string, env []str
 // whole (callers bind it to contracts); stderr is kept only as a bounded
 // tail for diagnosis, never an unbounded buffer.
 func runCommandNotify(ctx context.Context, argv []string, dir, stdin string, env []string, notify func(pid int), onOutput func()) (string, error) {
+	return runCommandWithStdout(ctx, argv, dir, stdin, env, nil, notify, onOutput)
+}
+
+func runCommandWithStdout(ctx context.Context, argv []string, dir, stdin string, env []string, stdoutW io.Writer, notify func(pid int), onOutput func()) (string, error) {
 	if len(argv) == 0 || argv[0] == "" {
 		return "", fmt.Errorf("empty argv")
 	}
 	cmd := newCommand(ctx, argv, dir, env)
 	var stdout bytes.Buffer
+	out := stdoutW
+	if out == nil {
+		out = &stdout
+	}
 	bounded := &boundedTail{max: textBound}
-	var out, errW io.Writer = &stdout, bounded
+	var errW io.Writer = bounded
 	if onOutput != nil {
 		out = &tappedWriter{w: out, tap: onOutput}
 		errW = &tappedWriter{w: errW, tap: onOutput}
