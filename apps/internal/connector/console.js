@@ -381,6 +381,10 @@ function showItem(it) {
     tag.className = 'badge ' + (p.needs_action ? 'waiting' : 'running');
     tag.textContent = p.needs_action ? '需要你拍板' : '当前无需你操作';
     summary.appendChild(document.createElement('div')).textContent = p.pulse;
+    // 活跃时间是服务端渲染好的 compact 展示字段，前端不解析、不拼句。
+    var activeAt = typeof p.active_at === 'string' && p.active_at.trim()
+      ? '最近活跃于 ' + p.active_at : '最近进展时间未知';
+    summary.appendChild(document.createElement('div')).textContent = activeAt;
   }
   mountDiscussion(box, it, function (changed) {
     if (changed) {

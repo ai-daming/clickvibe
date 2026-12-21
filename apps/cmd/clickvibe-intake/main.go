@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
@@ -42,6 +43,11 @@ func serve(file string) error {
 	d.DisallowUnknownFields()
 	if d.Decode(&cfg) != nil || d.Decode(new(any)) != io.EOF || !dialog.ValidURL(cfg.Server) || len(cfg.Model) == 0 || cfg.Model[0] == "" || cfg.ModelTimeout < 0 {
 		return errors.New("invalid intake configuration: check server, model and model_timeout")
+	}
+	for i, a := range cfg.Transcribe {
+		if a == "" || i == 0 && strings.ContainsAny(a, "\x00") {
+			return errors.New("invalid intake configuration: transcribe must be a non-empty command")
+		}
 	}
 	if cfg.Listen == "" {
 		cfg.Listen = "127.0.0.1:8788"

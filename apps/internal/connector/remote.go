@@ -31,30 +31,106 @@ func current(c *conversation) *draft {
 
 // The Server journals the user turn before leaving its lock. The callback
 // scope can only see this conversation's attachments, never a filesystem path.
+// A message that lands while an analysis round is in flight is still the same
+// session's authorized event: it is persisted (with its own request id, plus
+// its attachments) before the in-flight round closes, which invalidates every
+// derived result that round has not published yet. The caller then waits for
+// that round and continues as its own round over the latest messages.
 func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, files []Attachment) (Turn, error) {
 	defer e.mu.Unlock()
-	if c.busy {
-		return Turn{}, busy
-	}
+	journalled := ""
 	if c.Pending != nil {
-		// Only resume the already authorized, journalled operation. Never
-		// make a private follow-up public during an uncertain handoff.
-		c.busy = true
-		defer func() { c.busy = false }()
-		turn, err := e.resumeLocked(ctx, c)
-		if err == nil {
-			turn.Reply += " 本条消息没有发到工单，请在工单中继续。"
-		}
-		return turn, err
+		// Only resume the already authorized, journalled operation (also after
+		// a restart). Never make a private follow-up public during an
+		// uncertain handoff.
+		return e.resumeReplyLocked(ctx, c)
 	}
+	if c.busy {
+		var err error
+		if journalled, err = e.queueDuringRoundLocked(ctx, c, text, files); err != nil {
+			return Turn{}, err
+		}
+		// The event is durable. If the round we waited for ended with an
+		// uncertain create, only that authorized operation may continue.
+		if c.Pending != nil {
+			return e.resumeReplyLocked(ctx, c)
+		}
+		text, files = "", nil
+	}
+	return e.startRoundLocked(ctx, c, text, files, journalled)
+}
+
+// resumeReplyLocked reruns the journalled create and reports that the current
+// message itself did not go to the desk. Entered and returned with e.mu held.
+func (e *Engine) resumeReplyLocked(ctx context.Context, c *conversation) (Turn, error) {
+	c.busy = true
+	defer func() { c.busy = false }()
+	turn, err := e.resumeLocked(ctx, c)
+	if err == nil {
+		turn.Reply += " 本条消息没有发到工单，请在工单中继续。"
+	}
+	return turn, err
+}
+
+// queueDuringRoundLocked persists one message that arrived while an analysis
+// round is running: materials, event id and text all enter the same session
+// before the round closes, so no derived readback can publish over it.
+// Entered and returned with e.mu held; returns with the round closed.
+func (e *Engine) queueDuringRoundLocked(ctx context.Context, c *conversation, text string, files []Attachment) (string, error) {
+	if e.cfg.Intake.URL == "" {
+		return "", busy
+	}
+	if err := e.registerMaterialsLocked(c.ID, files); err != nil {
+		return "", err
+	}
+	if err := e.writeMaterialFiles(files); err != nil {
+		return "", err
+	}
+	id := "q-" + rand.Text()
+	now := e.st.now()
+	c.Confirmable = 0
+	c.ArchivedAt = time.Time{}
+	c.UpdatedAt = now
+	c.Messages = append(c.Messages, message{At: now, Role: "user", RequestID: id, Text: text, Attachments: files})
+	trimMessages(c)
+	if err := e.st.save(); err != nil {
+		return "", err
+	}
+	for {
+		done := c.roundDone
+		if done == nil {
+			return "", busy // nothing is running to wait behind
+		}
+		e.mu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+		e.mu.Lock()
+		if ctx.Err() != nil {
+			return "", failStatus(499, "talk", "本条消息已记录，本次等待被取消")
+		}
+		if !c.busy {
+			return id, nil
+		}
+		// A previously queued message claimed the next round; keep waiting.
+	}
+}
+
+// startRoundLocked journals one user event (unless it was already journalled
+// while queued behind a running round, id non-empty) and runs its round.
+// Entered and returned with e.mu held; owns the busy flag.
+func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text string, files []Attachment, id string) (Turn, error) {
 	if e.cfg.Intake.URL == "" {
 		return Turn{}, disabled
 	}
-	if err := e.registerMaterialsLocked(c.ID, files); err != nil {
-		return Turn{}, err
-	}
-	if err := e.writeMaterialFiles(files); err != nil {
-		return Turn{}, err
+	if id == "" {
+		if err := e.registerMaterialsLocked(c.ID, files); err != nil {
+			return Turn{}, err
+		}
+		if err := e.writeMaterialFiles(files); err != nil {
+			return Turn{}, err
+		}
 	}
 	c.busy = true
 	defer func() { c.busy = false }()
@@ -66,8 +142,10 @@ func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, f
 	c.UpdatedAt = e.st.now()
 	// 追加消息是真正的重新激活，归档标记随之清除；仅查看不清。
 	c.ArchivedAt = time.Time{}
-	c.Messages = append(c.Messages, message{At: c.UpdatedAt, Role: "user", Text: text, Attachments: files})
-	trimMessages(c)
+	if id == "" {
+		c.Messages = append(c.Messages, message{At: c.UpdatedAt, Role: "user", Text: text, Attachments: files})
+		trimMessages(c)
+	}
 	if err := e.st.save(); err != nil {
 		return Turn{}, err
 	}
@@ -232,6 +310,11 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		snapshot := *q.Pending
 		q.Pending = &snapshot
 	}
+	// 用户事件在 base 之后到达的，本轮派生结果一律过期：不发布、不建单。
+	base := len(c.Messages)
+	done := make(chan struct{})
+	c.roundDone = done
+	defer func() { close(done); c.roundDone = nil }()
 	files := materialIndex(c.Messages)
 	// The round's live action stream opens now and always closes on return:
 	// done when a final reply reaches the user, failed on every error path,
@@ -254,7 +337,14 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		if closed || attempted {
 			return protocol.Issue{}, unavailable
 		}
+		e.mu.Lock()
+		expired := len(c.Messages) > base
+		e.mu.Unlock()
 		attempted = true
+		if expired {
+			// 新事件已到：过期分析不得建单。
+			return protocol.Issue{}, unavailable
+		}
 		issue, createErr = e.create(ctx, c, q, title, body, key)
 		return issue, createErr
 	}
@@ -282,6 +372,11 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		item = e.statusItem(ctx, q.Project, issue)
 	}
 	e.mu.Lock()
+	if issue.ID == "" && len(c.Messages) > base {
+		// 派生读回晚于新事件：整轮作废——不发布草稿、不沿用、不追问，
+		// 由最新消息的轮次继续。已建成的工单不受影响。
+		return Turn{}, failStatus(409, "talk", "本轮结果已过期，已按最新的补充继续处理")
+	}
 	if createErr != nil {
 		return Turn{}, createErr
 	}

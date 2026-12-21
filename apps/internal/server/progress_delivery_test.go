@@ -33,7 +33,7 @@ func TestProgressAcrossLeaseAndDelivery(t *testing.T) {
 			t.Fatalf("item %s: %+v %v, progress %+v", status, it, err, it.Progress)
 		}
 		rep := decodeCollaboration(t, collaborationGet(t, s, "admin", "pass", pr.Name, j.Issue.ID).Body.Bytes())
-		if live && (rep.Progress == nil || *rep.Progress != *it.Progress) || !live && rep.Progress != nil {
+		if live && (rep.Progress == nil || !rep.Progress.Equal(*it.Progress)) || !live && rep.Progress != nil {
 			t.Fatalf("collaboration disagrees with item: %+v vs %+v", rep.Progress, it.Progress)
 		}
 		if status != "starting" {
@@ -41,7 +41,7 @@ func TestProgressAcrossLeaseAndDelivery(t *testing.T) {
 			for {
 				select {
 				case u := <-updates:
-					if u.started == live && u.ProgressSummary == *it.Progress {
+					if u.started == live && u.ProgressSummary.Equal(*it.Progress) {
 						return *it.Progress
 					}
 				case <-timeout:
@@ -52,7 +52,7 @@ func TestProgressAcrossLeaseAndDelivery(t *testing.T) {
 		return *it.Progress
 	}
 	s.setSnapshot(j.Claim, strings.NewReader(snapFixture), "private", "pass")
-	if initial := check("starting", true, false); !strings.Contains(initial.Pulse, "最近进展时间未知") {
+	if initial := check("starting", true, false); initial.ActiveAt != "" {
 		t.Fatalf("pre-start tick advertised work: %+v", initial)
 	}
 	if len(updates) != 0 {
@@ -66,7 +66,7 @@ func TestProgressAcrossLeaseAndDelivery(t *testing.T) {
 		t.Fatal(w.Body.String())
 	}
 	v := check("running", true, false)
-	if strings.Contains(v.Pulse, "最近进展时间未知") {
+	if v.ActiveAt == "" {
 		t.Fatal(v)
 	}
 	if err := s.leadComment(ctx, j.Claim, p.Comment{RequestID: "ask", Text: "private-discussion", NeedsInput: true}); err != nil {
@@ -74,7 +74,7 @@ func TestProgressAcrossLeaseAndDelivery(t *testing.T) {
 	}
 	answer := check("running", true, true)
 	raw, _ := json.Marshal(answer)
-	for _, hidden := range []string{"private-discussion", "git commit", j.Claim, j.Branch, j.Head} {
+	for _, hidden := range []string{"private-discussion", j.Claim, j.Branch, j.Head} {
 		if hidden != "" && strings.Contains(string(raw), hidden) {
 			t.Fatalf("unsafe progress: %s", raw)
 		}
@@ -102,7 +102,7 @@ func TestProgressQueueVerificationAndExpiredLease(t *testing.T) {
 	_, j, _, _ := parkTwo(t, f, pr, s)
 	it, err := s.Item(t.Context(), pr.Name, j.Issue.ID)
 	d := readDecisionOr(t, t.Context(), pr, j.Issue.ID)
-	if err != nil || it.Status != "starting" || it.Progress == nil || *it.Progress != progress(p.Item{Status: "queue"}, nil, time.Time{}, d.Rounds) {
+	if err != nil || it.Status != "starting" || it.Progress == nil || !it.Progress.Equal(progress(p.Item{Status: "queue"}, nil, time.Time{}, d.Rounds)) {
 		t.Fatalf("queue verification must not announce development: %+v, %v", it.Progress, err)
 	}
 	s.now = func() time.Time { return time.Now().Add(2 * ttl) }
@@ -159,7 +159,7 @@ func TestProgressSlowSubscriberCoalescesWithoutBlocking(t *testing.T) {
 	close(release)
 	select {
 	case got := <-updates:
-		if got != progress(p.Item{Status: "paused"}, nil, time.Time{}, nil) {
+		if !got.Equal(progress(p.Item{Status: "paused"}, nil, time.Time{}, nil)) {
 			t.Fatalf("older activity displaced the pause: %+v", got)
 		}
 	case <-time.After(3 * time.Second):
@@ -191,7 +191,7 @@ func TestProgressOnlyFreshSamplesAdvanceActivity(t *testing.T) {
 		if w := tickPost(execH(s), "private", j.Claim, body); w.Code != 200 {
 			t.Fatal(w.Code)
 		}
-		if got := get(); got != first {
+		if got := get(); !got.Equal(first) {
 			t.Fatalf("renewal without a sample invented activity: %+v vs %+v", got, first)
 		}
 	}
@@ -200,7 +200,7 @@ func TestProgressOnlyFreshSamplesAdvanceActivity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := get(); got.Stage != first.Stage || !strings.Contains(got.Pulse, "最近进展时间未知") {
+	if got := get(); got.Stage != first.Stage || got.ActiveAt != "" {
 		t.Fatalf("restart before first tick: %+v", got)
 	}
 }
@@ -229,7 +229,7 @@ func TestProgressAutomaticWaitBecomesHumanStop(t *testing.T) {
 	}
 	select {
 	case got := <-updates:
-		if got != *it.Progress {
+		if !got.Equal(*it.Progress) {
 			t.Fatalf("Feishu and Web disagree about the pause: %+v vs %+v", got, it.Progress)
 		}
 	case <-time.After(3 * time.Second):

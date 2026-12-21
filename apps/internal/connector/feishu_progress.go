@@ -2,6 +2,8 @@ package connector
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"log"
 	"strings"
 	"time"
@@ -20,6 +22,26 @@ const (
 	fsProgressSentinel   = "-"              // persisted before the first POST; a restart can never repost
 	fsProgressStageRunes = 64               // stage is a short protocol label
 	fsProgressPulseRunes = 600              // one bounded pulse line
+
+	fsProgressMemberRunes = 96 // one bounded member line
+	fsProgressIDRunes     = 40 // a member id on the card
+	fsProgressAtRunes     = 32 // the compact activity time
+	// fsProgressEndedLines is the bounded cap on ended history rows. The
+	// issue requires every active member — Lead, each independent Worker,
+	// every queued Worker and the Reviewer — to render individually, so
+	// active rows are never capped by a row count; only the ended history
+	// folds into a remaining-count line once this cap is spent.
+	fsProgressEndedLines = 12
+	// fsProgressCardBytes is the provider's published size budget for one
+	// interactive card's JSON: Feishu rejects a card whose content exceeds
+	// 30000 bytes (消息卡片 30KB 上限, open.feishu.cn message-card docs).
+	// The renderer marshals its own exact card JSON — skeleton, header,
+	// escaping, both omission notices and the footer links included — and
+	// folds member rows until the payload fits, so the card stays
+	// representable whatever the roster. The live HTTP boundary was not
+	// measured in this sandbox — the provider host is unreachable from the
+	// test network — so the enforcement sits at the documented value.
+	fsProgressCardBytes = 30000
 )
 
 // onProgress is the frozen OnProgress callback. Different issues may run
@@ -42,7 +64,7 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	last, at, failed := c.progLast, c.progAt, c.progFailed
 	now := h.eng.st.now()
 	unchanged := s.Stage == last.Stage && s.NeedsAction == last.NeedsAction
-	if s == last || (unchanged && (failed || now.Sub(at) < fsProgressThrottle)) {
+	if s.Equal(last) || (unchanged && (failed || now.Sub(at) < fsProgressThrottle)) {
 		// Identical content, a failed stage without a key change, or a
 		// same-stage pulse inside the throttle window: nothing to render.
 		h.eng.mu.Unlock()
@@ -78,7 +100,7 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		defer h.eng.mu.Unlock()
 		if c := h.eng.st.st.Convs[cid]; c != nil {
 			c.ProgressCardID = id
-			c.progLast, c.progAt, c.progFailed = s, now, false
+			c.progLast, c.progAt, c.progFailed = copyProgress(s), now, false
 		}
 		if err := h.eng.st.save(); err != nil {
 			// The card exists with this id; in-memory updates keep patching
@@ -103,13 +125,26 @@ func (h *feishuHub) markProgress(convID string, s protocol.ProgressSummary, at t
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
 	if c := h.eng.st.st.Convs[convID]; c != nil {
-		c.progLast, c.progAt, c.progFailed = s, at, failed
+		c.progLast, c.progAt, c.progFailed = copyProgress(s), at, failed
 	}
 }
 
+// copyProgress detaches the stored last summary from the caller's slice:
+// the equivalence comparison must see the content as it was sent, never a
+// view the next tick can mutate in place. An empty list normalizes to nil;
+// ProgressSummary.Equal treats nil and empty as the same content.
+func copyProgress(s protocol.ProgressSummary) protocol.ProgressSummary {
+	if len(s.Members) == 0 {
+		s.Members = nil
+		return s
+	}
+	s.Members = append([]protocol.MemberProgress(nil), s.Members...)
+	return s
+}
+
 // progressCard renders the status card from safe business facts only: the
-// issue number, stage, pulse and the two fixed copy lines. No buttons, no
-// links, no free-form platform detail.
+// issue number, stage, pulse, per-member display lines and the existing
+// issue/PR links. No buttons, no free-form platform detail.
 func progressCard(issue string, s protocol.ProgressSummary) map[string]any {
 	color, action := "blue", "当前无需你操作"
 	if s.NeedsAction {
@@ -119,7 +154,76 @@ func progressCard(issue string, s protocol.ProgressSummary) map[string]any {
 	if pulse := strings.TrimSpace(s.Pulse); pulse != "" {
 		md += "\n" + clipRunes(pulse, fsProgressPulseRunes)
 	}
+	if at := clipRunes(strings.TrimSpace(s.ActiveAt), fsProgressAtRunes); at != "" {
+		md += "\n最近活跃 " + at
+	}
 	md += "\n" + action
+	// The member block folds rows — ended history first, active rows only
+	// as the last resort — until the exact encoded card JSON fits the
+	// measured provider budget. compose is the single authoritative
+	// composition: sizing and rendering assemble the identical markdown,
+	// heading, both omission notices and footer links included, so the
+	// measured bytes are the emitted bytes. Links render last so the
+	// one-click destinations stay at the foot of the card.
+	links := progressLinks(s)
+	compose := func(block string) string {
+		m := md
+		if block != "" {
+			m += "\n" + block
+		}
+		if links != "" {
+			m += "\n" + links
+		}
+		return m
+	}
+	md = compose(memberBlock(s.Members, func(block string) int {
+		return progressCardSize(issue, color, compose(block))
+	}, fsProgressCardBytes))
+	return renderProgressCard(issue, color, md)
+}
+
+// progressCardSize reports the exact encoded size of the card JSON for the
+// given markdown body without marshalling the whole card: the skeleton's
+// cost with an empty body plus the body's escaped cost. Map key order does
+// not change the total length, so the arithmetic is exact.
+func progressCardSize(issue, color, md string) int {
+	skeleton := cardJSON(renderProgressCard(issue, color, ""))
+	if skeleton == nil {
+		return fsProgressCardBytes + 1
+	}
+	return len(skeleton) + encodedLen(md)
+}
+
+// encodedLen reports the exact number of bytes json.Marshal spends on the
+// string's escaped contents, without the surrounding quotes. JSON string
+// escaping is additive across newline-separated valid strings, so the
+// costs of independently escaped lines add up to the cost of the joined
+// markdown.
+func encodedLen(s string) int {
+	b, _ := json.Marshal(s)
+	return len(b) - 2
+}
+
+var (
+	fsMemberHeading     = "成员动态："
+	fsMemberHeadingCost = encodedLen(fsMemberHeading)
+	fsNewlineCost       = encodedLen("\n")
+)
+
+// cardJSON encodes the exact payload the connector would hand to the
+// provider. A map of plain strings cannot fail to marshal; the nil result
+// on an unexpected failure measures as over budget upstream.
+func cardJSON(card map[string]any) []byte {
+	b, err := json.Marshal(card)
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+// progressCard assembles the fixed card skeleton around the composed
+// markdown body. md carries only safe business facts.
+func renderProgressCard(issue, color, md string) map[string]any {
 	return map[string]any{
 		"schema": "2.0",
 		"config": map[string]any{"update_multi": true},
@@ -131,4 +235,225 @@ func progressCard(issue string, s protocol.ProgressSummary) map[string]any {
 			map[string]any{"tag": "markdown", "content": md},
 		}},
 	}
+}
+
+// fsMemberStateCN and fsMemberRoleCN are the fixed Chinese display
+// vocabulary; unknown values fall back to a fixed neutral label, never to
+// raw platform detail.
+var fsMemberStateCN = map[string]string{
+	"queued": "排队中", "running": "进行中", "idle": "等待中", "stopped": "已结束",
+}
+
+var fsMemberRoleCN = map[string]string{
+	"lead": "负责", "worker": "开发", "reviewer": "审查",
+}
+
+// memberBlock renders the member block. Every active member — queued,
+// running or idle — renders individually, in snapshot order; the issue
+// never allows an active row to be dropped while the card is physically
+// representable. The ended history shows up to fsProgressEndedLines rows
+// and folds into one remaining-count line. As a measured last resort,
+// when the whole encoded card would still exceed the provider card
+// payload budget, rows fold from the tail — ended rows first, active rows
+// only after every ended row is folded — sized against the exact encoded
+// card JSON the measure callback reports (heading, both omission notices
+// and the footer links included). Row costs are cumulative exact encoded
+// costs, so each drop step is the smallest one that helps and the card
+// lands within one row of the budget edge; the final block renders once.
+func memberBlock(members []protocol.MemberProgress, measure func(block string) int, budget int) string {
+	roster := memberRosterOf(members)
+	if len(roster.active) == 0 && len(roster.ended) == 0 {
+		return ""
+	}
+	// base is the exact card size with no member block; the candidate's
+	// cost adds the newline joining the block to the markdown, the
+	// heading, each row's cumulative escaped cost with its separators and
+	// the applicable omission notices — additive, so never re-marshalled
+	// per candidate.
+	base := measure("")
+	size := func(activeShown, endedShown int) int {
+		cost := fsMemberHeadingCost
+		if activeShown > 0 {
+			cost += roster.activeCost[activeShown]
+		}
+		if endedShown > 0 {
+			cost += roster.endedCost[endedShown]
+		}
+		if n := len(roster.active) - activeShown; n > 0 {
+			cost += fsNewlineCost + encodedLen(activeOmission(n))
+		}
+		if n := len(roster.ended) - endedShown; n > 0 {
+			cost += fsNewlineCost + encodedLen(endedOmission(n))
+		}
+		return base + fsNewlineCost + cost
+	}
+	activeShown := len(roster.active)
+	endedShown := min(len(roster.ended), fsProgressEndedLines)
+	for size(activeShown, endedShown) > budget && activeShown+endedShown > 0 {
+		if endedShown > 0 {
+			endedShown--
+		} else {
+			activeShown--
+		}
+	}
+	if size(activeShown, endedShown) > budget {
+		return ""
+	}
+	return roster.block(activeShown, endedShown)
+}
+
+// memberRoster holds the pre-rendered member lines split into the active
+// roster and the ended history, so folding re-joins only the shown slice.
+type memberRoster struct {
+	active []string
+	ended  []string
+	// activeCost and endedCost hold cumulative encoded row costs:
+	// activeCost[i] is the escaped cost of the first i rows joined by
+	// newlines, so any shown prefix costs O(1) to size.
+	activeCost []int
+	endedCost  []int
+}
+
+func memberRosterOf(members []protocol.MemberProgress) memberRoster {
+	var r memberRoster
+	r.activeCost = append(r.activeCost, 0)
+	r.endedCost = append(r.endedCost, 0)
+	for _, m := range members {
+		line := progressMemberLine(m)
+		cost := encodedLen(line) + fsNewlineCost
+		if m.State == "stopped" {
+			r.ended = append(r.ended, line)
+			r.endedCost = append(r.endedCost, r.endedCost[len(r.endedCost)-1]+cost)
+		} else {
+			r.active = append(r.active, line)
+			r.activeCost = append(r.activeCost, r.activeCost[len(r.activeCost)-1]+cost)
+		}
+	}
+	return r
+}
+
+// activeOmission and endedOmission are the two omission notices; both are
+// part of the measured block, never an unmeasured suffix.
+func activeOmission(n int) string { return fmt.Sprintf("…另有 %d 名活跃成员未展示", n) }
+
+func endedOmission(n int) string { return fmt.Sprintf("…另有 %d 人已结束", n) }
+
+// block joins the heading, the shown rows and both applicable omission
+// notices — the identical composition memberBlock sizes.
+func (r memberRoster) block(activeShown, endedShown int) string {
+	parts := make([]string, 0, activeShown+endedShown+2)
+	parts = append(parts, r.active[:activeShown]...)
+	parts = append(parts, r.ended[:endedShown]...)
+	if n := len(r.active) - activeShown; n > 0 {
+		parts = append(parts, activeOmission(n))
+	}
+	if n := len(r.ended) - endedShown; n > 0 {
+		parts = append(parts, endedOmission(n))
+	}
+	return fsMemberHeading + "\n" + strings.Join(parts, "\n")
+}
+
+// progressMemberLine renders one member: the fixed Chinese role and state
+// labels, the verbatim safe id, whitelisted activity and elapsed time.
+// Unknown role or state values never render the raw platform detail; they
+// fall back to fixed neutral labels. Every field is bounded and every id
+// stays markdown-inert without losing its distinct characters.
+func progressMemberLine(m protocol.MemberProgress) string {
+	role, ok := fsMemberRoleCN[m.Role]
+	if !ok {
+		role = "成员"
+	}
+	state, ok := fsMemberStateCN[m.State]
+	if !ok {
+		state = "其他"
+	}
+	parts := []string{
+		safeLabel(role, 16),
+		safeID(memberIDLabel(m.ID), fsProgressIDRunes),
+		safeLabel(state, 16),
+	}
+	if a := protocol.SafeActivity(m.Activity); a != "" {
+		parts = append(parts, safeLabel(a, 32))
+	}
+	if d := memberElapsed(m); d != "" {
+		parts = append(parts, d)
+	}
+	line := "- " + strings.Join(parts, " · ")
+	return clipRunes(line, fsProgressMemberRunes)
+}
+
+// memberElapsed renders the bounded elapsed time in compact Chinese units;
+// a non-positive reading stays silent.
+func memberElapsed(m protocol.MemberProgress) string {
+	if m.ElapsedSeconds <= 0 {
+		return ""
+	}
+	sec := m.ElapsedSeconds
+	if sec < 60 {
+		return fmt.Sprintf("%d秒", sec)
+	}
+	min := sec / 60
+	if min < 60 {
+		return fmt.Sprintf("%d分%02d秒", min, sec%60)
+	}
+	return fmt.Sprintf("%d小时%02d分", min/60, min%60)
+}
+
+// safeLabel keeps one fixed-copy or whitelisted card field to display-safe
+// runes: it drops the markdown structure characters and newlines so no
+// label can break out of its line, then bounds the length.
+func safeLabel(s string, n int) string {
+	clean := strings.Map(func(c rune) rune {
+		switch c {
+		case '[', ']', '(', ')', '`', '*', '_', '~', '\\', '<', '>', '\n', '\r', '\t', '|', ':', '/':
+			return -1
+		}
+		return c
+	}, s)
+	return clipRunes(clean, n)
+}
+
+// memberIDLabel hides a path-like identifier entirely: an id carrying a
+// path or scheme separator never renders verbatim, not even without the
+// separators, so no host path or URL can leak through the member block.
+func memberIDLabel(id string) string {
+	if strings.ContainsAny(id, "/\\") {
+		return "成员"
+	}
+	return id
+}
+
+// safeID keeps a member identifier display-safe while preserving it
+// verbatim: every ordinary identifier character — underscores, hyphens,
+// dots, spaces and all letters and digits — survives untouched, so two
+// distinct ids can never collapse into one rendering. Only the characters
+// that could forge markdown structure, carry a path or scheme separator,
+// or break the line are dropped.
+func safeID(s string, n int) string {
+	clean := strings.Map(func(c rune) rune {
+		switch c {
+		case '[', ']', '(', ')', '`', '*', '~', '<', '>', '|', ':', '/', '\\':
+			return -1
+		}
+		if c < 0x20 || c == 0x7f {
+			return -1
+		}
+		return c
+	}, s)
+	return clipRunes(clean, n)
+}
+
+// progressLinks renders the existing issue and PR links. Each destination
+// is re-validated with the shared SafeLink check at rendering time and
+// passes through verbatim; a link that fails the check renders no link
+// rather than a rewritten or truncated destination.
+func progressLinks(s protocol.ProgressSummary) string {
+	var links []string
+	if u := protocol.SafeLink(s.IssueURL); u != "" {
+		links = append(links, "[查看工单]("+u+")")
+	}
+	if u := protocol.SafeLink(s.PRURL); u != "" {
+		links = append(links, "[查看 PR]("+u+")")
+	}
+	return strings.Join(links, " ")
 }
