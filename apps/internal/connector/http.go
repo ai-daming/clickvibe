@@ -79,7 +79,6 @@ func New(desk protocol.Desk, cfg Config) (*Handler, error) {
 	mux.HandleFunc("POST /api/conversations/talk", h.api(h.talk))
 	mux.HandleFunc("POST /api/conversations/confirm", h.api(h.confirm))
 	mux.HandleFunc("GET /api/issues/discussion", h.api(h.discussion))
-	mux.HandleFunc("POST /api/issues", h.api(h.directCreate))
 	mux.HandleFunc("POST /api/issues/body", h.api(h.bodyDecision))
 	mux.HandleFunc("POST /api/actions", h.api(h.actions))
 	mux.HandleFunc("GET /api/logs", h.api(h.logs))
@@ -429,26 +428,6 @@ func (h *Handler) confirm(w http.ResponseWriter, r *http.Request, user string) {
 	} else {
 		issue, err = h.eng.Confirm(r.Context(), user, req.ConversationID, req.Version, req.Ack)
 	}
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	writeJSON(w, 200, map[string]any{"issue": issue})
-}
-
-type createRequest struct {
-	Project string `json:"project"`
-	Title   string `json:"title"`
-	Body    string `json:"body"`
-}
-
-func (h *Handler) directCreate(w http.ResponseWriter, r *http.Request, user string) {
-	var req createRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, err)
-		return
-	}
-	issue, err := h.eng.directCreate(r.Context(), strings.TrimSpace(req.Project), req.Title, req.Body, user)
 	if err != nil {
 		writeErr(w, err)
 		return

@@ -93,7 +93,7 @@ Codex ──▶│         │          │                                 │
 
 ### Web Console 的两部分
 
-**Web Connector** 和飞书提供一致的需求讨论与开发对话。用户在原飞书话题里仍然面对「点点」，在 Web 建单后转入工单详情。换了接话的 Agent，用户也不必重述需求。Intake 未接通时，只关闭依赖它的建单前讨论。直接建单、查看和讨论已有 Issue 都应可用。
+**Web Connector** 和飞书提供一致的需求讨论与开发对话。用户在原飞书话题里仍然面对「点点」，在 Web 建单后转入工单详情。换了接话的 Agent，用户也不必重述需求。Intake 未接通时，只关闭依赖它的建单前讨论。查看和讨论已有 Issue 都应可用。
 
 **管理与观察** 始终由 Server 提供。这里要能看项目及配置、Issue 进度、Runner 和剩余容量、活跃 Team 及各成员的工作情况、人与 Team 的问答、Agent 间通信、PR 与审批交付、留言板、历史日志和导出。按现有页面组织这些信息即可，每类信息无需单开一个页面。
 
@@ -267,7 +267,7 @@ Runner 有空位时请求一张单。Server 在项目范围内检查准入条件
 
 | 关注点 | 现在能做什么 | 还需改造什么 |
 |---|---|---|
-| Intake 与 Connector | [Server 入口](../../apps/cmd/clickvibe-server/main.go)装配 Web、飞书渠道接入（`internal/connector`）；可选进程 `clickvibe-intake`（`internal/intake`）提供 `POST /v1/discuss` 讨论服务，两端以独立于 Runner 令牌和控制台密码的 `CV_INTAKE_TOKEN` 相互认证。Intake 没有本地仓库，每轮经 `/api/v1/intake/` 由 Server 授权读取项目名称、开放工单、目标分支只读快照和私有附件。确认建单时按 `request_id` 幂等：同一请求重发只产生一张单，成功后由 Server 保存会话到 Issue 的绑定。配置细节（`intake.url`、`timeout`、`feishu`、连接状态文件等）见[运行手册](../../apps/README.md)。两端均可收发图片和文件 | 渠道仍随 Server 进程运行，不按渠道另起进程；Intake 按单机普通进程管理，停用或异常只关闭建单前讨论，直接建单、工单沟通和交付不受影响 |
+| Intake 与 Connector | [Server 入口](../../apps/cmd/clickvibe-server/main.go)装配 Web、飞书渠道接入（`internal/connector`）；可选进程 `clickvibe-intake`（`internal/intake`）提供 `POST /v1/discuss` 讨论服务，两端以独立于 Runner 令牌和控制台密码的 `CV_INTAKE_TOKEN` 相互认证。Intake 没有本地仓库，每轮经 `/api/v1/intake/` 由 Server 授权读取项目名称、开放工单、目标分支只读快照和私有附件。确认建单时按 `request_id` 幂等：同一请求重发只产生一张单，成功后由 Server 保存会话到 Issue 的绑定。配置细节（`intake.url`、`timeout`、`feishu`、连接状态文件等）见[运行手册](../../apps/README.md)。两端均可收发图片和文件 | 渠道仍随 Server 进程运行，不按渠道另起进程；Intake 按单机普通进程管理，停用或异常只关闭建单前讨论，已有工单的沟通和交付不受影响 |
 | 建单后接话 | [对话入口](../../apps/internal/connector/development.go)把原话写入 Issue 评论。正在工作的 Lead 通过[评论接口](../../apps/internal/server/comments.go)读取、回复和提问。没有活跃 Team 时，Server [按状态回复](../../apps/internal/protocol/item.go)，不调用模型。原始附件留在原会话 | 评论在轮次之间或等待期间读取。正在执行的模型调用不会被新消息中断 |
 | 通知与操作 | Server 在建单成功、Team 开始执行及交回后通知[原会话](../../apps/internal/connector/lead_notify.go)。Lead 工作区准备好后，Server 在有效领取权上记录首次启动，重启和日志重放不重复通知。飞书卡片和 Web 按钮提交操作 | 飞书需订阅卡片回调。Web 打开在途工单时通过 SSE 接收协作更新通知，断流后定时刷新。渠道送达不明时记录错误，不能据此重复执行工单操作 |
 | Web Console | [现有页面](../../apps/internal/connector/console.html)随 Server 提供，能选项目、看工单、读写评论、查 PR、操作审批、看留言板和导出日志。工单详情另有只读的协作与审查视图（`collaboration.js`）：按归档团队事件与工单决策记录展示该单的实际成员、成果归属、审查轮次、发现追踪、设计重置进展和交付事实，不从日志措辞或名字推断状态，读取失败显示未知。Team 续期时可附带执行快照，Server 只在有效租约的内存副本中保留它，供工单详情与运行态共同展示。单工单事件流只通知页面重读协作视图，不传输归档正文。「运行态」通过 `GET /api/status` 展示项目配置摘要、Runner 容量、活跃租约、合并队列与渠道状态，停用 Intake 和飞书后仍可查看 | 跨工单的成员状态及通信仍需补齐 |
@@ -310,7 +310,7 @@ Runner 有空位时请求一张单。Server 在项目范围内检查准入条件
 | 现场丢失 | 在旧领取权失效后重新组队，沿用 Issue、评论、Git 和有效人工决定。暂停、取消和已合入的事实不会因重启消失。历史日志仍可查看和导出 |
 | 按话题分发 | 在同一个 Connector 的不同话题发「怎么样了」。未绑单的走 Intake，活跃单由当前 Lead 回答，待领取、已暂停、待批准和已完成的单分别得到真实状态。无活跃 Team 时不调用模型、不产生领取、不执行操作 |
 | 主动通知 | 原话题收到建单结果。只领到单但启动失败时不报开工。成功启动后通知一次，升级不重发，未知机器名不虚构。执行结束区分待答、待批和已完成，其他话题收不到通知 |
-| Intake 不可用 | 未接入、掉线或超时时，建单前讨论明确提示服务不可用，不泄露内部地址或令牌。直接建单仍可用，原飞书话题和 Web 工单仍能收发附件、联系当前 Lead 或获取状态。无 Team 时通过飞书卡片和 Web 操作入口核对授权，普通文字不恢复或批准。管理与观察保留 |
+| Intake 不可用 | 未接入、掉线或超时时，建单前讨论明确提示服务不可用，不泄露内部地址或令牌。Web 直接建单入口已下线，建单需经「需求会话」讨论并在明确授权后完成；原飞书话题和 Web 工单仍能收发附件、联系当前 Lead 或获取状态。无 Team 时通过飞书卡片和 Web 操作入口核对授权，普通文字不恢复或批准。管理与观察保留 |
 | 多机运行（目标） | Runner 只能领获准的项目。Mac 离线不再领单，失去领取权后不能交付。其他有权的 Runner 可在重新领取后取回已有成果。两台机器不会同时持有同一张单的有效领取权 |
 
 已有测试覆盖[本地交付](../../apps/integration/local_test.go)、[跨入口评论](../../apps/integration/comments_test.go)、[进程替换](../../apps/internal/node/upgrade_test.go)和[返工与外部合入](../../apps/integration/rework_test.go)。跨入口测试使用真实 GitSocial、模拟飞书接口和模拟模型。
