@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 	tw "github.com/ai-daming/clickvibe/apps/internal/tempwrite"
@@ -103,10 +104,10 @@ var createTool = modeltools.Definition{Name: "cv_create_issue", Description: "Su
 var readyTool = modeltools.Definition{Name: "cv_ready", Description: "Mark this turn as converged only when the requirement scope is clear with no blocking ambiguity; the system will show the Start Development entry.", Schema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)}
 
 func (m *modelRunner) run(ctx context.Context, prompt string) (modelOutput, error) {
-	return m.discuss(ctx, prompt, "", nil, nil, nil)
+	return m.discuss(ctx, prompt, "", nil, nil, nil, nil)
 }
 
-func (m *modelRunner) discuss(ctx context.Context, prompt, text string, open func(context.Context) (protocol.Source, error), materials *materialTurn, actions *chatActions) (modelOutput, error) {
+func (m *modelRunner) discuss(ctx context.Context, prompt, text string, open func(context.Context) (protocol.Source, error), materials *materialTurn, actions *chatActions, emit func(dialog.Event)) (modelOutput, error) {
 	ctx, cancel := context.WithTimeout(ctx, m.timeout)
 	defer cancel()
 	var capture proposal
@@ -127,7 +128,9 @@ func (m *modelRunner) discuss(ctx context.Context, prompt, text string, open fun
 			prompt += "\n\n# 本轮授权\n\n提出人已点击「开始开发」按钮，这是本轮会话的显式开工授权。请按以上讨论整理完整契约并用 cv_create_issue 提交双方说定的内容，无需再次询问或确认。只有仍存在阻塞歧义、关键信息缺失，或需要先确认疑似重复工单时，才不建单并用文字说明原因。"
 		}
 	}
-	reply, err := m.invoke(ctx, prompt, materials.tools(projectTools(ctx, h, open)))
+	// eventTools wraps the fully composed chain (project tools included) so
+	// repo read tools are observed too; it must stay the outermost layer.
+	reply, err := m.invoke(ctx, prompt, materials.tools(eventTools(projectTools(ctx, h, open), emit, m.secrets)))
 	if err != nil {
 		return modelOutput{}, err
 	}

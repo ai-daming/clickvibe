@@ -316,6 +316,17 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 	c.roundDone = done
 	defer func() { close(done); c.roundDone = nil }()
 	files := materialIndex(c.Messages)
+	// The round's live action stream opens now and always closes on return:
+	// done when a final reply reaches the user, failed on every error path,
+	// so no channel stays stuck in a running state.
+	e.beginRoundLocked(c)
+	defer func() {
+		if turnErr != nil {
+			e.endRoundLocked(c, RoundFailed, turnErr.Error())
+		} else {
+			e.endRoundLocked(c, RoundDone, "")
+		}
+	}()
 	var gate sync.Mutex
 	var closed, attempted bool
 	var issue protocol.Issue
@@ -342,7 +353,11 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 	q.Scope = scope
 	e.mu.Unlock()
 	start := time.Now()
-	result, err := cfg.discuss(ctx, q)
+	// Real action events from the negotiated NDJSON stream feed this round's
+	// live action stream in arrival order; an Intake answering plain JSON
+	// simply emits nothing.
+	onAction := func(ev dialog.Event) { e.roundEvent(c, ev.Phase, ev.Summary) }
+	result, err := cfg.discussStream(ctx, q, onAction)
 	release()
 	gate.Lock()
 	closed = true
@@ -456,6 +471,26 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 }
 
 func (cfg Config) discuss(ctx context.Context, q dialog.Request) (dialog.Response, error) {
+	return cfg.discussStream(ctx, q, nil)
+}
+
+// discussStream posts the round with explicit streaming negotiation. Action
+// events arrive as NDJSON frames and are forwarded to onAction as they come
+// (nil skips them); an Intake that answers plain JSON — including an old
+// one that ignores the Accept header — is decoded exactly as before. The
+// stream's terminal result or error frame decides the outcome; a stream cut
+// before the terminal frame is a failed call, so no channel can stay stuck
+// in an in-progress state on transport data alone.
+func (cfg Config) discussStream(ctx context.Context, q dialog.Request, onAction func(dialog.Event)) (dialog.Response, error) {
+	if cfg.streamFn != nil {
+		// Test hook standing in for the HTTP round; production code never
+		// sets it. Its raw (phase, summary) events surface as dialog events.
+		return cfg.streamFn(ctx, q, func(phase, summary string) {
+			if onAction != nil {
+				onAction(dialog.Event{Phase: phase, Summary: summary})
+			}
+		})
+	}
 	if cfg.discussFn != nil {
 		return cfg.discussFn(ctx, q)
 	}
@@ -470,6 +505,7 @@ func (cfg Config) discuss(ctx context.Context, q dialog.Request) (dialog.Respons
 	}
 	req.Header.Set("Authorization", "Bearer "+cfg.Token)
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/x-ndjson, application/json")
 	client := http.Client{Timeout: cfg.timeout(), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	res, err := client.Do(req)
 	if err != nil {
@@ -481,8 +517,39 @@ func (cfg Config) discuss(ctx context.Context, q dialog.Request) (dialog.Respons
 	}
 	dec := json.NewDecoder(io.LimitReader(res.Body, 80<<20))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&result) != nil || dec.Decode(new(any)) != io.EOF {
-		return result, unavailable
+	if !strings.Contains(res.Header.Get("Content-Type"), "ndjson") {
+		if dec.Decode(&result) != nil || dec.Decode(new(any)) != io.EOF {
+			return dialog.Response{}, unavailable
+		}
+		return result, nil
 	}
-	return result, nil
+	for {
+		var f dialog.Frame
+		if err := dec.Decode(&f); err != nil {
+			return dialog.Response{}, unavailable
+		}
+		set := 0
+		if f.Event != nil {
+			set++
+		}
+		if f.Result != nil {
+			set++
+		}
+		if f.Error != "" {
+			set++
+		}
+		if set != 1 {
+			return dialog.Response{}, unavailable
+		}
+		switch {
+		case f.Event != nil:
+			if onAction != nil {
+				onAction(*f.Event)
+			}
+		case f.Result != nil:
+			return *f.Result, nil
+		default:
+			return dialog.Response{}, unavailable
+		}
+	}
 }
