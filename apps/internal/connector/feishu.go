@@ -102,15 +102,26 @@ type feishuHub struct {
 	secrets  []string
 	delivery sync.Mutex // preserve the order of replies and Team events
 	mu       sync.Mutex // serializes see-event + enqueue so a slot is never lost after marking
+
+	// Pre-issue intake progress card. intakeMu orders every card write
+	// (scheduled flush, in-round patch, terminal fold) against the others;
+	// the knobs only exist so tests can shrink the waits.
+	intakeMu       sync.Mutex
+	intakeThrottle time.Duration
+	foldRetries    int
+	foldBackoff    time.Duration
 }
 
 func newFeishuHub(eng *Engine, cfg FeishuConfig) *feishuHub {
 	h := &feishuHub{
-		eng:     eng,
-		cfg:     cfg,
-		cli:     newFSClient(cfg),
-		queue:   make(chan fsJob, max(fsQueueSize, len(eng.st.st.Queue))),
-		secrets: []string{cfg.AppSecret, cfg.VerificationToken},
+		eng:            eng,
+		cfg:            cfg,
+		cli:            newFSClient(cfg),
+		queue:          make(chan fsJob, max(fsQueueSize, len(eng.st.st.Queue))),
+		intakeThrottle: fsIntakeThrottle,
+		foldRetries:    fsIntakeFoldRetries,
+		foldBackoff:    fsIntakeFoldBackoff,
+		secrets:        []string{cfg.AppSecret, cfg.VerificationToken},
 	}
 	eng.desk.OnIssueMessage(h.notifyIssue)
 	// Frozen optional interface: a desk may expose progress ticks. The

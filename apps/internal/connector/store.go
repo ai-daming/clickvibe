@@ -73,9 +73,36 @@ type conversation struct {
 	// clears it, and only a matching token may start the authorized
 	// contract round. Persisted so a restart cannot resurrect an expired
 	// button; absent in older state files reads as none.
-	DevRound   string        `json:"dev_round,omitempty"`
-	busy       bool          `json:"-"`
-	confirming chan struct{} `json:"-"`
+	DevRound string `json:"dev_round,omitempty"`
+	// IntakeCardID is the Feishu message id of the single pre-issue
+	// progress card in the original topic, mirroring ProgressCardID's
+	// semantics: the reserved sentinel "-" is persisted before the first
+	// POST and replaced by the echoed message id, so an unknown first-send
+	// outcome never duplicates the progress card. The final reply still
+	// travels the ordinary reliable reply path.
+	IntakeCardID string `json:"intake_card_id,omitempty"`
+	// round is the live action stream of the current/last intake round.
+	// Runtime-only on purpose (see RoundState). roundRef holds the client
+	// reference of a new conversation's first talk submission until the
+	// round opens; only the Web console supplies it.
+	round    *RoundState `json:"-"`
+	roundRef string      `json:"-"`
+	// Intake-card in-place update bookkeeping, all runtime-only: intakeSeq
+	// is the round the current IntakeCardID belongs to, intakeLast the last
+	// rendered event number (unchanged-content skip), intakeAt the last
+	// patch time (throttle) and intakeFailed a same-round patch-failure
+	// suppression until a state change.
+	intakeSeq    int64     `json:"-"`
+	intakeLast   int       `json:"-"`
+	intakeAt     time.Time `json:"-"`
+	intakeFailed bool      `json:"-"`
+	// intakePending is the merged latest action awaiting the end of the
+	// throttle window; intakeTimer fires its one flush. Both runtime-only
+	// and per-round: the fold and a new round drop them.
+	intakePending *RoundState   `json:"-"`
+	intakeTimer   *time.Timer   `json:"-"`
+	busy          bool          `json:"-"`
+	confirming    chan struct{} `json:"-"`
 	// roundDone closes when the in-flight analysis round finishes
 	// (runtime-only); queued messages wait on it before running their own round.
 	roundDone chan struct{} `json:"-"`

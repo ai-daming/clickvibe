@@ -197,9 +197,10 @@ func TestQueuedCorrectionSurvivesRestart(t *testing.T) {
 	id := turn.ConversationID
 	var mu sync.Mutex
 	started, release := make(chan struct{}), make(chan struct{})
+	startedOnce := sync.OnceFunc(func() { close(started) }) // a retry must not panic here
 	unblock := sync.OnceFunc(func() { close(release) })
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		close(started)
+		startedOnce()
 		<-release
 		io.WriteString(w, `{"Draft":{"request_id":"r2","version":2,"title":"draft","body":"goal"}}`)
 	}))
@@ -207,7 +208,7 @@ func TestQueuedCorrectionSurvivesRestart(t *testing.T) {
 	defer unblock()
 	e.cfg.Token = "test-intake"
 	e.cfg.Registry = intakeapi.NewRegistry(e.cfg.Token)
-	e.cfg.Intake = Endpoint{URL: slow.URL, Timeout: 5}
+	e.cfg.Intake = Endpoint{URL: slow.URL, Timeout: 30} // only stop() ends the round in time
 	gone, stop := context.WithCancel(ctx)
 	defer stop()
 	rdone := make(chan struct{})
@@ -227,7 +228,10 @@ func TestQueuedCorrectionSurvivesRestart(t *testing.T) {
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		c := e.st.st.Convs[id]
-		return len(c.Messages) == 3 && c.Confirmable == 0
+		// Four messages: the first user line, its draft reply, the in-flight
+		// follow-up (journalled at round start) and the queued correction.
+		// Anything lower catches the window before the correction is durable.
+		return len(c.Messages) == 4 && c.Confirmable == 0
 	})
 	// The process dies before the queued waiter returns; the event stays
 	// journalled and the running round's result must not survive either.

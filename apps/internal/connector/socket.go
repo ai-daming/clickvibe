@@ -48,7 +48,14 @@ func socketRoutes(desk protocol.Desk, cfg Config, c SocketConfig, secret string)
 		if err != nil {
 			return nil, err
 		}
+		var hub *feishuHub
+		group.OnRoundUpdate = func(convID string, rs RoundState) {
+			if hub != nil {
+				hub.onRoundUpdate(convID, rs)
+			}
+		}
 		hubs[chat] = newFeishuHub(eng, group.Feishu)
+		hub = hubs[chat]
 	}
 	return hubs, nil
 }

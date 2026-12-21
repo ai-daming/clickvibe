@@ -70,10 +70,25 @@ type Config struct {
 	// to exercise the engine's round handling without a model; production
 	// code never sets it.
 	discussFn discussFunc
+	// streamFn, when set, replaces the discuss call with a streaming one
+	// that reports sanitized action events (fixed phase, bounded summary)
+	// through emit as they happen, then returns the final response. It is
+	// the negotiated streaming form of the same round; a streamFn that
+	// emits nothing behaves exactly like discussFn.
+	streamFn streamFunc
+	// OnRoundUpdate, when set, is notified serially and in order for every
+	// round-state change of every conversation (event appended, terminal
+	// state reached). It runs outside all engine locks; channels use it to
+	// drive progress cards. Terminal states are never superseded: the
+	// engine drops late events before notifying.
+	OnRoundUpdate func(convID string, rs RoundState)
 }
 
 // discussFunc is the signature of the intake discuss call.
 type discussFunc func(context.Context, dialog.Request) (dialog.Response, error)
+
+// streamFunc is the negotiated streaming form of discussFunc.
+type streamFunc func(context.Context, dialog.Request, func(phase, summary string)) (dialog.Response, error)
 
 func (c Config) timeout() time.Duration {
 	if c.Intake.Timeout <= 0 {

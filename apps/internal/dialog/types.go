@@ -151,7 +151,11 @@ type Request struct {
 	// proposer on the current round; it replaces the natural-language
 	// authorization re-check for this one create request.
 	Start bool `json:"start,omitempty"`
-	Ack   []string
+	// ClientRef is a connector-generated opaque correlation token for this
+	// round, carried unchanged with the request (including the NDJSON
+	// negotiated one) so the caller can match results to its own rounds.
+	ClientRef string `json:"client_ref,omitempty"`
+	Ack       []string
 }
 type Response struct {
 	Question string
