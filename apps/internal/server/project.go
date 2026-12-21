@@ -259,6 +259,16 @@ func hasRequiredLabel(pr p.Project, i p.Issue) bool {
 	return false
 }
 
+// stalledStatus says whether a card status is one of the hold states a
+// list reason line covers; queue and the active states never carry one.
+func stalledStatus(status string) bool {
+	switch status {
+	case "blocked", "paused", "approval", "needs_input":
+		return true
+	}
+	return false
+}
+
 // stallDetail derives the list card's one-line stall reason for hold
 // states recorded without an explicit detail, so an empty card never
 // reads as a broken page. It reads only admission and hold facts; any

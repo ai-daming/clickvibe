@@ -1499,7 +1499,7 @@ test('工单列表卡展示停滞原因摘要：各状态覆盖，空 detail 与
     mk('2', { status: 'paused', detail: '已暂停：CI 修复轮次达上限' }),
     mk('3', { status: 'approval', detail: '等待批准合并 PR' }),
     mk('4', { status: 'needs_input', question_id: 'q-1', detail: '' }),
-    mk('5', { status: 'blocked', detail: '' }),   // 旧服务端空 detail：不渲染也不报错
+    mk('5', { status: 'blocked', detail: '' }),   // 旧服务端空 detail：按状态给固定占位
     mk('6', { status: 'running', detail: '不应出现在列表摘要' }),
     mk('7', { status: 'needs_input', question_id: 'q-7', detail: '多  \n 行\t空白折叠' }),
     mk('8', { status: 'blocked', detail: '长'.repeat(200) }),
@@ -1514,11 +1514,35 @@ test('工单列表卡展示停滞原因摘要：各状态覆盖，空 detail 与
   assert.equal(textOf(reasonOf(cards[1])), '已暂停：CI 修复轮次达上限');
   assert.equal(textOf(reasonOf(cards[2])), '等待批准合并 PR');
   assert.equal(textOf(reasonOf(cards[3])), 'Lead 正在等待你的答复，请点开工单处理', 'empty detail waiting falls back');
-  assert.ok(!reasonOf(cards[4]), 'blocked with empty detail renders no reason line');
+  assert.equal(textOf(reasonOf(cards[4])), '等待依赖或项目条件满足，暂不领取', 'old-response empty blocked detail falls back to status placeholder');
   assert.ok(!reasonOf(cards[5]), 'running never renders a reason line');
   assert.equal(textOf(reasonOf(cards[6])), '多 行 空白折叠', 'whitespace collapses to one line');
   const long = textOf(reasonOf(cards[7]));
   assert.ok(long.length === 161 && long.endsWith('…'), `long detail truncates to 160+ellipsis, got ${long.length}`);
+});
+
+/* 旧服务端响应（未派生摘要）的空 detail：blocked/paused/approval 也按状态
+   给清晰占位，不因缺字段报错或留白；敏感内容永远不会从前端拼接。 */
+test('旧响应空 detail：各停滞态状态占位安全降级', async () => {
+  const s = makeSandbox();
+  const mk = (id, over) => Object.assign(itemEntry('foo', id), over);
+  const items = [
+    mk('1', { status: 'blocked', detail: '' }),
+    mk('2', { status: 'paused', detail: '' }),
+    mk('3', { status: 'approval', detail: '' }),
+    mk('4', { status: 'blocked', detail: null }),
+    mk('5', { status: 'paused', detail: '   \n\t  ' }),
+  ];
+  s.window.CV.openDiscussion('foo', '1');
+  itemsCalls(s).at(-1).resolveJSON(200, { items });
+  await settle();
+  const cards = s.registry['items-list'].children;
+  const reasonOf = (card) => walk(card, []).find((n) => String(n.className).includes('reason'));
+  assert.equal(textOf(reasonOf(cards[0])), '等待依赖或项目条件满足，暂不领取');
+  assert.equal(textOf(reasonOf(cards[1])), '已暂停，等待人工恢复');
+  assert.equal(textOf(reasonOf(cards[2])), '等待批准合并 PR');
+  assert.equal(textOf(reasonOf(cards[3])), '等待依赖或项目条件满足，暂不领取', 'null detail also falls back');
+  assert.equal(textOf(reasonOf(cards[4])), '已暂停，等待人工恢复', 'whitespace-only detail falls back');
 });
 
 (async () => {

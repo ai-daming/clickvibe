@@ -20,15 +20,23 @@ function statusText(s) {
   return m[s] || s;
 }
 /* 列表卡停滞原因摘要：只取 Server 权威 detail（服务端已脱敏并限长），
-   客户端仅做一次保守截断；detail 为空时对等待答复的工单给固定占位，
-   其余状态留空，绝不用非法字段或本地猜测拼原因。 */
+   客户端仅做一次保守截断；detail 为空时按状态给固定占位（覆盖未派生
+   摘要的旧服务端响应），绝不用非法字段或本地猜测拼原因。 */
 var STALLED_STATUS = { blocked: 1, paused: 1, approval: 1, needs_input: 1, waiting: 1 };
+/* 旧服务端响应可能不带派生摘要：detail 为空时按状态给固定占位，不猜原因。 */
+var STALL_PLACEHOLDER = {
+  blocked: '等待依赖或项目条件满足，暂不领取',
+  paused: '已暂停，等待人工恢复',
+  approval: '等待批准合并 PR',
+  needs_input: '等待你答复，请点开工单处理',
+  waiting: 'Lead 正在等待你的答复，请点开工单处理',
+};
 function stallLine(it) {
   var s = it.question_id ? 'waiting' : it.status;
   if (!STALLED_STATUS[s]) return '';
   var d = String(it.detail || '').replace(/\s+/g, ' ').trim();
   if (d) return d.length > 160 ? d.slice(0, 160) + '…' : d;
-  return s === 'waiting' ? 'Lead 正在等待你的答复，请点开工单处理' : '';
+  return STALL_PLACEHOLDER[s] || '';
 }
 CV.stallLine = stallLine;
 function statusBadge(it) {

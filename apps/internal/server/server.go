@@ -375,9 +375,16 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 	}
 	// A stalled list card always carries one redacted reason line: a hold
 	// state recorded without an explicit detail derives one from the
-	// authoritative admission and hold facts, never from raw errors.
-	if view.Status != "queue" && x.Detail == "" {
-		x.Detail = stallDetail(s.projects[n], i, view.Status)
+	// authoritative admission and hold facts, never from raw errors, and a
+	// recorded detail — old holds, comment answers, delivery summaries — is
+	// re-passed through the same boundary redaction so a multiline or
+	// credential-bearing legacy detail cannot leak onto the list card.
+	if view.Status != "queue" && stalledStatus(view.Status) {
+		if x.Detail == "" {
+			x.Detail = stallDetail(s.projects[n], i, view.Status)
+		} else {
+			x.Detail = p.Diagnostic(x.Detail)
+		}
 	}
 	summary := progress(view, l.snapshot, l.observed, d.Rounds)
 	x.Progress = &summary

@@ -6,6 +6,7 @@ package server
 // and running/available/closed states never gain one.
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -70,6 +71,93 @@ func TestStallDetailRedactsAndBounds(t *testing.T) {
 	if strings.ContainsAny(got, "\n\r") {
 		t.Fatalf("reason must be single-line: %q", got)
 	}
+}
+
+// A recorded detail is authoritative but still crosses the server's
+// outbound boundary: a sensitive or multiline legacy hold detail is
+// redacted, collapsed and bounded before it reaches the list card.
+func TestDisplayItemSanitizesRecordedDetail(t *testing.T) {
+	t.Parallel()
+	s, _, pr, _ := setup(t, false)
+	ctx := t.Context()
+	for _, c := range []struct{ hold, detail string }{
+		{"approval", "等待评审，Bearer abc123 失败\n第二行堆栈\n第三行"},
+		{"paused", "token=ghp_16C7e42F292c6912E7710c838347Ae178B4a 且\n需要人工恢复"},
+		{"blocked", "password=hunter2 混在\r\n多行旧记录里"},
+	} {
+		i := p.Issue{ID: "sd-" + c.hold, Title: "held"}
+		d := decision{Hold: c.hold, Detail: c.detail}
+		if err := d.save(ctx, pr, i.ID); err != nil {
+			t.Fatal(err)
+		}
+		it := s.item(pr.Name, i, d)
+		if strings.ContainsAny(it.Detail, "\n\r") {
+			t.Fatalf("%s: recorded detail must collapse to one line: %q", c.hold, it.Detail)
+		}
+		if strings.Contains(it.Detail, "abc123") || strings.Contains(it.Detail, "hunter2") || strings.Contains(it.Detail, "ghp_16") {
+			t.Fatalf("%s: credential must be redacted: %q", c.hold, it.Detail)
+		}
+		if !strings.Contains(it.Detail, "[redacted]") {
+			t.Fatalf("%s: credential must become [redacted]: %q", c.hold, it.Detail)
+		}
+		if len([]rune(it.Detail)) > 401 {
+			t.Fatalf("%s: recorded detail must stay bounded: %d runes", c.hold, len([]rune(it.Detail)))
+		}
+	}
+	// Benign recorded detail keeps its meaning through the boundary.
+	i := p.Issue{ID: "sd-benign", Title: "held"}
+	d := decision{Hold: "approval", Detail: "等待评审结论 #4"}
+	if err := d.save(ctx, pr, i.ID); err != nil {
+		t.Fatal(err)
+	}
+	if it := s.item(pr.Name, i, d); it.Detail != "等待评审结论 #4" {
+		t.Fatalf("benign recorded detail must survive: %q", it.Detail)
+	}
+}
+
+// The real dependency-blocked path: an eligibility refusal arms either a
+// persisted automatic wait (waitLine) or the queryable wait map, and both
+// details cross the same outbound boundary un-leaked.
+func TestDisplayItemDependencyBlockedPaths(t *testing.T) {
+	t.Parallel()
+	s, _, pr, _ := setup(t, false)
+	ctx := t.Context()
+	// Path 1: transient dependency failure — armWait persists waitLine as
+	// the detail, exactly as claim does (delivery/server drive).
+	i := p.Issue{ID: "dep-wait", Title: "dep"}
+	d := decision{}
+	if err := s.armWait(ctx, pr, i, &d, "claim", Safe(errMultilineSecret()), proofUnknown); err != nil {
+		t.Fatal(err)
+	}
+	it := s.item(pr.Name, i, d)
+	if it.Status != "blocked" {
+		t.Fatalf("auto wait must read blocked, got %q", it.Status)
+	}
+	if strings.ContainsAny(it.Detail, "\n\r") || strings.Contains(it.Detail, "hunter2") {
+		t.Fatalf("wait line must be one sanitized line: %q", it.Detail)
+	}
+	if !strings.Contains(it.Detail, "自动重试") {
+		t.Fatalf("wait line keeps its retry explanation: %q", it.Detail)
+	}
+	// Path 2: permanent refusal — Safe(err) lands in the wait map and the
+	// item renders it as the blocked reason.
+	j := p.Issue{ID: "dep-set", Title: "dep2"}
+	dj := decision{}
+	if err := dj.save(ctx, pr, j.ID); err != nil {
+		t.Fatal(err)
+	}
+	s.setWait(pr.Name, j.ID, Safe(errMultilineSecret()))
+	it2 := s.item(pr.Name, j, dj)
+	if it2.Status != "blocked" {
+		t.Fatalf("wait map must read blocked, got %q", it2.Status)
+	}
+	if strings.ContainsAny(it2.Detail, "\n\r") || strings.Contains(it2.Detail, "hunter2") || !strings.Contains(it2.Detail, "[redacted]") {
+		t.Fatalf("wait map detail must be one redacted line: %q", it2.Detail)
+	}
+}
+
+func errMultilineSecret() error {
+	return fmt.Errorf("依赖 #602 未完成：password=hunter2\nstack line 1\nstack line 2")
 }
 
 // A recorded detail is authoritative and survives untouched; the
