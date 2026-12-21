@@ -106,3 +106,56 @@ func TestValidateGuardrailThresholds(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigValidateFallbacks(t *testing.T) {
+	t.Parallel()
+	base := func() Config {
+		return Config{
+			Server:  "http://127.0.0.1:8080",
+			Runtime: t.TempDir(),
+			Models: p.Models{
+				Lead:     []string{"lead-cmd"},
+				Worker:   []string{"worker-cmd"},
+				Reviewer: []string{"reviewer-cmd"},
+			},
+		}
+	}
+
+	c := base()
+	c.Models.LeadFallbacks = [][]string{{"lead-fb", "-p"}}
+	c.Models.WorkerFallbacks = [][]string{{"worker-fb"}}
+	c.Models.ReviewerFallbacks = [][]string{{"rev-fb", "--model", "m"}}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("valid fallbacks rejected: %v", err)
+	}
+	if got := c.Models.Fallbacks("lead"); len(got) != 1 || got[0][0] != "lead-fb" {
+		t.Fatalf("unexpected lead fallbacks: %v", got)
+	}
+	if got := c.Models.Fallbacks("worker"); len(got) != 1 || got[0][0] != "worker-fb" {
+		t.Fatalf("unexpected worker fallbacks: %v", got)
+	}
+	if got := c.Models.Fallbacks("reviewer"); len(got) != 1 || got[0][0] != "rev-fb" {
+		t.Fatalf("unexpected reviewer fallbacks: %v", got)
+	}
+	if got := c.Models.Fallbacks("unknown"); got != nil {
+		t.Fatalf("expected nil for unknown role, got %v", got)
+	}
+
+	c = base()
+	c.Models.LeadFallbacks = [][]string{{}}
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error for empty lead fallback command")
+	}
+
+	c = base()
+	c.Models.WorkerFallbacks = [][]string{{"worker-fb", ""}}
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error for empty worker fallback argument")
+	}
+
+	c = base()
+	c.Models.ReviewerFallbacks = [][]string{{""}}
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error for empty reviewer fallback binary")
+	}
+}

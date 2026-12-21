@@ -27,10 +27,11 @@ import (
 )
 
 const (
-	textBound   = 8 << 10 // sink payload bound per event (except model logs)
-	histCap     = 24      // per-member context bound (lines)
-	defTimeout  = 10 * time.Minute
-	commentPoll = 10 * time.Second
+	textBound    = 8 << 10 // sink payload bound per event (except model logs)
+	histCap      = 24      // per-member context bound (lines)
+	defTimeout   = 10 * time.Minute
+	commentPoll  = 10 * time.Second
+	maxIdleWaits = 3
 )
 
 // modelLogChunk splits oversized model_in/model_out log events; the sink
@@ -216,10 +217,12 @@ type team struct {
 	wake   chan struct{}
 	active int
 
-	guard   guard       // resolved unattended-run hard-stop thresholds, set once at run start
-	budget  timeBudget  // active-work clock; paused while the job waits for a human answer
-	halt    *haltReason // the fired breaker, set once under mu and never cleared
-	extWait *extSignal  // the fired transient model-service signal, set once under mu and never cleared
+	guard     guard               // resolved unattended-run hard-stop thresholds, set once at run start
+	budget    timeBudget          // active-work clock; paused while the job waits for a human answer
+	halt      *haltReason         // the fired breaker, set once under mu and never cleared
+	extWait   *extSignal          // the fired transient model-service signal, set once under mu and never cleared
+	cooldowns *modelCooldownStore // shared per-model cooldown across runs
+	idleWaits int                 // consecutive Lead cv_wait calls with no active workers (Lead goroutine only)
 
 	sessMu sync.Mutex // serializes the claim directory's session record file
 
@@ -266,6 +269,7 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		session: session,
 		base:    job.Head, branch: branch,
 		cachePath: gocache.FromContext(parent),
+		cooldowns: newModelCooldownStore(filepath.Dir(dir)),
 		members:   map[string]*member{}, inbox: map[string][]msg{},
 		busy: map[string]bool{}, res: map[string]*workResult{},
 		skills: map[string][]skill{}, specs: map[string]boundWorker{}, rspecs: map[string]boundWorker{},
@@ -508,8 +512,12 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			}
 		}
 		if out.Action == "review" && t.job.Project.RequireSpec && t.spec == "" {
+			t.idleWaits = 0
 			t.note("lead", "Supply the required implementation plan in the spec argument of cv_review.")
 			continue
+		}
+		if out.Action != "wait" {
+			t.idleWaits = 0
 		}
 		switch out.Action {
 		case "assign":
@@ -540,6 +548,19 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			// the same member ID.
 			_ = t.logEvent(ctx, protocol.Event{Agent: "lead", Role: "lead", Kind: "stop", To: out.To, Text: out.Summary, Delegation: d})
 		case "wait":
+			t.mu.Lock()
+			act := t.active
+			in := len(t.inbox["lead"]) > 0
+			t.mu.Unlock()
+			if act == 0 && !in {
+				t.idleWaits++
+				if t.idleWaits >= maxIdleWaits {
+					return protocol.Result{}, t.failf(ctx, "lead", "lead called cv_wait %d consecutive times with no active workers; aborting idle loop", t.idleWaits)
+				}
+				t.note("lead", "No workers are currently running, so cv_wait cannot wait for work. Assign a worker with cv_assign, ask the human with cv_needs_input, or finish this run.")
+				continue
+			}
+			t.idleWaits = 0
 			t.waitWorkers(ctx, false)
 		case "integrate", "review":
 			if out.Action == "review" && out.Integrate == nil && out.Object == "" && t.waitWorkers(ctx, true) {
@@ -701,6 +722,7 @@ func (t *team) absorbComments(ctx context.Context) error {
 	t.seen = seen
 	t.job.Feedback = protocol.Transcript(cs)
 	if len(unread) > 0 {
+		t.idleWaits = 0
 		t.inbox["lead"] = append(t.inbox["lead"], unread...)
 	}
 	t.mu.Unlock()
@@ -1821,77 +1843,154 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	if t.models.TimeoutSeconds > 0 {
 		timeout = time.Duration(t.models.TimeoutSeconds) * time.Second
 	}
-	cctx, cancel := context.WithTimeout(ctx, timeout)
-	session := newSession(cctx, t, m, reply)
-	// The tick snapshot samples this live round under mu, and the size of
-	// the prompt it actually runs with is the member's context occupancy.
-	// The clear runs on every path after this point, so no finished round
-	// ever reads as live.
-	t.mu.Lock()
-	m.contextBytes, m.sessStart, m.prog = len(in), time.Now(), session.prog
-	t.mu.Unlock()
-	defer func() {
+	candidates := t.modelCandidates(m)
+	useCooldown := len(candidates) > 1
+	now := time.Now()
+	var ready [][]string
+	var cooled []cooldownEntry
+	for _, candArgv := range candidates {
+		if useCooldown {
+			if ce, ok := t.cooldowns.get(candArgv, now); ok {
+				cooled = append(cooled, ce)
+				continue
+			}
+		}
+		ready = append(ready, candArgv)
+	}
+	var earliestRetry time.Time
+	anyWaitable := false
+	var cooledReasons []string
+	for _, ce := range cooled {
+		if ce.Waitable {
+			anyWaitable = true
+			if ce.Until.After(now) && (earliestRetry.IsZero() || ce.Until.Before(earliestRetry)) {
+				earliestRetry = ce.Until
+			}
+		}
+		if ce.Reason != "" {
+			cooledReasons = append(cooledReasons, ce.Reason)
+		}
+	}
+	if len(ready) == 0 {
+		reasonText := strings.Join(cooledReasons, "; ")
+		if reasonText == "" {
+			reasonText = "all configured models are in cooldown"
+		}
+		if anyWaitable {
+			rawErr := fmt.Errorf("all configured models are in cooldown: %s", protocol.DiagnosticTail(reasonText))
+			waitErr := &modelCommandError{
+				err:     rawErr,
+				failure: protocol.ModelFailure{Kind: protocol.ModelFailureRateLimit, RetryAt: earliestRetry},
+			}
+			if ctx.Err() == nil {
+				t.markExtWaitAt(waitErr, earliestRetry)
+			}
+			return operation{}, fmt.Errorf("phase model-call: %w", waitErr)
+		}
+		return operation{}, fmt.Errorf("phase model-call: all configured models are in billing/quota cooldown: %s", protocol.DiagnosticTail(reasonText))
+	}
+
+	var lastErr error
+	var waitableErr error
+	for i, candArgv := range ready {
+		cctx, cancel := context.WithTimeout(ctx, timeout)
+		session := newSession(cctx, t, m, reply)
+		// The tick snapshot samples this live round under mu, and the size of
+		// the prompt it actually runs with is the member's context occupancy.
+		// The clear runs on every attempt so no finished round ever reads as live.
+		t.mu.Lock()
+		m.contextBytes, m.sessStart, m.prog = len(in), time.Now(), session.prog
+		t.mu.Unlock()
+		// Two hard bounds cover one member round: the configured round timeout
+		// through the context, and the no-progress watchdog — a silent process
+		// with no tool activity is terminated with its whole process group
+		// before the round timeout, while an in-flight tool call counts as
+		// progress and is never interrupted.
+		stopWatch := t.watchRound(cctx, cancel, session.prog)
+		out, stdout, err := session.run(candArgv, m.wt, in)
+		watchCause := stopWatch()
 		t.mu.Lock()
 		m.sessStart, m.prog = time.Time{}, nil
 		t.mu.Unlock()
-	}()
-	// Two hard bounds cover one member round: the configured round timeout
-	// through the context, and the no-progress watchdog — a silent process
-	// with no tool activity is terminated with its whole process group
-	// before the round timeout, while an in-flight tool call counts as
-	// progress and is never interrupted.
-	stopWatch := t.watchRound(cctx, cancel, session.prog)
-	out, stdout, err := session.run(m.wt, in)
-	watchCause := stopWatch()
-	if watchCause != "" {
-		_ = t.logf(ctx, m.id, m.role, "watchdog", "", watchCause)
-	}
-	// Sample the round-timeout cause before the deferred cancel erases it.
-	timedOut := cctx.Err() == context.DeadlineExceeded
-	if !reply {
-		if archiveErr := t.archiveOutputs(ctx, m); archiveErr != nil {
-			t.note("lead", "Cannot retain "+m.id+" outputs: "+protocol.Diagnostic(archiveErr.Error()))
-		}
-	}
-	cancel()
-	// model_out is logged even when the call failed; full contents.
-	if logErr := t.logModel(ctx, m.id, m.role, "model_out", stdout); logErr != nil {
-		return operation{}, logErr
-	}
-	if err != nil {
 		if watchCause != "" {
-			return operation{}, fmt.Errorf("phase model-call: %s", watchCause)
+			_ = t.logf(ctx, m.id, m.role, "watchdog", "", watchCause)
 		}
-		// A round that ran into its hard timeout says so plainly: the cause
-		// names the bound and the terminated process group, so the Lead (and
-		// the log reader) never mistakes a killed CLI for a model that
-		// simply failed.
-		if timedOut {
-			return operation{}, fmt.Errorf("phase model-call: the member round timed out after %s; the member's whole process group was terminated", timeout)
+		// Sample the round-timeout cause before cancel erases it.
+		timedOut := cctx.Err() == context.DeadlineExceeded
+		if !reply {
+			if archiveErr := t.archiveOutputs(ctx, m); archiveErr != nil {
+				t.note("lead", "Cannot retain "+m.id+" outputs: "+protocol.Diagnostic(archiveErr.Error()))
+			}
 		}
-		// A real model command failed with a typed transient cause: the
-		// shared set-once wait decision fires here — once, for every caller
-		// of t.call, Lead turns, worker rounds, reviewer sessions and the
-		// discussion-only reply rounds alike — and cancels the run context,
-		// so every other in-flight member stops at once instead of being
-		// looped into the same outage. A run that was already stopping keeps
-		// its own semantics: a fired hard breaker or an external revoke
-		// cancelled ctx first, and their decisions outrank the wait at the
-		// run's exit. Everything else — a refusal, a timeout, a watchdog
-		// kill — carries no marker and never fires it.
-		if protocol.IsTransient(err) && ctx.Err() == nil {
-			t.markExtWait(err)
+		cancel()
+		// model_out is logged even when the call failed; full contents.
+		if logErr := t.logModel(ctx, m.id, m.role, "model_out", stdout); logErr != nil {
+			return operation{}, logErr
 		}
-		return operation{}, fmt.Errorf("phase model-call: %w", err)
+		if err != nil {
+			if watchCause != "" {
+				return operation{}, fmt.Errorf("phase model-call: %s", watchCause)
+			}
+			// A round that ran into its hard timeout says so plainly: the cause
+			// names the bound and the terminated process group, so the Lead (and
+			// the log reader) never mistakes a killed CLI for a model that
+			// simply failed.
+			if timedOut {
+				return operation{}, fmt.Errorf("phase model-call: the member round timed out after %s; the member's whole process group was terminated", timeout)
+			}
+			if ctx.Err() != nil {
+				return operation{}, fmt.Errorf("phase model-call: %w", err)
+			}
+			mf, ok := modelFailureOf(err)
+			if ok && mf.ShouldFailover() {
+				attemptNow := time.Now()
+				if useCooldown {
+					until := cooldownUntil(mf, attemptNow)
+					t.cooldowns.mark(candArgv, until, protocol.DiagnosticTail(err.Error()), mf.Waitable(), attemptNow)
+				}
+				lastErr = err
+				if mf.Waitable() {
+					anyWaitable = true
+					if waitableErr == nil {
+						waitableErr = err
+					}
+					if !mf.RetryAt.IsZero() && mf.RetryAt.After(attemptNow) && (earliestRetry.IsZero() || mf.RetryAt.Before(earliestRetry)) {
+						earliestRetry = mf.RetryAt
+					}
+				}
+				if i+1 < len(ready) {
+					_ = t.logf(ctx, m.id, m.role, "note", "", fmt.Sprintf("model %s unavailable (%s); failing over to %s", modelLabel(candArgv), mf.Kind, modelLabel(ready[i+1])))
+					continue
+				}
+				_ = t.logf(ctx, m.id, m.role, "note", "", fmt.Sprintf("model %s unavailable (%s); no fallback remaining", modelLabel(candArgv), mf.Kind))
+				break
+			}
+			// Non-failover error (permanent/unknown): preserve existing behavior.
+			if protocol.IsTransient(err) && ctx.Err() == nil {
+				t.markExtWait(err)
+			}
+			return operation{}, fmt.Errorf("phase model-call: %w", err)
+		}
+		t.rememberCurrent(m, session.gen, fmt.Sprintf("%s: %s", m.role, oneLine(stdout)))
+		// A comment or rejected tool may be retried, but never in a hot loop.
+		if !reply && !session.used {
+			select {
+			case <-ctx.Done():
+				return operation{}, ctx.Err()
+			case <-time.After(250 * time.Millisecond):
+			}
+		}
+		return out, nil
 	}
-	t.rememberCurrent(m, session.gen, fmt.Sprintf("%s: %s", m.role, oneLine(stdout)))
-	// A comment or rejected tool may be retried, but never in a hot loop.
-	if !reply && !session.used {
-		select {
-		case <-ctx.Done():
-			return operation{}, ctx.Err()
-		case <-time.After(250 * time.Millisecond):
+	if anyWaitable {
+		targetErr := lastErr
+		if !protocol.IsTransient(targetErr) && waitableErr != nil {
+			targetErr = waitableErr
 		}
+		if ctx.Err() == nil {
+			t.markExtWaitAt(targetErr, earliestRetry)
+		}
+		return operation{}, fmt.Errorf("phase model-call: %w", targetErr)
 	}
-	return out, nil
+	return operation{}, fmt.Errorf("phase model-call: %w", lastErr)
 }

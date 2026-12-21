@@ -155,6 +155,9 @@ func (c *Config) Validate() error {
 	if err := c.Models.ValidateGuardrails(); err != nil {
 		return err
 	}
+	if err := c.Models.ValidateFallbacks(); err != nil {
+		return err
+	}
 	if c.SweepAfterSeconds < 0 {
 		return errors.New("sweep_after_seconds must not be negative")
 	}

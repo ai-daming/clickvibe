@@ -132,10 +132,14 @@ type receipt struct {
 // both derive from this one declaration, so no prompt invites a tool the
 // member cannot call.
 func memberTools(t *team, m *member, reply bool) []modeltools.Definition {
+	return memberToolsForArgv(t, m, m.argv, reply)
+}
+
+func memberToolsForArgv(t *team, m *member, argv []string, reply bool) []modeltools.Definition {
 	defs := toolsFor(m.role, t.job.Board, reply)
 	// A wrapper must explicitly opt in. Native CLI restrictions are never a
 	// reason to offer a second path to the shell.
-	if len(m.argv) > 0 && slices.Contains(t.models.ShellFallback, m.argv[0]) && !slices.Contains([]string{"codex", "pi", "claude"}, filepath.Base(m.argv[0])) {
+	if len(argv) > 0 && slices.Contains(t.models.ShellFallback, argv[0]) && !slices.Contains([]string{"codex", "pi", "claude"}, filepath.Base(argv[0])) {
 		defs = append(defs, modeltools.Definition{Name: "cv_exec", Description: "Run a shell command in your own checkout. Use the project's authorized environment and tools.", Schema: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}`)})
 	}
 	// A specialist's allowlist narrows what this instance may call, applied

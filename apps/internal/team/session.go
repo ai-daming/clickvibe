@@ -14,12 +14,16 @@ func (s *toolSession) handler() modeltools.Handler {
 	return modeltools.Handler{Definitions: s.defs, Call: s.call, Command: s.observeCommand}
 }
 
-func (s *toolSession) run(dir, input string) (operation, string, error) {
+func (s *toolSession) run(argv []string, dir, input string) (operation, string, error) {
+	if len(argv) == 0 {
+		argv = s.me.argv
+	}
+	s.defs = memberToolsForArgv(s.team, s.me, argv, s.reply)
 	env, err := s.team.memberEnv(s.me)
 	if err != nil {
 		return operation{}, "", err
 	}
-	ep, err := s.handler().Start(s.team.dir, s.me.argv)
+	ep, err := s.handler().Start(s.team.dir, argv)
 	if err != nil {
 		return operation{}, "", err
 	}
@@ -40,7 +44,7 @@ func (s *toolSession) run(dir, input string) (operation, string, error) {
 		defer os.RemoveAll(state)
 		env = append(env, key+"="+state)
 	}
-	stdout, err := runIsolatedWithStdout(s.ctx, args, dir, input, env, ep.Env, stdoutW, func(pid int) {
+	stdout, err := runIsolatedModelWithStdout(s.ctx, args, argv, dir, input, env, ep.Env, stdoutW, func(pid int) {
 		// Record the process group for crash recovery and let the member
 		// watchdog observe process-tree activity during silent built-in
 		// tool execution (e.g. long builds/tests or non-streaming CLIs).

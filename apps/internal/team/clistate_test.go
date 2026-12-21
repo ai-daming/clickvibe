@@ -62,7 +62,7 @@ echo "$d"
 			if cli == "pi" {
 				m.argv = []string{cmd, "--tools", "read,bash", "-p"}
 			}
-			_, res, err := newSession(t.Context(), tm, m, true).run(dir, "")
+			_, res, err := newSession(t.Context(), tm, m, true).run(m.argv, dir, "")
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 )
 
 // Artifact retention sentinels shared by the Server's pin action and the
@@ -453,13 +454,14 @@ func RunSession(claim string) string {
 }
 
 type Result struct {
-	Status         string `json:"status"` // ready, needs_input, failed, no_changes, wait
-	Summary        string `json:"summary"`
-	Head           string `json:"head,omitempty"`
-	Review         Review `json:"review,omitempty"`
-	Evidence       string `json:"evidence,omitempty"`
-	Spec           string `json:"spec,omitempty"`
-	FeedbackDigest string `json:"feedback_digest,omitempty"`
+	Status         string    `json:"status"` // ready, needs_input, failed, no_changes, wait
+	Summary        string    `json:"summary"`
+	Head           string    `json:"head,omitempty"`
+	Review         Review    `json:"review,omitempty"`
+	Evidence       string    `json:"evidence,omitempty"`
+	Spec           string    `json:"spec,omitempty"`
+	FeedbackDigest string    `json:"feedback_digest,omitempty"`
+	RetryAt        time.Time `json:"retry_at,omitempty"`
 	// IssueTitle and IssueBody carry the exact issue version this run's
 	// review judged, so the Server can verify the review's digest pairing
 	// instead of trusting it, and a returned round hands over the version
@@ -585,9 +587,12 @@ type BodyEditor interface {
 }
 type Models struct {
 	ShellFallback  []string `json:"shell_fallback,omitempty"` // authorized wrapper executable paths without native commands
-	Lead           []string `json:"lead"`
-	Worker         []string `json:"worker"`
-	Reviewer       []string `json:"reviewer"`
+	Lead              []string   `json:"lead"`
+	Worker            []string   `json:"worker"`
+	Reviewer          []string   `json:"reviewer"`
+	LeadFallbacks     [][]string `json:"lead_fallbacks,omitempty"`
+	WorkerFallbacks   [][]string `json:"worker_fallbacks,omitempty"`
+	ReviewerFallbacks [][]string `json:"reviewer_fallbacks,omitempty"`
 	MaxWorkers     int      `json:"max_workers"`
 	TimeoutSeconds int      `json:"timeout_seconds"`
 	// Unattended-run guardrails. Zero keeps the safe default; a negative
@@ -601,6 +606,45 @@ type Models struct {
 	RotateContextKB   int               `json:"rotate_context_kb,omitempty"`       // member prompt size that rotates its chat history
 	Specialists       []Specialist      `json:"specialists,omitempty"`             // Runner-side professional definitions
 	Bindings          map[string]string `json:"bindings,omitempty"`                // role (lead|worker|reviewer) → specialist ID
+}
+
+// Fallbacks returns the optional ordered fallback commands configured for role.
+func (m Models) Fallbacks(role string) [][]string {
+	switch role {
+	case "lead":
+		return m.LeadFallbacks
+	case "worker":
+		return m.WorkerFallbacks
+	case "reviewer":
+		return m.ReviewerFallbacks
+	default:
+		return nil
+	}
+}
+
+// ValidateFallbacks rejects empty command slices or empty argument strings in
+// any role's fallback list.
+func (m Models) ValidateFallbacks() error {
+	for _, r := range []struct {
+		role string
+		list [][]string
+	}{
+		{"lead", m.LeadFallbacks},
+		{"worker", m.WorkerFallbacks},
+		{"reviewer", m.ReviewerFallbacks},
+	} {
+		for i, cmd := range r.list {
+			if len(cmd) == 0 {
+				return fmt.Errorf("%s_fallbacks[%d]: empty command", r.role, i)
+			}
+			for j, arg := range cmd {
+				if arg == "" {
+					return fmt.Errorf("%s_fallbacks[%d][%d]: empty command argument", r.role, i, j)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // Guardrails are the job-level hard-stop thresholds a project may override.
