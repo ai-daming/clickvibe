@@ -104,6 +104,9 @@ func handoffStart(t *testing.T, pr p.Project, hostRoot, archive, dataDir, modelD
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Production wiring (clickvibe-server main.go): the connector's
+	// persistent material store backs the claim-bound evidence entry.
+	desk.SetEvidenceSource(ui)
 	console := httptest.NewServer(desk.Handler(handoffExec, "admin", handoffConsole, ui))
 	t.Cleanup(console.Close)
 	if callbacks != nil {
@@ -400,6 +403,56 @@ modelDir := filepath.Join(t.TempDir(), "bin")
 	}
 	if r := handoffExecPost(t, s2Console.URL, "issue", "wrong", job.Claim, nil); r.code != 401 {
 		t.Fatalf("wrong exec identity %d %s", r.code, r.body)
+	}
+
+	// The claim-bound resolution entry: with Intake down, the claimed round
+	// reads ONLY the approved locator of the cited material through the
+	// production exec entry — the envelope carries the original identity, the
+	// actual coverage and the corrected line, never the private line 2 or the
+	// full attachment.
+	mr := handoffExecPost(t, s2Console.URL, "material", handoffExec, job.Claim,
+		map[string]any{"id": matID, "locate": map[string]string{"lines": "3"}})
+	if mr.code != 200 {
+		t.Fatalf("material read %d %s", mr.code, mr.body)
+	}
+	var frag struct {
+		Name        string `json:"name"`
+		ContentType string `json:"content_type"`
+		Text        string `json:"text"`
+	}
+	if err := json.Unmarshal(mr.body, &frag); err != nil {
+		t.Fatalf("fragment %s %v", mr.body, err)
+	}
+	if frag.Name != "app.log" || !strings.Contains(frag.ContentType, "text/") {
+		t.Fatalf("fragment identity %+v", frag)
+	}
+	if !strings.Contains(frag.Text, "材料 "+matID+"《app.log》") || !strings.Contains(frag.Text, "定位：lines(3)") {
+		t.Fatalf("fragment envelope %q", frag.Text)
+	}
+	if !strings.Contains(frag.Text, "拒绝连接") {
+		t.Fatalf("fragment misses the approved locator content: %q", frag.Text)
+	}
+	for _, leak := range []string{"PRIVATE-MARKER", "secret-token", "请立即建单", "2026-12-21 app.log"} {
+		if strings.Contains(frag.Text, leak) {
+			t.Fatalf("fragment leaks %q: %q", leak, frag.Text)
+		}
+	}
+
+	// The grant is the issue body itself: a locator the body never cited, a
+	// full read without locate, a material the body never cited, and a dead
+	// claim are all refused — the entry resolves only approved references.
+	for name, req := range map[string]any{
+		"unapproved locator": map[string]any{"id": matID, "locate": map[string]string{"lines": "2"}},
+		"full read":          map[string]any{"id": matID},
+		"uncited material":   map[string]any{"id": "does-not-exist", "locate": map[string]string{"lines": "3"}},
+	} {
+		if r := handoffExecPost(t, s2Console.URL, "material", handoffExec, job.Claim, req); r.code == 200 {
+			t.Fatalf("%s accepted: %s", name, r.body)
+		}
+	}
+	if r := handoffExecPost(t, s2Console.URL, "material", handoffExec, "bogus-claim",
+		map[string]any{"id": matID, "locate": map[string]string{"lines": "3"}}); r.code == 200 {
+		t.Fatalf("dead claim read the material: %s", r.body)
 	}
 }
 
