@@ -22,6 +22,16 @@
   /* 只在自有枚举命中时取值：未知键按原文显示，不读对象原型。 */
   function known(map, k) { return Object.hasOwn(map, k) ? map[k] : null; }
 
+  /* 时长统一换算为人读单位：<60 秒按秒，不足 1 小时按分钟，
+     1 小时以上按小时+分钟组合，绝不展示大段纯秒数。 */
+  function dur(n) {
+    if (n < 60) return n + ' 秒';
+    var h = Math.floor(n / 3600);
+    var m = Math.floor((n % 3600) / 60);
+    if (h === 0) return m + ' 分钟';
+    return m === 0 ? h + ' 小时' : h + ' 小时 ' + m + ' 分钟';
+  }
+
   /* 响应形状校验：缺省、类型不符、负数、小数或未知结构都算畸形。角色与
      状态是开放字符串，未知值按原文显示，不判失败（契约新增枚举不炸视图）。 */
   function valid(snap) {
@@ -66,13 +76,13 @@
       known(STATE_CLASSES, m.state) || 'st-overturned'));
     card.appendChild(head);
     var running = m.state === 'running';
-    if (running) kv(card, '本轮耗时', m.elapsed_seconds + ' 秒');
+    if (running) kv(card, '本轮耗时', dur(m.elapsed_seconds));
     kv(card, running && m.tool_active ? '当前活动（脱敏摘要）' : '最近活动（脱敏摘要）', m.activity || '无');
     if (running && m.tool_active) {
-      kv(card, '看门狗', '工具执行中（豁免）· 空闲 ' + m.idle_seconds + ' 秒');
+      kv(card, '无进展超时', '工具执行中（不计无进展超时）· 已空闲 ' + dur(m.idle_seconds));
     } else if (running) {
-      kv(card, '看门狗空闲', m.idle_seconds + ' 秒 · 余量 ' +
-        Math.max(0, snap.watchdog_seconds - m.idle_seconds) + ' 秒');
+      kv(card, '无进展超时', '已无进展 ' + dur(m.idle_seconds) + ' · 剩余 ' +
+        dur(Math.max(0, snap.watchdog_seconds - m.idle_seconds)));
     }
     if (snap.rotate_bytes > 0) {
       kv(card, '上下文进度', m.context_bytes + ' / ' + snap.rotate_bytes + ' 字节（' +
@@ -83,24 +93,24 @@
     return card;
   }
 
-  /* 渲染到 parent 末尾：预算已用/上限与暂停态、看门狗上限、逐成员状态。 */
+  /* 渲染到 parent 末尾：已运行/时长上限与暂停态、无进展超时上限、逐成员状态。 */
   function render(parent, snap) {
     var box = el('div', 'snapshot');
     var head = el('div', 'snap-head');
-    head.appendChild(el('span', 'snap-title', '运行快照'));
-    if (snap.paused) head.appendChild(badge('预算已暂停', 'st-open'));
+    head.appendChild(el('span', 'snap-title', '运行状态'));
+    if (snap.paused) head.appendChild(badge('时长已暂停', 'st-open'));
     box.appendChild(head);
     /* limit_seconds == 0 表示不设总时长上限：已用时间照常统计并展示，
        上限一侧显示「无上限」，绝不把 0 误渲染成「0 秒上限」。 */
-    kv(box, '预算（已用 / 上限）', snap.used_seconds + ' 秒 / ' +
-      (snap.limit_seconds > 0 ? snap.limit_seconds + ' 秒' : '无上限'));
-    kv(box, '看门狗空闲上限', snap.watchdog_seconds + ' 秒');
+    kv(box, '已运行 / 时长上限', dur(snap.used_seconds) + ' / ' +
+      (snap.limit_seconds > 0 ? dur(snap.limit_seconds) : '无上限'));
+    kv(box, '无进展自动中止上限', dur(snap.watchdog_seconds));
     if (snap.members.length) {
       var grid = el('div', 'grid');
       snap.members.forEach(function (m) { grid.appendChild(memberCard(snap, m)); });
       box.appendChild(grid);
     } else {
-      box.appendChild(el('div', 'note', '快照中没有成员记录。'));
+      box.appendChild(el('div', 'note', '运行状态中没有成员记录。'));
     }
     parent.appendChild(box);
   }

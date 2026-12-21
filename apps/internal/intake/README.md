@@ -1,6 +1,6 @@
 # 独立版对话与渠道接入
 
-[Server 渠道层](../connector)负责 Web、飞书、会话与材料存储、绑定和工单对话。独立的 `clickvibe-intake` 只运行建单前的讨论、草稿、意图核验和语义查重。启动方法见[运行手册](../../README.md)。关闭 Intake 后仍可直接建单、收发开发消息和操作审批。
+[Server 渠道层](../connector)负责 Web、飞书、会话与材料存储、绑定和工单对话。独立的 `clickvibe-intake` 只运行建单前的讨论、草稿、意图核验和语义查重。启动方法见[运行手册](../../README.md)。关闭 Intake 后，Web 暂时无法讨论和建单，仍可收发已有工单的开发消息和操作审批。
 
 Server 将未绑定的讨论通过 `POST /v1/discuss` 发给 Intake。双方用独立的 `CV_INTAKE_TOKEN` 做 Bearer 鉴权。每轮分配一个临时标识，Intake 通过 Server 的 `/api/v1/intake/` 接口列项目、查询指定项目工单、读取目标分支和本会话的材料、用草稿的 `request_id` 创建 Issue。Server 在返回建单结果前保存绑定。确认响应丢失后，再次确认相同版本会返回原工单。建单后的消息不经过 Intake。
 
@@ -33,14 +33,13 @@ Intake 的 `POST /v1/discuss` 只接受 Server 发起的单轮讨论或草稿确
 | POST | `/api/conversations/talk` | 发送消息，可带图片、文件或引用。需求会话用 `conversation_id`，开发对话用 `project` 和 `issue` |
 | GET | `/api/conversations/{id}/materials/{mid}` | 本人会话中的附件。图片可内联查看，追加 `?download=1` 下载原件 |
 | POST | `/api/conversations/confirm` | 确认草稿（`ack` 勾选相似单，或 `reuse` 沿用已有单） |
-| POST | `/api/issues` | 直接建单（模型关闭时仍可用） |
 | POST | `/api/actions` | `reply` / `partial` / `approve`（需与当前候选一致的 `head`）/ `pause` / `resume` / `cancel` |
 | GET | `/api/logs`、`/api/logs/export`、`/api/posts` | 日志、NDJSON 导出、留言板 |
 | POST | `/feishu/webhook` | 飞书事件（自行校验 verification token） |
 
 ## 模型
 
-模型读取 Markdown 格式的会话、项目和 Issue 契约。自然语言回复只用于讨论，即使回复中出现“已创建”或 JSON，也不能触发写入。用户要求预览时，可用 `cv_draft` 展示草稿，任何后续修改都会让旧版失效。模型关闭后仍可直接建单和查询。
+模型读取 Markdown 格式的会话、项目和 Issue 契约。自然语言回复只用于讨论，即使回复中出现“已创建”或 JSON，也不能触发写入。用户要求预览时，可用 `cv_draft` 展示草稿，任何后续修改都会让旧版失效。模型关闭后仍可查看工单和讨论，经需求会话用户明确授权后仍可建单和查询。
 
 用户明确要求开始时，`cv_create_issue` 提交商定的标题和正文。Intake 单独用当前提出人的本轮原话核对开工意愿，核对时不提供项目、历史、提案和仓库读取工具。仅当这次调用明确使用 `cv_authorize_issue` 才进入原有建单流程。出现相似工单时先让用户选择。普通开工不需要再确认一次。自然语言判断仍有误判可能。发送者、项目、查重和写入权限由程序核实。
 

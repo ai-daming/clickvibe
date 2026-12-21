@@ -44,9 +44,9 @@ Intake 只通过 Server HTTP 接口获取项目名称、开放工单、目标分
 
 缺少 `CV_INTAKE_TOKEN` 时 Server 关闭讨论并继续运行。令牌与管理员密码或 Runner 令牌相同时，Server 拒绝使用这份配置。不需要讨论时，删除 `server.json` 中的 `intake` 块，省略 `intake.json`、Intake 令牌和启动命令。Server 用 `data_dir/connector/connector-state.json` 保存绑定和会话，飞书长连接按群与项目分目录。旧的 `intake-state.json` 不迁移，升级前的会话与绑定需要重建。
 
-建单前的需求讨论由可选的 Intake 进程按 `intake.json` 的 `model` 运行；Server 不运行模型，只按轮次转发会话并授权 Intake 读取项目和材料。建单后，当前 Team 的 Lead 接话。没有活跃 Team 时，Server 按工单事实回复。建单、Team 启动和本次执行结束都会通知原会话。Intake 未启动、中途退出或单轮回复超过 `intake.timeout` 时，只有建单前的讨论不可用；直接建单、工单沟通、审批和交付照常。[目标架构](../docs/design/standalone.md)中的多机 Runner 仍待实现。
+建单前的需求讨论由可选的 Intake 进程按 `intake.json` 的 `model` 运行；Server 不运行模型，只按轮次转发会话并授权 Intake 读取项目和材料。建单后，当前 Team 的 Lead 接话。没有活跃 Team 时，Server 按工单事实回复。建单、Team 启动和本次执行结束都会通知原会话。Intake 未启动、中途退出或单轮回复超过 `intake.timeout` 时，只有建单前的讨论不可用；工单沟通、审批和交付照常。[目标架构](../docs/design/standalone.md)中的多机 Runner 仍待实现。
 
-在「工单」中直接建单，或者在「需求会话」中先一起看代码、聊需求，明确说可以开工后才建单。需要预览时可以直接提出。已有有效 Issue 可以跳过 Intake，未配置 `intake` 或未启动 Intake 进程时也能领取。刷新查看执行情况，点开待批准的单核实版本后批准。审批针对页面中显示的提交。若需求、基线或候选变化，须重新检查、评审。建单后，开发对话会写入项目 Issue 评论，项目中有评论阅读权限的人可以看到原话。Lead 提问时会保留工作区等回复，也可以继续安排其他工作。等人时仍占一个 Team 名额。部分交付需写明剩余内容，合入后原单保留，明确继续才会创建下一条分支。取消或暂停会撤销当前领取权。
+在「需求会话」中先一起看代码、聊需求，明确说可以开工后才建单。需要预览时可以直接提出。已有有效 Issue 可以跳过 Intake，未配置 `intake` 或未启动 Intake 进程时也能领取。刷新查看执行情况，点开待批准的单核实版本后批准。审批针对页面中显示的提交。若需求、基线或候选变化，须重新检查、评审。建单后，开发对话会写入项目 Issue 评论，项目中有评论阅读权限的人可以看到原话。Lead 提问时会保留工作区等回复，也可以继续安排其他工作。等人时仍占一个 Team 名额。部分交付需写明剩余内容，合入后原单保留，明确继续才会创建下一条分支。取消或暂停会撤销当前领取权。
 
 也可用 [Pi 配置示例](examples/runner-pi.json) 替换 Runner 配置。示例对三个角色均提供 `read,bash,edit,write,grep,find,ls` 工具，并保留 `--no-extensions`。Lead 不得亲自改交付代码，任何小修改、返工和冲突都派给 Worker。成员的临时文件和供复核的材料分别放在私有的 `TMPDIR` 和 `CV_ARTIFACT_DIR`（见[团队工具](internal/team/README.md#cli-integration)），工作区本身按角色职责可读写。Pi 工具列表本身不构成系统权限隔离，敏感边界需自行用系统权限控制。模型服务需要单独准备，独立运行指无需代码托管平台。
 

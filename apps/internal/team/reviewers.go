@@ -264,9 +264,9 @@ func reviewerBrief(brief string, s reviewerSlot, object, objectDigest string) st
 	}
 	switch s.kind {
 	case protocol.KindSpecialist:
-		b.WriteString("\n\n这是一次正式专项审查：你的结论参与正式交付判定，你记录的 open blocker 和 gap 必须逐项解决或被独立推翻后，交付才能继续。用正式工具表达结论。")
+		b.WriteString("\n\nThis is a formal specialist review: your verdict gates delivery, and every open blocker or gap you record must be resolved or independently overturned before delivery can proceed. Express your verdict using the formal review tools.")
 	case protocol.KindConsult:
-		b.WriteString("\n\n这是一次咨询：你的结论供 Lead 参考，不作为交付门禁；仍用正式工具表达结论，便于留档和查询。")
+		b.WriteString("\n\nThis is an advisory consultation: your verdict informs the Lead and does not gate delivery; still use the formal review tools so it is recorded and queryable.")
 	}
 	return b.String()
 }

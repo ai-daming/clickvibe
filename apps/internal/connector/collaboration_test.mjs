@@ -338,7 +338,7 @@ test('工单摘要随 SSE 更新，工程明细折叠并记住选择', async () 
   assert.match(textOf(summary), /方案与开发验证.*当前无需你操作/);
   const engine = walk(box).find(n => n.tagName==='details' && n.firstChild.textContent==='展开工程细节');
   assert.ok(engine && !engine.open);
-  for (const detail of ['go test','看门狗','hidden-branch','内部状态说明','审查与交付']) {
+  for (const detail of ['go test','无进展超时','hidden-branch','内部状态说明','审查与交付']) {
     assert.ok(textOf(engine).includes(detail));
     assert.ok(!textOf(summary).includes(detail));
   }
@@ -367,7 +367,7 @@ test('挂载生命周期：真实 mount 读取并渲染团队与审查，横幅�
   assert.ok(t.includes('协作与审查') && t.includes('团队与分工'));
   assert.ok(t.includes('小明') && t.includes('实现功能'), 'archived members must render');
   assert.ok(t.includes('运行标识：') && t.includes('run-1'));
-  assert.ok(!t.includes('预算（已用'), 'report without snapshot must not show one');
+  assert.ok(!t.includes('已运行 / 时长上限'), 'report without snapshot must not show one');
   assert.ok(!walk(card, []).some((e) => String(e.className).split(' ').includes('snapshot')),
     'no snapshot section for legacy reports');
   assert.ok(!t.includes('最新事件'), 'report without latest_event must not show one');
@@ -384,14 +384,14 @@ test('可选快照与最新事件：冻结契约字段全部渲染，tool_active
     latest_event: { time: '2026-12-20T08:00:00Z', agent: 'Worker wk-1', kind: 'command' } });
   const card = await mountCard(s, itFor('foo', '12'), rep);
   const t = textOf(card);
-  assert.ok(t.includes('运行快照'), 'snapshot section missing');
-  assert.ok(t.includes('600 秒 / 3600 秒'), 'budget used/limit missing');
-  assert.ok(t.includes('看门狗空闲上限：300 秒'));
+  assert.ok(t.includes('运行状态'), 'snapshot section missing');
+  assert.ok(t.includes('已运行 / 时长上限：10 分钟 / 1 小时'), 'budget used/limit missing');
+  assert.ok(t.includes('无进展自动中止上限：5 分钟'));
   assert.ok(t.includes('执行中') && t.includes('空闲'), 'member state badges missing');
   assert.ok(t.includes('go test'), 'redacted activity summary missing');
-  assert.ok(t.includes('本轮耗时：125 秒'), 'elapsed missing');
-  assert.ok(t.includes('工具执行中（豁免）'), 'tool_active exemption missing');
-  assert.ok(t.includes('余量 180 秒'), 'watchdog remaining 300-120 missing');
+  assert.ok(t.includes('本轮耗时：2 分钟'), 'elapsed missing');
+  assert.ok(t.includes('工具执行中（不计无进展超时）'), 'tool_active exemption missing');
+  assert.ok(t.includes('剩余 3 分钟'), 'watchdog remaining 300-120 missing');
   assert.ok(t.includes('120000 / 200000 字节（60%）'), 'context rotation progress missing');
   assert.ok(t.includes('已轮换 2 次'), 'rotation count missing');
   assert.ok(t.includes('最新事件：') && t.includes('Worker wk-1') && t.includes('command'),
@@ -409,20 +409,21 @@ test('看门狗余量只由 running 且非 tool_active 样本验证；非 runnin
   const byId = (id) => memberCards(card).find((c) => textOf(c).includes(id));
   const w1 = byId('wk-1');
   assert.ok(w1, 'running tool_active member card missing');
-  assert.ok(textOf(w1).includes('本轮耗时：125 秒'));
+  assert.ok(textOf(w1).includes('本轮耗时：2 分钟'));
   assert.ok(textOf(w1).includes('当前活动（脱敏摘要）'), 'only tool_active may say current');
-  assert.ok(textOf(w1).includes('工具执行中（豁免）'));
-  assert.ok(!textOf(w1).includes('余量'), 'tool_active must not claim a watchdog remainder');
+  assert.ok(textOf(w1).includes('工具执行中（不计无进展超时）'));
+  assert.ok(!textOf(w1).includes('余量') && !textOf(w1).includes('剩余'),
+    'tool_active must not claim a watchdog remainder');
   const w2 = byId('wk-2');
   assert.ok(w2, 'running non-tool_active member card missing');
-  assert.ok(textOf(w2).includes('看门狗空闲：120 秒 · 余量 180 秒'),
+  assert.ok(textOf(w2).includes('无进展超时：已无进展 2 分钟 · 剩余 3 分钟'),
     'watchdog remaining is only validated by a running non-tool_active sample');
   assert.ok(textOf(w2).includes('最近活动（脱敏摘要）') && !textOf(w2).includes('当前活动'),
     'without tool_active the activity is only known to be recent');
   const rev = byId('rv-1');
   assert.ok(rev, 'idle member card missing');
   assert.ok(!textOf(rev).includes('本轮耗时'), 'idle members must not show round elapsed');
-  assert.ok(!textOf(rev).includes('余量') && !textOf(rev).includes('看门狗'),
+  assert.ok(!textOf(rev).includes('余量') && !textOf(rev).includes('无进展超时'),
     'idle members must not show a watchdog remainder');
   assert.ok(textOf(rev).includes('最近活动（脱敏摘要）：无'));
   assert.ok(!textOf(rev).includes('最近活动距今'), 'an idle member has no active watchdog clock');
@@ -457,7 +458,29 @@ test('预算暂停态：paused 为 true 时明确显示，成员与豁免照常'
   const card = await mountCard(s, itFor('foo', '12'), report({ snapshot: paused }));
   const t = textOf(card);
   assert.ok(t.includes('已暂停'), 'paused budget state missing');
-  assert.ok(t.includes('600 秒 / 3600 秒'));
+  assert.ok(t.includes('已运行 / 时长上限：10 分钟 / 1 小时'));
+});
+
+test('时长格式化：秒/分/小时按量级换算，不再展示大段纯秒数', async () => {
+  const s = makeSandbox();
+  const snap = { used_seconds: 959, limit_seconds: 14400, paused: false, watchdog_seconds: 1800,
+    rotate_bytes: 0,
+    members: [
+      { id: 'wk-1', role: 'worker', state: 'running', activity: 'go test',
+        elapsed_seconds: 3725, idle_seconds: 30, tool_active: true, context_bytes: 10, rotations: 0 },
+      { id: 'wk-2', role: 'worker', state: 'running', activity: 'x',
+        elapsed_seconds: 3600, idle_seconds: 59, tool_active: false, context_bytes: 10, rotations: 0 },
+    ] };
+  const card = await mountCard(s, itFor('foo', '12'), report({ snapshot: snap }));
+  const t = textOf(card);
+  assert.ok(t.includes('已运行 / 时长上限：15 分钟 / 4 小时'), '959s/14400s must read as minutes/hours');
+  assert.ok(t.includes('无进展自动中止上限：30 分钟'), '1800s must read as minutes');
+  assert.ok(t.includes('本轮耗时：1 小时 2 分钟'), '3725s must read as hours+minutes');
+  assert.ok(t.includes('已空闲 30 秒'), 'tool_active idle stays in seconds');
+  assert.ok(t.includes('本轮耗时：1 小时'), 'exactly 3600s reads as one hour');
+  assert.ok(t.includes('已无进展 59 秒 · 剩余 29 分钟'), 'watchdog margin 1800-59 in minutes');
+  assert.ok(!t.includes('959 秒') && !t.includes('14400 秒') && !t.includes('3725 秒'),
+    'large raw second counts must not appear');
 });
 
 test('无总时长上限：limit_seconds 为 0 时已用时间照常展示，上限显示无上限', async () => {
@@ -466,10 +489,10 @@ test('无总时长上限：limit_seconds 为 0 时已用时间照常展示，上
   unlimited.limit_seconds = 0;
   const card = await mountCard(s, itFor('foo', '12'), report({ snapshot: unlimited }));
   const t = textOf(card);
-  assert.ok(t.includes('600 秒 / 无上限'),
+  assert.ok(t.includes('10 分钟 / 无上限'),
     'unlimited budget must keep used_seconds and show 无上限');
-  assert.ok(!t.includes('/ 0 秒'), 'limit 0 must never render as a 0-second cap');
-  assert.ok(t.includes('本轮耗时：125 秒') && t.includes('go test'),
+  assert.ok(!t.includes('/ 0 '), 'limit 0 must never render as a 0-second cap');
+  assert.ok(t.includes('本轮耗时：2 分钟') && t.includes('go test'),
     'member rendering must be unaffected by an unlimited budget');
 });
 
@@ -654,7 +677,7 @@ test('环境降级：缺少 EventSource 或构造抛出时安静回退到轮询'
   const card0 = await mountCard(s0, itFor('foo', '12'), report({ snapshot: SNAP }));
   const mode0 = modeLineOf(card0);
   assert.ok(mode0 && textOf(mode0).includes('EventSource'), 'missing EventSource must degrade');
-  assert.ok(textOf(card0).includes('运行快照'), 'rendering must still work');
+  assert.ok(textOf(card0).includes('运行状态'), 'rendering must still work');
 
   const s1 = makeSandbox(true);
   s1.esState.throwOnConstruct = true;
@@ -921,8 +944,8 @@ test('全局运行态复用同一快照渲染；teams[].snapshot 畸形仅限本
   await settle();
   const t = textOf(s.registry['status-body']);
   assert.ok(t.includes('foo · #12') && t.includes('租约心跳') && t.includes('剩余 60 秒（续期即刷新）'));
-  assert.ok(t.includes('运行快照'), 'status team card must reuse the shared snapshot renderer');
-  assert.ok(t.includes('600 秒 / 3600 秒') && t.includes('余量 180 秒') && t.includes('已轮换 2 次'));
+  assert.ok(t.includes('运行状态'), 'status team card must reuse the shared snapshot renderer');
+  assert.ok(t.includes('已运行 / 时长上限：10 分钟 / 1 小时') && t.includes('剩余 3 分钟') && t.includes('已轮换 2 次'));
 
   // 非法快照：严格拒绝该快照内容，但只在本卡占位，不拖垮整页与其它卡片。
   const bad = JSON.parse(JSON.stringify(withSnap));
@@ -934,9 +957,9 @@ test('全局运行态复用同一快照渲染；teams[].snapshot 畸形仅限本
   const t2 = textOf(s.registry['status-body']);
   assert.ok(t2.includes('foo · #12') && t2.includes('租约心跳'),
     'team card itself must survive a malformed snapshot');
-  assert.ok(t2.includes('运行快照内容非法，已拒绝展示。'),
+  assert.ok(t2.includes('运行状态内容异常，已拒绝展示。'),
     'malformed snapshot must show the illegal placeholder');
-  assert.ok(!t2.includes('-5') && !t2.includes('600 秒 / 3600 秒'),
+  assert.ok(!t2.includes('-5') && !t2.includes('已运行 / 时长上限'),
     'malformed snapshot content must not render');
   assert.strictEqual(String(s.registry['status-banner'].className), 'banner empty',
     'malformed per-card snapshot must not raise a page error');
@@ -955,8 +978,8 @@ test('无快照旧数据在运行态正常显示（快照可选，不缺席即�
   await settle();
   const t = textOf(s.registry['status-body']);
   assert.ok(t.includes('old · #7') && t.includes('租约心跳') && t.includes('剩余 30 秒（续期即刷新）'));
-  assert.ok(!t.includes('预算（已用 / 上限）'), 'legacy team must not show a snapshot');
-  assert.ok(t.includes('当前运行尚未上报运行快照'), 'legacy team must show the empty placeholder');
+  assert.ok(!t.includes('已运行 / 时长上限'), 'legacy team must not show a snapshot');
+  assert.ok(t.includes('当前运行尚未上报运行状态'), 'legacy team must show the empty placeholder');
   assert.strictEqual(String(s.registry['status-banner'].className), 'banner empty');
 });
 
@@ -1456,7 +1479,7 @@ test('复盘指标：完整 recap 全量中文渲染，零显示为 0，毫秒�
     t.includes('Worker 0 毫秒') && t.includes('Reviewer 3.4 秒'),
     'phase_ms must render per role, human-readable, zeros included');
   assert.ok(t.includes('模型轮次：3 次'));
-  assert.ok(t.includes('看门狗终止：0 次'), 'zero must show as 0, never as unknown');
+  assert.ok(t.includes('无进展自动中止：0 次'), 'zero must show as 0, never as unknown');
   assert.ok(t.includes('上下文轮换：2 次'));
   assert.ok(t.includes('熔断：1 次'));
   assert.ok(t.includes('合并队列当前连续失败：0 次'), 'queue_drifts is the current failure streak');
@@ -1479,7 +1502,7 @@ test('复盘指标：缺失、null、负数与非安全整数按未知显示；�
   const t2 = textOf(card2);
   assert.ok(t2.includes('Lead 未知') && t2.includes('Worker 未知') && t2.includes('Reviewer 未知'));
   assert.ok(t2.includes('模型轮次：2 次'), 'present numbers still render');
-  assert.ok(t2.includes('看门狗终止：未知') && t2.includes('上下文轮换：未知') &&
+  assert.ok(t2.includes('无进展自动中止：未知') && t2.includes('上下文轮换：未知') &&
     t2.includes('熔断：未知') && t2.includes('合并队列当前连续失败：未知'),
     'missing, negative and non-safe-integer metrics are unknown, never zero');
 
