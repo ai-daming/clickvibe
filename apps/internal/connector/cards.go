@@ -405,8 +405,26 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 	fail := func(title, body string) {
 		h.updateCard(b, msgID, eventID, cardResult{title: title, body: body + " " + cardGuidance, color: "red"})
 	}
+	// The card entry supplies its authenticated actor/message provenance;
+	// refusals before desk.Act are still one manual operation and are
+	// persisted through the Server's optional AuditRecorder.
+	cardAction := func() protocol.Action {
+		req := "card-" + eventID
+		if b.Action == "approve" {
+			req = msgID
+		}
+		return protocol.Action{Project: b.Project, Issue: b.Issue, Action: b.Action, Text: text,
+			Head: b.Head, Digest: b.Digest, RequestID: req, MessageID: msgID,
+			Source: "feishu", Actor: "feishu:" + openID}
+	}
+	auditRefuse := func(reason, effect string) {
+		a := cardAction()
+		recordManualAudit(ctx, h.eng.desk, manualAuditEvent(a, "rejected", reason, effect), h.eng.secrets, h.eng.logf)
+	}
 	item, err := h.eng.desk.Item(ctx, b.Project, b.Issue)
 	if err != nil {
+		a := cardAction()
+		recordManualAudit(ctx, h.eng.desk, manualAuditEvent(a, "failed", errMessage(err, h.eng.secrets), "读取工单失败，操作未执行"), h.eng.secrets, h.eng.logf)
 		fail("#"+b.Issue+" 操作未执行", "读取工单失败，"+errMessage(err, h.secrets))
 		return
 	}
@@ -415,10 +433,15 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 	// at write time. It applies even on a closed issue — the honest refusal.
 	if b.Action == "adopt_body" || b.Action == "reject_body" {
 		if item.Proposal == nil || item.Proposal.ID == "" || item.Proposal.ID != b.Digest {
+			effect := "当前没有待确认提案"
+			if item.Proposal != nil && item.Proposal.ID != "" {
+				effect = "当前提案 " + item.Proposal.ID
+			}
+			auditRefuse("提案已处理或有更新，请使用最新卡片。", effect)
 			fail("#"+b.Issue+" 操作未执行", "提案已处理或有更新，请使用最新卡片。")
 			return
 		}
-		a := protocol.Action{Project: b.Project, Issue: b.Issue, RequestID: "card-" + eventID, Action: b.Action, Digest: b.Digest}
+		a := cardAction()
 		if actErr := h.eng.desk.Act(ctx, a); actErr != nil {
 			fail("#"+b.Issue+" 操作失败", errMessage(causef("操作", h.eng.secrets, actErr), h.secrets))
 			return
@@ -431,26 +454,30 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 		return
 	}
 	if item.Issue.Closed {
+		auditRefuse("工单已关闭。", "操作未执行，工单已关闭")
 		fail("#"+b.Issue+" 操作未执行", "工单已关闭。")
 		return
 	}
 	if item.Status != b.Status {
+		auditRefuse("工单当前为"+statusText(item.Status)+"，请通过最新状态对应的入口操作。", "当前状态 "+item.Status+"；操作未执行")
 		fail("#"+b.Issue+" 操作未执行", "工单当前为"+statusText(item.Status)+"，请通过最新状态对应的入口操作。")
 		return
 	}
-	a := protocol.Action{Project: b.Project, Issue: b.Issue, RequestID: "card-" + eventID, ExpectedStatus: b.Status, Action: b.Action, Text: text}
+	a := cardAction()
+	a.ExpectedStatus = b.Status
 	// An approval candidate is acted on only at the exact signed head, for
 	// both the approve and the rework reply; older candidates carry no head.
 	if b.Status == "approval" {
 		if checkCandidate(item) != nil || item.PR.Head != b.Head {
+			effect := "当前没有可审批候选"
+			if item.PR.Head != "" {
+				effect = "当前候选 " + item.PR.Head
+			}
+			auditRefuse("候选已更新，请以最新卡片或 Web 工单操作为准。", effect)
 			fail("#"+b.Issue+" 操作未执行", "候选已更新，请以最新卡片或 Web 工单操作为准。")
 			return
 		}
 		a.Head = b.Head
-	}
-	if b.Action == "approve" {
-		// The same approval can finish after CI, even across a restart.
-		a.RequestID = msgID
 	}
 	actErr := h.eng.Act(ctx, a)
 	if b.Action == "approve" {
