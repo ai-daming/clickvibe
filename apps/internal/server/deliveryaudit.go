@@ -53,8 +53,10 @@ const (
 	attemptWaiting = "waiting"
 	// paused names the exhausted wait that stopped for a human.
 	attemptPaused = "paused"
-	// noted names a state change without an external write: a lane park,
-	// a notification emission, the final delivery result.
+	// noted names a state change without an external write of the
+	// delivery chain itself: a lane park, a notification emission or the
+	// settlement of its channel callback (whose platform outcome the
+	// channel's own audit carries), the final delivery result.
 	attemptNoted = "noted"
 )
 

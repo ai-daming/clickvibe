@@ -1139,7 +1139,12 @@ func (s *Server) finishNotice(ctx context.Context, pr p.Project, i p.Issue, d *d
 			if d.FinishNotice != notice {
 				return nil
 			}
-			s.auditDelivery(pr, i, d, "notify", attemptConfirmed, "完成通知已送达（请求 "+notice+"）", notice)
+			// The callback's return proves only that the subscriber's handler
+			// finished — never that the send reached the platform. The record
+			// states exactly that; the platform's accept, refusal or unknown
+			// receipt lives in the channel's own audit under the same request
+			// id, never as a confirmed delivery here.
+			s.auditDelivery(pr, i, d, "notify", attemptNoted, "完成通知回调结束（请求 "+notice+"）：平台受理以渠道审计为准", notice)
 			d.FinishNotice = ""
 			return d.save(ctx, pr, i.ID)
 		case <-timer.C:
@@ -1173,8 +1178,11 @@ func (s *Server) clearFinishNotice(project, issue, notice, key string, unmark fu
 	if d.FinishNotice != notice {
 		return
 	}
+	// The callback's return proves only that the subscriber's handler
+	// finished — never that the send reached the platform; the platform
+	// receipt lives in the channel's own audit under the same request id.
 	notifyD := d
-	s.auditDelivery(pr, p.Issue{ID: issue}, &notifyD, "notify", attemptConfirmed, "完成通知已送达（请求 "+notice+"）", notice)
+	s.auditDelivery(pr, p.Issue{ID: issue}, &notifyD, "notify", attemptNoted, "完成通知回调结束（请求 "+notice+"）：平台受理以渠道审计为准", notice)
 	d.FinishNotice = ""
 	if err := d.save(ctx, pr, issue); err != nil {
 		slog.Error("clear finish notice", "project", project, "issue", issue, "err", Safe(err))

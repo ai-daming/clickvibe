@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -240,6 +241,79 @@ func TestDeliveryAuditWaitRecordsNoWrites(t *testing.T) {
 	}
 	if !strings.Contains(wait.Text, "自动退避") {
 		t.Fatalf("the wait record names the retry schedule: %q", wait.Text)
+	}
+}
+
+// The completion-notice audit never overstates what the Server knows: a
+// subscriber callback's return proves only that the handler finished — a
+// send that fails silently still records exactly that settlement, never a
+// confirmed delivery. The fast synchronous settle and the deferred
+// asynchronous clear derive the same event id, so the same fact writes
+// once, and the owed identifier still clears (#624 behaviour unchanged).
+func TestDeliveryAuditNoticeCallbackEndIsNotADelivery(t *testing.T) {
+	t.Parallel()
+	s, _, pr, _ := setup(t, false)
+	ctx := t.Context()
+	iss := p.Issue{ID: "aud-notify"}
+	notice := hash(pr.Name+"/"+iss.ID, "finish")
+	d := &decision{Delivery: &delivery{
+		PR:     p.PR{Head: "head1", Branch: "b", Base: "base"},
+		Review: p.Review{Round: 1},
+	}, FinishNotice: notice}
+	// A channel whose send fails silently: the callback returns without
+	// ever delivering to any platform.
+	s.OnIssueMessage(func(it p.Item, c p.Comment) {})
+	if err := s.finishNotice(ctx, pr, iss, d); err != nil {
+		t.Fatal(err)
+	}
+	es := deliveryAuditEvents(t, s, pr, iss.ID)
+	if findAudit(es, "notify/confirmed") != nil {
+		t.Fatalf("a returned callback is never a confirmed delivery: %+v", es)
+	}
+	end := findAudit(es, "notify/noted")
+	if end == nil || !strings.Contains(end.Text, "回调结束") || strings.Contains(end.Text, "已送达") {
+		t.Fatalf("the settlement must record the callback end, not a delivery: %+v", es)
+	}
+	if end.Audit == nil || end.Audit.RequestID != notice {
+		t.Fatalf("the settlement ties to the stable notice id: %+v", end)
+	}
+	if d.FinishNotice != "" {
+		t.Fatalf("the settled identifier still clears: %+v", d)
+	}
+
+	// The deferred settle records the same fact under the same id: a slow
+	// callback blocked past the grace and released later writes no second
+	// record and still clears the owed identifier.
+	release := make(chan struct{})
+	blocked := make(chan struct{})
+	s.OnIssueMessage(func(it p.Item, c p.Comment) {
+		close(blocked)
+		<-release
+	})
+	d2 := &decision{Delivery: d.Delivery, FinishNotice: notice}
+	if err := s.finishNotice(ctx, pr, iss, d2); err != nil {
+		t.Fatal(err)
+	}
+	<-blocked
+	if d2.FinishNotice != notice {
+		t.Fatalf("the deferred notice stays owed while the callback runs: %+v", d2)
+	}
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for readDecisionOr(t, ctx, pr, iss.ID).FinishNotice != "" {
+		if time.Now().After(deadline) {
+			t.Fatal("the deferred clear never settled the owed identifier")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	es = deliveryAuditEvents(t, s, pr, iss.ID)
+	if n := countAudit(es, "notify/noted"); n != 1 {
+		t.Fatalf("the settlement is one deduplicated fact, got %d: %+v", n, es)
+	}
+	// The replayed emission under the same stable notice id stays the
+	// same single attempt fact: no duplicate records anywhere.
+	if n := countAudit(es, "notify/attempt"); n != 1 {
+		t.Fatalf("the replayed emission dedupes to one attempt record, got %d: %+v", n, es)
 	}
 }
 
