@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -301,25 +302,180 @@ func TestFeishuIntakePatchFailureDegrades(t *testing.T) {
 		t.Fatalf("diagnostics must be redacted: %s", out)
 	}
 
-	// The terminal fold is a state change: attempted once on the same card,
-	// its own failure is logged but never produces a second card.
+	// The terminal fold is a state change: attempted on the same card with
+	// a bounded retry (default three attempts), each failure logged redacted;
+	// it never produces a second card and never interrupts the round.
+	it.hub.foldBackoff = time.Millisecond
 	it.update(c, RoundState{Seq: 1, State: RoundFailed, Error: "上游失败"})
-	fold := it.waitReq()
-	if fold.kind != "patch" || fold.id != "om_prog_1" {
-		t.Fatalf("terminal fold must retry the same card, got %s %s", fold.kind, fold.id)
-	}
-	card := intakeCardOf(t, fold)
-	header, _ := card["header"].(map[string]any)
-	if header["template"] != "red" {
-		t.Fatalf("failed fold must be red, got %v", header["template"])
+	for i := 0; i < 1+it.hub.foldRetries; i++ {
+		fold := it.waitReq()
+		if fold.kind != "patch" || fold.id != "om_prog_1" {
+			t.Fatalf("terminal fold must retry the same card, got %s %s", fold.kind, fold.id)
+		}
+		card := intakeCardOf(t, fold)
+		header, _ := card["header"].(map[string]any)
+		if header["template"] != "red" {
+			t.Fatalf("failed fold must be red, got %v", header["template"])
+		}
 	}
 	it.waitQuiet(300 * time.Millisecond)
+	if got := it.feishu.patches.Load(); got != int64(2+it.hub.foldRetries) {
+		t.Fatalf("terminal fold recovery must stay bounded, got %d patches", got)
+	}
+	if out := logs.String(); strings.Count(out, "终态卡片更新未确认") != 1 {
+		t.Fatalf("exhausted fold retries keep one bounded diagnostic: %s", out)
+	}
 	if got := it.feishu.posts.Load(); got != 1 {
 		t.Fatalf("failures must never produce a second card, got %d posts", got)
 	}
 }
 
-// ---- an unknown first-send outcome never duplicates the card ----
+// ---- throttle: the window's end flushes the latest merged action ----
+
+func TestFeishuIntakeThrottleFlushesAfterWindowWithoutNewEvents(t *testing.T) {
+	it := newIntakeTest(t, "", nil)
+	it.hub.intakeThrottle = 200 * time.Millisecond
+	c := it.bindConv("oc1", "om_r1", "ou_a")
+
+	it.update(c, RoundState{Seq: 1, State: RoundRunning})
+	if r := it.waitReq(); r.kind != "post" {
+		t.Fatalf("first update must post, got %s", r.kind)
+	}
+	// Two steps land inside the window and are merged; no further event ever
+	// arrives. The window's end still flushes the latest action in place.
+	it.update(c, RoundState{Seq: 1, State: RoundRunning, Events: []RoundEvent{
+		{Seq: 1, Phase: roundPhaseReadFile, Summary: "读取代码文件"}}})
+	it.update(c, RoundState{Seq: 1, State: RoundRunning, Events: []RoundEvent{
+		{Seq: 1, Phase: roundPhaseReadFile, Summary: "读取代码文件"},
+		{Seq: 2, Phase: roundPhaseSearch, Summary: "搜索代码内容"}}})
+	flush := it.waitReq()
+	if flush.kind != "patch" || flush.id != "om_prog_1" {
+		t.Fatalf("window's end must flush the merged action in place, got %s %s", flush.kind, flush.id)
+	}
+	if text := cardText(t, intakeCardOf(t, flush)); !strings.Contains(text, "查看代码：搜索代码内容") {
+		t.Fatalf("flush must carry the latest merged action, got %s", text)
+	}
+	it.waitQuiet(500 * time.Millisecond) // the flush fires exactly once
+}
+
+// ---- the terminal fold is ordered against the scheduled flush ----
+
+func TestFeishuIntakeFlushYieldsToTerminalFold(t *testing.T) {
+	it := newIntakeTest(t, "", nil)
+	it.hub.intakeThrottle = 400 * time.Millisecond
+	c := it.bindConv("oc1", "om_r1", "ou_a")
+
+	it.update(c, RoundState{Seq: 1, State: RoundRunning})
+	it.waitReq()
+	it.update(c, RoundState{Seq: 1, State: RoundRunning, Events: []RoundEvent{
+		{Seq: 1, Phase: roundPhaseReadFile, Summary: "读取代码文件"}}})
+	// The fold renders before the armed flush may fire: it must be the last
+	// state on the card, and the flush must be dropped, never patched after.
+	it.update(c, RoundState{Seq: 1, State: RoundDone, Events: []RoundEvent{
+		{Seq: 2, Phase: roundPhaseOrganize, Summary: "整理需求草稿"}}})
+	fold := it.waitReq()
+	if fold.kind != "patch" {
+		t.Fatalf("fold must patch, got %s", fold.kind)
+	}
+	header, _ := intakeCardOf(t, fold)["header"].(map[string]any)
+	if header["template"] != "green" {
+		t.Fatalf("fold must be green, got %v", header["template"])
+	}
+	it.waitQuiet(800 * time.Millisecond) // the dropped flush never patches
+	if got := it.feishu.patches.Load(); got != 1 {
+		t.Fatalf("the fold must be the only and last patch, got %d", got)
+	}
+}
+
+// ---- a flush armed by one round never reaches a later round's card ----
+
+func TestFeishuIntakeFlushIsolatedAcrossRounds(t *testing.T) {
+	it := newIntakeTest(t, "", nil)
+	it.hub.intakeThrottle = 400 * time.Millisecond
+	c := it.bindConv("oc1", "om_r1", "ou_a")
+
+	it.update(c, RoundState{Seq: 1, State: RoundRunning})
+	it.waitReq()
+	it.update(c, RoundState{Seq: 1, State: RoundRunning, Events: []RoundEvent{
+		{Seq: 1, Phase: roundPhaseReadFile, Summary: "读取代码文件"}}})
+	// Round 2 opens while round 1's flush is still armed: the new round gets
+	// its own fresh card and the stale flush must never patch either card.
+	it.clock.Add(10 * time.Second)
+	it.update(c, RoundState{Seq: 2, State: RoundRunning})
+	r := it.waitReq()
+	if r.kind != "post" {
+		t.Fatalf("round 2 must post its own card, got %s", r.kind)
+	}
+	it.waitQuiet(800 * time.Millisecond)
+	if got := it.feishu.posts.Load(); got != 2 {
+		t.Fatalf("two rounds, two cards, got %d posts", got)
+	}
+	if got := it.feishu.patches.Load(); got != 0 {
+		t.Fatalf("a stale flush must never patch a later round, got %d patches", got)
+	}
+}
+
+// ---- a temporary terminal fold failure recovers in place ----
+
+func TestFeishuIntakeFoldTransientFailureRecovers(t *testing.T) {
+	it := newIntakeTest(t, "", nil)
+	c := it.bindConv("oc1", "om_r1", "ou_a")
+	logs := captureProgressLogs(t)
+	it.hub.foldBackoff = time.Millisecond
+
+	it.update(c, RoundState{Seq: 1, State: RoundRunning})
+	it.waitReq()
+	it.feishu.mu.Lock()
+	var once atomic.Bool
+	it.feishu.patchHook = func() (int, int) {
+		if once.CompareAndSwap(false, true) {
+			return http.StatusTooManyRequests, 99991672 // rate limited once
+		}
+		return http.StatusOK, 0
+	}
+	it.feishu.mu.Unlock()
+
+	it.update(c, RoundState{Seq: 1, State: RoundDone, Events: []RoundEvent{
+		{Seq: 1, Phase: roundPhaseOrganize, Summary: "整理需求草稿"}}})
+	first := it.waitReq()
+	retry := it.waitReq()
+	for _, r := range []progressReq{first, retry} {
+		if r.kind != "patch" || r.id != "om_prog_1" {
+			t.Fatalf("fold recovery must stay on the same card, got %s %s", r.kind, r.id)
+		}
+	}
+	header, _ := intakeCardOf(t, retry)["header"].(map[string]any)
+	if header["template"] != "green" {
+		t.Fatalf("the retried fold must render the terminal state, got %v", header["template"])
+	}
+	it.waitQuiet(300 * time.Millisecond)
+	if out := logs.String(); strings.Contains(out, "s3cret-app") || strings.Contains(out, "tok-fs-prog") {
+		t.Fatalf("diagnostics must be redacted: %s", out)
+	}
+}
+
+// ---- the folded card stays collapsed and carries no buttons ----
+
+func TestFeishuIntakeFoldedCardCollapsedWithoutButtons(t *testing.T) {
+	it := newIntakeTest(t, "", nil)
+	c := it.bindConv("oc1", "om_r1", "ou_a")
+
+	it.update(c, RoundState{Seq: 1, State: RoundRunning})
+	it.waitReq()
+	it.update(c, RoundState{Seq: 1, State: RoundDone, Events: []RoundEvent{
+		{Seq: 1, Phase: roundPhaseOrganize, Summary: "整理需求草稿"}}})
+	card := intakeCardOf(t, it.waitReq())
+	if text := cardText(t, card); strings.Contains(text, "button") {
+		t.Fatalf("the progress card never carries buttons, even folded: %s", text)
+	}
+	body, _ := card["body"].(map[string]any)
+	for _, el := range body["elements"].([]any) {
+		m, _ := el.(map[string]any)
+		if m["tag"] == "collapsible_panel" && m["expanded"] != false {
+			t.Fatalf("the record must stay collapsed by default: %v", m["expanded"])
+		}
+	}
+}
 
 func TestFeishuIntakeFirstSendFailureNeverReposts(t *testing.T) {
 	it := newIntakeTest(t, "", nil)

@@ -92,12 +92,17 @@ type conversation struct {
 	// rendered event number (unchanged-content skip), intakeAt the last
 	// patch time (throttle) and intakeFailed a same-round patch-failure
 	// suppression until a state change.
-	intakeSeq    int64         `json:"-"`
-	intakeLast   int           `json:"-"`
-	intakeAt     time.Time     `json:"-"`
-	intakeFailed bool          `json:"-"`
-	busy         bool          `json:"-"`
-	confirming   chan struct{} `json:"-"`
+	intakeSeq    int64     `json:"-"`
+	intakeLast   int       `json:"-"`
+	intakeAt     time.Time `json:"-"`
+	intakeFailed bool      `json:"-"`
+	// intakePending is the merged latest action awaiting the end of the
+	// throttle window; intakeTimer fires its one flush. Both runtime-only
+	// and per-round: the fold and a new round drop them.
+	intakePending *RoundState   `json:"-"`
+	intakeTimer   *time.Timer   `json:"-"`
+	busy          bool          `json:"-"`
+	confirming    chan struct{} `json:"-"`
 	// roundDone closes when the in-flight analysis round finishes
 	// (runtime-only); queued messages wait on it before running their own round.
 	roundDone chan struct{} `json:"-"`

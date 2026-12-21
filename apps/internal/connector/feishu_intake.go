@@ -17,11 +17,13 @@ import (
 // final reply still travels the ordinary reliable reply path.
 
 const (
-	fsIntakeThrottle   = 3 * time.Second // minimum spacing for in-round progress patches
-	fsIntakeSentinel   = "-"             // persisted before the first POST; a restart can never repost
-	fsIntakeRecordMax  = 20              // rendered steps in the expandable record; older collapse into a line
-	fsIntakePhaseRunes = 64              // one bounded phase label
-	fsIntakeErrorRunes = 400             // one bounded failure line
+	fsIntakeThrottle    = 3 * time.Second // minimum spacing for in-round progress patches
+	fsIntakeSentinel    = "-"             // persisted before the first POST; a restart can never repost
+	fsIntakeRecordMax   = 20              // rendered steps in the expandable record; older collapse into a line
+	fsIntakePhaseRunes  = 64              // one bounded phase label
+	fsIntakeErrorRunes  = 400             // one bounded failure line
+	fsIntakeFoldRetries = 2               // extra attempts after the first terminal fold patch fails
+	fsIntakeFoldBackoff = 1 * time.Second // first backoff before a terminal fold retry; doubles per attempt
 )
 
 // intakePhaseLabel folds the engine's fixed safe phases into the few coarse
@@ -53,6 +55,13 @@ func intakeLabel(phase string) string {
 // one. It never holds eng.mu across a network request and never retries on
 // its own.
 func (h *feishuHub) onRoundUpdate(convID string, rs RoundState) {
+	// Every intake card write — scheduled flush, in-round patch or terminal
+	// fold — runs wholly under intakeMu, check and network alike, so a flush
+	// that already fired can never render after the terminal fold and the
+	// fold always ends up as the card's last state.
+	h.intakeMu.Lock()
+	defer h.intakeMu.Unlock()
+
 	h.eng.mu.Lock()
 	c := h.eng.st.st.Convs[convID]
 	if c == nil || c.Kind != "feishu" || c.Root == "" {
@@ -63,7 +72,10 @@ func (h *feishuHub) onRoundUpdate(convID string, rs RoundState) {
 	}
 	now := h.eng.st.now()
 	if c.intakeSeq != rs.Seq {
-		// A new round gets its own card: reset the in-place bookkeeping.
+		// A new round gets its own card: reset the in-place bookkeeping and
+		// drop the previous round's pending flush — it must never patch a
+		// stale round's content into the new card.
+		h.stopIntakeLocked(c)
 		c.intakeSeq = rs.Seq
 		c.IntakeCardID = ""
 		c.intakeAt, c.intakeLast, c.intakeFailed = time.Time{}, 0, false
@@ -78,16 +90,28 @@ func (h *feishuHub) onRoundUpdate(convID string, rs RoundState) {
 	}
 	if cardID != "" && !terminal {
 		unchanged := c.intakeLast == roundLastN(rs)
-		if c.intakeFailed || unchanged || now.Sub(c.intakeAt) < fsIntakeThrottle {
+		switch {
+		case c.intakeFailed || unchanged:
 			// A failed patch suppresses same-round retries until the state
-			// changes; unchanged content and a high-frequency event inside
-			// the throttle window are merged (the terminal fold always
-			// renders the full record, so nothing is lost).
+			// changes; unchanged content has nothing new to render. The
+			// terminal fold always renders the full record, so nothing is
+			// lost.
+			h.eng.mu.Unlock()
+			return
+		case now.Sub(c.intakeAt) < h.intakeThrottle:
+			// High-frequency event inside the throttle window: merge now and
+			// schedule one flush at the window's end, so the latest action is
+			// still patched even when no further event ever arrives.
+			h.scheduleIntakeLocked(c, rs)
 			h.eng.mu.Unlock()
 			return
 		}
 	}
-	cid, root := c.ID, c.Root
+	// Whatever is pending is superseded: a plain patch renders newer
+	// content, and the terminal fold is the card's final state — any armed
+	// flush of this round is dropped here, never after it.
+	h.stopIntakeLocked(c)
+	cid, root, cardID := c.ID, c.Root, c.IntakeCardID
 	if cardID == "" {
 		// Persist the reserved sentinel before any network: from now on a
 		// restart, an unknown outcome or a bad message id can never produce
@@ -130,12 +154,97 @@ func (h *feishuHub) onRoundUpdate(convID string, rs RoundState) {
 		}
 		return
 	}
+	if terminal {
+		h.foldIntake(ctx, cid, cardID, rs, now)
+		return
+	}
 	if err := h.cli.patchCard(ctx, cardID, intakeCard(rs)); err != nil {
 		log.Printf("intake: feishu 进展卡片更新未确认: %s", errMessage(err, h.secrets))
 		h.markIntake(cid, now, roundLastN(rs), true)
 		return
 	}
 	h.markIntake(cid, now, roundLastN(rs), false)
+}
+
+// foldIntake renders the terminal state on the existing card with a bounded
+// retry. Every attempt writes the same terminal body, so patchCard is
+// idempotent here and a retry converges even when one attempt's outcome is
+// unknown; past the bound the fold stays failed, one bounded single-line
+// diagnostic is kept, and the round's final reply still travels the ordinary
+// reliable reply path.
+func (h *feishuHub) foldIntake(ctx context.Context, cid, cardID string, rs RoundState, at time.Time) {
+	var err error
+	for attempt := 0; attempt <= h.foldRetries; attempt++ {
+		if attempt > 0 {
+			time.Sleep(h.foldBackoff << (attempt - 1))
+		}
+		actx, cancel := context.WithTimeout(ctx, fsNoticeTimeout)
+		err = h.cli.patchCard(actx, cardID, intakeCard(rs))
+		cancel()
+		if err == nil {
+			h.markIntake(cid, at, roundLastN(rs), false)
+			return
+		}
+	}
+	log.Printf("intake: feishu 终态卡片更新未确认: %s", errMessage(err, h.secrets))
+}
+
+// scheduleIntakeLocked arms the one flush timer of the current round. Caller
+// holds intakeMu and eng.mu. The pending snapshot replaces any earlier one,
+// and the timer is re-armed at the window's end, so exactly the latest
+// merged action is flushed once — even with no further events.
+func (h *feishuHub) scheduleIntakeLocked(c *conversation, rs RoundState) {
+	if c.intakeTimer != nil {
+		c.intakeTimer.Stop()
+	}
+	snap := rs.snapshot()
+	c.intakePending = &snap
+	cid, seq := c.ID, c.intakeSeq
+	delay := h.intakeThrottle - h.eng.st.now().Sub(c.intakeAt)
+	if delay <= 0 {
+		delay = time.Millisecond
+	}
+	c.intakeTimer = time.AfterFunc(delay, func() { h.flushIntake(cid, seq) })
+}
+
+// flushIntake is the scheduled end-of-window flush. It patches the latest
+// merged action onto the same card — only while the round it was armed for
+// is still the current one, still running, and its fold has not rendered:
+// every check and the network step itself sit under intakeMu, so the terminal
+// fold is ordered against it and a later round is never touched.
+func (h *feishuHub) flushIntake(cid string, seq int64) {
+	h.intakeMu.Lock()
+	defer h.intakeMu.Unlock()
+	h.eng.mu.Lock()
+	c := h.eng.st.st.Convs[cid]
+	if c == nil || c.intakeSeq != seq || c.IntakeCardID == "" || c.IntakeCardID == fsIntakeSentinel ||
+		c.intakeFailed || c.intakePending == nil {
+		// The round moved on (folded, patched, failed or superseded) between
+		// arming and firing: nothing is owed anymore.
+		h.eng.mu.Unlock()
+		return
+	}
+	rs, at := *c.intakePending, h.eng.st.now()
+	cardID := c.IntakeCardID
+	c.intakePending, c.intakeTimer = nil, nil
+	h.eng.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
+	defer cancel()
+	if err := h.cli.patchCard(ctx, cardID, intakeCard(rs)); err != nil {
+		log.Printf("intake: feishu 进展卡片补发未确认: %s", errMessage(err, h.secrets))
+		h.markIntake(cid, at, roundLastN(rs), true)
+		return
+	}
+	h.markIntake(cid, at, roundLastN(rs), false)
+}
+
+// stopIntakeLocked drops the current round's pending flush. Caller holds
+// intakeMu and eng.mu.
+func (h *feishuHub) stopIntakeLocked(c *conversation) {
+	if c.intakeTimer != nil {
+		c.intakeTimer.Stop()
+	}
+	c.intakeTimer, c.intakePending = nil, nil
 }
 
 // markIntake records one attempt's outcome on the conversation. intakeLast
