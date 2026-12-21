@@ -24,6 +24,8 @@ const fsDoneEmoji = "DONE"
 // arm step, and the network step runs outside every lock within one
 // bounded timeout.
 func (h *feishuHub) markDone(root, issue string) {
+	base := auditFact{Project: h.cfg.Project, Issue: issue, Entry: auditEntryReaction,
+		RequestID: "done:" + issue, MessageID: root, Effect: "emoji=" + fsDoneEmoji}
 	h.eng.mu.Lock()
 	conv := h.cardConvLocked("", root, h.cfg.Project, issue)
 	if conv == nil {
@@ -31,11 +33,17 @@ func (h *feishuHub) markDone(root, issue string) {
 		// The topic was bound when the completion reply landed; a missing
 		// record now means the store lost the binding. One redacted line,
 		// no retry: a reaction without a bound topic is not guessable.
+		f := base
+		f.Outcome, f.Reason = auditRejected, "已绑定话题根缺失绑定记录"
+		h.audit(f)
 		h.logf("intake: feishu 完成 reaction 已绑定话题根缺失绑定记录，跳过: root=%s", root)
 		return
 	}
 	if conv.DoneMarked != "" {
 		h.eng.mu.Unlock()
+		f := base
+		f.Outcome, f.Reason = auditDedup, "done_reaction_already_armed"
+		h.audit(f)
 		return
 	}
 	conv.DoneMarked = fsProgressSentinel
@@ -44,6 +52,9 @@ func (h *feishuHub) markDone(root, issue string) {
 		// again once persistence recovers.
 		conv.DoneMarked = ""
 		h.eng.mu.Unlock()
+		f := base
+		f.Outcome, f.Reason = auditFailed, errMessage(err, h.secrets)
+		h.audit(f)
 		h.logf("intake: feishu 完成 reaction 未持久化，本次取消: %s", errMessage(err, h.secrets))
 		return
 	}
@@ -54,6 +65,17 @@ func (h *feishuHub) markDone(root, issue string) {
 	if err := h.cli.react(ctx, "feishu 完成 reaction", root, fsDoneEmoji); err != nil {
 		// The marker stays armed: one attempt ever, even across restarts —
 		// an unknown outcome must never produce a duplicate reaction.
+		f := base
+		f.Outcome = auditFailed
+		if fsOutcomeUnknown(err) {
+			f.Outcome = auditUnconfirmed
+		}
+		f.Reason = errMessage(err, h.secrets)
+		h.audit(f)
 		h.logf("intake: feishu 完成 reaction 未确认: %s", errMessage(err, h.secrets))
+		return
 	}
+	f := base
+	f.Outcome = auditSent
+	h.audit(f)
 }

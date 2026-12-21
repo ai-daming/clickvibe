@@ -34,7 +34,16 @@ func (d *auditDesk) RecordAudit(_ context.Context, e protocol.Event) error {
 func (d *auditDesk) auditEvents() []protocol.Event {
 	d.amu.Lock()
 	defer d.amu.Unlock()
-	return append([]protocol.Event(nil), d.audits...)
+	// These tests assert one manual-operation audit event per action; the
+	// connector's own channel receipt events (Role=connector) are asserted
+	// separately in audit_test.go and never replace a human audit record.
+	out := make([]protocol.Event, 0, len(d.audits))
+	for _, e := range d.audits {
+		if e.Role == "human" && e.Agent == "operator" {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 func (d *auditDesk) actSnapshot() []protocol.Action {
