@@ -83,7 +83,7 @@ func TestJournalLaunchHandoffByteExact(t *testing.T) {
 	state, body := fakeState(t, "codex")
 	j := &durableJournal{t: tm}
 
-	if err := j.SpoolNative(ident(1, 1), state, CLIJournalRoots([]string{"codex"})); err != nil {
+	if err := j.SpoolNative(ident(1, 1), []string{"codex"}, state, nil); err != nil {
 		t.Fatalf("native spool: %v", err)
 	}
 	rec := LaunchRecord{
@@ -109,7 +109,7 @@ func TestJournalLaunchHandoffByteExact(t *testing.T) {
 	if originals != len(js.Files) {
 		t.Fatalf("original events=%d, recorded files=%d", originals, len(js.Files))
 	}
-	if len(js.Files) != 5 || len(js.Gaps) != 0 { // meta + 3 bodies + 1 native file
+	if len(js.Files) != 6 || len(js.Gaps) != 0 { // meta + 3 bodies + 1 native file + evidence.json
 		t.Fatalf("summary files=%d gaps=%v", len(js.Files), js.Gaps)
 	}
 	// Every recorded file is readable back from the original store
@@ -127,7 +127,7 @@ func TestJournalLaunchHandoffByteExact(t *testing.T) {
 	}
 	// And the native transcript survived the private directory's removal,
 	// byte-exact, reachable under its digest.
-	native := "sessions/2026/rollout-1.jsonl"
+	native := nativeSpoolPrefix + "/sessions/2026/rollout-1.jsonl"
 	var nativeDigest string
 	for _, en := range js.Files {
 		if en.Rel == native {
@@ -153,7 +153,7 @@ func TestJournalReplayNeverDoubleLogs(t *testing.T) {
 		Input: "prompt", RawStdout: "out", FinalText: "done", Outcome: LaunchOK,
 		StartedAt: time.Now(), EndedAt: time.Now(),
 	}
-	if err := j.SpoolNative(ident(2, 1), state, CLIJournalRoots([]string{"pi"})); err != nil {
+	if err := j.SpoolNative(ident(2, 1), []string{"pi"}, state, nil); err != nil {
 		t.Fatal(err)
 	}
 	j.Record(rec)
@@ -162,7 +162,7 @@ func TestJournalReplayNeverDoubleLogs(t *testing.T) {
 	// the same record re-runs SpoolNative and Record exactly as a restart
 	// would — and every journal event must carry exactly its standing ID,
 	// so the Server's same-ID dedupe counts it once.
-	if err := j.SpoolNative(ident(2, 1), state, CLIJournalRoots([]string{"pi"})); err != nil {
+	if err := j.SpoolNative(ident(2, 1), []string{"pi"}, state, nil); err != nil {
 		t.Fatal(err)
 	}
 	j.Record(rec)
@@ -272,7 +272,7 @@ func TestJournalStaleOpenRecoveredAsInterrupted(t *testing.T) {
 	j := &durableJournal{t: tm}
 	state, body := fakeState(t, "codex")
 	// The launch was killed after the native harvest, before its record.
-	if err := j.SpoolNative(ident(9, 1), state, CLIJournalRoots([]string{"codex"})); err != nil {
+	if err := j.SpoolNative(ident(9, 1), []string{"codex"}, state, nil); err != nil {
 		t.Fatal(err)
 	}
 	sp := filepath.Join(dir, protocol.JournalRoot, dirName(ident(9, 1)))
@@ -302,7 +302,7 @@ func TestJournalStaleOpenRecoveredAsInterrupted(t *testing.T) {
 	nativeDigest := ""
 	for _, en := range js.Files {
 		got, _ := readPublishedOriginal(t, tm.job.ArtifactDir, en.Digest)
-		if en.Rel == "sessions/2026/rollout-1.jsonl" {
+		if en.Rel == nativeSpoolPrefix+"/sessions/2026/rollout-1.jsonl" {
 			nativeDigest = en.Digest
 			if string(got) != string(body) {
 				t.Fatal("salvaged native fragment not byte-exact")
@@ -334,7 +334,7 @@ func TestJournalActiveWriterNotTakenOver(t *testing.T) {
 	j := &durableJournal{t: tm}
 	state, _ := fakeState(t, "pi")
 	// Stale: the previous run's killed launch.
-	if err := j.SpoolNative(ident(10, 1), state, CLIJournalRoots([]string{"pi"})); err != nil {
+	if err := j.SpoolNative(ident(10, 1), []string{"pi"}, state, nil); err != nil {
 		t.Fatal(err)
 	}
 	newDurableJournal(tm) // recovers the stale spool
@@ -342,7 +342,7 @@ func TestJournalActiveWriterNotTakenOver(t *testing.T) {
 		t.Fatal("stale spool should be salvaged")
 	}
 	// Active: this run's launch opens its spool after recovery.
-	if err := j.SpoolNative(ident(11, 1), state, CLIJournalRoots([]string{"pi"})); err != nil {
+	if err := j.SpoolNative(ident(11, 1), []string{"pi"}, state, nil); err != nil {
 		t.Fatal(err)
 	}
 	live := filepath.Join(dir, protocol.JournalRoot, dirName(ident(11, 1)))
@@ -410,8 +410,8 @@ func TestJournalMissingNativeFilesRecorded(t *testing.T) {
 	tm, sink, _ := journalTeam(t)
 	j := &durableJournal{t: tm}
 	state := t.TempDir() // no session subtree at all
-	err := j.SpoolNative(ident(6, 1), state, CLIJournalRoots([]string{"pi"}))
-	if err == nil || !strings.Contains(err.Error(), "no native session files") {
+	err := j.SpoolNative(ident(6, 1), []string{"pi"}, state, nil)
+	if err == nil || !strings.Contains(err.Error(), "no allowlisted native session files") {
 		t.Fatalf("missing native files must be reported: %v", err)
 	}
 	rec := LaunchRecord{
@@ -470,7 +470,7 @@ func TestJournalHandoffRefusalKeepsSpoolForSweep(t *testing.T) {
 		Input: "prompt", FinalText: "done", Outcome: LaunchOK,
 		StartedAt: time.Now(), EndedAt: time.Now(),
 	}
-	if err := j.SpoolNative(ident(8, 1), state, CLIJournalRoots([]string{"codex"})); err != nil {
+	if err := j.SpoolNative(ident(8, 1), []string{"codex"}, state, nil); err != nil {
 		t.Fatal(err)
 	}
 	// The store is not available: its root is a plain file, so publishing
@@ -493,7 +493,7 @@ func TestJournalHandoffRefusalKeepsSpoolForSweep(t *testing.T) {
 	tm.job.ArtifactDir = t.TempDir()
 	newDurableJournal(tm)
 	summary, originals := journalKinds(sink)
-	if len(summary) != 2 || originals != 4 { // meta + input + final + native file
+	if len(summary) != 2 || originals != 5 { // meta + input + final + native file + evidence.json
 		t.Fatalf("recovery after refusal: summaries=%d originals=%d", len(summary), originals)
 	}
 	if _, err := os.Stat(sp); !os.IsNotExist(err) {

@@ -95,6 +95,7 @@ func withoutNamespaceSandbox(t *testing.T) {
 // could still read at harvest time and keeps every finished record.
 type launchRecorder struct {
 	mu      sync.Mutex
+	begun   []LaunchIdent
 	spool   []spoolCall
 	records []LaunchRecord
 }
@@ -102,13 +103,21 @@ type launchRecorder struct {
 type spoolCall struct {
 	ident      LaunchIdent
 	dir        string
-	roots      []string
+	argv       []string
+	rawLen     int
 	fileExists bool // the native file the fake CLI wrote was readable at harvest time
 	err        error
 }
 
-func (r *launchRecorder) SpoolNative(id LaunchIdent, stateDir string, roots []string) error {
-	call := spoolCall{ident: id, dir: stateDir, roots: roots}
+func (r *launchRecorder) SpoolBegin(id LaunchIdent) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.begun = append(r.begun, id)
+	return nil
+}
+
+func (r *launchRecorder) SpoolNative(id LaunchIdent, argv []string, stateDir string, rawStdout []byte) error {
+	call := spoolCall{ident: id, dir: stateDir, argv: argv, rawLen: len(rawStdout)}
 	if _, err := os.Stat(filepath.Join(stateDir, "sessions", "native.jsonl")); err == nil {
 		call.fileExists = true
 	}
@@ -251,15 +260,15 @@ func TestLaunchJournalRecordsRealLaunches(t *testing.T) {
 	defer jr.mu.Unlock()
 	spooled := 0
 	for _, call := range jr.spool {
-		if len(call.roots) == 0 {
-			continue
-		}
 		spooled++
 		if call.ident.Member != "dev" {
-			t.Fatalf("only the pi stand-in offers roots: %+v", call.ident)
+			t.Fatalf("only the pi stand-in has a private CLI dir to spool: %+v", call.ident)
 		}
 		if !call.fileExists {
 			t.Fatalf("spool for %s/%d: native file already gone or never written (dir %s)", call.ident.Member, call.ident.Launch, call.dir)
+		}
+		if call.rawLen == 0 {
+			t.Fatalf("spool for %s/%d: raw stdout missing from the native capture", call.ident.Member, call.ident.Launch)
 		}
 	}
 	if spooled != len(devRecs) {

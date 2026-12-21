@@ -70,11 +70,17 @@ const (
 	LaunchCancelled = "cancelled"
 )
 
-// LaunchJournal receives the launch records. SpoolNative runs after the
+// LaunchJournal receives the launch records. SpoolBegin runs before the
+// CLI process starts, so a crash mid-run still leaves an attributable,
+// salvageable claim instead of a silent hole. SpoolNative runs after the
 // CLI process has ended and before the private CLI state directory is
-// removed; Record closes the launch with its full metadata.
+// removed; it persists the allowlisted native session files, the
+// normalized evidence and the explicit gaps (disabled-by-flag flag,
+// expected-missing, unsupported CLI). Record closes the launch with its
+// full metadata.
 type LaunchJournal interface {
-	SpoolNative(id LaunchIdent, stateDir string, roots []string) error
+	SpoolBegin(id LaunchIdent) error
+	SpoolNative(id LaunchIdent, argv []string, stateDir string, rawStdout []byte) error
 	Record(rec LaunchRecord)
 }
 
@@ -98,32 +104,12 @@ func CLIJournalRoots(argv []string) []string {
 
 // sessionlessFlag reports the argv flag that disables a known CLI's
 // native session persistence, so an existing no-session configuration
-// stays compatible while its gap stays observable. An empty result means
+// stays compatible while its gap stays observable. The recognized set is
+// the native adapters' superset: codex --ephemeral, claude
+// --no-session-persistence and pi --no-session. An empty result means
 // persistence is not disabled by a known flag.
 func sessionlessFlag(argv []string) string {
-	if len(argv) == 0 {
-		return ""
-	}
-	switch filepath.Base(argv[0]) {
-	case "pi":
-		if containsArg(argv, "--no-session") {
-			return "--no-session"
-		}
-	case "codex":
-		if containsArg(argv, "--ephemeral") {
-			return "--ephemeral"
-		}
-	}
-	return ""
-}
-
-func containsArg(argv []string, want string) bool {
-	for _, a := range argv {
-		if a == want {
-			return true
-		}
-	}
-	return false
+	return nativeSessionlessFlag(argv)
 }
 
 // launchSpan accumulates one launch between start and finish. It exists
@@ -135,6 +121,7 @@ type launchSpan struct {
 	cli      string
 	model    string
 	argvKey  string
+	argv     []string
 	input    string
 	start    time.Time
 	roots    []string
@@ -189,6 +176,7 @@ func (t *team) startLaunch(m *member, argv []string, attempt int, input string) 
 		start:   time.Now(),
 		input:   input,
 		argvKey: modelKey(argv),
+		argv:    append([]string(nil), argv...),
 	}
 	span.cli, span.model = "unknown", "unknown"
 	if len(argv) > 0 {
@@ -198,22 +186,24 @@ func (t *team) startLaunch(m *member, argv []string, attempt int, input string) 
 	flag := sessionlessFlag(argv)
 	if t.launch != nil {
 		span.capture = newLaunchCapture()
-	}
-	if flag != "" {
-		// Native persistence is disabled by a known flag: no native
-		// session files will exist, so no roots are offered and the gap
-		// stays observable through one bounded note per member.
-		if flag != "" && !m.sessionNoteDone {
-			m.sessionNoteDone = true
-			t.mu.Unlock()
-			_ = t.logf(context.Background(), m.id, m.role, "note", "",
-				"model "+span.model+" runs without persisted native sessions ("+flag+"); the launch journal will keep metadata only")
-			return span
+		// Attributable before exec: a crash after this point leaves an
+		// open spool the journal can salvage, never a silent hole.
+		if err := t.launch.SpoolBegin(span.ident); err != nil {
+			span.spoolErr = protocol.DiagnosticTail(oneLine(err.Error()))
 		}
-		t.mu.Unlock()
-		return span
 	}
 	t.mu.Unlock()
+	if flag != "" {
+		// Native persistence is disabled by a known flag: one bounded
+		// note per member keeps the gap observable. The raw stream
+		// capture and the metadata record continue.
+		if !m.sessionNoteDone {
+			m.sessionNoteDone = true
+			_ = t.logf(context.Background(), m.id, m.role, "note", "",
+				"model "+span.model+" runs without persisted native sessions ("+flag+"); the launch journal will keep metadata and raw streams only")
+		}
+		return span
+	}
 	span.roots = CLIJournalRoots(argv)
 	return span
 }
@@ -231,10 +221,14 @@ func spanCapture(span *launchSpan) *launchCapture {
 // RemoveAll defer so it always executes before the directory is gone.
 // Failures are bounded notes, never inference failures.
 func (t *team) harvestLaunch(span *launchSpan, stateDir string) {
-	if span == nil || t.launch == nil || stateDir == "" || len(span.roots) == 0 {
+	if span == nil || t.launch == nil || stateDir == "" {
 		return
 	}
-	if err := t.launch.SpoolNative(span.ident, stateDir, span.roots); err != nil {
+	var rawStdout []byte
+	if span.capture != nil {
+		rawStdout = span.capture.out.Bytes()
+	}
+	if err := t.launch.SpoolNative(span.ident, span.argv, stateDir, rawStdout); err != nil {
 		span.spoolErr = protocol.DiagnosticTail(oneLine(err.Error()))
 		_ = t.logf(context.Background(), span.ident.Member, span.role, "note", "",
 			"native session spool failed for launch "+strconv.Itoa(span.ident.Launch)+": "+span.spoolErr)
