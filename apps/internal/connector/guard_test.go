@@ -18,20 +18,40 @@ import (
 
 // Reproduction: the talk lock must be released while the model runs; a second
 // message for the same conversation is refused as busy instead of queueing.
-func TestTalkBusyRejectsConcurrentSameConversation(t *testing.T) {
+// A message arriving while a round runs queues into the same session instead
+// of being refused: there is never a second concurrent intake call, the stale
+// round's derived draft is discarded, and the queued message runs its own
+// round over the latest messages.
+func TestTalkQueuesBehindRunningRoundInsteadOfRefusal(t *testing.T) {
 	desk := newMockDesk()
+	var mu sync.Mutex
+	calls, released := 0, false
 	started, release := make(chan struct{}), make(chan struct{})
-	unblock := sync.OnceFunc(func() { close(release) })
+	unblock := sync.OnceFunc(func() {
+		mu.Lock()
+		released = true
+		mu.Unlock()
+		close(release)
+	})
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-started:
-			t.Error("second intake call")
+		mu.Lock()
+		calls++
+		n := calls
+		tooEarly := !released && n > 1
+		mu.Unlock()
+		if tooEarly {
+			t.Error("second intake call while the first is in flight")
+			io.WriteString(w, `{}`)
 			return
-		default:
-			close(started)
 		}
-		<-release
-		io.WriteString(w, `{"Draft":{"request_id":"r1","version":1,"title":"draft","body":"goal"}}`)
+		if n == 1 {
+			close(started)
+			<-release
+		}
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			t.Error(err)
+		}
+		io.WriteString(w, `{"Question":"收到补充，一起讨论。"}`)
 	}))
 	defer slow.Close()
 	defer unblock()
@@ -42,8 +62,9 @@ func TestTalkBusyRejectsConcurrentSameConversation(t *testing.T) {
 	ctx := context.Background()
 	done := make(chan struct{})
 	var first Turn
+	var firstErr error
 	go func() {
-		first, _ = e.Talk(ctx, TalkInput{Project: "demo", User: "alice", Text: "第一条"})
+		first, firstErr = e.Talk(ctx, TalkInput{Project: "demo", User: "alice", Text: "第一条"})
 		close(done)
 	}()
 	select {
@@ -56,13 +77,35 @@ func TestTalkBusyRejectsConcurrentSameConversation(t *testing.T) {
 		t.Fatal("conversation not visible while model runs")
 	}
 	convID := vs[0].ID
-	if _, err := e.Talk(ctx, TalkInput{ConversationID: convID, Project: "demo", User: "alice", Text: "第二条"}); err == nil || !strings.Contains(err.Error(), "正在处理") {
-		t.Fatalf("expected busy refusal, got %v", err)
-	}
+	done2 := make(chan struct{})
+	var second Turn
+	go func() {
+		second, _ = e.Talk(ctx, TalkInput{ConversationID: convID, Project: "demo", User: "alice", Text: "第二条"})
+		close(done2)
+	}()
+	waitUntil(t, func() bool {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		c := e.st.st.Convs[convID]
+		return len(c.Messages) == 2 && c.Confirmable == 0
+	})
 	unblock()
 	<-done
-	if first.Draft == nil || first.Draft.Version != 1 {
-		t.Fatalf("expected first talk to draft v1, got %+v", first)
+	<-done2
+	if firstErr == nil || !strings.Contains(firstErr.Error(), "已过期") {
+		t.Fatalf("stale round must be discarded, got %v", firstErr)
+	}
+	if first.Draft != nil {
+		t.Fatalf("stale draft must not be published: %+v", first.Draft)
+	}
+	if second.Question == "" {
+		t.Fatalf("queued message must get its own round: %+v", second)
+	}
+	if _, err := e.Confirm(ctx, "alice", convID, 1, nil); err == nil || !strings.Contains(err.Error(), "已过期") {
+		t.Fatalf("stale draft must stay unconfirmable, got %v", err)
+	}
+	if len(desk.created) != 0 {
+		t.Fatalf("nothing stale may reach the desk: %+v", desk.created)
 	}
 }
 

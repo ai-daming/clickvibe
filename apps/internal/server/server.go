@@ -78,6 +78,10 @@ type Server struct {
 	subsMu                  sync.Mutex
 	subs                    map[[2]string][]*eventStream // live SSE stream subscribers, display only
 
+	// 接手侧的获准证据解析后端（#556）：connector 的持久材料存储经
+	// SetEvidenceSource 接入，Server 不自己读材料。
+	evidenceSrc EvidenceSource
+
 	progressSinks   []func(string, string, p.ProgressSummary, bool)
 	pendingProgress map[[2]string]*progressWake
 

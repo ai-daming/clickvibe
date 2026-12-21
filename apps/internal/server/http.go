@@ -79,6 +79,13 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			response, e = s.comments(ctx, key)
 		case "issue":
 			response, e = s.issue(ctx, key)
+		case "material":
+			// #556: 建单后接手人解析正文获准引用的唯一入口：受 claim 与
+			// 工单正文双重约束，只回获准定位的片段，不开放原会话或完整附件。
+			var v materialRead
+			if e = decode(&v); e == nil {
+				response, e = s.evidence(ctx, key, v)
+			}
 		case "spec":
 			var v string
 			if e = decode(&v); e == nil {
