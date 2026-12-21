@@ -58,7 +58,9 @@ describe('apiGet', () => {
     expect(err.message).not.toContain('cv_secret')
   })
 
-  it('maps 500 to a readable error using the server redacted message', async () => {
+  it('maps 500 to a local readable wording, ignoring any server message', async () => {
+    // Even a contract-shaped {error} body is not trusted: the UI text comes
+    // from the local status map only.
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => raw(JSON.stringify({ error: '服务暂时不可用' }), 500)),
@@ -66,8 +68,44 @@ describe('apiGet', () => {
     const err = await expectApiError(apiGet('/api/logs'))
     expect(err).toBeInstanceOf(ApiError)
     expect(err.status).toBe(500)
-    expect(err.message).toContain('服务暂时不可用')
-    expect(err.message).not.toMatch(/token|secret|password/i)
+    expect(err.message).toContain('内部错误')
+    expect(err.message).not.toContain('服务暂时不可用')
+  })
+
+  it('never echoes credentials from a 401 body with mock credentials', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        raw(
+          JSON.stringify({
+            error: 'invalid credentials: cv_admin_password=hunter2, CV_SERVER_TOKEN=tok_9f8e',
+          }),
+          401,
+        ),
+      ),
+    )
+    const err = await expectApiError(apiGet('/api/projects'))
+    expect(err.status).toBe(401)
+    expect(err.message).toBe('登录状态已失效，请重新认证后再试')
+    expect(err.message).not.toMatch(/hunter2|tok_9f8e|credentials/i)
+  })
+
+  it('never echoes internals from a 500 body with mock credentials', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        raw(
+          JSON.stringify({
+            error: '/usr/local/bin/clickvibe-server: CV_INTAKE_TOKEN=intk_4c2d leaked at http.go:123',
+          }),
+          500,
+        ),
+      ),
+    )
+    const err = await expectApiError(apiGet('/api/logs'))
+    expect(err.status).toBe(500)
+    expect(err.message).toBe('服务出现内部错误，请稍后重试')
+    expect(err.message).not.toMatch(/intk_4c2d|clickvibe-server|http\.go/i)
   })
 
   it('falls back to a generic wording on a non-JSON error body', async () => {
@@ -133,7 +171,7 @@ describe('apiPost', () => {
     await expect(apiPost('/api/actions', { action: 'x' })).resolves.toEqual({ ok: true })
   })
 
-  it('surfaces 405 with a readable message', async () => {
+  it('surfaces 405 with a local readable message', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => raw(JSON.stringify({ error: '仅接受 GET' }), 405)),
@@ -141,6 +179,6 @@ describe('apiPost', () => {
     const err = await expectApiError(apiPost('/api/logs/artifact/pin'))
     expect(err).toBeInstanceOf(ApiError)
     expect(err.status).toBe(405)
-    expect(err.message).toContain('仅接受 GET')
+    expect(err.message).toBe('请求方式不被允许')
   })
 })

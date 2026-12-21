@@ -26,27 +26,12 @@ const FRIENDLY: Record<number, string> = {
   504: '服务响应超时，请稍后重试',
 }
 
-function friendly(status: number, serverMessage?: string): string {
-  // The server's {error} message is already bounded and redacted; use it
-  // when present, otherwise fall back to a generic per-status wording.
-  if (serverMessage) return serverMessage
+function friendly(status: number): string {
+  // Local readable wording only: the error response body is never read or
+  // shown, so nothing from the server (paths, internals, credentials in a
+  // non-contractual body) can reach the UI. The server's own {error}
+  // contract, if any, is surfaced through server-side logging instead.
   return FRIENDLY[status] ?? `请求失败（${status}）`
-}
-
-interface ApiErrorBody {
-  error?: unknown
-}
-
-async function parseErrorBody(res: Response): Promise<string | undefined> {
-  try {
-    const body = (await res.json()) as ApiErrorBody
-    if (body && typeof body.error === 'string' && body.error.trim() !== '') {
-      return body.error.trim()
-    }
-  } catch {
-    // Non-JSON or empty error body: fall through to the generic wording.
-  }
-  return undefined
 }
 
 function timeoutError(): ApiError {
@@ -90,7 +75,13 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     throw networkError()
   }
   if (!res.ok) {
-    throw new ApiError(res.status, friendly(res.status, await parseErrorBody(res)))
+    // Drain the body only to release the connection; its content is ignored.
+    try {
+      await res.arrayBuffer()
+    } catch {
+      // The connection is being torn down anyway.
+    }
+    throw new ApiError(res.status, friendly(res.status))
   }
   const ct = res.headers.get('Content-Type') ?? ''
   if (!ct.includes('json')) {
