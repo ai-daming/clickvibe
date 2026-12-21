@@ -144,7 +144,7 @@ echo yes > "$n.txt"`, []string{
 	if e != nil || r.Status != "ready" || r.FeedbackDigest != p.FeedbackDigest(p.Transcript(sink.comments)) || !strings.Contains(r.Evidence, "first") || !strings.Contains(r.Evidence, "more") {
 		t.Fatal(e, r, sink.turns)
 	}
-	if !sink.hasEvent("answered", "") || !sink.hasEvent("decision", "needs_input: Which edits remain?") {
+	if !sink.hasEvent("answered", "") || !sink.hasEvent("asked", "needs_input: Which edits remain?") {
 		t.Fatal("question not logged", sink.kinds())
 	}
 }

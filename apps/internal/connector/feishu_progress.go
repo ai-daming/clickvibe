@@ -26,6 +26,12 @@ const (
 	fsProgressMemberRunes = 96 // one bounded member line
 	fsProgressIDRunes     = 40 // a member id on the card
 	fsProgressAtRunes     = 32 // the compact activity time
+	// fsProgressMilestoneRunes bounds one milestone line (time + actor +
+	// summary); fsProgressPanelMax bounds the whole recent flow, so the
+	// folded panel can never flood the card however chatty the stream is.
+	fsProgressMilestoneRunes = 96
+	fsProgressPanelMax       = 8
+	fsPanelHeading           = "里程碑动态"
 	// fsProgressEndedLines is the bounded cap on ended history rows. The
 	// issue requires every active member — Lead, each independent Worker,
 	// every queued Worker and the Reviewer — to render individually, so
@@ -136,9 +142,14 @@ func (h *feishuHub) markProgress(convID string, s protocol.ProgressSummary, at t
 func copyProgress(s protocol.ProgressSummary) protocol.ProgressSummary {
 	if len(s.Members) == 0 {
 		s.Members = nil
-		return s
+	} else {
+		s.Members = append([]protocol.MemberProgress(nil), s.Members...)
 	}
-	s.Members = append([]protocol.MemberProgress(nil), s.Members...)
+	if len(s.Milestones) == 0 {
+		s.Milestones = nil
+	} else {
+		s.Milestones = append([]protocol.ProgressMilestone(nil), s.Milestones...)
+	}
 	return s
 }
 
@@ -158,6 +169,14 @@ func progressCard(issue string, s protocol.ProgressSummary) map[string]any {
 		md += "\n最近活跃 " + at
 	}
 	md += "\n" + action
+	// The newest milestone surfaces in the default body — compact one-liner:
+	// time + actor + summary — never more than one line however many events
+	// the Server projects.
+	if len(s.Milestones) > 0 {
+		if l := milestoneText(s.Milestones[0]); l != "" {
+			md += "\n最新进展 " + l
+		}
+	}
 	// The member block folds rows — ended history first, active rows only
 	// as the last resort — until the exact encoded card JSON fits the
 	// measured provider budget. compose is the single authoritative
@@ -179,7 +198,52 @@ func progressCard(issue string, s protocol.ProgressSummary) map[string]any {
 	md = compose(memberBlock(s.Members, func(block string) int {
 		return progressCardSize(issue, color, compose(block))
 	}, fsProgressCardBytes))
-	return renderProgressCard(issue, color, md)
+	return renderProgressCard(issue, color, md, milestonePanel(issue, color, md, s.Milestones))
+}
+
+// milestonePanel renders the default-collapsed Feishu Schema 2.0
+// collapsible_panel holding the recent milestone flow (latest first, at
+// most fsProgressPanelMax lines). Every line is pre-sanitized, so the panel
+// carries no markdown structure a hostile field could forge. The panel is
+// sized against the exact encoded card JSON — skeleton, heading and the
+// latest-milestone body line included — and folds from the tail; when even
+// one line cannot fit, or every milestone sanitizes empty, the panel is
+// omitted whole and the main progress card stays untouched.
+func milestonePanel(issue, color, md string, milestones []protocol.ProgressMilestone) map[string]any {
+	if len(milestones) == 0 {
+		return nil
+	}
+	skeleton := cardJSON(renderProgressCard(issue, color, md, map[string]any{
+		"tag": "collapsible_panel", "expanded": false,
+		"header":   map[string]any{"title": map[string]any{"tag": "markdown", "content": ""}},
+		"elements": []any{map[string]any{"tag": "markdown", "content": ""}},
+	}))
+	if skeleton == nil {
+		return nil
+	}
+	head := encodedLen("**" + fsPanelHeading + "**")
+	measure := func(content string) int {
+		return len(skeleton) + head + encodedLen(content)
+	}
+	lines := make([]string, 0, len(milestones))
+	for _, m := range milestones {
+		if l := milestoneText(m); l != "" {
+			lines = append(lines, "- "+l)
+		}
+	}
+	shown := min(len(lines), fsProgressPanelMax)
+	for shown > 0 && measure(strings.Join(lines[:shown], "\n")) > fsProgressCardBytes {
+		shown--
+	}
+	if shown == 0 {
+		return nil
+	}
+	return map[string]any{
+		"tag":      "collapsible_panel",
+		"expanded": false,
+		"header":   map[string]any{"title": map[string]any{"tag": "markdown", "content": "**" + fsPanelHeading + "**"}},
+		"elements": []any{map[string]any{"tag": "markdown", "content": strings.Join(lines[:shown], "\n")}},
+	}
 }
 
 // progressCardSize reports the exact encoded size of the card JSON for the
@@ -187,7 +251,7 @@ func progressCard(issue string, s protocol.ProgressSummary) map[string]any {
 // cost with an empty body plus the body's escaped cost. Map key order does
 // not change the total length, so the arithmetic is exact.
 func progressCardSize(issue, color, md string) int {
-	skeleton := cardJSON(renderProgressCard(issue, color, ""))
+	skeleton := cardJSON(renderProgressCard(issue, color, "", nil))
 	if skeleton == nil {
 		return fsProgressCardBytes + 1
 	}
@@ -221,9 +285,15 @@ func cardJSON(card map[string]any) []byte {
 	return b
 }
 
-// progressCard assembles the fixed card skeleton around the composed
-// markdown body. md carries only safe business facts.
-func renderProgressCard(issue, color, md string) map[string]any {
+// renderProgressCard assembles the fixed card skeleton around the composed
+// markdown body. md carries only safe business facts; panel, when non-nil,
+// is the pre-sized default-collapsed milestone collapsible_panel appended
+// after the body markdown.
+func renderProgressCard(issue, color, md string, panel map[string]any) map[string]any {
+	elements := []any{map[string]any{"tag": "markdown", "content": md}}
+	if panel != nil {
+		elements = append(elements, panel)
+	}
 	return map[string]any{
 		"schema": "2.0",
 		"config": map[string]any{"update_multi": true},
@@ -231,9 +301,7 @@ func renderProgressCard(issue, color, md string) map[string]any {
 			"title":    map[string]any{"tag": "plain_text", "content": "#" + issue + " 开发进展"},
 			"template": color,
 		},
-		"body": map[string]any{"elements": []any{
-			map[string]any{"tag": "markdown", "content": md},
-		}},
+		"body": map[string]any{"elements": elements},
 	}
 }
 
@@ -439,6 +507,59 @@ func safeID(s string, n int) string {
 			return -1
 		}
 		return c
+	}, s)
+	return clipRunes(clean, n)
+}
+
+// milestoneText renders one sanitized milestone line: time + actor +
+// summary joined by the fixed separator, every field stripped of markdown
+// structure characters, newlines and control bytes, the whole line bounded.
+// A milestone whose every field sanitizes empty renders nothing, so no
+// degenerate line or empty panel can reach the card.
+func milestoneText(m protocol.ProgressMilestone) string {
+	var parts []string
+	for _, p := range []string{
+		safeMilestoneTime(m.At, fsProgressAtRunes),
+		safeMilestone(m.Actor, 24),
+		safeMilestone(m.Summary, fsProgressMilestoneRunes),
+	} {
+		if p != "" {
+			parts = append(parts, p)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return clipRunes(strings.Join(parts, " · "), fsProgressMilestoneRunes)
+}
+
+// safeMilestone keeps one milestone field display-safe: markdown structure
+// characters, scheme and path separators and every control byte are dropped,
+// so no field can forge a link, a path, card structure or a line break, then
+// the length is bounded.
+func safeMilestone(s string, n int) string {
+	clean := strings.Map(func(c rune) rune {
+		switch c {
+		case '[', ']', '(', ')', '`', '*', '_', '~', '\\', '<', '>', '|', ':', '/', '\n', '\r', '\t':
+			return -1
+		}
+		if c < 0x20 || c == 0x7f {
+			return -1
+		}
+		return c
+	}, s)
+	return clipRunes(clean, n)
+}
+
+// safeMilestoneTime keeps the server-rendered compact activity time: digits,
+// the date separator, the clock colon and spaces survive, every other byte
+// is dropped, and the length is bounded.
+func safeMilestoneTime(s string, n int) string {
+	clean := strings.Map(func(c rune) rune {
+		if c >= '0' && c <= '9' || c == '-' || c == ':' || c == ' ' {
+			return c
+		}
+		return -1
 	}, s)
 	return clipRunes(clean, n)
 }

@@ -68,6 +68,18 @@ func (s *Server) sendProgress(key [2]string, w *progressWake) {
 			log.Print("progress: 读取工单决策失败")
 		} else {
 			it := s.displayItem(project, i, d, l)
+			// The milestone stream reads outside every Server lock: this is
+			// the async progress goroutine, never the heartbeat path. A
+			// failed read degrades to no milestones and leaves the rest of
+			// the card intact.
+			if it.Progress != nil {
+				ectx, ecancel := context.WithTimeout(context.Background(), 5*time.Second)
+				es, err := s.Logs(ectx, project, id)
+				ecancel()
+				if err == nil {
+					it.Progress.Milestones = milestoneProgress(es, time.Now())
+				}
+			}
 			for _, send := range sinks {
 				send(project, id, *it.Progress, started)
 			}

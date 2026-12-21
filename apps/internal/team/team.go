@@ -596,7 +596,11 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			if err := t.sink.Comment(ctx, q); err != nil {
 				return protocol.Result{}, t.failf(ctx, "lead", "post comment: %s", protocol.Diagnostic(err.Error()))
 			}
-			if err := t.logf(ctx, "lead", "lead", "decision", "", "needs_input: "+out.Summary); err != nil {
+			// The ask is its own structured kind, not a Lead decision: the
+			// decision kind stays reserved for reviewer conclusions, and the
+			// Server's milestone projection can then show the ask without
+			// parsing this line's text.
+			if err := t.logf(ctx, "lead", "lead", "asked", "", "needs_input: "+out.Summary); err != nil {
 				return protocol.Result{}, err
 			}
 			woken, err := t.awaitReply(ctx)
