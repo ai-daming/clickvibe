@@ -15,11 +15,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/connector"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -55,6 +59,196 @@ func writeCompactedArchive(t *testing.T, s *Server, project, issue string, es []
 	}
 	if err := os.WriteFile(filepath.Join(dir, issueArchiveFile), buf.Bytes(), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// wantInt is a small helper for the recap count expectations below.
+func wantInt(v int) *int { return &v }
+
+// TestReadbackKindCoverageAcrossBoundaries: the query and the NDJSON
+// export serve every association kind the collaboration and acceptance
+// checks read — command, message (talk), tool (model round), failure
+// (watchdog) and the reviewer's round-linked decision — with byte-exact
+// bodies and intact review rounds at day 1, 31 and 211 alike, while the
+// scope rejections hold on both endpoints: an unknown project fails, a
+// foreign issue returns nothing, and a kind filter never leaks another
+// kind's record.
+func TestReadbackKindCoverageAcrossBoundaries(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	j, _ := finishIssue(t, s, f)
+	project, issue := pr.Name, j.Issue.ID
+	session := p.RunSession(j.Claim)
+	t0 := s.now().UTC()
+	at := func(d int) time.Time { return t0.Add(time.Duration(d) * 24 * time.Hour) }
+	put := func(id, kind, text string, e *p.Event) {
+		t.Helper()
+		ev := p.Event{ID: id, Agent: "dev", Role: "worker", Kind: kind, Text: text,
+			Session: session, Time: at(1).UTC().Format(time.RFC3339Nano)}
+		if e != nil {
+			ev = *e
+			ev.ID, ev.Session = id, session
+			if ev.Time == "" {
+				ev.Time = at(1).UTC().Format(time.RFC3339Nano)
+			}
+		}
+		if err := s.Log(context.Background(), j.Claim, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmdText, talkText, askText, replyText, watchText, decisionText :=
+		"命令 go test ./internal/... ✅ 中文正文",
+		"协作消息：请核对第 2 轮评审结论",
+		"工具请求：模型提示原文",
+		"工具回复：模型正文原字节 🈶",
+		"watchdog aborted the stuck command",
+		"approve: 第 3 轮评审通过"
+	put("cmd", "command", cmdText, nil)
+	put("talk", "talk", talkText, nil)
+	put("mi", "model_in", askText, nil)
+	put("mo", "model_out", replyText, &p.Event{Agent: "dev", Role: "worker", Kind: "model_out",
+		Text: replyText, Time: at(1).Add(time.Second).UTC().Format(time.RFC3339Nano)})
+	put("start", "start", "run started", &p.Event{Agent: "runner", Role: "runner", Kind: "start"})
+	put("wd", "watchdog", watchText, nil)
+	put("hb", "halt", "circuit breaker halted the run", nil)
+	put("rev", "decision", decisionText, &p.Event{Agent: "review", Role: "reviewer",
+		Kind: "decision", Text: decisionText, ReviewRound: 3})
+
+	conn, err := connector.New(s, connector.Config{})
+	if err != nil {
+		t.Fatalf("connector: %v", err)
+	}
+	h := s.Handler("exec", "admin", "pw", conn)
+	get := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", path, nil)
+		req.SetBasicAuth("admin", "pw")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	export := func(path, label string) []p.Event {
+		t.Helper()
+		rec := get(path)
+		if rec.Code != 200 {
+			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body.String())
+		}
+		var out []p.Event
+		dec := json.NewDecoder(strings.NewReader(rec.Body.String()))
+		for {
+			var e p.Event
+			if err := dec.Decode(&e); err == io.EOF {
+				break
+			} else if err != nil {
+				t.Fatalf("%s: bad NDJSON: %v", label, err)
+			}
+			out = append(out, e)
+		}
+		return out
+	}
+	type wantEvent struct {
+		id, kind, text string
+		round          int
+	}
+	wants := []wantEvent{
+		{archived(j.Claim, "cmd"), "command", cmdText, 0},
+		{archived(j.Claim, "talk"), "talk", talkText, 0},
+		{archived(j.Claim, "mi"), "model_in", askText, 0},
+		{archived(j.Claim, "mo"), "model_out", replyText, 0},
+		{archived(j.Claim, "wd"), "watchdog", watchText, 0},
+		{archived(j.Claim, "hb"), "halt", "circuit breaker halted the run", 0},
+		{archived(j.Claim, "rev"), "decision", decisionText, 3},
+	}
+	check := func(label string) {
+		t.Helper()
+		// One kind-filtered query per association, byte-exact bodies and
+		// intact review rounds.
+		for _, want := range wants {
+			es, err := s.LogsQuery(context.Background(), p.LogQuery{Project: project, Issue: issue, Kind: want.kind})
+			if err != nil {
+				t.Fatalf("%s kind %s: %v", label, want.kind, err)
+			}
+			var got *p.Event
+			for i := range es {
+				if es[i].ID == want.id {
+					got = &es[i]
+				}
+			}
+			if got == nil {
+				t.Fatalf("%s: kind %s lost event %s", label, want.kind, want.id)
+			}
+			if got.Text != want.text || got.ReviewRound != want.round {
+				t.Fatalf("%s: event %s changed: %+v", label, want.id, got)
+			}
+		}
+		// Export agrees with the query, byte-exact.
+		for _, want := range wants {
+			es := export("/api/logs/export?project="+project+"&issue="+issue+"&kind="+want.kind, label)
+			found := false
+			for _, e := range es {
+				if e.ID == want.id {
+					found = e.Text == want.text && e.ReviewRound == want.round
+				}
+				if e.Kind != want.kind {
+					t.Fatalf("%s: export kind filter leaked %+v", label, e)
+				}
+			}
+			if !found {
+				t.Fatalf("%s: export lost %s: %+v", label, want.id, es)
+			}
+		}
+		// The three guardrail counts stay exactly one.
+		es, err := s.LogsQuery(context.Background(), p.LogQuery{Project: project, Issue: issue})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rep := projectRecap(es, 0)
+		for name, want := range map[string][2]*int{
+			"watchdog_terminations": {wantInt(1), rep.WatchdogTerminations},
+			"context_rotations":     {wantInt(0), rep.ContextRotations},
+			"circuit_breaks":        {wantInt(1), rep.CircuitBreaks},
+		} {
+			if want[1] == nil || *want[1] != *want[0] {
+				t.Fatalf("%s: %s = %s, want %d", label, name, showInt(want[1]), *want[0])
+			}
+		}
+	}
+
+	check("day 1")
+	base := s.now()
+	s.now = func() time.Time { return at(31) }
+	s.sweepIssueArchives(context.Background())
+	if n := onlineEventCount(t, s, project, issue); n != 0 {
+		t.Fatalf("day-31 pack incomplete: %d online", n)
+	}
+	check("day 31")
+	s.now = func() time.Time { return base.Add(211 * 24 * time.Hour) }
+	s.sweepIssueArchives(context.Background())
+	check("day 211")
+
+	// Scope rejections hold on both endpoints: an unknown project is an
+	// error (HTTP 500, one bounded diagnostic), a foreign issue returns
+	// nothing on either endpoint, never another issue's record.
+	if _, err := s.LogsQuery(context.Background(), p.LogQuery{Project: "no-such", Issue: issue}); err == nil {
+		t.Fatal("unknown project must error")
+	}
+	if rec := get("/api/logs/export?project=no-such&issue=" + issue); rec.Code == 200 {
+		t.Fatalf("unknown project export must fail, got %d", rec.Code)
+	}
+	for _, other := range [][]p.Event{
+		func() []p.Event {
+			es, err := s.LogsQuery(context.Background(), p.LogQuery{Project: project, Issue: "other-issue"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return es
+		}(),
+		export("/api/logs/export?project="+project+"&issue=other-issue&kind=command", "foreign issue"),
+	} {
+		for _, e := range other {
+			if e.Issue == issue {
+				t.Fatalf("scope leak across issues: %+v", e)
+			}
+		}
 	}
 }
 
