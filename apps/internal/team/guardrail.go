@@ -24,10 +24,11 @@ import (
 
 // Safe defaults for the unattended-run guardrails. Every threshold is
 // configurable at the node level (runner.json models) and the job-level
-// breakers also per project; zero keeps the default and a negative value is
+// breakers also per project; zero keeps the default — except max_run_seconds,
+// where zero (unset or explicit) means no total-run limit and the convergence
+// breakers plus the member watchdog do the stopping — and a negative value is
 // rejected when the configuration loads.
 const (
-	defMaxRun     = 4 * time.Hour
 	defMaxReviews = 4
 	defMaxResets  = 2
 	defNoProgress = 5 * time.Minute
@@ -48,7 +49,7 @@ type guard struct {
 // node-level.
 func resolveGuard(pr *protocol.Guardrails, m protocol.Models) guard {
 	g := guard{
-		maxRun:      secondsOrDefault(m.MaxRunSeconds, defMaxRun),
+		maxRun:      secondsOrDefault(m.MaxRunSeconds, 0), // 0 = no total-run limit
 		maxReviews:  countOrDefault(m.MaxConsecReviews, defMaxReviews),
 		maxResets:   countOrDefault(m.MaxConsecResets, defMaxResets),
 		noProgress:  secondsOrDefault(m.NoProgressSeconds, defNoProgress),
@@ -299,7 +300,7 @@ func (t *team) watchBudget(ctx context.Context, cancel context.CancelFunc, done 
 			}
 		}
 		rem, paused := t.budget.remaining(time.Now(), t.guard.maxRun)
-		if paused {
+		if t.guard.maxRun <= 0 || paused {
 			return false
 		}
 		if rem <= 0 {

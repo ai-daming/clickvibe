@@ -100,7 +100,10 @@
     head.appendChild(el('span', 'snap-title', '运行状态'));
     if (snap.paused) head.appendChild(badge('时长已暂停', 'st-open'));
     box.appendChild(head);
-    kv(box, '已运行 / 时长上限', dur(snap.used_seconds) + ' / ' + dur(snap.limit_seconds));
+    /* limit_seconds == 0 表示不设总时长上限：已用时间照常统计并展示，
+       上限一侧显示「无上限」，绝不把 0 误渲染成「0 秒上限」。 */
+    kv(box, '已运行 / 时长上限', dur(snap.used_seconds) + ' / ' +
+      (snap.limit_seconds > 0 ? dur(snap.limit_seconds) : '无上限'));
     kv(box, '无进展自动中止上限', dur(snap.watchdog_seconds));
     if (snap.members.length) {
       var grid = el('div', 'grid');

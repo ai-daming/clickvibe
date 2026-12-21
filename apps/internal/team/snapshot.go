@@ -63,13 +63,17 @@ func (s *toolSession) setActivity(a string) {
 // IdleSeconds its own live observation, never negative.
 func (t *team) sampleSnapshot() *protocol.TeamSnapshot {
 	now := time.Now()
-	rem, paused := t.budget.remaining(now, t.guard.maxRun)
+	// The run clock is always reported, with or without a limit: an
+	// unlimited run (limit 0) still shows its elapsed active time and must
+	// never be misread as a zero-second bound.
+	used := t.budget.used(now)
+	_, paused := t.budget.remaining(now, t.guard.maxRun)
 	if !t.mu.TryLock() {
 		return nil
 	}
 	defer t.mu.Unlock()
 	snap := &protocol.TeamSnapshot{
-		UsedSeconds:     int((t.guard.maxRun - rem) / time.Second),
+		UsedSeconds:     int(used / time.Second),
 		LimitSeconds:    int(t.guard.maxRun / time.Second),
 		Paused:          paused,
 		WatchdogSeconds: int(t.guard.noProgress / time.Second),
