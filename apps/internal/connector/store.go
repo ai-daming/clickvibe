@@ -171,6 +171,12 @@ const (
 	// materialClearAfter is the confirmed reference-free period before a
 	// registered material file is reclaimed.
 	materialClearAfter = 7 * 24 * time.Hour
+	// eventKeepAfter keeps event receipts longer than the Feishu redelivery
+	// window (about one hour), so an evicted receipt can never meet the
+	// redelivery it was recorded to absorb. Only receipts past this age are
+	// evicted for room; a burst that fills the map inside the window still
+	// falls back to the oldest receipt rather than rejecting live events.
+	eventKeepAfter = 25 * time.Hour
 )
 
 type store struct {
@@ -505,11 +511,21 @@ func (s *store) dropOldestCreate() {
 }
 
 func (s *store) dropOldestEvent() {
+	// Prefer receipts old enough that no redelivery can still arrive for
+	// them; only a full map of fresh receipts evicts one inside the window.
 	oldestKey, oldestAt := "", time.Time{}
+	evictableKey, evictableAt := "", time.Time{}
 	for k, v := range s.st.Events {
 		if oldestKey == "" || v.At.Before(oldestAt) {
 			oldestKey, oldestAt = k, v.At
 		}
+		if s.now().Sub(v.At) >= eventKeepAfter && (evictableKey == "" || v.At.Before(evictableAt)) {
+			evictableKey, evictableAt = k, v.At
+		}
+	}
+	if evictableKey != "" {
+		delete(s.st.Events, evictableKey)
+		return
 	}
 	if oldestKey != "" {
 		delete(s.st.Events, oldestKey)
