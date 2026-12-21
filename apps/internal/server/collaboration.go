@@ -265,6 +265,9 @@ func (s *Server) collaborationLog(w http.ResponseWriter, r *http.Request, token,
 		}
 		report.Snapshot = l.snapshot
 		report.Progress = s.displayItem(project, l.Job.Issue, d, l).Progress
+		if report.Progress != nil {
+			report.Progress.Milestones = milestoneProgress(es, time.Now())
+		}
 	}
 	report.Members, report.Unattributed = projectMembers(es, report.ActiveSession, s.artifactProjectionOf)
 	report.Review = projectReview(d)

@@ -77,6 +77,13 @@ func (t *team) runReviewerRoster(ctx context.Context, roster []reviewerSlot, bri
 			return nil, err
 		}
 	}
+	// #618: the batch is now open and its sessions will start — one
+	// fixed-kind milestone event records that a formal review began, so
+	// the Server's progress projection can show it without parsing any
+	// wording. The invitation's own facts live in the decision record;
+	// this event carries none of them. A failed write stays silent, like
+	// every other progress observation.
+	_ = t.logf(ctx, "lead", "lead", "review_invite", "", "review batch opened")
 	// Freeze the common invitation-time history into every reviewer's view
 	// before any session runs: the reviewers of one batch judge exactly
 	// this snapshot, so no reviewer ever sees a conclusion a co-member

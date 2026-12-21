@@ -354,6 +354,16 @@ func TestLeadComposesDynamicSpecialists(t *testing.T) {
 	if decisions != 1 {
 		t.Fatalf("want the one recorded conclusion linked, got %d: %v", decisions, sink.kinds())
 	}
+	// #618 lifecycle fact, written through the real production logging
+	// path: the review batch opening is one fixed-kind event authored by
+	// the lead role, so the Server's milestone projection can render it
+	// without parsing any wording. This run's review is the builtin
+	// default reviewer, which never records an invitation round — the
+	// event still records the batch opening itself.
+	invites := eventsOfKind(t, sink, "review_invite")
+	if len(invites) != 1 || invites[0].Agent != "lead" || invites[0].Role != "lead" {
+		t.Fatalf("want the one review start recorded as review_invite: %+v", invites)
+	}
 	assertNoLogLeak(t, sink, "private-model-flag", skillDir)
 }
 
@@ -420,6 +430,13 @@ fi`, []string{
 	defer cancel()
 	res, err := Run(ctx, j, models, dir, sink)
 	assertAsked(t, sink, res, err, "probed staffing")
+	// #618: the cv_needs_input ask is its own structured kind, authored by
+	// the lead role — never a decision, whose kind stays reserved for
+	// reviewer conclusions.
+	asks := eventsOfKind(t, sink, "asked")
+	if len(asks) != 1 || asks[0].Agent != "lead" || asks[0].Role != "lead" {
+		t.Fatalf("want the one cv_needs_input ask recorded as asked: %+v", asks)
+	}
 
 	notes := map[string]bool{}
 	for _, e := range sink.events {

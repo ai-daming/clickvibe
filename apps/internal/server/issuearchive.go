@@ -142,10 +142,15 @@ func eventFingerprint(e p.Event) string {
 // model_in/model_out pairs #589's collaboration counting reads (their
 // bodies are stripped at compaction, never the metadata), every
 // commits-carrying record and human decisions (approvals, body adoptions
-// and every operator action).
+// and every operator action). The #618 milestone kinds are kept too: each
+// is a small, write-time-redacted lifecycle fact (delegation, worker
+// result, publication, the automatic wait, the user ask, the review
+// start) the progress card's milestone stream still needs after
+// compaction.
 func retainEvent(e p.Event) bool {
 	switch e.Kind {
-	case "start", "done", "answered", "summary", "adopt", "artifact", "decision", "model_in", "model_out":
+	case "start", "done", "answered", "summary", "adopt", "artifact", "decision", "model_in", "model_out",
+		"assign", "stop", "failure", "publish", "wait", "asked", "review_invite":
 		return true
 	}
 	if e.Role == "human" {
