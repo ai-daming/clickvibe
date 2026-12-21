@@ -161,6 +161,9 @@ func serve(file string) error {
 	if e != nil {
 		return e
 	}
+	// #556: 接手侧的获准证据解析后端——工单正文引用的材料片段经 connector
+	// 的持久材料存储按 ID 与定位读取，不依赖 Intake 进程继续运行。
+	s.SetEvidenceSource(ui)
 	mux := http.NewServeMux()
 	mux.Handle("/", s.Handler(token, cfg.Admin, pw, ui, channels.Token, channels.Feishu.AppSecret, channels.Feishu.VerificationToken, socketSecret))
 	if channels.Registry != nil {
