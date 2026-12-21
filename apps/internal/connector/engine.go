@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"sync"
@@ -83,6 +84,7 @@ type Engine struct {
 	roundMu sync.Mutex
 
 	secrets  []string
+	logf     func(string, ...any) // per-engine log sink; the global logger stays untouched for parallel tests
 	mu       sync.Mutex
 	directMu sync.Mutex // serialize direct submissions without locking channel state
 
@@ -108,6 +110,7 @@ func newEngine(desk protocol.Desk, cfg Config) (*Engine, error) {
 		cfg:     cfg,
 		st:      st,
 		secrets: secrets,
+		logf:    log.Printf,
 	}
 	if cfg.OnRoundUpdate != nil {
 		e.rounds = newRoundHub(cfg.OnRoundUpdate)

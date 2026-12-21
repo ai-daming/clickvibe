@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -81,8 +80,16 @@ func cardAllowed(status, action string) bool {
 // distinct from the status text send of the same logical event. The optional
 // producer time orders stamped announcements; zero means unknown.
 func (h *feishuHub) sendActions(ctx context.Context, root, key string, item protocol.Item, at ...time.Time) error {
+	auditProject, auditIssue := "", ""
+	if item.Project == h.cfg.Project {
+		auditProject, auditIssue = item.Project, item.Issue.ID
+	}
 	if key == "" || !validFsID(root) {
-		return failf("feishu card", "缺少卡片发送目标")
+		err := failf("feishu card", "缺少卡片发送目标")
+		h.audit(auditFact{Project: auditProject, Issue: auditIssue, Entry: auditEntryCardSend,
+			RequestID: key, Candidate: item.PR.Head, Outcome: auditFailed,
+			Reason: errMessage(err, h.secrets), Effect: "missing send target"})
+		return err
 	}
 	var stamp time.Time
 	if len(at) > 0 {
@@ -97,6 +104,13 @@ func (h *feishuHub) sendActions(ctx context.Context, root, key string, item prot
 	}
 	h.eng.mu.Unlock()
 	if conv == nil || item.Project != h.cfg.Project {
+		reason := "no_original_topic"
+		if item.Project != h.cfg.Project {
+			reason = "foreign_project"
+		}
+		h.audit(auditFact{Project: auditProject, Issue: auditIssue, Entry: auditEntryCardSend,
+			RequestID: key + "/actions", Candidate: item.PR.Head, Outcome: auditSkipped,
+			Reason: reason})
 		return nil
 	}
 	card, ok := h.cardPayload(item, root, mentions)
@@ -104,9 +118,33 @@ func (h *feishuHub) sendActions(ctx context.Context, root, key string, item prot
 		if marked {
 			h.rollbackAttentionSnapshot(conv.ID, rolled)
 		}
+		h.audit(auditFact{Project: auditProject, Issue: auditIssue, Entry: auditEntryCardSend,
+			RequestID: key + "/actions", Candidate: item.PR.Head, Outcome: auditSkipped,
+			Reason: "status_has_no_card", Effect: "status=" + item.Status})
 		return nil
 	}
-	_, err := h.cli.sendCard(ctx, root, key+"/actions", card)
+	id, err := h.cli.sendCard(ctx, root, key+"/actions", card)
+	f := auditFact{Project: auditProject, Issue: auditIssue, Entry: auditEntryCardSend,
+		RequestID: key + "/actions", MessageID: id, Candidate: item.PR.Head,
+		Version: cardVersion(card), Outcome: auditSent,
+		Effect: "status=" + item.Status + " kind=action_card"}
+	if err != nil {
+		f.Outcome = auditFailed
+		if fsOutcomeUnknown(err) {
+			f.Outcome = auditUnconfirmed
+		}
+		f.Reason = errMessage(err, h.secrets)
+		if marked {
+			if fsOutcomeUnknown(err) {
+				f.Effect += " attention=kept"
+			} else {
+				f.Effect += " attention=rolled_back"
+			}
+		}
+		h.audit(f)
+	} else {
+		h.audit(f)
+	}
 	if err != nil && marked && !fsOutcomeUnknown(err) {
 		// Definite non-send: the message never left the process, so restore
 		// the prior event/marker state and the same stall round may still
@@ -349,47 +387,118 @@ func (h *feishuHub) reject(openID, chat string, b cardBind, text string) string 
 	return ""
 }
 
+// cardBindVersion is the seen version token a signed card bind carries when
+// it is not already the candidate head: a body proposal's digest or a start
+// round. An approval's seen head stays in Event.Candidate, never duplicated.
+func cardBindVersion(b cardBind) string {
+	if b.Digest != "" {
+		return b.Digest
+	}
+	if b.Action == "start" && b.Round != "" {
+		return b.Round
+	}
+	return ""
+}
+
+// cardRequestID is the correlation identity shared with the Server action:
+// approve uses the clicked card message id (so the persisted approval receipt
+// updates the same card), every other action binds its callback event id.
+func cardRequestID(b cardBind, eventID, msgID string) string {
+	if b.Action == "approve" {
+		return msgID
+	}
+	return "card-" + eventID
+}
+
 // handleCardAction answers one card.action.trigger callback: bounded parsing
 // and prechecks plus dedup run inline; the desk read and the action run
 // asynchronously under a fixed bound and replace the original card.
 func (h *feishuHub) handleCardAction(ev *larkcallback.CardActionTriggerEvent) *larkcallback.CardActionTriggerResponse {
 	if ev == nil || ev.EventV2Base == nil || ev.EventV2Base.Header == nil || ev.Event == nil ||
 		ev.Event.Action == nil || ev.Event.Operator == nil || ev.Event.Context == nil {
+		h.audit(auditFact{Entry: auditEntryCardCallback, Outcome: auditRejected,
+			Reason: "卡片回调内容不完整"})
 		return cardToast("error", "卡片回调内容不完整")
 	}
 	hd := ev.EventV2Base.Header
 	if hd.AppID == "" || hd.AppID != h.cfg.AppID || hd.EventType != fsCardEvent || hd.EventID == "" {
+		h.audit(auditFact{Entry: auditEntryCardCallback, Outcome: auditRejected,
+			Reason: "卡片回调头校验失败"})
 		return cardToast("error", "卡片回调头校验失败")
 	}
 	openID, chat, msgID := strings.TrimSpace(ev.Event.Operator.OpenID), ev.Event.Context.OpenChatID, ev.Event.Context.OpenMessageID
 	if openID == "" || chat == "" || msgID == "" || !validFsID(msgID) {
+		h.audit(auditFact{Entry: auditEntryCardCallback, Outcome: auditRejected,
+			Actor: feishuActor(openID), RequestID: hd.EventID, MessageID: msgID,
+			Reason: "卡片回调缺少操作者或会话"})
 		return cardToast("error", "卡片回调缺少操作者或会话")
 	}
 	if h.cfg.socketChat != "" && chat != h.cfg.socketChat {
+		h.audit(auditFact{Entry: auditEntryCardCallback, Outcome: auditRejected,
+			Actor: feishuActor(openID), RequestID: hd.EventID, MessageID: msgID,
+			Reason: "当前群未绑定工单操作", Effect: "chat=" + chat})
 		return cardToast("error", "当前群未绑定工单操作")
 	}
 	// The platform reply budget is three seconds: refuse instead of queueing
 	// behind a request that holds the engine lock for a long time.
 	if !h.eng.mu.TryLock() {
+		h.audit(auditFact{Entry: auditEntryCardCallback, Outcome: auditRejected,
+			Actor: feishuActor(openID), RequestID: hd.EventID, MessageID: msgID,
+			Reason: "正在处理其他请求，请稍后重试"})
 		return cardToast("error", "正在处理其他请求，请稍后重试")
 	}
 	defer h.eng.mu.Unlock()
 	b, text := parseCardAction(ev.Event.Action.Value, ev.Event.Action.FormValue)
 	if msg := h.reject(openID, chat, b, text); msg != "" {
+		f := auditFact{Entry: auditEntryCardCallback, Outcome: auditRejected,
+			Actor: feishuActor(openID), RequestID: hd.EventID, MessageID: msgID,
+			Reason: msg}
+		if b.verify(h.cfg.AppSecret) && b.App == h.cfg.AppID && b.Project == h.cfg.Project && validFsID(b.Root) {
+			f.Project, f.Issue, f.Candidate = b.Project, b.Issue, b.Head
+			f.Version = cardBindVersion(b)
+			f.Effect = "action=" + b.Action
+		} else {
+			f.Effect = "unverified card bind"
+		}
+		h.audit(f)
 		return cardToast("error", msg)
 	}
+	requestID := cardRequestID(b, hd.EventID, msgID)
+	callbackAudit := auditFact{Project: b.Project, Issue: b.Issue, Entry: auditEntryCardCallback,
+		Actor: feishuActor(openID), RequestID: requestID, MessageID: msgID,
+		Candidate: b.Head, Version: cardBindVersion(b), Effect: "action=" + b.Action}
 	// One logical click: both keys are consumed before the toast, so platform
 	// redelivery and any replay reusing the same card can never execute twice.
 	first, err := h.eng.acceptLocked(nil, hd.EventID, fsDedupMid+msgID)
 	if err != nil {
-		log.Printf("intake: card dedup persist: %s", errMessage(err, h.secrets))
+		h.audit(func() auditFact {
+			f := callbackAudit
+			f.Outcome, f.Reason = auditFailed, errMessage(err, h.secrets)
+			return f
+		}())
+		h.logf("intake: card dedup persist: %s", errMessage(err, h.secrets))
 		return cardToast("error", "卡片回调暂时无法处理，请稍后重试")
 	}
 	if !first {
+		h.audit(func() auditFact {
+			f := callbackAudit
+			f.Outcome, f.Reason = auditDedup, "该卡片操作已提交过"
+			return f
+		}())
 		return cardToast("error", "该卡片操作已提交过，请勿重复提交")
 	}
+	h.audit(func() auditFact {
+		f := callbackAudit
+		f.Outcome = auditAccepted
+		return f
+	}())
+	response := processingCard(b)
+	h.audit(auditFact{Project: b.Project, Issue: b.Issue, Entry: auditEntryCardResponse,
+		Actor: feishuActor(openID), RequestID: requestID, MessageID: msgID,
+		Candidate: b.Head, Version: cardVersion(response), Outcome: auditReturned,
+		Effect: "callback response processing card"})
 	resp := cardToast("success", "已受理，正在校验工单状态并执行")
-	resp.Card = &larkcallback.Card{Type: "raw", Data: processingCard(b)}
+	resp.Card = &larkcallback.Card{Type: "raw", Data: response}
 	go h.runCardAction(b, text, hd.EventID, msgID, openID, chat)
 	return resp
 }
@@ -404,11 +513,42 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 		h.runStartAction(b, openID, chat, ctx, msgID, eventID)
 		return
 	}
+	base := auditFact{Project: b.Project, Issue: b.Issue, Entry: auditEntryCardAction,
+		Actor: feishuActor(openID), RequestID: cardRequestID(b, eventID, msgID),
+		MessageID: msgID, Candidate: b.Head, Version: cardBindVersion(b),
+		Effect: "action=" + b.Action}
+	report := func(outcome, reason, effect string) {
+		f := base
+		f.Outcome, f.Reason = outcome, reason
+		if effect != "" {
+			f.Effect = "action=" + b.Action + " " + effect
+		}
+		h.audit(f)
+	}
 	fail := func(title, body string) {
 		h.updateCard(b, msgID, eventID, cardResult{title: title, body: body + " " + cardGuidance, color: "red"})
 	}
+	// The card entry supplies its authenticated actor/message provenance;
+	// refusals before desk.Act are still one manual operation and are
+	// persisted through the Server's optional AuditRecorder.
+	cardAction := func() protocol.Action {
+		req := "card-" + eventID
+		if b.Action == "approve" {
+			req = msgID
+		}
+		return protocol.Action{Project: b.Project, Issue: b.Issue, Action: b.Action, Text: text,
+			Head: b.Head, Digest: b.Digest, RequestID: req, MessageID: msgID,
+			Source: "feishu", Actor: "feishu:" + openID}
+	}
+	auditRefuse := func(reason, effect string) {
+		a := cardAction()
+		recordManualAudit(ctx, h.eng.desk, manualAuditEvent(a, "rejected", reason, effect), h.eng.secrets, h.eng.logf)
+	}
 	item, err := h.eng.desk.Item(ctx, b.Project, b.Issue)
 	if err != nil {
+		a := cardAction()
+		recordManualAudit(ctx, h.eng.desk, manualAuditEvent(a, "failed", errMessage(err, h.eng.secrets), "读取工单失败，操作未执行"), h.eng.secrets, h.eng.logf)
+		report(auditFailed, errMessage(err, h.secrets), "read item failed")
 		fail("#"+b.Issue+" 操作未执行", "读取工单失败，"+errMessage(err, h.secrets))
 		return
 	}
@@ -417,11 +557,18 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 	// at write time. It applies even on a closed issue — the honest refusal.
 	if b.Action == "adopt_body" || b.Action == "reject_body" {
 		if item.Proposal == nil || item.Proposal.ID == "" || item.Proposal.ID != b.Digest {
+			effect := "当前没有待确认提案"
+			if item.Proposal != nil && item.Proposal.ID != "" {
+				effect = "当前提案 " + item.Proposal.ID
+			}
+			auditRefuse("提案已处理或有更新，请使用最新卡片。", effect)
+			report(auditRejected, "提案已处理或有更新，请使用最新卡片。", "proposal stale")
 			fail("#"+b.Issue+" 操作未执行", "提案已处理或有更新，请使用最新卡片。")
 			return
 		}
-		a := protocol.Action{Project: b.Project, Issue: b.Issue, RequestID: "card-" + eventID, Action: b.Action, Digest: b.Digest}
+		a := cardAction()
 		if actErr := h.eng.desk.Act(ctx, a); actErr != nil {
+			report(auditFailed, errMessage(causef("操作", h.eng.secrets, actErr), h.secrets), "proposal decision failed")
 			fail("#"+b.Issue+" 操作失败", errMessage(causef("操作", h.eng.secrets, actErr), h.secrets))
 			return
 		}
@@ -429,30 +576,39 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 		if b.Action == "reject_body" {
 			done = "已拒绝正文修改提案"
 		}
+		report(auditAccepted, "", done)
 		h.updateCard(b, msgID, eventID, cardResult{title: "#" + b.Issue + " " + done, body: "请在原话题查看后续进展。", color: "green"})
 		return
 	}
 	if item.Issue.Closed {
+		auditRefuse("工单已关闭。", "操作未执行，工单已关闭")
+		report(auditRejected, "工单已关闭。", "issue closed")
 		fail("#"+b.Issue+" 操作未执行", "工单已关闭。")
 		return
 	}
 	if item.Status != b.Status {
-		fail("#"+b.Issue+" 操作未执行", "工单当前为"+statusText(item.Status)+"，请通过最新状态对应的入口操作。")
+		reason := "工单当前为" + statusText(item.Status) + "，请通过最新状态对应的入口操作。"
+		auditRefuse(reason, "当前状态 "+item.Status+"；操作未执行")
+		report(auditRejected, reason, "status changed")
+		fail("#"+b.Issue+" 操作未执行", reason)
 		return
 	}
-	a := protocol.Action{Project: b.Project, Issue: b.Issue, RequestID: "card-" + eventID, ExpectedStatus: b.Status, Action: b.Action, Text: text}
+	a := cardAction()
+	a.ExpectedStatus = b.Status
 	// An approval candidate is acted on only at the exact signed head, for
 	// both the approve and the rework reply; older candidates carry no head.
 	if b.Status == "approval" {
 		if checkCandidate(item) != nil || item.PR.Head != b.Head {
+			effect := "当前没有可审批候选"
+			if item.PR.Head != "" {
+				effect = "当前候选 " + item.PR.Head
+			}
+			auditRefuse("候选已更新，请以最新卡片或 Web 工单操作为准。", effect)
+			report(auditRejected, "候选已更新，请以最新卡片或 Web 工单操作为准。", "candidate changed")
 			fail("#"+b.Issue+" 操作未执行", "候选已更新，请以最新卡片或 Web 工单操作为准。")
 			return
 		}
 		a.Head = b.Head
-	}
-	if b.Action == "approve" {
-		// The same approval can finish after CI, even across a restart.
-		a.RequestID = msgID
 	}
 	actErr := h.eng.Act(ctx, a)
 	if b.Action == "approve" {
@@ -460,10 +616,28 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 		h.delivery.Lock()
 		defer h.delivery.Unlock()
 		it, readErr := h.eng.desk.Item(ctx, b.Project, b.Issue)
-		h.updateCard(b, msgID, eventID, h.approvalResult(b, it, actErr, readErr))
+		result := h.approvalResult(b, it, actErr, readErr)
+		same := readErr == nil && b.Head != "" && it.PR.Head == b.Head
+		outcome, reason := auditAccepted, ""
+		switch {
+		case same && it.PR.Merged:
+			outcome = auditConfirmed
+			if actErr != nil {
+				reason = errMessage(actErr, h.secrets)
+			}
+		case actErr != nil:
+			outcome, reason = auditFailed, errMessage(actErr, h.secrets)
+		case readErr != nil:
+			outcome, reason = auditUnconfirmed, errMessage(readErr, h.secrets)
+		case !same:
+			outcome, reason = auditRejected, "候选已更新"
+		}
+		report(outcome, reason, result.title+" "+result.body)
+		h.updateCard(b, msgID, eventID, result)
 		return
 	}
 	if actErr != nil {
+		report(auditFailed, errMessage(actErr, h.secrets), "desk action failed")
 		fail("#"+b.Issue+" 操作失败", errMessage(actErr, h.secrets))
 		return
 	}
@@ -474,6 +648,7 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 			done += "，申请返工"
 		}
 	}
+	report(auditAccepted, "", done)
 	h.updateCard(b, msgID, eventID, cardResult{title: "#" + b.Issue + " " + done, body: "请在原话题查看后续进展。", color: "green"})
 }
 
@@ -482,6 +657,17 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 // proposer and delegates to the engine, which re-checks the proposer, the
 // round token and every create guard inside its lock.
 func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.Context, msgID, eventID string) {
+	base := auditFact{Project: b.Project, Entry: auditEntryCardAction, Actor: feishuActor(openID),
+		RequestID: cardRequestID(b, eventID, msgID), MessageID: msgID, Version: b.Round,
+		Effect: "action=start"}
+	report := func(outcome, reason, effect string) {
+		f := base
+		f.Outcome, f.Reason = outcome, reason
+		if effect != "" {
+			f.Effect += " " + effect
+		}
+		h.audit(f)
+	}
 	fail := func(title, body string) {
 		// No issue was created, so the ticket-progress guidance would
 		// mislead. The original card's buttons are already replaced and its
@@ -505,6 +691,7 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 	}
 	h.eng.mu.Unlock()
 	if id == "" {
+		report(auditRejected, "未找到仍有效的需求讨论会话，请继续发送消息后再试。", "discussion missing")
 		fail("开工入口未执行", "未找到仍有效的需求讨论会话，请继续发送消息后再试。")
 		return
 	}
@@ -514,26 +701,35 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 	defer cancel()
 	turn, err := h.eng.StartDevelopment(long, owner, id, b.Round)
 	if err != nil {
+		report(auditFailed, errMessage(err, h.secrets), "start development failed")
 		fail("开工入口未执行", errMessage(err, h.secrets))
 		return
 	}
 	if turn.Item != nil {
+		f := base
+		f.Issue = turn.Item.Issue.ID
+		f.Outcome, f.Effect = auditAccepted, "action=start created #"+turn.Item.Issue.ID
+		h.audit(f)
 		h.updateCard(b, msgID, eventID, cardResult{title: "已建单 #" + turn.Item.Issue.ID + "，开始开发",
 			body: clipRunes(turn.Reply, 600), color: "green"})
 		return
 	}
 	// The create was refused by an existing guard (duplicates awaiting
 	// confirmation, already-bound issue): the reply carries the next step.
+	report(auditRejected, "尚未创建 Issue："+clipRunes(turn.Reply, 400), "create refused")
 	h.updateCard(b, msgID, eventID, cardResult{title: "尚未创建 Issue", body: clipRunes(turn.Reply, 900), color: "orange"})
 }
 
-// cardNotice reports one outcome in the original topic under its own timeout.
-func (h *feishuHub) cardNotice(root, eventID, text string) {
+// cardNotice reports one outcome in the original topic under its own timeout
+// and returns the platform reply receipt (message id) for the audit trail.
+func (h *feishuHub) cardNotice(root, eventID, text string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
 	defer cancel()
-	if err := h.cli.reply(ctx, root, "cardres-"+eventID, text); err != nil {
-		log.Printf("intake: card result notice: %s", errMessage(err, h.secrets))
+	id, err := h.cli.replyReceipt(ctx, root, "cardres-"+eventID, text)
+	if err != nil {
+		h.logf("intake: card result notice: %s", errMessage(err, h.secrets))
 	}
+	return id, err
 }
 
 // cardWebhook verifies one raw webhook body and handles card.action.trigger
@@ -551,11 +747,15 @@ func (h *feishuHub) cardWebhook(w http.ResponseWriter, raw []byte) bool {
 	}
 	if h.cfg.VerificationToken == "" || probe.Header.Token == "" || probe.Header.Token != h.cfg.VerificationToken ||
 		probe.Header.AppID == "" || probe.Header.AppID != h.cfg.AppID {
+		h.audit(auditFact{Entry: auditEntryCardCallback, Outcome: auditRejected,
+			Reason: "卡片回调校验失败"})
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "卡片回调校验失败"})
 		return true
 	}
 	var ev larkcallback.CardActionTriggerEvent
 	if err := json.Unmarshal(raw, &ev); err != nil {
+		h.audit(auditFact{Entry: auditEntryCardCallback, Outcome: auditIgnored,
+			Reason: "卡片回调内容不完整"})
 		writeJSON(w, http.StatusOK, cardToast("error", "卡片回调内容不完整"))
 		return true
 	}

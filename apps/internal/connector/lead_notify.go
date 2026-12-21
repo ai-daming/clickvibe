@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
 	"strconv"
 	"strings"
 	"time"
@@ -210,7 +209,8 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 		body = "🎉 已完成：本次改动已合入 " + branch + "，任务关闭。\n" + body
 	}
 	done := c.Role == "server" && it.Status == "closed" && it.PR.Merged
-	for n, ch := range replyChunks(body) {
+	replyParts := replyChunks(body)
+	for n, ch := range replyParts {
 		key := fmt.Sprintf("%s/%s/%s/%d", c.Role, root, c.RequestID, n)
 		if done && !h.claimOutbound(key) {
 			// This exact completion chunk was already attempted and its
@@ -220,12 +220,25 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 			// second copy. Non-completion state announcements keep their
 			// own replay path: they redeliver as plain replies under the
 			// attention ledger's producer-stamp rules.
+			h.audit(auditFact{Project: project, Issue: issue, Entry: auditEntryTopicReply,
+				RequestID: c.RequestID, Outcome: auditDedup, Reason: "outbound_already_attempted",
+				Effect: "chunk " + strconv.Itoa(n+1) + "/" + strconv.Itoa(len(replyParts)) + " not resent"})
 			continue
 		}
-		err := h.cli.reply(ctx, root, key, ch)
+		id, err := h.cli.replyReceipt(ctx, root, key, ch)
+		f := auditFact{Project: project, Issue: issue, Entry: auditEntryTopicReply,
+			RequestID: c.RequestID, MessageID: id, Outcome: auditSent,
+			Effect: "chunk " + strconv.Itoa(n+1) + "/" + strconv.Itoa(len(replyParts)) + " role=" + c.Role}
 		if err == nil {
+			h.audit(f)
 			continue
 		}
+		f.Outcome = auditFailed
+		if fsOutcomeUnknown(err) {
+			f.Outcome = auditUnconfirmed
+		}
+		f.Reason = errMessage(err, h.secrets)
+		h.audit(f)
 		if done && !fsOutcomeUnknown(err) {
 			// A definite non-send released nothing to the provider, so
 			// the redelivered completion notice may retry; an unknown
@@ -233,7 +246,7 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 			// send landed.
 			h.releaseOutbound(key)
 		}
-		log.Printf("intake: 飞书话题通知未确认: %s", errMessage(err, h.secrets))
+		h.logf("intake: 飞书话题通知未确认: %s", errMessage(err, h.secrets))
 		if done {
 			// The completion reply failed, but the topic still deserves its
 			// terminal reaction mark; markDone is itself deduplicated.
@@ -246,7 +259,7 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 			// consumed (a partial or full plain ask must never re-mention).
 			// If the fallback delivers nothing and is definitely rejected
 			// too, restore the pre-ask state so a redelivery may remind.
-			delivered, unknown := h.sendPlainAsk(ctx, root, c, plainAsk)
+			delivered, unknown := h.sendPlainAsk(ctx, root, project, issue, c, plainAsk)
 			if delivered == 0 && !unknown {
 				h.rollbackAttentionSnapshot(askConvID, askPrev)
 			}
@@ -301,7 +314,7 @@ func (h *feishuHub) questionCurrent(ctx context.Context, project, issue, qid str
 	}
 	it, err := h.eng.desk.Item(ctx, project, issue)
 	if err != nil {
-		log.Printf("intake: 飞书 Lead 提问核对未确认，本轮不携带@: %s", errMessage(err, h.secrets))
+		h.logf("intake: 飞书 Lead 提问核对未确认，本轮不携带@: %s", errMessage(err, h.secrets))
 		return false
 	}
 	return it.QuestionID == qid && attentionOpen(it)
@@ -313,13 +326,25 @@ func (h *feishuHub) questionCurrent(ctx context.Context, project, issue, qid str
 // chunks were confirmed and whether any failure had an unknown outcome, so
 // the caller preserves the consumed round after partial success and restores
 // it only after a total definite failure.
-func (h *feishuHub) sendPlainAsk(ctx context.Context, root string, c protocol.Comment, plain string) (delivered int, unknown bool) {
-	for m, ch := range replyChunks(plain) {
+func (h *feishuHub) sendPlainAsk(ctx context.Context, root, project, issue string, c protocol.Comment, plain string) (delivered int, unknown bool) {
+	parts := replyChunks(plain)
+	for m, ch := range parts {
 		key := fmt.Sprintf("%s/%s/%s/%d", c.Role, root, c.RequestID, m)
-		if err := h.cli.reply(ctx, root, key, ch); err != nil {
-			log.Printf("intake: 飞书话题纯文本重发未确认: %s", errMessage(err, h.secrets))
+		id, err := h.cli.replyReceipt(ctx, root, key, ch)
+		f := auditFact{Project: project, Issue: issue, Entry: auditEntryPlainAsk,
+			RequestID: c.RequestID, MessageID: id, Outcome: auditSent,
+			Effect: "plain chunk " + strconv.Itoa(m+1) + "/" + strconv.Itoa(len(parts))}
+		if err != nil {
+			f.Outcome = auditFailed
+			if fsOutcomeUnknown(err) {
+				f.Outcome = auditUnconfirmed
+			}
+			f.Reason = errMessage(err, h.secrets)
+			h.audit(f)
+			h.logf("intake: 飞书话题纯文本重发未确认: %s", errMessage(err, h.secrets))
 			return delivered, fsOutcomeUnknown(err)
 		}
+		h.audit(f)
 		delivered++
 	}
 	return delivered, false
@@ -380,7 +405,7 @@ func (h *feishuHub) claimOutbound(key string) bool {
 	h.eng.st.st.Events[k] = eventRecord{At: h.eng.st.now()}
 	if err := h.eng.st.save(); err != nil {
 		delete(h.eng.st.st.Events, k)
-		log.Printf("intake: feishu 通知去重标识未持久化，本次取消: %s", errMessage(err, h.secrets))
+		h.logf("intake: feishu 通知去重标识未持久化，本次取消: %s", errMessage(err, h.secrets))
 		return false
 	}
 	return true
@@ -394,7 +419,7 @@ func (h *feishuHub) releaseOutbound(key string) {
 	defer h.eng.mu.Unlock()
 	delete(h.eng.st.st.Events, fsDedupOut+key)
 	if err := h.eng.st.save(); err != nil {
-		log.Printf("intake: feishu 通知去重标识释放未持久化: %s", errMessage(err, h.secrets))
+		h.logf("intake: feishu 通知去重标识释放未持久化: %s", errMessage(err, h.secrets))
 	}
 }
 
@@ -432,20 +457,22 @@ func (h *feishuHub) ensureAutoRoot(project, issue string, it protocol.Item) stri
 		// postRoot branch must never run.
 		return conv.Root
 	case rootStart, rootRetry:
-		return h.sendAutoRoot(p, conv, state == rootStart)
+		return h.sendAutoRoot(p, conv, state == rootStart, project, issue)
 	case rootExpired:
 		if p.Content == "" {
-			log.Printf("intake: feishu 自动开话题请求缺少正文，无法核对原消息，保留待查")
+			h.audit(auditFact{Project: project, Issue: issue, Entry: auditEntryRootReconcile,
+				RequestID: p.Key, Outcome: auditFailed, Reason: "自动开话题请求缺少正文，无法核对原消息，保留待查"})
+			h.logf("intake: feishu 自动开话题请求缺少正文，无法核对原消息，保留待查")
 			return ""
 		}
-		return h.reconcileAutoRoot(p)
+		return h.reconcileAutoRoot(p, project, issue)
 	}
 	return ""
 }
 
 // sendAutoRoot POSTs the saved auto-root request once. The caller holds
 // h.delivery.Lock.
-func (h *feishuHub) sendAutoRoot(p *fsRootPending, conv *conversation, first bool) string {
+func (h *feishuHub) sendAutoRoot(p *fsRootPending, conv *conversation, first bool, project, issue string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
 	defer cancel()
 	id, err := h.cli.postRoot(ctx, "feishu 自动开话题", h.cfg.socketChat, p.Key, p.MsgType, p.Content)
@@ -454,14 +481,17 @@ func (h *feishuHub) sendAutoRoot(p *fsRootPending, conv *conversation, first boo
 		// the topic exists is unknown.
 		err = unknownFailf("feishu 自动开话题", "服务未返回消息号")
 	}
+	f := auditFact{Project: project, Issue: issue, Entry: auditEntryAutoRoot,
+		RequestID: p.Key, MessageID: id, Outcome: auditSent, Effect: "auto topic root"}
 	if err == nil {
+		h.audit(f)
 		h.eng.mu.Lock()
 		if c := h.eng.st.st.Convs[conv.ID]; c != nil {
 			c.Root, c.RootPending = id, nil
 			if e := h.eng.st.save(); e != nil {
 				// The root exists with this id; the in-memory binding keeps the
 				// topic alive until the process exits.
-				log.Printf("intake: feishu 自动开话题绑定未持久化: %s", errMessage(e, h.secrets))
+				h.logf("intake: feishu 自动开话题绑定未持久化: %s", errMessage(e, h.secrets))
 			}
 		}
 		h.eng.mu.Unlock()
@@ -471,20 +501,24 @@ func (h *feishuHub) sendAutoRoot(p *fsRootPending, conv *conversation, first boo
 		// The provider may have anchored the topic — now or on an earlier
 		// attempt: keep the saved request and its uuid, never resend on a
 		// guess. Past the window reconciliation takes over.
-		log.Printf("intake: feishu 自动开话题结果未确认: %s", errMessage(err, h.secrets))
+		f.Outcome, f.Reason = auditUnconfirmed, errMessage(err, h.secrets)
+		h.audit(f)
+		h.logf("intake: feishu 自动开话题结果未确认: %s", errMessage(err, h.secrets))
 		return ""
 	}
+	f.Outcome, f.Reason = auditFailed, errMessage(err, h.secrets)
+	h.audit(f)
 	// Definite non-send of the very first attempt: the message never left
 	// the process, so the saved request clears for a fresh recovery.
 	h.eng.mu.Lock()
 	if c := h.eng.st.st.Convs[conv.ID]; c != nil {
 		c.RootPending = nil
 		if e := h.eng.st.save(); e != nil {
-			log.Printf("intake: feishu 自动开话题失败记录未持久化: %s", errMessage(e, h.secrets))
+			h.logf("intake: feishu 自动开话题失败记录未持久化: %s", errMessage(e, h.secrets))
 		}
 	}
 	h.eng.mu.Unlock()
-	log.Printf("intake: feishu 自动开话题未送达: %s", errMessage(err, h.secrets))
+	h.logf("intake: feishu 自动开话题未送达: %s", errMessage(err, h.secrets))
 	return ""
 }
 
@@ -492,16 +526,23 @@ func (h *feishuHub) sendAutoRoot(p *fsRootPending, conv *conversation, first boo
 // window: it looks the exact saved body up in the bound chat's recent
 // history and binds the matched top-level text message. It never resends.
 // The caller holds h.delivery.Lock.
-func (h *feishuHub) reconcileAutoRoot(p *fsRootPending) string {
+func (h *feishuHub) reconcileAutoRoot(p *fsRootPending, project, issue string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
 	defer cancel()
 	id, err := h.cli.findChatMessage(ctx, "feishu 自动开话题核对", h.cfg.socketChat, p.Content, p.First.Add(-fsRootWindow))
+	f := auditFact{Project: project, Issue: issue, Entry: auditEntryRootReconcile,
+		RequestID: p.Key, MessageID: id, Outcome: auditReconciled, Effect: "auto root rebound from history"}
 	if err != nil {
-		log.Printf("intake: feishu 自动开话题核对失败: %s", errMessage(err, h.secrets))
+		f.Outcome, f.Reason = auditFailed, errMessage(err, h.secrets)
+		h.audit(f)
+		h.logf("intake: feishu 自动开话题核对失败: %s", errMessage(err, h.secrets))
 		return ""
 	}
 	if id == "" {
-		log.Printf("intake: feishu 自动开话题核对未找到原消息，保留待查")
+		f.MessageID = ""
+		f.Outcome, f.Reason = auditFailed, "未找到原消息，保留待查"
+		h.audit(f)
+		h.logf("intake: feishu 自动开话题核对未找到原消息，保留待查")
 		return ""
 	}
 	h.eng.mu.Lock()
@@ -510,7 +551,7 @@ func (h *feishuHub) reconcileAutoRoot(p *fsRootPending) string {
 		if c.Kind == "feishu" && c.Auto && c.RootPending == p && h.eng.fsBotMatch(c) {
 			c.Root, c.RootPending = id, nil
 			if e := h.eng.st.save(); e != nil {
-				log.Printf("intake: feishu 自动开话题绑定未持久化: %s", errMessage(e, h.secrets))
+				h.logf("intake: feishu 自动开话题绑定未持久化: %s", errMessage(e, h.secrets))
 			}
 			bound = true
 			break
@@ -518,8 +559,11 @@ func (h *feishuHub) reconcileAutoRoot(p *fsRootPending) string {
 	}
 	h.eng.mu.Unlock()
 	if !bound {
+		f.Outcome, f.Reason = auditFailed, "找不到待绑定的自动话题"
+		h.audit(f)
 		return ""
 	}
+	h.audit(f)
 	return id
 }
 
@@ -562,7 +606,7 @@ func (h *feishuHub) autoRootRequest(project, issue, content string) (*conversati
 	conv.RootPending = p
 	if err := h.eng.st.save(); err != nil {
 		conv.RootPending = nil // nothing was sent; a later notice may try again
-		log.Printf("intake: feishu 自动开话题请求未持久化，首发取消: %s", errMessage(err, h.secrets))
+		h.logf("intake: feishu 自动开话题请求未持久化，首发取消: %s", errMessage(err, h.secrets))
 		return nil, nil, rootExpired
 	}
 	return conv, p, rootStart
@@ -570,7 +614,7 @@ func (h *feishuHub) autoRootRequest(project, issue, content string) (*conversati
 
 func (h *feishuHub) actions(ctx context.Context, root, key string, it protocol.Item, at ...time.Time) {
 	if err := h.sendActions(ctx, root, key, it, at...); err != nil {
-		log.Printf("飞书工单操作卡片未确认送达 %s", errMessage(err, h.secrets))
+		h.logf("飞书工单操作卡片未确认送达 %s", errMessage(err, h.secrets))
 	}
 }
 
@@ -599,7 +643,7 @@ func (e *Engine) notifyWeb(it protocol.Item, c protocol.Comment) {
 		conv.Messages = append(conv.Messages, message{Role: "server", Text: c.Text, At: c.At, RequestID: c.RequestID})
 		trimMessages(conv)
 		if err := e.st.save(); err != nil {
-			log.Printf("Web 工单通知保存失败 %s", errMessage(err, e.secrets))
+			e.logf("Web 工单通知保存失败 %s", errMessage(err, e.secrets))
 		}
 		return
 	}

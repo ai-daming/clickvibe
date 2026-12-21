@@ -65,6 +65,59 @@ func onlineEventCount(t *testing.T, s *Server, project, issue string) int {
 	return n
 }
 
+// The delivery-chain audit records (#638) share the issue's event store
+// and its pack lifecycle. The archive fixtures assert the pack and query
+// mechanics over the events they author themselves, so these helpers
+// scope the counts and comparisons to authored (non-delivery) events.
+type authoredEventFile struct {
+	name  string
+	event p.Event
+}
+
+func authoredOnline(t *testing.T, s *Server, project, issue string) []authoredEventFile {
+	t.Helper()
+	files, err := os.ReadDir(s.logdir(project, issue))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []authoredEventFile
+	for _, f := range files {
+		if !strings.HasSuffix(f.Name(), ".json") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(s.logdir(project, issue), f.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var e p.Event
+		if err := json.Unmarshal(b, &e); err != nil {
+			t.Fatal(err)
+		}
+		if e.Kind != deliveryKind {
+			out = append(out, authoredEventFile{f.Name(), e})
+		}
+	}
+	return out
+}
+
+func authoredOnlineCount(t *testing.T, s *Server, project, issue string) int {
+	t.Helper()
+	return len(authoredOnline(t, s, project, issue))
+}
+
+func authoredEvents(es []p.Event) []p.Event {
+	var out []p.Event
+	for _, e := range es {
+		if e.Kind != deliveryKind {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
 // A merged, closed delivery with no pending state marks the real end; an
 // active, paused or undelivered issue is never marked.
 func TestIssueEndMarkProtection(t *testing.T) {
@@ -115,7 +168,7 @@ func TestIssueArchiveCompression(t *testing.T) {
 
 	// Inside the window the sweep is a no-op: everything stays online.
 	s.sweepIssueArchives(context.Background())
-	if n := onlineEventCount(t, s, "demo", "opaque"); n != 2 {
+	if n := authoredOnlineCount(t, s, "demo", "opaque"); n != 2 {
 		t.Fatalf("events packed inside the online window: %d", n)
 	}
 
@@ -126,11 +179,15 @@ func TestIssueArchiveCompression(t *testing.T) {
 	if n := onlineEventCount(t, s, "demo", "opaque"); n != 0 {
 		t.Fatalf("online events survived compression: %d", n)
 	}
-	if st := s.IssueArchiveStatus("demo", "opaque"); st.Phase != "compressed" || st.Archived != 2 {
+	packed, _, err := loadArchive(filepath.Join(s.iaDir("demo", "opaque"), issueArchiveFile))
+	if err != nil || len(authoredEvents(packed.Events)) != 2 {
+		t.Fatalf("archive: %d %v", len(packed.Events), err)
+	}
+	if st := s.IssueArchiveStatus("demo", "opaque"); st.Phase != "compressed" {
 		t.Fatalf("status: %+v", st)
 	}
 	logs, err := s.Logs(t.Context(), "demo", "opaque")
-	if err != nil || len(logs) != 2 {
+	if err != nil || len(authoredEvents(logs)) != 2 {
 		t.Fatalf("archived query: %d %v", len(logs), err)
 	}
 
@@ -143,7 +200,7 @@ func TestIssueArchiveCompression(t *testing.T) {
 		t.Fatalf("duplicate re-archived online: %d", n)
 	}
 	logs, err = s.Logs(t.Context(), "demo", "opaque")
-	if err != nil || len(logs) != 2 {
+	if err != nil || len(authoredEvents(logs)) != 2 {
 		t.Fatalf("duplicate replay changed the record: %d %v", len(logs), err)
 	}
 
@@ -155,10 +212,10 @@ func TestIssueArchiveCompression(t *testing.T) {
 	_ = e
 }
 
-// After 30+180 days the archive compacts to goal, result, approvals,
-// commits and artifact references; plain command noise is dropped, the
-// goal comes from the delivered issue title, and conflict detection
-// survives on the retained fingerprints.
+// After 30+180 days the archive compaction (#636) no longer deletes
+// anything: every detail stays queryable, the goal comes from the
+// delivered issue title, a rebuildable summary joins the record, and
+// conflict detection survives on the fingerprints.
 func TestIssueArchiveCompaction(t *testing.T) {
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
@@ -171,7 +228,9 @@ func TestIssueArchiveCompaction(t *testing.T) {
 	s.now = func() time.Time { return base.Add(211 * 24 * time.Hour) }
 	s.sweepIssueArchives(context.Background())
 
-	if st := s.IssueArchiveStatus("demo", "opaque"); st.Phase != "compacted" {
+	// #636: the summary is written once per cycle; the header stays
+	// "compressed" — "compacted" names only pre-#636 reduced packages.
+	if st := s.IssueArchiveStatus("demo", "opaque"); st.Phase != "compressed" {
 		t.Fatalf("status: %+v", st)
 	}
 	logs, err := s.Logs(t.Context(), "demo", "opaque")
@@ -185,8 +244,8 @@ func TestIssueArchiveCompaction(t *testing.T) {
 	if !kinds["done"] || !kinds["artifact"] {
 		t.Fatalf("compaction lost evidence: %v", kinds)
 	}
-	if kinds["command"] || kinds["talk"] {
-		t.Fatalf("compaction kept detail noise: %v", kinds)
+	if !kinds["command"] || !kinds["talk"] {
+		t.Fatalf("compaction dropped detail originals: %v", kinds)
 	}
 	// The goal is the delivered issue's own title — never the runner's
 	// start text, which only names the project.
@@ -241,7 +300,7 @@ func TestIssueArchiveLateSupplement(t *testing.T) {
 	if !found {
 		t.Fatal("late supplement lost after merge")
 	}
-	if st := s.IssueArchiveStatus("demo", "opaque"); st.Phase != "compacted" {
+	if st := s.IssueArchiveStatus("demo", "opaque"); st.Phase != "compressed" {
 		t.Fatalf("status: %+v", st)
 	}
 	// And never crosses to another issue's query.
@@ -291,7 +350,7 @@ func TestIssueArchiveSourceReclaimInterrupted(t *testing.T) {
 		t.Fatalf("replayed source copy survived: %d", n)
 	}
 	logs, err := s.Logs(t.Context(), "demo", "opaque")
-	if err != nil || len(logs) != 1 {
+	if err != nil || len(authoredEvents(logs)) != 1 {
 		t.Fatalf("archive after interrupted reclaim: %d %v", len(logs), err)
 	}
 }
@@ -387,7 +446,7 @@ func TestIssueArchiveWrongScope(t *testing.T) {
 	base := s.now()
 	s.now = func() time.Time { return base.Add(31 * 24 * time.Hour) }
 	s.sweepIssueArchives(context.Background())
-	if n := onlineEventCount(t, s, "demo", "opaque"); n != 1 {
+	if n := authoredOnlineCount(t, s, "demo", "opaque"); n != 1 {
 		t.Fatalf("wrong-scope sweep touched the online source: %d", n)
 	}
 }
@@ -408,7 +467,7 @@ func TestIssueArchiveExternalReopen(t *testing.T) {
 	if _, ok := s.readIssueEnd("demo", "opaque"); ok {
 		t.Fatal("reopened issue keeps its end mark")
 	}
-	if n := onlineEventCount(t, s, "demo", "opaque"); n != 1 {
+	if n := authoredOnlineCount(t, s, "demo", "opaque"); n != 1 {
 		t.Fatalf("reopened issue was archived: %d", n)
 	}
 	if st := s.IssueArchiveStatus("demo", "opaque"); st.Phase != "" {
@@ -428,7 +487,7 @@ func TestIssueArchiveLegacyMarkNoTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.sweepIssueArchives(context.Background())
-	if n := onlineEventCount(t, s, "demo", "opaque"); n != 1 {
+	if n := authoredOnlineCount(t, s, "demo", "opaque"); n != 1 {
 		t.Fatalf("legacy-marked issue archived without a window: %d", n)
 	}
 	m, ok := s.readIssueEnd("demo", "opaque")

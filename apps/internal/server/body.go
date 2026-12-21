@@ -128,7 +128,7 @@ func (s *Server) decideBody(ctx context.Context, pr p.Project, i p.Issue, d *dec
 // cancellation stays.
 func (s *Server) rejectBody(ctx context.Context, pr p.Project, i p.Issue, d *decision, a p.Action) error {
 	if d.Proposal.Status == "applying" {
-		return errors.New("正文修改正在写入，请先核对写入结果再拒绝")
+		return s.refuseEffect(a, "正文修改正在写入，请先核对写入结果再拒绝", "提案仍为 applying，正文未变更")
 	}
 	if i.Closed {
 		// A closed or merged issue takes no more external writes: discard
@@ -143,23 +143,27 @@ func (s *Server) rejectBody(ctx context.Context, pr p.Project, i p.Issue, d *dec
 			d.Detail = detail
 		}
 		if e := d.save(ctx, pr, i.ID); e != nil {
-			return e
+			return s.auditFailure(a, e, "拒绝结果未持久化；正文未变更")
 		}
-		return errors.New(detail)
+		return s.refuseEffect(a, detail, "提案已清除，工单已关闭，正文未变更")
 	}
 	text := strings.TrimSpace(a.Text)
 	if text == "" {
 		text = "已拒绝正文修改提案，按当前正文继续。"
 	}
 	if err := s.postComment(ctx, pr.Name, i.ID, p.Comment{Role: "user", Text: text, RequestID: a.RequestID}); err != nil {
-		return err
+		return s.auditFailure(a, err, "拒绝理由评论未确认；提案保留，正文未变更")
 	}
 	waiting := d.Proposal.Waiting
 	d.Proposal = nil
 	if waiting && d.Hold == "needs_input" {
 		d.Hold, d.Detail = "", ""
 	}
-	return d.save(ctx, pr, i.ID)
+	if err := d.save(ctx, pr, i.ID); err != nil {
+		return s.auditFailure(a, err, "拒绝结果未持久化；正文未变更")
+	}
+	reason := strings.TrimSpace(a.Text)
+	return s.auditAction(a, "accepted", reason, "正文修改提案已拒绝，正文未变更")
 }
 
 // adoptBody applies the proposal as the single writer. One attempt, then a
@@ -171,7 +175,7 @@ func (s *Server) adoptBody(ctx context.Context, pr p.Project, i p.Issue, d *deci
 	h := s.hosts[pr.Name]
 	editor, ok := h.(p.BodyEditor)
 	if !ok {
-		return errors.New("project host cannot edit issue bodies")
+		return s.refuseEffect(a, "project host cannot edit issue bodies", "未写入正文")
 	}
 	prop := *d.Proposal
 	if i.Closed {
@@ -187,16 +191,22 @@ func (s *Server) adoptBody(ctx context.Context, pr p.Project, i p.Issue, d *deci
 			d.Detail = detail
 		}
 		if e := d.save(ctx, pr, i.ID); e != nil {
-			return e
+			return s.auditFailure(a, e, "采纳结果未持久化；正文未变更")
 		}
-		return errors.New(detail)
+		return s.refuseEffect(a, detail, "提案已清除，工单已关闭，正文未变更")
 	}
 	title, body := prop.Title, preserveRequestMarker(i.Body, prop.Body)
 	if prop.Status == "applying" && bodyApplied(i, title, body) {
 		// A previous attempt already landed (lost receipt or restart):
 		// finish the bookkeeping without writing again. Checked before the
 		// digest so a landed write is never mistaken for a foreign edit.
-		return s.finishBody(ctx, pr, i, d, a)
+		if err := s.finishBody(ctx, pr, i, d, a); err != nil {
+			if ae := s.auditAction(a, "applied", Safe(err), "正文已应用并回读确认；记录清理未完成"); ae != nil {
+				return errors.Join(err, ae)
+			}
+			return err
+		}
+		return s.auditAction(a, "applied", "", "正文已是提案内容，确认完成，未重复写入")
 	}
 	if digest(i) != prop.Base {
 		// The live body moved after the proposal was bound: the proposal is
@@ -214,20 +224,34 @@ func (s *Server) adoptBody(ctx context.Context, pr p.Project, i p.Issue, d *deci
 			d.Detail = void
 		}
 		if e := d.save(ctx, pr, i.ID); e != nil {
-			return e
+			return s.auditFailure(a, e, "过期提案清理未持久化；正文未变更")
 		}
+		effect := "提案已过期作废，正文未变更"
 		if asked {
 			if e := s.postComment(ctx, pr.Name, i.ID, p.Comment{Role: "user", Text: "正文修改提案已过期作废，请按当前正文继续。"}); e != nil {
+				effect = "提案已过期作废，正文未变更；提醒评论发送失败：" + Safe(e)
+				if ae := s.auditAction(a, "rejected", void, effect); ae != nil {
+					return errors.Join(fmt.Errorf("提案已过期作废，但提醒评论发送失败：%s", Safe(e)), ae)
+				}
 				return fmt.Errorf("提案已过期作废，但提醒评论发送失败：%s", Safe(e))
 			}
+		}
+		if ae := s.auditAction(a, "rejected", void, effect); ae != nil {
+			return ae
 		}
 		return errors.New("提案已过期：确认前正文已被更新，未写入任何修改")
 	}
 	if d.Proposal.Status != "applying" {
 		d.Proposal.Status = "applying"
 		if e := d.save(ctx, pr, i.ID); e != nil {
-			return e
+			return s.auditFailure(a, e, "提案状态未持久化；未写入正文")
 		}
+	}
+	// The human instruction is durable before the external write: a lost
+	// receipt or crash after this point still leaves the decision recorded,
+	// and the follow-up outcome record shows the verified result.
+	if e := s.auditAction(a, "accepted", "", "正文修改已受理，正在写入并等待回读确认"); e != nil {
+		return e
 	}
 	writeErr := func() error {
 		_, err := editor.UpdateBody(ctx, i.ID, title, body)
@@ -235,16 +259,30 @@ func (s *Server) adoptBody(ctx context.Context, pr p.Project, i p.Issue, d *deci
 	}()
 	fresh, err := h.Get(ctx, i.ID)
 	if err != nil {
-		return uncertainBody(pr, i, d, err)
+		res := uncertainBody(pr, i, d, err)
+		if ae := s.auditAction(a, "unknown", Safe(err), "正文写入结果未确认；再次确认先核对实际正文，不盲目重写"); ae != nil {
+			return errors.Join(res, ae)
+		}
+		return res
 	}
 	if !bodyApplied(fresh, title, body) {
 		cause := errors.New("body edit not confirmed by read-back")
 		if writeErr != nil {
 			cause = writeErr
 		}
-		return uncertainBody(pr, i, d, cause)
+		res := uncertainBody(pr, i, d, cause)
+		if ae := s.auditAction(a, "unknown", Safe(cause), "正文写入结果未确认；再次确认先核对实际正文，不盲目重写"); ae != nil {
+			return errors.Join(res, ae)
+		}
+		return res
 	}
-	return s.finishBody(ctx, pr, i, d, a)
+	if err := s.finishBody(ctx, pr, i, d, a); err != nil {
+		if ae := s.auditAction(a, "applied", Safe(err), "正文已更新并回读确认；记录清理未完成"); ae != nil {
+			return errors.Join(err, ae)
+		}
+		return err
+	}
+	return s.auditAction(a, "applied", "", "正文已更新并回读确认，提案已清理")
 }
 
 // uncertainBody keeps the proposal in its applying state with a bounded,

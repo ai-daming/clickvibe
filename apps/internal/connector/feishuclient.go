@@ -409,10 +409,17 @@ func (c *fsClient) recallMessage(ctx context.Context, messageID string) error {
 	return err
 }
 
+// replyReceipt posts one in-thread text reply and returns Feishu's echoed
+// platform message id (the receipt #638 preserves for a segment) alongside
+// the bounded, redacted failure that may leave the outcome unknown.
+func (c *fsClient) replyReceipt(ctx context.Context, rootID, key, text string) (string, error) {
+	content, _ := json.Marshal(map[string]string{"text": clipRunes(text, fsMaxReply)})
+	return c.post(ctx, "feishu reply", rootID, key, "text", string(content))
+}
+
 // reply posts one in-thread text reply.
 func (c *fsClient) reply(ctx context.Context, rootID, key, text string) error {
-	content, _ := json.Marshal(map[string]string{"text": clipRunes(text, fsMaxReply)})
-	_, err := c.post(ctx, "feishu reply", rootID, key, "text", string(content))
+	_, err := c.replyReceipt(ctx, rootID, key, text)
 	return err
 }
 

@@ -278,3 +278,41 @@ func TestRecapDriftsOnlyPositive(t *testing.T) {
 		t.Fatalf("a negative queue failure count must stay unknown, got %v", *got)
 	}
 }
+
+// TestRecapCompactedZeroUnknown: a compacted-phase source cannot prove a
+// zero guardrail count — the old 210-day compaction stripped exactly the
+// watchdog, context_rotation and halt kinds, so their absence there is a
+// lost measurement. Even with a features-capable runner start, a trail
+// that includes compacted records shows unknown, never a guessed zero;
+// positive counts stay real, and a fully retained (compressed or online)
+// trail still reads a confirmed zero. A compacted cycle reopened with a
+// new online cycle stays unconfirmed for zero because one stripped cycle
+// is enough to lose a trigger, while a trigger observed anywhere counts.
+func TestRecapCompactedZeroUnknown(t *testing.T) {
+	t.Parallel()
+	compacted := func(e p.Event) p.Event {
+		e.ArchivePhase = "compacted"
+		return e
+	}
+	start := compacted(p.Event{ID: "s", Agent: "runner", Role: "runner", Kind: "start", Session: "run-a"})
+	zero, one, nilInt := 0, 1, (*int)(nil)
+
+	// compacted trail, runner proven, no triggers: unknown, never zero
+	checkRecap(t, projectRecap([]p.Event{start}, 0),
+		recapWant{watchdogs: nilInt, rotations: nilInt, breaks: nilInt})
+	// positive trigger inside the compacted trail still counts
+	watch := compacted(p.Event{ID: "w", Agent: "team", Role: "system", Kind: "watchdog", Session: "run-a"})
+	checkRecap(t, projectRecap([]p.Event{start, watch}, 0),
+		recapWant{watchdogs: &one, rotations: nilInt, breaks: nilInt})
+	// a fully retained trail (online/compressed phase) confirms the zero
+	retained := p.Event{ID: "s2", Agent: "runner", Role: "runner", Kind: "start", Session: "run-b"}
+	checkRecap(t, projectRecap([]p.Event{retained}, 0),
+		recapWant{watchdogs: &zero, rotations: &zero, breaks: &zero})
+	// compacted cycle reopened with a new retained cycle, no triggers:
+	// the stripped cycle could have lost one, so zero stays unconfirmed
+	checkRecap(t, projectRecap([]p.Event{start, retained}, 0),
+		recapWant{watchdogs: nilInt, rotations: nilInt, breaks: nilInt})
+	// a trigger observed anywhere in the mixed trail counts once
+	checkRecap(t, projectRecap([]p.Event{start, retained, watch}, 0),
+		recapWant{watchdogs: &one, rotations: nilInt, breaks: nilInt})
+}

@@ -318,7 +318,7 @@ func TestAutoRootExpiredForgedBodyNotBound(t *testing.T) {
 func TestAutoRootExpiredNoMatchKeepsRequest(t *testing.T) {
 	f := newFakeFeishu("fs-secret-xyz")
 	d := &notifyDesk{mockDesk: newMockDesk()}
-	_, eng := newSocketHub(t, f, t.TempDir(), d)
+	hub, eng := newSocketHub(t, f, t.TempDir(), d)
 	f.setFailRoot(false, true)
 	it, msg := startComment("e1")
 	d.send(it, msg)
@@ -331,7 +331,7 @@ func TestAutoRootExpiredNoMatchKeepsRequest(t *testing.T) {
 	eng.mu.Unlock()
 	f.setFailRoot(false, false)
 	f.setMissHistory(true) // the original message cannot be found
-	logs := captureProgressLogs(t)
+	logs := captureProgressLogs(t, hub)
 	d.send(it, protocol.Comment{Role: "server", RequestID: "e2", Text: "超窗无结果"})
 	select {
 	case r := <-f.roots:
@@ -361,7 +361,7 @@ func TestAutoRootExpiredNoMatchKeepsRequest(t *testing.T) {
 func TestAutoRootPageCapExhaustedKeepsRequest(t *testing.T) {
 	f := newFakeFeishu("fs-secret-xyz")
 	d := &notifyDesk{mockDesk: newMockDesk()}
-	_, eng := newSocketHub(t, f, t.TempDir(), d)
+	hub, eng := newSocketHub(t, f, t.TempDir(), d)
 	f.setFailRoot(false, true)
 	it, msg := startComment("e1")
 	d.send(it, msg)
@@ -377,7 +377,7 @@ func TestAutoRootPageCapExhaustedKeepsRequest(t *testing.T) {
 	f.history = nil // the original is not reachable; pages come back empty
 	f.mu.Unlock()
 	f.setMoreHistory(true) // every page claims has_more, never proven absent
-	logs := captureProgressLogs(t)
+	logs := captureProgressLogs(t, hub)
 	d.send(it, protocol.Comment{Role: "server", RequestID: "e2", Text: "超窗翻页上限"})
 	select {
 	case r := <-f.roots:

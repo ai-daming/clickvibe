@@ -8,7 +8,7 @@ package connector
 
 import (
 	"bytes"
-	"log"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -91,11 +91,12 @@ func TestDoneMarkerSuppressesReactionAfterRestart(t *testing.T) {
 // does not retry the reaction (the outcome may be unknown).
 func TestCompletionReactionFailureIsBoundedAndQuiet(t *testing.T) {
 	t.Parallel()
-	d, f, _, _ := doneSetup(t)
+	d, f, _, h := doneSetup(t)
 	f.setFailReact(true)
 	var buf bytes.Buffer
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(log.Default().Writer()) })
+	prev := h.logf
+	h.logf = func(format string, args ...any) { fmt.Fprintf(&buf, format, args...) }
+	t.Cleanup(func() { h.logf = prev })
 	done := doneItem()
 	d.send(done, protocol.Comment{Role: "server", Text: "本次执行结束。" + done.Reply(), RequestID: "finish-4"})
 	if rep := f.waitReply(t); !strings.Contains(rep.text, "🎉 已完成") {
@@ -137,13 +138,15 @@ func TestCompletionReactionOnlyOnClosedAndMerged(t *testing.T) {
 // ✅ reaction exactly once: the terminal mark must not depend on the
 // banner reply's delivery.
 func TestCompletionReactionDespiteFailedReply(t *testing.T) {
-	// Sequential on purpose: it captures the process-wide log output, which
-	// parallel tests would clobber through their own SetOutput calls.
-	d, f, _, _ := doneSetup(t)
+	t.Parallel()
+	// The hub's own log sink is captured: the process-wide logger stays
+	// untouched, so parallel tests never clobber it.
+	d, f, _, h := doneSetup(t)
 	f.setFailReply(true)
 	var buf bytes.Buffer
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(log.Default().Writer()) })
+	prev := h.logf
+	h.logf = func(format string, args ...any) { fmt.Fprintf(&buf, format, args...) }
+	t.Cleanup(func() { h.logf = prev })
 	d.send(doneItem(), protocol.Comment{Role: "server", Text: "本次执行结束。", RequestID: "finish-6"})
 	if got := f.waitReact(t); got != "original\x00DONE" {
 		t.Fatalf("a failed completion reply must still arm the reaction: %q", got)

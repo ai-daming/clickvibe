@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -26,18 +27,20 @@ type fsReplyReq struct {
 }
 
 type fakeFeishu struct {
-	mu        sync.Mutex
-	replies   chan fsReplyReq
-	roots     chan fsRootReq
-	reacts    chan string // message ids that received an emoji reaction
-	failReply bool
-	failToken bool
-	failRoot  bool // definite failure: HTTP 500 on a top-level send
-	dropRoot  bool // unknown outcome: connection closed without a response
-	failReact bool // HTTP 500 on a reaction POST
-	rootID    string
-	rootIDSet bool
-	secret    string
+	mu          sync.Mutex
+	replies     chan fsReplyReq
+	roots       chan fsRootReq
+	reacts      chan string // message ids that received an emoji reaction
+	failReply   bool
+	dropReply   bool // response lost after the reply landed on the platform
+	replyLanded int
+	failToken   bool
+	failRoot    bool // definite failure: HTTP 500 on a top-level send
+	dropRoot    bool // unknown outcome: connection closed without a response
+	failReact   bool // HTTP 500 on a reaction POST
+	rootID      string
+	rootIDSet   bool
+	secret      string
 	// history records every top-level message the server received, even
 	// when the receipt never reached the client (drop or HTTP 500), so
 	// reconciliation can find a message whose outcome was unknown.
@@ -325,10 +328,21 @@ func (f *fakeFeishu) server(t *testing.T) *httptest.Server {
 		// The reply path is /open-apis/im/v1/messages/<root>/reply.
 		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 		f.mu.Lock()
-		fail := f.failReply
+		fail, drop := f.failReply, f.dropReply
+		if !fail {
+			f.replyLanded++
+		}
 		f.mu.Unlock()
 		if !fail {
 			f.replies <- fsReplyReq{kind: req.Kind, rootID: parts[4], auth: auth, text: obj.Text}
+		}
+		if drop && !fail {
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, _ := hj.Hijack(); conn != nil {
+					conn.Close()
+				}
+			}
+			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		if fail {
@@ -369,6 +383,20 @@ func (f *fakeFeishu) setFailReply(v bool) {
 	f.mu.Lock()
 	f.failReply = v
 	f.mu.Unlock()
+}
+
+// setDropReply makes the reply land and then lose the response, the classic
+// unknown-outcome write whose effect is real but unconfirmed.
+func (f *fakeFeishu) setDropReply(v bool) {
+	f.mu.Lock()
+	f.dropReply = v
+	f.mu.Unlock()
+}
+
+func (f *fakeFeishu) replyLandedCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.replyLanded
 }
 
 // setFailReact makes every reaction POST answer HTTP 500.
@@ -620,6 +648,7 @@ func TestFeishuQueueFullReturns503(t *testing.T) {
 		cli:     newFSClient(ft.eng.cfg.Feishu),
 		queue:   make(chan fsJob, 1),
 		secrets: []string{ft.eng.cfg.Feishu.AppSecret, ft.eng.cfg.Feishu.VerificationToken},
+		logf:    log.Printf,
 	}
 	hub.queue <- fsJob{Chat: "oc-full", Root: "om-full", User: "ou_a", Who: fsIdentity("p2p", "oc-full", "om-full", "ou_a"), Kind: "p2p", MsgID: "om-full"}
 	srv := httptest.NewServer(hub)

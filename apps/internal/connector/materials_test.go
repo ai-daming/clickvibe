@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -219,7 +220,7 @@ func TestMediaWebhookDownloadAndReply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &feishuHub{eng: e, cfg: cfg.Feishu, cli: newFSClient(cfg.Feishu), queue: make(chan fsJob, 2)}
+	h := &feishuHub{eng: e, cfg: cfg.Feishu, cli: newFSClient(cfg.Feishu), queue: make(chan fsJob, 2), logf: log.Printf}
 	var msg map[string]any
 	json.Unmarshal([]byte(fsMsgBody("evt", "om-note", "om-topic", "oc-x", "group", "user", fsOIDA, "")), &msg)
 	m := msg["event"].(map[string]any)["message"].(map[string]any)
@@ -298,7 +299,7 @@ curl --noproxy '*' -fsS -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &feishuHub{eng: e, cfg: cfg.Feishu, cli: newFSClient(cfg.Feishu)}
+	h := &feishuHub{eng: e, cfg: cfg.Feishu, cli: newFSClient(cfg.Feishu), logf: log.Printf}
 	h.process(fsJob{Chat: "oc_a", Root: "om_topic", MsgID: "om_in", Who: "user", Text: "只发附件"})
 	if attempts != 1 || notices != 1 {
 		t.Fatal(attempts, notices)

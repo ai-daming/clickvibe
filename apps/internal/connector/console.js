@@ -268,6 +268,7 @@ function actionButton(label, cls, onClick) {
 }
 function doAction(req, btn) {
   busy(btn, true);
+  if (!req.request_id) req = Object.assign({request_id: newClientRef()}, req);
   api('/api/actions', {body: req}).then(function() {
     busy(btn, false);
     loadItems();
@@ -475,7 +476,7 @@ function updateDetails(container, it, header, technical) {
     var decide = function(accept, label, cls) {
       var b = actionButton(label, cls, function() {
         busy(b, true);
-        api('/api/issues/body', {body: {project: it.project, issue: it.issue.id, accept: accept, digest: prop.id}}).then(function() {
+        api('/api/issues/body', {body: {project: it.project, issue: it.issue.id, accept: accept, digest: prop.id, request_id: newClientRef()}}).then(function() {
           busy(b, false);
           loadItems();
         }).catch(function(e){ busy(b, false); banner('items-banner','error', e.message); });

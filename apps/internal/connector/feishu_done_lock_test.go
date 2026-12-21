@@ -10,7 +10,6 @@ package connector
 import (
 	"bytes"
 	"fmt"
-	"log"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -94,11 +93,14 @@ func TestTerminalCompletionRunsOutsideDeliveryLock(t *testing.T) {
 // bound when the reply landed, the store lost the binding — logs one
 // bounded line naming the root and never attempts a guessable reaction.
 func TestMarkDoneWithoutBoundTopicRootIsDiagnosed(t *testing.T) {
-	// Sequential on purpose: it captures the process-wide log output.
+	t.Parallel()
+	// The hub's own log sink is captured: the process-wide logger stays
+	// untouched, so parallel tests never clobber it.
 	_, f, _, h := doneSetup(t)
 	var buf bytes.Buffer
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(log.Default().Writer()) })
+	prev := h.logf
+	h.logf = func(format string, args ...any) { fmt.Fprintf(&buf, format, args...) }
+	t.Cleanup(func() { h.logf = prev })
 	h.markDone("om_gone", "7")
 	line := buf.String()
 	if !strings.Contains(line, "om_gone") || !strings.Contains(line, "跳过") {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
 	"strings"
 	"time"
 
@@ -84,7 +83,7 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		if err := h.eng.st.save(); err != nil {
 			c.ProgressCardID = "" // nothing was sent; a later tick may try again
 			h.eng.mu.Unlock()
-			log.Printf("intake: feishu 进展卡片未持久化，首发取消: %s", errMessage(err, h.secrets))
+			h.logf("intake: feishu 进展卡片未持久化，首发取消: %s", errMessage(err, h.secrets))
 			return
 		}
 	}
@@ -94,14 +93,25 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
 	defer cancel()
 	if cardID == "" {
-		id, err := h.cli.sendCard(ctx, root, "progress-"+root, progressCard(issue, s))
+		card := progressCard(issue, s)
+		id, err := h.cli.sendCard(ctx, root, "progress-"+root, card)
 		if err == nil && (!validFsID(id) || id == root) {
 			err = failf("feishu 进展卡片首发", "服务返回非法消息号")
 		}
+		f := auditFact{Project: project, Issue: issue, Entry: auditEntryProgressSend,
+			RequestID: "progress-" + root, MessageID: id, Version: cardVersion(card),
+			Outcome: auditSent, Effect: "stage=" + s.Stage}
 		if err != nil {
-			log.Printf("intake: feishu 进展卡片首发未确认: %s", errMessage(err, h.secrets))
+			f.Outcome = auditFailed
+			if fsOutcomeUnknown(err) {
+				f.Outcome = auditUnconfirmed
+			}
+			f.Reason = errMessage(err, h.secrets)
+			h.audit(f)
+			h.logf("intake: feishu 进展卡片首发未确认: %s", errMessage(err, h.secrets))
 			return
 		}
+		h.audit(f)
 		h.eng.mu.Lock()
 		defer h.eng.mu.Unlock()
 		if c := h.eng.st.st.Convs[cid]; c != nil {
@@ -112,15 +122,26 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 			// The card exists with this id; in-memory updates keep patching
 			// it until the process exits, and the persisted sentinel still
 			// forbids a repost after a restart.
-			log.Printf("intake: feishu 进展卡片消息号未持久化: %s", errMessage(err, h.secrets))
+			h.logf("intake: feishu 进展卡片消息号未持久化: %s", errMessage(err, h.secrets))
 		}
 		return
 	}
-	if err := h.cli.patchCard(ctx, cardID, progressCard(issue, s)); err != nil {
-		log.Printf("intake: feishu 进展卡片更新未确认: %s", errMessage(err, h.secrets))
+	card := progressCard(issue, s)
+	if err := h.cli.patchCard(ctx, cardID, card); err != nil {
+		f := auditFact{Project: project, Issue: issue, Entry: auditEntryProgressEdit,
+			RequestID: "progress-" + root, MessageID: cardID, Version: cardVersion(card),
+			Outcome: auditFailed, Reason: errMessage(err, h.secrets), Effect: "stage=" + s.Stage}
+		if fsOutcomeUnknown(err) {
+			f.Outcome = auditUnconfirmed
+		}
+		h.audit(f)
+		h.logf("intake: feishu 进展卡片更新未确认: %s", errMessage(err, h.secrets))
 		h.markProgress(cid, s, now, true)
 		return
 	}
+	h.audit(auditFact{Project: project, Issue: issue, Entry: auditEntryProgressEdit,
+		RequestID: "progress-" + root, MessageID: cardID, Version: cardVersion(card),
+		Outcome: auditConfirmed, Effect: "stage=" + s.Stage})
 	h.markProgress(cid, s, now, false)
 }
 
