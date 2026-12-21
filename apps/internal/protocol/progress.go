@@ -16,29 +16,44 @@ type ProgressSummary struct {
 	IssueURL string           `json:"issue_url,omitempty"`
 	PRURL    string           `json:"pr_url,omitempty"`
 	Members  []MemberProgress `json:"members,omitempty"`
-	// Milestones is the bounded recent milestone flow (latest first, at
-	// most 8), projected by the Server from the sanitized collaboration
-	// event stream.
+	// Milestones is the bounded recent milestone stream: at most
+	// MaxProgressMilestones entries, newest first. Every entry carries only
+	// a server-rendered time, a whitelisted role and a fixed display
+	// phrase — never an event body, command, message or model text.
 	Milestones []ProgressMilestone `json:"milestones,omitempty"`
+}
+
+// MaxProgressMilestones bounds the milestone stream a card renders.
+const MaxProgressMilestones = 8
+
+// ProgressMilestone is one collaboration milestone's display facts: the
+// compact server-rendered time (same rendering as ActiveAt), a bounded
+// whitelisted role label and the fixed display phrase for the milestone
+// kind. It carries nothing else about the event — the original text, IDs
+// and kind stay in the archive.
+type ProgressMilestone struct {
+	At      string `json:"at"`
+	Actor   string `json:"actor"`
+	Summary string `json:"summary"`
 }
 
 // Equal is the deterministic content equivalence: a summary with slices can
 // no longer use ==, so both the Server tests and the connector's change
 // comparison use this one authoritative comparison. An absent and an empty
-// member list are the same content.
+// list are the same content for the member and milestone slices alike.
 func (s ProgressSummary) Equal(o ProgressSummary) bool {
 	if s.Stage != o.Stage || s.Pulse != o.Pulse || s.NeedsAction != o.NeedsAction ||
 		s.ActiveAt != o.ActiveAt || s.IssueURL != o.IssueURL || s.PRURL != o.PRURL ||
 		len(s.Members) != len(o.Members) || len(s.Milestones) != len(o.Milestones) {
 		return false
 	}
-	for i := range s.Milestones {
-		if s.Milestones[i] != o.Milestones[i] {
+	for i := range s.Members {
+		if s.Members[i] != o.Members[i] {
 			return false
 		}
 	}
-	for i := range s.Members {
-		if s.Members[i] != o.Members[i] {
+	for i := range s.Milestones {
+		if s.Milestones[i] != o.Milestones[i] {
 			return false
 		}
 	}
