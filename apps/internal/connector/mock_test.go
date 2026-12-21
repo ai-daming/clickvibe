@@ -29,6 +29,7 @@ type mockDesk struct {
 	pinErr     error
 	pinned     []string
 	createHook func()
+	itemGate   chan struct{} // when set, every Item call blocks until it closes
 	progressFn func(project, issue string, summary protocol.ProgressSummary, started bool)
 }
 
@@ -189,6 +190,15 @@ func appendUnique(list []string, v string) []string {
 }
 
 func (m *mockDesk) Item(ctx context.Context, project, issue string) (protocol.Item, error) {
+	m.mu.Lock()
+	gate := m.itemGate
+	m.mu.Unlock()
+	if gate != nil {
+		// Deterministic test hook: park the reader outside the mutex so a
+		// test can hold it between the connector's initial section and a
+		// later attention commit.
+		<-gate
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, it := range m.items[project] {

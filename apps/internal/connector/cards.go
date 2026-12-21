@@ -77,33 +77,43 @@ func cardAllowed(status, action string) bool {
 // sendActions posts one card into the original topic, only while that topic
 // still is an original (non-reused) binding of this project and issue; other
 // statuses and foreign projects send nothing. The "/actions" uuid key stays
-// distinct from the status text send of the same logical event.
-func (h *feishuHub) sendActions(ctx context.Context, root, key string, item protocol.Item) error {
+// distinct from the status text send of the same logical event. The optional
+// producer time orders stamped announcements; zero means unknown.
+func (h *feishuHub) sendActions(ctx context.Context, root, key string, item protocol.Item, at ...time.Time) error {
 	if key == "" || !validFsID(root) {
 		return failf("feishu card", "缺少卡片发送目标")
 	}
-	card, ok := h.cardPayload(item, root)
-	if !ok || item.Project != h.cfg.Project {
-		return nil
+	var stamp time.Time
+	if len(at) > 0 {
+		stamp = at[0]
 	}
 	h.eng.mu.Lock()
-	owner := h.cardOwnerLocked("", root, item.Project, item.Issue.ID)
+	conv := h.cardConvLocked("", root, item.Project, item.Issue.ID)
+	var mentions []string
+	marked, rolled := false, attentionSnapshot{}
+	if conv != nil && item.Project == h.cfg.Project {
+		mentions, marked, rolled = h.attentionCardLocked(conv, item, key, stamp)
+	}
 	h.eng.mu.Unlock()
-	if owner == "" {
+	if conv == nil || item.Project != h.cfg.Project {
+		return nil
+	}
+	card, ok := h.cardPayload(item, root, mentions)
+	if !ok {
+		if marked {
+			h.rollbackAttentionSnapshot(conv.ID, rolled)
+		}
 		return nil
 	}
 	_, err := h.cli.sendCard(ctx, root, key+"/actions", card)
-	return err
-}
-
-// cardOwnerLocked returns the owner identity of the original (non-reused)
-// feishu conversation bound to a topic, or "" when nothing matches; chat ""
-// matches any chat (send path). The caller must already hold h.eng.mu.
-func (h *feishuHub) cardOwnerLocked(chat, root, project, issue string) string {
-	if c := h.cardConvLocked(chat, root, project, issue); c != nil {
-		return c.User
+	if err != nil && marked && !fsOutcomeUnknown(err) {
+		// Definite non-send: the message never left the process, so restore
+		// the prior event/marker state and the same stall round may still
+		// remind once. An unknown outcome keeps the state — the provider may
+		// have delivered the mention-bearing card.
+		h.rollbackAttentionSnapshot(conv.ID, rolled)
 	}
-	return ""
+	return err
 }
 
 // cardConvLocked returns the original (non-reused) feishu conversation bound
@@ -128,10 +138,17 @@ func (h *feishuHub) sign(item protocol.Item, root, action string) cardBind {
 // status needs no card. It carries only the issue number, the candidate head
 // for approvals, the signed actions and the Web Console fallback note. An
 // open body proposal replaces the regular card: the proposer must see the
-// proposed title and body with the reason, and decide explicitly.
-func (h *feishuHub) cardPayload(item protocol.Item, root string) (map[string]any, bool) {
+// proposed title and body with the reason, and decide explicitly. mentions,
+// when non-empty, adds one markdown element of deduplicated <at> tags so a
+// human-intervention state raises Feishu's native attention; no valid target
+// renders no tag at all.
+func (h *feishuHub) cardPayload(item protocol.Item, root string, mentions ...[]string) (map[string]any, bool) {
+	var ids []string
+	if len(mentions) > 0 {
+		ids = mentions[0]
+	}
 	if item.Proposal != nil {
-		return h.proposalCard(item, root), true
+		return h.proposalCard(item, root, ids), true
 	}
 	switch item.Status {
 	case "needs_input", "paused":
@@ -155,6 +172,18 @@ func (h *feishuHub) cardPayload(item protocol.Item, root string) (map[string]any
 	if item.Status == "approval" {
 		line += " 候选 " + clipRunes(item.PR.Head, 64)
 	}
+	elements := []any{
+		cardButton("primary_btn", primaryLabel, primary, false),
+		map[string]any{"tag": "form", "name": fsCardForm, "elements": []any{
+			map[string]any{"tag": "input", "name": "feedback",
+				"placeholder": map[string]any{"tag": "plain_text", "content": ph}},
+			cardButton("submit_feedback", sub, h.sign(item, root, "reply"), true),
+		}},
+		map[string]any{"tag": "markdown", "content": "若卡片未启用，请到 Web Console 这张工单操作。"},
+	}
+	if m := mentionMarkup(ids); m != "" {
+		elements = append(elements, map[string]any{"tag": "markdown", "content": m})
+	}
 	return map[string]any{
 		"schema": "2.0",
 		"config": map[string]any{"update_multi": true},
@@ -162,15 +191,7 @@ func (h *feishuHub) cardPayload(item protocol.Item, root string) (map[string]any
 			"title":    map[string]any{"tag": "plain_text", "content": line + " " + title},
 			"template": color,
 		},
-		"body": map[string]any{"elements": []any{
-			cardButton("primary_btn", primaryLabel, primary, false),
-			map[string]any{"tag": "form", "name": fsCardForm, "elements": []any{
-				map[string]any{"tag": "input", "name": "feedback",
-					"placeholder": map[string]any{"tag": "plain_text", "content": ph}},
-				cardButton("submit_feedback", sub, h.sign(item, root, "reply"), true),
-			}},
-			map[string]any{"tag": "markdown", "content": "若卡片未启用，请到 Web Console 这张工单操作。"},
-		}},
+		"body": map[string]any{"elements": elements},
 	}, true
 }
 
@@ -179,7 +200,11 @@ func (h *feishuHub) cardPayload(item protocol.Item, root string) (map[string]any
 // short excerpt, with two signed decision buttons bound to the proposal
 // token. There is no reply form here — ordinary words never decide, and a
 // running item takes no card form.
-func (h *feishuHub) proposalCard(item protocol.Item, root string) map[string]any {
+func (h *feishuHub) proposalCard(item protocol.Item, root string, mentions ...[]string) map[string]any {
+	var ids []string
+	if len(mentions) > 0 {
+		ids = mentions[0]
+	}
 	prop := item.Proposal
 	var md []string
 	if prop.Reason != "" {
@@ -193,6 +218,17 @@ func (h *feishuHub) proposalCard(item protocol.Item, root string) map[string]any
 		return cardBind{App: h.cfg.AppID, Project: item.Project, Issue: item.Issue.ID,
 			Root: root, Status: item.Status, Digest: prop.ID, Action: action}.signed(h.cfg.AppSecret)
 	}
+	elements := []any{
+		map[string]any{"tag": "markdown", "content": strings.Join(md, "\n\n")},
+		map[string]any{"tag": "action_group", "elements": []any{
+			cardButton("adopt_body_btn", "采纳修改", sign("adopt_body"), false),
+			cardButton("reject_body_btn", "拒绝修改", sign("reject_body"), false),
+		}},
+		map[string]any{"tag": "markdown", "content": "若卡片未启用，请到 Web Console 这张工单操作。"},
+	}
+	if m := mentionMarkup(ids); m != "" {
+		elements = append(elements, map[string]any{"tag": "markdown", "content": m})
+	}
 	return map[string]any{
 		"schema": "2.0",
 		"config": map[string]any{"update_multi": true},
@@ -200,14 +236,7 @@ func (h *feishuHub) proposalCard(item protocol.Item, root string) map[string]any
 			"title":    map[string]any{"tag": "plain_text", "content": "#" + item.Issue.ID + " 正文修改提案"},
 			"template": "orange",
 		},
-		"body": map[string]any{"elements": []any{
-			map[string]any{"tag": "markdown", "content": strings.Join(md, "\n\n")},
-			map[string]any{"tag": "action_group", "elements": []any{
-				cardButton("adopt_body_btn", "采纳修改", sign("adopt_body"), false),
-				cardButton("reject_body_btn", "拒绝修改", sign("reject_body"), false),
-			}},
-			map[string]any{"tag": "markdown", "content": "若卡片未启用，请到 Web Console 这张工单操作。"},
-		}},
+		"body": map[string]any{"elements": elements},
 	}
 }
 

@@ -70,6 +70,30 @@ type conversation struct {
 	progLast   protocol.ProgressSummary `json:"-"`
 	progAt     time.Time                `json:"-"`
 	progFailed bool                     `json:"-"`
+	// Attention holds the human-intervention round token whose <at> reminder
+	// was already persisted for this topic ("approval:<head>",
+	// "needs_input:<notice>", "paused:<notice>", "question:<qid>"): a
+	// repeated callback or a restart re-delivers the notice without
+	// mentions, and the next fresh state announcement that shows the issue
+	// left every intervention state — however the human answered — retires it
+	// so a later stall of the same kind can remind again.
+	Attention string `json:"attention,omitempty"`
+	// AttentionAt is the source identity of the announcement that opened the
+	// Attention round.
+	AttentionAt string `json:"attention_at,omitempty"`
+	// AttentionStamp is the newest producer stamp (Comment.At, unix nanos;
+	// 0 unknown) this topic has delivered. Producer announcements order by
+	// this floor — never by callback arrival: a genuinely newer announcement
+	// carries a stamp strictly above it, a replayed or delayed older one a
+	// stamp at or below it.
+	AttentionStamp int64 `json:"attention_stamp,omitempty"`
+	// AttentionKeys is the durable, never-evicted ledger of processed source
+	// identities (key + newest producer stamp). Server announcement keys are
+	// per-lease labels that legitimately repeat; a key seen again is a replay
+	// only when its producer stamp is not strictly newer. Lead question ids
+	// carry no producer stamp and are retained forever, so a replay after any
+	// number of later events can never re-mention.
+	AttentionKeys []fsAttentionKey `json:"attention_keys,omitempty"`
 	// Confirmable is the one draft version a new user message has not yet
 	// invalidated; 0 means no confirmable draft. busy is runtime-only.
 	Confirmable int `json:"confirmable"`
