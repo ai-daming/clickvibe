@@ -50,10 +50,10 @@ func TestModelFailureRedacted(t *testing.T) {
 	boom := writeScript(t, "boom.sh", `cat >/dev/null
 echo 'token=supersecret line1
 line2 with
-more failure text' >&2
+remote: Authorization: Bearer sk_live_abc refused' >&2
 exit 1
 `)
-	m := &modelRunner{argv: []string{boom}, timeout: 10 * time.Second, secrets: []string{"supersecret"}}
+	m := &modelRunner{argv: []string{boom}, timeout: 10 * time.Second, secrets: []string{"supersecret", "sk_live_abc"}}
 	_, err := m.run(context.Background(), "prompt")
 	if err == nil {
 		t.Fatal("expected error")
@@ -62,7 +62,10 @@ exit 1
 	if strings.Contains(msg, "\n") {
 		t.Fatalf("cause must be single-line: %q", msg)
 	}
-	if strings.Contains(msg, "supersecret") {
+	if !strings.Contains(msg, "refused") {
+		t.Fatalf("missing stderr cause: %q", msg)
+	}
+	if strings.Contains(msg, "supersecret") || strings.Contains(msg, "sk_live_abc") {
 		t.Fatalf("secret leaked: %q", msg)
 	}
 	if !strings.Contains(msg, "model") {
@@ -98,9 +101,37 @@ func TestModelPromptCarriesInstructions(t *testing.T) {
 			t.Fatalf("modelInstructions missing %q", want)
 		}
 	}
-	prompt := buildPrompt("demo", nil, nil, "怎么做？", nil, "Issue contract")
-	if json.Valid([]byte(prompt)) || !strings.Contains(prompt, modelInstructions) {
-		t.Fatalf("expected plain instructions, got %s", prompt)
+	// The prompt must inject the repo contract verbatim plus project
+	// context, history and the user's current words, so confirmed scope and
+	// user-specified constraints actually reach the model unchanged.
+	items := []protocol.Item{{Issue: protocol.Issue{ID: "7", Title: "已有工单", Body: "既有需求正文"}, Status: "available"}}
+	atts := []Attachment{{Name: "shot", Ref: "repo://b/shot"}}
+	hist := []message{
+		{Role: "user", Text: "上一轮确认过：只交付结果，不引入新依赖", Attachments: []Attachment{{Name: "log", Ref: "repo://a/log"}}},
+		{Role: "assistant", Text: "缺少信息\n请补充截图"},
+	}
+	raw := buildPrompt("demo", items, hist, "第三轮消息", atts, issueContract)
+	if !strings.HasPrefix(raw, modelInstructions) {
+		t.Fatalf("prompt must start with standing instructions")
+	}
+	if json.Valid([]byte(raw)) {
+		t.Fatalf("prompt must be readable Markdown, got JSON: %s", raw)
+	}
+	for _, want := range []string{issueContract, "已有工单", "既有需求正文", "demo", "repo://a/log", "上一轮确认过：只交付结果，不引入新依赖", "缺少信息\n> 请补充截图", "第三轮消息", "repo://b/shot"} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("prompt missing %q: %s", want, raw)
+		}
+	}
+	for _, p := range [][2]string{{"用户：", "上一轮确认过：只交付结果，不引入新依赖"}, {"助手：", "缺少信息"}, {"用户：", "第三轮消息"}} {
+		if !strings.Contains(raw, p[0]+"\n> "+p[1]) {
+			t.Fatalf("history must pair role with its own message: %s", raw)
+		}
+	}
+	if strings.Contains(raw, "\n缺少信息") || strings.Contains(raw, "\n请补充截图") {
+		t.Fatalf("history lines must not leak unquoted: %s", raw)
+	}
+	if strings.Count(raw, "第三轮消息") != 1 || strings.Count(raw, "repo://b/shot") != 1 {
+		t.Fatalf("current message and attachment must appear exactly once: %s", raw)
 	}
 }
 
@@ -134,28 +165,6 @@ printf '%s|%s|%s' "$PWD" "$GH_TOKEN$CV_ADMIN_PASSWORD$CV_INTAKE_TOKEN$GIT_ASKPAS
 	}
 	if parts[1] != "" || parts[2] != "" {
 		t.Fatalf("model env leaked credentials: %q", out.Question)
-	}
-}
-
-func TestModelFailureCarriesRedactedStderr(t *testing.T) {
-	boom := writeScript(t, "boom2.sh", `cat >/dev/null
-echo 'remote: Authorization: Bearer sk_live_abc refused' >&2
-exit 1
-`)
-	m := &modelRunner{argv: []string{boom}, timeout: 10 * time.Second, secrets: []string{"sk_live_abc"}}
-	_, err := m.run(context.Background(), "p")
-	if err == nil {
-		t.Fatal("expected error")
-	}
-	msg := err.Error()
-	if strings.Contains(msg, "sk_live_abc") {
-		t.Fatalf("secret leaked: %q", msg)
-	}
-	if !strings.Contains(msg, "refused") {
-		t.Fatalf("stderr diagnostic missing, got only exit code: %q", msg)
-	}
-	if strings.Contains(msg, "\n") {
-		t.Fatalf("cause must be single-line: %q", msg)
 	}
 }
 
@@ -249,37 +258,6 @@ func TestModelLongStderrDoesNotFailValidOutput(t *testing.T) {
 		t.Fatalf("unexpected output %+v", out)
 	}
 }
-func TestBuildPromptCarriesInstructionsAndTwoRounds(t *testing.T) {
-	atts := []Attachment{{Name: "shot", Ref: "repo://b/shot"}}
-	conv := &conversation{ID: "c1", Project: "demo", Messages: []message{
-		{Role: "user", Text: "第一轮描述", Attachments: []Attachment{{Name: "log", Ref: "repo://a/log"}}},
-		{Role: "assistant", Text: "缺少信息\n请补充截图"},
-		{Role: "user", Text: "第三轮消息", Attachments: atts},
-	}}
-	raw := buildPrompt(conv.Project, nil, conv.Messages[:len(conv.Messages)-1], "第三轮消息", atts, "contract-text")
-	if !strings.HasPrefix(raw, modelInstructions) {
-		t.Fatalf("prompt must start with standing instructions")
-	}
-	if json.Valid([]byte(raw)) {
-		t.Fatalf("prompt must be readable Markdown, got JSON: %s", raw)
-	}
-	for _, want := range []string{"contract-text", "demo", "repo://a/log", "第一轮描述", "缺少信息\n> 请补充截图", "第三轮消息", "repo://b/shot"} {
-		if !strings.Contains(raw, want) {
-			t.Fatalf("prompt missing %q: %s", want, raw)
-		}
-	}
-	for _, p := range [][2]string{{"用户：", "第一轮描述"}, {"助手：", "缺少信息"}, {"用户：", "第三轮消息"}} {
-		if !strings.Contains(raw, p[0]+"\n> "+p[1]) {
-			t.Fatalf("history must pair role with its own message: %s", raw)
-		}
-	}
-	if strings.Contains(raw, "\n缺少信息") || strings.Contains(raw, "\n请补充截图") {
-		t.Fatalf("history lines must not leak unquoted: %s", raw)
-	}
-	if strings.Count(raw, "第三轮消息") != 1 || strings.Count(raw, "repo://b/shot") != 1 {
-		t.Fatalf("current message and attachment must appear exactly once: %s", raw)
-	}
-}
 
 func TestBuildPromptContextBounds(t *testing.T) {
 	conv := &conversation{ID: "c1", Project: "demo"}
@@ -331,7 +309,6 @@ func TestBuildPromptContextBounds(t *testing.T) {
 	if strings.Contains(bound, "关联 Issue") || strings.Contains(bound, "TAILTAIL") {
 		t.Fatal("the prompt builder must not have a bound variant", bound)
 	}
-
 }
 
 // draftReplyText must carry the full body and natural choices.

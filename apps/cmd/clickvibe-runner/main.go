@@ -7,20 +7,22 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
-	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"syscall"
 
 	"github.com/ai-daming/clickvibe/apps/internal/node"
+	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
 func main() {
+	obs.Install("runner")
 	if e := run(); e != nil {
-		fmt.Fprintln(os.Stderr, "runner:", e)
+		slog.Error("runner stopped", "err", e)
 		os.Exit(1)
 	}
 }
@@ -70,7 +72,7 @@ func run() error {
 		}
 	}
 	if child {
-		return node.Child(ctx, cfg, token, os.Stdin, team.Run)
+		return node.Child(ctx, cfg, token, os.Stdin, team.Dispatch)
 	}
-	return node.Serve(ctx, cfg, token, path, *once, team.Run)
+	return node.Serve(ctx, cfg, token, path, *once, team.Dispatch)
 }

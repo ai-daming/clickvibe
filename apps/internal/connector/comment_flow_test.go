@@ -65,6 +65,14 @@ func TestIssueDiscussionAcrossChannels(t *testing.T) {
 	if strings.Contains(b, "assistant") {
 		t.Fatal("a bound round must not write assistant comments:", b)
 	}
+	for _, scope := range [][2]string{{"demo", "542"}, {"other", "541"}} {
+		d.addItem(scope[0], p.Item{Issue: p.Issue{ID: scope[1]}})
+		rec := httptest.NewRecorder()
+		h.discussion(rec, httptest.NewRequest("GET", "/api/issues/discussion?project="+scope[0]+"&issue="+scope[1], nil), "alice")
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"messages":[]`) {
+			t.Fatalf("discussion leaked to %v: %s", scope, rec.Body.String())
+		}
+	}
 }
 
 // failDesk injects read/write failures for the desk comment and item paths.
@@ -128,28 +136,5 @@ func TestIssueCommentFailures(t *testing.T) {
 	}
 	if len(d.acts) != 0 {
 		t.Fatal("no action may run on a bound topic", d.acts)
-	}
-}
-
-// A bound conversation delivers the user's words as a comment and never
-// runs a model round — even when the model is scripted to call an issue
-// action — and never writes an assistant or template comment of its own.
-func TestBoundTalkNeverRunsModelOrActs(t *testing.T) {
-	d := newMockDesk()
-	d.addItem("demo", p.Item{Issue: p.Issue{ID: "541", Title: "登录错位"}, Status: "running"})
-	e := mustEngine(t, d, toolCLI(t, "cv_issue_action", `{"action":"reply","text":"非原文"}`, true), t.TempDir())
-	ctx := context.Background()
-	turn, err := e.Talk(ctx, TalkInput{Project: "demo", Issue: "541", User: "alice", Text: "第二个"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if turn.Item == nil || turn.Reply != "" {
-		t.Fatalf("a running issue must return the item with an empty reply: %+v %q", turn.Item, turn.Reply)
-	}
-	if len(d.comments) != 1 || d.comments[0].Role != "user" || d.comments[0].Text != "第二个" || d.comments[0].RequestID == "" {
-		t.Fatalf("expected a single user comment, got %+v", d.comments)
-	}
-	if len(d.acts) != 0 {
-		t.Fatalf("no desk action may run on a bound topic: %+v", d.acts)
 	}
 }

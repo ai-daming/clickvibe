@@ -1,0 +1,591 @@
+#!/usr/bin/env node
+/* 运行态前端行为测试（无第三方依赖）：在受控 DOM / fetch / 时钟沙箱中执行
+   console.js 与 status.js 的真实源码，验证只读 GET /api/status 契约、
+   顶部汇总统计、失败清理（不泄露响应原文）与可见性生命周期。
+   运行：node apps/internal/connector/status_test.mjs */
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import { strict as assert } from 'node:assert';
+
+const dir = path.dirname(fileURLToPath(import.meta.url));
+
+/* ---- 最小 DOM 桩：textContent 赋值按真实语义清空子节点 ---- */
+function el(tag) {
+  const listeners = {};
+  const node = {
+    tagName: tag, children: [], parent: null,
+    className: '', disabled: false, style: {}, dataset: {}, listeners,
+  };
+  let text = '';
+  Object.defineProperty(node, 'textContent', {
+    get: () => text,
+    set(v) { text = String(v ?? ''); node.children.length = 0; },
+  });
+  node.appendChild = (c) => { node.children.push(c); c.parent = node; return c; };
+  node.addEventListener = (t, fn) => { (listeners[t] ||= []).push(fn); };
+  node.click = () => (listeners.click || []).forEach((fn) => fn({ preventDefault() {}, target: node }));
+  node.classList = {
+    _s: new Set(),
+    add(c) { this._s.add(c); },
+    remove(c) { this._s.delete(c); },
+    toggle(c, on) {
+      if (on === undefined) { this._s.has(c) ? this._s.delete(c) : this._s.add(c); }
+      else if (on) this._s.add(c); else this._s.delete(c);
+      return this._s.has(c);
+    },
+    contains(c) { return this._s.has(c); },
+  };
+  return node;
+}
+
+function makeDocument() {
+  const registry = {};
+  const doc = {
+    hidden: false,
+    listeners: {},
+    getElementById(id) { return registry[id] ||= el('div'); },
+    createElement(tag) { return el(tag.toLowerCase()); },
+    createTextNode(t) { return { textContent: String(t), children: [] }; },
+    addEventListener(t, fn) { (doc.listeners[t] ||= []).push(fn); },
+    registry,
+  };
+  return doc;
+}
+
+/* ---- fetch 桩：测试逐个驱动响应；abort 按真实 fetch 语义拒绝 ---- */
+const abortError = () => new DOMException('The operation was aborted.', 'AbortError');
+function makeFetch() {
+  const calls = [];
+  function fetchMock(url, init) {
+    init = init || {};
+    const call = { url: String(url), init, settled: false, jsonRead: false };
+    calls.push(call);
+    return new Promise((resolve, reject) => {
+      const once = (fn) => (...args) => { if (!call.settled) { call.settled = true; fn(...args); } };
+      call.resolveJSON = once((status, data) => resolve({
+        ok: status >= 200 && status < 300, status,
+        json: async () => { call.jsonRead = true; return data; },
+      }));
+      call.resolveBadJSON = once((status) => resolve({
+        ok: status >= 200 && status < 300, status,
+        json: async () => { call.jsonRead = true; throw new SyntaxError('Unexpected end of JSON input'); },
+      }));
+      call.hangBodyJSON = once((status) => resolve({
+        ok: status >= 200 && status < 300, status,
+        json: () => {
+          call.jsonRead = true;
+          return new Promise((resolve2, reject2) => {
+            const sig = init.signal;
+            if (sig && sig.aborted) reject2(abortError());
+            else if (sig) sig.addEventListener('abort', () => reject2(abortError()));
+          });
+        },
+      }));
+      call.reject = once(reject);
+      const sig = init.signal;
+      if (sig) {
+        if (sig.aborted) call.reject(abortError());
+        else sig.addEventListener('abort', () => call.reject(abortError()));
+      }
+    });
+  }
+  return { fetch: fetchMock, calls };
+}
+
+/* ---- 可控时钟：超时与自动刷新用 advance 确定性触发 ---- */
+function makeClock() {
+  let seq = 0, now = 0;
+  const timers = new Map();
+  return {
+    setTimeout(fn, ms) { const id = ++seq; timers.set(id, { fn, at: now + (ms || 0) }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    advance(ms) {
+      now += ms;
+      [...timers.entries()].filter(([, t]) => t.at <= now)
+        .forEach(([id, t]) => { timers.delete(id); t.fn(); });
+    },
+  };
+}
+
+/* 在同一上下文里依次执行 console.js 与 status.js 的真实源码。 */
+function makeSandbox() {
+  const doc = makeDocument();
+  const f = makeFetch();
+  const clock = makeClock();
+  const window = { CV: {}, document: doc };
+  const sandbox = {
+    window, document: doc, CV: window.CV,
+    fetch: f.fetch,
+    setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout,
+    AbortController, DOMException,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(readFileSync(path.join(dir, 'console.js'), 'utf8'), sandbox, { filename: 'console.js' });
+  vm.runInContext(readFileSync(path.join(dir, 'snapshot.js'), 'utf8'), sandbox, { filename: 'snapshot.js' });
+  vm.runInContext(readFileSync(path.join(dir, 'status.js'), 'utf8'), sandbox, { filename: 'status.js' });
+  return { window, doc, fetcher: f, clock };
+}
+
+const settle = async () => { for (let i = 0; i < 4; i++) await new Promise((r) => setImmediate(r)); };
+const textOf = (n) => (n.children || []).reduce((s, c) => s + ' ' + textOf(c), n.textContent || '');
+const walk = (n, out = []) => { out.push(n); (n.children || []).forEach((c) => walk(c, out)); return out; };
+const fireVisibility = (s) => (s.doc.listeners.visibilitychange || []).forEach((fn) => fn());
+
+/* 契约冻结的完整样例：Runner 容量/活跃/在线、Team、项目队列与渠道。 */
+const SAMPLE = {
+  runners: [
+    { id: 'runner-a', capacity: 2, active: 1, version: 'dev',
+      started_at: '2026-12-20T00:00:00Z', last_seen: '2026-12-20T00:05:00Z', online: true },
+    { id: 'runner-b', capacity: 1, active: 1, version: 'v1.2.3',
+      started_at: '2026-12-19T00:00:00Z', last_seen: '2026-12-20T00:04:00Z', online: false },
+  ],
+  teams: [{ project: 'foo', issue: '12', ttl_seconds: 60, waiting: true, started: true }],
+  projects: [{
+    name: 'foo', kind: 'local', base: 'main', manual: false, require_spec: false,
+    queue: [
+      { issue: '12', stage: 'wait', drifts: 1, note: '等待前序候选' },
+      { issue: '13', stage: 'publish', drifts: 0 },
+    ],
+    queue_error: false,
+  }],
+  channels: {
+    intake: { state: 'disabled' },
+    feishu: { state: 'connected', at: '2026-12-20T00:00:00Z' },
+  },
+};
+
+const statusCalls = (f) => f.calls.filter((c) => c.url === '/api/status');
+
+/* 激活「运行态」标签（走 console.js 的真实 tab 接线）并返回沙箱。 */
+async function openStatus(initial) {
+  const s = makeSandbox();
+  s.doc.registry['tab-status'].click();
+  assert.strictEqual(statusCalls(s.fetcher).length, 1, 'opening the tab must issue exactly one request');
+  statusCalls(s.fetcher)[0].resolveJSON(200, initial ?? SAMPLE);
+  await settle();
+  return s;
+}
+
+const tests = [];
+const test = (name, fn) => tests.push([name, fn]);
+
+test('读取契约：独立 fetch 只读 GET /api/status，no-store，共享 api 不加 cache', async () => {
+  const s = await openStatus();
+  const call = statusCalls(s.fetcher)[0];
+  assert.strictEqual(call.init.method, 'GET');
+  assert.strictEqual(call.init.body, undefined);
+  assert.strictEqual(call.init.cache, 'no-store');
+  assert.strictEqual(call.init.credentials, 'same-origin');
+  const probe = s.window.CV.api('/api/probe');
+  s.fetcher.calls.find((c) => c.url === '/api/probe').resolveJSON(200, {});
+  await settle();
+  assert.ok(!('cache' in s.fetcher.calls.find((c) => c.url === '/api/probe').init),
+    'shared api must not gain a cache option');
+});
+
+test('渲染全部契约字段：容量、失联、Team、队列顺序与连续失败、中文开关、渠道', async () => {
+  const s = await openStatus();
+  const t = textOf(s.doc.registry['status-body']);
+  assert.ok(t.includes('在线 Runner 1 台 · 运行中 1 / 2（可再领 1 单）'), 'summary line missing');
+  assert.ok(t.includes('runner-a') && t.includes('在线') && t.includes('版本：dev'));
+  assert.ok(t.includes('容量：2 · 活跃 1') && t.includes('剩余容量：1'));
+  assert.ok(t.includes('启动时间：') && t.includes('最近上报：'));
+  assert.ok(t.includes('runner-b') && t.includes('失联') && t.includes('超过失联阈值未上报'));
+  const cards = walk(s.doc.registry['status-body'], [])
+    .filter((e) => String(e.className || '').includes('runner'));
+  const offline = cards.find((c) => textOf(c).includes('runner-b'));
+  assert.ok(offline, 'offline runner card missing');
+  assert.ok(String(offline.className).includes('offline'), 'offline card needs offline class');
+  assert.ok(!textOf(offline).includes('剩余容量'), 'offline runner must not show remaining capacity');
+  assert.ok(t.includes('foo · #12') && t.includes('已启动') && t.includes('等待答复'));
+  assert.ok(t.includes('租约心跳') && t.includes('剩余 60 秒（续期即刷新）'), 'lease heartbeat line missing');
+  assert.ok(!t.includes('剩余 TTL'), 'raw TTL must not be shown');
+  assert.ok(t.includes('当前运行尚未上报运行快照'), 'empty snapshot placeholder missing');
+  assert.ok(t.includes('类型：local') && t.includes('目标分支：main'));
+  assert.ok(t.includes('人工审批：否') && t.includes('要求实施说明：否'));
+  assert.ok(t.includes('第 1 位') && t.includes('#12') && t.includes('排队等待'));
+  assert.ok(t.includes('连续失败 1 次') && t.includes('说明：等待前序候选'));
+  assert.ok(t.includes('第 2 位') && t.includes('#13') && t.includes('发布中') && t.includes('连续失败 0 次'));
+  assert.ok(t.includes('Intake 讨论服务') && t.includes('未启用'));
+  assert.ok(t.includes('飞书') && t.includes('长连接已连接') && t.includes('最近状态时间：'));
+  assert.ok(!t.includes('飞书 Webhook'), 'feishu row label must be exactly 飞书');
+  assert.strictEqual(s.doc.registry['status-banner'].className, 'banner empty');
+  assert.ok(s.doc.registry['status-meta'].textContent.includes('更新于'));
+});
+
+test('汇总行：多台在线按活跃合计与逐台剩余相加，超容量与混合场景正确，失联完全排除', async () => {
+  const multi = {
+    runners: [
+      { id: 'r-a', capacity: 2, active: 1, version: 'dev',
+        started_at: '2026-12-20T00:00:00Z', last_seen: '2026-12-20T00:05:00Z', online: true },
+      { id: 'r-b', capacity: 3, active: 3, version: 'v1',
+        started_at: '2026-12-20T00:00:00Z', last_seen: '2026-12-20T00:05:00Z', online: true },
+      { id: 'r-c', capacity: 1, active: 4, version: 'v2',
+        started_at: '2026-12-20T00:00:00Z', last_seen: '2026-12-20T00:05:00Z', online: true },
+      { id: 'r-d', capacity: 5, active: 1, version: 'v3',
+        started_at: '2026-12-20T00:00:00Z', last_seen: '2026-12-20T00:05:00Z', online: false },
+    ], teams: [], projects: [],
+    channels: { intake: { state: 'disabled' }, feishu: { state: 'disabled' } },
+  };
+  const s = await openStatus(multi);
+  const t = textOf(s.doc.registry['status-body']);
+  // 活跃合计 1+3+4=8 与下方卡片口径一致；可再领逐台 max(0,容-活)=1+0+0=1，
+  // 超容量节点不虚增其它节点的可再领数；失联 r-d 完全排除。
+  assert.ok(t.includes('在线 Runner 3 台 · 运行中 8 / 6（可再领 1 单）'),
+    'run=active total 8, spare=sum(max(0,cap-active))=1, got: ' + t);
+  const over = walk(s.doc.registry['status-body'], [])
+    .find((e) => String(e.className || '').includes('runner') && textOf(e).includes('r-c'));
+  assert.ok(over && textOf(over).includes('剩余容量：0'), 'over-capacity must count as 0 remaining');
+  // 多 Runner 混合：超容量与有余量并存，可再领只累加有余量的节点。
+  const mixed = JSON.parse(JSON.stringify(multi));
+  mixed.runners = [
+    { id: 'r-x', capacity: 1, active: 3, version: 'v1',
+      started_at: '2026-12-20T00:00:00Z', last_seen: '2026-12-20T00:05:00Z', online: true },
+    { id: 'r-y', capacity: 4, active: 1, version: 'v1',
+      started_at: '2026-12-20T00:00:00Z', last_seen: '2026-12-20T00:05:00Z', online: true },
+  ];
+  const s2 = await openStatus(mixed);
+  assert.ok(textOf(s2.doc.registry['status-body'])
+    .includes('在线 Runner 2 台 · 运行中 4 / 5（可再领 3 单）'),
+    'mixed over/under capacity must sum per runner, got: ' + textOf(s2.doc.registry['status-body']));
+});
+
+test('渠道：Intake 标明最近调用，飞书标签固定且 connected/webhook 分别呈现', async () => {
+  const s = makeSandbox();
+  const up = JSON.parse(JSON.stringify(SAMPLE));
+  up.channels.intake = { state: 'ok', at: '2026-12-20T01:00:00Z' };
+  s.doc.registry['tab-status'].click();
+  statusCalls(s.fetcher)[0].resolveJSON(200, up);
+  await settle();
+  const t = textOf(s.doc.registry['status-body']);
+  assert.ok(t.includes('Intake 讨论服务') && t.includes('正常') && t.includes('最近调用：'),
+    'intake must show its latest call time');
+  assert.ok(t.includes('长连接已连接') && !t.includes('飞书 Webhook'),
+    'connected must read 长连接已连接 under the fixed 飞书 label');
+  const label = walk(s.doc.registry['status-body'], [])
+    .find((e) => String(e.className || '') === 'r-name' && textOf(e) === '飞书');
+  assert.ok(label, 'feishu row label must be exactly 飞书');
+  const again = JSON.parse(JSON.stringify(up));
+  again.channels.feishu = { state: 'webhook' };
+  s.doc.registry['status-refresh'].click();
+  statusCalls(s.fetcher)[1].resolveJSON(200, again);
+  await settle();
+  const t2 = textOf(s.doc.registry['status-body']);
+  assert.ok(t2.includes('Webhook') && !t2.includes('长连接'),
+    'webhook state must be presented as Webhook');
+});
+
+test('Runner 失联不标成未启用，渠道禁用不标成失联', async () => {
+  const s = await openStatus();
+  const nodes = walk(s.doc.registry['status-body'], []);
+  const runnerCard = nodes.find((e) => String(e.className || '').includes('runner')
+    && textOf(e).includes('runner-b'));
+  assert.ok(runnerCard, 'offline runner card missing');
+  assert.ok(!textOf(runnerCard).includes('未启用'), 'offline runner must not be labelled 未启用');
+  const intakeRow = nodes.find((e) => textOf(e) === 'Intake 讨论服务').parent;
+  assert.ok(textOf(intakeRow).includes('未启用'));
+  assert.ok(!textOf(intakeRow).includes('失联'), 'disabled channel must not be labelled 失联');
+});
+
+test('HTTP 失败：清空旧快照、固定文案加数字码、重试，绝不泄露服务端原文', async () => {
+  for (const [status, payload, secret] of [
+    [503, { error: 'private-data-must-not-appear' }, 'private-data-must-not-appear'],
+    [500, { unexpected: 'RAW-INTERNAL-DETAIL' }, 'RAW-INTERNAL-DETAIL'],
+  ]) {
+    const s = await openStatus();
+    s.doc.registry['status-refresh'].click();
+    statusCalls(s.fetcher)[1].resolveJSON(status, payload);
+    await settle();
+    assert.strictEqual(statusCalls(s.fetcher)[1].jsonRead, false,
+      'non-2xx body must not be parsed');
+    assert.strictEqual(textOf(s.doc.registry['status-body']).trim(), '', 'old snapshot must be cleared');
+    const banner = s.doc.registry['status-banner'];
+    assert.ok(String(banner.className).includes('error'), 'failure must raise the error banner');
+    const t = textOf(banner);
+    assert.ok(t.includes('HTTP ' + status), 'fixed message with numeric status, got: ' + t);
+    assert.ok(!t.includes(secret), 'must never leak the raw payload');
+    assert.ok(walk(banner, []).some((e) => e.tagName === 'button' && e.textContent === '重试'),
+      'failure must provide a retry button');
+    assert.ok(!s.doc.registry['status-meta'].textContent.includes('更新于'), 'stale updated-at must go');
+  }
+});
+
+test('200 但 JSON 解析失败也清空旧快照并报格式异常', async () => {
+  const s = await openStatus();
+  s.doc.registry['status-refresh'].click();
+  statusCalls(s.fetcher)[1].resolveBadJSON(200);
+  await settle();
+  assert.strictEqual(textOf(s.doc.registry['status-body']).trim(), '');
+  assert.ok(String(s.doc.registry['status-banner'].className).includes('error'));
+  assert.ok(textOf(s.doc.registry['status-banner']).includes('格式异常'));
+});
+
+test('非 2xx 不解析响应体：body 非法 JSON 仍只显示固定 HTTP 提示', async () => {
+  const s = await openStatus();
+  s.doc.registry['status-refresh'].click();
+  statusCalls(s.fetcher)[1].resolveBadJSON(502);
+  await settle();
+  assert.strictEqual(textOf(s.doc.registry['status-body']).trim(), '');
+  const banner = s.doc.registry['status-banner'];
+  assert.ok(String(banner.className).includes('error'));
+  assert.ok(textOf(banner).includes('HTTP 502'), 'fixed HTTP message, got: ' + textOf(banner));
+  assert.ok(!textOf(banner).includes('格式异常'), 'non-2xx must not be reported as malformed data');
+  assert.strictEqual(statusCalls(s.fetcher)[1].jsonRead, false, 'response body must stay unread');
+});
+
+test('超时发生在读 body：同样提示响应超时而非格式异常', async () => {
+  const s = await openStatus();
+  s.doc.registry['status-refresh'].click();
+  statusCalls(s.fetcher)[1].hangBodyJSON(200);
+  s.clock.advance(11000); // 响应头已到、body 悬挂，快进触发 abort
+  await settle();
+  assert.strictEqual(textOf(s.doc.registry['status-body']).trim(), '', 'timeout must clear the snapshot');
+  const banner = s.doc.registry['status-banner'];
+  assert.ok(String(banner.className).includes('error'));
+  assert.ok(textOf(banner).includes('响应超时'), 'body-read timeout must say so, got: ' + textOf(banner));
+  assert.ok(!textOf(banner).includes('格式异常'), 'must not be mislabelled as malformed data');
+});
+
+test('畸形嵌套字段：负数、小数、数组、toString、未知枚举与无效日期都清除旧数据', async () => {
+  const bads = [
+    ['负数容量', (d) => { d.runners[0].capacity = -1; }],
+    ['小数容量', (d) => { d.runners[0].capacity = 1.5; }],
+    ['负数连续失败', (d) => { d.projects[0].queue[0].drifts = -2; }],
+    ['无效日期', (d) => { d.runners[0].last_seen = 'not-a-date'; }],
+    ['无效渠道时间', (d) => { d.channels.feishu.at = 'nope'; }],
+    ['toString 阶段', (d) => { d.projects[0].queue[0].stage = 'toString'; }],
+    ['toString 渠道状态', (d) => { d.channels.intake.state = 'toString'; }],
+    ['数组阶段', (d) => { d.projects[0].queue[0].stage = ['wait']; }],
+    ['数组渠道状态', (d) => { d.channels.intake.state = ['ok']; }],
+    ['未知阶段', (d) => { d.projects[0].queue[0].stage = 'deploy'; }],
+    ['未知渠道状态', (d) => { d.channels.intake.state = 'offline'; }],
+    ['嵌套类型不符', (d) => { d.teams[0].ttl_seconds = '60'; }],
+  ];
+  for (const [name, mutate] of bads) {
+    const s = await openStatus();
+    const bad = JSON.parse(JSON.stringify(SAMPLE));
+    mutate(bad);
+    s.doc.registry['status-refresh'].click();
+    statusCalls(s.fetcher)[1].resolveJSON(200, bad);
+    await settle();
+    assert.strictEqual(textOf(s.doc.registry['status-body']).trim(), '', name + ' must clear the snapshot');
+    assert.ok(String(s.doc.registry['status-banner'].className).includes('error'), name + ' must error');
+    assert.ok(textOf(s.doc.registry['status-banner']).includes('格式异常'));
+  }
+});
+
+test('超时：从成功快照触发，清空旧快照并提示响应超时', async () => {
+  const s = await openStatus();
+  s.doc.registry['status-refresh'].click();
+  s.clock.advance(11000); // 请求悬挂，快进触发 abort
+  await settle();
+  assert.strictEqual(textOf(s.doc.registry['status-body']).trim(), '', 'timeout must clear the snapshot');
+  const banner = s.doc.registry['status-banner'];
+  assert.ok(String(banner.className).includes('error'));
+  assert.ok(textOf(banner).includes('响应超时'));
+  assert.ok(walk(banner, []).some((e) => e.tagName === 'button' && e.textContent === '重试'));
+});
+
+test('重试恢复：失败后点击重试重新拉取并渲染，横幅清除', async () => {
+  const s = await openStatus();
+  s.doc.registry['status-refresh'].click();
+  statusCalls(s.fetcher)[1].resolveJSON(503, {});
+  await settle();
+  assert.strictEqual(textOf(s.doc.registry['status-body']).trim(), '', 'precondition: failed state');
+  const retry = walk(s.doc.registry['status-banner'], [])
+    .find((e) => e.tagName === 'button' && e.textContent === '重试');
+  assert.ok(retry, 'retry button missing');
+  retry.click();
+  assert.strictEqual(statusCalls(s.fetcher).length, 3, 'retry must issue a fresh request');
+  statusCalls(s.fetcher)[2].resolveJSON(200, SAMPLE);
+  await settle();
+  assert.ok(textOf(s.doc.registry['status-body']).includes('runner-a'));
+  assert.strictEqual(s.doc.registry['status-banner'].className, 'banner empty');
+  assert.ok(s.doc.registry['status-meta'].textContent.includes('更新于'));
+});
+
+test('晚到响应作废：连点刷新后旧响应不得覆盖新快照，也无幽灵错误', async () => {
+  const s = makeSandbox();
+  s.doc.registry['tab-status'].click(); // 请求 1（悬挂，随后被中止）
+  s.doc.registry['status-refresh'].click(); // 请求 2（新计票）
+  const calls = statusCalls(s.fetcher);
+  assert.strictEqual(calls.length, 2);
+  calls[1].resolveJSON(200, SAMPLE);
+  await settle();
+  assert.ok(textOf(s.doc.registry['status-body']).includes('runner-a'));
+  calls[0].resolveJSON(200, SAMPLE); // 迟到（已被中止，应为无操作）
+  await settle();
+  assert.strictEqual(s.doc.registry['status-banner'].className, 'banner empty', 'no phantom error');
+  assert.ok(textOf(s.doc.registry['status-body']).includes('runner-a'));
+});
+
+test('切走标签页：停止定时与在途请求、不再唤醒、切回立即刷新', async () => {
+  const s = await openStatus();
+  s.doc.registry['tab-items'].click(); // setStatusActive(false) → 停止
+  await settle();
+  s.clock.advance(30000);
+  assert.strictEqual(statusCalls(s.fetcher).length, 1,
+    'background must not wake up the status view');
+  s.doc.registry['tab-status'].click(); // 切回 → 立即刷新
+  assert.strictEqual(statusCalls(s.fetcher).length, 2, 'returning must refresh immediately');
+  statusCalls(s.fetcher)[1].resolveJSON(200, SAMPLE);
+  await settle();
+  assert.ok(textOf(s.doc.registry['status-body']).includes('runner-a'));
+});
+
+test('浏览器隐藏：中止在途请求、停止轮询；恢复可见立即刷新且旧响应不渲染', async () => {
+  const s = await openStatus();
+  s.doc.registry['status-refresh'].click(); // 在途请求
+  s.doc.hidden = true;
+  fireVisibility(s);
+  await settle();
+  assert.ok(statusCalls(s.fetcher)[1].settled, 'in-flight request must be aborted on hide');
+  assert.ok(!String(s.doc.registry['status-banner'].className).includes('error'), 'no phantom error');
+  s.clock.advance(30000);
+  assert.strictEqual(statusCalls(s.fetcher).length, 2, 'hidden must not poll');
+  s.doc.hidden = false;
+  fireVisibility(s);
+  await settle();
+  assert.strictEqual(statusCalls(s.fetcher).length, 3, 'becoming visible must refresh immediately');
+  statusCalls(s.fetcher)[2].resolveJSON(200, SAMPLE);
+  await settle();
+  assert.ok(textOf(s.doc.registry['status-body']).includes('runner-a'));
+  assert.strictEqual(s.doc.registry['status-banner'].className, 'banner empty');
+});
+
+test('自动刷新：成功后按周期再次拉取', async () => {
+  const s = await openStatus();
+  s.clock.advance(10000);
+  await settle();
+  assert.strictEqual(statusCalls(s.fetcher).length, 2, 'auto refresh must poll again');
+  statusCalls(s.fetcher)[1].resolveJSON(200, SAMPLE);
+  await settle();
+  s.clock.advance(10000);
+  await settle();
+  assert.strictEqual(statusCalls(s.fetcher).length, 3, 'polling must continue');
+});
+
+test('空快照：数组为空给出空态文案与 0 汇总且不报错', async () => {
+  const empty = {
+    runners: [], teams: [], projects: [],
+    channels: { intake: { state: 'disabled' }, feishu: { state: 'disabled' } },
+  };
+  const s = await openStatus(empty);
+  const t = textOf(s.doc.registry['status-body']);
+  assert.ok(t.includes('暂无在线 Runner。') && t.includes('当前没有活跃 Team。') && t.includes('暂无项目。'));
+  assert.ok(t.includes('在线 Runner 0 台 · 运行中 0 / 0（可再领 0 单）'));
+  assert.strictEqual(s.doc.registry['status-banner'].className, 'banner empty');
+});
+
+test('queue_error：队列不可用给明确提示且不渲染队列行', async () => {
+  const bad = JSON.parse(JSON.stringify(SAMPLE));
+  bad.projects[0].name = 'bar';
+  bad.projects[0].queue = [{ issue: '99', stage: 'wait', drifts: 2 }];
+  bad.projects[0].queue_error = true;
+  bad.teams = [];
+  const s = await openStatus(bad);
+  const t = textOf(s.doc.registry['status-body']);
+  assert.ok(t.includes('bar') && t.includes('合并队列暂不可用'));
+  assert.ok(!t.includes('#99'), 'unavailable queue must not render rows');
+});
+
+test('XSS 安全：不可信字段只按文本渲染，不产生元素、不执行', async () => {
+  const evil = JSON.parse(JSON.stringify(SAMPLE));
+  evil.runners[0].id = '<img src=x onerror=window.__pwned=1>';
+  evil.projects[0].name = '<script>window.__pwned=1</script>';
+  evil.projects[0].queue[0].note = '"><svg onload=window.__pwned=1>';
+  evil.teams = [];
+  const s = await openStatus(evil);
+  const tags = walk(s.doc.registry['status-body'], []).map((e) => e.tagName);
+  for (const dangerous of ['img', 'script', 'svg']) {
+    assert.ok(!tags.includes(dangerous), 'must never create <' + dangerous + '> from data');
+  }
+  assert.ok(textOf(s.doc.registry['status-body']).includes('<img src=x onerror=window.__pwned=1>'),
+    'data must stay visible as plain text');
+  assert.strictEqual(s.window.__pwned, undefined);
+});
+
+test('Team 标题与空/缺失/合法/非法快照：标题可选、空态提示、非法快照仅限本卡', async () => {
+  const snap = {
+    used_seconds: 12, limit_seconds: 600, paused: false, watchdog_seconds: 90, rotate_bytes: 0,
+    members: [{ id: 'lead', role: 'lead', state: 'running', elapsed_seconds: 12,
+      idle_seconds: 0, context_bytes: 100, rotations: 0, tool_active: false }],
+  };
+  const mkTeam = (mutate) => {
+    const d = JSON.parse(JSON.stringify(SAMPLE));
+    d.teams = [
+      { project: 'foo', issue: '12', ttl_seconds: 60, waiting: false, started: true },
+      { project: 'bar', issue: '13', ttl_seconds: 30, waiting: false, started: true },
+    ];
+    if (mutate) mutate(d.teams[0]);
+    return d;
+  };
+  const teamCard = (s, project) => walk(s.doc.registry['status-body'], [])
+    .find((e) => String(e.className || '').includes('team') && textOf(e).includes(project));
+  // 标题可选：存在即展示；非字符串按缺失处理；旧响应缺字段照常渲染。
+  const withTitle = mkTeam((tm) => { tm.title = 'feat: demo'; });
+  let s = await openStatus(withTitle);
+  let t = textOf(s.doc.registry['status-body']);
+  assert.ok(t.includes('feat: demo'), 'team title missing');
+  assert.ok(t.includes('当前运行尚未上报运行快照（刚启动或旧版进程运行中）。'), 'empty placeholder missing');
+  s = await openStatus(mkTeam((tm) => { tm.title = 42; }));
+  assert.ok(!textOf(s.doc.registry['status-body']).includes('42'),
+    'non-string title must be treated as missing');
+  assert.strictEqual(String(s.doc.registry['status-banner'].className), 'banner empty',
+    'non-string title must not fail the page');
+  s = await openStatus();
+  assert.ok(textOf(s.doc.registry['status-body']).includes('foo · #12'),
+    'missing title field (legacy server) must not break rendering');
+  // 合法快照照常渲染，不再留白。
+  const withSnap = mkTeam((tm) => { tm.snapshot = snap; tm.title = 'feat: snap'; });
+  s = await openStatus(withSnap);
+  t = textOf(s.doc.registry['status-body']);
+  assert.ok(t.includes('运行快照') && t.includes('12 秒 / 600 秒'), 'valid snapshot must render');
+  assert.ok(t.includes('lead') && t.includes('本轮耗时：12 秒'));
+  assert.ok(!textOf(teamCard(s, 'foo')).includes('当前运行尚未上报运行快照'),
+    'no placeholder on the card when snapshot exists');
+  // null 与缺失同样视为尚未上报。
+  const withNull = mkTeam((tm) => { tm.snapshot = null; });
+  s = await openStatus(withNull);
+  assert.ok(teamCard(s, 'foo') && textOf(teamCard(s, 'foo')).includes('当前运行尚未上报运行快照'),
+    'null snapshot must show the not-reported placeholder');
+  // 非法快照（含类型错误）：严格拒绝该快照内容，但只在本卡占位，
+  // 其它卡片照常渲染，整页不报错。
+  for (const [name, mutate] of [
+    ['非法快照字段', (tm) => { tm.snapshot = snap; tm.snapshot.used_seconds = -1; }],
+    ['快照类型错误', (tm) => { tm.snapshot = 'snap'; }],
+    ['快照成员畸形', (tm) => { tm.snapshot = { used_seconds: 1, limit_seconds: 2, paused: false,
+      watchdog_seconds: 0, rotate_bytes: 0, members: [{ id: 'x' }] }; }],
+  ]) {
+    const bad = mkTeam(mutate);
+    s = await openStatus(bad);
+    assert.strictEqual(String(s.doc.registry['status-banner'].className), 'banner empty',
+      name + ' must not raise a page error');
+    const card = teamCard(s, 'foo');
+    assert.ok(card && textOf(card).includes('运行快照内容非法，已拒绝展示。'),
+      name + ' must show the illegal-snapshot placeholder, got: ' + (card && textOf(card)));
+    const other = teamCard(s, 'bar');
+    assert.ok(other && textOf(other).includes('当前运行尚未上报运行快照'),
+      name + ' must not affect other team cards');
+    assert.ok(textOf(s.doc.registry['status-body']).includes('runner-a'),
+      name + ' must not break runner cards');
+    t = textOf(card);
+    assert.ok(!t.includes('本轮耗时') && !t.includes('-1'),
+      name + ' must not render any snapshot content');
+  }
+});
+
+(async () => {
+  let failed = 0;
+  for (const [name, fn] of tests) {
+    try { await fn(); console.log('ok   -', name); } catch (e) {
+      failed++;
+      console.error('FAIL -', name);
+      console.error('       ', e && e.message);
+    }
+  }
+  if (failed) { console.error('\n' + failed + ' test(s) failed'); process.exit(1); }
+  console.log('\nall ' + tests.length + ' tests passed');
+})();

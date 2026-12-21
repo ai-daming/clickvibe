@@ -88,8 +88,8 @@ func TestBlockers(t *testing.T) {
 	for _, tt := range tests {
 		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
-			fakeBin(t, append(authRules(), tt.rules...)...)
-			h := mustOpen(t, testProject(t))
+			fakeBin(t, tt.rules...)
+			h := testHost(t)
 			id := tt.issueID
 			if id == "" {
 				id = "7"

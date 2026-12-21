@@ -19,6 +19,21 @@ const queryChunk = 8192
 
 const maxSharedEntries = 100
 
+// memberState names one member's visible state so equal-capacity staffing is
+// never misread: stopped (withdrawn by the Lead), working (inside a formal
+// model session), queued (registered but waiting for a worker slot) or idle.
+func memberState(m *member, busy bool) string {
+	switch {
+	case m.stopped:
+		return "stopped"
+	case busy && m.running:
+		return "working"
+	case busy:
+		return "queued"
+	}
+	return "idle"
+}
+
 // openArtifact opens a regular file under dir/artifacts/<member>/<name>.
 // member must be a single path element and name a valid slash-relative
 // path. The artifacts directory and the member directory are resolved
@@ -70,7 +85,14 @@ func (t *team) queryTeam(id, artifact string, offset *int64) (string, error) {
 		t.mu.Unlock()
 		return "", fmt.Errorf("unknown member %q", id)
 	}
-	task, busy := mem.task, t.busy[id]
+	// memberState reads mem.stopped and mem.running, which the worker
+	// goroutines and the stop handler mutate under t.mu: keep it inside
+	// the critical section.
+	task, state := mem.task, memberState(mem, t.busy[id])
+	desc := mem.role
+	if mem.prof != nil {
+		desc += ", specialist " + mem.prof.def.ID
+	}
 	progress := strings.Join(mem.progress, "\n")
 	var res *workResult
 	if r := t.res[id]; r != nil {
@@ -83,11 +105,7 @@ func (t *team) queryTeam(id, artifact string, offset *int64) (string, error) {
 		return t.readArtifactPage(id, artifact, offset)
 	}
 	var lines []string
-	state := "idle"
-	if busy {
-		state = "working"
-	}
-	lines = append(lines, fmt.Sprintf("%s (%s, %s)", id, mem.role, state))
+	lines = append(lines, fmt.Sprintf("%s (%s, %s)", id, desc, state))
 	if task != "" {
 		lines = append(lines, "task: "+task)
 	}

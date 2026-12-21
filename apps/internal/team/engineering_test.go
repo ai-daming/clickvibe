@@ -13,55 +13,26 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-func TestLeadInvestigationCannotAdvanceDelivery(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
-	tm := &team{repo: repo, dir: dir, branch: "clickvibe/scratch", base: headSHA(t, repo)}
-	defer tm.cleanup(context.Background())
-	wt, err := tm.worktree(t.Context(), tm.base, "lead")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if b, e := exec.Command("git", "-C", wt, "-c", "user.name=dev", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-m", "experiment").CombinedOutput(); e != nil {
-		t.Fatal(e, string(b))
-	}
-	if ref, e := revParse(t.Context(), repo, "refs/heads/"+tm.branch); e != nil || ref != tm.base {
-		t.Fatalf("lead experiment changed delivery branch %q (%v)", ref, e)
-	}
-}
-
-func TestCheckLogRetainsActualCommandAndFailure(t *testing.T) {
-	repo := initRepo(t)
-	sink := &memSink{repo: repo}
-	tm := &team{repo: repo, dir: t.TempDir(), job: baseJob(repo), base: headSHA(t, repo), sink: sink}
-	tm.job.Project.Checks = [][]string{{"sh", "-c", "echo ok; exit 0"}, {"sh", "-c", "printf 'start%10000s' foo; printf '%s%s' 'build failed at ' 'src/routes.go token=notpublic'; echo 'compiler error' >&2; exit 2"}}
-	err := tm.checks(t.Context(), repo)
-	if err == nil || !strings.Contains(err.Error(), "build failed at src/routes.go") || !strings.Contains(err.Error(), "exit status 2") || !strings.Contains(err.Error(), "compiler error") || strings.Contains(err.Error(), "notpublic") {
-		t.Fatalf("lost useful failure or leaked value: %v", err)
-	}
-	if !sink.hasEvent("check", "src/routes.go") || sink.hasEvent("check", "notpublic") || !sink.hasEvent("check", tm.base) {
-		t.Fatalf("incorrect evidence %+v", sink.events)
-	}
-}
-
 func TestSyncPreservesLeadScratchAndShowsCleanCandidate(t *testing.T) {
-	repo := initRepo(t)
-	dir := t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/investigate"
-	leadOriginal := filepath.Join(os.Getenv("GOCACHE"), "lead-original")
-	lead := fakeModel(t, dir, "lead", `if [ "$n" = 1 ];then echo scratch > base.txt; echo "$PWD" > "`+leadOriginal+`";fi
- if [ "$n" = 3 ];then grep -q '^candidate$' base.txt || exit 6; grep -q scratch "$(cat "`+leadOriginal+`")/base.txt" || exit 7;fi`, []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"change base"}]}}`,
+	leadOriginal := filepath.Join(bin, "lead-original")
+	lead := fakeModelIn(t, bin, "lead", `if [ "$n" = 1 ];then echo scratch > base.txt; echo "$PWD" > "`+leadOriginal+`";fi
+ if [ "$n" = 4 ];then grep -q '^candidate$' base.txt || exit 6; grep -q scratch "$(cat "`+leadOriginal+`")/base.txt" || exit 7;fi`, []string{
+		`{"name":"cv_no_changes","arguments":{"summary":"scratch only"}}`,
+		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"change base"}],"spec":"replace base"}}`,
 		`{"name":"cv_integrate","arguments":{}}`,
+		`{"name":"cv_no_changes","arguments":{"summary":"integrated"}}`,
 		`{"name":"cv_review","arguments":{}}`})
-	worker := fakeModel(t, dir, "w", "echo candidate > base.txt", []string{`{"name":"cv_done","arguments":{"summary":"changed base"}}`})
-	review := fakeModel(t, dir, "review", "grep -q '^candidate$' base.txt || exit 8; echo reviewer-experiment > base.txt", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
+	worker := fakeModelIn(t, bin, "w", "echo candidate > base.txt", []string{`{"name":"cv_done","arguments":{"summary":"changed base"}}`})
+	review := fakeModelIn(t, bin, "review", "grep -q '^candidate$' base.txt || exit 8; echo reviewer-experiment > base.txt", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
 	j.Project.Checks = nil
 	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: review}
 	result, err := Run(t.Context(), j, models, dir, sink)
-	if err != nil || result.Status != "ready" {
+	if err != nil || result.Status != "ready" || result.Review.Head != result.Head {
 		t.Fatalf("%v %+v", err, result)
 	}
 	if got, err := exec.Command("git", "-C", repo, "show", result.Head+":base.txt").Output(); err != nil || string(got) != "candidate\n" {
@@ -70,10 +41,16 @@ func TestSyncPreservesLeadScratchAndShowsCleanCandidate(t *testing.T) {
 	if _, err := os.Stat(leadOriginal); err != nil {
 		t.Fatal(err)
 	}
+	input := readMemberInput(t, worker[0]+".lines.in-1.md")
+	for _, want := range []string{"Checks: none", "Original base: " + j.Base, "Spec: replace base"} {
+		if !strings.Contains(input, want) {
+			t.Fatalf("missing %q in %s", want, input)
+		}
+	}
 }
 
 func TestArchiveMemberOutput(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, dir := t.TempDir(), t.TempDir()
 	sink := &memSink{repo: repo}
 	tm := &team{repo: repo, dir: dir, job: baseJob(repo), sink: sink}
 	tm.job.ArtifactDir = t.TempDir()
@@ -105,6 +82,9 @@ func TestArchiveMemberOutput(t *testing.T) {
 	if err := tm.archiveOutputs(t.Context(), m); err != nil || len(sink.events) != 2 || sink.events[0].To == sink.events[1].To {
 		t.Fatalf("replacement report missing: %v %v", err, sink.events)
 	}
+	if err := os.WriteFile(filepath.Join(repo, "base.txt"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
 	if e := os.Symlink(filepath.Join(repo, "base.txt"), path+".link"); e != nil {
 		t.Fatal(e)
 	}
@@ -113,8 +93,9 @@ func TestArchiveMemberOutput(t *testing.T) {
 	}
 }
 
-func TestNativeCommandProgress(t *testing.T) {
-	repo := initRepo(t)
+func TestNativeCommandProgressAndShellFallback(t *testing.T) {
+	t.Parallel()
+	repo := initRepoIn(t, t.TempDir())
 	sink := &memSink{repo: repo}
 	base := headSHA(t, repo)
 	tm := &team{repo: repo, dir: t.TempDir(), base: base, members: map[string]*member{}, sink: sink}
@@ -144,18 +125,8 @@ func TestNativeCommandProgress(t *testing.T) {
 	if err != nil || !strings.Contains(text, "dirty") || !strings.Contains(text, headSHA(t, repo)) || !strings.Contains(text, "failed") || !strings.Contains(text, "timeout") || !strings.Contains(text, "go test") || strings.Contains(text, "notpublic") || !sink.hasEvent("command", "timeout") || sink.hasEvent("command", "notpublic") {
 		t.Fatalf("progress %v %q", err, text)
 	}
-}
-
-func TestCommandForShelllessWrapperOnly(t *testing.T) {
-	repo := initRepo(t)
-	base := headSHA(t, repo)
-	tm := &team{repo: repo, dir: t.TempDir(), branch: "clickvibe/scratch", base: base, sink: &memSink{repo: repo}}
-	defer tm.cleanup(context.Background())
-	wt, err := tm.worktree(t.Context(), base, "lead")
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := &member{id: "lead", role: "lead", wt: wt, argv: []string{"custom-wrapper"}}
+	// Only a configured shell-less wrapper can execute through the fallback.
+	m.argv = []string{"custom-wrapper"}
 	call := func(raw string) (string, error) {
 		return newSession(t.Context(), tm, m, false).invoke("cv_exec", []byte(raw))
 	}
@@ -181,11 +152,11 @@ func TestCommandForShelllessWrapperOnly(t *testing.T) {
 }
 
 func TestInvestigationCanConcludeOnOriginalAfterScratch(t *testing.T) {
-	repo, dir := initRepo(t), t.TempDir()
+	repo, bin, dir := parallelFixture(t)
 	job := baseJob(repo)
 	job.Base = headSHA(t, repo)
 	job.Branch = "clickvibe/investigate-only"
-	lead := fakeModel(t, dir, "lead", `if [ "$n" = 1 ]; then echo repro > temp-repro; else test ! -e temp-repro || exit 14; fi`, []string{
+	lead := fakeModelIn(t, bin, "lead", `if [ "$n" = 1 ]; then echo repro > temp-repro; else test ! -e temp-repro || exit 14; fi`, []string{
 		`{"name":"cv_no_changes","arguments":{"summary":"tested with scratch"}}`,
 		`{"name":"cv_no_changes","arguments":{"summary":"verified original"}}`,
 	})

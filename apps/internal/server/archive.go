@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -16,14 +17,17 @@ import (
 
 // Immutable archive entries are also the receipt for repeated submissions.
 // Ordered filenames preserve ingestion order; event IDs are scoped to claims.
-func entries[T any](dir string) ([]T, error) {
-	rows := []T{}
+// walkEntries reads one archive directory's JSON records in filename
+// order, handing each decoded record to visit. A missing directory is an
+// empty read; a file that fails to parse fails the whole read — no
+// partial success.
+func walkEntries[T any](dir string, visit func(T)) error {
 	files, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
-		return rows, nil
+		return nil
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
 	for _, entry := range files {
 		if !strings.HasSuffix(entry.Name(), ".json") {
@@ -31,22 +35,33 @@ func entries[T any](dir string) ([]T, error) {
 		}
 		b, err := os.ReadFile(filepath.Join(dir, entry.Name()))
 		if err != nil {
-			return nil, err
+			return err
 		}
 		var row T
 		if err = json.Unmarshal(b, &row); err != nil {
-			return nil, err
+			return err
 		}
-		rows = append(rows, row)
+		visit(row)
+	}
+	return nil
+}
+
+// entries collects the whole directory, for readers that want every
+// record in one slice (the board).
+func entries[T any](dir string) ([]T, error) {
+	rows := []T{}
+	err := walkEntries(dir, func(row T) { rows = append(rows, row) })
+	if err != nil {
+		return nil, err
 	}
 	return rows, nil
 }
-func record(dir, id string, v any) error {
+func (s *Server) record(dir, id string, v any) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
 	path := filepath.Join(dir, fmt.Sprintf("%020d-%s.json", time.Now().UnixNano(), hash(id)))
-	return atomicWrite(path, v)
+	return s.atomicWrite(path, v)
 }
 func (s *Server) logdir(name, id string) string {
 	return filepath.Join(s.root, "events", hash(name, id))
@@ -76,7 +91,32 @@ func (s *Server) Log(ctx context.Context, key string, event p.Event) error {
 	}
 	return nil
 }
+
+// sameTeamEvent compares the fields the Team authors, including the
+// structured collaboration facts (session marker, delegation round, member
+// identity, commits, candidate, linked review round). The Server fills ID,
+// Time and Profile itself, so a replay is judged on exactly what the Team
+// sent: an event ID resent with a differing fact is a conflict, never a
+// silent replacement.
+func sameTeamEvent(a, b p.Event) bool {
+	if a.Agent != b.Agent || a.Role != b.Role || a.Kind != b.Kind ||
+		a.To != b.To || a.Text != b.Text ||
+		a.Session != b.Session || a.Delegation != b.Delegation ||
+		a.ReviewRound != b.ReviewRound || a.Candidate != b.Candidate {
+		return false
+	}
+	if !slices.Equal(a.Commits, b.Commits) {
+		return false
+	}
+	if (a.Member == nil) != (b.Member == nil) {
+		return false
+	}
+	return a.Member == nil || *a.Member == *b.Member
+}
 func (s *Server) archiveEvent(key string, event p.Event) error {
+	// Archive is a read-only, server-side projection: a posted value is
+	// never stored, so a client can never forge its own archival state.
+	event.ArchivePhase = ""
 	b, e := os.ReadFile(filepath.Join(s.root, "origins", hash(key)))
 	if os.IsNotExist(e) {
 		return ErrStale
@@ -94,6 +134,20 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 	if event.ID == "" || event.Kind == "" {
 		return errors.New("missing event identifier or kind")
 	}
+	// A non-empty session marker must be this claim's own: the marker is
+	// what ties one run's events together, so a foreign or stale one would
+	// cross-link two runs' members in the display. Older runners record no
+	// marker at all; their events stay unattributed history, never refused.
+	if event.Session != "" && event.Session != p.RunSession(key) {
+		return errors.New("event session does not match this claim")
+	}
+	// A genuine artifact publish carries a lowercase 64-hex content
+	// digest and a path: an untrusted string never enters a pending-flag
+	// name or any archive metadata path. Legacy text-only artifact
+	// records without any digest stay valid history.
+	if event.Kind == "artifact" && event.To != "" && (!artifactDigest(event.To) || event.Text == "") {
+		return errors.New("artifact event needs a lowercase 64-hex digest and a path")
+	}
 	s.archive.Lock()
 	defer s.archive.Unlock()
 	dir := s.logdir(target.Project, target.Issue)
@@ -107,124 +161,257 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 		if e = json.Unmarshal(b, &old); e != nil {
 			return e
 		}
-		if old.Text != event.Text || old.Kind != event.Kind || old.To != event.To || old.Agent != event.Agent || old.Role != event.Role {
+		if !sameTeamEvent(old, event) {
 			return errors.New("event ID conflict")
+		}
+		// The online copy may itself be residue over an archived original:
+		// the verdict is completed against the archive's own fingerprint,
+		// so a replay matching only the residue can never mask a
+		// conflict with the archived record.
+		if a, have, e := loadArchive(filepath.Join(s.iaDir(target.Project, target.Issue), issueArchiveFile)); e != nil {
+			return e
+		} else if have {
+			if fp, ok := a.Prints[id]; ok && fp != eventFingerprint(event) {
+				return errors.New("event ID conflict")
+			}
+		}
+		// A replay confirms exactly this event's artifact identity: only
+		// the same digest, path, session and authored event ID lift their
+		// pending flag — a same-ID conflict never reaches here and never
+		// lifts one.
+		if old.Kind == "artifact" && artifactDigest(old.To) && old.Text != "" {
+			if e := clearArtifactPending(s.artifactDir(target.Project, target.Issue), old.To, old.Text, event.Session, event.ID); e != nil {
+				s.issueArchNote("artifact pending "+target.Project+"#"+target.Issue, e)
+			}
 		}
 		return nil
 	} else if !os.IsNotExist(e) {
 		return e
+	}
+	// The record may already live in the compressed archive; a replay is
+	// still a dedupe and a differing same-ID event still a conflict there.
+	if dedup, e := s.lookupArchived(s.iaDir(target.Project, target.Issue), id, event); e != nil {
+		return e
+	} else if dedup {
+		// An archived replay is still a confirmation of exactly this
+		// event's artifact identity: its pending flag lifts like the
+		// online replay's — the same digest, path, session and authored
+		// event ID, never another publish's.
+		if event.Kind == "artifact" && artifactDigest(event.To) && event.Text != "" {
+			if e := clearArtifactPending(s.artifactDir(target.Project, target.Issue), event.To, event.Text, event.Session, event.ID); e != nil {
+				s.issueArchNote("artifact pending "+target.Project+"#"+target.Issue, e)
+			}
+		}
+		return nil
 	}
 	if event.Time == "" {
 		event.Time = s.now().UTC().Format(time.RFC3339Nano)
 	}
 	event.Profile = profile(target.Profiles, event.Role, event.Agent)
 	event.Project, event.Issue = target.Project, target.Issue
+	authored := event.ID
 	event.ID = id
-	return atomicWrite(path, event)
+	if err := s.atomicWrite(path, event); err != nil {
+		return err
+	}
+	// The artifact event is now durably archived: its pending protection
+	// is lifted — exactly this publish's digest, path, session and
+	// authored event ID, never a merely similar publish — so the digest
+	// becomes reclaimable under its category's retention. Only this
+	// persistence — never the Team's log attempt alone — ends the pending
+	// state.
+	if event.Kind == "artifact" && artifactDigest(event.To) && event.Text != "" {
+		if err := clearArtifactPending(s.artifactDir(target.Project, target.Issue), event.To, event.Text, event.Session, authored); err != nil {
+			s.issueArchNote("artifact pending "+target.Project+"#"+target.Issue, err)
+		}
+	}
+	// Replays returned above. Only a newly durable event changes the view.
+	s.notifyEvents(target.Project, target.Issue)
+	return nil
 }
 func (s *Server) Logs(ctx context.Context, name, id string) ([]p.Event, error) {
-	if _, ok := s.projects[name]; name != "" && !ok {
+	return s.LogsQuery(ctx, p.LogQuery{Project: name, Issue: id})
+}
+
+// LogsQuery scans immutable records in filename order. Keep at most
+// twice the requested number of matching bodies between stable sorts.
+// Never allocate from an unchecked, potentially huge client limit. The
+// archive lock serializes the read with the archival sweep, so a query
+// can never see an event twice — once online, once already packed — or
+// miss one mid-reclaim.
+func (s *Server) LogsQuery(ctx context.Context, q p.LogQuery) ([]p.Event, error) {
+	if _, ok := s.projects[q.Project]; q.Project != "" && !ok {
 		return nil, errors.New("unknown project")
 	}
 	es := []p.Event{}
-	if name != "" && id != "" {
-		rows, err := entries[p.Event](s.logdir(name, id))
+	var scanErr error
+	s.archive.Lock()
+	defer s.archive.Unlock()
+	keepNewest := func() {
+		sort.SliceStable(es, func(a, b int) bool {
+			x, _ := time.Parse(time.RFC3339Nano, es[a].Time)
+			y, _ := time.Parse(time.RFC3339Nano, es[b].Time)
+			return x.Before(y)
+		})
+		if q.Limit > 0 && len(es) > q.Limit {
+			es = slices.Delete(es, 0, len(es)-q.Limit)
+		}
+	}
+	add := func(e p.Event, status string) {
+		if scanErr != nil {
+			return
+		}
+		// Archive is a read-only, server-side projection: set here, never
+		// taken from a stored or posted record. An artifact event also
+		// carries its digest's live retention state the console shows.
+		e.ArchivePhase = status
+		if e.Kind == "artifact" && len(e.To) == 64 && e.Project != "" && e.Issue != "" {
+			// The one projection the log query and the collaboration view
+			// share: the display status is the digest's real content state,
+			// the pinned flag only the explicit long-term decision — an
+			// internal "keep" never masks compression, corruption or loss.
+			e.ArtifactStatus, e.ArtifactPinned = artifactProjection(s.artifactDir(e.Project, e.Issue), e.To)
+		}
+		if !q.Match(e) {
+			return
+		}
+		es = append(es, e)
+		if q.Limit > 0 && len(es)/2 >= q.Limit {
+			keepNewest()
+		}
+	}
+	// mergeIssue serves one issue's record — archived first, in the
+	// archive's stored order, then the online directory. An online event
+	// the archive already fingerprints is residue: identical authored
+	// content is always skipped (a stripped model body or a compacted-
+	// away command never resurrects), the same ID with different content
+	// is a conflict that fails the whole read instead of silently
+	// returning either copy. Judged against the archive's own original
+	// fingerprints — the same fields every replay verdict uses — so
+	// compaction never changes it, and never against a result index.
+	// Events whose stored scope does not match the record's own directory
+	// are never new data, whatever they claim.
+	mergeIssue := func(a issueArchive, have bool, onlineDir string) error {
+		if have {
+			if (q.Project != "" && q.Project != a.Project) || (q.Issue != "" && q.Issue != a.Issue) {
+				return nil
+			}
+			for _, e := range a.Events {
+				add(e, a.Phase)
+			}
+			if scanErr != nil {
+				return scanErr
+			}
+		}
+		if err := walkEntries(onlineDir, func(e p.Event) {
+			if scanErr != nil {
+				return
+			}
+			if _, visible := s.projects[e.Project]; !visible {
+				return
+			}
+			if (q.Project != "" && e.Project != q.Project) || (q.Issue != "" && e.Issue != q.Issue) {
+				return
+			}
+			if have && (e.Project != a.Project || e.Issue != a.Issue) {
+				return
+			}
+			if fp, ok := a.Prints[e.ID]; ok {
+				if fp != eventFingerprint(e) {
+					scanErr = fmt.Errorf("event ID conflict: %s", e.ID)
+				}
+				return
+			}
+			add(e, "online")
+		}); err != nil {
+			return err
+		}
+		return scanErr
+	}
+	if q.Project != "" && q.Issue != "" {
+		// The compressed archive and the compacted summary join the same
+		// query; a corrupt archive fails the read instead of truncating it.
+		a, have, err := loadArchive(filepath.Join(s.iaDir(q.Project, q.Issue), issueArchiveFile))
 		if err != nil {
+			return nil, fmt.Errorf("工单归档损坏: %s", Safe(err))
+		}
+		if err := mergeIssue(a, have, s.logdir(q.Project, q.Issue)); err != nil {
 			return nil, err
 		}
-		es = rows
 	} else {
-		dirs, err := os.ReadDir(filepath.Join(s.root, "events"))
-		if err != nil {
-			return nil, err
-		}
-		for _, dir := range dirs {
-			if !dir.IsDir() {
+		// Unscoped search and export walk the union of the online and the
+		// issuearchive hash directories, in sorted order — each directory
+		// read exactly once, never a path derived from an unverified
+		// event. An unconfigured project's archive is filtered, never
+		// read and never an error; a hosted project's archive whose header
+		// does not match its own hash directory is tampered — a loud
+		// error, never a read of a wrong project's content.
+		dirs := map[string]bool{}
+		for _, root := range []string{filepath.Join(s.root, "events"), filepath.Join(s.root, "issuearchive")} {
+			names, err := os.ReadDir(root)
+			if err != nil {
+				if !os.IsNotExist(err) {
+					return nil, err
+				}
 				continue
 			}
-			rows, err := entries[p.Event](filepath.Join(s.root, "events", dir.Name()))
-			if err != nil {
-				return nil, err
-			}
-			for _, r := range rows {
-				if _, visible := s.projects[r.Project]; visible && (name == "" || name == r.Project) && (id == "" || id == r.Issue) {
-					es = append(es, r)
+			for _, d := range names {
+				if d.IsDir() {
+					dirs[d.Name()] = true
 				}
 			}
 		}
+		hashes := make([]string, 0, len(dirs))
+		for h := range dirs {
+			hashes = append(hashes, h)
+		}
+		sort.Strings(hashes)
+		for _, h := range hashes {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			apath := filepath.Join(s.root, "issuearchive", h, issueArchiveFile)
+			head, have, err := loadArchiveHeader(apath)
+			if err != nil {
+				return nil, fmt.Errorf("工单归档损坏: %s", Safe(err))
+			}
+			if have {
+				if _, hosted := s.projects[head.Project]; !hosted {
+					have = false
+					head = issueArchive{}
+				} else if h != hash(head.Project, head.Issue) {
+					return nil, fmt.Errorf("工单归档损坏: archive scope mismatch")
+				} else {
+					// A hosted record is read in full, event integrity
+					// included, before any of its content is served.
+					head, _, err = loadArchiveLenient(apath)
+					if err != nil {
+						return nil, fmt.Errorf("工单归档损坏: %s", Safe(err))
+					}
+				}
+			}
+			if err := mergeIssue(head, have, filepath.Join(s.root, "events", h)); err != nil {
+				return nil, err
+			}
+		}
 	}
-	sort.SliceStable(es, func(a, b int) bool {
-		x, _ := time.Parse(time.RFC3339Nano, es[a].Time)
-		y, _ := time.Parse(time.RFC3339Nano, es[b].Time)
-		return x.Before(y)
-	})
+	keepNewest()
 	return es, nil
 }
 
 // Keep the human instruction even if its subsequent external effect fails.
 func (s *Server) audit(a p.Action) error {
 	e := p.Event{ID: token(), Project: a.Project, Issue: a.Issue, Role: "human", Agent: "operator", Kind: a.Action, Time: s.now().UTC().Format(time.RFC3339Nano), Text: a.Text}
-	if a.Action == "approve" {
+	switch a.Action {
+	case "approve":
 		e.Text = a.Head
+	case "adopt_body", "reject_body":
+		e.Text = a.Digest // the proposal version the decision was bound to
 	}
-	return record(s.logdir(a.Project, a.Issue), e.ID, e)
-}
-func (s *Server) Posts(ctx context.Context, q string) ([]p.Post, error) {
-	all, e := entries[p.Post](filepath.Join(s.root, "board"))
-	if e != nil {
-		return nil, e
-	}
-	results := []p.Post{}
-	for i := len(all) - 1; i >= 0; i-- {
-		v := all[i]
-		if _, ok := s.projects[v.Project]; ok && strings.Contains(strings.ToLower(v.Text), strings.ToLower(q)) {
-			results = append(results, v)
-		}
-	}
-	return results, nil
-}
-func (s *Server) Board(ctx context.Context, key string, r p.BoardRequest) ([]p.Post, error) {
-	j, e := s.current(key, false)
-	if e != nil {
-		return nil, e
-	}
-	if !s.board || !j.Board {
-		return nil, errors.New("board disabled")
-	}
-	if r.Agent == "" || (r.Role != "lead" && r.Role != "worker" && r.Role != "reviewer") {
-		return nil, errors.New("unknown board member")
-	}
+	// The record call is shared and lock-free (the board writes under the
+	// archive lock it already holds), so the audit takes the lock here
+	// instead of re-entering it.
 	s.archive.Lock()
 	defer s.archive.Unlock()
-	if r.Op == "read" {
-		return s.Posts(ctx, r.Query)
-	}
-	if r.Op != "post" || r.ID == "" || strings.TrimSpace(r.Text) == "" || len(r.Text) > 65536 || len(r.Quotes) > 20 {
-		return nil, errors.New("invalid board post")
-	}
-	r.ID = hash(key, r.Agent, r.ID)
-	ps, e := s.Posts(ctx, "")
-	if e != nil {
-		return nil, e
-	}
-	visible := map[string]bool{}
-	for _, prev := range ps {
-		if prev.ID == r.ID {
-			if r.Text != prev.Text || r.Role != prev.Role || strings.Join(r.Quotes, ",") != strings.Join(prev.Quotes, ",") {
-				return nil, errors.New("post ID conflict")
-			}
-			return []p.Post{prev}, nil
-		}
-		visible[prev.ID] = true
-	}
-	for _, id := range r.Quotes {
-		if !visible[id] {
-			return nil, errors.New("quoted post unavailable")
-		}
-	}
-	v := p.Post{BoardRequest: r, Profile: profile(j.Project.WorkerProfiles, r.Role, r.Agent), Time: s.now().UTC().Format(time.RFC3339Nano), Project: j.Project.Name, Issue: j.Issue.ID}
-	if err := record(filepath.Join(s.root, "board"), r.ID, v); err != nil {
-		return nil, err
-	}
-	return []p.Post{v}, nil
+	return s.record(s.logdir(a.Project, a.Issue), e.ID, e)
 }

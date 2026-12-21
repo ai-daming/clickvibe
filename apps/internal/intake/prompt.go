@@ -86,7 +86,7 @@ func buildPrompt(project string, items []protocol.Item, hist []message, text str
 		m.Text = clipRunes(m.Text, 2000)
 		writeMsg(role(m.Role), m)
 	}
-	b.WriteString("## 当前消息\n\n")
+	b.WriteString("# 写单说明\n\n写单时，用户已确认的结果才是验收边界。提出人已说清的结果，尽量使用原本的表述，不替用户续写其他效果或禁止项；要求一个结果发生不等于要求其他事不发生。已确认的技术与验证条件按适用范围保留，未指定的实施与验证方式由执行成员选择。建议和推断与验收分开。\n\n## 当前消息\n\n")
 	writeMsg("用户", message{Role: "user", Text: text, Attachments: atts})
 	return b.String()
 }

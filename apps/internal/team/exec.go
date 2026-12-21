@@ -1,11 +1,13 @@
 package team
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,21 +28,100 @@ func runCmd(ctx context.Context, argv []string, dir, stdin string) (string, erro
 	return runCommand(ctx, argv, dir, stdin, nil)
 }
 func runCommand(ctx context.Context, argv []string, dir, stdin string, env []string) (string, error) {
+	return runCommandNotify(ctx, argv, dir, stdin, env, nil, nil)
+}
+
+// runCommandNotify additionally reports the spawned process's pid once it
+// has started, so the caller can record the process group for crash
+// recovery, and taps every stdout/stderr write so the member watchdog sees
+// streaming output as progress. The child runs in its own group (Setpgid),
+// so its pid is the group id its whole subtree lives in. stdout is kept
+// whole (callers bind it to contracts); stderr is kept only as a bounded
+// tail for diagnosis, never an unbounded buffer.
+func runCommandNotify(ctx context.Context, argv []string, dir, stdin string, env []string, notify func(pid int), onOutput func()) (string, error) {
+	return runCommandWithStdout(ctx, argv, dir, stdin, env, nil, notify, onOutput)
+}
+
+func runCommandWithStdout(ctx context.Context, argv []string, dir, stdin string, env []string, stdoutW io.Writer, notify func(pid int), onOutput func()) (string, error) {
 	if len(argv) == 0 || argv[0] == "" {
 		return "", fmt.Errorf("empty argv")
 	}
 	cmd := newCommand(ctx, argv, dir, env)
-	cmd.Stdin = strings.NewReader(stdin)
-	out, err := cmd.Output()
-	if err != nil {
-		cause := oneLine(err.Error())
-		if ee, ok := err.(*exec.ExitError); ok && len(ee.Stderr) > 0 {
-			cause = oneLine(cause + ": " + string(ee.Stderr))
-		}
-		return string(out), fmt.Errorf("%s: %s", filepath.Base(argv[0]), redactSecrets(cause))
+	var stdout bytes.Buffer
+	out := stdoutW
+	if out == nil {
+		out = &stdout
 	}
-	return string(out), nil
+	bounded := &boundedTail{max: textBound}
+	var errW io.Writer = bounded
+	if onOutput != nil {
+		out = &tappedWriter{w: out, tap: onOutput}
+		errW = &tappedWriter{w: errW, tap: onOutput}
+	}
+	cmd.Stdout = out
+	cmd.Stderr = errW
+	cmd.Stdin = strings.NewReader(stdin)
+	err := cmd.Start()
+	if err == nil && notify != nil {
+		notify(cmd.Process.Pid)
+	}
+	if err == nil {
+		err = cmd.Wait()
+	}
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			ee.Stderr = bounded.bytes()
+		}
+		// The classification reads the command's real cause before any
+		// bounding, and the kept cause carries the tail of it: oneLine
+		// flattens the line, and a rate-limit wording usually sits at the
+		// very end of a long failure log — a head truncation would keep
+		// exactly the padding and lose the fragment that decides.
+		causeSource := err.Error()
+		if len(bounded.bytes()) > 0 {
+			causeSource += "\n" + string(bounded.bytes())
+		}
+		e := fmt.Errorf("%s: %s", filepath.Base(argv[0]), redactSecrets(tailLine(causeSource)))
+		// One judgment over the combined real cause, never per-fragment
+		// or-merging: a refusal in either side outranks a retryable
+		// fragment in the other. Only the stderr the tool itself printed
+		// may claim a rate limit or an outage, never any downstream text.
+		if protocol.TransientWording(causeSource) {
+			return stdout.String(), &transientCommand{err: e}
+		}
+		return stdout.String(), e
+	}
+	return stdout.String(), nil
 }
+
+// tappedWriter forwards every write and taps the activity callback, so a
+// process streaming output counts as progress for the watchdog.
+type tappedWriter struct {
+	w   io.Writer
+	tap func()
+}
+
+func (t *tappedWriter) Write(p []byte) (int, error) {
+	t.tap()
+	return t.w.Write(p)
+}
+
+// boundedTail keeps the last max bytes written to it: a diagnostic tail,
+// never an unbounded buffer.
+type boundedTail struct {
+	buf []byte
+	max int
+}
+
+func (b *boundedTail) Write(p []byte) (int, error) {
+	b.buf = append(b.buf, p...)
+	if over := len(b.buf) - b.max; over > 0 {
+		b.buf = b.buf[over:]
+	}
+	return len(p), nil
+}
+
+func (b *boundedTail) bytes() []byte { return b.buf }
 
 func newCommand(ctx context.Context, argv []string, dir string, env []string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
@@ -136,6 +217,23 @@ func oneLine(s string) string {
 	return bound(s)
 }
 
+// tailLine flattens s to one line and keeps its LAST textBound bytes: a
+// long failure log's root cause sits at the end, so the kept cause carries
+// the tail and marks what was dropped, never just the head. The bound
+// stays the same memory bound as bound's.
+func tailLine(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == '\t' {
+			return ' '
+		}
+		return r
+	}, s)
+	if len(s) > textBound {
+		return "…[truncated]" + s[len(s)-textBound:]
+	}
+	return s
+}
+
 func bound(s string) string {
 	if len(s) > textBound {
 		return s[:textBound] + "…[truncated]"
@@ -170,13 +268,22 @@ func (t *team) roleOf(id string) string {
 // ---- logging ----
 
 func (t *team) logf(ctx context.Context, agent, role, kind, to, text string) error {
-	t.mu.Lock()
-	t.evSeq++
-	ev := protocol.Event{
-		ID:    fmt.Sprintf("ev-%s-%04d", hexID(4), t.evSeq),
-		Time:  time.Now().UTC().Format(time.RFC3339Nano),
-		Agent: agent, Role: role, Kind: kind, To: to, Text: text,
+	return t.logEvent(ctx, protocol.Event{Agent: agent, Role: role, Kind: kind, To: to, Text: text})
+}
+
+// logEvent stamps one team event with the run's identity facts — the
+// non-secret session marker and the per-run sequence — and writes it. A
+// caller may pre-allocate the ID (an artifact publish binds its pending
+// flag to the ID before any IO); otherwise one is allocated here. A
+// failed write is kept in t.logErr and ends the run at its next gate,
+// exactly like every other lost log line.
+func (t *team) logEvent(ctx context.Context, ev protocol.Event) error {
+	if ev.ID == "" {
+		ev.ID = t.newEventID()
 	}
+	t.mu.Lock()
+	ev.Time = time.Now().UTC().Format(time.RFC3339Nano)
+	ev.Session = t.session
 	t.mu.Unlock()
 	err := t.sink.Log(ctx, ev)
 	if err != nil {
@@ -187,6 +294,28 @@ func (t *team) logf(ctx context.Context, agent, role, kind, to, text string) err
 		t.mu.Unlock()
 	}
 	return err
+}
+
+// newEventID allocates the next unique event ID under the team lock, so
+// a publish can bind its pending protection to an ID before its event
+// exists.
+func (t *team) newEventID() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.evSeq++
+	return fmt.Sprintf("ev-%s-%04d", hexID(4), t.evSeq)
+}
+
+// logMemberEvent writes one member-scoped event and stamps the member's
+// current delegation round, so a re-assigned member's results, failures,
+// command progress and artifacts stay attributable to the exact delegation
+// that produced them without relying on event order or log wording.
+func (t *team) logMemberEvent(ctx context.Context, m *member, ev protocol.Event) error {
+	ev.Agent, ev.Role = m.id, m.role
+	t.mu.Lock()
+	ev.Delegation = m.deleg
+	t.mu.Unlock()
+	return t.logEvent(ctx, ev)
 }
 
 func (t *team) firstLogErr() error {
@@ -234,9 +363,16 @@ func (t *team) hist(m *member) []string {
 	return out
 }
 
-func (t *team) remember(m *member, line string) {
+// rememberCurrent appends one line to the member's history only while the
+// member's history generation is unchanged: a rotation (size threshold or
+// design reset) that lands while a call is finishing must not receive the
+// finishing call's stale output in its fresh session.
+func (t *team) rememberCurrent(m *member, gen int, line string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if m.histGen != gen {
+		return
+	}
 	m.hist = append(m.hist, oneLine(line))
 	if len(m.hist) > histCap {
 		m.hist = m.hist[len(m.hist)-histCap:]
@@ -285,6 +421,7 @@ func (t *team) worktree(ctx context.Context, at, name string) (string, error) {
 			return "", fmt.Errorf("phase worktree-add: reserve branch: %w", err)
 		}
 		t.oldRef = at
+		t.reserved = true
 	}
 	root := filepath.Join(t.dir, "wt")
 	if err := os.MkdirAll(root, 0o700); err != nil {
@@ -313,7 +450,7 @@ func (t *team) worktree(ctx context.Context, at, name string) (string, error) {
 	return wt, nil
 }
 
-// cleanup removes only the private copies this team created, including any
+// cleanup removes only the private copies this run created, including any
 // partially created copy. It never touches source repository metadata or
 // unrelated directories.
 func (t *team) cleanup(ctx context.Context) {
@@ -373,12 +510,23 @@ func captureCommits(ctx context.Context, repo, wt, base, id string) ([]string, e
 var errConflict = errors.New("merge conflict")
 
 // Merge in scratch space, leaving every original tip intact on conflict.
+// The scratch worktree's registration in the project repo never outlives
+// this run: the removal runs in this function's own defer on an independent
+// bounded context, so a budget stop or a revoke that cancelled the merge
+// context still releases it. A removal that still fails — a busy or locked
+// repo — leaves the directory and its registration in place and is never
+// deleted over: the Runner's crash sweep releases exactly these paths with
+// a two-sided ownership check and reports the failure.
 func integrate(ctx context.Context, repo, dir, base string, commits []string) (string, error) {
 	wt := filepath.Join(dir, "integrate-"+hexID(3))
 	if _, err := runCmd(ctx, []string{"git", "-C", repo, "worktree", "add", "--detach", wt, base}, dir, ""); err != nil {
 		return "", fmt.Errorf("phase integrate-worktree: %v", err)
 	}
-	defer runCmd(ctx, []string{"git", "-C", repo, "worktree", "remove", "--force", wt}, dir, "")
+	defer func() {
+		dctx, dcancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer dcancel()
+		_, _ = runCmd(dctx, []string{"git", "-C", repo, "worktree", "remove", "--force", wt}, dir, "")
+	}()
 	for _, c := range commits {
 		if out, err := runCmd(ctx, []string{"git", "-c", "user.name=clickvibe", "-c", "user.email=clickvibe@local", "-c", "commit.gpgsign=false", "merge", "--ff", "--no-edit", c}, wt, ""); err != nil {
 			if files, _ := runCmd(ctx, []string{"git", "diff", "--name-only", "--diff-filter=U"}, wt, ""); files != "" {
@@ -483,7 +631,7 @@ func (t *team) verifyCandidate(wt, cand string) error {
 // publish performs a compare-and-swap update-ref of the stable branch to the
 // candidate. The expected old value — captured at startup, "" when absent —
 // is always passed, so an unexpected concurrent change is never overwritten.
-func (t *team) publish(ctx context.Context, base, cand, summary string) (protocol.Result, error) {
+func (t *team) publish(ctx context.Context, base, cand string, rec protocol.Review) (protocol.Result, error) {
 	name := t.branch
 	argv := []string{"git", "-C", t.repo, "update-ref", "refs/heads/" + name, cand, t.oldRef}
 	if _, err := runCmd(ctx, argv, t.dir, ""); err != nil {
@@ -499,12 +647,20 @@ func (t *team) publish(ctx context.Context, base, cand, summary string) (protoco
 		return protocol.Result{}, fmt.Errorf("team publish evidence diff: %v", err)
 	}
 	files := strings.Fields(diff)
+	// The result carries the exact issue version the review judged, so the
+	// Server can verify the digest pairing and a returned round hands over
+	// the true reviewed version instead of the claimed one. The review is
+	// the approving round's record — the program-bound identity, round and
+	// version facts plus the reviewer's stated contract — rebound to this
+	// exact candidate, baseline and version.
+	rec.Head, rec.Base, rec.Digest = cand, base, t.job.Digest
 	res := protocol.Result{
-		Status: "ready", Summary: summary, Head: cand, Spec: t.spec,
-		Review: protocol.Review{Decision: "approve", Message: summary, Head: cand, Base: t.job.Base, Digest: t.job.Digest},
+		Status: "ready", Summary: rec.Message, Head: cand, Spec: t.spec,
+		IssueTitle: t.job.Issue.Title, IssueBody: t.job.Issue.Body,
+		Review: rec,
 	}
 	ev := t.workerEvidence(cand)
-	ev = append(ev, "reviewer: "+summary, "candidate "+cand, "changed files: "+strings.Join(files, ", "))
+	ev = append(ev, "reviewer: "+rec.Message, "candidate "+cand, "changed files: "+strings.Join(files, ", "))
 	if len(t.job.Project.Checks) == 0 {
 		ev = append(ev, "checks: none configured")
 	} else {
@@ -523,9 +679,20 @@ func (t *team) publish(ctx context.Context, base, cand, summary string) (protoco
 // commit cannot retroactively establish which files the command exercised.
 func (s *toolSession) observeCommand(command, stage, output string) bool {
 	m, t := s.me, s.team
+	switch stage {
+	case "started", "completed", "failed":
+		// A command lifecycle event is progress too: the watchdog watches
+		// the member's observable work, not only its tool-call bookkeeping.
+		s.prog.touch()
+	default:
+		return false
+	}
 	var line string
 	switch stage {
 	case "started":
+		// The tick snapshot names this command by its recognized head, for
+		// native commands and cv_exec alike; arguments never travel.
+		s.setActivity(protocol.CommandActivity(command))
 		head, err := privateGit(s.ctx, m.wt, "", "rev-parse", "HEAD")
 		head = strings.TrimSpace(head)
 		if err != nil || head == "" {
@@ -551,6 +718,6 @@ func (s *toolSession) observeCommand(command, stage, output string) bool {
 	}
 	pending := len(t.inbox[m.id]) > 0
 	t.mu.Unlock()
-	t.logf(s.ctx, m.id, m.role, "command", "", line)
+	_ = t.logMemberEvent(s.ctx, m, protocol.Event{Kind: "command", Text: line})
 	return pending
 }

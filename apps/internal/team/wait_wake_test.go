@@ -122,6 +122,9 @@ func TestWorkerWaitForHuman(t *testing.T) {
 		default:
 			t.Fatal("edited comment did not wake the wait within one poll")
 		}
+		if changed, err := tm.humanUpdated(ctx); err != nil || !changed {
+			t.Fatal("edit missed at delivery", changed, err)
+		}
 		if _, ok := tm.seen["u2"]; ok && tm.seen["u2"] != "progress?" {
 			t.Fatal("the wait digested the edited comment")
 		}
@@ -143,21 +146,17 @@ func TestWorkerWaitForHuman(t *testing.T) {
 		if len(tm.inbox["lead"]) != 0 {
 			t.Fatal("drain left messages behind", tm.inbox["lead"])
 		}
+		sink.mu.Lock()
+		sink.comments = append(sink.comments,
+			p.Comment{ID: "q1", Role: "lead", Text: "?"}, p.Comment{ID: "a2", Role: "assistant", Text: "hi"})
+		sink.mu.Unlock()
+		// Lead and assistant comments never wake the gate, and the transcript
+		// the team acknowledges includes them (own speech at delivery).
+		if fresh, err := tm.humanUpdated(ctx); err != nil || fresh {
+			t.Fatal("digested comments reported fresh", fresh, err)
+		}
+		if tm.job.Feedback != p.Transcript(sink.comments) {
+			t.Fatal("transcript stale at delivery", tm.job.Feedback)
+		}
 	})
-}
-
-// TestTeamStartRequiresLeadWorktree: the start event is only logged after
-// the Lead worktree exists; a worktree failure at an invalid base stops the
-// run with a "worktree" diagnostic and never emits "start".
-func TestTeamStartRequiresLeadWorktree(t *testing.T) {
-	job := baseJob(initRepo(t))
-	job.Base = strings.Repeat("f", 40)
-	sink := &memSink{}
-	_, err := Run(t.Context(), job, p.Models{Lead: []string{"false"}}, t.TempDir(), sink)
-	if err == nil || !strings.Contains(err.Error(), "worktree") {
-		t.Fatal("expected a worktree failure", err)
-	}
-	if sink.hasEvent("start", "") {
-		t.Fatal("start logged before the lead worktree existed", sink.kinds())
-	}
 }

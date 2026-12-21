@@ -3,11 +3,13 @@ package server
 import (
 	"strings"
 	"testing"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
 func TestDescriptionEditDoesNotRevokeWork(t *testing.T) {
+	t.Parallel()
 	for _, when := range []string{"working", "approval"} {
 		t.Run(when, func(t *testing.T) {
 			s, f, pr, root := setup(t, true)
@@ -35,6 +37,7 @@ func TestDescriptionEditDoesNotRevokeWork(t *testing.T) {
 }
 
 func TestIssueEditsReturnSavedWorkToLead(t *testing.T) {
+	t.Parallel()
 	for _, when := range []string{"working", "approval", "awaiting approval", "checks"} {
 		t.Run(when, func(t *testing.T) {
 			s, f, pr, _ := setup(t, when != "checks")
@@ -59,6 +62,11 @@ func TestIssueEditsReturnSavedWorkToLead(t *testing.T) {
 					t.Fatal("stale approval succeeded")
 				}
 			case "checks", "awaiting approval":
+				if when == "checks" {
+					// The pending wait's first retry backs off a positive
+					// interval; the simulated clock moves to it.
+					advanceClock(t, s, waitBackoff(1, "checks")+time.Minute)
+				}
 				if _, err := s.Claim(t.Context()); err != nil {
 					t.Fatal(err)
 				}

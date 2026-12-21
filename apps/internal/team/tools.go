@@ -29,11 +29,37 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 			case "assignments":
 				props[key] = map[string]any{"type": "array", "minItems": 1, "items": map[string]any{
 					"type": "object", "additionalProperties": false, "required": []string{"id", "task"},
-					"properties": map[string]any{"id": map[string]string{"type": "string"}, "task": map[string]string{"type": "string"}}}}
+					"properties": map[string]any{"id": map[string]string{"type": "string"}, "task": map[string]string{"type": "string"}, "specialist": map[string]string{"type": "string"}}}}
 			case "offset":
 				props[key] = map[string]any{"type": "integer"}
+			case "limit":
+				props[key] = map[string]any{"type": "integer", "minimum": 1, "maximum": protocol.BoardMaxLimit, "default": protocol.BoardDefaultLimit}
+			case "mine":
+				props[key] = map[string]any{"type": "boolean"}
 			case "quotes", "integrate":
 				props[key] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
+			case "carry":
+				props[key] = map[string]any{"type": "boolean"}
+			case "reviewers":
+				props[key] = map[string]any{"type": "array", "minItems": 1, "items": map[string]any{
+					"type": "object", "additionalProperties": false, "required": []string{"id"},
+					"properties": map[string]any{
+						"id":         map[string]string{"type": "string", "description": "this reviewer's own team member id"},
+						"kind":       map[string]string{"type": "string", "description": "empty for the delivery review that can publish, specialist for a formal scope review the delivery must satisfy, consult for an advisory opinion that never gates"},
+						"specialist": map[string]string{"type": "string", "description": "specialist definition ID this reviewer runs with"},
+						"scope":      map[string]string{"type": "string", "description": "what this reviewer formally judges"},
+					}}}
+			case "findings":
+				props[key] = map[string]any{"type": "array", "items": map[string]any{
+					"type": "object", "additionalProperties": false, "required": []string{"severity", "title"},
+					"properties": map[string]any{
+						"id":       map[string]string{"type": "string", "description": "tracker ID of an existing finding; omit for a new one"},
+						"severity": map[string]string{"type": "string", "description": "blocker, suggestion, gap, or reset for a systemic defect — the same business rule failing across entry points, where patching the current case is not the fix"},
+						"title":    map[string]string{"type": "string"},
+						"detail":   map[string]string{"type": "string", "description": "location, trigger, impact, reproduction basis"},
+						"status":   map[string]string{"type": "string", "description": "open, resolved or overturned"},
+						"basis":    map[string]string{"type": "string", "description": "evidence behind this round's judgment"},
+					}}}
 			default:
 				props[key] = map[string]string{"type": "string"}
 			}
@@ -45,28 +71,38 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 	add("talk", "Send a private, free-form message to a teammate by ID (including lead and review).", "to", "message")
 	add("inbox", "Read your new messages.")
 	if board {
-		add("read", "Search the shared board for posts and IDs.", "query?")
-		add("post", "Share a public post. Optional quotes are post IDs.", "message", "quotes?")
+		readDesc := "Read public posts newest first across managed projects. Filter by query (text), project, issue or mine. Pass next_before as before with the same filters to continue. Posts include quoted excerpts."
+		readFields := []string{"query?", "project?", "issue?", "before?", "mine?", "limit?"}
+		if role == "lead" {
+			readDesc += " Use worker for a stable Worker profile ID in this project. Omit mine when using worker."
+			readFields = append(readFields, "worker?")
+		}
+		add("board_read", readDesc, readFields...)
+		add("board_post", "Publish a public message (up to 64 KiB) and return its ID. Optionally cite up to 20 posts by ID in quotes.", "message", "quotes?")
 	}
 	if reply {
 		return defs
 	}
 	switch role {
 	case "lead":
-		add("assign", "Delegate tasks to one or more workers in isolated checkouts. Supply the plan in spec if the project requires it.", "assignments", "spec?")
+		add("assign", "Delegate tasks to one or more workers in isolated checkouts. Each assignment needs a unique member ID and a task; a new member may also name an available specialist definition by ID in specialist (members of one specialty are distinguished by their IDs). Supply the plan in spec if the project requires it.", "assignments", "spec?")
 		add("stop", "Stop a worker and withdraw its unintegrated result. Integrated code stays.", "to", "summary?")
 		add("wait", "Wait for a message or a worker result.")
 		add("integrate", "Refresh the target branch and merge finished work. Select worker IDs, omit integrate for all finished work, or pass [] to sync only.", "integrate?")
-		add("review", "Run checks and independent review. Select finished workers to review now, or omit integrate to wait for all. Approval returns to you while other work is pending. Supply or update the plan in spec as needed.", "integrate?", "summary?", "spec?")
-		add("needs_input", "Ask the human a question on the comment channel. The run pauses here until a human reply arrives.", "summary")
+		add("review", "Run checks and independent review, or organize a real review roster. Select finished workers to review now, or omit integrate to wait for all. reviewers invites one or more named reviewers in parallel, and the whole roster is recorded as one atomic invitation event before any session starts, each reviewer with its own member id and independent workspace: kind specialist marks a formal scope review the delivery must satisfy — declare a scope only from the confirmed user request, the project rules, or your own explicit decision to include it in this delivery —, kind consult an advisory opinion that never adds a delivery gate, and an empty kind (or omitting reviewers) is the delivery review that can publish. A roster with no unkinded reviewer records its conclusions but runs no delivery: request a delivery review when the complete candidate should be judged. The same invited reviewer may be re-invited with a different kind for a later review — its expertise stays frozen, its member id can never cross into the worker role, and a formal scope already invited stays in the recorded history until satisfied. object names a shared archived artifact (published through CV_ARTIFACT_DIR) to review instead of the candidate: designs and partial results review without any Git change, bound to the content digest, and never publish — pass integrate [] to review now. Supply or update the plan in spec as needed. After fresh human comments, pass carry=true only when they merely asked about progress and nothing else changed: the standing approval of the unchanged candidate is then repeated without re-running checks or review; with reviewers present the review always runs, and the carry is refused when the recorded history no longer supports delivery on its own — a real change request needs new work and a fresh review.", "integrate?", "summary?", "spec?", "carry?", "object?", "reviewers?")
+		add("reset", "Record a design reset or its progress: when the same business rule fails across entry points and patching the current case is not the fix, open the systematic rework — state the trigger reason, the affected scope and the current progress in summary, and the reset finding itself in findings (severity reset; omit the id for a new finding, restate an existing reset finding by id and keep it open). The record binds the current candidate and blocks every delivery until a formal review settles it; it organizes nobody by itself. Ordinary talk never records one, and the record can never settle the reset it states.", "summary", "findings")
+		add("needs_input", "Ask the human a question on the comment channel. The run pauses here until a human reply arrives. To change the Issue body itself, pass proposed_title and proposed_body (the complete new text) together with the reason in summary; the Server binds the proposal to the current body version and only applies it after the original proposer explicitly accepts it on their channel. Never claim or accept a body change yourself: only the proposer's explicit confirmation entry counts, and ordinary replies or progress questions never authorize it.", "summary", "proposed_title?", "proposed_body?")
 		add("comment", "Post a comment to the human without waiting for a reply.", "message")
 		add("no_changes", "Report that the original target already satisfies the request.", "summary")
 	case "worker":
 		add("done", "Submit your work and describe the result and checks. The harness records the commits.", "summary")
 	case "reviewer":
-		add("approve", "Formally approve the inspected candidate. Include review evidence.", "summary")
-		add("changes", "Return findings and request changes.", "summary")
-		add("wait", "Identify missing evidence that prevents a decision.", "summary")
+		reviewFields := func(required ...string) []string {
+			return append(required, "scope?", "acceptance?", "evidence?", "architecture?", "object?", "object_digest?", "findings?")
+		}
+		add("approve", "Formally approve the inspected candidate. State in scope what you actually reviewed, the acceptance situation, the evidence and architecture judgments your approval rests on, and any non-blocking suggestions. Reference every open blocker and evidence gap by id, resolved or overturned with this round's basis: silence never closes a finding and an approval cannot stand on one. A simple task may carry only the summary.", reviewFields("summary")...)
+		add("changes", "Return findings and request changes. Report each defect as a finding — severity blocker for what must be fixed, suggestion for an improvement, gap for what you could not judge — with location, trigger, impact and reproduction basis. Re-judge tracked findings by id with their new status and basis. State in scope what you actually reviewed and the acceptance situation.", reviewFields("summary")...)
+		add("wait", "Identify the evidence that is missing before a decision is possible. Report each unknown as a finding with severity gap, naming what is missing, the facts already established and a workable next step. State in scope what you actually reviewed so far.", reviewFields("summary")...)
 	}
 	return defs
 }
@@ -76,6 +112,8 @@ type toolSession struct {
 	team     *team
 	me       *member
 	defs     []modeltools.Definition
+	prog     *progressTracker // tool-call activity signal for the member watchdog
+	gen      int              // the member history generation this session was born in
 	reply    bool
 	mu       sync.Mutex
 	receipts map[string]receipt
@@ -88,19 +126,46 @@ type receipt struct {
 	result modeltools.Result
 }
 
-func newSession(ctx context.Context, t *team, m *member, reply bool) *toolSession {
+// memberTools returns the tool definitions one member is offered for a
+// round: the role set, the shell fallback when its command opts in, then
+// the specialist allowlist narrowing. Prompt rendering and the tool session
+// both derive from this one declaration, so no prompt invites a tool the
+// member cannot call.
+func memberTools(t *team, m *member, reply bool) []modeltools.Definition {
 	defs := toolsFor(m.role, t.job.Board, reply)
 	// A wrapper must explicitly opt in. Native CLI restrictions are never a
 	// reason to offer a second path to the shell.
 	if len(m.argv) > 0 && slices.Contains(t.models.ShellFallback, m.argv[0]) && !slices.Contains([]string{"codex", "pi", "claude"}, filepath.Base(m.argv[0])) {
 		defs = append(defs, modeltools.Definition{Name: "cv_exec", Description: "Run a shell command in your own checkout. Use the project's authorized environment and tools.", Schema: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}`)})
 	}
-	return &toolSession{ctx: ctx, team: t, me: m, reply: reply, defs: defs, receipts: map[string]receipt{}}
+	// A specialist's allowlist narrows what this instance may call, applied
+	// last so it covers the board tools, cv_exec and the reply rounds alike.
+	// Narrowing can only remove capabilities; validation at Team start already
+	// rejected allowlists that strip the role's formal handoffs or name tools
+	// the role is never offered.
+	if m.prof != nil && len(m.prof.def.Tools) > 0 {
+		defs = narrowTools(defs, m.prof.def.Tools)
+	}
+	return defs
+}
+
+func newSession(ctx context.Context, t *team, m *member, reply bool) *toolSession {
+	// The session is born into one history generation: a rotation that
+	// lands while this session runs must not receive its stale output.
+	t.mu.Lock()
+	gen := m.histGen
+	t.mu.Unlock()
+	return &toolSession{ctx: ctx, team: t, me: m, gen: gen, reply: reply, defs: memberTools(t, m, reply), prog: newProgressTracker(), receipts: map[string]receipt{}}
 }
 
 func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Result {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// A tool call is the session's visible work: mark it in flight so the
+	// watchdog spares a member running a long command, and mark the event
+	// on both ends.
+	s.prog.begin()
+	defer s.prog.end()
 	if s.closed || s.ctx.Err() != nil {
 		return modeltools.Reply("", fmt.Errorf("turn ended"))
 	}
@@ -115,6 +180,9 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 		return rec.result
 	}
 	t, m := s.team, s.me
+	// The snapshot carries only a recognized fixed tool label; the raw
+	// arguments — and an unrecognized name — never leave the team.
+	s.setActivity(protocol.SafeActivity(name))
 	request := string(args)
 	if name == "cv_exec" {
 		request = redactSecrets(request)
@@ -130,7 +198,7 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 		kind = "tool_error"
 	}
 	t.logf(s.ctx, m.id, m.role, kind, name, reply.Content[0]["text"])
-	t.remember(m, name+" → "+reply.Content[0]["text"])
+	t.rememberCurrent(m, s.gen, name+" → "+reply.Content[0]["text"])
 	if err == nil {
 		s.used = true
 	}
@@ -180,6 +248,9 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			}
 		}
 	}
+	if name == "cv_board_read" || name == "cv_board_post" {
+		return s.invokeBoard(name, args)
+	}
 	if name == "cv_exec" {
 		var cmd string
 		if err := json.Unmarshal(fields["command"], &cmd); err != nil {
@@ -190,7 +261,10 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			return "", err
 		}
 		s.observeCommand(cmd, "started", "")
-		out, err := runIsolated(s.ctx, []string{"sh", "-c", cmd}, s.me.wt, "", env, nil)
+		// The command is a subprocess of this claim too: record its group for
+		// the crash sweep, like every model session — a fallback shell, a
+		// build or a test run left behind by a crash is reaped the same way.
+		out, err := runIsolatedNotify(s.ctx, []string{"sh", "-c", cmd}, s.me.wt, "", env, nil, s.team.recordSession, s.prog.touch)
 		out = bound(redactSecrets(out))
 		if err != nil {
 			err = fmt.Errorf("%w %s", err, oneLine(out))
@@ -237,9 +311,12 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		for _, a := range op.Assignments {
 			details = append(details, a.ID+" — "+a.Task)
 		}
-		details = append(details, op.Spec, strings.Join(op.Integrate, ", "), op.Summary, op.To, op.Message, op.Query, strings.Join(op.Quotes, ", "))
+		details = append(details, op.Spec, strings.Join(op.Integrate, ", "), op.Summary, op.To, op.Message, op.ProposedTitle, op.ProposedBody)
+		for _, f := range op.Findings {
+			details = append(details, f.ID+" "+f.Severity+" "+f.Title)
+		}
 		if line := strings.TrimSpace(strings.Join(details, " ")); line != "" {
-			t.remember(m, name+" request — "+line)
+			t.rememberCurrent(m, s.gen, name+" request — "+line)
 		}
 	}()
 	switch op.Action {
@@ -265,35 +342,51 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			op.To = "review"
 		}
 		t.mu.Lock()
-		valid := op.To == "review" || t.members[op.To] != nil
+		target := t.members[op.To]
+		valid := op.To == "review" || target != nil
+		stopped := target != nil && target.stopped
 		t.mu.Unlock()
 		if !valid || op.To == m.id {
 			return "", fmt.Errorf("unknown teammate or self")
 		}
+		if stopped {
+			return "", stoppedMemberMsg(op.To)
+		}
 		if s.reply {
-			t.queueMessage(s.ctx, m.id, op.To, op.Message)
-		} else {
-			t.deliver(s.ctx, m.id, op.To, op.Message)
+			if err := t.queueMessage(s.ctx, m.id, op.To, op.Message); err != nil {
+				return "", err
+			}
+		} else if err := t.deliver(s.ctx, m.id, op.To, op.Message); err != nil {
+			return "", err
 		}
 		return "Message sent. Check your inbox for replies.", nil
-	case "read", "post":
-		posts, e := t.sink.Board(s.ctx, protocol.BoardRequest{ID: hexID(12), Agent: m.id, Role: m.role, Op: op.Action, Text: op.Message, Query: op.Query, Quotes: op.Quotes})
-		if e != nil {
-			t.note(m.id, "board "+op.Action+" failed: "+protocol.Diagnostic(e.Error())+". Continue without the board.")
-			return "", e
-		}
-		t.logf(s.ctx, m.id, m.role, "board", "", op.Action+" "+op.Message+op.Query)
-		var lines []string
-		for _, v := range posts {
-			lines = append(lines, fmt.Sprintf("[%s] %s/%s: %s", v.ID, v.Project, v.Agent, v.Text))
-		}
-		return strings.Join(lines, "\n"), nil
 	case "comment":
 		if err := t.sink.Comment(s.ctx, protocol.Comment{RequestID: rand.Text(), Role: m.role, Text: op.Message}); err != nil {
 			return "", fmt.Errorf("post comment: %s", protocol.Diagnostic(err.Error()))
 		}
 		t.logf(s.ctx, m.id, m.role, "comment", "", op.Message)
 		return "Comment sent to the human.", nil
+	case "approve", "changes", "wait":
+		// Validate the structured contract at the tool boundary, before any
+		// handoff is recorded: the reviewer gets the diagnosis and can
+		// restate it in this session or the next turn. The program-resolved
+		// object digest is locked into the accepted handoff.
+		if err := t.validateReviewHandoff(m, &op); err != nil {
+			return "", err
+		}
+	case "reset":
+		// The Lead's design-reset record is validated at the tool boundary
+		// for the same reason: the diagnosis reaches the Lead's session, and
+		// the record itself is built and persisted when the turn returns.
+		if err := t.validateResetHandoff(&op); err != nil {
+			return "", err
+		}
+	case "review":
+		for i := range op.Reviewers {
+			if op.Reviewers[i].ID == "" {
+				return "", fmt.Errorf("reviewer %d needs a member id", i+1)
+			}
+		}
 	}
 	s.next = op
 	return "Handoff recorded. Finish this turn. The team will process it on return.", nil
@@ -301,14 +394,36 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 
 func (t *team) roster() string {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	lines := []string{fmt.Sprintf("lead (lead), review (reviewer), workers active: %d, capacity: %d", t.active, t.models.MaxWorkers)}
 	for _, id := range t.order {
-		state := "idle"
-		if t.busy[id] {
-			state = "working"
+		m := t.members[id]
+		spec := ""
+		if m != nil && m.prof != nil {
+			spec = ", specialist " + m.prof.def.ID
 		}
-		lines = append(lines, fmt.Sprintf("%s (worker, %s)", id, state))
+		lines = append(lines, fmt.Sprintf("%s (worker, %s%s)", id, memberState(m, t.busy[id]), spec))
+	}
+	for _, id := range t.revOrder {
+		if id == "review" {
+			continue // already named in the header line
+		}
+		m := t.members[id]
+		if m == nil {
+			continue
+		}
+		desc := memberState(m, t.busy[id])
+		if m.prof != nil {
+			desc += ", specialist " + m.prof.def.ID
+		}
+		if m.kind != "" {
+			desc += ", " + m.kind + " review"
+		}
+		lines = append(lines, fmt.Sprintf("%s (reviewer, %s)", id, desc))
+	}
+	t.mu.Unlock()
+	if defs := specialistList(t.models); len(defs) > 0 {
+		lines = append(lines, "available specialists:")
+		lines = append(lines, defs...)
 	}
 	return strings.Join(lines, "\n")
 }

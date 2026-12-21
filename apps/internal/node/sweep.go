@@ -1,0 +1,598 @@
+package node
+
+// Runtime resource recovery for unattended operation. A team that ended
+// abnormally — a killed process, a machine crash — leaves its claim
+// directory behind: private checkouts, scratch space and, worst, stray
+// member model processes that would keep burning quota forever. The
+// runner's main loop reclaims these periodically, and every reclamation
+// decision rests on facts checked in order: the directory is a claim this
+// system created (the drain's 48-hex format — anything else in the runtime
+// root is foreign state), its spool lock is a regular file and free (held
+// for the whole team's life and inherited across hot upgrades, so a held
+// lock always means a live team whose workspace is never touched), the
+// directory is past the grace bound (a team still starting up can never
+// race the sweep), no unarchived pending events remain (the drain owns
+// them: a restart or an upload failure must not lose spooled log events),
+// and every recorded stray session group could be checked and terminated.
+// Cleanup failures are reported per entry as bounded, redacted notes —
+// the claim name itself is a credential and never appears — and never
+// block claiming or delivery.
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
+)
+
+const defSweepAfter = 30 * time.Minute
+
+// teamLockIdleAfter bounds how long an unheld team lock (a slot whose
+// team has been gone this long) may sit in the runtime root.
+const teamLockIdleAfter = 30 * 24 * time.Hour
+
+func sweepGrace(c Config) time.Duration {
+	if c.SweepAfterSeconds <= 0 {
+		return defSweepAfter
+	}
+	return time.Duration(c.SweepAfterSeconds) * time.Second
+}
+
+// claimLabel renders a claim directory for diagnostics without disclosing
+// the claim itself: the name is the credential the Server authenticates,
+// so only a short prefix survives, bounded and non-reversible.
+func claimLabel(name string) string {
+	const keep = 4
+	if len(name) <= keep {
+		return "claim#" + strings.Repeat("*", len(name))
+	}
+	return "claim#" + name[:keep] + "…"
+}
+
+// sweepNote renders one bounded, redacted failure line for the note
+// channel: every occurrence of the claim directory's path in the final
+// text — including the ones an error's own *PathError carries — is replaced
+// by the claim's label, and the claim's own name is replaced too: a path
+// can reach the text under another equivalent prefix (macOS reports /var
+// paths as /private/var across the symlink), and the claim name itself is
+// the credential. The text stays on one line.
+func sweepNote(dir, label, format string, args ...any) string {
+	msg := strings.ReplaceAll(fmt.Sprintf(format, args...), dir, label)
+	msg = strings.ReplaceAll(msg, filepath.Base(dir), label)
+	// p.Diagnostic both redacts credential-shaped text and collapses the
+	// text onto one bounded line, so a multi-line git or *PathError cause
+	// stays one queryable line.
+	return p.Diagnostic(msg)
+}
+
+// sweepRuntime reclaims the runtime's dead claims once. now is injectable
+// for tests; note receives one bounded, redacted line per failure and per
+// reclamation, so a successful cleanup is queryable too.
+func sweepRuntime(c Config, now time.Time, note func(string)) {
+	sweepRuntimeWith(c, now, note, os.RemoveAll)
+}
+
+// sweepRuntimeWith is sweepRuntime with the tree remover injected, so the
+// one-delete-failure recovery path is testable without relying on
+// permission bits and without touching any shared variable: the same
+// remove function is handed down to both the normal and the residue
+// reclamation paths.
+func sweepRuntimeWith(c Config, now time.Time, note func(string), remove func(string) error) {
+	sweepRuntimeFacts(c, now, note, remove)
+}
+
+// sweepRuntimeFacts is sweepRuntime with the round's structured outcome:
+// failed is true when any reclamation this round failed — one failed
+// round per failing sweep, however many individual failures it held;
+// rec is the round's reclaim fact: Happened when the round reclaimed
+// something, Known only when every reclaimed tree's freed byte count was
+// fully measurable — a tree still sharing an inode with a kept directory
+// frees an unknowable amount, and the fact stays unknown instead of
+// inventing a number.
+func sweepRuntimeFacts(c Config, now time.Time, note func(string), remove func(string) error) (failed bool, lastFail string, rec roundReclaim) {
+	// Every reclamation failure marks the round once, at its own call
+	// site — never derived from note text afterwards.
+	noteFail := func(dir, label, format string, args ...any) {
+		failed = true
+		line := sweepNote(dir, label, format, args...)
+		lastFail = line
+		note(line)
+	}
+	noteFailRaw := func(format string, args ...any) {
+		failed = true
+		line := p.Diagnostic(fmt.Sprintf(format, args...))
+		lastFail = line
+		note(line)
+	}
+	// merge folds one reclaimed tree into the round's reclaim fact. The
+	// freed amount is known only when every reclaimed tree's measurement
+	// was complete — one unknowable tree, visited before or after any
+	// other, keeps the whole round's freed fact unknown, never a partial
+	// guess.
+	rec.Known = true
+	merge := func(bytes int64, known bool) {
+		rec.Happened = true
+		if !known {
+			rec.Known = false
+		} else if rec.Known {
+			rec.Bytes += bytes
+		}
+	}
+	entries, err := os.ReadDir(c.Runtime)
+	if err != nil {
+		noteFailRaw("%v", err)
+		return failed, lastFail, roundReclaim{}
+	}
+	grace := sweepGrace(c)
+	for _, e := range entries {
+		if !e.IsDir() || !validClaimName(e.Name()) {
+			continue // lock files, team markers, logs and foreign dirs are never swept
+		}
+		dir := filepath.Join(c.Runtime, e.Name())
+		label := claimLabel(e.Name())
+		// Only a claim carrying its own spool lock is a candidate at all,
+		// and the lock must be a regular file: a symlink is not this
+		// system's state and is left alone.
+		spool := filepath.Join(dir, "spool.lock")
+		fi, err := os.Lstat(spool)
+		if errors.Is(err, os.ErrNotExist) {
+			// No spool lock: not a claim with a live lock, so nothing here
+			// is ours unless it is pure read-only Go module cache residue
+			// from an earlier interrupted reclamation. A failed residue
+			// cleanup is a real failed reclamation of this round. The log
+			// note keeps its original redacted line; the round's structured
+			// failure carries only the fixed safe classification, never the
+			// claim label or the raw IO cause.
+			residueFail := func(line string) {
+				failed = true
+				lastFail = "reclaim failed"
+				note(line)
+			}
+			if freedN, measured, ok := sweepResidue(dir, label, now, grace, note, residueFail, remove); ok {
+				merge(freedN, measured)
+			}
+			continue
+		}
+		if err != nil {
+			noteFail(dir, label, "spool lock of %s unreadable, keeping the directory: %v", label, err)
+			continue
+		}
+		if !fi.Mode().IsRegular() {
+			noteFail(dir, label, "spool lock of %s is not a regular file, keeping the directory", label)
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			noteFail(dir, label, "stat %s: %v", label, err)
+			continue
+		}
+		// A starting team creates its directory and takes the spool lock
+		// within milliseconds; the grace bound makes a startup race
+		// impossible instead of merely unlikely.
+		if now.Sub(info.ModTime()) < grace {
+			continue
+		}
+		lock, err := Lock(spool)
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			continue // a live team — its workspace survives hot upgrades
+		}
+		if err != nil {
+			noteFail(dir, label, "lock %s: %v", label, err)
+			continue
+		}
+		// The lock is ours: no team process owns this claim anymore. The
+		// orphans are reclaimed first, independently of what the drain
+		// still holds: stray member sessions are terminated and dead
+		// integrate registrations released even when unarchived pending
+		// events keep the directory itself for another sweep.
+		if err := reapSessions(dir, killGroup, label, note); err != nil {
+			lock.Close()
+			noteFail(dir, label, "%s", err)
+			continue
+		}
+		if err := releaseIntegrations(dir, label); err != nil {
+			lock.Close()
+			noteFail(dir, label, "%s", err)
+			continue
+		}
+		// Unarchived pending events outlive the team: the drain owns them,
+		// and a restart or an upload failure must not lose spooled log
+		// events to the sweep. The directory listing decides, so an I/O
+		// failure keeps the claim instead of silently reading as "no
+		// pending".
+		inside, err := os.ReadDir(dir)
+		if err != nil {
+			lock.Close()
+			noteFail(dir, label, "entries of %s unreadable, keeping the directory: %v", label, err)
+			continue
+		}
+		pending := false
+		for _, de := range inside {
+			if strings.HasPrefix(de.Name(), "pending-") && strings.HasSuffix(de.Name(), ".json") {
+				pending = true
+				break
+			}
+		}
+		if pending {
+			// Unarchived events first; the claim stays for the drain. But
+			// interrupted writes of the shared atomic-save mechanism are
+			// reclaimed here, under the claim's own spool lock: only
+			// marked, strictly 24h-past, writer-free directories this
+			// system can prove are removed; anything else keeps waiting
+			// for a later sweep. A long-stuck drain therefore leaves
+			// nothing behind but the events themselves.
+			tempwrite.Reclaim(dir, now, func(msg string) {
+				note(sweepNote(dir, label, "%s", msg))
+			})
+			lock.Close()
+			continue // unarchived events first; a later sweep reclaims the rest
+		}
+		freedN, measured := treeSize(dir)
+		if err := reclaimClaim(dir, remove); err != nil {
+			// The note keeps the bounded, redacted line; the structured
+			// failure stays the fixed safe classification.
+			failed = true
+			lastFail = "reclaim failed"
+			note(sweepNote(dir, label, "reclaim %s: %v", label, err))
+		} else {
+			merge(freedN, measured)
+			note(fmt.Sprintf("reclaimed %s", label))
+		}
+		lock.Close()
+	}
+	// The idle-team-lock reclaimer only ever reports failures itself — its
+	// success line is emitted here — so every note it produces is a failed
+	// reclamation of this round. The slot locks themselves are empty
+	// files: their release adds no bytes and no measurement either way.
+	lockFailed := false
+	if n := sweepIdleTeamLocks(c.Runtime, entries, now, func(msg string) {
+		lockFailed = true
+		note(msg)
+	}, os.OpenFile); n > 0 {
+		failed = failed || lockFailed
+		rec.Happened = true
+		note(fmt.Sprintf("reclaimed %d idle team lock(s)", n))
+	} else {
+		failed = failed || lockFailed
+	}
+	return failed, lastFail, rec
+}
+
+// treeSize measures a directory tree's deduplicated logical file size.
+// The second result is false — the freed fact stays unknown — when any
+// part could not be read, or when any inode in the tree is hard-linked
+// beyond the tree itself: the shared bytes survive under the other name,
+// so their release cannot be counted. Links fully inside the tree are
+// deduplicated and counted once.
+func treeSize(dir string) (int64, bool) {
+	var n int64
+	seen := map[string]int{}  // "dev/ino" -> links of that inode inside the tree
+	nlink := map[string]int{} // the inode's total link count
+	outside := false
+	err := filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok {
+			n += fi.Size()
+			return nil
+		}
+		key := strconv.FormatUint(uint64(st.Dev), 10) + ":" + strconv.FormatUint(uint64(st.Ino), 10)
+		seen[key]++
+		if int(st.Nlink) > 1 {
+			nlink[key] = int(st.Nlink)
+		}
+		if seen[key] == 1 {
+			n += fi.Size()
+		}
+		return nil
+	})
+	if err != nil {
+		return n, false
+	}
+	// Only after the whole tree is read can a link count be judged: a
+	// second same-inode entry may sit anywhere below the root. More links
+	// than the tree holds means bytes survive under another name outside.
+	for key, count := range nlink {
+		if seen[key] < count {
+			outside = true
+			break
+		}
+	}
+	if outside {
+		return n, false
+	}
+	return n, true
+}
+
+// validTeamLockName reports whether a runtime-root file name is a team
+// slot lock this system created: exactly 64 strictly lowercase hex
+// characters plus ".team", the format teamPath mints. Uppercase spelling,
+// runner.lock, spool.lock, the project-side "<hash>.team.lock" files, logs
+// and every foreign name fail the check and are never touched by the
+// reclamation.
+func validTeamLockName(name string) bool {
+	if !strings.HasSuffix(name, ".team") || len(name) != 64+5 {
+		return false
+	}
+	hexPart := strings.TrimSuffix(name, ".team")
+	if strings.ToLower(hexPart) != hexPart {
+		return false // uppercase spelling is not a name this system mints
+	}
+	_, err := hex.DecodeString(hexPart)
+	return err == nil
+}
+
+// sweepIdleTeamLocks reclaims idle team slot locks: regular files of this
+// exact naming scheme, strictly past teamLockIdleAfter, whose flock is
+// free — no team holds the slot through its inherited descriptor, and no
+// concurrent reclaimer holds it either. Everything else is kept. The
+// opener is injected so failure paths are testable without permission
+// bits, which root ignores.
+func sweepIdleTeamLocks(root string, entries []os.DirEntry, now time.Time, note func(string), open lockOpener) int {
+	reclaimed := 0
+	for _, e := range entries {
+		if e.IsDir() || !validTeamLockName(e.Name()) {
+			continue // claim directories and every other name are handled elsewhere
+		}
+		path := filepath.Join(root, e.Name())
+		info, err := e.Info()
+		if err != nil {
+			note(p.Diagnostic(fmt.Sprintf("team lock stat: %v", err)))
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			note(p.Diagnostic("team lock is not a regular file, keeping it"))
+			continue // a symlinked name is not this system's state
+		}
+		if age := now.Sub(info.ModTime()); age <= teamLockIdleAfter {
+			continue // strictly past the bound: exactly 30 days still waits
+		}
+		if reclaimIdleTeamLock(path, now, note, open) {
+			reclaimed++
+		}
+	}
+	return reclaimed
+}
+
+// reclaimIdleTeamLock removes one idle team lock and reports whether it
+// was removed. The flock is the live sign: EWOULDBLOCK means a team (or
+// another reclaimer) holds the slot and nothing is touched. The listing
+// snapshot's age can go stale — a team may re-claim the lock and return
+// it between the listing and this call — so the mtime is re-checked under
+// the flock against now, and only a lock still strictly past the bound is
+// touched. The cleanup side never creates: the file is opened for existing
+// descriptors only, and under the lock every ownership fact is re-verified
+// — the descriptor is a regular, empty, singly linked file of this user,
+// still the file at the path (Lstat, so a symlink is never followed). Any
+// doubt keeps the file for the next sweep; a reclaim failure never blocks
+// claiming.
+func reclaimIdleTeamLock(path string, now time.Time, note func(string), open lockOpener) bool {
+	lock, err := open(path, os.O_RDWR|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false // gone already, nothing to reclaim
+		}
+		note(p.Diagnostic(fmt.Sprintf("team lock open: %v", err)))
+		return false
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return false // a live team holds its slot
+		}
+		note(p.Diagnostic(fmt.Sprintf("team lock flock: %v", err)))
+		return false
+	}
+	held, err := lock.Stat()
+	if err != nil {
+		note(p.Diagnostic(fmt.Sprintf("team lock stat: %v", err)))
+		return false
+	}
+	if age := now.Sub(held.ModTime()); age <= teamLockIdleAfter {
+		note(p.Diagnostic("team lock was re-claimed after the sweep looked at it, keeping it"))
+		return false // the idle snapshot went stale under the flock
+	}
+	st, ok := held.Sys().(*syscall.Stat_t)
+	if !held.Mode().IsRegular() || held.Size() != 0 || !ok || st.Nlink != 1 || !tempwrite.SameUser(held) {
+		note(p.Diagnostic("team lock is not a plain empty file of this user, keeping it"))
+		return false
+	}
+	fresh, err := os.Lstat(path)
+	if err != nil || !os.SameFile(held, fresh) {
+		note(p.Diagnostic("team lock changed under the sweep, keeping it"))
+		return false
+	}
+	if err := os.Remove(path); err != nil {
+		note(p.Diagnostic(fmt.Sprintf("team lock remove: %v", err)))
+		return false
+	}
+	return true
+}
+
+// releaseIntegrations releases every integrate scratch worktree directly
+// inside a dead claim directory: the worktree's .git file and the repo-side
+// registration must confirm each other — unique, bidirectional ownership —
+// before git worktree remove touches the project repo. Unknown layouts,
+// foreign registrations and git refusals (a busy or locked repo) are safe
+// degradations: the caller keeps the directory, never a repo-wide prune.
+func releaseIntegrations(dir, label string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "integrate-") {
+			continue
+		}
+		wt := filepath.Join(dir, e.Name())
+		repo, err := worktreeOwner(wt)
+		if err != nil {
+			return fmt.Errorf("worktree %s of %s unverifiable, keeping the directory: %v", e.Name(), label, err)
+		}
+		cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		out, err := exec.CommandContext(cctx, "git", "-C", repo, "worktree", "remove", "--force", wt).CombinedOutput()
+		cancel()
+		if err != nil {
+			return fmt.Errorf("worktree remove for %s of %s failed, keeping the directory: %s", e.Name(), label, p.Diagnostic(oneLineBytes(out)))
+		}
+	}
+	return nil
+}
+
+// worktreeOwner verifies the bidirectional registration of a git worktree
+// and returns the owning repository: the worktree's .git file names the
+// registration directory inside the repo's .git, and that registration's
+// gitdir file names exactly this worktree's .git file. Anything else is not
+// safely owned.
+func worktreeOwner(wt string) (string, error) {
+	data, err := os.ReadFile(filepath.Join(wt, ".git"))
+	if err != nil {
+		return "", err
+	}
+	line := strings.TrimSpace(string(data))
+	gitdir, ok := strings.CutPrefix(line, "gitdir: ")
+	if !ok {
+		return "", errors.New("not a linked worktree")
+	}
+	gitdir = strings.TrimSpace(gitdir)
+	if !filepath.IsAbs(gitdir) {
+		return "", errors.New("relative registration path")
+	}
+	back, err := os.ReadFile(filepath.Join(gitdir, "gitdir"))
+	if err != nil {
+		return "", err
+	}
+	// Both sides resolve symlinks first: the same worktree can be reached
+	// through different path prefixes (/var vs /private/var), and git
+	// stores the resolved form.
+	want, err := filepath.EvalSymlinks(filepath.Join(wt, ".git"))
+	if err != nil {
+		return "", err
+	}
+	pointed, err := filepath.EvalSymlinks(strings.TrimSpace(string(back)))
+	if err != nil {
+		return "", err
+	}
+	if pointed != want {
+		return "", errors.New("registration points elsewhere")
+	}
+	// gitdir is <repo>/.git/worktrees/<name>: three levels below the repo.
+	repo := filepath.Dir(filepath.Dir(filepath.Dir(gitdir)))
+	if repo == "" || repo == string(filepath.Separator) {
+		return "", errors.New("unusable registration path")
+	}
+	return repo, nil
+}
+
+func oneLineBytes(b []byte) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == '\t' {
+			return ' '
+		}
+		return r
+	}, string(b))
+}
+
+// killGroup terminates one recorded process group; a variable only so the
+// failure path is testable.
+var killGroup = func(pgid int) error {
+	return syscall.Kill(-pgid, syscall.SIGKILL)
+}
+
+// reapSessions kills the recorded member process groups of a dead team:
+// only groups that are still alive and whose process start marker still
+// matches the record — a reused pid is never mistaken for the stray
+// session. The record file must be a regular file and fully parsable: a
+// torn or corrupted line means a stray group may exist that cannot be
+// checked, so the caller keeps the directory. A group that is alive but
+// whose start marker cannot be read — the recorded leader exited while
+// group members still run, or ps itself failed — is reported as
+// unverifiable and keeps the directory too; it is never silently passed
+// for an exited one. A missing record file means nothing was recorded.
+func reapSessions(dir string, kill func(int) error, label string, note func(string)) error {
+	path := filepath.Join(dir, p.SessionsFile)
+	fi, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("session log of %s unreadable, keeping the directory: %v", label, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("session log of %s is not a regular file, keeping the directory", label)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("session log of %s unreadable, keeping the directory: %v", label, err)
+	}
+	recs := p.ParseSessionRecords(data)
+	if got := countRecordLines(data); got != len(recs) {
+		return fmt.Errorf("session log of %s holds %d unparsable records, keeping the directory", label, got-len(recs))
+	}
+	var failed []string
+	for _, rec := range recs {
+		if !groupAlive(rec.Pgid) {
+			continue
+		}
+		start, err := p.ProcessStart(rec.Pgid)
+		if err != nil {
+			failed = append(failed, fmt.Sprintf("session group %d of %s unverifiable, keeping the directory: %v", rec.Pgid, label, p.Diagnostic(err.Error())))
+			continue
+		}
+		if start != rec.Started {
+			continue // died meanwhile, or the pid now belongs to another process
+		}
+		if err := kill(rec.Pgid); err != nil {
+			// The stray could not be terminated: nothing may keep running
+			// inside a directory about to disappear, so the caller keeps it.
+			failed = append(failed, fmt.Sprintf("terminate stray session group %d of %s: %v", rec.Pgid, label, err))
+			continue
+		}
+		note(fmt.Sprintf("terminated stray session group %d of %s", rec.Pgid, label))
+	}
+	if len(failed) == 0 {
+		return nil
+	}
+	// One bounded, single-line failure even when several groups failed: the
+	// note channel carries one line per report.
+	return errors.New(strings.Join(failed, "; "))
+}
+
+// countRecordLines counts the non-empty lines a session record file holds,
+// so the sweep can tell a parsable record file from a torn or corrupted
+// one: every non-empty line must have parsed, or a stray group may hide in
+// the line nobody could read.
+func countRecordLines(data []byte) int {
+	n := 0
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.TrimSpace(line) != "" {
+			n++
+		}
+	}
+	return n
+}
+
+func groupAlive(pgid int) bool {
+	err := syscall.Kill(-pgid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}

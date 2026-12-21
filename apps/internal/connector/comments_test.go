@@ -31,9 +31,9 @@ func TestBoundIssueUserCommentReachesDesk(t *testing.T) {
 		t.Fatalf("user comment missing: %+v", d.comments)
 	}
 
-	// A failing model never blocks or duplicates delivery: the bound path
-	// must not invoke the model at all.
-	e.cfg.setModel(t, []string{"/bin/sh", "-c", `cat >/dev/null; echo boom >&2; exit 7`})
+	// Even a model scripted to request an action must stay out of the bound path.
+
+	e.cfg.setModel(t, toolCLI(t, "cv_issue_action", `{"action":"reply","text":"非原文"}`, true))
 	turn2, err := e.Talk(ctx, TalkInput{Project: "demo", Issue: "541", User: "alice", Text: "第二次补充"})
 	if err != nil {
 		t.Fatalf("a bound round must not depend on the model: %v", err)
@@ -41,7 +41,7 @@ func TestBoundIssueUserCommentReachesDesk(t *testing.T) {
 	if len(d.comments) != 2 || d.comments[1].Text != "第二次补充" || d.comments[1].RequestID == d.comments[0].RequestID {
 		t.Fatalf("each round delivers its own comment: %+v", d.comments)
 	}
-	if turn2.Item == nil || turn2.Item.Issue.ID != "541" || len(d.acts) != 0 {
+	if turn2.Item == nil || turn2.Reply != "" || d.comments[1].Role != "user" || d.comments[1].RequestID == "" || turn2.Item.Issue.ID != "541" || len(d.acts) != 0 {
 		t.Fatalf("expected the issue item and no action: %+v %+v", turn2.Item, d.acts)
 	}
 }

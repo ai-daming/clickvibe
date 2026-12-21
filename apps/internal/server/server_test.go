@@ -3,10 +3,15 @@ package server
 import (
 	"context"
 	"errors"
+	"io/fs"
+	"os"
 	"os/exec"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -18,12 +23,33 @@ type fixture struct {
 	issues                  []p.Issue
 	base                    string
 	pr                      p.PR
+	publishedIssue          p.Issue // issue payload the last Publish received
 	merges, records, closes int
 	loseAck, failMerge      bool
+	// failLookupOnceMerged makes exactly one Lookup fail after a merge has
+	// landed: the write succeeded but its confirmation read is lost.
+	failLookupOnceMerged bool
+	// Body-edit injection: loseEdit reports failure after the write landed;
+	// failGet makes the next n Get reads fail; failGetAfterEdit makes the
+	// first read after a landed write fail (an unresolved outcome).
+	gets             atomic.Int64
+	edits            int
+	loseEdit         bool
+	failGet          int
+	failGetAfterEdit bool
 }
 
 func (f *fixture) List(context.Context) ([]p.Issue, error) { return f.issues, nil }
 func (f *fixture) Get(_ context.Context, id string) (p.Issue, error) {
+	f.gets.Add(1)
+	if f.failGet > 0 {
+		f.failGet--
+		return p.Issue{}, errors.New("read lost")
+	}
+	if f.failGetAfterEdit && f.edits > 0 {
+		f.failGetAfterEdit = false
+		return p.Issue{}, errors.New("read lost")
+	}
 	for _, i := range f.issues {
 		if i.ID == id {
 			return i, nil
@@ -36,9 +62,16 @@ func (f *fixture) Create(_ context.Context, t, b, k string) (p.Issue, error) {
 	f.issues = append(f.issues, i)
 	return i, nil
 }
-func (f *fixture) Base(context.Context) (string, error)                 { return f.base, nil }
-func (f *fixture) Lookup(context.Context, string, string) (p.PR, error) { return f.pr, nil }
+func (f *fixture) Base(context.Context) (string, error) { return f.base, nil }
+func (f *fixture) Lookup(context.Context, string, string) (p.PR, error) {
+	if f.failLookupOnceMerged && f.pr.Merged {
+		f.failLookupOnceMerged = false
+		return p.PR{}, errors.New("lookup lost")
+	}
+	return f.pr, nil
+}
 func (f *fixture) Publish(_ context.Context, i p.Issue, b, h, a, s string) (p.PR, error) {
+	f.publishedIssue = i
 	f.pr = p.PR{ID: "pr", Head: h, Base: a, Branch: b}
 	return f.pr, nil
 }
@@ -54,9 +87,13 @@ func (f *fixture) Merge(context.Context, p.PR) error {
 	}
 	return nil
 }
-func (f *fixture) Close(context.Context, string) error {
+func (f *fixture) Close(_ context.Context, id string) error {
 	f.closes++
-	f.issues[0].Closed = true
+	for i := range f.issues {
+		if f.issues[i].ID == id {
+			f.issues[i].Closed = true
+		}
+	}
 	return nil
 }
 func gitTest(t *testing.T, d string, args ...string) string {
@@ -68,12 +105,54 @@ func gitTest(t *testing.T, d string, args ...string) string {
 	}
 	return strings.TrimSpace(string(b))
 }
-func setup(t *testing.T, manual bool) (*Server, *fixture, p.Project, string) {
+
+// Build real Git objects once. Materialize private refs, index and objects
+// for every test so a moving branch can never affect another server.
+var seed struct {
+	once       sync.Once
+	files      fstest.MapFS
+	base, head string
+}
+
+func testRepo(t *testing.T) string {
+	t.Helper()
 	d := t.TempDir()
-	gitTest(t, d, "init", "-b", "main")
-	gitTest(t, d, "commit", "--allow-empty", "-m", "base")
+	seed.once.Do(func() {
+		src := t.TempDir()
+		gitTest(t, src, "init", "--template=", "-b", "main")
+		gitTest(t, src, "commit", "--allow-empty", "-m", "base")
+		seed.base = gitTest(t, src, "rev-parse", "HEAD")
+		seed.head = gitTest(t, src, "commit-tree", "HEAD^{tree}", "-p", seed.base, "-m", "candidate")
+		tree := os.DirFS(src)
+		seed.files = fstest.MapFS{}
+		err := fs.WalkDir(tree, ".", func(path string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if entry.IsDir() {
+				return nil
+			}
+			b, err := fs.ReadFile(tree, path)
+			if err == nil {
+				seed.files[path] = &fstest.MapFile{Data: b, Mode: 0644}
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err := os.CopyFS(d, seed.files); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func setup(t *testing.T, manual bool) (*Server, *fixture, p.Project, string) {
+	t.Helper()
+	d := testRepo(t)
 	project := p.Project{Name: "demo", Kind: "local", Path: d, Base: "main", Manual: manual}
-	f := &fixture{issues: []p.Issue{{ID: "opaque", Title: "work", Body: "goal"}}, base: gitTest(t, d, "rev-parse", "HEAD")}
+	f := &fixture{issues: []p.Issue{{ID: "opaque", Title: "work", Body: "goal"}}, base: seed.base}
 	root := t.TempDir()
 	s, err := New(root, []p.Project{project}, map[string]p.Host{"demo": f}, true)
 	if err != nil {
@@ -86,11 +165,15 @@ func ready(t *testing.T, s *Server) (p.Job, p.Result) {
 	if err != nil || j.Claim == "" {
 		t.Fatalf("claim: %+v %v", j, err)
 	}
-	h := gitTest(t, j.Project.Path, "commit-tree", gitTest(t, j.Project.Path, "rev-parse", "HEAD^{tree}"), "-p", j.Base, "-m", "candidate")
+	h := seed.head
+	if j.Base != seed.base {
+		h = gitTest(t, j.Project.Path, "commit-tree", "HEAD^{tree}", "-p", j.Base, "-m", "candidate")
+	}
 	gitTest(t, j.Project.Path, "update-ref", "refs/heads/"+j.Branch, h)
 	return j, p.Result{Status: "ready", Summary: "done", Head: h, Review: p.Review{Decision: "approve", Message: "ok", Head: h, Base: j.Base, Digest: j.Digest}}
 }
 func TestOwnershipAndUncertainMerge(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	ctx := t.Context()
 	j, r := ready(t, s)
@@ -110,6 +193,7 @@ func TestOwnershipAndUncertainMerge(t *testing.T) {
 	}
 }
 func TestStaleAndRevoked(t *testing.T) {
+	t.Parallel()
 	for _, reason := range []string{"review", "issue", "base", "pause", "head"} {
 		t.Run(reason, func(t *testing.T) {
 			s, f, _, _ := setup(t, false)
@@ -137,6 +221,7 @@ func TestStaleAndRevoked(t *testing.T) {
 	}
 }
 func TestApprovalAndArchiveSurviveReplacement(t *testing.T) {
+	t.Parallel()
 	s, f, proj, dir := setup(t, true)
 	ctx := t.Context()
 	j, r := ready(t, s)
@@ -154,6 +239,14 @@ func TestApprovalAndArchiveSurviveReplacement(t *testing.T) {
 	}
 	if err := s.Finish(ctx, j.Claim, r); err != nil || f.merges != 0 {
 		t.Fatal(f, err)
+	}
+	if w := execCall(t, s, "review", j.Claim, p.Review{Round: 9, Decision: "changes", Message: "late",
+		Digest: j.Digest, Reviewer: "r", Guidance: "g"}); w.Code != 409 {
+		t.Fatalf("a finished claim must not write history: %d", w.Code)
+	}
+	d, _ := readDecision(t.Context(), proj, j.Issue.ID)
+	if len(d.Rounds) != 1 || d.Rounds[0].Message != "ok" {
+		t.Fatalf("only the delivered review may be in the history, never the late record: %+v", d.Rounds)
 	}
 	s, err := New(dir, []p.Project{proj}, map[string]p.Host{"demo": f}, true)
 	if err != nil {
@@ -182,6 +275,7 @@ func eventTexts(es []p.Event) (xs []string) {
 	return
 }
 func TestProjectControlsAndDependencies(t *testing.T) {
+	t.Parallel()
 	s, f, project, _ := setup(t, false)
 	ctx := t.Context()
 	f.issues[0].Body = "Depends-on: #2"
@@ -204,6 +298,7 @@ func TestProjectControlsAndDependencies(t *testing.T) {
 	}
 }
 func TestExpiredOwnerCannotPublish(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, r := ready(t, s)
 	s.now = func() time.Time { return time.Now().Add(time.Hour) }
@@ -214,6 +309,7 @@ func TestExpiredOwnerCannotPublish(t *testing.T) {
 }
 
 func TestAdmissionIgnoresTitle(t *testing.T) {
+	t.Parallel()
 	for _, text := range []string{"[draft] 括号在标题里的展示", "[WIP] 修改标识", "取消", "恢复"} {
 		i := p.Issue{Title: text, Labels: []string{"ready"}}
 		pr := p.Project{RequiredLabel: "ready"}

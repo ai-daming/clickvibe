@@ -13,6 +13,7 @@ import (
 )
 
 func TestClaimArtifactDownload(t *testing.T) {
+	t.Parallel()
 	s, _, _, _ := setup(t, false)
 	j, e := s.Claim(t.Context())
 	if e != nil || j.ArtifactDir == "" {

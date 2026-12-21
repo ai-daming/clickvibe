@@ -3,6 +3,7 @@ package team
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -13,6 +14,10 @@ func TestRunnerManagedCLI(t *testing.T) {
 			root := t.TempDir()
 			dir := t.TempDir()
 			src := t.TempDir()
+			if cli == "pi" {
+				t.Setenv("HOME", src)
+				src = mustMkdir(t, filepath.Join(src, ".pi", "agent"))
+			}
 			config := "auth.json"
 			if cli == "claude" {
 				config = "settings.json"
@@ -28,7 +33,11 @@ func TestRunnerManagedCLI(t *testing.T) {
 			if cli == "pi" {
 				key = "PI_CODING_AGENT_DIR"
 			}
-			t.Setenv(key, src)
+			if cli == "pi" {
+				t.Setenv(key, "")
+			} else {
+				t.Setenv(key, src)
+			}
 			t.Setenv("GOCACHE", t.TempDir())
 			t.Setenv("TEST_STATE", filepath.Join(t.TempDir(), "unused"))
 			cmd := filepath.Join(root, cli)
@@ -39,6 +48,10 @@ test -r "$d/` + config + `"
 test "$d" != "$TMPDIR"
 echo ok > "$d/initialized"
 if touch "$TEST_STATE" 2>/dev/null; then exit 23; fi
+if [ "${0##*/}" = pi ]; then
+ test "$1" = -e && test -s "$2" && test -w "$CV_ARTIFACT_DIR" && test -w "$TMPDIR" || exit 24
+ case "$*" in *cv_talk*) ;; *) exit 25;; esac
+fi
 echo "$d"
 `
 			if err := os.WriteFile(cmd, []byte(script), 0700); err != nil {
@@ -46,6 +59,9 @@ echo "$d"
 			}
 			tm := &team{dir: root}
 			m := &member{id: "dev", role: "worker", wt: dir, argv: []string{cmd, "exec", "--sandbox", "runner"}}
+			if cli == "pi" {
+				m.argv = []string{cmd, "--tools", "read,bash", "-p"}
+			}
 			_, res, err := newSession(t.Context(), tm, m, true).run(dir, "")
 			if err != nil {
 				t.Fatal(err)
@@ -83,5 +99,20 @@ func TestCodexSandboxSelection(t *testing.T) {
 		if args[3] != mode {
 			t.Fatal("modified unwrapped command")
 		}
+	}
+	env := []string{"TMPDIR=/tmp/t/w", "CV_ARTIFACT_DIR=/tmp/t/art/w", "GOCACHE=/tmp/t/gocache"}
+	ro := []string{"codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"}
+	if got := writableArgv(ro, env); !slices.Equal(got, ro) {
+		t.Fatalf("read-only codex escalated to %v", got)
+	}
+	pi := []string{"pi", "--tools", "read", "-p"}
+	if got := writableArgv(pi, env); !slices.Equal(got, pi) {
+		t.Fatalf("non-codex argv changed to %v", got)
+	}
+	argv := []string{"codex", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "-"}
+	want := []string{"codex", "exec", "--add-dir", "/tmp/t/w", "--add-dir", "/tmp/t/art/w", "--add-dir", "/tmp/t/gocache",
+		"--skip-git-repo-check", "--sandbox", "workspace-write", "-"}
+	if got := writableArgv(argv, env); !slices.Equal(got, want) {
+		t.Fatalf("writableArgv = %v, want %v", got, want)
 	}
 }

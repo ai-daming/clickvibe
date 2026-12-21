@@ -18,34 +18,51 @@ func commitAll(t *testing.T, pr p.Project) string {
 	return gitTest(t, pr.Path, "rev-parse", "HEAD")
 }
 
-func TestIntakeSourceRejectsUnknownProject(t *testing.T) {
-	s, _, _, _ := setup(t, false)
+func TestIntakeSourceRejectsInvalidSnapshot(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
 	if _, err := s.IntakeSource(context.Background(), "nope"); err == nil {
 		t.Fatal("expected error for unknown project")
 	}
-}
-
-func TestIntakeSourceRejectsInvalidSHA(t *testing.T) {
-	s, f, _, _ := setup(t, false)
-	f.base = "not-a-sha"
-	if _, err := s.IntakeSource(context.Background(), "demo"); err == nil {
-		t.Fatal("expected error for invalid sha")
-	}
-}
-
-func TestIntakeSourceCanceledContext(t *testing.T) {
-	s, _, _, _ := setup(t, false)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := s.IntakeSource(ctx, "demo"); err == nil {
 		t.Fatal("expected error on canceled context")
 	}
+	f.base = "not-a-sha"
+	if _, err := s.IntakeSource(context.Background(), "demo"); err == nil {
+		t.Fatal("expected error for invalid sha")
+	}
+	write(t, pr.Path, "file.txt", "x")
+	commitAll(t, pr)
+	f.base = gitTest(t, pr.Path, "rev-parse", "HEAD:file.txt")
+	if _, err := s.IntakeSource(t.Context(), pr.Name); err == nil {
+		t.Fatal("blob SHA accepted as base")
+	}
+	f.base = gitTest(t, pr.Path, "rev-parse", "HEAD")
+	pr.Path = filepath.Join(pr.Path, "sub")
+	s.projects[pr.Name] = pr
+	if err := os.MkdirAll(pr.Path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IntakeSource(context.Background(), pr.Name); err == nil {
+		t.Fatal("expected error for subdirectory of repo")
+	}
+	plain := t.TempDir()
+	pr.Path = plain
+	s.projects[pr.Name] = pr
+	if _, err := s.IntakeSource(context.Background(), pr.Name); err == nil {
+		t.Fatal("expected error for non-checkout directory")
+	}
 }
 
-func TestIntakeSourceFilesFilter(t *testing.T) {
+func TestIntakeSourceSnapshotQueries(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
-	write(t, pr.Path, "a/b.txt", "hello\nworld\n")
+	write(t, pr.Path, "a/b.txt", "hello\na.b\naxb\n")
 	write(t, pr.Path, "c.txt", "other\n")
+	write(t, pr.Path, "中文目录/文件.txt", "needle\n")
+	write(t, pr.Path, "flag.go", "-n\n")
 	f.base = commitAll(t, pr)
 
 	src, err := s.IntakeSource(context.Background(), "demo")
@@ -63,15 +80,19 @@ func TestIntakeSourceFilesFilter(t *testing.T) {
 	if got, _ := src.Files(context.Background(), "zzz-nothing"); got != "" {
 		t.Fatalf("Files no-match = %q", got)
 	}
-}
-
-func TestIntakeSourceSearchLiteral(t *testing.T) {
-	s, f, pr, _ := setup(t, false)
-	write(t, pr.Path, "a/b.txt", "hello\na.b\naxb\n")
-	f.base = commitAll(t, pr)
-	src, err := s.IntakeSource(context.Background(), "demo")
+	files, err := src.Files(context.Background(), "文件")
 	if err != nil {
-		t.Fatalf("IntakeSource: %v", err)
+		t.Fatalf("Files: %v", err)
+	}
+	if !strings.Contains(files, "中文目录/文件.txt") {
+		t.Fatalf("Files missing chinese path: %q", files)
+	}
+	hits, err := src.Search(context.Background(), "needle")
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if !strings.Contains(hits, "中文目录/文件.txt") {
+		t.Fatalf("Search missing chinese path: %q", hits)
 	}
 	out, err := src.Search(context.Background(), "a.b")
 	if err != nil {
@@ -86,23 +107,49 @@ func TestIntakeSourceSearchLiteral(t *testing.T) {
 	if got, err := src.Search(context.Background(), "no-such-thing"); err != nil || got != "" {
 		t.Fatalf("Search no-match = %q, %v", got, err)
 	}
+	hits, err = src.Search(t.Context(), "-n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hits != "flag.go:1:-n" {
+		t.Fatalf("literal -n search: %q", hits)
+	}
+	if _, err := src.Read(t.Context(), "HEAD:flag.go", 0); err == nil {
+		t.Fatal("HEAD:flag.go should be rejected")
+	}
+	if _, err := src.Read(t.Context(), "--help", 0); err == nil {
+		t.Fatal("--help should be rejected")
+	}
 }
 
 func TestIntakeSourceRead(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
-	write(t, pr.Path, "a/b.txt", "l1\nl2\nl3\n")
+	write(t, pr.Path, "file.txt", "  indented\n\n\ttab\n")
+	write(t, pr.Path, "bin.dat", "a\x00b")
+	if err := os.Symlink("file.txt", filepath.Join(pr.Path, "link.txt")); err != nil {
+		t.Fatal(err)
+	}
 	f.base = commitAll(t, pr)
 	src, err := s.IntakeSource(context.Background(), "demo")
 	if err != nil {
 		t.Fatalf("IntakeSource: %v", err)
 	}
-	if out, _ := src.Read(context.Background(), "a/b.txt", 2); out != "l2\nl3" {
-		t.Fatalf("Read start=2 = %q", out)
+	got, err := src.Read(context.Background(), "file.txt", 0)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
 	}
-	if out, _ := src.Read(context.Background(), "a/b.txt", 0); out != "l1\nl2\nl3" {
-		t.Fatalf("Read start=0 = %q", out)
+	if got != "  indented\n\n\ttab" {
+		t.Fatalf("Read(0) = %q", got)
 	}
-	if _, err := src.Read(context.Background(), "a/b.txt", -1); err == nil {
+	got, err = src.Read(context.Background(), "file.txt", 2)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if got != "\n\ttab" {
+		t.Fatalf("Read(2) = %q", got)
+	}
+	if _, err := src.Read(context.Background(), "file.txt", -1); err == nil {
 		t.Fatal("expected error for negative start")
 	}
 	if _, err := src.Read(context.Background(), "../../etc/passwd", 1); err == nil {
@@ -111,35 +158,28 @@ func TestIntakeSourceRead(t *testing.T) {
 	if _, err := src.Read(context.Background(), "missing.txt", 1); err == nil {
 		t.Fatal("expected error for path outside snapshot")
 	}
-}
-
-func TestIntakeSourceRejectsUntrackedSymlinkEscape(t *testing.T) {
-	s, f, pr, _ := setup(t, false)
-	write(t, pr.Path, "keep.txt", "keep\n")
-	f.base = commitAll(t, pr)
-	src, err := s.IntakeSource(context.Background(), "demo")
+	if _, err := src.Read(context.Background(), "bin.dat", 0); err == nil {
+		t.Fatal("expected error for binary file")
+	}
+	write(t, pr.Path, "untracked.txt", "not in snapshot")
+	files, err := src.Files(context.Background(), "")
 	if err != nil {
-		t.Fatalf("IntakeSource: %v", err)
+		t.Fatalf("Files: %v", err)
 	}
-	// untracked file must not appear
-	write(t, pr.Path, "untracked.txt", "x\n")
-	if out, _ := src.Files(context.Background(), ""); strings.Contains(out, "untracked") {
-		t.Fatalf("untracked leaked: %q", out)
+	if strings.Contains(files, "untracked") || strings.Contains(files, "link.txt") {
+		t.Fatalf("symlink leaked into snapshot: %q", files)
 	}
-	// symlink committed must not be a snapshot file
-	if err := os.Symlink(filepath.Join(pr.Path, "keep.txt"), filepath.Join(pr.Path, "link.txt")); err != nil {
-		t.Fatal(err)
+	if _, err := src.Read(context.Background(), "link.txt", 0); err == nil {
+		t.Fatal("expected error reading symlink")
 	}
-	f.base = commitAll(t, pr)
-	if out, _ := src.Files(context.Background(), ""); strings.Contains(out, "link.txt") {
-		t.Fatalf("symlink leaked: %q", out)
-	}
-	if out, _ := src.Files(context.Background(), "../"); out != "" {
-		t.Fatalf("escape filter = %q", out)
+
+	if out, err := src.Files(t.Context(), "../"); err != nil || out != "" {
+		t.Fatalf("escape filter %q: %v", out, err)
 	}
 }
 
 func TestIntakeSourceSnapshotStableAcrossCommits(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	write(t, pr.Path, "a/b.txt", "old1\nold2\n")
 	f.base = commitAll(t, pr)
@@ -162,6 +202,7 @@ func TestIntakeSourceSnapshotStableAcrossCommits(t *testing.T) {
 }
 
 func TestIntakeSourceTruncation(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	var b strings.Builder
 	for i := 0; i < 300; i++ {
@@ -200,6 +241,7 @@ func (f *failingBase) Base(context.Context) (string, error) {
 }
 
 func TestIntakeSourcePrefersProjectCommitAndFailsOnFetchError(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	write(t, pr.Path, "file.txt", "old deployed")
@@ -239,126 +281,7 @@ func TestIntakeSourcePrefersProjectCommitAndFailsOnFetchError(t *testing.T) {
 	}
 }
 
-func TestIntakeSourceRejectsNonCommitBase(t *testing.T) {
-	s, f, pr, _ := setup(t, false)
-	write(t, pr.Path, "file.txt", "x")
-	commitAll(t, pr)
-	f.base = gitTest(t, pr.Path, "rev-parse", "HEAD:file.txt")
-	if _, err := s.IntakeSource(t.Context(), pr.Name); err == nil {
-		t.Fatal("blob SHA accepted as base")
-	}
-}
-
-func TestIntakeSourceRejectsNonRepo(t *testing.T) {
-	s, _, pr, _ := setup(t, false)
-	plain := t.TempDir()
-	pr.Path = plain
-	s.projects[pr.Name] = pr
-	if _, err := s.IntakeSource(context.Background(), pr.Name); err == nil {
-		t.Fatal("expected error for non-checkout directory")
-	}
-}
-
-func TestIntakeSourceRejectsRepoSubdirectory(t *testing.T) {
-	s, f, pr, _ := setup(t, false)
-	write(t, pr.Path, "file.txt", "x\n")
-	f.base = commitAll(t, pr)
-	pr.Path = filepath.Join(pr.Path, "sub")
-	s.projects[pr.Name] = pr
-	if err := os.MkdirAll(pr.Path, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.IntakeSource(context.Background(), pr.Name); err == nil {
-		t.Fatal("expected error for subdirectory of repo")
-	}
-}
-
-func TestIntakeSourceChinesePath(t *testing.T) {
-	s, f, pr, _ := setup(t, false)
-	write(t, filepath.Join(pr.Path, "中文目录"), "文件.txt", "needle\n")
-	f.base = commitAll(t, pr)
-
-	src, err := s.IntakeSource(context.Background(), pr.Name)
-	if err != nil {
-		t.Fatalf("IntakeSource: %v", err)
-	}
-	files, err := src.Files(context.Background(), "文件")
-	if err != nil {
-		t.Fatalf("Files: %v", err)
-	}
-	if !strings.Contains(files, "中文目录/文件.txt") {
-		t.Fatalf("Files missing chinese path: %q", files)
-	}
-	hits, err := src.Search(context.Background(), "needle")
-	if err != nil {
-		t.Fatalf("Search: %v", err)
-	}
-	if !strings.Contains(hits, "中文目录/文件.txt") {
-		t.Fatalf("Search missing chinese path: %q", hits)
-	}
-}
-
-func TestIntakeSourceReadPreservesIndentationAndBlankLines(t *testing.T) {
-	s, f, pr, _ := setup(t, false)
-	write(t, pr.Path, "file.txt", "  indented\n\n\ttab\n")
-	f.base = commitAll(t, pr)
-	src, err := s.IntakeSource(context.Background(), pr.Name)
-	if err != nil {
-		t.Fatalf("IntakeSource: %v", err)
-	}
-	got, err := src.Read(context.Background(), "file.txt", 0)
-	if err != nil {
-		t.Fatalf("Read: %v", err)
-	}
-	if got != "  indented\n\n\ttab" {
-		t.Fatalf("Read(0) = %q", got)
-	}
-	got, err = src.Read(context.Background(), "file.txt", 2)
-	if err != nil {
-		t.Fatalf("Read: %v", err)
-	}
-	if got != "\n\ttab" {
-		t.Fatalf("Read(2) = %q", got)
-	}
-}
-
-func TestIntakeSourceBinaryRejected(t *testing.T) {
-	s, f, pr, _ := setup(t, false)
-	write(t, pr.Path, "bin.dat", string([]byte{'a', 0x00, 'b'}))
-	f.base = commitAll(t, pr)
-	src, err := s.IntakeSource(context.Background(), pr.Name)
-	if err != nil {
-		t.Fatalf("IntakeSource: %v", err)
-	}
-	if _, err := src.Read(context.Background(), "bin.dat", 0); err == nil {
-		t.Fatal("expected error for binary file")
-	}
-}
-
-func TestIntakeSourceSymlinkRejected(t *testing.T) {
-	s, f, pr, _ := setup(t, false)
-	write(t, pr.Path, "real.txt", "hello\n")
-	if err := os.Symlink("real.txt", filepath.Join(pr.Path, "link.txt")); err != nil {
-		t.Fatalf("symlink unsupported: %v", err)
-	}
-	f.base = commitAll(t, pr)
-	src, err := s.IntakeSource(context.Background(), pr.Name)
-	if err != nil {
-		t.Fatalf("IntakeSource: %v", err)
-	}
-	files, err := src.Files(context.Background(), "")
-	if err != nil {
-		t.Fatalf("Files: %v", err)
-	}
-	if strings.Contains(files, "link.txt") {
-		t.Fatalf("symlink leaked into snapshot: %q", files)
-	}
-	if _, err := src.Read(context.Background(), "link.txt", 0); err == nil {
-		t.Fatal("expected error reading symlink")
-	}
-}
-
-func TestIntakeSourceFailureCauseAndLiteralFlag(t *testing.T) {
+func TestIntakeSourceFailureCause(t *testing.T) {
 	_, _, err := intakeRun(t.Context(), t.TempDir(), 4096, "grep", "-F", "-e", "hello")
 	if err == nil {
 		t.Fatal("expected error outside a git repository")
@@ -372,33 +295,5 @@ func TestIntakeSourceFailureCauseAndLiteralFlag(t *testing.T) {
 	}
 	if len(msg) > 4096 {
 		t.Fatalf("diagnostic not bounded: %d chars", len(msg))
-	}
-
-	s, f, pr, _ := setup(t, false)
-	write(t, pr.Path, "flag.go", "-n\n")
-	f.base = commitAll(t, pr)
-
-	src, err := s.IntakeSource(t.Context(), pr.Name)
-	if err != nil {
-		t.Fatalf("IntakeSource: %v", err)
-	}
-	hits, err := src.Search(t.Context(), "-n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	for _, h := range strings.Split(hits, "\n") {
-		if h == "flag.go:1:-n" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("expected flag.go:1:-n in %v", hits)
-	}
-	if _, err := src.Read(t.Context(), "HEAD:flag.go", 0); err == nil {
-		t.Fatal("HEAD:flag.go should be rejected")
-	}
-	if _, err := src.Read(t.Context(), "--help", 0); err == nil {
-		t.Fatal("--help should be rejected")
 	}
 }

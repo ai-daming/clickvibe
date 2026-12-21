@@ -36,18 +36,19 @@ type Turn struct {
 
 // ConvView is an owner-readable snapshot of a conversation.
 type ConvView struct {
-	Item      *protocol.Item        `json:"item,omitempty"`
-	ID        string                `json:"id"`
-	Kind      string                `json:"kind"`
-	User      string                `json:"-"`
-	Project   string                `json:"project"`
-	IssueID   string                `json:"issue_id,omitempty"`
-	IssueURL  string                `json:"issue_url,omitempty"`
-	Reused    bool                  `json:"reused"`
-	Messages  []message             `json:"messages"`
-	Drafts    []draft               `json:"drafts"`
-	Confirms  map[int]confirmRecord `json:"confirms"`
-	UpdatedAt time.Time             `json:"updated_at"`
+	Item       *protocol.Item        `json:"item,omitempty"`
+	ID         string                `json:"id"`
+	Kind       string                `json:"kind"`
+	User       string                `json:"-"`
+	Project    string                `json:"project"`
+	IssueID    string                `json:"issue_id,omitempty"`
+	IssueURL   string                `json:"issue_url,omitempty"`
+	Reused     bool                  `json:"reused"`
+	ArchivedAt time.Time             `json:"archived_at,omitzero"`
+	Messages   []message             `json:"messages"`
+	Drafts     []draft               `json:"drafts"`
+	Confirms   map[int]confirmRecord `json:"confirms"`
+	UpdatedAt  time.Time             `json:"updated_at"`
 }
 
 // Engine is the Server-side Web/Feishu conversation router.
@@ -59,6 +60,10 @@ type Engine struct {
 	secrets  []string
 	mu       sync.Mutex
 	directMu sync.Mutex // serialize direct submissions without locking channel state
+
+	// freshMats 是本轮 registerMaterialsLocked 新登记的附件 ID：写盘冲突
+	// 时据此撤销本轮失败登记，绝不触碰更早的有效材料引用。仅在 e.mu 内使用。
+	freshMats map[string]bool
 }
 
 func newEngine(desk protocol.Desk, cfg Config) (*Engine, error) {
@@ -101,6 +106,10 @@ func (e *Engine) Talk(ctx context.Context, in TalkInput) (Turn, error) {
 		e.mu.Unlock()
 		return Turn{}, failStatus(403, "query", "会话属于其他项目，禁止跨项目操作")
 	}
+	if err := e.st.restoreConv(conv); err != nil {
+		e.mu.Unlock()
+		return Turn{}, err
+	}
 	if conv.IssueID != "" {
 		// An old Web private conversation never turns later words into a
 		// public comment: the issue page address is the only Web route that
@@ -141,6 +150,10 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 	}
 	// Group participants keep separate private drafts and uploads, but
 	// once the topic is bound an addressed follow-up belongs to that Issue.
+	if err := e.st.restoreConv(conv); err != nil {
+		e.mu.Unlock()
+		return Turn{}, err
+	}
 	if conv.IssueID == "" {
 		if owner := e.topicBinding(ref.Chat, ref.Root, user); owner != nil {
 			conv.IssueID, conv.IssueURL, conv.Reused = owner.IssueID, owner.IssueURL, true
@@ -192,6 +205,9 @@ func (e *Engine) boundTurnLocked(ctx context.Context, conv *conversation, text s
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	// A delivered comment is true reactivation: the archived marker goes
+	// away with the new message, never on a mere view.
+	conv.ArchivedAt = time.Time{}
 	if len(atts) > 0 {
 		conv.Messages = append(conv.Messages, message{At: e.st.now(), Role: "user", RequestID: round, Attachments: atts})
 	}
@@ -276,6 +292,19 @@ func (e *Engine) Conversation(user, id string) (*ConvView, error) {
 	if conv == nil || conv.User != user {
 		return nil, failStatus(403, "query", "会话不存在或当前用户无权查看")
 	}
+	// Authenticated owners get the on-demand validated restore; a corrupt
+	// archive is reported and kept, never silently replaced or recreated.
+	// Read-only views restore on a shallow copy: the real store keeps the
+	// archive untouched, so an unrelated save can never seal away or lose
+	// online content. Continuing the talk, confirming or reusing restores
+	// the conversation in place.
+	if conv.Archived != nil {
+		view := *conv
+		if err := e.st.restoreConv(&view); err != nil {
+			return nil, err
+		}
+		return convView(&view), nil
+	}
 	return convView(conv), nil
 }
 
@@ -295,15 +324,16 @@ func (e *Engine) Conversations(user string) []ConvView {
 
 func convView(c *conversation) *ConvView {
 	v := &ConvView{
-		ID:        c.ID,
-		Kind:      c.Kind,
-		User:      c.User,
-		Project:   c.Project,
-		IssueID:   c.IssueID,
-		IssueURL:  c.IssueURL,
-		Reused:    c.Reused,
-		UpdatedAt: c.UpdatedAt,
-		Confirms:  map[int]confirmRecord{},
+		ID:         c.ID,
+		Kind:       c.Kind,
+		User:       c.User,
+		Project:    c.Project,
+		IssueID:    c.IssueID,
+		IssueURL:   c.IssueURL,
+		Reused:     c.Reused,
+		ArchivedAt: c.ArchivedAt,
+		UpdatedAt:  c.UpdatedAt,
+		Confirms:   map[int]confirmRecord{},
 	}
 	v.Messages = append(v.Messages, c.Messages...)
 	// Only the confirmable draft or already confirmed drafts are visible;
@@ -351,6 +381,18 @@ func (e *Engine) ConversationByFeishu(chat, user string) (*ConvView, bool) {
 	conv := e.st.st.Convs[id]
 	if conv == nil || conv.User != user {
 		return nil, false
+	}
+	// On-demand validated restore for the Feishu routing view, on a shallow
+	// copy: the real archive stays in place and only a continuing message
+	// restores the conversation. A corrupt archive keeps the conversation
+	// visible with its identity and marker (empty content) and never blocks
+	// other conversations.
+	if conv.Archived != nil {
+		view := *conv
+		if err := e.st.restoreConv(&view); err != nil {
+			return convView(conv), true
+		}
+		return convView(&view), true
 	}
 	return convView(conv), true
 }
@@ -457,6 +499,8 @@ func (e *Engine) Act(ctx context.Context, a protocol.Action) error {
 func validAction(a protocol.Action) error {
 	switch a.Action {
 	case "reply", "approve", "pause", "resume", "cancel", "partial":
+	case "adopt_body", "reject_body":
+		return fmt.Errorf("正文修改须由原提出人通过工单确认入口处理")
 	default:
 		return fmt.Errorf("未知操作 %q", a.Action)
 	}
@@ -561,6 +605,11 @@ func (e *Engine) reuseLocked(ctx context.Context, user, convID string, version i
 	if conv == nil || conv.User != user {
 		return protocol.Item{}, failStatus(403, "reuse", "会话不存在或当前用户无权操作")
 	}
+	// Permission is checked first; only then is the archive validated and
+	// restored, so the draft versions are readable at all.
+	if err := e.st.restoreConv(conv); err != nil {
+		return protocol.Item{}, err
+	}
 	var d *draft
 	for i := range conv.Drafts {
 		if conv.Drafts[i].Version == version {
@@ -596,6 +645,7 @@ func (e *Engine) reuseLocked(ctx context.Context, user, convID string, version i
 	conv.IssueID = item.Issue.ID
 	conv.IssueURL = item.Issue.URL
 	conv.Reused = true
+	conv.ArchivedAt = time.Time{} // 绑定是真正的重新激活
 	conv.UpdatedAt = e.st.now()
 	if err := e.st.save(); err != nil {
 		return protocol.Item{}, err

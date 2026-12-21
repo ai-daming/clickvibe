@@ -3,6 +3,7 @@ package github
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -23,29 +24,22 @@ if [ -n "$FAKE_LOG" ]; then
     echo "env GIT_TERMINAL_PROMPT=$GIT_TERMINAL_PROMPT" >> "$FAKE_LOG"
   fi
 fi
-while IFS= read -r pat && IFS= read -r ex && IFS= read -r out && IFS= read -r errout; do
+while IFS= read -r key && IFS= read -r pat && IFS= read -r ex && IFS= read -r out && IFS= read -r errout; do
   [ -z "$pat" ] && continue
   occ=""
   case "$pat" in
     @*:*) occ="${pat%%:*}"; occ="${occ#@}"; pat="${pat#*:}";;
   esac
   if [[ "$*" == $pat ]]; then
-    key=$(printf '%s' "$pat" | cksum | cut -d' ' -f1)
-    # Advance the per-glob counter once per invocation; rules sharing a
-    # glob see the same sequence (@1 then @2 then plain, ...).
-    eval "n=\${n_$key-}"
-    if [ -z "$n" ]; then
-      n=$(cat "$FAKE_STATE/$key" 2>/dev/null || echo 0)
-    fi
-    eval "adv=\${adv_$key-}"
-    if [ -z "$adv" ]; then
-      n=$((n+1))
-      printf '%s' "$n" > "$FAKE_STATE/$key"
-      eval "adv_$key=1"
-    fi
-    eval "n_$key=\$n"
-    if [ -n "$occ" ] && [ "$n" != "$occ" ]; then
-      continue
+    # Only numbered rules need state. Keys are assigned by fakeBin.
+    if [ -n "$occ" ]; then
+      if [ -z "${seen[$key]}" ]; then
+        n=0
+        if [ -f "$FAKE_STATE/$key" ]; then read -r n < "$FAKE_STATE/$key"; fi
+        seen[$key]=$((n+1))
+        echo "${seen[$key]}" > "$FAKE_STATE/$key"
+      fi
+      [ "${seen[$key]}" = "$occ" ] || continue
     fi
     [ -n "$out" ] && printf '%b' "$out"
     [ -n "$errout" ] && printf '%b' "$errout" >&2
@@ -66,7 +60,16 @@ func fakeBin(t *testing.T, rules ...fakeRule) {
 		}
 	}
 	var b strings.Builder
+	keys := map[string]int{}
 	for _, r := range rules {
+		pat := r[0]
+		if strings.HasPrefix(pat, "@") {
+			_, pat, _ = strings.Cut(pat, ":")
+		}
+		if keys[pat] == 0 {
+			keys[pat] = len(keys) + 1
+		}
+		b.WriteString(strconv.Itoa(keys[pat]) + "\n")
 		for i, f := range r {
 			if strings.Contains(f, "\n") {
 				t.Fatalf("rule field %d contains raw newline: %q", i, f)

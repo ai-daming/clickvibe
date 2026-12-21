@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -36,9 +37,10 @@ func (s *Server) IntakeSource(ctx context.Context, project string) (p.Source, er
 	if err := intakeCheckToplevel(ctx, pr.Path); err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
+	unlock := s.pl(project)
+	unlock.Lock()
 	sha, err := s.projectBase(ctx, pr)
-	s.mu.Unlock()
+	unlock.Unlock()
 	if err != nil {
 		return nil, fmt.Errorf("intake: base: %s", Safe(err))
 	}
@@ -142,7 +144,10 @@ func intakeRun(ctx context.Context, dir string, limit int, args ...string) (stri
 	var diag intakeBuf
 	diag.limit = 4096
 	cmd.Stderr = &diag
-	if err := cmd.Run(); err != nil {
+	start := time.Now()
+	err := cmd.Run()
+	obs.External(c, "git "+args[0], "", start, err)
+	if err != nil {
 		if c.Err() != nil {
 			return "", false, c.Err()
 		}

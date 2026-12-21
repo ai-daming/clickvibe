@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -21,7 +22,10 @@ func hash(parts ...string) string {
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(sum[:])
 }
-func digest(i p.Issue) string { return hash(i.ID, i.Title, i.Body) }
+
+// digest identifies the exact issue version; teams reconcile their working
+// copy against the platform through protocol.Digest, so both must agree.
+func digest(i p.Issue) string { return p.Digest(i) }
 func branch(id string) string { return "clickvibe/" + hash(id)[:24] }
 
 func Safe(err error) string {
@@ -38,7 +42,10 @@ func git(ctx context.Context, dir string, input []byte, args ...string) (string,
 	var out, diag bytes.Buffer
 	c.Stdout = &out
 	c.Stderr = &diag
-	if err := c.Run(); err != nil {
+	start := time.Now()
+	err := c.Run()
+	obs.External(ctx, "git "+args[0], "", start, err)
+	if err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
@@ -51,11 +58,61 @@ func git(ctx context.Context, dir string, input []byte, args ...string) (string,
 // host's disposable index. update-ref guards against a second writer.
 type decision struct {
 	revision string
-	Hold     string    `json:"hold,omitempty"`
-	Detail   string    `json:"detail,omitempty"`
-	Partial  string    `json:"partial,omitempty"`
-	Branch   string    `json:"branch,omitempty"`
-	Delivery *delivery `json:"delivery,omitempty"`
+	Hold     string `json:"hold,omitempty"`
+	Detail   string `json:"detail,omitempty"`
+	Partial  string `json:"partial,omitempty"`
+	Branch   string `json:"branch,omitempty"`
+	// Spec is the Lead's implementation plan for the issue version
+	// SpecDigest identifies. It survives a released claim so the next
+	// takeover reads the same plan; a body edit only marks it stale, the
+	// taking-over Team decides what still applies.
+	Spec       string    `json:"spec,omitempty"`
+	SpecDigest string    `json:"spec_digest,omitempty"`
+	Delivery   *delivery `json:"delivery,omitempty"`
+	// Handoff is the previous delivery round's verifiable context, handed to
+	// the next claim's Job. It informs the next Lead and Reviewer; it never
+	// authorizes anything.
+	Handoff *p.Handoff `json:"handoff,omitempty"`
+	// Seq is the merge-order number of the current delivery round: it is
+	// assigned once when the candidate first becomes merge-eligible and is
+	// preserved through parks and re-verifications, so the lane order and
+	// its head survive a restart. Zero marks a legacy record, which neither
+	// blocks nor is blocked.
+	Seq int64 `json:"seq,omitempty"`
+	// Lane is this issue's merge-lane position while the candidate waits to
+	// merge. It lives inside the decision, so the atomic git-ref save is
+	// the only write and a restarted Server rebuilds the exact order and
+	// head from these records alone — there is no second queue file.
+	Lane *laneSlot `json:"lane,omitempty"`
+	// Drifts counts consecutive queue failures on one target baseline,
+	// independent of review rounds and hosted CI fixes. A baseline advance,
+	// accepted synthesis, confirmed merge or human recovery clears the streak.
+	Drifts int `json:"drifts,omitempty"`
+	// DriftBase is the last known baseline in the streak. Interrupted
+	// Runner jobs count without supplying a baseline of their own.
+	DriftBase string `json:"drift_base,omitempty"`
+	// CIFixes counts this issue's consecutive hosted-CI fix rounds — the
+	// rounds returned because the managed CI failed on their candidate. It
+	// is independent of the review rounds and queue failures, resets only
+	// on a confirmed merge or a human decision, and at its cap pauses the
+	// issue for a human instead of looping overnight.
+	CIFixes int `json:"ci_fixes,omitempty"`
+	// Wait is the persisted automatic backoff of this issue's delivery
+	// chain: the reason, attempt count and next retry of a typed transient
+	// external failure. It carries no claim and no credential; a restarted
+	// Server resumes the same schedule from this record alone.
+	Wait *extWait `json:"wait,omitempty"`
+	// Rounds is the issue's formal review history, oldest first: every
+	// conclusion recorded while a run was live plus every delivered round's
+	// review. Each entry binds its program-assigned round, reviewer identity,
+	// guidance version and the exact versions it judged. It informs
+	// independent judgment and finding tracking across claims; it never
+	// authorizes anything, so an interrupted or expired execution cannot
+	// turn history into an approval.
+	Rounds []p.Review `json:"rounds,omitempty"`
+	// Proposal is the open body correction awaiting the original proposer's
+	// explicit decision. See body.go for the state machine.
+	Proposal *proposal `json:"proposal,omitempty"`
 }
 
 func policy(pr p.Project) string {
@@ -70,6 +127,12 @@ type delivery struct {
 	// Destination of the original approval if checks finish asynchronously.
 	ApprovalMessage string `json:",omitempty"`
 
+	// Issue is the issue this delivery belongs to. The decision ref is
+	// keyed by a one-way hash, so a scanned record maps back to its issue
+	// only through this field — the receipt reconciliation reads it when
+	// the issue has left the host's list.
+	Issue string `json:",omitempty"`
+
 	Policy     string
 	PR         p.PR
 	Review     p.Review
@@ -78,6 +141,43 @@ type delivery struct {
 	Spec       string
 	Pending    string
 	Authorized bool
+	// Manual records that this delivery required a human approval by
+	// project rule or protected path. A queue-synthesized head never
+	// inherits the approval of the old candidate when this is set.
+	Manual bool `json:",omitempty"`
+	// FeedbackDigest identifies the human feedback the delivering round had
+	// verified as read: a queue re-park carries it into its slot, so the
+	// lane dispatch never silently marks later human comments as read.
+	FeedbackDigest string `json:",omitempty"`
+	// The exact issue version Review.Digest binds: title and body as the
+	// platform held them when this round was delivered, and the version its
+	// review actually judged. Version checks compare against this snapshot;
+	// a handoff keeps it verbatim so the next claim sees what was judged.
+	IssueTitle string `json:",omitempty"`
+	IssueBody  string `json:",omitempty"`
+	// Queue documents a merge queue's mechanical derivation of the merged
+	// candidate: the reviewed candidate it stands on and the synthesized
+	// candidate the checks re-ran on. It is a diagnosis, not an
+	// authorization; the recorded review history keeps the origin facts.
+	Queue *queueTrace `json:",omitempty"`
+}
+
+// queueTrace records one merge queue synthesis: the reviewed origin
+// candidate and baseline, and the synthesized commit the queue re-verified
+// and merged on the current baseline.
+type queueTrace struct {
+	Origin     string
+	OriginBase string
+	Synth      string
+	SynthBase  string
+}
+
+// derivation presents the trace in the protocol's handoff form.
+func (t *queueTrace) derivation() *p.QueueDerivation {
+	if t == nil {
+		return nil
+	}
+	return &p.QueueDerivation{Origin: t.Origin, OriginBase: t.OriginBase, Synth: t.Synth, SynthBase: t.SynthBase}
 }
 
 func decisionRef(id string) string { return "refs/clickvibe/decisions/" + hash(id) }
@@ -130,17 +230,63 @@ func admits(pr p.Project, i p.Issue) bool {
 	if i.Closed {
 		return false
 	}
-	required := pr.RequiredLabel == ""
+	return exclusionLabel(i) == "" && (pr.RequiredLabel == "" || hasRequiredLabel(pr, i))
+}
+
+// exclusionLabel names the first label that keeps an issue out of the
+// claim pool, or "" when none applies.
+func exclusionLabel(i p.Issue) string {
 	for _, v := range i.Labels {
-		if strings.EqualFold(v, pr.RequiredLabel) {
-			required = true
-		}
 		switch strings.ToLower(v) {
 		case "clickvibe:ignore", "clickvibe:ignored", "draft", "question", "wontfix":
-			return false
+			return v
 		}
 	}
-	return required
+	return ""
+}
+
+func hasRequiredLabel(pr p.Project, i p.Issue) bool {
+	for _, v := range i.Labels {
+		if strings.EqualFold(v, pr.RequiredLabel) {
+			return true
+		}
+	}
+	return false
+}
+
+// stalledStatus says whether a card status is one of the hold states a
+// list reason line covers; queue and the active states never carry one.
+func stalledStatus(status string) bool {
+	switch status {
+	case "blocked", "paused", "approval", "needs_input":
+		return true
+	}
+	return false
+}
+
+// stallDetail derives the list card's one-line stall reason for hold
+// states recorded without an explicit detail, so an empty card never
+// reads as a broken page. It reads only admission and hold facts; any
+// dynamic part (labels) passes through Diagnostic's redaction and
+// bound, matching every other user-facing diagnostic.
+func stallDetail(pr p.Project, i p.Issue, status string) string {
+	switch status {
+	case "blocked":
+		if v := exclusionLabel(i); v != "" {
+			return p.Diagnostic("带排除标签 " + v + "，暂不领取")
+		}
+		if pr.RequiredLabel != "" && !hasRequiredLabel(pr, i) {
+			return p.Diagnostic("缺少所需标签 " + pr.RequiredLabel + "，暂不领取")
+		}
+		return "等待依赖或项目条件满足，暂不领取"
+	case "approval":
+		return "等待批准合并 PR"
+	case "needs_input":
+		return "等待你答复，请打开工单处理"
+	case "paused":
+		return "已暂停，等待人工恢复"
+	}
+	return ""
 }
 func (s *Server) eligible(ctx context.Context, pr p.Project, i p.Issue) error {
 	if !admits(pr, i) {

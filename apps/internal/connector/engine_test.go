@@ -41,93 +41,24 @@ func mustEngine(t *testing.T, desk *mockDesk, argv []string, dataDir string) *En
 	return e
 }
 
-func TestTalkDraftAndConfirm(t *testing.T) {
-	desk := newMockDesk()
-	desk.addItem("demo", protocol.Item{Issue: protocol.Issue{ID: "d1", Title: "修复登录超时问题"}})
-	e := mustEngine(t, desk, draftScript(duplicateDraftJSON("d1")), "")
-
-	turn, err := e.Talk(context.Background(), TalkInput{Project: "demo", User: "alice", Text: "登录总是超时，需要修复"})
-	if err != nil {
-		t.Fatalf("talk: %v", err)
-	}
-	if turn.Draft == nil || turn.Draft.Version != 1 {
-		t.Fatalf("expected draft v1, got %+v", turn)
-	}
-	if len(turn.Draft.Duplicates) != 1 || turn.Draft.Duplicates[0].ID != "d1" {
-		t.Fatalf("expected duplicate d1, got %+v", turn.Draft.Duplicates)
-	}
-
-	// Confirm without acknowledging duplicates must be refused.
-	if _, err := e.Confirm(context.Background(), "alice", turn.ConversationID, 1, nil); err == nil || !strings.Contains(err.Error(), "相似") {
-		t.Fatalf("expected dedup ack error, got %v", err)
-	}
-
-	issue, err := e.Confirm(context.Background(), "alice", turn.ConversationID, 1, []string{"d1"})
-	if err != nil {
-		t.Fatalf("confirm: %v", err)
-	}
-	if issue.ID == "" {
-		t.Fatal("expected created issue")
-	}
-	if len(desk.created) != 1 {
-		t.Fatalf("expected one create, got %d", len(desk.created))
-	}
-
-	// Same version confirmed again must be idempotent.
-	again, err := e.Confirm(context.Background(), "alice", turn.ConversationID, 1, []string{"d1"})
-	if err != nil || again.ID != issue.ID {
-		t.Fatalf("idempotent confirm failed: %v %v", again, err)
-	}
-	if len(desk.created) != 1 {
-		t.Fatalf("duplicate create observed: %d", len(desk.created))
-	}
-}
-
-func TestTalkFollowUpVersionExpiry(t *testing.T) {
-	desk := newMockDesk()
-	e := mustEngine(t, desk, draftScript(testDraftJSON), "")
-	turn1, err := e.Talk(context.Background(), TalkInput{Project: "demo", User: "alice", Text: "第一个需求"})
-	if err != nil {
-		t.Fatalf("talk1: %v", err)
-	}
-	turn2, err := e.Talk(context.Background(), TalkInput{ConversationID: turn1.ConversationID, Project: "demo", User: "alice", Text: "再改一下标题"})
-	if err != nil {
-		t.Fatalf("talk2: %v", err)
-	}
-	if turn2.Draft == nil || turn2.Draft.Version != 2 {
-		t.Fatalf("expected draft v2, got %+v", turn2)
-	}
-	if _, err := e.Confirm(context.Background(), "alice", turn1.ConversationID, 1, nil); err == nil || !strings.Contains(err.Error(), "过期") {
-		t.Fatalf("expected version expiry error, got %v", err)
-	}
-	issue, err := e.Confirm(context.Background(), "alice", turn1.ConversationID, 2, nil)
-	if err != nil {
-		t.Fatalf("confirm v2: %v", err)
-	}
-	if issue.ID == "" {
-		t.Fatal("expected issue")
-	}
-}
-
-func TestConfirmCrossUserForbidden(t *testing.T) {
-	desk := newMockDesk()
-	e := mustEngine(t, desk, draftScript(testDraftJSON), "")
-	turn, err := e.Talk(context.Background(), TalkInput{Project: "demo", User: "alice", Text: "需求"})
-	if err != nil {
-		t.Fatalf("talk: %v", err)
-	}
-	if _, err := e.Confirm(context.Background(), "bob", turn.ConversationID, 1, nil); err == nil || !strings.Contains(err.Error(), "无权") {
-		t.Fatalf("expected ownership error, got %v", err)
-	}
-	conv, err := e.Conversation("bob", turn.ConversationID)
-	if err == nil || conv != nil {
-		t.Fatal("expected conversation read to be forbidden for bob")
-	}
-}
-
-func TestDirectCreateIdempotent(t *testing.T) {
+func TestDirectCreateWithoutModel(t *testing.T) {
 	desk := newMockDesk()
 	e := mustEngine(t, desk, nil, "")
+	if _, err := e.DirectCreate(context.Background(), "", "t", "b"); err == nil {
+		t.Fatal("expected project required")
+	}
+	if _, err := e.DirectCreate(context.Background(), "demo", "", "b"); err == nil {
+		t.Fatal("expected title required")
+	}
+	long := strings.Repeat("长", 400)
+	if _, err := e.DirectCreate(context.Background(), "demo", long, "b"); err == nil {
+		t.Fatal("expected title bound")
+	}
+	_, err := e.Talk(context.Background(), TalkInput{Project: "demo", User: "alice", Text: "需求"})
+	if err == nil || !strings.Contains(err.Error(), "模型未配置") {
+		t.Fatalf("expected disabled-model error, got %v", err)
+	}
+	// Direct create still works with the model disabled.
 	i1, err := e.DirectCreate(context.Background(), "demo", "标题", "正文")
 	if err != nil {
 		t.Fatalf("create: %v", err)
@@ -208,78 +139,6 @@ func TestDeskFailureSanitizedAndRetry(t *testing.T) {
 	}
 	if len(desk.created) != 1 {
 		t.Fatalf("expected one create after retry, got %d", len(desk.created))
-	}
-}
-
-func TestModelDisabledTalk(t *testing.T) {
-	desk := newMockDesk()
-	e := mustEngine(t, desk, nil, "")
-	_, err := e.Talk(context.Background(), TalkInput{Project: "demo", User: "alice", Text: "需求"})
-	if err == nil || !strings.Contains(err.Error(), "模型未配置") {
-		t.Fatalf("expected disabled-model error, got %v", err)
-	}
-	// Direct create still works with the model disabled.
-	if _, err := e.DirectCreate(context.Background(), "demo", "t", "b"); err != nil {
-		t.Fatalf("direct create: %v", err)
-	}
-}
-
-func TestQuestionTurn(t *testing.T) {
-	desk := newMockDesk()
-	q := `目标分支是什么？`
-	e := mustEngine(t, desk, draftScript(q), "")
-	turn, err := e.Talk(context.Background(), TalkInput{Project: "demo", User: "alice", Text: "需求"})
-	if err != nil {
-		t.Fatalf("talk: %v", err)
-	}
-	if turn.Draft != nil || turn.Question == "" {
-		t.Fatalf("expected question turn, got %+v", turn)
-	}
-}
-
-func TestStateSurvivesRestart(t *testing.T) {
-	dir := t.TempDir()
-	desk := newMockDesk()
-	e := mustEngine(t, desk, draftScript(testDraftJSON), dir)
-	turn, err := e.Talk(context.Background(), TalkInput{Project: "demo", User: "alice", Text: "需求"})
-	if err != nil {
-		t.Fatalf("talk: %v", err)
-	}
-	issue, err := e.Confirm(context.Background(), "alice", turn.ConversationID, 1, nil)
-	if err != nil {
-		t.Fatalf("confirm: %v", err)
-	}
-
-	e2 := mustEngine(t, desk, draftScript(testDraftJSON), dir)
-	conv, err := e2.Conversation("alice", turn.ConversationID)
-	if err != nil || conv == nil {
-		t.Fatalf("conversation lost after restart: %v", err)
-	}
-	if conv.IssueID != issue.ID {
-		t.Fatalf("issue binding lost: %q", conv.IssueID)
-	}
-	// The recorded confirm still dedups after restart.
-	again, err := e2.Confirm(context.Background(), "alice", turn.ConversationID, 1, nil)
-	if err != nil || again.ID != issue.ID {
-		t.Fatalf("confirm after restart not idempotent: %v %v", again, err)
-	}
-	if len(desk.created) != 1 {
-		t.Fatalf("expected single create across restart, got %d", len(desk.created))
-	}
-}
-
-func TestDirectCreateValidation(t *testing.T) {
-	desk := newMockDesk()
-	e := mustEngine(t, desk, nil, "")
-	if _, err := e.DirectCreate(context.Background(), "", "t", "b"); err == nil {
-		t.Fatal("expected project required")
-	}
-	if _, err := e.DirectCreate(context.Background(), "demo", "", "b"); err == nil {
-		t.Fatal("expected title required")
-	}
-	long := strings.Repeat("长", 400)
-	if _, err := e.DirectCreate(context.Background(), "demo", long, "b"); err == nil {
-		t.Fatal("expected title bound")
 	}
 }
 

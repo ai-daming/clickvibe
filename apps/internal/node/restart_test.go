@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -42,41 +43,42 @@ func TestRestartCommentsReadRetriesEOF(t *testing.T) {
 	}
 }
 
+// Advance retry timers with virtual time. The unsafe-write and EOF tests
+// still use real connections to exercise ambiguous transport failures.
+type restartTransport func(*http.Request) (*http.Response, error)
+
+func (rt restartTransport) RoundTrip(r *http.Request) (*http.Response, error) { return rt(r) }
+
 func TestRestartGate(t *testing.T) {
-	ops := []string{"tick", "base", "comments", "feedback", "comment", "board", "event", "claim", "result"}
-	for _, op := range ops {
-		t.Run(op, func(t *testing.T) {
-			var calls atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				body, _ := io.ReadAll(r.Body)
-				if string(body) != `{"id":"x"}` {
-					t.Errorf("body = %q", body)
+	synctest.Test(t, func(t *testing.T) {
+		c := NewClient("http://test.invalid", "fake", "id", "")
+		for _, op := range []string{"tick", "base", "comments", "feedback", "comment", "board", "event", "claim", "result"} {
+			calls := 0
+			c.http.Transport = restartTransport(func(r *http.Request) (*http.Response, error) {
+				defer r.Body.Close()
+				body, err := io.ReadAll(r.Body)
+				if err != nil || string(body) != `{"id":"x"}` || r.URL.Path != "/api/v1/exec/"+op ||
+					r.Header.Get("Authorization") != "Bearer fake" || r.Header.Get("X-ClickVibe-Claim") != "id" {
+					t.Fatalf("%s unexpected retry request: %v %q %v", op, r, body, err)
 				}
-				if r.Header.Get("Authorization") != "Bearer fake" {
-					t.Errorf("auth = %q", r.Header.Get("Authorization"))
-				}
-				if r.Header.Get("X-ClickVibe-Claim") != "id" {
-					t.Errorf("claim hdr = %q", r.Header.Get("X-ClickVibe-Claim"))
-				}
-				if calls.Add(1) == 1 {
+				calls++
+				w := httptest.NewRecorder()
+				if calls == 1 {
 					w.Header().Set("X-ClickVibe-Restart", "1")
 					w.WriteHeader(http.StatusServiceUnavailable)
-					return
+				} else {
+					io.WriteString(w, "{}")
 				}
-				w.Write([]byte(`{}`))
-			}))
-			defer srv.Close()
-			c := NewClient(srv.URL, "fake", "id", t.TempDir())
+				return w.Result(), nil
+			})
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-			defer cancel()
-			if err := c.post(ctx, op, map[string]string{"id": "x"}, nil); err != nil {
-				t.Fatalf("post: %v", err)
+			err := c.post(ctx, op, map[string]string{"id": "x"}, nil)
+			cancel()
+			if err != nil || calls != 2 {
+				t.Fatalf("%s: calls=%d err=%v", op, calls, err)
 			}
-			if calls.Load() != 2 {
-				t.Fatalf("calls = %d", calls.Load())
-			}
-		})
-	}
+		}
+	})
 }
 
 func TestRestartUnsafe(t *testing.T) {

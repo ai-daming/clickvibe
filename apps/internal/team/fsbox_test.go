@@ -156,11 +156,6 @@ func TestFSBoxValidationRejectsUnsafeInputs(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestFSBoxUnavailableToolFailsClosed(t *testing.T) {
-	base := t.TempDir()
-	dir := mustMkdir(t, filepath.Join(base, "work"))
 	old := fsboxToolPath
 	defer func() { fsboxToolPath = old }()
 
@@ -237,38 +232,9 @@ func TestFSBoxWritesOnlyAuthorizedDirectories(t *testing.T) {
 	if data, err := os.ReadFile(outsideFile); err != nil || string(data) != "original" {
 		t.Fatalf("symlink target changed: %q err=%v", data, err)
 	}
-}
-
-func TestFSBoxPreservesStandardStreamsAndEnv(t *testing.T) {
-	requireFSBoxTool(t)
-	base := t.TempDir()
-	work := mustMkdir(t, filepath.Join(base, "work"))
-	out, errOut, err := runFSBox(t, work, nil, shIO(), "hello-stdio\n")
-	if err != nil {
-		t.Fatalf("io helper failed: out=%q stderr=%q err=%v", out, errOut, err)
-	}
-	if out != "out:hello-stdio\n" {
-		t.Fatalf("stdout = %q, want out:hello-stdio\\n", out)
-	}
-	if errOut != "err:hello-stdio\n" {
-		t.Fatalf("stderr = %q, want err:hello-stdio\\n", errOut)
-	}
-
-	tmp := filepath.Join(base, "caller-tmp")
-	out, errOut, err = runFSBox(t, work, nil, shEnv(), "", "TMPDIR="+tmp)
-	if err != nil || out != "TMPDIR="+tmp {
-		t.Fatalf("TMPDIR passthrough: out=%q stderr=%q err=%v", out, errOut, err)
-	}
-}
-
-func TestFSBoxChildProcessInheritsSandbox(t *testing.T) {
-	requireFSBoxTool(t)
-	base := t.TempDir()
-	work := mustMkdir(t, filepath.Join(base, "work"))
-	outside := mustMkdir(t, filepath.Join(base, "outside"))
 	childAllowed := filepath.Join(work, "child")
 	childDenied := filepath.Join(outside, "child")
-	out, errOut, err := runFSBox(t, work, nil, shSpawn(childAllowed, childDenied), "")
+	out, errOut, err = runFSBox(t, work, nil, shSpawn(childAllowed, childDenied), "")
 	if err != nil {
 		t.Fatalf("child sandbox test failed: out=%q stderr=%q err=%v", out, errOut, err)
 	}
@@ -277,15 +243,6 @@ func TestFSBoxChildProcessInheritsSandbox(t *testing.T) {
 	}
 	if _, err := os.Stat(childDenied); !os.IsNotExist(err) {
 		t.Fatalf("child wrote outside sandbox: %v", err)
-	}
-}
-
-func TestFSBoxAllowsBasicDevices(t *testing.T) {
-	requireFSBoxTool(t)
-	work := mustMkdir(t, filepath.Join(t.TempDir(), "work"))
-	out, errOut, err := runFSBox(t, work, nil, shDevices(), "")
-	if err != nil {
-		t.Fatalf("device writes failed: out=%q stderr=%q err=%v", out, errOut, err)
 	}
 }
 
@@ -307,5 +264,25 @@ func TestFSBoxArgumentLiteralSafety(t *testing.T) {
 	out, errOut, err = runFSBox(t, work, nil, shEcho(arg), "")
 	if err != nil || strings.TrimSuffix(out, "\n") != arg {
 		t.Fatalf("echo arg: out=%q stderr=%q err=%v, want %q", out, errOut, err, arg)
+	}
+	out, errOut, err = runFSBox(t, work, nil, shIO(), "hello-stdio\n")
+	if err != nil {
+		t.Fatalf("io helper failed: out=%q stderr=%q err=%v", out, errOut, err)
+	}
+	if out != "out:hello-stdio\n" {
+		t.Fatalf("stdout = %q, want out:hello-stdio\\n", out)
+	}
+	if errOut != "err:hello-stdio\n" {
+		t.Fatalf("stderr = %q, want err:hello-stdio\\n", errOut)
+	}
+
+	tmp := filepath.Join(base, "caller-tmp")
+	out, errOut, err = runFSBox(t, work, nil, shEnv(), "", "TMPDIR="+tmp)
+	if err != nil || out != "TMPDIR="+tmp {
+		t.Fatalf("TMPDIR passthrough: out=%q stderr=%q err=%v", out, errOut, err)
+	}
+	out, errOut, err = runFSBox(t, work, nil, shDevices(), "")
+	if err != nil {
+		t.Fatalf("device writes failed: out=%q stderr=%q err=%v", out, errOut, err)
 	}
 }

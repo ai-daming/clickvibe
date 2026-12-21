@@ -3,11 +3,13 @@ package server
 import (
 	"strings"
 	"testing"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
 func TestPolicyRefreshWhileWaiting(t *testing.T) {
+	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	gate := &gated{fixture: f, state: "pending"}
 	s.hosts["demo"] = gate
@@ -21,6 +23,10 @@ func TestPolicyRefreshWhileWaiting(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	// The pending wait's first retry backs off a positive interval like
+	// every wait; the restarted clock moves to it.
+	real := s.now
+	changed.now = func() time.Time { return real().Add(waitBackoff(1, "checks") + time.Minute) }
 	if got, e := changed.Claim(t.Context()); e != nil || got.Claim != "" || f.merges != 0 {
 		t.Fatal(e, got, f.merges)
 	}
@@ -30,6 +36,7 @@ func TestPolicyRefreshWhileWaiting(t *testing.T) {
 	}
 }
 func TestFailedChecksReturnToLeadAfterRework(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	gate := &gated{fixture: f, state: "failed"}
 	s.hosts["demo"] = gate
@@ -54,6 +61,7 @@ func TestFailedChecksReturnToLeadAfterRework(t *testing.T) {
 	}
 }
 func TestLocalPauseBeforeMergeDoesNotLoseApproval(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, true)
 	j, r := ready(t, s)
 	if e := s.Finish(t.Context(), j.Claim, r); e != nil {

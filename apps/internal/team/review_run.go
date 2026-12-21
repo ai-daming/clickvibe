@@ -1,0 +1,262 @@
+package team
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+// The review entry flows: what a candidate review and an object review run,
+// and how the recorded history turns into one delivery decision through the
+// shared readiness rule. The batch itself — the atomic invitation and the
+// parallel invited sessions — lives in review_batch.go; the record contract
+// and its rendering live in review.go.
+
+// reviewCandidate runs the project checks on the candidate and asks the
+// invited reviewers — the single default reviewer or a roster the Lead
+// organized — to decide independently and in parallel. It returns (result,
+// true) when the job is finished. On failed checks or a changes decision the
+// candidate stays as the next assignment base, so already-integrated work is
+// never replayed.
+func (t *team) reviewCandidate(ctx context.Context, cand, brief string, carry bool, inv []reviewInvite) (protocol.Result, bool, error) {
+	roster := t.resolveReviewers(inv)
+	if len(roster) == 0 {
+		return protocol.Result{}, false, nil
+	}
+	wt, err := t.worktree(ctx, cand, "checks")
+	if err != nil {
+		return protocol.Result{}, false, t.failf(ctx, "review", "worktree: %v", err)
+	}
+	// A pure progress inquiry must not cost a second full review: when the
+	// Lead confirms the new comments need no rework, the standing approval
+	// of the unchanged round is repeated as-is — same candidate, baseline,
+	// issue version, plan, check set and integrated work. The carry never
+	// replaces an invited roster (the review always runs with reviewers
+	// present), never skips an object review, and never publishes over a
+	// history that no longer supports delivery — an invited roster added
+	// after the approval, or a blocker a later object review opened, is
+	// recomputed here and falls through to the full review. Any other
+	// mismatch, a later changes or wait decision, or new work falls through
+	// too; the carried approval never covers a changed round.
+	b := t.binding(cand)
+	carried := false
+	if carry && !roster[0].invited && t.approval != nil && *t.approval == b {
+		msg, rec := t.approvalMsg, *t.approvalRec
+		base, digest := t.bindingContext()
+		pub, reasons := protocol.DeliveryReadiness(t.roundsSnapshot(), cand, base, digest)
+		switch {
+		case t.reviewGapFailed():
+			// A record of this claim — the Lead's design reset above all —
+			// never confirmed its write, so the local history cannot say
+			// what the Server holds: the standing approval is neither
+			// carried nor spent on a fresh round. The refusal keeps the
+			// earlier diagnosis standing and retries nothing; the next
+			// claim reads the Server's records back.
+			t.note("lead", fmt.Sprintf("Not carrying the standing approval of %s: a formal record of this claim could not be written and may or may not be recorded — nothing publishes or carries over an unwritten round. Keep the diagnosis above; the next claim reads the Server's review records back.", short(cand)))
+			return protocol.Result{}, false, nil
+		case len(reasons) > 0:
+			t.note("lead", fmt.Sprintf("Not carrying the standing approval of %s: the recorded review history no longer supports delivery on its own (%s). Running checks and independent review.", short(cand), strings.Join(reasons, "; ")))
+		case pub.Round != rec.Round:
+			t.note("lead", fmt.Sprintf("Not carrying the standing approval of %s: a later recorded conclusion supersedes it. Running checks and independent review.", short(cand)))
+		default:
+			carried = true
+			// Consume the approval before using it: only the fresh comment
+			// gate below may keep it again, and only when the carry itself
+			// is interrupted by new human input. The carried publish repeats
+			// the original approving round's record — the carry adds no new
+			// round.
+			t.mu.Lock()
+			t.approval, t.approvalMsg, t.approvalRec = nil, "", nil
+			t.mu.Unlock()
+			t.note("lead", fmt.Sprintf("Carried the standing approval of %s: %s.", short(cand), msg))
+			t.passed = &b // the round's check results stay exactly as valid as before
+			return t.finishApproval(ctx, wt, cand, rec, false)
+		}
+	}
+	if carry && !carried {
+		t.note("lead", fmt.Sprintf("Nothing to carry for %s: no standing approval matches this candidate, baseline, issue version, plan, check set and integrated review state. Running checks and independent review.", short(cand)))
+	}
+	// A formal review starts: the earlier approval is destroyed here and can
+	// never revive — not when this round's checks fail, not when a reviewer
+	// turn errors, and not over a later changes or wait.
+	t.mu.Lock()
+	t.approval, t.approvalMsg, t.approvalRec = nil, "", nil
+	t.mu.Unlock()
+	// Checks and final verification use the pinned tree. The reviewers can
+	// keep experiments in their own copies without changing that tree.
+	// The same candidate on the same baseline and issue version already
+	// passed these exact checks; repeating them proves nothing new. Any
+	// change to the candidate, the target, the requirements or the check
+	// list makes the stamp mismatch and the checks run again.
+	if t.passed != nil && t.passed.sameWork(b) {
+		t.note("lead", fmt.Sprintf("Checks already passed on candidate %s for the same baseline and issue version; reusing their results.", short(cand)))
+	} else if err := t.checks(ctx, wt); err != nil {
+		t.note("lead", fmt.Sprintf("checks failed on candidate %s: %v", short(cand), err))
+		return protocol.Result{}, false, nil
+	} else {
+		stamp := t.binding(cand)
+		t.passed = &stamp
+	}
+	recs, err := t.runReviewerRoster(ctx, roster, brief, cand, "")
+	if err != nil {
+		return protocol.Result{}, false, err
+	}
+	for _, s := range roster {
+		rec, ok := conclusionOf(recs, s.id)
+		if !ok {
+			continue
+		}
+		t.noteConclusion(ctx, s, rec, cand)
+	}
+	// A roster with no complete-candidate reviewer — only consult and
+	// specialist invitations — never reaches the delivery decision: consult
+	// conclusions never gate, a specialist scope alone cannot publish, and
+	// only the current complete batch can deliver for the first time. The
+	// recorded conclusions stay, the missing reviewer is named to the Lead,
+	// and control returns — a standing approval is never revived over such
+	// a request.
+	if !hasDeliveryReviewer(roster) {
+		t.mu.Lock()
+		gap := t.unrecorded
+		t.mu.Unlock()
+		if gap {
+			t.note("lead", "A conclusion of this review could not be recorded for the next claim; check the review records before relying on it.")
+			return protocol.Result{}, false, nil
+		}
+		t.note("lead", "This review roster organized no complete-candidate reviewer: consult and specialist conclusions are recorded, but no delivery runs from this request — consult never gates and a formal scope alone cannot publish. Request a delivery review (a reviewer without a kind, or no reviewers list) when the complete candidate should be judged for delivery.")
+		return protocol.Result{}, false, nil
+	}
+	return t.decideDelivery(ctx, wt, cand)
+}
+
+// reviewObject organizes a review of one non-code object — a design, a
+// prototype, a report or another archived artifact — without any Git
+// candidate: no commits are fabricated, no checks run, and nothing
+// publishes. The object's content digest is locked once, at the start of
+// the review, and the invitation and every conclusion bind exactly those
+// bytes; a replaced object refuses the conclusion instead of silently
+// rebinding the review.
+func (t *team) reviewObject(ctx context.Context, out operation) (protocol.Result, bool, error) {
+	roster := t.resolveReviewers(out.Reviewers)
+	if len(roster) == 0 {
+		return protocol.Result{}, false, nil
+	}
+	// An object review has no candidate: the sessions run without one, and
+	// the record binds the object digest and the issue version instead. The
+	// digest is resolved once here — the review start — and bound into the
+	// invitation event and every conclusion.
+	recs, err := t.runReviewerRoster(ctx, roster, out.Summary, "", out.Object)
+	if err != nil {
+		return protocol.Result{}, false, err
+	}
+	t.mu.Lock()
+	gap := t.unrecorded
+	t.mu.Unlock()
+	if gap {
+		t.note("lead", "A conclusion of this object review could not be recorded for the next claim; check the review records before relying on it.")
+		return protocol.Result{}, false, nil
+	}
+	for _, s := range roster {
+		rec, ok := conclusionOf(recs, s.id)
+		if !ok {
+			continue
+		}
+		t.noteConclusion(ctx, s, rec, "")
+	}
+	open := protocol.UnresolvedGating(t.roundsSnapshot(), nil)
+	if len(open) > 0 {
+		t.note("lead", fmt.Sprintf("Object review of %s recorded; the history still holds unresolved findings %s — they gate any later delivery until resolved or overturned with basis.", out.Object, protocol.FormatFindings(open)))
+		return protocol.Result{}, false, nil
+	}
+	t.note("lead", fmt.Sprintf("Object review of %s recorded. A partial pass of an object never publishes a candidate; request a delivery review when the complete candidate is ready.", out.Object))
+	return protocol.Result{}, false, nil
+}
+
+// decideDelivery computes the delivery decision from the full recorded
+// history with the shared readiness rule, then publishes through the same
+// gates as before. The review must record its own conclusion: an approval
+// that stands from the claim-time snapshot never delivers, and a consult,
+// specialist or object conclusion alone never publishes. A blocked decision
+// names every reason — a missing or superseded approval, an approval bound
+// to other work, an unmet formal scope, or open formal findings — so the
+// Lead can act without the reviewers staying online.
+func (t *team) decideDelivery(ctx context.Context, wt, cand string) (protocol.Result, bool, error) {
+	if t.reviewGapFailed() {
+		t.note("lead", fmt.Sprintf("Delivery of %s is blocked: a conclusion of this claim could not be recorded, and nothing publishes over an unwritten round. The next claim reads the Server's records and reviews afresh.", short(cand)))
+		return protocol.Result{}, false, nil
+	}
+	rounds := t.roundsSnapshot()
+	base, digest := t.bindingContext()
+	rec, reasons := protocol.DeliveryReadiness(rounds, cand, base, digest)
+	if len(reasons) == 0 {
+		t.mu.Lock()
+		snap := len(t.job.Rounds)
+		t.mu.Unlock()
+		if rec.Round <= snap {
+			reasons = []string{fmt.Sprintf("the approval that stands (round %d) is part of the history this claim received; this review must record its own conclusion before delivering", rec.Round)}
+		}
+	}
+	if len(reasons) > 0 {
+		t.note("lead", fmt.Sprintf("Delivery of %s is blocked: %s. Resolve the blockers — fix, re-review or overturn with evidence — then request review again.", short(cand), strings.Join(reasons, "; ")))
+		return protocol.Result{}, false, nil
+	}
+	return t.finishApproval(ctx, wt, cand, rec, true)
+}
+
+// finishApproval holds the gates every approval passes right before
+// publication, fresh or carried: a fired hard stop precedes everything —
+// a job that reached a breaker pauses for a human decision, and nothing
+// publishes in the turns after it — then the pinned tree still holds the
+// candidate, nothing else is active or unintegrated, and no human comment
+// went unread. The approval travels with its full round record, so the
+// published result carries the approving round's contract. An approval
+// stays standing only when publication was stopped by the very last human
+// input; an approval of a partial round — other work still active or
+// unintegrated — never does, and a carried approval stays consumed unless
+// the same interruption happens.
+func (t *team) finishApproval(ctx context.Context, wt, cand string, rec protocol.Review, freshReview bool) (protocol.Result, bool, error) {
+	if h := t.firedHalt(); h != nil {
+		t.note("lead", fmt.Sprintf("A hard stop has fired (%s); %s is not published. The job pauses for a human decision.", h.detail, short(cand)))
+		return protocol.Result{}, false, nil
+	}
+	summary := rec.Message
+	if err := t.verifyCandidate(wt, cand); err != nil {
+		return protocol.Result{}, false, t.failf(ctx, "review", "candidate changed during review: %v", err)
+	}
+	if t.outstanding() {
+		t.note("lead", fmt.Sprintf("Reviewer approved %s: %s. Other work is active or not integrated. Include it or withdraw it with cv_stop before final review.", short(cand), summary))
+		return protocol.Result{}, false, nil
+	}
+	// Never publish over unseen or edited human input: return control
+	// to the Lead first so the comments are digested before the final
+	// compare-and-swap, avoiding a stale ref after publication. The
+	// gate never marks the comments as read; the next Lead turn does.
+	fresh, err := t.humanUpdated(ctx)
+	if err != nil {
+		if protocol.IsTransient(err) {
+			// The shared wait decision already fired (humanUpdated marks
+			// it); unwinding with the typed error lets the run convert
+			// without recording a failure for an auto-wait.
+			return protocol.Result{}, false, err
+		}
+		return protocol.Result{}, false, t.failf(ctx, "lead", "read comments: %s", protocol.Diagnostic(err.Error()))
+	}
+	if fresh {
+		// Publication stopped on the last input alone: this exact round's
+		// approval may be carried once the Lead has judged the comment. A
+		// carried approval that is interrupted the same way stays standing.
+		ab := t.binding(cand)
+		t.mu.Lock()
+		t.approval, t.approvalMsg, t.approvalRec = &ab, summary, &rec
+		t.mu.Unlock()
+		t.note("lead", "New human comments arrived during review; the candidate was not published. Read them and run cv_review again when ready — carry the standing approval only when they merely asked about progress.")
+		return protocol.Result{}, false, nil
+	}
+	res, err := t.publish(ctx, t.job.Base, cand, rec)
+	if err != nil {
+		return protocol.Result{}, false, err
+	}
+	return res, true, nil
+}

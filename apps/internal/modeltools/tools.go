@@ -145,13 +145,8 @@ func (s Handler) advertise(argv []string, dir, url string) ([]string, []string, 
 	switch filepath.Base(args[0]) {
 	case "claude":
 		for _, d := range s.Definitions {
-			if !strings.HasPrefix(d.Name, "cv_") || len(d.Name) < 4 {
+			if !protocol.ValidToolName(d.Name) {
 				return nil, nil, cleanup, fmt.Errorf("invalid tool name %q", d.Name)
-			}
-			for _, r := range d.Name[3:] {
-				if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_') {
-					return nil, nil, cleanup, fmt.Errorf("invalid tool name %q", d.Name)
-				}
 			}
 		}
 		f, e := os.CreateTemp(dir, "clickvibe-*.json")

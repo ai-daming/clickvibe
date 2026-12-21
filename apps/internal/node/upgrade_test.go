@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -48,7 +50,15 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+// TestRunnerReplacementKeepsTeam runs a real upgrade — the parent runner is
+// replaced while the hidden team process keeps running — and pins the sweep
+// cooperation on top of the replacement contract: the active team's claim
+// directory and team.log survive an aged sweep because its spool lock is
+// held, and once the team is dead and its events are archived the sweep
+// recycles the directory together with its team.log. The parent never
+// touches a shared teams.log anywhere.
 func TestRunnerReplacementKeepsTeam(t *testing.T) {
+	claim := strings.Repeat("ab", 24) // the Server-minted 48-hex format the sweep accepts
 	runtime := t.TempDir()
 	proj := t.TempDir()
 	if e := os.Mkdir(filepath.Join(proj, ".git"), 0700); e != nil {
@@ -64,7 +74,7 @@ func TestRunnerReplacementKeepsTeam(t *testing.T) {
 				w.WriteHeader(204)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(p.Job{Claim: "alive", Issue: p.Issue{ID: "1"}, Project: p.Project{Name: "demo", Path: proj}})
+			_ = json.NewEncoder(w).Encode(p.Job{Claim: claim, Issue: p.Issue{ID: "1"}, Project: p.Project{Name: "demo", Path: proj}})
 			return
 		case "/api/v1/exec/event":
 			var event p.Event
@@ -74,9 +84,15 @@ func TestRunnerReplacementKeepsTeam(t *testing.T) {
 			}
 			if event.ID == "node.start" && event.Role == "runner" && event.Agent == "runner" && event.Kind == "start" {
 				nodeStarts.Add(1)
+				if event.Session != p.RunSession(claim) {
+					t.Errorf("node.start session = %q, want the run's marker %q", event.Session, p.RunSession(claim))
+				}
 			}
 			if event.ID == "node.finish" && event.Role == "runner" && event.Agent == "runner" && event.Kind == "decision" {
 				nodeFinishes.Add(1)
+				if event.Session != p.RunSession(claim) {
+					t.Errorf("node.finish session = %q, want the run's marker %q", event.Session, p.RunSession(claim))
+				}
 			}
 		case "/api/v1/exec/board":
 			posts.Add(1)
@@ -88,7 +104,7 @@ func TestRunnerReplacementKeepsTeam(t *testing.T) {
 		w.Write([]byte("{}"))
 	}))
 	defer srv.Close()
-	cfg := Config{Server: srv.URL, Runtime: runtime, Capacity: 1, PollSeconds: 1, Models: p.Models{Lead: []string{"lead"}, Reviewer: []string{"review"}, Worker: []string{"worker"}}}
+	cfg := Config{Server: srv.URL, Runtime: runtime, Capacity: 1, PollSeconds: 1, SweepAfterSeconds: 1, Models: p.Models{Lead: []string{"lead"}, Reviewer: []string{"review"}, Worker: []string{"worker"}}}
 	path := filepath.Join(runtime, "runner.json")
 	if err := store(path, cfg); err != nil {
 		t.Fatal(err)
@@ -102,8 +118,14 @@ func TestRunnerReplacementKeepsTeam(t *testing.T) {
 	case err := <-serve:
 		t.Fatalf("exited before start: %v", err)
 	case <-ctx.Done():
-		b, _ := os.ReadFile(filepath.Join(runtime, "teams.log"))
+		b, _ := os.ReadFile(filepath.Join(runtime, claim, "team.log"))
 		t.Fatal(string(b), ctx.Err())
+	}
+	// The live team keeps its own team.log; the parent holds no handle on it.
+	teamLog := filepath.Join(runtime, claim, "team.log")
+	before, err := os.ReadFile(teamLog)
+	if err != nil {
+		t.Fatalf("the active team must keep its own team.log: %v", err)
 	}
 	cancel()
 	if e := <-serve; e != nil && !errors.Is(e, context.Canceled) {
@@ -111,6 +133,24 @@ func TestRunnerReplacementKeepsTeam(t *testing.T) {
 	}
 	if e := Serve(t.Context(), cfg, "secret", path, true, nil); e == nil || e.Error() != "no free team slot" {
 		t.Fatalf("new runner lost active count: %v", e)
+	}
+	// An aged sweep must leave the live team — its spool lock is held —
+	// untouched, including its team.log.
+	var notes []string
+	ageDir(t, filepath.Join(runtime, claim), 2*time.Hour)
+	sweepRuntime(cfg, time.Now(), func(msg string) { notes = append(notes, msg) })
+	if _, err := os.Stat(teamLog); err != nil {
+		t.Fatalf("a live team's team.log must never be swept: %v", err)
+	}
+	after, err := os.ReadFile(teamLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatalf("the sweep must not touch an active team's log:\nbefore: %s\nafter: %s", before, after)
+	}
+	if got := failNotes(notes); len(got) != 0 {
+		t.Fatalf("sweeping around a live team must report no failures: %v", got)
 	}
 	if e := os.WriteFile(filepath.Join(runtime, "continue"), nil, 0600); e != nil {
 		t.Fatal(e)
@@ -138,5 +178,19 @@ func TestRunnerReplacementKeepsTeam(t *testing.T) {
 	}
 	if nodeStarts.Load() != 1 || nodeFinishes.Load() != 1 {
 		t.Fatalf("node events over HTTP: start=%d finish=%d", nodeStarts.Load(), nodeFinishes.Load())
+	}
+	// Now the team is dead and its events are archived: the sweep recycles
+	// the claim directory together with its team.log.
+	notes = nil
+	ageDir(t, filepath.Join(runtime, claim), 2*time.Second)
+	sweepRuntime(cfg, time.Now(), func(msg string) { notes = append(notes, msg) })
+	if _, err := os.Stat(filepath.Join(runtime, claim)); !os.IsNotExist(err) {
+		t.Fatalf("the dead team's directory must be recycled, team.log included: %v", err)
+	}
+	if got := failNotes(notes); len(got) != 0 {
+		t.Fatalf("reclamation must be clean: %v", got)
+	}
+	if _, err := os.Stat(filepath.Join(runtime, "teams.log")); !os.IsNotExist(err) {
+		t.Fatalf("no shared teams.log may exist at any point: %v", err)
 	}
 }

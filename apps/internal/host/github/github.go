@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -31,8 +32,9 @@ var (
 // CIState is exactly "pending" (missing or still running) or "failed"
 // (completed unsuccessfully).
 type ciStateError struct {
-	job   string
-	state string // pending or failed
+	job   string   // the primary job the gate judged
+	jobs  []string // every known job of this state, in gate order
+	state string   // pending or failed
 	cause string
 }
 
@@ -42,6 +44,22 @@ func (e *ciStateError) Error() string {
 
 func (e *ciStateError) CIState() string { return e.state }
 
+// CIJob names the required check whose state the gate judged, so a
+// diagnosis that cannot fetch evidence still carries the known job name.
+func (e *ciStateError) CIJob() string { return e.job }
+
+// CIJobs lists every known job of the judged state — all failed required
+// jobs of a failed gate, all pending ones of a pending gate — so a
+// diagnosis names every failing job even when it can only fetch the first.
+// A draft or conflict refusal keeps its merge-state semantics and lists
+// the "merge state" pseudo-job.
+func (e *ciStateError) CIJobs() []string {
+	if len(e.jobs) == 0 {
+		return []string{e.job}
+	}
+	return e.jobs
+}
+
 // failure carries a bounded, single-line, secret-redacted cause for a
 // failed gh or git invocation, named by its lifecycle phase.
 type failure struct {
@@ -50,6 +68,24 @@ type failure struct {
 }
 
 func (f *failure) Error() string { return "github " + f.phase + ": " + f.cause }
+
+// transientFailure is a failure whose cause matches a known rate-limit,
+// outage or short-network wording: a bounded automatic backoff may clear
+// it. Auth, permission, validation and billing refusals never wrap, so
+// they surface immediately instead of blind-waiting.
+type transientFailure struct{ *failure }
+
+func (e *transientFailure) Transient() bool { return true }
+
+// writeAttempted wraps an error raised after the external write command was
+// already issued (a push, a PR create, a merge): the outcome is unknown
+// even when the cause is transient, so callers reconcile by reading the
+// remote back instead of re-driving the step.
+type writeAttemptedError struct{ err error }
+
+func (e *writeAttemptedError) Error() string        { return e.err.Error() }
+func (e *writeAttemptedError) Unwrap() error        { return e.err }
+func (e *writeAttemptedError) WriteAttempted() bool { return true }
 
 var (
 	tokenPattern = regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{16,}`)
@@ -61,9 +97,26 @@ var (
 	maxCauseChars = 200
 )
 
+// markWrite wraps an error raised after this call already issued a write
+// command: the outcome is unknown however the error reads — transient,
+// permanent, a lost read-back or an unparsable receipt — so the caller
+// reconciles by reading the remote back instead of re-driving the step.
+func markWrite(err error) error {
+	if protocol.WriteWasAttempted(err) {
+		return err
+	}
+	return &writeAttemptedError{err}
+}
+
 // newFailure builds the bounded cause from the meaningful stderr text,
-// never from a bare exit status.
+// never from a bare exit status. The transient classification reads the
+// whole stderr and the error text as ONE combined judgment before any
+// redaction or bounding — never two judgments merged with || — so a
+// deterministic refusal printed by either side outranks a retryable
+// fragment printed by the other. The kept cause itself stays the single
+// bounded, redacted last meaningful line.
 func newFailure(phase string, err error, stderr string) error {
+	transient := protocol.TransientWording(stderr + "\n" + errString(err))
 	cause := lastMeaningful(stderr)
 	if cause == "" {
 		cause = lastMeaningful(errString(err))
@@ -75,7 +128,11 @@ func newFailure(phase string, err error, stderr string) error {
 	if len(cause) > maxCauseChars {
 		cause = cause[:maxCauseChars] + "…"
 	}
-	return &failure{phase: phase, cause: cause}
+	f := &failure{phase: phase, cause: cause}
+	if transient {
+		return &transientFailure{f}
+	}
+	return f
 }
 
 // lastMeaningful returns the last non-empty line that is not a bare
@@ -247,9 +304,12 @@ func (h *Host) run(ctx context.Context, phase, dir, name string, args ...string)
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
-	if err := cmd.Run(); err != nil {
+	start := time.Now()
+	err := cmd.Run()
+	obs.External(ctx, phase, h.project.Name, start, err)
+	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
-			return "", &failure{phase: phase, cause: "command timed out"}
+			return "", &transientFailure{&failure{phase: phase, cause: "command timed out"}}
 		}
 		return "", newFailure(phase, err, errb.String())
 	}
@@ -317,6 +377,34 @@ func issueNumber(id string) (string, error) {
 		return "", &failure{phase: "get issue", cause: "issue id must be a positive number"}
 	}
 	return strconv.Itoa(n), nil
+}
+
+// UpdateBody edits an issue's title and body on GitHub. Only the Server, as
+// the single writer of confirmed body corrections, calls it. The read-back
+// is the receipt: an edit whose effect is visible counts as done even when
+// the CLI return was lost, and an unresolved outcome is an error for the
+// caller to reconcile — never a second write.
+func (h *Host) UpdateBody(ctx context.Context, id, title, body string) (protocol.Issue, error) {
+	num, err := issueNumber(id)
+	if err != nil {
+		return protocol.Issue{}, err
+	}
+	_, werr := h.gh(ctx, "edit issue", "issue", "edit", num, "--repo", h.project.Repo, "--title", title, "--body", body)
+	fresh, rerr := h.Get(ctx, id)
+	if rerr != nil {
+		if werr == nil {
+			return protocol.Issue{}, &failure{phase: "edit issue", cause: "write accepted but read-back failed: " + errString(rerr)}
+		}
+		return protocol.Issue{}, werr
+	}
+	if werr != nil && !bodyMatches(fresh, title, body) {
+		return protocol.Issue{}, werr
+	}
+	return fresh, nil
+}
+
+func bodyMatches(got protocol.Issue, title, body string) bool {
+	return strings.TrimSpace(got.Title) == strings.TrimSpace(title) && strings.TrimSpace(got.Body) == strings.TrimSpace(body)
 }
 
 // issueRefPattern matches "#7" but not "#17" or "#70".
@@ -509,25 +597,38 @@ func (h *Host) Publish(ctx context.Context, issue protocol.Issue, branch, head, 
 	if err != nil {
 		return protocol.PR{}, err
 	}
+	// wrote stays false until a write command is actually issued; from that
+	// moment every failure of this call — a later read, a lost receipt, an
+	// unparsable read-back — reports an attempted write, so the caller
+	// reconciles instead of re-driving the step.
+	wrote := false
 	if remote != head {
 		// Plain push only: git rejects a moved branch (non-fast-forward)
 		// on its own; we never pass force flags.
 		// Push the exact head object into the branch ref; never the mutable
 		// branch name as source.
 		if _, err := h.git(ctx, "push branch", "push", "origin", head+":refs/heads/"+branch); err != nil {
-			return protocol.PR{}, err
+			return protocol.PR{}, markWrite(err)
 		}
+		wrote = true
 	}
 
 	existing, err := h.lookupPR(ctx, issue.ID, branch)
 	if err != nil {
+		if wrote {
+			return protocol.PR{}, markWrite(err)
+		}
 		return protocol.PR{}, err
 	}
 	if existing.Number != 0 {
 		if existing.State == "MERGED" {
 			return existing.toPR(), nil
 		}
-		return h.readBackPR(ctx, existing.Number, branch, head, base, issue.ID)
+		pr, err := h.readBackPR(ctx, existing.Number, branch, head, base, issue.ID)
+		if err != nil && wrote {
+			return protocol.PR{}, markWrite(err)
+		}
+		return pr, err
 	}
 
 	// The body only references the issue. The summary may carry auto-close
@@ -539,13 +640,17 @@ func (h *Host) Publish(ctx context.Context, issue protocol.Issue, branch, head, 
 		"--head", branch, "--base", h.project.Base,
 		"--title", issue.Title, "--body", body)
 	if err != nil {
-		return protocol.PR{}, err
+		return protocol.PR{}, markWrite(err)
 	}
 	num := prNumberFromURL(out)
 	if num == 0 {
-		return protocol.PR{}, &failure{phase: "create pr", cause: "create did not return a PR URL to read back"}
+		return protocol.PR{}, markWrite(&failure{phase: "create pr", cause: "create did not return a PR URL to read back"})
 	}
-	return h.readBackPR(ctx, num, branch, head, base, issue.ID)
+	pr, err := h.readBackPR(ctx, num, branch, head, base, issue.ID)
+	if err != nil {
+		return protocol.PR{}, markWrite(err)
+	}
+	return pr, nil
 }
 
 var prURLNum = regexp.MustCompile(`/pull/(\d+)`)
@@ -686,14 +791,16 @@ func (h *Host) RecordReview(ctx context.Context, pr protocol.PR, v protocol.Revi
 		if cerr == nil && confirmed {
 			return nil
 		}
-		return err
+		return markWrite(err)
 	}
 	confirmed, err := h.ReviewRecorded(ctx, pr, v)
 	if err != nil {
-		return err
+		// The comment write landed; the outcome is only unknown until the
+		// caller reconciles by reading the comments back.
+		return markWrite(err)
 	}
 	if !confirmed {
-		return &failure{phase: "record review", cause: "comment not found after write"}
+		return markWrite(&failure{phase: "record review", cause: "comment not found after write"})
 	}
 	return nil
 }
@@ -800,33 +907,38 @@ func (h *Host) Merge(ctx context.Context, pr protocol.PR) error {
 	if _, err := h.gh(ctx, "merge pr",
 		"pr", "merge", pr.ID, "--repo", h.project.Repo,
 		"--merge", "--match-head-commit", pr.Head); err != nil {
-		return err
+		return markWrite(err)
 	}
 	out, err = h.gh(ctx, "verify merge",
 		"pr", "view", pr.ID, "--repo", h.project.Repo,
 		"--json", "state")
 	if err != nil {
-		return err
+		// The merge command itself already ran: however this read-back
+		// failure reads, the outcome is unknown until reconciled.
+		return markWrite(err)
 	}
 	var readBack struct {
 		State string `json:"state"`
 	}
 	if err := json.Unmarshal([]byte(out), &readBack); err != nil {
-		return &failure{phase: "verify merge", cause: "unparsable merge read back"}
+		return markWrite(&failure{phase: "verify merge", cause: "unparsable merge read back"})
 	}
 	if readBack.State != "MERGED" {
-		return &failure{phase: "verify merge", cause: "merge command succeeded but the PR is not merged"}
+		return markWrite(&failure{phase: "verify merge", cause: "merge command succeeded but the PR is not merged"})
 	}
 	return nil
 }
 
 // checkRequiredCI examines every rollup entry of a required job; a single
 // failed or still-running entry blocks the merge even when another entry
-// of the same name already succeeded.
+// of the same name already succeeded. The refusal lists every job it
+// judged: all failed required jobs of a failed gate, every pending one
+// (unreported before still running) of a pending gate.
 func (h *Host) checkRequiredCI(rollup []ghCheck) error {
+	var failed, missing, running []string
+required:
 	for _, required := range h.project.RequiredCI {
-		found := false
-		worst := "ok"
+		found, pending := false, false
 		for _, c := range rollup {
 			if c.checkName() != required {
 				continue
@@ -834,38 +946,58 @@ func (h *Host) checkRequiredCI(rollup []ghCheck) error {
 			found = true
 			switch c.verdict() {
 			case "failed":
-				return &ciStateError{job: required, state: "failed", cause: "completed unsuccessfully"}
+				failed = append(failed, required)
+				continue required
 			case "pending":
-				worst = "pending"
+				pending = true
 			}
 		}
 		if !found {
-			return &ciStateError{job: required, state: "pending", cause: "is not reported by GitHub"}
+			missing = append(missing, required)
+		} else if pending {
+			running = append(running, required)
 		}
-		if worst == "pending" {
-			return &ciStateError{job: required, state: "pending", cause: "is still running"}
-		}
+	}
+	switch {
+	case len(failed) > 0:
+		return &ciStateError{job: failed[0], jobs: failed, state: "failed", cause: "completed unsuccessfully"}
+	case len(missing) > 0:
+		jobs := append(append([]string(nil), missing...), running...)
+		return &ciStateError{job: missing[0], jobs: jobs, state: "pending", cause: "is not reported by GitHub"}
+	case len(running) > 0:
+		return &ciStateError{job: running[0], jobs: running, state: "pending", cause: "is still running"}
 	}
 	return nil
 }
 
 // Close closes the issue and reads the state back. It is a single attempt;
-// the caller decides on retries.
+// the caller decides on retries. Every failure raised after the close
+// command was issued reports an attempted write, whatever its cause.
 func (h *Host) Close(ctx context.Context, id string) error {
 	num, err := issueNumber(id)
 	if err != nil {
 		return &failure{phase: "close issue", cause: "issue id must be a positive number"}
 	}
 	if _, err := h.gh(ctx, "close issue", "issue", "close", num, "--repo", h.project.Repo); err != nil {
-		return err
+		return markWrite(err)
 	}
 	out, err := h.gh(ctx, "verify close",
 		"issue", "view", num, "--repo", h.project.Repo, "--json", "state")
 	if err != nil {
-		return err
+		return markWrite(err)
 	}
-	if !strings.Contains(out, `"CLOSED"`) {
-		return &failure{phase: "verify close", cause: "close command succeeded but the issue is not closed"}
+	// The receipt is the state field of the JSON, parsed — never a
+	// substring: a payload mentioning "CLOSED" in another field is not a
+	// closed issue, and an unparsable receipt stays an unknown outcome for
+	// reconciliation.
+	var readBack struct {
+		State string `json:"state"`
+	}
+	if err := json.Unmarshal([]byte(out), &readBack); err != nil {
+		return markWrite(&failure{phase: "verify close", cause: "unparsable close read back"})
+	}
+	if readBack.State != "CLOSED" {
+		return markWrite(&failure{phase: "verify close", cause: "close command succeeded but the issue is not closed"})
 	}
 	return nil
 }

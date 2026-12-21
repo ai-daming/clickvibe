@@ -7,18 +7,39 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
 //go:embed console.html
 var consoleHTML []byte
+
+//go:embed console.css
+var consoleCSS []byte
+
+//go:embed console.js
+var consoleJS []byte
+
+//go:embed snapshot.js
+var snapshotJS []byte
+
+//go:embed collaboration.js
+var collaborationJS []byte
+
+//go:embed status.js
+var statusJS []byte
+
+//go:embed storage.js
+var storageJS []byte
 
 const (
 	sidCookie = "cv_intake_sid"
@@ -31,7 +52,8 @@ const (
 // New builds the standalone intake handler mounted at the parent server's
 // root. The parent performs Bearer/Basic authentication on everything except
 // /feishu/webhook, whose verification token this package checks itself.
-func New(desk protocol.Desk, cfg Config) (http.Handler, error) {
+func New(desk protocol.Desk, cfg Config) (*Handler, error) {
+	cfg.health = newChannelHealth(cfg)
 	eng, err := newEngine(desk, cfg)
 	if err != nil {
 		return nil, err
@@ -43,6 +65,12 @@ func New(desk protocol.Desk, cfg Config) (http.Handler, error) {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", h.console)
+	mux.HandleFunc("GET /console.css", h.asset("text/css; charset=utf-8", consoleCSS))
+	mux.HandleFunc("GET /console.js", h.asset("text/javascript; charset=utf-8", consoleJS))
+	mux.HandleFunc("GET /snapshot.js", h.asset("text/javascript; charset=utf-8", snapshotJS))
+	mux.HandleFunc("GET /collaboration.js", h.asset("text/javascript; charset=utf-8", collaborationJS))
+	mux.HandleFunc("GET /status.js", h.asset("text/javascript; charset=utf-8", statusJS))
+	mux.HandleFunc("GET /storage.js", h.asset("text/javascript; charset=utf-8", storageJS))
 	mux.HandleFunc("GET /api/projects", h.api(h.projects))
 	mux.HandleFunc("GET /api/items", h.api(h.items))
 	mux.HandleFunc("GET /api/conversations", h.api(h.conversations))
@@ -51,21 +79,25 @@ func New(desk protocol.Desk, cfg Config) (http.Handler, error) {
 	mux.HandleFunc("POST /api/conversations/talk", h.api(h.talk))
 	mux.HandleFunc("POST /api/conversations/confirm", h.api(h.confirm))
 	mux.HandleFunc("GET /api/issues/discussion", h.api(h.discussion))
+	mux.HandleFunc("POST /api/issues/body", h.api(h.bodyDecision))
 	mux.HandleFunc("POST /api/actions", h.api(h.actions))
 	mux.HandleFunc("GET /api/logs", h.api(h.logs))
 	mux.HandleFunc("GET /api/logs/export", h.api(h.logsExport))
+	mux.HandleFunc("POST /api/logs/artifact/pin", h.api(h.artifactPin))
 	mux.HandleFunc("GET /api/posts", h.api(h.posts))
 	mux.HandleFunc("POST /feishu/webhook", h.feishuWebhook)
 	mux.HandleFunc("GET /feishu/webhook", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", "POST")
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "webhook 仅接受 POST"})
 	})
-	return limitBody(mux), nil
+	h.Handler = limitBody(mux)
+	return h, nil
 }
 
 // Handler serves the Web console and the Feishu webhook on shared engine
 // state.
 type Handler struct {
+	http.Handler
 	eng    *Engine
 	cfg    Config
 	feishu *feishuHub // nil when the Feishu channel is disabled
@@ -84,12 +116,25 @@ func limitBody(next http.Handler) http.Handler {
 	})
 }
 
-// console serves the embedded single-page console.
+// console serves the embedded single-page console. Its stylesheet and
+// scripts are embedded assets served beside it, so no page grows into one
+// unmaintainable file.
 func (h *Handler) console(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Write(consoleHTML)
+}
+
+// asset serves one embedded console asset. The console hot-upgrades with the
+// server, so assets reload on every navigation and are never sniffed.
+func (h *Handler) asset(contentType string, b []byte) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Write(b)
+	}
 }
 
 // api wraps an authenticated-by-parent API endpoint: it resolves the caller's
@@ -191,6 +236,46 @@ func sameSiteOK(r *http.Request) bool {
 	return true
 }
 
+// artifactPinner is the small desk capability the pin action delegates
+// to: the Server implements it; other Desk implementers simply do not.
+type artifactPinner interface {
+	PinArtifact(project, issue, digest string) error
+}
+
+// artifactPin marks one artifact digest for explicit long-term keep. The
+// action rides the same authenticated, same-site, JSON contract as every
+// other state-changing endpoint; the console posts {}. Each artifact
+// state answers distinctly: success 200, gone 410, a damaged archive 500,
+// an unknown digest 404 — each with one bounded, redacted reason.
+func (h *Handler) artifactPin(w http.ResponseWriter, r *http.Request, _ string) {
+	pin, ok := h.eng.desk.(artifactPinner)
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "此部署不支持长期保留标记"})
+		return
+	}
+	q := r.URL.Query()
+	digest := q.Get("digest")
+	if len(digest) != 64 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "无效的成果摘要"})
+		return
+	}
+	if _, err := hex.DecodeString(digest); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "无效的成果摘要"})
+		return
+	}
+	err := pin.PinArtifact(q.Get("project"), q.Get("issue"), digest)
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	case errors.Is(err, os.ErrNotExist):
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到该成果"})
+	case errors.Is(err, protocol.ErrArtifactGone):
+		writeJSON(w, http.StatusGone, map[string]string{"error": "成果已过期"})
+	default:
+		writeErr(w, err)
+	}
+}
+
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -206,7 +291,7 @@ func writeErr(w http.ResponseWriter, err error) {
 	if pe, ok := err.(*phaseErr); ok && pe.Status > 0 {
 		status = pe.Status
 	}
-	writeJSON(w, status, map[string]string{"error": errMessage(err, nil)})
+	writeJSON(w, status, map[string]string{"error": redact(obs.HTTPError(w, err.Error()), nil)})
 }
 
 func decodeJSON(r *http.Request, v any) error {
@@ -361,6 +446,39 @@ type actionRequest struct {
 	Head           string `json:"head"`
 }
 
+// bodyDecision is the explicit Web entry for the original proposer's body
+// proposal decision. Identity comes from the authenticated session, never
+// from the request body. Accept must be explicit: a request that does not
+// clearly say accept or reject is refused, never defaulted.
+type bodyDecisionRequest struct {
+	Project string `json:"project"`
+	Issue   string `json:"issue"`
+	Accept  *bool  `json:"accept"`
+	// Digest is the proposal token the user saw; it binds the decision to
+	// that exact proposal.
+	Digest string `json:"digest"`
+	Text   string `json:"text"`
+}
+
+func (h *Handler) bodyDecision(w http.ResponseWriter, r *http.Request, user string) {
+	var req bodyDecisionRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	if req.Accept == nil {
+		writeErr(w, failStatus(400, "body", "缺少明确的接受或拒绝"))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), h.eng.cfg.timeout()+10*time.Second)
+	defer cancel()
+	if err := h.eng.DecideBody(ctx, user, req.Project, req.Issue, *req.Accept, strings.TrimSpace(req.Digest), req.Text); err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
 // actions performs one desk action. Approve requires the head the user saw
 // to still be the desk's actual candidate head; any mismatch is rejected
 // before desk.Act runs.
@@ -395,21 +513,24 @@ func (h *Handler) actions(w http.ResponseWriter, r *http.Request, _ string) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-func byProfile(events []protocol.Event, id string) []protocol.Event {
-	if id == "" {
-		return events
+// logQuery parses the two log endpoints' shared filter (protocol.ParseLogQuery).
+// An invalid since or limit is a client error: one bounded 400 diagnostic
+// that names the parameter without echoing the raw input.
+func logQuery(r *http.Request) (protocol.LogQuery, error) {
+	q, err := protocol.ParseLogQuery(r.URL.Query())
+	if err != nil {
+		return q, failStatus(http.StatusBadRequest, "logs", "%v", err)
 	}
-	out := []protocol.Event{}
-	for _, row := range events {
-		if row.Profile != nil && row.Profile.ID == id {
-			out = append(out, row)
-		}
-	}
-	return out
+	return q, nil
 }
+
 func (h *Handler) logs(w http.ResponseWriter, r *http.Request, _ string) {
-	q := r.URL.Query()
-	events, err := h.eng.desk.Logs(r.Context(), q.Get("project"), q.Get("issue"))
+	q, err := logQuery(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	events, err := h.eng.desk.LogsQuery(r.Context(), q)
 	if err != nil {
 		writeErr(w, causef("desk", nil, err))
 		return
@@ -417,13 +538,18 @@ func (h *Handler) logs(w http.ResponseWriter, r *http.Request, _ string) {
 	if events == nil {
 		events = []protocol.Event{}
 	}
-	writeJSON(w, 200, map[string]any{"events": byProfile(events, q.Get("profile"))})
+	writeJSON(w, 200, map[string]any{"events": events})
 }
 
-// logsExport streams the same filtered log as NDJSON for download.
+// logsExport streams the same filtered log as NDJSON for download: the
+// exact /api/logs selection, one event per line.
 func (h *Handler) logsExport(w http.ResponseWriter, r *http.Request, _ string) {
-	q := r.URL.Query()
-	events, err := h.eng.desk.Logs(r.Context(), q.Get("project"), q.Get("issue"))
+	q, err := logQuery(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	events, err := h.eng.desk.LogsQuery(r.Context(), q)
 	if err != nil {
 		writeErr(w, causef("desk", nil, err))
 		return
@@ -433,8 +559,8 @@ func (h *Handler) logsExport(w http.ResponseWriter, r *http.Request, _ string) {
 	w.Header().Set("Cache-Control", "no-store")
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
-	for _, e := range byProfile(events, q.Get("profile")) {
-		_ = enc.Encode(&e)
+	for i := range events {
+		_ = enc.Encode(&events[i])
 	}
 }
 

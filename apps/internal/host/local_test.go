@@ -151,6 +151,32 @@ func TestLocalIssueLifecycle(t *testing.T) {
 		t.Fatal("Get of an unknown issue succeeded, want an error")
 	}
 
+	editor, ok := h.(protocol.BodyEditor)
+	if !ok {
+		t.Fatal("the local host must edit issue bodies")
+	}
+	_, err = editor.UpdateBody(ctx, created.ID, "Fix the login bug", "## Acceptance Criteria\n- [ ] no timeout on Safari")
+	if err != nil {
+		t.Fatalf("UpdateBody: %v", err)
+	}
+	got, err = h.Get(ctx, created.ID)
+	if err != nil || got.Title != "Fix the login bug" || got.Body != "## Acceptance Criteria\n- [ ] no timeout on Safari" {
+		t.Fatalf("Get after UpdateBody = %+v, %v", got, err)
+	}
+
+	// The create-time request marker survives the correction: replaying the
+	// original create request still resolves to the same single issue.
+	again, err = h.Create(ctx, "Fix the login bug", "steps: reproduce, then fix", "req-1")
+	if err != nil || again.ID != created.ID {
+		t.Fatalf("idempotency marker lost after the edit: %+v %v", again, err)
+	}
+	if list, err := h.List(ctx); err != nil || len(list) != 1 {
+		t.Fatalf("the edit must not duplicate the issue: %+v %v", list, err)
+	}
+	if _, err := editor.UpdateBody(ctx, "no-such-issue", "t", "b"); err == nil {
+		t.Fatal("UpdateBody of an unknown issue must fail")
+	}
+
 	if err := h.Close(ctx, created.ID); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -316,7 +342,7 @@ func TestLocalInterleavedProjects(t *testing.T) {
 // the merge is a fast-forward, the worktree stays clean, the issue stays
 // open after merge, and the recorded PR reads back as merged.
 func TestLocalPublishReviewMergeClose(t *testing.T) {
-	p, dataDir := newLocalProject(t, nil)
+	p, dataDir := newLocalProject(t, [][]string{{"touch", "clickvibe-ran-checks"}})
 	h := openHost(t, p, dataDir)
 	ctx := context.Background()
 
@@ -373,6 +399,20 @@ func TestLocalPublishReviewMergeClose(t *testing.T) {
 		t.Fatalf("feedback count after replay = %d, want exactly 1", n)
 	}
 
+	// A dirty target must prevent the fast-forward. Once clean, no Worker checks run here.
+	gitRunT(t, p.Path, "switch", "main")
+	if err := os.WriteFile(filepath.Join(p.Path, "scratch.txt"), []byte("wip"), 0o644); err != nil {
+		t.Fatalf("dirty the worktree: %v", err)
+	}
+	if err := h.Merge(context.Background(), pr); err == nil {
+		t.Fatal("Merge on a dirty worktree succeeded, want an error")
+	}
+	if tip := gitRevParse(t, p.Path, "refs/heads/main"); tip != base {
+		t.Fatalf("main tip after refused merge = %s, want %s", tip, base)
+	}
+	if err := os.Remove(filepath.Join(p.Path, "scratch.txt")); err != nil {
+		t.Fatal(err)
+	}
 	if err := h.Merge(ctx, pr); err != nil {
 		t.Fatalf("Merge: %v", err)
 	}
@@ -380,12 +420,30 @@ func TestLocalPublishReviewMergeClose(t *testing.T) {
 	if tip := gitRevParse(t, p.Path, "refs/heads/main"); tip != head {
 		t.Fatalf("main tip after merge = %s, want the candidate %s", tip, head)
 	}
+	if _, err := os.Stat(filepath.Join(p.Path, "clickvibe-ran-checks")); err == nil {
+		t.Fatal("project check was executed in the project worktree")
+	}
+	if out := gitRunT(t, p.Path, "ls-tree", "--name-only", "refs/heads/main"); strings.Contains(out, "clickvibe-ran-checks") {
+		t.Fatal("project check left a marker in the merged tree")
+	}
+
 	if status := gitRunT(t, p.Path, "status", "--porcelain"); status != "" {
 		t.Fatalf("worktree is dirty after merge: %q", status)
 	}
 	merged := mustLookup(t, h, ctx, issue.ID, branch)
 	if !merged.Merged || merged.Closed {
 		t.Fatalf("PR after merge = %+v, want merged and not closed", merged)
+	}
+
+	before := reviewBranchCommits(t, p.Path)
+	if err := h.Merge(ctx, pr); err != nil {
+		t.Fatalf("replayed Merge of a recorded merged PR: %v", err)
+	}
+	if after := reviewBranchCommits(t, p.Path); after != before {
+		t.Fatalf("replayed Merge wrote review commits (%s -> %s), want none", before, after)
+	}
+	if tip := gitRevParse(t, p.Path, "refs/heads/main"); tip != pr.Head {
+		t.Fatalf("main tip after replayed merge = %s, want %s", tip, pr.Head)
 	}
 
 	// Merge only merges and records the PR; closing the issue is separate.
@@ -487,14 +545,6 @@ func TestLocalReviewRecorded(t *testing.T) {
 	if n := countFeedback(t, p, pr); n != 2 {
 		t.Fatalf("feedback count = %d, want approve and changes only", n)
 	}
-}
-
-// TestLocalWaitReviewDedupes records a wait review as a comment and proves
-// the replay is deduped through ReviewRecorded.
-func TestLocalWaitReviewDedupes(t *testing.T) {
-	p, dataDir := newLocalProject(t, nil)
-	h, _, pr, _ := publishOnly(t, p, dataDir)
-	ctx := context.Background()
 	wait := protocol.Review{Decision: "wait", Message: "need perf numbers", Head: pr.Head, Base: pr.Base, Digest: "w1"}
 	if err := h.RecordReview(ctx, pr, wait); err != nil {
 		t.Fatalf("RecordReview(wait): %v", err)
@@ -502,7 +552,7 @@ func TestLocalWaitReviewDedupes(t *testing.T) {
 	recorder := h.(interface {
 		ReviewRecorded(context.Context, protocol.PR, protocol.Review) (bool, error)
 	})
-	recorded, err := recorder.ReviewRecorded(ctx, pr, wait)
+	recorded, err = recorder.ReviewRecorded(ctx, pr, wait)
 	if err != nil || !recorded {
 		t.Fatalf("ReviewRecorded(wait) = %v, %v; want true", recorded, err)
 	}
@@ -514,74 +564,33 @@ func TestLocalWaitReviewDedupes(t *testing.T) {
 	}
 }
 
-// TestLocalMergeGuards pins the approval bindings: a moved candidate, an
-// advanced baseline and a dirty worktree each refuse the merge and leave the
-// baseline unchanged. The server never executes project checks; a marker
-// command configured as a check must leave no trace.
+// Neither side of the reviewed commit pair can move before the merge.
 func TestLocalMergeGuards(t *testing.T) {
-	t.Run("head moved after review", func(t *testing.T) {
-		p, dataDir := newLocalProject(t, nil)
-		h, issue, pr, base := publishApproved(t, p, dataDir)
-		ctx := context.Background()
-		commitOnBranch(t, p.Path, pr.Branch, "extra.txt", "late change")
-		if err := h.Merge(ctx, pr); err == nil {
-			t.Fatal("Merge of a moved candidate succeeded, want an error")
-		}
-		if tip := gitRevParse(t, p.Path, "refs/heads/main"); tip != base {
-			t.Fatalf("main tip after refused merge = %s, want %s", tip, base)
-		}
-		if got := mustLookup(t, h, ctx, issue.ID, pr.Branch); got.Merged {
-			t.Fatalf("PR after refused merge = %+v, want not merged", got)
-		}
-	})
-
-	t.Run("baseline advanced after review", func(t *testing.T) {
-		p, dataDir := newLocalProject(t, nil)
-		h, _, pr, base := publishApproved(t, p, dataDir)
-		gitRunT(t, p.Path, "switch", "main")
-		gitRunT(t, p.Path, "commit", "--allow-empty", "-m", "unrelated advance")
-		if err := h.Merge(context.Background(), pr); err == nil {
-			t.Fatal("Merge onto an advanced baseline succeeded, want an error")
-		} else if !errors.Is(err, protocol.ErrBaseChanged) {
-			t.Fatal("expected branch advance", err)
-		}
-		if tip := gitRevParse(t, p.Path, "refs/heads/main"); tip == base {
-			t.Fatal("main did not advance, fixture is broken")
-		}
-	})
-
-	t.Run("dirty worktree", func(t *testing.T) {
-		p, dataDir := newLocalProject(t, nil)
-		h, _, pr, base := publishApproved(t, p, dataDir)
-		gitRunT(t, p.Path, "switch", "main")
-		if err := os.WriteFile(filepath.Join(p.Path, "scratch.txt"), []byte("wip"), 0o644); err != nil {
-			t.Fatalf("dirty the worktree: %v", err)
-		}
-		if err := h.Merge(context.Background(), pr); err == nil {
-			t.Fatal("Merge on a dirty worktree succeeded, want an error")
-		}
-		if tip := gitRevParse(t, p.Path, "refs/heads/main"); tip != base {
-			t.Fatalf("main tip after refused merge = %s, want %s", tip, base)
-		}
-	})
-
-	// The server must not execute project checks: the Worker ran them. A
-	// marker command configured as a check must run nowhere and the merge
-	// must still proceed.
-	t.Run("server does not run checks", func(t *testing.T) {
-		p, dataDir := newLocalProject(t, [][]string{{"touch", "clickvibe-ran-checks"}})
-		h, _, pr, _ := publishApproved(t, p, dataDir)
-		gitRunT(t, p.Path, "switch", "main")
-		if err := h.Merge(context.Background(), pr); err != nil {
-			t.Fatalf("Merge: %v", err)
-		}
-		if _, err := os.Stat(filepath.Join(p.Path, "clickvibe-ran-checks")); err == nil {
-			t.Fatal("project check was executed in the project worktree")
-		}
-		if out := gitRunT(t, p.Path, "ls-tree", "--name-only", "refs/heads/main"); strings.Contains(out, "clickvibe-ran-checks") {
-			t.Fatal("project check left a marker in the merged tree")
-		}
-	})
+	p, dataDir := newLocalProject(t, nil)
+	h, issue, pr, base := publishApproved(t, p, dataDir)
+	ctx := t.Context()
+	commitOnBranch(t, p.Path, pr.Branch, "extra.txt", "late change")
+	if err := h.Merge(ctx, pr); err == nil {
+		t.Fatal("Merge of a moved candidate succeeded, want an error")
+	}
+	if tip := gitRevParse(t, p.Path, "refs/heads/main"); tip != base {
+		t.Fatalf("main tip after refused merge = %s, want %s", tip, base)
+	}
+	if got := mustLookup(t, h, ctx, issue.ID, pr.Branch); got.Merged {
+		t.Fatalf("PR after refused merge = %+v, want not merged", got)
+	}
+	// Restore the candidate before independently advancing the target.
+	gitRunT(t, p.Path, "switch", "main")
+	gitRunT(t, p.Path, "update-ref", "refs/heads/"+pr.Branch, pr.Head)
+	gitRunT(t, p.Path, "commit", "--allow-empty", "-m", "unrelated advance")
+	if err := h.Merge(context.Background(), pr); err == nil {
+		t.Fatal("Merge onto an advanced baseline succeeded, want an error")
+	} else if !errors.Is(err, protocol.ErrBaseChanged) {
+		t.Fatal("expected branch advance", err)
+	}
+	if tip := gitRevParse(t, p.Path, "refs/heads/main"); tip == base {
+		t.Fatal("main did not advance, fixture is broken")
+	}
 }
 
 // TestLocalMergeRetroactiveRecord covers the lost merge-record path: Git
@@ -629,208 +638,86 @@ func reviewBranchCommits(t *testing.T, repo string) string {
 	return gitRunT(t, repo, "rev-list", "--count", "refs/heads/gitmsg/review")
 }
 
-// TestLocalMergeRefusesForeignPR pins the identity gate: before any Git
-// write, Merge reads the recorded pull request back from the review branch
-// and refuses an unknown ID, a wrong branch, a wrong head, a wrong baseline,
-// a closed PR, and a record of another candidate.
-func TestLocalMergeRefusesForeignPR(t *testing.T) {
-	ctx := context.Background()
-
-	t.Run("unknown id", func(t *testing.T) {
-		p, dataDir := newLocalProject(t, nil)
-		h, _, pr, base := publishApproved(t, p, dataDir)
-		forged := pr
-		forged.ID = fakeID()
-		if err := h.Merge(ctx, forged); err == nil {
-			t.Fatal("Merge accepted an unknown PR ID")
+// Reuse the same published candidate. Verify the absence of side effects
+// after each refusal, then close the record and check all three write paths.
+func TestLocalCandidateGuards(t *testing.T) {
+	ctx := t.Context()
+	p, dir := newLocalProject(t, nil)
+	h, issue, pr, base := publishOnly(t, p, dir)
+	v := protocol.Review{Decision: "approve", Message: "ok", Head: pr.Head, Base: base}
+	for _, b := range []string{"", fakeID()} {
+		if _, err := h.Publish(ctx, issue, pr.Branch, pr.Head, b, "s"); err == nil {
+			t.Fatalf("publish accepted base %q", b)
 		}
-		if tip := gitRevParse(t, p.Path, "refs/heads/main"); tip != base {
-			t.Fatalf("main moved to %s despite the refusal, want %s", tip, base)
-		}
-	})
-
-	t.Run("wrong branch", func(t *testing.T) {
-		p, dataDir := newLocalProject(t, nil)
-		h, _, pr, base := publishApproved(t, p, dataDir)
-		forged := pr
-		forged.Branch = "worker/other"
-		if err := h.Merge(ctx, forged); err == nil {
-			t.Fatal("Merge accepted a PR claiming another branch")
-		}
-		if tip := gitRevParse(t, p.Path, "refs/heads/main"); tip != base {
-			t.Fatalf("main moved to %s despite the refusal, want %s", tip, base)
-		}
-	})
-
-	t.Run("wrong head", func(t *testing.T) {
-		p, dataDir := newLocalProject(t, nil)
-		h, _, pr, base := publishApproved(t, p, dataDir)
-		other := commitOnBranch(t, p.Path, "worker/other", "other.txt", "other")
-		forged := pr
-		forged.Head = other
-		if err := h.Merge(ctx, forged); err == nil {
-			t.Fatal("Merge accepted a PR claiming another head")
-		}
-		if tip := gitRevParse(t, p.Path, "refs/heads/main"); tip != base {
-			t.Fatalf("main moved to %s despite the refusal, want %s", tip, base)
-		}
-	})
-
-	t.Run("wrong baseline", func(t *testing.T) {
-		p, dataDir := newLocalProject(t, nil)
-		h, _, pr, base := publishApproved(t, p, dataDir)
-		forged := pr
-		forged.Base = fakeID()
-		if err := h.Merge(ctx, forged); err == nil {
-			t.Fatal("Merge accepted a PR claiming another baseline")
-		}
-		if tip := gitRevParse(t, p.Path, "refs/heads/main"); tip != base {
-			t.Fatalf("main moved to %s despite the refusal, want %s", tip, base)
-		}
-	})
-
-	t.Run("closed", func(t *testing.T) {
-		p, dataDir := newLocalProject(t, nil)
-		h, _, pr, base := publishApproved(t, p, dataDir)
-		closeExternalPR(t, p, pr)
-		if err := h.Merge(ctx, pr); err == nil {
-			t.Fatal("Merge accepted a closed PR")
-		}
-		if tip := gitRevParse(t, p.Path, "refs/heads/main"); tip != base {
-			t.Fatalf("main moved to %s despite the refusal, want %s", tip, base)
-		}
-	})
-
-	t.Run("another candidate", func(t *testing.T) {
-		p, dataDir := newLocalProject(t, nil)
-		h, _, pr, _ := publishApproved(t, p, dataDir)
-		other := commitOnBranch(t, p.Path, "worker/other", "other.txt", "other")
-		claim := protocol.PR{ID: pr.ID, Branch: "worker/other", Head: other, Base: pr.Base}
-		if err := h.Merge(ctx, claim); err == nil {
-			t.Fatal("Merge accepted a PR whose record points at another candidate")
-		}
-		if tip := gitRevParse(t, p.Path, "refs/heads/main"); tip != pr.Base {
-			t.Fatalf("main moved to %s despite the refusal, want %s", tip, pr.Base)
-		}
-	})
-}
-
-// TestLocalRecordReviewRefusesForeignPR pins the identity gate of the
-// review record: an unknown ID, a wrong branch and a closed PR are refused
-// before any review message is written.
-func TestLocalRecordReviewRefusesForeignPR(t *testing.T) {
-	ctx := context.Background()
-
-	t.Run("unknown id", func(t *testing.T) {
-		p, dataDir := newLocalProject(t, nil)
-		h, _, pr, _ := publishOnly(t, p, dataDir)
-		forged := pr
-		forged.ID = fakeID()
-		v := protocol.Review{Decision: "approve", Message: "ok", Head: pr.Head, Base: pr.Base}
-		if err := h.RecordReview(ctx, forged, v); err == nil {
-			t.Fatal("RecordReview accepted an unknown PR ID")
+	}
+	unknown, branch, head, wrongBase, other := pr, pr, pr, pr, pr
+	unknown.ID = fakeID()
+	branch.Branch = "worker/other"
+	wrongBase.Base = fakeID()
+	rejectReview := func(candidate protocol.PR) {
+		t.Helper()
+		if err := h.RecordReview(ctx, candidate, v); err == nil {
+			t.Fatalf("review accepted %+v", candidate)
 		}
 		if n := countFeedback(t, p, pr); n != 0 {
-			t.Fatalf("feedback count after refused review = %d, want 0", n)
+			t.Fatalf("unexpected feedback: %d", n)
 		}
-	})
-
-	t.Run("wrong branch", func(t *testing.T) {
-		p, dataDir := newLocalProject(t, nil)
-		h, _, pr, _ := publishOnly(t, p, dataDir)
-		forged := pr
-		forged.Branch = "worker/other"
-		v := protocol.Review{Decision: "approve", Message: "ok", Head: pr.Head, Base: pr.Base}
-		if err := h.RecordReview(ctx, forged, v); err == nil {
-			t.Fatal("RecordReview accepted a PR claiming another branch")
+	}
+	rejectReview(unknown)
+	rejectReview(branch)
+	if err := h.RecordReview(ctx, pr, v); err != nil {
+		t.Fatal(err)
+	}
+	head.Head = commitOnBranch(t, p.Path, branch.Branch, "other.txt", "other")
+	other.Head, other.Branch = head.Head, branch.Branch
+	rejectMerge := func(candidate protocol.PR) {
+		t.Helper()
+		before := reviewBranchCommits(t, p.Path)
+		if err := h.Merge(ctx, candidate); err == nil {
+			t.Fatalf("merge accepted %+v", candidate)
 		}
-		if n := countFeedback(t, p, pr); n != 0 {
-			t.Fatalf("feedback count after refused review = %d, want 0", n)
+		if tip := gitRevParse(t, p.Path, "refs/heads/main"); tip != base {
+			t.Fatalf("refusal moved main to %s", tip)
 		}
-	})
-
-	t.Run("closed", func(t *testing.T) {
-		p, dataDir := newLocalProject(t, nil)
-		h, _, pr, _ := publishOnly(t, p, dataDir)
-		closeExternalPR(t, p, pr)
-		v := protocol.Review{Decision: "approve", Message: "ok", Head: pr.Head, Base: pr.Base}
-		if err := h.RecordReview(ctx, pr, v); err == nil {
-			t.Fatal("RecordReview accepted a closed PR")
+		if reviewBranchCommits(t, p.Path) != before {
+			t.Fatal("refusal wrote review records")
 		}
-	})
+	}
+	rejectMerge(unknown)
+	rejectMerge(branch)
+	rejectMerge(head)
+	rejectMerge(wrongBase)
+	rejectMerge(other)
+	closeExternalPR(t, p, pr)
+	rejectMerge(pr)
+	if _, err := h.Publish(ctx, issue, pr.Branch, pr.Head, base, "s"); err == nil {
+		t.Fatal("published a closed PR")
+	}
+	v.Message = "post-close"
+	if err := h.RecordReview(ctx, pr, v); err == nil || countFeedback(t, p, pr) != 1 {
+		t.Fatal("review accepted a closed PR")
+	}
 }
 
-// TestLocalMergeAlreadyRecordedMergedSkipsWrite covers the replayed merge:
-// once the PR is recorded merged and the baseline contains the candidate,
-// a repeated Merge succeeds without writing anything new.
-func TestLocalMergeAlreadyRecordedMergedSkipsWrite(t *testing.T) {
+func TestLocalPublishRejectsAdvancedBase(t *testing.T) {
+	ctx := t.Context()
+
 	p, dataDir := newLocalProject(t, nil)
-	h, _, pr, _ := publishApproved(t, p, dataDir)
-	ctx := context.Background()
-	if err := h.Merge(ctx, pr); err != nil {
-		t.Fatalf("Merge: %v", err)
+	h := openHost(t, p, dataDir)
+	i, err := h.Create(ctx, "task", "description", "request")
+	if err != nil {
+		t.Fatal(err)
 	}
-	before := reviewBranchCommits(t, p.Path)
-	if err := h.Merge(ctx, pr); err != nil {
-		t.Fatalf("replayed Merge of a recorded merged PR: %v", err)
+	base := gitRevParse(t, p.Path, "main")
+	head := commitOnBranch(t, p.Path, "task", "change.txt", "task")
+	gitRunT(t, p.Path, "switch", "main")
+	gitRunT(t, p.Path, "commit", "--allow-empty", "-m", "advance")
+	if _, err := h.Publish(ctx, i, "task", head, base, "summary"); !errors.Is(err, protocol.ErrBaseChanged) {
+		t.Fatal("expected target advance before write", err)
 	}
-	if after := reviewBranchCommits(t, p.Path); after != before {
-		t.Fatalf("replayed Merge wrote review commits (%s -> %s), want none", before, after)
+	if pr := mustLookup(t, h, ctx, i.ID, "task"); pr.ID != "" {
+		t.Fatal("unexpected PR", pr)
 	}
-	if tip := gitRevParse(t, p.Path, "refs/heads/main"); tip != pr.Head {
-		t.Fatalf("main tip after replayed merge = %s, want %s", tip, pr.Head)
-	}
-}
-
-// TestLocalPublishGuards pins the publish reconciliation: an empty baseline
-// is refused, a retry against the recorded candidate verifies the recorded
-// branch and baseline, and a closed record is refused.
-func TestLocalPublishGuards(t *testing.T) {
-	ctx := context.Background()
-
-	t.Run("advanced before publish", func(t *testing.T) {
-		p, dataDir := newLocalProject(t, nil)
-		h := openHost(t, p, dataDir)
-		i, err := h.Create(ctx, "task", "description", "request")
-		if err != nil {
-			t.Fatal(err)
-		}
-		base := gitRevParse(t, p.Path, "main")
-		head := commitOnBranch(t, p.Path, "task", "change.txt", "task")
-		gitRunT(t, p.Path, "switch", "main")
-		gitRunT(t, p.Path, "commit", "--allow-empty", "-m", "advance")
-		if _, err := h.Publish(ctx, i, "task", head, base, "summary"); !errors.Is(err, protocol.ErrBaseChanged) {
-			t.Fatal("expected target advance before write", err)
-		}
-		if pr := mustLookup(t, h, ctx, i.ID, "task"); pr.ID != "" {
-			t.Fatal("unexpected PR", pr)
-		}
-	})
-
-	t.Run("empty baseline", func(t *testing.T) {
-		p, dataDir := newLocalProject(t, nil)
-		h, issue, pr, _ := publishOnly(t, p, dataDir)
-		if _, err := h.Publish(ctx, issue, pr.Branch, pr.Head, "", "s"); err == nil {
-			t.Fatal("Publish accepted an empty baseline")
-		}
-	})
-
-	t.Run("wrong baseline on retry", func(t *testing.T) {
-		p, dataDir := newLocalProject(t, nil)
-		h, issue, pr, _ := publishOnly(t, p, dataDir)
-		if _, err := h.Publish(ctx, issue, pr.Branch, pr.Head, fakeID(), "s"); err == nil {
-			t.Fatal("Publish retry accepted a baseline the record does not carry")
-		}
-	})
-
-	t.Run("closed", func(t *testing.T) {
-		p, dataDir := newLocalProject(t, nil)
-		h, issue, pr, base := publishOnly(t, p, dataDir)
-		closeExternalPR(t, p, pr)
-		if _, err := h.Publish(ctx, issue, pr.Branch, pr.Head, base, "s"); err == nil {
-			t.Fatal("Publish accepted a closed PR")
-		}
-	})
 }
 
 // TestLocalMergeOffCheckedOutBranch merges while the project worktree is not

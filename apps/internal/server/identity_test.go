@@ -7,6 +7,7 @@ import (
 )
 
 func TestProfilesBoundToClaimNotOtherAgents(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	pr.WorkerProfiles = map[string]p.Profile{"api": {ID: "backend", Name: "小明", Description: "Go 服务"}}
 	s.projects[pr.Name] = pr
@@ -28,6 +29,7 @@ func TestProfilesBoundToClaimNotOtherAgents(t *testing.T) {
 	}
 }
 func TestBlockReasonVisibleWithoutGithubReads(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	g := &blocking{fixture: f, refs: []string{"other#5"}}
 	s.hosts["demo"] = g
