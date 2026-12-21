@@ -124,10 +124,13 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 		// the delivery lock.
 		root = h.ensureAutoRoot(project, issue, it)
 	}
-	// Everything below — the terminal completion send, the topic reaction
-	// and the terminal approval receipt — is a plain network step over a
-	// stable dedup key; it runs outside the delivery lock so a slow or
-	// blocked Feishu request never keeps Team events waiting.
+	// The auto-root anchor must not interleave with a Team event reply on
+	// the same chat, so opening stays inside the delivery lock; it is
+	// released before any provider-bound request that has no shared state
+	// with the process path. The attention windows below (the Lead-ask
+	// round and the server action card) re-acquire the lock for the span of
+	// their snapshot and rollback; the terminal completion send, the topic
+	// reaction and the terminal approval receipt keep running outside it.
 	h.delivery.Unlock()
 	if root == "" {
 		return
@@ -171,6 +174,16 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 			if ok {
 				body = mentionTextMarkup(ids) + "\n" + body
 				askConvID, askTok, askPrev = convID, tok, prev
+				// The committed round's rollback snapshot must stay valid until
+				// the send outcome is known. Hold the delivery lock across the
+				// replies and any restore so no other attention window (the
+				// process path's card window, a server announcement's own card)
+				// can commit or roll back a round on the same topic in between:
+				// an unconditional snapshot restore would otherwise resurrect a
+				// concurrently rolled-back round. The defer covers both the
+				// success fall-through and the error return in the chunk loop.
+				h.delivery.Lock()
+				defer h.delivery.Unlock()
 			}
 		}
 	} else if c.Role == "lead" {
@@ -227,20 +240,32 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 		return
 	}
 	if c.Role == "server" {
+		if done {
+			// The terminal completion send, the topic reaction and the mark
+			// all run outside the delivery lock so a slow or blocked Feishu
+			// request never keeps Team events waiting. A closed item opens no
+			// attention round and renders no action card, so no snapshot can
+			// span this unlocked window.
+			h.observeAttention(root, project, issue, it, c.RequestID, c.At)
+			h.markDone(root, issue)
+			return
+		}
+		// The action card commits an attention round and holds its rollback
+		// snapshot across the provider request. Serialize it against the
+		// process path's card window and the Lead-ask round so same-topic
+		// snapshots and restores never interleave.
+		h.delivery.Lock()
 		h.actions(ctx, root, c.RequestID, it, c.At)
-	}
-	// Every delivered state announcement observes the item — after the
-	// card marked it, so the round's own announcement cannot be mistaken
-	// for a replay: once the item shows no open hold, approval or
-	// unanswered Lead question, the round marker retires, whatever
-	// supported path resolved it — card action, direct topic reply or Web
-	// Console. Lead comments do not observe: their carried status is not
-	// the state announcement.
-	if c.Role == "server" {
+		// Every delivered state announcement observes the item — after the
+		// card marked it, so the round's own announcement cannot be mistaken
+		// for a replay: once the item shows no open hold, approval or
+		// unanswered Lead question, the round marker retires, whatever
+		// supported path resolved it — card action, direct topic reply or Web
+		// Console. Lead comments do not observe: their carried status is not
+		// the state announcement.
 		h.observeAttention(root, project, issue, it, c.RequestID, c.At)
-	}
-	if done {
-		h.markDone(root, issue)
+		h.delivery.Unlock()
+		return
 	}
 }
 

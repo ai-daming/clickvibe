@@ -34,21 +34,53 @@ type attnFake struct {
 	postFail      bool
 	postFailAfter int // 1-based: fail text replies from this count on (0 never)
 	postCount     int
+	gateUUID      string // when set, the POST with this uuid blocks until gate closes
+	gate          chan struct{}
+	gateToken     bool        // when set, the token endpoint blocks until gate closes
+	entered       chan string // provider-bound requests that reached their send
 	cards         chan attnCardReq
 	replies       chan string
 	patches       chan string
 	server        *httptest.Server
 }
 
+// holdGate blocks the caller until the configured gate closes when uuid is
+// the gated request. It reports the request as entered first, so a test can
+// observe the request sitting inside its send window deterministically.
+func (f *attnFake) holdGate(uuid string) {
+	f.mu.Lock()
+	match := f.gateUUID != "" && uuid == f.gateUUID
+	f.mu.Unlock()
+	if !match {
+		return
+	}
+	select {
+	case f.entered <- "post:" + uuid:
+	default:
+	}
+	<-f.gate
+}
+
 func newAttnFake(t *testing.T) *attnFake {
 	t.Helper()
 	f := &attnFake{
+		entered: make(chan string, 64),
 		cards:   make(chan attnCardReq, 128),
 		replies: make(chan string, 512),
 		patches: make(chan string, 128),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+fsTokenPath, func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		waitGate := f.gateToken
+		f.mu.Unlock()
+		if waitGate {
+			select {
+			case f.entered <- "token":
+			default:
+			}
+			<-f.gate
+		}
 		f.mu.Lock()
 		fail := f.tokenFails > 0
 		if fail {
@@ -78,6 +110,17 @@ func newAttnFake(t *testing.T) *attnFake {
 		failTok := f.postFail
 		start := f.postFailAfter
 		f.mu.Unlock()
+		f.mu.Lock()
+		gated := req.UUID != "" && req.UUID == f.gateUUID
+		f.mu.Unlock()
+		f.holdGate(req.UUID)
+		if gated {
+			// A request released from the gate re-reads the failure switch, so
+			// a test can fail it while it sits in its send window.
+			f.mu.Lock()
+			failTok = f.postFail
+			f.mu.Unlock()
+		}
 		w.Header().Set("Content-Type", "application/json")
 		if failTok || (start > 0 && count >= start) {
 			w.WriteHeader(http.StatusInternalServerError)
