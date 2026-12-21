@@ -65,7 +65,7 @@ func parsePiContent(raw json.RawMessage) (texts []string, blocks []piBlock) {
 		}
 		for _, g := range generic {
 			var b piBlock
-			_ = json.Unmarshal(mustJSON(g), &b)
+			_ = json.Unmarshal(nativeMustJSON(g), &b)
 			blocks = append(blocks, b)
 		}
 	}
@@ -77,7 +77,7 @@ func parsePiContent(raw json.RawMessage) (texts []string, blocks []piBlock) {
 	return texts, blocks
 }
 
-func mustJSON(v any) json.RawMessage {
+func nativeMustJSON(v any) json.RawMessage {
 	b, _ := json.Marshal(v)
 	return b
 }
