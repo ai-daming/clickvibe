@@ -72,6 +72,21 @@ func normalizeAudit(a *p.Audit) *p.Audit {
 		Reason:    auditClean(a.Reason, 400),
 		Effect:    auditClean(a.Effect, 400),
 	}
+	if a.CI != nil {
+		// The structured CI diagnosis travels sanitized like every other
+		// audit field; its evidence was already bounded and redacted by the
+		// host that read it, and the bounds here are a second, larger net.
+		ci := &p.CIDiagnosis{Head: auditClean(a.CI.Head, 200), Note: auditClean(a.CI.Note, 400)}
+		for _, f := range a.CI.Failed {
+			ci.Failed = append(ci.Failed, p.CIFailure{
+				Job:   auditClean(f.Job, 200),
+				Cause: auditClean(f.Cause, 400),
+				Log:   auditClean(f.Log, 2000),
+				URL:   auditClean(f.URL, 400),
+			})
+		}
+		out.CI = ci
+	}
 	if *out == (p.Audit{}) {
 		return nil
 	}

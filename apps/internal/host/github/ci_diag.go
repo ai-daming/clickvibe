@@ -72,6 +72,11 @@ func (h *Host) CIDiag(ctx context.Context, pr protocol.PR) (protocol.CIDiagnosis
 	for i, job := range failed {
 		entry, ambiguous := failedRollup(view.StatusCheckRollup, job)
 		f := protocol.CIFailure{Job: briefNote(job), Cause: rollupCause(view.StatusCheckRollup, job)}
+		// The rollup's own details URL is the run link the platform pinned
+		// for this judged failure; kept only when exactly one entry pins it.
+		if !ambiguous && entry.DetailsUrl != "" {
+			f.URL = entry.DetailsUrl
+		}
 		log, note := "", ""
 		if i >= maxDiagJobs {
 			undiagnosed++

@@ -836,6 +836,12 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 	}
 	s.auditOpen(pr, i, d, "merge", "合入 PR "+x.PR.ID+"（head "+x.PR.Head+"）到 "+base+"，回执待核对")
 	writeErr := h.Merge(ctx, x.PR)
+	if writeErr == nil && len(pr.RequiredCI) > 0 {
+		// The gate's own pre-merge read saw every required check green —
+		// a passing verdict has its own history, bound to the candidate,
+		// not just the failing ones.
+		s.auditDelivery(pr, i, d, "checks", attemptPassed, "托管门禁通过：合入调用未被所需检查拒绝。")
+	}
 	if errors.Is(writeErr, p.ErrBaseChanged) {
 		return s.parkDelivery(ctx, pr, i, d, "合入时目标分支已推进，候选需要按序重验。", true)
 	}
@@ -880,7 +886,11 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 			// Every failed job the gate judged fills a failed or partial
 			// diagnosis, deduplicated. Only the CI-fix counter applies.
 			diag := s.ciDiag(ctx, h, x, failedJobsFromErr(writeErr), Safe(writeErr))
-			s.auditDelivery(pr, i, d, "checks", attemptFailed, "托管 CI 失败："+Safe(writeErr)+" 失败作业: "+failedJobs(diag))
+			// The failed verdict keeps its own structured evidence — run
+			// identity, pinned links, bounded logs — bound to this exact
+			// candidate in the event history, where later rounds cannot
+			// overwrite it.
+			s.auditDeliveryCI(pr, i, d, "checks", attemptFailed, "托管 CI 失败："+Safe(writeErr)+" 失败作业: "+failedJobs(diag), diag)
 			return s.returnCIFailed(ctx, pr, i, d, diag, Safe(writeErr))
 		}
 	}

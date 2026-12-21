@@ -49,6 +49,10 @@ const (
 	// failed names an external verdict against the candidate — a hosted
 	// CI failure with the jobs the gate judged.
 	attemptFailed = "failed"
+	// passed names an external verdict for the candidate: the hosted
+	// gate's own pre-merge read saw every required check green, verified
+	// where the merge the gate then allowed carries the proof.
+	attemptPassed = "passed"
 	// waiting names one armed automatic backoff of the delivery chain.
 	attemptWaiting = "waiting"
 	// paused names the exhausted wait that stopped for a human.
@@ -98,6 +102,19 @@ func deliveryReq(pr p.Project, i p.Issue, stage, head string, round int) string 
 // A record failure notes the loss and leaves the delivery chain
 // untouched — the audit never adds a failure mode to what it observes.
 func (s *Server) auditDelivery(pr p.Project, i p.Issue, d *decision, stage, outcome, detail string, reqID ...string) {
+	s.auditDeliveryRec(pr, i, d, stage, outcome, detail, nil, reqID...)
+}
+
+// auditDeliveryCI records one delivery-chain fact with the structured
+// hosted-CI diagnosis the chain actually read attached: every round's run
+// identity, pinned link and failure evidence stays queryable in the event
+// history — a later round never overwrites an earlier one's evidence,
+// unlike the single handoff snapshot.
+func (s *Server) auditDeliveryCI(pr p.Project, i p.Issue, d *decision, stage, outcome, detail string, ci *p.CIDiagnosis) {
+	s.auditDeliveryRec(pr, i, d, stage, outcome, detail, ci)
+}
+
+func (s *Server) auditDeliveryRec(pr p.Project, i p.Issue, d *decision, stage, outcome, detail string, ci *p.CIDiagnosis, reqID ...string) {
 	head, round := "", 0
 	if x := d.Delivery; x != nil {
 		head, round = x.PR.Head, x.Review.Round
@@ -125,6 +142,9 @@ func (s *Server) auditDelivery(pr p.Project, i p.Issue, d *decision, stage, outc
 		ReviewRound: round,
 		Text:        p.Diagnostic(detail),
 		Audit:       &audit,
+	}
+	if ci != nil {
+		audit.CI = ci
 	}
 	// The id is the authored fact plus the attempt number: an exact
 	// replay — a lost response reconciled by reading, a duplicate

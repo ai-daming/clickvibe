@@ -332,6 +332,10 @@ type CIFailure struct {
 	Job   string `json:"job"`
 	Cause string `json:"cause,omitempty"`
 	Log   string `json:"log,omitempty"`
+	// URL is the run link the platform's own rollup pinned for this judged
+	// failure; it is empty when the platform pinned nothing or pinned
+	// several runs ambiguously — an absent link is never guessed.
+	URL string `json:"url,omitempty"`
 }
 
 // CIDiagnoser is implemented by hosts that can diagnose a hosted-CI
@@ -459,6 +463,11 @@ type Audit struct {
 	Outcome   string `json:"outcome,omitempty"`    // accepted, rejected, ignored, routed, sent, failed, unknown, ...
 	Reason    string `json:"reason,omitempty"`     // bounded, redacted rejection/failure reason or stage
 	Effect    string `json:"effect,omitempty"`     // bounded, redacted actual result, receipt or next check
+	// CI is the structured hosted-CI verdict the chain actually read, bound
+	// to its own candidate head. It keeps every round's run identity, links
+	// and failure evidence in the audit history instead of only the latest
+	// handoff snapshot; fields the platform does not provide stay empty.
+	CI *CIDiagnosis `json:"ci,omitempty"`
 }
 
 // MemberInstance identifies the frozen professional guidance one member
