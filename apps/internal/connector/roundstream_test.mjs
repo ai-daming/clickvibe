@@ -5,7 +5,8 @@
    - 进行中：一行当前动作 + 可展开逐步记录，~2s 轮询刷新；
    - 终态：折叠留存，迟到轮询不覆盖，最终回复与表单恢复；
    - 失败退出：round failed、轮询连续失败、POST 失败均退出进行中态，不卡加载。
-   运行：node apps/internal/connector/roundstream_test.mjs */
+   运行：node apps/internal/connector/collaboration_test.mjs（CI 现有入口，
+   引入本文件并执行；也可单独 node apps/internal/connector/roundstream_test.mjs） */
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
@@ -98,10 +99,12 @@ function makeSandbox() {
   const f = makeFetch();
   const clock = makeClock();
   const window = { CV: {}, document: doc };
+  let uuid = 0;
   const sandbox = {
     window, document: doc, CV: window.CV,
     fetch: f.fetch, FormData,
     setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout,
+    crypto: { randomUUID: () => 'ref-' + (++uuid) }, // 确定性 client_ref 便于断言
   };
   vm.createContext(sandbox);
   vm.runInContext(readFileSync(path.join(dir, 'console.js'), 'utf8'), sandbox, { filename: 'console.js' });
@@ -351,7 +354,7 @@ test('旧服务端兼容：快照无 round 字段时无动作流 UI、无额外�
     'no watch polling without a round');
 });
 
-test('新会话首条消息：占位进行中态，列表发现 running 会话后切换按 id 轮询并渲染动作流', async () => {
+test('新会话首条消息：占位进行中态，提交随机 client_ref，按 round.ref 精确认领后切换按 id 轮询并渲染动作流', async () => {
   const s = makeSandbox();
   s.doc.registry['tab-talk'].click();
   callURL(s, '/api/conversations')[0].resolveJSON(200, { conversations: [] });
@@ -365,9 +368,11 @@ test('新会话首条消息：占位进行中态，列表发现 running 会话�
     textOf(s.doc.registry['conv-round']).includes('正在整理本轮动作…'),
     'pending placeholder missing');
   const talkCall = callURL(s, '/api/conversations/talk')[0];
-  assert.strictEqual(JSON.parse(talkCall.init.body).conversation_id, '',
+  const talkBody = JSON.parse(talkCall.init.body);
+  assert.strictEqual(talkBody.conversation_id, '',
     'first message must create the conversation server-side');
-  // 列表轮询：先无 running，再发现新会话 c9 → 切换到按 id 轮询
+  assert.match(talkBody.client_ref, /^ref-\d+$/, 'first message must carry a random client_ref');
+  // 列表轮询：先无匹配，再发现带同 ref 的新会话 c9 → 切换到按 id 轮询
   s.clock.advance(400);
   await settle();
   callURL(s, '/api/conversations').slice(-1)[0].resolveJSON(200, {
@@ -378,7 +383,7 @@ test('新会话首条消息：占位进行中态，列表发现 running 会话�
   await settle();
   const listCall2 = callURL(s, '/api/conversations').slice(-1)[0];
   listCall2.resolveJSON(200, {
-    conversations: [{ id: 'c9', project: 'proj', updated_at: '2026-12-21T00:00:05Z', round: { state: 'running', seq: 1, events: [] } }],
+    conversations: [{ id: 'c9', project: 'proj', updated_at: '2026-12-21T00:00:05Z', round: { state: 'running', seq: 1, ref: talkBody.client_ref, events: [] } }],
   });
   await settle();
   s.clock.advance(400);
@@ -388,7 +393,7 @@ test('新会话首条消息：占位进行中态，列表发现 running 会话�
   convPoll.resolveJSON(200, {
     id: 'c9', project: 'proj',
     messages: [{ role: 'user', text: '第一句话' }],
-    round: { state: 'running', seq: 1, events: [{ seq: 1, phase: 'read', summary: '查看代码 main.go', at: '2026-12-21T00:00:06Z' }] },
+    round: { state: 'running', seq: 1, ref: talkBody.client_ref, events: [{ seq: 1, phase: '查看代码', summary: '查看代码 main.go', at: '2026-12-21T00:00:06Z' }] },
   });
   await settle();
   assert.ok(textOf(s.doc.registry['conv-round']).includes('查看代码 main.go'),
@@ -403,8 +408,108 @@ test('新会话首条消息：占位进行中态，列表发现 running 会话�
   assert.ok(!s.doc.registry['talk-form'].inert, 'form must unlock');
 });
 
-for (const [name, fn] of tests) {
-  await fn();
-  console.log('ok -', name);
+test('同项目并发轮次：其他进行中会话不误认领，只匹配本轮 ref，不回退到按项目猜测', async () => {
+  const s = makeSandbox();
+  s.doc.registry['tab-talk'].click();
+  callURL(s, '/api/conversations')[0].resolveJSON(200, { conversations: [] });
+  await settle();
+  const form = s.doc.registry['talk-form'];
+  s.doc.getElementById('talk-text').value = '并发第一句';
+  s.doc.getElementById('talk-project').value = 'proj';
+  form.listeners.submit.forEach((fn) => fn({ preventDefault() {} }));
+  await settle();
+  const talkCall = callURL(s, '/api/conversations/talk')[0];
+  const ref = JSON.parse(talkCall.init.body).client_ref;
+  s.clock.advance(400);
+  await settle();
+  // 同项目另一会话正在 running（ref 不同），不得认领
+  callURL(s, '/api/conversations').slice(-1)[0].resolveJSON(200, {
+    conversations: [
+      { id: 'other', project: 'proj', updated_at: '2026-12-21T00:00:09Z', round: { state: 'running', seq: 2, ref: 'ref-someone-else', events: [{ seq: 1, phase: '查看代码', summary: '别人的动作', at: '2026-12-21T00:00:09Z' }] } },
+    ],
+  });
+  await settle();
+  assert.ok(!textOf(s.doc.registry['conv-round']).includes('别人的动作'),
+    'must not render another round\'s action');
+  assert.strictEqual(callURL(s, '/api/conversations/other').length, 0,
+    'must not poll the other conversation');
+  s.clock.advance(2100);
+  await settle();
+  callURL(s, '/api/conversations').slice(-1)[0].resolveJSON(200, {
+    conversations: [
+      { id: 'other', project: 'proj', updated_at: '2026-12-21T00:00:11Z', round: { state: 'running', seq: 2, ref: 'ref-someone-else', events: [] } },
+      { id: 'mine', project: 'proj', updated_at: '2026-12-21T00:00:12Z', round: { state: 'running', seq: 1, ref, events: [] } },
+    ],
+  });
+  await settle();
+  s.clock.advance(400);
+  await settle();
+  assert.ok(callURL(s, '/api/conversations/mine').length > 0, 'must claim own round by ref');
+  assert.strictEqual(callURL(s, '/api/conversations/other').length, 0,
+    'concurrent round must never be polled');
+  callURL(s, '/api/conversations/mine').slice(-1)[0].resolveJSON(200, {
+    id: 'mine', project: 'proj', messages: [],
+    round: { state: 'running', seq: 1, ref, events: [{ seq: 1, phase: '整理需求', summary: '整理本轮需求', at: '2026-12-21T00:00:13Z' }] },
+  });
+  await settle();
+  assert.ok(textOf(s.doc.registry['conv-round']).includes('整理本轮需求'),
+    'own live action must render');
+  talkCall.resolveJSON(200, { conversation_id: 'mine' });
+  await settle();
+  callURL(s, '/api/conversations/mine').slice(-1)[0].resolveJSON(200, {
+    id: 'mine', project: 'proj', messages: [{ role: 'assistant', text: '结果' }],
+    round: { state: 'done', seq: 1, events: [] },
+  });
+  await settle();
+  assert.ok(!s.doc.registry['talk-form'].inert, 'form must unlock');
+});
+
+test('短轮次：首个列表轮询即发现已终的本轮（ref 匹配）→ 直接渲染终态并停轮询，等 POST 收尾', async () => {
+  const s = makeSandbox();
+  s.doc.registry['tab-talk'].click();
+  callURL(s, '/api/conversations')[0].resolveJSON(200, { conversations: [] });
+  await settle();
+  const form = s.doc.registry['talk-form'];
+  s.doc.getElementById('talk-text').value = '很快完成';
+  s.doc.getElementById('talk-project').value = 'proj';
+  form.listeners.submit.forEach((fn) => fn({ preventDefault() {} }));
+  await settle();
+  const talkCall = callURL(s, '/api/conversations/talk')[0];
+  const ref = JSON.parse(talkCall.init.body).client_ref;
+  s.clock.advance(400);
+  await settle();
+  callURL(s, '/api/conversations').slice(-1)[0].resolveJSON(200, {
+    conversations: [
+      { id: 'c9', project: 'proj', updated_at: '2026-12-21T00:00:05Z', round: { state: 'done', seq: 1, ref, events: [{ seq: 1, phase: '整理需求', summary: '整理本轮需求', at: '2026-12-21T00:00:04Z' }] } },
+    ],
+  });
+  await settle();
+  assert.ok(textOf(s.doc.registry['conv-round']).includes('已完成') &&
+    textOf(s.doc.registry['conv-round']).includes('整理本轮需求'),
+    'finished round must render directly');
+  const pollsAfter = callURL(s, '/api/conversations').length;
+  s.clock.advance(6000);
+  await settle();
+  assert.strictEqual(callURL(s, '/api/conversations').length, pollsAfter,
+    'finished round must stop list polling');
+  talkCall.resolveJSON(200, { conversation_id: 'c9' });
+  await settle();
+  callURL(s, '/api/conversations/c9').slice(-1)[0].resolveJSON(200, {
+    id: 'c9', project: 'proj', messages: [{ role: 'assistant', text: '结果' }],
+    round: { state: 'done', seq: 1, ref, events: [] },
+  });
+  await settle();
+  assert.ok(!s.doc.registry['talk-form'].inert, 'form must unlock');
+});
+
+/* 已由 collaboration_test.mjs（CI 现有入口）引入执行；直接运行本文件亦可。 */
+export async function run() {
+  for (const [name, fn] of tests) {
+    await fn();
+    console.log('ok -', name);
+  }
+  console.log(`${tests.length} tests passed`);
 }
-console.log(`${tests.length} tests passed`);
+if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
+  await run();
+}

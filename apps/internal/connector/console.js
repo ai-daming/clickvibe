@@ -647,7 +647,7 @@ function renderConv() {
 
 /* ---- 本轮实时动作流 ----
    会话快照携带 round 对象（runtime 侧产生，事件摘要已脱敏）：
-   {state: "running"|"done"|"failed", seq, events: [{seq, phase, summary, at}], error}。
+   {state: "running"|"done"|"failed", seq, ref, events: [{seq, phase, summary, at}], error}。
    进行中：一行显示最新动作，可展开查看逐步记录；每 2 秒轮询刷新。
    终态：折叠留存，不再被迟到的轮询覆盖；failed 附单行诊断并停止轮询。 */
 function renderRoundStream(r) {
@@ -695,13 +695,23 @@ function renderRoundStream(r) {
   box.appendChild(panel);
 }
 
+/* 新会话首轮的精确关联标识：随机 client_ref 随 talk 提交，服务端回显在
+   本轮 round.ref 上，前端据此在会话列表中精确认领自己的轮次，不按项目或
+   时间猜测（同项目并发轮次存在时也不会取错）。 */
+function newClientRef() {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
+  var s = '';
+  for (var i = 0; i < 24; i++) s += '0123456789abcdef'[Math.floor(Math.random() * 16)];
+  return 'cr-' + s;
+}
+
 /* 进行中轮次的轻量轮询：只更新 round 与动作流渲染，不动表单与草稿区。
    终态或连续多次读取失败即停止；POST 返回（成功或失败）是最终裁决。 */
 var roundWatch = null;
 function stopRoundWatch() {
   if (roundWatch) { clearTimeout(roundWatch.timer); roundWatch = null; }
 }
-function watchRound(convID, project) {
+function watchRound(convID, clientRef) {
   stopRoundWatch();
   var errors = 0;
   var w = { conv: convID, timer: null };
@@ -717,16 +727,27 @@ function watchRound(convID, project) {
     }
     schedule(2000, w.conv ? poll : pollList);
   };
-  /* 首条消息（会话尚无 id）：轮询会话列表，发现该项目的进行中会话后切换到按 id 轮询。 */
+  /* 首条消息（会话尚无 id）：轮询会话列表，按提交时生成的 client_ref
+     与 round.ref 精确认领本轮（同项目并发轮次不会取错）。允许匹配到
+     已终结的本轮，避免首轮轮询错过短轮次——终态直接渲染并停止。
+     旧服务端不回显 ref 时列表永不匹配，POST 返回是最终裁决。 */
   var pollList = function () {
     if (roundWatch !== w) return;
     api('/api/conversations').then(function (d) {
       if (roundWatch !== w) return;
       errors = 0;
       var hit = (d.conversations || []).find(function (c) {
-        return c.project === project && c.round && c.round.state === 'running';
+        return c.round && c.round.ref === clientRef;
       });
-      if (hit) { watchRound(hit.id); return; }
+      if (hit) {
+        if (hit.round.state !== 'running') {
+          renderRoundStream(hit.round); // 短轮次：终态直接留存，不再轮询
+          stopRoundWatch();
+          return;
+        }
+        watchRound(hit.id);
+        return;
+      }
       schedule(2000, pollList);
     }).catch(fail);
   };
@@ -1052,12 +1073,17 @@ $('talk-form').addEventListener('submit', function (ev) {
     banner('talk-banner', 'error', '附件上限 10 个（含引用）'); return;
   }
   var payload = { conversation_id: convID, project: project, text: text, attachments: atts };
+  var clientRef = '';
+  if (!convID) {
+    clientRef = newClientRef(); // 新会话首轮：随机标识用于精确认领本轮
+    payload.client_ref = clientRef;
+  }
   var t = ++convTicket; // 提交同样递增，期间切换即作废本次响应
   busy(btn, true, '讨论中…');
   $('talk-form').inert = true;
   $('conv-draftbox').textContent = '';
   if (convID) watchRound(convID); // 已有会话：立即进入实时动作流
-  else { renderRoundPending(); watchRound('', payload.project); } // 新会话：占位 + 轮询列表跟进
+  else { renderRoundPending(); watchRound('', clientRef); } // 新会话：占位 + 按 client_ref 跟进
   sendTalk(payload, pendingFiles).then(function (turn) {
     if (t !== convTicket) return; // 请求未完成已切换会话/新建，不写回
     stopRoundWatch(); // POST 返回是终态裁决，先停轮询再整体刷新
