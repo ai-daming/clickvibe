@@ -98,13 +98,23 @@ func (h *feishuHub) sendActions(ctx context.Context, root, key string, item prot
 // feishu conversation bound to a topic, or "" when nothing matches; chat ""
 // matches any chat (send path). The caller must already hold h.eng.mu.
 func (h *feishuHub) cardOwnerLocked(chat, root, project, issue string) string {
+	if c := h.cardConvLocked(chat, root, project, issue); c != nil {
+		return c.User
+	}
+	return ""
+}
+
+// cardConvLocked returns the original (non-reused) feishu conversation bound
+// to a topic, or nil when nothing matches; chat "" matches any chat (send
+// path). The caller must already hold h.eng.mu.
+func (h *feishuHub) cardConvLocked(chat, root, project, issue string) *conversation {
 	for _, c := range h.eng.st.st.Convs {
 		if c.Kind == "feishu" && (chat == "" || c.Chat == chat) && c.Root == root && !c.Reused &&
 			c.Project == project && c.IssueID == issue && (h.cfg.socketChat == "" || h.cfg.socketChat == c.Chat) {
-			return c.User
+			return c
 		}
 	}
-	return ""
+	return nil
 }
 
 func (h *feishuHub) sign(item protocol.Item, root, action string) cardBind {
@@ -249,12 +259,12 @@ func (h *feishuHub) reject(openID, chat string, b cardBind, text string) string 
 	if !h.allowedUser(openID) {
 		return "未授权用户，禁止操作"
 	}
-	owner := h.cardOwnerLocked(chat, b.Root, b.Project, b.Issue)
+	owner := h.cardConvLocked(chat, b.Root, b.Project, b.Issue)
 	if b.Action == "approve" {
 		if !containsID(h.cfg.Approvers, openID) {
 			return "仅本群审批名单中的成员可以批准"
 		}
-		if owner == "" {
+		if owner == nil {
 			return "仅原提出人可在原绑定话题中执行该操作"
 		}
 		return ""
@@ -262,10 +272,12 @@ func (h *feishuHub) reject(openID, chat string, b cardBind, text string) string 
 	if b.Action == "reply" && validateConversationInput(b.Project, text, nil) != nil {
 		return "请输入补充内容后再提交"
 	}
-	// The auto-created announcement topic has no original proposer: any
-	// allowedUser member of the bound group may reply and resume there.
-	if owner == "" || owner != fsBroadcastUser &&
-		owner != fsIdentity(fsChatGrp, chat, b.Root, openID) && owner != fsIdentity(fsChatP2P, chat, b.Root, openID) {
+	if owner == nil {
+		return "仅原提出人可在原绑定话题中执行该操作"
+	}
+	// An auto-created root has no original proposer: any allowed group
+	// member (checked above) may reply or resume there.
+	if !owner.Auto && owner.User != fsIdentity(fsChatGrp, chat, b.Root, openID) && owner.User != fsIdentity(fsChatP2P, chat, b.Root, openID) {
 		return "仅原提出人可在原绑定话题中执行该操作"
 	}
 	return ""

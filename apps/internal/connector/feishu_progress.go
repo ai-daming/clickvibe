@@ -32,15 +32,7 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	}
 	h.eng.mu.Lock()
 	c := h.topicTargetLocked(project, issue)
-	if c == nil && started {
-		// A non-Feishu issue in a bound group gets its announcement topic on
-		// the first (started) tick, then keeps its progress card there.
-		h.eng.mu.Unlock()
-		h.ensureTopicRoot(project, issue, protocol.Item{Project: project, Issue: protocol.Issue{ID: issue}})
-		h.eng.mu.Lock()
-		c = h.topicTargetLocked(project, issue)
-	}
-	if c == nil || c.Root == "" || (c.ProgressCardID == "" && !started) || c.ProgressCardID == fsProgressSentinel {
+	if c == nil || (c.ProgressCardID == "" && !started) || c.ProgressCardID == fsProgressSentinel {
 		// No reachable original topic, nothing may create the card yet, or
 		// a first send already happened (badly or well): never POST again.
 		h.eng.mu.Unlock()

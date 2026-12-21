@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -27,13 +28,44 @@ type fsReplyReq struct {
 type fakeFeishu struct {
 	mu        sync.Mutex
 	replies   chan fsReplyReq
+	roots     chan fsRootReq
 	failReply bool
 	failToken bool
+	failRoot  bool // definite failure: HTTP 500 on a top-level send
+	dropRoot  bool // unknown outcome: connection closed without a response
+	rootID    string
+	rootIDSet bool
 	secret    string
+	// history records every top-level message the server received, even
+	// when the receipt never reached the client (drop or HTTP 500), so
+	// reconciliation can find a message whose outcome was unknown.
+	history []fsHistItem
+	// missHistory simulates the original message being absent from history.
+	missHistory bool
+	// forged holds user-sent messages whose body copies the bot's text, to
+	// prove reconciliation never binds an imposter's message.
+	forged []fsHistItem
+}
+
+// fsHistItem is one top-level message as served by the fake history API.
+type fsHistItem struct {
+	MessageID string `json:"message_id"`
+	RootID    string `json:"root_id,omitempty"`
+	MsgType   string `json:"msg_type"`
+	Text      string `json:"text"`
+	// Forged marks a user-sent copy of the bot's body text.
+	Forged bool `json:"forged,omitempty"`
+}
+
+// fsRootReq records one top-level group message (a new topic root).
+type fsRootReq struct {
+	chat string
+	uuid string
+	text string
 }
 
 func newFakeFeishu(secret string) *fakeFeishu {
-	return &fakeFeishu{replies: make(chan fsReplyReq, 32), secret: secret}
+	return &fakeFeishu{replies: make(chan fsReplyReq, 32), roots: make(chan fsRootReq, 32), secret: secret}
 }
 
 func (f *fakeFeishu) server(t *testing.T) *httptest.Server {
@@ -49,6 +81,145 @@ func (f *fakeFeishu) server(t *testing.T) *httptest.Server {
 			return
 		}
 		fmt.Fprint(w, `{"code":0,"tenant_access_token":"tok-fs-test","expire":3600}`)
+	})
+	mux.HandleFunc("POST /open-apis/im/v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("receive_id_type") != "chat_id" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var req struct {
+			ReceiveID string `json:"receive_id"`
+			UUID      string `json:"uuid"`
+			Content   string `json:"content"`
+		}
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+		if err := json.Unmarshal(raw, &req); err != nil {
+			t.Errorf("root envelope: %v", err)
+		}
+		var obj struct {
+			Text string `json:"text"`
+		}
+		_ = json.Unmarshal([]byte(req.Content), &obj)
+		f.mu.Lock()
+		fail, drop := f.failRoot, f.dropRoot
+		id, idSet := f.rootID, f.rootIDSet
+		f.mu.Unlock()
+		if !idSet {
+			id = "om_root"
+		}
+		// The server received the body: it may have created the topic even
+		// when the client never learns of it.
+		f.mu.Lock()
+		f.history = append(f.history, fsHistItem{MessageID: id, MsgType: "text", Text: obj.Text})
+		f.mu.Unlock()
+		if !fail && !drop {
+			f.roots <- fsRootReq{chat: req.ReceiveID, uuid: req.UUID, text: obj.Text}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if drop {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Fatal("cannot hijack")
+			}
+			if conn, _, _ := hj.Hijack(); conn != nil {
+				conn.Close()
+			}
+			return
+		}
+		if fail {
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprint(w, `{"code":99991672,"msg":"internal error from fake feishu"}`)
+			return
+		}
+		if !idSet {
+			id = "om_root"
+			idSet = true
+		}
+		fmt.Fprintf(w, `{"code":0,"data":{"message_id":%q}}`, id)
+	})
+	mux.HandleFunc("GET /open-apis/im/v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("container_id_type") != "chat" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		// Serve the history exactly like Feishu: at most page_size items per
+		// page, newest first, with a page_token for the next page so the
+		// client must paginate to reach older messages.
+		pageSize := 50
+		if v := r.URL.Query().Get("page_size"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n > 0 && n < pageSize {
+				pageSize = n
+			}
+		}
+		pageToken := r.URL.Query().Get("page_token")
+		offset := 0
+		if pageToken != "" {
+			if n, err := strconv.Atoi(pageToken); err == nil {
+				offset = n
+			}
+		}
+		f.mu.Lock()
+		items := append([]fsHistItem(nil), f.history...)
+		items = append(items, f.forged...)
+		miss := f.missHistory
+		f.mu.Unlock()
+		if miss {
+			items = nil
+		}
+		type content struct {
+			Text string `json:"text"`
+		}
+		type body struct {
+			Content string `json:"content"`
+		}
+		type sender struct {
+			ID         string `json:"id"`
+			SenderType string `json:"sender_type"`
+		}
+		type item struct {
+			MessageID string `json:"message_id"`
+			RootID    string `json:"root_id,omitempty"`
+			MsgType   string `json:"msg_type"`
+			Body      body   `json:"body"`
+			Sender    sender `json:"sender"`
+		}
+		type resp struct {
+			Code int `json:"code"`
+			Data struct {
+				Items     []item `json:"items"`
+				HasMore   bool   `json:"has_more"`
+				PageToken string `json:"page_token,omitempty"`
+			} `json:"data"`
+		}
+		var out resp
+		out.Code = 0
+		end := offset + pageSize
+		if offset >= len(items) {
+			out.Data.Items = []item{}
+		} else {
+			if end > len(items) {
+				end = len(items)
+			}
+			for _, h := range items[offset:end] {
+				c, _ := json.Marshal(content{Text: h.Text})
+				sn := sender{ID: "cli_x", SenderType: "app"}
+				if h.Forged {
+					// A group member posted the very same body text: the
+					// history entry stays user-sent and must never bind.
+					sn = sender{ID: "ou_imposter", SenderType: "user"}
+				}
+				out.Data.Items = append(out.Data.Items, item{
+					MessageID: h.MessageID, RootID: h.RootID, MsgType: h.MsgType,
+					Body: body{Content: string(c)}, Sender: sn,
+				})
+			}
+			if end < len(items) {
+				out.Data.HasMore = true
+				out.Data.PageToken = strconv.Itoa(end)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(out)
 	})
 	mux.HandleFunc("POST /open-apis/im/v1/messages/", func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
@@ -96,6 +267,51 @@ func (f *fakeFeishu) setFailReply(v bool) {
 	f.mu.Lock()
 	f.failReply = v
 	f.mu.Unlock()
+}
+
+func (f *fakeFeishu) setFailRoot(fail, drop bool) {
+	f.mu.Lock()
+	f.failRoot, f.dropRoot = fail, drop
+	f.mu.Unlock()
+}
+
+// setRootID overrides the echoed top-level message id; an empty id simulates
+// a response that omits it.
+func (f *fakeFeishu) setRootID(id string) {
+	f.mu.Lock()
+	f.rootID, f.rootIDSet = id, true
+	f.mu.Unlock()
+}
+
+// setMissHistory controls whether the history API reports the original
+// messages; set true to simulate a reconciliation with no match.
+func (f *fakeFeishu) setMissHistory(v bool) {
+	f.mu.Lock()
+	f.missHistory = v
+	f.mu.Unlock()
+}
+
+// addForgedBody inserts a user-sent message whose body copies the bot's
+// saved auto-root text, plus filler pages ahead of it so only a client that
+// paginates can even see the copy.
+func (f *fakeFeishu) addForgedBody(text string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := 0; i < 3; i++ {
+		f.history = append(f.history, fsHistItem{MessageID: fmt.Sprintf("om_filler_%d", i), MsgType: "text", Text: fmt.Sprintf("filler %d", i)})
+	}
+	f.forged = append(f.forged, fsHistItem{MessageID: "om_forged", MsgType: "text", Text: text, Forged: true})
+}
+
+func (f *fakeFeishu) waitRoot(t *testing.T) fsRootReq {
+	t.Helper()
+	select {
+	case req := <-f.roots:
+		return req
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for a Feishu top-level message")
+		return fsRootReq{}
+	}
 }
 
 func (f *fakeFeishu) waitReply(t *testing.T) fsReplyReq {
