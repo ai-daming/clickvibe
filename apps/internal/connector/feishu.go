@@ -503,10 +503,11 @@ func fsAttFailName(name string) string {
 }
 
 // handle downloads the message's attachments one by one. A failed download
-// names its item in attFailed and does not abort the rest: the successfully
-// downloaded attachments and the text still run their round, and the caller
-// reports every failed item. Only when nothing at all was received does the
-// whole job fail.
+// or a downloaded item whose content fails validation names its item in
+// attFailed and does not abort the rest: the successfully downloaded
+// attachments and the text still run their round, and the caller reports
+// every failed item. Only when nothing at all was received does the whole
+// job fail.
 func (h *feishuHub) handle(ctx context.Context, job fsJob) (Turn, []string, error) {
 	if len(job.Resources) > maxAttachments {
 		return Turn{}, nil, failf("飞书附件", "一次最多接收 %d 个附件", maxAttachments)
@@ -526,7 +527,8 @@ func (h *feishuHub) handle(ctx context.Context, job fsJob) (Turn, []string, erro
 		}
 		a, err := uploaded(name, b)
 		if err != nil {
-			return Turn{}, failed, err
+			failed = append(failed, fmt.Sprintf("- 第 %d 件「%s」：内容校验失败（%s）", i+1, fsAttFailName(ref.Name), errMessage(err, h.secrets)))
+			continue
 		}
 		files = append(files, a)
 		left -= int64(len(b))

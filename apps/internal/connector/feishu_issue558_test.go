@@ -186,6 +186,53 @@ func TestFeishuPartialDownloadFailureKeepsSuccessfulItems(t *testing.T) {
 	}
 }
 
+// TestFeishuValidationFailureKeepsValidAttachments covers: one attachment of
+// two downloads fine but its content fails validation (sniffed as an image
+// yet undecodable); the round still runs over the valid one, the failure
+// notice names exactly the failed item with its validation stage, and the
+// valid original is stored with its exact bytes.
+func TestFeishuValidationFailureKeepsValidAttachments(t *testing.T) {
+	ft := newFeishuTest(t, "部分有效。", nil)
+	const chat = "oc_valid"
+	ft.feishu.addMedia("om_v1", "ik_good", "good.png", "image/png", fsPNG)
+	// PNG signature so the sniffer calls it an image, garbage after the
+	// signature so the decoder rejects it: download succeeds, validation fails.
+	corrupt := append([]byte("\x89PNG\r\n\x1a\n"), []byte("not-a-real-png-body")...)
+	ft.feishu.addMedia("om_v1", "fk_corrupt", "corrupt.png", "image/png", corrupt)
+
+	content := fsPost(fsPostImg("ik_good"), fsPostFile("fk_corrupt", "corrupt.png"))
+	if code, _ := ft.postEvent(fsMediaBody("evt_v1", "om_v1", "", chat, "group", "post", content)); code != 200 {
+		t.Fatalf("webhook rejected: %d", code)
+	}
+	rep := ft.feishu.waitReply(t)
+	if !strings.Contains(rep.text, "部分有效。") {
+		t.Fatalf("model round did not run over the valid item: %q", rep.text)
+	}
+	notice := ft.feishu.waitReply(t)
+	if !strings.Contains(notice.text, "第 2 件「corrupt.png」") || !strings.Contains(notice.text, "校验失败") {
+		t.Fatalf("failure notice does not name the failed item: %q", notice.text)
+	}
+	ft.eng.mu.Lock()
+	var conv *conversation
+	for _, c := range ft.eng.st.st.Convs {
+		conv = c
+	}
+	var atts []Attachment
+	for _, m := range conv.Messages {
+		if m.Role == "user" {
+			atts = append(atts, m.Attachments...)
+		}
+	}
+	ft.eng.mu.Unlock()
+	if len(atts) != 1 {
+		t.Fatalf("stored %d attachments, want only the valid one", len(atts))
+	}
+	b, err := ft.eng.readFile(atts[0])
+	if err != nil || string(b) != string(fsPNG) {
+		t.Fatalf("valid original lost or altered: %v %q", err, b)
+	}
+}
+
 // TestFeishuTwoBotConfigsAlternateOnSharedDataDir covers #558's bot
 // isolation: swapping bot configurations over one data directory must not
 // let the new bot continue, read or confirm the old bot's session, while
