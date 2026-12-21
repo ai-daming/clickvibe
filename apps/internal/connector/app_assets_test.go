@@ -131,6 +131,42 @@ func TestAppAssetsServeEmbeddedFiles(t *testing.T) {
 	}
 }
 
+// Handler-level coverage: a real embedded asset answers 200 for GET and
+// 405 for HEAD with the console security headers still set.
+func TestAppAssetsHeadRejectedOnRealResource(t *testing.T) {
+	a := &appAssets{files: fstest.MapFS{
+		"index.html":         &fstest.MapFile{Data: []byte(`<div id="root"></div>`)},
+		"assets/index-a1.js": &fstest.MapFile{Data: []byte(`console.log("ok")`)},
+	}}
+	for _, tc := range []struct {
+		path, method string
+		code         int
+	}{
+		{"/app/", "GET", http.StatusOK},
+		{"/app/assets/index-a1.js", "GET", http.StatusOK},
+		{"/app/", "HEAD", http.StatusMethodNotAllowed},
+		{"/app/assets/index-a1.js", "HEAD", http.StatusMethodNotAllowed},
+		{"/app/assets/missing.js", "HEAD", http.StatusMethodNotAllowed},
+	} {
+		w := httptest.NewRecorder()
+		a.serve(w, httptest.NewRequest(tc.method, tc.path, nil))
+		if w.Code != tc.code {
+			t.Fatalf("%s %s: status %d, want %d", tc.method, tc.path, w.Code, tc.code)
+		}
+		if w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatalf("%s %s: missing console security headers: %v", tc.method, tc.path, w.Header())
+		}
+		if tc.method == "HEAD" && w.Header().Get("Allow") != "GET" {
+			t.Fatalf("%s %s: Allow header %q", tc.method, tc.path, w.Header().Get("Allow"))
+		}
+	}
+	w := httptest.NewRecorder()
+	a.redirectRoot(w, httptest.NewRequest("HEAD", "/app", nil))
+	if w.Code != http.StatusMethodNotAllowed || w.Header().Get("Allow") != "GET" {
+		t.Fatalf("HEAD /app: status %d allow %q", w.Code, w.Header().Get("Allow"))
+	}
+}
+
 // The embed FS must always carry the app shell: the tracked fallback is what
 // keeps `go test ./...` and `go build` working before the frontend is built.
 func TestAppFallbackEmbedded(t *testing.T) {
@@ -143,37 +179,23 @@ func TestAppFallbackEmbedded(t *testing.T) {
 	}
 }
 
-// GET-only: HEAD is served without a body, while write verbs are refused with
-// 405 on both /app/ and every embedded asset path.
+// GET-only contract: HEAD is refused with 405 on the entry, the redirect
+// mount and every embedded asset path, exactly like the write verbs.
 func TestAppConsoleGetOnly(t *testing.T) {
 	srv := newTestServer(t, nil, "")
 	c := newClient(t, srv)
 
-	for _, path := range []string{"/app/", "/app/index.html"} {
-		res, body := c.do("HEAD", path, "", "", "")
-		if res.StatusCode != http.StatusOK {
-			t.Fatalf("HEAD %s: status %d", path, res.StatusCode)
-		}
-		if len(body) != 0 {
-			t.Fatalf("HEAD %s: body must be empty, got %d bytes", path, len(body))
-		}
-		if ct := res.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
-			t.Fatalf("HEAD %s: content type %q", path, ct)
-		}
-		assertAppSecurityHeaders(t, "HEAD "+path, res)
-	}
-	// HEAD on a missing asset is still a read request: 404, never 405.
-	res, body := c.do("HEAD", "/app/assets/does-not-exist.js", "", "", "")
-	if res.StatusCode != http.StatusNotFound || len(body) != 0 {
-		t.Fatalf("HEAD missing asset: status %d body %d bytes", res.StatusCode, len(body))
-	}
-	assertAppSecurityHeaders(t, "HEAD missing asset", res)
-
-	for _, path := range []string{"/app/", "/app", "/app/assets/app.js"} {
-		for _, method := range []string{"POST", "PUT", "PATCH", "DELETE"} {
+	for _, path := range []string{"/app/", "/app", "/app/index.html", "/app/assets/app.js"} {
+		for _, method := range []string{"HEAD", "POST", "PUT", "PATCH", "DELETE"} {
 			res, _ := c.do(method, path, "application/json", "{}", "")
 			if res.StatusCode != http.StatusMethodNotAllowed {
 				t.Fatalf("%s %s must be 405, got %d", method, path, res.StatusCode)
+			}
+			// HEAD reaches the console handler itself and must carry the
+			// console security headers on the refusal; the mux answers the
+			// write verbs with its own bare 405.
+			if method == "HEAD" {
+				assertAppSecurityHeaders(t, method+" "+path, res)
 			}
 		}
 	}
