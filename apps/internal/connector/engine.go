@@ -164,17 +164,28 @@ func (e *Engine) Talk(ctx context.Context, in TalkInput) (Turn, error) {
 // Caller holds e.mu. Membership in an Issue topic does not grant access
 // to the original proposer's conversation or their materials.
 func (e *Engine) topicBinding(chat, root, user string) *conversation {
-	if c := e.st.st.Convs[e.st.st.Feishu[chat+"\x00"+user]]; c != nil && c.Project == e.cfg.Feishu.Project && c.IssueID != "" {
+	if c := e.st.st.Convs[e.st.st.Feishu[chat+"\x00"+user]]; c != nil && e.fsBotMatch(c) && c.Project == e.cfg.Feishu.Project && c.IssueID != "" {
 		return c
 	}
 	if root != "" && strings.HasPrefix(user, fsIDPre+fsChatGrp+":") {
 		for _, owner := range e.st.st.Convs {
-			if owner.Kind == "feishu" && owner.Project == e.cfg.Feishu.Project && owner.Chat == chat && owner.Root == root && owner.IssueID != "" {
+			if owner.Kind == "feishu" && e.fsBotMatch(owner) && owner.Project == e.cfg.Feishu.Project && owner.Chat == chat && owner.Root == root && owner.IssueID != "" {
 				return owner
 			}
 		}
 	}
 	return nil
+}
+
+// fsBotMatch reports whether a Feishu conversation is routable by the
+// currently configured bot. Conversations of another app never match:
+// swapping bot configurations on the same data directory must not let the
+// new bot continue, confirm or notify on the old bot's conversations.
+// Legacy conversations recorded before bot attribution have no owner on
+// file; they stay routable for continuity and are stamped with the
+// adopting bot when their user speaks.
+func (e *Engine) fsBotMatch(c *conversation) bool {
+	return c.Kind == "feishu" && (c.Bot == e.cfg.Feishu.AppID || c.Bot == "")
 }
 
 // TalkByFeishu routes a Feishu message into the conversation bound to
@@ -423,6 +434,22 @@ func (e *Engine) ConversationByFeishu(chat, user string) (*ConvView, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	id, ok := e.st.st.Feishu[chat+"\x00"+user]
+	if ok {
+		conv := e.st.st.Convs[id]
+		if conv != nil && conv.Kind == "feishu" && (conv.Bot == e.cfg.Feishu.AppID || conv.Bot == "") && conv.User == user {
+			ok = true
+		} else {
+			ok = false
+		}
+	}
+	if !ok {
+		for _, conv := range e.st.st.Convs {
+			if conv.Kind == "feishu" && (conv.Bot == e.cfg.Feishu.AppID || conv.Bot == "") && conv.User == user && conv.Chat == chat {
+				id, ok = conv.ID, true
+				break
+			}
+		}
+	}
 	if !ok {
 		return nil, false
 	}
@@ -587,9 +614,33 @@ func (e *Engine) lockedConversation(id, project, user, chat, root string) *conve
 		return conv
 	}
 	if chat != "" {
+		bot := e.cfg.Feishu.AppID
 		if id, ok := e.st.st.Feishu[chat+"\x00"+user]; ok {
 			conv := e.st.st.Convs[id]
-			if conv != nil && conv.Project == project {
+			if conv != nil && conv.Kind == "feishu" && conv.Bot == bot && conv.Project == project {
+				if root != "" && conv.Root == "" {
+					conv.Root = root
+				}
+				return conv
+			}
+		}
+		// The index slot may hold another bot's conversation for the same
+		// chat and user: look up this bot's own conversation directly, so
+		// alternating bot configurations neither cross into each other's
+		// sessions, drafts, confirms nor pending notifications.
+		for _, conv := range e.st.st.Convs {
+			if conv.Kind == "feishu" && conv.Bot == bot && conv.Project == project && conv.User == user && conv.Chat == chat {
+				if root != "" && conv.Root == "" {
+					conv.Root = root
+				}
+				return conv
+			}
+		}
+		// Legacy conversation without recorded ownership: adoptable by
+		// the first bot that uses it (see fsBotMatch).
+		for _, conv := range e.st.st.Convs {
+			if conv.Kind == "feishu" && conv.Bot == "" && conv.Project == project && conv.User == user && conv.Chat == chat {
+				conv.Bot = bot
 				if root != "" && conv.Root == "" {
 					conv.Root = root
 				}
@@ -597,6 +648,7 @@ func (e *Engine) lockedConversation(id, project, user, chat, root string) *conve
 			}
 		}
 		conv := e.st.newConversation("feishu", user, project, chat)
+		conv.Bot = bot
 		conv.Root = root
 		e.st.evict()
 		return conv

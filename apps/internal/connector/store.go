@@ -33,6 +33,14 @@ type conversation struct {
 	Project string `json:"project"`
 	Chat    string `json:"chat,omitempty"` // feishu chat_id
 	Root    string `json:"root,omitempty"` // feishu topic root message id
+	// Bot records the Feishu app (app_id) that owns this conversation.
+	// Swapping the bot configuration on the same data directory must never
+	// let the new bot continue, confirm or notify on the old bot's
+	// conversations; empty means a Web conversation or a legacy Feishu
+	// conversation created before bot attribution existed — such a
+	// conversation is adopted by the first bot that uses it, because with a
+	// single configured bot that app is the only determinable owner.
+	Bot  string `json:"bot,omitempty"`
 	IssueID string `json:"issue_id,omitempty"`
 	// Auto marks a topic root the connector created itself for a non-Feishu
 	// issue (GitHub/Web) in the bound group chat; there is no original
