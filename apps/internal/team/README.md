@@ -355,6 +355,10 @@ passes it to Codex as an MCP server and loads a temporary extension in Pi.
 Codex runs unattended with [per-tool approval](https://developers.openai.com/codex/config-reference/)
 limited to the current role's ClickVibe tools for this invocation. The sandbox,
 unrelated tools and human project approval rules stay in effect.
+Native session capture for the three CLIs — session storage locations,
+persistence flags, migration from `--no-session`/`--ephemeral` setups and the
+verification matrix — is described in
+[model-session-capture](../../../docs/design/model-session-capture.md).
 
 ## Filesystem write isolation
 
