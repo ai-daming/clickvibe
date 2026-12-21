@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"strings"
 	"sync"
 	"testing"
@@ -14,7 +15,7 @@ import (
 )
 
 func TestCardApprovalResult(t *testing.T) {
-	h := &feishuHub{secrets: []string{"secret-value"}}
+	h := &feishuHub{secrets: []string{"secret-value"}, logf: log.Printf}
 
 	check := func(t *testing.T, it protocol.Item, actErr, readErr error, want, avoid []string) {
 		t.Helper()

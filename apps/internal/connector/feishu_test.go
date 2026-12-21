@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -577,6 +578,7 @@ func TestFeishuQueueFullReturns503(t *testing.T) {
 		cli:     newFSClient(ft.eng.cfg.Feishu),
 		queue:   make(chan fsJob, 1),
 		secrets: []string{ft.eng.cfg.Feishu.AppSecret, ft.eng.cfg.Feishu.VerificationToken},
+		logf:    log.Printf,
 	}
 	hub.queue <- fsJob{Chat: "oc-full", Root: "om-full", User: "ou_a", Who: fsIdentity("p2p", "oc-full", "om-full", "ou_a"), Kind: "p2p", MsgID: "om-full"}
 	srv := httptest.NewServer(hub)

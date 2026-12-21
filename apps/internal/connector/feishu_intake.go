@@ -2,7 +2,6 @@ package connector
 
 import (
 	"context"
-	"log"
 	"strconv"
 	"strings"
 	"time"
@@ -120,7 +119,7 @@ func (h *feishuHub) onRoundUpdate(convID string, rs RoundState) {
 		if err := h.eng.st.save(); err != nil {
 			c.IntakeCardID = "" // nothing was sent; a later update may try again
 			h.eng.mu.Unlock()
-			log.Printf("intake: feishu 进展卡片未持久化，首发取消: %s", errMessage(err, h.secrets))
+			h.logf("intake: feishu 进展卡片未持久化，首发取消: %s", errMessage(err, h.secrets))
 			return
 		}
 	}
@@ -137,7 +136,7 @@ func (h *feishuHub) onRoundUpdate(convID string, rs RoundState) {
 		if err != nil {
 			// Unknown outcome: the persisted sentinel forbids a repost. The
 			// round itself is untouched; its final reply arrives reliably.
-			log.Printf("intake: feishu 进展卡片首发未确认: %s", errMessage(err, h.secrets))
+			h.logf("intake: feishu 进展卡片首发未确认: %s", errMessage(err, h.secrets))
 			return
 		}
 		h.eng.mu.Lock()
@@ -150,7 +149,7 @@ func (h *feishuHub) onRoundUpdate(convID string, rs RoundState) {
 			// The card exists with this id; in-memory updates keep patching
 			// it until the process exits, and the persisted sentinel still
 			// forbids a repost after a restart.
-			log.Printf("intake: feishu 进展卡片消息号未持久化: %s", errMessage(err, h.secrets))
+			h.logf("intake: feishu 进展卡片消息号未持久化: %s", errMessage(err, h.secrets))
 		}
 		return
 	}
@@ -159,7 +158,7 @@ func (h *feishuHub) onRoundUpdate(convID string, rs RoundState) {
 		return
 	}
 	if err := h.cli.patchCard(ctx, cardID, intakeCard(rs)); err != nil {
-		log.Printf("intake: feishu 进展卡片更新未确认: %s", errMessage(err, h.secrets))
+		h.logf("intake: feishu 进展卡片更新未确认: %s", errMessage(err, h.secrets))
 		h.markIntake(cid, now, roundLastN(rs), true)
 		return
 	}
@@ -197,7 +196,7 @@ func (h *feishuHub) foldIntake(ctx context.Context, cid, root, cardID string, rs
 		"本轮已结束：进度卡片未能正常收尾，结果以下方回复为准。"); err == nil {
 		return
 	}
-	log.Printf("intake: feishu 终态卡片收尾降级未确认: %s", errMessage(err, h.secrets))
+	h.logf("intake: feishu 终态卡片收尾降级未确认: %s", errMessage(err, h.secrets))
 }
 
 // scheduleIntakeLocked arms the one flush timer of the current round. Caller
@@ -242,7 +241,7 @@ func (h *feishuHub) flushIntake(cid string, seq int64) {
 	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
 	defer cancel()
 	if err := h.cli.patchCard(ctx, cardID, intakeCard(rs)); err != nil {
-		log.Printf("intake: feishu 进展卡片补发未确认: %s", errMessage(err, h.secrets))
+		h.logf("intake: feishu 进展卡片补发未确认: %s", errMessage(err, h.secrets))
 		h.markIntake(cid, at, roundLastN(rs), true)
 		return
 	}

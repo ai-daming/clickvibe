@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -270,12 +269,15 @@ func cardHeaderTemplate(t *testing.T, card map[string]any) any {
 	return header["template"]
 }
 
-func captureProgressLogs(t *testing.T) *bytes.Buffer {
+// captureProgressLogs redirects one hub's log sink into the returned
+// buffer; the process-wide logger stays untouched so parallel tests
+// never race on shared log state.
+func captureProgressLogs(t *testing.T, h *feishuHub) *bytes.Buffer {
 	t.Helper()
 	var buf bytes.Buffer
-	prev := log.Writer() // restore whatever was installed, not a hardcoded stderr
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(prev) })
+	prev := h.logf
+	h.logf = func(format string, args ...any) { fmt.Fprintf(&buf, format, args...) }
+	t.Cleanup(func() { h.logf = prev })
 	return &buf
 }
 
@@ -395,9 +397,9 @@ func TestFeishuProgressThrottleAndIdenticalSkip(t *testing.T) {
 // ---- failure, 429 and non-updatable message: bounded, redacted, no loop ----
 
 func TestFeishuProgressFailureSuppressUntilChange(t *testing.T) {
-	logs := captureProgressLogs(t)
 	pf := newProgressFeishu(t)
 	pt := newProgressTest(t, "", pf)
+	logs := captureProgressLogs(t, pt.hub)
 	pt.bindConv("demo", "demo-1", "oc1", "om_r1", "ou_a", false)
 	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "requirements", Pulse: "启动"}, true)
 	if r := pt.waitReq(); r.kind != "post" {
@@ -986,9 +988,9 @@ func progressMembersTestView(t *testing.T, s protocol.ProgressSummary) string {
 // ---- hostile member fields degrade safely and never leak into the card ----
 
 func TestFeishuProgressHostileMemberFieldsDegrade(t *testing.T) {
-	logs := captureProgressLogs(t)
 	pf := newProgressFeishu(t)
 	pt := newProgressTest(t, "", pf)
+	logs := captureProgressLogs(t, pt.hub)
 	pt.bindConv("demo", "demo-1", "oc1", "om_r1", "ou_a", false)
 	s := protocol.ProgressSummary{
 		Stage: "方案与开发验证", Pulse: "推进",
@@ -1434,9 +1436,9 @@ func TestFeishuProgressMilestoneFlow(t *testing.T) {
 // line nor a panel; a patch failure on a milestone change keeps the
 // bounded, redacted, suppressed failure contract.
 func TestFeishuProgressMilestoneHostileAndDegenerate(t *testing.T) {
-	logs := captureProgressLogs(t)
 	pf := newProgressFeishu(t)
 	pt := newProgressTest(t, "", pf)
+	logs := captureProgressLogs(t, pt.hub)
 	pt.bindConv("demo", "demo-1", "oc1", "om_r1", "ou_a", false)
 	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "development", Pulse: "推进"}, true)
 	if r := pt.waitReq(); r.kind != "post" {

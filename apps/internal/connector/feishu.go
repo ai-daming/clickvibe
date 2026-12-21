@@ -106,8 +106,9 @@ type feishuHub struct {
 	cli      *fsClient
 	queue    chan fsJob
 	secrets  []string
-	delivery sync.Mutex // preserve the order of replies and Team events
-	mu       sync.Mutex // serializes see-event + enqueue so a slot is never lost after marking
+	logf     func(string, ...any) // per-hub log sink; the global logger stays untouched for parallel tests
+	delivery sync.Mutex           // preserve the order of replies and Team events
+	mu       sync.Mutex           // serializes see-event + enqueue so a slot is never lost after marking
 
 	// Pre-issue intake progress card. intakeMu orders every card write
 	// (scheduled flush, in-round patch, terminal fold) against the others;
@@ -128,6 +129,7 @@ func newFeishuHub(eng *Engine, cfg FeishuConfig) *feishuHub {
 		foldRetries:    fsIntakeFoldRetries,
 		foldBackoff:    fsIntakeFoldBackoff,
 		secrets:        []string{cfg.AppSecret, cfg.VerificationToken},
+		logf:           log.Printf,
 	}
 	if d, ok := eng.desk.(interface {
 		OnIssueMessageDeferred(func(protocol.Item, protocol.Comment))
@@ -236,7 +238,7 @@ func (h *feishuHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	first, err := h.enqueue(job, eventID)
 	if err != nil {
-		log.Printf("intake: feishu admission: %s", errMessage(err, h.secrets))
+		h.logf("intake: feishu admission: %s", errMessage(err, h.secrets))
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "事件队列暂时不可用，请稍后重试"})
 		return
 	}
@@ -341,7 +343,7 @@ func (h *feishuHub) loop() {
 	worker := func(jobs <-chan fsJob) {
 		for job := range jobs {
 			if err := h.begin(job); err != nil {
-				log.Printf("feishu queue: %s", errMessage(err, h.secrets))
+				h.logf("feishu queue: %s", errMessage(err, h.secrets))
 			} else {
 				h.process(job)
 			}
@@ -404,7 +406,7 @@ func (h *feishuHub) process(job fsJob) {
 			key += "-" + strconv.Itoa(i)
 		}
 		if err := h.cli.reply(ctx, job.Root, key, part); err != nil {
-			log.Printf("intake: feishu 分段 %d 发送失败，后续分段不再发送：%s", i+1, errMessage(err, h.secrets))
+			h.logf("intake: feishu 分段 %d 发送失败，后续分段不再发送：%s", i+1, errMessage(err, h.secrets))
 			break
 		}
 	}
@@ -431,7 +433,7 @@ func (h *feishuHub) process(job fsJob) {
 			h.eng.mu.Unlock()
 		}
 		if _, err := h.cli.sendCard(ctx, root, "feishu-"+job.MsgID+"-start", h.startCard(root, turn.DevRound)); err != nil {
-			log.Printf("intake: feishu 开始开发卡片发送失败：%s", errMessage(err, h.secrets))
+			h.logf("intake: feishu 开始开发卡片发送失败：%s", errMessage(err, h.secrets))
 		}
 	}
 	for i, a := range turn.Attachments {
@@ -443,7 +445,7 @@ func (h *feishuHub) process(job fsJob) {
 		if err != nil {
 			notice := "附件「" + a.Name + "」未确认送达，请先核对话题。" + errMessage(err, h.secrets)
 			if sendErr := h.cli.reply(ctx, job.Root, key+"-notice", notice); sendErr != nil {
-				log.Printf("intake: feishu 附件结果通知失败 %s", errMessage(sendErr, h.secrets))
+				h.logf("intake: feishu 附件结果通知失败 %s", errMessage(sendErr, h.secrets))
 			}
 		}
 	}
