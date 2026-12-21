@@ -73,7 +73,17 @@ type conversation struct {
 	// clears it, and only a matching token may start the authorized
 	// contract round. Persisted so a restart cannot resurrect an expired
 	// button; absent in older state files reads as none.
-	DevRound   string        `json:"dev_round,omitempty"`
+	DevRound string `json:"dev_round,omitempty"`
+	// IntakeCardID is the Feishu message id of the single pre-issue
+	// progress card in the original topic, mirroring ProgressCardID's
+	// semantics: the reserved sentinel "-" is persisted before the first
+	// POST and replaced by the echoed message id, so an unknown first-send
+	// outcome never duplicates the progress card. The final reply still
+	// travels the ordinary reliable reply path.
+	IntakeCardID string `json:"intake_card_id,omitempty"`
+	// round is the live action stream of the current/last intake round.
+	// Runtime-only on purpose (see RoundState).
+	round      *RoundState   `json:"-"`
 	busy       bool          `json:"-"`
 	confirming chan struct{} `json:"-"`
 	Pending    *draft        `json:"pending,omitempty"`

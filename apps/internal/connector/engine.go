@@ -55,8 +55,13 @@ type ConvView struct {
 	Confirms   map[int]confirmRecord `json:"confirms"`
 	// DevRound exposes the still-valid start-development token; empty means
 	// the channel must not render the button (new message or restart).
-	DevRound  string    `json:"dev_round,omitempty"`
-	UpdatedAt time.Time `json:"updated_at"`
+	DevRound string `json:"dev_round,omitempty"`
+	// Round is the last intake round's live action stream, including its
+	// terminal state; nil when no round ran in this process. Runtime-only:
+	// a restart mid-round leaves nothing running, so no channel can stay
+	// stuck in a loading state.
+	Round     *RoundState `json:"round,omitempty"`
+	UpdatedAt time.Time   `json:"updated_at"`
 }
 
 // Engine is the Server-side Web/Feishu conversation router.
@@ -64,6 +69,9 @@ type Engine struct {
 	desk protocol.Desk
 	cfg  Config
 	st   *store
+	// rounds delivers ordered round-update notifications outside the
+	// engine lock; nil until first use.
+	rounds *roundHub
 
 	secrets  []string
 	mu       sync.Mutex
@@ -86,12 +94,16 @@ func newEngine(desk protocol.Desk, cfg Config) (*Engine, error) {
 		return nil, err
 	}
 	secrets := []string{cfg.Feishu.AppSecret, cfg.Feishu.VerificationToken, cfg.Token}
-	return &Engine{
+	e := &Engine{
 		desk:    desk,
 		cfg:     cfg,
 		st:      st,
 		secrets: secrets,
-	}, nil
+	}
+	if cfg.OnRoundUpdate != nil {
+		e.rounds = newRoundHub(cfg.OnRoundUpdate)
+	}
+	return e, nil
 }
 
 // Talk appends one user message and runs one model round (when configured).
@@ -342,6 +354,10 @@ func convView(c *conversation) *ConvView {
 		ArchivedAt: c.ArchivedAt,
 		UpdatedAt:  c.UpdatedAt,
 		Confirms:   map[int]confirmRecord{},
+	}
+	if c.round != nil {
+		snap := c.round.snapshot()
+		v.Round = &snap
 	}
 	v.Messages = append(v.Messages, c.Messages...)
 	// Only the confirmable draft or already confirmed drafts are visible;

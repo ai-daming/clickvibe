@@ -233,6 +233,17 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		q.Pending = &snapshot
 	}
 	files := materialIndex(c.Messages)
+	// The round's live action stream opens now and always closes on return:
+	// done when a final reply reaches the user, failed on every error path,
+	// so no channel stays stuck in a running state.
+	e.beginRoundLocked(c)
+	defer func() {
+		if turnErr != nil {
+			e.endRoundLocked(c, RoundFailed, turnErr.Error())
+		} else {
+			e.endRoundLocked(c, RoundDone, "")
+		}
+	}()
 	var gate sync.Mutex
 	var closed, attempted bool
 	var issue protocol.Issue
@@ -252,7 +263,11 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 	q.Scope = scope
 	e.mu.Unlock()
 	start := time.Now()
-	result, err := cfg.discuss(ctx, q)
+// Real action events from the negotiated NDJSON stream feed this round's
+// live action stream in arrival order; an Intake answering plain JSON
+// simply emits nothing.
+	onAction := func(ev dialog.Event) { e.roundEvent(c, ev.Phase, ev.Summary) }
+	result, err := cfg.discussStream(ctx, q, onAction)
 	release()
 	gate.Lock()
 	closed = true
