@@ -59,6 +59,12 @@ type conversation struct {
 	Drafts      []draft               `json:"drafts"`
 	Confirms    map[int]confirmRecord `json:"confirms"`
 	NextVersion int                   `json:"next_version"`
+	// Delivery records the per-part send result of assistant attachments
+	// in the original Feishu topic, keyed by material id. true means the
+	// recipient actually received that part. Persisted so a restart cannot
+	// lose the fact that consent still awaits a missing attachment. nil
+	// means no delivery fact was ever recorded (legacy conversations).
+	Delivery map[string]bool `json:"delivery,omitempty"`
 	// ProgressCardID is the Feishu message id of the single progress status
 	// card in the original topic; empty means no card was ever sent, so the
 	// first progress tick after a restart cannot duplicate it. The reserved

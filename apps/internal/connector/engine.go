@@ -429,6 +429,50 @@ func (e *Engine) itemOf(ctx context.Context, project, issueID string) (protocol.
 	return it, true, nil
 }
 
+// undeliveredMaterial reports the name of one draft-round attachment whose
+// confirmed delivery to the original Feishu topic is still missing; empty
+// means every part arrived or no delivery fact was ever recorded (legacy
+// conversations whose facts cannot be backfilled). The check reads only
+// the message that carries the draft version itself.
+func undeliveredMaterial(c *conversation, version int) string {
+	if c.Kind != "feishu" || c.Delivery == nil {
+		return ""
+	}
+	for _, m := range c.Messages {
+		if m.DraftVersion != version {
+			continue
+		}
+		for _, a := range m.Attachments {
+			if a.ID != "" && !c.Delivery[a.ID] {
+				return a.Name
+			}
+		}
+	}
+	return ""
+}
+
+// SetDelivery records the per-part send result of one round's materials in
+// the original Feishu topic. Persisted before the caller reports anything
+// to the user, so a restart cannot lose the fact that consent still
+// awaits a missing attachment. Unknown conversations are rejected.
+func (e *Engine) SetDelivery(convID string, delivered map[string]bool) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	c := e.st.st.Convs[convID]
+	if c == nil {
+		return failStatus(404, "delivery", "会话不存在")
+	}
+	if c.Delivery == nil {
+		c.Delivery = map[string]bool{}
+	}
+	for id, ok := range delivered {
+		if id != "" {
+			c.Delivery[id] = ok
+		}
+	}
+	return e.st.save()
+}
+
 // ConversationByFeishu returns the conversation bound to (chat, sender).
 func (e *Engine) ConversationByFeishu(chat, user string) (*ConvView, bool) {
 	e.mu.Lock()
@@ -718,6 +762,9 @@ func (e *Engine) reuseLocked(ctx context.Context, user, convID string, version i
 	}
 	if d == nil || version != conv.Confirmable {
 		return protocol.Item{}, failStatus(409, "reuse", "草稿版本不存在或已过期")
+	}
+	if name := undeliveredMaterial(conv, version); name != "" {
+		return protocol.Item{}, failStatus(409, "reuse", "关键附件 %s 尚未确认送达原话题，暂不能视为同意；请核对附件后再选择", name)
 	}
 	if conv.IssueID != "" {
 		return protocol.Item{}, failStatus(409, "reuse", "会话已绑定 Issue #%s", conv.IssueID)

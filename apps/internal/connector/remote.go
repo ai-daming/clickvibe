@@ -201,6 +201,12 @@ func (e *Engine) Confirm(ctx context.Context, user, id string, version int, ack 
 	if c.IssueID != "" || d == nil || d.Version != version {
 		return protocol.Issue{}, failStatus(409, "confirm", "草稿版本不存在或已过期")
 	}
+	// 关键附件未送达时不视为同意：飞书原话题里，草稿消息附带的标注图、
+	// HTML 或文档必须逐件确认送达后，用户的确认才生效。仅当该会话从未
+	// 记录过分项投递（历史会话，投递事实无从补录）时放行。
+	if name := undeliveredMaterial(c, version); name != "" {
+		return protocol.Issue{}, failStatus(409, "confirm", "关键附件 %s 尚未确认送达原话题，暂不能视为同意；请核对附件后再确认", name)
+	}
 
 	c.confirming = make(chan struct{})
 	c.busy = true
