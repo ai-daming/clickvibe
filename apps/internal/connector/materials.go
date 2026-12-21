@@ -39,9 +39,29 @@ func uploaded(name string, data []byte) (Attachment, error) {
 			if ct == "text/plain" {
 				ct = "text/markdown"
 			}
+		default:
+			// Content sniffing cannot see inside media containers, so a real
+			// voice note or screen recording arrives as octet-stream. The file
+			// extension is the only remaining signal; a detected type is never
+			// overridden. Unmapped or mislabelled files stay download-only.
+			if ct == "application/octet-stream" {
+				if byExt, ok := mediaExtTypes[ext]; ok {
+					ct = byExt
+				}
+			}
 		}
 	}
 	return Attachment{Name: name, ContentType: ct, Data: data, Size: len(data)}, nil
+}
+
+// mediaExtTypes maps common audio/video file extensions to their media
+// types for uploads whose bytes cannot be sniffed (see uploaded).
+var mediaExtTypes = map[string]string{
+	".webm": "audio/webm", ".wav": "audio/wav", ".mp3": "audio/mpeg",
+	".m4a": "audio/mp4", ".ogg": "audio/ogg", ".oga": "audio/ogg",
+	".opus": "audio/ogg", ".flac": "audio/flac", ".aac": "audio/aac",
+	".mp4": "video/mp4", ".mov": "video/quicktime",
+	".mkv": "video/x-matroska", ".avi": "video/x-msvideo",
 }
 
 // validMaterialID allows only a single safe path component, so a
@@ -331,14 +351,29 @@ func (h *Handler) material(w http.ResponseWriter, r *http.Request, user string) 
 		writeErr(w, causef("读取附件", h.eng.secrets, err))
 		return
 	}
+	// Inline serving covers images plus the previewable audio, video and
+	// text kinds; everything else — and every explicit download — stays an
+	// attachment. HTML runs behind a doubly isolated sandbox (frame sandbox
+	// attribute on the console side, CSP sandbox with scripts only here),
+	// so previews can be interactive without gaining same-origin access.
 	mode, kind := "attachment", "application/octet-stream"
-	if previewImage(a.ContentType) && r.URL.Query().Get("download") != "1" {
-		mode, kind = "inline", a.ContentType
+	html := false
+	if r.URL.Query().Get("download") != "1" {
+		if previewImage(a.ContentType) {
+			mode, kind = "inline", a.ContentType
+		} else if previewInline(a.ContentType) {
+			mode, kind = "inline", a.ContentType
+			html = strings.HasPrefix(strings.ToLower(a.ContentType), "text/html")
+		}
 	}
 	w.Header().Set("Content-Disposition", mime.FormatMediaType(mode, map[string]string{"filename": a.Name}))
 	w.Header().Set("Content-Type", kind)
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	if html {
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; sandbox allow-scripts")
+	} else {
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	}
 	w.Write(b)
 }

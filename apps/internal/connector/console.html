@@ -114,16 +114,17 @@
           <input type="file" id="talk-files" multiple hidden aria-label="上传文件">
           <div class="row" style="margin-top:8px">
             <button type="button" class="btn" id="talk-add-files">添加文件</button>
+            <button type="button" class="btn" id="talk-record">录音</button>
             <button type="button" class="btn" id="talk-add-att">添加引用</button>
             <select id="talk-project" aria-label="项目"></select>
             <button type="submit" class="btn primary" id="talk-submit">发送</button>
           </div>
           <div id="talk-file-list"></div>
-          <div style="font-size:12px;color:var(--muted);margin-top:4px">可粘贴截图或拖放文件。含引用最多 10 项，文件合计不超过 50 MiB。</div>
+          <div style="font-size:12px;color:var(--muted);margin-top:4px">可粘贴截图、拖放文件或录音。含引用最多 10 项，文件合计不超过 50 MiB。</div>
         </form>
         <div class="banner" id="talk-banner" role="status"></div>
         <dialog id="material-preview">
-          <img id="material-preview-image" alt="材料预览">
+          <div id="material-preview-body"></div>
           <div class="row">
             <button type="button" class="btn" id="material-preview-close">关闭</button>
           </div>

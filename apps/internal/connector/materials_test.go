@@ -118,7 +118,8 @@ func TestWebBidirectionalMaterials(t *testing.T) {
 			if i == 0 && (!bytes.Equal(r.Body.Bytes(), pic) || r.Header().Get("Content-Type") != "image/png") {
 				t.Fatal("original image not preserved")
 			}
-			if i == 1 && (r.Body.String() != "# 范围" || !strings.HasPrefix(r.Header().Get("Content-Disposition"), "attachment")) {
+			if i == 1 && (r.Body.String() != "# 范围" || !strings.HasPrefix(r.Header().Get("Content-Disposition"), "inline") ||
+				r.Header().Get("Content-Type") != "text/markdown") {
 				t.Fatal("document mismatch", r.Body, r.Header())
 			}
 			if !strings.HasPrefix(get(u, a.Ref+"?download=1").Header().Get("Content-Disposition"), "attachment") {
