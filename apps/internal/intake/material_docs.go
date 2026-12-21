@@ -50,7 +50,7 @@ type docSnippet struct {
 
 // documentSegment is the cv_material locator for document attachments.
 // Bump the version whenever the parsing changes so derived results recompute.
-var documentSegment = segmentReader{Version: "docs-2", Read: readDocumentAdapter}
+var documentSegment = segmentReader{Version: "docs-3", Read: readDocumentAdapter}
 
 func init() { materialSegment["document"] = documentSegment }
 
@@ -815,44 +815,78 @@ type pdfText struct {
 	Page     int
 	Lines    []string
 	Readable bool // false for pages with no extractable text (scan pages, missing streams)
+	Partial  bool // at least one content stream of this page failed to decode
 }
 
-// pdfDoc is the outcome of walking a PDF's page tree.
+// maxDocPages bounds the page tree walk.
+const maxDocPages = maxDocLinesMax * 10
+
+// pdfDoc is the outcome of walking a PDF's page tree. Only pages[0:confirmed]
+// have provable physical page numbers; when the walk stops at a span whose
+// page count cannot be proven (unresolvable or cyclic kid ref, depth overflow,
+// node without Kids), everything from confirmed+1 on is a locating gap, not a
+// guessed number.
 type pdfDoc struct {
 	pages     []pdfText
 	declared  int  // page count declared by the page tree root /Count; 0 when unknown
-	truncated bool // scan limits or unresolvable objects cut the walk short
+	confirmed int  // number of pages with provable physical numbers
+	truncated bool // scan limits or unprovable spans cut the walk short
 }
 
 func readPDF(name string, data []byte, loc DocLoc) (docSnippet, error) {
-	doc, truncated := pdfPages(data)
+	doc, _ := pdfPages(data)
 	if len(doc.pages) == 0 {
 		return docSnippet{}, fmt.Errorf("%s 未能按页树解析出任何页（可能已加密、页对象在未解析的对象流中或文件受损），未读全部内容", name)
 	}
+	confirmed := doc.confirmed
 	totalN := doc.declared
-	if totalN < len(doc.pages) {
-		totalN = len(doc.pages)
+	if totalN < confirmed {
+		totalN = confirmed
 	}
-	unreadable := 0
+	unreadable, partialPages := 0, 0
 	for _, p := range doc.pages {
 		if !p.Readable {
 			unreadable++
+		}
+		if p.Partial {
+			partialPages++
 		}
 	}
 	total := fmt.Sprintf("%d 页", totalN)
 	if unreadable > 0 {
 		total += fmt.Sprintf("，其中 %d 页无可提取文本（如扫描页）", unreadable)
 	}
-	if truncated {
-		total += "（部分页超出解析上限，未读）"
+	if partialPages > 0 {
+		total += fmt.Sprintf("，其中 %d 页部分内容流未解码", partialPages)
+	}
+	gapNote := ""
+	if confirmed < totalN {
+		if doc.declared > 0 {
+			gapNote = fmt.Sprintf("；第 %d–%d 页页码无法确认，未读", confirmed+1, totalN)
+		} else {
+			gapNote = fmt.Sprintf("；第 %d 页起页码无法确认，未读", confirmed+1)
+		}
+		total += gapNote
+	} else if doc.truncated {
+		total += "（部分内容超出解析上限，未读）"
 	}
 	if loc.Page > totalN {
 		return docSnippet{}, fmt.Errorf("%s 共 %d 页，没有第 %d 页", name, totalN, loc.Page)
 	}
+	if loc.Page > confirmed {
+		return docSnippet{}, fmt.Errorf("%s 第 %d 页起的页码无法按页树确认（该处页树不可解析或超出解析上限）%s，未读第 %d 页", name, confirmed+1, gapNote, loc.Page)
+	}
 	if loc.Page > 0 {
 		p := doc.pages[loc.Page-1]
 		if !p.Readable {
+			if p.Partial {
+				return docSnippet{}, fmt.Errorf("%s 第 %d 页的内容流无法解码（可能超出解析上限或已损坏），未读该页内容", name, loc.Page)
+			}
 			return docSnippet{}, fmt.Errorf("%s 第 %d 页无可提取文本（可能为扫描页），未读该页内容", name, loc.Page)
+		}
+		pageTotal := total
+		if p.Partial {
+			pageTotal += "，本页部分内容流未解码，本页内容可能不全"
 		}
 		lines := p.Lines
 		start, n := anchorRange(loc.Paragraph, loc.Count, len(lines))
@@ -860,8 +894,8 @@ func readPDF(name string, data []byte, loc DocLoc) (docSnippet, error) {
 		return docSnippet{
 			body:    out,
 			covered: fmt.Sprintf("第 %d 页第 %d–%d 行", loc.Page, start, start+n-1),
-			total:   total,
-			partial: unreadable > 0 || len(doc.pages) > 1 || start > 1 || start-1+n < len(lines) || strings.Contains(out, "此后内容未读") || truncated,
+			total:   pageTotal,
+			partial: unreadable > 0 || p.Partial || len(doc.pages) > 1 || start > 1 || start-1+n < len(lines) || strings.Contains(out, "此后内容未读") || doc.truncated,
 		}, nil
 	}
 	var lines []string
@@ -874,7 +908,7 @@ func readPDF(name string, data []byte, loc DocLoc) (docSnippet, error) {
 		body:    out,
 		covered: fmt.Sprintf("全文第 %d–%d 行", start, start+n-1),
 		total:   total,
-		partial: unreadable > 0 || start > 1 || start-1+n < len(lines) || strings.Contains(out, "此后内容未读") || truncated,
+		partial: unreadable > 0 || partialPages > 0 || start > 1 || start-1+n < len(lines) || strings.Contains(out, "此后内容未读") || doc.truncated,
 	}, nil
 }
 
@@ -891,10 +925,11 @@ var (
 )
 
 // pdfPages walks the document's page tree (Catalog → Pages → Kids) so each
-// extracted text block is bound to its physical page number. Pages without
-// extractable text (scanned pages, missing streams) keep their slot in the
-// order and are returned with Readable=false; declared counts and truncation
-// are reported so callers can state real coverage and gaps.
+// extracted text block is bound to its physical page number. A span whose
+// page count cannot be proven (unresolvable or cyclic kid ref, depth
+// overflow, node without Kids) ends the walk: pages before it keep their
+// confirmed numbers and everything after it is reported as a locating gap
+// rather than a guessed number. Decompression shares one cumulative budget.
 func pdfPages(data []byte) (doc pdfDoc, truncated bool) {
 	if len(data) > maxDocScan {
 		data = data[:maxDocScan]
@@ -930,8 +965,11 @@ func pdfPages(data []byte) (doc pdfDoc, truncated bool) {
 	if cm := pdfCountRe.FindSubmatch(treeBody); cm != nil {
 		doc.declared = atoi(pdfNum(cm[1]))
 	}
-	visited := map[int]bool{}
-	pdfWalk(objs, treeRef, visited, 0, &doc)
+	budget := maxDocScan
+	if !pdfWalk(objs, treeRef, map[int]bool{}, 0, &budget, &doc) {
+		doc.truncated = true
+	}
+	doc.confirmed = len(doc.pages)
 	return doc, doc.truncated
 }
 
@@ -950,40 +988,44 @@ func findObject(objs map[int][]byte, marker string) ([]byte, bool) {
 }
 
 // pdfWalk visits a page-tree node in physical order, depth-bounded and
-// cycle-guarded. Page slots with unresolvable objects still take a number so
-// later pages are not misattributed.
-func pdfWalk(objs map[int][]byte, ref int, visited map[int]bool, depth int, doc *pdfDoc) {
-	if depth > 32 || visited[ref] || len(doc.pages) >= maxDocLinesMax*10 {
-		if visited[ref] {
-			doc.truncated = true
-		}
-		return
+// cycle-guarded. It returns false once the page count of a remaining span
+// cannot be proven: pages already collected keep their confirmed numbers and
+// the caller must not number anything after this point.
+func pdfWalk(objs map[int][]byte, ref int, visited map[int]bool, depth int, budget *int, doc *pdfDoc) bool {
+	if visited[ref] || depth > 32 || len(doc.pages) >= maxDocPages {
+		return false
 	}
 	visited[ref] = true
 	body, ok := objs[ref]
 	if !ok {
-		doc.pages = append(doc.pages, pdfText{Page: len(doc.pages) + 1, Readable: false})
-		doc.truncated = true
-		return
+		return false
 	}
 	if bytes.Contains(body, []byte("/Pages")) {
 		km := pdfKidsRe.FindSubmatch(body)
 		if km == nil {
-			return
+			return false
 		}
 		for _, rm := range pdfRefRe.FindAllSubmatch(km[1], -1) {
-			pdfWalk(objs, atoi(pdfNum(rm[1])), visited, depth+1, doc)
+			if !pdfWalk(objs, atoi(pdfNum(rm[1])), visited, depth+1, budget, doc) {
+				return false
+			}
+			if len(doc.pages) >= maxDocPages {
+				return false
+			}
 		}
-		return
+		return true
 	}
-	lines := pdfPageLines(objs, body, doc)
-	doc.pages = append(doc.pages, pdfText{Page: len(doc.pages) + 1, Lines: lines, Readable: len(lines) > 0})
+	lines, partial := pdfPageLines(objs, body, budget)
+	doc.pages = append(doc.pages, pdfText{Page: len(doc.pages) + 1, Lines: lines, Readable: len(lines) > 0, Partial: partial})
+	return true
 }
 
 // pdfPageLines concatenates, in order, the text extracted from every content
 // stream the page references (a single /Contents ref or an array of them).
-// Pages with no readable streams return no lines.
-func pdfPageLines(objs map[int][]byte, body []byte, doc *pdfDoc) []string {
+// The first stream that fails to decode ends the page's extraction: the
+// decoded prefix is kept, the rest of the page is a gap, and the page is
+// marked partial without discarding what was already decoded.
+func pdfPageLines(objs map[int][]byte, body []byte, budget *int) (lines []string, partial bool) {
 	var refs []int
 	if am := pdfContsArrRe.FindSubmatch(body); am != nil {
 		for _, rm := range pdfRefRe.FindAllSubmatch(am[1], -1) {
@@ -993,49 +1035,53 @@ func pdfPageLines(objs map[int][]byte, body []byte, doc *pdfDoc) []string {
 		refs = append(refs, atoi(pdfNum(m[1])))
 	}
 	if len(refs) == 0 {
-		return nil
+		return nil, false
 	}
-	var lines []string
 	for _, ref := range refs {
 		cb, ok := objs[ref]
 		if !ok {
-			doc.truncated = true
-			continue
+			return lines, true
 		}
-		content := pdfStreamBody(cb)
-		if content == nil {
-			doc.truncated = true
-			continue
-		}
-		if len(content) > maxDocScan {
-			content = content[:maxDocScan]
-			doc.truncated = true
+		content, ok := pdfStreamBody(cb, budget)
+		if !ok {
+			return lines, true
 		}
 		lines = append(lines, pdfTextLines(content)...)
 	}
-	return lines
+	return lines, false
 }
 
 // pdfStreamBody pulls the stream payload out of an object and decompresses it
-// when it is not plain text operators.
-func pdfStreamBody(body []byte) []byte {
+// when it is not plain text operators. The cumulative decode budget bounds
+// the total bytes all streams of the document may occupy; a stream that
+// would exceed it fails rather than starving later pages.
+func pdfStreamBody(body []byte, budget *int) ([]byte, bool) {
 	m := pdfStreamRe.FindSubmatchIndex(body)
 	if m == nil {
-		return nil
+		return nil, false
 	}
 	raw := body[m[2]:m[3]]
 	if looksTextOps(raw) {
-		return raw
+		if len(raw) > *budget {
+			*budget = 0
+			return nil, false
+		}
+		*budget -= len(raw)
+		return raw, true
+	}
+	if *budget <= 0 {
+		return nil, false
 	}
 	zr, err := zlib.NewReader(bytes.NewReader(raw))
 	if err != nil {
-		return nil
+		return nil, false
 	}
-	b, err := io.ReadAll(io.LimitReader(zr, maxDocScan))
-	if err != nil || !looksTextOps(b) {
-		return nil
+	b, err := io.ReadAll(io.LimitReader(zr, int64(*budget)+1))
+	if err != nil || !looksTextOps(b) || len(b) > *budget {
+		return nil, false
 	}
-	return b
+	*budget -= len(b)
+	return b, true
 }
 
 func looksTextOps(b []byte) bool {

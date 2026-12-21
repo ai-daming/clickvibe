@@ -18,12 +18,16 @@ import (
 
 // pdfDoc builds a minimal PDF whose pages each carry one uncompressed or
 // Flate-compressed content stream, enough for the bounded extractor. scan
-// pages carry no contents; extra streams become a multi-element /Contents.
+// pages carry no contents; extra streams become a multi-element /Contents;
+// brokenExtra appends a ref to a missing stream object to /Contents; huge
+// uses a Flate stream that decompresses past the cumulative decode cap.
 type pdfPage struct {
-	text  string
-	flate bool
-	scan  bool     // page with no extractable text (no /Contents)
-	extra []string // additional streams appended to /Contents [a b ...]
+	text        string
+	flate       bool
+	scan        bool     // page with no extractable text (no /Contents)
+	extra       []string // additional streams appended to /Contents [a b ...]
+	brokenExtra bool     // additional ref to a missing stream object
+	huge        bool     // Flate stream that decompresses past the decode cap
 }
 
 func buildPDF(pages []pdfPage) []byte {
@@ -47,6 +51,15 @@ func buildPDF(pages []pdfPage) []byte {
 		}
 		return writeObj(fmt.Sprintf("<< /Length %d >>\nstream\n%s\nendstream", len(content), content))
 	}
+	hugeStreamObj := func() int {
+		content := strings.Repeat("(x) Tj T* ", maxDocScan/5+40)
+		var z bytes.Buffer
+		w := zlib.NewWriter(&z)
+		w.Write([]byte(content))
+		w.Close()
+		content = z.String()
+		return writeObj(fmt.Sprintf("<< /Length %d >>\nstream\n%s\nendstream", len(content), content))
+	}
 	kids := []string{}
 	for _, p := range pages {
 		if p.scan {
@@ -54,9 +67,17 @@ func buildPDF(pages []pdfPage) []byte {
 			kids = append(kids, fmt.Sprintf("%d 0 R", pageN))
 			continue
 		}
-		refs := []string{fmt.Sprintf("%d 0 R", streamObj(p.text, p.flate))}
+		refs := []string{}
+		if p.huge {
+			refs = append(refs, fmt.Sprintf("%d 0 R", hugeStreamObj()))
+		} else {
+			refs = append(refs, fmt.Sprintf("%d 0 R", streamObj(p.text, p.flate)))
+		}
 		for _, e := range p.extra {
 			refs = append(refs, fmt.Sprintf("%d 0 R", streamObj(e, false)))
+		}
+		if p.brokenExtra {
+			refs = append(refs, "88 0 R")
 		}
 		pageN := writeObj(fmt.Sprintf("<< /Type /Page /Parent 2 0 R /Contents [%s] >>", strings.Join(refs, " ")))
 		kids = append(kids, fmt.Sprintf("%d 0 R", pageN))
@@ -77,6 +98,115 @@ func buildPDF(pages []pdfPage) []byte {
 		fmt.Fprintf(&body, "%010d 00000 n \n", off)
 	}
 	fmt.Fprintf(&body, "trailer\n<< /Size %d /Root %d 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objs)+1, len(objs), xref)
+	return body.Bytes()
+}
+
+// treeKid is one entry of a /Pages node's /Kids in the tree fixture: leaf
+// pages, a nested /Pages subtree, a reference to a missing object, or a node
+// whose /Kids entry refers to itself (cycle).
+type treeKid struct {
+	pages  []pdfPage // leaf pages held directly by this node
+	sub    []treeKid // nested /Pages kids, walked before the leaf pages
+	broken bool      // kid ref points to a missing object
+	loop   bool      // kid ref points back to this node
+}
+
+func treeCount(k treeKid) int {
+	n := len(k.pages)
+	for _, s := range k.sub {
+		n += treeCount(s)
+	}
+	return n
+}
+
+// buildTreePDF assembles a PDF whose page tree has real intermediate /Pages
+// nodes, so nested subtrees and their siblings can be exercised.
+func buildTreePDF(declared int, kids ...treeKid) []byte {
+	var objs []string
+	emit := func(s string) int {
+		objs = append(objs, s)
+		return len(objs)
+	}
+	streamN := func(text string, flate bool) int {
+		content := fmt.Sprintf("BT /F1 12 Tf 72 720 Td (%s) Tj T* (second line) Tj ET", text)
+		if flate {
+			var z bytes.Buffer
+			w := zlib.NewWriter(&z)
+			w.Write([]byte(content))
+			w.Close()
+			content = z.String()
+		}
+		return emit(fmt.Sprintf("<< /Length %d >>\nstream\n%s\nendstream", len(content), content))
+	}
+	hugeStreamN := func() int {
+		content := strings.Repeat("(x) Tj T* ", maxDocScan/5+40)
+		var z bytes.Buffer
+		w := zlib.NewWriter(&z)
+		w.Write([]byte(content))
+		w.Close()
+		content = z.String()
+		return emit(fmt.Sprintf("<< /Length %d >>\nstream\n%s\nendstream", len(content), content))
+	}
+	leafRef := func(p pdfPage) string {
+		if p.scan {
+			return fmt.Sprintf("%d 0 R", emit("<< /Type /Page >>"))
+		}
+		refs := []string{}
+		if p.huge {
+			refs = append(refs, fmt.Sprintf("%d 0 R", hugeStreamN()))
+		} else {
+			refs = append(refs, fmt.Sprintf("%d 0 R", streamN(p.text, p.flate)))
+		}
+		for _, e := range p.extra {
+			refs = append(refs, fmt.Sprintf("%d 0 R", streamN(e, false)))
+		}
+		if p.brokenExtra {
+			refs = append(refs, "88 0 R")
+		}
+		return fmt.Sprintf("%d 0 R", emit(fmt.Sprintf("<< /Type /Page /Contents [%s] >>", strings.Join(refs, " "))))
+	}
+	var node func(k treeKid) string
+	nodeWithCount := func(k treeKid, count int) string {
+		var kidRefs []string
+		for _, s := range k.sub {
+			kidRefs = append(kidRefs, node(s))
+		}
+		for _, p := range k.pages {
+			kidRefs = append(kidRefs, leafRef(p))
+		}
+		if k.broken {
+			kidRefs = append(kidRefs, "99 0 R")
+		}
+		nodeN := emit("")
+		if k.loop {
+			kidRefs = append(kidRefs, fmt.Sprintf("%d 0 R", nodeN))
+		}
+		objs[nodeN-1] = fmt.Sprintf("<< /Type /Pages /Kids [%s] /Count %d >>", strings.Join(kidRefs, " "), count)
+		return fmt.Sprintf("%d 0 R", nodeN)
+	}
+	node = func(k treeKid) string {
+		return nodeWithCount(k, treeCount(k))
+	}
+	root := treeKid{sub: kids}
+	rootCount := treeCount(root)
+	if declared > 0 {
+		rootCount = declared
+	}
+	rootRef := nodeWithCount(root, rootCount)
+	catN := emit(fmt.Sprintf("<< /Type /Catalog /Pages %s >>", rootRef))
+	body := bytes.Buffer{}
+	body.WriteString("%PDF-1.4\n")
+	offsets := []int{}
+	for i, o := range objs {
+		offsets = append(offsets, body.Len())
+		fmt.Fprintf(&body, "%d 0 obj\n%s\nendobj\n", i+1, o)
+	}
+	xref := body.Len()
+	fmt.Fprintf(&body, "xref\n0 %d\n0000000000 65535 f \n", len(objs)+1)
+	for _, off := range offsets {
+		fmt.Fprintf(&body, "%010d 00000 n \n", off)
+	}
+	fmt.Fprintf(&body, "trailer\n<< /Size %d /Root %d 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objs)+1, catN, xref)
 	return body.Bytes()
 }
 
@@ -292,6 +422,118 @@ func TestReadDocumentPDFSamePageMultipleStreamsKeepsOrder(t *testing.T) {
 	out, err = ReadDocument(att("报告.pdf", "application/pdf", data), DocLoc{Page: 2})
 	if err != nil || !strings.Contains(out, "次页") || strings.Contains(out, "首页") {
 		t.Fatalf("page-2 misattributed: %q err %v", out, err)
+	}
+}
+
+// 中间节点（多页子树）后面的可读兄弟页仍按物理页号编号，不错引。
+func TestReadDocumentPDFNestedSubtreeKeepsPhysicalOrder(t *testing.T) {
+	sub := treeKid{sub: []treeKid{
+		{pages: []pdfPage{{text: "子树第一页"}}},
+		{pages: []pdfPage{{text: "子树第二页", flate: true}}},
+	}}
+	data := buildTreePDF(3, sub, treeKid{pages: []pdfPage{{text: "兄弟页：附录"}}})
+	out, err := ReadDocument(att("报告.pdf", "application/pdf", data), DocLoc{Page: 3})
+	if err != nil || !strings.Contains(out, "兄弟页：附录") || !strings.Contains(out, "第 3 页") {
+		t.Fatalf("page-3 read wrong: %q err %v", out, err)
+	}
+	out, err = ReadDocument(att("报告.pdf", "application/pdf", data), DocLoc{Page: 2})
+	if err != nil || !strings.Contains(out, "子树第二页") {
+		t.Fatalf("page-2 read wrong: %q err %v", out, err)
+	}
+	out, err = ReadDocument(att("报告.pdf", "application/pdf", data), DocLoc{})
+	if err != nil || !strings.Contains(out, "共 3 页") {
+		t.Fatalf("whole read wrong: %q err %v", tail(out, 200), err)
+	}
+}
+
+// 损坏的多页子树：只保留已确认前缀，后续兄弟不再编号，如实报告定位缺口。
+func TestReadDocumentPDFBrokenSubtreeKeepsConfirmedPrefix(t *testing.T) {
+	data := buildTreePDF(3,
+		treeKid{sub: []treeKid{{pages: []pdfPage{{text: "首页：可确认"}}, broken: true}}},
+		treeKid{pages: []pdfPage{{text: "兄弟页：不应被错引"}}},
+	)
+	out, err := ReadDocument(att("报告.pdf", "application/pdf", data), DocLoc{Page: 1})
+	if err != nil || !strings.Contains(out, "首页：可确认") {
+		t.Fatalf("confirmed prefix page-1 read wrong: %q err %v", out, err)
+	}
+	// 第 2、3 页属于不可证明跨度：如实报缺口，不冒充兄弟页内容。
+	_, err = ReadDocument(att("报告.pdf", "application/pdf", data), DocLoc{Page: 2})
+	if err == nil || !strings.Contains(err.Error(), "页码无法按页树确认") || strings.Contains(err.Error(), "不应被错引") {
+		t.Fatalf("gap page-2 err: %v", err)
+	}
+	_, err = ReadDocument(att("报告.pdf", "application/pdf", data), DocLoc{Page: 3})
+	if err == nil || !strings.Contains(err.Error(), "页码无法按页树确认") {
+		t.Fatalf("gap page-3 err: %v", err)
+	}
+	// 全文读：确认前缀 + 缺口说明。
+	out, err = ReadDocument(att("报告.pdf", "application/pdf", data), DocLoc{})
+	if err != nil || !strings.Contains(out, "首页：可确认") || strings.Contains(out, "不应被错引") {
+		t.Fatalf("whole read wrong: %q err %v", out, err)
+	}
+	if !strings.Contains(out, "共 3 页") || !strings.Contains(out, "第 2–3 页页码无法确认，未读") {
+		t.Fatalf("coverage missing gap note: %q", tail(out, 200))
+	}
+	// 声明页数之外仍是范围错误。
+	if _, err := ReadDocument(att("报告.pdf", "application/pdf", data), DocLoc{Page: 4}); err == nil || strings.Contains(err.Error(), "页码无法按页树确认") {
+		t.Fatalf("out-of-range err: %v", err)
+	}
+}
+
+// Kids 自引用（环）也止步于已确认前缀，不虚构后续页号。
+func TestReadDocumentPDFCycleStopsAtConfirmedPrefix(t *testing.T) {
+	data := buildTreePDF(2,
+		treeKid{pages: []pdfPage{{text: "首页：可确认"}}, loop: true},
+		treeKid{pages: []pdfPage{{text: "后续页：不应被错引"}}},
+	)
+	out, err := ReadDocument(att("报告.pdf", "application/pdf", data), DocLoc{Page: 1})
+	if err != nil || !strings.Contains(out, "首页：可确认") {
+		t.Fatalf("confirmed prefix read wrong: %q err %v", out, err)
+	}
+	_, err = ReadDocument(att("报告.pdf", "application/pdf", data), DocLoc{Page: 2})
+	if err == nil || !strings.Contains(err.Error(), "页码无法按页树确认") {
+		t.Fatalf("gap page-2 err: %v", err)
+	}
+}
+
+// 同页多流部分失败：保留已解码前缀，逐页如实报缺口，后续页不受影响。
+func TestReadDocumentPDFPartialMultiStreamReportsGap(t *testing.T) {
+	data := buildPDF([]pdfPage{
+		{text: "第一段：可读", brokenExtra: true},
+		{text: "次页：完好"},
+	})
+	out, err := ReadDocument(att("报告.pdf", "application/pdf", data), DocLoc{Page: 1})
+	if err != nil || !strings.Contains(out, "第一段：可读") {
+		t.Fatalf("partial page-1 read wrong: %q err %v", out, err)
+	}
+	if !strings.Contains(out, "本页部分内容流未解码") {
+		t.Fatalf("partial note missing: %q", tail(out, 200))
+	}
+	out, err = ReadDocument(att("报告.pdf", "application/pdf", data), DocLoc{Page: 2})
+	if err != nil || !strings.Contains(out, "次页：完好") || !strings.Contains(out, "第 2 页") {
+		t.Fatalf("page-2 after partial page misattributed: %q err %v", out, err)
+	}
+	if strings.Contains(out, "本页部分内容流未解码") {
+		t.Fatalf("per-page partial note leaked to page-2: %q", tail(out, 200))
+	}
+	out, err = ReadDocument(att("报告.pdf", "application/pdf", data), DocLoc{})
+	if err != nil || !strings.Contains(out, "其中 1 页部分内容流未解码") {
+		t.Fatalf("whole read partial note missing: %q err %v", tail(out, 200), err)
+	}
+}
+
+// 累计解码上限：超过上限的流如实报缺口，不拖垮后面的页。
+func TestReadDocumentPDFDecodeBudgetCapsPerStream(t *testing.T) {
+	data := buildPDF([]pdfPage{
+		{huge: true},
+		{text: "次页：仍可读"},
+	})
+	_, err := ReadDocument(att("报告.pdf", "application/pdf", data), DocLoc{Page: 1})
+	if err == nil || !strings.Contains(err.Error(), "内容流无法解码") {
+		t.Fatalf("huge stream page err: %v", err)
+	}
+	out, err := ReadDocument(att("报告.pdf", "application/pdf", data), DocLoc{Page: 2})
+	if err != nil || !strings.Contains(out, "次页：仍可读") || !strings.Contains(out, "第 2 页") {
+		t.Fatalf("page-2 after decode cap misattributed: %q err %v", out, err)
 	}
 }
 
