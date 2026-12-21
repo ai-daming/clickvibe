@@ -129,10 +129,13 @@ func (t *materialTurn) readLocated(id string, raw json.RawMessage) modeltools.Re
 		t.mu.Unlock()
 	}
 	header := renderEnvelope(a, locKey, cached)
-	if len(cached.Images) > 0 {
-		content := make([]map[string]string, 0, len(cached.Images)+1)
+	if len(cached.Images) > 0 || len(cached.Audio) > 0 {
+		content := make([]map[string]string, 0, len(cached.Images)+len(cached.Audio)+1)
 		for _, img := range cached.Images {
 			content = append(content, map[string]string{"type": "image", "mimeType": img.Mime, "data": base64.StdEncoding.EncodeToString(img.Data)})
+		}
+		for _, au := range cached.Audio {
+			content = append(content, map[string]string{"type": "audio", "mimeType": au.Mime, "data": base64.StdEncoding.EncodeToString(au.Data)})
 		}
 		content = append(content, map[string]string{"type": "text", "text": header})
 		return modeltools.Result{Content: content}

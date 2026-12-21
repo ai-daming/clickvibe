@@ -7,6 +7,7 @@ import (
 	"image/color"
 	"image/png"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -101,14 +102,65 @@ func TestReadImageSegmentRejectsInvalidAndBroken(t *testing.T) {
 	}
 }
 
-func TestReadAudioSegmentReportsCoverageAndTranscriptionGap(t *testing.T) {
+// decodeWAVSeconds 解码并验证 WAV 片段，返回实际时长（秒）。
+// 音频验收必须证明片段真的可回听，并核对时间。
+func decodeWAVSeconds(t *testing.T, data []byte) float64 {
+	t.Helper()
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		return wavHeaderSeconds(t, data)
+	}
+	cmd := exec.Command("ffmpeg", "-v", "error", "-i", "pipe:0", "-f", "null", "-progress", "pipe:1", "-")
+	cmd.Stdin = bytes.NewReader(data)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("片段不是可回听的音频: %v", err)
+	}
+	var best float64
+	found := false
+	for _, line := range strings.Split(string(out), "\n") {
+		if !strings.HasPrefix(line, "out_time_us=") {
+			continue
+		}
+		v := strings.TrimPrefix(line, "out_time_us=")
+		if v == "N/A" {
+			continue
+		}
+		us, perr := strconv.ParseInt(v, 10, 64)
+		if perr != nil || us < 0 {
+			t.Fatalf("无法解析片段时长: %q", line)
+		}
+		best, found = float64(us)/1e6, true
+	}
+	if !found {
+		return wavHeaderSeconds(t, data)
+	}
+	return best
+}
+
+// wavHeaderSeconds 纯 Go 解析 WAV 头时长，供无 ffmpeg 环境下的核对。
+func wavHeaderSeconds(t *testing.T, data []byte) float64 {
+	t.Helper()
+	d, err := wavDuration(data)
+	if err != nil {
+		t.Fatalf("片段 WAV 头无法解析: %v", err)
+	}
+	return d
+}
+
+func TestReadAudioSegmentReturnsPlayableSegment(t *testing.T) {
 	mediaToolAvailable(t)
 	r, err := readAudioSegment(Attachment{Name: "a.wav", ContentType: "audio/wav", Data: wavBytes(t, 2)},
 		materialLocate{Start: ptr(0.5), End: ptr(1.5)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(r.Covered, "0.50–1.50") || !strings.Contains(r.Covered, "总时长 2.00") {
+	if len(r.Audio) != 1 || r.Audio[0].Mime != "audio/wav" {
+		t.Fatalf("应返回可回听音频片段: %+v", r)
+	}
+	if got := decodeWAVSeconds(t, r.Audio[0].Data); got < 0.9 || got > 1.1 {
+		t.Fatalf("片段实际时长 = %.2f, 期望约 1.00", got)
+	}
+	if !strings.Contains(r.Covered, "已返回 0.50–1.50") || !strings.Contains(r.Covered, "总时长 2.00") {
 		t.Fatalf("覆盖说明不对: %q", r.Covered)
 	}
 	var hasGap bool
@@ -128,8 +180,22 @@ func TestReadAudioSegmentOutOfRangeAndBroken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(r.Gaps) == 0 || !strings.Contains(strings.Join(r.Gaps, ";"), "超出时长") {
-		t.Fatalf("超出范围应记缺口: %+v", r.Gaps)
+	if len(r.Audio) != 0 || len(r.Gaps) == 0 || !strings.Contains(strings.Join(r.Gaps, ";"), "超出时长") {
+		t.Fatalf("超范围应记缺口且不返回片段: %+v", r)
+	}
+	if strings.Contains(r.Covered, "已返回") {
+		t.Fatalf("无片段时不应声称覆盖: %q", r.Covered)
+	}
+	// 终点超出实际末尾：返回前缀片段并如实记缺口。
+	r, err = readAudioSegment(Attachment{ContentType: "audio/wav", Data: wavBytes(t, 2)}, materialLocate{Start: ptr(1), End: ptr(5)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Audio) != 1 {
+		t.Fatalf("前缀应作为片段返回: %+v", r)
+	}
+	if !strings.Contains(strings.Join(r.Gaps, ";"), "超出") {
+		t.Fatalf("终点超出应记缺口: %+v", r.Gaps)
 	}
 	if _, err := readAudioSegment(Attachment{ContentType: "audio/wav", Data: []byte("broken")}, materialLocate{Start: ptr(0)}); err != nil {
 		t.Fatalf("部分可读场景不应整件失败: %v", err)
@@ -155,6 +221,44 @@ func TestReadVideoSegmentExtractsFrameNearTime(t *testing.T) {
 	if !strings.Contains(strings.Join(r.Notes, ";"), "采样范围") {
 		t.Fatalf("应说明采样范围: %+v", r.Notes)
 	}
+	// 无音轨样例：如实记缺口，不声称音频覆盖。
+	if !strings.Contains(strings.Join(r.Gaps, ";"), "没有音轨") {
+		t.Fatalf("无音轨应记缺口: %+v", r.Gaps)
+	}
+	if strings.Contains(r.Covered, "音轨") || strings.Contains(r.Covered, "音频") {
+		t.Fatalf("无音轨不应声称音频覆盖: %q", r.Covered)
+	}
+}
+
+func TestReadVideoSegmentReturnsAudioTrackWindow(t *testing.T) {
+	mediaToolAvailable(t)
+	// 合成含音轨样例（testsrc + sine，非真实录屏），matroska 管道输出。
+	cmd := exec.Command("ffmpeg", "-v", "error",
+		"-f", "lavfi", "-i", "testsrc=duration=3:size=160x120:rate=10",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+		"-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+		"-f", "matroska", "pipe:1")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Skipf("无法生成含音轨样例: %v", err)
+	}
+	a := Attachment{Name: "screen.mkv", ContentType: "video/webm", Data: out}
+	r, err := readVideoSegment(a, materialLocate{Start: ptr(1), End: ptr(2)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Images) != 1 {
+		t.Fatalf("应有 1 帧: %+v", r)
+	}
+	if len(r.Audio) != 1 || r.Audio[0].Mime != "audio/wav" {
+		t.Fatalf("应返回可回听音轨片段: %+v", r)
+	}
+	if got := decodeWAVSeconds(t, r.Audio[0].Data); got < 0.9 || got > 1.1 {
+		t.Fatalf("音轨片段实际时长 = %.2f, 期望约 1.00", got)
+	}
+	if !strings.Contains(r.Covered, "1 帧画面") || !strings.Contains(r.Covered, "1.00–2.00 秒音轨") {
+		t.Fatalf("覆盖应同时计帧与音轨: %q", r.Covered)
+	}
 }
 
 func TestReadVideoSegmentBrokenInputStaysPartial(t *testing.T) {
@@ -165,6 +269,9 @@ func TestReadVideoSegmentBrokenInputStaysPartial(t *testing.T) {
 	}
 	if len(r.Images) != 0 || len(r.Gaps) == 0 {
 		t.Fatalf("应留缺口不伪造帧: %+v", r)
+	}
+	if strings.Contains(r.Covered, "已返回") || !strings.Contains(r.Covered, "覆盖为空") {
+		t.Fatalf("取帧失败不应声称覆盖: %q", r.Covered)
 	}
 }
 

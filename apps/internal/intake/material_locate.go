@@ -28,15 +28,23 @@ type locateImage struct {
 	Note string
 }
 
-// locateResult 是片段读取器返回的实际覆盖结果。Covered 描述实际读到的
-// 范围（可小于请求），Gaps 列出每条带原因的缺口；Images 与 Text 至少
-// 有内容，都为空时必须用 Gaps 说明原因。音频片段无转写能力时把实际
-// 解码范围写入 Covered、能力缺口写入 Gaps，不伪造内容。
+// locateAudio 是定位读取返回的一段可直接回听的音频片段（PCM WAV）。
+type locateAudio struct {
+	Data []byte
+	Mime string
+	Note string
+}
+
+// locateResult 是片段读取器返回的实际覆盖结果。Covered 描述实际返回并
+// 可用的范围（可小于请求），Gaps 列出每条带原因的缺口；Images、Audio
+// 与 Text 至少有内容，都为空时必须用 Gaps 说明原因。音频片段无转写
+// 能力时返回可回听片段、能力缺口写入 Gaps，不伪造内容。
 type locateResult struct {
 	Covered string
 	Gaps    []string
 	Notes   []string
 	Images  []locateImage
+	Audio   []locateAudio
 	Text    string
 }
 
