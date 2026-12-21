@@ -16,7 +16,7 @@ import (
 )
 
 var unavailable = failStatus(503, "Intake", "需求讨论服务暂时不可用，请稍后再试")
-var disabled = failStatus(503, "Intake", "需求讨论未启用（讨论服务或模型未配置），可直接建单")
+var disabled = failStatus(503, "Intake", "需求讨论未启用（讨论服务或模型未配置），暂时无法讨论；已有工单仍可查看和讨论")
 var busy = failStatus(409, "talk", "会话正在处理上一条消息，请稍后再试")
 
 func current(c *conversation) *draft {

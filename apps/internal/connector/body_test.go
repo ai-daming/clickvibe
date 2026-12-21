@@ -99,42 +99,36 @@ func TestWebBodyDecisionHTTPRoute(t *testing.T) {
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 	c := newClient(t, srv)
-	// The proposer's binding comes from this connector: a direct create by
-	// the same authenticated user, exactly like the console's 新建入口.
-	res, body := c.do("POST", "/api/issues", "application/json", `{"project":"demo","title":"登录错位","body":"修复"}`, "alice")
-	if res.StatusCode != 200 {
-		t.Fatalf("direct create: %d %s", res.StatusCode, body)
-	}
-	var created struct {
-		Issue struct {
-			ID string `json:"id"`
-		} `json:"issue"`
-	}
-	if err := json.Unmarshal(body, &created); err != nil || created.Issue.ID == "" {
-		t.Fatalf("create response: %s %v", body, err)
-	}
+	// The proposer's binding comes from this connector: a conversation owned
+	// by the same authenticated user, exactly like the console's 需求会话 flow
+	// (direct create is retired; the session chain still binds the proposer).
+	issueID := "d555"
+	h.eng.mu.Lock()
+	pv := h.eng.st.newConversation("web", "web:basic:alice", "demo", "")
+	pv.IssueID = issueID
+	h.eng.mu.Unlock()
 	// The desk now carries the open proposal on that very issue.
 	prop := proposalItem("dg1")
-	prop.Issue.ID = created.Issue.ID
+	prop.Issue.ID = issueID
 	d.addItem("demo", prop)
 	post := func(user, payload string) (*http.Response, []byte) {
 		return c.do("POST", "/api/issues/body", "application/json", payload, user)
 	}
-	if res, _ := post("bob", `{"project":"demo","issue":"`+created.Issue.ID+`","accept":true,"digest":"dg1"}`); res.StatusCode != 403 {
+	if res, _ := post("bob", `{"project":"demo","issue":"`+issueID+`","accept":true,"digest":"dg1"}`); res.StatusCode != 403 {
 		t.Fatalf("non-proposer must get 403, got %d", res.StatusCode)
 	}
 	assertActCount(t, d, 0)
 	// A request without an explicit accept is never a rejection.
-	if res, _ := post("alice", `{"project":"demo","issue":"`+created.Issue.ID+`","digest":"dg1"}`); res.StatusCode != 400 {
+	if res, _ := post("alice", `{"project":"demo","issue":"`+issueID+`","digest":"dg1"}`); res.StatusCode != 400 {
 		t.Fatalf("missing accept must 400, got %d", res.StatusCode)
 	}
 	// The generic action endpoint must never decide a body proposal.
-	res, _ = c.do("POST", "/api/actions", "application/json", `{"project":"demo","issue":"`+created.Issue.ID+`","action":"adopt_body"}`, "alice")
+	res, _ := c.do("POST", "/api/actions", "application/json", `{"project":"demo","issue":"`+issueID+`","action":"adopt_body"}`, "alice")
 	if res.StatusCode != 400 {
 		t.Fatalf("generic adopt_body must be refused, got %d", res.StatusCode)
 	}
 	assertActCount(t, d, 0)
-	res, body = post("alice", `{"project":"demo","issue":"`+created.Issue.ID+`","accept":false,"digest":"dg1"}`)
+	res, body := post("alice", `{"project":"demo","issue":"`+issueID+`","accept":false,"digest":"dg1"}`)
 	if res.StatusCode != 200 || !strings.Contains(string(body), `"ok":true`) {
 		t.Fatalf("proposer reject: %d %s", res.StatusCode, body)
 	}
@@ -144,12 +138,12 @@ func TestWebBodyDecisionHTTPRoute(t *testing.T) {
 	}
 	// A proposal replaced on the same issue version carries a new token: the
 	// old digest is refused, the new one decides.
-	patchItem(t, d, "demo", created.Issue.ID, func(it *protocol.Item) { it.Proposal = proposalItem("dg2").Proposal })
-	if res, _ = post("alice", `{"project":"demo","issue":"`+created.Issue.ID+`","accept":true,"digest":"dg1"}`); res.StatusCode != 409 {
+	patchItem(t, d, "demo", issueID, func(it *protocol.Item) { it.Proposal = proposalItem("dg2").Proposal })
+	if res, _ = post("alice", `{"project":"demo","issue":"`+issueID+`","accept":true,"digest":"dg1"}`); res.StatusCode != 409 {
 		t.Fatalf("an old binding must get 409, got %d", res.StatusCode)
 	}
 	assertActCount(t, d, 1)
-	if res, body = post("alice", `{"project":"demo","issue":"`+created.Issue.ID+`","accept":true,"digest":"dg2"}`); res.StatusCode != 200 {
+	if res, body = post("alice", `{"project":"demo","issue":"`+issueID+`","accept":true,"digest":"dg2"}`); res.StatusCode != 200 {
 		t.Fatalf("the replacement decides: %d %s", res.StatusCode, body)
 	}
 	acts = waitActs(t, d, 2)
@@ -157,7 +151,7 @@ func TestWebBodyDecisionHTTPRoute(t *testing.T) {
 		t.Fatalf("expected the replacement adopted: %+v", acts)
 	}
 	// The digest is required: a client without it cannot decide blind.
-	if res, _ := post("alice", `{"project":"demo","issue":"`+created.Issue.ID+`","accept":true}`); res.StatusCode != 400 {
+	if res, _ := post("alice", `{"project":"demo","issue":"`+issueID+`","accept":true}`); res.StatusCode != 400 {
 		t.Fatalf("missing digest must 400, got %d", res.StatusCode)
 	}
 	assertActCount(t, d, 2)
