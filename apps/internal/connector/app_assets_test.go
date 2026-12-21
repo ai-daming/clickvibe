@@ -191,11 +191,11 @@ func TestAppConsoleGetOnly(t *testing.T) {
 			if res.StatusCode != http.StatusMethodNotAllowed {
 				t.Fatalf("%s %s must be 405, got %d", method, path, res.StatusCode)
 			}
-			// HEAD reaches the console handler itself and must carry the
-			// console security headers on the refusal; the mux answers the
-			// write verbs with its own bare 405.
-			if method == "HEAD" {
-				assertAppSecurityHeaders(t, method+" "+path, res)
+			// Every non-GET method reaches the console handler itself, so all
+			// 405 refusals carry the console security headers.
+			assertAppSecurityHeaders(t, method+" "+path, res)
+			if res.Header.Get("Allow") != "GET" {
+				t.Fatalf("%s %s: Allow header %q", method, path, res.Header.Get("Allow"))
 			}
 		}
 	}
