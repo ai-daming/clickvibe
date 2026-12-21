@@ -141,12 +141,13 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 	if event.Session != "" && event.Session != p.RunSession(key) {
 		return errors.New("event session does not match this claim")
 	}
-	// A genuine artifact publish carries a lowercase 64-hex content
-	// digest and a path: an untrusted string never enters a pending-flag
-	// name or any archive metadata path. Legacy text-only artifact
-	// records without any digest stay valid history.
-	if event.Kind == "artifact" && event.To != "" && (!artifactDigest(event.To) || event.Text == "") {
-		return errors.New("artifact event needs a lowercase 64-hex digest and a path")
+	// A genuine publish — artifact or streamed original — carries a
+	// lowercase 64-hex content digest and a managed relative path: an
+	// untrusted string never enters a pending-flag name or any archive
+	// metadata path. Legacy text-only artifact records without any
+	// digest stay valid history.
+	if isPublishedKind(event.Kind) && event.To != "" && (!artifactDigest(event.To) || !publishedRel(event.Text)) {
+		return errors.New("published event needs a lowercase 64-hex digest and a path")
 	}
 	s.archive.Lock()
 	defer s.archive.Unlock()
@@ -179,7 +180,7 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 		// the same digest, path, session and authored event ID lift their
 		// pending flag — a same-ID conflict never reaches here and never
 		// lifts one.
-		if old.Kind == "artifact" && artifactDigest(old.To) && old.Text != "" {
+		if isPublishedKind(old.Kind) && artifactDigest(old.To) && old.Text != "" {
 			if e := clearArtifactPending(s.artifactDir(target.Project, target.Issue), old.To, old.Text, event.Session, event.ID); e != nil {
 				s.issueArchNote("artifact pending "+target.Project+"#"+target.Issue, e)
 			}
@@ -197,7 +198,7 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 		// event's artifact identity: its pending flag lifts like the
 		// online replay's — the same digest, path, session and authored
 		// event ID, never another publish's.
-		if event.Kind == "artifact" && artifactDigest(event.To) && event.Text != "" {
+		if isPublishedKind(event.Kind) && artifactDigest(event.To) && event.Text != "" {
 			if e := clearArtifactPending(s.artifactDir(target.Project, target.Issue), event.To, event.Text, event.Session, event.ID); e != nil {
 				s.issueArchNote("artifact pending "+target.Project+"#"+target.Issue, e)
 			}
@@ -220,7 +221,7 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 	// becomes reclaimable under its category's retention. Only this
 	// persistence — never the Team's log attempt alone — ends the pending
 	// state.
-	if event.Kind == "artifact" && artifactDigest(event.To) && event.Text != "" {
+	if isPublishedKind(event.Kind) && artifactDigest(event.To) && event.Text != "" {
 		if err := clearArtifactPending(s.artifactDir(target.Project, target.Issue), event.To, event.Text, event.Session, authored); err != nil {
 			s.issueArchNote("artifact pending "+target.Project+"#"+target.Issue, err)
 		}
@@ -272,6 +273,12 @@ func (s *Server) LogsQuery(ctx context.Context, q p.LogQuery) ([]p.Event, error)
 			// internal "keep" never masks compression, corruption or loss.
 			e.ArtifactStatus, e.ArtifactPinned = artifactProjection(s.artifactDir(e.Project, e.Issue), e.To)
 		}
+		if e.Kind == p.OriginalKind && len(e.To) == 64 && e.Project != "" && e.Issue != "" {
+			// A streamed original has no retention category and no pin: its
+			// content state alone is shown, presence without verification —
+			// the download does the full digest verification.
+			e.ArtifactStatus = originalStatus(s.artifactDir(e.Project, e.Issue), e.To)
+		}
 		if !q.Match(e) {
 			return
 		}
@@ -296,8 +303,24 @@ func (s *Server) LogsQuery(ctx context.Context, q p.LogQuery) ([]p.Event, error)
 			if (q.Project != "" && q.Project != a.Project) || (q.Issue != "" && q.Issue != a.Issue) {
 				return nil
 			}
+			// The reduced record a pre-#636 compacted package carried keeps
+			// the "compacted" projection whatever the header's phase is now:
+			// a missing guardrail kind there is a lost measurement, never a
+			// provable zero (recap reads exactly this phase). Events of
+			// complete records follow the header phase and stay provable.
+			var reduced map[string]bool
+			if len(a.Reduced) != 0 {
+				reduced = make(map[string]bool, len(a.Reduced))
+				for _, id := range a.Reduced {
+					reduced[id] = true
+				}
+			}
 			for _, e := range a.Events {
-				add(e, a.Phase)
+				status := a.Phase
+				if reduced[e.ID] {
+					status = "compacted"
+				}
+				add(e, status)
 			}
 			if scanErr != nil {
 				return scanErr

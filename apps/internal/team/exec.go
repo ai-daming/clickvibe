@@ -357,12 +357,25 @@ func (t *team) firstLogErr() error {
 	return t.logErr
 }
 
-// logModel logs a full model input or output. The text is never truncated;
-// oversized payloads are split into bounded chunks so a single event stays
-// well under the 16 MiB transport limit.
+// modelOriginalLimit is where oversized model logging stops splitting
+// the text into part events and starts streaming the whole original into
+// the issue's permanent original store: one event, one digest, byte-exact
+// retrieval — instead of dozens of part events a compaction can never
+// reassemble faithfully. The threshold stays safely under the 16 MiB
+// single-event transport limit plus JSON overhead.
+var modelOriginalLimit = 12 << 20
+
+// logModel logs a full model input or output. Text up to modelLogChunk is
+// one event; anything larger but still transportable keeps the bounded
+// part-event split; a text beyond the transport limit is streamed into
+// the original store and logged as a single original event bound to the
+// whole content's digest, so the original can be read back byte-exact.
 func (t *team) logModel(ctx context.Context, agent, role, kind, text string) error {
 	if len(text) <= modelLogChunk {
 		return t.logf(ctx, agent, role, kind, "", text)
+	}
+	if len(text) > modelOriginalLimit {
+		return t.logModelOriginal(ctx, agent, role, kind, text)
 	}
 	parts := (len(text) + modelLogChunk - 1) / modelLogChunk
 	for i := 0; i < parts; i++ {
@@ -384,6 +397,64 @@ func (t *team) failf(ctx context.Context, agent, format string, args ...any) err
 		return err
 	}
 	return fmt.Errorf("team %s phase: %s", agent, cause)
+}
+
+// logModelOriginal streams one beyond-the-limit model body into the
+// issue's original store and logs it as a single original event. The
+// event ID is pre-allocated before any IO so the publish's pending flag
+// and the event carry the same identity, exactly like an artifact
+// publish. A digest this team already logged is not logged twice: the
+// original store skips the rewrite and the standing event covers it.
+func (t *team) logModelOriginal(ctx context.Context, agent, role, kind, text string) error {
+	dir := t.job.ArtifactDir
+	if dir == "" {
+		// No shared artifact store: the part-event split stays the
+		// only honest transport, never a fake original.
+		return t.logModelParts(ctx, agent, role, kind, text)
+	}
+	t.mu.Lock()
+	m := t.members[agent]
+	evID := t.newEventID()
+	session := t.session
+	t.mu.Unlock()
+	manifest, err := storeOriginal(dir, session, evID, strings.NewReader(text))
+	if err != nil {
+		return err
+	}
+	t.mu.Lock()
+	if t.originals == nil {
+		t.originals = map[string]string{}
+	}
+	logged := t.originals[manifest.Digest]
+	if logged == "" {
+		t.originals[manifest.Digest] = evID
+	}
+	t.mu.Unlock()
+	if logged != "" {
+		return nil
+	}
+	ev := protocol.Event{Kind: protocol.OriginalKind, ID: evID, To: manifest.Digest, Text: protocol.OriginalRel(manifest.Digest)}
+	if m != nil {
+		return t.logMemberEvent(ctx, m, ev)
+	}
+	return t.logEvent(ctx, ev)
+}
+
+// logModelParts is the bounded part-event split for text that must
+// travel inside events and cannot use the original store.
+func (t *team) logModelParts(ctx context.Context, agent, role, kind, text string) error {
+	parts := (len(text) + modelLogChunk - 1) / modelLogChunk
+	for i := 0; i < parts; i++ {
+		end := (i + 1) * modelLogChunk
+		if end > len(text) {
+			end = len(text)
+		}
+		to := fmt.Sprintf("part %d/%d", i+1, parts)
+		if err := t.logf(ctx, agent, role, kind, to, text[i*modelLogChunk:end]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ---- per-member bounded context ----

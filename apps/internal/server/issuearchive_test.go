@@ -155,10 +155,10 @@ func TestIssueArchiveCompression(t *testing.T) {
 	_ = e
 }
 
-// After 30+180 days the archive compacts to goal, result, approvals,
-// commits and artifact references; plain command noise is dropped, the
-// goal comes from the delivered issue title, and conflict detection
-// survives on the retained fingerprints.
+// After 30+180 days the archive compaction (#636) no longer deletes
+// anything: every detail stays queryable, the goal comes from the
+// delivered issue title, a rebuildable summary joins the record, and
+// conflict detection survives on the fingerprints.
 func TestIssueArchiveCompaction(t *testing.T) {
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
@@ -171,7 +171,9 @@ func TestIssueArchiveCompaction(t *testing.T) {
 	s.now = func() time.Time { return base.Add(211 * 24 * time.Hour) }
 	s.sweepIssueArchives(context.Background())
 
-	if st := s.IssueArchiveStatus("demo", "opaque"); st.Phase != "compacted" {
+	// #636: the summary is written once per cycle; the header stays
+	// "compressed" — "compacted" names only pre-#636 reduced packages.
+	if st := s.IssueArchiveStatus("demo", "opaque"); st.Phase != "compressed" {
 		t.Fatalf("status: %+v", st)
 	}
 	logs, err := s.Logs(t.Context(), "demo", "opaque")
@@ -185,8 +187,8 @@ func TestIssueArchiveCompaction(t *testing.T) {
 	if !kinds["done"] || !kinds["artifact"] {
 		t.Fatalf("compaction lost evidence: %v", kinds)
 	}
-	if kinds["command"] || kinds["talk"] {
-		t.Fatalf("compaction kept detail noise: %v", kinds)
+	if !kinds["command"] || !kinds["talk"] {
+		t.Fatalf("compaction dropped detail originals: %v", kinds)
 	}
 	// The goal is the delivered issue's own title — never the runner's
 	// start text, which only names the project.
@@ -241,7 +243,7 @@ func TestIssueArchiveLateSupplement(t *testing.T) {
 	if !found {
 		t.Fatal("late supplement lost after merge")
 	}
-	if st := s.IssueArchiveStatus("demo", "opaque"); st.Phase != "compacted" {
+	if st := s.IssueArchiveStatus("demo", "opaque"); st.Phase != "compressed" {
 		t.Fatalf("status: %+v", st)
 	}
 	// And never crosses to another issue's query.
