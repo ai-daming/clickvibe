@@ -451,7 +451,19 @@ func TestWatchdogProbeErrorDegradesSafelyAndKillsHung(t *testing.T) {
 	if pgid <= 0 {
 		t.Fatal("expected spawned pgid")
 	}
-	if killErr := syscall.Kill(-pgid, 0); killErr == nil {
-		t.Fatalf("process group %d must be terminated after watchdog kill", pgid)
+	// cmd.Wait reaps only the group leader (sh); on Linux its SIGKILLed
+	// child (sleep) may briefly remain in the group until the subreaper
+	// reaps it. Wait briefly for the whole process group to disappear; a
+	// surviving sleep 30 would stay alive far beyond this bound.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		killErr := syscall.Kill(-pgid, 0)
+		if errors.Is(killErr, syscall.ESRCH) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("process group %d must be terminated after watchdog kill (err=%v)", pgid, killErr)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
