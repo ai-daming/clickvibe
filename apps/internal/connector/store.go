@@ -37,10 +37,11 @@ type conversation struct {
 	// Swapping the bot configuration on the same data directory must never
 	// let the new bot continue, confirm or notify on the old bot's
 	// conversations; empty means a Web conversation or a legacy Feishu
-	// conversation created before bot attribution existed — such a
-	// conversation is adopted by the first bot that uses it, because with a
-	// single configured bot that app is the only determinable owner.
-	Bot  string `json:"bot,omitempty"`
+	// conversation created before bot attribution existed. No persisted
+	// source can prove who owns a legacy conversation, so it is never
+	// stamped by the first bot that responds to it: the binding stays
+	// unknown and the conversation keeps serving its chat as before.
+	Bot     string `json:"bot,omitempty"`
 	IssueID string `json:"issue_id,omitempty"`
 	// Auto marks a topic root the connector created itself for a non-Feishu
 	// issue (GitHub/Web) in the bound group chat; there is no original
@@ -63,8 +64,13 @@ type conversation struct {
 	// in the original Feishu topic, keyed by material id. true means the
 	// recipient actually received that part. Persisted so a restart cannot
 	// lose the fact that consent still awaits a missing attachment. nil
-	// means no delivery fact was ever recorded (legacy conversations).
-	Delivery map[string]bool `json:"delivery,omitempty"`
+	// means no delivery fact was ever recorded: only legacy conversations
+	// created before delivery tracking have no ledger. Every new Feishu
+	// conversation starts with an empty (non-nil) ledger, so the window
+	// before the first send, a failed write-back and a restart all stay
+	// distinguishable from legacy. The absence of omitempty is deliberate:
+	// an empty ledger must survive a restart as an empty ledger.
+	Delivery map[string]bool `json:"delivery"`
 	// ProgressCardID is the Feishu message id of the single progress status
 	// card in the original topic; empty means no card was ever sent, so the
 	// first progress tick after a restart cannot duplicate it. The reserved
@@ -180,8 +186,9 @@ const (
 	// eventKeepAfter keeps event receipts longer than the Feishu redelivery
 	// window (about one hour), so an evicted receipt can never meet the
 	// redelivery it was recorded to absorb. Only receipts past this age are
-	// evicted for room; a burst that fills the map inside the window still
-	// falls back to the oldest receipt rather than rejecting live events.
+	// evicted for room; a map entirely full of fresh receipts admits no new
+	// event until room frees, instead of evicting a receipt whose
+	// redelivery could still replay side effects.
 	eventKeepAfter = 25 * time.Hour
 )
 
@@ -424,6 +431,12 @@ func (s *store) newConversation(kind, user, project, chat string) *conversation 
 		NextVersion: 1,
 		UpdatedAt:   s.now(),
 	}
+	if kind == "feishu" {
+		// Start the delivery ledger immediately, so the window before the
+		// first send is a recorded empty ledger, not indistinguishable
+		// from a legacy conversation without any ledger at all.
+		conv.Delivery = map[string]bool{}
+	}
 	s.st.Convs[id] = conv
 	if chat != "" {
 		s.st.Feishu[chat+"\x00"+user] = id
@@ -486,8 +499,7 @@ func (s *store) evict() {
 	for len(s.st.Creates) > maxCreateRecords {
 		s.dropOldestCreate()
 	}
-	for len(s.st.Events) > maxEventRecords {
-		s.dropOldestEvent()
+	for len(s.st.Events) > maxEventRecords && s.dropOldestEvent() {
 	}
 }
 
@@ -516,26 +528,22 @@ func (s *store) dropOldestCreate() {
 	}
 }
 
-func (s *store) dropOldestEvent() {
-	// Prefer receipts old enough that no redelivery can still arrive for
-	// them; only a full map of fresh receipts evicts one inside the window.
-	oldestKey, oldestAt := "", time.Time{}
+// dropOldestEvent evicts one receipt only past the Feishu redelivery
+// window; a full map of in-window receipts evicts nothing and reports
+// false, so the caller must refuse the new event instead of consuming a
+// receipt whose redelivery could still arrive and replay side effects.
+func (s *store) dropOldestEvent() bool {
 	evictableKey, evictableAt := "", time.Time{}
 	for k, v := range s.st.Events {
-		if oldestKey == "" || v.At.Before(oldestAt) {
-			oldestKey, oldestAt = k, v.At
-		}
 		if s.now().Sub(v.At) >= eventKeepAfter && (evictableKey == "" || v.At.Before(evictableAt)) {
 			evictableKey, evictableAt = k, v.At
 		}
 	}
-	if evictableKey != "" {
-		delete(s.st.Events, evictableKey)
-		return
+	if evictableKey == "" {
+		return false
 	}
-	if oldestKey != "" {
-		delete(s.st.Events, oldestKey)
-	}
+	delete(s.st.Events, evictableKey)
+	return true
 }
 
 // materialRefs collects every local material id still referenced by any

@@ -10,7 +10,8 @@ import (
 // Two bot configurations sharing one data directory must never cross:
 // conversations, drafts, confirms and pending notifications stay with the
 // app that created them, and a legacy conversation recorded before bot
-// attribution is adopted by the first bot that speaks to its user.
+// attribution keeps its unknown owner: no responding bot claims it and the
+// chat binding stays intact.
 func TestBotSwapKeepsConversationsIsolated(t *testing.T) {
 	dir := t.TempDir()
 	mk := func(app string) *Engine {
@@ -127,41 +128,47 @@ func TestBotSwapKeepsQueueAndLegacyBindingAttributed(t *testing.T) {
 		t.Fatal("bot A's own pending job must survive for bot A")
 	}
 
-	// A legacy conversation recorded before bot attribution is adopted by
-	// the first bot that speaks to its user, and stamped with that app.
+	// A legacy conversation recorded before bot attribution has no
+	// provable owner in the persisted store: it is never stamped by the
+	// first bot that responds, and its chat/user binding stays intact.
+	// Regression: bot B appears first and must not claim it.
 	a := hA.eng
 	a.mu.Lock()
 	legacy := a.st.newConversation("feishu", "ou_a", "demo", "oc-legacy")
 	legacy.Bot = ""
 	a.st.st.Feishu["oc-legacy\x00ou_a"] = legacy.ID
-	a.mu.Unlock()
-	adopted, err := a.TalkByFeishu(context.Background(), FeishuRef{Chat: "oc-legacy"}, "ou_a", "继续")
-	if err != nil || adopted.ConversationID != legacy.ID {
-		t.Fatalf("legacy conversation must be adopted in place: %v %s", err, adopted.ConversationID)
-	}
-	a.mu.Lock()
-	if got := a.st.st.Convs[legacy.ID].Bot; got != "cli_a" {
+	if err := a.st.save(); err != nil {
 		a.mu.Unlock()
-		t.Fatalf("adopted conversation must be stamped, got %q", got)
+		t.Fatal(err)
 	}
 	a.mu.Unlock()
-	// Bot B runs only after a config swap (one webhook process per bot), so
-	// it opens the state afresh: it must open its own conversation and never
-	// adopt bot A's now-stamped conversation for the same legacy chat.
+	// Bot B runs after a config swap (one webhook process per bot): it
+	// speaks first to the legacy chat and must not adopt it.
 	eB, err = newEngine(newMockDesk(), cfgB)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = eB.TalkByFeishu(context.Background(), FeishuRef{Chat: "oc-legacy"}, "ou_a", "B")
-	if err != nil {
-		t.Fatalf("bot B legacy talk: %v", err)
+	turnB, err := eB.TalkByFeishu(context.Background(), FeishuRef{Chat: "oc-legacy"}, "ou_a", "B")
+	if err != nil || turnB.ConversationID != legacy.ID {
+		t.Fatalf("legacy 会话应原地续用保持绑定: %v %s", err, turnB.ConversationID)
 	}
 	eB.mu.Lock()
-	for _, c := range eB.st.st.Convs {
-		if c.ID == legacy.ID && c.Bot == "cli_b" {
-			eB.mu.Unlock()
-			t.Fatal("bot B must not adopt bot A's stamped conversation")
-		}
-	}
+	got := eB.st.st.Convs[legacy.ID].Bot
 	eB.mu.Unlock()
+	if got != "" {
+		t.Fatalf("未知归属 legacy 不得被首先接话的 Bot 认领盖章, got %q", got)
+	}
+	// The persisted binding still proves the chat/user link: bot A's
+	// configuration keeps serving the same conversation in place, still
+	// without inventing an owner.
+	turnA, err := a.TalkByFeishu(context.Background(), FeishuRef{Chat: "oc-legacy"}, "ou_a", "A")
+	if err != nil || turnA.ConversationID != legacy.ID {
+		t.Fatalf("原绑定必须保留可供原 Bot 续用: %v %s", err, turnA.ConversationID)
+	}
+	a.mu.Lock()
+	if got := a.st.st.Convs[legacy.ID].Bot; got != "" {
+		a.mu.Unlock()
+		t.Fatalf("legacy 会话归属必须保持未知, got %q", got)
+	}
+	a.mu.Unlock()
 }

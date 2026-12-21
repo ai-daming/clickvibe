@@ -181,9 +181,9 @@ func (e *Engine) topicBinding(chat, root, user string) *conversation {
 // currently configured bot. Conversations of another app never match:
 // swapping bot configurations on the same data directory must not let the
 // new bot continue, confirm or notify on the old bot's conversations.
-// Legacy conversations recorded before bot attribution have no owner on
-// file; they stay routable for continuity and are stamped with the
-// adopting bot when their user speaks.
+// Legacy conversations recorded before bot attribution have no provable
+// owner on file; they stay routable for continuity and are never stamped
+// with the responding bot — attribution simply remains unknown.
 func (e *Engine) fsBotMatch(c *conversation) bool {
 	return c.Kind == "feishu" && (c.Bot == e.cfg.Feishu.AppID || c.Bot == "")
 }
@@ -431,9 +431,12 @@ func (e *Engine) itemOf(ctx context.Context, project, issueID string) (protocol.
 
 // undeliveredMaterial reports the name of one draft-round attachment whose
 // confirmed delivery to the original Feishu topic is still missing; empty
-// means every part arrived or no delivery fact was ever recorded (legacy
-// conversations whose facts cannot be backfilled). The check reads only
-// the message that carries the draft version itself.
+// means every part arrived or the conversation carries no delivery ledger
+// at all (a legacy conversation whose facts cannot be backfilled). New
+// Feishu conversations start with an empty non-nil ledger, so the window
+// before the first send, a failed write-back and a restart all keep the
+// attachments unconfirmed and the consent gate closed. The check reads
+// only the message that carries the draft version itself.
 func undeliveredMaterial(c *conversation, version int) string {
 	if c.Kind != "feishu" || c.Delivery == nil {
 		return ""
@@ -463,6 +466,8 @@ func (e *Engine) SetDelivery(convID string, delivered map[string]bool) error {
 		return failStatus(404, "delivery", "会话不存在")
 	}
 	if c.Delivery == nil {
+		// A legacy conversation starts its ledger at its first write-back;
+		// from then on its facts are recorded like any newer conversation.
 		c.Delivery = map[string]bool{}
 	}
 	for id, ok := range delivered {
@@ -591,6 +596,20 @@ func (e *Engine) acceptLocked(job *fsJob, eventIDs ...string) (bool, error) {
 		}
 	}
 	e.st.evict()
+	if len(e.st.st.Events) > maxEventRecords {
+		// The whole receipt table is inside the Feishu redelivery window;
+		// no receipt may be consumed for room. Refuse the event without
+		// consuming its dedup keys, so the transport retries and no
+		// redelivery can later replay a side effect.
+		e.st.st.Queue = prev
+		if started != nil {
+			e.st.dropConv(started.ID)
+		}
+		for _, k := range fresh {
+			delete(e.st.st.Events, k)
+		}
+		return false, failf("events", "回执表已满且均在重投递窗口内，暂不接受新事件")
+	}
 	if err := e.st.save(); err != nil {
 		e.st.st.Queue = prev
 		if started != nil {
@@ -680,11 +699,11 @@ func (e *Engine) lockedConversation(id, project, user, chat, root string) *conve
 				return conv
 			}
 		}
-		// Legacy conversation without recorded ownership: adoptable by
-		// the first bot that uses it (see fsBotMatch).
+		// A legacy conversation has no provable owner on file: whichever
+		// bot configuration is live keeps serving it in place for
+		// continuity, but it is never stamped as the responder's own.
 		for _, conv := range e.st.st.Convs {
 			if conv.Kind == "feishu" && conv.Bot == "" && conv.Project == project && conv.User == user && conv.Chat == chat {
-				conv.Bot = bot
 				if root != "" && conv.Root == "" {
 					conv.Root = root
 				}
