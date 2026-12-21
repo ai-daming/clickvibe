@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/ai-daming/clickvibe/apps/internal/buildinfo"
 )
 
 // The console page is split into embedded assets by responsibility. The
@@ -149,5 +151,27 @@ func TestConsoleAssetsServed(t *testing.T) {
 		if !strings.Contains(string(html), `id="`+id+`"`) {
 			t.Fatalf(`served page must keep id="%s"`, id)
 		}
+	}
+}
+
+// The console footer shows the deployed build version injected at build time
+// (Issue #648): the served page must carry the buildinfo value and never the
+// raw placeholder.
+func TestConsoleFooterShowsDeployedVersion(t *testing.T) {
+	orig := buildinfo.Version
+	buildinfo.Version = "v9.9.9-test"
+	t.Cleanup(func() { buildinfo.Version = orig })
+	srv := newTestServer(t, nil, "")
+	c := newClient(t, srv)
+	res, body := c.do("GET", "/", "", "", "")
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("console: status %d", res.StatusCode)
+	}
+	s := string(body)
+	if strings.Contains(s, versionPlaceholder) {
+		t.Fatal("served console must not contain the raw version placeholder")
+	}
+	if !strings.Contains(s, `id="cv-version">`+buildinfo.Version) {
+		t.Fatalf("footer must show the deployed version %q", buildinfo.Version)
 	}
 }

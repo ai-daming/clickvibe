@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/buildinfo"
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/intake"
 	"github.com/ai-daming/clickvibe/apps/internal/obs"
@@ -42,6 +44,10 @@ var statusJS []byte
 
 //go:embed storage.js
 var storageJS []byte
+
+// versionPlaceholder in console.html is replaced at serve time with the
+// build-injected deployment version (buildinfo.Version).
+const versionPlaceholder = "__CV_VERSION__"
 
 const (
 	sidCookie = "cv_intake_sid"
@@ -138,7 +144,10 @@ func (h *Handler) console(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Write(consoleHTML)
+	// The footer shows the deployed version: the same build-time identifier
+	// injected into every binary by apps/build.sh (git describe), so the page
+	// always matches the running build.
+	w.Write(bytes.Replace(consoleHTML, []byte(versionPlaceholder), []byte(buildinfo.Version), 1))
 }
 
 // asset serves one embedded console asset. The console hot-upgrades with the
