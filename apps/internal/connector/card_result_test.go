@@ -148,11 +148,16 @@ func TestCardProcessingBeforeRead(t *testing.T) {
 				respCh <- h.handleCardAction(ev)
 			}()
 
+			// The gate keeps the desk read blocked indefinitely, so receiving
+			// any response at all proves the callback answers without waiting
+			// on the desk. The watchdog below only bounds a regression where
+			// the desk read moved back inline (the callback would block on the
+			// gate forever); it is not a latency assertion.
 			var resp *larkcallback.CardActionTriggerResponse
 			select {
 			case resp = <-respCh:
-			case <-time.After(500 * time.Millisecond):
-				t.Fatal("handleCardAction blocked more than 500ms before Item gate released")
+			case <-time.After(10 * time.Second):
+				t.Fatal("handleCardAction never answered while the desk Item read stayed blocked on the gate")
 			}
 
 			if !wantToast(resp, "success", "已受理") {

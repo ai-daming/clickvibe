@@ -2,5 +2,6 @@
   "listen": "127.0.0.1:8788",
   "server": "http://127.0.0.1:8787",
   "model": ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"],
-  "model_timeout": 90
+  "model_timeout": 90,
+  "transcribe": []
 }
