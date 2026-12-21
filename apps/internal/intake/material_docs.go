@@ -56,7 +56,7 @@ func init() { materialSegment["document"] = documentSegment }
 
 // readDocumentAdapter adapts the cv_material document locate fields
 // (page / section / sheet+cells / lines) to the internal DocLoc readers.
-func readDocumentAdapter(a Attachment, loc materialLocate) (locateResult, error) {
+func readDocumentAdapter(a Attachment, loc materialLocate, _ *speechTranscriber) (locateResult, error) {
 	d := DocLoc{Page: loc.Page, Sheet: loc.Sheet, Cell: loc.Cells}
 	switch {
 	case loc.Section != "":

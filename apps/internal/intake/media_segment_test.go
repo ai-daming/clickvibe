@@ -70,7 +70,7 @@ func TestReadImageSegmentCropsRegion(t *testing.T) {
 		return color.RGBA{0, 0, 255, 255}
 	})
 	r, err := readImageSegment(Attachment{Name: "shot.png", ContentType: "image/png", Data: data},
-		materialLocate{X: 500, Y: 0, W: 500, H: 1000})
+		materialLocate{X: 500, Y: 0, W: 500, H: 1000}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,13 +91,13 @@ func TestReadImageSegmentCropsRegion(t *testing.T) {
 
 func TestReadImageSegmentRejectsInvalidAndBroken(t *testing.T) {
 	a := Attachment{Name: "shot.png", ContentType: "image/png", Data: mustPNG(t, 10, 10, func(int, int) color.Color { return color.Black })}
-	if _, err := readImageSegment(a, materialLocate{X: 1, Y: 1}); err == nil {
+	if _, err := readImageSegment(a, materialLocate{X: 1, Y: 1}, nil); err == nil {
 		t.Fatal("缺 w/h 应报错")
 	}
-	if _, err := readImageSegment(a, materialLocate{X: -1, Y: 0, W: 10, H: 10}); err == nil {
+	if _, err := readImageSegment(a, materialLocate{X: -1, Y: 0, W: 10, H: 10}, nil); err == nil {
 		t.Fatal("负坐标应报错")
 	}
-	if _, err := readImageSegment(Attachment{Data: []byte("not an image")}, materialLocate{X: 0, Y: 0, W: 10, H: 10}); err == nil {
+	if _, err := readImageSegment(Attachment{Data: []byte("not an image")}, materialLocate{X: 0, Y: 0, W: 10, H: 10}, nil); err == nil {
 		t.Fatal("损坏图片应报错并说明未读范围")
 	}
 }
@@ -150,7 +150,7 @@ func wavHeaderSeconds(t *testing.T, data []byte) float64 {
 func TestReadAudioSegmentReturnsPlayableSegment(t *testing.T) {
 	mediaToolAvailable(t)
 	r, err := readAudioSegment(Attachment{Name: "a.wav", ContentType: "audio/wav", Data: wavBytes(t, 2)},
-		materialLocate{Start: ptr(0.5), End: ptr(1.5)})
+		materialLocate{Start: ptr(0.5), End: ptr(1.5)}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +176,7 @@ func TestReadAudioSegmentReturnsPlayableSegment(t *testing.T) {
 
 func TestReadAudioSegmentOutOfRangeAndBroken(t *testing.T) {
 	mediaToolAvailable(t)
-	r, err := readAudioSegment(Attachment{ContentType: "audio/wav", Data: wavBytes(t, 1)}, materialLocate{Start: ptr(3), End: ptr(5)})
+	r, err := readAudioSegment(Attachment{ContentType: "audio/wav", Data: wavBytes(t, 1)}, materialLocate{Start: ptr(3), End: ptr(5)}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +187,7 @@ func TestReadAudioSegmentOutOfRangeAndBroken(t *testing.T) {
 		t.Fatalf("无片段时不应声称覆盖: %q", r.Covered)
 	}
 	// 终点超出实际末尾：返回前缀片段并如实记缺口。
-	r, err = readAudioSegment(Attachment{ContentType: "audio/wav", Data: wavBytes(t, 2)}, materialLocate{Start: ptr(1), End: ptr(5)})
+	r, err = readAudioSegment(Attachment{ContentType: "audio/wav", Data: wavBytes(t, 2)}, materialLocate{Start: ptr(1), End: ptr(5)}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,10 +197,10 @@ func TestReadAudioSegmentOutOfRangeAndBroken(t *testing.T) {
 	if !strings.Contains(strings.Join(r.Gaps, ";"), "超出") {
 		t.Fatalf("终点超出应记缺口: %+v", r.Gaps)
 	}
-	if _, err := readAudioSegment(Attachment{ContentType: "audio/wav", Data: []byte("broken")}, materialLocate{Start: ptr(0)}); err != nil {
+	if _, err := readAudioSegment(Attachment{ContentType: "audio/wav", Data: []byte("broken")}, materialLocate{Start: ptr(0)}, nil); err != nil {
 		t.Fatalf("部分可读场景不应整件失败: %v", err)
 	}
-	if _, err := readAudioSegment(Attachment{}, materialLocate{}); err == nil {
+	if _, err := readAudioSegment(Attachment{}, materialLocate{}, nil); err == nil {
 		t.Fatal("缺 start 应报错")
 	}
 }
@@ -208,7 +208,7 @@ func TestReadAudioSegmentOutOfRangeAndBroken(t *testing.T) {
 func TestReadVideoSegmentExtractsFrameNearTime(t *testing.T) {
 	mediaToolAvailable(t)
 	src := testVideoMP4(t)
-	r, err := readVideoSegment(Attachment{Name: "rec.webm", ContentType: "video/webm", Data: src}, materialLocate{Start: ptr(0.5), End: ptr(1.5)})
+	r, err := readVideoSegment(Attachment{Name: "rec.webm", ContentType: "video/webm", Data: src}, materialLocate{Start: ptr(0.5), End: ptr(1.5)}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +243,7 @@ func TestReadVideoSegmentReturnsAudioTrackWindow(t *testing.T) {
 		t.Skipf("无法生成含音轨样例: %v", err)
 	}
 	a := Attachment{Name: "screen.mkv", ContentType: "video/webm", Data: out}
-	r, err := readVideoSegment(a, materialLocate{Start: ptr(1), End: ptr(2)})
+	r, err := readVideoSegment(a, materialLocate{Start: ptr(1), End: ptr(2)}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +263,7 @@ func TestReadVideoSegmentReturnsAudioTrackWindow(t *testing.T) {
 
 func TestReadVideoSegmentBrokenInputStaysPartial(t *testing.T) {
 	mediaToolAvailable(t)
-	r, err := readVideoSegment(Attachment{ContentType: "video/mp4", Data: []byte("broken")}, materialLocate{Start: ptr(1)})
+	r, err := readVideoSegment(Attachment{ContentType: "video/mp4", Data: []byte("broken")}, materialLocate{Start: ptr(1)}, nil)
 	if err != nil {
 		t.Fatalf("取帧失败不应整件失败: %v", err)
 	}
@@ -323,7 +323,7 @@ func TestResolveAudioWindowOmittedEndBoundedToEnd(t *testing.T) {
 func TestReadAudioSegmentOmittedEndReturnsBoundedTail(t *testing.T) {
 	mediaToolAvailable(t)
 	r, err := readAudioSegment(Attachment{Name: "a.wav", ContentType: "audio/wav", Data: wavBytes(t, 2)},
-		materialLocate{Start: f32(1.5)})
+		materialLocate{Start: f32(1.5)}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +338,7 @@ func TestReadAudioSegmentOmittedEndReturnsBoundedTail(t *testing.T) {
 		t.Fatalf("应区分解码、模型已读与人工回听: %q", notes)
 	}
 	// 起点超出末尾：无片段，未听范围如实说明。
-	r, err = readAudioSegment(Attachment{ContentType: "audio/wav", Data: wavBytes(t, 1)}, materialLocate{Start: f32(3)})
+	r, err = readAudioSegment(Attachment{ContentType: "audio/wav", Data: wavBytes(t, 1)}, materialLocate{Start: f32(3)}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,7 +360,7 @@ func TestReadVideoSegmentOmittedEndBoundedAudio(t *testing.T) {
 	if err != nil {
 		t.Skipf("无法生成含音轨样例: %v", err)
 	}
-	r, err := readVideoSegment(Attachment{Name: "screen.mkv", ContentType: "video/webm", Data: out}, materialLocate{Start: f32(1)})
+	r, err := readVideoSegment(Attachment{Name: "screen.mkv", ContentType: "video/webm", Data: out}, materialLocate{Start: f32(1)}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

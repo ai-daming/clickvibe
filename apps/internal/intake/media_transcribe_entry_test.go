@@ -16,7 +16,7 @@ import (
 // 入口如实记能力缺口而非伪造文字。
 func TestDiscussionEntryAdoptsTranscription(t *testing.T) {
 	audio := twoUtteranceOpus(t)
-	turn := speechTurn(audio)
+	turn := speechTurn(audio, nil)
 
 	// 未配置：正常入口如实记缺口。
 	base := turn.tools(modeltools.Handler{})
@@ -26,7 +26,8 @@ func TestDiscussionEntryAdoptsTranscription(t *testing.T) {
 	}
 
 	// 配置后端：同一入口返回带来源与更正优先标注的转写。
-	useTranscriber(t, func([]byte) (string, error) { return "我们要自动扩容", nil })
+	tr := useTranscriber(t, func([]byte) (string, error) { return "我们要自动扩容", nil })
+	turn = speechTurn(audio, tr)
 	h := turn.tools(modeltools.Handler{})
 	names := map[string]bool{}
 	for _, d := range h.Definitions {
@@ -68,16 +69,13 @@ func TestLatestNegationCorrectionBeatsLateTranscription(t *testing.T) {
 	// 重转写（后端版本变更）独立保留，不覆盖旧转写，也不推翻更正。
 	audio := twoUtteranceOpus(t)
 	tr := useTranscriber(t, func([]byte) (string, error) { return "我们要自动扩容", nil })
-	turn := speechTurn(audio)
+	turn := speechTurn(audio, tr)
 	first := allText(t, turn.readLocated("a", json.RawMessage(`{"start":0,"end":2}`)))
 	if !strings.Contains(first, "我们要自动扩容") || !strings.Contains(first, "以用户更正为准") {
 		t.Fatalf("晚到前转写应保留并标注更正优先:\n%s", first)
 	}
 	tr.version = "transcribe-stub-late"
 	tr.run = func([]byte) (string, error) { return "我们要手动扩容", nil }
-	if r, ok := materialSegment["audio"]; ok {
-		materialSegment["audio"] = segmentReader{Version: r.Version + "-late", Read: readAudioSegment}
-	}
 	late := allText(t, turn.readLocated("a", json.RawMessage(`{"start":0,"end":2}`)))
 	if !strings.Contains(late, "transcribe-stub-late") || !strings.Contains(late, "我们要手动扩容") {
 		t.Fatalf("晚到重转写应按新版本重算:\n%s", late)

@@ -26,22 +26,16 @@ const mediaReadTimeout = 10 * time.Second
 const audioSegmentMaxSeconds = 120
 
 func init() {
-	registerMediaReaders("")
-}
-
-// registerMediaReaders 按读取器版本注册片段读取器。转写后端配置非空时
-// 以「基础版本/后端版本」注册音频与录屏读取器，使派生缓存键随后端变更：
-// 更换后端即重算，旧版本派生结果按旧键保留。
-func registerMediaReaders(versionSuffix string) {
-	v := mediaSegmentVersion + versionSuffix
+	// 片段读取器只在此注册一次；转写后端配置不改变注册，只经调用方
+	// 显式传递并影响派生缓存键，避免运行中改全局注册。
 	materialSegment["image"] = segmentReader{Version: mediaSegmentVersion, Read: readImageSegment}
-	materialSegment["audio"] = segmentReader{Version: v, Read: readAudioSegment}
-	materialSegment["video"] = segmentReader{Version: v, Read: readVideoSegment}
+	materialSegment["audio"] = segmentReader{Version: mediaSegmentVersion, Read: readAudioSegment}
+	materialSegment["video"] = segmentReader{Version: mediaSegmentVersion, Read: readVideoSegment}
 }
 
 // readImageSegment 按 0–1000 归一化区域裁剪图片，返回 PNG 片段。
 // 识字不全回看原图走不带 locate 的既有路径，不经过这里。
-func readImageSegment(a Attachment, l materialLocate) (locateResult, error) {
+func readImageSegment(a Attachment, l materialLocate, _ *speechTranscriber) (locateResult, error) {
 	if l.W <= 0 || l.H <= 0 {
 		return locateResult{}, errors.New("图片区域需要 x、y、w、h（0–1000 归一化，w/h 必填）")
 	}
@@ -98,7 +92,7 @@ func maxInt(a, b int) int {
 // 覆盖仅计成功返回的片段；解码失败、越界与转写能力缺口如实记入 Gaps。
 // 片段不进入模型上下文：模型没有音频输入，未读范围在 Notes 里如实说明，
 // 人工回听可用 cv_attach 按相同时间截取片段或回听会话原件。
-func readAudioSegment(a Attachment, l materialLocate) (locateResult, error) {
+func readAudioSegment(a Attachment, l materialLocate, tr *speechTranscriber) (locateResult, error) {
 	if l.Start == nil {
 		return locateResult{}, errors.New("音频定位需要 start（秒），end 省略表示有界到材料末尾")
 	}
@@ -141,7 +135,7 @@ func readAudioSegment(a Attachment, l materialLocate) (locateResult, error) {
 	}
 	r.Notes = append(r.Notes, audioUnreadNote(start, coveredEnd))
 	if coveredEnd > start {
-		transcribeSegment(speechTranscriberConfigured, wavBytes, start, coveredEnd, &r)
+		transcribeSegment(tr, wavBytes, start, coveredEnd, &r)
 	} else {
 		r.Gaps = append(r.Gaps, "无语音转写能力：本读取不产出文字，语音内容以回听为准，不伪造内容")
 	}
@@ -235,7 +229,7 @@ func extractAudioSegment(a Attachment, start, end float64) ([]byte, error) {
 // 有界到末尾：指定 end 时取窗口内音轨，end 省略时取从 start 到材料末尾
 // 且不超过单次上限的有界窗口。覆盖仅计成功返回的片段：取帧失败只记缺
 // 口，不计入 Covered；无音轨与解码失败分开说明。
-func readVideoSegment(a Attachment, l materialLocate) (locateResult, error) {
+func readVideoSegment(a Attachment, l materialLocate, tr *speechTranscriber) (locateResult, error) {
 	at := 0.0
 	if l.Start != nil {
 		at = *l.Start
@@ -287,8 +281,8 @@ func readVideoSegment(a Attachment, l materialLocate) (locateResult, error) {
 		}
 		r.Notes = append(r.Notes, audioUnreadNote(at, coveredEnd))
 		if coveredEnd > at {
-			transcribeSegment(speechTranscriberConfigured, audioWav, at, coveredEnd, &r)
-		} else if speechTranscriberConfigured == nil {
+			transcribeSegment(tr, audioWav, at, coveredEnd, &r)
+		} else if tr == nil {
 			r.Gaps = append(r.Gaps, "无语音转写能力：窗口内语音内容以回听为准，不伪造内容")
 		}
 	} else {

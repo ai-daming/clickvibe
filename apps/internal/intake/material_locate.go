@@ -52,14 +52,17 @@ type locateResult struct {
 }
 
 // segmentReader 是按材料类别注册的片段读取器。Version 标识解析器版本：
-// 派生结果按（材料内容指纹 + 定位 + 版本）复用，版本不同即重算。
+// 派生结果按（材料内容指纹 + 定位 + 版本 + 转写后端版本）复用。Read 的
+// 第三参数是本次调用方装配的语音转写后端（可为 nil）：转写能力不进全局
+// 注册，按 Handler 实例显式传递，后端版本经 transcribeVersionSuffix 并入
+// 缓存键。
 type segmentReader struct {
 	Version string
-	Read    func(Attachment, materialLocate) (locateResult, error)
+	Read    func(Attachment, materialLocate, *speechTranscriber) (locateResult, error)
 }
 
-// materialSegment 由各解析实现（媒体片段、文档解析）在自己的文件里注册。
-// 类别没有注册器时，定位读取如实说明本部署暂无该类能力，可去掉定位回看原件。
+// materialSegment 由各解析实现（媒体片段、文档解析）在自己的 init 里
+// 注册一次，进程内不再改动，可被任意 goroutine 并发读取。
 var materialSegment = map[string]segmentReader{}
 
 // materialCategory 按内容类型划分类别；未知类型返回空串，不支持定位。

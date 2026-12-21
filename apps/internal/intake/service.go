@@ -37,8 +37,7 @@ func Handler(cfg Config, token string) http.Handler {
 	if timeout <= 0 {
 		timeout = 90 * time.Second
 	}
-	model := modelRunner{argv: cfg.Model, timeout: timeout, secrets: []string{token}}
-	setSpeechTranscriber(cfg.Transcribe)
+	model := modelRunner{argv: cfg.Model, timeout: timeout, secrets: []string{token}, transcriber: speechTranscriberFor(cfg.Transcribe)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -111,7 +110,7 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	cur := q.Messages[last]
 	actions := &chatActions{pending: q.Pending, authorized: q.Start}
 	prompt := buildPrompt(q.Project, items, q.Messages[:last], cur.Text, cur.Attachments, issueContract) + actions.context()
-	media := &materialTurn{inputs: map[string]Attachment{}, limit: dialog.WebMaterialBytes, readFile: func(a Attachment) ([]byte, error) { return desk.Material(ctx, a.ID) }}
+	media := &materialTurn{inputs: map[string]Attachment{}, limit: dialog.WebMaterialBytes, readFile: func(a Attachment) ([]byte, error) { return desk.Material(ctx, a.ID) }, transcriber: m.transcriber}
 	if q.Feishu {
 		media.limit = dialog.FsMaterialBytes
 	}

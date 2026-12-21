@@ -80,7 +80,9 @@ func Evidence(a Attachment, locate json.RawMessage) (string, []LocateImage, erro
 		// 能力缺口如实说明，不伪造内容；属主仍可经会话通道回看原件。
 		return "此材料类型的定位支持字段为：" + locateFields[cat] + "，但本部署暂无该类片段解析能力，可请属主回看原件。", nil, nil
 	}
-	res, err := reader.Read(a, loc)
+	// 交接读取进程不装配转写后端（与既有行为一致），语音片段如实记
+	// 无转写能力缺口，文字以属主轮次为准。
+	res, err := reader.Read(a, loc, nil)
 	if err != nil {
 		return "", nil, err
 	}
