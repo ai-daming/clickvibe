@@ -41,6 +41,7 @@
   .banner.error { display:block; background:var(--danger-weak); color:var(--danger); }
   .banner.ok { display:block; background:var(--ok-weak); color:var(--ok); }
   .banner.empty { display:block; background:transparent; color:var(--muted); }
+  .banner.info { display:block; background:transparent; color:var(--muted); }
   .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(280px,1fr)); gap:12px; }
   .item { border:1px solid var(--line); border-radius:var(--radius); padding:12px;
     background:var(--card); cursor:pointer; }
