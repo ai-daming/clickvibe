@@ -57,6 +57,7 @@ func progress(it p.Item, snap *p.TeamSnapshot, observed time.Time, rounds []p.Re
 		Stage:       stage,
 		Pulse:       withFacts(base, snap, live),
 		NeedsAction: needsAction(it),
+		Terminal:    it.Status == "closed" && it.PR.Merged,
 		ActiveAt:    activeAt(snap, observed, live),
 		IssueURL:    p.SafeLink(it.Issue.URL),
 		PRURL:       p.SafeLink(it.PR.URL),

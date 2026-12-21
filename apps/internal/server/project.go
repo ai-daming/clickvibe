@@ -114,6 +114,17 @@ type decision struct {
 	// Proposal is the open body correction awaiting the original proposer's
 	// explicit decision. See body.go for the state machine.
 	Proposal *proposal `json:"proposal,omitempty"`
+	// FinishNotice is the stable notification identifier of the terminal
+	// completion notice still owed to the bound sessions: it persists inside
+	// the decision the moment the terminal state saves, so the crash window
+	// between that save and the announcement itself can no longer lose the
+	// notice — a restarted Server or a replayed reconciliation pass finds the
+	// identifier and re-announces under the very same id. The mark clears only
+	// after the subscribers have accepted the announcement; receivers dedupe on
+	// the identifier (the Web conversation by its persisted request id, the
+	// Feishu reply by its derived key), so the at-least-once replay never
+	// doubles the notice.
+	FinishNotice string `json:"finish_notice,omitempty"`
 }
 
 func policy(pr p.Project) string {
