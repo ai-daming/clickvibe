@@ -12,9 +12,9 @@ import (
 )
 
 var sourceTools = []modeltools.Definition{
-	{Name: "cv_files", Description: "查找本项目文件。filter 可选，按路径子串筛选。", Schema: json.RawMessage(`{"type":"object","properties":{"filter":{"type":"string"}},"additionalProperties":false}`)},
-	{Name: "cv_search", Description: "按原文搜索本项目代码，返回路径、行号及匹配内容。", Schema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}`)},
-	{Name: "cv_read", Description: "读取项目中的文本文件。path 是仓库相对路径，start 可选，从第几行开始。", Schema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"start":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}`)},
+	{Name: "cv_files", Description: "List files in this project. Optional filter matches path substrings.", Schema: json.RawMessage(`{"type":"object","properties":{"filter":{"type":"string"}},"additionalProperties":false}`)},
+	{Name: "cv_search", Description: "Search project source code literally, returning file paths, line numbers, and matching lines.", Schema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}`)},
+	{Name: "cv_read", Description: "Read a text file from the project. path is repository-relative; optional start sets the 1-based starting line.", Schema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"start":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}`)},
 }
 
 func discussionTools(ctx context.Context, capture *proposal, open func(context.Context) (protocol.Source, error)) modeltools.Handler {
