@@ -26,9 +26,17 @@ const mediaReadTimeout = 10 * time.Second
 const audioSegmentMaxSeconds = 120
 
 func init() {
+	registerMediaReaders("")
+}
+
+// registerMediaReaders 按读取器版本注册片段读取器。转写后端配置非空时
+// 以「基础版本/后端版本」注册音频与录屏读取器，使派生缓存键随后端变更：
+// 更换后端即重算，旧版本派生结果按旧键保留。
+func registerMediaReaders(versionSuffix string) {
+	v := mediaSegmentVersion + versionSuffix
 	materialSegment["image"] = segmentReader{Version: mediaSegmentVersion, Read: readImageSegment}
-	materialSegment["audio"] = segmentReader{Version: mediaSegmentVersion, Read: readAudioSegment}
-	materialSegment["video"] = segmentReader{Version: mediaSegmentVersion, Read: readVideoSegment}
+	materialSegment["audio"] = segmentReader{Version: v, Read: readAudioSegment}
+	materialSegment["video"] = segmentReader{Version: v, Read: readVideoSegment}
 }
 
 // readImageSegment 按 0–1000 归一化区域裁剪图片，返回 PNG 片段。
@@ -103,12 +111,14 @@ func readAudioSegment(a Attachment, l materialLocate) (locateResult, error) {
 	end, capped, gaps := resolveAudioWindow(start, l.End, dur, derr == nil)
 	r.Gaps = append(r.Gaps, gaps...)
 	coveredEnd := start
+	var wavBytes []byte
 	if end > start {
 		reqEnd := end
 		wav, err := extractAudioSegment(a, start, end)
 		if err != nil {
 			r.Gaps = append(r.Gaps, fmt.Sprintf("无法解码 %.2f–%.2f 秒音频，未返回任何片段，请回听会话原件（%v）", start, reqEnd, err))
 		} else {
+			wavBytes = wav
 			got, _ := wavDuration(wav)
 			coveredEnd = start + got
 			if coveredEnd < end-0.01 {
@@ -130,7 +140,11 @@ func readAudioSegment(a Attachment, l materialLocate) (locateResult, error) {
 		r.Notes = append(r.Notes, "总时长未知（"+durNote+"）")
 	}
 	r.Notes = append(r.Notes, audioUnreadNote(start, coveredEnd))
-	r.Gaps = append(r.Gaps, "无语音转写能力：本读取不产出文字，语音内容以回听为准，不伪造内容")
+	if coveredEnd > start {
+		transcribeSegment(speechTranscriberConfigured, wavBytes, start, coveredEnd, &r)
+	} else {
+		r.Gaps = append(r.Gaps, "无语音转写能力：本读取不产出文字，语音内容以回听为准，不伪造内容")
+	}
 	return r, nil
 }
 
@@ -231,6 +245,7 @@ func readVideoSegment(a Attachment, l materialLocate) (locateResult, error) {
 	}
 	r := locateResult{}
 	var covered []string
+	var audioWav []byte
 	frame, err := videoFrame(a, at)
 	if err != nil {
 		r.Gaps = append(r.Gaps, fmt.Sprintf("无法在进程内取帧，未返回 %.2f 秒附近的画面，请回放会话原件（%v）", at, err))
@@ -256,6 +271,7 @@ func readVideoSegment(a Attachment, l materialLocate) (locateResult, error) {
 			if aerr != nil {
 				r.Gaps = append(r.Gaps, fmt.Sprintf("无法解码 %.2f–%.2f 秒音轨，未返回音频片段，请回听会话原件（%v）", at, reqEnd, aerr))
 			} else {
+				audioWav = wav
 				got, _ := wavDuration(wav)
 				coveredEnd = at + got
 				if coveredEnd < end-0.01 {
@@ -270,7 +286,11 @@ func readVideoSegment(a Attachment, l materialLocate) (locateResult, error) {
 			}
 		}
 		r.Notes = append(r.Notes, audioUnreadNote(at, coveredEnd))
-		r.Gaps = append(r.Gaps, "无语音转写能力：窗口内语音内容以回听为准，不伪造内容")
+		if coveredEnd > at {
+			transcribeSegment(speechTranscriberConfigured, audioWav, at, coveredEnd, &r)
+		} else if speechTranscriberConfigured == nil {
+			r.Gaps = append(r.Gaps, "无语音转写能力：窗口内语音内容以回听为准，不伪造内容")
+		}
 	} else {
 		r.Gaps = append(r.Gaps, "该录屏没有音轨，无法返回音频片段")
 	}
