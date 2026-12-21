@@ -85,10 +85,19 @@ type conversation struct {
 	// Runtime-only on purpose (see RoundState). roundRef holds the client
 	// reference of a new conversation's first talk submission until the
 	// round opens; only the Web console supplies it.
-	round      *RoundState   `json:"-"`
-	roundRef   string        `json:"-"`
-	busy       bool          `json:"-"`
-	confirming chan struct{} `json:"-"`
+	round    *RoundState `json:"-"`
+	roundRef string      `json:"-"`
+	// Intake-card in-place update bookkeeping, all runtime-only: intakeSeq
+	// is the round the current IntakeCardID belongs to, intakeLast the last
+	// rendered event number (unchanged-content skip), intakeAt the last
+	// patch time (throttle) and intakeFailed a same-round patch-failure
+	// suppression until a state change.
+	intakeSeq    int64         `json:"-"`
+	intakeLast   int           `json:"-"`
+	intakeAt     time.Time     `json:"-"`
+	intakeFailed bool          `json:"-"`
+	busy         bool          `json:"-"`
+	confirming   chan struct{} `json:"-"`
 	// roundDone closes when the in-flight analysis round finishes
 	// (runtime-only); queued messages wait on it before running their own round.
 	roundDone chan struct{} `json:"-"`

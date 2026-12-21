@@ -1,0 +1,229 @@
+package connector
+
+import (
+	"context"
+	"log"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// One pre-issue intake progress card per conversation, maintained in the
+// conversation's original Feishu topic. The engine delivers round updates
+// serially and in order (roundHub) and drops everything after the terminal
+// state, so onRoundUpdate only renders: POST the first card on the opening
+// notification, PATCH the same card in place for later steps, and fold the
+// card once. Every failure degrades: it never interrupts the round, whose
+// final reply still travels the ordinary reliable reply path.
+
+const (
+	fsIntakeThrottle   = 3 * time.Second // minimum spacing for in-round progress patches
+	fsIntakeSentinel   = "-"             // persisted before the first POST; a restart can never repost
+	fsIntakeRecordMax  = 20              // rendered steps in the expandable record; older collapse into a line
+	fsIntakePhaseRunes = 64              // one bounded phase label
+	fsIntakeErrorRunes = 400             // one bounded failure line
+)
+
+// intakePhaseLabel folds the engine's fixed safe phases into the few coarse
+// human labels the card shows. The table never sees free-form input.
+var intakePhaseLabel = map[string]string{
+	roundPhaseReadFile:    "查看代码",
+	roundPhaseViewFile:    "查看代码",
+	roundPhaseSearch:      "查看代码",
+	roundPhaseCode:        "查看代码",
+	roundPhaseAttachment:  "查看附件",
+	roundPhaseOrganizeAtt: "整理需求",
+	roundPhaseOrganize:    "整理需求",
+	roundPhaseCreate:      "创建工单",
+}
+
+// intakeLabel renders one event's fixed safe phase as a bounded human
+// label. Known phases fold to their coarse label; anything else shows the
+// generic label instead of being trusted.
+func intakeLabel(phase string) string {
+	if label, ok := intakePhaseLabel[phase]; ok {
+		return label
+	}
+	return "处理中"
+}
+
+// onRoundUpdate is the engine's OnRoundUpdate callback for one conversation.
+// Updates arrive serially and in order; each call performs at most one
+// bounded network step: POST the first card, or PATCH the single existing
+// one. It never holds eng.mu across a network request and never retries on
+// its own.
+func (h *feishuHub) onRoundUpdate(convID string, rs RoundState) {
+	h.eng.mu.Lock()
+	c := h.eng.st.st.Convs[convID]
+	if c == nil || c.Kind != "feishu" || c.Root == "" {
+		// Not a Feishu conversation (Web Console renders its own stream), or
+		// no original topic to hold the card.
+		h.eng.mu.Unlock()
+		return
+	}
+	now := h.eng.st.now()
+	if c.intakeSeq != rs.Seq {
+		// A new round gets its own card: reset the in-place bookkeeping.
+		c.intakeSeq = rs.Seq
+		c.IntakeCardID = ""
+		c.intakeAt, c.intakeLast, c.intakeFailed = time.Time{}, 0, false
+	}
+	terminal := rs.State != RoundRunning
+	cardID := c.IntakeCardID
+	if cardID == fsIntakeSentinel {
+		// The first send already happened (badly or well): never POST again,
+		// and without an id there is nothing to patch.
+		h.eng.mu.Unlock()
+		return
+	}
+	if cardID != "" && !terminal {
+		unchanged := c.intakeLast == roundLastN(rs)
+		if c.intakeFailed || unchanged || now.Sub(c.intakeAt) < fsIntakeThrottle {
+			// A failed patch suppresses same-round retries until the state
+			// changes; unchanged content and a high-frequency event inside
+			// the throttle window are merged (the terminal fold always
+			// renders the full record, so nothing is lost).
+			h.eng.mu.Unlock()
+			return
+		}
+	}
+	cid, root := c.ID, c.Root
+	if cardID == "" {
+		// Persist the reserved sentinel before any network: from now on a
+		// restart, an unknown outcome or a bad message id can never produce
+		// a second card.
+		c.IntakeCardID = fsIntakeSentinel
+		if err := h.eng.st.save(); err != nil {
+			c.IntakeCardID = "" // nothing was sent; a later update may try again
+			h.eng.mu.Unlock()
+			log.Printf("intake: feishu 进展卡片未持久化，首发取消: %s", errMessage(err, h.secrets))
+			return
+		}
+	}
+	h.eng.mu.Unlock()
+
+	// The single bounded network step runs outside every lock.
+	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
+	defer cancel()
+	if cardID == "" {
+		id, err := h.cli.sendCard(ctx, root, "intake-"+cid+"-"+strconv.FormatInt(rs.Seq, 10), intakeCard(rs))
+		if err == nil && (!validFsID(id) || id == root) {
+			err = failf("feishu 进展卡片首发", "服务返回非法消息号")
+		}
+		if err != nil {
+			// Unknown outcome: the persisted sentinel forbids a repost. The
+			// round itself is untouched; its final reply arrives reliably.
+			log.Printf("intake: feishu 进展卡片首发未确认: %s", errMessage(err, h.secrets))
+			return
+		}
+		h.eng.mu.Lock()
+		defer h.eng.mu.Unlock()
+		if c := h.eng.st.st.Convs[cid]; c != nil {
+			c.IntakeCardID = id
+			c.intakeAt, c.intakeLast, c.intakeFailed = now, roundLastN(rs), false
+		}
+		if err := h.eng.st.save(); err != nil {
+			// The card exists with this id; in-memory updates keep patching
+			// it until the process exits, and the persisted sentinel still
+			// forbids a repost after a restart.
+			log.Printf("intake: feishu 进展卡片消息号未持久化: %s", errMessage(err, h.secrets))
+		}
+		return
+	}
+	if err := h.cli.patchCard(ctx, cardID, intakeCard(rs)); err != nil {
+		log.Printf("intake: feishu 进展卡片更新未确认: %s", errMessage(err, h.secrets))
+		h.markIntake(cid, now, roundLastN(rs), true)
+		return
+	}
+	h.markIntake(cid, now, roundLastN(rs), false)
+}
+
+// markIntake records one attempt's outcome on the conversation. intakeLast
+// drives the unchanged-content skip; intakeFailed suppresses same-round
+// retries until a state change; intakeAt drives the throttle.
+func (h *feishuHub) markIntake(convID string, at time.Time, lastN int, failed bool) {
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	if c := h.eng.st.st.Convs[convID]; c != nil {
+		c.intakeAt, c.intakeLast, c.intakeFailed = at, lastN, failed
+	}
+}
+
+// roundLastN is the round's latest event number, or 0 before the first step.
+func roundLastN(rs RoundState) int {
+	if len(rs.Events) == 0 {
+		return 0
+	}
+	return rs.Events[len(rs.Events)-1].Seq
+}
+
+// intakeRecordLines renders the expandable per-step record: bounded fixed
+// phase labels and engine-sanitized summaries only. Older steps beyond the
+// cap collapse into one line so the card payload stays bounded.
+func intakeRecordLines(rs RoundState) []string {
+	events := rs.Events
+	if len(events) > fsIntakeRecordMax {
+		events = events[len(events)-fsIntakeRecordMax:]
+	}
+	lines := make([]string, 0, len(events)+1)
+	if skipped := len(rs.Events) - len(events); skipped > 0 {
+		lines = append(lines, "……更早的 "+strconv.Itoa(skipped)+" 步已省略")
+	}
+	for _, e := range events {
+		lines = append(lines, strconv.Itoa(e.Seq)+". "+intakeLabel(e.Phase)+"："+clipRunes(e.Summary, fsIntakePhaseRunes))
+	}
+	return lines
+}
+
+// intakePanel renders the collapsed expandable record panel. The record is
+// present on every card so the round's steps stay inspectable after the
+// automatic fold.
+func intakePanel(rs RoundState) map[string]any {
+	lines := intakeRecordLines(rs)
+	if len(lines) == 0 {
+		lines = []string{"（本轮暂无已记录的步骤）"}
+	}
+	return map[string]any{
+		"tag":      "collapsible_panel",
+		"expanded": false,
+		"header": map[string]any{
+			"title": map[string]any{"tag": "plain_text",
+				"content": "展开查看本轮动作记录（" + strconv.Itoa(len(rs.Events)) + " 步）"},
+		},
+		"elements": []any{map[string]any{"tag": "markdown", "content": strings.Join(lines, "\n")}},
+	}
+}
+
+// intakeCard renders the single pre-issue progress card from safe business
+// facts only: fixed phase labels, engine-sanitized bounded summaries and the
+// terminal state. No credentials, no host paths, no buttons.
+func intakeCard(rs RoundState) map[string]any {
+	title, color, stateLine := "需求处理进行中", "blue", "正在处理，请稍候……"
+	switch rs.State {
+	case RoundDone:
+		title, color, stateLine = "需求处理完成", "green", "本轮已完成，结果见下方回复。"
+	case RoundFailed:
+		title, color, stateLine = "本轮处理失败", "red", "本轮处理失败，原因见下方回复。"
+	}
+	line := stateLine
+	if rs.State == RoundRunning && len(rs.Events) > 0 {
+		last := rs.Events[len(rs.Events)-1]
+		line = "当前步骤：" + intakeLabel(last.Phase) + "：" + clipRunes(last.Summary, fsIntakePhaseRunes)
+	} else if rs.State == RoundFailed && rs.Error != "" {
+		line = "原因：" + clipRunes(rs.Error, fsIntakeErrorRunes)
+	}
+	elems := []any{
+		map[string]any{"tag": "markdown", "content": line},
+		intakePanel(rs),
+	}
+	body := map[string]any{"elements": elems}
+	return map[string]any{
+		"schema": "2.0",
+		"config": map[string]any{"update_multi": true},
+		"header": map[string]any{
+			"title":    map[string]any{"tag": "plain_text", "content": title},
+			"template": color,
+		},
+		"body": body,
+	}
+}
