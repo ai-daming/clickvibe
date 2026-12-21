@@ -23,7 +23,7 @@ func TestWebInlinePreviewMaterials(t *testing.T) {
 	}
 	html := "<!DOCTYPE html><html><body style='background:#123'>ok<script>document.title='interactive'</script></body></html>"
 	md := "# 需求说明\n\n- 第一版\n- 第二版"
-	wav := append([]byte("RIFF"), make([]byte, 64)...) // 容器嗅探不出的音频
+	webm := []byte{0x1A, 0x45, 0xDF, 0xA3, 0x83, 0x81, 0x02} // EBML 纯音频轨
 	// 纯附件开场：一次提交三项材料，不输入文字。
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
@@ -36,7 +36,7 @@ func TestWebInlinePreviewMaterials(t *testing.T) {
 	}{
 		{"页面.html", []byte(html)},
 		{"说明.md", []byte(md)},
-		{"语音.webm", wav},
+		{"语音.webm", webm},
 	} {
 		w, err := mw.CreateFormFile("files", f.name)
 		if err != nil {
@@ -93,10 +93,44 @@ func TestWebInlinePreviewMaterials(t *testing.T) {
 			t.Fatalf("%s download disposition %q", ref, cd)
 		}
 	}
-	check(refs["页面.html"], "text/html", "default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; sandbox allow-scripts")
+	check(refs["页面.html"], "text/html", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; sandbox allow-scripts")
 	check(refs["说明.md"], "text/markdown", "default-src 'none'; sandbox")
 	check(refs["语音.webm"], "audio/webm", "default-src 'none'; sandbox")
 	_ = conv
+}
+
+// 录屏 WebM：嗅探不出容器内部，但 EBML 轨道类型表明有视频轨时按 video/webm
+// 供给，原位回放画面；纯语音轨仍是 audio/webm，回听不变。
+func TestWebWebmRecordingVideoTrack(t *testing.T) {
+	dir := t.TempDir()
+	desk := newMockDesk()
+	cfg := testIntake(t, draftScript("收到。"))
+	cfg.DataDir = dir
+	h, err := New(desk, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ebml := func(trackType byte) []byte {
+		// 最小 EBML：EBML 头 + TrackType 元素（id 0x83, VINT size 0x81，与 Chrome 录音一致）。
+		return append([]byte{0x1A, 0x45, 0xDF, 0xA3, 0x83, 0x81}, trackType)
+	}
+	res := upload(t, h, `{"project":"demo"}`, "录屏.webm", ebml(0x01))
+	if res.Code != 200 {
+		t.Fatalf("upload video %d %s", res.Code, res.Body)
+	}
+	_, refs := latestConversationMaterials(t, apiConversations(t, h))
+	if refs["录屏.webm:ct"] != "video/webm" {
+		t.Fatalf("video webm content type %q", refs["录屏.webm:ct"])
+	}
+	// 纯语音轨（TrackType=2）保持 audio/webm。
+	res = upload(t, h, `{"project":"demo"}`, "语音轨.webm", ebml(0x02))
+	if res.Code != 200 {
+		t.Fatalf("upload audio %d %s", res.Code, res.Body)
+	}
+	_, refs = latestConversationMaterials(t, apiConversations(t, h))
+	if refs["语音轨.webm:ct"] != "audio/webm" {
+		t.Fatalf("audio webm content type %q", refs["语音轨.webm:ct"])
+	}
 }
 
 // 无扩展名或未知类型保持下载-only：失败路径不会把未知内容当预览打开。
