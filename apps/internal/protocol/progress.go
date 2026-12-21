@@ -16,6 +16,10 @@ type ProgressSummary struct {
 	IssueURL string           `json:"issue_url,omitempty"`
 	PRURL    string           `json:"pr_url,omitempty"`
 	Members  []MemberProgress `json:"members,omitempty"`
+	// Milestones is the bounded recent milestone flow (latest first, at
+	// most 8), projected by the Server from the sanitized collaboration
+	// event stream.
+	Milestones []ProgressMilestone `json:"milestones,omitempty"`
 }
 
 // Equal is the deterministic content equivalence: a summary with slices can
@@ -25,8 +29,13 @@ type ProgressSummary struct {
 func (s ProgressSummary) Equal(o ProgressSummary) bool {
 	if s.Stage != o.Stage || s.Pulse != o.Pulse || s.NeedsAction != o.NeedsAction ||
 		s.ActiveAt != o.ActiveAt || s.IssueURL != o.IssueURL || s.PRURL != o.PRURL ||
-		len(s.Members) != len(o.Members) {
+		len(s.Members) != len(o.Members) || len(s.Milestones) != len(o.Milestones) {
 		return false
+	}
+	for i := range s.Milestones {
+		if s.Milestones[i] != o.Milestones[i] {
+			return false
+		}
 	}
 	for i := range s.Members {
 		if s.Members[i] != o.Members[i] {
