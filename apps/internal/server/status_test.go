@@ -285,11 +285,27 @@ func TestStatusTeamsTTLAndExpiry(t *testing.T) {
 		t.Fatalf("one active lease expected: %+v", v.Teams)
 	}
 	tm := v.Teams[0]
-	if tm.Project != "demo" || tm.Issue != "opaque" || !tm.Waiting || !tm.Started || tm.TTLSeconds != 90 {
+	if tm.Project != "demo" || tm.Issue != "opaque" || tm.Title != "work" || !tm.Waiting || !tm.Started || tm.TTLSeconds != 90 {
 		t.Fatalf("team projection wrong: %+v", tm)
 	}
 	if !strings.Contains(body, `"ttl_seconds":90`) {
 		t.Fatalf("ttl wire key missing: %s", body)
+	}
+	// The optional title is a projection of the lease's issue title with the
+	// same redaction as every other echoed field, and it stays absent when
+	// the issue carries no title.
+	claimTitle := "等待 ghp_supertokenvalue 合并"
+	s.leases.Lock()
+	s.active[j.Claim].Job.Issue.Title = claimTitle
+	s.leases.Unlock()
+	if v, body = getStatus(t, h); v.Teams[0].Title == claimTitle || strings.Contains(body, "ghp_supertokenvalue") {
+		t.Fatalf("a credential in the title must stay redacted: %+v", v.Teams[0])
+	}
+	s.leases.Lock()
+	s.active[j.Claim].Job.Issue.Title = ""
+	s.leases.Unlock()
+	if v, _ = getStatus(t, h); v.Teams[0].Title != "" {
+		t.Fatalf("an empty title must stay off the wire: %+v", v.Teams[0])
 	}
 	// A raw claim key smuggled into the lease's issue id never reaches the
 	// wire: the same redaction serves the queue and the lease views.

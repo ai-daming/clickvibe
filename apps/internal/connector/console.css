@@ -219,6 +219,8 @@
   #sec-status .r-head { display:flex; gap:6px; align-items:center; flex-wrap:wrap;
     margin-bottom:4px; min-width:0; }
   #sec-status .r-name { font-weight:600; overflow-wrap:anywhere; }
+  #sec-status .r-sub { color:var(--muted); font-size:13px; font-weight:600;
+    margin:2px 0 4px; overflow-wrap:anywhere; }
   #sec-status .emptyline { color:var(--muted); font-size:13px; margin:4px 0; }
   #sec-status .warnline { color:var(--warn); background:var(--warn-weak);
     border-radius:8px; padding:6px 10px; font-size:13px; margin:6px 0 0; overflow-wrap:anywhere; }
