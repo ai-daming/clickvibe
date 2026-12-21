@@ -159,16 +159,16 @@ func TestLeadComposesDynamicSpecialists(t *testing.T) {
 
 	// The Lead prompt carries the specialist list; a worker's does not.
 	leadIn := fakeInput(t, bin, "lead", "2")
-	for _, want := range []string{"# Specialists", "designer (设计师)", "specialist 字段", "新成员 ID"} {
+	for _, want := range []string{"# Specialists", "designer (设计师)", "specialist field", "new member ID"} {
 		if !strings.Contains(leadIn, want) {
 			t.Fatalf("lead prompt misses %q:\n%s", want, leadIn)
 		}
 	}
 	researchIn := fakeInput(t, bin, "worker", "1")
-	if !strings.Contains(researchIn, "Agent: research") || !strings.Contains(researchIn, "## 专业说明：调查员") || !strings.Contains(researchIn, "先核实现有事实") {
+	if !strings.Contains(researchIn, "Agent: research") || !strings.Contains(researchIn, "## Specialist Guidance: 调查员") || !strings.Contains(researchIn, "先核实现有事实") {
 		t.Fatalf("researcher ran without its definition:\n%s", researchIn)
 	}
-	if strings.Contains(researchIn, "通用工程师") || strings.Contains(researchIn, "# Specialists") {
+	if strings.Contains(researchIn, "General Engineer") || strings.Contains(researchIn, "# Specialists") {
 		t.Fatalf("researcher input stacks defaults or gains lead-only sections:\n%s", researchIn)
 	}
 
@@ -478,7 +478,7 @@ fi`, []string{
 	}
 	version := strings.TrimPrefix(profileText(t, sink, "a"), "specialist designer version ")
 	aIn2 := fakeInput(t, bin, "worker", "2")
-	if !strings.Contains(aIn2, "ID designer，版本 "+version) || strings.Contains(aIn2, "通用工程师") {
+	if !strings.Contains(aIn2, "ID designer, version "+version) || strings.Contains(aIn2, "General Engineer") {
 		t.Fatalf("rework did not reuse the frozen specialty:\n%s", aIn2)
 	}
 	// The same ID reworked under the same specialty; the new ID composed the
@@ -487,7 +487,7 @@ fi`, []string{
 		t.Fatalf("member b profile: %q", got)
 	}
 	bIn := fakeInput(t, bin, "worker", "3")
-	if !strings.Contains(bIn, "Agent: b") || !strings.Contains(bIn, "## 专业说明：规划师") || !strings.Contains(bIn, "先拆解目标再动手") {
+	if !strings.Contains(bIn, "Agent: b") || !strings.Contains(bIn, "## Specialist Guidance: 规划师") || !strings.Contains(bIn, "先拆解目标再动手") {
 		t.Fatalf("new member did not run its own definition:\n%s", bIn)
 	}
 }

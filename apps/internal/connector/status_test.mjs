@@ -202,7 +202,7 @@ test('渲染全部契约字段：容量、失联、Team、队列顺序与连续�
   assert.ok(t.includes('foo · #12') && t.includes('已启动') && t.includes('等待答复'));
   assert.ok(t.includes('租约心跳') && t.includes('剩余 60 秒（续期即刷新）'), 'lease heartbeat line missing');
   assert.ok(!t.includes('剩余 TTL'), 'raw TTL must not be shown');
-  assert.ok(t.includes('当前运行尚未上报运行快照'), 'empty snapshot placeholder missing');
+  assert.ok(t.includes('当前运行尚未上报运行状态'), 'empty snapshot placeholder missing');
   assert.ok(t.includes('类型：local') && t.includes('目标分支：main'));
   assert.ok(t.includes('人工审批：否') && t.includes('要求实施说明：否'));
   assert.ok(t.includes('第 1 位') && t.includes('#12') && t.includes('排队等待'));
@@ -529,7 +529,7 @@ test('Team 标题与空/缺失/合法/非法快照：标题可选、空态提示
   let s = await openStatus(withTitle);
   let t = textOf(s.doc.registry['status-body']);
   assert.ok(t.includes('feat: demo'), 'team title missing');
-  assert.ok(t.includes('当前运行尚未上报运行快照（刚启动或旧版进程运行中）。'), 'empty placeholder missing');
+  assert.ok(t.includes('当前运行尚未上报运行状态（刚启动或旧版进程运行中）。'), 'empty placeholder missing');
   s = await openStatus(mkTeam((tm) => { tm.title = 42; }));
   assert.ok(!textOf(s.doc.registry['status-body']).includes('42'),
     'non-string title must be treated as missing');
@@ -542,14 +542,14 @@ test('Team 标题与空/缺失/合法/非法快照：标题可选、空态提示
   const withSnap = mkTeam((tm) => { tm.snapshot = snap; tm.title = 'feat: snap'; });
   s = await openStatus(withSnap);
   t = textOf(s.doc.registry['status-body']);
-  assert.ok(t.includes('运行快照') && t.includes('12 秒 / 600 秒'), 'valid snapshot must render');
+  assert.ok(t.includes('已运行 / 时长上限：12 秒 / 10 分钟') && t.includes('无进展自动中止上限：1 分钟'), 'valid snapshot must render');
   assert.ok(t.includes('lead') && t.includes('本轮耗时：12 秒'));
-  assert.ok(!textOf(teamCard(s, 'foo')).includes('当前运行尚未上报运行快照'),
+  assert.ok(!textOf(teamCard(s, 'foo')).includes('当前运行尚未上报运行状态'),
     'no placeholder on the card when snapshot exists');
   // null 与缺失同样视为尚未上报。
   const withNull = mkTeam((tm) => { tm.snapshot = null; });
   s = await openStatus(withNull);
-  assert.ok(teamCard(s, 'foo') && textOf(teamCard(s, 'foo')).includes('当前运行尚未上报运行快照'),
+  assert.ok(teamCard(s, 'foo') && textOf(teamCard(s, 'foo')).includes('当前运行尚未上报运行状态'),
     'null snapshot must show the not-reported placeholder');
   // 非法快照（含类型错误）：严格拒绝该快照内容，但只在本卡占位，
   // 其它卡片照常渲染，整页不报错。
@@ -564,10 +564,10 @@ test('Team 标题与空/缺失/合法/非法快照：标题可选、空态提示
     assert.strictEqual(String(s.doc.registry['status-banner'].className), 'banner empty',
       name + ' must not raise a page error');
     const card = teamCard(s, 'foo');
-    assert.ok(card && textOf(card).includes('运行快照内容非法，已拒绝展示。'),
+    assert.ok(card && textOf(card).includes('运行状态内容异常，已拒绝展示。'),
       name + ' must show the illegal-snapshot placeholder, got: ' + (card && textOf(card)));
     const other = teamCard(s, 'bar');
-    assert.ok(other && textOf(other).includes('当前运行尚未上报运行快照'),
+    assert.ok(other && textOf(other).includes('当前运行尚未上报运行状态'),
       name + ' must not affect other team cards');
     assert.ok(textOf(s.doc.registry['status-body']).includes('runner-a'),
       name + ' must not break runner cards');

@@ -142,11 +142,11 @@
       // null 与缺失同样视为尚未上报，给明确空态，不留白；非法快照只在此
       // 卡片内给占位提示并拒绝渲染内容，不影响其它卡片。
       if (tm.snapshot === undefined || tm.snapshot === null) {
-        card.appendChild(emptyLine('当前运行尚未上报运行快照（刚启动或旧版进程运行中）。'));
+        card.appendChild(emptyLine('当前运行尚未上报运行状态（刚启动或旧版进程运行中）。'));
       } else if (CV.snapshot.valid(tm.snapshot)) {
         CV.snapshot.render(card, tm.snapshot);
       } else {
-        card.appendChild(el('div', 'warnline', '运行快照内容非法，已拒绝展示。'));
+        card.appendChild(el('div', 'warnline', '运行状态内容异常，已拒绝展示。'));
       }
       grid.appendChild(card);
     });

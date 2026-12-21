@@ -1496,8 +1496,8 @@ func (t *team) queueMessage(ctx context.Context, from, to, text string) error {
 // fresh session carries no earlier chat lines: every fact that matters is
 // rebuilt from the recorded history in the prompt, never from memory.
 const (
-	contextRotatedNote     = "上下文已轮换：更早的过程记录已归档于执行日志；本会话只保留持久化事实（最新 Issue、适用 Spec、未解发现、重置状态与成果版本），身份与任务保持不变。"
-	designResetSessionNote = "设计重置已记录：本会话重新开始，只保留持久化事实（最新 Issue、适用 Spec、未解发现、重置状态与成果版本）；已完成的工作与版本不受影响。"
+	contextRotatedNote     = "Context rotated: earlier process history is archived in execution logs; this session retains only persisted facts (latest Issue, applicable Spec, open findings, reset status, and candidate versions), while your identity and task remain unchanged."
+	designResetSessionNote = "Design reset recorded: this session starts fresh with only persisted facts (latest Issue, applicable Spec, open findings, reset status, and candidate versions); completed work and versions remain intact."
 )
 
 func historyLen(hist []string) int {
@@ -1707,7 +1707,7 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		}
 	}
 	if m.role == "lead" && len(t.models.Specialists) > 0 {
-		fmt.Fprintf(&b, "\n# Specialists\n\n新成员可以用下面任一专业定义组建：在 cv_assign 的 specialist 字段填其 ID，同一专业可有多个实例，用不同成员 ID 区分。已存在的成员不换专业，需要换时停止它再用新成员 ID 另派。\n\n")
+		fmt.Fprintf(&b, "\n# Specialists\n\nNew members may be created from any specialist definition below by passing its ID in cv_assign's specialist field; multiple instances of the same specialty are distinguished by member ID. Existing members do not switch specialties—stop the member and assign a new member ID to change specialties.\n\n")
 		for _, line := range specialistList(t.models) {
 			fmt.Fprintf(&b, "- %s\n", line)
 		}

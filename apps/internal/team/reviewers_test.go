@@ -251,11 +251,11 @@ echo done
 	}
 	// The kind brief reached each reviewer's prompt.
 	sp := promptOf(t, bin, "sec", 1)
-	if !strings.Contains(sp, "正式专项审查") || !strings.Contains(sp, "security of the new endpoint") {
+	if !strings.Contains(sp, "formal specialist review") || !strings.Contains(sp, "security of the new endpoint") {
 		t.Fatal("the specialist prompt carries the formal scope brief")
 	}
 	cp := promptOf(t, bin, "peer", 1)
-	if !strings.Contains(cp, "咨询") || !strings.Contains(cp, "不作为交付门禁") {
+	if !strings.Contains(cp, "advisory consultation") || !strings.Contains(cp, "does not gate delivery") {
 		t.Fatal("the consult prompt carries the advisory brief")
 	}
 	// The reviewers of one batch do not see each other's conclusions: the
