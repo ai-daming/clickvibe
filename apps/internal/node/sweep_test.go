@@ -17,6 +17,7 @@ import (
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
 func ageDir(t *testing.T, dir string, age time.Duration) {
@@ -521,7 +522,7 @@ func TestSweepDoesNotBlockServeClaim(t *testing.T) {
 	cfg := Config{Server: srv.URL, Runtime: runtime, Capacity: 1, PollSeconds: 1, SweepAfterSeconds: 3600,
 		Models: p.Models{Lead: []string{"x"}, Worker: []string{"x"}, Reviewer: []string{"x"}}}
 	claimed := make(chan string, 1)
-	run := func(_ context.Context, job p.Job, _ p.Models, _ string, _ p.Sink) (p.Result, error) {
+	run := func(_ context.Context, job p.Job, _ p.Models, _ string, _ p.Sink, _ ...team.RunOption) (p.Result, error) {
 		claimed <- job.Claim
 		return p.Result{Status: "needs_input", Summary: "halt"}, nil
 	}

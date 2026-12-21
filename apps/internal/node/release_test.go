@@ -14,6 +14,7 @@ import (
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
 func jsonDecode(r *http.Request, v any) error { return json.NewDecoder(r.Body).Decode(v) }
@@ -38,7 +39,7 @@ func TestNeedsInputResultReleasesSlot(t *testing.T) {
 	j := p.Job{Claim: "halted", Project: p.Project{Name: "project", Path: t.TempDir()}, Issue: p.Issue{ID: "test"}}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err := Execute(ctx, c, "tok", j, func(ctx context.Context, j p.Job, m p.Models, dir string, s p.Sink) (p.Result, error) {
+	err := Execute(ctx, c, "tok", j, func(ctx context.Context, j p.Job, m p.Models, dir string, s p.Sink, _ ...team.RunOption) (p.Result, error) {
 		return p.Result{Status: "needs_input", Summary: "halt summary"}, nil
 	})
 	if err != nil {
@@ -75,7 +76,7 @@ func TestNeedsInputResultReleasesSlot(t *testing.T) {
 	j2.Claim = "second"
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel2()
-	if err := Execute(ctx2, c, "tok", j2, func(ctx context.Context, j p.Job, m p.Models, dir string, s p.Sink) (p.Result, error) {
+	if err := Execute(ctx2, c, "tok", j2, func(ctx context.Context, j p.Job, m p.Models, dir string, s p.Sink, _ ...team.RunOption) (p.Result, error) {
 		return p.Result{Status: "ready"}, nil
 	}); err != nil {
 		t.Fatalf("the next job must proceed after the released slot: %v", err)
@@ -130,7 +131,7 @@ func TestServeClaimsNextJobAfterTeamExit(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	if err := Serve(ctx, cfg, "key", "", true, func(_ context.Context, j p.Job, _ p.Models, _ string, _ p.Sink) (p.Result, error) {
+	if err := Serve(ctx, cfg, "key", "", true, func(_ context.Context, j p.Job, _ p.Models, _ string, _ p.Sink, _ ...team.RunOption) (p.Result, error) {
 		mu.Lock()
 		checkSlot(j)
 		mu.Unlock()
@@ -145,7 +146,7 @@ func TestServeClaimsNextJobAfterTeamExit(t *testing.T) {
 	if n != 0 {
 		t.Fatalf("the .team slot must be released after the needs_input stop, activeCount=%d", n)
 	}
-	if err := Serve(ctx, cfg, "key", "", true, func(_ context.Context, j p.Job, _ p.Models, _ string, _ p.Sink) (p.Result, error) {
+	if err := Serve(ctx, cfg, "key", "", true, func(_ context.Context, j p.Job, _ p.Models, _ string, _ p.Sink, _ ...team.RunOption) (p.Result, error) {
 		mu.Lock()
 		checkSlot(j)
 		mu.Unlock()

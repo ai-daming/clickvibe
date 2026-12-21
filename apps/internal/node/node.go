@@ -18,6 +18,7 @@ import (
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/team"
 	"io/fs"
 )
 
@@ -47,7 +48,7 @@ type Config struct {
 	walkOverride  func(string, fs.WalkDirFunc) error
 	startOverride func(int) (string, error)
 }
-type RunTeam func(context.Context, p.Job, p.Models, string, p.Sink) (p.Result, error)
+type RunTeam func(context.Context, p.Job, p.Models, string, p.Sink, ...team.RunOption) (p.Result, error)
 
 func Lock(path string) (*os.File, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)

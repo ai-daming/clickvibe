@@ -89,87 +89,43 @@ func (j *durableJournal) spoolDir(id LaunchIdent) string {
 	return filepath.Join(j.t.dir, protocol.JournalRoot, dirName(id))
 }
 
-// SpoolNative copies the CLI's native session files out of its private
-// state directory into the launch's spool. It runs while that directory
-// still exists and never follows symlinks: the configuration files
-// privateCLI installed stay where they are, unread and uncopied. The
-// returned error is bounded and redacted — the caller records it on the
-// launch and moves on.
-func (j *durableJournal) SpoolNative(id LaunchIdent, stateDir string, roots []string) error {
-	if stateDir == "" || len(roots) == 0 {
-		return nil
-	}
+// SpoolBegin opens the launch's spool before the CLI process starts:
+// from this moment a crash mid-run leaves an open, attributable claim the
+// sweep guard keeps and the next run salvages — never a silent hole. The
+// partial identity metadata lands beside the marker. Idempotent: a later
+// SpoolNative rewrites the same identity.
+func (j *durableJournal) SpoolBegin(id LaunchIdent) error {
 	dir := j.spoolDir(id)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	// The open marker is written by the first spooler: from this moment a
-	// crash leaves a claim the sweep guard keeps, never a silent hole. The
-	// partial identity metadata lands beside it, so a crash from here on
-	// still leaves every already-captured fragment attributable and
-	// salvageable by the next run — without re-running the CLI.
 	if err := os.WriteFile(filepath.Join(dir, protocol.JournalOpenName), nil, 0o600); err != nil {
 		return err
 	}
-	if err := j.writePartialMeta(dir, id); err != nil {
+	return j.writePartialMeta(dir, id)
+}
+
+// SpoolNative copies the CLI's allowlisted native session files out of
+// its private state directory into the launch's spool, with the
+// normalized evidence and its explicit gaps (disabled-by-flag flag,
+// expected-missing, unsupported CLI). It runs while that directory still
+// exists and never follows symlinks: the configuration files privateCLI
+// installed stay where they are, unread and uncopied. The returned error
+// is bounded and redacted — the caller records it on the launch and
+// moves on.
+func (j *durableJournal) SpoolNative(id LaunchIdent, argv []string, stateDir string, rawStdout []byte) error {
+	if stateDir == "" {
+		return nil
+	}
+	dir := j.spoolDir(id)
+	// The open marker and identity metadata are idempotent: a SpoolBegin
+	// before exec already created them, a run that never got there is
+	// covered from here.
+	if err := j.SpoolBegin(id); err != nil {
 		return err
 	}
-	var found int
-	var firstErr error
-	note := func(rel string, err error) {
-		if firstErr == nil {
-			firstErr = fmt.Errorf("spool %s: %w", rel, err)
-		}
-	}
-	for _, root := range roots {
-		src := filepath.Join(stateDir, root)
-		info, err := os.Lstat(src)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			note(root, err)
-			continue
-		}
-		if !info.IsDir() {
-			// A single session-side file (codex history.jsonl).
-			if info.Mode().IsRegular() {
-				if err := copySpoolFile(dir, src, root); err != nil {
-					note(root, err)
-					continue
-				}
-				found++
-			}
-			continue
-		}
-		werr := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				note(root, err)
-				return nil
-			}
-			if !d.Type().IsRegular() {
-				return nil
-			}
-			rel, rerr := filepath.Rel(stateDir, path)
-			if rerr != nil {
-				note(root, rerr)
-				return nil
-			}
-			if cerr := copySpoolFile(dir, path, rel); cerr != nil {
-				note(rel, cerr)
-				return nil
-			}
-			found++
-			return nil
-		})
-		if werr != nil {
-			note(root, werr)
-		}
-	}
-	if found == 0 && firstErr == nil {
-		return errors.New("the CLI produced no native session files")
-	}
-	return firstErr
+	_, err := spoolNativeCapture(dir, planNativeCapture(argv, stateDir), rawStdout)
+	return err
 }
 
 // bodyFiles names the launch-body spool files Record writes, with the

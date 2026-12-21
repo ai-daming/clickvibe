@@ -120,6 +120,8 @@ type toolSession struct {
 	next     operation
 	used     bool
 	closed   bool
+	attempt  int         // 1-based attempt within this member round (fallback order); set by the round loop
+	launch   *launchSpan // one actual CLI launch; nil without an attached journal
 }
 type receipt struct {
 	key    string
