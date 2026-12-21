@@ -319,10 +319,12 @@ func (c *fsClient) findChatMessage(ctx context.Context, phase, chatID, want stri
 		}
 		pageToken = ack.Data.PageToken
 	}
-	// The bounded scan found nothing; treat it as no match for now — the
-	// next notification re-enters reconciliation while the request stays
-	// saved.
-	return "", nil
+	// The bounded scan ran out of pages while the API still reported more:
+	// the original may exist but was not proven, so this is not a clean
+	// "not found". Return a distinct error so the caller logs the cap and
+	// keeps the request pending — the next notification re-enters
+	// reconciliation and nothing is ever resent.
+	return "", failf(phase, "核对翻页达到上限(%d)", fsHistoryMaxPages)
 }
 
 // post is the single in-thread reply transport shared by text replies and

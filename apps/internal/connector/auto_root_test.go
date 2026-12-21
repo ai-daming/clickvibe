@@ -331,6 +331,7 @@ func TestAutoRootExpiredNoMatchKeepsRequest(t *testing.T) {
 	eng.mu.Unlock()
 	f.setFailRoot(false, false)
 	f.setMissHistory(true) // the original message cannot be found
+	logs := captureProgressLogs(t)
 	d.send(it, protocol.Comment{Role: "server", RequestID: "e2", Text: "超窗无结果"})
 	select {
 	case r := <-f.roots:
@@ -339,6 +340,62 @@ func TestAutoRootExpiredNoMatchKeepsRequest(t *testing.T) {
 	}
 	if c = autoConv(t, eng); c.Root != "" || c.RootPending == nil || c.RootPending.Key == "" || c.RootPending.Content == "" {
 		t.Fatalf("unresolved request must stay untouched: %+v", c)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !strings.Contains(logs.String(), "核对未找到原消息") {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !strings.Contains(logs.String(), "核对未找到原消息") {
+		t.Fatalf("clean no-match must log the not-found diagnosis: %q", logs.String())
+	}
+	if strings.Contains(logs.String(), "翻页达到上限") {
+		t.Fatalf("no-match must not report the page cap: %q", logs.String())
+	}
+}
+
+// TestAutoRootPageCapExhaustedKeepsRequest runs the reconciliation against a
+// history that claims more pages forever: exhausting the bounded scan is
+// not a clean no-match — the original may exist behind the cap — so the
+// diagnostic must name the page cap, the request must stay pending and
+// nothing may be resent or bound.
+func TestAutoRootPageCapExhaustedKeepsRequest(t *testing.T) {
+	f := newFakeFeishu("fs-secret-xyz")
+	d := &notifyDesk{mockDesk: newMockDesk()}
+	_, eng := newSocketHub(t, f, t.TempDir(), d)
+	f.setFailRoot(false, true)
+	it, msg := startComment("e1")
+	d.send(it, msg)
+	c := autoConv(t, eng)
+	if c == nil || c.RootPending == nil {
+		t.Fatalf("unknown outcome must keep the saved request: %+v", c)
+	}
+	eng.mu.Lock()
+	c.RootPending.First = eng.st.now().Add(-fsRootWindow - time.Minute)
+	eng.mu.Unlock()
+	f.setFailRoot(false, false)
+	f.mu.Lock()
+	f.history = nil // the original is not reachable; pages come back empty
+	f.mu.Unlock()
+	f.setMoreHistory(true) // every page claims has_more, never proven absent
+	logs := captureProgressLogs(t)
+	d.send(it, protocol.Comment{Role: "server", RequestID: "e2", Text: "超窗翻页上限"})
+	select {
+	case r := <-f.roots:
+		t.Fatalf("resend past the uuid window: %+v", r)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if c = autoConv(t, eng); c.Root != "" || c.RootPending == nil || c.RootPending.Key == "" || c.RootPending.Content == "" {
+		t.Fatalf("cap-exhausted request must stay untouched: %+v", c)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !strings.Contains(logs.String(), "翻页达到上限") {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !strings.Contains(logs.String(), "翻页达到上限") {
+		t.Fatalf("cap exhaustion must log its own diagnosis: %q", logs.String())
+	}
+	if strings.Contains(logs.String(), "核对未找到原消息") {
+		t.Fatalf("cap exhaustion must not log a clean no-match: %q", logs.String())
 	}
 }
 

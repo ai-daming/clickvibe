@@ -42,9 +42,15 @@ type fakeFeishu struct {
 	history []fsHistItem
 	// missHistory simulates the original message being absent from history.
 	missHistory bool
+	// moreHistory makes every history page claim has_more, so a bounded
+	// scan exhausts its page cap without proving anything.
+	moreHistory bool
 	// forged holds user-sent messages whose body copies the bot's text, to
 	// prove reconciliation never binds an imposter's message.
 	forged []fsHistItem
+	// histBase anchors the fake create times; history entries were appended
+	// in chronological order, so their slice index fixes each timestamp.
+	histBase time.Time
 }
 
 // fsHistItem is one top-level message as served by the fake history API.
@@ -65,7 +71,7 @@ type fsRootReq struct {
 }
 
 func newFakeFeishu(secret string) *fakeFeishu {
-	return &fakeFeishu{replies: make(chan fsReplyReq, 32), roots: make(chan fsRootReq, 32), secret: secret}
+	return &fakeFeishu{replies: make(chan fsReplyReq, 32), roots: make(chan fsRootReq, 32), secret: secret, histBase: time.Now().Add(-89 * time.Minute)}
 }
 
 func (f *fakeFeishu) server(t *testing.T) *httptest.Server {
@@ -142,9 +148,11 @@ func (f *fakeFeishu) server(t *testing.T) *httptest.Server {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		// Serve the history exactly like Feishu: at most page_size items per
-		// page, newest first, with a page_token for the next page so the
-		// client must paginate to reach older messages.
+		// Serve the history exactly like Feishu: filter by the requested
+		// start_time/end_time window first, then serve at most page_size
+		// items per page newest first (ByCreateTimeDesc), with a page_token
+		// for the next page so the client must paginate to reach older
+		// messages.
 		pageSize := 50
 		if v := r.URL.Query().Get("page_size"); v != "" {
 			if n, err := strconv.Atoi(v); err == nil && n > 0 && n < pageSize {
@@ -159,12 +167,32 @@ func (f *fakeFeishu) server(t *testing.T) *httptest.Server {
 			}
 		}
 		f.mu.Lock()
-		items := append([]fsHistItem(nil), f.history...)
-		items = append(items, f.forged...)
+		chron := append(append([]fsHistItem(nil), f.history...), f.forged...)
 		miss := f.missHistory
 		f.mu.Unlock()
 		if miss {
-			items = nil
+			chron = nil
+		}
+		// Apply the time window the way the real API does, before paging.
+		var st, et int64
+		if v := r.URL.Query().Get("start_time"); v != "" {
+			st, _ = strconv.ParseInt(v, 10, 64)
+		}
+		if v := r.URL.Query().Get("end_time"); v != "" {
+			et, _ = strconv.ParseInt(v, 10, 64)
+		}
+		items := make([]fsHistItem, 0, len(chron))
+		for i, h := range chron {
+			ct := f.created(i).Unix()
+			if (st > 0 && ct < st) || (et > 0 && ct > et) {
+				continue
+			}
+			items = append(items, h)
+		}
+		// ByCreateTimeDesc: newest entries first, so a message buried under
+		// newer traffic only shows up on a later page.
+		for i, j := 0, len(items)-1; i < j; i, j = i+1, j-1 {
+			items[i], items[j] = items[j], items[i]
 		}
 		type content struct {
 			Text string `json:"text"`
@@ -196,6 +224,10 @@ func (f *fakeFeishu) server(t *testing.T) *httptest.Server {
 		end := offset + pageSize
 		if offset >= len(items) {
 			out.Data.Items = []item{}
+			if f.moreHistory {
+				out.Data.HasMore = true
+				out.Data.PageToken = strconv.Itoa(end)
+			}
 		} else {
 			if end > len(items) {
 				end = len(items)
@@ -213,7 +245,7 @@ func (f *fakeFeishu) server(t *testing.T) *httptest.Server {
 					Body: body{Content: string(c)}, Sender: sn,
 				})
 			}
-			if end < len(items) {
+			if end < len(items) || f.moreHistory {
 				out.Data.HasMore = true
 				out.Data.PageToken = strconv.Itoa(end)
 			}
@@ -275,6 +307,13 @@ func (f *fakeFeishu) setFailRoot(fail, drop bool) {
 	f.mu.Unlock()
 }
 
+// created returns the message's creation time: entries in history were
+// appended in chronological order, so the slice index fixes the stamp (one
+// second apart, anchored inside the widest reconciliation window).
+func (f *fakeFeishu) created(i int) time.Time {
+	return f.histBase.Add(time.Duration(i) * time.Second)
+}
+
 // setRootID overrides the echoed top-level message id; an empty id simulates
 // a response that omits it.
 func (f *fakeFeishu) setRootID(id string) {
@@ -291,9 +330,18 @@ func (f *fakeFeishu) setMissHistory(v bool) {
 	f.mu.Unlock()
 }
 
+// setMoreHistory makes the history API claim more pages forever, so a
+// bounded scan exhausts its page cap.
+func (f *fakeFeishu) setMoreHistory(v bool) {
+	f.mu.Lock()
+	f.moreHistory = v
+	f.mu.Unlock()
+}
+
 // addForgedBody inserts a user-sent message whose body copies the bot's
-// saved auto-root text, plus filler pages ahead of it so only a client that
-// paginates can even see the copy.
+// saved auto-root text, sitting behind filler messages in the chronology.
+// Whether the client paginates to it or not, its user sender must keep it
+// from ever being bound.
 func (f *fakeFeishu) addForgedBody(text string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
