@@ -42,7 +42,33 @@ func runCommandNotify(ctx context.Context, argv []string, dir, stdin string, env
 	return runCommandWithStdout(ctx, argv, dir, stdin, env, nil, notify, onOutput)
 }
 
+// modelCommandError wraps a model CLI failure with its structured provider
+// classification. Transient() reports whether the failure is waitable so
+// protocol.IsTransient continues to govern auto-wait without treating billing
+// refusals as waitable outages.
+type modelCommandError struct {
+	err     error
+	failure protocol.ModelFailure
+}
+
+func (e *modelCommandError) Error() string                       { return e.err.Error() }
+func (e *modelCommandError) Unwrap() error                       { return e.err }
+func (e *modelCommandError) Transient() bool                     { return e.failure.Waitable() }
+func (e *modelCommandError) ModelFailure() protocol.ModelFailure { return e.failure }
+
+func modelFailureOf(err error) (protocol.ModelFailure, bool) {
+	var me *modelCommandError
+	if errors.As(err, &me) {
+		return me.failure, true
+	}
+	return protocol.ModelFailure{}, false
+}
+
 func runCommandWithStdout(ctx context.Context, argv []string, dir, stdin string, env []string, stdoutW io.Writer, notify func(pid int), onOutput func()) (string, error) {
+	return runModelCommandWithStdout(ctx, argv, nil, dir, stdin, env, stdoutW, notify, onOutput)
+}
+
+func runModelCommandWithStdout(ctx context.Context, argv, rawArgv []string, dir, stdin string, env []string, stdoutW io.Writer, notify func(pid int), onOutput func()) (string, error) {
 	if len(argv) == 0 || argv[0] == "" {
 		return "", fmt.Errorf("empty argv")
 	}
@@ -82,6 +108,13 @@ func runCommandWithStdout(ctx context.Context, argv []string, dir, stdin string,
 			causeSource += "\n" + string(bounded.bytes())
 		}
 		e := fmt.Errorf("%s: %s", filepath.Base(argv[0]), redactSecrets(tailLine(causeSource)))
+		if len(rawArgv) > 0 {
+			mf := protocol.ClassifyModelFailure(rawArgv, causeSource, time.Now())
+			if mf.Kind != protocol.ModelFailureNone && mf.Kind != protocol.ModelFailurePermanent {
+				return stdout.String(), &modelCommandError{err: e, failure: mf}
+			}
+			return stdout.String(), e
+		}
 		// One judgment over the combined real cause, never per-fragment
 		// or-merging: a refusal in either side outranks a retryable
 		// fragment in the other. Only the stderr the tool itself printed

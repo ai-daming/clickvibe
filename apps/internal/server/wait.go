@@ -32,8 +32,10 @@ import (
 // longer than maxWaitWindow from the first failure of the chain. A chain
 // that exhausts either bound pauses for a human instead of looping.
 const (
-	maxWaitCount  = 6
-	maxWaitWindow = time.Hour
+	maxWaitCount          = 6
+	maxWaitWindow         = time.Hour
+	maxExplicitWaitWindow = 6 * time.Hour
+	retryAtBuffer         = 15 * time.Second
 	// waitBudget is the rendering budget of one wait line. It matches the
 	// protocol's diagnostic bound, so the line passes the Item rendering
 	// un-truncated: the reason keeps its tail — where a long failure log
@@ -49,9 +51,10 @@ const (
 type extWait struct {
 	Kind   string    `json:"kind"` // checks, merge, publish, review, remote, claim, queue, model
 	Reason string    `json:"reason,omitempty"`
-	Count  int       `json:"count"`
-	First  time.Time `json:"first"`
-	Next   time.Time `json:"next"`
+	Count         int       `json:"count"`
+	First         time.Time `json:"first"`
+	Next          time.Time `json:"next"`
+	ExplicitUntil time.Time `json:"explicit_until,omitempty"`
 	// Rewrite is the one write-related fact a chain may carry, and only an
 	// observed failure can set it: the step's external write provably never
 	// issued (its own pre-write read failed transiently), so the due pass
@@ -132,6 +135,10 @@ const (
 // segment with its own count and first-failure time. The decision record
 // is the only write: a restarted Server resumes the same schedule from it.
 func (s *Server) armWait(ctx context.Context, pr p.Project, i p.Issue, d *decision, kind, reason string, proof writeProof) error {
+	return s.armWaitUntil(ctx, pr, i, d, kind, reason, proof, time.Time{})
+}
+
+func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *decision, kind, reason string, proof writeProof, retryAt time.Time) error {
 	now := s.now()
 	w := d.Wait
 	switch {
@@ -147,6 +154,18 @@ func (s *Server) armWait(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 	w.Progress = false
 	w.Kind, w.Reason = kind, reason
 	w.Count++
+	if !retryAt.IsZero() && retryAt.After(now) && retryAt.Sub(now) <= maxExplicitWaitWindow {
+		next := retryAt.Add(retryAtBuffer)
+		if w.Count > maxWaitCount || next.Sub(w.First) > maxExplicitWaitWindow+time.Minute {
+			return s.pauseWait(ctx, pr, i, d, w)
+		}
+		w.Next = next
+		w.ExplicitUntil = next
+		d.Wait = w
+		d.Detail = waitLine(w)
+		return d.save(ctx, pr, i.ID)
+	}
+	w.ExplicitUntil = time.Time{}
 	if w.Count > maxWaitCount || now.Sub(w.First)+waitBackoff(w.Count, kind) > maxWaitWindow {
 		return s.pauseWait(ctx, pr, i, d, w)
 	}
@@ -161,7 +180,13 @@ func (s *Server) armWait(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 // window could write outward before the next observed failure's armWait
 // ever paused it.
 func waitSpent(d *decision, now time.Time) bool {
-	return d.Wait != nil && !now.Before(d.Wait.Next) && now.Sub(d.Wait.First) > maxWaitWindow
+	if d.Wait == nil || now.Before(d.Wait.Next) {
+		return false
+	}
+	if !d.Wait.ExplicitUntil.IsZero() {
+		return now.Sub(d.Wait.First) > maxExplicitWaitWindow+time.Minute
+	}
+	return now.Sub(d.Wait.First) > maxWaitWindow
 }
 
 // pauseWait converts an exhausted wait into the graceful stop: the lane

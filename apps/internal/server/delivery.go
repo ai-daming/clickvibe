@@ -65,7 +65,7 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 		// due claim re-runs the issue with the recorded facts. The reason
 		// keeps the summary's tail: the run's own cause line — where the
 		// real limit statement sits — is what survives the bound.
-		if e := s.armWait(ctx, pr, i, &d, "model", p.DiagnosticTail(r.Summary), proofUnknown); e != nil {
+		if e := s.armWaitUntil(ctx, pr, i, &d, "model", p.DiagnosticTail(r.Summary), proofUnknown, r.RetryAt); e != nil {
 			return e
 		}
 		return s.release(key, i, &d)

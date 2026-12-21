@@ -13,6 +13,7 @@ package team
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -48,22 +49,23 @@ func (e *redactedSessionError) Unwrap() error { return e.err }
 // flag is set only after a successful write, so a failed write can retry
 // at the next exit.
 type extSignal struct {
-	cause  string
-	read   bool // a transient read of the project's external state, not a model command
-	logged bool
+	cause   string
+	read    bool // a transient read of the project's external state, not a model command
+	retryAt time.Time
+	logged  bool
 }
 
 // markExt records the first transient external failure and returns the
 // stored signal. Both entry points — a model-command outage and a project
 // read outage — share this one core: the first signal wins and the kind is
 // frozen with it.
-func (t *team) markExt(cause error, read bool) *extSignal {
+func (t *team) markExt(cause error, read bool, retryAt time.Time) *extSignal {
 	t.mu.Lock()
 	if t.extWait == nil {
 		// The tail keeps the root cause: a model CLI's failure log carries
 		// its real cause at the very end, so a head truncation would keep
 		// exactly the padding and lose the one line that decides.
-		t.extWait = &extSignal{cause: protocol.DiagnosticTail(cause.Error()), read: read}
+		t.extWait = &extSignal{cause: protocol.DiagnosticTail(cause.Error()), read: read, retryAt: retryAt}
 		// The first signal also cancels the run's activity context: every
 		// other in-flight member — a slow worker round, a co-reviewer of the
 		// same invitation — stops at once instead of being waited out to its
@@ -79,12 +81,18 @@ func (t *team) markExt(cause error, read bool) *extSignal {
 }
 
 // markExtWait records the first transient model-command failure.
-func (t *team) markExtWait(cause error) *extSignal { return t.markExt(cause, false) }
+func (t *team) markExtWait(cause error) *extSignal { return t.markExtWaitAt(cause, time.Time{}) }
+
+// markExtWaitAt records the first transient model-command failure with an
+// optional provider-reported reset timestamp.
+func (t *team) markExtWaitAt(cause error, retryAt time.Time) *extSignal {
+	return t.markExt(cause, false, retryAt)
+}
 
 // markExtReadWait records the first transient failure of a project's
 // external read. It shares the set-once signal with the model-command
 // outage, so whatever failed first decides the phrasing of the wait.
-func (t *team) markExtReadWait(cause error) *extSignal { return t.markExt(cause, true) }
+func (t *team) markExtReadWait(cause error) *extSignal { return t.markExt(cause, true, time.Time{}) }
 
 // extWaitPending reports a fired signal without firing one.
 func (t *team) extWaitPending() *extSignal {
@@ -122,7 +130,11 @@ func (t *team) waitResult(ctx context.Context, w *extSignal) (protocol.Result, e
 	if w.read {
 		head = "项目外部状态读取暂时失败，本次执行已自动暂停"
 	}
-	summary := fmt.Sprintf("%s；系统将按退避计划自动重新领取并继续，无需人工介入。\n原因：%s\n已写入执行记录的过程与结论会保留；尚未记录的进行中工作不会保留，恢复后的执行从已保存的记录继续。", head, w.cause)
+	resetNote := ""
+	if !w.retryAt.IsZero() {
+		resetNote = fmt.Sprintf("\n预计恢复时间：%s", w.retryAt.Format("2006-01-02 15:04:05"))
+	}
+	summary := fmt.Sprintf("%s；系统将按退避计划自动重新领取并继续，无需人工介入。%s\n原因：%s\n已写入执行记录的过程与结论会保留；尚未记录的进行中工作不会保留，恢复后的执行从已保存的记录继续。", head, resetNote, w.cause)
 	t.mu.Lock()
 	written := w.logged
 	t.mu.Unlock()
@@ -134,5 +146,5 @@ func (t *team) waitResult(ctx context.Context, w *extSignal) (protocol.Result, e
 		w.logged = true
 		t.mu.Unlock()
 	}
-	return protocol.Result{Status: "wait", Summary: summary}, nil
+	return protocol.Result{Status: "wait", Summary: summary, RetryAt: w.retryAt}, nil
 }

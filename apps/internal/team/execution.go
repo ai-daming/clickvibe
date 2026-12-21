@@ -23,6 +23,10 @@ func runIsolatedNotify(ctx context.Context, argv []string, dir, input string, en
 }
 
 func runIsolatedWithStdout(ctx context.Context, argv []string, dir, input string, env, endpoint []string, stdoutW io.Writer, notify func(pid int), onOutput func()) (string, error) {
+	return runIsolatedModelWithStdout(ctx, argv, nil, dir, input, env, endpoint, stdoutW, notify, onOutput)
+}
+
+func runIsolatedModelWithStdout(ctx context.Context, argv, rawArgv []string, dir, input string, env, endpoint []string, stdoutW io.Writer, notify func(pid int), onOutput func()) (string, error) {
 	boxed, err := sandboxArgv(argv, dir, writableDirs(env))
 	if err != nil {
 		return "", fmt.Errorf("filesystem isolation: %w", err)
@@ -34,7 +38,7 @@ func runIsolatedWithStdout(ctx context.Context, argv []string, dir, input string
 			break
 		}
 	}
-	return runCommandWithStdout(ctx, boxed, dir, input, append(endpoint, env...), stdoutW, notify, onOutput)
+	return runModelCommandWithStdout(ctx, boxed, rawArgv, dir, input, append(endpoint, env...), stdoutW, notify, onOutput)
 }
 
 func (t *team) runCheck(ctx context.Context, argv []string, wt string) (string, error) {
