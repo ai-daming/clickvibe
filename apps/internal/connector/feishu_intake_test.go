@@ -318,15 +318,129 @@ func TestFeishuIntakePatchFailureDegrades(t *testing.T) {
 			t.Fatalf("failed fold must be red, got %v", header["template"])
 		}
 	}
+	// Past the bound the fold degrade recalls the misleading loading card;
+	// the recall succeeds here, so no further message is sent and no second
+	// card ever appears.
+	if r := it.waitReq(); r.kind != "delete" || r.id != "om_prog_1" {
+		t.Fatalf("exhausted fold must recall the card, got %s %s", r.kind, r.id)
+	}
 	it.waitQuiet(300 * time.Millisecond)
 	if got := it.feishu.patches.Load(); got != int64(2+it.hub.foldRetries) {
 		t.Fatalf("terminal fold recovery must stay bounded, got %d patches", got)
 	}
-	if out := logs.String(); strings.Count(out, "终态卡片更新未确认") != 1 {
-		t.Fatalf("exhausted fold retries keep one bounded diagnostic: %s", out)
+	if got := it.feishu.deletes.Load(); got != 1 {
+		t.Fatalf("the degrade ladder must attempt exactly one recall, got %d", got)
+	}
+	if got := it.feishu.posts.Load(); got != 1 {
+		t.Fatalf("a successful recall must not add a closing message, got %d posts", got)
+	}
+	if out := logs.String(); strings.Contains(out, "收尾降级未确认") {
+		t.Fatalf("a successful recall needs no further diagnostic: %s", out)
 	}
 	if got := it.feishu.posts.Load(); got != 1 {
 		t.Fatalf("failures must never produce a second card, got %d posts", got)
+	}
+}
+
+// ---- the fold degrade ladder: recall, then one closing note ----
+
+func TestFeishuIntakeFoldDegradeRecallFailsSendsClosingNote(t *testing.T) {
+	it := newIntakeTest(t, "", nil)
+	c := it.bindConv("oc1", "om_r1", "ou_a")
+	logs := captureProgressLogs(t)
+	it.feishu.mu.Lock()
+	it.feishu.patchHook = func() (int, int) { return http.StatusTooManyRequests, 0 }
+	it.feishu.deleteHook = func() (int, int) { return http.StatusTooManyRequests, 99991672 }
+	it.feishu.mu.Unlock()
+
+	it.update(c, RoundState{Seq: 1, State: RoundRunning})
+	if r := it.waitReq(); r.kind != "post" {
+		t.Fatalf("first update must post, got %s", r.kind)
+	}
+	// A running card never promises a finished state: even if every later
+	// write fails, its own copy points at the reliable reply below it.
+	it.clock.Add(5 * time.Second)
+	it.update(c, RoundState{Seq: 1, State: RoundRunning, Events: []RoundEvent{
+		{Seq: 1, Phase: roundPhaseReadFile, Summary: "读取代码文件"}}})
+	patch := it.waitReq()
+	if text := cardText(t, intakeCardOf(t, patch)); !strings.Contains(text, "最终结果以下方回复为准") {
+		t.Fatalf("a running card must not read as a finished state, got %s", text)
+	}
+
+	// The fold retries stay bounded, then the ladder falls through the
+	// failed recall to exactly one closing note that marks the round ended.
+	it.hub.foldBackoff = time.Millisecond
+	it.update(c, RoundState{Seq: 1, State: RoundDone, Events: []RoundEvent{
+		{Seq: 2, Phase: roundPhaseOrganize, Summary: "整理需求草稿"}}})
+	for i := 0; i < 1+it.hub.foldRetries; i++ {
+		if r := it.waitReq(); r.kind != "patch" || r.id != "om_prog_1" {
+			t.Fatalf("fold must retry the same card, got %s %s", r.kind, r.id)
+		}
+	}
+	if r := it.waitReq(); r.kind != "delete" || r.id != "om_prog_1" {
+		t.Fatalf("the degrade ladder must recall once, got %s %s", r.kind, r.id)
+	}
+	close_ := it.waitReq()
+	if close_.kind != "post" || close_.id != "om_r1" {
+		t.Fatalf("a failed recall must fall through to one closing note, got %s %s", close_.kind, close_.id)
+	}
+	var note struct {
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(close_.body, &note); err != nil {
+		t.Fatalf("closing note body: %v", err)
+	}
+	if !strings.Contains(note.Content, "本轮已结束") || !strings.Contains(note.Content, "以下方回复为准") {
+		t.Fatalf("the closing note must mark the round ended, got %q", note.Content)
+	}
+	it.waitQuiet(300 * time.Millisecond)
+	if got := it.feishu.posts.Load(); got != 2 {
+		t.Fatalf("exactly one closing note beyond the card, got %d posts", got)
+	}
+	if out := logs.String(); strings.Contains(out, "收尾降级未确认") {
+		t.Fatalf("a delivered closing note is not a failure: %s", out)
+	}
+}
+
+func TestFeishuIntakeFoldDegradeAllWritesFailKeepsDiagnostic(t *testing.T) {
+	it := newIntakeTest(t, "", nil)
+	c := it.bindConv("oc1", "om_r1", "ou_a")
+	logs := captureProgressLogs(t)
+	it.feishu.mu.Lock()
+	it.feishu.postHook = func(seq int) (int, string) {
+		if seq == 1 {
+			return http.StatusOK, "om_prog_1" // only the first card gets through
+		}
+		return http.StatusTooManyRequests, ""
+	}
+	it.feishu.patchHook = func() (int, int) { return http.StatusTooManyRequests, 0 }
+	it.feishu.deleteHook = func() (int, int) { return http.StatusTooManyRequests, 99991672 }
+	it.feishu.mu.Unlock()
+
+	it.update(c, RoundState{Seq: 1, State: RoundRunning})
+	if r := it.waitReq(); r.kind != "post" {
+		t.Fatalf("first update must post, got %s", r.kind)
+	}
+	it.hub.foldBackoff = time.Millisecond
+	it.update(c, RoundState{Seq: 1, State: RoundDone})
+	for i := 0; i < 1+it.hub.foldRetries; i++ {
+		it.waitReq()
+	}
+	it.waitReq() // the recall
+	it.waitReq() // the closing note, which fails too
+	it.waitQuiet(300 * time.Millisecond)
+	if got := it.feishu.deletes.Load(); got != 1 {
+		t.Fatalf("the recall stays bounded, got %d", got)
+	}
+	if got := it.feishu.posts.Load(); got != 2 {
+		t.Fatalf("the closing note stays bounded, got %d posts", got)
+	}
+	out := logs.String()
+	if strings.Count(out, "终态卡片收尾降级未确认") != 1 {
+		t.Fatalf("all writes failing keeps one bounded diagnostic: %s", out)
+	}
+	if strings.Contains(out, "tok-fs-prog") || strings.Contains(out, "s3cret-app") {
+		t.Fatalf("diagnostics must be redacted: %s", out)
 	}
 }
 

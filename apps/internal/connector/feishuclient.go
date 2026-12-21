@@ -379,6 +379,19 @@ func (c *fsClient) patchCard(ctx context.Context, messageID string, card any) er
 	return err
 }
 
+// recallMessage deletes one message this bot sent — Feishu's native recall
+// of its own messages, allowed within one day of sending. The caller uses it
+// only as the last-resort fold degrade: removing a progress card that can no
+// longer be patched is more honest than leaving it loading forever.
+func (c *fsClient) recallMessage(ctx context.Context, messageID string) error {
+	if !validFsID(messageID) {
+		return failf("feishu recall", "非法的消息 ID")
+	}
+	_, err := c.send(ctx, "feishu recall", http.MethodDelete,
+		"/open-apis/im/v1/messages/"+url.PathEscape(messageID), nil)
+	return err
+}
+
 // reply posts one in-thread text reply.
 func (c *fsClient) reply(ctx context.Context, rootID, key, text string) error {
 	content, _ := json.Marshal(map[string]string{"text": clipRunes(text, fsMaxReply)})

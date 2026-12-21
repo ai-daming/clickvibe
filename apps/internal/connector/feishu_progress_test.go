@@ -24,8 +24,8 @@ import (
 // progressReq is one observed Feishu card request: the first send POSTs into
 // the topic root, every later update PATCHes the persisted message in place.
 type progressReq struct {
-	kind string // "post" or "patch"
-	id   string // topic root for posts, card message id for patches
+	kind string // "post", "patch" or "delete"
+	id   string // topic root for posts, card message id for patches/deletes
 	body []byte
 }
 
@@ -33,16 +33,18 @@ type progressReq struct {
 // capture. Hooks answer inline; requests land on reqs before the response,
 // so a synchronous emit always leaves its request observable.
 type progressFeishu struct {
-	mu        sync.Mutex
-	seq       int
-	postHook  func(seq int) (int, string) // HTTP status + message id; nil = succeed
-	patchHook func() (int, int)           // HTTP status + Feishu code; nil = succeed
-	blockFor  string                      // when set, the PATCH to this message id waits
-	block     chan struct{}               // closed to release the held PATCH
-	reqs      chan progressReq
-	posts     atomic.Int64
-	patches   atomic.Int64
-	server    *httptest.Server
+	mu         sync.Mutex
+	seq        int
+	postHook   func(seq int) (int, string) // HTTP status + message id; nil = succeed
+	patchHook  func() (int, int)           // HTTP status + Feishu code; nil = succeed
+	deleteHook func() (int, int)           // HTTP status + Feishu code for recalls; nil = succeed
+	blockFor   string                      // when set, the PATCH to this message id waits
+	block      chan struct{}               // closed to release the held PATCH
+	reqs       chan progressReq
+	posts      atomic.Int64
+	patches    atomic.Int64
+	deletes    atomic.Int64
+	server     *httptest.Server
 }
 
 func newProgressFeishu(t *testing.T) *progressFeishu {
@@ -94,6 +96,27 @@ func newProgressFeishu(t *testing.T) *progressFeishu {
 		if status != http.StatusOK || code != 0 {
 			// Failure payloads carry the tenant credentials so the redaction
 			// assertions on logged diagnostics are real, not vacuous.
+			msg = "fake tenant tok-fs-prog app s3cret-app"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"code":%d,"msg":%q}`, code, msg)
+	})
+	mux.HandleFunc("DELETE /open-apis/im/v1/messages/", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.Split(strings.Trim(r.URL.Path, "/"), "/")[4]
+		pf.mu.Lock()
+		pf.deletes.Add(1)
+		hook := pf.deleteHook
+		pf.mu.Unlock()
+		pf.reqs <- progressReq{kind: "delete", id: id}
+		status, code := http.StatusOK, 0
+		if hook != nil {
+			status, code = hook()
+		}
+		if status != http.StatusOK {
+			w.WriteHeader(status)
+		}
+		msg := "fake"
+		if status != http.StatusOK || code != 0 {
 			msg = "fake tenant tok-fs-prog app s3cret-app"
 		}
 		w.Header().Set("Content-Type", "application/json")

@@ -155,7 +155,7 @@ func (h *feishuHub) onRoundUpdate(convID string, rs RoundState) {
 		return
 	}
 	if terminal {
-		h.foldIntake(ctx, cid, cardID, rs, now)
+		h.foldIntake(ctx, cid, root, cardID, rs, now)
 		return
 	}
 	if err := h.cli.patchCard(ctx, cardID, intakeCard(rs)); err != nil {
@@ -169,10 +169,12 @@ func (h *feishuHub) onRoundUpdate(convID string, rs RoundState) {
 // foldIntake renders the terminal state on the existing card with a bounded
 // retry. Every attempt writes the same terminal body, so patchCard is
 // idempotent here and a retry converges even when one attempt's outcome is
-// unknown; past the bound the fold stays failed, one bounded single-line
-// diagnostic is kept, and the round's final reply still travels the ordinary
-// reliable reply path.
-func (h *feishuHub) foldIntake(ctx context.Context, cid, cardID string, rs RoundState, at time.Time) {
+// unknown. Past the bound the card may never fold, so a bounded degrade
+// ladder follows: recall the misleading loading card; if the recall fails
+// too, post one bounded closing note into the thread; if every write fails,
+// keep one bounded single-line diagnostic. Either way the round's final
+// reply still travels the ordinary reliable reply path.
+func (h *feishuHub) foldIntake(ctx context.Context, cid, root, cardID string, rs RoundState, at time.Time) {
 	var err error
 	for attempt := 0; attempt <= h.foldRetries; attempt++ {
 		if attempt > 0 {
@@ -186,7 +188,16 @@ func (h *feishuHub) foldIntake(ctx context.Context, cid, cardID string, rs Round
 			return
 		}
 	}
-	log.Printf("intake: feishu 终态卡片更新未确认: %s", errMessage(err, h.secrets))
+	actx, cancel := context.WithTimeout(ctx, fsNoticeTimeout)
+	defer cancel()
+	if err := h.cli.recallMessage(actx, cardID); err == nil {
+		return
+	}
+	if err := h.cli.reply(ctx, root, "intake-close-"+cardID,
+		"本轮已结束：进度卡片未能正常收尾，结果以下方回复为准。"); err == nil {
+		return
+	}
+	log.Printf("intake: feishu 终态卡片收尾降级未确认: %s", errMessage(err, h.secrets))
 }
 
 // scheduleIntakeLocked arms the one flush timer of the current round. Caller
@@ -307,7 +318,7 @@ func intakePanel(rs RoundState) map[string]any {
 // facts only: fixed phase labels, engine-sanitized bounded summaries and the
 // terminal state. No credentials, no host paths, no buttons.
 func intakeCard(rs RoundState) map[string]any {
-	title, color, stateLine := "需求处理进行中", "blue", "正在处理，请稍候……"
+	title, color, stateLine := "需求处理进行中", "blue", "正在处理，请稍候……最终结果以下方回复为准。"
 	switch rs.State {
 	case RoundDone:
 		title, color, stateLine = "需求处理完成", "green", "本轮已完成，结果见下方回复。"
@@ -323,8 +334,14 @@ func intakeCard(rs RoundState) map[string]any {
 	}
 	elems := []any{
 		map[string]any{"tag": "markdown", "content": line},
-		intakePanel(rs),
 	}
+	if rs.State == RoundRunning {
+		// A running card never reads as a finished state: even when every
+		// later write fails and it stays put, its own copy points at the
+		// reliable reply that closes the round below it.
+		elems = append(elems, map[string]any{"tag": "markdown", "content": "最终结果以下方回复为准。"})
+	}
+	elems = append(elems, intakePanel(rs))
 	body := map[string]any{"elements": elems}
 	return map[string]any{
 		"schema": "2.0",
