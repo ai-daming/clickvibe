@@ -1,5 +1,5 @@
 'use strict';
-/* 运行态视图：只读展示系统级运行事实 —— 在线 Runner 总数与合计可用名额、
+/* 运行态视图：只读展示系统级运行事实 —— 在线 Runner 数与运行中/容量/可再领单、
    活跃 Team、项目合并队列与渠道健康。唯一数据来源是受控制台鉴权的
    GET /api/status，用本模块独立的 fetch（GET、no-store）发起，不复用
    共享 api；本模块不产生任何写入。
@@ -64,6 +64,7 @@
       if (typeof tm.project !== 'string' || typeof tm.issue !== 'string' ||
           !isCount(tm.ttl_seconds) ||
           typeof tm.waiting !== 'boolean' || typeof tm.started !== 'boolean') return false;
+      if (tm.title !== undefined && typeof tm.title !== 'string') return false;
       // 可选的运行快照（与协作视图同一份冻结契约）：出现即必须完整合法。
       if (tm.snapshot !== undefined && !CV.snapshot.valid(tm.snapshot)) return false;
     }
@@ -87,15 +88,17 @@
   }
 
   /* ---- 渲染：全部经 textContent ---- */
-  /* 只统计在线 Runner；失联节点完全排除；活跃超过容量按剩余 0 计。 */
+  /* 只统计在线 Runner，术语与下方 Runner 卡片一致（容量/活跃/剩余容量）；
+     失联节点完全排除；活跃超过容量按容量上限计，剩余按 0 计。 */
   function summaryLine(runners) {
-    var online = 0, slots = 0;
+    var online = 0, run = 0, cap = 0;
     runners.forEach(function (r) {
       if (!r.online) return;
       online++;
-      slots += Math.max(0, r.capacity - r.active);
+      cap += r.capacity;
+      run += Math.min(r.active, r.capacity);
     });
-    return '在线 Runner ' + online + ' 台 · 合计可用名额 ' + slots;
+    return '在线 Runner ' + online + ' 台 · 运行中 ' + run + ' / ' + cap + '（可再领 ' + (cap - run) + ' 单）';
   }
 
   function renderRunners(runners, root) {
@@ -130,9 +133,13 @@
       head.appendChild(tm.started ? badge('已启动', 'st-online') : badge('未启动', 'st-disabled'));
       if (tm.waiting) head.appendChild(badge('等待答复', 'waiting'));
       card.appendChild(head);
-      kv(card, '剩余 TTL', tm.ttl_seconds + ' 秒');
+      if (tm.title) card.appendChild(el('div', 'r-sub', tm.title));
+      // 租约 TTL 是心跳续期倒计时，弱化为次要信息，避免被误读为任务超时。
+      kv(card, '租约心跳', '剩余 ' + tm.ttl_seconds + ' 秒（续期即刷新）');
       // 在途工单的运行快照：与协作视图共用同一渲染（CV.snapshot）。
+      // 尚未上报快照（刚启动或旧版进程运行中）给明确空态，不留白。
       if (tm.snapshot) CV.snapshot.render(card, tm.snapshot);
+      else card.appendChild(emptyLine('当前运行尚未上报运行快照（刚启动或旧版进程运行中）。'));
       grid.appendChild(card);
     });
     root.appendChild(grid);

@@ -907,7 +907,7 @@ test('全局运行态复用同一快照渲染；teams[].snapshot 畸形整体判
   s.fetcher.calls.filter((c) => c.url === '/api/status')[0].resolveJSON(200, withSnap);
   await settle();
   const t = textOf(s.registry['status-body']);
-  assert.ok(t.includes('foo · #12') && t.includes('剩余 TTL：60 秒'));
+  assert.ok(t.includes('foo · #12') && t.includes('租约心跳') && t.includes('剩余 60 秒（续期即刷新）'));
   assert.ok(t.includes('运行快照'), 'status team card must reuse the shared snapshot renderer');
   assert.ok(t.includes('600 秒 / 3600 秒') && t.includes('余量 180 秒') && t.includes('已轮换 2 次'));
 
@@ -934,8 +934,9 @@ test('无快照旧数据在运行态正常显示（快照可选，不缺席即�
   s.fetcher.calls.filter((c) => c.url === '/api/status')[0].resolveJSON(200, legacy);
   await settle();
   const t = textOf(s.registry['status-body']);
-  assert.ok(t.includes('old · #7') && t.includes('剩余 TTL：30 秒'));
-  assert.ok(!t.includes('运行快照'), 'legacy team must not show a snapshot');
+  assert.ok(t.includes('old · #7') && t.includes('租约心跳') && t.includes('剩余 30 秒（续期即刷新）'));
+  assert.ok(!t.includes('预算（已用 / 上限）'), 'legacy team must not show a snapshot');
+  assert.ok(t.includes('当前运行尚未上报运行快照'), 'legacy team must show the empty placeholder');
   assert.strictEqual(String(s.registry['status-banner'].className), 'banner empty');
 });
 

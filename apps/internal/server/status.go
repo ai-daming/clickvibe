@@ -117,6 +117,7 @@ type runnerView struct {
 type teamView struct {
 	Project    string          `json:"project"`
 	Issue      string          `json:"issue"`
+	Title      string          `json:"title,omitempty"`
 	TTLSeconds int             `json:"ttl_seconds"`
 	Waiting    bool            `json:"waiting"`
 	Started    bool            `json:"started"`
@@ -172,6 +173,13 @@ func issueRef(id string) string {
 	return p.Diagnostic(claimKeyPattern.ReplaceAllString(id, "[redacted]"))
 }
 
+// issueTitle bounds the lease's issue title for the overview with the same
+// single-line collapse and redaction as every other echoed field, so a
+// multiline or credential-carrying title never reaches the wire.
+func issueTitle(title string) string {
+	return p.Diagnostic(title)
+}
+
 // activeTeams snapshots the leases that are still alive right now. Like
 // activeLease, an expired lease is simply absent — never cleaned up,
 // announced or removed here, and TTL seconds are counted up to the next
@@ -186,6 +194,7 @@ func (s *Server) activeTeams(now time.Time) []teamView {
 		out = append(out, teamView{
 			Project:    l.Job.Project.Name,
 			Issue:      issueRef(l.Job.Issue.ID),
+			Title:      issueTitle(l.Job.Issue.Title),
 			TTLSeconds: int((l.Until.Sub(now) + time.Second - 1) / time.Second),
 			Waiting:    l.QuestionID != "",
 			Started:    l.Started,
