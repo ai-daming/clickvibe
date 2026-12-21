@@ -1098,7 +1098,7 @@ func (s *Server) finishNotice(ctx context.Context, pr p.Project, i p.Issue, d *d
 	// the decision persists: a replay under the same id never records twice,
 	// and a deferred or lost delivery keeps its unconfirmed attempt visible.
 	notifyD := *d
-	s.auditDelivery(pr, i, &notifyD, "notify", attemptOpen, "完成通知发出（请求 "+notice+"）：工单已交付关闭")
+	s.auditDelivery(pr, i, &notifyD, "notify", attemptOpen, "完成通知发出（请求 "+notice+"）：工单已交付关闭", notice)
 	// The terminal progress card goes out over the ordinary progress route:
 	// the closed status renders the card's completion state (Terminal), and
 	// the session notice below carries the merged branch and the PR.
@@ -1113,7 +1113,7 @@ func (s *Server) finishNotice(ctx context.Context, pr p.Project, i p.Issue, d *d
 		At:   s.now().UTC()})
 	if len(dones) == 0 {
 		unmark()
-		s.auditDelivery(pr, i, d, "notify", attemptNoted, "完成通知无已注册接收方（请求 "+notice+"）")
+		s.auditDelivery(pr, i, d, "notify", attemptNoted, "完成通知无已注册接收方（请求 "+notice+"）", notice)
 		d.FinishNotice = ""
 		return d.save(ctx, pr, i.ID)
 	}
@@ -1139,7 +1139,7 @@ func (s *Server) finishNotice(ctx context.Context, pr p.Project, i p.Issue, d *d
 			if d.FinishNotice != notice {
 				return nil
 			}
-			s.auditConfirmed(pr, i, d, "notify", "完成通知已送达（请求 "+notice+"）")
+			s.auditDelivery(pr, i, d, "notify", attemptConfirmed, "完成通知已送达（请求 "+notice+"）", notice)
 			d.FinishNotice = ""
 			return d.save(ctx, pr, i.ID)
 		case <-timer.C:
@@ -1174,7 +1174,7 @@ func (s *Server) clearFinishNotice(project, issue, notice, key string, unmark fu
 		return
 	}
 	notifyD := d
-	s.auditConfirmed(pr, p.Issue{ID: issue}, &notifyD, "notify", "完成通知已送达（请求 "+notice+"）")
+	s.auditDelivery(pr, p.Issue{ID: issue}, &notifyD, "notify", attemptConfirmed, "完成通知已送达（请求 "+notice+"）", notice)
 	d.FinishNotice = ""
 	if err := d.save(ctx, pr, issue); err != nil {
 		slog.Error("clear finish notice", "project", project, "issue", issue, "err", Safe(err))

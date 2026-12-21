@@ -19,8 +19,6 @@ package server
 // the delivery it observes.
 
 import (
-	"os"
-	"path/filepath"
 	"strconv"
 	"time"
 
@@ -29,12 +27,6 @@ import (
 
 // deliveryKind is the event kind every delivery audit record carries.
 const deliveryKind = "delivery"
-
-// deliveryDir is the subdirectory of the issue's event directory the
-// delivery audit records live in: bounded, id-deduplicated facts that
-// never join the archival sweep, read only by a query that asks for
-// their kind.
-const deliveryDir = "delivery"
 
 // The outcome vocabulary of one delivery audit event.
 const (
@@ -67,13 +59,13 @@ const (
 )
 
 // deliveryAttempt is the attempt discriminator of one audit record: the
-// delivery chain's persisted wait count at the moment of the event. A
-// crash-replay of the same attempt derives the same number and the same
-// event identity, so the record is written once; a genuine retry after a
-// counted failure carries the next number and its own record — earlier
-// attempts stay queryable.
-func deliveryAttempt(d *decision) string {
-	if d == nil || d.Wait == nil {
+// delivery chain's persisted wait count of exactly this stage at the
+// moment of the event. A crash-replay of the same attempt derives the
+// same number and the same event identity, so the record is written
+// once; a genuine retry after a counted failure carries the next number
+// and its own record — earlier attempts stay queryable.
+func deliveryAttempt(d *decision, stage string) string {
+	if d == nil || d.Wait == nil || d.Wait.Kind != stage {
 		return "0"
 	}
 	return strconv.Itoa(d.Wait.Count)
@@ -84,54 +76,65 @@ func deliveryAttempt(d *decision) string {
 // the same candidate derives the same request id, so the audit ties
 // every record of the stage — attempt, confirmation, reconciliation —
 // to the same request.
-func deliveryReq(pr p.Project, i p.Issue, stage, head string) string {
-	return hash(pr.Name, i.ID, stage, head)
+func deliveryReq(pr p.Project, i p.Issue, stage, head string, round int) string {
+	return hash(pr.Name, i.ID, stage, head, strconv.Itoa(round))
 }
 
-// auditDelivery records one delivery-chain fact as an event in the
-// issue's log directory. The event id is derived from the request
-// identity, outcome and attempt number: an idempotent replay — a lost
-// response reconciled by reading, a duplicate callback, a restarted
-// Server re-deriving the same chain state — maps to the same id and
-// never writes a second record, while the bounded, redacted detail
-// keeps the why beside the what.
-func (s *Server) auditDelivery(pr p.Project, i p.Issue, d *decision, stage, outcome, detail string) {
-	head := ""
+// auditDelivery records one delivery-chain fact through the Server's
+// trusted shared archive entry: one event in the issue's ordinary event
+// directory — the same store every log query and the #636 archival sweep
+// walk — so a human operation, its delivery writes and their final
+// effects share one lifecycle: online, packed, and deduplicated by the
+// archive's own fingerprints. The event id is derived from the request
+// identity, review round, outcome and attempt number: an idempotent
+// replay — a lost response reconciled by reading, a duplicate callback,
+// a restarted Server re-deriving the same chain state — maps to the
+// same id and never writes a second record, while a new review round of
+// the same candidate, or a counted retry of the same stage, derives a
+// new id and keeps its own record. The bounded, redacted detail keeps
+// the why beside the what, in the text and in the structured payload.
+// A record failure notes the loss and leaves the delivery chain
+// untouched — the audit never adds a failure mode to what it observes.
+func (s *Server) auditDelivery(pr p.Project, i p.Issue, d *decision, stage, outcome, detail string, reqID ...string) {
+	head, round := "", 0
 	if x := d.Delivery; x != nil {
-		head = x.PR.Head
+		head, round = x.PR.Head, x.Review.Round
+	}
+	audit := p.Audit{Source: "server", Outcome: outcome}
+	switch outcome {
+	case attemptRefused, attemptUnconfirmed, attemptFailed:
+		audit.Reason = detail
+	default:
+		audit.Effect = detail
+	}
+	audit.RequestID = deliveryReq(pr, i, stage, head, round)
+	if len(reqID) > 0 {
+		audit.RequestID = reqID[0]
 	}
 	e := p.Event{
-		Project:   pr.Name,
-		Issue:     i.ID,
-		ID:        hash(deliveryReq(pr, i, stage, head), outcome, deliveryAttempt(d)),
-		Time:      s.now().UTC().Format(time.RFC3339Nano),
-		Agent:     "server",
-		Role:      "server",
-		Kind:      deliveryKind,
-		To:        stage + "/" + outcome,
-		Candidate: head,
-		Text:      p.Diagnostic(detail),
+		Project:     pr.Name,
+		Issue:       i.ID,
+		Time:        s.now().UTC().Format(time.RFC3339Nano),
+		Agent:       "server",
+		Role:        "server",
+		Kind:        deliveryKind,
+		To:          stage + "/" + outcome,
+		Candidate:   head,
+		ReviewRound: round,
+		Text:        p.Diagnostic(detail),
+		Audit:       &audit,
 	}
-	// The archive lock serializes the write with the archival sweep and
-	// the log queries, like every other record in this directory.
-	s.archive.Lock()
-	defer s.archive.Unlock()
-	dir := filepath.Join(s.logdir(pr.Name, i.ID), deliveryDir)
-	// The file name follows the directory's own identity convention — the
-	// event id — so the archive sweep reads, dedupes and packs the record
-	// like any other event in this directory.
-	path := filepath.Join(dir, e.ID+".json")
-	if _, err := os.Stat(path); err == nil {
-		return
-	} else if !os.IsNotExist(err) {
-		s.issueArchNote("delivery audit stat "+pr.Name+"#"+i.ID, err)
-		return
-	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		s.issueArchNote("delivery audit "+pr.Name+"#"+i.ID, err)
-		return
-	}
-	if err := s.atomicWrite(path, e); err != nil {
+	// The id is the authored fact plus the attempt number: an exact
+	// replay — a lost response reconciled by reading, a duplicate
+	// callback, a restarted Server re-deriving the same chain state —
+	// maps to the same id and never writes a second record, while a new
+	// review round of the same candidate, a counted retry of the same
+	// stage, or a genuinely different cause of the same stage outcome
+	// each keep their own record.
+	e.ID = hash(eventFingerprint(e), deliveryAttempt(d, stage))
+	if err := s.recordAudit(e); err != nil {
+		// One bounded diagnostic line, never a delivery failure and never
+		// a second write attempt.
 		s.issueArchNote("delivery audit "+pr.Name+"#"+i.ID, err)
 	}
 }

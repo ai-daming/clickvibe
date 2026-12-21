@@ -418,6 +418,14 @@ type Event struct {
 	Commits     []string        `json:"commits,omitempty"`
 	Candidate   string          `json:"candidate,omitempty"`
 	ReviewRound int             `json:"review_round,omitempty"`
+	// Audit is the optional structured audit payload the Server's trusted
+	// internal archive entry accepts (#638): who could be identified, at
+	// which entry, with which request or platform receipt, seen version,
+	// outcome and bounded cause or effect. It only re-names facts the
+	// event already carries — identifiers and bounded, redacted text,
+	// never authorization or private configuration — and older events
+	// leave it empty. An empty payload is stored as absent.
+	Audit *Audit `json:"audit,omitempty"`
 	// ArchivePhase is the read-only archival phase the Server sets when
 	// events are queried or displayed: "online" inside the live record
 	// (also the default when the field is empty), "compressed" once the
@@ -434,6 +442,24 @@ type Event struct {
 	// ArtifactPinned reports the explicit long-term keep marker on the
 	// artifact an "artifact" event points at; false by default.
 	ArtifactPinned bool `json:"artifact_pinned,omitempty"`
+}
+
+// Audit is the optional structured audit payload of one event (#638):
+// every field only re-names a fact the event itself already carries —
+// an identifiable account, an entry, request or platform receipt ids, a
+// seen version token, an outcome word and bounded, redacted reason or
+// effect text. All optional; a payload with no content is stored as
+// absent, and the Server sanitizes the text fields before persisting.
+type Audit struct {
+	Source    string `json:"source,omitempty"`     // web/feishu/server/github/gitsocial
+	Entry     string `json:"entry,omitempty"`      // concrete entry or step when To does not already name it
+	Actor     string `json:"actor,omitempty"`      // identifiable account; empty when unknown
+	RequestID string `json:"request_id,omitempty"` // request or correlation id
+	MessageID string `json:"message_id,omitempty"` // platform message or receipt id
+	Version   string `json:"version,omitempty"`    // seen-version token when distinct from Candidate
+	Outcome   string `json:"outcome,omitempty"`    // accepted/rejected/succeeded/failed/unknown/unconfirmed/confirmed/reconciled/merged/closed
+	Reason    string `json:"reason,omitempty"`     // bounded redacted failure or refusal cause
+	Effect    string `json:"effect,omitempty"`     // bounded redacted actual result, final receipt or next check
 }
 
 // MemberInstance identifies the frozen professional guidance one member

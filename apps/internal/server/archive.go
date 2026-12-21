@@ -105,6 +105,12 @@ func sameTeamEvent(a, b p.Event) bool {
 		a.ReviewRound != b.ReviewRound || a.Candidate != b.Candidate {
 		return false
 	}
+	if (a.Audit == nil) != (b.Audit == nil) {
+		return false
+	}
+	if a.Audit != nil && *a.Audit != *b.Audit {
+		return false
+	}
 	if !slices.Equal(a.Commits, b.Commits) {
 		return false
 	}
@@ -369,27 +375,6 @@ func (s *Server) LogsQuery(ctx context.Context, q p.LogQuery) ([]p.Event, error)
 			add(e, "online")
 		}); err != nil {
 			return err
-		}
-		// The delivery audit records live beside the run's events in their
-		// own subdirectory: they are bounded, id-deduplicated facts that
-		// never join the archival sweep, and a query that asks for them
-		// reads them here. Queries without that kind keep the run's event
-		// stream exactly as before.
-		if q.Kind == deliveryKind {
-			if err := walkEntries(filepath.Join(onlineDir, deliveryDir), func(e p.Event) {
-				if scanErr != nil {
-					return
-				}
-				if _, visible := s.projects[e.Project]; !visible {
-					return
-				}
-				if (q.Project != "" && e.Project != q.Project) || (q.Issue != "" && e.Issue != q.Issue) {
-					return
-				}
-				add(e, "online")
-			}); err != nil {
-				return err
-			}
 		}
 		return scanErr
 	}

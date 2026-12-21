@@ -10,6 +10,8 @@ package server
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -238,5 +240,67 @@ func TestDeliveryAuditWaitRecordsNoWrites(t *testing.T) {
 	}
 	if !strings.Contains(wait.Text, "自动退避") {
 		t.Fatalf("the wait record names the retry schedule: %q", wait.Text)
+	}
+}
+
+// The identity of one audit record separates genuinely different facts:
+// a second review round of the same candidate, and a counted retry of
+// the same stage within one round, each keep their own record, while an
+// exact replay of the same call — same candidate, round, stage, outcome
+// and attempt — writes once. The records also live in the issue's
+// ordinary event directory, so a query that never names the delivery
+// kind sees them as part of one history.
+func TestDeliveryAuditRoundsAndAttemptsStayDistinct(t *testing.T) {
+	t.Parallel()
+	s, _, pr, _ := setup(t, false)
+	prj := pr
+	iss := p.Issue{ID: "aud-rounds"}
+	mk := func(round, wait int) *decision {
+		return &decision{Delivery: &delivery{
+			PR:     p.PR{Head: "head1", Branch: "b", Base: "base"},
+			Review: p.Review{Round: round},
+		}, Wait: &extWait{Kind: "publish", Count: wait}}
+	}
+	write := func(d *decision) {
+		s.auditDelivery(prj, iss, d, "publish", attemptRefused, "写入未发出：读失败")
+	}
+	write(mk(1, 0))
+	write(mk(2, 0)) // a new review round of the same candidate
+	write(mk(2, 1)) // a counted retry of the same stage in that round
+	write(mk(2, 1)) // the exact replay of the last fact
+	es := deliveryAuditEvents(t, s, prj, iss.ID)
+	if len(es) != 3 {
+		t.Fatalf("rounds and attempts must stay distinct and replays dedupe: %+v", es)
+	}
+	rounds := map[int]int{}
+	for _, e := range es {
+		if e.Candidate != "head1" || e.ReviewRound == 0 {
+			t.Fatalf("every record names its candidate and round: %+v", e)
+		}
+		rounds[e.ReviewRound]++
+	}
+	if rounds[1] != 1 || rounds[2] != 2 {
+		t.Fatalf("the two rounds each keep their records: %+v", rounds)
+	}
+	// Same directory and lifecycle as every other event: the ordinary
+	// log query — no kind filter — sees the records beside the rest.
+	all, err := s.LogsQuery(t.Context(), p.LogQuery{Project: prj.Name, Issue: iss.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, e := range all {
+		if e.Kind == deliveryKind {
+			n++
+		}
+	}
+	if n != 3 {
+		t.Fatalf("the ordinary query shows the delivery history: %d", n)
+	}
+	dir := s.logdir(prj.Name, iss.ID)
+	for _, e := range es {
+		if _, err := os.Stat(filepath.Join(dir, e.ID+".json")); err != nil {
+			t.Fatalf("record %s is a plain event file of the online directory: %v", e.ID, err)
+		}
 	}
 }

@@ -145,10 +145,11 @@ type archivedAuthored struct {
 	Candidate                            string
 	Commits                              []string
 	Member                               *p.MemberInstance
+	Audit                                *p.Audit
 }
 
 func eventFingerprint(e p.Event) string {
-	a := archivedAuthored{e.Agent, e.Role, e.Kind, e.To, e.Text, e.Session, e.Delegation, e.ReviewRound, e.Candidate, e.Commits, e.Member}
+	a := archivedAuthored{e.Agent, e.Role, e.Kind, e.To, e.Text, e.Session, e.Delegation, e.ReviewRound, e.Candidate, e.Commits, e.Member, e.Audit}
 	if len(a.Commits) == 0 {
 		a.Commits = nil // nil and empty mean the same to slices.Equal
 	}
