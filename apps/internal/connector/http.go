@@ -67,7 +67,11 @@ func New(desk protocol.Desk, cfg Config) (*Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := &Handler{eng: eng, cfg: cfg}
+	app, err := newAppAssets()
+	if err != nil {
+		return nil, err
+	}
+	h := &Handler{eng: eng, cfg: cfg, app: app}
 	eng.desk.OnIssueMessage(eng.notifyWeb)
 	if cfg.Feishu.enabled() {
 		h.feishu = newFeishuHub(eng, cfg.Feishu)
@@ -80,6 +84,8 @@ func New(desk protocol.Desk, cfg Config) (*Handler, error) {
 	mux.HandleFunc("GET /collaboration.js", h.asset("text/javascript; charset=utf-8", collaborationJS))
 	mux.HandleFunc("GET /status.js", h.asset("text/javascript; charset=utf-8", statusJS))
 	mux.HandleFunc("GET /storage.js", h.asset("text/javascript; charset=utf-8", storageJS))
+	mux.HandleFunc("GET /app", h.app.redirectRoot)
+	mux.HandleFunc("GET /app/", h.app.serve)
 	mux.HandleFunc("GET /api/projects", h.api(h.projects))
 	mux.HandleFunc("GET /api/items", h.api(h.items))
 	mux.HandleFunc("GET /api/conversations", h.api(h.conversations))
@@ -111,6 +117,7 @@ type Handler struct {
 	eng    *Engine
 	cfg    Config
 	feishu *feishuHub // nil when the Feishu channel is disabled
+	app    *appAssets
 }
 
 // ApprovedMaterial 转发引擎的按 ID 材料读取，供父 Server 的受 claim 与
