@@ -231,8 +231,10 @@ func TestJournalCrashRecoveryReplaySafe(t *testing.T) {
 	}
 }
 
-// A crash before the record was complete leaves the spool untouched: its
-// open marker keeps recovery away and the sweep keeps the claim.
+// A strong kill before the record was completed leaves a spool whose
+// fragments cannot be attributed when even the partial identity metadata
+// never landed: recovery keeps it in place for the sweep guard rather
+// than archiving under a guess.
 func TestJournalCrashBeforeRecordCompleteKeepsSpool(t *testing.T) {
 	tm, sink, dir := journalTeam(t)
 	sp := filepath.Join(dir, protocol.JournalRoot, dirName(ident(4, 1)))
@@ -248,12 +250,127 @@ func TestJournalCrashBeforeRecordCompleteKeepsSpool(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(sp, "bodies", "stdout.raw"), []byte("partial"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// Note: deliberately no partial meta — even the identity never landed.
 	newDurableJournal(tm)
-	if len(sink.kinds()) != 0 {
-		t.Fatal("an incomplete spool must never be half-handed-off")
+	// Nothing is handed off or summarized under a guess; recovery keeps
+	// the spool in place and says so, observably.
+	if len(sink.kinds()) != 1 || !sink.hasEvent("note", "interrupted before its identity was recorded") {
+		t.Fatalf("unattributable spool must be kept with an explicit note, got %v", sink.kinds())
 	}
 	if _, err := os.Stat(filepath.Join(sp, "bodies", "stdout.raw")); err != nil {
-		t.Fatalf("incomplete spool must stay for the sweep guard: %v", err)
+		t.Fatalf("unattributable spool must stay for the sweep guard: %v", err)
+	}
+}
+
+// A strong kill after SpoolNative but before Record leaves a stale open
+// spool: the resumed run's recovery hands the already-captured fragments
+// to the store exactly once, under an explicitly interrupted summary —
+// without re-running the CLI — and the spool ends so the sweep can
+// reclaim the claim.
+func TestJournalStaleOpenRecoveredAsInterrupted(t *testing.T) {
+	tm, sink, dir := journalTeam(t)
+	j := &durableJournal{t: tm}
+	state, body := fakeState(t, "codex")
+	// The launch was killed after the native harvest, before its record.
+	if err := j.SpoolNative(ident(9, 1), state, CLIJournalRoots([]string{"codex"})); err != nil {
+		t.Fatal(err)
+	}
+	sp := filepath.Join(dir, protocol.JournalRoot, dirName(ident(9, 1)))
+	// Recovery: no CLI runs, no member sessions — only construction.
+	newDurableJournal(tm)
+	summary, _ := journalKinds(sink)
+	if len(summary) != 1 {
+		t.Fatalf("one interrupted summary expected, got %d", len(summary))
+	}
+	var js protocol.JournalSummary
+	if err := json.Unmarshal([]byte(summary[0].Text), &js); err != nil {
+		t.Fatal(err)
+	}
+	if js.Outcome != LaunchInterrupted || js.EndedAt != "" || js.Member != "api" {
+		t.Fatalf("interrupted summary wrong: %+v", js)
+	}
+	gapHit := false
+	for _, g := range js.Gaps {
+		if strings.Contains(g, "interrupted before its record completed") {
+			gapHit = true
+		}
+	}
+	if !gapHit {
+		t.Fatalf("interruption must be a named gap: %+v", js.Gaps)
+	}
+	// The native fragment travels byte-exact, exactly once.
+	nativeDigest := ""
+	for _, en := range js.Files {
+		got, _ := readPublishedOriginal(t, tm.job.ArtifactDir, en.Digest)
+		if en.Rel == "sessions/2026/rollout-1.jsonl" {
+			nativeDigest = en.Digest
+			if string(got) != string(body) {
+				t.Fatal("salvaged native fragment not byte-exact")
+			}
+		}
+	}
+	if nativeDigest == "" {
+		t.Fatal("native fragment missing from interrupted summary")
+	}
+	// The spool ended: nothing open remains under the journal root, so the
+	// sweep's guard sees the claim as reclaimable.
+	if _, err := os.Stat(sp); !os.IsNotExist(err) {
+		t.Fatalf("salvaged spool must be removed: %v", err)
+	}
+	// A second recovery is a no-op; no inference was ever re-run.
+	n := len(sink.kinds())
+	newDurableJournal(tm)
+	if got := len(sink.kinds()); got != n {
+		t.Fatalf("second recovery added %d events", got-n)
+	}
+}
+
+// Recovery runs before this run starts any launch, so it only ever takes
+// over spools the previous run left open. A writer that opens a spool
+// after recovery — an active launch of the current run — owns it alone
+// until its own Record.
+func TestJournalActiveWriterNotTakenOver(t *testing.T) {
+	tm, sink, dir := journalTeam(t)
+	j := &durableJournal{t: tm}
+	state, _ := fakeState(t, "pi")
+	// Stale: the previous run's killed launch.
+	if err := j.SpoolNative(ident(10, 1), state, CLIJournalRoots([]string{"pi"})); err != nil {
+		t.Fatal(err)
+	}
+	newDurableJournal(tm) // recovers the stale spool
+	if _, err := os.Stat(filepath.Join(dir, protocol.JournalRoot, dirName(ident(10, 1)))); !os.IsNotExist(err) {
+		t.Fatal("stale spool should be salvaged")
+	}
+	// Active: this run's launch opens its spool after recovery.
+	if err := j.SpoolNative(ident(11, 1), state, CLIJournalRoots([]string{"pi"})); err != nil {
+		t.Fatal(err)
+	}
+	live := filepath.Join(dir, protocol.JournalRoot, dirName(ident(11, 1)))
+	if _, err := os.Stat(filepath.Join(live, protocol.JournalOpenName)); err != nil {
+		t.Fatalf("active writer's spool must be untouched: %v", err)
+	}
+	// An identically-shaped re-recovery would not exist mid-run (recover
+	// runs only at construction), so the active spool is untouched here.
+	// The active launch completes its own record normally.
+	j.Record(LaunchRecord{
+		Ident: ident(11, 1), Role: "worker", CLI: "pi", Model: "p/m",
+		Input: "prompt", FinalText: "done", Outcome: LaunchOK,
+		StartedAt: time.Now(), EndedAt: time.Now(),
+	})
+	if _, err := os.Stat(live); !os.IsNotExist(err) {
+		t.Fatalf("completed spool must be removed: %v", err)
+	}
+	summary, _ := journalKinds(sink)
+	var js protocol.JournalSummary
+	if err := json.Unmarshal([]byte(summary[len(summary)-1].Text), &js); err != nil {
+		t.Fatal(err)
+	}
+	if js.Outcome != LaunchOK || js.Launch != 11 {
+		t.Fatalf("active launch record wrong: %+v", js)
+	}
+	// The interrupted summary was never re-logged by the active launch.
+	if len(summary) != 2 {
+		t.Fatalf("unexpected summaries: %d", len(summary))
 	}
 }
 

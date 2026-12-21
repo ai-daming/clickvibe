@@ -81,7 +81,7 @@ type JournalSummary struct {
 	ArgvKey    string         `json:"argv_key,omitempty"`
 	StartedAt  string         `json:"started_at,omitempty"`
 	EndedAt    string         `json:"ended_at,omitempty"`
-	Outcome    string         `json:"outcome,omitempty"` // ok, failover, timeout, watchdog, error, cancelled
+	Outcome    string         `json:"outcome,omitempty"` // ok, failover, timeout, watchdog, error, cancelled, interrupted (recovery of a killed launch)
 	Cause      string         `json:"cause,omitempty"`   // bounded, redacted end cause
 	Files      []JournalEntry `json:"files,omitempty"`
 	Gaps       []string       `json:"gaps,omitempty"` // explicitly recorded gaps, never guessed

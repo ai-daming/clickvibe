@@ -36,6 +36,13 @@ import (
 )
 
 // durableJournal is the production LaunchJournal bound to one team run.
+// LaunchInterrupted is the outcome of a launch whose process (or the whole
+// run) was killed before its record completed: the spooled fragments are
+// real, the missing parts are named gaps, and nothing pretends the launch
+// finished. It lives beside the journal because only the journal's
+// recovery produces it.
+const LaunchInterrupted = "interrupted"
+
 type durableJournal struct {
 	t *team
 }
@@ -97,8 +104,14 @@ func (j *durableJournal) SpoolNative(id LaunchIdent, stateDir string, roots []st
 		return err
 	}
 	// The open marker is written by the first spooler: from this moment a
-	// crash leaves a claim the sweep guard keeps, never a silent hole.
+	// crash leaves a claim the sweep guard keeps, never a silent hole. The
+	// partial identity metadata lands beside it, so a crash from here on
+	// still leaves every already-captured fragment attributable and
+	// salvageable by the next run — without re-running the CLI.
 	if err := os.WriteFile(filepath.Join(dir, protocol.JournalOpenName), nil, 0o600); err != nil {
+		return err
+	}
+	if err := j.writePartialMeta(dir, id); err != nil {
 		return err
 	}
 	var found int
@@ -336,10 +349,13 @@ func (j *durableJournal) logMeta(ctx context.Context, m protocol.JournalSummary)
 }
 
 // recover re-attempts the handoff of every spool a previous crash left
-// behind: directories with a complete record but no archived marker. The
-// per-launch ledger makes the retry replay-safe — entries already handed
-// off are skipped, so a resumed handoff never double-logs. A failure
-// leaves the spool for the sweep guard and never delays the run.
+// behind. It runs at journal construction — strictly before this run
+// starts any launch — so every open spool it sees is stale (a strong kill
+// of the previous run), never an active writer of this one; a launch that
+// opens a spool after recovery owns it alone until its own Record.
+// The per-launch ledger makes every retry replay-safe — entries already
+// handed off are skipped, so a resumed handoff never double-logs. A
+// failure leaves the spool for the sweep guard and never delays the run.
 func (j *durableJournal) recover() {
 	ctx := j.t.wctx
 	if ctx == nil {
@@ -355,42 +371,118 @@ func (j *durableJournal) recover() {
 			continue
 		}
 		dir := filepath.Join(root, e.Name())
-		if _, err := os.Lstat(filepath.Join(dir, protocol.JournalOpenName)); err == nil {
-			continue // the launch never finished its record: keep it for the guard
-		}
 		if _, err := os.Lstat(filepath.Join(dir, protocol.JournalArchivedName)); err == nil {
 			continue // already ended
 		}
-		// A spool with neither an open marker nor a record is an orphan
-		// from a crash between directory creation and its first marker:
-		// nothing was ever captured into it, so it is reclaimed, never
-		// mistaken for evidence.
-		if _, merr := os.Lstat(filepath.Join(dir, protocol.JournalMetaName)); errors.Is(merr, fs.ErrNotExist) {
-			os.RemoveAll(dir)
+		_, openErr := os.Lstat(filepath.Join(dir, protocol.JournalOpenName))
+		if openErr != nil && !errors.Is(openErr, fs.ErrNotExist) {
+			j.t.note("", "Journal spool "+e.Name()+" is unreadable and is kept: "+protocol.Diagnostic(openErr.Error()))
 			continue
 		}
-		var meta protocol.JournalSummary
-		b, err := os.ReadFile(filepath.Join(dir, protocol.JournalMetaName))
-		if err == nil {
-			err = json.Unmarshal(b, &meta)
-		}
-		if err != nil {
-			j.t.note("", "Journal spool "+e.Name()+" has an unreadable record and is kept: "+protocol.Diagnostic(err.Error()))
+		if errors.Is(openErr, fs.ErrNotExist) {
+			j.settle(ctx, dir, e.Name())
 			continue
 		}
-		// The spool's own listing is authoritative, exactly as in Record: the
-		// recovered metadata may predate the last captured file, and the
-		// ledger still decides what is already handed off.
-		if err := j.handoff(ctx, dir, spoolFileEntries(dir), metaIdent(meta), meta.Role); err != nil {
-			j.t.note(meta.Member, "Journal handoff for launch "+e.Name()+" not confirmed; the spool is kept: "+protocol.Diagnostic(err.Error()))
-			continue
-		}
-		j.logMeta(ctx, meta)
-		if journalArchivedMode(dir) != "store" {
-			return
-		}
-		os.RemoveAll(dir)
+		// A stale open marker: the launch was killed before its record
+		// completed. Whatever fragments were already spooled — the native
+		// session files harvested before the private CLI directory went
+		// away, any partial bodies — are handed off under an explicitly
+		// interrupted summary. The CLI is never re-run for this: recovery
+		// only archives what exists on disk.
+		j.salvage(ctx, dir, e.Name())
 	}
+}
+
+// settle closes out a spool whose record was complete but whose handoff a
+// crash interrupted: directories with a full record but no archived
+// marker.
+func (j *durableJournal) settle(ctx context.Context, dir, name string) {
+	// A spool with neither an open marker nor a record is an orphan.
+	if _, merr := os.Lstat(filepath.Join(dir, protocol.JournalMetaName)); errors.Is(merr, fs.ErrNotExist) {
+		os.RemoveAll(dir)
+		return
+	}
+	var meta protocol.JournalSummary
+	b, err := os.ReadFile(filepath.Join(dir, protocol.JournalMetaName))
+	if err == nil {
+		err = json.Unmarshal(b, &meta)
+	}
+	if err != nil {
+		j.t.note("", "Journal spool "+name+" has an unreadable record and is kept: "+protocol.Diagnostic(err.Error()))
+		return
+	}
+	// The spool's own listing is authoritative, exactly as in Record: the
+	// recovered metadata may predate the last captured file, and the
+	// ledger still decides what is already handed off.
+	if err := j.handoff(ctx, dir, spoolFileEntries(dir), metaIdent(meta), meta.Role); err != nil {
+		j.t.note(meta.Member, "Journal handoff for launch "+name+" not confirmed; the spool is kept: "+protocol.Diagnostic(err.Error()))
+		return
+	}
+	j.logMeta(ctx, meta)
+	if journalArchivedMode(dir) != "store" {
+		return // no store: ended, the sweep may reclaim the claim
+	}
+	os.RemoveAll(dir)
+}
+
+// salvage hands off the fragments of a launch a strong kill interrupted:
+// everything already spooled — native session files and any partial
+// bodies — travels to the original store exactly once (the ledger is
+// replay-safe), the summary names the launch explicitly as interrupted
+// with its recorded gap, and the spool ends so the sweep can reclaim the
+// claim. Nothing is inferred and the CLI is never re-run: only the bytes
+// on disk travel, and whatever was never captured stays a named gap.
+func (j *durableJournal) salvage(ctx context.Context, dir, name string) {
+	var meta protocol.JournalSummary
+	b, err := os.ReadFile(filepath.Join(dir, protocol.JournalMetaName))
+	if err == nil {
+		err = json.Unmarshal(b, &meta)
+	}
+	if err != nil || meta.Member == "" {
+		// No attributable identity was ever recorded: the fragments cannot
+		// be tied to a dispatch identity, so they stay in place for the
+		// sweep guard rather than being archived under a guess.
+		j.t.note("", "Journal spool "+name+" was interrupted before its identity was recorded and is kept: "+protocol.Diagnostic(err.Error()))
+		return
+	}
+	// The interrupted record is honest about what it is: an outcome of its
+	// own, no invented end time, and the gap named in words.
+	meta.Outcome = LaunchInterrupted
+	meta.EndedAt = ""
+	meta.Cause = ""
+	meta.Files = nil
+	meta.Gaps = append(meta.Gaps, "the launch was interrupted before its record completed; only the fragments already spooled are preserved")
+	files := spoolFileEntries(dir)
+	meta.Files = files
+	if err := j.handoff(ctx, dir, files, metaIdent(meta), meta.Role); err != nil {
+		j.t.note(meta.Member, "Journal handoff for interrupted launch "+name+" not confirmed; the spool is kept: "+protocol.Diagnostic(err.Error()))
+		return
+	}
+	j.logMeta(ctx, meta)
+	if journalArchivedMode(dir) != "store" {
+		return // no store: ended, the sweep may reclaim the claim
+	}
+	os.RemoveAll(dir)
+}
+
+// writePartialMeta persists the launch identity into the spool the moment
+// it is created, before any fragment is captured. A crash after this point
+// leaves every captured fragment attributable: recovery can name the
+// member, delegation, launch and attempt without re-running anything.
+func (j *durableJournal) writePartialMeta(dir string, id LaunchIdent) error {
+	_, err := writeSpoolFile(dir, protocol.JournalMetaName, mustMetaJSON(protocol.JournalSummary{
+		Version: 1, Session: id.Session, Member: id.Member,
+		Delegation: id.Deleg, Launch: id.Launch, Attempt: id.Attempt,
+	}))
+	return err
+}
+
+func mustMetaJSON(m protocol.JournalSummary) []byte {
+	b, err := json.Marshal(m)
+	if err != nil {
+		return []byte("{}")
+	}
+	return b
 }
 
 // handoff streams the spool's files into the issue's original store and
