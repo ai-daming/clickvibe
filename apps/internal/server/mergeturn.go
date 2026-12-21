@@ -241,9 +241,9 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project) (p.Job, error) {
 	if err := d.save(ctx, pr, head.id); err != nil {
 		return p.Job{}, err
 	}
-	if err := s.admit(pr.Name, job, fresh.ID); err != nil {
+	if err := s.admitClaim(ctx, job); err != nil {
 		d.Lane.Stage, d.Lane.Claim = laneWait, ""
-		return p.Job{}, errors.Join(err, d.save(ctx, pr, head.id))
+		return p.Job{}, errors.Join(err, d.save(context.WithoutCancel(ctx), pr, head.id))
 	}
 	return job, nil
 }

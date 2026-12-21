@@ -282,3 +282,25 @@ func TestLeadQuestionCompatibleWithOldServer(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestExecutionRequestDeadlines(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := NewClient("http://test.invalid", "fake", "", "")
+		for op, want := range map[string]time.Duration{
+			"claim": 120 * time.Second, "tick": 30 * time.Second,
+			"heartbeat": 30 * time.Second, "result": 31 * time.Minute,
+		} {
+			c.http.Transport = restartTransport(func(r *http.Request) (*http.Response, error) {
+				defer r.Body.Close()
+				deadline, ok := r.Context().Deadline()
+				if !ok || time.Until(deadline) != want {
+					t.Errorf("%s deadline in %v, want %v", op, time.Until(deadline), want)
+				}
+				return httptest.NewRecorder().Result(), nil
+			})
+			if err := c.doOnce(t.Context(), op, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+}

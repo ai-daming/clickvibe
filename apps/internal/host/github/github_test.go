@@ -100,14 +100,13 @@ func TestNewFailureRedaction(t *testing.T) {
 
 func TestListAndGet(t *testing.T) {
 	fakeBin(t, []fakeRule{
-		{"@2:issue list --repo acme/demo --state open --label clickvibe*", "1", "", "gh: Not Found (HTTP 404)"},
-		{"@1:issue list --repo acme/demo --state open --label clickvibe*", "0", `[]` + "\\n", ""},
-		{"issue list --repo acme/demo --state open*", "0",
-			`[{"number":7,"title":"Add fizz","body":"do it <!-- clickvibe:request:r1 -->","url":"https://github.com/acme/demo/issues/7","state":"OPEN","labels":[{"name":"clickvibe"}]}]` + "\\n", ""},
+		{"@2:api graphql *label=clickvibe*", "1", "", "gh: Not Found (HTTP 404)"},
+		{"@1:api graphql *label=clickvibe*", "0", graphPage("", ""), ""},
+		{"api graphql *", "0", graphPage(graphIssue, ""), ""},
 		{"issue view 12 --repo acme/demo --json number,title,body,url,state,labels*", "0",
 			`{"number":12,"title":"PR-ish","body":"","url":"https://github.com/acme/demo/pull/12","state":"OPEN","labels":[]}` + "\\n", ""},
 		{"issue view 7 --repo acme/demo --json number,title,body,url,state,labels*", "0",
-			`{"number":7,"title":"Add fizz","body":"do it","url":"https://github.com/acme/demo/issues/7","state":"CLOSED","labels":[{"name":"clickvibe"}]}` + "\\n", ""},
+			`{"number":7,"title":"Add fizz","createdAt":"2026-01-02T00:00:00Z","body":"do it","url":"https://github.com/acme/demo/issues/7","state":"CLOSED","labels":[{"name":"clickvibe"}]}` + "\\n", ""},
 	}...)
 	h := testHost(t)
 	ctx := context.Background()
@@ -124,7 +123,7 @@ func TestListAndGet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	if !gh.Closed || gh.URL == "" {
+	if !gh.Closed || gh.URL == "" || !gh.CreatedAt.Equal(issues[0].CreatedAt) || gh.OpenBlockers != nil {
 		t.Fatalf("unexpected issue: %+v", gh)
 	}
 	_, err = h.Get(context.Background(), "12")
@@ -144,7 +143,7 @@ func TestListAndGet(t *testing.T) {
 	if len(issues) != 0 {
 		t.Fatalf("unexpected issues: %+v", issues)
 	}
-	if !hasCall(t, "issue list --repo acme/demo --state open --label clickvibe") {
+	if !graphCall(t, "label=clickvibe") || !graphCall(t, "labels: [$label]") {
 		t.Fatal("list must filter by the required label")
 	}
 

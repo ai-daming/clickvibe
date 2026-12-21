@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -53,7 +54,7 @@ func TestEnrollmentAndAggregateLogs(t *testing.T) {
 	if j, e := s.Claim(ctx); j.Claim != "" || e != nil {
 		t.Fatal(j, e)
 	}
-	f.issues = append(f.issues, p.Issue{ID: "fresh", Title: "fresh"})
+	f.issues = append(f.issues, p.Issue{ID: "fresh", Title: "fresh", CreatedAt: s.now().Add(time.Second)})
 	s, err := New(root, []p.Project{pr}, map[string]p.Host{"demo": f}, true)
 	if err != nil {
 		t.Fatal(err)

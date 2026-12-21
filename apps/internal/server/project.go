@@ -58,10 +58,11 @@ func git(ctx context.Context, dir string, input []byte, args ...string) (string,
 // host's disposable index. update-ref guards against a second writer.
 type decision struct {
 	revision string
-	Hold     string `json:"hold,omitempty"`
-	Detail   string `json:"detail,omitempty"`
-	Partial  string `json:"partial,omitempty"`
-	Branch   string `json:"branch,omitempty"`
+	Prior    *priorIssue `json:"prior_issue,omitempty"`
+	Hold     string      `json:"hold,omitempty"`
+	Detail   string      `json:"detail,omitempty"`
+	Partial  string      `json:"partial,omitempty"`
+	Branch   string      `json:"branch,omitempty"`
 	// Spec is the Lead's implementation plan for the issue version
 	// SpecDigest identifies. It survives a released claim so the next
 	// takeover reads the same plan; a body edit only marks it stale, the
@@ -214,7 +215,7 @@ func (d *decision) save(ctx context.Context, pr p.Project, id string) error {
 }
 
 var errBlocked = errors.New("waiting for dependency")
-var dep = regexp.MustCompile(`(?im)^[ \t]*depends-on:[ \t]*(.*)$`)
+var dep = regexp.MustCompile(`(?im)^[ \t]*(?:depends-on|dependencies):[ \t]*(.*)$`)
 var depID = regexp.MustCompile(`(?:([\w./-]+))?#([\w.-]+)`)
 
 func dependencies(i p.Issue) []string {
@@ -292,25 +293,39 @@ func (s *Server) eligible(ctx context.Context, pr p.Project, i p.Issue) error {
 	if !admits(pr, i) {
 		return errors.New("not admitted by project rules")
 	}
+	if err := s.checkBlockers(ctx, pr, i); err != nil {
+		return err
+	}
+	return s.checkDependencies(ctx, pr, dependencies(i), nil)
+}
+
+func (s *Server) checkBlockers(ctx context.Context, pr p.Project, i p.Issue) error {
+	refs := i.OpenBlockers
 	if native, ok := s.hosts[pr.Name].(interface {
 		Blockers(context.Context, string) ([]string, error)
-	}); ok {
-		refs, e := native.Blockers(ctx, i.ID)
-		if e != nil {
-			return fmt.Errorf("native blockers: %w", e)
-		}
-		if len(refs) > 0 {
-			return fmt.Errorf("%w: %s", errBlocked, strings.Join(refs, ", "))
+	}); ok && refs == nil {
+		var err error
+		refs, err = native.Blockers(ctx, i.ID)
+		if err != nil {
+			return fmt.Errorf("native blockers: %w", err)
 		}
 	}
-	for _, ref := range dependencies(i) {
+	if len(refs) > 0 {
+		return fmt.Errorf("%w: %s", errBlocked, strings.Join(refs, ", "))
+	}
+	return nil
+}
+
+func (s *Server) checkDependencies(ctx context.Context, pr p.Project, refs []string, open map[string]bool) error {
+	type target struct{ name, id, ref string }
+	targets := make([]target, 0, len(refs))
+	for _, ref := range refs {
 		key, id, ok := strings.Cut(ref, "#")
 		if !ok {
-			key = ""
-			id = ref
+			key, id = "", ref
 		}
 		name := pr.Name
-		if key != "" && key != pr.Repo && key != name {
+		if key != "" && !strings.EqualFold(key, pr.Repo) && key != pr.Name {
 			name = key
 			for _, other := range s.projects {
 				if other.Repo == key {
@@ -319,16 +334,25 @@ func (s *Server) eligible(ctx context.Context, pr p.Project, i p.Issue) error {
 				}
 			}
 		}
-		h := s.hosts[name]
-		if h == nil {
-			return fmt.Errorf("dependency project not available: %s", key)
-		}
-		target, e := h.Get(ctx, id)
-		if e != nil {
-			return fmt.Errorf("dependency %s: %w", ref, e)
-		}
-		if !target.Closed {
+		if name == pr.Name && open[id] {
 			return fmt.Errorf("%w: %s", errBlocked, ref)
+		}
+		targets = append(targets, target{name, id, ref})
+	}
+	for _, dep := range targets {
+		h := s.hosts[dep.name]
+		if h == nil {
+			return fmt.Errorf("dependency project not available: %s", dep.name)
+		}
+		issue, err := h.Get(ctx, dep.id)
+		if err != nil {
+			return fmt.Errorf("dependency %s: %w", dep.ref, err)
+		}
+		if !issue.Closed {
+			if open != nil && dep.name == pr.Name {
+				open[dep.id] = true
+			}
+			return fmt.Errorf("%w: %s", errBlocked, dep.ref)
 		}
 	}
 	return nil

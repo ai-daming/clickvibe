@@ -37,7 +37,10 @@ type lease struct {
 	snapshot *p.TeamSnapshot
 	observed time.Time // receipt time of that snapshot, never refreshed by an empty tick
 }
-type projectLock struct{ sync.Mutex }
+type projectLock struct {
+	sync.Mutex
+	enrolledAt time.Time
+}
 
 type Server struct {
 	root     string
@@ -378,6 +381,10 @@ func (s *Server) readItem(ctx context.Context, name, id string) (p.Item, error) 
 	return s.item(name, issue, d), nil
 }
 func (s *Server) item(n string, i p.Issue, d decision) p.Item {
+	if d.revision == "" && historical(i, s.pl(n).enrolledAt) {
+		d.Hold = "paused"
+		d.Detail = "接入前已存在的工单，确认交办后可恢复执行。"
+	}
 	_, l := s.ownedLease(n, i.ID)
 	return s.displayItem(n, i, d, l)
 }
@@ -461,13 +468,13 @@ func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 			unlock.Unlock()
 			return nil, e
 		}
+		records, e := scanDecisions(ctx, s.projects[n], "list issues")
+		if e != nil {
+			unlock.Unlock()
+			return nil, e
+		}
 		for _, i := range issues {
-			d, e := readDecision(ctx, s.projects[n], i.ID)
-			if e != nil {
-				unlock.Unlock()
-				return nil, e
-			}
-			items = append(items, s.item(n, i, d))
+			items = append(items, s.item(n, i, records[decisionRef(i.ID)]))
 		}
 		unlock.Unlock()
 	}
@@ -521,7 +528,14 @@ func (s *Server) Create(ctx context.Context, name, title, body, id string) (p.Is
 // projects it only outranks until its next turn. Every project is
 // scheduled under its own lock with a try: a project busy in a delivery
 // or another claim never blocks the others' scheduling.
-func (s *Server) Claim(ctx context.Context) (p.Job, error) {
+func (s *Server) Claim(ctx context.Context) (job p.Job, err error) {
+	// Cancellation can race the disk write, including a queue dispatch.
+	defer func() {
+		if cause := ctx.Err(); cause != nil {
+			err = errors.Join(err, cause, s.discardClaim(job))
+			job = p.Job{}
+		}
+	}()
 	names := s.Projects()
 	var failures error
 	s.cursorMu.Lock()
@@ -537,6 +551,9 @@ func (s *Server) Claim(ctx context.Context) (p.Job, error) {
 	// the pass visits each project once, queue first, ordinary round next.
 	if laneTurn {
 		for offset := range names {
+			if ctx.Err() != nil {
+				return p.Job{}, ctx.Err()
+			}
 			idx := (start + offset) % len(names)
 			n := names[idx]
 			lk := s.pl(n)
@@ -564,6 +581,9 @@ func (s *Server) Claim(ctx context.Context) (p.Job, error) {
 		return p.Job{}, failures
 	}
 	for offset := range names {
+		if ctx.Err() != nil {
+			return p.Job{}, ctx.Err()
+		}
 		idx := (start + offset) % len(names)
 		n := names[idx]
 		lk := s.pl(n)
@@ -583,6 +603,9 @@ func (s *Server) Claim(ctx context.Context) (p.Job, error) {
 		}
 	}
 	for offset := range names {
+		if ctx.Err() != nil {
+			return p.Job{}, ctx.Err()
+		}
 		idx := (start + offset) % len(names)
 		n := names[idx]
 		lk := s.pl(n)
@@ -604,224 +627,6 @@ func (s *Server) Claim(ctx context.Context) (p.Job, error) {
 		}
 	}
 	return p.Job{}, failures
-}
-
-// claimProject resolves the project's pending deliveries and prepares one
-// normal team round. The persisted lane head resolves first — through its
-// decision record and one Get, whether or not the host's issue list serves
-// it — so a capped, filtered or stale list can never strand it behind a
-// claimable round. The issue this resolution just handled neither recovers
-// nor re-claims again in the same pass: a check failure or an issue edit
-// returned its round to the Lead, and the next claim hands it out fresh.
-// Caller holds the project lock.
-func (s *Server) claimProject(ctx context.Context, pr p.Project) (p.Job, error) {
-	var failures error
-	h := s.hosts[pr.Name]
-	issues, listErr := h.List(ctx)
-	// A lost list never hides the lane or the receipts: the head and the
-	// decision records reconcile below regardless, and only the serving of
-	// fresh claims waits for the list. The failure still surfaces as this
-	// claim round's own error.
-	// The queue head goes first, exactly once per pass.
-	resolved := map[string]bool{}
-	lane, err := s.laneScan(ctx, pr)
-	if err != nil {
-		return p.Job{}, errors.Join(failures, err)
-	}
-	if len(lane) > 0 && lane[0].d.Delivery != nil {
-		head := lane[0].d
-		if head.Hold != "paused" && head.Hold != "cancelled" {
-			// The head's Get waits behind the same gates as every other
-			// pass: a running backoff reads nothing, a window spent past
-			// its due moment stops the line, and a paused record is never
-			// auto-recovered. A transient read failure of the due head arms
-			// the same persisted backoff instead of surfacing.
-			switch {
-			case waiting(&head, s.now()):
-			case waitSpent(&head, s.now()):
-				if werr := s.pauseWait(ctx, pr, p.Issue{ID: lane[0].id}, &head, head.Wait); werr != nil {
-					failures = errors.Join(failures, werr)
-				}
-			default:
-				fresh, err := h.Get(ctx, lane[0].id)
-				if err != nil {
-					if werr := s.laneTransient(ctx, pr, lane[0].id, &head, err); werr != nil {
-						failures = errors.Join(failures, werr)
-					}
-				} else {
-					resolved[lane[0].id] = true
-					s.resolvePending(ctx, pr, fresh, &head, &failures)
-				}
-			}
-		}
-	}
-	var job p.Job
-	var jobErr error
-	stopped := listErr != nil
-	for _, i := range issues {
-		if stopped {
-			break
-		}
-		if resolved[i.ID] {
-			continue
-		}
-		resolved[i.ID] = true
-		if !admits(pr, i) || s.owner(pr.Name, i.ID) != "" {
-			// A closed or unadmitted issue never claims — but a delivery
-			// whose close receipt is still unconfirmed must keep
-			// reconciling by reading: the decision record decides, and the
-			// pass never writes a second close.
-			d, e := readDecision(ctx, pr, i.ID)
-			if e != nil {
-				// A record nobody can read may hide a receipt or a position:
-				// the pass fails closed — no claims, no served job.
-				failures = errors.Join(failures, e)
-				stopped = true
-				job = p.Job{}
-				continue
-			}
-			if d.Hold != "" && d.Delivery != nil && (d.Delivery.Pending != "" || d.Hold == "approval" || d.Wait != nil) {
-				s.resolvePending(ctx, pr, i, &d, &failures)
-			}
-			continue
-		}
-		d, e := readDecision(ctx, pr, i.ID)
-		if e != nil {
-			failures = errors.Join(failures, e)
-			stopped = true
-			job = p.Job{}
-			continue
-		}
-		if d.Hold != "" || (d.Delivery != nil && d.Delivery.Pending != "") {
-			// A record with an unresolved write receipt reconciles first,
-			// whatever its hold marker: a resumed record whose pause the
-			// human lifted carries no hold while its receipt is still
-			// unknown, and it must never re-claim as a fresh team round.
-			if d.Delivery != nil && (d.Delivery.Pending != "" || d.Hold == "approval" || d.Wait != nil) {
-				s.resolvePending(ctx, pr, i, &d, &failures)
-			}
-			continue
-		}
-		if waiting(&d, s.now()) {
-			// The persisted auto-wait holds: the issue is not claimable
-			// until its next retry is due. Other issues of this project and
-			// every other project continue.
-			continue
-		}
-		if waitSpent(&d, s.now()) {
-			// The due wait whose recovery window is spent stops the line
-			// before the pass re-drives it: the pause, never a write past
-			// the window.
-			if werr := s.pauseWait(ctx, pr, i, &d, d.Wait); werr != nil {
-				failures = errors.Join(failures, werr)
-			}
-			continue
-		}
-		s.clearWait(pr.Name, i.ID)
-		fresh, e := h.Get(ctx, i.ID)
-		if e != nil {
-			if p.IsTransient(e) {
-				if aerr := s.armWait(ctx, pr, i, &d, "claim", Safe(e), proofUnknown); aerr != nil {
-					return p.Job{}, errors.Join(failures, aerr)
-				}
-				continue
-			}
-			failures = errors.Join(failures, e)
-			continue
-		}
-		if err := s.eligible(ctx, pr, fresh); err != nil {
-			if p.IsTransient(err) {
-				// The claim phase's eligibility probe waits out the same
-				// persisted backoff: the pass skips the issue until it is
-				// due instead of probing it on every claim.
-				if aerr := s.armWait(ctx, pr, i, &d, "claim", Safe(err), proofUnknown); aerr != nil {
-					return p.Job{}, errors.Join(failures, aerr)
-				}
-				continue
-			}
-			s.setWait(pr.Name, i.ID, Safe(err))
-			if d.Wait != nil {
-				// A permanent refusal shows as what it is: the stale wait
-				// goes, and its line never masks the real cause.
-				d.Wait = nil
-				if aerr := d.save(ctx, pr, i.ID); aerr != nil {
-					return p.Job{}, errors.Join(failures, aerr)
-				}
-			}
-			if !errors.Is(err, errBlocked) {
-				failures = errors.Join(failures, err)
-			}
-			continue
-		}
-		j, e := s.prepare(ctx, pr, fresh, d)
-		if e != nil {
-			if p.IsTransient(e) {
-				// A transient failure of the claim-phase reads (the PR lookup,
-				// the target fetch) arms the issue's persisted backoff: the
-				// next pass skips it until the wait is due.
-				if aerr := s.armWait(ctx, pr, i, &d, "claim", Safe(e), proofUnknown); aerr != nil {
-					return p.Job{}, errors.Join(failures, aerr)
-				}
-				continue
-			}
-			failures = errors.Join(failures, e)
-			continue
-		}
-		if j.Claim == "" {
-			continue
-		}
-		if err := s.admit(pr.Name, j, i.ID); err != nil {
-			jobErr = err
-			break
-		}
-		job = j
-		break
-	}
-	// The decision records reconcile their write receipts in every pass —
-	// including one that hands out a job and one whose host list failed —
-	// so a receipt whose issue has left the list is never starved by other
-	// issues' claims. The scan never touches a record this pass already
-	// resolved, and the scan runs before the job returns so a served lease
-	// never skips it.
-	receipts, err := receiptEntries(ctx, pr)
-	if err != nil {
-		failures = errors.Join(failures, listErr, jobErr, err)
-		if job.Claim != "" {
-			// The lease exists, so dropping the job would only strand it:
-			// an admitted job reaches its Runner even when unrelated records
-			// failed this round.
-			return job, failures
-		}
-		return p.Job{}, failures
-	}
-	for _, r := range receipts {
-		if resolved[r.id] {
-			continue
-		}
-		resolved[r.id] = true
-		if waiting(&r.d, s.now()) {
-			continue
-		}
-		if waitSpent(&r.d, s.now()) {
-			if werr := s.pauseWait(ctx, pr, p.Issue{ID: r.id}, &r.d, r.d.Wait); werr != nil {
-				failures = errors.Join(failures, werr)
-			}
-			continue
-		}
-		fresh, gerr := h.Get(ctx, r.id)
-		if gerr != nil {
-			if p.IsTransient(gerr) {
-				if werr := s.armWait(ctx, pr, p.Issue{ID: r.id}, &r.d, waitKind(r.d.Delivery.Pending), Safe(gerr), proofUnknown); werr != nil {
-					failures = errors.Join(failures, werr)
-				}
-				continue
-			}
-			failures = errors.Join(failures, gerr)
-			continue
-		}
-		s.resolvePending(ctx, pr, fresh, &r.d, &failures)
-	}
-	return job, errors.Join(failures, listErr, jobErr)
 }
 
 // resolvePending resolves one pending delivery and emits the approval
@@ -978,6 +783,9 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		return e
 	}
 	defer s.progressOnSave(pr.Name, i, &d, d.revision)
+	if _, paged := s.hosts[pr.Name].(p.IssuePager); paged && historical(i, unlock.enrolledAt) {
+		d.Prior = &priorIssue{ID: i.ID, CreatedAt: i.CreatedAt}
+	}
 	if a.ExpectedStatus != "" && a.ExpectedStatus != s.item(pr.Name, i, d).Status {
 		return errors.New("工单状态已变化，请核对最新状态")
 	}

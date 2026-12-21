@@ -124,7 +124,7 @@ func newFailure(phase string, err error, stderr string) error {
 	if cause == "" {
 		cause = "command failed"
 	}
-	cause = redact(cause)
+	cause = protocol.Diagnostic(redact(cause))
 	if len(cause) > maxCauseChars {
 		cause = cause[:maxCauseChars] + "…"
 	}
@@ -172,21 +172,23 @@ type ghLabel struct {
 }
 
 type ghIssue struct {
-	Number int       `json:"number"`
-	Title  string    `json:"title"`
-	Body   string    `json:"body"`
-	URL    string    `json:"url"`
-	State  string    `json:"state"`
-	Labels []ghLabel `json:"labels"`
+	CreatedAt time.Time `json:"createdAt"`
+	Number    int       `json:"number"`
+	Title     string    `json:"title"`
+	Body      string    `json:"body"`
+	URL       string    `json:"url"`
+	State     string    `json:"state"`
+	Labels    []ghLabel `json:"labels"`
 }
 
 func (i ghIssue) toIssue() protocol.Issue {
 	out := protocol.Issue{
-		ID:     strconv.Itoa(i.Number),
-		Title:  i.Title,
-		Body:   i.Body,
-		URL:    i.URL,
-		Closed: strings.EqualFold(i.State, "CLOSED"),
+		ID:        strconv.Itoa(i.Number),
+		CreatedAt: i.CreatedAt.UTC(),
+		Title:     i.Title,
+		Body:      i.Body,
+		URL:       i.URL,
+		Closed:    strings.EqualFold(i.State, "CLOSED"),
 	}
 	for _, l := range i.Labels {
 		out.Labels = append(out.Labels, l.Name)
@@ -326,28 +328,6 @@ func (h *Host) git(ctx context.Context, phase string, args ...string) (string, e
 
 // ---- reads ----
 
-func (h *Host) List(ctx context.Context) ([]protocol.Issue, error) {
-	args := []string{"issue", "list", "--repo", h.project.Repo, "--state", "open"}
-	if h.project.RequiredLabel != "" {
-		args = append(args, "--label", h.project.RequiredLabel)
-	}
-	args = append(args, "--limit", "200",
-		"--json", "number,title,body,url,state,labels")
-	out, err := h.gh(ctx, "list issues", args...)
-	if err != nil {
-		return nil, err
-	}
-	var issues []ghIssue
-	if err := json.Unmarshal([]byte(out), &issues); err != nil {
-		return nil, &failure{phase: "list issues", cause: "unparsable issue list"}
-	}
-	result := make([]protocol.Issue, 0, len(issues))
-	for _, i := range issues {
-		result = append(result, i.toIssue())
-	}
-	return result, nil
-}
-
 func (h *Host) Get(ctx context.Context, id string) (protocol.Issue, error) {
 	num, err := issueNumber(id)
 	if err != nil {
@@ -355,7 +335,7 @@ func (h *Host) Get(ctx context.Context, id string) (protocol.Issue, error) {
 	}
 	out, err := h.gh(ctx, "get issue",
 		"issue", "view", num, "--repo", h.project.Repo,
-		"--json", "number,title,body,url,state,labels")
+		"--json", "number,title,body,url,state,labels,createdAt")
 	if err != nil {
 		return protocol.Issue{}, err
 	}
@@ -433,7 +413,7 @@ func (h *Host) Create(ctx context.Context, title, body, requestID string) (proto
 	out, err := h.gh(ctx, "create issue",
 		"issue", "list", "--repo", h.project.Repo, "--state", "all",
 		"--search", markerPrefixQuery(requestID), "--limit", "10",
-		"--json", "number,title,body,url,state,labels")
+		"--json", "number,title,body,url,state,labels,createdAt")
 	if err != nil {
 		return protocol.Issue{}, err
 	}
@@ -459,7 +439,7 @@ func (h *Host) Create(ctx context.Context, title, body, requestID string) (proto
 		retryOut, retryErr := h.gh(ctx, "create issue",
 			"issue", "list", "--repo", h.project.Repo, "--state", "all",
 			"--search", markerPrefixQuery(requestID), "--limit", "10",
-			"--json", "number,title,body,url,state,labels")
+			"--json", "number,title,body,url,state,labels,createdAt")
 		if retryErr == nil {
 			var retry []ghIssue
 			if json.Unmarshal([]byte(retryOut), &retry) == nil {
