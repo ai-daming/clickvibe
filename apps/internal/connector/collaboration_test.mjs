@@ -895,7 +895,7 @@ test('同单刷新保留展开状态：details 展开后数据刷新不重置', 
   assert.ok(d2 && d2.open === true, 'expanded state must survive a same-issue refresh');
 });
 
-test('全局运行态复用同一快照渲染；teams[].snapshot 畸形整体判失败', async () => {
+test('全局运行态复用同一快照渲染；teams[].snapshot 畸形仅限本卡拒绝', async () => {
   const withSnap = {
     runners: [], projects: [],
     teams: [{ project: 'foo', issue: '12', ttl_seconds: 60, waiting: false, started: true, snapshot: SNAP }],
@@ -911,15 +911,22 @@ test('全局运行态复用同一快照渲染；teams[].snapshot 畸形整体判
   assert.ok(t.includes('运行快照'), 'status team card must reuse the shared snapshot renderer');
   assert.ok(t.includes('600 秒 / 3600 秒') && t.includes('余量 180 秒') && t.includes('已轮换 2 次'));
 
+  // 非法快照：严格拒绝该快照内容，但只在本卡占位，不拖垮整页与其它卡片。
   const bad = JSON.parse(JSON.stringify(withSnap));
   bad.teams[0].snapshot.used_seconds = -5;
   s.registry['status-refresh'].click();
   await settle();
   s.fetcher.calls.filter((c) => c.url === '/api/status')[1].resolveJSON(200, bad);
   await settle();
-  assert.strictEqual(textOf(s.registry['status-body']).trim(), '', 'malformed team snapshot must clear the view');
-  const banner = s.registry['status-banner'];
-  assert.ok(String(banner.className).includes('error') && textOf(banner).includes('格式异常'));
+  const t2 = textOf(s.registry['status-body']);
+  assert.ok(t2.includes('foo · #12') && t2.includes('租约心跳'),
+    'team card itself must survive a malformed snapshot');
+  assert.ok(t2.includes('运行快照内容非法，已拒绝展示。'),
+    'malformed snapshot must show the illegal placeholder');
+  assert.ok(!t2.includes('-5') && !t2.includes('600 秒 / 3600 秒'),
+    'malformed snapshot content must not render');
+  assert.strictEqual(String(s.registry['status-banner'].className), 'banner empty',
+    'malformed per-card snapshot must not raise a page error');
 });
 
 test('无快照旧数据在运行态正常显示（快照可选，不缺席即报错）', async () => {
