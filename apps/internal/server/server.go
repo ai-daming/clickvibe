@@ -81,10 +81,17 @@ type Server struct {
 	// the staged replacement is written and before its pre-commit
 	// verification, so a test can corrupt the staged copy in place;
 	// copyTrendCompletionFault runs before the completed execution
-	// record is saved.
+	// record is saved; copyCleanupRecordFault makes the next execution
+	// record is saved; copyCleanupRecordFault makes the next execution
+	// record write fail once, so a test can exercise a history that
+	// cannot be persisted; copyTrendRestoreFault fails a recovery from
+	// the persisted original so a test can exercise a recovery that
+	// must be retried without losing the restore copy.
 	copyTrendPostWrite       func(s *Server)
 	copyTrendStagedPayload   func(path string)
 	copyTrendCompletionFault func()
+	copyCleanupRecordFault   func() error
+	copyTrendRestoreFault    func() error
 	serverStorage            *serverStorageScope
 	storageInstallDir        string
 	localRunner              *localRunnerScope

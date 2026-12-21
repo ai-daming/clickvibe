@@ -152,6 +152,11 @@ func (s *Server) readCopyTrendRestore() (copyTrendDiskState, bool) {
 // persisted pre-cleanup original and verifies the result by reading it
 // back; a failed recovery is reported, never silently accepted.
 func (s *Server) restoreCopyTrendFromRestore(points []trendPoint) error {
+	if s.copyTrendRestoreFault != nil {
+		if err := s.copyTrendRestoreFault(); err != nil {
+			return err
+		}
+	}
 	if err := s.atomicWrite(s.copyTrendPath(), points); err != nil {
 		return err
 	}
@@ -342,6 +347,13 @@ func (s *Server) removeCopyTrendRestore() error {
 func (s *Server) sweepCopyRetention(now time.Time) error {
 	s.storageMu.Lock()
 	defer s.storageMu.Unlock()
+	// Settle any interrupted earlier batch under this same lock before
+	// this round can write: its release is attributed against the
+	// pre-write disk state, so a later batch can never overwrite or
+	// double-count it.
+	if err := s.reconcileCopyCleanup(); err != nil {
+		return fmt.Errorf("settling an interrupted copy cleanup batch before write: %w", err)
+	}
 	st := s.readCopyTrendDisk()
 	if !st.exists || !st.usable {
 		return nil

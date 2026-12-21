@@ -9,6 +9,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"reflect"
 	"strings"
@@ -279,5 +280,199 @@ func TestCopyRetentionCrashBeforeCommitCountsNothing(t *testing.T) {
 	runs2, corrupt := s2.CopyRetentionRuns()
 	if corrupt || len(runs2) != 1 || runs2[0].ReleasedBytes != want {
 		t.Fatalf("later sweep must record the actual released bytes %d: corrupt=%v runs=%+v", want, corrupt, runs2)
+	}
+}
+
+// A reconcile whose failure record cannot be persisted leaves the
+// interrupted batch started on disk. The same process must settle that
+// old started batch under the same lock before its next real write, so
+// the release of the old points is attributed once; after a restart the
+// total released across all records equals only the actual byte delta,
+// never the interrupted round's estimate on top of it.
+func TestCopyRetentionRecordWriteFailureThenRestartCountsActualDeltaOnce(t *testing.T) {
+	t.Parallel()
+	s, clock, _, root, project := storageServer(t)
+	path := writeTrendPoints(t, root, []trendPoint{crashOldPoint, crashRecentPoint})
+	original := crashOriginalBytes(t, root, []trendPoint{crashOldPoint, crashRecentPoint})
+	now := clock.Now()
+	writeCopyStartedRecord(t, s, now)
+	// The interrupted round crashed before its commit: the persisted
+	// restore copy still holds the pre-cleanup original.
+	restorePath := s.copyTrendRestorePath()
+	if err := os.WriteFile(restorePath, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The failure record cannot be written: the reconcile fails and the
+	// started batch stays started on disk.
+	failed := false
+	s.copyCleanupRecordFault = func() error {
+		if failed {
+			return nil
+		}
+		failed = true
+		return errors.New("copy cleanup history write failed")
+	}
+	if err := s.reconcileCopyCleanup(); err == nil {
+		t.Fatal("a history that cannot be written must fail the reconcile")
+	}
+	s.copyCleanupRecordFault = nil
+
+	// The same process runs its next sweep: the old started batch must
+	// be settled under the same lock before any write, so the later
+	// round is the only one attributed the old points' release.
+	beforeInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.sweepCopyRetention(now.Add(time.Hour)); err != nil {
+		t.Fatal("sweep after unsettled record:", err)
+	}
+	afterInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delta := beforeInfo.Size() - afterInfo.Size()
+	if delta <= 0 {
+		t.Fatalf("expected a real release, before %d after %d", beforeInfo.Size(), afterInfo.Size())
+	}
+
+	// A restart reconciles whatever is still started: the total released
+	// across every record must equal only the actual delta.
+	f := &fixture{base: seed.base}
+	s2, err := New(root, []p.Project{project}, map[string]p.Host{"demo": f}, true)
+	if err != nil {
+		t.Fatal("reload:", err)
+	}
+	runs, corrupt := s2.CopyRetentionRuns()
+	if corrupt || len(runs) == 0 {
+		t.Fatalf("restart must keep readable records: corrupt=%v runs=%+v", corrupt, runs)
+	}
+	var total int64
+	for _, run := range runs {
+		total += run.ReleasedBytes
+		if run.State == "started" {
+			t.Fatalf("restart must settle every started batch: %+v", run)
+		}
+	}
+	if total != delta {
+		t.Fatalf("total released after restart must equal the actual delta %d, got %d: runs=%+v", delta, total, runs)
+	}
+}
+
+// A recovery that fails keeps the persisted restore copy and the
+// interrupted record unsettled: a sweep in that state must not write a
+// new batch on top of it (the restore copy is never clobbered), the
+// next reconcile retries the recovery, and after a restart the total
+// released across all records equals only the real delta of the later
+// clean sweep.
+func TestCopyRetentionRecoveryFailureKeepsRestoreCopyAndRetries(t *testing.T) {
+	t.Parallel()
+	s, clock, _, root, project := storageServer(t)
+	path := writeTrendPoints(t, root, []trendPoint{crashOldPoint, crashRecentPoint})
+	original := crashOriginalBytes(t, root, []trendPoint{crashOldPoint, crashRecentPoint})
+	now := clock.Now()
+	writeCopyStartedRecord(t, s, now)
+	restorePath := s.copyTrendRestorePath()
+	if err := os.WriteFile(restorePath, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The committed rewrite landed corrupt and the process died before
+	// the in-process restore: the live history is broken, the restore
+	// copy holds the original.
+	if err := os.WriteFile(path, []byte("{committed-broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Recovery fails: the record stays unsettled, nothing on disk
+	// changes, and the restore copy survives.
+	recoverFails := true
+	s.copyTrendRestoreFault = func() error {
+		if recoverFails {
+			return errors.New("recovery write failed")
+		}
+		return nil
+	}
+	// The failed recovery is recorded on the unsettled record; the
+	// reconcile itself still returns the persist result.
+	if err := s.reconcileCopyCleanup(); err != nil {
+		t.Fatal("reconcile with a failed recovery:", err)
+	}
+	runs, corrupt := s.CopyRetentionRuns()
+	if corrupt || len(runs) != 1 || runs[0].State != "started" || runs[0].Reconciled || runs[0].Failure != copyReasonReconcileFailed {
+		t.Fatalf("a failed recovery must leave the batch unsettled with the failure recorded: corrupt=%v runs=%+v", corrupt, runs)
+	}
+	if got, err := os.ReadFile(restorePath); err != nil || string(got) != string(original) {
+		t.Fatalf("a failed recovery must keep the restore copy intact: err=%v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	}
+	// A sweep in that state retries the settlement under its lock,
+	// fails with it again, and never writes a new batch record over
+	// the recovery copy.
+	if err := s.sweepCopyRetention(now.Add(time.Hour)); err != nil {
+		t.Fatal("sweep with a failing recovery:", err)
+	}
+	runs2, corrupt := s.CopyRetentionRuns()
+	if corrupt || len(runs2) != 1 || runs2[0].State != "started" || runs2[0].ReleasedBytes != 0 {
+		t.Fatalf("a failing sweep must not add a new batch: corrupt=%v runs=%+v", corrupt, runs2)
+	}
+	if got, err := os.ReadFile(restorePath); err != nil || string(got) != string(original) {
+		t.Fatalf("a failing sweep must not clobber the restore copy: err=%v", err)
+	}
+
+	// The next reconcile retries the recovery and succeeds: the original
+	// is back, the restore copy is consumed, and nothing was released.
+	recoverFails = false
+	if err := s.reconcileCopyCleanup(); err != nil {
+		t.Fatal("retry recovery:", err)
+	}
+	back, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored []trendPoint
+	if err := json.Unmarshal(back, &restored); err != nil || !reflect.DeepEqual(restored, []trendPoint{crashOldPoint, crashRecentPoint}) {
+		t.Fatalf("retry must restore the pre-cleanup original: err=%v points=%+v", err, restored)
+	}
+	if _, err := os.Stat(restorePath); !os.IsNotExist(err) {
+		t.Fatalf("a successful recovery must consume the restore copy: %v", err)
+	}
+
+	// A later clean sweep reclaims the old points exactly once; after a
+	// restart the total released equals only that real delta.
+	beforeInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.sweepCopyRetention(now.Add(time.Hour)); err != nil {
+		t.Fatal("clean sweep after recovery:", err)
+	}
+	afterInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delta := beforeInfo.Size() - afterInfo.Size()
+	if delta <= 0 {
+		t.Fatalf("expected a real release, before %d after %d", beforeInfo.Size(), afterInfo.Size())
+	}
+	f := &fixture{base: seed.base}
+	s2, err := New(root, []p.Project{project}, map[string]p.Host{"demo": f}, true)
+	if err != nil {
+		t.Fatal("reload:", err)
+	}
+	runs3, corrupt := s2.CopyRetentionRuns()
+	if corrupt || len(runs3) == 0 {
+		t.Fatalf("restart must keep readable records: corrupt=%v runs=%+v", corrupt, runs3)
+	}
+	var total int64
+	for _, run := range runs3 {
+		total += run.ReleasedBytes
+		if run.State == "started" {
+			t.Fatalf("restart must settle every started batch: %+v", run)
+		}
+	}
+	if total != delta {
+		t.Fatalf("total released after restart must equal the actual delta %d, got %d: runs=%+v", delta, total, runs3)
 	}
 }
