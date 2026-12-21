@@ -23,19 +23,33 @@ func newAppAssets() (*appAssets, error) {
 	return &appAssets{files: files}, nil
 }
 
-// redirectRoot sends /app to the canonical /app/ mount with the same console
-// security headers as every other Web Console response.
+// redirectRoot sends /app to the canonical /app/ mount. The console
+// contract is GET-only, so HEAD answers 405 like every other Web Console
+// response; the mount still carries the console security headers.
 func (a *appAssets) redirectRoot(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	http.Redirect(w, r, "/app/", http.StatusMovedPermanently)
 }
 
 // serve maps /app/ to index.html and every other /app/<path> to the matching
 // embedded file. Unknown files answer a bounded 404 without exposing the
-// embedded filesystem layout or server paths. Only GET/HEAD reach here: the
-// ServeMux method pattern rejects write verbs with 405.
+// embedded filesystem layout or server paths. The console contract is
+// GET-only: even HEAD is refused with 405, and the ServeMux method pattern
+// rejects the write verbs the same way.
 func (a *appAssets) serve(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 
@@ -54,9 +68,6 @@ func (a *appAssets) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", appContentType(name))
 	w.WriteHeader(http.StatusOK)
-	if r.Method == http.MethodHead {
-		return
-	}
 	_, _ = w.Write(data)
 }
 
