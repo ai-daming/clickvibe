@@ -139,15 +139,64 @@ func markMatches(f *os.File, name string) bool {
 // after the commit never changes the return value; it is recorded as a
 // redacted diagnostic and the residue stays for a later reclaim.
 func Save(path, tempRoot string, mode fs.FileMode, write func(io.Writer) error) error {
-	lock, tmp, err := Create(tempRoot, DirPrefix)
+	staged, err := Stage(path, tempRoot, mode, write)
 	if err != nil {
 		return err
 	}
-	defer func() { Note(Finish(lock, tmp)) }()
-	return savePayload(tmp, path, mode, write)
+	defer func() { Note(staged.Cancel()) }()
+	return staged.Commit()
 }
 
-func savePayload(tmp, path string, mode fs.FileMode, write func(io.Writer) error) error {
+// Staged is one write whose payload sits complete and synced in its
+// marked temp directory but has not yet been renamed onto the target.
+// A caller that must confirm the bytes before replacing a live original
+// verifies the staged payload — through PayloadPath — and only then
+// Commit; the target keeps its old content until that rename.
+type Staged struct {
+	lock *os.File
+	tmp  string
+	path string
+}
+
+// Stage writes through write into a fresh marked temp directory under
+// tempRoot, syncs the payload and pins the mode, and returns the staged
+// write without renaming anything. On any write failure the residue is
+// released under the held lock and no Staged is returned.
+func Stage(path, tempRoot string, mode fs.FileMode, write func(io.Writer) error) (*Staged, error) {
+	lock, tmp, err := Create(tempRoot, DirPrefix)
+	if err != nil {
+		return nil, err
+	}
+	st := &Staged{lock: lock, tmp: tmp, path: path}
+	if err := stagePayload(tmp, mode, write); err != nil {
+		Note(Finish(lock, tmp))
+		return nil, err
+	}
+	return st, nil
+}
+
+// PayloadPath is the staged payload's on-disk path for read-back
+// verification. It is meaningful only before Commit.
+func (st *Staged) PayloadPath() string { return filepath.Join(st.tmp, PayloadName) }
+
+// Commit renames the verified payload onto the target: the commit point.
+// After Commit the staged write is spent and must not be reused.
+func (st *Staged) Commit() error {
+	return os.Rename(st.PayloadPath(), st.path)
+}
+
+// Cancel releases an uncommitted staged write and returns the anchored
+// cleanup result: a redacted category or nil.
+func (st *Staged) Cancel() error {
+	err := Finish(st.lock, st.tmp)
+	st.lock = nil
+	return err
+}
+
+// stagePayload writes, syncs and pins the payload inside an already
+// created marked temp directory, leaving the commit rename to the
+// caller.
+func stagePayload(tmp string, mode fs.FileMode, write func(io.Writer) error) error {
 	payload, err := os.OpenFile(filepath.Join(tmp, PayloadName), os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 	if err != nil {
 		return err
@@ -164,10 +213,7 @@ func savePayload(tmp, path string, mode fs.FileMode, write func(io.Writer) error
 	}
 	// The mode given to OpenFile passes through the umask; the chmod
 	// pins the caller's permissions exactly.
-	if err := os.Chmod(filepath.Join(tmp, PayloadName), mode); err != nil {
-		return err
-	}
-	return os.Rename(filepath.Join(tmp, PayloadName), path)
+	return os.Chmod(filepath.Join(tmp, PayloadName), mode)
 }
 
 // Reclaim removes one round of interrupted-write residue from dir — a

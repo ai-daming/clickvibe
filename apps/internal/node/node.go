@@ -461,6 +461,9 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 	defer closeTeamLog.Close()
 	session := p.RunSession(j.Claim)
 	tlog = tlog.With("project", j.Project.Name, "issue", j.Issue.ID, "session", session)
+	if recordErr := recordClaimArtifactDir(dir, j.ArtifactDir); recordErr != nil {
+		tlog.Warn("artifact dir record failed", "err", sweepNote(dir, claimLabel(j.Claim), "%v", recordErr))
+	}
 	tlog.Info("team started")
 	var result p.Result
 	started := time.Now()

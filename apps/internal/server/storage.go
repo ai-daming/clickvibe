@@ -15,6 +15,7 @@ package server
 // unreadable fact file degrades the view, never delivery.
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"path/filepath"
@@ -110,6 +111,21 @@ var storageKnownCauses = map[string]bool{
 	"spool lock is not a regular file":                        true,
 	"spool lock unusable":                                     true,
 	"the configured build cache path does not exist":          true,
+	// The node's #640 retention preview and temporary diagnostics
+	// reasons: all fixed, safe phrases carrying no path or claim key.
+	"confirmed dead claim: workspace reclaimable":       true,
+	"claim directory has no reliable time":              true,
+	"temporary team diagnostics within retention":       true,
+	"temporary team diagnostics past retention":         true,
+	"temporary team diagnostics have no reliable time":  true,
+	"team diagnostics root is not a managed directory":  true,
+	"team diagnostics entry is not a managed directory": true,
+	"team diagnostics entry is unverifiable":            true,
+	"team diagnostics copy is unverifiable":             true,
+	"key failure facts have no confirmed durable copy":  true,
+	"team diagnostics content is unverifiable":          true,
+	"local artifact copies are not confirmed archived":  true,
+	"local artifact archived copy is corrupt":           true,
 }
 
 const storageFallbackCause = "reclaim failed"
@@ -273,6 +289,16 @@ type storageAlert struct {
 	Detail string `json:"detail"`
 }
 
+// retentionView is the unified read-only cleanup preview and execution
+// history (#640): artifact batches from the artifact cleanup source plus
+// the Server's own non-artifact copy batch, all on the shared CleanupBatch
+// shape. It is derived on every GET and never written by the GET.
+type retentionView struct {
+	At      time.Time        `json:"at"`
+	Batches []p.CleanupBatch `json:"batches"`
+	Runs    []p.CleanupBatch `json:"runs"`
+}
+
 type storageView struct {
 	GeneratedAt time.Time `json:"generated_at"`
 	// TotalBytes/TotalState are the unified global summary: the fresh
@@ -291,6 +317,18 @@ type storageView struct {
 	Trend  []trendPoint           `json:"trend"`
 	Alerts []storageAlert         `json:"alerts"`
 	Notes  []string               `json:"notes,omitempty"`
+	// Retention is the shared cleanup preview and execution records
+	// (#640), optional for older clients.
+	Retention *retentionView `json:"retention,omitempty"`
+}
+
+// artifactRetentionAPI is implemented by the artifact cleanup source in
+// the integrated Server. Keeping the lookup optional lets this module
+// build and carry the Server-copy preview on its own while sharing the
+// one read-only preview once the artifact source is present.
+type artifactRetentionAPI interface {
+	ArtifactRetentionBatches(context.Context) []p.CleanupBatch
+	ArtifactRetentionRunsAll() []p.CleanupBatch
 }
 
 // loadTrendLocked reads the persisted trend once per process. A missing
@@ -483,8 +521,13 @@ func jsonFloat(v float64) string {
 
 // storageSnapshot assembles the whole view at one instant. Every source
 // that can fail degrades into an honest note instead of a fake healthy
-// number.
-func (s *Server) storageSnapshot(now time.Time) storageView {
+// number. The retention preview and runs are read-only and require no
+// write; both Server copies and (when present) the artifact cleanup source
+// are scanned once here.
+func (s *Server) storageSnapshot(ctx context.Context, now time.Time) storageView {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var notes []string
 	runners := s.runnerStorageViews(now)
 	deploy := s.readDeployFact(now)
@@ -550,6 +593,26 @@ func (s *Server) storageSnapshot(now time.Time) storageView {
 	if deploy == nil && len(git) == 0 {
 		notes = append(notes, "尚无回收事实记录：回收与 Git 维护尚未运行或事实文件不可读")
 	}
+	batches := []p.CleanupBatch{}
+	runs := []p.CleanupBatch{}
+	if artifacts, ok := any(s).(artifactRetentionAPI); ok {
+		if b := artifacts.ArtifactRetentionBatches(ctx); len(b) > 0 {
+			batches = append(batches, b...)
+		}
+		if r := artifacts.ArtifactRetentionRunsAll(); len(r) > 0 {
+			runs = append(runs, r...)
+		}
+	}
+	if b, ok := s.copyRetentionBatch(now); ok {
+		batches = append(batches, b)
+	}
+	if copyRuns, corrupt := s.CopyRetentionRuns(); corrupt {
+		notes = append(notes, "非产物副本回收记录损坏，按无记录展示")
+	} else {
+		runs = append(runs, copyRuns...)
+	}
+	sort.SliceStable(runs, func(a, b int) bool { return runs[a].At.Before(runs[b].At) })
+	retention := &retentionView{At: now.UTC(), Batches: batches, Runs: runs}
 	return storageView{
 		GeneratedAt: now,
 		TotalBytes:  summary.TotalBytes,
@@ -561,6 +624,7 @@ func (s *Server) storageSnapshot(now time.Time) storageView {
 		Trend:       trend,
 		Alerts:      storageAlerts(runners, summary, scope, deploy, git, now),
 		Notes:       notes,
+		Retention:   retention,
 	}
 }
 
@@ -572,10 +636,10 @@ func fmtInt(v int) string {
 // serveStorage answers the authenticated read-only storage view. It reads
 // the fact files and the trend, never writes anything, and marks the
 // answer no-store like every other observation.
-func (s *Server) serveStorage(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) serveStorage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(s.storageSnapshot(s.now()))
+	_ = json.NewEncoder(w).Encode(s.storageSnapshot(r.Context(), s.now()))
 }
 
 // initStorageState prepares the observation state; called from New.
