@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"iter"
 	"sort"
 	"strings"
 	"time"
@@ -186,7 +187,7 @@ type Project struct {
 	Repo              string             `json:"repo,omitempty"` // GitHub owner/name
 	Base              string             `json:"base"`
 	Checks            [][]string         `json:"checks"`                   // argv, run on the candidate
-	AllNewIssues      bool               `json:"all_new_issues,omitempty"` // GitHub: snapshot existing issues, accept new ones without a label
+	AllNewIssues      bool               `json:"all_new_issues,omitempty"` // GitHub: accept issues created after enrollment without a label
 	RequiredLabel     string             `json:"required_label,omitempty"`
 	Manual            bool               `json:"manual,omitempty"`
 	ProtectedPaths    []string           `json:"protected_paths,omitempty"`
@@ -199,7 +200,18 @@ type Project struct {
 	// policy hash) unchanged for configurations that never set it.
 	Guardrails *Guardrails `json:"guardrails,omitempty"`
 }
+
+// IssuePager lets remote hosts stream oldest-first open issues. Prior IDs
+// are explicitly handed-over older issues, in creation order. The caller
+// verifies creation times because hosts may only filter by update time.
+type IssuePager interface {
+	OpenIssues(ctx context.Context, since time.Time, prior []string) iter.Seq2[[]Issue, error]
+}
+
 type Issue struct {
+	CreatedAt time.Time `json:"created_at,omitzero"`
+	// nil means unknown. An empty non-nil list confirms no open blockers.
+	OpenBlockers []string `json:"-"`
 	ID           string   `json:"id"`
 	Title        string   `json:"title"`
 	Body         string   `json:"body"`
@@ -586,15 +598,15 @@ type BodyEditor interface {
 	UpdateBody(ctx context.Context, id, title, body string) (Issue, error)
 }
 type Models struct {
-	ShellFallback  []string `json:"shell_fallback,omitempty"` // authorized wrapper executable paths without native commands
+	ShellFallback     []string   `json:"shell_fallback,omitempty"` // authorized wrapper executable paths without native commands
 	Lead              []string   `json:"lead"`
 	Worker            []string   `json:"worker"`
 	Reviewer          []string   `json:"reviewer"`
 	LeadFallbacks     [][]string `json:"lead_fallbacks,omitempty"`
 	WorkerFallbacks   [][]string `json:"worker_fallbacks,omitempty"`
 	ReviewerFallbacks [][]string `json:"reviewer_fallbacks,omitempty"`
-	MaxWorkers     int      `json:"max_workers"`
-	TimeoutSeconds int      `json:"timeout_seconds"`
+	MaxWorkers        int        `json:"max_workers"`
+	TimeoutSeconds    int        `json:"timeout_seconds"`
 	// Unattended-run guardrails. Zero keeps the safe default; a negative
 	// value is rejected when the configuration loads (ValidateGuardrails).
 	// The three job-level breakers can be overridden per project

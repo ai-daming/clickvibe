@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -149,6 +150,7 @@ func (h *localHost) List(ctx context.Context) ([]protocol.Issue, error) {
 		}
 		out = append(out, mapped)
 	}
+	slices.SortStableFunc(out, func(a, b protocol.Issue) int { return a.CreatedAt.Compare(b.CreatedAt) })
 	return out, nil
 }
 
@@ -728,10 +730,11 @@ func (h *localHost) recordedPRLocked(ws gitmsg.Workspace, pr protocol.PR, phase 
 
 func localIssue(issue pm.Issue) protocol.Issue {
 	out := protocol.Issue{
-		ID:     gsprotocol.RefHash(issue.ID),
-		Title:  issue.Subject,
-		Body:   issue.Body,
-		Closed: issue.State != pm.StateOpen,
+		ID:        gsprotocol.RefHash(issue.ID),
+		CreatedAt: issue.Timestamp.UTC(),
+		Title:     issue.Subject,
+		Body:      issue.Body,
+		Closed:    issue.State != pm.StateOpen,
 	}
 	for _, label := range issue.Labels {
 		out.Labels = append(out.Labels, labelString(label))

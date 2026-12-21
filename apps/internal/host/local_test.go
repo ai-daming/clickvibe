@@ -144,6 +144,9 @@ func TestLocalIssueLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
+	if created.CreatedAt.IsZero() || !got.CreatedAt.Equal(created.CreatedAt) || !list[0].CreatedAt.Equal(created.CreatedAt) {
+		t.Fatalf("creation times: %v %v %v", created.CreatedAt, got.CreatedAt, list[0].CreatedAt)
+	}
 	if got.ID != created.ID || got.Title != created.Title {
 		t.Fatalf("Get = %+v, want %q", got, created.ID)
 	}
@@ -897,4 +900,33 @@ func mustLookup(t *testing.T, h protocol.Host, ctx context.Context, issueID, bra
 		t.Fatalf("Lookup(%s, %s): %v", issueID, branch, err)
 	}
 	return pr
+}
+
+func TestLocalIssueCreationOrder(t *testing.T) {
+	pr, dir := newLocalProject(t, nil)
+	h := openHost(t, pr, dir)
+	ctx := t.Context()
+	var ids []string
+	for _, stamp := range []string{"2025-01-02T00:00:00Z", "2025-01-01T00:00:00Z"} {
+		t.Setenv("GIT_AUTHOR_DATE", stamp)
+		t.Setenv("GIT_COMMITTER_DATE", stamp)
+		issue, err := h.Create(ctx, stamp, "body", stamp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, issue.ID)
+	}
+	items, err := h.List(ctx)
+	if err != nil || len(items) != 2 || items[0].ID != ids[1] || items[1].ID != ids[0] || !items[0].CreatedAt.Before(items[1].CreatedAt) {
+		t.Fatal(items, err)
+	}
+	t.Setenv("GIT_AUTHOR_DATE", "2025-01-03T00:00:00Z")
+	t.Setenv("GIT_COMMITTER_DATE", "2025-01-03T00:00:00Z")
+	if _, err := h.(protocol.BodyEditor).UpdateBody(ctx, items[0].ID, "edited", "changed"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := h.Get(ctx, items[0].ID)
+	if err != nil || !got.CreatedAt.Equal(items[0].CreatedAt) {
+		t.Fatal("edit changed creation time", got, err)
+	}
 }
