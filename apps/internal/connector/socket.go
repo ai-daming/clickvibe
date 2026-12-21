@@ -43,7 +43,7 @@ func socketRoutes(desk protocol.Desk, cfg Config, c SocketConfig, secret string)
 			id := sha256.Sum256([]byte(c.AppID + "\x00" + chat + "\x00" + g.Project))
 			group.DataDir = filepath.Join(cfg.DataDir, "groups", fmt.Sprintf("%x", id))
 		}
-		group.Feishu = FeishuConfig{socketChat: chat, AppID: c.AppID, AppSecret: secret, Project: g.Project, Approvers: g.Approvers}
+		group.Feishu = FeishuConfig{socketChat: chat, BaseURL: cfg.Feishu.BaseURL, AppID: c.AppID, AppSecret: secret, Project: g.Project, Approvers: g.Approvers}
 		eng, err := newEngine(desk, group)
 		if err != nil {
 			return nil, err

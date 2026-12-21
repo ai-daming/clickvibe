@@ -2,12 +2,50 @@ package connector
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+const (
+	// fsAutoUser marks auto-created topic-root conversations; they have no
+	// original Feishu proposer.
+	fsAutoUser = "auto"
+	// fsRootWindow is the safe reuse window for the saved auto-root request.
+	// Feishu only guarantees uuid dedup for one hour, so retries inside the
+	// window reuse the same uuid while beyond it only reconciliation of the
+	// original message may bind the root — never a resend.
+	fsRootWindow = 45 * time.Minute
+	// fsHistoryMaxPages bounds how many history pages one reconciliation
+	// may walk, so looking an expired request up in a busy group never
+	// runs unbounded I/O.
+	fsHistoryMaxPages = 20
+)
+
+// fsRootPending is the saved but unconfirmed auto-root request: the stable
+// dedup key of the first attempt, its exact message body (so every retry
+// and reconciliation compares the same bytes) and its start time.
+type fsRootPending struct {
+	Key     string    `json:"key"`
+	MsgType string    `json:"msg_type,omitempty"`
+	Content string    `json:"content,omitempty"`
+	First   time.Time `json:"first"`
+}
+
+// rootAttempt classifies what autoRootRequest decided about this notice's
+// chance to anchor the auto topic root.
+type rootAttempt int
+
+const (
+	rootBound   rootAttempt = iota // a root is already bound
+	rootStart                      // first attempt: body persisted, POST now
+	rootRetry                      // inside the uuid window: reuse the saved request
+	rootExpired                    // past the uuid window: reconcile only, never resend
 )
 
 // topicTargetLocked returns the original Feishu conversation bound to the
@@ -24,9 +62,13 @@ func (h *feishuHub) topicTargetLocked(project, issue string) *conversation {
 		if h.cfg.socketChat != "" && h.cfg.socketChat != conv.Chat {
 			continue
 		}
-		uid := conv.User[strings.LastIndexByte(conv.User, ':')+1:]
-		if !h.allowedUser(uid) {
-			continue
+		// Auto-created roots have no proposer: membership in the bound group
+		// (already checked above) is the permission boundary.
+		if !conv.Auto {
+			uid := conv.User[strings.LastIndexByte(conv.User, ':')+1:]
+			if !h.allowedUser(uid) {
+				continue
+			}
 		}
 		if conv.ProgressCardID != "" {
 			return conv
@@ -58,10 +100,27 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 			return
 		}
 	}
+	bound, orig := false, false
 	if conv := h.topicTargetLocked(project, issue); conv != nil {
-		root = conv.Root
+		root, bound = conv.Root, true
 	}
+	if !bound {
+		// An original Feishu topic binding for this issue stays authoritative
+		// even when the filters above rejected it (foreign chat, proposer not
+		// allowed): the issue must never get a second, auto-opened topic.
+		for _, c := range h.eng.st.st.Convs {
+			if c.Kind == "feishu" && !c.Auto && !c.Reused && c.Root != "" && c.Project == project && c.IssueID == issue {
+				orig = true
+				break
+			}
+		}
+	}
+	auto := !bound && !orig && !update && h.cfg.socketChat != "" && (c.Role == "lead" || c.Role == "server")
 	h.eng.mu.Unlock()
+	if root == "" && auto {
+		// A non-Feishu issue in a bound group: anchor one auto topic root.
+		root = h.ensureAutoRoot(project, issue, it)
+	}
 	if root == "" {
 		return
 	}
@@ -96,6 +155,176 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 		h.actions(ctx, root, c.RequestID, it)
 	}
 }
+
+// ensureAutoRoot returns the auto-created topic root for a non-Feishu issue,
+// anchoring it with at most one top-level message per issue and bound group.
+// The caller holds h.delivery.Lock. The request — stable dedup uuid and its
+// exact body — is persisted before the POST (sentinel discipline): the
+// binding is written only after the provider echoes a valid message id. The
+// saved request is cleared only when this very first attempt provably never
+// left the process (definite non-send); any outcome after the request may
+// have reached the provider — or any failure while an earlier attempt is
+// still unconfirmed — keeps the request, and a retry inside the Feishu uuid
+// validity window reuses the same uuid and body. Past that window the saved
+// request drives a reconciliation: the original message is looked up in the
+// bound chat's history and re-bound, never resent blindly.
+func (h *feishuHub) ensureAutoRoot(project, issue string, it protocol.Item) string {
+	text := "#" + issue + " " + clipRunes(strings.TrimSpace(it.Issue.Title), 200)
+	if it.Issue.URL != "" {
+		text += "\n" + it.Issue.URL
+	}
+	text += "\n🚀 已开工，本话题播报该工单的进展，群内成员可直接回复。"
+	content, _ := json.Marshal(map[string]string{"text": text})
+	conv, p, state := h.autoRootRequest(project, issue, string(content))
+	if conv == nil {
+		return ""
+	}
+	h.eng.mu.Lock()
+	if c := h.eng.st.st.Convs[conv.ID]; c != nil && c.IssueURL == "" && it.Issue.URL != "" {
+		c.IssueURL = it.Issue.URL
+	}
+	h.eng.mu.Unlock()
+	switch state {
+	case rootBound:
+		// The binding landed between the filter pass and here; the empty-key
+		// postRoot branch must never run.
+		return conv.Root
+	case rootStart, rootRetry:
+		return h.sendAutoRoot(p, conv, state == rootStart)
+	case rootExpired:
+		if p.Content == "" {
+			log.Printf("intake: feishu 自动开话题请求缺少正文，无法核对原消息，保留待查")
+			return ""
+		}
+		return h.reconcileAutoRoot(p)
+	}
+	return ""
+}
+
+// sendAutoRoot POSTs the saved auto-root request once. The caller holds
+// h.delivery.Lock.
+func (h *feishuHub) sendAutoRoot(p *fsRootPending, conv *conversation, first bool) string {
+	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
+	defer cancel()
+	id, err := h.cli.postRoot(ctx, "feishu 自动开话题", h.cfg.socketChat, p.Key, p.MsgType, p.Content)
+	if err == nil && !validFsID(id) {
+		// The provider accepted the body but the receipt is unusable: whether
+		// the topic exists is unknown.
+		err = unknownFailf("feishu 自动开话题", "服务未返回消息号")
+	}
+	if err == nil {
+		h.eng.mu.Lock()
+		if c := h.eng.st.st.Convs[conv.ID]; c != nil {
+			c.Root, c.RootPending = id, nil
+			if e := h.eng.st.save(); e != nil {
+				// The root exists with this id; the in-memory binding keeps the
+				// topic alive until the process exits.
+				log.Printf("intake: feishu 自动开话题绑定未持久化: %s", errMessage(e, h.secrets))
+			}
+		}
+		h.eng.mu.Unlock()
+		return id
+	}
+	if fsOutcomeUnknown(err) || !first {
+		// The provider may have anchored the topic — now or on an earlier
+		// attempt: keep the saved request and its uuid, never resend on a
+		// guess. Past the window reconciliation takes over.
+		log.Printf("intake: feishu 自动开话题结果未确认: %s", errMessage(err, h.secrets))
+		return ""
+	}
+	// Definite non-send of the very first attempt: the message never left
+	// the process, so the saved request clears for a fresh recovery.
+	h.eng.mu.Lock()
+	if c := h.eng.st.st.Convs[conv.ID]; c != nil {
+		c.RootPending = nil
+		if e := h.eng.st.save(); e != nil {
+			log.Printf("intake: feishu 自动开话题失败记录未持久化: %s", errMessage(e, h.secrets))
+		}
+	}
+	h.eng.mu.Unlock()
+	log.Printf("intake: feishu 自动开话题未送达: %s", errMessage(err, h.secrets))
+	return ""
+}
+
+// reconcileAutoRoot re-binds the original auto-root message after the uuid
+// window: it looks the exact saved body up in the bound chat's recent
+// history and binds the matched top-level text message. It never resends.
+// The caller holds h.delivery.Lock.
+func (h *feishuHub) reconcileAutoRoot(p *fsRootPending) string {
+	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
+	defer cancel()
+	id, err := h.cli.findChatMessage(ctx, "feishu 自动开话题核对", h.cfg.socketChat, p.Content, p.First.Add(-fsRootWindow))
+	if err != nil {
+		log.Printf("intake: feishu 自动开话题核对失败: %s", errMessage(err, h.secrets))
+		return ""
+	}
+	if id == "" {
+		log.Printf("intake: feishu 自动开话题核对未找到原消息，保留待查")
+		return ""
+	}
+	h.eng.mu.Lock()
+	bound := false
+	for _, c := range h.eng.st.st.Convs {
+		if c.Kind == "feishu" && c.Auto && c.RootPending == p {
+			c.Root, c.RootPending = id, nil
+			if e := h.eng.st.save(); e != nil {
+				log.Printf("intake: feishu 自动开话题绑定未持久化: %s", errMessage(e, h.secrets))
+			}
+			bound = true
+			break
+		}
+	}
+	h.eng.mu.Unlock()
+	if !bound {
+		return ""
+	}
+	return id
+}
+
+// autoRootRequest finds or creates the auto conversation for a non-Feishu
+// issue and returns it with the saved request for this notice and what may
+// be done with it. The caller holds h.delivery.Lock; the returned
+// conversation is only re-read by ID after the network step, outside every
+// lock.
+func (h *feishuHub) autoRootRequest(project, issue, content string) (*conversation, *fsRootPending, rootAttempt) {
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	var conv *conversation
+	for _, c := range h.eng.st.st.Convs {
+		if c.Kind == "feishu" && c.Auto && !c.Reused && c.Project == project && c.IssueID == issue && c.Chat == h.cfg.socketChat {
+			conv = c
+			break
+		}
+	}
+	if conv == nil {
+		conv = h.eng.st.newConversation("feishu", fsAutoUser, project, h.cfg.socketChat)
+		conv.Auto = true
+		conv.IssueID = issue
+	}
+	if conv.Root != "" {
+		return conv, nil, rootBound
+	}
+	now := h.eng.st.now()
+	if p := conv.RootPending; p != nil {
+		if now.Sub(p.First) > fsRootWindow || p.Content == "" {
+			// The first attempt's outcome is unknown and its uuid is past the
+			// provider's validity (or the request predates the saved body):
+			// no resend; only reconciliation may bind the original message.
+			return conv, p, rootExpired
+		}
+		return conv, p, rootRetry
+	}
+	key := "root-" + project + "-" + issue + "-" + strconv.FormatInt(now.UnixNano(), 36)
+	p := &fsRootPending{Key: key, MsgType: "text", Content: content, First: now}
+	conv.RootPending = p
+	if err := h.eng.st.save(); err != nil {
+		conv.RootPending = nil // nothing was sent; a later notice may try again
+		log.Printf("intake: feishu 自动开话题请求未持久化，首发取消: %s", errMessage(err, h.secrets))
+		return nil, nil, rootExpired
+	}
+	return conv, p, rootStart
+}
+
 func (h *feishuHub) actions(ctx context.Context, root, key string, it protocol.Item) {
 	if err := h.sendActions(ctx, root, key, it); err != nil {
 		log.Printf("飞书工单操作卡片未确认送达 %s", errMessage(err, h.secrets))

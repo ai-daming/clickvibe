@@ -262,18 +262,19 @@ func TestRecapLegacyArchiveUnknown(t *testing.T) {
 }
 
 // TestRecapDriftsOnlyPositive: the recap reads the decision record's
-// drift count back exactly — a positive count is known, zero and a
+// queue failure count back exactly — a positive count is known, zero and a
 // negative stay unknown, never a fabricated number.
 func TestRecapDriftsOnlyPositive(t *testing.T) {
 	t.Parallel()
-	two := 2
-	if got := projectRecap(nil, 2).QueueDrifts; got == nil || *got != two {
-		t.Fatalf("a positive drift count must be known, got %v", got)
+	for n := 1; n <= maxQueueDrifts; n++ {
+		if got := projectRecap(nil, n).QueueDrifts; got == nil || *got != n {
+			t.Fatalf("expected %d consecutive queue failures, got %v", n, got)
+		}
 	}
 	if got := projectRecap(nil, 0).QueueDrifts; got != nil {
-		t.Fatalf("zero drifts must stay unknown, got %v", *got)
+		t.Fatalf("zero queue failures must stay unknown, got %v", *got)
 	}
 	if got := projectRecap(nil, -1).QueueDrifts; got != nil {
-		t.Fatalf("a negative drift count must stay unknown, got %v", *got)
+		t.Fatalf("a negative queue failure count must stay unknown, got %v", *got)
 	}
 }

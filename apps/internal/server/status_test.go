@@ -285,11 +285,27 @@ func TestStatusTeamsTTLAndExpiry(t *testing.T) {
 		t.Fatalf("one active lease expected: %+v", v.Teams)
 	}
 	tm := v.Teams[0]
-	if tm.Project != "demo" || tm.Issue != "opaque" || !tm.Waiting || !tm.Started || tm.TTLSeconds != 90 {
+	if tm.Project != "demo" || tm.Issue != "opaque" || tm.Title != "work" || !tm.Waiting || !tm.Started || tm.TTLSeconds != 90 {
 		t.Fatalf("team projection wrong: %+v", tm)
 	}
 	if !strings.Contains(body, `"ttl_seconds":90`) {
 		t.Fatalf("ttl wire key missing: %s", body)
+	}
+	// The optional title is a projection of the lease's issue title with the
+	// same redaction as every other echoed field, and it stays absent when
+	// the issue carries no title.
+	claimTitle := "等待 ghp_supertokenvalue 合并"
+	s.leases.Lock()
+	s.active[j.Claim].Job.Issue.Title = claimTitle
+	s.leases.Unlock()
+	if v, body = getStatus(t, h); v.Teams[0].Title == claimTitle || strings.Contains(body, "ghp_supertokenvalue") {
+		t.Fatalf("a credential in the title must stay redacted: %+v", v.Teams[0])
+	}
+	s.leases.Lock()
+	s.active[j.Claim].Job.Issue.Title = ""
+	s.leases.Unlock()
+	if v, _ = getStatus(t, h); v.Teams[0].Title != "" {
+		t.Fatalf("an empty title must stay off the wire: %+v", v.Teams[0])
 	}
 	// A raw claim key smuggled into the lease's issue id never reaches the
 	// wire: the same redaction serves the queue and the lease views.
@@ -347,10 +363,10 @@ func TestStatusQueueStagesAndCrossProject(t *testing.T) {
 		return &laneSlot{Stage: stage, Issue: issue, Claim: claim}
 	}
 	stages := []decision{
-		{Seq: 1, Drifts: 1, Lane: slot(laneWait, "i1", jd.Claim)},
+		{Seq: 1, Lane: slot(laneWait, "i1", jd.Claim)},
 		{Seq: 2, Drifts: 2, Lane: &laneSlot{Stage: laneWait, Issue: "i2",
 			Note: "已进入合并队列：等待前序候选按序合入。", Title: "私聊 supersecretvalue8"}, Delivery: &delivery{Issue: "i2"}},
-		{Seq: 3, Lane: slot(laneVerify, "i3", "")},
+		{Seq: 3, Drifts: 1, Lane: slot(laneVerify, "i3", "")},
 		{Seq: 4, Lane: slot(laneChecks, "i4", "")},
 		{Seq: 5, Lane: slot(lanePublish, "i5", "")},
 		{Seq: 6, Lane: slot(laneWait, "i6", ""),
@@ -379,9 +395,9 @@ func TestStatusQueueStagesAndCrossProject(t *testing.T) {
 		issue, stage, note string
 		drifts             int
 	}{
-		{"i1", laneWait, "目标分支推进，等待按序重验", 1},
+		{"i1", laneWait, "目标分支推进，等待按序重验", 0},
 		{"i2", laneWait, "等待前序候选", 2},
-		{"i3", laneVerify, "队列重验进行中", 0},
+		{"i3", laneVerify, "队列重验进行中", 1},
 		{"i4", laneChecks, "等待托管 CI 结果", 0},
 		{"i5", lanePublish, "正在按序合入", 0},
 		{"i6", laneWait, "等待外部重试", 0},

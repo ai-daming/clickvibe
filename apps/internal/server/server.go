@@ -8,11 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -113,19 +116,67 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 		if !strings.HasSuffix(f.Name(), ".json") {
 			continue
 		}
+		path := filepath.Join(root, "leases", f.Name())
+		pre, e := f.Info()
+		if e != nil {
+			return nil, e
+		}
 		var l lease
-		data, e := os.ReadFile(filepath.Join(root, "leases", f.Name()))
+		data, e := os.ReadFile(path)
 		if e != nil {
 			return nil, e
 		}
 		if e = json.Unmarshal(data, &l); e != nil {
 			return nil, e
 		}
-		if pr, ok := s.projects[l.Job.Project.Name]; ok && policy(pr) == policy(l.Job.Project) && s.now().Before(l.Until) {
+		now := s.now()
+		pr, ok := s.projects[l.Job.Project.Name]
+		if ok && policy(pr) == policy(l.Job.Project) && now.Before(l.Until) {
 			s.active[l.Job.Claim] = &l
+			continue
 		}
+		reapExpiredLease(filepath.Join(root, "leases"), f.Name(), pre, &l, now, os.Remove)
 	}
 	return s, nil
+}
+
+// reapExpiredLease removes the persisted lease of a run that provably
+// expired before this process started (matching claim, project, issue,
+// past Until). Anything less certain is left in place; a failed removal
+// is reported with its cause and retried by the next start.
+func reapExpiredLease(dir, name string, pre fs.FileInfo, l *lease, now time.Time, remove func(string) error) {
+	if l.Until.IsZero() || now.Before(l.Until) {
+		return
+	}
+	claim := strings.TrimSuffix(name, ".json")
+	if l.Job.Project.Name == "" || l.Job.Issue.ID == "" || l.Job.Claim != claim || len(claim) != 48 || !claimKeyPattern.MatchString(claim) {
+		return
+	}
+	if di, e := os.Lstat(dir); e != nil || !di.Mode().IsDir() {
+		return
+	}
+	if !pre.Mode().IsRegular() {
+		return
+	}
+	path := filepath.Join(dir, name)
+	cur, e := os.Lstat(path)
+	if e != nil || !os.SameFile(pre, cur) {
+		return
+	}
+	if e := remove(path); e != nil {
+		slog.Warn("expired lease removal failed", "err", reapCause(e))
+	}
+}
+
+// reapCause reduces a removal failure to its short, safe reason: the
+// errno of a PathError, or a fixed text that carries nothing about the
+// file, its path, or the claim.
+func reapCause(e error) string {
+	var errno syscall.Errno
+	if errors.As(e, &errno) {
+		return errno.Error()
+	}
+	return "removal failed for an undisclosed reason"
 }
 
 // atomicWrite persists v through the shared tempwrite mechanism: a fresh
@@ -372,6 +423,19 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 	// sample remains visible for inspection but cannot announce activity.
 	if view.Status != "running" {
 		l.snapshot = nil
+	}
+	// A stalled list card always carries one redacted reason line: a hold
+	// state recorded without an explicit detail derives one from the
+	// authoritative admission and hold facts, never from raw errors, and a
+	// recorded detail — old holds, comment answers, delivery summaries — is
+	// re-passed through the same boundary redaction so a multiline or
+	// credential-bearing legacy detail cannot leak onto the list card.
+	if view.Status != "queue" && stalledStatus(view.Status) {
+		if x.Detail == "" {
+			x.Detail = stallDetail(s.projects[n], i, view.Status)
+		} else {
+			x.Detail = p.Diagnostic(x.Detail)
+		}
 	}
 	summary := progress(view, l.snapshot, l.observed, d.Rounds)
 	x.Progress = &summary
@@ -988,8 +1052,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			d.Hold = "cancelled"
 		}
 		d.Detail = a.Text
-		d.Drifts = 0
-		d.DriftBase = ""
+		d.resetQueueFailures()
 		d.CIFixes = 0
 		d.Wait = nil
 		laneClear(&d)
@@ -1038,6 +1101,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			// schedule, and the next failure arms a fresh chain.
 			d.Hold = "approval"
 			d.Detail = d.Delivery.Summary
+			d.resetQueueFailures()
 			d.Wait = nil
 			break
 		}
@@ -1050,14 +1114,13 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		}
 		// The round is withdrawn: keep its verifiable facts for the next
 		// claim before the delivery record goes away. A lane position goes
-		// with it, and the human decision resets the drift budget and the
+		// with it, and the human decision clears the queue failures and the
 		// CI-fix count.
 		keepRound(&d, "人工在对话中提出了新的要求，上一轮交付已退回。")
 		d.Hold = ""
 		d.Detail = ""
 		d.Delivery = nil
-		d.Drifts = 0
-		d.DriftBase = ""
+		d.resetQueueFailures()
 		d.CIFixes = 0
 		d.Wait = nil
 		laneClear(&d)

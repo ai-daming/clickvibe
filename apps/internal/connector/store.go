@@ -27,13 +27,24 @@ type confirmRecord struct {
 
 // conversation is the shared Web/Feishu intake dialogue for one proposer.
 type conversation struct {
-	ID          string                `json:"id"`
-	Kind        string                `json:"kind"` // web, development or feishu
-	User        string                `json:"user"` // web username/sid or feishu open_id
-	Project     string                `json:"project"`
-	Chat        string                `json:"chat,omitempty"` // feishu chat_id
-	Root        string                `json:"root,omitempty"` // feishu topic root message id
-	IssueID     string                `json:"issue_id,omitempty"`
+	ID      string `json:"id"`
+	Kind    string `json:"kind"` // web, development or feishu
+	User    string `json:"user"` // web username/sid or feishu open_id
+	Project string `json:"project"`
+	Chat    string `json:"chat,omitempty"` // feishu chat_id
+	Root    string `json:"root,omitempty"` // feishu topic root message id
+	IssueID string `json:"issue_id,omitempty"`
+	// Auto marks a topic root the connector created itself for a non-Feishu
+	// issue (GitHub/Web) in the bound group chat; there is no original
+	// proposer, so every allowed group member may reply and act.
+	Auto bool `json:"auto,omitempty"`
+	// RootPending is the saved but unconfirmed auto-root request: the dedup
+	// key of the first attempt with its exact message body and start time.
+	// It persists before any POST so a restart, an unknown outcome or the
+	// expired Feishu uuid window (one hour) can never produce a duplicate
+	// top-level message; past the window the saved body drives a
+	// reconciliation of the original message instead of a resend.
+	RootPending *fsRootPending        `json:"root_pending,omitempty"`
 	IssueURL    string                `json:"issue_url,omitempty"`
 	Reused      bool                  `json:"reused"`
 	Messages    []message             `json:"messages"`

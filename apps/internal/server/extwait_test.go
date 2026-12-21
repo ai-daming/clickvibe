@@ -73,10 +73,14 @@ func TestMergeReadTransientWaitsInsteadOfMarkingMergeCalled(t *testing.T) {
 	s.hosts[pr.Name] = w
 	ctx := t.Context()
 	j, r := ready(t, s)
+	seedQueueFailures(t, pr, 2, j.Base)
 	if err := s.Finish(ctx, j.Claim, r); err != nil {
 		t.Fatal(err)
 	}
 	d, _ := readDecision(ctx, pr, j.Issue.ID)
+	if d.Drifts != 2 || d.DriftBase != j.Base {
+		t.Fatalf("a transient pre-write read preserves queue failures: %+v", d)
+	}
 	if w.calls != 1 || f.merges != 0 {
 		t.Fatalf("the gate read ran once without any write: calls=%d %+v", w.calls, f)
 	}
@@ -112,8 +116,8 @@ func TestMergeReadTransientWaitsInsteadOfMarkingMergeCalled(t *testing.T) {
 		t.Fatalf("the due pass re-drives the same delivery once: calls=%d %+v", w.calls, f)
 	}
 	d, _ = readDecision(ctx, pr, j.Issue.ID)
-	if d.Wait != nil {
-		t.Fatalf("a completed delivery clears the wait: %+v", d.Wait)
+	if d.Wait != nil || d.Drifts != 0 || d.DriftBase != "" {
+		t.Fatalf("a completed delivery clears the wait and queue failures: %+v", d)
 	}
 }
 

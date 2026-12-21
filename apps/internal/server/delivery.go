@@ -248,7 +248,7 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 		feedback := p.FeedbackDigest(humanFeedback(comments))
 		d.Rounds = appendRound(d.Rounds, r.Review)
 		defer s.release(key, i, &d)
-		return s.parkCandidate(ctx, pr, i, &d, j, r, base, feedback)
+		return s.parkCandidate(ctx, pr, i, &d, j, r, feedback)
 	}
 	needsApproval, e := protected(ctx, pr, base, r.Head)
 	if e != nil {
@@ -856,10 +856,7 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 			// to the exact candidate, bounded and redacted — before the
 			// round returns to the Lead with its own independent fix budget.
 			// Every failed job the gate judged fills a failed or partial
-			// diagnosis, deduplicated. A queue-derived delivery failed its
-			// re-verification on its own baseline — the drift the park
-			// already charged stands, never spent twice by the same failure;
-			// the CI-fix budget alone bounds the loop.
+			// diagnosis, deduplicated. Only the CI-fix counter applies.
 			diag := s.ciDiag(ctx, h, x, failedJobsFromErr(writeErr), Safe(writeErr))
 			return s.returnCIFailed(ctx, pr, i, d, diag, Safe(writeErr))
 		}
@@ -930,12 +927,12 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	if d.Wait != nil && d.Wait.Kind != "merge" && d.Wait.Kind != "close" {
 		d.Wait.Progress = true
 	}
-	// A confirmed merge resolves the drift budget and the CI-fix count.
+	// A confirmed merge clears both queue failures and CI fixes.
 	// The wait chain — if one is still armed from the merge stage's lost
 	// reads — keeps accumulating through the post-merge reads: a fresh
 	// failure of the same stage counts, it never restarts at one. The
 	// chain ends when the delivery does.
-	d.Drifts = 0
+	d.resetQueueFailures()
 	d.CIFixes = 0
 	if d.Partial != "" {
 		laneClear(d)
