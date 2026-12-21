@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"html"
 	"net/http"
 	"strings"
 	"testing"
@@ -156,10 +157,12 @@ func TestConsoleAssetsServed(t *testing.T) {
 
 // The console footer shows the deployed build version injected at build time
 // (Issue #648): the served page must carry the buildinfo value and never the
-// raw placeholder.
+// raw placeholder. A git tag may legally contain HTML-special characters
+// (`<`, `>`, `&`, quotes), so the version must be rendered as escaped plain
+// text, never as raw markup.
 func TestConsoleFooterShowsDeployedVersion(t *testing.T) {
 	orig := buildinfo.Version
-	buildinfo.Version = "v9.9.9-test"
+	buildinfo.Version = "v9.9.9-rc.1<&>\"'&src=x"
 	t.Cleanup(func() { buildinfo.Version = orig })
 	srv := newTestServer(t, nil, "")
 	c := newClient(t, srv)
@@ -171,7 +174,11 @@ func TestConsoleFooterShowsDeployedVersion(t *testing.T) {
 	if strings.Contains(s, versionPlaceholder) {
 		t.Fatal("served console must not contain the raw version placeholder")
 	}
-	if !strings.Contains(s, `id="cv-version">`+buildinfo.Version) {
-		t.Fatalf("footer must show the deployed version %q", buildinfo.Version)
+	if strings.Contains(s, buildinfo.Version) {
+		t.Fatal("served console must not embed the raw version value as HTML")
+	}
+	want := `id="cv-version">` + html.EscapeString(buildinfo.Version)
+	if !strings.Contains(s, want) {
+		t.Fatalf("footer must show the escaped version text %q", want)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"html"
 	"io"
 	"mime"
 	"net/http"
@@ -147,7 +148,7 @@ func (h *Handler) console(w http.ResponseWriter, r *http.Request) {
 	// The footer shows the deployed version: the same build-time identifier
 	// injected into every binary by apps/build.sh (git describe), so the page
 	// always matches the running build.
-	w.Write(bytes.Replace(consoleHTML, []byte(versionPlaceholder), []byte(buildinfo.Version), 1))
+	w.Write(bytes.Replace(consoleHTML, []byte(versionPlaceholder), []byte(html.EscapeString(buildinfo.Version)), 1))
 }
 
 // asset serves one embedded console asset. The console hot-upgrades with the
