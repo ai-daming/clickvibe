@@ -147,7 +147,11 @@ type Request struct {
 	Pending     *Draft
 	NextVersion int
 	Confirm     bool
-	Ack         []string
+	// Start marks an explicit "开始开发" button click by the original
+	// proposer on the current round; it replaces the natural-language
+	// authorization re-check for this one create request.
+	Start bool `json:"start,omitempty"`
+	Ack   []string
 }
 type Response struct {
 	Question string
@@ -156,6 +160,10 @@ type Response struct {
 	Files    []Attachment
 	Content  [][]byte
 	Conflict string
+	// Ready marks a converged discussion: the scope is clear with no
+	// blocking ambiguity and no draft was produced, so the channel may
+	// offer the current round's "开始开发" button.
+	Ready bool `json:"ready,omitempty"`
 }
 
 func ValidURL(raw string) bool {

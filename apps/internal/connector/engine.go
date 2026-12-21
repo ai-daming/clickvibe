@@ -32,6 +32,11 @@ type Turn struct {
 	Draft          *DraftView     `json:"draft,omitempty"`
 	Item           *protocol.Item `json:"item,omitempty"`
 	Reply          string         `json:"reply"`
+	// ReadyToDevelop carries this round's convergence marker; DevRound is
+	// the matching one-round button token. Empty DevRound means there is
+	// no valid「开始开发」button right now.
+	ReadyToDevelop bool   `json:"ready_to_develop,omitempty"`
+	DevRound       string `json:"dev_round,omitempty"`
 }
 
 // ConvView is an owner-readable snapshot of a conversation.
@@ -48,7 +53,10 @@ type ConvView struct {
 	Messages   []message             `json:"messages"`
 	Drafts     []draft               `json:"drafts"`
 	Confirms   map[int]confirmRecord `json:"confirms"`
-	UpdatedAt  time.Time             `json:"updated_at"`
+	// DevRound exposes the still-valid start-development token; empty means
+	// the channel must not render the button (new message or restart).
+	DevRound  string    `json:"dev_round,omitempty"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // Engine is the Server-side Web/Feishu conversation router.
@@ -353,6 +361,7 @@ func convView(c *conversation) *ConvView {
 	for k, r := range c.Confirms {
 		v.Confirms[k] = r
 	}
+	v.DevRound = c.DevRound
 	return v
 }
 
