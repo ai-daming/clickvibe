@@ -1,0 +1,744 @@
+package intake
+
+import (
+	"archive/zip"
+	"bytes"
+	"compress/zlib"
+	"encoding/json"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/ai-daming/clickvibe/apps/internal/dialog"
+	"golang.org/x/net/html"
+)
+
+// Bounded, passive reading of document attachments for the cv_material tool.
+// Parsing never executes content, never writes, and fails one document alone.
+
+const (
+	maxDocOutput   = 64 << 10 // matches the plain-text ceiling in material_tools.go
+	maxDocScan     = 16 << 20 // cap on decompressed/decoded bytes we will walk
+	maxDocLines    = 200      // default number of lines/paragraphs per read
+	maxDocLinesMax = 2000     // hard ceiling for one read
+	maxDocCells    = 500      // cells walked when reading a sheet without a cell anchor
+)
+
+// DocLoc locates a bounded region inside a document. All fields are optional;
+// an empty DocLoc means "read the beginning within bounds".
+type DocLoc struct {
+	Page      int    `json:"page,omitempty"`      // 1-based page (PDF)
+	Paragraph int    `json:"paragraph,omitempty"` // 1-based paragraph/line inside page or document
+	Sheet     string `json:"sheet,omitempty"`     // sheet name or 1-based index (xlsx)
+	Cell      string `json:"cell,omitempty"`      // e.g. "B3" (xlsx, csv)
+	Line      int    `json:"line,omitempty"`      // 1-based line (text, log, markdown, html)
+	Count     int    `json:"count,omitempty"`     // lines/paragraphs to read from the anchor
+}
+
+// ParseDocLoc validates a raw cv_material "loc" argument.
+func ParseDocLoc(raw []byte) (DocLoc, error) {
+	var loc DocLoc
+	if len(raw) == 0 {
+		return loc, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&loc); err != nil {
+		return DocLoc{}, errors.New("定位参数无效")
+	}
+	if loc.Page < 0 || loc.Paragraph < 0 || loc.Line < 0 || loc.Count < 0 {
+		return DocLoc{}, errors.New("定位参数无效")
+	}
+	if loc.Count > maxDocLinesMax {
+		return DocLoc{}, fmt.Errorf("单次读取不超过 %d 行/段", maxDocLinesMax)
+	}
+	if loc.Cell != "" && !validCellRef(loc.Cell) {
+		return DocLoc{}, errors.New("单元格定位无效，需形如 B3")
+	}
+	return loc, nil
+}
+
+func validCellRef(cell string) bool {
+	m := cellRefRe.FindStringSubmatch(cell)
+	return m != nil && m[2] != "0"
+}
+
+var cellRefRe = regexp.MustCompile(`^([A-Za-z]{1,3})([0-9]{1,7})$`)
+
+// ReadDocument returns bounded text extracted from a document attachment,
+// followed by a one-line coverage note (what was read, what was not).
+func ReadDocument(a dialog.Attachment, loc DocLoc) (string, error) {
+	data := a.Data
+	if data == nil {
+		return "", errors.New("附件内容不可用")
+	}
+	// Detect the real format by signature, not by extension: a wrong
+	// extension must not block reading a well-formed document.
+	switch {
+	case bytes.HasPrefix(data, []byte("%PDF")):
+		return readPDF(a.Name, data, loc)
+	case bytes.HasPrefix(data, []byte("PK\x03\x04")):
+		return readOffice(a.Name, data, loc)
+	default:
+		if isCSV(a.Name, a.ContentType) {
+			return readCSV(a.Name, data, loc)
+		}
+		if isHTML(a.Name, a.ContentType) {
+			return readHTML(a.Name, data, loc.Line, loc.Count)
+		}
+		if bytes.IndexByte(data, 0) >= 0 {
+			return "", fmt.Errorf("%s 不是可解析的文档格式，未能读取任何内容", a.Name)
+		}
+		return readLines(a.Name, string(data), loc.Line, loc.Count)
+	}
+}
+
+func isCSV(name, ct string) bool {
+	switch strings.ToLower(ct) {
+	case "text/csv", "application/csv":
+		return true
+	}
+	lower := strings.ToLower(name)
+	return strings.HasSuffix(lower, ".csv") || strings.HasSuffix(lower, ".tsv")
+}
+
+func isHTML(name, ct string) bool {
+	switch strings.ToLower(ct) {
+	case "text/html", "application/xhtml+xml":
+		return true
+	}
+	lower := strings.ToLower(name)
+	return strings.HasSuffix(lower, ".html") || strings.HasSuffix(lower, ".htm")
+}
+
+// coverage renders the trailing note required for bounded reads.
+func coverage(read, total string) string {
+	return fmt.Sprintf("\n（已读%s，共 %s；其余未读）", read, total)
+}
+
+// anchorRange resolves an optional 1-based anchor and count against a total,
+// returning start (1-based) and the clamped number of items to read.
+func anchorRange(anchor, count, total int) (start, n int) {
+	if anchor <= 0 {
+		anchor = 1
+	}
+	if anchor > total {
+		anchor = total
+	}
+	if count <= 0 {
+		count = maxDocLines
+	}
+	n = count
+	if anchor-1+n > total {
+		n = total - anchor + 1
+	}
+	return anchor, n
+}
+
+// boundedLines joins lines under the output ceiling and marks the unread tail.
+func boundedLines(lines []string) string {
+	var b strings.Builder
+	used := 0
+	for i, l := range lines {
+		l = strings.TrimRight(l, "\r")
+		if i > 0 {
+			b.WriteByte('\n')
+			used++
+		}
+		if used+len(l) > maxDocOutput {
+			b.WriteString("（输出已达上限，此后内容未读）")
+			break
+		}
+		b.WriteString(l)
+		used += len(l)
+	}
+	return b.String()
+}
+
+// ---- line-based reading: text, logs, markdown, and rendered HTML ----
+
+func readLines(name, text string, line, count int) (string, error) {
+	lines := strings.Split(text, "\n")
+	start, n := anchorRange(line, count, len(lines))
+	out := boundedLines(lines[start-1 : start-1+n])
+	return out + coverage(fmt.Sprintf("第 %d–%d 行", start, start+n-1), fmt.Sprintf("%d 行", len(lines))), nil
+}
+
+// readHTML strips tags (keeping script/style contents out) and reads the
+// visible text by line, so "visible content" can be revisited later.
+func readHTML(name string, data []byte, line, count int) (string, error) {
+	if len(data) > maxDocScan {
+		data = data[:maxDocScan]
+	}
+	var text strings.Builder
+	var skipped bool
+	tok := html.NewTokenizer(bytes.NewReader(data))
+	for {
+		switch tok.Next() {
+		case html.ErrorToken:
+			return readLines(name, text.String(), line, count)
+		case html.TextToken:
+			if !skipped {
+				text.Write(bytes.TrimSpace(tok.Text()))
+				text.WriteByte('\n')
+			}
+		case html.StartTagToken:
+			if n, _ := tok.TagName(); string(n) == "script" || string(n) == "style" {
+				skipped = true
+			} else if !skipped {
+				text.WriteByte('\n')
+			}
+		case html.EndTagToken:
+			if n, _ := tok.TagName(); string(n) == "script" || string(n) == "style" {
+				skipped = false
+			}
+		}
+	}
+}
+
+// ---- Word (.docx): paragraphs from word/document.xml ----
+
+func readDocx(name string, data []byte, para, count int) (string, error) {
+	xmlData, err := zipEntry(data, "word/document.xml")
+	if err != nil {
+		return "", err
+	}
+	paras, err := docxParagraphs(xmlData)
+	if err != nil {
+		return "", fmt.Errorf("%s 的 Word 内容无法解析", name)
+	}
+	if len(paras) == 0 {
+		return "", fmt.Errorf("%s 的 Word 内容没有可提取的段落", name)
+	}
+	start, n := anchorRange(para, count, len(paras))
+	out := boundedLines(paras[start-1 : start-1+n])
+	return out + coverage(fmt.Sprintf("第 %d–%d 段", start, start+n-1), fmt.Sprintf("%d 段", len(paras))), nil
+}
+
+func docxParagraphs(xmlData []byte) ([]string, error) {
+	dec := xml.NewDecoder(io.LimitReader(bytes.NewReader(xmlData), maxDocScan))
+	dec.Strict = false
+	var paras []string
+	var cur strings.Builder
+	inP := false
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return paras, err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			switch t.Name.Local {
+			case "p":
+				inP = true
+				cur.Reset()
+			case "t":
+				var s string
+				if dec.DecodeElement(&s, &t) == nil {
+					cur.WriteString(s)
+				}
+			case "tab":
+				if inP {
+					cur.WriteString("\t")
+				}
+			}
+		case xml.EndElement:
+			if t.Name.Local == "p" && inP {
+				paras = append(paras, cur.String())
+				inP = false
+				if len(paras) > maxDocLinesMax*4 {
+					return paras, nil
+				}
+			}
+		}
+	}
+	return paras, nil
+}
+
+// ---- xlsx: shared strings + worksheet cells ----
+
+type xlsxSheet struct{ Name, Path string }
+
+type xlsxDoc struct {
+	zr     *zip.Reader
+	shared []string
+	sheets []xlsxSheet
+}
+
+func readXlsx(name string, data []byte, loc DocLoc) (string, error) {
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return "", fmt.Errorf("%s 文件受损，表格内容无法解析", name)
+	}
+	d := &xlsxDoc{zr: zr}
+	for _, f := range zr.File {
+		if f.Name == "xl/sharedStrings.xml" {
+			if b, err := zipRead(f); err == nil {
+				d.shared = parseSharedStrings(b)
+			}
+		}
+		if f.Name == "xl/workbook.xml" {
+			if b, err := zipRead(f); err == nil {
+				d.sheets = parseWorkbook(b)
+			}
+		}
+	}
+	if d.sheets == nil {
+		// Fall back to positional sheet names when workbook.xml is absent.
+		for _, f := range zr.File {
+			if strings.HasPrefix(f.Name, "xl/worksheets/sheet") {
+				d.sheets = append(d.sheets, xlsxSheet{Name: strings.TrimPrefix(f.Name, "xl/worksheets/"), Path: f.Name})
+			}
+		}
+	}
+	if len(d.sheets) == 0 {
+		return "", fmt.Errorf("%s 中没有工作表，表格内容无法解析", name)
+	}
+	sheet := d.sheet(loc.Sheet)
+	if sheet == nil {
+		return "", fmt.Errorf("找不到工作表 %q，%s 共有 %d 个工作表", loc.Sheet, name, len(d.sheets))
+	}
+	sheetXML, err := d.sheetXML(sheet)
+	if err != nil {
+		return "", fmt.Errorf("%s 的工作表 %q 内容无法解析", name, sheet.Name)
+	}
+	if loc.Cell != "" {
+		if v, found := cellValue(sheetXML, d, loc.Cell); found {
+			return fmt.Sprintf("%s!%s = %s", sheet.Name, strings.ToUpper(loc.Cell), v), nil
+		}
+		return "", fmt.Errorf("工作表 %q 中没有单元格 %s 的值", sheet.Name, strings.ToUpper(loc.Cell))
+	}
+	rows := sheetRows(sheetXML, d)
+	if len(rows) == 0 {
+		return "", fmt.Errorf("工作表 %q 没有可提取的行", sheet.Name)
+	}
+	start, n := anchorRange(loc.Line, loc.Count, len(rows))
+	out := boundedLines(rows[start-1 : start-1+n])
+	return out + coverage(fmt.Sprintf("%s 第 %d–%d 行", sheet.Name, start, start+n-1), fmt.Sprintf("%s 共 %d 行", sheet.Name, len(rows))), nil
+}
+
+func (d *xlsxDoc) sheet(ref string) *xlsxSheet {
+	for i := range d.sheets {
+		s := &d.sheets[i]
+		if ref == "" || s.Name == ref || strconv.Itoa(i+1) == ref {
+			return s
+		}
+	}
+	return nil
+}
+
+func (d *xlsxDoc) sheetXML(s *xlsxSheet) ([]byte, error) {
+	for _, f := range d.zr.File {
+		if f.Name == s.Path {
+			return zipRead(f)
+		}
+	}
+	// Sheet ids may not match file order; fall back to position in the
+	// worksheets/ directory listing.
+	n := 0
+	fmt.Sscanf(s.Path, "xl/worksheets/sheet%d.xml", &n)
+	idx := 0
+	for _, f := range d.zr.File {
+		if strings.HasPrefix(f.Name, "xl/worksheets/sheet") {
+			idx++
+			if idx == n {
+				return zipRead(f)
+			}
+		}
+	}
+	return nil, io.ErrUnexpectedEOF
+}
+
+func zipRead(f *zip.File) ([]byte, error) {
+	rc, err := f.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	return io.ReadAll(io.LimitReader(rc, maxDocScan))
+}
+
+func zipEntry(data []byte, name string) ([]byte, error) {
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return nil, errors.New("文件受损，压缩容器无法解析")
+	}
+	for _, f := range zr.File {
+		if f.Name == name {
+			return zipRead(f)
+		}
+	}
+	return nil, fmt.Errorf("压缩容器缺少 %s", name)
+}
+
+type xlsxCell struct {
+	R string `xml:"r,attr"`
+	T string `xml:"t,attr"`
+	V string `xml:"v"`
+}
+
+type xlsxRow struct {
+	C []xlsxCell `xml:"c"`
+}
+
+type xlsxSheetData struct {
+	Row []xlsxRow `xml:"sheetData>row"`
+}
+
+func parseSharedStrings(data []byte) []string {
+	var v struct {
+		Si []struct {
+			T string `xml:"t"`
+		} `xml:"si"`
+	}
+	if xml.Unmarshal(data, &v) != nil {
+		return nil
+	}
+	out := make([]string, len(v.Si))
+	for i, s := range v.Si {
+		out[i] = s.T
+	}
+	return out
+}
+
+func parseWorkbook(data []byte) []xlsxSheet {
+	var v struct {
+		Sheets []struct {
+			Name    string `xml:"name,attr"`
+			SheetID int    `xml:"sheetId,attr"`
+		} `xml:"sheets>sheet"`
+	}
+	if xml.Unmarshal(data, &v) != nil {
+		return nil
+	}
+	out := make([]xlsxSheet, 0, len(v.Sheets))
+	for _, s := range v.Sheets {
+		out = append(out, xlsxSheet{Name: s.Name, Path: fmt.Sprintf("xl/worksheets/sheet%d.xml", s.SheetID)})
+	}
+	return out
+}
+
+func parseSheet(data []byte) (*xlsxSheetData, error) {
+	var sd xlsxSheetData
+	if err := xml.Unmarshal(data, &sd); err != nil {
+		return nil, err
+	}
+	return &sd, nil
+}
+
+func cellValue(sheetXML []byte, d *xlsxDoc, ref string) (string, bool) {
+	sd, err := parseSheet(sheetXML)
+	if err != nil {
+		return "", false
+	}
+	want := strings.ToUpper(ref)
+	for _, r := range sd.Row {
+		for _, c := range r.C {
+			if strings.EqualFold(c.R, want) {
+				return d.resolve(c.T, c.V), true
+			}
+		}
+	}
+	return "", false
+}
+
+func sheetRows(sheetXML []byte, d *xlsxDoc) []string {
+	sd, err := parseSheet(sheetXML)
+	if err != nil {
+		return nil
+	}
+	var rows []string
+	walked := 0
+	for _, r := range sd.Row {
+		var b strings.Builder
+		for _, c := range r.C {
+			v := d.resolve(c.T, c.V)
+			if v != "" {
+				if b.Len() > 0 {
+					b.WriteByte('\t')
+				}
+				b.WriteString(v)
+			}
+			walked++
+			if walked > maxDocCells {
+				return rows
+			}
+		}
+		rows = append(rows, b.String())
+	}
+	return rows
+}
+
+func (d *xlsxDoc) resolve(t, v string) string {
+	if t == "s" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 && n < len(d.shared) {
+			return d.shared[n]
+		}
+		return ""
+	}
+	return v
+}
+
+// ---- csv/tsv ----
+
+func readCSV(name string, data []byte, loc DocLoc) (string, error) {
+	text := strings.TrimPrefix(string(data), "\ufeff")
+	rows := strings.Split(text, "\n")
+	if loc.Cell != "" {
+		m := cellRefRe.FindStringSubmatch(loc.Cell)
+		col := colIndex(m[1])
+		rowNum := atoi(m[2])
+		if rowNum < 1 || rowNum > len(rows) {
+			return "", fmt.Errorf("%s 没有第 %d 行，共 %d 行", name, rowNum, len(rows))
+		}
+		cols := splitCSVRow(rows[rowNum-1])
+		if col < 1 || col > len(cols) {
+			return "", fmt.Errorf("%s 第 %d 行没有第 %d 列，共 %d 列", name, rowNum, col, len(cols))
+		}
+		return fmt.Sprintf("%s!%s = %s", sheetLabel(loc.Sheet, name), strings.ToUpper(loc.Cell), cols[col-1]), nil
+	}
+	start, n := anchorRange(loc.Line, loc.Count, len(rows))
+	out := boundedLines(rows[start-1 : start-1+n])
+	return out + coverage(fmt.Sprintf("第 %d–%d 行", start, start+n-1), fmt.Sprintf("%d 行", len(rows))), nil
+}
+
+func sheetLabel(sheet, name string) string {
+	if sheet != "" {
+		return sheet
+	}
+	return strings.TrimSuffix(name, ".csv")
+}
+
+func colIndex(letters string) int {
+	n := 0
+	for _, r := range strings.ToUpper(letters) {
+		n = n*26 + int(r-'A') + 1
+	}
+	return n
+}
+
+func atoi(s string) int { n, _ := strconv.Atoi(s); return n }
+
+func splitCSVRow(line string) []string {
+	line = strings.TrimSuffix(line, "\r")
+	var cols []string
+	var cur strings.Builder
+	inQ := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case inQ && c == '"':
+			if i+1 < len(line) && line[i+1] == '"' {
+				cur.WriteByte('"')
+				i++
+			} else {
+				inQ = false
+			}
+		case c == '"' && cur.Len() == 0:
+			inQ = true
+		case c == ',' && !inQ:
+			cols = append(cols, cur.String())
+			cur.Reset()
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	return append(cols, cur.String())
+}
+
+// ---- PDF: bounded extraction of literal text from content streams ----
+
+type pdfText struct {
+	Page  int
+	Lines []string
+}
+
+func readPDF(name string, data []byte, loc DocLoc) (string, error) {
+	pages, truncated := pdfPages(data)
+	if len(pages) == 0 {
+		return "", fmt.Errorf("%s 未能提取任何文本（可能已加密或为扫描件），未读全部页", name)
+	}
+	total := fmt.Sprintf("%d 页", len(pages))
+	if truncated {
+		total += "（部分页超出解析上限，未读）"
+	}
+	if loc.Page > len(pages) {
+		return "", fmt.Errorf("%s 共提取 %d 页，没有第 %d 页", name, len(pages), loc.Page)
+	}
+	if loc.Page > 0 {
+		lines := pages[loc.Page-1].Lines
+		start, n := anchorRange(loc.Paragraph, loc.Count, len(lines))
+		out := boundedLines(lines[start-1 : start-1+n])
+		return out + coverage(fmt.Sprintf("第 %d 页第 %d–%d 行", loc.Page, start, start+n-1), total), nil
+	}
+	var lines []string
+	for _, p := range pages {
+		lines = append(lines, p.Lines...)
+	}
+	start, n := anchorRange(loc.Paragraph, loc.Count, len(lines))
+	out := boundedLines(lines[start-1 : start-1+n])
+	return out + coverage(fmt.Sprintf("全文第 %d–%d 行", start, start+n-1), total), nil
+}
+
+var pdfStreamRe = regexp.MustCompile(`(?s)stream\r?\n?(.*?)endstream`)
+
+func pdfPages(data []byte) (pages []pdfText, truncated bool) {
+	walked := 0
+	for _, m := range pdfStreamRe.FindAllSubmatchIndex(data, -1) {
+		raw := data[m[2]:m[3]]
+		content := raw
+		if !looksTextOps(raw) {
+			zr, err := zlib.NewReader(bytes.NewReader(raw))
+			if err != nil {
+				continue
+			}
+			if b, err := io.ReadAll(io.LimitReader(zr, maxDocScan)); err == nil && looksTextOps(b) {
+				content = b
+			}
+		}
+		if !looksTextOps(content) {
+			continue
+		}
+		if walked+len(content) > maxDocScan {
+			truncated = true
+			break
+		}
+		walked += len(content)
+		pages = append(pages, pdfText{Page: len(pages) + 1, Lines: pdfTextLines(content)})
+	}
+	return pages, truncated
+}
+
+func looksTextOps(b []byte) bool {
+	return bytes.Contains(b, []byte("Tj")) || bytes.Contains(b, []byte("TJ"))
+}
+
+// pdfTextLines walks the content stream in order: each shown string appends to
+// the current line, and each line-break operator (T*, Td, TD, ET) ends it. The
+// result is an approximation of visible lines, not typeset layout.
+type pdfEvent struct {
+	at  int
+	str string
+	brk bool
+}
+
+func pdfTextLines(content []byte) []string {
+	var events []pdfEvent
+	for _, m := range pdfStrRe.FindAllSubmatchIndex(content, -1) {
+		events = append(events, pdfEvent{at: m[0], str: pdfUnescape(content[m[0]:m[1]])})
+	}
+	for _, re := range []*regexp.Regexp{pdfTStarRe, pdfTdRe, pdfETRe} {
+		for _, m := range re.FindAllIndex(content, -1) {
+			events = append(events, pdfEvent{at: m[0], brk: true})
+		}
+	}
+	sortEvents(events)
+	var lines []string
+	var cur strings.Builder
+	for _, e := range events {
+		if e.brk {
+			if cur.Len() > 0 {
+				lines = append(lines, cur.String())
+				cur.Reset()
+			}
+			continue
+		}
+		cur.WriteString(e.str)
+	}
+	if cur.Len() > 0 {
+		lines = append(lines, cur.String())
+	}
+	return lines
+}
+
+func sortEvents(events []pdfEvent) {
+	for i := 1; i < len(events); i++ {
+		for j := i; j > 0 && events[j].at < events[j-1].at; j-- {
+			events[j], events[j-1] = events[j-1], events[j]
+		}
+	}
+}
+
+var (
+	pdfStrRe   = regexp.MustCompile(`\((?:\\.|[^\\()])*\)|<[0-9A-Fa-f\s]*>`)
+	pdfTStarRe = regexp.MustCompile(`T\*`)
+	pdfTdRe    = regexp.MustCompile(`(?m)(?:^|[\s\)])T[dD]`)
+	pdfETRe    = regexp.MustCompile(`(?m)(?:^|[\s\)])ET`)
+)
+
+func pdfUnescape(tok []byte) string {
+	if tok[0] == '<' {
+		hexed := regexp.MustCompile(`[0-9A-Fa-f]{2}`).FindAllString(string(tok[1:bytes.LastIndexByte(tok, '>')]), -1)
+		out := make([]byte, 0, len(hexed))
+		for _, h := range hexed {
+			v, _ := strconv.ParseUint(h, 16, 8)
+			out = append(out, byte(v))
+		}
+		return strings.TrimRight(string(out), "\x00")
+	}
+	s := string(tok[1 : len(tok)-1])
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' || i+1 >= len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+		i++
+		switch s[i] {
+		case 'n':
+			b.WriteByte('\n')
+		case 'r':
+			b.WriteByte('\r')
+		case 't':
+			b.WriteByte('\t')
+		case 'b', 'f':
+		default:
+			if s[i] >= '0' && s[i] <= '7' {
+				v := int(s[i] - '0')
+				for j := 0; j < 2 && i+1 < len(s) && s[i+1] >= '0' && s[i+1] <= '7'; j++ {
+					i++
+					v = v*8 + int(s[i]-'0')
+				}
+				if v < 256 {
+					b.WriteByte(byte(v))
+				}
+			} else {
+				b.WriteByte(s[i])
+			}
+		}
+	}
+	return b.String()
+}
+
+// readOffice dispatches zip containers to Word or spreadsheet reading by
+// content layout, so a mislabeled extension still reads correctly.
+func readOffice(name string, data []byte, loc DocLoc) (string, error) {
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return "", fmt.Errorf("%s 文件受损，压缩容器无法解析", name)
+	}
+	hasDocx, hasXlsx := false, false
+	for _, f := range zr.File {
+		switch {
+		case f.Name == "word/document.xml":
+			hasDocx = true
+		case f.Name == "xl/workbook.xml" || f.Name == "xl/sharedStrings.xml" || strings.HasPrefix(f.Name, "xl/worksheets/"):
+			hasXlsx = true
+		}
+	}
+	switch {
+	case hasDocx:
+		return readDocx(name, data, loc.Paragraph, loc.Count)
+	case hasXlsx:
+		return readXlsx(name, data, loc)
+	default:
+		return "", fmt.Errorf("%s 的压缩容器中没有可解析的文档结构", name)
+	}
+}
