@@ -1,18 +1,23 @@
 package server
 
-// #599 artifact retention. Every archived output lives under its content
-// digest in the issue's artifact directory; the digest's category comes
-// only from the managed relative path an artifact event recorded — never
+// #599/#640 artifact retention. Every archived output lives under its
+// content digest in the issue's artifact directory; the digest's category
+// comes from the managed relative path an artifact event recorded — never
 // from an extension, a file mtime or a missing reference. Members publish
 // temporary material under temporary/, tests/ or screenshots/ (kept 30
-// days past the issue's confirmed end) and formal acceptance or delivery
-// material under acceptance/ or delivery/ (kept 180 days). Anything
-// without such a managed path — every legacy top-level file, every
-// unreferenced file — is conservatively kept forever. A digest referenced
-// by several paths follows the longest retention among its references,
-// so one expired screenshot reference can never reclaim a delivery's
-// content of the same digest. Important results can be marked for
-// explicit long-term keep through the authenticated keep action.
+// days past the issue's confirmed end) and candidate acceptance or
+// delivery material under acceptance/ or delivery/ (compressed at 30
+// days, kept 180 days). A candidate path alone is not adoption: a digest
+// actually referenced by a formal review, delivery evidence, human
+// decision or incident record — or published as a user original — stays
+// permanently readable, and an explicit pin keeps the same long-term
+// protection. Anything without a managed path — every legacy top-level
+// file, every unreferenced file — is conservatively kept forever. A digest
+// referenced by several paths follows the longest retention among its
+// references, so one expired screenshot reference can never reclaim a
+// delivery's content of the same digest. Preview and execution share one
+// planner; execution records actual released bytes and reconciles an
+// interrupted batch against disk after a restart.
 //
 // Reclaim order is verify-first: a formal artifact is compressed, the
 // compressed copy is atomically staged and read back — full decompression
@@ -33,7 +38,6 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -396,8 +400,25 @@ func (s *Server) artifactStatus(project, issue, digest string) string {
 // explicit long-term keep marker, so the keep decision can never hide
 // what physically holds on disk.
 func artifactContentStatus(adir, digest string) string {
-	if info, err := os.Lstat(filepath.Join(adir, digest)); err == nil && info.Mode().IsRegular() {
-		return "online"
+	if info, err := os.Lstat(filepath.Join(adir, digest)); err == nil {
+		if info.Mode().IsRegular() {
+			return "online"
+		}
+		// A planted link or special file is a damaged entry, never missing
+		// and never followed as content.
+		return "corrupt"
+	}
+	// A streamed original lives as a manifest-and-segments directory named
+	// by the same digest; it is online while its manifest and segments are
+	// present and regular, corrupt otherwise (never silently missing).
+	if info, err := os.Lstat(filepath.Join(adir, p.OriginalsRoot, digest)); err == nil {
+		if !info.IsDir() {
+			return "corrupt"
+		}
+		if originalStatus(adir, digest) == "online" {
+			return "online"
+		}
+		return "corrupt"
 	}
 	// A directory that is a link or a special file is a damaged archive:
 	// never read through it, never call it another state.
@@ -503,55 +524,11 @@ func artifactCategory(rel string) (string, time.Duration) {
 // recorded relative paths. A malformed online artifact event is an error:
 // a half-written reference must never enable a reclaim.
 func (s *Server) artifactRefs(project, issue string, a *issueArchive) (map[string][]string, error) {
-	refs := map[string][]string{}
-	add := func(e p.Event) error {
-		if e.Kind != "artifact" {
-			return nil
-		}
-		if len(e.To) != 64 || e.Text == "" {
-			return fmt.Errorf("artifact event %s has no digest or path", e.ID)
-		}
-		if _, err := hex.DecodeString(e.To); err != nil {
-			return fmt.Errorf("artifact event %s has a malformed digest", e.ID)
-		}
-		for _, r := range refs[e.To] {
-			if r == filepath.ToSlash(e.Text) {
-				return nil
-			}
-		}
-		refs[e.To] = append(refs[e.To], filepath.ToSlash(e.Text))
-		return nil
-	}
-	for _, e := range a.Events {
-		if err := add(e); err != nil {
-			return nil, err
-		}
-	}
-	dir := s.logdir(project, issue)
-	files, err := os.ReadDir(dir)
-	if os.IsNotExist(err) {
-		return refs, nil
-	}
+	st, err := s.collectArtifactRefState(project, issue, a, nil)
 	if err != nil {
 		return nil, err
 	}
-	for _, f := range files {
-		if !strings.HasSuffix(f.Name(), ".json") {
-			continue
-		}
-		b, err := os.ReadFile(filepath.Join(dir, f.Name()))
-		if err != nil {
-			return nil, err
-		}
-		var e p.Event
-		if err := json.Unmarshal(b, &e); err != nil {
-			return nil, err
-		}
-		if err := add(e); err != nil {
-			return nil, err
-		}
-	}
-	return refs, nil
+	return st.Rels, nil
 }
 
 // artifactRefsOf answers one digest's references for the keep action.
@@ -589,40 +566,38 @@ func openRegularNoFollow(path string) (*os.File, os.FileInfo, error) {
 	return f, info, nil
 }
 
-// artifactWorkPossible reports, from the already-read self-contained
-// archive, the end mark's time and the delivered decision, whether any
-// recorded digest still has a reachable retention transition — a
-// compression due, an expiry due or a compressed formal at its full
-// retention. It never scans the directory: an unmanaged, unknown or
-// explicitly pinned digest is never a reason to wake the sweep or the
-// host, and neither is a digest whose work is already done — a valid
-// expired tombstone, or no operable copy left at all.
+// artifactWorkPossible reports whether any recorded digest still has a
+// reachable retention transition — a candidate formal compression due, a
+// candidate formal expiry due or a temporary expiry due. A permanent
+// protection (pin, formal reference, user original, pending), an unmanaged
+// digest and one whose work is already done never wake the sweep or the
+// host.
 func (s *Server) artifactWorkPossible(m endMark, refs map[string][]string, d *decision) bool {
+	st := artifactRefState{Rels: refs, Permanent: map[string]string{}}
+	for digest := range confirmedFormalDigests(d) {
+		st.Permanent[digest] = "formal_reference"
+	}
+	return s.artifactWorkPossibleState(m, st)
+}
+
+func (s *Server) artifactWorkPossibleState(m endMark, st artifactRefState) bool {
+	if m.EndedAt.IsZero() {
+		return false
+	}
 	now := s.now()
 	adir := s.artifactDir(m.Project, m.Issue)
-	formalExtra := confirmedFormalDigests(d)
-	for digest, rels := range refs {
-		if artifactKept(adir, digest) {
+	for digest, rels := range st.Rels {
+		if artifactKept(adir, digest) || st.Permanent[digest] != "" {
 			continue
 		}
 		formal, retention, _ := artifactRefsRetention(rels)
-		if formalExtra[digest] {
-			formal = true
-			retention = artifactFormalKeep
-		}
 		if retention == 0 {
 			continue // unmanaged: conservatively kept, never work
 		}
 		if formal {
-			// Expiry due at 180 days — but only while a usable copy still
-			// exists: an already expired digest or one with no operable
-			// copy left never wakes the sweep or the host again. Between
-			// the 30-day compression and the 180-day expiry, work exists
-			// only while the original is still there to compress; a local
-			// Lstat, never a host read.
 			if !now.Before(m.EndedAt.Add(artifactFormalKeep)) {
 				switch artifactContentStatus(adir, digest) {
-				case "expired", "missing", "corrupt":
+				case "expired", "missing":
 					continue
 				}
 				return true
@@ -635,10 +610,8 @@ func (s *Server) artifactWorkPossible(m endMark, refs map[string][]string, d *de
 			continue
 		}
 		if !now.Before(m.EndedAt.Add(retention)) {
-			// A temporary past its retention is work only while its verified
-			// original is still there to reclaim: a valid tombstone or a
-			// digest with nothing left never wakes the sweep.
-			if artifactContentStatus(adir, digest) == "online" {
+			switch artifactContentStatus(adir, digest) {
+			case "online", "corrupt":
 				return true
 			}
 			continue
@@ -668,123 +641,27 @@ func artifactRefsRetention(rels []string) (formal bool, retention time.Duration,
 	return formal, retention, category
 }
 
-// confirmedFormalDigests collects the digests of confirmed review objects
-// and the delivered round's review: any recorded, non-invite, non-reset
-// round's object digest, plus the delivered review's. These are formal
-// references — they keep formal retention even when an artifact event
-// also recorded them under a temporary path.
-func confirmedFormalDigests(d *decision) map[string]bool {
-	out := map[string]bool{}
-	if d == nil {
-		return out
-	}
-	add := func(r p.Review) {
-		if len(r.ObjectDigest) != 64 {
-			return
-		}
-		if _, err := hex.DecodeString(r.ObjectDigest); err == nil {
-			out[r.ObjectDigest] = true
-		}
-	}
-	for _, r := range d.Rounds {
-		if r.Decision == p.DecisionInvite || r.Decision == p.DecisionReset {
-			continue
-		}
-		add(r)
-	}
-	if d.Delivery != nil {
-		add(d.Delivery.Review)
-		// A delivery evidence that names an exact lowercase 64-hex digest
-		// records that content as formal: the acceptance or delivery fact
-		// the evidence carries outlives any temporary path it was also
-		// published under.
-		for _, tok := range strings.Fields(d.Delivery.Evidence) {
-			if artifactDigest(tok) {
-				out[tok] = true
-			}
-		}
-	}
-	return out
-}
-
 // reclaimArtifacts runs the retention sweep for one ended issue. The
-// caller holds the project lock and the archive lock; the archived
-// events are already packed, so the references are read once, judged in
-// full, and only verified content is ever reclaimed. Per digest, the
-// issue's reflock is held from the pending re-check through the verified
-// commit — compression or removal — so a concurrent Team rename or pin
-// can never interleave; every helper inside is lock-free, no lock is
-// re-entered, and no network happens under the lock.
+// caller holds the project lock and the archive lock; the references are
+// collected once, the shared planner derives the whole batch, and only
+// verified content is ever reclaimed. Every action re-checks pending/keep
+// under the issue's reflock from the re-check through the verified commit,
+// and the write-ahead batch record accounts actual released bytes and any
+// failure without double counting.
 func (s *Server) reclaimArtifacts(ctx context.Context, m endMark, a *issueArchive, d *decision) error {
-	adir := s.artifactDir(m.Project, m.Issue)
-	refs, err := s.artifactRefs(m.Project, m.Issue, a)
+	if m.EndedAt.IsZero() {
+		return nil
+	}
+	st, err := s.collectArtifactRefState(m.Project, m.Issue, a, d)
 	if err != nil {
 		return err
 	}
-	formalExtra := confirmedFormalDigests(d)
 	now := s.now()
-	for digest, rels := range refs {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if artifactKept(adir, digest) {
-			continue
-		}
-		formal, retention, category := artifactRefsRetention(rels)
-		if retention == 0 {
-			continue
-		}
-		if formalExtra[digest] {
-			formal = true
-			// The elevated formal retention is only real when the reclaim
-			// also names a formal category: a digest recorded only under a
-			// temporary path would otherwise compress as formal and then
-			// never expire its compressed copy under the temporary one.
-			if !artifactFormalCategories[category] {
-				category = "delivery"
-			}
-		}
-		var action func() error
-		if formal {
-			if now.Before(m.EndedAt.Add(artifactFormalCompress)) {
-				continue
-			}
-			if now.Before(m.EndedAt.Add(artifactFormalKeep)) {
-				action = func() error { return s.compressOne(adir, digest) }
-			} else {
-				action = func() error {
-					return s.reclaimOne(adir, filepath.Join(adir, digest), digest, category)
-				}
-			}
-		} else if now.Before(m.EndedAt.Add(retention)) {
-			continue
-		} else {
-			action = func() error {
-				return s.reclaimOne(adir, filepath.Join(adir, digest), digest, category)
-			}
-		}
-		// Hold this issue's reflock from the pending re-check through the
-		// verified commit: the pending flags, the keep marker and the
-		// digest files are judged and changed under one lock, the same
-		// lock the Team's rename and the pin action hold.
-		unlock, err := holdReflock(adir)
-		if err != nil {
-			return err
-		}
-		pending, err := hasArtifactPendingLocked(adir, digest)
-		if err == nil && !pending && !artifactKept(adir, digest) {
-			// The keep marker is re-checked under the same lock it is
-			// written under: a pin that lands first always wins, a pin
-			// that loses the race sees the reclaim's tombstone — never a
-			// torn half-kept, half-reclaimed digest.
-			err = action()
-		}
-		unlock.Close()
-		if err != nil {
-			return err
-		}
+	plan := s.buildArtifactPlan(m, st, now, "")
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return nil
+	return s.executeArtifactPlan(plan, now)
 }
 
 // verifyCompressedArtifact fully verifies one compressed artifact: full
@@ -826,8 +703,37 @@ func decompressArtifact(adir, digest string, w io.Writer) error {
 // atomically replaced. A verified original always survives a failure.
 func (s *Server) compressOne(adir, digest string) error {
 	stage := filepath.Join(adir, artifactArchive, digest+artifactTmpGzExt)
-	if _, err := os.Lstat(stage); err == nil {
-		return nil // already compressed in an earlier round
+	if info, err := os.Lstat(stage); err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("compressed artifact %s is not a regular file", digest)
+		}
+		// A previous round committed the verified compressed copy and may
+		// have died before removing the original: verify the copy end to
+		// end and only then remove a digest-verified original, so an
+		// interrupted compression is finished rather than left forever.
+		if err := verifyCompressedArtifact(adir, digest); err != nil {
+			return err
+		}
+		origPath := filepath.Join(adir, digest)
+		if _, err := os.Lstat(origPath); err == nil {
+			f, _, err := openRegularNoFollow(origPath)
+			if err != nil {
+				return err
+			}
+			h := sha256.New()
+			_, err = io.Copy(h, f)
+			f.Close()
+			if err != nil {
+				return err
+			}
+			if fmt.Sprintf("%x", h.Sum(nil)) != digest {
+				return fmt.Errorf("artifact %s content does not match its digest; kept", digest)
+			}
+			return os.Remove(origPath)
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		return nil
 	} else if !os.IsNotExist(err) {
 		return err
 	}
@@ -952,7 +858,10 @@ func (s *Server) reclaimOne(adir, src, digest, category string) error {
 	if err := s.expireCompressed(adir, digest, category); err != nil {
 		return err
 	}
-	return os.Remove(src)
+	if err := os.Remove(src); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 // expireCompressed writes the verified tombstone first and removes the

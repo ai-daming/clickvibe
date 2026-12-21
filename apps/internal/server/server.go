@@ -108,7 +108,7 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 	if len(projects) == 0 {
 		return nil, errors.New("no projects")
 	}
-	for _, dir := range []string{"leases", "events", "requests", "origins", "tmp", "ends", "issuearchive"} {
+	for _, dir := range []string{"leases", "events", "requests", "origins", "tmp", "ends", "issuearchive", artifactCleanupDir} {
 		if e := os.MkdirAll(filepath.Join(root, dir), 0700); e != nil {
 			return nil, e
 		}
@@ -145,6 +145,11 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 			continue
 		}
 		reapExpiredLease(filepath.Join(root, "leases"), f.Name(), pre, &l, now, os.Remove)
+	}
+	// Reconcile any cleanup batch interrupted by a previous process
+	// against the real disk state before accepting new work.
+	if err := s.reconcileArtifactCleanup(); err != nil {
+		fmt.Fprintln(os.Stderr, "artifact cleanup:", Safe(err))
 	}
 	return s, nil
 }
