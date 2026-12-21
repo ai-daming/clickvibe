@@ -155,3 +155,207 @@ func TestLogQueryMatch(t *testing.T) {
 		}
 	}
 }
+
+// TestParseLogQueryExtensions: additive parameters land in their fields,
+// page=1 is the explicit index first-page marker, and old request forms
+// (including limit alone) stay on the legacy read path.
+func TestParseLogQueryExtensions(t *testing.T) {
+	cursor := EncodeLogCursor(LogCursor{
+		Snapshot: "snap-1", Through: logT2, Filter: "f1",
+		At: logT1.UTC().Format(time.RFC3339Nano), Project: "demo", Issue: "opaque", ID: "b",
+	})
+	q, err := ParseLogQuery(url.Values{
+		"project": {"demo"}, "issue": {"opaque"}, "page": {"1"},
+		"limit": {"2"}, "until": {logT2.Format(time.RFC3339Nano)},
+		"call": {"call-1"}, "provider": {"zhipu"}, "model": {"glm-5"},
+		"result": {"ok"}, "pr": {"42"}, "commit": {"abc123"}, "candidate": {"def456"},
+		"q": {"needle"}, "cursor": {cursor},
+	})
+	if err != nil {
+		t.Fatalf("parse extensions: %v", err)
+	}
+	if q.Page != 1 || q.Limit != 2 || !q.Until.Equal(logT2) || q.Cursor != cursor ||
+		q.Call != "call-1" || q.Provider != "zhipu" || q.Model != "glm-5" ||
+		q.Result != "ok" || q.PR != "42" || q.Commit != "abc123" ||
+		q.Candidate != "def456" || q.Text != "needle" {
+		t.Fatalf("extension fields lost: %+v", q)
+	}
+	if !q.UsesIndex() {
+		t.Fatal("explicit page/cursor/new filters must select the index path")
+	}
+	for _, raw := range []url.Values{
+		{},
+		{"project": {"demo"}, "issue": {"opaque"}, "limit": {"2"}},
+		{"project": {"demo"}, "kind": {"command"}, "since": {logT0.Format(time.RFC3339Nano)}},
+	} {
+		q, err := ParseLogQuery(raw)
+		if err != nil || q.UsesIndex() {
+			t.Fatalf("old request form %v must stay legacy: %+v %v", raw, q, err)
+		}
+	}
+	for _, raw := range []url.Values{
+		{"page": {"1"}}, {"cursor": {cursor}}, {"until": {logT2.Format(time.RFC3339Nano)}},
+		{"call": {"c"}}, {"provider": {"p"}}, {"model": {"m"}}, {"result": {"r"}},
+		{"pr": {"1"}}, {"commit": {"abc"}}, {"candidate": {"abc"}},
+		{"project": {"demo"}, "q": {"needle"}},
+	} {
+		q, err := ParseLogQuery(raw)
+		if err != nil || !q.UsesIndex() {
+			t.Fatalf("new index form %v must select index: %+v %v", raw, q, err)
+		}
+	}
+}
+
+// TestParseLogQueryExtensionRejects: bad new parameters fail with a
+// bounded diagnostic that never echoes the raw input.
+func TestParseLogQueryExtensionRejects(t *testing.T) {
+	badCursor := "not-a-cursor"
+	cases := []struct {
+		name string
+		vals url.Values
+		want error
+		leak string
+	}{
+		{"bad until", url.Values{"until": {"tomorrow"}}, errLogUntil, "tomorrow"},
+		{"until before since", url.Values{
+			"since": {logT1.Format(time.RFC3339Nano)}, "until": {logT0.Format(time.RFC3339Nano)},
+		}, errLogRange, logT1.Format(time.RFC3339Nano)},
+		{"bad page", url.Values{"page": {"2"}}, errLogPage, "2"},
+		{"bad cursor", url.Values{"cursor": {badCursor}}, ErrLogCursor, badCursor},
+		{"unscoped search", url.Values{"q": {"secret-needle"}}, errLogSearchScope, "secret-needle"},
+	}
+	for _, tc := range cases {
+		_, err := ParseLogQuery(tc.vals)
+		if !errors.Is(err, tc.want) {
+			t.Fatalf("%s: got %v want %v", tc.name, err, tc.want)
+		}
+		if strings.Contains(err.Error(), tc.leak) {
+			t.Fatalf("%s diagnostic echoed raw input: %q", tc.name, err.Error())
+		}
+	}
+}
+
+// TestLogQueryMatchExtensions: new identifier filters match explicit
+// fields only (with the narrow legacy Audit fallbacks), missing fields
+// never match a filter asking for one, until is inclusive, and a query
+// without the filter still sees old events.
+func TestLogQueryMatchExtensions(t *testing.T) {
+	base := logEvents()
+	base = append(base,
+		Event{ID: "e1", Time: logT1.Format(time.RFC3339Nano), Call: "call-1", Provider: "zhipu", Model: "glm-5", Result: "ok", PR: "42", Candidate: "cand1", Commits: []string{"abc", "def"}},
+		Event{ID: "e2", Time: logT2.Format(time.RFC3339Nano), Audit: &Audit{RequestID: "call-1", Outcome: "ok"}},
+	)
+	cases := []struct {
+		name string
+		q    LogQuery
+		want []string
+	}{
+		{"call explicit", LogQuery{Call: "call-1"}, []string{"e1", "e2"}},
+		{"call explicit overrides audit fallback", LogQuery{Call: "other"}, nil},
+		{"provider exact", LogQuery{Provider: "zhipu"}, []string{"e1"}},
+		{"model exact", LogQuery{Model: "glm-5"}, []string{"e1"}},
+		{"result explicit + legacy outcome", LogQuery{Result: "ok"}, []string{"e1", "e2"}},
+		{"pr exact", LogQuery{PR: "42"}, []string{"e1"}},
+		{"candidate exact", LogQuery{Candidate: "cand1"}, []string{"e1"}},
+		{"commit candidate or delivered", LogQuery{Commit: "abc"}, []string{"e1"}},
+		{"commit candidate head", LogQuery{Commit: "cand1"}, []string{"e1"}},
+		{"until inclusive", LogQuery{Until: logT1}, []string{"a", "b", "e1"}},
+		{"until excludes broken clock", LogQuery{Until: logT2}, []string{"a", "b", "c", "e1", "e2"}},
+		{"no filter keeps broken clock", LogQuery{}, []string{"a", "b", "c", "bad", "e1", "e2"}},
+	}
+	for _, tc := range cases {
+		var got []string
+		for _, e := range base {
+			if tc.q.Match(e) {
+				got = append(got, e.ID)
+			}
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Fatalf("%s: got %v want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestLogCursorRoundTrip: the opaque cursor is URL-safe, enforces the
+// pinned snapshot/key fields, and fails damaged tokens without echoing.
+func TestLogCursorRoundTrip(t *testing.T) {
+	c := LogCursor{
+		Snapshot: "snap-1", Through: logT2, Filter: "filter-hash",
+		At: logT1.UTC().Format(time.RFC3339Nano), Project: "demo", Issue: "opaque", ID: "b",
+	}
+	raw := EncodeLogCursor(c)
+	if raw == "" || strings.ContainsAny(raw, "+/=") {
+		t.Fatalf("cursor is not opaque URL-safe base64url: %q", raw)
+	}
+	got, err := DecodeLogCursor(raw)
+	if err != nil {
+		t.Fatalf("decode round trip: %v", err)
+	}
+	if got.V != 1 || got.Snapshot != c.Snapshot || !got.Through.Equal(c.Through) ||
+		got.Filter != c.Filter || got.ID != c.ID || !got.Key().Equal(LogKey{At: logT1, Project: "demo", Issue: "opaque", ID: "b"}) {
+		t.Fatalf("cursor round trip changed facts: %+v", got)
+	}
+	for _, bad := range []string{"", "%%%", "abc", EncodeLogCursor(LogCursor{At: "x", Snapshot: "s", ID: "i"}),
+		EncodeLogCursor(LogCursor{At: logT0.Format(time.RFC3339Nano), Snapshot: "", ID: "i"})} {
+		if _, err := DecodeLogCursor(bad); !errors.Is(err, ErrLogCursor) || strings.Contains(err.Error(), bad) && bad != "" {
+			t.Fatalf("bad cursor %q: %v", bad, err)
+		}
+	}
+}
+
+// TestLogKeyOrder: time ties are broken by project, issue and event ID
+// deterministically, and invalid clocks sort as zero without vanishing.
+func TestLogKeyOrder(t *testing.T) {
+	at := logT1.UTC().Format(time.RFC3339Nano)
+	es := []Event{
+		{Project: "p", Issue: "i", ID: "b", Time: at},
+		{Project: "p", Issue: "i", ID: "a", Time: at},
+		{Project: "p", Issue: "j", ID: "a", Time: at},
+		{Project: "q", Issue: "a", ID: "a", Time: at},
+		{Project: "p", Issue: "i", ID: "z", Time: "broken"},
+	}
+	slices.SortFunc(es, func(a, b Event) int {
+		ka, kb := LogEventKey(a), LogEventKey(b)
+		if ka.Before(kb) {
+			return -1
+		}
+		if kb.Before(ka) {
+			return 1
+		}
+		return 0
+	})
+	var got []string
+	for _, e := range es {
+		got = append(got, e.ID+"@"+e.Project+e.Issue)
+	}
+	want := []string{"z@pi", "a@pi", "b@pi", "a@pj", "a@qa"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("order: got %v want %v", got, want)
+	}
+}
+
+// TestLogManifestDedupesOriginals: a digest referenced by two events is
+// listed once with both event IDs, and attachment download entries are
+// generated for the shared authenticated artifact route.
+func TestLogManifestDedupesOriginals(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	e1 := Event{Project: "demo", Issue: "opaque", ID: "e1", Time: logT0.Format(time.RFC3339Nano), Kind: "artifact", To: digest, Text: "delivery/a.txt"}
+	e2 := Event{Project: "demo", Issue: "opaque", ID: "e2", Time: logT1.Format(time.RFC3339Nano), Kind: "artifact", To: digest, Text: "delivery/a.txt"}
+	m := LogManifestFromEvents([]Event{e1, e2})
+	if m.Coverage != nil || !m.Complete || len(m.Events) != 2 {
+		t.Fatalf("legacy manifest shape: %+v", m)
+	}
+	if len(m.Originals) != 1 {
+		t.Fatalf("digest must be deduplicated: %+v", m.Originals)
+	}
+	o := m.Originals[0]
+	if o.Digest != digest || !slices.Equal(o.EventIDs, []string{"e1", "e2"}) ||
+		o.DownloadURL != "/api/logs/artifact?digest="+digest+"&issue=opaque&project=demo" {
+		t.Fatalf("manifest original: %+v", o)
+	}
+	page := LogPage{Events: []LogItem{{Event: e1, Attachments: []LogAttachment{{Digest: digest}}}}, Coverage: LogCoverage{Snapshot: "s"}, Complete: false, Incomplete: []LogGap{{Scope: "index", Reason: "lag"}}}
+	pm := LogManifestFromPage(page)
+	if pm.Coverage == nil || pm.Coverage.Snapshot != "s" || pm.Complete || len(pm.Incomplete) != 1 || len(pm.Originals) != 1 {
+		t.Fatalf("page manifest: %+v", pm)
+	}
+}
