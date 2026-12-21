@@ -123,6 +123,21 @@ func TestLocateKeyAndCacheKey(t *testing.T) {
 	}
 }
 
+// stubSegment 临时替换类别读取器，测试结束后恢复原注册，避免污染
+// 全局注册表影响后续测试。
+func stubSegment(t *testing.T, cat string, r segmentReader) {
+	t.Helper()
+	orig, had := materialSegment[cat]
+	materialSegment[cat] = r
+	t.Cleanup(func() {
+		if had {
+			materialSegment[cat] = orig
+		} else {
+			delete(materialSegment, cat)
+		}
+	})
+}
+
 func TestReadLocatedUnknownCategory(t *testing.T) {
 	turn := &materialTurn{inputs: map[string]Attachment{"x": {ID: "x", Name: "bin", ContentType: "application/octet-stream", Size: 1}},
 		readFile: func(a Attachment) ([]byte, error) { return []byte{0}, nil }}
@@ -159,14 +174,13 @@ func TestReadLocatedValidatesBeforeReading(t *testing.T) {
 
 func TestReadLocatedDispatchesAndEnvelopes(t *testing.T) {
 	calls := 0
-	materialSegment["document"] = segmentReader{Version: "test-1", Read: func(a Attachment, loc materialLocate) (locateResult, error) {
+	stubSegment(t, "document", segmentReader{Version: "test-1", Read: func(a Attachment, loc materialLocate) (locateResult, error) {
 		calls++
 		if loc.Page != 2 {
 			t.Errorf("定位未透传: %+v", loc)
 		}
 		return locateResult{Covered: "第 2/5 页", Text: "页面内容"}, nil
-	}}
-	defer delete(materialSegment, "document")
+	}})
 	turn := &materialTurn{inputs: map[string]Attachment{"d": {ID: "d", Name: "r.pdf", ContentType: "application/pdf", Size: 9}},
 		readFile: func(Attachment) ([]byte, error) { return []byte("%PDF-data"), nil }}
 	text := errText(t, turn.readLocated("d", json.RawMessage(`{"page":2}`)))
@@ -184,17 +198,16 @@ func TestReadLocatedDispatchesAndEnvelopes(t *testing.T) {
 
 func TestReadLocatedCacheInvalidatedByVersionAndContent(t *testing.T) {
 	calls := 0
-	materialSegment["document"] = segmentReader{Version: "test-1", Read: func(Attachment, materialLocate) (locateResult, error) {
+	stubSegment(t, "document", segmentReader{Version: "test-1", Read: func(Attachment, materialLocate) (locateResult, error) {
 		calls++
 		return locateResult{Text: "x"}, nil
-	}}
-	defer delete(materialSegment, "document")
+	}})
 	data := []byte("v1")
 	turn := &materialTurn{inputs: map[string]Attachment{"d": {ID: "d", ContentType: "text/plain", Size: 2}},
 		readFile: func(Attachment) ([]byte, error) { return data, nil }}
 	_ = turn.readLocated("d", json.RawMessage(`{"lines":"1"}`))
 	// 解析器版本变化：重算。
-	materialSegment["document"] = segmentReader{Version: "test-2", Read: materialSegment["document"].Read}
+	stubSegment(t, "document", segmentReader{Version: "test-2", Read: materialSegment["document"].Read})
 	_ = turn.readLocated("d", json.RawMessage(`{"lines":"1"}`))
 	// 材料内容更正：重算。
 	data = []byte("v2corrected")
@@ -207,10 +220,9 @@ func TestReadLocatedCacheInvalidatedByVersionAndContent(t *testing.T) {
 }
 
 func TestReadLocatedImageContent(t *testing.T) {
-	materialSegment["image"] = segmentReader{Version: "test-1", Read: func(a Attachment, loc materialLocate) (locateResult, error) {
+	stubSegment(t, "image", segmentReader{Version: "test-1", Read: func(a Attachment, loc materialLocate) (locateResult, error) {
 		return locateResult{Covered: "裁剪 120,80,300,200", Images: []locateImage{{Data: []byte("png"), Mime: "image/png", Note: "裁剪区域"}}}, nil
-	}}
-	defer delete(materialSegment, "image")
+	}})
 	turn := &materialTurn{inputs: map[string]Attachment{"p": {ID: "p", Name: "shot.png", ContentType: "image/png", Size: 3}},
 		readFile: func(Attachment) ([]byte, error) { return []byte("abc"), nil }}
 	res := turn.readLocated("p", json.RawMessage(`{"x":120,"y":80,"w":300,"h":200}`))
@@ -226,10 +238,9 @@ func TestReadLocatedImageContent(t *testing.T) {
 }
 
 func TestReadLocatedReaderErrorPassthrough(t *testing.T) {
-	materialSegment["audio"] = segmentReader{Version: "test-1", Read: func(Attachment, materialLocate) (locateResult, error) {
+	stubSegment(t, "audio", segmentReader{Version: "test-1", Read: func(Attachment, materialLocate) (locateResult, error) {
 		return locateResult{}, errTestDecode
-	}}
-	defer delete(materialSegment, "audio")
+	}})
 	turn := &materialTurn{inputs: map[string]Attachment{"a": {ID: "a", ContentType: "audio/mpeg", Size: 1}},
 		readFile: func(Attachment) ([]byte, error) { return []byte("x"), nil }}
 	res := turn.readLocated("a", json.RawMessage(`{"start":0}`))
@@ -247,10 +258,9 @@ func (*decodeTestError) Error() string {
 }
 
 func TestReadLocatedFetchFailureKeepsToolError(t *testing.T) {
-	materialSegment["document"] = segmentReader{Version: "test-1", Read: func(Attachment, materialLocate) (locateResult, error) {
+	stubSegment(t, "document", segmentReader{Version: "test-1", Read: func(Attachment, materialLocate) (locateResult, error) {
 		return locateResult{Text: "y"}, nil
-	}}
-	defer delete(materialSegment, "document")
+	}})
 	turn := &materialTurn{inputs: map[string]Attachment{"a": {ID: "a", ContentType: "text/plain", Size: 1}},
 		readFile: func(Attachment) ([]byte, error) { return nil, errTestDecode }}
 	res := turn.readLocated("a", json.RawMessage(`{"lines":"1"}`))
