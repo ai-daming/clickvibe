@@ -54,7 +54,7 @@ Issue #637。目标是在 Team 的实际执行入口采集 Lead、Worker、Revie
 - 三类缺失原因分开记录，不互相冒充：
   - 采集/spool 写入失败：`LaunchRecord.SpoolErr` 原文进入 meta gaps（前缀 `native session spool: `）；
   - CLI 未产生任何原生文件：`SpoolNative` 明确记为 `the CLI produced no native session files`（meta gaps）；
-  - 配置主动禁存：launch 层 `sessionlessFlag` 发 note（当前已覆盖 Pi `--no-session`、Codex `--ephemeral`；Claude `--no-session-persistence` 为建议补充项，待 launch 定案，集成后核对）。
+  - 配置主动禁存：launch 层 `sessionlessFlag` 发 note（已覆盖 Pi `--no-session`、Codex `--ephemeral`、Claude `--no-session-persistence`；`apps/internal/team/launch.go` 的 `sessionlessFlag` 委托 `nativeSessionlessFlag`，三参数均已在集成代码中核实）。
 
 ### 清扫前移交（fail-closed）
 
@@ -81,7 +81,7 @@ Issue #637。目标是在 Team 的实际执行入口采集 Lead、Worker、Revie
 ### 旧配置降级
 
 - 旧部署的 Runner 配置可能仍保留禁存参数：Pi `--no-session`、Codex `--ephemeral`、Claude `--no-session-persistence`。这些配置照常运行：模型选择、冷却、fallback 切换、工具行为、权限、超时与看门狗都不变，不因无法采集而失败或重发推理。
-- 这类调用没有原生会话可采：在 launch note / meta gaps 中明确标为主动禁存，并给出可观察提示（该角色当前无原生会话留存，移除禁存参数即可采集）。不生成空原件、不把缺失当作完整、未知字段留空不填零。三种 CLI 的禁存参数识别由 launch 层 `sessionlessFlag` 负责：当前覆盖 Pi `--no-session`、Codex `--ephemeral`；Claude `--no-session-persistence` 为建议补充项，待 launch 定案，集成后核对。
+- 这类调用没有原生会话可采：在 launch note / meta gaps 中明确标为主动禁存，并给出可观察提示（该角色当前无原生会话留存，移除禁存参数即可采集）。不生成空原件、不把缺失当作完整、未知字段留空不填零。三种 CLI 的禁存参数识别由 launch 层 `sessionlessFlag` 负责：已覆盖 Pi `--no-session`、Codex `--ephemeral`、Claude `--no-session-persistence`（`apps/internal/team/native.go` `nativeDisabledFlags`，集成代码已核实）。
 - 与"CLI 未产生原生文件"（`SpoolNative` 缺口）及"采集/移交失败"（`SpoolErr`、未写 `archived.json`）分别记录，不互相冒充。
 - 旧 Runner 与已有 `model_in` / `model_out` 摘要继续可读；旧事件格式与去重规则不变，新归档只补全关联，不重写历史。
 
