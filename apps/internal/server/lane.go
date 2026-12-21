@@ -112,24 +112,27 @@ type laneRef struct {
 // against it stays exact. A record that cannot be read or parsed may be a
 // position or a receipt nobody can see, so the scan fails closed — the
 // caller names the pass in its errors. Caller holds the project lock.
-func scanDecisions(ctx context.Context, pr p.Project, what string) ([]decision, error) {
-	out, err := git(ctx, pr.Path, nil, "for-each-ref", "--format=%(objectname)", "refs/clickvibe/decisions/")
+func scanDecisions(ctx context.Context, pr p.Project, what string) (map[string]decision, error) {
+	out, err := git(ctx, pr.Path, nil, "for-each-ref", "--format=%(objectname) %(refname)", "refs/clickvibe/decisions/")
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", what, err)
 	}
-	shas := strings.Fields(out)
-	if len(shas) == 0 {
+	if out == "" {
 		return nil, nil
 	}
-	unique := shas[:0]
-	seen := map[string]bool{}
-	for _, sha := range shas {
-		if !seen[sha] {
-			seen[sha] = true
-			unique = append(unique, sha)
+	// Identical decisions share one blob but still belong to distinct issues.
+	refs := map[string][]string{}
+	var shas []string
+	for _, line := range strings.Split(out, "\n") {
+		sha, ref, ok := strings.Cut(line, " ")
+		if !ok || len(sha) < 8 {
+			return nil, fmt.Errorf("%s: malformed decision ref", what)
 		}
+		if refs[sha] == nil {
+			shas = append(shas, sha)
+		}
+		refs[sha] = append(refs[sha], ref)
 	}
-	shas = unique
 	blobs, err := readBlobs(ctx, pr.Path, shas)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", what, err)
@@ -137,14 +140,16 @@ func scanDecisions(ctx context.Context, pr p.Project, what string) ([]decision, 
 	if len(blobs) != len(shas) {
 		return nil, fmt.Errorf("%s: a decision record could not be read; the scan refuses to advance over an unreadable position", what)
 	}
-	var records []decision
+	records := make(map[string]decision, len(shas))
 	for sha, blob := range blobs {
-		var d decision
-		if err := json.Unmarshal([]byte(blob), &d); err != nil {
-			return nil, fmt.Errorf("%s: decision record %s is unreadable: %w", what, sha[:8], err)
+		for _, ref := range refs[sha] {
+			var d decision
+			if err := json.Unmarshal([]byte(blob), &d); err != nil {
+				return nil, fmt.Errorf("%s: decision record %s is unreadable: %w", what, sha[:8], err)
+			}
+			d.revision = sha
+			records[ref] = d
 		}
-		d.revision = sha
-		records = append(records, d)
 	}
 	return records, nil
 }
@@ -226,18 +231,9 @@ type receiptEntry struct {
 	d  decision
 }
 
-// receiptEntries scans the decision refs for records whose delivery still
-// carries a pending write receipt. It exists for the receipts the host's
-// issue list can no longer serve — a close that removed the issue, a
-// capped or filtered list — so a receipt never strands behind a missing
-// list entry. The scan shares the lane's traversal and fails closed like
-// it: an unreadable record may hide a receipt, so the pass stops instead
-// of skipping it.
-func receiptEntries(ctx context.Context, pr p.Project) ([]receiptEntry, error) {
-	records, err := scanDecisions(ctx, pr, "delivery receipts")
-	if err != nil {
-		return nil, err
-	}
+// receiptEntries includes off-list receipts. The caller uses the same
+// decision snapshot as claim selection and excludes already resolved IDs.
+func receiptEntries(records map[string]decision) []receiptEntry {
 	var entries []receiptEntry
 	for _, d := range records {
 		x := d.Delivery
@@ -246,7 +242,7 @@ func receiptEntries(ctx context.Context, pr p.Project) ([]receiptEntry, error) {
 		}
 		entries = append(entries, receiptEntry{id: x.Issue, d: d})
 	}
-	return entries, nil
+	return entries
 }
 
 // laneEnsureSeq assigns the merge-order number when a candidate actually

@@ -171,7 +171,12 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(response)
+		if err := json.NewEncoder(w).Encode(response); err != nil && op == "claim" {
+			// A failed response cannot hand off ownership. Release this
+			// exact claim without announcing a team that never started.
+			log.cause = log.SafeError(errors.Join(err, s.discardClaim(response.(p.Job))).Error())
+			log.status = http.StatusInternalServerError
+		}
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/feishu/webhook" {
