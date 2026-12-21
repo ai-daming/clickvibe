@@ -69,8 +69,11 @@ type conversation struct {
 	Confirmable int           `json:"confirmable"`
 	busy        bool          `json:"-"`
 	confirming  chan struct{} `json:"-"`
-	Pending     *draft        `json:"pending,omitempty"`
-	UpdatedAt   time.Time     `json:"updated_at"`
+	// roundDone closes when the in-flight analysis round finishes
+	// (runtime-only); queued messages wait on it before running their own round.
+	roundDone chan struct{} `json:"-"`
+	Pending   *draft        `json:"pending,omitempty"`
+	UpdatedAt time.Time     `json:"updated_at"`
 	// Archived holds the checksummed gzip payload of Messages/Drafts after
 	// 90 idle days. Identity fields above stay live; ArchivedRefs lists
 	// the local material ids the archived messages reference, so
