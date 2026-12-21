@@ -587,10 +587,10 @@ func (s *Server) archiveIssue(ctx context.Context, m endMark) {
 		return
 	}
 	// The cheap skip is derived from the already-read self-contained
-	// archive and the end mark's time: a read error conservatively wakes
-	// the sweep instead of skipping.
-	refs, refErr := s.artifactRefs(m.Project, m.Issue, &a)
-	if refErr == nil && have && a.EndedAt.Equal(m.EndedAt) && onlineEventCountDir(s.logdir(m.Project, m.Issue)) == 0 && (a.Summarized || !compactDue) && !s.artifactWorkPossible(m, refs, &d) {
+	// archive, the decision's formal references and the end mark's time:
+	// a read error conservatively wakes the sweep instead of skipping.
+	refState, refErr := s.collectArtifactRefState(m.Project, m.Issue, &a, &d)
+	if refErr == nil && have && a.EndedAt.Equal(m.EndedAt) && onlineEventCountDir(s.logdir(m.Project, m.Issue)) == 0 && (a.Summarized || !compactDue) && !s.artifactWorkPossibleState(m, refState) {
 		unlock.Unlock()
 		return
 	}
