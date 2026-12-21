@@ -90,7 +90,10 @@
     head.appendChild(el('span', 'snap-title', '运行快照'));
     if (snap.paused) head.appendChild(badge('预算已暂停', 'st-open'));
     box.appendChild(head);
-    kv(box, '预算（已用 / 上限）', snap.used_seconds + ' 秒 / ' + snap.limit_seconds + ' 秒');
+    /* limit_seconds == 0 表示不设总时长上限：已用时间照常统计并展示，
+       上限一侧显示「无上限」，绝不把 0 误渲染成「0 秒上限」。 */
+    kv(box, '预算（已用 / 上限）', snap.used_seconds + ' 秒 / ' +
+      (snap.limit_seconds > 0 ? snap.limit_seconds + ' 秒' : '无上限'));
     kv(box, '看门狗空闲上限', snap.watchdog_seconds + ' 秒');
     if (snap.members.length) {
       var grid = el('div', 'grid');

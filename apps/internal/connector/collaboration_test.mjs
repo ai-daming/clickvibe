@@ -460,6 +460,19 @@ test('预算暂停态：paused 为 true 时明确显示，成员与豁免照常'
   assert.ok(t.includes('600 秒 / 3600 秒'));
 });
 
+test('无总时长上限：limit_seconds 为 0 时已用时间照常展示，上限显示无上限', async () => {
+  const s = makeSandbox();
+  const unlimited = JSON.parse(JSON.stringify(SNAP));
+  unlimited.limit_seconds = 0;
+  const card = await mountCard(s, itFor('foo', '12'), report({ snapshot: unlimited }));
+  const t = textOf(card);
+  assert.ok(t.includes('600 秒 / 无上限'),
+    'unlimited budget must keep used_seconds and show 无上限');
+  assert.ok(!t.includes('/ 0 秒'), 'limit 0 must never render as a 0-second cap');
+  assert.ok(t.includes('本轮耗时：125 秒') && t.includes('go test'),
+    'member rendering must be unaffected by an unlimited budget');
+});
+
 test('快照畸形：响应整体判失败，旧数据清空并给出错误横幅', async () => {
   const s = makeSandbox();
   await mountCard(s, itFor('foo', '12'), report());
