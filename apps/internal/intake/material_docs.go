@@ -50,7 +50,7 @@ type docSnippet struct {
 
 // documentSegment is the cv_material locator for document attachments.
 // Bump the version whenever the parsing changes so derived results recompute.
-var documentSegment = segmentReader{Version: "docs-1", Read: readDocumentAdapter}
+var documentSegment = segmentReader{Version: "docs-2", Read: readDocumentAdapter}
 
 func init() { materialSegment["document"] = documentSegment }
 
@@ -111,9 +111,9 @@ func docAnchors(a Attachment) ([]string, error) {
 	}
 	switch {
 	case bytes.HasPrefix(data, []byte("%PDF")):
-		pages, _ := pdfPages(data)
+		doc, _ := pdfPages(data)
 		var out []string
-		for _, p := range pages {
+		for _, p := range doc.pages {
 			out = append(out, p.Lines...)
 		}
 		return out, nil
@@ -808,38 +808,64 @@ func splitCSVRow(line string) []string {
 	return append(cols, cur.String())
 }
 
-// ---- PDF: bounded extraction of literal text from content streams ----
+// ---- PDF: bounded extraction of literal text from content streams, ----
+// addressed through the real page tree so page numbers stay physical.
 
 type pdfText struct {
-	Page  int
-	Lines []string
+	Page     int
+	Lines    []string
+	Readable bool // false for pages with no extractable text (scan pages, missing streams)
+}
+
+// pdfDoc is the outcome of walking a PDF's page tree.
+type pdfDoc struct {
+	pages     []pdfText
+	declared  int  // page count declared by the page tree root /Count; 0 when unknown
+	truncated bool // scan limits or unresolvable objects cut the walk short
 }
 
 func readPDF(name string, data []byte, loc DocLoc) (docSnippet, error) {
-	pages, truncated := pdfPages(data)
-	if len(pages) == 0 {
-		return docSnippet{}, fmt.Errorf("%s 未能提取任何文本（可能已加密或为扫描件），未读全部页", name)
+	doc, truncated := pdfPages(data)
+	if len(doc.pages) == 0 {
+		return docSnippet{}, fmt.Errorf("%s 未能按页树解析出任何页（可能已加密、页对象在未解析的对象流中或文件受损），未读全部内容", name)
 	}
-	total := fmt.Sprintf("%d 页", len(pages))
+	totalN := doc.declared
+	if totalN < len(doc.pages) {
+		totalN = len(doc.pages)
+	}
+	unreadable := 0
+	for _, p := range doc.pages {
+		if !p.Readable {
+			unreadable++
+		}
+	}
+	total := fmt.Sprintf("%d 页", totalN)
+	if unreadable > 0 {
+		total += fmt.Sprintf("，其中 %d 页无可提取文本（如扫描页）", unreadable)
+	}
 	if truncated {
 		total += "（部分页超出解析上限，未读）"
 	}
-	if loc.Page > len(pages) {
-		return docSnippet{}, fmt.Errorf("%s 共提取 %d 页，没有第 %d 页", name, len(pages), loc.Page)
+	if loc.Page > totalN {
+		return docSnippet{}, fmt.Errorf("%s 共 %d 页，没有第 %d 页", name, totalN, loc.Page)
 	}
 	if loc.Page > 0 {
-		lines := pages[loc.Page-1].Lines
+		p := doc.pages[loc.Page-1]
+		if !p.Readable {
+			return docSnippet{}, fmt.Errorf("%s 第 %d 页无可提取文本（可能为扫描页），未读该页内容", name, loc.Page)
+		}
+		lines := p.Lines
 		start, n := anchorRange(loc.Paragraph, loc.Count, len(lines))
 		out := boundedLines(lines[start-1 : start-1+n])
 		return docSnippet{
 			body:    out,
 			covered: fmt.Sprintf("第 %d 页第 %d–%d 行", loc.Page, start, start+n-1),
 			total:   total,
-			partial: len(pages) > 1 || start > 1 || start-1+n < len(lines) || strings.Contains(out, "此后内容未读") || truncated,
+			partial: unreadable > 0 || len(doc.pages) > 1 || start > 1 || start-1+n < len(lines) || strings.Contains(out, "此后内容未读") || truncated,
 		}, nil
 	}
 	var lines []string
-	for _, p := range pages {
+	for _, p := range doc.pages {
 		lines = append(lines, p.Lines...)
 	}
 	start, n := anchorRange(loc.Paragraph, loc.Count, len(lines))
@@ -848,37 +874,168 @@ func readPDF(name string, data []byte, loc DocLoc) (docSnippet, error) {
 		body:    out,
 		covered: fmt.Sprintf("全文第 %d–%d 行", start, start+n-1),
 		total:   total,
-		partial: start > 1 || start-1+n < len(lines) || strings.Contains(out, "此后内容未读") || truncated,
+		partial: unreadable > 0 || start > 1 || start-1+n < len(lines) || strings.Contains(out, "此后内容未读") || truncated,
 	}, nil
 }
 
-var pdfStreamRe = regexp.MustCompile(`(?s)stream\r?\n?(.*?)endstream`)
+var (
+	pdfStreamRe   = regexp.MustCompile(`(?s)stream\r?\n?(.*?)endstream`)
+	pdfObjRe      = regexp.MustCompile(`(?s)(\d+)\s+\d+\s+obj\b(.*?)endobj`)
+	pdfRootRe     = regexp.MustCompile(`/Root\s+(\d+)\s+\d+\s+R`)
+	pdfPagesRefRe = regexp.MustCompile(`/Pages\s+(\d+)\s+\d+\s+R`)
+	pdfCountRe    = regexp.MustCompile(`/Count\s+(\d+)`)
+	pdfKidsRe     = regexp.MustCompile(`/Kids\s*\[([^\]]*)\]`)
+	pdfRefRe      = regexp.MustCompile(`(\d+)\s+\d+\s+R`)
+	pdfContsArrRe = regexp.MustCompile(`/Contents\s*\[([^\]]*)\]`)
+	pdfContsRe    = regexp.MustCompile(`/Contents\s+(\d+)\s+\d+\s+R`)
+)
 
-func pdfPages(data []byte) (pages []pdfText, truncated bool) {
-	walked := 0
-	for _, m := range pdfStreamRe.FindAllSubmatchIndex(data, -1) {
-		raw := data[m[2]:m[3]]
-		content := raw
-		if !looksTextOps(raw) {
-			zr, err := zlib.NewReader(bytes.NewReader(raw))
-			if err != nil {
-				continue
-			}
-			if b, err := io.ReadAll(io.LimitReader(zr, maxDocScan)); err == nil && looksTextOps(b) {
-				content = b
-			}
+// pdfPages walks the document's page tree (Catalog → Pages → Kids) so each
+// extracted text block is bound to its physical page number. Pages without
+// extractable text (scanned pages, missing streams) keep their slot in the
+// order and are returned with Readable=false; declared counts and truncation
+// are reported so callers can state real coverage and gaps.
+func pdfPages(data []byte) (doc pdfDoc, truncated bool) {
+	if len(data) > maxDocScan {
+		data = data[:maxDocScan]
+		doc.truncated = true
+	}
+	objs := map[int][]byte{}
+	for _, m := range pdfObjRe.FindAllSubmatchIndex(data, -1) {
+		num := atoi(string(data[m[2]:m[3]]))
+		objs[num] = data[m[4]:m[5]]
+	}
+	root := 0
+	if m := pdfRootRe.FindSubmatch(data); m != nil {
+		root = atoi(pdfNum(m[1]))
+	}
+	catBody, ok := objs[root]
+	if !ok || !bytes.Contains(catBody, []byte("/Catalog")) {
+		// xref-stream files carry /Root in a binary stream dict; fall back to
+		// locating the catalog object directly.
+		catBody, ok = findObject(objs, "/Catalog")
+	}
+	if !ok {
+		return doc, doc.truncated
+	}
+	m := pdfPagesRefRe.FindSubmatch(catBody)
+	if m == nil {
+		return doc, doc.truncated
+	}
+	treeRef := atoi(pdfNum(m[1]))
+	treeBody, ok := objs[treeRef]
+	if !ok {
+		return doc, doc.truncated
+	}
+	if cm := pdfCountRe.FindSubmatch(treeBody); cm != nil {
+		doc.declared = atoi(pdfNum(cm[1]))
+	}
+	visited := map[int]bool{}
+	pdfWalk(objs, treeRef, visited, 0, &doc)
+	return doc, doc.truncated
+}
+
+var pdfNumRe = regexp.MustCompile(`\d+`)
+
+func pdfNum(b []byte) string { return string(pdfNumRe.Find(b)) }
+
+func findObject(objs map[int][]byte, marker string) ([]byte, bool) {
+	for n, body := range objs {
+		_ = n
+		if bytes.Contains(body, []byte(marker)) {
+			return body, true
 		}
-		if !looksTextOps(content) {
+	}
+	return nil, false
+}
+
+// pdfWalk visits a page-tree node in physical order, depth-bounded and
+// cycle-guarded. Page slots with unresolvable objects still take a number so
+// later pages are not misattributed.
+func pdfWalk(objs map[int][]byte, ref int, visited map[int]bool, depth int, doc *pdfDoc) {
+	if depth > 32 || visited[ref] || len(doc.pages) >= maxDocLinesMax*10 {
+		if visited[ref] {
+			doc.truncated = true
+		}
+		return
+	}
+	visited[ref] = true
+	body, ok := objs[ref]
+	if !ok {
+		doc.pages = append(doc.pages, pdfText{Page: len(doc.pages) + 1, Readable: false})
+		doc.truncated = true
+		return
+	}
+	if bytes.Contains(body, []byte("/Pages")) {
+		km := pdfKidsRe.FindSubmatch(body)
+		if km == nil {
+			return
+		}
+		for _, rm := range pdfRefRe.FindAllSubmatch(km[1], -1) {
+			pdfWalk(objs, atoi(pdfNum(rm[1])), visited, depth+1, doc)
+		}
+		return
+	}
+	lines := pdfPageLines(objs, body, doc)
+	doc.pages = append(doc.pages, pdfText{Page: len(doc.pages) + 1, Lines: lines, Readable: len(lines) > 0})
+}
+
+// pdfPageLines concatenates, in order, the text extracted from every content
+// stream the page references (a single /Contents ref or an array of them).
+// Pages with no readable streams return no lines.
+func pdfPageLines(objs map[int][]byte, body []byte, doc *pdfDoc) []string {
+	var refs []int
+	if am := pdfContsArrRe.FindSubmatch(body); am != nil {
+		for _, rm := range pdfRefRe.FindAllSubmatch(am[1], -1) {
+			refs = append(refs, atoi(pdfNum(rm[1])))
+		}
+	} else if m := pdfContsRe.FindSubmatch(body); m != nil {
+		refs = append(refs, atoi(pdfNum(m[1])))
+	}
+	if len(refs) == 0 {
+		return nil
+	}
+	var lines []string
+	for _, ref := range refs {
+		cb, ok := objs[ref]
+		if !ok {
+			doc.truncated = true
 			continue
 		}
-		if walked+len(content) > maxDocScan {
-			truncated = true
-			break
+		content := pdfStreamBody(cb)
+		if content == nil {
+			doc.truncated = true
+			continue
 		}
-		walked += len(content)
-		pages = append(pages, pdfText{Page: len(pages) + 1, Lines: pdfTextLines(content)})
+		if len(content) > maxDocScan {
+			content = content[:maxDocScan]
+			doc.truncated = true
+		}
+		lines = append(lines, pdfTextLines(content)...)
 	}
-	return pages, truncated
+	return lines
+}
+
+// pdfStreamBody pulls the stream payload out of an object and decompresses it
+// when it is not plain text operators.
+func pdfStreamBody(body []byte) []byte {
+	m := pdfStreamRe.FindSubmatchIndex(body)
+	if m == nil {
+		return nil
+	}
+	raw := body[m[2]:m[3]]
+	if looksTextOps(raw) {
+		return raw
+	}
+	zr, err := zlib.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return nil
+	}
+	b, err := io.ReadAll(io.LimitReader(zr, maxDocScan))
+	if err != nil || !looksTextOps(b) {
+		return nil
+	}
+	return b
 }
 
 func looksTextOps(b []byte) bool {

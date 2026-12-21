@@ -17,10 +17,13 @@ import (
 // ---- fixtures ----
 
 // pdfDoc builds a minimal PDF whose pages each carry one uncompressed or
-// Flate-compressed content stream, enough for the bounded extractor.
+// Flate-compressed content stream, enough for the bounded extractor. scan
+// pages carry no contents; extra streams become a multi-element /Contents.
 type pdfPage struct {
 	text  string
 	flate bool
+	scan  bool     // page with no extractable text (no /Contents)
+	extra []string // additional streams appended to /Contents [a b ...]
 }
 
 func buildPDF(pages []pdfPage) []byte {
@@ -33,23 +36,33 @@ func buildPDF(pages []pdfPage) []byte {
 		objs = append(objs, s)
 		return n
 	}
-	kids := []string{}
-	for _, p := range pages {
-		content := fmt.Sprintf("BT /F1 12 Tf 72 720 Td (%s) Tj T* (second line) Tj ET", p.text)
-		if p.flate {
+	streamObj := func(text string, flate bool) int {
+		content := fmt.Sprintf("BT /F1 12 Tf 72 720 Td (%s) Tj T* (second line) Tj ET", text)
+		if flate {
 			var z bytes.Buffer
 			w := zlib.NewWriter(&z)
 			w.Write([]byte(content))
 			w.Close()
 			content = z.String()
 		}
-		streamN := writeObj(fmt.Sprintf("<< /Length %d >>\nstream\n%s\nendstream", len(content), content))
-		pageN := writeObj(fmt.Sprintf("<< /Type /Page /Parent 2 0 R /Contents %d 0 R >>", streamN))
+		return writeObj(fmt.Sprintf("<< /Length %d >>\nstream\n%s\nendstream", len(content), content))
+	}
+	kids := []string{}
+	for _, p := range pages {
+		if p.scan {
+			pageN := writeObj("<< /Type /Page /Parent 2 0 R >>")
+			kids = append(kids, fmt.Sprintf("%d 0 R", pageN))
+			continue
+		}
+		refs := []string{fmt.Sprintf("%d 0 R", streamObj(p.text, p.flate))}
+		for _, e := range p.extra {
+			refs = append(refs, fmt.Sprintf("%d 0 R", streamObj(e, false)))
+		}
+		pageN := writeObj(fmt.Sprintf("<< /Type /Page /Parent 2 0 R /Contents [%s] >>", strings.Join(refs, " ")))
 		kids = append(kids, fmt.Sprintf("%d 0 R", pageN))
 	}
 	pageTreeN := writeObj(fmt.Sprintf("<< /Type /Pages /Kids [%s] /Count %d >>", strings.Join(kids, " "), len(pages)))
-	_ = pageTreeN
-	catN := writeObj("<< /Type /Catalog /Pages " + strconv.Itoa(len(objs)-1) + " 0 R >>")
+	catN := writeObj("<< /Type /Catalog /Pages " + strconv.Itoa(pageTreeN) + " 0 R >>")
 	_ = catN
 	// Write bodies.
 	body := bytes.Buffer{}
@@ -245,6 +258,43 @@ func TestReadDocumentPDFCrossPageWholeDocReadStaysBounded(t *testing.T) {
 	}
 }
 
+func TestReadDocumentPDFPhysicalPageOrderKeepsScanGap(t *testing.T) {
+	data := buildPDF([]pdfPage{{text: "首页：登录超时"}, {scan: true}, {text: "三页：附录"}})
+	// 第 3 页必须仍引第 3 页，不因第 2 页无可提取文本而错位成第 2 页。
+	out, err := ReadDocument(att("报告.pdf", "application/pdf", data), DocLoc{Page: 3})
+	if err != nil || !strings.Contains(out, "三页：附录") || !strings.Contains(out, "第 3 页") {
+		t.Fatalf("page-3 read wrong: %q err %v", out, err)
+	}
+	// 扫描页如实返回缺口，不冒充其他页的内容。
+	_, err = ReadDocument(att("报告.pdf", "application/pdf", data), DocLoc{Page: 2})
+	if err == nil || !strings.Contains(err.Error(), "第 2 页无可提取文本") {
+		t.Fatalf("scan page err: %v", err)
+	}
+	// 全文读总页数按页树声明，标明不可读页。
+	out, err = ReadDocument(att("报告.pdf", "application/pdf", data), DocLoc{})
+	if err != nil || !strings.Contains(out, "首页：登录超时") || !strings.Contains(out, "三页：附录") {
+		t.Fatalf("whole read wrong: %q err %v", out, err)
+	}
+	if !strings.Contains(out, "共 3 页，其中 1 页无可提取文本") {
+		t.Fatalf("coverage missing unreadable note: %q", tail(out, 160))
+	}
+}
+
+func TestReadDocumentPDFSamePageMultipleStreamsKeepsOrder(t *testing.T) {
+	data := buildPDF([]pdfPage{{text: "首页前半", extra: []string{"首页后半"}}, {text: "次页"}})
+	out, err := ReadDocument(att("报告.pdf", "application/pdf", data), DocLoc{Page: 1})
+	if err != nil || !strings.Contains(out, "首页前半") || !strings.Contains(out, "首页后半") {
+		t.Fatalf("multi-stream page-1 read wrong: %q err %v", out, err)
+	}
+	if strings.Index(out, "首页前半") > strings.Index(out, "首页后半") {
+		t.Fatalf("stream order broken: %q", out)
+	}
+	out, err = ReadDocument(att("报告.pdf", "application/pdf", data), DocLoc{Page: 2})
+	if err != nil || !strings.Contains(out, "次页") || strings.Contains(out, "首页") {
+		t.Fatalf("page-2 misattributed: %q err %v", out, err)
+	}
+}
+
 func TestReadDocumentDocxParagraphs(t *testing.T) {
 	data := buildZip(map[string]string{"word/document.xml": docxXML("问题背景", "复现步骤", "预期结果")})
 	out, err := ReadDocument(att("说明.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", data), DocLoc{Paragraph: 2, Count: 1})
@@ -325,7 +375,7 @@ func TestReadDocumentWrongExtensionStillReads(t *testing.T) {
 func TestReadDocumentCorruptedAndBinaryFailWithScope(t *testing.T) {
 	pdfHeader := append([]byte("%PDF-1.4\n"), make([]byte, 512)...)
 	_, err := ReadDocument(att("坏.pdf", "application/pdf", pdfHeader), DocLoc{})
-	if err == nil || !strings.Contains(err.Error(), "未能提取任何文本") {
+	if err == nil || !strings.Contains(err.Error(), "未能按页树解析出任何页") {
 		t.Fatalf("corrupt pdf err: %v", err)
 	}
 	badZip := append([]byte("PK\x03\x04"), 0xff, 0x00, 0xee)
@@ -474,7 +524,7 @@ func TestReadLocatedDocumentPartialFailureKeepsScope(t *testing.T) {
 	// 损坏 PDF：工具级错误并标明未读范围，不伪造内容。
 	bad := append([]byte("%PDF-1.4\n"), make([]byte, 512)...)
 	turn := materialTurnDoc(t, "坏.pdf", "application/pdf", bad)
-	wantErr(t, turn.readLocated("d", json.RawMessage(`{"page":1}`)), "未能提取任何文本")
+	wantErr(t, turn.readLocated("d", json.RawMessage(`{"page":1}`)), "未能按页树解析出任何页")
 }
 
 func TestReadDocumentInTextInstructionIsInert(t *testing.T) {
