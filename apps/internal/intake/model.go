@@ -44,6 +44,9 @@ type modelRunner struct {
 	argv    []string
 	timeout time.Duration
 	secrets []string
+	// transcriber 是本 Handler 实例装配的语音转写后端（可为 nil）：
+	// 随实例传递给材料轮次，不经全局状态，并发 Handler 互不可见。
+	transcriber *speechTranscriber
 }
 
 const modelInstructions = `You are a requirements discussion partner for this project. Work with the proposer to clarify the problem, responding concisely and directly in the user's language while continuing the conversation context.

@@ -29,6 +29,9 @@ type materialTurn struct {
 	// 同材料内容、同定位、同解析器版本只解析一次；内容更正或解析器
 	// 升级后键不同，旧派生不再复用。
 	derived map[string]locateResult
+	// transcriber 是本次轮次装配的语音转写后端（可为 nil）：随 Handler
+	// 实例显式传递，不经全局状态，并发轮次互不可见；其版本并入派生键。
+	transcriber *speechTranscriber
 }
 
 func (t *materialTurn) tools(h modeltools.Handler) modeltools.Handler {
@@ -115,12 +118,12 @@ func (t *materialTurn) readLocated(id string, raw json.RawMessage) modeltools.Re
 		return modeltools.Reply("", err)
 	}
 	a.Data = b // 片段读取器按约定直接拿原件字节，不经手授权通道
-	key := derivationCacheKey(cat, reader.Version, locKey, contentFingerprint(b))
+	key := derivationCacheKey(cat, reader.Version+transcribeVersionSuffix(t.transcriber), locKey, contentFingerprint(b))
 	t.mu.Lock()
 	cached, hit := t.derived[key]
 	t.mu.Unlock()
 	if !hit {
-		cached, err = reader.Read(a, loc)
+		cached, err = reader.Read(a, loc, t.transcriber)
 		if err != nil {
 			return modeltools.Reply("", err)
 		}

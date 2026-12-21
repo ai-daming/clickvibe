@@ -174,7 +174,7 @@ func TestReadLocatedValidatesBeforeReading(t *testing.T) {
 
 func TestReadLocatedDispatchesAndEnvelopes(t *testing.T) {
 	calls := 0
-	stubSegment(t, "document", segmentReader{Version: "test-1", Read: func(a Attachment, loc materialLocate) (locateResult, error) {
+	stubSegment(t, "document", segmentReader{Version: "test-1", Read: func(a Attachment, loc materialLocate, _ *speechTranscriber) (locateResult, error) {
 		calls++
 		if loc.Page != 2 {
 			t.Errorf("定位未透传: %+v", loc)
@@ -198,7 +198,7 @@ func TestReadLocatedDispatchesAndEnvelopes(t *testing.T) {
 
 func TestReadLocatedCacheInvalidatedByVersionAndContent(t *testing.T) {
 	calls := 0
-	stubSegment(t, "document", segmentReader{Version: "test-1", Read: func(Attachment, materialLocate) (locateResult, error) {
+	stubSegment(t, "document", segmentReader{Version: "test-1", Read: func(_ Attachment, _ materialLocate, _ *speechTranscriber) (locateResult, error) {
 		calls++
 		return locateResult{Text: "x"}, nil
 	}})
@@ -220,7 +220,7 @@ func TestReadLocatedCacheInvalidatedByVersionAndContent(t *testing.T) {
 }
 
 func TestReadLocatedImageContent(t *testing.T) {
-	stubSegment(t, "image", segmentReader{Version: "test-1", Read: func(a Attachment, loc materialLocate) (locateResult, error) {
+	stubSegment(t, "image", segmentReader{Version: "test-1", Read: func(a Attachment, loc materialLocate, _ *speechTranscriber) (locateResult, error) {
 		return locateResult{Covered: "裁剪 120,80,300,200", Images: []locateImage{{Data: []byte("png"), Mime: "image/png", Note: "裁剪区域"}}}, nil
 	}})
 	turn := &materialTurn{inputs: map[string]Attachment{"p": {ID: "p", Name: "shot.png", ContentType: "image/png", Size: 3}},
@@ -238,7 +238,7 @@ func TestReadLocatedImageContent(t *testing.T) {
 }
 
 func TestReadLocatedReaderErrorPassthrough(t *testing.T) {
-	stubSegment(t, "audio", segmentReader{Version: "test-1", Read: func(Attachment, materialLocate) (locateResult, error) {
+	stubSegment(t, "audio", segmentReader{Version: "test-1", Read: func(_ Attachment, _ materialLocate, _ *speechTranscriber) (locateResult, error) {
 		return locateResult{}, errTestDecode
 	}})
 	turn := &materialTurn{inputs: map[string]Attachment{"a": {ID: "a", ContentType: "audio/mpeg", Size: 1}},
@@ -258,7 +258,7 @@ func (*decodeTestError) Error() string {
 }
 
 func TestReadLocatedFetchFailureKeepsToolError(t *testing.T) {
-	stubSegment(t, "document", segmentReader{Version: "test-1", Read: func(Attachment, materialLocate) (locateResult, error) {
+	stubSegment(t, "document", segmentReader{Version: "test-1", Read: func(_ Attachment, _ materialLocate, _ *speechTranscriber) (locateResult, error) {
 		return locateResult{Text: "y"}, nil
 	}})
 	turn := &materialTurn{inputs: map[string]Attachment{"a": {ID: "a", ContentType: "text/plain", Size: 1}},

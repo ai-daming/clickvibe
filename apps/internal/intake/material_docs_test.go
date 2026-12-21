@@ -639,7 +639,7 @@ func TestDocumentAdapterPageSectionLinesCells(t *testing.T) {
 	a := att("报告.pdf", "application/pdf", pdf)
 
 	// page 定位：实际覆盖与未读缺口。
-	r, err := readDocumentAdapter(a, materialLocate{Page: 2})
+	r, err := readDocumentAdapter(a, materialLocate{Page: 2}, nil)
 	if err != nil {
 		t.Fatalf("page adapt: %v", err)
 	}
@@ -654,15 +654,15 @@ func TestDocumentAdapterPageSectionLinesCells(t *testing.T) {
 	}
 
 	// section 数字串转段落号；文本锚点按内容定位。
-	r, err = readDocumentAdapter(a, materialLocate{Section: "2"})
+	r, err = readDocumentAdapter(a, materialLocate{Section: "2"}, nil)
 	if err != nil || !strings.Contains(r.Text, "错误码 500") {
 		t.Fatalf("section 数字锚点: %q err %v", r.Text, err)
 	}
-	r, err = readDocumentAdapter(a, materialLocate{Section: "登录超时"})
+	r, err = readDocumentAdapter(a, materialLocate{Section: "登录超时"}, nil)
 	if err != nil || !strings.Contains(r.Text, "首页：登录超时") {
 		t.Fatalf("section 文本锚点: %q err %v", r.Text, err)
 	}
-	if _, err := readDocumentAdapter(a, materialLocate{Section: "不存在的锚点"}); err == nil {
+	if _, err := readDocumentAdapter(a, materialLocate{Section: "不存在的锚点"}, nil); err == nil {
 		t.Fatal("找不到锚点应报错，不伪造出处")
 	}
 
@@ -671,7 +671,7 @@ func TestDocumentAdapterPageSectionLinesCells(t *testing.T) {
 	for i := 1; i <= 50; i++ {
 		fmt.Fprintf(&b, "日志行 %d\n", i)
 	}
-	r, err = readDocumentAdapter(att("run.log", "text/plain", []byte(b.String())), materialLocate{Lines: "10-40"})
+	r, err = readDocumentAdapter(att("run.log", "text/plain", []byte(b.String())), materialLocate{Lines: "10-40"}, nil)
 	if err != nil {
 		t.Fatalf("lines adapt: %v", err)
 	}
@@ -684,14 +684,14 @@ func TestDocumentAdapterPageSectionLinesCells(t *testing.T) {
 	if len(r.Gaps) != 1 {
 		t.Fatalf("lines 应有未读缺口: %+v", r.Gaps)
 	}
-	r, err = readDocumentAdapter(att("run.log", "text/plain", []byte("只有一行")), materialLocate{Lines: "7"})
+	r, err = readDocumentAdapter(att("run.log", "text/plain", []byte("只有一行")), materialLocate{Lines: "7"}, nil)
 	if err != nil {
 		t.Fatalf("越界行号按既有语义收拢到末行: %v", err)
 	}
 	if !strings.Contains(r.Covered, "第 1–1 行") {
 		t.Fatalf("越界行号覆盖应如实收拢: %q", r.Covered)
 	}
-	if _, err := readDocumentAdapter(att("run.log", "text/plain", []byte("x")), materialLocate{Lines: "abc"}); err == nil {
+	if _, err := readDocumentAdapter(att("run.log", "text/plain", []byte("x")), materialLocate{Lines: "abc"}, nil); err == nil {
 		t.Fatal("lines 格式非法应报错")
 	}
 
@@ -702,7 +702,7 @@ func TestDocumentAdapterPageSectionLinesCells(t *testing.T) {
 		"xl/worksheets/sheet1.xml": xlsxXML(map[string]string{"A1": "0", "B1": "1", "A2": "2"}),
 	})
 	xa := att("数据.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", xlsx)
-	r, err = readDocumentAdapter(xa, materialLocate{Sheet: "指标", Cells: "A1:B2"})
+	r, err = readDocumentAdapter(xa, materialLocate{Sheet: "指标", Cells: "A1:B2"}, nil)
 	if err != nil {
 		t.Fatalf("cells adapt: %v", err)
 	}
@@ -712,11 +712,11 @@ func TestDocumentAdapterPageSectionLinesCells(t *testing.T) {
 	if !strings.Contains(r.Covered, "指标!A1:B2") {
 		t.Fatalf("范围覆盖错误: %q", r.Covered)
 	}
-	if _, err := readDocumentAdapter(xa, materialLocate{Sheet: "指标", Cells: "ZZZZZ99"}); err == nil {
+	if _, err := readDocumentAdapter(xa, materialLocate{Sheet: "指标", Cells: "ZZZZZ99"}, nil); err == nil {
 		t.Fatal("非法单元格应报错")
 	}
 	csv := att("清单.csv", "text/csv", []byte("名称,状态\n首页,正常\n支付,异常\n"))
-	r, err = readDocumentAdapter(csv, materialLocate{Sheet: "清单", Cells: "B2:B3"})
+	r, err = readDocumentAdapter(csv, materialLocate{Sheet: "清单", Cells: "B2:B3"}, nil)
 	if err != nil || !strings.Contains(r.Text, "B3 = 异常") {
 		t.Fatalf("csv 范围读取: %q err %v", r.Text, err)
 	}
