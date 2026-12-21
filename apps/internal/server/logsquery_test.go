@@ -204,7 +204,7 @@ func TestLogsQueryLimitTrimResidueOrder(t *testing.T) {
 	s.now = func() time.Time { return base.Add(31 * day) }
 	s.sweepIssueArchives(context.Background())
 	stored, _, err := loadArchive(filepath.Join(s.iaDir("demo", "opaque"), issueArchiveFile))
-	if err != nil || len(stored.Events) != 2 {
+	if err != nil || len(authoredEvents(stored.Events)) != 2 {
 		t.Fatalf("pack: %v %d", err, len(stored.Events))
 	}
 	// Both events restored online: the interrupted-reclaim residue.
@@ -255,7 +255,7 @@ func TestLogsQueryArtifactExportResidue(t *testing.T) {
 	s.now = func() time.Time { return base.Add(31 * day) }
 	s.sweepIssueArchives(context.Background())
 	a, _, err := loadArchive(filepath.Join(s.iaDir("demo", "opaque"), issueArchiveFile))
-	if err != nil || len(a.Events) != 3 {
+	if err != nil || len(authoredEvents(a.Events)) != 3 {
 		t.Fatalf("pack: %v %d", err, len(a.Events))
 	}
 	var done p.Event

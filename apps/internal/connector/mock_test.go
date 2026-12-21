@@ -24,6 +24,7 @@ type mockDesk struct {
 	events     []protocol.Event
 	posts      []protocol.Post
 	comments   []protocol.Comment // keyed by project/issue prefix
+	audits     []protocol.Event
 	createErr  error
 	actErr     error
 	pinErr     error
@@ -170,6 +171,34 @@ func (m *mockDesk) Posts(_ context.Context, query string) ([]protocol.Post, erro
 		}
 	}
 	return out, nil
+}
+
+// RecordAudit mimics the Server's trusted audit archive: the same event ID
+// is an idempotent no-op and a differing payload under it is refused.
+func (m *mockDesk) RecordAudit(_ context.Context, e protocol.Event) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, old := range m.audits {
+		if old.ID == e.ID {
+			sameAudit := old.Project == e.Project && old.Issue == e.Issue &&
+				old.Kind == e.Kind && old.Candidate == e.Candidate && old.Text == e.Text &&
+				(old.Audit == nil) == (e.Audit == nil) &&
+				(old.Audit == nil || *old.Audit == *e.Audit)
+			if !sameAudit {
+				return fmt.Errorf("event ID conflict")
+			}
+			return nil
+		}
+	}
+	m.audits = append(m.audits, e)
+	return nil
+}
+
+// auditSnapshot returns the recorded channel audit events for assertions.
+func (m *mockDesk) auditSnapshot() []protocol.Event {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]protocol.Event(nil), m.audits...)
 }
 
 func (m *mockDesk) addItem(project string, it protocol.Item) {

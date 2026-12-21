@@ -105,6 +105,9 @@ func sameTeamEvent(a, b p.Event) bool {
 		a.ReviewRound != b.ReviewRound || a.Candidate != b.Candidate {
 		return false
 	}
+	if (a.Audit == nil) != (b.Audit == nil) || (a.Audit != nil && *a.Audit != *b.Audit) {
+		return false
+	}
 	if !slices.Equal(a.Commits, b.Commits) {
 		return false
 	}
@@ -115,8 +118,10 @@ func sameTeamEvent(a, b p.Event) bool {
 }
 func (s *Server) archiveEvent(key string, event p.Event) error {
 	// Archive is a read-only, server-side projection: a posted value is
-	// never stored, so a client can never forge its own archival state.
+	// never stored, so a client can never forge its own archival state or
+	// forge structured audit facts through the claim log path.
 	event.ArchivePhase = ""
+	event.Audit = nil
 	b, e := os.ReadFile(filepath.Join(s.root, "origins", hash(key)))
 	if os.IsNotExist(e) {
 		return ErrStale
@@ -438,24 +443,34 @@ func (s *Server) LogsQuery(ctx context.Context, q p.LogQuery) ([]p.Event, error)
 				return nil, err
 			}
 		}
+		// Unrouted audit records carry no project/issue (or only a known
+		// project) and never belong to an issue. They are visible only to
+		// non-issue-scoped queries and only within their known facts: a
+		// project filter never matches an unknown project, and an issue
+		// filter never matches an unknown issue.
+		if err := walkEntries(s.auditLogDir(), func(e p.Event) {
+			if scanErr != nil {
+				return
+			}
+			if e.Project != "" && e.Issue != "" {
+				return
+			}
+			if e.Project != "" {
+				if _, visible := s.projects[e.Project]; !visible {
+					return
+				}
+			}
+			if q.Project != "" && e.Project != q.Project {
+				return
+			}
+			if q.Issue != "" && e.Issue != q.Issue {
+				return
+			}
+			add(e, "online")
+		}); err != nil {
+			return nil, err
+		}
 	}
 	keepNewest()
 	return es, nil
-}
-
-// Keep the human instruction even if its subsequent external effect fails.
-func (s *Server) audit(a p.Action) error {
-	e := p.Event{ID: token(), Project: a.Project, Issue: a.Issue, Role: "human", Agent: "operator", Kind: a.Action, Time: s.now().UTC().Format(time.RFC3339Nano), Text: a.Text}
-	switch a.Action {
-	case "approve":
-		e.Text = a.Head
-	case "adopt_body", "reject_body":
-		e.Text = a.Digest // the proposal version the decision was bound to
-	}
-	// The record call is shared and lock-free (the board writes under the
-	// archive lock it already holds), so the audit takes the lock here
-	// instead of re-entering it.
-	s.archive.Lock()
-	defer s.archive.Unlock()
-	return s.record(s.logdir(a.Project, a.Issue), e.ID, e)
 }

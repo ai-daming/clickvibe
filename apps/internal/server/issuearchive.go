@@ -145,10 +145,16 @@ type archivedAuthored struct {
 	Candidate                            string
 	Commits                              []string
 	Member                               *p.MemberInstance
+	// Audit is the optional structured audit payload. The omitempty tag
+	// keeps every pre-#638 event's canonical encoding — and therefore its
+	// archived fingerprint — byte-identical.
+	Audit *p.Audit `json:"Audit,omitempty"`
 }
 
 func eventFingerprint(e p.Event) string {
-	a := archivedAuthored{e.Agent, e.Role, e.Kind, e.To, e.Text, e.Session, e.Delegation, e.ReviewRound, e.Candidate, e.Commits, e.Member}
+	a := archivedAuthored{Agent: e.Agent, Role: e.Role, Kind: e.Kind, To: e.To, Text: e.Text,
+		Session: e.Session, Delegation: e.Delegation, ReviewRound: e.ReviewRound,
+		Candidate: e.Candidate, Commits: e.Commits, Member: e.Member, Audit: e.Audit}
 	if len(a.Commits) == 0 {
 		a.Commits = nil // nil and empty mean the same to slices.Equal
 	}
