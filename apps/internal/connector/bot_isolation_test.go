@@ -9,9 +9,10 @@ import (
 
 // Two bot configurations sharing one data directory must never cross:
 // conversations, drafts, confirms and pending notifications stay with the
-// app that created them, and a legacy conversation recorded before bot
-// attribution keeps its unknown owner: no responding bot claims it and the
-// chat binding stays intact.
+// app that created them, and a conversation recorded before bot
+// attribution has no provable owner: neither configuration may continue it
+// — a fresh message opens a new conversation with recorded attribution —
+// while bindings with a trusted owner keep working across a restart.
 func TestBotSwapKeepsConversationsIsolated(t *testing.T) {
 	dir := t.TempDir()
 	mk := func(app string) *Engine {
@@ -128,10 +129,10 @@ func TestBotSwapKeepsQueueAndLegacyBindingAttributed(t *testing.T) {
 		t.Fatal("bot A's own pending job must survive for bot A")
 	}
 
-	// A legacy conversation recorded before bot attribution has no
-	// provable owner in the persisted store: it is never stamped by the
-	// first bot that responds, and its chat/user binding stays intact.
-	// Regression: bot B appears first and must not claim it.
+	// A conversation recorded before bot attribution has no provable
+	// owner in the persisted store: it must not be continued by either
+	// configuration. Whoever speaks next opens their own conversation with
+	// recorded attribution; the old session stays untouched and blocked.
 	a := hA.eng
 	a.mu.Lock()
 	legacy := a.st.newConversation("feishu", "ou_a", "demo", "oc-legacy")
@@ -143,32 +144,53 @@ func TestBotSwapKeepsQueueAndLegacyBindingAttributed(t *testing.T) {
 	}
 	a.mu.Unlock()
 	// Bot B runs after a config swap (one webhook process per bot): it
-	// speaks first to the legacy chat and must not adopt it.
+	// speaks first to the legacy chat and must open its own session.
 	eB, err = newEngine(newMockDesk(), cfgB)
 	if err != nil {
 		t.Fatal(err)
 	}
 	turnB, err := eB.TalkByFeishu(context.Background(), FeishuRef{Chat: "oc-legacy"}, "ou_a", "B")
-	if err != nil || turnB.ConversationID != legacy.ID {
-		t.Fatalf("legacy 会话应原地续用保持绑定: %v %s", err, turnB.ConversationID)
+	if err != nil || turnB.ConversationID == legacy.ID {
+		t.Fatalf("无归属旧会话不得被续用，应开新会话: %v %s", err, turnB.ConversationID)
 	}
-	eB.mu.Lock()
-	got := eB.st.st.Convs[legacy.ID].Bot
-	eB.mu.Unlock()
-	if got != "" {
-		t.Fatalf("未知归属 legacy 不得被首先接话的 Bot 认领盖章, got %q", got)
+	// Bot A has no provable ownership either: after the config swap back
+	// to A (fresh process on the same data directory), it cannot continue
+	// the unattributable session any more than bot B could.
+	ea, err := newEngine(newMockDesk(), cfgA)
+	if err != nil {
+		t.Fatal(err)
 	}
-	// The persisted binding still proves the chat/user link: bot A's
-	// configuration keeps serving the same conversation in place, still
-	// without inventing an owner.
-	turnA, err := a.TalkByFeishu(context.Background(), FeishuRef{Chat: "oc-legacy"}, "ou_a", "A")
-	if err != nil || turnA.ConversationID != legacy.ID {
-		t.Fatalf("原绑定必须保留可供原 Bot 续用: %v %s", err, turnA.ConversationID)
+	turnA, err := ea.TalkByFeishu(context.Background(), FeishuRef{Chat: "oc-legacy"}, "ou_a", "A")
+	if err != nil || turnA.ConversationID == legacy.ID || turnA.ConversationID == turnB.ConversationID {
+		t.Fatalf("任一 Bot 都不得续用无归属旧会话: %v %s", err, turnA.ConversationID)
 	}
-	a.mu.Lock()
-	if got := a.st.st.Convs[legacy.ID].Bot; got != "" {
-		a.mu.Unlock()
-		t.Fatalf("legacy 会话归属必须保持未知, got %q", got)
+	ea.mu.Lock()
+	got := ea.st.st.Convs[legacy.ID]
+	if got.Bot != "" || len(got.Drafts) != 0 || got.IssueID != "" {
+		ea.mu.Unlock()
+		t.Fatalf("无归属旧会话必须保持原样不被污染: bot=%q drafts=%d issue=%q", got.Bot, len(got.Drafts), got.IssueID)
 	}
-	a.mu.Unlock()
+	ea.mu.Unlock()
+	// Neither configuration may confirm on the unproven session either.
+	if _, err := ea.Confirm(context.Background(), "ou_a", legacy.ID, 1, nil); err == nil || !strings.Contains(err.Error(), "归属未经本 Bot 配置证明") {
+		t.Fatalf("无归属旧会话不得被确认: %v", err)
+	}
+
+	// A binding with trusted persisted attribution keeps working across a
+	// restart: the conversation bot A just opened (owner recorded) survives
+	// the process and stays exclusively bot A's.
+	eA2, err := newEngine(newMockDesk(), cfgA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turnR, err := eA2.TalkByFeishu(context.Background(), FeishuRef{Chat: "oc-legacy"}, "ou_a", "重启后续用")
+	if err != nil || turnR.ConversationID != turnA.ConversationID {
+		t.Fatalf("有可信归属的旧绑定重启后必须可用: %v %s vs %s", err, turnR.ConversationID, turnA.ConversationID)
+	}
+	eA2.mu.Lock()
+	if got := eA2.st.st.Convs[turnR.ConversationID].Bot; got != "cli_a" {
+		eA2.mu.Unlock()
+		t.Fatalf("重启后归属必须保持, got %q", got)
+	}
+	eA2.mu.Unlock()
 }

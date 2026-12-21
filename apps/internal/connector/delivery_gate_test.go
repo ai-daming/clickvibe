@@ -87,16 +87,28 @@ func TestDeliveryGatePassesLegacyConversations(t *testing.T) {
 	}
 }
 
-// A legacy Feishu conversation carries no delivery ledger at all (nil), and
-// the gate treats that provable pre-tracking state as pass-through instead
-// of inventing facts it cannot backfill.
-func TestDeliveryGatePassesNilLedgerLegacyFeishu(t *testing.T) {
+// A legacy Feishu conversation carries no delivery ledger at all (nil).
+// #558: without a recorded fact a key attachment cannot be proven delivered
+// to the original topic, so both Confirm and Reuse stay closed on it — the
+// old passthrough let an annotated draft create an issue unproven. A legacy
+// round without key attachments keeps the existing behaviour, the block
+// survives a restart, and neither bot configuration on a shared data
+// directory can talk, confirm or reuse its way around the missing proof.
+func TestDeliveryGateBlocksNilLedgerLegacyFeishuKeyAttachment(t *testing.T) {
+	dir := t.TempDir()
 	cfg := testIntake(t, draftScript(testDraftJSON))
+	cfg.DataDir = dir
 	cfg.Feishu = FeishuConfig{AppID: "cli_a", AppSecret: "s3cret", VerificationToken: "vtok-1", Project: "demo", AllowedUsers: []string{"ou_a"}}
-	e, err := newEngine(newMockDesk(), cfg)
-	if err != nil {
-		t.Fatal(err)
+	open := func(app string) *Engine {
+		c := cfg
+		c.Feishu.AppID = app
+		e, err := newEngine(newMockDesk(), c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
 	}
+	e := open("cli_a")
 	turn, err := e.TalkByFeishu(context.Background(), FeishuRef{Chat: "oc1", Root: "om1"}, "ou_a", "需求")
 	if err != nil || turn.Draft == nil {
 		t.Fatalf("talk: %v", err)
@@ -106,10 +118,66 @@ func TestDeliveryGatePassesNilLedgerLegacyFeishu(t *testing.T) {
 	msgs := c.Messages
 	msgs[len(msgs)-1].Attachments = []Attachment{{ID: "m1", Name: "标注.png"}}
 	c.Delivery = nil // legacy state: no ledger was ever recorded
+	if err := e.st.save(); err != nil {
+		e.mu.Unlock()
+		t.Fatal(err)
+	}
 	e.mu.Unlock()
-	issue, err := e.Confirm(context.Background(), "ou_a", turn.ConversationID, 1, nil)
+	// 无可信归属的会话连确认入口都过不去；本配置的会话才走到投递闸。
+	if _, err := e.Confirm(context.Background(), "ou_a", turn.ConversationID, 1, nil); err == nil || !strings.Contains(err.Error(), "标注.png") || !strings.Contains(err.Error(), "尚未确认送达") {
+		t.Fatalf("无账本且有关键附件的 legacy 草稿必须拦下确认: %v", err)
+	}
+	if _, err := e.Reuse(context.Background(), "ou_a", turn.ConversationID, 1, "i1"); err == nil || !strings.Contains(err.Error(), "尚未确认送达") {
+		t.Fatalf("无账本且有关键附件的 legacy 草稿必须拦下复用: %v", err)
+	}
+
+	// The missing proof persists: after a restart the gate stays closed.
+	e2 := open("cli_a")
+	if _, err := e2.Confirm(context.Background(), "ou_a", turn.ConversationID, 1, nil); err == nil || !strings.Contains(err.Error(), "尚未确认送达") {
+		t.Fatalf("重启后仍须拦下确认: %v", err)
+	}
+
+	// Another bot configuration on the same data directory is equally
+	// unable to continue, confirm or reuse the unattributable session.
+	eb := open("cli_b")
+	turnB, err := eb.TalkByFeishu(context.Background(), FeishuRef{Chat: "oc1"}, "ou_a", "B")
+	if err != nil {
+		t.Fatalf("bot B 接话不应报错，应开自己的新会话: %v", err)
+	}
+	if turnB.ConversationID == turn.ConversationID {
+		t.Fatal("bot B 不得续用无归属的旧会话")
+	}
+	eb.mu.Lock()
+	orig := eb.st.st.Convs[turn.ConversationID]
+	untouched := orig.Bot == "cli_a" && orig.Delivery == nil && len(orig.Confirms) == 0
+	eb.mu.Unlock()
+	if !untouched {
+		t.Fatal("无账本旧会话不得被另一 Bot 认领、确认或污染投递事实")
+	}
+	if _, err := eb.Confirm(context.Background(), "ou_a", turn.ConversationID, 1, nil); err == nil || !strings.Contains(err.Error(), "归属未经本 Bot 配置证明") {
+		t.Fatalf("另一 Bot 配置不得确认旧会话: %v", err)
+	}
+	if _, err := eb.Reuse(context.Background(), "ou_a", turn.ConversationID, 1, "i1"); err == nil || !strings.Contains(err.Error(), "归属未经本 Bot 配置证明") {
+		t.Fatalf("另一 Bot 配置不得复用旧会话: %v", err)
+	}
+
+	// A legacy round without key attachments keeps the existing behaviour:
+	// the gate never invents facts, and plain text still confirms.
+	e3 := open("cli_a")
+	turn3, err := e3.TalkByFeishu(context.Background(), FeishuRef{Chat: "oc2", Root: "om2"}, "ou_a", "需求")
+	if err != nil || turn3.Draft == nil {
+		t.Fatalf("talk: %v", err)
+	}
+	e3.mu.Lock()
+	e3.st.st.Convs[turn3.ConversationID].Delivery = nil
+	if err := e3.st.save(); err != nil {
+		e3.mu.Unlock()
+		t.Fatal(err)
+	}
+	e3.mu.Unlock()
+	issue, err := e3.Confirm(context.Background(), "ou_a", turn3.ConversationID, 1, nil)
 	if err != nil || issue.ID == "" {
-		t.Fatalf("无账本的 legacy 飞书会话不得被拦下: %v %v", issue.ID, err)
+		t.Fatalf("无关键附件的 legacy 版本保留既有放行行为: %v %v", issue.ID, err)
 	}
 }
 

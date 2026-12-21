@@ -460,11 +460,11 @@ func TestAutoRootNeverWhenOriginalTopicFiltered(t *testing.T) {
 	d := &notifyDesk{mockDesk: newMockDesk()}
 	_, eng := newSocketHub(t, f, t.TempDir(), d)
 	eng.mu.Lock()
-	o := eng.st.newConversation("feishu", fsIdentity(fsChatGrp, "oc_g", "om_orig", "ou_owner"), "demo", "oc_other")
+	o := fsOwnedConv(eng, fsIdentity(fsChatGrp, "oc_g", "om_orig", "ou_owner"), "demo", "oc_other")
 	o.Root, o.IssueID = "om_orig", "5"
 	// A second original topic in the bound chat whose proposer is empty is
 	// rejected by the allowed-user filter but must equally block auto-root.
-	n := eng.st.newConversation("feishu", fsIdentity(fsChatGrp, "oc_g", "om_orig2", ""), "demo", "oc_g")
+	n := fsOwnedConv(eng, fsIdentity(fsChatGrp, "oc_g", "om_orig2", ""), "demo", "oc_g")
 	n.Root, n.IssueID = "om_orig2", "5"
 	eng.mu.Unlock()
 	it, msg := startComment("e1")
@@ -488,7 +488,7 @@ func TestAutoRootPermissions(t *testing.T) {
 	}
 	h := newFeishuHub(eng, cfg.Feishu)
 	eng.mu.Lock()
-	c := eng.st.newConversation("feishu", fsAutoUser, "demo", "oc_g")
+	c := fsOwnedConv(eng, fsAutoUser, "demo", "oc_g")
 	c.Auto, c.Root, c.IssueID = true, "om_root", "541"
 	eng.mu.Unlock()
 
@@ -515,7 +515,7 @@ func TestAutoRootPermissions(t *testing.T) {
 	}
 	// A non-auto original topic still requires its original proposer.
 	eng.mu.Lock()
-	o := eng.st.newConversation("feishu", fsIdentity(fsChatGrp, "oc_g", "om_orig", "ou_owner"), "demo", "oc_g")
+	o := fsOwnedConv(eng, fsIdentity(fsChatGrp, "oc_g", "om_orig", "ou_owner"), "demo", "oc_g")
 	o.Root, o.IssueID = "om_orig", "541"
 	eng.mu.Unlock()
 	bind := cardBind{App: "cli_x", Project: "demo", Issue: "541", Root: "om_orig",

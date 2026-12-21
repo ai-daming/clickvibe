@@ -178,14 +178,15 @@ func (e *Engine) topicBinding(chat, root, user string) *conversation {
 }
 
 // fsBotMatch reports whether a Feishu conversation is routable by the
-// currently configured bot. Conversations of another app never match:
-// swapping bot configurations on the same data directory must not let the
-// new bot continue, confirm or notify on the old bot's conversations.
-// Legacy conversations recorded before bot attribution have no provable
-// owner on file; they stay routable for continuity and are never stamped
-// with the responding bot — attribution simply remains unknown.
+// currently configured bot. Only a persisted, trusted attribution counts:
+// conversations of another app never match, and a conversation recorded
+// before bot attribution has no provable owner on file, so neither bot
+// configuration may answer, confirm or notify on it — both would otherwise
+// continue the same old session on a shared data directory. Such bindings
+// stay blocked; conversations with a recorded owner keep working across a
+// restart.
 func (e *Engine) fsBotMatch(c *conversation) bool {
-	return c.Kind == "feishu" && (c.Bot == e.cfg.Feishu.AppID || c.Bot == "")
+	return c.Kind == "feishu" && c.Bot == e.cfg.Feishu.AppID
 }
 
 // TalkByFeishu routes a Feishu message into the conversation bound to
@@ -431,14 +432,17 @@ func (e *Engine) itemOf(ctx context.Context, project, issueID string) (protocol.
 
 // undeliveredMaterial reports the name of one draft-round attachment whose
 // confirmed delivery to the original Feishu topic is still missing; empty
-// means every part arrived or the conversation carries no delivery ledger
-// at all (a legacy conversation whose facts cannot be backfilled). New
-// Feishu conversations start with an empty non-nil ledger, so the window
-// before the first send, a failed write-back and a restart all keep the
-// attachments unconfirmed and the consent gate closed. The check reads
-// only the message that carries the draft version itself.
+// means every part arrived. A missing fact blocks: a Feishu conversation
+// without any delivery ledger at all (a legacy one whose facts cannot be
+// backfilled) cannot prove a key attachment was delivered, so Confirm and
+// Reuse both stay closed on it; without key attachments the old behaviour
+// is unchanged. New Feishu conversations start with an empty non-nil
+// ledger, so the window before the first send, a failed write-back and a
+// restart all keep the attachments unconfirmed and the consent gate
+// closed. The check reads only the message that carries the draft version
+// itself.
 func undeliveredMaterial(c *conversation, version int) string {
-	if c.Kind != "feishu" || c.Delivery == nil {
+	if c.Kind != "feishu" {
 		return ""
 	}
 	for _, m := range c.Messages {
@@ -446,7 +450,7 @@ func undeliveredMaterial(c *conversation, version int) string {
 			continue
 		}
 		for _, a := range m.Attachments {
-			if a.ID != "" && !c.Delivery[a.ID] {
+			if a.ID != "" && (c.Delivery == nil || !c.Delivery[a.ID]) {
 				return a.Name
 			}
 		}
@@ -485,7 +489,7 @@ func (e *Engine) ConversationByFeishu(chat, user string) (*ConvView, bool) {
 	id, ok := e.st.st.Feishu[chat+"\x00"+user]
 	if ok {
 		conv := e.st.st.Convs[id]
-		if conv != nil && conv.Kind == "feishu" && (conv.Bot == e.cfg.Feishu.AppID || conv.Bot == "") && conv.User == user {
+		if conv != nil && conv.Kind == "feishu" && conv.Bot == e.cfg.Feishu.AppID && conv.User == user {
 			ok = true
 		} else {
 			ok = false
@@ -493,7 +497,7 @@ func (e *Engine) ConversationByFeishu(chat, user string) (*ConvView, bool) {
 	}
 	if !ok {
 		for _, conv := range e.st.st.Convs {
-			if conv.Kind == "feishu" && (conv.Bot == e.cfg.Feishu.AppID || conv.Bot == "") && conv.User == user && conv.Chat == chat {
+			if conv.Kind == "feishu" && conv.Bot == e.cfg.Feishu.AppID && conv.User == user && conv.Chat == chat {
 				id, ok = conv.ID, true
 				break
 			}
@@ -593,6 +597,7 @@ func (e *Engine) acceptLocked(job *fsJob, eventIDs ...string) (bool, error) {
 		if e.cfg.Feishu.socketChat != "" && e.st.st.Feishu[job.Chat+"\x00"+job.Who] == "" {
 			started = e.st.newConversation("feishu", job.Who, job.Project, job.Chat)
 			started.Root = job.Root
+			started.Bot = e.cfg.Feishu.AppID
 		}
 	}
 	e.st.evict()
@@ -699,17 +704,10 @@ func (e *Engine) lockedConversation(id, project, user, chat, root string) *conve
 				return conv
 			}
 		}
-		// A legacy conversation has no provable owner on file: whichever
-		// bot configuration is live keeps serving it in place for
-		// continuity, but it is never stamped as the responder's own.
-		for _, conv := range e.st.st.Convs {
-			if conv.Kind == "feishu" && conv.Bot == "" && conv.Project == project && conv.User == user && conv.Chat == chat {
-				if root != "" && conv.Root == "" {
-					conv.Root = root
-				}
-				return conv
-			}
-		}
+		// A conversation recorded before bot attribution has no provable
+		// owner: it is blocked from being continued, and a fresh message
+		// under the live bot opens a new conversation whose attribution is
+		// recorded — it never silently continues the unattributable session.
 		conv := e.st.newConversation("feishu", user, project, chat)
 		conv.Bot = bot
 		conv.Root = root
@@ -767,6 +765,9 @@ func (e *Engine) reuseLocked(ctx context.Context, user, convID string, version i
 	conv := e.st.st.Convs[convID]
 	if conv == nil || conv.User != user {
 		return protocol.Item{}, failStatus(403, "reuse", "会话不存在或当前用户无权操作")
+	}
+	if conv.Kind == "feishu" && conv.Bot != e.cfg.Feishu.AppID {
+		return protocol.Item{}, failStatus(403, "reuse", "会话归属未经本 Bot 配置证明，禁止操作")
 	}
 	// Permission is checked first; only then is the archive validated and
 	// restored, so the draft versions are readable at all.
