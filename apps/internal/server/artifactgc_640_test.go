@@ -697,3 +697,234 @@ func TestArtifact640ProtectionStates(t *testing.T) {
 		}
 	})
 }
+
+// ret640StaleStarted persists a write-ahead record that stayed "started"
+// because the process died (or the record write failed) before the
+// outcome could be saved — the exact leftover the F1 double counting
+// was reproduced from.
+func ret640StaleStarted(t *testing.T, s *Server, batch string, digest string, rel string, size int64) {
+	t.Helper()
+	run := p.CleanupBatch{
+		Batch: batch, Scope: artifactCleanupScope, Owner: "demo#opaque",
+		Project: "demo", Issue: "opaque", At: s.now().UTC(), State: "started",
+		Entries: []p.CleanupEntry{{
+			Scope: artifactCleanupScope, Owner: "demo#opaque", Target: digest, Kind: "artifact",
+			Path: rel, Reason: "temporary_expired", Action: "reclaim",
+			Reclaimable: true, EstimatedBytes: size,
+		}},
+		EstimatedBytes: size,
+	}
+	if err := s.saveCleanupRun(run); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// F1 regression: a started record left over by an interrupted round whose
+// outcome was never recorded must be settled serially, under the same
+// locks, before any later batch advances — the later batch then attributes
+// the actual release once, and a restart never recounts it.
+func TestArtifact640StaleStartedSettledBeforeAdvance(t *testing.T) {
+	s, f, project, root := setup(t, false)
+	j, _ := finishIssue(t, s, f)
+	body := strings.Repeat("stale-started-", 40)
+	sum := sha256.Sum256([]byte(body))
+	digest := fmt.Sprintf("%x", sum)
+	putArtifact(t, s, "demo", "opaque", "temporary/stale.log", body)
+	if err := s.Log(t.Context(), j.Claim, pEventArtifact(digest, "temporary/stale.log")); err != nil {
+		t.Fatal(err)
+	}
+	base := ret640Base(t, s)
+	s.now = func() time.Time { return base.Add(31 * day) }
+	// The interrupted round: the started record is on disk, the action
+	// failed before any byte moved and the failure never reached the
+	// record — the recoverable original is still in place.
+	ret640StaleStarted(t, s, "stale-batch-640", digest, "temporary/stale.log", int64(len(body)))
+
+	// A later batch advances in the same process: it must settle the
+	// stale record first (release 0, the original is still on disk) and
+	// then attribute the actual reclamation to itself alone.
+	run, err := s.ExecuteArtifactCleanup(context.Background(), "demo", "opaque")
+	if err != nil {
+		t.Fatalf("advance over stale started record: %v", err)
+	}
+	if run.State != "completed" || ret640Entry(t, run, digest).ReleasedBytes != int64(len(body)) {
+		t.Fatalf("advancing batch record: %+v", run)
+	}
+	runs := s.ArtifactRetentionRuns("demo", "opaque")
+	var stale *p.CleanupBatch
+	for i := range runs {
+		if runs[i].Batch == "stale-batch-640" {
+			stale = &runs[i]
+		}
+	}
+	if stale == nil || !stale.Reconciled || ret640Entry(t, *stale, digest).ReleasedBytes != 0 {
+		t.Fatalf("stale started record not settled to zero before advance: %+v", stale)
+	}
+	if got := ret640RunsTotal(runs); got != int64(len(body)) {
+		t.Fatalf("total after advance: got %d want %d", got, len(body))
+	}
+
+	// A restart reconciles only real interruptions; the settled stale
+	// record is never recounted.
+	s2, err := New(root, []p.Project{project}, map[string]p.Host{"demo": f}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ret640RunsTotal(s2.ArtifactRetentionRuns("demo", "opaque")); got != int64(len(body)) {
+		t.Fatalf("restart recounted a settled release: got %d want %d", got, len(body))
+	}
+	if _, err := os.Stat(filepath.Join(s.artifactDir("demo", "opaque"), digest)); !os.IsNotExist(err) {
+		t.Fatal("advancing batch did not reclaim the expired original")
+	}
+}
+
+// Legacy records formed before serialized settlement — a started batch
+// whose content a later batch already reclaimed and accounted — must
+// reconcile to the actual release, never the estimated estimate again.
+func TestArtifact640RestartReconcileHonorsLaterAttribution(t *testing.T) {
+	s, f, project, root := setup(t, false)
+	j, _ := finishIssue(t, s, f)
+	body := strings.Repeat("legacy-order-", 40)
+	sum := sha256.Sum256([]byte(body))
+	digest := fmt.Sprintf("%x", sum)
+	putArtifact(t, s, "demo", "opaque", "temporary/legacy.log", body)
+	if err := s.Log(t.Context(), j.Claim, pEventArtifact(digest, "temporary/legacy.log")); err != nil {
+		t.Fatal(err)
+	}
+	base := ret640Base(t, s)
+	s.now = func() time.Time { return base.Add(31 * day) }
+	// The on-disk end state of the old defect: stale started batch, then
+	// a later batch that reclaimed the same content and counted it.
+	ret640StaleStarted(t, s, "legacy-stale-640", digest, "temporary/legacy.log", int64(len(body)))
+	later := p.CleanupBatch{
+		Batch: "legacy-later-640", Scope: artifactCleanupScope, Owner: "demo#opaque",
+		Project: "demo", Issue: "opaque", At: s.now().UTC(), State: "completed", Reconciled: true,
+		Entries: []p.CleanupEntry{{
+			Scope: artifactCleanupScope, Owner: "demo#opaque", Target: digest, Kind: "artifact",
+			Path: "temporary/legacy.log", Reason: "temporary_expired", Action: "",
+			ReleasedBytes: int64(len(body)),
+		}},
+		ReleasedBytes: int64(len(body)),
+	}
+	if err := s.saveCleanupRun(later); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.reclaimOne(s.artifactDir("demo", "opaque"), filepath.Join(s.artifactDir("demo", "opaque"), digest), digest, "temporary"); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := New(root, []p.Project{project}, map[string]p.Host{"demo": f}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := s2.ArtifactRetentionRuns("demo", "opaque")
+	var stale *p.CleanupBatch
+	for i := range runs {
+		if runs[i].Batch == "legacy-stale-640" {
+			stale = &runs[i]
+		}
+	}
+	if stale == nil || !stale.Reconciled {
+		t.Fatalf("legacy stale record not reconciled: %+v", stale)
+	}
+	if got := ret640Entry(t, *stale, digest).ReleasedBytes; got != 0 {
+		t.Fatalf("restart recounted a release already attributed by a later batch: %+v", stale)
+	}
+	if got := ret640RunsTotal(runs); got != int64(len(body)) {
+		t.Fatalf("total after restart: got %d want %d", got, len(body))
+	}
+}
+
+// A real interruption — the action landed but no outcome was ever
+// recorded — is still counted, at the next execution entry under the
+// same locks, exactly once.
+func TestArtifact640RealInterruptionCountedAtEntry(t *testing.T) {
+	s, f, project, root := setup(t, false)
+	j, _ := finishIssue(t, s, f)
+	body := strings.Repeat("real-interrupt-", 40)
+	sum := sha256.Sum256([]byte(body))
+	digest := fmt.Sprintf("%x", sum)
+	putArtifact(t, s, "demo", "opaque", "temporary/interrupted.log", body)
+	if err := s.Log(t.Context(), j.Claim, pEventArtifact(digest, "temporary/interrupted.log")); err != nil {
+		t.Fatal(err)
+	}
+	base := ret640Base(t, s)
+	s.now = func() time.Time { return base.Add(31 * day) }
+	ret640StaleStarted(t, s, "real-interrupt-640", digest, "temporary/interrupted.log", int64(len(body)))
+	// The crash window: the action landed, the record write never did.
+	if err := s.reclaimOne(s.artifactDir("demo", "opaque"), filepath.Join(s.artifactDir("demo", "opaque"), digest), digest, "temporary"); err != nil {
+		t.Fatal(err)
+	}
+	// The next execution entry settles the interrupted batch first and
+	// counts its actual release once.
+	run, err := s.ExecuteArtifactCleanup(context.Background(), "demo", "opaque")
+	if err != nil {
+		t.Fatalf("advance over real interruption: %v", err)
+	}
+	_ = run
+	runs := s.ArtifactRetentionRuns("demo", "opaque")
+	var interrupted *p.CleanupBatch
+	for i := range runs {
+		if runs[i].Batch == "real-interrupt-640" {
+			interrupted = &runs[i]
+		}
+	}
+	if interrupted == nil || !interrupted.Reconciled || ret640Entry(t, *interrupted, digest).ReleasedBytes != int64(len(body)) {
+		t.Fatalf("real interruption not counted exactly once at entry: %+v", interrupted)
+	}
+	if got := ret640RunsTotal(runs); got != int64(len(body)) {
+		t.Fatalf("total after entry settlement: got %d want %d", got, len(body))
+	}
+	s2, err := New(root, []p.Project{project}, map[string]p.Host{"demo": f}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ret640RunsTotal(s2.ArtifactRetentionRuns("demo", "opaque")); got != int64(len(body)) {
+		t.Fatalf("restart recounted an entry-settled interruption: got %d want %d", got, len(body))
+	}
+}
+
+// When a previous started record cannot be settled safely — its history
+// is unreadable — no related cleanup action may advance: the original
+// stays in place and a readable diagnostic is returned.
+func TestArtifact640UnsettleableRecordBlocksAdvance(t *testing.T) {
+	s, f, _, _ := setup(t, false)
+	j, _ := finishIssue(t, s, f)
+	body := strings.Repeat("blocked-advance-", 40)
+	sum := sha256.Sum256([]byte(body))
+	digest := fmt.Sprintf("%x", sum)
+	putArtifact(t, s, "demo", "opaque", "temporary/blocked.log", body)
+	if err := s.Log(t.Context(), j.Claim, pEventArtifact(digest, "temporary/blocked.log")); err != nil {
+		t.Fatal(err)
+	}
+	base := ret640Base(t, s)
+	s.now = func() time.Time { return base.Add(31 * day) }
+	ret640StaleStarted(t, s, "blocked-640", digest, "temporary/blocked.log", int64(len(body)))
+	// Fault injection: the execution history is unreadable, so the stale
+	// started record cannot be settled safely.
+	histPath := s.cleanupHistoryPath("demo", "opaque")
+	good, err := os.ReadFile(histPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(histPath, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, execErr := s.ExecuteArtifactCleanup(context.Background(), "demo", "opaque")
+	if execErr == nil {
+		t.Fatal("execution advanced over an unsettleable record")
+	}
+	if _, err := os.Stat(filepath.Join(s.artifactDir("demo", "opaque"), digest)); err != nil {
+		t.Fatalf("blocked execution touched the original: %v", err)
+	}
+	// The periodic sweep refuses the same way and keeps the original.
+	if err := os.WriteFile(histPath, good, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(histPath, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.sweepIssueArchives(context.Background())
+	if _, err := os.Stat(filepath.Join(s.artifactDir("demo", "opaque"), digest)); err != nil {
+		t.Fatalf("blocked sweep touched the original: %v", err)
+	}
+}

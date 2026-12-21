@@ -641,7 +641,8 @@ func artifactRefsRetention(rels []string) (formal bool, retention time.Duration,
 	return formal, retention, category
 }
 
-// reclaimArtifacts runs the retention sweep for one ended issue. The
+// reclaimArtifacts runs the retention sweep for one ended issue, on the
+// periodic sweep and the explicit execution entry alike. The
 // caller holds the project lock and the archive lock; the references are
 // collected once, the shared planner derives the whole batch, and only
 // verified content is ever reclaimed. Every action re-checks pending/keep
@@ -651,6 +652,14 @@ func artifactRefsRetention(rels []string) (formal bool, retention time.Duration,
 func (s *Server) reclaimArtifacts(ctx context.Context, m endMark, a *issueArchive, d *decision) error {
 	if m.EndedAt.IsZero() {
 		return nil
+	}
+	// Settle older started records first, under the same locks this
+	// execution already holds: a release the disk shows while settling is
+	// then attributable to that older run alone, and this batch's own
+	// accounting never overlaps it. If settlement is not safe (unreadable
+	// or unpersistable record), no related action may advance.
+	if err := s.settleStartedRuns(m.Project, m.Issue); err != nil {
+		return err
 	}
 	st, err := s.collectArtifactRefState(m.Project, m.Issue, a, d)
 	if err != nil {

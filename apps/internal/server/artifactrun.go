@@ -124,11 +124,29 @@ func (s *Server) ArtifactRetentionRunsAll() []p.CleanupBatch {
 	return out
 }
 
+// laterCountedAttribution reports whether a later batch of the same
+// issue already acted on the same content and accounted a release for
+// it. A settled-in-order history can only produce this for records left
+// started by an older build; crediting such a run again would attribute
+// the same bytes twice.
+func laterCountedAttribution(later []p.CleanupBatch, target string) bool {
+	for _, r := range later {
+		for _, e := range r.Entries {
+			if e.Target == target && e.Failure == "" && e.Action == "" && e.ReleasedBytes > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // reconcileCleanupRun replays one interrupted batch record against the
 // real disk state: only bytes actually gone from the content are counted,
-// a completed zero is never counted twice, and an anomaly is recorded as
-// a readable failure rather than fabricated success.
-func (s *Server) reconcileCleanupRun(run *p.CleanupBatch) bool {
+// a completed zero is never counted twice, a release already attributed
+// by a later batch of the same issue is never counted again, and an
+// anomaly is recorded as a readable failure rather than fabricated
+// success.
+func (s *Server) reconcileCleanupRun(run *p.CleanupBatch, later []p.CleanupBatch) bool {
 	if run.State != "started" {
 		return false
 	}
@@ -144,13 +162,14 @@ func (s *Server) reconcileCleanupRun(run *p.CleanupBatch) bool {
 		if e.Failure != "" {
 			continue
 		}
+		attributed := laterCountedAttribution(later, e.Target)
 		status := artifactContentStatus(adir, e.Target)
 		cur := digestFileBytes(adir, e.Target)
 		switch e.Action {
 		case "compress":
 			switch status {
 			case "compressed":
-				if e.EstimatedBytes > cur {
+				if !attributed && e.EstimatedBytes > cur {
 					e.ReleasedBytes = e.EstimatedBytes - cur
 				}
 				e.Action = ""
@@ -166,7 +185,10 @@ func (s *Server) reconcileCleanupRun(run *p.CleanupBatch) bool {
 		case "reclaim":
 			switch status {
 			case "expired":
-				if cur > 0 {
+				if attributed {
+					// A later batch already accounted this content's
+					// release; the observed empty slot is its doing.
+				} else if cur > 0 {
 					if e.EstimatedBytes > cur {
 						e.ReleasedBytes = e.EstimatedBytes - cur
 					}
@@ -181,7 +203,7 @@ func (s *Server) reconcileCleanupRun(run *p.CleanupBatch) bool {
 				// expiry failed). Count only the observed content delta;
 				// the next sweep plans from the current bytes and never
 				// counts them again.
-				if e.EstimatedBytes > cur {
+				if !attributed && e.EstimatedBytes > cur {
 					e.ReleasedBytes = e.EstimatedBytes - cur
 				}
 			case "missing":
@@ -203,8 +225,46 @@ func (s *Server) reconcileCleanupRun(run *p.CleanupBatch) bool {
 	return true
 }
 
+// settleStartedRuns settles every still-started execution record of one
+// issue, oldest first, from the real disk state and persists the result.
+// Callers hold the project and archive locks, so a batch that is being
+// settled can never race a batch that is about to act: with settlement
+// serialized ahead of every execution entry (periodic sweep and explicit
+// execution alike), the disk delta observed while settling a started run
+// is that run's own doing and attributing it once is safe. When a started
+// record cannot be settled safely — its history is unreadable or the
+// settlement cannot be persisted — the error is returned and the caller
+// must not advance any related cleanup action.
+func (s *Server) settleStartedRuns(project, issue string) error {
+	hist, err := s.loadCleanupHistory(project, issue)
+	if err != nil {
+		return fmt.Errorf("settle previous cleanup records: %w", err)
+	}
+	changed := false
+	for i := range hist.Runs {
+		if hist.Runs[i].State == "started" && !hist.Runs[i].Reconciled {
+			if s.reconcileCleanupRun(&hist.Runs[i], hist.Runs[i+1:]) {
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return nil
+	}
+	if err := s.ensureCleanupDir(); err != nil {
+		return fmt.Errorf("settle previous cleanup records: %w", err)
+	}
+	if err := s.atomicWrite(s.cleanupHistoryPath(project, issue), hist); err != nil {
+		return fmt.Errorf("settle previous cleanup records: %w", err)
+	}
+	return nil
+}
+
 // reconcileArtifactCleanup scans persisted execution records once after a
 // restart and reconciles every interrupted batch from observed disk state.
+// Before any execution entry can act, settleStartedRuns applies the same
+// reconciliation under the execution locks, so a later batch never runs
+// while an older started record is unsettled.
 func (s *Server) reconcileArtifactCleanup() error {
 	files, err := os.ReadDir(filepath.Join(s.root, artifactCleanupDir))
 	if os.IsNotExist(err) {
@@ -236,7 +296,7 @@ func (s *Server) reconcileArtifactCleanup() error {
 		changed := false
 		for i := range hist.Runs {
 			if hist.Runs[i].State == "started" && !hist.Runs[i].Reconciled {
-				s.reconcileCleanupRun(&hist.Runs[i])
+				s.reconcileCleanupRun(&hist.Runs[i], hist.Runs[i+1:])
 				changed = true
 			}
 		}
