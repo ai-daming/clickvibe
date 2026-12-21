@@ -17,7 +17,7 @@ import (
 )
 
 // mediaSegmentVersion 用于派生复用缓存；修改解析逻辑时递增。
-const mediaSegmentVersion = "media-3"
+const mediaSegmentVersion = "media-5"
 
 // mediaReadTimeout 限制单件片段解析的外部命令耗时。
 const mediaReadTimeout = 10 * time.Second
@@ -86,53 +86,40 @@ func maxInt(a, b int) int {
 	return b
 }
 
-// readAudioSegment 返回请求范围内实际可回听的有界 WAV 音频片段。覆盖
-// 仅计成功返回的片段；解码失败、越界与转写能力缺口如实记入 Gaps。
-// 进程内不做语音转写，需要语音内容时用返回的片段直接回听。
+// readAudioSegment 解码并验证请求范围内实际可读的有界 WAV 音频片段。
+// 覆盖仅计成功返回的片段；解码失败、越界与转写能力缺口如实记入 Gaps。
+// 片段不进入模型上下文：模型没有音频输入，未读范围在 Notes 里如实说明，
+// 人工回听可用 cv_attach 按相同时间截取片段或回听会话原件。
 func readAudioSegment(a Attachment, l materialLocate) (locateResult, error) {
 	if l.Start == nil {
-		return locateResult{}, errors.New("音频定位需要 start（秒），end 省略表示到材料末尾")
+		return locateResult{}, errors.New("音频定位需要 start（秒），end 省略表示有界到材料末尾")
 	}
 	r := locateResult{}
 	start := *l.Start
 	if start < 0 {
 		start = 0
 	}
-	end := start
-	if l.End != nil && *l.End > start {
-		end = *l.End
-	}
 	dur, durNote, derr := mediaDuration(a)
-	if derr == nil {
-		if start > dur {
-			r.Gaps = append(r.Gaps, fmt.Sprintf("请求起点 %.2f 秒超出时长 %.2f 秒，该范围无内容", start, dur))
-			end = start
-		}
-		if end > dur {
-			end = dur
-			if end > start {
-				r.Gaps = append(r.Gaps, "请求终点超出音频时长，已按实际末尾截断")
-			}
-		}
-	}
+	end, capped, gaps := resolveAudioWindow(start, l.End, dur, derr == nil)
+	r.Gaps = append(r.Gaps, gaps...)
+	coveredEnd := start
 	if end > start {
 		reqEnd := end
-		end, truncated := clampAudioWindow(start, end)
 		wav, err := extractAudioSegment(a, start, end)
 		if err != nil {
 			r.Gaps = append(r.Gaps, fmt.Sprintf("无法解码 %.2f–%.2f 秒音频，未返回任何片段，请回听会话原件（%v）", start, reqEnd, err))
 		} else {
 			got, _ := wavDuration(wav)
-			coveredEnd := start + got
+			coveredEnd = start + got
 			if coveredEnd < end-0.01 {
 				r.Gaps = append(r.Gaps, fmt.Sprintf("实际可解码末尾 %.2f 秒，请求范围 %.2f–%.2f 秒的超出部分无内容", coveredEnd, coveredEnd, reqEnd))
 			}
-			if truncated {
-				r.Gaps = append(r.Gaps, fmt.Sprintf("单次片段上限 %d 秒，已按 %.2f–%.2f 秒返回，剩余部分需再次请求", audioSegmentMaxSeconds, start, end))
+			if capped {
+				r.Gaps = append(r.Gaps, "end 省略或范围过长：剩余部分需再次请求")
 			}
-			r.Audio = append(r.Audio, locateAudio{Data: wav, Mime: "audio/wav",
+			r.Audio = append(r.Audio, locateAudio{Data: wav, Mime: "audio/wav", Start: start, End: coveredEnd,
 				Note: fmt.Sprintf("《%s》%.2f–%.2f 秒音频片段", a.Name, start, coveredEnd)})
-			covered := fmt.Sprintf("已返回 %.2f–%.2f 秒 WAV 音频片段（%.2f 秒），可直接回听", start, coveredEnd, got)
+			covered := fmt.Sprintf("已解码 %.2f–%.2f 秒 WAV 音频片段（%.2f 秒）", start, coveredEnd, got)
 			if derr == nil {
 				covered += fmt.Sprintf("，总时长 %.2f 秒", dur)
 			}
@@ -142,9 +129,61 @@ func readAudioSegment(a Attachment, l materialLocate) (locateResult, error) {
 	if derr != nil {
 		r.Notes = append(r.Notes, "总时长未知（"+durNote+"）")
 	}
-	r.Gaps = append(r.Gaps, "无语音转写能力：本读取不产出文字，语音内容以返回片段或回听会话原件为准")
-	r.Notes = append(r.Notes, "以上为片段返回与解码说明，不是对语音内容的观察或推断")
+	r.Notes = append(r.Notes, audioUnreadNote(start, coveredEnd))
+	r.Gaps = append(r.Gaps, "无语音转写能力：本读取不产出文字，语音内容以回听为准，不伪造内容")
 	return r, nil
+}
+
+// audioUnreadNote 区分解码、模型已读与人工可回听：解码成功只证明片段
+// 字节有效；模型没有音频输入，该范围模型未读；人工可按范围回听。
+func audioUnreadNote(start, end float64) string {
+	if end <= start {
+		return fmt.Sprintf("模型没有音频输入：%.2f 秒之后未返回任何片段，未听范围为请求的全部剩余部分；人工可回听会话原件", start)
+	}
+	return fmt.Sprintf("模型没有音频输入：%.2f–%.2f 秒片段仅完成解码验证，模型未读；人工可回听该范围（cv_attach 传 source_id、start、end，或回听会话原件）", start, end)
+}
+
+// resolveAudioWindow 依据请求与实际时长确定解码窗口 [start, end)：end
+// 省略时与语音统一采用有界到末尾——到材料末尾且不超过单次上限；时长
+// 未知时按单次上限给出有界窗口，超出部分由解码尾部如实报告。返回窗口
+// 终点、是否触及单次上限与需要先行记入的缺口。
+func resolveAudioWindow(start float64, req *float64, dur float64, durKnown bool) (float64, bool, []string) {
+	end := start
+	omitted := req == nil
+	if !omitted && *req > start {
+		end = *req
+	}
+	var gaps []string
+	if durKnown {
+		if start > dur {
+			return start, false, []string{fmt.Sprintf("请求起点 %.2f 秒超出时长 %.2f 秒，该范围无内容", start, dur)}
+		}
+		if omitted && end < dur {
+			end = dur
+		} else if end > dur {
+			end = dur
+			if !omitted {
+				gaps = append(gaps, "请求终点超出音频时长，已按实际末尾截断")
+			}
+		}
+	}
+	if e, tr := clampAudioWindow(start, end); tr {
+		end = e
+		if omitted {
+			gaps = append(gaps, fmt.Sprintf("end 省略：按有界到末尾返回 %.2f–%.2f 秒，单次片段上限 %d 秒，剩余部分需再次请求", start, end, audioSegmentMaxSeconds))
+		} else {
+			gaps = append(gaps, fmt.Sprintf("单次片段上限 %d 秒，已按 %.2f–%.2f 秒返回，剩余部分需再次请求", audioSegmentMaxSeconds, start, end))
+		}
+		return end, true, gaps
+	}
+	if end <= start {
+		if omitted && !durKnown {
+			// 时长未知且省略 end：给有界窗口，由解码结果如实报告实际末尾。
+			end = start + audioSegmentMaxSeconds
+		}
+		return end, false, gaps
+	}
+	return end, false, gaps
 }
 
 // clampAudioWindow 限制单次返回的窗口长度；返回截断后的终点与是否截断。
@@ -178,9 +217,10 @@ func extractAudioSegment(a Attachment, start, end float64) ([]byte, error) {
 	return out, nil
 }
 
-// readVideoSegment 取指定时间附近一帧关键帧；指定 end 时同时提取窗口内
-// 音轨为可回听的 WAV 片段。覆盖仅计成功返回的片段：取帧失败只记缺口，
-// 不计入 Covered；无音轨与解码失败分开说明。
+// readVideoSegment 取指定时间附近一帧关键帧，音轨窗口与语音统一采用
+// 有界到末尾：指定 end 时取窗口内音轨，end 省略时取从 start 到材料末尾
+// 且不超过单次上限的有界窗口。覆盖仅计成功返回的片段：取帧失败只记缺
+// 口，不计入 Covered；无音轨与解码失败分开说明。
 func readVideoSegment(a Attachment, l materialLocate) (locateResult, error) {
 	at := 0.0
 	if l.Start != nil {
@@ -206,31 +246,33 @@ func readVideoSegment(a Attachment, l materialLocate) (locateResult, error) {
 	} else {
 		r.Notes = append(r.Notes, "总时长未知（"+durNote+"）")
 	}
-	if l.End != nil && *l.End > at {
-		end, truncated := clampAudioWindow(at, *l.End)
-		if hasAudioTrack(a) {
+	if hasAudioTrack(a) {
+		end, capped, gaps := resolveAudioWindow(at, l.End, dur, derr == nil)
+		r.Gaps = append(r.Gaps, gaps...)
+		coveredEnd := at
+		if end > at {
+			reqEnd := end
 			wav, aerr := extractAudioSegment(a, at, end)
 			if aerr != nil {
-				r.Gaps = append(r.Gaps, fmt.Sprintf("无法解码 %.2f–%.2f 秒音轨，未返回音频片段，请回听会话原件（%v）", at, end, aerr))
+				r.Gaps = append(r.Gaps, fmt.Sprintf("无法解码 %.2f–%.2f 秒音轨，未返回音频片段，请回听会话原件（%v）", at, reqEnd, aerr))
 			} else {
 				got, _ := wavDuration(wav)
-				coveredEnd := at + got
+				coveredEnd = at + got
 				if coveredEnd < end-0.01 {
 					r.Gaps = append(r.Gaps, fmt.Sprintf("音轨实际可解码末尾 %.2f 秒，请求窗口的超出部分无内容", coveredEnd))
 				}
-				if truncated {
-					r.Gaps = append(r.Gaps, fmt.Sprintf("单次片段上限 %d 秒，已按 %.2f–%.2f 秒返回", audioSegmentMaxSeconds, at, end))
+				if capped {
+					r.Gaps = append(r.Gaps, "end 省略或范围过长：剩余部分需再次请求")
 				}
-				r.Audio = append(r.Audio, locateAudio{Data: wav, Mime: "audio/wav",
+				r.Audio = append(r.Audio, locateAudio{Data: wav, Mime: "audio/wav", Start: at, End: coveredEnd,
 					Note: fmt.Sprintf("《%s》%.2f–%.2f 秒音轨片段", a.Name, at, coveredEnd)})
 				covered = append(covered, fmt.Sprintf("%.2f–%.2f 秒音轨 WAV 片段（%.2f 秒）", at, coveredEnd, got))
 			}
-		} else {
-			r.Gaps = append(r.Gaps, "该录屏没有音轨，无法返回音频片段")
 		}
-		r.Gaps = append(r.Gaps, "无语音转写能力：窗口内语音内容以返回片段或回听会话原件为准")
+		r.Notes = append(r.Notes, audioUnreadNote(at, coveredEnd))
+		r.Gaps = append(r.Gaps, "无语音转写能力：窗口内语音内容以回听为准，不伪造内容")
 	} else {
-		r.Gaps = append(r.Gaps, fmt.Sprintf("未指定 end：仅读取 %.2f 秒附近关键帧，窗口内语音未单独读取", at))
+		r.Gaps = append(r.Gaps, "该录屏没有音轨，无法返回音频片段")
 	}
 	if len(covered) > 0 {
 		r.Covered = "已返回 " + strings.Join(covered, " 与 ")

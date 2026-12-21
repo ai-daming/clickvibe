@@ -351,13 +351,13 @@ func TestMaterialToolsStayInConversation(t *testing.T) {
 		t.Fatal("must not treat binary as text")
 	}
 	for _, args := range []string{`{"source_id":"../other"}`, `{"name":"../secret.md","content":"a"}`, `{"path":"/etc/hosts"}`, `{"name":"a.txt","content":"12345"}`} {
-		if err = m.attach([]byte(args)); err == nil {
+		if _, err = m.attach([]byte(args)); err == nil {
 			t.Fatal("unexpected reply", args)
 		}
 	}
 	original, _ := json.Marshal(map[string]string{"source_id": f[0].ID})
 	for range 2 {
-		if err = m.attach(original); err != nil {
+		if _, err = m.attach(original); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -365,8 +365,11 @@ func TestMaterialToolsStayInConversation(t *testing.T) {
 		t.Fatal(results)
 	}
 	other := materialTurn{readFile: readFile, limit: 10}
-	if !other.read(f[0].ID).IsError || other.attach(original) == nil {
-		t.Fatal("another conversation could read or send the original")
+	if !other.read(f[0].ID).IsError {
+		t.Fatal("another conversation could read the original")
+	}
+	if _, err := other.attach(original); err == nil {
+		t.Fatal("another conversation could send the original")
 	}
 }
 

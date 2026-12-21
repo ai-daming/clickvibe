@@ -28,11 +28,14 @@ type locateImage struct {
 	Note string
 }
 
-// locateAudio 是定位读取返回的一段可直接回听的音频片段（PCM WAV）。
+// locateAudio 是定位读取解码出的一段音频片段（PCM WAV）。解码成功不等于
+// 模型已读：模型没有音频输入，片段不进入模型上下文，只作为人工回听的
+// 依据与范围记录；Note 带原件身份与覆盖范围，Start/End 是实际覆盖窗口。
 type locateAudio struct {
-	Data []byte
-	Mime string
-	Note string
+	Data       []byte
+	Mime       string
+	Note       string
+	Start, End float64
 }
 
 // locateResult 是片段读取器返回的实际覆盖结果。Covered 描述实际返回并

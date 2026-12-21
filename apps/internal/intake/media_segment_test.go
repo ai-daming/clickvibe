@@ -160,7 +160,7 @@ func TestReadAudioSegmentReturnsPlayableSegment(t *testing.T) {
 	if got := decodeWAVSeconds(t, r.Audio[0].Data); got < 0.9 || got > 1.1 {
 		t.Fatalf("片段实际时长 = %.2f, 期望约 1.00", got)
 	}
-	if !strings.Contains(r.Covered, "已返回 0.50–1.50") || !strings.Contains(r.Covered, "总时长 2.00") {
+	if !strings.Contains(r.Covered, "已解码 0.50–1.50") || !strings.Contains(r.Covered, "总时长 2.00") {
 		t.Fatalf("覆盖说明不对: %q", r.Covered)
 	}
 	var hasGap bool
@@ -289,3 +289,89 @@ func testVideoMP4(t *testing.T) []byte {
 }
 
 func ptr(f float64) *float64 { return &f }
+
+
+// TestResolveAudioWindowOmittedEndBoundedToEnd 覆盖统一的有界到末尾窗口。
+func TestResolveAudioWindowOmittedEndBoundedToEnd(t *testing.T) {
+	end, capped, gaps := resolveAudioWindow(1, nil, 3, true)
+	if end != 3 || capped || len(gaps) != 0 {
+		t.Fatalf("省略 end 应到材料末尾: end=%v capped=%v gaps=%v", end, capped, gaps)
+	}
+	end, capped, _ = resolveAudioWindow(10, nil, 300, true)
+	if end != 130 || !capped {
+		t.Fatalf("省略 end 应受单次上限约束: end=%v capped=%v", end, capped)
+	}
+	end, capped, _ = resolveAudioWindow(2, nil, 0, false)
+	if end != 122 || capped {
+		t.Fatalf("时长未知且省略 end 应给有界窗口: end=%v", end)
+	}
+	end, _, gaps = resolveAudioWindow(1, f32(2), 3, true)
+	if end != 2 || len(gaps) != 0 {
+		t.Fatalf("end 大于 start 时应按请求: end=%v gaps=%v", end, gaps)
+	}
+	end, _, gaps = resolveAudioWindow(1, f32(9), 3, true)
+	if end != 3 || !strings.Contains(strings.Join(gaps, ";"), "截断") {
+		t.Fatalf("终点超出末尾应截断并记缺口: end=%v gaps=%v", end, gaps)
+	}
+	end, _, gaps = resolveAudioWindow(5, nil, 3, true)
+	if end != 5 || !strings.Contains(strings.Join(gaps, ";"), "超出时长") {
+		t.Fatalf("起点超出末尾应记缺口: end=%v gaps=%v", end, gaps)
+	}
+}
+
+// TestReadAudioSegmentOmittedEndReturnsBoundedTail 省略 end 时返回从
+// start 到材料末尾的实际片段，并明确模型未读与人工回听。
+func TestReadAudioSegmentOmittedEndReturnsBoundedTail(t *testing.T) {
+	mediaToolAvailable(t)
+	r, err := readAudioSegment(Attachment{Name: "a.wav", ContentType: "audio/wav", Data: wavBytes(t, 2)},
+		materialLocate{Start: f32(1.5)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Audio) != 1 {
+		t.Fatalf("省略 end 应返回有界到末尾的片段: %+v", r)
+	}
+	if got := decodeWAVSeconds(t, r.Audio[0].Data); got < 0.4 || got > 0.6 {
+		t.Fatalf("片段时长 = %.2f, 期望约 0.50", got)
+	}
+	notes := strings.Join(r.Notes, ";")
+	if !strings.Contains(notes, "模型没有音频输入") || !strings.Contains(notes, "模型未读") || !strings.Contains(notes, "人工可回听") {
+		t.Fatalf("应区分解码、模型已读与人工回听: %q", notes)
+	}
+	// 起点超出末尾：无片段，未听范围如实说明。
+	r, err = readAudioSegment(Attachment{ContentType: "audio/wav", Data: wavBytes(t, 1)}, materialLocate{Start: f32(3)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Audio) != 0 || !strings.Contains(strings.Join(r.Notes, ";"), "未听范围") {
+		t.Fatalf("超范围应说明未听范围: %+v", r)
+	}
+}
+
+// TestReadVideoSegmentOmittedEndBoundedAudio 省略 end 时录屏与语音统一：
+// 帧加有界到末尾的音轨窗口。
+func TestReadVideoSegmentOmittedEndBoundedAudio(t *testing.T) {
+	mediaToolAvailable(t)
+	cmd := exec.Command("ffmpeg", "-v", "error",
+		"-f", "lavfi", "-i", "testsrc=duration=3:size=160x120:rate=10",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+		"-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+		"-f", "matroska", "pipe:1")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Skipf("无法生成含音轨样例: %v", err)
+	}
+	r, err := readVideoSegment(Attachment{Name: "screen.mkv", ContentType: "video/webm", Data: out}, materialLocate{Start: f32(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Images) != 1 || len(r.Audio) != 1 {
+		t.Fatalf("省略 end 应返回帧与有界音轨: %+v", r)
+	}
+	if got := decodeWAVSeconds(t, r.Audio[0].Data); got < 1.9 || got > 2.1 {
+		t.Fatalf("有界音轨时长 = %.2f, 期望约 2.00", got)
+	}
+	if !strings.Contains(r.Covered, "音轨") {
+		t.Fatalf("有界音轨应计入覆盖: %q", r.Covered)
+	}
+}
