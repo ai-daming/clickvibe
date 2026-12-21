@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -138,11 +139,17 @@ func recomputeCopyReleased(batch *p.CleanupBatch) {
 }
 
 // reconcileCopyCleanup verifies a write-ahead started batch from an
-// interrupted process against the real trend file. It only counts the
-// estimated release when the old points are actually gone; a still-present
-// old point is left for a later sweep with zero counted, and an unreadable
-// history is recorded as a readable failure. Running this twice never
-// counts the same release again because the record is marked Reconciled.
+// interrupted process against the real trend file and the persisted
+// pre-cleanup original. A usable restore file with an unusable live
+// history means the committed rewrite never verified and the process
+// died before restoring: the original is recovered from disk now. A
+// usable restore file identical to the live history means the process
+// died before the commit: nothing was released. It only counts the
+// estimated release when the old points are actually gone; a
+// still-present old point is left for a later sweep with zero counted,
+// and an unreadable history is recorded as a readable failure. Running
+// this twice never counts the same release again because the record is
+// marked Reconciled.
 func (s *Server) reconcileCopyCleanup() error {
 	hist, err := s.loadCopyCleanupHistory()
 	if err != nil {
@@ -169,9 +176,37 @@ func (s *Server) reconcileCopyCleanup() error {
 		}
 		e := &run.Entries[reclaimIdx]
 		st := s.readCopyTrendDisk()
+		restore, haveRestore := s.readCopyTrendRestore()
 		switch {
+		case haveRestore && !st.usable:
+			// The committed rewrite never verified and the process died
+			// before restoring: recover the persisted original. The
+			// restore file stays behind if the recovery itself fails, so
+			// the next start can try again.
+			if rerr := s.restoreCopyTrendFromRestore(restore.points); rerr != nil {
+				if e.Failure == "" {
+					e.Failure = copyReasonReconcileFailed
+					run.Failure = copyReasonReconcileFailed
+				}
+			} else {
+				if e.Failure == "" {
+					e.Failure = copyReasonVerifyFailed
+					run.Failure = copyReasonVerifyFailed
+				}
+				if rerr := s.removeCopyTrendRestore(); rerr != nil && e.Failure == "" {
+					e.Failure = copyReasonReconcileFailed
+					run.Failure = copyReasonReconcileFailed
+				}
+			}
 		case !st.usable:
 			if e.Failure == "" {
+				e.Failure = copyReasonReconcileFailed
+				run.Failure = copyReasonReconcileFailed
+			}
+		case haveRestore && reflect.DeepEqual(st.points, restore.points):
+			// Interrupted before the staged copy was committed: the live
+			// history is still the pre-cleanup original; nothing released.
+			if rerr := s.removeCopyTrendRestore(); rerr != nil && e.Failure == "" {
 				e.Failure = copyReasonReconcileFailed
 				run.Failure = copyReasonReconcileFailed
 			}
@@ -187,6 +222,15 @@ func (s *Server) reconcileCopyCleanup() error {
 			if !oldLeft {
 				e.ReleasedBytes = e.EstimatedBytes
 				e.Action = ""
+			}
+			if !oldLeft || haveRestore {
+				// A verified commit is final; the restore copy of an
+				// uncommitted or externally changed round is dropped only
+				// when it can no longer mislead a later recovery.
+				if rerr := s.removeCopyTrendRestore(); rerr != nil && e.Failure == "" {
+					e.Failure = copyReasonReconcileFailed
+					run.Failure = copyReasonReconcileFailed
+				}
 			}
 		}
 		recomputeCopyReleased(run)

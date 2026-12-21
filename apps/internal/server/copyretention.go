@@ -22,11 +22,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
 	"time"
+
+	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -62,6 +65,15 @@ func (s *Server) copyTrendPath() string {
 	return filepath.Join(s.root, "storage", "trend.json")
 }
 
+// copyTrendRestorePath is the pre-cleanup original kept on disk for the
+// whole rewrite window: from before the staged history is committed
+// until the rewritten history has verified, it lets both a live sweep
+// and a restart reconcile recover the original points without trusting
+// process memory.
+func (s *Server) copyTrendRestorePath() string {
+	return filepath.Join(s.root, "storage", "trend.json.restore")
+}
+
 // copyTrendWindowStart is the existing UTC calendar window: today and the
 // previous six days.
 func copyTrendWindowStart(now time.Time) time.Time {
@@ -81,12 +93,12 @@ func copyTrendReliable(at, now time.Time) bool {
 	return !at.IsZero() && at.Unix() > 0 && !at.After(now.Add(storageClockSkew))
 }
 
-// readCopyTrendDisk reads the on-disk history without following a link or
-// blocking on a special file. A missing history is absent (not corrupt);
-// a non-regular object, an unreadable/oversized file or malformed JSON is
-// retained and described by a fixed reason, never treated as empty.
-func (s *Server) readCopyTrendDisk() copyTrendDiskState {
-	path := s.copyTrendPath()
+// readTrendFileAt reads one on-disk history file without following a
+// link or blocking on a special file. A missing file is absent (not
+// corrupt); a non-regular object, an unreadable/oversized file or
+// malformed JSON is retained and described by a fixed reason, never
+// treated as empty.
+func readTrendFileAt(path string) copyTrendDiskState {
 	dir := filepath.Dir(path)
 	if info, err := os.Lstat(dir); err != nil {
 		if os.IsNotExist(err) {
@@ -123,6 +135,30 @@ func (s *Server) readCopyTrendDisk() copyTrendDiskState {
 	st.usable = true
 	st.points = points
 	return st
+}
+
+func (s *Server) readCopyTrendDisk() copyTrendDiskState {
+	return readTrendFileAt(s.copyTrendPath())
+}
+
+// readCopyTrendRestore reads the persisted pre-cleanup original, if one
+// is present and usable.
+func (s *Server) readCopyTrendRestore() (copyTrendDiskState, bool) {
+	st := readTrendFileAt(s.copyTrendRestorePath())
+	return st, st.usable
+}
+
+// restoreCopyTrendFromRestore rewrites the live history from the
+// persisted pre-cleanup original and verifies the result by reading it
+// back; a failed recovery is reported, never silently accepted.
+func (s *Server) restoreCopyTrendFromRestore(points []trendPoint) error {
+	if err := s.atomicWrite(s.copyTrendPath(), points); err != nil {
+		return err
+	}
+	if back := s.readCopyTrendDisk(); !back.usable || !reflect.DeepEqual(back.points, points) {
+		return errors.New(copyReasonVerifyFailed)
+	}
+	return nil
 }
 
 // copyTrendPointsBytes is the compact JSON size of a group of points.
@@ -283,13 +319,26 @@ func (s *Server) copyRetentionBatch(now time.Time) (p.CleanupBatch, bool) {
 	return b, true
 }
 
+// removeCopyTrendRestore clears the persisted pre-cleanup original;
+// a missing file is already clear. A removal failure is returned for a
+// bounded diagnostic and never changes a recorded accounting outcome.
+func (s *Server) removeCopyTrendRestore() error {
+	if err := os.Remove(s.copyTrendRestorePath()); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
 // sweepCopyRetention runs one trend cleanup round. It writes nothing when
 // the history is absent or already inside its window; a corrupt, unreadable
 // or symlinked history is retained with no rewrite. A real cleanup saves a
-// write-ahead started record before the atomic rewrite, verifies the new
-// history by reading it back and comparing the decoded points exactly, and
-// records the actual on-disk size delta. A failure keeps the old file and
-// records a bounded, redacted failure.
+// write-ahead started record, persists the pre-cleanup original to a
+// restore file, writes the replacement to a staged copy that is verified
+// in place before the commit rename, verifies the committed history by
+// reading it back, and records the actual on-disk size delta. A failure
+// restores the persisted original and records a bounded, redacted failure;
+// an interruption after the commit is recovered from the restore file on
+// the next start.
 func (s *Server) sweepCopyRetention(now time.Time) error {
 	s.storageMu.Lock()
 	defer s.storageMu.Unlock()
@@ -309,6 +358,12 @@ func (s *Server) sweepCopyRetention(now time.Time) error {
 	}
 	if oldCount == 0 {
 		return nil
+	}
+	// Any recovery original left by an earlier run is stale before this
+	// sweep writes its own: clear it first so a started record is never
+	// paired with a previous run's original on a restart.
+	if err := os.Remove(s.copyTrendRestorePath()); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("clearing stale copy recovery original: %w", err)
 	}
 	batch, ok := s.copyTrendBatch(st, now)
 	if !ok {
@@ -349,7 +404,41 @@ func (s *Server) sweepCopyRetention(now time.Time) error {
 		}
 	}
 	before := st.bytes
-	if err := s.atomicWrite(s.copyTrendPath(), kept); err != nil {
+	// Persist the pre-cleanup original before anything can replace the
+	// live history: recovery then never depends on this process staying
+	// alive, so an interruption after the commit is recoverable on the
+	// next start.
+	if err := s.atomicWrite(s.copyTrendRestorePath(), st.points); err != nil {
+		return fail(reclaimIdx, copyReasonRewriteFailed, err)
+	}
+	// Write the staged replacement and verify it in place, before the
+	// commit rename: the live history keeps its old bytes until a fully
+	// verified replacement exists, so an unverified write can never
+	// become the only copy of the original points.
+	staged, err := tempwrite.Stage(s.copyTrendPath(), filepath.Join(s.root, "tmp"), 0o600, func(w io.Writer) error {
+		return json.NewEncoder(w).Encode(kept)
+	})
+	if err != nil {
+		return fail(reclaimIdx, copyReasonRewriteFailed, err)
+	}
+	if s.copyTrendStagedPayload != nil {
+		s.copyTrendStagedPayload(staged.PayloadPath())
+	}
+	stagedState := readTrendFileAt(staged.PayloadPath())
+	if !stagedState.usable || !reflect.DeepEqual(stagedState.points, kept) {
+		if cancelErr := staged.Cancel(); cancelErr != nil {
+			fmt.Fprintln(os.Stderr, "copy cleanup:", Safe(cancelErr))
+		}
+		// The live history was never replaced, so the persisted original
+		// is redundant again; a leftover copy would only mislead a later
+		// recovery.
+		if rmErr := s.removeCopyTrendRestore(); rmErr != nil {
+			fmt.Fprintln(os.Stderr, "copy cleanup:", Safe(rmErr))
+		}
+		return fail(reclaimIdx, copyReasonVerifyFailed, errors.New(copyReasonVerifyFailed))
+	}
+	if err := staged.Commit(); err != nil {
+		staged.Cancel()
 		return fail(reclaimIdx, copyReasonRewriteFailed, err)
 	}
 	if s.copyTrendPostWrite != nil {
@@ -357,17 +446,24 @@ func (s *Server) sweepCopyRetention(now time.Time) error {
 	}
 	afterState := s.readCopyTrendDisk()
 	if !afterState.usable || !reflect.DeepEqual(afterState.points, kept) {
-		// The rewrite landed wrong or the read-back disagrees: restore
-		// the pre-cleanup original so no point is ever lost, keep the
-		// released count at zero, and record a bounded fixed failure.
-		// Memory reloads from the restored disk on the next read.
+		// The committed history disagrees with the verified staged copy:
+		// restore the persisted pre-cleanup original — read from the
+		// restore file, not memory, so the interrupted twin of this path
+		// recovers on the next start too — keep the released count at
+		// zero and record a bounded fixed failure. Memory reloads from
+		// the restored disk on the next read.
 		reason := copyReasonVerifyFailed
-		if rerr := s.atomicWrite(s.copyTrendPath(), st.points); rerr != nil {
+		if rerr := s.restoreCopyTrendFromRestore(st.points); rerr != nil {
 			reason = copyReasonRestoreFailed
-		} else if back := s.readCopyTrendDisk(); !back.usable || !reflect.DeepEqual(back.points, st.points) {
-			reason = copyReasonRestoreFailed
+		} else if rerr := s.removeCopyTrendRestore(); rerr != nil {
+			fmt.Fprintln(os.Stderr, "copy cleanup:", Safe(rerr))
 		}
 		return fail(reclaimIdx, reason, errors.New(reason))
+	}
+	// The verified replacement is the only copy now: drop the persisted
+	// original before anything is counted or recorded as complete.
+	if rerr := s.removeCopyTrendRestore(); rerr != nil {
+		fmt.Fprintln(os.Stderr, "copy cleanup:", Safe(rerr))
 	}
 	released := before - afterState.bytes
 	if released < 0 {

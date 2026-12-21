@@ -69,26 +69,30 @@ type Server struct {
 
 	// Storage & reclaim observation (#597): memory view plus a bounded
 	// persisted trend. Ingest writes; the GET path never does.
-	storageMu               sync.Mutex
-	storageReports          map[string]p.StorageReport
-	storageTrend            []trendPoint
-	storageTrendLoaded      bool
-	storageTrendCorrupt     bool
+	storageMu           sync.Mutex
+	storageReports      map[string]p.StorageReport
+	storageTrend        []trendPoint
+	storageTrendLoaded  bool
+	storageTrendCorrupt bool
 	// Test seams, always nil in production. copyTrendPostWrite runs
 	// after the atomic rewrite and before the read-back verification so
 	// a test can corrupt the just-written history and exercise a real
-	// post-write verification failure; copyTrendCompletionFault runs
-	// before the completed execution record is saved.
+	// post-write verification failure; copyTrendStagedPayload runs after
+	// the staged replacement is written and before its pre-commit
+	// verification, so a test can corrupt the staged copy in place;
+	// copyTrendCompletionFault runs before the completed execution
+	// record is saved.
 	copyTrendPostWrite       func(s *Server)
+	copyTrendStagedPayload   func(path string)
 	copyTrendCompletionFault func()
-	serverStorage           *serverStorageScope
-	storageInstallDir       string
-	localRunner             *localRunnerScope
-	localRunnerLoaded       bool
-	storageCollectInterval  time.Duration
-	storageCollectFirstWait time.Duration
-	subsMu                  sync.Mutex
-	subs                    map[[2]string][]*eventStream // live SSE stream subscribers, display only
+	serverStorage            *serverStorageScope
+	storageInstallDir        string
+	localRunner              *localRunnerScope
+	localRunnerLoaded        bool
+	storageCollectInterval   time.Duration
+	storageCollectFirstWait  time.Duration
+	subsMu                   sync.Mutex
+	subs                     map[[2]string][]*eventStream // live SSE stream subscribers, display only
 
 	// 接手侧的获准证据解析后端（#556）：connector 的持久材料存储经
 	// SetEvidenceSource 接入，Server 不自己读材料。
