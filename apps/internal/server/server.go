@@ -51,19 +51,21 @@ type Server struct {
 	// locks serializes each project's decisions and deliveries. A slow
 	// write of one project never blocks another project's claims,
 	// heartbeats or deliveries.
-	locks     map[string]*projectLock
-	cursorMu  sync.Mutex
-	cursor    int
-	laneTurn  bool // the last handed-out job was a queue verification
-	waitsMu   sync.Mutex
-	waits     map[string]string // most recent admission failure, display only
-	leases    sync.Mutex
-	active    map[string]*lease
-	archive   sync.Mutex
-	notifyMu  sync.Mutex
-	notify    []func(p.Item, p.Comment)
-	runnersMu sync.Mutex
-	runners   map[string]runnerRecord // observation only, never consulted by scheduling
+	locks         map[string]*projectLock
+	cursorMu      sync.Mutex
+	cursor        int
+	laneTurn      bool // the last handed-out job was a queue verification
+	waitsMu       sync.Mutex
+	waits         map[string]string // most recent admission failure, display only
+	leases        sync.Mutex
+	active        map[string]*lease
+	archive       sync.Mutex
+	notifyMu      sync.Mutex
+	notify        []notifySink
+	finishMu      sync.Mutex
+	finishPending map[string]bool
+	runnersMu     sync.Mutex
+	runners       map[string]runnerRecord // observation only, never consulted by scheduling
 
 	// Storage & reclaim observation (#597): memory view plus a bounded
 	// persisted trend. Ingest writes; the GET path never does.
@@ -415,6 +417,7 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		// interrupted stays beneath it: an automatic wait never presents a
 		// human to-do, not even for the moment between due and re-drive.
 		x.Status = "blocked"
+		x.WaitKind = d.Wait.Kind
 		x.Detail = waitLine(d.Wait)
 	case d.Hold != "":
 	case s.wait(n, i.ID) != "":
@@ -651,6 +654,17 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 		}
 		return
 	}
+	// A terminal decision with an unannounced completion notice replays
+	// the notice here, before any recovery: the crash window between the
+	// terminal save and the emission left the identifier armed, and the
+	// restart or duplicate pass announces the same id once more — the
+	// receivers dedupe it, never the human.
+	if d.Hold == "closed" && d.Delivery != nil && d.Delivery.Pending == "" && d.FinishNotice != "" {
+		if err := s.finishNotice(ctx, pr, i, d); err != nil {
+			*failures = errors.Join(*failures, err)
+		}
+		return
+	}
 	defer s.progressOnSave(pr.Name, i, d, d.revision)
 	receipt := d.Delivery.ApprovalMessage
 	if err := s.recover(ctx, pr, i, d); err != nil {
@@ -660,6 +674,15 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 		i.Closed = d.Hold == "closed"
 		it := s.item(pr.Name, i, *d)
 		s.emit(it, p.Comment{Role: "server", ID: receipt, Text: it.Reply(), At: s.now().UTC()})
+		if d.FinishNotice != "" {
+			// The receipt update edits the approval card; the completion
+			// notice beside it gives the Web session — which never sees the
+			// receipt — the same terminal fact, and the Feishu topic its
+			// explicit completion line.
+			if err := s.finishNotice(ctx, pr, i, d); err != nil {
+				*failures = errors.Join(*failures, err)
+			}
+		}
 	}
 }
 

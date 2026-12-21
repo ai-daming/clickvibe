@@ -69,7 +69,7 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	cardID, cid, root := c.ProgressCardID, c.ID, c.Root
 	last, at, failed := c.progLast, c.progAt, c.progFailed
 	now := h.eng.st.now()
-	unchanged := s.Stage == last.Stage && s.NeedsAction == last.NeedsAction
+	unchanged := s.Stage == last.Stage && s.NeedsAction == last.NeedsAction && s.Terminal == last.Terminal
 	if s.Equal(last) || (unchanged && (failed || now.Sub(at) < fsProgressThrottle)) {
 		// Identical content, a failed stage without a key change, or a
 		// same-stage pulse inside the throttle window: nothing to render.
@@ -158,7 +158,12 @@ func copyProgress(s protocol.ProgressSummary) protocol.ProgressSummary {
 // issue/PR links. No buttons, no free-form platform detail.
 func progressCard(issue string, s protocol.ProgressSummary) map[string]any {
 	color, action := "blue", "当前无需你操作"
-	if s.NeedsAction {
+	switch {
+	case s.Terminal:
+		// The closed end state must be unmistakable at a glance: a green
+		// header and a plain completion banner.
+		color, action = "green", "✅ 任务已完成"
+	case s.NeedsAction:
 		color, action = "orange", "需要你拍板"
 	}
 	md := "阶段：" + clipRunes(strings.TrimSpace(s.Stage), fsProgressStageRunes)

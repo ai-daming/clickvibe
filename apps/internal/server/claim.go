@@ -87,6 +87,13 @@ func (s *Server) claimProject(ctx context.Context, pr p.Project) (p.Job, error) 
 			}
 			continue
 		}
+		if r.d.Hold == "closed" && r.d.Delivery != nil && r.d.Delivery.Pending == "" && r.d.FinishNotice != "" {
+			// A settled terminal notice needs no remote read: the decision
+			// already carries the PR and merged branch, so replaying it is
+			// independent of whether the closed issue is still listed.
+			s.resolvePending(ctx, pr, p.Issue{ID: r.id, Closed: true}, &r.d, &failures)
+			continue
+		}
 		fresh, gerr := h.Get(ctx, r.id)
 		if gerr != nil {
 			if p.IsTransient(gerr) {
@@ -155,7 +162,7 @@ func (s *Server) selectClaim(ctx context.Context, pr p.Project, records map[stri
 				continue
 			}
 			if d.Hold != "" || (d.Delivery != nil && d.Delivery.Pending != "") {
-				if d.Delivery != nil && (d.Delivery.Pending != "" || d.Hold == "approval" || d.Wait != nil) {
+				if d.Delivery != nil && (d.Delivery.Pending != "" || d.Hold == "approval" || d.Wait != nil || d.FinishNotice != "") {
 					s.resolvePending(ctx, pr, i, &d, failures)
 				}
 				continue
