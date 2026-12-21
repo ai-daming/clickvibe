@@ -25,6 +25,9 @@ type Config struct {
 	Server       string   `json:"server"`
 	Model        []string `json:"model"`
 	ModelTimeout int      `json:"model_timeout"`
+	// Transcribe 是可选的语音转写后端命令行；留空时保持无转写能力缺口，
+	// 配置后按段转写作为有来源与覆盖的非可信材料反馈给讨论。
+	Transcribe []string `json:"transcribe"`
 }
 
 var errConflict = errors.New("同一轮不能同时提交草稿和工单操作")
@@ -34,7 +37,7 @@ func Handler(cfg Config, token string) http.Handler {
 	if timeout <= 0 {
 		timeout = 90 * time.Second
 	}
-	model := modelRunner{argv: cfg.Model, timeout: timeout, secrets: []string{token}}
+	model := modelRunner{argv: cfg.Model, timeout: timeout, secrets: []string{token}, transcriber: speechTranscriberFor(cfg.Transcribe)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -107,7 +110,7 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	cur := q.Messages[last]
 	actions := &chatActions{pending: q.Pending, authorized: q.Start}
 	prompt := buildPrompt(q.Project, items, q.Messages[:last], cur.Text, cur.Attachments, issueContract) + actions.context()
-	media := &materialTurn{inputs: map[string]Attachment{}, limit: dialog.WebMaterialBytes, readFile: func(a Attachment) ([]byte, error) { return desk.Material(ctx, a.ID) }}
+	media := &materialTurn{inputs: map[string]Attachment{}, limit: dialog.WebMaterialBytes, readFile: func(a Attachment) ([]byte, error) { return desk.Material(ctx, a.ID) }, transcriber: m.transcriber}
 	if q.Feishu {
 		media.limit = dialog.FsMaterialBytes
 	}
