@@ -212,7 +212,8 @@ type team struct {
 	evSeq      int
 	logErr     error
 	originals  map[string]string // digests of beyond-limit model originals this team already logged -> event ID
-	launch     LaunchJournal     // per-CLI-launch journal; nil keeps the run silent about launches
+	launch     LaunchJournal     // per-CLI-launch journal; attached by default, nil only via WithLaunchJournal(nil)
+	launchSet  bool              // WithLaunchJournal was applied, even with a nil journal
 
 	wctx   context.Context
 	cancel context.CancelFunc
@@ -243,9 +244,20 @@ type team struct {
 type RunOption func(*team)
 
 // WithLaunchJournal attaches the per-CLI-launch journal to the run. A nil
-// journal keeps the run silent about launches, exactly like before.
+// journal opts the run out of launch capture entirely (tests and callers
+// that only exercise non-CLI paths); without this option Run attaches the
+// production durable journal by default.
 func WithLaunchJournal(j LaunchJournal) RunOption {
-	return func(t *team) { t.launch = j }
+	return func(t *team) { t.launch = j; t.launchSet = true }
+}
+
+// attachLaunchJournal is the production default wiring (#637): the durable
+// launch journal is attached to every run whose caller did not opt out, so
+// native CLI sessions and raw launch fragments reach the permanent original
+// store without node-level configuration. Recovery of a previous crash's
+// open spools runs here, strictly before this run's first launch.
+func attachLaunchJournal(t *team) {
+	t.launch = newDurableJournal(t)
 }
 
 // Run executes one job with a fresh team. dir is private scratch space; the
@@ -293,6 +305,14 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		if opt != nil {
 			opt(t)
 		}
+	}
+	// Production default wiring (#637): unless a caller opted out with
+	// WithLaunchJournal(nil), every run attaches the durable launch journal
+	// so the native CLI sessions and raw launch fragments reach the
+	// permanent original store. Recovery of a previous crash's open spools
+	// runs here, strictly before this run's first launch.
+	if !t.launchSet {
+		attachLaunchJournal(t)
 	}
 	// Freeze the unattended-run hard-stop thresholds once for this run: the
 	// safe defaults, the node-level configuration and the project's

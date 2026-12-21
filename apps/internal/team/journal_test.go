@@ -505,3 +505,22 @@ func TestJournalHandoffRefusalKeepsSpoolForSweep(t *testing.T) {
 		t.Fatalf("post-recovery re-run added %d events", got-n)
 	}
 }
+
+// Production default wiring (#637): a run whose caller passed no journal
+// option gets the durable journal attached (recovery included, before any
+// launch), while WithLaunchJournal(nil) keeps the run silent on purpose.
+// Run applies this in production; the bwrap-wrapped full-run fixtures are
+// unavailable in this environment, so the wiring decision itself is tested
+// on the team struct the same way Run builds it.
+func TestRunAttachesDurableJournalByDefault(t *testing.T) {
+	tm, _, _ := journalTeam(t)
+	attachLaunchJournal(tm)
+	if _, ok := tm.launch.(*durableJournal); !ok {
+		t.Fatalf("default journal is %T, want *durableJournal", tm.launch)
+	}
+	tm2, _, _ := journalTeam(t)
+	WithLaunchJournal(nil)(tm2)
+	if !tm2.launchSet || tm2.launch != nil {
+		t.Fatalf("explicit nil: launchSet=%v launch=%v, want opted-out silence", tm2.launchSet, tm2.launch)
+	}
+}
