@@ -34,60 +34,60 @@ func buildPrompt(project string, items []protocol.Item, hist []message, text str
 	role := func(r string) string {
 		switch r {
 		case "assistant":
-			return "助手"
+			return "Assistant"
 		case "lead":
-			return "开发"
+			return "Lead"
 		default:
-			return "用户"
+			return "User"
 		}
 	}
 	writeMsg := func(label string, m message) {
-		b.WriteString(label + "：\n" + quote(m.Text) + "\n")
+		b.WriteString(label + ":\n" + quote(m.Text) + "\n")
 		for _, a := range m.Attachments {
 			if a.ID != "" {
-				b.WriteString(quote(fmt.Sprintf("[附件] %s (%s, %d bytes) material_id=%s %s", a.Name, a.ContentType, a.Size, a.ID, a.Description)) + "\n")
+				b.WriteString(quote(fmt.Sprintf("[Attachment] %s (%s, %d bytes) material_id=%s %s", a.Name, a.ContentType, a.Size, a.ID, a.Description)) + "\n")
 			} else {
-				b.WriteString(quote("[附件] "+a.Name+"="+a.Ref) + "\n")
+				b.WriteString(quote("[Attachment] "+a.Name+"="+a.Ref) + "\n")
 			}
 		}
 		b.WriteString("\n")
 	}
 
 	b.WriteString(modelInstructions)
-	b.WriteString("\n\n# 背景\n\n## 契约\n\n" + contract + "\n\n")
-	b.WriteString("## 项目\n\n" + project + "\n\n")
+	b.WriteString("\n\n# Context\n\n## Issue Contract\n\n" + contract + "\n\n")
+	b.WriteString("## Project\n\n" + project + "\n\n")
 	first := true
 	for _, it := range items {
 		if it.Issue.Closed {
 			continue
 		}
 		if first {
-			b.WriteString("## 开放工单\n\n")
+			b.WriteString("## Open Issues\n\n")
 			first = false
 		}
 		b.WriteString("### Issue " + it.Issue.ID + "\n")
-		b.WriteString(quote("标题："+it.Issue.Title) + "\n")
+		b.WriteString(quote("Title: "+it.Issue.Title) + "\n")
 		if len(it.Issue.Labels) > 0 {
-			b.WriteString(quote("标签："+strings.Join(it.Issue.Labels, ", ")) + "\n")
+			b.WriteString(quote("Labels: "+strings.Join(it.Issue.Labels, ", ")) + "\n")
 		}
 		b.WriteString(quote(clipRunes(it.Issue.Body, 300)) + "\n")
-		b.WriteString(quote("状态："+statusText(it.Status)+" "+it.Status+" "+clipRunes(it.Detail, 1200)) + "\n")
+		b.WriteString(quote("Status: "+statusText(it.Status)+" "+it.Status+" "+clipRunes(it.Detail, 1200)) + "\n")
 		if it.PR.Head != "" {
-			b.WriteString(quote("PR："+it.PR.URL+" 候选 "+it.PR.Head) + "\n")
+			b.WriteString(quote("PR: "+it.PR.URL+" candidate "+it.PR.Head) + "\n")
 		}
 	}
 	if len(hist) > 20 {
 		hist = hist[len(hist)-20:]
 	}
 	if len(hist) > 0 {
-		b.WriteString("## 最近对话\n\n")
+		b.WriteString("## Recent Conversation\n\n")
 	}
 	for _, m := range hist {
 		m.Text = clipRunes(m.Text, 2000)
 		writeMsg(role(m.Role), m)
 	}
-	b.WriteString("# 写单说明\n\n写单时，用户已确认的结果才是验收边界。提出人已说清的结果，尽量使用原本的表述，不替用户续写其他效果或禁止项；要求一个结果发生不等于要求其他事不发生。已确认的技术与验证条件按适用范围保留，未指定的实施与验证方式由执行成员选择。建议和推断与验收分开。\n\n## 当前消息\n\n")
-	writeMsg("用户", message{Role: "user", Text: text, Attachments: atts})
+	b.WriteString("# Issue Drafting Notes\n\nWhen drafting an issue, only the outcomes confirmed by the user define the acceptance boundary. Preserve the proposer's original phrasing for confirmed outcomes without extrapolating extra effects or prohibitions; requiring one outcome does not imply prohibiting other behavior. Keep confirmed technical and verification constraints within their applicable scope, and leave unspecified implementation and verification methods to the execution team. Keep recommendations and assumptions separate from confirmed acceptance criteria.\n\n## Current Message\n\n")
+	writeMsg("User", message{Role: "user", Text: text, Attachments: atts})
 	return b.String()
 }
 

@@ -28,8 +28,13 @@ func defNames(s *toolSession) []string {
 // no reset paragraph, no cv_reset mention, every other formal handoff kept.
 func TestNarrowedLeadResetPrompt(t *testing.T) {
 	full := memberInstructions(&team{}, &member{id: "lead", role: "lead"})
-	if !strings.Contains(full, "cv_reset") || !strings.Contains(full, "系统性返工") {
+	if !strings.Contains(full, "cv_reset") || !strings.Contains(full, "systematic rework") {
 		t.Fatal("a full Lead keeps the design-reset paragraph", full)
+	}
+	for _, want := range []string{"reversible local ambiguities", "1–3 concise options", "proposed_title/proposed_body"} {
+		if !strings.Contains(full, want) {
+			t.Fatalf("lead instructions missing tiered-autonomy guidance %q", want)
+		}
 	}
 	allow := []string{"cv_team", "cv_talk", "cv_inbox", "cv_assign", "cv_stop", "cv_wait",
 		"cv_integrate", "cv_review", "cv_needs_input", "cv_comment", "cv_no_changes"}
@@ -101,11 +106,11 @@ func TestCrossRoleReuseAndDisplayNameCollisions(t *testing.T) {
 		t.Fatal("distinct definitions sharing a display name froze to one version")
 	}
 	wt := memberInstructions(noBoard, &member{id: "w", role: "worker", prof: binds["worker"].prof})
-	if !strings.Contains(wt, "ID build，版本") || !strings.Contains(wt, "以构建速度为先") || !strings.Contains(wt, "通用方法论") {
+	if !strings.Contains(wt, "ID build, version") || !strings.Contains(wt, "以构建速度为先") || !strings.Contains(wt, "通用方法论") {
 		t.Fatalf("worker section wrong:\n%s", wt)
 	}
 	rt := memberInstructions(noBoard, &member{id: "review", role: "reviewer", prof: binds["reviewer"].prof})
-	if !strings.Contains(rt, "ID thorough，版本") || !strings.Contains(rt, "以完备证据为先") || strings.Contains(rt, "通用方法论") {
+	if !strings.Contains(rt, "ID thorough, version") || !strings.Contains(rt, "以完备证据为先") || strings.Contains(rt, "通用方法论") {
 		t.Fatalf("reviewer section wrong:\n%s", rt)
 	}
 	// A valid allowlist may name board tools and the shell fallback: the role
@@ -130,14 +135,14 @@ func TestCrossRoleReuseAndDisplayNameCollisions(t *testing.T) {
 // definition rides on the role's default model.
 func TestSnapshotIsolationAndNewTeamSeesNewVersion(t *testing.T) {
 	worker := memberInstructions(&team{}, &member{id: "w", role: "worker"})
-	if !strings.Contains(worker, "## 专业说明：通用工程师") || !strings.Contains(worker, "使用真实入口验证用户能否完成操作") {
+	if !strings.Contains(worker, "## Specialist Guidance: General Engineer") || !strings.Contains(worker, "Verify through real entry points") {
 		t.Fatal("unbound worker misses the generic engineer default", worker)
 	}
 	review := memberInstructions(&team{}, &member{id: "review", role: "reviewer"})
-	if !strings.Contains(review, "## 专业说明：独立评审") || !strings.Contains(review, "亲自做有区分度的验证") {
+	if !strings.Contains(review, "## Specialist Guidance: Independent Reviewer") || !strings.Contains(review, "run discriminating verification yourself") {
 		t.Fatal("unbound reviewer misses its embedded professional spec", review)
 	}
-	if strings.Contains(memberInstructions(&team{}, &member{id: "lead", role: "lead"}), "## 专业说明") {
+	if strings.Contains(memberInstructions(&team{}, &member{id: "lead", role: "lead"}), "## Specialist Guidance") {
 		t.Fatal("lead must carry no professional section by default")
 	}
 	skill := filepath.Join(t.TempDir(), "guide.md")
@@ -164,10 +169,10 @@ func TestSnapshotIsolationAndNewTeamSeesNewVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	oldText := memberInstructions(&team{}, oldMember)
-	if strings.Contains(oldText, "通用工程师") || strings.Contains(oldText, filepath.Dir(skill)) {
+	if strings.Contains(oldText, "General Engineer") || strings.Contains(oldText, filepath.Dir(skill)) {
 		t.Fatal("built-in prompt or host skill path leaked", oldText)
 	}
-	for _, want := range []string{"## 专业说明：设计师", "ID designer，版本 ", oldMember.prof.version, "### 技能：guide.md"} {
+	for _, want := range []string{"## Specialist Guidance: 设计师", "ID designer, version ", oldMember.prof.version, "### Skill: guide.md"} {
 		if !strings.Contains(oldText, want) {
 			t.Fatalf("missing %q in %s", want, oldText)
 		}
@@ -245,11 +250,11 @@ id=$(printf '%%s\n' "$input" | sed -n '1s/^Agent: //p'); [ -n "$id" ] || { echo 
 n=$(cat "$d/$id.n" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$d/$id.n"
 printf '%%s\n' "$input" > "$d/$id.in-$n.md"
 f="$d/$id.in-$n.md"
-grep -q '## 专业说明：设计师' "$f" || { echo "round $n: designer section missing" >&2; exit 7; }
+grep -q '## Specialist Guidance: 设计师' "$f" || { echo "round $n: designer section missing" >&2; exit 7; }
 grep -q '以栅格系统为先' "$f" || { echo "round $n: designer prompt missing" >&2; exit 8; }
 grep -q '%s' "$f" || { echo "round $n: skill content missing" >&2; exit 9; }
-grep -q '通用工程师' "$f" && { echo "round $n: default worker section leaked" >&2; exit 10; }
-grep -q '独立评审' "$f" && { echo "round $n: default reviewer section leaked" >&2; exit 14; }
+grep -q 'General Engineer' "$f" && { echo "round $n: default worker section leaked" >&2; exit 10; }
+grep -q 'Independent Reviewer' "$f" && { echo "round $n: default reviewer section leaked" >&2; exit 14; }
 call() { curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" "$CLICKVIBE_MCP" >/dev/null || { echo "round $n: tool call failed" >&2; exit 23; }; }
 case $n in
 1) printf '%%s\n' "$id-designed" > "design-$id.txt"
@@ -374,9 +379,9 @@ func TestTeamRunRoleBindingsEvidence(t *testing.T) {
 	worker := fakeModelIn(t, bin, "worker", `echo default-ran > '`+defaultWorkerRan+`'`, []string{
 		`{"name":"cv_done","arguments":{"summary":"must not run"}}`,
 	})
-	reviewer := fakeModelIn(t, bin, "reviewer", `grep -q '## 专业说明：复核评审' "$d.in-$n.md" || exit 4
+	reviewer := fakeModelIn(t, bin, "reviewer", `grep -q '## Specialist Guidance: 复核评审' "$d.in-$n.md" || exit 4
 grep -q '先独立复跑项目检查' "$d.in-$n.md" || exit 5
-grep -q '独立评审' "$d.in-$n.md" && exit 6`, []string{
+grep -q 'Independent Reviewer' "$d.in-$n.md" && exit 6`, []string{
 		`{"name":"cv_changes","arguments":{"summary":"fix the contrast"}}`,
 		`{"name":"cv_approve","arguments":{"summary":"ok now"}}`,
 	})
@@ -434,12 +439,12 @@ grep -q '独立评审' "$d.in-$n.md" && exit 6`, []string{
 		t.Fatalf("lead identity: %+v", got)
 	}
 	w1 := designerInput(t, bin, "w1", "1")
-	for _, want := range []string{"## 专业说明：设计师", "以栅格系统为先", skillBody, strings.TrimPrefix(vw, "specialist designer version ")} {
+	for _, want := range []string{"## Specialist Guidance: 设计师", "以栅格系统为先", skillBody, strings.TrimPrefix(vw, "specialist designer version ")} {
 		if !strings.Contains(w1, want) {
 			t.Fatalf("worker guidance misses %q", want)
 		}
 	}
-	for _, banned := range []string{"通用工程师", "独立评审", skillDir} {
+	for _, banned := range []string{"General Engineer", "Independent Reviewer", skillDir} {
 		if strings.Contains(w1, banned) {
 			t.Fatalf("worker guidance carries %q", banned)
 		}
@@ -447,7 +452,7 @@ grep -q '独立评审' "$d.in-$n.md" && exit 6`, []string{
 	// The allowlist drops the board tools, so neither the invitation nor the
 	// status line offers them, and the refused call confirms the prompt told
 	// the truth.
-	for _, banned := range []string{"留言板", "cv_board_read", "Board: enabled"} {
+	for _, banned := range []string{"message board", "cv_board_read", "Board: enabled"} {
 		if strings.Contains(w1, banned) {
 			t.Fatalf("board-less worker input advertises %q:\n…%s", banned, banned)
 		}
@@ -465,17 +470,17 @@ grep -q '独立评审' "$d.in-$n.md" && exit 6`, []string{
 		t.Fatalf("reviewer profile: %q", vr)
 	}
 	revIn := fakeInput(t, bin, "reviewer", "1")
-	if !strings.Contains(revIn, "## 专业说明：复核评审") || !strings.Contains(revIn, "先独立复跑项目检查") || strings.Contains(revIn, "亲自做有区分度的验证") {
+	if !strings.Contains(revIn, "## Specialist Guidance: 复核评审") || !strings.Contains(revIn, "先独立复跑项目检查") || strings.Contains(revIn, "run discriminating verification yourself") {
 		t.Fatal("bound reviewer kept the built-in default instead of its definition")
 	}
 	// The unbound-role reviewer keeps the full board invitation and status.
-	if !strings.Contains(revIn, "这里有一块留言板") || !strings.Contains(revIn, "使用 cv_board_post 留下自己的文字") || !strings.Contains(revIn, "Board: enabled\n") {
+	if !strings.Contains(revIn, "shared message board") || !strings.Contains(revIn, "cv_board_post to leave your own messages") || !strings.Contains(revIn, "Board: enabled\n") {
 		t.Fatal("full-permission reviewer lost the board invitation", revIn)
 	}
 	if got := profileText(t, sink, "lead"); !strings.HasPrefix(got, "built-in lead guidance version ") {
 		t.Fatalf("lead profile: %q", got)
 	}
-	if leadIn := fakeInput(t, bin, "lead", "1"); strings.Contains(leadIn, "## 专业说明") {
+	if leadIn := fakeInput(t, bin, "lead", "1"); strings.Contains(leadIn, "## Specialist Guidance") {
 		t.Fatal("unbound lead gained a professional section")
 	}
 
@@ -489,13 +494,13 @@ grep -q '独立评审' "$d.in-$n.md" && exit 6`, []string{
 	// frozen version, so every round records its guidance identity. Its
 	// board status matches its narrowed tools too.
 	reply := designerInput(t, bin, "w1", "3")
-	if !strings.Contains(reply, "private discussion") || !strings.Contains(reply, "## 专业说明：设计师") {
+	if !strings.Contains(reply, "private discussion") || !strings.Contains(reply, "## Specialist Guidance: 设计师") {
 		t.Fatalf("reply round input unexpected:\n%s", reply)
 	}
-	if strings.Contains(reply, "用 cv_done 交回") {
+	if strings.Contains(reply, "Use cv_done to hand back") {
 		t.Fatalf("reply round kept the formal worker text:\n%s", reply)
 	}
-	if strings.Contains(reply, "Board: enabled") || strings.Contains(reply, "留言板") {
+	if strings.Contains(reply, "Board: enabled") || strings.Contains(reply, "message board") {
 		t.Fatalf("reply round advertises board tools the member lacks:\n%s", reply)
 	}
 	if !strings.Contains(reply, "Board: disabled") {

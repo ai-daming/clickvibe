@@ -96,7 +96,7 @@ func TestModelPromptCarriesInstructions(t *testing.T) {
 	if strings.TrimSpace(modelInstructions) == "" {
 		t.Fatal("modelInstructions must not be empty")
 	}
-	for _, want := range []string{"关键", "提案", "创建", "cv_draft", "更正", "locate", "unknown", "只读一次"} {
+	for _, want := range []string{"critical", "proposals", "create", "cv_draft", "reversible local", "1–3 concise options", "locate", "corrected", "stale", "unknown", "only once per turn"} {
 		if !strings.Contains(modelInstructions, want) {
 			t.Fatalf("modelInstructions missing %q", want)
 		}
@@ -122,7 +122,7 @@ func TestModelPromptCarriesInstructions(t *testing.T) {
 			t.Fatalf("prompt missing %q: %s", want, raw)
 		}
 	}
-	for _, p := range [][2]string{{"用户：", "上一轮确认过：只交付结果，不引入新依赖"}, {"助手：", "缺少信息"}, {"用户：", "第三轮消息"}} {
+	for _, p := range [][2]string{{"User:", "上一轮确认过：只交付结果，不引入新依赖"}, {"Assistant:", "缺少信息"}, {"User:", "第三轮消息"}} {
 		if !strings.Contains(raw, p[0]+"\n> "+p[1]) {
 			t.Fatalf("history must pair role with its own message: %s", raw)
 		}

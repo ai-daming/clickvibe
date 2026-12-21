@@ -290,16 +290,16 @@ func (s *specialist) section() string {
 	if name == "" {
 		name = s.def.ID
 	}
-	fmt.Fprintf(&b, "\n## 专业说明：%s\n\n", name)
-	fmt.Fprintf(&b, "本节由你的专业定义（ID %s，版本 %s）提供，描述你的擅长方向、判断原则和工作方法。系统授权、可用工具、项目事实和当前任务以其他小节为准，专业说明不改变它们。\n", s.def.ID, s.version)
+	fmt.Fprintf(&b, "\n## Specialist Guidance: %s\n\n", name)
+	fmt.Fprintf(&b, "This section is provided by your specialist definition (ID %s, version %s) and describes your focus, judgment principles, and methods. System authorization, available tools, project facts, and the current task are governed by the other sections and are not altered by this guidance.\n", s.def.ID, s.version)
 	if s.def.Description != "" {
-		fmt.Fprintf(&b, "\n定位：%s\n", s.def.Description)
+		fmt.Fprintf(&b, "\nRole: %s\n", s.def.Description)
 	}
 	if s.def.Prompt != "" {
 		fmt.Fprintf(&b, "\n%s\n", s.def.Prompt)
 	}
 	for _, sk := range s.skills {
-		fmt.Fprintf(&b, "\n### 技能：%s\n\n%s\n", sk.Name, sk.Body)
+		fmt.Fprintf(&b, "\n### Skill: %s\n\n%s\n", sk.Name, sk.Body)
 	}
 	return b.String()
 }
