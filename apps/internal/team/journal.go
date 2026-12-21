@@ -102,7 +102,47 @@ func (j *durableJournal) SpoolBegin(id LaunchIdent) error {
 	if err := os.WriteFile(filepath.Join(dir, protocol.JournalOpenName), nil, 0o600); err != nil {
 		return err
 	}
-	return j.writePartialMeta(dir, id)
+	return j.writePartialMeta(dir, id, "", "")
+}
+
+// SpoolDir returns the launch's spool directory, so the caller can stream
+// fragments into it while the CLI runs. A crash then preserves whatever
+// was already written, not only what a later, completed launch recorded.
+func (j *durableJournal) SpoolDir(id LaunchIdent) string { return j.spoolDir(id) }
+
+// SpoolFragment appends one captured fragment to the launch's spool while
+// the CLI is still running. Appends survive a strong kill of the process
+// (only a machine crash can lose them), so a killed launch's raw streams
+// and prompt are recoverable exactly as far as they got. Best-effort by
+// design: a fragment failure is a named gap, never an inference failure.
+func (j *durableJournal) SpoolFragment(id LaunchIdent, rel string, p []byte) error {
+	dir := j.spoolDir(id)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	target := filepath.Join(dir, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(target, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(p)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	return werr
+}
+
+// SpoolSource records, before exec, where the CLI's native session data
+// lives. A strong kill mid-execution then leaves recovery a durable
+// association to the source: if the private state directory survives
+// (the unarchived spool keeps the claim against the sweep), the next run
+// salvages the allowlisted native files from it without re-running the
+// CLI. Idempotent and best-effort.
+func (j *durableJournal) SpoolSource(id LaunchIdent, argv []string, stateDir string) error {
+	return j.writePartialMeta(j.spoolDir(id), id, stateDir, nativeCLIFor(argv))
 }
 
 // SpoolNative copies the CLI's allowlisted native session files out of
@@ -261,22 +301,23 @@ func journalArchivedMode(dir string) string {
 // meta builds the bounded metadata record for one launch.
 func (j *durableJournal) meta(rec LaunchRecord, files []protocol.JournalEntry, gaps []string) protocol.JournalSummary {
 	return protocol.JournalSummary{
-		Version:    1,
-		Session:    rec.Ident.Session,
-		Member:     rec.Ident.Member,
-		Role:       rec.Role,
-		Delegation: rec.Ident.Deleg,
-		Launch:     rec.Ident.Launch,
-		Attempt:    rec.Ident.Attempt,
-		CLI:        rec.CLI,
-		Model:      rec.Model,
-		ArgvKey:    rec.ArgvKey,
-		StartedAt:  rec.StartedAt.UTC().Format(time.RFC3339Nano),
-		EndedAt:    rec.EndedAt.UTC().Format(time.RFC3339Nano),
-		Outcome:    rec.Outcome,
-		Cause:      rec.Cause,
-		Files:      files,
-		Gaps:       gaps,
+		Version:      1,
+		Session:      rec.Ident.Session,
+		Member:       rec.Ident.Member,
+		Role:         rec.Role,
+		Delegation:   rec.Ident.Deleg,
+		Launch:       rec.Ident.Launch,
+		Attempt:      rec.Ident.Attempt,
+		CLI:          rec.CLI,
+		Model:        rec.Model,
+		ArgvKey:      rec.ArgvKey,
+		NativeSource: rec.NativeSource,
+		StartedAt:    rec.StartedAt.UTC().Format(time.RFC3339Nano),
+		EndedAt:      rec.EndedAt.UTC().Format(time.RFC3339Nano),
+		Outcome:      rec.Outcome,
+		Cause:        rec.Cause,
+		Files:        files,
+		Gaps:         gaps,
 	}
 }
 
@@ -398,8 +439,22 @@ func (j *durableJournal) salvage(ctx context.Context, dir, name string) {
 		// No attributable identity was ever recorded: the fragments cannot
 		// be tied to a dispatch identity, so they stay in place for the
 		// sweep guard rather than being archived under a guess.
-		j.t.note("", "Journal spool "+name+" was interrupted before its identity was recorded and is kept: "+protocol.Diagnostic(err.Error()))
+		cause := ""
+		switch {
+		case err != nil:
+			cause = protocol.Diagnostic(err.Error())
+		case meta.Member == "":
+			cause = "the recorded identity has no member"
+		}
+		j.t.note("", "Journal spool "+name+" was interrupted before its identity was recorded and is kept: "+cause)
 		return
+	}
+	// If the launch recorded its private CLI state directory before exec
+	// and that directory survived the kill, its allowlisted native session
+	// files travel with the fragments now — no CLI is re-run, only the
+	// bytes still on disk move.
+	if cause := harvestNativeSource(dir, meta); cause != "" {
+		meta.Gaps = append(meta.Gaps, cause)
 	}
 	// The interrupted record is honest about what it is: an outcome of its
 	// own, no invented end time, and the gap named in words.
@@ -421,15 +476,59 @@ func (j *durableJournal) salvage(ctx context.Context, dir, name string) {
 	os.RemoveAll(dir)
 }
 
+// harvestNativeSource salvages the allowlisted native session files from
+// a private CLI state directory a killed launch recorded before exec and
+// that survived the kill. It spools them into the interrupted launch's
+// spool exactly as a completed launch would have, without re-running the
+// CLI. The returned cause is empty on success or when there is nothing to
+// recover, and a bounded gap otherwise.
+func harvestNativeSource(spoolDir string, meta protocol.JournalSummary) string {
+	if meta.NativeSource == "" {
+		return ""
+	}
+	if _, err := os.Lstat(meta.NativeSource); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "the private CLI state directory recorded before the launch no longer exists; its native session files could not be recovered"
+		}
+		return "the private CLI state directory recorded before the launch is unreadable: " + protocol.Diagnostic(err.Error())
+	}
+	ev, err := spoolNativeCapture(spoolDir, nativeCapturePlan{
+		CLI:         meta.CLI,
+		StateDir:    meta.NativeSource,
+		Roots:       nativeJournalRoots(meta.CLI),
+		Persistence: meta.CLI != "",
+	}, nil)
+	if err != nil {
+		return "recovery from the recorded private CLI state directory: " + protocol.Diagnostic(err.Error())
+	}
+	if len(ev.NativeFiles) > 0 {
+		return strconv.Itoa(len(ev.NativeFiles)) + " native session file(s) were recovered from the private CLI state directory that survived the interruption"
+	}
+	return ""
+}
+
 // writePartialMeta persists the launch identity into the spool the moment
 // it is created, before any fragment is captured. A crash after this point
 // leaves every captured fragment attributable: recovery can name the
-// member, delegation, launch and attempt without re-running anything.
-func (j *durableJournal) writePartialMeta(dir string, id LaunchIdent) error {
-	_, err := writeSpoolFile(dir, protocol.JournalMetaName, mustMetaJSON(protocol.JournalSummary{
+// member, delegation, launch and attempt without re-running anything. A
+// non-empty source or CLI overwrites what was recorded; an empty one
+// preserves whatever a previous write recorded.
+func (j *durableJournal) writePartialMeta(dir string, id LaunchIdent, source, cli string) error {
+	m := protocol.JournalSummary{
 		Version: 1, Session: id.Session, Member: id.Member,
 		Delegation: id.Deleg, Launch: id.Launch, Attempt: id.Attempt,
-	}))
+	}
+	var old protocol.JournalSummary
+	if b, err := os.ReadFile(filepath.Join(dir, protocol.JournalMetaName)); err == nil && json.Unmarshal(b, &old) == nil {
+		m.NativeSource, m.CLI = old.NativeSource, old.CLI
+	}
+	if source != "" {
+		m.NativeSource = source
+	}
+	if cli != "" {
+		m.CLI = cli
+	}
+	_, err := writeSpoolFile(dir, protocol.JournalMetaName, mustMetaJSON(m))
 	return err
 }
 

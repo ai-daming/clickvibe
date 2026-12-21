@@ -85,9 +85,9 @@ func runModelCommandWithStdout(ctx context.Context, argv, rawArgv []string, dir,
 		// bounding: the diagnosis stays bounded, the record keeps the
 		// source, and the bound contracts keep their bytes.
 		if stdoutW == nil {
-			out = io.MultiWriter(&stdout, &capture.out)
+			out = io.MultiWriter(&stdout, capture.stdoutTap())
 		}
-		errW = &tappedLaunchWriter{w: errW, cap: &capture.err}
+		errW = &tappedLaunchWriter{w: errW, cap: capture, stream: "stderr"}
 	}
 	if onOutput != nil {
 		out = &tappedWriter{w: out, tap: onOutput}

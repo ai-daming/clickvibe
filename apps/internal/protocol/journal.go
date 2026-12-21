@@ -69,20 +69,21 @@ type JournalLedger struct {
 // and how it ended. It never duplicates model bodies: those live in the
 // originals the Files entries name.
 type JournalSummary struct {
-	Version    int            `json:"version"` // 1
-	Session    string         `json:"session,omitempty"`
-	Member     string         `json:"member,omitempty"`
-	Role       string         `json:"role,omitempty"`
-	Delegation int            `json:"delegation,omitempty"`
-	Launch     int            `json:"launch,omitempty"`
-	Attempt    int            `json:"attempt,omitempty"`
-	CLI        string         `json:"cli,omitempty"`
-	Model      string         `json:"model,omitempty"`
-	ArgvKey    string         `json:"argv_key,omitempty"`
-	StartedAt  string         `json:"started_at,omitempty"`
-	EndedAt    string         `json:"ended_at,omitempty"`
-	Outcome    string         `json:"outcome,omitempty"` // ok, failover, timeout, watchdog, error, cancelled, interrupted (recovery of a killed launch)
-	Cause      string         `json:"cause,omitempty"`   // bounded, redacted end cause
-	Files      []JournalEntry `json:"files,omitempty"`
-	Gaps       []string       `json:"gaps,omitempty"` // explicitly recorded gaps, never guessed
+	Version      int            `json:"version"` // 1
+	Session      string         `json:"session,omitempty"`
+	Member       string         `json:"member,omitempty"`
+	Role         string         `json:"role,omitempty"`
+	Delegation   int            `json:"delegation,omitempty"`
+	Launch       int            `json:"launch,omitempty"`
+	Attempt      int            `json:"attempt,omitempty"`
+	CLI          string         `json:"cli,omitempty"`
+	Model        string         `json:"model,omitempty"`
+	ArgvKey      string         `json:"argv_key,omitempty"`
+	NativeSource string         `json:"native_source,omitempty"` // the CLI's private state dir, recorded before exec so recovery can salvage from a surviving source
+	StartedAt    string         `json:"started_at,omitempty"`
+	EndedAt      string         `json:"ended_at,omitempty"`
+	Outcome      string         `json:"outcome,omitempty"` // ok, failover, timeout, watchdog, error, cancelled, interrupted (recovery of a killed launch)
+	Cause        string         `json:"cause,omitempty"`   // bounded, redacted end cause
+	Files        []JournalEntry `json:"files,omitempty"`
+	Gaps         []string       `json:"gaps,omitempty"` // explicitly recorded gaps, never guessed
 }

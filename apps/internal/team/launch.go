@@ -42,22 +42,23 @@ type LaunchIdent struct {
 // Claude stream extractor or any other parsing. Unknown provider facts are
 // absent, never zero-filled.
 type LaunchRecord struct {
-	Ident     LaunchIdent
-	Role      string // lead, worker, reviewer
-	CLI       string // base name of argv[0]: codex, claude, pi, or another wrapper
-	Model     string // secret-safe model label
-	ArgvKey   string // stable secret-safe key of the raw argv (modelKey)
-	Input     string // the full prompt handed to the CLI
-	RawStdout string
-	RawStderr string
-	FinalText string // what the member actually received after parsing
-	UsedTools bool   // the session answered through tools only (FinalText may still carry text)
-	Outcome   string // ok, failover, timeout, watchdog, error, cancelled
-	Cause     string // redacted, bounded diagnostic; empty on success
-	StartedAt time.Time
-	EndedAt   time.Time
-	Roots     []string // native-session subpaths this CLI keeps in its private dir
-	SpoolErr  string   // bounded redacted cause when native spooling failed
+	Ident        LaunchIdent
+	Role         string // lead, worker, reviewer
+	CLI          string // base name of argv[0]: codex, claude, pi, or another wrapper
+	Model        string // secret-safe model label
+	ArgvKey      string // stable secret-safe key of the raw argv (modelKey)
+	Input        string // the full prompt handed to the CLI
+	NativeSource string // the private CLI state dir recorded before exec
+	RawStdout    string
+	RawStderr    string
+	FinalText    string // what the member actually received after parsing
+	UsedTools    bool   // the session answered through tools only (FinalText may still carry text)
+	Outcome      string // ok, failover, timeout, watchdog, error, cancelled
+	Cause        string // redacted, bounded diagnostic; empty on success
+	StartedAt    time.Time
+	EndedAt      time.Time
+	Roots        []string // native-session subpaths this CLI keeps in its private dir
+	SpoolErr     string   // bounded redacted cause when native spooling failed
 }
 
 // Launch outcomes.
@@ -82,6 +83,26 @@ type LaunchJournal interface {
 	SpoolBegin(id LaunchIdent) error
 	SpoolNative(id LaunchIdent, argv []string, stateDir string, rawStdout []byte) error
 	Record(rec LaunchRecord)
+}
+
+// LaunchFragmentJournal is implemented by journals that keep a per-launch
+// spool directory on disk. The launch then streams its prompt and raw
+// stream fragments into that spool while the CLI runs, so a strong kill
+// preserves exactly what was already captured instead of losing every
+// byte that lived only in memory.
+type LaunchFragmentJournal interface {
+	LaunchJournal
+	SpoolDir(id LaunchIdent) string
+	SpoolFragment(id LaunchIdent, rel string, p []byte) error
+}
+
+// LaunchSourceJournal is implemented by journals that can record, before
+// exec, where the CLI's native session data lives. A strong kill
+// mid-execution then leaves recovery a durable association to the source,
+// so the surviving private state directory's allowlisted files can be
+// salvaged without re-running the CLI.
+type LaunchSourceJournal interface {
+	SpoolSource(id LaunchIdent, argv []string, stateDir string) error
 }
 
 // CLIJournalRoots returns the native-session subpaths a known CLI keeps
@@ -126,6 +147,7 @@ type launchSpan struct {
 	start    time.Time
 	roots    []string
 	spoolErr string
+	stateDir string // the private CLI state dir, recorded for the durable source association
 	capture  *launchCapture
 }
 
@@ -136,22 +158,23 @@ func (t *team) finishLaunch(span *launchSpan, outcome, cause, finalText string, 
 	}
 	span.capture.seal()
 	rec := LaunchRecord{
-		Ident:     span.ident,
-		Role:      span.role,
-		CLI:       span.cli,
-		Model:     span.model,
-		ArgvKey:   span.argvKey,
-		Input:     span.input,
-		RawStdout: span.capture.out.String(),
-		RawStderr: span.capture.err.String(),
-		FinalText: finalText,
-		UsedTools: usedTools,
-		Outcome:   outcome,
-		Cause:     cause,
-		StartedAt: span.start,
-		EndedAt:   time.Now(),
-		Roots:     span.roots,
-		SpoolErr:  span.spoolErr,
+		Ident:        span.ident,
+		Role:         span.role,
+		CLI:          span.cli,
+		Model:        span.model,
+		ArgvKey:      span.argvKey,
+		Input:        span.input,
+		NativeSource: span.stateDir,
+		RawStdout:    span.capture.out.String(),
+		RawStderr:    span.capture.err.String(),
+		FinalText:    finalText,
+		UsedTools:    usedTools,
+		Outcome:      outcome,
+		Cause:        cause,
+		StartedAt:    span.start,
+		EndedAt:      time.Now(),
+		Roots:        span.roots,
+		SpoolErr:     span.spoolErr,
 	}
 	t.launch.Record(rec)
 }
@@ -161,7 +184,7 @@ func (t *team) finishLaunch(span *launchSpan, outcome, cause, finalText string, 
 // concurrent member sessions never share a launch identity. When the
 // argv disables native persistence by a known flag, one bounded note per
 // member makes the gap observable without spamming the run log.
-func (t *team) startLaunch(m *member, argv []string, attempt int, input string) *launchSpan {
+func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDir string) *launchSpan {
 	t.mu.Lock()
 	m.launchSeq++
 	span := &launchSpan{
@@ -185,11 +208,34 @@ func (t *team) startLaunch(m *member, argv []string, attempt int, input string) 
 	span.model = modelLabel(argv)
 	flag := sessionlessFlag(argv)
 	if t.launch != nil {
-		span.capture = newLaunchCapture()
+		span.stateDir = stateDir
 		// Attributable before exec: a crash after this point leaves an
 		// open spool the journal can salvage, never a silent hole.
 		if err := t.launch.SpoolBegin(span.ident); err != nil {
 			span.spoolErr = protocol.DiagnosticTail(oneLine(err.Error()))
+		}
+		// A journal with a disk spool takes the fragment stream: the
+		// prompt and raw streams persist as they arrive, so a strong kill
+		// keeps exactly the bytes already captured.
+		if fj, ok := t.launch.(LaunchFragmentJournal); ok {
+			span.capture = newLaunchCapture(fj, span.ident)
+			if input != "" {
+				if err := fj.SpoolFragment(span.ident, "bodies/input.txt", []byte(input)); err != nil {
+					span.spoolErr = protocol.DiagnosticTail(oneLine(err.Error()))
+				}
+			}
+		} else {
+			span.capture = newLaunchCapture(nil, LaunchIdent{})
+		}
+		// The durable source association: where the CLI's native session
+		// data lives, recorded before exec so recovery can salvage from a
+		// surviving private state directory after a strong kill.
+		if stateDir != "" {
+			if sj, ok := t.launch.(LaunchSourceJournal); ok {
+				if err := sj.SpoolSource(span.ident, argv, stateDir); err != nil {
+					span.spoolErr = protocol.DiagnosticTail(oneLine(err.Error()))
+				}
+			}
 		}
 	}
 	t.mu.Unlock()
@@ -220,9 +266,9 @@ func spanCapture(span *launchSpan) *launchCapture {
 // state directory. It runs at session return, registered after the
 // RemoveAll defer so it always executes before the directory is gone.
 // Failures are bounded notes, never inference failures.
-func (t *team) harvestLaunch(span *launchSpan, stateDir string) {
+func (t *team) harvestLaunch(span *launchSpan, stateDir string) bool {
 	if span == nil || t.launch == nil || stateDir == "" {
-		return
+		return true // nothing to preserve: cleanup may proceed
 	}
 	var rawStdout []byte
 	if span.capture != nil {
@@ -231,8 +277,14 @@ func (t *team) harvestLaunch(span *launchSpan, stateDir string) {
 	if err := t.launch.SpoolNative(span.ident, span.argv, stateDir, rawStdout); err != nil {
 		span.spoolErr = protocol.DiagnosticTail(oneLine(err.Error()))
 		_ = t.logf(context.Background(), span.ident.Member, span.role, "note", "",
-			"native session spool failed for launch "+strconv.Itoa(span.ident.Launch)+": "+span.spoolErr)
+			"native session spool failed for launch "+strconv.Itoa(span.ident.Launch)+": "+span.spoolErr+
+				"; the private CLI state directory is kept so its native session files stay recoverable")
+		// Fail-closed for cleanup: the unarchived data may still be
+		// recoverable, and removal would destroy it, so the directory is
+		// kept (the sweep guard on the unarchived spool bounds its life).
+		return false
 	}
+	return true
 }
 
 // classifyLaunchOutcome maps a finished session's signals to the record's
@@ -261,24 +313,57 @@ func classifyLaunchOutcome(err error, timedOut bool, watchCause string, hasFallb
 
 // launchCapture taps the raw stdout and stderr before any parsing or
 // bounding. The buffers match the memory profile the plain path already
-// has — stdout is kept whole there too — and are sealed (read-only from
-// that point) at finish, so a finished launch stops growing.
+// has — stdout is kept whole there too — and every write also streams
+// into the launch's disk spool when the journal provides one, so a
+// strong kill preserves exactly the bytes already captured. seal makes
+// the capture read-only from that point: a finished launch stops
+// growing, on memory and on disk.
 type launchCapture struct {
-	out, err bytes.Buffer
+	out, err  bytes.Buffer
+	fragments LaunchFragmentJournal
+	ident     LaunchIdent
+	sealed    bool
 }
 
-func newLaunchCapture() *launchCapture { return &launchCapture{} }
+func newLaunchCapture(fragments LaunchFragmentJournal, id LaunchIdent) *launchCapture {
+	return &launchCapture{fragments: fragments, ident: id}
+}
 
-func (c *launchCapture) seal() {}
+// stdoutTap returns the capture's stdout side as an io.Writer for the
+// exec plumbing (no primary consumer, plain path).
+func (c *launchCapture) stdoutTap() io.Writer {
+	return &tappedLaunchWriter{w: io.Discard, cap: c, stream: "stdout"}
+}
+
+func (c *launchCapture) seal() { c.sealed = true }
+
+// write stores one fragment in memory and appends it to the spool file
+// of the named stream. A spool failure is silent here — the memory copy
+// is what the record keeps, and the fragment gap is bounded elsewhere —
+// never an inference failure.
+func (c *launchCapture) write(stream string, p []byte) {
+	if c.sealed {
+		return
+	}
+	buf := &c.out
+	if stream == "stderr" {
+		buf = &c.err
+	}
+	buf.Write(p)
+	if c.fragments != nil {
+		_ = c.fragments.SpoolFragment(c.ident, "bodies/"+stream+".raw", p)
+	}
+}
 
 // tappedLaunchWriter copies every write into the launch capture while the
 // primary consumer (stream extractor, bounded tail) sees the same bytes.
 type tappedLaunchWriter struct {
-	w   io.Writer
-	cap io.Writer
+	w      io.Writer
+	cap    *launchCapture
+	stream string
 }
 
 func (t *tappedLaunchWriter) Write(p []byte) (int, error) {
-	t.cap.Write(p)
+	t.cap.write(t.stream, p)
 	return t.w.Write(p)
 }

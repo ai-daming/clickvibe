@@ -45,19 +45,21 @@ func (s *toolSession) run(argv []string, dir, input string) (operation, string, 
 	// session files are spooled before the private CLI directory below is
 	// removed. Without an attached journal the span stays nil and the run
 	// behaves exactly as before.
-	span := s.team.startLaunch(s.me, argv, s.attempt, input)
+	span := s.team.startLaunch(s.me, argv, s.attempt, input, state)
 	s.launch = span
 	if span != nil && span.capture != nil && streamClaude {
 		// The extractor still sees its bytes; the capture taps them first.
-		stdoutW = &tappedLaunchWriter{w: extractor, cap: &span.capture.out}
+		stdoutW = &tappedLaunchWriter{w: extractor, cap: span.capture, stream: "stdout"}
 	}
 	if state != "" {
-		defer os.RemoveAll(state)
-		if span != nil {
-			// Registered after the RemoveAll defer, so this always runs
-			// first: cleanup can never beat the native-session spool.
-			defer s.team.harvestLaunch(span, state)
-		}
+		defer func() {
+			// Harvest runs before any removal, so cleanup can never beat
+			// the native-session spool; removal happens only when the
+			// spool confirmed the handoff of what it could preserve.
+			if s.team.harvestLaunch(span, state) {
+				os.RemoveAll(state)
+			}
+		}()
 		env = append(env, key+"="+state)
 	}
 	stdout, err := runIsolatedModelWithStdout(s.ctx, args, argv, dir, input, env, ep.Env, stdoutW, spanCapture(span), func(pid int) {
