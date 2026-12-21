@@ -378,6 +378,9 @@ func TestLogsQueryArchiveStatus(t *testing.T) {
 	}
 	found := false
 	for _, f := range names {
+		if f.IsDir() {
+			continue
+		}
 		b, err := os.ReadFile(filepath.Join(dir, f.Name()))
 		if err != nil {
 			t.Fatal(err)

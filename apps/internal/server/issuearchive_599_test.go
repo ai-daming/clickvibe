@@ -136,6 +136,9 @@ func TestPackOrderAndConflictSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, f := range names {
+		if f.IsDir() {
+			continue
+		}
 		path := filepath.Join(dir, f.Name())
 		b, err := os.ReadFile(path)
 		if err != nil {
@@ -162,12 +165,21 @@ func TestPackOrderAndConflictSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(names) != 4 {
-		t.Fatalf("expected 4 online sources before the sweep, got %d", len(names))
+	online := 0
+	for _, f := range names {
+		if !f.IsDir() {
+			online++
+		}
+	}
+	if online != 4 {
+		t.Fatalf("expected 4 online sources before the sweep, got %d", online)
 	}
 	byName := map[string]string{} // filename -> text
 	order := make([]string, 0, len(names))
 	for _, f := range names {
+		if f.IsDir() {
+			continue
+		}
 		b, err := os.ReadFile(filepath.Join(dir, f.Name()))
 		if err != nil {
 			t.Fatal(err)

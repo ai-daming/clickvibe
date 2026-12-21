@@ -175,6 +175,7 @@ func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *d
 		w.ExplicitUntil = next
 		d.Wait = w
 		d.Detail = waitLine(w)
+		s.auditDelivery(pr, i, d, kind, attemptWaiting, "第 "+strconv.Itoa(w.Count)+" 次等待，将于 "+next.Format("2006-01-02 15:04:05")+" 继续："+reason)
 		return d.save(ctx, pr, i.ID)
 	}
 	w.ExplicitUntil = time.Time{}
@@ -184,6 +185,13 @@ func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *d
 	w.Next = now.Add(waitBackoff(w.Count, kind))
 	d.Wait = w
 	d.Detail = waitLine(w)
+	switch proof {
+	case proofPreWrite:
+		reason = "前置读取失败，写入未发出：" + reason
+	case proofWritten:
+		reason = "写入已发出，回执未确认：" + reason
+	}
+	s.auditDelivery(pr, i, d, kind, attemptWaiting, "第 "+strconv.Itoa(w.Count)+" 次自动退避，将于 "+w.Next.Format("2006-01-02 15:04:05")+" 重试："+reason)
 	return d.save(ctx, pr, i.ID)
 }
 
@@ -222,6 +230,7 @@ func (s *Server) pauseWait(ctx context.Context, pr p.Project, i p.Issue, d *deci
 	head := fmt.Sprintf("自动等待 %d 次后仍未恢复，已暂停等待人工处理：", w.Count)
 	tail := "可通过恢复入口继续（系统会先核对实际远端状态再继续交付链，不重复已完成的写入），或取消任务。"
 	d.Detail = head + tailWithin(w.Reason, waitBudget-len([]rune(head))-len([]rune(tail))) + tail
+	s.auditDelivery(pr, i, d, w.Kind, attemptPaused, d.Detail)
 	return d.save(ctx, pr, i.ID)
 }
 
