@@ -411,7 +411,7 @@
     }
     kv(body, '角色模型累计耗时', recapPhaseMs(r.phase_ms));
     kv(body, '模型轮次', recapMetric(r.model_rounds, '次'));
-    kv(body, '看门狗终止', recapMetric(r.watchdog_terminations, '次'));
+    kv(body, '无进展自动中止', recapMetric(r.watchdog_terminations, '次'));
     kv(body, '上下文轮换', recapMetric(r.context_rotations, '次'));
     kv(body, '熔断', recapMetric(r.circuit_breaks, '次'));
     kv(body, '合并队列当前连续失败', recapMetric(r.queue_drifts, '次'));
@@ -443,7 +443,7 @@
       CV.snapshot.render(snapBox, rep.snapshot);
       body.appendChild(snapBox);
     } else if (rep.active_session) {
-      body.appendChild(el('div', 'note', '当前运行尚未上报运行快照。'));
+      body.appendChild(el('div', 'note', '当前运行尚未上报运行状态。'));
     }
     var members = rep.members || [];
     if (!members.length) {
