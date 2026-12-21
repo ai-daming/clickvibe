@@ -39,7 +39,7 @@ func TestReadyMarksConvergedRound(t *testing.T) {
 // model.go both touch the tool set, a duplicate registration would show twice.
 func TestToolsListServesCvReadyOnce(t *testing.T) {
 	m := &modelRunner{argv: []string{"/bin/sh", "-c", `n=$(curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' "$CLICKVIBE_MCP" | grep -o '"name":"cv_ready"' | wc -l)
-[ "$n" = 1 ] || exit 23`}, timeout: 10 * time.Second}
+[ "$n" -eq 1 ] || exit 23`}, timeout: 10 * time.Second}
 	if _, err := m.discuss(t.Context(), "prompt", "对", nil, nil, &chatActions{}, nil); err != nil {
 		t.Fatalf("discuss: %v", err)
 	}
