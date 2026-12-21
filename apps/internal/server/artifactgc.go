@@ -1019,6 +1019,13 @@ func (s *Server) serveArtifact(w http.ResponseWriter, r *http.Request, project, 
 		artifactServeNote(w, "open", err)
 		return
 	}
+	// A streamed original lives as a manifest-and-segments directory, so
+	// it never collides with a single-file artifact's digest name: check
+	// it after the online file, before the compressed copy.
+	if info, err := os.Lstat(filepath.Join(adir, p.OriginalsRoot, digest)); err == nil && info.IsDir() {
+		s.serveOriginal(w, r, adir, digest)
+		return
+	}
 	gzPath := filepath.Join(adir, artifactArchive, digest+artifactTmpGzExt)
 	if info, err := os.Lstat(gzPath); err == nil && info.Mode().IsRegular() && managedSubdir(adir, artifactArchive) {
 		s.serveCompressedArtifact(w, r, adir, digest)

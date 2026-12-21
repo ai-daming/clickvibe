@@ -66,6 +66,27 @@ pending 与 pin 的语义、故障恢复行为和当前的真实限制。实现�
   也按正式类对待并同步提升回收分类，即使某条事件曾把它们记录在临时
   路径下；压缩副本在 180 天同样到期回收。
 
+## 大原件流式原文（original）
+
+大于单事件传输限制的原件（如超长模型正文）不再拆成 part 事件：Team 把
+原文按 32 MiB 原始字节分段流式写入共享成果库
+`originals/<digest>/`（`seg-NNNNNN` + `manifest.json`，清单含整体
+digest、总字节数与各段范围/字节数/校验，类型与校验规则在
+`protocol/original.go`），并以预分配原 ID 记一条 `Kind="original"` 事件
+（To=整体 digest，Text=相对路径）。实现位于
+`internal/team/original.go`、`internal/server/original.go`。
+
+- **永久保留**：originals/ 不在任何 managed 分类，也不被 artifactRefs
+  收集，永不按年龄压缩或回收；摘要可重建，原件不设期限。
+- **pending 保护**：与成果同一套身份绑定（digest、相对路径、会话标
+  记、预分配事件 ID），Server 持久归档该事件后才解除。
+- **补送与冲突**：事件经 Runner pending-*.json 暂存、断联后由 drain
+  按原 ID 补送；重发由 archiveEvent 指纹去重，同 ID 异内容显式
+  `event ID conflict`，重复补送只出现一条。
+- **读取**：`GET /api/logs/artifact?digest=` 命中 manifest 目录时先逐
+  段校验再整件回源，损坏段是显式 500，缺失 404；控制台投影只报真实
+  内容状态（online/missing），不预写校验结论。
+
 ## pending 与 pin
 
 - **pending**：Team 写入者保存成果时、Server 归档该成果事件之前设置
