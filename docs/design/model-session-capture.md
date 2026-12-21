@@ -60,13 +60,13 @@ Issue #637。目标是在 Team 的实际执行入口采集 Lead、Worker、Revie
 
 ### 清扫前移交（fail-closed）
 
-- 每次真实 CLI 启动对应一个耐久 journal 目录：`claim/journal/<member>-d<deleg>-l<launch>-a<attempt>/`。目录内容（`protocol/journal.go` 已落定）：
+- 每次真实 CLI 启动对应一个耐久 journal 目录：`claim/journal/<instance>-<member>-d<deleg>-l<launch>-a<attempt>/`。`<instance>` 是本次运行实例的随机标识（`JournalSummary.Instance`，同样持久在 `meta.json`）：session 标记按 claim 确定性派生，一次重启恢复会以相同 session 重新启动同一成员的同一启动序号，实例标识使新运行的启动永不复用、覆盖或续写被中断运行未归档的 spool；恢复按磁盘目录打捞，并以持久 meta 中的 instance 重推出与原运行一致的确定性事件 ID（补送不重复记账）。目录内容（`protocol/journal.go` 已落定）：
   - `open`（`JournalOpenName`，未完成标记）与 `meta.json`（`JournalMetaName`，`protocol.JournalSummary`）；
   - `bodies/{input.txt,stdout.raw,stderr.raw,final.txt}`（空 body 不落文件）；input 与两路 raw 在 CLI 运行期间由片段流式写入，final.txt 及 Record 时的权威 bodies 在 launch 结束后写入；
   - 原生会话文件按私有状态目录相对路径存放（如 `sessions/2026/rollout-1.jsonl`；native 适配器可写 `native/<rel>`、`evidence.json`，落盘即归档）；
   - `handoff.json`（`JournalLedgerName`，`protocol.JournalLedger{version:1,entries[]}`，每项 `protocol.JournalEntry{rel,digest,size}`）；
   - `archived.json`（`JournalArchivedName`，内容 `{"mode":"store"|"none","at":RFC3339Nano}`）。
-- `protocol.JournalSummary` 字段（`Kind="journal"` 摘要事件的 `Text` JSON，也是 `meta.json` 内容）：`version`、`session`、`member`、`role`、`delegation`、`launch`、`attempt`、`cli`、`model`、`argv_key`、`native_source`（exec 前记录的私有状态目录，供恢复打捞）、`started_at`、`ended_at`、`outcome`、`cause`、`files[]`、`gaps[]`。`meta.json` 的 `files` 不含 `meta.json` 自身；事件与 handoff 的 `files` 由磁盘权威列表生成。摘要事件 `protocol.JournalKind="journal"` 使用确定性 ID（`jrnl-<hash>`）；每个 spool 文件另有确定性 ID 的 `protocol.OriginalKind` 事件（`To`=digest、`Text`=`originals/<digest>`），重放不重复记账。
+- `protocol.JournalSummary` 字段（`Kind="journal"` 摘要事件的 `Text` JSON，也是 `meta.json` 内容）：`version`、`session`、`member`、`role`、`delegation`、`launch`、`attempt`、`instance`（运行实例标识）、`cli`、`model`、`argv_key`、`native_source`（exec 前记录的私有状态目录，供恢复打捞）、`started_at`、`ended_at`、`outcome`、`cause`、`files[]`、`gaps[]`。`meta.json` 的 `files` 不含 `meta.json` 自身；事件与 handoff 的 `files` 由磁盘权威列表生成。摘要事件 `protocol.JournalKind="journal"` 使用确定性 ID（`jrnl-<hash>`）；每个 spool 文件另有确定性 ID 的 `protocol.OriginalKind` 事件（`To`=digest、`Text`=`originals/<digest>`），重放不重复记账。
 - 移交确认判据：该次 launch spool 的每个文件都已流式写入 issue 原件库（#636 `storeOriginal` 成功：32 MiB 分段、Zstandard level 3、清单含整体 digest 与逐段校验），且对应的 `protocol.OriginalKind` 事件已按确定性事件 ID 记账（per-launch handoff ledger `handoff.json`），此时才写 `archived.json(mode=store)`。只有 `mode=store` 表示已确认入原件库；`mode=none` 表示该运行没有 artifact store，如实标记不可交接，不伪装成功，spool 保留到 claim 回收。
 - original 事件沿用 #636 已落定契约：`Kind="original"`、`To`=整体 digest、`Text`=`originals/<digest>`、清单 `manifest.json`；pending 保护绑定 digest、相对路径、会话标记与事件 ID，Server 持久归档该事件后才解除。
 - `privateCLI` 临时目录在调用返回后删除的前提是移交成功：harvest（`SpoolNative`）成功才执行 `RemoveAll`；采集失败时私有状态目录保留（fail-closed 清理），note 明示"目录保留、原生文件仍可恢复"，其生命周期由未归档 spool 的清扫守卫约束，不无限堆积。

@@ -45,6 +45,11 @@ const LaunchInterrupted = "interrupted"
 
 type durableJournal struct {
 	t *team
+	// inst scopes this run instance's spool directories and event IDs: the
+	// session marker is deterministic per claim, so a resumption that could
+	// not archive an interrupted launch must never re-derive the dead
+	// launch's identities for its own fresh launches.
+	inst string
 }
 
 // newDurableJournal builds the journal a team attaches at construction.
@@ -52,27 +57,41 @@ type durableJournal struct {
 // claim left behind, so a resumed run never loses native evidence and
 // never double-logs it.
 func newDurableJournal(t *team) LaunchJournal {
-	j := &durableJournal{t: t}
+	j := &durableJournal{t: t, inst: hexID(8)}
 	j.recover()
 	return j
 }
 
+// journalInstance exposes this run instance's scope to the launch layer.
+func (j *durableJournal) journalInstance() string { return j.inst }
+
 // dirName is the spool directory name of one launch: derived from the
 // existing dispatch identity, so the same launch on a replay maps to the
-// same directory and its digests decide what is already archived.
+// same directory and its digests decide what is already archived. The run
+// instance scopes the name: a resumption of the same claim launches the
+// same member with the same per-member sequence, so a name without it
+// would have the fresh run overwrite the killed run's captured prompt and
+// append its own stream to the dead spool's fragments.
 func dirName(id LaunchIdent) string {
-	return id.Member + "-d" + strconv.Itoa(id.Deleg) +
+	name := id.Member + "-d" + strconv.Itoa(id.Deleg) +
 		"-l" + strconv.Itoa(id.Launch) + "-a" + strconv.Itoa(id.Attempt)
+	if id.Inst != "" {
+		name = id.Inst + "-" + name
+	}
+	return name
 }
 
 // journalEventID is the pre-allocated, deterministic event ID of one
 // journal event from one launch: derived from the existing dispatch
 // identity and the spool-relative name, so a replayed handoff or summary
 // carries exactly the standing ID the first handoff used and the Server's
-// same-ID dedupe keeps a resend from double-counting.
+// same-ID dedupe keeps a resend from double-counting. The identity's run
+// instance is part of the hash: a resumption of the same claim must mint
+// its own IDs, while a recovery that reads a dead run's persisted metadata
+// re-derives exactly that dead run's IDs.
 func journalEventID(id LaunchIdent, rel string) string {
 	h := sha256.New()
-	for _, s := range []string{id.Session, id.Member, strconv.Itoa(id.Deleg), strconv.Itoa(id.Launch), strconv.Itoa(id.Attempt), rel} {
+	for _, s := range []string{id.Session, id.Inst, id.Member, strconv.Itoa(id.Deleg), strconv.Itoa(id.Launch), strconv.Itoa(id.Attempt), rel} {
 		h.Write([]byte(s))
 		h.Write([]byte{0})
 	}
@@ -82,7 +101,7 @@ func journalEventID(id LaunchIdent, rel string) string {
 // metaIdent reads a recovered record's identity back into the LaunchIdent
 // its deterministic event IDs derive from.
 func metaIdent(m protocol.JournalSummary) LaunchIdent {
-	return LaunchIdent{Session: m.Session, Member: m.Member, Deleg: m.Delegation, Launch: m.Launch, Attempt: m.Attempt}
+	return LaunchIdent{Session: m.Session, Member: m.Member, Deleg: m.Delegation, Launch: m.Launch, Attempt: m.Attempt, Inst: m.Instance}
 }
 
 func (j *durableJournal) spoolDir(id LaunchIdent) string {
@@ -168,6 +187,18 @@ func (j *durableJournal) SpoolNative(id LaunchIdent, argv []string, stateDir str
 	return err
 }
 
+// withoutSelf drops the metadata's own entry: the metadata body cannot
+// carry a valid self-digest.
+func withoutSelf(entries []protocol.JournalEntry) []protocol.JournalEntry {
+	out := entries[:0:0]
+	for _, en := range entries {
+		if en.Rel != protocol.JournalMetaName {
+			out = append(out, en)
+		}
+	}
+	return out
+}
+
 // bodyFiles names the launch-body spool files Record writes, with the
 // record field each holds. Bodies are separate files, never metadata:
 // metadata stays bounded and queryable while bodies travel as originals.
@@ -227,7 +258,11 @@ func (j *durableJournal) Record(rec LaunchRecord) {
 	// The spool's own listing is authoritative for what was captured —
 	// the native files SpoolNative wrote directly are included from disk,
 	// never from memory.
-	meta := j.meta(rec, spoolFileEntries(dir), gaps)
+	// The metadata body excludes itself: its Files entry can never carry a
+	// valid self-digest, and a stale self-entry would make a recovery that
+	// re-logs the persisted metadata publish a different body under the
+	// same standing event ID.
+	meta := j.meta(rec, withoutSelf(spoolFileEntries(dir)), gaps)
 	mb, err := json.Marshal(meta)
 	if err == nil {
 		_, err = writeSpoolFile(dir, protocol.JournalMetaName, mb)
@@ -308,6 +343,7 @@ func (j *durableJournal) meta(rec LaunchRecord, files []protocol.JournalEntry, g
 		Delegation:   rec.Ident.Deleg,
 		Launch:       rec.Ident.Launch,
 		Attempt:      rec.Ident.Attempt,
+		Instance:     rec.Ident.Inst,
 		CLI:          rec.CLI,
 		Model:        rec.Model,
 		ArgvKey:      rec.ArgvKey,
@@ -415,6 +451,11 @@ func (j *durableJournal) settle(ctx context.Context, dir, name string) {
 		j.t.note(meta.Member, "Journal handoff for launch "+name+" not confirmed; the spool is kept: "+protocol.Diagnostic(err.Error()))
 		return
 	}
+	// The summary must match the one the completing run logged under the
+	// same standing event ID: its Files come from the authoritative disk
+	// listing, exactly as in Record — never from the persisted body, whose
+	// list predates the metadata's own write.
+	meta.Files = spoolFileEntries(dir)
 	j.logMeta(ctx, meta)
 	if journalArchivedMode(dir) != "store" {
 		return // no store: ended, the sweep may reclaim the claim
@@ -517,6 +558,7 @@ func (j *durableJournal) writePartialMeta(dir string, id LaunchIdent, source, cl
 	m := protocol.JournalSummary{
 		Version: 1, Session: id.Session, Member: id.Member,
 		Delegation: id.Deleg, Launch: id.Launch, Attempt: id.Attempt,
+		Instance: j.inst,
 	}
 	var old protocol.JournalSummary
 	if b, err := os.ReadFile(filepath.Join(dir, protocol.JournalMetaName)); err == nil && json.Unmarshal(b, &old) == nil {
