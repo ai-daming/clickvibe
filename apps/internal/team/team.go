@@ -114,20 +114,22 @@ type operation struct {
 }
 
 type member struct {
-	id, role string
-	task     string
-	progress []string
-	deleg    int               // this member's delegation round within the run, 1-based; 0 = no delegation (Lead, reviewers)
-	archived map[string]string // last published digest by shared filename
-	argv     []string
-	prof     *specialist // professional definition snapshot bound at creation
-	stopped  bool        // withdrawn by the Lead; its inbox is closed
-	running  bool        // inside a formal model session, past the capacity wait
-	wt       string
-	start    string // real base of the member's worktree
-	hist     []string
-	histGen  int // bumped on every context rotation; a finishing call with an older generation never writes back
-	stop     context.CancelFunc
+	id, role        string
+	task            string
+	progress        []string
+	deleg           int               // this member's delegation round within the run, 1-based; 0 = no delegation (Lead, reviewers)
+	archived        map[string]string // last published digest by shared filename
+	argv            []string
+	prof            *specialist // professional definition snapshot bound at creation
+	stopped         bool        // withdrawn by the Lead; its inbox is closed
+	running         bool        // inside a formal model session, past the capacity wait
+	wt              string
+	start           string // real base of the member's worktree
+	hist            []string
+	histGen         int  // bumped on every context rotation; a finishing call with an older generation never writes back
+	launchSeq       int  // 1-based per-member launch sequence across the run, under mu
+	sessionNoteDone bool // one bounded no-native-session note per member, under mu
+	stop            context.CancelFunc
 	// kind is the organizational role the Lead invited this reviewer with
 	// (empty delivery, specialist, consult), mustObject binds an
 	// object-only review: every formal handoff of that review must name
@@ -176,6 +178,7 @@ type team struct {
 	rspecs     map[string]boundWorker  // Lead-chosen reviewer definitions resolved so far
 	dir        string
 	sink       protocol.Sink
+	launch     LaunchJournal // per-launch durable journal; nil keeps the baseline behavior
 	repo       string
 	base       string // current assignment/integration base (advances after rework)
 	branch     string
@@ -371,6 +374,11 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 	}
 	t.binds = binds
 	t.wctx, t.cancel = context.WithCancel(ctx)
+	// The durable per-launch journal attaches once the run context exists:
+	// its first act is to recover any spool a previous crash of this claim
+	// left behind, handing native evidence off exactly once before the
+	// first new launch captures anything.
+	t.launch = newDurableJournal(t)
 	if models.MaxWorkers > 0 {
 		t.sem = make(chan struct{}, models.MaxWorkers)
 	}
