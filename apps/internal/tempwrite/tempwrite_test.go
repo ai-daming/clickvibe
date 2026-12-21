@@ -461,7 +461,7 @@ func TestSavePayloadIsExclusive(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := filepath.Join(root, "out")
-	err = savePayload(tmp, target, 0o600, func(w io.Writer) error {
+	err = stagePayload(tmp, 0o600, func(w io.Writer) error {
 		_, werr := w.Write([]byte("new"))
 		return werr
 	})
@@ -500,5 +500,71 @@ func TestSameUserAndMarkMatches(t *testing.T) {
 	defer second.Close()
 	if err := syscall.Flock(int(second.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
 		t.Fatalf("Create must hold the lock")
+	}
+}
+
+// A staged save keeps the target's old content until the caller commits:
+// the payload can be read back and verified in the temp directory first,
+// a cancel releases it without touching the target, and a failed staged
+// write never reaches the target either.
+func TestStageVerifyCommitAndCancelKeepTarget(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "out")
+	if err := os.WriteFile(target, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// A failing staged write must leave the target untouched.
+	if _, err := Stage(target, root, 0o600, func(w io.Writer) error {
+		return errors.New("write refused")
+	}); err == nil {
+		t.Fatalf("a failed staged write must be reported")
+	}
+	raw, err := os.ReadFile(target)
+	if err != nil || string(raw) != "old" {
+		t.Fatalf("failed stage must not touch the target: %q %v", raw, err)
+	}
+
+	// A good staged write is verifiable in place and commit is atomic.
+	staged, err := Stage(target, root, 0o600, func(w io.Writer) error {
+		_, werr := w.Write([]byte("new"))
+		return werr
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stagedRaw, err := os.ReadFile(staged.PayloadPath())
+	if err != nil || string(stagedRaw) != "new" {
+		t.Fatalf("staged payload must be readable before commit: %q %v", stagedRaw, err)
+	}
+	raw, err = os.ReadFile(target)
+	if err != nil || string(raw) != "old" {
+		t.Fatalf("target must keep its old content before commit: %q %v", raw, err)
+	}
+	if err := staged.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = os.ReadFile(target)
+	if err != nil || string(raw) != "new" {
+		t.Fatalf("commit must replace the target: %q %v", raw, err)
+	}
+	if err := staged.Cancel(); err != nil {
+		t.Fatalf("cancel after commit must release cleanly: %v", err)
+	}
+
+	// A cancelled staged write leaves the target exactly as it was.
+	staged, err = Stage(target, root, 0o600, func(w io.Writer) error {
+		_, werr := w.Write([]byte("discarded"))
+		return werr
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := staged.Cancel(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = os.ReadFile(target)
+	if err != nil || string(raw) != "new" {
+		t.Fatalf("cancel must not touch the target: %q %v", raw, err)
 	}
 }

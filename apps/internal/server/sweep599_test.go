@@ -221,8 +221,10 @@ func TestArtifactWorkPossibleSkipsExpiredAndElevatesFormal(t *testing.T) {
 		}
 	}
 
-	// A review-confirmed object digest recorded only under a temporary
-	// path is formal for its whole life, category included.
+	// A review-confirmed object digest names the reviewed evidence: even
+	// recorded only under a temporary path, that material is permanently
+	// readable (#640), and never wakes the sweep as compression or expiry
+	// work after its short path window.
 	formal := putArtifact(t, s, "demo", "opaque", "temporary/proof.png", "review proof")
 	if err := s.Log(t.Context(), j.Claim, pEventArtifact(formal, "temporary/proof.png")); err != nil {
 		t.Fatal(err)
@@ -232,8 +234,8 @@ func TestArtifactWorkPossibleSkipsExpiredAndElevatesFormal(t *testing.T) {
 	refs[formal] = []string{"temporary/proof.png"}
 	mref := map[string][]string{formal: {"temporary/proof.png"}}
 	s.now = func() time.Time { return base.Add(40 * day) }
-	if !s.artifactWorkPossible(m, mref, dPtr) {
-		t.Fatal("formal-extra compress due not reported as work")
+	if s.artifactWorkPossible(m, mref, dPtr) {
+		t.Fatal("permanently referenced formal material reported as reclaim work")
 	}
 	a, _, err := loadArchive(filepath.Join(s.iaDir("demo", "opaque"), issueArchiveFile))
 	if err != nil {
@@ -242,35 +244,28 @@ func TestArtifactWorkPossibleSkipsExpiredAndElevatesFormal(t *testing.T) {
 	if err := s.reclaimArtifacts(ctx, m, &a, &d); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(adir, artifactArchive, formal+".gz")); err != nil {
-		t.Fatalf("formal-extra not compressed: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(adir, formal)); !os.IsNotExist(err) {
-		t.Fatalf("formal-extra original kept after compression: %v", err)
-	}
-	s.now = func() time.Time { return base.Add(100 * day) }
-	if s.artifactWorkPossible(m, mref, dPtr) {
-		t.Fatal("compressed formal-extra inside its window woke the sweep")
+	if _, err := os.Stat(filepath.Join(adir, formal)); err != nil {
+		t.Fatalf("formally referenced material was touched: %v", err)
 	}
 	s.now = func() time.Time { return base.Add(181 * day) }
-	if !s.artifactWorkPossible(m, mref, dPtr) {
-		t.Fatal("formal-extra at full retention not reported as work")
+	if s.artifactWorkPossible(m, mref, dPtr) {
+		t.Fatal("permanently referenced formal material woke the sweep past 180 days")
 	}
 	if err := s.reclaimArtifacts(ctx, m, &a, &d); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(adir, artifactArchive, formal+".gz")); !os.IsNotExist(err) {
-		t.Fatalf("formal-extra compressed copy never expired: %v", err)
+	if _, err := os.Stat(filepath.Join(adir, formal)); err != nil {
+		t.Fatalf("formally referenced material lost past 180 days: %v", err)
 	}
-	if st := s.artifactStatus("demo", "opaque", formal); st != "expired" {
-		t.Fatalf("formal-extra status: %q", st)
+	if st := s.artifactStatus("demo", "opaque", formal); st != "online" {
+		t.Fatalf("formally referenced status: %q", st)
 	}
-	// A delivery evidence naming an exact digest promotes it the same way.
+	// A delivery evidence naming an exact digest protects it the same way.
 	ev := strings.Repeat("c", 64)
 	d2 := decision{Delivery: &delivery{Evidence: "verified " + ev + " ok"}}
 	extra := confirmedFormalDigests(&d2)
 	if !extra[ev] {
-		t.Fatal("delivery evidence digest not promoted to formal")
+		t.Fatal("delivery evidence digest not protected as formal")
 	}
 	_ = f
 	_ = j
