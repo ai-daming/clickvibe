@@ -73,6 +73,12 @@ type issueArchive struct {
 	Events         []p.Event
 	Prints         map[string]string
 	Goal           string
+	// Segments lists the permanently kept body segments (#636): bodies
+	// at or above segBodyMin and originals streamed past the transfer
+	// limit live in Zstandard-compressed segment files under segments/,
+	// described by their own header entries. Legacy archives leave the
+	// field empty and read exactly as before.
+	Segments []archiveSegment `json:"segments,omitempty"`
 }
 
 func (s *Server) iaDir(project, issue string) string {
@@ -136,28 +142,12 @@ func eventFingerprint(e p.Event) string {
 	return hash(string(b))
 }
 
-// retainEvent is the compaction keep-predicate: the run's start, results
-// and acceptance summaries (done, answered, summary), the Lead's
-// adoptions, recorded decisions, shared artifact references, the
-// model_in/model_out pairs #589's collaboration counting reads (their
-// bodies are stripped at compaction, never the metadata), every
-// commits-carrying record and human decisions (approvals, body adoptions
-// and every operator action). The #618 milestone kinds are kept too: each
-// is a small, write-time-redacted lifecycle fact (delegation, worker
-// result, publication, the automatic wait, the user ask, the review
-// start) the progress card's milestone stream still needs after
-// compaction.
-func retainEvent(e p.Event) bool {
-	switch e.Kind {
-	case "start", "done", "answered", "summary", "adopt", "artifact", "decision", "model_in", "model_out",
-		"assign", "stop", "failure", "publish", "wait", "asked", "review_invite":
-		return true
-	}
-	if e.Role == "human" {
-		return true
-	}
-	return len(e.Commits) > 0
-}
+// retainEvent kept the compaction keep-predicate of the age-based
+// retention (#599). #636 removes age-based deletion: execution
+// originals are kept permanently, so the predicate has no caller any
+// more — every packed event joins the archive in full, and only the
+// legacy compacted archives written before #636 still contain a
+// reduced record.
 
 func (s *Server) issueArchNote(what string, err error) {
 	fmt.Fprintln(os.Stderr, "issue archive:", what+":", Safe(err))
@@ -204,6 +194,13 @@ func loadArchiveLenient(path string) (issueArchive, bool, error) {
 	a, ok, err := loadArchiveHeader(path)
 	if err != nil || !ok {
 		return a, ok, err
+	}
+	// Segment bodies reattach before any per-event integrity check, so
+	// a body stored in a segment is verified as exactly the authored
+	// event — the same full-fingerprint verdict every online record
+	// passes. A corrupt or missing segment fails the whole read.
+	if err = verifySegments(filepath.Join(filepath.Dir(path), "segments"), &a); err != nil {
+		return issueArchive{}, false, err
 	}
 	if len(a.Events) > len(a.Prints) {
 		return issueArchive{}, false, fmt.Errorf("archive fingerprints cover %d of %d events", len(a.Prints), len(a.Events))
@@ -285,8 +282,16 @@ func (s *Server) saveArchive(dir string, a issueArchive) error {
 	}
 	if err == nil {
 		// A full content comparison, not just counts or IDs: map encoding
-		// is deterministic (sorted keys), so byte equality is exact.
-		want, e := json.Marshal(a)
+		// is deterministic (sorted keys), so byte equality is exact. The
+		// staged file carries the stored form, whose segment bodies are
+		// empty; the readback reattaches them, so the comparison runs
+		// against the same reattached form on both sides.
+		full := a
+		full.Events = append([]p.Event(nil), a.Events...)
+		if e := verifySegments(filepath.Join(dir, "segments"), &full); e != nil {
+			err = e
+		}
+		want, e := json.Marshal(full)
 		got, e2 := json.Marshal(back)
 		if e != nil || e2 != nil || !bytes.Equal(want, got) {
 			err = fmt.Errorf("staged archive content mismatch")
@@ -355,6 +360,7 @@ func (s *Server) packOnline(project, issue, online string, ended time.Time, a *i
 	compacted := a.Phase == "compacted"
 	changed := false
 	reclaim := []string{}
+	segBodies := map[string]string{}
 	// Phase one — read and judge everything, write and delete nothing:
 	// one bad source or one conflicting ID aborts the round with the
 	// record untouched.
@@ -382,20 +388,32 @@ func (s *Server) packOnline(project, issue, online string, ended time.Time, a *i
 			reclaim = append(reclaim, name)
 			continue
 		}
-		a.Prints[e.ID] = eventFingerprint(e)
-		// After compaction only durable evidence joins the archive, in
-		// filename order; a late non-retained event keeps its fingerprint
-		// for replay decisions and its record is never resurrected.
-		if !compacted || retainEvent(e) {
-			a.Events = append(a.Events, e)
+		// Permanently kept originals (#636): a body at or above
+		// segBodyMin moves into the issue's segment store. The fingerprint
+		// is taken from the full authored event before the body leaves,
+		// and the archived record keeps an empty body the segments
+		// reattach on every read — the query result stays byte-identical.
+		full := e
+		if len(e.Text) >= segBodyMin {
+			segBodies[e.ID] = e.Text
+			e.Text = ""
 		}
+		a.Prints[e.ID] = eventFingerprint(full)
+		// Every increment joins the archive in full: the old compacted
+		// phase never deletes new data, and the new cycle's details are
+		// permanent originals, not a reduced evidence set.
+		a.Events = append(a.Events, e)
 		reclaim = append(reclaim, name)
 		changed = true
 	}
-	// Phase two — persist first: the staged archive is fully verified
-	// before the rename, and the sources are only reclaimed after the
-	// rename, so any failure leaves every source complete.
+	// Phase two — persist first: segments are written and verified
+	// before the header that references them, the staged header is fully
+	// verified before the rename, and the sources are only reclaimed
+	// after the rename, so any failure leaves every source complete.
 	if changed {
+		if err = s.appendSegments(s.segDir(project, issue), segScopeIssue, segBodies, a); err != nil {
+			return false, err
+		}
 		if !compacted {
 			a.Phase = "compressed"
 		}
@@ -427,19 +445,13 @@ func (s *Server) compactPhase(pr p.Project, d decision, m endMark, a *issueArchi
 		return fmt.Errorf("compaction summary: no delivered decision")
 	}
 	retained := a.Events[:0:0]
-	for _, e := range a.Events {
-		if !retainEvent(e) {
-			continue
-		}
-		// #589's recap needs only session, agent, role and chunk markers:
-		// the model body is stripped, the original fingerprint in Prints
-		// keeps judging replays of the full event.
-		if e.Kind == "model_in" || e.Kind == "model_out" {
-			e.Text = ""
-		}
-		retained = append(retained, e)
-	}
+	retained = append(retained, a.Events...)
 	a.Events = retained
+	// #636: compaction no longer deletes or strips anything. The record
+	// above is the permanent original; the summary event below is a
+	// rebuildable abstract bound to its own delivery cycle, never a
+	// replacement. Legacy compacted archives written by #599 stay as
+	// they are: their stripped bodies read as unknown, never guessed.
 	a.Phase = "compacted"
 	if a.Goal == "" {
 		a.Goal = d.Delivery.IssueTitle
