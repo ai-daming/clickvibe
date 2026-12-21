@@ -62,6 +62,20 @@
   .badge.running { background:var(--accent-weak); color:var(--accent); }
   .badge.blocked { background:var(--warn-weak); color:var(--warn); }
   .badge.needs_input { background:#fbefff; color:var(--violet); }
+  .badge.done { background:#e7f6ef; color:#0a7d4f; }
+  .badge.failed { background:#fde8e8; color:#b42318; }
+
+  /* 本轮实时动作流：进行中一行当前动作，展开看逐步记录；终态折叠留存 */
+  .round { border:1px solid var(--accent-weak); border-radius:8px; padding:8px 10px; margin-bottom:8px; background:var(--panel, #fafbff); }
+  .round-failed { border-color:#f2c1bd; background:#fff7f6; }
+  .round-head { display:flex; align-items:center; gap:8px; }
+  .round-current { font-size:13px; color:var(--muted); min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .round-detail summary { cursor:pointer; font-size:12px; color:var(--accent); margin-top:4px; }
+  .round-events { margin-top:6px; font-size:12px; }
+  .round-event { padding:2px 0; border-top:1px dashed var(--line, #e5e7eb); white-space:pre-wrap; word-break:break-all; }
+  .round-time { color:var(--muted); margin-right:6px; font-variant-numeric:tabular-nums; }
+  .round-error { margin-top:6px; font-size:12px; color:#b42318; }
+  .round-running .badge.running { animation:none; }
   .badge.approval { background:var(--warn-weak); color:var(--warn); }
   .badge.closed { background:#eceef1; color:#8c959f; }
   .badge.paused { background:var(--warn-weak); color:var(--warn); }

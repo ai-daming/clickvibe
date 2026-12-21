@@ -562,6 +562,7 @@ function unlockTalk() {
 }
 
 function openConv(id, afterSend) {
+  stopRoundWatch(); // 切换/刷新会话时退出旧轮次轮询
   $('talk-form').inert = true;
   var t = ++convTicket;
   api('/api/conversations/' + encodeURIComponent(id)).then(function (c) {
@@ -603,6 +604,7 @@ function renderConv() {
   if (!c) {
     $('conv-title').textContent = ''; $('conv-issue').textContent = '';
     $('conv-messages').textContent = ''; $('conv-draftbox').textContent = '';
+    $('conv-round').textContent = '';
     return;
   }
   $('conv-title').textContent = '项目：' + c.project + (c.archived_at ? '（已归档）' : '');
@@ -638,8 +640,127 @@ function renderConv() {
     if (inDraft && !(m.attachments || []).length) return;
     appendMessage(msgs, m, c.id, inDraft);
   });
+  renderRoundStream(c.round);
   renderDraft(c, preview);
   renderStart(c);
+}
+
+/* ---- 本轮实时动作流 ----
+   会话快照携带 round 对象（runtime 侧产生，事件摘要已脱敏）：
+   {state: "running"|"done"|"failed", seq, events: [{seq, phase, summary, at}], error}。
+   进行中：一行显示最新动作，可展开查看逐步记录；每 2 秒轮询刷新。
+   终态：折叠留存，不再被迟到的轮询覆盖；failed 附单行诊断并停止轮询。 */
+function renderRoundStream(r) {
+  var box = $('conv-round');
+  box.textContent = '';
+  if (!r) return;
+  var events = Array.isArray(r.events) ? r.events : [];
+  var running = r.state === 'running';
+  var failed = r.state === 'failed';
+  var last = events.length ? events[events.length - 1] : null;
+  var panel = document.createElement('div');
+  panel.className = 'round ' + (running ? 'round-running' : failed ? 'round-failed' : 'round-done');
+  var head = document.createElement('div'); head.className = 'round-head';
+  var tag = document.createElement('span');
+  tag.className = 'badge ' + (running ? 'running' : failed ? 'failed' : 'done');
+  tag.textContent = running ? '进行中' : failed ? '失败' : '已完成';
+  head.appendChild(tag);
+  var line = document.createElement('span'); line.className = 'round-current';
+  line.textContent = running
+    ? (last ? (last.summary || '正在执行…') : '正在整理本轮动作…')
+    : (failed ? '本轮动作流已结束' : '本轮动作 ' + events.length + ' 步，已折叠留存');
+  head.appendChild(line);
+  panel.appendChild(head);
+  if (events.length) {
+    var det = document.createElement('details'); det.className = 'round-detail';
+    var sum = document.createElement('summary'); sum.textContent = running ? '展开进行中的动作' : '展开本轮动作记录';
+    det.appendChild(sum);
+    var list = document.createElement('div'); list.className = 'round-events';
+    events.forEach(function (e) {
+      var row = document.createElement('div'); row.className = 'round-event';
+      var t = document.createElement('span'); t.className = 'round-time';
+      t.textContent = e.at ? new Date(e.at).toLocaleTimeString() : '';
+      row.appendChild(t);
+      row.appendChild(document.createTextNode(e.summary || e.phase || ''));
+      list.appendChild(row);
+    });
+    det.appendChild(list);
+    panel.appendChild(det);
+  }
+  if (failed && r.error) {
+    var err = document.createElement('div'); err.className = 'round-error'; err.setAttribute('role', 'alert');
+    err.textContent = r.error;
+    panel.appendChild(err);
+  }
+  box.appendChild(panel);
+}
+
+/* 进行中轮次的轻量轮询：只更新 round 与动作流渲染，不动表单与草稿区。
+   终态或连续多次读取失败即停止；POST 返回（成功或失败）是最终裁决。 */
+var roundWatch = null;
+function stopRoundWatch() {
+  if (roundWatch) { clearTimeout(roundWatch.timer); roundWatch = null; }
+}
+function watchRound(convID, project) {
+  stopRoundWatch();
+  var errors = 0;
+  var w = { conv: convID, timer: null };
+  roundWatch = w;
+  var schedule = function (ms, poll) { w.timer = setTimeout(poll, ms); };
+  var fail = function () {
+    if (roundWatch !== w) return;
+    errors++;
+    if (errors >= 3) {
+      banner('talk-banner', 'error', '进度暂不可用，正在等待本轮结果…');
+      stopRoundWatch(); // 流中断：退出实时态，最终结果由本轮 POST 裁决
+      return;
+    }
+    schedule(2000, w.conv ? poll : pollList);
+  };
+  /* 首条消息（会话尚无 id）：轮询会话列表，发现该项目的进行中会话后切换到按 id 轮询。 */
+  var pollList = function () {
+    if (roundWatch !== w) return;
+    api('/api/conversations').then(function (d) {
+      if (roundWatch !== w) return;
+      errors = 0;
+      var hit = (d.conversations || []).find(function (c) {
+        return c.project === project && c.round && c.round.state === 'running';
+      });
+      if (hit) { watchRound(hit.id); return; }
+      schedule(2000, pollList);
+    }).catch(fail);
+  };
+  var poll = function () {
+    if (roundWatch !== w) return;
+    api('/api/conversations/' + encodeURIComponent(w.conv)).then(function (c) {
+      if (roundWatch !== w) return;
+      errors = 0;
+      if (c.round) {
+        if (state.conv && state.conv.id === w.conv) state.conv.round = c.round;
+        renderRoundStream(c.round); // 新建会话首轮：未经 openConv 也能直接渲染动作流
+      }
+      if (c.round && c.round.state !== 'running') {
+        stopRoundWatch(); // 终态后不再轮询，防止迟到中间事件覆盖终态
+        return;
+      }
+      schedule(2000, poll);
+    }).catch(fail);
+  };
+  if (w.conv) schedule(300, poll); else schedule(300, pollList);
+}
+/* 新会话首轮建会话前的进行中占位：一行状态，创建成功后由真实快照替换。 */
+function renderRoundPending() {
+  var box = $('conv-round');
+  box.textContent = '';
+  var panel = document.createElement('div'); panel.className = 'round round-running';
+  var head = document.createElement('div'); head.className = 'round-head';
+  var tag = document.createElement('span'); tag.className = 'badge running'; tag.textContent = '进行中';
+  head.appendChild(tag);
+  var line = document.createElement('span'); line.className = 'round-current';
+  line.textContent = '正在整理本轮动作…';
+  head.appendChild(line);
+  panel.appendChild(head);
+  box.appendChild(panel);
 }
 // 「开始开发」按钮只在当前轮次收敛标记仍有效时出现：会话未建单、
 // 最新一条消息是本轮回复，且会话携带未过期的 dev_round 令牌。
@@ -662,7 +783,9 @@ function setStartBusy(disabled) {
 function doStart(c) {
   clearBanner('talk-banner');
   setStartBusy(true);
+  watchRound(c.id); // 「开始开发」轮同样进入实时动作流
   api('/api/conversations/start', {body: {conversation_id: c.id, round: c.dev_round}}).then(function(r) {
+    stopRoundWatch();
     if (r.item && r.item.issue && r.item.issue.id) {
       banner('talk-banner','ok','已建单 #' + r.item.issue.id + '，进入开发流程');
     } else {
@@ -670,6 +793,7 @@ function doStart(c) {
     }
     openConv(c.id, true);
   }).catch(function(e){
+    stopRoundWatch(); // 失败退出：展示错误并恢复按钮，不卡在进行中
     banner('talk-banner','error', e.message);
     openConv(c.id, true);
   });
@@ -932,13 +1056,17 @@ $('talk-form').addEventListener('submit', function (ev) {
   busy(btn, true, '讨论中…');
   $('talk-form').inert = true;
   $('conv-draftbox').textContent = '';
+  if (convID) watchRound(convID); // 已有会话：立即进入实时动作流
+  else { renderRoundPending(); watchRound('', payload.project); } // 新会话：占位 + 轮询列表跟进
   sendTalk(payload, pendingFiles).then(function (turn) {
     if (t !== convTicket) return; // 请求未完成已切换会话/新建，不写回
+    stopRoundWatch(); // POST 返回是终态裁决，先停轮询再整体刷新
     clearAttRows();
     $('talk-text').value = '';
     openConv(turn.conversation_id, true);
   }).catch(function (e) {
     if (t !== convTicket) return;
+    stopRoundWatch(); // 失败退出：不再留在进行中态
     unlockTalk();
     banner('talk-banner', 'error', e.message); // 错误时保留当前消息与文件
   });
