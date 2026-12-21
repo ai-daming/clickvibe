@@ -28,7 +28,7 @@ func TestIssueDiscussionAcrossChannels(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.mu.Lock()
-	c := e.st.newConversation("feishu", "sender", "demo", "chat")
+	c := fsOwnedConv(e, "sender", "demo", "chat")
 	c.Messages = []message{{Role: "user", Text: "建单前的私聊内容"}}
 	c.IssueID = "541"
 	e.mu.Unlock()
