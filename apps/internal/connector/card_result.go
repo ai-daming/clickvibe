@@ -52,6 +52,11 @@ func processingCard(b cardBind) map[string]any {
 		action = "正在处理返工要求"
 	default:
 		action = "正在处理补充要求"
+	case b.Action == "start":
+		action = "正在开始开发"
+		title := action
+		r := cardResult{title: title, body: "已收到请求，请勿重复提交。", color: "blue"}
+		return r.card()
 	}
 	title := "#" + b.Issue + " " + action
 	r := cardResult{title: title, body: "已收到请求，请勿重复提交。", color: "blue"}
