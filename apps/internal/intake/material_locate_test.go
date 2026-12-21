@@ -130,6 +130,15 @@ func TestReadLocatedUnknownCategory(t *testing.T) {
 }
 
 func TestReadLocatedNoReaderReportsCapabilityGap(t *testing.T) {
+	// 媒体与文档读取器注册后，内置类别均已有实现；此路径作为防御性
+	// 兜底保留，测试直接摘除一个类别验证缺口如实透传。
+	orig, had := materialSegment["audio"]
+	delete(materialSegment, "audio")
+	defer func() {
+		if had {
+			materialSegment["audio"] = orig
+		}
+	}()
 	turn := &materialTurn{inputs: map[string]Attachment{"a": {ID: "a", Name: "clip.wav", ContentType: "audio/wav", Size: 4}},
 		readFile: func(Attachment) ([]byte, error) { return []byte("RIFF"), nil }}
 	text := errText(t, turn.readLocated("a", json.RawMessage(`{"start":1}`)))
