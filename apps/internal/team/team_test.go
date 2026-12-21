@@ -850,7 +850,7 @@ func TestLongAgentDiscussion(t *testing.T) {
 	if !strings.Contains(res.Evidence, "feature.txt") {
 		t.Fatalf("missing worker evidence: %s", res.Evidence)
 	}
-	if !sink.hasEvent("decision", "Lead needs clarification") || !sink.hasEvent("note", "reviewer wait: hold again") || !sink.replied {
+	if !sink.hasEvent("asked", "Lead needs clarification") || !sink.hasEvent("note", "reviewer wait: hold again") || !sink.replied {
 		t.Fatal("wait did not reach the human", sink.kinds())
 	}
 	approved := false

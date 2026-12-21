@@ -27,7 +27,8 @@ func rfc(at time.Time) string { return at.UTC().Format(time.RFC3339Nano) }
 // TestMilestoneProgressWhitelist: only the milestone kinds pass; every
 // high-frequency noise kind — commands, tool calls, model traffic, board
 // posts, member messages — is filtered, and a decision counts only when a
-// reviewer recorded it.
+// reviewer recorded it (the Lead's bookkeeping decision and the Runner's
+// finish record are both excluded).
 func TestMilestoneProgressWhitelist(t *testing.T) {
 	observed := time.Now()
 	es := []p.Event{
@@ -39,7 +40,8 @@ func TestMilestoneProgressWhitelist(t *testing.T) {
 		ev("message", "worker", rfc(sameDayClock(14, 5))),
 		ev("note", "system", rfc(sameDayClock(14, 6))),
 		ev("check", "system", rfc(sameDayClock(14, 7))),
-		ev("decision", "lead", rfc(sameDayClock(14, 8))), // Lead bookkeeping, not a review conclusion
+		ev("decision", "lead", rfc(sameDayClock(14, 8))),   // Lead bookkeeping, not a review conclusion
+		ev("decision", "runner", rfc(sameDayClock(14, 8))), // the Runner's finish record
 		ev("assign", "lead", rfc(sameDayClock(14, 9))),
 		ev("done", "worker", rfc(sameDayClock(14, 10))),
 		ev("decision", "reviewer", rfc(sameDayClock(14, 11))),
@@ -59,6 +61,42 @@ func TestMilestoneProgressWhitelist(t *testing.T) {
 			strings.Contains(m.Summary, "worker") || strings.Contains(m.Summary, "CV_") {
 			t.Fatalf("original event text leaked onto the card: %+v", m)
 		}
+	}
+}
+
+// TestMilestoneProgressRolePinned: each whitelisted kind renders only
+// under its authoritative author role — a kind recorded under the wrong
+// role is bad data and is stepped over, never surfaced, and a human audit
+// record never becomes a milestone at all.
+func TestMilestoneProgressRolePinned(t *testing.T) {
+	observed := time.Now()
+	good := func(kind, role string, m int) p.Event { e := ev(kind, role, rfc(sameDayClock(10, m))); return e }
+	es := []p.Event{
+		good("publish", "lead", 0),           // wrong author: the Lead never publishes the branch
+		good("wait", "lead", 1),              // wrong author: the automatic wait is system-authored
+		good("asked", "system", 2),           // wrong author
+		good("answered", "reviewer", 3),      // wrong author
+		good("start", "lead", 4),             // wrong author
+		good("review_invite", "reviewer", 5), // wrong author
+		good("stop", "worker", 6),            // wrong author
+		good("review_invite", "lead", 7),
+		good("asked", "lead", 8),
+		ev("approve", "human", rfc(sameDayClock(10, 9))), // a human action kind never collides
+		good("answered", "lead", 10),
+		good("wait", "system", 11),
+	}
+	ms := milestoneProgress(es, observed)
+	want := []string{"执行自动暂停，稍后自动续跑", "收到答复，继续执行", "向用户提问，等待答复", "发起了独立审查"}
+	if len(ms) != len(want) {
+		t.Fatalf("role-pinned kinds render only under their author: got %d %+v", len(ms), ms)
+	}
+	for i, w := range want {
+		if ms[i].Summary != w {
+			t.Fatalf("milestone %d = %q, want %q", i, ms[i].Summary, w)
+		}
+	}
+	if ms[0].Actor != "团队" || ms[1].Actor != "Lead" || ms[3].Actor != "Lead" {
+		t.Fatalf("subject labels follow the fixed role map: %+v", ms)
 	}
 }
 
@@ -94,7 +132,7 @@ func TestMilestoneProgressBadData(t *testing.T) {
 	es := []p.Event{
 		ev("done", "worker", "not-a-clock"),
 		ev("done", "worker", ""),
-		ev("start", "team", rfc(sameDayClock(8, 30))),
+		ev("start", "system", rfc(sameDayClock(8, 30))),
 	}
 	ms := milestoneProgress(es, observed)
 	if len(ms) != 1 || ms[0].Summary != "领取任务，开始执行" {
@@ -109,8 +147,10 @@ func TestMilestoneProgressBadData(t *testing.T) {
 }
 
 // TestMilestoneProgressActorLabels: system-recorded roles carry fixed
-// labels; a frozen professional role name passes through display redaction
-// and clipping, and an empty role still renders a bounded actor.
+// subject labels; a frozen professional role name on a member-scoped
+// milestone shows as the same bounded subject — no raw role string is ever
+// forwarded, because no display redaction is a reliable boundary for an
+// arbitrary credential.
 func TestMilestoneProgressActorLabels(t *testing.T) {
 	observed := time.Now()
 	long := strings.Repeat("长", 64)
@@ -125,13 +165,15 @@ func TestMilestoneProgressActorLabels(t *testing.T) {
 		ev("done", long, rfc(sameDayClock(9, 7))),
 	}
 	ms := milestoneProgress(es, observed)
-	want := []string{strings.Repeat("长", 32), "成员", "Lead", "Lead", "团队", "团队", "团队", "Lead"}
+	want := []string{"成员", "成员", "Lead", "Lead", "团队", "团队", "团队", "Lead"}
 	for i, w := range want {
 		if ms[i].Actor != w {
 			t.Fatalf("actor %d = %q, want %q", i, ms[i].Actor, w)
 		}
 	}
-	if got := ms[0].Actor; len([]rune(got)) > 32 || strings.Contains(got, "CV_") {
-		t.Fatalf("a professional role name stays bounded and redacted, got %q", got)
+	for _, m := range ms {
+		if strings.Contains(m.Actor, "长") || strings.Contains(m.Actor, "CV_") {
+			t.Fatalf("no raw role text ever reaches the actor label: %+v", m)
+		}
 	}
 }
