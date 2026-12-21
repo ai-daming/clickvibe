@@ -373,6 +373,12 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 	if view.Status != "running" {
 		l.snapshot = nil
 	}
+	// A stalled list card always carries one redacted reason line: a hold
+	// state recorded without an explicit detail derives one from the
+	// authoritative admission and hold facts, never from raw errors.
+	if view.Status != "queue" && x.Detail == "" {
+		x.Detail = stallDetail(s.projects[n], i, view.Status)
+	}
 	summary := progress(view, l.snapshot, l.observed, d.Rounds)
 	x.Progress = &summary
 	return x

@@ -19,6 +19,18 @@ function statusText(s) {
   var m = {available:'待领取',starting:'启动中',running:'进行中',blocked:'受阻',needs_input:'等待输入',approval:'待批准',closed:'已关闭',paused:'已暂停',cancelled:'已取消'};
   return m[s] || s;
 }
+/* 列表卡停滞原因摘要：只取 Server 权威 detail（服务端已脱敏并限长），
+   客户端仅做一次保守截断；detail 为空时对等待答复的工单给固定占位，
+   其余状态留空，绝不用非法字段或本地猜测拼原因。 */
+var STALLED_STATUS = { blocked: 1, paused: 1, approval: 1, needs_input: 1, waiting: 1 };
+function stallLine(it) {
+  var s = it.question_id ? 'waiting' : it.status;
+  if (!STALLED_STATUS[s]) return '';
+  var d = String(it.detail || '').replace(/\s+/g, ' ').trim();
+  if (d) return d.length > 160 ? d.slice(0, 160) + '…' : d;
+  return s === 'waiting' ? 'Lead 正在等待你的答复，请点开工单处理' : '';
+}
+CV.stallLine = stallLine;
 function statusBadge(it) {
   var b = document.createElement('span');
   b.className = 'badge ' + (it.question_id ? 'waiting' : it.status);
@@ -202,6 +214,12 @@ function loadItems(background) {
       var meta = document.createElement('div'); meta.className = 'm';
       meta.textContent = '#' + it.issue.id + (it.pr && it.pr.branch ? ' · ' + it.pr.branch : '');
       card.appendChild(head); card.appendChild(title); card.appendChild(meta);
+      var reason = stallLine(it);
+      if (reason) {
+        var r = document.createElement('div'); r.className = 'm reason';
+        r.textContent = reason;
+        card.appendChild(r);
+      }
       card.addEventListener('click', function(){ showItem(it); });
       $('items-list').appendChild(card);
     });

@@ -1488,6 +1488,39 @@ test('复盘耗时格式：不足 1 秒原值毫秒，秒带毫秒小数，60 �
     t2.includes('Reviewer 1 小时 0 分 0 秒'), 'exact boundaries: 1s, 1min, 1h');
 });
 
+/* 列表卡停滞原因摘要：各受阻/等待/审批/暂停态展示一行脱敏摘要，
+   空 detail 安全降级不报错，非停滞态不渲染摘要。 */
+test('工单列表卡展示停滞原因摘要：各状态覆盖，空 detail 与超长截断安全降级', async () => {
+  const s = makeSandbox();
+  const base = itemEntry('foo', '1');
+  const mk = (id, over) => Object.assign(itemEntry('foo', id), over);
+  const items = [
+    mk('1', { status: 'blocked', detail: '等待依赖 #602 完成，暂不领取' }),
+    mk('2', { status: 'paused', detail: '已暂停：CI 修复轮次达上限' }),
+    mk('3', { status: 'approval', detail: '等待批准合并 PR' }),
+    mk('4', { status: 'needs_input', question_id: 'q-1', detail: '' }),
+    mk('5', { status: 'blocked', detail: '' }),   // 旧服务端空 detail：不渲染也不报错
+    mk('6', { status: 'running', detail: '不应出现在列表摘要' }),
+    mk('7', { status: 'needs_input', question_id: 'q-7', detail: '多  \n 行\t空白折叠' }),
+    mk('8', { status: 'blocked', detail: '长'.repeat(200) }),
+  ];
+  s.window.CV.openDiscussion('foo', '1');
+  itemsCalls(s).at(-1).resolveJSON(200, { items });
+  await settle();
+  const cards = s.registry['items-list'].children;
+  assert.equal(cards.length, items.length, 'every item renders a card');
+  const reasonOf = (card) => walk(card, []).find((n) => String(n.className).includes('reason'));
+  assert.equal(textOf(reasonOf(cards[0])), '等待依赖 #602 完成，暂不领取');
+  assert.equal(textOf(reasonOf(cards[1])), '已暂停：CI 修复轮次达上限');
+  assert.equal(textOf(reasonOf(cards[2])), '等待批准合并 PR');
+  assert.equal(textOf(reasonOf(cards[3])), 'Lead 正在等待你的答复，请点开工单处理', 'empty detail waiting falls back');
+  assert.ok(!reasonOf(cards[4]), 'blocked with empty detail renders no reason line');
+  assert.ok(!reasonOf(cards[5]), 'running never renders a reason line');
+  assert.equal(textOf(reasonOf(cards[6])), '多 行 空白折叠', 'whitespace collapses to one line');
+  const long = textOf(reasonOf(cards[7]));
+  assert.ok(long.length === 161 && long.endsWith('…'), `long detail truncates to 160+ellipsis, got ${long.length}`);
+});
+
 (async () => {
   let failed = 0;
   for (const [name, fn] of tests) {

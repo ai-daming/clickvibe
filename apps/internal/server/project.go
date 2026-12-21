@@ -235,17 +235,53 @@ func admits(pr p.Project, i p.Issue) bool {
 	if i.Closed {
 		return false
 	}
-	required := pr.RequiredLabel == ""
+	return exclusionLabel(i) == "" && (pr.RequiredLabel == "" || hasRequiredLabel(pr, i))
+}
+
+// exclusionLabel names the first label that keeps an issue out of the
+// claim pool, or "" when none applies.
+func exclusionLabel(i p.Issue) string {
 	for _, v := range i.Labels {
-		if strings.EqualFold(v, pr.RequiredLabel) {
-			required = true
-		}
 		switch strings.ToLower(v) {
 		case "clickvibe:ignore", "clickvibe:ignored", "draft", "question", "wontfix":
-			return false
+			return v
 		}
 	}
-	return required
+	return ""
+}
+
+func hasRequiredLabel(pr p.Project, i p.Issue) bool {
+	for _, v := range i.Labels {
+		if strings.EqualFold(v, pr.RequiredLabel) {
+			return true
+		}
+	}
+	return false
+}
+
+// stallDetail derives the list card's one-line stall reason for hold
+// states recorded without an explicit detail, so an empty card never
+// reads as a broken page. It reads only admission and hold facts; any
+// dynamic part (labels) passes through Diagnostic's redaction and
+// bound, matching every other user-facing diagnostic.
+func stallDetail(pr p.Project, i p.Issue, status string) string {
+	switch status {
+	case "blocked":
+		if v := exclusionLabel(i); v != "" {
+			return p.Diagnostic("带排除标签 " + v + "，暂不领取")
+		}
+		if pr.RequiredLabel != "" && !hasRequiredLabel(pr, i) {
+			return p.Diagnostic("缺少所需标签 " + pr.RequiredLabel + "，暂不领取")
+		}
+		return "等待依赖或项目条件满足，暂不领取"
+	case "approval":
+		return "等待批准合并 PR"
+	case "needs_input":
+		return "等待你答复，请打开工单处理"
+	case "paused":
+		return "已暂停，等待人工恢复"
+	}
+	return ""
 }
 func (s *Server) eligible(ctx context.Context, pr p.Project, i p.Issue) error {
 	if !admits(pr, i) {
