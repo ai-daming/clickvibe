@@ -341,41 +341,65 @@ func TestWebIssueLifecycleWithoutIntake(t *testing.T) {
 		}
 	}
 	var created struct{ Issue p.Issue }
-	direct := map[string]string{"project": pr.Name, "title": "替换图标", "body": "修改顶部图标"}
-	call("issues", direct, &created)
-	call("issues", direct, &created)
+	// The direct-create endpoint is retired; a formerly valid POST must 404
+	// without creating anything.
+	retired, _ := json.Marshal(map[string]string{"project": pr.Name, "title": "替换图标", "body": "修改顶部图标"})
+	req, _ := http.NewRequest("POST", srv.URL+"/api/issues", bytes.NewReader(retired))
+	req.SetBasicAuth("admin", "pw")
+	req.Header.Set("Content-Type", "application/json")
+	if resp, err := http.DefaultClient.Do(req); err != nil {
+		t.Fatal(err)
+	} else if resp.StatusCode != http.StatusNotFound {
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatal("retired direct create must 404, got", resp.StatusCode, string(b))
+	} else {
+		resp.Body.Close()
+	}
+	// Creating goes through the desk with a fixed request ID: repeating the
+	// identical request still yields one issue.
+	issue, err := desk.Create(t.Context(), pr.Name, "替换图标", "修改顶部图标", "fixture-direct")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, err := desk.Create(t.Context(), pr.Name, "替换图标", "修改顶部图标", "fixture-direct"); err != nil || again.ID != issue.ID {
+		t.Fatal(err, again)
+	}
+	created.Issue = issue
 	id := created.Issue.ID
 	path := "issues/discussion?project=" + pr.Name + "&issue=" + id
 	var view struct {
 		Item     p.Item
 		Messages []p.Comment
 	}
-	waitFor := func(status string, count int, want string) {
+	// Poll the desk status only: server notices live in per-channel
+	// conversations, not in the issue discussion.
+	waitStatus := func(status string) {
 		t.Helper()
 		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
 			call(path, nil, &view)
-			if view.Item.Status == status && len(view.Messages) >= count {
-				break
+			if view.Item.Status == status {
+				return
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
-		if view.Item.Status != status || len(view.Messages) != count || view.Messages[count-1].Role != "server" || !strings.Contains(view.Messages[count-1].Text, want) {
-			t.Fatal(view)
-		}
+		t.Fatal(view)
 	}
-	waitFor("available", 1, "已创建")
+	// Desk-created issues carry no creation comment; the direct-create
+	// notification no longer exists.
+	waitStatus("available")
 	ctx := t.Context()
 	j, err := desk.Claim(ctx)
 	if err != nil || j.Issue.ID != id {
 		t.Fatal(err, j)
 	}
-	waitFor("starting", 1, "已创建")
+	waitStatus("starting")
 	for _, eid := range []string{"first", "replay"} {
 		if err := desk.Log(ctx, j.Claim, p.Event{Role: "system", Agent: "team", Kind: "start", ID: eid}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	waitFor("running", 2, "开始干活")
+	waitStatus("running")
 	var turn connector.Turn
 	call("conversations/talk", map[string]string{"issue": id, "project": pr.Name, "text": "进展如何？"}, &turn)
 	if turn.Reply != "" || turn.Item == nil || turn.Item.Status != "running" {
@@ -384,12 +408,12 @@ func TestWebIssueLifecycleWithoutIntake(t *testing.T) {
 	if err := desk.Act(ctx, p.Action{Project: pr.Name, Issue: id, Action: "pause", Text: "等资源到位"}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor("paused", 4, "等资源到位")
+	waitStatus("paused")
 	call("conversations/talk", map[string]string{"issue": id, "project": pr.Name, "text": "恢复"}, &turn)
 	if !strings.Contains(turn.Reply, "已暂停") {
 		t.Fatal(turn)
 	}
-	waitFor("paused", 6, "已暂停")
+	waitStatus("paused")
 	_, cs, err := desk.Discussion(ctx, pr.Name, id)
 	if err != nil || len(cs) != 2 || cs[0].Text != "进展如何？" || cs[1].Text != "恢复" {
 		t.Fatal(err, cs)

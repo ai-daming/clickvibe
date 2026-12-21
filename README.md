@@ -24,7 +24,7 @@ v1.x 版本保留在 [`main` 分支](https://github.com/ai-daming/clickvibe/tree
 
 准备 Git、可用的模型 CLI 和一个独立的本地仓库。按[本地项目配置与启动说明](apps/README.md#跑一个本地项目)运行 Server 和 Runner。从源码构建还需要 [Go](apps/go.mod)。
 
-控制台可以直接建单。启用可选的 Intake 后，也可以先讨论需求、预览草稿，再决定是否开工。示例项目默认需要人工批准候选才会合入。
+在 Web Console 的「需求会话」讨论需求、预览草稿，经你明确确认后建单；未启用 Intake 时页面会提示暂时无法讨论，已有工单仍可查看和讨论。示例项目默认需要人工批准候选才会合入。
 
 ## 文档入口
 
