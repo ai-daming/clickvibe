@@ -124,15 +124,36 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 		// the delivery lock.
 		root = h.ensureAutoRoot(project, issue, it)
 	}
-	// Everything below — the terminal completion send, the topic reaction
-	// and the terminal approval receipt — is a plain network step over a
-	// stable dedup key; it runs outside the delivery lock so a slow or
-	// blocked Feishu request never keeps Team events waiting.
+	// The auto-root anchor must not interleave with a Team event reply on
+	// the same chat, so opening stays inside the delivery lock; it is
+	// released before any provider-bound request that has no shared state
+	// with the process path. Every attention window re-acquires the lock
+	// for the span of its snapshot mutation, send and rollback: the Lead-ask
+	// round holds it from before the commit through the replies and any
+	// restore, the server action card holds it across h.actions and its
+	// own observation, and the done/deferred-receipt observations hold it
+	// around the pure state mutation only — the terminal completion send,
+	// the topic reaction, the terminal approval receipt and markDone keep
+	// running outside it (#624).
 	h.delivery.Unlock()
 	if root == "" {
 		return
 	}
 	if update {
+		// The deferred approval result observes the transition whichever
+		// entry approved the candidate. Its producer identity is the
+		// receipt Comment.ID (the server sets no RequestID on this path).
+		// This observation is an attention writer, so it must not interleave
+		// with a concurrent snapshot window's rollback on the same topic;
+		// it is pure persisted state, so the hold is short and spans no
+		// provider request (the card edit below stays outside the lock).
+		key := c.RequestID
+		if key == "" {
+			key = "receipt:" + c.ID
+		}
+		h.delivery.Lock()
+		h.observeAttention(root, project, issue, it, key, c.At)
+		h.delivery.Unlock()
 		b := cardBind{Root: root, Issue: issue, Head: it.PR.Head, Action: "approve"}
 		result := h.approvalResult(b, it, nil, nil)
 		if it.PR.Head == "" {
@@ -146,8 +167,39 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	body := c.Text
+	askConvID, askTok, plainAsk := "", "", ""
+	var askPrev attentionSnapshot
 	if c.Role == "lead" && it.QuestionID != "" && it.QuestionID == c.RequestID {
 		body = "🟠 等待你答复 · #" + issue + " · Lead\n" + body + "\n\n请在本话题直接回复，原 Team 会继续。"
+		plainAsk = body
+		// An unseen Lead question carries no producer stamp. Confirm against
+		// the connector's existing issue read that this exact question is
+		// still the live unanswered one before opening a reminder round; a
+		// delayed old ask or one already answered must stay silent, and a
+		// transient read failure fails closed (plain question still sent).
+		if h.questionCurrent(ctx, project, issue, c.RequestID) {
+			// The round commit and its rollback snapshot must sit inside one
+			// delivery-lock hold. Acquiring the lock only after the commit —
+			// as an earlier revision did — leaves a gap in which a card window
+			// holding the delivery lock commits or rolls back a round on the
+			// same topic, and an unconditional snapshot restore then
+			// resurrects the concurrently rolled-back round. The lock spans
+			// the replies and any restore (the defer covers both the success
+			// fall-through and the error return in the chunk loop); the lock
+			// order stays delivery → eng.mu, and the desk read above remains
+			// outside the lock.
+			h.delivery.Lock()
+			h.eng.mu.Lock()
+			ids, convID, tok, prev, ok := h.attentionAskWithSnapshotLocked(root, project, issue, it.QuestionID)
+			h.eng.mu.Unlock()
+			if ok {
+				body = mentionTextMarkup(ids) + "\n" + body
+				askConvID, askTok, askPrev = convID, tok, prev
+				defer h.delivery.Unlock()
+			} else {
+				h.delivery.Unlock()
+			}
+		}
 	} else if c.Role == "lead" {
 		body = "Lead · #" + issue + "\n" + body
 	} else if c.Role == "server" && it.Status == "closed" && it.PR.Merged {
@@ -158,39 +210,159 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 		body = "🎉 已完成：本次改动已合入 " + branch + "，任务关闭。\n" + body
 	}
 	done := c.Role == "server" && it.Status == "closed" && it.PR.Merged
-	text := []rune(body)
-	for n := 0; n < len(text); n += fsMaxReply {
+	for n, ch := range replyChunks(body) {
 		key := fmt.Sprintf("%s/%s/%s/%d", c.Role, root, c.RequestID, n)
-		chunk := string(text[n:min(n+fsMaxReply, len(text))])
-		if c.Role == "server" && !h.claimOutbound(key) {
-			// This exact server notice chunk was already attempted and its
-			// attempt is persisted: a replay of the same stable RequestID —
-			// a terminal re-check after the Feishu uuid window, a repeated
-			// state callback or a restart — must never post a second copy.
+		if done && !h.claimOutbound(key) {
+			// This exact completion chunk was already attempted and its
+			// attempt is persisted: a replay of the same stable finish
+			// RequestID — a terminal re-check after the Feishu uuid window,
+			// a repeated state callback or a restart — must never post a
+			// second copy. Non-completion state announcements keep their
+			// own replay path: they redeliver as plain replies under the
+			// attention ledger's producer-stamp rules.
 			continue
 		}
-		if err := h.cli.reply(ctx, root, key, chunk); err != nil {
-			if c.Role == "server" && !fsOutcomeUnknown(err) {
-				// A definite non-send released nothing to the provider, so
-				// the redelivered notice may retry; an unknown outcome keeps
-				// the claim — no duplicate even when the first send landed.
-				h.releaseOutbound(key)
-			}
-			log.Printf("intake: 飞书话题通知未确认: %s", errMessage(err, h.secrets))
-			if done {
-				// The completion reply failed, but the topic still deserves its
-				// terminal reaction mark; markDone is itself deduplicated.
-				h.markDone(root, issue)
-			}
-			return
+		err := h.cli.reply(ctx, root, key, ch)
+		if err == nil {
+			continue
 		}
+		if done && !fsOutcomeUnknown(err) {
+			// A definite non-send released nothing to the provider, so
+			// the redelivered completion notice may retry; an unknown
+			// outcome keeps the claim — no duplicate even when the first
+			// send landed.
+			h.releaseOutbound(key)
+		}
+		log.Printf("intake: 飞书话题通知未确认: %s", errMessage(err, h.secrets))
+		if done {
+			// The completion reply failed, but the topic still deserves its
+			// terminal reaction mark; markDone is itself deduplicated.
+			h.markDone(root, issue)
+		}
+		if n == 0 && askTok != "" && !fsOutcomeUnknown(err) {
+			// A definite rejection of the first (mention-bearing) chunk
+			// proves the reminder never left. Re-deliver the question as
+			// plain text; once any plain chunk is confirmed the round stays
+			// consumed (a partial or full plain ask must never re-mention).
+			// If the fallback delivers nothing and is definitely rejected
+			// too, restore the pre-ask state so a redelivery may remind.
+			delivered, unknown := h.sendPlainAsk(ctx, root, c, plainAsk)
+			if delivered == 0 && !unknown {
+				h.rollbackAttentionSnapshot(askConvID, askPrev)
+			}
+		}
+		return
 	}
 	if c.Role == "server" {
-		h.actions(ctx, root, c.RequestID, it)
+		if done {
+			// The completion send, the topic reaction and the mark all run
+			// outside the delivery lock so a slow or blocked Feishu request
+			// never keeps Team events waiting (#624). The observation itself
+			// is still an attention writer and must not interleave with a
+			// concurrent snapshot window's rollback on the same topic, so it
+			// takes the delivery lock after the provider I/O above, holding
+			// only the pure persisted-state mutation. A closed item opens no
+			// round and renders no card, so the observation never sits
+			// inside a snapshot window itself; holding the lock here only
+			// orders it against one.
+			h.delivery.Lock()
+			h.observeAttention(root, project, issue, it, c.RequestID, c.At)
+			h.delivery.Unlock()
+			// The completion reply failed, but the topic still deserves its
+			// terminal reaction mark; markDone is itself deduplicated.
+			h.markDone(root, issue)
+			return
+		}
+		// The action card commits an attention round and holds its rollback
+		// snapshot across the provider request. Serialize it against the
+		// process path's card window and the Lead-ask round so same-topic
+		// snapshots and restores never interleave.
+		h.delivery.Lock()
+		h.actions(ctx, root, c.RequestID, it, c.At)
+		// Every delivered state announcement observes the item — after the
+		// card marked it, so the round's own announcement cannot be mistaken
+		// for a replay: once the item shows no open hold, approval or
+		// unanswered Lead question, the round marker retires, whatever
+		// supported path resolved it — card action, direct topic reply or Web
+		// Console. Lead comments do not observe: their carried status is not
+		// the state announcement.
+		h.observeAttention(root, project, issue, it, c.RequestID, c.At)
+		h.delivery.Unlock()
+		return
 	}
-	if done {
-		h.markDone(root, issue)
+}
+
+// questionCurrent confirms through the connector's existing issue read that
+// qid is still the live unanswered Lead question. Any read error or missing
+// lease/question fails closed: the ask text still delivers without a mention.
+func (h *feishuHub) questionCurrent(ctx context.Context, project, issue, qid string) bool {
+	if qid == "" {
+		return false
 	}
+	it, err := h.eng.desk.Item(ctx, project, issue)
+	if err != nil {
+		log.Printf("intake: 飞书 Lead 提问核对未确认，本轮不携带@: %s", errMessage(err, h.secrets))
+		return false
+	}
+	return it.QuestionID == qid && attentionOpen(it)
+}
+
+// sendPlainAsk re-delivers a Lead question as plain text after the
+// mention-bearing first chunk was definitely rejected: the ask itself must
+// still reach the topic even when its mention cannot. It reports how many
+// chunks were confirmed and whether any failure had an unknown outcome, so
+// the caller preserves the consumed round after partial success and restores
+// it only after a total definite failure.
+func (h *feishuHub) sendPlainAsk(ctx context.Context, root string, c protocol.Comment, plain string) (delivered int, unknown bool) {
+	for m, ch := range replyChunks(plain) {
+		key := fmt.Sprintf("%s/%s/%s/%d", c.Role, root, c.RequestID, m)
+		if err := h.cli.reply(ctx, root, key, ch); err != nil {
+			log.Printf("intake: 飞书话题纯文本重发未确认: %s", errMessage(err, h.secrets))
+			return delivered, fsOutcomeUnknown(err)
+		}
+		delivered++
+	}
+	return delivered, false
+}
+
+// replyChunks splits a reply into fsMaxReply-rune chunks, moving a boundary
+// back before an unterminated <at> tag so a mention tag always travels
+// whole in one chunk — a large approver list can never split one across
+// chunks.
+func replyChunks(body string) []string {
+	r := []rune(body)
+	var out []string
+	for len(r) > 0 {
+		cut := len(r)
+		if cut > fsMaxReply {
+			cut = fsMaxReply
+			if lt := lastTagStart(r[:cut]); lt >= 0 {
+				cut = lt
+			}
+			if cut == 0 {
+				cut = fsMaxReply // pathological: a tag alone longer than a chunk
+			}
+		}
+		out = append(out, string(r[:cut]))
+		r = r[cut:]
+	}
+	return out
+}
+
+// lastTagStart returns the index of the last "<at" inside r whose tag is not
+// closed within r, or -1 when every tag in r is complete (the first "<at"
+// found from the end decides: if it closes, every earlier one closes too).
+func lastTagStart(r []rune) int {
+	for i := len(r) - 1; i >= 0; i-- {
+		if r[i] != '<' || i+3 > len(r) || string(r[i:i+3]) != "<at" {
+			continue
+		}
+		if strings.IndexRune(string(r[i:]), '>') >= 0 {
+			return -1
+		}
+		return i
+	}
+	return -1
 }
 
 // claimOutbound persists the intent to send one server notice chunk before
@@ -396,8 +568,8 @@ func (h *feishuHub) autoRootRequest(project, issue, content string) (*conversati
 	return conv, p, rootStart
 }
 
-func (h *feishuHub) actions(ctx context.Context, root, key string, it protocol.Item) {
-	if err := h.sendActions(ctx, root, key, it); err != nil {
+func (h *feishuHub) actions(ctx context.Context, root, key string, it protocol.Item, at ...time.Time) {
+	if err := h.sendActions(ctx, root, key, it, at...); err != nil {
 		log.Printf("飞书工单操作卡片未确认送达 %s", errMessage(err, h.secrets))
 	}
 }
