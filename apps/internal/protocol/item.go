@@ -47,7 +47,11 @@ func (it Item) description() string {
 	case "queue":
 		msg = "已通过独立审查，正在合并队列中等待按序合入。"
 	case "blocked":
-		msg = "当前受阻。"
+		if it.WaitKind == "checks" {
+			msg = "正在等待 CI 检查完成，通过后自动合入，无需人工介入。"
+		} else {
+			msg = "当前受阻。"
+		}
 	case "closed":
 		msg = "已关闭。"
 		if it.PR.Merged {

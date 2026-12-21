@@ -34,6 +34,12 @@ const (
 	fsUserPre  = "user"
 	fsIDPre    = "feishu:"
 	fsDedupMid = "mid:"
+	// fsDedupOut prefixes the persisted intent of one already-attempted
+	// outbound server notice chunk. Feishu only honours the dedup uuid for
+	// one hour, while a terminal re-check or a repeated state callback may
+	// re-emit the same stable RequestID long after that window: the
+	// persisted record is what keeps the topic free of duplicate replies.
+	fsDedupOut = "out:"
 )
 
 // fsEvent mirrors the strict subset of the Feishu event/v2 envelope this
@@ -123,7 +129,13 @@ func newFeishuHub(eng *Engine, cfg FeishuConfig) *feishuHub {
 		foldBackoff:    fsIntakeFoldBackoff,
 		secrets:        []string{cfg.AppSecret, cfg.VerificationToken},
 	}
-	eng.desk.OnIssueMessage(h.notifyIssue)
+	if d, ok := eng.desk.(interface {
+		OnIssueMessageDeferred(func(protocol.Item, protocol.Comment))
+	}); ok {
+		d.OnIssueMessageDeferred(h.notifyIssue)
+	} else {
+		eng.desk.OnIssueMessage(h.notifyIssue)
+	}
 	// Frozen optional interface: a desk may expose progress ticks. The
 	// Server serializes ticks per issue and invokes the callback outside
 	// every lock; the connector only registers h.onProgress for it.

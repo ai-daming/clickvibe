@@ -237,7 +237,7 @@ func receiptEntries(records map[string]decision) []receiptEntry {
 	var entries []receiptEntry
 	for _, d := range records {
 		x := d.Delivery
-		if x == nil || x.Issue == "" || x.Pending == "" || d.Hold == "paused" || d.Hold == "cancelled" {
+		if x == nil || x.Issue == "" || (x.Pending == "" && d.FinishNotice == "") || d.Hold == "paused" || d.Hold == "cancelled" {
 			continue
 		}
 		entries = append(entries, receiptEntry{id: x.Issue, d: d})

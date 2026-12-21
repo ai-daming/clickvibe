@@ -72,7 +72,13 @@ func New(desk protocol.Desk, cfg Config) (*Handler, error) {
 		return nil, err
 	}
 	h := &Handler{eng: eng, cfg: cfg, app: app}
-	eng.desk.OnIssueMessage(eng.notifyWeb)
+	if d, ok := eng.desk.(interface {
+		OnIssueMessageDeferred(func(protocol.Item, protocol.Comment))
+	}); ok {
+		d.OnIssueMessageDeferred(eng.notifyWeb)
+	} else {
+		eng.desk.OnIssueMessage(eng.notifyWeb)
+	}
 	if cfg.Feishu.enabled() {
 		h.feishu = newFeishuHub(eng, cfg.Feishu)
 	}
