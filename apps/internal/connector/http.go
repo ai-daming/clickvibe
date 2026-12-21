@@ -84,8 +84,10 @@ func New(desk protocol.Desk, cfg Config) (*Handler, error) {
 	mux.HandleFunc("GET /collaboration.js", h.asset("text/javascript; charset=utf-8", collaborationJS))
 	mux.HandleFunc("GET /status.js", h.asset("text/javascript; charset=utf-8", statusJS))
 	mux.HandleFunc("GET /storage.js", h.asset("text/javascript; charset=utf-8", storageJS))
-	mux.HandleFunc("GET /app", h.app.redirectRoot)
-	mux.HandleFunc("GET /app/", h.app.serve)
+	// No method pattern: non-GET methods must reach the handler so the 405
+	// carries the console security headers instead of the mux's bare 405.
+	mux.HandleFunc("/app", h.app.redirectRoot)
+	mux.HandleFunc("/app/", h.app.serve)
 	mux.HandleFunc("GET /api/projects", h.api(h.projects))
 	mux.HandleFunc("GET /api/items", h.api(h.items))
 	mux.HandleFunc("GET /api/conversations", h.api(h.conversations))
