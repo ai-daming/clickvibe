@@ -505,6 +505,12 @@ func (j *durableJournal) salvage(ctx context.Context, dir, name string) {
 	meta.Files = nil
 	meta.Gaps = append(meta.Gaps, "the launch was interrupted before its record completed; only the fragments already spooled are preserved")
 	files := spoolFileEntries(dir)
+	if len(withoutSelf(files)) == 0 {
+		// Identity was recorded but the kill landed before any fragment,
+		// body or native file was captured: name the empty pool instead of
+		// letting the archived summary look silently bare.
+		meta.Gaps = append(meta.Gaps, "the launch was interrupted before any capture was recorded")
+	}
 	meta.Files = files
 	if err := j.handoff(ctx, dir, files, metaIdent(meta), meta.Role); err != nil {
 		j.t.note(meta.Member, "Journal handoff for interrupted launch "+name+" not confirmed; the spool is kept: "+protocol.Diagnostic(err.Error()))
