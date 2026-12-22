@@ -371,7 +371,7 @@ func (s *Server) UsageQuery(ctx context.Context, q p.UsageQuery) (p.UsageReport,
 	}
 	sortUsageRows(report.Rows)
 
-	details := sortedUsageDetails(deduped)
+	details := sortedUsageDetails(deduped, loc)
 	if q.Limit > 0 && len(details) > q.Limit {
 		details = details[:q.Limit]
 	}
@@ -570,11 +570,13 @@ func sortUsageRows(rows []p.UsageRow) {
 }
 
 // sortedUsageDetails orders details by their actual request time, newest
-// first; facts without a usable timestamp sort last, in stable order.
-func sortedUsageDetails(in []usageEntry) []p.UsageDetail {
+// first; facts without a usable timestamp sort last, in stable order. Each
+// detail's day bucket is computed in the same query timezone the aggregate
+// rows use, so a detail and its row always land on the same calendar day.
+func sortedUsageDetails(in []usageEntry, loc *time.Location) []p.UsageDetail {
 	out := make([]p.UsageDetail, len(in))
 	for i, e := range in {
-		e.Date = usageDay(e.Fact.OccurredAt, time.UTC)
+		e.Date = usageDay(e.Fact.OccurredAt, loc)
 		out[i] = e.UsageDetail
 	}
 	sort.SliceStable(out, func(i, j int) bool {
