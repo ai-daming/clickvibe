@@ -57,8 +57,11 @@ func TestFSBoxLinuxBwrapContract(t *testing.T) {
 		t.Fatalf("/dev/shm write failed: out=%q stderr=%q err=%v", out, errOut, err)
 	}
 
-	markerDir := t.TempDir()
-	marker, err := os.CreateTemp(markerDir, "fsbox-visible-*")
+	// A host path outside the sandbox's own dirs must stay visible inside
+	// bwrap and read-only there. Honor TMPDIR: /tmp can be a read-only mount
+	// on a managed host, and os.TempDir() gives a writable host directory
+	// with the same outside-work visibility.
+	marker, err := os.CreateTemp(os.TempDir(), "fsbox-visible-*")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,10 +75,10 @@ func TestFSBoxLinuxBwrapContract(t *testing.T) {
 	}
 	out, errOut, err = runFSBox(t, work, nil, shRead(markerPath), "")
 	if err != nil || out != "visible" {
-		t.Fatalf("/tmp outside work not readable: out=%q stderr=%q err=%v", out, errOut, err)
+		t.Fatalf("host path outside work not readable: out=%q stderr=%q err=%v", out, errOut, err)
 	}
 	out, errOut, err = runFSBox(t, work, nil, shWriteDeny(markerPath), "")
 	if err != nil {
-		t.Fatalf("/tmp outside work writable: out=%q stderr=%q err=%v", out, errOut, err)
+		t.Fatalf("host path outside work writable: out=%q stderr=%q err=%v", out, errOut, err)
 	}
 }
