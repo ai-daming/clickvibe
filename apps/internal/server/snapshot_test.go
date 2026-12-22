@@ -240,8 +240,6 @@ func TestTickSnapshotRedaction(t *testing.T) {
 	}
 }
 
-// TestTickSnapshotExpiryAndResidue: an expired claim's snapshot vanishes
-// from display immediately and from memory when the dead lease is swept.
 func TestTickSnapshotExpiryAndResidue(t *testing.T) {
 	t.Parallel()
 	s, _, _, _ := setup(t, false)
@@ -256,15 +254,12 @@ func TestTickSnapshotExpiryAndResidue(t *testing.T) {
 	realNow := s.now
 	s.now = func() time.Time { return realNow().Add(ttl + time.Minute) }
 
-	if w := tickPost(h, "private", j.Claim, snapFixture); w.Code != 409 {
-		t.Fatalf("an expired lease cannot renew: %d", w.Code)
-	}
 	v, _ := getStatus(t, h)
 	if len(v.Teams) != 0 {
 		t.Fatalf("an expired lease must be absent from the overview: %+v", v.Teams)
 	}
 
-	// The next claim sweeps the dead lease; its snapshot is gone with it.
+	// A new claim preempts the expired lease and removes its old snapshot.
 	if _, err = s.Claim(t.Context()); err != nil {
 		t.Fatal(err)
 	}

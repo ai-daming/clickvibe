@@ -228,6 +228,8 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 	}
 	if event.Time == "" {
 		event.Time = s.now().UTC().Format(time.RFC3339Nano)
+	} else {
+		event.Time = utcEventTime(event.Time)
 	}
 	// First archival confirms the original's content too: the streamed
 	// verification must pass before the event becomes durable and the
@@ -482,4 +484,12 @@ func (s *Server) LogsQuery(ctx context.Context, q p.LogQuery) ([]p.Event, error)
 	}
 	keepNewest()
 	return es, nil
+}
+
+// Keep malformed legacy times available to the log integrity view.
+func utcEventTime(raw string) string {
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t.UTC().Format(time.RFC3339Nano)
+	}
+	return raw
 }

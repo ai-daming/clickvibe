@@ -126,40 +126,74 @@
       cap += r.capacity;
       spare += Math.max(0, r.capacity - r.active);
     });
-    return '在线 Runner ' + online + ' 台 · 运行中 ' + run + ' / ' + cap + '（可再领 ' + spare + ' 单）';
+    return '在线 Runner ' + online + ' 台 · 失联 ' + (runners.length - online) + ' 台 · 运行中 ' +
+      run + ' / ' + cap + '（可再领 ' + spare + ' 单）';
   }
 
-  function renderRunners(runners, root) {
-    root.appendChild(el('h2', '', 'Runner 节点与容量'));
-    if (!runners.length) { root.appendChild(emptyLine('暂无在线 Runner。')); return; }
-    var grid = el('div', 'grid');
+  function renderRunners(runners, teams, root) {
+    root.appendChild(el('h2', '', 'Runner 与活跃 Team'));
+    var byRunner = new Map();
+    teams.forEach(function (tm) {
+      var id = typeof tm.runner_id === 'string' ? tm.runner_id : '';
+      if (!byRunner.has(id)) byRunner.set(id, []);
+      byRunner.get(id).push(tm);
+    });
+    if (!runners.length && !teams.length) {
+      root.appendChild(emptyLine('暂无 Runner 上报，当前没有活跃 Team。'));
+      return;
+    }
+    var grid = el('div', 'grid runner-grid');
     runners.forEach(function (r) {
       var card = el('div', 'runner' + (r.online ? '' : ' offline'));
       var head = el('div', 'r-head');
-      head.appendChild(mono(r.id));
+      var name = typeof r.name === 'string' && r.name;
+      head.appendChild(name ? el('span', 'r-name', name) : mono(r.id));
       head.appendChild(r.online ? badge('在线', 'st-online') : badge('失联', 'st-offline'));
       card.appendChild(head);
+      if (name) card.appendChild(el('div', 'runner-id', r.id));
+      kv(card, '活跃 / 容量', r.active + ' / ' + r.capacity);
       kv(card, '版本', r.version || '—');
-      kv(card, '容量', r.capacity + ' · 活跃 ' + r.active);
       if (r.online) kv(card, '剩余容量', String(Math.max(0, r.capacity - r.active)));
       kv(card, '启动时间', fmtTime(r.started_at));
       kv(card, '最近上报', fmtTime(r.last_seen));
       if (!r.online) card.appendChild(el('div', 'warnline', '超过失联阈值未上报。'));
+      renderTeams(byRunner.get(r.id) || [], card);
+      byRunner.delete(r.id);
+      grid.appendChild(card);
+    });
+    // Claim ownership is available before the first heartbeat and survives
+    // a Server restart. Keep these Teams visible in their own Runner groups.
+    byRunner.forEach(function (group, id) {
+      var card = el('div', 'runner');
+      var named = group.find(function (tm) { return typeof tm.runner_name === 'string' && tm.runner_name; });
+      var label = named ? named.runner_name : id || '未记录 Runner';
+      var head = el('div', 'r-head');
+      head.appendChild(el('span', 'r-name', label));
+      if (id) head.appendChild(badge('暂无心跳', 'st-disabled'));
+      card.appendChild(head);
+      if (named && id) card.appendChild(el('div', 'runner-id', id));
+      renderTeams(group, card);
       grid.appendChild(card);
     });
     root.appendChild(grid);
   }
 
   function renderTeams(teams, root) {
-    root.appendChild(el('h2', '', '活跃 Team'));
-    if (!teams.length) { root.appendChild(emptyLine('当前没有活跃 Team。')); return; }
-    var grid = el('div', 'grid');
+    var list = el('div', 'team-list');
+    root.appendChild(list);
+    if (!teams.length) {
+      list.appendChild(emptyLine('当前没有活跃 Team。'));
+      return;
+    }
     teams.forEach(function (tm) {
       var card = el('div', 'team');
       var head = el('div', 'r-head');
       head.appendChild(el('span', 'r-name', tm.project + ' · #' + tm.issue));
       head.appendChild(tm.started ? badge('已启动', 'st-online') : badge('未启动', 'st-disabled'));
       if (tm.waiting) head.appendChild(badge('等待答复', 'waiting'));
+      if (typeof tm.stage === 'string' && tm.stage && !(tm.waiting && tm.stage === '等待答复')) {
+        head.appendChild(badge(tm.stage, 'st-disabled'));
+      }
       card.appendChild(head);
       // 可选标题：非字符串按缺失处理，不上线。
       if (typeof tm.title === 'string' && tm.title) card.appendChild(el('div', 'r-sub', tm.title));
@@ -175,9 +209,8 @@
       } else {
         card.appendChild(el('div', 'warnline', '运行状态内容异常，已拒绝展示。'));
       }
-      grid.appendChild(card);
+      list.appendChild(card);
     });
-    root.appendChild(grid);
   }
 
   function renderProjects(projects, root) {
@@ -241,8 +274,7 @@
   function render(d) {
     body.textContent = '';
     body.appendChild(el('div', 'status-summary', summaryLine(d.runners)));
-    renderRunners(d.runners, body);
-    renderTeams(d.teams, body);
+    renderRunners(d.runners, d.teams, body);
     renderProjects(d.projects, body);
     renderChannels(d.channels, body);
   }
