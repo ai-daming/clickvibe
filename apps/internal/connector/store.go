@@ -90,6 +90,27 @@ type conversation struct {
 	progLast   protocol.ProgressSummary `json:"-"`
 	progAt     time.Time                `json:"-"`
 	progFailed bool                     `json:"-"`
+	// ActionCardID is the Feishu message id of the newest pending
+	// human-action card (needs_input / paused / approval) delivered to this
+	// topic's /actions send. It is recorded only after the provider echoed
+	// the id, so a Web Console action can fold exactly that card in place;
+	// empty means no known pending card (legacy bindings fold nothing), and
+	// the sentinel "-" marks a card already folded by another entry, so a
+	// repeated or restarted trigger can never fold or receipt twice.
+	ActionCardID string `json:"action_card_id,omitempty"`
+	// ActionCardKey is the request key (/actions send) that produced
+	// ActionCardID; it identifies the card generation alongside the id.
+	ActionCardKey string `json:"action_card_key,omitempty"`
+	// WebFoldedReqs holds the request ids of the recent Web-side desk
+	// actions whose fold/receipt this topic already delivered. They are
+	// persisted BEFORE the provider POSTs (same at-most-once convention as
+	// ProgressCardID), so a replay of any recorded operation — e.g. a
+	// server-side idempotent retry that arrives after a connector restart,
+	// after the provider uuid window, or after a newer operation — can never
+	// receipt twice, while a fresh request id still receipts normally. A
+	// superseded card generation folds by its own message id and only records
+	// its request id, never touching the newer card's record.
+	WebFoldedReqs []string `json:"web_folded_reqs,omitempty"`
 	// Attention holds the human-intervention round token whose <at> reminder
 	// was already persisted for this topic ("approval:<head>",
 	// "needs_input:<notice>", "paused:<notice>", "question:<qid>"): a
