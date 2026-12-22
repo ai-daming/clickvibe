@@ -685,7 +685,21 @@ func (t *team) note(id, text string) {
 func (t *team) drain(id string) []msg {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return t.drainLocked(id)
+}
+
+// A discussion cannot take a formal assignment or a Lead's follow-up
+// to a peer discussion. Leave that suffix in order for the slot owner.
+func (t *team) drainLocked(id string) []msg {
 	in := t.inbox[id]
+	if m := t.members[id]; m != nil && m.discussionFrom != "" {
+		for i, v := range in {
+			if v.item != "" || v.From == "lead" && m.discussionFrom != "lead" {
+				t.inbox[id] = in[i:]
+				return in[:i:i]
+			}
+		}
+	}
 	t.inbox[id] = nil
 	return in
 }
