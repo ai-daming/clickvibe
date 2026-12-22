@@ -144,7 +144,7 @@ func TestIssueEndMarkProtection(t *testing.T) {
 	// Reactivation clears the mark: a fresh claim's admission reactivates.
 	s3, f3, proj, _ := setup(t, false)
 	finishIssue(t, s3, f3)
-	if err := s3.admit("demo", p.Job{Claim: "reactivated", Project: proj, Issue: f3.issues[0]}, "opaque"); err != nil {
+	if err := s3.admit(t.Context(), p.Job{Claim: "reactivated", Project: proj, Issue: f3.issues[0]}); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := s3.readIssueEnd("demo", "opaque"); ok {
