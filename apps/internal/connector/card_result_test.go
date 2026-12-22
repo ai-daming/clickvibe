@@ -55,6 +55,24 @@ func TestCardApprovalResult(t *testing.T) {
 	check(t, it, nil, nil, []string{"交付未完成"}, []string{"已批准", "已完成"})
 	it.Status = "blocked"
 	check(t, it, nil, nil, []string{"等待 CI 检查", "已批准当前候选"}, []string{"已完成"})
+	// Approved into the merge queue (#664): a normal non-red state naming
+	// the queue entry and its reason, never "批准操作未确认".
+	it.Status = "queue"
+	it.Detail = "已进入合并队列：合入前目标分支已推进，候选需要按序重验。"
+	check(t, it, nil, nil, []string{"已批准，已进入合并队列", "已进入合并队列：合入前目标分支已推进", `"template":"blue"`}, []string{"批准操作未确认", "#ff0000"})
+	check(t, it, errors.New("act failed secret-value"), nil, []string{"批准操作未确认", "[已脱敏]"}, []string{"已进入合并队列", "secret-value"})
+	check(t, it, nil, errors.New("read failed secret-value"), []string{"合并结果未确认", "读取工单失败", "read failed", "[已脱敏]"}, []string{"已进入合并队列", "已批准", "批准操作未确认", "secret-value"})
+	it.Status = "queue"
+	it.Detail = "已进入合并队列：secret-value 触发重验。"
+	check(t, it, nil, nil, []string{"已批准，已进入合并队列", "[已脱敏]"}, []string{"secret-value", "批准操作未确认"})
+	it.Detail = "已进入合并队列：等待前序候选按序合入。"
+	check(t, it, nil, nil, []string{"已批准，已进入合并队列", "等待前序候选按序合入"}, []string{"批准操作未确认"})
+	// A queue-status readback naming another head is not this candidate's
+	// queue entry: the channel reports the changed candidate instead.
+	mismatch := it
+	mismatch.PR.Head = "h2"
+	check(t, mismatch, nil, nil, []string{"候选已更新"}, []string{"已批准，已进入合并队列", "已进入合并队列"})
+	it.Detail = ""
 	for _, url := range []string{"https://secret-value@example.test/pull/1", "https://example.test/a)(x", "file:///tmp/1", "https://example.test/?token=hidden"} {
 		it.PR.URL = url
 		check(t, it, nil, nil, nil, []string{"查看 PR", "secret-value", "hidden"})
@@ -63,6 +81,171 @@ func TestCardApprovalResult(t *testing.T) {
 
 // Approval writes can merge the PR and still fail during closure.
 type cardMergeDesk struct{ *mockDesk }
+
+// cardQueueDesk parks the candidate in the merge queue on approve (#664):
+// the action succeeds and the readback shows the parked exact candidate.
+type cardQueueDesk struct{ *mockDesk }
+
+func (d cardQueueDesk) Act(ctx context.Context, a protocol.Action) error {
+	if err := d.mockDesk.Act(ctx, a); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	it := &d.items[a.Project][0]
+	it.Status = "queue"
+	it.Detail = "已进入合并队列：合入前目标分支已推进，候选需要按序重验。"
+	return nil
+}
+
+// An approve that ends in the merge queue renders a non-red queued card and
+// audits as accepted — never the red "批准操作未确认" failure wording.
+func TestCardApprovalQueueEntry664(t *testing.T) {
+	fake := newCardFake()
+	h, desk := newCardHub(t, fake, t.TempDir())
+	it := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "541"},
+		Status: "approval", PR: protocol.PR{Head: "h1"}})
+	bindConv(t, h, "oc_g", "om_root", "ou_a", "541", false)
+	h.eng.desk = cardQueueDesk{desk}
+	v := bindMap(t, h.sign(it, "om_root", "approve"))
+	if resp := h.handleCardAction(cardEvent(t, "ev-q", "cli_card", "oc_g", "om_q", "ou_app", v, nil)); !wantToast(resp, "success", "已受理") {
+		t.Fatalf("approve toast: %+v", resp)
+	}
+	patched := fake.waitPatch(t, "om_q")
+	for _, w := range []string{"已批准，已进入合并队列", "已进入合并队列：合入前目标分支已推进", `"template":"blue"`} {
+		if !strings.Contains(patched, w) {
+			t.Fatalf("queued card must contain %q: %s", w, patched)
+		}
+	}
+	if strings.Contains(patched, "批准操作未确认") {
+		t.Fatalf("queued card must not read as unconfirmed: %s", patched)
+	}
+	actEv := waitAudit(t, desk, func(e protocol.Event) bool {
+		return e.Audit.Entry == "card_action" && e.Audit.RequestID == "om_q"
+	})
+	if actEv.Audit.Outcome != "accepted" || actEv.Candidate != "h1" ||
+		!strings.Contains(actEv.Audit.Effect, "已进入合并队列") {
+		t.Fatalf("queue entry must audit accepted: %+v", actEv.Audit)
+	}
+}
+
+// cardReadbackFailDesk lets Act succeed and then loses the post-action
+// readback, so the channel must report an unconfirmed result rather than
+// queue success.
+type cardReadbackFailDesk struct {
+	*mockDesk
+	failErr error
+	acted   bool
+}
+
+func (d *cardReadbackFailDesk) Act(ctx context.Context, a protocol.Action) error {
+	if err := d.mockDesk.Act(ctx, a); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	d.acted = true
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *cardReadbackFailDesk) Item(ctx context.Context, project, issue string) (protocol.Item, error) {
+	d.mu.Lock()
+	fail := d.acted && d.failErr != nil
+	err := d.failErr
+	d.mu.Unlock()
+	if fail {
+		return protocol.Item{}, err
+	}
+	return d.mockDesk.Item(ctx, project, issue)
+}
+
+// A successful approve whose readback fails renders the unconfirmed card
+// and records an unconfirmed card_action with the redacted cause — never a
+// queue-success card or accepted audit.
+func TestCardApprovalReadbackFailure664(t *testing.T) {
+	fake := newCardFake()
+	h, desk := newCardHub(t, fake, t.TempDir())
+	item := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"},
+		Status: "approval", PR: protocol.PR{Head: "h1full", Branch: "cv/d1", Base: "b1"}})
+	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
+	h.eng.desk = &cardReadbackFailDesk{mockDesk: desk,
+		failErr: errors.New("readback lost\napp_secret=card-secret token=vtok-card")}
+	v := bindMap(t, h.sign(item, "om_root1", "approve"))
+	if resp := h.handleCardAction(cardEvent(t, "ev-r1", "cli_card", "oc_g", "om_r1", "ou_app", v, nil)); !wantToast(resp, "success", "已受理") {
+		t.Fatalf("approve toast: %+v", resp)
+	}
+	card := fake.waitPatch(t, "om_r1")
+	for _, w := range []string{"#d1", "合并结果未确认", "读取工单失败", "readback lost", "[已脱敏]"} {
+		if !strings.Contains(card, w) {
+			t.Fatalf("unconfirmed readback card must contain %q: %s", w, card)
+		}
+	}
+	for _, a := range []string{"card-secret", "vtok-card", "\n", "已进入合并队列", "已批准，已进入合并队列", "批准操作未确认"} {
+		if strings.Contains(card, a) {
+			t.Fatalf("unconfirmed readback card must not contain %q: %s", a, card)
+		}
+	}
+	waitActs(t, desk, 1)
+	ev := waitAudit(t, desk, func(e protocol.Event) bool {
+		return e.Audit.Entry == "card_action" && e.Audit.RequestID == "om_r1"
+	})
+	if ev.Audit.Outcome != "unconfirmed" || ev.Candidate != "h1full" ||
+		!strings.Contains(ev.Audit.Reason, "readback lost") ||
+		!strings.Contains(ev.Audit.Effect, "合并结果未确认") {
+		t.Fatalf("readback failure must audit unconfirmed with its cause: %+v", ev.Audit)
+	}
+	for _, field := range []string{ev.Audit.Reason, ev.Audit.Effect} {
+		for _, a := range []string{"card-secret", "vtok-card", "\n"} {
+			if strings.Contains(field, a) {
+				t.Fatalf("readback audit leaked %q: %+v", a, ev.Audit)
+			}
+		}
+	}
+}
+
+// A real approve failure renders the red "批准操作未确认" card and records a
+// failed card_action whose cause is bounded and redacted.
+func TestCardApprovalActFailureRedacted664(t *testing.T) {
+	fake := newCardFake()
+	h, desk := newCardHub(t, fake, t.TempDir())
+	item := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"},
+		Status: "approval", PR: protocol.PR{Head: "h1full", Branch: "cv/d1", Base: "b1"}})
+	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
+	desk.mu.Lock()
+	desk.actErr = errors.New("upstream down\napp_secret=card-secret token=vtok-card")
+	desk.mu.Unlock()
+	v := bindMap(t, h.sign(item, "om_root1", "approve"))
+	if resp := h.handleCardAction(cardEvent(t, "ev-f1", "cli_card", "oc_g", "om_f1", "ou_app", v, nil)); !wantToast(resp, "success", "已受理") {
+		t.Fatalf("approve toast: %+v", resp)
+	}
+	card := fake.waitPatch(t, "om_f1")
+	for _, w := range []string{"#d1", "批准操作未确认", "upstream down", "[已脱敏]"} {
+		if !strings.Contains(card, w) {
+			t.Fatalf("failed approve card must contain %q: %s", w, card)
+		}
+	}
+	for _, a := range []string{"card-secret", "vtok-card", "\n", "已进入合并队列", "已批准，已进入合并队列"} {
+		if strings.Contains(card, a) {
+			t.Fatalf("failed approve card must not contain %q: %s", a, card)
+		}
+	}
+	assertActCount(t, desk, 0)
+	ev := waitAudit(t, desk, func(e protocol.Event) bool {
+		return e.Audit.Entry == "card_action" && e.Audit.RequestID == "om_f1"
+	})
+	if ev.Audit.Outcome != "failed" || ev.Candidate != "h1full" ||
+		!strings.Contains(ev.Audit.Reason, "upstream down") ||
+		!strings.Contains(ev.Audit.Effect, "批准操作未确认") {
+		t.Fatalf("failed approve must audit failed with its cause: %+v", ev.Audit)
+	}
+	for _, field := range []string{ev.Audit.Reason, ev.Audit.Effect} {
+		for _, a := range []string{"card-secret", "vtok-card", "\n"} {
+			if strings.Contains(field, a) {
+				t.Fatalf("failed approve audit leaked %q: %+v", a, ev.Audit)
+			}
+		}
+	}
+}
 
 func (d cardMergeDesk) Act(ctx context.Context, a protocol.Action) error {
 	if err := d.mockDesk.Act(ctx, a); err != nil {
