@@ -1117,3 +1117,27 @@ func TestDiagBoundWriterStopsOnOveralignedChunk(t *testing.T) {
 		t.Fatalf("the over-bound chunk must mark the hit and cancel: %v %v", b.hit, stopped)
 	}
 }
+
+// A pending gate verdict renders its user-facing wait cause in Chinese: the
+// check names still owed, or GitHub's own merge readiness for the
+// merge-state pseudo-job — never the internal English fault wording.
+func TestCIWaitTextNamesPendingChecksInChinese(t *testing.T) {
+	t.Parallel()
+	missing := &ciStateError{job: "apps", jobs: []string{"apps", "apps-e2e"},
+		state: "pending", cause: "is not reported by GitHub"}
+	got := missing.CIWaitText()
+	if !strings.Contains(got, "“apps”") || !strings.Contains(got, "“apps-e2e”") {
+		t.Fatalf("the wait text names every owed check: %q", got)
+	}
+	if strings.Contains(got, "not reported") || strings.Contains(got, "github verify") {
+		t.Fatalf("the internal English verdict never reaches the user: %q", got)
+	}
+	running := &ciStateError{job: "apps", state: "pending", cause: "is still running"}
+	if !strings.Contains(running.CIWaitText(), "apps") {
+		t.Fatalf("a running check keeps its name: %q", running.CIWaitText())
+	}
+	merge := &ciStateError{job: "merge state", state: "pending", cause: "blocked by GitHub"}
+	if !strings.Contains(merge.CIWaitText(), "合并状态") {
+		t.Fatalf("the merge-state pseudo-job names GitHub's readiness: %q", merge.CIWaitText())
+	}
+}

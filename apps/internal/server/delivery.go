@@ -858,6 +858,13 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 			x.Pending = "checks"
 			d.Hold = "blocked"
 			s.auditDelivery(pr, i, d, "checks", attemptWaiting, "托管 CI 进行中，合入等待检查结果："+Safe(writeErr))
+			// The user-facing wait reason names the checks still owed in
+			// Chinese; the internal English verdict stays in the audit trail.
+			waitReason := Safe(writeErr)
+			var ciWait interface{ CIWaitText() string }
+			if errors.As(writeErr, &ciWait) {
+				waitReason = ciWait.CIWaitText()
+			}
 			// The pending checks hold the lane position: later candidates
 			// must not merge ahead of this one. The wait is persisted so
 			// the gate is re-read on the backoff schedule, not hammered on
@@ -871,7 +878,7 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 			// The CI verdict was served before the adapter issued a merge: the
 			// failure proves no merge was written, so the wait carries the
 			// proof that lets the due pass re-drive land.
-			return s.armWait(ctx, pr, i, d, "checks", Safe(writeErr), proofPreWrite)
+			return s.armWait(ctx, pr, i, d, "checks", waitReason, proofPreWrite)
 		} else if ci.CIState() == "failed" {
 			if isMergeStateRefusal(writeErr) {
 				// A draft or a conflicting merge state is the repository's

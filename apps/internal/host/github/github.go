@@ -42,6 +42,22 @@ func (e *ciStateError) Error() string {
 	return "github verify merge state: required check " + e.job + " " + e.cause
 }
 
+// CIWaitText renders a pending verdict as the user-facing wait cause: the
+// check names still owed, in Chinese, without the internal English fault
+// wording. The merge-state pseudo-job names GitHub's own merge readiness
+// instead of a check nobody can read in the repository.
+func (e *ciStateError) CIWaitText() string {
+	if e.job == "merge state" {
+		return "GitHub 合并状态尚未就绪（分支落后或被规则阻塞），就绪后自动重试"
+	}
+	jobs := e.CIJobs()
+	quoted := make([]string, len(jobs))
+	for i, j := range jobs {
+		quoted[i] = "“" + j + "”"
+	}
+	return "必需检查 " + strings.Join(quoted, "、") + " 尚未上报或仍在运行"
+}
+
 func (e *ciStateError) CIState() string { return e.state }
 
 // CIJob names the required check whose state the gate judged, so a
