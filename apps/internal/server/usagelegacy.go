@@ -19,6 +19,7 @@ package server
 
 import (
 	"encoding/json"
+	"strings"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/usage"
@@ -86,7 +87,7 @@ func legacyJournalUsage(body []byte) (p.JournalUsage, error) {
 			Index:           r.Index,
 			Origin:          legacyOrigin(r.Source),
 			File:            r.File,
-			RawUsage:        r.Usage,
+			RawUsage:        usage.ParseReportedUsage(r.Usage),
 			OccurredAt:      r.Timestamp,
 			Model:           r.Model,
 			Provider:        r.Provider,
@@ -99,7 +100,7 @@ func legacyJournalUsage(body []byte) (p.JournalUsage, error) {
 		f.Cost = usage.ParseCost(r.Usage)
 		ju.Facts = append(ju.Facts, f)
 	}
-	if len(ev.Requests) == 0 && ev.Terminal != nil && len(ev.Terminal.Usage) > 0 {
+	if len(ev.Requests) == 0 && ev.Terminal != nil {
 		term := ev.Terminal
 		f := usage.Fact{
 			CLI:             ev.CLI,
@@ -107,13 +108,21 @@ func legacyJournalUsage(body []byte) (p.JournalUsage, error) {
 			Index:           1,
 			Origin:          usage.OriginTerminal,
 			File:            term.File,
-			RawUsage:        term.Usage,
+			RawUsage:        usage.ParseReportedUsage(term.Usage),
 			OccurredAt:      term.Timestamp,
 			StopReason:      term.StopReason,
 			IsError:         term.IsError,
+			ErrorKind:       term.Subtype,
 		}
 		if f.StopReason == "" {
 			f.StopReason = term.Subtype
+		}
+		// A failed request is real usage evidence too: it ran, but its
+		// usage may never have been reported — the same shape semantics as
+		// the Team writer and Intake's claude result rows (#645).
+		if (f.IsError == nil || !*f.IsError) && strings.HasPrefix(term.Subtype, "error") {
+			isErr := true
+			f.IsError = &isErr
 		}
 		f.InputTokens, f.OutputTokens, f.CacheReadTokens, f.CacheWriteTokens = usage.ParseTokens(term.Usage)
 		f.Cost = usage.ParseCost(term.Usage)

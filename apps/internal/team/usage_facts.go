@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/usage"
 )
@@ -77,12 +78,24 @@ func originFromSource(source string) string {
 	return usage.OriginNative
 }
 
+// usageReportOf keeps a usage record verbatim only when it reported at
+// least one field (see usage.ParseReportedUsage): an empty usage object
+// stays a missing report, never a real zero (#645).
+func usageReportOf(raw json.RawMessage) json.RawMessage {
+	return usage.ParseReportedUsage(raw)
+}
+
 // usageFactsFromEvidence builds one fact per observed model request, plus
-// a terminal-origin fact only when no request was observed at all and the
-// terminal result line still carried a usage record — the stdout-only
-// fallback path. A terminal summary that merely repeats usage already
-// recorded per request is never emitted as a second fact: the per-request
-// record is authoritative and a summary would risk double counting.
+// a terminal-origin fact whenever no request was observed at all and the
+// evidence still carries a terminal result line — the stdout-only
+// fallback path. The terminal record is then the only proof a request
+// ran: one fact is emitted whatever its usage carries. A failure result
+// with no usage object is a missing report (Intake emits the same fact);
+// an empty usage object is likewise missing, never a real zero; explicit
+// zeros and real usage on a failed request keep their reported values.
+// A terminal summary that merely repeats usage already recorded per
+// request is never emitted as a second fact: the per-request record is
+// authoritative and a summary would risk double counting.
 func usageFactsFromEvidence(ev nativeEvidence) []usage.Fact {
 	facts := make([]usage.Fact, 0, len(ev.Requests)+1)
 	// The launch's own attempt identity: facts of a fallback attempt cite
@@ -107,7 +120,7 @@ func usageFactsFromEvidence(ev nativeEvidence) []usage.Fact {
 			Index:           r.Index,
 			Origin:          originFromSource(r.Source),
 			File:            r.File,
-			RawUsage:        r.Usage,
+			RawUsage:        usageReportOf(r.Usage),
 			OccurredAt:      r.Timestamp,
 			Model:           r.Model,
 			Provider:        r.Provider,
@@ -121,7 +134,7 @@ func usageFactsFromEvidence(ev nativeEvidence) []usage.Fact {
 		applySwitch(&f)
 		facts = append(facts, f)
 	}
-	if len(facts) == 0 && ev.Terminal != nil && len(ev.Terminal.Usage) > 0 {
+	if len(facts) == 0 && ev.Terminal != nil {
 		term := ev.Terminal
 		f := usage.Fact{
 			CLI:             ev.CLI,
@@ -129,7 +142,7 @@ func usageFactsFromEvidence(ev nativeEvidence) []usage.Fact {
 			Index:           len(ev.Requests) + 1,
 			Origin:          usage.OriginTerminal,
 			File:            term.File,
-			RawUsage:        term.Usage,
+			RawUsage:        usageReportOf(term.Usage),
 			OccurredAt:      term.Timestamp,
 			Model:           ev.Model,
 			Provider:        ev.Provider,
@@ -138,6 +151,17 @@ func usageFactsFromEvidence(ev nativeEvidence) []usage.Fact {
 		}
 		if f.StopReason == "" {
 			f.StopReason = term.Subtype
+		}
+		// A failed request is real usage evidence too: it ran, but its
+		// usage may never have been reported (Intake's claude result-row
+		// semantics). The recorded is_error flag stands; an error subtype
+		// without a flag marks the failure the same way.
+		if (f.IsError == nil || !*f.IsError) && strings.HasPrefix(term.Subtype, "error") {
+			isErr := true
+			f.IsError = &isErr
+		}
+		if f.IsError != nil && *f.IsError && f.ErrorKind == "" {
+			f.ErrorKind = term.Subtype
 		}
 		f.InputTokens, f.OutputTokens, f.CacheReadTokens, f.CacheWriteTokens = usageTokensOf(term.Usage)
 		f.Cost = usageCostOf(term.Usage)

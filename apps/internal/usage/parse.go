@@ -12,6 +12,21 @@ import (
 	"encoding/json"
 )
 
+// ParseReportedUsage keeps a usage record verbatim only when it reported
+// at least one field. An empty usage object ("{}" — the shape an API
+// error line carries) or an unparseable one reports nothing verifiable:
+// it stays a missing report, never a real zero (#645). Every producer —
+// Team's writer, Intake's extraction and the legacy-evidence recovery —
+// applies this before storing RawUsage, so Fact.State never mistakes an
+// empty object for a reported zero.
+func ParseReportedUsage(raw json.RawMessage) json.RawMessage {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(bytes.TrimSpace(raw), &m); err != nil || len(m) == 0 {
+		return nil
+	}
+	return raw
+}
+
 // ParseTokens projects a provider usage object into the four contract
 // token items. Candidate key names follow each provider's own semantics —
 // Anthropic-style *_tokens, OpenAI-style prompt/completion tokens (with

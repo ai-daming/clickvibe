@@ -14,10 +14,12 @@ type steerJournal struct {
 	idents    map[string]LaunchIdent
 }
 
-func (j *steerJournal) SpoolBegin(LaunchIdent) error                            { return nil }
-func (j *steerJournal) SpoolNative(LaunchIdent, []string, string, []byte, ...launchSwitch) error { return nil }
-func (j *steerJournal) Record(LaunchRecord)                                     {}
-func (j *steerJournal) SpoolDir(LaunchIdent) string                             { return "" }
+func (j *steerJournal) SpoolBegin(LaunchIdent) error { return nil }
+func (j *steerJournal) SpoolNative(LaunchIdent, []string, string, []byte, ...launchSwitch) error {
+	return nil
+}
+func (j *steerJournal) Record(LaunchRecord)         {}
+func (j *steerJournal) SpoolDir(LaunchIdent) string { return "" }
 func (j *steerJournal) SpoolFragment(ident LaunchIdent, path string, p []byte) error {
 	if j.fragments == nil {
 		j.fragments = map[string][]byte{}

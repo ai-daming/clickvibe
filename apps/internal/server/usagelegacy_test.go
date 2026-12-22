@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -275,4 +276,67 @@ func TestUsageQueryLegacyLaunchWithoutEvidenceIsGap(t *testing.T) {
 	if len(rep.Rows) != 0 {
 		t.Fatalf("an unprovable launch must contribute no rows, got %+v", rep.Rows)
 	}
+}
+
+// A legacy archive's failed claude result line keeps the same shape
+// semantics as a current launch (#645 blocker): an empty usage object is
+// a missing report never a real zero, a failure result with no usage
+// object still proves the request ran, and explicit zeros or real usage
+// on a failure keep their reported values.
+func TestUsageLegacyFailureTerminalShapes(t *testing.T) {
+	one := func(t *testing.T, body string) usage.Fact {
+		t.Helper()
+		ju, err := legacyJournalUsage([]byte(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ju.Facts) != 1 {
+			t.Fatalf("facts = %+v", ju.Facts)
+		}
+		return ju.Facts[0]
+	}
+	mk := func(usageField, subtype string, withIsError bool) string {
+		parts := []string{`"type":"result"`}
+		if subtype != "" {
+			parts = append(parts, `"subtype":"`+subtype+`"`)
+		}
+		if withIsError {
+			parts = append(parts, `"is_error":true`)
+		}
+		if usageField != "" {
+			parts = append(parts, `"usage":`+usageField)
+		}
+		parts = append(parts, `"session_id":"ls"`, `"file":"stdout.log"`)
+		return `{"cli":"claude","native_session_id":"ls","terminal":{` + strings.Join(parts, ",") + `}}`
+	}
+	t.Run("empty usage object is missing", func(t *testing.T) {
+		f := one(t, mk("{}", "error_during_execution", false))
+		if f.State() != usage.StateMissing || len(f.RawUsage) != 0 {
+			t.Fatalf("empty usage object must stay missing: %+v state=%s", f, f.State())
+		}
+		if f.IsError == nil || !*f.IsError || f.ErrorKind != "error_during_execution" {
+			t.Fatalf("failure facts lost: %+v", f)
+		}
+	})
+	t.Run("no usage object is a missing report", func(t *testing.T) {
+		f := one(t, mk("", "error_during_execution", true))
+		if f.State() != usage.StateMissing || len(f.RawUsage) != 0 {
+			t.Fatalf("no-usage failure must stay missing: %+v", f)
+		}
+		if f.IsError == nil || !*f.IsError || f.ErrorKind != "error_during_execution" {
+			t.Fatalf("failure facts lost: %+v", f)
+		}
+	})
+	t.Run("explicit zero stays true zero", func(t *testing.T) {
+		f := one(t, mk(`{"input_tokens":0,"output_tokens":0}`, "error_during_execution", true))
+		if f.State() != usage.StateTrueZero || f.InputTokens == nil || *f.InputTokens != 0 {
+			t.Fatalf("explicit zero must stay true-zero: %+v", f)
+		}
+	})
+	t.Run("real usage on a failure stays reported", func(t *testing.T) {
+		f := one(t, mk(`{"input_tokens":55,"output_tokens":6}`, "error_max_output_tokens", true))
+		if f.State() != usage.StateReported || f.InputTokens == nil || *f.InputTokens != 55 {
+			t.Fatalf("failure usage must stay reported: %+v", f)
+		}
+	})
 }
