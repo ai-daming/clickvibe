@@ -838,6 +838,61 @@ func TestEnsureConcurrentLeafCreationMarksOnce(t *testing.T) {
 	}
 }
 
+// The marker file is created (O_EXCL) before its content lands, so a
+// concurrent Ensure must read a not-yet-written marker as ownership not
+// yet established and wait, never as a foreign marker.
+func TestEnsureWaitsForInFlightMarkerPublication(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache", "go-build")
+	l := Layout{Path: path, Managed: true}
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := root.OpenFile(Marker, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	root.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The publication finishes well inside Ensure's bounded wait: without
+	// the fix Ensure fails immediately with a foreign-marker error.
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		f.Write([]byte(markerContent))
+		f.Close()
+	}()
+	if err := l.Ensure(); err != nil {
+		t.Fatalf("an in-flight marker publication must be awaited, not refused: %v", err)
+	}
+	if err := l.Owned(); err != nil {
+		t.Fatalf("cache must be owned after publication: %v", err)
+	}
+}
+
+// The in-flight exception is exact: a marker that is short but not a
+// prefix of the expected content, or full-length foreign content, stays
+// refused — Ensure must not adopt the directory.
+func TestEnsureStillRefusesForeignMarkerContent(t *testing.T) {
+	for name, content := range map[string][]byte{
+		"short foreign": []byte("zz"),
+		"full foreign":  []byte("an entirely different ownership file......"),
+	} {
+		path := filepath.Join(t.TempDir(), "cache", "go-build")
+		l := Layout{Path: path, Managed: true}
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, Marker), content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := l.Ensure(); err == nil || !strings.Contains(err.Error(), "foreign ownership marker") {
+			t.Fatalf("%s: Ensure must refuse a foreign marker, got: %v", name, err)
+		}
+	}
+}
+
 func TestConcurrentTrimsAreSerializedByLease(t *testing.T) {
 	l := tempCache(t)
 	old := entry(t, l, "ab", 20*24*time.Hour, 100)
