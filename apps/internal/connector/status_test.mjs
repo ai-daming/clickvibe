@@ -297,7 +297,7 @@ test('Runner 失联不标成未启用，渠道禁用不标成失联', async () =
   assert.ok(!textOf(intakeRow).includes('失联'), 'disabled channel must not be labelled 失联');
 });
 
-test('合并队列等待：正常托管 CI 展示检查中、复检次数、本地时间与脱敏原因', async () => {
+test('合并队列等待：正常托管 CI 展示检查中、已查询次数、本地时间与脱敏原因', async () => {
   const next = '2026-12-22T09:50:03+08:00';
   const d = JSON.parse(JSON.stringify(SAMPLE));
   d.projects[0].queue = [{
@@ -312,9 +312,9 @@ test('合并队列等待：正常托管 CI 展示检查中、复检次数、本�
   assert.ok(!t.includes('发布中'), 'normal CI wait must not be labelled 发布中');
   assert.ok(!t.includes('外部故障') && !t.includes('等待外部重试'),
     'normal CI wait must not read as an external fault: ' + t);
-  assert.ok(t.includes('第 2 次复检'), 'recheck count missing: ' + t);
-  assert.ok(t.includes('下次复检：' + new Date(next).toLocaleString()),
-    'local next recheck time missing: ' + t);
+  assert.ok(t.includes('等待 CI 完成：已查询 2 次 · 下次查询：' + new Date(next).toLocaleString()),
+    'normal CI wait query line missing: ' + t);
+  assert.ok(!t.includes('复检'), 'normal CI wait must not read as a re-run: ' + t);
   assert.ok(t.includes('原因：必需检查 “apps” 尚未上报或仍在运行'), 'reason missing: ' + t);
   assert.ok(!t.includes(next), 'raw ISO timestamp must not be shown; local time expected');
   const row = walk(bodyNode, []).find((e) => String(e.className || '') === 'q-row');
@@ -367,8 +367,9 @@ test('合并队列无等待：旧版响应缺少 wait 字段时保持既有阶�
   const t = textOf(s.doc.registry['status-body']);
   assert.ok(t.includes('排队等待') && t.includes('说明：等待前序候选'));
   assert.ok(t.includes('发布中') && t.includes('#13'));
-  assert.ok(!t.includes('下次复检') && !t.includes('下次重试') && !t.includes('外部故障自动重试'),
+  assert.ok(!t.includes('下次查询') && !t.includes('下次重试') && !t.includes('外部故障自动重试'),
     'legacy response without wait must not show wait details: ' + t);
+  assert.ok(!t.includes('复检'), 'legacy response must not invent old wait copy: ' + t);
   assert.ok(!walk(s.doc.registry['status-body'], [])
     .some((e) => String(e.className || '').includes('q-wait')), 'no wait detail nodes expected');
   assert.strictEqual(s.doc.registry['status-banner'].className, 'banner empty');
@@ -720,14 +721,15 @@ test('Team 标题与空/缺失/合法/非法快照：标题可选、空态提示
   }
 });
 
-test('阻塞态原因行：CI 复检与外部故障重试的真实 detail 都原样呈现，不用占位语', () => {
+test('阻塞态原因行：CI 查询/旧存储复检与外部故障重试的真实 detail 都原样呈现，不用占位语', () => {
   const s = makeSandbox();
   // Server 新版 waitLine 不再内嵌时钟时间；时间走结构化 wait_next。
-  const ci = '正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 2 次复检）：必需检查 “apps” 尚未上报或仍在运行';
+  const ci = '正在等待 CI 检查完成，通过后自动合入，无需人工介入（已查询 2 次）：必需检查 “apps” 尚未上报或仍在运行';
+  const legacyCI = '正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 2 次复检）：必需检查 “apps” 尚未上报或仍在运行';
   const fault = '外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 3 次）：gh: HTTP 429: rate limit exceeded';
-  for (const [detail, marker] of [[ci, '复检'], [fault, '重试']]) {
+  for (const [detail, marker] of [[ci, '已查询 2 次'], [legacyCI, '第 2 次复检'], [fault, '第 3 次']]) {
     const line = s.window.CV.stallLine({ status: 'blocked', detail });
-    assert.ok(line && line.includes(marker) && line.includes('第 '), 'blocked card must show the persisted wait line: ' + line);
+    assert.ok(line && line.includes(marker), 'blocked card must show the persisted wait line: ' + line);
     assert.ok(!/\d{4}-\d{2}-\d{2}/.test(line), 'detail must pass through verbatim, never rewritten: ' + line);
   }
   assert.strictEqual(s.window.CV.stallLine({ status: 'blocked', detail: ci.slice(0, 100) + ' '.repeat(80) + ci.slice(100) }),
@@ -735,19 +737,20 @@ test('阻塞态原因行：CI 复检与外部故障重试的真实 detail 都原
     'whitespace in the wait line collapses for one console line');
 });
 
-test('wait_next 显式展示：列表/依赖图与详情一致区分重试与复检，缺字段平稳回退', () => {
+test('wait_next 显式展示：列表/依赖图与详情一致区分重试与查询，缺字段平稳回退', () => {
   const s = makeSandbox();
   const CV = s.window.CV;
   const local = new Date('2026-12-22T06:05:09Z').toLocaleString('zh-CN', { hour12: false });
   const fault = { status: 'blocked', wait_kind: 'remote', wait_next: '2026-12-22T06:05:09Z',
     detail: '外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 2 次）：HTTP 503' };
   const ciWait = { status: 'blocked', wait_kind: 'checks', wait_next: '2026-12-22T06:05:09Z',
-    detail: '正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 1 次复检）：必需检查尚未上报' };
+    detail: '正在等待 CI 检查完成，通过后自动合入，无需人工介入（已查询 1 次）：必需检查尚未上报' };
   // 列表/依赖图共用的 stallLine：有 wait_next 时显式追加本地时间口径。
   const faultLine = CV.stallLine(fault);
   assert.ok(faultLine.includes('下次重试：' + local), 'list/depgraph line must carry the explicit next retry in local time: ' + faultLine);
   assert.ok(!/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(faultLine), 'no bare server time alongside the local one: ' + faultLine);
-  assert.ok(CV.stallLine(ciWait).includes('下次复检：' + local), 'checks waits must say 复检, not 重试: ' + CV.stallLine(ciWait));
+  assert.ok(CV.stallLine(ciWait).includes('下次查询：' + local), 'checks waits must say 下次查询, not 重试: ' + CV.stallLine(ciWait));
+  assert.ok(!CV.stallLine(ciWait).includes('复检'), 'checks waits must not read as a re-run: ' + CV.stallLine(ciWait));
   // 旧数据缺 wait_next：只透出 detail 原文，绝不报错、绝不本地猜时间。
   const legacy = { status: 'blocked', wait_kind: 'remote',
     detail: '外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 2 次）：HTTP 503' };
@@ -796,7 +799,7 @@ test('自动等待与真正受阻的区分：wait_kind 徽标不渲染为受阻'
   // 时间：无法解析或缺失时返回空串，绝不报错、绝不本地猜测。
   assert.strictEqual(CV.waitNextText(auto), new Date('2026-12-22T06:05:09Z').toLocaleString('zh-CN', { hour12: false }));
   assert.strictEqual(CV.waitNextLabel(auto), '下次重试');
-  assert.strictEqual(CV.waitNextLabel({ wait_kind: 'checks' }), '下次复检');
+  assert.strictEqual(CV.waitNextLabel({ wait_kind: 'checks' }), '下次查询');
 });
 
 test('下次重试时间按客户端本地时区渲染：UTC 服务器时间在东八区客户端呈现为本地时间', () => {

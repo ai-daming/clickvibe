@@ -210,7 +210,7 @@
             var w = q.wait;
             var ci = w.kind === 'checks' && !w.fault;
             var detail = ci
-              ? '正常等待托管 CI：第 ' + w.count + ' 次复检 · 下次复检：' + fmtTime(w.next)
+              ? '等待 CI 完成：已查询 ' + w.count + ' 次 · 下次查询：' + fmtTime(w.next)
               : '外部故障自动重试（步骤：' + WAIT_KIND_NAMES[w.kind] + '）· 第 ' + w.count +
                 ' 次重试 · 下次重试：' + fmtTime(w.next);
             if (w.reason) detail += ' · 原因：' + w.reason;
