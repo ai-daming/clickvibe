@@ -193,10 +193,21 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 	if name == "cv_exec" {
 		request = redactSecrets(request)
 	}
-	if err := t.logf(s.ctx, m.id, m.role, "tool_call", name, request); err != nil {
+	call := protocol.Event{Agent: m.id, Role: m.role, Kind: "tool_call", To: name, Text: request}
+	if name == "cv_assign" {
+		// A dispatch request is its own record: pre-allocate the event ID so
+		// the receipt can bind the accepted handoff to this exact request,
+		// and the replay contract stays decidable without reading bodies.
+		call.ID = t.newEventID()
+	}
+	if err := t.logEvent(s.ctx, call); err != nil {
 		return modeltools.Reply("", err)
 	}
 	text, err := s.invoke(name, args)
+	if err == nil && name == "cv_assign" {
+		s.next.assignID = call.ID
+		text = fmt.Sprintf("Request %s recorded, not dispatched yet. Finish this turn for the team to process it.", call.ID)
+	}
 	reply := modeltools.Reply(text, err)
 	s.receipts[id] = receipt{key, reply}
 	kind := "tool_result"
