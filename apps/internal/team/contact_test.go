@@ -13,7 +13,7 @@ func TestLeadWakesForWorkerQuestion(t *testing.T) {
 	defer cancel()
 	done := make(chan bool, 1)
 	go func() { tm.waitWorkers(ctx, false); done <- ctx.Err() == nil }()
-	if err := tm.deliver(ctx, "api", "lead", "what?"); err != nil {
+	if _, err := tm.deliver(ctx, "api", "lead", "what?"); err != nil {
 		t.Fatal(err)
 	}
 	if !<-done || len(tm.drain("lead")) != 1 {
