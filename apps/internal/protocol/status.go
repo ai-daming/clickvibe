@@ -1,11 +1,17 @@
 package protocol
 
-import "time"
+import (
+	"regexp"
+	"strings"
+	"time"
+	"unicode"
+)
 
 // RunnerSnapshot is sent independently of claims and lease renewals. A
 // missing report never changes whether a Team may run or deliver.
 type RunnerSnapshot struct {
 	ID        string    `json:"id"`
+	Name      string    `json:"name,omitempty"`
 	Capacity  int       `json:"capacity"`
 	Active    int       `json:"active"`
 	Version   string    `json:"version"`
@@ -21,4 +27,31 @@ type ChannelStatus struct {
 type Channels struct {
 	Intake ChannelStatus `json:"intake"`
 	Feishu ChannelStatus `json:"feishu"`
+}
+
+var runnerClaimText = regexp.MustCompile(`(?i)[a-f0-9]{48}`)
+
+// RunnerName is display text shared by HTTP headers, notifications and
+// status. Drop credential-bearing names entirely, then collapse spacing
+// and bound the remaining printable text.
+func RunnerName(name string, secrets ...string) string {
+	name = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return ' '
+		}
+		if !unicode.IsPrint(r) || r == '<' || r == '>' {
+			return -1
+		}
+		return r
+	}, name)
+	for _, secret := range secrets {
+		if secret != "" && strings.Contains(name, secret) {
+			return ""
+		}
+	}
+	if credentials.MatchString(name) || runnerClaimText.MatchString(name) {
+		return ""
+	}
+	runes := []rune(strings.Join(strings.Fields(name), " "))
+	return string(runes[:min(len(runes), 64)])
 }

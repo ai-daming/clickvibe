@@ -191,7 +191,7 @@ func (s *Server) armCIApprovalWait(ctx context.Context, pr p.Project, i p.Issue,
 }
 
 func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *decision, kind, reason string, proof writeProof, retryAt time.Time, fault, approval bool) error {
-	now := s.now()
+	now := s.now().UTC()
 	w := d.Wait
 	switch {
 	case w == nil, w.Progress:
@@ -225,7 +225,7 @@ func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *d
 		return s.pauseWait(ctx, pr, i, d, w)
 	}
 	if !retryAt.IsZero() && retryAt.After(now) && retryAt.Sub(now) <= maxExplicitWaitWindow {
-		next := retryAt.Add(retryAtBuffer)
+		next := retryAt.Add(retryAtBuffer).UTC()
 		if next.Sub(w.First) > maxExplicitWaitWindow+time.Minute {
 			return s.pauseWait(ctx, pr, i, d, w)
 		}
