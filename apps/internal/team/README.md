@@ -181,7 +181,13 @@ definition (`reviewer_default.md` by default; a bound specialist replaces it
 wholesale) — the tools and records above never prescribe a review method.
 
 A finding carries a severity — `blocker` (must be resolved before approval),
-`suggestion` (non-blocking), `gap` (cannot be judged for missing evidence),
+`suggestion` (non-blocking), `gap` (missing evidence that the current Runner or an
+authorized environment could supply; verification depending on production
+permissions, real devices, unconfigured external credentials or observation
+only after deployment is post-deployment verification and residual risk, not a
+blocking gap when equivalent in-environment verification is sufficient unless
+the user explicitly required pre-merge real-device testing in a usable
+environment),
 `reset` (a systemic defect: the same business rule failing across entry
 points, where patching the current case is not the fix) — a
 title, an optional detail, and, when re-judging, a `status` and the `basis`
@@ -269,7 +275,14 @@ only if the original text is longer.
 ### Issue comments
 
 The Lead reads Issue comments before each turn. Use `cv_comment` to share progress
-or `cv_needs_input` to ask a question and wait. The Team keeps its claim and
+or `cv_needs_input` to ask a question and wait. Both use plain business language
+a non-engineer can act on: no internal review IDs (such as F3/F6), commit SHAs
+or low-level infrastructure terms as a prerequisite for understanding, and no
+default request for a real-device acceptance environment or test endpoints.
+`cv_needs_input` converges into 1–3 actionable options with a recommendation and
+risk/trade-off notes; when an external environment limitation genuinely needs a
+human decision it includes the option to ship on existing automated verification
+and verify after deployment. The Team keeps its claim and
 workspace, including during a Runner upgrade. While waiting it reads the Issue
 every 10 seconds without running a model. A new or edited user comment wakes
 the Lead, and so does an edit of the Issue itself on the platform. Before
