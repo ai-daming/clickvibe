@@ -260,7 +260,11 @@ func TestRunDefaultJournalPersistsLaunchFragments(t *testing.T) {
 		if err := json.Unmarshal(b, &meta); err != nil {
 			t.Fatal(err)
 		}
-		if meta.Outcome != LaunchOK || meta.Member != "lead" || meta.NativeSource == "" {
+		// The completed record's persisted metadata is its archive form:
+		// the private CLI state dir was a recovery fact while the spool was
+		// open, and an ended record never harvests from it — the native
+		// session files above are already in the spool.
+		if meta.Outcome != LaunchOK || meta.Member != "lead" || meta.NativeSource != "" {
 			t.Fatalf("completed meta wrong: %+v", meta)
 		}
 	}

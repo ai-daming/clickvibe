@@ -90,6 +90,30 @@ func dirName(id LaunchIdent) string {
 	return name
 }
 
+// evidenceDirName is the spool directory name of one shared evidence
+// record: derived from the producer kind and the existing dispatch
+// identity, exactly as dirName derives a launch's, with the "evd-"
+// prefix and a sequence instead of a launch/attempt pair. The run
+// instance scopes the name for the same reason dirName does: a resumption
+// must never write into a dead run's spool.
+func evidenceDirName(id EvidenceIdent) string {
+	name := "evd-" + id.Kind + "-" + id.Member + "-d" + strconv.Itoa(id.Deleg) +
+		"-s" + strconv.Itoa(id.Seq)
+	if id.Inst != "" {
+		name = id.Inst + "-" + name
+	}
+	return name
+}
+
+// spoolName names a spool directory from its persisted summary, so note
+// lines during recovery quote the name the bytes actually live under.
+func spoolName(m protocol.JournalSummary) string {
+	if m.Kind == "" {
+		return dirName(metaIdent(m))
+	}
+	return evidenceDirName(evidenceIdentFromMeta(m))
+}
+
 // journalEventID is the pre-allocated, deterministic event ID of one
 // journal event from one launch: derived from the existing dispatch
 // identity and the spool-relative name, so a replayed handoff or summary
@@ -99,12 +123,34 @@ func dirName(id LaunchIdent) string {
 // its own IDs, while a recovery that reads a dead run's persisted metadata
 // re-derives exactly that dead run's IDs.
 func journalEventID(id LaunchIdent, rel string) string {
+	return evidenceEventID("", id, rel)
+}
+
+// evidenceEventID derives the standing event ID of one journal event from
+// its producer kind, the dispatch identity and the spool-relative name. A
+// launch (kind "") hashes exactly the identity fields it always hashed,
+// so every standing ID already in flight stays byte-identical; an evidence
+// kind joins the hash, so two producers of the same member and sequence
+// never collide.
+func evidenceEventID(kind string, id LaunchIdent, rel string) string {
+	fields := []string{id.Session, id.Inst, id.Member,
+		strconv.Itoa(id.Deleg), strconv.Itoa(id.Launch), strconv.Itoa(id.Attempt), rel}
+	if kind != "" {
+		fields = append([]string{kind}, fields...)
+	}
 	h := sha256.New()
-	for _, s := range []string{id.Session, id.Inst, id.Member, strconv.Itoa(id.Deleg), strconv.Itoa(id.Launch), strconv.Itoa(id.Attempt), rel} {
+	for _, s := range fields {
 		h.Write([]byte(s))
 		h.Write([]byte{0})
 	}
 	return "jrnl-" + hex.EncodeToString(h.Sum(nil))[:24]
+}
+
+// evidenceIdentFromMeta reads an evidence record's persisted summary back
+// into the EvidenceIdent its deterministic IDs and directory derive from.
+func evidenceIdentFromMeta(m protocol.JournalSummary) EvidenceIdent {
+	return EvidenceIdent{Kind: m.Kind, Session: m.Session, Inst: m.Instance,
+		Member: m.Member, Role: m.Role, Deleg: m.Delegation, Seq: m.Launch}
 }
 
 // metaIdent reads a recovered record's identity back into the LaunchIdent
@@ -271,8 +317,13 @@ func (j *durableJournal) Record(rec LaunchRecord) {
 	// valid self-digest, and a stale self-entry would make a recovery that
 	// re-logs the persisted metadata publish a different body under the
 	// same standing event ID.
+	// The persisted copy is the archive-boundary form from birth: meta.json
+	// is handed off to the original store with the rest of the record, so
+	// its Cause and gaps meet the same scrub every producer shares and its
+	// NativeSource is dropped — the private CLI state dir was already
+	// consumed by a recovery that needed it while the spool was open.
 	meta := j.meta(rec, withoutSelf(spoolFileEntries(dir)), gaps)
-	mb, err := json.Marshal(meta)
+	mb, err := json.Marshal(j.core().archiveMeta(meta))
 	if err == nil {
 		_, err = writeSpoolFile(dir, protocol.JournalMetaName, mb)
 	}
@@ -287,7 +338,7 @@ func (j *durableJournal) Record(rec LaunchRecord) {
 	// body lists everything but itself (no self-reference in JSON).
 	files := spoolFileEntries(dir)
 	j.summarize(ctx, rec, files, gaps)
-	if err := j.handoff(ctx, dir, files, rec.Ident, rec.Role); err != nil {
+	if err := j.handoff(ctx, dir, files, rec.Ident, rec.Role, ""); err != nil {
 		// The spool stays behind — unarchived — so the sweep keeps the
 		// claim and a resumption re-attempts exactly what is missing.
 		j.t.note(rec.Ident.Member, "Journal handoff for launch "+dirName(rec.Ident)+" not confirmed; the spool is kept: "+j.redactClaim(protocol.Diagnostic(err.Error())))
@@ -343,9 +394,11 @@ func journalArchivedMode(dir string) string {
 }
 
 // meta builds the bounded metadata record for one launch. NativeSource is
-// written only here — into the spool's local meta.json, which recovery
-// reads to salvage from a surviving source; outbound events strip it
-// (logMeta), because the claim-scoped path is never a server fact.
+// a local recovery fact: writePartialMeta persists it into the spool's
+// open meta.json so recovery can salvage from a surviving source; the
+// persisted end-of-record copy (archiveMeta) and the outbound events
+// (logMeta) strip it, because the private CLI state dir and any
+// claim-scoped path are never archived or server facts.
 func (j *durableJournal) meta(rec LaunchRecord, files []protocol.JournalEntry, gaps []string) protocol.JournalSummary {
 	return protocol.JournalSummary{
 		Version:      1,
@@ -386,8 +439,8 @@ func (j *durableJournal) redactClaim(text string) string {
 }
 
 // handoff and logMeta run on the shared engine, exactly as recovery does.
-func (j *durableJournal) handoff(ctx context.Context, dir string, files []protocol.JournalEntry, ident LaunchIdent, role string) error {
-	return j.core().handoff(ctx, dir, files, ident, role)
+func (j *durableJournal) handoff(ctx context.Context, dir string, files []protocol.JournalEntry, ident LaunchIdent, role, kind string) error {
+	return j.core().handoff(ctx, dir, files, ident, role, kind)
 }
 
 func (j *durableJournal) logMeta(ctx context.Context, m protocol.JournalSummary) {

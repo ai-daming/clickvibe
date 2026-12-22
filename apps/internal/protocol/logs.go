@@ -387,12 +387,61 @@ type LogOriginalRef struct {
 	Path    string `json:"path,omitempty"`
 }
 
+// LogJournal is the additive, read-only projection of one journal
+// summary event's bounded body (#642). It carries the summary's
+// associations and explicit gaps verbatim, never inferred, and resolves
+// every file in its Files list against the log index and the issue's
+// published original store. An empty Kind names a CLI launch; a producer
+// kind names shared evidence (lifecycle, message, tool, check, scene).
+//
+// A file's Status is "online" only when the issue's log index carries an
+// original event for the digest and the published manifest and every
+// segment are present and regular; "missing" when either is absent and
+// "corrupt" when the manifest or an entry is invalid. DownloadURL is set
+// only for an online original, so a missing or damaged original is an
+// explicit state
+// rather than a broken link. Interruption is read from the structured
+// Outcome ("interrupted") and Gaps, never from prose in a diagnostic.
+type LogJournal struct {
+	Version    int              `json:"version,omitempty"`
+	Kind       string           `json:"kind,omitempty"`
+	Session    string           `json:"session,omitempty"`
+	Member     string           `json:"member,omitempty"`
+	Role       string           `json:"role,omitempty"`
+	Delegation int              `json:"delegation,omitempty"`
+	Instance   string           `json:"instance,omitempty"`
+	Launch     int              `json:"launch,omitempty"`
+	Attempt    int              `json:"attempt,omitempty"`
+	CLI        string           `json:"cli,omitempty"`
+	Model      string           `json:"model,omitempty"`
+	ArgvKey    string           `json:"argv_key,omitempty"`
+	StartedAt  string           `json:"started_at,omitempty"`
+	EndedAt    string           `json:"ended_at,omitempty"`
+	Outcome    string           `json:"outcome,omitempty"`
+	Cause      string           `json:"cause,omitempty"`
+	Gaps       []string         `json:"gaps,omitempty"`
+	Files      []LogJournalFile `json:"files,omitempty"`
+}
+
+// LogJournalFile is one file a journal summary lists, with the resolved
+// availability of its content-addressed original.
+type LogJournalFile struct {
+	Rel         string `json:"rel"`
+	Digest      string `json:"digest"`
+	Size        int64  `json:"size,omitempty"`
+	Status      string `json:"status"` // online, missing or corrupt
+	DownloadURL string `json:"download_url,omitempty"`
+}
+
 // LogOriginal is one expanded event: the full authoritative body, where
 // it came from, and the published attachments it directly references.
+// Journal is the additive structured projection of a journal summary
+// event (nil for every other kind and for list rows).
 type LogOriginal struct {
 	Event       Event           `json:"event"`
 	Origin      LogOrigin       `json:"origin"`
 	Attachments []LogAttachment `json:"attachments,omitempty"`
+	Journal     *LogJournal     `json:"journal,omitempty"`
 }
 
 // LogOriginalStream is one fully verified original ready to stream.

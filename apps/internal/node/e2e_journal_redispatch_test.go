@@ -90,7 +90,7 @@ func TestE2EJournalRedispatchHandsOffOldClaimSpools(t *testing.T) {
 	// mid-stream. The dead claim keeps its open spool and the private CLI
 	// state directory the fixture wrote its native session files into. ----
 	os.Remove(gate)
-	launchCmd := launchRedispatchChild(t, childEnv(oldClaimDir, "CV_E2E_CHILD=launch",
+	launchCmd := launchRedispatchChild(t, childEnv(oldClaimDir, "E2E_CHILD=launch",
 		"CV_E2E_EVENTS="+filepath.Join(root, "events-old.jsonl")))
 	var sp string
 	var meta p.JournalSummary
@@ -150,7 +150,7 @@ func TestE2EJournalRedispatchHandsOffOldClaimSpools(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventsNew := filepath.Join(root, "events-new.jsonl")
-	runChild(t, childEnv(newClaimDir, "CV_E2E_CHILD=recover", "CV_E2E_EVENTS="+eventsNew))
+	runChild(t, childEnv(newClaimDir, "E2E_CHILD=recover", "CV_E2E_EVENTS="+eventsNew))
 	newEvents := readEvents(t, eventsNew)
 	newSummaries := 0
 	for _, e := range newEvents {

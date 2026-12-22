@@ -764,7 +764,8 @@ func checkCommand(argv []string) string {
 	return oneLine(redactSecrets(strings.Join(argv, " ")))
 }
 
-func (t *team) checks(ctx context.Context, wt string) error {
+func (t *team) checks(ctx context.Context, wt, phase string) error {
+	journal := t.evidenceJournalOf()
 	var passed []string
 	for i, argv := range t.job.Project.Checks {
 		desc := fmt.Sprintf("check %d (%s)", i, checkCommand(argv))
@@ -774,7 +775,14 @@ func (t *team) checks(ctx context.Context, wt string) error {
 			timeout = time.Duration(t.models.TimeoutSeconds) * time.Second
 		}
 		cctx, cancel := context.WithTimeout(ctx, timeout)
-		output, err := t.runCheck(cctx, argv, wt)
+		// The formal check entry (#642): one attributable evidence record per
+		// configured check, real phase and pinned baseline. Checks run with no
+		// member binding — Worker IDs cannot contain '@', and no reviewer or
+		// Lead identity is inferred here. Capture is fail-open: without a
+		// journal (WithLaunchJournal(nil)) the run is exactly the old path.
+		ident := EvidenceIdent{Kind: EvidenceCheck, Session: t.session, Member: "@checks",
+			Role: "system", Deleg: 0, Seq: t.nextCheckEvidenceSeq("@checks"), Inst: t.evidenceInstance()}
+		output, err := t.runCheckEvidence(cctx, argv, wt, journal, ident, checkEvidenceRun{Index: i, Phase: phase, Baseline: t.base})
 		if cctx.Err() != nil {
 			err = cctx.Err()
 		}
@@ -878,6 +886,13 @@ func (t *team) publish(ctx context.Context, base, cand string, rec protocol.Revi
 // Native observations describe the checkout at command start. A subsequent
 // commit cannot retroactively establish which files the command exercised.
 func (s *toolSession) observeCommand(command, stage, output string) bool {
+	return s.observeCommandSnap(command, stage, output, nil)
+}
+
+// observeCommandSnap is observeCommand with an already-taken checkout
+// snapshot: the native tool path needs the same snapshot for its evidence
+// record, so it is taken once and shared instead of running git twice.
+func (s *toolSession) observeCommandSnap(command, stage, output string, snap *nativeCheckoutSnapshot) bool {
 	m, t := s.me, s.team
 	switch stage {
 	case "started", "completed", "failed":
@@ -893,24 +908,28 @@ func (s *toolSession) observeCommand(command, stage, output string) bool {
 		// The tick snapshot names this command by its recognized head, for
 		// native commands and cv_exec alike; arguments never travel.
 		s.setActivity(protocol.CommandActivity(command))
-		head, err := privateGit(s.ctx, m.wt, "", "rev-parse", "HEAD")
-		head = strings.TrimSpace(head)
-		if err != nil || head == "" {
+		if snap == nil {
+			taken := nativeCheckoutObservation(s.ctx, m.wt)
+			snap = &taken
+		}
+		head := snap.Head
+		if head == "" {
 			head = "unknown"
 		}
-		status, err := privateGit(s.ctx, m.wt, "", "status", "--porcelain")
-		if err != nil {
+		if snap.StatusErr != "" {
 			head += " (status unknown)"
-		} else if status != "" {
+		} else if snap.Status != "" {
 			head += " (dirty)"
 		}
-		line = fmt.Sprintf("started in %s at %s: %s", m.wt, head, command)
+		// The execution directory is recorded claim-relative so the
+		// credential-bearing claim path never travels outbound.
+		line = fmt.Sprintf("started in %s at %s: %s", t.nativeToolWorktreeLabel(m.wt), head, command)
 	case "completed", "failed":
 		line = fmt.Sprintf("%s %s — %s", stage, command, output)
 	default:
 		return false
 	}
-	line = oneLine(redactSecrets(line))
+	line = oneLine(redactSecrets(t.nativeToolScrubClaimPath(line)))
 	t.mu.Lock()
 	m.progress = append(m.progress, line)
 	if len(m.progress) > 6 {

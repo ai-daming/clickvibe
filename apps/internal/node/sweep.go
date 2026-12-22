@@ -301,6 +301,16 @@ func sweepRuntimeFacts(c Config, now time.Time, note func(string), remove func(s
 			noteFail(dir, label, "%s", err)
 			continue
 		}
+		// The claim is dead, its stray sessions reaped: before anything else
+		// touches the workspace, salvage every member worktree's failure
+		// scene — the recoverable uncommitted diff, the worktree HEAD and
+		// the session records — into the claim's own journal root. The
+		// journal handoff below then carries them to the recorded artifact
+		// store, so the facts stay queryable after the workspace is gone;
+		// a claim whose store is not recorded keeps everything instead.
+		team.PreserveClaimScenes(dir, func(text string) {
+			note(sweepNote(dir, label, "%s", text))
+		})
 		// Unarchived pending events outlive the team: the drain owns them,
 		// and a restart or an upload failure must not lose spooled log
 		// events to the sweep. The directory listing decides, so an I/O

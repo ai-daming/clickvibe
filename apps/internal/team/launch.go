@@ -138,6 +138,19 @@ func sessionlessFlag(argv []string) string {
 	return nativeSessionlessFlag(argv)
 }
 
+// launchRef is the member-scoped association a native tool report carries
+// to the actual CLI launch that hosted it. It reuses the launch journal's
+// identity fields (per-member launch sequence, attempt, CLI, model label
+// and secret-safe argv key) — never the raw argv or any credential.
+type launchRef struct {
+	Seq     int
+	Attempt int
+	CLI     string
+	Model   string
+	ArgvKey string
+	Wrapper string
+}
+
 // launchSpan accumulates one launch between start and finish. It exists
 // even without a journal so the hot path stays nil-safe and cheap: the
 // raw capture buffers are allocated only when a journal is attached.
@@ -211,6 +224,13 @@ func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDi
 		span.cli = filepath.Base(argv[0])
 	}
 	span.model = modelLabel(argv)
+	// Keep the latest actual launch facts on the member so later native tool
+	// evidence can correlate each call to the CLI launch hosting it.
+	wrapper := ""
+	if len(argv) > 0 {
+		wrapper = filepath.Base(argv[0])
+	}
+	m.lastLaunch = launchRef{Seq: m.launchSeq, Attempt: attempt, CLI: span.cli, Model: span.model, ArgvKey: span.argvKey, Wrapper: wrapper}
 	flag := sessionlessFlag(argv)
 	if t.launch != nil {
 		if dj, ok := t.launch.(interface{ journalInstance() string }); ok {
