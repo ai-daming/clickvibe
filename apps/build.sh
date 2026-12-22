@@ -3,6 +3,21 @@ set -eu
 cd "$(dirname "$0")"
 dest=${1:-./dist}
 mkdir -p "$dest"
+# Build the Web Console frontend first: the server embeds web/embed/dist
+# via //go:embed, so the binaries below always ship the freshly built
+# React app. A pure `go test` without this step still compiles because the
+# embed package keeps a tracked minimal fallback page.
+# Set CV_SKIP_WEB_BUILD=1 only when the frontend was already built in the
+# same run (CI pre-builds it before the parallel Go checks start): Vite
+# empties embed/dist while rebuilding, which would race a concurrent Go
+# compile of the embed package.
+if [ "${CV_SKIP_WEB_BUILD-}" != 1 ]; then
+  (
+    cd web
+    npm ci --no-fund --no-audit
+    npm run build
+  )
+fi
 # One authoritative version per build, shared by all binaries and shown in
 # the Web Console footer (see internal/buildinfo).
 version=$(git describe --tags --always --dirty 2>/dev/null || echo dev)

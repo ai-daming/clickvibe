@@ -1,0 +1,5 @@
+node_modules/
+embed/dist/*
+!embed/dist/index.html
+embed/dist/
+tsconfig.tsbuildinfo
