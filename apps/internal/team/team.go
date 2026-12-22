@@ -222,10 +222,18 @@ type team struct {
 	wake   chan struct{}
 	active int
 
-	guard     guard               // resolved unattended-run hard-stop thresholds, set once at run start
-	budget    timeBudget          // active-work clock; paused while the job waits for a human answer
-	halt      *haltReason         // the fired breaker, set once under mu and never cleared
-	extWait   *extSignal          // the fired transient model-service signal, set once under mu and never cleared
+	guard   guard       // resolved unattended-run hard-stop thresholds, set once at run start
+	budget  timeBudget  // active-work clock; paused while the job waits for a human answer
+	halt    *haltReason // the fired breaker, set once under mu and never cleared
+	extWait *extSignal  // the fired transient model-service signal, set once under mu and never cleared
+
+	// Bounded in-place short backoff for transient comment reads (#687).
+	// Defaults come from commentRetryAttempts / defaultCommentRetryBackoff;
+	// tests shrink them. Nil fields always fall back to the defaults.
+	commentRetryAttempts int
+	commentRetryBackoff  func(attempt int) time.Duration
+	commentRetryWindow   time.Duration
+
 	cooldowns *modelCooldownStore // shared per-model cooldown across runs
 	idleWaits int                 // consecutive Lead cv_wait calls with no active workers (Lead goroutine only)
 
@@ -743,7 +751,7 @@ func freshUser(cs []protocol.Comment, seen map[string]string) bool {
 // critical section that refreshes the shared transcript. The user text is
 // never duplicated into the inbox — the transcript already carries it.
 func (t *team) absorbComments(ctx context.Context) error {
-	cs, err := t.sink.Comments(ctx)
+	cs, err := t.readCommentsBounded(ctx)
 	if err != nil {
 		if protocol.IsTransient(err) {
 			t.markExtReadWait(err)
@@ -778,7 +786,7 @@ func (t *team) absorbComments(ctx context.Context) error {
 // once (under t.mu) so a Lead question followed by a review still sees the
 // current summary at delivery time.
 func (t *team) humanUpdated(ctx context.Context) (bool, error) {
-	cs, err := t.sink.Comments(ctx)
+	cs, err := t.readCommentsBounded(ctx)
 	if err != nil {
 		if protocol.IsTransient(err) {
 			t.markExtReadWait(err)
@@ -799,8 +807,10 @@ func (t *team) humanUpdated(ctx context.Context) (bool, error) {
 // working directly on the tracker instead of the thread). The first read is
 // immediate, so a reply posted right after the question never incurs a wait.
 // It returns "reply" or "issue" for what ended the wait. Transient read
-// failures are tolerated indefinitely; only the first consecutive failure
-// is noted (sanitized) per channel. A successful read resets the note.
+// failures retry in place first (the bounded short backoff of
+// readCommentsBounded); once that window is exhausted the typed signal
+// ends the human wait at once, with only the first consecutive failure
+// noted (sanitized) per channel. A successful read resets the note.
 // Context cancellation or a canceled channel returns immediately.
 func (t *team) awaitReply(ctx context.Context) (string, error) {
 	// The wait for a human answer is not active work: hold the run budget
@@ -812,7 +822,7 @@ func (t *team) awaitReply(ctx context.Context) (string, error) {
 	noted := false
 	issueNoted := false
 	for {
-		cs, err := t.sink.Comments(ctx)
+		cs, err := t.readCommentsBounded(ctx)
 		if err != nil {
 			if protocol.IsTransient(err) {
 				// The Server's own transient signal ends the human wait at
@@ -1104,7 +1114,9 @@ func (t *team) finishWorker(ctx context.Context, r *workResult) {
 // inbox message ends it (all=false); no active worker session ends it. While
 // waiting it polls the comment channel every commentPoll; only a new or
 // edited user comment ends the wait early with true (left undigested). A
-// transient read failure is logged (sanitized) and the wait continues. Stale
+// transient read failure retries in place first (readCommentsBounded's
+// bounded short backoff) and, once that window is exhausted, is logged
+// (sanitized) as the typed signal that ends the run's wait. Stale
 // wakeups are tolerated: the predicate is rechecked under the mutex.
 func (t *team) waitWorkers(ctx context.Context, all bool) bool {
 	ticker := time.NewTicker(commentPoll)
@@ -1122,7 +1134,7 @@ func (t *team) waitWorkers(ctx context.Context, all bool) bool {
 		case <-ctx.Done():
 			return true
 		case <-ticker.C:
-			cs, err := t.sink.Comments(ctx)
+			cs, err := t.readCommentsBounded(ctx)
 			if err != nil {
 				if protocol.IsTransient(err) {
 					// The Server's own transient signal ends the worker wait:

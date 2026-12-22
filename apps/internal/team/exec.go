@@ -407,6 +407,21 @@ func (t *team) logEvent(ctx context.Context, ev protocol.Event) error {
 	return err
 }
 
+// logBestEffort writes one diagnostic event without binding the run's
+// health to the write outcome: unlike logEvent, a failed write neither
+// sets t.logErr nor ends the run. Use it only for observations that must
+// never turn an already-recovered situation into a failure — e.g. the
+// in-place transient retry notes, where a diagnostic outage must not kill
+// a Team the retry just saved.
+func (t *team) logBestEffort(ctx context.Context, agent, role, kind, to, text string) {
+	ev := protocol.Event{ID: t.newEventID(), Agent: agent, Role: role, Kind: kind, To: to, Text: text}
+	t.mu.Lock()
+	ev.Time = time.Now().UTC().Format(time.RFC3339Nano)
+	ev.Session = t.session
+	t.mu.Unlock()
+	_ = t.sink.Log(ctx, ev)
+}
+
 // newEventID allocates the next unique event ID under the team lock, so
 // a publish can bind its pending protection to an ID before its event
 // exists.
