@@ -71,11 +71,37 @@
       typeof c.state === 'string' && Object.hasOwn(states, c.state) &&
       (c.at === undefined || isDate(c.at));
   }
+  // 审计保全缺口：服务端只投影已脱敏、有界的事实；字段类型必须严格合法。
+  function validAuditGap(g) {
+    if (!g || typeof g !== 'object' || Array.isArray(g)) return false;
+    if (typeof g.scope !== 'string' || typeof g.reason !== 'string') return false;
+    if (g.event_id !== undefined && typeof g.event_id !== 'string') return false;
+    if (g.preserved_at !== undefined && !isDate(g.preserved_at)) return false;
+    if (g.at !== undefined && !isDate(g.at)) return false;
+    return true;
+  }
+  function validAuditPreservation(a) {
+    if (!a || typeof a !== 'object' || Array.isArray(a)) return false;
+    if (!isCount(a.pending) || typeof a.complete !== 'boolean') return false;
+    if (a.gaps !== undefined) {
+      if (!Array.isArray(a.gaps)) return false;
+      for (var i = 0; i < a.gaps.length; i++) {
+        if (!validAuditGap(a.gaps[i])) return false;
+      }
+    }
+    if (a.truncated !== undefined && typeof a.truncated !== 'boolean') return false;
+    if (a.unpreserved !== undefined && !isCount(a.unpreserved)) return false;
+    if (a.last_unpreserved !== undefined && !validAuditGap(a.last_unpreserved)) return false;
+    if (a.diagnostic !== undefined && typeof a.diagnostic !== 'string') return false;
+    return true;
+  }
   function validStatus(d) {
     if (!d || typeof d !== 'object' || Array.isArray(d)) return false;
     if (!Array.isArray(d.runners) || !Array.isArray(d.teams) || !Array.isArray(d.projects)) return false;
     if (!d.channels || typeof d.channels !== 'object' || Array.isArray(d.channels) ||
         !isChan(d.channels.intake, INTAKE_NAMES) || !isChan(d.channels.feishu, FEISHU_NAMES)) return false;
+    // 顶层 audit_preservation 是可选扩展：旧版服务端缺字段时保持既有渲染。
+    if (d.audit_preservation !== undefined && !validAuditPreservation(d.audit_preservation)) return false;
     var i, j, r, tm, p, q;
     for (i = 0; i < d.runners.length; i++) {
       r = d.runners[i];
@@ -271,12 +297,58 @@
     root.appendChild(channelRow('飞书', channels.feishu, FEISHU_NAMES, '最近状态时间'));
   }
 
+  function auditGapRow(g) {
+    var row = el('div', 'q-row audit-gap');
+    row.appendChild(el('span', 'q-pos', g.scope === '*' ? '未路由（*）' : g.scope));
+    if (g.event_id) row.appendChild(mono(g.event_id));
+    var at = g.preserved_at || g.at;
+    if (at) row.appendChild(el('span', 'q-drift', (g.preserved_at ? '保全时间：' : '时间：') + fmtTime(at)));
+    row.appendChild(el('span', 'q-note', '原因：' + g.reason));
+    return row;
+  }
+
+  function renderAuditPreservation(a, root) {
+    if (a === undefined) return;
+    root.appendChild(el('h2', '', '审计留证'));
+    var box = el('div', 'audit-preservation');
+    var pending = a.pending || 0;
+    var unpreserved = a.unpreserved || 0;
+    var diag = typeof a.diagnostic === 'string' ? a.diagnostic : '';
+    if (a.complete && pending === 0 && unpreserved === 0 && !diag) {
+      box.appendChild(el('div', 'emptyline', '审计留证完整：没有待补或无法保全的事实。'));
+      root.appendChild(box);
+      return;
+    }
+    if (pending > 0) {
+      box.appendChild(el('div', 'warnline',
+        '审计待补 ' + pending + ' 条：事实已保全，归档恢复后自动补齐，不重做外部动作。'));
+      var gaps = Array.isArray(a.gaps) ? a.gaps : [];
+      gaps.forEach(function (g) { box.appendChild(auditGapRow(g)); });
+      if (a.truncated) {
+        box.appendChild(el('div', 'q-note', '待补记录超过显示上限，仅列出前 ' + gaps.length + ' 条。'));
+      }
+    }
+    if (unpreserved > 0 || a.last_unpreserved) {
+      var u = a.last_unpreserved;
+      var count = unpreserved > 0 ? unpreserved : 1;
+      box.appendChild(el('div', 'warnline',
+        '审计无法保全 ' + count + ' 条：事实未落盘，进程重启后无法重建，请查看诊断。'));
+      if (u) box.appendChild(auditGapRow(u));
+    }
+    if (diag) box.appendChild(el('div', 'warnline', '审计保全状态异常：' + diag));
+    if (pending === 0 && unpreserved === 0 && !diag && !a.complete) {
+      box.appendChild(el('div', 'warnline', '审计留证状态未完整确认。'));
+    }
+    root.appendChild(box);
+  }
+
   function render(d) {
     body.textContent = '';
     body.appendChild(el('div', 'status-summary', summaryLine(d.runners)));
     renderRunners(d.runners, d.teams, body);
     renderProjects(d.projects, body);
     renderChannels(d.channels, body);
+    renderAuditPreservation(d.audit_preservation, body);
   }
 
   /* ---- 横幅与失败处理：文案固定，绝不携带响应原文 ---- */
