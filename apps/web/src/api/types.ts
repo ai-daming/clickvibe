@@ -348,11 +348,14 @@ export interface StorageTrendPoint {
   at: string
   total_bytes: number
   admin_bytes: number
-  build_cache_bytes: number
-  disk_used_pct: number
-  inode_used_pct: number
+  // 数值字段可为 null：当对应 state 为 unknown/missing 时，实测值未知，
+  // 绝不伪造 0（旧后端无 state 字段时总为实测数值）。
+  build_cache_bytes: number | null
+  disk_used_pct: number | null
+  inode_used_pct: number | null
   disk_state?: string
   cache_state?: string
+  inode_state?: string
   total_state?: string
 }
 
