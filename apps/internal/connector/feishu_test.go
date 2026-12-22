@@ -26,9 +26,19 @@ type fsReplyReq struct {
 	text   string
 }
 
+type fsDMReq struct {
+	receiveID string
+	uuid      string
+	kind      string
+	text      string
+	imageKey  string
+	fileKey   string
+}
+
 type fakeFeishu struct {
 	mu          sync.Mutex
 	replies     chan fsReplyReq
+	dms         []fsDMReq
 	roots       chan fsRootReq
 	reacts      chan string // message ids that received an emoji reaction
 	failReply   bool
@@ -115,6 +125,32 @@ func (f *fakeFeishu) server(t *testing.T) *httptest.Server {
 		fmt.Fprint(w, `{"code":0,"tenant_access_token":"tok-fs-test","expire":3600}`)
 	})
 	mux.HandleFunc("POST /open-apis/im/v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("receive_id_type") == "open_id" {
+			var req struct {
+				ReceiveID string `json:"receive_id"`
+				UUID      string `json:"uuid"`
+				MsgType   string `json:"msg_type"`
+				Content   string `json:"content"`
+			}
+			raw, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+			if err := json.Unmarshal(raw, &req); err != nil {
+				t.Errorf("open_id envelope: %v", err)
+			}
+			var obj struct {
+				Text     string `json:"text"`
+				ImageKey string `json:"image_key"`
+				FileKey  string `json:"file_key"`
+			}
+			_ = json.Unmarshal([]byte(req.Content), &obj)
+			f.mu.Lock()
+			f.dms = append(f.dms, fsDMReq{receiveID: req.ReceiveID, uuid: req.UUID, kind: req.MsgType,
+				text: obj.Text, imageKey: obj.ImageKey, fileKey: obj.FileKey})
+			n := len(f.dms)
+			f.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"code":0,"data":{"message_id":"om_dm_%d"}}`, n)
+			return
+		}
 		if r.URL.Query().Get("receive_id_type") != "chat_id" {
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -1074,4 +1110,18 @@ func (f *fakeFeishu) uploadedCount(name string) int {
 		}
 	}
 	return n
+}
+
+// dmSnapshot returns a copy of all private open_id direct messages.
+func (f *fakeFeishu) dmSnapshot() []fsDMReq {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]fsDMReq(nil), f.dms...)
+}
+
+// uploadsSnapshot returns a copy of all media uploads.
+func (f *fakeFeishu) uploadsSnapshot() []fsUploadRec {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]fsUploadRec(nil), f.uploads...)
 }

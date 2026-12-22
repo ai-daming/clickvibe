@@ -57,6 +57,10 @@ type session struct {
 	desk     p.Desk
 	create   func(context.Context, string, string, string) (p.Issue, error)
 	material func(string) ([]byte, error)
+	// archiveToken/archiveScope are the trusted original conversation
+	// binding of this round, set by the Connector; never supplied by Intake.
+	archiveToken string
+	archiveScope *p.IntakeScope
 
 	snapOnce sync.Once
 	snap     p.Source
@@ -80,6 +84,12 @@ type Registry struct {
 	token    string
 	mu       sync.RWMutex
 	sessions map[string]*session
+	// Private intake archive (#641): the shared Server archive store plus a
+	// durable resolver from a conversation's persisted archive token to its
+	// trusted original scope. The authenticating CV_INTAKE_TOKEN is shared by
+	// Server and Intake; the scope is never taken from the request body.
+	archive         p.IntakeArchive
+	archiveResolver func(string) (p.IntakeScope, bool)
 }
 
 // NewRegistry returns a registry protected by token. An empty token is disabled.
@@ -93,16 +103,32 @@ func NewRegistry(token string) *Registry {
 // Register adds one project-scoped session and returns its scope plus a
 // release function that invalidates the scope immediately.
 func (r *Registry) Register(project string, desk p.Desk, create func(context.Context, string, string, string) (p.Issue, error), material func(string) ([]byte, error)) (string, func()) {
+	return r.RegisterScoped(project, desk, create, material, "", nil)
+}
+
+// RegisterScoped is Register with the round's trusted original-conversation
+// archive binding. Callers outside Connector use Register; the archive
+// binding is what lets the archive endpoints attribute Intake-written calls
+// and original bytes to exactly one private conversation while the round is
+// active (the durable archive token covers resends after a restart too).
+func (r *Registry) RegisterScoped(project string, desk p.Desk, create func(context.Context, string, string, string) (p.Issue, error), material func(string) ([]byte, error), archiveToken string, archiveScope *p.IntakeScope) (string, func()) {
 	if r == nil || desk == nil || project == "" {
 		return "", func() {}
 	}
 	scope := rand.Text()
+	var bound *p.IntakeScope
+	if archiveScope != nil && archiveScope.Valid() == nil {
+		copy := *archiveScope
+		bound = &copy
+	}
 	r.mu.Lock()
 	r.sessions[scope] = &session{
-		project:  project,
-		desk:     desk,
-		create:   create,
-		material: material,
+		project:      project,
+		desk:         desk,
+		create:       create,
+		material:     material,
+		archiveToken: archiveToken,
+		archiveScope: bound,
 	}
 	r.mu.Unlock()
 	return scope, func() {
@@ -110,6 +136,21 @@ func (r *Registry) Register(project string, desk p.Desk, create func(context.Con
 		delete(r.sessions, scope)
 		r.mu.Unlock()
 	}
+}
+
+// BindArchive configures the shared private archive store and the durable
+// resolver from a persisted conversation archive token to its trusted
+// original scope. It must be set before the archive endpoints are used;
+// without it the archive routes answer 403 and no self-reported scope is
+// ever accepted.
+func (r *Registry) BindArchive(store p.IntakeArchive, resolver func(string) (p.IntakeScope, bool)) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.archive = store
+	r.archiveResolver = resolver
+	r.mu.Unlock()
 }
 
 func writeErr(w http.ResponseWriter, code int) {
@@ -154,6 +195,14 @@ func (r *Registry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	tok, ok := strings.CutPrefix(req.Header.Get("Authorization"), authHeader)
 	if r == nil || r.token == "" || !ok || !constTimeEqual(tok, r.token) {
 		writeErr(w, http.StatusUnauthorized)
+		return
+	}
+
+	// Archive writes/reads use the shared private archive contract and
+	// resolve their trusted conversation scope without trusting the request
+	// body. They are dispatched before the ordinary callback body decoding.
+	if rest == "archive" || strings.HasPrefix(rest, "archive/") {
+		r.serveArchive(w, req, rest)
 		return
 	}
 

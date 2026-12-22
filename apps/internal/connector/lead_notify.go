@@ -640,9 +640,9 @@ func (e *Engine) notifyWeb(it protocol.Item, c protocol.Comment) {
 				}
 			}
 		}
-		conv.Messages = append(conv.Messages, message{Role: "server", Text: c.Text, At: c.At, RequestID: c.RequestID})
+		e.appendMessageLocked(conv, message{Role: "server", Text: c.Text, At: c.At, RequestID: c.RequestID})
 		trimMessages(conv)
-		if err := e.st.save(); err != nil {
+		if err := e.saveLocked(); err != nil {
 			e.logf("Web 工单通知保存失败 %s", errMessage(err, e.secrets))
 		}
 		return

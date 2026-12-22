@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -91,9 +92,12 @@ func (e *Engine) queueDuringRoundLocked(ctx context.Context, c *conversation, te
 	c.Confirmable = 0
 	c.ArchivedAt = time.Time{}
 	c.UpdatedAt = now
-	c.Messages = append(c.Messages, message{At: now, Role: "user", RequestID: id, Text: text, Attachments: files})
+	for _, a := range files {
+		e.enqueueAttachmentFactLocked(c, a, now)
+	}
+	e.appendMessageLocked(c, message{At: now, Role: "user", RequestID: id, Text: text, Attachments: files})
 	trimMessages(c)
-	if err := e.st.save(); err != nil {
+	if err := e.saveLocked(); err != nil {
 		return "", err
 	}
 	for {
@@ -143,10 +147,28 @@ func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text str
 	// 追加消息是真正的重新激活，归档标记随之清除；仅查看不清。
 	c.ArchivedAt = time.Time{}
 	if id == "" {
-		c.Messages = append(c.Messages, message{At: c.UpdatedAt, Role: "user", Text: text, Attachments: files})
+		for _, a := range files {
+			e.enqueueAttachmentFactLocked(c, a, c.UpdatedAt)
+		}
+		e.appendMessageLocked(c, message{At: c.UpdatedAt, Role: "user", Text: text, Attachments: files})
 		trimMessages(c)
 	}
-	if err := e.st.save(); err != nil {
+	// Anchor Intake's per-call evidence to the message that triggered this
+	// round: the queued message when continuing, else the appended one.
+	if e.archiveEnabledFor(c) {
+		if id != "" {
+			for i := range c.Messages {
+				if c.Messages[i].RequestID == id && c.Messages[i].Seq != 0 {
+					q.ArchiveSeq = c.Messages[i].Seq
+					break
+				}
+			}
+		}
+		if q.ArchiveSeq == 0 && len(c.Messages) > 0 {
+			q.ArchiveSeq = c.Messages[len(c.Messages)-1].Seq
+		}
+	}
+	if err := e.saveLocked(); err != nil {
 		return Turn{}, err
 	}
 	q.Messages = c.Messages[max(0, len(c.Messages)-21):]
@@ -168,9 +190,9 @@ func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text str
 		turn.DevRound = c.DevRound
 	}
 	c.UpdatedAt = e.st.now()
-	c.Messages = append(c.Messages, message{Role: role, At: c.UpdatedAt, Text: turn.Reply, DraftVersion: version, Attachments: turn.Attachments})
+	e.appendMessageLocked(c, message{Role: role, At: c.UpdatedAt, Text: turn.Reply, DraftVersion: version, Attachments: turn.Attachments})
 	trimMessages(c)
-	return turn, e.st.save()
+	return turn, e.saveLocked()
 }
 
 func (e *Engine) Confirm(ctx context.Context, user, id string, version int, ack []string) (protocol.Issue, error) {
@@ -202,14 +224,24 @@ func (e *Engine) Confirm(ctx context.Context, user, id string, version int, ack 
 	}
 	d := current(c)
 	if c.IssueID != "" || d == nil || d.Version != version {
-		return protocol.Issue{}, failStatus(409, "confirm", "草稿版本不存在或已过期")
+		err := failStatus(409, "confirm", "草稿版本不存在或已过期")
+		reqID := ""
+		if d != nil {
+			reqID = d.RequestID
+		}
+		e.recordRefusalLocked(c, "confirm", version, reqID, "rejected", err)
+		_ = e.saveLocked()
+		return protocol.Issue{}, err
 	}
 	// 关键附件未送达时不视为同意：飞书原话题里，草稿消息附带的标注图、
 	// HTML 或文档必须逐件确认送达后，用户的确认才生效。没有任何投递
 	// 事实的旧会话同样无法证明关键附件已送达，Confirm/Reuse 均拦下；
 	// 无关键附件的旧版本保留既有放行行为。
 	if name := undeliveredMaterial(c, version); name != "" {
-		return protocol.Issue{}, failStatus(409, "confirm", "关键附件 %s 尚未确认送达原话题，暂不能视为同意；请核对附件后再确认", name)
+		err := failStatus(409, "confirm", "关键附件 %s 尚未确认送达原话题，暂不能视为同意；请核对附件后再确认", name)
+		e.recordRefusalLocked(c, "confirm", version, d.RequestID, "refused", err)
+		_ = e.saveLocked()
+		return protocol.Issue{}, err
 	}
 
 	c.confirming = make(chan struct{})
@@ -220,19 +252,33 @@ func (e *Engine) Confirm(ctx context.Context, user, id string, version int, ack 
 	if c.Pending != nil {
 		turn, err = e.resumeLocked(ctx, c)
 	} else if e.cfg.Intake.URL == "" {
-		return protocol.Issue{}, disabled
+		err = disabled
 	} else {
-		turn, err = e.roundLocked(ctx, c, dialog.Request{Pending: d, Confirm: true, Ack: ack})
+		seq := e.enqueueDecisionFactLocked(c, fmt.Sprintf("confirm:v%d:%s:request", version, d.RequestID), protocol.IntakeDecision{
+			Action: "confirm", Actor: user, DraftVersion: version,
+			RequestID: d.RequestID, Outcome: "requested",
+		}, d.At)
+		_ = e.saveLocked()
+		turn, err = e.roundLocked(ctx, c, dialog.Request{Pending: d, Confirm: true, Ack: ack, ArchiveSeq: seq})
 	}
 	if err != nil {
+		e.recordRefusalLocked(c, "confirm", version, d.RequestID, "failed", err)
+		_ = e.saveLocked()
 		return protocol.Issue{}, err
 	}
 	if turn.Item == nil {
-		return protocol.Issue{}, unavailable
+		refuse := unavailable
+		e.recordRefusalLocked(c, "confirm", version, d.RequestID, "refused", refuse)
+		_ = e.saveLocked()
+		return protocol.Issue{}, refuse
 	}
-	c.Messages = append(c.Messages, message{Role: "server", At: e.st.now(), Text: turn.Reply})
+	e.enqueueDecisionFactLocked(c, fmt.Sprintf("confirm:v%d:%s:result", version, d.RequestID), protocol.IntakeDecision{
+		Action: "confirm", Actor: user, DraftVersion: version,
+		Issue: turn.Item.Issue.ID, RequestID: d.RequestID, Outcome: "created",
+	}, e.st.now())
+	e.appendMessageLocked(c, message{Role: "server", At: e.st.now(), Text: turn.Reply})
 	trimMessages(c)
-	return turn.Item.Issue, e.st.save()
+	return turn.Item.Issue, e.saveLocked()
 }
 
 // Server.Create first checks the request receipt, then the host's marker
@@ -270,9 +316,15 @@ func (e *Engine) create(ctx context.Context, c *conversation, q dialog.Request, 
 		return protocol.Issue{}, unavailable
 	}
 	previous := c.Pending
-	putDraft(c, d)
+	e.putDraftLocked(c, d)
 	c.Pending = &d
-	if err := e.st.save(); err != nil {
+	if previous == nil || previous.RequestID != key {
+		e.enqueueDecisionFactLocked(c, "create:"+key+":request", protocol.IntakeDecision{
+			Action: "create", Actor: c.User, DraftVersion: d.Version,
+			RequestID: key, Outcome: "requested",
+		}, d.At)
+	}
+	if err := e.saveLocked(); err != nil {
 		c.Pending = previous
 		return protocol.Issue{}, failStatus(503, "建单", "请求记录保存失败，尚未提交")
 	}
@@ -280,32 +332,61 @@ func (e *Engine) create(ctx context.Context, c *conversation, q dialog.Request, 
 	issue, err := e.desk.Create(ctx, c.Project, title, body, key)
 	e.mu.Lock()
 	if err != nil || issue.ID == "" {
+		// The external outcome is unknown: record the stage and keep the
+		// original request journal so a retry reconciles by request_id
+		// instead of blindly creating a second Issue.
+		e.enqueueDecisionFactLocked(c, "create:"+key+":write_unknown", protocol.IntakeDecision{
+			Action: "create", Actor: c.User, DraftVersion: d.Version,
+			RequestID: key, Outcome: "write_unknown",
+			Text: "建单回执未确认，重试时按原请求核对",
+		}, d.At)
+		_ = e.saveLocked()
 		return protocol.Issue{}, failStatus(503, "建单", "结果尚未确认，重试时将核对原请求 [已脱敏]")
 	}
 	c.IssueID, c.IssueURL, c.Pending = issue.ID, issue.URL, nil
 	c.ArchivedAt = time.Time{} // 绑定是真正的重新激活，归档标记随之清除
 	c.UpdatedAt = e.st.now()
 	c.Confirms[d.Version] = confirmRecord{IssueID: issue.ID, URL: issue.URL, Title: issue.Title, Body: issue.Body, At: c.UpdatedAt}
-	if err := e.st.save(); err != nil {
+	e.enqueueDecisionFactLocked(c, "create:"+key+":result", protocol.IntakeDecision{
+		Action: "create", Actor: c.User, DraftVersion: d.Version,
+		Issue: issue.ID, RequestID: key, Outcome: "created",
+	}, c.UpdatedAt)
+	if err := e.saveLocked(); err != nil {
 		return issue, failStatus(503, "建单", "工单已创建，绑定保存失败，请核对工单")
 	}
 	return issue, nil
 }
 
-func putDraft(c *conversation, d draft) {
+// putDraftLocked appends or replaces one draft version and enqueues its
+// immutable archive fact before old versions may be trimmed.
+func (e *Engine) putDraftLocked(c *conversation, d draft) {
 	if d.Version == c.NextVersion {
 		c.Drafts = append(c.Drafts, d)
 		c.NextVersion++
+		e.enqueueDraftFactLocked(c, d, d.At)
 		trimDrafts(c)
 	} else {
 		for i := range c.Drafts {
 			if c.Drafts[i].Version == d.Version {
+				if sameDraft(c.Drafts[i], d) {
+					// A retry/resume of the same draft version keeps its
+					// original archive fact (and sequence) untouched.
+					c.Confirmable = d.Version
+					return
+				}
 				c.Drafts[i] = d
 				break
 			}
 		}
+		e.enqueueDraftFactLocked(c, d, d.At)
 	}
 	c.Confirmable = d.Version
+}
+
+func sameDraft(a, b draft) bool {
+	return a.Version == b.Version && a.RequestID == b.RequestID &&
+		a.Title == b.Title && a.Body == b.Body && a.At.Equal(b.At) &&
+		issueDupKey(a.Duplicates) == issueDupKey(b.Duplicates)
 }
 
 // Enter and return with e.mu held. The per-round lock closes the create
@@ -316,6 +397,15 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		return Turn{}, unavailable
 	}
 	q.Project, q.NextVersion, q.Feishu = c.Project, c.NextVersion, c.Kind == "feishu"
+	if e.archiveEnabledFor(c) {
+		e.ensureArchiveBindingLocked(c)
+		scope := c.archiveScope()
+		q.IntakeScope = &scope
+		q.ArchiveToken = c.ArchiveToken
+		if q.ArchiveSeq == 0 && len(c.Messages) > 0 {
+			q.ArchiveSeq = c.Messages[len(c.Messages)-1].Seq
+		}
+	}
 	if q.Pending != nil {
 		snapshot := *q.Pending
 		q.Pending = &snapshot
@@ -359,7 +449,7 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		return issue, createErr
 	}
 	read := func(id string) ([]byte, error) { return e.readFile(files[id]) }
-	scope, release := cfg.Registry.Register(c.Project, e.desk, create, read)
+	scope, release := cfg.Registry.RegisterScoped(c.Project, e.desk, create, read, q.ArchiveToken, q.IntakeScope)
 	q.Scope = scope
 	e.mu.Unlock()
 	start := time.Now()
@@ -425,8 +515,8 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		if validateIssueDraft(d.Title, d.Body) != nil || d.RequestID == "" || !(d.Version == q.NextVersion || q.Pending != nil && d.Version == q.Pending.Version && d.RequestID == q.Pending.RequestID) {
 			return Turn{}, unavailable
 		}
-		putDraft(c, *d)
-		if err := e.st.save(); err != nil {
+		e.putDraftLocked(c, *d)
+		if err := e.saveLocked(); err != nil {
 			return Turn{}, err
 		}
 		if q.Confirm {
@@ -477,7 +567,13 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 	if err := e.registerMaterialsLocked(c.ID, turn.Attachments); err != nil {
 		return Turn{}, err
 	}
-	return turn, e.writeMaterialFiles(turn.Attachments)
+	if err := e.writeMaterialFiles(turn.Attachments); err != nil {
+		return Turn{}, err
+	}
+	for _, a := range turn.Attachments {
+		e.enqueueAttachmentFactLocked(c, a, e.st.now())
+	}
+	return turn, nil
 }
 
 func (cfg Config) discuss(ctx context.Context, q dialog.Request) (dialog.Response, error) {
