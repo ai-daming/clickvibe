@@ -275,6 +275,10 @@ func TestQueueReceiptReplayAnnouncesCompletionOnce(t *testing.T) {
 	if err := s.Finish(ctx, vj.Claim, verifyResult(r, syn)); err != nil {
 		t.Fatal(err)
 	}
+	// The synthesized candidate parks for a fresh approval first (#667);
+	// the approval of the exact synthesis issues the merge write whose
+	// receipt then waits out the backoff.
+	approveSynth(t, s, pr, j.Issue.ID, syn)
 	if f.merges != 1 || f.closes != 0 {
 		t.Fatalf("the merge write lands, the receipt read is lost: %+v", f)
 	}

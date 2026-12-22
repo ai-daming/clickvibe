@@ -310,6 +310,10 @@ func TestQueueMergeLaneOrdersAllMergeableCandidates(t *testing.T) {
 	if _, err := s.Claim(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// The synthesized candidate parked for its fresh approval (#667);
+	// approving the exact synthesis issues the merge whose identity the
+	// hosted gate then judges green.
+	approveSynth(t, s, pr, "2", syn)
 	if len(h.mergeLog) != 2 {
 		t.Fatalf("the second candidate must merge after its CI: %+v", h.mergeLog)
 	}

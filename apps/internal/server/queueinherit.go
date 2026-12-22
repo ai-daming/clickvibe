@@ -32,13 +32,13 @@ import (
 // is still a changed diff and fails closed. The pure mechanical synthesis,
 // the unchanged requirement, policy and feedback, and the local checks on
 // the new baseline are proven by the queue turn's own checks before this
-// runs. A legacy or never-approved slot with no trace fails closed whenever
-// either the carried candidate or the synthesized head falls under a human
-// gate; when neither falls under any gate no approval is required at all.
-// The returned why is empty when inheritance holds or when no approval is
-// needed; otherwise it is a bounded, redacted refusal reason.
+// runs. A legacy or never-approved slot with no trace fails closed to a
+// fresh human approval; per the #667 invariant a synthesized candidate is
+// never auto-authorized merely because no human gate covers it. The
+// returned why is empty when inheritance holds; otherwise it is a bounded,
+// redacted refusal reason.
 func queueApprovalNeed(ctx context.Context, pr p.Project, slot *laneSlot, base, head, reviewedDelta, synthedDelta string) (needs bool, inherited *approvalTrace, why string) {
-	synthNeeds, branchWide, err := approvalRequirement(ctx, pr, base, head)
+	_, branchWide, err := approvalRequirement(ctx, pr, base, head)
 	if err != nil {
 		// The protected-path read failed: no proof, no inheritance —
 		// fail closed to a fresh approval, keeping the bounded cause.
@@ -47,24 +47,8 @@ func queueApprovalNeed(ctx context.Context, pr p.Project, slot *laneSlot, base, 
 	t := slot.Approval
 	if t == nil {
 		// A legacy record or an unapproved park carries no approval
-		// evidence. If either side falls under a human gate, there is
-		// nothing to inherit and no proof to auto-authorize: fail closed.
-		originBase, originHead := slot.Review.Base, slot.Review.Head
-		if originBase == "" {
-			originBase = slot.Base
-		}
-		if originHead == "" {
-			originHead = slot.Head
-		}
-		originNeeds, _, err := approvalRequirement(ctx, pr, originBase, originHead)
-		if err != nil {
-			return true, nil, "原候选受保护路径核验失败，安全降级为人工审批：" + Safe(err)
-		}
-		if !synthNeeds && !originNeeds {
-			// Neither the synthesized head nor the carried candidate falls
-			// under any human gate: no approval is required at all.
-			return false, nil, ""
-		}
+		// evidence and nothing to inherit: per the #667 invariant it
+		// goes to a fresh human approval, never an auto-authorization.
 		return true, nil, "原候选未携带人工批准凭据（旧记录或未批准），按未批准处理"
 	}
 	if !validApprovalTraceCredentials(t) {
@@ -106,11 +90,6 @@ func queueApprovalNeed(ctx context.Context, pr p.Project, slot *laneSlot, base, 
 		if synthedScoped != originScoped {
 			return true, nil, "受保护路径差异与原批准候选不一致，需重新人工审批"
 		}
-	}
-	if !synthNeeds {
-		// The evidence was examined and matched, but no human gate covers
-		// the synthesized head: no approval is required at all.
-		return false, nil, ""
 	}
 	return true, t, ""
 }

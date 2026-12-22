@@ -277,12 +277,14 @@ func TestQueueProtectedDiffChangeRefusesInheritance(t *testing.T) {
 	if !needs || inherited != nil || !strings.Contains(why, "未携带人工批准凭据") {
 		t.Fatalf("a legacy protected record must fail closed: %v %v %q", needs, inherited, why)
 	}
-	// With no gate on either side, a genuinely unprotected legacy record
-	// still needs no approval at all (the queue's normal auto-merge path).
+	// A synthesized candidate is never auto-authorized merely because no
+	// human gate covers it: even a genuinely unprotected legacy record goes
+	// to a fresh human approval per the #667 invariant (the ordinary
+	// non-synthesized auto-policy flow is unaffected).
 	unprotected := &laneSlot{Head: other, Review: p.Review{Base: other, Head: other}}
 	needs, inherited, why = queueApprovalNeed(ctx, pr, unprotected, other, other, empty, empty)
-	if needs || inherited != nil || why != "" {
-		t.Fatalf("an unprotected legacy candidate needs no approval: %v %v %q", needs, inherited, why)
+	if !needs || inherited != nil || !strings.Contains(why, "未携带人工批准凭据") {
+		t.Fatalf("an unprotected legacy synthesized candidate still fails closed: %v %v %q", needs, inherited, why)
 	}
 }
 
@@ -757,5 +759,39 @@ func TestQueueProtectedTargetBranchInheritsCleanResynthesis667(t *testing.T) {
 	if d.Delivery == nil || !d.Delivery.Authorized || d.Delivery.Approval == nil ||
 		d.Delivery.Approval.Head != r.Head || d.Delivery.PR.Head != syn {
 		t.Fatalf("the inherited delivery must keep the original trace on the synthesis: %+v", d.Delivery)
+	}
+}
+
+// A synthesized queue candidate is never auto-authorized merely because no
+// human gate covers it: with the neither-side-gated exception removed, a
+// legacy/never-approved slot on an unprotected non-manual project parks for
+// a fresh human approval after the mechanical re-verification. The ordinary
+// non-synthesized auto-policy flow is unaffected.
+func TestQueueSynthesizedUnapprovedUnprotectedNeedsFreshApproval667(t *testing.T) {
+	s, f, pr, _ := setup(t, false)
+	j, r := parkOne(t, s, f, pr)
+	ctx := t.Context()
+	vj, err := s.Claim(ctx)
+	if err != nil || vj.Queue == nil {
+		t.Fatal(vj, err)
+	}
+	syn := synth(t, pr, vj.Base, r.Head, j.Branch)
+	if err := s.Finish(ctx, vj.Claim, verifyResult(r, syn)); err != nil {
+		t.Fatal(err)
+	}
+	// Fail closed: no auto-merge without an approval trace.
+	if f.merges != 0 || f.closes != 0 {
+		t.Fatalf("an unapproved synthesized candidate must not auto-merge: %+v", f)
+	}
+	d := readDecisionOr(t, ctx, pr, "opaque")
+	if d.Hold != "approval" || d.Delivery == nil || d.Delivery.Authorized || d.Delivery.PR.Head != syn || d.Delivery.Approval != nil {
+		t.Fatalf("the synthesized candidate must wait for a fresh approval: %+v %+v", d.Hold, d.Delivery)
+	}
+	// The fresh approval of the exact synthesis completes the delivery.
+	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: "opaque", Head: syn}); err != nil {
+		t.Fatal(err)
+	}
+	if f.merges != 1 || !f.issues[0].Closed {
+		t.Fatalf("the fresh approval must merge the synthesized head: %+v", f)
 	}
 }

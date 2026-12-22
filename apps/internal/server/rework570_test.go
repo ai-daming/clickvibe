@@ -746,11 +746,13 @@ func TestQueueAcceptPublishTransientWaits(t *testing.T) {
 	if d.Wait == nil || d.Wait.Kind != "publish" {
 		t.Fatalf("the pre-write publish failure armed the wait: %+v", d.Wait)
 	}
-	// The due pass re-drives the publish and completes the delivery.
+	// The due pass re-drives the publish and parks the delivery for its
+	// fresh approval (#667); the approval then completes the chain.
 	advanceClock(t, s, waitBackoff(1, "publish")+time.Minute)
 	if _, err := s.Claim(ctx); err != nil {
 		t.Fatal(err)
 	}
+	approveSynth(t, s, pr, "opaque", syn)
 	if w.publishes != 2 || f.merges != 1 || f.closes != 1 {
 		t.Fatalf("the due pass completed the chain: publishes=%d %+v", w.publishes, f)
 	}

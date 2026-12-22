@@ -179,6 +179,7 @@ func TestQueueFinishTransientReadRequeuesWithoutDrift(t *testing.T) {
 	if err := s.Finish(ctx, vj2.Claim, verifyResult(r, syn)); err != nil {
 		t.Fatal(err)
 	}
+	approveSynth(t, s, pr, "opaque", syn)
 	if f.merges != 1 || f.closes != 1 {
 		t.Fatalf("the re-verified candidate delivered: %+v", f)
 	}

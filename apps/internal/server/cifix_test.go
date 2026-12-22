@@ -305,6 +305,14 @@ func TestQueueCIFailureChargesItsOwnCounter(t *testing.T) {
 	if err := s.Finish(ctx, vj.Claim, verifyResult(r, syn)); err != nil {
 		t.Fatal(err)
 	}
+	// The synthesized candidate parks for a fresh approval first (#667);
+	// the approval of the exact synthesis then issues the same failed merge
+	// that charges the independent CI-fix counter (the refusal surfaces as
+	// the approval's error).
+	approveSynthHeld(t, s, pr, "opaque", syn)
+	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: "opaque", Head: syn}); err == nil {
+		t.Fatal("the failed hosted merge must refuse the approval")
+	}
 	if f.merges != 0 {
 		t.Fatal(f)
 	}

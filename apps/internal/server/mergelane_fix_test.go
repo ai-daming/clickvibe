@@ -172,6 +172,11 @@ func TestQueuePublishedBaseDriftRequeuesInsteadOfMerging(t *testing.T) {
 	if err := s.Finish(ctx, vj.Claim, verifyResult(r, syn)); err != nil {
 		t.Fatal(err)
 	}
+	// The synthesized candidate parks for a fresh approval first (#667);
+	// the approval of the exact synthesis then issues the merge whose
+	// authoritative base read reports the moved target and re-queues the
+	// candidate with its exact provenance.
+	approveSynth(t, s, pr, "opaque", syn)
 	if f.merges != 0 || f.closes != 0 || f.records != 0 {
 		t.Fatalf("a drifted base must not merge or record a review: %+v", f)
 	}
@@ -196,6 +201,7 @@ func TestQueuePublishedBaseDriftRequeuesInsteadOfMerging(t *testing.T) {
 	if err := s.Finish(ctx, vj2.Claim, verifyResult(r, syn2)); err != nil {
 		t.Fatal(err)
 	}
+	approveSynth(t, s, pr, "opaque", syn2)
 	if f.merges != 1 {
 		t.Fatalf("the fresh synthesis merges in order: %+v", f)
 	}
@@ -233,6 +239,11 @@ func TestQueueRecoverStalePRBaseAfterLostPublish(t *testing.T) {
 		t.Fatalf("recovery dispatched another job: %+v %v", next, err)
 	}
 	d = readDecisionOr(t, ctx, pr, j.Issue.ID)
+	if d.Hold != "approval" || d.Delivery == nil || d.Delivery.PR.Head != syn || f.merges != 0 {
+		t.Fatalf("the recovered publish parks for its fresh approval: %+v", d)
+	}
+	approveSynth(t, s, pr, j.Issue.ID, syn)
+	d = readDecisionOr(t, ctx, pr, j.Issue.ID)
 	if d.Hold != "closed" || f.merges != 1 || f.records != 0 || f.pr.Head != syn || f.pr.Base != r.Review.Base {
 		t.Fatalf("expected the original synthesis to merge without republishing: %+v %+v", d, f.pr)
 	}
@@ -253,6 +264,14 @@ func TestQueueDoesNotResynthesizeOnUnchangedTarget(t *testing.T) {
 			s.hosts[pr.Name] = advancingHost{f, phase == "publish", vj.Base}
 			if err := s.Finish(ctx, vj.Claim, verifyResult(r, syn)); err != nil {
 				t.Fatal(err)
+			}
+			// The synthesized candidate parks for its fresh approval before the
+			// merge (#667); approving the exact synthesis re-drives the merge
+			// whose ErrBaseChanged re-park this scenario exercises. The publish
+			// phase re-parks during the publish write itself, before any
+			// approval hold.
+			if phase == "merge" {
+				approveSynth(t, s, pr, j.Issue.ID, syn)
 			}
 			restarted, err := New(root, []p.Project{pr}, map[string]p.Host{pr.Name: f}, true)
 			if err != nil {
@@ -497,6 +516,7 @@ func TestQueuePlainStructuredRoundStillReverifies(t *testing.T) {
 	if err := s.Finish(ctx, vj.Claim, verifyResult(r, syn)); err != nil {
 		t.Fatal(err)
 	}
+	approveSynth(t, s, pr, "opaque", syn)
 	if f.merges != 1 {
 		t.Fatalf("the structured round's candidate merges after re-verification: %+v", f)
 	}

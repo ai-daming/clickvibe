@@ -57,6 +57,35 @@ func parkOne(t *testing.T, s *Server, f *fixture, pr p.Project) (p.Job, p.Result
 	return j, r
 }
 
+// approveSynth gives the synthesized queue candidate the fresh human
+// approval it owes: with the neither-side-gated exception removed (#667),
+// a synthesized candidate without an inheritable original approval parks
+// for a fresh approval even on an unprotected project — the plain
+// non-synthesized auto-policy flow stays untouched. The precondition pins
+// the fail-closed hold the invariant requires before the approval lands.
+func approveSynth(t *testing.T, s *Server, pr p.Project, issue, syn string) {
+	t.Helper()
+	ctx := t.Context()
+	d := readDecisionOr(t, ctx, pr, issue)
+	if d.Hold != "approval" || d.Delivery == nil || d.Delivery.Authorized || d.Delivery.PR.Head != syn {
+		t.Fatalf("the synthesized candidate must wait for a fresh approval: hold=%s delivery=%+v", d.Hold, d.Delivery)
+	}
+	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: issue, Head: syn}); err != nil {
+		t.Fatalf("approve the synthesized candidate: %v", err)
+	}
+}
+
+// approveSynthHeld asserts only the fail-closed approval hold of a
+// synthesized queue candidate (#667), without approving it: for scenarios
+// whose approval-time merge is refused by design.
+func approveSynthHeld(t *testing.T, s *Server, pr p.Project, issue, syn string) {
+	t.Helper()
+	d := readDecisionOr(t, t.Context(), pr, issue)
+	if d.Hold != "approval" || d.Delivery == nil || d.Delivery.Authorized || d.Delivery.PR.Head != syn {
+		t.Fatalf("the synthesized candidate must wait for a fresh approval: hold=%s delivery=%+v", d.Hold, d.Delivery)
+	}
+}
+
 // The lane is rebuilt from the decision records alone: a host whose issue
 // list hides the parked issue — capped, filtered or read through a stale
 // view — can never hide a position or hand it to another candidate.
@@ -346,6 +375,14 @@ func TestQueueDerivedReturnCarriesDerivationInHandoff(t *testing.T) {
 	if err := s.Finish(ctx, vj.Claim, verifyResult(r, syn)); err != nil {
 		t.Fatal(err)
 	}
+	// The synthesized candidate parks for a fresh approval first (#667);
+	// the approval of the exact synthesis then issues the same failed merge
+	// whose handoff carries the derivation (the refusal surfaces as the
+	// approval's error).
+	approveSynthHeld(t, s, pr, "opaque", syn)
+	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: "opaque", Head: syn}); err == nil {
+		t.Fatal("the failed hosted merge must refuse the approval")
+	}
 	d, _ := readDecision(ctx, pr, "opaque")
 	if d.Handoff == nil {
 		t.Fatalf("the failed round keeps its facts: %+v", d)
@@ -487,6 +524,7 @@ func TestQueueCompositeResynthesisMergesOnServer(t *testing.T) {
 	if err := s.Finish(ctx, vj2.Claim, verifyResult(r, syn2)); err != nil {
 		t.Fatal(err)
 	}
+	approveSynth(t, s, pr, "opaque", syn2)
 	if f.merges != 1 || !f.issues[0].Closed {
 		t.Fatalf("the composite synthesis merges after full re-verification: %+v", f)
 	}

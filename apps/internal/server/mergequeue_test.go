@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -190,6 +189,21 @@ func TestQueueSerialLanesSynthesizeAndMergeInOrder(t *testing.T) {
 	if err := s.Finish(ctx, vj.Claim, verifyResult(r1, syn)); err != nil {
 		t.Fatal(err)
 	}
+	// The synthesized candidate parks for its fresh approval (#667), and
+	// the approval hold releases its lane position: the second candidate
+	// re-verifies while the first waits for its human.
+	f.pr = p.PR{} // the fixture records one PR; the lane now looks at issue 2
+	tip2, err := s.Claim(ctx)
+	if err != nil || tip2.Issue.ID != "2" || tip2.Queue == nil || tip2.Base != f.base {
+		t.Fatalf("second candidate must follow in the same lane: %+v %v", tip2, err)
+	}
+	syn2 := synth(t, pr, tip2.Base, r2.Head, tip2.Branch)
+	if err := s.Finish(ctx, tip2.Claim, verifyResult(r2, syn2)); err != nil {
+		t.Fatal(err)
+	}
+	// With both candidates resting on their fresh approvals and the lane
+	// empty, the first approval merges the head in order.
+	approveSynth(t, s, pr, "opaque", syn)
 	if f.merges != 1 || f.closes != 1 || !f.issues[0].Closed {
 		t.Fatalf("first candidate must merge and close on the synthesized commit: %+v", f)
 	}
@@ -213,17 +227,22 @@ func TestQueueSerialLanesSynthesizeAndMergeInOrder(t *testing.T) {
 		t.Fatalf("the merged candidate must have left the lane: %+v", laneOf(t, pr, "opaque"))
 	}
 
-	// The lane moves on only after the head resolved: the second candidate
-	// is now re-verified on the tip the first candidate just advanced.
-	f.pr = p.PR{} // the fixture records one PR; the lane now looks at issue 2
-	tip2, err := s.Claim(ctx)
-	if err != nil || tip2.Issue.ID != "2" || tip2.Queue == nil || tip2.Base != f.base {
-		t.Fatalf("second candidate must follow in the same lane: %+v %v", tip2, err)
-	}
-	syn2 := synth(t, pr, tip2.Base, r2.Head, tip2.Branch)
-	if err := s.Finish(ctx, tip2.Claim, verifyResult(r2, syn2)); err != nil {
+	// The second candidate's synthesis predates the first merge: its own
+	// approval-time merge sees the advanced tip and re-parks for one more
+	// mechanical re-verification, carrying its fresh approval trace.
+	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: "2", Head: syn2}); err != nil {
 		t.Fatal(err)
 	}
+	vj3, err := s.Claim(ctx)
+	if err != nil || vj3.Queue == nil || vj3.Issue.ID != "2" || vj3.Head != syn2 || vj3.Base == tip2.Base {
+		t.Fatalf("the drifted approval re-verifies on the moved tip: %+v %v", vj3, err)
+	}
+	syn3 := synth(t, pr, vj3.Base, vj3.Head, vj3.Branch)
+	if err := s.Finish(ctx, vj3.Claim, verifyResult(r2, syn3)); err != nil {
+		t.Fatal(err)
+	}
+	// The identical patch re-synthesized purely on the new baseline
+	// inherits the fresh approval (#667) and merges without another click.
 	if f.merges != 2 || f.closes != 2 || !f.issues[1].Closed {
 		t.Fatalf("second candidate must merge after the first: %+v", f)
 	}
@@ -611,6 +630,7 @@ func TestQueueSurvivesServerRestartMidVerify(t *testing.T) {
 	if err := restarted.Finish(t.Context(), vj.Claim, verifyResult(r, syn)); err != nil {
 		t.Fatal(err)
 	}
+	approveSynth(t, restarted, pr, "opaque", syn)
 	if f.merges != 1 || !f.issues[0].Closed {
 		t.Fatalf("a restarted Server completes the queued delivery: %+v", f)
 	}
@@ -768,9 +788,13 @@ func TestQueueMergeRefusalCountsAfterAcceptance(t *testing.T) {
 	}
 	seedQueueFailures(t, pr, 2, vj.Base)
 	s.hosts[pr.Name] = &mergeStateGate{&partialDiagnoser{gated: &gated{fixture: f, state: "failed"}}}
-	advanceClock(t, s, waitBackoff(1, "checks")+time.Minute)
-	if _, err := s.Claim(ctx); err != nil {
-		t.Fatal(err)
+	// The synthesized candidate parks for a fresh approval first (#667);
+	// the approval of the exact synthesis then issues the same merge whose
+	// repository refusal charges the queue failure counter and pauses on
+	// the third failure.
+	approveSynthHeld(t, s, pr, "opaque", syn)
+	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: "opaque", Head: syn}); err != nil {
+		t.Fatalf("a repository merge refusal is a visible queue outcome, not an error: %v", err)
 	}
 	d := readDecisionOr(t, ctx, pr, "opaque")
 	if d.Hold != "paused" || d.Drifts != 3 || d.DriftBase != vj.Base || d.CIFixes != 0 || d.Wait != nil ||
@@ -865,6 +889,7 @@ func TestQueueSurvivesRestartWhileParkedAndRedispatches(t *testing.T) {
 	if err := restarted.Finish(t.Context(), vj.Claim, verifyResult(r, syn)); err != nil {
 		t.Fatal(err)
 	}
+	approveSynth(t, restarted, pr, "opaque", syn)
 	if f.merges != 1 || !f.issues[0].Closed {
 		t.Fatalf("the reloaded queue completes the delivery: %+v", f)
 	}
@@ -890,6 +915,14 @@ func TestQueueFailedHostedCIReturnsWithoutQueueFailure(t *testing.T) {
 	gate.state = "failed"
 	if err := s.Finish(ctx, vj.Claim, verifyResult(r, syn)); err != nil {
 		t.Fatal(err)
+	}
+	// The synthesized candidate parks for a fresh approval first (#667);
+	// the approval of the exact synthesis then issues the same merge whose
+	// hosted-check refusal returns the round with its cause (the refusal
+	// surfaces as the approval's error).
+	approveSynthHeld(t, s, pr, "opaque", syn)
+	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: "opaque", Head: syn}); err == nil {
+		t.Fatal("the failed hosted merge must refuse the approval")
 	}
 	if f.merges != 0 {
 		t.Fatal(f)
@@ -1098,6 +1131,7 @@ func TestQueueHostedCIJudgesOnlyTheSynthesizedHead(t *testing.T) {
 	if err := s.Finish(t.Context(), vj.Claim, verifyResult(r, syn)); err != nil {
 		t.Fatal(err)
 	}
+	approveSynth(t, s, pr, "opaque", syn)
 	if f.merges != 1 || !f.pr.Merged || f.pr.Head != syn {
 		t.Fatalf("only the exact synthesized head passes the hosted gate and merges: %+v", f.pr)
 	}
