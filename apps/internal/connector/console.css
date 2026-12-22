@@ -253,7 +253,8 @@
   #sec-status .q-row { display:flex; gap:6px; align-items:baseline; flex-wrap:wrap;
     font-size:13px; min-width:0; margin-top:8px; }
   #sec-status .q-pos { font-weight:600; flex:none; }
-  #sec-status .q-drift, #sec-status .q-note { color:var(--muted); font-size:12px; overflow-wrap:anywhere; }
+  #sec-status .q-drift, #sec-status .q-note, #sec-status .q-wait { color:var(--muted); font-size:12px; overflow-wrap:anywhere; }
+  #sec-status .q-wait-fault { color:var(--warn); }
   #sec-status .channel { display:flex; gap:8px; align-items:center; flex-wrap:wrap;
     margin-top:8px; min-width:0; }
   #sec-status .kv { overflow-wrap:anywhere; }
