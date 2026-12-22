@@ -347,6 +347,16 @@ type CIDiagnoser interface {
 	CIDiag(ctx context.Context, pr PR) (CIDiagnosis, error)
 }
 
+// CIVerdict is implemented by hosts whose merge gate reads hosted checks:
+// a read-only verdict of one exact candidate before any approval or merge
+// write. It returns nil when every required check passes, or the same
+// typed verdict the merge gate returns — pending while checks are still
+// running or unreported, failed once a required check failed. It never
+// issues a merge; hosts without a hosted merge gate do not implement it.
+type CIVerdict interface {
+	CIVerdict(ctx context.Context, pr PR) error
+}
+
 // QueueDerivation names one merge-queue synthesis: the reviewed origin
 // candidate the round was judged on and the synthesized candidate the
 // checks re-ran on, each with its exact baseline.

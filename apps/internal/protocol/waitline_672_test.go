@@ -8,6 +8,7 @@ package protocol
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestReplyLegacyWaitLineKeepsHeadAndCount(t *testing.T) {
@@ -159,6 +160,38 @@ func TestWaitCauseGenuineChecksLineUntouched(t *testing.T) {
 	detail := "正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 3 次复检）：必需检查 “apps” 尚未上报或仍在运行"
 	if got := waitCause(detail); got != detail {
 		t.Fatalf("waitCause() = %q, genuine checks line must pass through unchanged", got)
+	}
+}
+
+// The pre-approval CI gate (#666) composes its own generated head: the
+// protocol projection recognizes it as a wait line instead of falling back
+// to the automatic-merge sentence or duplicating the wording, both for the
+// current clock-free shape and a legacy record with a baked-in clock.
+func TestReplyApprovalGateWaitLineKeepsApprovalWording(t *testing.T) {
+	t.Parallel()
+	next := time.Date(2026, 12, 22, 6, 5, 9, 0, time.UTC)
+	for _, tc := range []struct {
+		name   string
+		detail string
+	}{
+		{"current clock-free", "正在等待 CI 检查完成，通过后将进入人工审批，无需人工介入（第 2 次复检）：必需检查 “apps” 尚未上报或仍在运行"},
+		{"legacy baked clock", "正在等待 CI 检查完成，通过后将进入人工审批，无需人工介入（第 2 次，将于 2026-12-22 09:50:03 自动复检）：必需检查 “apps” 尚未上报或仍在运行"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			it := Item{Issue: Issue{ID: "666"}, Status: "blocked", WaitKind: "checks", Detail: tc.detail, WaitNext: &next}
+			got := it.Reply()
+			for _, want := range []string{"#666", "人工审批", "第 2 次", "自动复检", "必需检查", "2026-12-22 14:05:09 +08:00"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("Reply() = %q, want it to carry %q", got, want)
+				}
+			}
+			if n := strings.Count(got, "正在等待 CI 检查完成"); n != 1 {
+				t.Fatalf("Reply() = %q, approval wait sentence must appear once, got %d", got, n)
+			}
+			if strings.Contains(got, "自动合入") {
+				t.Fatalf("Reply() = %q, an approval gate wait must not promise automatic merge", got)
+			}
+		})
 	}
 }
 
