@@ -39,7 +39,7 @@ describe('CollabView', () => {
     expect(await screen.findByText('worker-a')).toBeInTheDocument()
     expect(screen.getByText(/第 1 轮/)).toHaveTextContent('批准')
     // No EventSource in jsdom → degraded to polling, clearly stated.
-    expect(screen.getByTestId('collab-mode')).toHaveTextContent('降级为定时刷新')
+    await waitFor(() => expect(screen.getByTestId('collab-mode')).toHaveTextContent('降级为定时刷新'))
   })
 
   it('clears old data and shows an error when the report is malformed or off-scope', async () => {

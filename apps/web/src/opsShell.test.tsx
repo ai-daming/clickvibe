@@ -1,0 +1,261 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { render, screen } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import App from './App'
+import OpsArea from './components/ops/OpsArea'
+import Workspace from './components/Workspace'
+import type { FocusIssue } from './components/ops/contracts'
+import { jsonResponse, makeConv, makeItem, projectsResponse, routeByPath } from './test/helpers'
+
+// Wave-1 navigation tests for the operations shell (issue #628 split):
+// the sub-tab shell, its shared project-list fetch failure path, and the
+// workspace entry point that opens a conversation or development dialog
+// by project+issue — including when no related session exists.
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  localStorage.clear()
+})
+
+describe('OpsArea sub-navigation', () => {
+  it('renders the five subviews and switches between them', async () => {
+    const user = userEvent.setup()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        if (path.startsWith('/api/projects')) return jsonResponse(projectsResponse())
+        throw new Error('unexpected fetch: ' + path)
+      }),
+    )
+    render(<OpsArea onOpenIssue={() => {}} />)
+
+    const tablist = screen.getByRole('tablist', { name: '运维子视图' })
+    expect(tablist).toBeInTheDocument()
+    for (const label of ['工单总览', '运行态', '留言板', '原始日志', '存储与回收']) {
+      expect(screen.getByRole('tab', { name: label })).toBeInTheDocument()
+    }
+    // 工单总览 is the default subview.
+    expect(screen.getByLabelText('工单总览')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('tab', { name: '存储与回收' }))
+    expect(screen.getByLabelText('存储与回收')).toBeInTheDocument()
+    expect(screen.queryByLabelText('工单总览')).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('tab', { name: '原始日志' }))
+    expect(screen.getByLabelText('原始日志')).toBeInTheDocument()
+  })
+
+  it('shows a redacted error when the project list fails, and subviews still switch', async () => {
+    const user = userEvent.setup()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse({}, 503)),
+    )
+    render(<OpsArea onOpenIssue={() => {}} />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('服务暂时不可用，请稍后重试')
+
+    await user.click(screen.getByRole('tab', { name: '留言板' }))
+    expect(screen.getByLabelText('留言板')).toBeInTheDocument()
+    // The error banner stays visible but does not block navigation.
+    expect(screen.getByRole('alert')).toBeInTheDocument()
+  })
+})
+
+describe('Workspace focus entry point', () => {
+  const focus = (issue: string, nonce = 1): FocusIssue => ({ project: 'demo', issue, nonce })
+
+  function stubWorkspaceFetch() {
+    const conv = makeConv({
+      id: 'c42',
+      issue_id: '42',
+      messages: [{ at: '', role: 'user', text: '工单42的会话内容' }],
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        routeByPath({
+          '/api/projects': projectsResponse(),
+          '/api/conversations': { conversations: [conv] },
+          '/api/items': { items: [] },
+          '/api/conversations/c42': conv,
+          '/api/issues/discussion': { messages: [] },
+        }) as unknown as typeof fetch,
+      ),
+    )
+    return vi.mocked(globalThis.fetch)
+  }
+
+  it('opens the conversation of the focused project+issue', async () => {
+    const fetchMock = stubWorkspaceFetch()
+    const onConsumed = vi.fn()
+    render(<Workspace focusIssue={focus('42')} onFocusConsumed={onConsumed} />)
+
+    expect(await screen.findByText('工单42的会话内容')).toBeInTheDocument()
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining('/api/conversations/c42'),
+      expect.anything(),
+    )
+    expect(onConsumed).toHaveBeenCalled()
+  })
+
+  it('opens the development dialog when no related session exists', async () => {
+    const fetchMock = vi.fn(async (path: string) => {
+      if (path === '/api/projects') return jsonResponse(projectsResponse())
+      if (path === '/api/conversations') return jsonResponse({ conversations: [] })
+      if (path === '/api/items') return jsonResponse({ items: [] })
+      if (path.startsWith('/api/issues/discussion?project=demo&issue=99')) {
+        return jsonResponse({
+          id: '',
+          project: 'demo',
+          issue_id: '99',
+          messages: [
+            { at: '2025-01-01T01:00:00Z', role: 'user', text: '补充开发说明' },
+            { at: '2025-01-01T02:00:00Z', role: 'lead', text: 'Lead 提问：是否兼容旧接口？' },
+          ],
+          item: makeItem({ issue: { id: '99', title: '历史工单', body: '' }, status: 'running' }),
+        })
+      }
+      throw new Error('unexpected fetch: ' + path)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const onConsumed = vi.fn()
+    render(<Workspace focusIssue={focus('99')} onFocusConsumed={onConsumed} />)
+
+    expect(await screen.findByText('Lead 提问：是否兼容旧接口？')).toBeInTheDocument()
+    expect(screen.getByLabelText('开发对话输入框')).toBeInTheDocument()
+    expect(screen.getByTestId('canvas-issue')).toBeInTheDocument()
+    expect(screen.queryByLabelText('需求描述')).not.toBeInTheDocument()
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining('/api/issues/discussion?project=demo&issue=99'),
+      expect.anything(),
+    )
+    expect(onConsumed).toHaveBeenCalled()
+  })
+
+  it('sends from a conversation-less issue by project+issue and refreshes its discussion', async () => {
+    const user = userEvent.setup()
+    const messages = [{ at: '2025-01-01T01:00:00Z', role: 'lead', text: 'Lead 提问' }]
+    let talkBody: Record<string, unknown> | null = null
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === '/api/projects') return jsonResponse(projectsResponse())
+        if (path === '/api/conversations') return jsonResponse({ conversations: [] })
+        if (path === '/api/items') return jsonResponse({ items: [] })
+        if (path.startsWith('/api/issues/discussion?project=demo&issue=99')) {
+          return jsonResponse({
+            id: '',
+            project: 'demo',
+            issue_id: '99',
+            messages,
+            item: makeItem({ issue: { id: '99', title: '历史工单', body: '' }, status: 'running' }),
+          })
+        }
+        if (path === '/api/conversations/talk') {
+          talkBody = JSON.parse(String(init?.body)) as Record<string, unknown>
+          messages.push({ at: '2025-01-01T02:00:00Z', role: 'user', text: '请补充验收标准' })
+          return jsonResponse({ conversation_id: 'dev-1', reply: '' })
+        }
+        throw new Error('unexpected fetch: ' + path)
+      }),
+    )
+    render(<Workspace focusIssue={focus('99')} />)
+    await user.type(await screen.findByLabelText('开发对话输入框'), '请补充验收标准')
+    await user.click(screen.getByRole('button', { name: '发送' }))
+
+    expect(await screen.findByText('请补充验收标准')).toBeInTheDocument()
+    expect(talkBody).toMatchObject({ project: 'demo', issue: '99', text: '请补充验收标准' })
+    expect(talkBody).not.toHaveProperty('conversation_id')
+  })
+
+  it('shows a redacted error when the focused issue discussion fails', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        if (path === '/api/projects') return jsonResponse(projectsResponse())
+        if (path === '/api/conversations') return jsonResponse({ conversations: [] })
+        if (path === '/api/items') return jsonResponse({ items: [] })
+        if (path.startsWith('/api/issues/discussion')) return jsonResponse({}, 503)
+        throw new Error('unexpected fetch: ' + path)
+      }),
+    )
+    const onConsumed = vi.fn()
+    render(<Workspace focusIssue={focus('99')} onFocusConsumed={onConsumed} />)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('服务暂时不可用，请稍后重试')
+    expect(screen.queryByLabelText('需求描述')).not.toBeInTheDocument()
+    expect(onConsumed).toHaveBeenCalled()
+  })
+
+  it('keeps the focus pending while the conversation list has not loaded', async () => {
+    let release!: (v: Response) => void
+    const slow = new Promise<Response>((resolve) => {
+      release = resolve
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        if (path.startsWith('/api/conversations/c42')) {
+          return jsonResponse(
+            makeConv({
+              id: 'c42',
+              issue_id: '42',
+              messages: [{ at: '', role: 'user', text: '工单42的会话内容' }],
+            }),
+          )
+        }
+        if (path.startsWith('/api/conversations')) return slow
+        if (path.startsWith('/api/projects')) return jsonResponse(projectsResponse())
+        if (path.startsWith('/api/items')) return jsonResponse({ items: [] })
+        throw new Error('unexpected fetch: ' + path)
+      }),
+    )
+    const onConsumed = vi.fn()
+    render(<Workspace focusIssue={focus('42')} onFocusConsumed={onConsumed} />)
+    // The list is still in flight: neither the conversation nor the
+    // starter-page conclusion (onFocusConsumed) may happen yet.
+    expect(screen.queryByText('工单42的会话内容')).not.toBeInTheDocument()
+    expect(onConsumed).not.toHaveBeenCalled()
+    release(
+      jsonResponse({
+        conversations: [
+          makeConv({
+            id: 'c42',
+            issue_id: '42',
+            messages: [{ at: '', role: 'user', text: '工单42的会话内容' }],
+          }),
+        ],
+      }),
+    )
+    expect(await screen.findByText('工单42的会话内容')).toBeInTheDocument()
+    expect(onConsumed).toHaveBeenCalled()
+  })
+})
+
+describe('App shell wiring', () => {
+  function stubFetch() {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        if (path.startsWith('/api/projects')) return jsonResponse(projectsResponse())
+        if (path.startsWith('/api/conversations')) return jsonResponse({ conversations: [] })
+        if (path.startsWith('/api/items')) return jsonResponse({ items: [] })
+        throw new Error('unexpected fetch: ' + path)
+      }),
+    )
+  }
+
+  it('switches to the ops area, walks its subviews, and returns to the workspace', async () => {
+    stubFetch()
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(screen.getByRole('tab', { name: '运维与观察' }))
+    expect(screen.getByLabelText('运维与观察')).toBeInTheDocument()
+    expect(await screen.findByRole('tab', { name: '工单总览' })).toHaveAttribute('aria-selected', 'true')
+    await user.click(screen.getByRole('tab', { name: '运行态' }))
+    expect(screen.getByLabelText('运行态')).toBeInTheDocument()
+    await user.click(screen.getByRole('tab', { name: '需求工作台' }))
+    expect(screen.getByLabelText('会话列表')).toBeInTheDocument()
+    expect(screen.queryByLabelText('运维与观察')).not.toBeInTheDocument()
+  })
+})

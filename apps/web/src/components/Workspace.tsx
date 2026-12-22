@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { apiGet } from '../api/client'
 import type { ConvView, Item, ItemsResponse, Message, ProjectsResponse, TalkTurn } from '../api/types'
 import { normalizeConvView } from '../lib/derive'
+import type { FocusIssue } from './ops/contracts'
 import Canvas from './Canvas'
 import ChatPane from './ChatPane'
 import ConversationList from './ConversationList'
@@ -12,13 +13,37 @@ import StartPage from './StartPage'
 // Every fetch carries a generation ticket so a late response from a
 // superseded scope (conversation switched mid-flight) is discarded and can
 // never overwrite the currently selected conversation.
-export default function Workspace() {
+//
+// focusIssue is the shared entry point for the ops jump contract: opening
+// the conversation / development dialog of one project+issue. A related
+// conversation from the list is opened directly; an issue with no related
+// session opens its development dialog through /api/issues/discussion,
+// which works for any ticket the desk knows (including history).
+// onFocusConsumed lets App clear the request.
+
+interface WorkspaceProps {
+  focusIssue?: FocusIssue | null
+  onFocusConsumed?: () => void
+}
+
+function discussionConvId(project: string, issue: string): string {
+  return `issue:${project}#${issue}`
+}
+
+export default function Workspace({ focusIssue, onFocusConsumed }: WorkspaceProps) {
   const [projects, setProjects] = useState<string[]>([])
   const [modelEnabled, setModelEnabled] = useState(true)
   const [convs, setConvs] = useState<ConvView[]>([])
   const [items, setItems] = useState<Item[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [conv, setConv] = useState<ConvView | null>(null)
+  // issueTarget marks a conversation-less development dialog opened by
+  // project+issue: refresh re-reads /api/issues/discussion instead of a
+  // conversation id that may not exist yet.
+  const [issueTarget, setIssueTarget] = useState<{ project: string; issue: string } | null>(null)
+  // The desk's single-issue read can return a closed item missing from the
+  // open /api/items list; keep it as a fallback for the selected issue.
+  const [discussionItem, setDiscussionItem] = useState<Item | null>(null)
   // Issue-side discussion of the bound conversation, keyed by conversation
   // and issue identity. The key makes stale data from a previously opened
   // conversation invisible during the in-flight discussion fetch: setConv(B)
@@ -27,6 +52,7 @@ export default function Workspace() {
   const [issueDiscussion, setIssueDiscussion] = useState<{ convId: string; issueId: string; messages: Message[] } | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [listError, setListError] = useState<string | null>(null)
+  const [listLoaded, setListLoaded] = useState(false)
   const [projectFilter, setProjectFilter] = useState('')
   const [listOpen, setListOpen] = useState(false)
   const [mobilePane, setMobilePane] = useState<'chat' | 'details'>('chat')
@@ -41,8 +67,17 @@ export default function Workspace() {
   const itemsGen = useRef(0)
 
   const itemOf = useCallback(
-    (c: ConvView) => (c.issue_id ? items.find((i) => i.project === c.project && i.issue.id === c.issue_id) : undefined),
-    [items],
+    (c: ConvView) => {
+      if (!c.issue_id) return undefined
+      const open = items.find((i) => i.project === c.project && i.issue.id === c.issue_id)
+      if (open) return open
+      return discussionItem &&
+        discussionItem.project === c.project &&
+        discussionItem.issue.id === c.issue_id
+        ? discussionItem
+        : undefined
+    },
+    [items, discussionItem],
   )
 
   const refreshList = useCallback(async () => {
@@ -51,6 +86,7 @@ export default function Workspace() {
       const d = await apiGet<{ conversations: ConvView[] }>('/api/conversations')
       if (mine !== listGen.current) return
       setConvs((d.conversations ?? []).map(normalizeConvView))
+      setListLoaded(true)
       setListError(null)
     } catch (err) {
       if (mine !== listGen.current) return
@@ -74,6 +110,7 @@ export default function Workspace() {
   const openConv = useCallback(
     async (id: string) => {
       const mine = ++convGen.current
+      setIssueTarget(null)
       try {
         const c = await apiGet<ConvView>(`/api/conversations/${encodeURIComponent(id)}`)
         if (mine !== convGen.current) return // switched away mid-flight: drop
@@ -92,12 +129,14 @@ export default function Workspace() {
             if (mine !== convGen.current) return
             const msgs = Array.isArray(d.messages) ? d.messages : []
             setIssueDiscussion(msgs.length ? { convId: id, issueId: c.issue_id ?? '', messages: msgs } : null)
+            setDiscussionItem(d.item ?? null)
           } catch {
             if (mine !== convGen.current) return
             setIssueDiscussion(null) // keep the snapshot timeline on failure
           }
         } else {
           setIssueDiscussion(null)
+          setDiscussionItem(null)
         }
       } catch (err) {
         if (mine !== convGen.current) return
@@ -107,6 +146,48 @@ export default function Workspace() {
     },
     [],
   )
+
+  // The conversation-less entry: /api/issues/discussion answers for any
+  // ticket the desk knows, including closed history and tickets that only
+  // ever had a Feishu/development session (development conversations are
+  // intentionally absent from /api/conversations). The returned snapshot
+  // carries the issue comments and the current desk item, so the same
+  // dev-mode ChatPane/Canvas opens immediately and the first comment is
+  // delivered by project+issue.
+  const openIssueDiscussion = useCallback(async (project: string, issue: string) => {
+    const mine = ++convGen.current
+    try {
+      const d = await apiGet<ConvView>(
+        `/api/issues/discussion?project=${encodeURIComponent(project)}&issue=${encodeURIComponent(issue)}`,
+      )
+      if (mine !== convGen.current) return
+      const targetProject = d.project || project
+      const targetIssue = d.issue_id || issue
+      const view = normalizeConvView({
+        ...d,
+        id: d.id || discussionConvId(targetProject, targetIssue),
+        kind: d.kind || 'development',
+        project: targetProject,
+        issue_id: targetIssue,
+        updated_at: d.updated_at || new Date().toISOString(),
+      })
+      setConv(view)
+      setSelectedId(view.id)
+      setIssueTarget({ project: targetProject, issue: targetIssue })
+      setIssueDiscussion(null)
+      setDiscussionItem(d.item ?? null)
+      setError(null)
+      setListOpen(false)
+    } catch (err) {
+      if (mine !== convGen.current) return
+      setConv(null)
+      setSelectedId(null)
+      setIssueTarget(null)
+      setIssueDiscussion(null)
+      setDiscussionItem(null)
+      setError(err instanceof Error ? err.message : '读取开发对话失败')
+    }
+  }, [])
 
   const select = useCallback(
     (id: string) => {
@@ -118,16 +199,19 @@ export default function Workspace() {
   )
 
   const refreshSelected = useCallback(async () => {
-    if (selectedId) await openConv(selectedId)
+    if (issueTarget) await openIssueDiscussion(issueTarget.project, issueTarget.issue)
+    else if (selectedId) await openConv(selectedId)
     void refreshList()
     void refreshItems()
-  }, [selectedId, openConv, refreshList, refreshItems])
+  }, [issueTarget, selectedId, openConv, openIssueDiscussion, refreshList, refreshItems])
 
   const newRequirement = useCallback(() => {
     convGen.current++ // in-flight detail responses die here
     setSelectedId(null)
     setConv(null)
+    setIssueTarget(null)
     setIssueDiscussion(null)
+    setDiscussionItem(null)
     setError(null)
     setListOpen(false)
   }, [])
@@ -144,6 +228,8 @@ export default function Workspace() {
         updated_at: new Date().toISOString(),
       })
       setSelectedId(turn.conversation_id)
+      setIssueTarget(null)
+      setDiscussionItem(null)
       // The talk response is only a turn receipt; the authoritative
       // snapshot (project, messages, draft) comes from reading the real
       // conversation right after creation.
@@ -152,6 +238,24 @@ export default function Workspace() {
     },
     [openConv, refreshList],
   )
+
+  // The ops jump: once the conversation list is known, open the matching
+  // conversation, or open the project+issue development dialog directly when
+  // no related session exists. A failed list read never concludes "no
+  // session" — the request stays pending and is retried on the next load.
+  useEffect(() => {
+    if (!focusIssue) return
+    const match = convs.find((c) => c.project === focusIssue.project && c.issue_id === focusIssue.issue)
+    if (match) {
+      void openConv(match.id)
+      setMobilePane('chat')
+      onFocusConsumed?.()
+    } else if (listLoaded) {
+      void openIssueDiscussion(focusIssue.project, focusIssue.issue)
+      setMobilePane('chat')
+      onFocusConsumed?.()
+    }
+  }, [focusIssue, convs, listLoaded, openConv, openIssueDiscussion, onFocusConsumed])
 
   // Initial load + background refresh while visible (old console cadence).
   useEffect(() => {
