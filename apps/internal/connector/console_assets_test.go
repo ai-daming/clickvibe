@@ -97,6 +97,17 @@ func TestConsoleAssetsServed(t *testing.T) {
 				}
 			}
 		}
+		if tc.path == "/console.js" {
+			s := string(body)
+			if !strings.Contains(s, "/api/board-reads") {
+				t.Fatal("console view must query the board-read observation endpoints")
+			}
+			for _, forbidden := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"} {
+				if strings.Contains(s, forbidden) {
+					t.Fatalf("console view must never write HTML from strings: contains %q", forbidden)
+				}
+			}
+		}
 		if tc.path == "/depgraph.js" {
 			s := string(body)
 			if !strings.Contains(s, "CV.depgraph") {
@@ -158,6 +169,16 @@ func TestConsoleAssetsServed(t *testing.T) {
 		if !strings.Contains(string(html), `id="`+id+`"`) {
 			t.Fatalf(`served page must keep id=%q`, id)
 		}
+	}
+	// 留言板「谁看过」与阅读记录导出入口：#699 前端行为测试驱动这些选择器。
+	for _, id := range []string{"board-q", "board-search", "board-export", "board-banner", "board-list"} {
+		if !strings.Contains(string(html), `id="`+id+`"`) {
+			t.Fatalf(`served page must keep id="%s"`, id)
+		}
+	}
+	if !strings.Contains(string(html), `id="board-export" href="/api/board-reads/export"`) ||
+		!strings.Contains(string(html), `download`) {
+		t.Fatal("served page must link the board-read NDJSON export as a download")
 	}
 	// 运行态的标签页、区块与全部挂载点必须留在页面里。
 	for _, id := range []string{"tab-status", "sec-status", "status-body", "status-banner", "status-meta", "status-refresh", "tab-storage", "sec-storage", "storage-body", "storage-banner", "storage-meta", "storage-refresh"} {
