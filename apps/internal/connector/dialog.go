@@ -14,6 +14,7 @@ const maxAttachments = dialog.MaxAttachments
 
 var validAttachmentName = dialog.ValidAttachmentName
 var previewImage = dialog.PreviewImage
+var previewInline = dialog.PreviewInline
 var validateIssueDraft = dialog.ValidateIssueDraft
 var statusText = dialog.StatusText
 var clipRunes = dialog.ClipRunes
