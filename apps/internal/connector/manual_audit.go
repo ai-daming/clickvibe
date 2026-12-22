@@ -36,11 +36,12 @@ func manualEntry(src string, action string) string {
 	}
 }
 
-// manualAuditEvent builds the human audit event the Server would record for
+// manualAuditEvent builds the human audit event the Server records for
 // this action, used when the channel itself refuses an attempt before
 // desk.Act (a stale candidate/proposal/status). The Server remains the only
-// archive writer through the optional AuditRecorder interface; an absent
-// recorder (test doubles, older desks) simply records nothing.
+// archive writer; the fact is persisted through preserveAudit, whose context
+// is detached from the request so an ended or canceled request still leaves
+// its evidence.
 func manualAuditEvent(a protocol.Action, outcome, reason, effect string) protocol.Event {
 	text := a.Text
 	version := ""
@@ -74,11 +75,6 @@ func manualAuditEvent(a protocol.Action, outcome, reason, effect string) protoco
 }
 
 func recordManualAudit(ctx context.Context, desk protocol.Desk, e protocol.Event, secrets []string, logf func(string, ...any)) {
-	r, ok := desk.(protocol.AuditRecorder)
-	if !ok {
-		return
-	}
-	if err := r.RecordAudit(ctx, e); err != nil && logf != nil {
-		logf("intake: 人工操作审计未持久化: %s", errMessage(err, secrets))
-	}
+	preserver, _ := desk.(protocol.AuditPreserver)
+	preserveAudit(ctx, preserver, e, secrets, logf, "人工操作审计")
 }
