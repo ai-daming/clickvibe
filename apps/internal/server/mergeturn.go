@@ -29,7 +29,7 @@ import (
 // dispatches the head candidate's mechanical re-verification when the lane
 // is free, reclaims a dead verify lease, or reconciles a published head.
 // Caller holds the project lock.
-func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly bool) (p.Job, error) {
+func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expiredOnly bool) (p.Job, error) {
 	lane, err := s.laneScan(ctx, pr)
 	if err != nil || len(lane) == 0 {
 		return p.Job{}, err
@@ -38,26 +38,31 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly bool) (p
 	if head.d.Delivery != nil {
 		// Mixed claims leave this to claimProject so it can exclude the
 		// resolved issue from selection and receipt recovery in that pass.
-		if queueOnly {
+		if queueOnly && !expiredOnly {
 			_, err := s.resolveHead(ctx, pr, head)
 			return p.Job{}, err
 		}
 		return p.Job{}, nil
 	}
 	d := head.d
+	expiredKey := s.expiredLeases(pr.Name)[head.id]
+	if (expiredKey != "") != expiredOnly {
+		return p.Job{}, nil
+	}
 	if waiting(&d, s.now()) {
 		// The lane's persisted backoff holds: the remote is not read again
 		// before the wait is due, and later candidates keep their order
 		// behind this position.
 		return p.Job{}, nil
 	}
-	if waitSpent(&d, s.now()) {
-		// The spent window stops the head before its due step re-drives:
-		// the pause releases the position, never a write past the window.
-		return p.Job{}, s.pauseWait(ctx, pr, p.Issue{ID: head.id}, &d, d.Wait)
+	if explicitWaitSpent(&d, s.now()) {
+		if err := s.pauseWait(ctx, pr, p.Issue{ID: head.id}, &d, d.Wait); err != nil {
+			return p.Job{}, err
+		}
+		return p.Job{}, s.dropLease(expiredKey)
 	}
 	slot := head.d.Lane
-	if slot.Stage == laneVerify {
+	if slot.Stage == laneVerify && !expiredOnly {
 		return s.queueReclaim(ctx, pr, head)
 	}
 	h := s.hosts[pr.Name]
@@ -69,6 +74,11 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly bool) (p
 		return p.Job{}, nil
 	}
 	defer s.progressOnSave(pr.Name, fresh, &d, d.revision)
+	if !admits(pr, fresh) {
+		if err := s.dropLease(expiredKey); err != nil {
+			return p.Job{}, err
+		}
+	}
 	if fresh.Closed {
 		laneClear(&d)
 		return p.Job{}, d.save(ctx, pr, head.id)
@@ -237,6 +247,7 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly bool) (p
 	if err := laneReviewBasis(&d); err != nil {
 		return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, err.Error())
 	}
+	fresh.CreatedAt = fresh.CreatedAt.UTC()
 	job := p.Job{
 		ArtifactDir: s.artifactDir(pr.Name, fresh.ID), Claim: token(),
 		Project: pr, Issue: fresh, Branch: slot.Branch, Base: base, Head: tip,
@@ -244,12 +255,22 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly bool) (p
 		Queue: &p.QueueVerify{Review: slot.Review, Base: base, CandidateBase: slot.Base},
 		Board: s.board,
 	}
+	if slot.Stage == laneVerify {
+		paused, err := s.queueCharge(ctx, pr, fresh, &d, "重验任务在 Runner 上中断，未能给出结果。", "")
+		if err != nil || paused {
+			if paused && err == nil {
+				err = s.dropLease(expiredKey)
+			}
+			return p.Job{}, err
+		}
+	}
+	previous := *slot
 	d.Lane.Stage, d.Lane.Claim = laneVerify, job.Claim
 	if err := d.save(ctx, pr, head.id); err != nil {
 		return p.Job{}, err
 	}
 	if err := s.admitClaim(ctx, job); err != nil {
-		d.Lane.Stage, d.Lane.Claim = laneWait, ""
+		*d.Lane = previous
 		return p.Job{}, errors.Join(err, d.save(context.WithoutCancel(ctx), pr, head.id))
 	}
 	return job, nil

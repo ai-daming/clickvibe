@@ -294,7 +294,7 @@ func TestReviewRetryObeyesProofAndNeverReRecords(t *testing.T) {
 	if h.calls != 2 || h.records != 1 {
 		t.Fatalf("an unknown receipt is never written again: calls=%d records=%d", h.calls, h.records)
 	}
-	// The chain keeps reconciling read-only until the window is spent, then
+	// The chain keeps reconciling read-only until the retries are spent, then
 	// pauses for a human with the facts kept.
 	for i := 3; i <= 7; i++ {
 		advanceClock(t, restarted, waitBackoff(i, "review")+time.Minute)
@@ -405,12 +405,19 @@ func TestReviewUnknownReceiptReconcilesWithoutRewrite(t *testing.T) {
 			if d.Wait == nil || d.Wait.Count != 2 {
 				t.Fatalf("the empty read stays in the read-only chain: %+v", d.Wait)
 			}
-			// The chain spends its window and pauses with the facts kept.
-			advanceClock(t, restarted, time.Hour+time.Minute)
-			if _, err := restarted.Claim(ctx); err != nil {
-				t.Fatal(err)
+			// The next due reconciliation still runs after a long queue
+			// delay. Exhaust the remaining retries with the receipt intact.
+			advanceClock(t, restarted, 73*time.Minute)
+			for n := 3; n <= maxWaitCount+1; n++ {
+				if _, err := restarted.Claim(ctx); err != nil {
+					t.Fatal(err)
+				}
+				d = readDecisionOr(t, ctx, pr, "opaque")
+				if d.Wait == nil || d.Wait.Count != n || (d.Hold == "paused") != (n > maxWaitCount) {
+					t.Fatalf("reconciliation attempt %d: hold=%q wait=%+v", n, d.Hold, d.Wait)
+				}
+				advanceClock(t, restarted, waitBackoff(n, "review")+time.Second)
 			}
-			d = readDecisionOr(t, ctx, pr, "opaque")
 			if f.records != 0 {
 				t.Fatalf("zero review writes through the whole chain: %+v", f)
 			}

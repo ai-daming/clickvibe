@@ -512,7 +512,7 @@ func classifyClaimDetailed(cfg Config, dir string, now time.Time, grace time.Dur
 		return claimFacts{reason: claimReasonNoTime}
 	}
 	graceAt := func() *time.Time {
-		t := mt.Add(grace)
+		t := mt.Add(grace).UTC()
 		return &t
 	}
 	inGrace := now.Sub(mt) < grace
@@ -702,6 +702,12 @@ func fileKey(st *syscall.Stat_t) string {
 // known protective categories travel in the report JSON.
 func sendStorageReport(ctx context.Context, c *Client, cfg Config, facts sweepFacts) error {
 	rep := collectStorage(cfg, time.Now(), facts)
+	// One storage loop sends reports serially. A wall-clock correction
+	// after wake must not make newer measurements look out of order.
+	if !rep.At.After(c.storageAt) {
+		rep.At = c.storageAt.Add(time.Nanosecond)
+	}
+	c.storageAt = rep.At
 	rep.LastFailure = storageReasonClass(rep.LastFailure)
 	rep.Disk.Reason = storageReasonClass(rep.Disk.Reason)
 	for i := range rep.Entries {

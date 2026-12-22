@@ -40,7 +40,7 @@ const (
 	// The weekly maintenance writes the reclaim facts; a silent week and
 	// a bit makes them stale.
 	reclaimStaleAfter = 8 * 24 * time.Hour
-	// A report may not claim a clock more than five minutes ahead.
+	// Allow a small skew in reclaim facts, independently of report freshness.
 	storageClockSkew = 5 * time.Minute
 	// The Runner truncates its entries at this bound; the Server refuses
 	// anything larger instead of truncating silently.
@@ -357,7 +357,7 @@ func (s *Server) loadTrendLocked() {
 // whose facts are older than three missed collections.
 func (s *Server) runnerStorageViews(now time.Time) []runnerStorageView {
 	s.storageMu.Lock()
-	reports := make([]p.StorageReport, 0, len(s.storageReports))
+	reports := make([]storageReportRecord, 0, len(s.storageReports))
 	for _, r := range s.storageReports {
 		reports = append(reports, r)
 	}
@@ -367,8 +367,8 @@ func (s *Server) runnerStorageViews(now time.Time) []runnerStorageView {
 	for _, rep := range reports {
 		v := runnerStorageView{
 			ID:                  rep.ID,
-			At:                  rep.At,
-			Stale:               now.Sub(rep.At) >= storageStaleAfter,
+			At:                  rep.receivedAt.UTC(),
+			Stale:               rep.staleAt(now),
 			AdminBytes:          rep.AdminBytes,
 			AdminState:          rep.AdminState,
 			Disk:                rep.Disk,
@@ -614,7 +614,7 @@ func (s *Server) storageSnapshot(ctx context.Context, now time.Time) storageView
 	sort.SliceStable(runs, func(a, b int) bool { return runs[a].At.Before(runs[b].At) })
 	retention := &retentionView{At: now.UTC(), Batches: batches, Runs: runs}
 	return storageView{
-		GeneratedAt: now,
+		GeneratedAt: now.UTC(),
 		TotalBytes:  summary.TotalBytes,
 		TotalState:  summary.TotalState,
 		Runners:     runners,
@@ -644,7 +644,7 @@ func (s *Server) serveStorage(w http.ResponseWriter, r *http.Request) {
 
 // initStorageState prepares the observation state; called from New.
 func (s *Server) initStorageState() {
-	s.storageReports = map[string]p.StorageReport{}
+	s.storageReports = map[string]storageReportRecord{}
 	s.storageCollectFirstWait = 30 * time.Second
 	s.storageCollectInterval = 10 * time.Minute
 }

@@ -7,8 +7,8 @@ package server
 // needs_input marker from the interrupted step. The first retry of every
 // waitable failure — hosted CI included — backs off a positive interval, a
 // manual approve cannot bypass a running backoff, a human resume clears the
-// exhausted budget, the recovery window accumulates real time across
-// restarts, and a recovered step never passes its expired window to the
+// exhausted budget, a due retry survives downtime across restarts,
+// and a recovered step never passes its retry count to the
 // next independent failure.
 
 import (
@@ -212,11 +212,8 @@ func TestResumeClearsExhaustedWaitBudget(t *testing.T) {
 	}
 }
 
-// The recovery window accumulates real time from the first failure: a
-// restart that idles past the window pushes the next observed failure of
-// the same chain into the pause, instead of looping forever across
-// restarts.
-func TestWaitWindowAccumulatesAcrossRestartDowntime(t *testing.T) {
+// Restart downtime leaves the next retry due on the same failure chain.
+func TestWaitRetrySurvivesRestartDowntime(t *testing.T) {
 	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	h := &waitGet{fixture: f, failNext: 1}
@@ -229,31 +226,25 @@ func TestWaitWindowAccumulatesAcrossRestartDowntime(t *testing.T) {
 	if d.Wait == nil || d.Wait.Count != 1 {
 		t.Fatalf("the transient claim read armed the backoff: %+v", d.Wait)
 	}
-	// The Server restarts after an hour of downtime: the same chain's
-	// accumulated time is past the window, so the next observed failure
-	// pauses instead of arming another retry.
-	down := s.now().Add(time.Hour + time.Minute)
+	first, down := d.Wait.First, d.Wait.Next.Add(73*time.Minute)
 	s2, err := New(root, []p.Project{pr}, map[string]p.Host{pr.Name: h}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	real := s.now
 	s2.now = func() time.Time { return down }
-	_ = real
+	gets := h.gets
 	h.failNext = 1
 	if _, err := s2.Claim(ctx); err != nil {
 		t.Fatal(err)
 	}
 	d = readDecisionOr(t, ctx, pr, "opaque")
-	if d.Hold != "paused" {
-		t.Fatalf("downtime past the recovery window pauses the chain: %+v", d)
-	}
-	if !strings.Contains(d.Detail, "人工") {
-		t.Fatalf("the pause names the human handoff: %q", d.Detail)
+	if h.gets != gets+1 || d.Hold != "" || d.Wait == nil || d.Wait.Count != 2 ||
+		!d.Wait.First.Equal(first) || !d.Wait.Next.Equal(down.Add(time.Minute)) {
+		t.Fatalf("the claim read after downtime schedules retry 2: reads=%d hold=%q wait=%+v", h.gets-gets, d.Hold, d.Wait)
 	}
 }
 
-// A recovered step never passes its expired window to the next independent
+// A recovered step never passes its count to the next independent
 // failure: the checks chain accumulates while the same gate read keeps
 // failing — an ambiguous read serves the checks verdict — and the genuine
 // stage boundary (the merge landed, the post-merge read fails) arms a fresh
@@ -284,7 +275,7 @@ func TestChecksRecoveryThenMergeFailureArmsFreshChain(t *testing.T) {
 	}
 	// Now CI passes and the merge lands, but the post-merge read fails: a
 	// new stage's failure with a fresh count and a fresh first-failure
-	// time — the recovered checks never pass their window to it.
+	// time — the recovered checks never pass their count to it.
 	gate.state = ""
 	gate.fail = 1
 	advanceClock(t, s, waitBackoff(2, "checks")+time.Minute)
