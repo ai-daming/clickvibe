@@ -167,6 +167,11 @@ type delivery struct {
 	// a handoff keeps it verbatim so the next claim sees what was judged.
 	IssueTitle string `json:",omitempty"`
 	IssueBody  string `json:",omitempty"`
+	// Approval is the evidence of the human approval that set Authorized:
+	// the exact head it bound to, the baseline it stood on and the approval
+	// credentials. A queue park carries it into the lane slot; cancel and
+	// any unauthorized park leave it empty.
+	Approval *approvalTrace `json:",omitempty"`
 	// Queue documents a merge queue's mechanical derivation of the merged
 	// candidate: the reviewed candidate it stands on and the synthesized
 	// candidate the checks re-ran on. It is a diagnosis, not an
@@ -182,6 +187,23 @@ type queueTrace struct {
 	OriginBase string
 	Synth      string
 	SynthBase  string
+}
+
+// approvalTrace is the evidence of the original human approval a candidate
+// carries: the exact commit the approval bound to, the baseline that
+// candidate stood on (the comparison input for a later protected-path
+// re-verification), and the approval credentials — entry channel, actor and
+// request/message identifiers as the authenticated channel supplied them.
+// It is captured once when the human approves and is a fact, not an
+// authorization by itself: only the queue turn may derive authorization
+// from it, and a missing trace means no approval to inherit (fail closed).
+type approvalTrace struct {
+	Head      string
+	Base      string
+	Source    string `json:",omitempty"`
+	Actor     string `json:",omitempty"`
+	RequestID string `json:",omitempty"`
+	MessageID string `json:",omitempty"`
 }
 
 // derivation presents the trace in the protocol's handoff form.

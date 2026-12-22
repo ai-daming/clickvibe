@@ -953,6 +953,15 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		}
 		d.Delivery.Authorized = true
 		d.Delivery.ApprovalMessage = a.RequestID
+		// Capture the approval's evidence once, bound to the exact candidate
+		// the human acted on: the head, its baseline and the authenticated
+		// channel credentials. The queue turn, never the fact itself, decides
+		// whether this approval may later be inherited.
+		d.Delivery.Approval = &approvalTrace{
+			Head: a.Head, Base: d.Delivery.PR.Base,
+			Source: a.Source, Actor: a.Actor,
+			RequestID: a.RequestID, MessageID: a.MessageID,
+		}
 		// The human's own explicit gate decision: the approver just acted
 		// on the thread they read, so land runs without re-judging the
 		// comments for it.
@@ -981,6 +990,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			}
 			d.Delivery.Authorized = false
 			d.Delivery.ApprovalMessage = ""
+			d.Delivery.Approval = nil
 		}
 		d.Hold = "paused"
 		if a.Action == "cancel" {

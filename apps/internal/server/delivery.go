@@ -893,6 +893,7 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 	if x.Policy != policy(pr) {
 		x.Pending = ""
 		x.Authorized = false
+		x.Approval = nil
 		d.Hold = "needs_input"
 		d.Detail = "项目交付规则已变更，请按新规则重新执行检查和评审。"
 		// A deterministic refusal is visible as what it is: the spent wait

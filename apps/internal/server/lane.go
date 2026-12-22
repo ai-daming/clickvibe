@@ -91,6 +91,12 @@ type laneSlot struct {
 	// Queue is the derivation chain the carried candidate stands on when
 	// it is itself a synthesis of the recorded review.
 	Queue *queueTrace `json:"queue,omitempty"`
+	// Approval is the original candidate's human-approval evidence, carried
+	// from the delivery when it parked authorized: the approved head, its
+	// baseline and the approval credentials. It is a fact for the queue
+	// turn to judge, never an authorization by itself; a nil trace on a
+	// legacy or unauthorized record means no approval to inherit.
+	Approval *approvalTrace `json:"approval,omitempty"`
 	// The exact issue version the review judged, kept so a lane return can
 	// hand the round's facts to the next Lead.
 	Title string `json:"title,omitempty"`
@@ -410,6 +416,13 @@ func (s *Server) parkDelivery(ctx context.Context, pr p.Project, i p.Issue, d *d
 		slot.Evidence, slot.Summary = x.Evidence, x.Summary
 		slot.Queue = x.Queue
 		slot.Title, slot.Body = x.IssueTitle, x.IssueBody
+		// The original human approval's evidence travels with the carried
+		// candidate: only a slot whose candidate actually holds an approval
+		// carries a trace, and only the queue turn may act on it. An
+		// unauthorized candidate carries none — nothing to inherit.
+		if x.Authorized {
+			slot.Approval = x.Approval
+		}
 		d.Delivery = nil
 	} else {
 		// The PR stands and no write is in flight; the position only waits
