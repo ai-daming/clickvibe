@@ -461,7 +461,13 @@ func TestQueueManualApprovalBindsExactSynthesizedHead(t *testing.T) {
 	}
 }
 
-func TestQueueApprovingOldHeadBeforeSynthesisStillNeedsFreshApproval(t *testing.T) {
+// The human approves the exact published head while it parks for a
+// mechanical re-verification (#664). Since #667, a clean synthesis with an
+// unchanged patch on a globally manual project inherits that original
+// approval: the synthesized head merges with no second approval click, and
+// the recorded review, the approval trace and the audit derivation all stay
+// bound to the immutable true human origin.
+func TestQueueApprovalInheritedOnCleanResynthesis(t *testing.T) {
 	s, f, pr, _ := setup(t, true)
 	j, r := readyFor(t, s, "opaque", "one.txt")
 	if err := s.Finish(t.Context(), j.Claim, r); err != nil {
@@ -474,7 +480,8 @@ func TestQueueApprovingOldHeadBeforeSynthesisStillNeedsFreshApproval(t *testing.
 	// that queue entry is a normal outcome, not an error.
 	advance(t, f, pr, "base0", "0")
 	ctx := t.Context()
-	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: "opaque", Head: r.Head}); err != nil {
+	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: "opaque", Head: r.Head,
+		Source: "web", Actor: "web:basic:alice", RequestID: "req-queue-667"}); err != nil {
 		t.Fatalf("the approval of the exact published head must enter the merge queue: %v", err)
 	}
 	if f.merges != 0 {
@@ -492,8 +499,22 @@ func TestQueueApprovingOldHeadBeforeSynthesisStillNeedsFreshApproval(t *testing.
 		t.Fatal(err)
 	}
 	d, _ := readDecision(ctx, pr, "opaque")
-	if d.Hold != "approval" || d.Delivery.Authorized || d.Delivery.PR.Head != syn {
-		t.Fatalf("the prior approval must not carry over to the synthesized head: %+v", d.Delivery)
+	if f.merges != 1 || !f.issues[0].Closed {
+		t.Fatalf("the inherited approval must merge the synthesized head without a second click: %+v", f)
+	}
+	if !d.Delivery.Authorized || d.Delivery.PR.Head != syn {
+		t.Fatalf("the synthesized head must carry the inherited authorization: %+v", d.Delivery)
+	}
+	// The approval trace keeps the immutable true human origin: the exact
+	// head the human approved and its baseline, never the synthesis.
+	if d.Delivery.Approval == nil || d.Delivery.Approval.Head != r.Head ||
+		d.Delivery.Approval.Base != r.Review.Base || d.Delivery.Approval.RequestID != "req-queue-667" {
+		t.Fatalf("the inherited delivery must keep the original approval trace: %+v", d.Delivery.Approval)
+	}
+	// The derivation names the approved origin and the synthesis.
+	if d.Delivery.Queue == nil || d.Delivery.Queue.Origin != r.Head || d.Delivery.Queue.Synth != syn ||
+		d.Delivery.Queue.SynthBase != vj.Base {
+		t.Fatalf("the derivation must name the approved origin and the synthesis: %+v", d.Delivery.Queue)
 	}
 	// The delivery review keeps its original binding while the PR names the
 	// synthesized head: the approval the human gave was for that exact old
@@ -501,11 +522,18 @@ func TestQueueApprovingOldHeadBeforeSynthesisStillNeedsFreshApproval(t *testing.
 	if d.Delivery.Review.Head != r.Head || d.Delivery.Review.Base != r.Review.Base || f.records != 1 {
 		t.Fatalf("the recorded review must stay on the original candidate: %+v records=%d", d.Delivery, f.records)
 	}
-	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: "opaque", Head: syn}); err != nil {
-		t.Fatal(err)
+	found := false
+	for _, e := range deliveryAuditEvents(t, s, pr, "opaque") {
+		if strings.Contains(e.Text, "沿用原人工批准") && strings.Contains(e.Text, r.Head) && strings.Contains(e.Text, syn) {
+			found = true
+		}
 	}
-	if f.merges != 1 || !f.issues[0].Closed {
-		t.Fatalf("the fresh approval of the exact head merges: %+v", f)
+	if !found {
+		t.Fatal("the inheritance must record the origin approval, credentials and synthesis in the audit")
+	}
+	// A second approval after the inherited merge is refused.
+	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: "opaque", Head: syn}); err == nil {
+		t.Fatal("an approval after the inherited merge must be refused")
 	}
 }
 

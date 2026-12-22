@@ -154,8 +154,9 @@ type delivery struct {
 	Pending    string
 	Authorized bool
 	// Manual records that this delivery required a human approval by
-	// project rule or protected path. A queue-synthesized head never
-	// inherits the approval of the old candidate when this is set.
+	// project rule or protected path. A queue-synthesized head inherits
+	// the carried original approval only under the #667 safety conditions;
+	// any doubt fails closed to a fresh approval.
 	Manual bool `json:",omitempty"`
 	// FeedbackDigest identifies the human feedback the delivering round had
 	// verified as read: a queue re-park carries it into its slot, so the
@@ -451,11 +452,20 @@ func protected(ctx context.Context, pr p.Project, base, head string) (bool, erro
 		return false, e
 	}
 	for _, name := range strings.Split(paths, "\x00") {
-		for _, v := range pr.ProtectedPaths {
-			prefix := strings.TrimSuffix(strings.TrimSuffix(v, "/**"), "/")
-			if ok, e := filepath.Match(v, name); e != nil || ok || strings.HasPrefix(name, prefix+"/") || name == prefix {
-				return true, e
-			}
+		if hit, e := protectedPathHit(pr, name); e != nil || hit {
+			return true, e
+		}
+	}
+	return false, nil
+}
+
+// protectedPathHit reports whether one changed path hits a protected-path
+// pattern; a malformed pattern counts as a hit with its error.
+func protectedPathHit(pr p.Project, name string) (bool, error) {
+	for _, v := range pr.ProtectedPaths {
+		prefix := strings.TrimSuffix(strings.TrimSuffix(v, "/**"), "/")
+		if ok, e := filepath.Match(v, name); e != nil || ok || strings.HasPrefix(name, prefix+"/") || name == prefix {
+			return true, e
 		}
 	}
 	return false, nil
