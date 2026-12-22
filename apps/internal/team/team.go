@@ -39,9 +39,10 @@ const (
 var modelLogChunk = 8 << 20
 
 type msg struct {
-	item string // Team-assigned dispatch identity, never supplied by the model
-	From string `json:"from"`
-	Text string `json:"text"`
+	feedbackRevision int    // order within one Lead call, never model input
+	item             string // Team-assigned dispatch identity, never supplied by the model
+	From             string `json:"from"`
+	Text             string `json:"text"`
 }
 
 type assignment struct {
@@ -2228,6 +2229,11 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		return operation{}, fmt.Errorf("phase model-call: all configured models are in billing/quota cooldown: %s", protocol.DiagnosticTail(reasonText))
 	}
 
+	var feedback *activeFeedback
+	if m.role == "lead" && !reply && t.seen != nil {
+		feedback = t.watchFeedback(ctx)
+		defer feedback.stop() // also join on failures and cancellation
+	}
 	var lastErr error
 	var waitableErr error
 	for i, candArgv := range ready {
@@ -2355,6 +2361,14 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 				t.markExtWait(err)
 			}
 			return operation{}, fmt.Errorf("phase model-call: %w", err)
+		}
+		if feedback != nil {
+			if readErr := feedback.finish(t, &out, inbox, read); readErr != nil {
+				if protocol.IsTransient(readErr) {
+					return operation{}, readErr
+				}
+				return operation{}, fmt.Errorf("read comments during Lead turn: %s", protocol.Diagnostic(readErr.Error()))
+			}
 		}
 		t.rememberCurrent(m, session.gen, fmt.Sprintf("%s: %s", m.role, oneLine(stdout)))
 		if session.resumedWorker && out.Action == "" {
