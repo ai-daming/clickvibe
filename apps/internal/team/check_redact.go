@@ -23,15 +23,14 @@ type checkSecret struct {
 	repl []byte
 }
 
-// isTrivialControlValue reports whether v is a boolean/null control word.
-// Runners export credential-prefixed variables with such values (for example
-// GITHUB_ACTIONS=true, GITHUB_REF_PROTECTED=false); a real credential is
-// never exactly one of these words, and treating them as exact secrets would
-// rewrite the JSON booleans true/false in archived originals into unquoted
-// [redacted] and break parseability.
-func isTrivialControlValue(v string) bool {
-	switch strings.ToLower(v) {
-	case "true", "false", "null", "yes", "no", "on", "off":
+// githubCIMetadataEnv reports whether a variable is GitHub runner metadata:
+// a boolean the CI platform sets about the run, not a credential. Its value
+// (GITHUB_ACTIONS=true, GITHUB_REF_PROTECTED=false) is therefore excluded
+// from the exact-secret table by variable name — never by value, because a
+// genuine credential is free to be any literal including true/false/null.
+func githubCIMetadataEnv(key string) bool {
+	switch key {
+	case "GITHUB_ACTIONS", "GITHUB_REF_PROTECTED":
 		return true
 	}
 	return false
@@ -53,9 +52,13 @@ func checkArchiveSecrets(t *team) []checkSecret {
 
 // archiveSecretsFor lists the claim-scoped secrets of one claim directory —
 // its path and realpath, and its key (the directory name is the claim
-// credential) — plus the credential environment values. It backs both the
-// live team's archive boundary and the recovery paths that scrub a claim
-// no live team owns.
+// credential) — plus the credential environment values, except the GitHub
+// runner metadata booleans classified by name: their values are platform
+// facts, not credentials, and treating them as exact secrets would rewrite
+// the JSON booleans true/false in archived originals into unquoted
+// [redacted] and break parseability. Every other credential value is an
+// exact secret by variable name alone — a genuine credential may be any
+// literal, including true/false/null.
 func archiveSecretsFor(claimDir, key string) []checkSecret {
 	byValue := map[string]string{}
 	add := func(v, repl string) {
@@ -81,7 +84,7 @@ func archiveSecretsFor(claimDir, key string) []checkSecret {
 			continue
 		}
 		if strings.HasPrefix(k, "CV_") || strings.HasPrefix(k, "CLICKVIBE_") || checkCredentialEnv(k) {
-			if isTrivialControlValue(v) {
+			if githubCIMetadataEnv(k) {
 				continue
 			}
 			add(v, "[redacted]")

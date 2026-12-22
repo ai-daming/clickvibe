@@ -303,7 +303,9 @@ var secretPattern = regexp.MustCompile(`(?i)\b(bearer|token|password|passwd|secr
 
 // redactSecrets replaces credential-shaped strings and the values of CV_* and
 // CLICKVIBE_* environment variables with [redacted], so a leaked credential
-// never survives in a bounded, one-line failure cause.
+// never survives in a bounded, one-line failure cause. Every configured
+// credential value is an exact secret by variable name alone: a genuine
+// credential may be any literal, including true/false/null.
 func redactSecrets(s string) string {
 	s = secretPattern.ReplaceAllString(s, "$1 [redacted]")
 	for _, kv := range os.Environ() {
@@ -312,7 +314,10 @@ func redactSecrets(s string) string {
 			continue
 		}
 		k, v := kv[:i], kv[i+1:]
-		if (strings.HasPrefix(k, "CV_") || strings.HasPrefix(k, "CLICKVIBE_")) && v != "" && !isTrivialControlValue(v) {
+		if v == "" {
+			continue
+		}
+		if (strings.HasPrefix(k, "CV_") || strings.HasPrefix(k, "CLICKVIBE_")) && !githubCIMetadataEnv(k) {
 			s = strings.ReplaceAll(s, v, "[redacted]")
 		}
 	}

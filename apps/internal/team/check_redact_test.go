@@ -497,12 +497,14 @@ exit 5`
 	}
 }
 
-// Managed CI runners export credential-prefixed variables whose values are
-// plain control words (GITHUB_ACTIONS=true, GITHUB_REF_PROTECTED=false). The
-// archive boundary must keep redacting a genuine credential carried by such
-// a variable while never treating the control word itself as an exact
-// secret: rewriting every JSON boolean true/false into unquoted [redacted]
-// destroyed the parseability of archived tool bodies (issue #642 CI).
+// Managed CI runners export credential-prefixed metadata booleans whose
+// values are plain control words (GITHUB_ACTIONS=true,
+// GITHUB_REF_PROTECTED=false). Those two variables are excluded from the
+// exact-secret table by variable name, so the JSON booleans true/false in
+// archived originals stay parseable. Every other credential variable is an
+// exact secret by name alone: its value is redacted whatever literal it
+// carries, including true/false/null (CV_ADMIN_PASSWORD etc), because there
+// is no evidence real credentials never equal a control word.
 func TestArchiveBoundaryKeepsJSONBooleansParseableUnderControlValuedEnv(t *testing.T) {
 	t.Setenv("GITHUB_ACTIONS", "true")
 	t.Setenv("GITHUB_REF_PROTECTED", "false")
@@ -511,7 +513,7 @@ func TestArchiveBoundaryKeepsJSONBooleansParseableUnderControlValuedEnv(t *testi
 	for _, sec := range scrub {
 		v := string(sec.old)
 		if v == "true" || v == "false" {
-			t.Fatalf("control word %q must not become an exact secret", v)
+			t.Fatalf("CI metadata value %q must not become an exact secret", v)
 		}
 	}
 	body := `{"content":[{"type":"text","text":"ok"}],"isError":false,"nested":{"flag":true}}`
@@ -521,5 +523,38 @@ func TestArchiveBoundaryKeepsJSONBooleansParseableUnderControlValuedEnv(t *testi
 	}
 	if !strings.Contains(scrubTextWith(scrub)("tok "+os.Getenv("GITHUB_TOKEN")), "[redacted]") {
 		t.Fatalf("a genuine credential value must still be redacted")
+	}
+}
+
+// The metadata classification is by variable name, not by value: a metadata
+// variable is excluded whatever literal it carries, and a credential-valued
+// control word on an actual credential variable is still an exact secret —
+// both in the archive boundary and in the failure-cause redactor.
+func TestCIMetadataClassifiedByNameNotValue(t *testing.T) {
+	t.Setenv("GITHUB_ACTIONS", "ghp_MetadataLooksLikeAToken000000")
+	t.Setenv("CV_ADMIN_PASSWORD", "true")
+	t.Setenv("GITHUB_TOKEN", "false")
+	scrub := scrubTextWith(archiveSecretsFor("", ""))
+	if got := scrub("action=" + os.Getenv("GITHUB_ACTIONS")); strings.Contains(got, "[redacted]") {
+		t.Fatalf("GITHUB_ACTIONS must be excluded by name whatever its value: %q", got)
+	}
+	if got := scrub("pw=" + os.Getenv("CV_ADMIN_PASSWORD")); got != "pw=[redacted]" {
+		t.Fatalf("a control-word value on a real credential must be redacted: %q", got)
+	}
+	if got := scrub("tok=" + os.Getenv("GITHUB_TOKEN")); got != "tok=[redacted]" {
+		t.Fatalf("a control-word value on GITHUB_TOKEN must be redacted: %q", got)
+	}
+	if got := redactSecrets("pw=" + os.Getenv("CV_ADMIN_PASSWORD")); got != "pw=[redacted]" {
+		t.Fatalf("failure cause must redact a control-word credential value: %q", got)
+	}
+}
+
+// With no control-word credential configured, an ordinary control word in a
+// failure cause travels unchanged: the redactor keys on configured variable
+// values and credential shapes, not on bare boolean words.
+func TestRedactSecretsKeepsBareControlWordsWithoutCredentialEnv(t *testing.T) {
+	t.Setenv("CV_ADMIN_PASSWORD", "")
+	if got := redactSecrets("flag=true stay"); got != "flag=true stay" {
+		t.Fatalf("failure cause must not treat a bare control word as a secret: %q", got)
 	}
 }
