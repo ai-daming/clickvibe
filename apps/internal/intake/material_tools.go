@@ -32,6 +32,15 @@ type materialTurn struct {
 	// transcriber 是本次轮次装配的语音转写后端（可为 nil）：随 Handler
 	// 实例显式传递，不经全局状态，并发轮次互不可见；其版本并入派生键。
 	transcriber *speechTranscriber
+	// observe receives the exact original bytes of every material actually
+	// read during this turn so the call record carries its digest.
+	observe func(Attachment, []byte)
+}
+
+func (t *materialTurn) noteRead(a Attachment, b []byte) {
+	if t != nil && t.observe != nil {
+		t.observe(a, b)
+	}
 }
 
 func (t *materialTurn) tools(h modeltools.Handler) modeltools.Handler {
@@ -76,6 +85,7 @@ func (t *materialTurn) read(id string) modeltools.Result {
 	if err != nil {
 		return modeltools.Reply("", err)
 	}
+	t.noteRead(a, b)
 	if previewImage(a.ContentType) {
 		return modeltools.Result{Content: []map[string]string{{"type": "image", "mimeType": a.ContentType, "data": base64.StdEncoding.EncodeToString(b)}}}
 	}
@@ -117,6 +127,7 @@ func (t *materialTurn) readLocated(id string, raw json.RawMessage) modeltools.Re
 	if err != nil {
 		return modeltools.Reply("", err)
 	}
+	t.noteRead(a, b)
 	a.Data = b // 片段读取器按约定直接拿原件字节，不经手授权通道
 	key := derivationCacheKey(cat, reader.Version+transcribeVersionSuffix(t.transcriber), locKey, contentFingerprint(b))
 	t.mu.Lock()
@@ -226,6 +237,7 @@ func (t *materialTurn) attach(args json.RawMessage) (string, error) {
 			if err != nil {
 				return "", err
 			}
+			t.noteRead(a, b)
 			source = b
 		}
 		mime, data, err := renderArtifact(arg.Name, arg.Content, arg.Boxes, source)
@@ -278,6 +290,7 @@ func (t *materialTurn) attachSegment(arg attachArgs, start float64, end *float64
 	if err != nil {
 		return Attachment{}, "", err
 	}
+	t.noteRead(a, b)
 	a.Data = b
 	dur, _, derr := mediaDuration(a)
 	win, _, gaps := resolveAudioWindow(start, end, dur, derr == nil)

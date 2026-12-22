@@ -40,10 +40,11 @@ func requestFailure(path string, err error) error {
 
 // Client calls a Registry over HTTP for exactly one active scope.
 type Client struct {
-	base   string
-	token  string
-	scope  string
-	client *http.Client
+	base         string
+	token        string
+	scope        string
+	archiveToken string
+	client       *http.Client
 }
 
 // NewClient returns a client for scope on the registry served at server.

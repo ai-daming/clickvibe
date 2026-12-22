@@ -2,8 +2,10 @@ package connector
 
 import (
 	"context"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
 // StartDevelopment runs the explicitly authorized contract round behind a
@@ -34,17 +36,29 @@ func (e *Engine) StartDevelopment(ctx context.Context, user, id, round string) (
 		return Turn{ConversationID: c.ID, Reply: "本会话已创建 Issue #" + c.IssueID + "，请在工单中继续，无需重复开工。"}, nil
 	}
 	if round == "" || round != c.DevRound {
-		return Turn{}, failStatus(409, "start", "「开始开发」入口已过期，请继续发送消息后重新获取")
+		err := failStatus(409, "start", "「开始开发」入口已过期，请继续发送消息后重新获取")
+		e.recordRefusalLocked(c, "start", c.Confirmable, round, "expired", err)
+		_ = e.saveLocked()
+		return Turn{}, err
 	}
 	if c.busy {
+		e.recordRefusalLocked(c, "start", c.Confirmable, round, "busy", busy)
+		_ = e.saveLocked()
 		return Turn{}, busy
 	}
 	if e.cfg.Intake.URL == "" {
+		e.recordRefusalLocked(c, "start", c.Confirmable, round, "disabled", disabled)
+		_ = e.saveLocked()
 		return Turn{}, disabled
 	}
 	c.confirming = make(chan struct{})
 	c.busy = true
 	defer func() { close(c.confirming); c.confirming = nil; c.busy = false }()
+	version := c.Confirmable
+	seq := e.enqueueDecisionFactLocked(c, "start:"+round+":authorized", protocol.IntakeDecision{
+		Action: "start", Actor: user, DraftVersion: version, RequestID: round, Outcome: "authorized",
+	}, time.Time{})
+	_ = e.saveLocked()
 	var turn Turn
 	var err error
 	if c.Pending != nil {
@@ -52,14 +66,27 @@ func (e *Engine) StartDevelopment(ctx context.Context, user, id, round string) (
 		// unknown: settle it instead of starting a new round.
 		turn, err = e.resumeLocked(ctx, c)
 	} else {
-		q := dialog.Request{Start: true}
+		q := dialog.Request{Start: true, ArchiveSeq: seq}
 		q.Messages = c.Messages[max(0, len(c.Messages)-21):]
 		turn, err = e.roundLocked(ctx, c, q)
 	}
 	if err != nil {
+		e.recordRefusalLocked(c, "start", version, round, "failed", err)
+		_ = e.saveLocked()
 		// The token stays valid so a failed or uncertain round can be
 		// retried; the resume above settles an uncertain create.
 		return turn, err
+	}
+	if turn.Item != nil {
+		e.enqueueDecisionFactLocked(c, "start:"+round+":result", protocol.IntakeDecision{
+			Action: "start", Actor: user, DraftVersion: version, Issue: turn.Item.Issue.ID,
+			RequestID: round, Outcome: "created",
+		}, e.st.now())
+	} else if turn.Draft != nil {
+		e.enqueueDecisionFactLocked(c, "start:"+round+":result", protocol.IntakeDecision{
+			Action: "start", Actor: user, DraftVersion: turn.Draft.Version,
+			RequestID: round, Outcome: "pending",
+		}, e.st.now())
 	}
 	// The click consumed the authorization; the conversation is now bound
 	// (or carries a confirmable draft from the duplicate path).
@@ -69,7 +96,7 @@ func (e *Engine) StartDevelopment(ctx context.Context, user, id, round string) (
 	if turn.Item != nil {
 		role = "server"
 	}
-	c.Messages = append(c.Messages, message{Role: role, At: c.UpdatedAt, Text: turn.Reply})
+	e.appendMessageLocked(c, message{Role: role, At: c.UpdatedAt, Text: turn.Reply})
 	trimMessages(c)
-	return turn, e.st.save()
+	return turn, e.saveLocked()
 }

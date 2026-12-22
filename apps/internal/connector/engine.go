@@ -110,7 +110,8 @@ func newEngine(desk protocol.Desk, cfg Config) (*Engine, error) {
 	if err := cfg.Feishu.validate(); err != nil {
 		return nil, err
 	}
-	st, err := newStore(cfg.DataDir)
+	_, archiveEnabled := desk.(intakeArchive)
+	st, err := newStoreMode(cfg.DataDir, archiveEnabled)
 	if err != nil {
 		return nil, err
 	}
@@ -130,6 +131,14 @@ func newEngine(desk protocol.Desk, cfg Config) (*Engine, error) {
 	}
 	if cfg.OnRoundUpdate != nil {
 		e.rounds = newRoundHub(cfg.OnRoundUpdate)
+	}
+	if archiveEnabled && cfg.Registry != nil {
+		if store, ok := desk.(protocol.IntakeArchive); ok {
+			cfg.Registry.BindArchive(store, e.resolveIntakeArchiveScope)
+		}
+	}
+	if archiveEnabled {
+		e.reconcileArchiveLocked()
 	}
 	e.recoverAuditOnStartup()
 	return e, nil
@@ -295,15 +304,18 @@ func (e *Engine) boundTurnLocked(ctx context.Context, conv *conversation, text s
 	// away with the new message, never on a mere view.
 	conv.ArchivedAt = time.Time{}
 	if len(atts) > 0 {
-		conv.Messages = append(conv.Messages, message{At: e.st.now(), Role: "user", RequestID: round, Attachments: atts})
+		for _, a := range atts {
+			e.enqueueAttachmentFactLocked(conv, a, e.st.now())
+		}
+		e.appendMessageLocked(conv, message{At: e.st.now(), Role: "user", RequestID: round, Attachments: atts})
 	}
 	reply := known.Reply()
 	if err == nil && conv.Kind != "feishu" && reply != "" {
-		conv.Messages = append(conv.Messages, message{At: e.st.now(), Role: "server", Text: reply})
+		e.appendMessageLocked(conv, message{At: e.st.now(), Role: "server", Text: reply})
 	}
 	trimMessages(conv)
 	conv.UpdatedAt = e.st.now()
-	if saveErr := e.st.save(); saveErr != nil {
+	if saveErr := e.saveLocked(); saveErr != nil {
 		return Turn{}, causef("评论已发送，本地记录", e.secrets, saveErr)
 	}
 	if err != nil {
@@ -359,11 +371,11 @@ func (e *Engine) directCreate(ctx context.Context, project, title, body, user st
 	if user != "" {
 		c := e.st.newConversation("web", user, project, "")
 		c.IssueID, c.IssueURL = issue.ID, issue.URL
-		c.Messages = []message{{Role: "server", At: e.st.now(), Text: receipt}}
+		e.appendMessageLocked(c, message{Role: "server", At: e.st.now(), Text: receipt})
 	}
 	e.st.st.Creates[reqID] = createRecord{IssueID: issue.ID, URL: issue.URL, Title: issue.Title, Body: issue.Body, At: e.st.now()}
 	e.st.evict()
-	if err := e.st.save(); err != nil {
+	if err := e.saveLocked(); err != nil {
 		return issue, err
 	}
 	return issue, nil
@@ -716,15 +728,58 @@ func validAction(a protocol.Action) error {
 	return nil
 }
 
+// trimMessages drops old display messages only after their original facts
+// are archived. A message whose archive fact is still pending in the durable
+// outbox (or a legacy conversation not yet reconciled) is never trimmed.
 func trimMessages(conv *conversation) {
-	if len(conv.Messages) > maxMessagesPerCov {
-		conv.Messages = conv.Messages[len(conv.Messages)-maxMessagesPerCov:]
+	if len(conv.Messages) <= maxMessagesPerCov {
+		return
+	}
+	if !conv.ArchiveReconciled {
+		return
+	}
+	pending := map[string]bool{}
+	for _, f := range conv.ArchiveOutbox {
+		if f.Kind == protocol.IntakeKindMessage {
+			pending[f.Key] = true
+		}
+	}
+	drop := len(conv.Messages) - maxMessagesPerCov
+	for i := 0; i < drop; i++ {
+		if id := conv.Messages[i].ID; id != "" && pending[id] {
+			drop = i
+			break
+		}
+	}
+	if drop > 0 {
+		conv.Messages = conv.Messages[drop:]
 	}
 }
 
+// trimDrafts drops old draft versions only after every dropped version is
+// confirmed into the archive outbox.
 func trimDrafts(conv *conversation) {
-	if len(conv.Drafts) > maxDraftsPerConv {
-		conv.Drafts = conv.Drafts[len(conv.Drafts)-maxDraftsPerConv:]
+	if len(conv.Drafts) <= maxDraftsPerConv {
+		return
+	}
+	if !conv.ArchiveReconciled {
+		return
+	}
+	pending := map[int]bool{}
+	for _, f := range conv.ArchiveOutbox {
+		if f.Kind == protocol.IntakeKindDraft && f.Draft != nil {
+			pending[f.Draft.Version] = true
+		}
+	}
+	drop := len(conv.Drafts) - maxDraftsPerConv
+	for i := 0; i < drop; i++ {
+		if pending[conv.Drafts[i].Version] {
+			drop = i
+			break
+		}
+	}
+	if drop > 0 {
+		conv.Drafts = conv.Drafts[drop:]
 	}
 }
 
@@ -815,10 +870,19 @@ func (e *Engine) Reuse(ctx context.Context, user, convID string, version int, is
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if c := e.st.st.Convs[convID]; c != nil && c.User == user && (c.busy || c.Pending != nil) {
+		e.recordRefusalLocked(c, "reuse", version, "", "busy", busy)
+		_ = e.saveLocked()
 		return protocol.Issue{}, busy
 	}
 	item, err := e.reuseLocked(ctx, user, convID, version, issueID)
-	return item.Issue, err
+	if err != nil {
+		if c := e.st.st.Convs[convID]; c != nil && c.User == user {
+			e.recordRefusalLocked(c, "reuse", version, issueID, "refused", err)
+			_ = e.saveLocked()
+		}
+		return protocol.Issue{}, err
+	}
+	return item.Issue, nil
 }
 
 func (e *Engine) reuseLocked(ctx context.Context, user, convID string, version int, issueID string) (protocol.Item, error) {
@@ -874,7 +938,11 @@ func (e *Engine) reuseLocked(ctx context.Context, user, convID string, version i
 	conv.Reused = true
 	conv.ArchivedAt = time.Time{} // 绑定是真正的重新激活
 	conv.UpdatedAt = e.st.now()
-	if err := e.st.save(); err != nil {
+	e.enqueueDecisionFactLocked(conv, fmt.Sprintf("reuse:v%d:%s:%s", version, issueID, d.RequestID), protocol.IntakeDecision{
+		Action: "reuse", Actor: user, DraftVersion: version,
+		Issue: item.Issue.ID, RequestID: d.RequestID, Outcome: "reused",
+	}, conv.UpdatedAt)
+	if err := e.saveLocked(); err != nil {
 		return protocol.Item{}, err
 	}
 	return item, nil
