@@ -68,7 +68,7 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 		defs = append(defs, modeltools.Definition{Name: "cv_" + name, Description: description, Schema: schema})
 	}
 	add("team", "See the team, roles, availability and worker capacity. Pass member to see a teammate's task, status, latest completed result and shared files. Pass member and artifact with an optional byte offset to read a page of a file from a member's shared artifacts directory; repeated calls with the returned offset page through large or UTF-8 text, and binary files come back as base64.", "member?", "artifact?", "offset?")
-	add("talk", "Send a private, free-form message to a teammate by ID (including lead and review).", "to", "message")
+	add("talk", "Send a private, free-form message to a teammate by ID (including lead and review). A Lead message can resume a worker's checkout. A message alone never delivers changes.", "to", "message")
 	add("inbox", "Read your new messages.")
 	if board {
 		readDesc := "Read public posts newest first across managed projects. Filter by query (text), project, issue or mine. Pass next_before as before with the same filters to continue. Posts include quoted excerpts."
@@ -85,7 +85,7 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 	}
 	switch role {
 	case "lead":
-		add("assign", "Delegate tasks to one or more workers in isolated checkouts. Each assignment needs a unique member ID and a task; a new member may also name an available specialist definition by ID in specialist (members of one specialty are distinguished by their IDs). Supply the plan in spec if the project requires it.", "assignments", "spec?")
+		add("assign", "Delegate tasks to one or more workers in isolated checkouts. Each assignment needs a unique member ID and a task; a new member may also name an available specialist definition by ID in specialist (members of one specialty are distinguished by their IDs). Busy workers receive follow-ups in order, continuing serially if the current handoff is sealed. Supply the plan in spec if the project requires it.", "assignments", "spec?")
 		add("stop", "Stop a worker and withdraw its unintegrated result. Integrated code stays.", "to", "summary?")
 		add("wait", "Wait for a message or a worker result.")
 		add("integrate", "Refresh the target branch and merge finished work. Select worker IDs, omit integrate for all finished work, or pass [] to sync only.", "integrate?")
@@ -95,7 +95,7 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 		add("comment", "Post a comment to the human without waiting for a reply. Write in plain business language a non-engineer can act on: do not rely on internal review IDs (such as F3/F6), commit SHAs, or low-level infrastructure terms, and do not ask for a real-device acceptance environment or test endpoints by default.", "message")
 		add("no_changes", "Report that the original target already satisfies the request.", "summary")
 	case "worker":
-		add("done", "Submit your work and describe the result and checks. The harness records the commits.", "summary")
+		add("done", "Submit your work and describe the result and checks. The harness records the commits. A reply to a follow-up question without edits can use cv_talk alone.", "summary")
 	case "reviewer":
 		reviewFields := func(required ...string) []string {
 			return append(required, "scope?", "acceptance?", "evidence?", "architecture?", "object?", "object_digest?", "findings?")
@@ -108,23 +108,25 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 }
 
 type toolSession struct {
-	inboxSuffix string // only the appended message part of a cv_exec result
-	ctx         context.Context
-	team        *team
-	me          *member
-	defs        []modeltools.Definition
-	prog        *progressTracker // tool-call activity signal for the member watchdog
-	gen         int              // the member history generation this session was born in
-	reply       bool
-	mb          *sessionMailbox // ordered claim window over the member's inbox (#735)
-	initial     []msg           // batches this session's model actually saw; received-logged at CLI start
-	mu          sync.Mutex
-	receipts    map[string]receipt
-	next        operation
-	used        bool
-	closed      bool
-	attempt     int         // 1-based attempt within this member round (fallback order); set by the round loop
-	launch      *launchSpan // one actual CLI launch; nil without an attached journal
+	resumedWorker bool
+	inboxSuffix   string // only the appended message part of a cv_exec result
+	ctx           context.Context
+	team          *team
+	me            *member
+	defs          []modeltools.Definition
+	prog          *progressTracker // tool-call activity signal for the member watchdog
+	gen           int              // the member history generation this session was born in
+	reply         bool
+	mb            *sessionMailbox // ordered claim window over the member's inbox (#735)
+	initial       []msg           // batches this session's model actually saw; received-logged at CLI start
+	mu            sync.Mutex
+	receipts      map[string]receipt
+	next          operation
+	used          bool
+	closed        bool
+	attempt       int         // 1-based attempt within this member round (fallback order); set by the round loop
+	launch        *launchSpan // one actual CLI launch; nil without an attached journal
+	answeredLead  bool        // this session sent a private message to the lead
 }
 type receipt struct {
 	key    string
@@ -402,8 +404,15 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			if err := t.queueMessage(s.ctx, m.id, op.To, op.Message); err != nil {
 				return "", err
 			}
-		} else if err := t.deliver(s.ctx, m.id, op.To, op.Message); err != nil {
-			return "", err
+		} else {
+			resumed, err := t.deliver(s.ctx, m.id, op.To, op.Message)
+			if err != nil {
+				return "", err
+			}
+			s.resumedWorker = s.resumedWorker || resumed
+		}
+		if op.To == "lead" {
+			s.answeredLead = true
 		}
 		return "Message sent. Check your inbox for replies.", nil
 	case "comment":

@@ -59,8 +59,9 @@ func TestAssignReceiptReplay(t *testing.T) {
 }
 
 // TestAssignBatchItems pins per-item accounting in t.assign: every rejection
-// names its item and the original reason, the busy member's new item is not
-// dispatched, and the older done is reported under its own old item.
+// names its item and the original reason, the busy member's new item is
+// queued in its inbox for a follow-up round instead of being dispatched, and
+// the older done is reported under its own old item.
 func TestAssignBatchItems(t *testing.T) {
 	tm, sink, _ := journalTeam(t)
 	tm.members["w1"] = &member{id: "w1", role: "worker", deleg: 2, item: "old/1", stop: func() {}}
@@ -73,7 +74,20 @@ func TestAssignBatchItems(t *testing.T) {
 	if err != nil {
 		t.Fatalf("assign: %v", err)
 	}
-	tm.finishWorker(t.Context(), &workResult{id: "w1", deleg: 2, item: "old/1", summary: "ok"})
+	// Same-executor follow-up: finishWorker consumes the queued Lead input,
+	// keeps w1 busy at one active round and moves it to round 3 on item new/2.
+	if !tm.finishWorker(t.Context(), &workResult{id: "w1", deleg: 2, item: "old/1", summary: "ok"}) {
+		t.Fatalf("finishWorker must keep w1 running for the queued item")
+	}
+	if !tm.busy["w1"] || tm.active != 1 {
+		t.Fatalf("w1 must stay busy with one active round, busy=%v active=%d", tm.busy["w1"], tm.active)
+	}
+	if tm.members["w1"].deleg != 3 || tm.members["w1"].item != "new/2" {
+		t.Fatalf("w1 must advance to round 3 on item new/2, got deleg=%d item=%q", tm.members["w1"].deleg, tm.members["w1"].item)
+	}
+	if len(tm.inbox["w1"]) != 1 || tm.inbox["w1"][0].item != "new/2" {
+		t.Fatalf("w1 inbox must keep the queued item new/2, got %+v", tm.inbox["w1"])
+	}
 
 	var join []string
 	for _, e := range eventsOfKind(t, sink, "note") {
@@ -82,7 +96,7 @@ func TestAssignBatchItems(t *testing.T) {
 	all := strings.Join(join, "\n")
 	for _, want := range []string{
 		"item new/1: rejected worker id \"bad!\": reserved or unsafe",
-		"item new/2: w1 is still active on round 2 (new item not dispatched)",
+		"item new/2 queued for w1 (active round 2); pending confirmation",
 		"item new/3: rejected worker id \"w2\": duplicate within batch",
 		"item new/4: rejected worker id \"w2\": duplicate within batch",
 		"worker api failed: worktree", "(item new/5, round 1)",
