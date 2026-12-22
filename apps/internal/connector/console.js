@@ -39,13 +39,13 @@ function stallLine(it) {
   if (!STALLED_STATUS[s]) return '';
   /* Server 的 waitLine 已不再内嵌时钟时间，detail 原样透出；结构化的
      wait_next 在此显式追加，使列表卡片与依赖图（共用本函数）和详情页
-     一样能看到下次重试/复检时刻（浏览器本地时区）。 */
+     一样能看到下次重试/查询时刻（浏览器本地时区）。 */
   var d = String((it && it.detail) || '').replace(/\s+/g, ' ').trim();
   var t = waitNextText(it);
   if (t) {
-    /* 先算出重试/复检时间后缀，再为它在 160 字符的既有展示上限内预留
+    /* 先算出重试/查询时间后缀，再为它在 160 字符的既有展示上限内预留
        整段空间：超长诊断截短 detail 换取完整后缀，使列表卡片与依赖图
-       与详情页一样始终能看到下次重试/复检时刻（浏览器本地时区）。 */
+       与详情页一样始终能看到下次重试/查询时刻（浏览器本地时区）。 */
     var suffix = (d ? '；' : '') + waitNextLabel(it) + '：' + t;
     if (d.length + suffix.length > 160) d = d.slice(0, 160 - suffix.length - 1) + '…';
     return d + suffix;
@@ -62,7 +62,7 @@ function autoWait(it) {
   return !!it && it.status === 'blocked' && typeof it.wait_kind === 'string' && it.wait_kind !== '';
 }
 CV.autoWait = autoWait;
-/* 下次重试/复检时间按浏览器本地时区渲染；无法解析时返回空串（调用方
+/* 下次重试/查询时间按浏览器本地时区渲染；无法解析时返回空串（调用方
    回退到 Server 权威 detail，不显示错的时间）。 */
 function waitNextText(it) {
   if (!autoWait(it) || typeof it.wait_next !== 'string' || it.wait_next === '') return '';
@@ -71,10 +71,10 @@ function waitNextText(it) {
   return t.toLocaleString('zh-CN', { hour12: false });
 }
 CV.waitNextText = waitNextText;
-/* checks 等待是正常的 CI 复检，其余自动退避是故障重试；与 Server
-   waitLine 的复检/重试措辞保持一致。 */
+/* checks 等待是正常的 CI 查询，其余自动退避是故障重试；与 Server
+   waitLine 的查询/重试措辞保持一致。 */
 function waitNextLabel(it) {
-  return it && it.wait_kind === 'checks' ? '下次复检' : '下次重试';
+  return it && it.wait_kind === 'checks' ? '下次查询' : '下次重试';
 }
 CV.waitNextLabel = waitNextLabel;
 function statusBadge(it) {
