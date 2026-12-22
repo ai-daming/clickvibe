@@ -99,22 +99,31 @@ func (s *Server) claim(ctx context.Context, op string) (job p.Job, err error) {
 
 // resolveHead handles a published head without consulting the host list.
 // The result tells the ordinary pass which issue it must not revisit.
-// Caller holds the head's keyed issue lock: the pause and reconciliation
-// saves below rewrite the decision record against the revision they read.
+// Caller holds the head's keyed issue lock; the head argument comes from
+// a pre-lock scan snapshot that only chose which lock to take, so the
+// record is re-read under the authority and must still be this issue's
+// live lane position with a pending delivery — a position overtaken,
+// resolved or held before the lock was won is never resolved against.
+// The pause and reconciliation saves below rewrite the decision record
+// against the revision they re-read.
 func (s *Server) resolveHead(ctx context.Context, pr p.Project, head laneRef) (bool, error) {
-	d := &head.d
-	if d.Hold == "paused" || d.Hold == "cancelled" || waiting(d, s.now()) {
+	d, err := readDecision(ctx, pr, head.id)
+	if err != nil {
+		return false, err
+	}
+	if d.Lane == nil || d.Lane.Issue != head.id || d.Delivery == nil ||
+		d.Hold == "paused" || d.Hold == "cancelled" || waiting(&d, s.now()) {
 		return false, nil
 	}
-	if explicitWaitSpent(d, s.now()) {
-		return false, s.pauseWait(ctx, pr, p.Issue{ID: head.id}, d, d.Wait)
+	if explicitWaitSpent(&d, s.now()) {
+		return false, s.pauseWait(ctx, pr, p.Issue{ID: head.id}, &d, d.Wait)
 	}
 	fresh, err := s.hosts[pr.Name].Get(ctx, head.id)
 	if err != nil {
-		return false, s.laneTransient(ctx, pr, head.id, d, err)
+		return false, s.laneTransient(ctx, pr, head.id, &d, err)
 	}
 	var failures error
-	s.resolvePending(ctx, pr, fresh, d, &failures)
+	s.resolvePending(ctx, pr, fresh, &d, &failures)
 	return true, failures
 }
 
@@ -153,7 +162,7 @@ func (s *Server) claimProject(ctx context.Context, pr p.Project, resolved map[st
 		return p.Job{}, errors.Join(failures, err)
 	}
 	if !expiredOnly {
-		failures = errors.Join(failures, s.cleanIneligibleLeases(ctx, pr, records, parked))
+		failures = errors.Join(failures, s.cleanIneligibleLeases(ctx, pr, parked))
 	}
 	if err := ctx.Err(); err != nil {
 		return p.Job{}, errors.Join(failures, err)
@@ -171,7 +180,13 @@ func (s *Server) claimProject(ctx context.Context, pr p.Project, resolved map[st
 	failures = errors.Join(failures, listErr)
 	if expiredOnly {
 		if job.Claim != "" {
-			if err := s.admitClaim(ctx, job); err != nil {
+			if err := s.revalidateExpiredAndAdmit(ctx, job, rev, parked[job.Issue.ID]); err != nil {
+				if errors.Is(err, errClaimLost) {
+					// The retained lease was renewed, revoked or replaced
+					// between selection and admission: drop the prepared job
+					// without any rollback, this claim never created a lease.
+					return p.Job{}, failures
+				}
 				return p.Job{}, errors.Join(failures, err)
 			}
 		}
@@ -216,6 +231,14 @@ func (s *Server) reconcileReceipts(ctx context.Context, pr p.Project, records ma
 		if err != nil {
 			unlock()
 			failures = errors.Join(failures, err)
+			continue
+		}
+		// The snapshot only chose the lock; the reloaded record decides.
+		// A receipt that has already advanced, moved to another issue, or
+		// whose record became paused or cancelled no longer applies — and
+		// dereferencing its delivery would be wrong.
+		if x := d.Delivery; x == nil || x.Issue != r.id || (x.Pending == "" && d.FinishNotice == "") || d.Hold == "paused" || d.Hold == "cancelled" {
+			unlock()
 			continue
 		}
 		if waiting(&d, s.now()) {
@@ -442,6 +465,48 @@ func (s *Server) admitClaim(ctx context.Context, j p.Job) error {
 // between selection and admission: the losing claim never created a lease
 // and simply drops its prepared job.
 var errClaimLost = errors.New("claim lost the issue to another writer")
+
+// revalidateExpiredAndAdmit performs the final admission of one prepared
+// expired-lease renewal. dispatchCandidate released the issue's authority
+// to run its external reads, so admission must not resurrect ownership
+// whose authority is gone: it re-takes the keyed lock, re-reads the
+// decision record and admits only when the record, its revision and the
+// retained lease still match what selection judged — the exact retained
+// lease key must still be the issue's lease and still expired. A lease a
+// tick renewed keeps its Runner, and a lease a human revoked or another
+// claim replaced cannot be resurrected. On errClaimLost the caller drops
+// the job without any rollback, because this claim never created a lease.
+func (s *Server) revalidateExpiredAndAdmit(ctx context.Context, j p.Job, rev, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	unlock, ok := s.tryLockIssue(ctx, j.Project.Name, j.Issue.ID)
+	if !ok {
+		return errClaimLost
+	}
+	defer unlock()
+	d, err := readDecision(ctx, j.Project, j.Issue.ID)
+	if err != nil {
+		return err
+	}
+	if d.revision != rev || d.Hold != "" || (d.Delivery != nil && d.Delivery.Pending != "") || waiting(&d, s.now()) {
+		return errClaimLost
+	}
+	if !s.retainedExpired(j.Project.Name, j.Issue.ID, key) {
+		return errClaimLost
+	}
+	return s.admitClaim(ctx, j)
+}
+
+// retainedExpired reports whether the exact lease key is still the issue's
+// live entry and still expired — a renewed lease is live, a revoked or
+// replaced lease is gone.
+func (s *Server) retainedExpired(project, issue, key string) bool {
+	s.leases.Lock()
+	defer s.leases.Unlock()
+	l := s.active[key]
+	return l != nil && l.matchesIssue(project, issue) && !s.now().Before(l.Until)
+}
 
 // revalidateAndAdmit performs the final admission of one prepared ordinary
 // job. It takes the issue's keyed lock, reloads the decision record and
