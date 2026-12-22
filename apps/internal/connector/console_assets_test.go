@@ -1,196 +1,147 @@
 package connector
 
 import (
-	"html"
 	"net/http"
+	"regexp"
 	"strings"
 	"testing"
-
-	"github.com/ai-daming/clickvibe/apps/internal/buildinfo"
 )
 
-// The console page is split into embedded assets by responsibility. The
-// served page must reference them so the loading mechanism is real, and the
-// assets must carry the console's cache and sniffing contract.
-func TestConsoleAssetsServed(t *testing.T) {
+var appAssetRef = regexp.MustCompile(`(?:src|href)=["'](/[^"'?#]+)["']`)
+
+// legacyConsolePaths are the retired static console assets. They must answer
+// 404 now that the embedded Vite/React Web Console is the only frontend.
+var legacyConsolePaths = []string{
+	"/console.css",
+	"/console.js",
+	"/snapshot.js",
+	"/collaboration.js",
+	"/status.js",
+	"/storage.js",
+	"/depgraph.js",
+}
+
+// The console is the embedded Vite/React app shell served at the root. Every
+// asset it references must load from the same embedded build with the
+// console cache and sniffing contract.
+func TestRootConsoleServed(t *testing.T) {
 	srv := newTestServer(t, nil, "")
 	c := newClient(t, srv)
-	for _, tc := range []struct{ path, ct string }{
-		{"/console.css", "text/css"},
-		{"/console.js", "text/javascript"},
-		{"/snapshot.js", "text/javascript"},
-		{"/collaboration.js", "text/javascript"},
-		{"/status.js", "text/javascript"},
-		{"/storage.js", "text/javascript"},
-		{"/depgraph.js", "text/javascript"},
-	} {
-		res, body := c.do("GET", tc.path, "", "", "")
-		if res.StatusCode != http.StatusOK {
-			t.Fatalf("%s: status %d", tc.path, res.StatusCode)
-		}
-		if ct := res.Header.Get("Content-Type"); !strings.Contains(ct, tc.ct) {
-			t.Fatalf("%s: content type %q, want %s", tc.path, ct, tc.ct)
-		}
-		if res.Header.Get("Cache-Control") != "no-store" {
-			t.Fatalf("%s: the console hot-upgrades, assets must not be cached", tc.path)
-		}
-		if res.Header.Get("X-Content-Type-Options") != "nosniff" {
-			t.Fatalf("%s: missing nosniff", tc.path)
-		}
-		// 运行快照是全局运行态与单工单协作共用的只读渲染：契约校验与
-		// 渲染只写一次，永远经 textContent，不得出现任何字符串拼 HTML 的路径。
-		if tc.path == "/snapshot.js" {
-			s := string(body)
-			if !strings.Contains(s, "CV.snapshot") {
-				t.Fatal("snapshot view must publish the shared CV.snapshot entry")
-			}
-			if !strings.Contains(s, "used_seconds") || !strings.Contains(s, "tool_active") {
-				t.Fatal("snapshot view must render the frozen TeamSnapshot contract")
-			}
-			for _, forbidden := range []string{"POST", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "fetch("} {
-				if strings.Contains(s, forbidden) {
-					t.Fatalf("snapshot view must never write HTML from strings or fetch: contains %q", forbidden)
-				}
-			}
-		}
-		if tc.path == "/storage.js" {
-			s := string(body)
-			if !strings.Contains(s, "/api/storage") {
-				t.Fatal("storage view must query /api/storage")
-			}
-			if !strings.Contains(s, "alertline") {
-				t.Fatal("storage alerts must render in the visible alertline class, never the hidden banner class")
-			}
-			for _, forbidden := range []string{"POST", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"} {
-				if strings.Contains(s, forbidden) {
-					t.Fatalf("storage view must never write HTML from strings: contains %q", forbidden)
-				}
-			}
-		}
-		if tc.path == "/collaboration.js" {
-			s := string(body)
-			if !strings.Contains(s, "/api/logs/collaboration") {
-				t.Fatal("collaboration view must query /api/logs/collaboration")
-			}
-			if !strings.Contains(s, "/api/events/stream") {
-				t.Fatal("collaboration view must subscribe to /api/events/stream for in-flight issues")
-			}
-			for _, forbidden := range []string{"POST", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"} {
-				if strings.Contains(s, forbidden) {
-					t.Fatalf("collaboration view must never write or build HTML from strings: contains %q", forbidden)
-				}
-			}
-		}
-		// 运行态是独立只读入口：脚本必须只读 /api/status、以 no-store 发起，
-		// 并且永远经 textContent 渲染，不得出现任何字符串拼 HTML 的路径。
-		if tc.path == "/status.js" {
-			s := string(body)
-			if !strings.Contains(s, "/api/status") {
-				t.Fatal("status view must read GET /api/status")
-			}
-			if !strings.Contains(s, "no-store") {
-				t.Fatal("status view must fetch with cache no-store")
-			}
-			for _, forbidden := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"} {
-				if strings.Contains(s, forbidden) {
-					t.Fatalf("status view must never write HTML from strings: contains %q", forbidden)
-				}
-			}
-		}
-		if tc.path == "/depgraph.js" {
-			s := string(body)
-			if !strings.Contains(s, "CV.depgraph") {
-				t.Fatal("depgraph view must publish CV.depgraph")
-			}
-			for _, forbidden := range []string{"POST", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "fetch("} {
-				if strings.Contains(s, forbidden) {
-					t.Fatalf("depgraph view must never write HTML from strings or fetch: contains %q", forbidden)
-				}
-			}
-		}
-		if len(body) == 0 {
-			t.Fatalf("%s: empty asset", tc.path)
-		}
-	}
-	// Assets are only reachable by GET; a write verb must not touch them.
-	res, _ := c.do("POST", "/console.js", "application/json", "{}", "")
-	if res.StatusCode != http.StatusMethodNotAllowed {
-		t.Fatalf("console assets must refuse non-GET, got %d", res.StatusCode)
-	}
 
-	res, html := c.do("GET", "/", "", "", "")
-	if res.StatusCode != 200 {
-		t.Fatalf("status %d", res.StatusCode)
-	}
-	if !strings.Contains(string(html), "ClickVibe 控制台") {
-		t.Fatal("console title missing")
-	}
-	// #597：页面头部副标题必须列出「存储与回收」标签页。
-	if !strings.Contains(string(html), "需求讨论 · 工单 · 留言板 · 日志 · 运行态 · 存储与回收") {
-		t.Fatal("console subtitle must list 存储与回收")
+	res, body := c.do("GET", "/", "", "", "")
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("GET /: status %d body %s", res.StatusCode, body)
 	}
 	if ct := res.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
-		t.Fatalf("content type %q", ct)
+		t.Fatalf("GET /: content type %q", ct)
 	}
+	assertAppSecurityHeaders(t, "GET /", res)
+	if !strings.Contains(string(body), "ClickVibe") || !strings.Contains(string(body), `id="root"`) {
+		t.Fatalf("GET / must serve the Web Console app shell, got %s", body)
+	}
+	for _, legacy := range legacyConsolePaths {
+		if strings.Contains(string(body), legacy) {
+			t.Fatalf("served page must not reference retired asset %s", legacy)
+		}
+	}
+
+	// Every local JS/CSS/icon asset referenced by the served HTML must load
+	// from the embedded build. The tracked fallback references none, while a
+	// real Vite build must resolve its hashed module and stylesheet.
+	refs := appAssetRef.FindAllStringSubmatch(string(body), -1)
+	for _, m := range refs {
+		ref := m[1]
+		if strings.HasPrefix(ref, "//") {
+			continue
+		}
+		res, assetBody := c.do("GET", ref, "", "", "")
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s: status %d body %s", ref, res.StatusCode, assetBody)
+		}
+		if len(assetBody) == 0 {
+			t.Fatalf("GET %s: empty asset", ref)
+		}
+		ct := res.Header.Get("Content-Type")
+		switch {
+		case strings.HasSuffix(ref, ".js"):
+			if !strings.Contains(ct, "javascript") {
+				t.Fatalf("GET %s: content type %q", ref, ct)
+			}
+		case strings.HasSuffix(ref, ".css"):
+			if !strings.Contains(ct, "text/css") {
+				t.Fatalf("GET %s: content type %q", ref, ct)
+			}
+		case strings.HasSuffix(ref, ".svg"):
+			if !strings.Contains(ct, "image/svg+xml") {
+				t.Fatalf("GET %s: content type %q", ref, ct)
+			}
+		}
+		assertAppSecurityHeaders(t, "GET "+ref, res)
+	}
+
+	// The old static frontend has retired completely: its routes must be
+	// absent even if someone kept a stale bookmark.
+	for _, legacy := range legacyConsolePaths {
+		res, body := c.do("GET", legacy, "", "", "")
+		if res.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s: status %d, want 404", legacy, res.StatusCode)
+		}
+		assertAppSecurityHeaders(t, "GET "+legacy, res)
+		if strings.Contains(string(body), "apps/web") || strings.Contains(string(body), "embed/dist") {
+			t.Fatalf("GET %s leaked server path: %s", legacy, body)
+		}
+	}
+
+	// Missing embedded paths answer a plain 404 with the console security
+	// headers and never leak an embedded filesystem path or serving host path.
+	for _, path := range []string{"/assets/does-not-exist.js", "/nope/style.css", "/assets/"} {
+		res, body := c.do("GET", path, "", "", "")
+		if res.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s: status %d, want 404", path, res.StatusCode)
+		}
+		assertAppSecurityHeaders(t, "GET "+path, res)
+		s := string(body)
+		for _, leak := range []string{"apps/web", "embed/dist", "dist/", "/home/", "/Users/", srv.URL} {
+			if strings.Contains(s, leak) {
+				t.Fatalf("GET %s leaked %q in %q", path, leak, s)
+			}
+		}
+	}
+
 	// Parent keeps /api/v1/exec/: intake must not route it.
 	res, _ = c.do("GET", "/api/v1/exec/tasks", "", "", "")
 	if res.StatusCode != 404 {
 		t.Fatalf("exec path must 404, got %d", res.StatusCode)
 	}
+}
 
-	for _, ref := range []string{`/console.css`, `/console.js`, `/depgraph.js`, `/snapshot.js`, `/collaboration.js`, `/status.js`, `/storage.js`} {
-		if !strings.Contains(string(html), ref) {
-			t.Fatalf("served page must reference %s so the split is real", ref)
-		}
-	}
-	// The discussion flow, the detail container and the logs jump entry keep
-	// their IDs: the real-browser acceptance drives these selectors.
-	for _, id := range []string{"discussion-form", "discussion-messages", "discussion-send",
-		"item-detail", "logs-project", "logs-issue", "logs-collab"} {
-		if !strings.Contains(string(html), `id="`+id+`"`) {
-			t.Fatalf(`served page must keep id="%s"`, id)
-		}
-	}
-	// 日志页的组合查询条件（含 kind/agent/session/since/limit）与导出链接
-	// 也必须留在页面里：前端行为测试与真实浏览器验收都驱动这些选择器。
-	for _, id := range []string{"logs-kind", "logs-agent", "logs-session", "logs-since",
-		"logs-limit", "logs-search", "logs-export"} {
-		if !strings.Contains(string(html), `id="`+id+`"`) {
-			t.Fatalf(`served page must keep id=%q`, id)
-		}
-	}
-	// 运行态的标签页、区块与全部挂载点必须留在页面里。
-	for _, id := range []string{"tab-status", "sec-status", "status-body", "status-banner", "status-meta", "status-refresh", "tab-storage", "sec-storage", "storage-body", "storage-banner", "storage-meta", "storage-refresh"} {
-		if !strings.Contains(string(html), `id="`+id+`"`) {
-			t.Fatalf(`served page must keep id="%s"`, id)
+// GET-only contract: HEAD is refused with 405 on the root entry, embedded
+// assets and the retired /app/ compatibility path, with the console headers
+// and Allow: GET still present.
+func TestRootConsoleGetOnly(t *testing.T) {
+	srv := newTestServer(t, nil, "")
+	c := newClient(t, srv)
+
+	for _, path := range []string{"/", "/index.html", "/assets/app.js", "/app", "/app/", "/app/assets/app.js"} {
+		for _, method := range []string{"HEAD", "POST", "PUT", "PATCH", "DELETE"} {
+			res, _ := c.do(method, path, "application/json", "{}", "")
+			if res.StatusCode != http.StatusMethodNotAllowed {
+				t.Fatalf("%s %s must be 405, got %d", method, path, res.StatusCode)
+			}
+			assertAppSecurityHeaders(t, method+" "+path, res)
+			if res.Header.Get("Allow") != "GET" {
+				t.Fatalf("%s %s: Allow header %q", method, path, res.Header.Get("Allow"))
+			}
 		}
 	}
 }
 
-// The console footer shows the deployed build version injected at build time
-// (Issue #648): the served page must carry the buildinfo value and never the
-// raw placeholder. A git tag may legally contain HTML-special characters
-// (`<`, `>`, `&`, quotes), so the version must be rendered as escaped plain
-// text, never as raw markup.
-func TestConsoleFooterShowsDeployedVersion(t *testing.T) {
-	orig := buildinfo.Version
-	buildinfo.Version = "v9.9.9-rc.1<&>\"'&src=x"
-	t.Cleanup(func() { buildinfo.Version = orig })
-	srv := newTestServer(t, nil, "")
-	c := newClient(t, srv)
-	res, body := c.do("GET", "/", "", "", "")
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("console: status %d", res.StatusCode)
+func assertAppSecurityHeaders(t *testing.T, what string, res *http.Response) {
+	t.Helper()
+	if got := res.Header.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("%s: Cache-Control %q, want no-store", what, got)
 	}
-	s := string(body)
-	if strings.Contains(s, versionPlaceholder) {
-		t.Fatal("served console must not contain the raw version placeholder")
-	}
-	if strings.Contains(s, buildinfo.Version) {
-		t.Fatal("served console must not embed the raw version value as HTML")
-	}
-	want := `id="cv-version">` + html.EscapeString(buildinfo.Version)
-	if !strings.Contains(s, want) {
-		t.Fatalf("footer must show the escaped version text %q", want)
+	if got := res.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("%s: got X-Content-Type-Options %q, want nosniff", what, got)
 	}
 }

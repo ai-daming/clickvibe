@@ -103,8 +103,8 @@ func TestConsoleServed(t *testing.T) {
 	if res.StatusCode != 200 {
 		t.Fatalf("status %d", res.StatusCode)
 	}
-	if !strings.Contains(string(body), "ClickVibe 控制台") {
-		t.Fatal("console title missing")
+	if !strings.Contains(string(body), "ClickVibe") || !strings.Contains(string(body), `id="root"`) {
+		t.Fatal("web console app shell missing")
 	}
 	if ct := res.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
 		t.Fatalf("content type %q", ct)
