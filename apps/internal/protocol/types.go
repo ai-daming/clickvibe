@@ -244,6 +244,15 @@ type Proposal struct {
 	Digest string `json:"digest"`       // issue digest the proposal is bound to
 	ID     string `json:"id,omitempty"` // proposal version token, set by the Server
 }
+
+// Restricted claims use distinct execution paths. An older Server ignores
+// query parameters but rejects unknown paths before creating a lease.
+const (
+	ClaimAny   = "claim"
+	ClaimQueue = "claim/queue"
+	ClaimWork  = "claim/work"
+)
+
 type Job struct {
 	ArtifactDir string  `json:"artifact_dir,omitempty"` // shared host, permanent issue outputs
 	PriorPR     PR      `json:"prior_pr"`               // read at claim, independent of the local candidate branch
