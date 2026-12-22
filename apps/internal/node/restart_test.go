@@ -17,6 +17,7 @@ import (
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
 func TestRestartCommentsReadRetriesEOF(t *testing.T) {
@@ -250,7 +251,7 @@ func TestRestartFinishDenial(t *testing.T) {
 	j := p.Job{Claim: "id", Project: p.Project{Name: "project", Path: t.TempDir()}, Issue: p.Issue{ID: "test"}}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	err := Execute(ctx, c, "tok", j, func(ctx context.Context, j p.Job, m p.Models, dir string, s p.Sink) (p.Result, error) {
+	err := Execute(ctx, c, "tok", j, func(ctx context.Context, j p.Job, m p.Models, dir string, s p.Sink, _ ...team.RunOption) (p.Result, error) {
 		return p.Result{Status: "ready"}, nil
 	})
 	if err == nil || !strings.Contains(err.Error(), "archive pending") || !strings.Contains(err.Error(), "invalid receipt") {

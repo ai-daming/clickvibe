@@ -17,6 +17,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/node"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/server"
+	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
 // Re-exec the test binary as the real Team child launched by node.Serve.
@@ -49,7 +50,7 @@ func TestMain(m *testing.M) {
 
 // Only the model work is scripted. The child, locks, HTTP and GitSocial are real.
 func runTeam(cfg node.Config) node.RunTeam {
-	return func(ctx context.Context, _ p.Job, _ p.Models, _ string, sink p.Sink) (p.Result, error) {
+	return func(ctx context.Context, _ p.Job, _ p.Models, _ string, sink p.Sink, _ ...team.RunOption) (p.Result, error) {
 		pid := strconv.Itoa(os.Getpid())
 		if err := sink.Comment(ctx, p.Comment{RequestID: "upgrade-question", Role: "lead", Text: "question"}); err != nil {
 			return p.Result{}, err

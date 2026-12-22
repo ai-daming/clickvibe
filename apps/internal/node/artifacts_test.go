@@ -24,6 +24,7 @@ import (
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
 func claimWithLocalArtifact(t *testing.T, runtime, claim string, now time.Time, body []byte, sharedDir bool) (dir, artifactDir, digest string) {
@@ -261,7 +262,7 @@ func TestExecuteRecordsClaimArtifactDir(t *testing.T) {
 	shared := filepath.Join(t.TempDir(), "shared")
 	j := p.Job{Claim: claim, Project: p.Project{Name: "demo", Path: t.TempDir()}, Issue: p.Issue{ID: "9"}, ArtifactDir: shared}
 	c := Config{Server: srv.URL, Runtime: runtime}
-	if err := Execute(context.Background(), c, token, j, func(ctx context.Context, j p.Job, m p.Models, dir string, s p.Sink) (p.Result, error) {
+	if err := Execute(context.Background(), c, token, j, func(ctx context.Context, j p.Job, m p.Models, dir string, s p.Sink, _ ...team.RunOption) (p.Result, error) {
 		got, recorded, err := readClaimArtifactDir(dir)
 		if err != nil || !recorded || got != filepath.Clean(shared) {
 			t.Fatalf("claim artifact dir record must be readable during run: %q %v %v", got, recorded, err)
