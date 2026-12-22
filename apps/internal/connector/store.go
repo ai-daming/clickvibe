@@ -101,6 +101,16 @@ type conversation struct {
 	// ActionCardKey is the request key (/actions send) that produced
 	// ActionCardID; it identifies the card generation alongside the id.
 	ActionCardKey string `json:"action_card_key,omitempty"`
+	// WebFoldedReqs holds the request ids of the recent Web-side desk
+	// actions whose fold/receipt this topic already delivered. They are
+	// persisted BEFORE the provider POSTs (same at-most-once convention as
+	// ProgressCardID), so a replay of any recorded operation — e.g. a
+	// server-side idempotent retry that arrives after a connector restart,
+	// after the provider uuid window, or after a newer operation — can never
+	// receipt twice, while a fresh request id still receipts normally. A
+	// superseded card generation folds by its own message id and only records
+	// its request id, never touching the newer card's record.
+	WebFoldedReqs []string `json:"web_folded_reqs,omitempty"`
 	// Attention holds the human-intervention round token whose <at> reminder
 	// was already persisted for this topic ("approval:<head>",
 	// "needs_input:<notice>", "paused:<notice>", "question:<qid>"): a

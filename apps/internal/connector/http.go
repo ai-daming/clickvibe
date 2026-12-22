@@ -594,7 +594,7 @@ func (h *Handler) actions(w http.ResponseWriter, r *http.Request, user string) {
 	// card announced after the write is never folded by mistake.
 	fold := (*actionCardRef)(nil)
 	if h.feishu != nil {
-		fold = h.feishu.captureActionCard(a.Project, a.Issue)
+		fold = h.feishu.captureActionCard(a.Project, a.Issue, requestID)
 	}
 	if a.Action == "approve" {
 		seen := strings.TrimSpace(req.Head)

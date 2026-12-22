@@ -19,6 +19,10 @@ const (
 	fsActionCardSentinel = "-"
 	// fsWebFoldTimeout bounds one fold's provider work (patch + receipt).
 	fsWebFoldTimeout = fsNoticeTimeout
+	// maxWebFoldedReqs bounds the persisted per-topic request-id ledger so a
+	// long-lived issue cannot grow state forever while every recent operation
+	// replay stays deduped across restarts.
+	maxWebFoldedReqs = 64
 )
 
 // actionCardRef is the exact card generation captured before the desk
@@ -28,19 +32,55 @@ type actionCardRef struct {
 	convID, cardID, key, root string
 }
 
+// webFoldDelivered reports whether this topic already recorded the fold and
+// receipt for one desk operation request id.
+func (c *conversation) webFoldDelivered(requestID string) bool {
+	if requestID == "" {
+		return false
+	}
+	for _, id := range c.WebFoldedReqs {
+		if id == requestID {
+			return true
+		}
+	}
+	return false
+}
+
+// markWebFolded records one delivered desk operation request id on the topic,
+// keeping only the most recent maxWebFoldedReqs entries. Caller holds eng.mu.
+func (c *conversation) markWebFolded(requestID string) {
+	if requestID == "" || c.webFoldDelivered(requestID) {
+		return
+	}
+	c.WebFoldedReqs = append(c.WebFoldedReqs, requestID)
+	if len(c.WebFoldedReqs) > maxWebFoldedReqs {
+		c.WebFoldedReqs = append([]string(nil), c.WebFoldedReqs[len(c.WebFoldedReqs)-maxWebFoldedReqs:]...)
+	}
+}
+
 // captureActionCard records the pending action card of the issue's original
-// topic before the caller's desk write. A nil result means nothing to sync
-// (no binding, or every bound conversation already folded — the persistent
-// sentinel keeps a restart from receipting again). A non-empty cardID names
-// the exact foldable generation; an empty cardID marks a legacy binding:
-// the fold then receipts the topic without patching, never an error.
-func (h *feishuHub) captureActionCard(project, issue string) *actionCardRef {
+// topic before the caller's desk write. The requestID is the desk operation
+// this fold belongs to: a conversation that already delivered the fold for
+// the same request (persisted WebFoldedReqs) is skipped entirely, so an
+// idempotent replay after a restart, after the provider uuid window or after
+// a newer operation stays silent while a fresh request still receipts. A nil
+// result means nothing to sync (no binding, already folded, or this operation
+// already delivered — the persistent claims keep a restart from receipting
+// again). A non-empty cardID names the exact foldable generation; an empty
+// cardID marks a legacy binding: the fold then receipts the topic without
+// patching, never an error.
+func (h *feishuHub) captureActionCard(project, issue, requestID string) *actionCardRef {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
 	var plain, with *conversation
 	for _, c := range h.eng.st.st.Convs {
 		if c.Kind != "feishu" || c.Reused || c.Root == "" || c.Project != project || c.IssueID != issue ||
 			!h.eng.fsBotMatch(c) || (h.cfg.socketChat != "" && h.cfg.socketChat != c.Chat) {
+			continue
+		}
+		// This operation already delivered its fold/receipt on this topic:
+		// a replayed request must never receipt again, on any binding shape.
+		if c.webFoldDelivered(requestID) {
 			continue
 		}
 		if c.ActionCardID != "" && c.ActionCardID != fsActionCardSentinel {
@@ -102,21 +142,43 @@ func webActionResult(a protocol.Action) cardResult {
 
 // webActionFold folds the captured pending action card after the Web
 // Console action succeeded: one in-place patch to the terminal card and one
-// deduped topic receipt (keyed by the action's request id, so the provider
-// itself dedups a replay inside its uuid window). The claim below makes a
-// repeated trigger, a concurrent sibling action or a restart fold and
-// receipt exactly once per card generation.
+// deduped topic receipt. Dedup rests on the persisted WebFoldedReqs ledger
+// (written before any provider POST, so a restart, a server-side idempotent
+// replay or a replay after a newer operation cannot receipt twice) plus the
+// provider uuid key for in-flight replays. When a newer card generation has
+// taken over the binding's ActionCardID between the capture and this fold,
+// only the captured card is folded — by its own message id — and the newer
+// generation's pending record is left untouched.
 func (h *feishuHub) webActionFold(ref *actionCardRef, a protocol.Action) {
 	if ref == nil {
-		return // no binding, or already folded: stay silent, never receipt twice
+		return // no binding, already folded, or this request already delivered
 	}
+	// Claim this operation on the conversation BEFORE any provider POST:
+	// only the conversation that still exists and has not delivered this
+	// request proceeds. When the binding still carries the captured card id
+	// it is consumed to the folded sentinel; when a newer generation has
+	// taken over, the newer card's pending record stays untouched — the old
+	// card is folded below purely by its own message id.
+	h.eng.mu.Lock()
+	c := h.eng.st.st.Convs[ref.convID]
+	if c == nil || c.webFoldDelivered(a.RequestID) {
+		h.eng.mu.Unlock()
+		return
+	}
+	if ref.cardID != "" && c.ActionCardID == ref.cardID {
+		c.ActionCardID, c.ActionCardKey = fsActionCardSentinel, ""
+	}
+	c.markWebFolded(a.RequestID)
+	if err := h.eng.st.save(); err != nil {
+		h.logf("intake: feishu 操作卡收尾标记未持久化: %s", errMessage(err, h.secrets))
+	}
+	h.eng.mu.Unlock()
 	if ref.cardID == "" {
 		// Legacy binding without a recorded action card: nothing to patch,
-		// but the bound topic still gets one idempotent receipt (the
-		// provider dedups replays inside its uuid window).
-		key := "webfold-" + a.RequestID
+		// but the bound topic gets the one idempotent receipt.
 		ctx, cancel := context.WithTimeout(context.Background(), fsWebFoldTimeout)
 		defer cancel()
+		key := "webfold-" + a.RequestID
 		noticeID, err := h.cli.replyReceipt(ctx, ref.root, key, webFoldReceiptText(a))
 		f := auditFact{Project: a.Project, Issue: a.Issue, Entry: auditEntryTopicReply,
 			RequestID: key, MessageID: noticeID, Outcome: auditSent,
@@ -132,21 +194,6 @@ func (h *feishuHub) webActionFold(ref *actionCardRef, a protocol.Action) {
 		h.audit(f)
 		return
 	}
-	// Claim this generation: only when the conversation still carries the
-	// captured card id does this fold own it; a newer generation (or an
-	// already-folded sentinel) stays untouched.
-	h.eng.mu.Lock()
-	c := h.eng.st.st.Convs[ref.convID]
-	if c == nil || c.ActionCardID != ref.cardID {
-		h.eng.mu.Unlock()
-		return
-	}
-	c.ActionCardID, c.ActionCardKey = fsActionCardSentinel, ""
-	if err := h.eng.st.save(); err != nil {
-		h.logf("intake: feishu 操作卡收尾标记未持久化: %s", errMessage(err, h.secrets))
-	}
-	h.eng.mu.Unlock()
-
 	ctx, cancel := context.WithTimeout(context.Background(), fsWebFoldTimeout)
 	defer cancel()
 	base := auditFact{Project: a.Project, Issue: a.Issue, Entry: auditEntryCardPatch,
