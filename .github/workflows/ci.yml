@@ -7,6 +7,7 @@ on:
       - 'apps/**'
       - '!apps/**/*.md'
       - 'apps/internal/intake/issue-contract.md'
+      - 'apps/internal/team/reviewer_default.md'
       - 'docs/issue-contract.md'
       - '.github/workflows/ci.yml'
       - 'scripts/sync-embedded-protocols.sh'
