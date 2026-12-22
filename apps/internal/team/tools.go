@@ -270,12 +270,15 @@ func (t *team) emitLifecycle(m *member, outcome, cause string, bodies map[string
 
 // evidenceBody keeps a secret-free body within the archive cap while the
 // middle of an over-long output stays checkable: the head and the tail are
-// kept, the cut is named. The claim-scoped absolute path (its directory name
-// carries the claim credential) is scrubbed first, so it never leaves via a
-// message, tool argument, result or lifecycle body; redactSecrets runs
-// before the cut, so a credential is never written even fragmentarily.
+// kept, the cut is named. The archive-boundary exact replacements run first
+// — the claim-scoped absolute path and its realpath, the standalone claim
+// key (the claim directory's name is the credential), and configured
+// credential environment values, each also in JSON-escaped form — so a
+// message, tool argument, result or lifecycle body never carries them;
+// redactSecrets runs before the cut, so a credential is never written even
+// fragmentarily.
 func (t *team) evidenceBody(s string) (string, bool) {
-	s = sanitizeUTF8(redactSecrets(t.nativeToolScrubClaimPath(s)))
+	s = sanitizeUTF8(redactSecrets(t.archiveScrubText(s)))
 	if len(s) <= evidenceBodyCap {
 		return s, false
 	}

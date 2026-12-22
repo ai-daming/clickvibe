@@ -471,6 +471,48 @@ func TestEvidenceBodyScrubsClaimPath(t *testing.T) {
 	}
 }
 
+// The body boundary reuses the check archive's exact rules: the claim path,
+// its realpath, the standalone claim key and credential environment values
+// are all replaced — also inside a JSON-encoded string, where an encoder may
+// escape each slash as \/ or a unicode escape.
+func TestEvidenceBodyScrubsClaimKeyRealpathAndJSONEscapes(t *testing.T) {
+	tmp := t.TempDir()
+	key := strings.Repeat("ab", 24) // 48-hex claim key, like production
+	real := filepath.Join(tmp, "real", key)
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(tmp, "real"), filepath.Join(tmp, "link")); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(tmp, "link", key)
+	realpath, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if realpath == dir {
+		t.Fatalf("fixture must give two distinct spellings: %s", dir)
+	}
+	tt := &team{dir: dir, job: protocol.Job{Claim: key}}
+	for _, s := range []string{
+		"key " + key + " in " + filepath.Join(dir, "wt", "api"),
+		"real " + realpath,
+		`json {"path":"` + filepath.Join(dir, "wt") + `","k":"` + key + `"}`,
+		`escaped {"path":"` + strings.ReplaceAll(filepath.Join(dir, "wt"), "/", `\/`) + `"}`,
+		`unicode {"path":"` + strings.ReplaceAll(filepath.Join(dir, "wt"), "/", `\u002f`) + `"}`,
+	} {
+		body, _ := tt.evidenceBody(s)
+		for _, secret := range []string{dir, realpath, key} {
+			if strings.Contains(body, secret) {
+				t.Fatalf("secret %q survived in body %q", secret, body)
+			}
+		}
+		if !strings.Contains(body, "[claim]") {
+			t.Fatalf("scrubbed label missing in %q", body)
+		}
+	}
+}
+
 // ---- #642 lifecycle states (dispatch, queue, running, withdrawal, review) ----
 
 // lifecycleOutcomes collects, per member, the ordered outcome words of that
@@ -676,6 +718,98 @@ func TestLifecycleReviewInvitationRounds(t *testing.T) {
 		}
 		if got := summaryBody(t, tm, js, "bodies/scope.txt"); got != "security" {
 			t.Fatalf("invitation %d scope: %q", i, got)
+		}
+	}
+}
+
+// claimFixture48 gives a run a real 48-hex claim directory, the production
+// shape: the directory's name is the claim credential itself. (The run's
+// filesystem isolation refuses a claim dir reached through a symlink, so the
+// realpath spelling is covered by the evidenceBody unit test above.)
+func claimFixture48(t *testing.T) (repo, bin, dir, key string) {
+	t.Helper()
+	t.Parallel()
+	bin, _ = newFixtureDir(t)
+	repo = initRepoIn(t, t.TempDir())
+	dir = filepath.Join(t.TempDir(), strings.Repeat("ab", 24))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return repo, bin, dir, filepath.Base(dir)
+}
+
+// A real lifecycle through a real 48-hex claim directory never archives the
+// claim path, its realpath or the standalone claim key — in summaries,
+// lifecycle bodies, tool arguments or any other outbound record — while the
+// ordinary content around them is preserved exactly.
+func TestLifecycleArchiveKeepsClaimCredentialOut(t *testing.T) {
+	repo, bin, dir, key := claimFixture48(t)
+	realpath := dir
+	base := headSHA(t, repo)
+	lead := fakeModelIn(t, bin, "lead", "", []string{
+		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w1","task":"first"}]}}`,
+		`{"name":"cv_wait","arguments":{}}`,
+		`{"name":"cv_needs_input","arguments":{"summary":"archive boundary checked"}}`,
+	})
+	summary := "did it in " + filepath.Join(dir, "wt", "api") + " key " + key + " real " + realpath
+	sumJSON, err := json.Marshal(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := fakeModelIn(t, bin, "worker", `echo x > f.txt`, []string{
+		`{"name":"cv_done","arguments":{"summary":` + string(sumJSON) + `}}`,
+	})
+	j := baseJob(repo)
+	j.ArtifactDir = t.TempDir()
+	j.Base = base
+	j.Digest = "claim-boundary-digest"
+	j.Branch = "clickvibe/claim-boundary"
+	j.Claim = key
+	sink := &recSink{memSink: memSink{repo: repo}}
+	runOK(t, t.Context(), j, protocol.Models{Lead: lead, Worker: worker, TimeoutSeconds: 30, MaxWorkers: 1}, dir, sink)
+
+	// The lifecycle archive's evidence records are the outbound set this
+	// boundary governs: every evidence-producer summary event (lifecycle,
+	// message, tool, check, scene) plus the published bodies it references.
+	// The launch producer's model_in/model_out originals keep their full
+	// contents by design — they are the model's actual prompt and output,
+	// and the member works inside the claim directory — so they are not
+	// lifecycle evidence bodies.
+	sink.mu.Lock()
+	var out strings.Builder
+	for _, e := range sink.events {
+		if e.Kind != protocol.JournalKind {
+			continue
+		}
+		var js protocol.JournalSummary
+		if err := json.Unmarshal([]byte(e.Text), &js); err != nil {
+			t.Fatalf("summary: %v", err)
+		}
+		fmt.Fprintf(&out, "%s\n", e.Text)
+		if js.Kind == "" {
+			continue // CLI launch summary: metadata only, no bodies
+		}
+		for _, en := range js.Files {
+			b, _ := readPublishedOriginal(t, j.ArtifactDir, en.Digest)
+			out.Write(b)
+			out.WriteString("\n")
+		}
+	}
+	sink.mu.Unlock()
+	all := out.String()
+	for _, secret := range []string{dir, realpath, key, filepath.ToSlash(dir)} {
+		if strings.Contains(all, secret) {
+			t.Fatalf("claim credential %q leaked into the lifecycle archive", secret)
+		}
+	}
+	if !strings.Contains(all, "[claim]") || !strings.Contains(all, "did it") {
+		t.Fatalf("ordinary content must survive the boundary scrub")
+	}
+	// The lifecycle timeline itself still closes normally.
+	for _, id := range []string{"w1"} {
+		out := lifecycleOutcomes(t, sink, id)
+		if len(out) < 3 || out[0] != "dispatched" || out[len(out)-1] != "done" {
+			t.Fatalf("%s timeline must start dispatched and end done: %v", id, out)
 		}
 	}
 }

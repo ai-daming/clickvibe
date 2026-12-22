@@ -94,6 +94,38 @@ func (r *checkRedactor) Flush() {
 	r.pattern.Flush()
 }
 
+// archiveScrubText applies the archive-boundary exact replacements to an
+// in-memory text body: the claim-scoped path and its realpath, the standalone
+// claim key and configured credential environment values — the same rules the
+// check archive stream uses, so every producer shares one boundary. Each
+// value is also replaced in its JSON-escaped forms (escaped slash and unicode
+// escapes), so a value embedded inside a JSON-encoded string is scrubbed too.
+func (t *team) archiveScrubText(s string) string {
+	for _, sec := range checkArchiveSecrets(t) {
+		old := string(sec.old)
+		s = strings.ReplaceAll(s, old, string(sec.repl))
+		for _, esc := range jsonEscapes(old) {
+			s = strings.ReplaceAll(s, esc, string(sec.repl))
+		}
+	}
+	return s
+}
+
+// jsonEscapes lists the JSON-encodings of one credential value: the escaped
+// slash form (`\/`) and the uppercase and lowercase unicode escapes of each
+// slash, the only characters a claim path or key can carry that a JSON
+// encoder may escape.
+func jsonEscapes(s string) []string {
+	if !strings.Contains(s, "/") {
+		return nil
+	}
+	return []string{
+		strings.ReplaceAll(s, "/", `\/`),
+		strings.ReplaceAll(s, "/", `\u002f`),
+		strings.ReplaceAll(s, "/", `\u002F`),
+	}
+}
+
 // checkRedactedBytes runs a complete byte slice through the same streaming
 // redactor used for live fragments, so the final original and the live spool
 // agree regardless of chunk boundaries.
