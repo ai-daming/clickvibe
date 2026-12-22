@@ -863,6 +863,13 @@ func (t *team) publish(ctx context.Context, base, cand string, rec protocol.Revi
 // Native observations describe the checkout at command start. A subsequent
 // commit cannot retroactively establish which files the command exercised.
 func (s *toolSession) observeCommand(command, stage, output string) bool {
+	return s.observeCommandSnap(command, stage, output, nil)
+}
+
+// observeCommandSnap is observeCommand with an already-taken checkout
+// snapshot: the native tool path needs the same snapshot for its evidence
+// record, so it is taken once and shared instead of running git twice.
+func (s *toolSession) observeCommandSnap(command, stage, output string, snap *nativeCheckoutSnapshot) bool {
 	m, t := s.me, s.team
 	switch stage {
 	case "started", "completed", "failed":
@@ -878,24 +885,28 @@ func (s *toolSession) observeCommand(command, stage, output string) bool {
 		// The tick snapshot names this command by its recognized head, for
 		// native commands and cv_exec alike; arguments never travel.
 		s.setActivity(protocol.CommandActivity(command))
-		head, err := privateGit(s.ctx, m.wt, "", "rev-parse", "HEAD")
-		head = strings.TrimSpace(head)
-		if err != nil || head == "" {
+		if snap == nil {
+			taken := nativeCheckoutObservation(s.ctx, m.wt)
+			snap = &taken
+		}
+		head := snap.Head
+		if head == "" {
 			head = "unknown"
 		}
-		status, err := privateGit(s.ctx, m.wt, "", "status", "--porcelain")
-		if err != nil {
+		if snap.StatusErr != "" {
 			head += " (status unknown)"
-		} else if status != "" {
+		} else if snap.Status != "" {
 			head += " (dirty)"
 		}
-		line = fmt.Sprintf("started in %s at %s: %s", m.wt, head, command)
+		// The execution directory is recorded claim-relative so the
+		// credential-bearing claim path never travels outbound.
+		line = fmt.Sprintf("started in %s at %s: %s", t.nativeToolWorktreeLabel(m.wt), head, command)
 	case "completed", "failed":
 		line = fmt.Sprintf("%s %s — %s", stage, command, output)
 	default:
 		return false
 	}
-	line = oneLine(redactSecrets(line))
+	line = oneLine(redactSecrets(t.nativeToolScrubClaimPath(line)))
 	t.mu.Lock()
 	m.progress = append(m.progress, line)
 	if len(m.progress) > 6 {
