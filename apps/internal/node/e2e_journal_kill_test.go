@@ -35,6 +35,7 @@ package node
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -184,7 +185,7 @@ func TestE2EJournalStrongKillChain(t *testing.T) {
 	// evidence exists nowhere confirmed yet.
 	ageClaim(t, claim)
 	var notes []string
-	sweepRuntime(Config{Runtime: runtime}, time.Now(), func(n string) { notes = append(notes, n) })
+	sweepRuntime(Config{Runtime: runtime, journalPublisher: func(context.Context, p.Event, io.Reader, string) (string, error) { return "", syscall.EIO }}, time.Now(), func(n string) { notes = append(notes, n) })
 	if _, err := os.Stat(claim); err != nil {
 		t.Fatalf("the real sweep must keep an unarchived claim: %v (notes %v)", err, notes)
 	}

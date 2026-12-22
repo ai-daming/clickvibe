@@ -7,7 +7,7 @@ import (
 )
 
 // Large originals travel outside the single-event transport limit: the
-// Team streams the bytes into the shared artifact store in fixed-size
+// Server archives the uploaded bytes in fixed-size
 // segments while one event — under its pre-allocated original ID —
 // references the whole by digest. The manifest is the single
 // authoritative description of that layout: the Server's download
@@ -79,7 +79,7 @@ func OriginalRel(digest string) string {
 // wrong prefix, wrong digest shape — is refused, never guessed.
 func OriginalRelDigest(rel string) (string, bool) {
 	dir, leaf, ok := strings.Cut(rel, "/")
-	if !ok || dir != OriginalsRoot || !artifactShape(leaf) {
+	if !ok || dir != OriginalsRoot || !ArtifactDigest(leaf) {
 		return "", false
 	}
 	return leaf, true
@@ -103,12 +103,12 @@ func (m *OriginalManifest) Valid() error {
 	if m.Compression != "" && m.Compression != OriginalCompressionZstd {
 		return fmt.Errorf("unsupported original compression %q", m.Compression)
 	}
-	if !artifactShape(m.Digest) {
+	if !ArtifactDigest(m.Digest) {
 		return fmt.Errorf("original digest is not a lowercase 64-hex digest")
 	}
 	var off int64
 	for i, seg := range m.Segments {
-		if seg.Index != i || seg.Offset != off || seg.Size < 0 || !artifactShape(seg.Digest) {
+		if seg.Index != i || seg.Offset != off || seg.Size < 0 || !ArtifactDigest(seg.Digest) {
 			return fmt.Errorf("original segment %d is out of range or misdescribed", i)
 		}
 		if seg.Stored < 0 {
@@ -128,7 +128,7 @@ func (m *OriginalManifest) Valid() error {
 	return nil
 }
 
-func artifactShape(s string) bool {
+func ArtifactDigest(s string) bool {
 	if len(s) != 64 {
 		return false
 	}

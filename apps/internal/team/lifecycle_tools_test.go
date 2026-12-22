@@ -59,7 +59,7 @@ func summaryBody(t *testing.T, tm *team, js protocol.JournalSummary, rel string)
 	t.Helper()
 	for _, en := range js.Files {
 		if en.Rel == rel {
-			b, _ := readPublishedOriginal(t, tm.job.ArtifactDir, en.Digest)
+			b, _ := readPublishedOriginal(t, sinkArtifactRoot(t, tm), en.Digest)
 			return string(b)
 		}
 	}
@@ -547,9 +547,8 @@ func TestLifecycleStatesDispatchQueueRunningDone(t *testing.T) {
 		`{"name":"cv_done","arguments":{"summary":"did it too"}}`,
 	})
 	adir := t.TempDir()
-	sink := &recSink{memSink: memSink{repo: repo}}
+	sink := &recSink{memSink: memSink{repo: repo, artifactRoot: adir}}
 	j := baseJob(repo)
-	j.ArtifactDir = adir
 	j.Base = base
 	j.Digest = "states-digest-1"
 	j.Branch = "clickvibe/lifecycle-states"
@@ -582,7 +581,7 @@ func TestLifecycleStatesDispatchQueueRunningDone(t *testing.T) {
 			break
 		}
 	}
-	tm := &team{job: protocol.Job{ArtifactDir: adir}}
+	tm := &team{sink: &memSink{artifactRoot: adir}}
 	if got := summaryBody(t, tm, done, "bodies/commits.txt"); got == "" {
 		t.Fatal("done record must carry the commits")
 	}
@@ -626,9 +625,8 @@ func TestLifecycleWithdrawalWhileRunning(t *testing.T) {
 		`{"name":"cv_done","arguments":{"summary":"unreachable"}}`,
 	})
 	adir := t.TempDir()
-	sink := &recSink{memSink: memSink{repo: repo}}
+	sink := &recSink{memSink: memSink{repo: repo, artifactRoot: adir}}
 	j := baseJob(repo)
-	j.ArtifactDir = adir
 	j.Base = base
 	j.Digest = "withdraw-digest-1"
 	j.Branch = "clickvibe/lifecycle-withdraw"
@@ -650,7 +648,7 @@ func TestLifecycleWithdrawalWhileRunning(t *testing.T) {
 	if !strings.Contains(wd.Cause, "stopped while running") {
 		t.Fatalf("cause must name the running withdrawal: %q", wd.Cause)
 	}
-	tm := &team{job: protocol.Job{ArtifactDir: adir}}
+	tm := &team{sink: &memSink{artifactRoot: adir}}
 	if got := summaryBody(t, tm, wd, "bodies/summary.txt"); got != "withdraw the slow worker" {
 		t.Fatalf("withdrawal summary: %q", got)
 	}
@@ -677,9 +675,8 @@ func TestLifecycleReviewInvitationRounds(t *testing.T) {
 		`{"name":"cv_approve","arguments":{"summary":"still ok"}}`,
 	})
 	adir := t.TempDir()
-	sink := &recSink{memSink: memSink{repo: repo}}
+	sink := &recSink{memSink: memSink{repo: repo, artifactRoot: adir}}
 	j := baseJob(repo)
-	j.ArtifactDir = adir
 	j.Base = base
 	j.Digest = "invite-digest-1"
 	j.Branch = "clickvibe/lifecycle-invite"
@@ -708,7 +705,7 @@ func TestLifecycleReviewInvitationRounds(t *testing.T) {
 	if len(inviteRounds) != 2 {
 		t.Fatalf("two recorded invitations expected: %+v", rounds(sink))
 	}
-	tm := &team{job: protocol.Job{ArtifactDir: adir}}
+	tm := &team{sink: &memSink{artifactRoot: adir}}
 	for i, js := range invited {
 		if got := summaryBody(t, tm, js, "bodies/round.txt"); got != fmt.Sprintf("%d", inviteRounds[i]) {
 			t.Fatalf("invitation %d round: %q, want %d", i, got, inviteRounds[i])
@@ -760,12 +757,12 @@ func TestLifecycleArchiveKeepsClaimCredentialOut(t *testing.T) {
 		`{"name":"cv_done","arguments":{"summary":` + string(sumJSON) + `}}`,
 	})
 	j := baseJob(repo)
-	j.ArtifactDir = t.TempDir()
 	j.Base = base
 	j.Digest = "claim-boundary-digest"
 	j.Branch = "clickvibe/claim-boundary"
 	j.Claim = key
-	sink := &recSink{memSink: memSink{repo: repo}}
+	adir := t.TempDir()
+	sink := &recSink{memSink: memSink{repo: repo, artifactRoot: adir}}
 	runOK(t, t.Context(), j, protocol.Models{Lead: lead, Worker: worker, TimeoutSeconds: 30, MaxWorkers: 1}, dir, sink)
 
 	// The lifecycle archive's evidence records are the outbound set this
@@ -790,7 +787,7 @@ func TestLifecycleArchiveKeepsClaimCredentialOut(t *testing.T) {
 			continue // CLI launch summary: metadata only, no bodies
 		}
 		for _, en := range js.Files {
-			b, _ := readPublishedOriginal(t, j.ArtifactDir, en.Digest)
+			b, _ := readPublishedOriginal(t, adir, en.Digest)
 			out.Write(b)
 			out.WriteString("\n")
 		}

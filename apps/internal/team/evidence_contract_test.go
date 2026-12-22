@@ -74,7 +74,7 @@ func TestEvidenceRecordHandoffByteExact(t *testing.T) {
 		t.Fatalf("originals=%d files=%d", originals, len(js.Files))
 	}
 	for _, en := range js.Files {
-		got, _ := readPublishedOriginal(t, tm.job.ArtifactDir, en.Digest)
+		got, _ := readPublishedOriginal(t, sinkArtifactRoot(t, tm), en.Digest)
 		if int64(len(got)) != en.Size {
 			t.Fatalf("%s: read back %d bytes, recorded %d", en.Rel, len(got), en.Size)
 		}
@@ -88,7 +88,7 @@ func TestEvidenceRecordHandoffByteExact(t *testing.T) {
 	if stdoutDigest == "" {
 		t.Fatalf("live fragment missing from summary: %+v", js.Files)
 	}
-	if got, _ := readPublishedOriginal(t, tm.job.ArtifactDir, stdoutDigest); string(got) != "line one\nline two\n" {
+	if got, _ := readPublishedOriginal(t, sinkArtifactRoot(t, tm), stdoutDigest); string(got) != "line one\nline two\n" {
 		t.Fatal("live fragment not byte-exact")
 	}
 	if _, err := os.Stat(filepath.Join(dir, protocol.JournalRoot, evidenceDirName(id))); !os.IsNotExist(err) {
@@ -112,7 +112,7 @@ func TestEvidenceCrashRecoverySalvage(t *testing.T) {
 	// The kill: the open marker stays, no metadata rewrite, no record.
 
 	ctx := context.Background()
-	recoverClaimSpools(ctx, &journalCore{claimDir: dir, adir: tm.job.ArtifactDir,
+	recoverClaimSpools(ctx, &journalCore{claimDir: dir, publish: testPublisher(tm.sink.(*memSink)),
 		session: "sess", sink: sink.Log, note: func(member, text string) {}})
 
 	var summaries []protocol.Event
@@ -150,13 +150,13 @@ func TestEvidenceCrashRecoverySalvage(t *testing.T) {
 	if argsDigest == "" {
 		t.Fatalf("salvaged fragment missing: %+v", js.Files)
 	}
-	if got, _ := readPublishedOriginal(t, tm.job.ArtifactDir, argsDigest); string(got) != `{"cmd":"grep -rn pattern"}` {
+	if got, _ := readPublishedOriginal(t, sinkArtifactRoot(t, tm), argsDigest); string(got) != `{"cmd":"grep -rn pattern"}` {
 		t.Fatal("salvaged fragment not byte-exact")
 	}
 
 	// Replay: a second recovery logs nothing and stores nothing.
 	before := len(sink.events)
-	recoverClaimSpools(ctx, &journalCore{claimDir: dir, adir: tm.job.ArtifactDir,
+	recoverClaimSpools(ctx, &journalCore{claimDir: dir, publish: testPublisher(tm.sink.(*memSink)),
 		session: "sess", sink: sink.Log, note: func(member, text string) {}})
 	if len(sink.events) != before {
 		t.Fatalf("replayed recovery must be a no-op: %d -> %d events", before, len(sink.events))

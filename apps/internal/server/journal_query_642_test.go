@@ -119,7 +119,7 @@ func journalTestFile(t *testing.T, h http.Handler, downloadURL string) string {
 func TestJournalDetailReadsAssociationsGapsAndOriginals(t *testing.T) {
 	s, _, pr, _ := setup(t, false)
 	j, _ := ready(t, s)
-	claim, project, issue, adir := j.Claim, pr.Name, j.Issue.ID, j.ArtifactDir
+	claim, project, issue, adir := j.Claim, pr.Name, j.Issue.ID, s.artifactDir(pr.Name, j.Issue.ID)
 	session := p.RunSession(claim)
 	inst := "run-instance-1"
 	base := time.Date(2025, 7, 1, 10, 0, 0, 0, time.UTC)
@@ -454,7 +454,7 @@ func TestJournalDetailReadsAssociationsGapsAndOriginals(t *testing.T) {
 func TestJournalDetailAfterArchiveAndWorkspaceCleanup(t *testing.T) {
 	s, _, pr, _ := setup(t, false)
 	j, r := ready(t, s)
-	claim, project, issue, adir := j.Claim, pr.Name, j.Issue.ID, j.ArtifactDir
+	claim, project, issue, adir := j.Claim, pr.Name, j.Issue.ID, s.artifactDir(pr.Name, j.Issue.ID)
 	session := p.RunSession(claim)
 	inst := "run-instance-cleanup"
 	base := time.Date(2025, 8, 1, 9, 0, 0, 0, time.UTC)

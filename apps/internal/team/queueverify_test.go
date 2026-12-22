@@ -427,7 +427,6 @@ func TestQueueVerifyArchivesCheckEvidence(t *testing.T) {
 	main := commitFile(t, repo, "main", "par.txt", "parallel\n", "parallel")
 	j := queueJob(t, repo, "clickvibe/t1", cand, candBase, main)
 	adir := t.TempDir()
-	j.ArtifactDir = adir
 	j.Project.Checks = [][]string{
 		{"sh", "-c", `i=0
 while [ $i -lt 200 ]; do printf 'filler %04d: 0123456789abcdefghijklmnopqrstuvwxyz\n' "$i"; i=$((i+1)); done
@@ -436,7 +435,7 @@ while [ $i -lt 400 ]; do printf 'filler %04d: 0123456789abcdefghijklmnopqrstuvwx
 printf 'QUEUE-ERR\n' >&2`},
 		{"sh", "-c", "test -f cand.txt && test -f par.txt"},
 	}
-	sink := &memSink{repo: repo}
+	sink := &memSink{repo: repo, artifactRoot: adir}
 	res, err := QueueVerify(t.Context(), j, protocol.Models{}, t.TempDir(), sink)
 	if err != nil {
 		t.Fatal(err)
@@ -497,7 +496,6 @@ func TestQueueVerifyFailedCheckArchivesAndRecoversStaleSpool(t *testing.T) {
 	main := commitFile(t, repo, "main", "par.txt", "parallel\n", "parallel")
 	j := queueJob(t, repo, "clickvibe/t1", cand, candBase, main)
 	adir := t.TempDir()
-	j.ArtifactDir = adir
 	dir := t.TempDir()
 	j.Project.Checks = [][]string{{"sh", "-c", "echo still-running; exit 3"}}
 
@@ -525,7 +523,7 @@ func TestQueueVerifyFailedCheckArchivesAndRecoversStaleSpool(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sink := &memSink{repo: repo}
+	sink := &memSink{repo: repo, artifactRoot: adir}
 	_, err := QueueVerify(t.Context(), j, protocol.Models{}, dir, sink)
 	if err == nil || !strings.Contains(err.Error(), "failed") {
 		t.Fatalf("a failed check fails the verification with its wording: %v", err)

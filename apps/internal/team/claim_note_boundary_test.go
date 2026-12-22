@@ -286,7 +286,7 @@ func TestNormalAndRecoveryOutletsSweepClaimCredentials(t *testing.T) {
 	}
 	var sweepEvents []protocol.Event
 	var recNotes []string
-	recoverClaimSpools(context.Background(), &journalCore{claimDir: dir, adir: tm.job.ArtifactDir,
+	recoverClaimSpools(context.Background(), &journalCore{claimDir: dir, publish: testPublisher(tm.sink.(*memSink)),
 		session: "sess", sink: func(_ context.Context, ev protocol.Event) error {
 			sweepEvents = append(sweepEvents, ev)
 			return nil
@@ -361,9 +361,10 @@ func TestSalvageRetryDoesNotDuplicateInterruptedGap(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	// First attempt: the store path is a file, so the handoff fails and the
+	// First attempt: the store root is a file, so the handoff fails and the
 	// spool is kept with its archive-form metadata.
-	recoverClaimSpools(ctx, &journalCore{claimDir: dir, adir: filepath.Join(blocked, "sub"),
+	sink.artifactRoot = filepath.Join(blocked, "sub")
+	recoverClaimSpools(ctx, &journalCore{claimDir: dir, publish: testPublisher(sink),
 		session: "sess", sink: sink.Log, note: func(string, string) {}})
 	if _, err := os.Stat(filepath.Join(dir, protocol.JournalRoot, evidenceDirName(tid))); err != nil {
 		t.Fatalf("a failed handoff must keep the spool: %v", err)
@@ -374,7 +375,8 @@ func TestSalvageRetryDoesNotDuplicateInterruptedGap(t *testing.T) {
 	sink.events = nil
 	sink.mu.Unlock()
 	store := t.TempDir()
-	recoverClaimSpools(ctx, &journalCore{claimDir: dir, adir: store,
+	sink.artifactRoot = store
+	recoverClaimSpools(ctx, &journalCore{claimDir: dir, publish: testPublisher(sink),
 		session: "sess", sink: sink.Log, note: func(string, string) {}})
 	summaries := evidenceSummaries(t, sink, EvidenceTool)
 	if len(summaries) != 1 {

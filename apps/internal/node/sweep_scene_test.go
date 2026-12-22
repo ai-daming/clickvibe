@@ -1,7 +1,9 @@
 package node
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,14 +11,52 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/artifactstore"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/klauspost/compress/zstd"
 )
 
+// stageOriginalPublisher returns a publisher that stages originals into a
+// local test store, the way the delivered artifact transport persists a
+// journal handoff's originals on the receiving side.
+func stageOriginalPublisher(adir string) p.ArtifactPublisher {
+	return func(_ context.Context, ev p.Event, src io.Reader, known string) (string, error) {
+		if ev.Kind != p.OriginalKind {
+			return "", nil
+		}
+		tmp, err := os.MkdirTemp(adir, "stage-test-")
+		if err != nil {
+			return "", err
+		}
+		m, err := artifactstore.StageOriginal(tmp, src, p.OriginalSegmentSize)
+		if err != nil {
+			os.RemoveAll(tmp)
+			return "", err
+		}
+		if m.Digest == known {
+			os.RemoveAll(tmp)
+			return m.Digest, nil
+		}
+		dest := filepath.Join(adir, p.OriginalRel(m.Digest))
+		if _, err := os.Stat(dest); os.IsNotExist(err) {
+			if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
+				os.RemoveAll(tmp)
+				return "", err
+			}
+			if err := os.Rename(tmp, dest); err != nil {
+				os.RemoveAll(tmp)
+				return "", err
+			}
+		} else {
+			os.RemoveAll(tmp)
+		}
+		return m.Digest, nil
+	}
+}
+
 // sceneClaimFixture builds a dead claim whose member worktree carries an
-// uncommitted, recoverable change, plus the recorded artifact store a
-// journal handoff needs.
-func sceneClaimFixture(t *testing.T, runtime, adir string) string {
+// uncommitted, recoverable change.
+func sceneClaimFixture(t *testing.T, runtime string) string {
 	t.Helper()
 	dir := oldClaim(t, runtime, makeClaimName(t), defSweepAfter*2)
 	repo := filepath.Join(t.TempDir(), "repo")
@@ -52,11 +92,6 @@ func sceneClaimFixture(t *testing.T, runtime, adir string) string {
 	if err := os.WriteFile(filepath.Join(wt, "wip.txt"), []byte("crashed mid-edit\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if adir != "" {
-		if err := os.WriteFile(filepath.Join(dir, claimArtifactDirFile), []byte(adir), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
 	return dir
 }
 
@@ -71,8 +106,8 @@ func TestSweepPreservesCrashSceneBeforeReclaim(t *testing.T) {
 	if err := os.MkdirAll(adir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	dir := sceneClaimFixture(t, runtime, adir)
-	c := Config{Runtime: runtime, SweepAfterSeconds: 3600}
+	dir := sceneClaimFixture(t, runtime)
+	c := Config{Runtime: runtime, SweepAfterSeconds: 3600, journalPublisher: stageOriginalPublisher(adir)}
 
 	var notes []string
 	sweepRuntime(c, time.Now().Add(time.Hour), func(n string) { notes = append(notes, n) })
@@ -167,7 +202,7 @@ func TestSweepPreservesCrashSceneBeforeReclaim(t *testing.T) {
 // and never attributes the Lead's integration scratch to a member.
 func TestSweepCrashSceneAttributionFromRetainedRecords(t *testing.T) {
 	runtime := t.TempDir()
-	dir := sceneClaimFixture(t, runtime, "")
+	dir := sceneClaimFixture(t, runtime)
 	// The retained pending profile event the run wrote before it crashed.
 	profile, err := json.Marshal(p.Event{
 		Agent: "api", Role: "worker", Kind: "profile", Session: "sess-9", Delegation: 3,

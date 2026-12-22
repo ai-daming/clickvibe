@@ -11,6 +11,7 @@ package team
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -77,7 +78,7 @@ func TestJournalFragmentSpoolAndSourceSalvage(t *testing.T) {
 	promptOK, streamOK, nativeOK := false, false, false
 	recovered := false
 	for _, en := range js.Files {
-		got, _ := readPublishedOriginal(t, tm.job.ArtifactDir, en.Digest)
+		got, _ := readPublishedOriginal(t, sink.artifactRoot, en.Digest)
 		switch en.Rel {
 		case "bodies/input.txt":
 			promptOK = string(got) == "the full prompt\n"
@@ -217,7 +218,7 @@ func TestRunDefaultJournalPersistsLaunchFragments(t *testing.T) {
 	lead := piFakeModel(t, bin, "lead", "", []string{
 		`{"name":"cv_no_changes","arguments":{"summary":"nothing"}}`,
 	})
-	sink := &memSink{repo: repo}
+	sink := &memSink{repo: repo, artifactErr: errors.New("upload spool unavailable")}
 	models := p.Models{Lead: lead, Worker: []string{"true"}, Reviewer: []string{"true"}, TimeoutSeconds: 30}
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
@@ -284,6 +285,7 @@ func TestJournalReplayDoesNotClobberInterruptedSpool(t *testing.T) {
 	withoutNamespaceSandbox(t)
 	repo, bin, claim := launchFixture(t)
 	dead, sink, dir := journalTeam(t)
+	sink.artifactErr = errors.New("upload spool unavailable")
 	if dir != claim {
 		dir = claim
 		dead.dir = claim

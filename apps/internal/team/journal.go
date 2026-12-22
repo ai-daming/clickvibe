@@ -346,9 +346,7 @@ func (j *durableJournal) Record(rec LaunchRecord) {
 		return
 	}
 	if journalArchivedMode(dir) != "store" {
-		// No store exists to hand off to: the spool is the only copy of
-		// the bytes, so it stays — ended, guarded until the claim is
-		// reclaimed, its absence from the store recorded in the summary.
+		// An unrecorded handoff leaves the original spool for recovery.
 		return
 	}
 	os.RemoveAll(dir)

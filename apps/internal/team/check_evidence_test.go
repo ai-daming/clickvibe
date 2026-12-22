@@ -26,7 +26,7 @@ func checkEvidenceFixture(t *testing.T) (*team, *memSink, *durableJournal, strin
 		members: map[string]*member{"@checks": {id: "@checks", role: "system"}},
 		inbox:   map[string][]msg{},
 	}
-	tm.job.ArtifactDir = t.TempDir()
+	sink.artifactRoot = t.TempDir()
 	tm.job.Project.Path = repo
 	tm.job.Project.Base = "main"
 	tm.models = protocol.Models{TimeoutSeconds: 30}
@@ -60,7 +60,7 @@ func checkEvidenceBody(t *testing.T, tm *team, js protocol.JournalSummary, rel s
 		if en.Rel != rel {
 			continue
 		}
-		got, _ := readPublishedOriginal(t, tm.job.ArtifactDir, en.Digest)
+		got, _ := readPublishedOriginal(t, sinkArtifactRoot(t, tm), en.Digest)
 		if int64(len(got)) != en.Size {
 			t.Fatalf("%s: read %d bytes, recorded %d", rel, len(got), en.Size)
 		}
@@ -426,7 +426,7 @@ printf 'CRASH-ERR\n' >&2`
 		t.Fatalf("incomplete record must not look complete or successful: %+v", initReport)
 	}
 	recoverClaimSpools(context.Background(), &journalCore{
-		claimDir: tm.dir, adir: tm.job.ArtifactDir, session: tm.session,
+		claimDir: tm.dir, publish: testPublisher(tm.sink.(*memSink)), session: tm.session,
 		sink: tm.sink.Log, note: func(string, string) {},
 	})
 	js, originals := checkEvidenceSummary(t, sink)
@@ -461,7 +461,7 @@ printf 'CRASH-ERR\n' >&2`
 	}
 	before := len(sink.kinds())
 	recoverClaimSpools(context.Background(), &journalCore{
-		claimDir: tm.dir, adir: tm.job.ArtifactDir, session: tm.session,
+		claimDir: tm.dir, publish: testPublisher(tm.sink.(*memSink)), session: tm.session,
 		sink: tm.sink.Log, note: func(string, string) {},
 	})
 	if len(sink.kinds()) != before {

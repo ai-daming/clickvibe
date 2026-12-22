@@ -43,7 +43,7 @@ func native642Team(t *testing.T, id, role string) (*team, *member, *toolSession,
 	}
 	tm.dir = claim
 	tm.job = baseJob(repo)
-	tm.job.ArtifactDir = t.TempDir()
+	sink.artifactRoot = t.TempDir()
 	tm.launch = newDurableJournal(tm)
 	t.Cleanup(func() { tm.cleanup(context.Background()) })
 	wt, err := tm.worktree(t.Context(), base, id)
@@ -102,7 +102,7 @@ func native642Body(t *testing.T, tm *team, js protocol.JournalSummary, rel strin
 		if en.Rel != rel {
 			continue
 		}
-		got, _ := readPublishedOriginal(t, tm.job.ArtifactDir, en.Digest)
+		got, _ := readPublishedOriginal(t, sinkArtifactRoot(t, tm), en.Digest)
 		if int64(len(got)) != en.Size {
 			t.Fatalf("%s: read %d bytes, recorded %d", rel, len(got), en.Size)
 		}
@@ -557,7 +557,7 @@ func TestNativeToolEvidenceInterruptionSalvages(t *testing.T) {
 		t.Fatalf("open marker must survive the kill: %v", err)
 	}
 
-	recoverClaimSpools(context.Background(), &journalCore{claimDir: tm.dir, adir: tm.job.ArtifactDir,
+	recoverClaimSpools(context.Background(), &journalCore{claimDir: tm.dir, publish: testPublisher(tm.sink.(*memSink)),
 		session: "sess", sink: sink.Log, note: func(member, text string) {}})
 	sums := native642SummariesFor(t, sink, "w")
 	if len(sums) != 1 {
@@ -580,7 +580,7 @@ func TestNativeToolEvidenceInterruptionSalvages(t *testing.T) {
 	native642Body(t, tm, js, "bodies/checkout-start.json")
 	native642Body(t, tm, js, "bodies/correlation.json")
 	before := len(sink.events)
-	recoverClaimSpools(context.Background(), &journalCore{claimDir: tm.dir, adir: tm.job.ArtifactDir,
+	recoverClaimSpools(context.Background(), &journalCore{claimDir: tm.dir, publish: testPublisher(tm.sink.(*memSink)),
 		session: "sess", sink: sink.Log, note: func(member, text string) {}})
 	if len(sink.events) != before {
 		t.Fatalf("replayed recovery must be a no-op: %d -> %d", before, len(sink.events))

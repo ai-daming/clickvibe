@@ -485,7 +485,7 @@ func TestLaunchJournalLegacyDisableFlagStrippedAndRecorded(t *testing.T) {
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/ljournal-nosess"
 	j.Digest = "d-ljournal-nosess"
-	j.ArtifactDir = adir
+	sink.artifactRoot = adir
 	res, err := Run(context.Background(), j, models, dir, sink)
 	if err != nil {
 		t.Fatalf("a legacy no-session configuration must keep working: %v", err)
@@ -769,7 +769,7 @@ func TestLaunchJournalProductionCaptureCodexClaudePi(t *testing.T) {
 			j.Base = headSHA(t, repo)
 			j.Branch = "clickvibe/prodcap-" + name
 			j.Digest = "d-prodcap-" + name
-			j.ArtifactDir = adir
+			sink.artifactRoot = adir
 			res, err := Run(context.Background(), j, models, dir, sink)
 			if err != nil || res.Status != "no_changes" {
 				t.Fatalf("%s run must complete: %v %+v", name, err, res)

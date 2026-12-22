@@ -32,7 +32,7 @@ func checkCredentialFixture(t *testing.T) (*team, *memSink, *durableJournal, str
 		members: map[string]*member{"@checks": {id: "@checks", role: "system"}},
 		inbox:   map[string][]msg{},
 	}
-	tm.job.ArtifactDir = t.TempDir()
+	sink.artifactRoot = t.TempDir()
 	tm.job.Project.Path = repo
 	tm.job.Project.Base = "main"
 	tm.job.Claim = claim
@@ -436,7 +436,7 @@ func TestCheckEvidenceRedactedOriginalAcrossSegments(t *testing.T) {
 	if entry == nil {
 		t.Fatal("stdout original missing from summary")
 	}
-	body, manifest := readPublishedOriginal(t, tm.job.ArtifactDir, entry.Digest)
+	body, manifest := readPublishedOriginal(t, sinkArtifactRoot(t, tm), entry.Digest)
 	if len(manifest.Segments) <= 1 {
 		t.Fatalf("expected multiple original segments at size %d, got %d", originalSegmentSize, len(manifest.Segments))
 	}

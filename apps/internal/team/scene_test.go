@@ -121,14 +121,14 @@ func TestCaptureSceneWatchdogKill(t *testing.T) {
 	if stdoutDigest == "" || diffDigest == "" {
 		t.Fatalf("fault original and recoverable diff must both be preserved: %+v", js.Files)
 	}
-	if got, _ := readPublishedOriginal(t, tm.job.ArtifactDir, stdoutDigest); string(got) != "partial model output before the silence\n" {
+	if got, _ := readPublishedOriginal(t, sinkArtifactRoot(t, tm), stdoutDigest); string(got) != "partial model output before the silence\n" {
 		t.Fatal("the fault original must travel byte-exact")
 	}
-	diff, _ := readPublishedOriginal(t, tm.job.ArtifactDir, diffDigest)
+	diff, _ := readPublishedOriginal(t, sinkArtifactRoot(t, tm), diffDigest)
 	if !strings.Contains(string(diff), "half-finished work") || !strings.Contains(string(diff), "untracked / uncommitted files") {
 		t.Fatalf("the recoverable uncommitted diff must be queryable, got:\n%s", diff)
 	}
-	act, _ := readPublishedOriginal(t, tm.job.ArtifactDir, activityDigest)
+	act, _ := readPublishedOriginal(t, sinkArtifactRoot(t, tm), activityDigest)
 	if !strings.Contains(string(act), "last_progress") || !strings.Contains(string(act), "tool_in_flight false") {
 		t.Fatalf("last-activity facts must be preserved, got:\n%s", act)
 	}
@@ -259,9 +259,9 @@ func TestPreserveClaimSceneSurvivesReclaim(t *testing.T) {
 		t.Fatalf("a complete record must not carry the open marker: %v", err)
 	}
 
-	sink := &memSink{}
+	sink := &memSink{artifactRoot: adir}
 	recoverClaimSpools(context.Background(), &journalCore{
-		claimDir: claim, adir: adir, session: "sess",
+		claimDir: claim, publish: testPublisher(sink), session: "sess",
 		sink: sink.Log, note: func(member, text string) {},
 	})
 	var js protocol.JournalSummary

@@ -530,10 +530,10 @@ func TestRecordRoundFindingRefContracts(t *testing.T) {
 	digest := fmt.Sprintf("%x", sum)
 	writeArchive := func(name string, data []byte) {
 		t.Helper()
-		if err := os.MkdirAll(j.ArtifactDir, 0o700); err != nil {
+		if err := os.MkdirAll(s.artifactDir(j.Project.Name, j.Issue.ID), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(j.ArtifactDir, name), data, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(s.artifactDir(j.Project.Name, j.Issue.ID), name), data, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -558,7 +558,7 @@ func TestRecordRoundFindingRefContracts(t *testing.T) {
 	if w := execCall(t, s, "review", j.Claim, object(digest)); w.Code != 422 {
 		t.Fatalf("a corrupt archive entry must be refused: %d %s", w.Code, w.Body.String())
 	}
-	if err := os.Remove(filepath.Join(j.ArtifactDir, digest)); err != nil {
+	if err := os.Remove(filepath.Join(s.artifactDir(j.Project.Name, j.Issue.ID), digest)); err != nil {
 		t.Fatal(err)
 	}
 	if w := execCall(t, s, "review", j.Claim, object(digest)); w.Code != 422 {
@@ -813,10 +813,10 @@ func TestFinishDeliveryRecomputeWithKinds(t *testing.T) {
 		content := []byte("the design: one queue, at-least-once delivery\n")
 		sum := sha256.Sum256(content)
 		od := fmt.Sprintf("%x", sum)
-		if err := os.MkdirAll(j.ArtifactDir, 0o700); err != nil {
+		if err := os.MkdirAll(s.artifactDir(j.Project.Name, j.Issue.ID), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(j.ArtifactDir, od), content, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(s.artifactDir(j.Project.Name, j.Issue.ID), od), content, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		peer := p.ReviewAssignment{Member: "peer", Reviewer: "peerdef", Guidance: "gv", Kind: p.KindConsult}
@@ -1044,10 +1044,10 @@ func TestRecordRoundInvitationObjectBatchBinding(t *testing.T) {
 	content := []byte("the design: one queue, at-least-once delivery\n")
 	sum := sha256.Sum256(content)
 	od := fmt.Sprintf("%x", sum)
-	if err := os.MkdirAll(j.ArtifactDir, 0o700); err != nil {
+	if err := os.MkdirAll(s.artifactDir(j.Project.Name, j.Issue.ID), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(j.ArtifactDir, od), content, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(s.artifactDir(j.Project.Name, j.Issue.ID), od), content, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// The review adopts the mid-run edit, so the invitation binds the
@@ -1322,4 +1322,102 @@ func TestDeliveryBlocksOnMissingSpecialistAfterRestart(t *testing.T) {
 		t.Fatalf("the recovered delivery publishes: %v", err)
 	}
 	_ = ctx
+}
+
+// TestReviewReadbackAllKindsAcrossClaim: every formal record kind —
+// invitation, invited delivery changes, consult wait, Lead design reset and
+// the complete-candidate approval — is readable under the live claim in its
+// original ownership and round order, and survives a lost claim into the next
+// claim's snapshot and readback. A missing or revoked claim reads nothing.
+func TestReviewReadbackAllKindsAcrossClaim(t *testing.T) {
+	t.Parallel()
+	s, _, pr, _ := setup(t, false)
+	ctx := t.Context()
+	j, cand := ready(t, s)
+	base := func(round int, decision, message string) p.Review {
+		return p.Review{Round: round, Decision: decision, Message: message,
+			Head: cand.Head, Base: j.Base, Digest: j.Digest}
+	}
+	invite := base(1, p.DecisionInvite, "review the candidate")
+	invite.Assignments = []p.ReviewAssignment{
+		{Member: "alice", Reviewer: "builtin", Guidance: "g1"},
+		{Member: "bob", Reviewer: "builtin", Guidance: "g1", Kind: p.KindConsult},
+	}
+	changes := base(2, "changes", "needs a guard")
+	changes.Member, changes.Invite, changes.Reviewer, changes.Guidance = "alice", 1, "builtin", "g1"
+	changes.Findings = []p.Finding{{ID: "F1", Severity: p.SeverityBlocker, Title: "missing guard"}}
+	wait := base(3, "wait", "need the bench log")
+	wait.Member, wait.Invite, wait.Reviewer, wait.Guidance, wait.Kind = "bob", 1, "builtin", "g1", p.KindConsult
+	reset := base(4, p.DecisionReset, "systemic rework across entries")
+	reset.Member = "lead"
+	reset.Findings = []p.Finding{{ID: "F2", Severity: p.SeverityReset, Title: "same rule fails"}}
+	approve := base(5, "approve", "guard and shared rule verified")
+	approve.Reviewer, approve.Guidance = "builtin", "g1"
+	approve.Findings = []p.Finding{
+		{ID: "F1", Severity: p.SeverityBlocker, Title: "missing guard", Status: p.StatusResolved, Basis: "guard test re-run"},
+		{ID: "F2", Severity: p.SeverityReset, Title: "same rule fails", Status: p.StatusResolved, Basis: "shared rule checked across entry points"},
+	}
+	want := []p.Review{invite, changes, wait, reset, approve}
+	for _, r := range want {
+		if w := execCall(t, s, "review", j.Claim, r); w.Code != 200 {
+			t.Fatalf("record round %d (%s): %d %s", r.Round, r.Decision, w.Code, w.Body.String())
+		}
+	}
+	read := func(claim string) *httptest.ResponseRecorder {
+		return execCall(t, s, "reviews", claim, nil)
+	}
+	w := read(j.Claim)
+	if w.Code != 200 {
+		t.Fatalf("live claim readback: %d %s", w.Code, w.Body.String())
+	}
+	var got []p.Review
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || len(got) != len(want) {
+		t.Fatalf("readback rounds: %+v %v", got, err)
+	}
+	for i := range want {
+		if !sameReview(got[i], want[i]) {
+			t.Fatalf("round %d readback changed ownership or fields: got %+v want %+v", i+1, got[i], want[i])
+		}
+	}
+	if w := read("stolen-claim"); w.Code != 409 {
+		t.Fatalf("a claim the Server does not hold cannot read history: %d %s", w.Code, w.Body.String())
+	}
+
+	// The claim expires and a new execution takes over: the snapshot and the
+	// readback both carry the complete recorded history, and the old claim
+	// can no longer read it.
+	s.now = func() time.Time { return time.Now().Add(time.Hour) }
+	next, err := s.Claim(ctx)
+	if err != nil || next.Claim == "" {
+		t.Fatalf("next claim: %+v %v", next, err)
+	}
+	if len(next.Rounds) != len(want) {
+		t.Fatalf("the new claim must inherit every recorded round: %+v", next.Rounds)
+	}
+	for i := range want {
+		if !sameReview(next.Rounds[i], want[i]) {
+			t.Fatalf("inherited round %d changed: %+v", i+1, next.Rounds[i])
+		}
+	}
+	if w := read(j.Claim); w.Code != 409 {
+		t.Fatalf("an expired claim cannot read history: %d %s", w.Code, w.Body.String())
+	}
+	if w := read(next.Claim); w.Code != 200 {
+		t.Fatalf("the new claim reads the inherited history: %d %s", w.Code, w.Body.String())
+	} else {
+		got = nil
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || len(got) != len(want) {
+			t.Fatalf("new claim readback: %+v %v", got, err)
+		}
+	}
+
+	// No claim header reads nothing as well.
+	r := httptest.NewRequest("POST", "/api/v1/exec/reviews", strings.NewReader("null"))
+	r.Header.Set("Authorization", "Bearer private")
+	w = httptest.NewRecorder()
+	s.Handler("private", "admin", "pass", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })).ServeHTTP(w, r)
+	if w.Code != 409 {
+		t.Fatalf("unclaimed readback must be refused: %d %s", w.Code, w.Body.String())
+	}
+	_ = pr
 }

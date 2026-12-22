@@ -76,7 +76,7 @@ func scanArchivedOriginals(t *testing.T, tm *team, sink *memSink, claimDir, key,
 			}
 		}
 		for _, en := range js.Files {
-			got, _ := readPublishedOriginal(t, tm.job.ArtifactDir, en.Digest)
+			got, _ := readPublishedOriginal(t, sinkArtifactRoot(t, tm), en.Digest)
 			for _, s := range secretText {
 				if s != "" && strings.Contains(string(got), s) {
 					t.Fatalf("%s: original %s carries a secret %q: %.200s", where, en.Rel, s, got)
@@ -234,7 +234,7 @@ func TestArchiveMetaLegacySpoolSettledClean(t *testing.T) {
 				if en.Rel != protocol.JournalMetaName {
 					continue
 				}
-				got, _ := readPublishedOriginal(t, tm.job.ArtifactDir, en.Digest)
+				got, _ := readPublishedOriginal(t, sinkArtifactRoot(t, tm), en.Digest)
 				if err := json.Unmarshal(got, &archived); err != nil {
 					t.Fatalf("archived legacy meta not parseable: %v", err)
 				}
