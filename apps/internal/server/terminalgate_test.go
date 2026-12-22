@@ -24,6 +24,9 @@ import (
 // flight — exactly the interleaving the two-phase contract guards.
 type terminalGateHost struct {
 	*fixture
+	// onlyID, when non-empty, parks just that issue's reads; every other
+	// issue's Get passes straight through.
+	onlyID  string
 	gate    chan struct{}
 	entered atomic.Int64
 	gateLoc sync.Mutex
@@ -45,6 +48,9 @@ func (h *terminalGateHost) releaseGate() {
 }
 
 func (h *terminalGateHost) Get(ctx context.Context, id string) (p.Issue, error) {
+	if h.onlyID != "" && id != h.onlyID {
+		return h.fixture.Get(ctx, id)
+	}
 	h.entered.Add(1)
 	<-h.gate
 	return h.fixture.Get(ctx, id)
