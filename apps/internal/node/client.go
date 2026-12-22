@@ -158,11 +158,13 @@ func (c *Client) send(ctx context.Context, op string, in, out any, wait bool) er
 }
 
 func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any) error {
+	restricted := op == p.ClaimQueue || op == p.ClaimWork
+	claim := op == p.ClaimAny || restricted
 	timeout := 30 * time.Second
-	switch opName(op) {
-	case "claim":
+	switch {
+	case claim:
 		timeout = 120 * time.Second
-	case "result":
+	case opName(op) == "result":
 		timeout = 31 * time.Minute
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
@@ -185,7 +187,12 @@ func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any) er
 	if op == "issue" && resp.StatusCode == http.StatusNotFound {
 		return p.ErrIssueUnavailable
 	}
-	if resp.StatusCode == 204 && op == "claim" {
+	// Older Servers cannot restrict a claim. Wait until both slot types
+	// are available before using their mixed endpoint.
+	if resp.StatusCode == http.StatusNotFound && restricted {
+		return nil
+	}
+	if resp.StatusCode == http.StatusNoContent && claim {
 		return nil
 	}
 	if resp.StatusCode == 503 && resp.Header.Get("X-ClickVibe-Restart") == "1" {
@@ -215,8 +222,8 @@ func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any) er
 	}
 	return nil
 }
-func (c *Client) claim(ctx context.Context) (job p.Job, err error) {
-	err = c.post(ctx, "claim", nil, &job)
+func (c *Client) claim(ctx context.Context, op string) (job p.Job, err error) {
+	err = c.post(ctx, op, nil, &job)
 	return
 }
 

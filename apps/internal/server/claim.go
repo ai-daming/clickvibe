@@ -12,6 +12,101 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
+// Claim hands out at most one job per call. Lane steps come first — a
+// parked head's mechanical re-verification dispatches before any team
+// round — and the queue polling shares the claim cursor: the sweep starts
+// where the last handed-out job left off and a dispatched lane step
+// advances the turn, so a project whose lane continuously holds work
+// cannot starve another project's lane or team round. After an ordinary
+// team round that priority stands; after a served queue job, the very
+// next pass instead walks the projects from the cursor once, checking
+// each project's queue before its own ordinary round — a queue that
+// re-parks while it runs must not re-preempt the ordinary work of the
+// projects it only outranks until its next turn. Every project is
+// scheduled under its own lock with a try: a project busy in a delivery
+// or another claim never blocks the others' scheduling.
+func (s *Server) Claim(ctx context.Context) (p.Job, error) {
+	return s.claim(ctx, p.ClaimAny)
+}
+
+func (s *Server) claim(ctx context.Context, op string) (job p.Job, err error) {
+	// Cancellation can race the disk write, including a queue dispatch.
+	defer func() {
+		if cause := ctx.Err(); cause != nil {
+			err = errors.Join(err, cause, s.discardClaim(job))
+			job = p.Job{}
+		}
+	}()
+	names := s.Projects()
+	var failures error
+	s.cursorMu.Lock()
+	start, laneTurn := s.cursor, s.laneTurn
+	s.cursorMu.Unlock()
+
+	// Normally scan all queues before any teams. After a queue dispatch,
+	// give each project its own queue-then-team turn. A restricted request
+	// always needs just one pass, regardless of the previous dispatch.
+	passes := []string{p.ClaimQueue, p.ClaimWork}
+	if laneTurn || op != p.ClaimAny {
+		passes = []string{op}
+	}
+	for _, pass := range passes {
+		for offset := range names {
+			if err := ctx.Err(); err != nil {
+				return p.Job{}, err
+			}
+			idx := (start + offset) % len(names)
+			n := names[idx]
+			lk := s.pl(n)
+			if !lk.TryLock() {
+				continue
+			}
+			var j p.Job
+			var e error
+			if pass != p.ClaimWork {
+				j, e = s.queueTurn(ctx, s.projects[n], op == p.ClaimQueue)
+			}
+			if pass != p.ClaimQueue && j.Claim == "" {
+				var workErr error
+				j, workErr = s.claimProject(ctx, s.projects[n])
+				e = errors.Join(e, workErr)
+			}
+			lk.Unlock()
+			if j.Claim != "" {
+				// An unrelated recovery error must never swallow an admitted lease.
+				s.cursorMu.Lock()
+				s.cursor = (idx + 1) % len(names)
+				s.laneTurn = j.Queue != nil
+				s.cursorMu.Unlock()
+				return j, nil
+			}
+			if e != nil {
+				failures = errors.Join(failures, e)
+			}
+		}
+	}
+	return p.Job{}, failures
+}
+
+// resolveHead handles a published head without consulting the host list.
+// The result tells the ordinary pass which issue it must not revisit.
+func (s *Server) resolveHead(ctx context.Context, pr p.Project, head laneRef) (bool, error) {
+	d := &head.d
+	if d.Hold == "paused" || d.Hold == "cancelled" || waiting(d, s.now()) {
+		return false, nil
+	}
+	if waitSpent(d, s.now()) {
+		return false, s.pauseWait(ctx, pr, p.Issue{ID: head.id}, d, d.Wait)
+	}
+	fresh, err := s.hosts[pr.Name].Get(ctx, head.id)
+	if err != nil {
+		return false, s.laneTransient(ctx, pr, head.id, d, err)
+	}
+	var failures error
+	s.resolvePending(ctx, pr, fresh, d, &failures)
+	return true, failures
+}
+
 // claimProject resolves the project's pending deliveries and prepares one
 // normal team round. The persisted lane head resolves first — through its
 // decision record and one Get, whether or not the host's issue list serves
@@ -26,34 +121,10 @@ func (s *Server) claimProject(ctx context.Context, pr p.Project) (p.Job, error) 
 	resolved := map[string]bool{}
 	lane, err := s.laneScan(ctx, pr)
 	if err != nil {
-		return p.Job{}, errors.Join(failures, err)
+		return p.Job{}, err
 	}
 	if len(lane) > 0 && lane[0].d.Delivery != nil {
-		head := lane[0].d
-		if head.Hold != "paused" && head.Hold != "cancelled" {
-			// The head's Get waits behind the same gates as every other
-			// pass: a running backoff reads nothing, a window spent past
-			// its due moment stops the line, and a paused record is never
-			// auto-recovered. A transient read failure of the due head arms
-			// the same persisted backoff instead of surfacing.
-			switch {
-			case waiting(&head, s.now()):
-			case waitSpent(&head, s.now()):
-				if werr := s.pauseWait(ctx, pr, p.Issue{ID: lane[0].id}, &head, head.Wait); werr != nil {
-					failures = errors.Join(failures, werr)
-				}
-			default:
-				fresh, err := h.Get(ctx, lane[0].id)
-				if err != nil {
-					if werr := s.laneTransient(ctx, pr, lane[0].id, &head, err); werr != nil {
-						failures = errors.Join(failures, werr)
-					}
-				} else {
-					resolved[lane[0].id] = true
-					s.resolvePending(ctx, pr, fresh, &head, &failures)
-				}
-			}
-		}
+		resolved[lane[0].id], failures = s.resolveHead(ctx, pr, lane[0])
 	}
 	records, err := scanDecisions(ctx, pr, "claim and delivery receipts")
 	if err != nil {
@@ -136,7 +207,7 @@ func claimPages(ctx context.Context, h p.Host, at time.Time, records map[string]
 // the pass: each issue is visited at most once, even across page boundaries.
 func (s *Server) selectClaim(ctx context.Context, pr p.Project, records map[string]decision, resolved map[string]bool, failures *error) (p.Job, error) {
 	h := s.hosts[pr.Name]
-	at := s.pl(pr.Name).enrolledAt
+	at := s.pl(pr.Name).enrolledAt()
 	open := map[string]bool{}
 	for page, err := range claimPages(ctx, h, at, records, s.now()) {
 		if err != nil {

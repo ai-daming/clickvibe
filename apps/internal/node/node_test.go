@@ -59,7 +59,7 @@ func TestClientAndSpool(t *testing.T) {
 	defer srv.Close()
 	dir := t.TempDir()
 	c := NewClient(srv.URL, "key", "claim", dir)
-	j, e := c.claim(t.Context())
+	j, e := c.claim(t.Context(), p.ClaimAny)
 	if j.Claim != "" || e != nil {
 		t.Fatal(e)
 	}

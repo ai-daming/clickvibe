@@ -62,9 +62,9 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 		var response any = struct{}{}
 		var e error
 		switch op {
-		case "claim":
+		case p.ClaimAny, p.ClaimQueue, p.ClaimWork:
 			var j p.Job
-			j, e = s.Claim(ctx)
+			j, e = s.claim(ctx, op)
 			if e == nil && j.Claim == "" {
 				w.WriteHeader(204)
 				return
@@ -177,10 +177,14 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(response); err != nil && op == "claim" {
+		if err := json.NewEncoder(w).Encode(response); err != nil {
+			j, ok := response.(p.Job)
+			if !ok {
+				return
+			}
 			// A failed response cannot hand off ownership. Release this
 			// exact claim without announcing a team that never started.
-			log.cause = log.SafeError(errors.Join(err, s.discardClaim(response.(p.Job))).Error())
+			log.cause = log.SafeError(errors.Join(err, s.discardClaim(j)).Error())
 			log.status = http.StatusInternalServerError
 		}
 	})
