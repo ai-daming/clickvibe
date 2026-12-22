@@ -31,9 +31,10 @@ version=$(git describe --tags --always --dirty 2>/dev/null || echo dev)
 # Do not overwrite a running image in place. The polling process can be
 # restarted separately while existing teams keep their descriptors.
 # clickvibe-intake is optional: it only serves pre-issue discussions.
-for name in clickvibe-runner clickvibe-server clickvibe-intake; do
+# clickvibe-backup is the operator's offline backup/restore tool.
+for name in clickvibe-runner clickvibe-server clickvibe-intake clickvibe-backup; do
   go build -trimpath -ldflags="-s -w -X github.com/ai-daming/clickvibe/apps/internal/buildinfo.Version=$version" -o "$dest/$name.new" "./cmd/$name"
 done
-for name in clickvibe-runner clickvibe-server clickvibe-intake; do
+for name in clickvibe-runner clickvibe-server clickvibe-intake clickvibe-backup; do
   mv -f "$dest/$name.new" "$dest/$name"
 done

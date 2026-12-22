@@ -152,6 +152,17 @@ func serve(file string) error {
 	if e != nil {
 		return e
 	}
+	// #644 低频归档转存：显式配置的授权文件系统目标；默认本地保留。
+	if dest := os.Getenv("CV_TIER_DEST"); dest != "" {
+		if e = s.TierSetDestination(dest); e != nil {
+			return fmt.Errorf("tier destination: %w", e)
+		}
+		if os.Getenv("CV_TIER_RELEASE") == "1" {
+			s.TierSetReleaseEnabled(true)
+		}
+	} else if os.Getenv("CV_TIER_RELEASE") == "1" {
+		return errors.New("CV_TIER_RELEASE requires CV_TIER_DEST")
+	}
 	enroll, stopEnroll := context.WithTimeout(context.Background(), 60*time.Second)
 	defer stopEnroll()
 	if e = s.Enroll(enroll); e != nil {
