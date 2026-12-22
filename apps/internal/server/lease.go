@@ -219,7 +219,7 @@ func (s *Server) dropLease(key string) error {
 // candidate takes its own keyed issue lock, nonblockingly: a busy issue
 // is left to its holder, and the decision is reloaded under the lock so
 // a concurrent renewal or revocation decides first.
-func (s *Server) cleanIneligibleLeases(ctx context.Context, pr p.Project, records map[string]decision, expired map[string]string) error {
+func (s *Server) cleanIneligibleLeases(ctx context.Context, pr p.Project, expired map[string]string) error {
 	var failures error
 	for id, key := range expired {
 		unlock, ok := s.tryLockIssue(ctx, pr.Name, id)
@@ -239,6 +239,14 @@ func (s *Server) cleanIneligibleLeases(ctx context.Context, pr p.Project, record
 				unlock()
 				continue
 			}
+		}
+		// The expired snapshot may predate a successful tick: revalidate
+		// under the held issue authority that the exact key is still the
+		// issue's lease and still expired before dropping it — a renewed
+		// lease keeps its Runner and is left to its holder.
+		if !s.retainedExpired(pr.Name, id, key) {
+			unlock()
+			continue
 		}
 		if err := s.dropLease(key); err != nil {
 			failures = errors.Join(failures, err)

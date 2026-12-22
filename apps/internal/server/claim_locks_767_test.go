@@ -375,3 +375,276 @@ func TestCancelledClaimHandsOutNothing(t *testing.T) {
 	}
 
 }
+
+// lostGetHost fails every Get with a typed transient: the recovery passes
+// must arm the persisted backoff, never degrade into a human question.
+type lostGetHost struct{ *fixture }
+
+func (h *lostGetHost) Get(context.Context, string) (p.Issue, error) {
+	return p.Issue{}, transientLost{}
+}
+
+type transientLost struct{}
+
+func (transientLost) Error() string   { return "read lost" }
+func (transientLost) Transient() bool { return true }
+
+// A receipt that stopped applying between the scan snapshot and the keyed
+// lock — its record was rewritten, the receipt advanced or moved — is
+// skipped whole: the reloaded record decides, and a no-longer-applicable
+// receipt is never dereferenced or waited on.
+func TestReconcileReceiptsSkipsInapplicableReceipt(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	h := &lostGetHost{fixture: f}
+	s.hosts[pr.Name] = h
+	ctx := t.Context()
+	d := decision{Delivery: &delivery{Issue: "opaque", Pending: "publish"}}
+	if err := d.save(ctx, pr, "opaque"); err != nil {
+		t.Fatal(err)
+	}
+	records, err := scanDecisions(ctx, pr, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The receipt advanced before the lock was won: the record no longer
+	// carries a pending delivery.
+	d = readDecisionOr(t, ctx, pr, "opaque")
+	d.Delivery = nil
+	if err := d.save(ctx, pr, "opaque"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.reconcileReceipts(ctx, pr, records, map[string]bool{}); err != nil {
+		t.Fatalf("inapplicable receipt reconciled: %v", err)
+	}
+	after := readDecisionOr(t, ctx, pr, "opaque")
+	if after.Delivery != nil || after.Wait != nil {
+		t.Fatalf("the stale receipt was dereferenced or waited on: %+v", after)
+	}
+}
+
+// The lane head is re-read under the keyed lock before it resolves: a
+// snapshot that only chose the lock never resolves a position that was
+// resolved, moved or held before the authority was won.
+func TestResolveHeadRevalidatesUnderAuthority(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	h := &gatingHost{Host: f}
+	s.hosts[pr.Name] = h
+	f.issues = []p.Issue{{ID: "opaque", Title: "work", Closed: true}}
+	f.pr = p.PR{ID: "pr", Merged: true, Head: seed.head, Base: seed.base, Branch: "clickvibe/opaque"}
+	ctx := t.Context()
+	d := decision{Lane: &laneSlot{Stage: laneWait, Issue: "opaque"},
+		Delivery: &delivery{Issue: "opaque", Pending: "close",
+			PR: p.PR{ID: "pr", Head: seed.head, Base: seed.base, Branch: "clickvibe/opaque"}}}
+	if err := d.save(ctx, pr, "opaque"); err != nil {
+		t.Fatal(err)
+	}
+	lane, err := s.laneScan(ctx, pr)
+	if err != nil || len(lane) != 1 {
+		t.Fatal(lane, err)
+	}
+	head := lane[0]
+
+	// The position resolved before the lock was won: no lane position, no
+	// resolution, and the head's host read never runs.
+	clear := readDecisionOr(t, ctx, pr, "opaque")
+	clear.Lane, clear.Delivery = nil, nil
+	if err := clear.save(ctx, pr, "opaque"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.resolveHead(ctx, pr, head); ok || err != nil {
+		t.Fatalf("cleared position resolved: %v %v", ok, err)
+	}
+	if h.entered("opaque") != 0 {
+		t.Fatal("a cleared position was reconciled against the host")
+	}
+
+	// The position moved to another issue before the lock was won.
+	moved := readDecisionOr(t, ctx, pr, "opaque")
+	moved.Lane = &laneSlot{Stage: laneWait, Issue: "other"}
+	moved.Delivery = &delivery{Issue: "other", Pending: "publish"}
+	if err := moved.save(ctx, pr, "opaque"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.resolveHead(ctx, pr, head); ok || err != nil {
+		t.Fatalf("moved position resolved: %v %v", ok, err)
+	}
+	if h.entered("opaque") != 0 {
+		t.Fatal("a moved position was reconciled against the host")
+	}
+
+	// The live position still resolves: the read runs under the lock.
+	live := readDecisionOr(t, ctx, pr, "opaque")
+	live.Lane = &laneSlot{Stage: laneWait, Issue: "opaque"}
+	live.Delivery = &delivery{Issue: "opaque", Pending: "publish"}
+	if err := live.save(ctx, pr, "opaque"); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := s.resolveHead(ctx, pr, head)
+	if !ok || err != nil {
+		t.Fatalf("live position did not resolve: %v %v", ok, err)
+	}
+	if h.entered("opaque") == 0 {
+		t.Fatal("the live head never reached the host")
+	}
+}
+
+// The expired path's final admission stays protected: it re-takes the
+// issue's authority, re-reads the record, and admits only against the
+// exact retained lease key still expired — a tick renewal, a human
+// revocation, a decision edit or a replacement claim can never be
+// resurrected by a renewal prepared against a stale snapshot.
+func TestRevalidateExpiredAdmitAuthority(t *testing.T) {
+	t.Parallel()
+	s, _, pr, root := setup(t, false)
+	ctx := t.Context()
+	j, err := s.Claim(ctx)
+	if err != nil || j.Claim == "" {
+		t.Fatal(j, err)
+	}
+	key := j.Claim
+	rev := readDecisionOr(t, ctx, pr, j.Issue.ID).revision
+
+	// A lease the tick renewed keeps its Runner: the re-admission loses.
+	advanceClock(t, s, ttl+time.Minute)
+	if err := s.tick(ctx, key, runnerIdentity{id: "r1", name: "r1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.revalidateExpiredAndAdmit(ctx, j, rev, key); !errors.Is(err, errClaimLost) {
+		t.Fatalf("renewed lease was re-admitted: %v", err)
+	}
+	if s.issueLeaseKey(pr.Name, j.Issue.ID) != key || len(leaseFiles(t, root)) != 1 {
+		t.Fatalf("renewal lost the table: %v %v", s.active, leaseFiles(t, root))
+	}
+
+	// A lease a human revoked is gone: the re-admission creates nothing.
+	advanceClock(t, s, ttl+time.Minute)
+	if err := s.dropLease(key); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.revalidateExpiredAndAdmit(ctx, j, rev, key); !errors.Is(err, errClaimLost) {
+		t.Fatalf("revoked lease was resurrected: %v", err)
+	}
+	if len(s.active) != 0 || len(leaseFiles(t, root)) != 0 {
+		t.Fatalf("revoked lease left a lease behind: %v %v", s.active, leaseFiles(t, root))
+	}
+
+	// A replaced key is refused: only the exact retained lease re-admits.
+	next, err := s.Claim(ctx)
+	if err != nil || next.Claim == "" {
+		t.Fatal(next, err)
+	}
+	rev = readDecisionOr(t, ctx, pr, next.Issue.ID).revision
+	advanceClock(t, s, ttl+time.Minute)
+	replacement, err := s.Claim(ctx)
+	if err != nil || replacement.Claim == "" || replacement.Claim == next.Claim {
+		t.Fatalf("expired lease was not replaced: %+v %v", replacement, err)
+	}
+	if err := s.revalidateExpiredAndAdmit(ctx, next, rev, next.Claim); !errors.Is(err, errClaimLost) {
+		t.Fatalf("stale retained key was re-admitted: %v", err)
+	}
+
+	// The exact retained key, still expired with an unchanged record,
+	// re-admits under its own authority.
+	advanceClock(t, s, ttl+time.Minute)
+	revNow := readDecisionOr(t, ctx, pr, replacement.Issue.ID).revision
+	if err := s.revalidateExpiredAndAdmit(ctx, replacement, revNow, replacement.Claim); err != nil {
+		t.Fatalf("valid expired renewal refused: %v", err)
+	}
+	if s.issueLeaseKey(pr.Name, replacement.Issue.ID) != replacement.Claim || len(leaseFiles(t, root)) != 1 {
+		t.Fatalf("re-admission disturbed ownership: %v %v", s.active, leaseFiles(t, root))
+	}
+
+	// A decision edited between selection and admission refuses the
+	// renewal: the revision no longer matches what selection judged.
+	edited := readDecisionOr(t, ctx, pr, replacement.Issue.ID)
+	edited.Hold = "paused"
+	edited.Detail = "human hold"
+	if err := edited.save(ctx, pr, replacement.Issue.ID); err != nil {
+		t.Fatal(err)
+	}
+	advanceClock(t, s, ttl+time.Minute)
+	if err := s.revalidateExpiredAndAdmit(ctx, replacement, revNow, replacement.Claim); !errors.Is(err, errClaimLost) {
+		t.Fatalf("edited record was re-admitted: %v", err)
+	}
+	if files := leaseFiles(t, root); len(files) != 1 || files[0] != replacement.Claim+".json" {
+		t.Fatalf("an edited record disturbed the lease table: %v", files)
+	}
+	if s.keyLocks.count() != 0 {
+		t.Fatalf("issue locks leaked: %d", s.keyLocks.count())
+	}
+}
+
+// cleanIneligibleLeases revalidates the exact key and its expiry under the
+// issue's authority before dropping: a snapshot that predates a successful
+// tick never drops a renewed lease, and an already revoked lease creates
+// nothing.
+func TestCleanIneligibleLeasesRevalidatesUnderAuthority(t *testing.T) {
+	t.Parallel()
+	s, _, pr, root := setup(t, false)
+	ctx := t.Context()
+	j, err := s.Claim(ctx)
+	if err != nil || j.Claim == "" {
+		t.Fatal(j, err)
+	}
+	paused := readDecisionOr(t, ctx, pr, j.Issue.ID)
+	paused.Hold = "paused"
+	if err := paused.save(ctx, pr, j.Issue.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// The snapshot predates the renewal: the renewed lease survives. The
+	// decision is held, so the heartbeat renews directly under the table
+	// lock — exactly what a successful tick's write step does.
+	advanceClock(t, s, ttl+time.Minute)
+	parked := s.expiredLeases(pr.Name)
+	if parked[j.Issue.ID] != j.Claim {
+		t.Fatalf("expired snapshot: %v", parked)
+	}
+	s.leases.Lock()
+	if err := s.renewLeaseLocked(s.active[j.Claim], runnerIdentity{id: "r1", name: "r1"}); err != nil {
+		s.leases.Unlock()
+		t.Fatal(err)
+	}
+	s.leases.Unlock()
+	if err := s.cleanIneligibleLeases(ctx, pr, parked); err != nil {
+		t.Fatal(err)
+	}
+	if s.issueLeaseKey(pr.Name, j.Issue.ID) != j.Claim || len(leaseFiles(t, root)) != 1 {
+		t.Fatalf("a renewed lease was dropped: %v %v", s.active, leaseFiles(t, root))
+	}
+
+	// Still expired, the ineligible lease drops under the same authority.
+	advanceClock(t, s, ttl+time.Minute)
+	parked = s.expiredLeases(pr.Name)
+	if err := s.cleanIneligibleLeases(ctx, pr, parked); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.active) != 0 || len(leaseFiles(t, root)) != 0 || len(parked) != 0 {
+		t.Fatalf("ineligible lease survived: %v %v %v", s.active, leaseFiles(t, root), parked)
+	}
+
+	// An already revoked lease is skipped: nothing is resurrected.
+	advanceClock(t, s, ttl+time.Minute)
+	parked = s.expiredLeases(pr.Name)
+	if len(parked) != 0 {
+		t.Fatalf("expired snapshot after drop: %v", parked)
+	}
+	s.leases.Lock()
+	s.active[j.Claim] = &lease{Job: p.Job{Claim: j.Claim, Project: p.Project{Name: pr.Name}, Issue: p.Issue{ID: j.Issue.ID}}, Until: s.now().Add(-time.Minute)}
+	s.leases.Unlock()
+	parked = s.expiredLeases(pr.Name)
+	if err := s.dropLease(j.Claim); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.cleanIneligibleLeases(ctx, pr, parked); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.active) != 0 || len(leaseFiles(t, root)) != 0 {
+		t.Fatalf("revoked lease resurrected: %v %v", s.active, leaseFiles(t, root))
+	}
+	if s.keyLocks.count() != 0 {
+		t.Fatalf("issue locks leaked: %d", s.keyLocks.count())
+	}
+}
