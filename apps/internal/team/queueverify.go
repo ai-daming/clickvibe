@@ -80,6 +80,14 @@ func QueueVerify(ctx context.Context, job protocol.Job, models protocol.Models, 
 	defer t.cancel()
 	defer t.releaseCacheLease()
 
+	// The claim journal (#637, #642): queue verification attaches the same
+	// production durable journal a team run attaches, so its project-check
+	// evidence archives into the claim's shared original store under the
+	// same system initiator, and a previous crash's open spools recover
+	// here exactly as a team round's would — the per-record ledger keeps
+	// every replay idempotent, so no recovery or archive is duplicated.
+	attachLaunchJournal(t)
+
 	// Work in a private clone of the project repository: no source ref is
 	// touched, ever.
 	wt, err := t.verifyWorktree(ctx, job.Base)
