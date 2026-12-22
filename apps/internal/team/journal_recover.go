@@ -141,7 +141,7 @@ func (c *journalCore) logMeta(ctx context.Context, m protocol.JournalSummary) {
 	if err != nil {
 		return
 	}
-	id := journalEventID(metaIdent(m), "summary")
+	id := evidenceEventID(m.Kind, metaIdent(m), "summary")
 	ev := protocol.Event{Kind: protocol.JournalKind, ID: id, Text: string(body)}
 	if m.Member != "" {
 		ev.Agent, ev.Role, ev.Delegation = m.Member, m.Role, m.Delegation
@@ -151,7 +151,11 @@ func (c *journalCore) logMeta(ctx context.Context, m protocol.JournalSummary) {
 		// is redacted like every other: an OS error from the claim-scoped
 		// sink (a pending-*.json write) quotes the claim's absolute path,
 		// which never travels outbound.
-		c.note(m.Member, "Journal summary for launch "+dirName(metaIdent(m))+" not logged: "+c.redactClaim(protocol.Diagnostic(err.Error())))
+		noun := "launch"
+		if m.Kind != "" {
+			noun = "evidence record"
+		}
+		c.note(m.Member, "Journal summary for "+noun+" "+spoolName(m)+" not logged: "+c.redactClaim(protocol.Diagnostic(err.Error())))
 	}
 }
 
@@ -176,7 +180,7 @@ func (c *journalCore) settle(ctx context.Context, dir, name string) {
 	// The spool's own listing is authoritative, exactly as in Record: the
 	// recovered metadata may predate the last captured file, and the
 	// ledger still decides what is already handed off.
-	if err := c.handoff(ctx, dir, spoolFileEntries(dir), metaIdent(meta), meta.Role); err != nil {
+	if err := c.handoff(ctx, dir, spoolFileEntries(dir), metaIdent(meta), meta.Role, meta.Kind); err != nil {
 		c.note(meta.Member, "Journal handoff for launch "+name+" not confirmed; the spool is kept: "+c.redactClaim(protocol.Diagnostic(err.Error())))
 		return
 	}
@@ -241,7 +245,7 @@ func (c *journalCore) salvage(ctx context.Context, dir, name string) {
 		meta.Gaps = append(meta.Gaps, "the launch was interrupted before any capture was recorded")
 	}
 	meta.Files = files
-	if err := c.handoff(ctx, dir, files, metaIdent(meta), meta.Role); err != nil {
+	if err := c.handoff(ctx, dir, files, metaIdent(meta), meta.Role, meta.Kind); err != nil {
 		c.note(meta.Member, "Journal handoff for interrupted launch "+name+" not confirmed; the spool is kept: "+c.redactClaim(protocol.Diagnostic(err.Error())))
 		return
 	}
@@ -290,7 +294,7 @@ func harvestNativeSource(spoolDir string, meta protocol.JournalSummary) string {
 // — a resumed or repeated handoff adds nothing. A configured store that
 // cannot take the bytes is a temporary refusal: the marker is not written
 // and the spool stays behind.
-func (c *journalCore) handoff(ctx context.Context, dir string, files []protocol.JournalEntry, ident LaunchIdent, role string) error {
+func (c *journalCore) handoff(ctx context.Context, dir string, files []protocol.JournalEntry, ident LaunchIdent, role, kind string) error {
 	adir := c.adir
 	if adir == "" {
 		// No shared artifact store exists to hand off to: the bytes can
@@ -313,7 +317,7 @@ func (c *journalCore) handoff(ctx context.Context, dir string, files []protocol.
 		if err != nil {
 			return fmt.Errorf("open spool %s: %w", en.Rel, err)
 		}
-		evID := journalEventID(ident, en.Rel)
+		evID := evidenceEventID(kind, ident, en.Rel)
 		manifest, err := storeOriginal(c.adir, c.session, evID, f)
 		f.Close()
 		if err != nil {
