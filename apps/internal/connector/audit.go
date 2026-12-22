@@ -1,14 +1,17 @@
 package connector
 
-// Connector channel audit (#638): every observed Feishu entry, ignore,
+// Connector channel audit (#638, #706): every observed Feishu entry, ignore,
 // rejection, routing decision, reply segment, attachment transfer, card
 // version and reaction records the known facts — entry, identified actor,
 // correlated request/message/platform receipt, outcome and bounded redacted
-// cause — through the Server's protocol.AuditPreserver (PreserveAudit):
-// audit is a required dependency, not an optional hookup. Records land
-// in the #636 event archive; an event whose project/issue was not
-// established keeps only what was observed, never a guessed route. The audit
-// is evidence only and never triggers or repeats an external operation.
+// cause — through the connector's durable local ledger and the Server's
+// protocol.AuditPreserver (PreserveAudit): audit is a required dependency,
+// not an optional hookup. Outbound provider writes persist their attempt and
+// correlation before the request and reconcile only from authoritative facts
+// after restart, never repeating the write. Records land in the #636 event
+// archive; an event whose project/issue was not established keeps only what
+// was observed, never a guessed route. The audit is evidence only and never
+// triggers or repeats an external operation.
 
 import (
 	"context"
@@ -52,21 +55,22 @@ const (
 
 // Channel audit outcome vocabulary.
 const (
-	auditAccepted    = "accepted"
-	auditRejected    = "rejected"
-	auditIgnored     = "ignored"
-	auditDedup       = "dedup"
-	auditEnqueued    = "enqueued"
-	auditRouted      = "routed"
-	auditDiscussion  = "discussion"
-	auditSent        = "sent"
-	auditConfirmed   = "confirmed"
-	auditUnconfirmed = "unconfirmed"
-	auditFailed      = "failed"
-	auditReconciled  = "reconciled"
-	auditReturned    = "returned"
-	auditSkipped     = "skipped"
-	auditReceived    = "received"
+	auditAccepted       = "accepted"
+	auditRejected       = "rejected"
+	auditIgnored        = "ignored"
+	auditDedup          = "dedup"
+	auditEnqueued       = "enqueued"
+	auditRouted         = "routed"
+	auditDiscussion     = "discussion"
+	auditSent           = "sent"
+	auditConfirmed      = "confirmed"
+	auditUnconfirmed    = "unconfirmed"
+	auditFailed         = "failed"
+	auditReconciled     = "reconciled"
+	auditReturned       = "returned"
+	auditSkipped        = "skipped"
+	auditReceived       = "received"
+	auditAttemptOutcome = "attempt"
 )
 
 // auditFact is one connector-observed fact before it becomes an archived
@@ -134,21 +138,31 @@ func cardVersion(card any) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-// audit emits one channel fact through the Desk's audit capability. The
-// write never depends on a request lifetime (the context is detached),
-// and every non-archived outcome — a preserved-pending gap or a total
-// loss — is surfaced as one bounded redacted diagnostic line. Recording
-// never blocks or repeats the verified channel action.
-func (h *feishuHub) audit(f auditFact) {
+func (h *feishuHub) now() time.Time {
+	if h != nil && h.eng != nil && h.eng.st != nil && h.eng.st.now != nil {
+		return h.eng.st.now()
+	}
+	return time.Now()
+}
+
+// audit emits one channel fact through the Engine's durable local ledger
+// and the required Server AuditPreserver. The fact is stored locally first
+// (so a process interruption before the Server call cannot lose it), the
+// write context is detached from any request lifetime, and every
+// non-archived outcome is surfaced as one bounded redacted diagnostic.
+// Recording never blocks or repeats the verified channel action.
+func (h *feishuHub) audit(f auditFact) protocol.AuditWriteResult {
 	if h == nil || h.eng == nil {
-		return
+		return protocol.AuditWriteResult{Outcome: protocol.AuditUnpreserved}
 	}
-	now := time.Now()
-	if h.eng.st != nil && h.eng.st.now != nil {
-		now = h.eng.st.now()
+	return h.auditEvent(f.event(h.now()))
+}
+
+func (h *feishuHub) auditEvent(ev protocol.Event) protocol.AuditWriteResult {
+	if h == nil || h.eng == nil {
+		return protocol.AuditWriteResult{Outcome: protocol.AuditUnpreserved}
 	}
-	preserveAudit(context.Background(), h.eng.auditPreserver(), f.event(now),
-		h.eng.secrets, h.eng.logf, "渠道审计")
+	return h.eng.preserveAuditEvent(ev, h.eng.secrets, h.eng.logf, "渠道审计")
 }
 
 // preserveAudit persists one audit fact through the required
@@ -165,15 +179,40 @@ func preserveAudit(ctx context.Context, preserver protocol.AuditPreserver, e pro
 			logf("intake: "+label+" "+format, args...)
 		}
 	}
+	if preserver == nil {
+		note("审计入口未接入，事实未留证 (event %s)", clipRunes(redact(e.ID, secrets), 16))
+		return
+	}
+	res := preserveAuditResult(ctx, preserver, e)
+	logAuditResult(res, e, secrets, logf, label)
+}
+
+// preserveAuditResult detaches the write from request cancellation and
+// returns the Server's durable outcome.
+func preserveAuditResult(ctx context.Context, preserver protocol.AuditPreserver, e protocol.Event) protocol.AuditWriteResult {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	ctx = context.WithoutCancel(ctx)
 	if preserver == nil {
-		note("审计入口未接入，事实未留证 (event %s)", clipRunes(redact(e.ID, secrets), 16))
-		return
+		return protocol.AuditWriteResult{Outcome: protocol.AuditUnpreserved, EventID: e.ID, Diagnostic: "审计入口未接入"}
 	}
 	res := preserver.PreserveAudit(ctx, e)
+	if res.EventID == "" {
+		res.EventID = e.ID
+	}
+	return res
+}
+
+// logAuditResult emits one bounded, redacted diagnostic for any outcome
+// other than archived.
+func logAuditResult(res protocol.AuditWriteResult, e protocol.Event, secrets []string, logf func(string, ...any), label string) {
+	if logf == nil {
+		return
+	}
+	note := func(format string, args ...any) {
+		logf("intake: "+label+" "+format, args...)
+	}
 	id := redact(res.EventID, secrets)
 	if id == "" {
 		id = redact(e.ID, secrets)

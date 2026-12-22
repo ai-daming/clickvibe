@@ -62,20 +62,21 @@ func (h *feishuHub) markDone(root, issue string) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
 	defer cancel()
+	f := base
+	f.Outcome = auditSent
+	att := h.beginAttempt(auditAttemptMeta{Kind: "reaction", ConvID: conv.ID, Target: root,
+		RequestID: base.RequestID}, f)
 	if err := h.cli.react(ctx, "feishu 完成 reaction", root, fsDoneEmoji); err != nil {
 		// The marker stays armed: one attempt ever, even across restarts —
 		// an unknown outcome must never produce a duplicate reaction.
-		f := base
 		f.Outcome = auditFailed
 		if fsOutcomeUnknown(err) {
 			f.Outcome = auditUnconfirmed
 		}
 		f.Reason = errMessage(err, h.secrets)
-		h.audit(f)
+		h.finishAttempt(att, f)
 		h.logf("intake: feishu 完成 reaction 未确认: %s", errMessage(err, h.secrets))
 		return
 	}
-	f := base
-	f.Outcome = auditSent
-	h.audit(f)
+	h.finishAttempt(att, f)
 }

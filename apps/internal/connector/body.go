@@ -48,7 +48,7 @@ func (e *Engine) DecideBodyWithRequest(ctx context.Context, user, project, issue
 	a := protocol.Action{Project: project, Issue: issueID, Action: action, Text: text, Digest: digest,
 		RequestID: requestID, Source: "web", Actor: user}
 	auditReject := func(reason, effect string) {
-		recordManualAudit(ctx, e.desk, manualAuditEvent(a, "rejected", reason, effect), e.secrets, e.logf)
+		e.recordManualAudit(ctx, manualAuditEvent(a, "rejected", reason, effect))
 	}
 	if digest == "" {
 		auditReject("缺少提案对应的版本标识", "未执行")

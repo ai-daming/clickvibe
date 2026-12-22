@@ -123,11 +123,14 @@ func (h *feishuHub) sendActions(ctx context.Context, root, key string, item prot
 			Reason: "status_has_no_card", Effect: "status=" + item.Status})
 		return nil
 	}
-	id, err := h.cli.sendCard(ctx, root, key+"/actions", card)
 	f := auditFact{Project: auditProject, Issue: auditIssue, Entry: auditEntryCardSend,
-		RequestID: key + "/actions", MessageID: id, Candidate: item.PR.Head,
+		RequestID: key + "/actions", Candidate: item.PR.Head,
 		Version: cardVersion(card), Outcome: auditSent,
 		Effect: "status=" + item.Status + " kind=action_card"}
+	att := h.beginAttempt(auditAttemptMeta{Kind: "card_send", ConvID: conv.ID, Target: root,
+		RequestID: key + "/actions"}, f)
+	id, err := h.cli.sendCard(ctx, root, key+"/actions", card)
+	f.MessageID = id
 	if err != nil {
 		f.Outcome = auditFailed
 		if fsOutcomeUnknown(err) {
@@ -141,9 +144,9 @@ func (h *feishuHub) sendActions(ctx context.Context, root, key string, item prot
 				f.Effect += " attention=rolled_back"
 			}
 		}
-		h.audit(f)
+		h.finishAttempt(att, f)
 	} else {
-		h.audit(f)
+		h.finishAttempt(att, f)
 	}
 	if err != nil && marked && !fsOutcomeUnknown(err) {
 		// Definite non-send: the message never left the process, so restore
@@ -469,7 +472,12 @@ func (h *feishuHub) handleCardAction(ev *larkcallback.CardActionTriggerEvent) *l
 		Candidate: b.Head, Version: cardBindVersion(b), Effect: "action=" + b.Action}
 	// One logical click: both keys are consumed before the toast, so platform
 	// redelivery and any replay reusing the same card can never execute twice.
-	first, err := h.eng.acceptLocked(nil, hd.EventID, fsDedupMid+msgID)
+	// The accepted audit fact is persisted atomically with the dedup receipt
+	// so an interruption before the Server audit call can supplement it.
+	accepted := callbackAudit
+	accepted.Outcome = auditAccepted
+	acceptedEv := accepted.event(h.now())
+	first, err := h.eng.acceptLockedAudit(nil, []protocol.Event{acceptedEv}, hd.EventID, fsDedupMid+msgID)
 	if err != nil {
 		h.audit(func() auditFact {
 			f := callbackAudit
@@ -487,11 +495,8 @@ func (h *feishuHub) handleCardAction(ev *larkcallback.CardActionTriggerEvent) *l
 		}())
 		return cardToast("error", "该卡片操作已提交过，请勿重复提交")
 	}
-	h.audit(func() auditFact {
-		f := callbackAudit
-		f.Outcome = auditAccepted
-		return f
-	}())
+	h.audit(accepted)
+	h.eng.clearAuditInboxLocked(acceptedEv.ID)
 	response := processingCard(b)
 	h.audit(auditFact{Project: b.Project, Issue: b.Issue, Entry: auditEntryCardResponse,
 		Actor: feishuActor(openID), RequestID: requestID, MessageID: msgID,
@@ -542,12 +547,12 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 	}
 	auditRefuse := func(reason, effect string) {
 		a := cardAction()
-		recordManualAudit(ctx, h.eng.desk, manualAuditEvent(a, "rejected", reason, effect), h.eng.secrets, h.eng.logf)
+		h.eng.recordManualAudit(ctx, manualAuditEvent(a, "rejected", reason, effect))
 	}
 	item, err := h.eng.desk.Item(ctx, b.Project, b.Issue)
 	if err != nil {
 		a := cardAction()
-		recordManualAudit(ctx, h.eng.desk, manualAuditEvent(a, "failed", errMessage(err, h.eng.secrets), "读取工单失败，操作未执行"), h.eng.secrets, h.eng.logf)
+		h.eng.recordManualAudit(ctx, manualAuditEvent(a, "failed", errMessage(err, h.eng.secrets), "读取工单失败，操作未执行"))
 		report(auditFailed, errMessage(err, h.secrets), "read item failed")
 		fail("#"+b.Issue+" 操作未执行", "读取工单失败，"+errMessage(err, h.secrets))
 		return

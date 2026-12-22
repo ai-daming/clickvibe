@@ -75,8 +75,11 @@ type Engine struct {
 	// audit is the required audit preservation dependency; newEngine refuses
 	// a Desk that cannot report archived / preserved-pending / unpreserved.
 	audit protocol.AuditPreserver
-	cfg   Config
-	st    *store
+	// auditLedger is the connector-local durable copy that covers the window
+	// before the Server call and open outbound write attempts across restart.
+	auditLedger *auditLedger
+	cfg         Config
+	st          *store
 	// rounds delivers ordered round-update notifications outside the
 	// engine lock; nil until first use.
 	rounds *roundHub
@@ -111,18 +114,24 @@ func newEngine(desk protocol.Desk, cfg Config) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	ledger, err := newAuditLedger(cfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
 	secrets := []string{cfg.Feishu.AppSecret, cfg.Feishu.VerificationToken, cfg.Token}
 	e := &Engine{
-		desk:    desk,
-		audit:   preserver,
-		cfg:     cfg,
-		st:      st,
-		secrets: secrets,
-		logf:    log.Printf,
+		desk:        desk,
+		audit:       preserver,
+		auditLedger: ledger,
+		cfg:         cfg,
+		st:          st,
+		secrets:     secrets,
+		logf:        log.Printf,
 	}
 	if cfg.OnRoundUpdate != nil {
 		e.rounds = newRoundHub(cfg.OnRoundUpdate)
 	}
+	e.recoverAuditOnStartup()
 	return e, nil
 }
 
@@ -585,7 +594,17 @@ func (e *Engine) accept(job *fsJob, eventIDs ...string) (bool, error) {
 	return e.acceptLocked(job, eventIDs...)
 }
 
+func (e *Engine) acceptWithAudit(job *fsJob, inbox []protocol.Event, eventIDs ...string) (bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.acceptLockedAudit(job, inbox, eventIDs...)
+}
+
 func (e *Engine) acceptLocked(job *fsJob, eventIDs ...string) (bool, error) {
+	return e.acceptLockedAudit(job, nil, eventIDs...)
+}
+
+func (e *Engine) acceptLockedAudit(job *fsJob, inbox []protocol.Event, eventIDs ...string) (bool, error) {
 	var keys []string
 	for _, id := range eventIDs {
 		if id != "" {
@@ -639,6 +658,20 @@ func (e *Engine) acceptLocked(job *fsJob, eventIDs ...string) (bool, error) {
 		}
 		return false, failf("events", "回执表已满且均在重投递窗口内，暂不接受新事件")
 	}
+	if e.st.st.AuditInbox == nil {
+		e.st.st.AuditInbox = map[string]protocol.Event{}
+	}
+	var putInbox []string
+	for _, ev := range inbox {
+		if ev.ID == "" {
+			continue
+		}
+		if _, exists := e.st.st.AuditInbox[ev.ID]; exists {
+			continue
+		}
+		e.st.st.AuditInbox[ev.ID] = ev
+		putInbox = append(putInbox, ev.ID)
+	}
 	if err := e.st.save(); err != nil {
 		e.st.st.Queue = prev
 		if started != nil {
@@ -646,6 +679,9 @@ func (e *Engine) acceptLocked(job *fsJob, eventIDs ...string) (bool, error) {
 		}
 		for _, k := range fresh {
 			delete(e.st.st.Events, k)
+		}
+		for _, id := range putInbox {
+			delete(e.st.st.AuditInbox, id)
 		}
 		return true, err
 	}
