@@ -28,7 +28,7 @@ func TestEmbeddedContractMatchesDocs(t *testing.T) {
 	}
 	for _, want := range []string{
 		"no physical acceptance environment by default",
-		"PR delivery gates only require objective evidence self-evidenced by the current Runner, an authorized environment, or CI",
+		"PR delivery gates only require objective evidence that the current Runner, an authorized environment, or CI can establish by itself",
 		"post-deployment verification",
 		"is not a prerequisite blocking PR submission and merge",
 		"must honestly list untested items, the post-deployment verification checklist, and residual risks",
