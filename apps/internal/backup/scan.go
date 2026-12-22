@@ -89,6 +89,14 @@ func Scan(cfg *Config, configPath string, allowActive bool) ([]scanEntry, error)
 		return nil, quiescentErr(dataDir, leases)
 	}
 	if err := walkTree(dataDir, "data/", []string{rebuildableDir}, func(e scanEntry) error {
+		// The release-proof marker points at a specific backup destination;
+		// it is operational state for release gating, not source content. A
+		// snapshot must stay self-contained and must not carry a pointer to
+		// the original target, so a restored installation never inherits a
+		// marker it has not earned. `mark` re-creates it as needed.
+		if e.rel == proofMarkerEntryPath {
+			return nil
+		}
 		out = append(out, e)
 		return nil
 	}); err != nil {

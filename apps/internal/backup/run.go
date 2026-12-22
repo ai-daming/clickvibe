@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -14,6 +15,14 @@ type RunOptions struct {
 	// explicitly accepts a possibly torn snapshot. It is never set by
 	// default and the refusal message names the lease files found.
 	AllowActive bool
+	// FallbackDests lists additional content-addressed backup
+	// destinations, consulted in order, when a released local segment can
+	// no longer be served by the shared catalog itself (object lost or
+	// corrupt). A fallback object is reused only after its digest verifies
+	// against the manifest entry and it has been copied, digest-checked,
+	// into the primary destination. If no source can serve a segment, Run
+	// fails with ErrIncompleteSnapshot instead of writing a manifest.
+	FallbackDests []string
 	// Now is the timestamp recorded in the manifest; defaults to time.Now.
 	Now func() time.Time
 }
@@ -86,12 +95,84 @@ func Run(dest string, configPath string, opts RunOptions) (*Manifest, error) {
 			m.Stats.NewBytes += e.info.Size()
 		}
 	}
+	// Segments the tiering side released after an independent-backup
+	// proof: the local copies are gone by design, so coverage comes from
+	// the shared catalog, never from the source.
+	const releasedPrefix = "data/tier/segments/"
+
+	if parent != nil {
+		present := make(map[string]bool, len(scan))
+		for _, e := range scan {
+			present[e.rel] = true
+		}
+		for _, pe := range parent.Entries {
+			if present[pe.Path] {
+				continue
+			}
+			if !strings.HasPrefix(pe.Path, releasedPrefix) {
+				return nil, fmt.Errorf("%w: %s was covered by manifest %s but is gone from the source and is not releasable segment content", ErrIncompleteSnapshot, pe.Path, parent.ID)
+			}
+			e, fromFallback, err := recoverReleased(store, opts.FallbackDests, pe)
+			if err != nil {
+				return nil, err
+			}
+			m.Entries = append(m.Entries, e)
+			m.Stats.Files++
+			m.Stats.Bytes += e.Size
+			m.Stats.CatalogFiles++
+			m.Stats.CatalogBytes += e.Size
+			if fromFallback {
+				m.Stats.NewObjects++
+				m.Stats.NewBytes += e.Size
+			}
+		}
+	}
+	// Parent-resolved entries are appended after the scan, so re-sort for
+	// a stable, inspectable manifest and a deterministic manifest id.
+	sort.Slice(m.Entries, func(i, j int) bool { return m.Entries[i].Path < m.Entries[j].Path })
 	m.Created = opts.Now().UTC().Format(time.RFC3339)
 	m.ID = manifestID(opts.Now(), m)
 	if err := writeManifestAtomically(dest, m); err != nil {
 		return nil, fmt.Errorf("write manifest: %w", err)
 	}
 	return m, nil
+}
+
+// recoverReleased covers one released segment from catalog copies. The
+// shared catalog (the destination itself) is authoritative: its object
+// must exist with the recorded size and still hash to the digest. Only
+// when it cannot serve the bytes is a fallback destination consulted,
+// and its object is reused only after the same verification, followed by
+// a digest-checked copy into the primary store. Nothing unverifiable is
+// ever written into a manifest.
+func recoverReleased(store Store, fallbacks []string, want Entry) (Entry, bool, error) {
+	if err := checkCatalogObject(store.Root, want); err == nil {
+		return want, false, nil
+	}
+	for _, fb := range fallbacks {
+		if err := checkCatalogObject(fb, want); err != nil {
+			continue
+		}
+		if _, _, err := store.Put(objectPath(fb, want.Digest)); err != nil {
+			return Entry{}, false, fmt.Errorf("copy released segment %s from fallback %s: %w", want.Path, fb, err)
+		}
+		return want, true, nil
+	}
+	return Entry{}, false, fmt.Errorf("%w: released segment %s (%s) is not verifiable in the shared catalog nor in any fallback destination", ErrIncompleteSnapshot, want.Path, want.Digest)
+}
+
+// checkCatalogObject reports nil only when the object for e exists as a
+// regular file of the recorded size and still hashes to its digest.
+func checkCatalogObject(root string, e Entry) error {
+	p := objectPath(root, e.Digest)
+	info, err := os.Stat(p)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() != e.Size {
+		return fmt.Errorf("object %s for %s is not the recorded %d bytes", e.Digest, e.Path, e.Size)
+	}
+	return verifyFile(p, e.Digest)
 }
 
 // initDestination creates the destination layout, refusing a directory
