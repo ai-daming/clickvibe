@@ -439,9 +439,21 @@ fi`, []string{
 	}
 
 	notes := map[string]bool{}
+	var requestID string
 	for _, e := range sink.events {
+		if e.Kind == "tool_call" && e.To == "cv_assign" {
+			requestID = e.ID
+		}
 		if e.Kind == "note" && e.To == "lead" {
-			notes[e.Text] = true
+			text := e.Text
+			if strings.Contains(text, "rejected worker id") {
+				item, reason, ok := strings.Cut(text, ": ")
+				if !ok || requestID == "" || item != "item "+requestID+"/1" {
+					t.Fatalf("rejection %q does not match assignment %q", text, requestID)
+				}
+				text = reason
+			}
+			notes[text] = true
 		}
 	}
 	// Only the explicit specialty change rejects member "a"; the rework
