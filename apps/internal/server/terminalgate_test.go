@@ -427,3 +427,66 @@ func TestTerminalGateLegacyKeepsUnreadableMark(t *testing.T) {
 		t.Fatalf("unreadable mark modified: %q err %v", string(b), err)
 	}
 }
+
+// A decision rewritten closed-to-closed during the host read is a changed
+// authority, not a confirmation: both passes read terminal decisions, but
+// their revisions differ, so the stale round keeps every record and
+// releases the issue authority instead of stamping, clearing or
+// reclaiming on an observation the host never answered for. A later round
+// over the settled revision confirms normally.
+func TestTerminalGateDecisionRevisionChangedDuringHostRead(t *testing.T) {
+	s, f, _, _ := setup(t, false)
+	gh, j, m := gateSetup(t, s, f)
+	res := endGateVerify(t, s, gh, j, m, func() {
+		d := readDecisionOr(t, context.Background(), s.projects["demo"], j.Issue.ID)
+		d.Detail = "re-delivered summary rewrite"
+		if err := d.save(context.Background(), s.projects["demo"], j.Issue.ID); err != nil {
+			t.Fatalf("test decision rewrite: %v", err)
+		}
+	})
+	if res.Verdict != terminalDecisionChanged {
+		t.Fatalf("verdict %s err %v", res.Verdict, res.Err)
+	}
+	// The mark survives untouched and the authority is released.
+	cur, ok := s.readIssueEnd("demo", j.Issue.ID)
+	if !ok || !cur.EndedAt.Equal(m.EndedAt) {
+		t.Fatalf("mark disturbed: %+v ok=%v", cur, ok)
+	}
+	if unlock, ok := s.tryLockIssue(context.Background(), "demo", j.Issue.ID); !ok {
+		t.Fatal("changed-authority verdict held the issue authority")
+	} else {
+		unlock()
+	}
+	// The settled revision confirms on the next round.
+	if res := s.confirmIssueTerminal(context.Background(), "demo", j.Issue.ID, m, terminalGateOpts{}); res.Verdict != terminalConfirmed {
+		t.Fatalf("settled verdict %s err %v", res.Verdict, res.Err)
+	}
+}
+
+// An unbound legacy caller meeting a zero-timed mark in both passes
+// confirms and stamps it: a zero-timed mark IS the legacy record the
+// stamp exists to confirm (absent and zero-timed are deliberately alike
+// for unbound callers — the stamp only adds a time and never clears or
+// reclaims), while a timed mark remains mark_changed.
+func TestTerminalGateLegacyStampOverZeroTimedMark(t *testing.T) {
+	s, f, _, _ := setup(t, false)
+	gh, j, _ := gateSetup(t, s, f)
+	gh.releaseGate()
+	s.markIssueEnd("demo", j.Issue.ID, time.Time{}) // zero-timed legacy mark
+	res := s.confirmIssueTerminal(context.Background(), "demo", j.Issue.ID, endMark{Project: "demo", Issue: j.Issue.ID}, terminalGateOpts{Stamp: true})
+	if res.Verdict != terminalConfirmed {
+		t.Fatalf("verdict %s err %v", res.Verdict, res.Err)
+	}
+	m, ok := s.readIssueEnd("demo", j.Issue.ID)
+	if !ok || m.EndedAt.IsZero() {
+		t.Fatalf("zero-timed legacy mark not stamped: %+v ok=%v", m, ok)
+	}
+	// The same record is now bound: the caller bound to the stamped cycle
+	// confirms, and the unbound caller stops — the cycle moved.
+	if res := s.confirmIssueTerminal(context.Background(), "demo", j.Issue.ID, m, terminalGateOpts{}); res.Verdict != terminalConfirmed {
+		t.Fatalf("bound verdict %s", res.Verdict)
+	}
+	if res := s.confirmIssueTerminal(context.Background(), "demo", j.Issue.ID, endMark{}, terminalGateOpts{Stamp: true}); res.Verdict != terminalMarkChanged {
+		t.Fatalf("unbound timed verdict %s", res.Verdict)
+	}
+}

@@ -29,7 +29,14 @@ package server
 // genuinely non-terminal decision, withdrawing it on a confirmed external
 // reopen, stamping a first trusted time for a legacy record — happens
 // while the phase-two issue authority is held and after that same pass
-// re-validated the exact cycle, decision and lease. Nothing is mutated on
+// re-validated the exact cycle, decision and lease. The decision's own
+// identity — its Git ref revision — is compared between the passes: a
+// closed-to-closed rewrite during the host read is a changed authority,
+// not a confirmation. For an unbound legacy caller a zero-timed mark is
+// the record the stamp exists to confirm (the stamp only adds a time and
+// the caller performs no further work), so absent and zero-timed are
+// deliberately alike for it; a timed mark or a revision change always
+// reports the round as stale. Nothing is mutated on
 // a busy, failed or stale result: every failure verdict retains all data
 // and the caller retries on a later round. Host and decision read
 // failures keep the mark exactly as they are, with the redacted cause in
@@ -86,6 +93,11 @@ const (
 	// terminalDecisionError: the decision could not be read; the mark and
 	// every record are kept for the next round.
 	terminalDecisionError = "decision_error"
+	// terminalDecisionChanged: the decision's revision changed between the
+	// two passes while still reading terminal — the durable authority
+	// moved during the host read, so neither pass's observation is the
+	// one the host answered for; every record is kept for the next round.
+	terminalDecisionChanged = "decision_changed"
 	// terminalHostError: the bounded host read failed; nothing is
 	// reclaimed and the mark is kept.
 	terminalHostError = "host_error"
@@ -165,12 +177,6 @@ func (s *Server) confirmIssueTerminal(ctx context.Context, project, issue string
 	if second.Verdict != terminalConfirmed {
 		return second
 	}
-	releaseUnlessHeld := func() {
-		if !opts.Hold {
-			second.Unlock()
-			second.Unlock = nil
-		}
-	}
 	if !fresh.Closed {
 		// Externally reopened, confirmed against the still-held authority:
 		// withdraw the mark under it, keep every record, and release (a
@@ -182,6 +188,22 @@ func (s *Server) confirmIssueTerminal(ctx context.Context, project, issue string
 		second.Unlock()
 		second.Unlock = nil
 		return terminalGateResult{Verdict: terminalReopened, Mark: second.Mark, Decision: second.Decision}
+	}
+	if first.Decision.revision != second.Decision.revision {
+		// A closed-to-closed decision rewrite during the host read: the
+		// host answered for an authority that no longer exists, and the
+		// caller must not stamp, clear or reclaim on either observation.
+		// The next round's two passes read the settled revision and
+		// proceed then; nothing is lost, everything is kept.
+		second.Unlock()
+		second.Unlock = nil
+		return terminalGateResult{Verdict: terminalDecisionChanged, Mark: second.Mark, Decision: second.Decision}
+	}
+	releaseUnlessHeld := func() {
+		if !opts.Hold {
+			second.Unlock()
+			second.Unlock = nil
+		}
 	}
 	if opts.Stamp && second.Mark.EndedAt.IsZero() {
 		// The legacy record's first trusted confirmation: stamped under
