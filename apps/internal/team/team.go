@@ -117,6 +117,7 @@ type operation struct {
 	// object republished under the same name before the record is built is
 	// refused instead of silently rebound.
 	lockedDigest string `json:"-"`
+	answeredLead bool   // the worker sent a private message to the Lead this turn
 	// assignID is the pre-allocated event ID of the cv_assign tool_call that
 	// produced this handoff. It is never model input: every batch item and
 	// outcome note the Lead sees traces back to exactly this request.
@@ -141,7 +142,9 @@ type member struct {
 	launchSeq       int  // this member's actual CLI launches across the run, 1-based; guarded by t.mu
 	sessionNoteDone bool // the no-session persistence note was already logged once (t.mu)
 	stop            context.CancelFunc
-	item            string // batch identity (request/position) of the member's current delegation
+	item            string      // batch identity (request/position) of the member's current delegation
+	discussionFrom  string      // non-empty only while a worker answers a discussion; protected by t.mu
+	answerOf        *workResult // only a clean answer may retain the immediately preceding result; guarded by t.mu
 	// kind is the organizational role the Lead invited this reviewer with
 	// (empty delivery, specialist, consult), mustObject binds an
 	// object-only review: every formal handoff of that review must name
@@ -171,14 +174,15 @@ type member struct {
 }
 
 type workResult struct {
-	id      string
-	base    string // worktree base the worker worked on
-	deleg   int    // the delegation round that produced this result
-	item    string // batch identity of that delegation
-	summary string
-	commits []string
-	adopted bool // selected by the Lead and copied into t.adopted
-	err     error
+	id         string
+	base       string // worktree base the worker worked on
+	deleg      int    // the delegation round that produced this result
+	item       string // batch identity of that delegation
+	summary    string
+	commits    []string
+	adopted    bool // selected by the Lead and copied into t.adopted
+	answerOnly bool // a clean Lead answer without edits: the prior result stays valid
+	err        error
 }
 
 type team struct {
@@ -711,6 +715,10 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 				return protocol.Result{}, err
 			}
 		case "no_changes":
+			if t.outstanding() {
+				t.note("lead", "Worker work is still active, unfinished or not integrated. Wait, retry, integrate or withdraw it with cv_stop before reporting no changes.")
+				continue
+			}
 			previous := lead.wt
 			if err := t.syncLead(ctx, lead, t.base); err != nil {
 				return protocol.Result{}, t.failf(ctx, "lead", "restore original checkout: %v", err)
@@ -1004,14 +1012,18 @@ func (t *team) assign(ctx context.Context, out operation) error {
 		t.mu.Lock()
 		prior := t.members[a.ID]
 		if t.busy[a.ID] {
-			priorRound := 0
-			if prior != nil {
-				priorRound = prior.deleg
+			if prior == nil || prior.stopped {
+				t.mu.Unlock()
+				t.note("lead", fmt.Sprintf("item %s: worker %s is being withdrawn", a.item, a.ID))
+				continue
 			}
+			t.inbox[a.ID] = append(t.inbox[a.ID], msg{From: "lead", Text: a.Task, item: a.item})
+			if prior.mbActive != nil {
+				prior.mbActive.ping()
+			}
+			d := prior.deleg
 			t.mu.Unlock()
-			// The member is mid-round on an older delegation: the new item was
-			// not dispatched, and an old done must never read as its success.
-			t.note("lead", fmt.Sprintf("item %s: %s is still active on round %d (new item not dispatched); use talk to clarify or stop to withdraw", a.item, a.ID, priorRound))
+			t.note("lead", fmt.Sprintf("item %s queued for %s (active round %d); pending confirmation", a.item, a.ID, d))
 			continue
 		}
 		isNew := prior == nil
@@ -1035,6 +1047,7 @@ func (t *team) assign(ctx context.Context, out operation) error {
 		t.active++
 		pending := t.res[a.ID] // unintegrated result of this member's last round
 		m.task, m.progress = a.Task, nil
+		m.answerOf = nil
 		m.item = a.item // the batch identity this round answers
 		m.deleg++       // one more delegation of this member identity within this run
 		d := m.deleg
@@ -1130,26 +1143,37 @@ func (t *team) assign(ctx context.Context, out operation) error {
 }
 
 // finishWorker reports one worker outcome to the Lead and emits a wakeup.
-func (t *team) finishWorker(ctx context.Context, r *workResult) {
+// It returns true when the same worker must immediately continue with new
+// Lead input already queued in its inbox.
+func (t *team) finishWorker(ctx context.Context, r *workResult) bool {
 	t.mu.Lock()
 	// Stop can race a completed model call while the worker records its commit.
 	if m := t.members[r.id]; m != nil && m.stop == nil && r.err == nil {
 		r.err, r.commits = context.Canceled, nil
 	}
 	// A failed retry must not erase the last completed work or verification.
-	if prior := t.res[r.id]; r.err == nil || prior == nil || prior.err != nil {
+	if r.answerOnly && r.err == nil {
+		t.members[r.id].answerOf = t.res[r.id]
+	} else if prior := t.res[r.id]; r.err == nil || prior == nil || prior.err != nil {
 		copyResult := *r
 		t.res[r.id] = &copyResult
 	}
-	delete(t.busy, r.id)
-	if m := t.members[r.id]; m != nil {
-		m.running = false
+	m := t.members[r.id]
+	follow := r.err == nil && ctx.Err() == nil && t.reserveFollowLocked(m)
+	if !follow {
+		delete(t.busy, r.id)
+		if m != nil {
+			m.running = false
+		}
 	}
 	t.mu.Unlock()
 	if r.err != nil {
 		t.note("lead", fmt.Sprintf("worker %s failed: %v (item %s, round %d)", r.id, r.err, r.item, r.deleg))
-	} else {
+	} else if !r.answerOnly {
 		t.note("lead", fmt.Sprintf("worker %s done: %s (commits: %s) (item %s, round %d)", r.id, r.summary, strings.Join(r.commits, " "), r.item, r.deleg))
+	}
+	if follow {
+		return true
 	}
 	t.mu.Lock()
 	t.active--
@@ -1158,6 +1182,27 @@ func (t *team) finishWorker(ctx context.Context, r *workResult) {
 	case t.wake <- struct{}{}:
 	default:
 	}
+	return false
+}
+
+// reserveFollowLocked transfers the slot, checkout and cancellation handle
+// to unfinished Lead input before releasing busy. Caller holds t.mu.
+func (t *team) reserveFollowLocked(m *member) bool {
+	if m == nil || m.stopped || m.stop == nil {
+		return false
+	}
+	for _, v := range t.inbox[m.id] {
+		if v.From == "lead" {
+			m.answerOf = nil
+			m.deleg++
+			if v.item != "" {
+				m.item = v.item
+			}
+			m.task = v.Text
+			return true
+		}
+	}
+	return false
 }
 
 // waitWorkers blocks until the Lead may proceed: a worker completion or an
@@ -1209,28 +1254,29 @@ func (t *team) waitWorkers(ctx context.Context, all bool) bool {
 // Consume results only after the integration and Lead checkout succeed.
 func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Result, bool, error) {
 	t.mu.Lock()
-	var ids []string
-	if out.Integrate != nil {
-		ids = out.Integrate
-	} else {
-		for _, id := range t.order {
-			if r := t.res[id]; !t.busy[id] && r != nil && !r.adopted && r.err == nil {
-				ids = append(ids, id)
+	ids := out.Integrate
+	if ids == nil {
+		ids = t.order
+	}
+	var selected []*workResult
+	var all []string
+	for _, id := range ids {
+		r := t.resultLocked(id)
+		if r == nil {
+			if out.Integrate != nil {
+				t.mu.Unlock()
+				t.note("lead", fmt.Sprintf("cannot integrate %s: no completed result", id))
+				return protocol.Result{}, false, nil
 			}
+			continue
+		}
+		if !r.adopted {
+			selected = append(selected, r)
+			all = append(all, r.commits...)
 		}
 	}
 	head, lead := t.base, t.members["lead"]
 	t.mu.Unlock()
-
-	var all []string
-	for _, id := range ids {
-		r := t.result(id)
-		if r == nil || r.err != nil {
-			t.note("lead", fmt.Sprintf("cannot integrate %s: no completed result", id))
-			return protocol.Result{}, false, nil
-		}
-		all = append(all, r.commits...)
-	}
 
 	// A previous integration can need a refresh even with no new results.
 	target, err := t.sink.Base(ctx)
@@ -1270,9 +1316,9 @@ func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Re
 		commits []string
 	}
 	var notes []adoption
-	for _, id := range ids {
-		r := t.res[id]
-		if r == nil || r.err != nil || r.adopted {
+	for _, r := range selected {
+		id := r.id
+		if r.err != nil || r.adopted {
 			continue
 		}
 		// Adopt a value copy so a later re-assignment or withdrawal of the
@@ -1322,28 +1368,59 @@ func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Re
 func (t *team) result(id string) *workResult {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if r := t.res[id]; !t.busy[id] && r != nil {
+	if r := t.resultLocked(id); r != nil {
 		v := *r
 		return &v
 	}
 	return nil
 }
 
+// resultLocked returns the integrable result for id: a completed, error-free
+// record of the member's current delegation round while it is not running or
+// stopped. The caller must hold t.mu.
+func (t *team) resultLocked(id string) *workResult {
+	r := t.res[id]
+	m := t.members[id]
+	if r != nil && r.err == nil && !t.busy[id] && (m == nil || !m.stopped && (m.deleg == r.deleg || m.answerOf == r)) {
+		return r
+	}
+	return nil
+}
+
 func (t *team) runWorker(ctx context.Context, a assignment, m *member, base string) {
-	res := &workResult{id: a.ID, base: base}
-	t.mu.Lock()
-	res.deleg, res.item = m.deleg, m.item // the delegation round and batch identity this result belongs to
-	t.mu.Unlock()
-	defer func() {
+	inputs := []msg{{From: "lead", Text: a.Task, item: a.item}}
+	t.continueWorker(ctx, m, base, inputs)
+}
+
+// continueWorker keeps the same executor running consecutive delegation
+// rounds until finishWorker reports the slot is released.
+func (t *team) continueWorker(ctx context.Context, m *member, base string, inputs []msg) {
+	for {
+		res := t.workerTurn(ctx, m, base, inputs)
 		if res.err != nil {
 			_ = t.logMemberEvent(ctx, m, protocol.Event{Kind: "failure", Text: oneLine(m.id + ": " + res.err.Error())})
 		}
-		t.finishWorker(ctx, res)
-	}()
-	// Deliver the initial assignment once, ahead of messages received while
-	// waiting for a slot. Keep read context local to this delegation, so
-	// rotating chat history loses no direction and never wakes a member.
-	inputs := []msg{{From: "lead", Text: a.Task, item: a.item}}
+		if !t.finishWorker(ctx, res) {
+			return
+		}
+		inputs = nil
+	}
+}
+
+// workerTurn runs one delegation round for a member.
+func (t *team) workerTurn(ctx context.Context, m *member, base string, inputs []msg) (res *workResult) {
+	t.mu.Lock()
+	res = &workResult{id: m.id, base: base, deleg: m.deleg, item: m.item}
+	prior := t.res[m.id]
+	answerable := inputs == nil && prior != nil && prior.err == nil
+	head := m.start
+	if answerable && len(prior.commits) > 0 {
+		head = prior.commits[len(prior.commits)-1]
+	}
+	t.mu.Unlock()
+	if inputs == nil {
+		_ = t.logMemberEvent(ctx, m, protocol.Event{Kind: "worker_started", Text: res.item})
+	}
 	var previous []msg
 	for {
 		task := ""
@@ -1356,11 +1433,30 @@ func (t *team) runWorker(ctx context.Context, a assignment, m *member, base stri
 		out, err := t.call(ctx, m, append(inputs, t.drain(m.id)...), task, "", false)
 		inputs = nil
 		previous = append(previous, out.read...)
+		for _, v := range out.read {
+			if v.item != "" {
+				answerable = false
+			}
+			if v.item != "" && v.item != res.item {
+				t.mu.Lock()
+				m.item, m.task = v.item, v.Text
+				res.item = v.item
+				t.mu.Unlock()
+			}
+		}
 		if err != nil {
 			// t.call already fired the shared wait decision for a typed
 			// transient cause; the failure is recorded for the Lead like any
 			// other and the run converts at its single wait exit.
 			res.err = fmt.Errorf("model: %w", err)
+			return
+		}
+		if answerable && out.answeredLead && out.Action == "" {
+			if err := t.verifyCandidate(m.wt, head); err != nil {
+				res.err = fmt.Errorf("workspace changed or unverifiable without cv_done: %w", err)
+			} else {
+				res.answerOnly = true
+			}
 			return
 		}
 		if out.Action == "done" {
@@ -1379,6 +1475,8 @@ func (t *team) runWorker(ctx context.Context, a assignment, m *member, base stri
 	}
 }
 
+var errUnconfirmedDone = errors.New("worker exited after cv_done, delivery not confirmed")
+
 // A partial approval covers only the integrated candidate.
 func (t *team) outstanding() bool {
 	t.mu.Lock()
@@ -1389,6 +1487,23 @@ func (t *team) outstanding() bool {
 	for _, r := range t.res {
 		if len(r.commits) > 0 {
 			return true
+		}
+	}
+	for _, m := range t.members {
+		if m.role != "worker" || m.stopped || m.deleg <= 0 {
+			continue
+		}
+		r := t.res[m.id]
+		if r == nil || r.deleg != m.deleg && m.answerOf != r || errors.Is(r.err, errUnconfirmedDone) {
+			return true
+		}
+		if r.err != nil {
+			// A terminal failure is not live work. A later instruction still is.
+			for _, v := range t.inbox[m.id] {
+				if v.From == "lead" {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -1495,7 +1610,7 @@ func (t *team) deliver(ctx context.Context, from, to, text string) error {
 	t.mu.Lock()
 	m := t.members[to]
 	canWake, slot := false, false
-	if m != nil && !t.busy[to] && !m.stopped {
+	if m != nil && !t.busy[to] && !m.stopped && len(t.inbox[to]) > 0 {
 		switch m.role {
 		case "lead":
 			// The normal Lead turn is suspended during a review only: the
@@ -1507,7 +1622,7 @@ func (t *team) deliver(ctx context.Context, from, to, text string) error {
 				return sender != nil && sender.role == "reviewer"
 			}()
 		case "worker":
-			if r := t.res[m.id]; r != nil && r.err == nil {
+			if t.resultLocked(m.id) != nil {
 				canWake, slot = true, true
 			}
 		case "reviewer":
@@ -1520,6 +1635,7 @@ func (t *team) deliver(ctx context.Context, from, to, text string) error {
 	}
 	t.busy[to] = true
 	if slot {
+		m.discussionFrom = from
 		// The answer is in-flight work: the Lead's wait for all workers and
 		// the reviewer's approval hold until it finished, so a completed
 		// result never silently misses its answer window or integration.
@@ -1535,10 +1651,21 @@ func (t *team) deliver(ctx context.Context, from, to, text string) error {
 	t.mu.Unlock()
 
 	release := func() {
-		// Drop the handle first: once released, neither a later stop nor a
-		// revival's assign can reach this dead reply context again.
-		cancel()
 		t.mu.Lock()
+		if slot {
+			m.discussionFrom = ""
+			if work.Err() == nil && t.reserveFollowLocked(m) {
+				base := m.start
+				if r := t.res[m.id]; r != nil {
+					base = r.base
+				}
+				t.mu.Unlock()
+				defer cancel()
+				t.continueWorker(work, m, base, nil)
+				return
+			}
+		}
+		cancel()
 		// The stop handler and assign only touch the handle while busy;
 		// busy stays set until here, so nil it unconditionally.
 		delete(t.busy, to)
@@ -1739,6 +1866,12 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		}
 		t.mu.Lock()
 		if !m.stopped {
+			// Once all attempts failed, the failed assignment is accounted for
+			// by finishWorker. Don't replay it on a later explicit retry. Preserve
+			// other inbox messages, including independent follow-ups, in order.
+			if !reply && m.role == "worker" && len(inbox) > 0 && inbox[0].item != "" && inbox[0].item == m.item {
+				inbox = inbox[1:]
+			}
 			t.inbox[m.id] = append(inbox, t.inbox[m.id]...)
 		}
 		t.mu.Unlock()
@@ -2077,7 +2210,8 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		// read claims return to the inbox front, in order, before anything
 		// else inspects the round (#735).
 		read := session.finishInput(err != nil)
-		if err == nil && m.role == "worker" && !reply && out.Action == "" {
+		out.answeredLead = session.answeredLead
+		if err == nil && m.role == "worker" && !reply {
 			for _, batch := range [][]msg{inbox, read} {
 				for _, v := range batch {
 					if v.From != "system" {
@@ -2111,6 +2245,18 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		outcome, cause := classifyLaunchOutcome(err, timedOut, watchCause, i+1 < len(ready), ctx.Err() != nil)
 		t.finishLaunch(session.launch, outcome, cause, stdout, session.used)
 		if err != nil {
+			if m.role == "worker" && !reply {
+				session.mu.Lock()
+				handed := session.next.Action == "done"
+				session.mu.Unlock()
+				if handed {
+					status := "checkout unchanged"
+					if inspectErr := t.verifyCandidate(m.wt, m.start); inspectErr != nil {
+						status = protocol.Diagnostic(inspectErr.Error())
+					}
+					return operation{}, fmt.Errorf("%w (%s): %w", errUnconfirmedDone, status, err)
+				}
+			}
 			if watchCause != "" {
 				return operation{}, fmt.Errorf("phase model-call: %s", watchCause)
 			}
