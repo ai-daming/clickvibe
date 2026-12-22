@@ -167,42 +167,19 @@ func (s *Server) claimProject(ctx context.Context, pr p.Project, resolved map[st
 	if err := ctx.Err(); err != nil {
 		return p.Job{}, errors.Join(failures, err)
 	}
-	// The decision records reconcile their write receipts in every pass —
-	// including one whose host list failed — so a receipt whose issue has
-	// left the list is never starved by other issues' claims. Receipts run
-	// before selection so the admission clock never starts while a slow
-	// receipt read is running, and the scan after them never revisits a
-	// record this pass already resolved.
+	// Admission already happened under the candidate's continuous
+	// authority inside selectClaim — a returned job with a claim token is
+	// fully admitted. The decision records reconcile their write receipts
+	// in every pass — including one whose host list failed — so a receipt
+	// whose issue has left the list is never starved by other issues'
+	// claims. Receipts run before selection so the admission clock never
+	// starts while a slow receipt read is running, and the scan after them
+	// never revisits a record this pass already resolved.
 	if !expiredOnly {
 		failures = errors.Join(failures, s.reconcileReceipts(ctx, pr, records, resolved))
 	}
-	job, rev, listErr := s.selectClaim(ctx, pr, records, resolved, &failures, parked, expiredOnly)
+	job, listErr := s.selectClaim(ctx, pr, records, resolved, &failures, parked, expiredOnly)
 	failures = errors.Join(failures, listErr)
-	if expiredOnly {
-		if job.Claim != "" {
-			if err := s.revalidateExpiredAndAdmit(ctx, job, rev, parked[job.Issue.ID]); err != nil {
-				if errors.Is(err, errClaimLost) {
-					// The retained lease was renewed, revoked or replaced
-					// between selection and admission: drop the prepared job
-					// without any rollback, this claim never created a lease.
-					return p.Job{}, failures
-				}
-				return p.Job{}, errors.Join(failures, err)
-			}
-		}
-		return job, failures
-	}
-	if job.Claim != "" {
-		if err := s.revalidateAndAdmit(ctx, job, rev); err != nil {
-			if errors.Is(err, errClaimLost) {
-				// Another claim, renewal or human write took the issue between
-				// selection and admission. This claim never created a lease —
-				// drop the job without any rollback.
-				return p.Job{}, failures
-			}
-			return p.Job{}, errors.Join(failures, err)
-		}
-	}
 	return job, failures
 }
 
@@ -295,16 +272,18 @@ func claimPages(ctx context.Context, h p.Host, at time.Time, records map[string]
 // keyed issue lock is taken, nonblockingly, so a busy candidate is skipped
 // and never blocks the rest of the scan. The batch index is current for
 // the pass: each issue is visited at most once, even across page
-// boundaries. It returns the prepared job together with the decision
-// revision selection judged, so the deferred admission can refuse a
-// candidate whose record changed in between.
-func (s *Server) selectClaim(ctx context.Context, pr p.Project, records map[string]decision, resolved map[string]bool, failures *error, parked map[string]string, expiredOnly bool) (p.Job, string, error) {
+// boundaries. It returns one fully admitted job: the chosen candidate's
+// keyed issue lock is held through the final admission, so a candidate
+// whose admission lost drops locally and the scan hands out the next
+// ordinary issue in the same pass — one lost candidate never ends the
+// scan or starves the pool into the expired tier.
+func (s *Server) selectClaim(ctx context.Context, pr p.Project, records map[string]decision, resolved map[string]bool, failures *error, parked map[string]string, expiredOnly bool) (p.Job, error) {
 	h := s.hosts[pr.Name]
 	at := s.pl(pr.Name).enrolledAt()
 	open := map[string]bool{}
 	for page, err := range claimPages(ctx, h, at, records, s.now()) {
 		if err != nil {
-			return p.Job{}, "", err
+			return p.Job{}, err
 		}
 		// Include later rows of this page, and retain earlier pages. Absence
 		// never proves closure: a target may be filtered or on a later page.
@@ -315,7 +294,7 @@ func (s *Server) selectClaim(ctx context.Context, pr p.Project, records map[stri
 		}
 		for _, i := range page {
 			if err := ctx.Err(); err != nil {
-				return p.Job{}, "", err
+				return p.Job{}, err
 			}
 			if resolved[i.ID] {
 				continue
@@ -331,19 +310,19 @@ func (s *Server) selectClaim(ctx context.Context, pr p.Project, records map[stri
 				continue
 			}
 			resolved[i.ID] = true
-			job, rev, err := s.dispatchCandidate(ctx, pr, i, d, open, at, parked[i.ID], expiredOnly, failures)
+			job, err := s.dispatchCandidate(ctx, pr, i, d, open, at, parked[i.ID], expiredOnly, failures)
 			if ctx.Err() != nil {
-				return p.Job{}, "", ctx.Err()
+				return p.Job{}, err
 			}
 			if err != nil {
-				return p.Job{}, "", err
+				return p.Job{}, err
 			}
 			if job.Claim != "" {
-				return job, rev, nil
+				return job, nil
 			}
 		}
 	}
-	return p.Job{}, "", nil
+	return p.Job{}, nil
 }
 
 // dispatchCandidate takes the candidate's keyed issue lock without
@@ -353,26 +332,30 @@ func (s *Server) selectClaim(ctx context.Context, pr p.Project, records map[stri
 // reloaded from its record, then the hold and receipt state, admission,
 // the retained lease key, the wait state and the fresh host truth are
 // rechecked. The scan snapshot only filters; the reloaded record decides.
-func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue, snap decision, open map[string]bool, at time.Time, expiredKey string, expiredOnly bool, failures *error) (p.Job, string, error) {
+// The authority stays continuous through the final admission: a prepared
+// candidate admits under the lock it still holds, so a competing claim
+// can never win between preparation and admission, and a lost candidate
+// drops locally without ending the scan.
+func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue, snap decision, open map[string]bool, at time.Time, expiredKey string, expiredOnly bool, failures *error) (p.Job, error) {
 	unlock, ok := s.tryLockIssue(ctx, pr.Name, i.ID)
 	if !ok {
-		return p.Job{}, "", nil
+		return p.Job{}, nil
 	}
 	d, err := readDecision(ctx, pr, i.ID)
 	if err != nil {
 		unlock()
-		return p.Job{}, "", err
+		return p.Job{}, err
 	}
 	if d.Hold != "" || (d.Delivery != nil && d.Delivery.Pending != "") {
 		if !expiredOnly && d.Delivery != nil && (d.Delivery.Pending != "" || d.Hold == "approval" || d.Wait != nil || d.FinishNotice != "") {
 			s.resolvePending(ctx, pr, i, &d, failures)
 		}
 		unlock()
-		return p.Job{}, "", nil
+		return p.Job{}, nil
 	}
 	if !admits(pr, i) || s.issueLeaseKey(pr.Name, i.ID) != expiredKey || waiting(&d, s.now()) {
 		unlock()
-		return p.Job{}, "", nil
+		return p.Job{}, nil
 	}
 	if explicitWaitSpent(&d, s.now()) {
 		if err := s.pauseWait(ctx, pr, i, &d, d.Wait); err != nil {
@@ -381,36 +364,50 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 			*failures = errors.Join(*failures, s.dropLease(expiredKey))
 		}
 		unlock()
-		return p.Job{}, "", nil
+		return p.Job{}, nil
 	}
 	s.clearWait(pr.Name, i.ID)
 	job, err := s.claimCandidate(ctx, pr, i, d, open, at, expiredKey)
+	if err != nil {
+		if p.IsTransient(err) {
+			if e := s.armWait(ctx, pr, i, &d, "claim", Safe(err), proofUnknown); e != nil {
+				unlock()
+				return p.Job{}, e
+			}
+			unlock()
+			return p.Job{}, nil
+		}
+		s.setWait(pr.Name, i.ID, Safe(err))
+		if d.Wait != nil {
+			d.Wait = nil
+			if e := d.save(ctx, pr, i.ID); e != nil {
+				unlock()
+				return p.Job{}, e
+			}
+		}
+		unlock()
+		if !errors.Is(err, errBlocked) {
+			*failures = errors.Join(*failures, err)
+		}
+		return p.Job{}, nil
+	}
 	rev := d.revision
-	if err == nil {
+	if job.Claim == "" {
 		unlock()
-		return job, rev, nil
+		return p.Job{}, nil
 	}
-	if p.IsTransient(err) {
-		if e := s.armWait(ctx, pr, i, &d, "claim", Safe(err), proofUnknown); e != nil {
-			unlock()
-			return p.Job{}, "", e
-		}
+	// The lock is still held: admit under the continuous authority. A lost
+	// admission drops the prepared job locally — this claim never created
+	// a lease — and the scan continues with the next candidate.
+	if err := s.admitPrepared(ctx, job, rev, expiredKey); err != nil {
 		unlock()
-		return p.Job{}, "", nil
-	}
-	s.setWait(pr.Name, i.ID, Safe(err))
-	if d.Wait != nil {
-		d.Wait = nil
-		if e := d.save(ctx, pr, i.ID); e != nil {
-			unlock()
-			return p.Job{}, "", e
+		if errors.Is(err, errClaimLost) {
+			return p.Job{}, nil
 		}
+		return p.Job{}, err
 	}
 	unlock()
-	if !errors.Is(err, errBlocked) {
-		*failures = errors.Join(*failures, err)
-	}
-	return p.Job{}, "", nil
+	return job, nil
 }
 
 func (s *Server) claimCandidate(ctx context.Context, pr p.Project, i p.Issue, d decision, open map[string]bool, at time.Time, expiredKey string) (p.Job, error) {
@@ -450,8 +447,8 @@ func (s *Server) claimCandidate(ctx context.Context, pr p.Project, i p.Issue, d 
 }
 
 // admitClaim creates the lease for one handed-out job. Caller holds the
-// issue's keyed lock and has validated the dispatch — the ordinary path
-// revalidates through revalidateAndAdmit, the queue path through its own
+// issue's keyed lock and has validated the dispatch — the scan path
+// revalidates through admitPrepared, the queue path through its own
 // lane re-verification — so admit only needs the lease table's own
 // serialization against a competing admission of the same issue.
 func (s *Server) admitClaim(ctx context.Context, j p.Job) error {
@@ -466,25 +463,25 @@ func (s *Server) admitClaim(ctx context.Context, j p.Job) error {
 // and simply drops its prepared job.
 var errClaimLost = errors.New("claim lost the issue to another writer")
 
-// revalidateExpiredAndAdmit performs the final admission of one prepared
-// expired-lease renewal. dispatchCandidate released the issue's authority
-// to run its external reads, so admission must not resurrect ownership
-// whose authority is gone: it re-takes the keyed lock, re-reads the
-// decision record and admits only when the record, its revision and the
-// retained lease still match what selection judged — the exact retained
-// lease key must still be the issue's lease and still expired. A lease a
-// tick renewed keeps its Runner, and a lease a human revoked or another
-// claim replaced cannot be resurrected. On errClaimLost the caller drops
-// the job without any rollback, because this claim never created a lease.
-func (s *Server) revalidateExpiredAndAdmit(ctx context.Context, j p.Job, rev, key string) error {
+// admitPrepared performs the final admission of one prepared candidate
+// under the issue authority dispatchCandidate still holds. Nothing runs
+// between selection and admission without this claim's lock, so a
+// competing claim can never win in between, and a lost candidate drops
+// locally without ending the scan. The record is re-read and its
+// revision must still match what selection judged, and the lease tier
+// is checked exactly at admission: an ordinary admission requires that
+// the issue still has no lease at all — a lease another claim created,
+// even one that already expired, is never replaced in the ordinary
+// tier — while an expired renewal requires the exact retained key to
+// still be the issue's lease and still expired. The heartbeat stays
+// independent of this check: admit itself refuses a lease that renewed
+// between the tier check and the table write with ErrStale. On
+// errClaimLost the caller drops the job without any rollback, because
+// this claim never created a lease.
+func (s *Server) admitPrepared(ctx context.Context, j p.Job, rev, expiredKey string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	unlock, ok := s.tryLockIssue(ctx, j.Project.Name, j.Issue.ID)
-	if !ok {
-		return errClaimLost
-	}
-	defer unlock()
 	d, err := readDecision(ctx, j.Project, j.Issue.ID)
 	if err != nil {
 		return err
@@ -492,10 +489,26 @@ func (s *Server) revalidateExpiredAndAdmit(ctx context.Context, j p.Job, rev, ke
 	if d.revision != rev || d.Hold != "" || (d.Delivery != nil && d.Delivery.Pending != "") || waiting(&d, s.now()) {
 		return errClaimLost
 	}
-	if !s.retainedExpired(j.Project.Name, j.Issue.ID, key) {
+	if expiredKey == "" {
+		// Ordinary tier: the issue must still be lease-free. admit replaces
+		// expired leases, so the tier gate has to run before it.
+		if k := s.issueLeaseKey(j.Project.Name, j.Issue.ID); k != "" {
+			return errClaimLost
+		}
+	} else if !s.retainedExpired(j.Project.Name, j.Issue.ID, expiredKey) {
+		// Expired tier: a lease the tick renewed keeps its Runner, a lease
+		// a human revoked or another claim replaced cannot be resurrected.
 		return errClaimLost
 	}
-	return s.admitClaim(ctx, j)
+	if err := s.admitClaim(ctx, j); err != nil {
+		if errors.Is(err, ErrStale) {
+			// A lease became live between the tier check and the table
+			// write: admit wrote nothing and this claim lost the issue.
+			return errClaimLost
+		}
+		return err
+	}
+	return nil
 }
 
 // retainedExpired reports whether the exact lease key is still the issue's
@@ -506,38 +519,6 @@ func (s *Server) retainedExpired(project, issue, key string) bool {
 	defer s.leases.Unlock()
 	l := s.active[key]
 	return l != nil && l.matchesIssue(project, issue) && !s.now().Before(l.Until)
-}
-
-// revalidateAndAdmit performs the final admission of one prepared ordinary
-// job. It takes the issue's keyed lock, reloads the decision record and
-// refuses the dispatch when the record, its revision or the lease table no
-// longer matches what selection judged. On errClaimLost the caller drops
-// the job without any rollback, because this claim never created a lease.
-func (s *Server) revalidateAndAdmit(ctx context.Context, j p.Job, rev string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	unlock, ok := s.tryLockIssue(ctx, j.Project.Name, j.Issue.ID)
-	if !ok {
-		return errClaimLost
-	}
-	defer unlock()
-	d, err := readDecision(ctx, j.Project, j.Issue.ID)
-	if err != nil {
-		return err
-	}
-	if d.revision != rev || d.Hold != "" || (d.Delivery != nil && d.Delivery.Pending != "") || waiting(&d, s.now()) {
-		return errClaimLost
-	}
-	if err := s.admit(ctx, j); err != nil {
-		if errors.Is(err, ErrStale) {
-			// A lease another claim created or renewed is live: this
-			// admission lost the issue, and admit has written nothing.
-			return errClaimLost
-		}
-		return err
-	}
-	return nil
 }
 
 // A cancelled dispatch never reached a team. Remove just that lease, with

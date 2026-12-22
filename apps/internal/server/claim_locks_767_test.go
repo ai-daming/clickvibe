@@ -490,12 +490,13 @@ func TestResolveHeadRevalidatesUnderAuthority(t *testing.T) {
 	}
 }
 
-// The expired path's final admission stays protected: it re-takes the
-// issue's authority, re-reads the record, and admits only against the
-// exact retained lease key still expired — a tick renewal, a human
-// revocation, a decision edit or a replacement claim can never be
-// resurrected by a renewal prepared against a stale snapshot.
-func TestRevalidateExpiredAdmitAuthority(t *testing.T) {
+// The expired path's final admission stays protected: admission runs
+// under the authority the dispatch still holds, re-reads the record, and
+// admits only against the exact retained lease key still expired — a
+// tick renewal, a human revocation, a decision edit or a replacement
+// claim can never be resurrected by a renewal prepared against a stale
+// snapshot.
+func TestAdmitPreparedExpiredAuthority(t *testing.T) {
 	t.Parallel()
 	s, _, pr, root := setup(t, false)
 	ctx := t.Context()
@@ -505,13 +506,21 @@ func TestRevalidateExpiredAdmitAuthority(t *testing.T) {
 	}
 	key := j.Claim
 	rev := readDecisionOr(t, ctx, pr, j.Issue.ID).revision
+	admit := func(job p.Job, r, expired string) error {
+		unlock, err := s.lockIssue(ctx, pr.Name, job.Issue.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unlock()
+		return s.admitPrepared(ctx, job, r, expired)
+	}
 
 	// A lease the tick renewed keeps its Runner: the re-admission loses.
 	advanceClock(t, s, ttl+time.Minute)
 	if err := s.tick(ctx, key, runnerIdentity{id: "r1", name: "r1"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.revalidateExpiredAndAdmit(ctx, j, rev, key); !errors.Is(err, errClaimLost) {
+	if err := admit(j, rev, key); !errors.Is(err, errClaimLost) {
 		t.Fatalf("renewed lease was re-admitted: %v", err)
 	}
 	if s.issueLeaseKey(pr.Name, j.Issue.ID) != key || len(leaseFiles(t, root)) != 1 {
@@ -523,7 +532,7 @@ func TestRevalidateExpiredAdmitAuthority(t *testing.T) {
 	if err := s.dropLease(key); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.revalidateExpiredAndAdmit(ctx, j, rev, key); !errors.Is(err, errClaimLost) {
+	if err := admit(j, rev, key); !errors.Is(err, errClaimLost) {
 		t.Fatalf("revoked lease was resurrected: %v", err)
 	}
 	if len(s.active) != 0 || len(leaseFiles(t, root)) != 0 {
@@ -541,7 +550,7 @@ func TestRevalidateExpiredAdmitAuthority(t *testing.T) {
 	if err != nil || replacement.Claim == "" || replacement.Claim == next.Claim {
 		t.Fatalf("expired lease was not replaced: %+v %v", replacement, err)
 	}
-	if err := s.revalidateExpiredAndAdmit(ctx, next, rev, next.Claim); !errors.Is(err, errClaimLost) {
+	if err := admit(next, rev, next.Claim); !errors.Is(err, errClaimLost) {
 		t.Fatalf("stale retained key was re-admitted: %v", err)
 	}
 
@@ -549,7 +558,7 @@ func TestRevalidateExpiredAdmitAuthority(t *testing.T) {
 	// re-admits under its own authority.
 	advanceClock(t, s, ttl+time.Minute)
 	revNow := readDecisionOr(t, ctx, pr, replacement.Issue.ID).revision
-	if err := s.revalidateExpiredAndAdmit(ctx, replacement, revNow, replacement.Claim); err != nil {
+	if err := admit(replacement, revNow, replacement.Claim); err != nil {
 		t.Fatalf("valid expired renewal refused: %v", err)
 	}
 	if s.issueLeaseKey(pr.Name, replacement.Issue.ID) != replacement.Claim || len(leaseFiles(t, root)) != 1 {
@@ -565,11 +574,128 @@ func TestRevalidateExpiredAdmitAuthority(t *testing.T) {
 		t.Fatal(err)
 	}
 	advanceClock(t, s, ttl+time.Minute)
-	if err := s.revalidateExpiredAndAdmit(ctx, replacement, revNow, replacement.Claim); !errors.Is(err, errClaimLost) {
+	if err := admit(replacement, revNow, replacement.Claim); !errors.Is(err, errClaimLost) {
 		t.Fatalf("edited record was re-admitted: %v", err)
 	}
 	if files := leaseFiles(t, root); len(files) != 1 || files[0] != replacement.Claim+".json" {
 		t.Fatalf("an edited record disturbed the lease table: %v", files)
+	}
+	if s.keyLocks.count() != 0 {
+		t.Fatalf("issue locks leaked: %d", s.keyLocks.count())
+	}
+}
+
+// The ordinary tier never replaces a lease at admission — not even an
+// expired one a competing claim left behind. An ordinary admission
+// requires the issue to still be lease-free, and a lost ordinary
+// candidate creates nothing.
+func TestAdmitPreparedOrdinaryTierRefusesAnyLease(t *testing.T) {
+	t.Parallel()
+	s, _, pr, root := setup(t, false)
+	ctx := t.Context()
+	// A prepared ordinary candidate and its decision record, both without
+	// any lease yet.
+	j := p.Job{Claim: "prepared", Project: pr, Issue: p.Issue{ID: "plain", Title: "work"}, Spec: "work"}
+	d := decision{Spec: "work"}
+	if err := d.save(ctx, pr, "plain"); err != nil {
+		t.Fatal(err)
+	}
+	rev := readDecisionOr(t, ctx, pr, "plain").revision
+
+	// A competing claim's lease that expired before the ordinary admission
+	// is never replaced in the ordinary tier.
+	competitor := p.Job{Claim: "competitor", Project: pr, Issue: j.Issue, Spec: "work"}
+	expired := &lease{Job: competitor, ClaimedAt: s.now().Add(-2 * ttl), Until: s.now().Add(-time.Minute)}
+	if err := s.persist(expired); err != nil {
+		t.Fatal(err)
+	}
+	s.leases.Lock()
+	s.active[competitor.Claim] = expired
+	s.leases.Unlock()
+	unlock, err := s.lockIssue(ctx, pr.Name, j.Issue.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.admitPrepared(ctx, j, rev, ""); !errors.Is(err, errClaimLost) {
+		unlock()
+		t.Fatalf("ordinary admission replaced an expired lease: %v", err)
+	}
+	unlock()
+	if s.issueLeaseKey(pr.Name, j.Issue.ID) != competitor.Claim {
+		t.Fatalf("competitor lease disturbed: %v", s.active)
+	}
+	files := leaseFiles(t, root)
+	if len(files) != 1 || files[0] != competitor.Claim+".json" {
+		t.Fatalf("ordinary admission left a second lease: %v", files)
+	}
+
+	// With the issue lease-free again, the ordinary admission admits.
+	if err := s.dropLease(competitor.Claim); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err = s.lockIssue(ctx, pr.Name, j.Issue.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.admitPrepared(ctx, j, rev, ""); err != nil {
+		unlock()
+		t.Fatalf("lease-free ordinary admission refused: %v", err)
+	}
+	unlock()
+	if s.issueLeaseKey(pr.Name, j.Issue.ID) != j.Claim || len(leaseFiles(t, root)) != 1 {
+		t.Fatalf("ordinary admission disturbed ownership: %v %v", s.active, leaseFiles(t, root))
+	}
+	if s.keyLocks.count() != 0 {
+		t.Fatalf("issue locks leaked: %d", s.keyLocks.count())
+	}
+}
+
+// A candidate whose final admission lost — its record was rewritten
+// while the dispatch held the authority — drops locally and the scan
+// still hands out the next ordinary issue in the same pass. One lost
+// candidate never ends the scan or starves the pool into the expired
+// tier.
+func TestClaimScanContinuesAfterLostAdmission(t *testing.T) {
+	t.Parallel()
+	s, f, pr, root := setup(t, false)
+	f.issues = []p.Issue{
+		{ID: "first", Title: "work"},
+		{ID: "second", Title: "work"},
+	}
+	h := &gatingHost{Host: f}
+	s.hosts[pr.Name] = h
+	h.blockGet("first")
+	ctx := t.Context()
+	type claimResult struct {
+		job p.Job
+		err error
+	}
+	done := make(chan claimResult, 1)
+	go func() {
+		j, err := s.Claim(ctx)
+		done <- claimResult{j, err}
+	}()
+	waitEntered(t, h, "first")
+	// The record is rewritten between the dispatch's snapshot and its
+	// final admission, both under the same continuous authority hold.
+	d := readDecisionOr(t, ctx, pr, "first")
+	d.Detail = "edited under the dispatch"
+	if err := d.save(ctx, pr, "first"); err != nil {
+		t.Fatal(err)
+	}
+	h.releaseGet("first")
+	got := <-done
+	if got.err != nil || got.job.Claim == "" {
+		t.Fatalf("a lost admission ended the scan: %+v %v", got.job, got.err)
+	}
+	if got.job.Issue.ID != "second" {
+		t.Fatalf("the next ordinary issue was not handed out: %+v", got.job)
+	}
+	if len(s.active) != 1 || len(leaseFiles(t, root)) != 1 {
+		t.Fatalf("the lost candidate left a lease: %v %v", s.active, leaseFiles(t, root))
+	}
+	if s.issueLeaseKey(pr.Name, "second") != got.job.Claim {
+		t.Fatalf("ownership mismatch: %v", s.active)
 	}
 	if s.keyLocks.count() != 0 {
 		t.Fatalf("issue locks leaked: %d", s.keyLocks.count())
