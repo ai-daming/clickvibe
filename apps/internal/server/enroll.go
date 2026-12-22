@@ -25,6 +25,14 @@ type priorIssue struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// Display readers can observe the boundary without taking the writer lock.
+func (lock *projectLock) enrolledAt() time.Time {
+	if at := lock.enrollmentTime.Load(); at != nil {
+		return *at
+	}
+	return time.Time{}
+}
+
 func historical(i p.Issue, at time.Time) bool {
 	return !at.IsZero() && !i.CreatedAt.After(at)
 }
@@ -59,7 +67,8 @@ func (s *Server) enrollProject(ctx context.Context, pr p.Project) error {
 		if json.Unmarshal(data, &m) != nil || m.At.IsZero() {
 			return errors.New("invalid project enrollment marker")
 		}
-		lock.enrolledAt = m.At.UTC()
+		at := m.At.UTC()
+		lock.enrollmentTime.Store(&at)
 		return nil
 	}
 	if !os.IsNotExist(err) {
@@ -106,7 +115,7 @@ func (s *Server) enrollProject(ctx context.Context, pr p.Project) error {
 	if err := s.atomicWrite(marker, enrollment{At: at}); err != nil {
 		return err
 	}
-	lock.enrolledAt = at
+	lock.enrollmentTime.Store(&at)
 	return nil
 }
 
