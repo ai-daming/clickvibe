@@ -35,6 +35,11 @@ type nativeEvidence struct {
 	NativeFiles     []nativeFile       `json:"native_files,omitempty"`
 	Gaps            []nativeGap        `json:"gaps,omitempty"`
 	Observations    []string           `json:"observations,omitempty"`
+	// UsageCounts summarizes the per-request facts written to usage.json:
+	// requests seen, real usage, real zeros and missing reports. It is
+	// filled after the evidence is built, so it is absent when the
+	// evidence was produced without the usage pass.
+	UsageCounts *usageCounts `json:"usage_counts,omitempty"`
 }
 
 type nativePrompt struct {
