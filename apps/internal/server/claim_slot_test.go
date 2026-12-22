@@ -156,7 +156,8 @@ func TestQueuePollSkipsBusyProject(t *testing.T) {
 }
 
 // A real Runner with its only work slot occupied must still synthesize the
-// parked patch, report its result and let the Server complete delivery.
+// parked patch, report its result and let the Server hold the unapproved
+// synthesized candidate until a human approves that exact head.
 func TestQueuePollFullRunner(t *testing.T) {
 	s, f, pr, _ := setup(t, false)
 	candidateFile(t, pr, "one.txt", "one")
@@ -178,15 +179,28 @@ func TestQueuePollFullRunner(t *testing.T) {
 	defer cancel()
 	// Use the server suite's Git fixture for synthesis. The integration
 	// suite exercises the same saturated path through team.Dispatch.
+	var syn string
 	run := func(_ context.Context, job p.Job, _ p.Models, _ string, _ p.Sink, _ ...team.RunOption) (p.Result, error) {
 		if job.Queue == nil || job.Issue.ID != j.Issue.ID || job.Head != r.Head {
 			t.Fatal("full runner received wrong job")
 		}
-		return verifyResult(r, synth(t, pr, job.Base, job.Head, job.Branch)), nil
+		syn = synth(t, pr, job.Base, job.Head, job.Branch)
+		return verifyResult(r, syn), nil
 	}
 	if err := node.Serve(ctx, cfg, "key", "", true, run); err != nil {
 		t.Fatal(err)
 	}
+	if syn == "" {
+		t.Fatal("saturated runner did not handle the queue job")
+	}
+	d := readDecisionOr(t, t.Context(), pr, j.Issue.ID)
+	if d.Hold != "approval" || d.Delivery == nil || d.Delivery.Authorized || d.Delivery.PR.Head != syn {
+		t.Fatalf("the synthesized candidate must wait for approval: hold=%s delivery=%+v", d.Hold, d.Delivery)
+	}
+	if f.merges != 0 || f.closes != 0 || f.issues[0].Closed || f.issues[1].Closed || len(s.active) != 0 {
+		t.Fatalf("unapproved synthesis must hold without merging: merges=%d closes=%d leases=%d", f.merges, f.closes, len(s.active))
+	}
+	approveSynth(t, s, pr, j.Issue.ID, syn)
 	if f.merges != 1 || f.closes != 1 || !f.issues[0].Closed || f.issues[1].Closed || len(s.active) != 0 {
 		t.Fatalf("merges=%d closes=%d leases=%d", f.merges, f.closes, len(s.active))
 	}
