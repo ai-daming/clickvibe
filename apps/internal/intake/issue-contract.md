@@ -114,7 +114,7 @@ The intent to start work or file an Issue is explicitly expressed by the origina
 ## 5. Close (CLOSE) preconditions
 
 Before executing `CLOSE`, verify:
-1. **Close on completed delivery (completed)**: the corresponding PR has been merged into the project-configured target branch, and before merging the candidate commit, the branch base at the time, and the independent review conclusion were verified. All current ACs have objective evidence, and outstanding obligations have been handed over.
+1. **Close on completed delivery (completed)**: the corresponding PR has been merged into the project-configured target branch, and the candidate commit, the branch base at the time, and the independent review conclusion were all verified before the merge. All current ACs have objective evidence, and outstanding obligations have been handed over.
 2. **Close as cancelled/not planned (not planned)**: the cancellation reason must be explicitly recorded and must not be falsely reported as a completed delivery.
 
 ### Partial delivery (one round delivers a part; the issue stays open)
