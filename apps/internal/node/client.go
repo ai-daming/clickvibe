@@ -26,7 +26,12 @@ import (
 
 const heartbeatGrace = 50 * time.Second
 
-var ErrRevoked = errors.New("server revoked execution claim")
+type revokedError struct{}
+
+func (*revokedError) Error() string       { return "server revoked execution claim" }
+func (*revokedError) WriteRejected() bool { return true }
+
+var ErrRevoked = &revokedError{}
 
 var errRestart = errors.New("server restart marker")
 
@@ -40,6 +45,13 @@ type serverFailure struct {
 
 func (e *serverFailure) Error() string   { return e.msg }
 func (e *serverFailure) Transient() bool { return e.transient }
+
+// WriteRejected distinguishes a response that definitively refused the write
+// before applying it from a transport failure whose outcome is unknown. A
+// 4xx response (other than 408) means the Server answered and kept nothing.
+func (e *serverFailure) WriteRejected() bool {
+	return e.status >= 400 && e.status < 500 && e.status != http.StatusRequestTimeout
+}
 func (e *serverFailure) LogValue() slog.Value {
 	return slog.StringValue(fmt.Sprintf("HTTP %d", e.status))
 }
@@ -96,7 +108,7 @@ func canRetry(op string, err error) bool {
 		return true // connection never established: nothing was written
 	}
 	switch opName(op) {
-	case "base", "feedback", "comments", "issue", "tick", "event", "board":
+	case "base", "feedback", "comments", "issue", "reviews", "tick", "event", "board":
 		return true // reads, claim renewal, and dedup-ID-guarded writes
 	}
 	return false // ambiguous writes must never be replayed
@@ -347,14 +359,25 @@ func (c *Client) Propose(ctx context.Context, prop p.Proposal) error {
 	return c.post(ctx, "propose", prop, nil)
 }
 
-// RecordReview persists one formal review conclusion on the claim while the
-// run continues, so an interrupted run never loses what the reviewer already
+// RecordReview persists one formal review round on the claim while the run
+// continues, so an interrupted run never loses what the reviewer already
 // concluded. Like Spec and Propose it is an ambiguous write: a transport
-// failure after dispatch is never replayed. The Team treats a failed record
-// as a visible gap: an approval whose record did not land is never published
-// and never carried, and the next claim reads the Server's records back.
+// failure after dispatch is never replayed here. The Team checks the
+// authoritative history (ReviewRounds) before adopting the record or
+// re-submitting the exact same round, and an unconfirmed record stays a
+// visible gap: an approval whose record did not land is never published and
+// never carried.
 func (c *Client) RecordReview(ctx context.Context, r p.Review) error {
 	return c.post(ctx, "review", r, nil)
+}
+
+// ReviewRounds reads the issue's recorded formal review history under the
+// live claim. It is the authoritative fact the Team checks after a review
+// write whose outcome is unknown, before deciding whether the record landed
+// or the exact same record may be re-submitted.
+func (c *Client) ReviewRounds(ctx context.Context) (out []p.Review, err error) {
+	err = c.post(ctx, "reviews", nil, &out)
+	return out, err
 }
 func (c *Client) Board(ctx context.Context, r p.BoardRequest) (out []p.Post, e error) {
 	e = c.post(ctx, "board", r, &out)

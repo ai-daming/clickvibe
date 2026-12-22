@@ -104,19 +104,18 @@ func (t *team) buildResetRecord(op operation) (protocol.Review, error) {
 // the next claim reads the Server's records back.
 func (t *team) recordReset(ctx context.Context, op operation) error {
 	t.recMu.Lock()
-	gap := t.reviewGapFailed()
+	gap := t.reconcilePendingLocked(ctx)
 	var rec protocol.Review
 	var buildErr, persistErr error
+	var recovered bool
 	if !gap {
 		rec, buildErr = t.buildResetRecord(op)
 		if buildErr == nil {
-			persistErr = t.persistRound(ctx, rec)
+			recovered, persistErr = t.persistRoundConfirmed(ctx, rec)
 			if persistErr == nil {
 				t.trackRound(rec)
 			} else {
-				t.mu.Lock()
-				t.unrecorded = true
-				t.mu.Unlock()
+				t.markReviewGap(rec, persistErr)
 			}
 		}
 	}
@@ -127,8 +126,15 @@ func (t *team) recordReset(ctx context.Context, op operation) error {
 	case buildErr != nil:
 		return t.failf(ctx, "lead", "design reset: %v", buildErr)
 	case persistErr != nil:
-		t.note("lead", fmt.Sprintf("The design reset (round %d) could not be recorded: %s. Treat it as possibly recorded: nothing publishes over an unwritten round, and the next claim reads the Server's review records back.", rec.Round, protocol.Diagnostic(persistErr.Error())))
+		status := "The round was confirmed not recorded."
+		if reviewErrorOutcomeUnknown(persistErr) {
+			status = "Treat it as possibly recorded: the write outcome is unknown."
+		}
+		t.note("lead", fmt.Sprintf("The design reset (round %d) could not be recorded: %s. %s Nothing publishes over an unwritten round, and the next claim reads the Server's review records back.", rec.Round, protocol.Diagnostic(persistErr.Error()), status))
 		return nil
+	}
+	if recovered {
+		t.noteRecoveredRecord(ctx, rec)
 	}
 	t.note("lead", fmt.Sprintf("Design reset recorded (round %d): %s. It blocks every delivery until a formal review — the complete candidate's delivery review or a formally delegated specialist recheck — settles it. Organize the rework and request review when the reworked candidate is ready.", rec.Round, protocol.FormatFindings(rec.Findings)))
 	// Design-reset rotation: every member's next session starts clean — the

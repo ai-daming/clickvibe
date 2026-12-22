@@ -224,6 +224,27 @@ func (s *Server) recordRound(ctx context.Context, key string, r p.Review) error 
 
 func sameReview(a, b p.Review) bool { return reflect.DeepEqual(a, b) }
 
+// reviewRounds serves the issue's recorded formal review history under the
+// live claim. It is read-only and grants no authority: a record write whose
+// outcome is unknown is reconciled by checking these authoritative facts
+// before the Team adopts a conclusion or re-submits the exact same record.
+// No claim, an expired claim or another issue's claim is refused like every
+// other claim-bound execution operation.
+func (s *Server) reviewRounds(ctx context.Context, key string) ([]p.Review, error) {
+	j, err := s.current(key, false)
+	if err != nil {
+		return nil, err
+	}
+	d, err := readDecision(ctx, j.Project, j.Issue.ID)
+	if err != nil {
+		return nil, err
+	}
+	if d.Rounds == nil {
+		return []p.Review{}, nil
+	}
+	return d.Rounds, nil
+}
+
 // kindLabel names an organizational review kind for a diagnosis: an empty
 // kind is the delivery review that can publish the candidate.
 func kindLabel(kind string) string {

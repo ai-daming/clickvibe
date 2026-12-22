@@ -649,13 +649,34 @@ type Sink interface {
 }
 
 // ReviewRecorder is implemented by sinks that persist formal review
-// conclusions while the run continues, so an interrupted run never loses
-// what a reviewer already concluded. Unlike Spec or Propose, a failed or
-// unsupported record is a visible gap, never a false approval: the Team
-// notes it and the delivered result still carries the last conclusion. The
-// Server accepts a record only under the live claim.
+// records — the Lead's invitation and design-reset records and every
+// reviewer conclusion — while the run continues, so an interrupted run never
+// loses what a reviewer already concluded. Recording is mandatory for formal
+// review: a sink without this capability fails closed instead of reporting
+// an unpersisted round as recorded, and a failed or unconfirmed write stays a
+// visible gap, never a false approval. The Server accepts a record only
+// under the live claim.
 type ReviewRecorder interface {
 	RecordReview(ctx context.Context, r Review) error
+}
+
+// ReviewHistoryReader is implemented by sinks that can read the issue's
+// recorded formal review history under the live claim. The Team uses it to
+// reconcile a record write whose outcome is unknown: it checks the Server's
+// authoritative facts before retrying, adopts a record that already landed,
+// and only re-submits the exact same record after confirming the Server does
+// not hold it and the round is still next in order under the live claim.
+type ReviewHistoryReader interface {
+	ReviewRounds(ctx context.Context) ([]Review, error)
+}
+
+// WriteRejectedError marks an external write the backend definitively refused
+// before applying anything — for example a validation rejection or a revoked
+// claim. The caller may report it as not written; any other write failure is
+// an unknown outcome whose authoritative facts must be checked first.
+type WriteRejectedError interface {
+	error
+	WriteRejected() bool
 }
 
 // BodyEditor is implemented by hosts whose backend can edit an issue's

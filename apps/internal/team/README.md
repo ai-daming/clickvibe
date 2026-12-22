@@ -223,11 +223,18 @@ same finding replay the Team uses, and keeps history append-only: the claim's
 own exact tail re-submitted is an idempotent duplicate (the retry path for an
 ambiguous write), a different record under a recorded round is a refused
 rewrite, and a round the claim-time snapshot already holds — another
-execution's conclusion — is never accepted again. A failed or ambiguous
-record write is a visible gap, never retried, and never a false approval —
-an approval whose record did not land is not published and cannot be carried;
-the run returns to the Lead with the diagnosis, the round's number stays
-unconsumed, and the next claim reads the Server's records back. An approval
+execution's conclusion — is never accepted again. Formal recording is
+mandatory: a sink without a review recorder fails closed. A failed or
+ambiguous record write is checked against the Server's recorded history under
+the live claim before anything else: a record that already landed is adopted
+without a second write, and only an exact record the Server confirms is absent
+at the next consecutive round is re-submitted once. If the outcome still
+cannot be confirmed, the accepted record stays a visible, attributed gap —
+never a false approval: later rounds do not skip it, an approval whose record
+did not land is not published and cannot be carried, and the run returns to
+the Lead with the affected round and whether it is confirmed unwritten or
+unknown. The round's number stays unconsumed and the next claim reads the
+Server's records back. An approval
 submitted while one of this claim's earlier conclusions never reached the
 Server aborts the run with the diagnosis instead of publishing over an
 unwritten round. Delivery recomputes the readiness rule against the

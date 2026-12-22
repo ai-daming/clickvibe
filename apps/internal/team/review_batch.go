@@ -257,20 +257,33 @@ func (t *team) inviteRoster(ctx context.Context, sessions []reviewSession, brief
 		return t.failf(ctx, "review", "invitation: %v", err)
 	}
 	t.recMu.Lock()
-	err := t.persistRound(ctx, rec)
-	if err == nil {
-		t.trackRound(rec)
-		for i := range sessions {
-			sessions[i].slot.invite = rec.Round
-			sessions[i].m.invite = rec.Round
+	gap := t.reconcilePendingLocked(ctx)
+	var recovered bool
+	var err error
+	if !gap {
+		t.mu.Lock()
+		rec.Round = len(t.rounds) + 1
+		t.mu.Unlock()
+		recovered, err = t.persistRoundConfirmed(ctx, rec)
+		if err == nil {
+			t.trackRound(rec)
+			for i := range sessions {
+				sessions[i].slot.invite = rec.Round
+				sessions[i].m.invite = rec.Round
+			}
+		} else {
+			t.markReviewGap(rec, err)
 		}
 	}
 	t.recMu.Unlock()
+	if gap {
+		return t.failf(ctx, "review", "the invitation of the review roster must not skip an earlier review record of this claim that could not be confirmed; the review organization never starts over an unwritten round, and the next claim reads the Server's records back")
+	}
 	if err != nil {
-		t.mu.Lock()
-		t.unrecorded = true
-		t.mu.Unlock()
-		return t.failf(ctx, "review", "the invitation of the review roster could not be recorded (%s); the review organization must live in the recorded history before any session starts, and the next claim reads the Server's records back", protocol.Diagnostic(err.Error()))
+		return t.failf(ctx, "review", "the invitation of the review roster (round %d) could not be recorded (%s); the review organization must live in the recorded history before any session starts, and the next claim reads the Server's records back", rec.Round, protocol.Diagnostic(err.Error()))
+	}
+	if recovered {
+		t.noteRecoveredRecord(ctx, rec)
 	}
 	return nil
 }
@@ -391,19 +404,18 @@ func (t *team) reviewerSession(ctx context.Context, m *member, brief, cand strin
 		// unwritten round could overwrite it or collide with the round that
 		// did land — neither may the run continue past.
 		t.recMu.Lock()
-		gap := t.reviewGapFailed()
+		gap := t.reconcilePendingLocked(ctx)
 		var rec protocol.Review
 		var buildErr, persistErr error
+		var recovered bool
 		if !gap {
 			rec, buildErr = t.buildReviewRecord(m, o, cand, o.Action)
 			if buildErr == nil {
-				persistErr = t.persistRound(ctx, rec)
+				recovered, persistErr = t.persistRoundConfirmed(ctx, rec)
 				if persistErr == nil {
 					t.trackRound(rec)
 				} else {
-					t.mu.Lock()
-					t.unrecorded = true
-					t.mu.Unlock()
+					t.markReviewGap(rec, persistErr)
 				}
 			}
 		}
@@ -423,6 +435,9 @@ func (t *team) reviewerSession(ctx context.Context, m *member, brief, cand strin
 				t.note("lead", fmt.Sprintf("Review round %d (%s, reviewer %s) could not be recorded for the next claim: %s", rec.Round, o.Action, m.id, protocol.Diagnostic(persistErr.Error())))
 			}
 			return protocol.Review{}, false, nil
+		}
+		if recovered {
+			t.noteRecoveredRecord(ctx, rec)
 		}
 		return rec, true, nil
 	}

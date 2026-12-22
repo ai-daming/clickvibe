@@ -208,31 +208,33 @@ type team struct {
 	approvalRec *protocol.Review // the approving round's full record
 	passed      *roundBinding    // the round the configured checks last passed on
 
-	mu         sync.Mutex
-	recMu      sync.Mutex // serializes one conclusion's build→persist→track across reviewer sessions
-	members    map[string]*member
-	revOrder   []string // reviewer member ids in invitation order
-	inbox      map[string][]msg
-	busy       map[string]bool // member currently inside a model session
-	spec       string          // applicable plan, bound to the current issue version
-	priorSpec  string          // plan recorded for an older issue version: context only
-	wts        []string
-	res        map[string]*workResult
-	cachePath  string         // managed build cache from the run context; empty keeps the team-local fallback
-	cacheMu    sync.Mutex     // guards the cache resolution and the lease against concurrent memberEnv calls
-	cacheLease *gocache.Lease // shared lease on the managed Go build cache, held for the team's lifetime
-	cacheIssue string         // redacted reason the managed cache was refused, "" while it serves
-	order      []string
-	seen       map[string]string // digested user comment ID -> text (Lead goroutine only)
-	adopted    []workResult      // integrated worker contributions, provenance kept
-	lastReview string            // most recent reviewer decision, shown on rework reviews
-	rounds     []protocol.Review // the issue's recorded review history, oldest first
-	unrecorded bool              // a conclusion this claim made failed to reach the Server
-	evSeq      int
-	logErr     error
-	originals  map[string]string // digests of beyond-limit model originals this team already logged -> event ID
-	launch     LaunchJournal     // per-CLI-launch journal; attached by default, nil only via WithLaunchJournal(nil)
-	launchSet  bool              // WithLaunchJournal was applied, even with a nil journal
+	mu            sync.Mutex
+	recMu         sync.Mutex // serializes one conclusion's build→persist→track across reviewer sessions
+	members       map[string]*member
+	revOrder      []string // reviewer member ids in invitation order
+	inbox         map[string][]msg
+	busy          map[string]bool // member currently inside a model session
+	spec          string          // applicable plan, bound to the current issue version
+	priorSpec     string          // plan recorded for an older issue version: context only
+	wts           []string
+	res           map[string]*workResult
+	cachePath     string         // managed build cache from the run context; empty keeps the team-local fallback
+	cacheMu       sync.Mutex     // guards the cache resolution and the lease against concurrent memberEnv calls
+	cacheLease    *gocache.Lease // shared lease on the managed Go build cache, held for the team's lifetime
+	cacheIssue    string         // redacted reason the managed cache was refused, "" while it serves
+	order         []string
+	seen          map[string]string // digested user comment ID -> text (Lead goroutine only)
+	adopted       []workResult      // integrated worker contributions, provenance kept
+	lastReview    string            // most recent reviewer decision, shown on rework reviews
+	rounds        []protocol.Review // the issue's recorded review history, oldest first
+	unrecorded    bool              // a conclusion this claim made failed to reach the Server
+	pendingReview *protocol.Review  // accepted record whose persistence is still unconfirmed
+	pendingErr    error             // last bounded cause for the pending record
+	evSeq         int
+	logErr        error
+	originals     map[string]string // digests of beyond-limit model originals this team already logged -> event ID
+	launch        LaunchJournal     // per-CLI-launch journal; attached by default, nil only via WithLaunchJournal(nil)
+	launchSet     bool              // WithLaunchJournal was applied, even with a nil journal
 
 	wctx   context.Context
 	cancel context.CancelFunc
