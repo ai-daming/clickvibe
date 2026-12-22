@@ -63,6 +63,7 @@ jobs:
           cmp ../docs/issue-contract.md internal/intake/issue-contract.md
           node internal/connector/status_test.mjs
           node internal/connector/collaboration_test.mjs
+          node internal/connector/depgraph_test.mjs
 
           (CV_SKIP_WEB_BUILD=1 go vet ./... && CV_SKIP_WEB_BUILD=1 ./build.sh) &
           vet_build_pid=$!

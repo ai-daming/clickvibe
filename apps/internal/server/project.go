@@ -327,24 +327,67 @@ func (s *Server) checkBlockers(ctx context.Context, pr p.Project, i p.Issue) err
 	return nil
 }
 
+func (s *Server) resolveDependency(pr p.Project, ref string) (name, id string) {
+	key, id, ok := strings.Cut(ref, "#")
+	if !ok {
+		key, id = "", ref
+	}
+	name = pr.Name
+	if key != "" && !strings.EqualFold(key, pr.Repo) && key != pr.Name {
+		name = key
+		for _, other := range s.projects {
+			if strings.EqualFold(other.Repo, key) || other.Name == key {
+				name = other.Name
+				break
+			}
+		}
+	}
+	return name, id
+}
+
+// itemBlockedBy returns the deduplicated dependency references known for i,
+// combining native open blockers and declared dependencies, each normalized
+// to "<project>#<id>" when its repository matches a configured project.
+func (s *Server) itemBlockedBy(project string, i p.Issue) []string {
+	pr, ok := s.projects[project]
+	if !ok {
+		pr = p.Project{Name: project}
+	}
+	raw := make([]string, 0, len(i.OpenBlockers)+len(i.Dependencies))
+	raw = append(raw, i.OpenBlockers...)
+	raw = append(raw, dependencies(i)...)
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, ref := range raw {
+		ref = strings.TrimSpace(ref)
+		if ref == "" {
+			continue
+		}
+		name, id := s.resolveDependency(pr, ref)
+		if id == "" || (name == pr.Name && id == i.ID) {
+			continue
+		}
+		norm := name + "#" + id
+		if seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		out = append(out, norm)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func (s *Server) checkDependencies(ctx context.Context, pr p.Project, refs []string, open map[string]bool) error {
 	type target struct{ name, id, ref string }
 	targets := make([]target, 0, len(refs))
 	for _, ref := range refs {
-		key, id, ok := strings.Cut(ref, "#")
-		if !ok {
-			key, id = "", ref
-		}
-		name := pr.Name
-		if key != "" && !strings.EqualFold(key, pr.Repo) && key != pr.Name {
-			name = key
-			for _, other := range s.projects {
-				if other.Repo == key {
-					name = other.Name
-					break
-				}
-			}
-		}
+		name, id := s.resolveDependency(pr, ref)
 		if name == pr.Name && open[id] {
 			return fmt.Errorf("%w: %s", errBlocked, ref)
 		}

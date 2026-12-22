@@ -762,7 +762,11 @@ type Item struct {
 	// status is a persisted auto-wait; "checks" renders a hosted-CI wait
 	// instead of a fault wording. Optional and backward compatible.
 	WaitKind string `json:"wait_kind,omitempty"`
-	PR       PR     `json:"pr"`
+	// BlockedBy lists dependency references known for this item (native open
+	// blockers plus declared dependencies), normalized to "<project>#<id>"
+	// for configured projects or the raw reference otherwise.
+	BlockedBy []string `json:"blocked_by,omitempty"`
+	PR        PR       `json:"pr"`
 	// Proposal is the open body correction awaiting the original proposer's
 	// explicit accept or reject; nil when none is pending.
 	Proposal *Proposal `json:"proposal,omitempty"`
