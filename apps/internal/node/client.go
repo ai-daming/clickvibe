@@ -24,6 +24,8 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
 
+var errLeaseExpired = errors.New("execution lease expired")
+
 const heartbeatGrace = 50 * time.Second
 
 type revokedError struct{}
@@ -57,6 +59,9 @@ func (e *serverFailure) LogValue() slog.Value {
 }
 
 type Client struct {
+	runnerID                string
+	runnerName              string
+	storageAt               time.Time // advanced only by the serial storage reporter
 	server, token, key, dir string
 	http                    *http.Client
 	logs                    sync.Mutex
@@ -131,8 +136,22 @@ func (c *Client) send(ctx context.Context, op string, in, out any, wait bool) er
 		ctx, cancel = context.WithTimeout(ctx, heartbeatGrace)
 		defer cancel()
 	}
+	recovered := false
 	for delay := 100 * time.Millisecond; ; delay = min(delay*2, time.Second) {
 		err = c.doOnce(ctx, op, data, out)
+		if err == errLeaseExpired {
+			// A project request may wake before the heartbeat goroutine.
+			// The Server explicitly refused it before executing it, so it
+			// is safe to repeat the exact payload after a successful tick.
+			if recovered || opName(op) == "tick" {
+				return ErrRevoked
+			}
+			if err := c.tick(ctx); err != nil {
+				return err
+			}
+			recovered = true
+			continue
+		}
 		if err == nil || err == ErrRevoked || err == p.ErrIssueUnavailable {
 			return err
 		}
@@ -169,6 +188,12 @@ func (c *Client) send(ctx context.Context, op string, in, out any, wait bool) er
 	}
 }
 
+// setRunner is called before publishing the client to its goroutines.
+func (c *Client) setRunner(cfg Config) {
+	c.runnerID = RunnerID(cfg.Runtime)
+	c.runnerName = p.RunnerName(cfg.Name, c.token, c.key)
+}
+
 func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any) error {
 	restricted := op == p.ClaimQueue || op == p.ClaimWork
 	claim := op == p.ClaimAny || restricted
@@ -188,12 +213,19 @@ func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any) er
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("X-ClickVibe-Claim", c.key)
+	if c.runnerID != "" && (claim || opName(op) == "tick") {
+		req.Header.Set("X-ClickVibe-Runner-ID", c.runnerID)
+		req.Header.Set("X-ClickVibe-Runner-Name", c.runnerName)
+	}
 	resp, e := c.http.Do(req)
 	if e != nil {
 		return e
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == 409 {
+		if c.runnerID != "" && resp.Header.Get("X-ClickVibe-Lease-Expired") == "1" {
+			return errLeaseExpired
+		}
 		return ErrRevoked
 	}
 	if op == "issue" && resp.StatusCode == http.StatusNotFound {

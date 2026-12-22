@@ -9,9 +9,11 @@ package team
 // disable persistence, and how to copy exactly those allowlisted bytes into
 // the launch journal before the private directory is removed.
 //
-// It never changes argv, tool behavior or the private configuration links:
-// a legacy persistence-disable flag is observed and reported as an explicit
-// gap, while the raw launch streams remain captured by the launch journal.
+// Capture has no switch (#705): a legacy persistence-disable flag is
+// removed from the launch argv before exec (sanitizeSessionlessArgs), so
+// the CLI always writes its native sessions where the launch journal can
+// spool them. The disabled-by-flag gap below remains as the classification
+// for historical records, which stay readable.
 
 import (
 	"crypto/sha256"
@@ -23,6 +25,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -130,6 +133,23 @@ func nativeJournalRoots(cli string) []string {
 	return nil
 }
 
+// nativeDisableFlag reports the canonical persistence-disable flag when arg
+// disables persistence for cli. An explicit false value is not a disable.
+func nativeDisableFlag(cli, arg string) string {
+	flag := map[string]string{
+		nativeCLICodex:  "--ephemeral",
+		nativeCLIClaude: "--no-session-persistence",
+		nativeCLIPi:     "--no-session",
+	}[cli]
+	if flag == "" {
+		return ""
+	}
+	if arg == flag || boolFlagTrue(arg, flag) {
+		return flag
+	}
+	return ""
+}
+
 // nativeDisabledFlags reports the known persistence-disable flags present
 // in argv before the option terminator. Only flags that actually disable
 // persistence are reported; an explicit false value is not a disable.
@@ -151,22 +171,46 @@ func nativeDisabledFlags(argv []string) []string {
 		if a == "--" {
 			break
 		}
-		switch cli {
-		case nativeCLICodex:
-			if a == "--ephemeral" || boolFlagTrue(a, "--ephemeral") {
-				add("--ephemeral")
-			}
-		case nativeCLIClaude:
-			if a == "--no-session-persistence" || boolFlagTrue(a, "--no-session-persistence") {
-				add("--no-session-persistence")
-			}
-		case nativeCLIPi:
-			if a == "--no-session" || boolFlagTrue(a, "--no-session") {
-				add("--no-session")
-			}
+		if f := nativeDisableFlag(cli, a); f != "" {
+			add(f)
 		}
 	}
 	return out
+}
+
+// sanitizeSessionlessArgs removes the known persistence-disable flags from
+// a launch argv before exec (#705): capture has no switch, so a legacy
+// configuration that still carries codex --ephemeral, claude
+// --no-session-persistence or pi --no-session gets those arguments dropped
+// and the CLI always writes its native sessions into the private state
+// directory the launch journal spools. Flags after the option terminator
+// and explicit false values are kept. The configured member argv is never
+// mutated — the caller receives a fresh slice only when something was
+// removed. The returned list names what was dropped so the run log stays
+// honest about the legacy configuration; historical disabled-by-flag
+// records are never rewritten.
+func sanitizeSessionlessArgs(argv []string) ([]string, []string) {
+	cli := nativeCLIFor(argv)
+	if cli == "" {
+		return argv, nil
+	}
+	out := make([]string, 0, len(argv))
+	var removed []string
+	for i, a := range argv {
+		if i > 0 && a == "--" {
+			return append(out, argv[i:]...), removed
+		}
+		if i > 0 {
+			if flag := nativeDisableFlag(cli, a); flag != "" {
+				if !slices.Contains(removed, flag) {
+					removed = append(removed, flag)
+				}
+				continue
+			}
+		}
+		out = append(out, a)
+	}
+	return out, removed
 }
 
 func boolFlagTrue(arg, flag string) bool {

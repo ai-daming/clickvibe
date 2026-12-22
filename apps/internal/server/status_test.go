@@ -622,7 +622,7 @@ func TestStatusQueueWaitProjection(t *testing.T) {
 	}{
 		{"n1", decision{Seq: 1, Lane: &laneSlot{Stage: lanePublish, Issue: "n1"},
 			Wait: &extWait{Kind: "checks", Fault: false, Count: 2, First: now,
-				Next: now.Add(90 * time.Second), Reason: "CI 检查中\n等待复检 " + token}}},
+				Next: now.Add(90 * time.Second), Reason: "CI 检查中\n等待查询 " + token}}},
 		{"f1", decision{Seq: 2, Lane: &laneSlot{Stage: lanePublish, Issue: "f1"},
 			Wait: &extWait{Kind: "checks", Fault: true, Count: 3, First: now,
 				Next: now.Add(30 * time.Second), Reason: "门禁读取限流 token=hiddenvalue3"}}},
@@ -665,7 +665,7 @@ func TestStatusQueueWaitProjection(t *testing.T) {
 		n1.Wait.Count != 2 || !n1.Wait.Next.Equal(now.Add(90*time.Second)) {
 		t.Fatalf("normal CI wait facts wrong: %+v", n1.Wait)
 	}
-	if n1.Wait.Reason != "CI 检查中 等待复检 [redacted]" {
+	if n1.Wait.Reason != "CI 检查中 等待查询 [redacted]" {
 		t.Fatalf("normal CI reason must be one redacted line: %q", n1.Wait.Reason)
 	}
 
@@ -735,7 +735,7 @@ func TestStatusQueueWaitProjection(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		`"wait":{"kind":"checks","fault":false,"count":2,"next":"2026-12-20T00:01:30Z","reason":"CI 检查中 等待复检 [redacted]"}`,
+		`"wait":{"kind":"checks","fault":false,"count":2,"next":"2026-12-20T00:01:30Z","reason":"CI 检查中 等待查询 [redacted]"}`,
 		`"wait":{"kind":"checks","fault":true,"count":3,"next":"2026-12-20T00:00:30Z"`,
 		`"wait":{"kind":"merge","fault":false,"count":1,"next":"2026-12-20T00:02:00Z"`,
 	} {

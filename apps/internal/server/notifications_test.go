@@ -140,8 +140,10 @@ func TestExpiredTeamCannotAnnounceOrDeliverAgain(t *testing.T) {
 	if it, err := s.Item(ctx, pr.Name, j.Issue.ID); err != nil || it.Status != "available" {
 		t.Fatal(it, err)
 	}
-	if got := nextNotice(t, ch); !strings.Contains(got.Text, "过期") || strings.Contains(got.Text, "已完成") {
-		t.Fatal(got)
+	select {
+	case got := <-ch:
+		t.Fatalf("expiry alone must not announce a terminal event: %+v", got)
+	default:
 	}
 	if err = s.Log(ctx, j.Claim, startEvent("delayed")); err != nil {
 		t.Fatal(err)
@@ -152,6 +154,9 @@ func TestExpiredTeamCannotAnnounceOrDeliverAgain(t *testing.T) {
 	other, err := s.Claim(ctx)
 	if err != nil || other.Claim == j.Claim {
 		t.Fatal(err, other)
+	}
+	if got := nextNotice(t, ch); !strings.Contains(got.Text, "过期") || strings.Contains(got.Text, "已完成") {
+		t.Fatal(got)
 	}
 	if err = s.Log(ctx, other.Claim, startEvent("again")); err != nil {
 		t.Fatal(err)

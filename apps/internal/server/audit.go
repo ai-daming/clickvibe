@@ -133,6 +133,8 @@ func (s *Server) recordAudit(e p.Event) error {
 	}
 	if e.Time == "" {
 		e.Time = s.now().UTC().Format(time.RFC3339Nano)
+	} else {
+		e.Time = utcEventTime(e.Time)
 	}
 	scoped := e.Project != "" && e.Issue != ""
 	dir := s.auditLogDir()

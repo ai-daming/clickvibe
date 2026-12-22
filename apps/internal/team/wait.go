@@ -277,5 +277,5 @@ func (t *team) waitResult(ctx context.Context, w *extSignal) (protocol.Result, e
 		w.logged = true
 		t.mu.Unlock()
 	}
-	return protocol.Result{Status: "wait", Summary: summary, RetryAt: w.retryAt}, nil
+	return protocol.Result{Status: "wait", Summary: summary, RetryAt: w.retryAt.UTC()}, nil
 }
