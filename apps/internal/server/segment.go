@@ -109,6 +109,15 @@ func decodeSegment(path string, seg archiveSegment) (segmentBody, error) {
 	if segDecodeHook != nil {
 		segDecodeHook(path)
 	}
+	if _, err := os.Stat(path); os.IsNotExist(err) && tierRetrieveHook != nil {
+		// #644: the segment may have been offloaded (and its redundant
+		// local copy released). Fetch it back by its original identity
+		// before decoding; a retrieval failure is a loud error, never a
+		// partial read.
+		if herr := tierRetrieveHook(path); herr != nil {
+			return segmentBody{}, fmt.Errorf("segment %s is not locally available: %w", seg.File, herr)
+		}
+	}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return segmentBody{}, err
