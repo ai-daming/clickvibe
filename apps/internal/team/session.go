@@ -12,7 +12,14 @@ import (
 )
 
 func (s *toolSession) handler() modeltools.Handler {
-	return modeltools.Handler{Definitions: s.defs, Call: s.call, Command: s.observeCommand}
+	h := modeltools.Handler{Definitions: s.defs, Call: s.call, Command: s.observeCommand}
+	// The steering entry is mounted for every launch (#737): whether it is
+	// live is decided by modeltools from the actual launch argv — the real
+	// Pi process gets it, every other CLI keeps its existing transports
+	// untouched. The member's configured identity is not consulted here:
+	// failover may start a different CLI than me.argv suggests.
+	h.Steer, h.Confirm = s.steerTake, s.steerConfirm
+	return h
 }
 
 func (s *toolSession) run(argv []string, dir, input string) (operation, string, error) {

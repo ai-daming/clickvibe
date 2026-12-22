@@ -216,6 +216,7 @@ var bodyFiles = []struct {
 	value func(r *LaunchRecord) string
 }{
 	{"bodies/input.txt", func(r *LaunchRecord) string { return r.Input }},
+	{"bodies/stdin.raw", func(r *LaunchRecord) string { return r.RawStdin }},
 	{"bodies/stdout.raw", func(r *LaunchRecord) string { return r.RawStdout }},
 	{"bodies/stderr.raw", func(r *LaunchRecord) string { return r.RawStderr }},
 	{"bodies/final.txt", func(r *LaunchRecord) string { return r.FinalText }},
