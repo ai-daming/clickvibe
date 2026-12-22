@@ -178,6 +178,9 @@ func TestWebActionFoldPatchFailureStillReceipts744(t *testing.T) {
 	if root := waitChan(t, fake.replyRoots); root != "om_root1" {
 		t.Fatalf("fallback receipt topic: %s", root)
 	}
+	if receipt := waitChan(t, fake.replies); strings.Contains(receipt, "按钮") {
+		t.Fatalf("receipt must not claim the buttons are dead after a failed patch: %s", receipt)
+	}
 	waitAudit(t, desk, func(e protocol.Event) bool {
 		return e.Audit != nil && e.Audit.Entry == "card_patch" &&
 			strings.Contains(e.Audit.Effect, "card patch failed") && e.Audit.Outcome == "unconfirmed"
@@ -216,8 +219,8 @@ func TestWebActionFoldReceiptFailureAudited744(t *testing.T) {
 	})
 }
 
-// Legacy bindings carry no action-card id: the fold degrades to a bounded
-// skip audit — no patch, no receipt, no error.
+// Legacy bindings carry no action-card id: nothing is patched, but the
+// bound topic still receives one idempotent receipt — bounded, no error.
 func TestWebActionFoldLegacyBindingDegrades744(t *testing.T) {
 	fake := newCardFake()
 	h, desk, _ := newWebFoldHub(t, fake)
@@ -232,10 +235,23 @@ func TestWebActionFoldLegacyBindingDegrades744(t *testing.T) {
 			e.Audit.Outcome == "skipped" && e.Audit.Reason == "no_pending_action_card"
 	})
 	fake.assertNoCard(t)
-	time.Sleep(120 * time.Millisecond)
-	if len(fake.patches) != 0 || len(fake.replies) != 0 {
-		t.Fatal("degrade must neither patch nor receipt")
+	if len(fake.patches) != 0 {
+		t.Fatal("legacy degrade must not patch anything")
 	}
+	if root := waitChan(t, fake.replyRoots); root != "om_root1" {
+		t.Fatalf("legacy receipt must land in the bound topic, got %s", root)
+	}
+	if receipt := waitChan(t, fake.replies); !strings.Contains(receipt, "已由 Web Console 处理：恢复执行") {
+		t.Fatalf("legacy receipt text: %s", receipt)
+	}
+	waitAudit(t, desk, func(e protocol.Event) bool {
+		return e.Audit != nil && e.Audit.Entry == "topic_reply" &&
+			e.Audit.RequestID == "webfold-r1" && e.Audit.Outcome == "sent"
+	})
+	// A replayed trigger with the same request id rides on the same
+	// "webfold-r1" provider uuid, so the real platform dedups it inside its
+	// uuid window; the fake has no dedup window, so dedup itself is not
+	// assertable here.
 }
 
 // Generation isolation: a card captured before the desk write is never

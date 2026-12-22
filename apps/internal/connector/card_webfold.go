@@ -29,9 +29,11 @@ type actionCardRef struct {
 }
 
 // captureActionCard records the pending action card of the issue's original
-// topic before the caller's desk write. A nil or empty-cardID result means
-// nothing is foldable (no binding, or a legacy binding with no recorded
-// card id): the fold then degrades to a bounded skip audit, never an error.
+// topic before the caller's desk write. A nil result means nothing to sync
+// (no binding, or every bound conversation already folded — the persistent
+// sentinel keeps a restart from receipting again). A non-empty cardID names
+// the exact foldable generation; an empty cardID marks a legacy binding:
+// the fold then receipts the topic without patching, never an error.
 func (h *feishuHub) captureActionCard(project, issue string) *actionCardRef {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
@@ -45,7 +47,7 @@ func (h *feishuHub) captureActionCard(project, issue string) *actionCardRef {
 			with = c
 			break
 		}
-		if plain == nil {
+		if c.ActionCardID == "" && plain == nil {
 			plain = c
 		}
 	}
@@ -53,7 +55,9 @@ func (h *feishuHub) captureActionCard(project, issue string) *actionCardRef {
 		if plain == nil {
 			return nil
 		}
-		// Bound topic but no recorded card id: legacy binding degrade.
+		// Bound topic but no recorded card id: legacy binding degrade —
+		// receipt only, never a patch. A sentinel-only binding (already
+		// folded) is neither: it stays silent.
 		h.audit(auditFact{Project: project, Issue: issue, Entry: auditEntryCardPatch,
 			Outcome: auditSkipped, Reason: "no_pending_action_card",
 			Effect: "legacy binding without action card id"})
@@ -80,6 +84,14 @@ func webActionLabel(action string) string {
 	}
 }
 
+// webFoldReceiptText is the topic receipt line shared by the card fold and
+// the legacy degrade: it confirms the web-side outcome without claiming the
+// old card's buttons are dead (that is the patch audit's job).
+func webFoldReceiptText(a protocol.Action) string {
+	return "✅ #" + a.Issue + " 已由 Web Console 处理：" + webActionLabel(a.Action) +
+		"。无需在飞书重复操作，请在本话题查看后续进展。"
+}
+
 // webActionResult renders the terminal card that replaces the pending
 // action card: plain text only, no buttons, no form.
 func webActionResult(a protocol.Action) cardResult {
@@ -95,8 +107,30 @@ func webActionResult(a protocol.Action) cardResult {
 // repeated trigger, a concurrent sibling action or a restart fold and
 // receipt exactly once per card generation.
 func (h *feishuHub) webActionFold(ref *actionCardRef, a protocol.Action) {
-	if ref == nil || ref.cardID == "" {
-		return // nothing foldable; the degrade was audited at capture time
+	if ref == nil {
+		return // no binding, or already folded: stay silent, never receipt twice
+	}
+	if ref.cardID == "" {
+		// Legacy binding without a recorded action card: nothing to patch,
+		// but the bound topic still gets one idempotent receipt (the
+		// provider dedups replays inside its uuid window).
+		key := "webfold-" + a.RequestID
+		ctx, cancel := context.WithTimeout(context.Background(), fsWebFoldTimeout)
+		defer cancel()
+		noticeID, err := h.cli.replyReceipt(ctx, ref.root, key, webFoldReceiptText(a))
+		f := auditFact{Project: a.Project, Issue: a.Issue, Entry: auditEntryTopicReply,
+			RequestID: key, MessageID: noticeID, Outcome: auditSent,
+			Effect: "web action receipt (legacy binding, no card to fold)"}
+		if err != nil {
+			f.Outcome = auditFailed
+			if fsOutcomeUnknown(err) {
+				f.Outcome = auditUnconfirmed
+			}
+			f.Reason = errMessage(err, h.secrets)
+			h.logf("intake: feishu Web 端操作回执未确认: %s", errMessage(err, h.secrets))
+		}
+		h.audit(f)
+		return
 	}
 	// Claim this generation: only when the conversation still carries the
 	// captured card id does this fold own it; a newer generation (or an
@@ -136,11 +170,13 @@ func (h *feishuHub) webActionFold(ref *actionCardRef, a protocol.Action) {
 		f.Effect += " card folded in place"
 		h.audit(f)
 	}
-	// The receipt doubles as the patch's fallback: it travels with its own
-	// dedup key, so a provider-side replay of the same request id never
-	// posts the line twice.
-	text := "✅ #" + a.Issue + " 已由 Web Console 处理：" + webActionLabel(a.Action) +
-		"。原操作卡片的按钮已失效，无需在飞书重复操作。"
+	// The receipt doubles as the patch's fallback, so it only confirms what
+	// is always true — the web action itself took effect and no Feishu click
+	// is needed; whether the old card's buttons were actually removed is
+	// reported by the patch audit above, never pre-claimed here. It travels
+	// with its own dedup key, so a provider-side replay of the same request
+	// id never posts the line twice.
+	text := webFoldReceiptText(a)
 	key := "webfold-" + a.RequestID
 	noticeID, err := h.cli.replyReceipt(ctx, ref.root, key, text)
 	f := base
