@@ -44,6 +44,10 @@ export interface Item {
   issue: Issue
   status: string
   detail?: string
+  // Structured automatic-wait fields: wait_kind distinguishes CI checks from
+  // external retries; wait_next is the RFC3339 next moment rendered locally.
+  wait_kind?: string
+  wait_next?: string
   pr: PR
   proposal?: Proposal
   progress?: ProgressSummary

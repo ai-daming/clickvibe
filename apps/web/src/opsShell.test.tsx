@@ -52,12 +52,15 @@ describe('OpsArea sub-navigation', () => {
       vi.fn(async () => jsonResponse({}, 503)),
     )
     render(<OpsArea onOpenIssue={() => {}} />)
-    expect(await screen.findByRole('alert')).toHaveTextContent('服务暂时不可用，请稍后重试')
+    // Both the shell's project-list read and the active subview's own read
+    // fail (503), and each surfaces its own redacted alert.
+    const alerts = await screen.findAllByRole('alert')
+    expect(alerts.some((el) => el.textContent?.includes('服务暂时不可用，请稍后重试'))).toBe(true)
 
     await user.click(screen.getByRole('tab', { name: '留言板' }))
     expect(screen.getByLabelText('留言板')).toBeInTheDocument()
     // The error banner stays visible but does not block navigation.
-    expect(screen.getByRole('alert')).toBeInTheDocument()
+    expect(screen.getAllByRole('alert').length).toBeGreaterThan(0)
   })
 })
 
