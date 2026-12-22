@@ -247,32 +247,48 @@ Server 侧除工单事件、归档和成果原件外，还存在若干非产物�
   （依赖 `CV_TIER_DEST`）、存在独立备份凭证
   `<data_dir>/tier/backup-proof.json`（由 `clickvibe-backup mark` 写
   入：`{version, backup_dest, manifest, verified_at, ok,
-  source_data_dir}`），凭证的备份目的地必须与转存目的地可证独立——
-  不仅是路径不相交（相同或嵌套的目的地即同一存储），还要求两者位于
-  不同的文件系统设备上，同一设备上的两个普通目录同样关闭失败。
-  `source_data_dir` 必须匹配本 `data_dir`、且确切清单（按清单文件自
-  身摘要匹配）覆盖待释放分段的现行字节并在备份目的地现地重新校验通
-  过。任一存疑即固定原因失败（`tier_release_disabled`、
-  `independent_backup_unverified`、`backup_destination_is_tier_destination`、
-  `proof_source_data_dir_mismatch`、`proof_manifest_missing`、
-  `proof_manifest_digest_mismatch`、`proof_segment_not_in_manifest`、
-  `proof_object_unverified`、`tier_digest_mismatch`、
-  `tier_dest_copy_missing` 等），本地原件原样保留；通过后只删除登记
-  为 `offloaded` 的本地分段文件，登记翻为 `released`。
-- **释放后的快照与离线恢复**：释放不动备份目的地。之后的备份把本地
-  已消失的已释放分段（`data/tier/segments/` 下）从共享备份目的地按
-  记录尺寸与 digest 现地核验后补回快照；共享目的地提供不了时按序查
-  `-fallback` 指定的独立备份目的地，同样先验 digest 再校验拷入。任
-  一分段无可核实副本即拒绝发布不完整快照、不写清单；非释放内容的本
-  地丢失同样拒绝，不由任何目录补齐。备份证明不进快照，恢复出的安装
-  自包含：移除或隔离转存目的地后，离线恢复、日志索引重建与按原标识
-  查询全部成立；需要再次释放时在本机重跑 `mark` 重新生成证明。
+  source_data_dir}`），并复用 backup 包的共享实现而非在 Server 侧另
+  写一套：`backup.ReadProof` 读出凭证；`backup.CheckIndependent`
+  要求凭证的备份目的地与转存目的地可证独立——路径不相交（相同或嵌
+  套即同一存储）且位于不同文件系统设备，同设备普通目录或任一路径无
+  法 stat 一律关闭失败；`backup.VerifyReleaseProof` 要求凭证绑定本
+  `data_dir` 与本次备份目的地、所指清单仍存在且按待释放分段的现行
+  字节（与本地 catalog 记录的 digest/尺寸一致）逐段覆盖、对应对象在
+  备份目的地现地重新校验通过，校验内容绑定、不设凭证时限。此外本
+  地分段字节须与 catalog 摘要一致、转存目的地副本复核通过。任一存
+  疑即固定原因失败（`tier_release_disabled`、
+  `independent_backup_unverified`、`backup_destination_not_independent`、
+  `independent_backup_proof_mismatch`，具体原因在错误消息内；以及
+  `tier_digest_mismatch`、`tier_dest_copy_missing`、
+  `tier_destination_unset`、`tier_destination_unusable`、
+  `tier_copy_failed`、`tier_catalog_failed`、`tier_not_offloaded`），
+  HTTP 422 且本地原件原样保留；通过后只删除登记为 `offloaded` 的本
+  地分段文件，登记翻为 `released`；对已释放段重复 release 是空操作，
+  不产生新记录。
+- **释放后的快照与离线恢复**：释放不动备份目的地。覆盖哪些分段由来
+  源权威元数据 `<data_dir>/tier/catalog.json` 决定（原标识、digest、
+  尺寸与状态），备份清单只是副本索引：首次备份到空目的地、切换目的
+  地、父清单早于某次释放缺段，快照都按 catalog 补齐；优先从共享目的
+  地按记录尺寸与 digest 现地核验复用，取不到时按 `-fallback`（可重
+  复）依次补齐，fallback 既认内容寻址的备份目的地对象，也认按原标
+  识镜像布局的转存目的地；fallback 字节先验 digest 再校验拷入主目的
+  地（`status` 的 `catalog_files`/`catalog_bytes` 显示补齐量）。归档
+  合并回收、工件压缩与到期、临时状态消失等正常生命周期删除如实反映
+  为当前状态（`status` 的 `dropped_files`），不再让后续备份永久失败；
+  但父清单记录过的分段已离开本地且 catalog 无记录，或 catalog 损坏、
+  重复、摘要非法，拒绝发布不完整快照、不写清单。备份证明不进快照，
+  恢复出的安装自包含：移除或隔离转存目的地后，离线恢复、日志索引重
+  建与按原标识查询全部成立；需要再次释放时在本机重跑 `mark` 重新生
+  成证明。
 - **状态**：`GET /api/tier`（控制台基本认证）返回目的地容量
   （statfs）、已转存/已释放字节、最近操作与失败原因；`POST /api/tier`
   以 `op` 区分 `offload`/`retrieve`/`release`。维护循环不自动转存，
   全部为运维显式触发。
-- **边界**：增量、断点续传、独立恢复、转存取回以及释放→新增量→移
-  除转存目的地→离线恢复的完整链路均在隔离目的地验证；真实异机（另
-  机、云挂载等）的释放与 fallback 启用尚未验证，是运维动作，程序不区分目的地来源，
+- **边界**：增量、断点续传、独立恢复、转存取回以及
+  `TestTierReleaseThenOfflineRestore` 覆盖的释放→释放后新增量（已释
+  放段复用既有对象、不重写）→销毁转存目的地→离线恢复字节一致、索
+  引重建并按原标识查询完整链路，均在隔离目的地验证（其中以
+  `/dev/shm` 上的目录冒充独立挂载）；真实异机（另机、云挂载等）的
+  释放与 fallback 启用尚未验证，是运维动作，程序不区分目的地来源，
   也不验证远端可达性、带宽或留存策略。无授权目的地时只有本地留存与
   容量提醒。
