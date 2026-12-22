@@ -590,6 +590,21 @@ test('阻塞态原因行：CI 正常等待与外部故障等待的真实 detail 
     'whitespace in the wait line collapses for one console line');
 });
 
+test('needs_input 顶部原因行：具体卡点原因直接呈现，缺失 detail 时平稳回退到固定提示', () => {
+  const s = makeSandbox();
+  const ask = 'needs_input: 需要确认发布范围：仅内网环境或含公网环境？';
+  const line = s.window.CV.stallLine({ status: 'needs_input', detail: ask });
+  assert.ok(line && line.includes('发布范围'), 'needs_input card must show the concrete reason: ' + line);
+  const long = 'x'.repeat(200);
+  const clipped = s.window.CV.stallLine({ status: 'needs_input', detail: long });
+  assert.ok(clipped.length <= 161 && clipped.endsWith('…'), 'long reason stays bounded with a safe truncation');
+  for (const it of [{ status: 'needs_input' }, { status: 'needs_input', detail: '   ' }]) {
+    const fallback = s.window.CV.stallLine(it);
+    assert.strictEqual(fallback, '等待你答复，请点开工单处理',
+      'a Detail-less needs_input card falls back to the fixed prompt, never a blank');
+  }
+});
+
 (async () => {
   let failed = 0;
   for (const [name, fn] of tests) {
