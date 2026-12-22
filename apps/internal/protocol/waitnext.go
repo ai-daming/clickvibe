@@ -50,28 +50,49 @@ func transientCause(detail string) string {
 	return detail
 }
 
-// waitLineHead is the separator every persisted wait line — legacy or
-// current — puts between its head and its cause. The head carries the
-// retry count and the automatic, no-human wording; the cause follows it.
-const waitLineHead = "）："
+// waitHumanMarker is the wording every persisted wait-line head — legacy
+// or current — carries: the automatic, no-human intervention statement.
+// Its presence, not any single punctuation shape, tells a wait line with
+// a head from a bare legacy cause; WaitKind then decides the fallback
+// semantics.
+const waitHumanMarker = "无需人工介入"
+
+// waitAutoFallback is the standalone automatic-wait sentence for a blocked
+// auto-wait with no wait-line head in its Detail: no stored detail at all,
+// or a very old record whose Detail is the bare cause. WaitKind is the
+// authority — the sentence always states that the system retries on its
+// own and that no human action is needed, whatever the cause says.
+func waitAutoFallback(kind string) string {
+	if kind == "checks" {
+		return "正在等待 CI 检查完成，通过后自动合入，无需人工介入。"
+	}
+	return "外部服务暂时不可用，正在自动退避重试，暂无需人工介入。"
+}
 
 // waitCause renders the user-facing text of a blocked automatic wait's
-// stored Detail. A persisted wait line is "head）：cause": the head states
-// the retry count and that the system retries on its own, and only the
-// cause after the separator is summarized. Splitting keeps the legacy
-// head — with its own baked-in clock text, which is never re-guessed or
-// re-rendered in another timezone — so an old 503 record still reads as
-// an automatic retry with its count, not as a bare cause; a current Detail
-// whose cause is already the Chinese summary passes through unchanged, so
-// the automatic wording is never duplicated. A Detail without the wait
-// line shape (a bare cause on very old records) is judged whole. Whatever
+// stored Detail. A persisted wait line is head, then the no-human marker,
+// then a full-width colon, then the cause — the current shape writes
+// "…（第 N 次，将于 … 自动重试，无需人工介入）：cause" while an older
+// legacy shape wrote "…（第 N 次），无需人工介入：cause". Only the cause
+// after that separator is summarized; the head is kept verbatim, with its
+// own baked-in clock text, which is never re-guessed or re-rendered in
+// another timezone, so an old 503 record still reads as an automatic
+// retry with its count, not as a bare cause. A current Detail whose cause
+// is already the Chinese summary passes through unchanged, so the
+// automatic wording is never duplicated. A Detail without the no-human
+// marker (a bare cause on very old records) is judged whole — the caller
+// (item.go) states the automatic semantics from WaitKind instead. Whatever
 // the shape, the raw cause stays in the stored Detail for the audit trail.
 func waitCause(detail string) string {
-	if i := strings.Index(detail, waitLineHead); i >= 0 && strings.Contains(detail[:i], "无需人工介入") {
-		if s := TransientSummary(detail[i+len(waitLineHead):]); s != "" {
-			return detail[:i+len(waitLineHead)] + s
+	if i := strings.Index(detail, waitHumanMarker); i >= 0 {
+		rest := detail[i+len(waitHumanMarker):]
+		if j := strings.Index(rest, "："); j >= 0 {
+			sep := i + len(waitHumanMarker) + j + len("：")
+			if s := TransientSummary(detail[sep:]); s != "" {
+				return detail[:sep] + s
+			}
+			return detail
 		}
-		return detail
 	}
 	return transientCause(detail)
 }

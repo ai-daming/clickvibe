@@ -61,15 +61,13 @@ func (it Item) description() string {
 			// waitCause (waitnext.go); the absolute next retry time is
 			// appended by Reply from the structured WaitNext field, never
 			// baked into the stored detail in the host's bare timezone.
-			// The sentence here is only the fallback for a Detail-less
-			// item, never a second copy beside the wait line.
-			msg = ""
-			if strings.TrimSpace(Diagnostic(it.Detail)) == "" {
-				if it.WaitKind == "checks" {
-					msg = "正在等待 CI 检查完成，通过后自动合入，无需人工介入。"
-				} else {
-					msg = "外部服务暂时不可用，正在自动退避重试，暂无需人工介入。"
-				}
+			// A Detail without the no-human marker — none at all, or a bare
+			// cause on a very old record — gets the standalone sentence:
+			// WaitKind, not any punctuation shape, is the authority that the
+			// automatic-retry and no-human wording stays explicit, with the
+			// (summarized or verbatim redacted) cause on its own line.
+			if !strings.Contains(Diagnostic(it.Detail), waitHumanMarker) {
+				msg = waitAutoFallback(it.WaitKind)
 			}
 		} else {
 			msg = "当前受阻。"

@@ -69,6 +69,76 @@ func TestReplyLegacyBareCauseKeepsSummary(t *testing.T) {
 	}
 }
 
+// #672 F5 round 8 probe 1: a blocked auto-wait whose Detail is the bare
+// recognized 503 cause — no wait-line head at all — must still state the
+// automatic retry and no-human wording explicitly, with the short Chinese
+// summary for the cause; the raw English never reaches the user.
+func TestReplyLegacyBareRecognizedCauseStatesAutomaticRetry(t *testing.T) {
+	t.Parallel()
+	it := Item{Issue: Issue{ID: "637"}, Status: "blocked", WaitKind: "remote",
+		Detail: "gh: upstream outage (HTTP 503)"}
+	got := it.Reply()
+	for _, want := range []string{
+		"正在自动退避重试，暂无需人工介入",
+		"外部服务暂时不可用（服务端故障）",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("Reply() = %q, want it to carry %q", got, want)
+		}
+	}
+	for _, absent := range []string{"当前受阻", "HTTP 503", "upstream outage"} {
+		if strings.Contains(got, absent) {
+			t.Fatalf("Reply() = %q, must not leak %q", got, absent)
+		}
+	}
+}
+
+// #672 F5 round 8 probe 2: an older legacy wait line whose head ends with
+// "），无需人工介入：" instead of the current "）：" must keep its head —
+// retry count and automatic wording — verbatim; only the cause is
+// summarized. No single punctuation shape decides the split.
+func TestReplyLegacyCommaHeadKeepsCountAndSummarizesCause(t *testing.T) {
+	t.Parallel()
+	it := Item{Issue: Issue{ID: "637"}, Status: "blocked", WaitKind: "remote",
+		Detail: "外部服务暂时不可用，自动退避等待（第 1 次），无需人工介入：gh: upstream outage (HTTP 503)"}
+	got := it.Reply()
+	for _, want := range []string{
+		"自动退避等待（第 1 次）",
+		"无需人工介入",
+		"外部服务暂时不可用（服务端故障）",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("Reply() = %q, want it to keep %q", got, want)
+		}
+	}
+	for _, absent := range []string{"当前受阻", "HTTP 503", "upstream outage"} {
+		if strings.Contains(got, absent) {
+			t.Fatalf("Reply() = %q, must not leak %q", got, absent)
+		}
+	}
+}
+
+// #672 F5: a bare Detail whose cause matches no transient class keeps the
+// stored redacted diagnostic verbatim, with the automatic, no-human wording
+// stated by WaitKind.
+func TestReplyLegacyBareUnmatchedCauseStatesAutomaticRetry(t *testing.T) {
+	t.Parallel()
+	it := Item{Issue: Issue{ID: "637"}, Status: "blocked", WaitKind: "remote",
+		Detail: "读取 GitHub 失败"}
+	got := it.Reply()
+	for _, want := range []string{
+		"正在自动退避重试，暂无需人工介入",
+		"读取 GitHub 失败",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("Reply() = %q, want it to carry %q", got, want)
+		}
+	}
+	if strings.Contains(got, "当前受阻") {
+		t.Fatalf("Reply() = %q, an automatic wait must not read as a human to-do", got)
+	}
+}
+
 func TestReplyLegacyUnmatchedCauseStaysVerbatim(t *testing.T) {
 	t.Parallel()
 	// A legacy wait line whose cause matches no transient class keeps the
@@ -76,8 +146,10 @@ func TestReplyLegacyUnmatchedCauseStaysVerbatim(t *testing.T) {
 	it := Item{Issue: Issue{ID: "637"}, Status: "blocked", WaitKind: "remote",
 		Detail: "外部服务暂时不可用，自动退避等待（第 1 次），无需人工介入：读取 GitHub 失败"}
 	got := it.Reply()
-	if !strings.Contains(got, "读取 GitHub 失败") {
-		t.Fatalf("Reply() = %q, unmatched cause must stay verbatim", got)
+	for _, want := range []string{"自动退避等待（第 1 次）", "无需人工介入", "读取 GitHub 失败"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("Reply() = %q, want it to keep %q", got, want)
+		}
 	}
 }
 

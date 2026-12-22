@@ -65,6 +65,31 @@ var waitNoticeCases = []waitNoticeCase{
 		want:   []string{"自动退避等待", "无需人工介入", "读取 GitHub 失败"},
 		absent: []string{"需要人工处理"},
 	},
+	// #672 F5 round 8 probes: the bare recognized cause keeps the explicit
+	// automatic, no-human wording (WaitKind is the authority); the older
+	// comma-shaped legacy head keeps its count while only the cause is
+	// summarized; a bare unmatched cause stays verbatim.
+	{
+		name: "bare legacy 503 cause states automatic retry",
+		item: protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "blocked", WaitKind: "remote",
+			Detail: "gh: upstream outage (HTTP 503)"},
+		want:   []string{"正在自动退避重试，暂无需人工介入", "外部服务暂时不可用（服务端故障）"},
+		absent: []string{"当前受阻", "需要人工处理", "HTTP 503"},
+	},
+	{
+		name: "legacy comma head keeps count, cause summarized",
+		item: protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "blocked", WaitKind: "remote",
+			Detail: "外部服务暂时不可用，自动退避等待（第 1 次），无需人工介入：gh: upstream outage (HTTP 503)"},
+		want:   []string{"自动退避等待（第 1 次）", "无需人工介入", "外部服务暂时不可用（服务端故障）"},
+		absent: []string{"当前受阻", "HTTP 503"},
+	},
+	{
+		name: "bare unmatched cause stays verbatim",
+		item: protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "blocked", WaitKind: "remote",
+			Detail: "读取 GitHub 失败"},
+		want:   []string{"正在自动退避重试，暂无需人工介入", "读取 GitHub 失败"},
+		absent: []string{"当前受阻", "需要人工处理"},
+	},
 }
 
 // waitNoticeItems instantiates the cases and adds the #672 post-fix server
