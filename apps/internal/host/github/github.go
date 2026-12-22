@@ -442,12 +442,19 @@ func requestMarker(requestID string) string {
 	return "<!-- " + requestMarkerPrefix + requestID + " -->"
 }
 
+// CreateBody returns the exact body the GitHub backend persists for payload:
+// the trimmed payload followed by the request idempotency marker. Server-side
+// create verification compares the returned issue body against this form.
+func CreateBody(payload, requestID string) string {
+	return strings.TrimSpace(payload) + "\n\n" + requestMarker(requestID)
+}
+
 func (h *Host) Create(ctx context.Context, title, body, requestID string) (protocol.Issue, error) {
 	if requestID == "" {
 		return protocol.Issue{}, &failure{phase: "create issue", cause: "request id is empty"}
 	}
 	marker := requestMarker(requestID)
-	fullBody := strings.TrimSpace(body) + "\n\n" + marker
+	fullBody := CreateBody(body, requestID)
 
 	// Idempotency: reuse an existing issue that already carries the marker.
 	// An unparsable search is a failure; writing without the read result
@@ -1099,7 +1106,7 @@ func (h *Host) blockedVerdict(ctx context.Context, pr protocol.PR) error {
 	// review decision is consulted.
 	if required.unreadableProtection {
 		return &ciStateError{job: "merge state", state: "pending",
-			cause: "is blocked by branch protection whose required checks are not reported and not readable by this credential",
+			cause:    "is blocked by branch protection whose required checks are not reported and not readable by this credential",
 			waitText: "分支保护要求的必需检查尚未上报，且当前凭据无权读取经典分支保护的必需检查清单（该读取需要 admin 权限）；请核对凭据权限后恢复，或等待检查上报后自动继续"}
 	}
 	// The readable evidence rules a hidden required check out; a review

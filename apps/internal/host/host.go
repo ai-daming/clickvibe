@@ -22,3 +22,18 @@ func Open(p protocol.Project, dataDir string) (protocol.Host, error) {
 		return nil, fmt.Errorf("host open: unknown project kind %q for project %q", p.Kind, p.Name)
 	}
 }
+
+// CreateRequestBody returns the exact issue body a Create call of the given
+// project kind persists for payload: the GitHub backend trims the payload and
+// appends the request idempotency marker, the local backend records the
+// payload verbatim and keeps the marker only as a label. Create verification
+// compares the issue returned by the backend against this form so a replay
+// payload cannot adopt a remote issue whose content only shares a prefix.
+func CreateRequestBody(kind, payload, requestID string) string {
+	switch kind {
+	case "github":
+		return github.CreateBody(payload, requestID)
+	default:
+		return payload
+	}
+}

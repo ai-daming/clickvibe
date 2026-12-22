@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/host"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
@@ -587,10 +588,15 @@ func (s *Server) Create(ctx context.Context, name, title, body, id string) (p.Is
 	}
 	// The marker read can return an existing issue even after a lost local
 	// receipt; a different payload under the same request ID must never
-	// adopt or persist it. Hosts append the request marker to the body, so
-	// the created body is the payload or the payload plus the marker block.
-	if created := strings.TrimSpace(body); issue.Title != title ||
-		(issue.Body != created && !strings.HasPrefix(issue.Body, created+"\n")) {
+	// adopt or persist it. The verification compares the returned body
+	// against the exact form the backend persists for this payload — for
+	// GitHub the payload plus the appended request marker block — so a
+	// replay whose payload is only a line-prefix of the original (body
+	// "first" against an original "first\nsecond") cannot pass.
+	// Whitespace-only normalization on either side stays tolerated; real
+	// content differences always fail.
+	expected := host.CreateRequestBody(s.projects[name].Kind, body, hash(name, id))
+	if issue.Title != title || strings.TrimSpace(issue.Body) != strings.TrimSpace(expected) {
 		return p.Issue{}, errors.New("request ID was used for different issue")
 	}
 	prev.Digest = hash(title, body)

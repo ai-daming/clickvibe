@@ -1,15 +1,16 @@
 package server
 
 import (
-	"reflect"
 	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/host/github"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -20,13 +21,14 @@ import (
 // this call can neither confirm nor deny it.
 type createRemote struct {
 	*fixture
-	mu       sync.Mutex
-	creates  int
-	remote   map[string]p.Issue
-	blockRequest string       // when set, only this request parks in Create
+	mu           sync.Mutex
+	creates      int
+	remote       map[string]p.Issue
+	blockRequest string        // when set, only this request parks in Create
 	block        chan struct{} // closed to release a parked create
-	armed    bool          // next create lands remotely but reports a lost response
-	requests sync.Map     // request key -> goroutine entered Create
+	armed        bool          // next create lands remotely but reports a lost response
+	githubShape  bool          // Create returns the GitHub body form (payload plus marker block)
+	requests     sync.Map      // request key -> goroutine entered Create
 }
 
 func newCreateRemote(f *fixture) *createRemote {
@@ -48,7 +50,13 @@ func (h *createRemote) Create(ctx context.Context, title, body, request string) 
 		return issue, nil
 	}
 	h.creates++
-	issue := p.Issue{ID: request, Title: title, Body: body}
+	stored := body
+	if h.githubShape {
+		// The GitHub backend persists the trimmed payload plus the request
+		// marker block and returns the stored body on every later read.
+		stored = github.CreateBody(body, request)
+	}
+	issue := p.Issue{ID: request, Title: title, Body: stored}
 	if h.armed {
 		h.armed = false
 		h.remote[request] = issue
@@ -66,8 +74,13 @@ func (h *createRemote) count() int {
 
 func withCreateHost(t *testing.T) (*Server, *createRemote, string) {
 	t.Helper()
+	return withCreateHostKind(t, "local")
+}
+
+func withCreateHostKind(t *testing.T, kind string) (*Server, *createRemote, string) {
+	t.Helper()
 	d := testRepo(t)
-	project := p.Project{Name: "demo", Kind: "local", Path: d, Base: "main"}
+	project := p.Project{Name: "demo", Kind: kind, Path: d, Base: "main"}
 	f := &fixture{issues: []p.Issue{{ID: "opaque", Title: "work", Body: "goal"}}, base: seed.base}
 	h := newCreateRemote(f)
 	root := t.TempDir()
@@ -349,6 +362,75 @@ func TestCreateReceiptLostDifferentPayloadRejected(t *testing.T) {
 	recovered, err := s.Create(ctx, "demo", "title", "body", "lost")
 	if err != nil || recovered.ID == "" {
 		t.Fatalf("the original payload still recovers the created issue: %+v %v", recovered, err)
+	}
+	if h.count() != 1 {
+		t.Fatalf("creates = %d, want 1", h.count())
+	}
+}
+
+// TestCreateReceiptLostLinePrefixPayloadRejected pins the exact-body form of
+// the verification: a replay payload that is only a line prefix of the
+// original ("first" against an original "first\nsecond") must be rejected
+// after a lost receipt, never adopted as the same content, while the exact
+// original payload still recovers the existing issue.
+func TestCreateReceiptLostLinePrefixPayloadRejected(t *testing.T) {
+	s, h, root := withCreateHost(t)
+	ctx := t.Context()
+
+	requests := filepath.Join(root, "requests")
+	if err := os.Chmod(requests, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.Create(ctx, "demo", "title", "first\nsecond", "lost")
+	if err == nil {
+		t.Fatal("losing the receipt must fail the create")
+	}
+	if err := os.Chmod(requests, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.Create(ctx, "demo", "title", "first", "lost"); err == nil {
+		t.Fatal("a line-prefix replay must not adopt the original issue")
+	}
+	recovered, err := s.Create(ctx, "demo", "title", "first\nsecond", "lost")
+	if err != nil || recovered.ID == "" {
+		t.Fatalf("the exact original payload still recovers: %+v %v", recovered, err)
+	}
+	if h.count() != 1 {
+		t.Fatalf("creates = %d, want 1", h.count())
+	}
+}
+
+// TestCreateGitHubMarkerBodyVerified checks the GitHub body form end to end:
+// the backend returns the trimmed payload plus the marker block, so an empty
+// payload (a marker-only body) reconciles after a lost receipt, while a
+// conflicting replay — including one whose payload is a prefix of what the
+// marker body starts with — fails the verification and creates nothing new.
+func TestCreateGitHubMarkerBodyVerified(t *testing.T) {
+	s, h, _ := withCreateHostKind(t, "github")
+	h.githubShape = true
+	ctx := t.Context()
+
+	h.armed = true
+	if _, err := s.Create(ctx, "demo", "title", "", "gh"); err == nil {
+		t.Fatal("an unconfirmed create must fail explicitly")
+	}
+	// The empty payload reconciles: the marker-only remote body matches the
+	// exact GitHub form for this payload.
+	issue, err := s.Create(ctx, "demo", "title", "", "gh")
+	if err != nil {
+		t.Fatalf("the empty payload must recover the marker-only issue: %v", err)
+	}
+	if issue.ID != hash("demo", "gh") {
+		t.Fatalf("unexpected issue %+v", issue)
+	}
+	if h.count() != 1 {
+		t.Fatalf("creates = %d, want 1", h.count())
+	}
+	// A conflicting replay cannot pass: no payload prefix trick survives the
+	// exact body comparison against the marker form.
+	if _, err := s.Create(ctx, "demo", "title", "x", "gh"); err == nil {
+		t.Fatal("a conflicting payload must be rejected against the marker body")
 	}
 	if h.count() != 1 {
 		t.Fatalf("creates = %d, want 1", h.count())
