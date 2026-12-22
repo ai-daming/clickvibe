@@ -139,8 +139,11 @@ function pinArtifactButton(e) {
 
 /* ---- tabs ---- */
 var tabs = ['items','talk','board','logs','status','storage'];
+var currentTab = 'items';
 tabs.forEach(function(t) {
   $('tab-' + t).addEventListener('click', function() {
+    currentTab = t;
+    saveView();
     tabs.forEach(function(u) {
       $('tab-' + u).classList.toggle('active', u === t);
       $('sec-' + u).classList.toggle('active', u === t);
@@ -574,6 +577,7 @@ function openConv(id, afterSend) {
     if (t !== convTicket) return; // 期间已切换/新建，丢弃旧响应
     unlockTalk();
     state.conv = c;
+    saveView();
     fillProjects($('talk-project'), false);
     $('talk-project').value = c.project;
     $('talk-project').disabled = true;
@@ -884,6 +888,7 @@ $('conv-new').addEventListener('click', function() {
   convTicket++;
   unlockTalk();
   state.conv = null;
+  saveView();
   fillProjects($('talk-project'), false);
   $('talk-project').disabled = false;
   $('talk-form').style.display = '';
@@ -971,12 +976,59 @@ function renderPendingFiles() {
 }
 
 function openMaterialPreview(src, name) {
+  openMaterialDialog(function (body) {
+    var img = document.createElement('img');
+    img.alt = name;
+    img.onerror = function () { closeMaterialDialog('图片加载失败，可下载原文件'); };
+    img.src = src;
+    body.appendChild(img);
+  });
+}
+
+/* 材料预览对话框通用化：图片放大、音频/视频回放、HTML 隔离沙箱预览与
+   文本/Markdown 查看共用同一对话框。fill 负责填入内容节点；失败时由
+   closeMaterialDialog 给出单行原因后关闭。 */
+function openMaterialDialog(fill) {
   var dlg = $('material-preview');
-  var img = $('material-preview-image');
-  img.alt = name;
-  img.onerror = function () { dlg.close(); };
-  img.src = src;
+  var body = $('material-preview-body');
+  body.textContent = '';
+  fill(body);
   dlg.showModal();
+}
+function closeMaterialDialog(reason) {
+  var dlg = $('material-preview');
+  if (!dlg.open) return;
+  if (reason) banner('talk-banner', 'error', reason);
+  dlg.close();
+}
+function openSandboxedHTML(src) {
+  openMaterialDialog(function (body) {
+    var tip = document.createElement('div');
+    tip.className = 'material-desc';
+    tip.textContent = '以下页面在隔离沙箱中预览，无法访问会话数据或站点凭据。';
+    var frame = document.createElement('iframe');
+    frame.setAttribute('sandbox', 'allow-scripts'); // 不给同源权限：脚本可运行，站点数据不可达
+    frame.setAttribute('title', '隔离预览');
+    frame.src = src;
+    body.appendChild(tip);
+    body.appendChild(frame);
+  });
+}
+function openTextMaterial(src, name) {
+  openMaterialDialog(function (body) {
+    var pre = document.createElement('pre');
+    pre.textContent = '加载中…';
+    body.appendChild(pre);
+    fetch(src, {credentials: 'same-origin'}).then(function (res) {
+      if (!res.ok) throw new Error('读取失败（' + res.status + '）');
+      return res.text();
+    }).then(function (text) {
+      pre.textContent = text; // 原样展示 Markdown/纯文本内容
+    }).catch(function (e) {
+      pre.textContent = '';
+      closeMaterialDialog('无法读取 ' + (name || '文件') + '：' + e.message);
+    });
+  });
 }
 
 function renderMaterial(parent, a, convID) {
@@ -1022,6 +1074,40 @@ function renderMaterial(parent, a, convID) {
       });
       preview.appendChild(img);
       d.appendChild(preview);
+    } else if (kind.indexOf('audio/') === 0) {
+      // 回听原音：收到的语音/音频直接在原消息里回放。
+      var audio = document.createElement('audio');
+      audio.controls = true;
+      audio.preload = 'metadata';
+      audio.setAttribute('aria-label', '回放 ' + (a.name || '音频'));
+      audio.src = expected;
+      audio.addEventListener('error', function () {
+        var tip = document.createElement('div'); tip.className = 'material-warn';
+        tip.textContent = '音频无法播放，可下载原文件';
+        d.insertBefore(tip, link);
+      });
+      d.appendChild(audio);
+    } else if (kind.indexOf('video/') === 0) {
+      var video = document.createElement('video');
+      video.controls = true;
+      video.preload = 'metadata';
+      video.className = 'material-video';
+      video.setAttribute('aria-label', '回放 ' + (a.name || '录屏'));
+      video.src = expected;
+      video.addEventListener('error', function () {
+        var tip = document.createElement('div'); tip.className = 'material-warn';
+        tip.textContent = '视频无法播放，可下载原文件';
+        d.insertBefore(tip, link);
+      });
+      d.appendChild(video);
+    } else if (kind === 'text/html') {
+      var openHtml = actionButton('隔离预览', '', function () { openSandboxedHTML(expected); });
+      openHtml.setAttribute('aria-label', '隔离预览 ' + (a.name || 'HTML'));
+      d.appendChild(openHtml);
+    } else if (kind === 'text/markdown' || kind === 'text/plain') {
+      var openText = actionButton('查看内容', '', function () { openTextMaterial(expected, a.name); });
+      openText.setAttribute('aria-label', '查看 ' + (a.name || '文件') + ' 内容');
+      d.appendChild(openText);
     }
     d.appendChild(link);
   } else if (a.ref) {
@@ -1031,6 +1117,73 @@ function renderMaterial(parent, a, convID) {
 }
 
 $('talk-add-files').addEventListener('click', function () { $('talk-files').click(); });
+
+/* ---- 录音 ----
+   MediaRecorder 只在点击时请求麦克风授权；拒绝、不支持或中断都停在第
+   一行提示，不改变已就绪的表单。停止后的录音作为普通音频文件进入待发
+   列表，发送前可回听。 */
+var recorder = null; // {rec, chunks, stream, btn}
+function setRecordLabel(text, recording) {
+  recorder.btn.textContent = text;
+  recorder.btn.classList.toggle('recording', !!recording);
+}
+function stopRecording() {
+  if (!recorder) return;
+  var r = recorder;
+  recorder = null;
+  try { if (r.rec.state !== 'inactive') r.rec.stop(); } catch (e) {}
+  r.stream.getTracks().forEach(function (t) { t.stop(); }); // 释放麦克风
+  r.btn.textContent = '录音';
+  r.btn.classList.remove('recording');
+}
+$('talk-record').addEventListener('click', function () {
+  var btn = $('talk-record');
+  if (recorder) { stopRecording(); return; }
+  if (!navigator.mediaDevices || !window.MediaRecorder) {
+    banner('talk-banner', 'error', '当前浏览器不支持录音，可上传音频文件代替');
+    return;
+  }
+  clearBanner('talk-banner');
+  btn.disabled = true;
+  navigator.mediaDevices.getUserMedia({audio: true}).then(function (stream) {
+    btn.disabled = false;
+    var chunks = [];
+    var rec;
+    try {
+      rec = new MediaRecorder(stream);
+    } catch (e) {
+      stream.getTracks().forEach(function (t) { t.stop(); });
+      banner('talk-banner', 'error', '录音启动失败：' + e.message);
+      return;
+    }
+    rec.addEventListener('dataavailable', function (ev) { if (ev.data && ev.data.size) chunks.push(ev.data); });
+    rec.addEventListener('error', function () {
+      banner('talk-banner', 'error', '录音中断，已停止；已录部分不会自动发送');
+      stopRecording();
+    });
+    rec.addEventListener('stop', function () {
+      if (!chunks.length) {
+        banner('talk-banner', 'error', '没有录到声音，请检查麦克风后重试');
+        return;
+      }
+      var type = rec.mimeType || 'audio/webm';
+      var blob = new Blob(chunks, {type: type});
+      var stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      addPendingFiles([new File([blob], '录音 ' + stamp + '.webm', {type: type})]);
+    });
+    recorder = {rec: rec, chunks: chunks, stream: stream, btn: btn};
+    rec.start();
+    setRecordLabel('停止录音', true);
+  }).catch(function (err) {
+    btn.disabled = false;
+    var why = err && err.name === 'NotAllowedError'
+      ? '麦克风授权被拒绝，请在浏览器地址栏的站点设置中允许后重试'
+      : err && err.name === 'NotFoundError'
+        ? '没有可用的麦克风设备'
+        : (err && err.message) || '无法访问麦克风';
+    banner('talk-banner', 'error', why);
+  });
+});
 $('talk-files').addEventListener('change', function (ev) {
   addPendingFiles(ev.target.files);
   ev.target.value = '';
@@ -1050,6 +1203,9 @@ $('talk-form').addEventListener('drop', function (ev) {
   }
 });
 $('material-preview-close').addEventListener('click', function () { $('material-preview').close(); });
+$('material-preview').addEventListener('close', function () {
+  $('material-preview-body').textContent = ''; // 关闭即卸载 iframe/媒体，不留在后台
+});
 
 $('talk-form').addEventListener('submit', function (ev) {
   ev.preventDefault();
@@ -1223,4 +1379,21 @@ CV.safeLink = safeLink;
 CV.statusText = statusText;
 CV.openDiscussion = openDiscussion;
 
-loadProjects().then(function(){ loadItems(); });
+/* ---- 会话与标签页的恢复 ----
+   刷新、断线重连或浏览器返回后，回到原来的标签页并重新打开原会话，
+   历史消息、附件、草稿版本与答复都来自服务端快照，不依赖页面内存。
+   sessionStorage 足够：恢复只关心同一标签页的来路。 */
+function saveView() {
+  try {
+    sessionStorage.setItem('cv-view', JSON.stringify({tab: currentTab, conv: state.conv ? state.conv.id : null}));
+  } catch (e) {}
+}
+function restoreView() {
+  var v;
+  try { v = JSON.parse(sessionStorage.getItem('cv-view') || ''); } catch (e) {}
+  if (!v || tabs.indexOf(v.tab) < 0) return;
+  if (v.tab !== currentTab) $('tab-' + v.tab).click();
+  if (v.conv) openConv(v.conv);
+}
+
+loadProjects().then(function(){ loadItems(); restoreView(); });
