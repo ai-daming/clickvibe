@@ -1,6 +1,9 @@
 package protocol
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
 // BoardRead is the archived fact of one agent board read. The Server
 // fills it from the current claim and project configuration — never
@@ -51,3 +54,9 @@ type BoardReadFilter struct {
 type BoardReadReader interface {
 	BoardReads(ctx context.Context, f BoardReadFilter) ([]BoardRead, error)
 }
+
+// ErrBoardReadFilter marks a rejected BoardReadFilter: a negative limit or
+// an unknown Before cursor. It is additive so the HTTP layer can map it to
+// a 400 without coupling to any server type; every other read failure
+// stays a desk/archive error.
+var ErrBoardReadFilter = errors.New("invalid board read filter")

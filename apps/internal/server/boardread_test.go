@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -159,8 +160,11 @@ func TestBoardReadsQueryFiltersAndOrder(t *testing.T) {
 	if _, err := e.s.BoardReads(t.Context(), p.BoardReadFilter{Before: "nope"}); err == nil {
 		t.Fatal("unknown cursor must fail")
 	}
-	if _, err := e.s.BoardReads(t.Context(), p.BoardReadFilter{Limit: -1}); err == nil {
-		t.Fatal("negative limit must fail")
+	if _, err := e.s.BoardReads(t.Context(), p.BoardReadFilter{Limit: -1}); !errors.Is(err, p.ErrBoardReadFilter) {
+		t.Fatal("negative limit must carry the shared filter sentinel")
+	}
+	if _, err := e.s.BoardReads(t.Context(), p.BoardReadFilter{Before: "nope"}); !errors.Is(err, p.ErrBoardReadFilter) {
+		t.Fatal("unknown cursor must carry the shared filter sentinel")
 	}
 }
 

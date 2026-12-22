@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"path/filepath"
 	"slices"
@@ -125,13 +126,11 @@ func matchBoardRead(row *p.BoardRead, f p.BoardReadFilter, postIDs []string) boo
 	return true
 }
 
-// errBoardReadFilter marks a bad client filter, so the HTTP layer can map
-// it to a 400 instead of a desk failure.
-type boardReadFilterErr struct{ msg string }
-
-func (e *boardReadFilterErr) Error() string { return e.msg }
-
-func errBoardReadFilter(msg string) error { return &boardReadFilterErr{msg: msg} }
+// errBoardReadFilter marks a bad client filter with the shared protocol
+// sentinel, so the HTTP layer maps it to 400 instead of a desk failure.
+func errBoardReadFilter(msg string) error {
+	return fmt.Errorf("%w: %s", p.ErrBoardReadFilter, msg)
+}
 
 // BoardReadReader is served by the Server's archive directly.
 var _ p.BoardReadReader = (*Server)(nil)
