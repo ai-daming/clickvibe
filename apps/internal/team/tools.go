@@ -108,20 +108,23 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 }
 
 type toolSession struct {
-	ctx      context.Context
-	team     *team
-	me       *member
-	defs     []modeltools.Definition
-	prog     *progressTracker // tool-call activity signal for the member watchdog
-	gen      int              // the member history generation this session was born in
-	reply    bool
-	mu       sync.Mutex
-	receipts map[string]receipt
-	next     operation
-	used     bool
-	closed   bool
-	attempt  int         // 1-based attempt within this member round (fallback order); set by the round loop
-	launch   *launchSpan // one actual CLI launch; nil without an attached journal
+	inboxSuffix string // only the appended message part of a cv_exec result
+	ctx         context.Context
+	team        *team
+	me          *member
+	defs        []modeltools.Definition
+	prog        *progressTracker // tool-call activity signal for the member watchdog
+	gen         int              // the member history generation this session was born in
+	reply       bool
+	mb          *sessionMailbox // ordered claim window over the member's inbox (#735)
+	initial     []msg           // batches this session's model actually saw; received-logged at CLI start
+	mu          sync.Mutex
+	receipts    map[string]receipt
+	next        operation
+	used        bool
+	closed      bool
+	attempt     int         // 1-based attempt within this member round (fallback order); set by the round loop
+	launch      *launchSpan // one actual CLI launch; nil without an attached journal
 }
 type receipt struct {
 	key    string
@@ -158,10 +161,22 @@ func memberToolsForArgv(t *team, m *member, argv []string, reply bool) []modelto
 func newSession(ctx context.Context, t *team, m *member, reply bool) *toolSession {
 	// The session is born into one history generation: a rotation that
 	// lands while this session runs must not receive its stale output.
+	// The live-session binding happens under the team lock: direct messages
+	// queued from here on reach this claim window, and a queued non-system
+	// inbox already waiting is pinged immediately (#735).
 	t.mu.Lock()
 	gen := m.histGen
+	mb := newSessionMailbox()
+	m.mbActive = mb
+	waiting := t.inbox[m.id]
 	t.mu.Unlock()
-	return &toolSession{ctx: ctx, team: t, me: m, gen: gen, reply: reply, defs: memberTools(t, m, reply), prog: newProgressTracker(), receipts: map[string]receipt{}}
+	for _, v := range waiting {
+		if v.From != "system" {
+			mb.ping()
+			break
+		}
+	}
+	return &toolSession{ctx: ctx, team: t, me: m, gen: gen, reply: reply, defs: memberTools(t, m, reply), prog: newProgressTracker(), receipts: map[string]receipt{}, mb: mb}
 }
 
 func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Result {
@@ -215,7 +230,18 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 		kind = "tool_error"
 	}
 	t.logf(s.ctx, m.id, m.role, kind, name, reply.Content[0]["text"])
-	t.rememberCurrent(m, s.gen, name+" → "+reply.Content[0]["text"])
+	history := reply.Content[0]["text"]
+	if err == nil && !s.reply && m.role == "worker" {
+		// The active delegation already carries the message bodies across
+		// calls. Store only the tool activity and its own output in chat.
+		switch name {
+		case "cv_inbox":
+			history = "inbox checked"
+		case "cv_exec":
+			history = strings.TrimSuffix(history, s.inboxSuffix)
+		}
+	}
+	t.rememberCurrent(m, s.gen, name+" → "+history)
 	if err == nil {
 		s.used = true
 	}
@@ -290,8 +316,14 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			}
 			return "", err
 		}
-		if s.observeCommand(cmd, "completed", out) {
-			out += "\n[Team] New messages in cv_inbox."
+		s.observeCommand(cmd, "completed", out)
+		// A completed command is a natural delivery point: claim whatever is
+		// pending through the same ordered mailbox cv_inbox uses, so a one-shot
+		// command carries the body without a proactive inbox read (#735).
+		s.inboxSuffix = ""
+		if body := s.claimNow(); body != "" {
+			s.inboxSuffix = "\n[Team] New messages:\n" + body
+			out += s.inboxSuffix
 		}
 		return out, nil
 	}
@@ -347,13 +379,10 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			}
 		}
 	case "inbox":
-		msgs := t.drain(m.id)
-		var lines []string
-		for _, v := range msgs {
-			lines = append(lines, v.From+" — "+v.Text)
-			t.logf(s.ctx, m.id, m.role, "received", v.From, v.Text)
-		}
-		return strings.Join(lines, "\n"), nil
+		// Claim through the session mailbox instead of a bare drain: the
+		// batch stays attributable until the round's decision covers it or a
+		// failure releases it back in order (#735).
+		return s.claimNow(), nil
 	case "talk":
 		if op.To == "reviewer" {
 			op.To = "review"
@@ -405,6 +434,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			}
 		}
 	}
+	s.sealInput() // sealed before the handoff lands: unread pending is not covered
 	s.next = op
 	return "Handoff recorded. Finish this turn. The team will process it on return.", nil
 }

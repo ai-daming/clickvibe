@@ -95,7 +95,7 @@ describe('CollabView', () => {
     await screen.findByText('worker-a')
     await waitFor(() => expect(FakeEventSource.instances.length).toBe(1))
     expect(FakeEventSource.instances[0].url).toBe('/api/events/stream?project=demo&issue=42')
-    expect(await screen.findByTestId('collab-mode')).toHaveTextContent('已连接')
+    await waitFor(() => expect(screen.getByTestId('collab-mode')).toHaveTextContent('已连接'))
     const before = fetchMock.mock.calls.filter((c) => String(c[0]).startsWith('/api/logs')).length
     FakeEventSource.instances[0].emit('update')
     await waitFor(
