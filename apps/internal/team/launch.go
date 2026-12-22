@@ -56,6 +56,7 @@ type LaunchRecord struct {
 	NativeSource string // the private CLI state dir recorded before exec
 	RawStdout    string
 	RawStderr    string
+	RawStdin     string // the bytes actually written into the child's stdin pipe (duplex launches)
 	FinalText    string // what the member actually received after parsing
 	UsedTools    bool   // the session answered through tools only (FinalText may still carry text)
 	Outcome      string // ok, failover, timeout, watchdog, error, cancelled
@@ -129,11 +130,12 @@ func CLIJournalRoots(argv []string) []string {
 }
 
 // sessionlessFlag reports the argv flag that disables a known CLI's
-// native session persistence, so an existing no-session configuration
-// stays compatible while its gap stays observable. The recognized set is
-// the native adapters' superset: codex --ephemeral, claude
-// --no-session-persistence and pi --no-session. An empty result means
-// persistence is not disabled by a known flag.
+// native session persistence. Production argv is sanitized before exec
+// (#705 sanitizeSessionlessArgs), so a hit here means a launch path
+// bypassed the sanitization; the note marks that gap observable. The
+// recognized set is the native adapters' superset: codex --ephemeral,
+// claude --no-session-persistence and pi --no-session. An empty result
+// means persistence is not disabled by a known flag.
 func sessionlessFlag(argv []string) string {
 	return nativeSessionlessFlag(argv)
 }
@@ -172,6 +174,7 @@ func (t *team) finishLaunch(span *launchSpan, outcome, cause, finalText string, 
 		NativeSource: span.stateDir,
 		RawStdout:    span.capture.out.String(),
 		RawStderr:    span.capture.err.String(),
+		RawStdin:     span.capture.in.String(),
 		FinalText:    finalText,
 		UsedTools:    usedTools,
 		Outcome:      outcome,
@@ -188,7 +191,8 @@ func (t *team) finishLaunch(span *launchSpan, outcome, cause, finalText string, 
 // launch sequence is the member's own counter under the team mutex, so
 // concurrent member sessions never share a launch identity. When the
 // argv disables native persistence by a known flag, one bounded note per
-// member makes the gap observable without spamming the run log.
+// member makes the gap observable without spamming the run log. Sanitized
+// production argv never hits this — the note is the bypass indicator.
 func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDir string) *launchSpan {
 	t.mu.Lock()
 	m.launchSeq++
@@ -327,10 +331,10 @@ func classifyLaunchOutcome(err error, timedOut bool, watchCause string, hasFallb
 // the capture read-only from that point: a finished launch stops
 // growing, on memory and on disk.
 type launchCapture struct {
-	out, err  bytes.Buffer
-	fragments LaunchFragmentJournal
-	ident     LaunchIdent
-	sealed    bool
+	out, err, in bytes.Buffer
+	fragments    LaunchFragmentJournal
+	ident        LaunchIdent
+	sealed       bool
 }
 
 func newLaunchCapture(fragments LaunchFragmentJournal, id LaunchIdent) *launchCapture {
@@ -354,8 +358,11 @@ func (c *launchCapture) write(stream string, p []byte) {
 		return
 	}
 	buf := &c.out
-	if stream == "stderr" {
+	switch stream {
+	case "stderr":
 		buf = &c.err
+	case "stdin":
+		buf = &c.in
 	}
 	buf.Write(p)
 	if c.fragments != nil {

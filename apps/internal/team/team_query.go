@@ -89,6 +89,7 @@ func (t *team) queryTeam(id, artifact string, offset *int64) (string, error) {
 	// goroutines and the stop handler mutate under t.mu: keep it inside
 	// the critical section.
 	task, state := mem.task, memberState(mem, t.busy[id])
+	item, round := mem.item, mem.deleg
 	desc := mem.role
 	if mem.prof != nil {
 		desc += ", specialist " + mem.prof.def.ID
@@ -109,9 +110,12 @@ func (t *team) queryTeam(id, artifact string, offset *int64) (string, error) {
 	if task != "" {
 		lines = append(lines, "task: "+task)
 	}
+	if item != "" {
+		lines = append(lines, fmt.Sprintf("item: %s, round: %d", item, round))
+	}
 	if res != nil {
 		if res.summary != "" {
-			lines = append(lines, "last result: "+res.summary)
+			lines = append(lines, fmt.Sprintf("last result (item %s, round %d): %s", res.item, res.deleg, res.summary))
 		}
 		if len(res.commits) > 0 {
 			lines = append(lines, "commits: "+strings.Join(res.commits, ", "))

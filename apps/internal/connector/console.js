@@ -12,8 +12,11 @@ function banner(id, kind, text) {
 }
 function clearBanner(id){ banner(id, 'empty', ''); }
 function busy(btn, on, label) {
-  if (on) { btn.disabled = true; btn.dataset.label = btn.textContent; btn.textContent = label || '处理中…'; }
-  else { btn.disabled = false; btn.textContent = btn.dataset.label || btn.textContent; }
+  if (on) {
+    if (!btn.disabled) btn.dataset.label = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = label || '处理中…';
+  } else { btn.disabled = false; btn.textContent = btn.dataset.label || btn.textContent; }
 }
 function statusText(s) {
   var m = {available:'待领取',starting:'启动中',running:'进行中',blocked:'受阻',needs_input:'等待输入',approval:'待批准',closed:'已关闭',paused:'已暂停',cancelled:'已取消',queue:'合并队列'};
@@ -36,13 +39,13 @@ function stallLine(it) {
   if (!STALLED_STATUS[s]) return '';
   /* Server 的 waitLine 已不再内嵌时钟时间，detail 原样透出；结构化的
      wait_next 在此显式追加，使列表卡片与依赖图（共用本函数）和详情页
-     一样能看到下次重试/复检时刻（浏览器本地时区）。 */
+     一样能看到下次重试/查询时刻（浏览器本地时区）。 */
   var d = String((it && it.detail) || '').replace(/\s+/g, ' ').trim();
   var t = waitNextText(it);
   if (t) {
-    /* 先算出重试/复检时间后缀，再为它在 160 字符的既有展示上限内预留
+    /* 先算出重试/查询时间后缀，再为它在 160 字符的既有展示上限内预留
        整段空间：超长诊断截短 detail 换取完整后缀，使列表卡片与依赖图
-       与详情页一样始终能看到下次重试/复检时刻（浏览器本地时区）。 */
+       与详情页一样始终能看到下次重试/查询时刻（浏览器本地时区）。 */
     var suffix = (d ? '；' : '') + waitNextLabel(it) + '：' + t;
     if (d.length + suffix.length > 160) d = d.slice(0, 160 - suffix.length - 1) + '…';
     return d + suffix;
@@ -59,7 +62,7 @@ function autoWait(it) {
   return !!it && it.status === 'blocked' && typeof it.wait_kind === 'string' && it.wait_kind !== '';
 }
 CV.autoWait = autoWait;
-/* 下次重试/复检时间按浏览器本地时区渲染；无法解析时返回空串（调用方
+/* 下次重试/查询时间按浏览器本地时区渲染；无法解析时返回空串（调用方
    回退到 Server 权威 detail，不显示错的时间）。 */
 function waitNextText(it) {
   if (!autoWait(it) || typeof it.wait_next !== 'string' || it.wait_next === '') return '';
@@ -68,10 +71,10 @@ function waitNextText(it) {
   return t.toLocaleString('zh-CN', { hour12: false });
 }
 CV.waitNextText = waitNextText;
-/* checks 等待是正常的 CI 复检，其余自动退避是故障重试；与 Server
-   waitLine 的复检/重试措辞保持一致。 */
+/* checks 等待是正常的 CI 查询，其余自动退避是故障重试；与 Server
+   waitLine 的查询/重试措辞保持一致。 */
 function waitNextLabel(it) {
-  return it && it.wait_kind === 'checks' ? '下次复检' : '下次重试';
+  return it && it.wait_kind === 'checks' ? '下次查询' : '下次重试';
 }
 CV.waitNextLabel = waitNextLabel;
 function statusBadge(it) {
@@ -1355,14 +1358,132 @@ $('talk-form').addEventListener('submit', function (ev) {
 });
 
 /* ---- board ---- */
+/* 每次帖子查询递增；晚到的帖子或阅读记录响应据此整体作废。阅读统计在
+   帖子渲染完成后独立加载，失败只在留言板区域提示，不影响帖子正文、
+   引用与下一次搜索。 */
+var boardGen = 0;
+var BOARD_READ_PAGE_LIMIT = 100;
+
+function boardTimeText(raw) {
+  var t = new Date(raw);
+  if (!raw || isNaN(t.getTime())) return raw || '时间未知';
+  return t.toLocaleString();
+}
+function boardReaderName(r) {
+  return (r && r.profile && r.profile.name) || (r && r.agent) || '未知读者';
+}
+function boardReadScope(r) {
+  var project = (r && r.project) || '未知项目';
+  return r && r.issue ? project + ' #' + r.issue : project;
+}
+/* 一次读取可返回多条帖子：同一条阅读记录按 post_ids 归入每条命中的帖子，
+   每条帖子各计一次，不重复计数。 */
+function groupBoardReads(reads) {
+  var byPost = Object.create(null);
+  (reads || []).forEach(function(r) {
+    if (!r) return;
+    var ids = Array.isArray(r.post_ids) ? r.post_ids : [];
+    ids.forEach(function(id) {
+      if (typeof id !== 'string' || !id) return;
+      if (!byPost[id]) byPost[id] = [];
+      if (byPost[id].indexOf(r) < 0) byPost[id].push(r);
+    });
+  });
+  return byPost;
+}
+/* 阅读记录接口默认每页 20、最大 100；沿 before 游标取完全部分页后再统计，
+   避免超过一页时计数偏小。游标不前进或记录缺少 ID 时明确失败，不谎报 0。 */
+function fetchBoardReads(gen) {
+  var all = [];
+  var seen = Object.create(null);
+  var cursors = Object.create(null);
+  function step(before) {
+    var url = '/api/board-reads?limit=' + BOARD_READ_PAGE_LIMIT +
+      (before ? '&before=' + encodeURIComponent(before) : '');
+    return api(url).then(function(d) {
+      if (gen !== boardGen) return null;
+      var reads = d && Array.isArray(d.reads) ? d.reads : [];
+      reads.forEach(function(r) {
+        if (!r || typeof r.id !== 'string' || !r.id) throw new Error('阅读记录响应格式无效');
+        if (seen[r.id]) return;
+        seen[r.id] = true;
+        all.push(r);
+      });
+      if (reads.length < BOARD_READ_PAGE_LIMIT) return all;
+      var last = reads[reads.length - 1].id;
+      if (!last || cursors[last]) throw new Error('阅读记录分页游标无效');
+      cursors[last] = true;
+      return step(last);
+    });
+  }
+  return step('');
+}
+function renderBoardReadDetail(cell, reads) {
+  cell.detail.textContent = '';
+  if (!reads.length) {
+    var empty = document.createElement('div');
+    empty.className = 'reads-empty';
+    empty.textContent = '暂无阅读记录';
+    cell.detail.appendChild(empty);
+    return;
+  }
+  var list = document.createElement('ul');
+  list.className = 'reads-list';
+  reads.forEach(function(r) {
+    var li = document.createElement('li');
+    li.className = 'read-item';
+    var time = document.createElement('span');
+    time.className = 'read-time';
+    time.textContent = boardTimeText(r.time);
+    var who = document.createElement('span');
+    who.className = 'read-who';
+    who.textContent = boardReaderName(r) + '（' + (r.role || '未知角色') + '）';
+    var scope = document.createElement('span');
+    scope.className = 'read-scope';
+    scope.textContent = boardReadScope(r);
+    li.appendChild(time); li.appendChild(who); li.appendChild(scope);
+    list.appendChild(li);
+  });
+  cell.detail.appendChild(list);
+}
+function loadBoardReads(gen, cells) {
+  fetchBoardReads(gen).then(function(reads) {
+    if (gen !== boardGen || reads === null) return;
+    var byPost = groupBoardReads(reads);
+    var any = false;
+    cells.forEach(function(cell) {
+      var rows = cell.postID ? (byPost[cell.postID] || []) : [];
+      if (rows.length) any = true;
+      cell.toggle.disabled = false;
+      cell.toggle.textContent = '阅读 ' + rows.length + ' 次';
+      cell.toggle.setAttribute('aria-expanded', cell.detail.hidden ? 'false' : 'true');
+      renderBoardReadDetail(cell, rows);
+    });
+    clearBanner('board-banner');
+    if (!any) banner('board-banner', 'empty', '暂无阅读记录');
+  }).catch(function(e) {
+    if (gen !== boardGen) return;
+    banner('board-banner', 'error', '阅读记录加载失败：' + ((e && e.message) || '请稍后重试'));
+    cells.forEach(function(cell) {
+      cell.toggle.disabled = true;
+      cell.toggle.textContent = '阅读记录加载失败';
+      cell.detail.hidden = true;
+      cell.toggle.setAttribute('aria-expanded', 'false');
+    });
+  });
+}
 $('board-search').addEventListener('click', function() {
+  var gen = ++boardGen;
   clearBanner('board-banner');
   var btn = $('board-search'); busy(btn, true);
-  api('/api/posts?q=' + encodeURIComponent($('board-q').value.trim())).then(function(d) {
+  var list = $('board-list'); list.textContent = '';
+  var q = $('board-q').value.trim();
+  api('/api/posts?q=' + encodeURIComponent(q)).then(function(d) {
+    if (gen !== boardGen) return;
     busy(btn, false);
-    var list = $('board-list'); list.textContent = '';
     var posts = d.posts || [];
     if (!posts.length) { banner('board-banner','empty','留言板暂无内容'); return; }
+    var cells = [];
     posts.forEach(function(p) {
       var el = document.createElement('div'); el.className = 'post';
       var meta = document.createElement('div'); meta.className = 'm';
@@ -1377,10 +1498,30 @@ $('board-search').addEventListener('click', function() {
         quote.textContent = quoted ? quoted.agent + '　' + quoted.text : id;
         body.appendChild(quote);
       });
-      el.appendChild(meta); el.appendChild(body);
+      var box = document.createElement('div'); box.className = 'post-reads';
+      var toggle = document.createElement('button');
+      toggle.type = 'button'; toggle.className = 'reads-toggle';
+      toggle.textContent = '阅读统计加载中…'; toggle.disabled = true;
+      toggle.setAttribute('aria-expanded', 'false');
+      var detail = document.createElement('div');
+      detail.className = 'reads-detail'; detail.hidden = true;
+      toggle.addEventListener('click', function() {
+        if (toggle.disabled) return;
+        var open = !!detail.hidden;
+        detail.hidden = !open;
+        toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+      });
+      box.appendChild(toggle); box.appendChild(detail);
+      el.appendChild(meta); el.appendChild(body); el.appendChild(box);
       list.appendChild(el);
+      cells.push({ postID: p.id || '', toggle: toggle, detail: detail });
     });
-  }).catch(function(e){ busy(btn, false); banner('board-banner','error', e.message); });
+    loadBoardReads(gen, cells);
+  }).catch(function(e){
+    if (gen !== boardGen) return;
+    busy(btn, false);
+    banner('board-banner','error', e.message);
+  });
 });
 
 /* ---- logs ---- */

@@ -142,13 +142,14 @@
       <div class="row">
         <input type="text" id="board-q" placeholder="关键词，留空显示全部">
         <button class="btn" id="board-search">查询</button>
+        <a id="board-export" href="/api/board-reads/export" download>导出阅读记录 NDJSON</a>
       </div>
       <div class="banner" id="board-banner"></div>
       <div id="board-list" style="margin-top:8px"></div>
     </div>
   </section>
 
-  <section id="sec-status">
+  <section id="sec-status" aria-labelledby="tab-status">
     <div class="card">
       <div class="row">
         <span id="status-meta">运行态每 10 秒自动刷新。</span>

@@ -156,10 +156,16 @@ func TestReplyLegacyUnmatchedCauseStaysVerbatim(t *testing.T) {
 
 func TestWaitCauseGenuineChecksLineUntouched(t *testing.T) {
 	t.Parallel()
-	// A genuine CI wait line keeps its pending text verbatim, head and all.
-	detail := "正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 3 次复检）：必需检查 “apps” 尚未上报或仍在运行"
-	if got := waitCause(detail); got != detail {
-		t.Fatalf("waitCause() = %q, genuine checks line must pass through unchanged", got)
+	// A genuine CI wait line keeps its pending text verbatim, head and all,
+	// for the current query wording and for legacy stored re-check wording.
+	for _, detail := range []string{
+		"正在等待 CI 检查完成，通过后自动合入，无需人工介入（已查询 3 次）：必需检查 “apps” 尚未上报或仍在运行",
+		"正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 3 次复检）：必需检查 “apps” 尚未上报或仍在运行",
+		"正在等待 CI 检查完成，通过后将进入人工审批，无需人工介入（已查询 2 次）：必需检查 “apps” 尚未上报或仍在运行",
+	} {
+		if got := waitCause(detail); got != detail {
+			t.Fatalf("waitCause() = %q, genuine checks line %q must pass through unchanged", got, detail)
+		}
 	}
 }
 
@@ -173,16 +179,37 @@ func TestReplyApprovalGateWaitLineKeepsApprovalWording(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		detail string
+		want   []string
+		absent []string
 	}{
-		{"current clock-free", "正在等待 CI 检查完成，通过后将进入人工审批，无需人工介入（第 2 次复检）：必需检查 “apps” 尚未上报或仍在运行"},
-		{"legacy baked clock", "正在等待 CI 检查完成，通过后将进入人工审批，无需人工介入（第 2 次，将于 2026-12-22 09:50:03 自动复检）：必需检查 “apps” 尚未上报或仍在运行"},
+		{
+			name:   "current clock-free query wording",
+			detail: "正在等待 CI 检查完成，通过后将进入人工审批，无需人工介入（已查询 2 次）：必需检查 “apps” 尚未上报或仍在运行",
+			want:   []string{"#666", "人工审批", "已查询 2 次，将于 2026-12-22 14:05:09 +08:00 自动查询状态）：", "必需检查", "2026-12-22 14:05:09 +08:00"},
+			absent: []string{"复检", "\n将于 "},
+		},
+		{
+			name:   "legacy clock-free re-check wording",
+			detail: "正在等待 CI 检查完成，通过后将进入人工审批，无需人工介入（第 2 次复检）：必需检查 “apps” 尚未上报或仍在运行",
+			want:   []string{"#666", "人工审批", "（第 2 次复检）：", "\n将于 2026-12-22 14:05:09 +08:00 自动查询状态，无需人工介入。", "必需检查"},
+		},
+		{
+			name:   "legacy baked clock",
+			detail: "正在等待 CI 检查完成，通过后将进入人工审批，无需人工介入（第 2 次，将于 2026-12-22 09:50:03 自动复检）：必需检查 “apps” 尚未上报或仍在运行",
+			want:   []string{"#666", "人工审批", "第 2 次", "自动复检", "必需检查", "2026-12-22 14:05:09 +08:00"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			it := Item{Issue: Issue{ID: "666"}, Status: "blocked", WaitKind: "checks", Detail: tc.detail, WaitNext: &next}
 			got := it.Reply()
-			for _, want := range []string{"#666", "人工审批", "第 2 次", "自动复检", "必需检查", "2026-12-22 14:05:09 +08:00"} {
+			for _, want := range tc.want {
 				if !strings.Contains(got, want) {
 					t.Fatalf("Reply() = %q, want it to carry %q", got, want)
+				}
+			}
+			for _, absent := range tc.absent {
+				if strings.Contains(got, absent) {
+					t.Fatalf("Reply() = %q, must not carry %q", got, absent)
 				}
 			}
 			if n := strings.Count(got, "正在等待 CI 检查完成"); n != 1 {
@@ -247,6 +274,8 @@ func TestSplitWaitHeadRejectsNonGeneratedShapes(t *testing.T) {
 		"旧诊断无需人工介入 (HTTP 503)",
 		"前缀。外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 2 次）：原因",
 		"外部服务暂时不可用，自动退避等待（第 x 次）：原因",
+		"正在等待 CI 检查完成，通过后自动合入，无需人工介入（已查询 x 次）：原因",
+		"正在等待 CI 检查完成，通过后自动合入，无需人工介入（已查询 2 次）原因",
 	} {
 		if _, _, ok := splitWaitHead(detail); ok {
 			t.Fatalf("splitWaitHead(%q) must not recognize a head", detail)
@@ -256,7 +285,10 @@ func TestSplitWaitHeadRejectsNonGeneratedShapes(t *testing.T) {
 		"外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 2 次）：原因",
 		"外部服务暂时不可用，自动退避等待（第 2 次，将于 2026-12-22 06:05:09 自动重试，无需人工介入）：原因",
 		"外部服务暂时不可用，自动退避等待（第 1 次），无需人工介入：原因",
+		"正在等待 CI 检查完成，通过后自动合入，无需人工介入（已查询 3 次）：必需检查尚未上报",
 		"正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 3 次复检）：必需检查尚未上报",
+		"正在等待 CI 检查完成，通过后将进入人工审批，无需人工介入（已查询 2 次）：必需检查尚未上报",
+		"正在等待 CI 检查完成，通过后将进入人工审批，无需人工介入（第 2 次复检）：必需检查尚未上报",
 		"外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 2 次）：",
 		"正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 3 次，将于 2026-12-22 06:05:09 自动复检）：必需检查尚未上报",
 	} {

@@ -24,6 +24,8 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
 
+var errLeaseExpired = errors.New("execution lease expired")
+
 const heartbeatGrace = 50 * time.Second
 
 var ErrRevoked = errors.New("server revoked execution claim")
@@ -45,6 +47,9 @@ func (e *serverFailure) LogValue() slog.Value {
 }
 
 type Client struct {
+	runnerID                string
+	runnerName              string
+	storageAt               time.Time // advanced only by the serial storage reporter
 	server, token, key, dir string
 	http                    *http.Client
 	logs                    sync.Mutex
@@ -70,6 +75,13 @@ func (c *Client) post(ctx context.Context, op string, in, out any) error {
 	return c.send(ctx, op, in, out, true)
 }
 
+// opName strips an operation's query suffix so retry and timeout
+// classification sees the route, not its parameters.
+func opName(op string) string {
+	name, _, _ := strings.Cut(op, "?")
+	return name
+}
+
 // canRetry permits retries only for transport-level EOF/reset/refused/broken-pipe
 // errors that match a retry-safe operation class: reads, claim renewal, and
 // the event write (deduplicated by its request ID). A dial failure retries
@@ -88,7 +100,7 @@ func canRetry(op string, err error) bool {
 	if errors.As(err, &opErr) && opErr.Op == "dial" {
 		return true // connection never established: nothing was written
 	}
-	switch op {
+	switch opName(op) {
 	case "base", "feedback", "comments", "issue", "tick", "event", "board":
 		return true // reads, claim renewal, and dedup-ID-guarded writes
 	}
@@ -107,13 +119,27 @@ func (c *Client) send(ctx context.Context, op string, in, out any, wait bool) er
 	// admitting us; once admitted, doOnce applies its own full 31-min timeout.
 	deadline := time.Now().Add(31 * time.Minute)
 	lastContact := time.Now()
-	if op == "tick" {
+	if opName(op) == "tick" {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, heartbeatGrace)
 		defer cancel()
 	}
+	recovered := false
 	for delay := 100 * time.Millisecond; ; delay = min(delay*2, time.Second) {
 		err = c.doOnce(ctx, op, data, out)
+		if err == errLeaseExpired {
+			// A project request may wake before the heartbeat goroutine.
+			// The Server explicitly refused it before executing it, so it
+			// is safe to repeat the exact payload after a successful tick.
+			if recovered || opName(op) == "tick" {
+				return ErrRevoked
+			}
+			if err := c.tick(ctx); err != nil {
+				return err
+			}
+			recovered = true
+			continue
+		}
 		if err == nil || err == ErrRevoked || err == p.ErrIssueUnavailable {
 			return err
 		}
@@ -150,6 +176,12 @@ func (c *Client) send(ctx context.Context, op string, in, out any, wait bool) er
 	}
 }
 
+// setRunner is called before publishing the client to its goroutines.
+func (c *Client) setRunner(cfg Config) {
+	c.runnerID = RunnerID(cfg.Runtime)
+	c.runnerName = p.RunnerName(cfg.Name, c.token, c.key)
+}
+
 func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any) error {
 	restricted := op == p.ClaimQueue || op == p.ClaimWork
 	claim := op == p.ClaimAny || restricted
@@ -157,7 +189,7 @@ func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any) er
 	switch {
 	case claim:
 		timeout = 120 * time.Second
-	case op == "result":
+	case opName(op) == "result":
 		timeout = 31 * time.Minute
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
@@ -169,12 +201,19 @@ func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any) er
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("X-ClickVibe-Claim", c.key)
+	if c.runnerID != "" && (claim || opName(op) == "tick") {
+		req.Header.Set("X-ClickVibe-Runner-ID", c.runnerID)
+		req.Header.Set("X-ClickVibe-Runner-Name", c.runnerName)
+	}
 	resp, e := c.http.Do(req)
 	if e != nil {
 		return e
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == 409 {
+		if c.runnerID != "" && resp.Header.Get("X-ClickVibe-Lease-Expired") == "1" {
+			return errLeaseExpired
+		}
 		return ErrRevoked
 	}
 	if op == "issue" && resp.StatusCode == http.StatusNotFound {
@@ -249,6 +288,36 @@ func (c *Client) teamSnapshot() (snap *p.TeamSnapshot) {
 // any Server — old or new — decodes it unchanged.
 func (c *Client) tick(ctx context.Context) error {
 	return c.post(ctx, "tick", c.teamSnapshot(), nil)
+}
+
+// SyncSnapshot performs one lease renewal carrying an explicit snapshot,
+// outside the 12-second tick loop. The team calls it at member-registration
+// points, before any session of the registered members starts, so the
+// Server's board identity binding is established before a member can act;
+// the caller supplies the sample so a busy team lock can never silently
+// yield no roster at exactly the point where the binding must exist. Unlike
+// the best-effort periodic tick it never degrades to a plain renewal: a nil
+// sample, absent member list, or oversized body is an error, because a
+// renewal without the roster would leave the binding unestablished.
+func (c *Client) SyncSnapshot(ctx context.Context, get func() *p.TeamSnapshot) error {
+	var snap *p.TeamSnapshot
+	if get != nil {
+		snap = get()
+	}
+	if snap == nil {
+		return errors.New("team snapshot unavailable")
+	}
+	if len(snap.Members) == 0 {
+		return errors.New("team snapshot has no members")
+	}
+	b, err := json.Marshal(snap)
+	if err != nil {
+		return fmt.Errorf("encode team snapshot: %w", err)
+	}
+	if len(b) > p.MaxSnapshotBytes {
+		return errors.New("team snapshot exceeds size bound")
+	}
+	return c.post(ctx, "tick?bind=1", snap, nil)
 }
 
 func (c *Client) Base(ctx context.Context) (string, error) {

@@ -274,11 +274,12 @@ func TestResetUnitTwoApprovalsOneResetBlocksThenIndependentOverturn(t *testing.T
 	// Each worker runs its own fake script — its own counter, its own stdin
 	// files, its own line list — so the concurrent w2 and w3 sessions can
 	// never consume each other's calls, and the Lead's cv_talk to the idle w
-	// spends only w's own second line, which makes no tool call at all: a
-	// discussion reply never delivers.
+	// spends only w's own second line, which answers the Lead's question
+	// through cv_talk instead of silence: silence must not count as an
+	// explicit reply and adopt the old zero-commit result.
 	worker := fakeModelIn(t, bin, "w", `echo x > f.txt`, []string{
 		`{"name":"cv_done","arguments":{"summary":"did it"}}`,
-		``,
+		`{"name":"cv_talk","arguments":{"to":"lead","message":"keep the retry rule in one place"}}`,
 	})
 	w2 := fakeModelIn(t, bin, "w2", `grep -q shared f.txt || echo shared-layer >> f.txt`, []string{
 		`{"name":"cv_done","arguments":{"summary":"rework done"}}`,

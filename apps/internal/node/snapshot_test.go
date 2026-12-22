@@ -196,3 +196,43 @@ func TestTickEncodingFailureStillRenews(t *testing.T) {
 		t.Fatalf("invalid fallback body: %q", b)
 	}
 }
+
+// TestSyncSnapshotPushesExplicitSnapshot pins the synchronous binding push:
+// it renews the lease through the same tick route carrying the explicit
+// sample, and a nil sample is a loud error — the push happens exactly where
+// the board identity binding must exist, never as a silent plain renewal.
+func TestSyncSnapshotPushesExplicitSnapshot(t *testing.T) {
+	srv, bodies := tickBodies(t)
+	c := NewClient(srv.URL, "key", "claim", t.TempDir())
+	if err := c.SyncSnapshot(t.Context(), func() *p.TeamSnapshot {
+		return &p.TeamSnapshot{Members: []p.MemberSnapshot{{ID: "lead", Role: "lead", State: "running"}}}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var snap p.TeamSnapshot
+	if err := json.Unmarshal(readTick(t, bodies), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Members) != 1 || snap.Members[0].ID != "lead" || snap.Members[0].Role != "lead" {
+		t.Fatalf("explicit push sample: %+v", snap)
+	}
+	if err := c.SyncSnapshot(t.Context(), func() *p.TeamSnapshot { return nil }); err == nil {
+		t.Fatal("a nil sample must fail the push, not renew silently")
+	}
+	if err := c.SyncSnapshot(t.Context(), nil); err == nil {
+		t.Fatal("a nil sampler must fail the push, not renew silently")
+	}
+	if err := c.SyncSnapshot(t.Context(), func() *p.TeamSnapshot { return &p.TeamSnapshot{} }); err == nil {
+		t.Fatal("a snapshot without a member list must fail the push, not renew silently")
+	}
+	if err := c.SyncSnapshot(t.Context(), func() *p.TeamSnapshot {
+		return &p.TeamSnapshot{Members: []p.MemberSnapshot{{ID: strings.Repeat("a", p.MaxSnapshotBytes)}}}
+	}); err == nil {
+		t.Fatal("an oversized snapshot must fail the push, not degrade to a plain renewal")
+	}
+	select {
+	case b := <-bodies:
+		t.Fatalf("a failed explicit push must send nothing: %s", b)
+	default:
+	}
+}

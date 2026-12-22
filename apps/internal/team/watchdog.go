@@ -75,7 +75,8 @@ func (p *progressTracker) currentPGID() int {
 }
 
 // idle reports how long no event has arrived and whether a tool call is
-// currently in flight.
+// currently in flight. Keep both samples as local time.Now values so Sub
+// uses the monotonic clock, which stops during suspend on macOS and Linux.
 func (p *progressTracker) idle(now time.Time) (time.Duration, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

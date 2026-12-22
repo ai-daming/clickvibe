@@ -64,7 +64,7 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 		switch op {
 		case p.ClaimAny, p.ClaimQueue, p.ClaimWork:
 			var j p.Job
-			j, e = s.claim(ctx, op)
+			j, e = s.claim(context.WithValue(ctx, claimRunnerKey{}, requestRunner(r, log.secrets)), op)
 			if e == nil && j.Claim == "" {
 				w.WriteHeader(204)
 				return
@@ -112,13 +112,20 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 		case "tick":
 			// The renewal is the whole contract and happens first: any
 			// optional snapshot body is parsed best-effort afterwards and
-			// can never fail a tick the lease already answered.
-			if _, e = s.current(key, true); e == nil {
-				s.setSnapshot(key, r.Body, secret, password)
+			// can never fail a tick the lease already answered. The Runner's
+			// synchronous registration push (?bind=1) updates only the
+			// claim's member identity binding, never the displayed snapshot.
+			if e = s.tick(ctx, key, requestRunner(r, log.secrets)); e == nil {
+				if r.URL.Query().Get("bind") == "1" {
+					s.bindSnapshot(key, r.Body, secret, password)
+				} else {
+					s.setSnapshot(key, r.Body, secret, password)
+				}
 			}
 		case "heartbeat":
 			var v p.RunnerSnapshot
 			if e = decode(&v); e == nil {
+				v.Name = p.RunnerName(v.Name, log.secrets...)
 				e = s.heartbeat(v, secret, password)
 			}
 		case "storage":
@@ -159,6 +166,9 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			// retryable: a write whose outcome is unknown must reconcile by
 			// reading back, not by blind repetition.
 			if errors.Is(e, ErrStale) {
+				if errors.Is(e, errLeaseExpired) {
+					w.Header().Set("X-ClickVibe-Lease-Expired", "1")
+				}
 				http.Error(w, log.cause, http.StatusConflict)
 				return
 			}
@@ -257,3 +267,16 @@ func (s *Server) downloadArtifact(w http.ResponseWriter, r *http.Request) {
 // JSON POST /api/logs/artifact/pin behind this BasicAuth — the legacy
 // console keep route and its handler are removed, so no console POST can
 // bypass the connector's same-site guard.
+
+func requestRunner(r *http.Request, secrets []string) runnerIdentity {
+	id := r.Header.Get("X-ClickVibe-Runner-ID")
+	if !runnerIDPattern.MatchString(id) {
+		return runnerIdentity{}
+	}
+	for _, secret := range secrets {
+		if id == secret {
+			return runnerIdentity{}
+		}
+	}
+	return runnerIdentity{id: id, name: p.RunnerName(r.Header.Get("X-ClickVibe-Runner-Name"), secrets...)}
+}
