@@ -59,8 +59,47 @@ func tierWriteProof(t *testing.T, s *Server, dest string) {
 	if err := os.MkdirAll(s.tierDirPath(), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	b, _ := json.Marshal(tierBackupProof{Version: 1, OK: true, BackupDest: dest, Manifest: "manifest-1", VerifiedAt: s.now().UTC()})
-	if err := os.WriteFile(s.tierProofPath(), b, 0o600); err != nil {
+	// Build a manifest covering every local segment by its current bytes,
+	// and the content-addressed objects the gate re-verifies live.
+	segDir := s.segDir("demo", "opaque")
+	ents, err := os.ReadDir(segDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type mEntry struct {
+		Path   string `json:"path"`
+		Digest string `json:"digest"`
+		Size   int64  `json:"size"`
+	}
+	var entries []mEntry
+	for _, e := range ents {
+		if !strings.HasSuffix(e.Name(), ".json.zst") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(segDir, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		digest := hex.EncodeToString(sha256Sum(b))
+		obj := filepath.Join(dest, "objects", digest[:2], digest)
+		if err := os.MkdirAll(filepath.Dir(obj), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(obj, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		entries = append(entries, mEntry{Path: e.Name(), Digest: digest, Size: int64(len(b))})
+	}
+	mb, _ := json.Marshal(map[string]any{"entries": entries})
+	if err := os.MkdirAll(filepath.Join(dest, "manifests"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dest, "manifests", "manifest-1.json"), mb, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := json.Marshal(tierBackupProof{Version: 1, OK: true, BackupDest: dest, Manifest: "manifest-1",
+		VerifiedAt: s.now().UTC(), SourceDataDir: s.root, ManifestEntriesSHA256: hex.EncodeToString(sha256Sum(mb))})
+	if err := os.WriteFile(s.tierProofPath(), p, 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -215,6 +254,50 @@ func TestTierReleaseFailClosedAndRetrieve(t *testing.T) {
 	if _, err := s.TierReleaseIssue("demo", "opaque"); err == nil || !strings.Contains(err.Error(), reasonSameDest) {
 		t.Fatalf("release with same-destination proof: %v", err)
 	}
+	// Proof bound to another data_dir: fail closed even though the
+	// manifest itself would verify.
+	tierWriteProof(t, s, other)
+	var bad tierBackupProof
+	b, _ := os.ReadFile(s.tierProofPath())
+	json.Unmarshal(b, &bad)
+	bad.SourceDataDir = filepath.Join(other, "elsewhere")
+	bb, _ := json.Marshal(bad)
+	os.WriteFile(s.tierProofPath(), bb, 0o600)
+	if _, err := s.TierReleaseIssue("demo", "opaque"); err == nil || !strings.Contains(err.Error(), reasonProofSourceMismatch) {
+		t.Fatalf("release with foreign data_dir proof: %v", err)
+	}
+	// Manifest swapped under the proof: digest binding fails closed.
+	tierWriteProof(t, s, other)
+	os.WriteFile(filepath.Join(other, "manifests", "manifest-1.json"), []byte("{\"entries\":[]}"), 0o600)
+	if _, err := s.TierReleaseIssue("demo", "opaque"); err == nil || !strings.Contains(err.Error(), reasonProofDigestMismatch) {
+		t.Fatalf("release with swapped manifest: %v", err)
+	}
+	// A segment whose local bytes no longer match the proven manifest
+	// (rewritten/recompressed after the backup) is never released.
+	tierWriteProof(t, s, other)
+	victim := seg(names[0])
+	orig, _ := os.ReadFile(victim)
+	os.WriteFile(victim, append([]byte("x"), orig...), 0o600)
+	if _, err := s.TierReleaseIssue("demo", "opaque"); err == nil || !strings.Contains(err.Error(), reasonProofSegmentUncovered) {
+		t.Fatalf("release passed with uncovered segment bytes: %v", err)
+	}
+	if _, err := os.Stat(victim); err != nil {
+		t.Fatalf("uncovered segment deleted: %v", err)
+	}
+	// Restore the exact bytes via the verified tier copy, then corrupt
+	// every backup object: release must fail closed.
+	if _, err := s.TierRetrieve("demo", "opaque", names[0]); err != nil {
+		t.Fatal(err)
+	}
+	filepath.Walk(filepath.Join(other, "objects"), func(p string, info os.FileInfo, err error) error {
+		if err == nil && info.Mode().IsRegular() {
+			os.WriteFile(p, []byte("junk"), 0o600)
+		}
+		return nil
+	})
+	if _, err := s.TierReleaseIssue("demo", "opaque"); err == nil || !strings.Contains(err.Error(), reasonProofObjectUnverified) {
+		t.Fatalf("release with corrupt backup objects: %v", err)
+	}
 	for _, n := range names {
 		if _, err := os.Stat(seg(n)); err != nil {
 			t.Fatalf("fail-closed release deleted %s", n)
@@ -267,9 +350,9 @@ func TestTierReleaseFailClosedAndRetrieve(t *testing.T) {
 	}
 
 	// A corrupt destination copy is a loud failure, not silent success.
-	victim := names[0]
-	os.Remove(seg(victim))
-	os.WriteFile(filepath.Join(dd, victim), []byte("corrupt"), 0o600)
+	v2 := names[0]
+	os.Remove(seg(v2))
+	os.WriteFile(filepath.Join(dd, v2), []byte("corrupt"), 0o600)
 	if _, _, err := loadArchive(pack); err == nil {
 		t.Fatal("corrupt destination copy read as success")
 	}
