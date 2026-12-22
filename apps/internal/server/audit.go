@@ -93,49 +93,79 @@ func normalizeAudit(a *p.Audit) *p.Audit {
 	return out
 }
 
+// errAuditConflict is the same-ID different-fact refusal shared by the
+// online record and the issue archive. It is permanent: preserving the
+// second fact for replay cannot resolve it.
+var errAuditConflict = errors.New("event ID conflict")
+
 // RecordAudit is the optional protocol.AuditRecorder capability channels
 // use. It records only local archive facts, never performs an external
-// write, and is idempotent on Event.ID.
+// write, and is idempotent on Event.ID. A nil error means archived; a
+// preserved-pending or unpreserved fact is reported as a bounded error.
 func (s *Server) RecordAudit(ctx context.Context, e p.Event) error {
-	if err := ctx.Err(); err != nil {
-		return err
+	res := s.PreserveAudit(ctx, e)
+	switch res.Outcome {
+	case p.AuditArchived:
+		return nil
+	case p.AuditPreservedPending:
+		return errors.New("审计已保全待补: " + res.Diagnostic)
+	default:
+		return errors.New("审计未能保全: " + res.Diagnostic)
 	}
-	return s.recordAudit(e)
 }
 
-// recordAudit persists one trusted internal audit event. Scoped events
-// live in the issue's existing event directory at the top level so the
-// normal query/archive/pack lifecycle covers them; unrouted events (no
-// project/issue, or project only) live in the separate auditlog root and
-// are visible only to non-issue-scoped queries — no project or issue is
-// ever inferred for them. The caller must not hold s.archive.
-func (s *Server) recordAudit(e p.Event) error {
+// prepareAudit validates and canonicalizes one trusted internal audit
+// event without touching storage: scope, redaction, derived ID and time
+// are fixed once so a preserved copy replays as exactly the same fact.
+func (s *Server) prepareAudit(e p.Event) (p.Event, error) {
 	e.ArchivePhase = ""
 	e.ArtifactStatus = ""
 	e.ArtifactPinned = false
 	e.Audit = normalizeAudit(e.Audit)
 	if e.Issue != "" && e.Project == "" {
-		return errors.New("audit event issue without project")
+		return e, errors.New("audit event issue without project")
 	}
 	if e.Project != "" {
 		if _, ok := s.projects[e.Project]; !ok {
-			return errors.New("unknown project")
+			return e, errors.New("unknown project")
 		}
 	}
 	if e.Kind == "" {
-		return errors.New("missing audit event kind")
+		return e, errors.New("missing audit event kind")
 	}
 	if e.ID == "" {
 		e.ID = hash("audit", e.Project, e.Issue, eventFingerprint(e))
 	}
 	if !validAuditID(e.ID) {
-		return errors.New("invalid audit event ID")
+		return e, errors.New("invalid audit event ID")
 	}
 	if e.Time == "" {
 		e.Time = s.now().UTC().Format(time.RFC3339Nano)
 	} else {
 		e.Time = utcEventTime(e.Time)
 	}
+	return e, nil
+}
+
+// recordAudit persists one trusted internal audit event into the
+// authoritative archive. Scoped events live in the issue's existing event
+// directory at the top level so the normal query/archive/pack lifecycle
+// covers them; unrouted events (no project/issue, or project only) live in
+// the separate auditlog root and are visible only to non-issue-scoped
+// queries — no project or issue is ever inferred for them. The caller must
+// not hold s.archive.
+func (s *Server) recordAudit(e p.Event) error {
+	prepared, err := s.prepareAudit(e)
+	if err != nil {
+		return err
+	}
+	return s.writeAudit(prepared)
+}
+
+// writeAudit writes one already-canonical audit event into the
+// authoritative archive with the existing replay/dedupe/conflict
+// semantics. The caller must not hold s.archive.
+func (s *Server) writeAudit(e p.Event) error {
 	scoped := e.Project != "" && e.Issue != ""
 	dir := s.auditLogDir()
 	if scoped {
@@ -155,7 +185,7 @@ func (s *Server) recordAudit(e p.Event) error {
 		if sameAuditEvent(old, e) {
 			return nil
 		}
-		return errors.New("event ID conflict")
+		return errAuditConflict
 	} else if !os.IsNotExist(err) {
 		return err
 	}
