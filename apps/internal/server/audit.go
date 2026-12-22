@@ -164,7 +164,15 @@ func (s *Server) recordAudit(e p.Event) error {
 			return nil
 		}
 	}
-	return s.atomicWrite(path, e)
+	if err := s.atomicWrite(path, e); err != nil {
+		return err
+	}
+	source := "online"
+	if !scoped {
+		source = "auditlog"
+	}
+	s.indexOnlineEvent(e, source, filepath.Base(path))
+	return nil
 }
 
 // sameAuditEvent compares the authored facts (never the server-filled time)
