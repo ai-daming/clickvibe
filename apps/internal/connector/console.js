@@ -39,7 +39,14 @@ function stallLine(it) {
      一样能看到下次重试/复检时刻（浏览器本地时区）。 */
   var d = String((it && it.detail) || '').replace(/\s+/g, ' ').trim();
   var t = waitNextText(it);
-  if (t) d = (d ? d + '；' : '') + waitNextLabel(it) + '：' + t;
+  if (t) {
+    /* 先算出重试/复检时间后缀，再为它在 160 字符的既有展示上限内预留
+       整段空间：超长诊断截短 detail 换取完整后缀，使列表卡片与依赖图
+       与详情页一样始终能看到下次重试/复检时刻（浏览器本地时区）。 */
+    var suffix = (d ? '；' : '') + waitNextLabel(it) + '：' + t;
+    if (d.length + suffix.length > 160) d = d.slice(0, 160 - suffix.length - 1) + '…';
+    return d + suffix;
+  }
   if (d) return d.length > 160 ? d.slice(0, 160) + '…' : d;
   return STALL_PLACEHOLDER[s] || '';
 }

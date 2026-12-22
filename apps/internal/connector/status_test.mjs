@@ -819,6 +819,13 @@ if (process.env.CV_TZ_PROBE) {
   assert.ok(!t.includes('06:05:09'), 'UTC clock must not leak: ' + t);
   const line = CV.stallLine(it);
   assert.ok(line.includes('下次重试：2026/12/22 14:05:09'), 'stall line renders the next retry in the client tz: ' + line);
+  // 长诊断：供应商专用的超长英文报错截短 detail，但完整保留本地时间后缀。
+  const longDiag = '外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 2 次）：github list comments: gh: No server is currently available to service your request. Sorry about that. Please try resubmitting your request and contact us if the problem persists. (HTTP 503)';
+  const longIt = { ...it, detail: longDiag };
+  const longLine = CV.stallLine(longIt);
+  assert.ok(longLine.length <= 161, 'long diagnostic stays within the display bound: ' + longLine.length);
+  assert.ok(longLine.endsWith('下次重试：2026/12/22 14:05:09'), 'long diagnostic must not truncate the next-retry suffix: ' + longLine);
+  assert.ok(!longLine.includes('06:05:09'), 'UTC clock must not leak even with a long diagnostic: ' + longLine);
   console.log('probe-ok');
   process.exit(0);
 }
