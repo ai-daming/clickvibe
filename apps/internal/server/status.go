@@ -124,11 +124,20 @@ type teamView struct {
 	Snapshot   *p.TeamSnapshot `json:"snapshot,omitempty"`
 }
 
+type queueWaitView struct {
+	Kind   string    `json:"kind"`
+	Fault  bool      `json:"fault"`
+	Count  int       `json:"count"`
+	Next   time.Time `json:"next"`
+	Reason string    `json:"reason,omitempty"`
+}
+
 type queueEntryView struct {
-	Issue  string `json:"issue"`
-	Stage  string `json:"stage"`
-	Drifts int    `json:"drifts"`
-	Note   string `json:"note,omitempty"`
+	Issue  string         `json:"issue"`
+	Stage  string         `json:"stage"`
+	Drifts int            `json:"drifts"`
+	Note   string         `json:"note,omitempty"`
+	Wait   *queueWaitView `json:"wait,omitempty"`
 }
 
 type projectView struct {
@@ -211,6 +220,56 @@ func (s *Server) activeTeams(now time.Time) []teamView {
 	return out
 }
 
+// laneFixedNote returns the fixed display note of a known lane stage. The
+// original persisted stage is validated before any wait projection, so an
+// unknown stage still degrades the project even while a wait is armed.
+func laneFixedNote(stage string) (string, bool) {
+	switch stage {
+	case laneWait:
+		return "目标分支推进，等待按序重验", true
+	case laneVerify:
+		return "队列重验进行中", true
+	case laneChecks:
+		return "等待托管 CI 结果", true
+	case lanePublish:
+		return "正在按序合入", true
+	default:
+		return "", false
+	}
+}
+
+// waitReason bounds, collapses and redacts the persisted wait reason for the
+// read-only overview: the same single-line diagnostic budget as every other
+// echoed field, with raw 48-hex claim keys replaced before the generic
+// credential redaction runs. The stored record is never modified.
+func waitReason(reason string) string {
+	return p.Diagnostic(claimKeyPattern.ReplaceAllString(reason, "[redacted]"))
+}
+
+// queueWait projects a decision's armed wait only while it has not come due.
+// The copy carries the persisted facts (never a synthesized schedule), and the
+// reason is re-redacted and bounded at the read boundary. A due wait is left
+// to the delivery pass and is not exposed as an automatic wait here.
+func queueWait(d *decision, now time.Time) *queueWaitView {
+	if !waiting(d, now) {
+		return nil
+	}
+	w := d.Wait
+	return &queueWaitView{
+		Kind:   w.Kind,
+		Fault:  w.Fault,
+		Count:  w.Count,
+		Next:   w.Next,
+		Reason: waitReason(w.Reason),
+	}
+}
+
+// normalCIWait reports the one genuine hosted-CI wait: a checks-kind wait
+// armed from a pending CI verdict rather than a transient read failure.
+func normalCIWait(w *queueWaitView) bool {
+	return w != nil && w.Kind == "checks" && !w.Fault
+}
+
 // laneNote derives a slot's display note from the record's current facts.
 // The stage is validated first, so an unknown stage is refused even when an
 // external wait is armed; every known stage reports an armed wait ahead of
@@ -218,21 +277,15 @@ func (s *Server) activeTeams(now time.Time) []teamView {
 // slot's stored note is never echoed: it may carry older copy or
 // diagnostics. The second return reports whether the stage is known at all.
 func laneNote(d *decision, now time.Time) (string, bool) {
-	var fixed string
-	switch d.Lane.Stage {
-	case laneWait:
-		fixed = "目标分支推进，等待按序重验"
-	case laneVerify:
-		fixed = "队列重验进行中"
-	case laneChecks:
-		fixed = "等待托管 CI 结果"
-	case lanePublish:
-		fixed = "正在按序合入"
-	default:
+	fixed, ok := laneFixedNote(d.Lane.Stage)
+	if !ok {
 		return "", false
 	}
-	if waiting(d, now) {
-		return "等待外部重试", true
+	if w := queueWait(d, now); w != nil {
+		if normalCIWait(w) {
+			return "等待托管 CI 结果", true
+		}
+		return "等待外部故障自动重试", true
 	}
 	if d.Lane.Stage == laneWait && d.Delivery != nil {
 		return "等待前序候选", true
@@ -268,11 +321,21 @@ func (s *Server) projectViews(ctx context.Context, now time.Time) []projectView 
 					v.Queue = []queueEntryView{}
 					break
 				}
+				stage := lane[i].d.Lane.Stage
+				wait := queueWait(&lane[i].d, now)
+				// A genuine hosted-CI wait is a checks wait even on a
+				// slot persisted at another stage (e.g. publish): the
+				// read-only projection presents it as checks while the
+				// stored slot and write path stay untouched.
+				if normalCIWait(wait) {
+					stage = laneChecks
+				}
 				v.Queue = append(v.Queue, queueEntryView{
 					Issue:  issueRef(lane[i].id),
-					Stage:  lane[i].d.Lane.Stage,
+					Stage:  stage,
 					Drifts: lane[i].d.Drifts,
 					Note:   note,
+					Wait:   wait,
 				})
 			}
 		}
