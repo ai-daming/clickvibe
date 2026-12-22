@@ -46,6 +46,7 @@ func (s *Server) ExportLogs(ctx context.Context, q p.LogQuery) (p.LogExport, err
 		return p.LogExport{}, logIndexErr(err)
 	}
 	dirty := s.indexDirtyGaps(lq.Project, lq.Issue)
+	dirty = append(dirty, s.auditGapLogGaps(lq.Project, lq.Issue)...)
 	exp := p.LogExport{Events: []p.Event{}, Coverage: protocolCoverage(cov),
 		Complete: len(dirty) == 0, Incomplete: protocolGaps(dirty), Originals: []p.LogManifestOriginal{}}
 	if len(dirty) > 0 {
@@ -159,6 +160,7 @@ func (s *Server) ExportManifest(ctx context.Context, q p.LogQuery) (p.LogExportM
 		return p.LogExportManifest{}, logIndexErr(err)
 	}
 	dirty := s.indexDirtyGaps(lq.Project, lq.Issue)
+	dirty = append(dirty, s.auditGapLogGaps(lq.Project, lq.Issue)...)
 	page := p.LogPage{Events: []p.LogItem{}, Coverage: protocolCoverage(cov),
 		Complete: len(dirty) == 0, Incomplete: protocolGaps(dirty)}
 	if lq.Text != "" {

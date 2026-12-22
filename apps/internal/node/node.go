@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -48,10 +49,18 @@ type Config struct {
 	// are nil in production.
 	walkOverride     func(string, fs.WalkDirFunc) error
 	startOverride    func(int) (string, error)
+	removeOverride   func(string) error
 	journalPublisher p.ArtifactPublisher
 	diagnostics      *Client
 }
 type RunTeam func(context.Context, p.Job, p.Models, string, p.Sink, ...team.RunOption) (p.Result, error)
+
+func (c *Config) removeFunc() func(string) error {
+	if c.removeOverride != nil {
+		return c.removeOverride
+	}
+	return os.RemoveAll
+}
 
 func (c *Config) Validate() error {
 	if strings.TrimSpace(c.Name) == "" {
@@ -134,8 +143,14 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 		defer cancel()
 		faults.drain(attempt)
 	}()
-	// Every exit path stops the reporter with the runner itself.
+	// Every exit path stops the reporter with the runner itself, and
+	// waits out the goroutines Serve started beside the claim loop: a
+	// sweep or drain still running at return must not write into the
+	// runtime root afterwards — its fault record would land in a
+	// directory the caller may already be reclaiming.
+	var background sync.WaitGroup
 	beatCtx, stopBeats := context.WithCancel(ctx)
+	defer background.Wait()
 	defer stopBeats()
 	var active atomic.Int64
 	facts := newStorageFacts() // the sweep's failure facts, reported on their own route
@@ -152,7 +167,9 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 			// must not delay the next claim. One sweep at a time; the next
 			// tick re-reads whatever is left.
 			if sweeping.CompareAndSwap(false, true) {
+				background.Add(1)
 				go func() {
+					defer background.Done()
 					defer sweeping.Store(false)
 					// The sweep reports one structured round outcome: one
 					// failed round per failing sweep, whatever it held, the
@@ -164,7 +181,7 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 					// the consecutive count.
 					failed, lastFail, sRec := sweepRuntimeFacts(c, time.Now(), func(msg string) {
 						logger.Info("sweep", "detail", msg)
-					}, os.RemoveAll)
+					}, c.removeFunc())
 					tRec, trimFailed, trimFailMsg := trimGoBuildCacheFacts(c, time.Now(), func(msg string) {
 						logger.Info("gocache", "detail", msg)
 					})
@@ -210,7 +227,11 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 			if once {
 				runDrain()
 			} else {
-				go runDrain()
+				background.Add(1)
+				go func() {
+					defer background.Done()
+					runDrain()
+				}()
 			}
 		}
 		n, e := activeCount(c.Runtime)

@@ -158,10 +158,11 @@ type projectView struct {
 }
 
 type statusView struct {
-	Runners  []runnerView  `json:"runners"`
-	Teams    []teamView    `json:"teams"`
-	Projects []projectView `json:"projects"`
-	Channels p.Channels    `json:"channels"`
+	Runners           []runnerView              `json:"runners"`
+	Teams             []teamView                `json:"teams"`
+	Projects          []projectView             `json:"projects"`
+	Channels          p.Channels                `json:"channels"`
+	AuditPreservation p.AuditPreservationStatus `json:"audit_preservation"`
 }
 
 // runnerViews projects the registry: the copies happen inside the lock, the
@@ -376,10 +377,11 @@ func (s *Server) statusSnapshot(ctx context.Context, desk http.Handler) statusVi
 	}
 	now := s.now()
 	return statusView{
-		Runners:  s.runnerViews(now),
-		Teams:    s.activeTeams(now),
-		Projects: s.projectViews(ctx, now),
-		Channels: channels,
+		Runners:           s.runnerViews(now),
+		Teams:             s.activeTeams(now),
+		Projects:          s.projectViews(ctx, now),
+		Channels:          channels,
+		AuditPreservation: s.AuditPreservationStatus(ctx),
 	}
 }
 

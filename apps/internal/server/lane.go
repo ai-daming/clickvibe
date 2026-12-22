@@ -250,7 +250,10 @@ func receiptEntries(records map[string]decision) []receiptEntry {
 // enters the queue: the counter starts above every position the decision
 // records still hold, so the order extends instead of reordering across a
 // restart, and a returned candidate's fresh entry can never reuse its
-// expired number. Caller holds the project lock.
+// expired number. Called with the issue's keyed write authority held and
+// the project merge guard held (every position-entry path takes it), so
+// positions cannot be assigned concurrently for one issue or across
+// issues of one project.
 func (s *Server) laneEnsureSeq(ctx context.Context, pr p.Project, d *decision) error {
 	if d.Seq != 0 {
 		return nil
@@ -351,19 +354,43 @@ func (s *Server) queueCharge(ctx context.Context, pr p.Project, i p.Issue, d *de
 	return true, d.save(ctx, pr, i.ID)
 }
 
+// withMergeGuard runs fn while holding the project merge guard — the one
+// serialization of the shared merge lane and target branch. It is the
+// only acquisition form the lane helpers use: the keyLock is not
+// reentrant, so a caller that needs the guard deeper in the chain uses
+// the *Locked forms below instead of nesting.
+func (s *Server) withMergeGuard(ctx context.Context, project string, fn func() error) error {
+	ml := s.pl(project)
+	if err := ml.lockMerge(ctx); err != nil {
+		return err
+	}
+	defer ml.unlockMerge()
+	return fn()
+}
+
 // parkCandidate parks a reviewed candidate whose target moved past the
 // reviewed baseline before any publish: the candidate facts move into the
 // lane slot, no PR exists yet, and the position waits for its mechanical
 // re-verification turn. The sequence is assigned here — the moment the
-// candidate actually enters the queue.
+// candidate actually enters the queue. It takes the project merge guard
+// itself: two issues parking at once must leave with distinct sequences,
+// and a direct merge in flight must see either both positions or a
+// strictly larger maximum, never a tie.
 func (s *Server) parkCandidate(ctx context.Context, pr p.Project, i p.Issue, d *decision, j p.Job, r p.Result, feedbackDigest string, acceptCandidate func() error) error {
-	if err := s.laneEnsureSeq(ctx, pr, d); err != nil {
-		return err
-	}
 	if _, err := bindDeliveredSpec(d, digest(i), r); err != nil {
 		return err
 	}
 	if err := acceptCandidate(); err != nil {
+		return err
+	}
+	return s.withMergeGuard(ctx, pr.Name, func() error {
+		return s.parkCandidateLocked(ctx, pr, i, d, j, r, feedbackDigest)
+	})
+}
+
+// parkCandidateLocked records a verified task ref with the merge guard held.
+func (s *Server) parkCandidateLocked(ctx context.Context, pr p.Project, i p.Issue, d *decision, j p.Job, r p.Result, feedbackDigest string) error {
+	if err := s.laneEnsureSeq(ctx, pr, d); err != nil {
 		return err
 	}
 	d.resetQueueFailures()
@@ -392,7 +419,16 @@ func (s *Server) parkCandidate(ctx context.Context, pr p.Project, i p.Issue, d *
 // past the candidate's own baseline: the candidate must be re-verified, so
 // the facts move into the slot and the old failure streak ends. Waiting
 // for an older position alone leaves the delivery and streak intact.
+// Like parkCandidate, it takes the project merge guard itself; land's
+// guarded FIFO section calls parkDeliveryLocked.
 func (s *Server) parkDelivery(ctx context.Context, pr p.Project, i p.Issue, d *decision, note string, verifyNext bool) error {
+	return s.withMergeGuard(ctx, pr.Name, func() error {
+		return s.parkDeliveryLocked(ctx, pr, i, d, note, verifyNext)
+	})
+}
+
+// parkDeliveryLocked is parkDelivery with the merge guard already held.
+func (s *Server) parkDeliveryLocked(ctx context.Context, pr p.Project, i p.Issue, d *decision, note string, verifyNext bool) error {
 	if err := s.laneEnsureSeq(ctx, pr, d); err != nil {
 		return err
 	}

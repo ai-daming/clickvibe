@@ -253,7 +253,8 @@
   #sec-status h2 { margin:18px 0 10px; }
   #sec-status .grid { margin-top:8px;
     grid-template-columns:repeat(auto-fit,minmax(min(280px,100%),1fr)); }
-  #sec-status .runner, #sec-status .team, #sec-status .project {
+  #sec-status .runner, #sec-status .team, #sec-status .project,
+  #sec-status .audit-preservation {
     border:1px solid var(--line); border-radius:var(--radius); padding:12px;
     background:var(--card); min-width:0; }
   #sec-status .runner-grid { align-items:start; }

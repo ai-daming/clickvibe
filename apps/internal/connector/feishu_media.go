@@ -587,3 +587,87 @@ func mediaEnvelopeError(header http.Header, body []byte) bool {
 	}
 	return env.Code != nil && *env.Code != 0
 }
+
+// sendMediaOpenID uploads the original bytes and sends them privately to
+// the user's open_id (never into a group topic). Used only for explicit
+// owner archive retrieval (#641); failures carry the bounded phase cause.
+func (c *fsClient) sendMediaOpenID(ctx context.Context, openID, key, name, mimeType string, data []byte) error {
+	const phase = "feishu archive media"
+	if !validResourceSegment(openID) {
+		return failf(phase, "非法的 OPEN_ID")
+	}
+	if key == "" {
+		return failf(phase, "缺少去重标识")
+	}
+	if len(data) == 0 {
+		return failf(phase, "空的媒体内容")
+	}
+	if len(data) > fsMediaMaxBytes {
+		return failf(phase, "媒体超过大小限制")
+	}
+	name = fsSanitizeName(name)
+	if len(name) > 255 {
+		return failf(phase, "附件名超过长度限制")
+	}
+	if name == "" {
+		name = "file"
+	}
+	head := data
+	if len(head) > 512 {
+		head = head[:512]
+	}
+	sniffed := http.DetectContentType(head)
+	_, isImage := canonicalImageExt(sniffed)
+	tok, err := c.accessToken(ctx)
+	if err != nil {
+		return err
+	}
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	uploadPath := "/open-apis/im/v1/images"
+	field := "image"
+	keyField := "image_key"
+	if isImage {
+		if err := mw.WriteField("image_type", "message"); err != nil {
+			return failf(phase, "编码表单失败")
+		}
+	} else {
+		uploadPath = "/open-apis/im/v1/files"
+		field = "file"
+		keyField = "file_key"
+		if err := mw.WriteField("file_type", "stream"); err != nil {
+			return failf(phase, "编码表单失败")
+		}
+		if err := mw.WriteField("file_name", name); err != nil {
+			return failf(phase, "编码表单失败")
+		}
+	}
+	part, err := mw.CreateFormFile(field, name)
+	if err != nil {
+		return failf(phase, "编码表单失败")
+	}
+	if _, err := part.Write(data); err != nil {
+		return failf(phase, "编码表单失败")
+	}
+	if err := mw.Close(); err != nil {
+		return failf(phase, "编码表单失败")
+	}
+	uploadKey, err := c.fsUpload(ctx, tok, uploadPath, keyField, mw.FormDataContentType(), buf.Bytes())
+	if err != nil {
+		return err
+	}
+	msgType := "image"
+	if !isImage {
+		msgType = "file"
+	}
+	content, _ := json.Marshal(map[string]string{keyField: uploadKey})
+	payload, _ := json.Marshal(map[string]any{
+		"receive_id": openID,
+		"msg_type":   msgType,
+		"content":    string(content),
+		"uuid":       replyUUID(key),
+	})
+	_, err = c.send(ctx, phase, http.MethodPost,
+		"/open-apis/im/v1/messages?receive_id_type=open_id", payload)
+	return err
+}

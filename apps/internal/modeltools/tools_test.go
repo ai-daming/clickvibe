@@ -156,3 +156,84 @@ func TestClaudeAdvertiseErrors(t *testing.T) {
 	}
 	cleanup()
 }
+
+// Native tool notifications decode the CLI-visible report into the Tool
+// callback without losing raw args/result bytes, timing or named gaps; the
+// legacy command notification keeps its callback and the pending inbox
+// header still rides the response.
+func TestToolNotificationDecodingAndCallbacks(t *testing.T) {
+	var got ToolReport
+	toolCalls, commandCalls := 0, 0
+	h := Handler{
+		Tool: func(r ToolReport) bool {
+			toolCalls++
+			got = r
+			return true
+		},
+		Command: func(command, stage, output string) bool {
+			commandCalls++
+			if command != "go test ./..." || stage != "failed" || output != "timeout" {
+				t.Fatalf("legacy command callback wrong: %q %q %q", command, stage, output)
+			}
+			return true
+		},
+	}
+	body := `{"jsonrpc":"2.0","method":"notifications/clickvibe/tool","params":{"stage":"failed","tool":"bash","call_id":"c1","parent_call_id":"p0","source":"pi-extension","args":{"command":"go test ./...","timeout":30},"result":{"content":[{"type":"text","text":"boom"}],"isError":true},"is_error":true,"duration_ms":42,"duration_source":"cli","full_output":"complete output","full_output_error":"partial","gaps":["full output read failed"]}}`
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body)))
+	if rec.Code != http.StatusAccepted || rec.Header().Get("ClickVibe-Inbox") != "pending" {
+		t.Fatalf("tool notification status/header: %d %v", rec.Code, rec.Header())
+	}
+	if toolCalls != 1 || commandCalls != 0 {
+		t.Fatalf("tool callback count: tool=%d command=%d", toolCalls, commandCalls)
+	}
+	if got.Stage != "failed" || got.Tool != "bash" || got.CallID != "c1" || got.ParentCallID != "p0" || got.Source != "pi-extension" {
+		t.Fatalf("tool report fields: %+v", got)
+	}
+	if string(got.Args) != `{"command":"go test ./...","timeout":30}` || string(got.Result) != `{"content":[{"type":"text","text":"boom"}],"isError":true}` {
+		t.Fatalf("raw args/result not preserved: args=%s result=%s", got.Args, got.Result)
+	}
+	if got.IsError == nil || !*got.IsError || got.DurationMS == nil || *got.DurationMS != 42 || got.DurationSource != "cli" {
+		t.Fatalf("timing/error meta: %+v", got)
+	}
+	if got.FullOutput == nil || *got.FullOutput != "complete output" || got.FullOutputError != "partial" || len(got.Gaps) != 1 {
+		t.Fatalf("full output/gaps: %+v", got)
+	}
+
+	legacy := `{"jsonrpc":"2.0","method":"notifications/clickvibe/command","params":{"command":"go test ./...","stage":"failed","output":"timeout"}}`
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(legacy)))
+	if rec.Code != http.StatusAccepted || rec.Header().Get("ClickVibe-Inbox") != "pending" || commandCalls != 1 || toolCalls != 1 {
+		t.Fatalf("legacy notification: code=%d header=%v command=%d tool=%d", rec.Code, rec.Header(), commandCalls, toolCalls)
+	}
+
+	unknown := `{"jsonrpc":"2.0","method":"notifications/clickvibe/other","params":{}}`
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(unknown)))
+	if rec.Code != http.StatusAccepted || commandCalls != 1 || toolCalls != 1 {
+		t.Fatalf("unknown notification handled: %d %d %d", rec.Code, commandCalls, toolCalls)
+	}
+}
+
+// A multi-megabyte raw result is a normal tool report, not a rejected body:
+// the loopback endpoint's bound covers the CLI-visible output it carries.
+func TestToolNotificationAcceptsLargeRawResult(t *testing.T) {
+	long := strings.Repeat("x", 3<<20)
+	var got ToolReport
+	h := Handler{Tool: func(r ToolReport) bool { got = r; return false }}
+	body, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "method": "notifications/clickvibe/tool",
+		"params": map[string]any{
+			"stage": "completed", "tool": "bash", "call_id": "big", "source": "pi-extension",
+			"args": map[string]any{"command": "cat big"}, "result": map[string]any{"content": []map[string]any{{"type": "text", "text": long}}},
+		},
+	})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(string(body))))
+	if rec.Code != http.StatusAccepted || !strings.Contains(string(got.Result), long) {
+		t.Fatalf("large result rejected or truncated: code=%d result len=%d", rec.Code, len(got.Result))
+	}
+	if rec.Header().Get("ClickVibe-Inbox") != "" {
+		t.Fatal("returning false must not set the inbox hint")
+	}
+}

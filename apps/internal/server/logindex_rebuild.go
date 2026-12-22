@@ -280,6 +280,9 @@ func (s *Server) rebuildLogIndexData(ctx context.Context) error {
 		return err
 	}
 	// Swap atomically; remove stale sidecar journals from an old file.
+	// The cached inline-write handle points at the replaced inode, so it
+	// must be dropped with the old file (indexMu is held here).
+	s.dropLogIndexLocked()
 	_ = os.Remove(s.logIndexPath() + "-wal")
 	_ = os.Remove(s.logIndexPath() + "-shm")
 	if err = os.Rename(stage, s.logIndexPath()); err != nil {
