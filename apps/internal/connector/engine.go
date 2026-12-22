@@ -167,17 +167,29 @@ func (e *Engine) Talk(ctx context.Context, in TalkInput) (Turn, error) {
 // Caller holds e.mu. Membership in an Issue topic does not grant access
 // to the original proposer's conversation or their materials.
 func (e *Engine) topicBinding(chat, root, user string) *conversation {
-	if c := e.st.st.Convs[e.st.st.Feishu[chat+"\x00"+user]]; c != nil && c.Project == e.cfg.Feishu.Project && c.IssueID != "" {
+	if c := e.st.st.Convs[e.st.st.Feishu[chat+"\x00"+user]]; c != nil && e.fsBotMatch(c) && c.Project == e.cfg.Feishu.Project && c.IssueID != "" {
 		return c
 	}
 	if root != "" && strings.HasPrefix(user, fsIDPre+fsChatGrp+":") {
 		for _, owner := range e.st.st.Convs {
-			if owner.Kind == "feishu" && owner.Project == e.cfg.Feishu.Project && owner.Chat == chat && owner.Root == root && owner.IssueID != "" {
+			if owner.Kind == "feishu" && e.fsBotMatch(owner) && owner.Project == e.cfg.Feishu.Project && owner.Chat == chat && owner.Root == root && owner.IssueID != "" {
 				return owner
 			}
 		}
 	}
 	return nil
+}
+
+// fsBotMatch reports whether a Feishu conversation is routable by the
+// currently configured bot. Only a persisted, trusted attribution counts:
+// conversations of another app never match, and a conversation recorded
+// before bot attribution has no provable owner on file, so neither bot
+// configuration may answer, confirm or notify on it — both would otherwise
+// continue the same old session on a shared data directory. Such bindings
+// stay blocked; conversations with a recorded owner keep working across a
+// restart.
+func (e *Engine) fsBotMatch(c *conversation) bool {
+	return c.Kind == "feishu" && c.Bot == e.cfg.Feishu.AppID
 }
 
 // TalkByFeishu routes a Feishu message into the conversation bound to
@@ -421,11 +433,79 @@ func (e *Engine) itemOf(ctx context.Context, project, issueID string) (protocol.
 	return it, true, nil
 }
 
+// undeliveredMaterial reports the name of one draft-round attachment whose
+// confirmed delivery to the original Feishu topic is still missing; empty
+// means every part arrived. A missing fact blocks: a Feishu conversation
+// without any delivery ledger at all (a legacy one whose facts cannot be
+// backfilled) cannot prove a key attachment was delivered, so Confirm and
+// Reuse both stay closed on it; without key attachments the old behaviour
+// is unchanged. New Feishu conversations start with an empty non-nil
+// ledger, so the window before the first send, a failed write-back and a
+// restart all keep the attachments unconfirmed and the consent gate
+// closed. The check reads only the message that carries the draft version
+// itself.
+func undeliveredMaterial(c *conversation, version int) string {
+	if c.Kind != "feishu" {
+		return ""
+	}
+	for _, m := range c.Messages {
+		if m.DraftVersion != version {
+			continue
+		}
+		for _, a := range m.Attachments {
+			if a.ID != "" && (c.Delivery == nil || !c.Delivery[a.ID]) {
+				return a.Name
+			}
+		}
+	}
+	return ""
+}
+
+// SetDelivery records the per-part send result of one round's materials in
+// the original Feishu topic. Persisted before the caller reports anything
+// to the user, so a restart cannot lose the fact that consent still
+// awaits a missing attachment. Unknown conversations are rejected.
+func (e *Engine) SetDelivery(convID string, delivered map[string]bool) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	c := e.st.st.Convs[convID]
+	if c == nil {
+		return failStatus(404, "delivery", "会话不存在")
+	}
+	if c.Delivery == nil {
+		// A legacy conversation starts its ledger at its first write-back;
+		// from then on its facts are recorded like any newer conversation.
+		c.Delivery = map[string]bool{}
+	}
+	for id, ok := range delivered {
+		if id != "" {
+			c.Delivery[id] = ok
+		}
+	}
+	return e.st.save()
+}
+
 // ConversationByFeishu returns the conversation bound to (chat, sender).
 func (e *Engine) ConversationByFeishu(chat, user string) (*ConvView, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	id, ok := e.st.st.Feishu[chat+"\x00"+user]
+	if ok {
+		conv := e.st.st.Convs[id]
+		if conv != nil && conv.Kind == "feishu" && conv.Bot == e.cfg.Feishu.AppID && conv.User == user {
+			ok = true
+		} else {
+			ok = false
+		}
+	}
+	if !ok {
+		for _, conv := range e.st.st.Convs {
+			if conv.Kind == "feishu" && conv.Bot == e.cfg.Feishu.AppID && conv.User == user && conv.Chat == chat {
+				id, ok = conv.ID, true
+				break
+			}
+		}
+	}
 	if !ok {
 		return nil, false
 	}
@@ -520,9 +600,24 @@ func (e *Engine) acceptLocked(job *fsJob, eventIDs ...string) (bool, error) {
 		if e.cfg.Feishu.socketChat != "" && e.st.st.Feishu[job.Chat+"\x00"+job.Who] == "" {
 			started = e.st.newConversation("feishu", job.Who, job.Project, job.Chat)
 			started.Root = job.Root
+			started.Bot = e.cfg.Feishu.AppID
 		}
 	}
 	e.st.evict()
+	if len(e.st.st.Events) > maxEventRecords {
+		// The whole receipt table is inside the Feishu redelivery window;
+		// no receipt may be consumed for room. Refuse the event without
+		// consuming its dedup keys, so the transport retries and no
+		// redelivery can later replay a side effect.
+		e.st.st.Queue = prev
+		if started != nil {
+			e.st.dropConv(started.ID)
+		}
+		for _, k := range fresh {
+			delete(e.st.st.Events, k)
+		}
+		return false, failf("events", "回执表已满且均在重投递窗口内，暂不接受新事件")
+	}
 	if err := e.st.save(); err != nil {
 		e.st.st.Queue = prev
 		if started != nil {
@@ -590,16 +685,34 @@ func (e *Engine) lockedConversation(id, project, user, chat, root string) *conve
 		return conv
 	}
 	if chat != "" {
+		bot := e.cfg.Feishu.AppID
 		if id, ok := e.st.st.Feishu[chat+"\x00"+user]; ok {
 			conv := e.st.st.Convs[id]
-			if conv != nil && conv.Project == project {
+			if conv != nil && conv.Kind == "feishu" && conv.Bot == bot && conv.Project == project {
 				if root != "" && conv.Root == "" {
 					conv.Root = root
 				}
 				return conv
 			}
 		}
+		// The index slot may hold another bot's conversation for the same
+		// chat and user: look up this bot's own conversation directly, so
+		// alternating bot configurations neither cross into each other's
+		// sessions, drafts, confirms nor pending notifications.
+		for _, conv := range e.st.st.Convs {
+			if conv.Kind == "feishu" && conv.Bot == bot && conv.Project == project && conv.User == user && conv.Chat == chat {
+				if root != "" && conv.Root == "" {
+					conv.Root = root
+				}
+				return conv
+			}
+		}
+		// A conversation recorded before bot attribution has no provable
+		// owner: it is blocked from being continued, and a fresh message
+		// under the live bot opens a new conversation whose attribution is
+		// recorded — it never silently continues the unattributable session.
 		conv := e.st.newConversation("feishu", user, project, chat)
+		conv.Bot = bot
 		conv.Root = root
 		e.st.evict()
 		return conv
@@ -656,6 +769,9 @@ func (e *Engine) reuseLocked(ctx context.Context, user, convID string, version i
 	if conv == nil || conv.User != user {
 		return protocol.Item{}, failStatus(403, "reuse", "会话不存在或当前用户无权操作")
 	}
+	if conv.Kind == "feishu" && conv.Bot != e.cfg.Feishu.AppID {
+		return protocol.Item{}, failStatus(403, "reuse", "会话归属未经本 Bot 配置证明，禁止操作")
+	}
 	// Permission is checked first; only then is the archive validated and
 	// restored, so the draft versions are readable at all.
 	if err := e.st.restoreConv(conv); err != nil {
@@ -669,6 +785,9 @@ func (e *Engine) reuseLocked(ctx context.Context, user, convID string, version i
 	}
 	if d == nil || version != conv.Confirmable {
 		return protocol.Item{}, failStatus(409, "reuse", "草稿版本不存在或已过期")
+	}
+	if name := undeliveredMaterial(conv, version); name != "" {
+		return protocol.Item{}, failStatus(409, "reuse", "关键附件 %s 尚未确认送达原话题，暂不能视为同意；请核对附件后再选择", name)
 	}
 	if conv.IssueID != "" {
 		return protocol.Item{}, failStatus(409, "reuse", "会话已绑定 Issue #%s", conv.IssueID)
