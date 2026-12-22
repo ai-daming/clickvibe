@@ -82,7 +82,7 @@ func cmdBackup(args []string) error {
 	dest := fs.String("dest", "", "backup destination directory")
 	allowActive := fs.Bool("allow-active", false, "override the active-lease refusal (risks a torn snapshot)")
 	var fallbacks fallbackList
-	fs.Var(&fallbacks, "fallback", "independent backup destination consulted when the shared catalog cannot serve a released segment (repeatable)")
+	fs.Var(&fallbacks, "fallback", "independent backup or tier destination consulted when the primary destination cannot serve a released segment (content-addressed object or mirrored original layout; repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -93,8 +93,15 @@ func cmdBackup(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("backup %s complete: %d files, %d bytes covered, %d new objects (%d new bytes)\n",
+	fmt.Printf("backup %s complete: %d files, %d bytes covered, %d new objects (%d new bytes)",
 		m.ID, m.Stats.Files, m.Stats.Bytes, m.Stats.NewObjects, m.Stats.NewBytes)
+	if m.Stats.CatalogFiles > 0 {
+		fmt.Printf(", %d released segment(s) covered from verified catalog copies (%d bytes)", m.Stats.CatalogFiles, m.Stats.CatalogBytes)
+	}
+	if m.Stats.DroppedFiles > 0 {
+		fmt.Printf(", %d file(s) dropped as legitimately retired by the source lifecycle", m.Stats.DroppedFiles)
+	}
+	fmt.Println()
 	return nil
 }
 

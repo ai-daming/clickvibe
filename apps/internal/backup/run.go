@@ -95,36 +95,84 @@ func Run(dest string, configPath string, opts RunOptions) (*Manifest, error) {
 			m.Stats.NewBytes += e.info.Size()
 		}
 	}
-	// Segments the tiering side released after an independent-backup
-	// proof: the local copies are gone by design, so coverage comes from
-	// the shared catalog, never from the source.
-	const releasedPrefix = "data/tier/segments/"
-
-	if parent != nil {
-		present := make(map[string]bool, len(scan))
-		for _, e := range scan {
-			present[e.rel] = true
+	// Authoritative segment coverage comes from the source's own tier
+	// catalog, never from what a previous manifest happened to list.
+	catalog, err := readTierSegments(cfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
+	present := make(map[string]bool, len(scan))
+	for _, e := range scan {
+		present[e.rel] = true
+	}
+	// Segments the source no longer holds locally must still be covered
+	// by every snapshot: the catalog is the source of truth for which
+	// those are, so this holds on a first backup into an empty
+	// destination, after switching destinations, and when the parent
+	// manifest predates the release alike.
+	cover := make(map[string]Entry, len(catalog))
+	for key, seg := range catalog {
+		p := dataEntryPath(key)
+		if present[p] {
+			continue // the local copy is back; the scan already covers it
 		}
+		if !validDigest(seg.Digest) {
+			return nil, fmt.Errorf("%w: tier catalog records segment %s with a digest that is not a sha256", ErrIncompleteSnapshot, key)
+		}
+		if seg.Size < 0 {
+			return nil, fmt.Errorf("%w: tier catalog records segment %s with a negative size", ErrIncompleteSnapshot, key)
+		}
+		cover[p] = Entry{Path: p, Digest: seg.Digest, Size: seg.Size}
+	}
+	if parent != nil {
 		for _, pe := range parent.Entries {
 			if present[pe.Path] {
 				continue
 			}
-			if !strings.HasPrefix(pe.Path, releasedPrefix) {
-				return nil, fmt.Errorf("%w: %s was covered by manifest %s but is gone from the source and is not releasable segment content", ErrIncompleteSnapshot, pe.Path, parent.ID)
+			if _, ok := cover[pe.Path]; ok {
+				continue // already required (and sized) by the catalog
 			}
-			e, fromFallback, err := recoverReleased(store, opts.FallbackDests, pe)
-			if err != nil {
-				return nil, err
+			if isSegmentEntry(pe.Path) {
+				return nil, fmt.Errorf("%w: segment %s is gone from the source but the tier catalog records no release for it", ErrIncompleteSnapshot, pe.Path)
 			}
-			m.Entries = append(m.Entries, e)
-			m.Stats.Files++
-			m.Stats.Bytes += e.Size
-			m.Stats.CatalogFiles++
-			m.Stats.CatalogBytes += e.Size
-			if fromFallback {
-				m.Stats.NewObjects++
-				m.Stats.NewBytes += e.Size
-			}
+			// The issuearchive lifecycle legitimately retires files the
+			// source once held: online events are reclaimed after the
+			// verified archive carries them, artifacts are compressed and
+			// later expired behind tombstones, end marks are withdrawn
+			// when an issue reactivates. The source state is the truth,
+			// so the snapshot reflects it instead of failing forever;
+			// the deletion stays visible in the stats.
+			m.Stats.DroppedFiles++
+		}
+	}
+	// Carry the permission the parent recorded when it has one; a
+	// segment the source wrote itself uses the Server's segment mode.
+	const segmentMode = 0o600
+	parentModes := map[string]uint32{}
+	if parent != nil {
+		for _, pe := range parent.Entries {
+			parentModes[pe.Path] = pe.Mode
+		}
+	}
+	for _, p := range sortedKeys(cover) {
+		want := cover[p]
+		if mode, ok := parentModes[p]; ok && mode != 0 {
+			want.Mode = mode
+		} else {
+			want.Mode = segmentMode
+		}
+		e, fromFallback, err := recoverReleased(store, opts.FallbackDests, want)
+		if err != nil {
+			return nil, err
+		}
+		m.Entries = append(m.Entries, e)
+		m.Stats.Files++
+		m.Stats.Bytes += e.Size
+		m.Stats.CatalogFiles++
+		m.Stats.CatalogBytes += e.Size
+		if fromFallback {
+			m.Stats.NewObjects++
+			m.Stats.NewBytes += e.Size
 		}
 	}
 	// Parent-resolved entries are appended after the scan, so re-sort for
@@ -139,26 +187,70 @@ func Run(dest string, configPath string, opts RunOptions) (*Manifest, error) {
 }
 
 // recoverReleased covers one released segment from catalog copies. The
-// shared catalog (the destination itself) is authoritative: its object
-// must exist with the recorded size and still hash to the digest. Only
-// when it cannot serve the bytes is a fallback destination consulted,
-// and its object is reused only after the same verification, followed by
-// a digest-checked copy into the primary store. Nothing unverifiable is
-// ever written into a manifest.
+// primary destination (if it already holds the bytes, e.g. via the
+// parent snapshot) is authoritative; only when it cannot serve them is
+// a fallback destination consulted — probed both as a backup store
+// (content-addressed object) and as a tier destination (mirrored layout
+// under the segment's original path) — and its bytes are reused only
+// after digest verification, followed by a digest-checked copy into the
+// primary store. Nothing unverifiable is ever written into a manifest.
 func recoverReleased(store Store, fallbacks []string, want Entry) (Entry, bool, error) {
+	key := strings.TrimPrefix(want.Path, "data/")
 	if err := checkCatalogObject(store.Root, want); err == nil {
 		return want, false, nil
 	}
 	for _, fb := range fallbacks {
-		if err := checkCatalogObject(fb, want); err != nil {
+		// A fallback can serve the segment either as a content-addressed
+		// backup object or, in a tier destination's mirrored layout, at
+		// the segment's original path; both must verify before use.
+		src := ""
+		if checkCatalogObject(fb, want) == nil {
+			src = objectPath(fb, want.Digest)
+		} else if mirrored := filepath.Join(fb, filepath.FromSlash(key)); verifyMirroredObject(mirrored, want) == nil {
+			src = mirrored
+		}
+		if src == "" {
 			continue
 		}
-		if _, _, err := store.Put(objectPath(fb, want.Digest)); err != nil {
+		if _, _, err := store.Put(src); err != nil {
 			return Entry{}, false, fmt.Errorf("copy released segment %s from fallback %s: %w", want.Path, fb, err)
 		}
 		return want, true, nil
 	}
 	return Entry{}, false, fmt.Errorf("%w: released segment %s (%s) is not verifiable in the shared catalog nor in any fallback destination", ErrIncompleteSnapshot, want.Path, want.Digest)
+}
+
+// verifyMirroredObject checks a tier destination's mirrored copy: a
+// regular file of the recorded size at the segment's original path that
+// still hashes to the catalog digest.
+func verifyMirroredObject(p string, want Entry) error {
+	info, err := os.Stat(p)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() != want.Size {
+		return fmt.Errorf("mirrored copy %s for %s is not the recorded %d bytes", p, want.Path, want.Size)
+	}
+	return verifyFile(p, want.Digest)
+}
+
+// isSegmentEntry reports whether a manifest path is a history segment
+// under the Server's issuearchive layout
+// (data/issuearchive/<hash>/segments/<file>).
+func isSegmentEntry(path string) bool {
+	rest := strings.TrimPrefix(path, "data/")
+	parts := strings.Split(rest, "/")
+	return len(parts) == 4 && parts[0] == "issuearchive" && parts[2] == "segments" && parts[1] != "" && parts[3] != ""
+}
+
+// sortedKeys keeps catalog-driven coverage deterministic.
+func sortedKeys(m map[string]Entry) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // checkCatalogObject reports nil only when the object for e exists as a
@@ -198,22 +290,30 @@ func initDestination(dest string) error {
 	if !info.IsDir() {
 		return fmt.Errorf("destination %s is not a directory", dest)
 	}
+	// Decide emptiness before creating anything: creating the first
+	// layout directory would otherwise make the destination look
+	// non-empty and reject a pre-provisioned empty directory.
+	missing := []string{}
 	for _, d := range []string{objectsDir, manifestsDir} {
 		if _, err := os.Stat(filepath.Join(dest, d)); err != nil {
-			if os.IsNotExist(err) {
-				empty, e := dirEmpty(dest)
-				if e != nil {
-					return e
-				}
-				if !empty {
-					return errEmptyDestination
-				}
-				if err := os.MkdirAll(filepath.Join(dest, d), 0o755); err != nil {
-					return err
-				}
-				continue
+			if !os.IsNotExist(err) {
+				return err
 			}
-			return err
+			missing = append(missing, d)
+		}
+	}
+	if len(missing) > 0 {
+		empty, e := dirEmpty(dest)
+		if e != nil {
+			return e
+		}
+		if !empty {
+			return errEmptyDestination
+		}
+		for _, d := range missing {
+			if err := os.MkdirAll(filepath.Join(dest, d), 0o755); err != nil {
+				return err
+			}
 		}
 	}
 	return os.MkdirAll(filepath.Join(dest, tempDir), 0o755)
