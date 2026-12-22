@@ -37,6 +37,11 @@ type fixture struct {
 	loseEdit         bool
 	failGet          int
 	failGetAfterEdit bool
+	// Comment-gate injection: when gateIssue names an issue, Comment on it
+	// signals commentEntered and blocks until commentGate closes.
+	gateIssue      string
+	commentGate    chan struct{}
+	commentEntered chan struct{}
 }
 
 func (f *fixture) List(context.Context) ([]p.Issue, error) { return f.issues, nil }

@@ -1362,23 +1362,35 @@ func (s *Server) finishNotice(ctx context.Context, pr p.Project, i p.Issue, d *d
 	}
 	go func() {
 		<-all
-		s.clearFinishNotice(pr.Name, i.ID, notice, key, unmark)
+		// The clear carries its own bounded context: the goroutine outlives
+		// the delivery pass, so the pass's ctx no longer applies, and the
+		// lock wait, decision read and save must never hang forever on a
+		// contended issue lock or a wedged record write.
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		s.clearFinishNotice(ctx, pr.Name, i.ID, notice, key, unmark)
 	}()
 	return nil
 }
 
 // clearFinishNotice settles the owed identifier once the asynchronous channel
 // callbacks have returned: the notice is no longer only sitting in an in-memory
-// queue, so a crash from here replays nothing. It reads the current decision
-// under the project lock and clears only the exact identifier it observed, so
-// a concurrent state change is never overwritten.
-func (s *Server) clearFinishNotice(project, issue, notice, key string, unmark func()) {
+// queue, so a crash from here replays nothing. It runs under the issue-keyed
+// lock — other issues of the project keep writing independently, while legacy
+// project-lock holders still exclude it through the shared compatibility
+// gate. It reads the current decision and clears only the exact identifier it
+// observed, so a late callback from an older round never clears a newer
+// notice, and a concurrent state change is never overwritten. A canceled or
+// expired context releases the pending marker and leaves the owed identifier
+// armed for the next replay, never a half-written record.
+func (s *Server) clearFinishNotice(ctx context.Context, project, issue, notice, key string, unmark func()) {
 	defer unmark()
-	unlock := s.pl(project)
-	unlock.Lock()
-	defer unlock.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
+	unlock, err := s.lockIssue(ctx, project, issue)
+	if err != nil {
+		slog.Error("lock issue to clear finish notice", "project", project, "issue", issue, "err", Safe(err))
+		return
+	}
+	defer unlock()
 	pr := s.projects[project]
 	d, err := readDecision(ctx, pr, issue)
 	if err != nil {

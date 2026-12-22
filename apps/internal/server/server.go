@@ -862,7 +862,14 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if !ok {
 		return errors.New("unknown project")
 	}
-	unlock, e := s.lockIssueMerge(ctx, a.Project, a.Issue)
+	// Act holds only its issue's keyed lock under the project compatibility
+	// gate: waiting on a Host read or comment write for one issue never
+	// delays another issue's reply, spec or review. The project merge guard
+	// is taken separately around the boundaries that touch the shared merge
+	// lane, target branch or a delivery drive (land, recover, the decision
+	// save that persists a lane change, and the release), so these stay
+	// serialized against the delivery path and the legacy scheduler.
+	unlock, e := s.lockIssue(ctx, a.Project, a.Issue)
 	if e != nil {
 		return e
 	}
@@ -916,6 +923,11 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		if err := s.auditAction(a, "accepted", "", "恢复并核对未核实的交付写入"); err != nil {
 			return err
 		}
+		ml := s.pl(pr.Name)
+		if err := ml.lockMerge(ctx); err != nil {
+			return err
+		}
+		defer ml.unlockMerge()
 		return s.recover(ctx, pr, i, &d)
 	}
 	switch a.Action {
@@ -961,6 +973,15 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		// The human's own explicit gate decision: the approver just acted
 		// on the thread they read, so land runs without re-judging the
 		// comments for it.
+		// The merge guard covers the whole landing turn: the queue entry
+		// parkDelivery records and the lane position it reads must be judged
+		// and left behind under the same project-wide serialization the
+		// delivery path itself uses.
+		ml := s.pl(pr.Name)
+		if err := ml.lockMerge(ctx); err != nil {
+			return err
+		}
+		defer ml.unlockMerge()
 		if err := s.land(ctx, pr, i, &d, false); err != nil {
 			return err
 		}
@@ -1070,6 +1091,11 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 				if err := s.auditAction(a, "accepted", "", "恢复并重新核对托管 CI 门禁与候选新鲜度"); err != nil {
 					return err
 				}
+				ml := s.pl(pr.Name)
+				if err := ml.lockMerge(ctx); err != nil {
+					return err
+				}
+				defer ml.unlockMerge()
 				return s.recover(ctx, pr, i, &d)
 			}
 			d.Hold = "approval"
@@ -1105,6 +1131,16 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if e := s.auditAction(a, "accepted", "", manualDecisionEffect(a, &d)); e != nil {
 		return e
 	}
+	// The pause, cancel and withdrawal saves persist the lane change this
+	// decision made (a cleared position, a withdrawn round); the release
+	// hands the issue back. Both stay inside the merge guard: a lane
+	// composition or a target-branch step in flight must never observe the
+	// decision half-applied.
+	ml := s.pl(pr.Name)
+	if err := ml.lockMerge(ctx); err != nil {
+		return err
+	}
+	defer ml.unlockMerge()
 	if err := d.save(ctx, pr, i.ID); err != nil {
 		return err
 	}
