@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -33,6 +34,78 @@ func beatConfig(capacity, poll int) Config {
 }
 
 func readBody(r *http.Request) []byte { b, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20)); return b }
+
+// Serve's start-up drain parks mid-delivery, then the runner is stopped:
+// Serve may only return once the goroutines it started beside the claim
+// loop are out of the runtime root. A sweep that faults after Serve
+// returns spools its record into the runtime root, which races the caller
+// reclaiming that directory (CI: TempDir RemoveAll cleanup "directory
+// not empty"). So the first sweep reclaims a stale claim through a parked
+// removal, the runner is stopped while the sweep still sits in it, and
+// when Serve returns the sweep's fault record must already be on disk —
+// proving the join.
+func TestServeReturnsAfterItsBackgroundGoroutines(t *testing.T) {
+	cfg := beatConfig(1, 1)
+	cfg.Runtime = t.TempDir()
+	dead := filepath.Join(cfg.Runtime, strings.Repeat("ab", 24))
+	if e := os.Mkdir(dead, 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(filepath.Join(dead, "spool.lock"), nil, 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(filepath.Join(dead, "data.bin"), []byte("x"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	past := time.Now().Add(-3 * time.Hour)
+	if e := os.Chtimes(dead, past, past); e != nil {
+		t.Fatal(e)
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	fired := false
+	cfg.removeOverride = func(path string) error {
+		if !fired {
+			fired = true
+			close(started)
+		}
+		<-release
+		return errors.New("injected reclaim failure")
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/exec/claim/queue", func(w http.ResponseWriter, r *http.Request) { readBody(r); w.WriteHeader(204) })
+	for _, path := range []string{"/api/v1/exec/claim", "/api/v1/exec/claim/work"} {
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) { readBody(r); w.WriteHeader(204) })
+	}
+	mux.HandleFunc("/api/v1/exec/heartbeat", func(w http.ResponseWriter, r *http.Request) { readBody(r); w.Write([]byte("{}")) })
+	srv := httptest.NewTestServer(t, mux)
+	previous := http.DefaultTransport
+	http.DefaultTransport = srv.Client().Transport
+	defer func() { http.DefaultTransport = previous }()
+	cfg.Server = srv.URL
+	cancel, serveErr := serveNode(t, cfg)
+	defer cancel()
+	select {
+	case <-started: // the sweep is parked inside its reclaim
+	case <-time.After(3 * time.Second):
+		t.Fatal("the first sweep never reached the stale claim")
+	}
+	// Give Serve, without the join, the chance to return first: only after
+	// that grace does the parked reclaim produce its fault record.
+	go func() { time.Sleep(500 * time.Millisecond); close(release) }()
+	stopServe(t, cancel, serveErr)
+	leftover, e := os.ReadDir(cfg.Runtime)
+	if e != nil {
+		t.Fatal(e)
+	}
+	faulted := false
+	for _, ent := range leftover {
+		faulted = faulted || strings.HasPrefix(ent.Name(), "runner-fault-")
+	}
+	if !faulted {
+		t.Fatal("Serve returned before the sweep goroutine it started had finished in the runtime root")
+	}
+}
 
 func serveNode(t *testing.T, cfg Config) (context.CancelFunc, <-chan error) {
 	t.Helper()

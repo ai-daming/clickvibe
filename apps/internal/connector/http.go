@@ -379,10 +379,31 @@ func (h *Handler) items(w http.ResponseWriter, r *http.Request, _ string) {
 		writeErr(w, causef("desk", nil, err))
 		return
 	}
+	items = hideIgnoredItems(items)
 	if items == nil {
 		items = []protocol.Item{}
 	}
 	writeJSON(w, 200, map[string]any{"items": items})
+}
+
+// hideIgnoredItems keeps issues explicitly deferred with clickvibe:ignore
+// out of the Web Console's item list. The label data comes from the same
+// desk read; admission, detail routes and channels keep their own behavior.
+func hideIgnoredItems(items []protocol.Item) []protocol.Item {
+	visible := make([]protocol.Item, 0, len(items))
+	for _, it := range items {
+		ignored := false
+		for _, label := range it.Issue.Labels {
+			if strings.EqualFold(label, "clickvibe:ignore") {
+				ignored = true
+				break
+			}
+		}
+		if !ignored {
+			visible = append(visible, it)
+		}
+	}
+	return visible
 }
 
 func (h *Handler) conversations(w http.ResponseWriter, r *http.Request, user string) {
