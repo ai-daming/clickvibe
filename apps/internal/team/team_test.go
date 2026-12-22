@@ -126,6 +126,8 @@ echo 'I finished this turn.'
 }
 
 type memSink struct {
+	artifactRoot  string
+	artifactErr   error
 	repo          string
 	readBase      func() (string, error)
 	mu            sync.Mutex
@@ -137,18 +139,18 @@ type memSink struct {
 	specVersions  []string            // the issue digest each spec was recorded against, in order
 	proposals     []protocol.Proposal // recorded body proposals, in order
 	proposeErr    bool                // if true, Propose always fails
-	initialRounds []protocol.Review   // claim-time history the simulated Server already holds
-	reviewRounds  []protocol.Review   // formal rounds recorded while the run is live
 	calls         int
 	comments      []protocol.Comment                                   // posted comments, in order
 	onComment     func(c protocol.Comment) error                       // optional hook when the team posts a comment
 	onBoard       func(protocol.BoardRequest) ([]protocol.Post, error) // optional hook for board reads and posts
 	onRead        func(n int)                                          // optional hook on each Comments read
 	reads         int
-	readCalls     int   // every Comments read, counted
-	readCanceled  bool  // if true, Comments returns context.Canceled (simulates the channel going away after a question)
-	readErr       error // if set, Comments returns it (typed transient or plain)
-	readErrFrom   int   // if >0, readErr applies from this 1-based Comments read on; earlier reads succeed
+	readCalls     int               // every Comments read, counted
+	readCanceled  bool              // if true, Comments returns context.Canceled (simulates the channel going away after a question)
+	readErr       error             // if set, Comments returns it (typed transient or plain)
+	readErrFrom   int               // if >0, readErr applies from this 1-based Comments read on; earlier reads succeed
+	initialRounds []protocol.Review // claim-time history the simulated Server already holds
+	reviewRounds  []protocol.Review // formal rounds recorded while the run is live
 	// issue is served as the platform's current issue state; nil (the
 	// default) reports the state unavailable so runs without a fixture skip
 	// their version checks.

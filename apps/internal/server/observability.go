@@ -58,7 +58,7 @@ func (s *Server) observe(next http.Handler, secrets ...string) http.Handler {
 		}
 		if log.route == "/" {
 			switch r.URL.Path {
-			case "/api/logs/artifact", "/api/logs/review", "/api/logs/collaboration", "/api/events/stream", "/api/status":
+			case "/api/diagnostics", "/api/logs/artifact", "/api/logs/review", "/api/logs/collaboration", "/api/events/stream", "/api/status":
 				log.route = r.URL.Path
 			default:
 				log.route = "/api/"

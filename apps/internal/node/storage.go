@@ -556,7 +556,7 @@ func classifyClaimDetailed(cfg Config, dir string, now time.Time, grace time.Dur
 		return claimFacts{reason: "directory listing unreadable"}
 	}
 	for _, de := range inside {
-		if strings.HasPrefix(de.Name(), "pending-") && strings.HasSuffix(de.Name(), ".json") {
+		if pendingEntry(de.Name()) {
 			return claimFacts{reason: "unarchived pending events"}
 		}
 	}
@@ -796,6 +796,9 @@ func storageLoopWith(ctx context.Context, c *Client, cfg Config, facts *storageF
 		cancel()
 		if ctx.Err() != nil {
 			return
+		}
+		if c.reportFault != nil {
+			c.reportFault("storage report", err)
 		}
 		if err != nil {
 			if !logged {

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -47,21 +48,47 @@ func (c *Client) drain(ctx context.Context) error {
 			continue
 		}
 		dir := filepath.Join(c.dir, entry.Name())
-		pending, e := filepath.Glob(filepath.Join(filepath.Dir(dir), entry.Name(), "pending-*.json"))
-		if e != nil {
-			return e
-		}
-		if len(pending) == 0 {
+		inside, e := os.ReadDir(dir)
+		if errors.Is(e, os.ErrNotExist) {
 			continue
 		}
-		guard, e := Lock(filepath.Join(dir, "spool.lock"))
+		if e != nil {
+			failed = errors.Join(failed, e)
+			continue
+		}
+		pending, diagnostic, sent, locked := false, false, false, false
+		for _, file := range inside {
+			name := file.Name()
+			pending = pending || pendingEntry(name)
+			diagnostic = diagnostic || name == teamLogName || name == teamDiagnosticPending
+			sent = sent || name == teamDiagnosticSent
+			locked = locked || name == "spool.lock"
+		}
+		diagnostic = diagnostic && !sent && locked
+		if !pending && !diagnostic {
+			continue
+		}
+		guard, e := lockTask(filepath.Join(dir, "spool.lock"))
 		if errors.Is(e, syscall.EWOULDBLOCK) {
 			continue
 		}
 		if e != nil {
-			return e
+			failed = errors.Join(failed, e)
+			continue
 		}
-		e = NewClient(c.server, c.token, entry.Name(), dir).flush(ctx)
+		claim := NewClient(c.server, c.token, entry.Name(), dir)
+		claim.runnerID, claim.runnerName = c.runnerID, c.runnerName
+		if diagnostic {
+			attempt, cancel := context.WithTimeout(ctx, time.Second)
+			e = claim.sendTeamDiagnostic(attempt)
+			cancel()
+			failed = errors.Join(failed, claim.localFailure(e))
+		}
+		if pending {
+			e = claim.flush(ctx)
+		} else {
+			e = nil
+		}
 		guard.Close()
 		failed = errors.Join(failed, e)
 	}

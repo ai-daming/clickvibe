@@ -30,6 +30,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -78,8 +79,8 @@ func TestE2EJournalChild(t *testing.T) {
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/e2e-journal-637"
 	j.Digest = "d-e2e-journal-637"
-	j.ArtifactDir = os.Getenv("CV_E2E_STORE")
-	if j.ArtifactDir == "" {
+	sink.artifactRoot = os.Getenv("CV_E2E_STORE")
+	if sink.artifactRoot == "" {
 		t.Fatal("CV_E2E_STORE is required")
 	}
 	done := make(chan struct{})
@@ -147,6 +148,7 @@ printf 'FINAL codex turn\n'
 // archive-unavailable path, and its partial form exercises the replay-safe
 // ledger. Everything else mirrors memSink's defaults.
 type e2eFileSink struct {
+	artifactRoot       string
 	path               string
 	repo               string
 	failOriginalsAfter int
@@ -196,3 +198,10 @@ func (s *e2eFileSink) Spec(context.Context, string, string) error { return nil }
 func (s *e2eFileSink) Propose(context.Context, p.Proposal) error { return nil }
 
 func (s *e2eFileSink) Board(context.Context, p.BoardRequest) ([]p.Post, error) { return nil, nil }
+
+func (s *e2eFileSink) ArchiveArtifact(ctx context.Context, e p.Event, src io.Reader, known string) (string, error) {
+	return publishTestArtifact(s.artifactRoot, e, src, known, s.log)
+}
+func (s *e2eFileSink) FetchArtifact(context.Context, string, string, io.Writer) error {
+	return os.ErrNotExist
+}

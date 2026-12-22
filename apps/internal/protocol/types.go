@@ -254,15 +254,14 @@ const (
 )
 
 type Job struct {
-	ArtifactDir string  `json:"artifact_dir,omitempty"` // shared host, permanent issue outputs
-	PriorPR     PR      `json:"prior_pr"`               // read at claim, independent of the local candidate branch
-	Claim       string  `json:"claim"`
-	Project     Project `json:"project"`
-	Issue       Issue   `json:"issue"`
-	Branch      string  `json:"branch"`         // stable local submission branch
-	Base        string  `json:"base"`           // SHA
-	Head        string  `json:"head,omitempty"` // last saved SHA, may be empty
-	Digest      string  `json:"digest"`
+	PriorPR PR      `json:"prior_pr"` // read at claim, independent of the local candidate branch
+	Claim   string  `json:"claim"`
+	Project Project `json:"project"`
+	Issue   Issue   `json:"issue"`
+	Branch  string  `json:"branch"`         // stable local submission branch
+	Base    string  `json:"base"`           // SHA
+	Head    string  `json:"head,omitempty"` // last saved SHA, may be empty
+	Digest  string  `json:"digest"`
 	// Spec is the implementation plan recorded for the issue version Digest
 	// identifies. SpecDigest is the issue digest the plan was recorded
 	// against; a mismatch means the plan predates the current body and is

@@ -19,7 +19,7 @@ func journalTeam(t *testing.T) (*team, *memSink, string) {
 	sink := &memSink{}
 	dir := t.TempDir()
 	tm := &team{sink: sink, dir: dir, members: map[string]*member{"api": {id: "api", role: "worker"}}, session: "sess", inbox: map[string][]msg{}}
-	tm.job.ArtifactDir = t.TempDir()
+	sink.artifactRoot = t.TempDir()
 	return tm, sink, dir
 }
 
@@ -115,7 +115,7 @@ func TestJournalLaunchHandoffByteExact(t *testing.T) {
 	// Every recorded file is readable back from the original store
 	// byte-exact through its digest.
 	for _, en := range js.Files {
-		got, _ := readPublishedOriginal(t, tm.job.ArtifactDir, en.Digest)
+		got, _ := readPublishedOriginal(t, sink.artifactRoot, en.Digest)
 		if int64(len(got)) != en.Size {
 			t.Fatalf("%s: read back %d bytes, recorded %d", en.Rel, len(got), en.Size)
 		}
@@ -137,7 +137,7 @@ func TestJournalLaunchHandoffByteExact(t *testing.T) {
 	if nativeDigest == "" {
 		t.Fatalf("native file %s missing from summary", native)
 	}
-	if got, _ := readPublishedOriginal(t, tm.job.ArtifactDir, nativeDigest); string(got) != string(body) {
+	if got, _ := readPublishedOriginal(t, sink.artifactRoot, nativeDigest); string(got) != string(body) {
 		t.Fatal("native transcript not byte-exact")
 	}
 }
@@ -301,7 +301,7 @@ func TestJournalStaleOpenRecoveredAsInterrupted(t *testing.T) {
 	// The native fragment travels byte-exact, exactly once.
 	nativeDigest := ""
 	for _, en := range js.Files {
-		got, _ := readPublishedOriginal(t, tm.job.ArtifactDir, en.Digest)
+		got, _ := readPublishedOriginal(t, sink.artifactRoot, en.Digest)
 		if en.Rel == nativeSpoolPrefix+"/sessions/2026/rollout-1.jsonl" {
 			nativeDigest = en.Digest
 			if string(got) != string(body) {
@@ -371,36 +371,6 @@ func TestJournalActiveWriterNotTakenOver(t *testing.T) {
 	// The interrupted summary was never re-logged by the active launch.
 	if len(summary) != 2 {
 		t.Fatalf("unexpected summaries: %d", len(summary))
-	}
-}
-
-// Without a shared artifact store the handoff is honestly impossible: the
-// spool is marked ended (the sweep may reclaim), the summary event carries
-// the facts, and nothing pretends the bytes traveled.
-func TestJournalWithoutArtifactStoreSaysSo(t *testing.T) {
-	tm, sink, dir := journalTeam(t)
-	tm.job.ArtifactDir = ""
-	j := &durableJournal{t: tm}
-	rec := LaunchRecord{
-		Ident: ident(5, 1), Role: "worker", CLI: "pi", Model: "p/m",
-		Input: "prompt", FinalText: "done", Outcome: LaunchOK,
-		StartedAt: time.Now(), EndedAt: time.Now(),
-	}
-	j.Record(rec)
-	summary, originals := journalKinds(sink)
-	if len(summary) != 1 || originals != 0 {
-		t.Fatalf("no store must mean no originals: summaries=%d originals=%d", len(summary), originals)
-	}
-	var js protocol.JournalSummary
-	json.Unmarshal([]byte(summary[0].Text), &js)
-	if len(js.Files) == 0 {
-		t.Fatal("metadata file should still be recorded locally")
-	}
-	// The spool ended: the archived marker exists and the sweep's guard
-	// no longer sees the claim as holding native evidence.
-	sp := filepath.Join(dir, protocol.JournalRoot, dirName(rec.Ident))
-	if _, err := os.Stat(filepath.Join(sp, protocol.JournalArchivedName)); err != nil {
-		t.Fatalf("ended spool must carry its marker: %v", err)
 	}
 }
 
@@ -479,7 +449,7 @@ func TestJournalHandoffRefusalKeepsSpoolForSweep(t *testing.T) {
 	if err := os.WriteFile(blocked, []byte("not a directory"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	tm.job.ArtifactDir = blocked
+	sink.artifactRoot = blocked
 	j.Record(rec)
 	sp := filepath.Join(dir, protocol.JournalRoot, dirName(rec.Ident))
 	if _, err := os.Stat(sp); err != nil {
@@ -490,7 +460,7 @@ func TestJournalHandoffRefusalKeepsSpoolForSweep(t *testing.T) {
 	}
 	// The archival capacity recovers; the resumed run hands the same spool
 	// off exactly once.
-	tm.job.ArtifactDir = t.TempDir()
+	sink.artifactRoot = t.TempDir()
 	newDurableJournal(tm)
 	summary, originals := journalKinds(sink)
 	if len(summary) != 2 || originals != 5 { // meta + input + final + native file + evidence.json

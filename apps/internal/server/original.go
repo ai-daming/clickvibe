@@ -75,6 +75,13 @@ func (s *Server) verifyAndStageOriginal(adir string, m p.OriginalManifest) (*os.
 	if err != nil {
 		return nil, err
 	}
+	keep := false
+	defer func() {
+		if !keep {
+			_ = tmp.Close()
+			_ = os.Remove(tmp.Name())
+		}
+	}()
 	whole := sha256.New()
 	var covered int64
 	for _, seg := range m.Segments {
@@ -101,10 +108,10 @@ func (s *Server) verifyAndStageOriginal(adir string, m p.OriginalManifest) (*os.
 				tmp.Close()
 				return nil, fmt.Errorf("original segment %d does not decompress: %v", seg.Index, zerr)
 			}
-			n, err = io.Copy(io.MultiWriter(tmp, whole, h), z)
+			n, err = io.Copy(io.MultiWriter(tmp, whole, h), io.LimitReader(z, seg.Size+1))
 			z.Close()
 		} else {
-			n, err = io.Copy(io.MultiWriter(tmp, whole, h), f)
+			n, err = io.Copy(io.MultiWriter(tmp, whole, h), io.LimitReader(f, seg.Size+1))
 		}
 		f.Close()
 		if err != nil {
@@ -133,6 +140,7 @@ func (s *Server) verifyAndStageOriginal(adir string, m p.OriginalManifest) (*os.
 		tmp.Close()
 		return nil, err
 	}
+	keep = true
 	return tmp, nil
 }
 

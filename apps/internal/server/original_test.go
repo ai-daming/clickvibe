@@ -89,11 +89,11 @@ func TestOriginalCompressedMultiSegmentDownload(t *testing.T) {
 	t.Parallel()
 	s, _, _, _ := setup(t, false)
 	j, e := s.Claim(t.Context())
-	if e != nil || j.ArtifactDir == "" {
+	if e != nil {
 		t.Fatalf("missing shared archive %v", e)
 	}
 	data := strings.Repeat("segmented compressed original ", 300)
-	digest := stageCompressedOriginal(t, j.ArtifactDir, data, 1024)
+	digest := stageCompressedOriginal(t, s.artifactDir(j.Project.Name, j.Issue.ID), data, 1024)
 	ev := p.Event{ID: "ev-o2", Agent: "dev", Role: "worker", Kind: p.OriginalKind, To: digest, Text: p.OriginalRel(digest)}
 	if err := s.Log(t.Context(), j.Claim, ev); err != nil {
 		t.Fatal(err)
@@ -120,9 +120,9 @@ func TestOriginalBadSegmentNamesStageAndSegment(t *testing.T) {
 		t.Fatal(e)
 	}
 	data := strings.Repeat("multi segment body ", 400) // > 3 segments at 1024
-	digest := stageCompressedOriginal(t, j.ArtifactDir, data, 1024)
+	digest := stageCompressedOriginal(t, s.artifactDir(j.Project.Name, j.Issue.ID), data, 1024)
 	// Damage segment 2 of the package: the served failure names it.
-	seg := filepath.Join(j.ArtifactDir, p.OriginalsRoot, digest, p.OriginalSegmentFile(2))
+	seg := filepath.Join(s.artifactDir(j.Project.Name, j.Issue.ID), p.OriginalsRoot, digest, p.OriginalSegmentFile(2))
 	if err := os.WriteFile(seg, []byte("not a zstd stream"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -151,10 +151,10 @@ func TestOriginalPendingClearedOnlyAfterDurableArchive(t *testing.T) {
 		t.Fatal(e)
 	}
 	data := "pending original payload"
-	digest, _ := stageOriginal(t, j.ArtifactDir, data)
+	digest, _ := stageOriginal(t, s.artifactDir(j.Project.Name, j.Issue.ID), data)
 	rel := p.OriginalRel(digest)
-	flagA := filepath.Join(j.ArtifactDir, ".pending", p.ArtifactPendingName(digest, rel, "", "ev-p1"))
-	flagB := filepath.Join(j.ArtifactDir, ".pending", p.ArtifactPendingName(digest, rel, "", "ev-p2"))
+	flagA := filepath.Join(s.artifactDir(j.Project.Name, j.Issue.ID), ".pending", p.ArtifactPendingName(digest, rel, "", "ev-p1"))
+	flagB := filepath.Join(s.artifactDir(j.Project.Name, j.Issue.ID), ".pending", p.ArtifactPendingName(digest, rel, "", "ev-p2"))
 	if err := os.MkdirAll(filepath.Dir(flagA), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -202,11 +202,11 @@ func TestOriginalArchiveDedupeConflictDownload(t *testing.T) {
 	t.Parallel()
 	s, _, _, _ := setup(t, false)
 	j, e := s.Claim(t.Context())
-	if e != nil || j.ArtifactDir == "" {
+	if e != nil {
 		t.Fatalf("missing shared archive %v", e)
 	}
 	data := "large original\x00payload bytes"
-	digest, _ := stageOriginal(t, j.ArtifactDir, data)
+	digest, _ := stageOriginal(t, s.artifactDir(j.Project.Name, j.Issue.ID), data)
 
 	ev := p.Event{ID: "ev-o1", Agent: "dev", Role: "worker", Kind: p.OriginalKind, To: digest, Text: p.OriginalRel(digest)}
 	if err := s.Log(t.Context(), j.Claim, ev); err != nil {
@@ -259,7 +259,7 @@ func TestOriginalDownloadFailures(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	digest, _ := stageOriginal(t, j.ArtifactDir, "real bytes")
+	digest, _ := stageOriginal(t, s.artifactDir(j.Project.Name, j.Issue.ID), "real bytes")
 	h := s.Handler("runner", "admin", "secret", http.NotFoundHandler())
 	get := func(d string) *httptest.ResponseRecorder {
 		q := url.Values{"project": {j.Project.Name}, "issue": {j.Issue.ID}, "digest": {d}}
@@ -270,7 +270,7 @@ func TestOriginalDownloadFailures(t *testing.T) {
 		return w
 	}
 	// A damaged segment is a distinct failure, never a partial serve.
-	seg := filepath.Join(j.ArtifactDir, p.OriginalsRoot, digest, p.OriginalSegmentFile(0))
+	seg := filepath.Join(s.artifactDir(j.Project.Name, j.Issue.ID), p.OriginalsRoot, digest, p.OriginalSegmentFile(0))
 	if err := os.WriteFile(seg, []byte("corrupted!"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -330,12 +330,14 @@ func TestOriginalLogResendVerifiesBeforeConfirm(t *testing.T) {
 		t.Fatal(e)
 	}
 	data := strings.Repeat("verified resend original ", 300) // > 3 segments at 1024
-	digest := stageCompressedOriginal(t, j.ArtifactDir, data, 1024)
-	seg := func() string { return filepath.Join(j.ArtifactDir, p.OriginalsRoot, digest, p.OriginalSegmentFile(1)) }
+	digest := stageCompressedOriginal(t, s.artifactDir(j.Project.Name, j.Issue.ID), data, 1024)
+	seg := func() string {
+		return filepath.Join(s.artifactDir(j.Project.Name, j.Issue.ID), p.OriginalsRoot, digest, p.OriginalSegmentFile(1))
+	}
 	if err := os.WriteFile(seg(), []byte("not a zstd stream"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	flag := filepath.Join(j.ArtifactDir, ".pending", p.ArtifactPendingName(digest, p.OriginalRel(digest), "", "ev-r1"))
+	flag := filepath.Join(s.artifactDir(j.Project.Name, j.Issue.ID), ".pending", p.ArtifactPendingName(digest, p.OriginalRel(digest), "", "ev-r1"))
 	if err := os.MkdirAll(filepath.Dir(flag), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -370,7 +372,7 @@ func TestOriginalLogResendVerifiesBeforeConfirm(t *testing.T) {
 	}
 	// The repaired package resends under the same ID: the event archives
 	// and exactly its own flag lifts.
-	rewriteSegment(t, j.ArtifactDir, digest, data, 1, 1024)
+	rewriteSegment(t, s.artifactDir(j.Project.Name, j.Issue.ID), digest, data, 1, 1024)
 	if err := s.Log(t.Context(), j.Claim, ev); err != nil {
 		t.Fatalf("repaired resend: %v", err)
 	}
@@ -388,7 +390,7 @@ func TestOriginalLogResendVerifiesBeforeConfirm(t *testing.T) {
 	if err := s.Log(t.Context(), j.Claim, ev); err == nil {
 		t.Fatal("damaged online replay accepted")
 	}
-	rewriteSegment(t, j.ArtifactDir, digest, data, 1, 1024)
+	rewriteSegment(t, s.artifactDir(j.Project.Name, j.Issue.ID), digest, data, 1, 1024)
 	if err := s.Log(t.Context(), j.Claim, ev); err != nil {
 		t.Fatalf("repaired online replay: %v", err)
 	}
@@ -403,7 +405,7 @@ func TestOriginalLogResendVerifiesBeforeConfirm(t *testing.T) {
 	if err := s.Log(ctx, j.Claim, ev); err == nil {
 		t.Fatal("damaged archived replay accepted")
 	}
-	rewriteSegment(t, j.ArtifactDir, digest, data, 1, 1024)
+	rewriteSegment(t, s.artifactDir(j.Project.Name, j.Issue.ID), digest, data, 1, 1024)
 	if err := s.Log(ctx, j.Claim, ev); err != nil {
 		t.Fatalf("repaired archived replay: %v", err)
 	}
@@ -449,10 +451,10 @@ func TestSameDigestPublishesKeepSameIDConflict(t *testing.T) {
 		t.Fatal(e)
 	}
 	data := "identical concurrent content"
-	digest, _ := stageOriginal(t, j.ArtifactDir, data)
+	digest, _ := stageOriginal(t, s.artifactDir(j.Project.Name, j.Issue.ID), data)
 	rel := p.OriginalRel(digest)
 	mkFlag := func(id string) string {
-		f := filepath.Join(j.ArtifactDir, ".pending", p.ArtifactPendingName(digest, rel, "", id))
+		f := filepath.Join(s.artifactDir(j.Project.Name, j.Issue.ID), ".pending", p.ArtifactPendingName(digest, rel, "", id))
 		if err := os.MkdirAll(filepath.Dir(f), 0o700); err != nil {
 			t.Fatal(err)
 		}

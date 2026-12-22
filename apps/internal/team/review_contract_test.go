@@ -370,7 +370,6 @@ func TestPartialObjectApprovalNeverPublishes(t *testing.T) {
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/partial-object"
-	j.ArtifactDir = t.TempDir()
 	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"qa","task":"bench it and publish the log"}]}}`,
 		`{"name":"cv_review","arguments":{"integrate":["qa"],"summary":"review the bench report"}}`,
@@ -383,6 +382,7 @@ func TestPartialObjectApprovalNeverPublishes(t *testing.T) {
 		`{"name":"cv_approve","arguments":{"summary":"the bench log holds","object":"bench-log.md"}}`,
 	})
 	sink := &recSink{memSink: memSink{repo: repo}}
+	sink.artifactRoot = t.TempDir()
 	r := runOK(t, t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: review, TimeoutSeconds: 30}, dir, sink)
 	if r.Status == "ready" {
 		t.Fatalf("a partial pass never publishes the candidate: %+v %v", r, sink.kinds())

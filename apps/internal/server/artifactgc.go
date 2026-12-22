@@ -23,7 +23,7 @@ package server
 // compressed copy is atomically staged and read back — full decompression
 // with a digest match — before the original is removed; a temporary
 // artifact is read back and digest-verified in place before its tombstone
-// and removal. Team writers hold the directory's shared reflock while a
+// and removal. HTTP artifact uploads hold the archive directory's reflock while a
 // digest rename is protected by a pending flag bound to that publish's
 // identity — digest, relative path, session marker and the pre-allocated
 // event ID — and the Server removes that flag only once the artifact
@@ -83,7 +83,7 @@ var (
 	artifactFormalCategories = map[string]bool{"acceptance": true, "delivery": true}
 )
 
-// reflockPath is the shared, same-host serialization point between the
+// reflockPath is the Server-local serialization point between the
 // Team's digest renames plus pending flags and the Server's reference
 // re-check and reclaim commits.
 func reflockPath(adir string) string { return filepath.Join(adir, artifactReflock) }
@@ -142,6 +142,10 @@ func ensureManagedDirUnder(base, path string) error {
 // refuses the lock — and with it every reclaim — instead of being
 // taken over.
 func holdReflock(adir string) (*os.File, error) {
+	return acquireReflock(adir, syscall.LOCK_EX)
+}
+
+func acquireReflock(adir string, flags int) (*os.File, error) {
 	if err := ensureManagedDirUnder(filepath.Dir(adir), adir); err != nil {
 		return nil, err
 	}
@@ -158,7 +162,7 @@ func holdReflock(adir string) (*os.File, error) {
 		f.Close()
 		return nil, fmt.Errorf("reflock is not a regular file")
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	if err := syscall.Flock(int(f.Fd()), flags); err != nil {
 		f.Close()
 		return nil, err
 	}
@@ -167,7 +171,7 @@ func holdReflock(adir string) (*os.File, error) {
 
 // pendingName names a pending flag after everything that binds one actual
 // publish — digest, relative path, session marker and pre-allocated event
-// ID — the same scheme the Team writer and the Server both derive.
+// ID — the same scheme used for upload and event acknowledgement.
 func pendingName(digest, rel, session, evID string) string {
 	return p.ArtifactPendingName(digest, rel, session, evID)
 }

@@ -31,6 +31,20 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			http.Error(w, "execution authentication required", 401)
 			return
 		}
+		key := r.Header.Get("X-ClickVibe-Claim")
+		op := strings.TrimPrefix(r.URL.Path, execPath)
+		log := w.(*requestLog)
+		log.route = execPath + op
+		if key != "" {
+			log.secrets = append([]string{key}, log.secrets...)
+			if j, err := s.current(key, false); err == nil {
+				log.job(j)
+			}
+		}
+		if op == "artifact" {
+			s.execArtifact(w, r, key)
+			return
+		}
 		if r.Method != "POST" {
 			http.Error(w, "POST required", 405)
 			return
@@ -49,16 +63,6 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
 		defer cancel()
-		key := r.Header.Get("X-ClickVibe-Claim")
-		op := strings.TrimPrefix(r.URL.Path, execPath)
-		log := w.(*requestLog)
-		log.route = execPath + op
-		if key != "" {
-			log.secrets = append([]string{key}, log.secrets...)
-			if j, err := s.current(key, false); err == nil {
-				log.job(j)
-			}
-		}
 		var response any = struct{}{}
 		var e error
 		switch op {
@@ -138,10 +142,22 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			if e = decode(&v); e == nil {
 				e = s.ingestStorage(v)
 			}
+		case "diagnostic":
+			var v p.ExecutionDiagnostic
+			r.Body = http.MaxBytesReader(w, r.Body, p.MaxDiagnosticBytes)
+			dec = json.NewDecoder(r.Body)
+			dec.DisallowUnknownFields()
+			if e = decode(&v); e == nil {
+				e = s.recordExecutionDiagnostic(key, r.Header.Get("X-ClickVibe-Runner-ID"), v, log.secrets...)
+			}
 		case "event":
 			var v p.Event
 			if e = decode(&v); e == nil {
-				e = s.Log(ctx, key, v)
+				if v.Kind == p.TeamDiagnosticKind {
+					e = errors.New("use the execution diagnostics endpoint")
+				} else {
+					e = s.Log(ctx, key, v)
+				}
 			}
 		case "board":
 			var v p.BoardRequest
@@ -211,6 +227,10 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 					log.issue = snapshotText(issue, secret, password)
 				}
 			}
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/diagnostics" {
+			s.serveRunnerDiagnostics(w, r)
+			return
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/api/logs/artifact" {
 			s.downloadArtifact(w, r)
