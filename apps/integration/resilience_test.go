@@ -215,7 +215,7 @@ echo 'I finished this turn.'
 	if e != nil || it.Status != "blocked" {
 		t.Fatalf("the rate-limited issue must read as an automatic wait: %+v %v", it, e)
 	}
-	for _, want := range []string{"正在自动退避重试", "第 1 次", "无需人工介入", "rate limit"} {
+	for _, want := range []string{"正在自动退避重试", "第 1 次", "无需人工介入", "速率限制"} {
 		if !strings.Contains(it.Detail, want) {
 			t.Fatalf("the wait line must carry %q: %s", want, it.Detail)
 		}
