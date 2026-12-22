@@ -49,6 +49,9 @@ var statusJS []byte
 //go:embed storage.js
 var storageJS []byte
 
+//go:embed depgraph.js
+var depgraphJS []byte
+
 // versionPlaceholder in console.html is replaced at serve time with the
 // build-injected deployment version (buildinfo.Version).
 const versionPlaceholder = "__CV_VERSION__"
@@ -93,6 +96,7 @@ func New(desk protocol.Desk, cfg Config) (*Handler, error) {
 	mux.HandleFunc("GET /collaboration.js", h.asset("text/javascript; charset=utf-8", collaborationJS))
 	mux.HandleFunc("GET /status.js", h.asset("text/javascript; charset=utf-8", statusJS))
 	mux.HandleFunc("GET /storage.js", h.asset("text/javascript; charset=utf-8", storageJS))
+	mux.HandleFunc("GET /depgraph.js", h.asset("text/javascript; charset=utf-8", depgraphJS))
 	// No method pattern: non-GET methods must reach the handler so the 405
 	// carries the console security headers instead of the mux's bare 405.
 	mux.HandleFunc("/app", h.app.redirectRoot)

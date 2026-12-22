@@ -113,3 +113,23 @@ func TestTemplateBodyKeepsNativeBlockers(t *testing.T) {
 		t.Fatal(j, e)
 	}
 }
+
+func TestItemBlockedByMergesAndNormalizes(t *testing.T) {
+	s, f, _, _ := setup(t, false)
+	s.projects["demo"] = p.Project{Name: "demo", Repo: "acme/demo", Base: "main"}
+	s.projects["other"] = p.Project{Name: "other", Repo: "acme/other", Base: "main"}
+	f.issues[0].ID = "646"
+	f.issues[0].OpenBlockers = []string{"acme/demo#628", "acme/other#12", "external/repo#9"}
+	f.issues[0].Body = "Depends-on: #628, #642, #646, acme/demo#645"
+	items, err := s.Items(t.Context(), "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("got %d items, want 1", len(items))
+	}
+	want := []string{"demo#628", "other#12", "external/repo#9", "demo#642", "demo#645"}
+	if !reflect.DeepEqual(items[0].BlockedBy, want) {
+		t.Fatalf("BlockedBy = %v, want %v", items[0].BlockedBy, want)
+	}
+}
