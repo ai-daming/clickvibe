@@ -1,0 +1,103 @@
+// apiClient is the single wrapped entry for /api/* requests. Every request
+// is issued with cache: 'no-store' (the console hot-upgrades with the
+// server) and failures surface as a redacted, readable ApiError instead of
+// an uncaught exception: no stack traces, no tokens, no server internals.
+
+export class ApiError extends Error {
+  readonly status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
+
+const TIMEOUT_MS = 30_000
+
+const FRIENDLY: Record<number, string> = {
+  401: '登录状态已失效，请重新认证后再试',
+  403: '没有执行此操作的权限',
+  404: '请求的资源不存在',
+  405: '请求方式不被允许',
+  410: '资源已过期',
+  500: '服务出现内部错误，请稍后重试',
+  502: '服务暂时不可用，请稍后重试',
+  503: '服务暂时不可用，请稍后重试',
+  504: '服务响应超时，请稍后重试',
+}
+
+function friendly(status: number): string {
+  // Local readable wording only: the error response body is never read or
+  // shown, so nothing from the server (paths, internals, credentials in a
+  // non-contractual body) can reach the UI. The server's own {error}
+  // contract, if any, is surfaced through server-side logging instead.
+  return FRIENDLY[status] ?? `请求失败（${status}）`
+}
+
+function timeoutError(): ApiError {
+  return new ApiError(0, '请求超时，请检查网络后重试')
+}
+
+function networkError(): ApiError {
+  return new ApiError(0, '网络异常，请检查网络连接后重试')
+}
+
+export async function apiGet<T>(path: string, init?: RequestInit): Promise<T> {
+  return apiFetch<T>(path, init)
+}
+
+export async function apiPost<T>(
+  path: string,
+  body?: unknown,
+  init?: RequestInit,
+): Promise<T> {
+  return apiFetch<T>(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body ?? {}),
+    ...init,
+  })
+}
+
+async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  let res: Response
+  try {
+    res = await fetch(path, {
+      ...init,
+      cache: 'no-store',
+      headers: { Accept: 'application/json', ...init?.headers },
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    })
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'TimeoutError') {
+      throw timeoutError()
+    }
+    throw networkError()
+  }
+  if (!res.ok) {
+    // Return the local wording immediately: the error body is never awaited
+    // or parsed, so a slow or non-contractual error body cannot delay or
+    // influence the failure. The connection is released without reading it.
+    void res.body?.cancel().catch(() => {})
+    throw new ApiError(res.status, friendly(res.status))
+  }
+  const ct = res.headers.get('Content-Type') ?? ''
+  if (!ct.includes('json')) {
+    void res.body?.cancel().catch(() => {})
+    throw new ApiError(res.status, '服务返回了无法解析的数据格式')
+  }
+  try {
+    return (await res.json()) as T
+  } catch (err) {
+    // A timeout that fires while the body is still streaming surfaces from
+    // res.json(), not from fetch itself; report it as a timeout, not a
+    // parse failure.
+    if (
+      err instanceof DOMException &&
+      (err.name === 'TimeoutError' || err.name === 'AbortError')
+    ) {
+      throw timeoutError()
+    }
+    throw new ApiError(res.status, '服务返回了无法解析的数据内容')
+  }
+}

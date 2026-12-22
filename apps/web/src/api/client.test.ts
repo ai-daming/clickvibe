@@ -1,0 +1,230 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ApiError, apiGet, apiPost } from './client'
+
+// The API client contract from #626: no-store requests, readable redacted
+// errors on 401/500/network/timeout/non-JSON, never an uncaught exception.
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
+// tsc narrows unknown rejections poorly; tests catch the rejection through
+// this guard so every expectation also proves the rejection type.
+async function expectApiError(p: Promise<unknown>): Promise<ApiError> {
+  try {
+    await p
+  } catch (err) {
+    if (err instanceof ApiError) return err
+    throw err
+  }
+  throw new Error('expected the request to reject')
+}
+
+function ok(body: unknown, ct = 'application/json'): Response {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { 'Content-Type': ct },
+  })
+}
+
+function raw(body: string, status = 200, ct = 'application/json'): Response {
+  return new Response(body, { status, headers: { 'Content-Type': ct } })
+}
+
+describe('apiGet', () => {
+  it('parses JSON on 2xx and requests with cache no-store', async () => {
+    let seenCache = ''
+    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+      seenCache = String(init?.cache)
+      expect(path).toBe('/api/projects')
+      return ok({ projects: [] })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const data = await apiGet<{ projects: unknown[] }>('/api/projects')
+    expect(data).toEqual({ projects: [] })
+    expect(seenCache).toBe('no-store')
+  })
+
+  it('maps 401 to a readable, credential-free error', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => raw(' unauthorized: bad cv_secret ', 401)),
+    )
+    const err = await expectApiError(apiGet('/api/projects'))
+    expect(err.status).toBe(401)
+    expect(err.message).toContain('登录状态已失效')
+    // Raw server text that is not the redacted {error} contract never
+    // reaches the UI.
+    expect(err.message).not.toContain('cv_secret')
+  })
+
+  it('maps 500 to a local readable wording, ignoring any server message', async () => {
+    // Even a contract-shaped {error} body is not trusted: the UI text comes
+    // from the local status map only.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => raw(JSON.stringify({ error: '服务暂时不可用' }), 500)),
+    )
+    const err = await expectApiError(apiGet('/api/logs'))
+    expect(err).toBeInstanceOf(ApiError)
+    expect(err.status).toBe(500)
+    expect(err.message).toContain('内部错误')
+    expect(err.message).not.toContain('服务暂时不可用')
+  })
+
+  it('never echoes credentials from a 401 body with mock credentials', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        raw(
+          JSON.stringify({
+            error: 'invalid credentials: cv_admin_password=hunter2, CV_SERVER_TOKEN=tok_9f8e',
+          }),
+          401,
+        ),
+      ),
+    )
+    const err = await expectApiError(apiGet('/api/projects'))
+    expect(err.status).toBe(401)
+    expect(err.message).toBe('登录状态已失效，请重新认证后再试')
+    expect(err.message).not.toMatch(/hunter2|tok_9f8e|credentials/i)
+  })
+
+  it('never echoes internals from a 500 body with mock credentials', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        raw(
+          JSON.stringify({
+            error: '/usr/local/bin/clickvibe-server: CV_INTAKE_TOKEN=intk_4c2d leaked at http.go:123',
+          }),
+          500,
+        ),
+      ),
+    )
+    const err = await expectApiError(apiGet('/api/logs'))
+    expect(err.status).toBe(500)
+    expect(err.message).toBe('服务出现内部错误，请稍后重试')
+    expect(err.message).not.toMatch(/intk_4c2d|clickvibe-server|http\.go/i)
+  })
+
+  it('falls back to a generic wording on a non-JSON error body', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => raw('Internal Server Error', 500, 'text/plain')),
+    )
+    const err = await expectApiError(apiGet('/api/logs'))
+    expect(err).toBeInstanceOf(ApiError)
+    expect(err.status).toBe(500)
+    expect(err.message).toContain('内部错误')
+  })
+
+  it('wraps network failures as a readable error', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('Failed to fetch')
+      }),
+    )
+    const err = await expectApiError(apiGet('/api/items'))
+    expect(err.status).toBe(0)
+    expect(err.message).toContain('网络异常')
+  })
+
+  it('wraps timeouts as a readable error', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new DOMException('The operation timed out.', 'TimeoutError')
+      }),
+    )
+    const err = await expectApiError(apiGet('/api/items'))
+    expect(err.status).toBe(0)
+    expect(err.message).toContain('请求超时')
+  })
+
+  it('rejects non-JSON success responses instead of crashing', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => raw('<html>oops</html>', 200, 'text/html')),
+    )
+    const err = await expectApiError(apiGet('/api/posts'))
+    expect(err.message).toContain('无法解析')
+  })
+
+  it('rejects truncated JSON bodies with a readable error', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => raw('{"events":')))
+    const err = await expectApiError(apiGet('/api/logs'))
+    expect(err.message).toContain('无法解析')
+  })
+
+  it('reports a timeout during the JSON body phase as a timeout, not a parse failure', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response('{"partial":', {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      ),
+    )
+    // Simulate the abort signal firing mid-body: res.json() rejects with
+    // TimeoutError instead of a parse error.
+    const realJson = Response.prototype.json
+    vi.spyOn(Response.prototype, 'json').mockImplementation(async function (
+      this: Response,
+    ) {
+      await realJson.call(this).catch(() => {})
+      throw new DOMException('The operation timed out.', 'TimeoutError')
+    })
+    try {
+      const err = await expectApiError(apiGet('/api/logs'))
+      expect(err.status).toBe(0)
+      expect(err.message).toContain('请求超时')
+    } finally {
+      vi.restoreAllMocks()
+    }
+  })
+
+  it('returns the local non-2xx error immediately without awaiting the error body', async () => {
+    // A hanging error body (and even a hanging release of the connection)
+    // must not delay the failure: the local wording comes back at once.
+    const never = new Promise<never>(() => {})
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: false,
+        status: 500,
+        body: { cancel: () => never },
+      }) as unknown as Response),
+    )
+    const err = await expectApiError(apiGet('/api/logs'))
+    expect(err.status).toBe(500)
+    expect(err.message).toBe('服务出现内部错误，请稍后重试')
+  })
+})
+
+describe('apiPost', () => {
+  it('posts JSON with the same no-store contract', async () => {
+    const fetchMock = vi.fn(async (_path: string, init?: RequestInit) => {
+      expect(init?.method).toBe('POST')
+      expect(init?.cache).toBe('no-store')
+      expect(init?.headers).toMatchObject({ 'Content-Type': 'application/json' })
+      return ok({ ok: true })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(apiPost('/api/actions', { action: 'x' })).resolves.toEqual({ ok: true })
+  })
+
+  it('surfaces 405 with a local readable message', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => raw(JSON.stringify({ error: '仅接受 GET' }), 405)),
+    )
+    const err = await expectApiError(apiPost('/api/logs/artifact/pin'))
+    expect(err).toBeInstanceOf(ApiError)
+    expect(err.status).toBe(405)
+    expect(err.message).toBe('请求方式不被允许')
+  })
+})

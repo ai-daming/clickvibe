@@ -1,0 +1,27 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Semantic theme variables. Components reference Tailwind tokens backed by
+   these values, so retheming never touches component code. */
+:root {
+  --cv-surface: #f7f8fa;
+  --cv-surface-raised: #ffffff;
+  --cv-ink: #1a1d21;
+  --cv-ink-muted: #5f6b7a;
+  --cv-line: #e2e6ea;
+  --cv-accent: #2456e6;
+  --cv-accent-soft: #e8eeff;
+  --cv-danger: #c4321f;
+  --cv-ok: #1d7f4f;
+}
+
+body {
+  @apply bg-surface text-ink antialiased;
+  font-family:
+    system-ui,
+    -apple-system,
+    'PingFang SC',
+    'Microsoft YaHei',
+    sans-serif;
+}
