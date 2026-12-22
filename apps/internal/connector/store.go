@@ -90,6 +90,17 @@ type conversation struct {
 	progLast   protocol.ProgressSummary `json:"-"`
 	progAt     time.Time                `json:"-"`
 	progFailed bool                     `json:"-"`
+	// ActionCardID is the Feishu message id of the newest pending
+	// human-action card (needs_input / paused / approval) delivered to this
+	// topic's /actions send. It is recorded only after the provider echoed
+	// the id, so a Web Console action can fold exactly that card in place;
+	// empty means no known pending card (legacy bindings fold nothing), and
+	// the sentinel "-" marks a card already folded by another entry, so a
+	// repeated or restarted trigger can never fold or receipt twice.
+	ActionCardID string `json:"action_card_id,omitempty"`
+	// ActionCardKey is the request key (/actions send) that produced
+	// ActionCardID; it identifies the card generation alongside the id.
+	ActionCardKey string `json:"action_card_key,omitempty"`
 	// Attention holds the human-intervention round token whose <at> reminder
 	// was already persisted for this topic ("approval:<head>",
 	// "needs_input:<notice>", "paused:<notice>", "question:<qid>"): a
