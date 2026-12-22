@@ -43,6 +43,29 @@ function logFetch(events: LogEventView[] = []) {
   })
 }
 
+// Build the export fixture's Blob in the test realm explicitly: some Node 22
+// releases construct Response.blob() in Node's realm, which is not an instance
+// of jsdom's global Blob even though the bytes and Content-Type are intact.
+function ndjsonResponse(payload: string, contentType = 'application/x-ndjson'): Response {
+  const blob = new Blob([payload], { type: contentType })
+  const response = new Response(payload, {
+    status: 200,
+    headers: { 'Content-Type': contentType },
+  })
+  Object.defineProperty(response, 'blob', { value: async () => blob })
+  return response
+}
+
+// jsdom's Blob has no text(); FileReader reads the exported payload.
+function readBlobText(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result ?? ''))
+    reader.onerror = () => reject(reader.error)
+    reader.readAsText(blob)
+  })
+}
+
 async function renderAndSearch(events: LogEventView[] = [], fetchFn = logFetch(events)) {
   const user = userEvent.setup()
   vi.stubGlobal('fetch', fetchFn)
@@ -133,15 +156,13 @@ describe('OpsLogs NDJSON export', () => {
       return realAppend(node)
     }) as unknown as typeof document.body.appendChild)
 
+    const payload = '{"id":"e1"}\n'
     const fetchFn = vi.fn(async (path: string, init?: RequestInit) => {
       if (path.startsWith('/api/logs/export?')) {
         expect(init?.cache).toBe('no-store')
         expect(path).toContain('project=demo')
         expect(path).toContain('issue=42')
-        return new Response('{"id":"e1"}\n', {
-          status: 200,
-          headers: { 'Content-Type': 'application/x-ndjson' },
-        })
+        return ndjsonResponse(payload)
       }
       throw new Error('unexpected fetch: ' + path)
     })
@@ -151,7 +172,10 @@ describe('OpsLogs NDJSON export', () => {
 
     await waitFor(() => expect(downloaded).toBe('clickvibe-logs.ndjson'))
     expect(createObjectURL).toHaveBeenCalledTimes(1)
-    expect(createObjectURL.mock.calls[0][0]).toBeInstanceOf(Blob)
+    const exported = createObjectURL.mock.calls[0][0] as Blob
+    expect(exported).toBeInstanceOf(Blob)
+    expect(exported.type).toBe('application/x-ndjson')
+    expect(await readBlobText(exported)).toBe(payload)
     expect(revoke).toHaveBeenCalledWith('blob:mock')
     append.mockRestore()
   })
