@@ -34,8 +34,8 @@ var waitNoticeCases = []waitNoticeCase{
 		name: "auto backoff wait (external transient fault)",
 		item: protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "blocked", WaitKind: "remote",
 			Detail: "外部服务暂时不可用，自动退避等待（第 2 次，将于 2026-12-22 06:05:09 (UTC+08:00) 自动重试，无需人工介入）：GitHub HTTP 503，服务暂时不可用"},
-		want:   []string{"#d1", "外部服务暂时不可用（服务端故障）", "正在等待恢复"},
-		absent: []string{"需要人工处理", "GitHub HTTP 503"}, // the raw English error never reaches the user
+		want:   []string{"#d1", "外部服务暂时不可用（服务端故障）", "正在等待恢复", "自动退避等待（第 2 次", "自动重试", "无需人工介入"},
+		absent: []string{"需要人工处理", "当前受阻", "GitHub HTTP 503"}, // the raw English error never reaches the user
 	},
 	{
 		name: "hosted CI wait (genuine checks verdict)",
@@ -227,5 +227,43 @@ func TestWaitNextJSONBackwardCompatibility(t *testing.T) {
 	}
 	if reply := legacy.Reply(); strings.Contains(reply, "将于") {
 		t.Fatalf("legacy rendering never invents a retry moment: %q", reply)
+	}
+}
+
+// #672 F5：真实的飞书 webhook 回复路径（/feishu/webhook → hub →
+// TalkByFeishu → Item.Reply → fake Feishu 回信）收到旧格式 503 自动退避
+// Detail（无结构化 WaitNext）时，用户看到的回信必须保留 head——重试计数
+// 与自动重试、无需人工介入说明——并把原始英文原因换成简短中文摘要。
+func TestFeishuWebhookLegacy503WaitLineKeepsHeadAndCount(t *testing.T) {
+	ft := newFeishuTest(t, "", func(d *mockDesk) {
+		d.addItem("demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "blocked", WaitKind: "remote",
+			Detail: "外部服务暂时不可用，自动退避等待（第 2 次，将于 2026-12-22 06:05:09 自动重试，无需人工介入）：github list comments: gh: No server is currently available to service your request. Sorry about that. Please try resubmitting your request and contact us if the problem persists. (HTTP 503)"})
+	})
+	// Seed the p2p conversation already bound to the blocked issue, as an
+	// older client's persisted state would carry it.
+	ft.eng.mu.Lock()
+	c := ft.eng.st.newConversation("feishu", fsIdentity("p2p", "oc-d", "", "ou_a"), "demo", "oc-d")
+	c.Bot = ft.eng.cfg.Feishu.AppID
+	c.IssueID = "d1"
+	ft.eng.mu.Unlock()
+	if res, _ := ft.postEvent(fsMsgBody("evt-672", "om-672", "", "oc-d", "p2p", "user", fsOIDA, "怎么样了？")); res != 200 {
+		t.Fatalf("webhook status: got %d", res)
+	}
+	req := ft.feishu.waitReply(t)
+	for _, want := range []string{
+		"#d1",
+		"自动退避等待（第 2 次",
+		"将于 2026-12-22 06:05:09 自动重试",
+		"无需人工介入",
+		"外部服务暂时不可用（服务端故障）",
+	} {
+		if !strings.Contains(req.text, want) {
+			t.Fatalf("feishu reply = %q, want it to keep %q", req.text, want)
+		}
+	}
+	for _, absent := range []string{"当前受阻", "HTTP 503", "github list comments", "Sorry about that"} {
+		if strings.Contains(req.text, absent) {
+			t.Fatalf("feishu reply = %q, must not leak %q", req.text, absent)
+		}
 	}
 }

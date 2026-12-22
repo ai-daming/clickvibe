@@ -56,8 +56,9 @@ func (it Item) description() string {
 		if it.WaitKind != "" {
 			// An automatic wait is the system retrying on its own schedule:
 			// it never reads as a human to-do. The persisted wait line in
-			// Detail is the single authoritative rendering — count, cause
-			// and the automatic nature; the absolute next retry time is
+			// Detail is the single authoritative rendering — head with count
+			// and the automatic nature, cause summarized in place by
+			// waitCause (waitnext.go); the absolute next retry time is
 			// appended by Reply from the structured WaitNext field, never
 			// baked into the stored detail in the host's bare timezone.
 			// The sentence here is only the fallback for a Detail-less
@@ -85,11 +86,13 @@ func (it Item) description() string {
 	case "blocked", "needs_input", "paused", "cancelled", "available", "queue":
 		if detail := strings.TrimSpace(Diagnostic(it.Detail)); detail != "" {
 			// An automatic wait shows the common transient causes as the
-			// short Chinese summary; an unmatched cause keeps the stored
-			// redacted diagnostic. Every other status keeps its cause
-			// verbatim — a genuine human to-do never loses its reason.
+			// short Chinese summary while keeping the wait line's head —
+			// retry count and automatic, no-human wording — verbatim;
+			// an unmatched cause keeps the stored redacted diagnostic.
+			// Every other status keeps its cause verbatim — a genuine
+			// human to-do never loses its reason.
 			if it.Status == "blocked" && it.WaitKind != "" {
-				detail = transientCause(detail)
+				detail = waitCause(detail)
 			}
 			msg += "\n" + detail
 		}

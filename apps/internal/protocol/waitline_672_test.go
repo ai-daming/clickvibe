@@ -1,0 +1,91 @@
+package protocol
+
+// #672 F5：旧格式的自动退避等待 Detail（head）：原始英文原因」没有结构化
+// WaitNext。用户侧渲染必须保留 head——重试次数与「无需人工介入」的自动
+// 重试说明——只把分隔符后的原因换成简短中文摘要，而不是把整行替换成摘要、
+// 丢掉计数与自动重试说明；新格式 Detail（原因已是中文摘要）原样透传，不
+// 重复自动等待措辞；legacy head 里自己带的时间原文保留，不猜任何时区。
+import (
+	"strings"
+	"testing"
+)
+
+func TestReplyLegacyWaitLineKeepsHeadAndCount(t *testing.T) {
+	t.Parallel()
+	// The exact legacy shape the issue reported: bare clock text in the
+	// head, raw English 503 cause, no structured WaitNext.
+	it := Item{Issue: Issue{ID: "637"}, Status: "blocked", WaitKind: "remote",
+		Detail: "外部服务暂时不可用，自动退避等待（第 2 次，将于 2026-12-22 06:05:09 自动重试，无需人工介入）：github list comments: gh: No server is currently available to service your request. Sorry about that. Please try resubmitting your request and contact us if the problem persists. (HTTP 503)"}
+	got := it.Reply()
+	for _, want := range []string{
+		"#637",
+		"自动退避等待（第 2 次",
+		"将于 2026-12-22 06:05:09 自动重试",
+		"无需人工介入",
+		"外部服务暂时不可用（服务端故障）",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("Reply() = %q, want it to keep %q", got, want)
+		}
+	}
+	for _, absent := range []string{"当前受阻", "HTTP 503", "github list comments", "Sorry about that"} {
+		if strings.Contains(got, absent) {
+			t.Fatalf("Reply() = %q, must not leak %q", got, absent)
+		}
+	}
+	if strings.Contains(got, "外部服务暂时不可用，正在自动退避重试") {
+		t.Fatalf("Reply() = %q, must not duplicate the modern wait wording beside the legacy head", got)
+	}
+}
+
+func TestReplyModernWaitLinePassesThroughOnce(t *testing.T) {
+	t.Parallel()
+	// A current Detail (bare cause summarized by the Server, no clock
+	// text) must render exactly once, with no second automatic-retry
+	// sentence beside it and no re-summarization drift.
+	it := Item{Issue: Issue{ID: "637"}, Status: "blocked", WaitKind: "remote",
+		Detail: "外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 2 次）：外部服务暂时不可用（服务端故障），正在等待恢复。"}
+	got := it.Reply()
+	if strings.Count(got, "外部服务暂时不可用（服务端故障）") != 1 {
+		t.Fatalf("Reply() = %q, summary must appear exactly once", got)
+	}
+	if !strings.Contains(got, "第 2 次") || !strings.Contains(got, "无需人工介入") {
+		t.Fatalf("Reply() = %q, head with count and no-human wording must survive", got)
+	}
+}
+
+func TestReplyLegacyBareCauseKeepsSummary(t *testing.T) {
+	t.Parallel()
+	// Very old records: Detail is the bare cause, no wait-line head at
+	// all — the whole line may be summarized.
+	it := Item{Issue: Issue{ID: "637"}, Status: "blocked", WaitKind: "remote",
+		Detail: "merge: github fetch base: fatal: unable to access 'https://github.com/x/y.git/': GnuTLS, handshake failed: The TLS connection was non-properly terminated."}
+	got := it.Reply()
+	if !strings.Contains(got, "网络连接暂时失败，正在重试。") {
+		t.Fatalf("Reply() = %q, bare legacy cause must summarize", got)
+	}
+	if strings.Contains(got, "GnuTLS") {
+		t.Fatalf("Reply() = %q, raw GnuTLS text must not reach the user", got)
+	}
+}
+
+func TestReplyLegacyUnmatchedCauseStaysVerbatim(t *testing.T) {
+	t.Parallel()
+	// A legacy wait line whose cause matches no transient class keeps the
+	// stored redacted diagnostic; the head still survives.
+	it := Item{Issue: Issue{ID: "637"}, Status: "blocked", WaitKind: "remote",
+		Detail: "外部服务暂时不可用，自动退避等待（第 1 次），无需人工介入：读取 GitHub 失败"}
+	got := it.Reply()
+	if !strings.Contains(got, "读取 GitHub 失败") {
+		t.Fatalf("Reply() = %q, unmatched cause must stay verbatim", got)
+	}
+}
+
+func TestWaitCauseGenuineChecksLineUntouched(t *testing.T) {
+	t.Parallel()
+	// A genuine CI wait line keeps its pending text verbatim, head and all.
+	detail := "正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 3 次复检）：必需检查 “apps” 尚未上报或仍在运行"
+	if got := waitCause(detail); got != detail {
+		t.Fatalf("waitCause() = %q, genuine checks line must pass through unchanged", got)
+	}
+}

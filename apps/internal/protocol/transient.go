@@ -131,9 +131,11 @@ var transientGroups = []struct {
 		// HTTP 429 with its frame: gh prints "HTTP 429:"; a CLI error line
 		// names the status ("api error: 429"). The separator is one the
 		// CLIs print — a colon or a space — never a URL slash, so
-		// "https://acme/error/429" stays text. The remote's explicit
-		// limit statements and limitMarkers are judged above, before the
-		// permanent/403 rules, and share this summary text.
+		// "https://acme/error/429" stays text. The remote's explicit limit
+		// statements (explicitLimitMarkers) and the plain limit wordings
+		// (limitMarkers) are judged in transientSummary before this table
+		// is reached — but always after the permanent and 403 rules — and
+		// share this summary text.
 		pattern: regexp.MustCompile(`(?i)` + strings.Join([]string{
 			`http 429\b`,
 			`error[:, ]\s*429\b`,

@@ -1,6 +1,9 @@
 package protocol
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // DisplayZone is the fixed UTC+08:00 display zone of every server-rendered
 // plain text (Feishu notifications, Reply texts). Fixed, configured-free and
@@ -45,4 +48,30 @@ func transientCause(detail string) string {
 		return s
 	}
 	return detail
+}
+
+// waitLineHead is the separator every persisted wait line — legacy or
+// current — puts between its head and its cause. The head carries the
+// retry count and the automatic, no-human wording; the cause follows it.
+const waitLineHead = "）："
+
+// waitCause renders the user-facing text of a blocked automatic wait's
+// stored Detail. A persisted wait line is "head）：cause": the head states
+// the retry count and that the system retries on its own, and only the
+// cause after the separator is summarized. Splitting keeps the legacy
+// head — with its own baked-in clock text, which is never re-guessed or
+// re-rendered in another timezone — so an old 503 record still reads as
+// an automatic retry with its count, not as a bare cause; a current Detail
+// whose cause is already the Chinese summary passes through unchanged, so
+// the automatic wording is never duplicated. A Detail without the wait
+// line shape (a bare cause on very old records) is judged whole. Whatever
+// the shape, the raw cause stays in the stored Detail for the audit trail.
+func waitCause(detail string) string {
+	if i := strings.Index(detail, waitLineHead); i >= 0 && strings.Contains(detail[:i], "无需人工介入") {
+		if s := TransientSummary(detail[i+len(waitLineHead):]); s != "" {
+			return detail[:i+len(waitLineHead)] + s
+		}
+		return detail
+	}
+	return transientCause(detail)
 }
