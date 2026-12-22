@@ -83,14 +83,14 @@ func TestApprovalGateWaitsForCIPassBeforeApproval(t *testing.T) {
 	if d.Hold != "blocked" || d.Delivery.Pending != "gate" || d.Wait == nil || d.Wait.Kind != "checks" || d.Wait.Fault {
 		t.Fatalf("the pending CI holds the candidate before approval: %+v", d)
 	}
-	if !strings.Contains(d.Detail, "人工审批") || strings.Contains(d.Detail, "自动合入") {
+	if !strings.Contains(d.Detail, "人工审批") || !strings.Contains(d.Detail, "已查询 1 次") || strings.Contains(d.Detail, "自动合入") || strings.Contains(d.Detail, "复检") {
 		t.Fatalf("the gate wait names the approval that follows the pass: %q", d.Detail)
 	}
 	it, err := s.Item(ctx, pr.Name, j.Issue.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reply := it.Reply(); !strings.Contains(reply, "人工审批") || strings.Contains(reply, "自动合入") || strings.Count(reply, "正在等待 CI 检查完成") != 1 {
+	if reply := it.Reply(); !strings.Contains(reply, "人工审批") || strings.Contains(reply, "自动合入") || strings.Contains(reply, "复检") || strings.Count(reply, "正在等待 CI 检查完成") != 1 {
 		t.Fatalf("the rendered gate wait keeps the approval wording once: %q", reply)
 	}
 	if d.Delivery.Authorized {

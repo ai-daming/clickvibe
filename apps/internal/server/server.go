@@ -8,15 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -28,13 +25,15 @@ var ErrStale = errors.New("execution no longer owns issue")
 const ttl = 90 * time.Second
 
 type lease struct {
+	RunnerID   string `json:"runner_id,omitempty"`
+	RunnerName string `json:"runner_name,omitempty"`
 	QuestionID string `json:",omitempty"`
 	Job        p.Job
 	Until      time.Time
 	Started    bool // The Lead has a worktree and can receive comments.
 	// snapshot is the lease's current optional tick observation: memory
 	// only (unexported fields are never persisted), replaced wholesale
-	// by the next tick, gone when the lease expires or is released.
+	// by the next tick, visible only while the lease is live.
 	snapshot *p.TeamSnapshot
 	observed time.Time // receipt time of that snapshot, never refreshed by an empty tick
 	// bound is the claim's server-held member identity binding: each agent
@@ -81,7 +80,7 @@ type Server struct {
 	// Storage & reclaim observation (#597): memory view plus a bounded
 	// persisted trend. Ingest writes; the GET path never does.
 	storageMu           sync.Mutex
-	storageReports      map[string]p.StorageReport
+	storageReports      map[string]storageReportRecord
 	storageTrend        []trendPoint
 	storageTrendLoaded  bool
 	storageTrendCorrupt bool
@@ -162,9 +161,15 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 	}
 	// Residue from an interrupted write of a previous process predates
 	// this one, so it cannot belong to a live writer here.
-	s.lastTemp = time.Now()
+	s.lastTemp = s.now()
 	s.reclaimTemp(s.lastTemp)
-	files, e := os.ReadDir(filepath.Join(root, "leases"))
+	leaseDir := filepath.Join(root, "leases")
+	if info, err := os.Lstat(leaseDir); err != nil {
+		return nil, err
+	} else if !info.IsDir() {
+		return nil, errors.New("leases path is not a managed directory")
+	}
+	files, e := os.ReadDir(leaseDir)
 	if e != nil {
 		return nil, e
 	}
@@ -172,26 +177,31 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 		if !strings.HasSuffix(f.Name(), ".json") {
 			continue
 		}
-		path := filepath.Join(root, "leases", f.Name())
-		pre, e := f.Info()
-		if e != nil {
-			return nil, e
+		// A lease must be a regular file for its own claim, including
+		// when it was already expired before this Server started.
+		if !f.Type().IsRegular() {
+			continue
 		}
+		claim := strings.TrimSuffix(f.Name(), ".json")
 		var l lease
-		data, e := os.ReadFile(path)
+		data, e := os.ReadFile(filepath.Join(leaseDir, f.Name()))
 		if e != nil {
 			return nil, e
 		}
 		if e = json.Unmarshal(data, &l); e != nil {
 			return nil, e
 		}
-		now := s.now()
-		pr, ok := s.projects[l.Job.Project.Name]
-		if ok && policy(pr) == policy(l.Job.Project) && now.Before(l.Until) {
-			s.active[l.Job.Claim] = &l
+		if len(claim) != 48 || !claimKeyPattern.MatchString(claim) || l.Job.Claim != claim || l.Job.Issue.ID == "" || l.Until.IsZero() {
 			continue
 		}
-		reapExpiredLease(filepath.Join(root, "leases"), f.Name(), pre, &l, now, os.Remove)
+		if pr, ok := s.projects[l.Job.Project.Name]; ok {
+			if now := s.now(); policy(pr) != policy(l.Job.Project) && now.Before(l.Until) {
+				// Changed policy ends write access immediately. Keep the
+				// record so a scan or replacement can retire it.
+				l.Until = now.UTC()
+			}
+			s.active[claim] = &l
+		}
 	}
 	// Reconcile any cleanup batch interrupted by a previous process
 	// against the real disk state before accepting new work.
@@ -199,45 +209,6 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 		fmt.Fprintln(os.Stderr, "artifact cleanup:", Safe(err))
 	}
 	return s, nil
-}
-
-// reapExpiredLease removes the persisted lease of a run that provably
-// expired before this process started (matching claim, project, issue,
-// past Until). Anything less certain is left in place; a failed removal
-// is reported with its cause and retried by the next start.
-func reapExpiredLease(dir, name string, pre fs.FileInfo, l *lease, now time.Time, remove func(string) error) {
-	if l.Until.IsZero() || now.Before(l.Until) {
-		return
-	}
-	claim := strings.TrimSuffix(name, ".json")
-	if l.Job.Project.Name == "" || l.Job.Issue.ID == "" || l.Job.Claim != claim || len(claim) != 48 || !claimKeyPattern.MatchString(claim) {
-		return
-	}
-	if di, e := os.Lstat(dir); e != nil || !di.Mode().IsDir() {
-		return
-	}
-	if !pre.Mode().IsRegular() {
-		return
-	}
-	path := filepath.Join(dir, name)
-	cur, e := os.Lstat(path)
-	if e != nil || !os.SameFile(pre, cur) {
-		return
-	}
-	if e := remove(path); e != nil {
-		slog.Warn("expired lease removal failed", "err", reapCause(e))
-	}
-}
-
-// reapCause reduces a removal failure to its short, safe reason: the
-// errno of a PathError, or a fixed text that carries nothing about the
-// file, its path, or the claim.
-func reapCause(e error) string {
-	var errno syscall.Errno
-	if errors.As(e, &errno) {
-		return errno.Error()
-	}
-	return "removal failed for an undisclosed reason"
 }
 
 // atomicWrite persists v through the shared tempwrite mechanism: a fresh
@@ -295,20 +266,12 @@ func (s *Server) clearWait(name, id string) {
 	s.waitsMu.Unlock()
 }
 
-// activeLease returns a copy of the lease currently holding the issue, if
-// any, without ownership()'s side effects: this is a read for display, so
-// an expired lease is simply absent — never cleaned up, announced or
-// removed here, and no business state changes.
+// activeLease reports only live ownership; expired records are retained for tick.
 func (s *Server) activeLease(name, id string) (lease, bool) {
-	s.leases.Lock()
-	defer s.leases.Unlock()
-	for _, l := range s.active {
-		if s.now().Before(l.Until) && l.Job.Project.Name == name && l.Job.Issue.ID == id {
-			return *l, true
-		}
-	}
-	return lease{}, false
+	key, l := s.ownedLease(name, id)
+	return l, key != ""
 }
+
 func (s *Server) ownership(name, id string) (string, bool, string) {
 	key, l := s.ownedLease(name, id)
 	return key, l.Started, l.QuestionID
@@ -317,18 +280,9 @@ func (s *Server) ownership(name, id string) (string, bool, string) {
 func (s *Server) ownedLease(name, id string) (string, lease) {
 	s.leases.Lock()
 	defer s.leases.Unlock()
+	now := s.now()
 	for k, l := range s.active {
-		if !s.now().Before(l.Until) {
-			if l.Started {
-				it := p.Item{Project: l.Job.Project.Name, Issue: l.Job.Issue}
-				s.progressChanged(it.Project, it.Issue, false)
-				s.announce(k, "finish", it, "#"+it.Issue.ID+" 本次执行中断，Team 的领取权已过期，尚未确认交付。")
-			}
-			delete(s.active, k)
-			_ = os.Remove(filepath.Join(s.root, "leases", k+".json"))
-			continue
-		}
-		if l.Job.Project.Name == name && l.Job.Issue.ID == id {
+		if l.matchesIssue(name, id) && now.Before(l.Until) {
 			return k, *l
 		}
 	}
@@ -338,16 +292,16 @@ func (s *Server) current(key string, renew bool) (p.Job, error) {
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	l := s.active[key]
-	if l == nil || !s.now().Before(l.Until) {
+	if l == nil {
 		return p.Job{}, ErrStale
 	}
+	if !s.now().Before(l.Until) {
+		return p.Job{}, errLeaseExpired
+	}
 	if renew {
-		n := *l
-		n.Until = s.now().Add(ttl)
-		if err := s.persist(&n); err != nil {
+		if err := s.renewLeaseLocked(l, runnerIdentity{}); err != nil {
 			return p.Job{}, err
 		}
-		*l = n
 	}
 	return l.Job, nil
 }
@@ -359,7 +313,8 @@ func (s *Server) current(key string, renew bool) (p.Job, error) {
 // is project lock, then leases — never the reverse. The returned unlock
 // releases the project lock and callers defer it on every path. Heartbeat
 // keeps renewing outside the project lock, and Finish keeps its own
-// renewing re-check, because delivery extends the lease it confirms.
+// renewing re-check, because delivery extends the live lease it confirms. Expired ticks take
+// the project lock before they can re-acquire.
 func (s *Server) locked(key string) (p.Job, func(), error) {
 	j, err := s.current(key, false)
 	if err != nil {
@@ -396,11 +351,10 @@ func (s *Server) release(key string, issue p.Issue, d *decision) error {
 		d.Delivery.Pending == "" && d.Wait == nil && d.Proposal == nil) {
 		s.clearIssueEnd(project, issue.ID)
 	}
-	if e := os.Remove(filepath.Join(s.root, "leases", key+".json")); e != nil && !os.IsNotExist(e) {
+	if err := s.dropLeaseLocked(key); err != nil {
 		s.leases.Unlock()
-		return e
+		return err
 	}
-	delete(s.active, key)
 	s.leases.Unlock()
 	it := s.item(l.Job.Project.Name, issue, *d)
 	s.progressChanged(it.Project, issue, false)
@@ -485,7 +439,7 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		// human to-do, not even for the moment between due and re-drive.
 		x.Status = "blocked"
 		x.WaitKind = d.Wait.Kind
-		next := d.Wait.Next
+		next := d.Wait.Next.UTC()
 		x.WaitNext = &next
 		x.Detail = waitLine(d.Wait)
 	case d.Hold != "":
@@ -638,23 +592,42 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 
 // admit creates the lease, the archive origin routing and the active
 // entry for one handed-out job. The caller holds the project lock.
-func (s *Server) admit(name string, j p.Job, id string) error {
-	// A fresh claim reactivates the issue: withdraw any archival end mark
-	// so the protected window stays closed behind the active work.
+func (s *Server) admit(ctx context.Context, j p.Job) error {
+	name, id := j.Project.Name, j.Issue.ID
 	s.clearIssueEnd(name, id)
-	l := &lease{Job: j, Until: s.now().Add(ttl)}
+	runner, _ := ctx.Value(claimRunnerKey{}).(runnerIdentity)
+	l := &lease{Job: j, Until: s.now().Add(ttl).UTC(), RunnerID: runner.id, RunnerName: runner.name}
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	// Archive routing outlives a lease. No historical record can
 	// restore permission to act on the issue.
-	err := s.atomicWrite(filepath.Join(s.root, "origins", hash(j.Claim)), origin{Project: name, Issue: id, Profiles: j.Project.WorkerProfiles})
-	if err == nil {
-		err = s.persist(l)
+	if err := s.atomicWrite(filepath.Join(s.root, "origins", hash(j.Claim)), origin{Project: name, Issue: id, Profiles: j.Project.WorkerProfiles}); err != nil {
+		return err
 	}
-	if err == nil {
-		s.active[j.Claim] = l
+	var replaced *lease
+	for _, old := range s.active {
+		if !old.matchesIssue(name, id) {
+			continue
+		}
+		if s.now().Before(old.Until) {
+			return ErrStale
+		}
+		replaced = old
 	}
-	return err
+	if replaced == nil {
+		if err := s.persist(l); err != nil {
+			return err
+		}
+	} else if err := s.replaceLeaseLocked(replaced, l); err != nil {
+		return err
+	}
+	s.active[j.Claim] = l
+	if replaced != nil && replaced.Started {
+		it := p.Item{Project: name, Issue: replaced.Job.Issue}
+		s.progressChanged(name, replaced.Job.Issue, false)
+		s.announce(replaced.Job.Claim, "finish", it, "#"+id+" 原 Team 的领取权已过期，本轮尚未确认交付。")
+	}
+	return nil
 }
 
 // The server owns the remote. A team can only refresh its own target.
@@ -674,7 +647,9 @@ func (s *Server) issue(ctx context.Context, key string) (p.Issue, error) {
 	if err != nil {
 		return p.Issue{}, err
 	}
-	return s.hosts[j.Project.Name].Get(ctx, j.Issue.ID)
+	issue, err := s.hosts[j.Project.Name].Get(ctx, j.Issue.ID)
+	issue.CreatedAt = issue.CreatedAt.UTC()
+	return issue, err
 }
 
 // Read the configured branch through its host. Caller holds the project lock.
@@ -690,6 +665,7 @@ func (s *Server) projectBase(ctx context.Context, pr p.Project) (string, error) 
 }
 
 func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decision) (p.Job, error) {
+	i.CreatedAt = i.CreatedAt.UTC()
 	h := s.hosts[pr.Name]
 	base, e := s.projectBase(ctx, pr)
 	if e != nil {
@@ -983,5 +959,5 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if err := d.save(ctx, pr, i.ID); err != nil {
 		return err
 	}
-	return s.release(s.owner(pr.Name, i.ID), i, &d)
+	return s.release(s.issueLeaseKey(pr.Name, i.ID), i, &d)
 }

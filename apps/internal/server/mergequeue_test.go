@@ -695,13 +695,14 @@ func TestQueueInterruptedVerificationsPauseUntilResume(t *testing.T) {
 	s, f, pr, _ := setup(t, false)
 	_, r := parkOne(t, s, f, pr)
 	ctx := t.Context()
+	vj, err := s.Claim(ctx)
+	if err != nil || vj.Queue == nil || vj.Head != r.Head {
+		t.Fatalf("first dispatch: %+v %v", vj, err)
+	}
 	for n := 1; n <= 3; n++ {
-		vj, err := s.Claim(ctx)
-		if err != nil || vj.Queue == nil || vj.Head != r.Head {
-			t.Fatalf("dispatch %d: %+v %v", n, vj, err)
-		}
 		advanceClock(t, s, 2*ttl)
-		if _, err := s.Claim(ctx); err != nil {
+		next, err := s.Claim(ctx)
+		if err != nil {
 			t.Fatal(err)
 		}
 		d := readDecisionOr(t, ctx, pr, "opaque")
@@ -709,11 +710,13 @@ func TestQueueInterruptedVerificationsPauseUntilResume(t *testing.T) {
 			t.Fatalf("interruption %d: %+v", n, d)
 		}
 		if n < 3 {
-			if d.Hold != "queue" || d.Lane == nil || d.Lane.Stage != laneWait {
-				t.Fatalf("the candidate must be dispatchable again: %+v", d)
+			if next.Queue == nil || next.Head != r.Head || next.Claim == vj.Claim ||
+				d.Hold != "queue" || d.Lane == nil || d.Lane.Stage != laneVerify || d.Lane.Claim != next.Claim {
+				t.Fatalf("the interrupted candidate must dispatch immediately: %+v, %+v", next, d)
 			}
-		} else if d.Hold != "paused" || d.Lane != nil || d.Handoff == nil || d.Handoff.Head != r.Head || !strings.Contains(d.Detail, "Runner") {
-			t.Fatalf("third interruption must pause with a handoff: %+v", d)
+			vj = next
+		} else if next.Claim != "" || d.Hold != "paused" || d.Lane != nil || d.Handoff == nil || d.Handoff.Head != r.Head || !strings.Contains(d.Detail, "Runner") {
+			t.Fatalf("third interruption must pause with a handoff: %+v, %+v", next, d)
 		}
 	}
 	if err := s.Act(ctx, p.Action{Action: "resume", Project: pr.Name, Issue: "opaque"}); err != nil {

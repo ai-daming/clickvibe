@@ -89,6 +89,8 @@ func countOrDefault(v, def int) int {
 // goroutine reads it while the run goroutine pauses and resumes, so every
 // access takes the lock; a pause or resume wakes the timer through the
 // coalescing channel so it re-arms for the exact unused remainder.
+// Local time.Now samples and Go timers use the monotonic, suspend-excluding
+// clock on macOS and Linux. Never convert them to UTC before computing a duration.
 type timeBudget struct {
 	mu       sync.Mutex
 	start    time.Time
@@ -323,10 +325,6 @@ func (t *team) watchBudget(ctx context.Context, cancel context.CancelFunc, done 
 				return
 			}
 		case <-timer.C:
-			if t.haltPending() != nil {
-				cancel()
-				return
-			}
 			if arm() {
 				cancel()
 				return
