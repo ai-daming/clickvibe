@@ -30,13 +30,20 @@ package server
 // reopen, stamping a first trusted time for a legacy record — happens
 // while the phase-two issue authority is held and after that same pass
 // re-validated the exact cycle, decision and lease. The decision's own
-// identity — its Git ref revision — is compared between the passes: a
-// closed-to-closed rewrite during the host read is a changed authority,
-// not a confirmation. For an unbound legacy caller a zero-timed mark is
-// the record the stamp exists to confirm (the stamp only adds a time and
-// the caller performs no further work), so absent and zero-timed are
-// deliberately alike for it; a timed mark or a revision change always
-// reports the round as stale. Nothing is mutated on
+// identity — its Git ref revision — is compared between the passes
+// BEFORE any Host-based mutation: a closed-to-closed rewrite during the
+// host read is a changed authority, not a confirmation, so a stale open
+// result must never withdraw a mark against an authority the host never
+// answered for. Withdrawal on a genuinely non-terminal local decision
+// stays inside the pass itself: it acts on the latest durable local fact
+// alone and never depends on what the host answered. For an unbound
+// legacy caller a zero-timed mark is the record the stamp exists to
+// confirm (the stamp only adds a time and the caller performs no further
+// work), so absent and zero-timed are alike within a pass — but the
+// mark's PRESENCE must be stable across the two passes: a mark that
+// appeared or disappeared during the host read means the round observed
+// two different records and the next round must stamp a settled one. A
+// timed mark or a revision change always reports the round as stale. Nothing is mutated on
 // a busy, failed or stale result: every failure verdict retains all data
 // and the caller retries on a later round. Host and decision read
 // failures keep the mark exactly as they are, with the redacted cause in
@@ -128,12 +135,13 @@ type terminalGateOpts struct {
 // confirmed verdict without Hold — the gate has already released the
 // authority after performing its own mutations under it.
 type terminalGateResult struct {
-	Verdict    string
-	Err        error
-	Unlock     func() // non-nil only on terminalConfirmed with Hold
-	Mark       endMark
-	Decision   decision
-	HostClosed bool
+	Verdict     string
+	Err         error
+	Unlock      func() // non-nil only on terminalConfirmed with Hold
+	Mark        endMark
+	MarkPresent bool // whether the pass that read Mark found a mark at all
+	Decision    decision
+	HostClosed  bool
 }
 
 // confirmIssueTerminal runs the shared two-phase terminal check for one
@@ -177,6 +185,28 @@ func (s *Server) confirmIssueTerminal(ctx context.Context, project, issue string
 	if second.Verdict != terminalConfirmed {
 		return second
 	}
+	if first.Decision.revision != second.Decision.revision {
+		// A closed-to-closed decision rewrite during the host read: the
+		// host answered for an authority that no longer exists, and the
+		// caller must not stamp, clear or reclaim on either observation.
+		// Checked BEFORE the reopen withdrawal below, so a stale open
+		// result can never mutate a mark against a rewritten authority.
+		// The next round's two passes read the settled revision and
+		// proceed then; nothing is lost, everything is kept.
+		second.Unlock()
+		second.Unlock = nil
+		return terminalGateResult{Verdict: terminalDecisionChanged, Mark: second.Mark, Decision: second.Decision}
+	}
+	if m.EndedAt.IsZero() && first.MarkPresent != second.MarkPresent {
+		// Unbound legacy caller: the mark's presence moved during the host
+		// read (a zero-timed record was inserted or withdrawn). This round
+		// observed two different records, so it must not stamp on the old
+		// observation; the next round sees a settled mark — present and
+		// zero-timed — and stamps it then.
+		second.Unlock()
+		second.Unlock = nil
+		return terminalGateResult{Verdict: terminalMarkChanged, Mark: second.Mark, Decision: second.Decision}
+	}
 	if !fresh.Closed {
 		// Externally reopened, confirmed against the still-held authority:
 		// withdraw the mark under it, keep every record, and release (a
@@ -188,16 +218,6 @@ func (s *Server) confirmIssueTerminal(ctx context.Context, project, issue string
 		second.Unlock()
 		second.Unlock = nil
 		return terminalGateResult{Verdict: terminalReopened, Mark: second.Mark, Decision: second.Decision}
-	}
-	if first.Decision.revision != second.Decision.revision {
-		// A closed-to-closed decision rewrite during the host read: the
-		// host answered for an authority that no longer exists, and the
-		// caller must not stamp, clear or reclaim on either observation.
-		// The next round's two passes read the settled revision and
-		// proceed then; nothing is lost, everything is kept.
-		second.Unlock()
-		second.Unlock = nil
-		return terminalGateResult{Verdict: terminalDecisionChanged, Mark: second.Mark, Decision: second.Decision}
 	}
 	releaseUnlessHeld := func() {
 		if !opts.Hold {
@@ -290,7 +310,7 @@ func (s *Server) issueTerminalPass(ctx context.Context, project, issue string, m
 		}
 		return fail(terminalNotTerminal, nil)
 	}
-	res := terminalGateResult{Verdict: terminalConfirmed, Mark: cur, Decision: d}
+	res := terminalGateResult{Verdict: terminalConfirmed, Mark: cur, MarkPresent: haveMark, Decision: d}
 	if hold {
 		res.Unlock = release
 	} else {

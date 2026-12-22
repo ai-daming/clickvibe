@@ -465,9 +465,9 @@ func TestTerminalGateDecisionRevisionChangedDuringHostRead(t *testing.T) {
 
 // An unbound legacy caller meeting a zero-timed mark in both passes
 // confirms and stamps it: a zero-timed mark IS the legacy record the
-// stamp exists to confirm (absent and zero-timed are deliberately alike
-// for unbound callers — the stamp only adds a time and never clears or
-// reclaims), while a timed mark remains mark_changed.
+// stamp exists to confirm (within a pass, absent and zero-timed are
+// alike for unbound callers — the stamp only adds a time and never
+// clears or reclaims), while a timed mark remains mark_changed.
 func TestTerminalGateLegacyStampOverZeroTimedMark(t *testing.T) {
 	s, f, _, _ := setup(t, false)
 	gh, j, _ := gateSetup(t, s, f)
@@ -488,5 +488,83 @@ func TestTerminalGateLegacyStampOverZeroTimedMark(t *testing.T) {
 	}
 	if res := s.confirmIssueTerminal(context.Background(), "demo", j.Issue.ID, endMark{}, terminalGateOpts{Stamp: true}); res.Verdict != terminalMarkChanged {
 		t.Fatalf("unbound timed verdict %s", res.Verdict)
+	}
+}
+
+// The decision revision comparison happens BEFORE any Host-based
+// mutation: a decision rewritten closed-to-closed while the host reports
+// OPEN must not let the stale open result withdraw the mark — the host
+// answered for an authority that no longer exists, so the verdict is
+// decision_changed and the mark survives untouched.
+func TestTerminalGateOpenWithDecisionRevisionChanged(t *testing.T) {
+	s, f, _, _ := setup(t, false)
+	gh, j, m := gateSetup(t, s, f)
+	f.issues[0].Closed = false // the host will answer open
+	res := endGateVerify(t, s, gh, j, m, func() {
+		d := readDecisionOr(t, context.Background(), s.projects["demo"], j.Issue.ID)
+		d.Detail = "rewritten while host read in flight"
+		if err := d.save(context.Background(), s.projects["demo"], j.Issue.ID); err != nil {
+			t.Fatalf("test decision rewrite: %v", err)
+		}
+	})
+	if res.Verdict != terminalDecisionChanged {
+		t.Fatalf("verdict %s err %v", res.Verdict, res.Err)
+	}
+	cur, ok := s.readIssueEnd("demo", j.Issue.ID)
+	if !ok || !cur.EndedAt.Equal(m.EndedAt) {
+		t.Fatalf("mark withdrawn by a stale open result: %+v ok=%v", cur, ok)
+	}
+	if unlock, ok := s.tryLockIssue(context.Background(), "demo", j.Issue.ID); !ok {
+		t.Fatal("changed-authority verdict held the issue authority")
+	} else {
+		unlock()
+	}
+}
+
+// For an unbound legacy caller the mark's PRESENCE must be stable across
+// the two passes: a zero-timed record inserted during the host read is
+// not stamped on the old (absent) observation — the next round sees a
+// settled zero-timed mark and stamps it — and a mark that disappeared
+// during the read is likewise mark_changed, never recreated by a stamp.
+func TestTerminalGateLegacyPresenceChangeAcrossPasses(t *testing.T) {
+	s, f, _, _ := setup(t, false)
+	gh, j, _ := gateSetup(t, s, f)
+	legacy := endMark{Project: "demo", Issue: j.Issue.ID}
+
+	// Absent in pass one, zero-timed inserted during the host read: keep
+	// everything, stamp nothing this round.
+	s.clearIssueEnd("demo", j.Issue.ID)
+	res := endGateVerify(t, s, gh, j, legacy, func() {
+		s.markIssueEnd("demo", j.Issue.ID, time.Time{})
+	})
+	if res.Verdict != terminalMarkChanged {
+		t.Fatalf("insert verdict %s err %v", res.Verdict, res.Err)
+	}
+	if cur, ok := s.readIssueEnd("demo", j.Issue.ID); !ok || !cur.EndedAt.IsZero() {
+		t.Fatalf("inserted zero-timed mark disturbed: %+v ok=%v", cur, ok)
+	}
+	// The settled zero-timed mark stamps on the next round.
+	gh.releaseGate()
+	if res := s.confirmIssueTerminal(context.Background(), "demo", j.Issue.ID, legacy, terminalGateOpts{Stamp: true}); res.Verdict != terminalConfirmed {
+		t.Fatalf("settled verdict %s err %v", res.Verdict, res.Err)
+	}
+	stamped, ok := s.readIssueEnd("demo", j.Issue.ID)
+	if !ok || stamped.EndedAt.IsZero() {
+		t.Fatalf("settled mark not stamped: %+v ok=%v", stamped, ok)
+	}
+
+	// Present in pass one, withdrawn during the host read: the stamp must
+	// not recreate a record that disappeared.
+	gh2 := newTerminalGateHost(f)
+	s.hosts["demo"] = gh2
+	s.markIssueEnd("demo", j.Issue.ID, time.Time{})
+	res = endGateVerify(t, s, gh2, j, legacy, func() {
+		s.clearIssueEnd("demo", j.Issue.ID)
+	})
+	if res.Verdict != terminalMarkChanged {
+		t.Fatalf("withdraw verdict %s err %v", res.Verdict, res.Err)
+	}
+	if _, ok := s.readIssueEnd("demo", j.Issue.ID); ok {
+		t.Fatal("stamp recreated a withdrawn mark")
 	}
 }
