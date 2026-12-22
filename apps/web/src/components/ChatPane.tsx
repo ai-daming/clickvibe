@@ -4,7 +4,7 @@ import type { ConvView, Item, Message } from '../api/types'
 import AttachmentEditor, { addPastedFiles, type AttachmentSet } from './AttachmentEditor'
 import MaterialView from './MaterialView'
 import SafeMarkdown from './SafeMarkdown'
-import { formatTime, roleName, turnOf } from '../lib/derive'
+import { formatTime, mergeTimeline, roleName, turnOf } from '../lib/derive'
 
 // ChatPane is the non-breaking single conversation flow: the same timeline
 // and the same composer survive issue creation. Before binding, the round
@@ -53,11 +53,12 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, acti
   }, [conv])
 
   const devMode = !!conv.issue_id
-  // The timeline of record: for bound conversations the merged issue-side
-  // discussion (Lead questions, dev comments, own server notices) replaces
-  // the snapshot's comment-only view; an empty or failed discussion read
-  // keeps the snapshot so the pane never blanks.
-  const timeline = issueMessages && issueMessages.length ? issueMessages : conv.messages
+  // The timeline of record: the snapshot's own history (pre-binding
+  // requirement chat and local server notices) unioned with the issue-side
+  // discussion (Lead questions, dev comments, own server notices), without
+  // duplicated bound messages; an empty or failed discussion read keeps the
+  // snapshot so the pane never blanks and pre-issue history never vanishes.
+  const timeline = mergeTimeline(conv.messages, issueMessages)
   const draft = pendingDraft(conv)
   // A waiting ticket is answered through the real reply action from this
   // same composer: the old console contract delivers the text via

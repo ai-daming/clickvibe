@@ -121,6 +121,50 @@ export function previewMaterialPath(convID: string, a: { id?: string; ref: strin
   return a.ref === expected ? expected : null
 }
 
+function attachmentKey(a: NonNullable<Message['attachments']>[number]): string {
+  if (a.id) return `id:${a.id}`
+  if (a.ref) return `ref:${a.ref}`
+  return `name:${a.name ?? ''}`
+}
+
+// Merge the conversation snapshot's own history (pre-binding requirement
+// chat plus local server notices) with the issue-side discussion
+// (GET /api/issues/discussion = issue comments + the bound conversation's
+// local server notices, see engine.go commentMessages). The discussion view
+// deliberately carries only comments and announcements, so replacing the
+// snapshot wholesale would drop the pre-issue history.
+//
+// The snapshot and the discussion overlap in two real contract shapes:
+//   - local server notices are copied verbatim into the discussion view
+//     (same role, text and timestamp; the discussion copy drops request_id);
+//   - a bound upload is stored locally as a role=user, text='' carrier with
+//     request_id + attachments, while the discussion view merges those
+//     attachment bytes onto the comment itself.
+// Drop only those mirrored local copies and keep everything else; identical
+// text at a different time is a distinct message and must survive.
+export function mergeTimeline(local: Message[], discussion: Message[] | null | undefined): Message[] {
+  if (!discussion || !discussion.length) return local
+  const mirrored = new Set(discussion.map((m) => `${m.role}\u0000${m.text.trim()}\u0000${m.at}`))
+  const discussionAtts = new Set<string>()
+  for (const m of discussion) {
+    for (const a of m.attachments ?? []) discussionAtts.add(attachmentKey(a))
+  }
+  const keptLocal = local.filter((m) => {
+    if (mirrored.has(`${m.role}\u0000${m.text.trim()}\u0000${m.at}`)) return false
+    const atts = m.attachments ?? []
+    if (m.role === 'user' && !m.text.trim() && atts.length > 0 && atts.every((a) => discussionAtts.has(attachmentKey(a)))) {
+      return false
+    }
+    return true
+  })
+  const merged = [...keptLocal, ...discussion]
+  return merged.sort((a, b) => {
+    const ta = new Date(a.at).getTime() || 0
+    const tb = new Date(b.at).getTime() || 0
+    return ta - tb
+  })
+}
+
 const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp']
 
 export function isImageType(ct?: string): boolean {

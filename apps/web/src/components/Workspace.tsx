@@ -19,11 +19,12 @@ export default function Workspace() {
   const [items, setItems] = useState<Item[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [conv, setConv] = useState<ConvView | null>(null)
-  // Issue-side discussion of the bound conversation (Lead questions and the
-  // issue comment thread) from GET /api/issues/discussion. null means the
-  // snapshot's own messages are the timeline (pre-binding, or the discussion
-  // read failed and the last good view is kept).
-  const [issueMessages, setIssueMessages] = useState<Message[] | null>(null)
+  // Issue-side discussion of the bound conversation, keyed by conversation
+  // and issue identity. The key makes stale data from a previously opened
+  // conversation invisible during the in-flight discussion fetch: setConv(B)
+  // renders immediately with B's own snapshot while A's discussion result is
+  // still held, and it can never be shown against B.
+  const [issueDiscussion, setIssueDiscussion] = useState<{ convId: string; issueId: string; messages: Message[] } | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [listError, setListError] = useState<string | null>(null)
   const [projectFilter, setProjectFilter] = useState('')
@@ -90,13 +91,13 @@ export default function Workspace() {
             )
             if (mine !== convGen.current) return
             const msgs = Array.isArray(d.messages) ? d.messages : []
-            setIssueMessages(msgs.length ? msgs : null)
+            setIssueDiscussion(msgs.length ? { convId: id, issueId: c.issue_id ?? '', messages: msgs } : null)
           } catch {
             if (mine !== convGen.current) return
-            setIssueMessages(null) // keep the snapshot timeline on failure
+            setIssueDiscussion(null) // keep the snapshot timeline on failure
           }
         } else {
-          setIssueMessages(null)
+          setIssueDiscussion(null)
         }
       } catch (err) {
         if (mine !== convGen.current) return
@@ -126,7 +127,7 @@ export default function Workspace() {
     convGen.current++ // in-flight detail responses die here
     setSelectedId(null)
     setConv(null)
-    setIssueMessages(null)
+    setIssueDiscussion(null)
     setError(null)
     setListOpen(false)
   }, [])
@@ -209,7 +210,13 @@ export default function Workspace() {
             <ChatPane
               key={conv.id}
               conv={conv}
-              issueMessages={issueMessages}
+              issueMessages={
+                issueDiscussion &&
+                issueDiscussion.convId === conv.id &&
+                issueDiscussion.issueId === (conv.issue_id ?? '')
+                  ? issueDiscussion.messages
+                  : null
+              }
               item={selectedTurn}
               modelEnabled={modelEnabled}
               actionBusy={actionBusy}

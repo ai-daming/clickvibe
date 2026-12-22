@@ -63,6 +63,9 @@ export interface Message {
   at: string
   role: string // user | assistant | server | lead | private
   text: string
+  // Bound Web uploads keep a local attachment-only carrier with the round's
+  // request id; the issue discussion merges those bytes onto the comment.
+  request_id?: string
   attachments?: Attachment[]
 }
 
