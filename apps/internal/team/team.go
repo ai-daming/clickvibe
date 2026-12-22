@@ -1475,6 +1475,8 @@ func (t *team) workerTurn(ctx context.Context, m *member, base string, inputs []
 	}
 }
 
+var errUnconfirmedDone = errors.New("worker exited after cv_done, delivery not confirmed")
+
 // A partial approval covers only the integrated candidate.
 func (t *team) outstanding() bool {
 	t.mu.Lock()
@@ -1492,8 +1494,16 @@ func (t *team) outstanding() bool {
 			continue
 		}
 		r := t.res[m.id]
-		if r == nil || r.err != nil || r.deleg != m.deleg && m.answerOf != r {
+		if r == nil || r.deleg != m.deleg && m.answerOf != r || errors.Is(r.err, errUnconfirmedDone) {
 			return true
+		}
+		if r.err != nil {
+			// A terminal failure is not live work. A later instruction still is.
+			for _, v := range t.inbox[m.id] {
+				if v.From == "lead" {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -1856,6 +1866,12 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		}
 		t.mu.Lock()
 		if !m.stopped {
+			// Once all attempts failed, the failed assignment is accounted for
+			// by finishWorker. Don't replay it on a later explicit retry. Preserve
+			// other inbox messages, including independent follow-ups, in order.
+			if !reply && m.role == "worker" && len(inbox) > 0 && inbox[0].item != "" && inbox[0].item == m.item {
+				inbox = inbox[1:]
+			}
 			t.inbox[m.id] = append(inbox, t.inbox[m.id]...)
 		}
 		t.mu.Unlock()
@@ -2238,7 +2254,7 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 					if inspectErr := t.verifyCandidate(m.wt, m.start); inspectErr != nil {
 						status = protocol.Diagnostic(inspectErr.Error())
 					}
-					return operation{}, fmt.Errorf("worker exited after cv_done, delivery not confirmed (%s): %w", status, err)
+					return operation{}, fmt.Errorf("%w (%s): %w", errUnconfirmedDone, status, err)
 				}
 			}
 			if watchCause != "" {

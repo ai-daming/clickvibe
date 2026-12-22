@@ -38,8 +38,20 @@ func TestWorkerResultRound(t *testing.T) {
 	if got := tm.result("w"); got != nil {
 		t.Fatalf("failed result integrable: %+v", got)
 	}
+	if tm.outstanding() {
+		t.Fatal("a terminal failure alone must not block the healthy subset")
+	}
+	tm.inbox = map[string][]msg{"w": {{From: "lead", item: "follow/1", Text: "new instruction"}}}
 	if !tm.outstanding() {
-		t.Fatal("failed current-round result must leave the run outstanding")
+		t.Fatal("uncovered follow-up was ignored after failure")
+	}
+	tm.inbox["w"] = []msg{{From: "system", Text: "notice"}}
+	if tm.outstanding() {
+		t.Fatal("a notification must not block delivery")
+	}
+	tm.res["w"].err = errUnconfirmedDone
+	if !tm.outstanding() {
+		t.Fatal("an unconfirmed handoff must be reconciled")
 	}
 
 	// A completed current-round result with no commits is integrable and
