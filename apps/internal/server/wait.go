@@ -118,23 +118,34 @@ func tailWithin(s string, budget int) string {
 }
 
 // waitLine renders the queryable wait state for one user-facing line: why,
-// which attempt, the absolute moment it continues at, and that no human
-// action is needed. The absolute time survives restarts and idle periods —
-// a relative duration would silently lie about a wait whose schedule the
-// record already fixed. The line is composed inside the diagnostic budget,
-// so the Item rendering never cuts the tail cause a second time.
+// which attempt, and that no human action is needed. It embeds no clock
+// time: a bare time string formatted in the host's timezone reads as the
+// user's local time and has misled East-eight-zone users by eight hours.
+// The absolute next retry moment is carried structurally on Item.WaitNext
+// and rendered by Reply in the display zone. The line is composed inside
+// the diagnostic budget, so the Item rendering never cuts the tail cause a
+// second time.
 func waitLine(w *extWait) string {
-	head := "外部服务暂时不可用，自动退避等待（第 " + strconv.Itoa(w.Count) + " 次，将于 " +
-		w.Next.Format("2006-01-02 15:04:05") + " 自动重试，无需人工介入）："
+	head := "外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 " + strconv.Itoa(w.Count) + " 次）："
 	// A checks-kind wait is a normal hosted-CI wait only when it was armed
 	// from a genuine pending verdict; one armed by a transient external
 	// read failure (Fault) keeps the same schedule but shows the fault
 	// wording, so a lost GitHub read never masquerades as healthy CI.
 	if w.Kind == "checks" && !w.Fault {
-		head = "正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 " + strconv.Itoa(w.Count) + " 次，将于 " +
-			w.Next.Format("2006-01-02 15:04:05") + " 自动复检）："
+		head = "正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 " + strconv.Itoa(w.Count) + " 次复检）："
 	}
-	return head + tailWithin(w.Reason, waitBudget-len([]rune(head)))
+	// The cause the user reads is the short Chinese summary when the stored
+	// redacted diagnostic matches a common transient wording — a long raw
+	// English error beside an automatic-retry sentence reads as a request
+	// for manual action. An unmatched cause keeps the stored diagnostic
+	// verbatim. The raw reason stays untouched in the persisted wait record
+	// and in the auditDelivery lines; only this display projection is
+	// summarized.
+	cause := p.TransientSummary(w.Reason)
+	if cause == "" {
+		cause = tailWithin(w.Reason, waitBudget-len([]rune(head)))
+	}
+	return head + cause
 }
 
 // writeProof says what one observed failure proves about the interrupted
@@ -198,7 +209,7 @@ func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *d
 		w.ExplicitUntil = next
 		d.Wait = w
 		d.Detail = waitLine(w)
-		s.auditDelivery(pr, i, d, kind, attemptWaiting, "第 "+strconv.Itoa(w.Count)+" 次等待，将于 "+next.Format("2006-01-02 15:04:05")+" 继续："+reason)
+		s.auditDelivery(pr, i, d, kind, attemptWaiting, "第 "+strconv.Itoa(w.Count)+" 次等待，将于 "+next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00")+" 继续："+reason)
 		return d.save(ctx, pr, i.ID)
 	}
 	w.ExplicitUntil = time.Time{}
@@ -214,7 +225,7 @@ func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *d
 	case proofWritten:
 		reason = "写入已发出，回执未确认：" + reason
 	}
-	s.auditDelivery(pr, i, d, kind, attemptWaiting, "第 "+strconv.Itoa(w.Count)+" 次自动退避，将于 "+w.Next.Format("2006-01-02 15:04:05")+" 重试："+reason)
+	s.auditDelivery(pr, i, d, kind, attemptWaiting, "第 "+strconv.Itoa(w.Count)+" 次自动退避，将于 "+w.Next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00")+" 重试："+reason)
 	return d.save(ctx, pr, i.ID)
 }
 

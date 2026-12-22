@@ -215,7 +215,7 @@ echo 'I finished this turn.'
 	if e != nil || it.Status != "blocked" {
 		t.Fatalf("the rate-limited issue must read as an automatic wait: %+v %v", it, e)
 	}
-	for _, want := range []string{"自动退避等待", "第 1 次", "无需人工介入", "rate limit"} {
+	for _, want := range []string{"正在自动退避重试", "第 1 次", "无需人工介入", "速率限制"} {
 		if !strings.Contains(it.Detail, want) {
 			t.Fatalf("the wait line must carry %q: %s", want, it.Detail)
 		}
@@ -615,9 +615,20 @@ func TestResilienceRemoteReadTransient(t *testing.T) {
 	if e != nil || it.Status != "blocked" {
 		t.Fatalf("the failed read must read as an automatic wait: %+v %v", it, e)
 	}
-	for _, want := range []string{"自动退避等待", "第 1 次", "无需人工介入", "comments upstream temporarily unreachable"} {
+	for _, want := range []string{"正在自动退避重试", "第 1 次", "无需人工介入", "外部服务暂时不可用（服务端故障）"} {
 		if !strings.Contains(it.Detail, want) {
 			t.Fatalf("the wait line must carry %q: %s", want, it.Detail)
+		}
+	}
+	// The persisted wait keeps the original redacted upstream reason while
+	// the projected line above carries only the short Chinese summary.
+	_, d := resFindDecision(t, pr, func(_ string, d resDecision) bool { return d.Wait != nil })
+	if d.Wait.Kind != "model" || d.Wait.Count != 1 {
+		t.Fatalf("persisted wait kind and count: %+v", d.Wait)
+	}
+	for _, want := range []string{"HTTP 503", "comments upstream temporarily unreachable"} {
+		if !strings.Contains(d.Wait.Reason, want) {
+			t.Fatalf("persisted wait reason must keep %q: %+v", want, d.Wait.Reason)
 		}
 	}
 	if it.Status == "paused" || it.Status == "approval" || it.Status == "needs_input" {
