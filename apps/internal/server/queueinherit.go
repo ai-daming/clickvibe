@@ -54,11 +54,22 @@ func queueApprovalNeed(ctx context.Context, pr p.Project, slot *laneSlot, base, 
 	if !validApprovalTraceCredentials(t) {
 		return true, nil, "原批准审计凭据不符合渠道契约，不可沿用"
 	}
-	// The trace must bind the chain it travels with: the approved commit is
-	// the carried candidate or one of its ancestors, and its baseline is
-	// the reviewed baseline the carried candidate's own patch is measured
-	// against. Anything else is an unprovable pairing — fail closed.
+	// The trace must bind the chain it travels with: either the original
+	// human approval of the reviewed candidate — the approved commit is the
+	// carried candidate and its baseline is the one the carried diffs are
+	// measured against — or the immediately preceding queue synthesis whose
+	// fresh human approval the candidate carries (a synthesized head may be
+	// approved on its own baseline, and a further pure advance must inherit
+	// that approval, never re-ask). Anything else is an unprovable pairing
+	// — fail closed.
 	anc, err := isAncestorSHA(ctx, pr, t.Head, slot.Head)
+	// A fresh human approval binds the exact synthesized head on its own
+	// synthesis baseline; it travels through a further pure advance and
+	// must be inherited there, never re-asked. Otherwise the trace is the
+	// original approval, judged against the reviewed baseline.
+	if slot.Queue != nil && t.Head == slot.Queue.Synth {
+		slot.Review.Base = slot.Queue.SynthBase
+	}
 	if err != nil || !anc || t.Base != slot.Review.Base {
 		return true, nil, "原批准凭据与队列候选的派生链不符，不可沿用"
 	}

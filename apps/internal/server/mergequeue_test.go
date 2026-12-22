@@ -191,8 +191,8 @@ func TestQueueSerialLanesSynthesizeAndMergeInOrder(t *testing.T) {
 	}
 	// The synthesized candidate parks for its fresh approval (#667), and
 	// the approval hold releases its lane position: the second candidate
-	// re-verifies while the first waits for its human.
-	f.pr = p.PR{} // the fixture records one PR; the lane now looks at issue 2
+	// re-verifies while the first waits for its human. The host records
+	// each issue's own PR, so issue 2's publish never shadows issue 1's.
 	tip2, err := s.Claim(ctx)
 	if err != nil || tip2.Issue.ID != "2" || tip2.Queue == nil || tip2.Base != f.base {
 		t.Fatalf("second candidate must follow in the same lane: %+v %v", tip2, err)
@@ -227,10 +227,13 @@ func TestQueueSerialLanesSynthesizeAndMergeInOrder(t *testing.T) {
 		t.Fatalf("the merged candidate must have left the lane: %+v", laneOf(t, pr, "opaque"))
 	}
 
-	// The second candidate's synthesis predates the first merge: its own
-	// approval-time merge sees the advanced tip and re-parks for one more
-	// mechanical re-verification, carrying its fresh approval trace.
-	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: "2", Head: syn2}); err != nil {
+	// The second candidate's synthesis predates the first merge: the target
+	// moves again before the human approves it, so its approval-time merge
+	// sees the advanced tip and re-parks for one more mechanical
+	// re-verification, carrying its fresh approval trace.
+	advance(t, f, pr, "three.txt", "3")
+	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: "2", Head: syn2,
+		Source: "web", Actor: "web:basic:alice", RequestID: "req-synth-667-2"}); err != nil {
 		t.Fatal(err)
 	}
 	vj3, err := s.Claim(ctx)
@@ -793,8 +796,10 @@ func TestQueueMergeRefusalCountsAfterAcceptance(t *testing.T) {
 	// repository refusal charges the queue failure counter and pauses on
 	// the third failure.
 	approveSynthHeld(t, s, pr, "opaque", syn)
-	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: "opaque", Head: syn}); err != nil {
-		t.Fatalf("a repository merge refusal is a visible queue outcome, not an error: %v", err)
+	// The pause is the visible queue outcome the approval surfaces: the
+	// action reports the recorded diagnostic instead of returning cleanly.
+	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: "opaque", Head: syn}); err == nil || !strings.Contains(err.Error(), "draft") {
+		t.Fatalf("a repository merge refusal is a visible queue outcome, not a clean return: %v", err)
 	}
 	d := readDecisionOr(t, ctx, pr, "opaque")
 	if d.Hold != "paused" || d.Drifts != 3 || d.DriftBase != vj.Base || d.CIFixes != 0 || d.Wait != nil ||

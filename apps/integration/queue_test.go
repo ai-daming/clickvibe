@@ -215,10 +215,24 @@ func TestQueueE2ELocalMechanicalReverify(t *testing.T) {
 	// commit, no model wake.
 	runOneQueueJob(t, desk, httpd.URL, false)
 
-	// The synthesized candidate merged in order; the recorded review keeps
-	// its original binding and the derivation is documented.
+	// A queue synthesis never auto-merges on its own: even the verified,
+	// unprotected synthesis fails closed to a fresh human approval (#667),
+	// and only the exact synthesized head merges under it.
+	it, e = desk.Item(ctx, pr.Name, b.ID)
+	if e != nil || it.Status != "approval" || it.PR.Head == headB || it.PR.Merged {
+		t.Fatalf("the verified synthesis must wait for a fresh approval: %+v %v", it, e)
+	}
+	synth := it.PR.Head
+	if e := desk.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: b.ID, Head: synth,
+		Source: "web", Actor: "web:basic:alice", RequestID: "human-synth"}); e != nil {
+		t.Fatal(e)
+	}
+
+	// The issue closes after the approved synthesis merges in order; the
+	// recorded review keeps its original binding and the derivation is
+	// documented.
 	if !hHas(t, h, b.ID) {
-		t.Fatal("the issue must close after the verified synthesis merges")
+		t.Fatal("the issue must close after the approved synthesis merges")
 	}
 	if got := git(t, pr.Path, "show", "main:docs.txt"); got != "docs" {
 		t.Fatalf("the synthesized candidate must merge on the moved baseline: %q", got)
@@ -235,7 +249,6 @@ func TestQueueE2ELocalMechanicalReverify(t *testing.T) {
 	if e != nil || !merged.Merged || merged.Head != main {
 		t.Fatalf("the merged PR must record the synthesized head: %+v %v", merged, e)
 	}
-	synth := merged.Head
 	d, ok := queueDecision(t, pr, headB)
 	if !ok || d.Delivery == nil || d.Delivery.Queue == nil {
 		t.Fatalf("the decision must document the derivation: %+v", d)

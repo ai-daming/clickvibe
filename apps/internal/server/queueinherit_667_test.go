@@ -795,3 +795,89 @@ func TestQueueSynthesizedUnapprovedUnprotectedNeedsFreshApproval667(t *testing.T
 		t.Fatalf("the fresh approval must merge the synthesized head: %+v", f)
 	}
 }
+
+// A fresh human approval binds the exact synthesized head on its own
+// synthesis baseline. When the target advances again before that approval
+// can merge and the queue re-synthesizes the identical patch purely
+// mechanically, the carried fresh approval is inherited — the derivation
+// chain check accepts the trace bound to the carried synthesis itself,
+// independently of the original model-review baseline, and the audit keeps
+// the whole derivation. A trace bound to some other synthesis commit, or
+// to the synthesis head with a baseline it was not approved on, still
+// fails closed.
+func TestQueueFreshApprovalOfSynthesisInheritsOnFurtherAdvance(t *testing.T) {
+	s, f, pr, _ := setup(t, true)
+	ctx := t.Context()
+	j, r := readyFor(t, s, "opaque", "one.txt")
+	if err := s.Finish(ctx, j.Claim, r); err != nil {
+		t.Fatal(err)
+	}
+	advance(t, f, pr, "base0", "0")
+	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: "opaque", Head: r.Head,
+		Source: "web", Actor: "web:basic:alice", RequestID: "req-origin"}); err != nil {
+		t.Fatal(err)
+	}
+	vj, err := s.Claim(ctx)
+	if err != nil || vj.Queue == nil {
+		t.Fatal(vj, err)
+	}
+	// Break the carried trace's provability so the first synthesis cannot
+	// inherit the original approval and must earn a fresh one: exactly the
+	// human decision this regression then carries forward.
+	d := readDecisionOr(t, ctx, pr, "opaque")
+	d.Lane.Approval.Head = "0123456789abcdef0123456789abcdef01234567"
+	if err := d.save(ctx, pr, "opaque"); err != nil {
+		t.Fatal(err)
+	}
+	syn1 := synth(t, pr, vj.Base, r.Head, j.Branch)
+	if err := s.Finish(ctx, vj.Claim, verifyResult(r, syn1)); err != nil {
+		t.Fatal(err)
+	}
+	if d := readDecisionOr(t, ctx, pr, "opaque"); d.Hold != "approval" || d.Delivery.PR.Head != syn1 {
+		t.Fatalf("the unprovable origin must leave the synthesis at the approval hold: %+v", d)
+	}
+	// The target moves again before the human decides, and the fresh
+	// approval parks the carried synthesis for a further mechanical
+	// re-verification, carrying the trace bound to the synthesis on its own
+	// baseline.
+	syn1Base := vj.Base
+	advance(t, f, pr, "base0", "00")
+	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: "opaque", Head: syn1,
+		Source: "web", Actor: "web:basic:alice", RequestID: "req-synth"}); err != nil {
+		t.Fatalf("approving a candidate whose baseline moved must park it in the merge queue: %v", err)
+	}
+	d = readDecisionOr(t, ctx, pr, "opaque")
+	if d.Hold != "queue" || d.Lane == nil || d.Lane.Approval == nil ||
+		d.Lane.Approval.Head != syn1 || d.Lane.Approval.Base != syn1Base {
+		t.Fatalf("the approved synthesis must re-park with its own trace: %+v", d)
+	}
+	vj2, err := s.Claim(ctx)
+	if err != nil || vj2.Queue == nil || vj2.Head != syn1 || vj2.Base == syn1Base {
+		t.Fatalf("the carried synthesis re-verifies on the moved tip: %+v %v", vj2, err)
+	}
+	syn2 := synth(t, pr, vj2.Base, syn1, j.Branch)
+	if err := s.Finish(ctx, vj2.Claim, verifyResult(r, syn2)); err != nil {
+		t.Fatal(err)
+	}
+	// The pure re-synthesis inherits the carried fresh approval: no second
+	// human click, the delivery keeps the exact approved binding, and the
+	// audit names the derivation end to end.
+	if f.merges != 1 || !f.issues[0].Closed {
+		t.Fatalf("the re-synthesis must inherit the carried fresh approval and merge: %+v", f)
+	}
+	d = readDecisionOr(t, ctx, pr, "opaque")
+	if !d.Delivery.Authorized || d.Delivery.PR.Head != syn2 || d.Delivery.Approval == nil ||
+		d.Delivery.Approval.Head != syn1 || d.Delivery.Approval.Base != syn1Base ||
+		d.Delivery.Approval.RequestID != "req-synth" {
+		t.Fatalf("the inherited trace must keep the exact approved synthesis binding: %+v", d.Delivery)
+	}
+	var inherited *p.Event
+	for _, e := range deliveryAuditEvents(t, s, pr, "opaque") {
+		if e.To == "queue/noted" && strings.Contains(e.Text, "沿用原人工批准") && strings.Contains(e.Text, syn2) {
+			inherited = &e
+		}
+	}
+	if inherited == nil || inherited.Candidate != syn2 || !strings.Contains(inherited.Text, syn1) {
+		t.Fatalf("the inheritance audit must name the approved synthesis and the final one: %+v", inherited)
+	}
+}

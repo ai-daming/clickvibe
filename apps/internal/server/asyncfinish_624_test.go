@@ -302,13 +302,23 @@ func TestQueueReceiptReplayAnnouncesCompletionOnce(t *testing.T) {
 	for len(ch) > 0 {
 		got = append(got, <-ch)
 	}
-	if len(got) != 1 || got[0].RequestID != id || !strings.Contains(got[0].Text, "已合入") {
+	// The approval's own receipt (the approval request id) precedes the
+	// delivery; the finish notice itself must appear exactly once, under
+	// the stable id.
+	var notices []p.Comment
+	for _, c := range got {
+		if c.RequestID == id {
+			notices = append(notices, c)
+		}
+	}
+	if len(notices) != 1 || !strings.Contains(notices[0].Text, "已合入") {
 		t.Fatalf("exactly one completion notice under the stable id: %+v", got)
 	}
 	if d := readDecisionOr(t, ctx, pr, j.Issue.ID); d.Hold != "closed" || d.FinishNotice != "" {
 		t.Fatalf("the announced notice clears the identifier: %+v", d)
 	}
 	// A replayed reconciliation pass of the settled terminal re-announces nothing.
+	announced := len(got)
 	advanceClock(t, s, waitBackoff(2, "merge")+time.Minute)
 	if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
 		t.Fatal(err, job)
@@ -316,7 +326,7 @@ func TestQueueReceiptReplayAnnouncesCompletionOnce(t *testing.T) {
 	for len(ch) > 0 {
 		got = append(got, <-ch)
 	}
-	if len(got) != 1 {
-		t.Fatalf("a settled terminal never re-announces: %+v", got)
+	if len(got) != announced {
+		t.Fatalf("a settled terminal never re-announces: %+v", got[announced:])
 	}
 }

@@ -70,7 +70,8 @@ func approveSynth(t *testing.T, s *Server, pr p.Project, issue, syn string) {
 	if d.Hold != "approval" || d.Delivery == nil || d.Delivery.Authorized || d.Delivery.PR.Head != syn {
 		t.Fatalf("the synthesized candidate must wait for a fresh approval: hold=%s delivery=%+v", d.Hold, d.Delivery)
 	}
-	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: issue, Head: syn}); err != nil {
+	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: issue, Head: syn,
+		Source: "web", Actor: "web:basic:alice", RequestID: "req-synth-667"}); err != nil {
 		t.Fatalf("approve the synthesized candidate: %v", err)
 	}
 }
