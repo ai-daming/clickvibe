@@ -3,6 +3,7 @@ package protocol
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestStatusReply(t *testing.T) {
@@ -27,18 +28,29 @@ func TestStatusReply(t *testing.T) {
 // the sentence as the fallback.
 func TestBlockedChecksReplyDoesNotDuplicateWaitSentence(t *testing.T) {
 	t.Parallel()
-	waitLine := "正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 2 次，将于 2026-12-22 09:50:03 自动复检）：必需检查 “apps” 尚未上报或仍在运行"
-	x := Item{Status: "blocked", WaitKind: "checks", Issue: Issue{ID: "558"}, Detail: waitLine}
+	next := time.Date(2026, 12, 22, 1, 50, 3, 0, time.UTC) // 09:50:03 +08:00
+	waitLine := "正在等待 CI 检查完成，通过后自动合入，无需人工介入（已查询 2 次）：必需检查 “apps” 尚未上报或仍在运行"
+	x := Item{Status: "blocked", WaitKind: "checks", Issue: Issue{ID: "558"}, Detail: waitLine, WaitNext: &next}
 	got := x.Reply()
 	if n := strings.Count(got, "正在等待 CI 检查完成"); n != 1 {
 		t.Fatalf("the CI wait sentence appears exactly once: %d in %q", n, got)
 	}
-	if !strings.Contains(got, "第 2 次") || !strings.Contains(got, "2026-12-22 09:50:03") {
-		t.Fatalf("the wait line's count and absolute next check stay visible: %q", got)
+	for _, want := range []string{"已查询 2 次", "2026-12-22 09:50:03 +08:00", "自动查询状态"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("the wait line's query count and absolute next query stay visible: %q", got)
+		}
+	}
+	if strings.Contains(got, "复检") {
+		t.Fatalf("a normal CI wait never reads as a re-run: %q", got)
 	}
 	fallback := Item{Status: "blocked", WaitKind: "checks", Issue: Issue{ID: "558"}}
-	if fb := fallback.Reply(); !strings.Contains(fb, "正在等待 CI 检查完成") {
+	if fb := fallback.Reply(); !strings.Contains(fb, "正在等待 CI 检查完成") || strings.Contains(fb, "复检") {
 		t.Fatalf("a Detail-less checks wait keeps the sentence: %q", fb)
+	}
+	legacy := Item{Status: "blocked", WaitKind: "checks", Issue: Issue{ID: "558"},
+		Detail: "正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 2 次，将于 2026-12-22 09:50:03 自动复检）：必需检查 “apps” 尚未上报或仍在运行"}
+	if lg := legacy.Reply(); strings.Count(lg, "正在等待 CI 检查完成") != 1 || !strings.Contains(lg, "第 2 次") || !strings.Contains(lg, "2026-12-22 09:50:03") {
+		t.Fatalf("a legacy stored wait line keeps its head and baked time: %q", lg)
 	}
 	other := Item{Status: "blocked", Issue: Issue{ID: "558"}, Detail: "外部服务暂时不可用"}
 	if got := other.Reply(); !strings.Contains(got, "当前受阻") || !strings.Contains(got, "外部服务暂时不可用") {

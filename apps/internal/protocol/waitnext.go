@@ -22,7 +22,7 @@ func (it Item) waitNextLine() string {
 	}
 	verb := "自动重试"
 	if it.WaitKind == "checks" {
-		verb = "自动复检"
+		verb = "自动查询状态"
 	}
 	t := it.WaitNext.In(DisplayZone)
 	return "将于 " + t.Format("2006-01-02 15:04:05 -07:00") + " " + verb + "，无需人工介入。"
@@ -74,15 +74,16 @@ var waitHeadRe = regexp.MustCompile(`^(?:` +
 	`外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 \d+ 次）：|` +
 	`外部服务暂时不可用，自动退避等待（第 \d+ 次，将于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?: \(UTC\+\d{2}:\d{2}\))? 自动重试，无需人工介入）(?:：|: )|` +
 	`外部服务暂时不可用，自动退避等待（第 \d+ 次），无需人工介入：|` +
-	`正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 \d+ 次复检）：|` +
+	`正在等待 CI 检查完成，通过后自动合入，无需人工介入（(?:第 \d+ 次复检|已查询 \d+ 次)）：|` +
 	`正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 \d+ 次，将于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?: \(UTC\+\d{2}:\d{2}\))? 自动复检）(?:：|: )|` +
-	`正在等待 CI 检查完成，通过后将进入人工审批，无需人工介入（第 \d+ 次复检）：|` +
+	`正在等待 CI 检查完成，通过后将进入人工审批，无需人工介入（(?:第 \d+ 次复检|已查询 \d+ 次)）：|` +
 	`正在等待 CI 检查完成，通过后将进入人工审批，无需人工介入（第 \d+ 次，将于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?: \(UTC\+\d{2}:\d{2}\))? 自动复检）(?:：|: ))`)
 
 // splitWaitHead recognizes a persisted wait line's head only at the very
 // start of the diagnostic and only in a shape the server has actually
-// generated (see waitHeadRe): the current clock-free head, the legacy head
-// with its baked-in clock, or the older trailing-marker head. A marker
+// generated (see waitHeadRe): the current clock-free query head, its older
+// stored re-check wording, the legacy head with its baked-in clock, or the
+// older trailing-marker head. A marker
 // like 无需人工介入 appearing anywhere else — inside a diagnostic body, an
 // upstream message quoting it, whatever — never makes a wait line: a
 // Detail that does not begin with a real generated head is a bare cause,

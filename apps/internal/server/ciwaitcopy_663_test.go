@@ -70,8 +70,11 @@ func TestPendingCILineIsChineseWithoutInternalWording(t *testing.T) {
 	if strings.Contains(reply, "not reported") || strings.Contains(reply, "github verify") {
 		t.Fatalf("the raw English internal string never reaches the user: %q", reply)
 	}
-	if !strings.Contains(reply, "“apps”") || !strings.Contains(reply, "自动复检") {
-		t.Fatalf("the user line names the owed check and the next check time: %q", reply)
+	if !strings.Contains(reply, "“apps”") || !strings.Contains(reply, "已查询 1 次") || !strings.Contains(reply, "自动查询状态") {
+		t.Fatalf("the user line names the owed check and the next status query: %q", reply)
+	}
+	if strings.Contains(reply, "复检") {
+		t.Fatalf("a normal CI wait no longer reads as a re-run: %q", reply)
 	}
 	if n := strings.Count(reply, "正在等待 CI 检查完成"); n != 1 {
 		t.Fatalf("the wait sentence appears exactly once: %d in %q", n, reply)

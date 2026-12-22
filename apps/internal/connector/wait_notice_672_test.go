@@ -38,7 +38,14 @@ var waitNoticeCases = []waitNoticeCase{
 		absent: []string{"需要人工处理", "当前受阻", "GitHub HTTP 503"}, // the raw English error never reaches the user
 	},
 	{
-		name: "hosted CI wait (genuine checks verdict)",
+		name: "hosted CI wait (current clock-free query wording)",
+		item: protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "blocked", WaitKind: "checks",
+			Detail: "正在等待 CI 检查完成，通过后自动合入，无需人工介入（已查询 2 次）：必需检查 “apps” 尚未上报或仍在运行"},
+		want:   []string{"正在等待 CI 检查完成", "无需人工介入", "已查询 2 次"},
+		absent: []string{"当前受阻。", "复检"},
+	},
+	{
+		name: "legacy stored hosted CI wait keeps its baked-clock head",
 		item: protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "blocked", WaitKind: "checks",
 			Detail: "正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 2 次，将于 2026-12-22 09:50:03 (UTC+08:00) 自动复检）：必需检查 “apps” 尚未上报或仍在运行"},
 		want:   []string{"正在等待 CI 检查完成", "无需人工介入", "自动复检"},
@@ -108,11 +115,11 @@ func waitNoticeItems() []waitNoticeCase {
 			next:   &utcNext,
 		},
 		waitNoticeCase{
-			name: "checks wait with structured next re-check",
+			name: "checks wait with structured next status query",
 			item: protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "blocked", WaitKind: "checks",
-				Detail: "正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 2 次）：必需检查 “apps” 尚未上报或仍在运行"},
-			want:   []string{"自动复检", "无需人工介入"},
-			absent: []string{"当前受阻"},
+				Detail: "正在等待 CI 检查完成，通过后自动合入，无需人工介入（已查询 2 次）：必需检查 “apps” 尚未上报或仍在运行"},
+			want:   []string{"已查询 2 次", "自动查询状态", "无需人工介入"},
+			absent: []string{"当前受阻", "复检"},
 			next:   &utcNext,
 		},
 	)

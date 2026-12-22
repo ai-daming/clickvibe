@@ -35,8 +35,9 @@ func TestAutoWaitReplyRendersRetryAndSummary(t *testing.T) {
 	}
 
 	x.WaitKind = "checks"
-	if got = x.Reply(); !strings.Contains(got, "自动复检") {
-		t.Fatalf("a checks wait names the re-check: %q", got)
+	x.Detail = "正在等待 CI 检查完成，通过后自动合入，无需人工介入（已查询 2 次）：必需检查 “apps” 尚未上报或仍在运行"
+	if got = x.Reply(); !strings.Contains(got, "自动查询状态") || !strings.Contains(got, "已查询 2 次") || strings.Contains(got, "复检") {
+		t.Fatalf("a checks wait names the automatic status query, not a re-run: %q", got)
 	}
 }
 

@@ -137,9 +137,9 @@ func waitLine(w *extWait) string {
 	// read failure (Fault) keeps the same schedule but shows the fault
 	// wording, so a lost GitHub read never masquerades as healthy CI.
 	if w.Kind == "checks" && !w.Fault {
-		head = "正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 " + strconv.Itoa(w.Count) + " 次复检）："
+		head = "正在等待 CI 检查完成，通过后自动合入，无需人工介入（已查询 " + strconv.Itoa(w.Count) + " 次）："
 		if w.Approval {
-			head = "正在等待 CI 检查完成，通过后将进入人工审批，无需人工介入（第 " + strconv.Itoa(w.Count) + " 次复检）："
+			head = "正在等待 CI 检查完成，通过后将进入人工审批，无需人工介入（已查询 " + strconv.Itoa(w.Count) + " 次）："
 		}
 	}
 	// The cause the user reads is the short Chinese summary when the stored
