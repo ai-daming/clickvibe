@@ -8,9 +8,13 @@ package server
 // merges, closes or otherwise repeats an external delivery write.
 
 import (
+	"context"
+	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -340,5 +344,288 @@ func TestDeliveryAuditUnknownMergeOutcomeSurvivesRestartAndReconcilesOnce(t *tes
 	}
 	if f.merges != 1 || f.closes != 1 {
 		t.Fatalf("post-reconciliation recovery repeated external writes: merges %d closes %d", f.merges, f.closes)
+	}
+}
+
+// auditReceiptFixture scripts a lost review or close receipt: the external
+// write lands (the platform truth records it), its response or confirming
+// read is lost transiently, and later reads serve that recorded truth.
+type auditReceiptFixture struct {
+	*gated
+	reviewLost    bool
+	closeReadLost bool
+}
+
+func (h *auditReceiptFixture) RecordReview(ctx context.Context, pr p.PR, rev p.Review) error {
+	_ = h.gated.fixture.RecordReview(ctx, pr, rev)
+	if h.reviewLost {
+		h.reviewLost = false
+		return writeAttemptedErr("gh: HTTP 503: Service Unavailable")
+	}
+	return nil
+}
+
+func (h *auditReceiptFixture) Get(ctx context.Context, id string) (p.Issue, error) {
+	if h.closeReadLost && h.gated.fixture.closes > 0 {
+		h.closeReadLost = false
+		return p.Issue{}, waitErr("gh: HTTP 503: Service Unavailable")
+	}
+	return h.gated.fixture.Get(ctx, id)
+}
+
+// preservedDeliveryFacts reads the durably preserved audit facts from the
+// spool: the stage/outcome keys and the exact event IDs whose archive
+// writes did not confirm.
+func preservedDeliveryFacts(t *testing.T, s *Server) (map[string]int, map[string]bool) {
+	t.Helper()
+	stages, ids := map[string]int{}, map[string]bool{}
+	ents, err := os.ReadDir(s.auditSpoolDir())
+	if os.IsNotExist(err) {
+		return stages, ids
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range ents {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(s.auditSpoolDir(), ent.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rec preservedAudit
+		if err := json.Unmarshal(b, &rec); err != nil {
+			t.Fatal(err)
+		}
+		stages[rec.Event.To]++
+		ids[rec.Event.ID] = true
+	}
+	return stages, ids
+}
+
+// A lost review receipt is reconciled by reading the platform truth once
+// the backoff is due; the recovered confirmation keeps the review
+// attempt's request identity, survives an audit archive outage and a
+// restart with its preserved facts, and the external review is written
+// exactly once. Recovery writes only audit records.
+func TestDeliveryAuditReviewReceiptRecoveryPreservesOnce(t *testing.T) {
+	t.Parallel()
+	s, f, pr, root := setup(t, false)
+	h := &auditReceiptFixture{gated: &gated{fixture: f}, reviewLost: true}
+	s.hosts[pr.Name] = h
+	ctx := t.Context()
+	j, r := ready(t, s)
+	issue := j.Issue.ID
+	blocker := s.logdir(pr.Name, issue)
+	blockArchiveDir(t, blocker)
+
+	if err := s.Finish(ctx, j.Claim, r); err != nil {
+		t.Fatalf("the lost review receipt must arm a wait, not fail: %v", err)
+	}
+	if f.records != 1 || f.merges != 0 || f.closes != 0 {
+		t.Fatalf("external writes after lost review receipt = records %d merges %d closes %d, want 1/0/0",
+			f.records, f.merges, f.closes)
+	}
+	d := readDecisionOr(t, ctx, pr, issue)
+	if d.Delivery == nil || d.Delivery.Pending != "review" || d.Wait == nil || d.Wait.Kind != "review" {
+		t.Fatalf("business state must keep the unknown review receipt pending: %+v %+v", d.Delivery, d.Wait)
+	}
+	// The pre-write attempt and the unknown receipt are already durable
+	// before the archive returns; the recovery keeps only audit records.
+	preserved, preservedIDs := preservedDeliveryFacts(t, s)
+	if preserved["review/attempt"] == 0 || preserved["review/unconfirmed"] == 0 || preserved["review/confirmed"] != 0 {
+		t.Fatalf("preserved review facts = %v, want attempt+unconfirmed and no confirmed yet", preserved)
+	}
+	pending := s.AuditPreservationStatus(ctx).Pending
+	if pending == 0 {
+		t.Fatal("audit outage must be a visible gap")
+	}
+
+	// A restarted Server keeps the pending business state and every
+	// preserved audit fact, and never repeats any external write.
+	s2, err := New(root, []p.Project{pr}, map[string]p.Host{pr.Name: h}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := s2.AuditPreservationStatus(ctx); st.Pending != pending {
+		t.Fatalf("restart lost preserved review facts: %d -> %d", pending, st.Pending)
+	}
+	if f.records != 1 || f.merges != 0 || f.closes != 0 {
+		t.Fatalf("restart repeated external writes: %+v", f)
+	}
+
+	// Restoring the archive supplements exactly the preserved facts; the
+	// business result is still unknown, so no confirmed review exists yet.
+	unblockArchiveDir(t, blocker)
+	if st := s2.RecoverAuditPreservation(ctx); !st.Complete || st.Pending != 0 {
+		t.Fatalf("recovery left audit gaps: %+v", st)
+	}
+	es := deliveryAuditEvents(t, s2, pr, issue)
+	attempt, unknown := findAudit(es, "review/attempt"), findAudit(es, "review/unconfirmed")
+	if attempt == nil || unknown == nil || countAudit(es, "review/confirmed") != 0 {
+		t.Fatalf("recovered review facts before readback = %+v", es)
+	}
+	if !preservedIDs[attempt.ID] || !preservedIDs[unknown.ID] {
+		t.Fatalf("recovered review facts are not the preserved facts: %v", preservedIDs)
+	}
+	if f.records != 1 || f.merges != 0 || f.closes != 0 {
+		t.Fatalf("audit recovery repeated external writes: %+v", f)
+	}
+
+	// The due pass reads the platform truth, confirms the one review
+	// write, and continues the delivery; no review is recorded again.
+	advanceClock(t, s2, waitBackoff(1, "review")+time.Minute)
+	if _, err := s2.Claim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if f.records != 1 || f.merges != 1 || f.closes != 1 {
+		t.Fatalf("readback reconciliation repeated writes: records %d merges %d closes %d, want 1/1/1",
+			f.records, f.merges, f.closes)
+	}
+	if d3 := readDecisionOr(t, ctx, pr, issue); d3.Hold != "closed" || d3.Delivery == nil || d3.Delivery.Pending != "" {
+		t.Fatalf("reconciled delivery not complete: %+v", d3)
+	}
+	es = deliveryAuditEvents(t, s2, pr, issue)
+	for _, stage := range []string{"review/attempt", "review/unconfirmed", "review/confirmed",
+		"merge/attempt", "merge/confirmed", "close/attempt", "close/confirmed", "deliver/confirmed"} {
+		if n := countAudit(es, stage); n != 1 {
+			t.Fatalf("stage %s recorded %d times, want exactly 1: %+v", stage, n, es)
+		}
+	}
+	attempt = findAudit(es, "review/attempt")
+	unknown = findAudit(es, "review/unconfirmed")
+	confirmed := findAudit(es, "review/confirmed")
+	if attempt.Audit.RequestID == "" || attempt.Audit.RequestID != unknown.Audit.RequestID ||
+		attempt.Audit.RequestID != confirmed.Audit.RequestID {
+		t.Fatalf("review receipts do not share request identity: %q / %q / %q",
+			attempt.Audit.RequestID, unknown.Audit.RequestID, confirmed.Audit.RequestID)
+	}
+	if preservedIDs[confirmed.ID] {
+		t.Fatalf("the post-outage confirmation was written into the spool, not the archive: %s", confirmed.ID)
+	}
+
+	// A further restart and recovery never duplicates records or writes.
+	s3, err := New(root, []p.Project{pr}, map[string]p.Host{pr.Name: h}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := s3.RecoverAuditPreservation(ctx); !st.Complete || st.Pending != 0 {
+		t.Fatalf("post-reconciliation recovery left gaps: %+v", st)
+	}
+	if _, err := s3.Claim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if es3 := deliveryAuditEvents(t, s3, pr, issue); len(es3) != len(es) {
+		t.Fatalf("post-reconciliation replay changed audit records: %d -> %d", len(es), len(es3))
+	}
+	if f.records != 1 || f.merges != 1 || f.closes != 1 {
+		t.Fatalf("post-reconciliation replay repeated external writes: records %d merges %d closes %d",
+			f.records, f.merges, f.closes)
+	}
+}
+
+// A lost close receipt is confirmed by the platform readback once the
+// backoff is due; the recovered close confirmation keeps the close
+// attempt's request identity, survives an audit archive outage and a
+// restart with its preserved facts, and the issue is closed exactly once.
+func TestDeliveryAuditCloseReceiptRecoveryPreservesOnce(t *testing.T) {
+	t.Parallel()
+	s, f, pr, root := setup(t, false)
+	h := &auditReceiptFixture{gated: &gated{fixture: f}, closeReadLost: true}
+	s.hosts[pr.Name] = h
+	ctx := t.Context()
+	j, r := ready(t, s)
+	issue := j.Issue.ID
+	blocker := s.logdir(pr.Name, issue)
+	blockArchiveDir(t, blocker)
+
+	if err := s.Finish(ctx, j.Claim, r); err != nil {
+		t.Fatalf("the lost close receipt must arm a wait, not fail: %v", err)
+	}
+	if f.merges != 1 || f.closes != 1 {
+		t.Fatalf("external writes after lost close receipt = merges %d closes %d, want 1/1", f.merges, f.closes)
+	}
+	d := readDecisionOr(t, ctx, pr, issue)
+	if d.Delivery == nil || d.Delivery.Pending != "close" || d.Wait == nil || d.Wait.Kind != "close" {
+		t.Fatalf("business state must keep the unknown close receipt pending: %+v %+v", d.Delivery, d.Wait)
+	}
+	preserved, preservedIDs := preservedDeliveryFacts(t, s)
+	if preserved["close/attempt"] == 0 || preserved["close/unconfirmed"] == 0 || preserved["close/confirmed"] != 0 {
+		t.Fatalf("preserved close facts = %v, want attempt+unconfirmed and no confirmed yet", preserved)
+	}
+	if preserved["merge/confirmed"] == 0 {
+		t.Fatalf("the confirmed merge before close must be preserved: %v", preserved)
+	}
+	pending := s.AuditPreservationStatus(ctx).Pending
+
+	s2, err := New(root, []p.Project{pr}, map[string]p.Host{pr.Name: h}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := s2.AuditPreservationStatus(ctx); st.Pending != pending {
+		t.Fatalf("restart lost preserved close facts: %d -> %d", pending, st.Pending)
+	}
+	if f.merges != 1 || f.closes != 1 {
+		t.Fatalf("restart repeated external writes: merges %d closes %d", f.merges, f.closes)
+	}
+	unblockArchiveDir(t, blocker)
+	if st := s2.RecoverAuditPreservation(ctx); !st.Complete || st.Pending != 0 {
+		t.Fatalf("recovery left audit gaps: %+v", st)
+	}
+	es := deliveryAuditEvents(t, s2, pr, issue)
+	attempt, unknown := findAudit(es, "close/attempt"), findAudit(es, "close/unconfirmed")
+	if attempt == nil || unknown == nil || countAudit(es, "close/confirmed") != 0 {
+		t.Fatalf("recovered close facts before readback = %+v", es)
+	}
+	if !preservedIDs[attempt.ID] || !preservedIDs[unknown.ID] {
+		t.Fatalf("recovered close facts are not the preserved facts: %v", preservedIDs)
+	}
+	if f.merges != 1 || f.closes != 1 {
+		t.Fatalf("audit recovery repeated external writes: merges %d closes %d", f.merges, f.closes)
+	}
+
+	advanceClock(t, s2, waitBackoff(1, "close")+time.Minute)
+	if _, err := s2.Claim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if f.merges != 1 || f.closes != 1 {
+		t.Fatalf("readback reconciliation repeated writes: merges %d closes %d", f.merges, f.closes)
+	}
+	if d3 := readDecisionOr(t, ctx, pr, issue); d3.Hold != "closed" || d3.Delivery == nil || d3.Delivery.Pending != "" {
+		t.Fatalf("reconciled delivery not complete: %+v", d3)
+	}
+	es = deliveryAuditEvents(t, s2, pr, issue)
+	for _, stage := range []string{"merge/attempt", "merge/confirmed", "close/attempt", "close/unconfirmed",
+		"close/confirmed", "deliver/confirmed"} {
+		if n := countAudit(es, stage); n != 1 {
+			t.Fatalf("stage %s recorded %d times, want exactly 1: %+v", stage, n, es)
+		}
+	}
+	attempt = findAudit(es, "close/attempt")
+	unknown = findAudit(es, "close/unconfirmed")
+	confirmed := findAudit(es, "close/confirmed")
+	if attempt.Audit.RequestID == "" || attempt.Audit.RequestID != unknown.Audit.RequestID ||
+		attempt.Audit.RequestID != confirmed.Audit.RequestID {
+		t.Fatalf("close receipts do not share request identity: %q / %q / %q",
+			attempt.Audit.RequestID, unknown.Audit.RequestID, confirmed.Audit.RequestID)
+	}
+
+	// A further restart and recovery never duplicates records or writes.
+	s3, err := New(root, []p.Project{pr}, map[string]p.Host{pr.Name: h}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := s3.RecoverAuditPreservation(ctx); !st.Complete || st.Pending != 0 {
+		t.Fatalf("post-reconciliation recovery left gaps: %+v", st)
+	}
+	if _, err := s3.Claim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if es3 := deliveryAuditEvents(t, s3, pr, issue); len(es3) != len(es) {
+		t.Fatalf("post-reconciliation replay changed audit records: %d -> %d", len(es), len(es3))
+	}
+	if f.merges != 1 || f.closes != 1 {
+		t.Fatalf("post-reconciliation replay repeated external writes: merges %d closes %d", f.merges, f.closes)
 	}
 }
