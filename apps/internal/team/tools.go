@@ -69,7 +69,7 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 		defs = append(defs, modeltools.Definition{Name: "cv_" + name, Description: description, Schema: schema})
 	}
 	add("team", "See the team, roles, availability and worker capacity. Pass member to see a teammate's task, status, latest completed result and shared files. Pass member and artifact with an optional byte offset to read a page of a file from a member's shared artifacts directory; repeated calls with the returned offset page through large or UTF-8 text, and binary files come back as base64.", "member?", "artifact?", "offset?")
-	add("talk", "Send a private, free-form message to a teammate by ID (including lead and review).", "to", "message")
+	add("talk", "Send a private, free-form message to a teammate by ID (including lead and review). A Lead message can resume a worker's checkout. A message alone never delivers changes.", "to", "message")
 	add("inbox", "Read your new messages.")
 	if board {
 		readDesc := "Read public posts newest first across managed projects. Filter by query (text), project, issue or mine. Pass next_before as before with the same filters to continue. Posts include quoted excerpts."
@@ -86,7 +86,7 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 	}
 	switch role {
 	case "lead":
-		add("assign", "Delegate tasks to one or more workers in isolated checkouts. Each assignment needs a unique member ID and a task; a new member may also name an available specialist definition by ID in specialist (members of one specialty are distinguished by their IDs). Supply the plan in spec if the project requires it.", "assignments", "spec?")
+		add("assign", "Delegate tasks to one or more workers in isolated checkouts. Each assignment needs a unique member ID and a task; a new member may also name an available specialist definition by ID in specialist (members of one specialty are distinguished by their IDs). Busy workers receive follow-ups in order, continuing serially if the current handoff is sealed. Supply the plan in spec if the project requires it.", "assignments", "spec?")
 		add("stop", "Stop a worker and withdraw its unintegrated result. Integrated code stays.", "to", "summary?")
 		add("wait", "Wait for a message or a worker result.")
 		add("integrate", "Refresh the target branch and merge finished work. Select worker IDs, omit integrate for all finished work, or pass [] to sync only.", "integrate?")
@@ -96,7 +96,7 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 		add("comment", "Post a comment to the human without waiting for a reply. Write in plain business language a non-engineer can act on: do not rely on internal review IDs (such as F3/F6), commit SHAs, or low-level infrastructure terms, and do not ask for a real-device acceptance environment or test endpoints by default.", "message")
 		add("no_changes", "Report that the original target already satisfies the request.", "summary")
 	case "worker":
-		add("done", "Submit your work and describe the result and checks. The harness records the commits.", "summary")
+		add("done", "Submit your work and describe the result and checks. The harness records the commits. A reply to a follow-up question without edits can use cv_talk alone.", "summary")
 	case "reviewer":
 		reviewFields := func(required ...string) []string {
 			return append(required, "scope?", "acceptance?", "evidence?", "architecture?", "object?", "object_digest?", "findings?")
@@ -109,22 +109,27 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 }
 
 type toolSession struct {
-	ctx        context.Context
-	team       *team
-	me         *member
-	defs       []modeltools.Definition
-	prog       *progressTracker // tool-call activity signal for the member watchdog
-	gen        int              // the member history generation this session was born in
-	reply      bool
-	mu         sync.Mutex
-	receipts   map[string]receipt
-	next       operation
-	used       bool
-	closed     bool
-	attempt    int               // 1-based attempt within this member round (fallback order); set by the round loop
-	launch     *launchSpan       // one actual CLI launch; nil without an attached journal
-	execIdent  EvidenceIdent     // cv_exec's preallocated evidence identity; Kind empty otherwise
-	execBodies map[string]string // cv_exec's run bodies (exit report, full stdout); nil otherwise
+	resumedWorker bool
+	inboxSuffix   string // only the appended message part of a cv_exec result
+	ctx           context.Context
+	team          *team
+	me            *member
+	defs          []modeltools.Definition
+	prog          *progressTracker // tool-call activity signal for the member watchdog
+	gen           int              // the member history generation this session was born in
+	reply         bool
+	mb            *sessionMailbox // ordered claim window over the member's inbox (#735)
+	initial       []msg           // batches this session's model actually saw; received-logged at CLI start
+	mu            sync.Mutex
+	receipts      map[string]receipt
+	next          operation
+	used          bool
+	closed        bool
+	attempt       int               // 1-based attempt within this member round (fallback order); set by the round loop
+	launch        *launchSpan       // one actual CLI launch; nil without an attached journal
+	answeredLead  bool              // this session sent a private message to the lead
+	execIdent     EvidenceIdent     // cv_exec's preallocated evidence identity; Kind empty otherwise
+	execBodies    map[string]string // cv_exec's run bodies (exit report, full stdout); nil otherwise
 }
 type receipt struct {
 	key    string
@@ -315,10 +320,22 @@ func memberToolsForArgv(t *team, m *member, argv []string, reply bool) []modelto
 func newSession(ctx context.Context, t *team, m *member, reply bool) *toolSession {
 	// The session is born into one history generation: a rotation that
 	// lands while this session runs must not receive its stale output.
+	// The live-session binding happens under the team lock: direct messages
+	// queued from here on reach this claim window, and a queued non-system
+	// inbox already waiting is pinged immediately (#735).
 	t.mu.Lock()
 	gen := m.histGen
+	mb := newSessionMailbox()
+	m.mbActive = mb
+	waiting := t.inbox[m.id]
 	t.mu.Unlock()
-	return &toolSession{ctx: ctx, team: t, me: m, gen: gen, reply: reply, defs: memberTools(t, m, reply), prog: newProgressTracker(), receipts: map[string]receipt{}}
+	for _, v := range waiting {
+		if v.From != "system" {
+			mb.ping()
+			break
+		}
+	}
+	return &toolSession{ctx: ctx, team: t, me: m, gen: gen, reply: reply, defs: memberTools(t, m, reply), prog: newProgressTracker(), receipts: map[string]receipt{}, mb: mb}
 }
 
 func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Result {
@@ -357,11 +374,22 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 	if name == "cv_exec" {
 		request = redactSecrets(request)
 	}
-	if err := t.logf(s.ctx, m.id, m.role, "tool_call", name, request); err != nil {
+	call := protocol.Event{Agent: m.id, Role: m.role, Kind: "tool_call", To: name, Text: request}
+	if name == "cv_assign" {
+		// A dispatch request is its own record: pre-allocate the event ID so
+		// the receipt can bind the accepted handoff to this exact request,
+		// and the replay contract stays decidable without reading bodies.
+		call.ID = t.newEventID()
+	}
+	if err := t.logEvent(s.ctx, call); err != nil {
 		return modeltools.Reply("", err)
 	}
 	started := time.Now()
 	text, err := s.invoke(name, args)
+	if err == nil && name == "cv_assign" {
+		s.next.assignID = call.ID
+		text = fmt.Sprintf("Request %s recorded, not dispatched yet. Finish this turn for the team to process it.", call.ID)
+	}
 	reply := modeltools.Reply(text, err)
 	s.receipts[id] = receipt{key, reply}
 	// One evidence record per invocation, paired with it by the
@@ -402,7 +430,18 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 		kind2 = "tool_error"
 	}
 	t.logf(s.ctx, m.id, m.role, kind2, name, reply.Content[0]["text"])
-	t.rememberCurrent(m, s.gen, name+" → "+reply.Content[0]["text"])
+	history := reply.Content[0]["text"]
+	if err == nil && !s.reply && m.role == "worker" {
+		// The active delegation already carries the message bodies across
+		// calls. Store only the tool activity and its own output in chat.
+		switch name {
+		case "cv_inbox":
+			history = "inbox checked"
+		case "cv_exec":
+			history = strings.TrimSuffix(history, s.inboxSuffix)
+		}
+	}
+	t.rememberCurrent(m, s.gen, name+" → "+history)
 	if err == nil {
 		s.used = true
 	}
@@ -491,8 +530,14 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			}
 			return "", err
 		}
-		if s.observeCommand(cmd, "completed", out) {
-			out += "\n[Team] New messages in cv_inbox."
+		s.observeCommand(cmd, "completed", out)
+		// A completed command is a natural delivery point: claim whatever is
+		// pending through the same ordered mailbox cv_inbox uses, so a one-shot
+		// command carries the body without a proactive inbox read (#735).
+		s.inboxSuffix = ""
+		if body := s.claimNow(); body != "" {
+			s.inboxSuffix = "\n[Team] New messages:\n" + body
+			out += s.inboxSuffix
 		}
 		return out, nil
 	}
@@ -548,19 +593,11 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			}
 		}
 	case "inbox":
-		msgs := t.drain(m.id)
-		var lines []string
-		for _, v := range msgs {
-			lines = append(lines, v.From+" — "+v.Text)
-			t.logf(s.ctx, m.id, m.role, "received", v.From, v.Text)
-			// One received-record per message, each with its own sequence:
-			// duplicate texts stay individually pairable with their send.
-			text, _ := t.evidenceBody(v.Text)
-			t.emitEvidence(m, EvidenceRecord{Ident: t.evidenceIdent(EvidenceMessage, m),
-				Outcome: "received", StartedAt: time.Now(), EndedAt: time.Now(),
-				Bodies: map[string]string{"bodies/from.txt": v.From, "bodies/message.txt": text}})
-		}
-		return strings.Join(lines, "\n"), nil
+		// Claim through the session mailbox instead of a bare drain: the
+		// batch stays attributable until the round's decision covers it or a
+		// failure releases it back in order (#735). Each confirmed message
+		// closes one received evidence record in the mailbox confirmation.
+		return s.claimNow(), nil
 	case "talk":
 		if op.To == "reviewer" {
 			op.To = "review"
@@ -576,10 +613,11 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		// member withdrawn between this validity check and the append is
 		// refused there, and the refusal is the "undelivered" record below.
 		var err error
+		resumed := false
 		if s.reply {
 			err = t.queueMessage(s.ctx, m.id, op.To, op.Message)
 		} else {
-			err = t.deliver(s.ctx, m.id, op.To, op.Message)
+			resumed, err = t.deliver(s.ctx, m.id, op.To, op.Message)
 		}
 		// One send-record per cv_talk invocation: a refusal — an already
 		// withdrawn member's closed inbox — is "undelivered" with its cause,
@@ -594,6 +632,12 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			Bodies: map[string]string{"bodies/to.txt": op.To, "bodies/message.txt": msgBody}})
 		if err != nil {
 			return "", err
+		}
+		if !s.reply {
+			s.resumedWorker = s.resumedWorker || resumed
+		}
+		if op.To == "lead" {
+			s.answeredLead = true
 		}
 		return "Message sent. Check your inbox for replies.", nil
 	case "comment":
@@ -624,6 +668,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			}
 		}
 	}
+	s.sealInput() // sealed before the handoff lands: unread pending is not covered
 	// One lifecycle record per recorded handoff: the action and its full
 	// redacted arguments — a re-review invitation's whole roster, a
 	// withdrawal request, a Lead wait — are the original the state change

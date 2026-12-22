@@ -12,7 +12,14 @@ import (
 )
 
 func (s *toolSession) handler() modeltools.Handler {
-	return modeltools.Handler{Definitions: s.defs, Call: s.call, Command: s.observeCommand, Tool: s.observeTool}
+	h := modeltools.Handler{Definitions: s.defs, Call: s.call, Command: s.observeCommand, Tool: s.observeTool}
+	// The steering entry is mounted for every launch (#737): whether it is
+	// live is decided by modeltools from the actual launch argv — the real
+	// Pi process gets it, every other CLI keeps its existing transports
+	// untouched. The member's configured identity is not consulted here:
+	// failover may start a different CLI than me.argv suggests.
+	h.Steer, h.Confirm = s.steerTake, s.steerConfirm
+	return h
 }
 
 func (s *toolSession) run(argv []string, dir, input string) (operation, string, error) {
@@ -71,6 +78,16 @@ func (s *toolSession) run(argv []string, dir, input string) (operation, string, 
 		env = append(env, key+"="+state)
 	}
 	stdout, err := runIsolatedModelWithStdout(s.ctx, args, argv, dir, input, env, ep.Env, stdoutW, spanCapture(span), func(pid int) {
+		// The transport receipt lands only when the CLI actually started:
+		// messages claimed into the session's input are received-logged here,
+		// never before a launch that may still fail (#735).
+		initial := s.initial
+		for _, v := range initial {
+			if v.From != "system" {
+				_ = s.team.logf(s.ctx, s.me.id, s.me.role, "received", v.From, v.Text)
+			}
+		}
+		s.emitReceivedEvidence(initial)
 		// Record the process group for crash recovery and let the member
 		// watchdog observe process-tree activity during silent built-in
 		// tool execution (e.g. long builds/tests or non-streaming CLIs).

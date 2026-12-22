@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -70,25 +71,55 @@ func runCommandWithStdout(ctx context.Context, argv []string, dir, stdin string,
 }
 
 func runModelCommandWithStdout(ctx context.Context, argv, rawArgv []string, dir, stdin string, env []string, stdoutW io.Writer, capture *launchCapture, notify func(pid int), onOutput func()) (string, error) {
+	return runDuplex(ctx, argv, rawArgv, dir, stdin, env, stdoutW, capture, notify, onOutput, nil)
+}
+
+// runDuplex is the single command body behind every model launch. With
+// send == nil it is the one-shot path: the whole stdin string is fed at
+// Start. With send != nil the caller streams input batches from its own
+// goroutine; stdin is half-closed when send returns nil, and a send error
+// tears the process group down so nothing can hang on a full pipe.
+func runDuplex(ctx context.Context, argv, rawArgv []string, dir, stdin string, env []string, stdoutW io.Writer, capture *launchCapture, notify func(pid int), onOutput func(), send func(context.Context, io.Writer) error) (string, error) {
 	if len(argv) == 0 || argv[0] == "" {
 		return "", fmt.Errorf("empty argv")
 	}
-	cmd := newCommand(ctx, argv, dir, env)
+	dctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := newCommand(dctx, argv, dir, env)
 	var stdout bytes.Buffer
+	bounded := &boundedTail{max: textBound}
+	stdoutTail := &boundedTail{max: textBound}
+	var errW io.Writer = bounded
 	out := stdoutW
 	if out == nil {
 		out = &stdout
+	} else if send != nil {
+		// The duplex parser still consumes the full stream; the bounded
+		// tail keeps the diagnostic tail instead of an unbounded copy.
+		out = io.MultiWriter(out, stdoutTail)
 	}
-	bounded := &boundedTail{max: textBound}
-	var errW io.Writer = bounded
 	if capture != nil {
 		// The launch journal sees the raw streams before any parsing or
 		// bounding: the diagnosis stays bounded, the record keeps the
 		// source, and the bound contracts keep their bytes.
 		if stdoutW == nil {
 			out = io.MultiWriter(&stdout, capture.stdoutTap())
+		} else if send != nil {
+			// The raw stdout is recorded into the capture ahead of the
+			// parser and the bounded tail, so the journal keeps the source
+			// even when a parser misbehaves mid-stream.
+			out = &tappedLaunchWriter{w: out, cap: capture, stream: "stdout"}
 		}
 		errW = &tappedLaunchWriter{w: errW, cap: capture, stream: "stderr"}
+	}
+	// tail keeps the diagnostic output: the whole stdout on the one-shot
+	// path, and the bounded stdout tail on the duplex path where
+	// the parser (or the capture) owns the raw stream.
+	tail := func() string {
+		if stdoutW != nil && send != nil {
+			return string(stdoutTail.bytes())
+		}
+		return stdout.String()
 	}
 	if onOutput != nil {
 		out = &tappedWriter{w: out, tap: onOutput}
@@ -96,50 +127,115 @@ func runModelCommandWithStdout(ctx context.Context, argv, rawArgv []string, dir,
 	}
 	cmd.Stdout = out
 	cmd.Stderr = errW
-	cmd.Stdin = strings.NewReader(stdin)
-	err := cmd.Start()
-	if err == nil && notify != nil {
+	if send == nil {
+		cmd.Stdin = strings.NewReader(stdin)
+		err := cmd.Start()
+		if err == nil && notify != nil {
+			notify(cmd.Process.Pid)
+		}
+		if err == nil {
+			err = cmd.Wait()
+		}
+		if err != nil {
+			return stdout.String(), classifyCommandFailure(argv, rawArgv, err, bounded.bytes())
+		}
+		return stdout.String(), nil
+	}
+
+	stdinPipe, err := cmd.StdinPipe()
+	if err != nil {
+		return "", fmt.Errorf("%s: stdin pipe: %s", filepath.Base(argv[0]), redactSecrets(oneLine(err.Error())))
+	}
+	errc := make(chan error, 1)
+	err = cmd.Start()
+	if err != nil {
+		return "", fmt.Errorf("start: %w", classifyCommandFailure(argv, rawArgv, err, nil))
+	}
+	if notify != nil {
 		notify(cmd.Process.Pid)
 	}
-	if err == nil {
-		err = cmd.Wait()
+	recorder := &stdinRecorder{w: stdinPipe, cap: capture}
+	go func() {
+		serr := send(dctx, recorder)
+		if serr == nil {
+			// Half-close stdin so the child sees a clean EOF; Wait closes
+			// the pipe again after the process exits.
+			_ = stdinPipe.Close()
+		} else {
+			// A stuck or failed writer must not keep the child alive: the
+			// Cancel on the derived context kills the whole group.
+			cancel()
+		}
+		errc <- serr
+	}()
+	err = cmd.Wait()
+	cancel()
+	sendErr := <-errc
+	// A send error drives the kill that follows, so the write failure is
+	// the real cause even when Wait reports the signal; a send error that
+	// only wraps the derived context's own cancellation is not a write
+	// failure.
+	if sendErr != nil && !errors.Is(sendErr, context.Canceled) && !errors.Is(sendErr, context.DeadlineExceeded) {
+		cause := redactSecrets(oneLine(sendErr.Error()))
+		if err == nil {
+			return tail(), fmt.Errorf("%s: stdin write: %s", filepath.Base(argv[0]), cause)
+		}
+		return tail(), fmt.Errorf("stdin write: %s: %w", cause, classifyCommandFailure(argv, rawArgv, err, bounded.bytes()))
 	}
 	if err != nil {
-		if ee, ok := err.(*exec.ExitError); ok {
-			ee.Stderr = bounded.bytes()
-		}
-		// The classification reads the command's real cause before any
-		// bounding, and the kept cause carries the tail of it: oneLine
-		// flattens the line, and a rate-limit wording usually sits at the
-		// very end of a long failure log — a head truncation would keep
-		// exactly the padding and lose the fragment that decides.
-		causeSource := err.Error()
-		if len(bounded.bytes()) > 0 {
-			causeSource += "\n" + string(bounded.bytes())
-		}
-		var e error
-		if authNote := codexAuthFailureNote(rawArgv, causeSource); authNote != "" {
-			e = fmt.Errorf("%s: %s", filepath.Base(argv[0]), authNote)
-		} else {
-			e = fmt.Errorf("%s: %s", filepath.Base(argv[0]), redactSecrets(tailLine(causeSource)))
-		}
-		if len(rawArgv) > 0 {
-			mf := protocol.ClassifyModelFailure(rawArgv, causeSource, time.Now())
-			if mf.Kind != protocol.ModelFailureNone && mf.Kind != protocol.ModelFailurePermanent {
-				return stdout.String(), &modelCommandError{err: e, failure: mf}
-			}
-			return stdout.String(), e
-		}
-		// One judgment over the combined real cause, never per-fragment
-		// or-merging: a refusal in either side outranks a retryable
-		// fragment in the other. Only the stderr the tool itself printed
-		// may claim a rate limit or an outage, never any downstream text.
-		if protocol.TransientWording(causeSource) {
-			return stdout.String(), &transientCommand{err: e}
-		}
-		return stdout.String(), e
+		return tail(), classifyCommandFailure(argv, rawArgv, err, bounded.bytes())
 	}
-	return stdout.String(), nil
+	return tail(), nil
+}
+
+// classifyCommandFailure keeps the single judgment the one-shot path
+// always made: the command's real cause decides, the kept message carries
+// the stderr tail, and transient wording maps to a retryable failure.
+func classifyCommandFailure(argv, rawArgv []string, err error, stderrTail []byte) error {
+	if ee, ok := err.(*exec.ExitError); ok {
+		ee.Stderr = stderrTail
+	}
+	causeSource := err.Error()
+	if len(stderrTail) > 0 {
+		causeSource += "\n" + string(stderrTail)
+	}
+	var e error
+	if authNote := codexAuthFailureNote(rawArgv, causeSource); authNote != "" {
+		e = fmt.Errorf("%s: %s", filepath.Base(argv[0]), authNote)
+	} else {
+		e = fmt.Errorf("%s: %s", filepath.Base(argv[0]), redactSecrets(tailLine(causeSource)))
+	}
+	if len(rawArgv) > 0 {
+		mf := protocol.ClassifyModelFailure(rawArgv, causeSource, time.Now())
+		if mf.Kind != protocol.ModelFailureNone && mf.Kind != protocol.ModelFailurePermanent {
+			return &modelCommandError{err: e, failure: mf}
+		}
+		return e
+	}
+	if protocol.TransientWording(causeSource) {
+		return &transientCommand{err: e}
+	}
+	return e
+}
+
+// stdinRecorder serializes concurrent writes into the child's stdin pipe
+// and records the bytes that actually made it into the pipe — including
+// partial writes — in the launch capture's stdin stream, so the raw
+// inbound stream is attributable without mixing into the prompt input.
+type stdinRecorder struct {
+	w   io.Writer
+	cap *launchCapture
+	mu  sync.Mutex
+}
+
+func (r *stdinRecorder) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n, err := r.w.Write(p)
+	if n > 0 && r.cap != nil {
+		r.cap.write("stdin", p[:n])
+	}
+	return n, err
 }
 
 // tappedWriter forwards every write and taps the activity callback, so a
@@ -612,7 +708,21 @@ func (t *team) note(id, text string) {
 func (t *team) drain(id string) []msg {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return t.drainLocked(id)
+}
+
+// A discussion cannot take a formal assignment or a Lead's follow-up
+// to a peer discussion. Leave that suffix in order for the slot owner.
+func (t *team) drainLocked(id string) []msg {
 	in := t.inbox[id]
+	if m := t.members[id]; m != nil && m.discussionFrom != "" {
+		for i, v := range in {
+			if v.item != "" || v.From == "lead" && m.discussionFrom != "lead" {
+				t.inbox[id] = in[i:]
+				return in[:i:i]
+			}
+		}
+	}
 	t.inbox[id] = nil
 	return in
 }

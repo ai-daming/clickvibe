@@ -39,7 +39,7 @@ describe('CollabView', () => {
     expect(await screen.findByText('worker-a')).toBeInTheDocument()
     expect(screen.getByText(/第 1 轮/)).toHaveTextContent('批准')
     // No EventSource in jsdom → degraded to polling, clearly stated.
-    expect(screen.getByTestId('collab-mode')).toHaveTextContent('降级为定时刷新')
+    await waitFor(() => expect(screen.getByTestId('collab-mode')).toHaveTextContent('降级为定时刷新'))
   })
 
   it('clears old data and shows an error when the report is malformed or off-scope', async () => {
@@ -95,7 +95,7 @@ describe('CollabView', () => {
     await screen.findByText('worker-a')
     await waitFor(() => expect(FakeEventSource.instances.length).toBe(1))
     expect(FakeEventSource.instances[0].url).toBe('/api/events/stream?project=demo&issue=42')
-    expect(await screen.findByTestId('collab-mode')).toHaveTextContent('已连接')
+    await waitFor(() => expect(screen.getByTestId('collab-mode')).toHaveTextContent('已连接'))
     const before = fetchMock.mock.calls.filter((c) => String(c[0]).startsWith('/api/logs')).length
     FakeEventSource.instances[0].emit('update')
     await waitFor(
