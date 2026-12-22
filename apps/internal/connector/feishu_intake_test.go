@@ -58,7 +58,7 @@ func (it *intakeTest) bindConv(chat, root, openID string) *conversation {
 	it.t.Helper()
 	it.eng.mu.Lock()
 	defer it.eng.mu.Unlock()
-	c := it.eng.st.newConversation("feishu", fsIdentity(fsChatGrp, chat, root, openID), "demo", chat)
+	c := fsOwnedConv(it.eng, fsIdentity(fsChatGrp, chat, root, openID), "demo", chat)
 	c.Root = root
 	if err := it.eng.st.save(); err != nil {
 		it.t.Fatalf("persist binding: %v", err)
