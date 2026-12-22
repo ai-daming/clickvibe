@@ -209,7 +209,13 @@ func (s *Server) Board(ctx context.Context, key string, r p.BoardRequest) ([]p.P
 	s.archive.Lock()
 	defer s.archive.Unlock()
 	if r.Op == "read" {
-		return s.readBoard(key, j, r)
+		posts, err := s.readBoard(key, j, r)
+		// Observation rides on the read, never in front of it: capture
+		// happens only for a successful read and cannot change its result.
+		if err == nil {
+			s.recordBoardRead(key, j, r, posts)
+		}
+		return posts, err
 	}
 	if r.Op != "post" || r.ID == "" || strings.TrimSpace(r.Text) == "" || len(r.Text) > 65536 || len(r.Quotes) > 20 {
 		return nil, errors.New("invalid board post")
