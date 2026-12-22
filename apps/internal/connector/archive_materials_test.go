@@ -56,6 +56,15 @@ func convState(e *Engine, id string) *conversation {
 	return e.st.st.Convs[id]
 }
 
+// fsOwnedConv creates a Feishu conversation fixture with trusted bot
+// attribution recorded, like every conversation a live engine opens. A
+// conversation without it is unattributable and must stay unroutable.
+func fsOwnedConv(e *Engine, user, project, chat string) *conversation {
+	c := e.st.newConversation("feishu", user, project, chat)
+	c.Bot = e.cfg.Feishu.AppID
+	return c
+}
+
 func TestArchiveIdleBoundaryAndRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	e := mustEngine(t, newMockDesk(), draftScript("先确认一个问题？"), dir)
@@ -187,7 +196,7 @@ func TestFeishuArchivedKeepsRoutingAndIdentity(t *testing.T) {
 	dir := t.TempDir()
 	e := mustEngine(t, newMockDesk(), nil, dir)
 	e.mu.Lock()
-	c := e.st.newConversation("feishu", "fs-u1", "demo", "chat1")
+	c := fsOwnedConv(e, "fs-u1", "demo", "chat1")
 	c.Root = "om_root"
 	c.Messages = []message{{At: e.st.now(), Role: "user", Text: "群消息"}}
 	c.UpdatedAt = e.st.now().Add(-91 * 24 * time.Hour)
@@ -775,9 +784,9 @@ func TestMaterialSharedAcrossWebAndTwoGroups(t *testing.T) {
 	e.mu.Lock()
 	web := e.st.newConversation("web", "alice", "demo", "")
 	web.Messages = []message{{At: e.st.now(), Role: "user", Attachments: []Attachment{a()}}}
-	g1 := e.st.newConversation("feishu", "u1", "demo", "chatA")
+	g1 := fsOwnedConv(e, "u1", "demo", "chatA")
 	g1.Messages = []message{{At: e.st.now(), Role: "user", Attachments: []Attachment{a()}}}
-	g2 := e.st.newConversation("feishu", "u2", "demo", "chatB")
+	g2 := fsOwnedConv(e, "u2", "demo", "chatB")
 	g2.Messages = []message{{At: e.st.now(), Role: "user", Attachments: []Attachment{a()}}}
 	e.st.save()
 	e.mu.Unlock()
@@ -1079,7 +1088,7 @@ func TestSocketGroupMaterialsIsolatedPerDataDir(t *testing.T) {
 		t.Helper()
 		e.mu.Lock()
 		defer e.mu.Unlock()
-		c := e.st.newConversation("feishu", "u-"+key, "demo", "chat-"+key)
+		c := fsOwnedConv(e, "u-"+key, "demo", "chat-"+key)
 		if id == "" {
 			files := []Attachment{{Name: "f.png", ContentType: "application/octet-stream", Data: []byte(data), Size: len(data)}}
 			if err := e.registerMaterialsLocked(c.ID, files); err != nil {
