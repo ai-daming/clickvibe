@@ -367,15 +367,55 @@ func nativeToolResultText(raw json.RawMessage) string {
 	return ""
 }
 
+// nativeJSONEscaped returns the form a value takes inside a JSON string
+// literal as encoding/json emits it, or nil when it is identical to the raw
+// form (no escaping needed).
+func nativeJSONEscaped(v []byte) []byte {
+	b, err := json.Marshal(string(v))
+	if err != nil {
+		return nil
+	}
+	s := string(b)
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		s = s[1 : len(s)-1]
+	}
+	if s == string(v) {
+		return nil
+	}
+	return []byte(s)
+}
+
+// nativeToolJSONBody is the archived JSON body for tool args and results.
+// It runs the raw bytes through the same archive redactor as project checks:
+// the claim path and the standalone claim key become [claim], known
+// credential environment values and credential-shaped tokens become
+// [redacted]. The JSON-escaped form of each exact secret is replaced too, so
+// a credential quoted inside a JSON string cannot survive. Every other byte,
+// ordinary text included, is kept exactly and the JSON stays parseable.
 func nativeToolJSONBody(t *team, raw json.RawMessage) string {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return "null\n"
 	}
-	body := t.nativeToolScrubClaimPath(string(raw))
+	body := nativeToolRedactedText(t, string(raw))
+	for _, sec := range checkArchiveSecrets(t) {
+		if esc := nativeJSONEscaped(sec.old); esc != nil {
+			body = strings.ReplaceAll(body, string(esc), string(sec.repl))
+		}
+	}
 	if !strings.HasSuffix(body, "\n") {
 		body += "\n"
 	}
 	return body
+}
+
+// nativeToolRedactedText scrubs plain tool-evidence text (the CLI-reported
+// full output) through the same archive redactor as project checks; all other
+// bytes are preserved exactly.
+func nativeToolRedactedText(t *team, s string) string {
+	if s == "" {
+		return ""
+	}
+	return string(checkRedactedBytes(t, []byte(s)))
 }
 
 type nativeToolFileOp struct {
@@ -452,7 +492,7 @@ func nativeToolOutcome(report modeltools.ToolReport, hasResult bool) string {
 
 // nativeToolFailureCause bounds and redacts the CLI-reported failure text for
 // the summary; the raw result stays in its own body.
-func nativeToolFailureCause(report modeltools.ToolReport) string {
+func nativeToolFailureCause(t *team, report modeltools.ToolReport) string {
 	if !nativeReportIsFailure(report) {
 		return ""
 	}
@@ -460,7 +500,7 @@ func nativeToolFailureCause(report modeltools.ToolReport) string {
 	if text == "" {
 		return "CLI reported the tool call failed without diagnostic text"
 	}
-	return protocol.Diagnostic(oneLine(redactSecrets(text)))
+	return protocol.Diagnostic(oneLine(nativeToolRedactedText(t, text)))
 }
 
 // nativeReportGaps bounds, redacts and claim-scrubs the gaps the reporter named.
@@ -567,13 +607,13 @@ func (s *toolSession) nativeToolFinishedReport(report modeltools.ToolReport) {
 			bodies["bodies/result.json"] = nativeToolJSONBody(s.team, report.Result)
 		}
 		if report.FullOutput != nil {
-			bodies["bodies/full-output.txt"] = s.team.nativeToolScrubClaimPath(*report.FullOutput)
+			bodies["bodies/full-output.txt"] = nativeToolRedactedText(s.team, *report.FullOutput)
 		}
 		gaps = append(gaps, nativeReportGaps(s.team, report)...)
 		gaps = append(gaps, "no started report matched this completion; its start time, arguments and before-observation are unknown")
 		now := time.Now()
 		ej.EvidenceRecord(EvidenceRecord{
-			Ident: id, Outcome: nativeToolOutcome(report, hasResult), Cause: nativeToolFailureCause(report),
+			Ident: id, Outcome: nativeToolOutcome(report, hasResult), Cause: nativeToolFailureCause(s.team, report),
 			StartedAt: now, EndedAt: now, Bodies: bodies, Gaps: gaps,
 		})
 		return
@@ -599,7 +639,7 @@ func (s *toolSession) nativeToolFinishedReport(report modeltools.ToolReport) {
 		bodies["bodies/result.json"] = nativeToolJSONBody(s.team, report.Result)
 	}
 	if report.FullOutput != nil {
-		bodies["bodies/full-output.txt"] = s.team.nativeToolScrubClaimPath(*report.FullOutput)
+		bodies["bodies/full-output.txt"] = nativeToolRedactedText(s.team, *report.FullOutput)
 	}
 	if len(tr.gaps) > 0 {
 		extra := report
@@ -609,7 +649,7 @@ func (s *toolSession) nativeToolFinishedReport(report modeltools.ToolReport) {
 	}
 	gaps = append(gaps, nativeReportGaps(s.team, report)...)
 	ej.EvidenceRecord(EvidenceRecord{
-		Ident: tr.ident, Outcome: nativeToolOutcome(report, hasResult), Cause: nativeToolFailureCause(report),
+		Ident: tr.ident, Outcome: nativeToolOutcome(report, hasResult), Cause: nativeToolFailureCause(s.team, report),
 		StartedAt: tr.started, EndedAt: time.Now(), Bodies: bodies, Gaps: gaps,
 	})
 }

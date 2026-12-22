@@ -308,9 +308,9 @@ func TestNativeToolEvidenceReviewerAndFileOperations(t *testing.T) {
 	}
 }
 
-// A failed call keeps the raw reported result in its body while the
-// bounded summary cause and outbound events stay redacted; the claim path
-// (which carries the credential) is scrubbed from both bodies and events.
+// A failed call keeps ordinary text from the raw result in its body while
+// the claim path, standalone claim key, known credentials and the bounded
+// summary cause all stay redacted.
 func TestNativeToolEvidenceFailedRawBodyRedactedCauseAndClaimBoundary(t *testing.T) {
 	tm, _, s, sink, wt := native642Team(t, "w", "worker")
 	t.Setenv("CV_TEST_TOKEN", "env-secret-value")
@@ -342,8 +342,15 @@ func TestNativeToolEvidenceFailedRawBodyRedactedCauseAndClaimBoundary(t *testing
 		}
 	}
 	rawResult := native642Body(t, tm, js, "bodies/result.json")
-	if !strings.Contains(rawResult, "notpublic") {
-		t.Fatalf("raw failed result must survive: %q", rawResult)
+	for _, bad := range []string{"notpublic", "env-secret-value", tm.dir, filepath.Base(tm.dir)} {
+		if strings.Contains(rawResult, bad) {
+			t.Fatalf("raw result body leaked %q: %q", bad, rawResult)
+		}
+	}
+	for _, good := range []string{"timeout", "file", "[claim]/wt/", "[redacted]"} {
+		if !strings.Contains(rawResult, good) {
+			t.Fatalf("raw result body must keep ordinary text and sentinels (%q): %q", good, rawResult)
+		}
 	}
 	if strings.Contains(rawResult, tm.dir) || !strings.Contains(rawResult, "[claim]/wt/") {
 		t.Fatalf("raw body must scrub the claim path: %q", rawResult)
@@ -359,6 +366,60 @@ func TestNativeToolEvidenceFailedRawBodyRedactedCauseAndClaimBoundary(t *testing
 		if strings.Contains(e.Text, "notpublic") || strings.Contains(e.Text, "env-secret-value") {
 			t.Fatalf("outbound event leaked a credential: %s %s", e.Kind, e.Text)
 		}
+	}
+}
+
+// JSON bodies and the archived full output scrub the claim path, the
+// standalone claim key and known credential environment values — including a
+// credential in its JSON-escaped form inside a string literal — while
+// ordinary text, file references and the JSON structure survive byte-exact.
+func TestNativeToolBodiesScrubClaimKeyCredentialsAndFullOutput(t *testing.T) {
+	tm, _, s, sink, _ := native642Team(t, "w", "worker")
+	claimKey := strings.Repeat("ab", 24) // claim-key shaped: 48 hex chars
+	tm.job.Claim = claimKey
+	t.Setenv("CV_TEST_TOKEN", `tok"envalue`)
+	full := "plain keep " + tm.dir + " key=" + claimKey + ` cred=tok"envalue middle`
+	startedArgs, _ := json.Marshal(map[string]any{"path": tm.dir + "/notes.txt", "content": "normal content " + claimKey})
+	native642ReportTool(t, s, `{"stage":"started","tool":"write","call_id":"j1","source":"pi-extension","args":`+string(startedArgs)+`}`)
+	params, _ := json.Marshal(map[string]any{
+		"stage": "completed", "tool": "write", "call_id": "j1", "source": "pi-extension",
+		"args": map[string]any{"path": tm.dir + "/notes.txt", "content": "normal content " + claimKey},
+		"result": map[string]any{"content": []map[string]any{
+			{"type": "text", "text": "wrote file `tok\"envalue` ok"}}},
+		"full_output": full,
+	})
+	native642ReportTool(t, s, string(params))
+
+	sums := native642SummariesFor(t, sink, "w")
+	if len(sums) != 1 {
+		t.Fatalf("one record expected: %+v", sums)
+	}
+	leaks := []string{tm.dir, claimKey, `tok"envalue`, `tok\"envalue`}
+	keep := map[string][]string{
+		"bodies/args.json":       {"normal content", "[claim]/notes.txt", "[claim]"},
+		"bodies/result.json":     {"wrote file", "[redacted]", "ok"},
+		"bodies/full-output.txt": {"plain keep", "[claim]", "[redacted]", "middle"},
+	}
+	for rel, wants := range keep {
+		body := native642Body(t, tm, sums[0], rel)
+		for _, bad := range leaks {
+			if strings.Contains(body, bad) {
+				t.Fatalf("%s leaked %q: %q", rel, bad, body)
+			}
+		}
+		for _, good := range wants {
+			if !strings.Contains(body, good) {
+				t.Fatalf("%s must keep %q: %q", rel, good, body)
+			}
+		}
+	}
+	var args struct {
+		Path    string `json:"path"`
+		Content string `json:"content"`
+	}
+	native642BodyJSON(t, tm, sums[0], "bodies/args.json", &args)
+	if args.Path != "[claim]/notes.txt" || !strings.Contains(args.Content, "normal content [claim]") {
+		t.Fatalf("args JSON must stay parseable with sentinels: %+v", args)
 	}
 }
 
