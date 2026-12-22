@@ -550,6 +550,17 @@ func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 	}
 	return items, nil
 }
+
+// requestReceipt is the persisted create state for one project+request ID.
+// Digest is set before the remote create mutates anything, so every later
+// replay — with or without a completed issue — is digest-checked against
+// the exact raw input the request ID was first used with. An empty Issue
+// means the outcome of the remote create is not (yet) recorded.
+type requestReceipt struct {
+	Digest string
+	Issue  p.Issue
+}
+
 func (s *Server) Create(ctx context.Context, name, title, body, id string) (p.Issue, error) {
 	h := s.hosts[name]
 	if h == nil || strings.TrimSpace(title) == "" || id == "" {
@@ -565,42 +576,70 @@ func (s *Server) Create(ctx context.Context, name, title, body, id string) (p.Is
 	}
 	defer unlock()
 	path := filepath.Join(s.root, "requests", hash(name, id))
-	var prev struct {
-		Digest string
-		Issue  p.Issue
-	}
+	sum := hash(title, body)
+	requestID := hash(name, id)
+	kind := s.projects[name].Kind
+	var prev requestReceipt
+	fresh := true
 	if data, e := os.ReadFile(path); e == nil {
 		if e = json.Unmarshal(data, &prev); e != nil {
 			return p.Issue{}, e
 		}
-		if prev.Digest != hash(title, body) {
+		fresh = false
+	} else if !os.IsNotExist(e) {
+		return p.Issue{}, e
+	}
+	if !fresh {
+		if prev.Digest != sum {
+			// The digest was bound to the raw payload before any remote
+			// mutation, so even a whitespace-only variant of the original
+			// content is rejected before it can reach the backend.
 			return p.Issue{}, errors.New("request ID was used for different issue")
 		}
 		if prev.Issue.ID != "" {
 			return prev.Issue, nil
 		}
-	} else if !os.IsNotExist(e) {
-		return p.Issue{}, e
+		// Digest-only state: an earlier call bound this payload and its
+		// remote create is unconfirmed. Verify the actual facts first; a
+		// recovery never writes. When a miss proves nothing (GitHub search
+		// lag), stay reconcile-only — retrying blind could double-create.
+		rec, found, e := host.RecoverCreate(ctx, h, kind, requestID)
+		if e != nil {
+			return p.Issue{}, e
+		}
+		if found {
+			prev.Issue = rec
+			return rec, s.atomicWrite(path, prev)
+		}
+		if !host.CreateMissFinal(kind) {
+			return p.Issue{}, errors.New("cannot confirm the earlier create for this request; not creating again to avoid a duplicate, retry later")
+		}
+		// A miss is a fact here: the earlier create never landed, so this
+		// call owns the one create.
+	} else {
+		// Bind the payload before the remote mutation. A failure here is a
+		// definite preflight failure: nothing was written remotely.
+		if e := s.atomicWrite(path, requestReceipt{Digest: sum}); e != nil {
+			return p.Issue{}, e
+		}
 	}
-	issue, e := h.Create(ctx, title, body, hash(name, id))
+	issue, e := h.Create(ctx, title, body, requestID)
 	if e != nil {
+		// The write may have landed despite the error; verify before any
+		// further write and adopt the real result instead of the error.
+		rec, found, re := host.RecoverCreate(ctx, h, kind, requestID)
+		if re == nil && found {
+			prev.Digest, prev.Issue = sum, rec
+			return rec, s.atomicWrite(path, prev)
+		}
+		if !host.CreateMissFinal(kind) {
+			// Uncertain outcome: the digest-only receipt keeps the binding
+			// and later calls reconcile until the marker is visible.
+			return p.Issue{}, fmt.Errorf("%w (create result could not be confirmed; a later retry verifies before any further write)", e)
+		}
 		return p.Issue{}, e
 	}
-	// The marker read can return an existing issue even after a lost local
-	// receipt; a different payload under the same request ID must never
-	// adopt or persist it. The verification compares the returned body
-	// against the exact form the backend persists for this payload — for
-	// GitHub the payload plus the appended request marker block — so a
-	// replay whose payload is only a line-prefix of the original (body
-	// "first" against an original "first\nsecond") cannot pass.
-	// Whitespace-only normalization on either side stays tolerated; real
-	// content differences always fail.
-	expected := host.CreateRequestBody(s.projects[name].Kind, body, hash(name, id))
-	if issue.Title != title || strings.TrimSpace(issue.Body) != strings.TrimSpace(expected) {
-		return p.Issue{}, errors.New("request ID was used for different issue")
-	}
-	prev.Digest = hash(title, body)
-	prev.Issue = issue
+	prev.Digest, prev.Issue = sum, issue
 	return issue, s.atomicWrite(path, prev)
 }
 

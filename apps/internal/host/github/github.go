@@ -438,23 +438,25 @@ func issueRefPattern(id string) *regexp.Regexp {
 
 const requestMarkerPrefix = "clickvibe:request:"
 
-func requestMarker(requestID string) string {
+// RequestMarker returns the hidden HTML comment that binds a GitHub issue
+// to one create request ID. Server-side reconciliation matches this marker
+// against returned bodies, so the exact form has this single source.
+func RequestMarker(requestID string) string {
 	return "<!-- " + requestMarkerPrefix + requestID + " -->"
 }
 
-// CreateBody returns the exact body the GitHub backend persists for payload:
-// the trimmed payload followed by the request idempotency marker. Server-side
-// create verification compares the returned issue body against this form.
-func CreateBody(payload, requestID string) string {
-	return strings.TrimSpace(payload) + "\n\n" + requestMarker(requestID)
+// createBody is the exact body persisted for payload: the trimmed payload
+// followed by the request idempotency marker.
+func createBody(payload, requestID string) string {
+	return strings.TrimSpace(payload) + "\n\n" + RequestMarker(requestID)
 }
 
 func (h *Host) Create(ctx context.Context, title, body, requestID string) (protocol.Issue, error) {
 	if requestID == "" {
 		return protocol.Issue{}, &failure{phase: "create issue", cause: "request id is empty"}
 	}
-	marker := requestMarker(requestID)
-	fullBody := CreateBody(body, requestID)
+	marker := RequestMarker(requestID)
+	fullBody := createBody(body, requestID)
 
 	// Idempotency: reuse an existing issue that already carries the marker.
 	// An unparsable search is a failure; writing without the read result

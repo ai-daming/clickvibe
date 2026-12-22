@@ -2,10 +2,14 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,11 +18,42 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
+// requestLabel mirrors the local backend's marker label form.
+func requestLabel(requestID string) string {
+	sum := sha256.Sum256([]byte(requestID))
+	return hex.EncodeToString(sum[:16])
+}
+
+// stripReceipt rewrites a completed receipt down to digest-only state, the
+// on-disk shape left by a remote create that succeeded but whose receipt
+// save never completed.
+func stripReceipt(t *testing.T, root, project, id string) {
+	t.Helper()
+	path := filepath.Join(root, "requests", hash(project, id))
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r requestReceipt
+	if err := json.Unmarshal(data, &r); err != nil {
+		t.Fatal(err)
+	}
+	r.Issue = p.Issue{}
+	if data, err = json.Marshal(r); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // createRemote models the remote side of issue creation the way the real
 // hosts behave: a request key is the idempotency marker, the marker is read
 // back before any write, a write whose response is lost can still be found
 // by a later marker read, and an ambiguous write may land remotely while
-// this call can neither confirm nor deny it.
+// this call can neither confirm nor deny it. laggy models a backend whose
+// marker read cannot yet see a landed write (GitHub search indexing), so
+// marker scans miss until the lag clears.
 type createRemote struct {
 	*fixture
 	mu           sync.Mutex
@@ -27,12 +62,28 @@ type createRemote struct {
 	blockRequest string        // when set, only this request parks in Create
 	block        chan struct{} // closed to release a parked create
 	armed        bool          // next create lands remotely but reports a lost response
+	failNext     error         // next create fails definitively without landing
+	laggy        bool          // when set, the marker scan cannot see landed writes
 	githubShape  bool          // Create returns the GitHub body form (payload plus marker block)
 	requests     sync.Map      // request key -> goroutine entered Create
 }
 
 func newCreateRemote(f *fixture) *createRemote {
 	return &createRemote{fixture: f, remote: map[string]p.Issue{}}
+}
+
+// List mirrors the real backends for marker reconciliation: the local store
+// exposes landed writes synchronously, while a laggy backend hides them.
+func (h *createRemote) List(ctx context.Context) ([]p.Issue, error) {
+	issues, err := h.fixture.List(ctx)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.laggy {
+		for _, i := range h.remote {
+			issues = append(issues, i)
+		}
+	}
+	return issues, err
 }
 
 func (h *createRemote) Create(ctx context.Context, title, body, request string) (p.Issue, error) {
@@ -46,6 +97,11 @@ func (h *createRemote) Create(ctx context.Context, title, body, request string) 
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.failNext != nil {
+		e := h.failNext
+		h.failNext = nil
+		return p.Issue{}, e
+	}
 	if issue, ok := h.remote[request]; ok {
 		return issue, nil
 	}
@@ -54,9 +110,11 @@ func (h *createRemote) Create(ctx context.Context, title, body, request string) 
 	if h.githubShape {
 		// The GitHub backend persists the trimmed payload plus the request
 		// marker block and returns the stored body on every later read.
-		stored = github.CreateBody(body, request)
+		stored = strings.TrimSpace(body) + "\n\n" + github.RequestMarker(request)
 	}
-	issue := p.Issue{ID: request, Title: title, Body: stored}
+	// The local backend attaches the request marker as a label; the fake
+	// mirrors it for both shapes so marker reconciliation can match.
+	issue := p.Issue{ID: request, Title: title, Body: stored, Labels: []string{"request:" + requestLabel(request)}}
 	if h.armed {
 		h.armed = false
 		h.remote[request] = issue
@@ -220,32 +278,19 @@ func TestCreateSameRequestDifferentPayloadRejected(t *testing.T) {
 	}
 }
 
-// TestCreateReceiptLostThenRecovered proves the failure path when the remote
-// create succeeded but the local receipt save failed: the next call of the
-// same request recovers the existing remote issue through the marker read,
-// never a second create, and persists the receipt.
+// TestCreateReceiptLostThenRecovered proves the digest-only state left by a
+// lost receipt save: the exact original payload recovers the existing remote
+// issue through the marker read — never a second create — the receipt is
+// persisted again, and later replays are answered from the receipt alone.
 func TestCreateReceiptLostThenRecovered(t *testing.T) {
 	s, h, root := withCreateHost(t)
 	ctx := t.Context()
 
-	// Block the receipt rename into requests/ to lose the response.
-	requests := filepath.Join(root, "requests")
-	if err := os.Chmod(requests, 0o500); err != nil {
-		t.Fatal(err)
-	}
 	issue, err := s.Create(ctx, "demo", "title", "body", "lost")
-	if err == nil {
-		t.Fatal("losing the receipt must fail the create")
-	}
-	if issue.ID != hash("demo", "lost") {
-		t.Fatalf("the created issue is still reported to the caller: %+v", issue)
-	}
-	if h.count() != 1 {
-		t.Fatalf("remote creates = %d, want 1", h.count())
-	}
-	if err := os.Chmod(requests, 0o700); err != nil {
+	if err != nil {
 		t.Fatal(err)
 	}
+	stripReceipt(t, root, "demo", "lost")
 
 	recovered, err := s.Create(ctx, "demo", "title", "body", "lost")
 	if err != nil {
@@ -268,28 +313,33 @@ func TestCreateReceiptLostThenRecovered(t *testing.T) {
 	}
 }
 
-// TestCreateAmbiguousResultRecoversWithoutDuplicate proves the unknown-outcome
-// contract: a create that lands remotely but reports a lost result fails
-// explicitly; the next call of the same request verifies the actual facts
-// through the marker read and reuses the existing issue — one remote create,
-// no duplicate.
-func TestCreateAmbiguousResultRecoversWithoutDuplicate(t *testing.T) {
+// TestCreateAmbiguousResultRecoversImmediately proves the unknown-outcome
+// contract when the actual result is verifiable: a create that lands
+// remotely but reports a lost response is reconciled against the real
+// marker before any further write, so the caller gets the landed issue,
+// the receipt is persisted, and exactly one remote create happened.
+func TestCreateAmbiguousResultRecoversImmediately(t *testing.T) {
 	s, h, _ := withCreateHost(t)
 	ctx := t.Context()
 
 	h.armed = true
-	if _, err := s.Create(ctx, "demo", "title", "body", "amb"); err == nil {
-		t.Fatal("an unconfirmed create must fail explicitly")
-	}
 	issue, err := s.Create(ctx, "demo", "title", "body", "amb")
 	if err != nil {
-		t.Fatalf("a follow-up must verify the actual remote result: %v", err)
+		t.Fatalf("a verifiable ambiguous create must recover its real result: %v", err)
 	}
 	if issue.ID != hash("demo", "amb") {
 		t.Fatalf("unexpected issue %+v", issue)
 	}
 	if h.count() != 1 {
 		t.Fatalf("an ambiguous create must not produce a duplicate: creates = %d", h.count())
+	}
+	// The receipt was persisted with the recovered result.
+	again, err := s.Create(ctx, "demo", "title", "body", "amb")
+	if err != nil || !reflect.DeepEqual(again, issue) {
+		t.Fatalf("receipt replay: %+v %v", again, err)
+	}
+	if h.count() != 1 {
+		t.Fatalf("creates = %d, want 1", h.count())
 	}
 }
 
@@ -334,26 +384,20 @@ func TestCreateCancelledWaiterCreatesNothing(t *testing.T) {
 }
 
 // TestCreateReceiptLostDifferentPayloadRejected proves the conflict rule
-// survives a lost receipt: once the remote create landed but the local
-// receipt save failed, a replay of the same request ID with a different
-// payload must not adopt or persist the mismatching remote issue — it
-// fails explicitly, the original payload's replay still recovers the same
-// issue, and the remote never sees a second create.
+// survives a lost receipt: once the payload is digest-bound (here stripped
+// to digest-only state, the shape of a lost receipt save), a replay of the
+// same request ID with a different payload must not adopt or persist the
+// mismatching remote issue — it fails explicitly, the original payload's
+// replay still recovers the same issue, and the remote never sees a second
+// create.
 func TestCreateReceiptLostDifferentPayloadRejected(t *testing.T) {
 	s, h, root := withCreateHost(t)
 	ctx := t.Context()
 
-	requests := filepath.Join(root, "requests")
-	if err := os.Chmod(requests, 0o500); err != nil {
+	if _, err := s.Create(ctx, "demo", "title", "body", "lost"); err != nil {
 		t.Fatal(err)
 	}
-	_, err := s.Create(ctx, "demo", "title", "body", "lost")
-	if err == nil {
-		t.Fatal("losing the receipt must fail the create")
-	}
-	if err := os.Chmod(requests, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	stripReceipt(t, root, "demo", "lost")
 
 	if _, err := s.Create(ctx, "demo", "different title", "different body", "lost"); err == nil {
 		t.Fatal("a different payload under a receipt-lost request ID must be rejected")
@@ -368,29 +412,24 @@ func TestCreateReceiptLostDifferentPayloadRejected(t *testing.T) {
 	}
 }
 
-// TestCreateReceiptLostLinePrefixPayloadRejected pins the exact-body form of
-// the verification: a replay payload that is only a line prefix of the
-// original ("first" against an original "first\nsecond") must be rejected
-// after a lost receipt, never adopted as the same content, while the exact
-// original payload still recovers the existing issue.
-func TestCreateReceiptLostLinePrefixPayloadRejected(t *testing.T) {
-	s, h, root := withCreateHost(t)
+// TestCreateReceiptLostWhitespacePayloadRejected pins the discrimination the
+// exact-body inference could not make: GitHub stores the trimmed payload, so
+// a whitespace-only variant of the original content (here a trailing
+// newline) produces the identical remote body. The digest bound to the raw
+// payload before the remote mutation still rejects it, while the exact
+// original payload recovers the existing issue.
+func TestCreateReceiptLostWhitespacePayloadRejected(t *testing.T) {
+	s, h, root := withCreateHostKind(t, "github")
+	h.githubShape = true
 	ctx := t.Context()
 
-	requests := filepath.Join(root, "requests")
-	if err := os.Chmod(requests, 0o500); err != nil {
+	if _, err := s.Create(ctx, "demo", "title", "first\nsecond", "lost"); err != nil {
 		t.Fatal(err)
 	}
-	_, err := s.Create(ctx, "demo", "title", "first\nsecond", "lost")
-	if err == nil {
-		t.Fatal("losing the receipt must fail the create")
-	}
-	if err := os.Chmod(requests, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	stripReceipt(t, root, "demo", "lost")
 
-	if _, err := s.Create(ctx, "demo", "title", "first", "lost"); err == nil {
-		t.Fatal("a line-prefix replay must not adopt the original issue")
+	if _, err := s.Create(ctx, "demo", "title", "first\nsecond\n", "lost"); err == nil {
+		t.Fatal("a whitespace-only conflicting replay must be rejected")
 	}
 	recovered, err := s.Create(ctx, "demo", "title", "first\nsecond", "lost")
 	if err != nil || recovered.ID == "" {
@@ -401,38 +440,105 @@ func TestCreateReceiptLostLinePrefixPayloadRejected(t *testing.T) {
 	}
 }
 
-// TestCreateGitHubMarkerBodyVerified checks the GitHub body form end to end:
-// the backend returns the trimmed payload plus the marker block, so an empty
-// payload (a marker-only body) reconciles after a lost receipt, while a
-// conflicting replay — including one whose payload is a prefix of what the
-// marker body starts with — fails the verification and creates nothing new.
-func TestCreateGitHubMarkerBodyVerified(t *testing.T) {
+// TestCreateUncertainReconcileOnlyUntilMarkerVisible proves the GitHub
+// uncertainty contract: after an ambiguous write whose marker is not yet
+// visible (search indexing lag), every retry is reconcile-only — repeated
+// unknown marker misses fail explicitly with zero second writes — and once
+// the marker becomes visible, a later retry recovers the original result
+// without ever creating again.
+func TestCreateUncertainReconcileOnlyUntilMarkerVisible(t *testing.T) {
 	s, h, _ := withCreateHostKind(t, "github")
 	h.githubShape = true
+	h.laggy = true
 	ctx := t.Context()
 
 	h.armed = true
-	if _, err := s.Create(ctx, "demo", "title", "", "gh"); err == nil {
-		t.Fatal("an unconfirmed create must fail explicitly")
+	_, err := s.Create(ctx, "demo", "title", "body", "lag")
+	if err == nil || !strings.Contains(err.Error(), "could not be confirmed") {
+		t.Fatalf("an unverifiable create must fail with the uncertainty: %v", err)
 	}
-	// The empty payload reconciles: the marker-only remote body matches the
-	// exact GitHub form for this payload.
-	issue, err := s.Create(ctx, "demo", "title", "", "gh")
+	if h.count() != 1 {
+		t.Fatalf("remote creates = %d, want 1", h.count())
+	}
+
+	// While the marker stays invisible, retries are reconcile-only.
+	for i := 0; i < 3; i++ {
+		_, err := s.Create(ctx, "demo", "title", "body", "lag")
+		if err == nil || !strings.Contains(err.Error(), "not creating again") {
+			t.Fatalf("retry %d must stay reconcile-only: %v", i, err)
+		}
+		if h.count() != 1 {
+			t.Fatalf("an unknown marker miss must never write again: creates = %d", h.count())
+		}
+	}
+
+	// The lag clears: the same retry recovers the original landed issue.
+	h.laggy = false
+	issue, err := s.Create(ctx, "demo", "title", "body", "lag")
 	if err != nil {
-		t.Fatalf("the empty payload must recover the marker-only issue: %v", err)
+		t.Fatalf("a visible marker must recover the original result: %v", err)
 	}
-	if issue.ID != hash("demo", "gh") {
+	if issue.ID != hash("demo", "lag") {
 		t.Fatalf("unexpected issue %+v", issue)
 	}
 	if h.count() != 1 {
 		t.Fatalf("creates = %d, want 1", h.count())
 	}
-	// A conflicting replay cannot pass: no payload prefix trick survives the
-	// exact body comparison against the marker form.
-	if _, err := s.Create(ctx, "demo", "title", "x", "gh"); err == nil {
-		t.Fatal("a conflicting payload must be rejected against the marker body")
+}
+
+// TestCreateRetryAfterDefiniteFailureRecovers proves the definite-failure
+// path the uncertainty distinction protects: on a backend whose marker miss
+// is a fact, a failed create that provably never landed is retried with one
+// new create, and no duplicate appears.
+func TestCreateRetryAfterDefiniteFailureRecovers(t *testing.T) {
+	s, h, _ := withCreateHost(t)
+	ctx := t.Context()
+
+	h.failNext = errors.New("create refused")
+	if _, err := s.Create(ctx, "demo", "title", "body", "def"); err == nil {
+		t.Fatal("a definite create failure must fail the call")
+	}
+	if h.count() != 0 {
+		t.Fatalf("a create that never landed must not count: creates = %d", h.count())
+	}
+
+	// The miss is a fact on this backend, so the retry owns the one create.
+	issue, err := s.Create(ctx, "demo", "title", "body", "def")
+	if err != nil || issue.ID != hash("demo", "def") {
+		t.Fatalf("retry after a definite failure must create: %+v %v", issue, err)
 	}
 	if h.count() != 1 {
 		t.Fatalf("creates = %d, want 1", h.count())
+	}
+	// The receipt answers later replays without the remote.
+	if _, err := s.Create(ctx, "demo", "title", "body", "def"); err != nil {
+		t.Fatal(err)
+	}
+	if h.count() != 1 {
+		t.Fatalf("creates = %d, want 1", h.count())
+	}
+}
+
+// TestCreatePreflightFailureWritesNothing pins the preflight boundary: when
+// the digest cannot even be bound (requests dir unwritable), the create
+// fails as a definite preflight failure before any remote mutation.
+func TestCreatePreflightFailureWritesNothing(t *testing.T) {
+	s, h, root := withCreateHost(t)
+	ctx := t.Context()
+
+	requests := filepath.Join(root, "requests")
+	if err := os.Chmod(requests, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := os.Chmod(requests, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	if _, err := s.Create(ctx, "demo", "title", "body", "pre"); err == nil {
+		t.Fatal("a preflight digest failure must fail the create")
+	}
+	if h.count() != 0 {
+		t.Fatalf("a preflight failure must not reach the remote: creates = %d", h.count())
 	}
 }
