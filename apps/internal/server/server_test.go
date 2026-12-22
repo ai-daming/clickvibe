@@ -62,6 +62,17 @@ func (f *fixture) Create(_ context.Context, t, b, k string) (p.Issue, error) {
 	f.issues = append(f.issues, i)
 	return i, nil
 }
+
+// FindCreate mirrors the backend marker lookup: an issue created for the
+// request ID counts as found.
+func (f *fixture) FindCreate(_ context.Context, requestID string) (p.Issue, bool, error) {
+	for _, i := range f.issues {
+		if i.ID == requestID {
+			return i, true, nil
+		}
+	}
+	return p.Issue{}, false, nil
+}
 func (f *fixture) Base(context.Context) (string, error) { return f.base, nil }
 func (f *fixture) Lookup(context.Context, string, string) (p.PR, error) {
 	if f.failLookupOnceMerged && f.pr.Merged {
