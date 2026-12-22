@@ -21,6 +21,8 @@
   var tabOn = false; // 运行态标签页是否处于前台
 
   var STAGE_NAMES = { wait: '排队等待', verify: '验证中', checks: '检查中', publish: '发布中' };
+  var WAIT_KIND_NAMES = { checks: '托管 CI 检查', merge: '合入', publish: '发布',
+    review: '审查', close: '关闭工单', remote: '远端读取', claim: '领取', queue: '合并队列', model: '模型服务' };
   var INTAKE_NAMES = { disabled: '未启用', unknown: '未知', ok: '正常', error: '异常' };
   var FEISHU_NAMES = { disabled: '未启用', webhook: 'Webhook', connecting: '长连接建立中',
     connected: '长连接已连接', disconnected: '长连接已断开' };
@@ -40,6 +42,30 @@
   /* ---- 响应形状校验：缺省、类型不符、负数、无效日期或未知枚举都算畸形 ---- */
   function isCount(n) { return Number.isSafeInteger(n) && n >= 0; }
   function isDate(s) { return typeof s === 'string' && !isNaN(new Date(s).getTime()); }
+  // 等待的下次时间按 RFC3339 严格校验：既要格式与真实日历有效，也要能被 Date 解析。
+  function isRFC3339(s) {
+    if (typeof s !== 'string') return false;
+    var m = /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/.exec(s);
+    if (!m) return false;
+    var y = +m[1], mo = +m[2], d = +m[3], h = +m[4], mi = +m[5], se = +m[6];
+    var oh = m[8] === undefined ? 0 : +m[8], om = m[9] === undefined ? 0 : +m[9];
+    if (mo < 1 || mo > 12 || h > 23 || mi > 59 || se > 59 || oh > 23 || om > 59) return false;
+    var leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+    var days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if (d < 1 || d > days[mo - 1]) return false;
+    return !isNaN(new Date(s).getTime());
+  }
+  // 可选 wait 由服务端只投影未到期的持久化等待事实；形状必须完整合法，
+  // 任一字段畸形都拒绝整份响应，绝不猜测或降级渲染。
+  function validWait(w) {
+    if (!w || typeof w !== 'object' || Array.isArray(w)) return false;
+    if (typeof w.kind !== 'string' || !Object.hasOwn(WAIT_KIND_NAMES, w.kind)) return false;
+    if (typeof w.fault !== 'boolean') return false;
+    if (!Number.isSafeInteger(w.count) || w.count < 1) return false;
+    if (!isRFC3339(w.next)) return false;
+    if (w.reason !== undefined && typeof w.reason !== 'string') return false;
+    return true;
+  }
   function isChan(c, states) {
     return !!c && typeof c === 'object' && !Array.isArray(c) &&
       typeof c.state === 'string' && Object.hasOwn(states, c.state) &&
@@ -81,6 +107,7 @@
         if (typeof q.issue !== 'string' || typeof q.stage !== 'string' ||
             !Object.hasOwn(STAGE_NAMES, q.stage) || !isCount(q.drifts)) return false;
         if (q.note !== undefined && typeof q.note !== 'string') return false;
+        if (q.wait !== undefined && !validWait(q.wait)) return false;
       }
     }
     return true;
@@ -173,9 +200,22 @@
           var line = el('div', 'q-row');
           line.appendChild(el('span', 'q-pos', '第 ' + (i + 1) + ' 位'));
           line.appendChild(mono('#' + q.issue));
-          line.appendChild(badge(STAGE_NAMES[q.stage], 'stage-' + q.stage));
+          // 正常托管 CI 等待展示为检查中（校验原 stage 后再按等待事实呈现），
+          // 其它等待保持原阶段徽章。
+          var stage = q.wait && q.wait.kind === 'checks' && !q.wait.fault ? 'checks' : q.stage;
+          line.appendChild(badge(STAGE_NAMES[stage], 'stage-' + stage));
           line.appendChild(el('span', 'q-drift', '连续失败 ' + q.drifts + ' 次'));
           if (q.note) line.appendChild(el('span', 'q-note', '说明：' + q.note));
+          if (q.wait) {
+            var w = q.wait;
+            var ci = w.kind === 'checks' && !w.fault;
+            var detail = ci
+              ? '正常等待托管 CI：第 ' + w.count + ' 次复检 · 下次复检：' + fmtTime(w.next)
+              : '外部故障自动重试（步骤：' + WAIT_KIND_NAMES[w.kind] + '）· 第 ' + w.count +
+                ' 次重试 · 下次重试：' + fmtTime(w.next);
+            if (w.reason) detail += ' · 原因：' + w.reason;
+            line.appendChild(el('span', 'q-wait ' + (ci ? 'q-wait-ci' : 'q-wait-fault'), detail));
+          }
           card.appendChild(line);
         });
       }

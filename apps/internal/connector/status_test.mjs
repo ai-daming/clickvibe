@@ -289,6 +289,141 @@ test('Runner 失联不标成未启用，渠道禁用不标成失联', async () =
   assert.ok(!textOf(intakeRow).includes('失联'), 'disabled channel must not be labelled 失联');
 });
 
+test('合并队列等待：正常托管 CI 展示检查中、复检次数、本地时间与脱敏原因', async () => {
+  const next = '2026-12-22T09:50:03+08:00';
+  const d = JSON.parse(JSON.stringify(SAMPLE));
+  d.projects[0].queue = [{
+    issue: '678', stage: 'checks', drifts: 0, note: '等待托管 CI 结果',
+    wait: { kind: 'checks', fault: false, count: 2, next, reason: '必需检查 “apps” 尚未上报或仍在运行' },
+  }];
+  const s = await openStatus(d);
+  const bodyNode = s.doc.registry['status-body'];
+  const t = textOf(bodyNode);
+  assert.ok(t.includes('#678'), 'issue missing');
+  assert.ok(t.includes('检查中'), 'normal CI wait must render as 检查中');
+  assert.ok(!t.includes('发布中'), 'normal CI wait must not be labelled 发布中');
+  assert.ok(!t.includes('外部故障') && !t.includes('等待外部重试'),
+    'normal CI wait must not read as an external fault: ' + t);
+  assert.ok(t.includes('第 2 次复检'), 'recheck count missing: ' + t);
+  assert.ok(t.includes('下次复检：' + new Date(next).toLocaleString()),
+    'local next recheck time missing: ' + t);
+  assert.ok(t.includes('原因：必需检查 “apps” 尚未上报或仍在运行'), 'reason missing: ' + t);
+  assert.ok(!t.includes(next), 'raw ISO timestamp must not be shown; local time expected');
+  const row = walk(bodyNode, []).find((e) => String(e.className || '') === 'q-row');
+  assert.ok(row, 'queue row missing');
+  assert.ok(walk(row, []).some((e) => String(e.className || '').includes('stage-checks')
+    && e.textContent === '检查中'), 'checks badge missing');
+  const waitNode = walk(row, []).find((e) => String(e.className || '').includes('q-wait'));
+  assert.ok(waitNode && String(waitNode.className).includes('q-wait-ci'), 'CI wait detail class missing');
+  assert.strictEqual(s.doc.registry['status-banner'].className, 'banner empty');
+});
+
+test('合并队列等待：外部故障自动重试展示原阶段、步骤、次数、本地时间与原因', async () => {
+  const next = '2026-12-22T10:20:20Z';
+  const labelByStage = { publish: '发布中', checks: '检查中', verify: '验证中' };
+  const cases = [
+    { kind: 'merge', fault: true, stage: 'publish', label: '合入' },
+    { kind: 'checks', fault: true, stage: 'checks', label: '托管 CI 检查' },
+    { kind: 'model', fault: false, stage: 'verify', label: '模型服务' },
+    { kind: 'close', fault: true, stage: 'publish', label: '关闭工单' },
+  ];
+  for (const c of cases) {
+    const d = JSON.parse(JSON.stringify(SAMPLE));
+    d.projects[0].queue = [{
+      issue: '680', stage: c.stage, drifts: 0, note: '等待外部故障自动重试',
+      wait: { kind: c.kind, fault: c.fault, count: 3, next, reason: 'gh: HTTP 429: rate limit exceeded' },
+    }];
+    const s = await openStatus(d);
+    const bodyNode = s.doc.registry['status-body'];
+    const t = textOf(bodyNode);
+    assert.ok(t.includes('外部故障自动重试'), c.kind + ' must read as external fault retry: ' + t);
+    assert.ok(t.includes('步骤：' + c.label), c.kind + ' step label missing: ' + t);
+    assert.ok(t.includes('第 3 次重试'), c.kind + ' retry count missing: ' + t);
+    assert.ok(t.includes('下次重试：' + new Date(next).toLocaleString()),
+      c.kind + ' local next time missing: ' + t);
+    assert.ok(t.includes('原因：gh: HTTP 429: rate limit exceeded'), c.kind + ' reason missing: ' + t);
+    assert.ok(!t.includes('正常等待托管 CI'), c.kind + ' fault must not render as normal CI wait');
+    assert.ok(!t.includes('等待外部重试'), c.kind + ' must not use the vague old wording');
+    const row = walk(bodyNode, []).find((e) => String(e.className || '') === 'q-row');
+    assert.ok(row && walk(row, []).some((e) => String(e.className || '').includes('stage-' + c.stage)
+      && e.textContent === labelByStage[c.stage]), c.kind + ' must keep its original stage badge');
+    const waitNode = walk(row, []).find((e) => String(e.className || '').includes('q-wait'));
+    assert.ok(waitNode && String(waitNode.className).includes('q-wait-fault'),
+      c.kind + ' fault wait detail class missing');
+    assert.strictEqual(s.doc.registry['status-banner'].className, 'banner empty');
+  }
+});
+
+test('合并队列无等待：旧版响应缺少 wait 字段时保持既有阶段徽章与说明', async () => {
+  const s = await openStatus();
+  const t = textOf(s.doc.registry['status-body']);
+  assert.ok(t.includes('排队等待') && t.includes('说明：等待前序候选'));
+  assert.ok(t.includes('发布中') && t.includes('#13'));
+  assert.ok(!t.includes('下次复检') && !t.includes('下次重试') && !t.includes('外部故障自动重试'),
+    'legacy response without wait must not show wait details: ' + t);
+  assert.ok(!walk(s.doc.registry['status-body'], [])
+    .some((e) => String(e.className || '').includes('q-wait')), 'no wait detail nodes expected');
+  assert.strictEqual(s.doc.registry['status-banner'].className, 'banner empty');
+});
+
+test('可选 wait 合法边界：缺省/空 reason、RFC3339 小数秒与偏移均可正常渲染', async () => {
+  for (const wait of [
+    { kind: 'checks', fault: false, count: 1, next: '2026-12-22T09:50:03.123456789Z' },
+    { kind: 'publish', fault: true, count: 6, next: '2026-12-22T09:50:03+08:00', reason: '' },
+    { kind: 'close', fault: true, count: 2, next: '2026-12-22T09:50:03.500Z', reason: 'gh: 关闭回执待核对' },
+  ]) {
+    const d = JSON.parse(JSON.stringify(SAMPLE));
+    d.projects[0].queue = [{ issue: '14', stage: 'publish', drifts: 0, wait }];
+    const s = await openStatus(d);
+    const t = textOf(s.doc.registry['status-body']);
+    assert.ok(t.includes('#14'), 'queue entry missing: ' + t);
+    if (!wait.reason) assert.ok(!t.includes('原因：'), 'empty reason must be omitted: ' + t);
+    if (wait.reason) assert.ok(t.includes('原因：' + wait.reason), 'reason missing: ' + t);
+    assert.strictEqual(s.doc.registry['status-banner'].className, 'banner empty');
+  }
+});
+
+test('畸形 wait 字段：拒绝渲染并清空旧快照、显示错误横幅与重试按钮', async () => {
+  const next = '2026-12-22T09:50:03Z';
+  const bads = [
+    ['wait 为 null', (q) => { q.wait = null; }],
+    ['wait 为字符串', (q) => { q.wait = 'checks'; }],
+    ['wait 为数组', (q) => { q.wait = []; }],
+    ['wait 缺少 kind', (q) => { q.wait = { fault: false, count: 1, next }; }],
+    ['未知 wait.kind', (q) => { q.wait = { kind: 'deploy', fault: false, count: 1, next }; }],
+    ['toString wait.kind', (q) => { q.wait = { kind: 'toString', fault: false, count: 1, next }; }],
+    ['fault 非布尔', (q) => { q.wait = { kind: 'checks', fault: 'false', count: 1, next }; }],
+    ['缺少 fault', (q) => { q.wait = { kind: 'checks', count: 1, next }; }],
+    ['count 为 0', (q) => { q.wait = { kind: 'checks', fault: false, count: 0, next }; }],
+    ['count 为负数', (q) => { q.wait = { kind: 'checks', fault: false, count: -1, next }; }],
+    ['count 为小数', (q) => { q.wait = { kind: 'checks', fault: false, count: 1.5, next }; }],
+    ['count 为字符串', (q) => { q.wait = { kind: 'checks', fault: false, count: '2', next }; }],
+    ['next 无效', (q) => { q.wait = { kind: 'checks', fault: false, count: 1, next: 'not-a-date' }; }],
+    ['next 缺时区', (q) => { q.wait = { kind: 'checks', fault: false, count: 1, next: '2026-12-22T09:50:03' }; }],
+    ['next 非法日历', (q) => { q.wait = { kind: 'checks', fault: false, count: 1, next: '2026-02-30T09:50:03Z' }; }],
+    ['next 非法时区', (q) => { q.wait = { kind: 'checks', fault: false, count: 1, next: '2026-12-22T09:50:03+25:00' }; }],
+    ['next 为数字', (q) => { q.wait = { kind: 'checks', fault: false, count: 1, next: 123 }; }],
+    ['reason 非字符串', (q) => { q.wait = { kind: 'checks', fault: false, count: 1, next, reason: 42 }; }],
+    ['reason 为 null', (q) => { q.wait = { kind: 'checks', fault: false, count: 1, next, reason: null }; }],
+  ];
+  for (const [name, mutate] of bads) {
+    const s = await openStatus();
+    const bad = JSON.parse(JSON.stringify(SAMPLE));
+    mutate(bad.projects[0].queue[1]);
+    s.doc.registry['status-refresh'].click();
+    statusCalls(s.fetcher)[1].resolveJSON(200, bad);
+    await settle();
+    assert.strictEqual(textOf(s.doc.registry['status-body']).trim(), '', name + ' must clear the snapshot');
+    const banner = s.doc.registry['status-banner'];
+    assert.ok(String(banner.className).includes('error'), name + ' must raise the error banner');
+    assert.ok(textOf(banner).includes('格式异常'), name + ' must report malformed data, got: ' + textOf(banner));
+    assert.ok(walk(banner, []).some((e) => e.tagName === 'button' && e.textContent === '重试'),
+      name + ' must provide the retry entry');
+    assert.ok(!s.doc.registry['status-meta'].textContent.includes('更新于'),
+      name + ' must clear the stale updated-at');
+  }
+});
+
 test('HTTP 失败：清空旧快照、固定文案加数字码、重试，绝不泄露服务端原文', async () => {
   for (const [status, payload, secret] of [
     [503, { error: 'private-data-must-not-appear' }, 'private-data-must-not-appear'],
@@ -588,6 +723,21 @@ test('阻塞态原因行：CI 正常等待与外部故障等待的真实 detail 
   assert.strictEqual(s.window.CV.stallLine({ status: 'blocked', detail: ci.slice(0, 100) + ' '.repeat(80) + ci.slice(100) }),
     s.window.CV.stallLine({ status: 'blocked', detail: ci.replace(/\s+/g, ' ') }),
     'whitespace in the wait line collapses for one console line');
+});
+
+test('needs_input 顶部原因行：具体卡点原因直接呈现，缺失 detail 时平稳回退到固定提示', () => {
+  const s = makeSandbox();
+  const ask = 'needs_input: 需要确认发布范围：仅内网环境或含公网环境？';
+  const line = s.window.CV.stallLine({ status: 'needs_input', detail: ask });
+  assert.ok(line && line.includes('发布范围'), 'needs_input card must show the concrete reason: ' + line);
+  const long = 'x'.repeat(200);
+  const clipped = s.window.CV.stallLine({ status: 'needs_input', detail: long });
+  assert.ok(clipped.length <= 161 && clipped.endsWith('…'), 'long reason stays bounded with a safe truncation');
+  for (const it of [{ status: 'needs_input' }, { status: 'needs_input', detail: '   ' }]) {
+    const fallback = s.window.CV.stallLine(it);
+    assert.strictEqual(fallback, '等待你答复，请点开工单处理',
+      'a Detail-less needs_input card falls back to the fixed prompt, never a blank');
+  }
 });
 
 (async () => {

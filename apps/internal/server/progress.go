@@ -31,6 +31,10 @@ const maxIdleSeconds = math.MaxInt64 / int64(time.Second)
 // memberIDRunes bounds a member identifier on the progress projection.
 const memberIDRunes = 64
 
+// needsReasonRunes bounds the needs_input hold's reason summary in the
+// progress pulse: one bounded, redacted line, never the raw log.
+const needsReasonRunes = 160
+
 // clipRunes keeps a string within a rune budget.
 func clipRunes(s string, n int) string {
 	if r := []rune(s); len(r) > n {
@@ -157,6 +161,13 @@ func progressStage(it p.Item, snap *p.TeamSnapshot, live liveFacts, rounds []p.R
 	case "approval":
 		return "等待批准", withCount("开发已完成，等待批准合入", rounds)
 	case "needs_input":
+		// The hold's own Detail is the single authoritative cause (a Lead's
+		// ask or the Server's stop diagnostic). It surfaces here, redacted
+		// and bounded to one line, so the top card names what waits; a
+		// Detail-less hold falls back to the fixed phrase, never to a blank.
+		if reason := strings.TrimSpace(p.Diagnostic(it.Detail)); reason != "" {
+			return "等待答复", "等待答复：" + clipRunes(reason, needsReasonRunes)
+		}
 		return "等待答复", "有事项正在等待答复"
 	case "paused":
 		if it.PR.Merged {

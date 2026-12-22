@@ -99,7 +99,21 @@ func TestProgressStages(t *testing.T) {
 			pulseHas:   []string{"等待批准合入", "累计有 3 条正式审查结论"},
 			pulseLacks: []string{"通过结论"}},
 		{name: "needs_input", it: p.Item{Status: "needs_input"}, stage: "等待答复",
-			pulseHas: []string{"等待答复"}, needs: true},
+			pulseHas: []string{"等待答复", "有事项正在等待答复"}, needs: true},
+		{name: "needs_input with stop diagnostic", it: p.Item{Status: "needs_input",
+			Detail: "merge: github fetch base: fatal: unable to access 'https://github.com/acme/demo.git/': GnuTLS, handshake failed: The TLS connection was non-properly terminated."},
+			stage:      "等待答复",
+			pulseHas:   []string{"等待答复：", "github fetch base", "GnuTLS, handshake failed"},
+			pulseLacks: []string{"有事项正在等待答复"}, needs: true},
+		{name: "needs_input reason stays redacted and bounded", it: p.Item{Status: "needs_input",
+			Detail: "merge: https://bearer%20tok@github.com/acme/demo.git 中断，需要拍板 " + strings.Repeat("长", 400)},
+			stage:      "等待答复",
+			pulseHas:   []string{"等待答复：", "[redacted]"},
+			pulseLacks: []string{"bearer", strings.Repeat("长", 200)}, needs: true},
+		{name: "needs_input with whitespace-only detail falls back", it: p.Item{Status: "needs_input", Detail: "   \n\t "},
+			stage:      "等待答复",
+			pulseHas:   []string{"有事项正在等待答复"},
+			pulseLacks: []string{"等待答复："}, needs: true},
 		{name: "paused", it: p.Item{Status: "paused"}, stage: "已暂停",
 			pulseHas: []string{"等待确认下一步"}, needs: true},
 		{name: "paused after merged candidate", it: p.Item{Status: "paused", PR: p.PR{Merged: true}},
@@ -254,13 +268,21 @@ func TestProgressLeavesNoRawContentBehind(t *testing.T) {
 		Decision: "approve", Round: 1, Reviewer: secrets[4], Guidance: "v1",
 		Message: secrets[7] + " " + secrets[6], Evidence: secrets[2], Head: secrets[3],
 	}}
+	// The needs_input hold now surfaces its redacted Detail in the pulse
+	// (Issue #678), so the secrets that live only in that Detail are
+	// expected there — credentials still redacted; every other status and
+	// every other field keeps the fixed-phrase-only rule.
+	inDetail := map[string]bool{claim: true, "/Users/somebody/secret-env": true, "内部评审意见原文": true}
 	for _, status := range []string{"running", "approval", "needs_input", "blocked", "paused", "closed"} {
 		it.Status = status
 		got := progress(it, snap, observedCST, rounds)
-		for _, field := range []string{got.Stage, got.Pulse} {
+		for _, field := range []struct{ name, text string }{{"stage", got.Stage}, {"pulse", got.Pulse}} {
 			for _, s := range secrets {
-				if strings.Contains(field, s) {
-					t.Fatalf("%s: summary %q leaked %q", status, field, s)
+				if status == "needs_input" && field.name == "pulse" && inDetail[s] {
+					continue
+				}
+				if strings.Contains(field.text, s) {
+					t.Fatalf("%s: %s %q leaked %q", status, field.name, field.text, s)
 				}
 			}
 		}
