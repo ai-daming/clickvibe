@@ -49,6 +49,9 @@ var statusJS []byte
 //go:embed storage.js
 var storageJS []byte
 
+//go:embed depgraph.js
+var depgraphJS []byte
+
 // versionPlaceholder in console.html is replaced at serve time with the
 // build-injected deployment version (buildinfo.Version).
 const versionPlaceholder = "__CV_VERSION__"
@@ -70,7 +73,11 @@ func New(desk protocol.Desk, cfg Config) (*Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := &Handler{eng: eng, cfg: cfg}
+	app, err := newAppAssets()
+	if err != nil {
+		return nil, err
+	}
+	h := &Handler{eng: eng, cfg: cfg, app: app}
 	if d, ok := eng.desk.(interface {
 		OnIssueMessageDeferred(func(protocol.Item, protocol.Comment))
 	}); ok {
@@ -89,6 +96,11 @@ func New(desk protocol.Desk, cfg Config) (*Handler, error) {
 	mux.HandleFunc("GET /collaboration.js", h.asset("text/javascript; charset=utf-8", collaborationJS))
 	mux.HandleFunc("GET /status.js", h.asset("text/javascript; charset=utf-8", statusJS))
 	mux.HandleFunc("GET /storage.js", h.asset("text/javascript; charset=utf-8", storageJS))
+	mux.HandleFunc("GET /depgraph.js", h.asset("text/javascript; charset=utf-8", depgraphJS))
+	// No method pattern: non-GET methods must reach the handler so the 405
+	// carries the console security headers instead of the mux's bare 405.
+	mux.HandleFunc("/app", h.app.redirectRoot)
+	mux.HandleFunc("/app/", h.app.serve)
 	mux.HandleFunc("GET /api/projects", h.api(h.projects))
 	mux.HandleFunc("GET /api/items", h.api(h.items))
 	mux.HandleFunc("GET /api/conversations", h.api(h.conversations))
@@ -125,6 +137,7 @@ type Handler struct {
 	eng    *Engine
 	cfg    Config
 	feishu *feishuHub // nil when the Feishu channel is disabled
+	app    *appAssets
 }
 
 // ApprovedMaterial 转发引擎的按 ID 材料读取，供父 Server 的受 claim 与

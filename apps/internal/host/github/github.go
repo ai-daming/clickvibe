@@ -42,7 +42,38 @@ func (e *ciStateError) Error() string {
 	return "github verify merge state: required check " + e.job + " " + e.cause
 }
 
+// CIWaitText renders a pending verdict as the user-facing wait cause: the
+// check names still owed, in Chinese, without the internal English fault
+// wording. The merge-state pseudo-job names GitHub's own merge readiness
+// instead of a check nobody can read in the repository.
+func (e *ciStateError) CIWaitText() string {
+	if e.job == "merge state" {
+		return "GitHub 合并状态尚未就绪（分支落后或被规则阻塞），就绪后自动重试"
+	}
+	jobs := e.CIJobs()
+	quoted := make([]string, len(jobs))
+	for i, j := range jobs {
+		quoted[i] = "“" + j + "”"
+	}
+	return "必需检查 " + strings.Join(quoted, "、") + " 尚未上报或仍在运行"
+}
+
 func (e *ciStateError) CIState() string { return e.state }
+
+// CIRefusalText renders the repository's own refusal — the failed
+// "merge state" pseudo-job, a draft PR or a conflict — as the user-facing
+// Chinese cause with the action it implies. The English verdict stays in
+// the bounded diagnosis and the audit trail.
+func (e *ciStateError) CIRefusalText() string {
+	switch e.cause {
+	case "PR is a draft":
+		return "PR 仍是草稿，需在 GitHub 上退出草稿后才能合入"
+	case "PR has conflicts with the base branch":
+		return "PR 与目标分支存在冲突，需先解决冲突再合入"
+	default:
+		return "GitHub 拒绝合入，请检查 PR 状态"
+	}
+}
 
 // CIJob names the required check whose state the gate judged, so a
 // diagnosis that cannot fetch evidence still carries the known job name.

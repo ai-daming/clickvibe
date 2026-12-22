@@ -22,6 +22,7 @@ func TestConsoleAssetsServed(t *testing.T) {
 		{"/collaboration.js", "text/javascript"},
 		{"/status.js", "text/javascript"},
 		{"/storage.js", "text/javascript"},
+		{"/depgraph.js", "text/javascript"},
 	} {
 		res, body := c.do("GET", tc.path, "", "", "")
 		if res.StatusCode != http.StatusOK {
@@ -96,6 +97,17 @@ func TestConsoleAssetsServed(t *testing.T) {
 				}
 			}
 		}
+		if tc.path == "/depgraph.js" {
+			s := string(body)
+			if !strings.Contains(s, "CV.depgraph") {
+				t.Fatal("depgraph view must publish CV.depgraph")
+			}
+			for _, forbidden := range []string{"POST", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "fetch("} {
+				if strings.Contains(s, forbidden) {
+					t.Fatalf("depgraph view must never write HTML from strings or fetch: contains %q", forbidden)
+				}
+			}
+		}
 		if len(body) == 0 {
 			t.Fatalf("%s: empty asset", tc.path)
 		}
@@ -126,7 +138,7 @@ func TestConsoleAssetsServed(t *testing.T) {
 		t.Fatalf("exec path must 404, got %d", res.StatusCode)
 	}
 
-	for _, ref := range []string{`/console.css`, `/console.js`, `/snapshot.js`, `/collaboration.js`, `/status.js`, `/storage.js`} {
+	for _, ref := range []string{`/console.css`, `/console.js`, `/depgraph.js`, `/snapshot.js`, `/collaboration.js`, `/status.js`, `/storage.js`} {
 		if !strings.Contains(string(html), ref) {
 			t.Fatalf("served page must reference %s so the split is real", ref)
 		}

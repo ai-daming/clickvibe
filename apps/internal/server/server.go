@@ -384,7 +384,14 @@ func (s *Server) release(key string, issue p.Issue, d *decision) error {
 	s.leases.Unlock()
 	it := s.item(l.Job.Project.Name, issue, *d)
 	s.progressChanged(it.Project, issue, false)
-	s.announce(key, "finish", it, "本次执行结束。"+it.Reply())
+	// The finish prefix names a genuinely ended run: a release that hands
+	// the issue back while an automatic wait (CI checks, backoff, queue)
+	// keeps driving it reads as the wait it is, never as an end.
+	text := it.Reply()
+	if it.Status != "blocked" {
+		text = "本次执行结束。" + text
+	}
+	s.announce(key, "finish", it, text)
 	return nil
 }
 
@@ -426,7 +433,7 @@ func (s *Server) item(n string, i p.Issue, d decision) p.Item {
 // displayItem is also used by read-only progress observers. The caller
 // selects one lease snapshot for status, question and activity together.
 func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
-	x := p.Item{Project: n, Issue: i, Status: d.Hold, Detail: d.Detail, Proposal: itemProposal(&d)}
+	x := p.Item{Project: n, Issue: i, Status: d.Hold, Detail: d.Detail, BlockedBy: s.itemBlockedBy(n, i), Proposal: itemProposal(&d)}
 	if d.Delivery != nil {
 		x.PR = d.Delivery.PR
 		x.TargetBranch = s.projects[n].Base

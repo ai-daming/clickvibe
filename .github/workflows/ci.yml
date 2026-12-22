@@ -32,6 +32,22 @@ jobs:
           go-version-file: apps/go.mod
           cache: true
           cache-dependency-path: apps/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Web console — install, unit-test, and build
+        working-directory: apps/web
+        run: |
+          npm ci --no-fund --no-audit
+          npm run test
+          npm run build
+        # The fresh embed/dist must exist before the parallel Go checks
+        # start: they compile the //go:embed package, so rebuilding the
+        # frontend underneath them would race. build.sh therefore skips
+        # its own frontend rebuild in CI (CV_SKIP_WEB_BUILD=1) and embeds
+        # exactly what this step produced.
       - name: Prepare Runner filesystem isolation
         run: |
           if [ ! -x /usr/bin/bwrap ]; then
@@ -47,8 +63,9 @@ jobs:
           cmp ../docs/issue-contract.md internal/intake/issue-contract.md
           node internal/connector/status_test.mjs
           node internal/connector/collaboration_test.mjs
+          node internal/connector/depgraph_test.mjs
 
-          (go vet ./... && ./build.sh) &
+          (CV_SKIP_WEB_BUILD=1 go vet ./... && CV_SKIP_WEB_BUILD=1 ./build.sh) &
           vet_build_pid=$!
 
           (go list ./cmd/... ./internal/... | grep -v '/internal/host' | xargs go test -race -timeout 240s) &

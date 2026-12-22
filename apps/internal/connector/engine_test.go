@@ -182,6 +182,15 @@ func TestBoundTalkStatusTemplates(t *testing.T) {
 		{"paused", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "paused"}, []string{"#d1", "已暂停"}, false},
 		{"closed", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "closed"}, []string{"#d1", "已关闭"}, false},
 		{"done", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "closed", PR: protocol.PR{Merged: true, URL: "https://pr"}}, []string{"#d1", "已完成", "https://pr"}, false},
+		// The blocked checks wait speaks through the persisted wait line in
+		// Detail — a genuine CI wait and an external fault each read as what
+		// they are, with no duplicated wait sentence beside the line (#663).
+		{"checks wait", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "blocked", WaitKind: "checks",
+			Detail: "正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 2 次，将于 2026-12-22 09:50:03 自动复检）：必需检查 “apps” 尚未上报或仍在运行"},
+			[]string{"#d1", "正在等待 CI 检查完成", "apps", "自动复检"}, false},
+		{"checks fault", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "blocked", WaitKind: "checks",
+			Detail: "外部服务暂时不可用，自动退避等待（第 3 次，将于 2026-12-22 10:20:20 自动重试，无需人工介入）：gh: HTTP 429: rate limit exceeded"},
+			[]string{"#d1", "外部服务暂时不可用", "自动重试"}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -210,6 +219,12 @@ func TestBoundTalkStatusTemplates(t *testing.T) {
 				if !strings.Contains(turn.Reply, w) {
 					t.Fatalf("reply %q missing %q", turn.Reply, w)
 				}
+			}
+			if tc.name == "checks wait" && strings.Count(turn.Reply, "正在等待 CI 检查完成") != 1 {
+				t.Fatalf("the wait sentence must appear exactly once: %q", turn.Reply)
+			}
+			if tc.name == "checks fault" && strings.Contains(turn.Reply, "正在等待 CI 检查完成") {
+				t.Fatalf("a faulted checks wait never reads as a healthy CI wait: %q", turn.Reply)
 			}
 			if len(desk.comments) != 1 || desk.comments[0].Text != "怎么样了？" || desk.comments[0].Role != "user" {
 				t.Fatalf("comment: %+v", desk.comments)

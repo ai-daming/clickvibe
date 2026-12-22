@@ -1,0 +1,186 @@
+package server
+
+// The two faces of a checks-kind wait (#663): a genuine hosted-CI pending
+// verdict reads as a normal CI wait, while a transient external read
+// failure of the same interrupted step — the stage whose pending marker is
+// "checks" — reads as the external fault it is. The schedule never
+// changes: the same kind, the same backoff, the same recovery window; only
+// the user-facing line distinguishes the healthy wait from the fault.
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+// ciFaultGate is the hosted-CI gate fixture whose Lookup read can fail
+// transiently: the shape of a rate limit seen while the due pass re-drives
+// the checks stage, before any write and with no fresh CI verdict.
+type ciFaultGate struct {
+	*pendingCIGate
+	lookupFail int
+}
+
+func (g *ciFaultGate) Lookup(ctx context.Context, id, branch string) (p.PR, error) {
+	if g.lookupFail > 0 {
+		g.lookupFail--
+		return p.PR{}, waitErr("gh: HTTP 429: rate limit exceeded")
+	}
+	return g.pendingCIGate.Lookup(ctx, id, branch)
+}
+
+// A transient external read failure while the interrupted stage is the
+// checks wait arms the same kind and schedule but presents the fault
+// wording — never the normal-CI sentence — and a later genuine pending
+// verdict presents the CI wait again.
+func TestExternalFaultOnChecksStageRendersFaultNotCIWait(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	gate := &ciFaultGate{pendingCIGate: &pendingCIGate{gated: &gated{fixture: f, state: "pending"},
+		err: pendingCIError{job: "apps", text: "必需检查 “apps” 尚未上报或仍在运行"}}}
+	s.hosts[pr.Name] = gate
+	ctx := t.Context()
+	j, r := ready(t, s)
+	if err := s.Finish(ctx, j.Claim, r); err != nil {
+		t.Fatal(err)
+	}
+	// From here on, the due re-drive's stage read fails once transiently.
+	gate.lookupFail = 1
+	// The genuine pending verdict: the normal-CI line, no fault wording.
+	d := readDecisionOr(t, ctx, pr, j.Issue.ID)
+	if d.Wait == nil || d.Wait.Kind != "checks" || d.Wait.Fault {
+		t.Fatalf("the genuine pending verdict armed a plain checks wait: %+v", d.Wait)
+	}
+	it, err := s.Item(ctx, pr.Name, j.Issue.ID)
+	if err != nil || it.Status != "blocked" {
+		t.Fatalf("the CI wait reads as a blocked automatic wait: %+v %v", it, err)
+	}
+	reply := it.Reply()
+	if !strings.Contains(reply, "正在等待 CI 检查完成") || strings.Contains(reply, "外部服务暂时不可用") {
+		t.Fatalf("the genuine verdict reads as a normal CI wait: %q", reply)
+	}
+	// The due pass re-drives the checks stage and its read fails with a
+	// typed transient cause: same kind, same checks backoff, fault wording.
+	first := d.Wait.Next
+	advanceClock(t, s, time.Until(first)+time.Minute)
+	before := s.now()
+	if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
+		t.Fatal(err, job)
+	}
+	d = readDecisionOr(t, ctx, pr, j.Issue.ID)
+	if d.Wait == nil || d.Wait.Kind != "checks" || !d.Wait.Fault || d.Wait.Count != 2 {
+		t.Fatalf("the transient read failure stays in the checks chain as a fault: %+v", d.Wait)
+	}
+	if back := d.Wait.Next.Sub(before); back <= 0 || back > waitBackoff(2, "checks")+retryAtBuffer {
+		t.Fatalf("the fault keeps the checks backoff schedule: waited %s, want %s", back, waitBackoff(2, "checks"))
+	}
+	it, err = s.Item(ctx, pr.Name, j.Issue.ID)
+	if err != nil || it.Status != "blocked" {
+		t.Fatalf("the faulted wait still reads as an automatic wait: %+v %v", it, err)
+	}
+	reply = it.Reply()
+	if !strings.Contains(reply, "外部服务暂时不可用") || !strings.Contains(reply, "自动重试") {
+		t.Fatalf("the external fault names itself and the automatic retry: %q", reply)
+	}
+	if strings.Contains(reply, "正在等待 CI 检查完成") || strings.Contains(reply, "自动合入") {
+		t.Fatalf("a lost external read never masquerades as a healthy CI wait: %q", reply)
+	}
+	// The next due pass re-drives the gate and CI is pending again: the
+	// genuine verdict returns the normal-CI line in the same chain.
+	next := d.Wait.Next
+	advanceClock(t, s, time.Until(next)+time.Minute)
+	if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
+		t.Fatal(err, job)
+	}
+	d = readDecisionOr(t, ctx, pr, j.Issue.ID)
+	if d.Wait == nil || d.Wait.Kind != "checks" || d.Wait.Fault || d.Wait.Count != 3 {
+		t.Fatalf("the fresh pending verdict restores the CI wait in the chain: %+v", d.Wait)
+	}
+	it, err = s.Item(ctx, pr.Name, j.Issue.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply = it.Reply()
+	if !strings.Contains(reply, "正在等待 CI 检查完成") || strings.Contains(reply, "外部服务暂时不可用") {
+		t.Fatalf("the genuine verdict reads as a normal CI wait again: %q", reply)
+	}
+}
+
+// waitLine itself keeps the two wordings apart on the persisted record.
+func TestWaitLineDistinguishesFaultedChecksWait(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	w := &waitPublish{fixture: f, fail: 1}
+	s.hosts[pr.Name] = w
+	ctx := t.Context()
+	j, r := ready(t, s)
+	if err := s.Finish(ctx, j.Claim, r); err != nil {
+		t.Fatal(err)
+	}
+	d := readDecisionOr(t, ctx, pr, j.Issue.ID)
+	if d.Wait == nil {
+		t.Fatal("the wait is armed")
+	}
+	fault := *d.Wait
+	fault.Kind, fault.Count, fault.Fault = "checks", 1, true
+	line := waitLine(&fault)
+	if !strings.Contains(line, "外部服务暂时不可用") || strings.Contains(line, "正在等待 CI 检查完成") {
+		t.Fatalf("a faulted checks wait shows the fault wording: %q", line)
+	}
+	ci := fault
+	ci.Fault = false
+	line = waitLine(&ci)
+	if !strings.Contains(line, "正在等待 CI 检查完成") || strings.Contains(line, "外部服务暂时不可用") {
+		t.Fatalf("a genuine checks wait shows the CI wording: %q", line)
+	}
+	// A record persisted before the fault field existed carries no fault
+	// mark — the zero value above — and keeps the CI wording, so stored
+	// waits stay readable across the upgrade.
+}
+
+// refusedMergeStateError is a typed draft refusal, the shape the real
+// GitHub adapter reports for a PR still in draft.
+type refusedMergeStateError struct{}
+
+func (refusedMergeStateError) Error() string {
+	return "github verify merge state: required check merge state PR is a draft"
+}
+func (refusedMergeStateError) CIState() string       { return "failed" }
+func (refusedMergeStateError) CIJob() string         { return "merge state" }
+func (refusedMergeStateError) CIRefusalText() string { return "PR 仍是草稿，需在 GitHub 上退出草稿后才能合入" }
+
+// refusedGate serves the typed refusal on the merge call.
+type refusedGate struct {
+	*gated
+}
+
+func (g *refusedGate) Merge(ctx context.Context, pr p.PR) error {
+	return refusedMergeStateError{}
+}
+
+// The repository's own refusal reaches the user as the Chinese stage, cause
+// and action, with the bounded English verdict kept as the diagnosis — and
+// it never charges a CI-fix round.
+func TestMergeStateRefusalReadsChineseStageWithDiagnosis(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	s.hosts[pr.Name] = &refusedGate{gated: &gated{fixture: f}}
+	ctx := t.Context()
+	j, r := ready(t, s)
+	if err := s.Finish(ctx, j.Claim, r); err != nil {
+		t.Fatal(err)
+	}
+	d := readDecisionOr(t, ctx, pr, j.Issue.ID)
+	if d.CIFixes != 0 || d.Hold != "" {
+		t.Fatalf("a refusal is neither a CI fix nor a hold: %+v", d)
+	}
+	if !strings.Contains(d.Detail, "托管门禁拒绝合入") || !strings.Contains(d.Detail, "退出草稿") {
+		t.Fatalf("the refusal names the Chinese stage, cause and action: %q", d.Detail)
+	}
+	if !strings.Contains(d.Detail, "PR is a draft") {
+		t.Fatalf("the bounded English verdict stays as the diagnosis: %q", d.Detail)
+	}
+}
