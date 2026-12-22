@@ -82,6 +82,11 @@ type extWait struct {
 	// a different interrupted step then opens a fresh segment: the completed
 	// stage never passes its spent window or count to the next one.
 	Progress bool `json:"progress,omitempty"`
+	// Approval marks a checks-kind wait that guards a human approval gate:
+	// the candidate waits for the hosted CI to pass before anyone is asked
+	// to approve, so the user-facing line names the approval next instead
+	// of the automatic merge.
+	Approval bool `json:"approval,omitempty"`
 }
 
 // waitBackoff is the delay before retry number n. Every first retry waits
@@ -133,6 +138,10 @@ func waitLine(w *extWait) string {
 	if w.Kind == "checks" && !w.Fault {
 		head = "正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 " + strconv.Itoa(w.Count) + " 次，将于 " +
 			w.Next.Format("2006-01-02 15:04:05") + " 自动复检）："
+		if w.Approval {
+			head = "正在等待 CI 检查完成，通过后将进入人工审批，无需人工介入（第 " + strconv.Itoa(w.Count) + " 次，将于 " +
+				w.Next.Format("2006-01-02 15:04:05") + " 自动复检）："
+		}
 	}
 	return head + tailWithin(w.Reason, waitBudget-len([]rune(head)))
 }
@@ -161,7 +170,7 @@ func (s *Server) armWait(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 	// Every arm through here is a transient external failure of the
 	// interrupted step; a checks kind it produces is a fault, never a
 	// genuine pending verdict.
-	return s.armWaitUntil(ctx, pr, i, d, kind, reason, proof, time.Time{}, kind == "checks")
+	return s.armWaitUntil(ctx, pr, i, d, kind, reason, proof, time.Time{}, kind == "checks", false)
 }
 
 // armCIWait arms the one genuine hosted-CI wait: the merge gate's own
@@ -169,21 +178,31 @@ func (s *Server) armWait(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 // the backoff only re-reads the gate. Same kind and schedule as a faulted
 // checks wait; only the user-facing line presents it as normal CI.
 func (s *Server) armCIWait(ctx context.Context, pr p.Project, i p.Issue, d *decision, reason string) error {
-	return s.armWaitUntil(ctx, pr, i, d, "checks", reason, proofPreWrite, time.Time{}, false)
+	return s.armWaitUntil(ctx, pr, i, d, "checks", reason, proofPreWrite, time.Time{}, false, false)
 }
 
-func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *decision, kind, reason string, proof writeProof, retryAt time.Time, fault bool) error {
+// armCIApprovalWait arms the pre-approval hosted-CI wait of a manual
+// candidate: the same schedule and kind, but the user-facing line names
+// the approval that follows the pass instead of the automatic merge.
+func (s *Server) armCIApprovalWait(ctx context.Context, pr p.Project, i p.Issue, d *decision, reason string) error {
+	return s.armWaitUntil(ctx, pr, i, d, "checks", reason, proofUnknown, time.Time{}, false, true)
+}
+
+func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *decision, kind, reason string, proof writeProof, retryAt time.Time, fault, approval bool) error {
 	now := s.now()
 	w := d.Wait
 	switch {
 	case w == nil, w.Progress:
 		// A first failure, or the first failure after a completed stage:
 		// both open a fresh chain.
-		w = &extWait{Kind: kind, First: now, Rewrite: proof == proofPreWrite}
+		w = &extWait{Kind: kind, First: now, Rewrite: proof == proofPreWrite, Approval: approval}
 	case proof == proofPreWrite:
 		w.Rewrite = true
 	case proof == proofWritten:
 		w.Rewrite = false
+	}
+	if approval {
+		w.Approval = true
 	}
 	w.Progress = false
 	w.Kind, w.Reason = kind, reason
@@ -238,12 +257,14 @@ func waitSpent(d *decision, now time.Time) bool {
 // re-enters the chain from them, never rewriting a write that the reads
 // show as done.
 func (s *Server) pauseWait(ctx context.Context, pr p.Project, i p.Issue, d *decision, w *extWait) error {
-	if x := d.Delivery; x != nil && x.Pending != "merge" && x.Pending != "close" && x.Pending != "review" && x.Pending != "publish" {
+	if x := d.Delivery; x != nil && x.Pending != "merge" && x.Pending != "close" && x.Pending != "review" && x.Pending != "publish" && x.Pending != "gate" {
 		// No write is in flight: the marker returns to its pre-write value
 		// so nothing auto-redrives while the human decides. A write whose
 		// outcome is unknown — merge, close, review, publish — keeps its
 		// pending marker: only reconciliation by reading, never a resume or
-		// a re-claim, may resolve it.
+		// a re-claim, may resolve it. The pre-approval CI gate keeps its
+		// marker for the same reason: the resume re-enters the gate, never
+		// skips the checks the approval was waiting for.
 		x.Pending = ""
 	}
 	defer s.progressOnSave(pr.Name, i, d, d.revision)
@@ -279,6 +300,10 @@ func waitKind(pending string) string {
 	switch pending {
 	case "", "merge":
 		return "merge"
+	case "gate":
+		// The pre-approval gate re-drives the same checks step the merge
+		// gate serves; the record keeps one kind for both.
+		return "checks"
 	case "checks", "publish", "review", "close":
 		return pending
 	default:

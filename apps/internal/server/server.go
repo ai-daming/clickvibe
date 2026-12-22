@@ -891,7 +891,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if d.Hold == "cancelled" && a.Action != "cancel" {
 		return s.refuseEffect(a, "work on this issue was cancelled", "hold=cancelled")
 	}
-	if d.Delivery != nil && d.Delivery.Pending != "" && d.Delivery.Pending != "checks" {
+	if d.Delivery != nil && d.Delivery.Pending != "" && d.Delivery.Pending != "checks" && d.Delivery.Pending != "gate" {
 		if a.Action != "resume" {
 			return s.refuseEffect(a, "上一次交付写入结果未核实，请先恢复以核对实际结果", "pending="+d.Delivery.Pending)
 		}
@@ -971,7 +971,12 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		return nil
 	case "pause", "cancel":
 		if d.Delivery != nil {
-			d.Delivery.Pending = ""
+			// A human pause keeps the pre-approval CI gate marker so its
+			// resume still re-enters the gate instead of jumping straight
+			// to approval; a cancel is terminal and may clear everything.
+			if d.Delivery.Pending != "gate" || a.Action == "cancel" {
+				d.Delivery.Pending = ""
+			}
 			d.Delivery.Authorized = false
 			d.Delivery.ApprovalMessage = ""
 		}
@@ -1031,10 +1036,25 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			// the pause kept for its diagnostics goes with the pause: the
 			// resumed delivery acts on the human's decision, not on an old
 			// schedule, and the next failure arms a fresh chain.
-			d.Hold = "approval"
-			d.Detail = d.Delivery.Summary
 			d.resetQueueFailures()
 			d.Wait = nil
+			if d.Delivery.Pending == "gate" {
+				// A pause of the pre-approval CI gate resumes through the gate
+				// itself, never straight into approval: the recovery re-reads
+				// the CI verdict and re-verifies the candidate's freshness
+				// before any approval hold opens.
+				d.Hold = ""
+				d.Detail = d.Delivery.Summary
+				if err := d.save(ctx, pr, i.ID); err != nil {
+					return err
+				}
+				if err := s.auditAction(a, "accepted", "", "恢复并重新核对托管 CI 门禁与候选新鲜度"); err != nil {
+					return err
+				}
+				return s.recover(ctx, pr, i, &d)
+			}
+			d.Hold = "approval"
+			d.Detail = d.Delivery.Summary
 			break
 		}
 		if d.Delivery != nil && d.Delivery.PR.Merged && d.Partial != "" {
