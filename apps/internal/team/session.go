@@ -12,7 +12,7 @@ import (
 )
 
 func (s *toolSession) handler() modeltools.Handler {
-	return modeltools.Handler{Definitions: s.defs, Call: s.call, Command: s.observeCommand}
+	return modeltools.Handler{Definitions: s.defs, Call: s.call, Command: s.observeCommand, Tool: s.observeTool}
 }
 
 func (s *toolSession) run(argv []string, dir, input string) (operation, string, error) {

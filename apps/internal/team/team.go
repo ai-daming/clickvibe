@@ -126,9 +126,11 @@ type member struct {
 	wt              string
 	start           string // real base of the member's worktree
 	hist            []string
-	histGen         int  // bumped on every context rotation; a finishing call with an older generation never writes back
-	launchSeq       int  // this member's actual CLI launches across the run, 1-based; guarded by t.mu
-	sessionNoteDone bool // the no-session persistence note was already logged once (t.mu)
+	histGen         int       // bumped on every context rotation; a finishing call with an older generation never writes back
+	launchSeq       int       // this member's actual CLI launches across the run, 1-based; guarded by t.mu
+	toolSeq         int       // this member's tool-evidence records across the run, 1-based; guarded by t.mu
+	lastLaunch      launchRef // latest actual CLI launch, for native tool correlation; guarded by t.mu
+	sessionNoteDone bool      // the no-session persistence note was already logged once (t.mu)
 	stop            context.CancelFunc
 	// kind is the organizational role the Lead invited this reviewer with
 	// (empty delivery, specialist, consult), mustObject binds an
