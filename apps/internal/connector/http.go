@@ -7,11 +7,9 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"html"
 	"io"
 	"mime"
 	"net/http"
@@ -21,40 +19,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ai-daming/clickvibe/apps/internal/buildinfo"
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/intake"
 	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
-
-//go:embed console.html
-var consoleHTML []byte
-
-//go:embed console.css
-var consoleCSS []byte
-
-//go:embed console.js
-var consoleJS []byte
-
-//go:embed snapshot.js
-var snapshotJS []byte
-
-//go:embed collaboration.js
-var collaborationJS []byte
-
-//go:embed status.js
-var statusJS []byte
-
-//go:embed storage.js
-var storageJS []byte
-
-//go:embed depgraph.js
-var depgraphJS []byte
-
-// versionPlaceholder in console.html is replaced at serve time with the
-// build-injected deployment version (buildinfo.Version).
-const versionPlaceholder = "__CV_VERSION__"
 
 const (
 	sidCookie = "cv_intake_sid"
@@ -89,45 +58,47 @@ func New(desk protocol.Desk, cfg Config) (*Handler, error) {
 		h.feishu = newFeishuHub(eng, cfg.Feishu)
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /{$}", h.console)
-	mux.HandleFunc("GET /console.css", h.asset("text/css; charset=utf-8", consoleCSS))
-	mux.HandleFunc("GET /console.js", h.asset("text/javascript; charset=utf-8", consoleJS))
-	mux.HandleFunc("GET /snapshot.js", h.asset("text/javascript; charset=utf-8", snapshotJS))
-	mux.HandleFunc("GET /collaboration.js", h.asset("text/javascript; charset=utf-8", collaborationJS))
-	mux.HandleFunc("GET /status.js", h.asset("text/javascript; charset=utf-8", statusJS))
-	mux.HandleFunc("GET /storage.js", h.asset("text/javascript; charset=utf-8", storageJS))
-	mux.HandleFunc("GET /depgraph.js", h.asset("text/javascript; charset=utf-8", depgraphJS))
-	// No method pattern: non-GET methods must reach the handler so the 405
-	// carries the console security headers instead of the mux's bare 405.
-	mux.HandleFunc("/app", h.app.redirectRoot)
-	mux.HandleFunc("/app/", h.app.serve)
-	mux.HandleFunc("GET /api/projects", h.api(h.projects))
-	mux.HandleFunc("GET /api/items", h.api(h.items))
-	mux.HandleFunc("GET /api/conversations", h.api(h.conversations))
-	mux.HandleFunc("GET /api/conversations/{id}", h.api(h.conversation))
-	mux.HandleFunc("GET /api/conversations/{id}/materials/{mid}", h.api(h.material))
-	mux.HandleFunc("POST /api/conversations/talk", h.api(h.talk))
-	mux.HandleFunc("POST /api/conversations/confirm", h.api(h.confirm))
-	mux.HandleFunc("POST /api/conversations/start", h.api(h.start))
-	mux.HandleFunc("GET /api/issues/discussion", h.api(h.discussion))
-	mux.HandleFunc("POST /api/issues/body", h.api(h.bodyDecision))
-	mux.HandleFunc("POST /api/actions", h.api(h.actions))
-	mux.HandleFunc("GET /api/logs", h.api(h.logs))
-	mux.HandleFunc("GET /api/logs/event", h.api(h.logEvent))
-	mux.HandleFunc("GET /api/logs/export", h.api(h.logsExport))
-	mux.HandleFunc("GET /api/logs/export/manifest", h.api(h.logsExportManifest))
-	mux.HandleFunc("GET /api/logs/export/bundle", h.api(h.logsExportBundle))
-	mux.HandleFunc("GET /api/logs/index/status", h.api(h.logIndexStatus))
-	mux.HandleFunc("POST /api/logs/index/rebuild", h.api(h.logIndexRebuild))
-	mux.HandleFunc("POST /api/logs/artifact/pin", h.api(h.artifactPin))
-	mux.HandleFunc("GET /api/posts", h.api(h.posts))
-	mux.HandleFunc("GET /api/board-reads", h.api(h.boardReads))
-	mux.HandleFunc("GET /api/board-reads/export", h.api(h.boardReadsExport))
-	mux.HandleFunc("POST /feishu/webhook", h.feishuWebhook)
-	mux.HandleFunc("GET /feishu/webhook", func(w http.ResponseWriter, r *http.Request) {
+	// API and Feishu webhook routes keep their own mux so ServeMux owns
+	// their dispatch: path-specific routes keep precedence, GET matches HEAD,
+	// wrong methods answer 405 with the route's Allow set, and unknown paths
+	// stay 404. The console fallback below can then never shadow them.
+	api := http.NewServeMux()
+	api.HandleFunc("GET /api/projects", h.api(h.projects))
+	api.HandleFunc("GET /api/items", h.api(h.items))
+	api.HandleFunc("GET /api/conversations", h.api(h.conversations))
+	api.HandleFunc("GET /api/conversations/{id}", h.api(h.conversation))
+	api.HandleFunc("GET /api/conversations/{id}/materials/{mid}", h.api(h.material))
+	api.HandleFunc("POST /api/conversations/talk", h.api(h.talk))
+	api.HandleFunc("POST /api/conversations/confirm", h.api(h.confirm))
+	api.HandleFunc("POST /api/conversations/start", h.api(h.start))
+	api.HandleFunc("GET /api/issues/discussion", h.api(h.discussion))
+	api.HandleFunc("POST /api/issues/body", h.api(h.bodyDecision))
+	api.HandleFunc("POST /api/actions", h.api(h.actions))
+	api.HandleFunc("GET /api/logs", h.api(h.logs))
+	api.HandleFunc("GET /api/logs/event", h.api(h.logEvent))
+	api.HandleFunc("GET /api/logs/export", h.api(h.logsExport))
+	api.HandleFunc("GET /api/logs/export/manifest", h.api(h.logsExportManifest))
+	api.HandleFunc("GET /api/logs/export/bundle", h.api(h.logsExportBundle))
+	api.HandleFunc("GET /api/logs/index/status", h.api(h.logIndexStatus))
+	api.HandleFunc("POST /api/logs/index/rebuild", h.api(h.logIndexRebuild))
+	api.HandleFunc("POST /api/logs/artifact/pin", h.api(h.artifactPin))
+	api.HandleFunc("GET /api/posts", h.api(h.posts))
+	api.HandleFunc("GET /api/board-reads", h.api(h.boardReads))
+	api.HandleFunc("GET /api/board-reads/export", h.api(h.boardReadsExport))
+	api.HandleFunc("POST /feishu/webhook", h.feishuWebhook)
+	api.HandleFunc("GET /feishu/webhook", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", "POST")
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "webhook 仅接受 POST"})
 	})
+	// The Web Console is the embedded Vite/React build served at the root.
+	// Its fallback only covers paths outside the API/webhook prefixes. No
+	// method pattern: non-GET methods must reach the handler so the 405
+	// carries the console security headers instead of the mux's bare 405.
+	mux.Handle("/api", api)
+	mux.Handle("/api/", api)
+	mux.Handle("/feishu", api)
+	mux.Handle("/feishu/", api)
+	mux.HandleFunc("/", h.app.serve)
 	h.Handler = limitBody(mux)
 	return h, nil
 }
@@ -165,30 +136,6 @@ func limitBody(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
-}
-
-// console serves the embedded single-page console. Its stylesheet and
-// scripts are embedded assets served beside it, so no page grows into one
-// unmaintainable file.
-func (h *Handler) console(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	// The footer shows the deployed version: the same build-time identifier
-	// injected into every binary by apps/build.sh (git describe), so the page
-	// always matches the running build.
-	w.Write(bytes.Replace(consoleHTML, []byte(versionPlaceholder), []byte(html.EscapeString(buildinfo.Version)), 1))
-}
-
-// asset serves one embedded console asset. The console hot-upgrades with the
-// server, so assets reload on every navigation and are never sniffed.
-func (h *Handler) asset(contentType string, b []byte) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", contentType)
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Write(b)
-	}
 }
 
 // api wraps an authenticated-by-parent API endpoint: it resolves the caller's

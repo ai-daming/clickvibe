@@ -1,13 +1,27 @@
-import { useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import Logo from './components/Logo'
 import NavTabs, { type View } from './components/NavTabs'
+import OpsArea from './components/ops/OpsArea'
+import type { FocusIssue } from './components/ops/contracts'
 import Workspace from './components/Workspace'
 
-// App is the shell from #626. The requirement workspace (issue #627) is
-// fully implemented; the operations views remain with the legacy console at
-// / until their own follow-up issue lands.
+// App is the two-half shell from #626: the requirement workspace (#627)
+// and the operations & observation area (#628). The ops area is the
+// placeholder shell in this wave; its five subviews are wired downstream.
+// An ops jump (onOpenIssue) focuses the workspace on one project+issue,
+// including when no related session exists yet.
 export default function App() {
   const [view, setView] = useState<View>('workspace')
+  const [focusIssue, setFocusIssue] = useState<FocusIssue | null>(null)
+  const focusNonce = useRef(0)
+
+  const openIssue = useCallback((project: string, issue: string) => {
+    setFocusIssue({ project, issue, nonce: ++focusNonce.current })
+    setView('workspace')
+  }, [])
+
+  const focusConsumed = useCallback(() => setFocusIssue(null), [])
+
   return (
     <div className="flex h-screen flex-col">
       <header className="flex items-center gap-3 border-b border-line px-4 py-3">
@@ -22,11 +36,9 @@ export default function App() {
       </header>
       <main className="flex min-h-0 flex-1 flex-col">
         {view === 'workspace' ? (
-          <Workspace />
+          <Workspace focusIssue={focusIssue} onFocusConsumed={focusConsumed} />
         ) : (
-          <section aria-label="运维与观察" className="flex-1 px-4 py-6">
-            <p className="text-inkMuted">运维与观察正在建设中，当前版本请使用旧版控制台。</p>
-          </section>
+          <OpsArea onOpenIssue={openIssue} />
         )}
       </main>
     </div>
