@@ -28,11 +28,14 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	// refresh that waited for the repository boundary re-checks it first.
 	ctx = withClaimKey(ctx, key)
 	// The whole delivery is one issue's business: it holds the issue's
-	// keyed write lock under the project compatibility gate plus the
-	// project merge guard, so a slow write never blocks other projects'
-	// claims, heartbeats or deliveries while legacy paths and the merge
-	// lane keep their mutual exclusion.
-	unlock, err := s.lockIssueMerge(ctx, j.Project.Name, j.Issue.ID)
+	// keyed write lock under the project compatibility gate, so a slow
+	// write never blocks other projects' claims, heartbeats or deliveries,
+	// nor the same project's other issues' deliveries. The project merge
+	// guard is not held across the delivery: the lane-touching transitions
+	// (a candidate parking with its sequence, the FIFO judgment, the one
+	// merge write and its read-back) take it themselves, and the slow
+	// publish, review record, close and notification stay outside it.
+	unlock, err := s.lockIssue(ctx, j.Project.Name, j.Issue.ID)
 	if err != nil {
 		return err
 	}
@@ -916,7 +919,30 @@ func keepRound(d *decision, reason string) {
 // parked queue candidate): such a round re-judges the comments that
 // arrived while it waited, while the human's own explicit approval at the
 // gate never re-reads them.
+//
+// land takes the project merge guard itself: the FIFO judgment (the lane
+// scan and the ahead check), a parking decision made inside it, and the
+// one merge write plus its confirmation read-back all run inside a single
+// guard hold, so no same-sequence window and no concurrent or out-of-order
+// merge can open. The post-merge close and notification run after the
+// guard is released: their latency never holds the project's merge lane.
 func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision, resumed bool) error {
+	var merged bool
+	err := s.withMergeGuard(ctx, pr.Name, func() error {
+		var e error
+		merged, e = s.landLocked(ctx, pr, i, d, resumed)
+		return e
+	})
+	if err != nil || !merged {
+		return err
+	}
+	return s.afterMerge(ctx, pr, i, d)
+}
+
+// landLocked is land's guarded body: the merge guard is held on entry and
+// released by land. It reports whether the merge write was confirmed by
+// its read-back, so land can run afterMerge outside the guard.
+func (s *Server) landLocked(ctx context.Context, pr p.Project, i p.Issue, d *decision, resumed bool) (bool, error) {
 	x := d.Delivery
 	h := s.hosts[pr.Name]
 	if x.Policy != policy(pr) {
@@ -931,30 +957,30 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 		// The refused round leaves the queue: its position must not block
 		// the candidates behind it while it waits for its human.
 		laneClear(d)
-		return d.save(ctx, pr, i.ID)
+		return false, d.save(ctx, pr, i.ID)
 	}
 	if !x.Authorized || x.Review.Decision != "approve" {
-		return errors.New("missing approval")
+		return false, errors.New("missing approval")
 	}
 	fresh, e := h.Get(ctx, i.ID)
 	if e != nil {
-		return s.landRead(ctx, pr, i, d, e)
+		return false, s.landRead(ctx, pr, i, d, e)
 	}
 	// A correction still deciding the current basis pauses the merge; an
 	// unbound or expired one cannot decide it and releases the delivery.
 	if d.Proposal != nil {
 		if d.Proposal.Status == "applying" {
-			return errors.New("正文修改写入尚未核对完成，请先确认其结果再交付")
+			return false, errors.New("正文修改写入尚未核对完成，请先确认其结果再交付")
 		}
 		if liveProposal(d, fresh) {
-			return errors.New("正文修改提案待原提出人确认：请先在其确认入口接受或拒绝提案，再合入候选")
+			return false, errors.New("正文修改提案待原提出人确认：请先在其确认入口接受或拒绝提案，再合入候选")
 		}
 		d.Proposal = nil
 	}
 	// The approval lands only over the exact version its review judged;
 	// anything else returns the round to the Lead with its facts preserved.
 	if digest(fresh) != x.Review.Digest {
-		return s.returnToLead(ctx, pr, i, d, issueEdited)
+		return false, s.returnToLead(ctx, pr, i, d, issueEdited)
 	}
 	// A human comment that arrived while the round sat inside an automatic
 	// wait is unread: the resumed merge waits until the round has judged
@@ -965,57 +991,57 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 	if resumed {
 		comments, err := teamComments(ctx, h, i.ID, *d)
 		if err != nil {
-			return s.landRead(ctx, pr, i, d, err)
+			return false, s.landRead(ctx, pr, i, d, err)
 		}
 		if x.FeedbackDigest != "" && p.FeedbackDigest(humanFeedback(comments)) != x.FeedbackDigest {
-			return s.returnToLead(ctx, pr, i, d, commentArrived)
+			return false, s.returnToLead(ctx, pr, i, d, commentArrived)
 		}
 	}
 	if e = s.eligible(ctx, pr, fresh); e != nil {
-		return s.landRead(ctx, pr, i, d, e)
+		return false, s.landRead(ctx, pr, i, d, e)
 	}
 	base, e := s.projectBase(ctx, pr)
 	if e != nil {
 		if errors.Is(e, ErrStale) {
-			return e
+			return false, e
 		}
-		return s.landRead(ctx, pr, i, d, e)
+		return false, s.landRead(ctx, pr, i, d, e)
 	}
 	if base != x.PR.Base {
 		// The target advanced between publication and merge: the candidate
 		// parks in the merge lane instead of a full model round.
-		return s.parkDelivery(ctx, pr, i, d, "合入前目标分支已推进，候选需要按序重验。", true)
+		return false, s.parkDeliveryLocked(ctx, pr, i, d, "合入前目标分支已推进，候选需要按序重验。", true)
 	}
 	// Strict FIFO: a candidate may merge only when every older unresolved
 	// candidate has merged, returned or paused. An approval held by a human
 	// never holds a lane position, so it never appears here.
 	ahead, e := s.laneAhead(ctx, pr, d, i.ID)
 	if e != nil {
-		return s.landRead(ctx, pr, i, d, e)
+		return false, s.landRead(ctx, pr, i, d, e)
 	}
 	if len(ahead) > 0 {
-		return s.parkDelivery(ctx, pr, i, d, "等待前序候选按序合入。", false)
+		return false, s.parkDeliveryLocked(ctx, pr, i, d, "等待前序候选按序合入。", false)
 	}
 	actual, e := h.Lookup(ctx, i.ID, x.PR.Branch)
 	if e != nil {
-		return s.landRead(ctx, pr, i, d, e)
+		return false, s.landRead(ctx, pr, i, d, e)
 	}
 	if actual.ID != x.PR.ID || actual.Head != x.PR.Head || actual.Branch != x.PR.Branch || actual.Merged || actual.Closed {
 		cause := p.Diagnostic(fmt.Sprintf("PR id %s head %s merged=%v closed=%v", actual.ID, actual.Head, actual.Merged, actual.Closed))
-		return s.returnToLead(ctx, pr, i, d, "候选 PR 在合入核对时被外部改动（"+cause+"），退回独立核对。")
+		return false, s.returnToLead(ctx, pr, i, d, "候选 PR 在合入核对时被外部改动（"+cause+"），退回独立核对。")
 	}
 	if err := currentHead(ctx, pr, x.PR.Branch, x.PR.Head); err != nil {
-		return s.landRead(ctx, pr, i, d, err)
+		return false, s.landRead(ctx, pr, i, d, err)
 	}
 	if err := verify(ctx, pr, x.PR.Head, base); err != nil {
-		return s.landRead(ctx, pr, i, d, err)
+		return false, s.landRead(ctx, pr, i, d, err)
 	}
 	pendingBefore := x.Pending
 	x.Pending = "merge"
 	d.Hold = "needs_input"
 	d.Detail = "Checking merge"
 	if e = d.save(ctx, pr, i.ID); e != nil {
-		return e
+		return false, e
 	}
 	s.auditOpen(pr, i, d, "merge", "合入 PR "+x.PR.ID+"（head "+x.PR.Head+"）到 "+base+"，回执待核对")
 	writeErr := h.Merge(ctx, x.PR)
@@ -1026,7 +1052,7 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 		s.auditDelivery(pr, i, d, "checks", attemptPassed, "托管门禁通过：合入调用未被所需检查拒绝。")
 	}
 	if errors.Is(writeErr, p.ErrBaseChanged) {
-		return s.parkDelivery(ctx, pr, i, d, "合入时目标分支已推进，候选需要按序重验。", true)
+		return false, s.parkDeliveryLocked(ctx, pr, i, d, "合入时目标分支已推进，候选需要按序重验。", true)
 	}
 	// CIState is only returned before the adapter issues a merge.
 	var ci interface{ CIState() string }
@@ -1048,7 +1074,7 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 			// the gate is re-read on the backoff schedule, not hammered on
 			// every claim pass.
 			if e := s.laneEnsureSeq(ctx, pr, d); e != nil {
-				return e
+				return false, e
 			}
 			if d.Lane == nil {
 				d.Lane = &laneSlot{Stage: laneChecks, Issue: i.ID, Note: "等待托管 CI 结果。"}
@@ -1056,7 +1082,7 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 			// The CI verdict was served before the adapter issued a merge: the
 			// failure proves no merge was written, so the wait carries the
 			// proof that lets the due pass re-drive land.
-			return s.armCIWait(ctx, pr, i, d, waitReason)
+			return false, s.armCIWait(ctx, pr, i, d, waitReason)
 		} else if ci.CIState() == "failed" {
 			if isMergeStateRefusal(writeErr) {
 				// A draft or a conflicting merge state is the repository's
@@ -1067,11 +1093,11 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 				refusal := "托管门禁拒绝合入：" + mergeRefusalText(writeErr) + "（诊断：" + Safe(writeErr) + "）"
 				if x.Queue != nil {
 					if paused, err := s.queueCharge(ctx, pr, i, d, Safe(writeErr), x.PR.Base); err != nil || paused {
-						return err
+						return false, err
 					}
-					return s.queueWithdraw(ctx, pr, i, d, refusal)
+					return false, s.queueWithdraw(ctx, pr, i, d, refusal)
 				}
-				return s.returnToLead(ctx, pr, i, d, refusal)
+				return false, s.returnToLead(ctx, pr, i, d, refusal)
 			}
 			// The diagnosis reads what the failed checks left behind — bound
 			// to the exact candidate, bounded and redacted — before the
@@ -1084,7 +1110,7 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 			// candidate in the event history, where later rounds cannot
 			// overwrite it.
 			s.auditDeliveryCI(pr, i, d, "checks", attemptFailed, "托管 CI 失败："+Safe(writeErr)+" 失败作业: "+failedJobs(diag), diag)
-			return s.returnCIFailed(ctx, pr, i, d, diag, Safe(writeErr))
+			return false, s.returnCIFailed(ctx, pr, i, d, diag, Safe(writeErr))
 		}
 	}
 	if !p.WriteWasAttempted(writeErr) && p.IsTransient(writeErr) {
@@ -1107,7 +1133,7 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 		default:
 			d.Hold = "queue"
 		}
-		return s.armWait(ctx, pr, i, d, waitKind(pendingBefore), Safe(writeErr), proofPreWrite)
+		return false, s.armWait(ctx, pr, i, d, waitKind(pendingBefore), Safe(writeErr), proofPreWrite)
 	}
 	actual, e = h.Lookup(ctx, i.ID, x.PR.Branch)
 	if p.IsTransient(e) {
@@ -1116,12 +1142,12 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 		// reconciliation completes the delivery by reading, never a second
 		// merge.
 		s.auditWriteUnconfirmed(pr, i, d, "merge", Safe(e))
-		return s.armWait(ctx, pr, i, d, "merge", Safe(e), proofWritten)
+		return false, s.armWait(ctx, pr, i, d, "merge", Safe(e), proofWritten)
 	}
 	if e != nil || !actual.Merged || actual.ID != x.PR.ID || actual.Head != x.PR.Head {
-		return s.uncertain(pr, i, d, errors.Join(writeErr, e, errors.New("merge not confirmed")))
+		return false, s.uncertain(pr, i, d, errors.Join(writeErr, e, errors.New("merge not confirmed")))
 	}
-	return s.afterMerge(ctx, pr, i, d)
+	return true, nil
 }
 
 // landRead handles one read failure of the merge chain's own verification:

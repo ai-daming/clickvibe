@@ -931,11 +931,9 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		if err := s.auditAction(a, "accepted", "", "恢复并核对未核实的交付写入"); err != nil {
 			return err
 		}
-		ml := s.pl(pr.Name)
-		if err := ml.lockMerge(ctx); err != nil {
-			return err
-		}
-		defer ml.unlockMerge()
+		// recover drives only this issue's record under the issue lock;
+		// its lane-touching calls (land, the parking and re-publish paths)
+		// take the project merge guard themselves.
 		return s.recover(ctx, pr, i, &d)
 	}
 	switch a.Action {
@@ -981,15 +979,10 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		// The human's own explicit gate decision: the approver just acted
 		// on the thread they read, so land runs without re-judging the
 		// comments for it.
-		// The merge guard covers the whole landing turn: the queue entry
-		// parkDelivery records and the lane position it reads must be judged
-		// and left behind under the same project-wide serialization the
-		// delivery path itself uses.
-		ml := s.pl(pr.Name)
-		if err := ml.lockMerge(ctx); err != nil {
-			return err
-		}
-		defer ml.unlockMerge()
+		// land takes the project merge guard itself around the FIFO
+		// judgment, the one merge write and its read-back; the queue entry
+		// parkDelivery records the position inside that same guard hold,
+		// and the post-merge close and notification stay outside it.
 		if err := s.land(ctx, pr, i, &d, false); err != nil {
 			return err
 		}
@@ -1099,11 +1092,9 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 				if err := s.auditAction(a, "accepted", "", "恢复并重新核对托管 CI 门禁与候选新鲜度"); err != nil {
 					return err
 				}
-				ml := s.pl(pr.Name)
-				if err := ml.lockMerge(ctx); err != nil {
-					return err
-				}
-				defer ml.unlockMerge()
+				// recover scopes the merge guard itself around the
+				// lane-touching transitions through land and the parking
+				// paths.
 				return s.recover(ctx, pr, i, &d)
 			}
 			d.Hold = "approval"
@@ -1141,14 +1132,10 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	}
 	// The pause, cancel and withdrawal saves persist the lane change this
 	// decision made (a cleared position, a withdrawn round); the release
-	// hands the issue back. Both stay inside the merge guard: a lane
-	// composition or a target-branch step in flight must never observe the
-	// decision half-applied.
-	ml := s.pl(pr.Name)
-	if err := ml.lockMerge(ctx); err != nil {
-		return err
-	}
-	defer ml.unlockMerge()
+	// hands the issue back. Both run under the issue's keyed authority
+	// alone: clearing a position only shrinks the lane, so a FIFO scan can
+	// only ever judge conservatively against it, and the merge guard stays
+	// reserved for the position entries and the merge writes themselves.
 	if err := d.save(ctx, pr, i.ID); err != nil {
 		return err
 	}
