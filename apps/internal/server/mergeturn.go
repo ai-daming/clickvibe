@@ -566,8 +566,10 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error 
 	// documented in the queue trace. The protected-path/manual decision is
 	// re-judged for the synthesized head; the carried original human approval
 	// is inherited only when every #667 safety condition holds, and any
-	// doubt fails closed to a fresh approval.
-	needsApproval, inherited, inheritWhy := queueApprovalNeed(ctx, pr, slot, base, r.Head, reviewed, synthed)
+	// doubt fails closed to a fresh approval. A fresh approval is needed
+	// exactly when no inheritance was proven.
+	inherited, inheritWhy := queueApprovalNeed(ctx, pr, slot, base, r.Head, reviewed, synthed)
+	needsApproval := inherited == nil
 	spec := ""
 	if d.Spec != "" && d.SpecDigest == slot.Digest {
 		spec = d.Spec
@@ -587,7 +589,7 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error 
 		Policy: slot.Policy, Review: slot.Review,
 		PR:       p.PR{Branch: slot.Branch, Head: r.Head, Base: base},
 		Evidence: r.Evidence, Spec: spec, Summary: slot.Summary,
-		Pending: "publish", Authorized: !needsApproval || inherited != nil, Manual: needsApproval,
+		Pending: "publish", Authorized: inherited != nil, Manual: needsApproval,
 		IssueTitle: slot.Title, IssueBody: slot.Body,
 		FeedbackDigest: slot.FeedbackDigest,
 	}
@@ -606,6 +608,13 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error 
 		origin, originBase = slot.Queue.Origin, slot.Queue.OriginBase
 	}
 	x.Queue = &queueTrace{Origin: origin, OriginBase: originBase, Synth: r.Head, SynthBase: base}
+	if inherited != nil {
+		// The chain carries the authoritative approval provenance — the
+		// exact human-approved commit and its baseline — separately from
+		// the model-review origin, so every further inherited synthesis
+		// stays bound to the same single human decision.
+		x.Queue.ApprovalHead, x.Queue.ApprovalBase = inherited.Head, inherited.Base
+	}
 	d.resetQueueFailures()
 	d.Delivery = x
 	if needsApproval {

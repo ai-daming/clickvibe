@@ -244,17 +244,17 @@ func TestQueueProtectedDiffChangeRefusesInheritance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	slot := &laneSlot{Head: origin, Review: p.Review{Base: other},
+	slot := &laneSlot{Head: origin, Review: p.Review{Base: other, Head: origin},
 		Approval: &approvalTrace{Head: origin, Base: other,
 			Source: "web", Actor: "web:basic:alice", RequestID: "req-origin"}}
-	needs, inherited, why := queueApprovalNeed(ctx, pr, slot, other, synthHead, originDelta, synthDelta)
-	if !needs || inherited != nil || !strings.Contains(why, "受保护路径差异与原批准候选不一致") {
-		t.Fatalf("a changed protected diff must refuse the inheritance: %v %v %q", needs, inherited, why)
+	inherited, why := queueApprovalNeed(ctx, pr, slot, other, synthHead, originDelta, synthDelta)
+	if inherited != nil || !strings.Contains(why, "受保护路径差异与原批准候选不一致") {
+		t.Fatalf("a changed protected diff must refuse the inheritance: %v %q", inherited, why)
 	}
 	// The identical patch inherits: the scoped entries match byte for byte.
-	needs, inherited, why = queueApprovalNeed(ctx, pr, slot, other, origin, originDelta, originDelta)
-	if !needs || inherited == nil || inherited.Head != origin || why != "" {
-		t.Fatalf("an identical protected diff must inherit: %v %v %q", needs, inherited, why)
+	inherited, why = queueApprovalNeed(ctx, pr, slot, other, origin, originDelta, originDelta)
+	if inherited == nil || inherited.Head != origin || why != "" {
+		t.Fatalf("an identical protected diff must inherit: %v %q", inherited, why)
 	}
 	// A protected change that disappeared from the synthesized diff is still
 	// a changed protected-path diff: the approved origin touched a protected
@@ -264,27 +264,27 @@ func TestQueueProtectedDiffChangeRefusesInheritance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	needs, inherited, why = queueApprovalNeed(ctx, pr, slot, other, other, originDelta, empty)
-	if !needs || inherited != nil || !strings.Contains(why, "受保护路径差异与原批准候选不一致") {
-		t.Fatalf("a disappeared protected change must refuse the inheritance: %v %v %q", needs, inherited, why)
+	inherited, why = queueApprovalNeed(ctx, pr, slot, other, other, originDelta, empty)
+	if inherited != nil || !strings.Contains(why, "受保护路径差异与原批准候选不一致") {
+		t.Fatalf("a disappeared protected change must refuse the inheritance: %v %q", inherited, why)
 	}
 	// A legacy/unapproved record missing the original approval metadata also
 	// fails closed when the carried candidate was protected — it must not
 	// auto-authorize just because the synthesized diff no longer hits a
 	// protected path.
 	legacy := &laneSlot{Head: origin, Review: p.Review{Base: other}}
-	needs, inherited, why = queueApprovalNeed(ctx, pr, legacy, other, other, originDelta, empty)
-	if !needs || inherited != nil || !strings.Contains(why, "未携带人工批准凭据") {
-		t.Fatalf("a legacy protected record must fail closed: %v %v %q", needs, inherited, why)
+	inherited, why = queueApprovalNeed(ctx, pr, legacy, other, other, originDelta, empty)
+	if inherited != nil || !strings.Contains(why, "未携带人工批准凭据") {
+		t.Fatalf("a legacy protected record must fail closed: %v %q", inherited, why)
 	}
 	// A synthesized candidate is never auto-authorized merely because no
 	// human gate covers it: even a genuinely unprotected legacy record goes
 	// to a fresh human approval per the #667 invariant (the ordinary
 	// non-synthesized auto-policy flow is unaffected).
 	unprotected := &laneSlot{Head: other, Review: p.Review{Base: other, Head: other}}
-	needs, inherited, why = queueApprovalNeed(ctx, pr, unprotected, other, other, empty, empty)
-	if !needs || inherited != nil || !strings.Contains(why, "未携带人工批准凭据") {
-		t.Fatalf("an unprotected legacy synthesized candidate still fails closed: %v %v %q", needs, inherited, why)
+	inherited, why = queueApprovalNeed(ctx, pr, unprotected, other, other, empty, empty)
+	if inherited != nil || !strings.Contains(why, "未携带人工批准凭据") {
+		t.Fatalf("an unprotected legacy synthesized candidate still fails closed: %v %q", inherited, why)
 	}
 }
 
@@ -515,13 +515,13 @@ func TestQueueProtectedTargetBranchComparesWholeDelta667(t *testing.T) {
 	slot := &laneSlot{Head: origin, Review: p.Review{Base: base, Head: origin},
 		Approval: &approvalTrace{Head: origin, Base: base,
 			Source: "web", Actor: "web:basic:alice", RequestID: "req-branch"}}
-	needs, inherited, why := queueApprovalNeed(ctx, pr, slot, base, synthHead, originDelta, synthDelta)
-	if !needs || inherited != nil || !strings.Contains(why, "人工门禁下业务改动与原批准候选不一致") {
-		t.Fatalf("a changed whole delta on a protected branch must refuse inheritance: %v %v %q", needs, inherited, why)
+	inherited, why := queueApprovalNeed(ctx, pr, slot, base, synthHead, originDelta, synthDelta)
+	if inherited != nil || !strings.Contains(why, "人工门禁下业务改动与原批准候选不一致") {
+		t.Fatalf("a changed whole delta on a protected branch must refuse inheritance: %v %q", inherited, why)
 	}
-	needs, inherited, why = queueApprovalNeed(ctx, pr, slot, base, origin, originDelta, originDelta)
-	if !needs || inherited == nil || inherited.Head != origin || why != "" {
-		t.Fatalf("an identical whole delta on a protected branch must inherit: %v %v %q", needs, inherited, why)
+	inherited, why = queueApprovalNeed(ctx, pr, slot, base, origin, originDelta, originDelta)
+	if inherited == nil || inherited.Head != origin || why != "" {
+		t.Fatalf("an identical whole delta on a protected branch must inherit: %v %q", inherited, why)
 	}
 }
 
@@ -537,10 +537,10 @@ func TestQueueInvalidProtectedPatternFailsClosed667(t *testing.T) {
 	slot := &laneSlot{Head: base, Review: p.Review{Base: base, Head: base},
 		Approval: &approvalTrace{Head: base, Base: base,
 			Source: "web", Actor: "web:basic:alice", RequestID: "req-bad"}}
-	needs, inherited, why := queueApprovalNeed(ctx, pr, slot, base, base, "", "")
-	if !needs || inherited != nil || !strings.Contains(why, "受保护路径核验失败") ||
+	inherited, why := queueApprovalNeed(ctx, pr, slot, base, base, "", "")
+	if inherited != nil || !strings.Contains(why, "受保护路径核验失败") ||
 		!strings.Contains(why, "syntax error") {
-		t.Fatalf("a malformed protected pattern must fail closed with its cause: %v %v %q", needs, inherited, why)
+		t.Fatalf("a malformed protected pattern must fail closed with its cause: %v %q", inherited, why)
 	}
 	if _, err := scopedTreeDelta(pr, ""); err == nil || !strings.Contains(err.Error(), "syntax error") {
 		t.Fatalf("scoped comparison must propagate a malformed pattern without paths: %v", err)
@@ -548,10 +548,10 @@ func TestQueueInvalidProtectedPatternFailsClosed667(t *testing.T) {
 	// The same fail-closed rule covers a malformed protected-branch pattern.
 	pr.ProtectedPaths = nil
 	pr.ProtectedBranches = []string{"[bad"}
-	needs, inherited, why = queueApprovalNeed(ctx, pr, slot, base, base, "", "")
-	if !needs || inherited != nil || !strings.Contains(why, "受保护路径核验失败") ||
+	inherited, why = queueApprovalNeed(ctx, pr, slot, base, base, "", "")
+	if inherited != nil || !strings.Contains(why, "受保护路径核验失败") ||
 		!strings.Contains(why, "syntax error") {
-		t.Fatalf("a malformed protected-branch pattern must fail closed with its cause: %v %v %q", needs, inherited, why)
+		t.Fatalf("a malformed protected-branch pattern must fail closed with its cause: %v %q", inherited, why)
 	}
 }
 
@@ -578,9 +578,9 @@ func TestQueueOriginDiffFailureAfterAncestryFailsClosed667(t *testing.T) {
 	if ok, err := isAncestorSHA(ctx, pr, origin, carried); err != nil || !ok {
 		t.Fatalf("ancestry verification must succeed before the diff: %v %v", ok, err)
 	}
-	needs, inherited, why := queueApprovalNeed(ctx, pr, slot, base, carried, "", "")
-	if !needs || inherited != nil || !strings.Contains(why, "原批准候选的差异不可读") {
-		t.Fatalf("a failed origin diff must fail closed: %v %v %q", needs, inherited, why)
+	inherited, why := queueApprovalNeed(ctx, pr, slot, base, carried, "", "")
+	if inherited != nil || !strings.Contains(why, "原批准候选的差异不可读") {
+		t.Fatalf("a failed origin diff must fail closed: %v %q", inherited, why)
 	}
 	if strings.Contains(why, "ghp_secret") || !strings.Contains(why, "[redacted]") {
 		t.Fatalf("the origin-diff failure cause must be redacted: %q", why)
@@ -807,6 +807,11 @@ func TestQueueSynthesizedUnapprovedUnprotectedNeedsFreshApproval667(t *testing.T
 // fails closed.
 func TestQueueFreshApprovalOfSynthesisInheritsOnFurtherAdvance(t *testing.T) {
 	s, f, pr, _ := setup(t, true)
+	// Two forced publish-time reparks: the inherited syntheses below must
+	// each re-park on a further advance and still inherit the same fresh
+	// approval, twice past the immediately prior synthesis binding.
+	h := &reparkHost{fixture: f}
+	s.hosts[pr.Name] = h
 	ctx := t.Context()
 	j, r := readyFor(t, s, "opaque", "one.txt")
 	if err := s.Finish(ctx, j.Claim, r); err != nil {
@@ -846,6 +851,10 @@ func TestQueueFreshApprovalOfSynthesisInheritsOnFurtherAdvance(t *testing.T) {
 		Source: "web", Actor: "web:basic:alice", RequestID: "req-synth"}); err != nil {
 		t.Fatalf("approving a candidate whose baseline moved must park it in the merge queue: %v", err)
 	}
+	// From here on the target always "moves" at publish time: every
+	// inherited synthesis re-parks for one more pure advance. Two forced
+	// reparks cover syn2 and syn3; syn4 publishes and merges.
+	h.reparkN = 2
 	d = readDecisionOr(t, ctx, pr, "opaque")
 	if d.Hold != "queue" || d.Lane == nil || d.Lane.Approval == nil ||
 		d.Lane.Approval.Head != syn1 || d.Lane.Approval.Base != syn1Base {
@@ -860,24 +869,83 @@ func TestQueueFreshApprovalOfSynthesisInheritsOnFurtherAdvance(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The pure re-synthesis inherits the carried fresh approval: no second
-	// human click, the delivery keeps the exact approved binding, and the
-	// audit names the derivation end to end.
-	if f.merges != 1 || !f.issues[0].Closed {
-		t.Fatalf("the re-synthesis must inherit the carried fresh approval and merge: %+v", f)
+	// human click — and the forced repark moves the target again, so the
+	// next turn re-synthesizes once more past the immediately prior
+	// synthesis binding.
+	if f.merges != 0 {
+		t.Fatalf("the forced repark must not merge yet: %+v", f)
 	}
 	d = readDecisionOr(t, ctx, pr, "opaque")
-	if !d.Delivery.Authorized || d.Delivery.PR.Head != syn2 || d.Delivery.Approval == nil ||
+	if d.Hold != "queue" || d.Lane == nil || d.Lane.Head != syn2 {
+		t.Fatalf("the inherited synthesis must re-park for the further advance: %+v", d)
+	}
+	// The repark left the fixture PR record standing on the carried head;
+	// the re-parked synthesis re-publishes it on the moved tip.
+	advance(t, f, pr, "base0", "000")
+	f.pr = p.PR{}
+	vj3, err := s.Claim(ctx)
+	if err != nil || vj3.Queue == nil || vj3.Head != syn2 || vj3.Base == vj2.Base {
+		t.Fatalf("the second inherited synthesis re-verifies on the moved tip: %+v %v", vj3, err)
+	}
+	syn3 := synth(t, pr, vj3.Base, syn2, j.Branch)
+	if err := s.Finish(ctx, vj3.Claim, verifyResult(r, syn3)); err != nil {
+		t.Fatal(err)
+	}
+	if f.merges != 0 {
+		t.Fatalf("the second forced repark must not merge yet: %+v", f)
+	}
+	advance(t, f, pr, "base0", "0000")
+	f.pr = p.PR{}
+	vj4, err := s.Claim(ctx)
+	if err != nil || vj4.Queue == nil || vj4.Head != syn3 {
+		t.Fatalf("the third inherited synthesis re-verifies on the moved tip: %+v %v", vj4, err)
+	}
+	syn4 := synth(t, pr, vj4.Base, syn3, j.Branch)
+	if err := s.Finish(ctx, vj4.Claim, verifyResult(r, syn4)); err != nil {
+		t.Fatal(err)
+	}
+	// Every pure re-synthesis after the fresh approval inherits that one
+	// approval — through repeated advances, never re-asking the human.
+	if f.merges != 1 || !f.issues[0].Closed {
+		t.Fatalf("the final re-synthesis must inherit the carried fresh approval and merge: %+v", f)
+	}
+	d = readDecisionOr(t, ctx, pr, "opaque")
+	if !d.Delivery.Authorized || d.Delivery.PR.Head != syn4 || d.Delivery.Approval == nil ||
 		d.Delivery.Approval.Head != syn1 || d.Delivery.Approval.Base != syn1Base ||
 		d.Delivery.Approval.RequestID != "req-synth" {
 		t.Fatalf("the inherited trace must keep the exact approved synthesis binding: %+v", d.Delivery)
 	}
-	var inherited *p.Event
+	// The recorded model review is immutable: every inheritance leaves the
+	// original review — its head, its baseline, its judgment — byte for
+	// byte intact; no queue turn may rebind it to a synthesis baseline.
+	if d.Delivery.Review.Head != r.Review.Head || d.Delivery.Review.Base != r.Review.Base ||
+		d.Delivery.Review.Decision != r.Review.Decision || d.Delivery.Review.Message != r.Review.Message ||
+		d.Delivery.Review.Digest != r.Review.Digest {
+		t.Fatalf("the queue turn must never rewrite the recorded review: got %+v want %+v", d.Delivery.Review, r.Review)
+	}
+	// The derivation keeps the model-review origin distinct from the
+	// carried approval provenance: the origin names the reviewed candidate,
+	// the approval binding names the commit the human approved.
+	if d.Delivery.Queue == nil || d.Delivery.Queue.Synth != syn4 || d.Delivery.Queue.Origin != r.Head ||
+		d.Delivery.Queue.ApprovalHead != syn1 || d.Delivery.Queue.ApprovalBase != syn1Base {
+		t.Fatalf("the derivation must keep origin and approval provenance distinct: %+v", d.Delivery.Queue)
+	}
+	// Every inheritance audit names the same single human approval — the
+	// exact synthesized head and credentials — with the candidate it merged.
+	inherited := map[string]bool{}
 	for _, e := range deliveryAuditEvents(t, s, pr, "opaque") {
-		if e.To == "queue/noted" && strings.Contains(e.Text, "沿用原人工批准") && strings.Contains(e.Text, syn2) {
-			inherited = &e
+		if e.To == "queue/noted" && strings.Contains(e.Text, "沿用原人工批准") {
+			inherited[e.Candidate] = true
+			for _, want := range []string{syn1, syn1Base, "req-synth", "web:basic:alice", "免二次审批"} {
+				if !strings.Contains(e.Text, want) {
+					t.Fatalf("the inheritance audit for %s lost %q: %q", e.Candidate, want, e.Text)
+				}
+			}
 		}
 	}
-	if inherited == nil || inherited.Candidate != syn2 || !strings.Contains(inherited.Text, syn1) {
-		t.Fatalf("the inheritance audit must name the approved synthesis and the final one: %+v", inherited)
+	for _, syn := range []string{syn2, syn3, syn4} {
+		if !inherited[syn] {
+			t.Fatalf("the inheritance audit is missing the synthesized candidate %s: %+v", syn, inherited)
+		}
 	}
 }

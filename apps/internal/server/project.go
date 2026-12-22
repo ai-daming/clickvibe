@@ -188,6 +188,16 @@ type queueTrace struct {
 	OriginBase string
 	Synth      string
 	SynthBase  string
+	// ApprovalHead and ApprovalBase are the authoritative human approval
+	// the carried chain inherits from — the exact commit and baseline the
+	// human approved, kept verbatim through every further inherited
+	// synthesis so repeated advances stay bound to one human decision.
+	// They are distinct from the model-review Origin above, which names
+	// the reviewed candidate, not the approval. Legacy records without
+	// them still inherit through the origin or prior-synthesis bindings;
+	// anything unprovable fails closed.
+	ApprovalHead string `json:",omitempty"`
+	ApprovalBase string `json:",omitempty"`
 }
 
 // approvalTrace is the evidence of the original human approval a candidate
