@@ -161,3 +161,62 @@ func TestSweepPreservesCrashSceneBeforeReclaim(t *testing.T) {
 		t.Fatalf("the scene's recoverable diff must exist in the store: %v", segs)
 	}
 }
+
+// A sweep attributes the crash scenes it preserves to the identity the
+// claim's retained records prove — the member's pending profile event —
+// and never attributes the Lead's integration scratch to a member.
+func TestSweepCrashSceneAttributionFromRetainedRecords(t *testing.T) {
+	runtime := t.TempDir()
+	dir := sceneClaimFixture(t, runtime, "")
+	// The retained pending profile event the run wrote before it crashed.
+	profile, err := json.Marshal(p.Event{
+		Agent: "api", Role: "worker", Kind: "profile", Session: "sess-9", Delegation: 3,
+		Member: &p.MemberInstance{Specialist: "go-eng", Name: "Go Engineer", Version: "v7"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pending-00000000000000000001.json"), profile, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The Lead's integration scratch: a tool workdir, not a member.
+	if err := os.MkdirAll(filepath.Join(dir, "wt", "integrate-a1f"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	c := Config{Runtime: runtime, SweepAfterSeconds: 3600}
+	var notes []string
+	sweepRuntime(c, time.Now().Add(time.Hour), func(n string) { notes = append(notes, n) })
+	preserved, skipped := false, false
+	for _, n := range notes {
+		if strings.Contains(n, "preserved api failure scene") {
+			preserved = true
+		}
+		if strings.Contains(n, "integrate-a1f is not a member worktree") {
+			skipped = true
+		}
+	}
+	if !preserved || !skipped {
+		t.Fatalf("the member scene must be preserved and the tool workdir skipped: %v", notes)
+	}
+	var mb []byte
+	entries, rerr := os.ReadDir(filepath.Join(dir, p.JournalRoot))
+	if rerr == nil {
+		for _, e := range entries {
+			if b, err := os.ReadFile(filepath.Join(dir, p.JournalRoot, e.Name(), p.JournalMetaName)); err == nil && strings.Contains(string(b), `"member":"api"`) {
+				mb = b
+				break
+			}
+		}
+	}
+	if len(mb) == 0 {
+		t.Fatalf("no scene meta for api after the sweep: %v", notes)
+	}
+	var meta p.JournalSummary
+	if json.Unmarshal(mb, &meta) != nil {
+		t.Fatal("unreadable scene meta")
+	}
+	if meta.Role != "worker" || meta.Delegation != 3 || meta.Member != "api" {
+		t.Fatalf("the scene must carry the retained identity: %+v", meta)
+	}
+}

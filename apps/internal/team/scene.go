@@ -37,6 +37,217 @@ const sceneWorktreeTimeout = 30 * time.Second
 // duplicates archived originals nor reopens a settled record.
 const sceneMarkerName = "scenes-preserved.txt"
 
+// sceneIdentity is what a dead claim can still prove about a member:
+// the role, delegation round, professional identity (specialist and its
+// content version) and run session, taken from the claim's own retained
+// records — unarchived pending events and journal spool metas. Every
+// field is optional: a fact no retained record names is a named gap in
+// the scene, never a zero-filled guess.
+type sceneIdentity struct {
+	role    string
+	deleg   int
+	inst    protocol.MemberInstance
+	session string
+}
+
+// sceneToolWorktrees names the non-member worktree shapes a run leaves
+// under wt/: the Lead's integration scratch (exec.go, "integrate-" plus a
+// 3-hex id — a shape MkdirTemp's decimal suffixes never produce) and the
+// Reviewer's project-check workdir (review_run.go, MkdirTemp under
+// "checks-"). Their evidence belongs to their own producers, so a crash
+// scene never attributes it to a member that does not exist. "checks" is
+// nonetheless a legal member id, so a checks-prefixed entry is only a
+// tool workdir when the claim's retained records name no such member.
+func isSceneToolWorktree(name string, hasMember func(string) bool) bool {
+	if rest, ok := strings.CutPrefix(name, "integrate-"); ok && isSceneHex(rest) {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(name, "checks-"); ok && isSceneDigits(rest) && !(hasMember != nil && hasMember("checks")) {
+		return true
+	}
+	return false
+}
+
+// isSceneHex matches the short lowercase-hex suffix MkdirTemp appends.
+func isSceneHex(s string) bool {
+	if len(s) != 3 {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// memberFromWorktreeName recovers the member id from a worktree entry.
+// A member's worktree is MkdirTemp(member+"-") under wt/, so the random
+// suffix sits after the LAST dash and is all digits — a member id that
+// itself contains dashes ("checks-worker") stays whole, while the plain
+// "member-1" shape keeps its reading. A name with no digit tail is taken
+// whole, matching what a non-temp entry can still prove.
+func memberFromWorktreeName(name string) string {
+	if i := strings.LastIndexByte(name, '-'); i > 0 && isSceneDigits(name[i+1:]) {
+		return name[:i]
+	}
+	member, _, _ := strings.Cut(name, "-")
+	if member == "" {
+		member = name
+	}
+	return member
+}
+
+// isSceneDigits matches the decimal random suffix MkdirTemp appends.
+func isSceneDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// readClaimIdentities resolves every member's retained identity from the
+// dead claim's own records. Two sources, both written before the crash
+// and both best-effort: the claim's unarchived pending-*.json protocol
+// events (profile events carry the member's frozen professional identity
+// and content version; every member event carries role and delegation)
+// and the journal root's spool metas (role, delegation and owning run
+// instance per member). Later records win — pending event names sort by
+// write time — and a fact no record names simply stays unset.
+func readClaimIdentities(claimDir string) map[string]*sceneIdentity {
+	out := map[string]*sceneIdentity{}
+	get := func(member string) *sceneIdentity {
+		if out[member] == nil {
+			out[member] = &sceneIdentity{}
+		}
+		return out[member]
+	}
+	entries, err := os.ReadDir(claimDir)
+	if err != nil {
+		return out
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, "pending-") && strings.HasSuffix(name, ".json") {
+			b, rerr := os.ReadFile(filepath.Join(claimDir, name))
+			if rerr != nil {
+				continue
+			}
+			var ev protocol.Event
+			if json.Unmarshal(b, &ev) != nil || ev.Agent == "" {
+				continue
+			}
+			id := get(ev.Agent)
+			if ev.Role != "" {
+				id.role = ev.Role
+			}
+			if ev.Delegation > 0 {
+				id.deleg = ev.Delegation
+			}
+			if ev.Member != nil && (ev.Member.Specialist != "" || ev.Member.Version != "") {
+				id.inst = *ev.Member
+			}
+			if ev.Session != "" {
+				id.session = ev.Session
+			}
+			continue
+		}
+		if !e.IsDir() {
+			continue
+		}
+		// A journal spool dir's meta names its member's role, delegation
+		// and the run instance that owned the record.
+		mb, rerr := os.ReadFile(filepath.Join(claimDir, protocol.JournalRoot, name, protocol.JournalMetaName))
+		if rerr != nil {
+			continue
+		}
+		var meta protocol.JournalSummary
+		if json.Unmarshal(mb, &meta) != nil || meta.Member == "" {
+			continue
+		}
+		id := get(meta.Member)
+		if id.role == "" && meta.Role != "" {
+			id.role = meta.Role
+		}
+		if id.deleg == 0 && meta.Delegation > 0 {
+			id.deleg = meta.Delegation
+		}
+		if id.session == "" && meta.Session != "" {
+			id.session = meta.Session
+		}
+	}
+	return out
+}
+
+// getRole and getDeleg are nil-safe reads: a member with no retained
+// identity record still gets a scene, with the missing facts named.
+func (id *sceneIdentity) getRole() string {
+	if id == nil {
+		return ""
+	}
+	return id.role
+}
+
+func (id *sceneIdentity) getDeleg() int {
+	if id == nil {
+		return 0
+	}
+	return id.deleg
+}
+
+// sceneIdentityBody renders the identity facts one crash scene can prove,
+// one bounded line per known fact; sceneIdentityGaps names the rest.
+func sceneIdentityBody(id *sceneIdentity) string {
+	if id == nil {
+		return ""
+	}
+	var b strings.Builder
+	if id.role != "" {
+		fmt.Fprintf(&b, "role %s\n", id.role)
+	}
+	if id.deleg > 0 {
+		fmt.Fprintf(&b, "delegation %d\n", id.deleg)
+	}
+	if id.inst.Specialist != "" {
+		fmt.Fprintf(&b, "specialist %s\n", id.inst.Specialist)
+	}
+	if id.inst.Name != "" {
+		fmt.Fprintf(&b, "specialist_name %s\n", id.inst.Name)
+	}
+	if id.inst.Version != "" {
+		fmt.Fprintf(&b, "version %s\n", id.inst.Version)
+	}
+	if id.session != "" {
+		fmt.Fprintf(&b, "run_session %s\n", id.session)
+	}
+	return b.String()
+}
+
+// sceneIdentityGaps names exactly the identity facts the claim's retained
+// records cannot prove, so a reader never mistakes an unset field for a
+// zero-filled guess (delegation 0 means "no delegation", never "unknown").
+func sceneIdentityGaps(member string, id *sceneIdentity) []string {
+	var gaps []string
+	add := func(gap string) {
+		gaps = append(gaps, "identity "+gap+": no retained record in the claim names it for member "+member)
+	}
+	if id == nil || id.role == "" {
+		add("role")
+	}
+	if id == nil || id.deleg == 0 {
+		add("delegation")
+	}
+	if id == nil || (id.inst.Specialist == "" && id.inst.Version == "") {
+		add("version")
+	}
+	return gaps
+}
+
 // sceneJournal exposes the run's evidence contract. A run that opted out
 // of launch capture has no journal to attach scenes to either: the same
 // switch covers both, so tests and store-less flows keep today's shape.
@@ -262,6 +473,11 @@ func PreserveClaimScenes(claimDir string, note func(string)) {
 	}
 	inst := "sweep" + time.Now().UTC().Format("20060102T150405")
 	session := protocol.RunSession(filepath.Base(claimDir))
+	// The claim's own retained records — unarchived pending events and
+	// journal spool metas — are the only credible source for each member's
+	// role, delegation and content version. Anything they cannot prove is
+	// a named gap on that member's scene, never a guessed identity.
+	idents := readClaimIdentities(claimDir)
 	seqs := map[string]int{}
 	// A member whose scene an earlier sweep already preserved — settled
 	// spools are removed on the confirmed handoff, so the fact needs its
@@ -281,17 +497,24 @@ func PreserveClaimScenes(claimDir string, note func(string)) {
 			continue
 		}
 		name := e.Name()
-		member, _, _ := strings.Cut(name, "-")
-		if member == "" {
-			member = name
+		if isSceneToolWorktree(name, func(m string) bool { return idents[m] != nil }) {
+			if note != nil {
+				note("worktree " + name + " is not a member worktree; its producer owns the evidence, skipped")
+			}
+			continue
 		}
+		member := memberFromWorktreeName(name)
 		if done[member] {
 			continue
 		}
+		ident := idents[member]
 		seqs[member]++
-		id := EvidenceIdent{Kind: EvidenceScene, Session: session, Member: member, Seq: seqs[member], Inst: inst}
+		id := EvidenceIdent{
+			Kind: EvidenceScene, Session: session, Member: member,
+			Role: ident.getRole(), Deleg: ident.getDeleg(), Seq: seqs[member], Inst: inst,
+		}
 		ended := time.Now()
-		if err := writeClaimSceneSpool(claimDir, id, ended, filepath.Join(root, name)); err != nil {
+		if err := writeClaimSceneSpool(claimDir, id, ended, filepath.Join(root, name), ident); err != nil {
 			if note != nil {
 				note("scene evidence of member " + member + " not written: " + protocol.Diagnostic(err.Error()))
 			}
@@ -332,7 +555,7 @@ func PreserveClaimScenes(claimDir string, note func(string)) {
 // captured bodies, then the metadata and the open marker's removal — the
 // identical end state a live record closes with, so the recovery settles
 // it instead of salvaging.
-func writeClaimSceneSpool(claimDir string, id EvidenceIdent, ended time.Time, wt string) (err error) {
+func writeClaimSceneSpool(claimDir string, id EvidenceIdent, ended time.Time, wt string, ident *sceneIdentity) (err error) {
 	spool := filepath.Join(claimDir, protocol.JournalRoot, evidenceDirName(id))
 	if err := os.MkdirAll(spool, 0o700); err != nil {
 		return err
@@ -346,18 +569,21 @@ func writeClaimSceneSpool(claimDir string, id EvidenceIdent, ended time.Time, wt
 		}
 	}()
 	bodies := map[string]string{
-		"bodies/activity.txt": renderSceneActivity(ended, ended, nil, true),
+		"bodies/activity.txt": "captured_at " + ended.UTC().Format(time.RFC3339Nano) + "\n" +
+			"last_progress unknown\n" + sceneIdentityBody(ident),
 	}
-	var gaps []string
+	gaps := sceneIdentityGaps(id.Member, ident)
+	var gaps2 []string
 	diff, derr := sceneWorktreeDiff(wt)
 	switch {
 	case derr != nil:
-		gaps = append(gaps, "worktree diff: "+protocol.Diagnostic(derr.Error()))
+		gaps2 = append(gaps2, "worktree diff: "+protocol.Diagnostic(derr.Error()))
 	case diff == "":
 		bodies["bodies/activity.txt"] += "worktree_clean true\n"
 	default:
 		bodies["bodies/diff.patch"] = diff
 	}
+	gaps = append(gaps, gaps2...)
 	if sessions, serr := os.ReadFile(filepath.Join(claimDir, protocol.SessionsFile)); serr == nil && len(sessions) > 0 {
 		bodies["bodies/sessions.txt"] = string(sessions)
 	}
