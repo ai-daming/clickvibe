@@ -15,6 +15,11 @@ import (
 // and must fail closed.
 const ProofMarkerName = "tier/backup-proof.json"
 
+// proofMarkerEntryPath is the marker's manifest entry path. Snapshots
+// exclude it: a restored installation must not carry a running pointer
+// to the original backup destination.
+const proofMarkerEntryPath = "data/" + ProofMarkerName
+
 // Proof is the content of the marker file. BackupDest is the absolute,
 // cleaned destination root; the tiering gate compares it against its own
 // destination so an offload target can never serve as its own evidence.

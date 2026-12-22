@@ -31,6 +31,13 @@ var ErrNotQuiescent = errors.New("backup source is not quiescent: active leases 
 // sources the manifest was taken from. Restore is always isolated.
 var ErrOverlap = errors.New("restore target overlaps the recorded source paths")
 
+// ErrIncompleteSnapshot is returned when a backup run cannot cover the
+// full source state — for example after tiering released local segment
+// copies and neither the shared catalog nor any fallback destination can
+// still serve verified bytes for them. The run refuses to write a
+// manifest, so the previous snapshot remains the last successful one.
+var ErrIncompleteSnapshot = errors.New("refusing to publish an incomplete snapshot")
+
 // Entry is one file in a manifest. Path is slash-separated and relative
 // to the restore root; the leading segment selects the destination:
 // data/…, project/<name>/… or config/server.json.
@@ -54,12 +61,20 @@ type Source struct {
 	Projects []ProjectSource `json:"projects"`
 }
 
-// Stats summarises one backup run.
+// Stats summarises one backup run. CatalogFiles/CatalogBytes count the
+// released local segments covered from verified catalog copies instead
+// of re-read source files; DroppedFiles counts parent-covered files the
+// source has legitimately retired (archive compaction, artifact
+// lifecycle, ephemeral state); NewObjects/NewBytes only count bytes
+// actually written to the destination in this run.
 type Stats struct {
-	Files      int   `json:"files"`
-	Bytes      int64 `json:"bytes"`
-	NewObjects int   `json:"new_objects"`
-	NewBytes   int64 `json:"new_bytes"`
+	Files        int   `json:"files"`
+	Bytes        int64 `json:"bytes"`
+	NewObjects   int   `json:"new_objects"`
+	NewBytes     int64 `json:"new_bytes"`
+	CatalogFiles int   `json:"catalog_files,omitempty"`
+	CatalogBytes int64 `json:"catalog_bytes,omitempty"`
+	DroppedFiles int   `json:"dropped_files,omitempty"`
 }
 
 // Manifest is a complete point-in-time snapshot. Parent chains a manifest
