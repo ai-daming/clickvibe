@@ -1,7 +1,9 @@
 package team
 
 import (
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -51,6 +53,69 @@ func TestBoundCutsOnUTF8CharacterBoundaries(t *testing.T) {
 	}
 	if got := bound("短文本"); got != "短文本" {
 		t.Fatalf("short text must pass through unchanged: %q", got)
+	}
+}
+
+// TestBoundExactFitKeepsCompleteRunes: the old headCut walked backwards
+// from s[max-1] and dropped a complete rune ending exactly at max.
+// Regression: every rune ending exactly at the cut must be kept whole.
+func TestBoundExactFitKeepsCompleteRunes(t *testing.T) {
+	const r = "中" // 3 bytes
+	// head cut: 6 = two whole runes fit exactly; 7 straddles the third.
+	for _, tc := range []struct {
+		max, want int
+	}{
+		{6, 6}, {7, 6}, {5, 3}, {1, 0},
+	} {
+		s := strings.Repeat(r, 200)
+		got := headCut(s, tc.max)
+		if len(got) != tc.want {
+			t.Fatalf("headCut max=%d: kept %d bytes, want %d", tc.max, len(got), tc.want)
+		}
+		if !utf8.ValidString(got) {
+			t.Fatalf("headCut max=%d: invalid UTF-8", tc.max)
+		}
+	}
+	// The exact-fit rune must survive bound as a whole character.
+	got := bound(strings.Repeat("a", textBound-3) + r + strings.Repeat("b", 10))
+	if !strings.Contains(got, r) || !strings.HasSuffix(got, "…[truncated]") {
+		t.Fatalf("exact-fit rune dropped from bound: %q", got[len(got)-16:])
+	}
+	if !utf8.ValidString(got) || len(got) > textBound+len("…[truncated]") {
+		t.Fatalf("bound broke validity or the byte limit: %d", len(got))
+	}
+	// Tail cuts: the kept suffix always starts on a rune boundary.
+	for _, max := range []int{6, 7, 5, 1} {
+		s := strings.Repeat(r, 200)
+		got := tailCut(s, max)
+		if !utf8.ValidString(got) {
+			t.Fatalf("tailCut max=%d: invalid UTF-8", max)
+		}
+		if len(got) > max || len(got)%3 != 0 {
+			t.Fatalf("tailCut max=%d: kept %d bytes, want a whole-rune suffix ≤ max", max, len(got))
+		}
+		if !strings.HasSuffix(s, got) {
+			t.Fatalf("tailCut max=%d: suffix is not the tail of the input", max)
+		}
+	}
+}
+
+// TestBoundSanitizesBeforeSizeDecision: U+FFFD replacement expands the
+// text, so a raw-invalid string within textBound must not slip past the
+// bound on the short path.
+func TestBoundSanitizesBeforeSizeDecision(t *testing.T) {
+	for _, bad := range []string{strings.Repeat("\xffa", textBound/2), strings.Repeat("\xff中", textBound/4)} {
+		for name, got := range map[string]string{"bound": bound(bad), "tailLine": tailLine(bad)} {
+			if !utf8.ValidString(got) {
+				t.Fatalf("%s: invalid UTF-8", name)
+			}
+			if len(got) > textBound+len("…[truncated]") {
+				t.Fatalf("%s: U+FFFD expansion exceeded the budget: %d", name, len(got))
+			}
+			if !strings.Contains(got, "…[truncated]") {
+				t.Fatalf("%s: expanded text lost its truncation marker", name)
+			}
+		}
 	}
 }
 
@@ -142,13 +207,28 @@ func TestBoundedTailStreamsSplitRunes(t *testing.T) {
 }
 
 // TestBoundedTailSanitizesInvalidInput: external output that already
-// contains illegal UTF-8 bytes yields a valid tail.
+// contains illegal UTF-8 bytes yields a valid tail straight from bytes(),
+// without any caller-side cleanup, and never past the byte bound even
+// though each malformed byte expands to a 3-byte U+FFFD.
 func TestBoundedTailSanitizesInvalidInput(t *testing.T) {
 	b := &boundedTail{max: 32}
 	b.Write([]byte("garbage \xff\xfe bytes"))
-	got := sanitizeUTF8(string(b.bytes()))
+	got := string(b.bytes())
 	if !utf8.ValidString(got) {
-		t.Fatalf("invalid external bytes survived: %q", got)
+		t.Fatalf("bytes() emitted invalid UTF-8: %q", got)
+	}
+	if len(got) > 32 {
+		t.Fatalf("bytes() exceeded the bound after U+FFFD expansion: %d", len(got))
+	}
+	// A trailing rune the stream cut off mid-character is dropped too.
+	b2 := &boundedTail{max: 64}
+	b2.Write([]byte("中文 tail \xe4\xb8"))
+	got = string(b2.bytes())
+	if !utf8.ValidString(got) {
+		t.Fatalf("trailing partial rune survived: %q", got)
+	}
+	if !strings.HasSuffix(got, "tail \uFFFD") {
+		t.Fatalf("kept tail changed: %q", got)
 	}
 }
 
@@ -235,5 +315,72 @@ func TestTruncatedChineseHistoryKeepsPromptValidUTF8(t *testing.T) {
 	}
 	if !strings.Contains(string(in), "worker: 中文历史记录") {
 		t.Fatal("history line lost")
+	}
+}
+
+// strictModelScript writes the fake model used by the focused stdin test:
+// it validates its stdin the way the real codex CLI does (iconv refuses any
+// byte that is not UTF-8) and saves the payload for inspection.
+func strictModelScript(t *testing.T, saved string) string {
+	t.Helper()
+	script := filepath.Join(t.TempDir(), "strictmodel")
+	sh := fmt.Sprintf(`#!/bin/sh
+if command -v iconv >/dev/null 2>&1; then
+  iconv -f UTF-8 -t UTF-8 > %q || { echo "input is not valid UTF-8" >&2; exit 9; }
+else
+  cat > %q || exit 10
+fi
+`, saved, saved)
+	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return script
+}
+
+// TestModelStdinStaysValidUTF8 drives the actual command-runner seam the
+// model call uses (runCommandWithStdout, no sandbox needed) with a strict
+// fake model: a prompt composed exactly as team.call composes it — history
+// lines truncated by bound and failure causes through tailLine, with
+// multibyte characters straddling every cut offset — must reach the model
+// CLI's stdin as valid UTF-8, and an invalid payload must be refused. This
+// is the #666 failure shape at the CLI boundary, runnable without user
+// namespaces; the full Run coverage stays in
+// TestTruncatedChineseHistoryKeepsPromptValidUTF8.
+func TestModelStdinStaysValidUTF8(t *testing.T) {
+	saved := filepath.Join(t.TempDir(), "stdin.md")
+	script := strictModelScript(t, saved)
+
+	history := strings.Repeat("中文历史记录包含多字节字符，", 2000) // far past textBound
+	var b strings.Builder
+	b.WriteString("You are the worker.\n\n# History\n")
+	b.WriteString("- lead: " + bound(history) + "\n")
+	b.WriteString("- system: " + tailLine("check failed: context \xff broken 中文 rate limit reached") + "\n")
+	prompt := b.String()
+	if !utf8.ValidString(prompt) {
+		t.Fatal("composed prompt is invalid UTF-8 before the call")
+	}
+	if _, err := runCommandWithStdout(t.Context(), []string{script}, "", prompt, nil, nil, nil, nil); err != nil {
+		t.Fatalf("strict fake model refused the prompt: %v", err)
+	}
+	got, err := os.ReadFile(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !utf8.Valid(got) {
+		t.Fatal("model stdin carried invalid UTF-8")
+	}
+	if string(got) != prompt {
+		t.Fatal("model stdin did not match the composed prompt byte for byte")
+	}
+	if !strings.Contains(string(got), "…[truncated]") {
+		t.Fatal("truncation marker lost from the prompt")
+	}
+
+	// Discriminating control: an invalid payload must actually be refused,
+	// so the pass above means something.
+	if _, err := exec.LookPath("iconv"); err == nil {
+		if _, err := runCommandWithStdout(t.Context(), []string{script}, "", "ok \xff bad", nil, nil, nil, nil); err == nil {
+			t.Fatal("strict fake model accepted invalid UTF-8 on stdin")
+		}
 	}
 }
