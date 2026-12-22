@@ -480,6 +480,23 @@ export interface PostsResponse {
   posts: PostView[]
 }
 
+// BoardReadView is one archived board-read record (/api/board-reads, ported
+// from #699): Profile carries the reader's display name when known.
+export interface BoardReadView {
+  id: string
+  time: string
+  project: string
+  issue: string
+  role: string
+  agent: string
+  profile?: { name?: string } | null
+  post_ids: string[]
+}
+
+export interface BoardReadsResponse {
+  reads: BoardReadView[]
+}
+
 export interface LogProfileView {
   id: string
   name: string
