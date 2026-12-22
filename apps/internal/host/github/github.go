@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -36,6 +37,9 @@ type ciStateError struct {
 	jobs  []string // every known job of this state, in gate order
 	state string   // pending or failed
 	cause string
+	// waitText, when set, replaces the rendered wait cause with the
+	// verdict's own desensitized user-facing reason.
+	waitText string
 }
 
 func (e *ciStateError) Error() string {
@@ -45,8 +49,15 @@ func (e *ciStateError) Error() string {
 // CIWaitText renders a pending verdict as the user-facing wait cause: the
 // check names still owed, in Chinese, without the internal English fault
 // wording. The merge-state pseudo-job names GitHub's own merge readiness
-// instead of a check nobody can read in the repository.
+// instead of a check nobody can read in the repository — unless the verdict
+// carries its own wait text: a blocked merge state whose cause is known
+// (an unreadable classic protection, for one) states that desensitized,
+// actionable reason instead of the generic readiness line that would bury
+// the pause's real cause.
 func (e *ciStateError) CIWaitText() string {
+	if e.waitText != "" {
+		return e.waitText
+	}
 	if e.job == "merge state" {
 		return "GitHub 合并状态尚未就绪（分支落后或被规则阻塞），就绪后自动重试"
 	}
@@ -844,41 +855,9 @@ type mergeView struct {
 // required CI check passes. An already merged PR is success. Issues are
 // never closed automatically.
 func (h *Host) Merge(ctx context.Context, pr protocol.PR) error {
-	// Identity of the PR itself first: repo branch, base, head SHA, state.
-	out, err := h.gh(ctx, "verify merge state",
-		"pr", "view", pr.ID, "--repo", h.project.Repo,
-		"--json", "number,headRefName,baseRefName,headRefOid,state,mergeStateStatus,mergeable,isDraft,statusCheckRollup,baseRefOid,isCrossRepository")
+	view, err := h.mergeState(ctx, pr)
 	if err != nil {
 		return err
-	}
-	var view mergeView
-	if err := json.Unmarshal([]byte(out), &view); err != nil {
-		return &failure{phase: "verify merge state", cause: "unparsable PR state"}
-	}
-	if fmt.Sprintf("%d", view.Number) != pr.ID {
-		return &failure{phase: "verify merge state",
-			cause: fmt.Sprintf("PR number is %d, expected %s", view.Number, pr.ID)}
-	}
-	if view.HeadRefName != pr.Branch {
-		return &failure{phase: "verify merge state",
-			cause: fmt.Sprintf("PR head branch is %s, expected %s", view.HeadRefName, pr.Branch)}
-	}
-	if view.BaseRefName != h.project.Base {
-		return &failure{phase: "verify merge state",
-			cause: fmt.Sprintf("PR targets %s, expected %s", view.BaseRefName, h.project.Base)}
-	}
-	if view.HeadRefOid != pr.Head {
-		return &failure{phase: "verify merge state",
-			cause: fmt.Sprintf("PR head is %s, expected %s", view.HeadRefOid, pr.Head)}
-	}
-	if view.IsCrossRepository {
-		return &failure{phase: "verify merge state", cause: "PR is cross-repository"}
-	}
-	// For open PRs only the remote target ref checked before the write
-	// establishes drift. A merged PR must match its historical base.
-	if view.State != "OPEN" && view.BaseRefOid != pr.Base {
-		return &failure{phase: "verify merge state",
-			cause: fmt.Sprintf("PR base is %s, expected %s", view.BaseRefOid, pr.Base)}
 	}
 	if view.State == "MERGED" {
 		return nil // already merged elsewhere; identity verified above
@@ -927,7 +906,7 @@ func (h *Host) Merge(ctx context.Context, pr protocol.PR) error {
 		"--merge", "--match-head-commit", pr.Head); err != nil {
 		return markWrite(err)
 	}
-	out, err = h.gh(ctx, "verify merge",
+	out, err := h.gh(ctx, "verify merge",
 		"pr", "view", pr.ID, "--repo", h.project.Repo,
 		"--json", "state")
 	if err != nil {
@@ -945,6 +924,388 @@ func (h *Host) Merge(ctx context.Context, pr protocol.PR) error {
 		return markWrite(&failure{phase: "verify merge", cause: "merge command succeeded but the PR is not merged"})
 	}
 	return nil
+}
+
+// mergeState reads and identity-verifies the PR's remote state — the
+// read-only part of the merge gate, shared by the merge itself and the
+// pre-approval CI verdict. It proves the record is the exact PR the
+// delivery published: repository branch, base name, head SHA and open
+// state; a merged PR still matches its historical base.
+func (h *Host) mergeState(ctx context.Context, pr protocol.PR) (mergeView, error) {
+	out, err := h.gh(ctx, "verify merge state",
+		"pr", "view", pr.ID, "--repo", h.project.Repo,
+		"--json", "number,headRefName,baseRefName,headRefOid,state,mergeStateStatus,mergeable,isDraft,statusCheckRollup,baseRefOid,isCrossRepository")
+	if err != nil {
+		return mergeView{}, err
+	}
+	var view mergeView
+	if err := json.Unmarshal([]byte(out), &view); err != nil {
+		return mergeView{}, &failure{phase: "verify merge state", cause: "unparsable PR state"}
+	}
+	if fmt.Sprintf("%d", view.Number) != pr.ID {
+		return view, &failure{phase: "verify merge state",
+			cause: fmt.Sprintf("PR number is %d, expected %s", view.Number, pr.ID)}
+	}
+	if view.HeadRefName != pr.Branch {
+		return view, &failure{phase: "verify merge state",
+			cause: fmt.Sprintf("PR head branch is %s, expected %s", view.HeadRefName, pr.Branch)}
+	}
+	if view.BaseRefName != h.project.Base {
+		return view, &failure{phase: "verify merge state",
+			cause: fmt.Sprintf("PR targets %s, expected %s", view.BaseRefName, h.project.Base)}
+	}
+	if view.HeadRefOid != pr.Head {
+		return view, &failure{phase: "verify merge state",
+			cause: fmt.Sprintf("PR head is %s, expected %s", view.HeadRefOid, pr.Head)}
+	}
+	if view.IsCrossRepository {
+		return view, &failure{phase: "verify merge state", cause: "PR is cross-repository"}
+	}
+	// For open PRs only the remote target ref checked before the write
+	// establishes drift. A merged PR must match its historical base.
+	if view.State != "OPEN" && view.BaseRefOid != pr.Base {
+		return view, &failure{phase: "verify merge state",
+			cause: fmt.Sprintf("PR base is %s, expected %s", view.BaseRefOid, pr.Base)}
+	}
+	return view, nil
+}
+
+// GitHub documents (GraphQL PullRequest.mergeStateStatus) BLOCKED as the
+// merge being blocked — by failing or missing required status checks, by a
+// missing required review or another protection rule, or by an unverified
+// signature. Every merge-state branch here is inspected for premature
+// success: a closed or merged PR is reconciled by the delivery itself; a
+// conflicting PR fails; configured required_ci is judged first; a BLOCKED
+// state is classified against per-entry requiredness (blockedVerdict);
+// UNKNOWN, BEHIND and an unknown mergeable are pending; and a writable
+// state (CLEAN, UNSTABLE, HAS_HOOKS) is a pass — GitHub never leaves a
+// failed or unreported required check writable, so no non-BLOCKED state
+// can hide one. The gate therefore reads the authoritative requiredness
+// of the PR's own check entries (GraphQL isRequired, scoped to this PR's
+// base branch requirements, covering classic protection, rulesets and
+// GitHub-App-pinned requirements alike) instead of matching rollup names
+// against a separately read required set. A block no required check
+// explains — a required review or another rule — is a human or repository
+// rule, not a CI verdict: the gate passes, the candidate reaches the
+// approval hold it was bound for, and the remaining non-CI blocker
+// surfaces in the existing merge write flow if the approval does not
+// resolve it.
+func (h *Host) CIVerdict(ctx context.Context, pr protocol.PR) error {
+	view, err := h.mergeState(ctx, pr)
+	if err != nil {
+		return err
+	}
+	if view.State != "OPEN" {
+		// A merged or externally closed PR carries no pending verdict; the
+		// delivery reconciliation reads and reports that fact itself.
+		return nil
+	}
+	if view.Mergeable == "CONFLICTING" || view.MergeStateStatus == "DIRTY" {
+		return &ciStateError{job: "merge state", state: "failed", cause: "PR has conflicts with the base branch"}
+	}
+	if err := h.checkRequiredCI(view.StatusCheckRollup); err != nil {
+		return err
+	}
+	if view.MergeStateStatus == "BLOCKED" {
+		return h.blockedVerdict(ctx, pr)
+	}
+	if view.MergeStateStatus == "UNKNOWN" || view.MergeStateStatus == "BEHIND" || view.Mergeable == "UNKNOWN" {
+		return &ciStateError{job: "merge state", state: "pending",
+			cause: fmt.Sprintf("is %s (mergeable %s), not yet writable", view.MergeStateStatus, view.Mergeable)}
+	}
+	return nil
+}
+
+// blockedVerdict classifies a BLOCKED merge state for the pre-approval
+// gate against the requiredness GitHub itself reports per check entry of
+// this PR (GraphQL isRequired — the authoritative judgment for classic
+// protection, rulesets and GitHub-App-pinned requirements alike): a
+// required check that already failed enters the CI repair loop, one still
+// running keeps the checks wait, and a required one that passed — including
+// one GitHub counts as satisfied via a SKIPPED or NEUTRAL conclusion — does
+// not block. Because GitHub lists only checks that have reported, an absent
+// requirement cannot come from this read: the branch's `protected` boolean,
+// the branch rules and the classic protection reads then name the
+// requirements the rollup lacks — and, when a protected branch's required
+// set is unreadable, the fact that some requirement may hide unreported.
+// A block a pending review decision explains is not a CI verdict at all:
+// the gate passes so the candidate reaches the approval hold it was on its
+// way to (the human approval is exactly the resolution a required review
+// asks for). A pending review decision opens the gate only when the
+// branch's readable evidence rules a hidden required check out: a required
+// review coexists with required checks under the same protection, so on a
+// protected branch whose required set is unreadable the gate keeps the
+// checks wait — the wait timeout then pauses with a clear desensitized
+// reason — whether a review explains the block or not. On a branch with no
+// classic protection and no ruleset requirement, nothing CI-shaped can
+// hide, and the gate passes, leaving any remaining non-CI merge blocker to
+// the existing merge write flow, never as a CI state the checks wait or
+// the repair loop would chase.
+func (h *Host) blockedVerdict(ctx context.Context, pr protocol.PR) error {
+	roll, err := h.prCheckRollup(ctx, pr)
+	if err != nil {
+		return err
+	}
+	var failed, pending []string
+	for _, c := range roll.checks {
+		if !c.Required {
+			continue // optional: never explains BLOCKED
+		}
+		switch c.requirementVerdict() {
+		case "failed":
+			failed = append(failed, c.checkName())
+		case "pending":
+			pending = append(pending, c.checkName())
+		}
+	}
+	switch {
+	case len(failed) > 0:
+		return &ciStateError{job: failed[0], jobs: failed, state: "failed", cause: "completed unsuccessfully"}
+	case len(pending) > 0:
+		return &ciStateError{job: pending[0], jobs: pending, state: "pending", cause: "is still running"}
+	}
+	// Every required check GitHub reports for this PR has passed (or none
+	// is reported): the block may still come from a required check absent
+	// from the rollup, which only the branch rules and classic protection
+	// reads can name — the PR-scoped rollup lists reported checks only.
+	required, err := h.branchRequiredChecks(ctx)
+	if err != nil {
+		return err
+	}
+	present := map[string]bool{}
+	for _, c := range roll.checks {
+		if c.Required {
+			present[c.checkName()] = true
+		}
+	}
+	var missing []string
+	for name := range required.required {
+		if !present[name] {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		return &ciStateError{job: missing[0], jobs: missing, state: "pending", cause: "is not reported by GitHub"}
+	}
+	// A protected branch whose classic required set this credential cannot
+	// read may hide an unreported required check, and a pending review does
+	// not rule that out — a required review coexists with required checks
+	// under the same protection — so the gate keeps the checks wait (the
+	// wait timeout then pauses with a desensitized reason) before any
+	// review decision is consulted.
+	if required.unreadableProtection {
+		return &ciStateError{job: "merge state", state: "pending",
+			cause: "is blocked by branch protection whose required checks are not reported and not readable by this credential",
+			waitText: "分支保护要求的必需检查尚未上报，且当前凭据无权读取经典分支保护的必需检查清单（该读取需要 admin 权限）；请核对凭据权限后恢复，或等待检查上报后自动继续"}
+	}
+	// The readable evidence rules a hidden required check out; a review
+	// decision on the PR — a review required and not yet given, or changes
+	// requested — is the block the approval hold itself resolves: the gate
+	// passes so the human sees the candidate.
+	if roll.reviewDecision != "" && roll.reviewDecision != "APPROVED" {
+		return nil
+	}
+	// Nothing visible explains the block: not a CI matter.
+	return nil
+}
+
+// ghGQLCheck is one node of the PR-scoped status check rollup read by
+// GraphQL. Unlike the pr view rollup it carries, per entry, whether GitHub
+// itself judges the entry required for this PR — the authoritative
+// requiredness for classic branch protection, rulesets and GitHub-App-
+// pinned requirements alike, which the REST rollup cannot report.
+type ghGQLCheck struct {
+	ghCheck
+	Required bool `json:"isRequired"`
+}
+
+// requirementVerdict judges one rollup entry as a branch requirement.
+// GitHub counts a required check concluded SKIPPED or NEUTRAL as satisfied
+// — such a conclusion cannot explain the block. Commit statuses have no
+// such conclusions; everything else is the plain verdict.
+func (c ghGQLCheck) requirementVerdict() string {
+	if c.State == "" && c.Status == "COMPLETED" &&
+		(c.Conclusion == "SKIPPED" || c.Conclusion == "NEUTRAL") {
+		return "ok"
+	}
+	return c.verdict()
+}
+
+// prRollup is the PR-scoped requiredness read's result: every reported
+// rollup entry with the platform's own requiredness judgment, plus the
+// PR's review decision (REVIEW_REQUIRED, CHANGES_REQUESTED, APPROVED, or
+// empty when no review is requested or required).
+type prRollup struct {
+	checks         []ghGQLCheck
+	reviewDecision string
+}
+
+// prRollupQuery is the PR-scoped requiredness read verified live against
+// github.com with an ordinary repo-scoped credential: per rollup entry of
+// exactly this PR, the platform's own isRequired judgment (which resolves
+// classic protection, rulesets and GitHub-App-pinned requirements alike,
+// keyed to this PR's base-branch requirements by the PR number) next to
+// the verdict fields, alongside the PR's review decision — the second
+// non-admin discriminator that says what a BLOCKED state is about.
+const prRollupQuery = "query($after:String,$name:String!,$number:Int!,$owner:String!){" +
+	"repository(owner:$owner,name:$name){pullRequest(number:$number){reviewDecision " +
+	"statusCheckRollup{contexts(first:100,after:$after){nodes{" +
+	"__typename ... on StatusContext{context state isRequired(pullRequestNumber:$number)} " +
+	"... on CheckRun{name status conclusion isRequired(pullRequestNumber:$number)}}" +
+	"pageInfo{hasNextPage endCursor}}}}}}"
+
+// maxRollupPages bounds how many rollup pages the requiredness read
+// follows (100 entries each) before the read fails instead of guessing.
+const maxRollupPages = 10
+
+// prCheckRollup reads the PR's status check rollup with per-entry
+// requiredness, following pagination up to maxRollupPages. GraphQL-level
+// errors surface with their message; the phase names the read.
+func (h *Host) prCheckRollup(ctx context.Context, pr protocol.PR) (prRollup, error) {
+	owner, name, ok := strings.Cut(h.project.Repo, "/")
+	if !ok || owner == "" || name == "" {
+		return prRollup{}, &failure{phase: "read pr required checks", cause: "project repo is not owner/name"}
+	}
+	var roll prRollup
+	cursor := ""
+	for page := 0; ; page++ {
+		args := []string{"api", "graphql", "-f", "query=" + prRollupQuery,
+			"-F", "owner=" + owner, "-F", "name=" + name, "-F", "number=" + pr.ID}
+		if cursor != "" {
+			args = append(args, "-f", "after="+cursor)
+		}
+		out, err := h.gh(ctx, "read pr required checks", args...)
+		if err != nil {
+			return prRollup{}, err
+		}
+		var body struct {
+			Data struct {
+				Repository struct {
+					PullRequest struct {
+						ReviewDecision    string `json:"reviewDecision"`
+						StatusCheckRollup struct {
+							Contexts struct {
+								Nodes    []ghGQLCheck `json:"nodes"`
+								PageInfo struct {
+									HasNextPage bool   `json:"hasNextPage"`
+									EndCursor   string `json:"endCursor"`
+								} `json:"pageInfo"`
+							} `json:"contexts"`
+						} `json:"statusCheckRollup"`
+					} `json:"pullRequest"`
+				} `json:"repository"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(out), &body); err != nil {
+			return prRollup{}, &failure{phase: "read pr required checks", cause: "unparsable PR rollup response"}
+		}
+		pr := body.Data.Repository.PullRequest
+		roll.reviewDecision = pr.ReviewDecision
+		rollup := pr.StatusCheckRollup.Contexts
+		roll.checks = append(roll.checks, rollup.Nodes...)
+		if !rollup.PageInfo.HasNextPage {
+			return roll, nil
+		}
+		if page+1 >= maxRollupPages {
+			return prRollup{}, &failure{phase: "read pr required checks", cause: "PR check rollup exceeds the read bound"}
+		}
+		if rollup.PageInfo.EndCursor == "" {
+			return prRollup{}, &failure{phase: "read pr required checks", cause: "rollup pagination returned no cursor"}
+		}
+		cursor = rollup.PageInfo.EndCursor
+	}
+}
+
+// branchRequiredChecks reads the check names the base branch requires,
+// the source for required checks absent from the PR's rollup — the one
+// thing the PR-scoped requiredness read cannot see, because GitHub lists
+// only checks that have reported. Repository and parent rulesets surface
+// through the branch rules read. Classic branch protection needs admin on
+// its required-check read, but the branch's own `protected` boolean is
+// readable by an ordinary credential (verified live against github.com),
+// so the branch read first decides whether the classic read can hold
+// anything at all: an unprotected branch cannot answer with requirements,
+// and the protection read is only made for a protected branch. When a
+// protected branch's required-check read answers 404 — unreadable by this
+// credential — a classic requirement no check has yet reported cannot be
+// enumerated: that fact is reported in unreadableProtection and the BLOCKED
+// classification stays conservative (the reported checks remain judged by
+// the PR-scoped requiredness; the unexplained block keeps the checks wait),
+// never a guessed "no CI".
+type branchRequirements struct {
+	required             map[string]bool
+	unreadableProtection bool
+}
+
+func (h *Host) branchRequiredChecks(ctx context.Context) (branchRequirements, error) {
+	req := branchRequirements{required: map[string]bool{}}
+	// The branch read decides whether classic protection exists at all;
+	// every credential with pull access sees this boolean.
+	out, err := h.gh(ctx, "read required checks",
+		"api", "repos/"+h.project.Repo+"/branches/"+h.project.Base)
+	if err != nil {
+		if strings.Contains(errString(err), "404") {
+			// The base branch itself is gone; the merge flow reports that.
+			return req, nil
+		}
+		return req, err
+	}
+	var branch struct {
+		Protected bool `json:"protected"`
+	}
+	if err := json.Unmarshal([]byte(out), &branch); err != nil {
+		return req, &failure{phase: "read required checks", cause: "unparsable branch response"}
+	}
+	out, err = h.gh(ctx, "read required checks",
+		"api", "repos/"+h.project.Repo+"/rules/branches/"+h.project.Base)
+	if err != nil {
+		return req, err
+	}
+	var rules []struct {
+		Type       string `json:"type"`
+		Parameters struct {
+			RequiredStatusChecks []struct {
+				Context string `json:"context"`
+			} `json:"required_status_checks"`
+		} `json:"parameters"`
+	}
+	if err := json.Unmarshal([]byte(out), &rules); err != nil {
+		return req, &failure{phase: "read required checks", cause: "unparsable branch rules response"}
+	}
+	for _, r := range rules {
+		if r.Type != "required_status_checks" {
+			continue
+		}
+		for _, c := range r.Parameters.RequiredStatusChecks {
+			req.required[c.Context] = true
+		}
+	}
+	if !branch.Protected {
+		return req, nil // no classic protection: nothing more to read
+	}
+	out, err = h.gh(ctx, "read required checks",
+		"api", "repos/"+h.project.Repo+"/branches/"+h.project.Base+"/protection/required_status_checks")
+	switch {
+	case err == nil:
+		var protection struct {
+			Contexts []string `json:"contexts"`
+		}
+		if jsonErr := json.Unmarshal([]byte(out), &protection); jsonErr != nil {
+			return req, &failure{phase: "read required checks", cause: "unparsable branch protection response"}
+		}
+		for _, n := range protection.Contexts {
+			req.required[n] = true
+		}
+	case strings.Contains(errString(err), "404"):
+		// The branch is protected but this credential cannot read which
+		// checks it requires: a classic requirement no check has yet
+		// reported cannot be enumerated here (see above).
+		req.unreadableProtection = true
+	default:
+		return req, err
+	}
+	return req, nil
 }
 
 // checkRequiredCI examines every rollup entry of a required job; a single
