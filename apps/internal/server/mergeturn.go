@@ -568,14 +568,6 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error 
 	// is inherited only when every #667 safety condition holds, and any
 	// doubt fails closed to a fresh approval.
 	needsApproval, inherited, inheritWhy := queueApprovalNeed(ctx, pr, slot, base, r.Head, reviewed, synthed)
-	switch {
-	case inherited != nil:
-		s.auditDelivery(pr, fresh, &d, "queue", attemptNoted, "沿用原人工批准：原批准候选 "+inherited.Head+
-			"（基线 "+inherited.Base+"，渠道 "+inherited.Source+"，操作者 "+inherited.Actor+"，请求 "+inherited.RequestID+
-			"），队列合成候选 "+r.Head+"（基线 "+base+"）受保护路径差异与原候选一致，免二次审批。")
-	case inheritWhy != "":
-		s.auditDelivery(pr, fresh, &d, "queue", attemptNoted, "不沿用原批准，需重新人工审批："+inheritWhy)
-	}
 	spec := ""
 	if d.Spec != "" && d.SpecDigest == slot.Digest {
 		spec = d.Spec
@@ -620,6 +612,18 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error 
 		// The synthesized head waits for a fresh approval outside the lane:
 		// a human gate never holds the position.
 		laneClear(&d)
+	}
+	// Record the inheritance decision only after the spec preconditions
+	// passed and with the synthesized delivery bound, so the audit record
+	// carries the exact synthesized candidate and round it was judged for.
+	switch {
+	case inherited != nil:
+		s.auditDelivery(pr, fresh, &d, "queue", attemptNoted, "沿用原人工批准：原批准候选 "+inherited.Head+
+			"（基线 "+inherited.Base+"）→ 队列合成候选 "+r.Head+"（基线 "+base+
+			"）；受保护路径差异与原候选一致，免二次审批；审批凭据 渠道 "+inherited.Source+
+			"，操作者 "+inherited.Actor+"，请求 "+inherited.RequestID+"。")
+	case inheritWhy != "":
+		s.auditDelivery(pr, fresh, &d, "queue", attemptNoted, "不沿用原批准，需重新人工审批："+inheritWhy)
 	}
 	slot.Stage, slot.Claim = lanePublish, ""
 	if err := d.save(ctx, pr, i.ID); err != nil {

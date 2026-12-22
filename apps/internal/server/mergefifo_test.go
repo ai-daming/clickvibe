@@ -365,7 +365,8 @@ func TestQueueManualApprovalYieldsLane(t *testing.T) {
 	// Approving the outdated first candidate is a normal queue entry (#664):
 	// the target moved past its baseline, so the candidate parks for a
 	// mechanical re-verification instead of surfacing an error.
-	if err := s.Act(ctx, p.Action{Action: "approve", Project: "alpha", Issue: "1", Head: r1.Head}); err != nil {
+	if err := s.Act(ctx, p.Action{Action: "approve", Project: "alpha", Issue: "1", Head: r1.Head,
+		Source: "web", Actor: "web:basic:alice", RequestID: "req-lane-667"}); err != nil {
 		t.Fatalf("approving the outdated candidate must enter the merge queue: %v", err)
 	}
 	if d := readDecisionOr(t, ctx, pr, "1"); d.Hold != "queue" || d.Lane == nil || d.Lane.Head != r1.Head {

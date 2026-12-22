@@ -26,7 +26,7 @@ func TestApprovalTraceCarriedIntoLaneSlot667(t *testing.T) {
 	// parks it for a mechanical re-verification (verifyNext=true).
 	advance(t, f, pr, "base0", "0")
 	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: "opaque", Head: r.Head,
-		Source: "feishu", Actor: "feishu:ou:alice", RequestID: "req-667", MessageID: "om_667"}); err != nil {
+		Source: "feishu", Actor: "feishu:ou:alice", RequestID: "om_667", MessageID: "om_667"}); err != nil {
 		t.Fatalf("approving into the queue must succeed: %v", err)
 	}
 	d := readDecisionOr(t, ctx, pr, "opaque")
@@ -38,7 +38,7 @@ func TestApprovalTraceCarriedIntoLaneSlot667(t *testing.T) {
 		t.Fatalf("the parked authorized candidate must carry its approval evidence: %+v", slot)
 	}
 	want := approvalTrace{Head: r.Head, Base: r.Review.Base,
-		Source: "feishu", Actor: "feishu:ou:alice", RequestID: "req-667", MessageID: "om_667"}
+		Source: "feishu", Actor: "feishu:ou:alice", RequestID: "om_667", MessageID: "om_667"}
 	if *slot.Approval != want {
 		t.Fatalf("the slot must carry the exact approval evidence: got %+v want %+v", *slot.Approval, want)
 	}

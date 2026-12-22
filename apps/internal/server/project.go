@@ -436,27 +436,58 @@ func (s *Server) checkDependencies(ctx context.Context, pr p.Project, refs []str
 }
 
 func protected(ctx context.Context, pr p.Project, base, head string) (bool, error) {
+	needs, _, err := approvalRequirement(ctx, pr, base, head)
+	return needs, err
+}
+
+// approvalRequirement judges whether the change from base to head falls
+// under a human-approval gate — the globally manual project rule, a
+// protected target branch, or a changed protected path. branchWide is true
+// when the gate covers the whole change (global manual or protected target
+// branch) rather than only the protected paths, so approval inheritance must
+// compare the whole tree delta there. Malformed protected patterns and
+// unreadable diffs are returned to the caller, never swallowed.
+func approvalRequirement(ctx context.Context, pr p.Project, base, head string) (needs, branchWide bool, err error) {
 	if pr.Manual {
-		return true, nil
+		return true, true, nil
 	}
 	for _, v := range pr.ProtectedBranches {
-		if ok, e := filepath.Match(v, pr.Base); e != nil || ok {
-			return ok, e
+		if _, e := filepath.Match(v, ""); e != nil {
+			return true, true, e
+		}
+	}
+	for _, v := range pr.ProtectedBranches {
+		if ok, _ := filepath.Match(v, pr.Base); ok {
+			return true, true, nil
 		}
 	}
 	if len(pr.ProtectedPaths) == 0 {
-		return false, nil
+		return false, false, nil
+	}
+	if e := validateProtectedPaths(pr); e != nil {
+		return true, false, e
 	}
 	paths, e := git(ctx, pr.Path, nil, "diff", "--no-renames", "--name-only", "-z", base, head, "--")
 	if e != nil {
-		return false, e
+		return true, false, e
 	}
 	for _, name := range strings.Split(paths, "\x00") {
 		if hit, e := protectedPathHit(pr, name); e != nil || hit {
-			return true, e
+			return true, false, e
 		}
 	}
-	return false, nil
+	return false, false, nil
+}
+
+// validateProtectedPaths rejects malformed protected-path patterns before
+// any comparison can swallow them as a non-match.
+func validateProtectedPaths(pr p.Project) error {
+	for _, v := range pr.ProtectedPaths {
+		if _, e := filepath.Match(v, ""); e != nil {
+			return e
+		}
+	}
+	return nil
 }
 
 // protectedPathHit reports whether one changed path hits a protected-path
