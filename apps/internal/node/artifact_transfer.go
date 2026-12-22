@@ -1,0 +1,238 @@
+package node
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
+)
+
+const (
+	pendingArtifactSuffix = ".artifact"
+	artifactUploaded      = "uploaded"
+)
+
+func pendingEntry(name string) bool {
+	return strings.HasPrefix(name, "pending-") && (strings.HasSuffix(name, ".json") || strings.HasSuffix(name, pendingArtifactSuffix))
+}
+
+func (c *Client) ArchiveArtifact(ctx context.Context, ev p.Event, src io.Reader, known string) (string, error) {
+	c.logs.Lock()
+	defer c.logs.Unlock()
+	if ev.Session == "" {
+		ev.Session = p.RunSession(c.key)
+	}
+	digest, err := spoolArtifact(ctx, c.dir, ev, src, known)
+	if err == nil && digest != known {
+		err = c.tryLogs(ctx)
+	}
+	return digest, c.localFailure(err)
+}
+
+func (c *Client) localFailure(err error) error {
+	if err == nil || errors.Is(err, ErrRevoked) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	var response *serverFailure
+	if errors.As(err, &response) {
+		// Preserve LogValue, which deliberately keeps only the status.
+		return response
+	}
+	msg := err.Error()
+	if c.dir != "" {
+		msg = strings.ReplaceAll(msg, c.dir, "[runtime]")
+	}
+	if validClaimName(c.key) {
+		msg = strings.ReplaceAll(msg, c.key, "[redacted]")
+	}
+	return errors.New(cleanFailure(msg, c.token))
+}
+
+// A publish enters the queue in one rename. Recovery can only see the
+// event and its complete payload together, even after a process kill.
+func spoolArtifact(ctx context.Context, dir string, ev p.Event, src io.Reader, known string) (string, error) {
+	if ev.ID == "" || (ev.Kind != "artifact" && ev.Kind != p.OriginalKind) {
+		return "", errors.New("invalid artifact event")
+	}
+	lock, tmp, err := tempwrite.Create(dir, tempwrite.DirPrefix)
+	if err != nil {
+		return "", err
+	}
+	defer func() { tempwrite.Note(tempwrite.Finish(lock, tmp)) }()
+	entry := filepath.Join(tmp, tempwrite.PayloadName)
+	if err := os.Mkdir(entry, 0700); err != nil {
+		return "", err
+	}
+	f, err := os.OpenFile(filepath.Join(entry, "content"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(ctxReader{ctx, src}, p.MaxArtifactBytes+1))
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return "", err
+	}
+	if n > p.MaxArtifactBytes || (n == 0 && ev.Kind == p.OriginalKind) {
+		return "", errors.New("artifact outside size bounds")
+	}
+	digest := fmt.Sprintf("%x", h.Sum(nil))
+	if digest == known {
+		return digest, nil
+	}
+	ev.To = digest
+	if ev.Kind == p.OriginalKind {
+		ev.Text = p.OriginalRel(digest)
+	}
+	if ev.Time == "" {
+		ev.Time = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	if err := store(filepath.Join(entry, "event.json"), ev); err != nil {
+		return "", err
+	}
+	// The temporary name contributes uniqueness even if the wall clock moves.
+	pending := fmt.Sprintf("pending-%020d-%s%s", time.Now().UnixNano(), filepath.Base(tmp), pendingArtifactSuffix)
+	return digest, os.Rename(entry, filepath.Join(dir, pending))
+}
+
+type transferRetry struct{ error }
+
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r ctxReader) Read(b []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(b)
+}
+
+func (c *Client) uploadArtifact(ctx context.Context, ev p.Event, entry string, wait bool) error {
+	receipt := filepath.Join(entry, artifactUploaded)
+	if fi, err := os.Lstat(receipt); err == nil {
+		if fi.Mode().IsRegular() && fi.Size() == 0 {
+			return nil
+		}
+		return errors.New("invalid pending upload receipt")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	q := url.Values{"kind": {ev.Kind}, "digest": {ev.To}, "event": {ev.ID}, "path": {ev.Text}}
+	if err := c.transferArtifact(ctx, http.MethodPut, q, filepath.Join(entry, "content"), nil, wait); err != nil {
+		return err
+	}
+	return tempwrite.Save(receipt, entry, 0600, func(io.Writer) error { return nil })
+}
+
+func (c *Client) FetchArtifact(ctx context.Context, kind, digest string, dst io.Writer) error {
+	return c.transferArtifact(ctx, http.MethodGet, url.Values{"kind": {kind}, "digest": {digest}}, "", dst, false)
+}
+
+func (c *Client) transferArtifact(ctx context.Context, method string, q url.Values, path string, dst io.Writer, wait bool) error {
+	if !p.ArtifactDigest(q.Get("digest")) {
+		return errors.New("invalid artifact digest")
+	}
+	ctx, cancel := context.WithTimeout(ctx, p.ArtifactTimeout)
+	defer cancel()
+	renewed := false
+	for delay := 100 * time.Millisecond; ; delay = min(delay*2, time.Second) {
+		err := c.artifactOnce(ctx, method, q, path, dst)
+		if errors.Is(err, errLeaseExpired) && !renewed {
+			if err := c.tick(ctx); err != nil {
+				return err
+			}
+			renewed = true
+			continue
+		}
+		var retry transferRetry
+		if !wait || !errors.As(err, &retry) {
+			return c.localFailure(err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+
+}
+
+func (c *Client) artifactOnce(ctx context.Context, method string, q url.Values, path string, dst io.Writer) error {
+	var body io.Reader
+	var size int64
+	if path != "" {
+		f, st, err := openLocalArtifact(path)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		body, size = f, st.Size()
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.server+"/api/v1/exec/artifact?"+q.Encode(), body)
+	if err != nil {
+		return errors.New("create artifact request")
+	}
+	req.ContentLength = size
+	if method == http.MethodPut {
+		req.Header.Set("Content-Type", "application/octet-stream")
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("X-ClickVibe-Claim", c.key)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		// url.Error includes the whole request URL, including the artifact name.
+		return transferRetry{fmt.Errorf("artifact transfer: %w", errors.Unwrap(err))}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusConflict {
+		if resp.Header.Get("X-ClickVibe-Lease-Expired") == "1" {
+			return errLeaseExpired
+		}
+		return ErrRevoked
+	}
+	if resp.StatusCode != http.StatusOK {
+		err := fmt.Errorf("artifact transfer: HTTP %d", resp.StatusCode)
+		if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout {
+			return transferRetry{err}
+		}
+		return err
+	}
+	if dst == nil {
+		return nil
+	}
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(dst, h), io.LimitReader(resp.Body, p.MaxArtifactBytes+1))
+	if err != nil {
+		return err
+	}
+	if n > p.MaxArtifactBytes || fmt.Sprintf("%x", h.Sum(nil)) != q.Get("digest") {
+		return errors.New("downloaded artifact failed size or digest verification")
+	}
+	return nil
+}
+
+func removePendingArtifact(dir, path string) error {
+	lock, tmp, err := tempwrite.Create(dir, tempwrite.DirPrefix)
+	if err != nil {
+		return err
+	}
+	defer func() { tempwrite.Note(tempwrite.Finish(lock, tmp)) }()
+	return os.Rename(path, filepath.Join(tmp, tempwrite.PayloadName))
+}

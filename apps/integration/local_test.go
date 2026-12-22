@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -181,7 +183,8 @@ fi
 case "$input" in
  *'Agent: one'*)
    curl -fsS --noproxy '*' -X POST "$TEST_UPSTREAM"
-   echo complete > feature.txt ;;
+   echo complete > feature.txt
+   printf "worker evidence" > "$CV_ARTIFACT_DIR/report.txt" ;;
  *'Agent: two'*) echo docs > docs.txt ;;
  *) exit 21 ;;
 esac
@@ -208,8 +211,32 @@ echo 'I finished this turn.'
 		t.Fatal(e)
 	}
 	actors := map[string]bool{}
+	kinds := map[string]bool{}
+	var report string
 	for _, v := range logs {
 		actors[v.Role] = true
+		kinds[v.Kind] = true
+		if v.Kind == "artifact" && v.Text == "report.txt" {
+			report = v.To
+		}
+	}
+	if report == "" || !kinds[p.OriginalKind] || !kinds[p.TeamDiagnosticKind] {
+		t.Fatalf("HTTP archive missing worker report, original or exit diagnostic: %v", kinds)
+	}
+	q := url.Values{"project": {pr.Name}, "issue": {i.ID}, "digest": {report}}
+	req, e := http.NewRequestWithContext(ctx, http.MethodGet, httpd.URL+"/api/logs/artifact?"+q.Encode(), nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	req.SetBasicAuth("admin", "test")
+	resp, e := http.DefaultClient.Do(req)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer resp.Body.Close()
+	content, e := io.ReadAll(resp.Body)
+	if e != nil || resp.StatusCode != http.StatusOK || string(content) != "worker evidence" {
+		t.Fatalf("console artifact: HTTP %d, %q, %v", resp.StatusCode, content, e)
 	}
 	for _, role := range []string{"lead", "worker", "reviewer"} {
 		if !actors[role] {

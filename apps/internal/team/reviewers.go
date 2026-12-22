@@ -257,7 +257,7 @@ func reviewerBrief(brief string, s reviewerSlot, object, objectDigest string) st
 	var b strings.Builder
 	b.WriteString(strings.TrimSpace(brief))
 	if object != "" {
-		fmt.Fprintf(&b, "\n\nReview object: %s (content digest %s). The program binds the archived content digest; state every formal decision through the object argument so the record binds the exact content. Read the material through cv_team: pass the member that published it with the artifact name, and page through it with the returned offset.", object, short(objectDigest))
+		fmt.Fprintf(&b, "\n\nReview object: %s (content digest %s). The program binds the archived content digest; state every formal decision through the object argument so the record binds the exact content. Read the material through cv_team: pass the artifact name and page through it with the returned offset.", object, objectDigest)
 	}
 	if s.scope != "" {
 		fmt.Fprintf(&b, "\n\nScope assigned by the Lead: %s", s.scope)

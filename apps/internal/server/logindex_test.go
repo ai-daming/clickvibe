@@ -473,7 +473,7 @@ func TestIdx639IncompleteDiagnosticsAndOriginalLocator(t *testing.T) {
 	claim := j.Claim
 	base := time.Date(2025, 7, 1, 8, 0, 0, 0, time.UTC)
 	data := strings.Repeat("streamed original bytes ", 5000)
-	origDigest := stageCompressedOriginal(t, j.ArtifactDir, data, 64<<10)
+	origDigest := stageCompressedOriginal(t, s.artifactDir(j.Project.Name, j.Issue.ID), data, 64<<10)
 	artDigest := putArtifact(t, s, project, issue, "delivery/report.txt", "artifact bytes")
 	for i, id := range []string{"orig-a", "orig-b"} {
 		idx639Log(t, s, claim, p.Event{ID: id, Kind: p.OriginalKind, To: origDigest, Text: p.OriginalRel(origDigest),

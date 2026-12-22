@@ -231,8 +231,9 @@ type team struct {
 	unrecorded bool              // a conclusion this claim made failed to reach the Server
 	evSeq      int
 	logErr     error
-	originals  map[string]string // digests of beyond-limit model originals this team already logged -> event ID
-	launch     LaunchJournal     // per-CLI-launch journal; attached to every run, capture has no switch (#705)
+	originalMu sync.Mutex
+	originals  map[string]bool // digests of beyond-limit model originals this team already spooled
+	launch     LaunchJournal   // per-CLI-launch journal; attached to every run, capture has no switch (#705)
 
 	wctx   context.Context
 	cancel context.CancelFunc

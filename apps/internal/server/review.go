@@ -203,7 +203,7 @@ func (s *Server) recordRound(ctx context.Context, key string, r p.Review) error 
 		// stated digest must name content in this claim's artifact archive
 		// and hash to it. A fabricated, foreign or corrupted digest is a
 		// diagnosable refusal — nothing enters the history.
-		if err := verifyArchivedObject(j.ArtifactDir, r.Object, r.ObjectDigest); err != nil {
+		if err := verifyArchivedObject(s.artifactDir(j.Project.Name, j.Issue.ID), r.Object, r.ObjectDigest); err != nil {
 			return err
 		}
 	}

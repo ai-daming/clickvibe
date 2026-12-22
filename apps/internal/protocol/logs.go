@@ -499,7 +499,7 @@ func LogArtifactURL(project, issue, digest string) string {
 }
 
 func logAttachmentOf(e Event) (LogAttachment, bool) {
-	if (e.Kind != "artifact" && e.Kind != OriginalKind) || e.To == "" || !artifactShape(e.To) {
+	if (e.Kind != "artifact" && e.Kind != OriginalKind) || e.To == "" || !ArtifactDigest(e.To) {
 		return LogAttachment{}, false
 	}
 	return LogAttachment{

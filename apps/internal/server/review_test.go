@@ -530,10 +530,10 @@ func TestRecordRoundFindingRefContracts(t *testing.T) {
 	digest := fmt.Sprintf("%x", sum)
 	writeArchive := func(name string, data []byte) {
 		t.Helper()
-		if err := os.MkdirAll(j.ArtifactDir, 0o700); err != nil {
+		if err := os.MkdirAll(s.artifactDir(j.Project.Name, j.Issue.ID), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(j.ArtifactDir, name), data, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(s.artifactDir(j.Project.Name, j.Issue.ID), name), data, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -558,7 +558,7 @@ func TestRecordRoundFindingRefContracts(t *testing.T) {
 	if w := execCall(t, s, "review", j.Claim, object(digest)); w.Code != 422 {
 		t.Fatalf("a corrupt archive entry must be refused: %d %s", w.Code, w.Body.String())
 	}
-	if err := os.Remove(filepath.Join(j.ArtifactDir, digest)); err != nil {
+	if err := os.Remove(filepath.Join(s.artifactDir(j.Project.Name, j.Issue.ID), digest)); err != nil {
 		t.Fatal(err)
 	}
 	if w := execCall(t, s, "review", j.Claim, object(digest)); w.Code != 422 {
@@ -813,10 +813,10 @@ func TestFinishDeliveryRecomputeWithKinds(t *testing.T) {
 		content := []byte("the design: one queue, at-least-once delivery\n")
 		sum := sha256.Sum256(content)
 		od := fmt.Sprintf("%x", sum)
-		if err := os.MkdirAll(j.ArtifactDir, 0o700); err != nil {
+		if err := os.MkdirAll(s.artifactDir(j.Project.Name, j.Issue.ID), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(j.ArtifactDir, od), content, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(s.artifactDir(j.Project.Name, j.Issue.ID), od), content, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		peer := p.ReviewAssignment{Member: "peer", Reviewer: "peerdef", Guidance: "gv", Kind: p.KindConsult}
@@ -1044,10 +1044,10 @@ func TestRecordRoundInvitationObjectBatchBinding(t *testing.T) {
 	content := []byte("the design: one queue, at-least-once delivery\n")
 	sum := sha256.Sum256(content)
 	od := fmt.Sprintf("%x", sum)
-	if err := os.MkdirAll(j.ArtifactDir, 0o700); err != nil {
+	if err := os.MkdirAll(s.artifactDir(j.Project.Name, j.Issue.ID), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(j.ArtifactDir, od), content, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(s.artifactDir(j.Project.Name, j.Issue.ID), od), content, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// The review adopts the mid-run edit, so the invitation binds the
