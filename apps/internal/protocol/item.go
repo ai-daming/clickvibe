@@ -48,7 +48,14 @@ func (it Item) description() string {
 		msg = "已通过独立审查，正在合并队列中等待按序合入。"
 	case "blocked":
 		if it.WaitKind == "checks" {
-			msg = "正在等待 CI 检查完成，通过后自动合入，无需人工介入。"
+			// The persisted wait line in Detail is the single authoritative
+			// rendering of a hosted-CI wait — count, absolute next check and
+			// cause. The sentence here is only the fallback for a Detail-less
+			// item, never a second copy beside the wait line.
+			msg = ""
+			if strings.TrimSpace(Diagnostic(it.Detail)) == "" {
+				msg = "正在等待 CI 检查完成，通过后自动合入，无需人工介入。"
+			}
 		} else {
 			msg = "当前受阻。"
 		}

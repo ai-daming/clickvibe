@@ -99,6 +99,18 @@ func isMergeStateRefusal(err error) bool {
 	return errors.As(err, &named) && named.CIJob() == "merge state"
 }
 
+// mergeRefusalText renders the repository's own merge-state refusal — a
+// draft PR, a conflict — as the user-facing Chinese cause with its action.
+// The English verdict stays visible in the parenthesised diagnosis and the
+// audit trail; a refusal the gate does not type keeps the raw cause.
+func mergeRefusalText(err error) string {
+	var txt interface{ CIRefusalText() string }
+	if errors.As(err, &txt) {
+		return txt.CIRefusalText()
+	}
+	return "请检查 PR 状态"
+}
+
 // returnCIFailed charges one independent CI-fix round for the failed
 // hosted checks and either returns the round to the Lead with the bound
 // diagnosis or, at the independent cap, pauses the issue for a human while

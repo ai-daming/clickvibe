@@ -577,6 +577,19 @@ test('Team 标题与空/缺失/合法/非法快照：标题可选、空态提示
   }
 });
 
+test('阻塞态原因行：CI 正常等待与外部故障等待的真实 detail 都原样呈现，不用占位语', () => {
+  const s = makeSandbox();
+  const ci = '正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 2 次，将于 2026-12-22 09:50:03 自动复检）：必需检查 “apps” 尚未上报或仍在运行';
+  const fault = '外部服务暂时不可用，自动退避等待（第 3 次，将于 2026-12-22 10:20:20 自动重试，无需人工介入）：gh: HTTP 429: rate limit exceeded';
+  for (const [detail, marker] of [[ci, '自动复检'], [fault, '自动重试']]) {
+    const line = s.window.CV.stallLine({ status: 'blocked', detail });
+    assert.ok(line && line.includes(marker) && line.includes('第 '), 'blocked card must show the persisted wait line: ' + line);
+  }
+  assert.strictEqual(s.window.CV.stallLine({ status: 'blocked', detail: ci.slice(0, 100) + ' '.repeat(80) + ci.slice(100) }),
+    s.window.CV.stallLine({ status: 'blocked', detail: ci.replace(/\s+/g, ' ') }),
+    'whitespace in the wait line collapses for one console line');
+});
+
 (async () => {
   let failed = 0;
   for (const [name, fn] of tests) {
