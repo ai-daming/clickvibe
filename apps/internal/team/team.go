@@ -232,8 +232,7 @@ type team struct {
 	evSeq      int
 	logErr     error
 	originals  map[string]string // digests of beyond-limit model originals this team already logged -> event ID
-	launch     LaunchJournal     // per-CLI-launch journal; attached by default, nil only via WithLaunchJournal(nil)
-	launchSet  bool              // WithLaunchJournal was applied, even with a nil journal
+	launch     LaunchJournal     // per-CLI-launch journal; attached to every run, capture has no switch (#705)
 
 	wctx   context.Context
 	cancel context.CancelFunc
@@ -269,22 +268,18 @@ type team struct {
 }
 
 // RunOption adjusts one Run's process-local wiring without changing the
-// job's serializable facts.
+// job's serializable facts. Production defines no option that replaces or
+// disables launch capture (#705); the only option is the test-only journal
+// injection in launch_test.go.
 type RunOption func(*team)
 
-// WithLaunchJournal attaches the per-CLI-launch journal to the run. A nil
-// journal opts the run out of launch capture entirely (tests and callers
-// that only exercise non-CLI paths); without this option Run attaches the
-// production durable journal by default.
-func WithLaunchJournal(j LaunchJournal) RunOption {
-	return func(t *team) { t.launch = j; t.launchSet = true }
-}
-
-// attachLaunchJournal is the production default wiring (#637): the durable
-// launch journal is attached to every run whose caller did not opt out, so
+// attachLaunchJournal is the production default wiring (#637/#705): the
+// durable launch journal is attached to every run — capture has no switch,
+// there is no production replacement path and no caller can opt out — so
 // native CLI sessions and raw launch fragments reach the permanent original
 // store without node-level configuration. Recovery of a previous crash's
-// open spools runs here, strictly before this run's first launch.
+// open spools runs here, strictly before this run's first launch. Tests
+// inject an observing journal through the test-only option in launch_test.go.
 func attachLaunchJournal(t *team) {
 	t.launch = newDurableJournal(t)
 }
@@ -335,12 +330,14 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			opt(t)
 		}
 	}
-	// Production default wiring (#637): unless a caller opted out with
-	// WithLaunchJournal(nil), every run attaches the durable launch journal
-	// so the native CLI sessions and raw launch fragments reach the
-	// permanent original store. Recovery of a previous crash's open spools
-	// runs here, strictly before this run's first launch.
-	if !t.launchSet {
+	// Production default wiring (#637, #705): every run attaches the durable
+	// launch journal. Capture has no switch and production offers no
+	// replacement path; only the test-only injection in launch_test.go may
+	// pre-attach an observing journal. The native CLI sessions and raw launch
+	// fragments reach the permanent original store without node-level
+	// configuration. Recovery of a previous crash's open spools runs here,
+	// strictly before this run's first launch.
+	if t.launch == nil {
 		attachLaunchJournal(t)
 	}
 	// Freeze the unattended-run hard-stop thresholds once for this run: the
