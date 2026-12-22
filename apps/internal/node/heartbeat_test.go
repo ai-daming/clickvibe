@@ -151,9 +151,8 @@ func TestHeartbeatFollowsTheContractUnderVirtualTime(t *testing.T) {
 	})
 }
 
-// A full runner — an inherited team lock — beats immediately and claims
-// nothing.
-func TestServeFullRunnerBeatsAndClaimsNothing(t *testing.T) {
+// A full runner beats immediately and still polls the queue.
+func TestServeFullRunnerBeatsAndPollsOnlyQueue(t *testing.T) {
 	cfg := beatConfig(1, 1)
 	cfg.Runtime = t.TempDir()
 	held, e := Lock(teamPath(cfg, p.Job{Project: p.Project{Name: "demo"}, Issue: p.Issue{ID: "1"}, Claim: "held"}))
@@ -162,12 +161,18 @@ func TestServeFullRunnerBeatsAndClaimsNothing(t *testing.T) {
 	}
 	defer held.Close()
 	var claims atomic.Int32
+	queue := make(chan struct{}, 4)
 	beats := make(chan struct{}, 4)
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/v1/exec/claim", func(w http.ResponseWriter, r *http.Request) { readBody(r); claims.Add(1); w.WriteHeader(204) })
+	mux.HandleFunc("/api/v1/exec/claim/queue", func(w http.ResponseWriter, r *http.Request) { readBody(r); queue <- struct{}{}; w.WriteHeader(204) })
+	for _, path := range []string{"/api/v1/exec/claim", "/api/v1/exec/claim/work"} {
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) { readBody(r); claims.Add(1); w.WriteHeader(204) })
+	}
 	mux.HandleFunc("/api/v1/exec/heartbeat", func(w http.ResponseWriter, r *http.Request) { readBody(r); beats <- struct{}{}; w.Write([]byte("{}")) })
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
+	srv := httptest.NewTestServer(t, mux)
+	previous := http.DefaultTransport
+	http.DefaultTransport = srv.Client().Transport
+	defer func() { http.DefaultTransport = previous }()
 	cfg.Server = srv.URL
 	cancel, serveErr := serveNode(t, cfg)
 	defer cancel()
@@ -176,8 +181,13 @@ func TestServeFullRunnerBeatsAndClaimsNothing(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("no first heartbeat from a full runner")
 	}
+	select {
+	case <-queue:
+	case <-time.After(3 * time.Second):
+		t.Fatal("full runner did not poll the queue")
+	}
 	if n := claims.Load(); n != 0 {
-		t.Fatalf("a full runner claimed %d times", n)
+		t.Fatalf("a full runner requested team work %d times", n)
 	}
 	stopServe(t, cancel, serveErr)
 }
