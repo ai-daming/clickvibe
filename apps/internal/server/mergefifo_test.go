@@ -76,6 +76,15 @@ func (h *fifoHost) Create(_ context.Context, title, body, id string) (p.Issue, e
 	h.issues = append(h.issues, i)
 	return i, nil
 }
+
+func (h *fifoHost) FindCreate(_ context.Context, requestID string) (p.Issue, bool, error) {
+	for _, i := range h.issues {
+		if i.ID == requestID {
+			return i, true, nil
+		}
+	}
+	return p.Issue{}, false, nil
+}
 func (h *fifoHost) Base(context.Context) (string, error) { return h.base, nil }
 func (h *fifoHost) Comments(_ context.Context, id string) ([]p.Comment, error) {
 	return h.comments[id], nil

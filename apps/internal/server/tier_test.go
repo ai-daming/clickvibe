@@ -643,6 +643,9 @@ func (nopHost) Comment(context.Context, string, p.Comment) error      { return n
 func (nopHost) Create(context.Context, string, string, string) (p.Issue, error) {
 	return p.Issue{}, nil
 }
+func (nopHost) FindCreate(context.Context, string) (p.Issue, bool, error) {
+	return p.Issue{}, false, nil
+}
 func (nopHost) Publish(context.Context, p.Issue, string, string, string, string) (p.PR, error) {
 	return p.PR{}, nil
 }
