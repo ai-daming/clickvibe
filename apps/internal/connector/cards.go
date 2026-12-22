@@ -143,6 +143,7 @@ func (h *feishuHub) sendActions(ctx context.Context, root, key string, item prot
 		}
 		h.audit(f)
 	} else {
+		h.saveActionCard(conv.ID, id, key)
 		h.audit(f)
 	}
 	if err != nil && marked && !fsOutcomeUnknown(err) {
@@ -153,6 +154,23 @@ func (h *feishuHub) sendActions(ctx context.Context, root, key string, item prot
 		h.rollbackAttentionSnapshot(conv.ID, rolled)
 	}
 	return err
+}
+
+// saveActionCard records the just-echoed action-card message id on the
+// bound conversation so a later Web Console action can fold that exact card
+// generation. The in-memory value is kept even when the persist fails: the
+// process can still patch the card it just sent.
+func (h *feishuHub) saveActionCard(convID, msgID, key string) {
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	c := h.eng.st.st.Convs[convID]
+	if c == nil {
+		return
+	}
+	c.ActionCardID, c.ActionCardKey = msgID, key
+	if err := h.eng.st.save(); err != nil {
+		h.logf("intake: feishu 操作卡消息号未持久化: %s", errMessage(err, h.secrets))
+	}
 }
 
 // cardConvLocked returns the original (non-reused) feishu conversation bound
