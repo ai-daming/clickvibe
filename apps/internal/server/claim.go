@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"iter"
-	"os"
-	"path/filepath"
 	"slices"
 	"time"
 
@@ -50,38 +48,52 @@ func (s *Server) claim(ctx context.Context, op string) (job p.Job, err error) {
 	if laneTurn || op != p.ClaimAny {
 		passes = []string{op}
 	}
-	for _, pass := range passes {
-		for offset := range names {
-			if err := ctx.Err(); err != nil {
-				return p.Job{}, err
-			}
-			idx := (start + offset) % len(names)
-			n := names[idx]
-			lk := s.pl(n)
-			if !lk.TryLock() {
-				continue
-			}
-			var j p.Job
-			var e error
-			if pass != p.ClaimWork {
-				j, e = s.queueTurn(ctx, s.projects[n], op == p.ClaimQueue)
-			}
-			if pass != p.ClaimQueue && j.Claim == "" {
-				var workErr error
-				j, workErr = s.claimProject(ctx, s.projects[n])
-				e = errors.Join(e, workErr)
-			}
-			lk.Unlock()
-			if j.Claim != "" {
-				// An unrelated recovery error must never swallow an admitted lease.
-				s.cursorMu.Lock()
-				s.cursor = (idx + 1) % len(names)
-				s.laneTurn = j.Queue != nil
-				s.cursorMu.Unlock()
-				return j, nil
-			}
-			if e != nil {
-				failures = errors.Join(failures, e)
+	// Search the normal tier across the pool before taking any expired lease.
+	fallback := map[string]bool{}
+	resolved := map[string]map[string]bool{}
+	for _, expiredOnly := range []bool{false, true} {
+		for _, pass := range passes {
+			for offset := range names {
+				if err := ctx.Err(); err != nil {
+					return p.Job{}, err
+				}
+				idx := (start + offset) % len(names)
+				n := names[idx]
+				if expiredOnly && !fallback[n] {
+					continue
+				}
+				lk := s.pl(n)
+				if !lk.TryLock() {
+					continue
+				}
+				var j p.Job
+				var e error
+				if pass != p.ClaimWork {
+					j, e = s.queueTurn(ctx, s.projects[n], op == p.ClaimQueue, expiredOnly)
+				}
+				if pass != p.ClaimQueue && j.Claim == "" {
+					var workErr error
+					if resolved[n] == nil {
+						resolved[n] = map[string]bool{}
+					}
+					j, workErr = s.claimProject(ctx, s.projects[n], resolved[n], expiredOnly)
+					e = errors.Join(e, workErr)
+				}
+				if !expiredOnly && j.Claim == "" {
+					fallback[n] = len(s.expiredLeases(n)) != 0
+				}
+				lk.Unlock()
+				if j.Claim != "" {
+					// An unrelated recovery error must never swallow an admitted lease.
+					s.cursorMu.Lock()
+					s.cursor = (idx + 1) % len(names)
+					s.laneTurn = j.Queue != nil
+					s.cursorMu.Unlock()
+					return j, nil
+				}
+				if e != nil {
+					failures = errors.Join(failures, e)
+				}
 			}
 		}
 	}
@@ -95,7 +107,7 @@ func (s *Server) resolveHead(ctx context.Context, pr p.Project, head laneRef) (b
 	if d.Hold == "paused" || d.Hold == "cancelled" || waiting(d, s.now()) {
 		return false, nil
 	}
-	if waitSpent(d, s.now()) {
+	if explicitWaitSpent(d, s.now()) {
 		return false, s.pauseWait(ctx, pr, p.Issue{ID: head.id}, d, d.Wait)
 	}
 	fresh, err := s.hosts[pr.Name].Get(ctx, head.id)
@@ -115,22 +127,38 @@ func (s *Server) resolveHead(ctx context.Context, pr p.Project, head laneRef) (b
 // nor re-claims again in the same pass: a check failure or an issue edit
 // returned its round to the Lead, and the next claim hands it out fresh.
 // Caller holds the project lock.
-func (s *Server) claimProject(ctx context.Context, pr p.Project) (p.Job, error) {
+func (s *Server) claimProject(ctx context.Context, pr p.Project, resolved map[string]bool, expiredOnly bool) (p.Job, error) {
 	var failures error
 	h := s.hosts[pr.Name]
-	resolved := map[string]bool{}
-	lane, err := s.laneScan(ctx, pr)
-	if err != nil {
-		return p.Job{}, err
+	parked := s.expiredLeases(pr.Name)
+	if expiredOnly && len(parked) == 0 {
+		return p.Job{}, nil
 	}
-	if len(lane) > 0 && lane[0].d.Delivery != nil {
-		resolved[lane[0].id], failures = s.resolveHead(ctx, pr, lane[0])
+	if !expiredOnly {
+		lane, err := s.laneScan(ctx, pr)
+		if err != nil {
+			return p.Job{}, err
+		}
+		if len(lane) > 0 && lane[0].d.Delivery != nil {
+			resolved[lane[0].id], failures = s.resolveHead(ctx, pr, lane[0])
+		}
 	}
 	records, err := scanDecisions(ctx, pr, "claim and delivery receipts")
 	if err != nil {
 		return p.Job{}, errors.Join(failures, err)
 	}
-	job, listErr := s.selectClaim(ctx, pr, records, resolved, &failures)
+	if !expiredOnly {
+		failures = errors.Join(failures, s.cleanIneligibleLeases(ctx, pr, records, parked))
+	}
+	job, listErr := s.selectClaim(ctx, pr, records, resolved, &failures, parked, expiredOnly)
+	if expiredOnly {
+		if job.Claim != "" {
+			if err := s.admitClaim(ctx, job); err != nil {
+				return p.Job{}, errors.Join(failures, err)
+			}
+		}
+		return job, errors.Join(failures, listErr)
+	}
 	if err := ctx.Err(); err != nil {
 		return p.Job{}, err
 	}
@@ -152,7 +180,7 @@ func (s *Server) claimProject(ctx context.Context, pr p.Project) (p.Job, error) 
 		if waiting(&r.d, s.now()) {
 			continue
 		}
-		if waitSpent(&r.d, s.now()) {
+		if explicitWaitSpent(&r.d, s.now()) {
 			if werr := s.pauseWait(ctx, pr, p.Issue{ID: r.id}, &r.d, r.d.Wait); werr != nil {
 				failures = errors.Join(failures, werr)
 			}
@@ -205,7 +233,7 @@ func claimPages(ctx context.Context, h p.Host, at time.Time, records map[string]
 
 // selectClaim runs under the project lock. The batch index is current for
 // the pass: each issue is visited at most once, even across page boundaries.
-func (s *Server) selectClaim(ctx context.Context, pr p.Project, records map[string]decision, resolved map[string]bool, failures *error) (p.Job, error) {
+func (s *Server) selectClaim(ctx context.Context, pr p.Project, records map[string]decision, resolved map[string]bool, failures *error, parked map[string]string, expiredOnly bool) (p.Job, error) {
 	h := s.hosts[pr.Name]
 	at := s.pl(pr.Name).enrolledAt()
 	open := map[string]bool{}
@@ -227,28 +255,37 @@ func (s *Server) selectClaim(ctx context.Context, pr p.Project, records map[stri
 			if resolved[i.ID] {
 				continue
 			}
-			resolved[i.ID] = true
 			d := records[decisionRef(i.ID)]
+			if expiredOnly && parked[i.ID] == "" {
+				continue
+			}
 			if d.revision == "" && historical(i, at) {
 				continue
 			}
 			if d.Hold != "" || (d.Delivery != nil && d.Delivery.Pending != "") {
-				if d.Delivery != nil && (d.Delivery.Pending != "" || d.Hold == "approval" || d.Wait != nil || d.FinishNotice != "") {
+				if !expiredOnly && d.Delivery != nil && (d.Delivery.Pending != "" || d.Hold == "approval" || d.Wait != nil || d.FinishNotice != "") {
+					resolved[i.ID] = true
 					s.resolvePending(ctx, pr, i, &d, failures)
 				}
 				continue
 			}
-			if !admits(pr, i) || s.owner(pr.Name, i.ID) != "" || waiting(&d, s.now()) {
+			if (parked[i.ID] != "") != expiredOnly {
 				continue
 			}
-			if waitSpent(&d, s.now()) {
+			resolved[i.ID] = true
+			if !admits(pr, i) || s.issueLeaseKey(pr.Name, i.ID) != parked[i.ID] || waiting(&d, s.now()) {
+				continue
+			}
+			if explicitWaitSpent(&d, s.now()) {
 				if err := s.pauseWait(ctx, pr, i, &d, d.Wait); err != nil {
 					*failures = errors.Join(*failures, err)
+				} else {
+					*failures = errors.Join(*failures, s.dropLease(parked[i.ID]))
 				}
 				continue
 			}
 			s.clearWait(pr.Name, i.ID)
-			job, err := s.claimCandidate(ctx, pr, i, d, open, at)
+			job, err := s.claimCandidate(ctx, pr, i, d, open, at, parked[i.ID])
 			if ctx.Err() != nil {
 				return p.Job{}, ctx.Err()
 			}
@@ -279,7 +316,7 @@ func (s *Server) selectClaim(ctx context.Context, pr p.Project, records map[stri
 	return p.Job{}, nil
 }
 
-func (s *Server) claimCandidate(ctx context.Context, pr p.Project, i p.Issue, d decision, open map[string]bool, at time.Time) (p.Job, error) {
+func (s *Server) claimCandidate(ctx context.Context, pr p.Project, i p.Issue, d decision, open map[string]bool, at time.Time, expiredKey string) (p.Job, error) {
 	// Defer a non-prefetched native read until the fresh check. A listed
 	// blocker, on the other hand, rules the row out without any remote call.
 	if i.OpenBlockers != nil {
@@ -295,7 +332,13 @@ func (s *Server) claimCandidate(ctx context.Context, pr p.Project, i p.Issue, d 
 	if err != nil {
 		return p.Job{}, err
 	}
-	if fresh.ID != i.ID || !admits(pr, fresh) || (d.revision == "" && historical(fresh, at)) {
+	if fresh.ID != i.ID {
+		return p.Job{}, nil
+	}
+	if !admits(pr, fresh) {
+		return p.Job{}, s.dropLease(expiredKey)
+	}
+	if d.revision == "" && historical(fresh, at) {
 		return p.Job{}, nil
 	}
 	if updated := dependencies(fresh); !slices.Equal(refs, updated) {
@@ -313,7 +356,7 @@ func (s *Server) admitClaim(ctx context.Context, j p.Job) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.admit(j.Project.Name, j, j.Issue.ID)
+	return s.admit(ctx, j)
 }
 
 // A cancelled dispatch never reached a team. Remove just that lease, with
@@ -331,12 +374,8 @@ func (s *Server) discardClaim(j p.Job) error {
 		s.leases.Unlock()
 		return nil
 	}
-	delete(s.active, j.Claim)
-	err := os.Remove(filepath.Join(s.root, "leases", j.Claim+".json"))
+	err := s.dropLeaseLocked(j.Claim)
 	s.leases.Unlock()
-	if os.IsNotExist(err) {
-		err = nil
-	}
 	if j.Queue == nil {
 		return err
 	}

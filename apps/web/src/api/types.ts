@@ -258,6 +258,7 @@ export interface ProjectStatusView {
 
 export interface RunnerStatusView {
   id: string
+  name?: string
   capacity: number
   active: number
   version: string
@@ -291,6 +292,9 @@ export interface TeamStatusView {
   project: string
   issue: string
   title?: string
+  stage?: string
+  runner_id?: string
+  runner_name?: string
   ttl_seconds: number
   waiting: boolean
   started: boolean

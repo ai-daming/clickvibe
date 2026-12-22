@@ -261,7 +261,7 @@ export function summaryLine(runners: RunnerStatusView[]): string {
     cap += r.capacity
     spare += Math.max(0, r.capacity - r.active)
   }
-  return `在线 Runner ${online} 台 · 运行中 ${run} / ${cap}（可再领 ${spare} 单）`
+  return `在线 Runner ${online} 台 · 失联 ${runners.length - online} 台 · 运行中 ${run} / ${cap}（可再领 ${spare} 单）`
 }
 
 export function memberRoleName(m: MemberSnapshotView): string {

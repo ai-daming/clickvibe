@@ -187,7 +187,7 @@ describe('OpsOverview status and redacted stall summaries', () => {
       status: 'blocked',
       wait_kind: 'checks',
       wait_next: '2026-12-22T06:05:09Z',
-      detail: '正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 1 次复检）：必需检查尚未上报',
+      detail: '正在等待 CI 检查完成，通过后自动合入，无需人工介入（已查询 1 次）：必需检查尚未上报',
     })
     const legacy: Item = makeItem({
       status: 'blocked',
@@ -204,8 +204,15 @@ describe('OpsOverview status and redacted stall summaries', () => {
     expect(itemStatusLabel(fault)).toBe('自动重试中')
     expect(stallLine(fault)).toContain('下次重试：' + local)
     expect(stallLine(fault)).not.toMatch(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/)
-    expect(stallLine(checks)).toContain('下次复检：' + local)
+    expect(stallLine(checks)).toContain('下次查询：' + local)
+    expect(stallLine(checks)).not.toContain('复检')
     expect(stallLine(legacy)).toBe(legacy.detail)
+    const legacyChecks: Item = makeItem({
+      status: 'blocked',
+      wait_kind: 'checks',
+      detail: '正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 2 次复检）：必需检查尚未上报',
+    })
+    expect(stallLine(legacyChecks)).toBe(legacyChecks.detail)
     expect(stallLine(invalid)).toBe('外部服务暂时不可用')
 
     // Long diagnostics reserve room so the structured suffix is never cut.

@@ -186,8 +186,8 @@ func TestBoundTalkStatusTemplates(t *testing.T) {
 		// Detail — a genuine CI wait and an external fault each read as what
 		// they are, with no duplicated wait sentence beside the line (#663).
 		{"checks wait", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "blocked", WaitKind: "checks",
-			Detail: "正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 2 次，将于 2026-12-22 09:50:03 自动复检）：必需检查 “apps” 尚未上报或仍在运行"},
-			[]string{"#d1", "正在等待 CI 检查完成", "apps", "自动复检"}, false},
+			Detail: "正在等待 CI 检查完成，通过后自动合入，无需人工介入（已查询 2 次）：必需检查 “apps” 尚未上报或仍在运行"},
+			[]string{"#d1", "正在等待 CI 检查完成", "apps", "已查询 2 次"}, false},
 		{"checks fault", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "blocked", WaitKind: "checks",
 			Detail: "外部服务暂时不可用，自动退避等待（第 3 次，将于 2026-12-22 10:20:20 自动重试，无需人工介入）：gh: HTTP 429: rate limit exceeded"},
 			[]string{"#d1", "速率限制"}, false},
@@ -220,8 +220,8 @@ func TestBoundTalkStatusTemplates(t *testing.T) {
 					t.Fatalf("reply %q missing %q", turn.Reply, w)
 				}
 			}
-			if tc.name == "checks wait" && strings.Count(turn.Reply, "正在等待 CI 检查完成") != 1 {
-				t.Fatalf("the wait sentence must appear exactly once: %q", turn.Reply)
+			if tc.name == "checks wait" && (strings.Count(turn.Reply, "正在等待 CI 检查完成") != 1 || strings.Contains(turn.Reply, "复检")) {
+				t.Fatalf("the wait sentence must appear exactly once and never read as a re-run: %q", turn.Reply)
 			}
 			if tc.name == "checks fault" && strings.Contains(turn.Reply, "正在等待 CI 检查完成") {
 				t.Fatalf("a faulted checks wait never reads as a healthy CI wait: %q", turn.Reply)

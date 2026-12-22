@@ -44,11 +44,6 @@ func TestStorageIngestBounds(t *testing.T) {
 	if w := post(zero); w.Code != 422 {
 		t.Fatal("a zero report time must be 422:", w.Code)
 	}
-	// Far-future time (>5 minutes ahead of the server clock).
-	future := strings.Replace(validStorageReport(id), `"at":"2026-12-20T00:05:00Z"`, `"at":"2026-12-20T02:05:00Z"`, 1)
-	if w := post(future); w.Code != 422 {
-		t.Fatal("a two-hours-ahead report time must be 422:", w.Code)
-	}
 	// Baseline report, then an out-of-order one for the same runner.
 	if w := post(validStorageReport(id)); w.Code != 200 {
 		t.Fatal("baseline report must be accepted:", w.Code)
@@ -341,5 +336,26 @@ func TestStorageRetentionPreviewFieldsPassthrough(t *testing.T) {
 		if w := storagePost(h, "private", body); w.Code != 422 {
 			t.Fatalf("malformed preview case %d must be 422: %d %s", i, w.Code, w.Body.String())
 		}
+	}
+}
+
+func TestStorageFreshnessUsesServerReceipt(t *testing.T) {
+	t.Parallel()
+	_, clock, h, _, _ := storageServer(t)
+	for index, source := range []string{"2026-12-19T12:00:00-08:00", "2026-12-20T12:00:00+08:00"} {
+		id := nodeID(fmt.Sprintf("skew%d", index))
+		body := strings.Replace(validStorageReport(id), "2026-12-20T00:05:00Z", source, 1)
+		if w := storagePost(h, "private", body); w.Code != 200 {
+			t.Fatalf("clock-skewed report: %d %s", w.Code, w.Body.String())
+		}
+	}
+	fresh := storageGet(h, "admin", "pass")
+	if strings.Count(fresh.Body.String(), `"stale":false`) < 2 {
+		t.Fatalf("both reports must be fresh at receipt: %s", fresh.Body.String())
+	}
+	clock.Add(storageStaleAfter + time.Second)
+	stale := storageGet(h, "admin", "pass")
+	if strings.Count(stale.Body.String(), `"stale":true`) < 2 {
+		t.Fatalf("both reports must age by the Server clock: %s", stale.Body.String())
 	}
 }

@@ -25,6 +25,7 @@ function makeStatus(): StatusResponse {
     runners: [
       {
         id: 'runner-a',
+        name: 'mac',
         capacity: 2,
         active: 1,
         version: 'dev',
@@ -47,6 +48,8 @@ function makeStatus(): StatusResponse {
         project: 'foo',
         issue: '12',
         title: 'feat: demo',
+        runner_id: 'runner-a',
+        runner_name: 'mac',
         ttl_seconds: 60,
         waiting: true,
         started: true,
@@ -85,6 +88,7 @@ function makeStatus(): StatusResponse {
       {
         project: 'bar',
         issue: '13',
+        runner_id: 'runner-b',
         ttl_seconds: 30,
         waiting: false,
         started: false,
@@ -163,15 +167,16 @@ describe('OpsRuntime data rendering', () => {
     expect(screen.getByTestId('runtime-meta')).toHaveTextContent('更新于')
     expect(screen.getByTestId('runtime-meta')).toHaveTextContent('每 10 秒自动刷新')
     expect(screen.getByTestId('runtime-summary')).toHaveTextContent(
-      '在线 Runner 1 台 · 运行中 1 / 2（可再领 1 单）',
+      '在线 Runner 1 台 · 失联 1 台 · 运行中 1 / 2（可再领 1 单）',
     )
 
     const runners = screen.getAllByTestId('runtime-runner')
     expect(runners).toHaveLength(2)
+    expect(runners[0]).toHaveTextContent('mac')
     expect(runners[0]).toHaveTextContent('runner-a')
     expect(runners[0]).toHaveTextContent('在线')
     expect(runners[0]).toHaveTextContent('版本：dev')
-    expect(runners[0]).toHaveTextContent('容量：2 · 活跃 1')
+    expect(runners[0]).toHaveTextContent('活跃 / 容量：1 / 2')
     expect(runners[0]).toHaveTextContent('剩余容量：1')
     expect(runners[0]).toHaveTextContent('启动时间：')
     expect(runners[0]).toHaveTextContent('最近上报：')
@@ -183,6 +188,8 @@ describe('OpsRuntime data rendering', () => {
 
     const teams = screen.getAllByTestId('runtime-team')
     expect(teams[0]).toHaveTextContent('foo · #12')
+    expect(runners[0]).toHaveTextContent('foo · #12')
+    expect(runners[1]).not.toHaveTextContent('foo · #12')
     expect(teams[0]).toHaveTextContent('已启动')
     expect(teams[0]).toHaveTextContent('等待答复')
     expect(teams[0]).toHaveTextContent('feat: demo')
@@ -266,7 +273,7 @@ describe('OpsRuntime data rendering', () => {
     ]
     await renderLoaded(s)
     expect(screen.getByTestId('runtime-summary')).toHaveTextContent(
-      '在线 Runner 3 台 · 运行中 8 / 6（可再领 1 单）',
+      '在线 Runner 3 台 · 失联 1 台 · 运行中 8 / 6（可再领 1 单）',
     )
     const over = screen
       .getAllByTestId('runtime-runner')
@@ -322,10 +329,11 @@ describe('OpsRuntime data rendering', () => {
     expect(rows).toHaveLength(4)
     expect(rows[0]).toHaveTextContent('检查中')
     expect(rows[0]).not.toHaveTextContent('发布中')
-    expect(rows[0]).toHaveTextContent('正常等待托管 CI：第 2 次复检')
+    expect(rows[0]).toHaveTextContent('等待 CI 完成：已查询 2 次')
     expect(rows[0]).toHaveTextContent(
-      `下次复检：${new Date('2026-12-22T09:50:03+08:00').toLocaleString()}`,
+      `下次查询：${new Date('2026-12-22T09:50:03+08:00').toLocaleString()}`,
     )
+    expect(rows[0]).not.toHaveTextContent('复检')
     expect(rows[0]).toHaveTextContent('原因：必需检查 “apps” 尚未上报或仍在运行')
     expect(rows[1]).toHaveTextContent('发布中')
     expect(rows[1]).toHaveTextContent('外部故障自动重试（步骤：合入）')
@@ -338,7 +346,7 @@ describe('OpsRuntime data rendering', () => {
     expect(rows[2]).toHaveTextContent('外部故障自动重试（步骤：模型服务）')
     expect(rows[2]).not.toHaveTextContent('原因：')
     expect(rows[3]).toHaveTextContent('发布中')
-    expect(rows[3]).not.toHaveTextContent('下次复检')
+    expect(rows[3]).not.toHaveTextContent('下次查询')
     expect(rows[3]).not.toHaveTextContent('下次重试')
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
@@ -373,11 +381,82 @@ describe('OpsRuntime data rendering', () => {
     }
     await renderLoaded(status)
     expect(screen.getByTestId('runtime-summary')).toHaveTextContent(
-      '在线 Runner 0 台 · 运行中 0 / 0（可再领 0 单）',
+      '在线 Runner 0 台 · 失联 0 台 · 运行中 0 / 0（可再领 0 单）',
     )
-    expect(screen.getByText('暂无在线 Runner。')).toBeInTheDocument()
-    expect(screen.getByText('当前没有活跃 Team。')).toBeInTheDocument()
+    expect(screen.getByText('暂无 Runner 上报，当前没有活跃 Team。')).toBeInTheDocument()
+    expect(screen.queryByText('暂无在线 Runner。')).not.toBeInTheDocument()
     expect(screen.getByText('队列为空。')).toBeInTheDocument()
+  })
+
+  it('groups teams under their runner, including duplicate names, missing heartbeats and unassigned teams', async () => {
+    const s = makeStatus()
+    s.runners[1].name = 'mac'
+    s.teams.push(
+      {
+        project: 'foo',
+        issue: '13',
+        stage: '独立审查中',
+        runner_id: 'runner-b',
+        runner_name: 'mac',
+        ttl_seconds: 20,
+        started: true,
+        waiting: false,
+      },
+      {
+        project: 'bar',
+        issue: '14',
+        runner_id: 'runner-c',
+        runner_name: 'ubuntu',
+        ttl_seconds: 10,
+        started: false,
+        waiting: false,
+      },
+      { project: 'bar', issue: '15', ttl_seconds: 9, started: true, waiting: false },
+    )
+    await renderLoaded(s)
+    const cards = screen.getAllByTestId('runtime-runner')
+    expect(cards).toHaveLength(4)
+    expect(cards[0]).toHaveTextContent('mac')
+    expect(cards[0]).toHaveTextContent('runner-a')
+    expect(cards[0]).toHaveTextContent('#12')
+    expect(cards[0]).not.toHaveTextContent('#13')
+    expect(cards[1]).toHaveTextContent('mac')
+    expect(cards[1]).toHaveTextContent('runner-b')
+    expect(cards[1]).toHaveTextContent('失联')
+    expect(cards[1]).toHaveTextContent('#13')
+    expect(cards[1]).toHaveTextContent('独立审查中')
+    expect(cards[1]).not.toHaveTextContent('#12')
+    expect(cards[2]).toHaveTextContent('ubuntu')
+    expect(cards[2]).toHaveTextContent('runner-c')
+    expect(cards[2]).toHaveTextContent('暂无心跳')
+    expect(cards[2]).toHaveTextContent('#14')
+    expect(cards[3]).toHaveTextContent('未记录 Runner')
+    expect(cards[3]).toHaveTextContent('#15')
+    expect(cards[3]).not.toHaveTextContent('暂无心跳')
+  })
+
+  it('keeps legacy teams without runner ids visible and ignores malformed optional labels', async () => {
+    const s = clone(makeStatus()) as unknown as {
+      runners: Record<string, unknown>[]
+      teams: Record<string, unknown>[]
+    }
+    delete s.runners[0].name
+    delete s.runners[1].name
+    delete s.teams[0].runner_id
+    delete s.teams[0].runner_name
+    delete s.teams[1].runner_id
+    s.runners[0].name = 42
+    s.teams[0].stage = ['not-a-stage']
+    await renderLoaded(s)
+    const cards = screen.getAllByTestId('runtime-runner')
+    expect(cards).toHaveLength(3)
+    expect(cards[0]).toHaveTextContent('runner-a')
+    expect(cards[1]).toHaveTextContent('runner-b')
+    expect(cards[2]).toHaveTextContent('未记录 Runner')
+    expect(cards[2]).toHaveTextContent('#12')
+    expect(cards[2]).toHaveTextContent('#13')
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.getAllByTestId('runtime-team')).toHaveLength(2)
   })
 
   it('renders distinct channel states and channel timestamps', async () => {

@@ -3,7 +3,7 @@ import { statusText } from '../../lib/derive'
 
 // Pure derivations for the 工单总览 view (issue #628). The Server owns the
 // redacted, length-bounded `detail`; the console only collapses whitespace,
-// caps one card line, and adds the structured next retry/check time when
+// caps one card line, and adds the structured next retry/query time when
 // an automatic wait carries one. Placeholders cover older responses that
 // omit a derived detail without guessing any cause locally.
 
@@ -25,7 +25,7 @@ export function isAutoWait(it: Item): boolean {
   return it.status === 'blocked' && typeof it.wait_kind === 'string' && it.wait_kind !== ''
 }
 
-/** The next retry/check moment in the browser's local zone, or '' when the
+/** The next retry/query moment in the browser's local zone, or '' when the
  *  record has no parseable structured wait_next (legacy rows stay fallback). */
 export function waitNextText(it: Item): string {
   if (!isAutoWait(it) || typeof it.wait_next !== 'string' || it.wait_next === '') return ''
@@ -35,7 +35,7 @@ export function waitNextText(it: Item): string {
 }
 
 export function waitNextLabel(it: Item): string {
-  return it.wait_kind === 'checks' ? '下次复检' : '下次重试'
+  return it.wait_kind === 'checks' ? '下次查询' : '下次重试'
 }
 
 /** One-line stall summary shown on a card; empty for non-stalled items. */
