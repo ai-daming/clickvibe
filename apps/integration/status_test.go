@@ -92,7 +92,8 @@ func TestStatusObservesDiscussion(t *testing.T) {
 }
 
 // Check the actual Runner wire format against the console projection. A
-// retained Team owns the only slot, so no claim is needed to see this node.
+// retained Team and merge-queue verification hold every slot, so no claim
+// is needed to see this node — and the queue lock does not count toward Active.
 func TestFullRunnerInConsole(t *testing.T) {
 	desk, _ := open(t, repo(t), t.TempDir())
 	ui, err := connector.New(desk, connector.Config{})
@@ -119,6 +120,11 @@ func TestFullRunnerInConsole(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer held.Close()
+	qheld, err := node.Lock(filepath.Join(cfg.Runtime, "queue.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer qheld.Close()
 	if err := node.Serve(ctx, cfg, "runner-key", "", false, nil); err != nil {
 		t.Fatal(err)
 	}

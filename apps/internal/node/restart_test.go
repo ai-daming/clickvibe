@@ -53,7 +53,7 @@ func (rt restartTransport) RoundTrip(r *http.Request) (*http.Response, error) { 
 func TestRestartGate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := NewClient("http://test.invalid", "fake", "id", "")
-		for _, op := range []string{"tick", "base", "comments", "feedback", "comment", "board", "event", "claim", "result"} {
+		for _, op := range []string{"tick", "base", "comments", "feedback", "comment", "board", "event", "claim", "claim/queue", "claim/work", "result"} {
 			calls := 0
 			c.http.Transport = restartTransport(func(r *http.Request) (*http.Response, error) {
 				defer r.Body.Close()
@@ -83,10 +83,10 @@ func TestRestartGate(t *testing.T) {
 }
 
 func TestRestartUnsafe(t *testing.T) {
-	for _, op := range []string{"claim", "comment", "result"} {
+	for _, op := range []string{"claim", "claim/queue", "claim/work", "comment", "result"} {
 		t.Run(op, func(t *testing.T) {
 			var calls atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				io.ReadAll(r.Body)
 				calls.Add(1)
 				conn, _, err := w.(http.Hijacker).Hijack()
@@ -96,8 +96,9 @@ func TestRestartUnsafe(t *testing.T) {
 				}
 				conn.Close()
 			}))
-			defer srv.Close()
+			transport := srv.Client().Transport
 			c := NewClient(srv.URL, "fake", "id", t.TempDir())
+			c.http.Transport = transport
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
 			if err := c.post(ctx, op, map[string]string{"a": "b"}, nil); err == nil {
@@ -288,7 +289,8 @@ func TestExecutionRequestDeadlines(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := NewClient("http://test.invalid", "fake", "", "")
 		for op, want := range map[string]time.Duration{
-			"claim": 120 * time.Second, "tick": 30 * time.Second,
+			"claim": 120 * time.Second, "claim/queue": 120 * time.Second, "claim/work": 120 * time.Second,
+			"tick":      30 * time.Second,
 			"heartbeat": 30 * time.Second, "result": 31 * time.Minute,
 		} {
 			c.http.Transport = restartTransport(func(r *http.Request) (*http.Response, error) {

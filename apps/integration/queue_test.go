@@ -83,15 +83,21 @@ func resetWorktree(t *testing.T, dir string) {
 // runOneQueueJob runs the real Runner entry over exactly one claimed job.
 // The model CLIs do not exist: a queue job must never wake one. A failed
 // check still reports its result before Serve returns the failure.
-func runOneQueueJob(t *testing.T, desk *server.Server, url string, wantFail bool) {
+func runOneQueueJob(t *testing.T, url string, wantFail bool) {
 	t.Helper()
 	cfg := node.Config{
-		Server: url, Runtime: t.TempDir(),
+		Server: url, Runtime: t.TempDir(), Capacity: 1,
 		Models: p.Models{Lead: []string{"/nonexistent/lead-cli"}, Worker: []string{"/nonexistent/worker-cli"}, Reviewer: []string{"/nonexistent/reviewer-cli"}, TimeoutSeconds: 20},
 	}
+	// Keep the only work slot occupied through synthesis and delivery.
+	held, err := node.Lock(filepath.Join(cfg.Runtime, strings.Repeat("a", 64)+".team"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
-	err := node.Serve(ctx, cfg, "secret", "", true, team.Dispatch)
+	err = node.Serve(ctx, cfg, "secret", "", true, team.Dispatch)
 	if wantFail {
 		if err == nil || !strings.Contains(err.Error(), "check 0") {
 			t.Fatalf("the failing check must fail the queue job: %v", err)
@@ -213,7 +219,7 @@ func TestQueueE2ELocalMechanicalReverify(t *testing.T) {
 	// The real Runner entry executes the mechanical re-verification: real
 	// Git synthesis on the moved baseline, real checks on the synthesized
 	// commit, no model wake.
-	runOneQueueJob(t, desk, httpd.URL, false)
+	runOneQueueJob(t, httpd.URL, false)
 
 	// A queue synthesis never auto-merges on its own: even the verified,
 	// unprotected synthesis fails closed to a fresh human approval (#667),
@@ -326,7 +332,7 @@ func TestQueueE2ECheckFailureReturnsToLead(t *testing.T) {
 
 	// The check fails on the synthesized commit: the queue job reports the
 	// failure and nothing merges.
-	runOneQueueJob(t, desk, httpd.URL, true)
+	runOneQueueJob(t, httpd.URL, true)
 	if got := git(t, pr.Path, "rev-parse", "refs/heads/"+pr.Base); got == headB {
 		t.Fatal("nothing may merge past a failed check")
 	}
@@ -407,7 +413,7 @@ func TestQueueE2EManualApprovalBindsSynth(t *testing.T) {
 		Review: p.Review{Decision: "approve", Message: "ok docs", Head: headB, Base: jb.Base, Digest: jb.Digest}}); e != nil {
 		t.Fatal(e)
 	}
-	runOneQueueJob(t, desk, httpd.URL, false)
+	runOneQueueJob(t, httpd.URL, false)
 
 	// The synthesized head waits for a fresh approval; the old candidate's
 	// approval is refused.
@@ -485,7 +491,7 @@ func TestQueueE2ECompositeResynthesisAfterApproval(t *testing.T) {
 		Review: p.Review{Decision: "approve", Message: "ok docs", Head: headB, Base: jb.Base, Digest: jb.Digest}}); e != nil {
 		t.Fatal(e)
 	}
-	runOneQueueJob(t, desk, httpd.URL, false)
+	runOneQueueJob(t, httpd.URL, false)
 
 	// The first synthesis waits for a fresh approval of its exact head.
 	it, e := desk.Item(ctx, pr.Name, b.ID)
@@ -507,7 +513,7 @@ func TestQueueE2ECompositeResynthesisAfterApproval(t *testing.T) {
 
 	// The real Runner runs the composite re-verification: carried
 	// synthesis onto the newer tip, full checks again.
-	runOneQueueJob(t, desk, httpd.URL, false)
+	runOneQueueJob(t, httpd.URL, false)
 
 	// The second synthesis waits for a fresh approval of its exact head and
 	// merges only under it.

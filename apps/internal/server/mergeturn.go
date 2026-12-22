@@ -27,19 +27,21 @@ import (
 
 // queueTurn advances one project's lane by at most one bounded step: it
 // dispatches the head candidate's mechanical re-verification when the lane
-// is free, reclaims a dead verify lease, or leaves a published head to the
-// scheduling scan's Get-driven pass, which carries the receipt emission and
-// never depends on the host's issue list. Caller holds the project lock.
-func (s *Server) queueTurn(ctx context.Context, pr p.Project) (p.Job, error) {
+// is free, reclaims a dead verify lease, or reconciles a published head.
+// Caller holds the project lock.
+func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly bool) (p.Job, error) {
 	lane, err := s.laneScan(ctx, pr)
 	if err != nil || len(lane) == 0 {
 		return p.Job{}, err
 	}
 	head := lane[0]
 	if head.d.Delivery != nil {
-		// A published head resolves through the scheduling scan's Get-driven
-		// pass, which carries the receipt emission and never depends on the
-		// host's issue list serving the head.
+		// Mixed claims leave this to claimProject so it can exclude the
+		// resolved issue from selection and receipt recovery in that pass.
+		if queueOnly {
+			_, err := s.resolveHead(ctx, pr, head)
+			return p.Job{}, err
+		}
 		return p.Job{}, nil
 	}
 	d := head.d

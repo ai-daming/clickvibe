@@ -117,7 +117,8 @@ type laneRef struct {
 // another's turn. Each record is mapped back to its revision, so a save
 // against it stays exact. A record that cannot be read or parsed may be a
 // position or a receipt nobody can see, so the scan fails closed — the
-// caller names the pass in its errors. Caller holds the project lock.
+// caller names the pass in its errors. Display readers can read immutable
+// blobs without the project lock. Writers hold it across scan and update.
 func scanDecisions(ctx context.Context, pr p.Project, what string) (map[string]decision, error) {
 	out, err := git(ctx, pr.Path, nil, "for-each-ref", "--format=%(objectname) %(refname)", "refs/clickvibe/decisions/")
 	if err != nil {
@@ -162,7 +163,7 @@ func scanDecisions(ctx context.Context, pr p.Project, what string) (map[string]d
 
 // laneEntries rebuilds the project's lane from the decision refs alone. A
 // record without a lane slot, or with a slot that names no issue, holds no
-// position. Caller holds the project lock.
+// position.
 func laneEntries(ctx context.Context, pr p.Project) ([]laneRef, error) {
 	records, err := scanDecisions(ctx, pr, "merge queue")
 	if err != nil {

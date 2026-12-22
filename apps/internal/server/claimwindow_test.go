@@ -57,10 +57,6 @@ func TestStaleClaimNeverPassesTheProjectLock(t *testing.T) {
 	}{
 		{"base", "revoke", func(s *Server, key string) error { _, err := s.base(t.Context(), key); return err }, nil},
 		{"base", "expire", func(s *Server, key string) error { _, err := s.base(t.Context(), key); return err }, nil},
-		{"issue", "revoke", func(s *Server, key string) error { _, err := s.issue(t.Context(), key); return err }, nil},
-		{"issue", "expire", func(s *Server, key string) error { _, err := s.issue(t.Context(), key); return err }, nil},
-		{"comments", "revoke", func(s *Server, key string) error { _, err := s.comments(t.Context(), key); return err }, nil},
-		{"comments", "expire", func(s *Server, key string) error { _, err := s.comments(t.Context(), key); return err }, nil},
 		{"recordSpec", "revoke", func(s *Server, key string) error { return s.recordSpec(t.Context(), key, "v", "plan") }, specSaved("a revoked")},
 		{"recordSpec", "expire", func(s *Server, key string) error { return s.recordSpec(t.Context(), key, "v", "plan") }, specSaved("an expired")},
 		{"proposeBody", "revoke", func(s *Server, key string) error {

@@ -40,7 +40,7 @@ type lease struct {
 }
 type projectLock struct {
 	sync.Mutex
-	enrolledAt time.Time
+	enrollmentTime atomic.Pointer[time.Time] // immutable once published to readers
 }
 
 type Server struct {
@@ -410,16 +410,6 @@ func (s *Server) release(key string, issue p.Issue, d *decision) error {
 
 // Item reads just the bound issue, including a closed one absent from List.
 func (s *Server) Item(ctx context.Context, name, id string) (p.Item, error) {
-	if s.hosts[name] == nil {
-		return p.Item{}, errors.New("unknown project or issue")
-	}
-	unlock := s.pl(name)
-	unlock.Lock()
-	defer unlock.Unlock()
-	return s.readItem(ctx, name, id)
-}
-
-func (s *Server) readItem(ctx context.Context, name, id string) (p.Item, error) {
 	h := s.hosts[name]
 	if h == nil || id == "" {
 		return p.Item{}, errors.New("unknown project or issue")
@@ -435,7 +425,7 @@ func (s *Server) readItem(ctx context.Context, name, id string) (p.Item, error) 
 	return s.item(name, issue, d), nil
 }
 func (s *Server) item(n string, i p.Issue, d decision) p.Item {
-	if d.revision == "" && historical(i, s.pl(n).enrolledAt) {
+	if d.revision == "" && historical(i, s.pl(n).enrolledAt()) {
 		d.Hold = "paused"
 		d.Detail = "接入前已存在的工单，确认交办后可恢复执行。"
 	}
@@ -468,6 +458,7 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		x.PR = pr
 		x.TargetBranch = s.projects[n].Base
 	}
+	wait := s.wait(n, i.ID)
 	switch {
 	case i.Closed:
 		x.Status = "closed"
@@ -491,9 +482,9 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		x.WaitNext = &next
 		x.Detail = waitLine(d.Wait)
 	case d.Hold != "":
-	case s.wait(n, i.ID) != "":
+	case wait != "":
 		x.Status = "blocked"
-		x.Detail = s.wait(n, i.ID)
+		x.Detail = wait
 	case !admits(s.projects[n], i):
 		x.Status = "blocked"
 	default:
@@ -535,22 +526,17 @@ func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 		if name != "" && name != n {
 			continue
 		}
-		unlock := s.pl(n)
-		unlock.Lock()
 		issues, e := s.hosts[n].List(ctx)
 		if e != nil {
-			unlock.Unlock()
 			return nil, e
 		}
 		records, e := scanDecisions(ctx, s.projects[n], "list issues")
 		if e != nil {
-			unlock.Unlock()
 			return nil, e
 		}
 		for _, i := range issues {
 			items = append(items, s.item(n, i, records[decisionRef(i.ID)]))
 		}
-		unlock.Unlock()
 	}
 	return items, nil
 }
@@ -587,120 +573,6 @@ func (s *Server) Create(ctx context.Context, name, title, body, id string) (p.Is
 	prev.Digest = hash(title, body)
 	prev.Issue = issue
 	return issue, s.atomicWrite(path, prev)
-}
-
-// Claim hands out at most one job per call. Lane steps come first — a
-// parked head's mechanical re-verification dispatches before any team
-// round — and the queue polling shares the claim cursor: the sweep starts
-// where the last handed-out job left off and a dispatched lane step
-// advances the turn, so a project whose lane continuously holds work
-// cannot starve another project's lane or team round. After an ordinary
-// team round that priority stands; after a served queue job, the very
-// next pass instead walks the projects from the cursor once, checking
-// each project's queue before its own ordinary round — a queue that
-// re-parks while it runs must not re-preempt the ordinary work of the
-// projects it only outranks until its next turn. Every project is
-// scheduled under its own lock with a try: a project busy in a delivery
-// or another claim never blocks the others' scheduling.
-func (s *Server) Claim(ctx context.Context) (job p.Job, err error) {
-	// Cancellation can race the disk write, including a queue dispatch.
-	defer func() {
-		if cause := ctx.Err(); cause != nil {
-			err = errors.Join(err, cause, s.discardClaim(job))
-			job = p.Job{}
-		}
-	}()
-	names := s.Projects()
-	var failures error
-	s.cursorMu.Lock()
-	start, laneTurn := s.cursor, s.laneTurn
-	s.cursorMu.Unlock()
-	hand := func(idx int, lane bool) {
-		s.cursorMu.Lock()
-		s.cursor = (idx + 1) % len(names)
-		s.laneTurn = lane
-		s.cursorMu.Unlock()
-	}
-	// A queue job was just served: the busy lane may not re-preempt, so
-	// the pass visits each project once, queue first, ordinary round next.
-	if laneTurn {
-		for offset := range names {
-			if ctx.Err() != nil {
-				return p.Job{}, ctx.Err()
-			}
-			idx := (start + offset) % len(names)
-			n := names[idx]
-			lk := s.pl(n)
-			if !lk.TryLock() {
-				continue // the busy project is simply skipped this round
-			}
-			j, e := s.queueTurn(ctx, s.projects[n])
-			if j.Claim == "" {
-				var e2 error
-				j, e2 = s.claimProject(ctx, s.projects[n])
-				e = errors.Join(e, e2)
-			}
-			lk.Unlock()
-			if j.Claim != "" {
-				// An admitted job reaches its Runner even when unrelated
-				// records failed recovery this round — the lease exists, so
-				// dropping the job would only strand it.
-				hand(idx, j.Queue != nil)
-				return j, nil
-			}
-			if e != nil {
-				failures = errors.Join(failures, e)
-			}
-		}
-		return p.Job{}, failures
-	}
-	for offset := range names {
-		if ctx.Err() != nil {
-			return p.Job{}, ctx.Err()
-		}
-		idx := (start + offset) % len(names)
-		n := names[idx]
-		lk := s.pl(n)
-		if !lk.TryLock() {
-			continue // the busy project is simply skipped this round
-		}
-		j, e := s.queueTurn(ctx, s.projects[n])
-		lk.Unlock()
-		if j.Claim != "" {
-			// A dispatched lane step reaches its Runner: errors of earlier
-			// projects' lanes never swallow an admitted lease.
-			hand(idx, true)
-			return j, nil
-		}
-		if e != nil {
-			failures = errors.Join(failures, e)
-		}
-	}
-	for offset := range names {
-		if ctx.Err() != nil {
-			return p.Job{}, ctx.Err()
-		}
-		idx := (start + offset) % len(names)
-		n := names[idx]
-		lk := s.pl(n)
-		if !lk.TryLock() {
-			continue // the busy project is simply skipped this round
-		}
-		j, e := s.claimProject(ctx, s.projects[n])
-		lk.Unlock()
-		if j.Claim != "" {
-			// An admitted job reaches its Runner even when unrelated records
-			// failed recovery this round — the lease exists, so dropping the
-			// job would only strand it in an empty occupation until the TTL
-			// expires.
-			hand(idx, false)
-			return j, nil
-		}
-		if e != nil {
-			failures = errors.Join(failures, e)
-		}
-	}
-	return p.Job{}, failures
 }
 
 // resolvePending resolves one pending delivery and emits the approval
@@ -789,13 +661,12 @@ func (s *Server) base(ctx context.Context, key string) (string, error) {
 }
 
 // issue reads the issue as the platform holds it right now, so a Team can
-// detect an edit that arrived after its claim. Same lock discipline as base.
+// detect an edit that arrived after its claim. Unlike base, it never fetches Git refs.
 func (s *Server) issue(ctx context.Context, key string) (p.Issue, error) {
-	j, unlock, err := s.locked(key)
+	j, err := s.current(key, false)
 	if err != nil {
 		return p.Issue{}, err
 	}
-	defer unlock()
 	return s.hosts[j.Project.Name].Get(ctx, j.Issue.ID)
 }
 
@@ -877,7 +748,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		return e
 	}
 	defer s.progressOnSave(pr.Name, i, &d, d.revision)
-	if _, paged := s.hosts[pr.Name].(p.IssuePager); paged && historical(i, unlock.enrolledAt) {
+	if _, paged := s.hosts[pr.Name].(p.IssuePager); paged && historical(i, unlock.enrolledAt()) {
 		d.Prior = &priorIssue{ID: i.ID, CreatedAt: i.CreatedAt}
 	}
 	if a.ExpectedStatus != "" && a.ExpectedStatus != s.item(pr.Name, i, d).Status {
