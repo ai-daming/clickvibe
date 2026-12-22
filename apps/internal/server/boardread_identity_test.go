@@ -32,11 +32,13 @@ func observeTeamSnapshot(t *testing.T, e boardEnv, key string, snap *p.TeamSnaps
 }
 
 // TestBoardReadIdentityBoundToClaimSnapshot proves the identity fields of
-// an execution request are checked against the server-held team snapshot
-// once one has been observed: a request naming a member (or a role) the
-// snapshot does not list is forged and refused, for reads and posts alike,
-// and never reaches the archive. The snapshot-named identities — lead,
-// worker, reviewer — keep working unchanged.
+// an execution request are checked against the server-held binding — the
+// ever-observed set of runner-reported members — once it exists: a read
+// naming a member (or a role) the binding does not name is forged and
+// refused, and never reaches the archive. The bound identities — lead,
+// worker, reviewer — keep working unchanged, and a binding from an earlier
+// snapshot survives a later one that no longer lists the member: a revived
+// identity stays bound.
 func TestBoardReadIdentityBoundToClaimSnapshot(t *testing.T) {
 	e := boardEnvFor(t)
 	j := claimFor(t, e, "demo")
@@ -46,15 +48,20 @@ func TestBoardReadIdentityBoundToClaimSnapshot(t *testing.T) {
 		p.MemberSnapshot{ID: "cap", Role: "lead", State: "running"},
 		p.MemberSnapshot{ID: "rev", Role: "reviewer", State: "running"},
 	))
+	// A later tick that no longer lists a once-bound member must not
+	// unbind it: the binding accumulates and only grows.
+	observeTeamSnapshot(t, e, j.Claim, teamSnapshotWith(
+		p.MemberSnapshot{ID: "cap", Role: "lead", State: "running"},
+	))
 
 	for _, m := range []struct{ agent, role string }{
 		{"api", "worker"}, {"cap", "lead"}, {"rev", "reviewer"},
 	} {
 		if rows := boardRead(t, e, j.Claim, m.agent, m.role, "", nil); len(rows) != 1 {
-			t.Fatalf("snapshot member %s/%s must read: %+v", m.agent, m.role, rows)
+			t.Fatalf("bound member %s/%s must read: %+v", m.agent, m.role, rows)
 		}
 	}
-	// Every snapshot-named read is archived with its claimed identity.
+	// Every bound read is archived with its claimed identity.
 	rows := archivedBoardReads(t, e.root)
 	if len(rows) != 3 {
 		t.Fatalf("three archived reads: %d", len(rows))
@@ -62,8 +69,8 @@ func TestBoardReadIdentityBoundToClaimSnapshot(t *testing.T) {
 
 	for _, forged := range []p.BoardRequest{
 		{Op: "read", Agent: "ghost", Role: "worker"},
-		{Op: "read", Agent: "api", Role: "lead"}, // real agent, stolen role
-		{Op: "post", Agent: "ghost", Role: "lead", ID: "x", Text: "forged"},
+		{Op: "read", Agent: "api", Role: "lead"},   // real agent, stolen role
+		{Op: "read", Agent: "cap", Role: "worker"}, // bound only as lead
 	} {
 		if _, err := e.s.Board(t.Context(), j.Claim, forged); err == nil || !strings.Contains(err.Error(), "unknown board member") {
 			t.Fatalf("forged identity must be refused: %+v got %v", forged, err)
@@ -72,25 +79,106 @@ func TestBoardReadIdentityBoundToClaimSnapshot(t *testing.T) {
 	if n := len(archivedBoardReads(t, e.root)); n != 3 {
 		t.Fatalf("a forged request must record nothing: %d", n)
 	}
+	// A later Runner assertion naming an already-bound agent under another
+	// role cannot overwrite the canonical identity it was first bound with.
+	observeTeamSnapshot(t, e, j.Claim, teamSnapshotWith(
+		p.MemberSnapshot{ID: "api", Role: "lead", State: "running"},
+	))
+	if _, err := e.s.Board(t.Context(), j.Claim, p.BoardRequest{Op: "read", Agent: "api", Role: "lead"}); err == nil || !strings.Contains(err.Error(), "unknown board member") {
+		t.Fatalf("a bound member's role cannot be overwritten: %v", err)
+	}
+	if rows := boardRead(t, e, j.Claim, "api", "worker", "", nil); len(rows) != 1 {
+		t.Fatalf("the canonical bound identity keeps working: %+v", rows)
+	}
 }
 
-// TestBoardIdentityUnverifiedBeforeFirstSnapshot keeps the startup window
-// honest: until the lease has observed any team snapshot, the binding is
-// unavailable rather than contradicted, and the legacy identity checks
-// still admit the supported team roles.
-func TestBoardIdentityUnverifiedBeforeFirstSnapshot(t *testing.T) {
+// TestBoardPostIdentityBehaviorPreserved pins the pre-#698 posting
+// contract: the read binding gate is the read archive's contract, not a
+// new posting rule, so a post keeps its existing identity behavior even
+// when a binding observed on the same claim contradicts its fields.
+func TestBoardPostIdentityBehaviorPreserved(t *testing.T) {
 	e := boardEnvFor(t)
 	j := claimFor(t, e, "demo")
-	for _, role := range []string{"lead", "worker", "reviewer"} {
-		if rows := boardRead(t, e, j.Claim, "anyone", role, "", nil); len(rows) != 0 {
-			t.Fatalf("unverified window keeps the legacy checks: %s", role)
+	observeTeamSnapshot(t, e, j.Claim, teamSnapshotWith(
+		p.MemberSnapshot{ID: "cap", Role: "lead", State: "running"},
+	))
+	id := boardPost(t, e, j.Claim, "api", "worker", "p1", "posted without a binding naming api")
+	if id.ID == "" {
+		t.Fatal("post behavior must be unchanged by the read binding gate")
+	}
+}
+
+// TestBoardRedactedMemberNeverBinds: a member id the sanitizer redacted
+// leaves the snapshot without a trustworthy shape, so it never binds — a
+// client-supplied "[redacted]" identity is not a name and stays refused.
+func TestBoardRedactedMemberNeverBinds(t *testing.T) {
+	e := boardEnvFor(t)
+	j := claimFor(t, e, "demo")
+	observeTeamSnapshot(t, e, j.Claim, teamSnapshotWith(
+		// A credential-shaped id is omitted whole by the team and would
+		// arrive here redacted; a client cannot make it a name either way.
+		p.MemberSnapshot{ID: "[redacted]", Role: "worker", State: "running"},
+	))
+	if _, err := e.s.Board(t.Context(), j.Claim, p.BoardRequest{Op: "read", Agent: "[redacted]", Role: "worker"}); err == nil || !strings.Contains(err.Error(), "unknown board member") {
+		t.Fatalf("a redacted id must never bind: %v", err)
+	}
+}
+
+// TestBoardIdentityUnboundBeforeRegistrationRefused covers the startup
+// window: before the Runner has registered any member on the claim's
+// binding, no read may resolve an identity — so a client-supplied
+// role/agent is never archived. The same response keeps the legacy
+// validation for malformed identities.
+func TestBoardIdentityUnboundBeforeRegistrationRefused(t *testing.T) {
+	e := boardEnvFor(t)
+	j := claimFor(t, e, "demo")
+	boardPost(t, e, j.Claim, "api", "worker", "p1", "readable post")
+	for _, pair := range [][2]string{{"lead", "lead"}, {"api", "worker"}, {"rev", "reviewer"}, {"ghost", "worker"}} {
+		if _, err := e.s.Board(t.Context(), j.Claim, p.BoardRequest{Op: "read", Agent: pair[0], Role: pair[1]}); err == nil || !strings.Contains(err.Error(), "unknown board member") {
+			t.Fatalf("unbound read %s/%s must be refused: %v", pair[0], pair[1], err)
 		}
+	}
+	if n := len(archivedBoardReads(t, e.root)); n != 0 {
+		t.Fatalf("unbound reads must record nothing: %d", n)
 	}
 	if _, err := e.s.Board(t.Context(), j.Claim, p.BoardRequest{Op: "read", Agent: "", Role: "worker"}); err == nil {
 		t.Fatal("empty agent still refused")
 	}
 	if _, err := e.s.Board(t.Context(), j.Claim, p.BoardRequest{Op: "read", Agent: "x", Role: "human"}); err == nil {
 		t.Fatal("non-team role still refused")
+	}
+	// Registration must precede the first read: once the Runner's tick
+	// names the member, the same read works and records its fact.
+	observeTeamSnapshot(t, e, j.Claim, teamSnapshotWith(p.MemberSnapshot{ID: "api", Role: "worker", State: "running"}))
+	if rows := boardRead(t, e, j.Claim, "api", "worker", "", nil); len(rows) != 1 {
+		t.Fatalf("bound read after registration: %+v", rows)
+	}
+	if n := len(archivedBoardReads(t, e.root)); n != 1 {
+		t.Fatalf("bound read records one fact: %d", n)
+	}
+}
+
+// TestBoardReadIdentityBindingSurvivesServerRestart proves the binding is
+// persisted with the active lease: a Server restart mid-claim still
+// resolves legitimate bound reads and still refuses unregistered ones.
+func TestBoardReadIdentityBindingSurvivesServerRestart(t *testing.T) {
+	e := boardEnvFor(t)
+	j := claimFor(t, e, "demo")
+	boardPost(t, e, j.Claim, "api", "worker", "p1", "readable post")
+	observeTeamSnapshot(t, e, j.Claim, teamSnapshotWith(
+		p.MemberSnapshot{ID: "api", Role: "worker", State: "running"},
+		p.MemberSnapshot{ID: "cap", Role: "lead", State: "running"},
+	))
+	s2, err := New(e.root, []p.Project{e.demo}, map[string]p.Host{"demo": e.fd}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s2.Board(t.Context(), j.Claim, p.BoardRequest{Op: "read", Agent: "ghost", Role: "worker"}); err == nil || !strings.Contains(err.Error(), "unknown board member") {
+		t.Fatalf("restart must still refuse an unregistered member: %v", err)
+	}
+	posts, err := s2.Board(t.Context(), j.Claim, p.BoardRequest{Op: "read", Agent: "api", Role: "worker"})
+	if err != nil || len(posts) != 1 {
+		t.Fatalf("restart must keep the bound identity working: %+v %v", posts, err)
 	}
 }
 
@@ -164,6 +252,7 @@ func TestBoardReadArchiveFailureLogStripsPaths(t *testing.T) {
 	e := boardEnv{s: s, root: long}
 	j := claimFor(t, e, "demo")
 	boardPost(t, e, j.Claim, "api", "worker", "p1", "readable post")
+	observeTeamSnapshot(t, e, j.Claim, teamSnapshotWith(p.MemberSnapshot{ID: "api", Role: "worker", State: "running"}))
 
 	// A file where the board_reads directory belongs fails every capture.
 	if err := os.WriteFile(filepath.Join(long, "board_reads"), []byte("occupied"), 0600); err != nil {

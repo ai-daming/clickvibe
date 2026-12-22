@@ -112,9 +112,15 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 		case "tick":
 			// The renewal is the whole contract and happens first: any
 			// optional snapshot body is parsed best-effort afterwards and
-			// can never fail a tick the lease already answered.
+			// can never fail a tick the lease already answered. The Runner's
+			// synchronous registration push (?bind=1) updates only the
+			// claim's member identity binding, never the displayed snapshot.
 			if _, e = s.current(key, true); e == nil {
-				s.setSnapshot(key, r.Body, secret, password)
+				if r.URL.Query().Get("bind") == "1" {
+					s.bindSnapshot(key, r.Body, secret, password)
+				} else {
+					s.setSnapshot(key, r.Body, secret, password)
+				}
 			}
 		case "heartbeat":
 			var v p.RunnerSnapshot

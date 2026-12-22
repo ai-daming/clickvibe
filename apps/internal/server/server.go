@@ -37,6 +37,13 @@ type lease struct {
 	// by the next tick, gone when the lease expires or is released.
 	snapshot *p.TeamSnapshot
 	observed time.Time // receipt time of that snapshot, never refreshed by an empty tick
+	// bound is the claim's server-held member identity binding: each agent
+	// id the Runner has reported on an accepted tick snapshot maps to the
+	// role it was first registered with. It is persisted with the lease so
+	// a Server restart keeps a running team's bound identities, only grows
+	// (a revoked/stopped member stays attributable), and a later assertion
+	// can never overwrite an already-bound member's role.
+	Bound map[string]string `json:"bound,omitempty"`
 }
 type projectLock struct {
 	sync.Mutex

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -195,29 +196,68 @@ func (s *Server) readBoard(key string, j p.Job, r p.BoardRequest) ([]p.Post, err
 	return out, nil
 }
 
-// observedMember reports whether the claim's observed team snapshot names
-// this (agent, role) pair. The snapshot is the server-held claim/member
-// binding: the Runner reports its running members through the tick and the
-// Server sanitizes and keeps it on the lease. The second result reports
-// whether a snapshot has been observed at all — the lease may be too young
-// to carry one, in which case no verdict exists. Callers hold no other
-// server lock here: leases only, never under the archive lock.
-func (s *Server) observedMember(key, agent, role string) (observed bool, bound bool) {
+// rememberMember records one Runner-asserted member identity in the
+// claim's binding under the lease lock. The first registered role is
+// canonical and the binding only grows.
+func rememberMember(l *lease, agent, role string) bool {
+	if agent == "" || agent == "[redacted]" || !snapshotWord.MatchString(agent) || claimKeyPattern.MatchString(agent) || p.Diagnostic(agent) != agent {
+		return false
+	}
+	if role != "lead" && role != "worker" && role != "reviewer" {
+		return false
+	}
+	if l.Bound == nil {
+		l.Bound = make(map[string]string)
+	}
+	if _, seen := l.Bound[agent]; seen {
+		return false
+	}
+	l.Bound[agent] = role
+	return true
+}
+
+// bindRegisteredMember folds an authenticated Runner member registration —
+// the Team's "profile" event, written before that member's session starts —
+// into the claim's identity binding. Newer Runners also push a synchronous
+// binding tick; this path keeps older Runners' first reads bound too.
+func (s *Server) bindRegisteredMember(key, agent, role string) {
+	if key == "" || role != "lead" && role != "worker" && role != "reviewer" {
+		return
+	}
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	l := s.active[key]
-	if l == nil {
-		return false, false
+	if l == nil || !s.now().Before(l.Until) {
+		return
 	}
-	if l.snapshot == nil {
-		return false, false
-	}
-	for _, m := range l.snapshot.Members {
-		if m.ID == agent && m.Role == role {
-			return true, true
+	if rememberMember(l, agent, role) {
+		if err := s.persist(l); err != nil {
+			slog.Error("board binding persist failed", "err", Safe(err))
 		}
 	}
-	return false, true
+}
+
+// boundIdentity resolves a board read's canonical (agent, role) from the
+// claim's server-held member binding. Only authenticated Runner assertions
+// (the synchronous registration tick and the member's profile event) write
+// that binding; the BoardRequest's own identity fields are client-supplied
+// and never trusted on their own. The binding must name the agent and the
+// requested role: an unbound claim (before the Runner's first registration),
+// an unknown agent, or a mismatched role are all refused before anything is
+// read or archived. The caller holds no other server lock here: leases only,
+// never under the archive lock.
+func (s *Server) boundIdentity(key, agent, role string) (string, string, bool) {
+	s.leases.Lock()
+	defer s.leases.Unlock()
+	l := s.active[key]
+	if l == nil || l.Bound == nil {
+		return "", "", false
+	}
+	boundRole, ok := l.Bound[agent]
+	if !ok || boundRole != role {
+		return "", "", false
+	}
+	return agent, boundRole, true
 }
 
 func (s *Server) Board(ctx context.Context, key string, r p.BoardRequest) ([]p.Post, error) {
@@ -231,14 +271,19 @@ func (s *Server) Board(ctx context.Context, key string, r p.BoardRequest) ([]p.P
 	if r.Agent == "" || (r.Role != "lead" && r.Role != "worker" && r.Role != "reviewer") {
 		return nil, errors.New("unknown board member")
 	}
-	// The request's identity fields are the client's word; the only
-	// server-held member fact for a claim is the team snapshot the Runner
-	// reports through its tick. Once one has been observed, an identity it
-	// does not name is forged and refused before anything is read, posted
-	// or archived. No snapshot yet keeps the checks above: the binding is
-	// unavailable, not contradicted.
-	if observed, bound := s.observedMember(key, r.Agent, r.Role); bound && !observed {
-		return nil, errors.New("unknown board member")
+	if r.Op == "read" {
+		// A read fact's reader identity comes from the binding, never from
+		// the request fields: the Runner registers members before their
+		// sessions start, and anything the binding does not name — including
+		// any read before the first registration — is refused before
+		// reading or archiving, so startup can never archive an unbound
+		// identity. Posts keep their existing identity behavior: this gate
+		// is the read archive's contract, not a new posting rule.
+		agent, role, ok := s.boundIdentity(key, r.Agent, r.Role)
+		if !ok {
+			return nil, errors.New("unknown board member")
+		}
+		r.Agent, r.Role = agent, role
 	}
 	s.archive.Lock()
 	defer s.archive.Unlock()

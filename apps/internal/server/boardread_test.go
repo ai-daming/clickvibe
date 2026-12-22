@@ -280,6 +280,7 @@ func TestBoardReadCaptureFailsOpen(t *testing.T) {
 	e := boardEnvFor(t)
 	j := claimFor(t, e, "demo")
 	boardPost(t, e, j.Claim, "api", "worker", "p1", "readable post")
+	observeTeamSnapshot(t, e, j.Claim, teamSnapshotWith(p.MemberSnapshot{ID: "api", Role: "worker", State: "running"}))
 	// A file where the archive directory belongs makes every write fail.
 	if err := os.WriteFile(boardReadsDir(e.root), []byte("occupied"), 0600); err != nil {
 		t.Fatal(err)
