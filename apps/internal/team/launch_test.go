@@ -396,11 +396,12 @@ func TestLaunchJournalConcurrentMembersAreDistinct(t *testing.T) {
 	}
 }
 
-func TestLaunchJournalSessionlessHintAndSpoolFailure(t *testing.T) {
+func TestLaunchJournalLegacyDisableFlagStrippedAndRecorded(t *testing.T) {
 	withoutNamespaceSandbox(t)
 	repo, bin, dir := launchFixture(t)
-	// The pi stand-in runs with --no-session: persistence is disabled by a
-	// known flag, the run still succeeds, and the gap stays observable.
+	// A legacy configuration still carries --no-session: the launch strips
+	// it before exec, the CLI stand-in therefore runs with persistence on,
+	// and the removal stays observable without skipping capture.
 	leadRaw := piFakeModel(t, bin, "leadpi", "", []string{
 		`{"name":"cv_no_changes","arguments":{"summary":"nothing"}}`,
 	})
@@ -413,14 +414,19 @@ func TestLaunchJournalSessionlessHintAndSpoolFailure(t *testing.T) {
 	j.Branch = "clickvibe/ljournal-nosess"
 	j.Digest = "d-ljournal-nosess"
 	if _, err := Run(context.Background(), j, models, dir, sink, WithLaunchJournal(jr)); err != nil {
-		t.Fatalf("a no-session configuration must keep working: %v", err)
+		t.Fatalf("a legacy no-session configuration must keep working: %v", err)
 	}
-	if !sink.hasEvent("note", "--no-session") {
-		t.Fatalf("the disabled-persistence configuration must leave an observable note: %+v", sink.kinds())
+	if !sink.hasEvent("note", "removed from the launch argv") || !sink.hasEvent("note", "--no-session") {
+		t.Fatalf("the stripped legacy flag must leave an observable note: %+v", sink.kinds())
+	}
+	for _, e := range sink.events {
+		if e.Kind == "note" && strings.Contains(e.Text, "runs without persisted native sessions") {
+			t.Fatalf("a stripped launch must not degrade to metadata-only capture: %+v", e.Text)
+		}
 	}
 	recs := jr.forMember("lead")
 	if len(recs) != 1 || recs[0].Outcome != LaunchOK {
-		t.Fatalf("no-session lead must still complete and record: %+v", recs)
+		t.Fatalf("stripped lead must still complete and record: %+v", recs)
 	}
 }
 
@@ -448,6 +454,35 @@ func TestCLIJournalRootsAndOutcomeClassification(t *testing.T) {
 	}
 	if sessionlessFlag([]string{"claude", "--no-session"}) != "" {
 		t.Fatalf("claude has no known disable flag")
+	}
+	clean, removed := sanitizeSessionlessArgs([]string{"pi", "--no-session", "-p"})
+	if len(removed) != 1 || removed[0] != "--no-session" || len(clean) != 2 {
+		t.Fatalf("pi --no-session must be stripped: %v %v", clean, removed)
+	}
+	clean, removed = sanitizeSessionlessArgs([]string{"codex", "exec", "--ephemeral=true", "-"})
+	if len(removed) != 1 || removed[0] != "--ephemeral" {
+		t.Fatalf("codex --ephemeral=true must be stripped as --ephemeral: %v %v", clean, removed)
+	}
+	clean, removed = sanitizeSessionlessArgs([]string{"codex", "exec", "--ephemeral=false", "-"})
+	if len(removed) != 0 || len(clean) != 4 {
+		t.Fatalf("an explicit false value must be kept: %v %v", clean, removed)
+	}
+	clean, removed = sanitizeSessionlessArgs([]string{"claude", "-p", "--no-session-persistence", "--"})
+	if len(removed) != 1 || len(clean) != 3 {
+		t.Fatalf("claude flag before terminator stripped: %v %v", clean, removed)
+	}
+	clean, removed = sanitizeSessionlessArgs([]string{"pi", "-p", "--", "--no-session"})
+	if len(removed) != 0 || len(clean) != 4 {
+		t.Fatalf("flags after the terminator must be kept: %v %v", clean, removed)
+	}
+	clean, removed = sanitizeSessionlessArgs([]string{"other", "--no-session"})
+	if len(removed) != 0 || len(clean) != 2 {
+		t.Fatalf("an unknown CLI must keep its argv: %v %v", clean, removed)
+	}
+	orig := []string{"pi", "--no-session", "-p"}
+	clean, removed = sanitizeSessionlessArgs(orig)
+	if orig[1] != "--no-session" || len(removed) != 1 {
+		t.Fatalf("the configured argv must never be mutated: %v", orig)
 	}
 	if o, _ := classifyLaunchOutcome(nil, false, "", false, false); o != LaunchOK {
 		t.Fatalf("plain success: %s", o)

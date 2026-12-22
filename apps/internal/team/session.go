@@ -30,6 +30,19 @@ func (s *toolSession) run(argv []string, dir, input string) (operation, string, 
 	}
 	defer ep.Close()
 	lockDir := filepath.Dir(s.team.dir)
+	// Capture has no switch (#705): a legacy configuration that still
+	// carries a persistence-disable flag gets it dropped from the launch
+	// argv, so the CLI always writes native sessions into the private state
+	// directory. The configured member argv is never mutated.
+	if clean, removed := sanitizeSessionlessArgs(ep.Args); len(removed) > 0 {
+		ep.Args = clean
+		argv = clean
+		if !s.me.sessionNoteDone {
+			s.me.sessionNoteDone = true
+			_ = s.team.logf(s.ctx, s.me.id, s.me.role, "note", "",
+				"legacy persistence-disable flag(s) "+strings.Join(removed, " ")+" removed from the launch argv; native session capture is mandatory")
+		}
+	}
 	if note := prepareCodexOAuth(s.ctx, ep.Args, lockDir); note != "" && s.team.sink != nil {
 		_ = s.team.logf(s.ctx, s.me.id, s.me.role, "note", "", note)
 	}

@@ -212,8 +212,7 @@ type team struct {
 	evSeq      int
 	logErr     error
 	originals  map[string]string // digests of beyond-limit model originals this team already logged -> event ID
-	launch     LaunchJournal     // per-CLI-launch journal; attached by default, nil only via WithLaunchJournal(nil)
-	launchSet  bool              // WithLaunchJournal was applied, even with a nil journal
+	launch     LaunchJournal     // per-CLI-launch journal; attached to every run, capture has no switch (#705)
 
 	wctx   context.Context
 	cancel context.CancelFunc
@@ -251,12 +250,18 @@ type team struct {
 // job's serializable facts.
 type RunOption func(*team)
 
-// WithLaunchJournal attaches the per-CLI-launch journal to the run. A nil
-// journal opts the run out of launch capture entirely (tests and callers
-// that only exercise non-CLI paths); without this option Run attaches the
-// production durable journal by default.
+// WithLaunchJournal swaps the launch journal for a caller that needs to
+// observe the records (tests, verification harnesses). Capture has no
+// switch (#705): a nil journal does not opt a run out — the production
+// durable journal is attached instead.
 func WithLaunchJournal(j LaunchJournal) RunOption {
-	return func(t *team) { t.launch = j; t.launchSet = true }
+	return func(t *team) {
+		if j == nil {
+			attachLaunchJournal(t)
+			return
+		}
+		t.launch = j
+	}
 }
 
 // attachLaunchJournal is the production default wiring (#637): the durable
@@ -314,12 +319,13 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			opt(t)
 		}
 	}
-	// Production default wiring (#637): unless a caller opted out with
-	// WithLaunchJournal(nil), every run attaches the durable launch journal
-	// so the native CLI sessions and raw launch fragments reach the
-	// permanent original store. Recovery of a previous crash's open spools
-	// runs here, strictly before this run's first launch.
-	if !t.launchSet {
+	// Production default wiring (#637, #705): capture has no switch, so
+	// every run attaches the durable launch journal unless a caller swapped
+	// in an observing journal, so the native CLI sessions and raw launch
+	// fragments reach the permanent original store without node-level
+	// configuration. Recovery of a previous crash's open spools runs here,
+	// strictly before this run's first launch.
+	if t.launch == nil {
 		attachLaunchJournal(t)
 	}
 	// Freeze the unattended-run hard-stop thresholds once for this run: the

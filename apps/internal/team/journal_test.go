@@ -506,9 +506,10 @@ func TestJournalHandoffRefusalKeepsSpoolForSweep(t *testing.T) {
 	}
 }
 
-// Production default wiring (#637): a run whose caller passed no journal
-// option gets the durable journal attached (recovery included, before any
-// launch), while WithLaunchJournal(nil) keeps the run silent on purpose.
+// Production default wiring (#637/#705): a run whose caller passed no
+// journal option gets the durable journal attached (recovery included,
+// before any launch), and an explicit nil journal cannot bypass capture —
+// the production durable journal is attached instead.
 // Run applies this in production; the bwrap-wrapped full-run fixtures are
 // unavailable in this environment, so the wiring decision itself is tested
 // on the team struct the same way Run builds it.
@@ -520,7 +521,7 @@ func TestRunAttachesDurableJournalByDefault(t *testing.T) {
 	}
 	tm2, _, _ := journalTeam(t)
 	WithLaunchJournal(nil)(tm2)
-	if !tm2.launchSet || tm2.launch != nil {
-		t.Fatalf("explicit nil: launchSet=%v launch=%v, want opted-out silence", tm2.launchSet, tm2.launch)
+	if _, ok := tm2.launch.(*durableJournal); !ok {
+		t.Fatalf("explicit nil must not bypass capture (#705): launch is %T, want *durableJournal", tm2.launch)
 	}
 }
