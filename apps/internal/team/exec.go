@@ -303,7 +303,9 @@ var secretPattern = regexp.MustCompile(`(?i)\b(bearer|token|password|passwd|secr
 
 // redactSecrets replaces credential-shaped strings and the values of CV_* and
 // CLICKVIBE_* environment variables with [redacted], so a leaked credential
-// never survives in a bounded, one-line failure cause.
+// never survives in a bounded, one-line failure cause. Every configured
+// credential value is an exact secret by variable name alone: a genuine
+// credential may be any literal, including true/false/null.
 func redactSecrets(s string) string {
 	s = secretPattern.ReplaceAllString(s, "$1 [redacted]")
 	for _, kv := range os.Environ() {
@@ -312,7 +314,10 @@ func redactSecrets(s string) string {
 			continue
 		}
 		k, v := kv[:i], kv[i+1:]
-		if (strings.HasPrefix(k, "CV_") || strings.HasPrefix(k, "CLICKVIBE_")) && v != "" {
+		if v == "" {
+			continue
+		}
+		if (strings.HasPrefix(k, "CV_") || strings.HasPrefix(k, "CLICKVIBE_")) && !githubCIMetadataEnv(k) {
 			s = strings.ReplaceAll(s, v, "[redacted]")
 		}
 	}
@@ -479,12 +484,35 @@ func (t *team) logf(ctx context.Context, agent, role, kind, to, text string) err
 	return t.logEvent(ctx, protocol.Event{Agent: agent, Role: role, Kind: kind, To: to, Text: text})
 }
 
+// outboundEvent applies the shared archive-boundary credential rules to one
+// team event's text — the claim path and its realpath, the standalone claim
+// key and configured credential environment values, each also in JSON-escaped
+// form — so every event outlet shares one boundary instead of each producer
+// remembering it. The raw model materials (#637 model_in/model_out) and the
+// digest-bound original references are kept byte-exact by design: the model
+// works inside the claim directory, and an original event names only its
+// stored digest. Journal summaries already pass journalCore.outbound; the
+// replacement is idempotent there, and applying it again protects any other
+// event kind a producer emits.
+func (t *team) outboundEvent(ev protocol.Event) protocol.Event {
+	switch ev.Kind {
+	case "model_in", "model_out", protocol.OriginalKind:
+		return ev
+	}
+	ev.Text = t.archiveScrubText(ev.Text)
+	return ev
+}
+
 // logEvent stamps one team event with the run's identity facts — the
 // non-secret session marker and the per-run sequence — and writes it. A
 // caller may pre-allocate the ID (an artifact publish binds its pending
 // flag to the ID before any IO); otherwise one is allocated here. A
 // failed write is kept in t.logErr and ends the run at its next gate,
 // exactly like every other lost log line.
+// stampEvent stamps one team event with the run's identity facts — the
+// non-secret session marker and the per-run sequence — and returns it. A
+// caller may pre-allocate the ID (an artifact publish binds its pending
+// flag to the ID before any IO); otherwise one is allocated here.
 func (t *team) stampEvent(ev protocol.Event) protocol.Event {
 	if ev.ID == "" {
 		ev.ID = t.newEventID()
@@ -497,7 +525,7 @@ func (t *team) stampEvent(ev protocol.Event) protocol.Event {
 }
 
 func (t *team) logEvent(ctx context.Context, ev protocol.Event) error {
-	err := t.sink.Log(ctx, t.stampEvent(ev))
+	err := t.sink.Log(ctx, t.stampEvent(t.outboundEvent(ev)))
 	if err != nil {
 		t.mu.Lock()
 		if t.logErr == nil {
@@ -515,7 +543,7 @@ func (t *team) logEvent(ctx context.Context, ev protocol.Event) error {
 // in-place transient retry notes, where a diagnostic outage must not kill
 // a Team the retry just saved.
 func (t *team) logBestEffort(ctx context.Context, agent, role, kind, to, text string) {
-	ev := protocol.Event{ID: t.newEventID(), Agent: agent, Role: role, Kind: kind, To: to, Text: text}
+	ev := t.outboundEvent(protocol.Event{ID: t.newEventID(), Agent: agent, Role: role, Kind: kind, To: to, Text: text})
 	t.mu.Lock()
 	ev.Time = time.Now().UTC().Format(time.RFC3339Nano)
 	ev.Session = t.session
@@ -648,8 +676,11 @@ func (t *team) rememberCurrent(m *member, gen int, line string) {
 	}
 }
 
-// note queues a system note for the member's next model turn.
+// note queues a system note for the member's next model turn. The note is
+// an outbound text to both the event sink and the member's inbox, so it
+// passes the shared archive boundary before either.
 func (t *team) note(id, text string) {
+	text = t.archiveScrubText(text)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	t.logf(ctx, "system", "system", "note", id, oneLine(text))
@@ -850,7 +881,8 @@ func checkCommand(argv []string) string {
 	return oneLine(redactSecrets(strings.Join(argv, " ")))
 }
 
-func (t *team) checks(ctx context.Context, wt string) error {
+func (t *team) checks(ctx context.Context, wt, phase string) error {
+	journal := t.evidenceJournalOf()
 	var passed []string
 	for i, argv := range t.job.Project.Checks {
 		desc := fmt.Sprintf("check %d (%s)", i, checkCommand(argv))
@@ -860,7 +892,15 @@ func (t *team) checks(ctx context.Context, wt string) error {
 			timeout = time.Duration(t.models.TimeoutSeconds) * time.Second
 		}
 		cctx, cancel := context.WithTimeout(ctx, timeout)
-		output, err := t.runCheck(cctx, argv, wt)
+		// The formal check entry (#642): one attributable evidence record per
+		// configured check, real phase and pinned baseline. Checks run with no
+		// member binding — Worker IDs cannot contain '@', and no reviewer or
+		// Lead identity is inferred here. Capture is fail-open: without an
+		// attached journal (nil in direct calls and tests) the run is exactly
+		// the old path and production offers no switch to disable capture.
+		ident := EvidenceIdent{Kind: EvidenceCheck, Session: t.session, Member: "@checks",
+			Role: "system", Deleg: 0, Seq: t.nextCheckEvidenceSeq("@checks"), Inst: t.evidenceInstance()}
+		output, err := t.runCheckEvidence(cctx, argv, wt, journal, ident, checkEvidenceRun{Index: i, Phase: phase, Baseline: t.base})
 		if cctx.Err() != nil {
 			err = cctx.Err()
 		}
@@ -964,6 +1004,13 @@ func (t *team) publish(ctx context.Context, base, cand string, rec protocol.Revi
 // Native observations describe the checkout at command start. A subsequent
 // commit cannot retroactively establish which files the command exercised.
 func (s *toolSession) observeCommand(command, stage, output string) bool {
+	return s.observeCommandSnap(command, stage, output, nil)
+}
+
+// observeCommandSnap is observeCommand with an already-taken checkout
+// snapshot: the native tool path needs the same snapshot for its evidence
+// record, so it is taken once and shared instead of running git twice.
+func (s *toolSession) observeCommandSnap(command, stage, output string, snap *nativeCheckoutSnapshot) bool {
 	m, t := s.me, s.team
 	switch stage {
 	case "started", "completed", "failed":
@@ -979,24 +1026,28 @@ func (s *toolSession) observeCommand(command, stage, output string) bool {
 		// The tick snapshot names this command by its recognized head, for
 		// native commands and cv_exec alike; arguments never travel.
 		s.setActivity(protocol.CommandActivity(command))
-		head, err := privateGit(s.ctx, m.wt, "", "rev-parse", "HEAD")
-		head = strings.TrimSpace(head)
-		if err != nil || head == "" {
+		if snap == nil {
+			taken := nativeCheckoutObservation(s.ctx, m.wt)
+			snap = &taken
+		}
+		head := snap.Head
+		if head == "" {
 			head = "unknown"
 		}
-		status, err := privateGit(s.ctx, m.wt, "", "status", "--porcelain")
-		if err != nil {
+		if snap.StatusErr != "" {
 			head += " (status unknown)"
-		} else if status != "" {
+		} else if snap.Status != "" {
 			head += " (dirty)"
 		}
-		line = fmt.Sprintf("started in %s at %s: %s", m.wt, head, command)
+		// The execution directory is recorded claim-relative so the
+		// credential-bearing claim path never travels outbound.
+		line = fmt.Sprintf("started in %s at %s: %s", t.nativeToolWorktreeLabel(m.wt), head, command)
 	case "completed", "failed":
 		line = fmt.Sprintf("%s %s — %s", stage, command, output)
 	default:
 		return false
 	}
-	line = oneLine(redactSecrets(line))
+	line = oneLine(redactSecrets(t.nativeToolScrubClaimPath(line)))
 	t.mu.Lock()
 	m.progress = append(m.progress, line)
 	if len(m.progress) > 6 {

@@ -269,6 +269,17 @@ func (t *team) inviteRoster(ctx context.Context, sessions []reviewSession, brief
 			for i := range sessions {
 				sessions[i].slot.invite = rec.Round
 				sessions[i].m.invite = rec.Round
+				// The invitation state, per invited reviewer: the round it answers,
+				// its kind and scope, and the candidate or object it binds — so a
+				// re-review invitation is one queryable state change per reviewer,
+				// paired with the sessions and conclusions that followed it.
+				t.emitLifecycle(sessions[i].m, "invited", "", map[string]string{
+					"bodies/round.txt":         fmt.Sprintf("%d", rec.Round),
+					"bodies/kind.txt":          sessions[i].slot.kind,
+					"bodies/scope.txt":         sessions[i].slot.scope,
+					"bodies/candidate.txt":     cand,
+					"bodies/object_digest.txt": objectDigest,
+				})
 			}
 		} else {
 			t.markReviewGap(rec, err)

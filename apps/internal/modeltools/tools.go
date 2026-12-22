@@ -38,8 +38,31 @@ func Reply(text string, err error) Result {
 	return Result{[]map[string]string{{"type": "text", "text": text}}, err != nil}
 }
 
+// ToolReport is one native-tool lifecycle notification from a CLI
+// extension. Every field is the CLI-visible fact the extension observed:
+// the tool name, its call id (the pairing key), the actual arguments and
+// raw result, whether the CLI reported an error, timing when the CLI
+// provided it, and any explicitly named capture gap. Absent facts stay
+// absent; the observer never invents them.
+type ToolReport struct {
+	Stage           string          `json:"stage"`
+	Tool            string          `json:"tool"`
+	CallID          string          `json:"call_id"`
+	ParentCallID    string          `json:"parent_call_id"`
+	Source          string          `json:"source"`
+	Args            json.RawMessage `json:"args"`
+	Result          json.RawMessage `json:"result"`
+	IsError         *bool           `json:"is_error"`
+	DurationMS      *int64          `json:"duration_ms"`
+	DurationSource  string          `json:"duration_source"`
+	FullOutput      *string         `json:"full_output"`
+	FullOutputError string          `json:"full_output_error"`
+	Gaps            []string        `json:"gaps"`
+}
+
 type Handler struct {
 	Command     func(command, stage, output string) bool
+	Tool        func(report ToolReport) bool
 	Definitions []Definition
 	Call        func(id, name string, args json.RawMessage) Result
 	// Steer and Confirm are the internal Pi steering entry (#737). They
@@ -94,11 +117,13 @@ type rpcRequest struct {
 	ID      json.RawMessage `json:"id"`
 	Method  string          `json:"method"`
 	Params  struct {
-		Name                   string          `json:"name"`
-		Arguments              json.RawMessage `json:"arguments"`
-		Protocol               string          `json:"protocolVersion"`
-		ID                     string          `json:"id"`
-		Command, Stage, Output string
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+		Protocol  string          `json:"protocolVersion"`
+		ID        string          `json:"id"`
+		Command   string          `json:"command"`
+		Output    string          `json:"output"`
+		ToolReport
 	} `json:"params"`
 }
 
@@ -113,13 +138,28 @@ func (s Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req rpcRequest
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))
+	// Native tool reports carry the CLI-visible args and raw result (plus a
+	// captured full output when the CLI truncated its own result), so the
+	// loopback body bound accommodates a large single report while remaining
+	// bounded. It is never reachable outside the private loopback endpoint.
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<20))
 	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF || req.Version != "2.0" {
 		http.Error(w, "invalid MCP request", 400)
 		return
 	}
 	if len(req.ID) == 0 {
-		if s.Command != nil && req.Method == "notifications/clickvibe/command" && s.Command(req.Params.Command, req.Params.Stage, req.Params.Output) {
+		pending := false
+		switch req.Method {
+		case "notifications/clickvibe/command":
+			if s.Command != nil {
+				pending = s.Command(req.Params.Command, req.Params.Stage, req.Params.Output)
+			}
+		case "notifications/clickvibe/tool":
+			if s.Tool != nil {
+				pending = s.Tool(req.Params.ToolReport)
+			}
+		}
+		if pending {
 			w.Header().Set("ClickVibe-Inbox", "pending")
 		}
 		w.WriteHeader(http.StatusAccepted)
