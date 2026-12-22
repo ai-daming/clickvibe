@@ -217,6 +217,20 @@ func ownedMarker(root *os.Root, path string) error {
 	if err != nil {
 		return err
 	}
+	if len(b) < len(markerContent) {
+		// The marker file is created before its content is written, so a
+		// concurrent Ensure can observe a still-empty or partially written
+		// marker. A shorter payload that is a prefix of the exact marker
+		// content can only come from that in-flight publication (or a
+		// foreign placeholder that still must not be adopted), so ownership
+		// is reported as not yet established and the caller's existing
+		// unmarked-cache handling decides. Any other shorter content stays
+		// a foreign marker.
+		if strings.HasPrefix(markerContent, string(b)) {
+			return fs.ErrNotExist
+		}
+		return fmt.Errorf("go build cache %s holds a foreign ownership marker", path)
+	}
 	if string(b) != markerContent {
 		return fmt.Errorf("go build cache %s holds a foreign ownership marker", path)
 	}
