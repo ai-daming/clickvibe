@@ -41,12 +41,14 @@ type Config struct {
 	GoCacheRetainDays int      `json:"go_build_cache_retain_days,omitempty"`
 	Models            p.Models `json:"models"`
 
-	// walkOverride and startOverride are test hooks for the storage
-	// collector's I/O and session-failure paths, so the failures are
-	// exercised under root too without permission bits or real process
-	// probes. Both are nil in production.
-	walkOverride  func(string, fs.WalkDirFunc) error
-	startOverride func(int) (string, error)
+	// walkOverride, startOverride and journalEventSink are test hooks for
+	// the storage collector's I/O and session-failure paths and for the
+	// sweep's journal-recovery delivery, so the failures are exercised
+	// under root too without permission bits or a real server. All three
+	// are nil in production.
+	walkOverride     func(string, fs.WalkDirFunc) error
+	startOverride    func(int) (string, error)
+	journalEventSink func(dir string, ev p.Event) error
 }
 type RunTeam func(context.Context, p.Job, p.Models, string, p.Sink, ...team.RunOption) (p.Result, error)
 

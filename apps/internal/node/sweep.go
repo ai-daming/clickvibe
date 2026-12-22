@@ -14,7 +14,12 @@ package node
 // race the sweep), no unarchived pending events remain (the drain owns
 // them: a restart or an upload failure must not lose spooled log events),
 // and every recorded stray session group could be checked and terminated.
-// Cleanup failures are reported per entry as bounded, redacted notes —
+// An unarchived per-launch journal of a dead claim is not left leaking
+// forever either: under the claim's own spool lock the sweep drives the
+// team's own recovery engine to hand the spooled native evidence off —
+// bytes already on disk only, the CLI never re-run — because a re-dispatch
+// mints a new claim, so no resumption would ever recover the old claim's
+// spools. Cleanup failures are reported per entry as bounded, redacted notes —
 // the claim name itself is a credential and never appears — and never
 // block claiming or delivery.
 
@@ -33,6 +38,7 @@ import (
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/team"
 	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
 
@@ -90,6 +96,89 @@ func sweepRuntime(c Config, now time.Time, note func(string)) {
 // reclamation paths.
 func sweepRuntimeWith(c Config, now time.Time, note func(string), remove func(string) error) {
 	sweepRuntimeFacts(c, now, note, remove)
+}
+
+// journalEventSink delivers one journal-recovery event. In production it
+// durably spools the event into the claim's own pending store, exactly as
+// a live team's log sink does; the drain owns delivery and the Server's
+// same-ID dedupe keeps a replayed recovery from double-counting. Tests
+// inject their own sink to observe the events without a server.
+type journalEventSink func(dir string, ev p.Event) error
+
+// spoolJournalEvent durably spools one recovery event into the claim
+// directory's pending store, under a name unique even for two events
+// written within the same nanosecond. A crash mid-write leaves provable
+// residue the sweep reclaims, never a half-written event; the pending
+// files themselves keep the claim until the drain has delivered them.
+func spoolJournalEvent(dir string, ev p.Event) error {
+	if ev.Time == "" {
+		ev.Time = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	if ev.Session == "" {
+		ev.Session = p.RunSession(filepath.Base(dir))
+	}
+	nano := time.Now().UnixNano()
+	for i := 0; ; i++ {
+		path := filepath.Join(dir, fmt.Sprintf("pending-%020d.json", nano+int64(i)))
+		if _, err := os.Lstat(path); err == nil {
+			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return store(path, ev)
+	}
+}
+
+// journalHandoffTimeout bounds one sweep round's journal recovery: an
+// unreadable store or a slow handoff keeps the claim for the next sweep
+// instead of holding the sweep goroutine indefinitely.
+const journalHandoffTimeout = 5 * time.Minute
+
+// sweepJournalHandoff hands off the unarchived per-launch journals of a
+// dead claim. A re-dispatch mints a new claim token and directory, so the
+// old claim's spools have no resumption to recover them — the sweep does,
+// under the claim's own spool lock (only a claim whose lock the sweep
+// already holds reaches this), with the team's own recovery engine:
+// settle closes out complete records, salvage archives an interrupted
+// launch's spooled fragments and any surviving native session files. Only
+// bytes already on disk travel; no CLI is ever re-run. The artifact store
+// is the one the claim recorded at start: a spool left unarchived belongs
+// to a claim that had a store (a store-less handoff ends its spool at
+// Record time), so a missing or unreadable record refuses the handoff and
+// keeps the claim rather than ending spools whose bytes never travelled.
+// Every event the recovery produces is durably spooled into the claim's
+// pending store — the drain delivers, and the Server's same-ID dedupe
+// keeps a replayed round from double-counting. The boolean reports whether
+// every spool reached its end state; any remaining spool keeps the claim.
+func sweepJournalHandoff(c Config, dir, label string, note func(string)) bool {
+	adir, recorded, err := readClaimArtifactDir(dir)
+	if err != nil {
+		note(sweepNote(dir, label, "artifact store record of %s unreadable, journal handoff refused: %v", label, err))
+		return false
+	}
+	if !recorded || adir == "" {
+		note(sweepNote(dir, label, "artifact store of %s unrecorded, journal handoff refused", label))
+		return false
+	}
+	sink := c.journalEventSink
+	if sink == nil {
+		sink = spoolJournalEvent
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), journalHandoffTimeout)
+	defer cancel()
+	team.RecoverClaimSpools(ctx, dir, adir, func(_ context.Context, ev p.Event) error {
+		return sink(dir, ev)
+	}, func(_, text string) {
+		note(text)
+	})
+	if still, err := journalUnarchived(dir); err != nil {
+		note(sweepNote(dir, label, "journal of %s unreadable after the handoff attempt, keeping the directory: %v", label, err))
+		return false
+	} else if still {
+		return false // the engine's own notes name the spools kept
+	}
+	note("handed off " + label + " journal spool(s) to the recorded artifact store")
+	return true
 }
 
 // sweepRuntimeFacts is sweepRuntime with the round's structured outcome:
@@ -224,6 +313,7 @@ func sweepRuntimeFacts(c Config, now time.Time, note func(string), remove func(s
 			continue
 		}
 		pending := false
+		journal := false
 		for _, de := range inside {
 			if strings.HasPrefix(de.Name(), "pending-") && strings.HasSuffix(de.Name(), ".json") {
 				pending = true
@@ -243,8 +333,19 @@ func sweepRuntimeFacts(c Config, now time.Time, note func(string), remove func(s
 				continue
 			}
 			pending = j
+			journal = j
 		}
 		if pending {
+			// The spool lock is ours, so no live run owns this claim. An
+			// unarchived per-launch journal whose claim died — a
+			// re-dispatch left it behind — is handed off here with the
+			// team's own recovery engine, before anything else: bytes
+			// already on disk only, no CLI ever re-run. The events the
+			// recovery spooled keep the claim for the drain to deliver;
+			// a failed handoff keeps the claim for a later sweep.
+			if journal {
+				sweepJournalHandoff(c, dir, label, note)
+			}
 			// Unarchived events first; the claim stays for the drain. But
 			// interrupted writes of the shared atomic-save mechanism are
 			// reclaimed here, under the claim's own spool lock: only
