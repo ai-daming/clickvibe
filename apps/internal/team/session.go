@@ -49,9 +49,14 @@ func (s *toolSession) run(argv []string, dir, input string) (operation, string, 
 	args, streamClaude := claudeStreamArgv(args)
 	var extractor *claudeStreamExtractor
 	var stdoutW io.Writer
+	var dpx *claudeDuplex
 	if streamClaude {
 		extractor = newClaudeStreamExtractor()
 		stdoutW = extractor
+		if claudeDuplexArgv(argv) {
+			args = claudeDuplexInputArgv(args)
+			dpx = newClaudeDuplex(s, input, extractor)
+		}
 	}
 	// One span per actual CLI launch: the raw streams are captured before
 	// any parsing (the extractor still sees its bytes), and the native
@@ -60,7 +65,7 @@ func (s *toolSession) run(argv []string, dir, input string) (operation, string, 
 	// behaves exactly as before.
 	span := s.team.startLaunch(s.me, argv, s.attempt, input, state)
 	s.launch = span
-	if span != nil && span.capture != nil && streamClaude {
+	if span != nil && span.capture != nil && streamClaude && dpx == nil {
 		// The extractor still sees its bytes; the capture taps them first.
 		stdoutW = &tappedLaunchWriter{w: extractor, cap: span.capture, stream: "stdout"}
 	}
@@ -97,7 +102,15 @@ func (s *toolSession) run(argv []string, dir, input string) (operation, string, 
 			}
 		}
 	}
+	notify := func(pid int) {
+		started(pid)
+		received()
+	}
 	stdout, err := func() (string, error) {
+		if dpx != nil {
+			_, err := runIsolatedModelDuplex(s.ctx, args, argv, dir, env, ep.Env, extractor, spanCapture(span), notify, dpx.send)
+			return "", dpx.complete(argv, err)
+		}
 		if launch, ok := mapCodexAppArgs(args); ok {
 			out, err := s.runCodexApp(launch, argv, dir, input, env, ep.Env, stdoutW, spanCapture(span), started)
 			if !errors.Is(err, errCodexAppProtocol) {
@@ -117,17 +130,14 @@ func (s *toolSession) run(argv []string, dir, input string) (operation, string, 
 			span = s.team.startLaunch(s.me, argv, s.attempt, input, state)
 			s.launch = span
 		}
-		return runIsolatedModelWithStdout(s.ctx, args, argv, dir, input, env, ep.Env, stdoutW, spanCapture(span), func(pid int) {
-			started(pid)
-			received()
-		}, func() {
+		return runIsolatedModelWithStdout(s.ctx, args, argv, dir, input, env, ep.Env, stdoutW, spanCapture(span), notify, func() {
 			// Streaming stdout/stderr is progress: the member watchdog observes
 			// the process itself, not only its tool calls, so a chatty CLI that
 			// is still working is never killed.
 			s.prog.touch()
 		})
 	}()
-	if extractor != nil {
+	if extractor != nil && (dpx == nil || err == nil) {
 		stdout = extractor.Text()
 	}
 	s.mu.Lock()
