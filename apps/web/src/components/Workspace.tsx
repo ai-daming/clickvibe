@@ -1,0 +1,290 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { apiGet } from '../api/client'
+import type { ConvView, Item, ItemsResponse, Message, ProjectsResponse, TalkTurn } from '../api/types'
+import { normalizeConvView } from '../lib/derive'
+import Canvas from './Canvas'
+import ChatPane from './ChatPane'
+import ConversationList from './ConversationList'
+import StartPage from './StartPage'
+
+// Workspace owns the workbench data: projects, the conversation list, the
+// selected conversation's snapshot and the desk items of bound issues.
+// Every fetch carries a generation ticket so a late response from a
+// superseded scope (conversation switched mid-flight) is discarded and can
+// never overwrite the currently selected conversation.
+export default function Workspace() {
+  const [projects, setProjects] = useState<string[]>([])
+  const [modelEnabled, setModelEnabled] = useState(true)
+  const [convs, setConvs] = useState<ConvView[]>([])
+  const [items, setItems] = useState<Item[]>([])
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [conv, setConv] = useState<ConvView | null>(null)
+  // Issue-side discussion of the bound conversation, keyed by conversation
+  // and issue identity. The key makes stale data from a previously opened
+  // conversation invisible during the in-flight discussion fetch: setConv(B)
+  // renders immediately with B's own snapshot while A's discussion result is
+  // still held, and it can never be shown against B.
+  const [issueDiscussion, setIssueDiscussion] = useState<{ convId: string; issueId: string; messages: Message[] } | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [listError, setListError] = useState<string | null>(null)
+  const [projectFilter, setProjectFilter] = useState('')
+  const [listOpen, setListOpen] = useState(false)
+  const [mobilePane, setMobilePane] = useState<'chat' | 'details'>('chat')
+  // One shared in-flight state for every desk action (approve, pause, reply…):
+  // the left decision card and the right delivery card each render an
+  // approve entry, and both must disable together so an in-flight
+  // /api/actions request can never be submitted twice.
+  const [actionBusy, setActionBusy] = useState(false)
+
+  const convGen = useRef(0)
+  const listGen = useRef(0)
+  const itemsGen = useRef(0)
+
+  const itemOf = useCallback(
+    (c: ConvView) => (c.issue_id ? items.find((i) => i.project === c.project && i.issue.id === c.issue_id) : undefined),
+    [items],
+  )
+
+  const refreshList = useCallback(async () => {
+    const mine = ++listGen.current
+    try {
+      const d = await apiGet<{ conversations: ConvView[] }>('/api/conversations')
+      if (mine !== listGen.current) return
+      setConvs((d.conversations ?? []).map(normalizeConvView))
+      setListError(null)
+    } catch (err) {
+      if (mine !== listGen.current) return
+      setListError(err instanceof Error ? err.message : '读取会话列表失败')
+    }
+  }, [])
+
+  const refreshItems = useCallback(async () => {
+    const mine = ++itemsGen.current
+    try {
+      const d = await apiGet<ItemsResponse>('/api/items')
+      if (mine !== itemsGen.current) return
+      setItems(d.items ?? [])
+    } catch {
+      // The desk list is an enhancement over the conversation snapshot;
+      // a failed read keeps the last known items instead of blanking the
+      // workbench. The next tick retries.
+    }
+  }, [])
+
+  const openConv = useCallback(
+    async (id: string) => {
+      const mine = ++convGen.current
+      try {
+        const c = await apiGet<ConvView>(`/api/conversations/${encodeURIComponent(id)}`)
+        if (mine !== convGen.current) return // switched away mid-flight: drop
+        setConv(normalizeConvView(c))
+        setSelectedId(id)
+        setError(null)
+        if (c.issue_id && c.project) {
+          // The bound conversation snapshot carries only the user's own
+          // messages plus status templates; the Lead's questions and the
+          // issue-side discussion live in /api/issues/discussion, which the
+          // server merges with this conversation's own server notices.
+          try {
+            const d = await apiGet<ConvView>(
+              `/api/issues/discussion?project=${encodeURIComponent(c.project)}&issue=${encodeURIComponent(c.issue_id)}`,
+            )
+            if (mine !== convGen.current) return
+            const msgs = Array.isArray(d.messages) ? d.messages : []
+            setIssueDiscussion(msgs.length ? { convId: id, issueId: c.issue_id ?? '', messages: msgs } : null)
+          } catch {
+            if (mine !== convGen.current) return
+            setIssueDiscussion(null) // keep the snapshot timeline on failure
+          }
+        } else {
+          setIssueDiscussion(null)
+        }
+      } catch (err) {
+        if (mine !== convGen.current) return
+        setConv(null)
+        setError(err instanceof Error ? err.message : '读取会话失败')
+      }
+    },
+    [],
+  )
+
+  const select = useCallback(
+    (id: string) => {
+      void openConv(id)
+      setMobilePane('chat')
+      setListOpen(false)
+    },
+    [openConv],
+  )
+
+  const refreshSelected = useCallback(async () => {
+    if (selectedId) await openConv(selectedId)
+    void refreshList()
+    void refreshItems()
+  }, [selectedId, openConv, refreshList, refreshItems])
+
+  const newRequirement = useCallback(() => {
+    convGen.current++ // in-flight detail responses die here
+    setSelectedId(null)
+    setConv(null)
+    setIssueDiscussion(null)
+    setError(null)
+    setListOpen(false)
+  }, [])
+
+  const onCreated = useCallback(
+    (turn: TalkTurn) => {
+      setConv({
+        id: turn.conversation_id,
+        kind: 'web',
+        project: turn.item?.project ?? '',
+        messages: [],
+        drafts: [],
+        confirms: {},
+        updated_at: new Date().toISOString(),
+      })
+      setSelectedId(turn.conversation_id)
+      // The talk response is only a turn receipt; the authoritative
+      // snapshot (project, messages, draft) comes from reading the real
+      // conversation right after creation.
+      void openConv(turn.conversation_id)
+      void refreshList()
+    },
+    [openConv, refreshList],
+  )
+
+  // Initial load + background refresh while visible (old console cadence).
+  useEffect(() => {
+    let stopped = false
+    const bootstrap = async () => {
+      try {
+        const d = await apiGet<ProjectsResponse>('/api/projects')
+        if (!stopped) {
+          setProjects(d.projects ?? [])
+          setModelEnabled(d.model_enabled !== false)
+        }
+      } catch (err) {
+        if (!stopped) setError(err instanceof Error ? err.message : '读取项目失败')
+      }
+      void refreshList()
+      void refreshItems()
+    }
+    void bootstrap()
+    const timer = setInterval(() => {
+      if (document.hidden || stopped) return
+      void refreshList()
+      void refreshItems()
+    }, 30000)
+    return () => {
+      stopped = true
+      clearInterval(timer)
+    }
+  }, [refreshList, refreshItems])
+
+  const selectedTurn = useMemo(
+    () => (selectedId && conv ? itemOf(conv) : undefined),
+    [selectedId, conv, itemOf],
+  )
+
+  return (
+    <div className="flex min-h-0 flex-1" data-testid="workspace">
+      <div className={`${listOpen ? 'fixed inset-0 z-40 bg-surface lg:static lg:z-auto' : 'hidden lg:block'} lg:border-r lg:border-line`}>
+        <ConversationList
+          conversations={convs}
+          itemOf={itemOf}
+          projects={projects}
+          projectFilter={projectFilter}
+          onFilterChange={setProjectFilter}
+          selectedId={selectedId}
+          onSelect={select}
+          onNew={newRequirement}
+          modelEnabled={modelEnabled}
+          open={listOpen}
+          onClose={() => setListOpen(false)}
+        />
+      </div>
+
+      {conv ? (
+        <div className="flex min-h-0 flex-1 flex-col lg:grid lg:grid-cols-2">
+          <section className={`flex min-h-0 flex-col ${mobilePane === 'chat' ? '' : 'hidden lg:flex'}`}>
+            <ChatPane
+              key={conv.id}
+              conv={conv}
+              issueMessages={
+                issueDiscussion &&
+                issueDiscussion.convId === conv.id &&
+                issueDiscussion.issueId === (conv.issue_id ?? '')
+                  ? issueDiscussion.messages
+                  : null
+              }
+              item={selectedTurn}
+              modelEnabled={modelEnabled}
+              actionBusy={actionBusy}
+              onActionBusyChange={setActionBusy}
+              onRefresh={() => void refreshSelected()}
+              onActionError={setError}
+            />
+          </section>
+          <div className={`min-h-0 ${mobilePane === 'details' ? '' : 'hidden lg:block'}`}>
+            <Canvas
+              conv={conv}
+              item={selectedTurn}
+              actionBusy={actionBusy}
+              onActionBusyChange={setActionBusy}
+              onRefresh={() => void refreshSelected()}
+              onActionError={setError}
+            />
+          </div>
+        </div>
+      ) : (
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          {error ? (
+            <div role="alert" className="mx-auto mt-10 max-w-md rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
+              {error}
+            </div>
+          ) : (
+            <StartPage projects={projects} modelEnabled={modelEnabled} onCreated={onCreated} />
+          )}
+        </div>
+      )}
+
+      {/* Mobile pane switcher + sidebar opener */}
+      <div className="fixed bottom-4 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 lg:hidden">
+        {conv && (
+          <>
+            <button
+              type="button"
+              onClick={() => setMobilePane('chat')}
+              className={`rounded-full px-3 py-1.5 text-sm shadow ${mobilePane === 'chat' ? 'bg-accent text-white' : 'bg-surfaceRaised text-ink'}`}
+            >
+              对话
+            </button>
+            <button
+              type="button"
+              onClick={() => setMobilePane('details')}
+              className={`rounded-full px-3 py-1.5 text-sm shadow ${mobilePane === 'details' ? 'bg-accent text-white' : 'bg-surfaceRaised text-ink'}`}
+            >
+              进展与详情
+            </button>
+          </>
+        )}
+        {!listOpen && (
+          <button
+            type="button"
+            aria-label="打开会话列表"
+            onClick={() => setListOpen(true)}
+            className="rounded-full bg-surfaceRaised px-3 py-1.5 text-sm text-ink shadow"
+          >
+            会话
+          </button>
+        )}
+      </div>
+
+      {listError && (
+        <div role="alert" className="fixed right-4 top-16 z-30 max-w-xs rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
+          {listError}
+        </div>
+      )}
+    </div>
+  )
+}
