@@ -1,0 +1,485 @@
+package intake
+
+// Permanent evidence for every actual Intake model call (#641).
+//
+// Each model invocation is captured into a durable local spool under the
+// Intake data directory: original prompt, raw output, tool calls and
+// results, material references with the digest of the exact bytes read,
+// obtainable native session bytes, usage, judgment and outcome. The spool is
+// group-addressed by the original private conversation identity and keyed to
+// the triggering message/draft so a restart or archive retry can hand the
+// same bytes off without re-running the model or creating another Issue.
+//
+// Inference and the user-visible response are fail-open: an archive outage
+// never fails the discussion and never drops the local original. Cleanup is
+// fail-closed: the private CLI state directory and spool stay until the
+// captured bytes are safely persisted locally and, after a successful
+// handoff, the Server confirms every attachment and the call record.
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/internal/dialog"
+	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
+	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+type archiveWriter interface {
+	Archive(context.Context, protocol.IntakeRecord) error
+	ArchiveAttachment(context.Context, string, protocol.IntakeAttachmentMeta, io.Reader) (protocol.IntakeAttachment, error)
+}
+
+// roundCapture carries the per-request call identity and links. It is
+// attached to a per-request copy of modelRunner, never shared across turns.
+type roundCapture struct {
+	spool        *callSpool
+	sink         archiveWriter
+	server       string
+	token        string
+	scope        protocol.IntakeScope
+	archiveToken string
+	messageID    string
+	confirmTag   string
+	seqBase      int64
+
+	mu      sync.Mutex
+	calls   []*captureCall
+	last    *captureCall
+	current *captureCall
+	callSeq int
+	issue   string
+}
+
+type captureCall struct {
+	key string
+	seq int64
+	dir string
+	mu  sync.Mutex
+	env spoolEnvelope
+}
+
+func newRoundCapture(cfg Config, token string, q dialog.Request, sink archiveWriter) *roundCapture {
+	scope := protocol.IntakeScope{}
+	if q.IntakeScope != nil && q.IntakeScope.Valid() == nil {
+		scope = *q.IntakeScope
+	} else {
+		// Backward-compatible fallback for an older Connector that does
+		// not send the stable conversation identity yet. New Connectors
+		// always supply q.IntakeScope; the Server still resolves the
+		// authoritative scope from the archive credential/binding.
+		scope = protocol.IntakeScope{
+			Channel:      protocol.IntakeChannelWeb,
+			Conversation: "round:" + protocol.RunSession(q.Scope),
+			Project:      q.Project,
+		}
+	}
+	messageID := ""
+	if n := len(q.Messages); n > 0 {
+		messageID = q.Messages[n-1].ID
+	}
+	if messageID == "" && len(q.Messages) > 0 && q.Messages[len(q.Messages)-1].Seq > 0 {
+		// Legacy fallback key when the Connector has not added Message.ID.
+		messageID = fmt.Sprintf("mseq-%d", q.Messages[len(q.Messages)-1].Seq)
+	}
+	confirmTag := ""
+	if messageID == "" {
+		if q.Pending != nil && q.Pending.RequestID != "" {
+			confirmTag = q.Pending.RequestID
+		} else if q.Pending != nil && q.Pending.Version > 0 {
+			confirmTag = fmt.Sprintf("v%d", q.Pending.Version)
+		} else {
+			confirmTag = "round"
+		}
+	}
+	seqBase := q.ArchiveSeq
+	if seqBase == 0 && len(q.Messages) > 0 {
+		seqBase = q.Messages[len(q.Messages)-1].Seq
+	}
+	return &roundCapture{
+		spool: newCallSpool(cfg), sink: sink, server: cfg.Server, token: token,
+		scope: scope, archiveToken: q.ArchiveToken, messageID: messageID,
+		confirmTag: confirmTag, seqBase: seqBase,
+	}
+}
+
+func (r *roundCapture) prefix() string {
+	if r.messageID != "" {
+		return r.messageID
+	}
+	return "confirm:" + r.confirmTag
+}
+
+func (r *roundCapture) sessionMarker() string {
+	s := r.scope
+	return protocol.RunSession(strings.Join([]string{s.Channel, s.Conversation, s.User, s.Project, s.Chat, s.Bot, s.Root}, "\x00"))
+}
+
+func (r *roundCapture) nextKey(kind string) (key string, seq int64, dir string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := 0; i < 1000; i++ {
+		r.callSeq++
+		n := r.callSeq
+		seq = r.seqBase + int64(n)
+		if r.seqBase == 0 {
+			seq = int64(n)
+		}
+		key = fmt.Sprintf("%s:call:%02d:%s", r.prefix(), n, kind)
+		dir = spoolDirFor(r.spool.root, r.scope, key)
+		if _, err := os.Stat(dir); os.IsNotExist(err) {
+			return key, seq, dir
+		}
+	}
+	return "", 0, ""
+}
+
+func (r *roundCapture) begin(kind, prompt, cli, model string) *captureCall {
+	key, seq, dir := r.nextKey(kind)
+	if key == "" {
+		return nil
+	}
+	rec := protocol.IntakeRecord{
+		Scope: r.scope,
+		Key:   key,
+		Kind:  protocol.IntakeKindCall,
+		Time:  time.Now().UTC().Format(time.RFC3339Nano),
+		Seq:   seq,
+		Call: &protocol.IntakeCall{
+			Kind: "discussion", Session: r.sessionMarker(), Launch: int(seq), Attempt: 1,
+			CLI: cli, Model: model, Input: prompt, Outcome: "running",
+		},
+	}
+	rec.Call.Kind = kind
+	clearLast := func() {
+		r.mu.Lock()
+		r.last = nil
+		r.mu.Unlock()
+	}
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+		clearLast()
+		slog.Warn("intake call spool unavailable", "reason", "cannot create spool root")
+		return nil
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		clearLast()
+		slog.Warn("intake call spool unavailable", "reason", "cannot claim call directory")
+		return nil
+	}
+	env := spoolEnvelope{Record: rec, ArchiveToken: r.archiveToken}
+	if err := persistSpoolEnvelope(dir, env); err != nil {
+		os.RemoveAll(dir)
+		clearLast()
+		slog.Warn("intake call spool unavailable", "reason", "cannot persist call record")
+		return nil
+	}
+	c := &captureCall{key: key, seq: seq, dir: dir, env: env}
+	markSpoolActive(dir)
+	r.mu.Lock()
+	r.calls = append(r.calls, c)
+	r.last = c
+	r.current = c
+	r.mu.Unlock()
+	return c
+}
+
+func (r *roundCapture) endCurrent(c *captureCall) {
+	if c == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.current == c {
+		r.current = nil
+	}
+	r.mu.Unlock()
+}
+
+func (r *roundCapture) setLastDecision(decision string) {
+	r.mu.Lock()
+	c := r.last
+	r.mu.Unlock()
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.env.Record.Call.Decision = decision
+	c.mu.Unlock()
+}
+
+func (r *roundCapture) setIssue(issue string) {
+	if issue == "" {
+		return
+	}
+	r.mu.Lock()
+	r.issue = issue
+	r.mu.Unlock()
+}
+
+func (r *roundCapture) observeMaterial(a Attachment, b []byte) {
+	r.mu.Lock()
+	c := r.current
+	r.mu.Unlock()
+	if c == nil {
+		return
+	}
+	sum := sha256.Sum256(b)
+	ref := a.ID
+	if ref == "" {
+		ref = a.Ref
+	}
+	if ref == "" {
+		ref = a.Name
+	}
+	if ref == "" {
+		return
+	}
+	m := protocol.IntakeMaterial{Ref: ref, Digest: hex.EncodeToString(sum[:])}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, old := range c.env.Record.Call.Material {
+		if old.Ref == m.Ref && old.Digest == m.Digest && old.Version == m.Version {
+			return
+		}
+	}
+	c.env.Record.Call.Material = append(c.env.Record.Call.Material, m)
+}
+
+func (c *captureCall) addTool(name string, args json.RawMessage, res modeltools.Result) {
+	if c == nil {
+		return
+	}
+	out, err := json.Marshal(res)
+	if err != nil {
+		out = []byte(err.Error())
+	}
+	c.mu.Lock()
+	c.env.Record.Call.Tools = append(c.env.Record.Call.Tools, protocol.IntakeToolCall{
+		Name: name, Input: string(args), Output: string(out),
+	})
+	c.mu.Unlock()
+}
+
+func (c *captureCall) update(fn func(*protocol.IntakeCall)) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.env.Record.Call != nil {
+		fn(c.env.Record.Call)
+	}
+	c.mu.Unlock()
+}
+
+func (c *captureCall) addMissing(gap string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	appendMissingRecord(&c.env.Record, gap)
+	c.mu.Unlock()
+}
+
+func (c *captureCall) setOutcome(outcome, cause string) {
+	c.update(func(call *protocol.IntakeCall) {
+		call.Outcome = outcome
+		if cause != "" {
+			call.Cause = cause
+		}
+	})
+}
+
+func (c *captureCall) persist() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	env := c.env
+	c.mu.Unlock()
+	if env.Record.Call != nil && env.Record.Call.Kind == "" {
+		return errors.New("call record without kind")
+	}
+	return persistSpoolEnvelope(c.dir, env)
+}
+
+// salvage copies any allowlisted native session bytes out of the private CLI
+// state inside this call's spool directory into the durable call files. It
+// leaves the state directory in place when copying fails (fail-closed).
+func (c *captureCall) salvage() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	env := c.env
+	c.mu.Unlock()
+	_, err := salvageCLIState(c.dir, &env)
+	c.mu.Lock()
+	c.env.Record = env.Record
+	c.mu.Unlock()
+	return err
+}
+
+// observeTools wraps the outermost tool handler so every real tool call and
+// result from all composed layers (project, material, draft, authorization,
+// ready) is captured with the call it belonged to.
+func observeTools(h modeltools.Handler, c *captureCall) modeltools.Handler {
+	if c == nil {
+		return h
+	}
+	next := h.Call
+	h.Call = func(id, name string, args json.RawMessage) modeltools.Result {
+		res := next(id, name, args)
+		c.addTool(name, args, res)
+		return res
+	}
+	return h
+}
+
+// finalize links every call of the round to the draft version and Issue it
+// contributed to (when any), then persists the finalized records locally.
+func (r *roundCapture) finalize(q dialog.Request, result dialog.Response) {
+	if r == nil {
+		return
+	}
+	draftVersion := 0
+	if result.Draft != nil {
+		draftVersion = result.Draft.Version
+	} else if q.Pending != nil && (result.Reuse != "" || q.Confirm) {
+		draftVersion = q.Pending.Version
+	} else if q.Pending != nil {
+		r.mu.Lock()
+		hasDraftAuth := false
+		for _, c := range r.calls {
+			if c.env.Record.Call.Kind == "draft_authorize" {
+				hasDraftAuth = true
+			}
+		}
+		r.mu.Unlock()
+		if hasDraftAuth {
+			draftVersion = q.Pending.Version
+		}
+	}
+	issue := result.Reuse
+	r.mu.Lock()
+	if issue == "" {
+		issue = r.issue
+	}
+	calls := append([]*captureCall(nil), r.calls...)
+	r.mu.Unlock()
+	for _, c := range calls {
+		c.update(func(call *protocol.IntakeCall) {
+			if call.DraftVersion == 0 && draftVersion > 0 {
+				call.DraftVersion = draftVersion
+			}
+			if call.Issue == "" && issue != "" {
+				call.Issue = issue
+			}
+		})
+		if err := c.persist(); err != nil {
+			slog.Warn("intake call archive pending", "reason", "cannot persist finalized call record")
+		}
+	}
+}
+
+func (r *roundCapture) handoff(ctx context.Context) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	calls := append([]*captureCall(nil), r.calls...)
+	r.mu.Unlock()
+	if len(calls) == 0 {
+		return
+	}
+	hctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	for _, c := range calls {
+		sink := r.sink
+		// A per-entry archive token is authoritative and survives restarts.
+		if c.env.ArchiveToken != "" {
+			sink = intakeapi.NewArchiveClient(r.server, r.token, c.env.ArchiveToken)
+		}
+		if sink == nil {
+			unmarkSpoolActive(c.dir)
+			return
+		}
+		if err := archiveSpoolEntry(hctx, sink, c.dir); err != nil {
+			slog.Warn("intake call archive pending", "kind", c.env.Record.Call.Kind, "reason", archiveReason(err))
+		}
+		unmarkSpoolActive(c.dir)
+	}
+	// Retry other pending calls of this same original conversation while an
+	// authenticated archive client for it is live. Each entry carries its
+	// own persisted archive token, so a retry never needs a new model call.
+	r.drainScope(hctx)
+}
+
+func (r *roundCapture) drainScope(ctx context.Context) {
+	entries, err := os.ReadDir(r.spool.entriesDir())
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		dir := filepath.Join(r.spool.entriesDir(), ent.Name())
+		if spoolIsActive(dir) {
+			continue
+		}
+		env, err := readSpoolEnvelope(dir)
+		if err != nil || env.Record.Scope != r.scope {
+			continue
+		}
+		var sink archiveWriter
+		if env.ArchiveToken != "" {
+			sink = intakeapi.NewArchiveClient(r.server, r.token, env.ArchiveToken)
+		} else if r.archiveToken == "" {
+			continue
+		} else {
+			sink = r.sink
+		}
+		if sink == nil {
+			continue
+		}
+		// Mark active while handing off so concurrent requests cannot race
+		// the same spool directory.
+		markSpoolActive(dir)
+		if err := archiveSpoolEntry(ctx, sink, dir); err != nil {
+			slog.Warn("intake call archive pending", "reason", archiveReason(err))
+		}
+		unmarkSpoolActive(dir)
+	}
+}
+
+func archiveReason(err error) string {
+	if err == nil {
+		return ""
+	}
+	var f *intakeapi.Failure
+	if errors.As(err, &f) {
+		if strings.Contains(f.Reason, "HTTP 409") {
+			return "archive conflict"
+		}
+		return f.Operation + ": " + f.Reason
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "intake archive key conflict") || strings.Contains(msg, "HTTP 409") {
+		return "archive conflict"
+	}
+	if strings.Contains(msg, "spool") {
+		return "local spool error"
+	}
+	return "archive unavailable"
+}

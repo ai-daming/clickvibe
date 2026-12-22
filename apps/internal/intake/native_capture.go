@@ -9,26 +9,23 @@ package intake
 // directory is removed.
 
 import (
-	"bufio"
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
-	"github.com/klauspost/compress/zstd"
 )
 
 const (
@@ -125,6 +122,19 @@ func intakePrivateCLI(parent string, argv []string) (key, state string, err erro
 		}
 	}
 	return key, state, nil
+}
+
+var sessionlessLogged sync.Map
+
+func noteSessionless(removed []string) {
+	if len(removed) == 0 {
+		return
+	}
+	key := strings.Join(removed, " ")
+	if _, loaded := sessionlessLogged.LoadOrStore(key, true); loaded {
+		return
+	}
+	slog.Warn("legacy persistence-disable flag(s) removed from Intake model argv; native session capture is mandatory", "flags", key)
 }
 
 func nativeCLIFor(argv []string) string {
@@ -262,20 +272,19 @@ func nativeFileAllowlist(cli, rel string) (kind, format, encoding string, ok boo
 	return "", "", "", false
 }
 
-func scrubNativeErr(err error) string {
-	if err == nil {
+// nativeErrCategory keeps diagnostics bounded and free of private host or
+// spool paths while still distinguishing missing and permission failures.
+func nativeErrCategory(err error) string {
+	switch {
+	case err == nil:
 		return ""
+	case errors.Is(err, os.ErrPermission):
+		return "permission denied"
+	case errors.Is(err, fs.ErrNotExist):
+		return "missing"
+	default:
+		return "I/O error"
 	}
-	msg := strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\r' || r == '\t' {
-			return ' '
-		}
-		return r
-	}, err.Error())
-	if len(msg) > 160 {
-		msg = msg[:160] + "…"
-	}
-	return msg
 }
 
 // discoverNativeFiles walks only the allowlisted native-session roots of the
@@ -304,7 +313,7 @@ func discoverNativeFiles(cli, stateDir string) ([]nativeFile, []string) {
 			continue
 		}
 		if err != nil {
-			gaps = append(gaps, "cannot inspect "+rootRel+": "+scrubNativeErr(err))
+			gaps = append(gaps, "cannot inspect "+rootRel+": "+nativeErrCategory(err))
 			continue
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
@@ -395,7 +404,7 @@ func copyNativeFiles(spoolDir, cli string, files []nativeFile) ([]archivedNative
 	for _, file := range files {
 		entry, local, err := copyOneNative(spoolDir, cli, file)
 		if err != nil {
-			gaps = append(gaps, "copy native session "+file.Name+": "+scrubNativeErr(err))
+			gaps = append(gaps, "copy native session "+file.Name+": "+nativeErrCategory(err))
 			continue
 		}
 		out = append(out, archivedNative{Entry: entry, LocalPath: local, OriginalRel: file.Name, Encoding: file.Encoding})
@@ -454,311 +463,6 @@ func contentTypeForNative(name string) string {
 	}
 }
 
-// scanJSONLines reads newline-delimited JSON with a bounded per-line buffer;
-// oversized lines are skipped rather than unboundedly buffered.
-func scanJSONLines(r io.Reader, fn func(line []byte)) {
-	br := bufio.NewReaderSize(r, 64<<10)
-	var buf []byte
-	oversized := false
-	for {
-		chunk, err := br.ReadSlice('\n')
-		if len(chunk) > 0 && !oversized {
-			if len(buf)+len(chunk) > nativeMaxLine {
-				buf = nil
-				oversized = true
-			} else {
-				buf = append(buf, chunk...)
-			}
-		}
-		if errors.Is(err, bufio.ErrBufferFull) {
-			continue
-		}
-		if !oversized && len(buf) > 0 {
-			line := bytes.TrimSpace(buf)
-			if len(line) > 0 {
-				fn(line)
-			}
-		}
-		buf = buf[:0]
-		oversized = false
-		if err != nil {
-			return
-		}
-	}
-}
-
-func scanNativeFile(f *archivedNative, fn func(line []byte)) {
-	file, err := os.Open(f.LocalPath)
-	if err != nil {
-		return
-	}
-	defer file.Close()
-	var r io.Reader = file
-	var zr *zstd.Decoder
-	if f.Encoding == "zstd" {
-		zr, err = zstd.NewReader(file)
-		if err != nil {
-			return
-		}
-		defer zr.Close()
-		r = zr
-	}
-	scanJSONLines(r, fn)
-}
-
-func decodeJSONObject(raw json.RawMessage) (map[string]json.RawMessage, bool) {
-	var m map[string]json.RawMessage
-	if len(bytes.TrimSpace(raw)) == 0 || json.Unmarshal(raw, &m) != nil || m == nil {
-		return nil, false
-	}
-	return m, true
-}
-
-func jsonString(raw json.RawMessage) string {
-	var s string
-	if len(raw) > 0 && json.Unmarshal(raw, &s) == nil {
-		return s
-	}
-	return ""
-}
-
-func jsonInt(raw json.RawMessage) (int64, bool) {
-	var n json.Number
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if dec.Decode(&n) != nil {
-		return 0, false
-	}
-	if v, err := n.Int64(); err == nil {
-		return v, true
-	}
-	f, err := n.Float64()
-	if err != nil || f < 0 {
-		return 0, false
-	}
-	return int64(f), true
-}
-
-func usageCounters(raw json.RawMessage) (in, out int64, ok bool) {
-	m, valid := decodeJSONObject(raw)
-	if !valid {
-		return 0, 0, false
-	}
-	for _, k := range []string{"input_tokens", "prompt_tokens", "input"} {
-		if v, found := jsonInt(m[k]); found {
-			in, ok = v, true
-			break
-		}
-	}
-	outOK := false
-	for _, k := range []string{"output_tokens", "completion_tokens", "output"} {
-		if v, found := jsonInt(m[k]); found {
-			out, outOK = v, true
-			break
-		}
-	}
-	return in, out, ok || outOK
-}
-
-type nativeFacts struct {
-	Session string
-	Model   string
-	Usage   protocol.IntakeUsage
-	seen    map[string]bool
-}
-
-func (f *nativeFacts) request(key string, rawUsage json.RawMessage) {
-	if key != "" {
-		if f.seen[key] {
-			return
-		}
-		f.seen[key] = true
-	}
-	f.Usage.Requests++
-	if in, out, ok := usageCounters(rawUsage); ok {
-		f.Usage.InputTokens += in
-		f.Usage.OutputTokens += out
-	}
-}
-
-func extractNativeFacts(cli string, files []archivedNative) (session, model string, usage protocol.IntakeUsage) {
-	facts := &nativeFacts{seen: map[string]bool{}}
-	for i := range files {
-		f := &files[i]
-		lineNo := 0
-		switch cli {
-		case intakeNativePi:
-			scanNativeFile(f, func(line []byte) {
-				lineNo++
-				var row struct {
-					Type     string          `json:"type"`
-					ID       string          `json:"id"`
-					ModelID  string          `json:"modelId"`
-					Provider string          `json:"provider"`
-					Message  json.RawMessage `json:"message"`
-				}
-				if json.Unmarshal(line, &row) != nil {
-					return
-				}
-				switch row.Type {
-				case "session":
-					if facts.Session == "" && row.ID != "" {
-						facts.Session = row.ID
-					}
-				case "model_change":
-					if facts.Model == "" && row.ModelID != "" {
-						facts.Model = row.ModelID
-					}
-				case "message":
-					m, ok := decodeJSONObject(row.Message)
-					if !ok || jsonString(m["role"]) != "assistant" {
-						return
-					}
-					if facts.Model == "" {
-						if v := jsonString(m["model"]); v != "" {
-							facts.Model = v
-						}
-					}
-					key := row.ID
-					if key == "" {
-						key = fmt.Sprintf("pi:%d:%d", i, lineNo)
-					} else {
-						key = "pi:" + key
-					}
-					facts.request(key, m["usage"])
-				}
-			})
-		case intakeNativeClaude:
-			assistantSeen := false
-			scanNativeFile(f, func(line []byte) {
-				lineNo++
-				var row struct {
-					Type      string          `json:"type"`
-					Subtype   string          `json:"subtype"`
-					SessionID string          `json:"sessionId"`
-					RequestID string          `json:"requestId"`
-					Message   json.RawMessage `json:"message"`
-					Usage     json.RawMessage `json:"usage"`
-				}
-				if json.Unmarshal(line, &row) != nil {
-					return
-				}
-				if facts.Session == "" && row.SessionID != "" {
-					facts.Session = row.SessionID
-				}
-				switch row.Type {
-				case "assistant":
-					m, ok := decodeJSONObject(row.Message)
-					if !ok {
-						return
-					}
-					assistantSeen = true
-					if facts.Model == "" {
-						if v := jsonString(m["model"]); v != "" {
-							facts.Model = v
-						}
-					}
-					id := jsonString(m["id"])
-					if id == "" {
-						id = row.RequestID
-					}
-					if id == "" {
-						id = fmt.Sprintf("%d:%d", i, lineNo)
-					}
-					facts.request("claude:"+id, m["usage"])
-				case "result":
-					if assistantSeen {
-						return
-					}
-					facts.request(fmt.Sprintf("claude-result:%d:%d", i, lineNo), row.Usage)
-				}
-			})
-		case intakeNativeCodex:
-			scanNativeFile(f, func(line []byte) {
-				lineNo++
-				var row struct {
-					Type    string          `json:"type"`
-					Payload json.RawMessage `json:"payload"`
-				}
-				if json.Unmarshal(line, &row) != nil {
-					return
-				}
-				payload, ok := decodeJSONObject(row.Payload)
-				if !ok {
-					return
-				}
-				switch row.Type {
-				case "session_meta":
-					if facts.Session == "" {
-						if v := jsonString(payload["session_id"]); v != "" {
-							facts.Session = v
-						} else if v := jsonString(payload["id"]); v != "" {
-							facts.Session = v
-						}
-					}
-					if facts.Model == "" {
-						facts.Model = jsonString(payload["model"])
-					}
-				case "turn_context":
-					if facts.Model == "" {
-						facts.Model = jsonString(payload["model"])
-					}
-				case "token_usage_record":
-					if facts.Model == "" {
-						facts.Model = jsonString(payload["model"])
-					}
-					id := jsonString(payload["response_id"])
-					if id == "" {
-						id = fmt.Sprintf("%d:%d", i, lineNo)
-					}
-					facts.request("codex:"+id, payload["usage"])
-				case "event_msg":
-					if jsonString(payload["type"]) != "token_count" {
-						return
-					}
-					usageRaw := payload["usage"]
-					if len(bytes.TrimSpace(usageRaw)) == 0 {
-						if info, ok := decodeJSONObject(payload["info"]); ok {
-							usageRaw = info["last_token_usage"]
-						}
-					}
-					id := jsonString(payload["response_id"])
-					if id == "" {
-						id = fmt.Sprintf("codex-count:%d:%d", i, lineNo)
-					}
-					facts.request("codex:"+id, usageRaw)
-				}
-			})
-		}
-	}
-	return facts.Session, facts.Model, facts.Usage
-}
-
-// joinNativeGaps bounds deterministic gap text for the record's Missing field.
-func joinNativeGaps(gaps []string) string {
-	if len(gaps) == 0 {
-		return ""
-	}
-	unique := make([]string, 0, len(gaps))
-	seen := map[string]bool{}
-	for _, g := range gaps {
-		g = strings.TrimSpace(g)
-		if g == "" || seen[g] {
-			continue
-		}
-		seen[g] = true
-		unique = append(unique, g)
-	}
-	if len(unique) == 0 {
-		return ""
-	}
-	s := strings.Join(unique, "; ")
-	if len(s) > 900 {
-		s = s[:900] + "…"
-	}
-	return strings.Join(strings.Fields(s), " ")
-}
-
 func modelArgFromArgv(argv []string) string {
 	for i := 0; i < len(argv); i++ {
 		a := argv[i]
@@ -774,5 +478,3 @@ func modelArgFromArgv(argv []string) string {
 	}
 	return ""
 }
-
-var _ = strconv.Itoa

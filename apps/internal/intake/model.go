@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -48,6 +50,15 @@ type modelRunner struct {
 	// transcriber 是本 Handler 实例装配的语音转写后端（可为 nil）：
 	// 随实例传递给材料轮次，不经全局状态，并发 Handler 互不可见。
 	transcriber *speechTranscriber
+	// capture is per-request (set on a copy of modelRunner in Handler); it
+	// records every actual model invocation into the durable call spool.
+	capture *roundCapture
+}
+
+func (m *modelRunner) decideLast(decision string) {
+	if m != nil && m.capture != nil && decision != "" {
+		m.capture.setLastDecision(decision)
+	}
 }
 
 const modelInstructions = `You are a requirements discussion partner for this project. Work with the proposer to clarify the problem, responding concisely and directly in the user's language while continuing the conversation context.
@@ -131,18 +142,35 @@ func (m *modelRunner) discuss(ctx context.Context, prompt, text string, open fun
 	}
 	// eventTools wraps the fully composed chain (project tools included) so
 	// repo read tools are observed too; it must stay the outermost layer.
-	reply, err := m.invoke(ctx, prompt, materials.tools(eventTools(projectTools(ctx, h, open), emit, m.secrets)))
+	reply, err := m.invoke(ctx, "discussion", prompt, materials.tools(eventTools(projectTools(ctx, h, open), emit, m.secrets)))
 	if err != nil {
+		m.decideLast("")
 		return modelOutput{}, err
 	}
+	// Record the model's own discussion judgment before any independent
+	// authorization check adds its own call record.
+	capture.mu.Lock()
+	discussOut := capture.draft
+	capture.mu.Unlock()
+	decision := "reply"
+	if discussOut.Title != "" {
+		if discussOut.Create {
+			decision = "create_requested"
+		} else {
+			decision = "draft"
+		}
+	} else if actions != nil && actions.request.Action != "" {
+		decision = "request:" + actions.request.Action
+	} else if ready.Load() {
+		decision = "ready"
+	}
+	m.decideLast(decision)
 	if actions != nil {
 		actions.mu.Lock()
 		actions.finished = true
 		actions.mu.Unlock()
 	}
-	capture.mu.Lock()
-	out := capture.draft
-	capture.mu.Unlock()
+	out := discussOut
 	if actions != nil && actions.request.Action != "" {
 		if out.Title != "" {
 			return modelOutput{}, errConflict
@@ -194,7 +222,7 @@ Call cv_authorize_issue if the message explicitly asks to start now; otherwise r
 User message
 > `
 	tool := modeltools.Definition{Name: "cv_authorize_issue", Description: "Confirm that the user's current message explicitly asks to start work or create the issue now.", Schema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)}
-	return m.verifyIntent(ctx, prompt, text, tool)
+	return m.verifyIntent(ctx, "work_intent", prompt, text, tool)
 }
 
 func (m *modelRunner) authorizeDraft(ctx context.Context, text string, a *chatActions) (bool, error) {
@@ -208,12 +236,12 @@ func (m *modelRunner) authorizeDraft(ctx context.Context, text string, a *chatAc
 		operation = "create a new issue from the current draft despite similar open issues"
 	}
 	prompt := "Determine only whether the user's current message explicitly asks to " + operation + ". Discussion, quotes, hypotheses, or pending conditions do not authorize it. Call cv_authorize_draft if explicitly authorized; otherwise reply in plain text.\nCurrent user message\n> "
-	return m.verifyIntent(ctx, prompt, text, modeltools.Definition{Name: "cv_authorize_draft", Description: "Confirm the user explicitly authorized this draft action.", Schema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)})
+	return m.verifyIntent(ctx, "draft_authorize", prompt, text, modeltools.Definition{Name: "cv_authorize_draft", Description: "Confirm the user explicitly authorized this draft action.", Schema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)})
 }
 
-func (m *modelRunner) verifyIntent(ctx context.Context, prompt, text string, tool modeltools.Definition) (bool, error) {
+func (m *modelRunner) verifyIntent(ctx context.Context, kind, prompt, text string, tool modeltools.Definition) (bool, error) {
 	var granted atomic.Bool
-	_, err := m.invoke(ctx, prompt+strings.ReplaceAll(text, "\n", "\n> "), modeltools.Handler{
+	_, err := m.invoke(ctx, kind, prompt+strings.ReplaceAll(text, "\n", "\n> "), modeltools.Handler{
 		Definitions: []modeltools.Definition{tool},
 		Call: func(_ string, name string, _ json.RawMessage) modeltools.Result {
 			if name != tool.Name {
@@ -223,15 +251,45 @@ func (m *modelRunner) verifyIntent(ctx context.Context, prompt, text string, too
 			return modeltools.Reply("已记录", nil)
 		},
 	})
+	if err != nil {
+		m.decideLast("")
+	} else if granted.Load() {
+		m.decideLast("authorized")
+	} else {
+		m.decideLast("denied")
+	}
 	return granted.Load(), err
 }
 
-func (m *modelRunner) invoke(ctx context.Context, prompt string, tools modeltools.Handler) (string, error) {
-	if len(m.argv) == 0 {
-		return "", failf("model", "模型未配置")
+func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools modeltools.Handler) (string, error) {
+	argv, removed := sanitizeSessionlessArgs(m.argv)
+	if len(removed) > 0 {
+		noteSessionless(removed)
+	}
+	cli := nativeCLIForArgv(argv)
+	model := modelArgFromArgv(argv)
+
+	var call *captureCall
+	if m.capture != nil {
+		call = m.capture.begin(kind, prompt, cli, model)
+		if call != nil {
+			defer m.capture.endCurrent(call)
+		}
+	}
+	fail := func(outcome string, err error) (string, error) {
+		if call != nil {
+			call.setOutcome(outcome, redact(err.Error(), m.secrets))
+			if perr := call.persist(); perr != nil {
+				slog.Warn("intake call archive pending", "reason", "cannot persist model failure record")
+			}
+		}
+		return "", err
+	}
+	if len(argv) == 0 {
+		return fail("error", failf("model", "模型未配置"))
 	}
 	if len(prompt) > modelPromptLimit {
-		return "", failf("model", "提示内容超过上限")
+		return fail("error", failf("model", "提示内容超过上限"))
 	}
 
 	// Reclaim work directories abandoned by a previous crash; every model
@@ -246,20 +304,25 @@ func (m *modelRunner) invoke(ctx context.Context, prompt string, tools modeltool
 	// reclaimable directory.
 	lock, dir, err := tw.Create(os.TempDir(), modelTempPrefix)
 	if err != nil {
-		return "", failf("model", "无法创建临时工作目录: %v", err)
+		return fail("error", failf("model", "无法创建临时工作目录: %v", err))
 	}
 	defer func() {
 		if err := tw.Finish(lock, dir); err != nil {
 			modelTempNote("cleanup: " + err.Error())
 		}
 	}()
-	ep, err := tools.Start(dir, m.argv)
+	// Capture wraps the fully composed chain before Start copies it into
+	// the per-call tool endpoint, so every real tool result is observed.
+	observed := observeTools(tools, call)
+	ep, err := observed.Start(dir, argv)
 	if err != nil {
-		return "", causef("model tools", m.secrets, err)
+		return fail("error", causef("model tools", m.secrets, err))
 	}
 	defer ep.Close()
 	cmd := exec.CommandContext(ctx, ep.Args[0], ep.Args[1:]...)
-	cmd.Env = append(modelEnv(), ep.Env...)
+	env := modelEnv()
+	env = append(env, ep.Env...)
+	cmd.Env = env
 	cmd.Dir = dir
 	cmd.Stdin = bytes.NewReader([]byte(prompt))
 	// fd 3: the marker lock. As long as the CLI lives, the directory it
@@ -273,29 +336,102 @@ func (m *modelRunner) invoke(ctx context.Context, prompt string, tools modeltool
 	// Bound the wait even when a killed wrapper leaves an orphan holding the
 	// stdio pipes.
 	cmd.WaitDelay = 2 * time.Second
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() == context.DeadlineExceeded || errors.Is(err, exec.ErrWaitDelay) {
-			return "", &modelFailure{failf("model", "执行超时（%s）", m.timeout), "model timeout"}
+
+	// Create the private CLI state directory where the CLI writes native
+	// sessions. Inside the call spool when capture exists so a crash leaves
+	// both the provisional input and native state recoverable together.
+	var stateKey, stateDir string
+	if cli != "" {
+		parent := filepath.Join(dir, "cli-state")
+		if call != nil {
+			parent = call.dir
 		}
-		// Surface the actual stderr diagnostic (bounded and redacted), never
-		// just the bare exit code.
-		detail := strings.ReplaceAll(strings.TrimSpace(errBuf.String()), ep.URL, "[tool endpoint]")
-		if detail == "" {
-			detail = err.Error()
+		stateKey, stateDir, err = intakePrivateCLI(parent, ep.Args)
+		if err != nil {
+			return fail("error", causef("model", m.secrets, err))
+		}
+		if stateDir != "" {
+			env = envWithout(env, stateKey)
+			env = append(env, stateKey+"="+stateDir)
+			cmd.Env = env
+		}
+	}
+	runErr := cmd.Run()
+	rawOut := out.String()
+
+	reply := ""
+	var retErr error
+	outcome := "ok"
+	switch {
+	case runErr != nil:
+		if ctx.Err() == context.DeadlineExceeded || errors.Is(runErr, exec.ErrWaitDelay) {
+			outcome = "timeout"
+			retErr = &modelFailure{failf("model", "执行超时（%s）", m.timeout), "model timeout"}
 		} else {
-			detail = detail + " (" + err.Error() + ")"
+			outcome = "error"
+			// Surface the actual stderr diagnostic (bounded and redacted), never
+			// just the bare exit code.
+			detail := strings.ReplaceAll(strings.TrimSpace(errBuf.String()), ep.URL, "[tool endpoint]")
+			if detail == "" {
+				detail = runErr.Error()
+			} else {
+				detail = detail + " (" + runErr.Error() + ")"
+			}
+			reason := "model launch failed"
+			var exit *exec.ExitError
+			if errors.As(runErr, &exit) {
+				reason = exit.Error()
+			}
+			retErr = &modelFailure{causef("model", m.secrets, errors.New(detail)), reason}
 		}
-		reason := "model launch failed"
-		var exit *exec.ExitError
-		if errors.As(err, &exit) {
-			reason = exit.Error()
+	case out.Len() > modelOutputLimit:
+		outcome = "error"
+		retErr = failf("model", "输出超过 %d 字节上限，已拒绝", modelOutputLimit)
+	default:
+		reply = strings.TrimSpace(rawOut)
+	}
+	if call != nil {
+		cause := ""
+		if retErr != nil {
+			cause = redact(retErr.Error(), m.secrets)
 		}
-		return "", &modelFailure{causef("model", m.secrets, errors.New(detail)), reason}
+		call.update(func(c *protocol.IntakeCall) {
+			c.Input = prompt
+			c.Output = rawOut
+			c.Outcome = outcome
+			c.Cause = cause
+			c.CLI = cli
+			if model != "" {
+				c.Model = model
+			}
+		})
 	}
-	if out.Len() > modelOutputLimit {
-		return "", failf("model", "输出超过 %d 字节上限，已拒绝", modelOutputLimit)
+	if stateDir != "" {
+		if call != nil {
+			if serr := call.salvage(); serr != nil {
+				// Keep the private CLI state on capture failure; the call
+				// spool retains it for a later archive salvage retry.
+				slog.Warn("intake call archive pending", "reason", "native session capture incomplete")
+			}
+		} else {
+			_ = os.RemoveAll(stateDir)
+		}
+	} else if call != nil && cli != "" {
+		// A configured wrapper or custom CLI has no known native-session
+		// location; mark that honest gap instead of pretending capture ran.
+		call.addMissing("native session capture unsupported for CLI " + cli)
 	}
-	return strings.TrimSpace(out.String()), nil
+	if call != nil {
+		if perr := call.persist(); perr != nil {
+			slog.Warn("intake call archive pending", "reason", "cannot persist call record")
+		}
+	}
+	return reply, retErr
+}
+
+func envWithout(env []string, key string) []string {
+	prefix := key + "="
+	return slices.DeleteFunc(env, func(kv string) bool { return strings.HasPrefix(kv, prefix) })
 }
 
 // Do not pass channel, repository or inter-service credentials to the CLI.
