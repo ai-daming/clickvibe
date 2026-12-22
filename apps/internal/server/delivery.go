@@ -67,7 +67,7 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 		// due claim re-runs the issue with the recorded facts. The reason
 		// keeps the summary's tail: the run's own cause line — where the
 		// real limit statement sits — is what survives the bound.
-		if e := s.armWaitUntil(ctx, pr, i, &d, "model", p.DiagnosticTail(r.Summary), proofUnknown, r.RetryAt, false); e != nil {
+		if e := s.armWaitUntil(ctx, pr, i, &d, "model", p.DiagnosticTail(r.Summary), proofUnknown, r.RetryAt, false, false); e != nil {
 			return e
 		}
 		return s.release(key, i, &d)
@@ -600,6 +600,156 @@ func (s *Server) afterReview(ctx context.Context, pr p.Project, i p.Issue, d *de
 	// The next independent failure of a later step arms a fresh chain with
 	// its own count and first-failure time, never this spent window.
 	d.Wait = nil
+	// A candidate that still owes a human approval waits for the hosted CI
+	// first when the platform's merge gate would judge one: asking for the
+	// approval while the checks run would make the approval useless on a
+	// failure and force a second human round. A candidate that never asks
+	// for approval, or a host without a CI-verdict gate, goes straight to
+	// the approval hold as before.
+	if !x.Authorized {
+		if v, gated := s.hosts[pr.Name].(p.CIVerdict); gated {
+			return s.approvalGate(ctx, pr, i, d, v, resumed)
+		}
+	}
+	return s.awaitApproval(ctx, pr, i, d, resumed)
+}
+
+// approvalGate reads the hosted-CI verdict of the exact candidate before
+// the approval hold: pass opens the approval gate, pending arms the same
+// persisted checks wait the merge gate uses (re-read on its backoff
+// schedule, never a second approval card while it runs), failed enters the
+// existing CI-fix loop with no approval notice, and a typed transient
+// read failure backs off. The due pass re-enters here through recover's
+// gate stage.
+func (s *Server) approvalGate(ctx context.Context, pr p.Project, i p.Issue, d *decision, v p.CIVerdict, resumed bool) error {
+	x := d.Delivery
+	err := v.CIVerdict(ctx, x.PR)
+	if err == nil {
+		s.auditDelivery(pr, i, d, "checks", attemptPassed, "托管门禁通过：候选转入人工审批。")
+		if e := s.gateFresh(ctx, pr, i, d, resumed); e != nil {
+			return e
+		}
+		if d.Delivery == nil {
+			// A stale basis already completed its own transition — the round
+			// returned to the Lead; nothing here re-enters the delivery.
+			return nil
+		}
+		return s.awaitApproval(ctx, pr, i, d, resumed)
+	}
+	if p.IsTransient(err) {
+		x.Pending = "gate"
+		d.Hold = "blocked"
+		s.auditWriteRefused(pr, i, d, "checks", Safe(err))
+		return s.armWait(ctx, pr, i, d, "checks", Safe(err), proofUnknown)
+	}
+	var ci interface{ CIState() string }
+	if !errors.As(err, &ci) {
+		// A deterministic, untyped read refusal — an auth rejection, a gone
+		// record — surfaces with its real cause instead of masquerading as
+		// a CI verdict.
+		return s.restGateRead(ctx, pr, i, d, err)
+	}
+	if ci.CIState() == "pending" {
+		x.Pending = "gate"
+		d.Hold = "blocked"
+		// The user-facing wait reason names the checks still owed in
+		// Chinese; the internal English verdict stays in the audit trail.
+		waitReason := Safe(err)
+		var ciWait interface{ CIWaitText() string }
+		if errors.As(err, &ciWait) {
+			waitReason = ciWait.CIWaitText()
+		}
+		s.auditDelivery(pr, i, d, "checks", attemptWaiting, "托管 CI 进行中，候选等待检查结果后再转人工审批："+waitReason)
+		return s.armCIApprovalWait(ctx, pr, i, d, waitReason)
+	}
+	// A failed verdict keeps its own structured evidence — run identity,
+	// pinned links, bounded logs — bound to this exact candidate in the
+	// event history, and enters the existing CI-fix loop: the round returns
+	// to the Lead with its diagnosis, never an approval notice.
+	diag := s.ciDiag(ctx, s.hosts[pr.Name], x, failedJobsFromErr(err), Safe(err))
+	s.auditDeliveryCI(pr, i, d, "checks", attemptFailed, "托管 CI 失败："+Safe(err)+" 失败作业: "+failedJobs(diag), diag)
+	return s.returnCIFailed(ctx, pr, i, d, diag, Safe(err))
+}
+
+// restGateRead rests a pre-approval candidate after a deterministic read
+// refusal of the gate's own checks. No write is in flight: the candidate
+// keeps the gate marker so a pause/resume re-enters the gate instead of
+// opening an approval a verdict never confirmed, and the stale automatic
+// wait goes with the refusal so the rest is visible and no old schedule
+// keeps driving reads.
+func (s *Server) restGateRead(ctx context.Context, pr p.Project, i p.Issue, d *decision, err error) error {
+	if x := d.Delivery; x != nil {
+		x.Pending = "gate"
+	}
+	laneClear(d)
+	d.Wait = nil
+	d.Hold = "needs_input"
+	d.Detail = "checks: " + Safe(err)
+	if e := d.save(ctx, pr, i.ID); e != nil {
+		return errors.Join(e, err)
+	}
+	return err
+}
+
+// gateFresh re-verifies, on a resumed gate pass, the facts the fresh
+// delivery proved at Finish: the issue version, unread human feedback and
+// the target branch. A candidate whose basis moved while the checks ran
+// never reaches the approval hold stale — it returns to the Lead, or parks
+// in the merge lane for one mechanical re-verification when only the base
+// advanced.
+func (s *Server) gateFresh(ctx context.Context, pr p.Project, i p.Issue, d *decision, resumed bool) error {
+	if !resumed {
+		return nil
+	}
+	x := d.Delivery
+	h := s.hosts[pr.Name]
+	fresh, e := h.Get(ctx, i.ID)
+	if e != nil {
+		if p.IsTransient(e) {
+			return s.armWait(ctx, pr, i, d, "checks", Safe(e), proofUnknown)
+		}
+		return s.restGateRead(ctx, pr, i, d, e)
+	}
+	if digest(fresh) != x.Review.Digest {
+		d.Wait = nil
+		return s.returnToLead(ctx, pr, i, d, issueEdited)
+	}
+	comments, err := teamComments(ctx, h, i.ID, *d)
+	if err != nil {
+		if p.IsTransient(err) {
+			return s.armWait(ctx, pr, i, d, "checks", Safe(err), proofUnknown)
+		}
+		return s.restGateRead(ctx, pr, i, d, err)
+	}
+	if x.FeedbackDigest != "" && p.FeedbackDigest(humanFeedback(comments)) != x.FeedbackDigest {
+		d.Wait = nil
+		return s.returnToLead(ctx, pr, i, d, commentArrived)
+	}
+	base, e := h.Base(ctx)
+	if e != nil {
+		if p.IsTransient(e) {
+			return s.armWait(ctx, pr, i, d, "checks", Safe(e), proofUnknown)
+		}
+		return s.restGateRead(ctx, pr, i, d, e)
+	}
+	if base != x.PR.Base {
+		d.Wait = nil
+		return s.parkDelivery(ctx, pr, i, d, "等待托管 CI 期间目标分支已推进，候选需要按序重验。", true)
+	}
+	return nil
+}
+
+// awaitApproval is the approval hold itself: the candidate rests for the
+// human's exact-candidate approval, and an authorized chain proceeds to
+// the merge write. A resumed round — its publish or review interrupted and
+// now reconciled — re-judges the comments that arrived while it waited; a
+// fresh delivery just verified them at Finish and does not read them again.
+func (s *Server) awaitApproval(ctx context.Context, pr p.Project, i p.Issue, d *decision, resumed bool) error {
+	x := d.Delivery
+	x.Pending = ""
+	// The gate chain — publish, review, the pre-approval CI wait — is over:
+	// the next independent failure arms a fresh one.
+	d.Wait = nil
 	d.Hold = "approval"
 	d.Detail = x.Summary
 	if e := d.save(ctx, pr, i.ID); e != nil {
@@ -608,10 +758,6 @@ func (s *Server) afterReview(ctx context.Context, pr p.Project, i p.Issue, d *de
 	if !x.Authorized {
 		return nil
 	}
-	// An authorized chain proceeds to the merge write. A resumed round —
-	// its publish or review interrupted and now reconciled — re-judges the
-	// comments that arrived while it waited; a fresh delivery just verified
-	// them at Finish and does not read them again.
 	return s.land(ctx, pr, i, d, resumed)
 }
 
@@ -1340,7 +1486,7 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 	if actual.Closed && !actual.Merged && x.Pending != "close" {
 		return s.returnToLead(ctx, pr, i, d, "候选 PR 在交付确认期间被外部关闭，退回独立核对。")
 	}
-	if x.Pending == "" || x.Pending == "checks" || x.Pending == "merge" {
+	if x.Pending == "" || x.Pending == "checks" || x.Pending == "merge" || x.Pending == "gate" {
 		if reconciler, ok := s.hosts[pr.Name].(interface {
 			ReconcileMerge(context.Context, string, p.PR) (p.PR, error)
 		}); ok && !actual.Merged {
@@ -1379,6 +1525,15 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 		}
 	}
 	switch x.Pending {
+	case "gate":
+		// The pre-approval CI gate re-reads the verdict on its persisted
+		// schedule; the pass, the failure and the stale-candidate exits all
+		// live in the gate itself. A host that lost its CI gate between
+		// restarts leaves the candidate at its approval hold.
+		if v, ok := s.hosts[pr.Name].(p.CIVerdict); ok {
+			return s.approvalGate(ctx, pr, i, d, v, true)
+		}
+		return s.awaitApproval(ctx, pr, i, d, true)
 	case "checks":
 		return s.land(ctx, pr, i, d, true)
 	case "review":
