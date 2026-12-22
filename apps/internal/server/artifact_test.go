@@ -16,16 +16,16 @@ func TestClaimArtifactDownload(t *testing.T) {
 	t.Parallel()
 	s, _, _, _ := setup(t, false)
 	j, e := s.Claim(t.Context())
-	if e != nil || j.ArtifactDir == "" {
+	if e != nil {
 		t.Fatalf("missing shared archive %v", e)
 	}
-	if err := os.MkdirAll(j.ArtifactDir, 0700); err != nil {
+	if err := os.MkdirAll(s.artifactDir(j.Project.Name, j.Issue.ID), 0700); err != nil {
 		t.Fatal(err)
 	}
 	h := s.Handler("runner", "admin", "secret", http.NotFoundHandler())
 	data := "browser evidence\x00\x01"
 	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(data)))
-	if err := os.WriteFile(filepath.Join(j.ArtifactDir, digest), []byte(data), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(s.artifactDir(j.Project.Name, j.Issue.ID), digest), []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
 	get := func(auth bool, issue, name string) *httptest.ResponseRecorder {

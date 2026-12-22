@@ -69,6 +69,9 @@ func reportLoop(ctx context.Context, c *Client, base p.RunnerSnapshot, active *a
 		if ctx.Err() != nil {
 			return
 		}
+		if c.reportFault != nil {
+			c.reportFault("heartbeat", err)
+		}
 		if err != nil {
 			if !logged {
 				c.bgLog.Warn("heartbeat", "err", err)
