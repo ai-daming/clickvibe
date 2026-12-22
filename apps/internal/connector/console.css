@@ -136,10 +136,21 @@
   #material-preview::backdrop { background: rgba(0, 0, 0, 0.65); }
   #material-preview img { display: block; max-width: 100%; max-height: 70vh;
     border-radius: var(--radius); background: var(--card); }
+  /* 音频/视频/沙箱 HTML/Markdown 查看共用预览对话框 */
+  #material-preview audio { display: block; max-width: 100%; }
+  #material-preview video.material-video { display: block; max-width: 100%; max-height: 60vh; border-radius: var(--radius); background: #000; }
+  #material-preview iframe { display: block; width: min(72vw, 720px); height: min(60vh, 560px);
+    border: 1px solid var(--line); border-radius: var(--radius); background: #fff; }
+  #material-preview pre { max-width: min(80vw, 760px); max-height: 60vh; overflow: auto; }
+  #material-preview .material-desc { margin: 0 0 8px; }
+  button.btn.recording { color: #fff; background: var(--danger); border-color: var(--danger);
+    animation: cv-rec-pulse 1.6s ease-in-out infinite; }
+  @keyframes cv-rec-pulse { 50% { opacity: .7; } }
   #material-preview .row { display: flex; justify-content: flex-end; gap: 6px; margin-top: 8px; }
   @media (max-width: 640px) {
     .material img.material-thumb { max-width: 88px; max-height: 66px; }
     #material-preview { max-width: 96vw; padding: 8px; }
+    #material-preview iframe { width: 88vw; height: 64vh; }
   }
 
   /* ---- 协作与审查卡片 ---- */
