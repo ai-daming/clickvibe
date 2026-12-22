@@ -207,7 +207,7 @@ func claimPages(ctx context.Context, h p.Host, at time.Time, records map[string]
 // the pass: each issue is visited at most once, even across page boundaries.
 func (s *Server) selectClaim(ctx context.Context, pr p.Project, records map[string]decision, resolved map[string]bool, failures *error) (p.Job, error) {
 	h := s.hosts[pr.Name]
-	at := s.pl(pr.Name).enrolledAt
+	at := s.pl(pr.Name).enrolledAt()
 	open := map[string]bool{}
 	for page, err := range claimPages(ctx, h, at, records, s.now()) {
 		if err != nil {

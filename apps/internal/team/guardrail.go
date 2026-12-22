@@ -382,23 +382,36 @@ func (t *team) haltResult(ctx context.Context, h *haltReason) (protocol.Result, 
 // haltSummary renders the structured stop summary. Every free-text section
 // is sanitized and bounded on its own, so a hostile or oversized conclusion
 // can neither leak a credential into the summary nor crowd the later
-// sections and the suggested options out of it — the options are the last
-// thing the summary renders and are never truncated. A summary without any
-// recorded review still carries the blocker, the attempts, the open
-// findings and the options.
+// sections and the suggested options out of it — the numbered options are
+// the last thing the summary renders and are never truncated. The summary
+// tells the human what already passed (resolved findings, prior approvals),
+// what still blocks (titles in plain language, not bare tracker ids) and
+// what they can decide, and a summary without any recorded review states
+// that plainly instead of inventing progress.
 func (t *team) haltSummary(h *haltReason) string {
 	rounds := t.roundsSnapshot()
+	// Only formal conclusions (a consult opinion or the Lead's invitation
+	// record is neither) may name the current blocker.
+	gating := protocol.Gating(rounds)
 	open := protocol.UnresolvedGating(rounds, nil)
 	var b strings.Builder
-	fmt.Fprintf(&b, "工单已触发硬熔断，自动暂停转人工决策。\n触发原因：%s。\n", h.detail)
-	if n := len(rounds); n > 0 {
-		last := rounds[n-1]
-		fmt.Fprintf(&b, "当前卡点：第 %d 轮（%s）：%s\n", last.Round, decisionName(last.Decision), cutText(redactSecrets(last.Message), 400))
+	// The trigger detail is typed internally — counters and durations only,
+	// no recorded free text — so it is intrinsically bounded; the redaction
+	// and cut stay as cheap defense in depth.
+	fmt.Fprintf(&b, "工单已触发硬熔断，自动暂停转人工决策。\n触发原因：%s。\n", cutText(redactSecrets(h.detail), 400))
+	fmt.Fprintf(&b, "已通过进展：%s\n", haltProgress(rounds, len(open)))
+	if n := len(gating); n > 0 {
+		last := gating[n-1]
+		// The gate records carry no authoritative binding between this
+		// conclusion and the candidate now on the table, so the line is
+		// labelled as the latest formal review's context, not as a verdict
+		// on the current candidate.
+		fmt.Fprintf(&b, "当前卡点（最近一次正式评审结论，未绑定当前候选）：第 %d 轮（%s）：%s\n", last.Round, decisionName(last.Decision), cutText(redactSecrets(last.Message), 400))
 	} else {
 		b.WriteString("当前卡点：尚无正式评审记录；本工单还没有一次可交付的正式结论。\n")
 	}
 	if len(open) > 0 {
-		fmt.Fprintf(&b, "未解阻塞：%s\n", cutText(redactSecrets(protocol.FormatFindings(open)), 600))
+		fmt.Fprintf(&b, "未解阻塞：还有 %d 项未解决：%s\n", len(open), cutText(formatFindingsImpact(open), 600))
 	} else {
 		b.WriteString("未解阻塞：暂无未解的正式阻塞发现。\n")
 	}
@@ -409,13 +422,85 @@ func (t *team) haltSummary(h *haltReason) string {
 	}
 	switch h.kind {
 	case "reviews":
-		b.WriteString("建议选项：回复后工单会重新领取。可明确接受现状并授权按现候选交付、放宽或调整验收口径、或对未解发现给出人工裁决；仅回复“继续”会重复同一僵局。")
+		b.WriteString("建议选项（回复编号；选 2 或 3 请同时附上具体要求或范围说明，回复后工单会重新领取）：\n" +
+			"1. 按当前候选接受现状，授权系统按现有候选继续合规交付；\n" +
+			"2. 给出补充要求或调整验收口径后继续修复（请附具体要求）；\n" +
+			"3. 调整范围或取消本工单（请说明调整方式）。\n" +
+			"注意：仅回复“继续”会重复同一僵局；人工裁决后系统仍按正式评审与审批门禁继续，不会跳过任何审查。")
 	case "resets":
-		b.WriteString("建议选项：回复后工单会重新领取。可人工裁决设计方向、调整约束或范围，或授权在现有证据下继续；设计重置仍需正式评审解除。")
+		b.WriteString("建议选项（回复编号；选 1 或 2 请同时附上具体裁决或约束说明，回复后工单会重新领取）：\n" +
+			"1. 对设计方向给出人工裁决（请附裁决内容）；\n" +
+			"2. 调整约束或范围后继续（请附具体调整）；\n" +
+			"3. 授权在现有证据下继续（设计重置仍需正式评审解除）。\n" +
+			"注意：仅回复“继续”会重复同一僵局；人工裁决后系统仍按正式评审与审批门禁继续，不会跳过任何审查。")
 	default:
-		b.WriteString("建议选项：回复后工单会重新领取。可拆分工单、缩小范围或延长 max_run_seconds 预算后继续。")
+		b.WriteString("建议选项（回复编号；选 1 或 2 请同时附上具体说明，回复后工单会重新领取）：\n" +
+			"1. 拆分或缩小工单范围后继续（请说明拆分或缩小方式）；\n" +
+			"2. 延长本工单可用工作时长后继续（请说明延长多少）；\n" +
+			"3. 取消本工单。\n" +
+			"注意：仅回复“继续”不改变时长预算，会很快再次熔断；人工裁决后系统仍按正式评审与审批门禁继续，不会跳过任何审查。")
 	}
 	return strings.TrimSpace(b.String())
+}
+
+// haltProgress renders what already passed, distinguished from what the
+// current candidate still blocks on: it counts the unique findings the
+// ledger replay marks resolved or overturned (one finding counted once,
+// however often it was judged) and the formal approval rounds as history.
+// The gate records carry no authoritative binding between a conclusion and
+// the candidate it judged (Gating includes specialist approvals, and Head
+// or Digest cannot be checked against the candidate without I/O), so the
+// latest formal conclusion is always stated as historical context and the
+// summary explicitly says the current candidate's approval cannot be
+// established from these records alone — neither from the latest round nor
+// from historical approval totals. Without any formal review it says so
+// rather than inventing progress.
+func haltProgress(rounds []protocol.Review, open int) string {
+	gating := protocol.Gating(rounds)
+	if len(gating) == 0 {
+		return "尚无正式评审记录，暂无可统计的通过或已解决进展。"
+	}
+	resolved := 0
+	for _, f := range protocol.ReplayFindings(gating) {
+		if f.Status == protocol.StatusResolved || f.Status == protocol.StatusOverturned {
+			resolved++
+		}
+	}
+	approvals := 0
+	for _, r := range gating {
+		if r.Decision == "approve" {
+			approvals++
+		}
+	}
+	last := gating[len(gating)-1]
+	hist := fmt.Sprintf("最近一次正式结论是第 %d 轮「%s」，属历史轮次记录", last.Round, decisionName(last.Decision))
+	bound := "仅凭这些记录无法确认当前候选是否已获正式通过"
+	if resolved == 0 && approvals == 0 {
+		return fmt.Sprintf("已有 %d 轮正式评审，暂无已解决发现，也还没有通过轮次；%s；%s。", len(gating), hist, bound)
+	}
+	return fmt.Sprintf("已有 %d 轮正式评审（历史通过 %d 轮）；累计 %d 项发现已解决或被推翻，当前仍有 %d 项未解阻塞；%s；%s。", len(gating), approvals, resolved, open, hist, bound)
+}
+
+// formatFindingsImpact renders the open findings title-first, with every
+// free-text field — id, title and impact detail — redacted before any cut,
+// so a credential planted in any of them can neither leak into the line nor
+// survive a cut that would otherwise split it into a still-recognizable
+// fragment. Each detail is bounded on its own, so a long or hostile detail
+// cannot crowd the other findings' readable titles out of the line. It
+// never reduces a finding to a bare tracker id.
+func formatFindingsImpact(fs []protocol.Finding) string {
+	parts := make([]string, len(fs))
+	for i, f := range fs {
+		name := strings.TrimSpace(redactSecrets(f.Title))
+		if id := strings.TrimSpace(redactSecrets(f.ID)); id != "" {
+			name = id + " " + name
+		}
+		if d := strings.TrimSpace(f.Detail); d != "" {
+			name += "：影响 " + cutText(redactSecrets(d), 200)
+		}
+		parts[i] = name
+	}
+	return strings.Join(parts, "；")
 }
 
 // haltTried renders the last formal conclusions as the attempted path,
