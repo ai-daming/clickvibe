@@ -61,12 +61,14 @@ func (it Item) description() string {
 			// waitCause (waitnext.go); the absolute next retry time is
 			// appended by Reply from the structured WaitNext field, never
 			// baked into the stored detail in the host's bare timezone.
-			// A Detail without the no-human marker — none at all, or a bare
-			// cause on a very old record — gets the standalone sentence:
-			// WaitKind, not any punctuation shape, is the authority that the
-			// automatic-retry and no-human wording stays explicit, with the
-			// (summarized or verbatim redacted) cause on its own line.
-			if !strings.Contains(Diagnostic(it.Detail), waitHumanMarker) {
+			// A Detail that does not begin with a real generated wait-line
+			// head — none at all, a bare cause on a very old record, or a
+			// diagnostic that merely mentions 无需人工介入 mid-body — gets
+			// the standalone sentence: WaitKind, not any wording in the
+			// diagnostic, is the authority that the automatic-retry and
+			// no-human wording stays explicit, with the (summarized or
+			// verbatim redacted) cause on its own line.
+			if _, _, ok := splitWaitHead(Diagnostic(it.Detail)); !ok {
 				msg = waitAutoFallback(it.WaitKind)
 			}
 		} else {

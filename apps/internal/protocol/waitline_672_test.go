@@ -161,3 +161,75 @@ func TestWaitCauseGenuineChecksLineUntouched(t *testing.T) {
 		t.Fatalf("waitCause() = %q, genuine checks line must pass through unchanged", got)
 	}
 }
+
+func TestReplyMarkerInBodyNeverSuppressesFallback(t *testing.T) {
+	t.Parallel()
+	// #672 F5 round 9: a wait marker inside the diagnostic body — quoting an
+	// upstream message or any other prose — is not a wait-line head. The
+	// raw English cause must not leak and the automatic-retry statement must
+	// stay explicit; the matched transient cause is summarized.
+	it := Item{Issue: Issue{ID: "637"}, Status: "blocked", WaitKind: "remote",
+		Detail: "gh: upstream outage (HTTP 503)；上游提示无需人工介入：请稍候"}
+	got := it.Reply()
+	for _, want := range []string{
+		"正在自动退避重试，暂无需人工介入",
+		"外部服务暂时不可用（服务端故障）",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("Reply() = %q, want it to carry %q", got, want)
+		}
+	}
+	for _, absent := range []string{"当前受阻", "HTTP 503", "请稍候"} {
+		if strings.Contains(got, absent) {
+			t.Fatalf("Reply() = %q, must not leak %q", got, absent)
+		}
+	}
+}
+
+func TestReplyMarkerBeforeCauseStillGetsFullAutomaticWording(t *testing.T) {
+	t.Parallel()
+	// #672 F5 round 9, second shape: a legacy diagnostic that mentions the
+	// no-human marker before its cause keeps its summarized cause AND the
+	// explicit automatic-retry, no-human sentence from WaitKind.
+	it := Item{Issue: Issue{ID: "637"}, Status: "blocked", WaitKind: "remote",
+		Detail: "旧诊断无需人工介入 (HTTP 503)"}
+	got := it.Reply()
+	for _, want := range []string{
+		"正在自动退避重试，暂无需人工介入",
+		"外部服务暂时不可用（服务端故障）",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("Reply() = %q, want it to carry %q", got, want)
+		}
+	}
+	if strings.Contains(got, "当前受阻") {
+		t.Fatalf("Reply() = %q, an automatic wait must not read as a human to-do", got)
+	}
+}
+
+func TestSplitWaitHeadRejectsNonGeneratedShapes(t *testing.T) {
+	t.Parallel()
+	for _, detail := range []string{
+		"gh: upstream outage (HTTP 503)；上游提示无需人工介入：请稍候",
+		"旧诊断无需人工介入 (HTTP 503)",
+		"前缀。外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 2 次）：原因",
+		"外部服务暂时不可用，自动退避等待（第 x 次）：原因",
+	} {
+		if _, _, ok := splitWaitHead(detail); ok {
+			t.Fatalf("splitWaitHead(%q) must not recognize a head", detail)
+		}
+	}
+	for _, detail := range []string{
+		"外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 2 次）：原因",
+		"外部服务暂时不可用，自动退避等待（第 2 次，将于 2026-12-22 06:05:09 自动重试，无需人工介入）：原因",
+		"外部服务暂时不可用，自动退避等待（第 1 次），无需人工介入：原因",
+		"正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 3 次复检）：必需检查尚未上报",
+		"外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 2 次）：",
+		"正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 3 次，将于 2026-12-22 06:05:09 自动复检）：必需检查尚未上报",
+	} {
+		head, cause, ok := splitWaitHead(detail)
+		if !ok || !strings.HasPrefix(detail, head) || !strings.HasSuffix(detail, cause) {
+			t.Fatalf("splitWaitHead(%q) = %q, %q, %v; want a verbatim head/cause split", detail, head, cause, ok)
+		}
+	}
+}
