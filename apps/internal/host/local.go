@@ -232,6 +232,9 @@ func (h *localHost) UpdateBody(ctx context.Context, id, title, body string) (pro
 	return localIssue(res.Data), nil
 }
 
+// Base resolves the configured local target branch to its current commit.
+// Callers serialize refresh/resolution per repository with other writers;
+// the returned SHA can then be verified without holding that boundary.
 func (h *localHost) Base(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err

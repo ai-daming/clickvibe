@@ -329,8 +329,10 @@ func gitLocksPresent(gitDir string) bool {
 }
 
 // maintainGitProject runs the safe round for one project under its own
-// serialization lock and a fixed time budget, so maintenance never
-// interleaves with a delivery and never holds a project indefinitely.
+// serialization lock, the shared repository refresh lock, and a fixed time
+// budget, so maintenance never interleaves with a delivery or baseline
+// refresh and never holds a project indefinitely. The lock order matches
+// every other repository caller: project lock, then repository lock.
 func (s *Server) maintainGitProject(ctx context.Context, name string, before int) gitMaintenanceReport {
 	pr := s.projects[name]
 	lk := s.pl(name)
@@ -339,6 +341,12 @@ func (s *Server) maintainGitProject(ctx context.Context, name string, before int
 			Reason: "project busy: maintenance skipped under the project lock"}
 	}
 	defer lk.Unlock()
+	rl := s.repoLock(pr)
+	if !rl.TryLock() {
+		return gitMaintenanceReport{At: s.now(), ConsecutiveFailures: before + 1,
+			Reason: "repository busy: maintenance skipped under the repository refresh lock"}
+	}
+	defer rl.Unlock()
 
 	pctx, cancel := context.WithTimeout(ctx, gitProjectBudget)
 	defer cancel()
