@@ -229,7 +229,9 @@ type team struct {
 	cooldowns *modelCooldownStore // shared per-model cooldown across runs
 	idleWaits int                 // consecutive Lead cv_wait calls with no active workers (Lead goroutine only)
 
-	sessMu sync.Mutex // serializes the claim directory's session record file
+	sessMu   sync.Mutex     // serializes the claim directory's session record file
+	sceneMu  sync.Mutex     // serializes exception-scene evidence capture (sequence allocation and spool open)
+	sceneSeq map[string]int // last scene sequence per (delegation, member); the disk scan seeds it when nil
 
 	// stopRun cancels the run's activity context the moment the transient
 	// model-service signal fires, so slow co-members stop at once. Set once
@@ -567,8 +569,10 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			t.mu.Lock()
 			member := t.members[out.To]
 			d := 0
+			sceneWT := ""
 			if member != nil && member.role == "worker" {
 				d = member.deleg
+				sceneWT = member.wt
 				if t.busy[out.To] && member.stop != nil {
 					member.stop()
 					member.stop = nil
@@ -582,6 +586,14 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 				delete(t.inbox, out.To)
 			}
 			t.mu.Unlock()
+			if member != nil && member.role == "worker" {
+				// The withdrawal destroys the member's round and eventually its
+				// worktree: preserve the unintegrated state as a scene record
+				// before the workspace cleanup can erase it.
+				t.captureScene(member, nil, time.Time{}, "withdrawn",
+					"withdrawn by lead: "+oneLine(out.Summary), "",
+					sceneWorktreeGap(sceneWT)...)
+			}
 			// The withdrawal is recorded against the delegation round it
 			// stopped, so history stays attributed after a later revival of
 			// the same member ID.
@@ -1946,7 +1958,8 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		// the prompt it actually runs with is the member's context occupancy.
 		// The clear runs on every attempt so no finished round ever reads as live.
 		t.mu.Lock()
-		m.contextBytes, m.sessStart, m.prog = len(in), time.Now(), session.prog
+		sessStart := time.Now()
+		m.contextBytes, m.sessStart, m.prog = len(in), sessStart, session.prog
 		t.mu.Unlock()
 		// Two hard bounds cover one member round: the configured round timeout
 		// through the context, and the no-progress watchdog — a silent process
@@ -1964,8 +1977,9 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		}
 		// Sample the round-timeout cause before cancel erases it.
 		timedOut := cctx.Err() == context.DeadlineExceeded
+		var archiveErr error
 		if !reply {
-			if archiveErr := t.archiveOutputs(ctx, m); archiveErr != nil {
+			if archiveErr = t.archiveOutputs(ctx, m); archiveErr != nil {
 				t.note("lead", "Cannot retain "+m.id+" outputs: "+protocol.Diagnostic(archiveErr.Error()))
 			}
 		}
@@ -1980,6 +1994,12 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		outcome, cause := classifyLaunchOutcome(err, timedOut, watchCause, i+1 < len(ready), ctx.Err() != nil)
 		t.finishLaunch(session.launch, outcome, cause, stdout, session.used)
 		if err != nil {
+			// The interruption's scene is preserved before anything unwinds:
+			// the round's raw output, the recoverable worktree diff and the
+			// watchdog's own last-activity facts become a scene evidence
+			// record, so the fault stays queryable after the workspace goes.
+			t.captureScene(m, session.prog, sessStart, outcome, cause, stdout,
+				sceneArchiveGap(archiveErr)...)
 			if watchCause != "" {
 				return operation{}, fmt.Errorf("phase model-call: %s", watchCause)
 			}
