@@ -15,10 +15,12 @@ import (
 // the reviewed commit and compare it to the actual branch before publishing.
 // Running project commands must not block heartbeats or other projects.
 func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
-	j, err := s.current(key, true)
+	finishedAt := s.now()
+	l, err := s.currentLease(key, true)
 	if err != nil {
 		return err
 	}
+	j := l.Job
 	// The whole delivery is one project's business: it holds only the
 	// project lock, so a slow write never blocks other projects' claims,
 	// heartbeats or deliveries.
@@ -59,6 +61,11 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 		return ErrStale
 	}
 	if r.Status == "wait" {
+		// A stable resumed run ends the previous failure streak. A lease
+		// written before ClaimedAt existed cannot prove a stable run.
+		if !l.ClaimedAt.IsZero() && finishedAt.Sub(l.ClaimedAt) >= stableRunResetWindow {
+			d.Wait = nil
+		}
 		// A real model command failed with a typed transient cause — a
 		// rate limit, a temporary quota, an outage. The backoff is
 		// persisted on the decision, the claim (the Runner's slot) is
@@ -598,7 +605,7 @@ func (s *Server) afterReview(ctx context.Context, pr p.Project, i p.Issue, d *de
 	x.Pending = ""
 	// The publish-and-review chain completed: its wait, if any, is over.
 	// The next independent failure of a later step arms a fresh chain with
-	// its own count and first-failure time, never this spent window.
+	// its own retry budget.
 	d.Wait = nil
 	// A candidate that still owes a human approval waits for the hosted CI
 	// first when the platform's merge gate would judge one: asking for the

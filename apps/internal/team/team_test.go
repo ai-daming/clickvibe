@@ -126,6 +126,8 @@ echo 'I finished this turn.'
 }
 
 type memSink struct {
+	artifactRoot string
+	artifactErr  error
 	repo         string
 	readBase     func() (string, error)
 	mu           sync.Mutex

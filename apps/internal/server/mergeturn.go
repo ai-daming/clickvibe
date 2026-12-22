@@ -55,9 +55,7 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expired
 		// behind this position.
 		return p.Job{}, nil
 	}
-	if waitSpent(&d, s.now()) {
-		// The spent window stops the head before its due step re-drives:
-		// the pause releases the position, never a write past the window.
+	if explicitWaitSpent(&d, s.now()) {
 		if err := s.pauseWait(ctx, pr, p.Issue{ID: head.id}, &d, d.Wait); err != nil {
 			return p.Job{}, err
 		}
@@ -251,7 +249,7 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expired
 	}
 	fresh.CreatedAt = fresh.CreatedAt.UTC()
 	job := p.Job{
-		ArtifactDir: s.artifactDir(pr.Name, fresh.ID), Claim: token(),
+		Claim:   token(),
 		Project: pr, Issue: fresh, Branch: slot.Branch, Base: base, Head: tip,
 		Digest: slot.Digest, PriorPR: old,
 		Queue: &p.QueueVerify{Review: slot.Review, Base: base, CandidateBase: slot.Base},

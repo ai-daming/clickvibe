@@ -169,8 +169,8 @@ func TestQueueFinishTransientReadRequeuesWithoutDrift(t *testing.T) {
 	if f.merges != 0 {
 		t.Fatal(f)
 	}
-	// The due pass re-dispatches the synthesis; the read now succeeds.
-	advanceClock(t, s, waitBackoff(1, "queue")+time.Minute)
+	// The due pass re-dispatches the synthesis after a long queue delay.
+	advanceClock(t, s, 73*time.Minute)
 	s.hosts[pr.Name] = gate
 	vj2, err := s.Claim(ctx)
 	if err != nil || vj2.Queue == nil {

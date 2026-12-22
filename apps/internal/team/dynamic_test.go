@@ -133,8 +133,7 @@ func TestLeadComposesDynamicSpecialists(t *testing.T) {
 	job.Base = base
 	job.Branch = "clickvibe/dynamic"
 	job.Board = true
-	job.ArtifactDir = filepath.Join(archive, "issue")
-	sink := &memSink{repo: repo}
+	sink := &memSink{repo: repo, artifactRoot: filepath.Join(archive, "issue")}
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	res, err := Run(ctx, job, models, dir, sink)
@@ -214,7 +213,7 @@ func TestLeadComposesDynamicSpecialists(t *testing.T) {
 			t.Fatalf("delivery of %s: %q %v", id, got, err)
 		}
 	}
-	entries, err := os.ReadDir(job.ArtifactDir)
+	entries, err := os.ReadDir(sink.artifactRoot)
 	if err != nil || len(entries) == 0 {
 		t.Fatalf("report artifact not archived: %v", err)
 	}
@@ -223,13 +222,13 @@ func TestLeadComposesDynamicSpecialists(t *testing.T) {
 		t.Fatalf("artifact event missing for the report: %v", sink.kinds())
 	}
 	for _, e := range entries {
-		b, err := os.ReadFile(filepath.Join(job.ArtifactDir, e.Name()))
+		b, err := os.ReadFile(filepath.Join(sink.artifactRoot, e.Name()))
 		if err == nil && string(b) == "field report body" {
 			report = true
 		}
 	}
 	if !report {
-		t.Fatalf("archived report content missing in %s", job.ArtifactDir)
+		t.Fatalf("archived report content missing in %s", sink.artifactRoot)
 	}
 
 	// Every adopted result — including the commit-free report — has a

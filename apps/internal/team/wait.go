@@ -94,12 +94,13 @@ func (t *team) markExtWaitAt(cause error, retryAt time.Time) *extSignal {
 // outage, so whatever failed first decides the phrasing of the wait.
 func (t *team) markExtReadWait(cause error) *extSignal { return t.markExt(cause, true, time.Time{}) }
 
-// The in-place short backoff for transient comment-channel reads (#687):
-// a comment poll that hits a transient upstream failure (HTTP 502/503/429,
-// a short network error) retries where it stands, seconds apart, instead of
-// suspending the whole in-flight Team and releasing the lease. Only the
-// typed transient marker retries; permanent failures (401/403/404) surface
-// immediately. When the window is exhausted the error is returned as-is
+// The in-place short backoff for transient external project-state reads
+// (#687 comments; #742 project base and issue): a read that hits a
+// transient upstream failure (HTTP 502/503/429, a short network error)
+// retries where it stands, seconds apart, instead of suspending the whole
+// in-flight Team and releasing the lease. Only the typed transient marker
+// retries; permanent failures (401/403/404) surface immediately. When the
+// window is exhausted the last upstream transient error is returned as-is
 // and the caller keeps the existing markExtReadWait wait exit untouched.
 const commentRetryAttempts = 2
 
@@ -122,55 +123,67 @@ func defaultCommentRetryBackoff(attempt int) time.Duration {
 	return d
 }
 
-// readCommentsBounded reads the comment channel, retrying in place with
-// the bounded short backoff while the failure carries the typed transient
-// marker. Each retry logs one bounded, redacted observation line that is
-// best-effort: a failed diagnostic write never sets t.logErr and can never
-// end a run the retry itself recovered. A cancellation (pause, revoke,
-// budget stop) outranks everything — it is checked before and immediately
-// after the initial read, and cuts any pending note, backoff or retry read
-// short through the shared retry context. When the window deadline
-// actually fires (the shared retry context ends), the last upstream
-// transient error is preserved for the caller's existing wait path — even
-// when a read surfaces DeadlineExceeded while the retry context itself is
-// still live; a permanent failure or an exhausted window returns the
-// read's own error for that same path.
-func (t *team) readCommentsBounded(ctx context.Context) ([]protocol.Comment, error) {
-	attempts := t.commentRetryAttempts
+// readRetryPolicy returns the shared bounded policy for in-place transient
+// external reads. The team fields stay comment-prefixed for compatibility
+// with the #687 tests; nil or non-positive values fall back to the shared
+// defaults so comments, base and issue reads all obey the same bounds.
+func (t *team) readRetryPolicy() (attempts int, backoff func(int) time.Duration, window time.Duration) {
+	attempts = t.commentRetryAttempts
 	if attempts <= 0 {
 		attempts = commentRetryAttempts
 	}
-	backoff := t.commentRetryBackoff
+	backoff = t.commentRetryBackoff
 	if backoff == nil {
 		backoff = defaultCommentRetryBackoff
 	}
-	window := t.commentRetryWindow
+	window = t.commentRetryWindow
 	if window <= 0 {
 		window = commentRetryWindow
 	}
+	return attempts, backoff, window
+}
+
+// readBounded runs one external project-state read and retries it in place
+// with the shared bounded short backoff while the failure carries the
+// typed transient marker. Each retry logs one bounded, redacted
+// observation line that is best-effort: a failed diagnostic write never
+// sets t.logErr and can never end a run the retry itself recovered. A
+// cancellation (pause, revoke, budget stop) outranks everything — it is
+// checked before and immediately after the initial read, and cuts any
+// pending note, backoff or retry read short through the shared retry
+// context. When the window deadline actually fires (the shared retry
+// context ends), the last upstream transient error is preserved for the
+// caller's existing wait path — even when a read surfaces
+// DeadlineExceeded while the retry context itself is still live; a
+// permanent failure or an exhausted window returns the read's own error
+// for that same path.
+func readBounded[T any](ctx context.Context, t *team, label string, read func(context.Context) (T, error)) (T, error) {
+	var zero T
 	// The initial read keeps the parent's own bound untouched; the retry
 	// window only starts once a first transient failure is observed.
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return zero, err
 	}
-	cs, err := t.sink.Comments(ctx)
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	v, err := read(ctx)
+	if cerr := ctx.Err(); cerr != nil {
+		return zero, cerr
 	}
 	if err == nil || !protocol.IsTransient(err) {
-		return cs, err
+		return v, err
 	}
-	return t.retryComments(ctx, err, attempts, backoff, window)
+	attempts, backoff, window := t.readRetryPolicy()
+	return retryBoundedRead(ctx, t, label, read, err, attempts, backoff, window)
 }
 
-// retryComments runs the in-place backoff retries after the first
-// transient comment-read failure. One shared context derived from the
-// parent carries the whole window deadline: it covers the backoff sleeps,
-// the diagnostic writes and every retry read together, so a hung or slow
+// retryBoundedRead runs the in-place backoff retries after the first
+// transient read failure. One shared context derived from the parent
+// carries the whole window deadline: it covers the backoff sleeps, the
+// diagnostic writes and every retry read together, so a hung or slow
 // upstream cannot stretch the window past the bound, while a parent
 // pause, cancel or budget stop still ends it at once through the derived
 // context.
-func (t *team) retryComments(ctx context.Context, first error, attempts int, backoff func(int) time.Duration, window time.Duration) ([]protocol.Comment, error) {
+func retryBoundedRead[T any](ctx context.Context, t *team, label string, read func(context.Context) (T, error), first error, attempts int, backoff func(int) time.Duration, window time.Duration) (T, error) {
+	var zero T
 	rctx, cancel := context.WithDeadline(ctx, time.Now().Add(window))
 	defer cancel()
 	last := first // the most recent upstream transient failure
@@ -179,22 +192,22 @@ func (t *team) retryComments(ctx context.Context, first error, attempts int, bac
 		// this iteration — including the exhaustion return — so a pause,
 		// revoke or budget stop is never delayed by one more note or read.
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return zero, err
 		}
 		if attempt >= attempts {
-			return nil, last // window exhausted: the caller's existing wait exit decides
+			return zero, last // window exhausted: the caller's existing wait exit decides
 		}
 		wait := backoff(attempt)
 		t.logBestEffort(rctx, "team", "system", "note", "",
-			fmt.Sprintf("comment read failed (transient), retrying in %s (%d/%d): %s", wait, attempt+1, attempts, protocol.Diagnostic(last.Error())))
+			fmt.Sprintf("%s read failed (transient), retrying in %s (%d/%d): %s", label, wait, attempt+1, attempts, protocol.DiagnosticTail(last.Error())))
 		timer := time.NewTimer(wait)
 		select {
 		case <-rctx.Done():
 			timer.Stop()
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return zero, err
 			}
-			return nil, last // the window deadline expired during the backoff
+			return zero, last // the window deadline expired during the backoff
 		case <-timer.C:
 			// timer.C and rctx.Done can be ready in the same wake-up; when
 			// the window expired at the same instant, the read must not run:
@@ -202,27 +215,47 @@ func (t *team) retryComments(ctx context.Context, first error, attempts int, bac
 			// expiry instead of the recorded last transient deciding.
 			if rctx.Err() != nil {
 				if err := ctx.Err(); err != nil {
-					return nil, err
+					return zero, err
 				}
-				return nil, last
+				return zero, last
 			}
 		}
-		cs, err := t.sink.Comments(rctx)
-		if err := ctx.Err(); err != nil {
-			return nil, err
+		v, err := read(rctx)
+		if cerr := ctx.Err(); cerr != nil {
+			return zero, cerr
 		}
 		if err != nil && rctx.Err() != nil {
 			// The window deadline actually fired (mid-read or during the
 			// preceding wait): the last upstream transient, not a local
 			// timeout, decides the wait wording. A DeadlineExceeded read
 			// error with the retry context still live is judged below.
-			return nil, last
+			return zero, last
 		}
 		if err == nil || !protocol.IsTransient(err) {
-			return cs, err
+			return v, err
 		}
 		last = err
 	}
+}
+
+// readCommentsBounded reads the comment channel with the shared bounded
+// transient retry.
+func (t *team) readCommentsBounded(ctx context.Context) ([]protocol.Comment, error) {
+	return readBounded(ctx, t, "comment", t.sink.Comments)
+}
+
+// readBaseBounded reads the project's current target revision with the
+// shared bounded transient retry, so an integration survives a short
+// upstream outage before the existing wait exit is considered.
+func (t *team) readBaseBounded(ctx context.Context) (string, error) {
+	return readBounded(ctx, t, "base", t.sink.Base)
+}
+
+// readIssueBounded reads the issue as the platform currently holds it with
+// the shared bounded transient retry, so the version check survives a
+// short upstream outage before the existing wait exit is considered.
+func (t *team) readIssueBounded(ctx context.Context) (protocol.Issue, error) {
+	return readBounded(ctx, t, "issue", t.sink.Issue)
 }
 
 // extWaitPending reports a fired signal without firing one.

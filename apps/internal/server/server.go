@@ -30,7 +30,8 @@ type lease struct {
 	QuestionID string `json:",omitempty"`
 	Job        p.Job
 	Until      time.Time
-	Started    bool // The Lead has a worktree and can receive comments.
+	ClaimedAt  time.Time `json:"claimed_at,omitzero"` // Immutable across heartbeats and restarts.
+	Started    bool      // The Lead has a worktree and can receive comments.
 	// snapshot is the lease's current optional tick observation: memory
 	// only (unexported fields are never persisted), replaced wholesale
 	// by the next tick, visible only while the lease is live.
@@ -50,11 +51,12 @@ type projectLock struct {
 }
 
 type Server struct {
-	root     string
-	projects map[string]p.Project // read-only after New
-	hosts    map[string]p.Host
-	board    bool
-	now      func() time.Time
+	runnerDiagnostics sync.Mutex
+	root              string
+	projects          map[string]p.Project // read-only after New
+	hosts             map[string]p.Host
+	board             bool
+	now               func() time.Time
 	// locks serializes each project's decisions and deliveries. A slow
 	// write of one project never blocks another project's claims,
 	// heartbeats or deliveries.
@@ -289,21 +291,26 @@ func (s *Server) ownedLease(name, id string) (string, lease) {
 	return "", lease{}
 }
 func (s *Server) current(key string, renew bool) (p.Job, error) {
+	l, err := s.currentLease(key, renew)
+	return l.Job, err
+}
+
+func (s *Server) currentLease(key string, renew bool) (lease, error) {
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	l := s.active[key]
 	if l == nil {
-		return p.Job{}, ErrStale
+		return lease{}, ErrStale
 	}
 	if !s.now().Before(l.Until) {
-		return p.Job{}, errLeaseExpired
+		return lease{}, errLeaseExpired
 	}
 	if renew {
 		if err := s.renewLeaseLocked(l, runnerIdentity{}); err != nil {
-			return p.Job{}, err
+			return lease{}, err
 		}
 	}
-	return l.Job, nil
+	return *l, nil
 }
 
 // locked resolves the claim's job and holds its project's serialization
@@ -550,9 +557,7 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 		// the wait is due, and the receipt emission waits with it.
 		return
 	}
-	if waitSpent(d, s.now()) {
-		// The window is spent: the pass pauses before the due step could
-		// read or write past it.
+	if explicitWaitSpent(d, s.now()) {
 		if err := s.pauseWait(ctx, pr, i, d, d.Wait); err != nil {
 			*failures = errors.Join(*failures, err)
 		}
@@ -595,8 +600,9 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 func (s *Server) admit(ctx context.Context, j p.Job) error {
 	name, id := j.Project.Name, j.Issue.ID
 	s.clearIssueEnd(name, id)
+	now := s.now().UTC()
 	runner, _ := ctx.Value(claimRunnerKey{}).(runnerIdentity)
-	l := &lease{Job: j, Until: s.now().Add(ttl).UTC(), RunnerID: runner.id, RunnerName: runner.name}
+	l := &lease{Job: j, ClaimedAt: now, Until: now.Add(ttl), RunnerID: runner.id, RunnerName: runner.name}
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	// Archive routing outlives a lease. No historical record can
@@ -706,7 +712,7 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	// travel with it, and so does the issue's full review history, so the
 	// new Lead and Reviewer can judge what a change invalidated, what
 	// previous reviewers found, and what is still unresolved.
-	return p.Job{ArtifactDir: s.artifactDir(pr.Name, i.ID), PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, Spec: d.Spec, SpecDigest: d.SpecDigest, Handoff: d.Handoff, Rounds: d.Rounds, Feedback: p.Transcript(comments), Board: s.board}, nil
+	return p.Job{PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, Spec: d.Spec, SpecDigest: d.SpecDigest, Handoff: d.Handoff, Rounds: d.Rounds, Feedback: p.Transcript(comments), Board: s.board}, nil
 }
 func (s *Server) Act(ctx context.Context, a p.Action) error {
 	pr, ok := s.projects[a.Project]
@@ -897,9 +903,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			d.Delivery.FeedbackDigest = p.FeedbackDigest(humanFeedback(cs))
 		}
 		if a.Action == "reply" && d.Hold == "" {
-			// An explicit human reply ends any model-service wait at once:
-			// the count still bounds the chain, so a fast reply loop cannot
-			// outrun the recovery window.
+			// An explicit human reply clears any model-service wait.
 			if d.Wait != nil {
 				d.Wait = nil
 				if err := d.save(ctx, pr, i.ID); err != nil {

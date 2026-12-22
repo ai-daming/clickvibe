@@ -227,6 +227,11 @@ func TestQueueSlotReplacement(t *testing.T) {
 	polled := make(chan string, 1)
 	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/api/v1/exec/tick":
+			if r.Header.Get("X-ClickVibe-Claim") == "team" {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
 		case "/api/v1/exec/heartbeat":
 			var snap p.RunnerSnapshot
 			if err := json.NewDecoder(r.Body).Decode(&snap); err != nil {
@@ -243,13 +248,15 @@ func TestQueueSlotReplacement(t *testing.T) {
 	http.DefaultTransport = srv.Client().Transport
 	cfg.Server = srv.URL
 	err := Child(ctx, cfg, "key", os.Stdin, func(ctx context.Context, j p.Job, _ p.Models, _ string, _ p.Sink, _ ...team.RunOption) (p.Result, error) {
-		// A team for this very issue must still encounter the project lock,
-		// including when the runner uses a different runtime directory.
+		// A different runtime gets its ownership verdict from the Server.
 		other := cfg
 		other.Runtime = t.TempDir()
 		j.Claim, j.Queue = "team", nil
-		if err := Execute(ctx, other, "key", j, nil); !errors.Is(err, syscall.EWOULDBLOCK) {
-			t.Fatalf("issue owner did not exclude team: %v", err)
+		if err := Execute(ctx, other, "key", j, func(context.Context, p.Job, p.Models, string, p.Sink, ...team.RunOption) (p.Result, error) {
+			t.Error("revoked Team reached execution")
+			return p.Result{}, nil
+		}); !errors.Is(err, ErrRevoked) {
+			t.Fatalf("Server did not exclude competing Team: %v", err)
 		}
 		stop, done := serveNode(t, cfg)
 		defer stopServe(t, stop, done)
