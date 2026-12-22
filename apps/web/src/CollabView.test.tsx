@@ -1,0 +1,156 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { render, screen, waitFor } from '@testing-library/react'
+import CollabView from './components/CollabView'
+import { jsonResponse } from './test/helpers'
+
+// Collaboration view tests: report rendering with shape validation, SSE
+// subscription and its degraded polling fallback, and stale-scope
+// suppression. jsdom has no EventSource unless stubbed, so the plain tests
+// exercise the fallback path naturally.
+
+const report = {
+  project: 'demo',
+  issue: '42',
+  members: [
+    { id: 'w1', session: 's1', role: 'worker', name: 'worker-a', active: true, rounds: [{ round: 1, task: '实现 X', result: '已完成', commits: ['abc123'] }] },
+    { id: 'r1', session: 's1', role: 'reviewer', name: 'reviewer-a' },
+  ],
+  active_session: 's1',
+  review: { rounds: [{ round: 1, reviewer: 'reviewer-a', decision: 'approve' }], ready: true },
+  latest_event: { time: '2025-01-01T00:00:00Z', agent: 'lead', kind: 'assign' },
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+  vi.useRealTimers()
+})
+
+describe('CollabView', () => {
+  it('renders members, review rounds and the live mode line', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        expect(path).toBe('/api/logs/collaboration?project=demo&issue=42')
+        return jsonResponse(report)
+      }),
+    )
+    render(<CollabView project="demo" issue="42" />)
+    expect(await screen.findByText('worker-a')).toBeInTheDocument()
+    expect(screen.getByText(/第 1 轮/)).toHaveTextContent('批准')
+    // No EventSource in jsdom → degraded to polling, clearly stated.
+    expect(screen.getByTestId('collab-mode')).toHaveTextContent('降级为定时刷新')
+  })
+
+  it('clears old data and shows an error when the report is malformed or off-scope', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse({ project: 'demo', issue: '99', members: [], review: { rounds: [], ready: true } })),
+    )
+    render(<CollabView project="demo" issue="42" />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('协作记录数据异常')
+    expect(screen.getByRole('button', { name: '重试' })).toBeInTheDocument()
+  })
+
+  it('shows a redacted read failure with a retry entry', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('{"error":"internal"}', { status: 500, headers: { 'Content-Type': 'application/json' } })),
+    )
+    render(<CollabView project="demo" issue="42" />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('内部错误')
+  })
+
+  it('subscribes via EventSource when available and refetches on update', async () => {
+    class FakeEventSource {
+      static instances: FakeEventSource[] = []
+      url: string
+      onopen: () => void = () => {}
+      onmessage: (ev: { data: string }) => void = () => {}
+      onerror: () => void = () => {}
+      closed = false
+      constructor(url: string) {
+        this.url = url
+        FakeEventSource.instances.push(this)
+        setTimeout(() => this.onopen(), 0)
+      }
+      close() {
+        this.closed = true
+      }
+      emit(type: string) {
+        this.onmessage({ data: JSON.stringify({ type }) })
+      }
+    }
+    FakeEventSource.instances = []
+    vi.stubGlobal(
+      'EventSource',
+      FakeEventSource as unknown as typeof EventSource,
+    )
+    const fetchMock = vi.fn(async (path: string) => {
+      if (path.startsWith('/api/events/stream')) throw new Error('SSE is never fetched')
+      return jsonResponse(report)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<CollabView project="demo" issue="42" />)
+    await screen.findByText('worker-a')
+    await waitFor(() => expect(FakeEventSource.instances.length).toBe(1))
+    expect(FakeEventSource.instances[0].url).toBe('/api/events/stream?project=demo&issue=42')
+    expect(await screen.findByTestId('collab-mode')).toHaveTextContent('已连接')
+    const before = fetchMock.mock.calls.filter((c) => String(c[0]).startsWith('/api/logs')).length
+    FakeEventSource.instances[0].emit('update')
+    await waitFor(
+      () => {
+        const after = fetchMock.mock.calls.filter((c) => String(c[0]).startsWith('/api/logs')).length
+        expect(after).toBeGreaterThan(before)
+      },
+      { timeout: 3000 },
+    )
+  })
+
+  it('discards late responses from a superseded scope (no cross-conversation bleed)', async () => {
+    let release!: (v: Response) => void
+    const slow = new Promise<Response>((resolve) => {
+      release = resolve
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        if (path.includes('issue=42')) return slow // never resolved for this scope
+        if (path.includes('issue=43')) return jsonResponse({ ...report, issue: '43' })
+        throw new Error('unexpected: ' + path)
+      }),
+    )
+    const { rerender } = render(<CollabView project="demo" issue="42" />)
+    rerender(<CollabView project="demo" issue="43" />)
+    expect(await screen.findByText('worker-a')).toBeInTheDocument()
+    // Now the stale 42 response finally arrives — it must not overwrite 43.
+    release(jsonResponse({ ...report, issue: '42', members: [{ id: 'x', session: 'y' }], review: { rounds: [], ready: false } }))
+    await new Promise((r) => setTimeout(r, 20))
+    expect(screen.getByTestId('collab-view')).toHaveTextContent('worker-a')
+    expect(screen.queryByText('成员 x')).not.toBeInTheDocument()
+  })
+
+  it('falls back to periodic polling when the stream errors', async () => {
+    vi.useFakeTimers()
+    let onError: () => void = () => {}
+    class FailingES {
+      constructor(_url: string) {
+        Promise.resolve().then(() => onError())
+      }
+      onopen: () => void = () => {}
+      onmessage: (ev: { data: string }) => void = () => {}
+      onerror: () => void = () => {}
+      close() {}
+    }
+    onError = () => instance?.onerror()
+    let instance: FailingES | null = null
+    vi.stubGlobal('EventSource', class extends FailingES { constructor(u: string) { super(u); instance = this } } as unknown as typeof EventSource)
+    const fetchMock = vi.fn(async () => jsonResponse(report))
+    vi.stubGlobal('fetch', fetchMock)
+    render(<CollabView project="demo" issue="42" />)
+    await vi.waitFor(() => expect(screen.getByTestId('collab-mode')).toHaveTextContent('降级为定时刷新'))
+    const before = fetchMock.mock.calls.length
+    await vi.advanceTimersByTimeAsync(31000)
+    expect(fetchMock.mock.calls.length).toBeGreaterThan(before)
+  })
+})
