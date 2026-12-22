@@ -153,20 +153,23 @@ func (w *checkStreamWriter) Write(p []byte) (int, error) {
 	if w.journal == nil {
 		return len(p), nil
 	}
+	// The streaming redactor and the batched emit share one mutex so a copy
+	// goroutine that finishes a slow spool write after Wait returned never
+	// interleaves with the final flush on the same redactor state.
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.redactor != nil {
 		w.redactor.Write(p)
 	} else {
-		w.emit(p)
+		w.emitLocked(p)
 	}
 	return len(p), nil
 }
 
-func (w *checkStreamWriter) emit(p []byte) {
+func (w *checkStreamWriter) emitLocked(p []byte) {
 	if len(p) == 0 || w.journal == nil {
 		return
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	w.pending = append(w.pending, p...)
 	if len(w.pending) >= checkFragmentBytes {
 		w.flushPendingLocked()
@@ -203,11 +206,11 @@ func (w *checkStreamWriter) flushPendingLocked() {
 }
 
 func (w *checkStreamWriter) flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.redactor != nil {
 		w.redactor.Flush()
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	w.flushPendingLocked()
 }
 
@@ -408,8 +411,8 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 	stdoutTap := &checkStreamWriter{journal: captureJournal, ident: ident, rel: "bodies/stdout.raw", gaps: gaps, diag: t.checkDiagnostic}
 	stderrTap := &checkStreamWriter{journal: captureJournal, ident: ident, rel: "bodies/stderr.raw", gaps: gaps, diag: t.checkDiagnostic}
 	if useJournal {
-		stdoutTap.redactor = newCheckRedactor(t, stdoutTap.emit)
-		stderrTap.redactor = newCheckRedactor(t, stderrTap.emit)
+		stdoutTap.redactor = newCheckRedactor(t, stdoutTap.emitLocked)
+		stderrTap.redactor = newCheckRedactor(t, stderrTap.emitLocked)
 	}
 	var stdout bytes.Buffer
 
@@ -537,14 +540,17 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 	}
 
 	cmd := newCheckCommand(ctx, boxed, wt, env)
-	bounded := &boundedTail{max: textBound}
-	cmd.Stdout = io.MultiWriter(&stdout, stdoutTap)
-	cmd.Stderr = io.MultiWriter(bounded, stderrTap)
 	cmd.Stdin = strings.NewReader("")
+	bounded := &boundedTail{max: textBound}
 
 	startedProc := false
 	var waitErr error
-	if startErr := cmd.Start(); startErr != nil {
+	var drain drainResult
+	// The shared bounded drain: the process's own pipe descriptors are copied
+	// into the same writers, and an interrupted post-exit drain is named for
+	// both exit statuses — Go's ErrWaitDelay sentinel only covers successes.
+	watch, startErr := attachDrain(cmd, io.MultiWriter(&stdout, stdoutTap), io.MultiWriter(bounded, stderrTap))
+	if startErr != nil {
 		// Keep the exact failure shape runModelCommandWithStdout produces.
 		causeSource := startErr.Error()
 		e := fmt.Errorf("%s: %s", filepath.Base(boxed[0]), t.redactCheckText(tailLine(causeSource)))
@@ -557,11 +563,16 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 		return stdout.String(), err
 	} else {
 		startedProc = true
-		t.recordSession(cmd.Process.Pid)
-		waitErr = cmd.Wait()
+		t.recordSession(watch.cmd.Process.Pid)
+		waitErr, drain = watch.wait()
 		err = waitErr
 	}
-	drainInterrupted := errors.Is(waitErr, exec.ErrWaitDelay)
+	drainInterrupted := drain.interrupted
+	if drainInterrupted && err == nil {
+		// A successful exit still must not pass when its output drain was cut
+		// off; the drain cause becomes the command's failure.
+		err = drain.err
+	}
 	var exitCode *int
 	var signalName string
 	var signalNumber *int
@@ -576,9 +587,9 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 		// drainCauseText keeps the stderr tail first and the readable drain
 		// reason last for the structured report's tail-preserving cause.
 		if drainInterrupted {
-			gaps.add(t.checkDrainGap(waitErr))
-			drainCauseText = checkDrainCauseSource(bounded.bytes(), waitErr)
-			reason := checkDrainReason + ": " + waitErr.Error()
+			gaps.add(t.checkDrainGap(drain.err))
+			drainCauseText = checkDrainCauseSource(bounded.bytes(), drain.err)
+			reason := checkDrainReason + ": " + drain.err.Error()
 			if tail := strings.TrimSpace(string(bounded.bytes())); tail != "" {
 				reason += "; last stderr: " + t.redactCheckText(tailCut(tail, textBound/2))
 			}

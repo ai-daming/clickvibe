@@ -19,7 +19,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os/exec"
@@ -55,8 +54,8 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 	stdoutTap := &checkStreamWriter{journal: captureJournal, ident: ident, rel: "bodies/stdout.raw", gaps: gaps, diag: t.checkDiagnostic}
 	stderrTap := &checkStreamWriter{journal: captureJournal, ident: ident, rel: "bodies/stderr.raw", gaps: gaps, diag: t.checkDiagnostic}
 	if useJournal {
-		stdoutTap.redactor = newCheckRedactor(t, stdoutTap.emit)
-		stderrTap.redactor = newCheckRedactor(t, stderrTap.emit)
+		stdoutTap.redactor = newCheckRedactor(t, stdoutTap.emitLocked)
+		stderrTap.redactor = newCheckRedactor(t, stderrTap.emitLocked)
 	}
 	var stdout bytes.Buffer
 	out := io.Writer(&stdout)
@@ -171,14 +170,18 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 	}
 
 	cmd := newCommand(ctx, boxed, wt, env)
-	// Both streams observe the raw bytes (count, watchdog tap) and stream
-	// through the credential redactor into the live spool.
-	cmd.Stdout = io.MultiWriter(out, stdoutTap)
-	cmd.Stderr = io.MultiWriter(errW, stderrTap)
 	cmd.Stdin = strings.NewReader("")
-
+	// Both streams observe the raw bytes (count, watchdog tap) and stream
+	// through the credential redactor into the live spool; the shared bounded
+	// drain names an interrupted post-exit drain for both exit statuses.
+	outStream := io.MultiWriter(out, stdoutTap)
+	errStream := io.MultiWriter(errW, stderrTap)
 	startedProc := false
-	if startErr := cmd.Start(); startErr != nil {
+
+	var waitErr error
+	var drain drainResult
+	watch, startErr := attachDrain(cmd, outStream, errStream)
+	if startErr != nil {
 		// Keep the exact failure shape runModelCommandWithStdout produces.
 		e := fmt.Errorf("%s: %s", filepath.Base(boxed[0]), redactSecrets(tailLine(startErr.Error())))
 		if protocol.TransientWording(startErr.Error()) {
@@ -189,11 +192,16 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 	}
 	startedProc = true
 	if notify != nil {
-		notify(cmd.Process.Pid)
+		notify(watch.cmd.Process.Pid)
 	}
-	waitErr := cmd.Wait()
+	waitErr, drain = watch.wait()
 	err = waitErr
-	drainInterrupted := errors.Is(waitErr, exec.ErrWaitDelay)
+	drainInterrupted := drain.interrupted
+	if drainInterrupted && err == nil {
+		// A successful exit still must not pass when its output drain was cut
+		// off; the drain cause becomes the command's failure.
+		err = drain.err
+	}
 
 	exitCode, signalName, signalNumber := checkProcessExit(cmd.ProcessState)
 	var drainCauseText string
@@ -203,9 +211,9 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 		}
 		tail := boundedTailBytes(errW)
 		if drainInterrupted {
-			gaps.add(t.checkDrainGap(waitErr))
-			drainCauseText = checkDrainCauseSource(tail, waitErr)
-			reason := checkDrainReason + ": " + waitErr.Error()
+			gaps.add(t.checkDrainGap(drain.err))
+			drainCauseText = checkDrainCauseSource(tail, drain.err)
+			reason := checkDrainReason + ": " + drain.err.Error()
 			if len(tail) > 0 {
 				reason += "\n" + string(tailCut(sanitizeUTF8(string(tail)), textBound/2))
 			}
