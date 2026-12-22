@@ -2340,6 +2340,9 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	}
 	var lastErr error
 	var waitableErr error
+	// The bounded redacted cause of the previous candidate's failure: it
+	// becomes the next candidate's fallback switch reason (#645).
+	var lastSwitchCause string
 	for i, candArgv := range ready {
 		// Every attempt enters with a fresh team inbox: the previous failed
 		// attempt's read and unconfirmed claims, and anything queued since,
@@ -2372,7 +2375,15 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		// before the round timeout, while an in-flight tool call counts as
 		// progress and is never interrupted.
 		stopWatch := t.watchRound(cctx, cancel, session.prog)
-		out, stdout, err := session.run(candArgv, m.wt, in)
+		// Fallback switch facts (#645): when this candidate follows a
+		// failed one, the facts travel with the launch so the request's
+		// usage record can cite the failed provider/model and the cause.
+		var sw launchSwitch
+		if i > 0 {
+			prevProvider, prevModel := modelPartsOf(ready[i-1])
+			sw = launchSwitch{PreviousProvider: prevProvider, PreviousModel: prevModel, SwitchReason: lastSwitchCause}
+		}
+		out, stdout, err := session.run(candArgv, m.wt, in, sw)
 		// The session's mailbox closes with the run itself: on failure its
 		// read claims return to the inbox front, in order, before anything
 		// else inspects the round (#735).
@@ -2463,6 +2474,7 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 					}
 				}
 				if i+1 < len(ready) {
+					lastSwitchCause = string(mf.Kind) + ": " + protocol.DiagnosticTail(err.Error())
 					_ = t.logf(ctx, m.id, m.role, "note", "", fmt.Sprintf("model %s unavailable (%s); failing over to %s", modelLabel(candArgv), mf.Kind, modelLabel(ready[i+1])))
 					continue
 				}
