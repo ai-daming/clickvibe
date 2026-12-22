@@ -551,3 +551,87 @@ func TestCheckEvidenceMatchesRunCheckReturn(t *testing.T) {
 		}
 	}
 }
+
+// The formal check entry archives its evidence: t.checks — the entry the
+// review and queue-verify phases call — runs every configured check through
+// the shared evidence contract with the real phase and pinned baseline, the
+// run's own journal, one per-check sequence, and returns and failure wording
+// exactly as before.
+func TestCheckEvidenceFormalEntryArchives(t *testing.T) {
+	tm, sink, _, repo := checkEvidenceFixture(t)
+	base := headSHA(t, repo)
+	tm.base = base
+	tm.launch = &durableJournal{t: tm}
+	tm.job.Project.Checks = [][]string{
+		{"sh", "-c", "echo WIRED-OUT\nprintf 'WIRED-ERR\\n' >&2"},
+		{"sh", "-c", "echo about-to-fail >&2\nexit 3"},
+	}
+	err := tm.checks(context.Background(), repo, "review")
+	if err == nil {
+		t.Fatal("the failing check must fail the phase")
+	}
+	if !strings.Contains(err.Error(), "exit 3") || !strings.Contains(err.Error(), "about-to-fail") {
+		t.Fatalf("failure wording changed: %v", err)
+	}
+	summaries, originals := journalKinds(sink)
+	var bodies []checkReport
+	for _, e := range summaries {
+		var js protocol.JournalSummary
+		if err := json.Unmarshal([]byte(e.Text), &js); err != nil || js.Kind != EvidenceCheck {
+			continue
+		}
+		if js.Member != "@checks" || js.Role != "system" || js.Delegation != 0 || js.Session != tm.session {
+			t.Fatalf("check record must attribute the system initiator: %+v", js)
+		}
+		if js.Outcome != CheckPassed && js.Outcome != CheckFailed {
+			t.Fatalf("outcome wrong: %+v", js)
+		}
+		bodies = append(bodies, checkEvidenceReport(t, checkEvidenceBody(t, tm, js, "bodies/report.json")))
+	}
+	if len(bodies) != 2 || originals == 0 {
+		t.Fatalf("two archived check records expected: reports=%d originals=%d kinds=%v", len(bodies), originals, sink.kinds())
+	}
+	if bodies[0].Seq < 1 || bodies[1].Seq != bodies[0].Seq+1 {
+		t.Fatalf("per-check sequences must pair one-to-one and advance: %d, %d", bodies[0].Seq, bodies[1].Seq)
+	}
+	p, f := bodies[0], bodies[1]
+	if p.Outcome != CheckPassed || f.Outcome != CheckFailed {
+		t.Fatalf("outcomes wrong: %+v %+v", p, f)
+	}
+	for i, rep := range bodies {
+		if rep.Phase != "review" || rep.Baseline != base || rep.Member != "@checks" || rep.CheckIndex != i ||
+			rep.Status != "complete" || rep.ExitCode == nil {
+			t.Fatalf("check %d report wrong: %+v", i, rep)
+		}
+	}
+	if *p.ExitCode != 0 {
+		t.Fatalf("passed check exit wrong: %+v", p)
+	}
+	if got := string(checkEvidenceBody(t, tm, mustSummary(t, tm, sink, p), "bodies/stdout.raw")); got != "WIRED-OUT\n" {
+		t.Fatalf("archived stdout wrong: %q", got)
+	}
+	if got := string(checkEvidenceBody(t, tm, mustSummary(t, tm, sink, p), "bodies/stderr.raw")); got != "WIRED-ERR\n" {
+		t.Fatalf("successful command's stderr must be archived: %q", got)
+	}
+	if *f.ExitCode != 3 || !strings.Contains(f.Cause, "about-to-fail") || !strings.Contains(f.Cause, "exit 3") {
+		t.Fatalf("failed check report wrong: %+v", f)
+	}
+}
+
+// mustSummary finds the archived summary whose report carries rep's sequence.
+func mustSummary(t *testing.T, tm *team, sink *memSink, rep checkReport) protocol.JournalSummary {
+	t.Helper()
+	summaries, _ := journalKinds(sink)
+	for _, e := range summaries {
+		var js protocol.JournalSummary
+		if json.Unmarshal([]byte(e.Text), &js) != nil || js.Kind != EvidenceCheck {
+			continue
+		}
+		r := checkEvidenceReport(t, checkEvidenceBody(t, tm, js, "bodies/report.json"))
+		if r.Seq == rep.Seq {
+			return js
+		}
+	}
+	t.Fatalf("summary for seq %d not found", rep.Seq)
+	return protocol.JournalSummary{}
+}

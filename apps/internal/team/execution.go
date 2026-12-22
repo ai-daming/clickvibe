@@ -42,15 +42,10 @@ func runIsolatedModelWithStdout(ctx context.Context, argv, rawArgv []string, dir
 }
 
 func (t *team) runCheck(ctx context.Context, argv []string, wt string) (string, error) {
-	// Worker IDs cannot contain '@'. Checks never reuse a member's scratch.
-	env, err := t.memberEnv(&member{id: "@checks"})
-	if err != nil {
-		return "", err
-	}
-	// A check is a subprocess of this claim too: record its group for the
-	// crash sweep, like every model session. The check command runs in its
-	// own group (Setpgid), so its pid is the group id.
-	return runIsolatedNotify(ctx, argv, wt, "", env, nil, t.recordSession, nil)
+	// Single authoritative check implementation: runCheckEvidence with the
+	// journal off is exactly the old isolated run — same sandbox, env,
+	// process group, error wording and stdout return.
+	return t.runCheckEvidence(ctx, argv, wt, nil, EvidenceIdent{}, checkEvidenceRun{})
 }
 
 // buildCache resolves the cache one member environment is built around:

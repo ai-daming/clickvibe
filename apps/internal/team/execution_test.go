@@ -16,7 +16,7 @@ func TestProjectChecksStayInTheirCopy(t *testing.T) {
         echo ok > "$TMPDIR/tmp"
         if touch "$PROJECT_FIXTURE/from-check" 2>/dev/null; then exit 25; fi
     `}}
-	if err := tm.checks(t.Context(), wt); err != nil {
+	if err := tm.checks(t.Context(), wt, "test"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(wt, "check")); err != nil {

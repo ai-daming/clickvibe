@@ -253,6 +253,21 @@ func checkInterruption(ctx context.Context) (outcome, cause, gap string) {
 	return "", "", ""
 }
 
+// nextCheckEvidenceSeq allocates the check producer's own 1-based sequence
+// from the team's shared per-kind per-member evidence ledger, so repeated
+// configured checks keep one sequence each and pair one-to-one with their
+// records.
+func (t *team) nextCheckEvidenceSeq(member string) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.evdSeq == nil {
+		t.evdSeq = map[string]int{}
+	}
+	key := EvidenceCheck + "\x00" + member
+	t.evdSeq[key]++
+	return t.evdSeq[key]
+}
+
 // runCheckEvidence executes one configured project check with the same
 // sandbox, environment, process-group and error contract as runIsolated /
 // runCheck, adding the shared evidence record. It returns exactly what
