@@ -216,6 +216,7 @@ func TestNeedsInputWakesOnPlatformEdit(t *testing.T) {
 	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"edit"}]}}`,
 		`{"name":"cv_needs_input","arguments":{"summary":"waiting for the human"}}`,
+		`{"name":"cv_stop","arguments":{"to":"dev","summary":"withdraw pending work"}}`,
 		`{"name":"cv_no_changes","arguments":{"summary":"the original target already satisfies"}}`,
 	})
 	worker := fakeModelIn(t, bin, "dev", "echo change > f.txt", []string{`{"name":"cv_done","arguments":{"summary":"edited"}}`})
@@ -310,6 +311,7 @@ func TestIssueReadFaultsAreNotSilentSuccesses(t *testing.T) {
 	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"edit"}]}}`,
 		`{"name":"cv_review","arguments":{"summary":"first attempt"}}`,
+		`{"name":"cv_stop","arguments":{"to":"dev","summary":"withdraw pending work"}}`,
 		`{"name":"cv_no_changes","arguments":{"summary":"nothing to do"}}`,
 	})
 	worker := fakeModelIn(t, bin, "dev", "echo change > f.txt", []string{`{"name":"cv_done","arguments":{"summary":"edited"}}`})

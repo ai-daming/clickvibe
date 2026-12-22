@@ -51,3 +51,30 @@ if [ "$n" = 3 ]; then touch %q/release; fi`, mark, mark), []string{
 		})
 	}
 }
+
+func TestUnintegratedWorkBlocksNoChanges(t *testing.T) {
+	repo, bin, dir := parallelFixture(t)
+	job := baseJob(repo)
+	job.Base = headSHA(t, repo)
+	job.Branch = "clickvibe/late"
+	lead := fakeModelIn(t, bin, "lead", "", []string{
+		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"edit"}]}}`,
+		`{"name":"cv_no_changes","arguments":{"summary":"premature"}}`,
+		`{"name":"cv_stop","arguments":{"to":"dev","summary":"withdraw patch"}}`,
+		`{"name":"cv_no_changes","arguments":{"summary":"withdrawn"}}`,
+	})
+	worker := fakeModelIn(t, bin, "dev", "echo changed > edited.txt", []string{
+		`{"name":"cv_done","arguments":{"summary":"edited"}}`,
+	})
+	sink := &memSink{repo: repo}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	r, err := Run(ctx, job, p.Models{Lead: lead, Worker: worker, TimeoutSeconds: 10}, dir, sink)
+	done := eventsOfKind(t, sink, "done")
+	adopted := eventsOfKind(t, sink, "adopt")
+	if err != nil || r.Status != "no_changes" || r.Summary != "withdrawn" ||
+		!sink.hasEvent("note", "not integrated") || !sink.hasEvent("stop", "withdraw patch") ||
+		len(done) != 1 || len(done[0].Commits) != 1 || len(adopted) != 0 {
+		t.Fatalf("%v %+v done %+v adopted %+v\n%s", err, r, done, adopted, eventTail(t, sink, 15))
+	}
+}
