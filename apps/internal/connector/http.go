@@ -58,37 +58,47 @@ func New(desk protocol.Desk, cfg Config) (*Handler, error) {
 		h.feishu = newFeishuHub(eng, cfg.Feishu)
 	}
 	mux := http.NewServeMux()
-	// The Web Console is the embedded Vite/React build served at the root.
-	// No method pattern: non-GET methods must reach the handler so the 405
-	// carries the console security headers instead of the mux's bare 405.
-	mux.HandleFunc("/", h.app.serve)
-	mux.HandleFunc("GET /api/projects", h.api(h.projects))
-	mux.HandleFunc("GET /api/items", h.api(h.items))
-	mux.HandleFunc("GET /api/conversations", h.api(h.conversations))
-	mux.HandleFunc("GET /api/conversations/{id}", h.api(h.conversation))
-	mux.HandleFunc("GET /api/conversations/{id}/materials/{mid}", h.api(h.material))
-	mux.HandleFunc("POST /api/conversations/talk", h.api(h.talk))
-	mux.HandleFunc("POST /api/conversations/confirm", h.api(h.confirm))
-	mux.HandleFunc("POST /api/conversations/start", h.api(h.start))
-	mux.HandleFunc("GET /api/issues/discussion", h.api(h.discussion))
-	mux.HandleFunc("POST /api/issues/body", h.api(h.bodyDecision))
-	mux.HandleFunc("POST /api/actions", h.api(h.actions))
-	mux.HandleFunc("GET /api/logs", h.api(h.logs))
-	mux.HandleFunc("GET /api/logs/event", h.api(h.logEvent))
-	mux.HandleFunc("GET /api/logs/export", h.api(h.logsExport))
-	mux.HandleFunc("GET /api/logs/export/manifest", h.api(h.logsExportManifest))
-	mux.HandleFunc("GET /api/logs/export/bundle", h.api(h.logsExportBundle))
-	mux.HandleFunc("GET /api/logs/index/status", h.api(h.logIndexStatus))
-	mux.HandleFunc("POST /api/logs/index/rebuild", h.api(h.logIndexRebuild))
-	mux.HandleFunc("POST /api/logs/artifact/pin", h.api(h.artifactPin))
-	mux.HandleFunc("GET /api/posts", h.api(h.posts))
-	mux.HandleFunc("GET /api/board-reads", h.api(h.boardReads))
-	mux.HandleFunc("GET /api/board-reads/export", h.api(h.boardReadsExport))
-	mux.HandleFunc("POST /feishu/webhook", h.feishuWebhook)
-	mux.HandleFunc("GET /feishu/webhook", func(w http.ResponseWriter, r *http.Request) {
+	// API and Feishu webhook routes keep their own mux so ServeMux owns
+	// their dispatch: path-specific routes keep precedence, GET matches HEAD,
+	// wrong methods answer 405 with the route's Allow set, and unknown paths
+	// stay 404. The console fallback below can then never shadow them.
+	api := http.NewServeMux()
+	api.HandleFunc("GET /api/projects", h.api(h.projects))
+	api.HandleFunc("GET /api/items", h.api(h.items))
+	api.HandleFunc("GET /api/conversations", h.api(h.conversations))
+	api.HandleFunc("GET /api/conversations/{id}", h.api(h.conversation))
+	api.HandleFunc("GET /api/conversations/{id}/materials/{mid}", h.api(h.material))
+	api.HandleFunc("POST /api/conversations/talk", h.api(h.talk))
+	api.HandleFunc("POST /api/conversations/confirm", h.api(h.confirm))
+	api.HandleFunc("POST /api/conversations/start", h.api(h.start))
+	api.HandleFunc("GET /api/issues/discussion", h.api(h.discussion))
+	api.HandleFunc("POST /api/issues/body", h.api(h.bodyDecision))
+	api.HandleFunc("POST /api/actions", h.api(h.actions))
+	api.HandleFunc("GET /api/logs", h.api(h.logs))
+	api.HandleFunc("GET /api/logs/event", h.api(h.logEvent))
+	api.HandleFunc("GET /api/logs/export", h.api(h.logsExport))
+	api.HandleFunc("GET /api/logs/export/manifest", h.api(h.logsExportManifest))
+	api.HandleFunc("GET /api/logs/export/bundle", h.api(h.logsExportBundle))
+	api.HandleFunc("GET /api/logs/index/status", h.api(h.logIndexStatus))
+	api.HandleFunc("POST /api/logs/index/rebuild", h.api(h.logIndexRebuild))
+	api.HandleFunc("POST /api/logs/artifact/pin", h.api(h.artifactPin))
+	api.HandleFunc("GET /api/posts", h.api(h.posts))
+	api.HandleFunc("GET /api/board-reads", h.api(h.boardReads))
+	api.HandleFunc("GET /api/board-reads/export", h.api(h.boardReadsExport))
+	api.HandleFunc("POST /feishu/webhook", h.feishuWebhook)
+	api.HandleFunc("GET /feishu/webhook", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", "POST")
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "webhook 仅接受 POST"})
 	})
+	// The Web Console is the embedded Vite/React build served at the root.
+	// Its fallback only covers paths outside the API/webhook prefixes. No
+	// method pattern: non-GET methods must reach the handler so the 405
+	// carries the console security headers instead of the mux's bare 405.
+	mux.Handle("/api", api)
+	mux.Handle("/api/", api)
+	mux.Handle("/feishu", api)
+	mux.Handle("/feishu/", api)
+	mux.HandleFunc("/", h.app.serve)
 	h.Handler = limitBody(mux)
 	return h, nil
 }
