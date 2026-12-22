@@ -30,3 +30,28 @@ func DiagnosticTail(text string) string {
 	}
 	return msg
 }
+
+const (
+	TeamDiagnosticKind = "team_diagnostic"
+	MaxDiagnosticBytes = 8 << 10
+)
+
+type ExecutionDiagnostic struct {
+	ID     string `json:"id"`
+	Phase  string `json:"phase"`
+	Detail string `json:"detail"`
+	Time   string `json:"time,omitempty"`
+}
+
+var claimDiagnosticPath = regexp.MustCompile(`(?i)(?:[^\s"'<>]*[/\\])?[a-f0-9]{48}(?:[/\\][^\s"'<>]*)?`)
+
+func ExecutionDiagnosticText(text string, secrets ...string) string {
+	text = claimDiagnosticPath.ReplaceAllString(text, "[claim]")
+	text = credentials.ReplaceAllString(text, "[redacted]")
+	for _, secret := range secrets {
+		if secret != "" {
+			text = strings.ReplaceAll(text, secret, "[redacted]")
+		}
+	}
+	return DiagnosticTail(text)
+}

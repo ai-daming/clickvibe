@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -62,6 +63,15 @@ func runTeam(cfg node.Config) node.RunTeam {
 			return p.Result{}, err
 		}
 		if err := waitFile(ctx, cfg.Runtime, "continue"); err != nil {
+			return p.Result{}, err
+		}
+		// While the Server is still down, the surviving Team must durably
+		// queue the artifact. The first log after reconnect drains it.
+		artifacts, ok := sink.(p.ArtifactSink)
+		if !ok {
+			return p.Result{}, errors.New("missing artifact transport")
+		}
+		if _, err := artifacts.ArchiveArtifact(ctx, p.Event{ID: "upgrade-artifact", Kind: "artifact", Agent: "worker", Role: "worker", Text: "acceptance/report.txt"}, strings.NewReader("prepared while offline"), ""); err != nil {
 			return p.Result{}, err
 		}
 		// The client alone must carry this single read across the outage.
@@ -182,11 +192,14 @@ func TestHotUpgrade(t *testing.T) {
 		t.Fatalf("item after recovery: %q %q", it.Status, it.Detail)
 	}
 	logs, err := desk.Logs(ctx, pr.Name, item.ID)
-	if err != nil || len(logs) != 4 ||
+	if err != nil || len(logs) != 6 ||
 		logs[0].Agent != "runner" || logs[0].Kind != "start" ||
 		logs[1].Agent != "team" || logs[1].Kind != "start" || logs[1].Text == "" ||
-		logs[2].Agent != "worker" || logs[2].Kind != "running" || logs[2].Text != logs[1].Text ||
-		logs[3].Agent != "runner" || logs[3].Kind != "decision" {
+		logs[2].Agent != "worker" || logs[2].Kind != "artifact" || logs[2].Text != "acceptance/report.txt" || logs[2].ArtifactStatus != "online" ||
+		logs[3].Agent != "worker" || logs[3].Kind != "running" || logs[3].Text != logs[1].Text ||
+		logs[4].Agent != "runner" || logs[4].Kind != "decision" ||
+		logs[5].Kind != p.TeamDiagnosticKind || logs[5].Session != logs[4].Session ||
+		!strings.Contains(logs[5].Text, "team finished no_changes") {
 		t.Fatalf("logs: %+v err=%v", logs, err)
 	}
 	comments, err := h.Comments(ctx, item.ID)

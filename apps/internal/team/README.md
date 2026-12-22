@@ -211,23 +211,42 @@ and the delivery gate refuses an object round outright, so a partial pass can
 never publish the candidate.
 
 Each conclusion is also pushed to the Server while the run continues
-(`/api/v1/exec/review` under the live claim), so an interrupted run never loses
-what a reviewer already concluded. The Lead's design-reset record
-(`decision: reset`) rides the same endpoint and the same rules — a
-consecutive, append-only round that states the reset finding and no verdict,
-with the built-in lead member as its only identity; a Server without the
-record contract refuses the unknown decision outright instead of misreading
-it. The Server accepts only the next
-consecutive round of the recorded history, validates an approval against the
-same finding replay the Team uses, and keeps history append-only: the claim's
-own exact tail re-submitted is an idempotent duplicate (the retry path for an
-ambiguous write), a different record under a recorded round is a refused
-rewrite, and a round the claim-time snapshot already holds — another
-execution's conclusion — is never accepted again. A failed or ambiguous
-record write is a visible gap, never retried, and never a false approval —
-an approval whose record did not land is not published and cannot be carried;
-the run returns to the Lead with the diagnosis, the round's number stays
-unconsumed, and the next claim reads the Server's records back. An approval
+(`/api/v1/exec/review` under the live claim). Acceptance and persistence are
+one boundary at the formal tool call: the record is built, stored and tracked
+under the serial round section, and the Reviewer (or the Lead's `cv_reset`) is
+told the handoff was accepted only after the Server confirms the exact record
+or its authoritative history already holds it. A conclusion confirmed on the
+Server survives process interruption and reclaim on any Runner: the next
+claim receives the complete history in `job.rounds` from the Server's durable
+state, with no dependency on the old machine's files. A conclusion interrupted
+before confirmation was never accepted — no formal record exists and the
+Reviewer restates it in a fresh review; validation refusals, plain text, tool
+errors and internal notes never become formal records or recoverable
+conclusions, and an accepted invitation is read back as the batch's
+organization fact. The Lead's design-reset record (`decision: reset`) rides
+the same endpoint, acceptance boundary and rules — a consecutive, append-only
+round that states the reset finding and no verdict, with the built-in lead
+member as its only identity; a Server without the record contract refuses the
+unknown decision outright instead of misreading it. The Server accepts only
+the next consecutive round of the recorded history, validates an approval
+against the same finding replay the Team uses, and keeps history append-only:
+the claim's own exact tail re-submitted is an idempotent duplicate (the retry
+path for an ambiguous write), a different record under a recorded round is a
+refused rewrite, and a round the claim-time snapshot already holds — another
+execution's conclusion — is never accepted again. Formal recording is
+mandatory: a sink without a review recorder fails closed. A failed or
+ambiguous record write is checked against the Server's recorded history under
+the live claim before anything else: a record that already landed is adopted
+without a second write, and only an exact record the Server confirms is absent
+at the next consecutive round is re-submitted once. If the outcome still
+cannot be confirmed, the unconfirmed handoff stays a visible, attributed gap
+within this claim — never a false approval: later rounds do not skip it, an
+approval whose record did not land is not published and cannot be carried,
+and the Lead gets the affected round with whether it is confirmed unwritten or
+unknown. The round's number stays unconsumed; if the process ends, the next
+claim trusts only the Server's recorded history (an unknown outcome that
+actually landed is recovered there, and an absent one is re-reviewed rather
+than replayed from local memory). An approval
 submitted while one of this claim's earlier conclusions never reached the
 Server aborts the run with the diagnosis instead of publishing over an
 unwritten round. Delivery recomputes the readiness rule against the
@@ -240,7 +259,9 @@ open formal findings block any delivery; an unnumbered review keeps its
 legacy delivery semantics only
 when it is the genuine old format — no structured field set — and this claim
 recorded no structured rounds; while the recorded history holds still-open
-findings, no unnumbered approval publishes. The Lead and Reviewer prompts
+findings, no unnumbered approval publishes. A previous claim's approval
+stays history context only: it is never this claim's delivery basis and never
+carries to a changed candidate. The Lead and Reviewer prompts
 render the recorded history as `# Review history` plus the tracked `# Previous findings`, so a changed
 reviewer, a restart or a re-formed team restores the earlier findings, their
 basis and what is still unresolved. A handoff from an older Server that kept

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -67,7 +68,7 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 		schema, _ := json.Marshal(map[string]any{"type": "object", "properties": props, "required": required, "additionalProperties": false})
 		defs = append(defs, modeltools.Definition{Name: "cv_" + name, Description: description, Schema: schema})
 	}
-	add("team", "See the team, roles, availability and worker capacity. Pass member to see a teammate's task, status, latest completed result and shared files. Pass member and artifact with an optional byte offset to read a page of a file from a member's shared artifacts directory; repeated calls with the returned offset page through large or UTF-8 text, and binary files come back as base64.", "member?", "artifact?", "offset?")
+	add("team", "See the team, roles, availability and worker capacity. Pass member to see a teammate's task, status, latest completed result and shared files. Pass member and artifact with an optional byte offset to read a page of a file from a member's shared artifacts directory; repeated calls with the returned offset page through large or UTF-8 text, and binary files come back as base64. Pass artifact and digest to read the exact archived version, including files published by a previous Team.", "member?", "artifact?", "offset?", "digest?")
 	add("talk", "Send a private, free-form message to a teammate by ID (including lead and review). A Lead message can resume a worker's checkout. A message alone never delivers changes.", "to", "message")
 	add("inbox", "Read your new messages.")
 	if board {
@@ -116,6 +117,7 @@ type toolSession struct {
 	defs          []modeltools.Definition
 	prog          *progressTracker // tool-call activity signal for the member watchdog
 	gen           int              // the member history generation this session was born in
+	cand          string           // the reviewer candidate this session judges
 	reply         bool
 	mb            *sessionMailbox // ordered claim window over the member's inbox (#735)
 	initial       []msg           // batches this session's model actually saw; received-logged at CLI start
@@ -333,12 +335,23 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		var req struct {
 			Member   string `json:"member"`
 			Artifact string `json:"artifact"`
+			Digest   string `json:"digest"`
 			Offset   *int64 `json:"offset"`
 		}
 		decoder := json.NewDecoder(bytes.NewReader(args))
 		decoder.DisallowUnknownFields()
 		if err := decoder.Decode(&req); err != nil {
 			return "", fmt.Errorf("tool arguments: %w", err)
+		}
+		if req.Digest != "" || (req.Artifact != "" && req.Artifact == s.me.mustObject) {
+			digest := req.Digest
+			if req.Artifact == s.me.mustObject && s.me.mustObjectDigest != "" {
+				if digest != "" && digest != s.me.mustObjectDigest {
+					return "", errors.New("digest differs from the invited review object")
+				}
+				digest = s.me.mustObjectDigest
+			}
+			return s.team.readArchivedArtifactPage(s.ctx, req.Artifact, digest, req.Offset)
 		}
 		if req.Member == "" && req.Artifact == "" && req.Offset == nil {
 			return s.team.roster(), nil
@@ -422,19 +435,48 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		t.logf(s.ctx, m.id, m.role, "comment", "", op.Message)
 		return "Comment sent to the human.", nil
 	case "approve", "changes", "wait":
-		// Validate the structured contract at the tool boundary, before any
-		// handoff is recorded: the reviewer gets the diagnosis and can
-		// restate it in this session or the next turn. The program-resolved
-		// object digest is locked into the accepted handoff.
-		if err := t.validateReviewHandoff(m, &op); err != nil {
-			return "", err
+		if m.role == "reviewer" {
+			// Validate the structured contract at the tool boundary, before
+			// any handoff is recorded: the reviewer gets the diagnosis and
+			// can restate it in this session or the next turn. The
+			// program-resolved object digest is locked into the accepted
+			// handoff. Acceptance and persistence are the same boundary:
+			// the record is confirmed on the Server (or found already
+			// recorded there) before the Reviewer is told its conclusion
+			// was accepted. An unconfirmed write is a tool error and a
+			// visible gap, never an accepted conclusion kept only in this
+			// process for a later claim to guess at.
+			if err := t.validateReviewHandoff(m, &op); err != nil {
+				return "", err
+			}
+			if err := t.acceptReviewConclusion(s.ctx, m, &op, s.cand); err != nil {
+				if op.recordErr != nil || op.recordGap != nil {
+					s.next = op // stop this session: the attempted conclusion is settled (failed gap or fatal gap)
+				}
+				return "", err
+			}
+			s.sealInput()
+			s.next = op
+			return fmt.Sprintf("Formal review round %d recorded (%s). Finish this turn.", op.recorded.Round, op.Action), nil
 		}
 	case "reset":
-		// The Lead's design-reset record is validated at the tool boundary
-		// for the same reason: the diagnosis reaches the Lead's session, and
-		// the record itself is built and persisted when the turn returns.
-		if err := t.validateResetHandoff(&op); err != nil {
-			return "", err
+		if m.role == "lead" {
+			// The Lead's design-reset record is validated and persisted at
+			// the tool boundary for the same reason: the diagnosis reaches
+			// the Lead's session, and acceptance means the exact reset
+			// record is durable on the Server, not merely held here.
+			if err := t.validateResetHandoff(&op); err != nil {
+				return "", err
+			}
+			if err := t.acceptResetRecord(s.ctx, &op); err != nil {
+				if op.recordErr != nil || op.recordGap != nil {
+					s.next = op
+				}
+				return "", err
+			}
+			s.sealInput()
+			s.next = op
+			return fmt.Sprintf("Design reset round %d recorded. Finish this turn.", op.recorded.Round), nil
 		}
 	case "review":
 		for i := range op.Reviewers {
@@ -445,7 +487,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 	}
 	s.sealInput() // sealed before the handoff lands: unread pending is not covered
 	s.next = op
-	return "Handoff recorded. Finish this turn. The team will process it on return.", nil
+	return "Handoff received. Finish this turn. The team will process it on return.", nil
 }
 
 func (t *team) roster() string {

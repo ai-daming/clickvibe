@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -484,7 +485,7 @@ func (t *team) logf(ctx context.Context, agent, role, kind, to, text string) err
 // flag to the ID before any IO); otherwise one is allocated here. A
 // failed write is kept in t.logErr and ends the run at its next gate,
 // exactly like every other lost log line.
-func (t *team) logEvent(ctx context.Context, ev protocol.Event) error {
+func (t *team) stampEvent(ev protocol.Event) protocol.Event {
 	if ev.ID == "" {
 		ev.ID = t.newEventID()
 	}
@@ -492,7 +493,11 @@ func (t *team) logEvent(ctx context.Context, ev protocol.Event) error {
 	ev.Time = time.Now().UTC().Format(time.RFC3339Nano)
 	ev.Session = t.session
 	t.mu.Unlock()
-	err := t.sink.Log(ctx, ev)
+	return ev
+}
+
+func (t *team) logEvent(ctx context.Context, ev protocol.Event) error {
+	err := t.sink.Log(ctx, t.stampEvent(ev))
 	if err != nil {
 		t.mu.Lock()
 		if t.logErr == nil {
@@ -532,12 +537,16 @@ func (t *team) newEventID() string {
 // current delegation round, so a re-assigned member's results, failures,
 // command progress and artifacts stay attributable to the exact delegation
 // that produced them without relying on event order or log wording.
-func (t *team) logMemberEvent(ctx context.Context, m *member, ev protocol.Event) error {
+func (t *team) memberEvent(m *member, ev protocol.Event) protocol.Event {
 	ev.Agent, ev.Role = m.id, m.role
 	t.mu.Lock()
 	ev.Delegation = m.deleg
 	t.mu.Unlock()
-	return t.logEvent(ctx, ev)
+	return ev
+}
+
+func (t *team) logMemberEvent(ctx context.Context, m *member, ev protocol.Event) error {
+	return t.logEvent(ctx, t.memberEvent(m, ev))
 }
 
 func (t *team) firstLogErr() error {
@@ -564,7 +573,7 @@ func (t *team) logModel(ctx context.Context, agent, role, kind, text string) err
 		return t.logf(ctx, agent, role, kind, "", text)
 	}
 	if len(text) > modelOriginalLimit {
-		return t.logModelOriginal(ctx, agent, role, kind, text)
+		return t.logModelOriginal(ctx, agent, role, text)
 	}
 	parts := (len(text) + modelLogChunk - 1) / modelLogChunk
 	for i := 0; i < parts; i++ {
@@ -588,61 +597,28 @@ func (t *team) failf(ctx context.Context, agent, format string, args ...any) err
 	return fmt.Errorf("team %s phase: %s", agent, cause)
 }
 
-// logModelOriginal streams one beyond-the-limit model body into the
-// issue's original store and logs it as a single original event. The
-// event ID is pre-allocated before any IO so the publish's pending flag
-// and the event carry the same identity, exactly like an artifact
-// publish. A digest this team already logged is not logged twice: the
-// original store skips the rewrite and the standing event covers it.
-func (t *team) logModelOriginal(ctx context.Context, agent, role, kind, text string) error {
-	dir := t.job.ArtifactDir
-	if dir == "" {
-		// No shared artifact store: the part-event split stays the
-		// only honest transport, never a fake original.
-		return t.logModelParts(ctx, agent, role, kind, text)
-	}
-	evID := t.newEventID()
-	t.mu.Lock()
-	m := t.members[agent]
-	session := t.session
-	t.mu.Unlock()
-	manifest, err := storeOriginal(dir, session, evID, strings.NewReader(text))
-	if err != nil {
-		return err
-	}
-	t.mu.Lock()
-	if t.originals == nil {
-		t.originals = map[string]string{}
-	}
-	logged := t.originals[manifest.Digest]
-	if logged == "" {
-		t.originals[manifest.Digest] = evID
-	}
-	t.mu.Unlock()
-	if logged != "" {
+// logModelOriginal keeps one byte-exact original per digest in this run.
+func (t *team) logModelOriginal(ctx context.Context, agent, role, text string) error {
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(text)))
+	t.originalMu.Lock()
+	defer t.originalMu.Unlock()
+	if t.originals[digest] {
 		return nil
 	}
-	ev := protocol.Event{Kind: protocol.OriginalKind, ID: evID, To: manifest.Digest, Text: protocol.OriginalRel(manifest.Digest)}
+	t.mu.Lock()
+	m := t.members[agent]
+	t.mu.Unlock()
+	ev := protocol.Event{Kind: protocol.OriginalKind, Agent: agent, Role: role}
 	if m != nil {
-		return t.logMemberEvent(ctx, m, ev)
+		ev = t.memberEvent(m, ev)
 	}
-	return t.logEvent(ctx, ev)
-}
-
-// logModelParts is the bounded part-event split for text that must
-// travel inside events and cannot use the original store.
-func (t *team) logModelParts(ctx context.Context, agent, role, kind, text string) error {
-	parts := (len(text) + modelLogChunk - 1) / modelLogChunk
-	for i := 0; i < parts; i++ {
-		end := (i + 1) * modelLogChunk
-		if end > len(text) {
-			end = len(text)
-		}
-		to := fmt.Sprintf("part %d/%d", i+1, parts)
-		if err := t.logf(ctx, agent, role, kind, to, text[i*modelLogChunk:end]); err != nil {
-			return err
-		}
+	if _, err := t.publishArtifact(ctx, ev, strings.NewReader(text), ""); err != nil {
+		return err
 	}
+	if t.originals == nil {
+		t.originals = make(map[string]bool)
+	}
+	t.originals[digest] = true
 	return nil
 }
 

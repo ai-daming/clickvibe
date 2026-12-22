@@ -254,15 +254,14 @@ const (
 )
 
 type Job struct {
-	ArtifactDir string  `json:"artifact_dir,omitempty"` // shared host, permanent issue outputs
-	PriorPR     PR      `json:"prior_pr"`               // read at claim, independent of the local candidate branch
-	Claim       string  `json:"claim"`
-	Project     Project `json:"project"`
-	Issue       Issue   `json:"issue"`
-	Branch      string  `json:"branch"`         // stable local submission branch
-	Base        string  `json:"base"`           // SHA
-	Head        string  `json:"head,omitempty"` // last saved SHA, may be empty
-	Digest      string  `json:"digest"`
+	PriorPR PR      `json:"prior_pr"` // read at claim, independent of the local candidate branch
+	Claim   string  `json:"claim"`
+	Project Project `json:"project"`
+	Issue   Issue   `json:"issue"`
+	Branch  string  `json:"branch"`         // stable local submission branch
+	Base    string  `json:"base"`           // SHA
+	Head    string  `json:"head,omitempty"` // last saved SHA, may be empty
+	Digest  string  `json:"digest"`
 	// Spec is the implementation plan recorded for the issue version Digest
 	// identifies. SpecDigest is the issue digest the plan was recorded
 	// against; a mismatch means the plan predates the current body and is
@@ -649,13 +648,38 @@ type Sink interface {
 }
 
 // ReviewRecorder is implemented by sinks that persist formal review
-// conclusions while the run continues, so an interrupted run never loses
-// what a reviewer already concluded. Unlike Spec or Propose, a failed or
-// unsupported record is a visible gap, never a false approval: the Team
-// notes it and the delivered result still carries the last conclusion. The
+// records — the Lead's invitation and design-reset records and every
+// reviewer conclusion — while the run continues. Acceptance and persistence
+// are one boundary: a formal handoff is accepted only once the Server
+// confirms the exact record (or its authoritative history already holds it),
+// so an accepted conclusion survives interruption and cross-Runner reclaim
+// through the Server's durable history, while one interrupted before
+// confirmation leaves no record and is restated by the Reviewer. Recording
+// is mandatory for formal review: a sink without this capability fails
+// closed instead of reporting an unpersisted round as recorded, and a failed
+// or unconfirmed write stays a visible gap, never a false approval. The
 // Server accepts a record only under the live claim.
 type ReviewRecorder interface {
 	RecordReview(ctx context.Context, r Review) error
+}
+
+// ReviewHistoryReader is implemented by sinks that can read the issue's
+// recorded formal review history under the live claim. The Team uses it to
+// reconcile a record write whose outcome is unknown: it checks the Server's
+// authoritative facts before retrying, adopts a record that already landed,
+// and only re-submits the exact same record after confirming the Server does
+// not hold it and the round is still next in order under the live claim.
+type ReviewHistoryReader interface {
+	ReviewRounds(ctx context.Context) ([]Review, error)
+}
+
+// WriteRejectedError marks an external write the backend definitively refused
+// before applying anything — for example a validation rejection or a revoked
+// claim. The caller may report it as not written; any other write failure is
+// an unknown outcome whose authoritative facts must be checked first.
+type WriteRejectedError interface {
+	error
+	WriteRejected() bool
 }
 
 // BodyEditor is implemented by hosts whose backend can edit an issue's

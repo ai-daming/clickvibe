@@ -610,6 +610,13 @@ func (h *Handler) actions(w http.ResponseWriter, r *http.Request, user string) {
 		Text:    req.Text, ExpectedStatus: req.ExpectedStatus,
 		RequestID: requestID, Source: "web", Actor: user,
 	}
+	// Capture the pending action-card generation before the desk write, so
+	// the fold targets exactly the card the Feishu side was looking at; a
+	// card announced after the write is never folded by mistake.
+	fold := (*actionCardRef)(nil)
+	if h.feishu != nil {
+		fold = h.feishu.captureActionCard(a.Project, a.Issue, requestID)
+	}
 	if a.Action == "approve" {
 		seen := strings.TrimSpace(req.Head)
 		a.Head = seen
@@ -636,6 +643,12 @@ func (h *Handler) actions(w http.ResponseWriter, r *http.Request, user string) {
 	if err := h.eng.Act(r.Context(), a); err != nil {
 		writeErr(w, err)
 		return
+	}
+	if fold != nil {
+		// Side channel: the Feishu closure is bounded best effort with its
+		// own timeout and audits; it never blocks, fails or repeats the
+		// action's response.
+		go h.feishu.webActionFold(fold, a)
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
