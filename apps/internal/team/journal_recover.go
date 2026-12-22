@@ -147,7 +147,11 @@ func (c *journalCore) logMeta(ctx context.Context, m protocol.JournalSummary) {
 		ev.Agent, ev.Role, ev.Delegation = m.Member, m.Role, m.Delegation
 	}
 	if err := c.sink(ctx, ev); err != nil {
-		c.note(m.Member, "Journal summary for launch "+dirName(metaIdent(m))+" not logged: "+protocol.Diagnostic(err.Error()))
+		// A transient sink failure still notes the cause, but the diagnostic
+		// is redacted like every other: an OS error from the claim-scoped
+		// sink (a pending-*.json write) quotes the claim's absolute path,
+		// which never travels outbound.
+		c.note(m.Member, "Journal summary for launch "+dirName(metaIdent(m))+" not logged: "+c.redactClaim(protocol.Diagnostic(err.Error())))
 	}
 }
 

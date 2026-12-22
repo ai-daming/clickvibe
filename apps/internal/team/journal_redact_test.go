@@ -1,10 +1,13 @@
 package team
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -158,4 +161,92 @@ func TestJournalRecoverySummaryOmitsNativeSourceAndClaimPath(t *testing.T) {
 		t.Fatalf("the salvage must be named: %+v", js.Gaps)
 	}
 	assertNoClaimPath(t, tm, sink, "recovery")
+}
+
+// A transient sink failure while the completion summary is delivered: the
+// note that carries the diagnostic quotes an OS error whose message names
+// the claim-scoped sink path (a pending-*.json write). The note keeps the
+// cause, with the claim's path redacted, and a later summary attempt is
+// still delivered — the failure is transient, not standing.
+func TestJournalSummarySinkFailureNoteKeepsCauseAndRedactsClaimPath(t *testing.T) {
+	tm, sink, dir := journalTeam(t)
+	j := newDurableJournal(tm)
+	// Fail exactly once, on the JournalKind summary event, with an error
+	// shaped like the production sink's: a claim-scoped path inside.
+	var failed atomic.Bool
+	tm.sink = &journalFailSink{memSink: sink, claim: dir, hit: &failed}
+
+	rec := LaunchRecord{
+		Ident: ident(21, 1), Role: "worker", CLI: "codex",
+		Input: "the prompt\n", FinalText: "done.", Outcome: LaunchOK,
+		Roots: CLIJournalRoots([]string{"codex"}),
+	}
+	j.Record(rec)
+
+	if !failed.Load() {
+		t.Fatal("the failing sink was never invoked")
+	}
+	var note string
+	for _, n := range noteTexts(sink) {
+		if strings.Contains(n, "Journal summary for launch") && strings.Contains(n, "not logged") {
+			note = n
+		}
+	}
+	if note == "" {
+		t.Fatalf("no summary-failure note issued; notes: %q", noteTexts(sink))
+	}
+	if !strings.Contains(note, "broken pipe") {
+		t.Fatalf("the note must keep the failure cause: %q", note)
+	}
+	if !strings.Contains(note, "[claim]") {
+		t.Fatalf("the note must redact the claim path: %q", note)
+	}
+	if strings.Contains(note, dir) {
+		t.Fatalf("the note carries the claim path: %q", note)
+	}
+
+	// The failure is transient: a later summary attempt is delivered, and
+	// its own body keeps the redaction contract.
+	dj := j.(*durableJournal)
+	dj.summarize(context.Background(), rec, spoolFileEntries(filepath.Join(dir, protocol.JournalRoot, dirName(rec.Ident))), nil)
+	summary, _ := journalKinds(sink)
+	if len(summary) != 1 {
+		t.Fatalf("one summary event expected after retry, got %d", len(summary))
+	}
+	var js protocol.JournalSummary
+	if err := json.Unmarshal([]byte(summary[0].Text), &js); err != nil {
+		t.Fatal(err)
+	}
+	if js.Launch != rec.Ident.Launch {
+		t.Fatalf("the retried summary must carry the same identity: %+v", js)
+	}
+	assertNoClaimPath(t, tm, sink, "retry")
+}
+
+// journalFailSink fails the first JournalKind event with an error whose
+// message carries the claim directory's path, then delegates everything
+// else to the recording sink.
+type journalFailSink struct {
+	*memSink
+	claim string
+	hit   *atomic.Bool
+}
+
+func (s *journalFailSink) Log(ctx context.Context, e protocol.Event) error {
+	if e.Kind == protocol.JournalKind && !s.hit.Swap(true) {
+		return fmt.Errorf("write %s: broken pipe", filepath.Join(s.claim, "pending-1.json"))
+	}
+	return s.memSink.Log(ctx, e)
+}
+
+func noteTexts(sink *memSink) []string {
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	var out []string
+	for _, e := range sink.events {
+		if e.Kind == "note" {
+			out = append(out, e.Text)
+		}
+	}
+	return out
 }
