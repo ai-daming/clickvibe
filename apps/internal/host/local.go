@@ -174,6 +174,47 @@ func (h *localHost) Get(ctx context.Context, id string) (protocol.Issue, error) 
 	return localIssue(res.Data), nil
 }
 
+// FindCreate reports the issue an earlier Create call of requestID
+// produced, using exactly the lookup Create uses — all states, matching the
+// request label — without writing anything. The local store reads its own
+// state synchronously, so a miss proves that no issue was created.
+func (h *localHost) FindCreate(ctx context.Context, requestID string) (protocol.Issue, bool, error) {
+	issue, found, err := h.findCreate(ctx, requestID)
+	return issue, found, err
+}
+
+func (h *localHost) findCreate(ctx context.Context, requestID string) (protocol.Issue, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return protocol.Issue{}, false, err
+	}
+	cacheMu.Lock()
+	defer cacheMu.Unlock()
+	if err := h.prepareLocked(); err != nil {
+		return protocol.Issue{}, false, err
+	}
+	return h.findCreateLocked(requestID)
+}
+
+// findCreateLocked is the marker lookup without locking; the caller holds
+// cacheMu.
+func (h *localHost) findCreateLocked(requestID string) (protocol.Issue, bool, error) {
+	if requestID == "" {
+		return protocol.Issue{}, false, nil
+	}
+	marker := requestDigest(requestID)
+	ws := h.workspace()
+	existing := pm.GetIssues(ws.RepoURL, "", []string{"open", "closed"}, "", 0)
+	if !existing.Success {
+		return protocol.Issue{}, false, errCause("issue create", fmt.Sprintf("project %q: idempotency read failed: %s: %s", h.project.Name, existing.Error.Code, existing.Error.Message))
+	}
+	for _, issue := range existing.Data {
+		if requestOf(issue.Labels) == marker {
+			return localIssue(issue), true, nil
+		}
+	}
+	return protocol.Issue{}, false, nil
+}
+
 func (h *localHost) Create(ctx context.Context, title, body, requestID string) (protocol.Issue, error) {
 	if err := ctx.Err(); err != nil {
 		return protocol.Issue{}, err
@@ -188,15 +229,15 @@ func (h *localHost) Create(ctx context.Context, title, body, requestID string) (
 	if requestID != "" {
 		marker = requestDigest(requestID)
 		// One authoritative request: read back before writing, and never
-		// create when the read fails, or a replay could double-book.
-		existing := pm.GetIssues(ws.RepoURL, "", []string{"open", "closed"}, "", 0)
-		if !existing.Success {
-			return protocol.Issue{}, errCause("issue create", fmt.Sprintf("project %q: idempotency read failed: %s: %s", h.project.Name, existing.Error.Code, existing.Error.Message))
+		// create when the read fails, or a replay could double-book. The
+		// failure is a definite preflight failure — nothing was written —
+		// so the caller may retry it safely.
+		issue, found, err := h.findCreateLocked(requestID)
+		if err != nil {
+			return protocol.Issue{}, &protocol.PreflightError{Err: err}
 		}
-		for _, issue := range existing.Data {
-			if requestOf(issue.Labels) == marker {
-				return localIssue(issue), nil
-			}
+		if found {
+			return issue, nil
 		}
 	}
 	opts := pm.CreateIssueOptions{}

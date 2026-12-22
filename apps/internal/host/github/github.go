@@ -438,35 +438,36 @@ func issueRefPattern(id string) *regexp.Regexp {
 
 const requestMarkerPrefix = "clickvibe:request:"
 
-func requestMarker(requestID string) string {
+// RequestMarker returns the hidden HTML comment that binds a GitHub issue
+// to one create request ID. Server-side reconciliation matches this marker
+// against returned bodies, so the exact form has this single source.
+func RequestMarker(requestID string) string {
 	return "<!-- " + requestMarkerPrefix + requestID + " -->"
+}
+
+// createBody is the exact body persisted for payload: the trimmed payload
+// followed by the request idempotency marker.
+func createBody(payload, requestID string) string {
+	return strings.TrimSpace(payload) + "\n\n" + RequestMarker(requestID)
 }
 
 func (h *Host) Create(ctx context.Context, title, body, requestID string) (protocol.Issue, error) {
 	if requestID == "" {
 		return protocol.Issue{}, &failure{phase: "create issue", cause: "request id is empty"}
 	}
-	marker := requestMarker(requestID)
-	fullBody := strings.TrimSpace(body) + "\n\n" + marker
+	marker := RequestMarker(requestID)
+	fullBody := createBody(body, requestID)
 
 	// Idempotency: reuse an existing issue that already carries the marker.
 	// An unparsable search is a failure; writing without the read result
-	// would risk a duplicate issue.
-	out, err := h.gh(ctx, "create issue",
-		"issue", "list", "--repo", h.project.Repo, "--state", "all",
-		"--search", markerPrefixQuery(requestID), "--limit", "10",
-		"--json", "number,title,body,url,state,labels,createdAt")
+	// would risk a duplicate issue. The failure is a definite preflight
+	// failure — nothing was written — so the caller may retry it safely.
+	issue, found, err := h.findCreate(ctx, requestID)
 	if err != nil {
-		return protocol.Issue{}, err
+		return protocol.Issue{}, &protocol.PreflightError{Err: err}
 	}
-	var existing []ghIssue
-	if err := json.Unmarshal([]byte(out), &existing); err != nil {
-		return protocol.Issue{}, &failure{phase: "create issue", cause: "idempotency search returned unparsable output"}
-	}
-	for _, i := range existing {
-		if strings.Contains(i.Body, marker) {
-			return i.toIssue(), nil
-		}
+	if found {
+		return issue, nil
 	}
 
 	args := []string{"issue", "create", "--repo", h.project.Repo,
@@ -474,43 +475,70 @@ func (h *Host) Create(ctx context.Context, title, body, requestID string) (proto
 	if h.project.RequiredLabel != "" {
 		args = append(args, "--label", h.project.RequiredLabel)
 	}
-	out, err = h.gh(ctx, "create issue", args...)
-	if err != nil || issueNumberFromURL(out) == "" {
+	out, werr := h.gh(ctx, "create issue", args...)
+	if werr != nil || issueNumberFromURL(out) == "" {
 		// Uncertain write (CLI error or lost URL receipt): re-read the same
 		// marker once before failing; never blind-write a duplicate issue.
-		retryOut, retryErr := h.gh(ctx, "create issue",
-			"issue", "list", "--repo", h.project.Repo, "--state", "all",
-			"--search", markerPrefixQuery(requestID), "--limit", "10",
-			"--json", "number,title,body,url,state,labels,createdAt")
-		if retryErr == nil {
-			var retry []ghIssue
-			if json.Unmarshal([]byte(retryOut), &retry) == nil {
-				for _, i := range retry {
-					if strings.Contains(i.Body, marker) {
-						return i.toIssue(), nil
-					}
-				}
-			}
+		if rec, found, rerr := h.findCreate(ctx, requestID); rerr == nil && found {
+			return rec, nil
 		}
 	}
-	if err != nil {
-		return protocol.Issue{}, err
+	if werr != nil {
+		return protocol.Issue{}, werr
 	}
 	num := issueNumberFromURL(out)
 	if num == "" {
 		return protocol.Issue{}, &failure{phase: "create issue", cause: "create did not return an issue URL to read back"}
 	}
-	issue, err := h.Get(ctx, num)
-	if err != nil {
-		return protocol.Issue{}, err
+	fresh, gerr := h.Get(ctx, num)
+	if gerr != nil {
+		return protocol.Issue{}, gerr
 	}
-	if !strings.Contains(issue.Body, marker) {
+	if !strings.Contains(fresh.Body, marker) {
 		return protocol.Issue{}, &failure{phase: "create issue", cause: "read back missing the idempotency marker"}
 	}
-	if h.project.RequiredLabel != "" && !hasLabel(issue.Labels, h.project.RequiredLabel) {
+	if h.project.RequiredLabel != "" && !hasLabel(fresh.Labels, h.project.RequiredLabel) {
 		return protocol.Issue{}, &failure{phase: "create issue", cause: "read back missing required label " + h.project.RequiredLabel}
 	}
-	return issue, nil
+	return fresh, nil
+}
+
+// FindCreate reports the issue an earlier Create call of requestID
+// produced, scanning the backend's own exact marker-targeted all-state
+// search for the request marker without writing anything. found is false
+// when no issue carries the marker; because GitHub search indexing lags,
+// a miss alone does not prove that no issue was created.
+func (h *Host) FindCreate(ctx context.Context, requestID string) (protocol.Issue, bool, error) {
+	issue, found, err := h.findCreate(ctx, requestID)
+	return issue, found, err
+}
+
+// findCreate is the backend's own marker lookup: the same exact
+// marker-targeted, all-state search the Create preflight uses, so recovery
+// reads exactly what the preflight reads instead of a broad issue list
+// that can omit closed issues.
+func (h *Host) findCreate(ctx context.Context, requestID string) (protocol.Issue, bool, error) {
+	if requestID == "" {
+		return protocol.Issue{}, false, &failure{phase: "create issue", cause: "request id is empty"}
+	}
+	marker := RequestMarker(requestID)
+	out, err := h.gh(ctx, "create issue",
+		"issue", "list", "--repo", h.project.Repo, "--state", "all",
+		"--search", markerPrefixQuery(requestID), "--limit", "10",
+		"--json", "number,title,body,url,state,labels,createdAt")
+	if err != nil {
+		return protocol.Issue{}, false, err
+	}
+	var existing []ghIssue
+	if err := json.Unmarshal([]byte(out), &existing); err != nil {
+		return protocol.Issue{}, false, &failure{phase: "create issue", cause: "idempotency search returned unparsable output"}
+	}
+	for _, i := range existing {
+		if strings.Contains(i.Body, marker) {
+			return i.toIssue(), true, nil
+		}
+	}
+	return protocol.Issue{}, false, nil
 }
 
 func hasLabel(labels []string, want string) bool {
@@ -1099,7 +1127,7 @@ func (h *Host) blockedVerdict(ctx context.Context, pr protocol.PR) error {
 	// review decision is consulted.
 	if required.unreadableProtection {
 		return &ciStateError{job: "merge state", state: "pending",
-			cause: "is blocked by branch protection whose required checks are not reported and not readable by this credential",
+			cause:    "is blocked by branch protection whose required checks are not reported and not readable by this credential",
 			waitText: "分支保护要求的必需检查尚未上报，且当前凭据无权读取经典分支保护的必需检查清单（该读取需要 admin 权限）；请核对凭据权限后恢复，或等待检查上报后自动继续"}
 	}
 	// The readable evidence rules a hidden required check out; a review
