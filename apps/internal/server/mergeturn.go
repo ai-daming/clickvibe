@@ -210,6 +210,11 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project) (p.Job, error) {
 		// to synthesize over it and returns the round with its facts kept.
 		return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, "候选分支被外部改动，无法确认队列候选，退回独立处理。")
 	}
+	// A re-parked synthesis needs a newer target. Repeating it on the
+	// same tip would only replace the PR head and restart its CI.
+	if slot.Queue != nil && slot.Queue.SynthBase == base {
+		return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, "目标分支仍在上次合成的基线，停止重复合成，退回独立核对。")
+	}
 	// #557 scope guard, rooted at the exact baseline the review judged: a
 	// baseline change touching the candidate's own patch is inside the
 	// affected scope a mechanical pass cannot judge. The carried patch and

@@ -102,7 +102,9 @@ func sameTeamEvent(a, b p.Event) bool {
 	if a.Agent != b.Agent || a.Role != b.Role || a.Kind != b.Kind ||
 		a.To != b.To || a.Text != b.Text ||
 		a.Session != b.Session || a.Delegation != b.Delegation ||
-		a.ReviewRound != b.ReviewRound || a.Candidate != b.Candidate {
+		a.ReviewRound != b.ReviewRound || a.Candidate != b.Candidate ||
+		a.Call != b.Call || a.Provider != b.Provider || a.Model != b.Model ||
+		a.Result != b.Result || a.PR != b.PR {
 		return false
 	}
 	if (a.Audit == nil) != (b.Audit == nil) || (a.Audit != nil && *a.Audit != *b.Audit) {
@@ -241,6 +243,10 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 	if err := s.atomicWrite(path, event); err != nil {
 		return err
 	}
+	// The index projection is updated best-effort after the authoritative
+	// record is durable: a projection failure leaves an explicit dirty
+	// marker, never a lost log record or a silent stale answer.
+	s.indexOnlineEvent(event, "online", filepath.Base(path))
 	// The artifact event is now durably archived: its pending protection
 	// is lifted — exactly this publish's digest, path, session and
 	// authored event ID, never a merely similar publish — so the digest

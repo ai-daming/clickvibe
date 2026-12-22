@@ -195,10 +195,11 @@ func writeReclaimFact(t *testing.T, root, name, project, at string, failures int
 
 func TestStorageViewReclaimFactsFilteredAndStale(t *testing.T) {
 	t.Parallel()
-	_, _, h, root, _ := storageServer(t)
+	_, clock, h, root, _ := storageServer(t)
 	project := "demo"
-	fresh := time.Now().UTC().Add(-2 * 24 * time.Hour).Format(time.RFC3339)
-	old := time.Now().UTC().Add(-10 * 24 * time.Hour).Format(time.RFC3339)
+	now := clock.Now()
+	fresh := now.Add(-2 * 24 * time.Hour).Format(time.RFC3339)
+	old := now.Add(-10 * 24 * time.Hour).Format(time.RFC3339)
 	writeReclaimFact(t, root, "git.json", project, fresh, 0)
 	// #598: deploy.json is one top-level fact object, ten days old.
 	if err := os.MkdirAll(filepath.Join(root, "storage"), 0700); err != nil {

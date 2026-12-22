@@ -422,6 +422,20 @@ type Event struct {
 	Commits     []string        `json:"commits,omitempty"`
 	Candidate   string          `json:"candidate,omitempty"`
 	ReviewRound int             `json:"review_round,omitempty"`
+	// Call, Provider, Model, Result and PR are optional structured
+	// identifiers a producer may record explicitly: they let the log
+	// filters select an exact call, provider, model, result or pull
+	// request without parsing free text or guessing from session/profile.
+	// Older records leave them empty and never match a filter asking for
+	// one; a query without them still sees every old record. They are
+	// authored facts (their replay fingerprint includes them) and are
+	// cleared from client-posted values only where the Server owns the
+	// projection, exactly like the other event facts.
+	Call     string `json:"call,omitempty"`
+	Provider string `json:"provider,omitempty"`
+	Model    string `json:"model,omitempty"`
+	Result   string `json:"result,omitempty"`
+	PR       string `json:"pr,omitempty"`
 	// ArchivePhase is the read-only archival phase the Server sets when
 	// events are queried or displayed: "online" inside the live record
 	// (also the default when the field is empty), "compressed" once the
