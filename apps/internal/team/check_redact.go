@@ -122,48 +122,13 @@ func scrubTextWith(secrets []checkSecret) func(string) string {
 	return func(s string) string {
 		for _, sec := range secrets {
 			old := string(sec.old)
-			s = replaceScrubbed(s, old, string(sec.repl))
+			s = strings.ReplaceAll(s, old, string(sec.repl))
 			for _, esc := range jsonEscapes(old) {
-				s = replaceScrubbed(s, esc, string(sec.repl))
+				s = strings.ReplaceAll(s, esc, string(sec.repl))
 			}
 		}
 		return s
 	}
-}
-
-// replaceScrubbed replaces every standalone occurrence of old with repl.
-// An occurrence is standalone when the bytes on both sides are not word
-// characters — the token shape a credential value actually travels in. A
-// bare substring replace would corrupt ordinary facts: a configured value
-// such as a runner's own env word ("recover") is a substring of plain
-// prose ("recovered"), and replacing it mangles the recovery gap it was
-// meant to protect. A credential embedded mid-word is not a leak of the
-// value as its own token, which is what the boundary exists to keep out.
-func replaceScrubbed(s, old, repl string) string {
-	if old == "" {
-		return s
-	}
-	var b strings.Builder
-	copied := 0
-	scan := 0
-	for {
-		i := strings.Index(s[scan:], old)
-		if i < 0 {
-			break
-		}
-		i += scan
-		end := i + len(old)
-		if (i == 0 || !isCheckWord(s[i-1])) && (end == len(s) || !isCheckWord(s[end])) {
-			b.WriteString(s[copied:i])
-			b.WriteString(repl)
-			copied = end
-			scan = end
-			continue
-		}
-		scan = i + 1
-	}
-	b.WriteString(s[copied:])
-	return b.String()
 }
 
 // claimScrubber builds the archive-boundary scrubber for a claim directory
@@ -206,14 +171,10 @@ func checkRedactedBytes(t *team, raw []byte) []byte {
 	return out.Bytes()
 }
 
-// checkExactRedactor replaces exact byte strings in a stream, but only as
-// standalone tokens: both sides of a match must be non-word characters — the
-// same rule replaceScrubbed applies to in-memory text, so the live fragment,
-// the final original and the recovery summaries share one boundary. It holds
-// back a trailing suffix that is a real prefix of a configured secret, or a
-// full match whose right boundary the next byte decides, so ordinary output
-// streams through immediately and a secret split across any number of Write
-// calls is still replaced once.
+// checkExactRedactor replaces exact byte strings in a stream. It only holds
+// back a trailing suffix that is a real prefix of a configured secret, so
+// ordinary output streams through immediately and a secret split across any
+// number of Write calls is still replaced once.
 type checkExactRedactor struct {
 	secrets []checkSecret
 	byFirst [256][]int
@@ -253,19 +214,6 @@ func (r *checkExactRedactor) run(final bool) {
 	last := 0
 	for i := 0; i < len(r.buf); {
 		s, ok := r.matchAt(r.buf[i:])
-		if ok {
-			end := i + len(s.old)
-			if (i > 0 && isCheckWord(r.buf[i-1])) || (end < len(r.buf) && isCheckWord(r.buf[end])) {
-				ok = false // embedded mid-word: not the credential's own token
-			} else if end == len(r.buf) && !final {
-				// The next byte decides whether the match stands alone.
-				if i > last {
-					r.out(r.buf[last:i])
-				}
-				r.buf = r.buf[i:]
-				return
-			}
-		}
 		if !ok {
 			i++
 			continue

@@ -81,7 +81,7 @@ func TestE2EJournalStrongKillChain(t *testing.T) {
 	eventsA := filepath.Join(root, "events-a.jsonl")
 	launchCmd := exec.Command(buildTeamTestBinary(t),
 		"-test.run", "^TestE2EJournalChild$", "-test.timeout", "20m")
-	launchCmd.Env = childEnv("CV_E2E_CHILD=launch", "CV_E2E_EVENTS="+eventsA)
+	launchCmd.Env = childEnv("E2E_CHILD=launch", "CV_E2E_EVENTS="+eventsA)
 	launchCmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	launchCmd.Stderr = os.Stderr
 	if err := launchCmd.Start(); err != nil {
@@ -169,7 +169,7 @@ func TestE2EJournalStrongKillChain(t *testing.T) {
 	// ---- Phase 2: archive unavailable — the resumed run cannot confirm
 	// its handoff, and the real sweep keeps the claim. ----
 	eventsB := filepath.Join(root, "events-b.jsonl")
-	runChild(t, childEnv("CV_E2E_CHILD=recover", "CV_E2E_EVENTS="+eventsB, "CV_E2E_FAIL_ORIGINALS=1"))
+	runChild(t, childEnv("E2E_CHILD=recover", "CV_E2E_EVENTS="+eventsB, "CV_E2E_FAIL_ORIGINALS=1"))
 	if _, err := os.Stat(sp); err != nil {
 		t.Fatalf("an unconfirmed spool must be kept: %v", err)
 	}
@@ -201,7 +201,7 @@ func TestE2EJournalStrongKillChain(t *testing.T) {
 	// Exactly one captured file may pass: whatever order the recovery sees
 	// the spools in, the killed launch's prompt is confirmed and the rest
 	// are refused — the replay-safe ledger's partial handoff.
-	runChild(t, childEnv("CV_E2E_CHILD=recover", "CV_E2E_EVENTS="+eventsB2,
+	runChild(t, childEnv("E2E_CHILD=recover", "CV_E2E_EVENTS="+eventsB2,
 		"CV_E2E_FAIL_ORIGINALS=1", "CV_E2E_ALLOW_DIGESTS="+snapshot["bodies/input.txt"]))
 	if _, err := os.Stat(sp); err != nil {
 		t.Fatalf("a partially confirmed spool must be kept: %v", err)
@@ -239,7 +239,7 @@ func TestE2EJournalStrongKillChain(t *testing.T) {
 
 	// ---- Phase 4: restored archive. Recovery hands off the rest. ----
 	eventsC := filepath.Join(root, "events-c.jsonl")
-	runChild(t, childEnv("CV_E2E_CHILD=recover", "CV_E2E_EVENTS="+eventsC))
+	runChild(t, childEnv("E2E_CHILD=recover", "CV_E2E_EVENTS="+eventsC))
 	if _, err := os.Stat(sp); !os.IsNotExist(err) {
 		t.Fatalf("a confirmed spool must be removed: %v", err)
 	}
@@ -326,7 +326,7 @@ func TestE2EJournalStrongKillChain(t *testing.T) {
 
 	// ---- Phase 5: repeat replay on the finished claim adds nothing. ----
 	eventsC2 := filepath.Join(root, "events-c2.jsonl")
-	runChild(t, childEnv("CV_E2E_CHILD=recover", "CV_E2E_EVENTS="+eventsC2))
+	runChild(t, childEnv("E2E_CHILD=recover", "CV_E2E_EVENTS="+eventsC2))
 	for _, e := range readEvents(t, eventsC2) {
 		if e.Kind == p.OriginalKind {
 			if rel, ok := lookupFile(summary, e.To); ok {
