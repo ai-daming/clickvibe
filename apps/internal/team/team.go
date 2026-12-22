@@ -231,8 +231,9 @@ type team struct {
 	unrecorded bool              // a conclusion this claim made failed to reach the Server
 	evSeq      int
 	logErr     error
-	originals  map[string]string // digests of beyond-limit model originals this team already logged -> event ID
-	launch     LaunchJournal     // per-CLI-launch journal; attached to every run, capture has no switch (#705)
+	originalMu sync.Mutex
+	originals  map[string]bool // digests of beyond-limit model originals this team already spooled
+	launch     LaunchJournal   // per-CLI-launch journal; attached to every run, capture has no switch (#705)
 
 	wctx   context.Context
 	cancel context.CancelFunc
@@ -246,9 +247,10 @@ type team struct {
 	halt    *haltReason // the fired breaker, set once under mu and never cleared
 	extWait *extSignal  // the fired transient model-service signal, set once under mu and never cleared
 
-	// Bounded in-place short backoff for transient comment reads (#687).
-	// Defaults come from commentRetryAttempts / defaultCommentRetryBackoff;
-	// tests shrink them. Nil fields always fall back to the defaults.
+	// Bounded in-place short backoff for transient external reads — comments
+	// (#687), project base and issue (#742). Defaults come from
+	// commentRetryAttempts / defaultCommentRetryBackoff; tests shrink them.
+	// Nil fields always fall back to the shared defaults.
 	commentRetryAttempts int
 	commentRetryBackoff  func(attempt int) time.Duration
 	commentRetryWindow   time.Duration
@@ -1292,7 +1294,10 @@ func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Re
 	t.mu.Unlock()
 
 	// A previous integration can need a refresh even with no new results.
-	target, err := t.sink.Base(ctx)
+	// A transient failure retries in place with the shared bounded short
+	// backoff first; once that window is exhausted the typed signal keeps
+	// the existing wait exit untouched.
+	target, err := t.readBaseBounded(ctx)
 	if err != nil {
 		if protocol.IsTransient(err) {
 			// The Server's own transient signal ends the run through the
@@ -1300,6 +1305,11 @@ func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Re
 			// converts instead of noting the read and carrying on.
 			t.markExtReadWait(err)
 			return protocol.Result{}, false, err
+		}
+		if ctx.Err() != nil {
+			// A pause, revoke or budget stop outranks the read failure:
+			// expose the cancellation instead of noting it and continuing.
+			return protocol.Result{}, false, ctx.Err()
 		}
 		t.note("lead", fmt.Sprintf("read project target failed: %s", redactSecrets(err.Error())))
 		return protocol.Result{}, false, nil

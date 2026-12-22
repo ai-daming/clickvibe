@@ -53,7 +53,7 @@ func TestArchiveMemberOutput(t *testing.T) {
 	repo, dir := t.TempDir(), t.TempDir()
 	sink := &memSink{repo: repo}
 	tm := &team{repo: repo, dir: dir, job: baseJob(repo), sink: sink}
-	tm.job.ArtifactDir = t.TempDir()
+	sink.artifactRoot = t.TempDir()
 	m := &member{id: "dev", role: "worker"}
 	path := filepath.Join(dir, "artifacts", m.id, "ui", "截图.png")
 	if e := os.MkdirAll(filepath.Dir(path), 0700); e != nil {
@@ -75,7 +75,7 @@ func TestArchiveMemberOutput(t *testing.T) {
 	if e := os.WriteFile(path, []byte("overwritten"), 0600); e != nil {
 		t.Fatal(e)
 	}
-	archived, err := os.ReadFile(filepath.Join(tm.job.ArtifactDir, sink.events[0].To))
+	archived, err := os.ReadFile(filepath.Join(sink.artifactRoot, sink.events[0].To))
 	if err != nil || string(archived) != string(data) {
 		t.Fatal(err, string(archived))
 	}
