@@ -195,6 +195,7 @@ func serve(file string) error {
 	go s.RunStorageCollector(ctx, file)
 	go s.MaintainGit(ctx)
 	go s.MaintainIssueArchives(ctx)
+	go s.MaintainAuditPreservation(ctx)
 	go s.MaintainCopyRetention(ctx)
 	done := make(chan error, 2)
 	if cfg.Socket != nil {
