@@ -2,6 +2,7 @@ package team
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -26,8 +27,7 @@ func TestWorkerIdleConversation(t *testing.T) {
 			setup := ""
 			switch mode {
 			case "answer":
-				work = append(work, answer)
-				seq = append(seq, ask)
+				seq = append(seq, ask, `{"name":"cv_no_changes","arguments":{"summary":"premature"}}`, `{"name":"cv_wait","arguments":{}}`)
 			case "advance":
 				next := commitTree(t, repo, j.Base, "updated baseline")
 				sink.readBase = func() (string, error) { return next, nil }
@@ -35,7 +35,7 @@ func TestWorkerIdleConversation(t *testing.T) {
 				setup = `if [ "$n" = 2 ];then test "$(git rev-parse HEAD)" = "` + next + `" || exit 23; echo change > divider;fi`
 				work = append(work, done)
 			default:
-				seq = append(seq, ask, `{"name":"cv_integrate","arguments":{"integrate":["w"]}}`, ask)
+				seq = append(seq, ask, `{"name":"cv_wait","arguments":{}}`, `{"name":"cv_integrate","arguments":{"integrate":["w"]}}`, ask)
 				setup = `if [ "$n" = 2 ];then echo change > divider; `
 				if mode == "private" {
 					setup += `git add divider && git commit -qm private || exit 21; `
@@ -48,15 +48,24 @@ func TestWorkerIdleConversation(t *testing.T) {
 			}
 			seq = append(seq, `{"name":"cv_no_changes","arguments":{"summary":"verified"}}`)
 			lead := fakeModelIn(t, bin, "lead", "", seq)
-			w := fakeModelIn(t, bin, "worker", setup, work)
+			var w []string
+			if mode == "answer" {
+				// The reply wakes the Lead before the worker exits. Keep the worker
+				// active until the Lead sees the refusal and starts its wait turn.
+				w = stagedScript(t, bin, filepath.Join(bin, "marks", "worker"), `1) call cv_done '{"summary":"verified"}' ;;
+2) call cv_talk '{"to":"lead","message":"update"}'
+   until test -s "`+filepath.Join(bin, "lead.lines.in-4.md")+`"; do sleep 0.025; done ;;`)
+			} else {
+				w = fakeModelIn(t, bin, "worker", setup, work)
+			}
 			reviewer := fakeModelIn(t, bin, "reviewer", "grep -q change divider || exit 24", []string{`{"name":"cv_approve","arguments":{"summary":"ready"}}`})
 			ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 			defer cancel()
 			r, err := Run(ctx, j, p.Models{Lead: lead, Worker: w, Reviewer: reviewer, TimeoutSeconds: 12, MaxWorkers: 1}, dir, sink)
 			adopted := eventsOfKind(t, sink, "adopt")
 			if mode == "answer" {
-				if err != nil || r.Status != "no_changes" || len(adopted) != 0 || len(eventsOfKind(t, sink, "done")) != 1 || !sink.hasEvent("message", "update") {
-					t.Fatalf("answer %+v %v", r, err)
+				if err != nil || r.Status != "no_changes" || len(adopted) != 0 || len(eventsOfKind(t, sink, "done")) != 1 || !sink.hasEvent("message", "update") || r.Summary != "verified" || !sink.hasEvent("note", "not integrated") {
+					t.Fatalf("answer %+v %v\n%s", r, err, eventTail(t, sink, 15))
 				}
 				return
 			}
