@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { strict as assert } from 'node:assert';
 import { run as runRoundStream } from './roundstream_test.mjs';
+import { run as runBoardReads } from './board_test.mjs';
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -1604,3 +1605,4 @@ test('旧响应空 detail：各停滞态状态占位安全降级', async () => {
 })();
 
 await runRoundStream(); // #603 实时动作流行为测试：随 CI 现有 mjs 入口执行
+await runBoardReads(); // #699 留言板谁看过与导出行为测试：随 CI 现有 mjs 入口执行
