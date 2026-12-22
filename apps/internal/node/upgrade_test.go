@@ -16,6 +16,7 @@ import (
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
 // Use the test executable itself for the hidden team command. File descriptors,
@@ -27,7 +28,7 @@ func TestMain(m *testing.M) {
 			panic(err)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		err := Child(ctx, cfg, "secret", os.Stdin, func(ctx context.Context, j p.Job, _ p.Models, dir string, sink p.Sink) (p.Result, error) {
+		err := Child(ctx, cfg, "secret", os.Stdin, func(ctx context.Context, j p.Job, _ p.Models, dir string, sink p.Sink, _ ...team.RunOption) (p.Result, error) {
 			if e := sink.Log(ctx, p.Event{ID: "working", Agent: "worker", Role: "worker", Kind: "running"}); e != nil {
 				return p.Result{}, e
 			}

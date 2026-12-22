@@ -370,7 +370,7 @@ func TestStatusQueueStagesAndCrossProject(t *testing.T) {
 		{Seq: 4, Lane: slot(laneChecks, "i4", "")},
 		{Seq: 5, Lane: slot(lanePublish, "i5", "")},
 		{Seq: 6, Lane: slot(laneWait, "i6", ""),
-			Wait: &extWait{Kind: "checks", Count: 2, First: now, Next: now.Add(10 * time.Minute), Reason: "退避 supersecretvalue7"}},
+			Wait: &extWait{Kind: "checks", Count: 2, First: now, Next: now.Add(10 * time.Minute), Reason: "退避 ghp_supersecretvalue7"}},
 		{Seq: 7, Lane: slot(laneVerify, "sk-leakedsecret6", "")},
 		{Seq: 8, Lane: slot(laneVerify, strings.Repeat("cd", 24), "")},
 	}
@@ -400,7 +400,7 @@ func TestStatusQueueStagesAndCrossProject(t *testing.T) {
 		{"i3", laneVerify, "队列重验进行中", 1},
 		{"i4", laneChecks, "等待托管 CI 结果", 0},
 		{"i5", lanePublish, "正在按序合入", 0},
-		{"i6", laneWait, "等待外部重试", 0},
+		{"i6", laneChecks, "等待托管 CI 结果", 0},
 		{"[redacted]", laneVerify, "队列重验进行中", 0},
 		{"[redacted]", laneVerify, "队列重验进行中", 0},
 	}
@@ -422,8 +422,12 @@ func TestStatusQueueStagesAndCrossProject(t *testing.T) {
 			t.Fatalf("status leaked %q", secret)
 		}
 	}
-	if !strings.Contains(body, `"note":"等待外部重试"`) || !strings.Contains(body, `"drifts":1`) {
+	if !strings.Contains(body, `"note":"等待托管 CI 结果"`) || !strings.Contains(body, `"drifts":1`) {
 		t.Fatalf("queue wire keys missing: %s", body)
+	}
+	if !strings.Contains(body, `"wait":{"kind":"checks","fault":false,"count":2`) ||
+		!strings.Contains(body, `"reason":"退避 [redacted]"`) {
+		t.Fatalf("queue wait wire keys missing or unredacted: %s", body)
 	}
 }
 
@@ -467,7 +471,8 @@ func TestStatusQueueDegradation(t *testing.T) {
 	if b := byName["bad"]; !b.QueueError || b.Queue == nil || len(b.Queue) != 0 {
 		t.Fatalf("a failed scan must report queue_error, never fake green: %+v", b)
 	}
-	if strings.Contains(body, `"future"`) || strings.Contains(body, "supersecretvalue9") {
+	if strings.Contains(body, `"future"`) || strings.Contains(body, "supersecretvalue9") ||
+		strings.Contains(body, `"wait"`) {
 		t.Fatalf("an unknown stage and its wait must never reach the wire: %s", body)
 	}
 }
@@ -586,4 +591,161 @@ func TestStatusConcurrentReadsAndHeartbeats(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+// TestStatusQueueWaitProjection pins the read-only wait projection (#692):
+// only an unexpired wait is exposed; a genuine hosted-CI wait (checks with
+// Fault false) presents the entry as checks, while a transient external
+// fault keeps the original stage and is clearly distinguished; an expired
+// wait leaves the original stage and fixed note untouched. Every text field
+// is single-line, bounded and redacted at the read boundary — token shapes
+// and raw 48-hex claim keys never reach the wire.
+func TestStatusQueueWaitProjection(t *testing.T) {
+	t.Parallel()
+	f := &fixture{issues: []p.Issue{{ID: "opaque", Title: "work", Body: "goal"}}}
+	demo := p.Project{Name: "demo", Kind: "local", Path: testRepo(t), Base: "main"}
+	s, err := New(t.TempDir(), []p.Project{demo}, map[string]p.Host{"demo": f}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := newClock()
+	s.now = clock.Now
+	h := s.Handler("private", "admin", "pass", &deskProbe{})
+
+	now := clock.Now()
+	claimHex := strings.Repeat("ab", 24)
+	token := "ghp_waitleaksecret1"
+	longToken := "sk-longwaitsecret2"
+	records := []struct {
+		issue string
+		d     decision
+	}{
+		{"n1", decision{Seq: 1, Lane: &laneSlot{Stage: lanePublish, Issue: "n1"},
+			Wait: &extWait{Kind: "checks", Fault: false, Count: 2, First: now,
+				Next: now.Add(90 * time.Second), Reason: "CI 检查中\n等待复检 " + token}}},
+		{"f1", decision{Seq: 2, Lane: &laneSlot{Stage: lanePublish, Issue: "f1"},
+			Wait: &extWait{Kind: "checks", Fault: true, Count: 3, First: now,
+				Next: now.Add(30 * time.Second), Reason: "门禁读取限流 token=hiddenvalue3"}}},
+		{"f2", decision{Seq: 3, Lane: &laneSlot{Stage: laneVerify, Issue: "f2"},
+			Wait: &extWait{Kind: "merge", Fault: false, Count: 1, First: now,
+				Next: now.Add(2 * time.Minute), Reason: "合并回执读取失败 " + claimHex}}},
+		{"e1", decision{Seq: 4, Lane: &laneSlot{Stage: lanePublish, Issue: "e1"},
+			Wait: &extWait{Kind: "checks", Fault: false, Count: 1, First: now.Add(-time.Hour),
+				Next: now.Add(-time.Second), Reason: "已到期 " + token}}},
+		{"e2", decision{Seq: 5, Lane: &laneSlot{Stage: laneWait, Issue: "e2"}}},
+		{"l1", decision{Seq: 6, Lane: &laneSlot{Stage: lanePublish, Issue: "l1"},
+			Wait: &extWait{Kind: "remote", Fault: false, Count: 4, First: now,
+				Next:   now.Add(4 * time.Minute),
+				Reason: "外部读取失败 " + longToken + " " + claimHex + "\n第二行 " + strings.Repeat("超长日志", 200)}}},
+		{"n2", decision{Seq: 7, Lane: &laneSlot{Stage: laneWait, Issue: "n2"},
+			Wait: &extWait{Kind: "checks", Fault: false, Count: 1, First: now,
+				Next: now.Add(time.Minute), Reason: "托管 CI 通过后自动合入"}}},
+	}
+	for _, r := range records {
+		if err := r.d.save(t.Context(), demo, r.issue); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	v, body := getStatus(t, h)
+	if len(v.Projects) != 1 || v.Projects[0].QueueError {
+		t.Fatalf("one healthy project expected: %+v", v.Projects)
+	}
+	q := v.Projects[0].Queue
+	if len(q) != len(records) {
+		t.Fatalf("queue must keep every position: %d %+v", len(q), q)
+	}
+
+	// 1. Normal hosted-CI wait: projected as checks with the fixed checks note.
+	n1 := q[0]
+	if n1.Stage != laneChecks || n1.Note != "等待托管 CI 结果" {
+		t.Fatalf("normal CI wait must present as checks: %+v", n1)
+	}
+	if n1.Wait == nil || n1.Wait.Kind != "checks" || n1.Wait.Fault ||
+		n1.Wait.Count != 2 || !n1.Wait.Next.Equal(now.Add(90*time.Second)) {
+		t.Fatalf("normal CI wait facts wrong: %+v", n1.Wait)
+	}
+	if n1.Wait.Reason != "CI 检查中 等待复检 [redacted]" {
+		t.Fatalf("normal CI reason must be one redacted line: %q", n1.Wait.Reason)
+	}
+
+	// 2. External fault, even with Kind checks, keeps the original stage and
+	// carries the fault flag, attempt count, next time and redacted cause.
+	f1 := q[1]
+	if f1.Stage != lanePublish || f1.Note != "等待外部故障自动重试" {
+		t.Fatalf("faulted checks wait must not masquerade as CI: %+v", f1)
+	}
+	if f1.Wait == nil || f1.Wait.Kind != "checks" || !f1.Wait.Fault ||
+		f1.Wait.Count != 3 || !f1.Wait.Next.Equal(now.Add(30*time.Second)) {
+		t.Fatalf("faulted checks wait facts wrong: %+v", f1.Wait)
+	}
+	if strings.Contains(f1.Wait.Reason, "hiddenvalue3") || !strings.Contains(f1.Wait.Reason, "[redacted]") {
+		t.Fatalf("faulted reason must be redacted: %q", f1.Wait.Reason)
+	}
+
+	// 3. A non-checks kind is an external fault even without Fault set.
+	f2 := q[2]
+	if f2.Stage != laneVerify || f2.Note != "等待外部故障自动重试" {
+		t.Fatalf("non-checks wait must keep its stage and show external retry: %+v", f2)
+	}
+	if f2.Wait == nil || f2.Wait.Kind != "merge" || f2.Wait.Fault || f2.Wait.Count != 1 {
+		t.Fatalf("merge wait facts wrong: %+v", f2.Wait)
+	}
+	if strings.Contains(f2.Wait.Reason, claimHex) || !strings.Contains(f2.Wait.Reason, "[redacted]") {
+		t.Fatalf("raw claim key in wait reason must be redacted: %q", f2.Wait.Reason)
+	}
+
+	// 4. A due/expired wait is not projected; the original stage and fixed
+	// note come back unchanged and the wait (with its reason) stays off wire.
+	e1 := q[3]
+	if e1.Stage != lanePublish || e1.Note != "正在按序合入" || e1.Wait != nil {
+		t.Fatalf("expired wait must leave the original presentation: %+v", e1)
+	}
+	e2 := q[4]
+	if e2.Stage != laneWait || e2.Note != "目标分支推进，等待按序重验" || e2.Wait != nil {
+		t.Fatalf("waiter without wait must keep the old fixed note: %+v", e2)
+	}
+
+	// 5. Long, multiline and credential-bearing reasons stay single-line,
+	// bounded and redacted.
+	l1 := q[5]
+	if l1.Stage != lanePublish || l1.Note != "等待外部故障自动重试" || l1.Wait == nil {
+		t.Fatalf("remote wait entry wrong: %+v", l1)
+	}
+	lr := l1.Wait.Reason
+	if lr == "" || len([]rune(lr)) > 401 || !strings.HasSuffix(lr, "…") {
+		t.Fatalf("long reason must be bounded with its tail marker: len=%d %q", len([]rune(lr)), lr)
+	}
+	if strings.ContainsAny(lr, "\r\n") || strings.Contains(lr, "  ") ||
+		strings.Contains(lr, longToken) || strings.Contains(lr, claimHex) ||
+		!strings.Contains(lr, "[redacted]") {
+		t.Fatalf("long reason must be single-line and redacted: %q", lr)
+	}
+
+	// 6. Normal CI wait overrides a laneWait slot's stage too.
+	n2 := q[6]
+	if n2.Stage != laneChecks || n2.Note != "等待托管 CI 结果" || n2.Wait == nil ||
+		n2.Wait.Kind != "checks" || n2.Wait.Fault || n2.Wait.Count != 1 {
+		t.Fatalf("CI wait on laneWait must present as checks: %+v", n2)
+	}
+
+	for _, secret := range []string{claimHex, token, longToken, "hiddenvalue3", "已到期", "已到期 "} {
+		if strings.Contains(body, secret) {
+			t.Fatalf("status leaked %q: %s", secret, body)
+		}
+	}
+	for _, want := range []string{
+		`"wait":{"kind":"checks","fault":false,"count":2,"next":"2026-12-20T00:01:30Z","reason":"CI 检查中 等待复检 [redacted]"}`,
+		`"wait":{"kind":"checks","fault":true,"count":3,"next":"2026-12-20T00:00:30Z"`,
+		`"wait":{"kind":"merge","fault":false,"count":1,"next":"2026-12-20T00:02:00Z"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("wait wire shape missing %s: %s", want, body)
+		}
+	}
+	// Expired/no-wait entries must not carry a wait key at all: only the five
+	// entries with an unexpired wait contribute one.
+	if got := strings.Count(body, `"wait":`); got != 5 {
+		t.Fatalf("expected 5 projected waits, got %d: %s", got, body)
+	}
 }

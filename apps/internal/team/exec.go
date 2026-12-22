@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -65,10 +66,10 @@ func modelFailureOf(err error) (protocol.ModelFailure, bool) {
 }
 
 func runCommandWithStdout(ctx context.Context, argv []string, dir, stdin string, env []string, stdoutW io.Writer, notify func(pid int), onOutput func()) (string, error) {
-	return runModelCommandWithStdout(ctx, argv, nil, dir, stdin, env, stdoutW, notify, onOutput)
+	return runModelCommandWithStdout(ctx, argv, nil, dir, stdin, env, stdoutW, nil, notify, onOutput)
 }
 
-func runModelCommandWithStdout(ctx context.Context, argv, rawArgv []string, dir, stdin string, env []string, stdoutW io.Writer, notify func(pid int), onOutput func()) (string, error) {
+func runModelCommandWithStdout(ctx context.Context, argv, rawArgv []string, dir, stdin string, env []string, stdoutW io.Writer, capture *launchCapture, notify func(pid int), onOutput func()) (string, error) {
 	if len(argv) == 0 || argv[0] == "" {
 		return "", fmt.Errorf("empty argv")
 	}
@@ -80,6 +81,15 @@ func runModelCommandWithStdout(ctx context.Context, argv, rawArgv []string, dir,
 	}
 	bounded := &boundedTail{max: textBound}
 	var errW io.Writer = bounded
+	if capture != nil {
+		// The launch journal sees the raw streams before any parsing or
+		// bounding: the diagnosis stays bounded, the record keeps the
+		// source, and the bound contracts keep their bytes.
+		if stdoutW == nil {
+			out = io.MultiWriter(&stdout, capture.stdoutTap())
+		}
+		errW = &tappedLaunchWriter{w: errW, cap: capture, stream: "stderr"}
+	}
 	if onOutput != nil {
 		out = &tappedWriter{w: out, tap: onOutput}
 		errW = &tappedWriter{w: errW, tap: onOutput}
@@ -140,7 +150,8 @@ func (t *tappedWriter) Write(p []byte) (int, error) {
 }
 
 // boundedTail keeps the last max bytes written to it: a diagnostic tail,
-// never an unbounded buffer.
+// never an unbounded buffer. Drops cut back to a UTF-8 character boundary,
+// so a rune split across Write calls or across the drop point stays whole.
 type boundedTail struct {
 	buf []byte
 	max int
@@ -149,12 +160,22 @@ type boundedTail struct {
 func (b *boundedTail) Write(p []byte) (int, error) {
 	b.buf = append(b.buf, p...)
 	if over := len(b.buf) - b.max; over > 0 {
+		// The byte at the drop point may sit inside a multibyte rune whose
+		// head is already dropped: skip its orphaned continuation bytes too.
+		for n := 0; over < len(b.buf) && isCont(b.buf[over]) && n < utf8.UTFMax; n++ {
+			over++
+		}
 		b.buf = b.buf[over:]
 	}
 	return len(p), nil
 }
 
-func (b *boundedTail) bytes() []byte { return b.buf }
+// bytes returns the kept tail as valid UTF-8: malformed external bytes
+// become U+FFFD (a trailing rune the stream cut off included), and the
+// result is re-trimmed to the byte bound on a character boundary.
+func (b *boundedTail) bytes() []byte {
+	return []byte(tailCut(sanitizeUTF8(string(b.buf)), b.max))
+}
 
 func newCommand(ctx context.Context, argv []string, dir string, env []string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
@@ -240,6 +261,50 @@ func scrubEnv() []string {
 	return env
 }
 
+// sanitizeUTF8 replaces malformed byte sequences with U+FFFD, so external
+// tool or model output that already contains illegal UTF-8 never reaches a
+// prompt, an event or a model CLI stdin.
+func sanitizeUTF8(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	return strings.ToValidUTF8(s, "\uFFFD")
+}
+
+func isCont(b byte) bool { return b&0xC0 == 0x80 }
+
+// headCut keeps the first max bytes of s, cut back to a UTF-8 character
+// boundary: the cut sits at a rune start, so every rune ending at or before
+// max — including one that ends exactly at max — is kept whole.
+func headCut(s string, max int) string {
+	if max < 0 {
+		max = 0
+	}
+	if len(s) <= max {
+		return s
+	}
+	for max > 0 && !utf8.RuneStart(s[max]) {
+		max--
+	}
+	return s[:max]
+}
+
+// tailCut keeps the last max bytes of s, skipping the orphaned continuation
+// bytes of a rune whose head the cut dropped.
+func tailCut(s string, max int) string {
+	if max < 0 {
+		max = 0
+	}
+	if len(s) <= max {
+		return s
+	}
+	start := len(s) - max
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
+}
+
 func oneLine(s string) string {
 	s = strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\r' || r == '\t' {
@@ -253,7 +318,10 @@ func oneLine(s string) string {
 // tailLine flattens s to one line and keeps its LAST textBound bytes: a
 // long failure log's root cause sits at the end, so the kept cause carries
 // the tail and marks what was dropped, never just the head. The bound
-// stays the same memory bound as bound's.
+// stays the same memory bound as bound's. Malformed external bytes become
+// U+FFFD before the size decision, so the replacement expansion can never
+// push the result past the bound, and the tail is cut on a UTF-8 character
+// boundary, so the kept cause is always valid UTF-8.
 func tailLine(s string) string {
 	s = strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\r' || r == '\t' {
@@ -261,15 +329,20 @@ func tailLine(s string) string {
 		}
 		return r
 	}, s)
+	s = sanitizeUTF8(s)
 	if len(s) > textBound {
-		return "…[truncated]" + s[len(s)-textBound:]
+		return "…[truncated]" + tailCut(s, textBound)
 	}
 	return s
 }
 
 func bound(s string) string {
+	// Sanitize before the size decision: U+FFFD replacement expands the
+	// text, so deciding first on raw length would let the short path
+	// exceed the bound.
+	s = sanitizeUTF8(s)
 	if len(s) > textBound {
-		return s[:textBound] + "…[truncated]"
+		return headCut(s, textBound) + "…[truncated]"
 	}
 	return s
 }
@@ -689,9 +762,12 @@ func (t *team) checks(ctx context.Context, wt string) error {
 		detail := ""
 		if out := strings.TrimSpace(redactSecrets(output)); out != "" {
 			// Preserve both the first failure and the final test summary.
+			// Sanitize before the cut so headCut never backs over a long
+			// run of orphaned continuation bytes from raw tool output.
+			out = sanitizeUTF8(out)
 			const side = textBound / 4
 			if len(out) > 2*side {
-				out = out[:side] + " … " + out[len(out)-side:]
+				out = headCut(out, side) + " … " + tailCut(out, side)
 			}
 			detail = " — " + oneLine(out)
 		}
