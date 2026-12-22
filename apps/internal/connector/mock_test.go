@@ -194,6 +194,16 @@ func (m *mockDesk) RecordAudit(_ context.Context, e protocol.Event) error {
 	return nil
 }
 
+// PreserveAudit implements the required connector audit dependency with the
+// Server's three outcomes: a conflict is unpreserved, everything else is
+// archived or an idempotent replay.
+func (m *mockDesk) PreserveAudit(ctx context.Context, e protocol.Event) protocol.AuditWriteResult {
+	if err := m.RecordAudit(ctx, e); err != nil {
+		return protocol.AuditWriteResult{Outcome: protocol.AuditUnpreserved, EventID: e.ID, Diagnostic: err.Error()}
+	}
+	return protocol.AuditWriteResult{Outcome: protocol.AuditArchived, EventID: e.ID}
+}
+
 // auditSnapshot returns the recorded channel audit events for assertions.
 func (m *mockDesk) auditSnapshot() []protocol.Event {
 	m.mu.Lock()

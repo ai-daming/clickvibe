@@ -72,8 +72,14 @@ type ConvView struct {
 // Engine is the Server-side Web/Feishu conversation router.
 type Engine struct {
 	desk protocol.Desk
-	cfg  Config
-	st   *store
+	// audit is the required audit preservation dependency; newEngine refuses
+	// a Desk that cannot report archived / preserved-pending / unpreserved.
+	audit protocol.AuditPreserver
+	// auditLedger is the connector-local durable copy that covers the window
+	// before the Server call and open outbound write attempts across restart.
+	auditLedger *auditLedger
+	cfg         Config
+	st          *store
 	// rounds delivers ordered round-update notifications outside the
 	// engine lock; nil until first use.
 	rounds *roundHub
@@ -97,6 +103,10 @@ func newEngine(desk protocol.Desk, cfg Config) (*Engine, error) {
 	if desk == nil {
 		return nil, failf("intake", "Desk 未提供")
 	}
+	preserver, ok := desk.(protocol.AuditPreserver)
+	if !ok {
+		return nil, failf("intake", "Desk 未提供审计保全入口")
+	}
 	if err := cfg.Feishu.validate(); err != nil {
 		return nil, err
 	}
@@ -105,13 +115,19 @@ func newEngine(desk protocol.Desk, cfg Config) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	ledger, err := newAuditLedger(cfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
 	secrets := []string{cfg.Feishu.AppSecret, cfg.Feishu.VerificationToken, cfg.Token}
 	e := &Engine{
-		desk:    desk,
-		cfg:     cfg,
-		st:      st,
-		secrets: secrets,
-		logf:    log.Printf,
+		desk:        desk,
+		audit:       preserver,
+		auditLedger: ledger,
+		cfg:         cfg,
+		st:          st,
+		secrets:     secrets,
+		logf:        log.Printf,
 	}
 	if cfg.OnRoundUpdate != nil {
 		e.rounds = newRoundHub(cfg.OnRoundUpdate)
@@ -124,7 +140,21 @@ func newEngine(desk protocol.Desk, cfg Config) (*Engine, error) {
 	if archiveEnabled {
 		e.reconcileArchiveLocked()
 	}
+	e.recoverAuditOnStartup()
 	return e, nil
+}
+
+// auditPreserver returns the required audit dependency. The constructor
+// already refuses a Desk without PreserveAudit; consulting the live Desk
+// first also keeps a test/wrapped Desk's PreserveAudit override authoritative.
+func (e *Engine) auditPreserver() protocol.AuditPreserver {
+	if e == nil {
+		return nil
+	}
+	if p, ok := e.desk.(protocol.AuditPreserver); ok {
+		return p
+	}
+	return e.audit
 }
 
 // Talk appends one user message and runs one model round (when configured).
@@ -576,7 +606,17 @@ func (e *Engine) accept(job *fsJob, eventIDs ...string) (bool, error) {
 	return e.acceptLocked(job, eventIDs...)
 }
 
+func (e *Engine) acceptWithAudit(job *fsJob, inbox []protocol.Event, eventIDs ...string) (bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.acceptLockedAudit(job, inbox, eventIDs...)
+}
+
 func (e *Engine) acceptLocked(job *fsJob, eventIDs ...string) (bool, error) {
+	return e.acceptLockedAudit(job, nil, eventIDs...)
+}
+
+func (e *Engine) acceptLockedAudit(job *fsJob, inbox []protocol.Event, eventIDs ...string) (bool, error) {
 	var keys []string
 	for _, id := range eventIDs {
 		if id != "" {
@@ -630,6 +670,20 @@ func (e *Engine) acceptLocked(job *fsJob, eventIDs ...string) (bool, error) {
 		}
 		return false, failf("events", "回执表已满且均在重投递窗口内，暂不接受新事件")
 	}
+	if e.st.st.AuditInbox == nil {
+		e.st.st.AuditInbox = map[string]protocol.Event{}
+	}
+	var putInbox []string
+	for _, ev := range inbox {
+		if ev.ID == "" {
+			continue
+		}
+		if _, exists := e.st.st.AuditInbox[ev.ID]; exists {
+			continue
+		}
+		e.st.st.AuditInbox[ev.ID] = ev
+		putInbox = append(putInbox, ev.ID)
+	}
 	if err := e.st.save(); err != nil {
 		e.st.st.Queue = prev
 		if started != nil {
@@ -637,6 +691,9 @@ func (e *Engine) acceptLocked(job *fsJob, eventIDs ...string) (bool, error) {
 		}
 		for _, k := range fresh {
 			delete(e.st.st.Events, k)
+		}
+		for _, id := range putInbox {
+			delete(e.st.st.AuditInbox, id)
 		}
 		return true, err
 	}

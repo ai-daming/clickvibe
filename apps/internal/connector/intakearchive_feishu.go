@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -182,11 +183,11 @@ func (h *feishuHub) processArchiveCommand(ctx context.Context, job fsJob) {
 			end = len(r)
 		}
 		part := string(r[start:end])
-		key := "archive-" + convID + "-" + job.MsgID + "-rec-" + itoa(i)
+		key := "archive-" + convID + "-" + job.MsgID + "-rec-" + strconv.Itoa(i)
 		id, serr := h.cli.sendTextOpenID(dctx, job.User, key, part)
 		h.audit(auditFact{Project: job.Project, Entry: auditEntryReply,
 			RequestID: key, MessageID: id, Outcome: auditSent,
-			Effect: "private archive record " + itoa(i+1) + "/" + itoa(total)})
+			Effect: "private archive record " + strconv.Itoa(i+1) + "/" + strconv.Itoa(total)})
 		if serr != nil {
 			f := auditFact{Project: job.Project, Entry: auditEntryReply,
 				RequestID: key, Outcome: auditFailed, Reason: errMessage(serr, h.secrets)}
@@ -204,12 +205,12 @@ func (h *feishuHub) processArchiveCommand(ctx context.Context, job fsJob) {
 	// Original attachment bytes: only privately to the same open_id.
 	for idx, a := range atts {
 		if a.Missing != "" {
-			sendPrivate("archive-"+convID+"-"+job.MsgID+"-att-"+itoa(idx)+"-missing",
+			sendPrivate("archive-"+convID+"-"+job.MsgID+"-att-"+strconv.Itoa(idx)+"-missing",
 				"附件「"+fsAttFailName(a.Name)+"」："+a.Missing)
 			continue
 		}
 		if len(a.Data) > fsMediaMaxBytes {
-			sendPrivate("archive-"+convID+"-"+job.MsgID+"-att-"+itoa(idx)+"-large",
+			sendPrivate("archive-"+convID+"-"+job.MsgID+"-att-"+strconv.Itoa(idx)+"-large",
 				"附件「"+fsAttFailName(a.Name)+"」超过飞书单件发送上限，原件仍保存在归档中。")
 			continue
 		}
@@ -230,19 +231,4 @@ func (h *feishuHub) processArchiveCommand(ctx context.Context, job fsJob) {
 			h.logf("intake: 飞书归档群内回执未确认: %s", errMessage(err, h.secrets))
 		}
 	}
-}
-
-// itoa avoids importing strconv solely for small bounded segment indexes.
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(buf[i:])
 }

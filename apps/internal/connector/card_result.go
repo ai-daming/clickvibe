@@ -129,7 +129,9 @@ func (h *feishuHub) updateCard(b cardBind, msgID, eventID string, result cardRes
 	}
 	actionReq := cardRequestID(b, eventID, msgID)
 	base := auditFact{Project: project, Issue: b.Issue, Entry: auditEntryCardPatch,
-		RequestID: actionReq, MessageID: msgID, Candidate: b.Head, Version: version}
+		RequestID: actionReq, MessageID: msgID, Candidate: b.Head, Version: version,
+		Outcome: auditConfirmed, Effect: "card patched in place"}
+	att := h.beginAttempt(auditAttemptMeta{Kind: "card_patch", Target: msgID, RequestID: actionReq}, base)
 	if err := h.cli.patchCard(ctx, msgID, card); err != nil {
 		outcome := auditFailed
 		if fsOutcomeUnknown(err) {
@@ -137,16 +139,18 @@ func (h *feishuHub) updateCard(b cardBind, msgID, eventID string, result cardRes
 		}
 		f := base
 		f.Outcome, f.Reason, f.Effect = outcome, errMessage(err, h.secrets), "card patch failed; fallback notice"
-		h.audit(f)
+		h.finishAttempt(att, f)
 		h.logf("intake: card update: %s", errMessage(err, h.secrets))
 		text := result.title + "。" + result.body
 		if result.link != "" {
 			text += "\n" + result.link
 		}
-		noticeID, sendErr := h.cardNotice(b.Root, eventID, text)
 		nf := base
-		nf.Entry, nf.RequestID, nf.MessageID = auditEntryCardNotice, "cardres-"+eventID, noticeID
-		nf.Outcome, nf.Effect = auditSent, "fallback for card patch "+outcome+" action="+actionReq
+		nf.Entry, nf.RequestID, nf.MessageID = auditEntryCardNotice, "cardres-"+eventID, ""
+		nf.Outcome, nf.Reason, nf.Effect = auditSent, "", "fallback for card patch "+outcome+" action="+actionReq
+		natt := h.beginAttempt(auditAttemptMeta{Kind: "card_notice", Target: b.Root, RequestID: "cardres-" + eventID}, nf)
+		noticeID, sendErr := h.cardNotice(b.Root, eventID, text)
+		nf.MessageID = noticeID
 		if sendErr != nil {
 			nf.Outcome = auditFailed
 			if fsOutcomeUnknown(sendErr) {
@@ -154,9 +158,8 @@ func (h *feishuHub) updateCard(b cardBind, msgID, eventID string, result cardRes
 			}
 			nf.Reason = errMessage(sendErr, h.secrets)
 		}
-		h.audit(nf)
+		h.finishAttempt(natt, nf)
 		return
 	}
-	base.Outcome, base.Effect = auditConfirmed, "card patched in place"
-	h.audit(base)
+	h.finishAttempt(att, base)
 }

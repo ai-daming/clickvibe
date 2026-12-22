@@ -88,6 +88,16 @@ type Server struct {
 	leases    sync.Mutex
 	active    map[string]*lease
 	archive   sync.Mutex
+	// auditMu serializes the durable audit preservation spool and its
+	// recovery; lock order is auditMu -> archive, never the reverse.
+	auditMu sync.Mutex
+	// Bounded, process-lifetime signal for audit facts whose archive and
+	// preservation writes both failed. It is deliberately not durable:
+	// nothing was preserved, and a restart cannot reconstruct it.
+	auditUnpreserved            int
+	auditLastUnpreserved        p.AuditGap
+	auditLastUnpreservedProject string
+	auditLastUnpreservedIssue   string
 	// #639 rebuildable SQLite log projection; archive -> index lock order.
 	indexMu           sync.Mutex
 	logSegmentDecodes atomic.Int64
@@ -170,7 +180,7 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 	if len(projects) == 0 {
 		return nil, errors.New("no projects")
 	}
-	for _, dir := range []string{"leases", "events", "requests", "origins", "tmp", "ends", "issuearchive", "intake_archive", artifactCleanupDir} {
+	for _, dir := range []string{"leases", "events", "requests", "origins", "tmp", "ends", "issuearchive", "intake_archive", artifactCleanupDir, auditSpoolDirName} {
 		if e := os.MkdirAll(filepath.Join(root, dir), 0700); e != nil {
 			return nil, e
 		}
@@ -229,6 +239,9 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 	if err := s.reconcileArtifactCleanup(); err != nil {
 		fmt.Fprintln(os.Stderr, "artifact cleanup:", Safe(err))
 	}
+	// Audit facts preserved by an earlier process replay once the archive
+	// is writable again; a still-unavailable archive keeps them pending.
+	s.RecoverAuditPreservation(context.Background())
 	return s, nil
 }
 

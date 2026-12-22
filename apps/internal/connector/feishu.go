@@ -97,7 +97,10 @@ type fsJob struct {
 	Who            string // isolated engine identity feishu:<type>:<chat>:<root>:<user>
 	Kind           string // p2p or group
 	MsgID          string
-	Text           string
+	// EventID is the raw platform webhook/socket event correlation accepted
+	// with the queue entry; restart can supplement the received audit fact.
+	EventID string `json:"event_id,omitempty"`
+	Text    string
 }
 
 type feishuHub struct {
@@ -146,6 +149,7 @@ func newFeishuHub(eng *Engine, cfg FeishuConfig) *feishuHub {
 	}); ok {
 		p.OnProgress(h.onProgress)
 	}
+	h.recoverAuditAttempts()
 	if cfg.socketChat == "" {
 		h.restore()
 		go h.loop()
@@ -279,21 +283,28 @@ func (h *feishuHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true, "dedup": true})
 		return
 	}
-	h.audit(auditFact{Project: project, Entry: auditEntryWebhook, Outcome: auditEnqueued,
-		Actor: feishuActor(openID), RequestID: eventID, MessageID: m.MessageID,
-		Effect: "chat=" + m.ChatID + " root=" + root})
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 // Persist before acknowledging either transport. A full queue must not consume the dedup key.
+// The received audit fact is written atomically with the queue entry and
+// delivered before the worker can begin, so an interruption before the
+// Server audit call still leaves a recoverable received fact.
 func (h *feishuHub) enqueue(job fsJob, eventID string) (bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if len(h.queue) >= cap(h.queue) {
 		return false, fmt.Errorf("feishu queue full")
 	}
-	first, err := h.eng.accept(&job, eventID, fsDedupMid+job.MsgID)
+	job.EventID = eventID
+	enq := auditFact{Project: job.Project, Entry: auditEntryWebhook, Outcome: auditEnqueued,
+		Actor: feishuActor(job.User), RequestID: eventID, MessageID: job.MsgID,
+		Effect: "chat=" + job.Chat + " root=" + job.Root}
+	enqEv := enq.event(h.now())
+	first, err := h.eng.acceptWithAudit(&job, []protocol.Event{enqEv}, eventID, fsDedupMid+job.MsgID)
 	if err == nil && first {
+		h.auditEvent(enqEv)
+		h.eng.clearAuditInbox(enqEv.ID)
 		h.queue <- job
 	}
 	return first, err
@@ -330,12 +341,22 @@ func fsText(kind, content string) string {
 // Persist the message together with its deduplication keys before ACK.
 // Restore only work that has never begun, under the original project and bot.
 func (h *feishuHub) restore() {
+	var jobs []fsJob
 	h.eng.mu.Lock()
-	defer h.eng.mu.Unlock()
 	for _, job := range h.eng.st.st.Queue {
 		if job.Project == h.cfg.Project && job.AppID == h.cfg.AppID && h.allowedUser(job.User) && (h.cfg.socketChat == "" || h.cfg.socketChat == job.Chat) {
 			h.queue <- job
+			jobs = append(jobs, job)
 		}
+	}
+	h.eng.mu.Unlock()
+	for _, job := range jobs {
+		if job.EventID == "" {
+			continue
+		}
+		h.audit(auditFact{Project: job.Project, Entry: auditEntryWebhook, Outcome: auditEnqueued,
+			Actor: feishuActor(job.User), RequestID: job.EventID, MessageID: job.MsgID,
+			Effect: "chat=" + job.Chat + " root=" + job.Root})
 	}
 }
 
@@ -470,10 +491,12 @@ func (h *feishuHub) process(job fsJob) {
 		if i > 0 {
 			key += "-" + strconv.Itoa(i)
 		}
-		id, sendErr := h.cli.replyReceipt(ctx, job.Root, key, part)
 		f := auditFact{Project: routeProject, Issue: routeIssue, Entry: auditEntryReply,
-			RequestID: key, MessageID: id, Candidate: routeCandidate, Outcome: auditSent,
+			RequestID: key, Candidate: routeCandidate, Outcome: auditSent,
 			Effect: "segment " + strconv.Itoa(i+1) + "/" + strconv.Itoa(len(reply))}
+		att := h.beginAttempt(auditAttemptMeta{Kind: "reply", Target: job.Root, RequestID: key}, f)
+		id, sendErr := h.cli.replyReceipt(ctx, job.Root, key, part)
+		f.MessageID = id
 		if sendErr != nil {
 			f.Outcome = auditFailed
 			if fsOutcomeUnknown(sendErr) {
@@ -481,11 +504,11 @@ func (h *feishuHub) process(job fsJob) {
 			}
 			f.Reason = errMessage(sendErr, h.secrets)
 			f.Effect += "; later segments not sent"
-			h.audit(f)
+			h.finishAttempt(att, f)
 			h.logf("intake: feishu 分段 %d 发送失败，后续分段不再发送：%s", i+1, errMessage(sendErr, h.secrets))
 			break
 		}
-		h.audit(f)
+		h.finishAttempt(att, f)
 	}
 	// Per-item download failures never silence the round: every failed
 	// attachment is named (redacted) with its stage so the user can resend
@@ -497,8 +520,23 @@ func (h *feishuHub) process(job fsJob) {
 			attFailed = append(attFailed[:fsAttFailNames], fmt.Sprintf("- …另有 %d 件同样失败", len(attFailed)-fsAttFailNames))
 		}
 		notice := "部分附件接收失败，其余内容已按收到处理；请单独重发失败的那几件：\n" + strings.Join(attFailed, "\n")
-		if err := h.cli.reply(ctx, job.Root, "feishu-"+job.MsgID+"-att-fail", notice); err != nil {
-			log.Printf("intake: feishu 附件失败通知发送失败：%s", errMessage(err, h.secrets))
+		key := "feishu-" + job.MsgID + "-att-fail"
+		nf := auditFact{Project: routeProject, Issue: routeIssue, Entry: auditEntryReply,
+			RequestID: key, Candidate: routeCandidate, Outcome: auditSent,
+			Effect: "partial attachment receive failure notice"}
+		att := h.beginAttempt(auditAttemptMeta{Kind: "reply", Target: job.Root, RequestID: key}, nf)
+		id, sendErr := h.cli.replyReceipt(ctx, job.Root, key, notice)
+		nf.MessageID = id
+		if sendErr != nil {
+			nf.Outcome = auditFailed
+			if fsOutcomeUnknown(sendErr) {
+				nf.Outcome = auditUnconfirmed
+			}
+			nf.Reason = errMessage(sendErr, h.secrets)
+			h.finishAttempt(att, nf)
+			log.Printf("intake: feishu 附件失败通知发送失败：%s", errMessage(sendErr, h.secrets))
+		} else {
+			h.finishAttempt(att, nf)
 		}
 	}
 	if err == nil && turn.Item != nil && turn.Reply != "" {
@@ -525,20 +563,22 @@ func (h *feishuHub) process(job fsJob) {
 		}
 		key := "feishu-" + job.MsgID + "-start"
 		card := h.startCard(root, turn.DevRound)
-		id, sendErr := h.cli.sendCard(ctx, root, key, card)
 		f := auditFact{Project: routeProject, Entry: auditEntryStartCard, RequestID: key,
-			MessageID: id, Version: cardVersion(card), Outcome: auditSent,
+			Version: cardVersion(card), Outcome: auditSent,
 			Effect: "round=" + turn.DevRound}
+		att := h.beginAttempt(auditAttemptMeta{Kind: "card_send", ConvID: turn.ConversationID, Target: root, RequestID: key}, f)
+		id, sendErr := h.cli.sendCard(ctx, root, key, card)
+		f.MessageID = id
 		if sendErr != nil {
 			f.Outcome = auditFailed
 			if fsOutcomeUnknown(sendErr) {
 				f.Outcome = auditUnconfirmed
 			}
 			f.Reason = errMessage(sendErr, h.secrets)
-			h.audit(f)
+			h.finishAttempt(att, f)
 			h.logf("intake: feishu 开始开发卡片发送失败：%s", errMessage(sendErr, h.secrets))
 		} else {
-			h.audit(f)
+			h.finishAttempt(att, f)
 		}
 	}
 	// Deliver each part separately and record the per-part fact first: a
@@ -555,11 +595,15 @@ func (h *feishuHub) process(job fsJob) {
 			b, err := h.eng.readFile(a)
 			key := "feishu-" + job.MsgID + "-material-" + strconv.Itoa(i)
 			if err == nil {
+				f := auditFact{Project: routeProject, Issue: routeIssue, Entry: auditEntryMediaOut,
+					RequestID: key, Candidate: routeCandidate, Outcome: auditSent,
+					Effect: "material=" + a.ID}
+				att := h.beginAttempt(auditAttemptMeta{Kind: "media_send", ConvID: turn.ConversationID,
+					Target: job.Root, RequestID: key, MaterialID: a.ID}, f)
 				var uploadKey, msgID string
 				uploadKey, msgID, err = h.cli.sendMediaReceipt(ctx, job.Root, key, a.Name, a.ContentType, b)
-				f := auditFact{Project: routeProject, Issue: routeIssue, Entry: auditEntryMediaOut,
-					RequestID: key, MessageID: msgID, Candidate: routeCandidate, Outcome: auditSent,
-					Effect: "material=" + a.ID + " upload=" + uploadKey}
+				f.MessageID = msgID
+				f.Effect = "material=" + a.ID + " upload=" + uploadKey
 				if err != nil {
 					f.Outcome = auditFailed
 					if fsOutcomeUnknown(err) {
@@ -567,7 +611,7 @@ func (h *feishuHub) process(job fsJob) {
 					}
 					f.Reason = errMessage(err, h.secrets)
 				}
-				h.audit(f)
+				h.finishAttempt(att, f)
 			} else {
 				h.audit(auditFact{Project: routeProject, Issue: routeIssue, Entry: auditEntryMediaOut,
 					RequestID: key, Candidate: routeCandidate, Outcome: auditFailed,
@@ -587,10 +631,13 @@ func (h *feishuHub) process(job fsJob) {
 		for i, f := range failed {
 			key := "feishu-" + job.MsgID + "-material-" + strconv.Itoa(i)
 			notice := "附件「" + fsAttFailName(f.a.Name) + "」未确认送达，请先核对话题。" + errMessage(f.err, h.secrets)
-			noticeID, sendErr := h.cli.replyReceipt(ctx, job.Root, key+"-notice", notice)
 			fact := auditFact{Project: routeProject, Issue: routeIssue, Entry: auditEntryMediaNotice,
-				RequestID: key + "-notice", MessageID: noticeID, Candidate: routeCandidate,
+				RequestID: key + "-notice", Candidate: routeCandidate,
 				Outcome: auditSent, Effect: "media unconfirmed notice"}
+			att := h.beginAttempt(auditAttemptMeta{Kind: "media_send_notice", ConvID: turn.ConversationID,
+				Target: job.Root, RequestID: key + "-notice"}, fact)
+			noticeID, sendErr := h.cli.replyReceipt(ctx, job.Root, key+"-notice", notice)
+			fact.MessageID = noticeID
 			if sendErr != nil {
 				fact.Outcome = auditFailed
 				if fsOutcomeUnknown(sendErr) {
@@ -598,7 +645,7 @@ func (h *feishuHub) process(job fsJob) {
 				}
 				fact.Reason = errMessage(sendErr, h.secrets)
 			}
-			h.audit(fact)
+			h.finishAttempt(att, fact)
 			if sendErr != nil {
 				log.Printf("intake: feishu 附件结果通知失败 %s", errMessage(sendErr, h.secrets))
 			}

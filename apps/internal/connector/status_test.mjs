@@ -851,6 +851,117 @@ test('needs_input 顶部原因行：具体卡点原因直接呈现，缺失 deta
   }
 });
 
+test('审计留证：完整状态、待补缺口与无法保全简明展示，未路由不虚构范围', async () => {
+  // 旧版服务端缺少字段：保持既有渲染，不出现审计区。
+  let s = await openStatus();
+  let t = textOf(s.doc.registry['status-body']);
+  assert.ok(!t.includes('审计留证'), 'legacy response without audit_preservation must not render audit section');
+
+  // 完整状态。
+  let d = JSON.parse(JSON.stringify(SAMPLE));
+  d.audit_preservation = { pending: 0, complete: true };
+  s = await openStatus(d);
+  t = textOf(s.doc.registry['status-body']);
+  assert.ok(t.includes('审计留证') && t.includes('审计留证完整'), 'complete audit status missing: ' + t);
+  assert.ok(!t.includes('审计待补') && !t.includes('审计无法保全'), 'complete status must not show gaps: ' + t);
+  assert.strictEqual(String(s.doc.registry['status-banner'].className), 'banner empty');
+
+  // 待补缺口：计数、最多列出 20 条的服务端窗口与截断提示。
+  d = JSON.parse(JSON.stringify(SAMPLE));
+  d.audit_preservation = {
+    pending: 3, complete: false, truncated: true,
+    gaps: [
+      { scope: 'demo#12', event_id: 'evt-1', preserved_at: '2026-12-20T00:00:00Z', reason: '归档目录暂不可写' },
+      { scope: '*', event_id: 'evt-2', at: '2026-12-20T00:01:00Z', reason: '未路由事实待补' },
+    ],
+  };
+  s = await openStatus(d);
+  t = textOf(s.doc.registry['status-body']);
+  assert.ok(t.includes('审计待补 3 条') && t.includes('不重做外部动作'), 'pending count/copy missing: ' + t);
+  assert.ok(t.includes('demo#12') && t.includes('evt-1') && t.includes('归档目录暂不可写'));
+  assert.ok(t.includes('保全时间：' + new Date('2026-12-20T00:00:00Z').toLocaleString()),
+    'preserved time must render in local time: ' + t);
+  assert.ok(t.includes('未路由（*）') && t.includes('evt-2') && t.includes('未路由事实待补'));
+  assert.ok(t.includes('仅列出前 2 条'), 'truncated notice missing: ' + t);
+  assert.ok(!t.includes('审计留证完整') && !t.includes('审计无法保全'), 'pending only must not claim complete/unpreserved');
+  assert.ok(!t.includes('demo#evt-2') && !t.includes('demo · #evt-2'),
+    'unrouted gap must never invent a project or issue: ' + t);
+
+  // 无法保全与状态读取异常：明确提示重启无法重建。
+  d = JSON.parse(JSON.stringify(SAMPLE));
+  d.audit_preservation = {
+    pending: 0, complete: false, unpreserved: 2,
+    last_unpreserved: { scope: '*', event_id: 'evt-u', at: '2026-12-20T00:02:00Z', reason: '归档与保全均失败' },
+    diagnostic: '保全目录不可读',
+  };
+  s = await openStatus(d);
+  t = textOf(s.doc.registry['status-body']);
+  assert.ok(t.includes('审计无法保全 2 条') && t.includes('进程重启后无法重建'), 'unpreserved status missing: ' + t);
+  assert.ok(t.includes('evt-u') && t.includes('未路由（*）') && t.includes('原因：归档与保全均失败'));
+  assert.ok(t.includes('审计保全状态异常：保全目录不可读'), 'diagnostic missing: ' + t);
+  assert.ok(!t.includes('审计留证完整') && !t.includes('审计待补'), 'unpreserved only must not claim complete/pending');
+  assert.strictEqual(String(s.doc.registry['status-banner'].className), 'banner empty');
+});
+
+test('审计留证 XSS：不可信缺口字段只按文本渲染，不产生元素', async () => {
+  const d = JSON.parse(JSON.stringify(SAMPLE));
+  d.audit_preservation = {
+    pending: 1, complete: false,
+    gaps: [{ scope: '<script>window.__pwned=1</script>', event_id: '<img src=x onerror=window.__pwned=1>',
+      preserved_at: '2026-12-20T00:00:00Z', reason: '"><svg onload=window.__pwned=1>' }],
+  };
+  const s = await openStatus(d);
+  const tags = walk(s.doc.registry['status-body'], []).map((e) => e.tagName);
+  for (const dangerous of ['img', 'script', 'svg']) {
+    assert.ok(!tags.includes(dangerous), 'audit gap must never create <' + dangerous + '>');
+  }
+  assert.ok(textOf(s.doc.registry['status-body']).includes('<script>window.__pwned=1</script>'),
+    'audit gap text must stay visible as plain text');
+  assert.strictEqual(s.window.__pwned, undefined);
+});
+
+test('畸形 audit_preservation：拒绝整份响应并清除旧快照，显示固定错误文案', async () => {
+  const goodGap = { scope: 'demo#1', event_id: 'evt-1', preserved_at: '2026-12-20T00:00:00Z', reason: '待补' };
+  const bads = [
+    ['null', (d) => { d.audit_preservation = null; }],
+    ['数组', (d) => { d.audit_preservation = []; }],
+    ['字符串', (d) => { d.audit_preservation = 'ok'; }],
+    ['缺少 pending', (d) => { d.audit_preservation = { complete: true }; }],
+    ['负数 pending', (d) => { d.audit_preservation = { pending: -1, complete: false }; }],
+    ['小数 pending', (d) => { d.audit_preservation = { pending: 1.5, complete: false }; }],
+    ['pending 非数字', (d) => { d.audit_preservation = { pending: '0', complete: true }; }],
+    ['缺少 complete', (d) => { d.audit_preservation = { pending: 0 }; }],
+    ['complete 非布尔', (d) => { d.audit_preservation = { pending: 0, complete: 'true' }; }],
+    ['gaps 非数组', (d) => { d.audit_preservation = { pending: 1, complete: false, gaps: {} }; }],
+    ['gap 为 null', (d) => { d.audit_preservation = { pending: 1, complete: false, gaps: [null] }; }],
+    ['gap 缺少 scope', (d) => { d.audit_preservation = { pending: 1, complete: false, gaps: [{ reason: 'x' }] }; }],
+    ['gap 缺少 reason', (d) => { d.audit_preservation = { pending: 1, complete: false, gaps: [{ scope: '*' }] }; }],
+    ['gap event_id 非字符串', (d) => { d.audit_preservation = { pending: 1, complete: false, gaps: [{ ...goodGap, event_id: 42 }] }; }],
+    ['gap preserved_at 无效', (d) => { d.audit_preservation = { pending: 1, complete: false, gaps: [{ ...goodGap, preserved_at: 'nope' }] }; }],
+    ['gap at 无效', (d) => { d.audit_preservation = { pending: 1, complete: false, gaps: [{ scope: '*', at: 42, reason: 'x' }] }; }],
+    ['truncated 非布尔', (d) => { d.audit_preservation = { pending: 1, complete: false, truncated: 'true' }; }],
+    ['unpreserved 负数', (d) => { d.audit_preservation = { pending: 0, complete: false, unpreserved: -1 }; }],
+    ['unpreserved 非数字', (d) => { d.audit_preservation = { pending: 0, complete: false, unpreserved: '1' }; }],
+    ['last_unpreserved 为 null', (d) => { d.audit_preservation = { pending: 0, complete: false, last_unpreserved: null }; }],
+    ['last_unpreserved 缺少 reason', (d) => { d.audit_preservation = { pending: 0, complete: false, last_unpreserved: { scope: '*', at: '2026-12-20T00:00:00Z' } }; }],
+    ['diagnostic 非字符串', (d) => { d.audit_preservation = { pending: 0, complete: false, diagnostic: 42 }; }],
+  ];
+  for (const [name, mutate] of bads) {
+    const s = await openStatus();
+    const bad = JSON.parse(JSON.stringify(SAMPLE));
+    mutate(bad);
+    s.doc.registry['status-refresh'].click();
+    statusCalls(s.fetcher)[1].resolveJSON(200, bad);
+    await settle();
+    assert.strictEqual(textOf(s.doc.registry['status-body']).trim(), '', name + ' must clear the snapshot');
+    const banner = s.doc.registry['status-banner'];
+    assert.ok(String(banner.className).includes('error'), name + ' must raise the error banner');
+    assert.ok(textOf(banner).includes('格式异常'), name + ' must report malformed data: ' + textOf(banner));
+    assert.ok(!textOf(banner).includes('demo#1') && !textOf(banner).includes('待补'),
+      name + ' must not echo malformed audit payload into the fixed error');
+  }
+});
+
 (async () => {
   let failed = 0;
   for (const [name, fn] of tests) {

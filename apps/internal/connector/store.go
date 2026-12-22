@@ -240,6 +240,11 @@ type state struct {
 	Feishu  map[string]string        `json:"feishu"` // chat+"\x00"+user -> conv id
 	Creates map[string]createRecord  `json:"creates"`
 	Events  map[string]eventRecord   `json:"events"`
+	// AuditInbox holds inbound admission audit facts persisted atomically
+	// with the queue/dedup receipt before ACK; startup replays them to the
+	// local durable ledger so an interruption before the Server call cannot
+	// lose the received fact.
+	AuditInbox map[string]protocol.Event `json:"audit_inbox,omitempty"`
 	// Materials registers every local attachment file this store owns
 	// before its bytes are written (write-ahead ownership). ClearAt is
 	// the first persisted confirmation that no valid reference remains.
@@ -341,6 +346,7 @@ func newStoreMode(dataDir string, archiveRequired bool) (*store, error) {
 		Feishu:            map[string]string{},
 		Creates:           map[string]createRecord{},
 		Events:            map[string]eventRecord{},
+		AuditInbox:        map[string]protocol.Event{},
 		Materials:         map[string]materialRecord{},
 		ArchiveTombstones: map[string]archiveTombstone{},
 	}}
@@ -377,6 +383,9 @@ func newStoreMode(dataDir string, archiveRequired bool) (*store, error) {
 		}
 		if loaded.Events == nil {
 			loaded.Events = map[string]eventRecord{}
+		}
+		if loaded.AuditInbox == nil {
+			loaded.AuditInbox = map[string]protocol.Event{}
 		}
 		for id, c := range loaded.Convs {
 			if c == nil {
