@@ -67,14 +67,6 @@ func rounds(s *recSink) []p.Review {
 // before the run ends.
 type recSink struct {
 	memSink
-	reviewRounds []p.Review
-}
-
-func (s *recSink) RecordReview(_ context.Context, r p.Review) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.reviewRounds = append(s.reviewRounds, r)
-	return nil
 }
 
 // TestFindingsCarryAcrossRoundsAndReviewers: one run, three formal
@@ -277,6 +269,12 @@ func (s *failFirstReview) RecordReview(ctx context.Context, r p.Review) error {
 		return fmt.Errorf("decision ref unavailable")
 	}
 	return s.recSink.RecordReview(ctx, r)
+}
+
+// ReviewRounds fails too so this fixture keeps the write outcome genuinely
+// unknown: without authoritative facts the Team must not retry or adopt it.
+func (s *failFirstReview) ReviewRounds(context.Context) ([]p.Review, error) {
+	return nil, fmt.Errorf("review history unavailable")
 }
 
 // TestHandoffRestateRefusals: at the tool boundary a restated severity never

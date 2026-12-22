@@ -482,6 +482,12 @@ func (s *failResetWrite) RecordReview(ctx context.Context, r p.Review) error {
 	return s.recSink.RecordReview(ctx, r)
 }
 
+// ReviewRounds is unavailable here too: the reset write outcome stays
+// genuinely unknown, so the Team may neither adopt nor retry it.
+func (s *failResetWrite) ReviewRounds(context.Context) ([]p.Review, error) {
+	return nil, fmt.Errorf("review history unavailable")
+}
+
 // TestResetWriteUnknownOutcomeCannotCarryOrPublish: the reviewer approves, a
 // pure progress inquiry leaves the approval standing, and the Lead opens a
 // design reset whose record write never confirms. The run must not reuse
