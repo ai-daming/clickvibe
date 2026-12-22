@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -94,7 +95,14 @@ func publishTestArtifact(dir string, ev protocol.Event, src io.Reader, known str
 				return "", err
 			}
 			if err := os.Rename(tmp, dest); err != nil {
-				return "", err
+				// A concurrent publisher may have installed the same
+				// digest-addressed original first and won the rename;
+				// the bytes are identical by digest, so its copy is
+				// authoritative exactly like the store's dedupe by
+				// digest. Anything else stays a failure.
+				if _, serr := os.Stat(dest); serr != nil {
+					return "", err
+				}
 			}
 		}
 	} else {
@@ -139,6 +147,60 @@ func (s *memSink) FetchArtifact(_ context.Context, kind, digest string, dst io.W
 	defer f.Close()
 	_, err = io.Copy(dst, f)
 	return err
+}
+
+// Concurrent publishes of identical content — the same checkout snapshot
+// spooled into two members' records — are a real transport scenario: the
+// publisher is content-addressed, so every concurrent publish of the same
+// digest must succeed and the store keeps exactly one copy, even when two
+// publishers race between the exists check and the install. A losing
+// publisher whose rename lands second must not fail the handoff, or a
+// summary is left listing an original the store never received.
+func TestPublishTestArtifactConcurrentSameDigest(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "issue")
+	s := &memSink{artifactRoot: root}
+	body := []byte("identical checkout snapshot across concurrent records")
+	const publishers = 8
+	digests := make([]string, publishers)
+	errs := make([]error, publishers)
+	var wg sync.WaitGroup
+	for i := 0; i < publishers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ev := protocol.Event{Kind: protocol.OriginalKind, ID: fmt.Sprintf("ev-%d", i)}
+			digests[i], errs[i] = s.ArchiveArtifact(context.Background(), ev, bytes.NewReader(body), "")
+		}(i)
+	}
+	wg.Wait()
+	want := ""
+	for i := 0; i < publishers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("concurrent publish %d failed: %v", i, errs[i])
+		}
+		if digests[i] == "" {
+			t.Fatalf("concurrent publish %d returned no digest", i)
+		}
+		if want == "" {
+			want = digests[i]
+		} else if digests[i] != want {
+			t.Fatalf("digest diverged: publisher 0=%s publisher %d=%s", want, i, digests[i])
+		}
+		got, m := readPublishedOriginal(t, root, digests[i])
+		if !bytes.Equal(got, body) {
+			t.Fatalf("publish %d stored different bytes: %q", i, got)
+		}
+		if m.Digest != digests[i] {
+			t.Fatalf("manifest digest %s, publish returned %s", m.Digest, digests[i])
+		}
+	}
+	ents, err := os.ReadDir(filepath.Join(root, protocol.OriginalsRoot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ents) != 1 {
+		t.Fatalf("content-addressed store must keep one copy of the digest, has %d", len(ents))
+	}
 }
 
 // sinkArtifactRoot returns the local store root a test sink publishes
