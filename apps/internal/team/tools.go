@@ -205,6 +205,19 @@ func (t *team) emitEvidence(m *member, rec EvidenceRecord) {
 	j.EvidenceRecord(rec)
 }
 
+// emitLifecycle closes one lifecycle record about m: one recorded state
+// change of the member's run — dispatched, queued, running, done, failed,
+// withdrawn, invited. Fail-open like every emission: no journal or a failed
+// spool is a note, never a state change refused.
+func (t *team) emitLifecycle(m *member, outcome, cause string, bodies map[string]string) {
+	if m == nil || t.evidenceJournalOf() == nil {
+		return
+	}
+	t.emitEvidence(m, EvidenceRecord{Ident: t.evidenceIdent(EvidenceLifecycle, m),
+		Outcome: outcome, Cause: cause, StartedAt: time.Now(), EndedAt: time.Now(),
+		Bodies: bodies})
+}
+
 // evidenceBody keeps a secret-free body within the archive cap while the
 // middle of an over-long output stays checkable: the head and the tail are
 // kept, the cut is named. redactSecrets runs before the cut, so a

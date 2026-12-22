@@ -188,6 +188,11 @@ func (j *durableJournal) EvidenceRecord(rec EvidenceRecord) {
 	// byte-identical metadata listings.
 	names := make([]string, 0, len(rec.Bodies))
 	for rel := range rec.Bodies {
+		// An empty body is an absent fact, never an original: skipping it keeps
+		// the store free of zero-byte entries the contract refuses.
+		if rec.Bodies[rel] == "" {
+			continue
+		}
 		names = append(names, rel)
 	}
 	sort.Strings(names)

@@ -568,8 +568,14 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			t.mu.Lock()
 			member := t.members[out.To]
 			d := 0
+			state := ""
 			if member != nil && member.role == "worker" {
 				d = member.deleg
+				if member.running {
+					state = "running"
+				} else if t.busy[out.To] {
+					state = "queued"
+				}
 				if t.busy[out.To] && member.stop != nil {
 					member.stop()
 					member.stop = nil
@@ -583,6 +589,23 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 				delete(t.inbox, out.To)
 			}
 			t.mu.Unlock()
+			// The withdrawal effect, as its own lifecycle record: when it landed
+			// (running or queued), that the pending result and the undelivered
+			// inbox were dropped, and the Lead's summary.
+			if member != nil && member.role == "worker" {
+				cause := "undelivered inbox dropped, pending result withdrawn"
+				switch state {
+				case "running":
+					cause = "stopped while running: session cancelled, " + cause
+				case "queued":
+					cause = "stopped while queued: " + cause
+				}
+				summary, _ := evidenceBody(out.Summary)
+				t.emitLifecycle(member, "withdrawn", cause, map[string]string{
+					"bodies/summary.txt":    summary,
+					"bodies/delegation.txt": fmt.Sprintf("%d", d),
+				})
+			}
 			// The withdrawal is recorded against the delegation round it
 			// stopped, so history stays attributed after a later revival of
 			// the same member ID.
@@ -1005,6 +1028,15 @@ func (t *team) assign(ctx context.Context, out operation) error {
 		// pasted into the assignment; the member's own prompt keeps the
 		// original text.
 		_ = t.logEvent(ctx, protocol.Event{Agent: "lead", Role: "lead", Kind: "assign", To: a.ID, Text: protocol.Diagnostic(a.Task), Delegation: d})
+		// One lifecycle record per accepted delegation: the task the member took
+		// on and the round within this run, so the dispatch is the start of the
+		// state timeline the queued/running/end records continue.
+		taskBody, _ := evidenceBody(a.Task)
+		t.emitLifecycle(m, "dispatched", "", map[string]string{
+			"bodies/task.txt":       taskBody,
+			"bodies/delegation.txt": fmt.Sprintf("%d", d),
+			"bodies/specialist.txt": a.Specialist,
+		})
 		// Keep pending work private to this worker until the Lead integrates it.
 		// Capture against baseSnap so the result includes both rounds of edits.
 		start := baseSnap
@@ -1040,12 +1072,22 @@ func (t *team) assign(ctx context.Context, out operation) error {
 			defer t.wg.Done()
 			defer stop()
 			if t.sem != nil {
+				// Queued only when the capacity cap actually holds the member
+				// back: a named state between dispatch and running, so a
+				// withdrawal while queued has a start to pair with. A slot that
+				// is free at once goes straight to running.
 				select {
 				case t.sem <- struct{}{}:
 					defer func() { <-t.sem }()
-				case <-work.Done():
-					t.finishWorker(ctx, &workResult{id: s.a.ID, base: baseSnap, err: errStoppedQueued})
-					return
+				default:
+					t.emitLifecycle(s.m, "queued", "", nil)
+					select {
+					case t.sem <- struct{}{}:
+						defer func() { <-t.sem }()
+					case <-work.Done():
+						t.finishWorker(ctx, &workResult{id: s.a.ID, base: baseSnap, err: errStoppedQueued})
+						return
+					}
 				}
 			}
 			// The slot is ours (or capacity is uncapped), but the stop may have
@@ -1063,6 +1105,12 @@ func (t *team) assign(ctx context.Context, out operation) error {
 				t.finishWorker(ctx, &workResult{id: s.a.ID, base: baseSnap, err: errStoppedQueued})
 				return
 			}
+			// Running from here on: record the execution directory and the real
+			// base, so the dispatch traces to where the work actually happens.
+			t.emitLifecycle(s.m, "running", "", map[string]string{
+				"bodies/worktree.txt": s.m.wt,
+				"bodies/base.txt":     s.m.start,
+			})
 			t.runWorker(work, s.a, s.m, baseSnap)
 		}(s)
 	}
@@ -1087,6 +1135,19 @@ func (t *team) finishWorker(ctx context.Context, r *workResult) {
 		m.running = false
 	}
 	t.mu.Unlock()
+	// The state end: done with its summary, commits and base, or failed with
+	// its cause. One record per end, so the dispatch-to-end timeline closes.
+	outcome, cause := "done", ""
+	if r.err != nil {
+		outcome, cause = "failed", oneLine(protocol.Diagnostic(r.err.Error()))
+	}
+	if m := t.members[r.id]; m != nil {
+		t.emitLifecycle(m, outcome, cause, map[string]string{
+			"bodies/summary.txt": r.summary,
+			"bodies/commits.txt": strings.Join(r.commits, " "),
+			"bodies/base.txt":    r.base,
+		})
+	}
 	if r.err != nil {
 		t.note("lead", fmt.Sprintf("worker %s failed: %v", r.id, r.err))
 	} else {
