@@ -12,13 +12,7 @@ import (
 // The channels see only the Issue thread. No private draft, work log or
 // delivery diagnostic is copied into it.
 func (s *Server) Discussion(ctx context.Context, project, id string) (p.Item, []p.Comment, error) {
-	if s.hosts[project] == nil {
-		return p.Item{}, nil, errors.New("unknown project or issue")
-	}
-	unlock := s.pl(project)
-	unlock.Lock()
-	defer unlock.Unlock()
-	it, err := s.readItem(ctx, project, id)
+	it, err := s.Item(ctx, project, id)
 	if err != nil {
 		return p.Item{}, nil, err
 	}
@@ -245,11 +239,10 @@ func humanFeedback(cs []p.Comment) string {
 }
 
 func (s *Server) comments(ctx context.Context, key string) ([]p.Comment, error) {
-	j, unlock, err := s.locked(key)
+	j, err := s.current(key, false)
 	if err != nil {
 		return nil, err
 	}
-	defer unlock()
 	d, err := readDecision(ctx, j.Project, j.Issue.ID)
 	if err != nil {
 		return nil, err
