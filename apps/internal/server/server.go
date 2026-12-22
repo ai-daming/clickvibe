@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -99,7 +100,12 @@ type Server struct {
 	auditLastUnpreservedProject string
 	auditLastUnpreservedIssue   string
 	// #639 rebuildable SQLite log projection; archive -> index lock order.
-	indexMu           sync.Mutex
+	indexMu sync.Mutex
+	// Cached open handle and compiled upsert statements for the inline
+	// index write path; indexMu guards them so each audit fact does not
+	// reopen the database and re-parse its SQL.
+	logIndexDB        *sql.DB
+	logIndexStmts     *logIndexWriter
 	logSegmentDecodes atomic.Int64
 	notifyMu          sync.Mutex
 	notify            []notifySink

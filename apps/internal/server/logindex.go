@@ -128,6 +128,74 @@ func (s *Server) indexDirtyGaps(project, issue string) []logGap {
 	return gaps
 }
 
+// logIndexHandleLocked returns the cached open index handle, opening and
+// initializing the schema once per server process. The caller holds
+// indexMu. A returned handle stays owned by the server; callers must not
+// close it, and dropLogIndexLocked releases it after a failed operation
+// or an index file swap.
+func (s *Server) logIndexHandleLocked() (*sql.DB, *logIndexWriter, error) {
+	if s.logIndexDB == nil {
+		db, err := openLogIndex(s.logIndexPath(), true)
+		if err != nil {
+			return nil, nil, err
+		}
+		// One connection (MaxOpenConns(1)) serves every inline write, so
+		// the upsert statements are compiled once here; each transaction
+		// binds them through tx.Stmt instead of re-parsing the SQL.
+		selRowFP, err := db.Prepare(logSelectSeqFPSQL)
+		if err == nil {
+			selMeta, e := db.Prepare(logSelectMetaSQL)
+			if e == nil {
+				setMeta, e := db.Prepare(logSetMetaSQL)
+				if e == nil {
+					upsert, e := db.Prepare(logUpsertRowSQL)
+					if e == nil {
+						s.logIndexDB = db
+						s.logIndexStmts = &logIndexWriter{selRowFP: selRowFP, selMeta: selMeta, setMetaStmt: setMeta, upsert: upsert}
+						return db, s.logIndexStmts, nil
+					}
+					_ = setMeta.Close()
+				}
+				_ = selMeta.Close()
+			}
+			_ = selRowFP.Close()
+		}
+		// Prepared statements are an optimization; fall back to the
+		// raw per-call path when they cannot be compiled.
+		s.logIndexDB = db
+		return db, nil, nil
+	}
+	// The file can disappear out-of-band (a rebuild swap, a removed
+	// index); a cached handle would then write into an unlinked inode.
+	// One stat is far cheaper than reopening and re-parsing the schema.
+	if _, err := os.Stat(s.logIndexPath()); err != nil {
+		s.dropLogIndexLocked()
+		if os.IsNotExist(err) {
+			return nil, nil, ErrLogIndexMissing
+		}
+		return nil, nil, fmt.Errorf("%w: %s", ErrLogIndexCorrupt, Safe(err))
+	}
+	return s.logIndexDB, s.logIndexStmts, nil
+}
+
+// dropLogIndexLocked closes and forgets the cached index handle. The
+// caller holds indexMu and has already decided the handle is untrusted:
+// a failed inline write, or a rebuild that swapped the database file.
+func (s *Server) dropLogIndexLocked() {
+	if p := s.logIndexStmts; p != nil {
+		for _, st := range []*sql.Stmt{p.selRowFP, p.selMeta, p.setMetaStmt, p.upsert} {
+			if st != nil {
+				_ = st.Close()
+			}
+		}
+		s.logIndexStmts = nil
+	}
+	if s.logIndexDB != nil {
+		_ = s.logIndexDB.Close()
+		s.logIndexDB = nil
+	}
+}
+
 func logScope(project, issue string) string {
 	switch {
 	case project != "" && issue != "":
@@ -281,10 +349,79 @@ func logIndexSetMeta(tx *sql.Tx, key, val string) error {
 	return err
 }
 
+const logSelectSeqFPSQL = `SELECT seq, fingerprint FROM events WHERE project=? AND issue=? AND id=?`
+const logSelectMetaSQL = `SELECT v FROM meta WHERE k='seq'`
+const logSetMetaSQL = `INSERT INTO meta(k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`
+const logUpsertRowSQL = `
+INSERT INTO events(seq,project,issue,id,time,time_ns,time_valid,kind,agent,role,profile,session,
+ call_ids,providers,models,results,pr_ids,candidates,commits,meta,fingerprint,snippet,body_len,truncated,
+ body_sha,body_kind,segment,orig_digest,art_path,phase,reduced,source,source_file,indexed_at)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(project,issue,id) DO UPDATE SET
+ seq=events.seq, time=excluded.time, time_ns=excluded.time_ns, time_valid=excluded.time_valid,
+ kind=excluded.kind, agent=excluded.agent, role=excluded.role, profile=excluded.profile,
+ session=excluded.session, call_ids=excluded.call_ids, providers=excluded.providers,
+ models=excluded.models, results=excluded.results, pr_ids=excluded.pr_ids,
+ candidates=excluded.candidates, commits=excluded.commits, meta=excluded.meta,
+ fingerprint=excluded.fingerprint, snippet=excluded.snippet, body_len=excluded.body_len,
+ truncated=excluded.truncated, body_sha=excluded.body_sha, body_kind=excluded.body_kind,
+ segment=excluded.segment, orig_digest=excluded.orig_digest, art_path=excluded.art_path,
+ phase=excluded.phase, reduced=excluded.reduced, source=excluded.source,
+ source_file=excluded.source_file, indexed_at=excluded.indexed_at`
+
+// logIndexWriter supplies the statements of one inline upsert transaction.
+// The raw form re-parses its SQL per call (rebuild path); the prepared
+// form binds server-cached compiled statements to the transaction, so the
+// per-event write does not re-run the SQL parser for every fact.
+type logIndexWriter struct {
+	tx                                     *sql.Tx
+	selRowFP, selMeta, setMetaStmt, upsert *sql.Stmt
+}
+
+func (w logIndexWriter) row(args ...any) *sql.Row {
+	if w.selRowFP != nil {
+		return w.selRowFP.QueryRow(args...)
+	}
+	return w.tx.QueryRow(logSelectSeqFPSQL, args...)
+}
+
+func (w logIndexWriter) metaSeq() (string, error) {
+	var v string
+	var err error
+	if w.selMeta != nil {
+		err = w.selMeta.QueryRow().Scan(&v)
+	} else {
+		err = w.tx.QueryRow(logSelectMetaSQL).Scan(&v)
+	}
+	return v, err
+}
+
+func (w logIndexWriter) setMeta(key, val string) error {
+	if w.setMetaStmt != nil {
+		_, err := w.setMetaStmt.Exec(key, val)
+		return err
+	}
+	_, err := w.tx.Exec(logSetMetaSQL, key, val)
+	return err
+}
+
+func (w logIndexWriter) upsertRow(values ...any) error {
+	if w.upsert != nil {
+		_, err := w.upsert.Exec(values...)
+		return err
+	}
+	_, err := w.tx.Exec(logUpsertRowSQL, values...)
+	return err
+}
+
 func upsertLogIndexRow(tx *sql.Tx, r *logIndexRow, allocateSeq bool) error {
+	return upsertLogIndexRowWith(logIndexWriter{tx: tx}, r, allocateSeq)
+}
+
+func upsertLogIndexRowWith(w logIndexWriter, r *logIndexRow, allocateSeq bool) error {
 	existingSeq := int64(0)
 	var oldFP string
-	err := tx.QueryRow(`SELECT seq, fingerprint FROM events WHERE project=? AND issue=? AND id=?`, r.Project, r.Issue, r.ID).Scan(&existingSeq, &oldFP)
+	err := w.row(r.Project, r.Issue, r.ID).Scan(&existingSeq, &oldFP)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
@@ -295,8 +432,8 @@ func upsertLogIndexRow(tx *sql.Tx, r *logIndexRow, allocateSeq bool) error {
 		r.Seq = existingSeq
 	} else {
 		if allocateSeq {
-			var seq string
-			if err = tx.QueryRow(`SELECT v FROM meta WHERE k='seq'`).Scan(&seq); err != nil {
+			seq, err := w.metaSeq()
+			if err != nil {
 				return err
 			}
 			var n int64
@@ -305,7 +442,7 @@ func upsertLogIndexRow(tx *sql.Tx, r *logIndexRow, allocateSeq bool) error {
 			}
 			n++
 			r.Seq = n
-			if err = logIndexSetMeta(tx, "seq", fmt.Sprintf("%d", n)); err != nil {
+			if err = w.setMeta("seq", fmt.Sprintf("%d", n)); err != nil {
 				return err
 			}
 		}
@@ -322,22 +459,7 @@ func upsertLogIndexRow(tx *sql.Tx, r *logIndexRow, allocateSeq bool) error {
 	if r.Truncated {
 		trunc = 1
 	}
-	_, err = tx.Exec(`
-INSERT INTO events(seq,project,issue,id,time,time_ns,time_valid,kind,agent,role,profile,session,
- call_ids,providers,models,results,pr_ids,candidates,commits,meta,fingerprint,snippet,body_len,truncated,
- body_sha,body_kind,segment,orig_digest,art_path,phase,reduced,source,source_file,indexed_at)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-ON CONFLICT(project,issue,id) DO UPDATE SET
- seq=events.seq, time=excluded.time, time_ns=excluded.time_ns, time_valid=excluded.time_valid,
- kind=excluded.kind, agent=excluded.agent, role=excluded.role, profile=excluded.profile,
- session=excluded.session, call_ids=excluded.call_ids, providers=excluded.providers,
- models=excluded.models, results=excluded.results, pr_ids=excluded.pr_ids,
- candidates=excluded.candidates, commits=excluded.commits, meta=excluded.meta,
- fingerprint=excluded.fingerprint, snippet=excluded.snippet, body_len=excluded.body_len,
- truncated=excluded.truncated, body_sha=excluded.body_sha, body_kind=excluded.body_kind,
- segment=excluded.segment, orig_digest=excluded.orig_digest, art_path=excluded.art_path,
- phase=excluded.phase, reduced=excluded.reduced, source=excluded.source,
- source_file=excluded.source_file, indexed_at=excluded.indexed_at`,
+	err = w.upsertRow(
 		r.Seq, r.Project, r.Issue, r.ID, r.Time, r.TimeNS, valid, r.Kind, r.Agent, r.Role,
 		r.Profile, r.Session, r.CallIDs, r.Providers, r.Models, r.Results, r.PRIDs,
 		r.Candidates, r.Commits, r.Meta, r.Fingerprint, r.Snippet, r.BodyLen, trunc,
@@ -346,7 +468,7 @@ ON CONFLICT(project,issue,id) DO UPDATE SET
 	if err != nil {
 		return err
 	}
-	return logIndexSetMeta(tx, "indexed_at", r.IndexedAt)
+	return w.setMeta("indexed_at", r.IndexedAt)
 }
 
 // indexOnlineEvent records a newly durable online/audit event. It is
@@ -365,24 +487,30 @@ func (s *Server) indexOnlineEvent(e p.Event, source, sourceFile string) {
 			s.markLogIndexDirty("", "", errors.New("历史日志尚未回填索引"))
 		}
 	}
-	db, err := openLogIndex(path, true)
+	db, prepared, err := s.logIndexHandleLocked()
 	if err != nil {
 		s.markLogIndexDirty(e.Project, e.Issue, err)
 		return
 	}
-	defer db.Close()
 	tx, err := db.Begin()
 	if err != nil {
+		s.dropLogIndexLocked()
 		s.markLogIndexDirty(e.Project, e.Issue, err)
 		return
 	}
 	defer tx.Rollback()
 	row := s.logRowFromEvent(e, source, sourceFile, "inline", "", "online", false)
-	if err = upsertLogIndexRow(tx, &row, true); err != nil {
+	w := logIndexWriter{tx: tx}
+	if prepared != nil {
+		w.selRowFP, w.selMeta, w.setMetaStmt, w.upsert = tx.Stmt(prepared.selRowFP), tx.Stmt(prepared.selMeta), tx.Stmt(prepared.setMetaStmt), tx.Stmt(prepared.upsert)
+	}
+	if err = upsertLogIndexRowWith(w, &row, true); err != nil {
+		s.dropLogIndexLocked()
 		s.markLogIndexDirty(e.Project, e.Issue, err)
 		return
 	}
 	if err = tx.Commit(); err != nil {
+		s.dropLogIndexLocked()
 		s.markLogIndexDirty(e.Project, e.Issue, err)
 	}
 }
