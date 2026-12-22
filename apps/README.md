@@ -184,6 +184,42 @@ pending 事件改由共享原子写入机制落盘：因 pending 长期保留的
 - GitSocial 在项目仓库中写入 Issue 与 PR。Git 下的 `refs/clickvibe/decisions/*` 保存少量控制决定和待核实操作。GitSocial 的 SQLite 索引位于 Server 侧，可以重建。迁机时保存整个项目仓库（含本地引用）和 Server 数据目录。普通 clone 不保证包含这些引用。每个仓库只启用一个 Server 写入者。遇到不确定写入先查项目事实，恢复操作不会盲目重发。
 - 旧版和独立版可分项目试运行。切换前先核实进行中的单、停止原项目的写入者。回退时停止新领取、等团队交回再停止 Server，核实项目上的分支和记录后恢复旧入口。无自动迁移、覆盖或删除旧数据。
 
+### 独立备份、恢复核验与低频归档转存
+
+同机留存不能覆盖整机丢失。`clickvibe-backup` 把一份 Server 安装完整备份到运维自行指定的文件系统目的地（任何可写目录，包括独立挂载的存储路径），归档转存把低频访问的工单归档分段转存到另一处显式授权的目的地。两者相互独立：只把文件挪走不算备份，只有经独立空环境恢复核验的备份副本才允许作为释放本地冗余副本的依据。
+
+**每日增量备份**。备份是离线操作，不联系任何 Server 进程：先停止 Server 与 Runner（核对 `data_dir/leases` 已无活动租约），再执行：
+
+```
+clickvibe-backup backup -config server.json -dest /mnt/backup/clickvibe
+```
+
+目的地是内容寻址对象库（`objects/<xx>/<sha256>`）加逐次原子清单（`manifests/manifest-<id>.json`，含 `parent` 血缘与每次的覆盖统计）。首次备份写入全部对象；之后每天重复同一命令，只有新增或变更的文件产生新对象，其余与既有清单共享。覆盖范围是 Server 数据目录、各项目仓库（含 `.git`，`refs/clickvibe/decisions/*` 随仓库逐文件带走）与 `config/server.json`；只有可重建的 SQLite 日志索引（`data_dir/index/`）被排除，由 Server 正常启动时重建。备份拒绝在仍有活动租约文件时运行并点名这些文件，`-allow-active` 是显式覆盖（会产生撕裂快照）。中断的运行不留下新清单，重跑续用已校验对象；源目录永不写入，符号链接与非普通文件直接拒绝。传输中断重跑不会重复归档，重试不产生重复记录。
+
+用 `status` 查看最后成功时间与未备份区间：
+
+```
+clickvibe-backup status -dest /mnt/backup/clickvibe -config server.json
+```
+
+报告各次备份的时间、标识、覆盖统计与去重后的对象总量；带 `-config` 时额外列出相对最新清单的新增、变更与删除（未备份区间及实际字节），默认逐文件哈希精确判定，`-size-only` 按大小近似加速；`-json` 输出机器可读结果。`verify -dest` 重新哈希全部对象，损坏时非零退出并列表。
+
+**定期独立恢复抽样**。选定一个较早的清单，恢复到独立空目录：
+
+```
+clickvibe-backup restore -dest /mnt/backup/clickvibe -manifest <ID> -into /srv/restore-check
+```
+
+恢复前先逐对象预校验，全部通过后才写目标；拒绝非空目标（除非显式 `-overwrite`），拒绝与记录的任何源路径重叠的目标。恢复出完整 `data/`、`project/<name>/`（整仓 `.git`，建议对恢复出的仓库跑 `git fsck`）与 `config/server.json`。恢复本身不重放任何业务写入：独立环境启动 Server 后日志索引自动重建，工单事件、归档与成果原件、成员关联、人工决定与材料摘要即可按原有只读接口核对，私有可见范围不变。
+
+建议周期：每日一次增量 `backup`，定期（例如每周或每月）用旧清单做一次 `restore` 抽样核对。`mark -dest … -data-dir … -proof-into …` 在 `verify` 之后追加一次完整隔离恢复核验，并把 `{version, backup_dest, manifest, verified_at, ok, source_data_dir}` 写入 `<data_dir>/tier/backup-proof.json`——这是转存释放门禁消费的备份凭证。
+
+**低频归档转存**。归档正文分段默认永久留在本地。设置 Server 环境变量 `CV_TIER_DEST`（授权挂载文件系统上的绝对目录）后，经控制台基本认证调用 `POST /api/tier` 触发转存：`{"op":"offload"}` 全量增量转存（可带 `project`/`issue` 只转一单），`{"op":"retrieve","project":…,"issue":…,"file":…}` 按需取回。已核验的副本跳过、中断留下的暂存文件由下一轮替换，失败轮次保留来源、不改目录头与登记状态。取回核验目的地摘要后经与归档相同的暂存改名路径还原；本地缺失已转存分段时，查询、搜索、索引重建等全部读路径按原标识自动按需取回，操作者无感知。`GET /api/tier` 查看容量、已转存/已释放字节、最近操作与失败原因。
+
+**释放本地冗余副本**。仅当同时满足：设置 `CV_TIER_RELEASE=1`（依赖 `CV_TIER_DEST`）、存在经独立核验的备份凭证（`backup-proof.json`，且备份目的地与转存目的地不同）、凭证绑定本 `data_dir` 与确切清单、待释放分段的现行字节被该清单覆盖且对应对象在备份目的地现地重新校验通过——才执行 `POST /api/tier` `{"op":"release","project":…,"issue":…}`，删除的只是登记为已转存的本地分段文件。任一条件存疑即关闭失败（HTTP 422 或状态中的固定原因，如 `tier_release_disabled`、`independent_backup_unverified`、`backup_destination_is_tier_destination`、`proof_source_data_dir_mismatch`、`tier_digest_mismatch` 等），本地原件原样保留。没有已授权目的地时不做任何外移，只保留本地留存与容量提醒；唯一备份副本永不作为可回收缓存。
+
+**测试覆盖与真实异机启用的边界**。上述增量、断点恢复、独立恢复与转存取回均在隔离目的地验证过；指向真实异机存储（另一台机器、云挂载等）的启用是运维动作，程序不区分目的地来源，也不替运维验证远端可达性、带宽或留存策略——首次接入真实目的地时，请自行完成一次全量 `verify` 与一次 `restore` 抽样后再依赖它。
+
 ## 验收目标
 
 [独立版验收重点](../docs/design/standalone.md#验收重点)列出从需求讨论到合入、异常恢复和记录查询的预期结果。[CI 工作流](../.github/workflows/ci.yml)列出自动检查的范围。
