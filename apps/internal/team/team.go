@@ -39,6 +39,7 @@ const (
 var modelLogChunk = 8 << 20
 
 type msg struct {
+	item string // Team-assigned dispatch identity, never supplied by the model
 	From string `json:"from"`
 	Text string `json:"text"`
 }
@@ -72,6 +73,7 @@ type reviewInvite struct {
 }
 
 type operation struct {
+	read        []msg        // Inputs seen during an unfinished worker delegation.
 	Action      string       `json:"-"`
 	Assignments []assignment `json:"assignments"`
 	Spec        string       `json:"spec"`
@@ -128,9 +130,10 @@ type member struct {
 	deleg           int               // this member's delegation round within the run, 1-based; 0 = no delegation (Lead, reviewers)
 	archived        map[string]string // last published digest by shared filename
 	argv            []string
-	prof            *specialist // professional definition snapshot bound at creation
-	stopped         bool        // withdrawn by the Lead; its inbox is closed
-	running         bool        // inside a formal model session, past the capacity wait
+	prof            *specialist     // professional definition snapshot bound at creation
+	stopped         bool            // withdrawn by the Lead; its inbox is closed
+	mbActive        *sessionMailbox // live session's claim window; set/cleared under mu (#735)
+	running         bool            // inside a formal model session, past the capacity wait
 	wt              string
 	start           string // real base of the member's worktree
 	hist            []string
@@ -600,6 +603,10 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 					member.stop = nil
 				}
 				member.stopped = true
+				// The live claim window closes with the member: a revived
+				// session binds its own, so a stopped session's late receipts
+				// never move delivery progress (#735).
+				member.mbActive = nil
 				// Withdraw any pending result, with or without commits.
 				delete(t.res, out.To)
 				// Drop undelivered messages too: the inbox is closed from here
@@ -1333,8 +1340,22 @@ func (t *team) runWorker(ctx context.Context, a assignment, m *member, base stri
 		}
 		t.finishWorker(ctx, res)
 	}()
+	// Deliver the initial assignment once, ahead of messages received while
+	// waiting for a slot. Keep read context local to this delegation, so
+	// rotating chat history loses no direction and never wakes a member.
+	inputs := []msg{{From: "lead", Text: a.Task, item: a.item}}
+	var previous []msg
 	for {
-		out, err := t.call(ctx, m, t.drain(m.id), a.Task, "", false)
+		task := ""
+		if len(previous) > 0 {
+			task = previous[0].Text
+			if len(previous) > 1 {
+				task += "\n\nEarlier messages in this delegation (already read):\n" + renderInbox(previous[1:])
+			}
+		}
+		out, err := t.call(ctx, m, append(inputs, t.drain(m.id)...), task, "", false)
+		inputs = nil
+		previous = append(previous, out.read...)
 		if err != nil {
 			// t.call already fired the shared wait decision for a typed
 			// transient cause; the failure is recorded for the Lead like any
@@ -1598,6 +1619,14 @@ func (t *team) queueMessage(ctx context.Context, from, to, text string) error {
 		return stoppedMemberMsg(to)
 	}
 	t.inbox[to] = append(t.inbox[to], msg{From: from, Text: text})
+	// A direct message may reach the member's live session mid-round; signal
+	// its mailbox so a waiting native adapter can claim it. System notes
+	// never wake anyone.
+	if from != "system" {
+		if mm := t.members[to]; mm != nil && mm.mbActive != nil {
+			mm.mbActive.ping()
+		}
+	}
 	t.mu.Unlock()
 	// The event is logged only after the message actually queued: a refused
 	// send must not read back as a delivered message. logf takes the mutex
@@ -1662,7 +1691,7 @@ func presentableCIDiagnosis(hand *protocol.Handoff) *protocol.CIDiagnosis {
 	return hand.CI
 }
 
-func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand string, reply bool) (operation, error) {
+func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand string, reply bool) (op operation, err error) {
 	t.mu.Lock()
 	base, target, spec, superseded, fb := t.base, t.job.Base, t.spec, t.priorSpec, t.job.Feedback
 	iss := t.job.Issue
@@ -1700,6 +1729,20 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		roles[id] = r
 	}
 	t.mu.Unlock()
+	// The initial inbox left the team inbox with this call. A round that
+	// failed without landing a delegation covered nothing, so its messages
+	// go back to the front, in order, for the caller's next round — unless
+	// the member was stopped, whose inbox is closed (#735).
+	defer func() {
+		if err == nil || op.Action != "" {
+			return
+		}
+		t.mu.Lock()
+		if !m.stopped {
+			t.inbox[m.id] = append(inbox, t.inbox[m.id]...)
+		}
+		t.mu.Unlock()
+	}()
 
 	role := memberInstructions(t, m)
 	if reply {
@@ -1713,6 +1756,13 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	var b strings.Builder
 	fmt.Fprintf(&b, "Agent: %s\n\n", m.id)
 	fmt.Fprintf(&b, "# Role\n\nYou are the %s.\n\n%s\n", m.role, role)
+	// The initial dispatch is the first inbox entry but appears only in
+	// the task section of the prompt, not twice in the same request.
+	shown := inbox
+	if m.role == "worker" && !reply && task == "" && len(inbox) > 0 && inbox[0].item != "" {
+		task = inbox[0].Text
+		shown = inbox[1:]
+	}
 	if task != "" {
 		fmt.Fprintf(&b, "\n# Task\n\n%s\n", task)
 	}
@@ -1884,9 +1934,9 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	// sees the whole round input — the inbox, the candidate diff and the
 	// reviewer context — and not just the part composed before history.
 	var tail strings.Builder
-	if len(inbox) > 0 {
+	if len(shown) > 0 {
 		fmt.Fprintf(&tail, "\n# Inbox\n\n")
-		for _, msg := range inbox {
+		for _, msg := range shown {
 			fmt.Fprintf(&tail, "- From %s: %s\n", msg.From, msg.Text)
 		}
 	}
@@ -1939,17 +1989,6 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	// anything that is not valid UTF-8: sanitizing here is the last line of
 	// defense after per-message truncation and external-output cleanup.
 	in := sanitizeUTF8(b.String())
-	// model_in is logged before the call, full contents, never truncated.
-	for _, v := range inbox {
-		if v.From != "system" {
-			if err := t.logf(ctx, m.id, m.role, "received", v.From, v.Text); err != nil {
-				return operation{}, err
-			}
-		}
-	}
-	if err := t.logModel(ctx, m.id, m.role, "model_in", in); err != nil {
-		return operation{}, err
-	}
 	timeout := defTimeout
 	if t.models.TimeoutSeconds > 0 {
 		timeout = time.Duration(t.models.TimeoutSeconds) * time.Second
@@ -2004,12 +2043,26 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	var lastErr error
 	var waitableErr error
 	for i, candArgv := range ready {
+		// Every attempt enters with a fresh team inbox: the previous failed
+		// attempt's read and unconfirmed claims, and anything queued since,
+		// are back in order, so they travel in this attempt's actual input
+		// and never through two delivery paths (#735).
+		if fresh := t.drain(m.id); len(fresh) != 0 {
+			inbox = append(inbox, fresh...)
+			in += "\n# Additional inbox\n" + sanitizeUTF8(renderInbox(fresh))
+		}
+		// model_in is logged before the attempt is even spawned, full
+		// contents, never truncated — so a failed launch never leaves the
+		// actual prompt off the record (#735).
+		if logErr := t.logModel(ctx, m.id, m.role, "model_in", in); logErr != nil {
+			return operation{}, logErr
+		}
 		cctx, cancel := context.WithTimeout(ctx, timeout)
 		session := newSession(cctx, t, m, reply)
 		session.attempt = i + 1
+		session.initial = append([]msg(nil), inbox...) // received-logged at actual CLI start
 		// The tick snapshot samples this live round under mu, and the size of
 		// the prompt it actually runs with is the member's context occupancy.
-		// The clear runs on every attempt so no finished round ever reads as live.
 		t.mu.Lock()
 		m.contextBytes, m.sessStart, m.prog = len(in), time.Now(), session.prog
 		t.mu.Unlock()
@@ -2020,6 +2073,19 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		// progress and is never interrupted.
 		stopWatch := t.watchRound(cctx, cancel, session.prog)
 		out, stdout, err := session.run(candArgv, m.wt, in)
+		// The session's mailbox closes with the run itself: on failure its
+		// read claims return to the inbox front, in order, before anything
+		// else inspects the round (#735).
+		read := session.finishInput(err != nil)
+		if err == nil && m.role == "worker" && !reply && out.Action == "" {
+			for _, batch := range [][]msg{inbox, read} {
+				for _, v := range batch {
+					if v.From != "system" {
+						out.read = append(out.read, v)
+					}
+				}
+			}
+		}
 		watchCause := stopWatch()
 		t.mu.Lock()
 		m.sessStart, m.prog = time.Time{}, nil
