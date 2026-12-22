@@ -44,32 +44,28 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/backup"
 	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
 
 const (
-	tierDir                     = "tier"
-	tierCatalogFile             = "catalog.json"
-	tierProofFile               = "backup-proof.json"
-	tierStageSuffix             = ".new"
-	tierStateOffloaded          = "offloaded"
-	tierStateReleased           = "released"
-	tierDestTemp                = ".tier-tmp"
-	reasonDestUnset             = "tier_destination_unset"
-	reasonDestUnusable          = "tier_destination_unusable"
-	reasonCopyFailed            = "tier_copy_failed"
-	reasonDigestMismatch        = "tier_digest_mismatch"
-	reasonCatalogFailed         = "tier_catalog_failed"
-	reasonNotOffloaded          = "tier_not_offloaded"
-	reasonDestMissing           = "tier_dest_copy_missing"
-	reasonReleaseOff            = "tier_release_disabled"
-	reasonProofSourceMismatch   = "proof_source_data_dir_mismatch"
-	reasonProofManifestMissing  = "proof_manifest_missing"
-	reasonProofDigestMismatch   = "proof_manifest_digest_mismatch"
-	reasonProofSegmentUncovered = "proof_segment_not_in_manifest"
-	reasonProofObjectUnverified = "proof_object_unverified"
-	reasonBackupUnverified      = "independent_backup_unverified"
-	reasonSameDest              = "backup_destination_is_tier_destination"
+	tierDir                = "tier"
+	tierCatalogFile        = "catalog.json"
+	tierStageSuffix        = ".new"
+	tierStateOffloaded     = "offloaded"
+	tierStateReleased      = "released"
+	tierDestTemp           = ".tier-tmp"
+	reasonDestUnset        = "tier_destination_unset"
+	reasonDestUnusable     = "tier_destination_unusable"
+	reasonCopyFailed       = "tier_copy_failed"
+	reasonDigestMismatch   = "tier_digest_mismatch"
+	reasonCatalogFailed    = "tier_catalog_failed"
+	reasonNotOffloaded     = "tier_not_offloaded"
+	reasonDestMissing      = "tier_dest_copy_missing"
+	reasonReleaseOff       = "tier_release_disabled"
+	reasonBackupUnverified = "independent_backup_unverified"
+	reasonNotIndependent   = "backup_destination_not_independent"
+	reasonProofMismatch    = "independent_backup_proof_mismatch"
 )
 
 // fixedErr builds an error carrying a fixed, reportable reason plus the
@@ -104,30 +100,10 @@ type tierCatalog struct {
 	LastErrorAt time.Time   `json:"last_error_at,omitempty"`
 }
 
-// tierBackupProof is the marker the independent backup tool writes after
-// a manifest has been verified and test-restored into an isolated
-// directory. It binds the proof to one data_dir and one exact manifest
-// (by the manifest file's own digest); the Server only reads it — a
-// missing, malformed or ambiguous marker fails every release attempt
-// closed.
-type tierBackupProof struct {
-	Version               int       `json:"version"`
-	OK                    bool      `json:"ok"`
-	BackupDest            string    `json:"backup_dest"`
-	Manifest              string    `json:"manifest"`
-	VerifiedAt            time.Time `json:"verified_at"`
-	SourceDataDir         string    `json:"source_data_dir"`
-	ManifestEntriesSHA256 string    `json:"manifest_entries_sha256"`
-}
-
-// tierManifestEntry is one covered file of the backup manifest. Digest
-// is over the file's own bytes as captured, path-independent for the
-// per-segment binding check.
-type tierManifestEntry struct {
-	Path   string `json:"path"`
-	Digest string `json:"digest"`
-	Size   int64  `json:"size"`
-}
+// tierBackupProof is gone: the marker format and its release-time
+// verification are owned by internal/backup (backup.Proof,
+// backup.ReadProof, backup.VerifyReleaseProof); the Server only calls
+// them. Segment identity, digest and size come from the tier catalog.
 
 // TierStatus is the operator-visible state: capacity, what has been
 // offloaded and released, the last operation and failure, and the
@@ -165,7 +141,7 @@ func (s *Server) tierCatalogPath() string {
 	return filepath.Join(s.tierDirPath(), tierCatalogFile)
 }
 func (s *Server) tierProofPath() string {
-	return filepath.Join(s.tierDirPath(), tierProofFile)
+	return filepath.Join(s.root, filepath.FromSlash(backup.ProofMarkerName))
 }
 
 // TierSetDestination configures the authorized offload destination. It
@@ -457,99 +433,75 @@ func (s *Server) tierRetrieveLocked(project, issue, file string) (int64, error) 
 }
 
 // TierReleaseIssue releases the local copies of this issue's offloaded
-// segments. The proof is per-segment bound: the marker must name this
-// data_dir and one exact manifest (matched by the manifest file's own
-// digest); every segment to release must be covered by that manifest by
-// its current actual bytes, and the corresponding content-addressed
-// object must re-verify live before the local copy may go. Any miss
-// fails closed with the local original untouched.
+// segments. The gate is the backup package's shared implementation, not
+// a server-side re-derivation: the proof marker must be bound to this
+// exact data_dir (backup.ReadProof), the backup destination must be
+// provably independent of the tier destination (backup.CheckIndependent:
+// disjoint paths on different filesystem devices, undeterminable means
+// no), every pending-release segment must still be covered by the
+// marked manifest by its current bytes with its object restorable live
+// (backup.VerifyReleaseProof), and each tier destination copy must
+// re-verify. Any miss fails closed with the local original untouched.
 func (s *Server) TierReleaseIssue(project, issue string) (TierStatus, error) {
 	s.tierMu.Lock()
 	defer s.tierMu.Unlock()
+	fail := func(err error) (TierStatus, error) {
+		if c, err2 := s.tierState(); err2 == nil {
+			s.tierRecordErrLocked(&c, err)
+		}
+		return s.statusLocked(), err
+	}
 	if !s.tierRelease {
-		err := fixedErr(reasonReleaseOff, "tier: local release is not enabled")
-		if c, err2 := s.tierState(); err2 == nil {
-			s.tierRecordErrLocked(&c, err)
-		}
-		return s.statusLocked(), err
-	}
-	proof, err := readTierProof(s.tierProofPath())
-	if err != nil {
-		err := fixedErr(reasonBackupUnverified, "tier: %v", err)
-		if c, err2 := s.tierState(); err2 == nil {
-			s.tierRecordErrLocked(&c, err)
-		}
-		return s.statusLocked(), err
-	}
-	if filepath.Clean(proof.BackupDest) == s.tierDest {
-		err := fixedErr(reasonSameDest, "tier: backup destination equals the tier destination")
-		if c, err2 := s.tierState(); err2 == nil {
-			s.tierRecordErrLocked(&c, err)
-		}
-		return s.statusLocked(), err
-	}
-	if proof.SourceDataDir == "" || filepath.Clean(proof.SourceDataDir) != filepath.Clean(s.root) {
-		err := fixedErr(reasonProofSourceMismatch, "tier: proof names data_dir %q, not this one", proof.SourceDataDir)
-		if c, err2 := s.tierState(); err2 == nil {
-			s.tierRecordErrLocked(&c, err)
-		}
-		return s.statusLocked(), err
-	}
-	entries, err := readTierManifest(filepath.Join(proof.BackupDest, "manifests", proof.Manifest+".json"), proof.ManifestEntriesSHA256)
-	if err != nil {
-		reason := reasonProofManifestMissing
-		if errors.Is(err, errTierManifestDigest) {
-			reason = reasonProofDigestMismatch
-		}
-		err := fixedErr(reason, "tier: %v", err)
-		if c, err2 := s.tierState(); err2 == nil {
-			s.tierRecordErrLocked(&c, err)
-		}
-		return s.statusLocked(), err
-	}
-	covered := map[string]bool{}
-	for _, m := range entries {
-		covered[m.Digest] = true
+		return fail(fixedErr(reasonReleaseOff, "tier: local release is not enabled"))
 	}
 	c, err := s.tierState()
 	if err != nil {
 		return s.statusLocked(), err
 	}
-	var freed int64
+	proof, err := backup.ReadProof(s.root)
+	if err != nil {
+		return fail(fixedErr(reasonBackupUnverified, "tier: %v", err))
+	}
+	if s.tierDest == "" {
+		return fail(fixedErr(reasonDestUnset, "tier: destination is not configured"))
+	}
+	if err := backup.CheckIndependent(proof.BackupDest, s.tierDest); err != nil {
+		return fail(fixedErr(reasonNotIndependent, "tier: %v", err))
+	}
+	var wants []backup.SegmentWant
+	var pending []int
 	for i := range c.Entries {
 		e := &c.Entries[i]
 		if e.Project != project || e.Issue != issue || e.State != tierStateOffloaded {
 			continue
 		}
-		if err := verifyTierCopy(e.Dest, e.SHA256, e.Size); err != nil {
-			err := fixedErr(reasonDigestMismatch, "tier: %s: %v", e.File, err)
-			s.tierRecordErrLocked(&c, err)
-			return s.statusLocked(), err
-		}
-		// Per-segment binding: the segment's current actual bytes must be
-		// covered by the proven manifest, and its object must re-verify
-		// live in the backup destination before the local copy is released.
+		pending = append(pending, i)
+		wants = append(wants, backup.SegmentWant{Path: e.Key, Digest: e.SHA256, Size: e.Size})
+	}
+	if len(pending) == 0 {
+		// Nothing pending: a repeat release is a no-op, never a new record.
+		return s.statusLocked(), nil
+	}
+	if err := backup.VerifyReleaseProof(proof.BackupDest, s.root, wants); err != nil {
+		return fail(fixedErr(reasonProofMismatch, "tier: %v", err))
+	}
+	var freed int64
+	for _, i := range pending {
+		e := &c.Entries[i]
+		// The bytes on disk must still be the ones every later check
+		// vouches for: a segment rewritten after the backup is not covered
+		// by any proof and is never released.
 		local := filepath.Join(s.segDir(project, issue), e.File)
-		localDigest, lerr := fileDigest(local)
-		if lerr != nil {
-			err := fixedErr(reasonProofSegmentUncovered, "tier: %s: %v", e.File, lerr)
-			s.tierRecordErrLocked(&c, err)
-			return s.statusLocked(), err
+		if ld, lerr := fileDigest(local); lerr != nil {
+			return fail(fixedErr(reasonDigestMismatch, "tier: %s: %v", e.File, lerr))
+		} else if ld != e.SHA256 {
+			return fail(fixedErr(reasonDigestMismatch, "tier: segment %s bytes do not match the catalog and no proof covers them", e.File))
 		}
-		if !covered[localDigest] {
-			err := fixedErr(reasonProofSegmentUncovered, "tier: segment %s bytes are not covered by the proven manifest", e.File)
-			s.tierRecordErrLocked(&c, err)
-			return s.statusLocked(), err
-		}
-		if err := verifyTierObject(proof.BackupDest, localDigest); err != nil {
-			err := fixedErr(reasonProofObjectUnverified, "tier: %s: %v", e.File, err)
-			s.tierRecordErrLocked(&c, err)
-			return s.statusLocked(), err
+		if err := verifyTierCopy(e.Dest, e.SHA256, e.Size); err != nil {
+			return fail(fixedErr(reasonDigestMismatch, "tier: %s: %v", e.File, err))
 		}
 		if err := os.Remove(local); err != nil && !os.IsNotExist(err) {
-			err := fixedErr(reasonCopyFailed, "tier: remove local %s: %v", e.File, err)
-			s.tierRecordErrLocked(&c, err)
-			return s.statusLocked(), err
+			return fail(fixedErr(reasonCopyFailed, "tier: remove local %s: %v", e.File, err))
 		}
 		e.State = tierStateReleased
 		e.ReleasedAt = s.now().UTC()
@@ -560,6 +512,20 @@ func (s *Server) TierReleaseIssue(project, issue string) (TierStatus, error) {
 	}
 	s.lastOpLocked("release", freed)
 	return s.statusLocked(), nil
+}
+
+// fileDigest digests one file's bytes.
+func fileDigest(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // verifyTierCopy re-verifies a destination copy end to end before the
@@ -582,81 +548,6 @@ func verifyTierCopy(dest, want string, size int64) error {
 		return fmt.Errorf("destination copy is %d bytes, catalog records %d", n, size)
 	}
 	return nil
-}
-
-// fileDigest digests one file's bytes.
-func fileDigest(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-// errTierManifestDigest marks a manifest whose bytes do not match the
-// digest recorded in the proof.
-var errTierManifestDigest = errors.New("manifest digest does not match the proof")
-
-// readTierManifest loads the proven manifest and checks the manifest
-// file's own bytes against the digest recorded in the proof: a swapped
-// or edited manifest cannot pass.
-func readTierManifest(path, want string) ([]tierManifestEntry, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("manifest: %w", err)
-	}
-	if got := hex.EncodeToString(sha256Sum(b)); got != want {
-		return nil, fmt.Errorf("%w: manifest digest %s, proof records %s", errTierManifestDigest, got, want)
-	}
-	var m struct {
-		Entries []tierManifestEntry `json:"entries"`
-	}
-	if err := json.Unmarshal(b, &m); err != nil {
-		return nil, fmt.Errorf("manifest corrupt: %w", err)
-	}
-	return m.Entries, nil
-}
-
-// verifyTierObject re-verifies the content-addressed object live in the
-// backup destination.
-func verifyTierObject(backupDest, digest string) error {
-	if len(digest) < 2 {
-		return errors.New("object digest too short")
-	}
-	obj := filepath.Join(backupDest, "objects", digest[:2], digest)
-	got, err := fileDigest(obj)
-	if err != nil {
-		return fmt.Errorf("object: %w", err)
-	}
-	if got != digest {
-		return fmt.Errorf("object digest %s does not match its address %s", got, digest)
-	}
-	return nil
-}
-
-func sha256Sum(b []byte) []byte {
-	sum := sha256.Sum256(b)
-	return sum[:]
-}
-
-func readTierProof(path string) (tierBackupProof, error) {
-	var p tierBackupProof
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return p, fmt.Errorf("independent backup proof: %w", err)
-	}
-	if err := json.Unmarshal(b, &p); err != nil {
-		return p, fmt.Errorf("independent backup proof corrupt: %w", err)
-	}
-	if !p.OK || p.BackupDest == "" || p.Manifest == "" || p.ManifestEntriesSHA256 == "" || p.SourceDataDir == "" {
-		return p, errors.New("independent backup proof is incomplete")
-	}
-	return p, nil
 }
 
 // TierStatus reports the operator-visible tiering state. Local retention
@@ -690,9 +581,12 @@ func (s *Server) statusLocked() TierStatus {
 			st.LastErrorAt = c.LastErrorAt.Format(time.RFC3339)
 		}
 	}
-	if proof, err := readTierProof(s.tierProofPath()); err == nil {
+	if proof, err := backup.ReadProof(s.root); err == nil {
 		st.BackupDest, st.BackupManifest, st.BackupVerified = proof.BackupDest, proof.Manifest, true
-		st.BackupVerifiedAt = proof.VerifiedAt.UTC().Format(time.RFC3339)
+		at, perr := time.Parse(time.RFC3339, proof.VerifiedAt)
+		if perr == nil {
+			st.BackupVerifiedAt = at.UTC().Format(time.RFC3339)
+		}
 	}
 	if s.tierDest != "" {
 		st.CapacityBytes, st.FreeBytes = statCapacity(s.tierDest)

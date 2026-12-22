@@ -9,12 +9,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/backup"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -22,6 +25,14 @@ import (
 // the compressed archive with segments, and returns the server plus the
 // segment file names.
 func tierPack(t *testing.T) (*Server, []string, map[string]string) {
+	s, _, _, names, digests := tierPackFull(t)
+	return s, names, digests
+}
+
+// tierPackFull is tierPack with the fixture host and the claim key, for
+// tests that need a host-backed Server on the restored tree or must
+// derive archived event identities.
+func tierPackFull(t *testing.T) (*Server, *fixture, string, []string, map[string]string) {
 	t.Helper()
 	oldMax := segMaxOriginal
 	segMaxOriginal = 1 << 20
@@ -51,55 +62,86 @@ func tierPack(t *testing.T) (*Server, []string, map[string]string) {
 	for _, seg := range a.Segments {
 		names = append(names, seg.File)
 	}
-	return s, names, map[string]string{"t1": d1, "t2": d2}
+	return s, f, j.Claim, names, map[string]string{"t1": d1, "t2": d2}
 }
 
+// tierDev returns the st_dev of a path, or 0 when unknown.
+func tierDev(path string) uint64 {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	if s, ok := info.Sys().(*syscall.Stat_t); ok {
+		return uint64(s.Dev)
+	}
+	return 0
+}
+
+// tierCrossRoot creates a directory on a filesystem different from the
+// default temp dir, standing in for an independently provisioned mount.
+// CheckIndependent rejects two destinations on one device, so any test
+// that exercises the release gate's success or coverage paths needs a
+// genuinely cross-device pair; without one the test skips rather than
+// pretending the gate passed. The directory is removed at cleanup.
+func tierCrossRoot(t *testing.T, name string) string {
+	t.Helper()
+	base := tierDev(t.TempDir())
+	for _, c := range []string{"/dev/shm", "/tmp", "/var/tmp"} {
+		if tierDev(c) == 0 || tierDev(c) == base {
+			continue
+		}
+		d := filepath.Join(c, fmt.Sprintf("clickvibe-tier-%d-%s", os.Getpid(), name))
+		os.RemoveAll(d)
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			continue
+		}
+		t.Cleanup(func() { os.RemoveAll(d) })
+		return d
+	}
+	t.Skipf("no cross-device directory available next to %s; release-gate paths need one", name)
+	return ""
+}
+
+// tierWriteProof builds a real independent backup of the server data
+// directory in dest (which must be cross-device from the tier
+// destination) and writes the verified proof marker through the backup
+// package: exactly what an operator's backup run produces.
 func tierWriteProof(t *testing.T, s *Server, dest string) {
 	t.Helper()
-	if err := os.MkdirAll(s.tierDirPath(), 0o700); err != nil {
+	work := t.TempDir()
+	cfg := filepath.Join(work, "server.json")
+	if err := os.WriteFile(cfg, []byte(fmt.Sprintf(`{"data_dir":%q,"projects":[]}`, s.root)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// Build a manifest covering every local segment by its current bytes,
-	// and the content-addressed objects the gate re-verifies live.
-	segDir := s.segDir("demo", "opaque")
-	ents, err := os.ReadDir(segDir)
+	if _, err := backup.Run(dest, cfg, backup.RunOptions{Now: func() time.Time { return s.now().UTC() }}); err != nil {
+		t.Fatalf("backup.Run: %v", err)
+	}
+	if _, err := backup.MarkVerified(dest, "latest", s.root, filepath.Join(work, "proof-restore"), s.now()); err != nil {
+		t.Fatalf("backup.MarkVerified: %v", err)
+	}
+}
+
+// writeRawProof writes a marker directly, without a manifest behind it:
+// enough to exercise the gates that run before manifest coverage.
+func writeRawProof(t *testing.T, s *Server, dest, source string) {
+	t.Helper()
+	if err := backup.WriteProof(source, &backup.Proof{
+		Version: 1, OK: true, BackupDest: dest, Manifest: "manifest-x",
+		VerifiedAt: s.now().UTC().Format(time.RFC3339), SourceDataDir: source,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// tamperSource rewrites the marker's bound source after a real proof.
+func tamperSource(t *testing.T, s *Server, source string) {
+	t.Helper()
+	p, err := backup.ReadProof(s.root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	type mEntry struct {
-		Path   string `json:"path"`
-		Digest string `json:"digest"`
-		Size   int64  `json:"size"`
-	}
-	var entries []mEntry
-	for _, e := range ents {
-		if !strings.HasSuffix(e.Name(), ".json.zst") {
-			continue
-		}
-		b, err := os.ReadFile(filepath.Join(segDir, e.Name()))
-		if err != nil {
-			t.Fatal(err)
-		}
-		digest := hex.EncodeToString(sha256Sum(b))
-		obj := filepath.Join(dest, "objects", digest[:2], digest)
-		if err := os.MkdirAll(filepath.Dir(obj), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(obj, b, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		entries = append(entries, mEntry{Path: e.Name(), Digest: digest, Size: int64(len(b))})
-	}
-	mb, _ := json.Marshal(map[string]any{"entries": entries})
-	if err := os.MkdirAll(filepath.Join(dest, "manifests"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dest, "manifests", "manifest-1.json"), mb, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	p, _ := json.Marshal(tierBackupProof{Version: 1, OK: true, BackupDest: dest, Manifest: "manifest-1",
-		VerifiedAt: s.now().UTC(), SourceDataDir: s.root, ManifestEntriesSHA256: hex.EncodeToString(sha256Sum(mb))})
-	if err := os.WriteFile(s.tierProofPath(), p, 0o600); err != nil {
+	p.SourceDataDir = source
+	if err := backup.WriteProof(s.root, p); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -230,7 +272,7 @@ func TestTierDestUnusableFailsLoudly(t *testing.T) {
 func TestTierReleaseFailClosedAndRetrieve(t *testing.T) {
 	s, names, digests := tierPack(t)
 	dest := t.TempDir()
-	other := t.TempDir()
+	other := tierCrossRoot(t, "backup-dest")
 	if err := s.TierSetDestination(dest); err != nil {
 		t.Fatal(err)
 	}
@@ -249,36 +291,40 @@ func TestTierReleaseFailClosedAndRetrieve(t *testing.T) {
 	if _, err := s.TierReleaseIssue("demo", "opaque"); err == nil || !strings.Contains(err.Error(), reasonBackupUnverified) {
 		t.Fatalf("release without proof: %v", err)
 	}
-	// Proof pointing at the tier destination itself: ambiguous, fail closed.
-	tierWriteProof(t, s, dest)
-	if _, err := s.TierReleaseIssue("demo", "opaque"); err == nil || !strings.Contains(err.Error(), reasonSameDest) {
+	// Proof pointing at the tier destination itself: ambiguous, fail
+	// closed through the shared CheckIndependent before any manifest is
+	// read; a bare marker (no manifest behind it) is enough to reach it.
+	writeRawProof(t, s, dest, s.root)
+	if _, err := s.TierReleaseIssue("demo", "opaque"); err == nil || !strings.Contains(err.Error(), reasonNotIndependent) {
 		t.Fatalf("release with same-destination proof: %v", err)
 	}
 	// Proof bound to another data_dir: fail closed even though the
 	// manifest itself would verify.
 	tierWriteProof(t, s, other)
-	var bad tierBackupProof
-	b, _ := os.ReadFile(s.tierProofPath())
-	json.Unmarshal(b, &bad)
-	bad.SourceDataDir = filepath.Join(other, "elsewhere")
-	bb, _ := json.Marshal(bad)
-	os.WriteFile(s.tierProofPath(), bb, 0o600)
-	if _, err := s.TierReleaseIssue("demo", "opaque"); err == nil || !strings.Contains(err.Error(), reasonProofSourceMismatch) {
+	tamperSource(t, s, filepath.Join(other, "elsewhere"))
+	if _, err := s.TierReleaseIssue("demo", "opaque"); err == nil || !strings.Contains(err.Error(), reasonProofMismatch) {
 		t.Fatalf("release with foreign data_dir proof: %v", err)
 	}
-	// Manifest swapped under the proof: digest binding fails closed.
+	// Manifest swapped under the proof: coverage fails closed.
 	tierWriteProof(t, s, other)
-	os.WriteFile(filepath.Join(other, "manifests", "manifest-1.json"), []byte("{\"entries\":[]}"), 0o600)
-	if _, err := s.TierReleaseIssue("demo", "opaque"); err == nil || !strings.Contains(err.Error(), reasonProofDigestMismatch) {
+	ms, _, err := backup.ListManifests(other)
+	if err != nil || len(ms) == 0 {
+		t.Fatalf("list manifests: %v %v", ms, err)
+	}
+	mpath := filepath.Join(other, "manifests", "manifest-"+ms[len(ms)-1].ID+".json")
+	origManifest, _ := os.ReadFile(mpath)
+	os.WriteFile(mpath, []byte("{}"), 0o600)
+	if _, err := s.TierReleaseIssue("demo", "opaque"); err == nil || !strings.Contains(err.Error(), reasonProofMismatch) {
 		t.Fatalf("release with swapped manifest: %v", err)
 	}
+	os.WriteFile(mpath, origManifest, 0o600)
 	// A segment whose local bytes no longer match the proven manifest
 	// (rewritten/recompressed after the backup) is never released.
 	tierWriteProof(t, s, other)
 	victim := seg(names[0])
 	orig, _ := os.ReadFile(victim)
 	os.WriteFile(victim, append([]byte("x"), orig...), 0o600)
-	if _, err := s.TierReleaseIssue("demo", "opaque"); err == nil || !strings.Contains(err.Error(), reasonProofSegmentUncovered) {
+	if _, err := s.TierReleaseIssue("demo", "opaque"); err == nil || !strings.Contains(err.Error(), reasonDigestMismatch) {
 		t.Fatalf("release passed with uncovered segment bytes: %v", err)
 	}
 	if _, err := os.Stat(victim); err != nil {
@@ -289,13 +335,33 @@ func TestTierReleaseFailClosedAndRetrieve(t *testing.T) {
 	if _, err := s.TierRetrieve("demo", "opaque", names[0]); err != nil {
 		t.Fatal(err)
 	}
-	filepath.Walk(filepath.Join(other, "objects"), func(p string, info os.FileInfo, err error) error {
-		if err == nil && info.Mode().IsRegular() {
-			os.WriteFile(p, []byte("junk"), 0o600)
+	// Corrupt one backup object the marker's manifest covers: release
+	// must fail closed (the store keeps objects read-only, so chmod
+	// first or the corruption would silently not land).
+	pf, err := backup.ReadProof(s.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2, err := backup.LoadManifest(filepath.Join(other, "manifests", "manifest-"+pf.Manifest+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var segDigest string
+	for _, e := range m2.Entries {
+		if strings.HasSuffix(e.Path, ".json.zst") {
+			segDigest = e.Digest
+			break
 		}
-		return nil
-	})
-	if _, err := s.TierReleaseIssue("demo", "opaque"); err == nil || !strings.Contains(err.Error(), reasonProofObjectUnverified) {
+	}
+	if segDigest == "" {
+		t.Fatal("marker manifest covers no segment")
+	}
+	objPath := filepath.Join(other, "objects", segDigest[:2], segDigest)
+	os.Chmod(objPath, 0o600)
+	if werr := os.WriteFile(objPath, []byte("junk"), 0o600); werr != nil {
+		t.Fatalf("corrupt object: %v", werr)
+	}
+	if _, err := s.TierReleaseIssue("demo", "opaque"); err == nil || !strings.Contains(err.Error(), reasonProofMismatch) {
 		t.Fatalf("release with corrupt backup objects: %v", err)
 	}
 	for _, n := range names {
@@ -304,6 +370,7 @@ func TestTierReleaseFailClosedAndRetrieve(t *testing.T) {
 		}
 	}
 	// Enabled, independently verified proof: release succeeds.
+	other = tierCrossRoot(t, "backup-dest-fresh")
 	tierWriteProof(t, s, other)
 	st, err := s.TierReleaseIssue("demo", "opaque")
 	if err != nil {
@@ -373,7 +440,7 @@ func TestTierRetrieveUnknownSegmentFailsLoudly(t *testing.T) {
 	}
 	// Single remaining copy lost after release: loud error, no false
 	// success, nothing fabricated.
-	other := t.TempDir()
+	other := tierCrossRoot(t, "backup-dest-single")
 	s.TierSetReleaseEnabled(true)
 	tierWriteProof(t, s, other)
 	if _, err := s.TierOffloadIssue(context.Background(), "demo", "opaque"); err != nil {
@@ -423,3 +490,162 @@ func sha256hex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
+
+// TestTierReleaseThenOfflineRestore is the end-to-end acceptance path:
+// offload, independently verify a backup, release the redundant local
+// segments, take a NEW incremental snapshot that must still cover the
+// released segments, make the tier destination unavailable, and recover
+// everything from the backup destination alone in an isolated empty
+// directory: original segment bytes, rebuilt index, and a query by the
+// original event identity. This is an isolated-destination proof, not a
+// real off-host enablement.
+func TestTierReleaseThenOfflineRestore(t *testing.T) {
+	s, _, claim, names, digests := tierPackFull(t)
+	ctx := context.Background()
+	tierDest := t.TempDir()
+	backupDest := tierCrossRoot(t, "e2e-backup")
+	if err := s.TierSetDestination(tierDest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.TierOffloadIssue(ctx, "demo", "opaque"); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the original segment bytes for the final byte-level check.
+	orig := map[string][]byte{}
+	for _, n := range names {
+		b, err := os.ReadFile(filepath.Join(s.segDir("demo", "opaque"), n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		orig[n] = b
+	}
+	// First snapshot + verified marker, then release.
+	tierWriteProof(t, s, backupDest)
+	s.TierSetReleaseEnabled(true)
+	st, err := s.TierReleaseIssue("demo", "opaque")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ReleasedCount != len(names) {
+		t.Fatalf("release: %+v", st)
+	}
+
+	// Post-release incremental snapshot: the released segments are gone
+	// locally, so the new manifest must cover them from the verified
+	// shared catalog, writing no new bytes.
+	cfgDir := t.TempDir()
+	cfg := filepath.Join(cfgDir, "server.json")
+	cfgBody := map[string]any{"data_dir": s.root}
+	b, _ := json.Marshal(cfgBody)
+	os.WriteFile(cfg, b, 0o600)
+	m2, err := backup.Run(backupDest, cfg, backup.RunOptions{Now: func() time.Time {
+		return s.now().UTC().Add(time.Minute)
+	}})
+	if err != nil {
+		t.Fatalf("post-release snapshot: %v", err)
+	}
+	// Incremental: only the metadata that legitimately changed (the tier
+	// catalog now records the releases) is written again; the released
+	// segments' objects are reused, never rewritten.
+	if m2.Parent == "" || m2.Stats.NewObjects > 2 {
+		t.Fatalf("post-release snapshot not incremental: %+v", m2.Stats)
+	}
+	segDigests := map[string]string{}
+	for _, e := range m2.Entries {
+		if strings.HasSuffix(e.Path, ".json.zst") {
+			segDigests[e.Path] = e.Digest
+		}
+	}
+	for _, n := range names {
+		key := "data/issuearchive/" + hash("demo", "opaque") + "/segments/" + n
+		want := sha256hex(orig[n])
+		if segDigests[key] != want {
+			t.Fatalf("post-release manifest covers %s as %q, want %s", key, segDigests[key], want)
+		}
+	}
+	if got := m2.Stats.CatalogFiles; got != len(names) {
+		t.Fatalf("catalog files %d, want %d", got, len(names))
+	}
+
+	// The tier destination becomes unavailable: destroy it entirely.
+	if err := os.RemoveAll(tierDest); err != nil {
+		t.Fatal(err)
+	}
+	// Offline recovery from the backup destination alone, into an
+	// isolated empty directory.
+	target := t.TempDir()
+	if _, err := backup.Restore(backupDest, "latest", target, backup.RestoreOptions{}); err != nil {
+		t.Fatalf("offline restore: %v", err)
+	}
+	for _, n := range names {
+		restored := filepath.Join(target, "data", "issuearchive", hash("demo", "opaque"), "segments", n)
+		b, err := os.ReadFile(restored)
+		if err != nil {
+			t.Fatalf("restored segment %s: %v", n, err)
+		}
+		if string(b) != string(orig[n]) {
+			t.Fatalf("restored segment %s bytes differ", n)
+		}
+	}
+
+	// A fresh Server on the restored data directory rebuilds the index
+	// and answers a query by the original event identity.
+	s2, err := New(filepath.Join(target, "data"), []p.Project{{Name: "demo", Kind: "local", Path: filepath.Join(target, "project", "demo"), Base: "main"}}, map[string]p.Host{"demo": new(nopHost)}, true)
+	if err != nil {
+		t.Fatalf("server on restored tree: %v", err)
+	}
+	if _, err := s2.RebuildLogIndex(ctx); err != nil {
+		t.Fatalf("index rebuild on restored tree: %v", err)
+	}
+	// Rebuild the original t1 body the same way tierPackFull made it and
+	// search a mid-body term: the hit must come back under the original
+	// event ID with the identical body.
+	b1, d1 := segTestBody(t, int(segBodyMin)+4096)
+	if d1 != digests["t1"] {
+		t.Fatalf("body reconstruction drifted: %s != %s", d1, digests["t1"])
+	}
+	page, err := s2.SearchLogs(ctx, p.LogQuery{Project: "demo", Issue: "opaque", Text: b1[100:140]})
+	if err != nil {
+		t.Fatalf("query on restored tree: %v", err)
+	}
+	// The archive stores the event under its original identity's
+	// deterministic derived ID: hash(claim, authored ID). The restored
+	// tree must answer that identity with the byte-identical body.
+	wantID := hash(claim, "t1")
+	found := false
+	for _, it := range page.Events {
+		if it.ID == wantID && it.To == "1/1" && it.Session == p.RunSession(claim) {
+			// The hit only appears when the restored segment decoded to
+			// the exact body (the search matches the body text and the
+			// archive fingerprint re-verification passed inside the
+			// reader); the excerpt proves the served body bytes.
+			if !strings.Contains(it.Summary, b1[100:140]) {
+				t.Fatalf("hit %s excerpt does not carry the body term: %q", wantID, it.Summary)
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("original event t1 not recoverable by identity: %+v", page)
+	}
+}
+
+// nopHost is the minimal host stand-in for a restored installation that
+// only serves archived log queries.
+type nopHost struct{}
+
+func (nopHost) List(context.Context) ([]p.Issue, error)               { return nil, nil }
+func (nopHost) Get(context.Context, string) (p.Issue, error)          { return p.Issue{}, nil }
+func (nopHost) Base(context.Context) (string, error)                  { return "", nil }
+func (nopHost) Lookup(context.Context, string, string) (p.PR, error)  { return p.PR{}, nil }
+func (nopHost) Comments(context.Context, string) ([]p.Comment, error) { return nil, nil }
+func (nopHost) Comment(context.Context, string, p.Comment) error      { return nil }
+func (nopHost) Create(context.Context, string, string, string) (p.Issue, error) {
+	return p.Issue{}, nil
+}
+func (nopHost) Publish(context.Context, p.Issue, string, string, string, string) (p.PR, error) {
+	return p.PR{}, nil
+}
+func (nopHost) RecordReview(context.Context, p.PR, p.Review) error { return nil }
+func (nopHost) Merge(context.Context, p.PR) error                  { return nil }
+func (nopHost) Close(context.Context, string) error                { return nil }
