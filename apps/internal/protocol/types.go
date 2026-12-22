@@ -772,6 +772,14 @@ type Item struct {
 	// status is a persisted auto-wait; "checks" renders a hosted-CI wait
 	// instead of a fault wording. Optional and backward compatible.
 	WaitKind string `json:"wait_kind,omitempty"`
+	// WaitNext is the automatic wait's absolute next retry (or re-check)
+	// instant, carried with its own zone so any reader can render it in the
+	// display zone it owes its user. The stored Detail no longer embeds a
+	// bare clock time — a host-timezone string misread as local time is
+	// exactly the failure this field removes — so older readers keep the
+	// wording without a time instead of a wrong one. Nil on human holds and
+	// on records persisted before the field existed.
+	WaitNext *time.Time `json:"wait_next,omitempty"`
 	// BlockedBy lists dependency references known for this item (native open
 	// blockers plus declared dependencies), normalized to "<project>#<id>"
 	// for configured projects or the raw reference otherwise.

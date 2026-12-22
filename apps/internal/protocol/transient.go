@@ -70,6 +70,8 @@ func WriteWasAttempted(err error) bool {
 //     statuses (500, 502, 503, 504, 529) count as 5xx: 501 and 505 are
 //     permanent protocol refusals.
 
+const transientRateSummary = "触发 API 速率限制，等待限制窗口重置。"
+
 var explicitLimitMarkers = regexp.MustCompile(`(?i)` + strings.Join([]string{
 	`rate limit exceeded`, `secondary rate limit`,
 }, "|"))
@@ -114,45 +116,118 @@ var limitMarkers = regexp.MustCompile(`(?i)` + strings.Join([]string{
 	`too many requests`, `rate_limited`,
 }, "|"))
 
-var transientPatterns = regexp.MustCompile(`(?i)` + strings.Join([]string{
-	// HTTP statuses with their frame: gh prints "HTTP 429:"; a git URL
-	// that returned a status phrases it as "returned error: 429". Only
-	// the outage 5xx statuses wait; 501 and 505 are permanent refusals.
-	`http (429|500|502|503|504|529)\b`,
-	// A CLI's own error line naming the status ("api error: 500", "server
-	// error 529"). The separator is one the CLIs print — a colon or a
-	// space — never a URL slash, so "https://acme/error/503" stays text.
-	`error[:, ]\s*(429|500|502|503|504|529)\b`,
-	// Server-side outage statuses by name.
-	`internal server error`, `bad gateway`, `service unavailable`,
-	`gateway tim`,
-	// Temporary unavailability and temporary quota (usage windows that
-	// reset — the reset statement is what makes the limit temporary; a
-	// billing quota is permanent and matched above).
-	`temporar(y|ily) unavailable`, `error connecting to`,
-	`(quota|limit).{0,40}reset`,
-	// Go net-op wording (gh is a Go binary): DNS and connection
-	// failures, with the macOS and Linux DNS phrasings.
-	`no such host`, `temporary failure`, `nodename nor servname`,
-	`connection refused`, `connection reset`, `connection was reset`,
-	`network is unreachable`, `network is down`, `i/o timeout`,
-	`tls handshake timeout`, `context deadline exceeded`,
-	// git (libcurl) and curl network wording.
-	`could not resolve host`, `failed to connect`,
-	`ssl connect error`, `empty reply from server`,
-	// git (libcurl-gnutls) transient TLS disconnect wording, as Ubuntu's
-	// production git prints it during network jitter: the receive-side
-	// failure and the handshake ended by a non-proper connection
-	// termination. The bare `GnuTLS, handshake failed` prefix itself never
-	// waits — a handshake can also fail deterministically for protocol or
-	// configuration reasons (fatal alert, no shared cipher suite, protocol
-	// version refusal, untrusted certificate), and only the concrete
-	// disconnect wording proves the connection was cut mid-flight.
-	`gnutls recv error`,
-	`tls connection was non-properly terminated`,
-	// Generic timing out.
-	`timed? ?out`,
-}, "|"))
+// transientGroups is the single source of the conservative transient
+// wordings: each recognized failure class carries both its matcher and the
+// short Chinese sentence a user reads while the system retries on its own.
+// TransientWording judges the union of every group while TransientSummary
+// renders the matched group, so classification and summaries can never
+// drift apart. The patterns keep the exact wordings and precedence of the
+// classifier below.
+var transientGroups = []struct {
+	pattern *regexp.Regexp
+	summary string
+}{
+	{
+		// HTTP 429 with its frame: gh prints "HTTP 429:"; a CLI error line
+		// names the status ("api error: 429"). The separator is one the
+		// CLIs print — a colon or a space — never a URL slash, so
+		// "https://acme/error/429" stays text. The remote's explicit limit
+		// statements (explicitLimitMarkers) and the plain limit wordings
+		// (limitMarkers) are judged in transientSummary before this table
+		// is reached — but always after the permanent and 403 rules — and
+		// share this summary text.
+		pattern: regexp.MustCompile(`(?i)` + strings.Join([]string{
+			`http 429\b`,
+			`error[:, ]\s*429\b`,
+		}, "|")),
+		summary: transientRateSummary,
+	},
+	{
+		// Outage statuses only: 501 and 505 are permanent refusals that
+		// never arm a wait. Temporary unavailability by name is the same
+		// service-side outage class.
+		pattern: regexp.MustCompile(`(?i)` + strings.Join([]string{
+			`http (500|502|503|504|529)\b`,
+			`error[:, ]\s*(500|502|503|504|529)\b`,
+			`internal server error`, `bad gateway`, `service unavailable`,
+			`temporar(y|ily) unavailable`,
+		}, "|")),
+		summary: "外部服务暂时不可用（服务端故障），正在等待恢复。",
+	},
+	{
+		// Timing out by name, including the hyphenated "Gateway Time-out"
+		// and Go's timeout wording.
+		pattern: regexp.MustCompile(`(?i)` + strings.Join([]string{
+			`gateway tim`, `timed? ?out`, `i/o timeout`,
+			`tls handshake timeout`, `context deadline exceeded`,
+		}, "|")),
+		summary: "网络请求超时，正在重试。",
+	},
+	{
+		// Go net-op wording (gh is a Go binary), git (libcurl) and curl
+		// network wording, with the macOS and Linux DNS phrasings, plus
+		// git (libcurl-gnutls) transient TLS disconnects as Ubuntu's
+		// production git prints them: the receive-side failure and the
+		// handshake ended by a non-proper connection termination. The bare
+		// `GnuTLS, handshake failed` prefix itself never waits — a
+		// handshake can also fail deterministically for protocol or
+		// configuration reasons (fatal alert, no shared cipher suite,
+		// protocol version refusal, untrusted certificate), and only the
+		// concrete disconnect wording proves the connection was cut
+		// mid-flight.
+		pattern: regexp.MustCompile(`(?i)` + strings.Join([]string{
+			`error connecting to`,
+			`no such host`, `temporary failure`, `nodename nor servname`,
+			`connection refused`, `connection reset`, `connection was reset`,
+			`network is unreachable`, `network is down`,
+			`could not resolve host`, `failed to connect`,
+			`ssl connect error`, `empty reply from server`,
+			`gnutls recv error`,
+			`tls connection was non-properly terminated`,
+		}, "|")),
+		summary: "网络连接暂时失败，正在重试。",
+	},
+	{
+		// Temporary quota/usage windows that reset — the reset statement is
+		// what makes the limit temporary; a billing quota is permanent and
+		// matched above.
+		pattern: regexp.MustCompile(`(?i)(quota|limit).{0,40}reset`),
+		summary: "配额暂时用尽，等待使用窗口重置。",
+	},
+}
+
+// transientSummary judges one failure cause once, in the fixed order
+// documented above: the deterministic refusal first, then the 403
+// exception, then the explicit statement, then the conservative match —
+// never a priority list where one tier silences the others. It returns the
+// short Chinese summary of the matched transient class, or "" when the
+// cause is not transient. TransientWording and TransientSummary both read
+// this one judgment so classification and rendering keep exact precedence.
+func transientSummary(text string) string {
+	if permanentPatterns.MatchString(text) {
+		// A deterministic refusal never waits, whatever else the same
+		// stderr mentions — not even the remote's own explicit rate-limit
+		// statement.
+		return ""
+	}
+	if refusedStatus403.MatchString(text) {
+		// A 403 waits only when the explicit limit statement sits in the
+		// same text; a bare 403 is the refusal.
+		if explicitLimitMarkers.MatchString(text) {
+			return transientRateSummary
+		}
+		return ""
+	}
+	if explicitLimitMarkers.MatchString(text) || limitMarkers.MatchString(text) {
+		return transientRateSummary
+	}
+	for _, g := range transientGroups {
+		if g.pattern.MatchString(text) {
+			return g.summary
+		}
+	}
+	return ""
+}
 
 // TransientWording reports whether one bounded failure cause matches the
 // known transient-failure wordings of the external tools. It is the
@@ -162,22 +237,5 @@ var transientPatterns = regexp.MustCompile(`(?i)` + strings.Join([]string{
 // exception, then the explicit statement, then the conservative match —
 // never a priority list where one tier silences the others.
 func TransientWording(text string) bool {
-	if permanentPatterns.MatchString(text) {
-		// A deterministic refusal never waits, whatever else the same
-		// stderr mentions — not even the remote's own explicit rate-limit
-		// statement.
-		return false
-	}
-	if refusedStatus403.MatchString(text) {
-		// A 403 waits only when the explicit limit statement sits in the
-		// same text; a bare 403 is the refusal.
-		return explicitLimitMarkers.MatchString(text)
-	}
-	if explicitLimitMarkers.MatchString(text) {
-		return true
-	}
-	if limitMarkers.MatchString(text) {
-		return true
-	}
-	return transientPatterns.MatchString(text)
+	return transientSummary(text) != ""
 }

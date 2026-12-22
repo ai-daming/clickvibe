@@ -48,16 +48,39 @@ func TestWaitLineShowsAbsoluteNextTime(t *testing.T) {
 	if d.Wait == nil {
 		t.Fatal("the wait is armed")
 	}
+	// The line itself carries no clock time — a bare host-timezone time has
+	// read as the user's local time. The moment travels on Item.WaitNext and
+	// Reply renders it in the display zone.
 	want := d.Wait.Next.Format("2006-01-02 15:04:05")
 	line := waitLine(d.Wait)
-	if !strings.Contains(line, want) {
-		t.Fatalf("the wait line shows the absolute next retry %s: %q", want, line)
+	if strings.Contains(line, want) || strings.Contains(line, "将于") {
+		t.Fatalf("the wait line embeds no clock time: %q", line)
 	}
-	if !strings.Contains(line, "第 1 次") || !strings.Contains(line, "no such host") || !strings.Contains(line, "无需人工介入") {
-		t.Fatalf("count, reason and the automatic nature stay queryable: %q", line)
+	if !strings.Contains(line, "第 1 次") || !strings.Contains(line, "网络连接暂时失败") || !strings.Contains(line, "无需人工介入") {
+		t.Fatalf("count, the transient summary and the automatic nature stay queryable: %q", line)
 	}
-	if strings.Contains(line, "约") && strings.Contains(line, "后自动重试") {
-		t.Fatalf("the line must not promise a relative duration that drifts from the record: %q", line)
+	if strings.Contains(line, "no such host") {
+		t.Fatalf("a matched transient cause renders as the summary, not the raw English error: %q", line)
+	}
+	// An unmatched cause keeps the stored redacted diagnostic verbatim —
+	// the summary replaces only the common transient wordings.
+	plain := &extWait{Kind: "remote", Count: 1, Reason: "retry budget: merge chain exceeded the recovery window"}
+	if got := waitLine(plain); !strings.Contains(got, "retry budget: merge chain exceeded the recovery window") {
+		t.Fatalf("an unmatched cause stays verbatim: %q", got)
+	}
+	it, err := s.Item(ctx, pr.Name, j.Issue.ID)
+	if err != nil || it.Status != "blocked" || it.WaitKind == "" || it.WaitNext == nil || !it.WaitNext.Equal(d.Wait.Next) {
+		t.Fatalf("the item carries the structured next retry: %+v err=%v", it, err)
+	}
+	reply := it.Reply()
+	if !strings.Contains(reply, d.Wait.Next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00")) || !strings.Contains(reply, "+08:00") || !strings.Contains(reply, "无需人工介入") {
+		t.Fatalf("the reply renders the next retry in the display zone: %q (next=%v)", reply, *it.WaitNext)
+	}
+	if !strings.Contains(reply, "网络连接暂时失败") || !strings.Contains(reply, "暂") {
+		t.Fatalf("the reply shows the short transient summary in place of the raw error: %q", reply)
+	}
+	if strings.Contains(reply, "约") && strings.Contains(reply, "后自动重试") {
+		t.Fatalf("the line must not promise a relative duration that drifts from the record: %q", reply)
 	}
 }
 

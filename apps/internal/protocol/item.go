@@ -9,11 +9,17 @@ var ErrIssueNotFound = errors.New("issue not found")
 
 // An active Lead answers in the Issue thread. Otherwise the channel can
 // only report facts, irrespective of the words in the user's message.
+// Reply renders the absolute next retry time of an automatic wait in
+// DisplayZone; see waitnext.go.
 func (it Item) Reply() string {
 	if it.Status == "running" {
 		return ""
 	}
-	return "#" + it.Issue.ID + " " + it.description()
+	text := "#" + it.Issue.ID + " " + it.description()
+	if line := it.waitNextLine(); line != "" {
+		text += "\n" + line
+	}
+	return text
 }
 
 func (it Item) Created() string {
@@ -47,14 +53,23 @@ func (it Item) description() string {
 	case "queue":
 		msg = "已通过独立审查，正在合并队列中等待按序合入。"
 	case "blocked":
-		if it.WaitKind == "checks" {
-			// The persisted wait line in Detail is the single authoritative
-			// rendering of a hosted-CI wait — count, absolute next check and
-			// cause. The sentence here is only the fallback for a Detail-less
-			// item, never a second copy beside the wait line.
-			msg = ""
-			if strings.TrimSpace(Diagnostic(it.Detail)) == "" {
-				msg = "正在等待 CI 检查完成，通过后自动合入，无需人工介入。"
+		if it.WaitKind != "" {
+			// An automatic wait is the system retrying on its own schedule:
+			// it never reads as a human to-do. The persisted wait line in
+			// Detail is the single authoritative rendering — head with count
+			// and the automatic nature, cause summarized in place by
+			// waitCause (waitnext.go); the absolute next retry time is
+			// appended by Reply from the structured WaitNext field, never
+			// baked into the stored detail in the host's bare timezone.
+			// A Detail that does not begin with a real generated wait-line
+			// head — none at all, a bare cause on a very old record, or a
+			// diagnostic that merely mentions 无需人工介入 mid-body — gets
+			// the standalone sentence: WaitKind, not any wording in the
+			// diagnostic, is the authority that the automatic-retry and
+			// no-human wording stays explicit, with the (summarized or
+			// verbatim redacted) cause on its own line.
+			if _, _, ok := splitWaitHead(Diagnostic(it.Detail)); !ok {
+				msg = waitAutoFallback(it.WaitKind, Diagnostic(it.Detail))
 			}
 		} else {
 			msg = "当前受阻。"
@@ -70,6 +85,15 @@ func (it Item) description() string {
 	switch it.Status {
 	case "blocked", "needs_input", "paused", "cancelled", "available", "queue":
 		if detail := strings.TrimSpace(Diagnostic(it.Detail)); detail != "" {
+			// An automatic wait shows the common transient causes as the
+			// short Chinese summary while keeping the wait line's head —
+			// retry count and automatic, no-human wording — verbatim;
+			// an unmatched cause keeps the stored redacted diagnostic.
+			// Every other status keeps its cause verbatim — a genuine
+			// human to-do never loses its reason.
+			if it.Status == "blocked" && it.WaitKind != "" {
+				detail = waitCause(detail)
+			}
 			msg += "\n" + detail
 		}
 	}

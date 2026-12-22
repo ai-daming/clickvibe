@@ -190,7 +190,7 @@ func TestBoundTalkStatusTemplates(t *testing.T) {
 			[]string{"#d1", "正在等待 CI 检查完成", "apps", "自动复检"}, false},
 		{"checks fault", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "blocked", WaitKind: "checks",
 			Detail: "外部服务暂时不可用，自动退避等待（第 3 次，将于 2026-12-22 10:20:20 自动重试，无需人工介入）：gh: HTTP 429: rate limit exceeded"},
-			[]string{"#d1", "外部服务暂时不可用", "自动重试"}, false},
+			[]string{"#d1", "速率限制"}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
