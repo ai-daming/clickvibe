@@ -210,6 +210,7 @@ type team struct {
 	rounds     []protocol.Review // the issue's recorded review history, oldest first
 	unrecorded bool              // a conclusion this claim made failed to reach the Server
 	evSeq      int
+	evdSeq     map[string]int // per-kind per-member evidence record sequences (#642, tools.go); guarded by mu
 	logErr     error
 	originals  map[string]string // digests of beyond-limit model originals this team already logged -> event ID
 	launch     LaunchJournal     // per-CLI-launch journal; attached by default, nil only via WithLaunchJournal(nil)

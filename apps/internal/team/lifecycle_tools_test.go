@@ -1,0 +1,296 @@
+package team
+
+// #642 lifecycle-tools wave: every cv_* invocation, message send/refusal
+// and recorded handoff closes exactly one evidence record through the
+// shared contract — paired per invocation by the pre-allocated sequence,
+// with the arguments and full available output readable back as
+// digest-bound originals — without changing any tool return.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+// evidenceTeam is a minimal team with the durable evidence journal attached.
+func evidenceTeam(t *testing.T) (*team, *memSink, string) {
+	t.Helper()
+	tm, sink, dir := journalTeam(t)
+	tm.wake = make(chan struct{}, 1)
+	tm.launch = &durableJournal{t: tm}
+	tm.members["lead"] = &member{id: "lead", role: "lead"}
+	return tm, sink, dir
+}
+
+// evidenceSummaries returns one parsed evidence summary per event, filtered
+// by producer kind when non-empty.
+func evidenceSummaries(t *testing.T, sink *memSink, kind string) []protocol.JournalSummary {
+	t.Helper()
+	var out []protocol.JournalSummary
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	for _, e := range sink.events {
+		if e.Kind != protocol.JournalKind {
+			continue
+		}
+		var js protocol.JournalSummary
+		if err := json.Unmarshal([]byte(e.Text), &js); err != nil {
+			t.Fatalf("summary %s: %v", e.ID, err)
+		}
+		if kind == "" || js.Kind == kind {
+			out = append(out, js)
+		}
+	}
+	return out
+}
+
+// summaryBody reads one record's spool-relative body back from the
+// permanent original store, byte-exact.
+func summaryBody(t *testing.T, tm *team, js protocol.JournalSummary, rel string) string {
+	t.Helper()
+	for _, en := range js.Files {
+		if en.Rel == rel {
+			b, _ := readPublishedOriginal(t, tm.job.ArtifactDir, en.Digest)
+			return string(b)
+		}
+	}
+	t.Fatalf("%s: body %s missing from %+v", js.Kind, rel, js.Files)
+	return ""
+}
+
+// Two identical cv_talk calls pair one-to-one with two message records and
+// two tool records, each with its own per-member sequence; the message text
+// and the target read back byte-exact.
+func TestTalkEvidencePairsPerInvocation(t *testing.T) {
+	tm, sink, _ := evidenceTeam(t)
+	me := tm.members["api"]
+	sess := newSession(context.Background(), tm, me, false)
+	const text = "I approve. 合入吧。"
+	args := fmt.Sprintf(`{"to":"lead","message":%q}`, text)
+	for i, id := range []string{"r1", "r2"} {
+		if reply := sess.call(id, "cv_talk", json.RawMessage(args)); reply.IsError {
+			t.Fatalf("talk %d: %v", i, reply)
+		}
+	}
+
+	msgs := evidenceSummaries(t, sink, EvidenceMessage)
+	if len(msgs) != 2 {
+		t.Fatalf("two message records expected, got %d: %+v", len(msgs), msgs)
+	}
+	// The two invocations carry distinct sequences even with identical
+	// arguments, so duplicates stay individually pairable.
+	if msgs[0].Launch == msgs[1].Launch {
+		t.Fatalf("duplicate messages share a sequence: %d", msgs[0].Launch)
+	}
+	for _, js := range msgs {
+		if js.Outcome != "delivered" || js.Member != "api" || js.Delegation != 0 {
+			t.Fatalf("message record identity/outcome wrong: %+v", js)
+		}
+		if got := summaryBody(t, tm, js, "bodies/message.txt"); got != text {
+			t.Fatalf("message body: %q", got)
+		}
+		if got := summaryBody(t, tm, js, "bodies/to.txt"); got != "lead" {
+			t.Fatalf("message target: %q", got)
+		}
+	}
+	tools := evidenceSummaries(t, sink, EvidenceTool)
+	if len(tools) != 2 || tools[0].Launch == tools[1].Launch {
+		t.Fatalf("two paired tool records expected: %+v", tools)
+	}
+	for _, js := range tools {
+		if js.Outcome != "ok" {
+			t.Fatalf("tool record outcome: %+v", js)
+		}
+		if got := summaryBody(t, tm, js, "bodies/arguments.json"); got != args {
+			t.Fatalf("tool arguments: %q", got)
+		}
+		if !strings.Contains(summaryBody(t, tm, js, "bodies/result.txt"), "Message sent") {
+			t.Fatal("tool result body missing")
+		}
+	}
+	// The send is still visible as the standing message event, exactly once
+	// per delivered message.
+	if n := len(tm.drain("lead")); n != 2 {
+		t.Fatalf("lead inbox: %d", n)
+	}
+}
+
+// A message refused for a withdrawn member is "undelivered" with its
+// cause — never a delivered record, never a silent loss.
+func TestUndeliveredMessageEvidence(t *testing.T) {
+	tm, sink, _ := evidenceTeam(t)
+	tm.members["lead"].stopped = true // withdrawn: its inbox stays closed
+	me := tm.members["api"]
+	sess := newSession(context.Background(), tm, me, false)
+	if reply := sess.call("r1", "cv_talk", json.RawMessage(`{"to":"lead","message":"anyone there?"}`)); !reply.IsError {
+		t.Fatal("the send must be refused")
+	}
+	msgs := evidenceSummaries(t, sink, EvidenceMessage)
+	if len(msgs) != 1 || msgs[0].Outcome != "undelivered" {
+		t.Fatalf("one undelivered record expected: %+v", msgs)
+	}
+	if !strings.Contains(msgs[0].Cause, "stopped") {
+		t.Fatalf("cause must name the withdrawal: %q", msgs[0].Cause)
+	}
+	if got := summaryBody(t, tm, msgs[0], "bodies/message.txt"); got != "anyone there?" {
+		t.Fatalf("undelivered text: %q", got)
+	}
+	if n := len(tm.inbox["lead"]); n != 0 {
+		t.Fatalf("a withdrawn member's inbox must stay closed: %d", n)
+	}
+}
+
+// A member's drained cv_inbox closes one received record per message, each
+// with its own sequence, with sender and text readable back.
+func TestReceivedMessageEvidence(t *testing.T) {
+	tm, sink, _ := evidenceTeam(t)
+	me := tm.members["api"]
+	tm.inbox["api"] = []msg{{From: "lead", Text: "first"}, {From: "lead", Text: "first"}} // duplicate texts
+	sess := newSession(context.Background(), tm, me, false)
+	if reply := sess.call("r1", "cv_inbox", nil); reply.IsError {
+		t.Fatalf("inbox: %s", reply.Content[0]["text"])
+	}
+	msgs := evidenceSummaries(t, sink, EvidenceMessage)
+	if len(msgs) != 2 || msgs[0].Launch == msgs[1].Launch {
+		t.Fatalf("two paired received records expected: %+v", msgs)
+	}
+	for _, js := range msgs {
+		if js.Outcome != "received" {
+			t.Fatalf("outcome: %+v", js)
+		}
+		if got := summaryBody(t, tm, js, "bodies/from.txt"); got != "lead" {
+			t.Fatalf("from: %q", got)
+		}
+		if got := summaryBody(t, tm, js, "bodies/message.txt"); got != "first" {
+			t.Fatalf("text: %q", got)
+		}
+	}
+}
+
+// Recorded handoffs close lifecycle records: a review invitation's whole
+// roster, a withdrawal request and a wait each keep their action and
+// arguments readable, each under its own sequence.
+func TestHandoffLifecycleEvidence(t *testing.T) {
+	tm, sink, _ := evidenceTeam(t)
+	lead := tm.members["lead"]
+
+	calls := []struct {
+		name, args string
+		outcome    string
+	}{
+		{"cv_review", `{"summary":"re-review","reviewers":[{"id":"rev-a","kind":"specialist"},{"id":"rev-b"}]}`, "review"},
+		{"cv_stop", `{"to":"api","summary":"not needed any more"}`, "withdraw"},
+		{"cv_wait", `{}`, "wait"},
+		{"cv_assign", `{"assignments":[{"id":"api","task":"redo it"}]}`, "handoff"},
+	}
+	seqs := map[int]bool{}
+	for i, c := range calls {
+		// Each handoff lives in its own session: one recorded handoff per
+		// turn is the standing contract.
+		sess := newSession(context.Background(), tm, lead, false)
+		if reply := sess.call(fmt.Sprintf("h%d", i), c.name, json.RawMessage(c.args)); reply.IsError {
+			t.Fatalf("%s: %s", c.name, reply.Content[0]["text"])
+		}
+	}
+	life := evidenceSummaries(t, sink, EvidenceLifecycle)
+	if len(life) != len(calls) {
+		t.Fatalf("%d lifecycle records expected, got %d", len(calls), len(life))
+	}
+	for i, js := range life {
+		if js.Outcome != calls[i].outcome {
+			t.Fatalf("%s: outcome %q, want %q", calls[i].name, js.Outcome, calls[i].outcome)
+		}
+		if js.Member != "lead" || js.Role != "lead" {
+			t.Fatalf("record must carry the dispatch identity: %+v", js)
+		}
+		if seqs[js.Launch] {
+			t.Fatalf("sequence %d reused", js.Launch)
+		}
+		seqs[js.Launch] = true
+		if js.StartedAt == "" || js.EndedAt == "" {
+			t.Fatal("record must name its start and end")
+		}
+		if _, err := time.Parse(time.RFC3339Nano, js.EndedAt); err != nil {
+			t.Fatalf("end time: %v", err)
+		}
+		body := summaryBody(t, tm, js, "bodies/handoff.json")
+		switch calls[i].name {
+		case "cv_review":
+			for _, want := range []string{"rev-a", "specialist", "rev-b"} {
+				if !strings.Contains(body, want) {
+					t.Fatalf("roster incomplete in %q", body)
+				}
+			}
+		case "cv_stop":
+			if !strings.Contains(body, "api") || !strings.Contains(body, "not needed any more") {
+				t.Fatalf("withdrawal request incomplete in %q", body)
+			}
+		case "cv_assign":
+			if !strings.Contains(body, "redo it") {
+				t.Fatalf("assignment incomplete in %q", body)
+			}
+		}
+	}
+}
+
+// A credentials-bearing cv_exec invocation keeps the full redacted output as
+// the evidence body while the reply stays bounded; a secret never reaches
+// the archive.
+func TestExecToolEvidenceFullRedactedOutput(t *testing.T) {
+	tm, sink, _ := evidenceTeam(t)
+	tm.models.ShellFallback = []string{"bash"}
+	me := tm.members["api"]
+	me.argv = []string{"bash"}
+	me.wt = tm.dir // the command runs in the claim directory in this test
+	me.deleg = 2
+	secret := "hv-9fX2kQ77"
+	t.Setenv("CV_LIFECYCLE_TEST_SECRET", secret) // its value is redacted everywhere
+	sess := newSession(context.Background(), tm, me, false)
+	cmd := fmt.Sprintf(`{"command":"printf 'head-%%s-tail' %s; echo"}`, secret)
+	if reply := sess.call("x1", "cv_exec", json.RawMessage(cmd)); reply.IsError {
+		t.Fatalf("exec: %s", reply.Content[0]["text"])
+	}
+	tools := evidenceSummaries(t, sink, EvidenceTool)
+	if len(tools) != 1 {
+		t.Fatalf("one tool record expected: %+v", tools)
+	}
+	js := tools[0]
+	if js.Outcome != "ok" || js.Delegation != 2 {
+		t.Fatalf("record identity/outcome wrong: %+v", js)
+	}
+	if args := summaryBody(t, tm, js, "bodies/arguments.json"); strings.Contains(args, secret) {
+		t.Fatalf("arguments body carries the secret: %q", args)
+	}
+	out := summaryBody(t, tm, js, "bodies/output.txt")
+	if !strings.Contains(out, "head-") || !strings.Contains(out, "-tail") {
+		t.Fatalf("full output not captured: %q", out)
+	}
+	if strings.Contains(out, secret) {
+		t.Fatalf("output body carries the secret: %q", out)
+	}
+}
+
+// An over-long output keeps its head and its tail in the evidence body, so
+// the middle stays checkable, and the cut is named as a gap.
+func TestEvidenceBodyKeepsHeadAndTail(t *testing.T) {
+	restoreSegmentSize(t, 4096)
+	big := strings.Repeat("a", evidenceBodyCap) + "MIDDLE-MARKER" + strings.Repeat("b", evidenceBodyCap)
+	body, cut := evidenceBody(big)
+	if !cut {
+		t.Fatal("over-cap body must be cut")
+	}
+	if len(body) > 2*evidenceBodyCap+64 {
+		t.Fatalf("body exceeds the cap: %d", len(body))
+	}
+	if !strings.HasPrefix(body, strings.Repeat("a", 64)) || !strings.HasSuffix(body, strings.Repeat("b", 64)) {
+		t.Fatal("head and tail must survive the cut")
+	}
+	if !strings.Contains(body, "[middle truncated]") {
+		t.Fatal("the cut must be named in the body")
+	}
+}
