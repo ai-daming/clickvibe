@@ -65,6 +65,15 @@ func TestCheckEvidenceFormalEntryIsolatesCredentialsAndRedactsArchive(t *testing
 		t.Setenv(kv[0], kv[1])
 	}
 	t.Setenv("CHECK_SUPPORTED_FLAG", "keep-me-visible")
+	// Ordinary Git build configuration is provably supported by the checks
+	// and must survive the credential filter; only credential-bearing GIT_
+	// entries are removed.
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_TERMINAL_PROMPT", "0")
+	t.Setenv("GIT_CONFIG_COUNT", "2")
+	t.Setenv("GIT_CONFIG_KEY_0", "http.extraheader")
+	t.Setenv("GIT_CONFIG_VALUE_0", "AUTHORIZATION: basic GIT-COUNT-SECRET-CHI")
+	t.Setenv("GIT_TRACE_PACKET", "1")
 
 	// The script prints the whole check environment between markers, then
 	// echoes credential values and shapes literally. The returned stdout is
@@ -124,11 +133,16 @@ printf 'TAIL-MARKER\n'`
 			t.Errorf("report metadata leaked value of %s", name)
 		}
 	}
-	if strings.Contains(envBlock, "GIT_TERMINAL_PROMPT=") || strings.Contains(envBlock, "SSH_AUTH_SOCK=") {
-		t.Errorf("credential-prefixed environment leaked: %q", envBlock)
+	if strings.Contains(envBlock, "SSH_AUTH_SOCK=") || strings.Contains(envBlock, "GIT_ASKPASS=") ||
+		strings.Contains(envBlock, "GIT_CONFIG_COUNT=") || strings.Contains(envBlock, "GIT_CONFIG_KEY_0=") ||
+		strings.Contains(envBlock, "GIT_CONFIG_VALUE_0=") || strings.Contains(envBlock, "GIT_TRACE_PACKET=") ||
+		strings.Contains(archived, "GIT-COUNT-SECRET-CHI") {
+		t.Errorf("credential Git environment leaked: %q", envBlock)
 	}
 	for _, want := range []string{
 		"CHECK_SUPPORTED_FLAG=keep-me-visible",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_TERMINAL_PROMPT=0",
 		"TMPDIR=" + tm.dir + "/tmp/@checks",
 		"CV_ARTIFACT_DIR=" + tm.dir + "/artifacts/@checks",
 		"GOCACHE=" + os.Getenv("GOCACHE"),

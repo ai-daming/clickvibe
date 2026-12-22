@@ -14,19 +14,44 @@ import (
 )
 
 // checkCredentialEnv reports whether a host environment variable carries a
-// credential a project check must not receive. The prefixes match the
-// existing credential isolation rule (ClickVibe, Feishu, GitHub, Git and SSH
-// credentials); the name check covers provider API keys, tokens, secrets,
-// passwords and credentials without touching ordinary build variables.
+// credential or authentication entry point a project check must not receive.
+// The prefixes match the existing credential isolation rule (ClickVibe,
+// Feishu, GitHub and SSH credentials); the name check covers provider API
+// keys, tokens, secrets, passwords and credentials without touching ordinary
+// build variables.
+//
+// GIT_ variables are not filtered wholesale: ordinary build configuration
+// such as GIT_CONFIG_NOSYSTEM and GIT_TERMINAL_PROMPT is provably supported
+// by the checks and stays. Only the Git variables that hand git an
+// authentication entry point or arbitrary credential-bearing config are
+// removed: GIT_ASKPASS, GIT_SSH, GIT_SSH_COMMAND (credential helpers and
+// remote-access commands), GIT_CONFIG_PARAMETERS and the
+// GIT_CONFIG_COUNT/GIT_CONFIG_KEY_n/GIT_CONFIG_VALUE_n tuple (arbitrary git
+// config, e.g. http.extraHeader with credentials).
 func checkCredentialEnv(key string) bool {
 	switch key {
 	case "PI_CODING_AGENT_DIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR":
 		return true
 	}
-	for _, prefix := range []string{"CV_", "CLICKVIBE_", "FEISHU_", "GH_", "GITHUB_", "GIT_", "SSH_"} {
+	for _, prefix := range []string{"CV_", "CLICKVIBE_", "FEISHU_", "GH_", "GITHUB_", "SSH_"} {
 		if strings.HasPrefix(key, prefix) {
 			return true
 		}
+	}
+	if strings.HasPrefix(key, "GIT_") {
+		switch key {
+		case "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT":
+			return false
+		case "GIT_ASKPASS", "GIT_SSH", "GIT_SSH_COMMAND",
+			"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT":
+			return true
+		}
+		if strings.HasPrefix(key, "GIT_CONFIG_KEY_") || strings.HasPrefix(key, "GIT_CONFIG_VALUE_") {
+			return true
+		}
+		// Any other GIT_ variable (GIT_TRACE_*, GIT_SSL_*, GIT_HTTP_*...) is
+		// not a documented build input; keep it out of the check environment.
+		return true
 	}
 	for _, part := range strings.Split(strings.ToUpper(key), "_") {
 		switch part {
