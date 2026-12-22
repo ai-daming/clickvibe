@@ -7,7 +7,9 @@ package team
 // the observed exit status (or signal), the measured duration and a
 // structured report. Existing check return values, error wording and gates
 // stay unchanged: capture is fail-open, a failed capture is a named gap, and
-// an interrupted check is never re-run to fill a missing record.
+// an interrupted check is never re-run to fill a missing record. The check
+// subprocess runs without credential environment variables (check_redact.go),
+// and the archived stream is redacted incrementally before spooling.
 
 import (
 	"bytes"
@@ -118,35 +120,52 @@ func (g *checkGapRecorder) snapshot() []string {
 }
 
 // checkStreamWriter taps one raw stream: every byte the child writes is
-// appended to the live spool before the primary consumer sees it, while the
-// byte count remains available even when spooling fails. It never changes
-// the child's write result.
+// observed for the byte count, and — when archiving — passed through the
+// streaming credential redactor before it is appended to the live spool.
+// It never changes the child's write result.
 type checkStreamWriter struct {
-	journal EvidenceJournal
-	ident   EvidenceIdent
-	rel     string
-	gaps    *checkGapRecorder
-	diag    func(string) string
-	bytes   atomic.Int64
+	journal  EvidenceJournal
+	ident    EvidenceIdent
+	rel      string
+	gaps     *checkGapRecorder
+	diag     func(string) string
+	bytes    atomic.Int64
+	redactor *checkRedactor
 }
 
 func (w *checkStreamWriter) Write(p []byte) (int, error) {
 	w.bytes.Add(int64(len(p)))
-	if w.journal != nil {
-		if err := w.journal.EvidenceFragment(w.ident, w.rel, p); err != nil {
-			w.gaps.add("capture " + w.rel + ": " + w.diag(err.Error()))
-		}
+	if w.journal == nil {
+		return len(p), nil
+	}
+	if w.redactor != nil {
+		w.redactor.Write(p)
+	} else {
+		w.emit(p)
 	}
 	return len(p), nil
 }
 
-// redactCheckText removes the claim-scoped directory path and credential
-// shapes from report metadata and bounded diagnostics. Raw streams stay
-// byte-exact; only derived metadata is redacted.
-func (t *team) redactCheckText(s string) string {
-	if t != nil && t.dir != "" {
-		s = strings.ReplaceAll(s, t.dir, "[claim]")
+func (w *checkStreamWriter) emit(p []byte) {
+	if len(p) == 0 || w.journal == nil {
+		return
 	}
+	if err := w.journal.EvidenceFragment(w.ident, w.rel, p); err != nil {
+		w.gaps.add("capture " + w.rel + ": " + w.diag(err.Error()))
+	}
+}
+
+func (w *checkStreamWriter) flush() {
+	if w.redactor != nil {
+		w.redactor.Flush()
+	}
+}
+
+// redactCheckText removes the claim-scoped directory path, claim key and
+// credential shapes from report metadata and bounded diagnostics. The raw
+// archive stream uses the same rules through the streaming redactor.
+func (t *team) redactCheckText(s string) string {
+	s = string(checkRedactedBytes(t, []byte(s)))
 	return redactSecrets(s)
 }
 
@@ -299,6 +318,10 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 	}
 	stdoutTap := &checkStreamWriter{journal: captureJournal, ident: ident, rel: "bodies/stdout.raw", gaps: gaps, diag: t.checkDiagnostic}
 	stderrTap := &checkStreamWriter{journal: captureJournal, ident: ident, rel: "bodies/stderr.raw", gaps: gaps, diag: t.checkDiagnostic}
+	if useJournal {
+		stdoutTap.redactor = newCheckRedactor(t, stdoutTap.emit)
+		stderrTap.redactor = newCheckRedactor(t, stderrTap.emit)
+	}
 	var stdout bytes.Buffer
 
 	var commit string
@@ -363,15 +386,20 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 		report.StdoutBytes = stdoutTap.bytes.Load()
 		report.StderrBytes = stderrTap.bytes.Load()
 		report.Gaps = gaps.snapshot()
+		// Flush any held trailing redaction candidate before the record
+		// closes, so the live spool and the final body contain every byte.
+		stdoutTap.flush()
+		stderrTap.flush()
 		if !useJournal {
 			return
 		}
 		bodies := map[string]string{}
-		if out := stdout.String(); out != "" {
+		if len(stdout.Bytes()) > 0 {
 			// stdout is already kept whole for the existing return contract:
-			// writing it once at the end guarantees the final original is
-			// complete even if a live fragment failed transiently.
-			bodies["bodies/stdout.raw"] = out
+			// writing the redacted complete stream once at the end guarantees
+			// the final original is complete even if a live fragment failed
+			// transiently. The raw bytes returned to the caller are untouched.
+			bodies["bodies/stdout.raw"] = string(checkRedactedBytes(t, stdout.Bytes()))
 		}
 		if b, err := json.Marshal(report); err == nil {
 			bodies["bodies/report.json"] = string(b)
@@ -418,7 +446,7 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 		}
 	}
 
-	cmd := newCommand(ctx, boxed, wt, env)
+	cmd := newCheckCommand(ctx, boxed, wt, env)
 	bounded := &boundedTail{max: textBound}
 	cmd.Stdout = io.MultiWriter(&stdout, stdoutTap)
 	cmd.Stderr = io.MultiWriter(bounded, stderrTap)
@@ -428,7 +456,7 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 	if startErr := cmd.Start(); startErr != nil {
 		// Keep the exact failure shape runModelCommandWithStdout produces.
 		causeSource := startErr.Error()
-		e := fmt.Errorf("%s: %s", filepath.Base(boxed[0]), redactSecrets(tailLine(causeSource)))
+		e := fmt.Errorf("%s: %s", filepath.Base(boxed[0]), t.redactCheckText(tailLine(causeSource)))
 		if protocol.TransientWording(causeSource) {
 			err = &transientCommand{err: e}
 		} else {
@@ -455,7 +483,7 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 		if len(bounded.bytes()) > 0 {
 			causeSource += "\n" + string(bounded.bytes())
 		}
-		e := fmt.Errorf("%s: %s", filepath.Base(boxed[0]), redactSecrets(tailLine(causeSource)))
+		e := fmt.Errorf("%s: %s", filepath.Base(boxed[0]), t.redactCheckText(tailLine(causeSource)))
 		if protocol.TransientWording(causeSource) {
 			err = &transientCommand{err: e}
 		} else {
