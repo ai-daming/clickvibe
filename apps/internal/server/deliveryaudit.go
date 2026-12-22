@@ -19,6 +19,8 @@ package server
 // the delivery it observes.
 
 import (
+	"context"
+	"errors"
 	"strconv"
 	"time"
 
@@ -91,7 +93,11 @@ func deliveryReq(pr p.Project, i p.Issue, stage, head string, round int) string 
 // directory — the same store every log query and the #636 archival sweep
 // walk — so a human operation, its delivery writes and their final
 // effects share one lifecycle: online, packed, and deduplicated by the
-// archive's own fingerprints. The event id is derived from the request
+// archive's own fingerprints, and every non-archived write is durably
+// preserved by the shared #706 preservation: the canonical event is kept
+// under auditspool/, shown as a bounded gap, and replayed exactly once
+// once the archive is writable again — recovery writes only the audit
+// record, never a delivery write. The event id is derived from the request
 // identity, review round, outcome and attempt number: an idempotent
 // replay — a lost response reconciled by reading, a duplicate callback,
 // a restarted Server re-deriving the same chain state — maps to the
@@ -154,10 +160,19 @@ func (s *Server) auditDeliveryRec(pr p.Project, i p.Issue, d *decision, stage, o
 	// stage, or a genuinely different cause of the same stage outcome
 	// each keep their own record.
 	e.ID = hash(eventFingerprint(e), deliveryAttempt(d, stage))
-	if err := s.recordAudit(e); err != nil {
+	// The shared preservation writes through even a canceled request and
+	// keeps the canonical fact across restart; nothing here repeats an
+	// external write.
+	if res := s.PreserveAudit(context.Background(), e); res.Outcome != p.AuditArchived {
 		// One bounded diagnostic line, never a delivery failure and never
-		// a second write attempt.
-		s.issueArchNote("delivery audit "+pr.Name+"#"+i.ID, err)
+		// a second write attempt; a preserved fact stays visible as a gap
+		// until recovery supplements it, while an unpreserved fact is
+		// stated explicitly instead of being silently dropped.
+		cause := "审计未能保全: " + res.Diagnostic
+		if res.Outcome == p.AuditPreservedPending {
+			cause = "审计已保全待补: " + res.Diagnostic
+		}
+		s.issueArchNote("delivery audit "+pr.Name+"#"+i.ID, errors.New(cause))
 	}
 }
 

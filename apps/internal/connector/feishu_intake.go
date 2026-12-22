@@ -134,25 +134,28 @@ func (h *feishuHub) onRoundUpdate(convID string, rs RoundState) {
 		RequestID: requestKey, Effect: "round=" + strconv.FormatInt(rs.Seq, 10) + " step=" + strconv.Itoa(roundLastN(rs))}
 	if cardID == "" {
 		card := intakeCard(rs)
+		f := intakeAudit
+		f.Entry, f.Version, f.Outcome = auditEntryIntakeSend, cardVersion(card), auditSent
+		att := h.beginAttempt(auditAttemptMeta{Kind: "intake_send", ConvID: cid, Target: root,
+			RequestID: requestKey}, f)
 		id, err := h.cli.sendCard(ctx, root, requestKey, card)
 		if err == nil && (!validFsID(id) || id == root) {
 			err = failf("feishu 进展卡片首发", "服务返回非法消息号")
 		}
-		f := intakeAudit
-		f.Entry, f.MessageID, f.Version, f.Outcome = auditEntryIntakeSend, id, cardVersion(card), auditSent
+		f.MessageID = id
 		if err != nil {
 			f.Outcome = auditFailed
 			if fsOutcomeUnknown(err) {
 				f.Outcome = auditUnconfirmed
 			}
 			f.Reason = errMessage(err, h.secrets)
-			h.audit(f)
+			h.finishAttempt(att, f)
 			// Unknown outcome: the persisted sentinel forbids a repost. The
 			// round itself is untouched; its final reply arrives reliably.
 			h.logf("intake: feishu 进展卡片首发未确认: %s", errMessage(err, h.secrets))
 			return
 		}
-		h.audit(f)
+		h.finishAttempt(att, f)
 		h.eng.mu.Lock()
 		defer h.eng.mu.Unlock()
 		if c := h.eng.st.st.Convs[cid]; c != nil {
@@ -172,21 +175,22 @@ func (h *feishuHub) onRoundUpdate(convID string, rs RoundState) {
 		return
 	}
 	card := intakeCard(rs)
+	f := intakeAudit
+	f.Entry, f.MessageID, f.Version, f.Outcome = auditEntryIntakeEdit, cardID, cardVersion(card), auditConfirmed
+	att := h.beginAttempt(auditAttemptMeta{Kind: "intake_patch", ConvID: cid, Target: cardID,
+		RequestID: requestKey}, f)
 	if err := h.cli.patchCard(ctx, cardID, card); err != nil {
-		f := intakeAudit
-		f.Entry, f.MessageID, f.Version, f.Outcome = auditEntryIntakeEdit, cardID, cardVersion(card), auditFailed
+		f.Outcome = auditFailed
 		if fsOutcomeUnknown(err) {
 			f.Outcome = auditUnconfirmed
 		}
 		f.Reason = errMessage(err, h.secrets)
-		h.audit(f)
+		h.finishAttempt(att, f)
 		h.logf("intake: feishu 进展卡片更新未确认: %s", errMessage(err, h.secrets))
 		h.markIntake(cid, now, roundLastN(rs), true)
 		return
 	}
-	f := intakeAudit
-	f.Entry, f.MessageID, f.Version, f.Outcome = auditEntryIntakeEdit, cardID, cardVersion(card), auditConfirmed
-	h.audit(f)
+	h.finishAttempt(att, f)
 	h.markIntake(cid, now, roundLastN(rs), false)
 }
 
@@ -207,14 +211,16 @@ func (h *feishuHub) foldIntake(ctx context.Context, cid, root, cardID string, rs
 		if attempt > 0 {
 			time.Sleep(h.foldBackoff << (attempt - 1))
 		}
+		f := base
+		f.Outcome = auditConfirmed
+		f.Effect = "attempt " + strconv.Itoa(attempt+1) + "/" + strconv.Itoa(h.foldRetries+1) + " terminal fold"
+		att := h.beginAttempt(auditAttemptMeta{Kind: "intake_fold", ConvID: cid, Target: cardID,
+			RequestID: base.RequestID}, f)
 		actx, cancel := context.WithTimeout(ctx, fsNoticeTimeout)
 		err = h.cli.patchCard(actx, cardID, card)
 		cancel()
-		f := base
-		f.Effect = "attempt " + strconv.Itoa(attempt+1) + "/" + strconv.Itoa(h.foldRetries+1) + " terminal fold"
 		if err == nil {
-			f.Outcome = auditConfirmed
-			h.audit(f)
+			h.finishAttempt(att, f)
 			h.markIntake(cid, at, roundLastN(rs), false)
 			return
 		}
@@ -223,15 +229,17 @@ func (h *feishuHub) foldIntake(ctx context.Context, cid, root, cardID string, rs
 			f.Outcome = auditUnconfirmed
 		}
 		f.Reason = errMessage(err, h.secrets)
-		h.audit(f)
+		h.finishAttempt(att, f)
 	}
 	actx, cancel := context.WithTimeout(ctx, fsNoticeTimeout)
 	defer cancel()
 	recall := auditFact{Project: base.Project, Issue: base.Issue, Actor: base.Actor,
 		Entry: auditEntryIntakeRecall, RequestID: base.RequestID + "-recall", MessageID: cardID,
 		Version: version, Outcome: auditSent, Effect: "terminal fold failed; recall card"}
+	ratt := h.beginAttempt(auditAttemptMeta{Kind: "intake_recall", ConvID: cid, Target: cardID,
+		RequestID: recall.RequestID}, recall)
 	if recallErr := h.cli.recallMessage(actx, cardID); recallErr == nil {
-		h.audit(recall)
+		h.finishAttempt(ratt, recall)
 		return
 	} else {
 		recall.Outcome = auditFailed
@@ -239,16 +247,18 @@ func (h *feishuHub) foldIntake(ctx context.Context, cid, root, cardID string, rs
 			recall.Outcome = auditUnconfirmed
 		}
 		recall.Reason = errMessage(recallErr, h.secrets)
-		h.audit(recall)
+		h.finishAttempt(ratt, recall)
 	}
 	notice := auditFact{Project: base.Project, Issue: base.Issue, Actor: base.Actor,
 		Entry: auditEntryIntakeClose, RequestID: "intake-close-" + cardID,
 		Outcome: auditSent, Effect: "terminal card degraded to closing reply"}
+	natt := h.beginAttempt(auditAttemptMeta{Kind: "intake_close", ConvID: cid, Target: root,
+		RequestID: notice.RequestID}, notice)
 	noticeID, replyErr := h.cli.replyReceipt(ctx, root, "intake-close-"+cardID,
 		"本轮已结束：进度卡片未能正常收尾，结果以下方回复为准。")
 	notice.MessageID = noticeID
 	if replyErr == nil {
-		h.audit(notice)
+		h.finishAttempt(natt, notice)
 		return
 	}
 	notice.Outcome = auditFailed
@@ -256,7 +266,7 @@ func (h *feishuHub) foldIntake(ctx context.Context, cid, root, cardID string, rs
 		notice.Outcome = auditUnconfirmed
 	}
 	notice.Reason = errMessage(replyErr, h.secrets)
-	h.audit(notice)
+	h.finishAttempt(natt, notice)
 	h.logf("intake: feishu 终态卡片收尾降级未确认: %s", errMessage(replyErr, h.secrets))
 }
 
@@ -303,22 +313,25 @@ func (h *feishuHub) flushIntake(cid string, seq int64) {
 	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
 	defer cancel()
 	card := intakeCard(rs)
+	reqKey := "intake-" + cid + "-" + strconv.FormatInt(seq, 10)
 	f := auditFact{Project: auditProject, Issue: auditIssue, Actor: auditActor,
-		Entry: auditEntryIntakeEdit, RequestID: "intake-" + cid + "-" + strconv.FormatInt(seq, 10),
+		Entry: auditEntryIntakeEdit, RequestID: reqKey,
 		MessageID: cardID, Version: cardVersion(card), Outcome: auditConfirmed,
 		Effect: "round=" + strconv.FormatInt(seq, 10) + " step=" + strconv.Itoa(roundLastN(rs)) + " flush"}
+	att := h.beginAttempt(auditAttemptMeta{Kind: "intake_patch", ConvID: cid, Target: cardID,
+		RequestID: reqKey}, f)
 	if err := h.cli.patchCard(ctx, cardID, card); err != nil {
 		f.Outcome = auditFailed
 		if fsOutcomeUnknown(err) {
 			f.Outcome = auditUnconfirmed
 		}
 		f.Reason = errMessage(err, h.secrets)
-		h.audit(f)
+		h.finishAttempt(att, f)
 		h.logf("intake: feishu 进展卡片补发未确认: %s", errMessage(err, h.secrets))
 		h.markIntake(cid, at, roundLastN(rs), true)
 		return
 	}
-	h.audit(f)
+	h.finishAttempt(att, f)
 	h.markIntake(cid, at, roundLastN(rs), false)
 }
 

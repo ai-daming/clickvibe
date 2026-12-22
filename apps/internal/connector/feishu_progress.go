@@ -94,24 +94,27 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	defer cancel()
 	if cardID == "" {
 		card := progressCard(issue, s)
+		f := auditFact{Project: project, Issue: issue, Entry: auditEntryProgressSend,
+			RequestID: "progress-" + root, Version: cardVersion(card),
+			Outcome: auditSent, Effect: "stage=" + s.Stage}
+		att := h.beginAttempt(auditAttemptMeta{Kind: "progress_send", ConvID: cid, Target: root,
+			RequestID: "progress-" + root}, f)
 		id, err := h.cli.sendCard(ctx, root, "progress-"+root, card)
 		if err == nil && (!validFsID(id) || id == root) {
 			err = failf("feishu 进展卡片首发", "服务返回非法消息号")
 		}
-		f := auditFact{Project: project, Issue: issue, Entry: auditEntryProgressSend,
-			RequestID: "progress-" + root, MessageID: id, Version: cardVersion(card),
-			Outcome: auditSent, Effect: "stage=" + s.Stage}
+		f.MessageID = id
 		if err != nil {
 			f.Outcome = auditFailed
 			if fsOutcomeUnknown(err) {
 				f.Outcome = auditUnconfirmed
 			}
 			f.Reason = errMessage(err, h.secrets)
-			h.audit(f)
+			h.finishAttempt(att, f)
 			h.logf("intake: feishu 进展卡片首发未确认: %s", errMessage(err, h.secrets))
 			return
 		}
-		h.audit(f)
+		h.finishAttempt(att, f)
 		h.eng.mu.Lock()
 		defer h.eng.mu.Unlock()
 		if c := h.eng.st.st.Convs[cid]; c != nil {
@@ -127,21 +130,23 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		return
 	}
 	card := progressCard(issue, s)
+	f := auditFact{Project: project, Issue: issue, Entry: auditEntryProgressEdit,
+		RequestID: "progress-" + root, MessageID: cardID, Version: cardVersion(card),
+		Outcome: auditConfirmed, Effect: "stage=" + s.Stage}
+	att := h.beginAttempt(auditAttemptMeta{Kind: "progress_patch", ConvID: cid, Target: cardID,
+		RequestID: "progress-" + root}, f)
 	if err := h.cli.patchCard(ctx, cardID, card); err != nil {
-		f := auditFact{Project: project, Issue: issue, Entry: auditEntryProgressEdit,
-			RequestID: "progress-" + root, MessageID: cardID, Version: cardVersion(card),
-			Outcome: auditFailed, Reason: errMessage(err, h.secrets), Effect: "stage=" + s.Stage}
+		f.Outcome = auditFailed
 		if fsOutcomeUnknown(err) {
 			f.Outcome = auditUnconfirmed
 		}
-		h.audit(f)
+		f.Reason = errMessage(err, h.secrets)
+		h.finishAttempt(att, f)
 		h.logf("intake: feishu 进展卡片更新未确认: %s", errMessage(err, h.secrets))
 		h.markProgress(cid, s, now, true)
 		return
 	}
-	h.audit(auditFact{Project: project, Issue: issue, Entry: auditEntryProgressEdit,
-		RequestID: "progress-" + root, MessageID: cardID, Version: cardVersion(card),
-		Outcome: auditConfirmed, Effect: "stage=" + s.Stage})
+	h.finishAttempt(att, f)
 	h.markProgress(cid, s, now, false)
 }
 
