@@ -34,13 +34,46 @@ var STALL_PLACEHOLDER = {
 function stallLine(it) {
   var s = it.question_id ? 'waiting' : it.status;
   if (!STALLED_STATUS[s]) return '';
-  var d = String(it.detail || '').replace(/\s+/g, ' ').trim();
+  var d = String(localDetail(it) || '').replace(/\s+/g, ' ').trim();
   if (d) return d.length > 160 ? d.slice(0, 160) + '…' : d;
   return STALL_PLACEHOLDER[s] || '';
 }
 CV.stallLine = stallLine;
+/* 自动退避等待（Status=blocked 且带 wait_kind）与真正受阻（无 wait_kind）
+   的区分口径与 Server 一致：自动等待无需人工介入，徽标不渲染为"受阻"。
+   wait_next 是协议新增的可选 RFC3339 时间戳；旧服务端响应缺失时全部
+   回退到 detail 原文，绝不报错，也绝不本地猜测时间。 */
+function autoWait(it) {
+  return !!it && it.status === 'blocked' && typeof it.wait_kind === 'string' && it.wait_kind !== '';
+}
+CV.autoWait = autoWait;
+/* 下次重试/复检时间按浏览器本地时区渲染；无法解析时返回空串（调用方
+   回退到 Server 权威 detail，不显示错的时间）。 */
+function waitNextText(it) {
+  if (!autoWait(it) || typeof it.wait_next !== 'string' || it.wait_next === '') return '';
+  var t = new Date(it.wait_next);
+  if (isNaN(t.getTime())) return '';
+  return t.toLocaleString('zh-CN', { hour12: false });
+}
+CV.waitNextText = waitNextText;
+/* detail 里的裸时间是 Server 主机时区渲染的；客户端持有结构化
+   wait_next 时，把 detail 中第一个裸时间替换为本地时区渲染，避免同一
+   行内出现两个口径。无 wait_next（旧数据）时保持 detail 原文。 */
+var BARE_TIME_RE = /\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}/;
+function localDetail(it) {
+  var d = String((it && it.detail) || '');
+  var t = waitNextText(it);
+  if (!t) return d;
+  return d.replace(BARE_TIME_RE, t);
+}
+CV.localDetail = localDetail;
 function statusBadge(it) {
   var b = document.createElement('span');
+  if (autoWait(it)) {
+    b.className = 'badge autowait';
+    b.textContent = '自动重试中';
+    return b;
+  }
   b.className = 'badge ' + (it.question_id ? 'waiting' : it.status);
   b.textContent = it.question_id ? '等待你答复' : statusText(it.status);
   return b;
@@ -461,7 +494,11 @@ function updateDetails(container, it, header, technical) {
   box.appendChild(h);
   kvLine(box, '项目', it.project);
   kvLine(box, 'Issue', it.issue.id);
-  if (!it.question_id) kvLine(technical, '状态说明', it.detail || '');
+  if (!it.question_id) kvLine(technical, '状态说明', localDetail(it));
+  if (autoWait(it)) {
+    var t = waitNextText(it);
+    if (t) kvLine(technical, '下次重试', t);
+  }
   if (it.issue.url) {
     var u = document.createElement('div'); u.className = 'kv'; u.textContent = '链接：';
     u.appendChild(safeLink(it.issue.url)); box.appendChild(u);

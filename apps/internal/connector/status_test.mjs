@@ -4,6 +4,7 @@
    顶部汇总统计、失败清理（不泄露响应原文）与可见性生命周期。
    运行：node apps/internal/connector/status_test.mjs */
 import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -589,6 +590,55 @@ test('阻塞态原因行：CI 正常等待与外部故障等待的真实 detail 
     s.window.CV.stallLine({ status: 'blocked', detail: ci.replace(/\s+/g, ' ') }),
     'whitespace in the wait line collapses for one console line');
 });
+
+test('自动等待与真正受阻的区分：wait_kind 徽标不渲染为受阻，缺 wait_next 平稳回退', () => {
+  const s = makeSandbox();
+  const CV = s.window.CV;
+  const auto = { status: 'blocked', wait_kind: 'remote', wait_next: '2026-12-22T06:05:09Z',
+    detail: '外部服务暂时不可用，自动退避等待（第 2 次，将于 2026-12-22 06:05:09 自动重试，无需人工介入）：HTTP 503' };
+  // 徽标口径：自动退避不再是"受阻"，真正受阻（无 wait_kind）与暂停保持人工口径。
+  assert.ok(CV.autoWait(auto), 'blocked with wait_kind must be recognized as an automatic wait');
+  assert.ok(!CV.autoWait({ status: 'blocked', detail: '当前受阻。' }), 'blocked without wait_kind is a true block');
+  assert.ok(!CV.autoWait({ status: 'paused', wait_kind: 'remote' }), 'paused is a human hold, never an automatic wait');
+  assert.ok(!CV.autoWait(null) && !CV.autoWait({ status: 'blocked' }), 'missing fields degrade to false');
+  // 时间：无法解析或缺失时返回空串，绝不报错、绝不本地猜测。
+  assert.strictEqual(CV.waitNextText(auto), new Date('2026-12-22T06:05:09Z').toLocaleString('zh-CN', { hour12: false }));
+  assert.strictEqual(CV.waitNextText({ status: 'blocked', wait_kind: 'remote' }), '', 'legacy item without wait_next falls back quietly');
+  assert.strictEqual(CV.waitNextText({ status: 'blocked', wait_kind: 'remote', wait_next: 'not-a-time' }), '');
+  // detail 回退：无 wait_next 时原文透出（含 Server 已改写的自动重试文案）。
+  const legacy = { status: 'blocked', wait_kind: 'remote', detail: '外部服务暂时不可用，自动退避等待（第 2 次，将于 2026-12-22 06:05:09 自动重试，无需人工介入）：HTTP 503' };
+  assert.strictEqual(CV.localDetail(legacy), legacy.detail);
+  // 有 wait_next 时同一行只保留一个时间口径：裸服务器时间被替换为本地渲染。
+  const local = CV.localDetail(auto);
+  const want = CV.waitNextText(auto);
+  assert.ok(local.includes(want), 'detail must carry the client-local rendering: ' + local);
+  assert.ok(!/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(local),
+    'detail must not keep the bare server time alongside the local one: ' + local);
+});
+
+test('下次重试时间按客户端本地时区渲染：UTC 服务器时间在东八区客户端呈现为本地时间', () => {
+  // 子进程固定 TZ=Asia/Shanghai 复跑同一沙箱（CV_TZ_PROBE=1 只跑探针），
+  // 验证换算而非同时区回显：东八区客户端看到 14:05:09，不再出现 UTC 的 06:05。
+  const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url)], {
+    env: { ...process.env, TZ: 'Asia/Shanghai', CV_TZ_PROBE: '1' }, encoding: 'utf8',
+  });
+  assert.strictEqual(r.status, 0, 'TZ probe failed: ' + r.stderr);
+  assert.ok(r.stdout.includes('probe-ok'));
+});
+
+if (process.env.CV_TZ_PROBE) {
+  const s = makeSandbox();
+  const CV = s.window.CV;
+  const it = { status: 'blocked', wait_kind: 'remote', wait_next: '2026-12-22T06:05:09Z',
+    detail: '外部服务暂时不可用，自动退避等待（第 2 次，将于 2026-12-22 06:05:09 自动重试，无需人工介入）：HTTP 503' };
+  const t = CV.waitNextText(it);
+  assert.ok(t.includes('2026/12/22 14:05:09'), 'local tz rendering, got: ' + t);
+  assert.ok(!t.includes('06:05:09'), 'UTC clock must not leak: ' + t);
+  const d = CV.localDetail(it);
+  assert.ok(d.includes('14:05:09') && !d.includes('06:05:09'), 'detail re-render in local tz: ' + d);
+  console.log('probe-ok');
+  process.exit(0);
+}
 
 (async () => {
   let failed = 0;

@@ -61,6 +61,8 @@
   .discussion.waiting #discussion-text { border-color:#ea580c; }
   .badge.running { background:var(--accent-weak); color:var(--accent); }
   .badge.blocked { background:var(--warn-weak); color:var(--warn); }
+  /* 自动退避等待：无需人工介入，用平静的强调色，不用受阻/等待答复的警示色。 */
+  .badge.autowait { background:var(--accent-weak); color:var(--accent); }
   .badge.needs_input { background:#fbefff; color:var(--violet); }
   .badge.done { background:#e7f6ef; color:#0a7d4f; }
   .badge.failed { background:#fde8e8; color:#b42318; }
