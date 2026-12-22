@@ -21,7 +21,11 @@ import (
 )
 
 type Config struct {
-	Listen       string   `json:"listen"`
+	Listen string `json:"listen"`
+	// DataDir optionally pins the Intake state root (durable call-evidence
+	// spool). Empty uses the per-user configuration directory; old configs
+	// need no manual change.
+	DataDir      string   `json:"data_dir,omitempty"`
 	Server       string   `json:"server"`
 	Model        []string `json:"model"`
 	ModelTimeout int      `json:"model_timeout"`
@@ -37,7 +41,7 @@ func Handler(cfg Config, token string) http.Handler {
 	if timeout <= 0 {
 		timeout = 90 * time.Second
 	}
-	model := modelRunner{argv: cfg.Model, timeout: timeout, secrets: []string{token}, transcriber: speechTranscriberFor(cfg.Transcribe)}
+	model := modelRunner{argv: cfg.Model, timeout: timeout, secrets: []string{token}, transcriber: speechTranscriberFor(cfg.Transcribe), requireEvidence: true}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -77,7 +81,16 @@ func Handler(cfg Config, token string) http.Handler {
 				flusher.Flush()
 			}
 		}
-		result, err := model.turn(ctx, intakeapi.NewClient(cfg.Server, token, q.Scope), q, emit)
+		desk := intakeapi.NewClient(cfg.Server, token, q.Scope)
+		var sink archiveWriter = desk
+		if q.ArchiveToken != "" {
+			sink = intakeapi.NewArchiveClient(cfg.Server, token, q.ArchiveToken)
+		}
+		mr := model
+		mr.capture = newRoundCapture(cfg, token, q, sink)
+		result, err := mr.turn(ctx, desk, q, emit)
+		mr.capture.finalize(q, result)
+		mr.capture.handoff(ctx)
 		if errors.Is(err, errConflict) {
 			result = dialog.Response{Conflict: "mixed"}
 		} else if err != nil {
@@ -140,6 +153,11 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	actions := &chatActions{pending: q.Pending, authorized: q.Start}
 	prompt := buildPrompt(q.Project, items, q.Messages[:last], cur.Text, cur.Attachments, issueContract) + actions.context()
 	media := &materialTurn{inputs: map[string]Attachment{}, limit: dialog.WebMaterialBytes, readFile: func(a Attachment) ([]byte, error) { return desk.Material(ctx, a.ID) }, transcriber: m.transcriber}
+	media.observe = func(a Attachment, b []byte) {
+		if m.capture != nil {
+			m.capture.observeMaterial(a, b)
+		}
+	}
 	if q.Feishu {
 		media.limit = dialog.FsMaterialBytes
 	}
@@ -221,6 +239,9 @@ func (m *modelRunner) confirm(ctx context.Context, desk *intakeapi.Client, q dia
 			return nil
 		}
 	}
-	_, err := desk.Create(ctx, q.Project, d.Title, d.Body, d.RequestID)
+	iss, err := desk.Create(ctx, q.Project, d.Title, d.Body, d.RequestID)
+	if err == nil && m.capture != nil {
+		m.capture.setIssue(iss.ID)
+	}
 	return err
 }

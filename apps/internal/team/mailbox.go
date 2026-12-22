@@ -1,6 +1,9 @@
 package team
 
-import "strings"
+import (
+	"strings"
+	"time"
+)
 
 // One member's ordered claim window over the team inbox (#735).
 //
@@ -129,7 +132,26 @@ func (s *toolSession) confirmInput(id uint64) []msg {
 			_ = t.logf(s.ctx, m.id, m.role, "received", v.From, v.Text)
 		}
 	}
+	s.emitReceivedEvidence(seen)
 	return seen
+}
+
+// emitReceivedEvidence closes one received message evidence record per
+// message that actually entered the model's context: each gets its own
+// sequence, duplicate texts stay individually pairable with their send, and
+// only a confirmed claim reaches here.
+func (s *toolSession) emitReceivedEvidence(msgs []msg) {
+	t, m := s.team, s.me
+	if t == nil || m == nil {
+		return
+	}
+	for _, v := range msgs {
+		text, _ := t.evidenceBody(v.Text)
+		now := time.Now()
+		t.emitEvidence(m, EvidenceRecord{Ident: t.evidenceIdent(EvidenceMessage, m),
+			Outcome: "received", StartedAt: now, EndedAt: now,
+			Bodies: map[string]string{"bodies/from.txt": v.From, "bodies/message.txt": text}})
+	}
 }
 
 // releaseInput returns the session's single unconfirmed batch to the front

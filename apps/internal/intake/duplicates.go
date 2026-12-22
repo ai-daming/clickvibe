@@ -75,16 +75,24 @@ func (m *modelRunner) recheckDuplicates(ctx context.Context, project, title, bod
 	defer cancel()
 	var capture proposal
 	h := modeltools.Handler{Definitions: []modeltools.Definition{draftTool}, Call: capture.call}
-	if _, err := m.invoke(ctx, recheckPrompt(project, title, body, items), h); err != nil {
+	if _, err := m.invoke(ctx, "duplicate_recheck", recheckPrompt(project, title, body, items), h); err != nil {
+		m.decideLast("")
 		return nil, err
 	}
 	capture.mu.Lock()
 	defer capture.mu.Unlock()
 	if capture.draft.Title == "" {
+		m.decideLast("invalid")
 		return nil, failStatus(422, "model", "复核未收到有效的 cv_draft，已阻止建单")
 	}
 	if capture.draft.Create {
+		m.decideLast("invalid")
 		return nil, failStatus(422, "model", "复核只接受查重结果，不允许自动建单")
+	}
+	if len(capture.draft.Duplicates) == 0 {
+		m.decideLast("none")
+	} else {
+		m.decideLast("duplicates:" + strings.Join(capture.draft.Duplicates, ","))
 	}
 	return capture.draft.Duplicates, nil
 }

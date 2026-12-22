@@ -614,12 +614,34 @@ type Host interface {
 	List(ctx context.Context) ([]Issue, error)
 	Get(ctx context.Context, id string) (Issue, error)
 	Create(ctx context.Context, title, body, requestID string) (Issue, error)
+	// FindCreate reports the issue an earlier Create call of requestID
+	// produced, using the backend's exact request-marker lookup across all
+	// states without writing anything. found is false when no issue carries
+	// the marker; whether a miss proves that nothing was created depends on
+	// the backend (host.CreateMissFinal).
+	FindCreate(ctx context.Context, requestID string) (Issue, bool, error)
 	Base(ctx context.Context) (string, error)
 	Lookup(ctx context.Context, issueID, branch string) (PR, error) // empty PR if absent
 	Publish(ctx context.Context, issue Issue, branch, head, base, summary string) (PR, error)
 	RecordReview(ctx context.Context, pr PR, review Review) error
 	Merge(ctx context.Context, pr PR) error // verify exact head/base and configured checks
 	Close(ctx context.Context, id string) error
+}
+
+// PreflightError marks a Create failure that happened before any remote
+// mutation was attempted (for example a failed read-only idempotency
+// preflight), so a retry may safely write again: the caller may unbind a
+// digest-only create receipt instead of keeping it permanently
+// reconcile-only.
+type PreflightError struct{ Err error }
+
+func (e *PreflightError) Error() string { return e.Err.Error() }
+func (e *PreflightError) Unwrap() error { return e.Err }
+
+// Preflight reports whether err is a definite preflight create failure.
+func Preflight(err error) bool {
+	var p *PreflightError
+	return errors.As(err, &p)
 }
 
 // Sink is already bound to the current claim. Calls must be safe concurrently.
@@ -648,13 +670,38 @@ type Sink interface {
 }
 
 // ReviewRecorder is implemented by sinks that persist formal review
-// conclusions while the run continues, so an interrupted run never loses
-// what a reviewer already concluded. Unlike Spec or Propose, a failed or
-// unsupported record is a visible gap, never a false approval: the Team
-// notes it and the delivered result still carries the last conclusion. The
+// records — the Lead's invitation and design-reset records and every
+// reviewer conclusion — while the run continues. Acceptance and persistence
+// are one boundary: a formal handoff is accepted only once the Server
+// confirms the exact record (or its authoritative history already holds it),
+// so an accepted conclusion survives interruption and cross-Runner reclaim
+// through the Server's durable history, while one interrupted before
+// confirmation leaves no record and is restated by the Reviewer. Recording
+// is mandatory for formal review: a sink without this capability fails
+// closed instead of reporting an unpersisted round as recorded, and a failed
+// or unconfirmed write stays a visible gap, never a false approval. The
 // Server accepts a record only under the live claim.
 type ReviewRecorder interface {
 	RecordReview(ctx context.Context, r Review) error
+}
+
+// ReviewHistoryReader is implemented by sinks that can read the issue's
+// recorded formal review history under the live claim. The Team uses it to
+// reconcile a record write whose outcome is unknown: it checks the Server's
+// authoritative facts before retrying, adopts a record that already landed,
+// and only re-submits the exact same record after confirming the Server does
+// not hold it and the round is still next in order under the live claim.
+type ReviewHistoryReader interface {
+	ReviewRounds(ctx context.Context) ([]Review, error)
+}
+
+// WriteRejectedError marks an external write the backend definitively refused
+// before applying anything — for example a validation rejection or a revoked
+// claim. The caller may report it as not written; any other write failure is
+// an unknown outcome whose authoritative facts must be checked first.
+type WriteRejectedError interface {
+	error
+	WriteRejected() bool
 }
 
 // BodyEditor is implemented by hosts whose backend can edit an issue's
@@ -839,7 +886,71 @@ type Desk interface {
 // trusted internal audit event (the Server implements it). It is additive:
 // a Desk that does not implement it simply records no server-side channel
 // audit. Calling it writes only the local archive, never an external
-// service, and it is idempotent on Event.ID.
+// service, and it is idempotent on Event.ID. A nil error means the fact is
+// durably in the authoritative archive; when the archive write did not
+// confirm, the Server preserves the fact for recovery and reports that
+// explicitly through AuditPreserver.
 type AuditRecorder interface {
 	RecordAudit(ctx context.Context, e Event) error
+}
+
+// AuditWriteOutcome classifies what happened to one audit fact.
+type AuditWriteOutcome string
+
+const (
+	// AuditArchived: the authoritative archive already holds the exact fact
+	// (a first write or an idempotent replay/dedupe).
+	AuditArchived AuditWriteOutcome = "archived"
+	// AuditPreservedPending: the archive write did not confirm, but the
+	// canonical fact (with its ID, time and redacted payload) is durably
+	// held for replay once the archive is writable again.
+	AuditPreservedPending AuditWriteOutcome = "preserved_pending"
+	// AuditUnpreserved: neither the archive nor the durable preservation
+	// holds the fact (validation/conflict, or both writes failed).
+	AuditUnpreserved AuditWriteOutcome = "unpreserved"
+)
+
+// AuditWriteResult is the caller-visible result of persisting one audit
+// fact. Diagnostic is a bounded, redacted cause when the outcome is not
+// Archived; it never carries a managed filesystem path or credential.
+type AuditWriteResult struct {
+	Outcome    AuditWriteOutcome `json:"outcome"`
+	EventID    string            `json:"event_id,omitempty"`
+	Diagnostic string            `json:"diagnostic,omitempty"`
+}
+
+// AuditGap reports one bounded, redacted audit preservation gap. Scope is
+// derived only from the recorded project/issue; an unrouted fact stays
+// "*" and never invents a route. PreservedAt names when a durable copy was
+// kept; At names when an unpreserved failure was observed.
+type AuditGap struct {
+	Scope       string `json:"scope"`
+	EventID     string `json:"event_id,omitempty"`
+	PreservedAt string `json:"preserved_at,omitempty"`
+	At          string `json:"at,omitempty"`
+	Reason      string `json:"reason"`
+}
+
+// AuditPreservationStatus is the bounded public view of audit facts held
+// for supplement. Pending is the total count; Gaps lists at most a fixed
+// bounded window and Truncated reports that more exist. Unpreserved and
+// LastUnpreserved carry a bounded, redacted process-lifetime signal for
+// facts whose archive and preservation writes both failed; a restart
+// cannot reconstruct that memory signal. Complete is false while any
+// pending or unpreserved gap remains or the spool cannot be fully read.
+type AuditPreservationStatus struct {
+	Pending         int        `json:"pending"`
+	Complete        bool       `json:"complete"`
+	Gaps            []AuditGap `json:"gaps,omitempty"`
+	Truncated       bool       `json:"truncated,omitempty"`
+	Unpreserved     int        `json:"unpreserved,omitempty"`
+	LastUnpreserved *AuditGap  `json:"last_unpreserved,omitempty"`
+	Diagnostic      string     `json:"diagnostic,omitempty"`
+}
+
+// AuditPreserver is the optional Desk capability that reports the three
+// durable audit outcomes to its caller. AuditRecorder remains the legacy
+// write entry for callers that only distinguish nil from error.
+type AuditPreserver interface {
+	PreserveAudit(ctx context.Context, e Event) AuditWriteResult
 }

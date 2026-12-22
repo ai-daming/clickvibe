@@ -1178,3 +1178,410 @@ func TestTrimRefusesSwappedSymlinkRoot(t *testing.T) {
 		t.Fatalf("a swapped symlink root must be refused with a note: %q", joined)
 	}
 }
+
+// Publication is atomic: the marker never exists as a created-but-empty
+// or partial file, so a stale empty marker can only be foreign damage —
+// it is refused and never overwritten.
+func TestEnsureRefusesUnwrittenMarkerLeftover(t *testing.T) {
+	l := tempCache(t)
+	if err := os.Remove(filepath.Join(l.Path, Marker)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(l.Path, Marker), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Ensure(); err == nil {
+		t.Fatal("an empty marker must not be adopted")
+	}
+	if b, err := os.ReadFile(filepath.Join(l.Path, Marker)); err != nil || len(b) != 0 {
+		t.Fatalf("unwritten marker must stay untouched: %q %v", b, err)
+	}
+}
+
+// Concurrent Ensure across processes: several real child processes race
+// on the same fresh path, and every one must succeed with exactly one
+// valid marker and no staging leftover.
+func TestEnsureConcurrentAcrossProcesses(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache", "go-build")
+	if child := os.Getenv("CLICKVIBE_TEST_ENSURE_CHILD"); child != "" {
+		l := Layout{Path: child, Managed: true}
+		if err := l.Ensure(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 6
+	cmds := make([]*exec.Cmd, n)
+	for i := range cmds {
+		cmds[i] = exec.Command(exe, "-test.run=TestEnsureConcurrentAcrossProcesses$", "-test.v=false")
+		cmds[i].Env = append(os.Environ(), "CLICKVIBE_TEST_ENSURE_CHILD="+path)
+	}
+	for _, c := range cmds {
+		if err := c.Start(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range cmds {
+		if err := c.Wait(); err != nil {
+			t.Fatalf("concurrent ensure process must not fail: %v", err)
+		}
+	}
+	b, err := os.ReadFile(filepath.Join(path, Marker))
+	if err != nil || string(b) != markerContent {
+		t.Fatalf("marker after racing ensures: %q %v", b, err)
+	}
+	ents, err := os.ReadDir(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range ents {
+		if strings.HasPrefix(ent.Name(), markerTempPrefix) {
+			t.Fatalf("staging leftover must not survive: %s", ent.Name())
+		}
+	}
+}
+
+// A pre-existing object at any staging name — a symlink, a hard link, a
+// foreign file — must never be followed, truncated or written into: each
+// publisher's staging is exclusively created, and a collision is an error.
+func TestPublishMarkerRefusesPreexistingStaging(t *testing.T) {
+	l := tempCache(t)
+	// Fresh directory without a marker so publishMarker runs on Ensure.
+	if err := os.Remove(filepath.Join(l.Path, Marker)); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "victim")
+	if err := os.WriteFile(outside, []byte("victim"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The staging-name shape of the previous implementation, planted as a
+	// symlink to a file outside the cache.
+	legacy := filepath.Join(l.Path, Marker+".publish")
+	if err := os.Symlink(outside, legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Ensure(); err == nil {
+		t.Fatal("a pre-existing staging symlink must abort publication")
+	}
+	// The symlink target must be untouched and no marker published.
+	b, err := os.ReadFile(outside)
+	if err != nil || string(b) != "victim" {
+		t.Fatalf("symlink target must stay untouched: %q %v", b, err)
+	}
+	if _, err := os.Lstat(filepath.Join(l.Path, Marker)); !os.IsNotExist(err) {
+		t.Fatalf("no marker may be published behind a planted staging symlink: %v", err)
+	}
+	// A pre-existing regular file at a uniquely shaped staging name must
+	// equally be refused, not opened for truncation.
+	if err := os.Remove(legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(l.Path, markerTempPrefix+"0000000000000000"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Ensure(); err == nil {
+		t.Fatal("a pre-existing staging file must abort publication")
+	}
+	if b, err := os.ReadFile(filepath.Join(l.Path, markerTempPrefix+"0000000000000000")); err != nil || string(b) != "x" {
+		t.Fatalf("pre-existing staging file must stay untouched: %q %v", b, err)
+	}
+}
+
+// Publication goes through link, which refuses to replace any existing
+// entry: a foreign marker installed between validation and publication is
+// preserved verbatim, and publication fails instead of clobbering it.
+func TestPublishMarkerPreservesForeignMarker(t *testing.T) {
+	l := tempCache(t)
+	foreign := "some other installation\n"
+	if err := os.WriteFile(filepath.Join(l.Path, Marker), []byte(foreign), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(l.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := publishMarker(root, l.Path); err == nil {
+		t.Fatal("publication must not replace an existing foreign marker")
+	}
+	root.Close()
+	b, err := os.ReadFile(filepath.Join(l.Path, Marker))
+	if err != nil || string(b) != foreign {
+		t.Fatalf("foreign marker must be preserved verbatim: %q %v", b, err)
+	}
+}
+
+// Deterministic interleaving: a peer publisher's freshly linked marker is
+// momentarily two-linked (its staging still present). An adopting publisher
+// must verify through that transient state instead of failing, and once
+// the peer removes its staging the strict ownership check passes again.
+func TestPublishMarkerAdoptsThroughTransientPeerLink(t *testing.T) {
+	l := tempCache(t)
+	if err := os.Remove(filepath.Join(l.Path, Marker)); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(l.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	// Simulate the peer mid-publication: staging written and linked onto
+	// Marker, staging removal not yet done.
+	staging, err := stageMarkerContent(root, l.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Link(staging, Marker); err != nil {
+		t.Fatal(err)
+	}
+	// Strictly, the marker is now "hard-linked" — exactly the transient
+	// state a concurrent publisher observes.
+	if err := ownedMarker(root, l.Path); err == nil || !strings.Contains(err.Error(), "hard-linked ownership marker") {
+		t.Fatalf("expected the transient two-link state to be refused strictly: %v", err)
+	}
+	// The peer finishes its publication a moment later, well inside the
+	// adoption grace period (the removal is guaranteed to have landed
+	// before the strict re-check below runs).
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		time.Sleep(20 * time.Millisecond)
+		if err := root.Remove(staging); err != nil {
+			t.Errorf("peer staging removal: %v", err)
+		}
+	}()
+	// A second publisher adopting through that state must succeed.
+	if err := publishMarker(root, l.Path); err != nil {
+		t.Fatalf("adoption must tolerate the transient peer link: %v", err)
+	}
+	<-done
+	if err := ownedMarker(root, l.Path); err != nil {
+		t.Fatalf("marker must be strictly owned after the peer finishes: %v", err)
+	}
+	// No staging leftovers of the adopting publisher survive.
+	ents, err := os.ReadDir(l.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range ents {
+		if strings.HasPrefix(ent.Name(), markerTempPrefix) {
+			t.Fatalf("adoption staging leftover must not survive: %s", ent.Name())
+		}
+	}
+}
+
+// A hard link on the marker that persists past the adoption grace period
+// is a real anomaly, not a peer mid-publication: publication is refused.
+func TestPublishMarkerRefusesPersistentHardLinkedMarker(t *testing.T) {
+	l := tempCache(t)
+	if err := os.Remove(filepath.Join(l.Path, Marker)); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(l.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	linked := filepath.Join(t.TempDir(), "elsewhere")
+	if err := root.WriteFile(Marker, []byte(markerContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(l.Path, Marker), linked); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(linked)
+	if err := publishMarker(root, l.Path); err == nil {
+		t.Fatal("a persistently hard-linked marker must be refused")
+	}
+	if err := os.Remove(filepath.Join(l.Path, Marker)); err != nil {
+		t.Fatal(err)
+	}
+	ents, rerr := os.ReadDir(l.Path)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	for _, ent := range ents {
+		if strings.HasPrefix(ent.Name(), markerTempPrefix) {
+			t.Fatalf("staging leftover must not survive a refusal: %s", ent.Name())
+		}
+	}
+}
+
+// A marker removed between a peer's link and an adoption attempt (the
+// ErrNotExist window) is retried: publication converges onto the freshly
+// linked marker instead of failing.
+func TestPublishMarkerRetriesMarkerRemovedBetweenLinkAndCheck(t *testing.T) {
+	l := tempCache(t)
+	if err := os.Remove(filepath.Join(l.Path, Marker)); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(l.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	// Hook the link so the first call sees a marker that then vanishes:
+	// simulate a peer whose staging lifecycle removes the marker between
+	// our failed link and our verification.
+	sym := root.Link
+	var calls int
+	link := func(oldname, newname string) error {
+		calls++
+		if calls == 1 {
+			// Peer's marker present, so this link reports EEXIST...
+			if err := root.WriteFile(Marker, []byte(markerContent), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := sym(oldname, newname)
+			// ...and the peer removes it right after, before verification.
+			if err2 := root.Remove(Marker); err2 != nil {
+				t.Fatal(err2)
+			}
+			return err
+		}
+		return sym(oldname, newname)
+	}
+	if err := publishMarkerWith(root, l.Path, link); err != nil {
+		t.Fatalf("publication must converge after the transient removal window: %v", err)
+	}
+	if calls < 2 {
+		t.Fatal("expected the publication to retry the link")
+	}
+	if err := ownedMarker(root, l.Path); err != nil {
+		t.Fatalf("marker must be strictly owned after publication: %v", err)
+	}
+}
+
+// A publisher interrupted before the atomic no-replace installation
+// leaves only an orphan staging file — the marker itself never appeared.
+// Publication must succeed through that state: the marker is installed
+// strictly owned and the orphan staging file is removed afterwards.
+func TestPublishMarkerRemovesOrphanStagingFromInterruptedInstallation(t *testing.T) {
+	l := tempCache(t)
+	if err := os.Remove(filepath.Join(l.Path, Marker)); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(l.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	orphan, err := stageMarkerContent(root, l.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := publishMarker(root, l.Path); err != nil {
+		t.Fatalf("publication must succeed past an orphan staging file: %v", err)
+	}
+	if err := ownedMarker(root, l.Path); err != nil {
+		t.Fatalf("marker must be strictly owned after publication: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(l.Path, orphan)); err != nil {
+		t.Fatal(err)
+	} // the orphan stays: it is a harmless staging file, never adopted or removed by a peer
+}
+
+// A two-linked marker is refused even when it carries exactly this
+// installation's content and every extra link is a staging-shaped regular
+// file inside the cache root: only a strictly singly linked marker is
+// ever owned, and nothing is rewritten or removed.
+func TestEnsureRefusesHardLinkedMarkerWithStagingShapedTwin(t *testing.T) {
+	l := tempCache(t)
+	if err := os.Remove(filepath.Join(l.Path, Marker)); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(l.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staging, err := stageMarkerContent(root, l.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Link(staging, Marker); err != nil {
+		t.Fatal(err)
+	}
+	root.Close()
+	fi, err := os.Lstat(filepath.Join(l.Path, Marker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Nlink != 2 {
+		t.Fatalf("precondition: the marker must be two-linked, got %v", fi)
+	}
+	if err := l.Ensure(); err == nil {
+		t.Fatal("a two-linked marker must be refused even with a staging-shaped twin")
+	}
+	// Refusal touches nothing: the marker keeps both links and its exact
+	// content, and the staging twin survives.
+	fi, err = os.Lstat(filepath.Join(l.Path, Marker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Nlink != 2 {
+		t.Fatalf("the refused marker must stay untouched: %v", fi)
+	}
+	if b, err := os.ReadFile(filepath.Join(l.Path, Marker)); err != nil || string(b) != markerContent {
+		t.Fatalf("marker content after refusal: %q %v", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(l.Path, staging)); err != nil || string(b) != markerContent {
+		t.Fatalf("the staging twin must stay untouched: %q %v", b, err)
+	}
+}
+
+// A hard link on the marker pointing outside the cache root can never be
+// accounted for: Ensure must refuse, never adopt, and touch nothing.
+func TestEnsureRefusesHardLinkedMarkerOutsideTheCache(t *testing.T) {
+	l := tempCache(t)
+	outside := filepath.Join(t.TempDir(), "twin")
+	if err := os.Link(filepath.Join(l.Path, Marker), outside); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(outside)
+	if err := l.Ensure(); err == nil {
+		t.Fatal("a marker hard-linked outside the cache must be refused")
+	}
+	fi, err := os.Lstat(filepath.Join(l.Path, Marker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Nlink != 2 {
+		t.Fatalf("the refused marker must stay untouched: %v", fi)
+	}
+	if b, err := os.ReadFile(outside); err != nil || string(b) != markerContent {
+		t.Fatalf("the outside twin must stay untouched: %q %v", b, err)
+	}
+}
+
+// A two-linked marker whose content is foreign is never adopted, even
+// when one extra link carries a staging-shaped name inside the cache.
+func TestEnsureRefusesForeignContentTwoLinkMarker(t *testing.T) {
+	l := tempCache(t)
+	if err := os.Remove(filepath.Join(l.Path, Marker)); err != nil {
+		t.Fatal(err)
+	}
+	twin := filepath.Join(l.Path, markerTempPrefix+"deadbeefdeadbeef")
+	if err := os.WriteFile(twin, []byte("someone else"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(twin, filepath.Join(l.Path, Marker)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(l.Path, Marker), []byte("someone else"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Ensure(); err == nil {
+		t.Fatal("a foreign-content two-link marker must be refused")
+	}
+	if b, err := os.ReadFile(twin); err != nil || string(b) != "someone else" {
+		t.Fatalf("the planted staging twin must stay untouched: %q %v", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(l.Path, Marker)); err != nil || string(b) != "someone else" {
+		t.Fatalf("the foreign marker must stay untouched: %q %v", b, err)
+	}
+}

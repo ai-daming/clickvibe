@@ -69,7 +69,14 @@ type JournalLedger struct {
 // and how it ended. It never duplicates model bodies: those live in the
 // originals the Files entries name.
 type JournalSummary struct {
-	Version      int            `json:"version"` // 1
+	Version int `json:"version"` // 1
+	// Kind names the producer that spooled the record: empty for an
+	// actual CLI launch, or one of the shared evidence producer kinds
+	// ("lifecycle", "message", "tool", "check", "scene"). Recovery is
+	// producer-agnostic: every spool under the journal root settles or
+	// salvages the same way, and the kind scopes the spool directory and
+	// the deterministic event IDs.
+	Kind         string         `json:"kind,omitempty"`
 	Session      string         `json:"session,omitempty"`
 	Member       string         `json:"member,omitempty"`
 	Role         string         `json:"role,omitempty"`

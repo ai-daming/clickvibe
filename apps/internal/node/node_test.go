@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -168,5 +169,106 @@ func TestSpecCompatibleWithOldServer(t *testing.T) {
 	c := NewClient(srv.URL, "tok", "claim", t.TempDir())
 	if err := c.Spec(t.Context(), "digest-1", "plan v1"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestReviewWriteUnknownOutcomeReadsAuthoritativeHistory: a review write whose
+// response is lost after the Server committed is not replayed. The client
+// reads the recorded history instead, retrying that read-only request on a
+// transport failure, and sees the exact record that landed.
+func TestReviewWriteUnknownOutcomeReadsAuthoritativeHistory(t *testing.T) {
+	var mu sync.Mutex
+	var rounds []p.Review
+	reviewCalls, readCalls := 0, 0
+	drop := func(w http.ResponseWriter) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("test server cannot hijack")
+			return
+		}
+		conn, _, err := hj.Hijack()
+		if err == nil {
+			conn.Close()
+		}
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/exec/review", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tok" || r.Header.Get("X-ClickVibe-Claim") != "claim" {
+			w.WriteHeader(401)
+			return
+		}
+		var rec p.Review
+		if err := json.NewDecoder(r.Body).Decode(&rec); err != nil {
+			http.Error(w, "bad", 422)
+			return
+		}
+		mu.Lock()
+		reviewCalls++
+		rounds = append(rounds, rec)
+		mu.Unlock()
+		drop(w) // committed, but the response is lost
+	})
+	mux.HandleFunc("/api/v1/exec/reviews", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tok" || r.Header.Get("X-ClickVibe-Claim") != "claim" {
+			w.WriteHeader(401)
+			return
+		}
+		mu.Lock()
+		readCalls++
+		fail := readCalls == 1
+		out := append([]p.Review(nil), rounds...)
+		mu.Unlock()
+		if fail {
+			drop(w) // the read retries safely
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(out)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	c := NewClient(srv.URL, "tok", "claim", t.TempDir())
+	rec := p.Review{Round: 1, Decision: "approve", Message: "ok", Head: "cand", Base: "base", Digest: "d1",
+		Reviewer: "builtin", Guidance: "g1"}
+	if err := c.RecordReview(t.Context(), rec); err == nil {
+		t.Fatal("a lost write response must be reported, not treated as confirmed")
+	}
+	mu.Lock()
+	if reviewCalls != 1 {
+		t.Fatalf("an ambiguous review write must never be replayed: %d calls", reviewCalls)
+	}
+	mu.Unlock()
+	got, err := c.ReviewRounds(t.Context())
+	if err != nil {
+		t.Fatalf("reading the recorded history: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if readCalls != 2 {
+		t.Fatalf("the read-only history request retried after its lost response: %d calls", readCalls)
+	}
+	if len(got) != 1 || got[0].Round != rec.Round || got[0].Message != rec.Message {
+		t.Fatalf("the committed record is the authoritative fact: %+v", got)
+	}
+}
+
+// TestReviewWriteDefinitiveRejection: a 4xx response from the review endpoint
+// is a definitive refusal the caller can classify as not written, not an
+// unknown transport outcome.
+func TestReviewWriteDefinitiveRejection(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		http.Error(w, "review round 1 is out of order", http.StatusUnprocessableEntity)
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL, "tok", "claim", t.TempDir())
+	err := c.RecordReview(t.Context(), p.Review{Round: 1, Decision: "approve", Message: "ok"})
+	if err == nil || calls != 1 {
+		t.Fatalf("a refused write is reported once: err=%v calls=%d", err, calls)
+	}
+	var rejected p.WriteRejectedError
+	if !errors.As(err, &rejected) || !rejected.WriteRejected() {
+		t.Fatalf("a 422 response must classify as definitively rejected: %v", err)
 	}
 }

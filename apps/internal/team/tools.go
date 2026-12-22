@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -117,6 +118,7 @@ type toolSession struct {
 	defs          []modeltools.Definition
 	prog          *progressTracker // tool-call activity signal for the member watchdog
 	gen           int              // the member history generation this session was born in
+	cand          string           // the reviewer candidate this session judges
 	reply         bool
 	mb            *sessionMailbox // ordered claim window over the member's inbox (#735)
 	initial       []msg           // batches this session's model actually saw; received-logged at CLI start
@@ -125,13 +127,171 @@ type toolSession struct {
 	next          operation
 	used          bool
 	closed        bool
-	attempt       int         // 1-based attempt within this member round (fallback order); set by the round loop
-	launch        *launchSpan // one actual CLI launch; nil without an attached journal
-	answeredLead  bool        // this session sent a private message to the lead
+	attempt       int               // 1-based attempt within this member round (fallback order); set by the round loop
+	launch        *launchSpan       // one actual CLI launch; nil without an attached journal
+	answeredLead  bool              // this session sent a private message to the lead
+	execIdent     EvidenceIdent     // cv_exec's preallocated evidence identity; Kind empty otherwise
+	execBodies    map[string]string // cv_exec's run bodies (exit report, full stdout); nil otherwise
+	execGaps      []string          // cv_exec's capture gaps (version, start, interruption, drain); nil otherwise
 }
 type receipt struct {
 	key    string
 	result modeltools.Result
+}
+
+// ---- #642 evidence producers (member lifecycle, messages, cv_* tools) ----
+//
+// Every cv_* invocation, every message send or refusal and every recorded
+// handoff closes one record through the shared evidence contract: one
+// pre-allocated per-member sequence pairs concurrent same-name commands and
+// duplicate messages one-to-one with their records, the arguments, message
+// text and full available output travel as digest-bound originals, and no
+// emission ever changes the tool's return or the team's decisions. Capture
+// is fail-open: a missing journal (nil in direct calls and tests) or a failed
+// spool is a named gap or a note, never a member-visible error.
+
+const evidenceBodyCap = 512 * 1024
+
+// evidenceJournalOf returns the run's shared evidence contract, nil when no
+// journal is attached (direct calls and tests) or the attached journal lacks
+// the evidence half.
+func (t *team) evidenceJournalOf() EvidenceJournal {
+	j, _ := t.launch.(EvidenceJournal)
+	return j
+}
+
+// evidenceInstance exposes the run instance that scopes evidence spool
+// names, so a resumed claim never writes into a dead run's spool.
+func (t *team) evidenceInstance() string {
+	if ji, ok := t.launch.(interface{ journalInstance() string }); ok {
+		return ji.journalInstance()
+	}
+	return ""
+}
+
+// evidenceIdent snapshots one record's dispatch identity under the team
+// lock: member, role, delegation round and the run instance.
+func (t *team) evidenceIdent(kind string, m *member) EvidenceIdent {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return EvidenceIdent{Kind: kind, Session: t.session, Member: m.id,
+		Role: m.role, Deleg: m.deleg, Inst: t.evidenceInstance()}
+}
+
+// emitEvidence closes one evidence record for m, allocating the producer's
+// own 1-based per-member sequence. Exactly one sequence per record is what
+// lets two identical commands or two identical messages be told apart and
+// paired with their own arguments, outcome and times afterwards.
+func (t *team) emitEvidence(m *member, rec EvidenceRecord) {
+	j := t.evidenceJournalOf()
+	if j == nil {
+		return
+	}
+	// The sequence is preallocated by streaming producers (cv_exec) that
+	// need the attributable spool open while their source is live; every
+	// other record takes the next one here.
+	t.mu.Lock()
+	seq := rec.Ident.Seq
+	if seq == 0 {
+		if t.evdSeq == nil {
+			t.evdSeq = map[string]int{}
+		}
+		key := rec.Ident.Kind + "\x00" + m.id
+		t.evdSeq[key]++
+		seq = t.evdSeq[key]
+	}
+	if rec.Ident.Member == "" || rec.Ident.Deleg < 0 {
+		rec.Ident.Member, rec.Ident.Deleg = m.id, m.deleg
+	}
+	inst, session, role := t.evidenceInstance(), t.session, m.role
+	t.mu.Unlock()
+	if rec.Ident.Member == "" {
+		rec.Ident.Member = m.id
+	}
+	if rec.Ident.Session == "" {
+		rec.Ident.Session = session
+	}
+	if rec.Ident.Role == "" {
+		rec.Ident.Role = role
+	}
+	if rec.Ident.Inst == "" {
+		rec.Ident.Inst = inst
+	}
+	rec.Ident.Seq = seq
+	j.EvidenceRecord(rec)
+}
+
+// nextEvidenceSeq allocates one 1-based per-kind per-member sequence from
+// the team's shared evidence ledger, so a streaming producer can open its
+// attributable spool before its source runs and the closed record pairs
+// with exactly that sequence.
+func (t *team) nextEvidenceSeq(kind, member string) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.evdSeq == nil {
+		t.evdSeq = map[string]int{}
+	}
+	key := kind + "\x00" + member
+	t.evdSeq[key]++
+	return t.evdSeq[key]
+}
+
+// endWorktreeSnapshot records the member workspace while it is still alive
+// at a normal end: the actual working directory, HEAD and the dirty state
+// including untracked files. It reuses the pre-exec check snapshot reads, so
+// every worker — checked or not, native tools or not — gets the same one
+// snapshot; after the run cleans the worktree the record still shows what
+// the worker actually left. A read failure names a gap instead of guessing
+// a clean tree or fabricating a commit.
+func (t *team) endWorktreeSnapshot(ctx context.Context, wt string) map[string]string {
+	bodies := map[string]string{"bodies/cwd.txt": t.nativeToolWorktreeLabel(wt)}
+	commit, dirty, status, gaps := t.checkVersionSnapshot(ctx, wt)
+	if commit != "" {
+		bodies["bodies/head.txt"] = commit
+	}
+	switch {
+	case dirty == nil:
+		// the status read failed; the gap below names the cause
+	case status != "":
+		body, _ := t.evidenceBody(status)
+		bodies["bodies/dirty.txt"] = body
+	default:
+		bodies["bodies/dirty.txt"] = "clean"
+	}
+	if len(gaps) > 0 {
+		bodies["bodies/gaps.txt"] = strings.Join(gaps, "; ")
+	}
+	return bodies
+}
+
+// emitLifecycle closes one lifecycle record about m: one recorded state
+// change of the member's run — dispatched, queued, running, done, failed,
+// withdrawn, invited. Fail-open like every emission: no journal or a failed
+// spool is a note, never a state change refused.
+func (t *team) emitLifecycle(m *member, outcome, cause string, bodies map[string]string) {
+	if m == nil || t.evidenceJournalOf() == nil {
+		return
+	}
+	t.emitEvidence(m, EvidenceRecord{Ident: t.evidenceIdent(EvidenceLifecycle, m),
+		Outcome: outcome, Cause: cause, StartedAt: time.Now(), EndedAt: time.Now(),
+		Bodies: bodies})
+}
+
+// evidenceBody keeps a secret-free body within the archive cap while the
+// middle of an over-long output stays checkable: the head and the tail are
+// kept, the cut is named. The archive-boundary exact replacements run first
+// — the claim-scoped absolute path and its realpath, the standalone claim
+// key (the claim directory's name is the credential), and configured
+// credential environment values, each also in JSON-escaped form — so a
+// message, tool argument, result or lifecycle body never carries them;
+// redactSecrets runs before the cut, so a credential is never written even
+// fragmentarily.
+func (t *team) evidenceBody(s string) (string, bool) {
+	s = sanitizeUTF8(redactSecrets(t.archiveScrubText(s)))
+	if len(s) <= evidenceBodyCap {
+		return s, false
+	}
+	return headCut(s, evidenceBodyCap) + "\n…[middle truncated]…\n" + s[len(s)-evidenceBodyCap:], true
 }
 
 // memberTools returns the tool definitions one member is offered for a
@@ -207,6 +367,13 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 	// The snapshot carries only a recognized fixed tool label; the raw
 	// arguments — and an unrecognized name — never leave the team.
 	s.setActivity(protocol.SafeActivity(name))
+	// cv_exec streams its dual output into the record's spool while the
+	// command is live, so its attributable identity and sequence are
+	// allocated before the run and pair the record afterwards.
+	if name == "cv_exec" {
+		s.execIdent = t.evidenceIdent(EvidenceTool, m)
+		s.execIdent.Seq = t.nextEvidenceSeq(EvidenceTool, m.id)
+	}
 	request := string(args)
 	if name == "cv_exec" {
 		request = redactSecrets(request)
@@ -221,6 +388,7 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 	if err := t.logEvent(s.ctx, call); err != nil {
 		return modeltools.Reply("", err)
 	}
+	started := time.Now()
 	text, err := s.invoke(name, args)
 	if err == nil && name == "cv_assign" {
 		s.next.assignID = call.ID
@@ -228,11 +396,46 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 	}
 	reply := modeltools.Reply(text, err)
 	s.receipts[id] = receipt{key, reply}
-	kind := "tool_result"
+	// One evidence record per invocation, paired with it by the
+	// pre-allocated sequence: the redacted arguments, the result and — for
+	// cv_exec — the full output before the reply bound.
+	kind := EvidenceTool
+	outcome, cause := "ok", ""
 	if err != nil {
-		kind = "tool_error"
+		outcome, cause = "error", oneLine(protocol.Diagnostic(err.Error()))
 	}
-	t.logf(s.ctx, m.id, m.role, kind, name, reply.Content[0]["text"])
+	argsBody, argsCut := t.evidenceBody(string(args))
+	resultBody, resultCut := t.evidenceBody(reply.Content[0]["text"])
+	bodies := map[string]string{"bodies/arguments.json": argsBody, "bodies/result.txt": resultBody}
+	var gaps []string
+	if argsCut {
+		gaps = append(gaps, "bodies/arguments.json truncated at the archive cap")
+	}
+	if resultCut {
+		gaps = append(gaps, "bodies/result.txt truncated at the archive cap")
+	}
+	ident := s.execIdent
+	if name != "cv_exec" {
+		ident = s.team.evidenceIdent(kind, s.me)
+	} else {
+		// The exec run's structured exit facts and the complete redacted
+		// stdout join the arguments and result in the same record: exactly
+		// one record per invocation, no duplicated archive.
+		for rel, body := range s.execBodies {
+			bodies[rel] = body
+		}
+		s.execBodies = nil
+		gaps = append(gaps, s.execGaps...)
+		s.execGaps = nil
+	}
+	s.team.emitEvidence(s.me, EvidenceRecord{Ident: ident,
+		Outcome: outcome, Cause: cause, StartedAt: started, EndedAt: time.Now(),
+		Bodies: bodies, Gaps: gaps})
+	kind2 := "tool_result"
+	if err != nil {
+		kind2 = "tool_error"
+	}
+	t.logf(s.ctx, m.id, m.role, kind2, name, reply.Content[0]["text"])
 	history := reply.Content[0]["text"]
 	if err == nil && !s.reply && m.role == "worker" {
 		// The active delegation already carries the message bodies across
@@ -306,11 +509,24 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		if err != nil {
 			return "", err
 		}
+		// cv_exec's identity was preallocated by the handler before invoke,
+		// so the streaming spool opens under the sequence that pairs the
+		// closed record.
+		execIdent := s.execIdent
 		s.observeCommand(cmd, "started", "")
 		// The command is a subprocess of this claim too: record its group for
 		// the crash sweep, like every model session — a fallback shell, a
 		// build or a test run left behind by a crash is reaped the same way.
-		out, err := runIsolatedNotify(s.ctx, []string{"sh", "-c", cmd}, s.me.wt, "", env, nil, s.team.recordSession, s.prog.touch)
+		// The evidence half streams the redacted dual output into the record's
+		// spool while the command is live and writes the structured exit
+		// facts; the sandbox, watchdog tap, whole-stdout return and error
+		// wording are exactly the old runIsolatedNotify path's.
+		out, execBodies, execGaps, err := s.team.runExecEvidence(s.ctx, []string{"sh", "-c", cmd}, s.me.wt, env,
+			s.team.evidenceJournalOf(), execIdent, cmd, s.team.recordSession, s.prog.touch)
+		s.execBodies = execBodies
+		s.execGaps = execGaps
+		// The reply stays bounded: the full redacted output lives in the
+		// record's bodies/stdout.raw, the bound contracts keep their bytes.
 		out = bound(redactSecrets(out))
 		if err != nil {
 			err = fmt.Errorf("%w %s", err, oneLine(out))
@@ -395,7 +611,8 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 	case "inbox":
 		// Claim through the session mailbox instead of a bare drain: the
 		// batch stays attributable until the round's decision covers it or a
-		// failure releases it back in order (#735).
+		// failure releases it back in order (#735). Each confirmed message
+		// closes one received evidence record in the mailbox confirmation.
 		return s.claimNow(), nil
 	case "talk":
 		if op.To == "reviewer" {
@@ -404,23 +621,35 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		t.mu.Lock()
 		target := t.members[op.To]
 		valid := op.To == "review" || target != nil
-		stopped := target != nil && target.stopped
 		t.mu.Unlock()
 		if !valid || op.To == m.id {
 			return "", fmt.Errorf("unknown teammate or self")
 		}
-		if stopped {
-			return "", stoppedMemberMsg(op.To)
-		}
+		// queueMessage/deliver are the authoritative delivery check — a
+		// member withdrawn between this validity check and the append is
+		// refused there, and the refusal is the "undelivered" record below.
+		var err error
+		resumed := false
 		if s.reply {
-			if err := t.queueMessage(s.ctx, m.id, op.To, op.Message); err != nil {
-				return "", err
-			}
+			err = t.queueMessage(s.ctx, m.id, op.To, op.Message)
 		} else {
-			resumed, err := t.deliver(s.ctx, m.id, op.To, op.Message)
-			if err != nil {
-				return "", err
-			}
+			resumed, err = t.deliver(s.ctx, m.id, op.To, op.Message)
+		}
+		// One send-record per cv_talk invocation: a refusal — an already
+		// withdrawn member's closed inbox — is "undelivered" with its cause,
+		// never a silent loss or a delivered message.
+		outcome, cause := "delivered", ""
+		if err != nil {
+			outcome, cause = "undelivered", oneLine(protocol.Diagnostic(err.Error()))
+		}
+		msgBody, _ := t.evidenceBody(op.Message)
+		t.emitEvidence(m, EvidenceRecord{Ident: t.evidenceIdent(EvidenceMessage, m),
+			Outcome: outcome, Cause: cause, StartedAt: time.Now(), EndedAt: time.Now(),
+			Bodies: map[string]string{"bodies/to.txt": op.To, "bodies/message.txt": msgBody}})
+		if err != nil {
+			return "", err
+		}
+		if !s.reply {
 			s.resumedWorker = s.resumedWorker || resumed
 		}
 		if op.To == "lead" {
@@ -434,19 +663,48 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		t.logf(s.ctx, m.id, m.role, "comment", "", op.Message)
 		return "Comment sent to the human.", nil
 	case "approve", "changes", "wait":
-		// Validate the structured contract at the tool boundary, before any
-		// handoff is recorded: the reviewer gets the diagnosis and can
-		// restate it in this session or the next turn. The program-resolved
-		// object digest is locked into the accepted handoff.
-		if err := t.validateReviewHandoff(m, &op); err != nil {
-			return "", err
+		if m.role == "reviewer" {
+			// Validate the structured contract at the tool boundary, before
+			// any handoff is recorded: the reviewer gets the diagnosis and
+			// can restate it in this session or the next turn. The
+			// program-resolved object digest is locked into the accepted
+			// handoff. Acceptance and persistence are the same boundary:
+			// the record is confirmed on the Server (or found already
+			// recorded there) before the Reviewer is told its conclusion
+			// was accepted. An unconfirmed write is a tool error and a
+			// visible gap, never an accepted conclusion kept only in this
+			// process for a later claim to guess at.
+			if err := t.validateReviewHandoff(m, &op); err != nil {
+				return "", err
+			}
+			if err := t.acceptReviewConclusion(s.ctx, m, &op, s.cand); err != nil {
+				if op.recordErr != nil || op.recordGap != nil {
+					s.next = op // stop this session: the attempted conclusion is settled (failed gap or fatal gap)
+				}
+				return "", err
+			}
+			s.sealInput()
+			s.next = op
+			return fmt.Sprintf("Formal review round %d recorded (%s). Finish this turn.", op.recorded.Round, op.Action), nil
 		}
 	case "reset":
-		// The Lead's design-reset record is validated at the tool boundary
-		// for the same reason: the diagnosis reaches the Lead's session, and
-		// the record itself is built and persisted when the turn returns.
-		if err := t.validateResetHandoff(&op); err != nil {
-			return "", err
+		if m.role == "lead" {
+			// The Lead's design-reset record is validated and persisted at
+			// the tool boundary for the same reason: the diagnosis reaches
+			// the Lead's session, and acceptance means the exact reset
+			// record is durable on the Server, not merely held here.
+			if err := t.validateResetHandoff(&op); err != nil {
+				return "", err
+			}
+			if err := t.acceptResetRecord(s.ctx, &op); err != nil {
+				if op.recordErr != nil || op.recordGap != nil {
+					s.next = op
+				}
+				return "", err
+			}
+			s.sealInput()
+			s.next = op
+			return fmt.Sprintf("Design reset round %d recorded. Finish this turn.", op.recorded.Round), nil
 		}
 	case "review":
 		for i := range op.Reviewers {
@@ -456,8 +714,27 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		}
 	}
 	s.sealInput() // sealed before the handoff lands: unread pending is not covered
+	// One lifecycle record per recorded handoff: the action and its full
+	// redacted arguments — a re-review invitation's whole roster, a
+	// withdrawal request, a Lead wait — are the original the state change
+	// later reads back.
+	outcome := "handoff"
+	switch op.Action {
+	case "wait":
+		outcome = "wait"
+	case "stop":
+		outcome = "withdraw"
+	case "review":
+		outcome = "review"
+	}
+	if b, merr := json.Marshal(op); merr == nil {
+		body, _ := t.evidenceBody(string(b))
+		t.emitEvidence(m, EvidenceRecord{Ident: t.evidenceIdent(EvidenceLifecycle, m),
+			Outcome: outcome, StartedAt: time.Now(), EndedAt: time.Now(),
+			Bodies: map[string]string{"bodies/handoff.json": body}})
+	}
 	s.next = op
-	return "Handoff recorded. Finish this turn. The team will process it on return.", nil
+	return "Handoff received. Finish this turn. The team will process it on return.", nil
 }
 
 func (t *team) roster() string {

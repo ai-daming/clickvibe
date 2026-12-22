@@ -44,17 +44,22 @@ func (t *team) reviewCandidate(ctx context.Context, cand, brief string, carry bo
 	carried := false
 	if carry && !roster[0].invited && t.approval != nil && *t.approval == b {
 		msg, rec := t.approvalMsg, *t.approvalRec
+		gap := t.reconcileReviewGap(ctx)
 		base, digest := t.bindingContext()
 		pub, reasons := protocol.DeliveryReadiness(t.roundsSnapshot(), cand, base, digest)
 		switch {
-		case t.reviewGapFailed():
+		case gap:
 			// A record of this claim — the Lead's design reset above all —
 			// never confirmed its write, so the local history cannot say
 			// what the Server holds: the standing approval is neither
 			// carried nor spent on a fresh round. The refusal keeps the
-			// earlier diagnosis standing and retries nothing; the next
-			// claim reads the Server's records back.
-			t.note("lead", fmt.Sprintf("Not carrying the standing approval of %s: a formal record of this claim could not be written and may or may not be recorded — nothing publishes or carries over an unwritten round. Keep the diagnosis above; the next claim reads the Server's review records back.", short(cand)))
+			// earlier diagnosis standing and the next claim reads the
+			// Server's records back.
+			status := "the round was confirmed not recorded"
+			if t.reviewGapUnknown() {
+				status = "its write outcome is unknown — it may or may not be recorded"
+			}
+			t.note("lead", fmt.Sprintf("Not carrying the standing approval of %s: a formal record of this claim could not be confirmed (%s) — nothing publishes or carries over an unwritten round. Keep the diagnosis above; the next claim reads the Server's review records back.", short(cand), status))
 			return protocol.Result{}, false, nil
 		case len(reasons) > 0:
 			t.note("lead", fmt.Sprintf("Not carrying the standing approval of %s: the recorded review history no longer supports delivery on its own (%s). Running checks and independent review.", short(cand), strings.Join(reasons, "; ")))
@@ -92,7 +97,7 @@ func (t *team) reviewCandidate(ctx context.Context, cand, brief string, carry bo
 	// list makes the stamp mismatch and the checks run again.
 	if t.passed != nil && t.passed.sameWork(b) {
 		t.note("lead", fmt.Sprintf("Checks already passed on candidate %s for the same baseline and issue version; reusing their results.", short(cand)))
-	} else if err := t.checks(ctx, wt); err != nil {
+	} else if err := t.checks(ctx, wt, "review"); err != nil {
 		t.note("lead", fmt.Sprintf("checks failed on candidate %s: %v", short(cand), err))
 		return protocol.Result{}, false, nil
 	} else {
@@ -118,9 +123,7 @@ func (t *team) reviewCandidate(ctx context.Context, cand, brief string, carry bo
 	// and control returns — a standing approval is never revived over such
 	// a request.
 	if !hasDeliveryReviewer(roster) {
-		t.mu.Lock()
-		gap := t.unrecorded
-		t.mu.Unlock()
+		gap := t.reconcileReviewGap(ctx)
 		if gap {
 			t.note("lead", "A conclusion of this review could not be recorded for the next claim; check the review records before relying on it.")
 			return protocol.Result{}, false, nil
@@ -151,9 +154,7 @@ func (t *team) reviewObject(ctx context.Context, out operation) (protocol.Result
 	if err != nil {
 		return protocol.Result{}, false, err
 	}
-	t.mu.Lock()
-	gap := t.unrecorded
-	t.mu.Unlock()
+	gap := t.reconcileReviewGap(ctx)
 	if gap {
 		t.note("lead", "A conclusion of this object review could not be recorded for the next claim; check the review records before relying on it.")
 		return protocol.Result{}, false, nil
@@ -183,7 +184,7 @@ func (t *team) reviewObject(ctx context.Context, out operation) (protocol.Result
 // to other work, an unmet formal scope, or open formal findings — so the
 // Lead can act without the reviewers staying online.
 func (t *team) decideDelivery(ctx context.Context, wt, cand string) (protocol.Result, bool, error) {
-	if t.reviewGapFailed() {
+	if t.reconcileReviewGap(ctx) {
 		t.note("lead", fmt.Sprintf("Delivery of %s is blocked: a conclusion of this claim could not be recorded, and nothing publishes over an unwritten round. The next claim reads the Server's records and reviews afresh.", short(cand)))
 		return protocol.Result{}, false, nil
 	}

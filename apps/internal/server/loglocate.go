@@ -59,10 +59,18 @@ func (s *Server) LocateLogOriginal(ctx context.Context, ref p.LogOriginalRef) (p
 		return p.LogOriginal{}, err
 	}
 	e = s.projectLogEvent(e, row.Phase)
+	journal, err := s.journalProjection(ctx, db, e)
+	if err != nil {
+		if ctx.Err() != nil {
+			return p.LogOriginal{}, ctx.Err()
+		}
+		return p.LogOriginal{}, logIndexErr(err)
+	}
 	atts := s.protocolAttachments(e)
 	return p.LogOriginal{
 		Event:       e,
 		Origin:      s.logOriginForRow(row, e, atts),
 		Attachments: atts,
+		Journal:     journal,
 	}, nil
 }

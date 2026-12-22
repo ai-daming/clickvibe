@@ -225,12 +225,15 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 				Effect: "chunk " + strconv.Itoa(n+1) + "/" + strconv.Itoa(len(replyParts)) + " not resent"})
 			continue
 		}
-		id, err := h.cli.replyReceipt(ctx, root, key, ch)
 		f := auditFact{Project: project, Issue: issue, Entry: auditEntryTopicReply,
-			RequestID: c.RequestID, MessageID: id, Outcome: auditSent,
+			RequestID: c.RequestID, Outcome: auditSent,
 			Effect: "chunk " + strconv.Itoa(n+1) + "/" + strconv.Itoa(len(replyParts)) + " role=" + c.Role}
+		att := h.beginAttempt(auditAttemptMeta{Kind: "topic_reply", Target: root,
+			RequestID: c.RequestID}, f)
+		id, err := h.cli.replyReceipt(ctx, root, key, ch)
+		f.MessageID = id
 		if err == nil {
-			h.audit(f)
+			h.finishAttempt(att, f)
 			continue
 		}
 		f.Outcome = auditFailed
@@ -238,7 +241,7 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 			f.Outcome = auditUnconfirmed
 		}
 		f.Reason = errMessage(err, h.secrets)
-		h.audit(f)
+		h.finishAttempt(att, f)
 		if done && !fsOutcomeUnknown(err) {
 			// A definite non-send released nothing to the provider, so
 			// the redelivered completion notice may retry; an unknown
@@ -330,21 +333,24 @@ func (h *feishuHub) sendPlainAsk(ctx context.Context, root, project, issue strin
 	parts := replyChunks(plain)
 	for m, ch := range parts {
 		key := fmt.Sprintf("%s/%s/%s/%d", c.Role, root, c.RequestID, m)
-		id, err := h.cli.replyReceipt(ctx, root, key, ch)
 		f := auditFact{Project: project, Issue: issue, Entry: auditEntryPlainAsk,
-			RequestID: c.RequestID, MessageID: id, Outcome: auditSent,
+			RequestID: c.RequestID, Outcome: auditSent,
 			Effect: "plain chunk " + strconv.Itoa(m+1) + "/" + strconv.Itoa(len(parts))}
+		att := h.beginAttempt(auditAttemptMeta{Kind: "topic_plain_ask", Target: root,
+			RequestID: c.RequestID}, f)
+		id, err := h.cli.replyReceipt(ctx, root, key, ch)
+		f.MessageID = id
 		if err != nil {
 			f.Outcome = auditFailed
 			if fsOutcomeUnknown(err) {
 				f.Outcome = auditUnconfirmed
 			}
 			f.Reason = errMessage(err, h.secrets)
-			h.audit(f)
+			h.finishAttempt(att, f)
 			h.logf("intake: 飞书话题纯文本重发未确认: %s", errMessage(err, h.secrets))
 			return delivered, fsOutcomeUnknown(err)
 		}
-		h.audit(f)
+		h.finishAttempt(att, f)
 		delivered++
 	}
 	return delivered, false
@@ -475,16 +481,19 @@ func (h *feishuHub) ensureAutoRoot(project, issue string, it protocol.Item) stri
 func (h *feishuHub) sendAutoRoot(p *fsRootPending, conv *conversation, first bool, project, issue string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
 	defer cancel()
+	f := auditFact{Project: project, Issue: issue, Entry: auditEntryAutoRoot,
+		RequestID: p.Key, Outcome: auditSent, Effect: "auto topic root"}
+	att := h.beginAttempt(auditAttemptMeta{Kind: "auto_root", ConvID: conv.ID, Target: h.cfg.socketChat,
+		RequestID: p.Key, LookupContent: p.Content, LookupSince: p.First}, f)
 	id, err := h.cli.postRoot(ctx, "feishu 自动开话题", h.cfg.socketChat, p.Key, p.MsgType, p.Content)
 	if err == nil && !validFsID(id) {
 		// The provider accepted the body but the receipt is unusable: whether
 		// the topic exists is unknown.
 		err = unknownFailf("feishu 自动开话题", "服务未返回消息号")
 	}
-	f := auditFact{Project: project, Issue: issue, Entry: auditEntryAutoRoot,
-		RequestID: p.Key, MessageID: id, Outcome: auditSent, Effect: "auto topic root"}
+	f.MessageID = id
 	if err == nil {
-		h.audit(f)
+		h.finishAttempt(att, f)
 		h.eng.mu.Lock()
 		if c := h.eng.st.st.Convs[conv.ID]; c != nil {
 			c.Root, c.RootPending = id, nil
@@ -502,12 +511,12 @@ func (h *feishuHub) sendAutoRoot(p *fsRootPending, conv *conversation, first boo
 		// attempt: keep the saved request and its uuid, never resend on a
 		// guess. Past the window reconciliation takes over.
 		f.Outcome, f.Reason = auditUnconfirmed, errMessage(err, h.secrets)
-		h.audit(f)
+		h.finishAttempt(att, f)
 		h.logf("intake: feishu 自动开话题结果未确认: %s", errMessage(err, h.secrets))
 		return ""
 	}
 	f.Outcome, f.Reason = auditFailed, errMessage(err, h.secrets)
-	h.audit(f)
+	h.finishAttempt(att, f)
 	// Definite non-send of the very first attempt: the message never left
 	// the process, so the saved request clears for a fresh recovery.
 	h.eng.mu.Lock()
@@ -640,9 +649,9 @@ func (e *Engine) notifyWeb(it protocol.Item, c protocol.Comment) {
 				}
 			}
 		}
-		conv.Messages = append(conv.Messages, message{Role: "server", Text: c.Text, At: c.At, RequestID: c.RequestID})
+		e.appendMessageLocked(conv, message{Role: "server", Text: c.Text, At: c.At, RequestID: c.RequestID})
 		trimMessages(conv)
-		if err := e.st.save(); err != nil {
+		if err := e.saveLocked(); err != nil {
 			e.logf("Web 工单通知保存失败 %s", errMessage(err, e.secrets))
 		}
 		return

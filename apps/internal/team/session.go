@@ -13,7 +13,7 @@ import (
 )
 
 func (s *toolSession) handler() modeltools.Handler {
-	h := modeltools.Handler{Definitions: s.defs, Call: s.call, Command: s.observeCommand}
+	h := modeltools.Handler{Definitions: s.defs, Call: s.call, Command: s.observeCommand, Tool: s.observeTool}
 	// The steering entry is mounted for every launch (#737): whether it is
 	// live is decided by modeltools from the actual launch argv — the real
 	// Pi process gets it, every other CLI keeps its existing transports
@@ -45,8 +45,13 @@ func (s *toolSession) run(argv []string, dir, input string) (operation, string, 
 	if clean, removed := sanitizeSessionlessArgs(ep.Args); len(removed) > 0 {
 		ep.Args = clean
 		argv = clean
-		if !s.me.sessionNoteDone {
+		s.team.mu.Lock()
+		noteRemoved := !s.me.sessionNoteDone
+		if noteRemoved {
 			s.me.sessionNoteDone = true
+		}
+		s.team.mu.Unlock()
+		if noteRemoved {
 			_ = s.team.logf(s.ctx, s.me.id, s.me.role, "note", "",
 				"legacy persistence-disable flag(s) "+strings.Join(removed, " ")+" removed from the launch argv; native session capture is mandatory")
 		}
@@ -114,6 +119,7 @@ func (s *toolSession) run(argv []string, dir, input string) (operation, string, 
 				_ = s.team.logf(s.ctx, s.me.id, s.me.role, "received", v.From, v.Text)
 			}
 		}
+		s.emitReceivedEvidence(initial)
 	}
 	notify := func(pid int) {
 		started(pid)

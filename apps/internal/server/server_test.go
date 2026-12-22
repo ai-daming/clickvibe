@@ -37,6 +37,11 @@ type fixture struct {
 	loseEdit         bool
 	failGet          int
 	failGetAfterEdit bool
+	// Comment-gate injection: when gateIssue names an issue, Comment on it
+	// signals commentEntered and blocks until commentGate closes.
+	gateIssue      string
+	commentGate    chan struct{}
+	commentEntered chan struct{}
 }
 
 func (f *fixture) List(context.Context) ([]p.Issue, error) { return f.issues, nil }
@@ -61,6 +66,17 @@ func (f *fixture) Create(_ context.Context, t, b, k string) (p.Issue, error) {
 	i := p.Issue{ID: k, Title: t, Body: b}
 	f.issues = append(f.issues, i)
 	return i, nil
+}
+
+// FindCreate mirrors the backend marker lookup: an issue created for the
+// request ID counts as found.
+func (f *fixture) FindCreate(_ context.Context, requestID string) (p.Issue, bool, error) {
+	for _, i := range f.issues {
+		if i.ID == requestID {
+			return i, true, nil
+		}
+	}
+	return p.Issue{}, false, nil
 }
 func (f *fixture) Base(context.Context) (string, error) { return f.base, nil }
 func (f *fixture) Lookup(context.Context, string, string) (p.PR, error) {
