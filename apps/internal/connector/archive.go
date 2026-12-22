@@ -112,8 +112,11 @@ func readAllLimit(zr *gzip.Reader, limit int64) ([]byte, error) {
 func (c *conversation) archivable(now time.Time, queueWaiting bool) bool {
 	if c.Archived != nil || c.IssueID != "" || c.Pending != nil ||
 		c.busy || c.confirming != nil || c.UpdatedAt.IsZero() ||
-		len(c.Confirms) > 0 || queueWaiting ||
+		len(c.Confirms) > 0 || queueWaiting || len(c.ArchiveOutbox) > 0 ||
 		(c.Kind != "web" && c.Kind != "feishu") {
+		return false
+	}
+	if c.ArchiveIdentity != nil && !c.ArchiveReconciled {
 		return false
 	}
 	if !c.ArchivedAt.IsZero() && len(c.Messages) == 0 && len(c.Drafts) == 0 {
@@ -265,6 +268,14 @@ func (s *store) restoreConv(c *conversation) error {
 		return failStatus(500, "archive", "归档与会话身份不符，拒绝恢复以防止跨会话内容错配")
 	}
 	c.Messages, c.Drafts, c.Pending = p.Messages, p.Drafts, p.Pending
+	// Old compressed payloads predate message IDs; assign the same
+	// deterministic legacy identities used by archive backfill so restored
+	// originals keep their original association.
+	for i := range c.Messages {
+		if c.Messages[i].ID == "" {
+			c.Messages[i].ID = legacyMessageID(c.ID, i)
+		}
+	}
 	c.Confirmable, c.NextVersion = p.Confirmable, p.NextVersion
 	if c.NextVersion == 0 {
 		c.NextVersion = 1

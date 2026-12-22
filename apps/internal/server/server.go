@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -99,7 +100,12 @@ type Server struct {
 	auditLastUnpreservedProject string
 	auditLastUnpreservedIssue   string
 	// #639 rebuildable SQLite log projection; archive -> index lock order.
-	indexMu           sync.Mutex
+	indexMu sync.Mutex
+	// Cached open handle and compiled upsert statements for the inline
+	// index write path; indexMu guards them so each audit fact does not
+	// reopen the database and re-parse its SQL.
+	logIndexDB        *sql.DB
+	logIndexStmts     *logIndexWriter
 	logSegmentDecodes atomic.Int64
 	notifyMu          sync.Mutex
 	notify            []notifySink
@@ -180,7 +186,7 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 	if len(projects) == 0 {
 		return nil, errors.New("no projects")
 	}
-	for _, dir := range []string{"leases", "events", "requests", "origins", "tmp", "ends", "issuearchive", artifactCleanupDir, auditSpoolDirName} {
+	for _, dir := range []string{"leases", "events", "requests", "origins", "tmp", "ends", "issuearchive", "intake_archive", artifactCleanupDir, auditSpoolDirName} {
 		if e := os.MkdirAll(filepath.Join(root, dir), 0700); e != nil {
 			return nil, e
 		}
