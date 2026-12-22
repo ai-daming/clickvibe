@@ -24,6 +24,10 @@ type Proof struct {
 	Manifest   string `json:"manifest"`
 	VerifiedAt string `json:"verified_at"`
 	OK         bool   `json:"ok"`
+	// SourceDataDir is the absolute data directory the marked manifest
+	// was taken from. A marker without it cannot be attributed to a
+	// source and every release-time check must fail closed.
+	SourceDataDir string `json:"source_data_dir"`
 }
 
 // MarkVerified proves one manifest restorable and records the result in
@@ -31,24 +35,35 @@ type Proof struct {
 // performs a full isolated restore into proofDir (which must be an
 // empty directory outside every recorded source path) — a restore that
 // completes has already re-verified every byte against the manifest.
-// Sources are never written except for the single marker file.
+// The manifest must have been taken from exactly the dataDir being
+// marked: a manifest from any other source is refused, so a marker can
+// never vouch for a directory it does not describe. Sources are never
+// written except for the single marker file.
 func MarkVerified(dest, manifestRef, dataDir, proofDir string, now time.Time) (*Proof, error) {
+	m, err := resolveManifest(dest, manifestRef)
+	if err != nil {
+		return nil, err
+	}
+	if filepath.Clean(m.Source.DataDir) != filepath.Clean(mustAbs(dataDir)) {
+		return nil, fmt.Errorf("manifest %s was taken from source %s, refusing to mark it as verified for %s", m.ID, m.Source.DataDir, dataDir)
+	}
 	store := Store{Root: dest}
 	if bad, err := store.Verify(); err != nil {
 		return nil, err
 	} else if len(bad) > 0 {
 		return nil, fmt.Errorf("destination has %d corrupt object(s), not marking verified: %v", len(bad), firstBounded(bad))
 	}
-	m, err := Restore(dest, manifestRef, proofDir, RestoreOptions{Overwrite: false})
+	rm, err := Restore(dest, m.ID, proofDir, RestoreOptions{Overwrite: false})
 	if err != nil {
 		return nil, fmt.Errorf("restore proof failed: %w", err)
 	}
 	p := &Proof{
-		Version:    1,
-		BackupDest: mustAbs(dest),
-		Manifest:   m.ID,
-		VerifiedAt: now.UTC().Format(time.RFC3339),
-		OK:         true,
+		Version:       1,
+		BackupDest:    mustAbs(dest),
+		Manifest:      rm.ID,
+		VerifiedAt:    now.UTC().Format(time.RFC3339),
+		OK:            true,
+		SourceDataDir: mustAbs(dataDir),
 	}
 	if err := WriteProof(dataDir, p); err != nil {
 		return nil, err
