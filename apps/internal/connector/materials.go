@@ -39,9 +39,66 @@ func uploaded(name string, data []byte) (Attachment, error) {
 			if ct == "text/plain" {
 				ct = "text/markdown"
 			}
+		default:
+			// Content sniffing cannot see inside media containers, so a real
+			// voice note or screen recording arrives as octet-stream or as
+			// video/webm (Go sniffs any EBML container as video). Unmapped or
+			// mislabelled files stay download-only.
+			if ext == ".webm" && webmHasVideoTrack(data) >= 0 {
+				// EBML 容器嗅探无法区分录屏与纯语音：读轨道类型，
+				// 有视频轨按 video/webm 原位回放画面，纯语音轨
+				// 按 audio/webm 回听原音。
+				ct = "audio/webm"
+				if webmHasVideoTrack(data) == 1 {
+					ct = "video/webm"
+				}
+			} else if ct == "application/octet-stream" {
+				if byExt, ok := mediaExtTypes[ext]; ok {
+					ct = byExt
+				}
+			}
 		}
 	}
 	return Attachment{Name: name, ContentType: ct, Data: data, Size: len(data)}, nil
+}
+
+// webmHasVideoTrack reports the WebM/EBML track kind declared in the bytes:
+// 1 when a video track is present, 0 when only audio tracks are declared, and
+// -1 when the bytes are not a recognisable WebM container. The TrackType
+// element (id 0x83, one-byte size, value 1=video / 2=audio; the size byte may
+// be the plain 0x01 or the VINT form 0x81 that Chrome writes) appears
+// inside each track entry near the start of the file, so scanning the first
+// megabyte for that id-value pair is enough for recordings and voice notes;
+// anything unrecognised is left to the extension fallback (audio).
+func webmHasVideoTrack(data []byte) int {
+	if !bytes.HasPrefix(data, []byte{0x1A, 0x45, 0xDF, 0xA3}) { // EBML magic
+		return -1
+	}
+	limit := len(data)
+	if limit > 1<<20 {
+		limit = 1 << 20
+	}
+	for i := 0; i+2 < limit; i++ {
+		if data[i] == 0x83 && (data[i+1] == 0x01 || data[i+1] == 0x81) { // 尺寸字节兼容 0x01 与 Chrome 写出的 VINT 0x81
+			switch data[i+2] {
+			case 0x01:
+				return 1
+			case 0x02:
+				return 0
+			}
+		}
+	}
+	return -1
+}
+
+// mediaExtTypes maps common audio/video file extensions to their media
+// types for uploads whose bytes cannot be sniffed (see uploaded).
+var mediaExtTypes = map[string]string{ // .webm 由 webmHasVideoTrack 区分，见 uploaded
+	".wav": "audio/wav", ".mp3": "audio/mpeg",
+	".m4a": "audio/mp4", ".ogg": "audio/ogg", ".oga": "audio/ogg",
+	".opus": "audio/ogg", ".flac": "audio/flac", ".aac": "audio/aac",
+	".mp4": "video/mp4", ".mov": "video/quicktime",
+	".mkv": "video/x-matroska", ".avi": "video/x-msvideo",
 }
 
 // validMaterialID allows only a single safe path component, so a
@@ -331,14 +388,34 @@ func (h *Handler) material(w http.ResponseWriter, r *http.Request, user string) 
 		writeErr(w, causef("读取附件", h.eng.secrets, err))
 		return
 	}
+	// Inline serving covers images plus the previewable audio, video and
+	// text kinds; everything else — and every explicit download — stays an
+	// attachment. HTML runs behind a doubly isolated sandbox (frame sandbox
+	// attribute on the console side, CSP sandbox with scripts only here),
+	// so previews can be interactive without gaining same-origin access.
 	mode, kind := "attachment", "application/octet-stream"
-	if previewImage(a.ContentType) && r.URL.Query().Get("download") != "1" {
-		mode, kind = "inline", a.ContentType
+	html := false
+	if r.URL.Query().Get("download") != "1" {
+		if previewImage(a.ContentType) {
+			mode, kind = "inline", a.ContentType
+		} else if previewInline(a.ContentType) {
+			mode, kind = "inline", a.ContentType
+			html = strings.HasPrefix(strings.ToLower(a.ContentType), "text/html")
+		}
 	}
 	w.Header().Set("Content-Disposition", mime.FormatMediaType(mode, map[string]string{"filename": a.Name}))
 	w.Header().Set("Content-Type", kind)
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	if html {
+		// default-src 'none' keeps the network closed (no fetch/connect, no
+		// external subresources). Inline scripts and styles are what make a
+		// self-contained prototype interactive; CSP sandbox (plus the frame
+		// sandbox attribute) already strips same-origin access, so inline
+		// script permission cannot reach console data or cookies.
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; sandbox allow-scripts")
+	} else {
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	}
 	w.Write(b)
 }
