@@ -65,9 +65,13 @@
 
   <section id="sec-items" class="active">
     <div class="card">
-      <div class="row">
+      <div class="row items-toolbar">
         <select id="items-project"><option value="">全部项目</option></select>
         <button class="btn" id="items-refresh">刷新</button>
+        <div class="view-toggle" id="items-view-toggle" role="group" aria-label="工单视图切换" style="display:none">
+          <button type="button" class="seg active" id="items-view-tree" aria-pressed="true">依赖树</button>
+          <button type="button" class="seg" id="items-view-flat" aria-pressed="false">平铺</button>
+        </div>
       </div>
       <div class="banner" id="items-banner"></div>
       <div class="grid" id="items-list" style="margin-top:12px"></div>
@@ -187,6 +191,7 @@
   </section>
 </main>
 <script src="/console.js" defer></script>
+<script src="/depgraph.js" defer></script>
 <script src="/snapshot.js" defer></script>
 <script src="/collaboration.js" defer></script>
 <script src="/status.js" defer></script>

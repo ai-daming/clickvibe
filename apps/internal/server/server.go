@@ -433,7 +433,7 @@ func (s *Server) item(n string, i p.Issue, d decision) p.Item {
 // displayItem is also used by read-only progress observers. The caller
 // selects one lease snapshot for status, question and activity together.
 func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
-	x := p.Item{Project: n, Issue: i, Status: d.Hold, Detail: d.Detail, Proposal: itemProposal(&d)}
+	x := p.Item{Project: n, Issue: i, Status: d.Hold, Detail: d.Detail, BlockedBy: s.itemBlockedBy(n, i), Proposal: itemProposal(&d)}
 	if d.Delivery != nil {
 		x.PR = d.Delivery.PR
 		x.TargetBranch = s.projects[n].Base

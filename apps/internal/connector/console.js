@@ -187,6 +187,62 @@ function loadProjects() {
 /* ---- items ---- */
 var itemTicket = 0;
 var selectedItem;
+var itemsViewMode = 'tree';
+function syncViewToggle(hasEdges) {
+  var wrap = $('items-view-toggle');
+  if (!wrap) return;
+  wrap.style.display = hasEdges ? '' : 'none';
+  var treeBtn = $('items-view-tree');
+  var flatBtn = $('items-view-flat');
+  if (treeBtn && flatBtn) {
+    var isTree = itemsViewMode !== 'flat';
+    treeBtn.classList.toggle('active', isTree);
+    treeBtn.setAttribute('aria-pressed', isTree ? 'true' : 'false');
+    flatBtn.classList.toggle('active', !isTree);
+    flatBtn.setAttribute('aria-pressed', !isTree ? 'true' : 'false');
+  }
+}
+function renderItemsList() {
+  var list = $('items-list');
+  if (CV.depgraph && CV.depgraph.render) {
+    var res = CV.depgraph.render(list, state.items, {
+      mode: itemsViewMode,
+      statusBadge: statusBadge,
+      stallLine: stallLine,
+      isSelected: isSelected,
+      onSelect: function(it, card) {
+        var prev = list.querySelector && list.querySelector('.item.is-selected');
+        if (prev && prev !== card) prev.classList.remove('is-selected');
+        if (card) card.classList.add('is-selected');
+        showItem(it);
+      }
+    });
+    syncViewToggle(!!(res && res.hasEdges));
+    return;
+  }
+  list.textContent = '';
+  list.className = 'grid';
+  state.items.forEach(function(it) {
+    var card = document.createElement('div'); card.className = 'item';
+    var head = document.createElement('div'); head.className = 'row';
+    it.badge = statusBadge(it);
+    head.appendChild(it.badge);
+    var prj = document.createElement('span'); prj.className = 'm';
+    prj.textContent = it.project; head.appendChild(prj);
+    var title = document.createElement('div'); title.className = 't'; title.textContent = it.issue.title;
+    var meta = document.createElement('div'); meta.className = 'm';
+    meta.textContent = '#' + it.issue.id + (it.pr && it.pr.branch ? ' · ' + it.pr.branch : '');
+    card.appendChild(head); card.appendChild(title); card.appendChild(meta);
+    var reason = stallLine(it);
+    if (reason) {
+      var r = document.createElement('div'); r.className = 'm reason';
+      r.textContent = reason;
+      card.appendChild(r);
+    }
+    card.addEventListener('click', function(){ showItem(it); });
+    list.appendChild(card);
+  });
+}
 function openDiscussion(project, issue) {
   $('items-project').value = project;
   selectedItem = {project: project, id: issue};
@@ -213,26 +269,7 @@ function loadItems(background) {
     $('items-list').textContent = '';
     clearBanner('items-banner');
     if (!state.items.length) banner('items-banner','empty','暂无开放工单');
-    state.items.forEach(function(it) {
-      var card = document.createElement('div'); card.className = 'item';
-      var head = document.createElement('div'); head.className = 'row';
-      it.badge = statusBadge(it);
-      head.appendChild(it.badge);
-      var prj = document.createElement('span'); prj.className = 'm';
-      prj.textContent = it.project; head.appendChild(prj);
-      var title = document.createElement('div'); title.className = 't'; title.textContent = it.issue.title;
-      var meta = document.createElement('div'); meta.className = 'm';
-      meta.textContent = '#' + it.issue.id + (it.pr && it.pr.branch ? ' · ' + it.pr.branch : '');
-      card.appendChild(head); card.appendChild(title); card.appendChild(meta);
-      var reason = stallLine(it);
-      if (reason) {
-        var r = document.createElement('div'); r.className = 'm reason';
-        r.textContent = reason;
-        card.appendChild(r);
-      }
-      card.addEventListener('click', function(){ showItem(it); });
-      $('items-list').appendChild(card);
-    });
+    renderItemsList();
     if (background) return;
     var current = state.items.find(isSelected);
     if (current) showItem(current);
@@ -540,6 +577,20 @@ function updateDetails(container, it, header, technical) {
 }
 $('items-refresh').addEventListener('click', function(){ loadItems(); });
 $('items-project').addEventListener('change', function(){ selectedItem = null; loadItems(); });
+if ($('items-view-tree')) {
+  $('items-view-tree').addEventListener('click', function(){
+    if (itemsViewMode === 'tree') return;
+    itemsViewMode = 'tree';
+    renderItemsList();
+  });
+}
+if ($('items-view-flat')) {
+  $('items-view-flat').addEventListener('click', function(){
+    if (itemsViewMode === 'flat') return;
+    itemsViewMode = 'flat';
+    renderItemsList();
+  });
+}
 
 /* ---- conversations ---- */
 function loadConvs() {
