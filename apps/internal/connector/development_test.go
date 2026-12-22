@@ -97,7 +97,7 @@ func TestUnboundTopicCannotOperateViaChat(t *testing.T) {
 			body, _ := json.Marshal(map[string]string{"action": action, "text": "保持说明不变", "issue": "541"})
 			e := mustEngine(t, d, toolCLI(t, "cv_issue_action", string(body), true), t.TempDir())
 			e.mu.Lock()
-			e.st.newConversation("feishu", "sender", "demo", "chat")
+			fsOwnedConv(e, "sender", "demo", "chat")
 			e.mu.Unlock()
 			ref := FeishuRef{Chat: "chat", Root: "topic", OpenID: "ou_app"} // approver
 			run := func() (Turn, error) {
