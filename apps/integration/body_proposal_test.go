@@ -37,7 +37,7 @@ func TestBodyProposalProposerChainOnLocal(t *testing.T) {
 	model := []string{"/bin/sh", "-c", `cat >/dev/null
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_draft","arguments":'"$1"'}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo 草稿已交给你确认。`, "draft", draftJSON}
-	discuss := httptest.NewServer(intake.Handler(intake.Config{Server: mcp.URL, Model: model, ModelTimeout: 10}, token))
+	discuss := httptest.NewServer(intake.Handler(intake.Config{DataDir: t.TempDir(), Server: mcp.URL, Model: model, ModelTimeout: 10}, token))
 	t.Cleanup(discuss.Close)
 	ui, err := connector.New(desk, connector.Config{Intake: connector.Endpoint{URL: discuss.URL, Timeout: 20}, Token: token, Registry: registry})
 	if err != nil {
