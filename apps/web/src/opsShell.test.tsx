@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import App from './App'
 import OpsArea from './components/ops/OpsArea'
@@ -49,18 +49,38 @@ describe('OpsArea sub-navigation', () => {
     const user = userEvent.setup()
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () => jsonResponse({}, 503)),
+      vi.fn(async (path: string) => {
+        if (path === '/api/projects') return jsonResponse({}, 503)
+        if (path === '/api/items') return jsonResponse({ items: [] })
+        if (path === '/api/posts') return jsonResponse({ error: 'disk on fire' }, 500)
+        throw new Error('unexpected fetch: ' + path)
+      }),
     )
     render(<OpsArea onOpenIssue={() => {}} />)
-    // Both the shell's project-list read and the active subview's own read
-    // fail (503), and each surfaces its own redacted alert.
-    const alerts = await screen.findAllByRole('alert')
-    expect(alerts.some((el) => el.textContent?.includes('服务暂时不可用，请稍后重试'))).toBe(true)
+
+    // The shell's shared project-list read fails once and stays visible.
+    expect(await screen.findByRole('alert')).toHaveTextContent('服务暂时不可用，请稍后重试')
 
     await user.click(screen.getByRole('tab', { name: '留言板' }))
-    expect(screen.getByLabelText('留言板')).toBeInTheDocument()
-    // The error banner stays visible but does not block navigation.
-    expect(screen.getAllByRole('alert').length).toBeGreaterThan(0)
+    const postsView = screen.getByLabelText('留言板')
+    // OpsPosts mounts its own redacted /api/posts error (500) without
+    // leaking the server body, while the shell alert persists alongside it.
+    const postsAlert = await within(postsView).findByRole('alert')
+    expect(postsAlert).toHaveTextContent('服务出现内部错误，请稍后重试')
+    expect(postsAlert.textContent).not.toContain('disk on fire')
+
+    const alerts = screen.getAllByRole('alert')
+    expect(alerts).toHaveLength(2)
+    const texts = alerts.map((a) => a.textContent)
+    expect(texts).toContain('服务暂时不可用，请稍后重试')
+    expect(texts).toContain('服务出现内部错误，请稍后重试')
+
+    // Leaving the posts tab drops its own alert but keeps the shell error,
+    // and switching subviews is not blocked by either error.
+    await user.click(screen.getByRole('tab', { name: '工单总览' }))
+    expect(screen.getByLabelText('工单总览')).toBeInTheDocument()
+    expect(screen.getAllByRole('alert')).toHaveLength(1)
+    expect(screen.getByRole('alert')).toHaveTextContent('服务暂时不可用，请稍后重试')
   })
 })
 
