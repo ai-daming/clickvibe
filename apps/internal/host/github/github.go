@@ -538,6 +538,9 @@ func issueNumberFromURL(out string) string {
 
 // Base returns the SHA of the latest GitHub baseline and fetches it into
 // the local checkout so subsequent operations find the objects locally.
+// Fetch updates the shared remote-tracking ref in place, so callers must
+// serialize refreshes per repository; the returned commit SHA is immutable
+// and may be verified outside that narrow refresh boundary.
 func (h *Host) Base(ctx context.Context) (string, error) {
 	if _, err := h.git(ctx, "fetch base", "fetch", "origin",
 		"+refs/heads/"+h.project.Base+":refs/remotes/origin/"+h.project.Base); err != nil {
