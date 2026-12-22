@@ -52,6 +52,13 @@ var waitNoticeCases = []waitNoticeCase{
 		absent: []string{"无需人工介入"},
 	},
 	{
+		name: "legacy GnuTLS transient disconnect",
+		item: protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "blocked", WaitKind: "remote",
+			Detail: "merge: github fetch base: fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': GnuTLS, handshake failed: The TLS connection was non-properly terminated."},
+		want:   []string{"网络连接暂时失败，正在重试。"},
+		absent: []string{"当前受阻", "GnuTLS", "unable to access", "non-properly terminated"},
+	},
+	{
 		name: "legacy wait line without structured timestamp",
 		item: protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "blocked", WaitKind: "remote",
 			Detail: "外部服务暂时不可用，自动退避等待（第 1 次），无需人工介入：读取 GitHub 失败"},

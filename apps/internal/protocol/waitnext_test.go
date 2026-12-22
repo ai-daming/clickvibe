@@ -88,6 +88,98 @@ func TestWaitNextJSONContract(t *testing.T) {
 	}
 }
 
+// TestTransientSummaryRegressionMatrix pins the one-source contract: every
+// wording class TransientWording classifies gets the matching Chinese
+// summary, including the production GnuTLS/Ubuntu and macOS DNS phrasings,
+// while the deterministic refusals (including certificate/TLS configuration
+// and a 503 riding a billing refusal) keep their precedence and never
+// summarize as transient.
+func TestTransientSummaryRegressionMatrix(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		text string
+		want string // required summary fragment; "" means no summary
+	}{
+		// Rate limits: HTTP/CLI statuses and the remote's explicit statements.
+		{"http 429", "gh: HTTP 429: Too Many Requests (rate limit exceeded)", "速率限制"},
+		{"error 429", "API Error: 429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}", "速率限制"},
+		{"secondary rate limit on 403", "HTTP 403: You have exceeded a secondary rate limit", "速率限制"},
+		{"too many requests", "gh: too many requests", "速率限制"},
+		{"rate_limited", "stream error: RATE_LIMITED; please retry", "速率限制"},
+		// Outages and temporary unavailability.
+		{"http 500", "gh: HTTP 500: Internal Server Error", "服务端故障"},
+		{"error 500", "api error: 500 Internal Server Error", "服务端故障"},
+		{"http 502", "gh: HTTP 502: Server Error", "服务端故障"},
+		{"http 503", "gh: HTTP 503: Service Unavailable", "服务端故障"},
+		{"http 504", "gh: HTTP 504: Gateway Time-out", "服务端故障"},
+		{"http 529", "server error 529 overloaded_error", "服务端故障"},
+		{"bad gateway", "git fetch failed: bad gateway", "服务端故障"},
+		{"temporarily unavailable", "the service is temporarily unavailable, try again later", "服务端故障"},
+		{"temporary unavailable", "service temporary unavailable", "服务端故障"},
+		// Timeouts, including the hyphenated Gateway Time-out wording.
+		{"gateway time-out", "Gateway Time-out", "超时"},
+		{"timed out", "command timed out after 120000 ms", "超时"},
+		{"timeout", "net/http: TLS handshake timeout", "超时"},
+		{"i/o timeout", "dial tcp 140.82.112.5:443: i/o timeout", "超时"},
+		{"context deadline", "context deadline exceeded (Client.Timeout exceeded while awaiting headers)", "超时"},
+		// Ubuntu git/libcurl-gnutls transient TLS disconnects.
+		{"gnutls non-properly terminated", "merge: github fetch base: fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': GnuTLS, handshake failed: The TLS connection was non-properly terminated.", "网络连接"},
+		{"gnutls recv error", "fatal: unable to access 'https://github.com/acme/demo.git/': GnuTLS recv error (-54): Error in the pull function.", "网络连接"},
+		// DNS and connection failures on macOS, Linux and libcurl.
+		{"macos dns", "dial tcp: lookup api.github.com: nodename nor servname provided, or not known", "网络连接"},
+		{"linux dns", "dial tcp: lookup api.github.com: Temporary failure in name resolution", "网络连接"},
+		{"no such host", "Get \"https://api.github.com\": dial tcp: lookup api.github.com: no such host", "网络连接"},
+		{"could not resolve host", "fatal: unable to access 'https://github.com/acme/demo.git/': Could not resolve host: github.com", "网络连接"},
+		{"error connecting to", "gh: error connecting to api.github.com (check your internet connection or github.api configuration)", "网络连接"},
+		{"connection refused", "dial tcp 140.82.112.5:443: connect: connection refused", "网络连接"},
+		{"connection reset", "read tcp 10.0.0.2:52344->140.82.112.5:443: read: connection reset by peer", "网络连接"},
+		{"connection was reset", "fatal: unable to access 'https://github.com/acme/demo.git/': OpenSSL SSL_read: Connection was reset, errno 54", "网络连接"},
+		{"failed to connect", "curl: (7) Failed to connect to github.com port 443: Connection refused", "网络连接"},
+		{"ssl connect error", "curl: (35) SSL connect error", "网络连接"},
+		{"empty reply", "curl: (52) Empty reply from server", "网络连接"},
+		{"network unreachable", "connect: network is unreachable", "网络连接"},
+		{"network down", "connect: network is down", "网络连接"},
+		// Temporary quota / usage windows that reset, whether named quota or
+		// limit.
+		{"quota reset", "monthly quota reached; your quota will reset on the 1st at 00:00 UTC", "配额"},
+		{"limit reset", "usage limit reached. your limit will reset at 3pm", "配额"},
+		// Precedence and fallbacks: permanent, certificate, billing and
+		// manual wording never become a transient summary.
+		{"billing beats 503", "gh: HTTP 503 while billing reports your billing quota is exhausted", ""},
+		{"auth beats 429", "API Error: 429 invalid API key", ""},
+		{"bare 403 refusal", "gh: HTTP 403: Forbidden", ""},
+		{"certificate refusal", "fatal: unable to access 'https://github.com/acme/demo.git/': GnuTLS, handshake failed: The certificate is not trusted.", ""},
+		{"tls fatal alert", "fatal: unable to access 'https://github.com/acme/demo.git/': GnuTLS, handshake failed: A TLS fatal alert has been received.", ""},
+		{"ssl certificate problem", "curl: (35) SSL connect error: SSL certificate problem: unable to get local issuer certificate", ""},
+		{"permission refusal", "timeout: HTTP 503 reading /tmp/lead.lines.n: permission denied", ""},
+		{"bare issue number", "依赖 #503 未完成", ""},
+		{"manual CI cause", "必需检查 “apps” 尚未上报或仍在运行", ""},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := TransientSummary(tc.text)
+			if tc.want == "" {
+				if got != "" {
+					t.Fatalf("TransientSummary(%q) = %q, want no summary", tc.text, got)
+				}
+				if TransientWording(tc.text) {
+					t.Fatalf("TransientWording(%q) = true, want refusal/fallback", tc.text)
+				}
+				return
+			}
+			if !TransientWording(tc.text) {
+				t.Fatalf("TransientWording(%q) = false, want recognized transient", tc.text)
+			}
+			if !strings.Contains(got, tc.want) {
+				t.Fatalf("TransientSummary(%q) = %q, want %q", tc.text, got, tc.want)
+			}
+		})
+	}
+}
+
 // The transient summaries cover the failure classes the automatic backoff
 // actually arms for; anything else yields no summary.
 func TestTransientSummaryClasses(t *testing.T) {
