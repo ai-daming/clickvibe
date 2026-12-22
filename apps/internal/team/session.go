@@ -45,8 +45,13 @@ func (s *toolSession) run(argv []string, dir, input string) (operation, string, 
 	if clean, removed := sanitizeSessionlessArgs(ep.Args); len(removed) > 0 {
 		ep.Args = clean
 		argv = clean
-		if !s.me.sessionNoteDone {
+		s.team.mu.Lock()
+		noteRemoved := !s.me.sessionNoteDone
+		if noteRemoved {
 			s.me.sessionNoteDone = true
+		}
+		s.team.mu.Unlock()
+		if noteRemoved {
 			_ = s.team.logf(s.ctx, s.me.id, s.me.role, "note", "",
 				"legacy persistence-disable flag(s) "+strings.Join(removed, " ")+" removed from the launch argv; native session capture is mandatory")
 		}

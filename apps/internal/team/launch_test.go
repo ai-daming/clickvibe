@@ -626,11 +626,13 @@ type durableCaptureWant struct {
 // verifyDurableCapture checks one finished production run's durable
 // evidence (#705 acceptance): the journal summary names the CLI, an ok
 // outcome and no disabled-by-flag gap; every recorded file — the raw
-// stdout body, the native session file and the metadata with the recorded
-// native source — reads back byte-exact from the permanent original store;
-// the private CLI state directory the CLI wrote into is gone (cleaned up
-// after the native files were spooled), and no confirmed spool remains in
-// the claim, so only the archive still holds the evidence.
+// stdout body, the native session file and the metadata — reads back
+// byte-exact from the permanent original store, and the archived metadata
+// keeps the private CLI state dir out (#642: it is a claim-scoped local
+// recovery fact, never an archived original); the private CLI state
+// directory the CLI wrote into is gone (cleaned up after the native files
+// were spooled), and no confirmed spool remains in the claim, so only the
+// archive still holds the evidence.
 func verifyDurableCapture(t *testing.T, adir, claimDir string, sink *memSink, want durableCaptureWant) {
 	t.Helper()
 	var summaryText string
@@ -638,6 +640,13 @@ func verifyDurableCapture(t *testing.T, adir, claimDir string, sink *memSink, wa
 	sink.mu.Lock()
 	for _, e := range sink.events {
 		if e.Kind != p.JournalKind || e.Agent != "lead" {
+			continue
+		}
+		// #642 evidence records (tool, lifecycle, check) share the
+		// journal event kind but name their own producer kind; only a
+		// launch summary has no producer kind.
+		var parsed p.JournalSummary
+		if json.Unmarshal([]byte(e.Text), &parsed) == nil && parsed.Kind != "" {
 			continue
 		}
 		if found {
@@ -694,8 +703,8 @@ func verifyDurableCapture(t *testing.T, adir, claimDir string, sink *memSink, wa
 	if err := json.Unmarshal(metaBody, &meta); err != nil {
 		t.Fatalf("archived metadata: %v", err)
 	}
-	if meta.NativeSource != want.nativeDir {
-		t.Fatalf("archived metadata native source = %q, want the private CLI state dir %q", meta.NativeSource, want.nativeDir)
+	if meta.NativeSource != "" {
+		t.Fatalf("archived metadata must not carry the claim-scoped native source %q", meta.NativeSource)
 	}
 	if meta.CLI != want.cli || meta.Outcome != LaunchOK {
 		t.Fatalf("archived metadata must name the CLI and completed launch: %+v", meta)

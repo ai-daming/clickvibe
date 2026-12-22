@@ -236,6 +236,11 @@ func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDi
 	}
 	m.lastLaunch = launchRef{Seq: m.launchSeq, Attempt: attempt, CLI: span.cli, Model: span.model, ArgvKey: span.argvKey, Wrapper: wrapper}
 	flag := sessionlessFlag(argv)
+	noteGap := false
+	if flag != "" && !m.sessionNoteDone {
+		m.sessionNoteDone = true
+		noteGap = true
+	}
 	if t.launch != nil {
 		if dj, ok := t.launch.(interface{ journalInstance() string }); ok {
 			span.ident.Inst = dj.journalInstance()
@@ -275,8 +280,7 @@ func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDi
 		// Native persistence is disabled by a known flag: one bounded
 		// note per member keeps the gap observable. The raw stream
 		// capture and the metadata record continue.
-		if !m.sessionNoteDone {
-			m.sessionNoteDone = true
+		if noteGap {
 			_ = t.logf(context.Background(), m.id, m.role, "note", "",
 				"model "+span.model+" runs without persisted native sessions ("+flag+"); the launch journal will keep metadata and raw streams only")
 		}
