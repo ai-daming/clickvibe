@@ -365,6 +365,7 @@ func TestPublishReadBackRequiresExactCandidate(t *testing.T) {
 		strings.Replace(prJSON, "fix-1", "unrelated", 1),
 		strings.Replace(prJSON, "main", "develop", 1),
 		strings.Replace(prJSON, "aaa111", "zzz", 1),
+		strings.NewReplacer("OPEN", "MERGED", "bbb000", "old").Replace(prJSON),
 	} {
 		rules := publishCreateRules()
 		rules[len(rules)-1][2] = bad
@@ -372,6 +373,36 @@ func TestPublishReadBackRequiresExactCandidate(t *testing.T) {
 		if _, err := testHost(t).Publish(t.Context(), protocol.Issue{ID: "7", Title: "t"}, "fix-1", "aaa111", "bbb000", "s"); err == nil || !strings.Contains(err.Error(), "read back pr") || strings.Contains(err.Error(), "unmatched call") {
 			t.Fatalf("accepted mismatched PR %s: %v", bad, err)
 		}
+	}
+}
+
+func TestPublishExistingPRWithStaleBaseOID(t *testing.T) {
+	stale := strings.Replace(prJSON, "bbb000", "old", 1)
+	rules := publishCreateRules()
+	rules[3][2] = "[" + stale + "]"
+	rules[5][2] = stale
+	fakeBin(t, rules...)
+	pr, err := testHost(t).Publish(t.Context(), protocol.Issue{ID: "7"}, "fix-1", "aaa111", "bbb000", "s")
+	if err != nil || pr.ID != "12" || pr.Head != "aaa111" || pr.Base != "bbb000" || !hasCall(t, "push origin") || hasCall(t, "pr create") {
+		t.Fatalf("expected the existing PR on the verified target: %+v %v", pr, err)
+	}
+}
+
+func TestPublishBaseMismatchAfterPush(t *testing.T) {
+	for _, tc := range []struct{ name, exit, out, stderr, cause string }{
+		{"moved", "0", "newer0\\trefs/heads/main\\n", "", "newer0"},
+		{"unavailable", "1", "", "fatal: remote unavailable", "remote unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rules := publishCreateRules()
+			rules[5][2] = strings.Replace(prJSON, "bbb000", "old", 1)
+			second := fakeRule{"@2:" + rules[0][0], tc.exit, tc.out, tc.stderr}
+			fakeBin(t, append([]fakeRule{second}, rules...)...)
+			_, err := testHost(t).Publish(t.Context(), protocol.Issue{ID: "7"}, "fix-1", "aaa111", "bbb000", "s")
+			if !protocol.WriteWasAttempted(err) || errors.Is(err, protocol.ErrBaseChanged) || !strings.Contains(err.Error(), tc.cause) {
+				t.Fatalf("expected a post-write confirmation failure: %v", err)
+			}
+		})
 	}
 }
 
@@ -772,6 +803,32 @@ func TestCloseClosesAndVerifies(t *testing.T) {
 	}
 }
 
+func TestMergeStaleBaseOID(t *testing.T) {
+	for _, tc := range []struct{ name, state, status, from, to, cause string }{
+		{"open", "OPEN", "CLEAN", "", "", ""},
+		{"CI pending", "OPEN", "BLOCKED", "", "", "blocked"},
+		{"merged", "MERGED", "CLEAN", "", "", "PR base"},
+		{"retargeted", "OPEN", "CLEAN", "main", "other", "PR targets"},
+		{"changed head", "OPEN", "CLEAN", "aaa111", "other", "PR head"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rules := mergeRulesFull(tc.state, tc.status, "MERGEABLE", false, okRollup(), "old", false)
+			if tc.from != "" {
+				rules[2][2] = strings.Replace(rules[2][2], tc.from, tc.to, 1)
+			}
+			fakeBin(t, rules...)
+			err := testHost(t).Merge(t.Context(), protocol.PR{ID: "12", Branch: "fix-1", Head: "aaa111", Base: "bbb000"})
+			if tc.cause == "" {
+				if err != nil || !hasCall(t, "ls-remote origin refs/heads/main") || !hasCall(t, "pr merge") {
+					t.Fatalf("expected merge on verified target: %v", err)
+				}
+			} else if err == nil || errors.Is(err, protocol.ErrBaseChanged) || !strings.Contains(err.Error(), tc.cause) || hasCall(t, "pr merge") {
+				t.Fatalf("expected %q without merge: %v", tc.cause, err)
+			}
+		})
+	}
+}
+
 func TestMergeAdvancedTargetBeforeWrite(t *testing.T) {
 	for _, atView := range []bool{true, false} {
 		t.Run(fmt.Sprint(atView), func(t *testing.T) {
@@ -783,7 +840,7 @@ func TestMergeAdvancedTargetBeforeWrite(t *testing.T) {
 			fakeBin(t, rules...)
 			h := testHost(t)
 			err := h.Merge(t.Context(), protocol.PR{ID: "12", Branch: "fix-1", Head: "aaa111", Base: "bbb000"})
-			if !errors.Is(err, protocol.ErrBaseChanged) || atView && !strings.Contains(err.Error(), "base is") || hasCall(t, "pr merge") {
+			if !errors.Is(err, protocol.ErrBaseChanged) || !hasCall(t, "ls-remote origin refs/heads/main") || !strings.Contains(err.Error(), "newer0") || hasCall(t, "pr merge") {
 				t.Fatal(err)
 			}
 		})

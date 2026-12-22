@@ -696,14 +696,22 @@ func (h *Host) readBackPR(ctx context.Context, num int, branch, head, base, issu
 		return protocol.PR{}, &failure{phase: "read back pr",
 			cause: fmt.Sprintf("PR is %s, not open", strings.ToLower(p.State))}
 	}
-	if base != "" && p.BaseRefOid != base {
-		return protocol.PR{}, &failure{phase: "read back pr",
-			cause: fmt.Sprintf("PR base is %s, expected %s", p.BaseRefOid, base)}
-	}
 	pr := p.toPR()
 	if head != "" && pr.Head != head {
 		return protocol.PR{}, &failure{phase: "read back pr",
 			cause: fmt.Sprintf("PR head is %s, expected %s", pr.Head, head)}
+	}
+	// An open PR's baseRefOid can lag the branch after a push. Resolve a
+	// mismatch against the ref, never against today's tip for a merged PR.
+	if p.State == "OPEN" && pr.Base != base {
+		pr.Base, err = h.remoteBranchTip(ctx, "read back pr", h.project.Base)
+		if err != nil {
+			return protocol.PR{}, err
+		}
+	}
+	if base != "" && pr.Base != base {
+		return protocol.PR{}, &failure{phase: "read back pr",
+			cause: fmt.Sprintf("PR base is %s, expected %s", pr.Base, base)}
 	}
 	return pr, nil
 }
@@ -835,10 +843,9 @@ func (h *Host) Merge(ctx context.Context, pr protocol.PR) error {
 	if view.IsCrossRepository {
 		return &failure{phase: "verify merge state", cause: "PR is cross-repository"}
 	}
-	if view.BaseRefOid != pr.Base {
-		if view.State == "OPEN" && view.BaseRefOid != "" {
-			return fmt.Errorf("github verify merge state: %w (PR base is %s, reviewed %s)", protocol.ErrBaseChanged, view.BaseRefOid, pr.Base)
-		}
+	// For open PRs only the remote target ref checked before the write
+	// establishes drift. A merged PR must match its historical base.
+	if view.State != "OPEN" && view.BaseRefOid != pr.Base {
 		return &failure{phase: "verify merge state",
 			cause: fmt.Sprintf("PR base is %s, expected %s", view.BaseRefOid, pr.Base)}
 	}

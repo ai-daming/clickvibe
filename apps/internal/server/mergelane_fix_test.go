@@ -204,6 +204,72 @@ func TestQueuePublishedBaseDriftRequeuesInsteadOfMerging(t *testing.T) {
 	}
 }
 
+func TestQueueRecoverStalePRBaseAfterLostPublish(t *testing.T) {
+	s, f, pr, _ := setup(t, false)
+	j, r := parkOne(t, s, f, pr)
+	ctx := t.Context()
+	vj, err := s.Claim(ctx)
+	if err != nil || vj.Queue == nil {
+		t.Fatal(vj, err)
+	}
+	syn := synth(t, pr, vj.Base, r.Head, j.Branch)
+	s.hosts[pr.Name] = &publishLostHost{fixture: f, lostLeft: 1}
+	if err := s.Finish(ctx, vj.Claim, verifyResult(r, syn)); err == nil {
+		t.Fatal("expected unconfirmed publish")
+	}
+	// Lookup still reports the original PR base. The first authoritative
+	// read fails, so recovery must wait without replaying the write.
+	f.pr.Base = r.Review.Base
+	s.hosts[pr.Name] = &flakyBase{fixture: f, failNext: 1}
+	if _, err := s.Claim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	d := readDecisionOr(t, ctx, pr, j.Issue.ID)
+	if d.Wait == nil || d.Wait.Rewrite || d.Delivery == nil || d.Delivery.Pending != "publish" || d.Delivery.PR.Base != vj.Base || f.merges != 0 {
+		t.Fatalf("lost target read must retain the exact pending publish: %+v", d)
+	}
+	advanceClock(t, s, waitBackoff(1, "publish")+time.Minute)
+	if next, err := s.Claim(ctx); err != nil || next.Claim != "" {
+		t.Fatalf("recovery dispatched another job: %+v %v", next, err)
+	}
+	d = readDecisionOr(t, ctx, pr, j.Issue.ID)
+	if d.Hold != "closed" || f.merges != 1 || f.records != 0 || f.pr.Head != syn || f.pr.Base != r.Review.Base {
+		t.Fatalf("expected the original synthesis to merge without republishing: %+v %+v", d, f.pr)
+	}
+}
+
+func TestQueueDoesNotResynthesizeOnUnchangedTarget(t *testing.T) {
+	for _, phase := range []string{"publish", "merge"} {
+		t.Run(phase, func(t *testing.T) {
+			s, f, pr, root := setup(t, false)
+			j, r := parkOne(t, s, f, pr)
+			ctx := t.Context()
+			vj, err := s.Claim(ctx)
+			if err != nil || vj.Queue == nil {
+				t.Fatal(vj, err)
+			}
+			syn := synth(t, pr, vj.Base, r.Head, j.Branch)
+			// ErrBaseChanged re-parks the synthesis, but the tip never moved.
+			s.hosts[pr.Name] = advancingHost{f, phase == "publish", vj.Base}
+			if err := s.Finish(ctx, vj.Claim, verifyResult(r, syn)); err != nil {
+				t.Fatal(err)
+			}
+			restarted, err := New(root, []p.Project{pr}, map[string]p.Host{pr.Name: f}, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			next, err := restarted.Claim(ctx)
+			if err != nil || next.Queue != nil || next.Head != syn || next.Handoff == nil || next.Handoff.Queue == nil ||
+				next.Handoff.Queue.Synth != syn || next.Handoff.Queue.SynthBase != vj.Base {
+				t.Fatalf("expected a handoff with the existing synthesis: %+v %v", next, err)
+			}
+			if laneOf(t, pr, j.Issue.ID) != nil || f.merges != 0 || f.closes != 0 {
+				t.Fatal("the unchanged target must release the lane without delivery")
+			}
+		})
+	}
+}
+
 // The same refusal on the recovery path: a publish whose receipt was lost
 // stays pending, and a restart whose confirmation read names a drifted
 // base re-queues the candidate instead of resuming the merge chain.

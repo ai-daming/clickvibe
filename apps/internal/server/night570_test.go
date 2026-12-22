@@ -435,10 +435,19 @@ func boolInt(b bool) int {
 // number of leading RecordReview calls, everything else passing through.
 type reviewChainHost struct {
 	*gated
+	failBase bool
 	recFails int // failing RecordReview calls before the write lands
 	recs     int
 	lookupAt int // the 1-based failing lookup invocation
 	lookups  int
+}
+
+func (r *reviewChainHost) Base(ctx context.Context) (string, error) {
+	if r.failBase {
+		r.failBase = false
+		return "", waitErr("target unavailable")
+	}
+	return r.gated.Base(ctx)
 }
 
 func (r *reviewChainHost) RecordReview(ctx context.Context, pr p.PR, v p.Review) error {
@@ -486,8 +495,19 @@ func TestReviewProofSurvivesInterspersedReadTransient(t *testing.T) {
 	if f.records != 0 {
 		t.Fatalf("the lost read never wrote: %+v", f)
 	}
-	// The due pass re-drives the write exactly once and completes.
+	// A stale PR base requires another read before the retry can write.
+	f.pr.Base = "old"
+	h.failBase = true
 	advanceClock(t, s, waitBackoff(2, "review")+time.Minute)
+	if _, err := s.Claim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	d = readDecisionOr(t, ctx, pr, j.Issue.ID)
+	if d.Wait == nil || !d.Wait.Rewrite || d.Wait.Kind != "review" || d.Wait.Count != 3 || f.records != 0 {
+		t.Fatalf("the failed target read must preserve the review retry: %+v", d.Wait)
+	}
+	// The due pass re-drives the write exactly once and completes.
+	advanceClock(t, s, waitBackoff(3, "review")+time.Minute)
 	if _, err := s.Claim(ctx); err != nil {
 		t.Fatal(err)
 	}

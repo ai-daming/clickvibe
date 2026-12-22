@@ -529,16 +529,21 @@ func (s *Server) review(ctx context.Context, pr p.Project, i p.Issue, d *decisio
 	if actual.ID == "" || actual.Head != x.PR.Head || actual.Merged || actual.Closed || actual.Branch != x.PR.Branch {
 		return s.uncertain(pr, i, d, errors.New("unexpected published candidate"))
 	}
-	// The publish verified one exact base; the live lookup's base names the
-	// target as it stands now and never replaces it. The exact PR identity
-	// the host confirms is taken, the verified base is kept, and a drifted
-	// base means the target moved past what this candidate was verified on:
-	// the candidate re-queues for a fresh re-verification on the moved tip
-	// instead of resuming a merge chain on a base its checks never ran on.
-	drifted := actual.Base != "" && actual.Base != x.PR.Base
 	x.PR.ID, x.PR.URL = actual.ID, actual.URL
-	if drifted {
-		return s.parkDelivery(ctx, pr, i, d, "发布确认时目标分支已推进，候选需要按序重验。", true)
+	// A recovered publish receipt can carry a stale PR base. Only the
+	// target branch can confirm drift from the candidate's verified base.
+	if actual.Base != "" && actual.Base != x.PR.Base {
+		base, err := s.hosts[pr.Name].Base(ctx)
+		if err != nil {
+			if p.IsTransient(err) {
+				return s.armWait(ctx, pr, i, d, waitKind(x.Pending), Safe(err), proofUnknown)
+			}
+			laneClear(d)
+			return s.uncertain(pr, i, d, err)
+		}
+		if base != x.PR.Base {
+			return s.parkDelivery(ctx, pr, i, d, "发布确认时目标分支已推进，候选需要按序重验。", true)
+		}
 	}
 	// The publish write is confirmed here: a publish-stage chain the wait
 	// still carries is genuinely over, so the review stage's own failures
@@ -1316,14 +1321,8 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 		}
 		if !found {
 			if d.Wait != nil && d.Wait.Kind == "review" && d.Wait.Rewrite {
-				// The one write-related fact a wait may carry, and only an
-				// observed pre-write failure could have set it: the record
-				// provably never issued, so the exact step re-drives — behind
-				// review's own identity re-check. The proof is cleared here;
-				// the re-drive's own save persists the clearing before the
-				// write is sent, so a crash mid-retry leaves no proof and this
-				// write can never repeat blindly.
-				d.Wait.Rewrite = false
+				// Keep the pre-write proof through review's identity and
+				// target reads. It clears and saves the proof before writing.
 				return s.review(ctx, pr, i, d, actual, true)
 			}
 			if d.Wait != nil && d.Wait.Kind == "review" {
