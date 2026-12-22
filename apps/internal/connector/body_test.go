@@ -294,7 +294,7 @@ func TestFeishuProposalWordsStayComments(t *testing.T) {
 	e := mustEngine(t, d, nil, t.TempDir())
 	e.cfg.setModel(t, []string{"/bin/sh", "-c", "echo unexpected-model-round >&2; exit 3"})
 	e.mu.Lock()
-	c := e.st.newConversation("feishu", "sender", "demo", "chat")
+	c := fsOwnedConv(e, "sender", "demo", "chat")
 	c.IssueID = "541"
 	e.mu.Unlock()
 	turn, err := e.TalkByFeishu(context.Background(), FeishuRef{Chat: "chat", Root: "topic"}, "sender", "提案里圆角改成 8px")
