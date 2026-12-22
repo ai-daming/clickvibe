@@ -874,8 +874,10 @@ func TestModelWaitReasonKeepsTailCause(t *testing.T) {
 	if !strings.Contains(it.Detail, "HTTP 429: rate limit exceeded") {
 		t.Fatalf("the queryable line keeps the tail root cause: %q", it.Detail)
 	}
-	if !strings.Contains(it.Reply(), "HTTP 429: rate limit exceeded") {
-		t.Fatalf("the reply keeps the tail root cause: %q", it.Reply())
+	// The reply shows the short Chinese summary instead of the raw English
+	// error — the raw redacted cause stays in the stored detail and audit.
+	if !strings.Contains(it.Reply(), "速率限制") || strings.Contains(it.Reply(), "HTTP 429: rate limit exceeded") {
+		t.Fatalf("the reply renders the transient summary: %q", it.Reply())
 	}
 }
 
