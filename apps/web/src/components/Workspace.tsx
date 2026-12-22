@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { apiGet } from '../api/client'
-import type { ConvView, Item, ItemsResponse, ProjectsResponse, TalkTurn } from '../api/types'
+import type { ConvView, Item, ItemsResponse, Message, ProjectsResponse, TalkTurn } from '../api/types'
 import { normalizeConvView } from '../lib/derive'
 import Canvas from './Canvas'
 import ChatPane from './ChatPane'
@@ -19,6 +19,11 @@ export default function Workspace() {
   const [items, setItems] = useState<Item[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [conv, setConv] = useState<ConvView | null>(null)
+  // Issue-side discussion of the bound conversation (Lead questions and the
+  // issue comment thread) from GET /api/issues/discussion. null means the
+  // snapshot's own messages are the timeline (pre-binding, or the discussion
+  // read failed and the last good view is kept).
+  const [issueMessages, setIssueMessages] = useState<Message[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [listError, setListError] = useState<string | null>(null)
   const [projectFilter, setProjectFilter] = useState('')
@@ -74,6 +79,25 @@ export default function Workspace() {
         setConv(normalizeConvView(c))
         setSelectedId(id)
         setError(null)
+        if (c.issue_id && c.project) {
+          // The bound conversation snapshot carries only the user's own
+          // messages plus status templates; the Lead's questions and the
+          // issue-side discussion live in /api/issues/discussion, which the
+          // server merges with this conversation's own server notices.
+          try {
+            const d = await apiGet<ConvView>(
+              `/api/issues/discussion?project=${encodeURIComponent(c.project)}&issue=${encodeURIComponent(c.issue_id)}`,
+            )
+            if (mine !== convGen.current) return
+            const msgs = Array.isArray(d.messages) ? d.messages : []
+            setIssueMessages(msgs.length ? msgs : null)
+          } catch {
+            if (mine !== convGen.current) return
+            setIssueMessages(null) // keep the snapshot timeline on failure
+          }
+        } else {
+          setIssueMessages(null)
+        }
       } catch (err) {
         if (mine !== convGen.current) return
         setConv(null)
@@ -102,6 +126,7 @@ export default function Workspace() {
     convGen.current++ // in-flight detail responses die here
     setSelectedId(null)
     setConv(null)
+    setIssueMessages(null)
     setError(null)
     setListOpen(false)
   }, [])
@@ -184,6 +209,7 @@ export default function Workspace() {
             <ChatPane
               key={conv.id}
               conv={conv}
+              issueMessages={issueMessages}
               item={selectedTurn}
               modelEnabled={modelEnabled}
               actionBusy={actionBusy}

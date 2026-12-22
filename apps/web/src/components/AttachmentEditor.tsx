@@ -36,12 +36,15 @@ export default function AttachmentEditor({ value, onChange, onError, disabled }:
     [value, onChange, onError],
   )
 
-  // Revoke object URLs on unmount so previews never leak.
+  // Revoke every live object URL on unmount. The cleanup reads the latest
+  // set through a ref (not the mount-time closure), so files added after
+  // mounting are revoked too and previews never leak.
+  const valueRef = useRef(value)
+  valueRef.current = value
   useEffect(() => {
     return () => {
-      for (const f of value.files) if (f.previewUrl) URL.revokeObjectURL(f.previewUrl)
+      for (const f of valueRef.current.files) if (f.previewUrl) URL.revokeObjectURL(f.previewUrl)
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   const removeFile = (idx: number) => {

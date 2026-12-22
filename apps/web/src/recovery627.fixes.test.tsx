@@ -31,6 +31,7 @@ function stubWorkspace(convItem: Item, actions: (path: string, init?: RequestIni
     if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [conv] })
     if (path.endsWith('/api/items')) return jsonResponse({ items: [convItem] })
     if (path.includes('/api/conversations/c1')) return jsonResponse(conv)
+    if (path.startsWith('/api/issues/discussion')) return jsonResponse(conv)
     if (path.startsWith('/api/logs/collaboration')) return jsonResponse(collaborationResponse())
     return await actions(path, init)
   })

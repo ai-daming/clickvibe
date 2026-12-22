@@ -69,7 +69,10 @@ export function turnOf(conv: Pick<ConvView, 'issue_id' | 'archived_at'>, item?: 
     case 'cancelled':
       return { phase: 'delivered', label: '已取消', dot: 'bg-inkMuted' }
     default:
-      // available / starting / running / unknown
+      // available / starting / running / unknown. A running desk can still
+      // hold a live Lead question (server leadComment keeps Status running
+      // and sets QuestionID): the user must answer, so it is waiting_you.
+      if (item?.question_id) return { phase: 'waiting_you', label: '等待你答复', dot: 'bg-danger' }
       return { phase: 'developing', label: 'Team 开发中 · 无需操作', dot: 'bg-ok' }
   }
 }

@@ -12,6 +12,8 @@ describe('turnOf', () => {
   it('derives bound-issue phases from the desk item', () => {
     const c = makeConv({ issue_id: '42' })
     expect(turnOf(c, makeItem({ status: 'running' })).label).toBe('Team 开发中 · 无需操作')
+    expect(turnOf(c, makeItem({ status: 'running', question_id: 'q1' })).label).toBe('等待你答复')
+    expect(turnOf(c, makeItem({ status: 'running', question_id: 'q1' })).phase).toBe('waiting_you')
     expect(turnOf(c, makeItem({ status: 'needs_input' })).label).toBe('等待你答复')
     expect(turnOf(c, makeItem({ status: 'approval' })).label).toBe('待批准交付')
     expect(turnOf(c, makeItem({ status: 'closed' })).label).toBe('已交付')
@@ -65,13 +67,13 @@ describe('devDividerApplies', () => {
         { at: '2025-01-01T03:00:00Z', role: 'user', text: 'b' },
       ],
     })
-    expect(devDividerApplies(c, 0)).toBe(false)
-    expect(devDividerApplies(c, 1)).toBe(true)
-    expect(devDividerApplies(c, 2)).toBe(false)
+    expect(devDividerApplies(c, c.messages, 0)).toBe(false)
+    expect(devDividerApplies(c, c.messages, 1)).toBe(true)
+    expect(devDividerApplies(c, c.messages, 2)).toBe(false)
   })
 
   it('sits at the end when no development message exists yet', () => {
     const c = makeConv({ issue_id: '42', confirms, messages: [{ at: '2025-01-01T01:00:00Z', role: 'user', text: 'a' }] })
-    expect(devDividerApplies(c, 1)).toBe(true)
+    expect(devDividerApplies(c, c.messages, 1)).toBe(true)
   })
 })

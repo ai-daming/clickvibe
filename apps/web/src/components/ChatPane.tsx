@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { apiPost, apiPostForm } from '../api/client'
-import type { ConvView, Item } from '../api/types'
+import type { ConvView, Item, Message } from '../api/types'
 import AttachmentEditor, { addPastedFiles, type AttachmentSet } from './AttachmentEditor'
 import MaterialView from './MaterialView'
 import SafeMarkdown from './SafeMarkdown'
@@ -13,6 +13,10 @@ import { formatTime, roleName, turnOf } from '../lib/derive'
 // divider marks「已创建 Issue #id」in the timeline.
 interface Props {
   conv: ConvView
+  // Issue-side discussion messages (Lead questions + issue comments) for
+  // bound conversations, fetched by Workspace from /api/issues/discussion.
+  // null/undefined falls back to the snapshot's own messages.
+  issueMessages?: Message[] | null
   item?: Item
   modelEnabled: boolean
   // Shared desk-action in-flight state owned by Workspace: the approve
@@ -24,7 +28,7 @@ interface Props {
   onActionError: (message: string) => void
 }
 
-export default function ChatPane({ conv, item, modelEnabled, actionBusy, onActionBusyChange, onRefresh, onActionError }: Props) {
+export default function ChatPane({ conv, issueMessages, item, modelEnabled, actionBusy, onActionBusyChange, onRefresh, onActionError }: Props) {
   const turn = turnOf(conv, item, modelEnabled)
   const [text, setText] = useState('')
   const [atts, setAtts] = useState<AttachmentSet>({ files: [], refs: [] })
@@ -49,6 +53,11 @@ export default function ChatPane({ conv, item, modelEnabled, actionBusy, onActio
   }, [conv])
 
   const devMode = !!conv.issue_id
+  // The timeline of record: for bound conversations the merged issue-side
+  // discussion (Lead questions, dev comments, own server notices) replaces
+  // the snapshot's comment-only view; an empty or failed discussion read
+  // keeps the snapshot so the pane never blanks.
+  const timeline = issueMessages && issueMessages.length ? issueMessages : conv.messages
   const draft = pendingDraft(conv)
   // A waiting ticket is answered through the real reply action from this
   // same composer: the old console contract delivers the text via
@@ -294,16 +303,16 @@ export default function ChatPane({ conv, item, modelEnabled, actionBusy, onActio
         }}
         className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3"
       >
-        {conv.messages.map((m, i) => {
+        {timeline.map((m, i) => {
           return (
             <div key={i}>
-              {conv.issue_id && devDividerApplies(conv, i) && <IssueDivider conv={conv} />}
+              {conv.issue_id && devDividerApplies(conv, timeline, i) && <IssueDivider conv={conv} />}
               <div className={`msg msg-${m.role} rounded-lg px-3 py-2 text-sm ${m.role === 'user' ? 'bg-accentSoft' : 'bg-surfaceRaised'}`}>
                 <div className="mb-0.5 flex items-baseline gap-2 text-xs text-inkMuted">
                   <span className="font-medium">{roleName(m.role)}</span>
                   <span>{formatTime(m.at)}</span>
                 </div>
-                {!(draft?.isLast && i === conv.messages.length - 1 && !m.attachments?.length) && (
+                {!(draft?.isLast && i === timeline.length - 1 && !m.attachments?.length) && (
                   <SafeMarkdown text={m.text} />
                 )}
                 {(m.attachments ?? []).map((a, j) => (
@@ -313,7 +322,7 @@ export default function ChatPane({ conv, item, modelEnabled, actionBusy, onActio
             </div>
           )
         })}
-        {conv.issue_id && devDividerApplies(conv, conv.messages.length) && <IssueDivider conv={conv} />}
+        {conv.issue_id && devDividerApplies(conv, timeline, timeline.length) && <IssueDivider conv={conv} />}
         <RoundStream conv={conv} />
       </div>
 
@@ -515,7 +524,7 @@ export function pendingDraft(conv: ConvView) {
 
 // Exported for tests: the divider placement rule is pure and pins the
 // non-fragmentation contract.
-export function devDividerApplies(conv: ConvView, index: number): boolean {
+export function devDividerApplies(conv: ConvView, messages: Message[], index: number): boolean {
   // The divider sits before the first message that arrived after the issue
   // was confirmed; when every message predates the confirmation (or none
   // exist yet) it sits at the end of the timeline.
@@ -524,10 +533,10 @@ export function devDividerApplies(conv: ConvView, index: number): boolean {
     .filter(Boolean)
     .sort()
   const receiptAt = times[times.length - 1]
-  if (!receiptAt) return index === conv.messages.length
+  if (!receiptAt) return index === messages.length
   if (index === 0) return false
-  const prev = conv.messages[index - 1]
-  const next = conv.messages[index]
+  const prev = messages[index - 1]
+  const next = messages[index]
   if (!next) return prev.at <= receiptAt
   return prev.at <= receiptAt && next.at > receiptAt
 }
