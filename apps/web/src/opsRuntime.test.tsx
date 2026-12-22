@@ -610,29 +610,43 @@ describe('OpsRuntime failure paths', () => {
   })
 
   it('keeps the ops shell project alert visible when the runtime view fails', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (path: string) => {
-        if (path.startsWith('/api/projects')) return jsonResponse({}, 503)
-        if (path.startsWith('/api/status')) return jsonResponse({}, 503)
-        throw new Error('unexpected fetch: ' + path)
-      }),
-    )
+    const fetchMock = vi.fn(async (path: string) => {
+      if (path.startsWith('/api/projects')) return jsonResponse({}, 503)
+      if (path.startsWith('/api/items')) return jsonResponse({ items: [] })
+      if (path.startsWith('/api/status')) return jsonResponse({}, 503)
+      if (path.startsWith('/api/posts')) return jsonResponse({ posts: [] })
+      throw new Error('unexpected fetch: ' + path)
+    })
+    vi.stubGlobal('fetch', fetchMock)
     render(<OpsArea onOpenIssue={() => {}} />)
-    expect(await screen.findByRole('alert')).toHaveTextContent('服务暂时不可用，请稍后重试')
+
+    // The default overview subview's own /api/items read succeeds (empty)
+    // while the shell's project-list read fails, so only the shell alert is
+    // visible before switching tabs.
+    expect(await screen.findByText('暂无开放工单')).toBeInTheDocument()
+    expect(screen.getAllByRole('alert')).toHaveLength(1)
+    expect(screen.getByRole('alert')).toHaveTextContent('服务暂时不可用，请稍后重试')
+    expect(fetchMock.mock.calls.some(([p]) => String(p).startsWith('/api/items'))).toBe(true)
 
     fireEvent.click(screen.getByRole('tab', { name: '运行态' }))
-    expect(await screen.findByTestId('runtime-error')).toHaveTextContent('运行态读取失败')
+    const runtimeAlert = await screen.findByTestId('runtime-error')
+    expect(runtimeAlert).toHaveTextContent('运行态读取失败')
     await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(2))
     for (const alert of screen.getAllByRole('alert')) {
       expect(alert).toHaveTextContent('服务暂时不可用，请稍后重试')
     }
+    expect(runtimeAlert).toHaveTextContent('服务暂时不可用，请稍后重试')
 
     // The failure stays inside the runtime subview; navigation still works
-    // and the shell's project-list alert remains visible.
+    // and the shell's project-list alert remains visible. The posts read is
+    // stubbed to succeed (empty) so it cannot add its own alert.
     fireEvent.click(screen.getByRole('tab', { name: '留言板' }))
     expect(screen.getByLabelText('留言板')).toBeInTheDocument()
-    await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(1))
+    expect(screen.queryByTestId('runtime-error')).not.toBeInTheDocument()
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(screen.getAllByRole('alert')).toHaveLength(1)
     expect(screen.getByRole('alert')).toHaveTextContent('服务暂时不可用，请稍后重试')
   })
 })
