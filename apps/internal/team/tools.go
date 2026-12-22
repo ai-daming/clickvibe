@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -67,7 +68,7 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 		schema, _ := json.Marshal(map[string]any{"type": "object", "properties": props, "required": required, "additionalProperties": false})
 		defs = append(defs, modeltools.Definition{Name: "cv_" + name, Description: description, Schema: schema})
 	}
-	add("team", "See the team, roles, availability and worker capacity. Pass member to see a teammate's task, status, latest completed result and shared files. Pass member and artifact with an optional byte offset to read a page of a file from a member's shared artifacts directory; repeated calls with the returned offset page through large or UTF-8 text, and binary files come back as base64.", "member?", "artifact?", "offset?")
+	add("team", "See the team, roles, availability and worker capacity. Pass member to see a teammate's task, status, latest completed result and shared files. Pass member and artifact with an optional byte offset to read a page of a file from a member's shared artifacts directory; repeated calls with the returned offset page through large or UTF-8 text, and binary files come back as base64. Pass artifact and digest to read the exact archived version, including files published by a previous Team.", "member?", "artifact?", "offset?", "digest?")
 	add("talk", "Send a private, free-form message to a teammate by ID (including lead and review). A Lead message can resume a worker's checkout. A message alone never delivers changes.", "to", "message")
 	add("inbox", "Read your new messages.")
 	if board {
@@ -333,12 +334,23 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		var req struct {
 			Member   string `json:"member"`
 			Artifact string `json:"artifact"`
+			Digest   string `json:"digest"`
 			Offset   *int64 `json:"offset"`
 		}
 		decoder := json.NewDecoder(bytes.NewReader(args))
 		decoder.DisallowUnknownFields()
 		if err := decoder.Decode(&req); err != nil {
 			return "", fmt.Errorf("tool arguments: %w", err)
+		}
+		if req.Digest != "" || (req.Artifact != "" && req.Artifact == s.me.mustObject) {
+			digest := req.Digest
+			if req.Artifact == s.me.mustObject && s.me.mustObjectDigest != "" {
+				if digest != "" && digest != s.me.mustObjectDigest {
+					return "", errors.New("digest differs from the invited review object")
+				}
+				digest = s.me.mustObjectDigest
+			}
+			return s.team.readArchivedArtifactPage(s.ctx, req.Artifact, digest, req.Offset)
 		}
 		if req.Member == "" && req.Artifact == "" && req.Offset == nil {
 			return s.team.roster(), nil

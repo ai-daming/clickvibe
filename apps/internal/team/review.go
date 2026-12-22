@@ -154,6 +154,14 @@ func (t *team) resolveArtifact(name string) (string, error) {
 	}
 	switch {
 	case digest == "":
+		// A redispatched Team can re-review the last recorded version of
+		// an object even though the publishing member's workspace is gone.
+		for i := len(t.rounds) - 1; i >= 0; i-- {
+			r := t.rounds[i]
+			if r.Object == name && protocol.ArtifactDigest(r.ObjectDigest) {
+				return r.ObjectDigest, nil
+			}
+		}
 		return "", fmt.Errorf("object %q is not in the shared archive; name a file a member published through CV_ARTIFACT_DIR", name)
 	case conflict:
 		return "", fmt.Errorf("object %q matches several archived contents; name the exact file", name)

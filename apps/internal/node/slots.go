@@ -151,8 +151,7 @@ func teamPath(c Config, j p.Job) string {
 func queuePath(c Config) string { return filepath.Join(c.Runtime, "queue.lock") }
 
 // The queue has one permanent lock per runtime, outside the .team names
-// counted for capacity and reclaimed by the sweep. The project-side owner
-// lock in Execute always uses teamPath, including for queue jobs.
+// counted for capacity and reclaimed by the sweep.
 func slotPath(c Config, j p.Job) string {
 	if j.Queue != nil {
 		return queuePath(c)

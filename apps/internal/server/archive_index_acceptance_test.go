@@ -943,7 +943,7 @@ func TestAcc639LargeOriginalLocateAndDedupedBundle(t *testing.T) {
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	data := strings.Repeat("streamed-original-payload-", 6000)
-	dataDigest := stageCompressedOriginal(t, j.ArtifactDir, data, 64<<10)
+	dataDigest := stageCompressedOriginal(t, s.artifactDir(j.Project.Name, j.Issue.ID), data, 64<<10)
 	artifactBody := "acceptance artifact report bytes"
 	artifactDigest := putArtifact(t, s, "demo", "opaque", "acceptance/report.txt", artifactBody)
 	now := time.Date(2025, 6, 1, 9, 0, 0, 0, time.UTC)

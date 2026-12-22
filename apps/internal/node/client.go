@@ -58,7 +58,8 @@ type Client struct {
 	// bgLog receives the background failures that never reach an error
 	// return. NewClient seeds it with the process default; only Execute
 	// replaces it, before the client is shared with any goroutine.
-	bgLog *slog.Logger
+	bgLog       *slog.Logger
+	reportFault func(string, error)
 }
 
 func NewClient(url, token, claim, dir string) *Client {
@@ -201,7 +202,7 @@ func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any) er
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("X-ClickVibe-Claim", c.key)
-	if c.runnerID != "" && (claim || opName(op) == "tick") {
+	if c.runnerID != "" && (claim || opName(op) == "tick" || op == "diagnostic") {
 		req.Header.Set("X-ClickVibe-Runner-ID", c.runnerID)
 		req.Header.Set("X-ClickVibe-Runner-Name", c.runnerName)
 	}
@@ -386,6 +387,11 @@ func (c *Client) Propose(ctx context.Context, prop p.Proposal) error {
 // as a visible gap: an approval whose record did not land is never published
 // and never carried, and the next claim reads the Server's records back.
 func (c *Client) RecordReview(ctx context.Context, r p.Review) error {
+	if r.ObjectDigest != "" {
+		if err := c.flush(ctx); err != nil {
+			return err
+		}
+	}
 	return c.post(ctx, "review", r, nil)
 }
 func (c *Client) Board(ctx context.Context, r p.BoardRequest) (out []p.Post, e error) {
@@ -421,19 +427,23 @@ func (c *Client) Log(ctx context.Context, event p.Event) error {
 	if err := store(path, event); err != nil {
 		return err
 	}
+	return c.tryLogs(ctx)
+}
+
+func (c *Client) tryLogs(ctx context.Context) error {
 	// Log is durable already. Only wait for reconnection on final flush.
 	if err := c.sendLogs(ctx, false); err != nil {
 		if errors.Is(err, ErrRevoked) {
 			return err
 		}
-		c.bgLog.Warn("log archive pending", "err", err)
+		c.bgLog.Warn("log archive pending", "err", c.localFailure(err))
 	}
 	return nil
 }
 func (c *Client) flush(ctx context.Context) error {
 	c.logs.Lock()
 	defer c.logs.Unlock()
-	return c.sendLogs(ctx, true)
+	return c.localFailure(c.sendLogs(ctx, true))
 }
 func (c *Client) sendLogs(ctx context.Context, wait bool) error {
 	files, e := os.ReadDir(c.dir)
@@ -441,20 +451,62 @@ func (c *Client) sendLogs(ctx context.Context, wait bool) error {
 		return e
 	}
 	for _, f := range files {
-		if !strings.HasPrefix(f.Name(), "pending-") {
+		if !pendingEntry(f.Name()) {
 			continue
 		}
 		path := filepath.Join(c.dir, f.Name())
 		var event p.Event
-		if err := load(path, &event); err != nil {
+		publish := strings.HasSuffix(f.Name(), pendingArtifactSuffix)
+		record := path
+		if publish {
+			if !f.IsDir() {
+				return errors.New("invalid pending artifact entry")
+			}
+			record = filepath.Join(path, "event.json")
+		}
+		if err := load(record, &event); err != nil {
 			return err
+		}
+		if publish {
+			if err := c.uploadArtifact(ctx, event, path, wait); err != nil {
+				return err
+			}
 		}
 		if err := c.send(ctx, "event", event, nil, wait); err != nil {
 			return err
 		}
-		if err := os.Remove(path); err != nil {
+		if publish && event.Kind == "artifact" {
+			if err := confirmArtifactUpload(c.dir, event.To); err != nil {
+				return err
+			}
+		}
+		// Retire the queue entry in a single rename; a crash cannot leave
+		// half of an acknowledged publish in the pending queue.
+		if publish {
+			if err := removePendingArtifact(c.dir, path); err != nil {
+				return err
+			}
+		} else if err := os.Remove(path); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (c *Client) retryPendingLogs(ctx context.Context) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if c.logs.TryLock() {
+				attempt, cancel := context.WithTimeout(ctx, p.ArtifactTimeout)
+				_ = c.tryLogs(attempt)
+				cancel()
+				c.logs.Unlock()
+			}
+		}
+	}
 }

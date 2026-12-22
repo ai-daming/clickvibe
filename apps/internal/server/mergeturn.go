@@ -251,7 +251,7 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expired
 	}
 	fresh.CreatedAt = fresh.CreatedAt.UTC()
 	job := p.Job{
-		ArtifactDir: s.artifactDir(pr.Name, fresh.ID), Claim: token(),
+		Claim:   token(),
 		Project: pr, Issue: fresh, Branch: slot.Branch, Base: base, Head: tip,
 		Digest: slot.Digest, PriorPR: old,
 		Queue: &p.QueueVerify{Review: slot.Review, Base: base, CandidateBase: slot.Base},
