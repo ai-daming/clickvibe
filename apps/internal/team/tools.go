@@ -205,6 +205,34 @@ func (t *team) emitEvidence(m *member, rec EvidenceRecord) {
 	j.EvidenceRecord(rec)
 }
 
+// endWorktreeSnapshot records the member workspace while it is still alive
+// at a normal end: the actual working directory, HEAD and the dirty state
+// including untracked files. It reuses the pre-exec check snapshot reads, so
+// every worker — checked or not, native tools or not — gets the same one
+// snapshot; after the run cleans the worktree the record still shows what
+// the worker actually left. A read failure names a gap instead of guessing
+// a clean tree or fabricating a commit.
+func (t *team) endWorktreeSnapshot(ctx context.Context, wt string) map[string]string {
+	bodies := map[string]string{"bodies/cwd.txt": wt}
+	commit, dirty, status, gaps := t.checkVersionSnapshot(ctx, wt)
+	if commit != "" {
+		bodies["bodies/head.txt"] = commit
+	}
+	switch {
+	case dirty == nil:
+		// the status read failed; the gap below names the cause
+	case status != "":
+		body, _ := evidenceBody(status)
+		bodies["bodies/dirty.txt"] = body
+	default:
+		bodies["bodies/dirty.txt"] = "clean"
+	}
+	if len(gaps) > 0 {
+		bodies["bodies/gaps.txt"] = strings.Join(gaps, "; ")
+	}
+	return bodies
+}
+
 // emitLifecycle closes one lifecycle record about m: one recorded state
 // change of the member's run — dispatched, queued, running, done, failed,
 // withdrawn, invited. Fail-open like every emission: no journal or a failed

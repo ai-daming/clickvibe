@@ -194,8 +194,10 @@ func (t *team) checkWorkdirLabel(wt string) string {
 
 // checkVersionSnapshot records the worktree's commit and dirty state before
 // the check starts. A read failure names a gap instead of guessing a clean
-// tree or fabricating a commit.
-func (t *team) checkVersionSnapshot(ctx context.Context, wt string) (commit string, dirty *bool, gaps []string) {
+// tree or fabricating a commit. The porcelain listing (untracked files
+// included) is returned for producers that keep the changed files readable;
+// the check report itself carries only the derived dirty flag.
+func (t *team) checkVersionSnapshot(ctx context.Context, wt string) (commit string, dirty *bool, status string, gaps []string) {
 	sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if out, err := privateGit(sctx, wt, "", "rev-parse", "HEAD"); err != nil {
@@ -206,10 +208,11 @@ func (t *team) checkVersionSnapshot(ctx context.Context, wt string) (commit stri
 	if out, err := privateGit(sctx, wt, "", "status", "--porcelain"); err != nil {
 		gaps = append(gaps, "pre-exec dirty state unavailable: "+t.checkDiagnostic(err.Error()))
 	} else {
+		status = strings.TrimRight(out, "\n")
 		d := strings.TrimSpace(out) != ""
 		dirty = &d
 	}
-	return commit, dirty, gaps
+	return commit, dirty, status, gaps
 }
 
 // checkProcessExit extracts the observed exit code or termination signal
@@ -305,7 +308,7 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 	var dirty *bool
 	if useJournal {
 		var versionGaps []string
-		commit, dirty, versionGaps = t.checkVersionSnapshot(ctx, wt)
+		commit, dirty, _, versionGaps = t.checkVersionSnapshot(ctx, wt)
 		for _, g := range versionGaps {
 			gaps.add(g)
 		}

@@ -1152,11 +1152,23 @@ func (t *team) finishWorker(ctx context.Context, r *workResult) {
 		outcome, cause = "failed", oneLine(protocol.Diagnostic(r.err.Error()))
 	}
 	if m := t.members[r.id]; m != nil {
-		t.emitLifecycle(m, outcome, cause, map[string]string{
+		bodies := map[string]string{
 			"bodies/summary.txt": r.summary,
 			"bodies/commits.txt": strings.Join(r.commits, " "),
 			"bodies/base.txt":    r.base,
-		})
+		}
+		// A normal end records the workspace while it is still alive — the
+		// actual working directory, HEAD and dirty state including untracked
+		// files — for every worker, with or without project checks and native
+		// tool calls. The run's cleanup cannot have reached the worktree yet
+		// (it joins the workers first), and withdrawal keeps its own earlier
+		// scene capture order, so only a done end takes this snapshot.
+		if r.err == nil && m.wt != "" {
+			for k, v := range t.endWorktreeSnapshot(ctx, m.wt) {
+				bodies[k] = v
+			}
+		}
+		t.emitLifecycle(m, outcome, cause, bodies)
 	}
 	if r.err != nil {
 		t.note("lead", fmt.Sprintf("worker %s failed: %v", r.id, r.err))

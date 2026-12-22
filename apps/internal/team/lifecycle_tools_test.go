@@ -10,6 +10,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -368,6 +370,24 @@ func TestLifecycleStatesDispatchQueueRunningDone(t *testing.T) {
 	tm := &team{job: protocol.Job{ArtifactDir: adir}}
 	if got := summaryBody(t, tm, done, "bodies/commits.txt"); got == "" {
 		t.Fatal("done record must carry the commits")
+	}
+	// The normal end also snapshots the workspace while it was still alive:
+	// the actual cwd, the HEAD that ended the round and the dirty state —
+	// for every worker, no project checks and no native tool calls needed.
+	// By now the run has joined the workers and cleaned the worktrees, so
+	// reading these back proves the evidence survives the cleanup.
+	cwd := summaryBody(t, tm, done, "bodies/cwd.txt")
+	if !strings.Contains(filepath.Base(filepath.Dir(cwd)), "wt") || !strings.Contains(filepath.Base(cwd), "w") {
+		t.Fatalf("cwd body must be the member worktree under the run dir: %q", cwd)
+	}
+	if _, err := os.Stat(cwd); !os.IsNotExist(err) {
+		t.Fatalf("worktree %s should already be cleaned up: %v", cwd, err)
+	}
+	if head := summaryBody(t, tm, done, "bodies/head.txt"); head != summaryBody(t, tm, done, "bodies/commits.txt") {
+		t.Fatalf("end HEAD must be the delivered commit: head %q commits %q", head, summaryBody(t, tm, done, "bodies/commits.txt"))
+	}
+	if dirty := summaryBody(t, tm, done, "bodies/dirty.txt"); dirty != "clean" {
+		t.Fatalf("a fully committed end must record a clean tree, got %q", dirty)
 	}
 }
 
