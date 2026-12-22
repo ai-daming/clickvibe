@@ -311,3 +311,213 @@ func TestPreserveClaimSceneSurvivesReclaim(t *testing.T) {
 		t.Fatal("the scene must stay queryable after the workspace cleanup")
 	}
 }
+
+// A dead claim that still retains identity records — an unarchived
+// pending profile event and a journal spool meta — attributes its crash
+// scenes to the real role, delegation round and content version those
+// records prove, and names no identity gap for them.
+func TestPreserveClaimSceneAttributionFromRetainedRecords(t *testing.T) {
+	root := t.TempDir()
+	repo := initRepoIn(t, root)
+	claim := filepath.Join(root, "claim")
+	if err := os.MkdirAll(filepath.Join(claim, "wt", "api-1"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	run := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s", args, out)
+		}
+	}
+	run(filepath.Join(claim, "wt"), "clone", "-q", "--shared", "--", repo, filepath.Join(claim, "wt", "api-1"))
+	if err := os.WriteFile(filepath.Join(claim, "wt", "api-1", "wip.txt"), []byte("crashed mid-edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The claim's retained pending profile event: the member's frozen
+	// professional identity, role, delegation round and run session.
+	profile := protocol.Event{
+		Agent: "api", Role: "worker", Kind: "profile", Session: "sess-1", Delegation: 2,
+		Member: &protocol.MemberInstance{Specialist: "go-eng", Name: "Go Engineer", Version: "v7"},
+	}
+	b, err := json.Marshal(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(claim, "pending-00000000000000000001.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var notes []string
+	PreserveClaimScenes(claim, func(n string) { notes = append(notes, n) })
+	entries, rerr := os.ReadDir(filepath.Join(claim, protocol.JournalRoot))
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	var meta protocol.JournalSummary
+	found := false
+	for _, e := range entries {
+		mb, merr := os.ReadFile(filepath.Join(claim, protocol.JournalRoot, e.Name(), protocol.JournalMetaName))
+		if merr != nil {
+			continue
+		}
+		if json.Unmarshal(mb, &meta) == nil && meta.Member == "api" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("the member's scene meta is missing: %v", entries)
+	}
+	if meta.Role != "worker" || meta.Delegation != 2 {
+		t.Fatalf("the retained identity must attribute the scene: %+v", meta)
+	}
+	act, aerr := os.ReadFile(filepath.Join(claim, protocol.JournalRoot, meta.Instance+"-evd-"+EvidenceScene+"-api-d2-s1", "bodies", "activity.txt"))
+	if aerr != nil {
+		t.Fatal(aerr)
+	}
+	for _, want := range []string{"role worker\n", "delegation 2\n", "specialist go-eng\n", "version v7\n", "run_session sess-1\n", "last_progress unknown\n"} {
+		if !strings.Contains(string(act), want) {
+			t.Fatalf("the activity body must prove %q, got:\n%s", want, act)
+		}
+	}
+	for _, g := range meta.Gaps {
+		if strings.Contains(g, "identity") {
+			t.Fatalf("a fully attributed scene must name no identity gap: %v", meta.Gaps)
+		}
+	}
+}
+
+// A member no retained record names: the scene still carries the scene's
+// recoverable facts, and every identity fact is a queryable named gap —
+// never a guessed role or delegation number.
+func TestPreserveClaimSceneUnknownIdentityNamesGaps(t *testing.T) {
+	root := t.TempDir()
+	repo := initRepoIn(t, root)
+	claim := filepath.Join(root, "claim")
+	if err := os.MkdirAll(filepath.Join(claim, "wt", "ghost-1"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	run := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s", args, out)
+		}
+	}
+	run(filepath.Join(claim, "wt"), "clone", "-q", "--shared", "--", repo, filepath.Join(claim, "wt", "ghost-1"))
+
+	PreserveClaimScenes(claim, func(string) {})
+	entries, rerr := os.ReadDir(filepath.Join(claim, protocol.JournalRoot))
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	var meta protocol.JournalSummary
+	for _, e := range entries {
+		mb, merr := os.ReadFile(filepath.Join(claim, protocol.JournalRoot, e.Name(), protocol.JournalMetaName))
+		if merr != nil {
+			continue
+		}
+		if json.Unmarshal(mb, &meta) == nil && meta.Member == "ghost" {
+			break
+		}
+	}
+	if meta.Role != "" || meta.Delegation != 0 {
+		t.Fatalf("no retained record means no guessed identity: %+v", meta)
+	}
+	named := map[string]bool{}
+	for _, g := range meta.Gaps {
+		if strings.HasPrefix(g, "identity role") {
+			named["role"] = true
+		}
+		if strings.HasPrefix(g, "identity delegation") {
+			named["delegation"] = true
+		}
+		if strings.HasPrefix(g, "identity version") {
+			named["version"] = true
+		}
+	}
+	if len(named) != 3 {
+		t.Fatalf("role, delegation and version must each be a named gap: %v", meta.Gaps)
+	}
+}
+
+// The Lead's integration scratch and the Reviewer's project-check workdir
+// under wt/ are tool workdirs, not members: a crash scene never attributes
+// them, and a real member id that merely starts with the same word is
+// still captured.
+func TestPreserveClaimSceneSkipsToolWorktrees(t *testing.T) {
+	noMember := func(string) bool { return false }
+	memberChecks := func(m string) bool { return m == "checks" }
+	for _, tc := range []struct {
+		name string
+		want bool
+		hm   func(string) bool
+	}{
+		{"integrate-a1f", true, noMember},      // the Lead's 3-hex integration scratch
+		{"integrate-123456", false, noMember},  // a member id "integrate" keeps its scene
+		{"checks-123456", true, noMember},      // MkdirTemp decimal suffix: the check workdir
+		{"checks-123456", false, memberChecks}, // a real member named "checks" keeps its scene
+		{"checks-worker-1", false, noMember},   // a member id that merely starts with the word
+		{"api-1", false, noMember},
+	} {
+		if got := isSceneToolWorktree(tc.name, tc.hm); got != tc.want {
+			t.Fatalf("isSceneToolWorktree(%q) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	root := t.TempDir()
+	repo := initRepoIn(t, root)
+	claim := filepath.Join(root, "claim")
+	if err := os.MkdirAll(filepath.Join(claim, "wt"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	run := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s", args, out)
+		}
+	}
+	// A tool workdir needs only to exist to be skipped.
+	for _, d := range []string{"integrate-a1f", "checks-123456789"} {
+		if err := os.MkdirAll(filepath.Join(claim, "wt", d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A real member whose id starts with the same word is still a member.
+	wt := filepath.Join(claim, "wt", "checks-worker-1")
+	run(filepath.Join(claim, "wt"), "clone", "-q", "--shared", "--", repo, wt)
+	if err := os.WriteFile(filepath.Join(wt, "wip.txt"), []byte("real member work\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var notes []string
+	PreserveClaimScenes(claim, func(n string) { notes = append(notes, n) })
+	entries, rerr := os.ReadDir(filepath.Join(claim, protocol.JournalRoot))
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	scenes := 0
+	skipped := 0
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		if strings.Contains(e.Name(), "checks-worker") {
+			scenes++
+		}
+	}
+	for _, n := range notes {
+		if strings.Contains(n, "not a member worktree") {
+			skipped++
+		}
+	}
+	if scenes != 1 || skipped != 2 {
+		t.Fatalf("one member scene and two skipped tool workdirs expected: entries=%v notes=%v", entries, notes)
+	}
+}
