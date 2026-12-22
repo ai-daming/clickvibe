@@ -1185,8 +1185,219 @@ func TestEnsureConcurrentAcrossProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, ent := range ents {
-		if strings.HasSuffix(ent.Name(), ".publish") {
+		if strings.HasPrefix(ent.Name(), markerTempPrefix) {
 			t.Fatalf("staging leftover must not survive: %s", ent.Name())
 		}
+	}
+}
+
+// A pre-existing object at any staging name — a symlink, a hard link, a
+// foreign file — must never be followed, truncated or written into: each
+// publisher's staging is exclusively created, and a collision is an error.
+func TestPublishMarkerRefusesPreexistingStaging(t *testing.T) {
+	l := tempCache(t)
+	// Fresh directory without a marker so publishMarker runs on Ensure.
+	if err := os.Remove(filepath.Join(l.Path, Marker)); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "victim")
+	if err := os.WriteFile(outside, []byte("victim"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The staging-name shape of the previous implementation, planted as a
+	// symlink to a file outside the cache.
+	legacy := filepath.Join(l.Path, Marker+".publish")
+	if err := os.Symlink(outside, legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Ensure(); err == nil {
+		t.Fatal("a pre-existing staging symlink must abort publication")
+	}
+	// The symlink target must be untouched and no marker published.
+	b, err := os.ReadFile(outside)
+	if err != nil || string(b) != "victim" {
+		t.Fatalf("symlink target must stay untouched: %q %v", b, err)
+	}
+	if _, err := os.Lstat(filepath.Join(l.Path, Marker)); !os.IsNotExist(err) {
+		t.Fatalf("no marker may be published behind a planted staging symlink: %v", err)
+	}
+	// A pre-existing regular file at a uniquely shaped staging name must
+	// equally be refused, not opened for truncation.
+	if err := os.Remove(legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(l.Path, markerTempPrefix+"0000000000000000"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Ensure(); err == nil {
+		t.Fatal("a pre-existing staging file must abort publication")
+	}
+	if b, err := os.ReadFile(filepath.Join(l.Path, markerTempPrefix+"0000000000000000")); err != nil || string(b) != "x" {
+		t.Fatalf("pre-existing staging file must stay untouched: %q %v", b, err)
+	}
+}
+
+// Publication goes through link, which refuses to replace any existing
+// entry: a foreign marker installed between validation and publication is
+// preserved verbatim, and publication fails instead of clobbering it.
+func TestPublishMarkerPreservesForeignMarker(t *testing.T) {
+	l := tempCache(t)
+	foreign := "some other installation\n"
+	if err := os.WriteFile(filepath.Join(l.Path, Marker), []byte(foreign), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(l.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := publishMarker(root, l.Path); err == nil {
+		t.Fatal("publication must not replace an existing foreign marker")
+	}
+	root.Close()
+	b, err := os.ReadFile(filepath.Join(l.Path, Marker))
+	if err != nil || string(b) != foreign {
+		t.Fatalf("foreign marker must be preserved verbatim: %q %v", b, err)
+	}
+}
+
+// Deterministic interleaving: a peer publisher's freshly linked marker is
+// momentarily two-linked (its staging still present). An adopting publisher
+// must verify through that transient state instead of failing, and once
+// the peer removes its staging the strict ownership check passes again.
+func TestPublishMarkerAdoptsThroughTransientPeerLink(t *testing.T) {
+	l := tempCache(t)
+	if err := os.Remove(filepath.Join(l.Path, Marker)); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(l.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	// Simulate the peer mid-publication: staging written and linked onto
+	// Marker, staging removal not yet done.
+	staging, err := stageMarkerContent(root, l.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Link(staging, Marker); err != nil {
+		t.Fatal(err)
+	}
+	// Strictly, the marker is now "hard-linked" — exactly the transient
+	// state a concurrent publisher observes.
+	if err := ownedMarker(root, l.Path); err == nil || !strings.Contains(err.Error(), "hard-linked ownership marker") {
+		t.Fatalf("expected the transient two-link state to be refused strictly: %v", err)
+	}
+	// The peer finishes its publication a moment later, well inside the
+	// adoption grace period (the removal is guaranteed to have landed
+	// before the strict re-check below runs).
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		time.Sleep(20 * time.Millisecond)
+		if err := root.Remove(staging); err != nil {
+			t.Errorf("peer staging removal: %v", err)
+		}
+	}()
+	// A second publisher adopting through that state must succeed.
+	if err := publishMarker(root, l.Path); err != nil {
+		t.Fatalf("adoption must tolerate the transient peer link: %v", err)
+	}
+	<-done
+	if err := ownedMarker(root, l.Path); err != nil {
+		t.Fatalf("marker must be strictly owned after the peer finishes: %v", err)
+	}
+	// No staging leftovers of the adopting publisher survive.
+	ents, err := os.ReadDir(l.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range ents {
+		if strings.HasPrefix(ent.Name(), markerTempPrefix) {
+			t.Fatalf("adoption staging leftover must not survive: %s", ent.Name())
+		}
+	}
+}
+
+// A hard link on the marker that persists past the adoption grace period
+// is a real anomaly, not a peer mid-publication: publication is refused.
+func TestPublishMarkerRefusesPersistentHardLinkedMarker(t *testing.T) {
+	l := tempCache(t)
+	if err := os.Remove(filepath.Join(l.Path, Marker)); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(l.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	linked := filepath.Join(t.TempDir(), "elsewhere")
+	if err := root.WriteFile(Marker, []byte(markerContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(l.Path, Marker), linked); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(linked)
+	if err := publishMarker(root, l.Path); err == nil {
+		t.Fatal("a persistently hard-linked marker must be refused")
+	}
+	if err := os.Remove(filepath.Join(l.Path, Marker)); err != nil {
+		t.Fatal(err)
+	}
+	ents, rerr := os.ReadDir(l.Path)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	for _, ent := range ents {
+		if strings.HasPrefix(ent.Name(), markerTempPrefix) {
+			t.Fatalf("staging leftover must not survive a refusal: %s", ent.Name())
+		}
+	}
+}
+
+// A marker removed between a peer's link and an adoption attempt (the
+// ErrNotExist window) is retried: publication converges onto the freshly
+// linked marker instead of failing.
+func TestPublishMarkerRetriesMarkerRemovedBetweenLinkAndCheck(t *testing.T) {
+	l := tempCache(t)
+	if err := os.Remove(filepath.Join(l.Path, Marker)); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(l.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	// Hook the link so the first call sees a marker that then vanishes:
+	// simulate a peer whose staging lifecycle removes the marker between
+	// our failed link and our verification.
+	sym := root.Link
+	var calls int
+	link := func(oldname, newname string) error {
+		calls++
+		if calls == 1 {
+			// Peer's marker present, so this link reports EEXIST...
+			if err := root.WriteFile(Marker, []byte(markerContent), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := sym(oldname, newname)
+			// ...and the peer removes it right after, before verification.
+			if err2 := root.Remove(Marker); err2 != nil {
+				t.Fatal(err2)
+			}
+			return err
+		}
+		return sym(oldname, newname)
+	}
+	if err := publishMarkerWith(root, l.Path, link); err != nil {
+		t.Fatalf("publication must converge after the transient removal window: %v", err)
+	}
+	if calls < 2 {
+		t.Fatal("expected the publication to retry the link")
+	}
+	if err := ownedMarker(root, l.Path); err != nil {
+		t.Fatalf("marker must be strictly owned after publication: %v", err)
 	}
 }

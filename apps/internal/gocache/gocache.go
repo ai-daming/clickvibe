@@ -10,6 +10,7 @@ package gocache
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -290,44 +291,104 @@ func (l Layout) Ensure() error {
 	}
 }
 
-// markerTempName is the staging name a marker is published through: the
-// content is written fully before it is renamed onto Marker, so a
-// concurrent or racing process never observes a created-but-unwritten
-// marker (which reads as foreign) and never sees partial content.
-const markerTempName = Marker + ".publish"
+// markerTempPrefix is the staging-name prefix a marker is published
+// through: each publisher stages under its own exclusively created name,
+// so two publishers never share — and can never truncate or be redirected
+// through — the same staging file.
+const markerTempPrefix = Marker + ".publish-"
 
-// publishMarker installs the ownership marker atomically: the exact
-// content is written to a staging file and renamed onto Marker. Rename is
-// atomic within the directory, so across processes the marker exists
-// either not at all or fully written. Concurrent publishers are safe:
-// every writer lays down the same bytes, and a publisher whose staging
-// name was renamed away by a peer adopts the peer's marker after
-// verifying it.
+// publishMarker installs the ownership marker without ever replacing an
+// existing entry. The exact content is written to a staging file that only
+// this publisher created (O_CREAT|O_EXCL, so a pre-existing staging name —
+// a symlink, a hard link, anything — is refused, never followed or
+// truncated), and the staging file is then linked onto Marker. Link
+// refuses to replace any existing entry (EEXIST), so a marker installed by
+// a peer — or by anything else — between validation and publication is
+// preserved, never clobbered. On EEXIST the existing marker is verified:
+// this installation's own marker (a racing publisher's) is success,
+// anything else is the foreign-marker failure. The verification tolerates
+// the momentary extra link a concurrent publisher leaves between its link
+// and its staging removal; anything persisting past a short grace period
+// is a real anomaly and is refused. The staging file is always removed
+// again, which drops the published marker back to a single link before
+// Ensure returns.
 func publishMarker(root *os.Root, path string) error {
-	f, err := root.OpenFile(markerTempName, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	// The production publication never injects a link seam: every link goes
+	// through the same os.Root that validated the cache path.
+	return publishMarkerWith(root, path, root.Link)
+}
+
+func publishMarkerWith(root *os.Root, path string, link func(oldname, newname string) error) error {
+	staging, err := stageMarkerContent(root, path)
 	if err != nil {
-		return fmt.Errorf("mark go build cache %s: %w", path, err)
+		return err
+	}
+	defer root.Remove(staging) // drops the published marker back to one link
+	for attempt := 0; ; attempt++ {
+		err := link(staging, Marker)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return fmt.Errorf("mark go build cache %s: %w", path, err)
+		}
+		// Marker already exists: adopt only a verified, exactly matching
+		// marker; a transient extra link from a peer publisher's own
+		// staging is retried briefly, any persistent anomaly is refused.
+		switch verr := verifyMarkerForAdoption(root, path); {
+		case verr == nil:
+			return nil
+		case errors.Is(verr, fs.ErrNotExist) && attempt < 10:
+			// Removed again between the link failure and the check (a
+			// peer's staging lifecycle): try the link once more.
+			time.Sleep(5 * time.Millisecond)
+		default:
+			return fmt.Errorf("mark go build cache %s: %w", path, verr)
+		}
+	}
+}
+
+// stageMarkerContent writes the exact marker payload to a staging file
+// this publisher exclusively created and returns its name.
+func stageMarkerContent(root *os.Root, path string) (string, error) {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("mark go build cache %s: %w", path, err)
+	}
+	staging := markerTempPrefix + hex.EncodeToString(raw[:])
+	f, err := root.OpenFile(staging, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", fmt.Errorf("mark go build cache %s: %w", path, err)
 	}
 	if _, err = f.Write([]byte(markerContent)); err != nil {
 		f.Close()
-		_ = root.Remove(markerTempName)
-		return fmt.Errorf("mark go build cache %s: %w", path, err)
+		_ = root.Remove(staging)
+		return "", fmt.Errorf("mark go build cache %s: %w", path, err)
 	}
 	if err = f.Close(); err != nil {
-		_ = root.Remove(markerTempName)
-		return fmt.Errorf("mark go build cache %s: %w", path, err)
+		_ = root.Remove(staging)
+		return "", fmt.Errorf("mark go build cache %s: %w", path, err)
 	}
-	if err = root.Rename(markerTempName, Marker); err != nil {
-		_ = root.Remove(markerTempName)
-		// A concurrent publisher may have already installed the marker;
-		// adopting a verified marker is success, anything else is the
-		// original failure.
-		if lerr := (Layout{Path: path}).owned(); lerr == nil {
-			return nil
+	return staging, nil
+}
+
+// verifyMarkerForAdoption verifies an already-present marker through the
+// strict ownership check, retrying briefly while the only anomaly is a
+// hard link: a concurrent publisher leaves the freshly linked marker
+// two-linked for the moment between its link and its staging removal, and
+// that transient state must not fail an adopting peer. Any state that
+// persists past the grace period — a genuine hard link, foreign content,
+// a wrong shape — is returned as-is.
+func verifyMarkerForAdoption(root *os.Root, path string) error {
+	var last error
+	for i := 0; i < 25; i++ {
+		last = ownedMarker(root, path)
+		if last == nil || !strings.Contains(last.Error(), "hard-linked ownership marker") {
+			return last
 		}
-		return fmt.Errorf("mark go build cache %s: %w", path, err)
+		time.Sleep(5 * time.Millisecond)
 	}
-	return nil
+	return last
 }
 
 // waitOwnedMarked re-checks ownership for a bounded moment: a concurrent
