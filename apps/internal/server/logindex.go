@@ -134,6 +134,23 @@ func (s *Server) indexDirtyGaps(project, issue string) []logGap {
 // close it, and dropLogIndexLocked releases it after a failed operation
 // or an index file swap.
 func (s *Server) logIndexHandleLocked() (*sql.DB, *logIndexWriter, error) {
+	// The file can disappear out-of-band (a rebuild swap, a removed
+	// index); a cached handle would then write into an unlinked inode.
+	// One stat is far cheaper than reopening and re-parsing the schema.
+	if s.logIndexDB != nil {
+		if _, err := os.Stat(s.logIndexPath()); err != nil {
+			s.dropLogIndexLocked()
+			if !os.IsNotExist(err) {
+				return nil, nil, fmt.Errorf("%w: %s", ErrLogIndexCorrupt, Safe(err))
+			}
+			// A vanished index falls through to the open below, which
+			// recreates it: this is the legacy inline behaviour, where the
+			// first event after a deletion rebuilt the file and wrote
+			// itself. indexOnlineEvent has already marked the legacy gap
+			// dirty before calling here, so reads keep reporting the
+			// incomplete projection until an explicit rebuild backfills it.
+		}
+	}
 	if s.logIndexDB == nil {
 		db, err := openLogIndex(s.logIndexPath(), true)
 		if err != nil {
@@ -164,16 +181,6 @@ func (s *Server) logIndexHandleLocked() (*sql.DB, *logIndexWriter, error) {
 		// raw per-call path when they cannot be compiled.
 		s.logIndexDB = db
 		return db, nil, nil
-	}
-	// The file can disappear out-of-band (a rebuild swap, a removed
-	// index); a cached handle would then write into an unlinked inode.
-	// One stat is far cheaper than reopening and re-parsing the schema.
-	if _, err := os.Stat(s.logIndexPath()); err != nil {
-		s.dropLogIndexLocked()
-		if os.IsNotExist(err) {
-			return nil, nil, ErrLogIndexMissing
-		}
-		return nil, nil, fmt.Errorf("%w: %s", ErrLogIndexCorrupt, Safe(err))
 	}
 	return s.logIndexDB, s.logIndexStmts, nil
 }

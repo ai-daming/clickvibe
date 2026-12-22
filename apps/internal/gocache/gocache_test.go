@@ -1123,3 +1123,70 @@ func TestTrimRefusesSwappedSymlinkRoot(t *testing.T) {
 		t.Fatalf("a swapped symlink root must be refused with a note: %q", joined)
 	}
 }
+
+// Publication is atomic: the marker never exists as a created-but-empty
+// or partial file, so a stale empty marker can only be foreign damage —
+// it is refused and never overwritten.
+func TestEnsureRefusesUnwrittenMarkerLeftover(t *testing.T) {
+	l := tempCache(t)
+	if err := os.Remove(filepath.Join(l.Path, Marker)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(l.Path, Marker), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Ensure(); err == nil {
+		t.Fatal("an empty marker must not be adopted")
+	}
+	if b, err := os.ReadFile(filepath.Join(l.Path, Marker)); err != nil || len(b) != 0 {
+		t.Fatalf("unwritten marker must stay untouched: %q %v", b, err)
+	}
+}
+
+// Concurrent Ensure across processes: several real child processes race
+// on the same fresh path, and every one must succeed with exactly one
+// valid marker and no staging leftover.
+func TestEnsureConcurrentAcrossProcesses(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache", "go-build")
+	if child := os.Getenv("CLICKVIBE_TEST_ENSURE_CHILD"); child != "" {
+		l := Layout{Path: child, Managed: true}
+		if err := l.Ensure(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 6
+	cmds := make([]*exec.Cmd, n)
+	for i := range cmds {
+		cmds[i] = exec.Command(exe, "-test.run=TestEnsureConcurrentAcrossProcesses$", "-test.v=false")
+		cmds[i].Env = append(os.Environ(), "CLICKVIBE_TEST_ENSURE_CHILD="+path)
+	}
+	for _, c := range cmds {
+		if err := c.Start(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range cmds {
+		if err := c.Wait(); err != nil {
+			t.Fatalf("concurrent ensure process must not fail: %v", err)
+		}
+	}
+	b, err := os.ReadFile(filepath.Join(path, Marker))
+	if err != nil || string(b) != markerContent {
+		t.Fatalf("marker after racing ensures: %q %v", b, err)
+	}
+	ents, err := os.ReadDir(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range ents {
+		if strings.HasSuffix(ent.Name(), ".publish") {
+			t.Fatalf("staging leftover must not survive: %s", ent.Name())
+		}
+	}
+}

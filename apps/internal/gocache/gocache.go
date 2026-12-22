@@ -284,18 +284,50 @@ func (l Layout) Ensure() error {
 			return rerr
 		}
 		defer root.Close()
-		f, werr := root.OpenFile(Marker, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if werr != nil {
-			return fmt.Errorf("mark go build cache %s: %w", l.Path, werr)
-		}
-		if _, err := f.Write([]byte(markerContent)); err != nil {
-			f.Close()
-			return fmt.Errorf("mark go build cache %s: %w", l.Path, err)
-		}
-		return f.Close()
+		return publishMarker(root, l.Path)
 	default:
 		return ownErr
 	}
+}
+
+// markerTempName is the staging name a marker is published through: the
+// content is written fully before it is renamed onto Marker, so a
+// concurrent or racing process never observes a created-but-unwritten
+// marker (which reads as foreign) and never sees partial content.
+const markerTempName = Marker + ".publish"
+
+// publishMarker installs the ownership marker atomically: the exact
+// content is written to a staging file and renamed onto Marker. Rename is
+// atomic within the directory, so across processes the marker exists
+// either not at all or fully written. Concurrent publishers are safe:
+// every writer lays down the same bytes, and a publisher whose staging
+// name was renamed away by a peer adopts the peer's marker after
+// verifying it.
+func publishMarker(root *os.Root, path string) error {
+	f, err := root.OpenFile(markerTempName, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("mark go build cache %s: %w", path, err)
+	}
+	if _, err = f.Write([]byte(markerContent)); err != nil {
+		f.Close()
+		_ = root.Remove(markerTempName)
+		return fmt.Errorf("mark go build cache %s: %w", path, err)
+	}
+	if err = f.Close(); err != nil {
+		_ = root.Remove(markerTempName)
+		return fmt.Errorf("mark go build cache %s: %w", path, err)
+	}
+	if err = root.Rename(markerTempName, Marker); err != nil {
+		_ = root.Remove(markerTempName)
+		// A concurrent publisher may have already installed the marker;
+		// adopting a verified marker is success, anything else is the
+		// original failure.
+		if lerr := (Layout{Path: path}).owned(); lerr == nil {
+			return nil
+		}
+		return fmt.Errorf("mark go build cache %s: %w", path, err)
+	}
+	return nil
 }
 
 // waitOwnedMarked re-checks ownership for a bounded moment: a concurrent
