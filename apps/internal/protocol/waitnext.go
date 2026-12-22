@@ -52,19 +52,30 @@ func transientCause(detail string) string {
 
 // waitAutoFallback is the standalone automatic-wait sentence for a blocked
 // auto-wait whose Detail has no real generated wait-line head (see
-// splitWaitHead): no stored detail at all, a very old record whose Detail
-// is the bare cause, or a diagnostic that merely mentions the no-human
-// marker somewhere in its body. WaitKind is the authority — the sentence
-// always states that the system retries on its own and that no human
-// action is needed, whatever the cause says.
-func waitAutoFallback(kind string) string {
+// splitWaitHead). WaitKind is the authority — the sentence always states
+// that the system retries on its own and that no human action is needed.
+// When the bare cause itself is a recognized transient external failure
+// (TransientSummary), the external-backoff wording is used whatever the
+// wait kind: a checks wait whose re-check attempt hit an HTTP 503 is an
+// external outage, not a normal CI wait, and must not claim the checks are
+// merely pending. A cause matching no transient class keeps the kind's own
+// wording — a genuine checks wait still reads as waiting for CI.
+func waitAutoFallback(kind, detail string) string {
+	if TransientSummary(detail) != "" {
+		return "外部服务暂时不可用，正在自动退避重试，暂无需人工介入。"
+	}
 	if kind == "checks" {
 		return "正在等待 CI 检查完成，通过后自动合入，无需人工介入。"
 	}
 	return "外部服务暂时不可用，正在自动退避重试，暂无需人工介入。"
 }
 
-var waitHeadRe = regexp.MustCompile(`^(?:外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 \d+ 次）：|外部服务暂时不可用，自动退避等待（第 \d+ 次，将于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?: \(UTC\+\d{2}:\d{2}\))? 自动重试，无需人工介入）：|外部服务暂时不可用，自动退避等待（第 \d+ 次），无需人工介入：|正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 \d+ 次复检）：|正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 \d+ 次，将于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?: \(UTC\+\d{2}:\d{2}\))? 自动复检）：)`)
+var waitHeadRe = regexp.MustCompile(`^(?:` +
+	`外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 \d+ 次）：|` +
+	`外部服务暂时不可用，自动退避等待（第 \d+ 次，将于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?: \(UTC\+\d{2}:\d{2}\))? 自动重试，无需人工介入）(?:：|: )|` +
+	`外部服务暂时不可用，自动退避等待（第 \d+ 次），无需人工介入：|` +
+	`正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 \d+ 次复检）：|` +
+	`正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 \d+ 次，将于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?: \(UTC\+\d{2}:\d{2}\))? 自动复检）(?:：|: ))`)
 
 // splitWaitHead recognizes a persisted wait line's head only at the very
 // start of the diagnostic and only in a shape the server has actually

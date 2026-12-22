@@ -69,7 +69,7 @@ func (it Item) description() string {
 			// no-human wording stays explicit, with the (summarized or
 			// verbatim redacted) cause on its own line.
 			if _, _, ok := splitWaitHead(Diagnostic(it.Detail)); !ok {
-				msg = waitAutoFallback(it.WaitKind)
+				msg = waitAutoFallback(it.WaitKind, Diagnostic(it.Detail))
 			}
 		} else {
 			msg = "当前受阻。"

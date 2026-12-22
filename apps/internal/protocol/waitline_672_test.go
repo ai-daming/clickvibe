@@ -233,3 +233,65 @@ func TestSplitWaitHeadRejectsNonGeneratedShapes(t *testing.T) {
 		}
 	}
 }
+
+// #672 F5 round 10: the exact legacy head the issue reported ends with the
+// half-width separator `）: ` (full-width paren, ASCII colon, space), not
+// `）：`. It is still a real generated wait-line head: the retry count and
+// baked clock text survive verbatim and only the cause is summarized.
+func TestReplyLegacyHalfWidthColonHeadKeepsCountAndSummarizes(t *testing.T) {
+	t.Parallel()
+	it := Item{Issue: Issue{ID: "637"}, Status: "blocked", WaitKind: "remote",
+		Detail: "外部服务暂时不可用，自动退避等待（第 2 次，将于 2026-12-22 06:05:09 自动重试，无需人工介入）: github list comments: gh: No server is currently available to service your request. Sorry about that. Please try resubmitting your request and contact us if the problem persists. (HTTP 503)"}
+	got := it.Reply()
+	for _, want := range []string{
+		"自动退避等待（第 2 次",
+		"将于 2026-12-22 06:05:09 自动重试",
+		"无需人工介入",
+		"外部服务暂时不可用（服务端故障）",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("Reply() = %q, want it to keep %q", got, want)
+		}
+	}
+	for _, absent := range []string{"当前受阻", "HTTP 503", "Sorry about that"} {
+		if strings.Contains(got, absent) {
+			t.Fatalf("Reply() = %q, must not leak %q", got, absent)
+		}
+	}
+}
+
+// #672 F5 round 10: a blocked checks wait whose bare cause is a recognized
+// transient external failure (HTTP 503) is an outage, not a normal CI wait:
+// the fallback must state the explicit automatic retry and no-human wording
+// with the summarized cause, never the "CI checks pending" wording. A
+// genuine checks wait (non-transient cause) keeps the CI wording.
+func TestReplyBareChecksTransientStatesAutomaticRetry(t *testing.T) {
+	t.Parallel()
+	it := Item{Issue: Issue{ID: "637"}, Status: "blocked", WaitKind: "checks",
+		Detail: "gh: upstream outage (HTTP 503)"}
+	got := it.Reply()
+	for _, want := range []string{
+		"正在自动退避重试，暂无需人工介入",
+		"外部服务暂时不可用（服务端故障）",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("Reply() = %q, want it to carry %q", got, want)
+		}
+	}
+	for _, absent := range []string{"当前受阻", "正在等待 CI 检查完成", "HTTP 503", "upstream outage"} {
+		if strings.Contains(got, absent) {
+			t.Fatalf("Reply() = %q, must not leak %q", got, absent)
+		}
+	}
+
+	// Genuine CI: a bare, non-transient checks cause keeps the CI wording.
+	ci := Item{Issue: Issue{ID: "637"}, Status: "blocked", WaitKind: "checks",
+		Detail: "必需检查 “apps” 尚未上报或仍在运行"}
+	gotCI := ci.Reply()
+	if !strings.Contains(gotCI, "正在等待 CI 检查完成") {
+		t.Fatalf("Reply() = %q, a genuine checks wait must keep the CI wording", gotCI)
+	}
+	if strings.Contains(gotCI, "正在自动退避重试") {
+		t.Fatalf("Reply() = %q, a genuine checks wait must not read as an external outage", gotCI)
+	}
+}
