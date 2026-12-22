@@ -32,11 +32,28 @@ ClickVibe 的权威用量记录始终是 Server 归档（Team journal 原件 + I
 
 **可达性条件**：tokscale 扫的是文件系统路径，仅当 Token Monitor（widget/agent）与 Server 同机（或共享挂载）时可用。设备归属按运行 Token Monitor 的机器计——跨机部署时不要把集中归档算进错误设备。本机（standalone 单机）Server root = `~/.local/clickvibe/state`。
 
-## 验证边界（真实渠道缺口）
+## 验证记录（2026-12-23，本机隔离实测；详见 `CV_ARTIFACT_DIR/monitor-research/token-monitor-compat-wave2.md`）
 
-以下为 2026-12-23 本机离线实测结论（tokscale 4.24.0 / Token Monitor 0.104.0 / Pi CLI 1.7.0；详见 `CV_ARTIFACT_DIR/monitor-research/`）：
+版本：Pi CLI 1.7.0、Token Monitor 0.104.0（git 563d226）、tokscale 4.24.0（linux-x64-gnu 原生）、ClickVibe 基线 b6db88a3。
 
-- 三种 CLI 真实会话原件入同一入口目录后，tokscale `--offline` 读数与原始逐请求 usage 一致（pi/claude 逐项相等；codex 差值恰为 cached input 与 reasoning 的拆分）。
-- 重扫幂等、双来源（默认目录+入口目录）不翻倍、同会话改名不翻倍、SIGKILL 中断后恢复读数不变。
-- Headless Agent 链路已代码核实（collector 经 `TOKSCALE_EXTRA_DIRS` 透传）并以真实 `agent --once --dry-run` 验证入口目录贡献被计入。
-- **未实测**：隔离 Hub 写入读数、Mac 端、生产多端同步；上线时需按 #645 验收在真实渠道补齐。
+### 三种 CLI 原始计数与可比读数（tokscale `--offline`，隔离入口目录）
+
+| CLI | 原始样本 | 入口原始逐请求求和（in/out/total） | tokscale 读数 | 口径差异 |
+|---|---|---|---|---|
+| pi | 11 msgs | 16405 / 1115 / 23168 | 逐项相等 | 无 |
+| claude | 7 unique message ids | 72633 / 1419 / 144192 | 逐项相等（按 message id 去重后） | 无 |
+| codex | 19 token_count 条 | last_token_usage 求和：in 85406（含 cached 877079 部分）、out 3133、total 791673；reasoning 3166 | 85406 / 3133 / 791673 | 差值恰为 cached input 与 reasoning 拆分，非重复非缺失 |
+
+### 隔离验证结论
+
+- 完整重扫幂等（两次读数逐位相同）；压缩归档移走源文件后仅入口目录全量重扫读数不变。
+- 双来源（默认目录+入口目录）不翻倍；同会话改名不翻倍；改写 session id 的克隆与原件共存时 pi/claude 按消息身份去重不翻倍（codex 按会话身份，需唯一 session id）；SIGKILL 中断后恢复读数不变。
+- Headless Agent：真实 `agent --once`（TOKEN_MONITOR_* 全隔离，端口 17431）。dry-run 对照下入口唯一克隆使 allTime 恰 +880,245，证明 collector→`TOKSCALE_EXTRA_DIRS`→tokscale 透传链生效。
+- 隔离 Hub：agent POST `/api/ingest` 落盘 devices.json，allTime=9674128453 与 dry-run 完全一致；杀 Hub 重启 + 同设备重复同步后仍 1 台设备、allTime 不变（断连恢复不重计）。
+- 生产配置未发布：生产 Headless Agent systemd unit 未配置 `TOKSCALE_EXTRA_DIRS`，生产 Server 真实归档上的首轮 sweep 未运行；发布属禁令，需授权方按上文配置落地。
+
+### 仍待验证（无证据，保留未知）
+
+- 生产 Server（真实归档数据）首轮 sweep 读数；Mac 端读数与多设备 Hub 汇总读数（无环境）。
+- widget/桌面端经 settings.json 的真实 widget 进程读数（当前为 tokscale 离线实测 + 源码核实）。
+- tokscale 对 Pi `type:"usage"` 非消息条目的计入规则（样本未出现）。
