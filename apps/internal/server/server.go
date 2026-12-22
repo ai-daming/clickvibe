@@ -603,7 +603,7 @@ func (s *Server) Create(ctx context.Context, name, title, body, id string) (p.Is
 		// remote create is unconfirmed. Verify the actual facts first; a
 		// recovery never writes. When a miss proves nothing (GitHub search
 		// lag), stay reconcile-only — retrying blind could double-create.
-		rec, found, e := host.RecoverCreate(ctx, h, kind, requestID)
+		rec, found, e := host.RecoverCreate(ctx, h, requestID)
 		if e != nil {
 			return p.Issue{}, e
 		}
@@ -625,9 +625,20 @@ func (s *Server) Create(ctx context.Context, name, title, body, id string) (p.Is
 	}
 	issue, e := h.Create(ctx, title, body, requestID)
 	if e != nil {
+		if p.Preflight(e) {
+			// The failure happened before any remote mutation, so the
+			// digest-only receipt would only keep every retry permanently
+			// reconcile-only. Unbind it: the next call re-binds the same
+			// digest for the same payload and retries the whole create —
+			// no write ever happened that a retry could duplicate.
+			if rm := os.Remove(path); rm != nil && !os.IsNotExist(rm) {
+				return p.Issue{}, errors.Join(e, rm)
+			}
+			return p.Issue{}, e
+		}
 		// The write may have landed despite the error; verify before any
 		// further write and adopt the real result instead of the error.
-		rec, found, re := host.RecoverCreate(ctx, h, kind, requestID)
+		rec, found, re := host.RecoverCreate(ctx, h, requestID)
 		if re == nil && found {
 			prev.Digest, prev.Issue = sum, rec
 			return rec, s.atomicWrite(path, prev)

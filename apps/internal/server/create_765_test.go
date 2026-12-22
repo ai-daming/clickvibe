@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -56,16 +57,17 @@ func stripReceipt(t *testing.T, root, project, id string) {
 // marker scans miss until the lag clears.
 type createRemote struct {
 	*fixture
-	mu           sync.Mutex
-	creates      int
-	remote       map[string]p.Issue
-	blockRequest string        // when set, only this request parks in Create
-	block        chan struct{} // closed to release a parked create
-	armed        bool          // next create lands remotely but reports a lost response
-	failNext     error         // next create fails definitively without landing
-	laggy        bool          // when set, the marker scan cannot see landed writes
-	githubShape  bool          // Create returns the GitHub body form (payload plus marker block)
-	requests     sync.Map      // request key -> goroutine entered Create
+	mu            sync.Mutex
+	creates       int
+	remote        map[string]p.Issue
+	blockRequest  string        // when set, only this request parks in Create
+	block         chan struct{} // closed to release a parked create
+	armed         bool          // next create lands remotely but reports a lost response
+	failNext      error         // next create fails definitively without landing
+	failPreflight error         // next create fails its read-only preflight before any mutation
+	laggy         bool          // when set, the marker scan cannot see landed writes
+	githubShape   bool          // Create returns the GitHub body form (payload plus marker block)
+	requests      sync.Map      // request key -> goroutine entered Create
 }
 
 func newCreateRemote(f *fixture) *createRemote {
@@ -86,6 +88,24 @@ func (h *createRemote) List(ctx context.Context) ([]p.Issue, error) {
 	return issues, err
 }
 
+func (h *createRemote) FindCreate(ctx context.Context, request string) (p.Issue, bool, error) {
+	issues, err := h.List(ctx)
+	if err != nil {
+		return p.Issue{}, false, err
+	}
+	label := "request:" + requestLabel(request)
+	for _, i := range issues {
+		if h.githubShape {
+			if strings.Contains(i.Body, github.RequestMarker(request)) {
+				return i, true, nil
+			}
+		} else if slices.Contains(i.Labels, label) {
+			return i, true, nil
+		}
+	}
+	return p.Issue{}, false, nil
+}
+
 func (h *createRemote) Create(ctx context.Context, title, body, request string) (p.Issue, error) {
 	h.requests.Store(request, true)
 	if h.block != nil && request == h.blockRequest {
@@ -97,6 +117,13 @@ func (h *createRemote) Create(ctx context.Context, title, body, request string) 
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.failPreflight != nil {
+		e := h.failPreflight
+		h.failPreflight = nil
+		// A read-only preflight failure: the marker search failed before any
+		// mutation was attempted, exactly like a failing gh issue list.
+		return p.Issue{}, &p.PreflightError{Err: e}
+	}
 	if h.failNext != nil {
 		e := h.failNext
 		h.failNext = nil
@@ -540,5 +567,76 @@ func TestCreatePreflightFailureWritesNothing(t *testing.T) {
 	}
 	if h.count() != 0 {
 		t.Fatalf("a preflight failure must not reach the remote: creates = %d", h.count())
+	}
+}
+
+// TestCreateFailedPreflightStaysRetryable is the fake-gh regression for the
+// failed/unparsable read-only preflight: a marker search (gh issue list)
+// that fails before any mutation used to leave the digest-only state
+// permanently reconcile-only, although retrying could never duplicate
+// anything. The preflight failure must unbind the digest-only receipt so
+// the next call retries the whole create, and the eventual success must
+// create exactly one issue that later replays reuse.
+func TestCreateFailedPreflightStaysRetryable(t *testing.T) {
+	s, h, root := withCreateHostKind(t, "github")
+	h.githubShape = true
+	ctx := t.Context()
+	path := filepath.Join(root, "requests", hash("demo", "pre"))
+
+	// The read-only marker search fails (gh error). No mutation happened.
+	h.failPreflight = errors.New("gh: HTTP 503: Service Unavailable")
+	_, err := s.Create(ctx, "demo", "title", "body", "pre")
+	if err == nil || !strings.Contains(err.Error(), "503") {
+		t.Fatalf("a failed preflight must fail the create: %v", err)
+	}
+	if strings.Contains(err.Error(), "not creating again") {
+		t.Fatalf("a preflight failure must not become reconcile-only: %v", err)
+	}
+	if h.count() != 0 {
+		t.Fatalf("a failed preflight must not reach the remote: creates = %d", h.count())
+	}
+	if data, rerr := os.ReadFile(path); rerr == nil {
+		t.Fatalf("the digest-only receipt must be removed after a preflight failure, got %s", data)
+	} else if !os.IsNotExist(rerr) {
+		t.Fatal(rerr)
+	}
+
+	// The search works again: the retry owns the one create.
+	issue, err := s.Create(ctx, "demo", "title", "body", "pre")
+	if err != nil || issue.ID != hash("demo", "pre") {
+		t.Fatalf("retry after a failed preflight must create: %+v %v", issue, err)
+	}
+	if h.count() != 1 {
+		t.Fatalf("creates = %d, want 1", h.count())
+	}
+	// The completed receipt answers later replays without the remote.
+	if _, err := s.Create(ctx, "demo", "title", "body", "pre"); err != nil {
+		t.Fatal(err)
+	}
+	if h.count() != 1 {
+		t.Fatalf("creates = %d, want 1", h.count())
+	}
+}
+
+// TestCreateUnparsablePreflightStaysRetryable pins the same regression for
+// the unparsable-search form of the preflight failure.
+func TestCreateUnparsablePreflightStaysRetryable(t *testing.T) {
+	s, h, _ := withCreateHostKind(t, "github")
+	h.githubShape = true
+	ctx := t.Context()
+
+	h.failPreflight = errors.New("idempotency search returned unparsable output")
+	if _, err := s.Create(ctx, "demo", "title", "body", "parse"); err == nil {
+		t.Fatal("an unparsable preflight must fail the create")
+	}
+	if h.count() != 0 {
+		t.Fatalf("creates = %d, want 0", h.count())
+	}
+	h.failPreflight = nil
+	if _, err := s.Create(ctx, "demo", "title", "body", "parse"); err != nil {
+		t.Fatalf("the retry after an unparsable preflight must create: %v", err)
+	}
+	if h.count() != 1 {
+		t.Fatalf("creates = %d, want 1", h.count())
 	}
 }

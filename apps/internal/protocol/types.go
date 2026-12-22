@@ -614,12 +614,34 @@ type Host interface {
 	List(ctx context.Context) ([]Issue, error)
 	Get(ctx context.Context, id string) (Issue, error)
 	Create(ctx context.Context, title, body, requestID string) (Issue, error)
+	// FindCreate reports the issue an earlier Create call of requestID
+	// produced, using the backend's exact request-marker lookup across all
+	// states without writing anything. found is false when no issue carries
+	// the marker; whether a miss proves that nothing was created depends on
+	// the backend (host.CreateMissFinal).
+	FindCreate(ctx context.Context, requestID string) (Issue, bool, error)
 	Base(ctx context.Context) (string, error)
 	Lookup(ctx context.Context, issueID, branch string) (PR, error) // empty PR if absent
 	Publish(ctx context.Context, issue Issue, branch, head, base, summary string) (PR, error)
 	RecordReview(ctx context.Context, pr PR, review Review) error
 	Merge(ctx context.Context, pr PR) error // verify exact head/base and configured checks
 	Close(ctx context.Context, id string) error
+}
+
+// PreflightError marks a Create failure that happened before any remote
+// mutation was attempted (for example a failed read-only idempotency
+// preflight), so a retry may safely write again: the caller may unbind a
+// digest-only create receipt instead of keeping it permanently
+// reconcile-only.
+type PreflightError struct{ Err error }
+
+func (e *PreflightError) Error() string { return e.Err.Error() }
+func (e *PreflightError) Unwrap() error { return e.Err }
+
+// Preflight reports whether err is a definite preflight create failure.
+func Preflight(err error) bool {
+	var p *PreflightError
+	return errors.As(err, &p)
 }
 
 // Sink is already bound to the current claim. Calls must be safe concurrently.

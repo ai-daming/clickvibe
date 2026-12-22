@@ -7,7 +7,6 @@ package host
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/host/github"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -26,34 +25,12 @@ func Open(p protocol.Project, dataDir string) (protocol.Host, error) {
 }
 
 // RecoverCreate reports the issue an earlier Create call of the given
-// project kind produced for requestID, scanning the host's issue list for
-// the backend's request marker without writing anything. found is false
-// when no issue carries the marker; because a GitHub marker may not be
-// visible yet, a miss alone does not prove that no issue was created.
-func RecoverCreate(ctx context.Context, h protocol.Host, kind, requestID string) (protocol.Issue, bool, error) {
-	issues, err := h.List(ctx)
-	if err != nil {
-		return protocol.Issue{}, false, err
-	}
-	switch kind {
-	case "github":
-		marker := github.RequestMarker(requestID)
-		for _, i := range issues {
-			if strings.Contains(i.Body, marker) {
-				return i, true, nil
-			}
-		}
-	default: // local
-		want := requestDigest(requestID)
-		for _, i := range issues {
-			for _, l := range i.Labels {
-				if l == issueLabelScope+":"+want {
-					return i, true, nil
-				}
-			}
-		}
-	}
-	return protocol.Issue{}, false, nil
+// host produced for requestID, using the backend's own exact request-marker
+// lookup (FindCreate) without writing anything. found is false when no
+// issue carries the marker; because a GitHub marker may not be visible
+// yet, a miss alone does not prove that no issue was created.
+func RecoverCreate(ctx context.Context, h protocol.Host, requestID string) (protocol.Issue, bool, error) {
+	return h.FindCreate(ctx, requestID)
 }
 
 // CreateMissFinal reports whether a RecoverCreate miss proves that no issue
