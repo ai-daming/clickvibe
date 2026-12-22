@@ -419,9 +419,12 @@ func (s *Server) queueWait(ctx context.Context, pr p.Project, i p.Issue, d *deci
 // dispatched job; the Server validates the synthesized candidate against
 // the lane position and the current remote truth before it re-enters the
 // normal publish and merge chain. Nothing here wakes a model or reuses an
-// approval. Caller holds the head issue's keyed lock with the project
-// merge guard (Finish takes lockIssueMerge), so a queue dispatch of the
-// same issue cannot race the acceptance.
+// approval. Caller holds the head issue's keyed lock, so a queue dispatch
+// of the same issue cannot race the acceptance. The shared lane stays
+// safe without the merge guard here: the head identity is bound to this
+// claim, later positions only ever take larger sequences, and the
+// lane-touching calls deeper in the chain (the parking and the landing)
+// take the guard themselves.
 func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error {
 	j, err := s.current(key, true)
 	if err != nil {
