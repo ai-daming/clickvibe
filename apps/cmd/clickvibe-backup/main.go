@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/backup"
@@ -42,6 +43,16 @@ func main() {
 
 func usage() {
 	fmt.Fprint(os.Stderr, "usage: clickvibe-backup backup|status|verify|restore|mark [flags]\n(run with -h on a subcommand for its flags)\n")
+}
+
+// fallbackList collects repeated -fallback flags in argument order.
+type fallbackList []string
+
+func (l *fallbackList) String() string { return strings.Join(*l, ", ") }
+
+func (l *fallbackList) Set(v string) error {
+	*l = append(*l, v)
+	return nil
 }
 
 func run(cmd string, args []string) error {
@@ -70,13 +81,15 @@ func cmdBackup(args []string) error {
 	config := fs.String("config", "server.json", "server configuration (data_dir and projects)")
 	dest := fs.String("dest", "", "backup destination directory")
 	allowActive := fs.Bool("allow-active", false, "override the active-lease refusal (risks a torn snapshot)")
+	var fallbacks fallbackList
+	fs.Var(&fallbacks, "fallback", "independent backup destination consulted when the shared catalog cannot serve a released segment (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *dest == "" {
 		return errors.New("-dest is required")
 	}
-	m, err := backup.Run(*dest, *config, backup.RunOptions{AllowActive: *allowActive})
+	m, err := backup.Run(*dest, *config, backup.RunOptions{AllowActive: *allowActive, FallbackDests: fallbacks})
 	if err != nil {
 		return err
 	}
