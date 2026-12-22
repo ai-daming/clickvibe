@@ -82,6 +82,26 @@ func PreviewImage(ct string) bool {
 	return false
 }
 
+// PreviewInline reports whether a non-image material can be shown in place
+// in the Web console: playable audio or video, readable plain text or
+// Markdown, and sandboxed interactive HTML. Parameters such as a charset
+// are ignored; anything else (archives, binaries, unknown types) stays a
+// download-only attachment.
+func PreviewInline(ct string) bool {
+	base := ct
+	if i := strings.IndexByte(base, ';'); i >= 0 {
+		base = strings.TrimSpace(base[:i])
+	}
+	base = strings.ToLower(base)
+	switch {
+	case strings.HasPrefix(base, "audio/"), strings.HasPrefix(base, "video/"):
+		return true
+	case base == "text/html", base == "text/markdown", base == "text/plain":
+		return true
+	}
+	return false
+}
+
 func ValidateIssueDraft(title, body string) error {
 	title = strings.TrimSpace(title)
 	body = strings.TrimSpace(body)
