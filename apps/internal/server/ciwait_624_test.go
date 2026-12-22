@@ -97,8 +97,9 @@ func TestChecksWaitItemReadsAsCIWaitNotFault(t *testing.T) {
 	}
 }
 
-// A real external failure keeps the original blocked wording: the fault text
-// and no CI-wait kind on the item.
+// A real external failure keeps the automatic-retry wording — never "当前
+// 受阻" and no CI-wait kind on the item — and the reply renders the short
+// transient summary instead of the raw English error.
 func TestExternalFailureItemKeepsFaultWording(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, false)
@@ -113,8 +114,12 @@ func TestExternalFailureItemKeepsFaultWording(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if it.WaitKind == "checks" || !strings.Contains(it.Reply(), "当前受阻") || !strings.Contains(it.Reply(), "外部服务暂时不可用") || strings.Contains(it.Reply(), "等待 CI") {
-		t.Fatalf("a real external failure keeps the original blocked wording: %+v %q", it, it.Reply())
+	reply := it.Reply()
+	if it.WaitKind == "checks" || strings.Contains(reply, "当前受阻") || strings.Contains(reply, "等待 CI") {
+		t.Fatalf("a real external failure reads as an automatic wait: %+v %q", it, reply)
+	}
+	if !strings.Contains(reply, "无需人工介入") || !strings.Contains(reply, "+08:00") {
+		t.Fatalf("the automatic wait names itself and its display-zone retry time: %q", reply)
 	}
 }
 

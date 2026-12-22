@@ -34,13 +34,53 @@ var STALL_PLACEHOLDER = {
 function stallLine(it) {
   var s = it.question_id ? 'waiting' : it.status;
   if (!STALLED_STATUS[s]) return '';
-  var d = String(it.detail || '').replace(/\s+/g, ' ').trim();
+  /* Server 的 waitLine 已不再内嵌时钟时间，detail 原样透出；结构化的
+     wait_next 在此显式追加，使列表卡片与依赖图（共用本函数）和详情页
+     一样能看到下次重试/复检时刻（浏览器本地时区）。 */
+  var d = String((it && it.detail) || '').replace(/\s+/g, ' ').trim();
+  var t = waitNextText(it);
+  if (t) {
+    /* 先算出重试/复检时间后缀，再为它在 160 字符的既有展示上限内预留
+       整段空间：超长诊断截短 detail 换取完整后缀，使列表卡片与依赖图
+       与详情页一样始终能看到下次重试/复检时刻（浏览器本地时区）。 */
+    var suffix = (d ? '；' : '') + waitNextLabel(it) + '：' + t;
+    if (d.length + suffix.length > 160) d = d.slice(0, 160 - suffix.length - 1) + '…';
+    return d + suffix;
+  }
   if (d) return d.length > 160 ? d.slice(0, 160) + '…' : d;
   return STALL_PLACEHOLDER[s] || '';
 }
 CV.stallLine = stallLine;
+/* 自动退避等待（Status=blocked 且带 wait_kind）与真正受阻（无 wait_kind）
+   的区分口径与 Server 一致：自动等待无需人工介入，徽标不渲染为"受阻"。
+   wait_next 是协议新增的可选 RFC3339 时间戳；旧服务端响应缺失时全部
+   回退到 detail 原文，绝不报错，也绝不本地猜测时间。 */
+function autoWait(it) {
+  return !!it && it.status === 'blocked' && typeof it.wait_kind === 'string' && it.wait_kind !== '';
+}
+CV.autoWait = autoWait;
+/* 下次重试/复检时间按浏览器本地时区渲染；无法解析时返回空串（调用方
+   回退到 Server 权威 detail，不显示错的时间）。 */
+function waitNextText(it) {
+  if (!autoWait(it) || typeof it.wait_next !== 'string' || it.wait_next === '') return '';
+  var t = new Date(it.wait_next);
+  if (isNaN(t.getTime())) return '';
+  return t.toLocaleString('zh-CN', { hour12: false });
+}
+CV.waitNextText = waitNextText;
+/* checks 等待是正常的 CI 复检，其余自动退避是故障重试；与 Server
+   waitLine 的复检/重试措辞保持一致。 */
+function waitNextLabel(it) {
+  return it && it.wait_kind === 'checks' ? '下次复检' : '下次重试';
+}
+CV.waitNextLabel = waitNextLabel;
 function statusBadge(it) {
   var b = document.createElement('span');
+  if (autoWait(it)) {
+    b.className = 'badge autowait';
+    b.textContent = '自动重试中';
+    return b;
+  }
   b.className = 'badge ' + (it.question_id ? 'waiting' : it.status);
   b.textContent = it.question_id ? '等待你答复' : statusText(it.status);
   return b;
@@ -461,7 +501,11 @@ function updateDetails(container, it, header, technical) {
   box.appendChild(h);
   kvLine(box, '项目', it.project);
   kvLine(box, 'Issue', it.issue.id);
-  if (!it.question_id) kvLine(technical, '状态说明', it.detail || '');
+  if (!it.question_id) kvLine(technical, '状态说明', String((it && it.detail) || ''));
+  if (autoWait(it)) {
+    var t = waitNextText(it);
+    if (t) kvLine(technical, waitNextLabel(it), t);
+  }
   if (it.issue.url) {
     var u = document.createElement('div'); u.className = 'kv'; u.textContent = '链接：';
     u.appendChild(safeLink(it.issue.url)); box.appendChild(u);

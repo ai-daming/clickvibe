@@ -4,6 +4,7 @@
    顶部汇总统计、失败清理（不泄露响应原文）与可见性生命周期。
    运行：node apps/internal/connector/status_test.mjs */
 import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -17,6 +18,13 @@ function el(tag) {
   const node = {
     tagName: tag, children: [], parent: null,
     className: '', disabled: false, style: {}, dataset: {}, listeners,
+    inert: false,
+    get parentElement() { return node.parent || node; },
+    get isConnected() { return true; },
+    get lastElementChild() { return node.children[node.children.length - 1] || node; },
+    setAttribute() {},
+    scrollIntoView() {},
+    content: { querySelector: () => el('textarea'), cloneNode: () => el('div') },
   };
   let text = '';
   Object.defineProperty(node, 'textContent', {
@@ -125,7 +133,7 @@ function makeSandbox() {
   vm.runInContext(readFileSync(path.join(dir, 'console.js'), 'utf8'), sandbox, { filename: 'console.js' });
   vm.runInContext(readFileSync(path.join(dir, 'snapshot.js'), 'utf8'), sandbox, { filename: 'snapshot.js' });
   vm.runInContext(readFileSync(path.join(dir, 'status.js'), 'utf8'), sandbox, { filename: 'status.js' });
-  return { window, doc, fetcher: f, clock };
+  return { window, doc, sandbox, fetcher: f, clock };
 }
 
 const settle = async () => { for (let i = 0; i < 4; i++) await new Promise((r) => setImmediate(r)); };
@@ -712,18 +720,115 @@ test('Team 标题与空/缺失/合法/非法快照：标题可选、空态提示
   }
 });
 
-test('阻塞态原因行：CI 正常等待与外部故障等待的真实 detail 都原样呈现，不用占位语', () => {
+test('阻塞态原因行：CI 复检与外部故障重试的真实 detail 都原样呈现，不用占位语', () => {
   const s = makeSandbox();
-  const ci = '正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 2 次，将于 2026-12-22 09:50:03 自动复检）：必需检查 “apps” 尚未上报或仍在运行';
-  const fault = '外部服务暂时不可用，自动退避等待（第 3 次，将于 2026-12-22 10:20:20 自动重试，无需人工介入）：gh: HTTP 429: rate limit exceeded';
-  for (const [detail, marker] of [[ci, '自动复检'], [fault, '自动重试']]) {
+  // Server 新版 waitLine 不再内嵌时钟时间；时间走结构化 wait_next。
+  const ci = '正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 2 次复检）：必需检查 “apps” 尚未上报或仍在运行';
+  const fault = '外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 3 次）：gh: HTTP 429: rate limit exceeded';
+  for (const [detail, marker] of [[ci, '复检'], [fault, '重试']]) {
     const line = s.window.CV.stallLine({ status: 'blocked', detail });
     assert.ok(line && line.includes(marker) && line.includes('第 '), 'blocked card must show the persisted wait line: ' + line);
+    assert.ok(!/\d{4}-\d{2}-\d{2}/.test(line), 'detail must pass through verbatim, never rewritten: ' + line);
   }
   assert.strictEqual(s.window.CV.stallLine({ status: 'blocked', detail: ci.slice(0, 100) + ' '.repeat(80) + ci.slice(100) }),
     s.window.CV.stallLine({ status: 'blocked', detail: ci.replace(/\s+/g, ' ') }),
     'whitespace in the wait line collapses for one console line');
 });
+
+test('wait_next 显式展示：列表/依赖图与详情一致区分重试与复检，缺字段平稳回退', () => {
+  const s = makeSandbox();
+  const CV = s.window.CV;
+  const local = new Date('2026-12-22T06:05:09Z').toLocaleString('zh-CN', { hour12: false });
+  const fault = { status: 'blocked', wait_kind: 'remote', wait_next: '2026-12-22T06:05:09Z',
+    detail: '外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 2 次）：HTTP 503' };
+  const ciWait = { status: 'blocked', wait_kind: 'checks', wait_next: '2026-12-22T06:05:09Z',
+    detail: '正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 1 次复检）：必需检查尚未上报' };
+  // 列表/依赖图共用的 stallLine：有 wait_next 时显式追加本地时间口径。
+  const faultLine = CV.stallLine(fault);
+  assert.ok(faultLine.includes('下次重试：' + local), 'list/depgraph line must carry the explicit next retry in local time: ' + faultLine);
+  assert.ok(!/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(faultLine), 'no bare server time alongside the local one: ' + faultLine);
+  assert.ok(CV.stallLine(ciWait).includes('下次复检：' + local), 'checks waits must say 复检, not 重试: ' + CV.stallLine(ciWait));
+  // 旧数据缺 wait_next：只透出 detail 原文，绝不报错、绝不本地猜时间。
+  const legacy = { status: 'blocked', wait_kind: 'remote',
+    detail: '外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 2 次）：HTTP 503' };
+  assert.strictEqual(CV.stallLine(legacy), legacy.detail);
+  assert.strictEqual(CV.waitNextText({ status: 'blocked', wait_kind: 'remote' }), '');
+  assert.strictEqual(CV.waitNextText({ status: 'blocked', wait_kind: 'remote', wait_next: 'not-a-time' }), '');
+});
+
+test('实际列表与详情路径：卡片与详情面板同时呈现本地下次重试，detail 原样透出', async () => {
+  const s = makeSandbox();
+  const CV = s.window.CV;
+  const it = { project: 'p', status: 'blocked', wait_kind: 'remote', wait_next: '2026-12-22T06:05:09Z',
+    detail: '外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 2 次）：HTTP 503',
+    pr: {}, issue: { id: '672', title: 't', url: 'https://example.test/672' } };
+  s.doc.registry['items-project'].value = '';
+  const p = s.sandbox.loadItems();
+  s.fetcher.calls.filter((c) => c.url.startsWith('/api/items?'))
+    .forEach((c) => c.resolveJSON(200, { items: [it] }));
+  await p;
+  await settle();
+  const listEl = s.doc.registry['items-list'];
+  const card = (listEl.children || [])[0];
+  assert.ok(card, 'the list card must render');
+  const t = textOf(card);
+  const local = new Date('2026-12-22T06:05:09Z').toLocaleString('zh-CN', { hour12: false });
+  assert.ok(t.includes('下次重试：' + local), 'list card must show the next retry in local time: ' + t);
+  assert.ok(!/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(t), 'list card must not carry a bare server time: ' + t);
+  // 详情路径：点开卡片，详情面板里 detail 原样、时间单独成行。
+  card.click();
+  await settle();
+  const d = textOf(s.doc.registry['item-detail']);
+  assert.ok(d.includes('状态说明：' + it.detail), 'detail panel shows the stored detail verbatim: ' + d);
+  assert.ok(d.includes('下次重试：' + local), 'detail panel must show the local next retry: ' + d);
+});
+
+test('自动等待与真正受阻的区分：wait_kind 徽标不渲染为受阻', () => {
+  const s = makeSandbox();
+  const CV = s.window.CV;
+  const auto = { status: 'blocked', wait_kind: 'remote', wait_next: '2026-12-22T06:05:09Z',
+    detail: '外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 2 次）：HTTP 503' };
+  // 徽标口径：自动退避不再是"受阻"，真正受阻（无 wait_kind）与暂停保持人工口径。
+  assert.ok(CV.autoWait(auto), 'blocked with wait_kind must be recognized as an automatic wait');
+  assert.ok(!CV.autoWait({ status: 'blocked', detail: '当前受阻。' }), 'blocked without wait_kind is a true block');
+  assert.ok(!CV.autoWait({ status: 'paused', wait_kind: 'remote' }), 'paused is a human hold, never an automatic wait');
+  assert.ok(!CV.autoWait(null) && !CV.autoWait({ status: 'blocked' }), 'missing fields degrade to false');
+  // 时间：无法解析或缺失时返回空串，绝不报错、绝不本地猜测。
+  assert.strictEqual(CV.waitNextText(auto), new Date('2026-12-22T06:05:09Z').toLocaleString('zh-CN', { hour12: false }));
+  assert.strictEqual(CV.waitNextLabel(auto), '下次重试');
+  assert.strictEqual(CV.waitNextLabel({ wait_kind: 'checks' }), '下次复检');
+});
+
+test('下次重试时间按客户端本地时区渲染：UTC 服务器时间在东八区客户端呈现为本地时间', () => {
+  // 子进程固定 TZ=Asia/Shanghai 复跑同一沙箱（CV_TZ_PROBE=1 只跑探针），
+  // 验证换算而非同时区回显：东八区客户端看到 14:05:09，不再出现 UTC 的 06:05。
+  const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url)], {
+    env: { ...process.env, TZ: 'Asia/Shanghai', CV_TZ_PROBE: '1' }, encoding: 'utf8',
+  });
+  assert.strictEqual(r.status, 0, 'TZ probe failed: ' + r.stderr);
+  assert.ok(r.stdout.includes('probe-ok'));
+});
+
+if (process.env.CV_TZ_PROBE) {
+  const s = makeSandbox();
+  const CV = s.window.CV;
+  const it = { status: 'blocked', wait_kind: 'remote', wait_next: '2026-12-22T06:05:09Z',
+    detail: '外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 2 次）：HTTP 503' };
+  const t = CV.waitNextText(it);
+  assert.ok(t.includes('2026/12/22 14:05:09'), 'local tz rendering, got: ' + t);
+  assert.ok(!t.includes('06:05:09'), 'UTC clock must not leak: ' + t);
+  const line = CV.stallLine(it);
+  assert.ok(line.includes('下次重试：2026/12/22 14:05:09'), 'stall line renders the next retry in the client tz: ' + line);
+  // 长诊断：供应商专用的超长英文报错截短 detail，但完整保留本地时间后缀。
+  const longDiag = '外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 2 次）：github list comments: gh: No server is currently available to service your request. Sorry about that. Please try resubmitting your request and contact us if the problem persists. (HTTP 503)';
+  const longIt = { ...it, detail: longDiag };
+  const longLine = CV.stallLine(longIt);
+  assert.ok(longLine.length <= 161, 'long diagnostic stays within the display bound: ' + longLine.length);
+  assert.ok(longLine.endsWith('下次重试：2026/12/22 14:05:09'), 'long diagnostic must not truncate the next-retry suffix: ' + longLine);
+  assert.ok(!longLine.includes('06:05:09'), 'UTC clock must not leak even with a long diagnostic: ' + longLine);
+  console.log('probe-ok');
+  process.exit(0);
+}
 
 test('needs_input 顶部原因行：具体卡点原因直接呈现，缺失 detail 时平稳回退到固定提示', () => {
   const s = makeSandbox();
