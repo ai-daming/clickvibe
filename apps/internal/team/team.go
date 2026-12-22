@@ -1832,7 +1832,10 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		}
 	}
 	b.WriteString(tail.String())
-	in := b.String()
+	// The whole prompt travels to the model CLI's stdin, which rejects
+	// anything that is not valid UTF-8: sanitizing here is the last line of
+	// defense after per-message truncation and external-output cleanup.
+	in := sanitizeUTF8(b.String())
 	// model_in is logged before the call, full contents, never truncated.
 	for _, v := range inbox {
 		if v.From != "system" {
