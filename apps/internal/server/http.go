@@ -220,6 +220,10 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			s.serveStorage(w, r)
 			return
 		}
+		if r.URL.Path == "/api/tier" {
+			s.serveTier(w, r)
+			return
+		}
 		desk.ServeHTTP(w, r)
 	})
 	return s.observe(mux, append([]string{secret, password}, extraSecrets...)...)
