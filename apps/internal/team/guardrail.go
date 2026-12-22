@@ -402,7 +402,11 @@ func (t *team) haltSummary(h *haltReason) string {
 	fmt.Fprintf(&b, "已通过进展：%s\n", haltProgress(rounds, len(open)))
 	if n := len(gating); n > 0 {
 		last := gating[n-1]
-		fmt.Fprintf(&b, "当前卡点：第 %d 轮（%s）：%s\n", last.Round, decisionName(last.Decision), cutText(redactSecrets(last.Message), 400))
+		// The gate records carry no authoritative binding between this
+		// conclusion and the candidate now on the table, so the line is
+		// labelled as the latest formal review's context, not as a verdict
+		// on the current candidate.
+		fmt.Fprintf(&b, "当前卡点（最近一次正式评审结论，未绑定当前候选）：第 %d 轮（%s）：%s\n", last.Round, decisionName(last.Decision), cutText(redactSecrets(last.Message), 400))
 	} else {
 		b.WriteString("当前卡点：尚无正式评审记录；本工单还没有一次可交付的正式结论。\n")
 	}
@@ -442,11 +446,15 @@ func (t *team) haltSummary(h *haltReason) string {
 // haltProgress renders what already passed, distinguished from what the
 // current candidate still blocks on: it counts the unique findings the
 // ledger replay marks resolved or overturned (one finding counted once,
-// however often it was judged) and the formal approval rounds as history,
-// then states the current candidate's verification status from the latest
-// formal conclusion itself — historical approval totals are never read
-// back as the current candidate being approved. Without any formal review
-// it says so rather than inventing progress.
+// however often it was judged) and the formal approval rounds as history.
+// The gate records carry no authoritative binding between a conclusion and
+// the candidate it judged (Gating includes specialist approvals, and Head
+// or Digest cannot be checked against the candidate without I/O), so the
+// latest formal conclusion is always stated as historical context and the
+// summary explicitly says the current candidate's approval cannot be
+// established from these records alone — neither from the latest round nor
+// from historical approval totals. Without any formal review it says so
+// rather than inventing progress.
 func haltProgress(rounds []protocol.Review, open int) string {
 	gating := protocol.Gating(rounds)
 	if len(gating) == 0 {
@@ -465,27 +473,27 @@ func haltProgress(rounds []protocol.Review, open int) string {
 		}
 	}
 	last := gating[len(gating)-1]
-	current := "当前候选尚未获得正式通过结论"
-	if last.Decision == "approve" {
-		current = "当前候选已获得正式通过结论"
-	}
+	hist := fmt.Sprintf("最近一次正式结论是第 %d 轮「%s」，属历史轮次记录", last.Round, decisionName(last.Decision))
+	bound := "仅凭这些记录无法确认当前候选是否已获正式通过"
 	if resolved == 0 && approvals == 0 {
-		return fmt.Sprintf("已有 %d 轮正式评审，暂无已解决发现，也还没有通过轮次；%s。", len(gating), current)
+		return fmt.Sprintf("已有 %d 轮正式评审，暂无已解决发现，也还没有通过轮次；%s；%s。", len(gating), hist, bound)
 	}
-	return fmt.Sprintf("已有 %d 轮正式评审（历史通过 %d 轮）；累计 %d 项发现已解决或被推翻，当前仍有 %d 项未解阻塞；%s，历史通过轮次不代表当前候选已通过。", len(gating), approvals, resolved, open, current)
+	return fmt.Sprintf("已有 %d 轮正式评审（历史通过 %d 轮）；累计 %d 项发现已解决或被推翻，当前仍有 %d 项未解阻塞；%s；%s。", len(gating), approvals, resolved, open, hist, bound)
 }
 
-// formatFindingsImpact renders the open findings title-first, with each
-// finding's own impact detail redacted and bounded on its own, so a long
-// or hostile detail can neither leak a credential nor crowd the other
-// findings' readable titles out of the line. It never reduces a finding
-// to a bare tracker id.
+// formatFindingsImpact renders the open findings title-first, with every
+// free-text field — id, title and impact detail — redacted before any cut,
+// so a credential planted in any of them can neither leak into the line nor
+// survive a cut that would otherwise split it into a still-recognizable
+// fragment. Each detail is bounded on its own, so a long or hostile detail
+// cannot crowd the other findings' readable titles out of the line. It
+// never reduces a finding to a bare tracker id.
 func formatFindingsImpact(fs []protocol.Finding) string {
 	parts := make([]string, len(fs))
 	for i, f := range fs {
-		name := f.Title
-		if f.ID != "" {
-			name = f.ID + " " + name
+		name := strings.TrimSpace(redactSecrets(f.Title))
+		if id := strings.TrimSpace(redactSecrets(f.ID)); id != "" {
+			name = id + " " + name
 		}
 		if d := strings.TrimSpace(f.Detail); d != "" {
 			name += "：影响 " + cutText(redactSecrets(d), 200)

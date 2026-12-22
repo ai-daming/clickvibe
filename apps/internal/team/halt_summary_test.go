@@ -18,12 +18,32 @@ import (
 func haltSummarySections(s string) map[string]string {
 	out := map[string]string{}
 	for _, section := range []string{"触发原因", "已通过进展", "当前卡点", "未解阻塞", "已尝试路径"} {
-		if i := strings.Index(s, section+"："); i >= 0 {
-			rest := s[i+len(section)+len("："):]
-			if j := strings.IndexAny(rest, "\n"); j >= 0 {
-				rest = rest[:j]
+		// The section name may also appear inside another section's text
+		// (e.g. "未解阻塞" in the progress line), so only a match followed
+		// directly by a colon — or by a parenthetical label and then a
+		// colon, as the blocker section carries — counts as the header.
+		pos := 0
+		for {
+			i := strings.Index(s[pos:], section)
+			if i < 0 {
+				break
+			}
+			j := pos + i + len(section)
+			if strings.HasPrefix(s[j:], "（") {
+				if k := strings.Index(s[j:], "）："); k >= 0 {
+					j += k + len("）")
+				}
+			}
+			if j >= len(s) || !strings.HasPrefix(s[j:], "：") {
+				pos += i + len(section)
+				continue
+			}
+			rest := s[j+len("："):]
+			if k := strings.IndexAny(rest, "\n"); k >= 0 {
+				rest = rest[:k]
 			}
 			out[section] = rest
+			break
 		}
 	}
 	return out
@@ -144,7 +164,7 @@ func TestHaltSummaryShowsResolvedProgress(t *testing.T) {
 	tr.mu.Unlock()
 	s := tr.haltSummary(&haltReason{kind: "reviews", detail: "连续 4 轮正式评审未通过（上限 4）"})
 	sections := haltSummarySections(s)
-	if want := "已有 2 轮正式评审（历史通过 0 轮）；累计 1 项发现已解决或被推翻，当前仍有 2 项未解阻塞；当前候选尚未获得正式通过结论，历史通过轮次不代表当前候选已通过。"; sections["已通过进展"] != want {
+	if want := "已有 2 轮正式评审（历史通过 0 轮）；累计 1 项发现已解决或被推翻，当前仍有 2 项未解阻塞；最近一次正式结论是第 2 轮「要求修改」，属历史轮次记录；仅凭这些记录无法确认当前候选是否已获正式通过。"; sections["已通过进展"] != want {
 		t.Fatalf("progress line disagrees with the ledger, want %q, got %q", want, sections["已通过进展"])
 	}
 	if want := "还有 2 项未解决"; !strings.HasPrefix(sections["未解阻塞"], want) {
@@ -170,7 +190,7 @@ func TestHaltSummaryShowsResolvedProgress(t *testing.T) {
 	tr.mu.Unlock()
 	s = tr.haltSummary(&haltReason{kind: "budget", detail: "工单活跃工作时长 4h0m0s 达到上限 4h0m0s（等待人工答复的时间不计入）"})
 	sections = haltSummarySections(s)
-	if want := "已有 4 轮正式评审（历史通过 1 轮）；累计 3 项发现已解决或被推翻，当前仍有 0 项未解阻塞；当前候选已获得正式通过结论，历史通过轮次不代表当前候选已通过。"; sections["已通过进展"] != want {
+	if want := "已有 4 轮正式评审（历史通过 1 轮）；累计 3 项发现已解决或被推翻，当前仍有 0 项未解阻塞；最近一次正式结论是第 4 轮「评审通过」，属历史轮次记录；仅凭这些记录无法确认当前候选是否已获正式通过。"; sections["已通过进展"] != want {
 		t.Fatalf("settled progress disagrees with the ledger, want %q, got %q", want, sections["已通过进展"])
 	}
 	if !strings.Contains(s, "未解阻塞：暂无未解的正式阻塞发现") {
@@ -192,12 +212,16 @@ func TestHaltSummaryRendersFindingImpact(t *testing.T) {
 			Findings: []p.Finding{
 				{ID: "F1", Severity: p.SeverityBlocker, Title: "旧头边界缺口", Detail: "影响：旧请求读到新配置"},
 				{ID: "F2", Severity: p.SeverityBlocker, Title: "checks 故障回退缺口", Detail: longDetail},
+				// A credential planted in the id or the title itself must be
+				// redacted too, not only the detail.
+				{ID: "F3 token " + strings.Repeat("hunter2secret", 30), Severity: p.SeverityBlocker,
+					Title: "密钥泄露缺口 api_key abc123DEF456", Detail: "影响：环境变量可被读取"},
 			}},
 	}
 	tr.mu.Unlock()
 	s := tr.haltSummary(&haltReason{kind: "reviews", detail: "连续 4 轮正式评审未通过（上限 4）"})
 	if strings.Contains(s, "hunter2secret") || strings.Contains(s, "abc123DEF456") {
-		t.Fatalf("finding detail credentials must be redacted: %s", s)
+		t.Fatalf("finding id, title or detail credentials must be redacted: %s", s)
 	}
 	sections := haltSummarySections(s)
 	for _, want := range []string{"F1 旧头边界缺口", "影响：旧请求读到新配置", "F2 checks 故障回退缺口"} {
@@ -231,13 +255,45 @@ func TestHaltSummaryBlockerUsesFormalConclusion(t *testing.T) {
 	if !strings.HasPrefix(sections["当前卡点"], "第 2 轮（要求修改）：formal blocker") {
 		t.Fatalf("the current blocker must come from the latest formal conclusion, not the consult or invite record: %q", sections["当前卡点"])
 	}
+	if !strings.Contains(s, "当前卡点（最近一次正式评审结论，未绑定当前候选）：第 2 轮（要求修改）") {
+		t.Fatalf("the blocker conclusion must be labelled as latest-formal-review context, not bound to the current candidate: %q", sections["当前卡点"])
+	}
 	if strings.Contains(sections["当前卡点"], "advisory consult") || strings.Contains(sections["当前卡点"], "invitation record") {
 		t.Fatalf("consult or invite records must not read as the current blocker: %q", sections["当前卡点"])
 	}
 	if strings.Contains(sections["已通过进展"], "当前候选已获得正式通过结论") {
 		t.Fatalf("a historical approval must not be inferred as the current candidate being approved: %q", sections["已通过进展"])
 	}
-	if !strings.Contains(sections["已通过进展"], "历史通过 1 轮") || !strings.Contains(sections["已通过进展"], "当前候选尚未获得正式通过结论") {
+	if !strings.Contains(sections["已通过进展"], "历史通过 1 轮") || !strings.Contains(sections["已通过进展"], "仅凭这些记录无法确认当前候选是否已获正式通过") {
 		t.Fatalf("history and current status must be stated separately: %q", sections["已通过进展"])
+	}
+}
+
+// TestHaltSummarySpecialistApprovalNotCurrentCandidate: a specialist
+// approval (or a latest formal round that approves) is historical context
+// only — the progress line must never read a gating approval back as the
+// current candidate being approved, because the gate records bind no
+// candidate identity that could be checked without I/O.
+func TestHaltSummarySpecialistApprovalNotCurrentCandidate(t *testing.T) {
+	tr := &team{}
+	tr.mu.Lock()
+	tr.rounds = []p.Review{
+		{Round: 1, Decision: "changes", Message: "round one",
+			Findings: []p.Finding{{ID: "F1", Severity: p.SeverityBlocker, Title: "旧头边界缺口"}}},
+		// A specialist approval of one declared scope: it gates its own
+		// scope, never the whole candidate.
+		{Round: 2, Decision: "approve", Kind: p.KindSpecialist, Scope: "安全", Message: "specialist scope passes"},
+	}
+	tr.mu.Unlock()
+	s := tr.haltSummary(&haltReason{kind: "reviews", detail: "连续 4 轮正式评审未通过（上限 4）"})
+	sections := haltSummarySections(s)
+	if strings.Contains(s, "当前候选已获得正式通过结论") || strings.Contains(s, "当前候选已获正式通过") {
+		t.Fatalf("a specialist approval must not be read as the current candidate being approved: %s", s)
+	}
+	if !strings.Contains(sections["已通过进展"], "历史通过 1 轮") || !strings.Contains(sections["已通过进展"], "最近一次正式结论是第 2 轮「评审通过」，属历史轮次记录") {
+		t.Fatalf("the specialist approval must be stated as historical context: %q", sections["已通过进展"])
+	}
+	if !strings.Contains(sections["已通过进展"], "仅凭这些记录无法确认当前候选是否已获正式通过") {
+		t.Fatalf("the progress line must say the current candidate's approval cannot be established from records alone: %q", sections["已通过进展"])
 	}
 }
