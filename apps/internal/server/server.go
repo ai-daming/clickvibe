@@ -397,7 +397,14 @@ func (s *Server) release(key string, issue p.Issue, d *decision) error {
 	s.leases.Unlock()
 	it := s.item(l.Job.Project.Name, issue, *d)
 	s.progressChanged(it.Project, issue, false)
-	s.announce(key, "finish", it, "本次执行结束。"+it.Reply())
+	// The finish prefix names a genuinely ended run: a release that hands
+	// the issue back while an automatic wait (CI checks, backoff, queue)
+	// keeps driving it reads as the wait it is, never as an end.
+	text := it.Reply()
+	if it.Status != "blocked" {
+		text = "本次执行结束。" + text
+	}
+	s.announce(key, "finish", it, text)
 	return nil
 }
 
