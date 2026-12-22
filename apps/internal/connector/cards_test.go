@@ -176,7 +176,7 @@ func bindConv(t *testing.T, h *feishuHub, chat, root, openID, issue string, reus
 	t.Helper()
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
-	c := h.eng.st.newConversation("feishu", fsIdentity(fsChatGrp, chat, root, openID), h.cfg.Project, chat)
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, chat, root, openID), h.cfg.Project, chat)
 	c.Root, c.IssueID, c.Reused = root, issue, reused
 }
 
