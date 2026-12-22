@@ -22,6 +22,20 @@ import (
 
 var ErrStale = errors.New("execution no longer owns issue")
 
+// claimKeyContext binds a claim to the nested repository work of one entry
+// so a refresh that waited for the repository boundary re-checks the claim
+// before issuing the host base refresh. Internal only; never serialized.
+type claimKeyContext struct{}
+
+func withClaimKey(ctx context.Context, key string) context.Context {
+	return context.WithValue(ctx, claimKeyContext{}, key)
+}
+
+func claimKeyFrom(ctx context.Context) string {
+	key, _ := ctx.Value(claimKeyContext{}).(string)
+	return key
+}
+
 const ttl = 90 * time.Second
 
 type lease struct {
@@ -55,17 +69,24 @@ type Server struct {
 	now               func() time.Time
 	// locks serializes each project's decisions and deliveries. A slow
 	// write of one project never blocks another project's claims,
-	// heartbeats or deliveries.
-	locks    map[string]*projectLock
-	keyLocks keyedLocks
-	cursorMu sync.Mutex
-	cursor   int
-	laneTurn bool // the last handed-out job was a queue verification
-	waitsMu  sync.Mutex
-	waits    map[string]string // most recent admission failure, display only
-	leases   sync.Mutex
-	active   map[string]*lease
-	archive  sync.Mutex
+	// heartbeats or deliveries. keyLocks is the per-issue and per-request
+	// write boundary (#765). repoLocks is the narrower repository
+	// boundary: it serializes baseline refresh and SHA resolution against
+	// every Server writer sharing the same working repository, independent
+	// of the per-project decision lock and the keyed issue locks. Lock
+	// order is keyed issue lock, then project compatibility gate, then
+	// repository refresh lock, then leases — never reverse.
+	locks     map[string]*projectLock
+	keyLocks  keyedLocks
+	repoLocks sync.Map // repository path -> *sync.Mutex
+	cursorMu  sync.Mutex
+	cursor    int
+	laneTurn  bool // the last handed-out job was a queue verification
+	waitsMu   sync.Mutex
+	waits     map[string]string // most recent admission failure, display only
+	leases    sync.Mutex
+	active    map[string]*lease
+	archive   sync.Mutex
 	// #639 rebuildable SQLite log projection; archive -> index lock order.
 	indexMu           sync.Mutex
 	logSegmentDecodes atomic.Int64
@@ -239,6 +260,21 @@ func (s *Server) pl(name string) *projectLock {
 	}
 	return &projectLock{}
 }
+
+// repoLock returns the refresh lock shared by every project bound to the
+// same working repository. Git fetch updates refs/remotes/origin/<base>
+// in place and resolve reads that shared ref, so two refreshes of one
+// repository must not interleave. A project path is immutable after New;
+// an unknown or empty path falls back to the project name so a stale
+// request still gets a real mutex rather than a fresh unshared one.
+func (s *Server) repoLock(pr p.Project) *sync.Mutex {
+	key := filepath.Clean(pr.Path)
+	if pr.Path == "" {
+		key = "project:" + pr.Name
+	}
+	lk, _ := s.repoLocks.LoadOrStore(key, &sync.Mutex{})
+	return lk.(*sync.Mutex)
+}
 func (s *Server) persist(l *lease) error {
 	return s.atomicWrite(filepath.Join(s.root, "leases", l.Job.Claim+".json"), l)
 }
@@ -316,7 +352,8 @@ func (s *Server) currentLease(key string, renew bool) (lease, error) {
 // busy issue or legacy project lock fails with ErrStale instead of reading
 // or writing with a dead claim. The acquisition is context-cancellable, so
 // a cancelled wait never writes late. The lock order is keyed issue lock,
-// then shared project gate, then leases — never the reverse. The returned
+// then shared project gate, then repository refresh lock when a base is
+// refreshed, then leases — never the reverse. The returned
 // unlock releases the issue lock and gate, and callers defer it on every
 // path. Heartbeat keeps renewing outside the lock, and Finish keeps its
 // own renewing re-check, because delivery extends the live lease it
@@ -548,6 +585,14 @@ func (s *Server) Create(ctx context.Context, name, title, body, id string) (p.Is
 	if e != nil {
 		return p.Issue{}, e
 	}
+	// The marker read can return an existing issue even after a lost local
+	// receipt; a different payload under the same request ID must never
+	// adopt or persist it. Hosts append the request marker to the body, so
+	// the created body is the payload or the payload plus the marker block.
+	if created := strings.TrimSpace(body); issue.Title != title ||
+		(issue.Body != created && !strings.HasPrefix(issue.Body, created+"\n")) {
+		return p.Issue{}, errors.New("request ID was used for different issue")
+	}
 	prev.Digest = hash(title, body)
 	prev.Issue = issue
 	return issue, s.atomicWrite(path, prev)
@@ -653,7 +698,7 @@ func (s *Server) base(ctx context.Context, key string) (string, error) {
 		return "", err
 	}
 	defer unlock()
-	return s.projectBase(ctx, j.Project)
+	return s.projectBase(withClaimKey(ctx, key), j.Project)
 }
 
 // issue reads the issue as the platform holds it right now, so a Team can
@@ -668,9 +713,28 @@ func (s *Server) issue(ctx context.Context, key string) (p.Issue, error) {
 	return issue, err
 }
 
-// Read the configured branch through its host. Caller holds the project lock.
+// refreshBase runs only the host's fetch-and-resolve step under the
+// repository refresh lock. Callers that carry a claim re-check it after
+// waiting for that lock and before issuing any refresh, so an expired or
+// revoked claim never fetches. A host failure is returned unchanged.
+func (s *Server) refreshBase(ctx context.Context, pr p.Project) (string, error) {
+	lock := s.repoLock(pr)
+	lock.Lock()
+	defer lock.Unlock()
+	if key := claimKeyFrom(ctx); key != "" {
+		if _, err := s.current(key, false); err != nil {
+			return "", err
+		}
+	}
+	return s.hosts[pr.Name].Base(ctx)
+}
+
+// projectBase refreshes the configured branch through its host and verifies
+// the returned commit object. The refresh and SHA resolution sit inside the
+// narrow repository lock; the immutable object check by SHA runs after that
+// lock is released. Caller holds the project lock for decision consistency.
 func (s *Server) projectBase(ctx context.Context, pr p.Project) (string, error) {
-	tip, err := s.hosts[pr.Name].Base(ctx)
+	tip, err := s.refreshBase(ctx, pr)
 	if err != nil {
 		return "", err
 	}

@@ -319,3 +319,38 @@ func TestCreateCancelledWaiterCreatesNothing(t *testing.T) {
 		t.Fatalf("creates = %d, want 1", h.count())
 	}
 }
+
+// TestCreateReceiptLostDifferentPayloadRejected proves the conflict rule
+// survives a lost receipt: once the remote create landed but the local
+// receipt save failed, a replay of the same request ID with a different
+// payload must not adopt or persist the mismatching remote issue — it
+// fails explicitly, the original payload's replay still recovers the same
+// issue, and the remote never sees a second create.
+func TestCreateReceiptLostDifferentPayloadRejected(t *testing.T) {
+	s, h, root := withCreateHost(t)
+	ctx := t.Context()
+
+	requests := filepath.Join(root, "requests")
+	if err := os.Chmod(requests, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.Create(ctx, "demo", "title", "body", "lost")
+	if err == nil {
+		t.Fatal("losing the receipt must fail the create")
+	}
+	if err := os.Chmod(requests, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.Create(ctx, "demo", "different title", "different body", "lost"); err == nil {
+		t.Fatal("a different payload under a receipt-lost request ID must be rejected")
+	}
+
+	recovered, err := s.Create(ctx, "demo", "title", "body", "lost")
+	if err != nil || recovered.ID == "" {
+		t.Fatalf("the original payload still recovers the created issue: %+v %v", recovered, err)
+	}
+	if h.count() != 1 {
+		t.Fatalf("creates = %d, want 1", h.count())
+	}
+}
