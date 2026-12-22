@@ -161,7 +161,7 @@ func TestArchiveSkipsConfirmsAndQueueWaiting(t *testing.T) {
 	withConfirms.Messages = []message{{At: e.st.now(), Role: "user", Text: "需求"}}
 	withConfirms.Confirms[1] = confirmRecord{IssueID: "demo-1", At: e.st.now()}
 	withConfirms.UpdatedAt = e.st.now().Add(-day)
-	queued := e.st.newConversation("feishu", "fs-uQ", "demo", "chatQ")
+	queued := fsOwnedConv(e, "fs-uQ", "demo", "chatQ")
 	queued.Messages = []message{{At: e.st.now(), Role: "user", Text: "群消息"}}
 	queued.UpdatedAt = e.st.now().Add(-day)
 	e.st.st.Queue = append(e.st.st.Queue, fsJob{Project: "demo", Chat: "chatQ", Who: "fs-uQ", Text: "待处理"})
