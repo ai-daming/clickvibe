@@ -208,7 +208,7 @@ func TestProgressOnlyFreshSamplesAdvanceActivity(t *testing.T) {
 func TestProgressAutomaticWaitBecomesHumanStop(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, false)
-	s.hosts[pr.Name] = &waitPublish{fixture: f, fail: 1}
+	s.hosts[pr.Name] = &waitPublish{fixture: f, fail: maxWaitCount + 1}
 	j, result := ready(t, s)
 	if err := s.Finish(t.Context(), j.Claim, result); err != nil {
 		t.Fatal(err)
@@ -217,7 +217,17 @@ func TestProgressAutomaticWaitBecomesHumanStop(t *testing.T) {
 	if err != nil || it.Status != "blocked" || it.Progress == nil || it.Progress.NeedsAction {
 		t.Fatalf("automatic retry presented as approval: %+v %v", it.Progress, err)
 	}
-	advanceClock(t, s, maxWaitWindow+time.Minute)
+	advanceClock(t, s, 73*time.Minute)
+	for n := 2; n <= maxWaitCount; n++ {
+		if job, err := s.Claim(t.Context()); err != nil || job.Claim != "" {
+			t.Fatal(job, err)
+		}
+		d := readDecisionOr(t, t.Context(), pr, j.Issue.ID)
+		if d.Hold == "paused" || d.Wait == nil || d.Wait.Count != n {
+			t.Fatalf("attempt %d should keep the automatic wait: hold=%q wait=%+v", n, d.Hold, d.Wait)
+		}
+		advanceClock(t, s, waitBackoff(n, "publish")+time.Second)
+	}
 	updates := make(chan p.ProgressSummary, 2)
 	s.OnProgress(func(_, _ string, summary p.ProgressSummary, _ bool) { updates <- summary })
 	if job, err := s.Claim(t.Context()); err != nil || job.Claim != "" {
@@ -233,6 +243,6 @@ func TestProgressAutomaticWaitBecomesHumanStop(t *testing.T) {
 			t.Fatalf("Feishu and Web disagree about the pause: %+v vs %+v", got, it.Progress)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("missing notification when a wait expires without a lease")
+		t.Fatal("missing notification when a retry exhausts the budget without a lease")
 	}
 }

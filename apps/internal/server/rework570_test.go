@@ -285,10 +285,9 @@ func TestPostMergeReadLimitAccumulates(t *testing.T) {
 	}
 }
 
-// Past the recovery window the scheduling pass stops the line before the
-// due step re-drives: a rate-limited merge never writes first and pauses
-// only on its next failure.
-func TestWaitWindowStopsTheLineBeforeRedrive(t *testing.T) {
+// A due merge-gate retry runs after a queue delay and only pauses the
+// chain after exhausting the fault budget. The read faults issue no write.
+func TestMergeReadFaultPausesAfterRetries(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	w := &waitMerge{gated: &gated{fixture: f}, fail: 100}
@@ -298,35 +297,29 @@ func TestWaitWindowStopsTheLineBeforeRedrive(t *testing.T) {
 	if err := s.Finish(ctx, j.Claim, r); err != nil {
 		t.Fatal(err)
 	}
-	calls := w.calls
-	for i := 0; i < 20; i++ {
-		advanceClock(t, s, 16*time.Minute)
+	advanceClock(t, s, 73*time.Minute)
+	for n := 2; n <= maxWaitCount+1; n++ {
 		if _, err := s.Claim(ctx); err != nil {
 			t.Fatal(err)
 		}
 		d := readDecisionOr(t, ctx, pr, j.Issue.ID)
-		if d.Hold != "paused" {
-			calls = w.calls
-			continue
-		}
-		if w.calls != calls {
-			t.Fatalf("the spent window stops the line before the re-drive: calls %d → %d", calls, w.calls)
+		if w.calls != n || d.Wait == nil || d.Wait.Count != n || (d.Hold == "paused") != (n > maxWaitCount) {
+			t.Fatalf("retry %d: calls=%d hold=%q wait=%+v", n, w.calls, d.Hold, d.Wait)
 		}
 		if f.merges != 0 {
 			t.Fatalf("no write ever ran: %+v", f)
 		}
-		if !strings.Contains(d.Detail, "人工") {
+		if d.Hold == "paused" && !strings.Contains(d.Detail, "人工") {
 			t.Fatalf("the pause names the human handoff: %q", d.Detail)
 		}
-		return
+		advanceClock(t, s, waitBackoff(n, "merge")+time.Second)
 	}
-	t.Fatal("the chain never paused within the recovery window")
 }
 
 // An unknown publish receipt survives the pause with its pending marker:
 // the resume reconciles by reading, and neither the resume nor a model
-// claim replays the unknown write. The spent window also stops the
-// reconciliation pass before it reads again.
+// claim replays the unknown write. Actual reconciliation reads spend
+// the retry budget.
 func TestPausedUnknownPublishKeepsReceiptForResume(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, true)
@@ -348,33 +341,19 @@ func TestPausedUnknownPublishKeepsReceiptForResume(t *testing.T) {
 	if d.Wait == nil || d.Wait.Kind != "publish" || d.Delivery.Pending != "publish" {
 		t.Fatalf("the lost receipt read arms the publish chain: %+v", d)
 	}
-	// Re-drive on the schedule until the window is spent, then the pass
-	// pauses without reading again.
-	paused := false
-	for i := 0; i < 12; i++ {
+	for n := 2; n <= maxWaitCount+1; n++ {
 		lk.down = 1
-		advanceClock(t, s, 16*time.Minute)
-		before := lk.down
+		advanceClock(t, s, waitBackoff(n-1, "publish")+time.Second)
 		if _, err := s.Claim(ctx); err != nil {
 			t.Fatal(err)
 		}
 		d = readDecisionOr(t, ctx, pr, "opaque")
-		if d.Hold == "paused" {
-			if lk.down != before {
-				t.Fatalf("the spent window stops the reconciliation before it reads: %d → %d", before, lk.down)
-			}
-			paused = true
-			break
+		if lk.down != 0 || d.Wait == nil || d.Wait.Count != n || (d.Hold == "paused") != (n > maxWaitCount) {
+			t.Fatalf("reconciliation retry %d: reads left=%d hold=%q wait=%+v", n, lk.down, d.Hold, d.Wait)
 		}
-		if d.Wait == nil || d.Delivery.Pending != "publish" {
+		if d.Delivery == nil || d.Delivery.Pending != "publish" {
 			t.Fatalf("the receipt stays pending across the chain: %+v", d)
 		}
-	}
-	if !paused {
-		t.Fatal("the exhausted chain paused")
-	}
-	if d.Delivery == nil || d.Delivery.Pending != "publish" {
-		t.Fatalf("the unknown publish receipt keeps its marker through the pause: %+v", d.Delivery)
 	}
 	if lk.publishes != 0 {
 		t.Fatalf("the pause never replays the write: %d", lk.publishes)

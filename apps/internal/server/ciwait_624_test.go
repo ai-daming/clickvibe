@@ -4,7 +4,7 @@ package server
 // renders "等待 CI 检查完成，通过后自动合入" instead of the external-failure
 // wording, its polling keeps a tighter schedule than the generic exponential
 // backoff (never stretching to four minutes or more between checks), and the
-// recovery bounds — the retry count and the window — still pause the chain
+// polling count still pauses the chain
 // when the CI never finishes. A real external failure keeps the original
 // fault wording and the original backoff untouched.
 
@@ -20,8 +20,8 @@ import (
 func TestChecksBackoffStaysShortAndOthersUnchanged(t *testing.T) {
 	t.Parallel()
 	for n := 1; n <= 12; n++ {
-		if d := waitBackoff(n, "checks"); d >= 4*time.Minute {
-			t.Fatalf("a checks wait must never stretch to four minutes or more: n=%d %v", n, d)
+		if d := waitBackoff(n, "checks"); d <= 0 || d > 2*time.Minute {
+			t.Fatalf("a checks wait must stay within two minutes: n=%d %v", n, d)
 		}
 	}
 	for _, kind := range []string{"merge", "publish", "review", "close", "claim", "queue", "remote", "model"} {
@@ -123,9 +123,9 @@ func TestExternalFailureItemKeepsFaultWording(t *testing.T) {
 	}
 }
 
-// A hosted-CI wait that never finishes still exhausts the recovery bounds and
-// pauses for a human: the tighter polling does not weaken the protection.
-func TestChecksWaitStillPausesPastRecoveryBounds(t *testing.T) {
+// A hosted-CI wait survives slow scheduling and pauses when it has run all
+// of its automatic polls without clearing the gate.
+func TestChecksWaitPausesAfterPollingBudget(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	gate := &waitMergeGate{gated: &gated{fixture: f, state: "pending"}}
@@ -135,27 +135,27 @@ func TestChecksWaitStillPausesPastRecoveryBounds(t *testing.T) {
 	if err := s.Finish(ctx, j.Claim, r); err != nil {
 		t.Fatal(err)
 	}
-	// Keep re-driving the due wait: CI stays pending through every retry.
-	for n := 1; n < maxWaitCount; n++ {
-		advanceClock(t, s, waitBackoff(n, "checks")+time.Minute)
+	// The queue first services the wait well past its initial due time.
+	advanceClock(t, s, 73*time.Minute)
+	for n := 2; n <= maxCIWaitCount; n++ {
 		if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
 			t.Fatal(err, job)
 		}
 		d := readDecisionOr(t, ctx, pr, j.Issue.ID)
-		if d.Hold == "paused" {
-			t.Fatalf("the chain paused before exhausting its count: n=%d %+v", n, d)
+		if d.Hold == "paused" || d.Wait == nil || !d.Wait.isCI() || d.Wait.Count != n {
+			t.Fatalf("CI should remain pending at poll %d: hold=%q wait=%+v", n, d.Hold, d.Wait)
 		}
-		if d.Wait == nil || d.Wait.Kind != "checks" {
-			t.Fatalf("the checks wait keeps its kind: n=%d %+v", n, d.Wait)
+		if next := d.Wait.Next.Sub(s.now()); next <= 0 || next > 2*time.Minute {
+			t.Fatalf("poll %d has an invalid delay: %v", n, next)
 		}
+		advanceClock(t, s, waitBackoff(n, "checks")+time.Second)
 	}
-	// One more observed failure passes the retry count: the issue pauses.
-	advanceClock(t, s, waitBackoff(maxWaitCount, "checks")+time.Minute)
+	// The last scheduled retry still sees pending CI and pauses the issue.
 	if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
 		t.Fatal(err, job)
 	}
 	d := readDecisionOr(t, ctx, pr, j.Issue.ID)
-	if d.Hold != "paused" {
+	if d.Hold != "paused" || d.Wait == nil || d.Wait.Count != maxCIWaitCount+1 {
 		t.Fatalf("an unfinishable CI wait pauses for a human: %+v", d)
 	}
 	if !strings.Contains(d.Detail, "人工") || !strings.Contains(d.Detail, "checks: pending") {

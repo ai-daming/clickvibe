@@ -55,9 +55,7 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expired
 		// behind this position.
 		return p.Job{}, nil
 	}
-	if waitSpent(&d, s.now()) {
-		// The spent window stops the head before its due step re-drives:
-		// the pause releases the position, never a write past the window.
+	if explicitWaitSpent(&d, s.now()) {
 		if err := s.pauseWait(ctx, pr, p.Issue{ID: head.id}, &d, d.Wait); err != nil {
 			return p.Job{}, err
 		}
