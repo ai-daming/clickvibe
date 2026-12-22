@@ -123,15 +123,31 @@ func (s *Server) clearIssueEnd(project, issue string) {
 
 // readIssueEnd reads the mark; a corrupt one means "no end known".
 func (s *Server) readIssueEnd(project, issue string) (endMark, bool) {
+	m, ok, _ := s.readIssueEndTrust(project, issue)
+	return m, ok
+}
+
+// readIssueEndTrust reads the mark and separates a genuinely absent one
+// (no file) from one that exists but cannot be trusted — a read error, a
+// corrupt document or a foreign identity. An untrusted read reports the
+// cause instead of collapsing into absent, so a caller that would stamp
+// or reclaim never acts on a mark it failed to read.
+func (s *Server) readIssueEndTrust(project, issue string) (endMark, bool, error) {
 	b, err := os.ReadFile(s.endmarkPath(project, issue))
 	if err != nil {
-		return endMark{}, false
+		if os.IsNotExist(err) {
+			return endMark{}, false, nil
+		}
+		return endMark{}, false, fmt.Errorf("read end mark: %s", Safe(err))
 	}
 	var m endMark
-	if err = json.Unmarshal(b, &m); err != nil || m.Project != project || m.Issue != issue {
-		return endMark{}, false
+	if err = json.Unmarshal(b, &m); err != nil {
+		return endMark{}, false, fmt.Errorf("decode end mark: %s", Safe(err))
 	}
-	return m, true
+	if m.Project != project || m.Issue != issue {
+		return endMark{}, false, fmt.Errorf("end mark identity %s#%s does not match %s#%s", m.Project, m.Issue, project, issue)
+	}
+	return m, true, nil
 }
 
 // archivedAuthored carries exactly the fields sameTeamEvent judges, in a
@@ -594,6 +610,8 @@ func (s *Server) archiveIssue(ctx context.Context, m endMark) {
 			s.issueArchNote("verify "+m.Project+"#"+m.Issue, res.Err)
 		case terminalDecisionError:
 			s.issueArchNote("decision "+m.Project+"#"+m.Issue, res.Err)
+		case terminalMarkUnreadable:
+			s.issueArchNote("end mark "+m.Project+"#"+m.Issue, res.Err)
 		}
 		return
 	}

@@ -247,13 +247,19 @@ func TestTerminalGateMarkReadFailure(t *testing.T) {
 	if res.Verdict != terminalMarkMissing {
 		t.Fatalf("verdict %s", res.Verdict)
 	}
-	// A corrupt mark is no end known: the same conservative verdict.
+	// A corrupt mark is untrusted, not absent: the round is diagnosed and
+	// every record is kept — it is never collapsed into a missing one.
 	s.markIssueEnd("demo", j.Issue.ID, m.EndedAt)
-	if err := os.WriteFile(s.endmarkPath("demo", j.Issue.ID), []byte("{bogus"), 0o600); err != nil {
+	markPath := s.endmarkPath("demo", j.Issue.ID)
+	if err := os.WriteFile(markPath, []byte("{bogus"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if res := s.confirmIssueTerminal(context.Background(), "demo", j.Issue.ID, m, terminalGateOpts{}); res.Verdict != terminalMarkMissing {
-		t.Fatalf("corrupt mark verdict %s", res.Verdict)
+	res = s.confirmIssueTerminal(context.Background(), "demo", j.Issue.ID, m, terminalGateOpts{})
+	if res.Verdict != terminalMarkUnreadable || res.Err == nil {
+		t.Fatalf("corrupt mark verdict %s err %v", res.Verdict, res.Err)
+	}
+	if _, err := os.Stat(markPath); err != nil {
+		t.Fatalf("corrupt mark removed: %v", err)
 	}
 }
 
@@ -338,5 +344,86 @@ func TestTerminalGateLegacyStamp(t *testing.T) {
 	}
 	if _, ok := s.readIssueEnd("demo", j.Issue.ID); ok {
 		t.Fatal("legacy record stamped over an open issue")
+	}
+}
+
+// The phase-two authority is always retained through the gate's own
+// mutations: a legacy stamp and a reopen withdrawal happen under the held
+// issue lock, and the authority is released before returning unless the
+// caller keeps it via Hold on a confirmed verdict — including that a
+// reopened verdict never carries an unlock even when Hold was set.
+func TestTerminalGateMutationRetainsPhaseTwoAuthority(t *testing.T) {
+	s, f, _, _ := setup(t, false)
+	gh, j, _ := gateSetup(t, s, f)
+	gh.releaseGate()
+	legacy := endMark{Project: "demo", Issue: j.Issue.ID}
+
+	// Legacy stamp without Hold: confirmed, stamped, and the issue lock is
+	// released for the next round.
+	s.clearIssueEnd("demo", j.Issue.ID)
+	res := s.confirmIssueTerminal(context.Background(), "demo", j.Issue.ID, legacy, terminalGateOpts{Stamp: true})
+	if res.Verdict != terminalConfirmed || res.Unlock != nil {
+		t.Fatalf("verdict %s unlock nil=%v", res.Verdict, res.Unlock == nil)
+	}
+	stamped, ok := s.readIssueEnd("demo", j.Issue.ID)
+	if !ok || stamped.EndedAt.IsZero() {
+		t.Fatalf("legacy record not stamped: %+v ok=%v", stamped, ok)
+	}
+	unlock, ok := s.tryLockIssue(context.Background(), "demo", j.Issue.ID)
+	if !ok {
+		t.Fatal("authority still held after an unheld confirmed stamp")
+	}
+	unlock()
+
+	// Reopen without Hold: the mark is withdrawn under the held authority
+	// and the lock is released before the verdict returns.
+	f.issues[0].Closed = false
+	gh2 := newTerminalGateHost(f)
+	s.hosts["demo"] = gh2
+	gh2.releaseGate()
+	if res := s.confirmIssueTerminal(context.Background(), "demo", j.Issue.ID, stamped, terminalGateOpts{}); res.Verdict != terminalReopened || res.Unlock != nil {
+		t.Fatalf("reopen verdict %s unlock nil=%v", res.Verdict, res.Unlock == nil)
+	}
+	if _, ok := s.readIssueEnd("demo", j.Issue.ID); ok {
+		t.Fatal("reopened mark not withdrawn")
+	}
+	unlock, ok = s.tryLockIssue(context.Background(), "demo", j.Issue.ID)
+	if !ok {
+		t.Fatal("authority still held after an unheld reopen withdrawal")
+	}
+	unlock()
+
+	// Hold on a verdict the caller must not act on: reopened never holds,
+	// even though the mutation happened under the phase-two authority.
+	s.markIssueEnd("demo", j.Issue.ID, stamped.EndedAt)
+	if res := s.confirmIssueTerminal(context.Background(), "demo", j.Issue.ID, stamped, terminalGateOpts{Hold: true}); res.Verdict != terminalReopened || res.Unlock != nil {
+		t.Fatalf("held reopen verdict %s unlock nil=%v", res.Verdict, res.Unlock == nil)
+	}
+	unlock, ok = s.tryLockIssue(context.Background(), "demo", j.Issue.ID)
+	if !ok {
+		t.Fatal("reopened verdict held the issue authority")
+	}
+	unlock()
+}
+
+// A legacy import meeting an unreadable mark keeps it exactly as it is:
+// an untrusted mark is never collapsed into an absent one, so nothing is
+// stamped over a document the server could not read, and the cause is
+// diagnosable.
+func TestTerminalGateLegacyKeepsUnreadableMark(t *testing.T) {
+	s, f, _, _ := setup(t, false)
+	gh, j, _ := gateSetup(t, s, f)
+	gh.releaseGate()
+	markPath := s.endmarkPath("demo", j.Issue.ID)
+	if err := os.WriteFile(markPath, []byte("not json at all"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res := s.confirmIssueTerminal(context.Background(), "demo", j.Issue.ID, endMark{Project: "demo", Issue: j.Issue.ID}, terminalGateOpts{Stamp: true})
+	if res.Verdict != terminalMarkUnreadable || res.Err == nil {
+		t.Fatalf("verdict %s err %v", res.Verdict, res.Err)
+	}
+	b, err := os.ReadFile(markPath)
+	if err != nil || string(b) != "not json at all" {
+		t.Fatalf("unreadable mark modified: %q err %v", string(b), err)
 	}
 }

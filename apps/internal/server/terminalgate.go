@@ -16,7 +16,8 @@ package server
 //	host read   — one bounded hosts.Get with NO issue or project lock held,
 //	              so a slow remote never stalls claims, merges or other
 //	              projects;
-//	phase two   — the same issue authority is taken again and the cycle,
+//	phase two   — the same issue authority is taken again — always held
+//	              through any mutation the gate performs — and the cycle,
 //	              decision and lease are re-validated against the latest
 //	              durable state REGARDLESS of what the host answered. A
 //	              stale closed result and a stale open result are treated
@@ -64,6 +65,11 @@ const (
 	// terminalMarkMissing: the caller's bound cycle no longer has a mark —
 	// the issue reactivated or the mark was withdrawn; nothing matches.
 	terminalMarkMissing = "mark_missing"
+	// terminalMarkUnreadable: an end mark file exists but cannot be
+	// trusted (read error, corrupt JSON, foreign identity). Every record
+	// is kept and the round is diagnosed; an unreadable mark is never
+	// collapsed into an absent one.
+	terminalMarkUnreadable = "mark_unreadable"
 	// terminalMarkChanged: the durable mark's cycle differs from the
 	// caller's (a re-delivery opened a new cycle, or an unbound legacy
 	// caller found a mark that appeared meanwhile).
@@ -89,9 +95,13 @@ const (
 
 // terminalGateOpts tune the shared check for the three entry points.
 type terminalGateOpts struct {
-	// Hold keeps the phase-two issue authority for the caller's own
+	// Hold lets the caller keep the phase-two issue authority for its own
 	// reclaim work: on terminalConfirmed the result carries Unlock and the
-	// caller MUST call it exactly once. Any other verdict never holds.
+	// caller MUST call it exactly once. The authority is always retained
+	// through every mutation the gate performs (withdrawing a mark,
+	// stamping a legacy time); it is released before returning unless the
+	// verdict is terminalConfirmed and Hold is set. Any other verdict
+	// never holds.
 	Hold bool
 	// Stamp lets an unbound legacy caller (m.EndedAt zero) stamp the
 	// first trusted time under the phase-two authority after both passes
@@ -101,7 +111,10 @@ type terminalGateOpts struct {
 
 // terminalGateResult is the one shared outcome. Mark and Decision carry
 // exactly what the last validated pass read; Err is the redacted-ready
-// cause for the error verdicts (log it through Safe).
+// cause for the error verdicts (log it through Safe). Unlock is non-nil
+// only on terminalConfirmed with Hold; on every other verdict — and on a
+// confirmed verdict without Hold — the gate has already released the
+// authority after performing its own mutations under it.
 type terminalGateResult struct {
 	Verdict    string
 	Err        error
@@ -142,21 +155,32 @@ func (s *Server) confirmIssueTerminal(ctx context.Context, project, issue string
 	// Phase two: the host read may have taken arbitrarily long, so the
 	// latest durable authority is validated again — the exact cycle, the
 	// current decision and the current lease — regardless of whether the
-	// host answered closed or open. A stale closed result cannot act on a
-	// reopened or re-claimed issue, and a stale open result cannot act on
-	// a mark or decision that has since moved on.
-	second := s.issueTerminalPass(ctx, project, issue, m, opts.Hold)
+	// host answered closed or open. The pass always holds the authority:
+	// every mutation below happens under it, and it is released before
+	// returning unless the caller keeps it via Hold on a confirmed
+	// verdict. A stale closed result cannot act on a reopened or
+	// re-claimed issue, and a stale open result cannot act on a mark or
+	// decision that has since moved on.
+	second := s.issueTerminalPass(ctx, project, issue, m, true)
 	if second.Verdict != terminalConfirmed {
 		return second
 	}
+	releaseUnlessHeld := func() {
+		if !opts.Hold {
+			second.Unlock()
+			second.Unlock = nil
+		}
+	}
 	if !fresh.Closed {
 		// Externally reopened, confirmed against the still-held authority:
-		// withdraw the mark, keep every record, and never hold the lock
-		// past a verdict the caller must not act on.
+		// withdraw the mark under it, keep every record, and release (a
+		// verdict the caller must not act on never holds). If the issue was
+		// reopened and closed again with the very same end time while the
+		// host answered, the withdrawal only keeps data protected — the
+		// delivery chain re-marks the issue and a later round re-archives.
 		s.clearIssueEnd(project, issue)
-		if second.Unlock != nil {
-			second.Unlock()
-		}
+		second.Unlock()
+		second.Unlock = nil
 		return terminalGateResult{Verdict: terminalReopened, Mark: second.Mark, Decision: second.Decision}
 	}
 	if opts.Stamp && second.Mark.EndedAt.IsZero() {
@@ -167,6 +191,7 @@ func (s *Server) confirmIssueTerminal(ctx context.Context, project, issue string
 		s.markIssueEnd(project, issue, now)
 		second.Mark = endMark{Project: project, Issue: issue, EndedAt: now}
 	}
+	releaseUnlessHeld()
 	second.HostClosed = true
 	return second
 }
@@ -204,7 +229,14 @@ func (s *Server) issueTerminalPass(ctx context.Context, project, issue string, m
 		}
 	}
 	s.leases.Unlock()
-	cur, haveMark := s.readIssueEnd(project, issue)
+	cur, haveMark, merr := s.readIssueEndTrust(project, issue)
+	if merr != nil {
+		// An existing mark that cannot be trusted — read error, corrupt
+		// JSON, foreign identity — is never collapsed into an absent one:
+		// the round keeps every record and reports the cause for one
+		// bounded diagnostic line.
+		return fail(terminalMarkUnreadable, merr)
+	}
 	if m.EndedAt.IsZero() {
 		// Unbound check: a timed mark that appeared meanwhile means the
 		// cycle moved — the caller has nothing left to stamp.
