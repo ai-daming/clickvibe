@@ -747,6 +747,7 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 	if x.Policy != policy(pr) {
 		x.Pending = ""
 		x.Authorized = false
+		x.PreMerge = false
 		d.Hold = "needs_input"
 		d.Detail = "项目交付规则已变更，请按新规则重新执行检查和评审。"
 		// A deterministic refusal is visible as what it is: the spent wait
@@ -834,6 +835,11 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 	}
 	pendingBefore := x.Pending
 	x.Pending = "merge"
+	// The breakpoint marker ends here: past this save the merge write may
+	// be issued and its receipt become unknown, and an unknown receipt is
+	// never resumable as a pre-merge gate — only reconciliation by reading
+	// may resolve it.
+	x.PreMerge = false
 	d.Hold = "needs_input"
 	d.Detail = "Checking merge"
 	if e = d.save(ctx, pr, i.ID); e != nil {
@@ -956,10 +962,20 @@ func (s *Server) landRead(ctx context.Context, pr p.Project, i p.Issue, d *decis
 		return s.armWait(ctx, pr, i, d, waitKind(d.Delivery.Pending), Safe(err), proofUnknown)
 	}
 	laneClear(d)
-	d.Delivery.Pending = ""
+	d.Wait = nil
+	if d.Delivery.Authorized && !d.Delivery.PR.Merged {
+		// Every landRead cause is a failure of the merge chain's own reads
+		// before any merge write was issued (#688): keep the breakpoint so
+		// a human resume can continue the merge instead of re-running the
+		// whole round. land re-verifies candidate, review, approval,
+		// baseline and requirement version before any write.
+		d.Delivery.Pending = "merge"
+		d.Delivery.PreMerge = true
+	} else {
+		d.Delivery.Pending = ""
+	}
 	d.Hold = "needs_input"
 	d.Detail = "merge: " + Safe(err)
-	d.Wait = nil
 	if e := d.save(ctx, pr, i.ID); e != nil {
 		return errors.Join(e, err)
 	}
@@ -969,6 +985,9 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	h := s.hosts[pr.Name]
 	x := d.Delivery
 	x.PR.Merged = true
+	// The merge is settled: a stale pre-write breakpoint marker must not
+	// survive the transition into the post-merge chain.
+	x.PreMerge = false
 	s.auditConfirmed(pr, i, d, "merge", "合入已确认：PR "+x.PR.ID+"（head "+x.PR.Head+"）已进入 "+x.PR.Base)
 	// The merge write is confirmed here: a pre-merge chain the wait still
 	// carries — hosted checks, publish, review — is genuinely over, so the
@@ -1214,6 +1233,18 @@ func (s *Server) clearFinishNotice(project, issue, notice, key string, unmark fu
 	}
 }
 
+// preMergeHold reports whether the decision rests on the pre-merge
+// breakpoint (#688): an approved, unmerged candidate stopped by a
+// pre-merge external step with no merge write issued. This is a human
+// pause: it holds on its own persisted state — independent of any
+// residual Wait record — and stays inert across background scans,
+// reads, backoff and restart until an explicit resume lifts the hold.
+func preMergeHold(d *decision) bool {
+	x := d.Delivery
+	return d.Hold == "needs_input" && x != nil && x.PreMerge &&
+		x.Pending == "merge" && x.Authorized && !x.PR.Merged
+}
+
 // Only move past a pending write when the provider confirms its effect.
 // An ambiguous response never results in a second blind write. A read that
 // succeeds but names another candidate — or a PR closed externally — is a
@@ -1222,6 +1253,17 @@ func (s *Server) clearFinishNotice(project, issue, notice, key string, unmark fu
 // dead PR can never hold the queue forever or provoke a repeated write.
 func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decision) error {
 	x := d.Delivery
+	if preMergeHold(d) {
+		// The pre-merge breakpoint holds for its human (#688): no merge was
+		// issued, so there is no receipt to reconcile and the pass never
+		// re-drives a needs_input stop on its own — not through a residual
+		// wait, not through a scan, not after a restart. The guard sits
+		// before any external read: a lookup or reconciliation here could
+		// arm a wait or return the round and silently release the human's
+		// pause. Only the human's resume — which lifts the hold — moves
+		// this record.
+		return nil
+	}
 	// The reconciliation serves the interrupted step the chain is armed
 	// for: a pending publish read is the publish stage's read, and a
 	// resting approval re-checking its candidate continues the publish
@@ -1294,6 +1336,20 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 			if e != nil {
 				if p.IsTransient(e) {
 					return s.armWait(ctx, pr, i, d, stage, Safe(e), proofUnknown)
+				}
+				if x.PreMerge {
+					// The resumed breakpoint's reconciliation read refused
+					// deterministically (#688): the fresh bounded cause shows
+					// and the breakpoint stays, so the human can resume again —
+					// the failure proves no merge was issued.
+					laneClear(d)
+					d.Wait = nil
+					d.Hold = "needs_input"
+					d.Detail = "merge: " + Safe(e)
+					if saveErr := d.save(ctx, pr, i.ID); saveErr != nil {
+						return errors.Join(saveErr, e)
+					}
+					return e
 				}
 				return e
 			}
@@ -1386,6 +1442,17 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 			return s.afterMerge(ctx, pr, i, d)
 		}
 		if x.Pending == "merge" {
+			if x.PreMerge {
+				// The human resumed the pre-merge breakpoint (#688): the reads
+				// above reconciled the remote truth read-only, so land
+				// re-validates everything and continues the merge — never a
+				// fresh Team round over the unchanged candidate. The marker
+				// stays: land clears it only at its own write boundary, so a
+				// transient preflight failure there keeps the pre-write
+				// identity through the automatic backoff instead of leaving
+				// a Pending="merge" record that reads as an issued merge.
+				return s.land(ctx, pr, i, d, true)
+			}
 			// The merge receipt is still unconfirmed: never a second blind
 			// write. The candidate leaves the queue — an unresolved receipt
 			// must not hold later candidates back — while the delivery

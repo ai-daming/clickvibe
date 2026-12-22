@@ -237,7 +237,11 @@ func receiptEntries(records map[string]decision) []receiptEntry {
 	var entries []receiptEntry
 	for _, d := range records {
 		x := d.Delivery
-		if x == nil || x.Issue == "" || (x.Pending == "" && d.FinishNotice == "") || d.Hold == "paused" || d.Hold == "cancelled" {
+		if x == nil || x.Issue == "" || (x.Pending == "" && d.FinishNotice == "") || d.Hold == "paused" || d.Hold == "cancelled" || preMergeHold(&d) {
+			// A pre-merge breakpoint (#688) is excluded too: the claim pass's
+			// receipt scan must never Get or arm a wait over a human-held
+			// breakpoint — a transient lookup failure there would convert the
+			// pause into an automatic backoff whose due pass re-drives land.
 			continue
 		}
 		entries = append(entries, receiptEntry{id: x.Issue, d: d})
@@ -416,8 +420,11 @@ func (s *Server) parkDelivery(ctx context.Context, pr p.Project, i p.Issue, d *d
 		// for its merge turn, and the delivery record keeps the candidate
 		// facts. The distinct pending marker lets the recovery re-drive
 		// land — which re-validates everything — while an unknown merge
-		// receipt (pending "merge") is never re-written blind.
+		// receipt (pending "merge") is never re-written blind. The parked
+		// record is no longer a pre-write breakpoint: the marker goes with
+		// the transition into the queue.
 		x.Pending = "lane"
+		x.PreMerge = false
 	}
 	d.Lane = slot
 	d.Hold = "queue"
