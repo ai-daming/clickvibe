@@ -83,7 +83,8 @@ func TestFeishuAuditReceiveRouteSegmentsAndDedup(t *testing.T) {
 	}
 	for i := 0; i < segments; i++ {
 		got := waitAudit(t, ft.desk, func(e protocol.Event) bool {
-			return e.Audit.Entry == "reply_segment" && strings.HasPrefix(e.Audit.RequestID, "feishu-om-l1")
+			return e.Audit.Entry == "reply_segment" && e.Audit.Outcome == "sent" &&
+				strings.HasPrefix(e.Audit.RequestID, "feishu-om-l1")
 		})
 		if got.Audit.MessageID != "om_reply" || got.Audit.Outcome != "sent" ||
 			!strings.Contains(got.Audit.Effect, "segment ") {
