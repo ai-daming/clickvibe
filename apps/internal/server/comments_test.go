@@ -17,7 +17,16 @@ import (
 func (f *fixture) Comments(_ context.Context, id string) ([]p.Comment, error) {
 	return f.comments[id], f.commentErr
 }
-func (f *fixture) Comment(_ context.Context, id string, c p.Comment) error {
+func (f *fixture) Comment(ctx context.Context, id string, c p.Comment) error {
+	if id == f.gateIssue && f.commentGate != nil {
+		if f.commentEntered != nil {
+			close(f.commentEntered)
+		}
+		<-f.commentGate
+		// Only the first gated write blocks; later writes pass through.
+		f.commentGate = nil
+		f.gateIssue = ""
+	}
 	if f.commentErr != nil {
 		return f.commentErr
 	}
