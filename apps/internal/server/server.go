@@ -25,13 +25,14 @@ var ErrStale = errors.New("execution no longer owns issue")
 const ttl = 90 * time.Second
 
 type lease struct {
-	RunnerID   string `json:"runner_id,omitempty"`
-	RunnerName string `json:"runner_name,omitempty"`
-	QuestionID string `json:",omitempty"`
-	Job        p.Job
-	Until      time.Time
-	ClaimedAt  time.Time `json:"claimed_at,omitzero"` // Immutable across heartbeats and restarts.
-	Started    bool      // The Lead has a worktree and can receive comments.
+	RunnerID      string `json:"runner_id,omitempty"`
+	RunnerName    string `json:"runner_name,omitempty"`
+	QuestionID    string `json:",omitempty"`
+	Job           p.Job
+	Until         time.Time
+	ClaimedAt     time.Time `json:"claimed_at,omitzero"` // Immutable across heartbeats and restarts.
+	BranchMissing bool      `json:"branch_missing,omitempty"`
+	Started       bool      // The Lead has a worktree and can receive comments.
 	// snapshot is the lease's current optional tick observation: memory
 	// only (unexported fields are never persisted), replaced wholesale
 	// by the next tick, visible only while the lease is live.
@@ -602,7 +603,7 @@ func (s *Server) admit(ctx context.Context, j p.Job) error {
 	s.clearIssueEnd(name, id)
 	now := s.now().UTC()
 	runner, _ := ctx.Value(claimRunnerKey{}).(runnerIdentity)
-	l := &lease{Job: j, ClaimedAt: now, Until: now.Add(ttl), RunnerID: runner.id, RunnerName: runner.name}
+	l := &lease{Job: j, BranchMissing: j.BranchMissing, ClaimedAt: now, Until: now.Add(ttl), RunnerID: runner.id, RunnerName: runner.name}
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	// Archive routing outlives a lease. No historical record can
@@ -694,7 +695,8 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	if e != nil {
 		return p.Job{}, e
 	}
-	if head == "" {
+	branchMissing := head == "" && old.Head != ""
+	if branchMissing {
 		head = old.Head
 	}
 	if head != "" {
@@ -712,7 +714,7 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	// travel with it, and so does the issue's full review history, so the
 	// new Lead and Reviewer can judge what a change invalidated, what
 	// previous reviewers found, and what is still unresolved.
-	return p.Job{PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, Spec: d.Spec, SpecDigest: d.SpecDigest, Handoff: d.Handoff, Rounds: d.Rounds, Feedback: p.Transcript(comments), Board: s.board}, nil
+	return p.Job{PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, BranchMissing: branchMissing, Spec: d.Spec, SpecDigest: d.SpecDigest, Handoff: d.Handoff, Rounds: d.Rounds, Feedback: p.Transcript(comments), Board: s.board}, nil
 }
 func (s *Server) Act(ctx context.Context, a p.Action) error {
 	pr, ok := s.projects[a.Project]

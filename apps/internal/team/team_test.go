@@ -255,10 +255,11 @@ func (s *memSink) hasEvent(kind, substr string) bool {
 
 func baseJob(repo string) protocol.Job {
 	return protocol.Job{
-		Claim:   "claim-1",
-		Project: protocol.Project{Name: "p", Kind: "local", Path: repo, Base: "main", Checks: [][]string{{"sh", "-c", "exit 0"}}},
-		Issue:   protocol.Issue{ID: "I-1", Title: "add feature", Body: "do it"},
-		Board:   false,
+		LocalRepo: repo,
+		Claim:     "claim-1",
+		Project:   protocol.Project{Name: "p", Kind: "local", Path: repo, Base: "main", Checks: [][]string{{"sh", "-c", "exit 0"}}},
+		Issue:     protocol.Issue{ID: "I-1", Title: "add feature", Body: "do it"},
+		Board:     false,
 	}
 }
 

@@ -391,7 +391,7 @@ func (s *Server) queueWait(ctx context.Context, pr p.Project, i p.Issue, d *deci
 // the lane position and the current remote truth before it re-enters the
 // normal publish and merge chain. Nothing here wakes a model or reuses an
 // approval. Caller holds the project lock.
-func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error {
+func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incoming *candidateTransfer, candidate p.Project) error {
 	j, err := s.current(key, true)
 	if err != nil {
 		return err
@@ -493,7 +493,7 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error 
 	// what the reviewer judged. A clean git merge that still diverges —
 	// renamed paths, line-level merges, deletions, directory conflicts —
 	// is refused here; so is any replay on a rewritten baseline.
-	parents, err := commitParents(ctx, pr, r.Head)
+	parents, err := commitParents(ctx, candidate, r.Head)
 	if err != nil {
 		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "队列重验候选不可解析，退回独立处理："+Safe(err)), s.release(key, fresh, &d))
 	}
@@ -504,7 +504,7 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error 
 	if err != nil {
 		return err
 	}
-	synthed, err := rawTreeDelta(ctx, pr, base, r.Head)
+	synthed, err := rawTreeDelta(ctx, candidate, base, r.Head)
 	if err != nil {
 		return err
 	}
@@ -578,17 +578,12 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error 
 	if err := laneReviewBasis(&d); err != nil {
 		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, err.Error()), s.release(key, fresh, &d))
 	}
-	// Every proof passed: publish the synthesized commit with one
-	// compare-and-swap from the dispatched tip.
-	if _, err := git(ctx, pr.Path, nil, "update-ref", "refs/heads/"+slot.Branch, r.Head, slot.Head); err != nil {
-		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "任务分支在重验期间被外部改动，退回独立处理："+Safe(err)), s.release(key, fresh, &d))
-	}
 	// Accept: bind the delivery to the exact synthesized head and re-enter
 	// the normal chain — publish, approval hold, merge. The recorded review
 	// stays the original round with its original binding; the derivation is
 	// documented in the queue trace, and the protected-path/manual decision
 	// is re-judged for the synthesized head. No approval is inherited.
-	needsApproval, err := protected(ctx, pr, base, r.Head)
+	needsApproval, err := protected(ctx, candidate, base, r.Head)
 	if err != nil {
 		return err
 	}
@@ -605,6 +600,14 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error 
 	}
 	if !pr.RequireSpec && d.Spec != "" && d.SpecDigest != slot.Digest {
 		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "备案计划已绑定其他工单版本，队列候选不得静默丢弃或重绑，退回独立处理。"), s.release(key, fresh, &d))
+	}
+	// The Server installs objects and advances the ref only once every
+	// synthesis, review, policy and plan check has passed.
+	if err := s.acceptTaskRef(ctx, key, pr, slot.Branch, r.Head, slot.Head, incoming); err != nil {
+		if errors.Is(err, ErrStale) || incoming != nil {
+			return err
+		}
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "任务分支在重验期间被外部改动，退回独立处理："+Safe(err)), s.release(key, fresh, &d))
 	}
 	x := &delivery{
 		Issue:  i.ID,

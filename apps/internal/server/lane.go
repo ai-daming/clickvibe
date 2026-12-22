@@ -356,11 +356,14 @@ func (s *Server) queueCharge(ctx context.Context, pr p.Project, i p.Issue, d *de
 // lane slot, no PR exists yet, and the position waits for its mechanical
 // re-verification turn. The sequence is assigned here — the moment the
 // candidate actually enters the queue.
-func (s *Server) parkCandidate(ctx context.Context, pr p.Project, i p.Issue, d *decision, j p.Job, r p.Result, feedbackDigest string) error {
+func (s *Server) parkCandidate(ctx context.Context, pr p.Project, i p.Issue, d *decision, j p.Job, r p.Result, feedbackDigest string, acceptCandidate func() error) error {
 	if err := s.laneEnsureSeq(ctx, pr, d); err != nil {
 		return err
 	}
 	if _, err := bindDeliveredSpec(d, digest(i), r); err != nil {
+		return err
+	}
+	if err := acceptCandidate(); err != nil {
 		return err
 	}
 	d.resetQueueFailures()

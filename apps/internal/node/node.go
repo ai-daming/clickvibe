@@ -402,7 +402,15 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 	if e := client.Log(work, p.Event{ID: "node.start", Role: "runner", Kind: "start", Agent: "runner", Session: session, Text: j.Project.Name + "/" + j.Issue.ID}); e != nil {
 		return e
 	}
-	result, err = run(work, j, c.Models, dir, client)
+	if j.Base != "" || j.Head != "" {
+		err = client.prepareGit(work, c.Runtime, j)
+		if err == nil {
+			j.LocalRepo = client.git.repo
+		}
+	}
+	if err == nil {
+		result, err = run(work, j, c.Models, dir, client)
+	}
 	if work.Err() != nil {
 		return work.Err()
 	}
@@ -424,7 +432,12 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 		}
 		return fmt.Errorf("archive pending: %w", e)
 	}
-	if e = client.post(work, "result", result, nil); e != nil {
+	if result.Status == "ready" {
+		e = client.submitGit(work, j, result)
+	} else {
+		e = client.post(work, "result", result, nil)
+	}
+	if e != nil {
 		return fmt.Errorf("check project after result submission: %w", e)
 	}
 	if err != nil {

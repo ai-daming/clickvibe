@@ -3,8 +3,9 @@
 `team.Run(ctx, job, models, dir, sink)` runs one job: a Lead model assigns
 Workers, each Worker develops in a private Git clone with a detached HEAD, the harness
 integrates their commits into a candidate, runs the project checks and asks an
-independent Reviewer to decide. An approved, clean candidate is published to
-the job's stable branch with a compare-and-swap `git update-ref`.
+independent Reviewer to decide. The Runner bundles an approved, clean candidate from the claim-local clone.
+The Server verifies it and publishes the job's stable branch with a
+compare-and-swap `git update-ref`.
 
 `clickvibe-runner` requests work from Server and starts one Team per active
 claim. Runner capacity counts Teams. Each Lead chooses how to use that Team’s

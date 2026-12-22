@@ -253,7 +253,7 @@ func TestRestartFinishDenial(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	err := Execute(ctx, c, "tok", j, func(ctx context.Context, j p.Job, m p.Models, dir string, s p.Sink, _ ...team.RunOption) (p.Result, error) {
-		return p.Result{Status: "ready"}, nil
+		return p.Result{Status: "no_changes"}, nil
 	})
 	if err == nil || !strings.Contains(err.Error(), "archive pending") || !strings.Contains(err.Error(), "invalid receipt") {
 		t.Fatalf("err = %v, want archive pending / invalid receipt", err)
