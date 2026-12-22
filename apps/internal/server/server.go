@@ -150,7 +150,7 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 	if len(projects) == 0 {
 		return nil, errors.New("no projects")
 	}
-	for _, dir := range []string{"leases", "events", "requests", "origins", "tmp", "ends", "issuearchive", artifactCleanupDir} {
+	for _, dir := range []string{"leases", "events", "requests", "origins", "tmp", "ends", "issuearchive", "intake_archive", artifactCleanupDir} {
 		if e := os.MkdirAll(filepath.Join(root, dir), 0700); e != nil {
 			return nil, e
 		}
