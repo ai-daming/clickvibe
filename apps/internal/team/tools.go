@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -122,10 +123,98 @@ type toolSession struct {
 	closed   bool
 	attempt  int         // 1-based attempt within this member round (fallback order); set by the round loop
 	launch   *launchSpan // one actual CLI launch; nil without an attached journal
+	lastRaw  string      // cv_exec's full redacted output before the reply bound; evidence body only
 }
 type receipt struct {
 	key    string
 	result modeltools.Result
+}
+
+// ---- #642 evidence producers (member lifecycle, messages, cv_* tools) ----
+//
+// Every cv_* invocation, every message send or refusal and every recorded
+// handoff closes one record through the shared evidence contract: one
+// pre-allocated per-member sequence pairs concurrent same-name commands and
+// duplicate messages one-to-one with their records, the arguments, message
+// text and full available output travel as digest-bound originals, and no
+// emission ever changes the tool's return or the team's decisions. Capture
+// is fail-open: a missing journal (WithLaunchJournal(nil)) or a failed
+// spool is a named gap or a note, never a member-visible error.
+
+const evidenceBodyCap = 512 * 1024
+
+// evidenceJournalOf returns the run's shared evidence contract, nil when
+// capture is disabled or the attached journal lacks the evidence half.
+func (t *team) evidenceJournalOf() EvidenceJournal {
+	j, _ := t.launch.(EvidenceJournal)
+	return j
+}
+
+// evidenceInstance exposes the run instance that scopes evidence spool
+// names, so a resumed claim never writes into a dead run's spool.
+func (t *team) evidenceInstance() string {
+	if ji, ok := t.launch.(interface{ journalInstance() string }); ok {
+		return ji.journalInstance()
+	}
+	return ""
+}
+
+// evidenceIdent snapshots one record's dispatch identity under the team
+// lock: member, role, delegation round and the run instance.
+func (t *team) evidenceIdent(kind string, m *member) EvidenceIdent {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return EvidenceIdent{Kind: kind, Session: t.session, Member: m.id,
+		Role: m.role, Deleg: m.deleg, Inst: t.evidenceInstance()}
+}
+
+// emitEvidence closes one evidence record for m, allocating the producer's
+// own 1-based per-member sequence. Exactly one sequence per record is what
+// lets two identical commands or two identical messages be told apart and
+// paired with their own arguments, outcome and times afterwards.
+func (t *team) emitEvidence(m *member, rec EvidenceRecord) {
+	j := t.evidenceJournalOf()
+	if j == nil {
+		return
+	}
+	t.mu.Lock()
+	if t.evdSeq == nil {
+		t.evdSeq = map[string]int{}
+	}
+	key := rec.Ident.Kind + "\x00" + m.id
+	t.evdSeq[key]++
+	seq := t.evdSeq[key]
+	if rec.Ident.Member == "" || rec.Ident.Deleg < 0 {
+		rec.Ident.Member, rec.Ident.Deleg = m.id, m.deleg
+	}
+	inst, session, role := t.evidenceInstance(), t.session, m.role
+	t.mu.Unlock()
+	if rec.Ident.Member == "" {
+		rec.Ident.Member = m.id
+	}
+	if rec.Ident.Session == "" {
+		rec.Ident.Session = session
+	}
+	if rec.Ident.Role == "" {
+		rec.Ident.Role = role
+	}
+	if rec.Ident.Inst == "" {
+		rec.Ident.Inst = inst
+	}
+	rec.Ident.Seq = seq
+	j.EvidenceRecord(rec)
+}
+
+// evidenceBody keeps a secret-free body within the archive cap while the
+// middle of an over-long output stays checkable: the head and the tail are
+// kept, the cut is named. redactSecrets runs before the cut, so a
+// credential is never written even fragmentarily.
+func evidenceBody(s string) (string, bool) {
+	s = sanitizeUTF8(redactSecrets(s))
+	if len(s) <= evidenceBodyCap {
+		return s, false
+	}
+	return headCut(s, evidenceBodyCap) + "\n…[middle truncated]…\n" + s[len(s)-evidenceBodyCap:], true
 }
 
 // memberTools returns the tool definitions one member is offered for a
@@ -196,14 +285,44 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 	if err := t.logf(s.ctx, m.id, m.role, "tool_call", name, request); err != nil {
 		return modeltools.Reply("", err)
 	}
+	started := time.Now()
 	text, err := s.invoke(name, args)
 	reply := modeltools.Reply(text, err)
 	s.receipts[id] = receipt{key, reply}
-	kind := "tool_result"
+	// One evidence record per invocation, paired with it by the
+	// pre-allocated sequence: the redacted arguments, the result and — for
+	// cv_exec — the full output before the reply bound.
+	kind := EvidenceTool
+	outcome, cause := "ok", ""
 	if err != nil {
-		kind = "tool_error"
+		outcome, cause = "error", oneLine(protocol.Diagnostic(err.Error()))
 	}
-	t.logf(s.ctx, m.id, m.role, kind, name, reply.Content[0]["text"])
+	argsBody, argsCut := evidenceBody(string(args))
+	resultBody, resultCut := evidenceBody(reply.Content[0]["text"])
+	bodies := map[string]string{"bodies/arguments.json": argsBody, "bodies/result.txt": resultBody}
+	var gaps []string
+	if argsCut {
+		gaps = append(gaps, "bodies/arguments.json truncated at the archive cap")
+	}
+	if resultCut {
+		gaps = append(gaps, "bodies/result.txt truncated at the archive cap")
+	}
+	if name == "cv_exec" {
+		full, fullCut := evidenceBody(s.lastRaw)
+		bodies["bodies/output.txt"] = full
+		s.lastRaw = ""
+		if fullCut {
+			gaps = append(gaps, "bodies/output.txt middle truncated at the archive cap")
+		}
+	}
+	s.team.emitEvidence(s.me, EvidenceRecord{Ident: s.team.evidenceIdent(kind, s.me),
+		Outcome: outcome, Cause: cause, StartedAt: started, EndedAt: time.Now(),
+		Bodies: bodies, Gaps: gaps})
+	kind2 := "tool_result"
+	if err != nil {
+		kind2 = "tool_error"
+	}
+	t.logf(s.ctx, m.id, m.role, kind2, name, reply.Content[0]["text"])
 	t.rememberCurrent(m, s.gen, name+" → "+reply.Content[0]["text"])
 	if err == nil {
 		s.used = true
@@ -271,6 +390,9 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		// the crash sweep, like every model session — a fallback shell, a
 		// build or a test run left behind by a crash is reaped the same way.
 		out, err := runIsolatedNotify(s.ctx, []string{"sh", "-c", cmd}, s.me.wt, "", env, nil, s.team.recordSession, s.prog.touch)
+		// The evidence body keeps the full redacted output before the reply
+		// is bounded: the middle of an over-long output stays checkable.
+		s.lastRaw = redactSecrets(out)
 		out = bound(redactSecrets(out))
 		if err != nil {
 			err = fmt.Errorf("%w %s", err, oneLine(out))
@@ -341,6 +463,12 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		for _, v := range msgs {
 			lines = append(lines, v.From+" — "+v.Text)
 			t.logf(s.ctx, m.id, m.role, "received", v.From, v.Text)
+			// One received-record per message, each with its own sequence:
+			// duplicate texts stay individually pairable with their send.
+			text, _ := evidenceBody(v.Text)
+			t.emitEvidence(m, EvidenceRecord{Ident: t.evidenceIdent(EvidenceMessage, m),
+				Outcome: "received", StartedAt: time.Now(), EndedAt: time.Now(),
+				Bodies: map[string]string{"bodies/from.txt": v.From, "bodies/message.txt": text}})
 		}
 		return strings.Join(lines, "\n"), nil
 	case "talk":
@@ -350,19 +478,31 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		t.mu.Lock()
 		target := t.members[op.To]
 		valid := op.To == "review" || target != nil
-		stopped := target != nil && target.stopped
 		t.mu.Unlock()
 		if !valid || op.To == m.id {
 			return "", fmt.Errorf("unknown teammate or self")
 		}
-		if stopped {
-			return "", stoppedMemberMsg(op.To)
-		}
+		// queueMessage/deliver are the authoritative delivery check — a
+		// member withdrawn between this validity check and the append is
+		// refused there, and the refusal is the "undelivered" record below.
+		var err error
 		if s.reply {
-			if err := t.queueMessage(s.ctx, m.id, op.To, op.Message); err != nil {
-				return "", err
-			}
-		} else if err := t.deliver(s.ctx, m.id, op.To, op.Message); err != nil {
+			err = t.queueMessage(s.ctx, m.id, op.To, op.Message)
+		} else {
+			err = t.deliver(s.ctx, m.id, op.To, op.Message)
+		}
+		// One send-record per cv_talk invocation: a refusal — an already
+		// withdrawn member's closed inbox — is "undelivered" with its cause,
+		// never a silent loss or a delivered message.
+		outcome, cause := "delivered", ""
+		if err != nil {
+			outcome, cause = "undelivered", oneLine(protocol.Diagnostic(err.Error()))
+		}
+		msgBody, _ := evidenceBody(op.Message)
+		t.emitEvidence(m, EvidenceRecord{Ident: t.evidenceIdent(EvidenceMessage, m),
+			Outcome: outcome, Cause: cause, StartedAt: time.Now(), EndedAt: time.Now(),
+			Bodies: map[string]string{"bodies/to.txt": op.To, "bodies/message.txt": msgBody}})
+		if err != nil {
 			return "", err
 		}
 		return "Message sent. Check your inbox for replies.", nil
@@ -393,6 +533,25 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 				return "", fmt.Errorf("reviewer %d needs a member id", i+1)
 			}
 		}
+	}
+	// One lifecycle record per recorded handoff: the action and its full
+	// redacted arguments — a re-review invitation's whole roster, a
+	// withdrawal request, a Lead wait — are the original the state change
+	// later reads back.
+	outcome := "handoff"
+	switch op.Action {
+	case "wait":
+		outcome = "wait"
+	case "stop":
+		outcome = "withdraw"
+	case "review":
+		outcome = "review"
+	}
+	if b, merr := json.Marshal(op); merr == nil {
+		body, _ := evidenceBody(string(b))
+		t.emitEvidence(m, EvidenceRecord{Ident: t.evidenceIdent(EvidenceLifecycle, m),
+			Outcome: outcome, StartedAt: time.Now(), EndedAt: time.Now(),
+			Bodies: map[string]string{"bodies/handoff.json": body}})
 	}
 	s.next = op
 	return "Handoff recorded. Finish this turn. The team will process it on return.", nil
