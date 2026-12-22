@@ -1,17 +1,373 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { apiGet } from '../../api/client'
+import type {
+  ChannelStatusView,
+  ProjectStatusView,
+  QueueEntryView,
+  RunnerStatusView,
+  StatusResponse,
+  TeamStatusView,
+} from '../../api/types'
 import type { OpsViewProps } from './contracts'
+import RuntimeSnapshot from './RuntimeSnapshot'
+import {
+  FEISHU_NAMES,
+  INTAKE_NAMES,
+  STAGE_NAMES,
+  WAIT_KIND_NAMES,
+  formatTime,
+  isValidTeamSnapshot,
+  knownName,
+  normalizeStatus,
+  summaryLine,
+} from './runtimeModel'
 
-// Placeholder for the 运行态 view (issue #628 downstream wave): GET
-// /api/status with no-store, 10s auto refresh + manual refresh, runner
-// capacity, active leases, merge queue and channel health. No data wiring
-// yet.
+// 运行态: the read-only system overview backed by GET /api/status. Every
+// read goes through apiGet (cache: 'no-store') and its redacted error
+// contract; failures clear the old snapshot and show a local error with a
+// retry entry instead of leaking the server body. Polling runs every 10s
+// while the view is mounted and the document is visible, pauses when hidden,
+// and refreshes immediately on becoming visible again. A generation ticket
+// makes late responses from an earlier request or unmount inert.
+
+const REFRESH_MS = 10_000
+
 export default function OpsRuntime(_props: OpsViewProps) {
+  const [status, setStatus] = useState<StatusResponse | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [meta, setMeta] = useState('运行态每 10 秒自动刷新。')
+  const gen = useRef(0)
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const clearTimer = useCallback(() => {
+    if (timer.current) {
+      clearTimeout(timer.current)
+      timer.current = null
+    }
+  }, [])
+
+  const load = useCallback(async () => {
+    clearTimer()
+    const mine = ++gen.current
+    try {
+      const raw = await apiGet<unknown>('/api/status')
+      if (mine !== gen.current || document.hidden) return
+      const next = normalizeStatus(raw)
+      if (!next) {
+        setStatus(null)
+        setError('运行态数据异常，已清除旧数据。')
+        setMeta('未显示运行态数据。')
+      } else {
+        setStatus(next)
+        setError(null)
+        setMeta(`更新于 ${new Date().toLocaleTimeString()}，每 10 秒自动刷新。`)
+      }
+    } catch (err) {
+      if (mine !== gen.current || document.hidden) return
+      setStatus(null)
+      setError(err instanceof Error ? `运行态读取失败：${err.message}` : '运行态读取失败')
+      setMeta('未显示运行态数据。')
+    } finally {
+      if (mine === gen.current && !document.hidden) {
+        timer.current = setTimeout(() => {
+          timer.current = null
+          void load()
+        }, REFRESH_MS)
+      }
+    }
+  }, [clearTimer])
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.hidden) {
+        gen.current++
+        clearTimer()
+        return
+      }
+      void load()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    void load()
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
+      gen.current++
+      clearTimer()
+    }
+  }, [load, clearTimer])
+
   return (
-    <section aria-label="运行态">
-      <h2 className="text-base font-semibold">运行态</h2>
-      <p className="mt-2 text-sm text-inkMuted">
-        展示项目配置摘要、Runner 容量、活跃租约、合并队列与渠道健康。
-      </p>
-      <p className="mt-1 text-sm text-inkMuted">该视图正在建设中。</p>
+    <section aria-label="运行态" className="space-y-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <h2 className="text-base font-semibold">运行态</h2>
+        <span className="text-xs text-inkMuted" data-testid="runtime-meta">
+          {meta}
+        </span>
+        <button
+          type="button"
+          onClick={() => void load()}
+          aria-label="手动刷新运行态"
+          className="ml-auto rounded-lg border border-line px-3 py-1 text-sm hover:bg-surface"
+        >
+          刷新
+        </button>
+      </div>
+      {error && (
+        <div
+          role="alert"
+          data-testid="runtime-error"
+          className="flex flex-wrap items-center gap-2 rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger"
+        >
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => void load()}
+            className="rounded-md border border-danger/40 px-2 py-0.5 text-xs"
+          >
+            重试
+          </button>
+        </div>
+      )}
+      {!status && !error && <p className="text-sm text-inkMuted">正在加载运行态…</p>}
+      {!status && error && <p className="text-sm text-inkMuted">未显示运行态数据，可点击重试。</p>}
+      {status && <RuntimeData status={status} />}
     </section>
+  )
+}
+
+function Kv({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="text-sm">
+      <span className="text-inkMuted">{label}：</span>
+      <span className="break-words">{value}</span>
+    </div>
+  )
+}
+
+function Badge({ children, tone }: { children: string; tone?: 'ok' | 'off' | 'warn' }) {
+  const cls =
+    tone === 'ok'
+      ? 'bg-ok/10 text-ok'
+      : tone === 'off'
+        ? 'bg-danger/10 text-danger'
+        : tone === 'warn'
+          ? 'bg-accentSoft text-accent'
+          : 'bg-surface text-inkMuted ring-1 ring-line'
+  return <span className={`rounded-full px-2 py-0.5 text-xs ${cls}`}>{children}</span>
+}
+
+function RuntimeData({ status }: { status: StatusResponse }) {
+  return (
+    <div className="space-y-5" data-testid="runtime-data">
+      <p className="text-sm font-medium" data-testid="runtime-summary">
+        {summaryLine(status.runners)}
+      </p>
+      <RunnerSection runners={status.runners} />
+      <TeamSection teams={status.teams} />
+      <ProjectSection projects={status.projects} />
+      <ChannelSection channels={status.channels} />
+    </div>
+  )
+}
+
+function RunnerSection({ runners }: { runners: RunnerStatusView[] }) {
+  return (
+    <section aria-label="Runner 节点与容量" className="space-y-2">
+      <h3 className="text-sm font-semibold">Runner 节点与容量</h3>
+      {!runners.length ? (
+        <p className="text-sm text-inkMuted">暂无在线 Runner。</p>
+      ) : (
+        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+          {runners.map((r, i) => (
+            <div
+              key={`${r.id}-${i}`}
+              data-testid="runtime-runner"
+              className={`rounded-lg p-3 ring-1 ${
+                r.online ? 'bg-surfaceRaised ring-line' : 'bg-surface ring-danger/30'
+              }`}
+            >
+              <div className="mb-1 flex flex-wrap items-center gap-2">
+                <code className="text-sm break-all">{r.id}</code>
+                <Badge tone={r.online ? 'ok' : 'off'}>{r.online ? '在线' : '失联'}</Badge>
+              </div>
+              <Kv label="版本" value={r.version || '—'} />
+              <Kv label="容量" value={`${r.capacity} · 活跃 ${r.active}`} />
+              {r.online && <Kv label="剩余容量" value={String(Math.max(0, r.capacity - r.active))} />}
+              <Kv label="启动时间" value={formatTime(r.started_at)} />
+              <Kv label="最近上报" value={formatTime(r.last_seen)} />
+              {!r.online && (
+                <div className="mt-1 text-xs text-danger">超过失联阈值未上报。</div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  )
+}
+
+function TeamSection({ teams }: { teams: TeamStatusView[] }) {
+  return (
+    <section aria-label="活跃 Team" className="space-y-2">
+      <h3 className="text-sm font-semibold">活跃 Team</h3>
+      {!teams.length ? (
+        <p className="text-sm text-inkMuted">当前没有活跃 Team。</p>
+      ) : (
+        <div className="grid gap-2 sm:grid-cols-2">
+          {teams.map((tm, i) => (
+            <div
+              key={`${tm.project}-${tm.issue}-${i}`}
+              data-testid="runtime-team"
+              className="rounded-lg bg-surfaceRaised p-3 ring-1 ring-line"
+            >
+              <div className="mb-1 flex flex-wrap items-center gap-2">
+                <span className="text-sm font-medium">
+                  {tm.project} · #{tm.issue}
+                </span>
+                <Badge tone={tm.started ? 'ok' : undefined}>
+                  {tm.started ? '已启动' : '未启动'}
+                </Badge>
+                {tm.waiting && <Badge tone="warn">等待答复</Badge>}
+              </div>
+              {typeof tm.title === 'string' && tm.title && (
+                <div className="text-xs text-inkMuted break-words">{tm.title}</div>
+              )}
+              <Kv label="租约心跳" value={`剩余 ${tm.ttl_seconds} 秒（续期即刷新）`} />
+              {tm.snapshot === undefined || tm.snapshot === null ? (
+                <div className="mt-2 text-xs text-inkMuted">
+                  当前运行尚未上报运行状态（刚启动或旧版进程运行中）。
+                </div>
+              ) : isValidTeamSnapshot(tm.snapshot) ? (
+                <RuntimeSnapshot snapshot={tm.snapshot} />
+              ) : (
+                <div className="mt-2 text-xs text-danger">运行状态内容异常，已拒绝展示。</div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  )
+}
+
+function ProjectSection({ projects }: { projects: ProjectStatusView[] }) {
+  return (
+    <section aria-label="项目与合并队列" className="space-y-2">
+      <h3 className="text-sm font-semibold">项目与合并队列</h3>
+      {!projects.length ? (
+        <p className="text-sm text-inkMuted">暂无项目。</p>
+      ) : (
+        <div className="grid gap-2 sm:grid-cols-2">
+          {projects.map((p, i) => (
+            <div
+              key={`${p.name}-${i}`}
+              data-testid="runtime-project"
+              className="rounded-lg bg-surfaceRaised p-3 ring-1 ring-line"
+            >
+              <div className="mb-1 text-sm font-medium break-all">{p.name}</div>
+              <Kv label="类型" value={p.kind} />
+              <Kv label="目标分支" value={p.base} />
+              <Kv label="人工审批" value={p.manual ? '是' : '否'} />
+              <Kv label="要求实施说明" value={p.require_spec ? '是' : '否'} />
+              {p.queue_error ? (
+                <div className="mt-2 text-xs text-danger">合并队列暂不可用。</div>
+              ) : !p.queue.length ? (
+                <div className="mt-2 text-xs text-inkMuted">队列为空。</div>
+              ) : (
+                <div className="mt-2 space-y-2">
+                  {p.queue.map((q, idx) => (
+                    <QueueRow key={`${q.issue}-${idx}`} entry={q} position={idx + 1} />
+                  ))}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  )
+}
+
+function QueueRow({ entry, position }: { entry: QueueEntryView; position: number }) {
+  const wait = entry.wait
+  const ciWait = !!wait && wait.kind === 'checks' && !wait.fault
+  const stage = ciWait ? 'checks' : entry.stage
+  let waitDetail = ''
+  if (wait) {
+    waitDetail = ciWait
+      ? `正常等待托管 CI：第 ${wait.count} 次复检 · 下次复检：${formatTime(wait.next)}`
+      : `外部故障自动重试（步骤：${knownName(WAIT_KIND_NAMES, wait.kind)}）· 第 ${
+          wait.count
+        } 次重试 · 下次重试：${formatTime(wait.next)}`
+    if (wait.reason) waitDetail += ` · 原因：${wait.reason}`
+  }
+  return (
+    <div data-testid="runtime-queue-row" className="rounded-md bg-surface p-2 text-xs">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="text-inkMuted">第 {position} 位</span>
+        <code className="break-all">#{entry.issue}</code>
+        <Badge>{knownName(STAGE_NAMES, stage)}</Badge>
+        <span className="text-inkMuted">连续失败 {entry.drifts} 次</span>
+        {entry.note && <span className="break-words">说明：{entry.note}</span>}
+      </div>
+      {waitDetail && (
+        <div className={ciWait ? 'mt-1 text-inkMuted' : 'mt-1 text-danger'}>{waitDetail}</div>
+      )}
+    </div>
+  )
+}
+
+function ChannelSection({
+  channels,
+}: {
+  channels: { intake: ChannelStatusView; feishu: ChannelStatusView }
+}) {
+  return (
+    <section aria-label="渠道健康" className="space-y-2">
+      <h3 className="text-sm font-semibold">渠道健康</h3>
+      <div className="space-y-2">
+        <ChannelRow
+          label="Intake 讨论服务"
+          channel={channels.intake}
+          names={INTAKE_NAMES}
+          atLabel="最近调用"
+        />
+        <ChannelRow
+          label="飞书"
+          channel={channels.feishu}
+          names={FEISHU_NAMES}
+          atLabel="最近状态时间"
+        />
+      </div>
+    </section>
+  )
+}
+
+function ChannelRow({
+  label,
+  channel,
+  names,
+  atLabel,
+}: {
+  label: string
+  channel: ChannelStatusView
+  names: Record<string, string>
+  atLabel: string
+}) {
+  const stateName = knownName(names, channel.state)
+  const tone =
+    channel.state === 'ok' || channel.state === 'connected' || channel.state === 'webhook'
+      ? 'ok'
+      : channel.state === 'error' || channel.state === 'disconnected'
+        ? 'off'
+        : undefined
+  return (
+    <div
+      data-testid="runtime-channel"
+      className="flex flex-wrap items-center gap-2 rounded-lg bg-surfaceRaised px-3 py-2 ring-1 ring-line"
+    >
+      <span className="text-sm">{label}</span>
+      <Badge tone={tone}>{stateName}</Badge>
+      {channel.at && <Kv label={atLabel} value={formatTime(channel.at)} />}
+    </div>
   )
 }
