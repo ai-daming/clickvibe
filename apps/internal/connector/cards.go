@@ -530,7 +530,7 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 	}
 	// The card entry supplies its authenticated actor/message provenance;
 	// refusals before desk.Act are still one manual operation and are
-	// persisted through the Server's optional AuditRecorder.
+	// persisted through the required AuditPreserver.
 	cardAction := func() protocol.Action {
 		req := "card-" + eventID
 		if b.Action == "approve" {

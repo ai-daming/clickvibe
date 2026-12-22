@@ -72,8 +72,11 @@ type ConvView struct {
 // Engine is the Server-side Web/Feishu conversation router.
 type Engine struct {
 	desk protocol.Desk
-	cfg  Config
-	st   *store
+	// audit is the required audit preservation dependency; newEngine refuses
+	// a Desk that cannot report archived / preserved-pending / unpreserved.
+	audit protocol.AuditPreserver
+	cfg   Config
+	st    *store
 	// rounds delivers ordered round-update notifications outside the
 	// engine lock; nil until first use.
 	rounds *roundHub
@@ -97,6 +100,10 @@ func newEngine(desk protocol.Desk, cfg Config) (*Engine, error) {
 	if desk == nil {
 		return nil, failf("intake", "Desk 未提供")
 	}
+	preserver, ok := desk.(protocol.AuditPreserver)
+	if !ok {
+		return nil, failf("intake", "Desk 未提供审计保全入口")
+	}
 	if err := cfg.Feishu.validate(); err != nil {
 		return nil, err
 	}
@@ -107,6 +114,7 @@ func newEngine(desk protocol.Desk, cfg Config) (*Engine, error) {
 	secrets := []string{cfg.Feishu.AppSecret, cfg.Feishu.VerificationToken, cfg.Token}
 	e := &Engine{
 		desk:    desk,
+		audit:   preserver,
 		cfg:     cfg,
 		st:      st,
 		secrets: secrets,
@@ -116,6 +124,19 @@ func newEngine(desk protocol.Desk, cfg Config) (*Engine, error) {
 		e.rounds = newRoundHub(cfg.OnRoundUpdate)
 	}
 	return e, nil
+}
+
+// auditPreserver returns the required audit dependency. The constructor
+// already refuses a Desk without PreserveAudit; consulting the live Desk
+// first also keeps a test/wrapped Desk's PreserveAudit override authoritative.
+func (e *Engine) auditPreserver() protocol.AuditPreserver {
+	if e == nil {
+		return nil
+	}
+	if p, ok := e.desk.(protocol.AuditPreserver); ok {
+		return p
+	}
+	return e.audit
 }
 
 // Talk appends one user message and runs one model round (when configured).

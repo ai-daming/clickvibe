@@ -13,7 +13,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// auditDesk wraps the in-memory desk with the optional AuditRecorder so the
+// auditDesk wraps the in-memory desk with the required AuditPreserver so the
 // connector's manual-operation metadata and pre-check refusals can be
 // asserted exactly as the Server would receive them.
 type auditDesk struct {
@@ -29,6 +29,13 @@ func (d *auditDesk) RecordAudit(_ context.Context, e protocol.Event) error {
 	defer d.amu.Unlock()
 	d.audits = append(d.audits, e)
 	return nil
+}
+
+func (d *auditDesk) PreserveAudit(ctx context.Context, e protocol.Event) protocol.AuditWriteResult {
+	if err := d.RecordAudit(ctx, e); err != nil {
+		return protocol.AuditWriteResult{Outcome: protocol.AuditUnpreserved, EventID: e.ID, Diagnostic: err.Error()}
+	}
+	return protocol.AuditWriteResult{Outcome: protocol.AuditArchived, EventID: e.ID}
 }
 
 func (d *auditDesk) auditEvents() []protocol.Event {

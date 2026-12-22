@@ -4,7 +4,8 @@ package connector
 // rejection, routing decision, reply segment, attachment transfer, card
 // version and reaction records the known facts — entry, identified actor,
 // correlated request/message/platform receipt, outcome and bounded redacted
-// cause — through the Server's optional protocol.AuditRecorder. Records land
+// cause — through the Server's protocol.AuditPreserver (PreserveAudit):
+// audit is a required dependency, not an optional hookup. Records land
 // in the #636 event archive; an event whose project/issue was not
 // established keeps only what was observed, never a guessed route. The audit
 // is evidence only and never triggers or repeats an external operation.
@@ -133,24 +134,61 @@ func cardVersion(card any) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-// audit emits one channel fact and reports a persistence failure as one
-// bounded redacted line; recording is best-effort and never blocks or
-// repeats the verified channel action.
+// audit emits one channel fact through the Desk's audit capability. The
+// write never depends on a request lifetime (the context is detached),
+// and every non-archived outcome — a preserved-pending gap or a total
+// loss — is surfaced as one bounded redacted diagnostic line. Recording
+// never blocks or repeats the verified channel action.
 func (h *feishuHub) audit(f auditFact) {
-	if h == nil || h.eng == nil || h.eng.desk == nil {
-		return
-	}
-	rec, ok := h.eng.desk.(protocol.AuditRecorder)
-	if !ok {
+	if h == nil || h.eng == nil {
 		return
 	}
 	now := time.Now()
 	if h.eng.st != nil && h.eng.st.now != nil {
 		now = h.eng.st.now()
 	}
-	ev := f.event(now)
-	if err := rec.RecordAudit(context.Background(), ev); err != nil && h.logf != nil {
-		h.logf("intake: 渠道审计归档未确认: %s", errMessage(err, h.secrets))
+	preserveAudit(context.Background(), h.eng.auditPreserver(), f.event(now),
+		h.eng.secrets, h.eng.logf, "渠道审计")
+}
+
+// preserveAudit persists one audit fact through the required
+// protocol.AuditPreserver. It reports archived, preserved_pending (the fact
+// is durably held for replay once the archive is writable again) or
+// unpreserved, and every non-archived outcome is surfaced as one bounded,
+// redacted diagnostic line so a gap is observable instead of silent. The
+// context is detached before the write: a canceled request, a lost response
+// or a shutdown can never silently drop the fact, and only the audit record
+// itself is ever written — never an external action.
+func preserveAudit(ctx context.Context, preserver protocol.AuditPreserver, e protocol.Event, secrets []string, logf func(string, ...any), label string) {
+	note := func(format string, args ...any) {
+		if logf != nil {
+			logf("intake: "+label+" "+format, args...)
+		}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx = context.WithoutCancel(ctx)
+	if preserver == nil {
+		note("审计入口未接入，事实未留证 (event %s)", clipRunes(redact(e.ID, secrets), 16))
+		return
+	}
+	res := preserver.PreserveAudit(ctx, e)
+	id := redact(res.EventID, secrets)
+	if id == "" {
+		id = redact(e.ID, secrets)
+	}
+	diag := redact(res.Diagnostic, secrets)
+	if diag == "" {
+		diag = "未提供诊断"
+	}
+	switch res.Outcome {
+	case protocol.AuditArchived:
+		return
+	case protocol.AuditPreservedPending:
+		note("归档未确认，事实已保全待补 (event %s): %s", clipRunes(id, 16), diag)
+	default:
+		note("审计未落盘且未保全 (event %s): %s", clipRunes(id, 16), diag)
 	}
 }
 
