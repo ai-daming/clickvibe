@@ -107,9 +107,11 @@ func (s *Server) tick(ctx context.Context, key string, runner runnerIdentity) er
 	job := l.Job
 	s.leases.Unlock()
 
-	lock := s.pl(job.Project.Name)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := s.lockIssue(ctx, job.Project.Name, job.Issue.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	s.leases.Lock()
 	l = s.active[key]
@@ -172,7 +174,7 @@ func (s *Server) tick(ctx context.Context, key string, runner runnerIdentity) er
 
 	s.leases.Lock()
 	defer s.leases.Unlock()
-	// The project lock prevents a claim, revocation or decision from
+	// The issue lock prevents a claim, revocation or decision from
 	// changing ownership between the check and this write.
 	if err := ctx.Err(); err != nil {
 		return err
@@ -186,7 +188,8 @@ func (s *Server) tick(ctx context.Context, key string, runner runnerIdentity) er
 }
 
 // expiredLeases is an issue-to-claim index for a single project scan.
-// The caller holds the project lock, so these leases cannot re-acquire
+// It is only a snapshot: claim admission re-checks each lease under the
+// issue's keyed lock, so a lease may legitimately renew or disappear
 // while the scan decides which tier to consider.
 func (s *Server) expiredLeases(project string) map[string]string {
 	s.leases.Lock()
@@ -212,23 +215,38 @@ func (s *Server) dropLease(key string) error {
 
 // A host's open-issue listing can omit closed issues and issues that
 // lost the required label. Check retained claims directly before relying
-// on the list. A failed host read is no evidence of ineligibility.
+// on the list. A failed host read is no evidence of ineligibility. Each
+// candidate takes its own keyed issue lock, nonblockingly: a busy issue
+// is left to its holder, and the decision is reloaded under the lock so
+// a concurrent renewal or revocation decides first.
 func (s *Server) cleanIneligibleLeases(ctx context.Context, pr p.Project, records map[string]decision, expired map[string]string) error {
 	var failures error
 	for id, key := range expired {
-		d := records[decisionRef(id)]
+		unlock, ok := s.tryLockIssue(ctx, pr.Name, id)
+		if !ok {
+			continue
+		}
+		d, err := readDecision(ctx, pr, id)
+		if err != nil {
+			unlock()
+			failures = errors.Join(failures, err)
+			continue
+		}
 		if d.Hold != "paused" && d.Hold != "cancelled" && d.Hold != "closed" {
 			fresh, err := s.hosts[pr.Name].Get(ctx, id)
 			if !errors.Is(err, p.ErrIssueNotFound) && (err != nil || fresh.ID != id || admits(pr, fresh)) {
 				failures = errors.Join(failures, err)
+				unlock()
 				continue
 			}
 		}
 		if err := s.dropLease(key); err != nil {
 			failures = errors.Join(failures, err)
+			unlock()
 			continue
 		}
 		delete(expired, id)
+		unlock()
 	}
 	return failures
 }

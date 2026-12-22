@@ -668,7 +668,7 @@ func (s *Server) Create(ctx context.Context, name, title, body, id string) (p.Is
 }
 
 // resolvePending resolves one pending delivery and emits the approval
-// receipt it completed. Caller holds the project lock.
+// receipt it completed. Caller holds the issue's keyed lock.
 func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d *decision, failures *error) {
 	if d.Hold == "paused" || d.Hold == "cancelled" {
 		// A human-held record never auto-recovers — not even a pending
@@ -720,7 +720,9 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 }
 
 // admit creates the lease, the archive origin routing and the active
-// entry for one handed-out job. The caller holds the project lock.
+// entry for one handed-out job. Caller holds the issue's keyed lock; the
+// lease table's own lock serializes competing admissions of the same
+// issue, and a live lease for it is refused with ErrStale.
 func (s *Server) admit(ctx context.Context, j p.Job) error {
 	name, id := j.Project.Name, j.Issue.ID
 	s.clearIssueEnd(name, id)
