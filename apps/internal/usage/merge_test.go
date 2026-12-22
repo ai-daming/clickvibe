@@ -118,6 +118,17 @@ func TestStateReportedTrueZeroMissing(t *testing.T) {
 	if got := missing.State(); got != StateMissing {
 		t.Fatalf("a failed request without any usage record = missing, got %q", got)
 	}
+	// A usage object that reports no token item — the "usage":{} shape API
+	// error lines carry, or one with only unprojected keys — ran but proved
+	// nothing about tokens: missing, never a true zero (#645 review blocker).
+	emptyUsage := Fact{RawUsage: raw(t, `{}`)}
+	if got := emptyUsage.State(); got != StateMissing {
+		t.Fatalf("an empty usage object = missing, got %q", got)
+	}
+	unknownKeys := Fact{RawUsage: raw(t, `{"total_cost_usd":0.02}`)}
+	if got := unknownKeys.State(); got != StateMissing {
+		t.Fatalf("a usage object with no token item = missing, got %q", got)
+	}
 	if MissingReports([]Fact{reported, trueZero, missing}) != 1 {
 		t.Fatal("only the missing fact counts as a missing report")
 	}

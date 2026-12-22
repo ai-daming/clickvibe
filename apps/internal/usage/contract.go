@@ -134,8 +134,9 @@ type State string
 const (
 	// StateReported: at least one usage item was reported.
 	StateReported State = "reported"
-	// StateTrueZero: a usage record was reported and every known token
-	// item is an explicit zero — a real zero, never reinterpreted.
+	// StateTrueZero: a usage record was reported with at least one known
+	// token item and every known token item is an explicit zero — a real
+	// zero, never reinterpreted.
 	StateTrueZero State = "true-zero"
 	// StateMissing: the request ran but no verifiable usage record was
 	// reported. It counts as a missing report, never as zero.
@@ -155,14 +156,17 @@ func (f Fact) State() State {
 		}
 		hasKnownZero = true
 	}
-	if len(f.RawUsage) > 0 {
-		// A raw usage object was reported; typed projections beyond the
-		// items above stay out of the zero test, but the record exists.
-		return StateTrueZero
-	}
 	if hasKnownZero {
+		// At least one token item was reported as an explicit zero and
+		// none reported a value: a real zero, never reinterpreted.
 		return StateTrueZero
 	}
+	// A raw usage object alone is not a zero. An empty object or one
+	// carrying none of the four token items (an API-error line's
+	// "usage":{} is the common shape) reports nothing verifiable about
+	// tokens — the record ran but its usage stays unknown, so it counts
+	// as a missing report. The raw bytes stay verbatim on the fact for
+	// drill-down; the classification just refuses to call it a zero.
 	return StateMissing
 }
 

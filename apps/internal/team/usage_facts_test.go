@@ -283,3 +283,34 @@ func TestUsageFactsIncompleteCodexIsMissingNotZero(t *testing.T) {
 		t.Fatalf("fact = %+v", facts[0])
 	}
 }
+
+// The claude failure shape the review blocker named, exercised through the
+// real Team writer path: an assistant line whose usage is the empty object
+// the API error lines carry must classify as a MISSING report, never a true
+// zero (未知≠真零). The raw object stays verbatim for drill-down; only the
+// classification changes, via the shared Fact.State.
+func TestUsageFactsClaudeEmptyUsageIsMissingNotZero(t *testing.T) {
+	fixture := strings.Join([]string{
+		`{"type":"assistant","message":{"id":"msg_e1","type":"message","role":"assistant","model":"glm-test","content":[],"stop_reason":"error","usage":{}},"uuid":"e1","timestamp":"2026-12-22T00:00:01Z","sessionId":"sess-e","version":"2.1.222"}`,
+	}, "\n") + "\n"
+	state := t.TempDir()
+	nativeWriteFile(t, state, "projects/a/err.jsonl", []byte(fixture))
+	spool := t.TempDir()
+	if _, err := spoolNativeCapture(spool, planNativeCapture([]string{"claude", "-p"}, state), nil); err != nil {
+		t.Fatal(err)
+	}
+	facts, counts, _ := requireFact(t, spool)
+	if len(facts) != 1 || counts.Requests != 1 || counts.Missing != 1 || counts.TrueZero != 0 || counts.Reported != 0 {
+		t.Fatalf("facts = %+v counts = %+v", facts, counts)
+	}
+	f := facts[0]
+	if f.State() != usage.StateMissing {
+		t.Fatalf("empty usage object must classify as missing, got %s (%+v)", f.State(), f)
+	}
+	if f.InputTokens != nil || f.OutputTokens != nil || f.CacheReadTokens != nil || f.CacheWriteTokens != nil {
+		t.Fatalf("no token item may be projected from an empty usage: %+v", f)
+	}
+	if len(f.RawUsage) == 0 {
+		t.Fatalf("the original usage bytes must stay verbatim for drill-down: %+v", f)
+	}
+}

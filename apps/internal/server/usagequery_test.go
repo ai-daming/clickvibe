@@ -212,6 +212,15 @@ func TestUsageQueryTimezoneDayBucketing(t *testing.T) {
 	if len(cst.Rows) != 1 || cst.Rows[0].Date != "2026-03-02" {
 		t.Fatalf("+08:00 bucket: %+v", cst.Rows)
 	}
+	// The drill-down details must bucket in the SAME query timezone as the
+	// aggregate rows: a request sitting across midnight shifts day together
+	// with its row, so detail and aggregate can never disagree (#645).
+	if len(utc.Details) != 1 || utc.Details[0].Date != utc.Rows[0].Date {
+		t.Fatalf("utc detail/aggregate day mismatch: %+v vs %+v", utc.Details, utc.Rows)
+	}
+	if len(cst.Details) != 1 || cst.Details[0].Date != cst.Rows[0].Date {
+		t.Fatalf("+08:00 detail/aggregate day mismatch: %+v vs %+v", cst.Details, cst.Rows)
+	}
 }
 
 func TestUsageQueryUnknownTimestampStaysUnknown(t *testing.T) {
