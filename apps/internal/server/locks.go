@@ -514,8 +514,11 @@ func (s *Server) lockRequest(ctx context.Context, project, request string) (func
 }
 
 // lockIssueMerge adds the project-wide delivery/merge guard to an issue
-// lock for entry points that must keep the merge lane and target branch
-// serialized across issues of one project.
+// lock. No delivery entry point holds it across a whole delivery anymore
+// (#769): Finish carries only lockIssue, and the merge guard is taken by
+// the lane-touching primitives themselves (parkCandidate, parkDelivery,
+// land — withMergeGuard). The form stays for tests of the guard's own
+// contract.
 func (s *Server) lockIssueMerge(ctx context.Context, project, issue string) (func(), error) {
 	return s.lockKey(ctx, lockKey{project: project, kind: lockKindIssue, id: issue}, true)
 }
