@@ -133,6 +133,12 @@ var transientPatterns = regexp.MustCompile(`(?i)` + strings.Join([]string{
 	// git (libcurl) and curl network wording.
 	`could not resolve host`, `failed to connect`,
 	`ssl connect error`, `empty reply from server`,
+	// git (libcurl-gnutls) transient TLS handshake and disconnect wording,
+	// as Ubuntu's production git prints it during network jitter. Only the
+	// concrete disconnect wording waits: a GnuTLS line carrying a
+	// certificate or credential refusal is judged by that refusal first.
+	`gnutls, handshake failed`, `gnutls recv error`,
+	`tls connection was non-properly terminated`,
 	// Generic timing out.
 	`timed? ?out`,
 }, "|"))

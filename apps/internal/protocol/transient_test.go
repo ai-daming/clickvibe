@@ -88,6 +88,11 @@ func TestTransientWording(t *testing.T) {
 		{"fatal: unable to access 'https://github.com/acme/demo.git/': Failed to connect to github.com port 443: Connection refused", true},
 		{"fatal: unable to access 'https://github.com/acme/demo.git/': OpenSSL SSL_read: Connection was reset, errno 54", true},
 		{"fatal: unable to access 'https://github.com/acme/demo.git/': The requested URL returned error: 429", true},
+		// Ubuntu's production git links libcurl-gnutls; its transient TLS
+		// handshake and disconnect wording rides the same "unable to
+		// access" frame as every other git network failure.
+		{"merge: github fetch base: fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': GnuTLS, handshake failed: The TLS connection was non-properly terminated.", true},
+		{"fatal: unable to access 'https://github.com/acme/demo.git/': GnuTLS recv error (-54): Error in the pull function.", true},
 		// curl's own network-failure lines: connect, SSL and empty-reply
 		// errors are transient; a curl line that carries a URL-returned
 		// HTTP status is judged by that status instead.
@@ -171,6 +176,12 @@ func TestTransientWording(t *testing.T) {
 		{"error: permission denied (publickey)", false},
 		{"Config error: unknown field models.lead in runner.json", false},
 		{"fatal: not a git repository", false},
+		// GnuTLS wordings that carry a deterministic refusal stay permanent:
+		// an untrusted-certificate failure and an auth refusal named in the
+		// same text never wait, whatever network wording surrounds them.
+		{"fatal: unable to access 'https://github.com/acme/demo.git/': server certificate verification failed. CAfile: /etc/ssl/certs/ca-certificates.crt CRLfile: none", false},
+		{"fatal: unable to access 'https://github.com/acme/demo.git/': GnuTLS, handshake failed: The requested URL returned error: 401 (bad credentials)", false},
+		{"fatal: unable to access 'https://github.com/acme/demo.git/': GnuTLS recv error (-110): The TLS connection was non-properly terminated (permission denied)", false},
 		// The EPERM permission refusal (errno "Operation not permitted") is a
 		// deterministic refusal, never a wait. The trap: the `timeout` command
 		// prefixes its own stderr with the generic word "timeout", so the EPERM
