@@ -106,6 +106,8 @@ func New(desk protocol.Desk, cfg Config) (*Handler, error) {
 	mux.HandleFunc("GET /api/conversations", h.api(h.conversations))
 	mux.HandleFunc("GET /api/conversations/{id}", h.api(h.conversation))
 	mux.HandleFunc("GET /api/conversations/{id}/materials/{mid}", h.api(h.material))
+	mux.HandleFunc("GET /api/conversations/{id}/archive", h.api(h.archiveRecords))
+	mux.HandleFunc("GET /api/conversations/{id}/archive/attachments/{ref}", h.api(h.archiveAttachment))
 	mux.HandleFunc("POST /api/conversations/talk", h.api(h.talk))
 	mux.HandleFunc("POST /api/conversations/confirm", h.api(h.confirm))
 	mux.HandleFunc("POST /api/conversations/start", h.api(h.start))

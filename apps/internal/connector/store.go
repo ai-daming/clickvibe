@@ -186,6 +186,51 @@ type conversation struct {
 	Archived     []byte    `json:"archived,omitempty"`
 	ArchivedAt   time.Time `json:"archived_at,omitzero"`
 	ArchivedRefs []string  `json:"archived_refs,omitempty"`
+	// Private intake archive (#641): every message, draft version,
+	// confirmation/refusal, Issue binding and original attachment of this
+	// conversation is queued in ArchiveOutbox and confirmed into the
+	// Server's permanent private archive. ArchiveToken is the persisted
+	// capability the Server resolves back to this original conversation,
+	// including after a restart. ArchiveIdentity freezes the original
+	// visibility scope at first capture so a later routing field change can
+	// never move existing records to another scope. ArchiveReconciled
+	// records that pre-existing state has been backfilled; ArchiveNextSeq
+	// and ArchiveNextMsg allocate stable archive order blocks and message
+	// IDs. None of these fields grant access to any other conversation.
+	ArchiveToken      string                `json:"archive_token,omitempty"`
+	ArchiveIdentity   *protocol.IntakeScope `json:"archive_identity,omitempty"`
+	ArchiveReconciled bool                  `json:"archive_reconciled,omitempty"`
+	ArchiveNextSeq    int64                 `json:"archive_next_seq,omitempty"`
+	ArchiveNextMsg    int64                 `json:"archive_next_msg,omitempty"`
+	ArchiveOutbox     []archiveFact         `json:"archive_outbox,omitempty"`
+}
+
+// archiveFact is one pending private-archive write in a conversation's
+// durable outbox. It is persisted before any destructive trim, eviction,
+// compression or material reclamation and resent idempotently after a
+// restart until the Server confirms it. Attachment facts may carry either
+// local original bytes to upload (MaterialID) or an honest Missing reason.
+type archiveFact struct {
+	Key         string                   `json:"key"`
+	Kind        string                   `json:"kind"`
+	Seq         int64                    `json:"seq"`
+	Time        string                   `json:"time,omitempty"`
+	Missing     string                   `json:"missing,omitempty"`
+	Message     *protocol.IntakeMessage  `json:"message,omitempty"`
+	Draft       *protocol.IntakeDraft    `json:"draft,omitempty"`
+	Decision    *protocol.IntakeDecision `json:"decision,omitempty"`
+	MaterialID  string                   `json:"material_id,omitempty"`
+	Name        string                   `json:"name,omitempty"`
+	ContentType string                   `json:"content_type,omitempty"`
+	Size        int64                    `json:"size,omitempty"`
+}
+
+// archiveTombstone keeps the original visibility identity (and durable
+// archive token) of an evicted conversation so its private archive stays
+// attributable to the same owner and never becomes unreachable or public.
+type archiveTombstone struct {
+	Token string               `json:"token,omitempty"`
+	Scope protocol.IntakeScope `json:"scope"`
 }
 
 // state is the whole persisted intake state. One JSON file, atomic rename.
@@ -200,6 +245,10 @@ type state struct {
 	// the first persisted confirmation that no valid reference remains.
 	Materials map[string]materialRecord `json:"materials,omitempty"`
 	NextConv  int64                     `json:"next_conv"`
+	// ArchiveTombstones remembers evicted conversations' original scope and
+	// archive token; it is provenance and durability only, never a widening
+	// of visibility.
+	ArchiveTombstones map[string]archiveTombstone `json:"archive_tombstones,omitempty"`
 }
 
 type createRecord struct {
@@ -261,6 +310,11 @@ type store struct {
 	// failure path is testable.
 	committedClears map[string]time.Time
 	removeFile      func(string) error
+	// archiveRequired is set by the Engine when the desk provides the #641
+	// private archive. It makes startup defer destructive maintenance until
+	// legacy facts are archived and blocks compression/eviction of facts
+	// that are still pending archival.
+	archiveRequired bool
 }
 
 func storeTempNote(note string) {
@@ -278,12 +332,17 @@ func (s *store) sweepTemp() int {
 }
 
 func newStore(dataDir string) (*store, error) {
-	s := &store{now: time.Now, st: state{
-		Convs:     map[string]*conversation{},
-		Feishu:    map[string]string{},
-		Creates:   map[string]createRecord{},
-		Events:    map[string]eventRecord{},
-		Materials: map[string]materialRecord{},
+	return newStoreMode(dataDir, false)
+}
+
+func newStoreMode(dataDir string, archiveRequired bool) (*store, error) {
+	s := &store{now: time.Now, archiveRequired: archiveRequired, st: state{
+		Convs:             map[string]*conversation{},
+		Feishu:            map[string]string{},
+		Creates:           map[string]createRecord{},
+		Events:            map[string]eventRecord{},
+		Materials:         map[string]materialRecord{},
+		ArchiveTombstones: map[string]archiveTombstone{},
 	}}
 	if dataDir == "" {
 		return s, nil
@@ -325,6 +384,14 @@ func newStore(dataDir string) (*store, error) {
 			}
 		}
 		s.st = loaded
+		if s.st.ArchiveTombstones == nil {
+			s.st.ArchiveTombstones = map[string]archiveTombstone{}
+		}
+		for _, c := range s.st.Convs {
+			if !archiveRequired {
+				c.ArchiveReconciled = true
+			}
+		}
 		if s.st.Materials == nil {
 			// Old format: admit only the real materials the old messages
 			// reference through an internal Ref matching their id. Unknown
@@ -354,10 +421,23 @@ func newStore(dataDir string) (*store, error) {
 	}
 	// removeFile stays nil: production deletion goes through the scoped
 	// materials root. Tests may inject their own and restore nil.
-	// Archive idle unarchived conversations loaded from an older format,
-	// then verify every archive's payload against its reference index. A
-	// verification failure only pauses material deletion below; loading,
-	// routing and normal saves continue for every other conversation.
+	// When the private archive is wired, startup defers compression and
+	// attachment reclamation until the Engine has persisted the durable
+	// archive outbox and confirmed the legacy facts into the Server's
+	// permanent archive. Store-only callers keep the historical maintenance.
+	if !archiveRequired {
+		s.startupMaintenance()
+	}
+	return s, nil
+}
+
+// startupMaintenance runs the destructive startup sweep after legacy facts
+// are archived (or for store-only callers). Archive idle unarchived
+// conversations loaded from an older format, then verify every archive's
+// payload against its reference index. A verification failure only pauses
+// material deletion; loading, routing and normal saves continue for every
+// other conversation.
+func (s *store) startupMaintenance() {
 	if s.path != "" {
 		s.sweepArchive(s.queueWaiting())
 	}
@@ -376,7 +456,6 @@ func newStore(dataDir string) (*store, error) {
 			s.markClearsCommitted()
 		}
 	}
-	return s, nil
 }
 
 // save persists the state atomically; callers hold the lock. Every save
@@ -473,14 +552,15 @@ func (s *store) newConversation(kind, user, project, chat string) *conversation 
 	s.st.NextConv++
 	id := "c" + strconv.FormatInt(s.st.NextConv, 10)
 	conv := &conversation{
-		ID:          id,
-		Kind:        kind,
-		User:        user,
-		Project:     project,
-		Chat:        chat,
-		Confirms:    map[int]confirmRecord{},
-		NextVersion: 1,
-		UpdatedAt:   s.now(),
+		ID:                id,
+		Kind:              kind,
+		User:              user,
+		Project:           project,
+		Chat:              chat,
+		Confirms:          map[int]confirmRecord{},
+		NextVersion:       1,
+		UpdatedAt:         s.now(),
+		ArchiveReconciled: true,
 	}
 	if kind == "feishu" {
 		// Start the delivery ledger immediately, so the window before the
@@ -517,7 +597,9 @@ func (s *store) evict() {
 	}
 	eligible := func(c *conversation) bool {
 		return !c.busy && c.IssueID == "" && c.Pending == nil && c.Archived == nil &&
-			len(c.Confirms) == 0 && !waiting[c.ID] && !failedSeal[c.ID] &&
+			len(c.Confirms) == 0 && len(c.ArchiveOutbox) == 0 &&
+			(!s.archiveRequired || c.ArchiveReconciled) &&
+			!waiting[c.ID] && !failedSeal[c.ID] &&
 			!c.UpdatedAt.IsZero()
 	}
 	count := 0
@@ -556,6 +638,30 @@ func (s *store) evict() {
 
 func (s *store) dropConv(id string) {
 	c := s.st.Convs[id]
+	if c != nil {
+		// Never evict a conversation whose original facts are still waiting
+		// for archive confirmation; the outbox survives a restart and is
+		// retried before any later eviction round.
+		if len(c.ArchiveOutbox) > 0 {
+			return
+		}
+		if s.archiveRequired && !c.ArchiveReconciled && (len(c.Messages) > 0 || len(c.Drafts) > 0 || len(c.Confirms) > 0 || c.Pending != nil || c.Archived != nil) {
+			return
+		}
+		// Preserve the original visibility identity and archive capability
+		// of an evicted conversation; later evidence resends and owner
+		// archive reads still resolve to the same private conversation.
+		if c.ArchiveToken != "" || c.ArchiveIdentity != nil {
+			scope := archiveScopeOf(c)
+			if c.ArchiveIdentity != nil {
+				scope = *c.ArchiveIdentity
+			}
+			if s.st.ArchiveTombstones == nil {
+				s.st.ArchiveTombstones = map[string]archiveTombstone{}
+			}
+			s.st.ArchiveTombstones[id] = archiveTombstone{Token: c.ArchiveToken, Scope: scope}
+		}
+	}
 	delete(s.st.Convs, id)
 	if c != nil && c.Chat != "" {
 		// Only clear the Feishu index when it points at the conv being
@@ -624,6 +730,11 @@ func (s *store) materialRefs() map[string]bool {
 		}
 		for _, id := range c.ArchivedRefs {
 			refs[id] = true
+		}
+		for _, f := range c.ArchiveOutbox {
+			if f.MaterialID != "" {
+				refs[f.MaterialID] = true
+			}
 		}
 	}
 	return refs

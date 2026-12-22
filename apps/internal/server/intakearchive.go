@@ -108,7 +108,10 @@ func (s *Server) ArchiveIntake(ctx context.Context, r p.IntakeRecord) error {
 	if err := r.Validate(); err != nil {
 		return err
 	}
-	if r.Kind == p.IntakeKindAttachment {
+	// Attachment references are minted only by the byte store; a gap marker
+	// (Kind attachment with no payload and a Missing reason) is allowed so a
+	// missing original can be recorded honestly without inventing bytes.
+	if r.Kind == p.IntakeKindAttachment && r.Attachment != nil {
 		return p.ErrIntakeRecord
 	}
 	if err := ctx.Err(); err != nil {
