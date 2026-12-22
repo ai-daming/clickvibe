@@ -22,7 +22,7 @@
 
   var STAGE_NAMES = { wait: '排队等待', verify: '验证中', checks: '检查中', publish: '发布中' };
   var WAIT_KIND_NAMES = { checks: '托管 CI 检查', merge: '合入', publish: '发布',
-    review: '审查', remote: '远端读取', claim: '领取', queue: '合并队列', model: '模型服务' };
+    review: '审查', close: '关闭工单', remote: '远端读取', claim: '领取', queue: '合并队列', model: '模型服务' };
   var INTAKE_NAMES = { disabled: '未启用', unknown: '未知', ok: '正常', error: '异常' };
   var FEISHU_NAMES = { disabled: '未启用', webhook: 'Webhook', connecting: '长连接建立中',
     connected: '长连接已连接', disconnected: '长连接已断开' };

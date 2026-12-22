@@ -325,6 +325,7 @@ test('合并队列等待：外部故障自动重试展示原阶段、步骤、�
     { kind: 'merge', fault: true, stage: 'publish', label: '合入' },
     { kind: 'checks', fault: true, stage: 'checks', label: '托管 CI 检查' },
     { kind: 'model', fault: false, stage: 'verify', label: '模型服务' },
+    { kind: 'close', fault: true, stage: 'publish', label: '关闭工单' },
   ];
   for (const c of cases) {
     const d = JSON.parse(JSON.stringify(SAMPLE));
@@ -369,12 +370,15 @@ test('可选 wait 合法边界：缺省/空 reason、RFC3339 小数秒与偏移�
   for (const wait of [
     { kind: 'checks', fault: false, count: 1, next: '2026-12-22T09:50:03.123456789Z' },
     { kind: 'publish', fault: true, count: 6, next: '2026-12-22T09:50:03+08:00', reason: '' },
+    { kind: 'close', fault: true, count: 2, next: '2026-12-22T09:50:03.500Z', reason: 'gh: 关闭回执待核对' },
   ]) {
     const d = JSON.parse(JSON.stringify(SAMPLE));
     d.projects[0].queue = [{ issue: '14', stage: 'publish', drifts: 0, wait }];
     const s = await openStatus(d);
     const t = textOf(s.doc.registry['status-body']);
-    assert.ok(t.includes('#14') && !t.includes('原因：'), 'empty reason must be omitted: ' + t);
+    assert.ok(t.includes('#14'), 'queue entry missing: ' + t);
+    if (!wait.reason) assert.ok(!t.includes('原因：'), 'empty reason must be omitted: ' + t);
+    if (wait.reason) assert.ok(t.includes('原因：' + wait.reason), 'reason missing: ' + t);
     assert.strictEqual(s.doc.registry['status-banner'].className, 'banner empty');
   }
 });
