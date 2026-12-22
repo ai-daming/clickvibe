@@ -117,7 +117,7 @@ func QueueVerify(ctx context.Context, job protocol.Job, models protocol.Models, 
 	// the same check phase a team round uses, and the checkout must still be
 	// clean afterwards: a check that tampers with the tree fails the job
 	// exactly like a team round's guard.
-	if err := t.checks(ctx, wt); err != nil {
+	if err := t.checks(ctx, wt, "queue-verify"); err != nil {
 		return protocol.Result{}, err
 	}
 	if err := t.verifyCandidate(wt, synth); err != nil {
