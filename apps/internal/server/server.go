@@ -40,7 +40,7 @@ type lease struct {
 }
 type projectLock struct {
 	sync.Mutex
-	enrolledAt time.Time
+	enrollmentTime atomic.Pointer[time.Time] // immutable once published to readers
 }
 
 type Server struct {
@@ -410,16 +410,6 @@ func (s *Server) release(key string, issue p.Issue, d *decision) error {
 
 // Item reads just the bound issue, including a closed one absent from List.
 func (s *Server) Item(ctx context.Context, name, id string) (p.Item, error) {
-	if s.hosts[name] == nil {
-		return p.Item{}, errors.New("unknown project or issue")
-	}
-	unlock := s.pl(name)
-	unlock.Lock()
-	defer unlock.Unlock()
-	return s.readItem(ctx, name, id)
-}
-
-func (s *Server) readItem(ctx context.Context, name, id string) (p.Item, error) {
 	h := s.hosts[name]
 	if h == nil || id == "" {
 		return p.Item{}, errors.New("unknown project or issue")
@@ -435,7 +425,7 @@ func (s *Server) readItem(ctx context.Context, name, id string) (p.Item, error) 
 	return s.item(name, issue, d), nil
 }
 func (s *Server) item(n string, i p.Issue, d decision) p.Item {
-	if d.revision == "" && historical(i, s.pl(n).enrolledAt) {
+	if d.revision == "" && historical(i, s.pl(n).enrolledAt()) {
 		d.Hold = "paused"
 		d.Detail = "接入前已存在的工单，确认交办后可恢复执行。"
 	}
@@ -468,6 +458,7 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		x.PR = pr
 		x.TargetBranch = s.projects[n].Base
 	}
+	wait := s.wait(n, i.ID)
 	switch {
 	case i.Closed:
 		x.Status = "closed"
@@ -491,9 +482,9 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		x.WaitNext = &next
 		x.Detail = waitLine(d.Wait)
 	case d.Hold != "":
-	case s.wait(n, i.ID) != "":
+	case wait != "":
 		x.Status = "blocked"
-		x.Detail = s.wait(n, i.ID)
+		x.Detail = wait
 	case !admits(s.projects[n], i):
 		x.Status = "blocked"
 	default:
@@ -535,22 +526,17 @@ func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 		if name != "" && name != n {
 			continue
 		}
-		unlock := s.pl(n)
-		unlock.Lock()
 		issues, e := s.hosts[n].List(ctx)
 		if e != nil {
-			unlock.Unlock()
 			return nil, e
 		}
 		records, e := scanDecisions(ctx, s.projects[n], "list issues")
 		if e != nil {
-			unlock.Unlock()
 			return nil, e
 		}
 		for _, i := range issues {
 			items = append(items, s.item(n, i, records[decisionRef(i.ID)]))
 		}
-		unlock.Unlock()
 	}
 	return items, nil
 }
@@ -675,13 +661,12 @@ func (s *Server) base(ctx context.Context, key string) (string, error) {
 }
 
 // issue reads the issue as the platform holds it right now, so a Team can
-// detect an edit that arrived after its claim. Same lock discipline as base.
+// detect an edit that arrived after its claim. Unlike base, it never fetches Git refs.
 func (s *Server) issue(ctx context.Context, key string) (p.Issue, error) {
-	j, unlock, err := s.locked(key)
+	j, err := s.current(key, false)
 	if err != nil {
 		return p.Issue{}, err
 	}
-	defer unlock()
 	return s.hosts[j.Project.Name].Get(ctx, j.Issue.ID)
 }
 
@@ -763,7 +748,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		return e
 	}
 	defer s.progressOnSave(pr.Name, i, &d, d.revision)
-	if _, paged := s.hosts[pr.Name].(p.IssuePager); paged && historical(i, unlock.enrolledAt) {
+	if _, paged := s.hosts[pr.Name].(p.IssuePager); paged && historical(i, unlock.enrolledAt()) {
 		d.Prior = &priorIssue{ID: i.ID, CreatedAt: i.CreatedAt}
 	}
 	if a.ExpectedStatus != "" && a.ExpectedStatus != s.item(pr.Name, i, d).Status {

@@ -327,8 +327,8 @@ func TestEnrollmentFailureAndClock(t *testing.T) {
 	s.hosts[pr.Name] = latestHost{f, nil}
 	now := time.Unix(12345, 678)
 	s.now = func() time.Time { return now }
-	if err := s.Enroll(ctx); err != nil || !s.pl(pr.Name).enrolledAt.Equal(now) {
-		t.Fatal(err, s.pl(pr.Name).enrolledAt)
+	if err := s.Enroll(ctx); err != nil || !s.pl(pr.Name).enrolledAt().Equal(now) {
+		t.Fatal(err, s.pl(pr.Name).enrolledAt())
 	}
 	if err := os.WriteFile(marker, []byte("{}"), 0600); err != nil {
 		t.Fatal(err)
