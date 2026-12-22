@@ -311,6 +311,7 @@ func (s *Server) logsPageIndexed(ctx context.Context, lq logQuery) (p.LogPage, e
 		return p.LogPage{}, logIndexErr(err)
 	}
 	gaps := s.indexDirtyGaps(lq.Project, lq.Issue)
+	gaps = append(gaps, s.auditGapLogGaps(lq.Project, lq.Issue)...)
 	page := p.LogPage{Events: make([]p.LogItem, 0, len(rows)), Coverage: protocolCoverage(cov),
 		Complete: len(gaps) == 0, Incomplete: protocolGaps(gaps)}
 	if lq.Limit > 0 && len(rows) > 0 {

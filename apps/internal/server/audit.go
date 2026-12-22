@@ -147,19 +147,13 @@ func (s *Server) prepareAudit(e p.Event) (p.Event, error) {
 	return e, nil
 }
 
-// recordAudit persists one trusted internal audit event into the
-// authoritative archive. Scoped events live in the issue's existing event
-// directory at the top level so the normal query/archive/pack lifecycle
-// covers them; unrouted events (no project/issue, or project only) live in
-// the separate auditlog root and are visible only to non-issue-scoped
-// queries — no project or issue is ever inferred for them. The caller must
-// not hold s.archive.
+// recordAudit persists one trusted internal audit event through the shared
+// durable preservation entry, so a manual or delivery fact is preserved
+// before its archive attempt and an unavailable archive can never silently
+// drop it. A non-archived outcome is reported as a bounded error. The
+// caller must not hold s.archive.
 func (s *Server) recordAudit(e p.Event) error {
-	prepared, err := s.prepareAudit(e)
-	if err != nil {
-		return err
-	}
-	return s.writeAudit(prepared)
+	return s.RecordAudit(context.Background(), e)
 }
 
 // writeAudit writes one already-canonical audit event into the
@@ -291,7 +285,14 @@ func (s *Server) auditAction(a p.Action, outcome, reason, effect string) error {
 			Effect:    effect,
 		},
 	}
-	return s.recordAudit(e)
+	res, permanent := s.preserveAudit(e)
+	if !permanent {
+		// Archived, durably preserved pending or a both-writes-failed gap:
+		// the audit result is reported through the bounded status/query
+		// gap view and never overrides the business result of the action.
+		return nil
+	}
+	return errors.New("审计未能保全: " + res.Diagnostic)
 }
 
 // Keep the human instruction even if its subsequent external effect fails.

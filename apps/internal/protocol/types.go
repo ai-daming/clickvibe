@@ -875,24 +875,31 @@ type AuditWriteResult struct {
 
 // AuditGap reports one bounded, redacted audit preservation gap. Scope is
 // derived only from the recorded project/issue; an unrouted fact stays
-// "*" and never invents a route.
+// "*" and never invents a route. PreservedAt names when a durable copy was
+// kept; At names when an unpreserved failure was observed.
 type AuditGap struct {
 	Scope       string `json:"scope"`
 	EventID     string `json:"event_id,omitempty"`
 	PreservedAt string `json:"preserved_at,omitempty"`
+	At          string `json:"at,omitempty"`
 	Reason      string `json:"reason"`
 }
 
 // AuditPreservationStatus is the bounded public view of audit facts held
 // for supplement. Pending is the total count; Gaps lists at most a fixed
-// bounded window and Truncated reports that more exist. Complete is false
-// while any gap remains or the spool cannot be fully read.
+// bounded window and Truncated reports that more exist. Unpreserved and
+// LastUnpreserved carry a bounded, redacted process-lifetime signal for
+// facts whose archive and preservation writes both failed; a restart
+// cannot reconstruct that memory signal. Complete is false while any
+// pending or unpreserved gap remains or the spool cannot be fully read.
 type AuditPreservationStatus struct {
-	Pending    int        `json:"pending"`
-	Complete   bool       `json:"complete"`
-	Gaps       []AuditGap `json:"gaps,omitempty"`
-	Truncated  bool       `json:"truncated,omitempty"`
-	Diagnostic string     `json:"diagnostic,omitempty"`
+	Pending         int        `json:"pending"`
+	Complete        bool       `json:"complete"`
+	Gaps            []AuditGap `json:"gaps,omitempty"`
+	Truncated       bool       `json:"truncated,omitempty"`
+	Unpreserved     int        `json:"unpreserved,omitempty"`
+	LastUnpreserved *AuditGap  `json:"last_unpreserved,omitempty"`
+	Diagnostic      string     `json:"diagnostic,omitempty"`
 }
 
 // AuditPreserver is the optional Desk capability that reports the three
