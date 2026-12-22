@@ -124,6 +124,14 @@ type operation struct {
 	// produced this handoff. It is never model input: every batch item and
 	// outcome note the Lead sees traces back to exactly this request.
 	assignID string `json:"-"`
+	// A formal review record is accepted only once the Server confirms it
+	// (or its authoritative history already holds the exact record). recorded
+	// carries that confirmed record; recordErr marks an unconfirmed write
+	// whose gap was already exposed; recordGap marks an earlier unconfirmed
+	// record that blocks this handoff. None of these are model input.
+	recorded  *protocol.Review `json:"-"`
+	recordErr error            `json:"-"`
+	recordGap error            `json:"-"`
 }
 
 type member struct {
@@ -209,31 +217,33 @@ type team struct {
 	approvalRec *protocol.Review // the approving round's full record
 	passed      *roundBinding    // the round the configured checks last passed on
 
-	mu         sync.Mutex
-	recMu      sync.Mutex // serializes one conclusion's build→persist→track across reviewer sessions
-	members    map[string]*member
-	revOrder   []string // reviewer member ids in invitation order
-	inbox      map[string][]msg
-	busy       map[string]bool // member currently inside a model session
-	spec       string          // applicable plan, bound to the current issue version
-	priorSpec  string          // plan recorded for an older issue version: context only
-	wts        []string
-	res        map[string]*workResult
-	cachePath  string         // managed build cache from the run context; empty keeps the team-local fallback
-	cacheMu    sync.Mutex     // guards the cache resolution and the lease against concurrent memberEnv calls
-	cacheLease *gocache.Lease // shared lease on the managed Go build cache, held for the team's lifetime
-	cacheIssue string         // redacted reason the managed cache was refused, "" while it serves
-	order      []string
-	seen       map[string]string // digested user comment ID -> text (Lead goroutine only)
-	adopted    []workResult      // integrated worker contributions, provenance kept
-	lastReview string            // most recent reviewer decision, shown on rework reviews
-	rounds     []protocol.Review // the issue's recorded review history, oldest first
-	unrecorded bool              // a conclusion this claim made failed to reach the Server
-	evSeq      int
-	logErr     error
-	originalMu sync.Mutex
-	originals  map[string]bool // digests of beyond-limit model originals this team already spooled
-	launch     LaunchJournal   // per-CLI-launch journal; attached to every run, capture has no switch (#705)
+	mu            sync.Mutex
+	recMu         sync.Mutex // serializes one conclusion's build→persist→track across reviewer sessions
+	members       map[string]*member
+	revOrder      []string // reviewer member ids in invitation order
+	inbox         map[string][]msg
+	busy          map[string]bool // member currently inside a model session
+	spec          string          // applicable plan, bound to the current issue version
+	priorSpec     string          // plan recorded for an older issue version: context only
+	wts           []string
+	res           map[string]*workResult
+	cachePath     string         // managed build cache from the run context; empty keeps the team-local fallback
+	cacheMu       sync.Mutex     // guards the cache resolution and the lease against concurrent memberEnv calls
+	cacheLease    *gocache.Lease // shared lease on the managed Go build cache, held for the team's lifetime
+	cacheIssue    string         // redacted reason the managed cache was refused, "" while it serves
+	order         []string
+	seen          map[string]string // digested user comment ID -> text (Lead goroutine only)
+	adopted       []workResult      // integrated worker contributions, provenance kept
+	lastReview    string            // most recent reviewer decision, shown on rework reviews
+	rounds        []protocol.Review // the issue's recorded review history, oldest first
+	unrecorded    bool              // a conclusion this claim made failed to reach the Server
+	pendingReview *protocol.Review  // formal record whose persistence was not confirmed on this claim
+	pendingErr    error             // last bounded cause for the pending record
+	evSeq         int
+	logErr        error
+	originalMu    sync.Mutex
+	originals     map[string]bool // digests of beyond-limit model originals this team already spooled
+	launch        LaunchJournal   // per-CLI-launch journal; attached to every run, capture has no switch (#705)
 
 	wctx   context.Context
 	cancel context.CancelFunc
@@ -2258,6 +2268,7 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		}
 		cctx, cancel := context.WithTimeout(ctx, timeout)
 		session := newSession(cctx, t, m, reply)
+		session.cand = cand
 		session.attempt = i + 1
 		session.initial = append([]msg(nil), inbox...) // received-logged at actual CLI start
 		// The tick snapshot samples this live round under mu, and the size of
