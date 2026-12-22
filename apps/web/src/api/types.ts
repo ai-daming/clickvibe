@@ -301,11 +301,37 @@ export interface TeamStatusView {
   snapshot?: TeamSnapshotView
 }
 
+// One bounded, redacted audit preservation gap (mirrors protocol.AuditGap).
+// Scope derives only from the recorded project/issue; an unrouted fact stays
+// "*" and never invents a route. preserved_at names a durable copy; at names
+// an unpreserved failure observation.
+export interface AuditGapView {
+  scope: string
+  event_id?: string
+  preserved_at?: string
+  at?: string
+  reason: string
+}
+
+// Bounded public view of audit facts held for supplement (mirrors
+// protocol.AuditPreservationStatus). Optional: a legacy server omits it and
+// the view keeps its existing render without the audit section.
+export interface AuditPreservationView {
+  pending: number
+  complete: boolean
+  gaps?: AuditGapView[]
+  truncated?: boolean
+  unpreserved?: number
+  last_unpreserved?: AuditGapView
+  diagnostic?: string
+}
+
 export interface StatusResponse {
   runners: RunnerStatusView[]
   teams: TeamStatusView[]
   projects: ProjectStatusView[]
   channels: { intake: ChannelStatusView; feishu: ChannelStatusView }
+  audit_preservation?: AuditPreservationView
 }
 
 export interface StorageEntryView {

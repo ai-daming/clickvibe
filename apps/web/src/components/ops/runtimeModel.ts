@@ -1,4 +1,5 @@
 import type {
+  AuditPreservationView,
   MemberSnapshotView,
   RunnerStatusView,
   StatusResponse,
@@ -120,6 +121,36 @@ function isChannel(v: unknown, states: Record<string, string>): boolean {
   return true
 }
 
+// Audit preservation contracts (issue #706 ported into the #628 runtime
+// view): the server only projects redacted, bounded facts, and every field
+// must be strictly well-typed. The top-level audit_preservation is an
+// optional extension: when a legacy server omits it the existing render is
+// kept unchanged.
+function validAuditGap(g: unknown): boolean {
+  if (!isRecord(g)) return false
+  if (typeof g.scope !== 'string' || typeof g.reason !== 'string') return false
+  if (g.event_id !== undefined && typeof g.event_id !== 'string') return false
+  if (g.preserved_at !== undefined && !isDateString(g.preserved_at)) return false
+  if (g.at !== undefined && !isDateString(g.at)) return false
+  return true
+}
+
+export function isValidAuditPreservation(a: unknown): a is AuditPreservationView {
+  if (!isRecord(a)) return false
+  if (!isCount(a.pending) || typeof a.complete !== 'boolean') return false
+  if (a.gaps !== undefined) {
+    if (!Array.isArray(a.gaps)) return false
+    for (const g of a.gaps) {
+      if (!validAuditGap(g)) return false
+    }
+  }
+  if (a.truncated !== undefined && typeof a.truncated !== 'boolean') return false
+  if (a.unpreserved !== undefined && !isCount(a.unpreserved)) return false
+  if (a.last_unpreserved !== undefined && !validAuditGap(a.last_unpreserved)) return false
+  if (a.diagnostic !== undefined && typeof a.diagnostic !== 'string') return false
+  return true
+}
+
 function validStatus(d: unknown): d is StatusResponse {
   if (!isRecord(d)) return false
   if (!Array.isArray(d.runners) || !Array.isArray(d.teams) || !Array.isArray(d.projects)) {
@@ -130,6 +161,9 @@ function validStatus(d: unknown): d is StatusResponse {
     !isChannel(d.channels.intake, INTAKE_NAMES) ||
     !isChannel(d.channels.feishu, FEISHU_NAMES)
   ) {
+    return false
+  }
+  if (d.audit_preservation !== undefined && !isValidAuditPreservation(d.audit_preservation)) {
     return false
   }
   for (const r of d.runners) {

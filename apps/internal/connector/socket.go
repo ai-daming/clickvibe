@@ -184,9 +184,6 @@ func (c SocketConfig) deliver(routes map[string]*feishuHub, ev *larkim.P2Message
 			Effect: "chat=" + chat + " root=" + root})
 		return nil
 	}
-	h.audit(auditFact{Project: h.cfg.Project, Entry: auditEntryWebhook, Outcome: auditEnqueued,
-		Actor: feishuActor(uid), RequestID: ev.EventV2Base.Header.EventID,
-		MessageID: id, Effect: "chat=" + chat + " root=" + root})
 	return nil
 }
 
