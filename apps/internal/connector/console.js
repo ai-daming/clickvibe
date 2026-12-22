@@ -34,7 +34,12 @@ var STALL_PLACEHOLDER = {
 function stallLine(it) {
   var s = it.question_id ? 'waiting' : it.status;
   if (!STALLED_STATUS[s]) return '';
-  var d = String(localDetail(it) || '').replace(/\s+/g, ' ').trim();
+  /* Server 的 waitLine 已不再内嵌时钟时间，detail 原样透出；结构化的
+     wait_next 在此显式追加，使列表卡片与依赖图（共用本函数）和详情页
+     一样能看到下次重试/复检时刻（浏览器本地时区）。 */
+  var d = String((it && it.detail) || '').replace(/\s+/g, ' ').trim();
+  var t = waitNextText(it);
+  if (t) d = (d ? d + '；' : '') + waitNextLabel(it) + '：' + t;
   if (d) return d.length > 160 ? d.slice(0, 160) + '…' : d;
   return STALL_PLACEHOLDER[s] || '';
 }
@@ -56,17 +61,12 @@ function waitNextText(it) {
   return t.toLocaleString('zh-CN', { hour12: false });
 }
 CV.waitNextText = waitNextText;
-/* detail 里的裸时间是 Server 主机时区渲染的；客户端持有结构化
-   wait_next 时，把 detail 中第一个裸时间替换为本地时区渲染，避免同一
-   行内出现两个口径。无 wait_next（旧数据）时保持 detail 原文。 */
-var BARE_TIME_RE = /\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}/;
-function localDetail(it) {
-  var d = String((it && it.detail) || '');
-  var t = waitNextText(it);
-  if (!t) return d;
-  return d.replace(BARE_TIME_RE, t);
+/* checks 等待是正常的 CI 复检，其余自动退避是故障重试；与 Server
+   waitLine 的复检/重试措辞保持一致。 */
+function waitNextLabel(it) {
+  return it && it.wait_kind === 'checks' ? '下次复检' : '下次重试';
 }
-CV.localDetail = localDetail;
+CV.waitNextLabel = waitNextLabel;
 function statusBadge(it) {
   var b = document.createElement('span');
   if (autoWait(it)) {
@@ -494,10 +494,10 @@ function updateDetails(container, it, header, technical) {
   box.appendChild(h);
   kvLine(box, '项目', it.project);
   kvLine(box, 'Issue', it.issue.id);
-  if (!it.question_id) kvLine(technical, '状态说明', localDetail(it));
+  if (!it.question_id) kvLine(technical, '状态说明', String((it && it.detail) || ''));
   if (autoWait(it)) {
     var t = waitNextText(it);
-    if (t) kvLine(technical, '下次重试', t);
+    if (t) kvLine(technical, waitNextLabel(it), t);
   }
   if (it.issue.url) {
     var u = document.createElement('div'); u.className = 'kv'; u.textContent = '链接：';
