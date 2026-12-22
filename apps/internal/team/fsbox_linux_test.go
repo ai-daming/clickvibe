@@ -57,7 +57,8 @@ func TestFSBoxLinuxBwrapContract(t *testing.T) {
 		t.Fatalf("/dev/shm write failed: out=%q stderr=%q err=%v", out, errOut, err)
 	}
 
-	marker, err := os.CreateTemp("/tmp", "fsbox-visible-*")
+	markerDir := t.TempDir()
+	marker, err := os.CreateTemp(markerDir, "fsbox-visible-*")
 	if err != nil {
 		t.Fatal(err)
 	}
