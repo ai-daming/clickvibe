@@ -23,6 +23,20 @@ type checkSecret struct {
 	repl []byte
 }
 
+// isTrivialControlValue reports whether v is a boolean/null control word.
+// Runners export credential-prefixed variables with such values (for example
+// GITHUB_ACTIONS=true, GITHUB_REF_PROTECTED=false); a real credential is
+// never exactly one of these words, and treating them as exact secrets would
+// rewrite the JSON booleans true/false in archived originals into unquoted
+// [redacted] and break parseability.
+func isTrivialControlValue(v string) bool {
+	switch strings.ToLower(v) {
+	case "true", "false", "null", "yes", "no", "on", "off":
+		return true
+	}
+	return false
+}
+
 // checkArchiveSecrets lists the exact credential values that must never reach
 // a check evidence original: the claim directory path and its key (the
 // directory name is the claim credential), and the values of configured
@@ -67,6 +81,9 @@ func archiveSecretsFor(claimDir, key string) []checkSecret {
 			continue
 		}
 		if strings.HasPrefix(k, "CV_") || strings.HasPrefix(k, "CLICKVIBE_") || checkCredentialEnv(k) {
+			if isTrivialControlValue(v) {
+				continue
+			}
 			add(v, "[redacted]")
 		}
 	}

@@ -726,12 +726,17 @@ func TestLifecycleReviewInvitationRounds(t *testing.T) {
 func claimFixture48(t *testing.T) (repo, bin, dir, key string) {
 	t.Helper()
 	t.Parallel()
-	bin, _ = newFixtureDir(t)
 	repo = initRepoIn(t, t.TempDir())
 	dir = filepath.Join(t.TempDir(), strings.Repeat("ab", 24))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// The fake bin must live in the run team's own resolved cache — the
+	// claim dir's dir/gocache fallback when GOCACHE is not inherited, as in
+	// managed CI — so the member sandbox whitelists the fixture's runtime
+	// state. A fixture rooted in a different team's fallback is read-only
+	// inside the sandbox and kills the first launch.
+	bin = newFixtureDirIn(t, dir)
 	return repo, bin, dir, filepath.Base(dir)
 }
 

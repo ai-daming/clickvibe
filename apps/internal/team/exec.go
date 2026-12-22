@@ -312,7 +312,7 @@ func redactSecrets(s string) string {
 			continue
 		}
 		k, v := kv[:i], kv[i+1:]
-		if (strings.HasPrefix(k, "CV_") || strings.HasPrefix(k, "CLICKVIBE_")) && v != "" {
+		if (strings.HasPrefix(k, "CV_") || strings.HasPrefix(k, "CLICKVIBE_")) && v != "" && !isTrivialControlValue(v) {
 			s = strings.ReplaceAll(s, v, "[redacted]")
 		}
 	}

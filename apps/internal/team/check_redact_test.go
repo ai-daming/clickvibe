@@ -496,3 +496,30 @@ exit 5`
 		t.Fatalf("report cause not redacted or lost exit tag: %q", report.Cause)
 	}
 }
+
+// Managed CI runners export credential-prefixed variables whose values are
+// plain control words (GITHUB_ACTIONS=true, GITHUB_REF_PROTECTED=false). The
+// archive boundary must keep redacting a genuine credential carried by such
+// a variable while never treating the control word itself as an exact
+// secret: rewriting every JSON boolean true/false into unquoted [redacted]
+// destroyed the parseability of archived tool bodies (issue #642 CI).
+func TestArchiveBoundaryKeepsJSONBooleansParseableUnderControlValuedEnv(t *testing.T) {
+	t.Setenv("GITHUB_ACTIONS", "true")
+	t.Setenv("GITHUB_REF_PROTECTED", "false")
+	t.Setenv("GITHUB_TOKEN", "GH-CONTROL-ENV-SECRET-000000")
+	scrub := archiveSecretsFor(t.TempDir(), strings.Repeat("ab", 24))
+	for _, sec := range scrub {
+		v := string(sec.old)
+		if v == "true" || v == "false" {
+			t.Fatalf("control word %q must not become an exact secret", v)
+		}
+	}
+	body := `{"content":[{"type":"text","text":"ok"}],"isError":false,"nested":{"flag":true}}`
+	out := scrubTextWith(scrub)(body)
+	if out != body {
+		t.Fatalf("JSON booleans must survive the boundary unchanged: %q", out)
+	}
+	if !strings.Contains(scrubTextWith(scrub)("tok "+os.Getenv("GITHUB_TOKEN")), "[redacted]") {
+		t.Fatalf("a genuine credential value must still be redacted")
+	}
+}
