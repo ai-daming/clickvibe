@@ -911,8 +911,9 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 		// The formal check entry (#642): one attributable evidence record per
 		// configured check, real phase and pinned baseline. Checks run with no
 		// member binding — Worker IDs cannot contain '@', and no reviewer or
-		// Lead identity is inferred here. Capture is fail-open: without a
-		// journal (WithLaunchJournal(nil)) the run is exactly the old path.
+		// Lead identity is inferred here. Capture is fail-open: without an
+		// attached journal (nil in direct calls and tests) the run is exactly
+		// the old path and production offers no switch to disable capture.
 		ident := EvidenceIdent{Kind: EvidenceCheck, Session: t.session, Member: "@checks",
 			Role: "system", Deleg: 0, Seq: t.nextCheckEvidenceSeq("@checks"), Inst: t.evidenceInstance()}
 		output, err := t.runCheckEvidence(cctx, argv, wt, journal, ident, checkEvidenceRun{Index: i, Phase: phase, Baseline: t.base})

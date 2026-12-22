@@ -130,6 +130,7 @@ type toolSession struct {
 	answeredLead  bool              // this session sent a private message to the lead
 	execIdent     EvidenceIdent     // cv_exec's preallocated evidence identity; Kind empty otherwise
 	execBodies    map[string]string // cv_exec's run bodies (exit report, full stdout); nil otherwise
+	execGaps      []string          // cv_exec's capture gaps (version, start, interruption, drain); nil otherwise
 }
 type receipt struct {
 	key    string
@@ -144,13 +145,14 @@ type receipt struct {
 // duplicate messages one-to-one with their records, the arguments, message
 // text and full available output travel as digest-bound originals, and no
 // emission ever changes the tool's return or the team's decisions. Capture
-// is fail-open: a missing journal (WithLaunchJournal(nil)) or a failed
+// is fail-open: a missing journal (nil in direct calls and tests) or a failed
 // spool is a named gap or a note, never a member-visible error.
 
 const evidenceBodyCap = 512 * 1024
 
-// evidenceJournalOf returns the run's shared evidence contract, nil when
-// capture is disabled or the attached journal lacks the evidence half.
+// evidenceJournalOf returns the run's shared evidence contract, nil when no
+// journal is attached (direct calls and tests) or the attached journal lacks
+// the evidence half.
 func (t *team) evidenceJournalOf() EvidenceJournal {
 	j, _ := t.launch.(EvidenceJournal)
 	return j
@@ -421,6 +423,8 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 			bodies[rel] = body
 		}
 		s.execBodies = nil
+		gaps = append(gaps, s.execGaps...)
+		s.execGaps = nil
 	}
 	s.team.emitEvidence(s.me, EvidenceRecord{Ident: ident,
 		Outcome: outcome, Cause: cause, StartedAt: started, EndedAt: time.Now(),
@@ -518,8 +522,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		out, execBodies, execGaps, err := s.team.runExecEvidence(s.ctx, []string{"sh", "-c", cmd}, s.me.wt, env,
 			s.team.evidenceJournalOf(), execIdent, cmd, s.team.recordSession, s.prog.touch)
 		s.execBodies = execBodies
-		var gaps []string
-		gaps = append(gaps, execGaps...)
+		s.execGaps = execGaps
 		// The reply stays bounded: the full redacted output lives in the
 		// record's bodies/stdout.raw, the bound contracts keep their bytes.
 		out = bound(redactSecrets(out))

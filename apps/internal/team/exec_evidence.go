@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os/exec"
@@ -137,11 +138,12 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 		report.Cause = cause
 		report.StdoutBytes = stdoutTap.bytes.Load()
 		report.StderrBytes = stderrTap.bytes.Load()
-		report.Gaps = gaps.snapshot()
-		// Flush any held trailing redaction candidate, so the live spool
-		// contains every byte before the handler closes the record.
+		// Flush any held trailing redaction candidate and pending batched
+		// bytes, so the live spool contains every byte and any flush failure
+		// is a named gap before the handler closes the record.
 		stdoutTap.flush()
 		stderrTap.flush()
+		report.Gaps = gaps.snapshot()
 	}
 	startFailure := func(err error) {
 		outcome, ctxCause, _ := checkInterruption(ctx)
@@ -189,27 +191,46 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 	if notify != nil {
 		notify(cmd.Process.Pid)
 	}
-	err = cmd.Wait()
+	waitErr := cmd.Wait()
+	err = waitErr
+	drainInterrupted := errors.Is(waitErr, exec.ErrWaitDelay)
 
 	exitCode, signalName, signalNumber := checkProcessExit(cmd.ProcessState)
+	var drainCauseText string
 	if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
 			ee.Stderr = boundedTailBytes(errW)
 		}
-		causeSource := err.Error()
-		if tail := boundedTailBytes(errW); len(tail) > 0 {
-			causeSource += "\n" + string(tail)
+		tail := boundedTailBytes(errW)
+		if drainInterrupted {
+			gaps.add(t.checkDrainGap(waitErr))
+			drainCauseText = checkDrainCauseSource(tail, waitErr)
+			reason := checkDrainReason + ": " + waitErr.Error()
+			if len(tail) > 0 {
+				reason += "\n" + string(tailCut(sanitizeUTF8(string(tail)), textBound/2))
+			}
+			scrubbed := checkRedactedBytes(t, []byte(reason))
+			e := fmt.Errorf("%s: %s", filepath.Base(boxed[0]), redactSecrets(string(scrubbed)))
+			if protocol.TransientWording(reason) {
+				e = &transientCommand{err: e}
+			}
+			err = e
+		} else {
+			causeSource := err.Error()
+			if len(tail) > 0 {
+				causeSource += "\n" + string(tail)
+			}
+			// The archive-boundary exact replacements run before the tail is cut,
+			// so the credential environment values the command printed leave with
+			// the same rules its spooled streams used; the returned error — and
+			// the tool record's cause built from it — carries none of them.
+			scrubbed := checkRedactedBytes(t, []byte(causeSource))
+			e := fmt.Errorf("%s: %s", filepath.Base(boxed[0]), redactSecrets(tailLine(string(scrubbed))))
+			if protocol.TransientWording(causeSource) {
+				e = &transientCommand{err: e}
+			}
+			err = e
 		}
-		// The archive-boundary exact replacements run before the tail is cut,
-		// so the credential environment values the command printed leave with
-		// the same rules its spooled streams used; the returned error — and
-		// the tool record's cause built from it — carries none of them.
-		scrubbed := checkRedactedBytes(t, []byte(causeSource))
-		e := fmt.Errorf("%s: %s", filepath.Base(boxed[0]), redactSecrets(tailLine(string(scrubbed))))
-		if protocol.TransientWording(causeSource) {
-			e = &transientCommand{err: e}
-		}
-		err = e
 	}
 
 	if outcome, ctxCause, ctxGap := checkInterruption(ctx); outcome != "" {
@@ -225,12 +246,18 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 	}
 	if err != nil {
 		tag := "failed"
-		if exitCode != nil {
+		if drainInterrupted {
+			tag = checkDrainTag(exitCode, signalName)
+		} else if exitCode != nil {
 			tag = fmt.Sprintf("exit %d", *exitCode)
 		} else if signalName != "" {
 			tag = "signal " + signalName
 		}
-		finish(CheckFailed, t.checkCauseWithTag(err.Error(), tag), startedProc, exitCode, signalName, signalNumber)
+		causeText := err.Error()
+		if drainInterrupted {
+			causeText = drainCauseText
+		}
+		finish(CheckFailed, t.checkCauseWithTag(causeText, tag), startedProc, exitCode, signalName, signalNumber)
 		return stdout.String(), final(), gaps.snapshot(), err
 	}
 	finish(CheckPassed, "", startedProc, exitCode, signalName, signalNumber)

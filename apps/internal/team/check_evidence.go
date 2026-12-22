@@ -121,8 +121,10 @@ func (g *checkGapRecorder) snapshot() []string {
 
 // checkStreamWriter taps one raw stream: every byte the child writes is
 // observed for the byte count, and — when archiving — passed through the
-// streaming credential redactor before it is appended to the live spool.
-// It never changes the child's write result.
+// streaming credential redactor before it is batched into the live spool.
+// It never changes the child's write result. Redaction stays streaming
+// across arbitrary Write boundaries; only the spool hand-off is batched, so
+// a per-byte redactor emission never becomes one file open/append per byte.
 type checkStreamWriter struct {
 	journal  EvidenceJournal
 	ident    EvidenceIdent
@@ -131,7 +133,20 @@ type checkStreamWriter struct {
 	diag     func(string) string
 	bytes    atomic.Int64
 	redactor *checkRedactor
+
+	mu         sync.Mutex
+	pending    []byte
+	flushTimer *time.Timer
 }
+
+const (
+	// checkFragmentBytes bounds one live spool fragment; a large stream is
+	// handed off in whole chunks instead of per redactor emission.
+	checkFragmentBytes = 64 * 1024
+	// checkFragmentDelay bounds how long a small live output waits before it
+	// becomes recoverable in the spool while the command is still running.
+	checkFragmentDelay = 50 * time.Millisecond
+)
 
 func (w *checkStreamWriter) Write(p []byte) (int, error) {
 	w.bytes.Add(int64(len(p)))
@@ -150,6 +165,38 @@ func (w *checkStreamWriter) emit(p []byte) {
 	if len(p) == 0 || w.journal == nil {
 		return
 	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.pending = append(w.pending, p...)
+	if len(w.pending) >= checkFragmentBytes {
+		w.flushPendingLocked()
+		return
+	}
+	if w.flushTimer == nil {
+		w.flushTimer = time.AfterFunc(checkFragmentDelay, w.flushPending)
+	}
+}
+
+// flushPending is the bounded-delay live flush: small output becomes
+// recoverable while the command is still running without opening the spool
+// file for every Write or redactor emission.
+func (w *checkStreamWriter) flushPending() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.flushTimer = nil
+	w.flushPendingLocked()
+}
+
+func (w *checkStreamWriter) flushPendingLocked() {
+	if w.flushTimer != nil {
+		w.flushTimer.Stop()
+		w.flushTimer = nil
+	}
+	if len(w.pending) == 0 {
+		return
+	}
+	p := w.pending
+	w.pending = nil
 	if err := w.journal.EvidenceFragment(w.ident, w.rel, p); err != nil {
 		w.gaps.add("capture " + w.rel + ": " + w.diag(err.Error()))
 	}
@@ -159,6 +206,9 @@ func (w *checkStreamWriter) flush() {
 	if w.redactor != nil {
 		w.redactor.Flush()
 	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.flushPendingLocked()
 }
 
 // redactCheckText removes the claim-scoped directory path, claim key and
@@ -275,6 +325,42 @@ func checkInterruption(ctx context.Context) (outcome, cause, gap string) {
 	return "", "", ""
 }
 
+// checkDrainReason names an interrupted post-exit output drain without
+// conflating it with the process's own exit status: the underlying
+// WaitDelay reason stays readable and the observed exit code or signal is
+// named beside it.
+const checkDrainReason = "output drain interrupted after process exit"
+
+func (t *team) checkDrainGap(err error) string {
+	return checkDrainReason + ": " + t.checkDiagnostic(err.Error())
+}
+
+func checkDrainTag(exitCode *int, signalName string) string {
+	tag := checkDrainReason
+	if exitCode != nil {
+		tag += fmt.Sprintf(", exit %d", *exitCode)
+	}
+	if signalName != "" {
+		tag += ", signal " + signalName
+	}
+	return tag
+}
+
+// checkDrainCauseSource puts the stderr tail first and the drain reason last,
+// so a long stderr tail cannot push the real interruption cause out of the
+// bounded diagnostic tail.
+func checkDrainCauseSource(tail []byte, err error) string {
+	var b strings.Builder
+	if len(tail) > 0 {
+		b.Write(tail)
+		b.WriteByte('\n')
+	}
+	b.WriteString(checkDrainReason)
+	b.WriteString(": ")
+	b.WriteString(err.Error())
+	return b.String()
+}
+
 // nextCheckEvidenceSeq allocates the check producer's own 1-based sequence
 // from the team's shared per-kind per-member evidence ledger, so repeated
 // configured checks keep one sequence each and pair one-to-one with their
@@ -388,11 +474,12 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 		report.Cause = cause
 		report.StdoutBytes = stdoutTap.bytes.Load()
 		report.StderrBytes = stderrTap.bytes.Load()
-		report.Gaps = gaps.snapshot()
-		// Flush any held trailing redaction candidate before the record
-		// closes, so the live spool and the final body contain every byte.
+		// Flush any held trailing redaction candidate and pending batched
+		// bytes before the record closes, so the live spool and the final
+		// body contain every byte and any flush failure is a named gap.
 		stdoutTap.flush()
 		stderrTap.flush()
+		report.Gaps = gaps.snapshot()
 		if !useJournal {
 			return
 		}
@@ -456,6 +543,7 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 	cmd.Stdin = strings.NewReader("")
 
 	startedProc := false
+	var waitErr error
 	if startErr := cmd.Start(); startErr != nil {
 		// Keep the exact failure shape runModelCommandWithStdout produces.
 		causeSource := startErr.Error()
@@ -470,27 +558,47 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 	} else {
 		startedProc = true
 		t.recordSession(cmd.Process.Pid)
-		err = cmd.Wait()
+		waitErr = cmd.Wait()
+		err = waitErr
 	}
+	drainInterrupted := errors.Is(waitErr, exec.ErrWaitDelay)
 	var exitCode *int
 	var signalName string
 	var signalNumber *int
 	if cmd.ProcessState != nil {
 		exitCode, signalName, signalNumber = checkProcessExit(cmd.ProcessState)
 	}
+	var drainCauseText string
 	if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
 			ee.Stderr = bounded.bytes()
 		}
-		causeSource := err.Error()
-		if len(bounded.bytes()) > 0 {
-			causeSource += "\n" + string(bounded.bytes())
-		}
-		e := fmt.Errorf("%s: %s", filepath.Base(boxed[0]), t.redactCheckText(tailLine(causeSource)))
-		if protocol.TransientWording(causeSource) {
-			err = &transientCommand{err: e}
+		// drainCauseText keeps the stderr tail first and the readable drain
+		// reason last for the structured report's tail-preserving cause.
+		if drainInterrupted {
+			gaps.add(t.checkDrainGap(waitErr))
+			drainCauseText = checkDrainCauseSource(bounded.bytes(), waitErr)
+			reason := checkDrainReason + ": " + waitErr.Error()
+			if tail := strings.TrimSpace(string(bounded.bytes())); tail != "" {
+				reason += "; last stderr: " + t.redactCheckText(tailCut(tail, textBound/2))
+			}
+			e := fmt.Errorf("%s: %s", filepath.Base(boxed[0]), reason)
+			if protocol.TransientWording(reason) {
+				err = &transientCommand{err: e}
+			} else {
+				err = e
+			}
 		} else {
-			err = e
+			causeSource := err.Error()
+			if len(bounded.bytes()) > 0 {
+				causeSource += "\n" + string(bounded.bytes())
+			}
+			e := fmt.Errorf("%s: %s", filepath.Base(boxed[0]), t.redactCheckText(tailLine(causeSource)))
+			if protocol.TransientWording(causeSource) {
+				err = &transientCommand{err: e}
+			} else {
+				err = e
+			}
 		}
 	}
 
@@ -510,12 +618,18 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 	}
 	if err != nil {
 		tag := "failed"
-		if exitCode != nil {
+		if drainInterrupted {
+			tag = checkDrainTag(exitCode, signalName)
+		} else if exitCode != nil {
 			tag = fmt.Sprintf("exit %d", *exitCode)
 		} else if signalName != "" {
 			tag = "signal " + signalName
 		}
-		finish(CheckFailed, t.checkCauseWithTag(err.Error(), tag), startedProc, exitCode, signalName, signalNumber)
+		causeText := err.Error()
+		if drainInterrupted {
+			causeText = drainCauseText
+		}
+		finish(CheckFailed, t.checkCauseWithTag(causeText, tag), startedProc, exitCode, signalName, signalNumber)
 		return stdout.String(), err
 	}
 	finish(CheckPassed, "", startedProc, exitCode, signalName, signalNumber)

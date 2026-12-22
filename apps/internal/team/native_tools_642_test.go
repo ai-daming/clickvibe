@@ -587,8 +587,9 @@ func TestNativeToolEvidenceInterruptionSalvages(t *testing.T) {
 	}
 }
 
-// Without capture (WithLaunchJournal(nil)), the observation path records
-// no tool evidence and keeps the existing command display.
+// Without an attached launch journal (direct construction in this test, no
+// capture path), the observation path records no tool evidence and keeps the
+// existing command display.
 func TestNativeToolEvidenceOptOutRecordsNothing(t *testing.T) {
 	repo := initRepoIn(t, t.TempDir())
 	sink := &memSink{repo: repo}
