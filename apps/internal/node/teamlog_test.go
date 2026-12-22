@@ -27,6 +27,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
 // parseTeamLog reads the session's NDJSON log; every non-empty line must
@@ -68,7 +69,7 @@ func TestTeamLogIsolatedPerSession(t *testing.T) {
 	runtime := t.TempDir()
 	c := Config{Server: srv.URL, Runtime: runtime}
 	j := p.Job{Claim: claim, Project: p.Project{Name: "demo", Path: t.TempDir()}, Issue: p.Issue{ID: "42"}}
-	err := Execute(context.Background(), c, token, j, func(ctx context.Context, j p.Job, m p.Models, dir string, s p.Sink) (p.Result, error) {
+	err := Execute(context.Background(), c, token, j, func(ctx context.Context, j p.Job, m p.Models, dir string, s p.Sink, _ ...team.RunOption) (p.Result, error) {
 		return p.Result{Status: "ready"}, nil
 	})
 	if err != nil {
@@ -113,7 +114,7 @@ func TestTeamLogIsolatedPerSessionSecrets(t *testing.T) {
 	runtime := t.TempDir()
 	c := Config{Server: srv.URL, Runtime: runtime}
 	j := p.Job{Claim: claim, Project: p.Project{Name: "demo", Path: t.TempDir()}, Issue: p.Issue{ID: "42"}}
-	err := Execute(context.Background(), c, token, j, func(ctx context.Context, j p.Job, m p.Models, dir string, s p.Sink) (p.Result, error) {
+	err := Execute(context.Background(), c, token, j, func(ctx context.Context, j p.Job, m p.Models, dir string, s p.Sink, _ ...team.RunOption) (p.Result, error) {
 		// The raw run failure is untrusted end to end: the boom line and the
 		// next line both carry private chat and a model prompt, next to the
 		// claim, the token and an internal URL. None of the raw content may
