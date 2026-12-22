@@ -20,8 +20,8 @@ import (
 // the gap instead of guessing.
 func TestEndWorktreeSnapshotDirtyWithUntracked(t *testing.T) {
 	repo := initRepo(t)
-	tm := &team{dir: filepath.Dir(repo)}
 	root := t.TempDir()
+	tm := &team{dir: root}
 	wt := filepath.Join(root, "wt", "w1-x")
 	if err := os.MkdirAll(wt, 0o755); err != nil {
 		t.Fatal(err)
@@ -45,8 +45,13 @@ func TestEndWorktreeSnapshotDirtyWithUntracked(t *testing.T) {
 
 	bodies := tm.endWorktreeSnapshot(context.Background(), wt)
 
-	if got := bodies["bodies/cwd.txt"]; got != wt {
+	// The cwd body is the claim-relative label: the raw path's directory
+	// name is claim-scoped and never leaves, while the location stays exact.
+	if got := bodies["bodies/cwd.txt"]; got != "wt/w1-x" {
 		t.Fatalf("cwd body: %q", got)
+	}
+	if strings.Contains(bodies["bodies/cwd.txt"], root) || strings.Contains(bodies["bodies/dirty.txt"], root) {
+		t.Fatalf("claim path must not leave via snapshot bodies: %+v", bodies)
 	}
 	if head := bodies["bodies/head.txt"]; len(head) != 40 {
 		t.Fatalf("head body must be a full SHA: %q", head)

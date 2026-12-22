@@ -441,7 +441,8 @@ func TestExecToolEvidenceLongOutputMiddleCheckable(t *testing.T) {
 func TestEvidenceBodyKeepsHeadAndTail(t *testing.T) {
 	restoreSegmentSize(t, 4096)
 	big := strings.Repeat("a", evidenceBodyCap) + "MIDDLE-MARKER" + strings.Repeat("b", evidenceBodyCap)
-	body, cut := evidenceBody(big)
+	tt := &team{}
+	body, cut := tt.evidenceBody(big)
 	if !cut {
 		t.Fatal("over-cap body must be cut")
 	}
@@ -453,6 +454,20 @@ func TestEvidenceBodyKeepsHeadAndTail(t *testing.T) {
 	}
 	if !strings.Contains(body, "[middle truncated]") {
 		t.Fatal("the cut must be named in the body")
+	}
+}
+
+// A lifecycle or message body never carries the claim-scoped absolute path:
+// its directory name is the claim credential.
+func TestEvidenceBodyScrubsClaimPath(t *testing.T) {
+	dir := t.TempDir()
+	tt := &team{dir: dir}
+	body, _ := tt.evidenceBody("worked in " + filepath.Join(dir, "wt", "api") + " on the fix")
+	if strings.Contains(body, dir) {
+		t.Fatalf("claim path leaked into body: %s", body)
+	}
+	if !strings.Contains(body, "[claim]") {
+		t.Fatalf("scrubbed label missing: %s", body)
 	}
 }
 

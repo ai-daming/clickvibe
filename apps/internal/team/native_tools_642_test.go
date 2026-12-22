@@ -614,3 +614,35 @@ func TestNativeToolEvidenceOptOutRecordsNothing(t *testing.T) {
 		}
 	}
 }
+
+// Native Pi tools and cv_* tools share one per-member tool-evidence identity
+// space: sequences form a single 1-based run across producers, so a member
+// mixing both never collides and its claim's event queue stays alive.
+func TestNativeAndCVToolEvidenceShareOneSequenceSpace(t *testing.T) {
+	tm, m, s, sink, _ := native642Team(t, "w", "worker")
+	tm.startLaunch(m, []string{"pi", "--provider", "prov", "--model", "mod"}, 1, "prompt", "")
+	native642ReportTool(t, s, `{"stage":"started","tool":"bash","call_id":"c1","source":"pi-extension","args":{"command":"go test ./..."}}`)
+	native642ReportTool(t, s, `{"stage":"completed","tool":"bash","call_id":"c1","source":"pi-extension","args":{"command":"go test ./..."},"result":{"content":[{"type":"text","text":"ok"}]},"is_error":false}`)
+	res := boardCall(t, s, 1, "cv_inbox", `{}`)
+	if res.IsError {
+		t.Fatalf("cv_inbox failed: %v", res.Content)
+	}
+	native642ReportTool(t, s, `{"stage":"started","tool":"read","call_id":"c2","source":"pi-extension","args":{"path":"main.go"}}`)
+	native642ReportTool(t, s, `{"stage":"completed","tool":"read","call_id":"c2","source":"pi-extension","args":{"path":"main.go"},"result":{"content":[{"type":"text","text":"package main"}]},"is_error":false}`)
+	res = boardCall(t, s, 2, "cv_inbox", `{}`)
+	if res.IsError {
+		t.Fatalf("cv_inbox failed: %v", res.Content)
+	}
+	seqs := map[int]int{}
+	for _, js := range native642SummariesFor(t, sink, m.id) {
+		seqs[js.Launch]++
+	}
+	if len(seqs) != 4 {
+		t.Fatalf("four mixed calls must yield four distinct sequences, got %+v", seqs)
+	}
+	for want := 1; want <= 4; want++ {
+		if seqs[want] != 1 {
+			t.Fatalf("sequence %d appears %d times, want exactly 1: %+v", want, seqs[want], seqs)
+		}
+	}
+}

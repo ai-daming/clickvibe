@@ -109,21 +109,21 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 }
 
 type toolSession struct {
-	ctx       context.Context
-	team      *team
-	me        *member
-	defs      []modeltools.Definition
-	prog      *progressTracker // tool-call activity signal for the member watchdog
-	gen       int              // the member history generation this session was born in
-	reply     bool
-	mu        sync.Mutex
-	receipts  map[string]receipt
-	next      operation
-	used      bool
-	closed    bool
-	attempt   int           // 1-based attempt within this member round (fallback order); set by the round loop
-	launch    *launchSpan   // one actual CLI launch; nil without an attached journal
-	execIdent EvidenceIdent       // cv_exec's preallocated evidence identity; Kind empty otherwise
+	ctx        context.Context
+	team       *team
+	me         *member
+	defs       []modeltools.Definition
+	prog       *progressTracker // tool-call activity signal for the member watchdog
+	gen        int              // the member history generation this session was born in
+	reply      bool
+	mu         sync.Mutex
+	receipts   map[string]receipt
+	next       operation
+	used       bool
+	closed     bool
+	attempt    int               // 1-based attempt within this member round (fallback order); set by the round loop
+	launch     *launchSpan       // one actual CLI launch; nil without an attached journal
+	execIdent  EvidenceIdent     // cv_exec's preallocated evidence identity; Kind empty otherwise
 	execBodies map[string]string // cv_exec's run bodies (exit report, full stdout); nil otherwise
 }
 type receipt struct {
@@ -235,7 +235,7 @@ func (t *team) nextEvidenceSeq(kind, member string) int {
 // the worker actually left. A read failure names a gap instead of guessing
 // a clean tree or fabricating a commit.
 func (t *team) endWorktreeSnapshot(ctx context.Context, wt string) map[string]string {
-	bodies := map[string]string{"bodies/cwd.txt": wt}
+	bodies := map[string]string{"bodies/cwd.txt": t.nativeToolWorktreeLabel(wt)}
 	commit, dirty, status, gaps := t.checkVersionSnapshot(ctx, wt)
 	if commit != "" {
 		bodies["bodies/head.txt"] = commit
@@ -244,7 +244,7 @@ func (t *team) endWorktreeSnapshot(ctx context.Context, wt string) map[string]st
 	case dirty == nil:
 		// the status read failed; the gap below names the cause
 	case status != "":
-		body, _ := evidenceBody(status)
+		body, _ := t.evidenceBody(status)
 		bodies["bodies/dirty.txt"] = body
 	default:
 		bodies["bodies/dirty.txt"] = "clean"
@@ -270,10 +270,12 @@ func (t *team) emitLifecycle(m *member, outcome, cause string, bodies map[string
 
 // evidenceBody keeps a secret-free body within the archive cap while the
 // middle of an over-long output stays checkable: the head and the tail are
-// kept, the cut is named. redactSecrets runs before the cut, so a
-// credential is never written even fragmentarily.
-func evidenceBody(s string) (string, bool) {
-	s = sanitizeUTF8(redactSecrets(s))
+// kept, the cut is named. The claim-scoped absolute path (its directory name
+// carries the claim credential) is scrubbed first, so it never leaves via a
+// message, tool argument, result or lifecycle body; redactSecrets runs
+// before the cut, so a credential is never written even fragmentarily.
+func (t *team) evidenceBody(s string) (string, bool) {
+	s = sanitizeUTF8(redactSecrets(t.nativeToolScrubClaimPath(s)))
 	if len(s) <= evidenceBodyCap {
 		return s, false
 	}
@@ -367,8 +369,8 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 	if err != nil {
 		outcome, cause = "error", oneLine(protocol.Diagnostic(err.Error()))
 	}
-	argsBody, argsCut := evidenceBody(string(args))
-	resultBody, resultCut := evidenceBody(reply.Content[0]["text"])
+	argsBody, argsCut := t.evidenceBody(string(args))
+	resultBody, resultCut := t.evidenceBody(reply.Content[0]["text"])
 	bodies := map[string]string{"bodies/arguments.json": argsBody, "bodies/result.txt": resultBody}
 	var gaps []string
 	if argsCut {
@@ -550,7 +552,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			t.logf(s.ctx, m.id, m.role, "received", v.From, v.Text)
 			// One received-record per message, each with its own sequence:
 			// duplicate texts stay individually pairable with their send.
-			text, _ := evidenceBody(v.Text)
+			text, _ := t.evidenceBody(v.Text)
 			t.emitEvidence(m, EvidenceRecord{Ident: t.evidenceIdent(EvidenceMessage, m),
 				Outcome: "received", StartedAt: time.Now(), EndedAt: time.Now(),
 				Bodies: map[string]string{"bodies/from.txt": v.From, "bodies/message.txt": text}})
@@ -583,7 +585,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		if err != nil {
 			outcome, cause = "undelivered", oneLine(protocol.Diagnostic(err.Error()))
 		}
-		msgBody, _ := evidenceBody(op.Message)
+		msgBody, _ := t.evidenceBody(op.Message)
 		t.emitEvidence(m, EvidenceRecord{Ident: t.evidenceIdent(EvidenceMessage, m),
 			Outcome: outcome, Cause: cause, StartedAt: time.Now(), EndedAt: time.Now(),
 			Bodies: map[string]string{"bodies/to.txt": op.To, "bodies/message.txt": msgBody}})
@@ -633,7 +635,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		outcome = "review"
 	}
 	if b, merr := json.Marshal(op); merr == nil {
-		body, _ := evidenceBody(string(b))
+		body, _ := t.evidenceBody(string(b))
 		t.emitEvidence(m, EvidenceRecord{Ident: t.evidenceIdent(EvidenceLifecycle, m),
 			Outcome: outcome, StartedAt: time.Now(), EndedAt: time.Now(),
 			Bodies: map[string]string{"bodies/handoff.json": body}})

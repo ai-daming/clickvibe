@@ -213,9 +213,17 @@ func (t *team) nativeToolWorktreeLabel(wt string) string {
 func (t *team) nativeNextToolIdent(m *member, inst string) (EvidenceIdent, nativeToolCorrelation) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	m.toolSeq++
+	// One shared per-kind per-member ledger with cv_* tool evidence: any
+	// mix of native and cv_* calls keeps one 1-based sequence each, so
+	// identities never collide and identical commands stay pairable across
+	// producers.
+	if t.evdSeq == nil {
+		t.evdSeq = map[string]int{}
+	}
+	key := EvidenceTool + "\x00" + m.id
+	t.evdSeq[key]++
 	id := EvidenceIdent{Kind: EvidenceTool, Session: t.session, Member: m.id,
-		Role: m.role, Deleg: m.deleg, Seq: m.toolSeq, Inst: inst}
+		Role: m.role, Deleg: m.deleg, Seq: t.evdSeq[key], Inst: inst}
 	lr := m.lastLaunch
 	if lr.Seq == 0 {
 		lr.Seq = m.launchSeq

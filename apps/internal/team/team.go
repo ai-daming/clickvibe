@@ -128,7 +128,6 @@ type member struct {
 	hist            []string
 	histGen         int       // bumped on every context rotation; a finishing call with an older generation never writes back
 	launchSeq       int       // this member's actual CLI launches across the run, 1-based; guarded by t.mu
-	toolSeq         int       // this member's tool-evidence records across the run, 1-based; guarded by t.mu
 	lastLaunch      launchRef // latest actual CLI launch, for native tool correlation; guarded by t.mu
 	sessionNoteDone bool      // the no-session persistence note was already logged once (t.mu)
 	stop            context.CancelFunc
@@ -620,7 +619,7 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 				case "queued":
 					cause = "stopped while queued: " + cause
 				}
-				summary, _ := evidenceBody(out.Summary)
+				summary, _ := t.evidenceBody(out.Summary)
 				t.emitLifecycle(member, "withdrawn", cause, map[string]string{
 					"bodies/summary.txt":    summary,
 					"bodies/delegation.txt": fmt.Sprintf("%d", d),
@@ -1053,7 +1052,7 @@ func (t *team) assign(ctx context.Context, out operation) error {
 		// One lifecycle record per accepted delegation: the task the member took
 		// on and the round within this run, so the dispatch is the start of the
 		// state timeline the queued/running/end records continue.
-		taskBody, _ := evidenceBody(a.Task)
+		taskBody, _ := t.evidenceBody(a.Task)
 		t.emitLifecycle(m, "dispatched", "", map[string]string{
 			"bodies/task.txt":       taskBody,
 			"bodies/delegation.txt": fmt.Sprintf("%d", d),
@@ -1130,7 +1129,7 @@ func (t *team) assign(ctx context.Context, out operation) error {
 			// Running from here on: record the execution directory and the real
 			// base, so the dispatch traces to where the work actually happens.
 			t.emitLifecycle(s.m, "running", "", map[string]string{
-				"bodies/worktree.txt": s.m.wt,
+				"bodies/worktree.txt": t.nativeToolWorktreeLabel(s.m.wt),
 				"bodies/base.txt":     s.m.start,
 			})
 			t.runWorker(work, s.a, s.m, baseSnap)
@@ -1164,10 +1163,14 @@ func (t *team) finishWorker(ctx context.Context, r *workResult) {
 		outcome, cause = "failed", oneLine(protocol.Diagnostic(r.err.Error()))
 	}
 	if m := t.members[r.id]; m != nil {
+		sum, sumCut := t.evidenceBody(r.summary)
 		bodies := map[string]string{
-			"bodies/summary.txt": r.summary,
+			"bodies/summary.txt": sum,
 			"bodies/commits.txt": strings.Join(r.commits, " "),
 			"bodies/base.txt":    r.base,
+		}
+		if sumCut {
+			bodies["bodies/gaps.txt"] = "bodies/summary.txt truncated at the archive cap"
 		}
 		// A normal end records the workspace while it is still alive — the
 		// actual working directory, HEAD and dirty state including untracked
