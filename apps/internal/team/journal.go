@@ -281,7 +281,7 @@ func (j *durableJournal) Record(rec LaunchRecord) {
 	if err := j.handoff(ctx, dir, files, rec.Ident, rec.Role); err != nil {
 		// The spool stays behind — unarchived — so the sweep keeps the
 		// claim and a resumption re-attempts exactly what is missing.
-		j.t.note(rec.Ident.Member, "Journal handoff for launch "+dirName(rec.Ident)+" not confirmed; the spool is kept: "+protocol.Diagnostic(err.Error()))
+		j.t.note(rec.Ident.Member, "Journal handoff for launch "+dirName(rec.Ident)+" not confirmed; the spool is kept: "+j.redactClaim(protocol.Diagnostic(err.Error())))
 		return
 	}
 	if journalArchivedMode(dir) != "store" {
@@ -333,7 +333,10 @@ func journalArchivedMode(dir string) string {
 	return m.Mode
 }
 
-// meta builds the bounded metadata record for one launch.
+// meta builds the bounded metadata record for one launch. NativeSource is
+// written only here — into the spool's local meta.json, which recovery
+// reads to salvage from a surviving source; outbound events strip it
+// (logMeta), because the claim-scoped path is never a server fact.
 func (j *durableJournal) meta(rec LaunchRecord, files []protocol.JournalEntry, gaps []string) protocol.JournalSummary {
 	return protocol.JournalSummary{
 		Version:      1,
@@ -364,9 +367,38 @@ func (j *durableJournal) summarize(ctx context.Context, rec LaunchRecord, files 
 	j.logMeta(ctx, j.meta(rec, files, gaps))
 }
 
+// redactClaim replaces the claim directory's absolute path in a bounded
+// diagnostic with a placeholder. Journal diagnostics quote underlying OS
+// errors whose messages carry the full spool or private-CLI-state path —
+// both live inside the claim directory, and the claim's path (with its
+// credential-bearing name) never travels outbound.
+func (j *durableJournal) redactClaim(text string) string {
+	if j.t.dir == "" {
+		return text
+	}
+	return strings.ReplaceAll(text, j.t.dir, "[claim]")
+}
+
+// outbound prepares a summary for the JournalKind event: the private CLI
+// state dir's path is local recovery metadata only, and any claim-scoped
+// path a diagnostic quoted is replaced. The event keeps every identity,
+// timing, outcome, file listing and worded gap — the facts a reader
+// needs — without the paths that would leak the claim.
+func (j *durableJournal) outbound(m protocol.JournalSummary) protocol.JournalSummary {
+	m.NativeSource = ""
+	m.Cause = j.redactClaim(m.Cause)
+	for i, g := range m.Gaps {
+		m.Gaps[i] = j.redactClaim(g)
+	}
+	return m
+}
+
 // logMeta logs one JournalKind event from a launch's bounded metadata. The
-// event ID is deterministic, so a replayed summary is the standing one.
+// event ID is deterministic and derives from the identity only, so a
+// replayed summary is the standing one and the redaction below never
+// changes it.
 func (j *durableJournal) logMeta(ctx context.Context, m protocol.JournalSummary) {
+	m = j.outbound(m)
 	body, err := json.Marshal(m)
 	if err != nil {
 		return
@@ -409,7 +441,7 @@ func (j *durableJournal) recover() {
 		}
 		_, openErr := os.Lstat(filepath.Join(dir, protocol.JournalOpenName))
 		if openErr != nil && !errors.Is(openErr, fs.ErrNotExist) {
-			j.t.note("", "Journal spool "+e.Name()+" is unreadable and is kept: "+protocol.Diagnostic(openErr.Error()))
+			j.t.note("", "Journal spool "+e.Name()+" is unreadable and is kept: "+j.redactClaim(protocol.Diagnostic(openErr.Error())))
 			continue
 		}
 		if errors.Is(openErr, fs.ErrNotExist) {
@@ -441,14 +473,14 @@ func (j *durableJournal) settle(ctx context.Context, dir, name string) {
 		err = json.Unmarshal(b, &meta)
 	}
 	if err != nil {
-		j.t.note("", "Journal spool "+name+" has an unreadable record and is kept: "+protocol.Diagnostic(err.Error()))
+		j.t.note("", "Journal spool "+name+" has an unreadable record and is kept: "+j.redactClaim(protocol.Diagnostic(err.Error())))
 		return
 	}
 	// The spool's own listing is authoritative, exactly as in Record: the
 	// recovered metadata may predate the last captured file, and the
 	// ledger still decides what is already handed off.
 	if err := j.handoff(ctx, dir, spoolFileEntries(dir), metaIdent(meta), meta.Role); err != nil {
-		j.t.note(meta.Member, "Journal handoff for launch "+name+" not confirmed; the spool is kept: "+protocol.Diagnostic(err.Error()))
+		j.t.note(meta.Member, "Journal handoff for launch "+name+" not confirmed; the spool is kept: "+j.redactClaim(protocol.Diagnostic(err.Error())))
 		return
 	}
 	// The summary must match the one the completing run logged under the
@@ -483,7 +515,7 @@ func (j *durableJournal) salvage(ctx context.Context, dir, name string) {
 		cause := ""
 		switch {
 		case err != nil:
-			cause = protocol.Diagnostic(err.Error())
+			cause = j.redactClaim(protocol.Diagnostic(err.Error()))
 		case meta.Member == "":
 			cause = "the recorded identity has no member"
 		}
@@ -507,7 +539,7 @@ func (j *durableJournal) salvage(ctx context.Context, dir, name string) {
 	files := spoolFileEntries(dir)
 	meta.Files = files
 	if err := j.handoff(ctx, dir, files, metaIdent(meta), meta.Role); err != nil {
-		j.t.note(meta.Member, "Journal handoff for interrupted launch "+name+" not confirmed; the spool is kept: "+protocol.Diagnostic(err.Error()))
+		j.t.note(meta.Member, "Journal handoff for interrupted launch "+name+" not confirmed; the spool is kept: "+j.redactClaim(protocol.Diagnostic(err.Error())))
 		return
 	}
 	j.logMeta(ctx, meta)

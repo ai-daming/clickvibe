@@ -80,7 +80,7 @@ type JournalSummary struct {
 	CLI          string         `json:"cli,omitempty"`
 	Model        string         `json:"model,omitempty"`
 	ArgvKey      string         `json:"argv_key,omitempty"`
-	NativeSource string         `json:"native_source,omitempty"` // the CLI's private state dir, recorded before exec so recovery can salvage from a surviving source
+	NativeSource string         `json:"native_source,omitempty"` // the CLI's private state dir, recorded before exec so recovery can salvage from a surviving source; local recovery metadata only — the outbound JournalKind event never carries it (see durableJournal.outbound)
 	StartedAt    string         `json:"started_at,omitempty"`
 	EndedAt      string         `json:"ended_at,omitempty"`
 	Outcome      string         `json:"outcome,omitempty"` // ok, failover, timeout, watchdog, error, cancelled, interrupted (recovery of a killed launch)
