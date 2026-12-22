@@ -177,5 +177,7 @@ func (e *claudeStreamExtractor) Text() string {
 	if e.sawStreamEvent {
 		return ""
 	}
-	return e.rawFallback.String()
+	// Non-JSON fallback text comes straight from an external process: it
+	// must be valid UTF-8 before it reaches a prompt or a member history.
+	return sanitizeUTF8(e.rawFallback.String())
 }

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -140,7 +141,8 @@ func (t *tappedWriter) Write(p []byte) (int, error) {
 }
 
 // boundedTail keeps the last max bytes written to it: a diagnostic tail,
-// never an unbounded buffer.
+// never an unbounded buffer. Drops cut back to a UTF-8 character boundary,
+// so a rune split across Write calls or across the drop point stays whole.
 type boundedTail struct {
 	buf []byte
 	max int
@@ -149,12 +151,33 @@ type boundedTail struct {
 func (b *boundedTail) Write(p []byte) (int, error) {
 	b.buf = append(b.buf, p...)
 	if over := len(b.buf) - b.max; over > 0 {
+		// The byte at the drop point may sit inside a multibyte rune whose
+		// head is already dropped: skip its orphaned continuation bytes too.
+		for n := 0; over < len(b.buf) && isCont(b.buf[over]) && n < utf8.UTFMax; n++ {
+			over++
+		}
 		b.buf = b.buf[over:]
 	}
 	return len(p), nil
 }
 
-func (b *boundedTail) bytes() []byte { return b.buf }
+// bytes returns the kept tail, with a trailing incomplete rune (one cut off
+// by the byte bound, or by the stream ending mid-character) dropped whole so
+// the result is valid UTF-8.
+func (b *boundedTail) bytes() []byte {
+	out := b.buf
+	n := len(out)
+	for i := n - 1; i >= 0 && i > n-utf8.UTFMax; i-- {
+		if isCont(out[i]) {
+			continue
+		}
+		if runeSizeAt(out[i]) > n-i {
+			out = out[:i]
+		}
+		break
+	}
+	return out
+}
 
 func newCommand(ctx context.Context, argv []string, dir string, env []string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
@@ -240,6 +263,68 @@ func scrubEnv() []string {
 	return env
 }
 
+// sanitizeUTF8 replaces malformed byte sequences with U+FFFD, so external
+// tool or model output that already contains illegal UTF-8 never reaches a
+// prompt, an event or a model CLI stdin.
+func sanitizeUTF8(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	return strings.ToValidUTF8(s, "\uFFFD")
+}
+
+func isCont(b byte) bool { return b&0xC0 == 0x80 }
+
+// runeSizeAt reports the full UTF-8 size a leading byte announces.
+func runeSizeAt(c byte) int {
+	switch {
+	case c < 0x80:
+		return 1
+	case c&0xE0 == 0xC0:
+		return 2
+	case c&0xF0 == 0xE0:
+		return 3
+	default:
+		return 4
+	}
+}
+
+// headCut keeps the first max bytes of s, cut back to a UTF-8 character
+// boundary so a multibyte rune straddling the limit is dropped whole.
+func headCut(s string, max int) string {
+	if max < 0 {
+		max = 0
+	}
+	if len(s) <= max {
+		return s
+	}
+	for max > 0 && isCont(s[max-1]) {
+		max--
+	}
+	// The byte now just before the cut is a rune start with only itself
+	// kept before the boundary: if it announces a longer rune, drop it.
+	if max > 0 && runeSizeAt(s[max-1]) > 1 {
+		max--
+	}
+	return s[:max]
+}
+
+// tailCut keeps the last max bytes of s, skipping the orphaned continuation
+// bytes of a rune whose head the cut dropped.
+func tailCut(s string, max int) string {
+	if max < 0 {
+		max = 0
+	}
+	if len(s) <= max {
+		return s
+	}
+	start := len(s) - max
+	for n := 0; start < len(s) && isCont(s[start]) && n < utf8.UTFMax; n++ {
+		start++
+	}
+	return s[start:]
+}
+
 func oneLine(s string) string {
 	s = strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\r' || r == '\t' {
@@ -253,7 +338,9 @@ func oneLine(s string) string {
 // tailLine flattens s to one line and keeps its LAST textBound bytes: a
 // long failure log's root cause sits at the end, so the kept cause carries
 // the tail and marks what was dropped, never just the head. The bound
-// stays the same memory bound as bound's.
+// stays the same memory bound as bound's. The tail is cut on a UTF-8
+// character boundary and malformed external bytes become U+FFFD, so the
+// kept cause is always valid UTF-8.
 func tailLine(s string) string {
 	s = strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\r' || r == '\t' {
@@ -262,16 +349,16 @@ func tailLine(s string) string {
 		return r
 	}, s)
 	if len(s) > textBound {
-		return "…[truncated]" + s[len(s)-textBound:]
+		return "…[truncated]" + tailCut(sanitizeUTF8(s), textBound)
 	}
-	return s
+	return sanitizeUTF8(s)
 }
 
 func bound(s string) string {
 	if len(s) > textBound {
-		return s[:textBound] + "…[truncated]"
+		return headCut(sanitizeUTF8(s), textBound) + "…[truncated]"
 	}
-	return s
+	return sanitizeUTF8(s)
 }
 
 func hexID(n int) string {
@@ -691,7 +778,7 @@ func (t *team) checks(ctx context.Context, wt string) error {
 			// Preserve both the first failure and the final test summary.
 			const side = textBound / 4
 			if len(out) > 2*side {
-				out = out[:side] + " … " + out[len(out)-side:]
+				out = headCut(out, side) + " … " + tailCut(out, side)
 			}
 			detail = " — " + oneLine(out)
 		}
