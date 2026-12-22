@@ -361,9 +361,14 @@ func TestQueueManualApprovalYieldsLane(t *testing.T) {
 		t.Fatalf("the second candidate's merge identity is wrong: %+v", h.mergeLog)
 	}
 
-	// Approving the outdated first candidate must fail.
-	if err := s.Act(ctx, p.Action{Action: "approve", Project: "alpha", Issue: "1", Head: r1.Head}); err == nil {
-		t.Fatal("approving the outdated candidate must fail")
+	// Approving the outdated first candidate is a normal queue entry (#664):
+	// the target moved past its baseline, so the candidate parks for a
+	// mechanical re-verification instead of surfacing an error.
+	if err := s.Act(ctx, p.Action{Action: "approve", Project: "alpha", Issue: "1", Head: r1.Head}); err != nil {
+		t.Fatalf("approving the outdated candidate must enter the merge queue: %v", err)
+	}
+	if d := readDecisionOr(t, ctx, pr, "1"); d.Hold != "queue" || d.Lane == nil || d.Lane.Head != r1.Head {
+		t.Fatalf("the approved candidate must park in the lane: %+v", d)
 	}
 	if len(h.mergeLog) != 1 {
 		t.Fatalf("the stale approval must not merge anything: %+v", h.mergeLog)

@@ -481,10 +481,11 @@ func TestQueueE2ECompositeResynthesisAfterApproval(t *testing.T) {
 	}
 	syn1 := it.PR.Head
 	// The target moves again before the human decides: the approval parks
-	// the carried synthesis for a composite re-verification.
+	// the carried synthesis for a composite re-verification. Since #664 the
+	// queue entry is a normal accepted outcome, not an error.
 	queueAdvance(t, pr, "extra.txt", "extra\n")
-	if e := desk.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: b.ID, Head: syn1, RequestID: "human-b1"}); e == nil {
-		t.Fatal("approving a candidate whose baseline moved must park it, not merge it")
+	if e := desk.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: b.ID, Head: syn1, RequestID: "human-b1"}); e != nil {
+		t.Fatalf("approving a candidate whose baseline moved must park it in the merge queue: %v", e)
 	}
 	it, e = desk.Item(ctx, pr.Name, b.ID)
 	if e != nil || it.Status != "queue" {
