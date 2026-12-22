@@ -1,22 +1,48 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import App from './App'
+import { jsonResponse, projectsResponse } from './test/helpers'
+
+// The shell from #626 keeps its two views; the workspace view now mounts
+// the real workbench from #627. All API reads are mocked here.
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
+
+function stubFetch() {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (path: string) => {
+      if (path.startsWith('/api/projects')) return jsonResponse(projectsResponse())
+      if (path.startsWith('/api/conversations')) return jsonResponse({ conversations: [] })
+      if (path.startsWith('/api/items')) return jsonResponse({ items: [] })
+      throw new Error('unexpected fetch: ' + path)
+    }),
+  )
+}
 
 describe('App shell', () => {
-  it('renders the logo and the two navigation views', () => {
+  it('renders the logo and the two navigation views', async () => {
+    stubFetch()
     render(<App />)
     expect(screen.getByRole('img', { name: 'ClickVibe 标志' })).toBeInTheDocument()
     expect(screen.getByRole('tab', { name: '需求工作台' })).toBeInTheDocument()
     expect(screen.getByRole('tab', { name: '运维与观察' })).toBeInTheDocument()
+    // The workspace boots: the starter page is the default landing.
+    expect(await screen.findByRole('button', { name: /新建需求/ })).toBeInTheDocument()
   })
 
-  it('defaults to the workspace view and switches to ops on click', async () => {
+  it('switches to the ops placeholder and back', async () => {
+    stubFetch()
     const user = userEvent.setup()
     render(<App />)
-    expect(screen.getByLabelText('需求工作台')).toBeInTheDocument()
     await user.click(screen.getByRole('tab', { name: '运维与观察' }))
     expect(screen.getByLabelText('运维与观察')).toBeInTheDocument()
-    expect(screen.queryByLabelText('需求工作台')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('会话列表')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('tab', { name: '需求工作台' }))
+    expect(screen.getByLabelText('会话列表')).toBeInTheDocument()
   })
 })
