@@ -22,6 +22,7 @@ import (
 )
 
 type Config struct {
+	Name        string `json:"name,omitempty"`
 	Server      string `json:"server"`
 	Runtime     string `json:"runtime"`
 	Capacity    int    `json:"capacity"`
@@ -52,6 +53,10 @@ type Config struct {
 type RunTeam func(context.Context, p.Job, p.Models, string, p.Sink, ...team.RunOption) (p.Result, error)
 
 func (c *Config) Validate() error {
+	if strings.TrimSpace(c.Name) == "" {
+		c.Name, _ = os.Hostname()
+	}
+	c.Name = p.RunnerName(c.Name)
 	u, e := url.Parse(c.Server)
 	if e != nil || u.Host == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || u.RawQuery != "" || u.Fragment != "" {
 		return errors.New("invalid server URL")
@@ -118,6 +123,7 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 	// claim's team.log, before any goroutine shares that client.
 	logger := slog.Default()
 	client := NewClient(c.Server, token, "", c.Runtime)
+	client.setRunner(c)
 	// Every exit path stops the reporter with the runner itself.
 	beatCtx, stopBeats := context.WithCancel(ctx)
 	defer stopBeats()
@@ -195,7 +201,8 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 			beating = true
 			go storageLoop(beatCtx, client, c, facts, logger)
 			go reportLoop(beatCtx, client, p.RunnerSnapshot{
-				ID:        RunnerID(c.Runtime),
+				ID:        client.runnerID,
+				Name:      client.runnerName,
 				Capacity:  c.Capacity,
 				Version:   runnerVersion(),
 				StartedAt: time.Now().UTC(),
@@ -323,6 +330,7 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 		tlog.Info("team finished", "status", result.Status, "duration_ms", time.Since(started).Milliseconds())
 	}()
 	client := NewClient(c.Server, token, j.Claim, dir)
+	client.setRunner(c)
 	// The only logger swap, made before the client reaches the heartbeat
 	// goroutine or the run.
 	client.bgLog = tlog

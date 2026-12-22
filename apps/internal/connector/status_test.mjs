@@ -144,12 +144,12 @@ const fireVisibility = (s) => (s.doc.listeners.visibilitychange || []).forEach((
 /* 契约冻结的完整样例：Runner 容量/活跃/在线、Team、项目队列与渠道。 */
 const SAMPLE = {
   runners: [
-    { id: 'runner-a', capacity: 2, active: 1, version: 'dev',
+    { id: 'runner-a', name: 'mac', capacity: 2, active: 1, version: 'dev',
       started_at: '2026-12-20T00:00:00Z', last_seen: '2026-12-20T00:05:00Z', online: true },
     { id: 'runner-b', capacity: 1, active: 1, version: 'v1.2.3',
       started_at: '2026-12-19T00:00:00Z', last_seen: '2026-12-20T00:04:00Z', online: false },
   ],
-  teams: [{ project: 'foo', issue: '12', ttl_seconds: 60, waiting: true, started: true }],
+  teams: [{ project: 'foo', issue: '12', runner_id: 'runner-a', runner_name: 'mac', ttl_seconds: 60, waiting: true, started: true }],
   projects: [{
     name: 'foo', kind: 'local', base: 'main', manual: false, require_spec: false,
     queue: [
@@ -196,15 +196,18 @@ test('读取契约：独立 fetch 只读 GET /api/status，no-store，共享 api
 test('渲染全部契约字段：容量、失联、Team、队列顺序与连续失败、中文开关、渠道', async () => {
   const s = await openStatus();
   const t = textOf(s.doc.registry['status-body']);
-  assert.ok(t.includes('在线 Runner 1 台 · 运行中 1 / 2（可再领 1 单）'), 'summary line missing');
+  assert.ok(t.includes('在线 Runner 1 台 · 失联 1 台 · 运行中 1 / 2（可再领 1 单）'), 'summary line missing');
   assert.ok(t.includes('runner-a') && t.includes('在线') && t.includes('版本：dev'));
-  assert.ok(t.includes('容量：2 · 活跃 1') && t.includes('剩余容量：1'));
+  assert.ok(t.includes('活跃 / 容量：1 / 2') && t.includes('剩余容量：1'));
   assert.ok(t.includes('启动时间：') && t.includes('最近上报：'));
   assert.ok(t.includes('runner-b') && t.includes('失联') && t.includes('超过失联阈值未上报'));
   const cards = walk(s.doc.registry['status-body'], [])
-    .filter((e) => String(e.className || '').includes('runner'));
+    .filter((e) => String(e.className || '').split(' ').includes('runner'));
   const offline = cards.find((c) => textOf(c).includes('runner-b'));
   assert.ok(offline, 'offline runner card missing');
+  const mac = cards.find((c) => c.className === 'runner' && textOf(c).includes('runner-a'));
+  assert.ok(textOf(mac).includes('mac') && textOf(mac).includes('foo · #12'));
+  assert.ok(!textOf(offline).includes('foo · #12'), 'Team must appear only under its issuing Runner');
   assert.ok(String(offline.className).includes('offline'), 'offline card needs offline class');
   assert.ok(!textOf(offline).includes('剩余容量'), 'offline runner must not show remaining capacity');
   assert.ok(t.includes('foo · #12') && t.includes('已启动') && t.includes('等待答复'));
@@ -241,10 +244,10 @@ test('汇总行：多台在线按活跃合计与逐台剩余相加，超容量�
   const t = textOf(s.doc.registry['status-body']);
   // 活跃合计 1+3+4=8 与下方卡片口径一致；可再领逐台 max(0,容-活)=1+0+0=1，
   // 超容量节点不虚增其它节点的可再领数；失联 r-d 完全排除。
-  assert.ok(t.includes('在线 Runner 3 台 · 运行中 8 / 6（可再领 1 单）'),
+  assert.ok(t.includes('在线 Runner 3 台 · 失联 1 台 · 运行中 8 / 6（可再领 1 单）'),
     'run=active total 8, spare=sum(max(0,cap-active))=1, got: ' + t);
   const over = walk(s.doc.registry['status-body'], [])
-    .find((e) => String(e.className || '').includes('runner') && textOf(e).includes('r-c'));
+    .find((e) => String(e.className || '').split(' ').includes('runner') && textOf(e).includes('r-c'));
   assert.ok(over && textOf(over).includes('剩余容量：0'), 'over-capacity must count as 0 remaining');
   // 多 Runner 混合：超容量与有余量并存，可再领只累加有余量的节点。
   const mixed = JSON.parse(JSON.stringify(multi));
@@ -256,7 +259,7 @@ test('汇总行：多台在线按活跃合计与逐台剩余相加，超容量�
   ];
   const s2 = await openStatus(mixed);
   assert.ok(textOf(s2.doc.registry['status-body'])
-    .includes('在线 Runner 2 台 · 运行中 4 / 5（可再领 3 单）'),
+    .includes('在线 Runner 2 台 · 失联 0 台 · 运行中 4 / 5（可再领 3 单）'),
     'mixed over/under capacity must sum per runner, got: ' + textOf(s2.doc.registry['status-body']));
 });
 
@@ -288,7 +291,7 @@ test('渠道：Intake 标明最近调用，飞书标签固定且 connected/webho
 test('Runner 失联不标成未启用，渠道禁用不标成失联', async () => {
   const s = await openStatus();
   const nodes = walk(s.doc.registry['status-body'], []);
-  const runnerCard = nodes.find((e) => String(e.className || '').includes('runner')
+  const runnerCard = nodes.find((e) => String(e.className || '').split(' ').includes('runner')
     && textOf(e).includes('runner-b'));
   assert.ok(runnerCard, 'offline runner card missing');
   assert.ok(!textOf(runnerCard).includes('未启用'), 'offline runner must not be labelled 未启用');
@@ -618,8 +621,8 @@ test('空快照：数组为空给出空态文案与 0 汇总且不报错', async
   };
   const s = await openStatus(empty);
   const t = textOf(s.doc.registry['status-body']);
-  assert.ok(t.includes('暂无在线 Runner。') && t.includes('当前没有活跃 Team。') && t.includes('暂无项目。'));
-  assert.ok(t.includes('在线 Runner 0 台 · 运行中 0 / 0（可再领 0 单）'));
+  assert.ok(t.includes('暂无 Runner 上报') && t.includes('当前没有活跃 Team。') && t.includes('暂无项目。'));
+  assert.ok(t.includes('在线 Runner 0 台 · 失联 0 台 · 运行中 0 / 0（可再领 0 单）'));
   assert.strictEqual(s.doc.registry['status-banner'].className, 'banner empty');
 });
 
@@ -667,7 +670,7 @@ test('Team 标题与空/缺失/合法/非法快照：标题可选、空态提示
     return d;
   };
   const teamCard = (s, project) => walk(s.doc.registry['status-body'], [])
-    .find((e) => String(e.className || '').includes('team') && textOf(e).includes(project));
+    .find((e) => e.className === 'team' && textOf(e).includes(project));
   // 标题可选：存在即展示；非字符串按缺失处理；旧响应缺字段照常渲染。
   const withTitle = mkTeam((tm) => { tm.title = 'feat: demo'; });
   let s = await openStatus(withTitle);
@@ -860,3 +863,20 @@ test('needs_input 顶部原因行：具体卡点原因直接呈现，缺失 deta
   if (failed) { console.error('\n' + failed + ' test(s) failed'); process.exit(1); }
   console.log('\nall ' + tests.length + ' tests passed');
 })();
+
+test('按 Runner ID 分组同名节点，心跳缺失时仍保留 Team 归属', async () => {
+  const d = JSON.parse(JSON.stringify(SAMPLE));
+  d.runners[1].name = 'mac';
+  d.teams.push(
+    { project: 'foo', issue: '13', stage: '独立审查中', runner_id: 'runner-b', runner_name: 'mac', ttl_seconds: 20, started: true, waiting: false },
+    { project: 'bar', issue: '14', runner_id: 'runner-c', runner_name: 'ubuntu', ttl_seconds: 10, started: false, waiting: false },
+    { project: 'bar', issue: '15', ttl_seconds: 9, started: true, waiting: false }
+  );
+  const s = await openStatus(d);
+  const cards = walk(s.doc.registry['status-body']).filter((e) => String(e.className || '').split(' ').includes('runner')).map(textOf);
+  assert.equal(cards.length, 4);
+  assert.ok(cards[0].includes('#12') && !cards[0].includes('#13'));
+  assert.ok(cards[1].includes('#13') && cards[1].includes('失联') && cards[1].includes('独立审查中'));
+  assert.ok(cards[2].includes('ubuntu') && cards[2].includes('暂无心跳') && cards[2].includes('#14'));
+  assert.ok(cards[3].includes('未记录 Runner') && cards[3].includes('#15'));
+});

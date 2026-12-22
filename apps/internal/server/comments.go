@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -207,7 +208,11 @@ func (s *Server) started(key string) error {
 	*l = n
 	it := p.Item{Project: l.Job.Project.Name, Issue: l.Job.Issue, Status: "running"}
 	s.progressChanged(it.Project, it.Issue, true)
-	s.announce(key, "start", it, "✅ Team 已领取 Issue #"+it.Issue.ID+"，开始干活了。")
+	team := "Team"
+	if l.RunnerName != "" {
+		team = l.RunnerName + " 上的 Team"
+	}
+	s.announce(key, "start", it, "✅ Issue #"+it.Issue.ID+" 已由 "+team+" 领取，开始干活了。")
 	return nil
 }
 
@@ -247,7 +252,15 @@ func (s *Server) comments(ctx context.Context, key string) ([]p.Comment, error) 
 	if err != nil {
 		return nil, err
 	}
-	return teamComments(ctx, s.hosts[j.Project.Name], j.Issue.ID, d)
+	cs, err := teamComments(ctx, s.hosts[j.Project.Name], j.Issue.ID, d)
+	if err != nil {
+		return nil, err
+	}
+	cs = slices.Clone(cs)
+	for i := range cs {
+		cs[i].At = cs[i].At.UTC()
+	}
+	return cs, nil
 }
 
 // Old teams still running through a runner upgrade read the same thread.
