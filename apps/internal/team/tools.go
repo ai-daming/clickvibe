@@ -68,7 +68,7 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 		defs = append(defs, modeltools.Definition{Name: "cv_" + name, Description: description, Schema: schema})
 	}
 	add("team", "See the team, roles, availability and worker capacity. Pass member to see a teammate's task, status, latest completed result and shared files. Pass member and artifact with an optional byte offset to read a page of a file from a member's shared artifacts directory; repeated calls with the returned offset page through large or UTF-8 text, and binary files come back as base64.", "member?", "artifact?", "offset?")
-	add("talk", "Send a private, free-form message to a teammate by ID (including lead and review).", "to", "message")
+	add("talk", "Send a private, free-form message to a teammate by ID (including lead and review). A Lead message can resume a worker's checkout. A message alone never delivers changes.", "to", "message")
 	add("inbox", "Read your new messages.")
 	if board {
 		readDesc := "Read public posts newest first across managed projects. Filter by query (text), project, issue or mine. Pass next_before as before with the same filters to continue. Posts include quoted excerpts."
@@ -108,24 +108,25 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 }
 
 type toolSession struct {
-	inboxSuffix  string // only the appended message part of a cv_exec result
-	ctx          context.Context
-	team         *team
-	me           *member
-	defs         []modeltools.Definition
-	prog         *progressTracker // tool-call activity signal for the member watchdog
-	gen          int              // the member history generation this session was born in
-	reply        bool
-	mb           *sessionMailbox // ordered claim window over the member's inbox (#735)
-	initial      []msg           // batches this session's model actually saw; received-logged at CLI start
-	mu           sync.Mutex
-	receipts     map[string]receipt
-	next         operation
-	used         bool
-	closed       bool
-	attempt      int         // 1-based attempt within this member round (fallback order); set by the round loop
-	launch       *launchSpan // one actual CLI launch; nil without an attached journal
-	answeredLead bool        // this session sent a private message to the lead
+	resumedWorker bool
+	inboxSuffix   string // only the appended message part of a cv_exec result
+	ctx           context.Context
+	team          *team
+	me            *member
+	defs          []modeltools.Definition
+	prog          *progressTracker // tool-call activity signal for the member watchdog
+	gen           int              // the member history generation this session was born in
+	reply         bool
+	mb            *sessionMailbox // ordered claim window over the member's inbox (#735)
+	initial       []msg           // batches this session's model actually saw; received-logged at CLI start
+	mu            sync.Mutex
+	receipts      map[string]receipt
+	next          operation
+	used          bool
+	closed        bool
+	attempt       int         // 1-based attempt within this member round (fallback order); set by the round loop
+	launch        *launchSpan // one actual CLI launch; nil without an attached journal
+	answeredLead  bool        // this session sent a private message to the lead
 }
 type receipt struct {
 	key    string
@@ -403,8 +404,12 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			if err := t.queueMessage(s.ctx, m.id, op.To, op.Message); err != nil {
 				return "", err
 			}
-		} else if err := t.deliver(s.ctx, m.id, op.To, op.Message); err != nil {
-			return "", err
+		} else {
+			resumed, err := t.deliver(s.ctx, m.id, op.To, op.Message)
+			if err != nil {
+				return "", err
+			}
+			s.resumedWorker = s.resumedWorker || resumed
 		}
 		if op.To == "lead" {
 			s.answeredLead = true
