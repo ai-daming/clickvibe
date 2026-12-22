@@ -167,9 +167,7 @@ func TestPrivateGitCaptureImportsWorkerCommitAndDirtyChanges(t *testing.T) {
 	if err := os.MkdirAll(hooks, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(hooks, "pre-commit"), []byte("#!/bin/sh\nexit 9\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	publishScript(t, filepath.Join(hooks, "pre-commit"), []byte("#!/bin/sh\nexit 9\n"))
 	privateGitTestRun(t, wt, "config", "--local", "core.hooksPath", hooks)
 	privateGitTestRun(t, wt, "config", "--local", "commit.gpgsign", "true")
 	privateGitTestRun(t, wt, "config", "--local", "gpg.program", "/bin/false")

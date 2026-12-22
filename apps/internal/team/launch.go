@@ -375,3 +375,13 @@ func (t *tappedLaunchWriter) Write(p []byte) (int, error) {
 	t.cap.write(t.stream, p)
 	return t.w.Write(p)
 }
+
+// FailureText forwards the wrapped stream extractor's structured failure
+// evidence, so the command failure diagnostic still sees it when the
+// launch capture taps stdout.
+func (t *tappedLaunchWriter) FailureText() string {
+	if f, ok := t.w.(interface{ FailureText() string }); ok {
+		return f.FailureText()
+	}
+	return ""
+}

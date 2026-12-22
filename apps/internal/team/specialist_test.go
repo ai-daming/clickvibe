@@ -267,9 +267,7 @@ esac
 echo 'turn finished'
 `, data, skillBody)
 	script := filepath.Join(bin, "designer")
-	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	publishScript(t, script, []byte(sh))
 	// The extra argv token is private configuration and must never reach a log.
 	return []string{script, "--profile=private-model-flag"}
 }

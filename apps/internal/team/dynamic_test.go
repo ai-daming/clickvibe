@@ -66,9 +66,7 @@ case $n in
 esac
 `, data, rounds)
 	script := filepath.Join(bin, filepath.Base(data))
-	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	publishScript(t, script, []byte(sh))
 	return []string{script}
 }
 

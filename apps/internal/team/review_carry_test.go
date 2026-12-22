@@ -138,9 +138,7 @@ echo "$id work" > "$id.txt"
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_done","arguments":{"summary":"done"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo 'I finished this turn.'
 `
-	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	publishScript(t, script, []byte(sh))
 	worker := []string{script}
 	review := fakeModelIn(t, bin, "review", `test -f w1.txt || exit 15`, []string{
 		`{"name":"cv_approve","arguments":{"summary":"partial round ok"}}`,

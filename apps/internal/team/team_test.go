@@ -90,9 +90,7 @@ if [ -n "$params" ]; then
 fi
 echo "Completed the tool request"
 `, data, pre, data)
-	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	publishScript(t, script, []byte(sh))
 	return []string{script}
 }
 
@@ -119,9 +117,7 @@ done
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_done","arguments":{"summary":"ok"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo 'I finished this turn.'
 `, barrier, barrier, wanted)
-	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	publishScript(t, script, []byte(sh))
 	return []string{script}
 }
 
@@ -566,13 +562,12 @@ func TestCherryPickConflictReportedToLead(t *testing.T) {
 	// both workers edit base.txt with distinct content derived from their id
 	os.MkdirAll(bin, 0o755)
 	worker := filepath.Join(bin, "worker")
-	os.WriteFile(worker, []byte(`#!/bin/sh
+	publishScript(t, worker, []byte(`#!/bin/sh
 id=$(sed -n '1s/^Agent: //p'); [ -n "$id" ] || { echo "missing id" >&2; exit 1; }
 echo "content-of-$id" > base.txt
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_done","arguments":{"summary":"edited base"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo 'I finished this turn.'
-`), 0o755)
-	os.Chmod(worker, 0o755)
+`))
 	reviewer := fakeModelIn(t, bin, "reviewer", "", []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
 	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: []string{worker}, Reviewer: reviewer, TimeoutSeconds: 30}
@@ -608,12 +603,10 @@ func TestTimeoutCancelsModelProcessAndDescendants(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer syscall.Close(fd)
-	if err := os.WriteFile(hang, []byte(fmt.Sprintf(`#!/bin/sh
+	publishScript(t, hang, []byte(fmt.Sprintf(`#!/bin/sh
 (printf x; exec sleep 30) > %q &
 wait
-`, pipe)), 0755); err != nil {
-		t.Fatal(err)
-	}
+`, pipe)))
 	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: []string{hang}, TimeoutSeconds: 2}
 	job := baseJob(repo)

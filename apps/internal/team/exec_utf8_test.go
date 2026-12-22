@@ -107,7 +107,7 @@ func TestBoundExactFitKeepsCompleteRunes(t *testing.T) {
 // bound on the short path.
 func TestBoundSanitizesBeforeSizeDecision(t *testing.T) {
 	for _, bad := range []string{strings.Repeat("\xffa", textBound/2), strings.Repeat("\xff中", textBound/4)} {
-		for name, got := range map[string]string{"bound": bound(bad), "tailLine": tailLine(bad)} {
+		for name, got := range map[string]string{"bound": bound(bad), "tailLine": tailLine(bad, textBound)} {
 			if !utf8.ValidString(got) {
 				t.Fatalf("%s: invalid UTF-8", name)
 			}
@@ -126,7 +126,7 @@ func TestBoundSanitizesBeforeSizeDecision(t *testing.T) {
 func TestTailLineCutsOnUTF8CharacterBoundaries(t *testing.T) {
 	for _, inside := range []int{1, 2, 3} {
 		s := strings.Repeat("a", textBound) + "中" + strings.Repeat("b", textBound-inside)
-		got := tailLine(s)
+		got := tailLine(s, textBound)
 		if !utf8.ValidString(got) {
 			t.Fatalf("inside=%d: tailLine produced invalid UTF-8", inside)
 		}
@@ -141,7 +141,7 @@ func TestTailLineCutsOnUTF8CharacterBoundaries(t *testing.T) {
 			t.Fatalf("inside=%d: tail fragment lost", inside)
 		}
 	}
-	if got := tailLine("a\nb\tc"); got != "a b c" {
+	if got := tailLine("a\nb\tc", textBound); got != "a b c" {
 		t.Fatalf("short text flattening changed: %q", got)
 	}
 }
@@ -240,7 +240,7 @@ func TestSanitizeInvalidExternalText(t *testing.T) {
 	bad := "ok \xff broken \xc3\x28 tail 中"
 	for name, got := range map[string]string{
 		"bound":    bound(bad),
-		"tailLine": tailLine(bad),
+		"tailLine": tailLine(bad, textBound),
 		"oneLine":  oneLine(bad),
 	} {
 		if !utf8.ValidString(got) {
@@ -256,9 +256,7 @@ func TestSanitizeInvalidExternalText(t *testing.T) {
 func TestModelFailureCauseStaysValidUTF8(t *testing.T) {
 	script := filepath.Join(t.TempDir(), "badmodel")
 	sh := "#!/bin/sh\nprintf 'context \\xff\\xfe 中文 rate limit reached\\n' >&2\nexit 3\n"
-	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	publishScript(t, script, []byte(sh))
 	_, err := runCommandWithStdout(t.Context(), []string{script}, "", "", nil, nil, nil, nil)
 	if err == nil {
 		t.Fatal("expected the fake model to fail")
@@ -349,9 +347,7 @@ else
   cat > %q || exit 10
 fi
 `, saved, saved)
-	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	publishScript(t, script, []byte(sh))
 	return script
 }
 
@@ -372,7 +368,7 @@ func TestModelStdinStaysValidUTF8(t *testing.T) {
 	var b strings.Builder
 	b.WriteString("You are the worker.\n\n# History\n")
 	b.WriteString("- lead: " + bound(history) + "\n")
-	b.WriteString("- system: " + tailLine("check failed: context \xff broken 中文 rate limit reached") + "\n")
+	b.WriteString("- system: " + tailLine("check failed: context \xff broken 中文 rate limit reached", textBound) + "\n")
 	prompt := b.String()
 	if !utf8.ValidString(prompt) {
 		t.Fatal("composed prompt is invalid UTF-8 before the call")

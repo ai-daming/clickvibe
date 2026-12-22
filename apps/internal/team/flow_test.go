@@ -31,9 +31,7 @@ fi
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_done","arguments":{"summary":"ok"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo 'I finished this turn.'
 `, marker)
-	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	publishScript(t, script, []byte(sh))
 	return []string{script}
 }
 

@@ -85,9 +85,7 @@ else
 fi
 echo done
 `, filepath.Join(bin, "sec.lines"), filepath.Join(bin, "peer.lines"))
-	if err := os.WriteFile(filepath.Join(bin, "sec"), []byte(secScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	publishScript(t, filepath.Join(bin, "sec"), []byte(secScript))
 	sec := []string{filepath.Join(bin, "sec")}
 	peerScript := fmt.Sprintf(`#!/bin/sh
 sd=%q
@@ -104,9 +102,7 @@ if [ "$(cat "$sd.pwd")" = "$(cat "$pd.pwd")" ]; then echo "the two reviewers sha
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_changes","arguments":{"summary":"advisory: the naming could be clearer, no functional concern"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo done
 `, filepath.Join(bin, "peer.lines"), filepath.Join(bin, "sec.lines"))
-	if err := os.WriteFile(filepath.Join(bin, "peer"), []byte(peerScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	publishScript(t, filepath.Join(bin, "peer"), []byte(peerScript))
 	peer := []string{filepath.Join(bin, "peer")}
 	// The default delivery reviewer: the first session approves while
 	// resolving the specialist's blocker, the second approves with nothing
@@ -667,9 +663,7 @@ else
 fi
 echo done
 `, filepath.Join(bin, "w.lines"), mark)
-	if err := os.WriteFile(filepath.Join(bin, "w"), []byte(wScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	publishScript(t, filepath.Join(bin, "w"), []byte(wScript))
 	worker := []string{filepath.Join(bin, "w")}
 	// The reviewer asks the author first; its second turn waits — bounded,
 	// failing explicitly on timeout — for the author's talk to complete
@@ -688,9 +682,7 @@ else
 fi
 echo done
 `, filepath.Join(bin, "rev1.lines"), mark, mark)
-	if err := os.WriteFile(filepath.Join(bin, "rev1"), []byte(revScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	publishScript(t, filepath.Join(bin, "rev1"), []byte(revScript))
 	sink := &recSink{memSink: memSink{repo: repo}}
 	r := runOK(t, t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: []string{filepath.Join(bin, "rev1")}, TimeoutSeconds: 30}, dir, sink)
 	rec := rounds(sink)

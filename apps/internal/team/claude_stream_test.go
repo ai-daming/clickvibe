@@ -163,6 +163,107 @@ func TestClaudeStreamExtractor(t *testing.T) {
 			t.Fatalf("got %q", got)
 		}
 	})
+
+	t.Run("structured error result is extracted without assistant or tool_result", func(t *testing.T) {
+		ex := newClaudeStreamExtractor()
+		lines := []string{
+			`{"type":"system","subtype":"init"}`,
+			`{"type":"assistant","message":{"content":[{"type":"text","text":"The docs mention 429 rate limit but this is ordinary prose."}]}}`,
+			`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"API Error: 429 rate_limit_error from a test fixture"}]}}`,
+			`{"type":"result","subtype":"success","is_error":true,"result":"API Error: 429 {\"code\":\"1308\",\"message\":\"已达到 5 小时的使用上限。您的限额将在 2026-12-22 15:01:56 重置。\"}"}`,
+		}
+		_, _ = ex.Write([]byte(strings.Join(lines, "\n")))
+		got := ex.FailureText()
+		if !strings.Contains(got, "429") || !strings.Contains(got, "1308") || !strings.Contains(got, "已达到 5 小时的使用上限") {
+			t.Fatalf("structured error result not extracted: %q", got)
+		}
+		if strings.Contains(got, "ordinary prose") || strings.Contains(got, "test fixture") {
+			t.Fatalf("ordinary assistant/tool_result text leaked into failure cause: %q", got)
+		}
+	})
+
+	t.Run("provider marker before a long benign suffix stays in the evidence", func(t *testing.T) {
+		ex := newClaudeStreamExtractor()
+		marker := "API Error: 429 {\"code\":\"1308\",\"message\":\"已达到 5 小时的使用上限。\"}"
+		// The benign suffix pushes the total far past both the head and tail
+		// evidence windows: the marker sits only in the head.
+		result := marker + " " + strings.Repeat("benign ", 3*textBound/7)
+		_, _ = ex.Write([]byte(claudeResultErrorLine(result)))
+		got := ex.FailureText()
+		if !strings.Contains(got, "429") || !strings.Contains(got, "1308") {
+			t.Fatalf("classification evidence lost the provider marker: %q", got)
+		}
+		if len(got) > 2*maxFailureEvidence+len(marker)+128 {
+			t.Fatalf("failure evidence must stay bounded, got %d bytes", len(got))
+		}
+	})
+
+	t.Run("repeated structured events beyond the cap keep failureHead bounded", func(t *testing.T) {
+		ex := newClaudeStreamExtractor()
+		ev := `{"type":"error","error":{"type":"rate_limit_error","message":"429 limited"}}`
+		for i := 0; i < 5*maxFailureEvidence; i++ {
+			_, _ = ex.Write([]byte(ev + "\n"))
+		}
+		if len(ex.failureHead) > maxFailureEvidence {
+			t.Fatalf("failureHead grew past its cap: %d bytes", len(ex.failureHead))
+		}
+		n := len(ex.failureHead)
+		for i := 0; i < 100; i++ {
+			_, _ = ex.Write([]byte(ev + "\n"))
+		}
+		if len(ex.failureHead) != n {
+			t.Fatalf("failureHead kept growing after reaching the cap: %d -> %d bytes", n, len(ex.failureHead))
+		}
+		if got := ex.FailureText(); !strings.Contains(got, "429") {
+			t.Fatalf("failure evidence lost the cause: %q", got)
+		}
+	})
+
+	t.Run("top-level error event extracts structured fields and redacts credentials", func(t *testing.T) {
+		ex := newClaudeStreamExtractor()
+		_, _ = ex.Write([]byte(`{"type":"error","error":{"type":"rate_limit_error","message":"429 too many requests token=ghp_SuperSecretValue123"}}` + "\n"))
+		got := ex.FailureText()
+		if !strings.Contains(got, "rate_limit_error") || !strings.Contains(got, "429") {
+			t.Fatalf("top-level error event not extracted: %q", got)
+		}
+		if strings.Contains(got, "ghp_SuperSecretValue123") || !strings.Contains(got, "[redacted]") {
+			t.Fatalf("credential must be redacted: %q", got)
+		}
+	})
+
+	t.Run("ordinary assistant and tool_result events never become failure text", func(t *testing.T) {
+		ex := newClaudeStreamExtractor()
+		lines := []string{
+			`{"type":"system","subtype":"init"}`,
+			`{"type":"assistant","message":{"content":[{"type":"text","text":"We should handle 429 rate limit and error 1308 gracefully."}]}}`,
+			`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"HTTP 503 service unavailable rate limit"}]}}`,
+			`{"type":"result","subtype":"success","is_error":false,"result":"Review complete; noted 429 handling."}`,
+		}
+		_, _ = ex.Write([]byte(strings.Join(lines, "\n") + "\n"))
+		if got := ex.FailureText(); got != "" {
+			t.Fatalf("ordinary stream events must not produce a failure cause, got %q", got)
+		}
+	})
+
+	t.Run("plain wrapper stdout stays raw model output and never classifies", func(t *testing.T) {
+		ex := newClaudeStreamExtractor()
+		payload := strings.Repeat("padding noise ", 2000) + `API Error: 429 rate_limit_error token=ghp_SuperSecretValue123`
+		_, _ = ex.Write([]byte(payload + "\n"))
+		// A plain wrapper's stdout is normal model output: Text() keeps it
+		// verbatim (bounded only by the raw fallback cap) and is never redacted.
+		got := ex.Text()
+		if !strings.HasPrefix(got, "padding noise") || !strings.HasSuffix(got, "token=ghp_SuperSecretValue123") {
+			t.Fatalf("plain wrapper Text() contract broken, got %q", got)
+		}
+		if len(got) > maxClaudeRawFallback {
+			t.Fatalf("plain fallback Text() must stay bounded, got %d bytes", len(got))
+		}
+		// Plain text mentioning 429 is never failure evidence: it is ordinary
+		// output, and classification reads only structured stream errors.
+		if got := ex.FailureText(); got != "" {
+			t.Fatalf("plain fallback must not become failure evidence, got %q", got)
+		}
+	})
 }
 
 func TestParseProcStat(t *testing.T) {

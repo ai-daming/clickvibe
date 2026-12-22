@@ -38,9 +38,7 @@ cat > "$d.in-$n.md" || exit 22
 echo %q >&2
 exit 1
 `, data, stderr)
-	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	publishScript(t, script, []byte(sh))
 	return []string{script}
 }
 
@@ -96,9 +94,7 @@ i=0
 while [ $i -lt 400 ]; do echo "tick $i"; sleep 0.5; i=$((i+1)); done
 : > "$d.slow-done"
 `, data)
-	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	publishScript(t, script, []byte(sh))
 	return []string{script}
 }
 
@@ -134,9 +130,7 @@ i=0
 while [ $i -lt 400 ]; do echo "tick $i"; sleep 0.5; i=$((i+1)); done
 : > %q
 `, data, filepath.Join(bin, name+".slow-done"))
-	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	publishScript(t, script, []byte(sh))
 	return []string{script}
 }
 
@@ -165,9 +159,7 @@ while [ $i -lt 300 ]; do
 echo %q >&2
 exit 1
 `, data, peerDataPrefix, stderr)
-	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	publishScript(t, script, []byte(sh))
 	return []string{script}
 }
 
@@ -400,7 +392,7 @@ func TestModelTimeoutIsNotAutoWait(t *testing.T) {
 		`{"name":"cv_needs_input","arguments":{"summary":"worker round timed out"}}`,
 	})
 	hang := filepath.Join(bin, "hang")
-	os.WriteFile(hang, []byte("#!/bin/sh\nsleep 30\n"), 0o755)
+	publishScript(t, hang, []byte("#!/bin/sh\nsleep 30\n"))
 	sink := &memSink{repo: repo}
 	models := protocol.Models{Lead: lead, Worker: []string{hang}, Reviewer: []string{"true"}, TimeoutSeconds: 2}
 	job := baseJob(repo)
@@ -448,7 +440,7 @@ func TestRunCommandClassifiesTransientStderr(t *testing.T) {
 	t.Parallel()
 	bin := t.TempDir()
 	limited := filepath.Join(bin, "limited")
-	os.WriteFile(limited, []byte("#!/bin/sh\necho 'API Error: 429 rate_limit_error' >&2\nexit 1\n"), 0o755)
+	publishScript(t, limited, []byte("#!/bin/sh\necho 'API Error: 429 rate_limit_error' >&2\nexit 1\n"))
 	_, err := runCommand(context.Background(), []string{limited}, "", "", nil)
 	if err == nil || !protocol.IsTransient(err) {
 		t.Fatalf("a rate-limited command failure is typed transient: %v", err)
@@ -457,19 +449,19 @@ func TestRunCommandClassifiesTransientStderr(t *testing.T) {
 		t.Fatalf("the cause stays bounded to the message: %v", err)
 	}
 	auth := filepath.Join(bin, "auth")
-	os.WriteFile(auth, []byte("#!/bin/sh\necho 'Error: invalid api key' >&2\nexit 1\n"), 0o755)
+	publishScript(t, auth, []byte("#!/bin/sh\necho 'Error: invalid api key' >&2\nexit 1\n"))
 	_, err = runCommand(context.Background(), []string{auth}, "", "", nil)
 	if err == nil || protocol.IsTransient(err) {
 		t.Fatalf("an authentication refusal is never transient: %v", err)
 	}
 	billing := filepath.Join(bin, "billing")
-	os.WriteFile(billing, []byte("#!/bin/sh\necho 'error: insufficient_quota: check your plan and billing details' >&2\nexit 1\n"), 0o755)
+	publishScript(t, billing, []byte("#!/bin/sh\necho 'error: insufficient_quota: check your plan and billing details' >&2\nexit 1\n"))
 	_, err = runCommand(context.Background(), []string{billing}, "", "", nil)
 	if err == nil || protocol.IsTransient(err) {
 		t.Fatalf("a permanent billing quota is never transient: %v", err)
 	}
 	plain := filepath.Join(bin, "plain")
-	os.WriteFile(plain, []byte("#!/bin/sh\nexit 3\n"), 0o755)
+	publishScript(t, plain, []byte("#!/bin/sh\nexit 3\n"))
 	_, err = runCommand(context.Background(), []string{plain}, "", "", nil)
 	if err == nil || protocol.IsTransient(err) {
 		t.Fatalf("a bare exit status carries no transient claim: %v", err)
@@ -488,7 +480,7 @@ func TestRunCommandClassifiesFromRawStderrBeforeBounding(t *testing.T) {
 	// The decisive wording sits at the very end: the one-line bounding cuts
 	// exactly the last bytes after the error prefix, so classifying the
 	// bounded line would keep only its headless remains.
-	os.WriteFile(script, []byte("#!/bin/sh\ni=0\nwhile [ $i -lt 300 ]; do echo 'padding line for the one-line bounding window 0123456789' >&2; i=$((i+1)); done\necho 'you have exceeded a secondary rate limit' >&2\nexit 1\n"), 0o755)
+	publishScript(t, script, []byte("#!/bin/sh\ni=0\nwhile [ $i -lt 300 ]; do echo 'padding line for the one-line bounding window 0123456789' >&2; i=$((i+1)); done\necho 'you have exceeded a secondary rate limit' >&2\nexit 1\n"))
 	_, err := runCommand(context.Background(), []string{script}, "", "", nil)
 	if err == nil || !protocol.IsTransient(err) {
 		t.Fatalf("the rate-limit wording at the tail must classify before bounding: %v", err)
@@ -500,7 +492,7 @@ func TestRunCommandClassifiesFromRawStderrBeforeBounding(t *testing.T) {
 	// And the same single judgment: a refusal in the exit error must not
 	// be overridden by retryable padding, and a refusal anywhere wins.
 	mixed := filepath.Join(bin, "mixed")
-	os.WriteFile(mixed, []byte("#!/bin/sh\necho 'Error: invalid api key' >&2\nexit 1\n"), 0o755)
+	publishScript(t, mixed, []byte("#!/bin/sh\necho 'Error: invalid api key' >&2\nexit 1\n"))
 	_, err = runCommand(context.Background(), []string{mixed}, "", "", nil)
 	if err == nil || protocol.IsTransient(err) {
 		t.Fatalf("the refusal decides: %v", err)

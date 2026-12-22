@@ -30,9 +30,7 @@ echo ok > q.txt
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_done","arguments":{"summary":"fast"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo done
 `
-	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	publishScript(t, script, []byte(sh))
 	return []string{script}
 }
 
@@ -47,9 +45,7 @@ echo ok > q.txt
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_done","arguments":{"summary":"tool ran to the end"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo done
 `, 5)
-	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	publishScript(t, script, []byte(sh))
 	return []string{script}
 }
 
@@ -347,9 +343,7 @@ if [ "$mode" = "silent_cpu" ]; then
 fi
 exit 49
 `, mode)
-	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	publishScript(t, script, []byte(sh))
 	return script
 }
 

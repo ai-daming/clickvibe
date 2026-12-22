@@ -63,7 +63,7 @@ func TestRoleFilesystemIsolation(t *testing.T) {
 		must(os.WriteFile(filepath.Join(d, "marker"), []byte("marker\n"), 0o644))
 	}
 	script := filepath.Join(t.TempDir(), "model")
-	must(os.WriteFile(script, []byte(roleIsolationScript), 0o755))
+	publishScript(t, script, []byte(roleIsolationScript))
 	tm.models.ShellFallback = append(tm.models.ShellFallback, script)
 	for _, m := range members {
 		ro := []string{repo, unrelated}

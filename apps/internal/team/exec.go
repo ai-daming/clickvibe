@@ -73,7 +73,6 @@ func runModelCommandWithStdout(ctx context.Context, argv, rawArgv []string, dir,
 	if len(argv) == 0 || argv[0] == "" {
 		return "", fmt.Errorf("empty argv")
 	}
-	cmd := newCommand(ctx, argv, dir, env)
 	var stdout bytes.Buffer
 	out := stdoutW
 	if out == nil {
@@ -94,6 +93,7 @@ func runModelCommandWithStdout(ctx context.Context, argv, rawArgv []string, dir,
 		out = &tappedWriter{w: out, tap: onOutput}
 		errW = &tappedWriter{w: errW, tap: onOutput}
 	}
+	cmd := newCommand(ctx, argv, dir, env)
 	cmd.Stdout = out
 	cmd.Stderr = errW
 	cmd.Stdin = strings.NewReader(stdin)
@@ -117,12 +117,43 @@ func runModelCommandWithStdout(ctx context.Context, argv, rawArgv []string, dir,
 		if len(bounded.bytes()) > 0 {
 			causeSource += "\n" + string(bounded.bytes())
 		}
-		var e error
-		if authNote := codexAuthFailureNote(rawArgv, causeSource); authNote != "" {
-			e = fmt.Errorf("%s: %s", filepath.Base(argv[0]), authNote)
-		} else {
-			e = fmt.Errorf("%s: %s", filepath.Base(argv[0]), redactSecrets(tailLine(causeSource)))
-		}
+		e := fmt.Errorf("%s: %s", filepath.Base(argv[0]), func() string {
+			if authNote := codexAuthFailureNote(rawArgv, causeSource); authNote != "" {
+				return authNote
+			}
+			// The exit status plus whatever the command printed on stderr stays
+			// the trailing context of any display below. Without a structured
+			// stdout failure this is the whole display at the same textBound
+			// budget as before the structured path existed; the smaller
+			// textBound/4 slice is reserved for the structured composition below.
+			exitContext := tailLine(redactSecrets(causeSource), textBound)
+			// A streaming model CLI (claude stream-json) may report its real
+			// provider error only on stdout, e.g. a result event with
+			// is_error:true or a top-level error event, while stderr is empty.
+			// Pull only that structured failure cause into the same diagnostic
+			// and classification input; ordinary assistant/tool output is not
+			// exposed by the extractor's FailureText. The extractor may sit
+			// behind the launch-capture or progress taps, which forward the
+			// failure text, so the real session wiring keeps this path too.
+			display := exitContext
+			if f, ok := stdoutW.(interface{ FailureText() string }); ok {
+				if failureText := strings.TrimSpace(f.FailureText()); failureText != "" {
+					// The exit context keeps a smaller slice here so the structured
+					// cause and the trailing status share one textBound-bounded line.
+					exitTail := tailLine(redactSecrets(causeSource), textBound/4)
+					causeSource += "\n" + failureText
+					// The structured provider cause may sit before a long benign
+					// suffix (also inside the extractor's own head+tail evidence),
+					// so a tail-only display would keep exactly the suffix and hide
+					// the reason. Show both ends of the structured cause plus the
+					// trailing exit context, still one bounded line.
+					display = flattenLine(bothEnds(redactSecrets(failureText), textBound/2) + " | " + exitTail)
+				}
+			}
+			// Redact before the tail cut: a credential straddling the cut would
+			// lose its keyword prefix and leak the value's kept suffix.
+			return display
+		}())
 		if len(rawArgv) > 0 {
 			mf := protocol.ClassifyModelFailure(rawArgv, causeSource, time.Now())
 			if mf.Kind != protocol.ModelFailureNone && mf.Kind != protocol.ModelFailurePermanent {
@@ -152,6 +183,16 @@ type tappedWriter struct {
 func (t *tappedWriter) Write(p []byte) (int, error) {
 	t.tap()
 	return t.w.Write(p)
+}
+
+// FailureText forwards a wrapped stream extractor's structured failure
+// evidence, so the command failure diagnostic still sees it through the
+// progress tap.
+func (t *tappedWriter) FailureText() string {
+	if f, ok := t.w.(interface{ FailureText() string }); ok {
+		return f.FailureText()
+	}
+	return ""
 }
 
 // boundedTail keeps the last max bytes written to it: a diagnostic tail,
@@ -202,7 +243,13 @@ func newCommand(ctx context.Context, argv []string, dir string, env []string) *e
 
 // secretPattern matches credential-shaped values in arbitrary stderr, e.g.
 // `Bearer <tok>`, `token: abc123`, `password=xyz`.
-var secretPattern = regexp.MustCompile(`(?i)\b(bearer|token|password|passwd|secret|api[_-]?key)\b[":= ]*[A-Za-z0-9._~+/=-]{4,}`)
+// The separator class covers tabs (and other whitespace) too: external
+// command output is redacted BEFORE flattenLine normalizes whitespace to
+// spaces, so a Bearer keyword and its value split by a raw tab must still
+// match, or the credential survives redaction and leaks in the diagnostic.
+// It also accepts JSON-escaped whitespace (\t, \n, \u0009, ...) for
+// credentials still serialized inside a structured error string.
+var secretPattern = regexp.MustCompile(`(?i)\b(bearer|token|password|passwd|secret|api[_-]?key)\b(?:\s|["=:]|\\[nrtbf]|\\u[0-9a-fA-F]{4})*[A-Za-z0-9._~+/=-]{4,}`)
 
 // redactSecrets replaces credential-shaped strings and the values of CV_* and
 // CLICKVIBE_* environment variables with [redacted], so a leaked credential
@@ -311,32 +358,49 @@ func tailCut(s string, max int) string {
 }
 
 func oneLine(s string) string {
-	s = strings.Map(func(r rune) rune {
+	return bound(flattenLine(s))
+}
+
+// flattenLine maps line breaks and tabs to spaces, so a diagnostic derived
+// from external output never spans multiple lines. Callers apply their own
+// size bound afterwards (oneLine head bound, tailLine tail bound, bothEnds
+// head+tail bound).
+func flattenLine(s string) string {
+	return strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\r' || r == '\t' {
 			return ' '
 		}
 		return r
 	}, s)
-	return bound(s)
 }
 
-// tailLine flattens s to one line and keeps its LAST textBound bytes: a
+// tailLine flattens s to one line and keeps its LAST max bytes: a
 // long failure log's root cause sits at the end, so the kept cause carries
-// the tail and marks what was dropped, never just the head. The bound
-// stays the same memory bound as bound's. Malformed external bytes become
+// the tail and marks what was dropped, never just the head. Malformed
+// external bytes become
 // U+FFFD before the size decision, so the replacement expansion can never
 // push the result past the bound, and the tail is cut on a UTF-8 character
 // boundary, so the kept cause is always valid UTF-8.
-func tailLine(s string) string {
-	s = strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\r' || r == '\t' {
-			return ' '
-		}
-		return r
-	}, s)
+func tailLine(s string, max int) string {
+	s = flattenLine(s)
 	s = sanitizeUTF8(s)
-	if len(s) > textBound {
-		return "…[truncated]" + tailCut(s, textBound)
+	if len(s) > max {
+		return "…[truncated]" + tailCut(s, max)
+	}
+	return s
+}
+
+// bothEnds flattens s to one line and, past max, keeps its FIRST and LAST
+// max/2 bytes joined by a truncation marker: a structured provider cause
+// whose marker sits at the start must stay visible even when a long benign
+// suffix follows it, while the trailing context is kept too. Same bound
+// discipline as tailLine: sanitize before the size decision, cut on UTF-8
+// character boundaries, total length never exceeds max plus the marker.
+func bothEnds(s string, max int) string {
+	s = flattenLine(s)
+	s = sanitizeUTF8(s)
+	if len(s) > max {
+		return headCut(s, max/2) + " …[truncated] " + tailCut(s, max/2)
 	}
 	return s
 }

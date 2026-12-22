@@ -28,9 +28,7 @@ echo x >> %q
 cat %q >&2
 exit %d
 `, count, errFile, exitCode)
-	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	publishScript(t, path, []byte(script))
 	return []string{path}
 }
 

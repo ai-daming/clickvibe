@@ -54,9 +54,7 @@ if [ "${0##*/}" = pi ]; then
 fi
 echo "$d"
 `
-			if err := os.WriteFile(cmd, []byte(script), 0700); err != nil {
-				t.Fatal(err)
-			}
+			publishScript(t, cmd, []byte(script))
 			tm := &team{dir: root}
 			m := &member{id: "dev", role: "worker", wt: dir, argv: []string{cmd, "exec", "--sandbox", "runner"}}
 			if cli == "pi" {
