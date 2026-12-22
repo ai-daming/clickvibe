@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
@@ -39,6 +40,11 @@ func runModelIsolated(ctx context.Context, argv, rawArgv []string, dir, input st
 	boxed, err := sandboxArgv(argv, dir, writableDirs(env))
 	if err != nil {
 		return "", fmt.Errorf("filesystem isolation: %w", err)
+	}
+	if send != nil && len(argv) > 0 && filepath.Base(argv[0]) == "codex" {
+		if !(len(boxed) > len(argv) && slices.Equal(boxed[len(boxed)-len(argv):], argv)) {
+			return "", fmt.Errorf("filesystem isolation: Codex App Server must run inside the Runner sandbox")
+		}
 	}
 	managedCodex(boxed, argv)
 	for _, entry := range env {
