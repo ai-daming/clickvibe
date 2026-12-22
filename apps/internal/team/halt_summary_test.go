@@ -12,11 +12,12 @@ import (
 // oversized conclusion can neither leak a credential into the human's
 // decision material nor crowd the structured sections and the suggested
 // options out of the summary. A summary without any recorded review still
-// carries the blocker, the attempts, the open findings and the options.
+// carries the progress, the blocker, the attempts, the open findings and
+// the numbered options.
 
 func haltSummarySections(s string) map[string]string {
 	out := map[string]string{}
-	for _, section := range []string{"触发原因", "当前卡点", "未解阻塞", "已尝试路径", "建议选项"} {
+	for _, section := range []string{"触发原因", "已通过进展", "当前卡点", "未解阻塞", "已尝试路径"} {
 		if i := strings.Index(s, section+"："); i >= 0 {
 			rest := s[i+len(section)+len("："):]
 			if j := strings.IndexAny(rest, "\n"); j >= 0 {
@@ -49,13 +50,21 @@ func TestHaltSummarySanitizesMaliciousConclusion(t *testing.T) {
 		t.Fatalf("the redaction must be visible: %s", s)
 	}
 	sections := haltSummarySections(s)
-	for _, name := range []string{"触发原因", "当前卡点", "未解阻塞", "已尝试路径", "建议选项"} {
+	for _, name := range []string{"触发原因", "已通过进展", "当前卡点", "未解阻塞", "已尝试路径"} {
 		if sections[name] == "" {
 			t.Fatalf("section %s must survive an oversized conclusion: %s", name, s)
 		}
 	}
-	if !strings.Contains(sections["建议选项"], "回复后工单会重新领取") {
-		t.Fatalf("the options must stay intact: %q", sections["建议选项"])
+	// The options are the last thing rendered and are never truncated.
+	if i := strings.LastIndex(s, "建议选项"); i < 0 || !strings.HasSuffix(s, "不会跳过任何审查。") {
+		t.Fatalf("the options must stay intact at the end: %q", s)
+	} else {
+		tail := s[i:]
+		for _, want := range []string{"建议选项（回复编号即可，回复后工单会重新领取）", "1. 按当前候选接受现状", "2. 给出补充要求", "3. 调整范围或取消本工单", "仅回复“继续”会重复同一僵局"} {
+			if !strings.Contains(tail, want) {
+				t.Fatalf("the options must stay intact at the end: want %q in %q", want, tail)
+			}
+		}
 	}
 	if got := len(sections["当前卡点"]); got > 600 {
 		t.Fatalf("the conclusion must be cut on its own bound, got %d bytes", got)
@@ -74,10 +83,14 @@ func TestHaltSummaryWithoutReviewRecords(t *testing.T) {
 	for _, want := range []string{
 		"工单已触发硬熔断",
 		"触发原因：工单活跃工作时长",
+		"已通过进展：尚无正式评审记录，暂无可统计的通过或已解决进展",
 		"当前卡点：尚无正式评审记录",
 		"未解阻塞：暂无未解的正式阻塞发现",
 		"已尝试路径：本工单还没有正式评审轮次",
-		"建议选项：回复后工单会重新领取",
+		"建议选项（回复编号即可，回复后工单会重新领取）",
+		"1. 拆分工单后继续",
+		"2. 缩小范围后继续",
+		"3. 延长 max_run_seconds 预算后继续",
 	} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("a summary without review records must carry %q, got %s", want, s)
@@ -95,7 +108,70 @@ func TestHaltSummaryWithoutReviewRecords(t *testing.T) {
 	if !strings.Contains(s, "已尝试路径：本工单还没有正式评审轮次") {
 		t.Fatalf("consult opinions must not read as formal attempts: %s", s)
 	}
-	if strings.Contains(s, "授权按现候选交付") {
+	if strings.Contains(s, "按当前候选接受现状") {
 		t.Fatalf("a reset halt suggests design options, not delivery over the reset: %s", s)
+	}
+	if !strings.Contains(s, "设计重置仍需正式评审解除") {
+		t.Fatalf("a reset halt keeps the review gate explicit: %s", s)
+	}
+}
+
+// TestHaltSummaryShowsResolvedProgress: the progress line counts each
+// uniquely resolved finding once under ledger replay semantics, states the
+// historical approvals separately from the current candidate's open
+// blockers, and never lets a bare tracker id be the only information —
+// finding titles travel with the ids.
+func TestHaltSummaryShowsResolvedProgress(t *testing.T) {
+	tr := &team{}
+	tr.mu.Lock()
+	tr.rounds = []p.Review{
+		{Round: 1, Decision: "changes", Message: "round one",
+			Findings: []p.Finding{
+				{ID: "F1", Severity: p.SeverityBlocker, Title: "旧头边界缺口"},
+				{ID: "F2", Severity: p.SeverityGap, Title: "缺基准测试"},
+			}},
+		{Round: 2, Decision: "changes", Message: "round two",
+			Findings: []p.Finding{
+				{ID: "F1", Severity: p.SeverityBlocker, Title: "旧头边界缺口", Status: p.StatusResolved, Basis: "边界已修并回归"},
+				// F1 resolved in the very round that reopens F2 and adds F3:
+				// the ledger counts F1 resolved exactly once.
+				{ID: "F2", Severity: p.SeverityGap, Title: "缺基准测试"},
+				{ID: "F3", Severity: p.SeverityBlocker, Title: "checks 故障回退缺口"},
+			}},
+	}
+	tr.mu.Unlock()
+	s := tr.haltSummary(&haltReason{kind: "reviews", detail: "连续 4 轮正式评审未通过（上限 4）"})
+	sections := haltSummarySections(s)
+	if want := "已有 2 轮正式评审，其中 0 轮通过；累计 1 项发现已解决或被推翻，当前仍有 2 项未解阻塞。"; sections["已通过进展"] != want {
+		t.Fatalf("progress line disagrees with the ledger, want %q, got %q", want, sections["已通过进展"])
+	}
+	if want := "还有 2 项未解决"; !strings.HasPrefix(sections["未解阻塞"], want) {
+		t.Fatalf("open count wrong, want prefix %q, got %q", want, sections["未解阻塞"])
+	}
+	for _, title := range []string{"缺基准测试", "checks 故障回退缺口"} {
+		if !strings.Contains(sections["未解阻塞"], title) {
+			t.Fatalf("open findings must carry plain-language titles, got %q", sections["未解阻塞"])
+		}
+	}
+
+	// Resolving F2 and F3 with a later formal round flips the progress
+	// line to the settled state; the historical approval counts once.
+	tr.mu.Lock()
+	tr.rounds = append(tr.rounds,
+		p.Review{Round: 3, Decision: "changes", Message: "fixes landed",
+			Findings: []p.Finding{
+				{ID: "F2", Severity: p.SeverityGap, Title: "缺基准测试", Status: p.StatusResolved, Basis: "基准已补"},
+				{ID: "F3", Severity: p.SeverityBlocker, Title: "checks 故障回退缺口", Status: p.StatusResolved, Basis: "回退已补"},
+			}},
+		p.Review{Round: 4, Decision: "approve", Message: "candidate passes"},
+	)
+	tr.mu.Unlock()
+	s = tr.haltSummary(&haltReason{kind: "budget", detail: "工单活跃工作时长 4h0m0s 达到上限 4h0m0s（等待人工答复的时间不计入）"})
+	sections = haltSummarySections(s)
+	if want := "已有 4 轮正式评审，其中 1 轮通过；累计 3 项发现已解决或被推翻，当前仍有 0 项未解阻塞。"; sections["已通过进展"] != want {
+		t.Fatalf("settled progress disagrees with the ledger, want %q, got %q", want, sections["已通过进展"])
+	}
+	if !strings.Contains(s, "未解阻塞：暂无未解的正式阻塞发现") {
+		t.Fatalf("no open findings must read plainly, got %s", s)
 	}
 }

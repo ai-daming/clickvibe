@@ -382,15 +382,18 @@ func (t *team) haltResult(ctx context.Context, h *haltReason) (protocol.Result, 
 // haltSummary renders the structured stop summary. Every free-text section
 // is sanitized and bounded on its own, so a hostile or oversized conclusion
 // can neither leak a credential into the summary nor crowd the later
-// sections and the suggested options out of it — the options are the last
-// thing the summary renders and are never truncated. A summary without any
-// recorded review still carries the blocker, the attempts, the open
-// findings and the options.
+// sections and the suggested options out of it — the numbered options are
+// the last thing the summary renders and are never truncated. The summary
+// tells the human what already passed (resolved findings, prior approvals),
+// what still blocks (titles in plain language, not bare tracker ids) and
+// what they can decide, and a summary without any recorded review states
+// that plainly instead of inventing progress.
 func (t *team) haltSummary(h *haltReason) string {
 	rounds := t.roundsSnapshot()
 	open := protocol.UnresolvedGating(rounds, nil)
 	var b strings.Builder
 	fmt.Fprintf(&b, "工单已触发硬熔断，自动暂停转人工决策。\n触发原因：%s。\n", h.detail)
+	fmt.Fprintf(&b, "已通过进展：%s\n", haltProgress(rounds, len(open)))
 	if n := len(rounds); n > 0 {
 		last := rounds[n-1]
 		fmt.Fprintf(&b, "当前卡点：第 %d 轮（%s）：%s\n", last.Round, decisionName(last.Decision), cutText(redactSecrets(last.Message), 400))
@@ -398,7 +401,7 @@ func (t *team) haltSummary(h *haltReason) string {
 		b.WriteString("当前卡点：尚无正式评审记录；本工单还没有一次可交付的正式结论。\n")
 	}
 	if len(open) > 0 {
-		fmt.Fprintf(&b, "未解阻塞：%s\n", cutText(redactSecrets(protocol.FormatFindings(open)), 600))
+		fmt.Fprintf(&b, "未解阻塞：还有 %d 项未解决：%s\n", len(open), cutText(redactSecrets(protocol.FormatFindings(open)), 600))
 	} else {
 		b.WriteString("未解阻塞：暂无未解的正式阻塞发现。\n")
 	}
@@ -409,13 +412,55 @@ func (t *team) haltSummary(h *haltReason) string {
 	}
 	switch h.kind {
 	case "reviews":
-		b.WriteString("建议选项：回复后工单会重新领取。可明确接受现状并授权按现候选交付、放宽或调整验收口径、或对未解发现给出人工裁决；仅回复“继续”会重复同一僵局。")
+		b.WriteString("建议选项（回复编号即可，回复后工单会重新领取）：\n" +
+			"1. 按当前候选接受现状，授权系统按现有候选继续合规交付；\n" +
+			"2. 给出补充要求或调整验收口径后继续修复；\n" +
+			"3. 调整范围或取消本工单。\n" +
+			"注意：仅回复“继续”会重复同一僵局；人工裁决后系统仍按正式评审与审批门禁继续，不会跳过任何审查。")
 	case "resets":
-		b.WriteString("建议选项：回复后工单会重新领取。可人工裁决设计方向、调整约束或范围，或授权在现有证据下继续；设计重置仍需正式评审解除。")
+		b.WriteString("建议选项（回复编号即可，回复后工单会重新领取）：\n" +
+			"1. 对设计方向给出人工裁决；\n" +
+			"2. 调整约束或范围后继续；\n" +
+			"3. 授权在现有证据下继续（设计重置仍需正式评审解除）。\n" +
+			"注意：仅回复“继续”会重复同一僵局；人工裁决后系统仍按正式评审与审批门禁继续，不会跳过任何审查。")
 	default:
-		b.WriteString("建议选项：回复后工单会重新领取。可拆分工单、缩小范围或延长 max_run_seconds 预算后继续。")
+		b.WriteString("建议选项（回复编号即可，回复后工单会重新领取）：\n" +
+			"1. 拆分工单后继续；\n" +
+			"2. 缩小范围后继续；\n" +
+			"3. 延长 max_run_seconds 预算后继续。\n" +
+			"注意：人工裁决后系统仍按正式评审与审批门禁继续，不会跳过任何审查。")
 	}
 	return strings.TrimSpace(b.String())
+}
+
+// haltProgress renders what already passed, distinguished from what the
+// current candidate still blocks on: it counts the unique findings the
+// ledger replay marks resolved or overturned (one finding counted once,
+// however often it was judged) and the formal approval rounds, so the
+// human sees the real progress instead of reading every round as a
+// failure. Without any formal review it says so rather than inventing
+// progress.
+func haltProgress(rounds []protocol.Review, open int) string {
+	gating := protocol.Gating(rounds)
+	if len(gating) == 0 {
+		return "尚无正式评审记录，暂无可统计的通过或已解决进展。"
+	}
+	resolved := 0
+	for _, f := range protocol.ReplayFindings(gating) {
+		if f.Status == protocol.StatusResolved || f.Status == protocol.StatusOverturned {
+			resolved++
+		}
+	}
+	approvals := 0
+	for _, r := range gating {
+		if r.Decision == "approve" {
+			approvals++
+		}
+	}
+	if resolved == 0 && approvals == 0 {
+		return fmt.Sprintf("已有 %d 轮正式评审，暂无已解决发现，也还没有通过轮次。", len(gating))
+	}
+	return fmt.Sprintf("已有 %d 轮正式评审，其中 %d 轮通过；累计 %d 项发现已解决或被推翻，当前仍有 %d 项未解阻塞。", len(gating), approvals, resolved, open)
 }
 
 // haltTried renders the last formal conclusions as the attempted path,
