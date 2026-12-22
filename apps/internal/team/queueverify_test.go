@@ -8,6 +8,7 @@ package team
 // evidence, so an interrupted or stale job can never strand a candidate.
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -379,4 +380,208 @@ func TestQueueVerifyRefusesUnfaithfulCarriedCandidate(t *testing.T) {
 	if tip := gitOut2(t, repo, "rev-parse", "refs/heads/clickvibe/t1"); tip != cand {
 		t.Fatalf("a refused verification must not move the branch: %s", tip)
 	}
+}
+
+// queueCheckSummaries collects the archived check-evidence summaries a
+// queue verification logged.
+func queueCheckSummaries(t *testing.T, sink *memSink) []protocol.JournalSummary {
+	t.Helper()
+	var out []protocol.JournalSummary
+	summaries, _ := journalKinds(sink)
+	for _, e := range summaries {
+		var js protocol.JournalSummary
+		if err := json.Unmarshal([]byte(e.Text), &js); err != nil || js.Kind != EvidenceCheck {
+			continue
+		}
+		out = append(out, js)
+	}
+	return out
+}
+
+func queueCheckBody(t *testing.T, adir string, js protocol.JournalSummary, rel string) []byte {
+	t.Helper()
+	for _, en := range js.Files {
+		if en.Rel != rel {
+			continue
+		}
+		got, _ := readPublishedOriginal(t, adir, en.Digest)
+		if int64(len(got)) != en.Size {
+			t.Fatalf("%s: read %d bytes, recorded %d", rel, len(got), en.Size)
+		}
+		return got
+	}
+	t.Fatalf("evidence body %q missing from %+v", rel, js.Files)
+	return nil
+}
+
+// Queue verification archives its project checks like a formal round: the
+// real entry attaches the same production claim journal a team run
+// attaches, so every check's record — full stdout, stderr, exit status,
+// duration, the real queue baseline and the system initiator — hands off
+// into the issue's original store exactly once.
+func TestQueueVerifyArchivesCheckEvidence(t *testing.T) {
+	repo := initRepo(t)
+	candBase := gitOut2(t, repo, "rev-parse", "main")
+	newCandidateBranch(t, repo, "clickvibe/t1")
+	cand := commitFile(t, repo, "clickvibe/t1", "cand.txt", "candidate\n", "candidate")
+	main := commitFile(t, repo, "main", "par.txt", "parallel\n", "parallel")
+	j := queueJob(t, repo, "clickvibe/t1", cand, candBase, main)
+	adir := t.TempDir()
+	j.Project.Checks = [][]string{
+		{"sh", "-c", `i=0
+while [ $i -lt 200 ]; do printf 'filler %04d: 0123456789abcdefghijklmnopqrstuvwxyz\n' "$i"; i=$((i+1)); done
+printf 'QUEUE-MIDDLE-MARKER\n'
+while [ $i -lt 400 ]; do printf 'filler %04d: 0123456789abcdefghijklmnopqrstuvwxyz\n' "$i"; i=$((i+1)); done
+printf 'QUEUE-ERR\n' >&2`},
+		{"sh", "-c", "test -f cand.txt && test -f par.txt"},
+	}
+	sink := &memSink{repo: repo, artifactRoot: adir}
+	res, err := QueueVerify(t.Context(), j, protocol.Models{}, t.TempDir(), sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "ready" {
+		t.Fatalf("status: %+v", res)
+	}
+	reports := queueCheckSummaries(t, sink)
+	if len(reports) != 2 {
+		t.Fatalf("two archived check records expected, got %d (%v)", len(reports), sink.kinds())
+	}
+	_, originals := journalKinds(sink)
+	if originals == 0 {
+		t.Fatalf("the check bodies must reach the original store (%v)", sink.kinds())
+	}
+	wantSession := protocol.RunSession(j.Claim)
+	for i, js := range reports {
+		if js.Member != "@checks" || js.Role != "system" || js.Delegation != 0 ||
+			js.Session != wantSession || js.Instance == "" {
+			t.Fatalf("check %d must attribute the system initiator under the claim's session: %+v", i, js)
+		}
+		if js.Outcome != CheckPassed || js.Launch != i+1 {
+			t.Fatalf("check %d summary wrong: %+v", i, js)
+		}
+		var rep checkReport
+		body := queueCheckBody(t, adir, js, "bodies/report.json")
+		if err := json.Unmarshal(body, &rep); err != nil {
+			t.Fatalf("report json: %v (%s)", err, body)
+		}
+		if rep.Phase != "queue-verify" || rep.Baseline != main || rep.CheckIndex != i ||
+			rep.Status != "complete" || rep.ExitCode == nil || *rep.ExitCode != 0 ||
+			rep.Member != "@checks" || rep.Role != "system" {
+			t.Fatalf("check %d report wrong: %+v", i, rep)
+		}
+		if i == 0 && (rep.StdoutBytes <= 0 || rep.StderrBytes <= 0) {
+			t.Fatalf("check 0 must record both stream sizes: %+v", rep)
+		}
+	}
+	// The over-long stdout is archived whole: its middle can be checked.
+	if got := string(queueCheckBody(t, adir, reports[0], "bodies/stdout.raw")); !strings.Contains(got, "QUEUE-MIDDLE-MARKER") {
+		t.Fatalf("the over-long stdout's middle must be verifiable in the archive")
+	}
+	if got := string(queueCheckBody(t, adir, reports[0], "bodies/stderr.raw")); got != "QUEUE-ERR\n" {
+		t.Fatalf("a successful command's stderr must be archived: %q", got)
+	}
+}
+
+// A failed check still archives its record with the observed exit status
+// and fails the verification with the unchanged wording; and a stale spool
+// a previous crash of this claim left behind recovers at journal
+// initialization — its fragments hand off once, marked interrupted, and
+// nothing is re-run or double-archived.
+func TestQueueVerifyFailedCheckArchivesAndRecoversStaleSpool(t *testing.T) {
+	repo := initRepo(t)
+	candBase := gitOut2(t, repo, "rev-parse", "main")
+	newCandidateBranch(t, repo, "clickvibe/t1")
+	cand := commitFile(t, repo, "clickvibe/t1", "cand.txt", "candidate\n", "candidate")
+	main := commitFile(t, repo, "main", "par.txt", "parallel\n", "parallel")
+	j := queueJob(t, repo, "clickvibe/t1", cand, candBase, main)
+	adir := t.TempDir()
+	dir := t.TempDir()
+	j.Project.Checks = [][]string{{"sh", "-c", "echo still-running; exit 3"}}
+
+	// A stale spool from a previous crash of this claim: open marker, an
+	// attributable identity and one captured fragment.
+	stale := filepath.Join(dir, protocol.JournalRoot,
+		"staleinst-evd-check-@checks-d0-s1")
+	if err := os.MkdirAll(stale, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stale, protocol.JournalOpenName), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	staleMeta := protocol.JournalSummary{
+		Version: 1, Kind: EvidenceCheck, Session: protocol.RunSession(j.Claim),
+		Member: "@checks", Role: "system", Launch: 1, Instance: "staleinst",
+	}
+	if err := os.WriteFile(filepath.Join(stale, protocol.JournalMetaName), mustJSON(t, staleMeta), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(stale, "bodies"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stale, "bodies", "stdout.raw"), []byte("STALE-BYTES\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sink := &memSink{repo: repo, artifactRoot: adir}
+	_, err := QueueVerify(t.Context(), j, protocol.Models{}, dir, sink)
+	if err == nil || !strings.Contains(err.Error(), "failed") {
+		t.Fatalf("a failed check fails the verification with its wording: %v", err)
+	}
+
+	// The stale spool recovered exactly once and is gone; the failed check
+	// of this run archived its own record.
+	entries, rerr := os.ReadDir(filepath.Join(dir, protocol.JournalRoot))
+	if rerr != nil && !os.IsNotExist(rerr) {
+		t.Fatal(rerr)
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			t.Fatalf("no spool may stay behind after recovery: %s", e.Name())
+		}
+	}
+	reports := queueCheckSummaries(t, sink)
+	var interrupted, failed *protocol.JournalSummary
+	for i := range reports {
+		js := reports[i]
+		switch js.Outcome {
+		case LaunchInterrupted:
+			if interrupted != nil {
+				t.Fatalf("the stale spool must recover exactly once: %+v", js)
+			}
+			interrupted = &reports[i]
+		case CheckFailed:
+			if failed != nil {
+				t.Fatalf("one failed-check record expected: %+v", js)
+			}
+			failed = &reports[i]
+		default:
+			t.Fatalf("unexpected outcome: %+v", js)
+		}
+	}
+	if interrupted == nil || failed == nil {
+		t.Fatalf("an interrupted recovery and a failed record are both expected: %v", sink.kinds())
+	}
+	if got := string(queueCheckBody(t, adir, *interrupted, "bodies/stdout.raw")); got != "STALE-BYTES\n" {
+		t.Fatalf("the stale fragments must be archived byte-exact: %q", got)
+	}
+	for _, g := range interrupted.Gaps {
+		if strings.Contains(g, "interrupted before its record completed") {
+			// This run's own failed check: the unchanged gate wording, the
+			// observed exit status and its own sequence, distinct from the
+			// recovered stale record.
+			var rep checkReport
+			if err := json.Unmarshal(queueCheckBody(t, adir, *failed, "bodies/report.json"), &rep); err != nil {
+				t.Fatalf("report json: %v", err)
+			}
+			if rep.Phase != "queue-verify" || rep.Outcome != CheckFailed || rep.ExitCode == nil || *rep.ExitCode != 3 {
+				t.Fatalf("failed check report wrong: %+v", rep)
+			}
+			if failed.Launch != 1 {
+				t.Fatalf("this run's record starts its own sequence: %+v", failed)
+			}
+			return
+		}
+	}
+	t.Fatalf("the interrupted record must name its gap: %+v", interrupted.Gaps)
 }

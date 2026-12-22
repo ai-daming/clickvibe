@@ -140,3 +140,23 @@ func (s *memSink) FetchArtifact(_ context.Context, kind, digest string, dst io.W
 	_, err = io.Copy(dst, f)
 	return err
 }
+
+// sinkArtifactRoot returns the local store root a test sink publishes
+// originals into — dev's artifact transport keeps the bytes behind the
+// sink's ArchiveArtifact, so a read-back names the sink's root.
+func sinkArtifactRoot(t *testing.T, tm *team) string {
+	t.Helper()
+	if s, ok := tm.sink.(*memSink); ok {
+		return s.artifactRoot
+	}
+	t.Fatal("team sink has no local artifact root")
+	return ""
+}
+
+// testPublisher returns a protocol.ArtifactPublisher backed by a memSink's
+// local store, the way a test journalCore drives the handoff.
+func testPublisher(s *memSink) protocol.ArtifactPublisher {
+	return func(ctx context.Context, ev protocol.Event, src io.Reader, known string) (string, error) {
+		return s.ArchiveArtifact(ctx, ev, src, known)
+	}
+}

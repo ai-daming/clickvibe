@@ -1,0 +1,285 @@
+package team
+
+// cv_exec evidence (#642). A member's shell command is one attributable
+// evidence record of the shared EvidenceJournal contract, reusing the
+// project check's streaming capture: the spool opens and the pre-exec
+// report (identity, workdir, commit and dirty state) lands before exec,
+// stdout and stderr stream through the same credential redactor into the
+// live spool while the command runs, and the final report carries the
+// structured exit facts. Everything the command's own contract provides
+// stays unchanged: the same sandbox and environment as runIsolated, the
+// same whole-stdout return and error wording, the same watchdog tap and
+// process-group registration. Capture is fail-open and never re-runs the
+// command: without a journal the run is exactly the old path, an
+// interrupted capture names its gaps, and the streamed stdout fragments
+// are replaced once by the complete redacted stream the caller received —
+// exactly one archived copy of each stream.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+// runExecEvidence executes one member command with the same isolation,
+// environment, return value and error contract as runIsolatedNotify,
+// adding the shared evidence capture. journal and ident are supplied by
+// the tool handler; a nil journal or an invalid identity disables capture
+// fail-open. It never closes the record itself: exactly one record per
+// invocation is closed by the handler, which merges the returned bodies —
+// the pre-exec report replaced by the structured exit facts, and the
+// complete redacted stdout replacing the streamed fragments — and the
+// named capture gaps into it.
+func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, env []string, journal EvidenceJournal, ident EvidenceIdent, command string, notify func(int), onOutput func()) (string, map[string]string, []string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	startedAt := time.Now()
+	gaps := &checkGapRecorder{}
+	useJournal := journal != nil && validEvidenceIdent(ident)
+	var captureJournal EvidenceJournal
+	if useJournal {
+		captureJournal = journal
+		// Open the attributable spool before anything is captured or started.
+		_ = journal.EvidenceBegin(ident)
+	}
+	stdoutTap := &checkStreamWriter{journal: captureJournal, ident: ident, rel: "bodies/stdout.raw", gaps: gaps, diag: t.checkDiagnostic}
+	stderrTap := &checkStreamWriter{journal: captureJournal, ident: ident, rel: "bodies/stderr.raw", gaps: gaps, diag: t.checkDiagnostic}
+	if useJournal {
+		stdoutTap.redactor = newCheckRedactor(t, stdoutTap.emitLocked)
+		stderrTap.redactor = newCheckRedactor(t, stderrTap.emitLocked)
+	}
+	var stdout bytes.Buffer
+	out := io.Writer(&stdout)
+	errW := io.Writer(&boundedTail{max: textBound})
+	if onOutput != nil {
+		out, errW = &tappedWriter{w: out, tap: onOutput}, &tappedWriter{w: errW, tap: onOutput}
+	}
+
+	// The pre-exec version snapshot: the worktree's commit and dirty state
+	// while the member's own workspace is still the live source. A read
+	// failure names a gap instead of guessing a clean tree or a commit.
+	var commit string
+	var dirty *bool
+	if useJournal {
+		var versionGaps []string
+		commit, dirty, _, versionGaps = t.checkVersionSnapshot(ctx, wt)
+		for _, g := range versionGaps {
+			gaps.add(g)
+		}
+	}
+	report := checkReport{
+		Version:    1,
+		Status:     "running",
+		Phase:      oneLine(t.redactCheckText("tool")),
+		Session:    ident.Session,
+		Seq:        ident.Seq,
+		Member:     ident.Member,
+		Role:       ident.Role,
+		Delegation: ident.Deleg,
+		Command:    oneLine(t.redactCheckText(strings.Join(argv, " "))),
+		Workdir:    t.checkWorkdirLabel(wt),
+		Commit:     commit,
+		Dirty:      dirty,
+		StartedAt:  startedAt.UTC().Format(time.RFC3339Nano),
+		Gaps:       gaps.snapshot(),
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		ms := deadline.Sub(startedAt).Milliseconds()
+		report.TimeoutMS = &ms
+	}
+	if useJournal {
+		if b, err := json.Marshal(report); err == nil {
+			if err := journal.EvidenceFragment(ident, "bodies/report.json", b); err != nil {
+				gaps.add("capture bodies/report.json: " + t.checkDiagnostic(err.Error()))
+			}
+		} else {
+			gaps.add("encode initial report: " + protocol.Diagnostic(err.Error()))
+		}
+	}
+
+	final := func() map[string]string {
+		bodies := map[string]string{}
+		if len(stdout.Bytes()) > 0 {
+			// stdout is already kept whole for the existing return contract:
+			// writing the redacted complete stream once at the end replaces
+			// the streamed fragments, so exactly one complete copy is
+			// archived even if a live fragment failed transiently. The raw
+			// bytes returned to the caller are untouched.
+			bodies["bodies/stdout.raw"] = string(checkRedactedBytes(t, stdout.Bytes()))
+		}
+		if b, err := json.Marshal(report); err == nil {
+			bodies["bodies/report.json"] = string(b)
+		} else {
+			gaps.add("encode report: " + protocol.Diagnostic(err.Error()))
+		}
+		return bodies
+	}
+	finish := func(outcome, cause string, started bool, exitCode *int, signal string, signalNumber *int) {
+		endedAt := time.Now()
+		report.Status = "complete"
+		report.Outcome = outcome
+		report.Started = &started
+		report.EndedAt = endedAt.UTC().Format(time.RFC3339Nano)
+		duration := endedAt.Sub(startedAt).Milliseconds()
+		report.DurationMS = &duration
+		report.ExitCode = exitCode
+		report.Signal = signal
+		report.SignalNumber = signalNumber
+		report.Cause = cause
+		report.StdoutBytes = stdoutTap.bytes.Load()
+		report.StderrBytes = stderrTap.bytes.Load()
+		// Flush any held trailing redaction candidate and pending batched
+		// bytes, so the live spool contains every byte and any flush failure
+		// is a named gap before the handler closes the record.
+		stdoutTap.flush()
+		stderrTap.flush()
+		report.Gaps = gaps.snapshot()
+	}
+	startFailure := func(err error) {
+		outcome, ctxCause, _ := checkInterruption(ctx)
+		if outcome == "" {
+			outcome = CheckStartFailed
+			ctxCause = t.checkCause("start failed: " + err.Error())
+		}
+		gaps.add("no exit status: the process did not start")
+		finish(outcome, ctxCause, false, nil, "", nil)
+	}
+
+	// Identical isolation and environment to runIsolatedNotify.
+	boxed, err := sandboxArgv(argv, wt, writableDirs(env))
+	if err != nil {
+		e := fmt.Errorf("filesystem isolation: %w", err)
+		startFailure(e)
+		return "", final(), gaps.snapshot(), e
+	}
+	managedCodex(boxed, argv)
+	for _, entry := range env {
+		if tmp, ok := strings.CutPrefix(entry, "TMPDIR="); ok {
+			env = append(env, "GOMODCACHE="+filepath.Join(tmp, "go-mod"), "npm_config_cache="+filepath.Join(tmp, "npm"), "PIP_CACHE_DIR="+filepath.Join(tmp, "pip"))
+			break
+		}
+	}
+
+	cmd := newCommand(ctx, boxed, wt, env)
+	cmd.Stdin = strings.NewReader("")
+	// Both streams observe the raw bytes (count, watchdog tap) and stream
+	// through the credential redactor into the live spool; the shared bounded
+	// drain names an interrupted post-exit drain for both exit statuses.
+	outStream := io.MultiWriter(out, stdoutTap)
+	errStream := io.MultiWriter(errW, stderrTap)
+	startedProc := false
+
+	var waitErr error
+	var drain drainResult
+	watch, startErr := attachDrain(cmd, outStream, errStream)
+	if startErr != nil {
+		// Keep the exact failure shape runModelCommandWithStdout produces.
+		e := fmt.Errorf("%s: %s", filepath.Base(boxed[0]), redactSecrets(tailLine(startErr.Error())))
+		if protocol.TransientWording(startErr.Error()) {
+			e = &transientCommand{err: e}
+		}
+		startFailure(e)
+		return stdout.String(), final(), gaps.snapshot(), e
+	}
+	startedProc = true
+	if notify != nil {
+		notify(watch.cmd.Process.Pid)
+	}
+	waitErr, drain = watch.wait()
+	err = waitErr
+	drainInterrupted := drain.interrupted
+	if drainInterrupted && err == nil {
+		// A successful exit still must not pass when its output drain was cut
+		// off; the drain cause becomes the command's failure.
+		err = drain.err
+	}
+
+	exitCode, signalName, signalNumber := checkProcessExit(cmd.ProcessState)
+	var drainCauseText string
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			ee.Stderr = boundedTailBytes(errW)
+		}
+		tail := boundedTailBytes(errW)
+		if drainInterrupted {
+			gaps.add(t.checkDrainGap(drain.err))
+			drainCauseText = checkDrainCauseSource(tail, drain.err)
+			reason := checkDrainReason + ": " + drain.err.Error()
+			if len(tail) > 0 {
+				reason += "\n" + string(tailCut(sanitizeUTF8(string(tail)), textBound/2))
+			}
+			scrubbed := checkRedactedBytes(t, []byte(reason))
+			e := fmt.Errorf("%s: %s", filepath.Base(boxed[0]), redactSecrets(string(scrubbed)))
+			if protocol.TransientWording(reason) {
+				e = &transientCommand{err: e}
+			}
+			err = e
+		} else {
+			causeSource := err.Error()
+			if len(tail) > 0 {
+				causeSource += "\n" + string(tail)
+			}
+			// The archive-boundary exact replacements run before the tail is cut,
+			// so the credential environment values the command printed leave with
+			// the same rules its spooled streams used; the returned error — and
+			// the tool record's cause built from it — carries none of them.
+			scrubbed := checkRedactedBytes(t, []byte(causeSource))
+			e := fmt.Errorf("%s: %s", filepath.Base(boxed[0]), redactSecrets(tailLine(string(scrubbed))))
+			if protocol.TransientWording(causeSource) {
+				e = &transientCommand{err: e}
+			}
+			err = e
+		}
+	}
+
+	if outcome, ctxCause, ctxGap := checkInterruption(ctx); outcome != "" {
+		// A context stop is never a successful command. Capture is fail-open
+		// and the returned error is left exactly as the old path returned it.
+		if !startedProc {
+			gaps.add("no exit status: the process did not start")
+		} else if ctxGap != "" {
+			gaps.add(ctxGap)
+		}
+		finish(outcome, ctxCause, startedProc, exitCode, signalName, signalNumber)
+		return stdout.String(), final(), gaps.snapshot(), err
+	}
+	if err != nil {
+		tag := "failed"
+		if drainInterrupted {
+			tag = checkDrainTag(exitCode, signalName)
+		} else if exitCode != nil {
+			tag = fmt.Sprintf("exit %d", *exitCode)
+		} else if signalName != "" {
+			tag = "signal " + signalName
+		}
+		causeText := err.Error()
+		if drainInterrupted {
+			causeText = drainCauseText
+		}
+		finish(CheckFailed, t.checkCauseWithTag(causeText, tag), startedProc, exitCode, signalName, signalNumber)
+		return stdout.String(), final(), gaps.snapshot(), err
+	}
+	finish(CheckPassed, "", startedProc, exitCode, signalName, signalNumber)
+	return stdout.String(), final(), gaps.snapshot(), nil
+}
+
+// boundedTailBytes reads back the diagnostic tail a *boundedTail holds;
+// a writer that is not a bounded tail (never the case here) reads empty.
+func boundedTailBytes(w io.Writer) []byte {
+	if b, ok := w.(*boundedTail); ok {
+		return b.bytes()
+	}
+	if t, ok := w.(*tappedWriter); ok {
+		return boundedTailBytes(t.w)
+	}
+	return nil
+}

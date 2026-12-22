@@ -97,7 +97,7 @@ func (t *team) reviewCandidate(ctx context.Context, cand, brief string, carry bo
 	// list makes the stamp mismatch and the checks run again.
 	if t.passed != nil && t.passed.sameWork(b) {
 		t.note("lead", fmt.Sprintf("Checks already passed on candidate %s for the same baseline and issue version; reusing their results.", short(cand)))
-	} else if err := t.checks(ctx, wt); err != nil {
+	} else if err := t.checks(ctx, wt, "review"); err != nil {
 		t.note("lead", fmt.Sprintf("checks failed on candidate %s: %v", short(cand), err))
 		return protocol.Result{}, false, nil
 	} else {

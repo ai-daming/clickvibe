@@ -61,7 +61,7 @@ func (s *Server) postComment(ctx context.Context, project, id string, c p.Commen
 
 // Only a current Team can write as Lead, and only to its own Issue.
 func (s *Server) leadComment(ctx context.Context, key string, c p.Comment) error {
-	j, unlock, err := s.locked(key)
+	j, unlock, err := s.locked(ctx, key)
 	if err != nil {
 		return err
 	}
