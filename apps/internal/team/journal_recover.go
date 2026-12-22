@@ -30,6 +30,13 @@ type journalCore struct {
 	session  string // the claim's non-secret session marker; original events carry it
 	sink     func(context.Context, protocol.Event) error
 	note     func(member, text string)
+	// scrub applies the archive-boundary credential rules — the claim path
+	// and key with their realpath, configured credential environment values,
+	// each with JSON escapes — to outbound text; nil falls back to the plain
+	// claim-scoped rules of claimDir. The run's engine binds its team's
+	// scrubber, so every Cause and gap of every JournalKind summary — launch,
+	// evidence and recovery — shares one outbound boundary.
+	scrub func(string) string
 }
 
 // core exposes the engine bound to this run: the run's own log sink and
@@ -41,6 +48,7 @@ func (j *durableJournal) core() *journalCore {
 		session:  j.t.session,
 		sink:     j.t.logEvent,
 		note:     j.t.note,
+		scrub:    j.t.archiveScrubText,
 	}
 }
 
@@ -105,12 +113,22 @@ func recoverClaimSpools(ctx context.Context, c *journalCore) {
 	}
 }
 
-// redactClaim replaces the claim directory's absolute path in a bounded
-// diagnostic with a placeholder. Journal diagnostics quote underlying OS
-// errors whose messages carry the full spool or private-CLI-state path —
-// both live inside the claim directory, and the claim's path (with its
-// credential-bearing name) never travels outbound.
+// redactClaim applies the archive-boundary credential scrub to a bounded
+// outbound text: the claim directory's path and key (the directory name is
+// the claim credential), their realpath, and configured credential
+// environment values — each also in JSON-escaped form — never travel
+// outbound. Journal diagnostics and summary causes quote underlying OS
+// errors and producer free text that carry such values; when no live team
+// owns the claim (a recovered dead claim), the claim's own scoped rules
+// apply. The plain claim-path replacement stays as the final net.
 func (c *journalCore) redactClaim(text string) string {
+	scrub := c.scrub
+	if scrub == nil && c.claimDir != "" {
+		scrub = claimScrubber(c.claimDir)
+	}
+	if scrub != nil {
+		text = scrub(text)
+	}
 	if c.claimDir == "" {
 		return text
 	}

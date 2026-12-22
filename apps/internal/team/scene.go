@@ -357,10 +357,14 @@ func (t *team) sceneBodies(prog *progressTracker, started, ended time.Time, wt, 
 	return bodies, gaps
 }
 
-// redactScene keeps the claim directory's path — it carries the claim
-// credential — out of every preserved cause, bounded onto one line.
+// redactScene applies the full archive-boundary scrub — the claim-scoped
+// absolute path and its realpath, the standalone claim key and configured
+// credential environment values — to every preserved cause and scene note,
+// bounded onto one line. The Lead's stop summary and other producer free
+// text can quote any of these; they leave through the same boundary as the
+// record's bodies.
 func (t *team) redactScene(text string) string {
-	return oneLine(protocol.Diagnostic(strings.ReplaceAll(text, t.dir, "[claim]")))
+	return oneLine(protocol.Diagnostic(t.archiveScrubText(text)))
 }
 
 // renderSceneActivity renders the last-activity facts one scene records:

@@ -30,6 +30,19 @@ type checkSecret struct {
 // credential variables). Very short control values such as "0" or "1" are
 // not treated as secrets for non-CV variables so ordinary output is preserved.
 func checkArchiveSecrets(t *team) []checkSecret {
+	var claimDir, key string
+	if t != nil {
+		claimDir, key = t.dir, t.job.Claim
+	}
+	return archiveSecretsFor(claimDir, key)
+}
+
+// archiveSecretsFor lists the claim-scoped secrets of one claim directory —
+// its path and realpath, and its key (the directory name is the claim
+// credential) — plus the credential environment values. It backs both the
+// live team's archive boundary and the recovery paths that scrub a claim
+// no live team owns.
+func archiveSecretsFor(claimDir, key string) []checkSecret {
 	byValue := map[string]string{}
 	add := func(v, repl string) {
 		if v == "" {
@@ -39,16 +52,14 @@ func checkArchiveSecrets(t *team) []checkSecret {
 			byValue[v] = repl
 		}
 	}
-	if t != nil {
-		if t.dir != "" {
-			add(t.dir, "[claim]")
-			if real, err := filepath.EvalSymlinks(t.dir); err == nil && real != t.dir {
-				add(real, "[claim]")
-			}
+	if claimDir != "" {
+		add(claimDir, "[claim]")
+		if real, err := filepath.EvalSymlinks(claimDir); err == nil && real != claimDir {
+			add(real, "[claim]")
 		}
-		if t.job.Claim != "" {
-			add(t.job.Claim, "[claim]")
-		}
+	}
+	if key != "" {
+		add(key, "[claim]")
 	}
 	for _, kv := range os.Environ() {
 		k, v, ok := strings.Cut(kv, "=")
@@ -101,14 +112,34 @@ func (r *checkRedactor) Flush() {
 // value is also replaced in its JSON-escaped forms (escaped slash and unicode
 // escapes), so a value embedded inside a JSON-encoded string is scrubbed too.
 func (t *team) archiveScrubText(s string) string {
-	for _, sec := range checkArchiveSecrets(t) {
-		old := string(sec.old)
-		s = strings.ReplaceAll(s, old, string(sec.repl))
-		for _, esc := range jsonEscapes(old) {
-			s = strings.ReplaceAll(s, esc, string(sec.repl))
+	return scrubTextWith(checkArchiveSecrets(t))(s)
+}
+
+// scrubTextWith binds one exact-secret list into a text scrubber: each
+// value is replaced plainly and in its JSON-escaped forms, so a value
+// embedded inside a JSON-encoded string is scrubbed too.
+func scrubTextWith(secrets []checkSecret) func(string) string {
+	return func(s string) string {
+		for _, sec := range secrets {
+			old := string(sec.old)
+			s = strings.ReplaceAll(s, old, string(sec.repl))
+			for _, esc := range jsonEscapes(old) {
+				s = strings.ReplaceAll(s, esc, string(sec.repl))
+			}
 		}
+		return s
 	}
-	return s
+}
+
+// claimScrubber builds the archive-boundary scrubber for a claim directory
+// no live team owns — the sweep's recovery of a dead claim. The claim key is
+// the directory's base name, and the same configured credential environment
+// values apply.
+func claimScrubber(claimDir string) func(string) string {
+	if claimDir == "" {
+		return func(s string) string { return s }
+	}
+	return scrubTextWith(archiveSecretsFor(claimDir, filepath.Base(claimDir)))
 }
 
 // jsonEscapes lists the JSON-encodings of one credential value: the escaped
