@@ -89,7 +89,7 @@ Issue #637。目标是在 Team 的实际执行入口采集 Lead、Worker、Revie
 
 ### 已落定契约与集成后核对
 
-- 本文实现描述只引用已落定契约：#636 的 original 事件、`originals/<digest>` 清单与分段、pending 保护、`pending-*.json` durable spool 与补送去重；既有 `Event` 的 `ID` / `Time` / `Agent` / `Role` / `Kind` / `To` / `Text` / `Session` / `Delegation` / `Member` 及 `model_in` / `model_out` 摘要与超限分段；journal 侧的 `protocol.Journal*` 常量、`JournalEntry` / `JournalLedger` / `JournalSummary`、`LaunchJournal`（`SpoolNative`、`Record`）、`LaunchRecord.SpoolErr`、`sessionlessFlag`、`node.journalUnarchived` 及 per-launch 目录布局。
+- 本文实现描述只引用已落定契约：#636 的 original 事件、`originals/<digest>` 清单与分段、pending 保护、`pending-*.json` durable spool 与补送去重；既有 `Event` 的 `ID` / `Time` / `Agent` / `Role` / `Kind` / `To` / `Text` / `Session` / `Delegation` / `Member` 及 `model_in` / `model_out` 摘要与超限分段（这两类事件自身不带 `Delegation` / `Member`，见"调用记录关联方式"）；journal 侧的 `protocol.Journal*` 常量、`JournalEntry` / `JournalLedger` / `JournalSummary`、`LaunchJournal`（`SpoolNative`、`Record`）、`LaunchRecord.SpoolErr`、`sessionlessFlag`、`node.journalUnarchived` 及 per-launch 目录布局。
 - journal 侧契约来自 journal 工作项的提交（`internal/protocol/journal.go`、`internal/team/journal.go`），已并入基线 4df84963（含片段随到随写、`SpoolSource`/`native_source`、失败保留私有目录与源打捞）；集成后核对完成：本文引用的常量（`JournalOpenName`/`JournalMetaName`/`JournalLedgerName`/`JournalArchivedName`）、`JournalEntry` / `JournalLedger` / `JournalSummary`（含 `native_source`）、`LaunchJournal` / `LaunchFragmentJournal` / `LaunchSourceJournal`、`LaunchRecord.SpoolErr` / `NativeSource`、`sessionlessFlag` 委托 `nativeDisabledFlags`、`node.journalUnarchived` 及 per-launch 目录布局均与候选代码一致（本工作区 go build / go vet 通过，journal、native、spool、salvage、harvest 相关单测 22 项全绿）。
 
 ## 调用记录关联方式
@@ -103,7 +103,7 @@ Team session → member（角色 id）→ 派工轮次（Delegation）
             → 单次模型请求（含 fallback 切换、用量、结束原因）
 ```
 
-- `model_in` / `model_out` 继续作为边界记录并携带关联键（`Session` / `Delegation` / `Member`）；per-launch journal（`Kind="journal"` 摘要与每文件 `Kind="original"` 事件）是对每次 CLI 启动的补全，不是替代。
+- `model_in` / `model_out` 继续作为边界记录（`team.go` `logModel` → `logEvent`），但事件本身只携带 `ID` / `Time` / `Session`（运行标识）/ `Agent`（成员 id）/ `Role` / `Kind` / `To`（超限分段号）/ `Text`，**不携带 `Delegation` 或 `Member` 字段**（本工作区候选 e4636b2e 代码核实）。派工轮次的对外关联由两类事件承载：成员轮次开始时的 `Kind="assign"` 事件（`To`=成员 id、`Delegation`=轮次号），以及每次 CLI 启动的 `Kind="journal"` 摘要事件（`Agent`=成员、`Role`、`Delegation`/`Launch`/`Attempt` 在摘要 JSON 内）。Intake 反查时按 `Session` + 成员 id + 事件顺序把 `model_in` / `model_out` 归入派工轮次，再由 journal 摘要精确到 `launch` / `attempt`；per-launch journal（`Kind="journal"` 摘要与每文件 `Kind="original"` 事件）是对每次 CLI 启动的补全，不是替代。
 - Intake 复用：Intake 的模型调用记录采用同一"启动 → 原生会话 → 单次模型请求"结构与关联键，与 Team 的归档通道一致。
 - 同一成员一次调用中多次推理（工具循环）、首选失败后切换、只调工具无最终文本，都以"单次模型请求"粒度区分并记录原因；未采集到的字段/片段如实标为缺口。
 
@@ -131,3 +131,8 @@ Team session → member（角色 id）→ 派工轮次（Delegation）
 - 本文的 CLI 事实来自版本 `codex-cli 0.178.0`、`Claude Code 2.1.222`、`pi 1.7.0` 的本机离线核实；字段级证据见 `artifacts/docs/acceptance/637/`。
 - **证据层级须如实区分**：`637/README.md` 中 A 组为既有原生样本经生产解析适配器（`planNativeCapture` → `discoverNativeFiles` → `spoolNativeCapture`）的回读，B 组为真实 CLI 的单次调用经同一采集适配器 spool——两组都只覆盖采集适配器本身，**未走完整 Runner 生命周期**（没有 Team 领取、派工、多成员并发、看门狗与清扫参与）。C 组替身覆盖为仓库既有单测；`internal/team` 的 journal 片段流式、`SpoolSource` 打捞、失败保留私有目录等行为（`journal_recovery_test.go`、`journal_test.go`）由单测覆盖，非真实端到端。
 - 真实 CLI 并发、fallback、超时、强杀与清扫竞态的实测证据待采集接线完成后按验证矩阵补齐；当前矩阵未勾选项均视为未验证，不以替身结果冒充真实 CLI。
+- **重启语义的证据范围**（三种路径分开陈述，不以替身结果冒充另一路径）：
+  - 补送（salvage/drain）：同事件 ID 去重、不重跑被中断的 CLI——已由 e2e 强杀链与 `TestJournalReplayDoesNotClobberInterruptedSpool` 覆盖（替身，非真实 CLI）。
+  - 生产同 claim 重启：`team.Run` 无持久对话状态，重启会为新轮次重新 launch CLI；新 Run 铸新实例（`LaunchIdent.Inst` 作用域隔离 spool 目录与事件 ID），被中断轮次作为全新 launch 重做并各记一次 outcome——已由 e2e 第 3–5 阶段在接线/身份层验证；恢复阶段使用替身模型，**未以真实 CLI 验证重启后的轮次**。
+  - 新 claim 重派：服务端重派铸新 claim token、派生新 session 标记，与旧运行身份完全隔离——按现有 `RunSession`/`server.go` 派发语义推定，**本轮未做生产重派实测**，仅代码路径核对。
+- **F2 待修复核实**：评审发现 `Kind="journal"` 摘要事件经 `logMeta` 上送的 `JournalSummary` 含 `native_source`（私有 CLI 状态目录绝对路径，位于 `<Runtime>/<claim>/` 下）。本文第 "`protocol.JournalSummary` 字段" 一节按修复前的候选代码如实记录；修复落定后（预期口径：`native_source` 只持久在本地 `meta.json` 供恢复打捞、不再进入对外摘要事件）将回改本节并标注核实提交。
