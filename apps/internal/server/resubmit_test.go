@@ -156,7 +156,10 @@ func TestAdvanceJustBeforeWriteKeepsWork(t *testing.T) {
 	}
 }
 
-func TestManualApprovalAfterAdvanceReturnsSavedBranchToLead(t *testing.T) {
+// A manual approval of a candidate whose target advanced parks it in the
+// merge queue for a mechanical re-verification (#664): a normal accepted
+// outcome, and the next claim is that re-verification on the moved branch.
+func TestManualApprovalAfterAdvanceEntersMergeQueue664(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	j, r := ready(t, s)
@@ -165,8 +168,8 @@ func TestManualApprovalAfterAdvanceReturnsSavedBranchToLead(t *testing.T) {
 	}
 	gitTest(t, pr.Path, "commit", "--allow-empty", "-m", "advance")
 	f.base = gitTest(t, pr.Path, "rev-parse", "HEAD")
-	if err := s.Act(t.Context(), p.Action{Action: "approve", Project: pr.Name, Issue: j.Issue.ID, Head: r.Head}); err == nil {
-		t.Fatal("reported approval of an outdated version")
+	if err := s.Act(t.Context(), p.Action{Action: "approve", Project: pr.Name, Issue: j.Issue.ID, Head: r.Head}); err != nil {
+		t.Fatalf("approving into the merge queue must succeed: %v", err)
 	}
 	next, err := s.Claim(t.Context())
 	if err != nil || next.Head != r.Head || next.Base != f.base || f.merges != 0 || f.closes != 0 {

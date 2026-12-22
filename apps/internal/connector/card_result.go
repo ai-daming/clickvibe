@@ -87,6 +87,13 @@ func (h *feishuHub) approvalResult(b cardBind, it protocol.Item, actErr, readErr
 			}
 			r.body += cardGuidance
 		}
+	case same && actErr == nil && it.Status == "queue":
+		// Approved and parked in the merge queue: a normal, non-red state
+		// that names the reason (target advanced → re-verification, or FIFO
+		// wait) carried in the queue detail.
+		r.title = title + "已批准，已进入合并队列"
+		r.body = redact(it.Detail, h.secrets) + " " + cardGuidance
+		r.color = "blue"
 	case actErr != nil:
 		r.title = title + "批准操作未确认"
 		r.body = errMessage(actErr, h.secrets) + "。" + cardGuidance

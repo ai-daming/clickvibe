@@ -430,6 +430,20 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 	if d.Delivery != nil {
 		x.PR = d.Delivery.PR
 		x.TargetBranch = s.projects[n].Base
+	} else if d.Lane != nil {
+		// A queued candidate keeps its exact identity in the lane slot: the
+		// readback carries the parked PR — the slot's recorded head when the
+		// delivery record was folded into the slot, otherwise the standing
+		// PR truth — so channel and console confirmations can still bind the
+		// result to the candidate the human approved.
+		lane := d.Lane
+		pr := lane.PriorPR
+		if lane.Head != "" {
+			pr.Head, pr.Branch, pr.Base = lane.Head, lane.Branch, lane.Base
+		}
+		pr.Merged, pr.Closed = false, false
+		x.PR = pr
+		x.TargetBranch = s.projects[n].Base
 	}
 	switch {
 	case i.Closed:
@@ -919,6 +933,14 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		// comments for it.
 		if err := s.land(ctx, pr, i, &d, false); err != nil {
 			return err
+		}
+		// Entering the merge queue after a human approval is the approved
+		// outcome, not a failure: parkDelivery recorded the exact candidate
+		// in the lane slot (its own PR record survives for FIFO waiting) and
+		// saved the queue position successfully. Only a state that is neither
+		// queued nor delivering is an unconfirmed stop.
+		if d.Hold == "queue" && d.Lane != nil {
+			return nil
 		}
 		if d.Delivery == nil {
 			return errors.New(d.Detail)

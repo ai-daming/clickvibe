@@ -16,7 +16,7 @@ function busy(btn, on, label) {
   else { btn.disabled = false; btn.textContent = btn.dataset.label || btn.textContent; }
 }
 function statusText(s) {
-  var m = {available:'待领取',starting:'启动中',running:'进行中',blocked:'受阻',needs_input:'等待输入',approval:'待批准',closed:'已关闭',paused:'已暂停',cancelled:'已取消'};
+  var m = {available:'待领取',starting:'启动中',running:'进行中',blocked:'受阻',needs_input:'等待输入',approval:'待批准',closed:'已关闭',paused:'已暂停',cancelled:'已取消',queue:'合并队列'};
   return m[s] || s;
 }
 /* 列表卡停滞原因摘要：只取 Server 权威 detail（服务端已脱敏并限长），

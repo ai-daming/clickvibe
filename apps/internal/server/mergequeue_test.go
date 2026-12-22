@@ -470,11 +470,12 @@ func TestQueueApprovingOldHeadBeforeSynthesisStillNeedsFreshApproval(t *testing.
 	seedQueueFailures(t, pr, 2, j.Base)
 	// The target advances after publication, while the old candidate waits
 	// for its approval. The human approves that exact head — legitimately —
-	// and the lane parks it for a mechanical re-verification.
+	// and the lane parks it for a mechanical re-verification. Since #664
+	// that queue entry is a normal outcome, not an error.
 	advance(t, f, pr, "base0", "0")
 	ctx := t.Context()
-	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: "opaque", Head: r.Head}); err == nil {
-		t.Fatal("the approval of a candidate whose baseline moved must be refused")
+	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: "opaque", Head: r.Head}); err != nil {
+		t.Fatalf("the approval of the exact published head must enter the merge queue: %v", err)
 	}
 	if f.merges != 0 {
 		t.Fatal(f)
