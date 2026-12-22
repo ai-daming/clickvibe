@@ -30,14 +30,22 @@ func TestAutoWaitReplyRendersRetryAndSummary(t *testing.T) {
 	}
 	// 06:05:09 UTC is 14:05:09 in the fixed display zone — the moment the
 	// East-eight user actually reads, with its explicit offset.
-	if !strings.Contains(got, "2026-12-22 14:05:09 +08:00") || !strings.Contains(got, "自动重试，无需人工介入") {
-		t.Fatalf("the reply renders the display-zone retry moment: %q", got)
+	if !strings.Contains(got, "\n将于 2026-12-22 14:05:09 +08:00 自动重试，无需人工介入。") {
+		t.Fatalf("the reply renders the display-zone retry moment in its own sentence: %q", got)
 	}
 
 	x.WaitKind = "checks"
 	x.Detail = "正在等待 CI 检查完成，通过后自动合入，无需人工介入（已查询 2 次）：必需检查 “apps” 尚未上报或仍在运行"
-	if got = x.Reply(); !strings.Contains(got, "自动查询状态") || !strings.Contains(got, "已查询 2 次") || strings.Contains(got, "复检") {
-		t.Fatalf("a checks wait names the automatic status query, not a re-run: %q", got)
+	got = x.Reply()
+	// The requested visible notice places the schedule inside the heading;
+	// no separate continuation sentence repeats it.
+	if !strings.Contains(got, "（已查询 2 次，将于 2026-12-22 14:05:09 +08:00 自动查询状态）：") || strings.Contains(got, "\n将于 ") || strings.Contains(got, "复检") {
+		t.Fatalf("a checks wait embeds the schedule in its heading: %q", got)
+	}
+	// A checks wait without the structured timestamp renders without a time.
+	x.WaitNext = nil
+	if got = x.Reply(); strings.Contains(got, "将于 ") || !strings.Contains(got, "已查询 2 次") {
+		t.Fatalf("no structured timestamp means no rendered time: %q", got)
 	}
 }
 

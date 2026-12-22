@@ -185,13 +185,13 @@ func TestReplyApprovalGateWaitLineKeepsApprovalWording(t *testing.T) {
 		{
 			name:   "current clock-free query wording",
 			detail: "正在等待 CI 检查完成，通过后将进入人工审批，无需人工介入（已查询 2 次）：必需检查 “apps” 尚未上报或仍在运行",
-			want:   []string{"#666", "人工审批", "已查询 2 次", "自动查询状态", "必需检查", "2026-12-22 14:05:09 +08:00"},
-			absent: []string{"复检"},
+			want:   []string{"#666", "人工审批", "已查询 2 次，将于 2026-12-22 14:05:09 +08:00 自动查询状态）：", "必需检查", "2026-12-22 14:05:09 +08:00"},
+			absent: []string{"复检", "\n将于 "},
 		},
 		{
 			name:   "legacy clock-free re-check wording",
 			detail: "正在等待 CI 检查完成，通过后将进入人工审批，无需人工介入（第 2 次复检）：必需检查 “apps” 尚未上报或仍在运行",
-			want:   []string{"#666", "人工审批", "第 2 次", "自动查询状态", "必需检查", "2026-12-22 14:05:09 +08:00"},
+			want:   []string{"#666", "人工审批", "（第 2 次复检）：", "\n将于 2026-12-22 14:05:09 +08:00 自动查询状态，无需人工介入。", "必需检查"},
 		},
 		{
 			name:   "legacy baked clock",

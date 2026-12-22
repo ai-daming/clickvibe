@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -20,12 +21,86 @@ func (it Item) waitNextLine() string {
 	if it.Status != "blocked" || it.WaitKind == "" || it.WaitNext == nil {
 		return ""
 	}
+	// A current clock-free checks wait already carries the schedule inside
+	// its heading (waitLineWithNext); a second sentence would state the
+	// moment twice.
+	if it.checksHeadEmbedsNext() {
+		return ""
+	}
 	verb := "自动重试"
 	if it.WaitKind == "checks" {
 		verb = "自动查询状态"
 	}
 	t := it.WaitNext.In(DisplayZone)
 	return "将于 " + t.Format("2006-01-02 15:04:05 -07:00") + " " + verb + "，无需人工介入。"
+}
+
+// checksWaitHeads lists the current clock-free checks wait heads (the
+// automatic-merge one and the approval one). Only these render the schedule
+// from the structured WaitNext inside their heading; legacy heads keep their
+// own verbatim wording and the standalone continuation sentence.
+var checksWaitHeads = []string{
+	"正在等待 CI 检查完成，通过后自动合入，无需人工介入（已查询 ",
+	"正在等待 CI 检查完成，通过后将进入人工审批，无需人工介入（已查询 ",
+}
+
+// splitCurrentChecksHead splits a current clock-free checks wait line into
+// its fixed prefix through the query counter, the exact numeric count, and
+// the cause after the head. Only the generated shape matches: legacy re-check
+// or baked-clock heads and malformed diagnostics fall through unchanged.
+func splitCurrentChecksHead(detail string) (prefix, count, rest string, ok bool) {
+	for _, p := range checksWaitHeads {
+		if !strings.HasPrefix(detail, p) {
+			continue
+		}
+		tail := detail[len(p):]
+		i := strings.Index(tail, " 次）：")
+		if i <= 0 {
+			continue
+		}
+		n := tail[:i]
+		digits := true
+		for _, r := range n {
+			if r < '0' || r > '9' {
+				digits = false
+				break
+			}
+		}
+		if !digits {
+			continue
+		}
+		return p, n, tail[i+len(" 次）："):], true
+	}
+	return "", "", "", false
+}
+
+// checksHeadEmbedsNext reports whether this item's stored wait line begins
+// with a current clock-free checks head whose rendered heading carries the
+// schedule from WaitNext.
+func (it Item) checksHeadEmbedsNext() bool {
+	if it.Status != "blocked" || it.WaitKind != "checks" || it.WaitNext == nil {
+		return false
+	}
+	_, _, _, ok := splitCurrentChecksHead(Diagnostic(it.Detail))
+	return ok
+}
+
+// waitLineWithNext renders the user-facing wait line of a blocked automatic
+// wait. For a current clock-free checks wait with a structured WaitNext, the
+// schedule moves inside the heading, so the visible notice reads exactly
+// "正在等待 CI 检查完成，...（已查询 N 次，将于 <时间> 自动查询状态）：" — the
+// issue's requested shape — while the persisted Detail stays clock-free.
+// Legacy heads keep their verbatim stored wording and the standalone
+// continuation sentence; a missing WaitNext renders the stored line alone.
+func waitLineWithNext(detail, kind string, next *time.Time) string {
+	rendered := waitCause(detail)
+	if kind == "checks" && next != nil {
+		if prefix, count, rest, ok := splitCurrentChecksHead(rendered); ok {
+			t := next.In(DisplayZone)
+			return prefix + count + " 次，将于 " + t.Format("2006-01-02 15:04:05 -07:00") + " 自动查询状态）：" + rest
+		}
+	}
+	return rendered
 }
 
 // TransientSummary renders one bounded, redacted transient failure cause as

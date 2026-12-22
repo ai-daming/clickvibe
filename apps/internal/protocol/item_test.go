@@ -40,6 +40,11 @@ func TestBlockedChecksReplyDoesNotDuplicateWaitSentence(t *testing.T) {
 			t.Fatalf("the wait line's query count and absolute next query stay visible: %q", got)
 		}
 	}
+	// The requested visible notice places ，将于 <时间> 自动查询状态 inside
+	// the heading, and no separate sentence repeats the schedule.
+	if !strings.Contains(got, "（已查询 2 次，将于 2026-12-22 09:50:03 +08:00 自动查询状态）：") || strings.Contains(got, "\n将于 ") {
+		t.Fatalf("the schedule renders inside the heading: %q", got)
+	}
 	if strings.Contains(got, "复检") {
 		t.Fatalf("a normal CI wait never reads as a re-run: %q", got)
 	}

@@ -118,8 +118,8 @@ func waitNoticeItems() []waitNoticeCase {
 			name: "checks wait with structured next status query",
 			item: protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "blocked", WaitKind: "checks",
 				Detail: "正在等待 CI 检查完成，通过后自动合入，无需人工介入（已查询 2 次）：必需检查 “apps” 尚未上报或仍在运行"},
-			want:   []string{"已查询 2 次", "自动查询状态", "无需人工介入"},
-			absent: []string{"当前受阻", "复检"},
+			want:   []string{"已查询 2 次，将于 2026-12-22 14:05:09 +08:00 自动查询状态）：", "无需人工介入"},
+			absent: []string{"当前受阻", "复检", "\n将于 "},
 			next:   &utcNext,
 		},
 	)
@@ -174,7 +174,7 @@ func TestTalkWaitNoticePassThrough(t *testing.T) {
 // automatic backoff wait, then in a genuine human pause — each answer the
 // Feishu chat actually receives must carry the Server's authoritative line.
 func TestFeishuWaitNoticeReachesChat(t *testing.T) {
-	for _, tc := range waitNoticeCases {
+	for _, tc := range waitNoticeItems() {
 		t.Run(tc.name, func(t *testing.T) {
 			ft := newFeishuTest(t, testDraftJSON, nil)
 			send := func(id, text string) string {
@@ -210,21 +210,50 @@ func TestFeishuWaitNoticeReachesChat(t *testing.T) {
 					t.Fatalf("feishu reply %q must not contain %q", got, w)
 				}
 			}
-			// The reply carries the server line: verbatim for an unmatched
-			// cause, the short Chinese summary for a matched transient one.
-			want := tc.item.Detail
-			if tc.item.Status == "blocked" && tc.item.WaitKind != "" {
-				if s := protocol.TransientSummary(tc.item.Detail); s != "" {
-					want = s
+			// A legacy item without a structured timestamp carries the stored
+			// line verbatim (or its transient summary); a fresh item renders the
+			// structured WaitNext, so its exact output is asserted by tc.want and
+			// tc.absent above.
+			if tc.next == nil {
+				want := tc.item.Detail
+				if tc.item.Status == "blocked" && tc.item.WaitKind != "" {
+					if s := protocol.TransientSummary(tc.item.Detail); s != "" {
+						want = s
+					}
 				}
-			}
-			if !strings.Contains(got, want) {
-				t.Fatalf("feishu reply must carry the server wait rendering %q: %q", want, got)
+				if !strings.Contains(got, want) {
+					t.Fatalf("feishu reply must carry the server wait rendering %q: %q", want, got)
+				}
 			}
 			if tc.next != nil && !strings.Contains(got, "将于 2026-12-22 14:05:09 +08:00") {
 				t.Fatalf("feishu reply must render the structured moment in the display zone: %q", got)
 			}
 		})
+	}
+}
+
+// TestFeishuTopicNoticeEmbedsChecksScheduleInHeading drives the server-to-
+// Feishu topic notice path: a server comment generated from Item.Reply()
+// lands in the bound Feishu topic with the checks schedule inside the heading
+// and no second schedule sentence.
+func TestFeishuTopicNoticeEmbedsChecksScheduleInHeading(t *testing.T) {
+	d, f, _, _ := doneSetup(t)
+	next := time.Date(2026, 12, 22, 6, 5, 9, 0, time.UTC) // 14:05:09 +08:00
+	item := protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "7"}, Status: "blocked", WaitKind: "checks", WaitNext: &next,
+		Detail: "正在等待 CI 检查完成，通过后自动合入，无需人工介入（已查询 2 次）：必需检查 “apps” 尚未上报或仍在运行"}
+	d.send(item, protocol.Comment{Role: "server", Text: item.Reply(), RequestID: "wait-ci-1"})
+	got := f.waitReply(t).text
+	for _, want := range []string{
+		"正在等待 CI 检查完成，通过后自动合入，无需人工介入（已查询 2 次，将于 2026-12-22 14:05:09 +08:00 自动查询状态）：必需检查 “apps” 尚未上报或仍在运行",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("feishu topic notice %q missing %q", got, want)
+		}
+	}
+	for _, absent := range []string{"复检", "\n将于 "} {
+		if strings.Contains(got, absent) {
+			t.Fatalf("feishu topic notice %q must not contain %q", got, absent)
+		}
 	}
 }
 
