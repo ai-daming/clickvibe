@@ -244,6 +244,19 @@ func (c *journalCore) settle(ctx context.Context, dir, name string) {
 	os.RemoveAll(dir)
 }
 
+// appendGapUnique appends one named gap only when the summary does not
+// already carry it: a salvage retried after a failed handoff re-reads the
+// meta.json an earlier attempt rewrote in its archive form, and the
+// interrupted record must not grow duplicate gap lines per retry.
+func appendGapUnique(gaps []string, gap string) []string {
+	for _, g := range gaps {
+		if g == gap {
+			return gaps
+		}
+	}
+	return append(gaps, gap)
+}
+
 // salvage hands off the fragments of a launch a strong kill interrupted:
 // everything already spooled — native session files and any partial
 // bodies — travels to the original store exactly once (the ledger is
@@ -276,7 +289,7 @@ func (c *journalCore) salvage(ctx context.Context, dir, name string) {
 	// files travel with the fragments now — no CLI is re-run, only the
 	// bytes still on disk move.
 	if cause := harvestNativeSource(dir, meta); cause != "" {
-		meta.Gaps = append(meta.Gaps, cause)
+		meta.Gaps = appendGapUnique(meta.Gaps, cause)
 	}
 	// The interrupted record is honest about what it is: an outcome of its
 	// own, no invented end time, and the gap named in words.
@@ -284,13 +297,13 @@ func (c *journalCore) salvage(ctx context.Context, dir, name string) {
 	meta.EndedAt = ""
 	meta.Cause = ""
 	meta.Files = nil
-	meta.Gaps = append(meta.Gaps, "the launch was interrupted before its record completed; only the fragments already spooled are preserved")
+	meta.Gaps = appendGapUnique(meta.Gaps, "the launch was interrupted before its record completed; only the fragments already spooled are preserved")
 	files := spoolFileEntries(dir)
 	if len(withoutSelf(files)) == 0 {
 		// Identity was recorded but the kill landed before any fragment,
 		// body or native file was captured: name the empty pool instead of
 		// letting the archived summary look silently bare.
-		meta.Gaps = append(meta.Gaps, "the launch was interrupted before any capture was recorded")
+		meta.Gaps = appendGapUnique(meta.Gaps, "the launch was interrupted before any capture was recorded")
 	}
 	// The persisted meta.json still carries the NativeSource the harvest
 	// above consumed and whatever an earlier write recorded: rewrite it in

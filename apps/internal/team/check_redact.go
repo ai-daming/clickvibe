@@ -115,6 +115,15 @@ func (t *team) archiveScrubText(s string) string {
 	return scrubTextWith(checkArchiveSecrets(t))(s)
 }
 
+// failureCauseText applies the archive-boundary claim rules to one failure
+// text and then the credential-shaped patterns: the claim path and key with
+// their realpath and the configured credential environment values — each
+// also in JSON-escaped form — plus Bearer/token-shaped values never travel
+// in a diagnostic, while the readable reason survives.
+func (t *team) failureCauseText(s string) string {
+	return redactSecrets(t.archiveScrubText(s))
+}
+
 // scrubTextWith binds one exact-secret list into a text scrubber: each
 // value is replaced plainly and in its JSON-escaped forms, so a value
 // embedded inside a JSON-encoded string is scrubbed too.

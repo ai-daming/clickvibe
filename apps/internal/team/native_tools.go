@@ -564,7 +564,7 @@ func (s *toolSession) nativeToolStartedReport(report modeltools.ToolReport, snap
 	corr.ParentCallID = nativeReportLabel(s.team, report.ParentCallID, 256)
 	if err := ej.EvidenceBegin(id); err != nil {
 		_ = s.team.logf(context.Background(), s.me.id, s.me.role, "note", "",
-			"tool evidence record not opened: "+protocol.Diagnostic(oneLine(redactSecrets(err.Error()))))
+			"tool evidence record not opened: "+protocol.Diagnostic(oneLine(s.team.failureCauseText(err.Error()))))
 		return
 	}
 	args := report.Args
@@ -669,6 +669,6 @@ func nativeWriteToolFragment(t *team, id EvidenceIdent, rel, body string) {
 	}
 	if err := ej.EvidenceFragment(id, rel, []byte(body)); err != nil {
 		_ = t.logf(context.Background(), id.Member, id.Role, "note", "",
-			"tool evidence fragment "+rel+" not captured: "+protocol.Diagnostic(oneLine(redactSecrets(err.Error()))))
+			"tool evidence fragment "+rel+" not captured: "+protocol.Diagnostic(oneLine(t.failureCauseText(err.Error()))))
 	}
 }

@@ -1281,7 +1281,7 @@ func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Re
 			t.markExtReadWait(err)
 			return protocol.Result{}, false, err
 		}
-		t.note("lead", fmt.Sprintf("read project target failed: %s", redactSecrets(err.Error())))
+		t.note("lead", fmt.Sprintf("read project target failed: %s", t.failureCauseText(err.Error())))
 		return protocol.Result{}, false, nil
 	}
 	if target == "" {

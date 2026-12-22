@@ -477,6 +477,15 @@ func PreserveClaimScenes(claimDir string, note func(string)) {
 	}
 	inst := "sweep" + time.Now().UTC().Format("20060102T150405")
 	session := protocol.RunSession(filepath.Base(claimDir))
+	// The sweep's note is an outbound line in the Runner's log: the same
+	// claim-scoped rules that scrub the record's metadata apply, so a
+	// failure diagnostic quoting the claim path or key never travels.
+	claimScrub := claimScrubber(claimDir)
+	safeNote := func(text string) {
+		if note != nil {
+			note(protocol.Diagnostic(oneLine(claimScrub(text))))
+		}
+	}
 	// The claim's own retained records — unarchived pending events and
 	// journal spool metas — are the only credible source for each member's
 	// role, delegation and content version. Anything they cannot prove is
@@ -519,9 +528,7 @@ func PreserveClaimScenes(claimDir string, note func(string)) {
 		}
 		ended := time.Now()
 		if err := writeClaimSceneSpool(claimDir, id, ended, filepath.Join(root, name), ident); err != nil {
-			if note != nil {
-				note("scene evidence of member " + member + " not written: " + protocol.Diagnostic(err.Error()))
-			}
+			safeNote("scene evidence of member " + member + " not written: " + err.Error())
 			continue
 		}
 		if note != nil {
@@ -543,13 +550,11 @@ func PreserveClaimScenes(claimDir string, note func(string)) {
 		sort.Strings(covered)
 		mpath := filepath.Join(claimDir, protocol.JournalRoot, sceneMarkerName)
 		if err := os.MkdirAll(filepath.Dir(mpath), 0o700); err != nil {
-			if note != nil {
-				note("scene coverage marker not written: " + protocol.Diagnostic(err.Error()))
-			}
+			safeNote("scene coverage marker not written: " + err.Error())
 			return
 		}
-		if err := os.WriteFile(mpath, []byte(strings.Join(covered, "\n")+"\n"), 0o600); err != nil && note != nil {
-			note("scene coverage marker not written: " + protocol.Diagnostic(err.Error()))
+		if err := os.WriteFile(mpath, []byte(strings.Join(covered, "\n")+"\n"), 0o600); err != nil {
+			safeNote("scene coverage marker not written: " + err.Error())
 		}
 	}
 }

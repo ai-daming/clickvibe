@@ -240,7 +240,7 @@ func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDi
 		// Attributable before exec: a crash after this point leaves an
 		// open spool the journal can salvage, never a silent hole.
 		if err := t.launch.SpoolBegin(span.ident); err != nil {
-			span.spoolErr = protocol.DiagnosticTail(oneLine(err.Error()))
+			span.spoolErr = t.spoolFailureCause(err)
 		}
 		// A journal with a disk spool takes the fragment stream: the
 		// prompt and raw streams persist as they arrive, so a strong kill
@@ -249,7 +249,7 @@ func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDi
 			span.capture = newLaunchCapture(fj, span.ident)
 			if input != "" {
 				if err := fj.SpoolFragment(span.ident, "bodies/input.txt", []byte(input)); err != nil {
-					span.spoolErr = protocol.DiagnosticTail(oneLine(err.Error()))
+					span.spoolErr = t.spoolFailureCause(err)
 				}
 			}
 		} else {
@@ -261,7 +261,7 @@ func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDi
 		if stateDir != "" {
 			if sj, ok := t.launch.(LaunchSourceJournal); ok {
 				if err := sj.SpoolSource(span.ident, argv, stateDir); err != nil {
-					span.spoolErr = protocol.DiagnosticTail(oneLine(err.Error()))
+					span.spoolErr = t.spoolFailureCause(err)
 				}
 			}
 		}
@@ -303,7 +303,7 @@ func (t *team) harvestLaunch(span *launchSpan, stateDir string) bool {
 		rawStdout = span.capture.out.Bytes()
 	}
 	if err := t.launch.SpoolNative(span.ident, span.argv, stateDir, rawStdout); err != nil {
-		span.spoolErr = protocol.DiagnosticTail(oneLine(err.Error()))
+		span.spoolErr = t.spoolFailureCause(err)
 		_ = t.logf(context.Background(), span.ident.Member, span.role, "note", "",
 			"native session spool failed for launch "+strconv.Itoa(span.ident.Launch)+": "+span.spoolErr+
 				"; the private CLI state directory is kept so its native session files stay recoverable")
@@ -313,6 +313,16 @@ func (t *team) harvestLaunch(span *launchSpan, stateDir string) bool {
 		return false
 	}
 	return true
+}
+
+// spoolFailureCause bounds one spool failure into a one-line cause at the
+// archive boundary: the claim rules (the claim path and key with their
+// realpath, the credential environment values, each JSON-escaped) and the
+// credential-shaped patterns apply before the tail bound, so a diagnostic
+// quoting the claim's journal spool path or key never travels — neither
+// into a note nor into the record's SpoolErr gap.
+func (t *team) spoolFailureCause(err error) string {
+	return protocol.DiagnosticTail(oneLine(t.failureCauseText(err.Error())))
 }
 
 // classifyLaunchOutcome maps a finished session's signals to the record's

@@ -382,6 +382,25 @@ func (t *team) logf(ctx context.Context, agent, role, kind, to, text string) err
 	return t.logEvent(ctx, protocol.Event{Agent: agent, Role: role, Kind: kind, To: to, Text: text})
 }
 
+// outboundEvent applies the shared archive-boundary credential rules to one
+// team event's text — the claim path and its realpath, the standalone claim
+// key and configured credential environment values, each also in JSON-escaped
+// form — so every event outlet shares one boundary instead of each producer
+// remembering it. The raw model materials (#637 model_in/model_out) and the
+// digest-bound original references are kept byte-exact by design: the model
+// works inside the claim directory, and an original event names only its
+// stored digest. Journal summaries already pass journalCore.outbound; the
+// replacement is idempotent there, and applying it again protects any other
+// event kind a producer emits.
+func (t *team) outboundEvent(ev protocol.Event) protocol.Event {
+	switch ev.Kind {
+	case "model_in", "model_out", protocol.OriginalKind:
+		return ev
+	}
+	ev.Text = t.archiveScrubText(ev.Text)
+	return ev
+}
+
 // logEvent stamps one team event with the run's identity facts — the
 // non-secret session marker and the per-run sequence — and writes it. A
 // caller may pre-allocate the ID (an artifact publish binds its pending
@@ -389,6 +408,7 @@ func (t *team) logf(ctx context.Context, agent, role, kind, to, text string) err
 // failed write is kept in t.logErr and ends the run at its next gate,
 // exactly like every other lost log line.
 func (t *team) logEvent(ctx context.Context, ev protocol.Event) error {
+	ev = t.outboundEvent(ev)
 	if ev.ID == "" {
 		ev.ID = t.newEventID()
 	}
@@ -414,7 +434,7 @@ func (t *team) logEvent(ctx context.Context, ev protocol.Event) error {
 // in-place transient retry notes, where a diagnostic outage must not kill
 // a Team the retry just saved.
 func (t *team) logBestEffort(ctx context.Context, agent, role, kind, to, text string) {
-	ev := protocol.Event{ID: t.newEventID(), Agent: agent, Role: role, Kind: kind, To: to, Text: text}
+	ev := t.outboundEvent(protocol.Event{ID: t.newEventID(), Agent: agent, Role: role, Kind: kind, To: to, Text: text})
 	t.mu.Lock()
 	ev.Time = time.Now().UTC().Format(time.RFC3339Nano)
 	ev.Session = t.session
@@ -576,8 +596,11 @@ func (t *team) rememberCurrent(m *member, gen int, line string) {
 	}
 }
 
-// note queues a system note for the member's next model turn.
+// note queues a system note for the member's next model turn. The note is
+// an outbound text to both the event sink and the member's inbox, so it
+// passes the shared archive boundary before either.
 func (t *team) note(id, text string) {
+	text = t.archiveScrubText(text)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	t.logf(ctx, "system", "system", "note", id, oneLine(text))
