@@ -250,7 +250,9 @@ func receiptEntries(records map[string]decision) []receiptEntry {
 // enters the queue: the counter starts above every position the decision
 // records still hold, so the order extends instead of reordering across a
 // restart, and a returned candidate's fresh entry can never reuse its
-// expired number. Caller holds the project lock.
+// expired number. Called with the issue's keyed write authority held
+// (the delivery paths hold the merge guard too), so positions cannot be
+// assigned concurrently for one issue.
 func (s *Server) laneEnsureSeq(ctx context.Context, pr p.Project, d *decision) error {
 	if d.Seq != 0 {
 		return nil
