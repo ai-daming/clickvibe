@@ -525,21 +525,25 @@ export function pendingDraft(conv: ConvView) {
 
 // Exported for tests: the divider placement rule is pure and pins the
 // non-fragmentation contract.
-export function devDividerApplies(conv: ConvView, messages: Message[], index: number): boolean {
+export function devDividerIndex(conv: ConvView, messages: Message[]): number {
   // The divider sits before the first message that arrived after the issue
   // was confirmed; when every message predates the confirmation (or none
-  // exist yet) it sits at the end of the timeline.
+  // exist yet) it sits at the end of the timeline. Exactly one index is
+  // returned so the timeline can never render a second divider.
   const times = Object.values(conv.confirms ?? {})
     .map((r) => r.at)
     .filter(Boolean)
-    .sort()
+    .map((at) => Date.parse(at))
+    .filter((t) => !Number.isNaN(t))
+    .sort((a, b) => a - b)
   const receiptAt = times[times.length - 1]
-  if (!receiptAt) return index === messages.length
-  if (index === 0) return false
-  const prev = messages[index - 1]
-  const next = messages[index]
-  if (!next) return prev.at <= receiptAt
-  return prev.at <= receiptAt && next.at > receiptAt
+  if (receiptAt === undefined) return messages.length
+  const i = messages.findIndex((m) => Date.parse(m.at) > receiptAt)
+  return i === -1 ? messages.length : i
+}
+
+export function devDividerApplies(conv: ConvView, messages: Message[], index: number): boolean {
+  return index === devDividerIndex(conv, messages)
 }
 
 function IssueDivider({ conv }: { conv: ConvView }) {

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { convTitle, needsUserTurn, sortConversations, turnOf } from './lib/derive'
 import { makeConv, makeItem } from './test/helpers'
-import { devDividerApplies } from './components/ChatPane'
+import { devDividerApplies, devDividerIndex } from './components/ChatPane'
 
 describe('turnOf', () => {
   it('derives intake phases from the conversation alone', () => {
@@ -75,5 +75,22 @@ describe('devDividerApplies', () => {
   it('sits at the end when no development message exists yet', () => {
     const c = makeConv({ issue_id: '42', confirms, messages: [{ at: '2025-01-01T01:00:00Z', role: 'user', text: 'a' }] })
     expect(devDividerApplies(c, c.messages, 1)).toBe(true)
+  })
+
+  it('compares parsed instants, not ISO strings (mixed offsets)', () => {
+    // Confirm receipt in +08:00, server announce in UTC Z: lexicographic
+    // comparison would wrongly place the announce before the receipt.
+    const c = makeConv({
+      issue_id: '42',
+      confirms: { 1: { issue_id: '42', at: '2026-12-22T20:16:05.077682195+08:00' } },
+      messages: [
+        { at: '2026-12-22T19:50:00+08:00', role: 'user', text: '需求' },
+        { at: '2026-12-22T12:16:05.249570552Z', role: 'server', text: '已创建 Issue #42' },
+        { at: '2026-12-22T12:20:00Z', role: 'assistant', text: '开发回复' },
+      ],
+    })
+    expect(devDividerIndex(c, c.messages)).toBe(1)
+    expect(c.messages.filter((_, i) => devDividerApplies(c, c.messages, i)).length).toBe(1)
+    expect(devDividerApplies(c, c.messages, c.messages.length)).toBe(false)
   })
 })
