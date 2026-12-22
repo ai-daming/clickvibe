@@ -622,17 +622,15 @@ func (h *Handler) actions(w http.ResponseWriter, r *http.Request, user string) {
 		a.Head = seen
 		item, err := h.eng.ResolveApprove(r.Context(), a.Project, a.Issue)
 		if err != nil {
-			recordManualAudit(r.Context(), h.eng.desk,
-				manualAuditEvent(a, "rejected", errMessage(err, h.eng.secrets), "批准未执行"),
-				h.eng.secrets, h.eng.logf)
+			h.eng.recordManualAudit(r.Context(),
+				manualAuditEvent(a, "rejected", errMessage(err, h.eng.secrets), "批准未执行"))
 			writeErr(w, err)
 			return
 		}
 		if seen != item.PR.Head {
 			conflict := failStatus(409, "approve", "提交的 head 与当前候选不一致（候选 %s），请刷新后重试", clipRunes(item.PR.Head, 12))
-			recordManualAudit(r.Context(), h.eng.desk,
-				manualAuditEvent(a, "rejected", errMessage(conflict, h.eng.secrets), "当前候选 "+item.PR.Head+"；未写入"),
-				h.eng.secrets, h.eng.logf)
+			h.eng.recordManualAudit(r.Context(),
+				manualAuditEvent(a, "rejected", errMessage(conflict, h.eng.secrets), "当前候选 "+item.PR.Head+"；未写入"))
 			writeErr(w, conflict)
 			return
 		}

@@ -1208,6 +1208,13 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 			return s.uncertain(pr, i, d, errors.Join(writeErr, errors.New("issue closure not confirmed")))
 		}
 		s.auditConfirmed(pr, i, d, "close", "工单已关闭")
+	} else if x.Pending == "close" {
+		// The close write was issued earlier and its receipt was lost (or
+		// its process died before confirmation); this fresh platform read
+		// confirms it. Supplement the confirmed audit fact under the same
+		// request identity — never a second close write, and a replay of the
+		// same fact dedupes on its deterministic event ID.
+		s.auditConfirmed(pr, i, d, "close", "工单已关闭")
 	}
 	// The delivery is complete: the lane position releases only now, the
 	// wait chain ended with it, and the receipts carry no pending marker.
@@ -1524,6 +1531,12 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 			}
 			return errors.New("pending review: confirmation missing")
 		}
+		// The platform read verified the one review write whose receipt was
+		// lost (or whose process died before confirmation). Supplement the
+		// confirmed audit fact under the same request identity; the event ID
+		// is deterministic, so a replay dedupes and the review is never
+		// written again.
+		s.auditConfirmed(pr, i, d, "review", "审查记录已写入 PR "+x.PR.ID)
 		return s.afterReview(ctx, pr, i, d, true)
 	case "publish":
 		return s.review(ctx, pr, i, d, actual, true)
