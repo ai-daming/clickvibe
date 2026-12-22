@@ -56,8 +56,17 @@ func TestWaitLineShowsAbsoluteNextTime(t *testing.T) {
 	if strings.Contains(line, want) || strings.Contains(line, "将于") {
 		t.Fatalf("the wait line embeds no clock time: %q", line)
 	}
-	if !strings.Contains(line, "第 1 次") || !strings.Contains(line, "no such host") || !strings.Contains(line, "无需人工介入") {
-		t.Fatalf("count, reason and the automatic nature stay queryable: %q", line)
+	if !strings.Contains(line, "第 1 次") || !strings.Contains(line, "网络连接暂时失败") || !strings.Contains(line, "无需人工介入") {
+		t.Fatalf("count, the transient summary and the automatic nature stay queryable: %q", line)
+	}
+	if strings.Contains(line, "no such host") {
+		t.Fatalf("a matched transient cause renders as the summary, not the raw English error: %q", line)
+	}
+	// An unmatched cause keeps the stored redacted diagnostic verbatim —
+	// the summary replaces only the common transient wordings.
+	plain := &extWait{Kind: "remote", Count: 1, Reason: "retry budget: merge chain exceeded the recovery window"}
+	if got := waitLine(plain); !strings.Contains(got, "retry budget: merge chain exceeded the recovery window") {
+		t.Fatalf("an unmatched cause stays verbatim: %q", got)
 	}
 	it, err := s.Item(ctx, pr.Name, j.Issue.ID)
 	if err != nil || it.Status != "blocked" || it.WaitKind == "" || it.WaitNext == nil || !it.WaitNext.Equal(d.Wait.Next) {
