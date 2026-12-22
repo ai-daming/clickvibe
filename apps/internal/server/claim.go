@@ -107,7 +107,7 @@ func (s *Server) resolveHead(ctx context.Context, pr p.Project, head laneRef) (b
 	if d.Hold == "paused" || d.Hold == "cancelled" || waiting(d, s.now()) {
 		return false, nil
 	}
-	if waitSpent(d, s.now()) {
+	if explicitWaitSpent(d, s.now()) {
 		return false, s.pauseWait(ctx, pr, p.Issue{ID: head.id}, d, d.Wait)
 	}
 	fresh, err := s.hosts[pr.Name].Get(ctx, head.id)
@@ -180,7 +180,7 @@ func (s *Server) claimProject(ctx context.Context, pr p.Project, resolved map[st
 		if waiting(&r.d, s.now()) {
 			continue
 		}
-		if waitSpent(&r.d, s.now()) {
+		if explicitWaitSpent(&r.d, s.now()) {
 			if werr := s.pauseWait(ctx, pr, p.Issue{ID: r.id}, &r.d, r.d.Wait); werr != nil {
 				failures = errors.Join(failures, werr)
 			}
@@ -276,7 +276,7 @@ func (s *Server) selectClaim(ctx context.Context, pr p.Project, records map[stri
 			if !admits(pr, i) || s.issueLeaseKey(pr.Name, i.ID) != parked[i.ID] || waiting(&d, s.now()) {
 				continue
 			}
-			if waitSpent(&d, s.now()) {
+			if explicitWaitSpent(&d, s.now()) {
 				if err := s.pauseWait(ctx, pr, i, &d, d.Wait); err != nil {
 					*failures = errors.Join(*failures, err)
 				} else {
