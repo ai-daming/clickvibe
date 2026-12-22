@@ -22,9 +22,10 @@ the assignment, issue, checkout, roster, history, inbox and check evidence.
 Standard output is free text and is logged. A sentence, a code block or a JSON
 example can never submit a change or approve it. Send messages explicitly to
 deliver them to teammates. Members talk directly by ID: a message lands in the
-addressed member's inbox, never behind a fixed name or a Lead relay. An idle
-member with a completed result answers at once in a read-only discussion
-round — ordinary conversation never delivers or decides. A worker's answer
+addressed member's inbox, never behind a fixed name or a Lead relay. An idle worker can answer a Lead question or resume work in the same
+checkout. Only cv_done hands back changes. A message from a peer or
+reviewer opens a discussion with no handoff tools. Lead input arriving
+during that discussion waits for a separate work turn. A worker's answer
 round is a model process too: it takes a free worker slot, and at full
 capacity it queues for the next free slot instead of exceeding it, while the
 asking worker's tool call returns immediately. Lead and reviewer answers
