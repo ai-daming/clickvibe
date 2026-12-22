@@ -134,7 +134,18 @@ func waitLine(w *extWait) string {
 	if w.Kind == "checks" && !w.Fault {
 		head = "正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 " + strconv.Itoa(w.Count) + " 次复检）："
 	}
-	return head + tailWithin(w.Reason, waitBudget-len([]rune(head)))
+	// The cause the user reads is the short Chinese summary when the stored
+	// redacted diagnostic matches a common transient wording — a long raw
+	// English error beside an automatic-retry sentence reads as a request
+	// for manual action. An unmatched cause keeps the stored diagnostic
+	// verbatim. The raw reason stays untouched in the persisted wait record
+	// and in the auditDelivery lines; only this display projection is
+	// summarized.
+	cause := p.TransientSummary(w.Reason)
+	if cause == "" {
+		cause = tailWithin(w.Reason, waitBudget-len([]rune(head)))
+	}
+	return head + cause
 }
 
 // writeProof says what one observed failure proves about the interrupted
