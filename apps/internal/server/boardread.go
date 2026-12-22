@@ -67,6 +67,14 @@ func (s *Server) BoardReads(ctx context.Context, f p.BoardReadFilter) ([]p.Board
 	if e != nil {
 		return nil, e
 	}
+	// A record the archive decoded but that carries no server-assigned ID
+	// or time is malformed, not empty: serving it (or silently skipping it)
+	// would hide a broken archive behind plausible output.
+	for i := range rows {
+		if rows[i].ID == "" || rows[i].Time == "" {
+			return nil, fmt.Errorf("malformed board read record: missing id or time")
+		}
+	}
 	b, e := s.loadBoard()
 	if e != nil {
 		return nil, e
@@ -75,13 +83,20 @@ func (s *Server) BoardReads(ctx context.Context, f p.BoardReadFilter) ([]p.Board
 	seenCursor := f.Before == ""
 	for i := len(rows) - 1; i >= 0; i-- {
 		row := &rows[i]
+		_, hosted := s.projects[row.Project]
 		if !seenCursor {
 			if row.ID == f.Before {
+				// A cursor naming a hidden record is indistinguishable from
+				// a cursor naming nothing: resolving it before the hosting
+				// check would turn visibility into an existence oracle.
+				if !hosted {
+					return nil, errBoardReadFilter("unknown board read cursor")
+				}
 				seenCursor = true
 			}
 			continue
 		}
-		if _, hosted := s.projects[row.Project]; !hosted {
+		if !hosted {
 			continue
 		}
 		ids := make([]string, 0, len(row.PostIDs))

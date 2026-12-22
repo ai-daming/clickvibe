@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -28,9 +30,21 @@ func hash(parts ...string) string {
 func digest(i p.Issue) string { return p.Digest(i) }
 func branch(id string) string { return "clickvibe/" + hash(id)[:24] }
 
+// Safe redacts an error for a single-line diagnostic. Filesystem errors
+// embed the absolute path they touched — a managed data-directory path is
+// never diagnostic and must not reach a log — so the path fields are
+// stripped while the operation and the bounded underlying cause remain.
 func Safe(err error) string {
 	if err == nil {
 		return ""
+	}
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		err = fmt.Errorf("%s: %w", pe.Op, pe.Err)
+	}
+	var le *os.LinkError
+	if errors.As(err, &le) {
+		err = fmt.Errorf("%s: %w", le.Op, le.Err)
 	}
 	return p.Diagnostic(err.Error())
 }

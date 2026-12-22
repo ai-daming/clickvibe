@@ -195,6 +195,31 @@ func (s *Server) readBoard(key string, j p.Job, r p.BoardRequest) ([]p.Post, err
 	return out, nil
 }
 
+// observedMember reports whether the claim's observed team snapshot names
+// this (agent, role) pair. The snapshot is the server-held claim/member
+// binding: the Runner reports its running members through the tick and the
+// Server sanitizes and keeps it on the lease. The second result reports
+// whether a snapshot has been observed at all — the lease may be too young
+// to carry one, in which case no verdict exists. Callers hold no other
+// server lock here: leases only, never under the archive lock.
+func (s *Server) observedMember(key, agent, role string) (observed bool, bound bool) {
+	s.leases.Lock()
+	defer s.leases.Unlock()
+	l := s.active[key]
+	if l == nil {
+		return false, false
+	}
+	if l.snapshot == nil {
+		return false, false
+	}
+	for _, m := range l.snapshot.Members {
+		if m.ID == agent && m.Role == role {
+			return true, true
+		}
+	}
+	return false, true
+}
+
 func (s *Server) Board(ctx context.Context, key string, r p.BoardRequest) ([]p.Post, error) {
 	j, e := s.current(key, false)
 	if e != nil {
@@ -204,6 +229,15 @@ func (s *Server) Board(ctx context.Context, key string, r p.BoardRequest) ([]p.P
 		return nil, errors.New("board disabled")
 	}
 	if r.Agent == "" || (r.Role != "lead" && r.Role != "worker" && r.Role != "reviewer") {
+		return nil, errors.New("unknown board member")
+	}
+	// The request's identity fields are the client's word; the only
+	// server-held member fact for a claim is the team snapshot the Runner
+	// reports through its tick. Once one has been observed, an identity it
+	// does not name is forged and refused before anything is read, posted
+	// or archived. No snapshot yet keeps the checks above: the binding is
+	// unavailable, not contradicted.
+	if observed, bound := s.observedMember(key, r.Agent, r.Role); bound && !observed {
 		return nil, errors.New("unknown board member")
 	}
 	s.archive.Lock()
