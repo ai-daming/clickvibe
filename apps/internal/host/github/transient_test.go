@@ -85,6 +85,54 @@ func TestGitNetworkFailureIsTransient(t *testing.T) {
 	}
 }
 
+// The Ubuntu production host's git (libcurl-gnutls) prints its transient
+// TLS disconnect wordings from the same `git fetch base` step that failed
+// in issue #678. The typed marker must wrap at this source, with the
+// redacted, bounded cause preserved for the wait card.
+func TestGitFetchBaseGnuTLSDisconnectIsTransient(t *testing.T) {
+	for _, stderr := range []string{
+		"fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': GnuTLS, handshake failed: The TLS connection was non-properly terminated.\\n",
+		"fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': GnuTLS recv error (-54): Error in the pull function.\\n",
+	} {
+		rules := authRules()
+		rules = append(rules, fakeRule{"fetch origin +refs/heads/main:refs/remotes/origin/main*", "128", "", stderr})
+		fakeBin(t, rules...)
+		h, err := Open(testProject(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = nil
+		_, err = h.Base(t.Context())
+		if err == nil || !protocol.IsTransient(err) {
+			t.Fatalf("a GnuTLS disconnect while fetching the base waits out the backoff: %v", err)
+		}
+		if !strings.Contains(err.Error(), "GnuTLS") || !strings.Contains(err.Error(), "non-properly terminated") && !strings.Contains(err.Error(), "pull function") {
+			t.Fatalf("the kept cause names the real failure for the wait card: %q", err.Error())
+		}
+		if protocol.WriteWasAttempted(err) {
+			t.Fatalf("a failed fetch base proves no write: %v", err)
+		}
+	}
+}
+
+// A GnuTLS line that carries a permanent refusal — a certificate the host
+// cannot trust — stops immediately: the classification keys on the
+// refusal, never on the bare handshake/receive prefix.
+func TestGitFetchBaseGnuTLSCertRefusalIsNotTransient(t *testing.T) {
+	rules := authRules()
+	rules = append(rules,
+		fakeRule{"fetch origin +refs/heads/main:refs/remotes/origin/main*", "128", "", "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': GnuTLS, handshake failed: The certificate is not trusted.\\n"},
+	)
+	fakeBin(t, rules...)
+	h, err := Open(testProject(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = h.Base(t.Context()); err == nil || protocol.IsTransient(err) {
+		t.Fatalf("an untrusted certificate is a permanent refusal, never a wait: %v", err)
+	}
+}
+
 func TestCommandTimeoutIsTransient(t *testing.T) {
 	rules := authRules()
 	rules = append(rules, fakeRule{"issue view 5 --repo acme/demo*", "1", "", "gh: timed out\\n"})

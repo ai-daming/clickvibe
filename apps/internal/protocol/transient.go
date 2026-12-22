@@ -98,6 +98,13 @@ var permanentPatterns = regexp.MustCompile(`(?i)` + strings.Join([]string{
 	// the DNS wording "could not resolve host".
 	`(repository|repo|project) not found`, `not a git repository`,
 	`could not resolve to a`,
+	// TLS and certificate configuration refusals: an untrusted,
+	// unverifiable or self-signed certificate never waits, so the bare
+	// `GnuTLS, handshake failed` / `ssl connect error` prefixes can never
+	// wrap them into a transient classification.
+	`certificate verification failed`, `certificate is not trusted`,
+	`certificate (cannot|could not) be authenticated`,
+	`ssl certificate problem`,
 	// Billing and permanent quota: a paid plan cannot be waited back.
 	`billing`, `insufficient funds`, `insufficient balance`,
 	`insufficient_quota`, `payment required`,

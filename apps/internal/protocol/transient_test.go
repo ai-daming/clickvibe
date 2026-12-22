@@ -182,6 +182,13 @@ func TestTransientWording(t *testing.T) {
 		{"fatal: unable to access 'https://github.com/acme/demo.git/': server certificate verification failed. CAfile: /etc/ssl/certs/ca-certificates.crt CRLfile: none", false},
 		{"fatal: unable to access 'https://github.com/acme/demo.git/': GnuTLS, handshake failed: The requested URL returned error: 401 (bad credentials)", false},
 		{"fatal: unable to access 'https://github.com/acme/demo.git/': GnuTLS recv error (-110): The TLS connection was non-properly terminated (permission denied)", false},
+		// Bare GnuTLS handshake/receive prefixes must not wrap a permanent
+		// TLS configuration failure: an untrusted certificate (the GnuTLS
+		// handshake detail) and a libcurl certificate problem riding the
+		// `ssl connect error` prefix are deterministic refusals, never waits.
+		{"fatal: unable to access 'https://github.com/acme/demo.git/': GnuTLS, handshake failed: The certificate is not trusted.", false},
+		{"curl: (35) SSL connect error: SSL certificate problem: unable to get local issuer certificate", false},
+		{"fatal: unable to access 'https://github.com/acme/demo.git/': GnuTLS recv error (-58): server certificate verification failed. CAfile: /etc/ssl/certs/ca-certificates.crt", false},
 		// The EPERM permission refusal (errno "Operation not permitted") is a
 		// deterministic refusal, never a wait. The trap: the `timeout` command
 		// prefixes its own stderr with the generic word "timeout", so the EPERM
