@@ -8,8 +8,10 @@ package connector
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -18,18 +20,22 @@ import (
 // Legacy rows carry a Detail without any structured timestamp (old persisted
 // records, or a client that never saw wait_next): the rendering must stay
 // stable, not error, and keep the cause line intact.
-var waitNoticeCases = []struct {
+type waitNoticeCase struct {
 	name   string
 	item   protocol.Item
-	want   []string // substrings the reply must carry
-	absent []string // substrings that must never appear
-}{
+	want   []string   // substrings the reply must carry
+	absent []string   // substrings that must never appear
+	next   *time.Time // structured next retry, as a fresh server arms it
+}
+
+// waitNoticeCases covers the user-facing wait wordings the Server composes.
+var waitNoticeCases = []waitNoticeCase{
 	{
 		name: "auto backoff wait (external transient fault)",
 		item: protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "blocked", WaitKind: "remote",
 			Detail: "外部服务暂时不可用，自动退避等待（第 2 次，将于 2026-12-22 06:05:09 (UTC+08:00) 自动重试，无需人工介入）：GitHub HTTP 503，服务暂时不可用"},
-		want:   []string{"#d1", "自动退避等待", "无需人工介入", "GitHub HTTP 503"},
-		absent: []string{"需要人工处理"},
+		want:   []string{"#d1", "外部服务暂时不可用（服务端故障）", "正在等待恢复"},
+		absent: []string{"需要人工处理", "GitHub HTTP 503"}, // the raw English error never reaches the user
 	},
 	{
 		name: "hosted CI wait (genuine checks verdict)",
@@ -54,11 +60,44 @@ var waitNoticeCases = []struct {
 	},
 }
 
+// waitNoticeItems instantiates the cases and adds the #672 post-fix server
+// shape: the stored Detail carries no clock time; the moment travels on
+// WaitNext and Reply renders it in the display zone.
+func waitNoticeItems() []waitNoticeCase {
+	utcNext := time.Date(2026, 12, 22, 6, 5, 9, 0, time.UTC) // 14:05:09 +08:00
+	out := append([]waitNoticeCase(nil), waitNoticeCases...)
+	out = append(out,
+		waitNoticeCase{
+			name: "auto backoff with structured next retry (fresh server)",
+			item: protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "blocked", WaitKind: "remote",
+				Detail: "外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 2 次）：gh: HTTP 503: service unavailable"},
+			want:   []string{"外部服务暂时不可用（服务端故障）", "将于 2026-12-22 14:05:09 +08:00 自动重试，无需人工介入。"},
+			absent: []string{"当前受阻", "06:05:09", "HTTP 503"},
+			next:   &utcNext,
+		},
+		waitNoticeCase{
+			name: "checks wait with structured next re-check",
+			item: protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "blocked", WaitKind: "checks",
+				Detail: "正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 2 次）：必需检查 “apps” 尚未上报或仍在运行"},
+			want:   []string{"自动复检", "无需人工介入"},
+			absent: []string{"当前受阻"},
+			next:   &utcNext,
+		},
+	)
+	for i := range out {
+		if out[i].next != nil {
+			n := *out[i].next
+			out[i].item.WaitNext = &n
+		}
+	}
+	return out
+}
+
 // TestTalkWaitNoticePassThrough drives the real bound-issue Talk path: the
 // reply the user sees must be exactly the protocol rendering of the item —
 // the connector adds no prefix, drops nothing, and invents no wording.
 func TestTalkWaitNoticePassThrough(t *testing.T) {
-	for _, tc := range waitNoticeCases {
+	for _, tc := range waitNoticeItems() {
 		t.Run(tc.name, func(t *testing.T) {
 			desk := newMockDesk()
 			desk.addItem("demo", tc.item)
@@ -116,8 +155,9 @@ func TestFeishuWaitNoticeReachesChat(t *testing.T) {
 			// The issue enters the wait state under test; the model must
 			// never run again — the answer is the fixed status template.
 			issue := ft.desk.created[0]
-			ft.desk.addItem("demo", protocol.Item{Issue: issue, Status: tc.item.Status,
-				WaitKind: tc.item.WaitKind, Detail: tc.item.Detail})
+			item := tc.item
+			item.Issue = issue
+			ft.desk.addItem("demo", item)
 			ft.eng.cfg.setModel(t, []string{"/bin/sh", "-c", "echo unexpected-model-round >&2; exit 42"})
 			got := send("n3", "现在什么情况？")
 			for _, w := range tc.want {
@@ -131,9 +171,54 @@ func TestFeishuWaitNoticeReachesChat(t *testing.T) {
 					t.Fatalf("feishu reply %q must not contain %q", got, w)
 				}
 			}
-			if !strings.Contains(got, tc.item.Detail) {
-				t.Fatalf("feishu reply must carry the server wait line verbatim: %q", got)
+			// The reply carries the server line: verbatim for an unmatched
+			// cause, the short Chinese summary for a matched transient one.
+			want := tc.item.Detail
+			if tc.item.Status == "blocked" && tc.item.WaitKind != "" {
+				if s := protocol.TransientSummary(tc.item.Detail); s != "" {
+					want = s
+				}
+			}
+			if !strings.Contains(got, want) {
+				t.Fatalf("feishu reply must carry the server wait rendering %q: %q", want, got)
+			}
+			if tc.next != nil && !strings.Contains(got, "将于 2026-12-22 14:05:09 +08:00") {
+				t.Fatalf("feishu reply must render the structured moment in the display zone: %q", got)
 			}
 		})
+	}
+}
+
+// TestWaitNextJSONBackwardCompatibility pins the wire contract the Web
+// Console and any other client relies on: wait_next travels as an RFC3339
+// timestamp with its zone, stays absent on items without a structured
+// moment, and an old payload without the field unmarshals into a nil
+// WaitNext whose rendering never errors.
+func TestWaitNextJSONBackwardCompatibility(t *testing.T) {
+	utcNext := time.Date(2026, 12, 22, 6, 5, 9, 0, time.UTC)
+	fresh := protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "blocked", WaitKind: "remote", WaitNext: &utcNext}
+	raw, err := json.Marshal(fresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"wait_next":"2026-12-22T06:05:09Z"`) {
+		t.Fatalf("wait_next must be a zoned RFC3339 timestamp, got %s", raw)
+	}
+	var back protocol.Item
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.WaitNext == nil || !back.WaitNext.Equal(utcNext) {
+		t.Fatalf("wait_next round-trips: %+v", back.WaitNext)
+	}
+	var legacy protocol.Item
+	if err := json.Unmarshal([]byte(`{"project":"demo","issue":{"id":"d1"},"status":"blocked","wait_kind":"remote","detail":"外部服务暂时不可用"}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if legacy.WaitNext != nil {
+		t.Fatalf("a payload without wait_next keeps nil: %+v", legacy.WaitNext)
+	}
+	if reply := legacy.Reply(); strings.Contains(reply, "将于") {
+		t.Fatalf("legacy rendering never invents a retry moment: %q", reply)
 	}
 }
