@@ -55,6 +55,29 @@ func renderInbox(msgs []msg) string {
 // confirmed is released back, so delivery progress is never lost with a
 // failed attempt. renderInbox runs outside t.mu.
 func (s *toolSession) takeInput() (uint64, string) {
+	return s.claimInput(false)
+}
+
+// takeNativeInput is the native adapter claim path: unlike a plain
+// cv_inbox take, a batch of pure system notifications (no direct input
+// from a person or another member) is never claimed, so a run does not
+// wake itself up over its own bookkeeping (#737).
+func (s *toolSession) takeNativeInput() (uint64, string) {
+	return s.claimInput(true)
+}
+
+// hasDirectInput reports whether at least one message is direct input
+// (not a system notification) in delivery order.
+func hasDirectInput(msgs []msg) bool {
+	for _, v := range msgs {
+		if v.From != "system" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *toolSession) claimInput(native bool) (uint64, string) {
 	t, m := s.team, s.me
 	t.mu.Lock()
 	mb := m.mbActive
@@ -63,6 +86,10 @@ func (s *toolSession) takeInput() (uint64, string) {
 		return 0, ""
 	}
 	fresh := t.inbox[m.id]
+	if native && !hasDirectInput(fresh) {
+		t.mu.Unlock()
+		return 0, ""
+	}
 	t.inbox[m.id] = nil
 	mb.seq++
 	mb.pending = fresh
@@ -73,24 +100,24 @@ func (s *toolSession) takeInput() (uint64, string) {
 
 // confirmInput marks the claimed batch as seen by the actual model. Only
 // the session that holds the batch can confirm it: a late or foreign
-// receipt is a no-op. The messages stay in mb.read until the round's
-// decision covers them; a failed round hands them back (#735).
-func (s *toolSession) confirmInput(id uint64) {
+// receipt is a no-op returning nil. The messages stay in mb.read until
+// the round's decision covers them; a failed round hands them back
+// (#735). The
+// confirmed batch is returned so the caller can attribute the real model
+// input (Pi steering keeps its own spool evidence, #737).
+func (s *toolSession) confirmInput(id uint64) []msg {
 	t, m := s.team, s.me
 	t.mu.Lock()
 	mb := m.mbActive
 	if id == 0 || mb != s.mb || m.stopped || mb.sealed || m.histGen != s.gen || s.ctx.Err() != nil || id != mb.seq || len(mb.pending) == 0 {
 		t.mu.Unlock()
-		return
+		return nil
 	}
 	seen := mb.pending
 	mb.read = append(mb.read, seen...)
 	mb.pending = nil
-	for _, v := range t.inbox[m.id] {
-		if v.From != "system" {
-			mb.ping()
-			break
-		}
+	if hasDirectInput(t.inbox[m.id]) {
+		mb.ping()
 	}
 	t.mu.Unlock()
 	for _, v := range seen {
@@ -98,6 +125,7 @@ func (s *toolSession) confirmInput(id uint64) {
 			_ = t.logf(s.ctx, m.id, m.role, "received", v.From, v.Text)
 		}
 	}
+	return seen
 }
 
 // releaseInput returns the session's single unconfirmed batch to the front
