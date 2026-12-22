@@ -15,7 +15,7 @@ type steerJournal struct {
 }
 
 func (j *steerJournal) SpoolBegin(LaunchIdent) error                            { return nil }
-func (j *steerJournal) SpoolNative(LaunchIdent, []string, string, []byte) error { return nil }
+func (j *steerJournal) SpoolNative(LaunchIdent, []string, string, []byte, ...launchSwitch) error { return nil }
 func (j *steerJournal) Record(LaunchRecord)                                     {}
 func (j *steerJournal) SpoolDir(LaunchIdent) string                             { return "" }
 func (j *steerJournal) SpoolFragment(ident LaunchIdent, path string, p []byte) error {

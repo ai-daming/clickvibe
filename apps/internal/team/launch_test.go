@@ -133,7 +133,7 @@ func (r *launchRecorder) SpoolBegin(id LaunchIdent) error {
 	return nil
 }
 
-func (r *launchRecorder) SpoolNative(id LaunchIdent, argv []string, stateDir string, rawStdout []byte) error {
+func (r *launchRecorder) SpoolNative(id LaunchIdent, argv []string, stateDir string, rawStdout []byte, sw ...launchSwitch) error {
 	call := spoolCall{ident: id, dir: stateDir, argv: argv, rawLen: len(rawStdout)}
 	if _, err := os.Stat(filepath.Join(stateDir, "sessions", "native.jsonl")); err == nil {
 		call.fileExists = true

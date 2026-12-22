@@ -85,6 +85,19 @@ func originFromSource(source string) string {
 // record is authoritative and a summary would risk double counting.
 func usageFactsFromEvidence(ev nativeEvidence) []usage.Fact {
 	facts := make([]usage.Fact, 0, len(ev.Requests)+1)
+	// The launch's own attempt identity: facts of a fallback attempt cite
+	// which candidate failed before them and why the round switched, so a
+	// failed-then-switched request is distinguishable from a plain
+	// success. A first attempt leaves all four fields unset.
+	applySwitch := func(f *usage.Fact) {
+		if ev.Attempt <= 0 {
+			return
+		}
+		f.Attempt = ev.Attempt
+		f.PreviousProvider = ev.PreviousProvider
+		f.PreviousModel = ev.PreviousModel
+		f.SwitchReason = ev.SwitchReason
+	}
 	for _, r := range ev.Requests {
 		f := usage.Fact{
 			CLI:             ev.CLI,
@@ -105,6 +118,7 @@ func usageFactsFromEvidence(ev nativeEvidence) []usage.Fact {
 		}
 		f.InputTokens, f.OutputTokens, f.CacheReadTokens, f.CacheWriteTokens = usageTokensOf(r.Usage)
 		f.Cost = usageCostOf(r.Usage)
+		applySwitch(&f)
 		facts = append(facts, f)
 	}
 	if len(facts) == 0 && ev.Terminal != nil && len(ev.Terminal.Usage) > 0 {
@@ -130,6 +144,7 @@ func usageFactsFromEvidence(ev nativeEvidence) []usage.Fact {
 		if f.Cost == nil {
 			f.Cost = usageTerminalCostOf(term.TotalCostUSD)
 		}
+		applySwitch(&f)
 		facts = append(facts, f)
 	}
 	return facts
