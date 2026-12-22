@@ -101,3 +101,11 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     throw new ApiError(res.status, '服务返回了无法解析的数据内容')
   }
 }
+
+// apiPostForm submits the multipart talk contract: one payload part with the
+// JSON talk request plus repeatable files parts. The same no-store, redacted
+// error contract applies; the timeout is slightly longer because uploads of
+// up to 50 MiB travel in the body.
+export async function apiPostForm<T>(path: string, form: FormData): Promise<T> {
+  return apiFetch<T>(path, { method: 'POST', body: form })
+}
