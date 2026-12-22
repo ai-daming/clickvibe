@@ -191,7 +191,7 @@ func TestSessionKeepsPrivateStateWhenNativeSpoolFails(t *testing.T) {
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/ljournal-keep"
 	j.Digest = "d-ljournal-keep"
-	if _, err := Run(context.Background(), j, models, dir, sink, WithLaunchJournal(jr)); err != nil {
+	if _, err := Run(context.Background(), j, models, dir, sink, withLaunchJournalForTest(jr)); err != nil {
 		t.Fatalf("a spool failure must stay fail-open for the inference: %v", err)
 	}
 	jrs := jr
@@ -223,8 +223,8 @@ func TestRunDefaultJournalPersistsLaunchFragments(t *testing.T) {
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/ljournal-frag"
 	j.Digest = "d-ljournal-frag"
-	// No WithLaunchJournal option: the production default attaches the
-	// durable journal.
+	// No journal option: the production default attaches the durable
+	// journal.
 	if _, err := Run(context.Background(), j, models, dir, sink); err != nil {
 		t.Fatalf("Run: %v", err)
 	}

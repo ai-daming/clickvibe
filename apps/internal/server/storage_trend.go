@@ -67,7 +67,7 @@ func (s *Server) storageSummaryLocked(now time.Time) storageSummary {
 	cacheUnmeasured := false
 	diskMeasured := false
 	for _, rep := range s.storageReports {
-		if now.Sub(rep.At) > storageStaleAfter {
+		if rep.staleAt(now) {
 			// A stale runner beside fresh ones is a known root missing
 			// from this sample: the state can never claim a complete
 			// measurement while its last facts are expired.
@@ -272,7 +272,7 @@ func (s *Server) recordStorageTrend() {
 func (s *Server) appendTrendLocked(now time.Time, sum storageSummary) error {
 	s.loadTrendLocked()
 	tp := trendPoint{
-		At:              now.Truncate(time.Second),
+		At:              now.UTC().Truncate(time.Second),
 		TotalBytes:      sum.TotalBytes,
 		AdminBytes:      sum.AdminBytes,
 		BuildCacheBytes: sum.BuildCacheBytes,
@@ -281,7 +281,7 @@ func (s *Server) appendTrendLocked(now time.Time, sum storageSummary) error {
 		TotalState:      sum.TotalState,
 	}
 	for _, rep := range s.storageReports {
-		if now.Sub(rep.At) > storageStaleAfter {
+		if rep.staleAt(now) {
 			continue
 		}
 		if rep.Disk.State == p.StorageMeasured {

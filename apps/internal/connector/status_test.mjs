@@ -144,12 +144,12 @@ const fireVisibility = (s) => (s.doc.listeners.visibilitychange || []).forEach((
 /* 契约冻结的完整样例：Runner 容量/活跃/在线、Team、项目队列与渠道。 */
 const SAMPLE = {
   runners: [
-    { id: 'runner-a', capacity: 2, active: 1, version: 'dev',
+    { id: 'runner-a', name: 'mac', capacity: 2, active: 1, version: 'dev',
       started_at: '2026-12-20T00:00:00Z', last_seen: '2026-12-20T00:05:00Z', online: true },
     { id: 'runner-b', capacity: 1, active: 1, version: 'v1.2.3',
       started_at: '2026-12-19T00:00:00Z', last_seen: '2026-12-20T00:04:00Z', online: false },
   ],
-  teams: [{ project: 'foo', issue: '12', ttl_seconds: 60, waiting: true, started: true }],
+  teams: [{ project: 'foo', issue: '12', runner_id: 'runner-a', runner_name: 'mac', ttl_seconds: 60, waiting: true, started: true }],
   projects: [{
     name: 'foo', kind: 'local', base: 'main', manual: false, require_spec: false,
     queue: [
@@ -196,15 +196,18 @@ test('读取契约：独立 fetch 只读 GET /api/status，no-store，共享 api
 test('渲染全部契约字段：容量、失联、Team、队列顺序与连续失败、中文开关、渠道', async () => {
   const s = await openStatus();
   const t = textOf(s.doc.registry['status-body']);
-  assert.ok(t.includes('在线 Runner 1 台 · 运行中 1 / 2（可再领 1 单）'), 'summary line missing');
+  assert.ok(t.includes('在线 Runner 1 台 · 失联 1 台 · 运行中 1 / 2（可再领 1 单）'), 'summary line missing');
   assert.ok(t.includes('runner-a') && t.includes('在线') && t.includes('版本：dev'));
-  assert.ok(t.includes('容量：2 · 活跃 1') && t.includes('剩余容量：1'));
+  assert.ok(t.includes('活跃 / 容量：1 / 2') && t.includes('剩余容量：1'));
   assert.ok(t.includes('启动时间：') && t.includes('最近上报：'));
   assert.ok(t.includes('runner-b') && t.includes('失联') && t.includes('超过失联阈值未上报'));
   const cards = walk(s.doc.registry['status-body'], [])
-    .filter((e) => String(e.className || '').includes('runner'));
+    .filter((e) => String(e.className || '').split(' ').includes('runner'));
   const offline = cards.find((c) => textOf(c).includes('runner-b'));
   assert.ok(offline, 'offline runner card missing');
+  const mac = cards.find((c) => c.className === 'runner' && textOf(c).includes('runner-a'));
+  assert.ok(textOf(mac).includes('mac') && textOf(mac).includes('foo · #12'));
+  assert.ok(!textOf(offline).includes('foo · #12'), 'Team must appear only under its issuing Runner');
   assert.ok(String(offline.className).includes('offline'), 'offline card needs offline class');
   assert.ok(!textOf(offline).includes('剩余容量'), 'offline runner must not show remaining capacity');
   assert.ok(t.includes('foo · #12') && t.includes('已启动') && t.includes('等待答复'));
@@ -241,10 +244,10 @@ test('汇总行：多台在线按活跃合计与逐台剩余相加，超容量�
   const t = textOf(s.doc.registry['status-body']);
   // 活跃合计 1+3+4=8 与下方卡片口径一致；可再领逐台 max(0,容-活)=1+0+0=1，
   // 超容量节点不虚增其它节点的可再领数；失联 r-d 完全排除。
-  assert.ok(t.includes('在线 Runner 3 台 · 运行中 8 / 6（可再领 1 单）'),
+  assert.ok(t.includes('在线 Runner 3 台 · 失联 1 台 · 运行中 8 / 6（可再领 1 单）'),
     'run=active total 8, spare=sum(max(0,cap-active))=1, got: ' + t);
   const over = walk(s.doc.registry['status-body'], [])
-    .find((e) => String(e.className || '').includes('runner') && textOf(e).includes('r-c'));
+    .find((e) => String(e.className || '').split(' ').includes('runner') && textOf(e).includes('r-c'));
   assert.ok(over && textOf(over).includes('剩余容量：0'), 'over-capacity must count as 0 remaining');
   // 多 Runner 混合：超容量与有余量并存，可再领只累加有余量的节点。
   const mixed = JSON.parse(JSON.stringify(multi));
@@ -256,7 +259,7 @@ test('汇总行：多台在线按活跃合计与逐台剩余相加，超容量�
   ];
   const s2 = await openStatus(mixed);
   assert.ok(textOf(s2.doc.registry['status-body'])
-    .includes('在线 Runner 2 台 · 运行中 4 / 5（可再领 3 单）'),
+    .includes('在线 Runner 2 台 · 失联 0 台 · 运行中 4 / 5（可再领 3 单）'),
     'mixed over/under capacity must sum per runner, got: ' + textOf(s2.doc.registry['status-body']));
 });
 
@@ -288,7 +291,7 @@ test('渠道：Intake 标明最近调用，飞书标签固定且 connected/webho
 test('Runner 失联不标成未启用，渠道禁用不标成失联', async () => {
   const s = await openStatus();
   const nodes = walk(s.doc.registry['status-body'], []);
-  const runnerCard = nodes.find((e) => String(e.className || '').includes('runner')
+  const runnerCard = nodes.find((e) => String(e.className || '').split(' ').includes('runner')
     && textOf(e).includes('runner-b'));
   assert.ok(runnerCard, 'offline runner card missing');
   assert.ok(!textOf(runnerCard).includes('未启用'), 'offline runner must not be labelled 未启用');
@@ -297,7 +300,7 @@ test('Runner 失联不标成未启用，渠道禁用不标成失联', async () =
   assert.ok(!textOf(intakeRow).includes('失联'), 'disabled channel must not be labelled 失联');
 });
 
-test('合并队列等待：正常托管 CI 展示检查中、复检次数、本地时间与脱敏原因', async () => {
+test('合并队列等待：正常托管 CI 展示检查中、已查询次数、本地时间与脱敏原因', async () => {
   const next = '2026-12-22T09:50:03+08:00';
   const d = JSON.parse(JSON.stringify(SAMPLE));
   d.projects[0].queue = [{
@@ -312,9 +315,9 @@ test('合并队列等待：正常托管 CI 展示检查中、复检次数、本�
   assert.ok(!t.includes('发布中'), 'normal CI wait must not be labelled 发布中');
   assert.ok(!t.includes('外部故障') && !t.includes('等待外部重试'),
     'normal CI wait must not read as an external fault: ' + t);
-  assert.ok(t.includes('第 2 次复检'), 'recheck count missing: ' + t);
-  assert.ok(t.includes('下次复检：' + new Date(next).toLocaleString()),
-    'local next recheck time missing: ' + t);
+  assert.ok(t.includes('等待 CI 完成：已查询 2 次 · 下次查询：' + new Date(next).toLocaleString()),
+    'normal CI wait query line missing: ' + t);
+  assert.ok(!t.includes('复检'), 'normal CI wait must not read as a re-run: ' + t);
   assert.ok(t.includes('原因：必需检查 “apps” 尚未上报或仍在运行'), 'reason missing: ' + t);
   assert.ok(!t.includes(next), 'raw ISO timestamp must not be shown; local time expected');
   const row = walk(bodyNode, []).find((e) => String(e.className || '') === 'q-row');
@@ -367,8 +370,9 @@ test('合并队列无等待：旧版响应缺少 wait 字段时保持既有阶�
   const t = textOf(s.doc.registry['status-body']);
   assert.ok(t.includes('排队等待') && t.includes('说明：等待前序候选'));
   assert.ok(t.includes('发布中') && t.includes('#13'));
-  assert.ok(!t.includes('下次复检') && !t.includes('下次重试') && !t.includes('外部故障自动重试'),
+  assert.ok(!t.includes('下次查询') && !t.includes('下次重试') && !t.includes('外部故障自动重试'),
     'legacy response without wait must not show wait details: ' + t);
+  assert.ok(!t.includes('复检'), 'legacy response must not invent old wait copy: ' + t);
   assert.ok(!walk(s.doc.registry['status-body'], [])
     .some((e) => String(e.className || '').includes('q-wait')), 'no wait detail nodes expected');
   assert.strictEqual(s.doc.registry['status-banner'].className, 'banner empty');
@@ -617,8 +621,8 @@ test('空快照：数组为空给出空态文案与 0 汇总且不报错', async
   };
   const s = await openStatus(empty);
   const t = textOf(s.doc.registry['status-body']);
-  assert.ok(t.includes('暂无在线 Runner。') && t.includes('当前没有活跃 Team。') && t.includes('暂无项目。'));
-  assert.ok(t.includes('在线 Runner 0 台 · 运行中 0 / 0（可再领 0 单）'));
+  assert.ok(t.includes('暂无 Runner 上报') && t.includes('当前没有活跃 Team。') && t.includes('暂无项目。'));
+  assert.ok(t.includes('在线 Runner 0 台 · 失联 0 台 · 运行中 0 / 0（可再领 0 单）'));
   assert.strictEqual(s.doc.registry['status-banner'].className, 'banner empty');
 });
 
@@ -666,7 +670,7 @@ test('Team 标题与空/缺失/合法/非法快照：标题可选、空态提示
     return d;
   };
   const teamCard = (s, project) => walk(s.doc.registry['status-body'], [])
-    .find((e) => String(e.className || '').includes('team') && textOf(e).includes(project));
+    .find((e) => e.className === 'team' && textOf(e).includes(project));
   // 标题可选：存在即展示；非字符串按缺失处理；旧响应缺字段照常渲染。
   const withTitle = mkTeam((tm) => { tm.title = 'feat: demo'; });
   let s = await openStatus(withTitle);
@@ -720,14 +724,15 @@ test('Team 标题与空/缺失/合法/非法快照：标题可选、空态提示
   }
 });
 
-test('阻塞态原因行：CI 复检与外部故障重试的真实 detail 都原样呈现，不用占位语', () => {
+test('阻塞态原因行：CI 查询/旧存储复检与外部故障重试的真实 detail 都原样呈现，不用占位语', () => {
   const s = makeSandbox();
   // Server 新版 waitLine 不再内嵌时钟时间；时间走结构化 wait_next。
-  const ci = '正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 2 次复检）：必需检查 “apps” 尚未上报或仍在运行';
+  const ci = '正在等待 CI 检查完成，通过后自动合入，无需人工介入（已查询 2 次）：必需检查 “apps” 尚未上报或仍在运行';
+  const legacyCI = '正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 2 次复检）：必需检查 “apps” 尚未上报或仍在运行';
   const fault = '外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 3 次）：gh: HTTP 429: rate limit exceeded';
-  for (const [detail, marker] of [[ci, '复检'], [fault, '重试']]) {
+  for (const [detail, marker] of [[ci, '已查询 2 次'], [legacyCI, '第 2 次复检'], [fault, '第 3 次']]) {
     const line = s.window.CV.stallLine({ status: 'blocked', detail });
-    assert.ok(line && line.includes(marker) && line.includes('第 '), 'blocked card must show the persisted wait line: ' + line);
+    assert.ok(line && line.includes(marker), 'blocked card must show the persisted wait line: ' + line);
     assert.ok(!/\d{4}-\d{2}-\d{2}/.test(line), 'detail must pass through verbatim, never rewritten: ' + line);
   }
   assert.strictEqual(s.window.CV.stallLine({ status: 'blocked', detail: ci.slice(0, 100) + ' '.repeat(80) + ci.slice(100) }),
@@ -735,19 +740,20 @@ test('阻塞态原因行：CI 复检与外部故障重试的真实 detail 都原
     'whitespace in the wait line collapses for one console line');
 });
 
-test('wait_next 显式展示：列表/依赖图与详情一致区分重试与复检，缺字段平稳回退', () => {
+test('wait_next 显式展示：列表/依赖图与详情一致区分重试与查询，缺字段平稳回退', () => {
   const s = makeSandbox();
   const CV = s.window.CV;
   const local = new Date('2026-12-22T06:05:09Z').toLocaleString('zh-CN', { hour12: false });
   const fault = { status: 'blocked', wait_kind: 'remote', wait_next: '2026-12-22T06:05:09Z',
     detail: '外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 2 次）：HTTP 503' };
   const ciWait = { status: 'blocked', wait_kind: 'checks', wait_next: '2026-12-22T06:05:09Z',
-    detail: '正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 1 次复检）：必需检查尚未上报' };
+    detail: '正在等待 CI 检查完成，通过后自动合入，无需人工介入（已查询 1 次）：必需检查尚未上报' };
   // 列表/依赖图共用的 stallLine：有 wait_next 时显式追加本地时间口径。
   const faultLine = CV.stallLine(fault);
   assert.ok(faultLine.includes('下次重试：' + local), 'list/depgraph line must carry the explicit next retry in local time: ' + faultLine);
   assert.ok(!/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(faultLine), 'no bare server time alongside the local one: ' + faultLine);
-  assert.ok(CV.stallLine(ciWait).includes('下次复检：' + local), 'checks waits must say 复检, not 重试: ' + CV.stallLine(ciWait));
+  assert.ok(CV.stallLine(ciWait).includes('下次查询：' + local), 'checks waits must say 下次查询, not 重试: ' + CV.stallLine(ciWait));
+  assert.ok(!CV.stallLine(ciWait).includes('复检'), 'checks waits must not read as a re-run: ' + CV.stallLine(ciWait));
   // 旧数据缺 wait_next：只透出 detail 原文，绝不报错、绝不本地猜时间。
   const legacy = { status: 'blocked', wait_kind: 'remote',
     detail: '外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 2 次）：HTTP 503' };
@@ -796,7 +802,7 @@ test('自动等待与真正受阻的区分：wait_kind 徽标不渲染为受阻'
   // 时间：无法解析或缺失时返回空串，绝不报错、绝不本地猜测。
   assert.strictEqual(CV.waitNextText(auto), new Date('2026-12-22T06:05:09Z').toLocaleString('zh-CN', { hour12: false }));
   assert.strictEqual(CV.waitNextLabel(auto), '下次重试');
-  assert.strictEqual(CV.waitNextLabel({ wait_kind: 'checks' }), '下次复检');
+  assert.strictEqual(CV.waitNextLabel({ wait_kind: 'checks' }), '下次查询');
 });
 
 test('下次重试时间按客户端本地时区渲染：UTC 服务器时间在东八区客户端呈现为本地时间', () => {
@@ -857,3 +863,20 @@ test('needs_input 顶部原因行：具体卡点原因直接呈现，缺失 deta
   if (failed) { console.error('\n' + failed + ' test(s) failed'); process.exit(1); }
   console.log('\nall ' + tests.length + ' tests passed');
 })();
+
+test('按 Runner ID 分组同名节点，心跳缺失时仍保留 Team 归属', async () => {
+  const d = JSON.parse(JSON.stringify(SAMPLE));
+  d.runners[1].name = 'mac';
+  d.teams.push(
+    { project: 'foo', issue: '13', stage: '独立审查中', runner_id: 'runner-b', runner_name: 'mac', ttl_seconds: 20, started: true, waiting: false },
+    { project: 'bar', issue: '14', runner_id: 'runner-c', runner_name: 'ubuntu', ttl_seconds: 10, started: false, waiting: false },
+    { project: 'bar', issue: '15', ttl_seconds: 9, started: true, waiting: false }
+  );
+  const s = await openStatus(d);
+  const cards = walk(s.doc.registry['status-body']).filter((e) => String(e.className || '').split(' ').includes('runner')).map(textOf);
+  assert.equal(cards.length, 4);
+  assert.ok(cards[0].includes('#12') && !cards[0].includes('#13'));
+  assert.ok(cards[1].includes('#13') && cards[1].includes('失联') && cards[1].includes('独立审查中'));
+  assert.ok(cards[2].includes('ubuntu') && cards[2].includes('暂无心跳') && cards[2].includes('#14'));
+  assert.ok(cards[3].includes('未记录 Runner') && cards[3].includes('#15'));
+});

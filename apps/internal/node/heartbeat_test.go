@@ -15,7 +15,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -317,4 +319,77 @@ func TestServeStuckHeartbeatDoesNotDelayClaimOrRenewal(t *testing.T) {
 		t.Fatalf("ticks = %d, want the one renewal", n)
 	}
 	stopServe(t, cancel, serveErr)
+}
+
+func TestRunnerIdentityReacquiresBeforeRetryingAnUndispatchedWrite(t *testing.T) {
+	for _, revoke := range []bool{false, true} {
+		label := "resumes"
+		if revoke {
+			label = "revoked"
+		}
+		t.Run(label, func(t *testing.T) {
+			cfg := beatConfig(1, 1)
+			cfg.Runtime = t.TempDir()
+			cfg.Name = "Mac 研发"
+			var writes, ticks atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch op := strings.TrimPrefix(r.URL.Path, "/api/v1/exec/"); op {
+				case p.ClaimAny, "tick":
+					if r.Header.Get("X-ClickVibe-Runner-ID") != RunnerID(cfg.Runtime) || r.Header.Get("X-ClickVibe-Runner-Name") != cfg.Name {
+						t.Errorf("%s missing Runner identity: %v", op, r.Header)
+					}
+					if op == p.ClaimAny {
+						_ = json.NewEncoder(w).Encode(p.Job{Claim: "lease"})
+						return
+					}
+					ticks.Add(1)
+					if revoke {
+						w.WriteHeader(http.StatusConflict)
+						return
+					}
+				case "comment":
+					if writes.Add(1) == 1 {
+						w.Header().Set("X-ClickVibe-Lease-Expired", "1")
+						w.WriteHeader(http.StatusConflict)
+						return
+					}
+					if ticks.Load() != 1 {
+						t.Error("retried the write before reacquiring")
+					}
+				default:
+					t.Errorf("unexpected request %q", op)
+				}
+				_, _ = w.Write([]byte("{}"))
+			}))
+			defer srv.Close()
+			cfg.Server = srv.URL
+			poller := NewClient(cfg.Server, "private", "", cfg.Runtime)
+			poller.setRunner(cfg)
+			job, err := poller.claim(t.Context(), p.ClaimAny)
+			if err != nil || job.Claim == "" {
+				t.Fatal(job, err)
+			}
+			client := NewClient(cfg.Server, "private", job.Claim, cfg.Runtime)
+			client.setRunner(cfg)
+			err = client.Comment(t.Context(), p.Comment{Role: "lead", Text: "progress"})
+			if !revoke && (err != nil || writes.Load() != 2) {
+				t.Fatalf("recovery err=%v, write attempts=%d", err, writes.Load())
+			}
+			if revoke && (!errors.Is(err, ErrRevoked) || writes.Load() != 1) {
+				t.Fatalf("revoked claim err=%v, write attempts=%d", err, writes.Load())
+			}
+		})
+	}
+}
+
+func TestRunnerNameDefaultsToHostname(t *testing.T) {
+	cfg := beatConfig(1, 1)
+	cfg.Server, cfg.Runtime = "http://127.0.0.1", t.TempDir()
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	host, err := os.Hostname()
+	if err != nil || cfg.Name != p.RunnerName(host) {
+		t.Fatalf("default Runner name %q, hostname %q, err %v", cfg.Name, host, err)
+	}
 }
