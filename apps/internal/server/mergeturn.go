@@ -563,11 +563,18 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error 
 	// Accept: bind the delivery to the exact synthesized head and re-enter
 	// the normal chain — publish, approval hold, merge. The recorded review
 	// stays the original round with its original binding; the derivation is
-	// documented in the queue trace, and the protected-path/manual decision
-	// is re-judged for the synthesized head. No approval is inherited.
-	needsApproval, err := protected(ctx, pr, base, r.Head)
-	if err != nil {
-		return err
+	// documented in the queue trace. The protected-path/manual decision is
+	// re-judged for the synthesized head; the carried original human approval
+	// is inherited only when every #667 safety condition holds, and any
+	// doubt fails closed to a fresh approval.
+	needsApproval, inherited, inheritWhy := queueApprovalNeed(ctx, pr, slot, base, r.Head, reviewed, synthed)
+	switch {
+	case inherited != nil:
+		s.auditDelivery(pr, fresh, &d, "queue", attemptNoted, "沿用原人工批准：原批准候选 "+inherited.Head+
+			"（基线 "+inherited.Base+"，渠道 "+inherited.Source+"，操作者 "+inherited.Actor+"，请求 "+inherited.RequestID+
+			"），队列合成候选 "+r.Head+"（基线 "+base+"）受保护路径差异与原候选一致，免二次审批。")
+	case inheritWhy != "":
+		s.auditDelivery(pr, fresh, &d, "queue", attemptNoted, "不沿用原批准，需重新人工审批："+inheritWhy)
 	}
 	spec := ""
 	if d.Spec != "" && d.SpecDigest == slot.Digest {
@@ -588,9 +595,16 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error 
 		Policy: slot.Policy, Review: slot.Review,
 		PR:       p.PR{Branch: slot.Branch, Head: r.Head, Base: base},
 		Evidence: r.Evidence, Spec: spec, Summary: slot.Summary,
-		Pending: "publish", Authorized: !needsApproval, Manual: needsApproval,
+		Pending: "publish", Authorized: !needsApproval || inherited != nil, Manual: needsApproval,
 		IssueTitle: slot.Title, IssueBody: slot.Body,
 		FeedbackDigest: slot.FeedbackDigest,
+	}
+	if inherited != nil {
+		// The inherited authorization keeps the immutable true human origin:
+		// the original trace — approved head, its baseline, its credentials —
+		// travels with the synthesized delivery, so a further baseline advance
+		// judges against the same human-approved commit, never a synthesis.
+		x.Approval = inherited
 	}
 	// The derivation names the reviewed origin the chain stands on — through
 	// earlier carried syntheses when this is a composite re-verification —
