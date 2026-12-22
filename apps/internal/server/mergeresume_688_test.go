@@ -550,3 +550,90 @@ func TestBreakpointOtherActionGetsAccurateWording(t *testing.T) {
 		t.Fatalf("the refused action must leave the pause intact: hold=%s merges=%d", d.Hold, f.merges)
 	}
 }
+
+// preWriteMergeLost fails the merge call itself with a typed transient
+// cause that proves no write was issued — the shape of a rate limit on
+// the merge gate's own pre-write read (F4): the write boundary save has
+// already cleared the breakpoint marker when the failure arrives.
+type preWriteMergeLost struct{ *fixture }
+
+func (w *preWriteMergeLost) Merge(context.Context, p.PR) error {
+	return waitErr("gh: HTTP 503: Service Unavailable")
+}
+
+// The resumed breakpoint's merge call fails transiently before any write
+// (F4): the pre-write proof — not an unconfirmed merge receipt — stays on
+// the record, the due pass re-drives land under the same backoff, and the
+// delivery completes once with no fresh Team.
+func TestResumedMergeTransientPreWriteRetriesAndCompletes(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, true)
+	ctx := t.Context()
+	j := breakpoint(t, s, f, pr)
+	s.hosts[pr.Name] = &preWriteMergeLost{fixture: f}
+	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "resume"}); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	d, _ := readDecision(ctx, pr, j.Issue.ID)
+	if f.merges != 0 {
+		t.Fatalf("the adapter proves no write was issued: %d", f.merges)
+	}
+	if d.Delivery == nil || d.Delivery.Pending != "merge" || !d.Delivery.PreMerge || d.Wait == nil || !d.Wait.Rewrite {
+		t.Fatalf("the pre-write breakpoint identity must survive the merge-stage failure: %+v wait=%+v", d.Delivery, d.Wait)
+	}
+	if strings.Contains(d.Detail, "回执未确认") || strings.Contains(d.Detail, "unconfirmed") {
+		t.Fatalf("a never-issued merge must not read as an unconfirmed receipt: %s", d.Detail)
+	}
+	// The record keeps re-driving land, never the unknown-receipt path:
+	// once the transient cause clears, the due pass merges exactly once.
+	s.hosts[pr.Name] = f
+	advanceClock(t, s, waitBackoff(1, "merge")+time.Minute)
+	if _, err := s.Claim(ctx); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if f.merges != 1 || f.closes != 1 || f.records != 1 {
+		t.Fatalf("the due pass must finish the same delivery exactly once: %+v", f)
+	}
+	if got, err := s.Claim(ctx); err != nil || got.Claim != "" {
+		t.Fatalf("no fresh Team may be pulled for the unchanged candidate: %+v %v", got, err)
+	}
+	d, _ = readDecision(ctx, pr, j.Issue.ID)
+	if d.Hold != "closed" || (d.Delivery != nil && d.Delivery.PreMerge) {
+		t.Fatalf("the delivery must settle with the marker cleared: hold=%s %+v", d.Hold, d.Delivery)
+	}
+}
+
+// The same merge-stage pre-write failure, sustained: the spent window
+// pauses the record honestly for its human — still a breakpoint, never
+// an unconfirmed receipt — and the explicit resume continues the merge.
+func TestResumedMergeTransientPreWritePauseStillResumes(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, true)
+	ctx := t.Context()
+	j := breakpoint(t, s, f, pr)
+	s.hosts[pr.Name] = &preWriteMergeLost{fixture: f}
+	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "resume"}); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	// Every pass past the spent window pauses before the due step could
+	// write past it; the breakpoint identity never degrades.
+	advanceClock(t, s, maxWaitWindow+time.Hour)
+	if _, err := s.Claim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := readDecision(ctx, pr, j.Issue.ID)
+	if f.merges != 0 || d.Hold != "paused" || d.Delivery == nil || d.Delivery.Pending != "merge" || !d.Delivery.PreMerge {
+		t.Fatalf("the exhausted chain must pause as the same breakpoint: hold=%s merges=%d %+v", d.Hold, f.merges, d.Delivery)
+	}
+	if strings.Contains(d.Detail, "回执未确认") || strings.Contains(d.Detail, "unconfirmed") {
+		t.Fatalf("the pause must keep the honest never-written cause: %s", d.Detail)
+	}
+	// The human's explicit resume reconciles read-only and continues.
+	s.hosts[pr.Name] = f
+	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "resume"}); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if f.merges != 1 || f.closes != 1 {
+		t.Fatalf("the explicit resume finishes the delivery: %+v", f)
+	}
+}

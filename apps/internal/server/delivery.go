@@ -926,6 +926,18 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 		// because the pass that re-drove it failed again; a genuinely new
 		// stage arms a fresh chain inside armWait.
 		x.Pending = pendingBefore
+		if pendingBefore == "merge" {
+			// The only land call whose pending is already "merge" is the resumed
+			// pre-merge breakpoint (#688): the write boundary above had cleared the
+			// marker, but this failure proves the merge was never issued, so the
+			// breakpoint identity goes back with the pending. recover then
+			// re-drives land on the due pass — under the same backoff and with
+			// land's full gate revalidation — instead of reading the record as an
+			// issued merge whose receipt is unconfirmed, and a spent window or a
+			// later refusal still leaves an explicit resume that continues the
+			// merge: the approved candidate is never stranded.
+			x.PreMerge = true
+		}
 		s.auditWriteRefused(pr, i, d, waitKind(pendingBefore), Safe(writeErr))
 		switch pendingBefore {
 		case "":
