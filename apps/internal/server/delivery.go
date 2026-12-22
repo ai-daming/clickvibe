@@ -21,6 +21,9 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 		return err
 	}
 	j := l.Job
+	// Every nested base refresh of this delivery carries the claim, so a
+	// refresh that waited for the repository boundary re-checks it first.
+	ctx = withClaimKey(ctx, key)
 	// The whole delivery is one project's business: it holds only the
 	// project lock, so a slow write never blocks other projects' claims,
 	// heartbeats or deliveries.
@@ -210,8 +213,11 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 		_ = s.release(key, fresh, &d)
 		return fmt.Errorf("submission: %w", err)
 	}
-	base, e := h.Base(ctx)
+	base, e := s.projectBase(ctx, pr)
 	if e != nil {
+		if errors.Is(e, ErrStale) {
+			return e
+		}
 		if p.IsTransient(e) {
 			if e2 := s.armWaitResult(ctx, pr, i, &d, Safe(e), r); e2 != nil {
 				return e2
@@ -398,8 +404,11 @@ func (s *Server) republish(ctx context.Context, pr p.Project, i p.Issue, d *deci
 		d.Wait = nil
 		return s.returnToLead(ctx, pr, i, d, "项目准入已变化："+Safe(e))
 	}
-	base, e := h.Base(ctx)
+	base, e := s.projectBase(ctx, pr)
 	if e != nil {
+		if errors.Is(e, ErrStale) {
+			return e
+		}
 		if p.IsTransient(e) {
 			return s.armWait(ctx, pr, i, d, "publish", Safe(e), proofUnknown)
 		}
@@ -540,8 +549,11 @@ func (s *Server) review(ctx context.Context, pr p.Project, i p.Issue, d *decisio
 	// A recovered publish receipt can carry a stale PR base. Only the
 	// target branch can confirm drift from the candidate's verified base.
 	if actual.Base != "" && actual.Base != x.PR.Base {
-		base, err := s.hosts[pr.Name].Base(ctx)
+		base, err := s.projectBase(ctx, pr)
 		if err != nil {
+			if errors.Is(err, ErrStale) {
+				return err
+			}
 			if p.IsTransient(err) {
 				return s.armWait(ctx, pr, i, d, waitKind(x.Pending), Safe(err), proofUnknown)
 			}
@@ -732,8 +744,11 @@ func (s *Server) gateFresh(ctx context.Context, pr p.Project, i p.Issue, d *deci
 		d.Wait = nil
 		return s.returnToLead(ctx, pr, i, d, commentArrived)
 	}
-	base, e := h.Base(ctx)
+	base, e := s.projectBase(ctx, pr)
 	if e != nil {
+		if errors.Is(e, ErrStale) {
+			return e
+		}
 		if p.IsTransient(e) {
 			return s.armWait(ctx, pr, i, d, "checks", Safe(e), proofUnknown)
 		}
@@ -952,8 +967,11 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 	if e = s.eligible(ctx, pr, fresh); e != nil {
 		return s.landRead(ctx, pr, i, d, e)
 	}
-	base, e := h.Base(ctx)
+	base, e := s.projectBase(ctx, pr)
 	if e != nil {
+		if errors.Is(e, ErrStale) {
+			return e
+		}
 		return s.landRead(ctx, pr, i, d, e)
 	}
 	if base != x.PR.Base {
