@@ -204,10 +204,6 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 		// so the credential environment values the command printed leave with
 		// the same rules its spooled streams used; the returned error — and
 		// the tool record's cause built from it — carries none of them.
-		// The archive-boundary exact replacements run before the tail is cut,
-		// so the credential environment values the command printed leave with
-		// the same rules its spooled streams used; the returned error — and
-		// the tool record's cause built from it — carries none of them.
 		scrubbed := checkRedactedBytes(t, []byte(causeSource))
 		e := fmt.Errorf("%s: %s", filepath.Base(boxed[0]), redactSecrets(tailLine(string(scrubbed))))
 		if protocol.TransientWording(causeSource) {

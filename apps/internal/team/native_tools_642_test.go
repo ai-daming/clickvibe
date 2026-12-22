@@ -33,6 +33,15 @@ func native642Team(t *testing.T, id, role string) (*team, *member, *toolSession,
 	base := headSHA(t, repo)
 	tm := &team{repo: repo, dir: t.TempDir(), base: base, members: map[string]*member{}, sink: sink,
 		session: "sess", inbox: map[string][]msg{}}
+	// The claim directory name is the claim credential: give it a
+	// production-shaped key, because a plain t.TempDir base can be as
+	// short as a random timestamp digit that collides with generated
+	// worktree names and turns the boundary assertions below flaky.
+	claim := filepath.Join(tm.dir, "claim-0f1e2d3c4b5a69788796a5b4c3d2e1f0a1b2c3d4")
+	if err := os.MkdirAll(claim, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tm.dir = claim
 	tm.job = baseJob(repo)
 	tm.job.ArtifactDir = t.TempDir()
 	tm.launch = newDurableJournal(tm)

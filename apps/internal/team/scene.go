@@ -596,6 +596,14 @@ func writeClaimSceneSpool(claimDir string, id EvidenceIdent, ended time.Time, wt
 			gaps = append(gaps, "capture "+rel+": "+protocol.Diagnostic(werr.Error()))
 		}
 	}
+	// The meta.json travels to the original store with the record and is
+	// downloadable there: every gap passes the claim's own archive-boundary
+	// scrub — the same rules the claim's recovery engine binds — so a
+	// diagnostic quoting the claim path or key never leaves in metadata.
+	scrub := claimScrubber(claimDir)
+	for i, g := range gaps {
+		gaps[i] = scrub(g)
+	}
 	meta := protocol.JournalSummary{
 		Version: 1, Kind: id.Kind, Session: id.Session, Member: id.Member,
 		Role: id.Role, Delegation: id.Deleg, Launch: id.Seq, Instance: id.Inst,

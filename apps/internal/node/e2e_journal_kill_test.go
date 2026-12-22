@@ -304,7 +304,13 @@ func TestE2EJournalStrongKillChain(t *testing.T) {
 			t.Fatalf("file %s handed off twice", rel)
 		}
 		originals[e.To] = rel
-		if snapshot[rel] != e.To {
+		// The interrupted launch's meta.json is rewritten into its
+		// archive-boundary form before handoff — native_source is dropped
+		// after recovery consumed it and causes pass the scrub — so its
+		// stored digest is the digest of the archived copy, deliberately not
+		// the digest of the killed spool's local copy. Every other file must
+		// still match the spool byte-exact.
+		if rel != p.JournalMetaName && snapshot[rel] != e.To {
 			t.Fatalf("file %s: event digest %s, spool digest %s", rel, e.To, snapshot[rel])
 		}
 	}

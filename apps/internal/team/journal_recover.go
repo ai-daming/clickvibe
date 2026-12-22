@@ -149,6 +149,28 @@ func (c *journalCore) outbound(m protocol.JournalSummary) protocol.JournalSummar
 	return m
 }
 
+// archiveMeta prepares the metadata copy the spool's meta.json carries
+// once its record ends: exactly the outbound shape, because the meta.json
+// is handed off to the original store with the rest of the record and is
+// downloadable there — the same claim-scoped paths and credential values
+// never travel, and NativeSource is dropped after recovery had its one
+// chance to harvest from it. Idempotent, so recovery re-applying it to an
+// already clean persisted copy changes nothing.
+func (c *journalCore) archiveMeta(m protocol.JournalSummary) protocol.JournalSummary {
+	return c.outbound(m)
+}
+
+// persistArchiveMeta rewrites the spool's meta.json into its
+// archive-boundary form. It returns the exact bytes now on disk; a failed
+// write leaves the spool unarchived and the caller keeps it.
+func (c *journalCore) persistArchiveMeta(dir string, m protocol.JournalSummary) ([]byte, error) {
+	b := mustMetaJSON(c.archiveMeta(m))
+	if _, err := writeSpoolFile(dir, protocol.JournalMetaName, b); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
 // logMeta logs one JournalKind event from a launch's bounded metadata. The
 // event ID is deterministic and derives from the identity only, so a
 // replayed summary is the standing one and the redaction below never
@@ -193,6 +215,14 @@ func (c *journalCore) settle(ctx context.Context, dir, name string) {
 	}
 	if err != nil {
 		c.note("", "Journal spool "+name+" has an unreadable record and is kept: "+c.redactClaim(protocol.Diagnostic(err.Error())))
+		return
+	}
+	// The stored meta.json travels to the original store with the record,
+	// so it must satisfy the archive boundary before its listing is taken:
+	// a spool written before the persisted metadata carried the scrubbed
+	// form is rewritten here, and a clean copy rewrites to identical bytes.
+	if _, err := c.persistArchiveMeta(dir, meta); err != nil {
+		c.note(meta.Member, "Journal spool "+name+" metadata not rewritten into its archive form and is kept: "+c.redactClaim(protocol.Diagnostic(err.Error())))
 		return
 	}
 	// The spool's own listing is authoritative, exactly as in Record: the
@@ -262,6 +292,16 @@ func (c *journalCore) salvage(ctx context.Context, dir, name string) {
 		// letting the archived summary look silently bare.
 		meta.Gaps = append(meta.Gaps, "the launch was interrupted before any capture was recorded")
 	}
+	// The persisted meta.json still carries the NativeSource the harvest
+	// above consumed and whatever an earlier write recorded: rewrite it in
+	// its archive-boundary form before the listing, so the meta.json the
+	// store receives carries neither the private CLI state dir nor any
+	// unscrubbed cause or gap.
+	if _, err := c.persistArchiveMeta(dir, meta); err != nil {
+		c.note(meta.Member, "Journal spool "+name+" metadata not rewritten into its archive form and is kept: "+c.redactClaim(protocol.Diagnostic(err.Error())))
+		return
+	}
+	files = spoolFileEntries(dir)
 	meta.Files = files
 	if err := c.handoff(ctx, dir, files, metaIdent(meta), meta.Role, meta.Kind); err != nil {
 		c.note(meta.Member, "Journal handoff for interrupted launch "+name+" not confirmed; the spool is kept: "+c.redactClaim(protocol.Diagnostic(err.Error())))

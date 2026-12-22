@@ -201,8 +201,13 @@ func (j *durableJournal) EvidenceRecord(rec EvidenceRecord) {
 			gaps = append(gaps, "capture "+rel+": "+protocol.Diagnostic(err.Error()))
 		}
 	}
+	// The persisted metadata is the archive-boundary form from birth: the
+	// meta.json is handed off to the original store with the bodies and is
+	// downloadable there, so its Cause and gaps pass the same scrub every
+	// producer shares. Evidence records have no NativeSource — that is a
+	// launch concept — so only the scrub applies.
 	meta := j.evidenceMeta(rec, withoutSelf(spoolFileEntries(dir)), gaps)
-	mb, err := json.Marshal(meta)
+	mb, err := json.Marshal(j.core().archiveMeta(meta))
 	if err == nil {
 		_, err = writeSpoolFile(dir, protocol.JournalMetaName, mb)
 	}

@@ -317,8 +317,13 @@ func (j *durableJournal) Record(rec LaunchRecord) {
 	// valid self-digest, and a stale self-entry would make a recovery that
 	// re-logs the persisted metadata publish a different body under the
 	// same standing event ID.
+	// The persisted copy is the archive-boundary form from birth: meta.json
+	// is handed off to the original store with the rest of the record, so
+	// its Cause and gaps meet the same scrub every producer shares and its
+	// NativeSource is dropped — the private CLI state dir was already
+	// consumed by a recovery that needed it while the spool was open.
 	meta := j.meta(rec, withoutSelf(spoolFileEntries(dir)), gaps)
-	mb, err := json.Marshal(meta)
+	mb, err := json.Marshal(j.core().archiveMeta(meta))
 	if err == nil {
 		_, err = writeSpoolFile(dir, protocol.JournalMetaName, mb)
 	}
@@ -389,9 +394,11 @@ func journalArchivedMode(dir string) string {
 }
 
 // meta builds the bounded metadata record for one launch. NativeSource is
-// written only here — into the spool's local meta.json, which recovery
-// reads to salvage from a surviving source; outbound events strip it
-// (logMeta), because the claim-scoped path is never a server fact.
+// a local recovery fact: writePartialMeta persists it into the spool's
+// open meta.json so recovery can salvage from a surviving source; the
+// persisted end-of-record copy (archiveMeta) and the outbound events
+// (logMeta) strip it, because the private CLI state dir and any
+// claim-scoped path are never archived or server facts.
 func (j *durableJournal) meta(rec LaunchRecord, files []protocol.JournalEntry, gaps []string) protocol.JournalSummary {
 	return protocol.JournalSummary{
 		Version:      1,
