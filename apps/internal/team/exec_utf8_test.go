@@ -1,12 +1,14 @@
 package team
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -279,16 +281,23 @@ func TestModelFailureCauseStaysValidUTF8(t *testing.T) {
 func TestTruncatedChineseHistoryKeepsPromptValidUTF8(t *testing.T) {
 	repo, bin, dir := parallelFixture(t)
 	base := headSHA(t, repo)
-	lead := fakeModelIn(t, bin, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"a"}],"spec":"s"}}`,
-		`{"name":"cv_review","arguments":{}}`,
-	})
 	chinese := strings.Repeat("中文历史记录包含多字节字符，", 2000) // ~24 KB, far past textBound
 	prose := filepath.Join(bin, "chinese.txt")
 	if err := os.WriteFile(prose, []byte(chinese), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	worker := fakeModelIn(t, bin, "worker", "cat '"+prose+"'", []string{
+	// The Lead prints the long Chinese transcript on its first turn, so its
+	// second prompt carries that truncated history line. Validate every Lead
+	// stdin the way a strict model CLI does, then print the fixture prose.
+	strictLead := `if command -v iconv >/dev/null 2>&1; then iconv -f UTF-8 -t UTF-8 < "$d.in-$n.md" >/dev/null 2>&1 || { echo "input is not valid UTF-8" >&2; exit 9; }; fi
+cat '` + prose + `'`
+	lead := fakeModelIn(t, bin, "lead", strictLead, []string{
+		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"a"}],"spec":"s"}}`,
+		`{"name":"cv_review","arguments":{}}`,
+	})
+	// Make one durable change so cv_review has a candidate to submit; the
+	// long Lead transcript is what exercises the truncation in history.
+	worker := fakeModelIn(t, bin, "worker", "echo feature > feature.txt", []string{
 		`{"name":"cv_done","arguments":{"summary":"done"}}`,
 	})
 	reviewer := fakeModelIn(t, bin, "reviewer", "", []string{
@@ -299,13 +308,15 @@ func TestTruncatedChineseHistoryKeepsPromptValidUTF8(t *testing.T) {
 	job := baseJob(repo)
 	job.Base = base
 	job.Branch = "clickvibe/u1"
-	res, err := Run(t.Context(), job, models, dir, sink)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	res, err := Run(ctx, job, models, dir, sink)
 	if err != nil || res.Status != "ready" {
 		t.Fatalf("run failed: %v %+v", err, res)
 	}
-	in, err := os.ReadFile(reviewer[0] + ".lines.in-1.md")
+	in, err := os.ReadFile(lead[0] + ".lines.in-2.md")
 	if err != nil {
-		t.Fatalf("reviewer prompt missing: %v", err)
+		t.Fatalf("lead's second prompt missing: %v", err)
 	}
 	if !utf8.Valid(in) {
 		t.Fatal("model stdin prompt carried invalid UTF-8")
@@ -313,8 +324,15 @@ func TestTruncatedChineseHistoryKeepsPromptValidUTF8(t *testing.T) {
 	if !strings.Contains(string(in), "…[truncated]") {
 		t.Fatal("truncation marker lost from history line")
 	}
-	if !strings.Contains(string(in), "worker: 中文历史记录") {
+	if !strings.Contains(string(in), "lead: 中文历史记录") {
 		t.Fatal("history line lost")
+	}
+	reviewIn, err := os.ReadFile(reviewer[0] + ".lines.in-1.md")
+	if err != nil {
+		t.Fatalf("reviewer prompt missing: %v", err)
+	}
+	if !utf8.Valid(reviewIn) {
+		t.Fatal("reviewer stdin prompt carried invalid UTF-8")
 	}
 }
 
