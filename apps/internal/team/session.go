@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
@@ -28,6 +29,10 @@ func (s *toolSession) run(argv []string, dir, input string) (operation, string, 
 		return operation{}, "", err
 	}
 	defer ep.Close()
+	lockDir := filepath.Dir(s.team.dir)
+	if note := prepareCodexOAuth(s.ctx, ep.Args, lockDir); note != "" && s.team.sink != nil {
+		_ = s.team.logf(s.ctx, s.me.id, s.me.role, "note", "", note)
+	}
 	key, state, err := privateCLI(s.team.dir, ep.Args)
 	if err != nil {
 		return operation{}, "", fmt.Errorf("CLI state: %s", redactSecrets(oneLine(err.Error())))
@@ -53,6 +58,9 @@ func (s *toolSession) run(argv []string, dir, input string) (operation, string, 
 	}
 	if state != "" {
 		defer func() {
+			if note := syncBackCodexOAuth(ep.Args, state, lockDir); note != "" && s.team.sink != nil {
+				_ = s.team.logf(s.ctx, s.me.id, s.me.role, "note", "", note)
+			}
 			// Harvest runs before any removal, so cleanup can never beat
 			// the native-session spool; removal happens only when the
 			// spool confirmed the handoff of what it could preserve.

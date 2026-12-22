@@ -136,7 +136,7 @@ func TestDisplayItemDependencyBlockedPaths(t *testing.T) {
 	if strings.ContainsAny(it.Detail, "\n\r") || strings.Contains(it.Detail, "hunter2") {
 		t.Fatalf("wait line must be one sanitized line: %q", it.Detail)
 	}
-	if !strings.Contains(it.Detail, "自动重试") {
+	if !strings.Contains(it.Detail, "自动退避重试") {
 		t.Fatalf("wait line keeps its retry explanation: %q", it.Detail)
 	}
 	// Path 2: permanent refusal — Safe(err) lands in the wait map and the

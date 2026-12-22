@@ -117,7 +117,12 @@ func runModelCommandWithStdout(ctx context.Context, argv, rawArgv []string, dir,
 		if len(bounded.bytes()) > 0 {
 			causeSource += "\n" + string(bounded.bytes())
 		}
-		e := fmt.Errorf("%s: %s", filepath.Base(argv[0]), redactSecrets(tailLine(causeSource)))
+		var e error
+		if authNote := codexAuthFailureNote(rawArgv, causeSource); authNote != "" {
+			e = fmt.Errorf("%s: %s", filepath.Base(argv[0]), authNote)
+		} else {
+			e = fmt.Errorf("%s: %s", filepath.Base(argv[0]), redactSecrets(tailLine(causeSource)))
+		}
 		if len(rawArgv) > 0 {
 			mf := protocol.ClassifyModelFailure(rawArgv, causeSource, time.Now())
 			if mf.Kind != protocol.ModelFailureNone && mf.Kind != protocol.ModelFailurePermanent {

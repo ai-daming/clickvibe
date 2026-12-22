@@ -82,8 +82,8 @@ func TestExternalFaultOnChecksStageRendersFaultNotCIWait(t *testing.T) {
 		t.Fatalf("the faulted wait still reads as an automatic wait: %+v %v", it, err)
 	}
 	reply = it.Reply()
-	if !strings.Contains(reply, "外部服务暂时不可用") || !strings.Contains(reply, "自动重试") {
-		t.Fatalf("the external fault names itself and the automatic retry: %q", reply)
+	if !strings.Contains(reply, "无需人工介入") || !strings.Contains(reply, "自动复检") || !strings.Contains(reply, "将于") {
+		t.Fatalf("the external fault names the automatic retry and its display-zone moment: %q", reply)
 	}
 	if strings.Contains(reply, "正在等待 CI 检查完成") || strings.Contains(reply, "自动合入") {
 		t.Fatalf("a lost external read never masquerades as a healthy CI wait: %q", reply)
@@ -148,9 +148,11 @@ type refusedMergeStateError struct{}
 func (refusedMergeStateError) Error() string {
 	return "github verify merge state: required check merge state PR is a draft"
 }
-func (refusedMergeStateError) CIState() string       { return "failed" }
-func (refusedMergeStateError) CIJob() string         { return "merge state" }
-func (refusedMergeStateError) CIRefusalText() string { return "PR 仍是草稿，需在 GitHub 上退出草稿后才能合入" }
+func (refusedMergeStateError) CIState() string { return "failed" }
+func (refusedMergeStateError) CIJob() string   { return "merge state" }
+func (refusedMergeStateError) CIRefusalText() string {
+	return "PR 仍是草稿，需在 GitHub 上退出草稿后才能合入"
+}
 
 // refusedGate serves the typed refusal on the merge call.
 type refusedGate struct {
