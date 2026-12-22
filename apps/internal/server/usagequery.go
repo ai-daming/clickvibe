@@ -34,6 +34,14 @@ type usageEntry struct {
 	p.UsageDetail
 }
 
+// launchRef is one launch identity and the archived originals it cites.
+type launchRef struct {
+	digest         string
+	evidence       string
+	sum            p.JournalSummary
+	project, issue string
+}
+
 // collectUsage gathers every archived usage entry from both sources.
 // Per-scope read failures become bounded gaps — a scope that cannot be
 // read is reported, never silently served as zero.
@@ -107,7 +115,9 @@ func (s *Server) collectIntakeUsage(ctx context.Context) ([]usageEntry, []p.LogG
 
 // collectTeamUsage gathers the per-launch usage records Team archived as
 // journal originals (#645): every JournalKind summary event that cites a
-// usage.json file entry contributes that launch's facts. A retransmission
+// usage.json file entry contributes that launch's facts, and a launch
+// archived before the usage pass is recovered from the evidence.json
+// original it cites. A retransmission
 // of the same launch is one launch: events sharing the launch identity are
 // deduplicated before any count, so a resend never repeats missing reports.
 func (s *Server) collectTeamUsage(ctx context.Context) ([]usageEntry, []p.LogGap) {
@@ -121,11 +131,6 @@ func (s *Server) collectTeamUsage(ctx context.Context) ([]usageEntry, []p.LogGap
 	// One launch, one record: the newest summary per launch identity wins,
 	// so a retransmission with identical or refreshed files never doubles
 	// a missing count. Facts themselves still go through usage.Merge.
-	type launchRef struct {
-		digest         string
-		sum            p.JournalSummary
-		project, issue string
-	}
 	launches := map[string]launchRef{}
 	order := []string{}
 	for i := range es {
@@ -138,11 +143,13 @@ func (s *Server) collectTeamUsage(ctx context.Context) ([]usageEntry, []p.LogGap
 			gaps = append(gaps, p.LogGap{Scope: "journal:" + e.ID, Reason: "unparseable journal summary"})
 			continue
 		}
-		digest := ""
+		digest, evidence := "", ""
 		for _, f := range sum.Files {
 			if f.Rel == p.JournalUsageName && f.Digest != "" {
 				digest = f.Digest
-				break
+			}
+			if f.Rel == legacyEvidenceName && f.Digest != "" {
+				evidence = f.Digest
 			}
 		}
 		id := strings.Join([]string{sum.Session, sum.Member, sum.Role,
@@ -151,35 +158,69 @@ func (s *Server) collectTeamUsage(ctx context.Context) ([]usageEntry, []p.LogGap
 		if _, seen := launches[id]; !seen {
 			order = append(order, id)
 		}
-		launches[id] = launchRef{digest: digest, sum: sum, project: e.Project, issue: e.Issue}
+		launches[id] = launchRef{digest: digest, evidence: evidence, sum: sum, project: e.Project, issue: e.Issue}
 	}
 	for _, id := range order {
-		l := launches[id]
-		if l.digest == "" {
-			continue
-		}
 		if err := ctx.Err(); err != nil {
 			return out, gaps
 		}
-		stream, err := s.OpenLogOriginal(ctx, p.LogOriginalRef{Project: l.project, Issue: l.issue, Digest: l.digest})
-		if err != nil {
-			gaps = append(gaps, p.LogGap{Scope: "journal:" + id, Reason: Safe(err)})
+		l := launches[id]
+		if l.digest == "" {
+			// A launch archived before the usage pass cites only its
+			// evidence.json. Its request count is still provable there:
+			// recover the facts from the archived original instead of
+			// silently dropping the launch's missing reports. Producer
+			// spools (lifecycle, message, tool, check, scene) are not CLI
+			// launches and never carry either file; they stay out without
+			// a gap.
+			if l.sum.Kind != "" {
+				continue
+			}
+			if l.evidence == "" {
+				gaps = append(gaps, p.LogGap{Scope: "journal:" + id,
+					Reason: "launch cites no usage record and no evidence; its request count is unprovable"})
+				continue
+			}
+			s.readLaunchUsage(ctx, l, &out, &gaps, l.evidence, legacyJournalUsage)
 			continue
 		}
-		body, err := io.ReadAll(stream.Body)
-		stream.Body.Close()
-		if err != nil {
-			gaps = append(gaps, p.LogGap{Scope: "journal:" + id, Reason: Safe(err)})
-			continue
-		}
-		var ju p.JournalUsage
-		if err := json.Unmarshal(body, &ju); err != nil {
-			gaps = append(gaps, p.LogGap{Scope: "journal:" + id, Reason: "unparseable launch usage record"})
-			continue
-		}
-		out = append(out, teamUsageEntries(l.sum, l.project, l.issue, ju)...)
+		s.readLaunchUsage(ctx, l, &out, &gaps, l.digest, decodeJournalUsage)
 	}
 	return out, gaps
+}
+
+// decodeJournalUsage parses the current usage.json body.
+func decodeJournalUsage(body []byte) (p.JournalUsage, error) {
+	var ju p.JournalUsage
+	err := json.Unmarshal(body, &ju)
+	return ju, err
+}
+
+// readLaunchUsage opens one archived original by digest, decodes it with
+// decode and appends its entries under the launch's outer context. Every
+// read or decode failure becomes a gap naming the launch scope; the rest
+// of the archive stays queryable.
+func (s *Server) readLaunchUsage(ctx context.Context, l launchRef, out *[]usageEntry, gaps *[]p.LogGap, digest string, decode func([]byte) (p.JournalUsage, error)) {
+	id := strings.Join([]string{l.sum.Session, l.sum.Member, l.sum.Role,
+		strconv.Itoa(l.sum.Delegation), strconv.Itoa(l.sum.Launch),
+		strconv.Itoa(l.sum.Attempt), l.sum.Instance}, "\x1f")
+	stream, err := s.OpenLogOriginal(ctx, p.LogOriginalRef{Project: l.project, Issue: l.issue, Digest: digest})
+	if err != nil {
+		*gaps = append(*gaps, p.LogGap{Scope: "journal:" + id, Reason: Safe(err)})
+		return
+	}
+	body, err := io.ReadAll(stream.Body)
+	stream.Body.Close()
+	if err != nil {
+		*gaps = append(*gaps, p.LogGap{Scope: "journal:" + id, Reason: Safe(err)})
+		return
+	}
+	ju, err := decode(body)
+	if err != nil {
+		*gaps = append(*gaps, p.LogGap{Scope: "journal:" + id, Reason: "unparseable launch usage record"})
+		return
+	}
+	*out = append(*out, teamUsageEntries(l.sum, l.project, l.issue, ju)...)
 }
 
 // teamUsageEntries turns one launch's usage record into per-request entries
