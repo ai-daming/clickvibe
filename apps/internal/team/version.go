@@ -26,10 +26,13 @@ import (
 // then renders the current body and the plan recorded for the earlier
 // version stops counting as current — but the caller must not bind a review
 // to it in the same breath as an unnoticed change: the note shows both
-// versions and the Lead judges what still applies. A read that returns no
-// issue or a foreign issue is a real fault, never a silent success.
+// versions and the Lead judges what still applies. Transient read failures
+// retry in place with the shared bounded short backoff first; once that
+// window is exhausted the typed signal keeps the existing wait exit. A read
+// that returns no issue or a foreign issue is a real fault, never a silent
+// success.
 func (t *team) observeIssue(ctx context.Context) (bool, error) {
-	fresh, err := t.sink.Issue(ctx)
+	fresh, err := t.readIssueBounded(ctx)
 	if err != nil {
 		if errors.Is(err, protocol.ErrIssueUnavailable) {
 			return false, nil
