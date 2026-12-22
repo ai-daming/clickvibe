@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -39,7 +40,10 @@ func (d *boardReadDesk) BoardReads(_ context.Context, f protocol.BoardReadFilter
 			}
 		}
 		if at < 0 {
-			return nil, protocol.ErrLogCursor
+			// The Server wraps the shared protocol sentinel so the HTTP
+			// layer can distinguish a rejected filter from an archive
+			// failure; the mock mirrors that contract.
+			return nil, fmt.Errorf("%w: unknown board read cursor", protocol.ErrBoardReadFilter)
 		}
 		rows = rows[at+1:]
 	}
@@ -219,6 +223,41 @@ func TestBoardReadsErrors(t *testing.T) {
 	res, _ = c3.do("GET", "/api/board-reads/export", "", "", "alice")
 	if res.StatusCode != http.StatusNotImplemented {
 		t.Fatalf("no capability export: status %d", res.StatusCode)
+	}
+}
+
+// TestBoardReadsFilterSentinel pins the error mapping: a Desk-rejected
+// filter (the shared protocol.ErrBoardReadFilter sentinel, e.g. an unknown
+// before cursor) is a redacted client 400 on both routes, while a plain
+// archive failure stays a 500, and a malformed raw query (silently dropped
+// pairs under net/http's query accessor) is a 400 too.
+func TestBoardReadsFilterSentinel(t *testing.T) {
+	desk := &boardReadDesk{mockDesk: newMockDesk(), reads: readFixture()}
+	_, c := boardReadServer(t, desk)
+
+	for _, q := range []string{"before=nope", "%zz=1", "post=%g1"} {
+		for _, path := range []string{"/api/board-reads", "/api/board-reads/export"} {
+			res, raw := c.do("GET", path+"?"+q, "", "", "alice")
+			if res.StatusCode != http.StatusBadRequest {
+				t.Fatalf("%s?%s: status %d body %s", path, q, res.StatusCode, raw)
+			}
+			if strings.Contains(string(raw), "nope") || strings.Contains(string(raw), "%zz") {
+				t.Fatalf("%s?%s: diagnostic must not echo raw input: %s", path, q, raw)
+			}
+		}
+	}
+
+	// The unknown cursor is still a filter error, never a 500, and the
+	// redacted 400 must not leak the wrapped sentinel text's cause chain.
+	res, raw := c.do("GET", "/api/board-reads?before=nope", "", "", "alice")
+	if res.StatusCode != 400 || !strings.HasPrefix(res.Header.Get("Content-Type"), "application/json") {
+		t.Fatalf("cursor 400: %d %s", res.StatusCode, raw)
+	}
+	failing := &boardReadDesk{mockDesk: newMockDesk(), readErr: errors.New("磁盘故障 token=super-secret-value")}
+	_, c2 := boardReadServer(t, failing)
+	res, raw = c2.do("GET", "/api/board-reads/export?before=%2Fetc%2Fpasswd", "", "", "alice")
+	if res.StatusCode != 500 || strings.Contains(string(raw), "super-secret-value") || strings.Contains(string(raw), "/etc/passwd") {
+		t.Fatalf("archive failure stays 500 and redacted: %d %s", res.StatusCode, raw)
 	}
 }
 

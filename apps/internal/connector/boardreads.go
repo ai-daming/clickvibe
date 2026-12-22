@@ -16,25 +16,36 @@ import (
 // themselves, and a Desk without the capability reports the same explicit
 // 501 the log-index endpoints use.
 
-var errBoardReadLimit = errors.New("limit 需要非负整数")
+var (
+	errBoardReadLimit  = errors.New("limit 需要非负整数")
+	errBoardReadQuery  = errors.New("查询参数无效")
+	errBoardReadFilter = errors.New("无效的阅读记录过滤条件")
+)
 
 const boardReadsUnavailable = "此部署不支持阅读记录查询"
 
 // boardReadFilter parses one /api/board-reads* request's query parameters
-// into a protocol.BoardReadFilter. An absent or empty parameter filters
-// nothing; a non-numeric or negative limit is a client error whose
-// diagnostic names the parameter without echoing the raw input. The
-// opaque before cursor is validated by the Desk, never here.
-func boardReadFilter(v url.Values) (protocol.BoardReadFilter, error) {
-	f := protocol.BoardReadFilter{
-		Post:    v.Get("post"),
-		Project: v.Get("project"),
-		Issue:   v.Get("issue"),
-		Role:    v.Get("role"),
-		Agent:   v.Get("agent"),
-		Before:  v.Get("before"),
+// into a protocol.BoardReadFilter. The raw query must parse: the net/http
+// query accessor silently drops pairs with malformed escapes, so an
+// unreadable query is a client error here, never a quietly narrowed
+// filter. An absent or empty parameter filters nothing; a non-numeric or
+// negative limit is a client error whose diagnostic names the parameter
+// without echoing the raw input. The opaque before cursor is validated by
+// the Desk, never here.
+func boardReadFilter(rawQuery string) (protocol.BoardReadFilter, error) {
+	vals, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return protocol.BoardReadFilter{}, errBoardReadQuery
 	}
-	if raw := v.Get("limit"); raw != "" {
+	f := protocol.BoardReadFilter{
+		Post:    vals.Get("post"),
+		Project: vals.Get("project"),
+		Issue:   vals.Get("issue"),
+		Role:    vals.Get("role"),
+		Agent:   vals.Get("agent"),
+		Before:  vals.Get("before"),
+	}
+	if raw := vals.Get("limit"); raw != "" {
 		n, err := strconv.Atoi(raw)
 		if err != nil || n < 0 {
 			return f, errBoardReadLimit
@@ -44,11 +55,22 @@ func boardReadFilter(v url.Values) (protocol.BoardReadFilter, error) {
 	return f, nil
 }
 
+// writeBoardReadErr keeps the two board-read endpoints' error contract:
+// a rejected filter (the shared protocol sentinel) is a redacted client
+// 400, every other desk/archive failure stays a redacted 500.
+func writeBoardReadErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, protocol.ErrBoardReadFilter) {
+		writeErr(w, failStatus(http.StatusBadRequest, "board", errBoardReadFilter.Error()))
+		return
+	}
+	writeErr(w, causef("desk", nil, err))
+}
+
 // boardReads serves the filter selection as JSON, newest first. No
-// capability or an underlying archive failure is an explicit bounded
-// error, never a silent empty list.
+// capability, a rejected filter or an underlying archive failure is an
+// explicit bounded error, never a silent empty list.
 func (h *Handler) boardReads(w http.ResponseWriter, r *http.Request, _ string) {
-	f, err := boardReadFilter(r.URL.Query())
+	f, err := boardReadFilter(r.URL.RawQuery)
 	if err != nil {
 		writeErr(w, failStatus(http.StatusBadRequest, "board", "%v", err))
 		return
@@ -60,7 +82,7 @@ func (h *Handler) boardReads(w http.ResponseWriter, r *http.Request, _ string) {
 	}
 	reads, err := reader.BoardReads(r.Context(), f)
 	if err != nil {
-		writeErr(w, causef("desk", nil, err))
+		writeBoardReadErr(w, err)
 		return
 	}
 	if reads == nil {
@@ -74,7 +96,7 @@ func (h *Handler) boardReads(w http.ResponseWriter, r *http.Request, _ string) {
 // committed: an archive failure still produces a redacted JSON error,
 // never a truncated download that looks complete.
 func (h *Handler) boardReadsExport(w http.ResponseWriter, r *http.Request, _ string) {
-	f, err := boardReadFilter(r.URL.Query())
+	f, err := boardReadFilter(r.URL.RawQuery)
 	if err != nil {
 		writeErr(w, failStatus(http.StatusBadRequest, "board", "%v", err))
 		return
@@ -86,7 +108,7 @@ func (h *Handler) boardReadsExport(w http.ResponseWriter, r *http.Request, _ str
 	}
 	reads, err := reader.BoardReads(r.Context(), f)
 	if err != nil {
-		writeErr(w, causef("desk", nil, err))
+		writeBoardReadErr(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
