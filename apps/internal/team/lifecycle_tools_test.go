@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -292,5 +293,196 @@ func TestEvidenceBodyKeepsHeadAndTail(t *testing.T) {
 	}
 	if !strings.Contains(body, "[middle truncated]") {
 		t.Fatal("the cut must be named in the body")
+	}
+}
+
+// ---- #642 lifecycle states (dispatch, queue, running, withdrawal, review) ----
+
+// lifecycleOutcomes collects, per member, the ordered outcome words of that
+// member's lifecycle records.
+func lifecycleOutcomes(t *testing.T, sink *recSink, memberID string) []string {
+	t.Helper()
+	var out []string
+	for _, js := range evidenceSummaries(t, &sink.memSink, EvidenceLifecycle) {
+		if js.Member == memberID {
+			out = append(out, js.Outcome)
+		}
+	}
+	return out
+}
+
+// TestLifecycleStatesDispatchQueueRunningDone: with one capacity slot two
+// workers are dispatched together — one runs at once, the other names its
+// queued state first — and each closes its timeline with running and done,
+// the done record carrying the commits and base it produced.
+func TestLifecycleStatesDispatchQueueRunningDone(t *testing.T) {
+	repo, bin, dir := parallelFixture(t)
+	base := headSHA(t, repo)
+	lead := fakeModelIn(t, bin, "lead", "", []string{
+		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w1","task":"first"},{"id":"w2","task":"second"}]}}`,
+		`{"name":"cv_wait","arguments":{}}`,
+		`{"name":"cv_needs_input","arguments":{"summary":"states checked"}}`,
+	})
+	// One line per worker session: w1 reads the first, w2 (queued behind the
+	// single slot) reads the second.
+	worker := fakeModelIn(t, bin, "worker", `echo x > f.txt`, []string{
+		`{"name":"cv_done","arguments":{"summary":"did it"}}`,
+		`{"name":"cv_done","arguments":{"summary":"did it too"}}`,
+	})
+	adir := t.TempDir()
+	sink := &recSink{memSink: memSink{repo: repo}}
+	j := baseJob(repo)
+	j.ArtifactDir = adir
+	j.Base = base
+	j.Digest = "states-digest-1"
+	j.Branch = "clickvibe/lifecycle-states"
+	runOK(t, t.Context(), j, protocol.Models{Lead: lead, Worker: worker, TimeoutSeconds: 30, MaxWorkers: 1}, dir, sink)
+
+	for _, id := range []string{"w1", "w2"} {
+		out := lifecycleOutcomes(t, sink, id)
+		if len(out) < 3 || out[0] != "dispatched" || out[len(out)-1] != "done" {
+			t.Fatalf("%s timeline must start dispatched and end done: %v", id, out)
+		}
+		if !slices.Contains(out, "running") {
+			t.Fatalf("%s never recorded running: %v", id, out)
+		}
+	}
+	// Exactly one of the two actually waited behind the single slot.
+	var queued int
+	for _, js := range evidenceSummaries(t, &sink.memSink, EvidenceLifecycle) {
+		if js.Outcome == "queued" {
+			queued++
+		}
+	}
+	if queued != 1 {
+		t.Fatalf("exactly one queued record expected, got %d", queued)
+	}
+	// The done record keeps the summary, commits and base readable.
+	var done protocol.JournalSummary
+	for _, js := range evidenceSummaries(t, &sink.memSink, EvidenceLifecycle) {
+		if js.Outcome == "done" {
+			done = js
+			break
+		}
+	}
+	tm := &team{job: protocol.Job{ArtifactDir: adir}}
+	if got := summaryBody(t, tm, done, "bodies/commits.txt"); got == "" {
+		t.Fatal("done record must carry the commits")
+	}
+}
+
+// TestLifecycleWithdrawalWhileRunning: a worker cancelled mid-session is
+// recorded as withdrawn while running, its session end is failed with the
+// cause — never a done, never a silent disappearance.
+func TestLifecycleWithdrawalWhileRunning(t *testing.T) {
+	repo, bin, dir := parallelFixture(t)
+	base := headSHA(t, repo)
+	lead := fakeModelIn(t, bin, "lead", "", []string{
+		`{"name":"cv_assign","arguments":{"assignments":[{"id":"slow","task":"long work"}]}}`,
+		`{"name":"cv_stop","arguments":{"to":"slow","summary":"withdraw the slow worker"}}`,
+		`{"name":"cv_needs_input","arguments":{"summary":"withdrawal checked"}}`,
+	})
+	// The worker's every turn starts with a sleep; its first turn pings the
+	// lead, waking it so the stop turn runs, while the second turn's sleep
+	// keeps the session live: the withdrawal lands while running and the
+	// cv_done line is never reached.
+	worker := fakeModelIn(t, bin, "worker", `sleep 15`, []string{
+		`{"name":"cv_talk","arguments":{"to":"lead","message":"still working"}}`,
+		`{"name":"cv_done","arguments":{"summary":"unreachable"}}`,
+	})
+	adir := t.TempDir()
+	sink := &recSink{memSink: memSink{repo: repo}}
+	j := baseJob(repo)
+	j.ArtifactDir = adir
+	j.Base = base
+	j.Digest = "withdraw-digest-1"
+	j.Branch = "clickvibe/lifecycle-withdraw"
+	runOK(t, t.Context(), j, protocol.Models{Lead: lead, Worker: worker, TimeoutSeconds: 60}, dir, sink)
+
+	out := lifecycleOutcomes(t, sink, "slow")
+	if !slices.Contains(out, "withdrawn") {
+		t.Fatalf("withdrawal effect missing: %v", out)
+	}
+	if slices.Contains(out, "done") {
+		t.Fatalf("a withdrawn run must not end done: %v", out)
+	}
+	var wd protocol.JournalSummary
+	for _, js := range evidenceSummaries(t, &sink.memSink, EvidenceLifecycle) {
+		if js.Outcome == "withdrawn" {
+			wd = js
+		}
+	}
+	if !strings.Contains(wd.Cause, "stopped while running") {
+		t.Fatalf("cause must name the running withdrawal: %q", wd.Cause)
+	}
+	tm := &team{job: protocol.Job{ArtifactDir: adir}}
+	if got := summaryBody(t, tm, wd, "bodies/summary.txt"); got != "withdraw the slow worker" {
+		t.Fatalf("withdrawal summary: %q", got)
+	}
+}
+
+// TestLifecycleReviewInvitationRounds: an invited reviewer's invitation is
+// one lifecycle record per round — round number, kind and scope readable —
+// and a re-invitation of the same reviewer closes a second record bound to
+// the next round.
+func TestLifecycleReviewInvitationRounds(t *testing.T) {
+	repo, bin, dir := parallelFixture(t)
+	base := headSHA(t, repo)
+	lead := fakeModelIn(t, bin, "lead", "", []string{
+		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"add the feature"}]}}`,
+		`{"name":"cv_review","arguments":{"summary":"formal security pass","reviewers":[{"id":"sec","kind":"specialist","specialist":"secdef","scope":"security"}]}}`,
+		`{"name":"cv_review","arguments":{"summary":"re-invite for the follow-up","reviewers":[{"id":"sec","kind":"specialist","specialist":"secdef","scope":"security"}]}}`,
+		`{"name":"cv_needs_input","arguments":{"summary":"rounds checked"}}`,
+	})
+	worker := fakeModelIn(t, bin, "worker", `echo x > f.txt`, []string{
+		`{"name":"cv_done","arguments":{"summary":"did it"}}`,
+	})
+	sec := fakeModelIn(t, bin, "sec", `test -f f.txt || exit 15`, []string{
+		`{"name":"cv_approve","arguments":{"summary":"security ok"}}`,
+		`{"name":"cv_approve","arguments":{"summary":"still ok"}}`,
+	})
+	adir := t.TempDir()
+	sink := &recSink{memSink: memSink{repo: repo}}
+	j := baseJob(repo)
+	j.ArtifactDir = adir
+	j.Base = base
+	j.Digest = "invite-digest-1"
+	j.Branch = "clickvibe/lifecycle-invite"
+	runOK(t, t.Context(), j, protocol.Models{
+		Lead: lead, Worker: worker, Reviewer: sec, TimeoutSeconds: 30,
+		Specialists: []protocol.Specialist{{ID: "secdef", Name: "Security", Model: sec}},
+	}, dir, sink)
+
+	var invited []protocol.JournalSummary
+	for _, js := range evidenceSummaries(t, &sink.memSink, EvidenceLifecycle) {
+		if js.Outcome == "invited" && js.Member == "sec" {
+			invited = append(invited, js)
+		}
+	}
+	if len(invited) != 2 || invited[0].Launch == invited[1].Launch {
+		t.Fatalf("two paired invitation records expected: %+v; kinds: %v; rounds: %+v", invited, sink.kinds(), rounds(sink))
+	}
+	// Each invitation binds the recorded invite round it opened (the recorded
+	// history interleaves conclusions, so the rounds are read from there).
+	var inviteRounds []int
+	for _, r := range rounds(sink) {
+		if r.Decision == protocol.DecisionInvite {
+			inviteRounds = append(inviteRounds, r.Round)
+		}
+	}
+	if len(inviteRounds) != 2 {
+		t.Fatalf("two recorded invitations expected: %+v", rounds(sink))
+	}
+	tm := &team{job: protocol.Job{ArtifactDir: adir}}
+	for i, js := range invited {
+		if got := summaryBody(t, tm, js, "bodies/round.txt"); got != fmt.Sprintf("%d", inviteRounds[i]) {
+			t.Fatalf("invitation %d round: %q, want %d", i, got, inviteRounds[i])
+		}
+		if got := summaryBody(t, tm, js, "bodies/kind.txt"); got != "specialist" {
+			t.Fatalf("invitation %d kind: %q", i, got)
+		}
+		if got := summaryBody(t, tm, js, "bodies/scope.txt"); got != "security" {
+			t.Fatalf("invitation %d scope: %q", i, got)
+		}
 	}
 }
