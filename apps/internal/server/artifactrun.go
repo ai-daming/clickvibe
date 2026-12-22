@@ -227,7 +227,9 @@ func (s *Server) reconcileCleanupRun(run *p.CleanupBatch, later []p.CleanupBatch
 
 // settleStartedRuns settles every still-started execution record of one
 // issue, oldest first, from the real disk state and persists the result.
-// Callers hold the project and archive locks, so a batch that is being
+// Callers hold the issue's terminal authority (the periodic sweep's
+// project lock or the explicit execution's keyed issue authority) and the
+// archive lock, so a batch that is being
 // settled can never race a batch that is about to act: with settlement
 // serialized ahead of every execution entry (periodic sweep and explicit
 // execution alike), the disk delta observed while settling a started run
@@ -428,18 +430,20 @@ func (s *Server) executeArtifactPlan(plan artifactPlan, now time.Time) error {
 }
 
 // ExecuteArtifactCleanup is the explicit execution entry for one ended
-// issue: it performs the same host/terminal/lock checks as the periodic
-// sweep, executes the shared planner and returns the persisted batch
-// record. A reopened, active or non-terminal issue is refused without
-// touching any artifact.
+// issue. It adopts the shared two-phase terminal gate: both passes
+// validate the exact end cycle, the latest decision and the lease under
+// the issue's keyed authority, and the one bounded host read between them
+// runs with no project or issue lock held, so a slow or failing remote
+// never stalls the same project's business writes, claims or maintenance.
+// Only a confirmed verdict — with the issue authority still held —
+// advances to the shared planner's reclaim under the project and archive
+// locks. A reopened, re-claimed, non-terminal, stale-cycle or busy issue
+// is refused without touching any artifact, and a failed host or decision
+// read keeps every record with a redactable diagnostic.
 func (s *Server) ExecuteArtifactCleanup(ctx context.Context, project, issue string) (p.CleanupBatch, error) {
-	pr, ok := s.projects[project]
-	if !ok || issue == "" {
+	if _, ok := s.projects[project]; !ok || issue == "" {
 		return p.CleanupBatch{}, os.ErrNotExist
 	}
-	unlock := s.pl(project)
-	unlock.Lock()
-	defer unlock.Unlock()
 	m, have := s.readIssueEnd(project, issue)
 	if !have {
 		preview, _ := s.ArtifactRetentionPreview(ctx, project, issue)
@@ -449,32 +453,38 @@ func (s *Server) ExecuteArtifactCleanup(ctx context.Context, project, issue stri
 		preview, _ := s.ArtifactRetentionPreview(ctx, project, issue)
 		return preview, errors.New("issue end time is unknown; nothing reclaimed")
 	}
-	if l, active := s.activeLease(project, issue); active && l.Job.Claim != "" {
+	refuse := func(err error) (p.CleanupBatch, error) {
 		preview, _ := s.ArtifactRetentionPreview(ctx, project, issue)
-		return preview, errors.New("issue is active; nothing reclaimed")
+		return preview, err
 	}
-	// One bounded host read catches an external reopen before any plan or
-	// reclaim, the same protection the periodic sweep applies.
-	hctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	fresh, herr := s.hosts[project].Get(hctx, issue)
-	cancel()
-	if herr != nil {
-		preview, _ := s.ArtifactRetentionPreview(ctx, project, issue)
-		return preview, fmt.Errorf("verify issue state: %s", Safe(herr))
+	// Two validated passes around one lock-free host read; the confirmed
+	// verdict carries the held issue authority for the reclaim below.
+	res := s.confirmIssueTerminal(ctx, project, issue, m, terminalGateOpts{Hold: true})
+	switch res.Verdict {
+	case terminalConfirmed:
+	case terminalActiveLease:
+		return refuse(errors.New("issue is active; nothing reclaimed"))
+	case terminalHostError:
+		return refuse(fmt.Errorf("verify issue state: %s", Safe(res.Err)))
+	case terminalDecisionError:
+		return refuse(fmt.Errorf("verify issue state: %s", Safe(res.Err)))
+	case terminalReopened:
+		return refuse(errors.New("issue was reopened; nothing reclaimed"))
+	case terminalNotTerminal:
+		return refuse(errors.New("issue is not terminal; nothing reclaimed"))
+	case terminalBusy:
+		return refuse(errors.New("issue is busy; nothing reclaimed"))
+	default: // mark missing, changed or legacy: the cycle moved under us
+		return refuse(errors.New("issue changed while verifying; nothing reclaimed"))
 	}
-	if !fresh.Closed {
-		s.clearIssueEnd(project, issue)
-		preview, _ := s.ArtifactRetentionPreview(ctx, project, issue)
-		return preview, errors.New("issue was reopened; nothing reclaimed")
-	}
-	d, err := readDecision(ctx, pr, issue)
-	if err != nil {
-		return p.CleanupBatch{}, err
-	}
-	if !terminalDecision(d) {
-		preview, _ := s.ArtifactRetentionPreview(ctx, project, issue)
-		return preview, errors.New("issue is not terminal; nothing reclaimed")
-	}
+	defer res.Unlock()
+	// The reclaim is local, bounded file work under the archive lock, with
+	// the held issue authority standing in for the periodic sweep's project
+	// lock: the shared gate it carries still excludes every legacy project
+	// writer and makes the sweep's TryLock skip this issue, and the issue
+	// keyed authority keeps a fresh claim out of a half-reclaimed record.
+	// Reference safety stays with the planner's reflock re-checks.
+	d := res.Decision
 	s.archive.Lock()
 	a, have, err := loadArchive(filepath.Join(s.iaDir(project, issue), issueArchiveFile))
 	if err == nil && !have {
