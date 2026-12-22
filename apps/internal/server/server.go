@@ -71,6 +71,13 @@ type Server struct {
 	// auditMu serializes the durable audit preservation spool and its
 	// recovery; lock order is auditMu -> archive, never the reverse.
 	auditMu sync.Mutex
+	// Bounded, process-lifetime signal for audit facts whose archive and
+	// preservation writes both failed. It is deliberately not durable:
+	// nothing was preserved, and a restart cannot reconstruct it.
+	auditUnpreserved            int
+	auditLastUnpreserved        p.AuditGap
+	auditLastUnpreservedProject string
+	auditLastUnpreservedIssue   string
 	// #639 rebuildable SQLite log projection; archive -> index lock order.
 	indexMu           sync.Mutex
 	logSegmentDecodes atomic.Int64
