@@ -85,12 +85,16 @@ func (s *toolSession) claimInput(native bool) (uint64, string) {
 		t.mu.Unlock()
 		return 0, ""
 	}
-	fresh := t.inbox[m.id]
-	if native && !hasDirectInput(fresh) {
+	// Discussion turns can read only the prefix before a formal follow-up.
+	// Test that prefix, not any held messages, before waking a native CLI.
+	fresh := t.drainLocked(m.id)
+	if len(fresh) == 0 || native && !hasDirectInput(fresh) {
+		if len(fresh) > 0 {
+			t.inbox[m.id] = append(fresh, t.inbox[m.id]...)
+		}
 		t.mu.Unlock()
 		return 0, ""
 	}
-	t.inbox[m.id] = nil
 	mb.seq++
 	mb.pending = fresh
 	id := mb.seq
