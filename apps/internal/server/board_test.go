@@ -81,6 +81,10 @@ func boardPost(t *testing.T, e boardEnv, key, agent, role, id, text string, quot
 
 func boardRead(t *testing.T, e boardEnv, key, agent, role, query string, f *p.BoardFilter) []p.Post {
 	t.Helper()
+	// Register the reader with the claim the way the running Team does
+	// before a member's session starts; tests exercising the unbound or
+	// forged paths call Board directly instead.
+	observeTeamSnapshot(t, e, key, teamSnapshotWith(p.MemberSnapshot{ID: agent, Role: role, State: "running"}))
 	ps, err := e.s.Board(t.Context(), key, p.BoardRequest{Op: "read", Agent: agent, Role: role, Query: query, Filter: f})
 	if err != nil {
 		t.Fatal(err)
