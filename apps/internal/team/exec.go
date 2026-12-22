@@ -66,10 +66,10 @@ func modelFailureOf(err error) (protocol.ModelFailure, bool) {
 }
 
 func runCommandWithStdout(ctx context.Context, argv []string, dir, stdin string, env []string, stdoutW io.Writer, notify func(pid int), onOutput func()) (string, error) {
-	return runModelCommandWithStdout(ctx, argv, nil, dir, stdin, env, stdoutW, notify, onOutput)
+	return runModelCommandWithStdout(ctx, argv, nil, dir, stdin, env, stdoutW, nil, notify, onOutput)
 }
 
-func runModelCommandWithStdout(ctx context.Context, argv, rawArgv []string, dir, stdin string, env []string, stdoutW io.Writer, notify func(pid int), onOutput func()) (string, error) {
+func runModelCommandWithStdout(ctx context.Context, argv, rawArgv []string, dir, stdin string, env []string, stdoutW io.Writer, capture *launchCapture, notify func(pid int), onOutput func()) (string, error) {
 	if len(argv) == 0 || argv[0] == "" {
 		return "", fmt.Errorf("empty argv")
 	}
@@ -81,6 +81,15 @@ func runModelCommandWithStdout(ctx context.Context, argv, rawArgv []string, dir,
 	}
 	bounded := &boundedTail{max: textBound}
 	var errW io.Writer = bounded
+	if capture != nil {
+		// The launch journal sees the raw streams before any parsing or
+		// bounding: the diagnosis stays bounded, the record keeps the
+		// source, and the bound contracts keep their bytes.
+		if stdoutW == nil {
+			out = io.MultiWriter(&stdout, capture.stdoutTap())
+		}
+		errW = &tappedLaunchWriter{w: errW, cap: capture, stream: "stderr"}
+	}
 	if onOutput != nil {
 		out = &tappedWriter{w: out, tap: onOutput}
 		errW = &tappedWriter{w: errW, tap: onOutput}

@@ -10,9 +10,9 @@ import (
 	protocol "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-func Dispatch(ctx context.Context, job protocol.Job, models protocol.Models, dir string, sink protocol.Sink) (protocol.Result, error) {
+func Dispatch(ctx context.Context, job protocol.Job, models protocol.Models, dir string, sink protocol.Sink, opts ...RunOption) (protocol.Result, error) {
 	if job.Queue != nil {
 		return QueueVerify(ctx, job, models, dir, sink)
 	}
-	return Run(ctx, job, models, dir, sink)
+	return Run(ctx, job, models, dir, sink, opts...)
 }
