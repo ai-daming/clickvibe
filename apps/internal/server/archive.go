@@ -243,6 +243,9 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 	if err := s.atomicWrite(path, event); err != nil {
 		return err
 	}
+	if event.Kind == "profile" {
+		s.bindRegisteredMember(key, event.Agent, event.Role)
+	}
 	// The index projection is updated best-effort after the authoritative
 	// record is durable: a projection failure leaves an explicit dirty
 	// marker, never a lost log record or a silent stale answer.

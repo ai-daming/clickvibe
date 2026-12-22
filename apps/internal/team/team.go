@@ -47,6 +47,10 @@ type assignment struct {
 	ID         string `json:"id"`
 	Task       string `json:"task"`
 	Specialist string `json:"specialist,omitempty"` // definition ID a NEW member runs with
+	// item is the batch identity of this entry (request event ID plus its
+	// 1-based position in the batch). Never model input: it lets the Lead
+	// trace every receipt, rejection, start and outcome back to one request.
+	item string `json:"-"`
 }
 
 // reviewInvite is one reviewer the Lead invites through cv_review: its own
@@ -111,6 +115,10 @@ type operation struct {
 	// object republished under the same name before the record is built is
 	// refused instead of silently rebound.
 	lockedDigest string `json:"-"`
+	// assignID is the pre-allocated event ID of the cv_assign tool_call that
+	// produced this handoff. It is never model input: every batch item and
+	// outcome note the Lead sees traces back to exactly this request.
+	assignID string `json:"-"`
 }
 
 type member struct {
@@ -130,6 +138,7 @@ type member struct {
 	launchSeq       int  // this member's actual CLI launches across the run, 1-based; guarded by t.mu
 	sessionNoteDone bool // the no-session persistence note was already logged once (t.mu)
 	stop            context.CancelFunc
+	item            string // batch identity (request/position) of the member's current delegation
 	// kind is the organizational role the Lead invited this reviewer with
 	// (empty delivery, specialist, consult), mustObject binds an
 	// object-only review: every formal handoff of that review must name
@@ -162,6 +171,7 @@ type workResult struct {
 	id      string
 	base    string // worktree base the worker worked on
 	deleg   int    // the delegation round that produced this result
+	item    string // batch identity of that delegation
 	summary string
 	commits []string
 	adopted bool // selected by the Lead and copied into t.adopted
@@ -479,6 +489,14 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 	t.mu.Lock()
 	t.members["lead"] = lead
 	t.mu.Unlock()
+	// Bind the Lead's identity before its first turn: one synchronous
+	// snapshot push names the Lead in the Server's board binding, so even
+	// the first board action of the run is checked against a fact, and no
+	// unbound identity is ever archived. A failed push fails the run like
+	// any failed claim renewal.
+	if err := t.syncBinding(ctx); err != nil {
+		return protocol.Result{}, err
+	}
 	// The run only exists once the Lead workspace does; a worktree failure
 	// above must leave no start event behind.
 	if err := t.logf(ctx, "team", "system", "start", "", branch+" "+t.base); err != nil {
@@ -876,12 +894,12 @@ func validWorkerID(id string) bool {
 // the worker role can never satisfy. The resolution goes through the run's
 // cache, so validation and the roster build parse each definition once and a
 // repeated attempt reproduces the same diagnosis without re-reading files.
-func (t *team) rejectSpecialist(workerID, specID string) bool {
-	_, _, err := t.bindWorkerSpecialist(specID)
+func (t *team) rejectSpecialist(a assignment) bool {
+	_, _, err := t.bindWorkerSpecialist(a.Specialist)
 	if err == nil {
 		return false
 	}
-	t.note("lead", fmt.Sprintf("rejected worker id %q: %v", workerID, err))
+	t.note("lead", fmt.Sprintf("item %s: rejected worker id %q: %v", a.item, a.ID, err))
 	return true
 }
 
@@ -922,22 +940,27 @@ func (t *team) assign(ctx context.Context, out operation) error {
 	// unsafe ID, an unresolvable definition or an explicit specialty change
 	// on an existing member rejects that occurrence, before any worker is
 	// launched.
+	// Every entry carries a batch identity — the dispatch request's own
+	// event ID plus its 1-based position — so the Lead can tell each item's
+	// real fate apart, even when two entries share a member ID.
+	batch := out.assignID
 	count := map[string]int{}
 	for _, a := range out.Assignments {
 		count[a.ID]++
 	}
 	var valid []assignment
-	for _, a := range out.Assignments {
+	for i, a := range out.Assignments {
+		a.item = fmt.Sprintf("%s/%d", batch, i+1)
 		switch {
 		case count[a.ID] > 1:
-			t.note("lead", fmt.Sprintf("rejected worker id %q: duplicate within batch", a.ID))
+			t.note("lead", fmt.Sprintf("item %s: rejected worker id %q: duplicate within batch", a.item, a.ID))
 		case !validWorkerID(a.ID):
-			t.note("lead", fmt.Sprintf("rejected worker id %q: reserved or unsafe", a.ID))
+			t.note("lead", fmt.Sprintf("item %s: rejected worker id %q: reserved or unsafe", a.item, a.ID))
 		case t.reviewerOccupies(a.ID):
-			t.note("lead", fmt.Sprintf("rejected worker id %q: a reviewer already runs under this id; assign a fresh worker id", a.ID))
-		case a.Specialist != "" && t.rejectSpecialist(a.ID, a.Specialist):
+			t.note("lead", fmt.Sprintf("item %s: rejected worker id %q: a reviewer already runs under this id; assign a fresh worker id", a.item, a.ID))
+		case a.Specialist != "" && t.rejectSpecialist(a):
 		case t.specialtyChanged(a.ID, a.Specialist):
-			t.note("lead", fmt.Sprintf("rejected worker id %q: specialty change on an existing member; stop it and assign a new member ID", a.ID))
+			t.note("lead", fmt.Sprintf("item %s: rejected worker id %q: specialty change on an existing member; stop it and assign a new member ID", a.item, a.ID))
 		default:
 			valid = append(valid, a)
 		}
@@ -962,7 +985,7 @@ func (t *team) assign(ctx context.Context, out operation) error {
 		if a.Specialist != "" {
 			sp, argv, err := t.bindWorkerSpecialist(a.Specialist)
 			if err != nil {
-				t.note("lead", fmt.Sprintf("rejected worker id %q: %v", a.ID, err))
+				t.note("lead", fmt.Sprintf("item %s: rejected worker id %q: %v", a.item, a.ID, err))
 				continue
 			}
 			prof, profArgv = &sp, argv
@@ -972,17 +995,23 @@ func (t *team) assign(ctx context.Context, out operation) error {
 			m.prof, m.argv = prof, profArgv
 		}
 		t.mu.Lock()
+		prior := t.members[a.ID]
 		if t.busy[a.ID] {
+			priorRound := 0
+			if prior != nil {
+				priorRound = prior.deleg
+			}
 			t.mu.Unlock()
-			t.note("lead", fmt.Sprintf("%s is still active; use talk to clarify or stop to withdraw", a.ID))
+			// The member is mid-round on an older delegation: the new item was
+			// not dispatched, and an old done must never read as its success.
+			t.note("lead", fmt.Sprintf("item %s: %s is still active on round %d (new item not dispatched); use talk to clarify or stop to withdraw", a.item, a.ID, priorRound))
 			continue
 		}
-		prior := t.members[a.ID]
 		isNew := prior == nil
 		if isNew {
 			if len(m.argv) == 0 {
 				t.mu.Unlock()
-				t.note("lead", fmt.Sprintf("no worker model configured for %q", a.ID))
+				t.note("lead", fmt.Sprintf("item %s: no worker model configured for %q", a.item, a.ID))
 				continue
 			}
 			t.members[a.ID] = m
@@ -999,7 +1028,8 @@ func (t *team) assign(ctx context.Context, out operation) error {
 		t.active++
 		pending := t.res[a.ID] // unintegrated result of this member's last round
 		m.task, m.progress = a.Task, nil
-		m.deleg++ // one more delegation of this member identity within this run
+		m.item = a.item // the batch identity this round answers
+		m.deleg++       // one more delegation of this member identity within this run
 		d := m.deleg
 		t.mu.Unlock()
 		if isNew {
@@ -1021,19 +1051,29 @@ func (t *team) assign(ctx context.Context, out operation) error {
 			var err error
 			start, err = integrate(ctx, t.repo, t.dir, baseSnap, pending.commits)
 			if err != nil {
-				t.finishWorker(ctx, &workResult{id: a.ID, base: baseSnap, err: fmt.Errorf("resume earlier edits: %w", err)})
+				t.finishWorker(ctx, &workResult{id: a.ID, base: baseSnap, err: fmt.Errorf("resume earlier edits: %w", err), item: a.item, deleg: d})
 				continue
 			}
 		}
 		wt, err := t.worktree(ctx, start, a.ID)
 		if err != nil {
-			r := &workResult{id: a.ID, base: baseSnap, err: fmt.Errorf("worktree: %v", err)}
+			r := &workResult{id: a.ID, base: baseSnap, err: fmt.Errorf("worktree: %v", err), item: a.item, deleg: d}
 			t.finishWorker(ctx, r)
 			continue
 		}
 		m.wt = wt
 		m.start = start
 		roster = append(roster, spawn{a, m})
+	}
+	// Bind the whole roster before any session starts: the synchronous
+	// push names every new member in the Server's board binding, so a
+	// dynamically spawned worker's first read is already bound. A failed
+	// push ends the run like a failed claim renewal — no session starts
+	// unbound.
+	if len(roster) > 0 {
+		if err := t.syncBinding(ctx); err != nil {
+			return err
+		}
 	}
 	// Start every worker; results reach the Lead as per-completion notes. A
 	// member queued behind the capacity cap is withdrawn the moment the Lead
@@ -1053,7 +1093,7 @@ func (t *team) assign(ctx context.Context, out operation) error {
 				case t.sem <- struct{}{}:
 					defer func() { <-t.sem }()
 				case <-work.Done():
-					t.finishWorker(ctx, &workResult{id: s.a.ID, base: baseSnap, err: errStoppedQueued})
+					t.finishWorker(ctx, &workResult{id: s.a.ID, base: baseSnap, err: errStoppedQueued, item: s.a.item, deleg: s.m.deleg})
 					return
 				}
 			}
@@ -1069,9 +1109,12 @@ func (t *team) assign(ctx context.Context, out operation) error {
 			}
 			t.mu.Unlock()
 			if gone {
-				t.finishWorker(ctx, &workResult{id: s.a.ID, base: baseSnap, err: errStoppedQueued})
+				t.finishWorker(ctx, &workResult{id: s.a.ID, base: baseSnap, err: errStoppedQueued, item: s.a.item, deleg: s.m.deleg})
 				return
 			}
+			// The worker holds a real slot and was not withdrawn in the meantime:
+			// record the actual start, stamped with the delegation it answers.
+			_ = t.logMemberEvent(ctx, s.m, protocol.Event{Kind: "worker_started", Text: s.a.item})
 			t.runWorker(work, s.a, s.m, baseSnap)
 		}(s)
 	}
@@ -1097,9 +1140,9 @@ func (t *team) finishWorker(ctx context.Context, r *workResult) {
 	}
 	t.mu.Unlock()
 	if r.err != nil {
-		t.note("lead", fmt.Sprintf("worker %s failed: %v", r.id, r.err))
+		t.note("lead", fmt.Sprintf("worker %s failed: %v (item %s, round %d)", r.id, r.err, r.item, r.deleg))
 	} else {
-		t.note("lead", fmt.Sprintf("worker %s done: %s (commits: %s)", r.id, r.summary, strings.Join(r.commits, " ")))
+		t.note("lead", fmt.Sprintf("worker %s done: %s (commits: %s) (item %s, round %d)", r.id, r.summary, strings.Join(r.commits, " "), r.item, r.deleg))
 	}
 	t.mu.Lock()
 	t.active--
@@ -1282,7 +1325,7 @@ func (t *team) result(id string) *workResult {
 func (t *team) runWorker(ctx context.Context, a assignment, m *member, base string) {
 	res := &workResult{id: a.ID, base: base}
 	t.mu.Lock()
-	res.deleg = m.deleg // the delegation round this result belongs to
+	res.deleg, res.item = m.deleg, m.item // the delegation round and batch identity this result belongs to
 	t.mu.Unlock()
 	defer func() {
 		if res.err != nil {
@@ -1643,6 +1686,16 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		}
 		if mm.kind != "" {
 			r += ", " + mm.kind + " review"
+		}
+		if m.role == "lead" && mm.role == "worker" {
+			// The Lead staffs against the live roster: each worker's visible
+			// state, current batch item and delegation round are team facts
+			// read under the same lock as the roles themselves.
+			r += " [" + memberState(mm, t.busy[id])
+			if mm.item != "" {
+				r += fmt.Sprintf(", item %s, round %d", mm.item, mm.deleg)
+			}
+			r += "]"
 		}
 		roles[id] = r
 	}

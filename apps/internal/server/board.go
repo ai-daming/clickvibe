@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -195,6 +196,70 @@ func (s *Server) readBoard(key string, j p.Job, r p.BoardRequest) ([]p.Post, err
 	return out, nil
 }
 
+// rememberMember records one Runner-asserted member identity in the
+// claim's binding under the lease lock. The first registered role is
+// canonical and the binding only grows.
+func rememberMember(l *lease, agent, role string) bool {
+	if agent == "" || agent == "[redacted]" || !snapshotWord.MatchString(agent) || claimKeyPattern.MatchString(agent) || p.Diagnostic(agent) != agent {
+		return false
+	}
+	if role != "lead" && role != "worker" && role != "reviewer" {
+		return false
+	}
+	if l.Bound == nil {
+		l.Bound = make(map[string]string)
+	}
+	if _, seen := l.Bound[agent]; seen {
+		return false
+	}
+	l.Bound[agent] = role
+	return true
+}
+
+// bindRegisteredMember folds an authenticated Runner member registration —
+// the Team's "profile" event, written before that member's session starts —
+// into the claim's identity binding. Newer Runners also push a synchronous
+// binding tick; this path keeps older Runners' first reads bound too.
+func (s *Server) bindRegisteredMember(key, agent, role string) {
+	if key == "" || role != "lead" && role != "worker" && role != "reviewer" {
+		return
+	}
+	s.leases.Lock()
+	defer s.leases.Unlock()
+	l := s.active[key]
+	if l == nil || !s.now().Before(l.Until) {
+		return
+	}
+	if rememberMember(l, agent, role) {
+		if err := s.persist(l); err != nil {
+			slog.Error("board binding persist failed", "err", Safe(err))
+		}
+	}
+}
+
+// boundIdentity resolves a board read's canonical (agent, role) from the
+// claim's server-held member binding. Only authenticated Runner assertions
+// (the synchronous registration tick and the member's profile event) write
+// that binding; the BoardRequest's own identity fields are client-supplied
+// and never trusted on their own. The binding must name the agent and the
+// requested role: an unbound claim (before the Runner's first registration),
+// an unknown agent, or a mismatched role are all refused before anything is
+// read or archived. The caller holds no other server lock here: leases only,
+// never under the archive lock.
+func (s *Server) boundIdentity(key, agent, role string) (string, string, bool) {
+	s.leases.Lock()
+	defer s.leases.Unlock()
+	l := s.active[key]
+	if l == nil || l.Bound == nil {
+		return "", "", false
+	}
+	boundRole, ok := l.Bound[agent]
+	if !ok || boundRole != role {
+		return "", "", false
+	}
+	return agent, boundRole, true
+}
+
 func (s *Server) Board(ctx context.Context, key string, r p.BoardRequest) ([]p.Post, error) {
 	j, e := s.current(key, false)
 	if e != nil {
@@ -206,10 +271,30 @@ func (s *Server) Board(ctx context.Context, key string, r p.BoardRequest) ([]p.P
 	if r.Agent == "" || (r.Role != "lead" && r.Role != "worker" && r.Role != "reviewer") {
 		return nil, errors.New("unknown board member")
 	}
+	if r.Op == "read" {
+		// A read fact's reader identity comes from the binding, never from
+		// the request fields: the Runner registers members before their
+		// sessions start, and anything the binding does not name — including
+		// any read before the first registration — is refused before
+		// reading or archiving, so startup can never archive an unbound
+		// identity. Posts keep their existing identity behavior: this gate
+		// is the read archive's contract, not a new posting rule.
+		agent, role, ok := s.boundIdentity(key, r.Agent, r.Role)
+		if !ok {
+			return nil, errors.New("unknown board member")
+		}
+		r.Agent, r.Role = agent, role
+	}
 	s.archive.Lock()
 	defer s.archive.Unlock()
 	if r.Op == "read" {
-		return s.readBoard(key, j, r)
+		posts, err := s.readBoard(key, j, r)
+		// Observation rides on the read, never in front of it: capture
+		// happens only for a successful read and cannot change its result.
+		if err == nil {
+			s.recordBoardRead(key, j, r, posts)
+		}
+		return posts, err
 	}
 	if r.Op != "post" || r.ID == "" || strings.TrimSpace(r.Text) == "" || len(r.Text) > 65536 || len(r.Quotes) > 20 {
 		return nil, errors.New("invalid board post")

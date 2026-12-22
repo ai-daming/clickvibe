@@ -70,6 +70,13 @@ func (c *Client) post(ctx context.Context, op string, in, out any) error {
 	return c.send(ctx, op, in, out, true)
 }
 
+// opName strips an operation's query suffix so retry and timeout
+// classification sees the route, not its parameters.
+func opName(op string) string {
+	name, _, _ := strings.Cut(op, "?")
+	return name
+}
+
 // canRetry permits retries only for transport-level EOF/reset/refused/broken-pipe
 // errors that match a retry-safe operation class: reads, claim renewal, and
 // the event write (deduplicated by its request ID). A dial failure retries
@@ -88,7 +95,7 @@ func canRetry(op string, err error) bool {
 	if errors.As(err, &opErr) && opErr.Op == "dial" {
 		return true // connection never established: nothing was written
 	}
-	switch op {
+	switch opName(op) {
 	case "base", "feedback", "comments", "issue", "tick", "event", "board":
 		return true // reads, claim renewal, and dedup-ID-guarded writes
 	}
@@ -107,7 +114,7 @@ func (c *Client) send(ctx context.Context, op string, in, out any, wait bool) er
 	// admitting us; once admitted, doOnce applies its own full 31-min timeout.
 	deadline := time.Now().Add(31 * time.Minute)
 	lastContact := time.Now()
-	if op == "tick" {
+	if opName(op) == "tick" {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, heartbeatGrace)
 		defer cancel()
@@ -157,7 +164,7 @@ func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any) er
 	switch {
 	case claim:
 		timeout = 120 * time.Second
-	case op == "result":
+	case opName(op) == "result":
 		timeout = 31 * time.Minute
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
@@ -249,6 +256,36 @@ func (c *Client) teamSnapshot() (snap *p.TeamSnapshot) {
 // any Server — old or new — decodes it unchanged.
 func (c *Client) tick(ctx context.Context) error {
 	return c.post(ctx, "tick", c.teamSnapshot(), nil)
+}
+
+// SyncSnapshot performs one lease renewal carrying an explicit snapshot,
+// outside the 12-second tick loop. The team calls it at member-registration
+// points, before any session of the registered members starts, so the
+// Server's board identity binding is established before a member can act;
+// the caller supplies the sample so a busy team lock can never silently
+// yield no roster at exactly the point where the binding must exist. Unlike
+// the best-effort periodic tick it never degrades to a plain renewal: a nil
+// sample, absent member list, or oversized body is an error, because a
+// renewal without the roster would leave the binding unestablished.
+func (c *Client) SyncSnapshot(ctx context.Context, get func() *p.TeamSnapshot) error {
+	var snap *p.TeamSnapshot
+	if get != nil {
+		snap = get()
+	}
+	if snap == nil {
+		return errors.New("team snapshot unavailable")
+	}
+	if len(snap.Members) == 0 {
+		return errors.New("team snapshot has no members")
+	}
+	b, err := json.Marshal(snap)
+	if err != nil {
+		return fmt.Errorf("encode team snapshot: %w", err)
+	}
+	if len(b) > p.MaxSnapshotBytes {
+		return errors.New("team snapshot exceeds size bound")
+	}
+	return c.post(ctx, "tick?bind=1", snap, nil)
 }
 
 func (c *Client) Base(ctx context.Context) (string, error) {

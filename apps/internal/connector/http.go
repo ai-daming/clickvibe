@@ -121,6 +121,8 @@ func New(desk protocol.Desk, cfg Config) (*Handler, error) {
 	mux.HandleFunc("POST /api/logs/index/rebuild", h.api(h.logIndexRebuild))
 	mux.HandleFunc("POST /api/logs/artifact/pin", h.api(h.artifactPin))
 	mux.HandleFunc("GET /api/posts", h.api(h.posts))
+	mux.HandleFunc("GET /api/board-reads", h.api(h.boardReads))
+	mux.HandleFunc("GET /api/board-reads/export", h.api(h.boardReadsExport))
 	mux.HandleFunc("POST /feishu/webhook", h.feishuWebhook)
 	mux.HandleFunc("GET /feishu/webhook", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", "POST")
