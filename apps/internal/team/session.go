@@ -71,6 +71,15 @@ func (s *toolSession) run(argv []string, dir, input string) (operation, string, 
 		env = append(env, key+"="+state)
 	}
 	stdout, err := runIsolatedModelWithStdout(s.ctx, args, argv, dir, input, env, ep.Env, stdoutW, spanCapture(span), func(pid int) {
+		// The transport receipt lands only when the CLI actually started:
+		// messages claimed into the session's input are received-logged here,
+		// never before a launch that may still fail (#735).
+		initial := s.initial
+		for _, v := range initial {
+			if v.From != "system" {
+				_ = s.team.logf(s.ctx, s.me.id, s.me.role, "received", v.From, v.Text)
+			}
+		}
 		// Record the process group for crash recovery and let the member
 		// watchdog observe process-tree activity during silent built-in
 		// tool execution (e.g. long builds/tests or non-streaming CLIs).
