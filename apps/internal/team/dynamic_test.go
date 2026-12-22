@@ -185,7 +185,8 @@ func TestLeadComposesDynamicSpecialists(t *testing.T) {
 
 	// The Lead's question reached the actual specialist member, and the
 	// member's reply reached the Lead: direct discussion needs no relay, and
-	// the reply-only round still runs with the same frozen identity.
+	// a Lead follow-up to a delivered member may resume its formal checkout
+	// round with the same frozen identity.
 	if _, err := os.Stat(filepath.Join(bin, "designer.data", "ui.in-2.md")); err != nil {
 		t.Fatalf("ui never finished its formal phase\nlast events:\n%s", eventTail(t, sink, 300))
 	}
