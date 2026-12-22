@@ -63,8 +63,10 @@ type Source struct {
 
 // Stats summarises one backup run. CatalogFiles/CatalogBytes count the
 // released local segments covered from verified catalog copies instead
-// of re-read source files; NewObjects/NewBytes only count bytes actually
-// written to the destination in this run.
+// of re-read source files; DroppedFiles counts parent-covered files the
+// source has legitimately retired (archive compaction, artifact
+// lifecycle, ephemeral state); NewObjects/NewBytes only count bytes
+// actually written to the destination in this run.
 type Stats struct {
 	Files        int   `json:"files"`
 	Bytes        int64 `json:"bytes"`
@@ -72,6 +74,7 @@ type Stats struct {
 	NewBytes     int64 `json:"new_bytes"`
 	CatalogFiles int   `json:"catalog_files,omitempty"`
 	CatalogBytes int64 `json:"catalog_bytes,omitempty"`
+	DroppedFiles int   `json:"dropped_files,omitempty"`
 }
 
 // Manifest is a complete point-in-time snapshot. Parent chains a manifest

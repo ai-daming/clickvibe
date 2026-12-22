@@ -179,8 +179,8 @@ pending 事件改由共享原子写入机制落盘：因 pending 长期保留的
 
 - **每日增量**。`clickvibe-backup backup -config server.json -dest DIR`。第一次备份写入全部对象，之后仅新增或变更内容产生新字节；目的地按内容寻址去重、传输可断点续传（对象写临时文件、校验后原子改名）。`status -dest DIR -config server.json` 查询最后成功时间、覆盖范围、未备份区间和实际字节。
 - **定期抽样恢复**。`mark -dest DIR -data-dir DIR -proof-into DIR` 校验整库并做一次完整隔离恢复，在数据目录写入 `tier/backup-proof.json` 释放证明（绑定来源与 manifest）；随后运维才能按明确配置释放多余本地副本。该 marker 指向备份目的地，属运维状态：它不进入任何快照，恢复出的安装不携带指向原目标的运行配置，需要时 `mark` 会重新生成。
-- **释放本地副本后的新快照**。tier 释放已证明可恢复的本地段（`data/tier/segments/`）后，下次备份自动从共享目的地（共享 catalog）按 digest 核验补齐这些段，快照仍然完整、可离线恢复；`status` 中 `catalog_files`/`catalog_bytes` 显示补齐量。若共享目的地无法提供某段，可用 `-fallback DIR`（可重复）指定独立备份目的地，其对象同样先验 hash、再校验拷入主目的地后使用。
-- **失败契约**。任何一段无法从可核实的副本取得（对象丢失、损坏、无可核实 fallback），本次备份拒绝发布、不写 manifest，绝不残缺快照或谎报成功；非释放内容的本地文件丢失同样拒绝。`verify -dest DIR` 全库校验，`restore -dest DIR -into DIR` 原子恢复出与 manifest digest 一致的字节，重试不产生重复记录。
+- **释放本地副本后的新快照**。哪些已释放段必须被每个快照覆盖由来源自己的转存元数据（`data/tier/catalog.json`，转存侧唯一权威记录，含原标识、digest、大小与状态）决定，备份 manifest 只是副本索引：无论是首次备份到空目的地、切换目的地，还是父 manifest 未覆盖某已释放段，下次备份都会按 catalog 记录补齐这些段——优先从共享目的地按 digest 核验取回，也可用 `-fallback DIR`（可重复）指定独立备份目的地（内容寻址对象）或转存目的地（按原标识镜像布局），其字节同样先验 hash、再校验拷入主目的地后使用；`status` 中 `catalog_files`/`catalog_bytes` 显示补齐量。
+- **失败契约**。任何一段无法从可核实的副本取得（对象丢失、损坏、无可核实 fallback，或段已离开本地但 catalog 无记录），本次备份拒绝发布、不写 manifest，绝不残缺快照或谎报成功；catalog 文件本身损坏时同样拒绝。归档压缩合并回收线上事件、工件压缩与到期、临时状态消失等属正常生命周期：快照如实反映来源当前状态，`status` 中 `dropped_files` 显示退出数量，不会导致后续备份永久失败。`verify -dest DIR` 全库校验，`restore -dest DIR -into DIR` 原子恢复出与 manifest digest 一致的字节，重试不产生重复记录。
 - **限制**。以上验证均在隔离目的地与模拟释放上完成；真实异机、独立挂载存储上的释放与 fallback 启用需运维首次接入时按同一流程抽样核实。
 
 ### 故障恢复

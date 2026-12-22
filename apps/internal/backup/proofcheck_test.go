@@ -3,16 +3,43 @@ package backup
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 )
 
-const segRel = "tier/segments/demo/opaque/seg-000001.json.zst"
+// The segment layout matches the Server's issuearchive layout: segments
+// live at data/issuearchive/<hash>/segments/<file>, and the hash matches
+// the fixture's issuearchive directory.
+const segRel = "issuearchive/abc123/segments/seg-000001.json.zst"
+
+// writeTierCatalog records the segment in the source's tier catalog,
+// like the Server's tiering side does at offload time; the release step
+// flips the state without changing the recorded bytes.
+func writeTierCatalog(t *testing.T, f *fixture, body []byte, state string) {
+	t.Helper()
+	entry := map[string]any{
+		"key":    segRel,
+		"sha256": digestOf(body),
+		"size":   len(body),
+		"state":  state,
+	}
+	b, err := json.Marshal(map[string]any{"version": 1, "entries": []any{entry}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(f.dataDir, "tier")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dir, "catalog.json"), b, 0o644)
+}
 
 // segFixture adds one tier segment to the data directory so manifests
-// cover it like any other data file.
+// cover it like any other data file, and records it as offloaded in the
+// tier catalog.
 func segFixture(t *testing.T, f *fixture, body []byte) string {
 	t.Helper()
 	p := filepath.Join(f.dataDir, filepath.FromSlash(segRel))
@@ -20,6 +47,7 @@ func segFixture(t *testing.T, f *fixture, body []byte) string {
 		t.Fatal(err)
 	}
 	write(t, p, body, 0o644)
+	writeTierCatalog(t, f, body, "offloaded")
 	return p
 }
 
@@ -153,8 +181,10 @@ func TestReleasedSnapshotRestoresItsCoverage(t *testing.T) {
 	if err := VerifyReleaseProof(f.dest, f.dataDir, []SegmentWant{segWant(t, f)}); err != nil {
 		t.Fatalf("pre-release proof: %v", err)
 	}
-	// Simulate the tier release: the local copies are gone, the tier
-	// destination (never consulted below) holds its own copy.
+	// Simulate the tier release: the catalog flips the segment's state
+	// and the local copies are gone; the tier destination (never
+	// consulted below) holds its own copy.
+	writeTierCatalog(t, f, body, "released")
 	local := filepath.Join(f.dataDir, filepath.FromSlash(segRel))
 	if err := os.Remove(local); err != nil {
 		t.Fatal(err)
