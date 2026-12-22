@@ -88,7 +88,7 @@ Issue #637。目标是在 Team 的实际执行入口采集 Lead、Worker、Revie
 
 - 旧部署的 Runner 配置可能仍保留禁存参数：Pi `--no-session`、Codex `--ephemeral`、Claude `--no-session-persistence`。这些配置照常运行：模型选择、冷却、fallback 切换、工具行为、权限、超时与看门狗都不变；降级口径已废除——每次启动前 `sanitizeSessionlessArgs` 把识别出的禁存参数从本次启动 argv 移除（`--` 之后的参数与显式 false 值不受影响，成员配置 argv 本身不被改写），CLI 照常把原生会话写进私有状态目录并由 journal 采集。新装与旧配置升级均无需人工配置。
 - 移除行为有可观察痕迹：首次出现时发一条有界 note（`legacy persistence-disable flag(s) ... removed from the launch argv; native session capture is mandatory`）。识别复用 `nativeDisabledFlags`（Pi `--no-session`、Codex `--ephemeral`、Claude `--no-session-persistence`，含 `=true` 变体；`=false/0/no/off` 不算禁用也不移除）；launch 层 `sessionlessFlag` 保留为旁路指示器——生产 argv 已被清洗，命中即说明某条启动路径绕过了清洗。
-- 留证无开关：`WithLaunchJournal(nil)` 不再使运行跳过采集，而是挂接生产 durable journal；运行入口不能通过空参数、调用选项或关闭配置跳过留证。`WithLaunchJournal` 仅保留为观察用途的 journal 替换入口。
+- 留证无开关：普通 `Run` 始终挂接生产 durable journal；生产代码不再提供替换或关闭入口（原 `WithLaunchJournal` 已移除），空参数、调用选项或关闭配置都不能跳过留证。测试只在 `_test.go` 中注入观察用 journal，且不能关闭采集。
 - 历史记录可读：旧记录中的 `disabled-by-flag` gap 与 note 不改写、不重算。
 - 与"CLI 未产生原生文件"（`SpoolNative` 缺口）及"采集/移交失败"（`SpoolErr`、未写 `archived.json`）分别记录，不互相冒充。
 - 旧 Runner 与已有 `model_in` / `model_out` 摘要继续可读；旧事件格式与去重规则不变，新归档只补全关联，不重写历史。
@@ -130,7 +130,7 @@ Team session → member（角色 id）→ 派工轮次（Delegation）
 | 死 claim 清扫移交：持锁、缺失归档地址或失败时保全、pending 去重、回读、不重启旧 CLI | 缺失（见缺口） | 替身 Codex 六阶段 e2e（`apps/internal/node/e2e_journal_redispatch_test.go`） |
 | 归档暂不可用、恢复后补送不重复执行 | 归档路径故障注入 | 替身断联/重启/重放 |
 | 超时 / 强制终止 / CLI 不产生日志 | 信号与超时注入 | 替身（含 `SpoolNative` 缺口） |
-| 旧配置升级（`--no-session` / `--ephemeral` / `--no-session-persistence` 残留） | 配置迁移核对 + 移除 note 与正常采集核验 | 替身断言禁存参数被剥离、推理正常且采集照常（不再降级为仅元数据） |
+| 旧配置升级（`--no-session` / `--ephemeral` / `--no-session-persistence` 残留） | 配置迁移核对 + 移除 note 与正常采集核验 | 生产入口替身覆盖 Codex/Claude/Pi 默认与旧配置各一：核对实际 argv（保留配置参数与适配器注入、无禁存参数）、原生源、原件库 raw/native 字节回读及私有目录清理（`TestLaunchJournalProductionCaptureCodexClaudePi`） |
 
 每格记录：覆盖方式、证据位置（真实/替身）、未覆盖项如实标注。
 

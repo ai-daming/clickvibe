@@ -508,11 +508,13 @@ func TestJournalHandoffRefusalKeepsSpoolForSweep(t *testing.T) {
 
 // Production default wiring (#637/#705): a run whose caller passed no
 // journal option gets the durable journal attached (recovery included,
-// before any launch), and an explicit nil journal cannot bypass capture —
-// the production durable journal is attached instead.
-// Run applies this in production; the bwrap-wrapped full-run fixtures are
-// unavailable in this environment, so the wiring decision itself is tested
-// on the team struct the same way Run builds it.
+// before any launch). Capture has no switch and production offers no
+// replacement path: the old WithLaunchJournal option is gone, and only the
+// test-only injection point in launch_test.go can pre-attach an observing
+// journal — it cannot disable capture.
+// This unit pins the wiring decision on the team struct; the production
+// Run path is exercised by TestRunDefaultJournalPersistsLaunchFragments
+// and TestLaunchJournalProductionCaptureCodexClaudePi.
 func TestRunAttachesDurableJournalByDefault(t *testing.T) {
 	tm, _, _ := journalTeam(t)
 	attachLaunchJournal(tm)
@@ -520,8 +522,8 @@ func TestRunAttachesDurableJournalByDefault(t *testing.T) {
 		t.Fatalf("default journal is %T, want *durableJournal", tm.launch)
 	}
 	tm2, _, _ := journalTeam(t)
-	WithLaunchJournal(nil)(tm2)
+	withLaunchJournalForTest(nil)(tm2)
 	if _, ok := tm2.launch.(*durableJournal); !ok {
-		t.Fatalf("explicit nil must not bypass capture (#705): launch is %T, want *durableJournal", tm2.launch)
+		t.Fatalf("the test-only injection cannot disable capture: launch is %T, want *durableJournal", tm2.launch)
 	}
 }

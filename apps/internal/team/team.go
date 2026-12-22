@@ -247,28 +247,18 @@ type team struct {
 }
 
 // RunOption adjusts one Run's process-local wiring without changing the
-// job's serializable facts.
+// job's serializable facts. Production defines no option that replaces or
+// disables launch capture (#705); the only option is the test-only journal
+// injection in launch_test.go.
 type RunOption func(*team)
 
-// WithLaunchJournal swaps the launch journal for a caller that needs to
-// observe the records (tests, verification harnesses). Capture has no
-// switch (#705): a nil journal does not opt a run out — the production
-// durable journal is attached instead.
-func WithLaunchJournal(j LaunchJournal) RunOption {
-	return func(t *team) {
-		if j == nil {
-			attachLaunchJournal(t)
-			return
-		}
-		t.launch = j
-	}
-}
-
-// attachLaunchJournal is the production default wiring (#637): the durable
-// launch journal is attached to every run whose caller did not opt out, so
+// attachLaunchJournal is the production default wiring (#637/#705): the
+// durable launch journal is attached to every run — capture has no switch,
+// there is no production replacement path and no caller can opt out — so
 // native CLI sessions and raw launch fragments reach the permanent original
 // store without node-level configuration. Recovery of a previous crash's
-// open spools runs here, strictly before this run's first launch.
+// open spools runs here, strictly before this run's first launch. Tests
+// inject an observing journal through the test-only option in launch_test.go.
 func attachLaunchJournal(t *team) {
 	t.launch = newDurableJournal(t)
 }
@@ -319,9 +309,10 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			opt(t)
 		}
 	}
-	// Production default wiring (#637, #705): capture has no switch, so
-	// every run attaches the durable launch journal unless a caller swapped
-	// in an observing journal, so the native CLI sessions and raw launch
+	// Production default wiring (#637, #705): every run attaches the durable
+	// launch journal. Capture has no switch and production offers no
+	// replacement path; only the test-only injection in launch_test.go may
+	// pre-attach an observing journal. The native CLI sessions and raw launch
 	// fragments reach the permanent original store without node-level
 	// configuration. Recovery of a previous crash's open spools runs here,
 	// strictly before this run's first launch.
