@@ -112,6 +112,16 @@ type Server struct {
 	progressSinks   []func(string, string, p.ProgressSummary, bool)
 	pendingProgress map[[2]string]*progressWake
 
+	// #644 segment tiering: destination, explicit release enablement and
+	// the last operation record. tierMu guards the catalog, destination
+	// and operation fields together — tiering is an operator-driven,
+	// low-frequency path, never on the claim or delivery hot path.
+	tierMu          sync.Mutex
+	tierDest        string
+	tierRelease     bool
+	tierLastOp      string
+	tierLastOpBytes int64
+	tierLastOpAt    time.Time
 	// tempMu guards the throttled interrupted-write reclamation.
 	tempMu   sync.Mutex
 	lastTemp time.Time
@@ -119,6 +129,9 @@ type Server struct {
 
 func New(root string, projects []p.Project, hosts map[string]p.Host, board bool) (*Server, error) {
 	s := &Server{waits: map[string]string{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}, runners: map[string]runnerRecord{}, subs: map[[2]string][]*eventStream{}}
+	// #644: register for the on-demand segment retrieval hook so readers
+	// can fetch an offloaded copy by original identity.
+	tierServers.Store(filepath.Clean(root), s)
 	s.initStorageState()
 	for _, pr := range projects {
 		if _, ok := s.projects[pr.Name]; ok || pr.Name == "" || hosts[pr.Name] == nil || pr.Base == "" || !filepath.IsAbs(pr.Path) {
