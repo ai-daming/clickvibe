@@ -34,7 +34,6 @@ type flakyCommentsSink struct {
 	slowFirst            time.Duration // delay the first read, modelling a slow initial poll
 	blockLog             bool          // block best-effort observation writes until their context ends
 	firstReadHasDeadline bool
-	afterFirstRead       func() // invoked once from a goroutine as the first read is served
 	calls                int
 }
 
@@ -47,11 +46,6 @@ func (s *flakyCommentsSink) Comments(ctx context.Context) ([]protocol.Comment, e
 		_, s.firstReadHasDeadline = ctx.Deadline()
 	}
 	s.mu.Unlock()
-	if hook := s.afterFirstRead; hook != nil && n == 1 {
-		// The trigger fires only once the first read has been served, so a
-		// cancellation can never race ahead of the initial read.
-		go hook()
-	}
 	if perm != nil {
 		return nil, perm
 	}
@@ -439,18 +433,23 @@ func TestReadCommentsBoundedWindowExpiryDuringBackoffSkipsRead(t *testing.T) {
 // A parent cancellation landing during a backoff sleep leaves timer.C and
 // rctx.Done both ready — whichever the select picks, the parent's
 // cancellation must win over the last transient and no retry read may run.
-// The cancellation is triggered by the first read being served — an
-// observable event — so it can never fire before the initial read begins,
-// and the outcome stays deterministic even though the select branch is not.
+// The cancellation is triggered from the commentRetryBackoff hook, which
+// runs only after the code has entered the backoff phase (the entry and
+// per-attempt ctx.Err checks have already passed), so it can never fire
+// before the first read completes, and the outcome stays deterministic
+// even though the select branch is not.
 func TestReadCommentsBoundedCancelDuringBackoffBeatsTransient(t *testing.T) {
 	sink := &flakyCommentsSink{memSink: &memSink{repo: "r"}, fails: 100, blockAfter: 100}
 	tm := retryTeam(sink)
 	tm.commentRetryAttempts = 3
 	tm.commentRetryWindow = time.Second
-	tm.commentRetryBackoff = func(int) time.Duration { return 5 * time.Millisecond }
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	sink.afterFirstRead = cancel // land inside the first backoff, right after the first transient read
+	var once sync.Once
+	tm.commentRetryBackoff = func(int) time.Duration {
+		once.Do(cancel) // land inside the first backoff, after it has definitely begun
+		return 5 * time.Millisecond
+	}
 	cs, err := tm.readCommentsBounded(ctx)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("the parent cancellation must outrank the last transient: %v", err)
