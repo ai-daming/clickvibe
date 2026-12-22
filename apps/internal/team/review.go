@@ -417,9 +417,68 @@ func (t *team) persistRoundConfirmed(ctx context.Context, r protocol.Review) (re
 	}
 }
 
-// markReviewGap preserves an accepted record whose persistence is not
-// confirmed and exposes the gap. Later rounds must not skip it, and delivery
-// or carry never proceeds over it.
+// noteReviewRecordFailure exposes an unconfirmed conclusion to the Lead with
+// its affected round and whether the round is known unwritten or the write
+// outcome is unknown. It is the one diagnosis shared by the reviewer tool
+// boundary and the Lead's reset boundary.
+func (t *team) noteReviewRecordFailure(member, action, object, cand string, rec protocol.Review, err error) {
+	switch {
+	case action == "approve" && object == "" && cand != "":
+		t.note("lead", fmt.Sprintf("Approval of %s (round %d, reviewer %s) could not be recorded: %s. It is not published and cannot be carried; the next claim reads the Server's review records and a fresh review decides.", short(cand), rec.Round, member, protocol.Diagnostic(err.Error())))
+	case action == "approve" && object != "":
+		t.note("lead", fmt.Sprintf("Partial approval of %s (round %d, reviewer %s) could not be recorded for the next claim: %s", object, rec.Round, member, protocol.Diagnostic(err.Error())))
+	case action == "reset":
+		status := "The round was confirmed not recorded."
+		if reviewErrorOutcomeUnknown(err) {
+			status = "Treat it as possibly recorded: the write outcome is unknown."
+		}
+		t.note("lead", fmt.Sprintf("The design reset (round %d) could not be recorded: %s. %s Nothing publishes over an unwritten round, and the next claim reads the Server's review records back.", rec.Round, protocol.Diagnostic(err.Error()), status))
+	default:
+		t.note("lead", fmt.Sprintf("Review round %d (%s, reviewer %s) could not be recorded for the next claim: %s", rec.Round, action, member, protocol.Diagnostic(err.Error())))
+	}
+}
+
+// acceptReviewConclusion is the acceptance boundary for a reviewer's formal
+// conclusion: the build, Server-confirmed persistence, and history update run
+// inside the tool call that the Reviewer is waiting on, under the same serial
+// section as every other round. Success means the exact record is durable on
+// the Server (or its authoritative history already holds it), so an
+// acknowledged accepted conclusion survives an interruption anywhere else; a
+// failure returns an error to the Reviewer and leaves no accepted record in
+// Team memory as a cross-claim recovery source. A later conclusion never
+// skips an unconfirmed earlier round.
+func (t *team) acceptReviewConclusion(ctx context.Context, m *member, op *operation, cand string) error {
+	t.recMu.Lock()
+	defer t.recMu.Unlock()
+	if gap := t.reconcilePendingLocked(ctx); gap {
+		op.recordGap = errors.New("an earlier conclusion of this claim could not be recorded; a later conclusion must not skip an unwritten round")
+		return op.recordGap
+	}
+	rec, err := t.buildReviewRecord(m, *op, cand, op.Action)
+	if err != nil {
+		return fmt.Errorf("record %s: %v", op.Action, err)
+	}
+	recovered, perr := t.persistRoundConfirmed(ctx, rec)
+	if perr != nil {
+		t.markReviewGap(rec, perr)
+		t.noteReviewRecordFailure(m.id, op.Action, op.Object, cand, rec, perr)
+		op.recordErr = perr
+		return perr
+	}
+	t.trackRound(rec)
+	if recovered {
+		t.noteRecoveredRecord(ctx, rec)
+	}
+	cp := rec
+	op.recorded = &cp
+	return nil
+}
+
+// markReviewGap preserves an unconfirmed formal record for reconciliation
+// within this live claim and exposes the gap. The record is not accepted for
+// history, delivery or cross-claim recovery until the Server confirms it.
+// Later rounds must not skip it, and delivery or carry never proceeds over
+// it.
 func (t *team) markReviewGap(r protocol.Review, err error) {
 	t.mu.Lock()
 	t.unrecorded = true
@@ -460,8 +519,8 @@ func (t *team) confirmPendingLocked(ctx context.Context, r protocol.Review) {
 	}
 }
 
-// reconcilePendingLocked checks the Server's authoritative facts for an
-// accepted record whose write was not confirmed, adopting it when it landed
+// reconcilePendingLocked checks the Server's authoritative facts for a formal
+// record whose write was not confirmed, adopting it when it landed
 // and re-submitting the exact same record only after the Server confirms it
 // is absent at the next consecutive round under the live claim. It returns
 // whether the claim still has an unresolved record gap. The caller holds

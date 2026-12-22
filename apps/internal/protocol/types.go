@@ -650,12 +650,16 @@ type Sink interface {
 
 // ReviewRecorder is implemented by sinks that persist formal review
 // records — the Lead's invitation and design-reset records and every
-// reviewer conclusion — while the run continues, so an interrupted run never
-// loses what a reviewer already concluded. Recording is mandatory for formal
-// review: a sink without this capability fails closed instead of reporting
-// an unpersisted round as recorded, and a failed or unconfirmed write stays a
-// visible gap, never a false approval. The Server accepts a record only
-// under the live claim.
+// reviewer conclusion — while the run continues. Acceptance and persistence
+// are one boundary: a formal handoff is accepted only once the Server
+// confirms the exact record (or its authoritative history already holds it),
+// so an accepted conclusion survives interruption and cross-Runner reclaim
+// through the Server's durable history, while one interrupted before
+// confirmation leaves no record and is restated by the Reviewer. Recording
+// is mandatory for formal review: a sink without this capability fails
+// closed instead of reporting an unpersisted round as recorded, and a failed
+// or unconfirmed write stays a visible gap, never a false approval. The
+// Server accepts a record only under the live claim.
 type ReviewRecorder interface {
 	RecordReview(ctx context.Context, r Review) error
 }

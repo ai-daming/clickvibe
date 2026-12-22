@@ -418,3 +418,53 @@ func TestDefinitiveRecordRejectionIsNotUnknown(t *testing.T) {
 		t.Fatalf("the affected round and cause must stay visible: %v", err)
 	}
 }
+
+// TestFormalRecordToolAcceptanceBoundary: a formal tool call succeeds only
+// after the Server confirms the exact record. Without a recorder the tool
+// returns an error (never "recorded"), leaves nothing accepted in Team memory
+// and exposes the gap to the Lead — the Reviewer must restate the conclusion
+// instead of the next claim trusting a local memory record.
+func TestFormalRecordToolAcceptanceBoundary(t *testing.T) {
+	for _, kind := range []string{"approve", "reset"} {
+		t.Run(kind, func(t *testing.T) {
+			inner := &memSink{}
+			tm := &team{
+				sink: recordingDisabled{Sink: inner}, inbox: map[string][]msg{},
+				job:  p.Job{Base: "base", Digest: "digest", Issue: p.Issue{ID: "1"}},
+				base: "cand",
+			}
+			var m *member
+			var args string
+			if kind == "approve" {
+				m = &member{id: "review", role: "reviewer"}
+				tm.members = map[string]*member{"review": m}
+				args = `{"summary":"looks good"}`
+			} else {
+				m = &member{id: "lead", role: "lead"}
+				tm.members = map[string]*member{"lead": m}
+				args = `{"summary":"systemic rework","findings":[{"severity":"reset","title":"same rule fails"}]}`
+			}
+			sess := newSession(t.Context(), tm, m, false)
+			sess.cand = "cand"
+			_, err := sess.invoke("cv_"+kind, []byte(args))
+			if err == nil || !strings.Contains(err.Error(), "no review recorder") {
+				t.Fatalf("missing recorder must refuse acceptance at the tool boundary: %v", err)
+			}
+			if sess.next.Action != kind || sess.next.recorded != nil || sess.next.recordErr == nil {
+				t.Fatalf("tool boundary state: %+v", sess.next)
+			}
+			if len(tm.roundsSnapshot()) != 0 || len(inner.reviewRounds) != 0 {
+				t.Fatalf("an unconfirmed conclusion entered history: local=%+v server=%+v", tm.roundsSnapshot(), inner.reviewRounds)
+			}
+			if !tm.reviewGapFailed() {
+				t.Fatal("the unconfirmed conclusion must stay a visible gap")
+			}
+			if !inner.hasEvent("note", "could not be recorded") || !inner.hasEvent("note", "no review recorder") {
+				t.Fatalf("the gap must reach the Lead with round and cause: %v", inner.kinds())
+			}
+			if inner.hasEvent("decision", kind) {
+				t.Fatalf("an unaccepted conclusion must not be logged as a decision: %v", inner.kinds())
+			}
+		})
+	}
+}

@@ -116,6 +116,7 @@ type toolSession struct {
 	defs          []modeltools.Definition
 	prog          *progressTracker // tool-call activity signal for the member watchdog
 	gen           int              // the member history generation this session was born in
+	cand          string           // the reviewer candidate this session judges
 	reply         bool
 	mb            *sessionMailbox // ordered claim window over the member's inbox (#735)
 	initial       []msg           // batches this session's model actually saw; received-logged at CLI start
@@ -422,19 +423,48 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		t.logf(s.ctx, m.id, m.role, "comment", "", op.Message)
 		return "Comment sent to the human.", nil
 	case "approve", "changes", "wait":
-		// Validate the structured contract at the tool boundary, before any
-		// handoff is recorded: the reviewer gets the diagnosis and can
-		// restate it in this session or the next turn. The program-resolved
-		// object digest is locked into the accepted handoff.
-		if err := t.validateReviewHandoff(m, &op); err != nil {
-			return "", err
+		if m.role == "reviewer" {
+			// Validate the structured contract at the tool boundary, before
+			// any handoff is recorded: the reviewer gets the diagnosis and
+			// can restate it in this session or the next turn. The
+			// program-resolved object digest is locked into the accepted
+			// handoff. Acceptance and persistence are the same boundary:
+			// the record is confirmed on the Server (or found already
+			// recorded there) before the Reviewer is told its conclusion
+			// was accepted. An unconfirmed write is a tool error and a
+			// visible gap, never an accepted conclusion kept only in this
+			// process for a later claim to guess at.
+			if err := t.validateReviewHandoff(m, &op); err != nil {
+				return "", err
+			}
+			if err := t.acceptReviewConclusion(s.ctx, m, &op, s.cand); err != nil {
+				if op.recordErr != nil || op.recordGap != nil {
+					s.next = op // stop this session: the attempted conclusion is settled (failed gap or fatal gap)
+				}
+				return "", err
+			}
+			s.sealInput()
+			s.next = op
+			return fmt.Sprintf("Formal review round %d recorded (%s). Finish this turn.", op.recorded.Round, op.Action), nil
 		}
 	case "reset":
-		// The Lead's design-reset record is validated at the tool boundary
-		// for the same reason: the diagnosis reaches the Lead's session, and
-		// the record itself is built and persisted when the turn returns.
-		if err := t.validateResetHandoff(&op); err != nil {
-			return "", err
+		if m.role == "lead" {
+			// The Lead's design-reset record is validated and persisted at
+			// the tool boundary for the same reason: the diagnosis reaches
+			// the Lead's session, and acceptance means the exact reset
+			// record is durable on the Server, not merely held here.
+			if err := t.validateResetHandoff(&op); err != nil {
+				return "", err
+			}
+			if err := t.acceptResetRecord(s.ctx, &op); err != nil {
+				if op.recordErr != nil || op.recordGap != nil {
+					s.next = op
+				}
+				return "", err
+			}
+			s.sealInput()
+			s.next = op
+			return fmt.Sprintf("Design reset round %d recorded. Finish this turn.", op.recorded.Round), nil
 		}
 	case "review":
 		for i := range op.Reviewers {
@@ -445,7 +475,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 	}
 	s.sealInput() // sealed before the handoff lands: unread pending is not covered
 	s.next = op
-	return "Handoff recorded. Finish this turn. The team will process it on return.", nil
+	return "Handoff received. Finish this turn. The team will process it on return.", nil
 }
 
 func (t *team) roster() string {

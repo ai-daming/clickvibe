@@ -124,6 +124,14 @@ type operation struct {
 	// produced this handoff. It is never model input: every batch item and
 	// outcome note the Lead sees traces back to exactly this request.
 	assignID string `json:"-"`
+	// A formal review record is accepted only once the Server confirms it
+	// (or its authoritative history already holds the exact record). recorded
+	// carries that confirmed record; recordErr marks an unconfirmed write
+	// whose gap was already exposed; recordGap marks an earlier unconfirmed
+	// record that blocks this handoff. None of these are model input.
+	recorded  *protocol.Review `json:"-"`
+	recordErr error            `json:"-"`
+	recordGap error            `json:"-"`
 }
 
 type member struct {
@@ -229,7 +237,7 @@ type team struct {
 	lastReview    string            // most recent reviewer decision, shown on rework reviews
 	rounds        []protocol.Review // the issue's recorded review history, oldest first
 	unrecorded    bool              // a conclusion this claim made failed to reach the Server
-	pendingReview *protocol.Review  // accepted record whose persistence is still unconfirmed
+	pendingReview *protocol.Review  // formal record whose persistence was not confirmed on this claim
 	pendingErr    error             // last bounded cause for the pending record
 	evSeq         int
 	logErr        error
@@ -2253,6 +2261,7 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		}
 		cctx, cancel := context.WithTimeout(ctx, timeout)
 		session := newSession(cctx, t, m, reply)
+		session.cand = cand
 		session.attempt = i + 1
 		session.initial = append([]msg(nil), inbox...) // received-logged at actual CLI start
 		// The tick snapshot samples this live round under mu, and the size of

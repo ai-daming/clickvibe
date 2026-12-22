@@ -96,46 +96,55 @@ func (t *team) buildResetRecord(op operation) (protocol.Review, error) {
 	return rec, rec.Validate()
 }
 
-// recordReset persists the Lead's design-reset record while the run
-// continues: the same serial build→persist→track section as a reviewer's
-// conclusion, so the round numbering and the Server's history stay exactly
-// what was persisted. A failed write leaves the visible gap and never
-// publishes over an unwritten round; the Lead can restate the record and
-// the next claim reads the Server's records back.
-func (t *team) recordReset(ctx context.Context, op operation) error {
+// acceptResetRecord is the acceptance boundary for the Lead's design-reset
+// record: the build, Server-confirmed persistence and history update run
+// inside the cv_reset tool call, before the Lead is told the handoff was
+// accepted. Success means the exact record is durable on the Server (or its
+// authoritative history already holds it); a failed or unconfirmed write is
+// exposed to the Lead as a visible gap and leaves nothing accepted that the
+// next claim would have to recover from local memory. Post-record rotation
+// and reporting remain in recordReset once the model turn returns.
+func (t *team) acceptResetRecord(ctx context.Context, op *operation) error {
 	t.recMu.Lock()
-	gap := t.reconcilePendingLocked(ctx)
-	var rec protocol.Review
-	var buildErr, persistErr error
-	var recovered bool
-	if !gap {
-		rec, buildErr = t.buildResetRecord(op)
-		if buildErr == nil {
-			recovered, persistErr = t.persistRoundConfirmed(ctx, rec)
-			if persistErr == nil {
-				t.trackRound(rec)
-			} else {
-				t.markReviewGap(rec, persistErr)
-			}
-		}
+	defer t.recMu.Unlock()
+	if gap := t.reconcilePendingLocked(ctx); gap {
+		op.recordGap = errors.New("an earlier conclusion of this claim could not be recorded; a design reset must not skip an unwritten round")
+		return op.recordGap
 	}
-	t.recMu.Unlock()
-	switch {
-	case gap:
-		return t.failf(ctx, "lead", "an earlier conclusion of this claim could not be recorded; a design reset must not skip an unwritten round")
-	case buildErr != nil:
-		return t.failf(ctx, "lead", "design reset: %v", buildErr)
-	case persistErr != nil:
-		status := "The round was confirmed not recorded."
-		if reviewErrorOutcomeUnknown(persistErr) {
-			status = "Treat it as possibly recorded: the write outcome is unknown."
-		}
-		t.note("lead", fmt.Sprintf("The design reset (round %d) could not be recorded: %s. %s Nothing publishes over an unwritten round, and the next claim reads the Server's review records back.", rec.Round, protocol.Diagnostic(persistErr.Error()), status))
-		return nil
+	rec, err := t.buildResetRecord(*op)
+	if err != nil {
+		return fmt.Errorf("design reset: %v", err)
 	}
+	recovered, perr := t.persistRoundConfirmed(ctx, rec)
+	if perr != nil {
+		t.markReviewGap(rec, perr)
+		t.noteReviewRecordFailure("lead", "reset", "", "", rec, perr)
+		op.recordErr = perr
+		return perr
+	}
+	t.trackRound(rec)
 	if recovered {
 		t.noteRecoveredRecord(ctx, rec)
 	}
+	cp := rec
+	op.recorded = &cp
+	return nil
+}
+
+// recordReset finishes the Lead's design-reset tool handoff after the model
+// turn returns. The record itself was already confirmed at the tool
+// boundary; this performs the Lead notification, context rotation and
+// decision log, and never re-writes an unconfirmed record.
+func (t *team) recordReset(ctx context.Context, out operation) error {
+	switch {
+	case out.recordGap != nil:
+		return t.failf(ctx, "lead", "%v", out.recordGap)
+	case out.recordErr != nil:
+		return nil
+	case out.recorded == nil:
+		return t.failf(ctx, "lead", "design reset: the handoff was not recorded")
+	}
+	rec := *out.recorded
 	t.note("lead", fmt.Sprintf("Design reset recorded (round %d): %s. It blocks every delivery until a formal review — the complete candidate's delivery review or a formally delegated specialist recheck — settles it. Organize the rework and request review when the reworked candidate is ready.", rec.Round, protocol.FormatFindings(rec.Findings)))
 	// Design-reset rotation: every member's next session starts clean — the
 	// Lead reorganizes from facts, and a worker or reviewer still active in
@@ -156,7 +165,7 @@ func (t *team) recordReset(ctx context.Context, op operation) error {
 	for _, m := range rotated {
 		_ = t.logf(ctx, m.id, m.role, "context_rotation", "", "design reset")
 	}
-	return t.logf(ctx, "lead", "lead", "decision", "", "reset: "+op.Summary)
+	return t.logf(ctx, "lead", "lead", "decision", "", "reset: "+out.Summary)
 }
 
 // resetStatus renders the design-reset standing for the Lead's prompt: the

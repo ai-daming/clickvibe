@@ -2,7 +2,6 @@ package team
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -365,10 +364,11 @@ func (t *team) noteConclusion(ctx context.Context, s reviewerSlot, rec protocol.
 
 // reviewerSession runs one invited reviewer's formal session: it keeps
 // calling the model until a formal decision arrives, then builds, persists
-// and tracks the record. The session judges the view frozen before the
-// sessions started — the invitation-time snapshot — so a reviewer never
-// sees a conclusion a co-member landed after the invitation. The gap check,
-// the record build (round number and finding-ID allocation), the persist and
+// and tracks the record inside the formal tool call (the acceptance
+// boundary). The session judges the view frozen before the sessions
+// started — the invitation-time snapshot — so a reviewer never sees a
+// conclusion a co-member landed after the invitation. The gap check, the
+// record build (round number and finding-ID allocation), the persist and
 // the tracker update run in one serial section across the parallel
 // sessions, so the round numbering, the Server's history and the finding
 // tracker stay exactly what was persisted — two reviewers can never claim
@@ -393,52 +393,25 @@ func (t *team) reviewerSession(ctx context.Context, m *member, brief, cand strin
 			// the run converts at its single wait exit.
 			return protocol.Review{}, false, fmt.Errorf("turn: %w", err)
 		}
-		if o.Action != "approve" && o.Action != "changes" && o.Action != "wait" {
+		switch o.Action {
+		case "approve", "changes", "wait":
+			// The formal conclusion's acceptance boundary is the tool call:
+			// build, Server-confirmed persistence and tracker update ran
+			// there under the serial section. This session only hands the
+			// confirmed record back, or ends without one after the gap was
+			// exposed; it never re-writes or recovers from process memory.
+			if o.recordGap != nil {
+				return protocol.Review{}, false, o.recordGap
+			}
+			if o.recordErr != nil {
+				return protocol.Review{}, false, nil
+			}
+			if o.recorded == nil {
+				return protocol.Review{}, false, fmt.Errorf("record %s: formal conclusion was not recorded", o.Action)
+			}
+			return *o.recorded, true, nil
+		default:
 			continue
 		}
-		// One serial section for every formal decision: a conclusion this
-		// claim made earlier that never reached the Server stays a gap, the
-		// round number and new finding IDs are allocated against the exact
-		// history that is about to hold this record, and the persist result
-		// decides whether the tracker moves. A later conclusion over an
-		// unwritten round could overwrite it or collide with the round that
-		// did land — neither may the run continue past.
-		t.recMu.Lock()
-		gap := t.reconcilePendingLocked(ctx)
-		var rec protocol.Review
-		var buildErr, persistErr error
-		var recovered bool
-		if !gap {
-			rec, buildErr = t.buildReviewRecord(m, o, cand, o.Action)
-			if buildErr == nil {
-				recovered, persistErr = t.persistRoundConfirmed(ctx, rec)
-				if persistErr == nil {
-					t.trackRound(rec)
-				} else {
-					t.markReviewGap(rec, persistErr)
-				}
-			}
-		}
-		t.recMu.Unlock()
-		switch {
-		case gap:
-			return protocol.Review{}, false, errors.New("an earlier conclusion of this claim could not be recorded; a later conclusion must not skip an unwritten round")
-		case buildErr != nil:
-			return protocol.Review{}, false, fmt.Errorf("record %s: %v", o.Action, buildErr)
-		case persistErr != nil:
-			switch {
-			case o.Action == "approve" && o.Object == "" && cand != "":
-				t.note("lead", fmt.Sprintf("Approval of %s (round %d, reviewer %s) could not be recorded: %s. It is not published and cannot be carried; the next claim reads the Server's review records and a fresh review decides.", short(cand), rec.Round, m.id, protocol.Diagnostic(persistErr.Error())))
-			case o.Action == "approve" && o.Object != "":
-				t.note("lead", fmt.Sprintf("Partial approval of %s (round %d, reviewer %s) could not be recorded for the next claim: %s", o.Object, rec.Round, m.id, protocol.Diagnostic(persistErr.Error())))
-			default:
-				t.note("lead", fmt.Sprintf("Review round %d (%s, reviewer %s) could not be recorded for the next claim: %s", rec.Round, o.Action, m.id, protocol.Diagnostic(persistErr.Error())))
-			}
-			return protocol.Review{}, false, nil
-		}
-		if recovered {
-			t.noteRecoveredRecord(ctx, rec)
-		}
-		return rec, true, nil
 	}
 }
