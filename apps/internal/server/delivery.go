@@ -15,18 +15,25 @@ import (
 // the reviewed commit and compare it to the actual branch before publishing.
 // Running project commands must not block heartbeats or other projects.
 func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	finishedAt := s.now()
 	l, err := s.currentLease(key, true)
 	if err != nil {
 		return err
 	}
 	j := l.Job
-	// The whole delivery is one project's business: it holds only the
-	// project lock, so a slow write never blocks other projects' claims,
-	// heartbeats or deliveries.
-	unlock := s.pl(j.Project.Name)
-	unlock.Lock()
-	defer unlock.Unlock()
+	// The whole delivery is one issue's business: it holds the issue's
+	// keyed write lock under the project compatibility gate plus the
+	// project merge guard, so a slow write never blocks other projects'
+	// claims, heartbeats or deliveries while legacy paths and the merge
+	// lane keep their mutual exclusion.
+	unlock, err := s.lockIssueMerge(ctx, j.Project.Name, j.Issue.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if _, err = s.current(key, true); err != nil {
 		return err
 	}

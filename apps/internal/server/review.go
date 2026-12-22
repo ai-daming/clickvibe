@@ -74,7 +74,7 @@ import (
 // a stale one that still holds a valid-looking claim — can rewrite what
 // earlier reviewers concluded or re-own another claim's round.
 func (s *Server) recordRound(ctx context.Context, key string, r p.Review) error {
-	j, unlock, err := s.locked(key)
+	j, unlock, err := s.locked(ctx, key)
 	if err != nil {
 		return err
 	}

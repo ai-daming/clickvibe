@@ -45,10 +45,6 @@ type lease struct {
 	// can never overwrite an already-bound member's role.
 	Bound map[string]string `json:"bound,omitempty"`
 }
-type projectLock struct {
-	sync.Mutex
-	enrollmentTime atomic.Pointer[time.Time] // immutable once published to readers
-}
 
 type Server struct {
 	runnerDiagnostics sync.Mutex
@@ -61,6 +57,7 @@ type Server struct {
 	// write of one project never blocks another project's claims,
 	// heartbeats or deliveries.
 	locks    map[string]*projectLock
+	keyLocks keyedLocks
 	cursorMu sync.Mutex
 	cursor   int
 	laneTurn bool // the last handed-out job was a queue verification
@@ -313,27 +310,34 @@ func (s *Server) currentLease(key string, renew bool) (lease, error) {
 	return *l, nil
 }
 
-// locked resolves the claim's job and holds its project's serialization
-// lock with the lease re-checked under that lock: a lease revoked or
-// expired while this goroutine waited for a busy project lock fails with
-// ErrStale instead of reading or writing with a dead claim. The lock order
-// is project lock, then leases — never the reverse. The returned unlock
-// releases the project lock and callers defer it on every path. Heartbeat
-// keeps renewing outside the project lock, and Finish keeps its own
-// renewing re-check, because delivery extends the live lease it confirms. Expired ticks take
-// the project lock before they can re-acquire.
-func (s *Server) locked(key string) (p.Job, func(), error) {
+// locked resolves the claim's job and holds its issue write lock (under
+// the project's shared compatibility gate) with the lease re-checked under
+// that lock: a lease revoked or expired while this goroutine waited for a
+// busy issue or legacy project lock fails with ErrStale instead of reading
+// or writing with a dead claim. The acquisition is context-cancellable, so
+// a cancelled wait never writes late. The lock order is keyed issue lock,
+// then shared project gate, then leases — never the reverse. The returned
+// unlock releases the issue lock and gate, and callers defer it on every
+// path. Heartbeat keeps renewing outside the lock, and Finish keeps its
+// own renewing re-check, because delivery extends the live lease it
+// confirms. Expired ticks take the legacy project lock before re-acquiring.
+func (s *Server) locked(ctx context.Context, key string) (p.Job, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return p.Job{}, nil, err
+	}
 	j, err := s.current(key, false)
 	if err != nil {
 		return p.Job{}, nil, err
 	}
-	unlock := s.pl(j.Project.Name)
-	unlock.Lock()
-	if _, err := s.current(key, false); err != nil {
-		unlock.Unlock()
+	unlock, err := s.lockIssue(ctx, j.Project.Name, j.Issue.ID)
+	if err != nil {
 		return p.Job{}, nil, err
 	}
-	return j, unlock.Unlock, nil
+	if _, err := s.current(key, false); err != nil {
+		unlock()
+		return p.Job{}, nil, err
+	}
+	return j, unlock, nil
 }
 
 // Caller holds mu. Announce the result only once the project decision
@@ -638,7 +642,7 @@ func (s *Server) admit(ctx context.Context, j p.Job) error {
 
 // The server owns the remote. A team can only refresh its own target.
 func (s *Server) base(ctx context.Context, key string) (string, error) {
-	j, unlock, err := s.locked(key)
+	j, unlock, err := s.locked(ctx, key)
 	if err != nil {
 		return "", err
 	}
@@ -719,9 +723,11 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if !ok {
 		return errors.New("unknown project")
 	}
-	unlock := s.pl(a.Project)
-	unlock.Lock()
-	defer unlock.Unlock()
+	unlock, e := s.lockIssueMerge(ctx, a.Project, a.Issue)
+	if e != nil {
+		return e
+	}
+	defer unlock()
 	i, e := s.hosts[pr.Name].Get(ctx, a.Issue)
 	if e != nil {
 		return e
@@ -737,7 +743,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		return e
 	}
 	defer s.progressOnSave(pr.Name, i, &d, d.revision)
-	if _, paged := s.hosts[pr.Name].(p.IssuePager); paged && historical(i, unlock.enrolledAt()) {
+	if _, paged := s.hosts[pr.Name].(p.IssuePager); paged && historical(i, s.pl(pr.Name).enrolledAt()) {
 		d.Prior = &priorIssue{ID: i.ID, CreatedAt: i.CreatedAt}
 	}
 	if a.ExpectedStatus != "" && a.ExpectedStatus != s.item(pr.Name, i, d).Status {
