@@ -31,7 +31,8 @@ type lease struct {
 	QuestionID string `json:",omitempty"`
 	Job        p.Job
 	Until      time.Time
-	Started    bool // The Lead has a worktree and can receive comments.
+	ClaimedAt  time.Time `json:"claimed_at,omitzero"` // Immutable across heartbeats and restarts.
+	Started    bool      // The Lead has a worktree and can receive comments.
 	// snapshot is the lease's current optional tick observation: memory
 	// only (unexported fields are never persisted), replaced wholesale
 	// by the next tick, gone when the lease expires or is released.
@@ -335,21 +336,26 @@ func (s *Server) ownedLease(name, id string) (string, lease) {
 	return "", lease{}
 }
 func (s *Server) current(key string, renew bool) (p.Job, error) {
+	l, err := s.currentLease(key, renew)
+	return l.Job, err
+}
+
+func (s *Server) currentLease(key string, renew bool) (lease, error) {
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	l := s.active[key]
 	if l == nil || !s.now().Before(l.Until) {
-		return p.Job{}, ErrStale
+		return lease{}, ErrStale
 	}
 	if renew {
 		n := *l
 		n.Until = s.now().Add(ttl)
 		if err := s.persist(&n); err != nil {
-			return p.Job{}, err
+			return lease{}, err
 		}
 		*l = n
 	}
-	return l.Job, nil
+	return *l, nil
 }
 
 // locked resolves the claim's job and holds its project's serialization
@@ -596,9 +602,7 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 		// the wait is due, and the receipt emission waits with it.
 		return
 	}
-	if waitSpent(d, s.now()) {
-		// The window is spent: the pass pauses before the due step could
-		// read or write past it.
+	if explicitWaitSpent(d, s.now()) {
 		if err := s.pauseWait(ctx, pr, i, d, d.Wait); err != nil {
 			*failures = errors.Join(*failures, err)
 		}
@@ -642,7 +646,8 @@ func (s *Server) admit(name string, j p.Job, id string) error {
 	// A fresh claim reactivates the issue: withdraw any archival end mark
 	// so the protected window stays closed behind the active work.
 	s.clearIssueEnd(name, id)
-	l := &lease{Job: j, Until: s.now().Add(ttl)}
+	now := s.now()
+	l := &lease{Job: j, ClaimedAt: now, Until: now.Add(ttl)}
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	// Archive routing outlives a lease. No historical record can
@@ -911,9 +916,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			d.Delivery.FeedbackDigest = p.FeedbackDigest(humanFeedback(cs))
 		}
 		if a.Action == "reply" && d.Hold == "" {
-			// An explicit human reply ends any model-service wait at once:
-			// the count still bounds the chain, so a fast reply loop cannot
-			// outrun the recovery window.
+			// An explicit human reply clears any model-service wait.
 			if d.Wait != nil {
 				d.Wait = nil
 				if err := d.save(ctx, pr, i.ID); err != nil {

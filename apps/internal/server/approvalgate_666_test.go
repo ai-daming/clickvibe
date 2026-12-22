@@ -66,6 +66,28 @@ func addFeedback(f *fixture, id, text string) {
 	f.comments[id] = append(f.comments[id], p.Comment{Role: "user", Text: text})
 }
 
+// Put a pending gate on its last scheduled poll for tests of paused candidates.
+func exhaustApprovalGate(t *testing.T, s *Server, j p.Job) {
+	t.Helper()
+	ctx, pr, id := t.Context(), j.Project, j.Issue.ID
+	d := readDecisionOr(t, ctx, pr, id)
+	if d.Wait == nil || !d.Wait.isCI() || !d.Wait.Approval || d.Delivery == nil || d.Delivery.Pending != "gate" {
+		t.Fatalf("expected a pending approval gate: %+v", d)
+	}
+	d.Wait.Count = maxCIWaitCount
+	if err := d.save(ctx, pr, id); err != nil {
+		t.Fatal(err)
+	}
+	advanceClock(t, s, d.Wait.Next.Sub(s.now())+time.Second)
+	if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
+		t.Fatal(err, job)
+	}
+	d = readDecisionOr(t, ctx, pr, id)
+	if d.Hold != "paused" || d.Wait == nil || d.Wait.Count != maxCIWaitCount+1 || d.Delivery == nil || d.Delivery.Pending != "gate" {
+		t.Fatalf("expected the exhausted gate to pause with its receipt: %+v", d)
+	}
+}
+
 // A manual candidate whose hosted CI is still running rests in the checks
 // wait, never at the approval hold: approving is refused, and the pass —
 // on the persisted backoff schedule, not on an extra poll — opens the
@@ -278,7 +300,7 @@ func TestQueueManualSynthesisAlsoWaitsForCIPass(t *testing.T) {
 	}
 }
 
-// A gate wait that exhausts its recovery window pauses with the gate
+// A gate wait that exhausts its polling budget pauses with the gate
 // marker intact, and the resume re-enters the gate — never straight into
 // the approval hold: while the CI is still pending the candidate waits on
 // a fresh schedule, and only a pass on that schedule opens the approval.
@@ -286,16 +308,22 @@ func TestApprovalGatePauseKeepsGateAndResumeReenters(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	h := gate(t, s, f)
+	h.pendingText = "GitHub 合并状态待定（mergeStateStatus=UNKNOWN）"
 	ctx := t.Context()
 	j, r := ready(t, s)
 	if err := s.Finish(ctx, j.Claim, r); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 6; i++ {
+	advanceClock(t, s, 73*time.Minute)
+	for n := 1; n <= maxCIWaitCount; n++ {
 		if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
 			t.Fatal(err, job)
 		}
-		advanceClock(t, s, 17*time.Minute)
+		d := readDecisionOr(t, ctx, pr, j.Issue.ID)
+		if d.Wait == nil || !d.Wait.isCI() || !d.Wait.Approval || d.Wait.Count != n+1 {
+			t.Fatalf("approval gate poll %d should count on the CI schedule: %+v", n, d.Wait)
+		}
+		advanceClock(t, s, waitBackoff(n+1, "checks")+time.Second)
 	}
 	d, _ := readDecision(ctx, pr, j.Issue.ID)
 	if d.Hold != "paused" || d.Delivery == nil || d.Delivery.Pending != "gate" || d.Wait == nil {
@@ -392,12 +420,7 @@ func TestApprovalGateResumePendingThenFailureEntersRepair(t *testing.T) {
 	if err := s.Finish(ctx, j.Claim, r); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 6; i++ {
-		if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
-			t.Fatal(err, job)
-		}
-		advanceClock(t, s, 17*time.Minute)
-	}
+	exhaustApprovalGate(t, s, j)
 	d, _ := readDecision(ctx, pr, j.Issue.ID)
 	if d.Hold != "paused" {
 		t.Fatalf("the exhausted gate wait pauses: %+v", d)
@@ -421,7 +444,7 @@ func TestApprovalGateResumePendingThenFailureEntersRepair(t *testing.T) {
 }
 
 // The classic-protection read ambiguity carries its desensitized,
-// actionable reason into the wait, the timeout pause and the resumed wait
+// actionable reason into the wait, the polling pause and the resumed wait
 // — never the generic merge-readiness text.
 func TestApprovalGateUnreadableProtectionReasonSurvivesPause(t *testing.T) {
 	t.Parallel()
@@ -438,15 +461,10 @@ func TestApprovalGateUnreadableProtectionReasonSurvivesPause(t *testing.T) {
 	if !strings.Contains(d.Detail, reason) || strings.Contains(d.Detail, "合并状态尚未就绪") {
 		t.Fatalf("the gate wait carries the actionable classic-protection reason: %q", d.Detail)
 	}
-	for i := 0; i < 6; i++ {
-		if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
-			t.Fatal(err, job)
-		}
-		advanceClock(t, s, 17*time.Minute)
-	}
+	exhaustApprovalGate(t, s, j)
 	d, _ = readDecision(ctx, pr, j.Issue.ID)
 	if d.Hold != "paused" || !strings.Contains(d.Detail, reason) || strings.Contains(d.Detail, "合并状态尚未就绪") {
-		t.Fatalf("the timeout pause keeps the actionable classic-protection reason: %q", d.Detail)
+		t.Fatalf("the polling pause keeps the actionable classic-protection reason: %q", d.Detail)
 	}
 	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "resume", Text: "已核对权限，继续"}); err != nil {
 		t.Fatal(err)
@@ -469,12 +487,7 @@ func TestApprovalGateResumeWithCIFailureEntersRepair(t *testing.T) {
 	if err := s.Finish(ctx, j.Claim, r); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 6; i++ {
-		if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
-			t.Fatal(err, job)
-		}
-		advanceClock(t, s, 17*time.Minute)
-	}
+	exhaustApprovalGate(t, s, j)
 	h.verdict = "failed"
 	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "resume", Text: "继续"}); err != nil {
 		t.Fatal(err)
@@ -503,12 +516,7 @@ func TestApprovalGateResumeStaleCandidatesNeverReachApproval(t *testing.T) {
 	if err := s.Finish(ctx, j.Claim, r); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 6; i++ {
-		if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
-			t.Fatal(err, job)
-		}
-		advanceClock(t, s, 17*time.Minute)
-	}
+	exhaustApprovalGate(t, s, j)
 	f.issues[0].Body = "changed requirement"
 	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "resume", Text: "继续"}); err != nil {
 		t.Fatal(err)
@@ -527,12 +535,7 @@ func TestApprovalGateResumeStaleCandidatesNeverReachApproval(t *testing.T) {
 	if err := s2.Finish(ctx, j2.Claim, r2); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 6; i++ {
-		if job, err := s2.Claim(ctx); err != nil || job.Claim != "" {
-			t.Fatal(err, job)
-		}
-		advanceClock(t, s2, 17*time.Minute)
-	}
+	exhaustApprovalGate(t, s2, j2)
 	h2.verdict = ""
 	advance(t, f2, pr2, "base0", "0")
 	if err := s2.Act(ctx, p.Action{Project: pr2.Name, Issue: j2.Issue.ID, Action: "resume", Text: "继续"}); err != nil {
@@ -555,12 +558,7 @@ func TestApprovalGatePauseSurvivesRestart(t *testing.T) {
 	if err := s.Finish(ctx, j.Claim, r); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 6; i++ {
-		if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
-			t.Fatal(err, job)
-		}
-		advanceClock(t, s, 17*time.Minute)
-	}
+	exhaustApprovalGate(t, s, j)
 	s2, err := New(root, []p.Project{pr}, map[string]p.Host{pr.Name: h}, true)
 	if err != nil {
 		t.Fatal(err)
@@ -736,10 +734,10 @@ func TestApprovalGateRecoveryRefusalRestsWithGateMarker(t *testing.T) {
 	}
 }
 
-// The timeout pauseWait is the other path into a paused gate: feedback that
+// Polling exhaustion is the other path into a paused gate: feedback that
 // arrives while it is paused invalidates the candidate on resume even when
 // the hosted CI would pass, exactly like an explicit human pause.
-func TestApprovalGateTimeoutPauseWithFeedbackInvalidates(t *testing.T) {
+func TestApprovalGatePollingPauseWithFeedbackInvalidates(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	h := gate(t, s, f)
@@ -748,12 +746,7 @@ func TestApprovalGateTimeoutPauseWithFeedbackInvalidates(t *testing.T) {
 	if err := s.Finish(ctx, j.Claim, r); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 6; i++ {
-		if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
-			t.Fatal(err, job)
-		}
-		advanceClock(t, s, 17*time.Minute)
-	}
+	exhaustApprovalGate(t, s, j)
 	d, _ := readDecision(ctx, pr, j.Issue.ID)
 	if d.Hold != "paused" || d.Delivery == nil || d.Delivery.Pending != "gate" || d.Wait == nil {
 		t.Fatalf("the exhausted gate wait pauses with the gate marker: %+v", d)
@@ -765,7 +758,7 @@ func TestApprovalGateTimeoutPauseWithFeedbackInvalidates(t *testing.T) {
 	}
 	d, _ = readDecision(ctx, pr, j.Issue.ID)
 	if d.Hold == "approval" || d.Delivery != nil || d.Handoff == nil || d.Handoff.Reason != commentArrived || f.merges != 0 {
-		t.Fatalf("feedback during the timeout pause invalidates the candidate on resume: %+v", d)
+		t.Fatalf("feedback during the automatic pause invalidates the candidate on resume: %+v", d)
 	}
 }
 

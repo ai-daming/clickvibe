@@ -6,7 +6,7 @@ package server
 // decision record persists across restarts. While it runs the claim is
 // released and the lane order kept, the reason, count and next retry are
 // queryable without manufacturing a human to-do, and exhaustion of the
-// recovery window pauses the issue for a human while leaving a clean
+// retry budget pauses the issue for a human while leaving a clean
 // resume. A transient read failure must never read as a merge that was
 // already called.
 
@@ -177,7 +177,7 @@ func TestHostedChecksBackOffBetweenDrives(t *testing.T) {
 // The model-service auto-wait result: the claim is released, the reason,
 // count and next retry are queryable without a human to-do, the backoff
 // survives a restart, the due claim re-runs the issue, and repeated
-// failures beyond the recovery window pause it for a human while a resume
+// failures beyond the retry budget pause it for a human while a resume
 // keeps working.
 func TestModelWaitHoldsAndResumes(t *testing.T) {
 	t.Parallel()
@@ -207,18 +207,12 @@ func TestModelWaitHoldsAndResumes(t *testing.T) {
 	if err != nil || j2.Claim == "" || j2.Issue.ID != j.Issue.ID {
 		t.Fatalf("the due claim re-runs the issue: %+v %v", j2, err)
 	}
-	// The count persists across claims and restarts: after the recovery
-	// window the issue pauses for a human instead of looping. Each round
+	// The count persists across claims and restarts: after the retry
+	// budget is exhausted the issue pauses for a human. Each round
 	// advances the clock past the previous claim's lease and to the next
 	// retry due time.
 	for i := 2; i <= 7; i++ {
 		delay := waitBackoff(i, "model")
-		// The simulated retry rhythm stays inside the recovery window so
-		// the count bound — not the wall clock — is what pauses the chain
-		// on the seventh model round.
-		if delay > 17*time.Minute {
-			delay = 17 * time.Minute
-		}
 		if delay < ttl+2*time.Second {
 			delay = ttl + 2*time.Second
 		}
@@ -242,7 +236,7 @@ func TestModelWaitHoldsAndResumes(t *testing.T) {
 			}
 		} else {
 			if d.Hold != "paused" {
-				t.Fatalf("beyond the recovery window the issue pauses: %+v", d)
+				t.Fatalf("beyond the retry budget the issue pauses: %+v", d)
 			}
 			if !strings.Contains(d.Detail, "人工") {
 				t.Fatalf("the pause names the human decision: %q", d.Detail)
@@ -335,8 +329,8 @@ func TestRecoverReadTransientWaits(t *testing.T) {
 		t.Fatalf("the recovery read ran on the pass: %d", fl.lookups)
 	}
 	d, _ := readDecision(ctx, pr, j.Issue.ID)
-	if d.Wait == nil || d.Wait.Count != 2 || !s.now().Before(d.Wait.Next) {
-		t.Fatalf("the lost recovery read armed the backoff: %+v", d.Wait)
+	if d.Wait == nil || !d.Wait.Fault || d.Wait.Count != 1 || d.Wait.CIPolls != 1 || !s.now().Before(d.Wait.Next) {
+		t.Fatalf("the first recovery read fault armed its own backoff and kept the CI poll count: %+v", d.Wait)
 	}
 	if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
 		t.Fatal(err, job)
@@ -368,10 +362,10 @@ func (l *flakyLookup) Lookup(ctx context.Context, id, br string) (p.PR, error) {
 	return l.gated.Lookup(ctx, id, br)
 }
 
-// Hosted CI pending beyond the recovery window pauses for a human,
+// Hosted CI still pending after all scheduled polls pauses for a human,
 // releases the lane position, and the resume re-drives the delivery chain
 // from the recorded receipt — no blind rewrite.
-func TestChecksWaitWindowPausesForHuman(t *testing.T) {
+func TestChecksWaitExhaustionReleasesLaneAndCanResume(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	cg := &countingGated{gated: &gated{fixture: f, state: "pending"}}
@@ -381,14 +375,14 @@ func TestChecksWaitWindowPausesForHuman(t *testing.T) {
 	if err := s.Finish(ctx, j.Claim, r); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 6; i++ {
+	for n := 1; n <= maxCIWaitCount; n++ {
+		advanceClock(t, s, waitBackoff(n, "checks")+time.Second)
 		if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
 			t.Fatal(err, job)
 		}
-		advanceClock(t, s, 17*time.Minute)
 	}
 	d, _ := readDecision(ctx, pr, j.Issue.ID)
-	if d.Hold != "paused" || d.Lane != nil {
+	if d.Hold != "paused" || d.Lane != nil || cg.drives != maxCIWaitCount+1 {
 		t.Fatalf("the exhausted wait paused the issue and released the lane: %+v", d)
 	}
 	if d.Delivery == nil || d.Delivery.PR.ID == "" {

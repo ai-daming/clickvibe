@@ -182,16 +182,23 @@ func TestBoardReadIdentityBindingSurvivesServerRestart(t *testing.T) {
 	}
 }
 
+func longBoardReadPath(t *testing.T) string {
+	t.Helper()
+	// Exceed the 400-character diagnostic budget while leaving room for
+	// server-generated suffixes under Darwin's 1024-byte path limit.
+	long := t.TempDir()
+	for range 7 {
+		long = filepath.Join(long, strings.Repeat("segment", 9))
+	}
+	return long
+}
+
 // TestSafeStripsFileSystemPaths asserts the actual redaction contract on
 // real filesystem errors carrying long managed paths: the path fields are
 // gone, the operation and the underlying cause stay, and the result stays
 // bounded.
 func TestSafeStripsFileSystemPaths(t *testing.T) {
-	base := t.TempDir()
-	long := base
-	for range 30 {
-		long = filepath.Join(long, strings.Repeat("segment", 9))
-	}
+	long := longBoardReadPath(t)
 	if err := os.MkdirAll(filepath.Dir(long), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -234,10 +241,7 @@ func TestSafeStripsFileSystemPaths(t *testing.T) {
 // the failure is observable and single-line, and neither the root path
 // nor its segments appear in it.
 func TestBoardReadArchiveFailureLogStripsPaths(t *testing.T) {
-	long := t.TempDir()
-	for range 30 {
-		long = filepath.Join(long, strings.Repeat("segment", 9))
-	}
+	long := longBoardReadPath(t)
 	if err := os.MkdirAll(long, 0700); err != nil {
 		t.Fatal(err)
 	}
