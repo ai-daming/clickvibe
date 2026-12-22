@@ -56,6 +56,12 @@ type fakeFeishu struct {
 	// histBase anchors the fake create times; history entries were appended
 	// in chronological order, so their slice index fixes each timestamp.
 	histBase time.Time
+	// Media endpoints for #558: downloadable resources keyed "msgID/key"
+	// and the uploads the client performed.
+	media       map[string]fsMediaFile
+	failMedia   map[string]bool // keys that answer HTTP 500
+	uploads     []fsUploadRec
+	mediaNoAuth bool // reject resource downloads without a bearer token
 }
 
 // fsHistItem is one top-level message as served by the fake history API.
@@ -75,8 +81,23 @@ type fsRootReq struct {
 	text string
 }
 
+// fsMediaFile is one downloadable resource served by the fake.
+type fsMediaFile struct {
+	name        string
+	contentType string
+	data        []byte
+}
+
+// fsUploadRec is one upload the client performed against the fake.
+type fsUploadRec struct {
+	kind string // image | file
+	name string
+	data []byte
+}
+
 func newFakeFeishu(secret string) *fakeFeishu {
-	return &fakeFeishu{replies: make(chan fsReplyReq, 32), roots: make(chan fsRootReq, 32), reacts: make(chan string, 32), secret: secret, histBase: time.Now().Add(-89 * time.Minute)}
+	return &fakeFeishu{replies: make(chan fsReplyReq, 32), roots: make(chan fsRootReq, 32), reacts: make(chan string, 32), secret: secret,
+		histBase: time.Now().Add(-89 * time.Minute), media: map[string]fsMediaFile{}, failMedia: map[string]bool{}}
 }
 
 func (f *fakeFeishu) server(t *testing.T) *httptest.Server {
@@ -330,6 +351,28 @@ func (f *fakeFeishu) server(t *testing.T) *httptest.Server {
 			return
 		}
 		fmt.Fprint(w, `{"code":0,"data":{"message_id":"om_reply"}}`)
+	})
+	mux.HandleFunc("POST /open-apis/im/v1/images", f.handleUpload("image", "image_key", t))
+	mux.HandleFunc("POST /open-apis/im/v1/files", f.handleUpload("file", "file_key", t))
+	mux.HandleFunc("GET /open-apis/im/v1/messages/{messageID}/resources/{key}", func(w http.ResponseWriter, r *http.Request) {
+		if f.mediaNoAuth && r.Header.Get("Authorization") == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		msgID, key := r.PathValue("messageID"), r.PathValue("key")
+		f.mu.Lock()
+		fail := f.failMedia[key]
+		mf, ok := f.media[msgID+"/"+key]
+		f.mu.Unlock()
+		if fail || !ok {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprint(w, `{"code":230001,"msg":"internal error from fake feishu media"}`)
+			return
+		}
+		w.Header().Set("Content-Type", mf.contentType)
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", mf.name))
+		_, _ = w.Write(mf.data)
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
@@ -973,4 +1016,62 @@ func TestFsDraftSegmentsUnit(t *testing.T) {
 	if !strings.Contains(segs[len(segs)-1], "可以继续讨论") {
 		t.Fatalf("last segment must carry the confirm hint: %q", segs[len(segs)-1])
 	}
+}
+
+// addMedia registers one downloadable resource for message msgID under key.
+func (f *fakeFeishu) addMedia(msgID, key, name, contentType string, data []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.media[msgID+"/"+key] = fsMediaFile{name: name, contentType: contentType, data: data}
+}
+
+// failMediaKey makes the resource download for key answer HTTP 500.
+func (f *fakeFeishu) setFailMedia(key string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failMedia[key] = true
+}
+
+// handleUpload answers one im/v1/images or im/v1/files upload.
+func (f *fakeFeishu) handleUpload(kind, keyField string, t *testing.T) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(32 << 20); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		field := "image"
+		if kind == "file" {
+			field = "file"
+		}
+		file, header, err := r.FormFile(field)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		defer file.Close()
+		data, err := io.ReadAll(io.LimitReader(file, fsMediaMaxBytes+1))
+		if err != nil || len(data) > fsMediaMaxBytes {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		f.mu.Lock()
+		key := fmt.Sprintf("upk_%d", len(f.uploads)+1)
+		f.uploads = append(f.uploads, fsUploadRec{kind: kind, name: header.Filename, data: data})
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"code":0,"data":{%q:%q}}`, keyField, key)
+	}
+}
+
+// uploadedCount reports how many uploads named name the client performed.
+func (f *fakeFeishu) uploadedCount(name string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, u := range f.uploads {
+		if u.name == name {
+			n++
+		}
+	}
+	return n
 }
