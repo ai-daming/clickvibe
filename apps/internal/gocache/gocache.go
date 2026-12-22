@@ -18,6 +18,8 @@ import (
 	"io"
 	"io/fs"
 	"os"
+
+	"golang.org/x/sys/unix"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -33,6 +35,14 @@ const Marker = "clickvibe-go-build.marker"
 
 // markerContent is the exact, only accepted marker payload.
 const markerContent = "clickvibe managed go build cache\n"
+
+// errHardLinkedMarker marks the link-count anomaly on an ownership
+// marker: a singly linked regular file is required, so a marker sharing
+// its inode with anything else is refused — however exact its content
+// and however staging-shaped the extra link. Only the fallback link
+// publication on platforms without a no-replace rename can expose the
+// state transiently, and only while a peer publisher is mid-flight.
+var errHardLinkedMarker = errors.New("hard-linked ownership marker")
 
 // LeaseName is the lock file shared between team leases and the trim.
 const LeaseName = "lease.lock"
@@ -212,7 +222,7 @@ func ownedMarker(root *os.Root, path string) error {
 		return fmt.Errorf("go build cache %s holds a non-regular ownership marker", path)
 	}
 	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Nlink != 1 {
-		return fmt.Errorf("go build cache %s holds a hard-linked ownership marker", path)
+		return fmt.Errorf("go build cache %s holds a %w", path, errHardLinkedMarker)
 	}
 	b, err := io.ReadAll(io.LimitReader(f, int64(len(markerContent))+1))
 	if err != nil {
@@ -301,31 +311,48 @@ const markerTempPrefix = Marker + ".publish-"
 // existing entry. The exact content is written to a staging file that only
 // this publisher created (O_CREAT|O_EXCL, so a pre-existing staging name —
 // a symlink, a hard link, anything — is refused, never followed or
-// truncated), and the staging file is then linked onto Marker. Link
-// refuses to replace any existing entry (EEXIST), so a marker installed by
-// a peer — or by anything else — between validation and publication is
-// preserved, never clobbered. On EEXIST the existing marker is verified:
-// this installation's own marker (a racing publisher's) is success,
-// anything else is the foreign-marker failure. The verification tolerates
-// the momentary extra link a concurrent publisher leaves between its link
-// and its staging removal; anything persisting past a short grace period
-// is a real anomaly and is refused. The staging file is always removed
-// again, which drops the published marker back to a single link before
-// Ensure returns.
+// truncated). Where the platform has an atomic no-replace move (Linux
+// renameat2 RENAME_NOREPLACE, macOS renamex_np RENAME_EXCL) the staging
+// file is moved onto Marker with it: the marker appears fully formed with
+// exactly one link or not at all, so no interleaving can expose an empty,
+// partial or two-linked marker, and an interrupted publisher leaves at
+// most a harmless staging file. Elsewhere the staging file is linked onto
+// Marker, which also refuses to replace any existing entry; the momentary
+// two-link state that path can expose is handled by the adoption grace in
+// publishMarkerWith. On EEXIST the existing marker is
+// verified: this installation's own marker (a racing publisher's) is
+// success, anything else is the foreign-marker failure. The verification
+// tolerates the momentary extra link a concurrent link-path publisher
+// leaves between its link and its staging removal; anything persisting
+// past a short grace period is a real anomaly and is refused. The staging
+// file is always removed again; on the rename path it is already gone by
+// then.
 func publishMarker(root *os.Root, path string) error {
-	// The production publication never injects a link seam: every link goes
-	// through the same os.Root that validated the cache path.
+	if noReplaceSupported {
+		// The production publication never injects a seam: the no-replace
+		// move and the staging removal both go through the cache root that
+		// validated the path, and the move itself is anchored to the
+		// directory descriptor opened with O_NOFOLLOW.
+		return publishMarkerWith(root, path, func(staging, marker string) error {
+			dirfd, err := openCacheDir(path)
+			if err != nil {
+				return fmt.Errorf("mark go build cache %s: %w", path, err)
+			}
+			defer unix.Close(dirfd)
+			return renameNoReplace(dirfd, staging, marker)
+		})
+	}
 	return publishMarkerWith(root, path, root.Link)
 }
 
-func publishMarkerWith(root *os.Root, path string, link func(oldname, newname string) error) error {
+func publishMarkerWith(root *os.Root, path string, install func(oldname, newname string) error) error {
 	staging, err := stageMarkerContent(root, path)
 	if err != nil {
 		return err
 	}
-	defer root.Remove(staging) // drops the published marker back to one link
+	defer root.Remove(staging) // on the link path this drops the marker back to one link
 	for attempt := 0; ; attempt++ {
-		err := link(staging, Marker)
+		err := install(staging, Marker)
 		if err == nil {
 			return nil
 		}
@@ -383,7 +410,7 @@ func verifyMarkerForAdoption(root *os.Root, path string) error {
 	var last error
 	for i := 0; i < 25; i++ {
 		last = ownedMarker(root, path)
-		if last == nil || !strings.Contains(last.Error(), "hard-linked ownership marker") {
+		if last == nil || !errors.Is(last, errHardLinkedMarker) {
 			return last
 		}
 		time.Sleep(5 * time.Millisecond)

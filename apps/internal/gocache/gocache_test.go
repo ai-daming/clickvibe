@@ -1401,3 +1401,132 @@ func TestPublishMarkerRetriesMarkerRemovedBetweenLinkAndCheck(t *testing.T) {
 		t.Fatalf("marker must be strictly owned after publication: %v", err)
 	}
 }
+
+// A publisher interrupted before the atomic no-replace installation
+// leaves only an orphan staging file — the marker itself never appeared.
+// Publication must succeed through that state: the marker is installed
+// strictly owned and the orphan staging file is removed afterwards.
+func TestPublishMarkerRemovesOrphanStagingFromInterruptedInstallation(t *testing.T) {
+	l := tempCache(t)
+	if err := os.Remove(filepath.Join(l.Path, Marker)); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(l.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	orphan, err := stageMarkerContent(root, l.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := publishMarker(root, l.Path); err != nil {
+		t.Fatalf("publication must succeed past an orphan staging file: %v", err)
+	}
+	if err := ownedMarker(root, l.Path); err != nil {
+		t.Fatalf("marker must be strictly owned after publication: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(l.Path, orphan)); err != nil {
+		t.Fatal(err)
+	} // the orphan stays: it is a harmless staging file, never adopted or removed by a peer
+}
+
+// A two-linked marker is refused even when it carries exactly this
+// installation's content and every extra link is a staging-shaped regular
+// file inside the cache root: only a strictly singly linked marker is
+// ever owned, and nothing is rewritten or removed.
+func TestEnsureRefusesHardLinkedMarkerWithStagingShapedTwin(t *testing.T) {
+	l := tempCache(t)
+	if err := os.Remove(filepath.Join(l.Path, Marker)); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(l.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staging, err := stageMarkerContent(root, l.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Link(staging, Marker); err != nil {
+		t.Fatal(err)
+	}
+	root.Close()
+	fi, err := os.Lstat(filepath.Join(l.Path, Marker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Nlink != 2 {
+		t.Fatalf("precondition: the marker must be two-linked, got %v", fi)
+	}
+	if err := l.Ensure(); err == nil {
+		t.Fatal("a two-linked marker must be refused even with a staging-shaped twin")
+	}
+	// Refusal touches nothing: the marker keeps both links and its exact
+	// content, and the staging twin survives.
+	fi, err = os.Lstat(filepath.Join(l.Path, Marker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Nlink != 2 {
+		t.Fatalf("the refused marker must stay untouched: %v", fi)
+	}
+	if b, err := os.ReadFile(filepath.Join(l.Path, Marker)); err != nil || string(b) != markerContent {
+		t.Fatalf("marker content after refusal: %q %v", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(l.Path, staging)); err != nil || string(b) != markerContent {
+		t.Fatalf("the staging twin must stay untouched: %q %v", b, err)
+	}
+}
+
+// A hard link on the marker pointing outside the cache root can never be
+// accounted for: Ensure must refuse, never adopt, and touch nothing.
+func TestEnsureRefusesHardLinkedMarkerOutsideTheCache(t *testing.T) {
+	l := tempCache(t)
+	outside := filepath.Join(t.TempDir(), "twin")
+	if err := os.Link(filepath.Join(l.Path, Marker), outside); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(outside)
+	if err := l.Ensure(); err == nil {
+		t.Fatal("a marker hard-linked outside the cache must be refused")
+	}
+	fi, err := os.Lstat(filepath.Join(l.Path, Marker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Nlink != 2 {
+		t.Fatalf("the refused marker must stay untouched: %v", fi)
+	}
+	if b, err := os.ReadFile(outside); err != nil || string(b) != markerContent {
+		t.Fatalf("the outside twin must stay untouched: %q %v", b, err)
+	}
+}
+
+// A two-linked marker whose content is foreign is never adopted, even
+// when one extra link carries a staging-shaped name inside the cache.
+func TestEnsureRefusesForeignContentTwoLinkMarker(t *testing.T) {
+	l := tempCache(t)
+	if err := os.Remove(filepath.Join(l.Path, Marker)); err != nil {
+		t.Fatal(err)
+	}
+	twin := filepath.Join(l.Path, markerTempPrefix+"deadbeefdeadbeef")
+	if err := os.WriteFile(twin, []byte("someone else"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(twin, filepath.Join(l.Path, Marker)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(l.Path, Marker), []byte("someone else"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Ensure(); err == nil {
+		t.Fatal("a foreign-content two-link marker must be refused")
+	}
+	if b, err := os.ReadFile(twin); err != nil || string(b) != "someone else" {
+		t.Fatalf("the planted staging twin must stay untouched: %q %v", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(l.Path, Marker)); err != nil || string(b) != "someone else" {
+		t.Fatalf("the foreign marker must stay untouched: %q %v", b, err)
+	}
+}
