@@ -92,7 +92,10 @@ func (it Item) description() string {
 			// Every other status keeps its cause verbatim — a genuine
 			// human to-do never loses its reason.
 			if it.Status == "blocked" && it.WaitKind != "" {
-				detail = waitCause(detail)
+				// A current clock-free checks wait renders the schedule from
+				// the structured WaitNext inside its heading; legacy heads
+				// and other wait kinds keep their stored head verbatim.
+				detail = waitLineWithNext(detail, it.WaitKind, it.WaitNext)
 			}
 			msg += "\n" + detail
 		}

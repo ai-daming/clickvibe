@@ -62,16 +62,30 @@ func TestPendingCILineIsChineseWithoutInternalWording(t *testing.T) {
 	if strings.Contains(d.Wait.Reason, "not reported") || strings.Contains(d.Wait.Reason, "github verify") {
 		t.Fatalf("the internal English verdict never becomes the user reason: %q", d.Wait.Reason)
 	}
+	if !strings.Contains(d.Detail, "已查询 1 次") || strings.Contains(d.Detail, "将于") || strings.Contains(d.Detail, "+08:00") {
+		t.Fatalf("the persisted diagnostic stays clock-free with the query count: %q", d.Detail)
+	}
 	it, err := s.Item(ctx, pr.Name, j.Issue.ID)
 	if err != nil || it.Status != "blocked" || it.WaitKind != "checks" {
 		t.Fatalf("the wait reads as a checks wait: %+v %v", it, err)
+	}
+	if it.WaitNext == nil || !strings.Contains(it.Detail, "已查询 1 次") || strings.Contains(it.Detail, "将于") || strings.Contains(it.Detail, "+08:00") {
+		t.Fatalf("the task-detail item keeps the clock-free detail plus structured WaitNext: %+v", it)
 	}
 	reply := it.Reply()
 	if strings.Contains(reply, "not reported") || strings.Contains(reply, "github verify") {
 		t.Fatalf("the raw English internal string never reaches the user: %q", reply)
 	}
-	if !strings.Contains(reply, "“apps”") || !strings.Contains(reply, "自动复检") {
-		t.Fatalf("the user line names the owed check and the next check time: %q", reply)
+	if !strings.Contains(reply, "“apps”") || !strings.Contains(reply, "（已查询 1 次，将于 ") || !strings.Contains(reply, "自动查询状态）：") {
+		t.Fatalf("the user line names the owed check and the next status query: %q", reply)
+	}
+	// The requested notice keeps the schedule inside the heading; no second
+	// sentence repeats it.
+	if strings.Contains(reply, "\n将于 ") {
+		t.Fatalf("the schedule renders inside the heading, not as a second sentence: %q", reply)
+	}
+	if strings.Contains(reply, "复检") {
+		t.Fatalf("a normal CI wait no longer reads as a re-run: %q", reply)
 	}
 	if n := strings.Count(reply, "正在等待 CI 检查完成"); n != 1 {
 		t.Fatalf("the wait sentence appears exactly once: %d in %q", n, reply)
@@ -104,6 +118,12 @@ func TestFinishAnnounceOfWaitingItemHasNoEndPrefix(t *testing.T) {
 		}
 		if !strings.Contains(got.Text, "等待 CI") {
 			t.Fatalf("the handoff names the wait: %q", got.Text)
+		}
+		if !strings.Contains(got.Text, "（已查询 1 次，将于 ") || !strings.Contains(got.Text, " 自动查询状态）：必需检查 “apps” 尚未上报或仍在运行") {
+			t.Fatalf("the handoff embeds the next status query in the heading: %q", got.Text)
+		}
+		if strings.Contains(got.Text, "复检") || strings.Contains(got.Text, "\n将于 ") {
+			t.Fatalf("the handoff keeps one schedule sentence and never reads as a re-run: %q", got.Text)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("the release announcement never arrived")

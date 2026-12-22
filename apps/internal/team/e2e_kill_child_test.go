@@ -85,8 +85,8 @@ func TestE2EJournalChild(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		// The production default: no WithLaunchJournal option, the durable
-		// journal (and its crash recovery) attaches itself.
+		// The production default: no journal option, the durable journal
+		// (and its crash recovery) attaches itself.
 		_, _ = Run(context.Background(), j, models, claim, sink)
 	}()
 	select {

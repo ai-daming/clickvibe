@@ -133,9 +133,9 @@ func tailWithin(s string, budget int) string {
 func waitLine(w *extWait) string {
 	head := "外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 " + strconv.Itoa(w.Count) + " 次）："
 	if w.isCI() {
-		head = "正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 " + strconv.Itoa(w.Count) + " 次复检）："
+		head = "正在等待 CI 检查完成，通过后自动合入，无需人工介入（已查询 " + strconv.Itoa(w.Count) + " 次）："
 		if w.Approval {
-			head = "正在等待 CI 检查完成，通过后将进入人工审批，无需人工介入（第 " + strconv.Itoa(w.Count) + " 次复检）："
+			head = "正在等待 CI 检查完成，通过后将进入人工审批，无需人工介入（已查询 " + strconv.Itoa(w.Count) + " 次）："
 		}
 	}
 	// The cause the user reads is the short Chinese summary when the stored

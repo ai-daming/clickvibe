@@ -90,10 +90,10 @@ func TestExternalFaultOnChecksStageRendersFaultNotCIWait(t *testing.T) {
 		t.Fatalf("the faulted wait still reads as an automatic wait: %+v %v", it, err)
 	}
 	reply = it.Reply()
-	if !strings.Contains(reply, "无需人工介入") || !strings.Contains(reply, "自动复检") || !strings.Contains(reply, "将于") {
+	if !strings.Contains(reply, "无需人工介入") || !strings.Contains(reply, "正在自动退避重试") || !strings.Contains(reply, "将于") {
 		t.Fatalf("the external fault names the automatic retry and its display-zone moment: %q", reply)
 	}
-	if strings.Contains(reply, "正在等待 CI 检查完成") || strings.Contains(reply, "自动合入") {
+	if strings.Contains(reply, "正在等待 CI 检查完成") || strings.Contains(reply, "自动合入") || strings.Contains(reply, "复检") {
 		t.Fatalf("a lost external read never masquerades as a healthy CI wait: %q", reply)
 	}
 	// The next due pass re-drives the gate and CI is pending again: the
@@ -155,8 +155,8 @@ func TestWaitLineDistinguishesFaultedChecksWait(t *testing.T) {
 	ci := fault
 	ci.Fault = false
 	line = waitLine(&ci)
-	if !strings.Contains(line, "正在等待 CI 检查完成") || strings.Contains(line, "外部服务暂时不可用") {
-		t.Fatalf("a genuine checks wait shows the CI wording: %q", line)
+	if !strings.Contains(line, "正在等待 CI 检查完成") || !strings.Contains(line, "已查询 1 次") || strings.Contains(line, "外部服务暂时不可用") || strings.Contains(line, "复检") {
+		t.Fatalf("a genuine checks wait shows the query wording: %q", line)
 	}
 	// A record persisted before the fault field existed carries no fault
 	// mark — the zero value above — and keeps the CI wording, so stored
