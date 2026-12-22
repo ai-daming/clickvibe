@@ -1000,16 +1000,30 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			}
 			return s.refuseEffect(a, "approve the current candidate or provide feedback", candidateEffect(cur))
 		}
+		// Before the decision's own comment joins the thread, a paused
+		// pre-approval CI gate judges the transcript as the human left it
+		// against what the round had actually read: feedback that arrived
+		// while paused invalidates the candidate here — its original digest
+		// stands untouched — instead of being absorbed by the decision.
+		gateStale := false
+		if a.Action == "resume" && d.Hold == "paused" && d.Delivery != nil && d.Delivery.Pending == "gate" && d.Delivery.FeedbackDigest != "" {
+			cs, cErr := teamComments(ctx, s.hosts[pr.Name], i.ID, d)
+			if cErr != nil {
+				return s.auditFailure(a, cErr, "读取评论核对候选反馈基线失败；未变更交付状态")
+			}
+			gateStale = p.FeedbackDigest(humanFeedback(cs)) != d.Delivery.FeedbackDigest
+		}
 		if a.Text != "" {
 			if err := s.postComment(ctx, pr.Name, i.ID, p.Comment{Role: "user", Text: a.Text, RequestID: a.RequestID}); err != nil {
 				return s.auditFailure(a, err, "评论写入结果未确认；先核对评论实际状态，勿重复写入")
 			}
 		}
-		if d.Delivery != nil {
+		if d.Delivery != nil && !gateStale {
 			// The human's own decision re-certifies the round's read state:
 			// the delivery compares later feedback against what the human
 			// just acted on, never against a transcript their decision
-			// superseded.
+			// superseded. For a resumed gate the resume itself joins the
+			// baseline the gate's freshness check re-verifies.
 			cs, cErr := teamComments(ctx, s.hosts[pr.Name], i.ID, d)
 			if cErr != nil {
 				return s.auditFailure(a, cErr, "读取评论核对阅读状态失败；未变更交付状态")
@@ -1028,7 +1042,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			}
 			return s.auditAction(a, "accepted", "", "补充要求已记录；答复已投递")
 		}
-		if a.Action == "resume" && d.Hold == "paused" && d.Delivery != nil && !d.Delivery.PR.Merged && d.Delivery.Policy == policy(pr) &&
+		if !gateStale && a.Action == "resume" && d.Hold == "paused" && d.Delivery != nil && !d.Delivery.PR.Merged && d.Delivery.Policy == policy(pr) &&
 			d.Delivery.Review.Digest == digest(i) {
 			// Only the exact version its review judged resumes into approval;
 			// a changed issue falls through and the round is withdrawn below
@@ -1068,7 +1082,11 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		// claim before the delivery record goes away. A lane position goes
 		// with it, and the human decision clears the queue failures and the
 		// CI-fix count.
-		keepRound(&d, "人工在对话中提出了新的要求，上一轮交付已退回。")
+		reason := "人工在对话中提出了新的要求，上一轮交付已退回。"
+		if gateStale {
+			reason = commentArrived
+		}
+		keepRound(&d, reason)
 		d.Hold = ""
 		d.Detail = ""
 		d.Delivery = nil

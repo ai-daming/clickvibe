@@ -646,15 +646,8 @@ func (s *Server) approvalGate(ctx context.Context, pr p.Project, i p.Issue, d *d
 	if !errors.As(err, &ci) {
 		// A deterministic, untyped read refusal — an auth rejection, a gone
 		// record — surfaces with its real cause instead of masquerading as
-		// a CI verdict. No write is in flight: the candidate rests for the
-		// human instead of an automatic re-read.
-		laneClear(d)
-		d.Hold = "needs_input"
-		d.Detail = "checks: " + Safe(err)
-		if e := d.save(ctx, pr, i.ID); e != nil {
-			return errors.Join(e, err)
-		}
-		return err
+		// a CI verdict.
+		return s.restGateRead(ctx, pr, i, d, err)
 	}
 	if ci.CIState() == "pending" {
 		x.Pending = "gate"
@@ -678,6 +671,26 @@ func (s *Server) approvalGate(ctx context.Context, pr p.Project, i p.Issue, d *d
 	return s.returnCIFailed(ctx, pr, i, d, diag, Safe(err))
 }
 
+// restGateRead rests a pre-approval candidate after a deterministic read
+// refusal of the gate's own checks. No write is in flight: the candidate
+// keeps the gate marker so a pause/resume re-enters the gate instead of
+// opening an approval a verdict never confirmed, and the stale automatic
+// wait goes with the refusal so the rest is visible and no old schedule
+// keeps driving reads.
+func (s *Server) restGateRead(ctx context.Context, pr p.Project, i p.Issue, d *decision, err error) error {
+	if x := d.Delivery; x != nil {
+		x.Pending = "gate"
+	}
+	laneClear(d)
+	d.Wait = nil
+	d.Hold = "needs_input"
+	d.Detail = "checks: " + Safe(err)
+	if e := d.save(ctx, pr, i.ID); e != nil {
+		return errors.Join(e, err)
+	}
+	return err
+}
+
 // gateFresh re-verifies, on a resumed gate pass, the facts the fresh
 // delivery proved at Finish: the issue version, unread human feedback and
 // the target branch. A candidate whose basis moved while the checks ran
@@ -695,7 +708,7 @@ func (s *Server) gateFresh(ctx context.Context, pr p.Project, i p.Issue, d *deci
 		if p.IsTransient(e) {
 			return s.armWait(ctx, pr, i, d, "checks", Safe(e), proofUnknown)
 		}
-		return e
+		return s.restGateRead(ctx, pr, i, d, e)
 	}
 	if digest(fresh) != x.Review.Digest {
 		d.Wait = nil
@@ -706,7 +719,7 @@ func (s *Server) gateFresh(ctx context.Context, pr p.Project, i p.Issue, d *deci
 		if p.IsTransient(err) {
 			return s.armWait(ctx, pr, i, d, "checks", Safe(err), proofUnknown)
 		}
-		return err
+		return s.restGateRead(ctx, pr, i, d, err)
 	}
 	if x.FeedbackDigest != "" && p.FeedbackDigest(humanFeedback(comments)) != x.FeedbackDigest {
 		d.Wait = nil
@@ -717,7 +730,7 @@ func (s *Server) gateFresh(ctx context.Context, pr p.Project, i p.Issue, d *deci
 		if p.IsTransient(e) {
 			return s.armWait(ctx, pr, i, d, "checks", Safe(e), proofUnknown)
 		}
-		return e
+		return s.restGateRead(ctx, pr, i, d, e)
 	}
 	if base != x.PR.Base {
 		d.Wait = nil

@@ -11,6 +11,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -43,6 +44,10 @@ func (g *gateHost) CIVerdict(ctx context.Context, pr p.PR) error {
 		return checkError("pending")
 	case "failed":
 		return checkError("failed")
+	case "forbidden":
+		// A deterministic permission refusal: a 403 frame without any
+		// rate-limit statement classifies as a permanent refusal.
+		return errors.New("github verify merge state: gh: HTTP 403: resource not accessible by integration")
 	}
 	return nil
 }
@@ -52,6 +57,13 @@ func gate(t *testing.T, s *Server, f *fixture) *gateHost {
 	h := &gateHost{fixture: f, verdict: "pending"}
 	s.hosts["demo"] = h
 	return h
+}
+
+func addFeedback(f *fixture, id, text string) {
+	if f.comments == nil {
+		f.comments = map[string][]p.Comment{}
+	}
+	f.comments[id] = append(f.comments[id], p.Comment{Role: "user", Text: text})
 }
 
 // A manual candidate whose hosted CI is still running rests in the checks
@@ -559,5 +571,217 @@ func TestApprovalGatePauseSurvivesRestart(t *testing.T) {
 	}
 	if f.merges != 1 || !f.issues[0].Closed {
 		t.Fatalf("the approval of the exact candidate merges after the restart: %+v", f)
+	}
+}
+
+// A first gate read that refuses deterministically — a non-transient 403 —
+// never lets a pause/resume bypass the CI gate: the refusal rests the
+// candidate with the gate marker intact, so the resume re-enters the gate
+// and only a real pass opens the approval hold.
+func TestApprovalGate403RefusalKeepsGateAcrossPauseResume(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, true)
+	h := gate(t, s, f)
+	h.verdict = "forbidden"
+	ctx := t.Context()
+	j, r := ready(t, s)
+	// The refusal surfaces to the caller with its real cause; the persisted
+	// state below is what the contract rests on.
+	if err := s.Finish(ctx, j.Claim, r); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("the refusal surfaces its real cause: %v", err)
+	}
+	d, _ := readDecision(ctx, pr, j.Issue.ID)
+	if d.Hold != "needs_input" || d.Delivery == nil || d.Delivery.Pending != "gate" || d.Wait != nil {
+		t.Fatalf("a deterministic gate-read refusal rests the candidate with the gate marker and no stale wait: %+v", d)
+	}
+	if f.merges != 0 {
+		t.Fatal(f)
+	}
+	// Pause and resume: the marker forces the gate re-read — still refused,
+	// never an approval.
+	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "pause", Text: "先暂停"}); err != nil {
+		t.Fatal(err)
+	}
+	// The refusal surfaces from the re-read with its real cause.
+	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "resume", Text: "继续"}); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("the resumed gate re-read refuses again with its cause: %v", err)
+	}
+	d, _ = readDecision(ctx, pr, j.Issue.ID)
+	if d.Hold != "needs_input" || d.Delivery == nil || d.Delivery.Pending != "gate" || d.Wait != nil || f.merges != 0 {
+		t.Fatalf("the resume re-enters the gate instead of opening approval: %+v", d)
+	}
+	// The verdict clears: the same resume path finally opens the approval.
+	h.verdict = ""
+	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "pause", Text: "再暂停"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "resume", Text: "继续"}); err != nil {
+		t.Fatal(err)
+	}
+	d, _ = readDecision(ctx, pr, j.Issue.ID)
+	if d.Hold != "approval" || d.Wait != nil || d.Delivery.Pending != "" {
+		t.Fatalf("the cleared verdict lets the resumed gate open approval: %+v", d)
+	}
+	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: j.Issue.ID, Head: r.Head}); err != nil {
+		t.Fatal(err)
+	}
+	if f.merges != 1 || !f.issues[0].Closed {
+		t.Fatalf("the approval of the exact candidate merges: %+v", f)
+	}
+}
+
+// Human feedback that arrives while a gated candidate sits paused keeps
+// its power to invalidate: the resume never re-certifies the candidate's
+// read baseline ahead of the gate, so the stale candidate is withdrawn —
+// never carried into approval by the CI pass. Without new feedback the
+// same resume re-enters the gate and the pass opens the approval.
+func TestApprovalGateResumeWithFeedbackDuringPauseInvalidates(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, true)
+	h := gate(t, s, f)
+	ctx := t.Context()
+	j, r := ready(t, s)
+	if err := s.Finish(ctx, j.Claim, r); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "pause", Text: "暂停一下"}); err != nil {
+		t.Fatal(err)
+	}
+	// Control: resume without new feedback re-enters the gate and the pass
+	// opens the approval — the candidate's freshness survived the pause.
+	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "resume", Text: "继续等待"}); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := readDecision(ctx, pr, j.Issue.ID)
+	if d.Hold != "blocked" || d.Delivery == nil || d.Delivery.Pending != "gate" {
+		t.Fatalf("a resume without new feedback re-enters the gate: %+v", d)
+	}
+	h.verdict = ""
+	advanceClock(t, s, time.Minute)
+	if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
+		t.Fatal(err, job)
+	}
+	d, _ = readDecision(ctx, pr, j.Issue.ID)
+	if d.Hold != "approval" || d.Delivery == nil {
+		t.Fatalf("the untouched candidate reaches approval on the CI pass: %+v", d)
+	}
+	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: j.Issue.ID, Head: r.Head}); err != nil {
+		t.Fatal(err)
+	}
+	if f.merges != 1 || !f.issues[0].Closed {
+		t.Fatalf("the approval merges: %+v", f)
+	}
+
+	// The F7 path: feedback arrives while the gate wait of a fresh round
+	// sits paused and the CI then passes; the resume must withdraw the stale
+	// candidate instead of re-certifying it into the gate's approval.
+	s2, f2, pr2, _ := setup(t, true)
+	h2 := gate(t, s2, f2)
+	ctx2 := t.Context()
+	j2, r2 := ready(t, s2)
+	if err := s2.Finish(ctx2, j2.Claim, r2); err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.Act(ctx2, p.Action{Project: pr2.Name, Issue: j2.Issue.ID, Action: "pause", Text: "暂停一下"}); err != nil {
+		t.Fatal(err)
+	}
+	addFeedback(f2, j2.Issue.ID, "需求变了，请改用另一种方案")
+	h2.verdict = ""
+	if err := s2.Act(ctx2, p.Action{Project: pr2.Name, Issue: j2.Issue.ID, Action: "resume", Text: "继续"}); err != nil {
+		t.Fatal(err)
+	}
+	d2, _ := readDecision(ctx2, pr2, j2.Issue.ID)
+	if d2.Hold == "approval" || d2.Delivery != nil || f2.merges != 0 || d2.Handoff == nil || d2.Handoff.Reason != commentArrived {
+		t.Fatalf("feedback that arrived during the pause invalidates the candidate: %+v", d2)
+	}
+}
+
+// A deterministic refusal discovered by a due gate re-read — not only the
+// first publish-time read — also rests with the gate marker and clears the
+// spent wait, and the resumed gate still never opens an approval.
+func TestApprovalGateRecoveryRefusalRestsWithGateMarker(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, true)
+	h := gate(t, s, f)
+	ctx := t.Context()
+	j, r := ready(t, s)
+	if err := s.Finish(ctx, j.Claim, r); err != nil {
+		t.Fatal(err)
+	}
+	h.verdict = "forbidden"
+	advanceClock(t, s, time.Minute)
+	if job, err := s.Claim(ctx); err == nil || !strings.Contains(err.Error(), "403") || job.Claim != "" {
+		t.Fatalf("the due gate re-read surfaces its deterministic refusal: %v %+v", err, job)
+	}
+	d, _ := readDecision(ctx, pr, j.Issue.ID)
+	if d.Hold != "needs_input" || d.Delivery == nil || d.Delivery.Pending != "gate" || d.Wait != nil || f.merges != 0 {
+		t.Fatalf("the deterministic recovery refusal rests with the gate marker and no wait: %+v", d)
+	}
+	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "pause", Text: "先暂停"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "resume", Text: "继续"}); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("the resumed gate re-read refuses again with its cause: %v", err)
+	}
+	d, _ = readDecision(ctx, pr, j.Issue.ID)
+	if d.Hold != "needs_input" || d.Delivery == nil || d.Delivery.Pending != "gate" || f.merges != 0 {
+		t.Fatalf("the resumed recovery gate never opens approval on a refusal: %+v", d)
+	}
+}
+
+// The timeout pauseWait is the other path into a paused gate: feedback that
+// arrives while it is paused invalidates the candidate on resume even when
+// the hosted CI would pass, exactly like an explicit human pause.
+func TestApprovalGateTimeoutPauseWithFeedbackInvalidates(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, true)
+	h := gate(t, s, f)
+	ctx := t.Context()
+	j, r := ready(t, s)
+	if err := s.Finish(ctx, j.Claim, r); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 6; i++ {
+		if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
+			t.Fatal(err, job)
+		}
+		advanceClock(t, s, 17*time.Minute)
+	}
+	d, _ := readDecision(ctx, pr, j.Issue.ID)
+	if d.Hold != "paused" || d.Delivery == nil || d.Delivery.Pending != "gate" || d.Wait == nil {
+		t.Fatalf("the exhausted gate wait pauses with the gate marker: %+v", d)
+	}
+	addFeedback(f, j.Issue.ID, "暂停期间补充新要求")
+	h.verdict = ""
+	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "resume", Text: "继续"}); err != nil {
+		t.Fatal(err)
+	}
+	d, _ = readDecision(ctx, pr, j.Issue.ID)
+	if d.Hold == "approval" || d.Delivery != nil || d.Handoff == nil || d.Handoff.Reason != commentArrived || f.merges != 0 {
+		t.Fatalf("feedback during the timeout pause invalidates the candidate on resume: %+v", d)
+	}
+}
+
+// Feedback that arrives while the gate is actively waiting is caught by the
+// resumed gate's own freshness check on the pass, never carried into
+// approval.
+func TestApprovalGateFeedbackDuringActiveWaitReturnsToLead(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, true)
+	h := gate(t, s, f)
+	ctx := t.Context()
+	j, r := ready(t, s)
+	if err := s.Finish(ctx, j.Claim, r); err != nil {
+		t.Fatal(err)
+	}
+	addFeedback(f, j.Issue.ID, "等待 CI 期间的新反馈")
+	h.verdict = ""
+	advanceClock(t, s, time.Minute)
+	if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
+		t.Fatal(err, job)
+	}
+	d, _ := readDecision(ctx, pr, j.Issue.ID)
+	if d.Hold == "approval" || d.Delivery != nil || d.Handoff == nil || d.Handoff.Reason != commentArrived || f.merges != 0 {
+		t.Fatalf("feedback during the active gate wait returns the stale candidate to the Lead: %+v", d)
 	}
 }
