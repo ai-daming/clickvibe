@@ -248,13 +248,31 @@ func TestFeishuAuditCardVersionsDuplicateAndStale(t *testing.T) {
 	if resp := h.handleCardAction(cardEvent(t, "ev-stale", "cli_card", "oc_g", "om_c2", "ou_app", bindMap(t, buttons["approve"]), nil)); !wantToast(resp, "success", "已受理") {
 		t.Fatalf("stale toast: %+v", resp)
 	}
-	waitChan(t, fake.patches)
+	staleCard := waitChan(t, fake.patches)
+	checkReadOnlyCard(t, staleCard.cardRaw)
+	for _, w := range []string{"#d1", "候选已更新", "操作未执行"} {
+		if !strings.Contains(staleCard.cardRaw, w) {
+			t.Fatalf("stale refusal card must contain %q: %s", w, staleCard.cardRaw)
+		}
+	}
+	for _, a := range []string{"已进入合并队列", "已批准，已进入合并队列", "card-secret", "vtok-card"} {
+		if strings.Contains(staleCard.cardRaw, a) {
+			t.Fatalf("stale refusal card must not contain %q: %s", a, staleCard.cardRaw)
+		}
+	}
 	stale := waitAudit(t, desk, func(e protocol.Event) bool {
 		return e.Audit.Entry == "card_action" && e.Audit.Outcome == "rejected" && e.Audit.MessageID == "om_c2"
 	})
 	if stale.Candidate != "h1full" || !strings.Contains(stale.Audit.Reason, "候选已更新") ||
 		stale.Audit.Version != "" || stale.Audit.RequestID != "om_c2" {
 		t.Fatalf("stale refusal must carry the seen candidate/reason: %+v", stale.Audit)
+	}
+	for _, field := range []string{stale.Audit.Reason, stale.Audit.Effect} {
+		for _, a := range []string{"card-secret", "vtok-card", "\n"} {
+			if strings.Contains(field, a) {
+				t.Fatalf("stale refusal audit leaked %q: %+v", a, stale.Audit)
+			}
+		}
 	}
 	if len(waitActs(t, desk, 1)) != beforeActs {
 		t.Fatal("stale click executed a desk action")
