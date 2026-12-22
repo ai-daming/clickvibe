@@ -123,6 +123,14 @@ func (t *team) runReviewerRoster(ctx context.Context, roster []reviewerSlot, bri
 		ss.m.running = true
 	}
 	t.mu.Unlock()
+	// Bind the roster before any reviewer session starts: the synchronous
+	// push names every reviewer in the Server's board binding, so a
+	// dynamically invited reviewer's first read is already bound. A failed
+	// push fails the run like a failed claim renewal — no session starts
+	// unbound.
+	if err := t.syncBinding(ctx); err != nil {
+		return nil, t.failf(ctx, "review", "%v", err)
+	}
 	for _, ss := range sessions {
 		if !ss.fresh {
 			continue // the identity was already logged when the member started

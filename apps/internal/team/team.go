@@ -483,6 +483,14 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 	t.mu.Lock()
 	t.members["lead"] = lead
 	t.mu.Unlock()
+	// Bind the Lead's identity before its first turn: one synchronous
+	// snapshot push names the Lead in the Server's board binding, so even
+	// the first board action of the run is checked against a fact, and no
+	// unbound identity is ever archived. A failed push fails the run like
+	// any failed claim renewal.
+	if err := t.syncBinding(ctx); err != nil {
+		return protocol.Result{}, err
+	}
 	// The run only exists once the Lead workspace does; a worktree failure
 	// above must leave no start event behind.
 	if err := t.logf(ctx, "team", "system", "start", "", branch+" "+t.base); err != nil {
@@ -1078,6 +1086,16 @@ func (t *team) assign(ctx context.Context, out operation) error {
 		m.wt = wt
 		m.start = start
 		roster = append(roster, spawn{a, m})
+	}
+	// Bind the whole roster before any session starts: the synchronous
+	// push names every new member in the Server's board binding, so a
+	// dynamically spawned worker's first read is already bound. A failed
+	// push ends the run like a failed claim renewal — no session starts
+	// unbound.
+	if len(roster) > 0 {
+		if err := t.syncBinding(ctx); err != nil {
+			return err
+		}
 	}
 	// Start every worker; results reach the Lead as per-completion notes. A
 	// member queued behind the capacity cap is withdrawn the moment the Lead

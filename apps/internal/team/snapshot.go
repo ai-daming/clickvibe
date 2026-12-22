@@ -11,6 +11,8 @@ package team
 // and output, and credentials never leave the team through a snapshot.
 
 import (
+	"context"
+	"fmt"
 	"regexp"
 	"sort"
 	"time"
@@ -23,6 +25,32 @@ import (
 // the run exits, so a tick renewed by a finished run never samples again.
 type snapshotRegistrar interface {
 	SetTeamSnapshot(fn func() *protocol.TeamSnapshot)
+}
+
+// snapshotSyncer is the optional Sink extension that pushes one synchronous
+// lease renewal carrying an explicit snapshot, outside the tick cadence.
+type snapshotSyncer interface {
+	SyncSnapshot(ctx context.Context, get func() *protocol.TeamSnapshot) error
+}
+
+// syncBinding renews the lease with a blocking sample of the current roster
+// before any member session starts — at Lead registration, before a worker
+// roster's sessions and before a reviewer roster's sessions. The Server
+// folds the registered member identities into the claim's board binding, so
+// every member's board reads are bound from its very first action and a
+// forged identity is never archived. A sink without the extension (tests,
+// other hosts) keeps the plain behavior; a failed push fails the run like
+// any failed claim renewal, because without it the identity contract above
+// cannot hold.
+func (t *team) syncBinding(ctx context.Context) error {
+	sync, ok := any(t.sink).(snapshotSyncer)
+	if !ok {
+		return nil
+	}
+	if err := sync.SyncSnapshot(ctx, t.sampleBinding); err != nil {
+		return fmt.Errorf("bind member identities: %w", err)
+	}
+	return nil
 }
 
 // claimKeyShape matches the 48-hex execution claim key, the strongest
@@ -72,6 +100,24 @@ func (t *team) sampleSnapshot() *protocol.TeamSnapshot {
 		return nil
 	}
 	defer t.mu.Unlock()
+	return t.sampleLocked(now, used, paused)
+}
+
+// sampleBinding waits for the team lock and always returns a sample: the
+// synchronous binding push happens at quiescent registration points where
+// a busy lock must produce a roster, not a plain renewal.
+func (t *team) sampleBinding() *protocol.TeamSnapshot {
+	now := time.Now()
+	used := t.budget.used(now)
+	_, paused := t.budget.remaining(now, t.guard.maxRun)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.sampleLocked(now, used, paused)
+}
+
+// sampleLocked reads one consistent roster observation under a held team
+// lock; both samplers share it.
+func (t *team) sampleLocked(now time.Time, used time.Duration, paused bool) *protocol.TeamSnapshot {
 	snap := &protocol.TeamSnapshot{
 		UsedSeconds:     int(used / time.Second),
 		LimitSeconds:    int(t.guard.maxRun / time.Second),
