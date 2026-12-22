@@ -53,6 +53,10 @@ type modelRunner struct {
 	// capture is per-request (set on a copy of modelRunner in Handler); it
 	// records every actual model invocation into the durable call spool.
 	capture *roundCapture
+	// requireEvidence marks the production authorized Handler session, where
+	// call evidence is a mandatory precondition. Tests that construct a bare
+	// modelRunner exercise the independent model entry and do not set it.
+	requireEvidence bool
 }
 
 func (m *modelRunner) decideLast(decision string) {
@@ -270,16 +274,32 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	model := modelArgFromArgv(argv)
 
 	var call *captureCall
-	if m.capture != nil {
-		call = m.capture.begin(kind, prompt, cli, model)
-		if call != nil {
-			defer m.capture.endCurrent(call)
+	if m.capture == nil {
+		if m.requireEvidence {
+			slog.Warn("intake call archive unavailable", "reason", "capture not configured")
+			return "", &modelFailure{failf("model", "调用留证未就绪，未启动模型"), "call evidence unavailable"}
 		}
+		// Independent test entry: a bare modelRunner has no capture and
+		// runs the model directly. Production Handler always sets capture
+		// and requireEvidence, so this branch cannot bypass #641 there.
+	} else {
+		// 留证是生产授权会话的强制前置：无法在本地持久化原始输入时，
+		// 绝不启动模型（#641 无关闭、抽样或绕过选项）。
+		c, cerr := m.capture.begin(kind, prompt, cli, model)
+		if cerr != nil || c == nil {
+			if cerr == nil {
+				cerr = errors.New("call evidence directory not claimed")
+			}
+			slog.Warn("intake call archive unavailable", "reason", callCaptureReason(cerr))
+			return "", &modelFailure{failf("model", "无法保存调用留证，未启动模型"), "call evidence unavailable"}
+		}
+		call = c
+		defer m.capture.endCurrent(call)
 	}
 	fail := func(outcome string, err error) (string, error) {
 		if call != nil {
 			call.setOutcome(outcome, redact(err.Error(), m.secrets))
-			if perr := call.persist(); perr != nil {
+			if perr := persistCallRetry(call); perr != nil {
 				slog.Warn("intake call archive pending", "reason", "cannot persist model failure record")
 			}
 		}
@@ -421,12 +441,51 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 		// location; mark that honest gap instead of pretending capture ran.
 		call.addMissing("native session capture unsupported for CLI " + cli)
 	}
+	persistFailed := false
 	if call != nil {
-		if perr := call.persist(); perr != nil {
+		if perr := persistCallRetry(call); perr != nil {
+			// The begin-time record holds the raw input; without the output
+			// record the call is not complete, so never report success while
+			// the evidence could not be persisted. The spool is kept and a
+			// later drain marks the honest gap instead of inventing output.
+			persistFailed = true
 			slog.Warn("intake call archive pending", "reason", "cannot persist call record")
 		}
 	}
+	if persistFailed && retErr == nil {
+		retErr = &modelFailure{failf("model", "无法保存调用留证"), "call evidence persistence failed"}
+	}
 	return reply, retErr
+}
+
+func callCaptureReason(err error) string {
+	switch {
+	case errors.Is(err, os.ErrExist):
+		return "call directory occupied"
+	case errors.Is(err, os.ErrPermission):
+		return "permission denied"
+	default:
+		return "local spool unavailable"
+	}
+}
+
+// persistCallRetry retries persisting a call record a bounded number of
+// times with a short backoff, covering transient write failures without
+// ever launching a second model run for the same call.
+func persistCallRetry(c *captureCall) error {
+	if c == nil {
+		return nil
+	}
+	var err error
+	for i := 0; i < 3; i++ {
+		if i > 0 {
+			time.Sleep(time.Duration(50*(1<<(i-1))) * time.Millisecond)
+		}
+		if err = c.persist(); err == nil {
+			return nil
+		}
+	}
+	return err
 }
 
 func envWithout(env []string, key string) []string {

@@ -10,11 +10,14 @@ package intake
 // the triggering message/draft so a restart or archive retry can hand the
 // same bytes off without re-running the model or creating another Issue.
 //
-// Inference and the user-visible response are fail-open: an archive outage
-// never fails the discussion and never drops the local original. Cleanup is
-// fail-closed: the private CLI state directory and spool stay until the
-// captured bytes are safely persisted locally and, after a successful
-// handoff, the Server confirms every attachment and the call record.
+// The user-visible response is fail-open to a remote archive outage: a
+// Server outage never fails the discussion and never drops the local
+// original. Local evidence durability itself is fail-closed: the model is
+// not launched until the raw input is durably persisted, an output that
+// cannot be persisted is not reported as success, and cleanup keeps the
+// private CLI state directory and spool until the captured bytes are safely
+// persisted locally and, after a successful handoff, the Server confirms
+// every attachment and the call record.
 
 import (
 	"context"
@@ -64,11 +67,12 @@ type roundCapture struct {
 }
 
 type captureCall struct {
-	key string
-	seq int64
-	dir string
-	mu  sync.Mutex
-	env spoolEnvelope
+	key  string
+	seq  int64
+	dir  string
+	root string
+	mu   sync.Mutex
+	env  spoolEnvelope
 }
 
 func newRoundCapture(cfg Config, token string, q dialog.Request, sink archiveWriter) *roundCapture {
@@ -130,26 +134,39 @@ func (r *roundCapture) sessionMarker() string {
 func (r *roundCapture) nextKey(kind string) (key string, seq int64, dir string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for i := 0; i < 1000; i++ {
-		r.callSeq++
-		n := r.callSeq
-		seq = r.seqBase + int64(n)
-		if r.seqBase == 0 {
-			seq = int64(n)
-		}
-		key = fmt.Sprintf("%s:call:%02d:%s", r.prefix(), n, kind)
-		dir = spoolDirFor(r.spool.root, r.scope, key)
-		if _, err := os.Stat(dir); os.IsNotExist(err) {
-			return key, seq, dir
-		}
+	r.callSeq++
+	n := r.callSeq
+	seq = r.seqBase + int64(n)
+	if r.seqBase == 0 {
+		seq = int64(n)
 	}
-	return "", 0, ""
+	key = fmt.Sprintf("%s:call:%02d:%s", r.prefix(), n, kind)
+	dir = spoolDirFor(r.spool.root, r.scope, key)
+	return key, seq, dir
 }
 
-func (r *roundCapture) begin(kind, prompt, cli, model string) *captureCall {
+// begin claims and durably persists the spool directory for one model call
+// before the model is allowed to run. Evidence capture is a mandatory
+// precondition of a production authorized session (#641): any failure here
+// is returned as an error so the caller aborts instead of launching an
+// uncaptured model. A claim that finds the call directory already occupied
+// fails closed instead of moving to a fresh slot: retrying a request whose
+// call evidence already exists must never launch a second model call.
+func (r *roundCapture) begin(kind, prompt, cli, model string) (*captureCall, error) {
 	key, seq, dir := r.nextKey(kind)
-	if key == "" {
-		return nil
+	if _, err := os.Stat(dir); err == nil {
+		return nil, fmt.Errorf("调用留证目录已存在，拒绝重复启动模型: %w", os.ErrExist)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("无法检查调用留证目录: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+		return nil, fmt.Errorf("无法创建调用留证目录: %w", err)
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("调用留证目录已存在，拒绝重复启动模型: %w", err)
+		}
+		return nil, fmt.Errorf("无法认领调用留证目录: %w", err)
 	}
 	rec := protocol.IntakeRecord{
 		Scope: r.scope,
@@ -168,31 +185,20 @@ func (r *roundCapture) begin(kind, prompt, cli, model string) *captureCall {
 		r.last = nil
 		r.mu.Unlock()
 	}
-	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
-		clearLast()
-		slog.Warn("intake call spool unavailable", "reason", "cannot create spool root")
-		return nil
-	}
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		clearLast()
-		slog.Warn("intake call spool unavailable", "reason", "cannot claim call directory")
-		return nil
-	}
 	env := spoolEnvelope{Record: rec, ArchiveToken: r.archiveToken}
 	if err := persistSpoolEnvelope(dir, env); err != nil {
 		os.RemoveAll(dir)
 		clearLast()
-		slog.Warn("intake call spool unavailable", "reason", "cannot persist call record")
-		return nil
+		return nil, fmt.Errorf("无法持久化调用留证记录: %w", err)
 	}
-	c := &captureCall{key: key, seq: seq, dir: dir, env: env}
+	c := &captureCall{key: key, seq: seq, dir: dir, root: r.spool.root, env: env}
 	markSpoolActive(dir)
 	r.mu.Lock()
 	r.calls = append(r.calls, c)
 	r.last = c
 	r.current = c
 	r.mu.Unlock()
-	return c
+	return c, nil
 }
 
 func (r *roundCapture) endCurrent(c *captureCall) {
@@ -310,7 +316,26 @@ func (c *captureCall) persist() error {
 	if env.Record.Call != nil && env.Record.Call.Kind == "" {
 		return errors.New("call record without kind")
 	}
-	return persistSpoolEnvelope(c.dir, env)
+	err := persistSpoolEnvelope(c.dir, env)
+	if err == nil {
+		if c.root != "" {
+			// A successful primary write supersedes any deferred copy from
+			// an earlier transient persistence failure.
+			_ = removePendingEnvelope(c.root, c.dir)
+		}
+		return nil
+	}
+	if c.root == "" {
+		return err
+	}
+	// The call directory itself may be temporarily unwritable (or its
+	// rename blocked) while the spool root is still writable. Keep the
+	// complete latest record in a durable pending sidecar so a later drain
+	// can merge it into the call directory without re-running the model.
+	if ferr := persistPendingEnvelope(c.root, c.dir, env); ferr != nil {
+		return fmt.Errorf("persist call record: %w (pending sidecar: %v)", err, ferr)
+	}
+	return nil
 }
 
 // salvage copies any allowlisted native session bytes out of the private CLI
@@ -386,7 +411,7 @@ func (r *roundCapture) finalize(q dialog.Request, result dialog.Response) {
 				call.Issue = issue
 			}
 		})
-		if err := c.persist(); err != nil {
+		if err := persistCallRetry(c); err != nil {
 			slog.Warn("intake call archive pending", "reason", "cannot persist finalized call record")
 		}
 	}

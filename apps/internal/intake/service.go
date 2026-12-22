@@ -41,7 +41,7 @@ func Handler(cfg Config, token string) http.Handler {
 	if timeout <= 0 {
 		timeout = 90 * time.Second
 	}
-	model := modelRunner{argv: cfg.Model, timeout: timeout, secrets: []string{token}, transcriber: speechTranscriberFor(cfg.Transcribe)}
+	model := modelRunner{argv: cfg.Model, timeout: timeout, secrets: []string{token}, transcriber: speechTranscriberFor(cfg.Transcribe), requireEvidence: true}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")

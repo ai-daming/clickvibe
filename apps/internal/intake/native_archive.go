@@ -129,6 +129,9 @@ func salvageCLIState(dir string, env *spoolEnvelope) (bool, error) {
 }
 
 func archiveSpoolEntry(ctx context.Context, sink archiveWriter, dir string) error {
+	if err := recoverPendingSpool(dir); err != nil {
+		return fmt.Errorf("pending spool recovery failed: %w", err)
+	}
 	env, err := readSpoolEnvelope(dir)
 	if err != nil {
 		return err
@@ -211,10 +214,12 @@ func archiveSpoolEntry(ctx context.Context, sink archiveWriter, dir string) erro
 	if err := sink.Archive(ctx, env.Record); err != nil {
 		return err
 	}
-	// The Server confirmed the complete record; remove the local spool copy.
+	// The Server confirmed the complete record; remove the local spool copy
+	// and any sidecar left by an interrupted local persistence attempt.
 	if err := os.RemoveAll(dir); err != nil {
 		return err
 	}
+	_ = removePendingEnvelope(filepath.Dir(filepath.Dir(dir)), dir)
 	return nil
 }
 

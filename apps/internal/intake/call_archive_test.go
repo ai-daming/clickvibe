@@ -18,6 +18,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
+	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -925,5 +926,345 @@ printf '保留回复。'`)
 	}
 	if len(atts) != 0 {
 		t.Fatalf("fabricated attachment bytes: %v", atts)
+	}
+}
+
+func TestCaptureUnavailableAbortsModelLaunch(t *testing.T) {
+	scope := protocol.IntakeScope{Channel: protocol.IntakeChannelWeb, Conversation: "conv-nospool", User: "u", Project: "demo"}
+	fake, srvURL := newFakeArchiveServer(t, map[string]protocol.IntakeScope{"archive-token-1": scope})
+	callLog := filepath.Join(t.TempDir(), "calls.log")
+	t.Setenv("CALL_LOG", callLog)
+	script := writeFakeCLI(t, "pi", `
+echo call >> "$CALL_LOG"
+cat >/dev/null
+printf '不应出现的回复。'`)
+	// The durable spool root cannot be created: DataDir is a regular file.
+	blocker := filepath.Join(t.TempDir(), "blocker")
+	if err := os.WriteFile(blocker, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Server: srvURL, DataDir: blocker, Model: []string{script, "-p"}, ModelTimeout: 10}
+	h := Handler(cfg, "intake-token")
+	q := dialog.Request{
+		Scope: "callback-scope", IntakeScope: &scope, ArchiveToken: "archive-token-1",
+		Project: "demo", NextVersion: 1,
+		Messages: []dialog.Message{{ID: "msg-nospool", Seq: 1, Role: "user", Text: "原始输入不能丢"}},
+	}
+	body, _ := json.Marshal(q)
+	r := httptest.NewRequest("POST", "/v1/discuss", bytes.NewReader(body))
+	r.Header.Set("Authorization", "Bearer intake-token")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 502 {
+		t.Fatalf("status = %d, want 502; body %s", w.Code, w.Body.String())
+	}
+	if _, err := os.Stat(callLog); !os.IsNotExist(err) {
+		t.Fatalf("model launched despite unavailable call spool: %v", err)
+	}
+	if rows, _, creates := fake.snapshot(); len(rows) != 0 || creates != 0 {
+		t.Fatalf("unexpected archive writes: records=%d creates=%d", len(rows), creates)
+	}
+}
+
+func TestInitialPersistFailureAbortsModelLaunch(t *testing.T) {
+	scope := protocol.IntakeScope{Channel: protocol.IntakeChannelWeb, Conversation: "conv-persist-begin", User: "u", Project: "demo"}
+	fake, srvURL := newFakeArchiveServer(t, map[string]protocol.IntakeScope{"archive-token-1": scope})
+	callLog := filepath.Join(t.TempDir(), "calls.log")
+	t.Setenv("CALL_LOG", callLog)
+	script := writeFakeCLI(t, "pi", `
+echo call >> "$CALL_LOG"
+cat >/dev/null
+printf '不应出现的回复。'`)
+	cfg := Config{Server: srvURL, DataDir: t.TempDir(), Model: []string{script, "-p"}, ModelTimeout: 10}
+	q := dialog.Request{
+		Scope: "callback-scope", IntakeScope: &scope, ArchiveToken: "archive-token-1", ArchiveSeq: 5,
+		Project: "demo", NextVersion: 1,
+		Messages: []dialog.Message{{ID: "msg-begin-persist", Seq: 5, Role: "user", Text: "初次持久化失败不能启动模型"}},
+	}
+	rc := newRoundCapture(cfg, "intake-token", q, intakeapi.NewArchiveClient(srvURL, "intake-token", "archive-token-1"))
+	// Make the begin-time record invalid so persistSpoolEnvelope fails after
+	// the call directory was claimed.
+	rc.scope = protocol.IntakeScope{}
+	mr := &modelRunner{argv: cfg.Model, timeout: 10 * time.Second, secrets: []string{"intake-token"}, capture: rc, requireEvidence: true}
+	if _, err := mr.invoke(context.Background(), "discussion", "原始输入", modeltools.Handler{}); err == nil {
+		t.Fatal("model invocation succeeded although initial evidence persistence failed")
+	}
+	if _, err := os.Stat(callLog); !os.IsNotExist(err) {
+		t.Fatalf("model launched despite initial persist failure: %v", err)
+	}
+	entries := newCallSpool(cfg).entriesDir()
+	if ents, err := os.ReadDir(entries); err == nil && len(ents) != 0 {
+		t.Fatalf("failed begin left a claimed call directory: %v", ents)
+	}
+	if rows, _, creates := fake.snapshot(); len(rows) != 0 || creates != 0 {
+		t.Fatalf("unexpected archive writes: records=%d creates=%d", len(rows), creates)
+	}
+}
+
+func TestOccupiedCallDirectoryAbortsWithoutModel(t *testing.T) {
+	scope := protocol.IntakeScope{Channel: protocol.IntakeChannelWeb, Conversation: "conv-occupied", User: "u", Project: "demo"}
+	fake, srvURL := newFakeArchiveServer(t, map[string]protocol.IntakeScope{"archive-token-1": scope})
+	callLog := filepath.Join(t.TempDir(), "calls.log")
+	t.Setenv("CALL_LOG", callLog)
+	script := writeFakeCLI(t, "pi", `
+echo call >> "$CALL_LOG"
+cat >/dev/null
+printf '不应出现的回复。'`)
+	cfg := Config{Server: srvURL, DataDir: t.TempDir(), Model: []string{script, "-p"}, ModelTimeout: 10}
+	occupied := spoolDirFor(newCallSpool(cfg).root, scope, "msg-occupied:call:01:discussion")
+	if err := os.MkdirAll(occupied, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h := Handler(cfg, "intake-token")
+	q := dialog.Request{
+		Scope: "callback-scope", IntakeScope: &scope, ArchiveToken: "archive-token-1",
+		Project: "demo", NextVersion: 1,
+		Messages: []dialog.Message{{ID: "msg-occupied", Seq: 2, Role: "user", Text: "占用也要中止"}},
+	}
+	body, _ := json.Marshal(q)
+	r := httptest.NewRequest("POST", "/v1/discuss", bytes.NewReader(body))
+	r.Header.Set("Authorization", "Bearer intake-token")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 502 {
+		t.Fatalf("status = %d, want 502; body %s", w.Code, w.Body.String())
+	}
+	if _, err := os.Stat(callLog); !os.IsNotExist(err) {
+		t.Fatalf("model launched on an occupied call directory: %v", err)
+	}
+	if rows, _, creates := fake.snapshot(); len(rows) != 0 || creates != 0 {
+		t.Fatalf("unexpected archive writes: records=%d creates=%d", len(rows), creates)
+	}
+}
+
+func TestExistingCallDirectoryRetryDoesNotLaunchSecondModel(t *testing.T) {
+	scope := protocol.IntakeScope{Channel: protocol.IntakeChannelWeb, Conversation: "conv-retry", User: "u", Project: "demo"}
+	fake, srvURL := newFakeArchiveServer(t, map[string]protocol.IntakeScope{"archive-token-1": scope})
+	fake.setFail(true)
+	callLog := filepath.Join(t.TempDir(), "calls.log")
+	t.Setenv("CALL_LOG", callLog)
+	script := writeFakeCLI(t, "pi", `
+echo call >> "$CALL_LOG"
+cat >/dev/null
+printf '第一次也是唯一一次模型回复。'`)
+	cfg := Config{Server: srvURL, DataDir: t.TempDir(), Model: []string{script, "-p"}, ModelTimeout: 10}
+	h := Handler(cfg, "intake-token")
+	q := dialog.Request{
+		Scope: "callback-scope", IntakeScope: &scope, ArchiveToken: "archive-token-1", ArchiveSeq: 30,
+		Project: "demo", NextVersion: 1,
+		Messages: []dialog.Message{{ID: "msg-retry", Seq: 30, Role: "user", Text: "归档重试不能再调模型"}},
+	}
+	body, _ := json.Marshal(q)
+	post := func() *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/v1/discuss", bytes.NewReader(body))
+		r.Header.Set("Authorization", "Bearer intake-token")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	if w := post(); w.Code != 200 {
+		t.Fatalf("first status = %d body %s", w.Code, w.Body.String())
+	}
+	logs, _ := os.ReadFile(callLog)
+	if strings.Count(string(logs), "call") != 1 {
+		t.Fatalf("first model invokes = %q", logs)
+	}
+	// Archive is still down; the persisted call directory exists. Retrying
+	// the same request must fail closed instead of launching the model again.
+	if w := post(); w.Code != 502 {
+		t.Fatalf("retry status = %d, want 502; body %s", w.Code, w.Body.String())
+	}
+	logs, _ = os.ReadFile(callLog)
+	if strings.Count(string(logs), "call") != 1 {
+		t.Fatalf("retry launched a second model: %q", logs)
+	}
+	if rows, _, creates := fake.snapshot(); len(rows) != 0 || creates != 0 {
+		t.Fatalf("unexpected archive writes while down: records=%d creates=%d", len(rows), creates)
+	}
+	// Archive recovery replays the original local evidence, still with one
+	// model invocation and no new Issue creation.
+	fake.setFail(false)
+	if done := DrainPending(context.Background(), cfg, "intake-token"); done != 1 {
+		t.Fatalf("drained = %d, want 1", done)
+	}
+	rows, _, creates := fake.snapshot()
+	if len(rows) != 1 || creates != 0 || rows[0].Call == nil || rows[0].Call.Outcome != "ok" || !strings.Contains(rows[0].Call.Output, "唯一一次") {
+		t.Fatalf("recovered archive = rows=%d creates=%d %+v", len(rows), creates, rows)
+	}
+	logs, _ = os.ReadFile(callLog)
+	if strings.Count(string(logs), "call") != 1 {
+		t.Fatalf("archive recovery launched a model: %q", logs)
+	}
+}
+
+func TestOutputPersistFailureRecoversWithoutSecondModel(t *testing.T) {
+	scope := protocol.IntakeScope{Channel: protocol.IntakeChannelWeb, Conversation: "conv-persist", User: "u", Project: "demo"}
+	fake, srvURL := newFakeArchiveServer(t, map[string]protocol.IntakeScope{"archive-token-1": scope})
+	callLog := filepath.Join(t.TempDir(), "calls.log")
+	t.Setenv("CALL_LOG", callLog)
+	cfg := Config{Server: srvURL, DataDir: t.TempDir()}
+	q := dialog.Request{
+		Scope: "callback-scope", IntakeScope: &scope, ArchiveToken: "archive-token-1", ArchiveSeq: 90,
+		Project: "demo", NextVersion: 1,
+		Messages: []dialog.Message{{ID: "msg-persist", Seq: 90, Role: "user", Text: "输出持久化失败也要可恢复"}},
+	}
+	rc := newRoundCapture(cfg, "intake-token", q, intakeapi.NewArchiveClient(srvURL, "intake-token", "archive-token-1"))
+	c, err := rc.begin("discussion", "原始输入必须先落盘", "pi", "glm-test")
+	if err != nil || c == nil {
+		t.Fatalf("begin = %v %v", c, err)
+	}
+	// The begin-time record already durably holds the raw input.
+	if _, err := os.Stat(filepath.Join(c.dir, "record.json")); err != nil {
+		t.Fatalf("begin-time record missing: %v", err)
+	}
+	c.update(func(call *protocol.IntakeCall) {
+		call.Output = "模型原始输出"
+		call.Outcome = "ok"
+	})
+	// Simulate a transient write failure on the call directory itself: the
+	// full latest record must land in the durable pending sidecar.
+	if err := os.Chmod(c.dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(c.dir, 0o700) })
+	if perr := persistCallRetry(c); perr != nil {
+		t.Fatalf("pending fallback persist failed: %v", perr)
+	}
+	if _, err := os.Stat(pendingEnvelopePath(c.root, c.dir)); err != nil {
+		t.Fatalf("pending sidecar missing: %v", err)
+	}
+	rc.finalize(q, dialog.Response{})
+	rc.handoff(context.Background())
+	if rows, _, creates := fake.snapshot(); len(rows) != 0 || creates != 0 {
+		t.Fatalf("archived before pending recovery: records=%d creates=%d", len(rows), creates)
+	}
+	// Recovery once the call directory is writable again: the sidecar is
+	// merged and archived with the raw output, without any second model run.
+	if err := os.Chmod(c.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if done := DrainPending(context.Background(), cfg, "intake-token"); done != 1 {
+		t.Fatalf("drained = %d, want 1", done)
+	}
+	rows, _, creates := fake.snapshot()
+	if len(rows) != 1 || creates != 0 {
+		t.Fatalf("records=%d creates=%d, want 1/0", len(rows), creates)
+	}
+	call := rows[0].Call
+	if call == nil || call.Outcome != "ok" || call.Output != "模型原始输出" || !strings.Contains(call.Input, "原始输入必须先落盘") {
+		t.Fatalf("recovered record = %+v", call)
+	}
+	if _, err := os.Stat(c.dir); !os.IsNotExist(err) {
+		t.Fatalf("spool not removed after confirmed handoff: %v", err)
+	}
+	if _, err := os.Stat(pendingEnvelopePath(c.root, c.dir)); !os.IsNotExist(err) {
+		t.Fatalf("pending sidecar residue after confirmed handoff: %v", err)
+	}
+	// Not a single model launch happened on this recovery path.
+	if _, err := os.Stat(callLog); !os.IsNotExist(err) {
+		t.Fatalf("recovery launched a model: %v", err)
+	}
+}
+
+func TestOutputPersistFailureDuringInvokeRecoversOnDrain(t *testing.T) {
+	scope := protocol.IntakeScope{Channel: protocol.IntakeChannelWeb, Conversation: "conv-invoke-persist", User: "u", Project: "demo"}
+	fake, srvURL := newFakeArchiveServer(t, map[string]protocol.IntakeScope{"archive-token-1": scope})
+	callLog := filepath.Join(t.TempDir(), "calls.log")
+	t.Setenv("CALL_LOG", callLog)
+	script := writeFakeCLI(t, "pi", `
+echo call >> "$CALL_LOG"
+cat >/dev/null
+mkdir -p "$PI_CODING_AGENT_DIR/sessions"
+printf '%s\n' '{"type":"session","id":"pi-persist"}' > "$PI_CODING_AGENT_DIR/sessions/s.jsonl"
+chmod 0500 "$(dirname "$PI_CODING_AGENT_DIR")"
+printf '持久化失败也要保留的输出。'`)
+	cfg := Config{Server: srvURL, DataDir: t.TempDir(), Model: []string{script, "-p"}, ModelTimeout: 10}
+	h := Handler(cfg, "intake-token")
+	q := dialog.Request{
+		Scope: "callback-scope", IntakeScope: &scope, ArchiveToken: "archive-token-1", ArchiveSeq: 50,
+		Project: "demo", NextVersion: 1,
+		Messages: []dialog.Message{{ID: "msg-invoke-persist", Seq: 50, Role: "user", Text: "输出持久化失败也要可恢复"}},
+	}
+	body, _ := json.Marshal(q)
+	post := func() *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/v1/discuss", bytes.NewReader(body))
+		r.Header.Set("Authorization", "Bearer intake-token")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	if w := post(); w.Code != 200 {
+		t.Fatalf("status = %d body %s", w.Code, w.Body.String())
+	}
+	entries := newCallSpool(cfg).entriesDir()
+	ents, err := os.ReadDir(entries)
+	if err != nil || len(ents) != 1 {
+		t.Fatalf("spool entries = %v err=%v", ents, err)
+	}
+	dir := filepath.Join(entries, ents[0].Name())
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if env, err := readSpoolEnvelope(dir); err != nil || env.Record.Call == nil || env.Record.Call.Output != "" {
+		t.Fatalf("primary record unexpectedly updated: %+v err=%v", env, err)
+	}
+	if _, err := os.Stat(pendingEnvelopePath(newCallSpool(cfg).root, dir)); err != nil {
+		t.Fatalf("pending output sidecar missing: %v", err)
+	}
+	// The model output already returned to the user; retrying the same
+	// request must fail closed and never start a second model.
+	if w := post(); w.Code != 502 {
+		t.Fatalf("retry status = %d, want 502; body %s", w.Code, w.Body.String())
+	}
+	logs, _ := os.ReadFile(callLog)
+	if strings.Count(string(logs), "call") != 1 {
+		t.Fatalf("model invoke count = %q", logs)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if done := DrainPending(context.Background(), cfg, "intake-token"); done != 1 {
+		t.Fatalf("drained = %d, want 1", done)
+	}
+	rows, atts, creates := fake.snapshot()
+	if len(rows) != 1 || creates != 0 || rows[0].Call == nil {
+		t.Fatalf("recovered archive = rows=%d creates=%d %+v", len(rows), creates, rows)
+	}
+	call := rows[0].Call
+	if call.Outcome != "ok" || !strings.Contains(call.Output, "持久化失败也要保留的输出") || call.NativeSession != "pi-persist" {
+		t.Fatalf("recovered call = %+v", call)
+	}
+	if len(call.Native) != 1 {
+		t.Fatalf("native session not salvaged after recovery: %+v", call.Native)
+	}
+	if b, ok := atts[call.Native[0].Digest]; !ok || !strings.Contains(string(b), "pi-persist") {
+		t.Fatalf("native attachment missing: ok=%v %q", ok, b)
+	}
+	logs, _ = os.ReadFile(callLog)
+	if strings.Count(string(logs), "call") != 1 {
+		t.Fatalf("recovery launched a second model: %q", logs)
+	}
+}
+
+func TestProductionRunnerRequiresCaptureWhileIndependentEntryRuns(t *testing.T) {
+	callLog := filepath.Join(t.TempDir(), "calls.log")
+	t.Setenv("CALL_LOG", callLog)
+	script := writeFakeCLI(t, "pi", `
+echo call >> "$CALL_LOG"
+cat >/dev/null
+printf '独立入口回复。'`)
+	prod := &modelRunner{argv: []string{script, "-p"}, timeout: 10 * time.Second, requireEvidence: true}
+	if _, err := prod.run(context.Background(), "生产授权会话"); err == nil {
+		t.Fatal("production runner ran without evidence capture")
+	}
+	if _, err := os.Stat(callLog); !os.IsNotExist(err) {
+		t.Fatalf("production model launched without capture: %v", err)
+	}
+	direct := &modelRunner{argv: []string{script, "-p"}, timeout: 10 * time.Second}
+	out, err := direct.run(context.Background(), "独立测试入口")
+	if err != nil || out.Question != "独立入口回复。" {
+		t.Fatalf("independent test entry = %+v err=%v", out, err)
+	}
+	logs, _ := os.ReadFile(callLog)
+	if strings.Count(string(logs), "call") != 1 {
+		t.Fatalf("independent test entry invokes = %q", logs)
 	}
 }

@@ -142,6 +142,71 @@ func persistSpoolEnvelope(dir string, env spoolEnvelope) error {
 	return writeJSONAtomic(filepath.Join(dir, "record.json"), env)
 }
 
+func pendingEnvelopeDir(root string) string {
+	return filepath.Join(root, "pending")
+}
+
+func pendingEnvelopePath(root, dir string) string {
+	return filepath.Join(pendingEnvelopeDir(root), filepath.Base(dir)+".json")
+}
+
+func persistPendingEnvelope(root, dir string, env spoolEnvelope) error {
+	if err := env.Record.Validate(); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(pendingEnvelopeDir(root), 0o700); err != nil {
+		return err
+	}
+	return writeJSONAtomic(pendingEnvelopePath(root, dir), env)
+}
+
+func removePendingEnvelope(root, dir string) error {
+	err := os.Remove(pendingEnvelopePath(root, dir))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// recoverPendingSpool merges a durable pending sidecar into its call
+// directory before handoff. The sidecar is written only when a primary
+// write failed, so it carries the latest output, judgment and links while
+// the begin-time record stays intact. Recovery never invents bytes and
+// leaves the sidecar in place until the primary write succeeds.
+func recoverPendingSpool(dir string) error {
+	root := filepath.Dir(filepath.Dir(dir))
+	p := pendingEnvelopePath(root, dir)
+	pinfo, err := os.Stat(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return err
+	}
+	var env spoolEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return fmt.Errorf("malformed pending spool record: %w", err)
+	}
+	if err := env.Record.Validate(); err != nil {
+		return fmt.Errorf("invalid pending spool record: %w", err)
+	}
+	recordPath := filepath.Join(dir, "record.json")
+	if rinfo, rerr := os.Stat(recordPath); rerr == nil && !rinfo.ModTime().Before(pinfo.ModTime()) {
+		// A later primary write already superseded this sidecar.
+		_ = os.Remove(p)
+		return nil
+	}
+	if err := persistSpoolEnvelope(dir, env); err != nil {
+		return err
+	}
+	_ = os.Remove(p)
+	return nil
+}
+
 func readHandoff(dir string) spoolHandoff {
 	h := spoolHandoff{Version: 1, Uploaded: map[string]struct {
 		Digest string `json:"digest"`
