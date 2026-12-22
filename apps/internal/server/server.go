@@ -457,6 +457,8 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		// human to-do, not even for the moment between due and re-drive.
 		x.Status = "blocked"
 		x.WaitKind = d.Wait.Kind
+		next := d.Wait.Next
+		x.WaitNext = &next
 		x.Detail = waitLine(d.Wait)
 	case d.Hold != "":
 	case s.wait(n, i.ID) != "":
