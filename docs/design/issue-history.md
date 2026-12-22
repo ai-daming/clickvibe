@@ -222,3 +222,46 @@ Server 侧除工单事件、归档和成果原件外，还存在若干非产物�
 条，计数即显示未知——一条被剥掉的周期足以丢掉一次触发；正值计数不受
 影响，始终真实。#636 之后的完整记录（含 210 天摘要后的记录）零照常
 可证，第 1、31、211 天的读数一致。
+
+## 分段低频归档转存（#644）
+
+实现位于 `apps/internal/server/tier.go`，运维入口见
+[apps/README.md](../../apps/README.md#独立备份恢复核验与低频归档转存)。
+默认本地永久留存；只有显式配置的授权目的地（Server 环境
+`CV_TIER_DEST`，授权挂载文件系统上的绝对目录）启用转存，且只有另设
+`CV_TIER_RELEASE=1` 加一份经独立核验的备份凭证才允许释放本地冗余分
+段副本。转存与独立备份是两回事：仅一份转存副本永远不构成删除本地原
+件的依据。
+
+- **登记（catalog）**：`<data_dir>/tier/catalog.json` 按分段原始路径
+  逐条记录已核验副本的位置、压缩字节摘要与状态（`offloaded`/
+  `released`）。条目以原始路径为主键，重试永不产生重复记录。
+- **转存**：`offload` 增量且可续传——已登记且目的地副本核验过的分段
+  跳过，中断只留下目的地暂存 `.new` 文件由下一轮替换；失败轮次不改
+  头部、不改登记状态、不删来源。目的地布局镜像
+  `<dest>/issuearchive/<hash>/segments/<file>`。
+- **按需取回**：`retrieve` 核验目的地摘要后经与归档相同的暂存改名路
+  径还原。取回接在分段解码的唯一入口上，本地缺失已转存段时查询、搜
+  索、索引重建等所有读路径按原标识自动取回，投影无感。
+- **释放门禁（fail closed）**：`release` 要求 `CV_TIER_RELEASE=1`
+  （依赖 `CV_TIER_DEST`）、存在独立备份凭证
+  `<data_dir>/tier/backup-proof.json`（由 `clickvibe-backup mark` 写
+  入：`{version, backup_dest, manifest, verified_at, ok,
+  source_data_dir}`），凭证的备份目的地必须与转存目的地不同、
+  `source_data_dir` 必须匹配本 `data_dir`、且确切清单（按清单文件自
+  身摘要匹配）覆盖待释放分段的现行字节并在备份目的地现地重新校验通
+  过。任一存疑即固定原因失败（`tier_release_disabled`、
+  `independent_backup_unverified`、`backup_destination_is_tier_destination`、
+  `proof_source_data_dir_mismatch`、`proof_manifest_missing`、
+  `proof_manifest_digest_mismatch`、`proof_segment_not_in_manifest`、
+  `proof_object_unverified`、`tier_digest_mismatch`、
+  `tier_dest_copy_missing` 等），本地原件原样保留；通过后只删除登记
+  为 `offloaded` 的本地分段文件，登记翻为 `released`。
+- **状态**：`GET /api/tier`（控制台基本认证）返回目的地容量
+  （statfs）、已转存/已释放字节、最近操作与失败原因；`POST /api/tier`
+  以 `op` 区分 `offload`/`retrieve`/`release`。维护循环不自动转存，
+  全部为运维显式触发。
+- **边界**：增量、断点续传、独立恢复与转存取回均在隔离目的地验证；
+  真实异机（另机、云挂载等）的启用是运维动作，程序不区分目的地来源，
+  也不验证远端可达性、带宽或留存策略。无授权目的地时只有本地留存与
+  容量提醒。
