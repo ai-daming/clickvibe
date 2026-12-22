@@ -256,6 +256,10 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			s.serveStorage(w, r)
 			return
 		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/usage" {
+			s.serveUsage(w, r)
+			return
+		}
 		if r.URL.Path == "/api/tier" {
 			s.serveTier(w, r)
 			return
