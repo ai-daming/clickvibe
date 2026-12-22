@@ -513,13 +513,19 @@ func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 	return items, nil
 }
 func (s *Server) Create(ctx context.Context, name, title, body, id string) (p.Issue, error) {
-	unlock := s.pl(name)
-	unlock.Lock()
-	defer unlock.Unlock()
 	h := s.hosts[name]
 	if h == nil || strings.TrimSpace(title) == "" || id == "" {
 		return p.Issue{}, errors.New("project, title and request ID required")
 	}
+	// Requests are coordinated by project+request ID (#765): independent
+	// request IDs create concurrently, replays of the same ID serialize,
+	// and legacy project-lock writers and maintenance still exclude this
+	// path through the shared compatibility gate.
+	unlock, err := s.lockRequest(ctx, name, id)
+	if err != nil {
+		return p.Issue{}, err
+	}
+	defer unlock()
 	path := filepath.Join(s.root, "requests", hash(name, id))
 	var prev struct {
 		Digest string

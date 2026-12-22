@@ -356,6 +356,18 @@ func (k *keyedLocks) count() int {
 	return len(k.entries)
 }
 
+// refs reports how many holders and waiters currently pin one key. Tests
+// use it to observe that a second caller is parked on the same mutex
+// object before the holder releases.
+func (k *keyedLocks) refs(key lockKey) int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if e := k.entries[key]; e != nil {
+		return e.refs
+	}
+	return 0
+}
+
 // lockProject acquires the project's exclusive legacy-compatible lock with
 // context cancellation. Migrated issue/request writers use the shared form
 // below; old writers keep calling s.pl(project) directly.
