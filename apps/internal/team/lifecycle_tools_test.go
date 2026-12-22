@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -243,7 +244,7 @@ func TestHandoffLifecycleEvidence(t *testing.T) {
 
 // A credentials-bearing cv_exec invocation keeps the full redacted output as
 // the evidence body while the reply stays bounded; a secret never reaches
-// the archive.
+// the archive — in the stdout stream, the pre-exec report or the arguments.
 func TestExecToolEvidenceFullRedactedOutput(t *testing.T) {
 	tm, sink, _ := evidenceTeam(t)
 	tm.models.ShellFallback = []string{"bash"}
@@ -269,12 +270,169 @@ func TestExecToolEvidenceFullRedactedOutput(t *testing.T) {
 	if args := summaryBody(t, tm, js, "bodies/arguments.json"); strings.Contains(args, secret) {
 		t.Fatalf("arguments body carries the secret: %q", args)
 	}
-	out := summaryBody(t, tm, js, "bodies/output.txt")
+	out := summaryBody(t, tm, js, "bodies/stdout.raw")
 	if !strings.Contains(out, "head-") || !strings.Contains(out, "-tail") {
 		t.Fatalf("full output not captured: %q", out)
 	}
 	if strings.Contains(out, secret) {
 		t.Fatalf("output body carries the secret: %q", out)
+	}
+	// The pre-exec report carries the identity, the real workdir label and a
+	// clean structured exit, written before the command ran.
+	rep := checkEvidenceReport(t, []byte(summaryBody(t, tm, js, "bodies/report.json")))
+	if rep.Status != "complete" || rep.Outcome != "passed" || rep.Member != "api" || rep.Delegation != 2 {
+		t.Fatalf("report identity/outcome wrong: %+v", rep)
+	}
+	if rep.ExitCode == nil || *rep.ExitCode != 0 || rep.Started == nil || !*rep.Started {
+		t.Fatalf("report exit facts wrong: %+v", rep)
+	}
+	if rep.Workdir == "" || rep.Command == "" || rep.DurationMS == nil {
+		t.Fatalf("report workdir/command/duration wrong: %+v", rep)
+	}
+	if strings.Contains(rep.Command, secret) {
+		t.Fatalf("report command carries the secret: %q", rep.Command)
+	}
+}
+
+// A failing cv_exec archives both streams whole — stdout and stderr — and
+// the structured report keeps the observed exit code; the command's return
+// contract (error, bounded reply) is unchanged.
+func TestExecToolEvidenceFailureDualStreams(t *testing.T) {
+	tm, sink, _ := evidenceTeam(t)
+	tm.models.ShellFallback = []string{"bash"}
+	me := tm.members["api"]
+	me.argv = []string{"bash"}
+	me.wt = tm.dir
+	me.deleg = 1
+	sess := newSession(context.Background(), tm, me, false)
+	secret := "hv-Fail7kQz"
+	t.Setenv("CV_LIFECYCLE_TEST_SECRET", secret) // its value is redacted everywhere
+	if reply := sess.call("x1", "cv_exec", json.RawMessage(
+		fmt.Sprintf(`{"command":"echo OUT-LINE; echo %s >&2; exit 3"}`, secret))); !reply.IsError {
+		t.Fatal("failing command must stay a failed tool call")
+	}
+	js := evidenceSummaries(t, sink, EvidenceTool)[0]
+	if js.Outcome != "error" {
+		t.Fatalf("tool record outcome %q, want error", js.Outcome)
+	}
+	if out := summaryBody(t, tm, js, "bodies/stdout.raw"); !strings.Contains(out, "OUT-LINE") {
+		t.Fatalf("stdout not captured: %q", out)
+	}
+	if errOut := summaryBody(t, tm, js, "bodies/stderr.raw"); !strings.Contains(errOut, "[redacted]") || strings.Contains(errOut, secret) {
+		t.Fatalf("stderr not captured redacted: %q", errOut)
+	}
+	rep := checkEvidenceReport(t, []byte(summaryBody(t, tm, js, "bodies/report.json")))
+	if rep.Outcome != "failed" || rep.ExitCode == nil || *rep.ExitCode != 3 {
+		t.Fatalf("report exit facts wrong: %+v", rep)
+	}
+	if rep.StderrBytes <= 0 || rep.StdoutBytes <= 0 {
+		t.Fatalf("report stream sizes wrong: %+v", rep)
+	}
+	if rep.Cause == "" {
+		t.Fatal("a failed command must name its cause")
+	}
+}
+
+// A command cut by its context timeout keeps everything it produced before
+// the cut: the streamed stdout survives in the archive, the report names
+// the interruption and its gap, and the record is never marked successful.
+func TestExecToolEvidenceInterruptKeepsCapturedStreams(t *testing.T) {
+	tm, sink, _ := evidenceTeam(t)
+	tm.models.ShellFallback = []string{"bash"}
+	me := tm.members["api"]
+	me.argv = []string{"bash"}
+	me.wt = tm.dir
+	me.deleg = 1
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	sess := newSession(ctx, tm, me, false)
+	if reply := sess.call("x1", "cv_exec", json.RawMessage(
+		`{"command":"echo BEFORE-CUT; sleep 30"}`)); !reply.IsError {
+		t.Fatal("an interrupted command must not succeed")
+	}
+	js := evidenceSummaries(t, sink, EvidenceTool)[0]
+	if js.Outcome == "ok" {
+		t.Fatal("interrupted record must not be ok")
+	}
+	if out := summaryBody(t, tm, js, "bodies/stdout.raw"); !strings.Contains(out, "BEFORE-CUT") {
+		t.Fatalf("output captured before the cut not archived: %q", out)
+	}
+	rep := checkEvidenceReport(t, []byte(summaryBody(t, tm, js, "bodies/report.json")))
+	if rep.Outcome == "passed" || rep.Outcome == "failed" {
+		t.Fatalf("report must name the interruption, got %q", rep.Outcome)
+	}
+	found := false
+	for _, g := range append(rep.Gaps, js.Gaps...) {
+		if strings.Contains(g, "did not finish") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("interruption gap not named: %v / %v", rep.Gaps, js.Gaps)
+	}
+}
+
+// The pre-exec report carries the worktree's identity, directory and
+// version — commit and dirty state, read while the member's workspace is
+// still alive — before the command runs.
+func TestExecToolEvidencePreExecVersion(t *testing.T) {
+	tm, sink, _ := evidenceTeam(t)
+	tm.models.ShellFallback = []string{"bash"}
+	me := tm.members["api"]
+	me.argv = []string{"bash"}
+	repo := t.TempDir()
+	for _, args := range [][]string{
+		{"init", "-q"}, {"config", "user.email", "t@example.com"}, {"config", "user.name", "t"},
+		{"commit", "--allow-empty", "-m", "base"},
+	} {
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	me.wt = repo
+	// An untracked file exists before the command runs: the pre-exec dirty
+	// state must say so, not clean.
+	if err := os.WriteFile(filepath.Join(repo, "untracked.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sess := newSession(context.Background(), tm, me, false)
+	if reply := sess.call("x1", "cv_exec", json.RawMessage(`{"command":"echo done"}`)); reply.IsError {
+		t.Fatalf("exec: %s", reply.Content[0]["text"])
+	}
+	js := evidenceSummaries(t, sink, EvidenceTool)[0]
+	rep := checkEvidenceReport(t, []byte(summaryBody(t, tm, js, "bodies/report.json")))
+	if want := headSHA(t, repo); rep.Commit != want {
+		t.Fatalf("pre-exec commit %q, want %q", rep.Commit, want)
+	}
+	if rep.Dirty == nil || !*rep.Dirty {
+		t.Fatalf("pre-exec dirty state wrong: %+v", rep.Dirty)
+	}
+	if rep.Member != "api" || rep.Role != "worker" || rep.Delegation != 0 {
+		t.Fatalf("report identity wrong: %+v", rep)
+	}
+}
+
+// An over-long output keeps its middle checkable in the archived stream:
+// the streamed stdout.raw holds the full output, the bounded reply keeps
+// only head and tail.
+func TestExecToolEvidenceLongOutputMiddleCheckable(t *testing.T) {
+	tm, sink, _ := evidenceTeam(t)
+	tm.models.ShellFallback = []string{"bash"}
+	me := tm.members["api"]
+	me.argv = []string{"bash"}
+	me.wt = tm.dir
+	sess := newSession(context.Background(), tm, me, false)
+	cmd := `i=0; while [ $i -lt 2000 ]; do echo LINE-$i-AAAA; i=$((i+1)); done`
+	if reply := sess.call("x1", "cv_exec", json.RawMessage(
+		fmt.Sprintf(`{"command":%q}`, cmd))); reply.IsError {
+		t.Fatalf("exec: %s", reply.Content[0]["text"])
+	}
+	js := evidenceSummaries(t, sink, EvidenceTool)[0]
+	out := summaryBody(t, tm, js, "bodies/stdout.raw")
+	if !strings.Contains(out, "LINE-0-AAAA") || !strings.Contains(out, "LINE-1999-AAAA") ||
+		!strings.Contains(out, "LINE-999-AAAA") {
+		t.Fatalf("streamed output lost its middle: %d bytes", len(out))
 	}
 }
 

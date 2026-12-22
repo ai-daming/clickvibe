@@ -109,21 +109,22 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 }
 
 type toolSession struct {
-	ctx      context.Context
-	team     *team
-	me       *member
-	defs     []modeltools.Definition
-	prog     *progressTracker // tool-call activity signal for the member watchdog
-	gen      int              // the member history generation this session was born in
-	reply    bool
-	mu       sync.Mutex
-	receipts map[string]receipt
-	next     operation
-	used     bool
-	closed   bool
-	attempt  int         // 1-based attempt within this member round (fallback order); set by the round loop
-	launch   *launchSpan // one actual CLI launch; nil without an attached journal
-	lastRaw  string      // cv_exec's full redacted output before the reply bound; evidence body only
+	ctx       context.Context
+	team      *team
+	me        *member
+	defs      []modeltools.Definition
+	prog      *progressTracker // tool-call activity signal for the member watchdog
+	gen       int              // the member history generation this session was born in
+	reply     bool
+	mu        sync.Mutex
+	receipts  map[string]receipt
+	next      operation
+	used      bool
+	closed    bool
+	attempt   int           // 1-based attempt within this member round (fallback order); set by the round loop
+	launch    *launchSpan   // one actual CLI launch; nil without an attached journal
+	execIdent EvidenceIdent       // cv_exec's preallocated evidence identity; Kind empty otherwise
+	execBodies map[string]string // cv_exec's run bodies (exit report, full stdout); nil otherwise
 }
 type receipt struct {
 	key    string
@@ -177,13 +178,19 @@ func (t *team) emitEvidence(m *member, rec EvidenceRecord) {
 	if j == nil {
 		return
 	}
+	// The sequence is preallocated by streaming producers (cv_exec) that
+	// need the attributable spool open while their source is live; every
+	// other record takes the next one here.
 	t.mu.Lock()
-	if t.evdSeq == nil {
-		t.evdSeq = map[string]int{}
+	seq := rec.Ident.Seq
+	if seq == 0 {
+		if t.evdSeq == nil {
+			t.evdSeq = map[string]int{}
+		}
+		key := rec.Ident.Kind + "\x00" + m.id
+		t.evdSeq[key]++
+		seq = t.evdSeq[key]
 	}
-	key := rec.Ident.Kind + "\x00" + m.id
-	t.evdSeq[key]++
-	seq := t.evdSeq[key]
 	if rec.Ident.Member == "" || rec.Ident.Deleg < 0 {
 		rec.Ident.Member, rec.Ident.Deleg = m.id, m.deleg
 	}
@@ -203,6 +210,21 @@ func (t *team) emitEvidence(m *member, rec EvidenceRecord) {
 	}
 	rec.Ident.Seq = seq
 	j.EvidenceRecord(rec)
+}
+
+// nextEvidenceSeq allocates one 1-based per-kind per-member sequence from
+// the team's shared evidence ledger, so a streaming producer can open its
+// attributable spool before its source runs and the closed record pairs
+// with exactly that sequence.
+func (t *team) nextEvidenceSeq(kind, member string) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.evdSeq == nil {
+		t.evdSeq = map[string]int{}
+	}
+	key := kind + "\x00" + member
+	t.evdSeq[key]++
+	return t.evdSeq[key]
 }
 
 // endWorktreeSnapshot records the member workspace while it is still alive
@@ -319,6 +341,13 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 	// The snapshot carries only a recognized fixed tool label; the raw
 	// arguments — and an unrecognized name — never leave the team.
 	s.setActivity(protocol.SafeActivity(name))
+	// cv_exec streams its dual output into the record's spool while the
+	// command is live, so its attributable identity and sequence are
+	// allocated before the run and pair the record afterwards.
+	if name == "cv_exec" {
+		s.execIdent = t.evidenceIdent(EvidenceTool, m)
+		s.execIdent.Seq = t.nextEvidenceSeq(EvidenceTool, m.id)
+	}
 	request := string(args)
 	if name == "cv_exec" {
 		request = redactSecrets(request)
@@ -348,15 +377,19 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 	if resultCut {
 		gaps = append(gaps, "bodies/result.txt truncated at the archive cap")
 	}
-	if name == "cv_exec" {
-		full, fullCut := evidenceBody(s.lastRaw)
-		bodies["bodies/output.txt"] = full
-		s.lastRaw = ""
-		if fullCut {
-			gaps = append(gaps, "bodies/output.txt middle truncated at the archive cap")
+	ident := s.execIdent
+	if name != "cv_exec" {
+		ident = s.team.evidenceIdent(kind, s.me)
+	} else {
+		// The exec run's structured exit facts and the complete redacted
+		// stdout join the arguments and result in the same record: exactly
+		// one record per invocation, no duplicated archive.
+		for rel, body := range s.execBodies {
+			bodies[rel] = body
 		}
+		s.execBodies = nil
 	}
-	s.team.emitEvidence(s.me, EvidenceRecord{Ident: s.team.evidenceIdent(kind, s.me),
+	s.team.emitEvidence(s.me, EvidenceRecord{Ident: ident,
 		Outcome: outcome, Cause: cause, StartedAt: started, EndedAt: time.Now(),
 		Bodies: bodies, Gaps: gaps})
 	kind2 := "tool_result"
@@ -426,14 +459,25 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		if err != nil {
 			return "", err
 		}
+		// cv_exec's identity was preallocated by the handler before invoke,
+		// so the streaming spool opens under the sequence that pairs the
+		// closed record.
+		execIdent := s.execIdent
 		s.observeCommand(cmd, "started", "")
 		// The command is a subprocess of this claim too: record its group for
 		// the crash sweep, like every model session — a fallback shell, a
 		// build or a test run left behind by a crash is reaped the same way.
-		out, err := runIsolatedNotify(s.ctx, []string{"sh", "-c", cmd}, s.me.wt, "", env, nil, s.team.recordSession, s.prog.touch)
-		// The evidence body keeps the full redacted output before the reply
-		// is bounded: the middle of an over-long output stays checkable.
-		s.lastRaw = redactSecrets(out)
+		// The evidence half streams the redacted dual output into the record's
+		// spool while the command is live and writes the structured exit
+		// facts; the sandbox, watchdog tap, whole-stdout return and error
+		// wording are exactly the old runIsolatedNotify path's.
+		out, execBodies, execGaps, err := s.team.runExecEvidence(s.ctx, []string{"sh", "-c", cmd}, s.me.wt, env,
+			s.team.evidenceJournalOf(), execIdent, cmd, s.team.recordSession, s.prog.touch)
+		s.execBodies = execBodies
+		var gaps []string
+		gaps = append(gaps, execGaps...)
+		// The reply stays bounded: the full redacted output lives in the
+		// record's bodies/stdout.raw, the bound contracts keep their bytes.
 		out = bound(redactSecrets(out))
 		if err != nil {
 			err = fmt.Errorf("%w %s", err, oneLine(out))
