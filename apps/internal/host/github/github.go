@@ -60,6 +60,21 @@ func (e *ciStateError) CIWaitText() string {
 
 func (e *ciStateError) CIState() string { return e.state }
 
+// CIRefusalText renders the repository's own refusal — the failed
+// "merge state" pseudo-job, a draft PR or a conflict — as the user-facing
+// Chinese cause with the action it implies. The English verdict stays in
+// the bounded diagnosis and the audit trail.
+func (e *ciStateError) CIRefusalText() string {
+	switch e.cause {
+	case "PR is a draft":
+		return "PR 仍是草稿，需在 GitHub 上退出草稿后才能合入"
+	case "PR has conflicts with the base branch":
+		return "PR 与目标分支存在冲突，需先解决冲突再合入"
+	default:
+		return "GitHub 拒绝合入，请检查 PR 状态"
+	}
+}
+
 // CIJob names the required check whose state the gate judged, so a
 // diagnosis that cannot fetch evidence still carries the known job name.
 func (e *ciStateError) CIJob() string { return e.job }

@@ -67,7 +67,7 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 		// due claim re-runs the issue with the recorded facts. The reason
 		// keeps the summary's tail: the run's own cause line — where the
 		// real limit statement sits — is what survives the bound.
-		if e := s.armWaitUntil(ctx, pr, i, &d, "model", p.DiagnosticTail(r.Summary), proofUnknown, r.RetryAt); e != nil {
+		if e := s.armWaitUntil(ctx, pr, i, &d, "model", p.DiagnosticTail(r.Summary), proofUnknown, r.RetryAt, false); e != nil {
 			return e
 		}
 		return s.release(key, i, &d)
@@ -878,19 +878,22 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 			// The CI verdict was served before the adapter issued a merge: the
 			// failure proves no merge was written, so the wait carries the
 			// proof that lets the due pass re-drive land.
-			return s.armWait(ctx, pr, i, d, "checks", waitReason, proofPreWrite)
+			return s.armCIWait(ctx, pr, i, d, waitReason)
 		} else if ci.CIState() == "failed" {
 			if isMergeStateRefusal(writeErr) {
 				// A draft or a conflicting merge state is the repository's
 				// own explicit refusal: a plain, visible return that never
-				// spends the CI-fix budget and never reads a diagnosis.
+				// spends the CI-fix budget and never reads a diagnosis. The
+				// user line names the Chinese stage, cause and action; the
+				// bounded English verdict stays as the diagnosis (#663).
+				refusal := "托管门禁拒绝合入：" + mergeRefusalText(writeErr) + "（诊断：" + Safe(writeErr) + "）"
 				if x.Queue != nil {
 					if paused, err := s.queueCharge(ctx, pr, i, d, Safe(writeErr), x.PR.Base); err != nil || paused {
 						return err
 					}
-					return s.queueWithdraw(ctx, pr, i, d, "hosted checks: "+Safe(writeErr))
+					return s.queueWithdraw(ctx, pr, i, d, refusal)
 				}
-				return s.returnToLead(ctx, pr, i, d, "hosted checks: "+Safe(writeErr))
+				return s.returnToLead(ctx, pr, i, d, refusal)
 			}
 			// The diagnosis reads what the failed checks left behind — bound
 			// to the exact candidate, bounded and redacted — before the

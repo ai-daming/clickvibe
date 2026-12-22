@@ -70,6 +70,13 @@ type extWait struct {
 	// its failures keep counting in this chain; only a genuinely different
 	// candidate opens a fresh one.
 	Cand string `json:"cand,omitempty"`
+	// Fault marks a checks-kind wait armed by a transient external read
+	// failure (the merge gate's own read was lost, a lane read failed)
+	// rather than a genuine hosted-CI pending verdict. The schedule is
+	// identical — the same kind, the same backoff — only the user-facing
+	// line differs: an external fault must not read as a normal CI wait.
+	// Records persisted before the field existed keep the CI wording.
+	Fault bool `json:"fault,omitempty"`
 	// Progress stamps that a delivery stage genuinely completed since the
 	// last armed failure — a write the reads confirmed. The next failure of
 	// a different interrupted step then opens a fresh segment: the completed
@@ -119,7 +126,11 @@ func tailWithin(s string, budget int) string {
 func waitLine(w *extWait) string {
 	head := "外部服务暂时不可用，自动退避等待（第 " + strconv.Itoa(w.Count) + " 次，将于 " +
 		w.Next.Format("2006-01-02 15:04:05") + " 自动重试，无需人工介入）："
-	if w.Kind == "checks" {
+	// A checks-kind wait is a normal hosted-CI wait only when it was armed
+	// from a genuine pending verdict; one armed by a transient external
+	// read failure (Fault) keeps the same schedule but shows the fault
+	// wording, so a lost GitHub read never masquerades as healthy CI.
+	if w.Kind == "checks" && !w.Fault {
 		head = "正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 " + strconv.Itoa(w.Count) + " 次，将于 " +
 			w.Next.Format("2006-01-02 15:04:05") + " 自动复检）："
 	}
@@ -147,10 +158,21 @@ const (
 // segment with its own count and first-failure time. The decision record
 // is the only write: a restarted Server resumes the same schedule from it.
 func (s *Server) armWait(ctx context.Context, pr p.Project, i p.Issue, d *decision, kind, reason string, proof writeProof) error {
-	return s.armWaitUntil(ctx, pr, i, d, kind, reason, proof, time.Time{})
+	// Every arm through here is a transient external failure of the
+	// interrupted step; a checks kind it produces is a fault, never a
+	// genuine pending verdict.
+	return s.armWaitUntil(ctx, pr, i, d, kind, reason, proof, time.Time{}, kind == "checks")
 }
 
-func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *decision, kind, reason string, proof writeProof, retryAt time.Time) error {
+// armCIWait arms the one genuine hosted-CI wait: the merge gate's own
+// pre-merge read served a pending verdict, the merge was never issued, and
+// the backoff only re-reads the gate. Same kind and schedule as a faulted
+// checks wait; only the user-facing line presents it as normal CI.
+func (s *Server) armCIWait(ctx context.Context, pr p.Project, i p.Issue, d *decision, reason string) error {
+	return s.armWaitUntil(ctx, pr, i, d, "checks", reason, proofPreWrite, time.Time{}, false)
+}
+
+func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *decision, kind, reason string, proof writeProof, retryAt time.Time, fault bool) error {
 	now := s.now()
 	w := d.Wait
 	switch {
@@ -165,6 +187,7 @@ func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *d
 	}
 	w.Progress = false
 	w.Kind, w.Reason = kind, reason
+	w.Fault = fault
 	w.Count++
 	if !retryAt.IsZero() && retryAt.After(now) && retryAt.Sub(now) <= maxExplicitWaitWindow {
 		next := retryAt.Add(retryAtBuffer)

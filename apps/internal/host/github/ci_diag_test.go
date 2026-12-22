@@ -1141,3 +1141,21 @@ func TestCIWaitTextNamesPendingChecksInChinese(t *testing.T) {
 		t.Fatalf("the merge-state pseudo-job names GitHub's readiness: %q", merge.CIWaitText())
 	}
 }
+
+// The repository's own refusal reads as the Chinese cause with its action;
+// the English verdict stays only in the diagnosis and the audit trail.
+func TestCIRefusalTextNamesDraftAndConflictInChinese(t *testing.T) {
+	t.Parallel()
+	draft := &ciStateError{job: "merge state", state: "failed", cause: "PR is a draft"}
+	if !strings.Contains(draft.CIRefusalText(), "草稿") || strings.Contains(draft.CIRefusalText(), "自动合入") {
+		t.Fatalf("the draft refusal names its cause and the human action: %q", draft.CIRefusalText())
+	}
+	conflict := &ciStateError{job: "merge state", state: "failed", cause: "PR has conflicts with the base branch"}
+	if !strings.Contains(conflict.CIRefusalText(), "冲突") {
+		t.Fatalf("the conflict refusal names its cause and the human action: %q", conflict.CIRefusalText())
+	}
+	other := &ciStateError{job: "merge state", state: "failed", cause: "PR is closed, not open"}
+	if other.CIRefusalText() == "" {
+		t.Fatal("an untyped refusal still carries a readable fallback")
+	}
+}
