@@ -1,0 +1,336 @@
+package server
+
+// The shared two-phase terminal gate (#768): the exact cycle, the latest
+// decision and the lease are validated under the issue's keyed authority
+// on both sides of one bounded, lock-free host read, so a stale closed or
+// open host result, a mid-round cycle change, a re-claim, a failed mark
+// or decision read or a busy issue can never let an archive, cleanup or
+// legacy-import round clear, stamp or reclaim against a newer local fact.
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+// terminalGateHost wraps the test fixture and holds every host read at a gate, so
+// a test can change durable state while the bounded host read is in
+// flight — exactly the interleaving the two-phase contract guards.
+type terminalGateHost struct {
+	*fixture
+	gate    chan struct{}
+	entered atomic.Int64
+	gateLoc sync.Mutex
+	opened  bool
+}
+
+func newTerminalGateHost(f *fixture) *terminalGateHost {
+	return &terminalGateHost{fixture: f, gate: make(chan struct{})}
+}
+
+// releaseGate unblocks the next (or current) gated host read.
+func (h *terminalGateHost) releaseGate() {
+	h.gateLoc.Lock()
+	defer h.gateLoc.Unlock()
+	if !h.opened {
+		h.opened = true
+		close(h.gate)
+	}
+}
+
+func (h *terminalGateHost) Get(ctx context.Context, id string) (p.Issue, error) {
+	h.entered.Add(1)
+	<-h.gate
+	return h.fixture.Get(ctx, id)
+}
+
+// gateSetup finishes one issue so a real terminal mark and a closed,
+// merged decision exist, and swaps the project's host for the gated one.
+func gateSetup(t *testing.T, s *Server, f *fixture) (*terminalGateHost, p.Job, endMark) {
+	t.Helper()
+	j, _ := finishIssue(t, s, f)
+	m, ok := s.readIssueEnd("demo", j.Issue.ID)
+	if !ok || m.EndedAt.IsZero() {
+		t.Fatal("finished issue carries no timed end mark")
+	}
+	gh := newTerminalGateHost(f)
+	s.hosts["demo"] = gh
+	return gh, j, m
+}
+
+// endGateVerify runs confirmIssueTerminal in a second goroutine with a
+// timed mark, waits until its host read is parked at the gate (the gated
+// host counts its own entries before blocking), lets the test mutate
+// durable state, then releases the gate and returns the verdict.
+func endGateVerify(t *testing.T, s *Server, gh *terminalGateHost, j p.Job, m endMark, mutate func()) terminalGateResult {
+	t.Helper()
+	done := make(chan terminalGateResult, 1)
+	go func() {
+		done <- s.confirmIssueTerminal(context.Background(), "demo", j.Issue.ID, m, terminalGateOpts{})
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for gh.entered.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if gh.entered.Load() == 0 {
+		t.Fatal("host read never reached the gate")
+	}
+	if mutate != nil {
+		mutate()
+	}
+	gh.releaseGate()
+	return <-done
+}
+
+func TestTerminalGateConfirm(t *testing.T) {
+	s, f, _, _ := setup(t, false)
+	gh, j, m := gateSetup(t, s, f) // gate stays closed; this test must never reach the host
+
+	gh.releaseGate() // not an interleaving test; the host read must pass
+
+	res := s.confirmIssueTerminal(context.Background(), "demo", j.Issue.ID, m, terminalGateOpts{})
+	if res.Verdict != terminalConfirmed || !res.HostClosed || res.Err != nil {
+		t.Fatalf("verdict %s err %v", res.Verdict, res.Err)
+	}
+	if res.Unlock != nil {
+		t.Fatal("unheld confirm must not carry an unlock")
+	}
+	if !res.Mark.EndedAt.Equal(m.EndedAt) || !res.Decision.Delivery.PR.Merged {
+		t.Fatalf("result does not carry the validated pass state: %+v", res)
+	}
+}
+
+func TestTerminalGateHoldKeepsIssueAuthority(t *testing.T) {
+	s, f, _, _ := setup(t, false)
+	gh, j, m := gateSetup(t, s, f)
+	gh.releaseGate() // not an interleaving test; the host read must pass
+
+	res := s.confirmIssueTerminal(context.Background(), "demo", j.Issue.ID, m, terminalGateOpts{Hold: true})
+	if res.Verdict != terminalConfirmed || res.Unlock == nil {
+		t.Fatalf("verdict %s unlock nil=%v", res.Verdict, res.Unlock == nil)
+	}
+	// The authority is still held: a competing claim admission cannot
+	// take the issue lock while the caller reclaims.
+	if _, ok := s.tryLockIssue(context.Background(), "demo", j.Issue.ID); ok {
+		res.Unlock()
+		t.Fatal("held authority did not exclude a competing issue lock")
+	}
+	res.Unlock()
+	unlock, ok := s.tryLockIssue(context.Background(), "demo", j.Issue.ID)
+	if !ok {
+		t.Fatal("unlock did not release the issue authority")
+	}
+	unlock()
+}
+
+func TestTerminalGateReopenBetweenPhases(t *testing.T) {
+	s, f, _, root := setup(t, false)
+	gh, j, m := gateSetup(t, s, f)
+	// The host reports the issue reopened while its local mark and
+	// decision still read closed: the stale closed result must not act —
+	// the mark is withdrawn under the held authority, data retained.
+	f.issues[0].Closed = false
+	res := endGateVerify(t, s, gh, j, m, nil)
+	_ = root
+	if res.Verdict != terminalReopened {
+		t.Fatalf("verdict %s", res.Verdict)
+	}
+	if _, ok := s.readIssueEnd("demo", j.Issue.ID); ok {
+		t.Fatal("reopened issue kept its end mark")
+	}
+}
+
+func TestTerminalGateCycleChangedDuringHostRead(t *testing.T) {
+	s, f, _, _ := setup(t, false)
+	gh, j, m := gateSetup(t, s, f)
+	// A re-delivery opens a new cycle while the host read is parked: the
+	// stale result from the old cycle must not confirm the old mark.
+	res := endGateVerify(t, s, gh, j, m, func() {
+		s.markIssueEnd("demo", j.Issue.ID, m.EndedAt.Add(time.Minute))
+	})
+	if res.Verdict != terminalMarkChanged {
+		t.Fatalf("verdict %s", res.Verdict)
+	}
+	// The new cycle's mark survives untouched.
+	cur, ok := s.readIssueEnd("demo", j.Issue.ID)
+	if !ok || !cur.EndedAt.Equal(m.EndedAt.Add(time.Minute)) {
+		t.Fatalf("cycle mark disturbed: %+v ok=%v", cur, ok)
+	}
+}
+
+func TestTerminalGateClaimDuringHostRead(t *testing.T) {
+	s, f, _, _ := setup(t, false)
+	gh, j, m := gateSetup(t, s, f)
+	// A claim arrives while the host read is parked: the stale closed
+	// result must never confirm over live ownership.
+	res := endGateVerify(t, s, gh, j, m, func() {
+		s.leases.Lock()
+		s.active["gate-claim"] = &lease{Job: p.Job{Claim: "gate-claim",
+			Project: p.Project{Name: "demo"}, Issue: p.Issue{ID: j.Issue.ID}},
+			Until: s.now().Add(time.Hour)}
+		s.leases.Unlock()
+	})
+	if res.Verdict != terminalActiveLease {
+		t.Fatalf("verdict %s", res.Verdict)
+	}
+	// The mark is untouched: the lease, not a stale result, decides.
+	if _, ok := s.readIssueEnd("demo", j.Issue.ID); !ok {
+		t.Fatal("end mark withdrawn by a stale result over a live claim")
+	}
+	// And once the claim completes and releases during the host read, the
+	// latest durable authority — no lease — confirms: a transiently held
+	// lease is judged against the state phase two actually reads.
+	s.leases.Lock()
+	delete(s.active, "gate-claim")
+	s.leases.Unlock()
+	gh2 := newTerminalGateHost(f)
+	s.hosts["demo"] = gh2
+	res2 := endGateVerify(t, s, gh2, j, m, nil)
+	if res2.Verdict != terminalConfirmed {
+		t.Fatalf("post-release verdict %s err %v", res2.Verdict, res2.Err)
+	}
+}
+
+func TestTerminalGateLeaseBlocksBeforeHostRead(t *testing.T) {
+	s, f, _, _ := setup(t, false)
+	gh, j, m := gateSetup(t, s, f)
+	s.leases.Lock()
+	s.active["gate-claim"] = &lease{Job: p.Job{Claim: "gate-claim",
+		Project: p.Project{Name: "demo"}, Issue: p.Issue{ID: j.Issue.ID}},
+		Until: s.now().Add(-time.Minute)} // expired but retained still blocks
+	s.leases.Unlock()
+	res := s.confirmIssueTerminal(context.Background(), "demo", j.Issue.ID, m, terminalGateOpts{})
+	if res.Verdict != terminalActiveLease {
+		t.Fatalf("verdict %s", res.Verdict)
+	}
+	if gh.entered.Load() != 0 {
+		t.Fatal("active lease must end the round before any host read")
+	}
+}
+
+func TestTerminalGateHostErrorKeepsEverything(t *testing.T) {
+	s, f, _, _ := setup(t, false)
+	gh, j, m := gateSetup(t, s, f)
+	gh.releaseGate() // not an interleaving test; the host read must pass
+
+	f.failGet = 1
+	res := s.confirmIssueTerminal(context.Background(), "demo", j.Issue.ID, m, terminalGateOpts{})
+	if res.Verdict != terminalHostError || res.Err == nil {
+		t.Fatalf("verdict %s err %v", res.Verdict, res.Err)
+	}
+	if _, ok := s.readIssueEnd("demo", j.Issue.ID); !ok {
+		t.Fatal("host failure withdrew the end mark")
+	}
+}
+
+func TestTerminalGateMarkReadFailure(t *testing.T) {
+	s, f, _, _ := setup(t, false)
+	gh, j, m := gateSetup(t, s, f)
+	gh.releaseGate() // not an interleaving test; the host read must pass
+
+	// A bound caller whose cycle's mark vanished — withdrawn by a
+	// genuine reactivation elsewhere — matches nothing and keeps out.
+	s.clearIssueEnd("demo", j.Issue.ID)
+	res := s.confirmIssueTerminal(context.Background(), "demo", j.Issue.ID, m, terminalGateOpts{})
+	if res.Verdict != terminalMarkMissing {
+		t.Fatalf("verdict %s", res.Verdict)
+	}
+	// A corrupt mark is no end known: the same conservative verdict.
+	s.markIssueEnd("demo", j.Issue.ID, m.EndedAt)
+	if err := os.WriteFile(s.endmarkPath("demo", j.Issue.ID), []byte("{bogus"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if res := s.confirmIssueTerminal(context.Background(), "demo", j.Issue.ID, m, terminalGateOpts{}); res.Verdict != terminalMarkMissing {
+		t.Fatalf("corrupt mark verdict %s", res.Verdict)
+	}
+}
+
+func TestTerminalGateDecisionErrorKeepsMark(t *testing.T) {
+	s, f, _, root := setup(t, false)
+	gh, j, m := gateSetup(t, s, f)
+	gh.releaseGate() // not an interleaving test; the host read must pass
+
+	// Force the Git decision read to fail: the mark and every record stay
+	// and the cause is diagnosable.
+	s.projects["demo"] = p.Project{Name: "demo", Kind: "local", Path: filepath.Join(root, "gone"), Base: "main"}
+	res := s.confirmIssueTerminal(context.Background(), "demo", j.Issue.ID, m, terminalGateOpts{})
+	if res.Verdict != terminalDecisionError || res.Err == nil {
+		t.Fatalf("verdict %s err %v", res.Verdict, res.Err)
+	}
+	if _, ok := s.readIssueEnd("demo", j.Issue.ID); !ok {
+		t.Fatal("decision read failure withdrew the end mark")
+	}
+}
+
+func TestTerminalGateBusyAndCancelledAndUnhosted(t *testing.T) {
+	s, f, _, _ := setup(t, false)
+	gh, j, m := gateSetup(t, s, f)
+	gh.releaseGate() // not an interleaving test; the host read must pass
+
+	unlock, ok := s.tryLockIssue(context.Background(), "demo", j.Issue.ID)
+	if !ok {
+		t.Fatal("test could not take the issue lock")
+	}
+	res := s.confirmIssueTerminal(context.Background(), "demo", j.Issue.ID, m, terminalGateOpts{})
+	if res.Verdict != terminalBusy || res.Err != nil {
+		t.Fatalf("verdict %s err %v", res.Verdict, res.Err)
+	}
+	unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if res := s.confirmIssueTerminal(ctx, "demo", j.Issue.ID, m, terminalGateOpts{}); res.Verdict != terminalCancelled {
+		t.Fatalf("verdict %s", res.Verdict)
+	}
+	if res := s.confirmIssueTerminal(context.Background(), "other", j.Issue.ID, m, terminalGateOpts{}); res.Verdict != terminalNotHosted {
+		t.Fatalf("verdict %s", res.Verdict)
+	}
+}
+
+func TestTerminalGateLegacyStamp(t *testing.T) {
+	s, f, _, _ := setup(t, false)
+	gh, j, _ := gateSetup(t, s, f)
+	gh.releaseGate()
+	// Legacy record: no mark at all yet — the import target predates end
+	// marks, so the finished issue's own mark is withdrawn for the
+	// simulation. The unbound caller stamps the first trusted time only
+	// after both passes and the host confirmed.
+	s.clearIssueEnd("demo", j.Issue.ID)
+	res := s.confirmIssueTerminal(context.Background(), "demo", j.Issue.ID, endMark{Project: "demo", Issue: j.Issue.ID}, terminalGateOpts{Stamp: true})
+	if res.Verdict != terminalConfirmed {
+		t.Fatalf("verdict %s err %v", res.Verdict, res.Err)
+	}
+	m, ok := s.readIssueEnd("demo", j.Issue.ID)
+	if !ok || m.EndedAt.IsZero() {
+		t.Fatalf("legacy record not stamped: %+v ok=%v", m, ok)
+	}
+	if !res.Mark.EndedAt.Equal(m.EndedAt) {
+		t.Fatal("result does not carry the stamped cycle")
+	}
+	// A caller bound to the stamped cycle confirms against it.
+	if res := s.confirmIssueTerminal(context.Background(), "demo", j.Issue.ID, m, terminalGateOpts{}); res.Verdict != terminalConfirmed {
+		t.Fatalf("bound verdict %s", res.Verdict)
+	}
+	// An unbound caller meeting a mark that appeared is done — the cycle
+	// moved, nothing to stamp twice.
+	if res := s.confirmIssueTerminal(context.Background(), "demo", j.Issue.ID, endMark{}, terminalGateOpts{Stamp: true}); res.Verdict != terminalMarkChanged {
+		t.Fatalf("unbound verdict %s", res.Verdict)
+	}
+	// Host open on a legacy record: nothing is stamped.
+	s.clearIssueEnd("demo", j.Issue.ID)
+	f.issues[0].Closed = false
+	gh2 := newTerminalGateHost(f)
+	s.hosts["demo"] = gh2
+	gh2.releaseGate() // the gate was never reached; open it for Get
+	if res := s.confirmIssueTerminal(context.Background(), "demo", j.Issue.ID, endMark{Project: "demo", Issue: j.Issue.ID}, terminalGateOpts{Stamp: true}); res.Verdict != terminalReopened {
+		t.Fatalf("legacy open verdict %s", res.Verdict)
+	}
+	if _, ok := s.readIssueEnd("demo", j.Issue.ID); ok {
+		t.Fatal("legacy record stamped over an open issue")
+	}
+}
