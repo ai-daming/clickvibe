@@ -33,6 +33,15 @@ type conversation struct {
 	Project string `json:"project"`
 	Chat    string `json:"chat,omitempty"` // feishu chat_id
 	Root    string `json:"root,omitempty"` // feishu topic root message id
+	// Bot records the Feishu app (app_id) that owns this conversation.
+	// Swapping the bot configuration on the same data directory must never
+	// let the new bot continue, confirm or notify on the old bot's
+	// conversations; empty means a Web conversation or a legacy Feishu
+	// conversation created before bot attribution existed. No persisted
+	// source can prove who owns a legacy conversation, so it is never
+	// stamped by the first bot that responds to it: the binding stays
+	// unknown and the conversation keeps serving its chat as before.
+	Bot     string `json:"bot,omitempty"`
 	IssueID string `json:"issue_id,omitempty"`
 	// Auto marks a topic root the connector created itself for a non-Feishu
 	// issue (GitHub/Web) in the bound group chat; there is no original
@@ -51,6 +60,17 @@ type conversation struct {
 	Drafts      []draft               `json:"drafts"`
 	Confirms    map[int]confirmRecord `json:"confirms"`
 	NextVersion int                   `json:"next_version"`
+	// Delivery records the per-part send result of assistant attachments
+	// in the original Feishu topic, keyed by material id. true means the
+	// recipient actually received that part. Persisted so a restart cannot
+	// lose the fact that consent still awaits a missing attachment. nil
+	// means no delivery fact was ever recorded: only legacy conversations
+	// created before delivery tracking have no ledger. Every new Feishu
+	// conversation starts with an empty (non-nil) ledger, so the window
+	// before the first send, a failed write-back and a restart all stay
+	// distinguishable from legacy. The absence of omitempty is deliberate:
+	// an empty ledger must survive a restart as an empty ledger.
+	Delivery map[string]bool `json:"delivery"`
 	// ProgressCardID is the Feishu message id of the single progress status
 	// card in the original topic; empty means no card was ever sent, so the
 	// first progress tick after a restart cannot duplicate it. The reserved
@@ -70,6 +90,30 @@ type conversation struct {
 	progLast   protocol.ProgressSummary `json:"-"`
 	progAt     time.Time                `json:"-"`
 	progFailed bool                     `json:"-"`
+	// Attention holds the human-intervention round token whose <at> reminder
+	// was already persisted for this topic ("approval:<head>",
+	// "needs_input:<notice>", "paused:<notice>", "question:<qid>"): a
+	// repeated callback or a restart re-delivers the notice without
+	// mentions, and the next fresh state announcement that shows the issue
+	// left every intervention state — however the human answered — retires it
+	// so a later stall of the same kind can remind again.
+	Attention string `json:"attention,omitempty"`
+	// AttentionAt is the source identity of the announcement that opened the
+	// Attention round.
+	AttentionAt string `json:"attention_at,omitempty"`
+	// AttentionStamp is the newest producer stamp (Comment.At, unix nanos;
+	// 0 unknown) this topic has delivered. Producer announcements order by
+	// this floor — never by callback arrival: a genuinely newer announcement
+	// carries a stamp strictly above it, a replayed or delayed older one a
+	// stamp at or below it.
+	AttentionStamp int64 `json:"attention_stamp,omitempty"`
+	// AttentionKeys is the durable, never-evicted ledger of processed source
+	// identities (key + newest producer stamp). Server announcement keys are
+	// per-lease labels that legitimately repeat; a key seen again is a replay
+	// only when its producer stamp is not strictly newer. Lead question ids
+	// carry no producer stamp and are retained forever, so a replay after any
+	// number of later events can never re-mention.
+	AttentionKeys []fsAttentionKey `json:"attention_keys,omitempty"`
 	// Confirmable is the one draft version a new user message has not yet
 	// invalidated; 0 means no confirmable draft. busy is runtime-only.
 	Confirmable int `json:"confirmable"`
@@ -169,6 +213,13 @@ const (
 	// materialClearAfter is the confirmed reference-free period before a
 	// registered material file is reclaimed.
 	materialClearAfter = 7 * 24 * time.Hour
+	// eventKeepAfter keeps event receipts longer than the Feishu redelivery
+	// window (about one hour), so an evicted receipt can never meet the
+	// redelivery it was recorded to absorb. Only receipts past this age are
+	// evicted for room; a map entirely full of fresh receipts admits no new
+	// event until room frees, instead of evicting a receipt whose
+	// redelivery could still replay side effects.
+	eventKeepAfter = 25 * time.Hour
 )
 
 type store struct {
@@ -410,6 +461,12 @@ func (s *store) newConversation(kind, user, project, chat string) *conversation 
 		NextVersion: 1,
 		UpdatedAt:   s.now(),
 	}
+	if kind == "feishu" {
+		// Start the delivery ledger immediately, so the window before the
+		// first send is a recorded empty ledger, not indistinguishable
+		// from a legacy conversation without any ledger at all.
+		conv.Delivery = map[string]bool{}
+	}
 	s.st.Convs[id] = conv
 	if chat != "" {
 		s.st.Feishu[chat+"\x00"+user] = id
@@ -472,8 +529,7 @@ func (s *store) evict() {
 	for len(s.st.Creates) > maxCreateRecords {
 		s.dropOldestCreate()
 	}
-	for len(s.st.Events) > maxEventRecords {
-		s.dropOldestEvent()
+	for len(s.st.Events) > maxEventRecords && s.dropOldestEvent() {
 	}
 }
 
@@ -502,16 +558,22 @@ func (s *store) dropOldestCreate() {
 	}
 }
 
-func (s *store) dropOldestEvent() {
-	oldestKey, oldestAt := "", time.Time{}
+// dropOldestEvent evicts one receipt only past the Feishu redelivery
+// window; a full map of in-window receipts evicts nothing and reports
+// false, so the caller must refuse the new event instead of consuming a
+// receipt whose redelivery could still arrive and replay side effects.
+func (s *store) dropOldestEvent() bool {
+	evictableKey, evictableAt := "", time.Time{}
 	for k, v := range s.st.Events {
-		if oldestKey == "" || v.At.Before(oldestAt) {
-			oldestKey, oldestAt = k, v.At
+		if s.now().Sub(v.At) >= eventKeepAfter && (evictableKey == "" || v.At.Before(evictableAt)) {
+			evictableKey, evictableAt = k, v.At
 		}
 	}
-	if oldestKey != "" {
-		delete(s.st.Events, oldestKey)
+	if evictableKey == "" {
+		return false
 	}
+	delete(s.st.Events, evictableKey)
+	return true
 }
 
 // materialRefs collects every local material id still referenced by any

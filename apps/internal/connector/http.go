@@ -1,7 +1,9 @@
 package connector
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -15,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -106,7 +109,12 @@ func New(desk protocol.Desk, cfg Config) (*Handler, error) {
 	mux.HandleFunc("POST /api/issues/body", h.api(h.bodyDecision))
 	mux.HandleFunc("POST /api/actions", h.api(h.actions))
 	mux.HandleFunc("GET /api/logs", h.api(h.logs))
+	mux.HandleFunc("GET /api/logs/event", h.api(h.logEvent))
 	mux.HandleFunc("GET /api/logs/export", h.api(h.logsExport))
+	mux.HandleFunc("GET /api/logs/export/manifest", h.api(h.logsExportManifest))
+	mux.HandleFunc("GET /api/logs/export/bundle", h.api(h.logsExportBundle))
+	mux.HandleFunc("GET /api/logs/index/status", h.api(h.logIndexStatus))
+	mux.HandleFunc("POST /api/logs/index/rebuild", h.api(h.logIndexRebuild))
 	mux.HandleFunc("POST /api/logs/artifact/pin", h.api(h.artifactPin))
 	mux.HandleFunc("GET /api/posts", h.api(h.posts))
 	mux.HandleFunc("POST /feishu/webhook", h.feishuWebhook)
@@ -515,6 +523,9 @@ type actionRequest struct {
 	// only executed when it exactly matches the current desk head.
 	ExpectedStatus string `json:"expected_status"`
 	Head           string `json:"head"`
+	// RequestID is the console-generated correlation id for this one
+	// manual operation; absent means the connector assigns a fresh one.
+	RequestID string `json:"request_id"`
 }
 
 // bodyDecision is the explicit Web entry for the original proposer's body
@@ -529,6 +540,8 @@ type bodyDecisionRequest struct {
 	// that exact proposal.
 	Digest string `json:"digest"`
 	Text   string `json:"text"`
+	// RequestID is the console-generated correlation id for this decision.
+	RequestID string `json:"request_id"`
 }
 
 func (h *Handler) bodyDecision(w http.ResponseWriter, r *http.Request, user string) {
@@ -543,7 +556,7 @@ func (h *Handler) bodyDecision(w http.ResponseWriter, r *http.Request, user stri
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), h.eng.cfg.timeout()+10*time.Second)
 	defer cancel()
-	if err := h.eng.DecideBody(ctx, user, req.Project, req.Issue, *req.Accept, strings.TrimSpace(req.Digest), req.Text); err != nil {
+	if err := h.eng.DecideBodyWithRequest(ctx, user, req.Project, req.Issue, *req.Accept, strings.TrimSpace(req.Digest), req.Text, strings.TrimSpace(req.RequestID)); err != nil {
 		writeErr(w, err)
 		return
 	}
@@ -553,29 +566,45 @@ func (h *Handler) bodyDecision(w http.ResponseWriter, r *http.Request, user stri
 // actions performs one desk action. Approve requires the head the user saw
 // to still be the desk's actual candidate head; any mismatch is rejected
 // before desk.Act runs.
-func (h *Handler) actions(w http.ResponseWriter, r *http.Request, _ string) {
+func (h *Handler) actions(w http.ResponseWriter, r *http.Request, user string) {
 	var req actionRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, err)
 		return
 	}
+	requestID := strings.TrimSpace(req.RequestID)
+	if requestID == "" {
+		requestID = newManualRequestID()
+	}
 	a := protocol.Action{
 		Project: strings.TrimSpace(req.Project),
 		Issue:   strings.TrimSpace(req.Issue),
 		Action:  strings.TrimSpace(req.Action),
-		Text:    req.Text, ExpectedStatus: req.ExpectedStatus, Head: req.Head,
+		Text:    req.Text, ExpectedStatus: req.ExpectedStatus,
+		RequestID: requestID, Source: "web", Actor: user,
 	}
 	if a.Action == "approve" {
+		seen := strings.TrimSpace(req.Head)
+		a.Head = seen
 		item, err := h.eng.ResolveApprove(r.Context(), a.Project, a.Issue)
 		if err != nil {
+			recordManualAudit(r.Context(), h.eng.desk,
+				manualAuditEvent(a, "rejected", errMessage(err, h.eng.secrets), "批准未执行"),
+				h.eng.secrets, h.eng.logf)
 			writeErr(w, err)
 			return
 		}
-		if strings.TrimSpace(req.Head) != item.PR.Head {
-			writeErr(w, failStatus(409, "approve", "提交的 head 与当前候选不一致（候选 %s），请刷新后重试", clipRunes(item.PR.Head, 12)))
+		if seen != item.PR.Head {
+			conflict := failStatus(409, "approve", "提交的 head 与当前候选不一致（候选 %s），请刷新后重试", clipRunes(item.PR.Head, 12))
+			recordManualAudit(r.Context(), h.eng.desk,
+				manualAuditEvent(a, "rejected", errMessage(conflict, h.eng.secrets), "当前候选 "+item.PR.Head+"；未写入"),
+				h.eng.secrets, h.eng.logf)
+			writeErr(w, conflict)
 			return
 		}
 		a.Head = item.PR.Head
+	} else {
+		a.Head = strings.TrimSpace(req.Head)
 	}
 	if err := h.eng.Act(r.Context(), a); err != nil {
 		writeErr(w, err)
@@ -584,9 +613,10 @@ func (h *Handler) actions(w http.ResponseWriter, r *http.Request, _ string) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// logQuery parses the two log endpoints' shared filter (protocol.ParseLogQuery).
-// An invalid since or limit is a client error: one bounded 400 diagnostic
-// that names the parameter without echoing the raw input.
+// logQuery parses every log endpoint's shared filter
+// (protocol.ParseLogQuery). An invalid parameter is a client error: one
+// bounded 400 diagnostic that names the parameter without echoing the
+// raw input.
 func logQuery(r *http.Request) (protocol.LogQuery, error) {
 	q, err := protocol.ParseLogQuery(r.URL.Query())
 	if err != nil {
@@ -595,15 +625,73 @@ func logQuery(r *http.Request) (protocol.LogQuery, error) {
 	return q, nil
 }
 
-func (h *Handler) logs(w http.ResponseWriter, r *http.Request, _ string) {
-	q, err := logQuery(r)
-	if err != nil {
-		writeErr(w, err)
-		return
+// writeLogErr maps the log read failure classes to their explicit
+// bounded responses: a bad/mismatched cursor is a 400, cancellation and
+// timeout stay distinct, and every desk/archive failure is redacted and
+// bounded. A partial result with an explicit incomplete gap is returned
+// as a 200 page by the caller instead of being mapped here.
+func writeLogErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, protocol.ErrLogCursor):
+		writeErr(w, failStatus(http.StatusBadRequest, "logs", "%v", protocol.ErrLogCursor))
+	case errors.Is(err, context.Canceled):
+		writeErr(w, failStatus(499, "logs", "日志读取已取消"))
+	case errors.Is(err, context.DeadlineExceeded):
+		writeErr(w, failStatus(http.StatusGatewayTimeout, "logs", "日志读取超时"))
+	default:
+		var pe *phaseErr
+		if errors.As(err, &pe) {
+			writeErr(w, err)
+			return
+		}
+		writeErr(w, causef("desk", nil, err))
 	}
+}
+
+func normalizeLogPage(page protocol.LogPage) protocol.LogPage {
+	if page.Events == nil {
+		page.Events = []protocol.LogItem{}
+	}
+	return page
+}
+
+// logIndexPage serves one explicit index/body-search request. A search
+// canceled after producing an explicit incomplete page keeps that
+// diagnostic (never a complete-looking empty result); otherwise the
+// cancellation/deadline maps to its distinct error status.
+func (h *Handler) logIndexPage(r *http.Request, q protocol.LogQuery) (protocol.LogPage, error) {
+	if q.Text != "" {
+		if searcher, ok := h.eng.desk.(protocol.LogSearcher); ok {
+			page, err := searcher.SearchLogs(r.Context(), q)
+			if err != nil {
+				if !errors.Is(err, protocol.ErrLogCursor) && !page.Complete && len(page.Incomplete) > 0 {
+					return normalizeLogPage(page), nil
+				}
+				return page, err
+			}
+			return normalizeLogPage(page), nil
+		}
+	}
+	reader, ok := h.eng.desk.(protocol.LogReader)
+	if !ok {
+		return protocol.LogPage{}, failStatus(http.StatusNotImplemented, "logs", "此部署不支持日志索引")
+	}
+	page, err := reader.LogsPage(r.Context(), q)
+	if err != nil && !errors.Is(err, protocol.ErrLogCursor) && !page.Complete && len(page.Incomplete) > 0 {
+		// A scoped failure that still produced an explicit incomplete page
+		// keeps its range and diagnostic visible instead of collapsing to
+		// one unstructured error.
+		return normalizeLogPage(page), nil
+	}
+	return normalizeLogPage(page), err
+}
+
+// legacyLogs keeps the existing {events:[...]} full-body response for
+// requests carrying only the old parameter set.
+func (h *Handler) legacyLogs(w http.ResponseWriter, r *http.Request, q protocol.LogQuery) {
 	events, err := h.eng.desk.LogsQuery(r.Context(), q)
 	if err != nil {
-		writeErr(w, causef("desk", nil, err))
+		writeLogErr(w, err)
 		return
 	}
 	if events == nil {
@@ -612,27 +700,345 @@ func (h *Handler) logs(w http.ResponseWriter, r *http.Request, _ string) {
 	writeJSON(w, 200, map[string]any{"events": events})
 }
 
-// logsExport streams the same filtered log as NDJSON for download: the
-// exact /api/logs selection, one event per line.
+func (h *Handler) logs(w http.ResponseWriter, r *http.Request, _ string) {
+	q, err := logQuery(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if !q.UsesIndex() {
+		h.legacyLogs(w, r, q)
+		return
+	}
+	_, hasReader := h.eng.desk.(protocol.LogReader)
+	_, hasSearcher := h.eng.desk.(protocol.LogSearcher)
+	if !hasReader && !(q.Text != "" && hasSearcher) {
+		// An older Desk without the index capability still serves the
+		// newly added metadata filters through its legacy full read, but
+		// a cursor or body search can never be silently ignored.
+		if q.Page > 0 || q.Cursor != "" || q.Text != "" {
+			writeErr(w, failStatus(http.StatusNotImplemented, "logs", "此部署不支持日志索引"))
+			return
+		}
+		h.legacyLogs(w, r, q)
+		return
+	}
+	page, err := h.logIndexPage(r, q)
+	if err != nil {
+		writeLogErr(w, err)
+		return
+	}
+	writeJSON(w, 200, page)
+}
+
+func writeLogsNDJSON(w http.ResponseWriter, events []protocol.Event) {
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	for i := range events {
+		_ = enc.Encode(&events[i])
+	}
+}
+
+func setLogExportHeaders(w http.ResponseWriter, res protocol.LogExport) {
+	hdr := w.Header()
+	hdr.Set("Content-Type", "application/x-ndjson; charset=utf-8")
+	hdr.Set("Content-Disposition", `attachment; filename="clickvibe-logs.ndjson"`)
+	hdr.Set("Cache-Control", "no-store")
+	hdr.Set("X-ClickVibe-Logs-Mode", "index")
+	if res.Coverage.Snapshot != "" {
+		hdr.Set("X-ClickVibe-Logs-Snapshot", res.Coverage.Snapshot)
+	}
+	if !res.Coverage.Through.IsZero() {
+		hdr.Set("X-ClickVibe-Logs-Coverage-Through", res.Coverage.Through.UTC().Format(time.RFC3339Nano))
+	}
+	if res.Complete {
+		hdr.Set("X-ClickVibe-Logs-Complete", "true")
+	} else {
+		hdr.Set("X-ClickVibe-Logs-Complete", "false")
+	}
+	if res.NextCursor != "" {
+		hdr.Set("X-ClickVibe-Logs-Next-Cursor", res.NextCursor)
+	}
+	hdr.Set("X-ClickVibe-Logs-Incomplete", strconv.Itoa(len(res.Incomplete)))
+}
+
+// logsExport streams the filter selection as NDJSON for download. The
+// legacy request form streams full events exactly as before; the
+// explicit index path streams the same selection, order and snapshot as
+// the index query, with bounded coverage/completeness headers.
 func (h *Handler) logsExport(w http.ResponseWriter, r *http.Request, _ string) {
 	q, err := logQuery(r)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	events, err := h.eng.desk.LogsQuery(r.Context(), q)
-	if err != nil {
-		writeErr(w, causef("desk", nil, err))
+	if !q.UsesIndex() {
+		events, err := h.eng.desk.LogsQuery(r.Context(), q)
+		if err != nil {
+			writeLogErr(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="clickvibe-logs.ndjson"`)
+		w.Header().Set("Cache-Control", "no-store")
+		writeLogsNDJSON(w, events)
 		return
 	}
-	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
-	w.Header().Set("Content-Disposition", `attachment; filename="clickvibe-logs.ndjson"`)
-	w.Header().Set("Cache-Control", "no-store")
-	enc := json.NewEncoder(w)
+	exporter, ok := h.eng.desk.(protocol.LogExporter)
+	if !ok {
+		if q.Page > 0 || q.Cursor != "" || q.Text != "" {
+			writeErr(w, failStatus(http.StatusNotImplemented, "logs", "此部署不支持日志索引"))
+			return
+		}
+		events, err := h.eng.desk.LogsQuery(r.Context(), q)
+		if err != nil {
+			writeLogErr(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="clickvibe-logs.ndjson"`)
+		w.Header().Set("Cache-Control", "no-store")
+		writeLogsNDJSON(w, events)
+		return
+	}
+	res, err := exporter.ExportLogs(r.Context(), q)
+	if err != nil {
+		writeLogErr(w, err)
+		return
+	}
+	setLogExportHeaders(w, res)
+	writeLogsNDJSON(w, res.Events)
+}
+
+// logsExportManifest serves the manifest of exactly one export
+// selection: its events, coverage/completeness and deduplicated
+// originals with their authenticated download entries.
+func (h *Handler) logsExportManifest(w http.ResponseWriter, r *http.Request, _ string) {
+	q, err := logQuery(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	var manifest protocol.LogExportManifest
+	if q.UsesIndex() {
+		exporter, ok := h.eng.desk.(protocol.LogExporter)
+		if !ok {
+			if q.Page > 0 || q.Cursor != "" || q.Text != "" {
+				writeErr(w, failStatus(http.StatusNotImplemented, "logs", "此部署不支持日志索引"))
+				return
+			}
+			events, err := h.eng.desk.LogsQuery(r.Context(), q)
+			if err != nil {
+				writeLogErr(w, err)
+				return
+			}
+			manifest = protocol.LogManifestFromEvents(events)
+		} else {
+			manifest, err = exporter.ExportManifest(r.Context(), q)
+			if err != nil {
+				writeLogErr(w, err)
+				return
+			}
+		}
+	} else {
+		events, err := h.eng.desk.LogsQuery(r.Context(), q)
+		if err != nil {
+			writeLogErr(w, err)
+			return
+		}
+		manifest = protocol.LogManifestFromEvents(events)
+	}
+	if manifest.Events == nil {
+		manifest.Events = []protocol.LogManifestEvent{}
+	}
+	writeJSON(w, 200, manifest)
+}
+
+func writeTarFile(tw *tar.Writer, name string, data []byte) error {
+	hdr := &tar.Header{Name: name, Mode: 0o600, Size: int64(len(data)), ModTime: time.Unix(0, 0).UTC()}
+	if err := tw.WriteHeader(hdr); err != nil {
+		return err
+	}
+	_, err := tw.Write(data)
+	return err
+}
+
+// logsExportBundle packages the same NDJSON export, its manifest and
+// every deduplicated published original into one gzip tar. Every
+// original is opened and verified before any response byte is written,
+// so a missing/corrupt original fails as an explicit HTTP error rather
+// than a silently truncated archive.
+func (h *Handler) logsExportBundle(w http.ResponseWriter, r *http.Request, _ string) {
+	q, err := logQuery(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	var events []protocol.Event
+	var manifest protocol.LogExportManifest
+	if q.UsesIndex() {
+		exporter, ok := h.eng.desk.(protocol.LogExporter)
+		if !ok {
+			writeErr(w, failStatus(http.StatusNotImplemented, "logs", "此部署不支持日志索引"))
+			return
+		}
+		res, err := exporter.ExportLogs(r.Context(), q)
+		if err != nil {
+			writeLogErr(w, err)
+			return
+		}
+		events = res.Events
+		manifest = protocol.LogManifestFromExport(res)
+	} else {
+		events, err = h.eng.desk.LogsQuery(r.Context(), q)
+		if err != nil {
+			writeLogErr(w, err)
+			return
+		}
+		manifest = protocol.LogManifestFromEvents(events)
+	}
+	var ndjson bytes.Buffer
+	enc := json.NewEncoder(&ndjson)
 	enc.SetEscapeHTML(false)
 	for i := range events {
-		_ = enc.Encode(&events[i])
+		if err := enc.Encode(&events[i]); err != nil {
+			writeLogErr(w, err)
+			return
+		}
 	}
+	manifestJSON, err := json.Marshal(manifest)
+	if err != nil {
+		writeLogErr(w, err)
+		return
+	}
+	var streams []protocol.LogOriginalStream
+	defer func() {
+		for _, s := range streams {
+			if s.Body != nil {
+				_ = s.Body.Close()
+			}
+		}
+	}()
+	if len(manifest.Originals) > 0 {
+		opener, ok := h.eng.desk.(protocol.LogOriginalOpener)
+		if !ok {
+			writeErr(w, failStatus(http.StatusNotImplemented, "logs", "此部署不支持原件导出"))
+			return
+		}
+		for _, o := range manifest.Originals {
+			st, err := opener.OpenLogOriginal(r.Context(), protocol.LogOriginalRef{
+				Project: o.Project, Issue: o.Issue, Digest: o.Digest, Kind: o.Kind, Path: o.Path,
+			})
+			if err != nil {
+				writeLogErr(w, err)
+				return
+			}
+			streams = append(streams, st)
+		}
+	}
+	w.Header().Set("Content-Type", "application/gzip")
+	w.Header().Set("Content-Disposition", `attachment; filename="clickvibe-logs.tar.gz"`)
+	w.Header().Set("Cache-Control", "no-store")
+	gz := gzip.NewWriter(w)
+	tw := tar.NewWriter(gz)
+	if err := writeTarFile(tw, "logs.ndjson", ndjson.Bytes()); err != nil {
+		return
+	}
+	if err := writeTarFile(tw, "manifest.json", append(manifestJSON, '\n')); err != nil {
+		return
+	}
+	for i, st := range streams {
+		o := manifest.Originals[i]
+		hdr := &tar.Header{Name: "originals/" + o.Digest, Mode: 0o600, Size: st.Size, ModTime: time.Unix(0, 0).UTC()}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return
+		}
+		if _, err := io.Copy(tw, st.Body); err != nil {
+			return
+		}
+		_ = st.Body.Close()
+	}
+	if err := tw.Close(); err != nil {
+		return
+	}
+	_ = gz.Close()
+}
+
+// logEvent expands one event from its authoritative storage (online,
+// archive or the one segment that holds its body) and locates the
+// published attachments it directly references. Missing or foreign
+// events share one 404 so no other scope's existence or body leaks.
+func (h *Handler) logEvent(w http.ResponseWriter, r *http.Request, _ string) {
+	q := r.URL.Query()
+	project, issue, id := q.Get("project"), q.Get("issue"), q.Get("id")
+	if project == "" || issue == "" || id == "" {
+		writeErr(w, failStatus(http.StatusBadRequest, "logs", "事件定位需要 project、issue 和 id"))
+		return
+	}
+	ref := protocol.LogOriginalRef{Project: project, Issue: issue, ID: id}
+	if reader, ok := h.eng.desk.(protocol.LogReader); ok {
+		out, err := reader.LocateLogOriginal(r.Context(), ref)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到该日志记录"})
+				return
+			}
+			writeLogErr(w, err)
+			return
+		}
+		writeJSON(w, 200, out)
+		return
+	}
+	events, err := h.eng.desk.LogsQuery(r.Context(), protocol.LogQuery{Project: project, Issue: issue})
+	if err != nil {
+		writeLogErr(w, err)
+		return
+	}
+	for _, e := range events {
+		if e.ID != id {
+			continue
+		}
+		out := protocol.LogOriginal{Event: e, Origin: protocol.LogOrigin{Storage: "online", Phase: e.ArchivePhase}}
+		switch e.ArchivePhase {
+		case "compressed":
+			out.Origin.Storage = "archive"
+		case "compacted":
+			out.Origin.Storage = "archive"
+			if e.Text == "" {
+				out.Origin.Storage = "missing"
+			}
+		}
+		m := protocol.LogManifestFromEvents([]protocol.Event{e})
+		if len(m.Events) == 1 {
+			out.Attachments = m.Events[0].Attachments
+		}
+		writeJSON(w, 200, out)
+		return
+	}
+	writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到该日志记录"})
+}
+
+func (h *Handler) logIndexStatus(w http.ResponseWriter, r *http.Request, _ string) {
+	idx, ok := h.eng.desk.(protocol.LogIndexer)
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "此部署不支持日志索引"})
+		return
+	}
+	writeJSON(w, 200, idx.LogIndexStatus(r.Context()))
+}
+
+func (h *Handler) logIndexRebuild(w http.ResponseWriter, r *http.Request, _ string) {
+	idx, ok := h.eng.desk.(protocol.LogIndexer)
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "此部署不支持日志索引"})
+		return
+	}
+	st, err := idx.RebuildLogIndex(r.Context())
+	if err != nil {
+		writeLogErr(w, err)
+		return
+	}
+	writeJSON(w, 200, st)
 }
 
 func (h *Handler) posts(w http.ResponseWriter, r *http.Request, _ string) {

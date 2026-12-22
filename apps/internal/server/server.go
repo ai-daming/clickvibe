@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -51,37 +52,58 @@ type Server struct {
 	// locks serializes each project's decisions and deliveries. A slow
 	// write of one project never blocks another project's claims,
 	// heartbeats or deliveries.
-	locks         map[string]*projectLock
-	cursorMu      sync.Mutex
-	cursor        int
-	laneTurn      bool // the last handed-out job was a queue verification
-	waitsMu       sync.Mutex
-	waits         map[string]string // most recent admission failure, display only
-	leases        sync.Mutex
-	active        map[string]*lease
-	archive       sync.Mutex
-	notifyMu      sync.Mutex
-	notify        []notifySink
-	finishMu      sync.Mutex
-	finishPending map[string]bool
-	runnersMu     sync.Mutex
-	runners       map[string]runnerRecord // observation only, never consulted by scheduling
+	locks    map[string]*projectLock
+	cursorMu sync.Mutex
+	cursor   int
+	laneTurn bool // the last handed-out job was a queue verification
+	waitsMu  sync.Mutex
+	waits    map[string]string // most recent admission failure, display only
+	leases   sync.Mutex
+	active   map[string]*lease
+	archive  sync.Mutex
+	// #639 rebuildable SQLite log projection; archive -> index lock order.
+	indexMu           sync.Mutex
+	logSegmentDecodes atomic.Int64
+	notifyMu          sync.Mutex
+	notify            []notifySink
+	finishMu          sync.Mutex
+	finishPending     map[string]bool
+	runnersMu         sync.Mutex
+	runners           map[string]runnerRecord // observation only, never consulted by scheduling
 
 	// Storage & reclaim observation (#597): memory view plus a bounded
 	// persisted trend. Ingest writes; the GET path never does.
-	storageMu               sync.Mutex
-	storageReports          map[string]p.StorageReport
-	storageTrend            []trendPoint
-	storageTrendLoaded      bool
-	storageTrendCorrupt     bool
-	serverStorage           *serverStorageScope
-	storageInstallDir       string
-	localRunner             *localRunnerScope
-	localRunnerLoaded       bool
-	storageCollectInterval  time.Duration
-	storageCollectFirstWait time.Duration
-	subsMu                  sync.Mutex
-	subs                    map[[2]string][]*eventStream // live SSE stream subscribers, display only
+	storageMu           sync.Mutex
+	storageReports      map[string]p.StorageReport
+	storageTrend        []trendPoint
+	storageTrendLoaded  bool
+	storageTrendCorrupt bool
+	// Test seams, always nil in production. copyTrendPostWrite runs
+	// after the atomic rewrite and before the read-back verification so
+	// a test can corrupt the just-written history and exercise a real
+	// post-write verification failure; copyTrendStagedPayload runs after
+	// the staged replacement is written and before its pre-commit
+	// verification, so a test can corrupt the staged copy in place;
+	// copyTrendCompletionFault runs before the completed execution
+	// record is saved; copyCleanupRecordFault makes the next execution
+	// record is saved; copyCleanupRecordFault makes the next execution
+	// record write fail once, so a test can exercise a history that
+	// cannot be persisted; copyTrendRestoreFault fails a recovery from
+	// the persisted original so a test can exercise a recovery that
+	// must be retried without losing the restore copy.
+	copyTrendPostWrite       func(s *Server)
+	copyTrendStagedPayload   func(path string)
+	copyTrendCompletionFault func()
+	copyCleanupRecordFault   func() error
+	copyTrendRestoreFault    func() error
+	serverStorage            *serverStorageScope
+	storageInstallDir        string
+	localRunner              *localRunnerScope
+	localRunnerLoaded        bool
+	storageCollectInterval   time.Duration
+	storageCollectFirstWait  time.Duration
+	subsMu                   sync.Mutex
+	subs                     map[[2]string][]*eventStream // live SSE stream subscribers, display only
 
 	// 接手侧的获准证据解析后端（#556）：connector 的持久材料存储经
 	// SetEvidenceSource 接入，Server 不自己读材料。
@@ -108,10 +130,15 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 	if len(projects) == 0 {
 		return nil, errors.New("no projects")
 	}
-	for _, dir := range []string{"leases", "events", "requests", "origins", "tmp", "ends", "issuearchive"} {
+	for _, dir := range []string{"leases", "events", "requests", "origins", "tmp", "ends", "issuearchive", artifactCleanupDir} {
 		if e := os.MkdirAll(filepath.Join(root, dir), 0700); e != nil {
 			return nil, e
 		}
+	}
+	// Reconcile any write-ahead copy-cleanup batch interrupted by a
+	// previous process against the real trend file before serving.
+	if e := s.reconcileCopyCleanup(); e != nil {
+		fmt.Fprintln(os.Stderr, "copy cleanup:", Safe(e))
 	}
 	// Residue from an interrupted write of a previous process predates
 	// this one, so it cannot belong to a live writer here.
@@ -145,6 +172,11 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 			continue
 		}
 		reapExpiredLease(filepath.Join(root, "leases"), f.Name(), pre, &l, now, os.Remove)
+	}
+	// Reconcile any cleanup batch interrupted by a previous process
+	// against the real disk state before accepting new work.
+	if err := s.reconcileArtifactCleanup(); err != nil {
+		fmt.Fprintln(os.Stderr, "artifact cleanup:", Safe(err))
 	}
 	return s, nil
 }
@@ -799,7 +831,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	// reachable: adopt is refused honestly inside the decision, and reject
 	// cleans up a leftover proposal without any external write.
 	if i.Closed && a.Action != "adopt_body" && a.Action != "reject_body" {
-		return errors.New("issue already closed")
+		return s.refuse(a, "issue already closed")
 	}
 	d, e := readDecision(ctx, pr, i.ID)
 	if e != nil {
@@ -810,17 +842,21 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		d.Prior = &priorIssue{ID: i.ID, CreatedAt: i.CreatedAt}
 	}
 	if a.ExpectedStatus != "" && a.ExpectedStatus != s.item(pr.Name, i, d).Status {
-		return errors.New("工单状态已变化，请核对最新状态")
+		return s.refuseEffect(a, "工单状态已变化，请核对最新状态", "当前状态 "+s.item(pr.Name, i, d).Status)
 	}
 	if a.ExpectedStatus == "approval" && a.Action == "reply" && (d.Delivery == nil || a.Head == "" || d.Delivery.PR.Head != a.Head) {
-		return errors.New("候选已变化，请核对最新版本")
+		cur := ""
+		if d.Delivery != nil {
+			cur = d.Delivery.PR.Head
+		}
+		return s.refuseEffect(a, "候选已变化，请核对最新版本", candidateEffect(cur))
 	}
 	if d.Hold == "cancelled" && a.Action != "cancel" {
-		return errors.New("work on this issue was cancelled")
+		return s.refuseEffect(a, "work on this issue was cancelled", "hold=cancelled")
 	}
 	if d.Delivery != nil && d.Delivery.Pending != "" && d.Delivery.Pending != "checks" {
 		if a.Action != "resume" {
-			return errors.New("上一次交付写入结果未核实，请先恢复以核对实际结果")
+			return s.refuseEffect(a, "上一次交付写入结果未核实，请先恢复以核对实际结果", "pending="+d.Delivery.Pending)
 		}
 		if d.Hold == "paused" {
 			// The human resume acts on its own decision: the spent wait
@@ -833,35 +869,47 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 				return err
 			}
 		}
+		if err := s.auditAction(a, "accepted", "", "恢复并核对未核实的交付写入"); err != nil {
+			return err
+		}
 		return s.recover(ctx, pr, i, &d)
 	}
 	switch a.Action {
 	case "adopt_body", "reject_body":
 		if d.Proposal == nil {
-			return errors.New("没有待确认的正文修改提案")
+			return s.refuseEffect(a, "没有待确认的正文修改提案", "当前没有待确认提案")
 		}
 		// Bind the decision to the exact proposal inside the server lock: a
 		// proposal replaced on the same body version carries a new token, so
 		// an entry bound to an older proposal can never act on the replacement.
 		if a.Digest == "" || a.Digest != d.Proposal.ID {
-			return errors.New("提案已更新或已处理，请刷新后以最新提案为准")
+			return s.refuseEffect(a, "提案已更新或已处理，请刷新后以最新提案为准", "当前提案 "+d.Proposal.ID)
 		}
-		if e := s.audit(a); e != nil {
-			return e
-		}
+		// The body decision records its own outcome inside decideBody so a
+		// stale/expired proposal is a rejected audit record and an actual
+		// body write records its instruction before the external write.
 		return s.decideBody(ctx, pr, i, &d, a)
 	case "approve":
 		if d.Hold != "approval" || d.Delivery == nil || a.Head == "" || a.Head != d.Delivery.PR.Head {
-			return errors.New("approval requires the currently reviewed head")
+			cur, hold := "", d.Hold
+			if d.Delivery != nil {
+				cur = d.Delivery.PR.Head
+			}
+			effect := candidateEffect(cur)
+			if hold != "" && hold != "approval" {
+				effect += "; 当前 hold=" + hold
+			}
+			return s.refuseEffect(a, "approval requires the currently reviewed head", effect)
 		}
 		if d.Wait != nil {
 			// The candidate sits inside an automatic backoff: an approve here
 			// would re-drive the delivery outside the schedule and hammer the
 			// remote the wait is backing off from. The due pass continues on
 			// its own; the approval becomes meaningful once the wait is over.
-			return errors.New("自动等待进行中，请等待自动重试完成后再审批合并")
+			return s.refuseEffect(a, "自动等待进行中，请等待自动重试完成后再审批合并",
+				"等待 "+d.Wait.Kind+"，下一次核对 "+d.Wait.Next.UTC().Format(time.RFC3339))
 		}
-		if e := s.audit(a); e != nil {
+		if e := s.auditAction(a, "accepted", "", "已批准候选 "+a.Head); e != nil {
 			return e
 		}
 		d.Delivery.Authorized = true
@@ -893,14 +941,18 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		laneClear(&d)
 	case "resume", "reply", "partial":
 		if a.Action != "resume" && strings.TrimSpace(a.Text) == "" {
-			return errors.New("human decision requires text")
+			return s.refuse(a, "human decision requires text")
 		}
 		if d.Hold == "approval" && a.Action == "resume" {
-			return errors.New("approve the current candidate or provide feedback")
+			cur := ""
+			if d.Delivery != nil {
+				cur = d.Delivery.PR.Head
+			}
+			return s.refuseEffect(a, "approve the current candidate or provide feedback", candidateEffect(cur))
 		}
 		if a.Text != "" {
 			if err := s.postComment(ctx, pr.Name, i.ID, p.Comment{Role: "user", Text: a.Text, RequestID: a.RequestID}); err != nil {
-				return err
+				return s.auditFailure(a, err, "评论写入结果未确认；先核对评论实际状态，勿重复写入")
 			}
 		}
 		if d.Delivery != nil {
@@ -910,7 +962,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			// superseded.
 			cs, cErr := teamComments(ctx, s.hosts[pr.Name], i.ID, d)
 			if cErr != nil {
-				return cErr
+				return s.auditFailure(a, cErr, "读取评论核对阅读状态失败；未变更交付状态")
 			}
 			d.Delivery.FeedbackDigest = p.FeedbackDigest(humanFeedback(cs))
 		}
@@ -924,7 +976,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 					return err
 				}
 			}
-			return s.audit(a)
+			return s.auditAction(a, "accepted", "", "补充要求已记录；答复已投递")
 		}
 		if a.Action == "resume" && d.Hold == "paused" && d.Delivery != nil && !d.Delivery.PR.Merged && d.Delivery.Policy == policy(pr) &&
 			d.Delivery.Review.Digest == digest(i) {
@@ -962,7 +1014,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	default:
 		return fmt.Errorf("unknown action %q", a.Action)
 	}
-	if e := s.audit(a); e != nil {
+	if e := s.auditAction(a, "accepted", "", manualDecisionEffect(a, &d)); e != nil {
 		return e
 	}
 	if err := d.save(ctx, pr, i.ID); err != nil {

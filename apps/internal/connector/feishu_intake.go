@@ -2,7 +2,6 @@ package connector
 
 import (
 	"context"
-	"log"
 	"strconv"
 	"strings"
 	"time"
@@ -112,6 +111,7 @@ func (h *feishuHub) onRoundUpdate(convID string, rs RoundState) {
 	// flush of this round is dropped here, never after it.
 	h.stopIntakeLocked(c)
 	cid, root, cardID := c.ID, c.Root, c.IntakeCardID
+	auditProject, auditIssue, auditActor := c.Project, c.IssueID, feishuActor(fsProposerOpenID(c.User))
 	if cardID == "" {
 		// Persist the reserved sentinel before any network: from now on a
 		// restart, an unknown outcome or a bad message id can never produce
@@ -120,7 +120,7 @@ func (h *feishuHub) onRoundUpdate(convID string, rs RoundState) {
 		if err := h.eng.st.save(); err != nil {
 			c.IntakeCardID = "" // nothing was sent; a later update may try again
 			h.eng.mu.Unlock()
-			log.Printf("intake: feishu 进展卡片未持久化，首发取消: %s", errMessage(err, h.secrets))
+			h.logf("intake: feishu 进展卡片未持久化，首发取消: %s", errMessage(err, h.secrets))
 			return
 		}
 	}
@@ -129,17 +129,30 @@ func (h *feishuHub) onRoundUpdate(convID string, rs RoundState) {
 	// The single bounded network step runs outside every lock.
 	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
 	defer cancel()
+	requestKey := "intake-" + cid + "-" + strconv.FormatInt(rs.Seq, 10)
+	intakeAudit := auditFact{Project: auditProject, Issue: auditIssue, Actor: auditActor,
+		RequestID: requestKey, Effect: "round=" + strconv.FormatInt(rs.Seq, 10) + " step=" + strconv.Itoa(roundLastN(rs))}
 	if cardID == "" {
-		id, err := h.cli.sendCard(ctx, root, "intake-"+cid+"-"+strconv.FormatInt(rs.Seq, 10), intakeCard(rs))
+		card := intakeCard(rs)
+		id, err := h.cli.sendCard(ctx, root, requestKey, card)
 		if err == nil && (!validFsID(id) || id == root) {
 			err = failf("feishu 进展卡片首发", "服务返回非法消息号")
 		}
+		f := intakeAudit
+		f.Entry, f.MessageID, f.Version, f.Outcome = auditEntryIntakeSend, id, cardVersion(card), auditSent
 		if err != nil {
+			f.Outcome = auditFailed
+			if fsOutcomeUnknown(err) {
+				f.Outcome = auditUnconfirmed
+			}
+			f.Reason = errMessage(err, h.secrets)
+			h.audit(f)
 			// Unknown outcome: the persisted sentinel forbids a repost. The
 			// round itself is untouched; its final reply arrives reliably.
-			log.Printf("intake: feishu 进展卡片首发未确认: %s", errMessage(err, h.secrets))
+			h.logf("intake: feishu 进展卡片首发未确认: %s", errMessage(err, h.secrets))
 			return
 		}
+		h.audit(f)
 		h.eng.mu.Lock()
 		defer h.eng.mu.Unlock()
 		if c := h.eng.st.st.Convs[cid]; c != nil {
@@ -150,19 +163,30 @@ func (h *feishuHub) onRoundUpdate(convID string, rs RoundState) {
 			// The card exists with this id; in-memory updates keep patching
 			// it until the process exits, and the persisted sentinel still
 			// forbids a repost after a restart.
-			log.Printf("intake: feishu 进展卡片消息号未持久化: %s", errMessage(err, h.secrets))
+			h.logf("intake: feishu 进展卡片消息号未持久化: %s", errMessage(err, h.secrets))
 		}
 		return
 	}
 	if terminal {
-		h.foldIntake(ctx, cid, root, cardID, rs, now)
+		h.foldIntake(ctx, cid, root, cardID, rs, now, intakeAudit)
 		return
 	}
-	if err := h.cli.patchCard(ctx, cardID, intakeCard(rs)); err != nil {
-		log.Printf("intake: feishu 进展卡片更新未确认: %s", errMessage(err, h.secrets))
+	card := intakeCard(rs)
+	if err := h.cli.patchCard(ctx, cardID, card); err != nil {
+		f := intakeAudit
+		f.Entry, f.MessageID, f.Version, f.Outcome = auditEntryIntakeEdit, cardID, cardVersion(card), auditFailed
+		if fsOutcomeUnknown(err) {
+			f.Outcome = auditUnconfirmed
+		}
+		f.Reason = errMessage(err, h.secrets)
+		h.audit(f)
+		h.logf("intake: feishu 进展卡片更新未确认: %s", errMessage(err, h.secrets))
 		h.markIntake(cid, now, roundLastN(rs), true)
 		return
 	}
+	f := intakeAudit
+	f.Entry, f.MessageID, f.Version, f.Outcome = auditEntryIntakeEdit, cardID, cardVersion(card), auditConfirmed
+	h.audit(f)
 	h.markIntake(cid, now, roundLastN(rs), false)
 }
 
@@ -174,30 +198,66 @@ func (h *feishuHub) onRoundUpdate(convID string, rs RoundState) {
 // too, post one bounded closing note into the thread; if every write fails,
 // keep one bounded single-line diagnostic. Either way the round's final
 // reply still travels the ordinary reliable reply path.
-func (h *feishuHub) foldIntake(ctx context.Context, cid, root, cardID string, rs RoundState, at time.Time) {
+func (h *feishuHub) foldIntake(ctx context.Context, cid, root, cardID string, rs RoundState, at time.Time, base auditFact) {
+	card := intakeCard(rs)
+	version := cardVersion(card)
+	base.Entry, base.MessageID, base.Version = auditEntryIntakeFold, cardID, version
 	var err error
 	for attempt := 0; attempt <= h.foldRetries; attempt++ {
 		if attempt > 0 {
 			time.Sleep(h.foldBackoff << (attempt - 1))
 		}
 		actx, cancel := context.WithTimeout(ctx, fsNoticeTimeout)
-		err = h.cli.patchCard(actx, cardID, intakeCard(rs))
+		err = h.cli.patchCard(actx, cardID, card)
 		cancel()
+		f := base
+		f.Effect = "attempt " + strconv.Itoa(attempt+1) + "/" + strconv.Itoa(h.foldRetries+1) + " terminal fold"
 		if err == nil {
+			f.Outcome = auditConfirmed
+			h.audit(f)
 			h.markIntake(cid, at, roundLastN(rs), false)
 			return
 		}
+		f.Outcome = auditFailed
+		if fsOutcomeUnknown(err) {
+			f.Outcome = auditUnconfirmed
+		}
+		f.Reason = errMessage(err, h.secrets)
+		h.audit(f)
 	}
 	actx, cancel := context.WithTimeout(ctx, fsNoticeTimeout)
 	defer cancel()
-	if err := h.cli.recallMessage(actx, cardID); err == nil {
+	recall := auditFact{Project: base.Project, Issue: base.Issue, Actor: base.Actor,
+		Entry: auditEntryIntakeRecall, RequestID: base.RequestID + "-recall", MessageID: cardID,
+		Version: version, Outcome: auditSent, Effect: "terminal fold failed; recall card"}
+	if recallErr := h.cli.recallMessage(actx, cardID); recallErr == nil {
+		h.audit(recall)
+		return
+	} else {
+		recall.Outcome = auditFailed
+		if fsOutcomeUnknown(recallErr) {
+			recall.Outcome = auditUnconfirmed
+		}
+		recall.Reason = errMessage(recallErr, h.secrets)
+		h.audit(recall)
+	}
+	notice := auditFact{Project: base.Project, Issue: base.Issue, Actor: base.Actor,
+		Entry: auditEntryIntakeClose, RequestID: "intake-close-" + cardID,
+		Outcome: auditSent, Effect: "terminal card degraded to closing reply"}
+	noticeID, replyErr := h.cli.replyReceipt(ctx, root, "intake-close-"+cardID,
+		"本轮已结束：进度卡片未能正常收尾，结果以下方回复为准。")
+	notice.MessageID = noticeID
+	if replyErr == nil {
+		h.audit(notice)
 		return
 	}
-	if err := h.cli.reply(ctx, root, "intake-close-"+cardID,
-		"本轮已结束：进度卡片未能正常收尾，结果以下方回复为准。"); err == nil {
-		return
+	notice.Outcome = auditFailed
+	if fsOutcomeUnknown(replyErr) {
+		notice.Outcome = auditUnconfirmed
 	}
-	log.Printf("intake: feishu 终态卡片收尾降级未确认: %s", errMessage(err, h.secrets))
+	notice.Reason = errMessage(replyErr, h.secrets)
+	h.audit(notice)
+	h.logf("intake: feishu 终态卡片收尾降级未确认: %s", errMessage(replyErr, h.secrets))
 }
 
 // scheduleIntakeLocked arms the one flush timer of the current round. Caller
@@ -237,15 +297,28 @@ func (h *feishuHub) flushIntake(cid string, seq int64) {
 	}
 	rs, at := *c.intakePending, h.eng.st.now()
 	cardID := c.IntakeCardID
+	auditProject, auditIssue, auditActor := c.Project, c.IssueID, feishuActor(fsProposerOpenID(c.User))
 	c.intakePending, c.intakeTimer = nil, nil
 	h.eng.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
 	defer cancel()
-	if err := h.cli.patchCard(ctx, cardID, intakeCard(rs)); err != nil {
-		log.Printf("intake: feishu 进展卡片补发未确认: %s", errMessage(err, h.secrets))
+	card := intakeCard(rs)
+	f := auditFact{Project: auditProject, Issue: auditIssue, Actor: auditActor,
+		Entry: auditEntryIntakeEdit, RequestID: "intake-" + cid + "-" + strconv.FormatInt(seq, 10),
+		MessageID: cardID, Version: cardVersion(card), Outcome: auditConfirmed,
+		Effect: "round=" + strconv.FormatInt(seq, 10) + " step=" + strconv.Itoa(roundLastN(rs)) + " flush"}
+	if err := h.cli.patchCard(ctx, cardID, card); err != nil {
+		f.Outcome = auditFailed
+		if fsOutcomeUnknown(err) {
+			f.Outcome = auditUnconfirmed
+		}
+		f.Reason = errMessage(err, h.secrets)
+		h.audit(f)
+		h.logf("intake: feishu 进展卡片补发未确认: %s", errMessage(err, h.secrets))
 		h.markIntake(cid, at, roundLastN(rs), true)
 		return
 	}
+	h.audit(f)
 	h.markIntake(cid, at, roundLastN(rs), false)
 }
 

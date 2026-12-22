@@ -204,7 +204,7 @@ func TestLogsQueryLimitTrimResidueOrder(t *testing.T) {
 	s.now = func() time.Time { return base.Add(31 * day) }
 	s.sweepIssueArchives(context.Background())
 	stored, _, err := loadArchive(filepath.Join(s.iaDir("demo", "opaque"), issueArchiveFile))
-	if err != nil || len(stored.Events) != 2 {
+	if err != nil || len(authoredEvents(stored.Events)) != 2 {
 		t.Fatalf("pack: %v %d", err, len(stored.Events))
 	}
 	// Both events restored online: the interrupted-reclaim residue.
@@ -255,7 +255,7 @@ func TestLogsQueryArtifactExportResidue(t *testing.T) {
 	s.now = func() time.Time { return base.Add(31 * day) }
 	s.sweepIssueArchives(context.Background())
 	a, _, err := loadArchive(filepath.Join(s.iaDir("demo", "opaque"), issueArchiveFile))
-	if err != nil || len(a.Events) != 3 {
+	if err != nil || len(authoredEvents(a.Events)) != 3 {
 		t.Fatalf("pack: %v %d", err, len(a.Events))
 	}
 	var done p.Event
@@ -360,11 +360,11 @@ func TestLogsQueryArtifactExportResidue(t *testing.T) {
 	}
 }
 
-// #599: after the 210-day compaction a residue must never resurrect what
-// the archive no longer carries: a stripped model_in's original body and
-// a compacted-away command stay out of the answer when their identical
-// authored content appears online, while the same ID with different
-// content is still a conflict — in the query and in a replay alike.
+// #599 dedupe semantics over an ended issue: an identical authored
+// residue appearing online after the archive carries the original is
+// deduped — its body or command never duplicates — while the same ID
+// with different content is still a conflict, in the query and in a
+// replay alike.
 func TestCompactionResidueNoResurrect(t *testing.T) {
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
@@ -382,11 +382,11 @@ func TestCompactionResidueNoResurrect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a.Phase != "compacted" {
+	if a.Phase != "compressed" {
 		t.Fatalf("phase: %q", a.Phase)
 	}
-	// Identical authored residues: the stripped model_in with its original
-	// body and the byte-identical command the compaction dropped.
+	// Identical authored residues: the model_in with its original body
+	// and the byte-identical command.
 	mres := m1
 	mres.ID = archived(j.Claim, "m1")
 	mres.Project, mres.Issue = "demo", "opaque"
@@ -400,15 +400,22 @@ func TestCompactionResidueNoResurrect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("query over identical residues: %v", err)
 	}
+	// #636 keeps originals permanently: an identical residue dedupes, so
+	// the model body and the command appear exactly once — from the
+	// archive's own full record — never from the online copy.
+	counts := map[string]int{}
 	for _, e := range logs {
 		if e.Kind == "model_in" || e.Kind == "model_out" {
-			if e.Text != "" {
-				t.Fatalf("residue resurrected a model body: %+v", e)
+			if e.Text == "" {
+				t.Fatalf("residue read lost a model body: %+v", e)
 			}
 		}
-		if e.Kind == "command" {
-			t.Fatalf("residue resurrected a compacted command: %+v", e)
+		if e.Kind == "model_in" || e.Kind == "model_out" || e.Kind == "command" {
+			counts[e.Kind]++
 		}
+	}
+	if counts["model_in"] != 1 || counts["model_out"] != 0 || counts["command"] != 1 {
+		t.Fatalf("residue dedupe counts: %v", counts)
 	}
 	if err := s.Log(t.Context(), j.Claim, p.Event{ID: "c1", Agent: "w", Role: "worker", Kind: "command", Text: "rm -rf build"}); err != nil {
 		t.Fatalf("identical command replay after compaction: %v", err)

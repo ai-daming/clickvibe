@@ -58,7 +58,7 @@ func (it *intakeTest) bindConv(chat, root, openID string) *conversation {
 	it.t.Helper()
 	it.eng.mu.Lock()
 	defer it.eng.mu.Unlock()
-	c := it.eng.st.newConversation("feishu", fsIdentity(fsChatGrp, chat, root, openID), "demo", chat)
+	c := fsOwnedConv(it.eng, fsIdentity(fsChatGrp, chat, root, openID), "demo", chat)
 	c.Root = root
 	if err := it.eng.st.save(); err != nil {
 		it.t.Fatalf("persist binding: %v", err)
@@ -275,7 +275,7 @@ func TestFeishuIntakeTerminalOrderAndLateEventsDropped(t *testing.T) {
 func TestFeishuIntakePatchFailureDegrades(t *testing.T) {
 	it := newIntakeTest(t, "", nil)
 	c := it.bindConv("oc1", "om_r1", "ou_a")
-	logs := captureProgressLogs(t)
+	logs := captureProgressLogs(t, it.hub)
 	it.feishu.mu.Lock()
 	it.feishu.patchHook = func() (int, int) { return http.StatusTooManyRequests, 0 }
 	it.feishu.mu.Unlock()
@@ -347,7 +347,7 @@ func TestFeishuIntakePatchFailureDegrades(t *testing.T) {
 func TestFeishuIntakeFoldDegradeRecallFailsSendsClosingNote(t *testing.T) {
 	it := newIntakeTest(t, "", nil)
 	c := it.bindConv("oc1", "om_r1", "ou_a")
-	logs := captureProgressLogs(t)
+	logs := captureProgressLogs(t, it.hub)
 	it.feishu.mu.Lock()
 	it.feishu.patchHook = func() (int, int) { return http.StatusTooManyRequests, 0 }
 	it.feishu.deleteHook = func() (int, int) { return http.StatusTooManyRequests, 99991672 }
@@ -405,7 +405,7 @@ func TestFeishuIntakeFoldDegradeRecallFailsSendsClosingNote(t *testing.T) {
 func TestFeishuIntakeFoldDegradeAllWritesFailKeepsDiagnostic(t *testing.T) {
 	it := newIntakeTest(t, "", nil)
 	c := it.bindConv("oc1", "om_r1", "ou_a")
-	logs := captureProgressLogs(t)
+	logs := captureProgressLogs(t, it.hub)
 	it.feishu.mu.Lock()
 	it.feishu.postHook = func(seq int) (int, string) {
 		if seq == 1 {
@@ -534,7 +534,7 @@ func TestFeishuIntakeFlushIsolatedAcrossRounds(t *testing.T) {
 func TestFeishuIntakeFoldTransientFailureRecovers(t *testing.T) {
 	it := newIntakeTest(t, "", nil)
 	c := it.bindConv("oc1", "om_r1", "ou_a")
-	logs := captureProgressLogs(t)
+	logs := captureProgressLogs(t, it.hub)
 	it.hub.foldBackoff = time.Millisecond
 
 	it.update(c, RoundState{Seq: 1, State: RoundRunning})

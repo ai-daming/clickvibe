@@ -332,6 +332,10 @@ type CIFailure struct {
 	Job   string `json:"job"`
 	Cause string `json:"cause,omitempty"`
 	Log   string `json:"log,omitempty"`
+	// URL is the run link the platform's own rollup pinned for this judged
+	// failure; it is empty when the platform pinned nothing or pinned
+	// several runs ambiguously — an absent link is never guessed.
+	URL string `json:"url,omitempty"`
 }
 
 // CIDiagnoser is implemented by hosts that can diagnose a hosted-CI
@@ -418,6 +422,20 @@ type Event struct {
 	Commits     []string        `json:"commits,omitempty"`
 	Candidate   string          `json:"candidate,omitempty"`
 	ReviewRound int             `json:"review_round,omitempty"`
+	// Call, Provider, Model, Result and PR are optional structured
+	// identifiers a producer may record explicitly: they let the log
+	// filters select an exact call, provider, model, result or pull
+	// request without parsing free text or guessing from session/profile.
+	// Older records leave them empty and never match a filter asking for
+	// one; a query without them still sees every old record. They are
+	// authored facts (their replay fingerprint includes them) and are
+	// cleared from client-posted values only where the Server owns the
+	// projection, exactly like the other event facts.
+	Call     string `json:"call,omitempty"`
+	Provider string `json:"provider,omitempty"`
+	Model    string `json:"model,omitempty"`
+	Result   string `json:"result,omitempty"`
+	PR       string `json:"pr,omitempty"`
 	// ArchivePhase is the read-only archival phase the Server sets when
 	// events are queried or displayed: "online" inside the live record
 	// (also the default when the field is empty), "compressed" once the
@@ -434,6 +452,36 @@ type Event struct {
 	// ArtifactPinned reports the explicit long-term keep marker on the
 	// artifact an "artifact" event points at; false by default.
 	ArtifactPinned bool `json:"artifact_pinned,omitempty"`
+	// Audit carries the structured operation-audit facts of one manual or
+	// channel action, recording only what the Server or an authenticated
+	// channel can prove. It is additive and optional: older events leave it
+	// nil and every missing value means unknown, never guessed. The Server
+	// normalizes and redacts it before storing and never accepts it from an
+	// untrusted claim event.
+	Audit *Audit `json:"audit,omitempty"`
+}
+
+// Audit is the optional structured audit payload on an Event. Project,
+// Issue, ID, Time, Candidate, ReviewRound and the body fields stay on their
+// existing Event fields; this payload carries only the entry/source, the
+// recognized actor, request/message correlation, the seen version token
+// when it is not the candidate, and the bounded outcome facts. It exists
+// for manual actions (Web/Feishu), channel receipts and delivery attempts.
+type Audit struct {
+	Source    string `json:"source,omitempty"`     // entry/source channel: web, feishu, server, github, gitsocial
+	Entry     string `json:"entry,omitempty"`      // precise entry/step (e.g. web_actions, feishu_card, card_patch)
+	Actor     string `json:"actor,omitempty"`      // recognized account/subject; empty means unknown
+	RequestID string `json:"request_id,omitempty"` // request/callback correlation id
+	MessageID string `json:"message_id,omitempty"` // platform message id or receipt id
+	Version   string `json:"version,omitempty"`    // seen version token not already carried by Event.Candidate
+	Outcome   string `json:"outcome,omitempty"`    // accepted, rejected, ignored, routed, sent, failed, unknown, ...
+	Reason    string `json:"reason,omitempty"`     // bounded, redacted rejection/failure reason or stage
+	Effect    string `json:"effect,omitempty"`     // bounded, redacted actual result, receipt or next check
+	// CI is the structured hosted-CI verdict the chain actually read, bound
+	// to its own candidate head. It keeps every round's run identity, links
+	// and failure evidence in the audit history instead of only the latest
+	// handoff snapshot; fields the platform does not provide stay empty.
+	CI *CIDiagnosis `json:"ci,omitempty"`
 }
 
 // MemberInstance identifies the frozen professional guidance one member
@@ -735,6 +783,12 @@ type Action struct {
 	// Digest binds adopt_body/reject_body to the exact proposal token the
 	// proposer confirmed; the Server re-checks it inside its lock.
 	Digest string `json:"digest,omitempty"`
+	// Optional channel-supplied provenance for the persistent audit record.
+	// Only an authenticated entry sets these; empty means unknown and is
+	// never inferred from the action body.
+	Source    string `json:"source,omitempty"`     // entry/source channel: web, feishu, ...
+	Actor     string `json:"actor,omitempty"`      // recognized account/subject
+	MessageID string `json:"message_id,omitempty"` // platform message id (e.g. Feishu om_...)
 }
 
 // Desk is the server's authenticated intake and console facade.
@@ -749,4 +803,13 @@ type Desk interface {
 	Act(context.Context, Action) error
 	LogsQuery(context.Context, LogQuery) ([]Event, error) // project/issue scope, then the shared filter; empty name selects all projects
 	Posts(context.Context, string) ([]Post, error)        // query
+}
+
+// AuditRecorder is the optional Desk capability channels use to persist a
+// trusted internal audit event (the Server implements it). It is additive:
+// a Desk that does not implement it simply records no server-side channel
+// audit. Calling it writes only the local archive, never an external
+// service, and it is idempotent on Event.ID.
+type AuditRecorder interface {
+	RecordAudit(ctx context.Context, e Event) error
 }

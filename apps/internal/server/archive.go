@@ -102,7 +102,12 @@ func sameTeamEvent(a, b p.Event) bool {
 	if a.Agent != b.Agent || a.Role != b.Role || a.Kind != b.Kind ||
 		a.To != b.To || a.Text != b.Text ||
 		a.Session != b.Session || a.Delegation != b.Delegation ||
-		a.ReviewRound != b.ReviewRound || a.Candidate != b.Candidate {
+		a.ReviewRound != b.ReviewRound || a.Candidate != b.Candidate ||
+		a.Call != b.Call || a.Provider != b.Provider || a.Model != b.Model ||
+		a.Result != b.Result || a.PR != b.PR {
+		return false
+	}
+	if (a.Audit == nil) != (b.Audit == nil) || (a.Audit != nil && *a.Audit != *b.Audit) {
 		return false
 	}
 	if !slices.Equal(a.Commits, b.Commits) {
@@ -115,8 +120,10 @@ func sameTeamEvent(a, b p.Event) bool {
 }
 func (s *Server) archiveEvent(key string, event p.Event) error {
 	// Archive is a read-only, server-side projection: a posted value is
-	// never stored, so a client can never forge its own archival state.
+	// never stored, so a client can never forge its own archival state or
+	// forge structured audit facts through the claim log path.
 	event.ArchivePhase = ""
+	event.Audit = nil
 	b, e := os.ReadFile(filepath.Join(s.root, "origins", hash(key)))
 	if os.IsNotExist(e) {
 		return ErrStale
@@ -141,12 +148,13 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 	if event.Session != "" && event.Session != p.RunSession(key) {
 		return errors.New("event session does not match this claim")
 	}
-	// A genuine artifact publish carries a lowercase 64-hex content
-	// digest and a path: an untrusted string never enters a pending-flag
-	// name or any archive metadata path. Legacy text-only artifact
-	// records without any digest stay valid history.
-	if event.Kind == "artifact" && event.To != "" && (!artifactDigest(event.To) || event.Text == "") {
-		return errors.New("artifact event needs a lowercase 64-hex digest and a path")
+	// A genuine publish — artifact or streamed original — carries a
+	// lowercase 64-hex content digest and a managed relative path: an
+	// untrusted string never enters a pending-flag name or any archive
+	// metadata path. Legacy text-only artifact records without any
+	// digest stay valid history.
+	if isPublishedKind(event.Kind) && event.To != "" && (!artifactDigest(event.To) || !publishedRel(event.Text)) {
+		return errors.New("published event needs a lowercase 64-hex digest and a path")
 	}
 	s.archive.Lock()
 	defer s.archive.Unlock()
@@ -175,11 +183,19 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 				return errors.New("event ID conflict")
 			}
 		}
+		// The normal resend entry confirms the in-scope original's
+		// content before it confirms anything: no pending flag lifts and
+		// no replay dedupes until the stored original has passed the
+		// full streamed verification — a damaged package fails here,
+		// recoverably.
+		if e := s.verifyScopeOriginal(s.artifactDir(target.Project, target.Issue), event); e != nil {
+			return e
+		}
 		// A replay confirms exactly this event's artifact identity: only
 		// the same digest, path, session and authored event ID lift their
 		// pending flag — a same-ID conflict never reaches here and never
 		// lifts one.
-		if old.Kind == "artifact" && artifactDigest(old.To) && old.Text != "" {
+		if isPublishedKind(old.Kind) && artifactDigest(old.To) && old.Text != "" {
 			if e := clearArtifactPending(s.artifactDir(target.Project, target.Issue), old.To, old.Text, event.Session, event.ID); e != nil {
 				s.issueArchNote("artifact pending "+target.Project+"#"+target.Issue, e)
 			}
@@ -194,10 +210,16 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 		return e
 	} else if dedup {
 		// An archived replay is still a confirmation of exactly this
-		// event's artifact identity: its pending flag lifts like the
-		// online replay's — the same digest, path, session and authored
-		// event ID, never another publish's.
-		if event.Kind == "artifact" && artifactDigest(event.To) && event.Text != "" {
+		// event's artifact identity — and of its stored original's
+		// content, verified streamed before the confirmation, the same
+		// gate the online replay and the first archive pass through.
+		if e := s.verifyScopeOriginal(s.artifactDir(target.Project, target.Issue), event); e != nil {
+			return e
+		}
+		// Its pending flag lifts like the online replay's — the same
+		// digest, path, session and authored event ID, never another
+		// publish's.
+		if isPublishedKind(event.Kind) && artifactDigest(event.To) && event.Text != "" {
 			if e := clearArtifactPending(s.artifactDir(target.Project, target.Issue), event.To, event.Text, event.Session, event.ID); e != nil {
 				s.issueArchNote("artifact pending "+target.Project+"#"+target.Issue, e)
 			}
@@ -207,6 +229,13 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 	if event.Time == "" {
 		event.Time = s.now().UTC().Format(time.RFC3339Nano)
 	}
+	// First archival confirms the original's content too: the streamed
+	// verification must pass before the event becomes durable and the
+	// pending protection ends — a failing original leaves the source
+	// recoverable for a fixed-and-resent package.
+	if e := s.verifyScopeOriginal(s.artifactDir(target.Project, target.Issue), event); e != nil {
+		return e
+	}
 	event.Profile = profile(target.Profiles, event.Role, event.Agent)
 	event.Project, event.Issue = target.Project, target.Issue
 	authored := event.ID
@@ -214,13 +243,17 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 	if err := s.atomicWrite(path, event); err != nil {
 		return err
 	}
+	// The index projection is updated best-effort after the authoritative
+	// record is durable: a projection failure leaves an explicit dirty
+	// marker, never a lost log record or a silent stale answer.
+	s.indexOnlineEvent(event, "online", filepath.Base(path))
 	// The artifact event is now durably archived: its pending protection
 	// is lifted — exactly this publish's digest, path, session and
 	// authored event ID, never a merely similar publish — so the digest
 	// becomes reclaimable under its category's retention. Only this
 	// persistence — never the Team's log attempt alone — ends the pending
 	// state.
-	if event.Kind == "artifact" && artifactDigest(event.To) && event.Text != "" {
+	if isPublishedKind(event.Kind) && artifactDigest(event.To) && event.Text != "" {
 		if err := clearArtifactPending(s.artifactDir(target.Project, target.Issue), event.To, event.Text, event.Session, authored); err != nil {
 			s.issueArchNote("artifact pending "+target.Project+"#"+target.Issue, err)
 		}
@@ -272,6 +305,12 @@ func (s *Server) LogsQuery(ctx context.Context, q p.LogQuery) ([]p.Event, error)
 			// internal "keep" never masks compression, corruption or loss.
 			e.ArtifactStatus, e.ArtifactPinned = artifactProjection(s.artifactDir(e.Project, e.Issue), e.To)
 		}
+		if e.Kind == p.OriginalKind && len(e.To) == 64 && e.Project != "" && e.Issue != "" {
+			// A streamed original has no retention category and no pin: its
+			// content state alone is shown, presence without verification —
+			// the download does the full digest verification.
+			e.ArtifactStatus = originalStatus(s.artifactDir(e.Project, e.Issue), e.To)
+		}
 		if !q.Match(e) {
 			return
 		}
@@ -296,8 +335,24 @@ func (s *Server) LogsQuery(ctx context.Context, q p.LogQuery) ([]p.Event, error)
 			if (q.Project != "" && q.Project != a.Project) || (q.Issue != "" && q.Issue != a.Issue) {
 				return nil
 			}
+			// The reduced record a pre-#636 compacted package carried keeps
+			// the "compacted" projection whatever the header's phase is now:
+			// a missing guardrail kind there is a lost measurement, never a
+			// provable zero (recap reads exactly this phase). Events of
+			// complete records follow the header phase and stay provable.
+			var reduced map[string]bool
+			if len(a.Reduced) != 0 {
+				reduced = make(map[string]bool, len(a.Reduced))
+				for _, id := range a.Reduced {
+					reduced[id] = true
+				}
+			}
 			for _, e := range a.Events {
-				add(e, a.Phase)
+				status := a.Phase
+				if reduced[e.ID] {
+					status = "compacted"
+				}
+				add(e, status)
 			}
 			if scanErr != nil {
 				return scanErr
@@ -394,24 +449,34 @@ func (s *Server) LogsQuery(ctx context.Context, q p.LogQuery) ([]p.Event, error)
 				return nil, err
 			}
 		}
+		// Unrouted audit records carry no project/issue (or only a known
+		// project) and never belong to an issue. They are visible only to
+		// non-issue-scoped queries and only within their known facts: a
+		// project filter never matches an unknown project, and an issue
+		// filter never matches an unknown issue.
+		if err := walkEntries(s.auditLogDir(), func(e p.Event) {
+			if scanErr != nil {
+				return
+			}
+			if e.Project != "" && e.Issue != "" {
+				return
+			}
+			if e.Project != "" {
+				if _, visible := s.projects[e.Project]; !visible {
+					return
+				}
+			}
+			if q.Project != "" && e.Project != q.Project {
+				return
+			}
+			if q.Issue != "" && e.Issue != q.Issue {
+				return
+			}
+			add(e, "online")
+		}); err != nil {
+			return nil, err
+		}
 	}
 	keepNewest()
 	return es, nil
-}
-
-// Keep the human instruction even if its subsequent external effect fails.
-func (s *Server) audit(a p.Action) error {
-	e := p.Event{ID: token(), Project: a.Project, Issue: a.Issue, Role: "human", Agent: "operator", Kind: a.Action, Time: s.now().UTC().Format(time.RFC3339Nano), Text: a.Text}
-	switch a.Action {
-	case "approve":
-		e.Text = a.Head
-	case "adopt_body", "reject_body":
-		e.Text = a.Digest // the proposal version the decision was bound to
-	}
-	// The record call is shared and lock-free (the board writes under the
-	// archive lock it already holds), so the audit takes the lock here
-	// instead of re-entering it.
-	s.archive.Lock()
-	defer s.archive.Unlock()
-	return s.record(s.logdir(a.Project, a.Issue), e.ID, e)
 }

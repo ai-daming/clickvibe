@@ -2,7 +2,6 @@ package connector
 
 import (
 	"context"
-	"log"
 	"net/url"
 	"strings"
 
@@ -115,13 +114,42 @@ func (h *feishuHub) approvalResult(b cardBind, it protocol.Item, actErr, readErr
 func (h *feishuHub) updateCard(b cardBind, msgID, eventID string, result cardResult) {
 	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
 	defer cancel()
-
-	if err := h.cli.patchCard(ctx, msgID, result.card()); err != nil {
-		log.Printf("intake: card update: %s", errMessage(err, h.secrets))
+	card := result.card()
+	version := cardVersion(card)
+	project := b.Project
+	if project == "" && b.Issue != "" {
+		project = h.cfg.Project
+	}
+	actionReq := cardRequestID(b, eventID, msgID)
+	base := auditFact{Project: project, Issue: b.Issue, Entry: auditEntryCardPatch,
+		RequestID: actionReq, MessageID: msgID, Candidate: b.Head, Version: version}
+	if err := h.cli.patchCard(ctx, msgID, card); err != nil {
+		outcome := auditFailed
+		if fsOutcomeUnknown(err) {
+			outcome = auditUnconfirmed
+		}
+		f := base
+		f.Outcome, f.Reason, f.Effect = outcome, errMessage(err, h.secrets), "card patch failed; fallback notice"
+		h.audit(f)
+		h.logf("intake: card update: %s", errMessage(err, h.secrets))
 		text := result.title + "。" + result.body
 		if result.link != "" {
 			text += "\n" + result.link
 		}
-		h.cardNotice(b.Root, eventID, text)
+		noticeID, sendErr := h.cardNotice(b.Root, eventID, text)
+		nf := base
+		nf.Entry, nf.RequestID, nf.MessageID = auditEntryCardNotice, "cardres-"+eventID, noticeID
+		nf.Outcome, nf.Effect = auditSent, "fallback for card patch "+outcome+" action="+actionReq
+		if sendErr != nil {
+			nf.Outcome = auditFailed
+			if fsOutcomeUnknown(sendErr) {
+				nf.Outcome = auditUnconfirmed
+			}
+			nf.Reason = errMessage(sendErr, h.secrets)
+		}
+		h.audit(nf)
+		return
 	}
+	base.Outcome, base.Effect = auditConfirmed, "card patched in place"
+	h.audit(base)
 }

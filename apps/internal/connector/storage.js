@@ -84,7 +84,49 @@
     'spool lock unreadable': 'spool 锁不可读',
     'spool lock is not a regular file': 'spool 锁不是常规文件',
     'spool lock unusable': 'spool 锁不可用',
-    'the configured build cache path does not exist': '配置的构建缓存路径不存在'
+    'the configured build cache path does not exist': '配置的构建缓存路径不存在',
+    'confirmed dead claim: workspace reclaimable': '确认已死的任务：工作区可回收',
+    'claim directory has no reliable time': '任务目录没有可靠时间',
+    'temporary team diagnostics within retention': '临时 Team 诊断在保留期内',
+    'temporary team diagnostics past retention': '临时 Team 诊断已到期可回收',
+    'temporary team diagnostics have no reliable time': '临时 Team 诊断没有可靠时间',
+    'team diagnostics root is not a managed directory': 'Team 诊断根目录不是受管目录',
+    'team diagnostics entry is not a managed directory': 'Team 诊断条目不是受管目录',
+    'team diagnostics entry is unverifiable': 'Team 诊断条目无法核验',
+    'team diagnostics copy is unverifiable': 'Team 诊断副本无法核验',
+    'key failure facts have no confirmed durable copy': '关键故障事实尚无确认的持久副本',
+    'team diagnostics content is unverifiable': 'Team 诊断内容无法核验',
+    'local artifact copies are not confirmed archived': '本地成果副本尚未确认归档',
+    'local artifact archived copy is corrupt': '本地成果归档副本损坏',
+    'pinned': '已显式 pin 长期保留',
+    'formal_review': '正式评审引用',
+    'delivery_reference': '交付证据引用',
+    'user_original': '用户原件',
+    'human_decision': '人工决定引用',
+    'incident': '事故引用',
+    'unconfirmed_pending': '待补送未确认',
+    'issue_active': '工单仍在执行',
+    'issue_not_terminal': '工单未确认结束',
+    'end_time_unknown': '结束时间未知',
+    'unmanaged_legacy': '旧数据无受管分类',
+    'artifact_corrupt': '成果损坏',
+    'artifact_missing': '成果缺失',
+    'already_expired': '已过期',
+    'temporary_retention': '临时材料保留期内',
+    'temporary_expired': '临时材料已到期',
+    'candidate_formal_retention': '候选正式材料保留期内',
+    'candidate_formal_expired': '候选正式材料已到期',
+    'protection_unreadable': '保护标记不可读',
+    'archive_corrupt': '工单归档损坏',
+    'snapshot_expired': '重复快照超过 7 天窗口，可回收',
+    'snapshot_retention': '重复快照在 7 天窗口内',
+    'time_unknown': '时间不可靠，保守保留',
+    'history_corrupt': '趋势历史损坏，保守保留',
+    'history_unreadable': '趋势历史不可读，保守保留',
+    'history_rewrite_failed': '趋势重写失败',
+    'history_verify_failed': '趋势回读校验失败，原件已恢复',
+    'history_restore_failed': '趋势原件恢复失败',
+    'history_reconcile_failed': '中断批次核对失败'
   };
   var CJK = /[\u4e00-\u9fff]/;
   function reasonText(r) {
@@ -135,6 +177,13 @@
      measured 的 0 B 是真实空目录，照常显示。 */
   function isMeasured(e) { return e.state === 'measured' || e.state === 'estimated'; }
   function entryBytes(e) { return isMeasured(e) ? fmtBytes(e.bytes) : null; }
+  /* 预览字段：可靠的最早回收时间与预计字节（缺省/未知不显示，绝不造零）。 */
+  function entryRetention(e) {
+    var s = '';
+    if (e.eligible_at) s += ' · 可回收时间 ' + fmtTime(e.eligible_at);
+    if (typeof e.estimated_bytes === 'number') s += ' · 预计可回收 ' + fmtBytes(e.estimated_bytes);
+    return s;
+  }
   function shareText(bytes, base) {
     return (base > 0 && bytes > 0)
       ? '，占运行目录 ' + Math.round(1000 * bytes / base) / 10 + '%' : '';
@@ -164,11 +213,17 @@
     if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
     return v;
   }
+  function validEntryRetention(e) {
+    if (e.eligible_at !== undefined && e.eligible_at !== null && !isDate(e.eligible_at)) return false;
+    if (e.estimated_bytes !== undefined && e.estimated_bytes !== null && !isInt(e.estimated_bytes)) return false;
+    return true;
+  }
   function isEntry(e) {
     return !!e && typeof e === 'object' && !Array.isArray(e) &&
       typeof e.label === 'string' && typeof e.kind === 'string' &&
       typeof e.state === 'string' && Object.hasOwn(STATE_NAMES, e.state) &&
-      isInt(e.bytes) && isInt(e.age_seconds) && typeof e.confirmed_dead === 'boolean';
+      isInt(e.bytes) && isInt(e.age_seconds) && typeof e.confirmed_dead === 'boolean' &&
+      validEntryRetention(e);
   }
   function validTrendPoint(p) {
     if (!p || typeof p !== 'object' || Array.isArray(p) || !isDate(p.at)) return false;
@@ -196,6 +251,11 @@
     if (Object.hasOwn(STATE_NAMES, r.admin_state) === false && r.admin_state !== '') return false;
     if (!r.disk || typeof r.disk !== 'object') return false;
     for (var i = 0; i < r.workspaces.length; i++) { if (!isEntry(r.workspaces[i])) return false; }
+    if (r.other !== undefined && r.other !== null) {
+      var others = asArray(r.other);
+      if (others === null) return false;
+      for (i = 0; i < others.length; i++) { if (!isEntry(others[i])) return false; }
+    }
     if (r.stale !== undefined && typeof r.stale !== 'boolean') return false;
     // 新字段出现即必须合法（缺省视为旧后端，优雅兼容）。
     if (r.build_cache !== undefined && r.build_cache !== null) {
@@ -203,6 +263,7 @@
       // counted_in_admin 出现时必须是布尔值：仅 true 表示嵌套在运行目录之内。
       if (r.build_cache.counted_in_admin !== undefined &&
           typeof r.build_cache.counted_in_admin !== 'boolean') return false;
+      if (!validEntryRetention(r.build_cache)) return false;
     }
     if (r.last_reclaim_at !== undefined && r.last_reclaim_at !== null && !isDate(r.last_reclaim_at)) return false;
     if (r.freed_bytes !== undefined && r.freed_bytes !== null && !isInt(r.freed_bytes)) return false;
@@ -231,9 +292,50 @@
       (f.freed_bytes === undefined || f.freed_bytes === null || isInt(f.freed_bytes)) &&
       (f.reclaimable_bytes === undefined || f.reclaimable_bytes === null || isInt(f.reclaimable_bytes));
   }
+  function validCleanupEntry(e) {
+    if (!e || typeof e !== 'object' || Array.isArray(e)) return false;
+    var strs = ['scope', 'owner', 'target', 'kind', 'path', 'reason', 'action', 'failure'];
+    for (var i = 0; i < strs.length; i++) {
+      if (e[strs[i]] !== undefined && typeof e[strs[i]] !== 'string') return false;
+    }
+    if (typeof e.reason !== 'string') return false;
+    if (e.reclaimable !== undefined && typeof e.reclaimable !== 'boolean') return false;
+    if (e.eligible_at !== undefined && e.eligible_at !== null && !isDate(e.eligible_at)) return false;
+    if (e.estimated_bytes !== undefined && !isInt(e.estimated_bytes)) return false;
+    if (e.released_bytes !== undefined && !isInt(e.released_bytes)) return false;
+    return true;
+  }
+  function validCleanupBatch(b) {
+    if (!b || typeof b !== 'object' || Array.isArray(b)) return false;
+    if (!isDate(b.at) || !isInt(b.estimated_bytes)) return false;
+    if (b.batch !== undefined && typeof b.batch !== 'string') return false;
+    if (b.scope !== undefined && typeof b.scope !== 'string') return false;
+    if (b.owner !== undefined && typeof b.owner !== 'string') return false;
+    if (b.project !== undefined && typeof b.project !== 'string') return false;
+    if (b.issue !== undefined && typeof b.issue !== 'string') return false;
+    if (b.state !== undefined && typeof b.state !== 'string') return false;
+    if (b.failure !== undefined && typeof b.failure !== 'string') return false;
+    if (b.released_bytes !== undefined && !isInt(b.released_bytes)) return false;
+    if (b.reconciled !== undefined && typeof b.reconciled !== 'boolean') return false;
+    var entries = asArray(b.entries);
+    if (entries === null) return false;
+    for (var i = 0; i < entries.length; i++) { if (!validCleanupEntry(entries[i])) return false; }
+    return true;
+  }
+  function validRetention(rt) {
+    if (rt === undefined || rt === null) return true;
+    if (!rt || typeof rt !== 'object' || Array.isArray(rt)) return false;
+    if (rt.at !== undefined && !isDate(rt.at)) return false;
+    var batches = asArray(rt.batches), runs = asArray(rt.runs);
+    if (batches === null || runs === null) return false;
+    for (var i = 0; i < batches.length; i++) { if (!validCleanupBatch(batches[i])) return false; }
+    for (i = 0; i < runs.length; i++) { if (!validCleanupBatch(runs[i])) return false; }
+    return true;
+  }
   function validStorage(d) {
     if (!d || typeof d !== 'object' || Array.isArray(d)) return false;
     if (!isDate(d.generated_at)) return false;
+    if (!validRetention(d.retention)) return false;
     // 全局总量：新字段出现即必须合法（unknown 表示尚无有效采集，不是假零）。
     if (d.total_bytes !== undefined && !isInt(d.total_bytes)) return false;
     if (d.total_state !== undefined && typeof d.total_state !== 'string') return false;
@@ -319,7 +421,7 @@
       ws.forEach(function (w) {
         var b = entryBytes(w);
         kv(card, w.label + (w.confirmed_dead ? '（确认失效残留）' : ''),
-          (b ? b : '') + (b && w.bytes > 0 ? shareText(w.bytes, adminShown ? r.admin_bytes : 0) : '') + ' · ' + stateText(w));
+          (b ? b : '') + (b && w.bytes > 0 ? shareText(w.bytes, adminShown ? r.admin_bytes : 0) : '') + ' · ' + stateText(w) + entryRetention(w));
       });
     } else if (r.truncated || r.stale || (r.admin_state !== '' && r.admin_state !== 'measured')) {
       card.appendChild(el('div', 'emptyline',
@@ -343,13 +445,86 @@
             : globalCacheShare(bc, r, d)
           : '') +
         (bc.reason ? ' · ' + reasonText(bc.reason) : '') +
+        entryRetention(bc) +
         (nested ? '' : ' · 独立于运行目录'));
       var wsNested = ws.some(function (w) { return w.bytes > 0 && isMeasured(w); });
       if (nested && wsNested)
         card.appendChild(el('div', 'emptyline',
           '工作区与构建缓存位于运行目录之内，占比按运行目录分别列出，存在嵌套，不与总量重复累加。'));
     }
+    var other = Array.isArray(r.other) ? r.other : [];
+    if (other.length) {
+      card.appendChild(el('div', '', '其他运行目录条目'));
+      other.forEach(function (o) {
+        var ob = entryBytes(o);
+        kv(card, o.label,
+          (ob ? ob : '') + ' · ' + stateText(o) + entryRetention(o));
+      });
+    }
     body.appendChild(card);
+  }
+
+  /* 清理预览与执行记录（#640）：预览批次与执行记录分开呈现，沿用同一
+     CleanupEntry 字段；所有内容经 textContent。 */
+  function cleanupEntryLine(e) {
+    var action = e.action === 'reclaim' ? '可回收' : (e.action === 'compress' ? '压缩' : '保留');
+    var line = (e.target || '(未命名)') + (e.kind ? ' · ' + e.kind : '') +
+      ' · ' + action + (e.reason ? ' · ' + reasonText(e.reason) : '');
+    if (e.path) line += ' · ' + e.path;
+    if (e.eligible_at) line += ' · 可回收时间 ' + fmtTime(e.eligible_at);
+    if (typeof e.estimated_bytes === 'number') line += ' · 预计可回收 ' + fmtBytes(e.estimated_bytes);
+    if (typeof e.released_bytes === 'number' && e.released_bytes > 0) line += ' · 实际释放 ' + fmtBytes(e.released_bytes);
+    if (e.failure) line += ' · 失败：' + e.failure;
+    return line;
+  }
+  function cleanupBatchTitle(b) {
+    var s = '批次 ' + (b.scope || '未知范围') +
+      (b.owner ? ' · ' + b.owner : '') +
+      (b.project ? ' · ' + b.project : '') +
+      (b.issue ? ' #' + b.issue : '') +
+      ' · ' + fmtTime(b.at);
+    if (b.state) s += ' · 状态 ' + b.state;
+    if (b.reconciled) s += ' · 已核对';
+    return s;
+  }
+  function renderRetention(rt) {
+    if (!rt || typeof rt !== 'object') return;
+    var batches = Array.isArray(rt.batches) ? rt.batches : [];
+    var runs = Array.isArray(rt.runs) ? rt.runs : [];
+    var card = el('div', 'card');
+    card.appendChild(el('h3', '', '清理预览（计划）'));
+    if (!batches.length) {
+      card.appendChild(el('div', 'emptyline', '尚无清理预览条目。'));
+    } else {
+      batches.forEach(function (b) {
+        card.appendChild(el('div', '', cleanupBatchTitle(b)));
+        if (typeof b.estimated_bytes === 'number') {
+          card.appendChild(el('div', 'emptyline', '预计可回收合计 ' + fmtBytes(b.estimated_bytes)));
+        }
+        (Array.isArray(b.entries) ? b.entries : []).forEach(function (e) {
+          card.appendChild(el('div', '', cleanupEntryLine(e)));
+        });
+        if (b.failure) card.appendChild(el('div', 'emptyline', '批次失败：' + b.failure));
+      });
+    }
+    body.appendChild(card);
+    var runCard = el('div', 'card');
+    runCard.appendChild(el('h3', '', '清理执行记录（实际）'));
+    if (!runs.length) {
+      runCard.appendChild(el('div', 'emptyline', '尚无清理执行记录。'));
+    } else {
+      runs.forEach(function (b) {
+        runCard.appendChild(el('div', '', cleanupBatchTitle(b)));
+        var total = typeof b.released_bytes === 'number' ? fmtBytes(b.released_bytes) : '0 B';
+        runCard.appendChild(el('div', 'emptyline', '实际释放合计 ' + total));
+        (Array.isArray(b.entries) ? b.entries : []).forEach(function (e) {
+          if (!e.failure && !(typeof e.released_bytes === 'number' && e.released_bytes > 0)) return;
+          runCard.appendChild(el('div', '', cleanupEntryLine(e)));
+        });
+        if (b.failure) runCard.appendChild(el('div', 'emptyline', '执行失败：' + b.failure));
+      });
+    }
+    body.appendChild(runCard);
   }
 
   function factLine(name, f) {
@@ -497,6 +672,7 @@
     runners.forEach(function (r) { renderRunner(r, d); });
     renderTrend(Array.isArray(d.trend) ? d.trend : [], d.generated_at);
     renderDeploy(d.deploy);
+    renderRetention(d.retention);
     renderReclaim('Git 维护回收', d.git || {});
     renderAlerts(Array.isArray(d.alerts) ? d.alerts : []);
     (Array.isArray(d.notes) ? d.notes : []).forEach(function (n) {

@@ -177,6 +177,12 @@ func sweepRuntimeFacts(c Config, now time.Time, note func(string), remove func(s
 			noteFail(dir, label, "stat %s: %v", label, err)
 			continue
 		}
+		// A record without trustworthy time is never aged out by a bogus
+		// old mtime; keep it and report the unverifiable time instead.
+		if !reliableRetentionTime(info.ModTime(), now) {
+			noteFail(dir, label, "claim %s has no reliable time, keeping the directory", label)
+			continue
+		}
 		// A starting team creates its directory and takes the spool lock
 		// within milliseconds; the grace bound makes a startup race
 		// impossible instead of merely unlikely.
@@ -238,7 +244,51 @@ func sweepRuntimeFacts(c Config, now time.Time, note func(string), remove func(s
 			lock.Close()
 			continue // unarchived events first; a later sweep reclaims the rest
 		}
+		// Local outputs are evidence until every one is proven to have the
+		// same content readable in the issue's existing persistent artifact
+		// store. An unconfirmed copy keeps the whole workspace (and its
+		// diagnostics); a corrupt shared copy is also reported as a failed
+		// verification, never silently deleted.
+		artifactReleased := int64(0)
+		status, released, verr := retireClaimArtifacts(dir)
+		switch {
+		case status == artifactCopyUnconfirmed:
+			lock.Close()
+			continue
+		case status == artifactCopyCorrupt:
+			failed = true
+			lastFail = "reclaim failed"
+			note(sweepNote(dir, label, "local artifact archived copy of %s is corrupt, keeping the workspace", label))
+			lock.Close()
+			continue
+		case verr != nil:
+			// The shared copy was confirmed but retiring a local duplicate
+			// failed mid-way: keep the claim for a safe retry, never count
+			// an unfinished workspace as reclaimed.
+			failed = true
+			lastFail = "reclaim failed"
+			note(sweepNote(dir, label, "retire local artifact copies of %s failed, keeping the workspace", label))
+			lock.Close()
+			continue
+		default:
+			artifactReleased = released
+		}
+		// The temporary Team diagnostics are independent terminal and failure
+		// facts: seal them into their managed 30-day store before the
+		// workspace disappears. A failed preservation keeps the whole claim
+		// for a later retry, never losing the only local copy.
+		if _, err := preserveTeamDiagnostics(c, dir, e.Name(), now); err != nil {
+			failed = true
+			lastFail = "reclaim failed"
+			line := sweepNote(dir, label, "preserve team diagnostics of %s failed, keeping the directory: %v", label, err)
+			line = strings.ReplaceAll(line, filepath.Join(c.Runtime, teamDiagnosticsRoot), "team diagnostics")
+			line = strings.ReplaceAll(line, c.Runtime, "[runtime]")
+			note(p.Diagnostic(line))
+			lock.Close()
+			continue
+		}
 		freedN, measured := treeSize(dir)
+		freedN += artifactReleased
 		if err := reclaimClaim(dir, remove); err != nil {
 			// The note keeps the bounded, redacted line; the structured
 			// failure stays the fixed safe classification.
@@ -247,10 +297,21 @@ func sweepRuntimeFacts(c Config, now time.Time, note func(string), remove func(s
 			note(sweepNote(dir, label, "reclaim %s: %v", label, err))
 		} else {
 			merge(freedN, measured)
-			note(fmt.Sprintf("reclaimed %s", label))
+			if measured {
+				note(fmt.Sprintf("reclaimed %s workspace: %d bytes released, reason: %s", label, freedN, claimReasonDead))
+			} else {
+				note(fmt.Sprintf("reclaimed %s workspace: released bytes unknown, reason: %s", label, claimReasonDead))
+			}
 		}
 		lock.Close()
 	}
+	// Sealed temporary Team diagnostics are reclaimed strictly after their
+	// 30-day retention, with the same round accounting as claim trees.
+	sweepTeamDiagnostics(c, now, note, func(line string) {
+		failed = true
+		lastFail = "reclaim failed"
+		note(line)
+	}, merge, remove)
 	// The idle-team-lock reclaimer only ever reports failures itself — its
 	// success line is emitted here — so every note it produces is a failed
 	// reclamation of this round. The slot locks themselves are empty

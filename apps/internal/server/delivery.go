@@ -318,6 +318,7 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 func (s *Server) publishCandidate(ctx context.Context, pr p.Project, fresh, i p.Issue, d *decision, resumed bool) error {
 	x := d.Delivery
 	h := s.hosts[pr.Name]
+	s.auditOpen(pr, i, d, "publish", "发布候选 "+x.PR.Head+" 到分支 "+x.PR.Branch+"（base "+x.PR.Base+"），回执待核对")
 	published, e := h.Publish(ctx, fresh, x.PR.Branch, x.PR.Head, x.PR.Base, x.Summary)
 	if errors.Is(e, p.ErrBaseChanged) {
 		// The target moved before the record landed: the same candidate
@@ -327,6 +328,7 @@ func (s *Server) publishCandidate(ctx context.Context, pr p.Project, fresh, i p.
 	if e != nil && p.IsTransient(e) && !p.WriteWasAttempted(e) {
 		x.Pending = ""
 		d.Hold = "approval"
+		s.auditWriteRefused(pr, i, d, "publish", Safe(e))
 		return s.armWait(ctx, pr, i, d, "publish", Safe(e), proofPreWrite)
 	}
 	if e != nil {
@@ -336,6 +338,7 @@ func (s *Server) publishCandidate(ctx context.Context, pr p.Project, fresh, i p.
 			// receipt persists and the backoff gates the re-read — the due
 			// reconciliation completes the chain by reading, never a replay.
 			x.Pending = "publish"
+			s.auditWriteUnconfirmed(pr, i, d, "publish", Safe(readErr))
 			return s.armWait(ctx, pr, i, d, "publish", Safe(readErr), proofWritten)
 		}
 		if readErr != nil || actual.ID == "" || actual.Head != x.PR.Head || actual.Merged {
@@ -510,6 +513,9 @@ func (s *Server) uncertain(pr p.Project, i p.Issue, d *decision, cause error) er
 	// claiming that no human action is needed while it holds one. The lane
 	// position stays with the receipt — the next recovery pass releases it
 	// when the read still cannot confirm the write.
+	if d.Delivery != nil && d.Delivery.Pending != "" {
+		s.auditWriteUnconfirmed(pr, i, d, d.Delivery.Pending, Safe(cause))
+	}
 	d.Wait = nil
 	d.Hold = "needs_input"
 	d.Detail = d.Delivery.Pending + ": " + Safe(cause)
@@ -523,16 +529,21 @@ func (s *Server) review(ctx context.Context, pr p.Project, i p.Issue, d *decisio
 	if actual.ID == "" || actual.Head != x.PR.Head || actual.Merged || actual.Closed || actual.Branch != x.PR.Branch {
 		return s.uncertain(pr, i, d, errors.New("unexpected published candidate"))
 	}
-	// The publish verified one exact base; the live lookup's base names the
-	// target as it stands now and never replaces it. The exact PR identity
-	// the host confirms is taken, the verified base is kept, and a drifted
-	// base means the target moved past what this candidate was verified on:
-	// the candidate re-queues for a fresh re-verification on the moved tip
-	// instead of resuming a merge chain on a base its checks never ran on.
-	drifted := actual.Base != "" && actual.Base != x.PR.Base
 	x.PR.ID, x.PR.URL = actual.ID, actual.URL
-	if drifted {
-		return s.parkDelivery(ctx, pr, i, d, "发布确认时目标分支已推进，候选需要按序重验。", true)
+	// A recovered publish receipt can carry a stale PR base. Only the
+	// target branch can confirm drift from the candidate's verified base.
+	if actual.Base != "" && actual.Base != x.PR.Base {
+		base, err := s.hosts[pr.Name].Base(ctx)
+		if err != nil {
+			if p.IsTransient(err) {
+				return s.armWait(ctx, pr, i, d, waitKind(x.Pending), Safe(err), proofUnknown)
+			}
+			laneClear(d)
+			return s.uncertain(pr, i, d, err)
+		}
+		if base != x.PR.Base {
+			return s.parkDelivery(ctx, pr, i, d, "发布确认时目标分支已推进，候选需要按序重验。", true)
+		}
 	}
 	// The publish write is confirmed here: a publish-stage chain the wait
 	// still carries is genuinely over, so the review stage's own failures
@@ -540,6 +551,7 @@ func (s *Server) review(ctx context.Context, pr p.Project, i p.Issue, d *decisio
 	if d.Wait != nil && d.Wait.Kind == "publish" {
 		d.Wait.Progress = true
 	}
+	s.auditConfirmed(pr, i, d, "publish", "发布已确认：PR "+actual.ID+"（head "+actual.Head+"）")
 	if x.Queue != nil {
 		// A merge-queue derivation records no host review: the recorded
 		// history keeps the original round bound to the original candidate,
@@ -559,8 +571,10 @@ func (s *Server) review(ctx context.Context, pr p.Project, i p.Issue, d *decisio
 	if e := d.save(ctx, pr, i.ID); e != nil {
 		return e
 	}
+	s.auditOpen(pr, i, d, "review", "向 PR "+x.PR.ID+" 写入审查记录（独立核对结论），回执待核对")
 	if e := s.hosts[pr.Name].RecordReview(ctx, x.PR, x.Review); e != nil {
 		if p.IsTransient(e) && !p.WriteWasAttempted(e) {
+			s.auditWriteRefused(pr, i, d, "review", Safe(e))
 			// The write's own pre-write read failed transiently: nothing was
 			// issued, so the armed wait carries the one proof that lets the
 			// due pass re-drive this exact write — behind review's own
@@ -571,10 +585,12 @@ func (s *Server) review(ctx context.Context, pr p.Project, i p.Issue, d *decisio
 			// The write was issued and its outcome is unknown: the pending
 			// receipt stays and the chain reconciles read-only — the due pass
 			// verifies by reading, never a second blind record.
+			s.auditWriteUnconfirmed(pr, i, d, "review", Safe(e))
 			return s.armWait(ctx, pr, i, d, "review", Safe(e), proofWritten)
 		}
 		return s.uncertain(pr, i, d, e)
 	}
+	s.auditConfirmed(pr, i, d, "review", "审查记录已写入 PR "+x.PR.ID)
 	return s.afterReview(ctx, pr, i, d, resumed)
 }
 func (s *Server) afterReview(ctx context.Context, pr p.Project, i p.Issue, d *decision, resumed bool) error {
@@ -652,6 +668,13 @@ func (s *Server) returnToLead(ctx context.Context, pr p.Project, i p.Issue, d *d
 // diagnosis travels bound to its own candidate; it never authorizes
 // anything and never revives the expired approval.
 func (s *Server) returnToLeadDiag(ctx context.Context, pr p.Project, i p.Issue, d *decision, reason string, diag *p.CIDiagnosis) error {
+	head := ""
+	if x := d.Delivery; x != nil {
+		head = x.PR.Head
+	} else if d.Handoff != nil {
+		head = d.Handoff.Head
+	}
+	s.auditDelivery(pr, i, d, "return", attemptRefused, "候选 "+head+" 退回 Lead，未交付："+reason)
 	keepRound(d, reason)
 	if diag != nil && d.Handoff != nil {
 		d.Handoff.CI = diag
@@ -816,7 +839,14 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 	if e = d.save(ctx, pr, i.ID); e != nil {
 		return e
 	}
+	s.auditOpen(pr, i, d, "merge", "合入 PR "+x.PR.ID+"（head "+x.PR.Head+"）到 "+base+"，回执待核对")
 	writeErr := h.Merge(ctx, x.PR)
+	if writeErr == nil && len(pr.RequiredCI) > 0 {
+		// The gate's own pre-merge read saw every required check green —
+		// a passing verdict has its own history, bound to the candidate,
+		// not just the failing ones.
+		s.auditDelivery(pr, i, d, "checks", attemptPassed, "托管门禁通过：合入调用未被所需检查拒绝。")
+	}
 	if errors.Is(writeErr, p.ErrBaseChanged) {
 		return s.parkDelivery(ctx, pr, i, d, "合入时目标分支已推进，候选需要按序重验。", true)
 	}
@@ -827,6 +857,7 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 		if ci.CIState() == "pending" {
 			x.Pending = "checks"
 			d.Hold = "blocked"
+			s.auditDelivery(pr, i, d, "checks", attemptWaiting, "托管 CI 进行中，合入等待检查结果："+Safe(writeErr))
 			// The pending checks hold the lane position: later candidates
 			// must not merge ahead of this one. The wait is persisted so
 			// the gate is re-read on the backoff schedule, not hammered on
@@ -860,6 +891,11 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 			// Every failed job the gate judged fills a failed or partial
 			// diagnosis, deduplicated. Only the CI-fix counter applies.
 			diag := s.ciDiag(ctx, h, x, failedJobsFromErr(writeErr), Safe(writeErr))
+			// The failed verdict keeps its own structured evidence — run
+			// identity, pinned links, bounded logs — bound to this exact
+			// candidate in the event history, where later rounds cannot
+			// overwrite it.
+			s.auditDeliveryCI(pr, i, d, "checks", attemptFailed, "托管 CI 失败："+Safe(writeErr)+" 失败作业: "+failedJobs(diag), diag)
 			return s.returnCIFailed(ctx, pr, i, d, diag, Safe(writeErr))
 		}
 	}
@@ -874,6 +910,7 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 		// because the pass that re-drove it failed again; a genuinely new
 		// stage arms a fresh chain inside armWait.
 		x.Pending = pendingBefore
+		s.auditWriteRefused(pr, i, d, waitKind(pendingBefore), Safe(writeErr))
 		switch pendingBefore {
 		case "":
 			d.Hold = "approval"
@@ -890,6 +927,7 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 		// pending receipt stays and the backoff gates the re-read — the due
 		// reconciliation completes the delivery by reading, never a second
 		// merge.
+		s.auditWriteUnconfirmed(pr, i, d, "merge", Safe(e))
 		return s.armWait(ctx, pr, i, d, "merge", Safe(e), proofWritten)
 	}
 	if e != nil || !actual.Merged || actual.ID != x.PR.ID || actual.Head != x.PR.Head {
@@ -921,6 +959,7 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	h := s.hosts[pr.Name]
 	x := d.Delivery
 	x.PR.Merged = true
+	s.auditConfirmed(pr, i, d, "merge", "合入已确认：PR "+x.PR.ID+"（head "+x.PR.Head+"）已进入 "+x.PR.Base)
 	// The merge write is confirmed here: a pre-merge chain the wait still
 	// carries — hosted checks, publish, review — is genuinely over, so the
 	// post-merge stage's own failures open a fresh segment instead of
@@ -969,6 +1008,7 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 		if e = d.save(ctx, pr, i.ID); e != nil {
 			return e
 		}
+		s.auditOpen(pr, i, d, "close", "关闭工单 #"+i.ID+"，回执待核对")
 		writeErr := h.Close(ctx, i.ID)
 		actual, readErr := h.Get(ctx, i.ID)
 		if readErr != nil {
@@ -978,6 +1018,7 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 				// lane position stays until the closure confirms, so the
 				// record keeps reconciling through the lane head even when
 				// the closed issue has left the host's issue list.
+				s.auditWriteUnconfirmed(pr, i, d, "close", Safe(readErr))
 				return s.armWait(ctx, pr, i, d, "close", Safe(readErr), proofUnknown)
 			}
 			return s.uncertain(pr, i, d, errors.Join(writeErr, readErr, errors.New("issue closure not confirmed")))
@@ -985,6 +1026,7 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 		if !actual.Closed {
 			return s.uncertain(pr, i, d, errors.Join(writeErr, errors.New("issue closure not confirmed")))
 		}
+		s.auditConfirmed(pr, i, d, "close", "工单已关闭")
 	}
 	// The delivery is complete: the lane position releases only now, the
 	// wait chain ended with it, and the receipts carry no pending marker.
@@ -993,6 +1035,7 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	d.Detail = x.Summary
 	x.Pending = ""
 	d.Wait = nil
+	s.auditConfirmed(pr, i, d, "deliver", "交付完成：PR "+x.PR.ID+" 已合入 "+s.projects[pr.Name].Base+"，工单已关闭。"+x.Summary)
 	// The completion notice is owed only when no live claim will announce
 	// the finish through its own release — the asynchronous merge that a
 	// wait re-drive or the merge queue completes without a Team lease. The
@@ -1066,6 +1109,11 @@ func (s *Server) finishNotice(ctx context.Context, pr p.Project, i p.Issue, d *d
 	}
 
 	it := s.item(pr.Name, i, *d)
+	// The delivery audit ties the notice emission to the stable request id
+	// the decision persists: a replay under the same id never records twice,
+	// and a deferred or lost delivery keeps its unconfirmed attempt visible.
+	notifyD := *d
+	s.auditDelivery(pr, i, &notifyD, "notify", attemptOpen, "完成通知发出（请求 "+notice+"）：工单已交付关闭", notice)
 	// The terminal progress card goes out over the ordinary progress route:
 	// the closed status renders the card's completion state (Terminal), and
 	// the session notice below carries the merged branch and the PR.
@@ -1080,6 +1128,7 @@ func (s *Server) finishNotice(ctx context.Context, pr p.Project, i p.Issue, d *d
 		At:   s.now().UTC()})
 	if len(dones) == 0 {
 		unmark()
+		s.auditDelivery(pr, i, d, "notify", attemptNoted, "完成通知无已注册接收方（请求 "+notice+"）", notice)
 		d.FinishNotice = ""
 		return d.save(ctx, pr, i.ID)
 	}
@@ -1105,6 +1154,12 @@ func (s *Server) finishNotice(ctx context.Context, pr p.Project, i p.Issue, d *d
 			if d.FinishNotice != notice {
 				return nil
 			}
+			// The callback's return proves only that the subscriber's handler
+			// finished — never that the send reached the platform. The record
+			// states exactly that; the platform's accept, refusal or unknown
+			// receipt lives in the channel's own audit under the same request
+			// id, never as a confirmed delivery here.
+			s.auditDelivery(pr, i, d, "notify", attemptNoted, "完成通知回调结束（请求 "+notice+"）：平台受理以渠道审计为准", notice)
 			d.FinishNotice = ""
 			return d.save(ctx, pr, i.ID)
 		case <-timer.C:
@@ -1138,6 +1193,11 @@ func (s *Server) clearFinishNotice(project, issue, notice, key string, unmark fu
 	if d.FinishNotice != notice {
 		return
 	}
+	// The callback's return proves only that the subscriber's handler
+	// finished — never that the send reached the platform; the platform
+	// receipt lives in the channel's own audit under the same request id.
+	notifyD := d
+	s.auditDelivery(pr, p.Issue{ID: issue}, &notifyD, "notify", attemptNoted, "完成通知回调结束（请求 "+notice+"）：平台受理以渠道审计为准", notice)
 	d.FinishNotice = ""
 	if err := d.save(ctx, pr, issue); err != nil {
 		slog.Error("clear finish notice", "project", project, "issue", issue, "err", Safe(err))
@@ -1261,14 +1321,8 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 		}
 		if !found {
 			if d.Wait != nil && d.Wait.Kind == "review" && d.Wait.Rewrite {
-				// The one write-related fact a wait may carry, and only an
-				// observed pre-write failure could have set it: the record
-				// provably never issued, so the exact step re-drives — behind
-				// review's own identity re-check. The proof is cleared here;
-				// the re-drive's own save persists the clearing before the
-				// write is sent, so a crash mid-retry leaves no proof and this
-				// write can never repeat blindly.
-				d.Wait.Rewrite = false
+				// Keep the pre-write proof through review's identity and
+				// target reads. It clears and saves the proof before writing.
 				return s.review(ctx, pr, i, d, actual, true)
 			}
 			if d.Wait != nil && d.Wait.Kind == "review" {
@@ -1329,6 +1383,7 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 			// queryable diagnostic. Each claim re-reads the remote truth
 			// once; a later confirmed merge completes this delivery.
 			want := "merge receipt unconfirmed: " + p.Diagnostic(fmt.Sprintf("PR %s head %s merged=%v closed=%v", actual.ID, actual.Head, actual.Merged, actual.Closed))
+			s.auditWriteUnconfirmed(pr, i, d, "merge", want)
 			held := d.Lane != nil
 			laneClear(d)
 			if d.Detail != want || held {

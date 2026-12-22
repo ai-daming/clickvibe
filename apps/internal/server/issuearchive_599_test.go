@@ -84,7 +84,7 @@ func TestArchiveSaveFailureKeepsSources(t *testing.T) {
 	if n := onlineEventCount(t, s, "demo", "opaque"); n != 1 {
 		t.Fatalf("occupied stage lost the online source: %d", n)
 	}
-	if st := s.IssueArchiveStatus("demo", "opaque"); st.Phase != "compressed" || st.Archived != 1 {
+	if st := s.IssueArchiveStatus("demo", "opaque"); st.Phase != "compressed" || st.Archived != len(good.Events) {
 		t.Fatalf("status after failed stages: %+v", st)
 	}
 
@@ -98,7 +98,7 @@ func TestArchiveSaveFailureKeepsSources(t *testing.T) {
 		t.Fatalf("retry did not pack: %d", n)
 	}
 	now, _, err := loadArchive(pack)
-	if err != nil || len(now.Events) != 2 {
+	if err != nil || len(authoredEvents(now.Events)) != 2 {
 		t.Fatalf("retry archive: %d %v", len(now.Events), err)
 	}
 	firstSweep, err := os.ReadFile(pack)
@@ -136,6 +136,9 @@ func TestPackOrderAndConflictSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, f := range names {
+		if f.IsDir() {
+			continue
+		}
 		path := filepath.Join(dir, f.Name())
 		b, err := os.ReadFile(path)
 		if err != nil {
@@ -162,22 +165,20 @@ func TestPackOrderAndConflictSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(names) != 4 {
-		t.Fatalf("expected 4 online sources before the sweep, got %d", len(names))
+	online := 0
+	for _, f := range names {
+		if !f.IsDir() {
+			online++
+		}
+	}
+	if n := authoredOnlineCount(t, s, "demo", "opaque"); n != 4 {
+		t.Fatalf("expected 4 authored online sources before the sweep, got %d", n)
 	}
 	byName := map[string]string{} // filename -> text
 	order := make([]string, 0, len(names))
-	for _, f := range names {
-		b, err := os.ReadFile(filepath.Join(dir, f.Name()))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var e p.Event
-		if err := json.Unmarshal(b, &e); err != nil {
-			t.Fatal(err)
-		}
-		byName[f.Name()] = e.Text
-		order = append(order, f.Name())
+	for _, f := range authoredOnline(t, s, "demo", "opaque") {
+		byName[f.name] = f.event.Text
+		order = append(order, f.name)
 	}
 
 	base := s.now()
@@ -191,12 +192,13 @@ func TestPackOrderAndConflictSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(a.Events) != 4 {
-		t.Fatalf("archive: %d events", len(a.Events))
+	authored := authoredEvents(a.Events)
+	if len(authored) != 4 {
+		t.Fatalf("archive: %d authored events", len(authored))
 	}
 	for i, name := range order {
-		if a.Events[i].Text != byName[name] {
-			t.Fatalf("merge order broken at %d: %q != filename order %q", i, a.Events[i].Text, byName[name])
+		if authored[i].Text != byName[name] {
+			t.Fatalf("merge order broken at %d: %q != filename order %q", i, authored[i].Text, byName[name])
 		}
 	}
 
@@ -208,7 +210,7 @@ func TestPackOrderAndConflictSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	conflict := a.Events[0]
+	conflict := authored[0]
 	conflict.Text = "rewritten"
 	writeOnline(t, s, "demo", "opaque", conflict)
 	s.sweepIssueArchives(context.Background())
@@ -221,7 +223,7 @@ func TestPackOrderAndConflictSource(t *testing.T) {
 	}
 
 	// An identical residue is reclaimed without any archive write.
-	writeOnline(t, s, "demo", "opaque", a.Events[0])
+	writeOnline(t, s, "demo", "opaque", authored[0])
 	s.sweepIssueArchives(context.Background())
 	if n := onlineEventCount(t, s, "demo", "opaque"); n != 0 {
 		t.Fatalf("identical residue not reclaimed: %d", n)
@@ -246,10 +248,10 @@ func TestLogsQueryResidueDedupAndConflict(t *testing.T) {
 
 	// Identical residue (server-side record restored byte for byte).
 	stored, _, err := loadArchive(filepath.Join(s.iaDir("demo", "opaque"), issueArchiveFile))
-	if err != nil || len(stored.Events) != 1 {
+	if err != nil || len(authoredEvents(stored.Events)) != 1 {
 		t.Fatalf("pack: %v", err)
 	}
-	e := stored.Events[0]
+	e := authoredEvents(stored.Events)[0]
 	writeOnline(t, s, "demo", "opaque", e)
 	logs, err := s.Logs(t.Context(), "demo", "opaque")
 	if err != nil {
@@ -309,24 +311,27 @@ func TestCompactionSummaryAndModelMetadata(t *testing.T) {
 		t.Fatalf("summary author: %+v", sum)
 	}
 
-	// Model rounds survive for #589 collaboration counting, their bodies
-	// do not, and the original fingerprints still dedupe a replay.
+	// Model rounds survive with their bodies and metadata (#636 keeps
+	// originals permanently), and the original fingerprints still dedupe
+	// a replay.
 	logs, err = s.Logs(t.Context(), "demo", "opaque")
 	if err != nil {
 		t.Fatal(err)
 	}
+	bodies := 0
 	for _, e := range logs {
 		if e.Kind == "model_in" || e.Kind == "model_out" {
-			if e.Text != "" {
-				t.Fatalf("compaction kept a model body: %q", e.Text)
+			if e.Text == "" {
+				t.Fatalf("compaction stripped a model body: %+v", e)
 			}
 			if e.Session == "" || e.To == "" {
 				t.Fatalf("compaction dropped model metadata: %+v", e)
 			}
+			bodies++
 		}
-		if e.Kind == "talk" {
-			t.Fatal("compaction kept plain talk")
-		}
+	}
+	if bodies != 2 {
+		t.Fatalf("model rounds kept: %d", bodies)
 	}
 	if err := s.Log(t.Context(), j.Claim, p.Event{ID: "m1", Agent: "w", Role: "worker", Kind: "model_in", To: "1/2", Text: "secret prompt body", Session: p.RunSession(j.Claim)}); err != nil {
 		t.Fatalf("replay of original model_in after compaction: %v", err)
@@ -505,7 +510,7 @@ func TestSlowHostOtherProjectProgresses(t *testing.T) {
 	if onlineEventCount(t, s, "fastp", "fastid") != 0 {
 		t.Fatal("fast project stalled behind a slow host")
 	}
-	if sn := onlineEventCount(t, s, "slowp", "slowid"); sn != 1 {
+	if sn := authoredOnlineCount(t, s, "slowp", "slowid"); sn != 1 {
 		t.Fatalf("slow issue packed before its host answered: %d", sn)
 	}
 	close(slow.release)
@@ -613,7 +618,7 @@ func TestBadArchiveRetry(t *testing.T) {
 		t.Fatalf("repaired pack did not reclaim: %d", n)
 	}
 	a, _, err := loadArchive(pack)
-	if err != nil || len(a.Events) != 2 {
+	if err != nil || len(authoredEvents(a.Events)) != 2 {
 		t.Fatalf("repaired archive: %d %v", len(a.Events), err)
 	}
 }
@@ -717,7 +722,9 @@ func TestArchiveModelMetadataFingerprintGuard(t *testing.T) {
 	}
 	s.now = func() time.Time { return base.Add(211 * 24 * time.Hour) }
 	s.sweepIssueArchives(context.Background())
-	if st := s.IssueArchiveStatus("demo", "opaque"); st.Phase != "compacted" {
+	// #636: the summary is written once per cycle; the header stays
+	// "compressed" — "compacted" names only pre-#636 reduced packages.
+	if st := s.IssueArchiveStatus("demo", "opaque"); st.Phase != "compressed" {
 		t.Fatalf("compaction: %+v", st)
 	}
 	if err := s.Log(t.Context(), j.Claim, p.Event{ID: "m2", Agent: "w", Role: "worker", Kind: "model_out", To: "2/2", Text: "late model output", Session: p.RunSession(j.Claim)}); err != nil {
@@ -733,9 +740,14 @@ func TestArchiveModelMetadataFingerprintGuard(t *testing.T) {
 		if e.Kind == "model_out" {
 			m2 = e
 		}
-		if (e.Kind == "model_in" || e.Kind == "model_out") && e.Text != "" {
-			t.Fatalf("model body reappeared after compaction: %+v", e)
+		// #636: compaction keeps every original — a late model round's
+		// body stays queryable for good, never stripped by age.
+		if (e.Kind == "model_in" || e.Kind == "model_out") && e.Text == "" {
+			t.Fatalf("compaction stripped a model body: %+v", e)
 		}
+	}
+	if m2.Text != "late model output" {
+		t.Fatalf("late model round lost its body: %+v", m2)
 	}
 	if m2.Session == "" || m2.To != "2/2" {
 		t.Fatalf("late model round lost its collaboration metadata: %+v", m2)

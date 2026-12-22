@@ -48,7 +48,17 @@ func projectRecap(es []p.Event, drifts int) recapReport {
 	phase := map[string]time.Duration{}
 	open := map[[3]string]time.Time{}
 	rounds, watchdogs, rotations, halts := 0, 0, 0, 0
+	// A compacted-phase source cannot prove a zero: the old compaction
+	// stripped exactly the watchdog, context_rotation and halt kinds, so
+	// their absence there is a lost measurement, never a measured zero.
+	// Positive counts stay real whatever the source; mixed trails (a
+	// compacted cycle reopened with a new online one) stay unconfirmed
+	// for zero because one stripped cycle is enough to lose a trigger.
+	sawCompacted := false
 	for _, e := range es {
+		if e.ArchivePhase == "compacted" {
+			sawCompacted = true
+		}
 		switch e.Kind {
 		case "start":
 			starts[e.Session] = starts[e.Session] || (e.Session != "" && e.Agent == "runner" && e.Role == "runner")
@@ -113,9 +123,9 @@ func projectRecap(es []p.Event, drifts int) recapReport {
 	return recapReport{
 		PhaseMS:              recapPhaseMS{Lead: ms("lead"), Worker: ms("worker"), Reviewer: ms("reviewer")},
 		ModelRounds:          count(rounds, false),
-		WatchdogTerminations: count(watchdogs, guarded),
-		ContextRotations:     count(rotations, guarded),
-		CircuitBreaks:        count(halts, guarded),
+		WatchdogTerminations: count(watchdogs, guarded && !sawCompacted),
+		ContextRotations:     count(rotations, guarded && !sawCompacted),
+		CircuitBreaks:        count(halts, guarded && !sawCompacted),
 		QueueDrifts:          count(drifts, false),
 	}
 }
