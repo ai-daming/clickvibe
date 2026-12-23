@@ -533,6 +533,26 @@ func TestConfirmReuseDuplicate(t *testing.T) {
 	}
 }
 
+func TestProjectsRoundTimeout(t *testing.T) {
+	for _, tc := range []struct{ seconds, wantMS int }{{780, 790000}, {0, 220000}} {
+		cfg := testConfig(t, "ok")
+		cfg.Intake.Timeout = tc.seconds
+		h, err := New(newMockDesk(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(h)
+		t.Cleanup(srv.Close)
+		_, raw := newClient(t, srv).do("GET", "/api/projects", "", "", "alice")
+		var out struct {
+			RoundTimeoutMS int `json:"round_timeout_ms"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil || out.RoundTimeoutMS != tc.wantMS {
+			t.Errorf("intake timeout %ds: want round_timeout_ms=%d, got %s", tc.seconds, tc.wantMS, raw)
+		}
+	}
+}
+
 func TestProjectsModelEnabled(t *testing.T) {
 	mk := func(model string) *httptest.Server {
 		h, err := New(newMockDesk(), testConfig(t, model))

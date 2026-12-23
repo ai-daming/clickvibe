@@ -29,22 +29,25 @@ const (
 // (X-Intake-Archive) issued by the Connector and/or an active round callback
 // scope (X-Intake-Scope) whose Registry session bound the same scope. There
 // is no path that trusts a self-reported scope from the request body.
-func (r *Registry) trustedArchiveScope(req *http.Request, store p.IntakeArchive) (p.IntakeScope, bool) {
+func (r *Registry) trustedArchiveScope(req *http.Request, resolvers []archiveResolver) (p.IntakeScope, bool) {
 	var scope p.IntakeScope
 	have := false
 	tok := strings.TrimSpace(req.Header.Get(archiveHeader))
 	if tok != "" {
-		r.mu.RLock()
-		resolver := r.archiveResolver
-		r.mu.RUnlock()
-		if resolver == nil {
+		for _, resolve := range resolvers {
+			s, ok := resolve(tok)
+			if !ok {
+				continue
+			}
+			if have && scope != s {
+				// Never let registration order decide an ambiguous identity.
+				return p.IntakeScope{}, false
+			}
+			scope, have = s, true
+		}
+		if !have {
 			return p.IntakeScope{}, false
 		}
-		s, ok := resolver(tok)
-		if !ok {
-			return p.IntakeScope{}, false
-		}
-		scope, have = s, true
 	}
 	if scopeID := req.Header.Get(scopeHeader); scopeID != "" {
 		r.mu.RLock()
@@ -64,7 +67,7 @@ func (r *Registry) trustedArchiveScope(req *http.Request, store p.IntakeArchive)
 			return p.IntakeScope{}, false
 		}
 	}
-	if !have || store == nil || scope.Valid() != nil {
+	if !have || scope.Valid() != nil {
 		return p.IntakeScope{}, false
 	}
 	return scope, true
@@ -92,11 +95,13 @@ func writeArchiveJSON(w http.ResponseWriter, v any) {
 }
 
 func (r *Registry) serveArchive(w http.ResponseWriter, req *http.Request, rest string) {
+	// Snapshot the append-only list with its store. Never hold the Registry
+	// lock while calling resolvers, which acquire individual engine locks.
 	r.mu.RLock()
-	store := r.archive
+	store, resolvers := r.archive, r.archiveResolvers
 	r.mu.RUnlock()
-	scope, ok := r.trustedArchiveScope(req, store)
-	if !ok {
+	scope, ok := r.trustedArchiveScope(req, resolvers)
+	if !ok || store == nil {
 		writeErr(w, http.StatusForbidden)
 		return
 	}

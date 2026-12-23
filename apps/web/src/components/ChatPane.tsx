@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { apiPost, apiPostForm } from '../api/client'
+import { apiPost, apiTalk, discussionTimeout } from '../api/client'
 import type { ConvView, Item, Message } from '../api/types'
 import AttachmentEditor, { addPastedFiles, type AttachmentSet } from './AttachmentEditor'
 import MaterialView from './MaterialView'
@@ -23,9 +23,10 @@ interface Props extends ApprovalProps {
   issueMessages?: Message[] | null
   item?: Item
   modelEnabled: boolean
+  roundTimeoutMs?: number
 }
 
-export default function ChatPane({ conv, issueMessages, item, modelEnabled, ...approval }: Props) {
+export default function ChatPane({ conv, issueMessages, item, modelEnabled, roundTimeoutMs, ...approval }: Props) {
   const { actionBusy, onActionBusyChange, onConflict, onRefresh } = approval
   const turn = turnOf(conv, item, modelEnabled)
   const [text, setText] = useState('')
@@ -87,18 +88,7 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, ...a
   const replying = devMode && (retryUpload || retryReply || (!retryTalk && item?.status === 'needs_input'))
   const approvalPRUrl = safePRUrl(item?.pr)
 
-  // Shared submit for both talk shapes: one payload part plus repeatable
-  // file parts, or plain JSON when only references ride along.
-  const submitTalk = async (payload: Record<string, unknown>) => {
-    if (atts.files.length) {
-      const form = new FormData()
-      form.append('payload', JSON.stringify(payload))
-      for (const f of atts.files) form.append('files', f.file)
-      await apiPostForm('/api/conversations/talk', form)
-    } else {
-      await apiPost('/api/conversations/talk', payload)
-    }
-  }
+  const submitTalk = (payload: Record<string, unknown>) => apiTalk(payload, files, roundTimeoutMs)
 
   const send = async () => {
     if (busy) return
@@ -220,7 +210,7 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, ...a
         version: draft.view.version,
         ack: draft.view.duplicates?.map((d) => d.id) ?? [],
         ...(reuse ? { reuse } : {}),
-      })
+      }, { timeoutMs: reuse ? undefined : discussionTimeout(roundTimeoutMs) })
       onRefresh()
     } catch (err) {
       setError(err instanceof Error ? err.message : '确认失败，请稍后重试')
@@ -234,7 +224,10 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, ...a
     setError(null)
     setBusy(true)
     try {
-      await apiPost('/api/conversations/start', { conversation_id: conv.id, round: conv.dev_round })
+      await apiPost('/api/conversations/start', {
+        conversation_id: conv.id,
+        round: conv.dev_round,
+      }, { timeoutMs: discussionTimeout(roundTimeoutMs) })
       onRefresh()
     } catch (err) {
       setError(err instanceof Error ? err.message : '开始开发失败，请稍后重试')

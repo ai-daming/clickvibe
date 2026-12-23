@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ConversationList from './components/ConversationList'
 import Workspace from './components/Workspace'
@@ -150,5 +150,45 @@ describe('Workspace: stale response guard', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('内部错误')
     // The starter page remains usable.
     expect(screen.getByLabelText('需求描述')).toBeInTheDocument()
+  })
+})
+
+describe('Workspace discussion deadline', () => {
+  it.each([true, false])('waits for the configured round after sending (screenshot=%s)', async (screenshot) => {
+    const deadlines: number[] = []
+    const native = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+      deadlines.push(ms)
+      return new AbortController().signal
+    })
+    let talkTimeout = 0
+    let submitted: BodyInit | null | undefined
+    vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === '/api/projects') return jsonResponse({ ...projectsResponse(), round_timeout_ms: 990_000 })
+      if (path === '/api/conversations/talk') {
+        talkTimeout = deadlines[deadlines.length - 1]
+        submitted = init?.body
+        return jsonResponse({}, 503)
+      }
+      return jsonResponse({ conversations: [], items: [] })
+    }))
+    try {
+      render(<Workspace />)
+      await screen.findAllByRole('option', { name: 'demo' })
+      fireEvent.change(screen.getByLabelText('选择项目'), { target: { value: 'demo' } })
+      const input = screen.getByLabelText('需求描述')
+      fireEvent.change(input, { target: { value: '控制台问题' } })
+      if (screenshot) {
+        const file = new File(['png'], 'image.png', { type: 'image/png' })
+        fireEvent.paste(input, { clipboardData: { files: [file], items: [] } })
+      }
+      fireEvent.click(screen.getByRole('button', { name: /发送/ }))
+      await screen.findByText(/服务暂时不可用/)
+      expect(submitted instanceof FormData).toBe(screenshot)
+      expect(talkTimeout).toBeGreaterThan(990_000)
+      expect(deadlines[0]).toBe(30_000)
+      expect(input).toHaveValue('控制台问题')
+    } finally {
+      native.mockRestore()
+    }
   })
 })

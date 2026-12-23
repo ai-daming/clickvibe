@@ -380,3 +380,20 @@ func TestArchiveHTTPAttachmentErrorsAndFiltering(t *testing.T) {
 		t.Fatalf("client error surface must stay opaque: %v", err)
 	}
 }
+
+func TestArchiveHTTPConflictingDurableScopes(t *testing.T) {
+	store := newArchiveFixture()
+	resolver := func(id string) func(string) (p.IntakeScope, bool) {
+		return func(tok string) (p.IntakeScope, bool) {
+			return testScope(id), tok == "shared"
+		}
+	}
+	srv, reg := archiveTestServer(t, store, resolver("c1"))
+	reg.BindArchive(store, resolver("c2"))
+	client := NewArchiveClient(srv.URL, "intake-shared-token", "shared")
+	_, err := client.ArchiveAttachment(t.Context(), "native", p.IntakeAttachmentMeta{}, strings.NewReader("private"))
+	var failure *Failure
+	if !errors.As(err, &failure) || failure.Reason != "upstream HTTP 403" {
+		t.Fatalf("conflicting credentials must be forbidden, got %v", err)
+	}
+}
