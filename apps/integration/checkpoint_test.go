@@ -78,9 +78,11 @@ fi
 	if err := desk.Act(ctx, p.Action{Action: "resume", Project: project.Name, Issue: issue.ID}); err != nil {
 		t.Fatal(err)
 	}
+	const resumedMarker = "fixture verified resumed checkpoint and advanced target"
 	newLead := fake(t, t.TempDir(), "lead", `cat >/dev/null
 test "$(cat feature.txt)" = integrated && test "$(cat upstream.txt)" = 'new target' || exit 26
-curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_needs_input","arguments":{"summary":"resumed with saved work and new target"}}}' "$CLICKVIBE_MCP" >/dev/null
+echo '`+resumedMarker+`' >&2
+exit 27
 `)
 	newCapture := &reviewJobCapture{}
 	cfg.Runtime, cfg.Models.Lead = t.TempDir(), newLead
@@ -93,7 +95,7 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 		job.Handoff.Decision != "" || job.Handoff.Evidence != "" || job.ResumeEvidence != "" || len(job.Rounds) != 0 {
 		t.Fatalf("checkpoint did not retain its original base without approval: handoff=%+v rounds=%+v", job.Handoff, job.Rounds)
 	}
-	if err != nil {
+	if err == nil || !strings.Contains(err.Error(), resumedMarker) {
 		t.Fatalf("new Team did not start from saved code and current target: %v", err)
 	}
 	if got := git(t, project.Path, "rev-parse", "refs/heads/"+job.Branch); got != head {
