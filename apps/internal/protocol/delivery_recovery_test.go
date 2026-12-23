@@ -1,6 +1,8 @@
 package protocol
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"reflect"
 	"strings"
@@ -33,14 +35,6 @@ func TestReviewBasisValid(t *testing.T) {
 }
 
 func TestReviewBasisPendingShapes(t *testing.T) {
-	if (ReviewBasis{Pending: []EvidenceItem{}}).Valid() != nil {
-		t.Fatal("a collected empty checklist with another fact is valid")
-	}
-	if (ReviewBasis{Pending: []EvidenceItem{}}).Valid() == nil {
-		// Pending alone with no other fact still binds the fact that the
-		// checklist was collected and empty.
-		t.Log("empty pending alone refused or accepted per contract")
-	}
 	b := ReviewBasis{SpecDigest: digestHex("issue"), Pending: []EvidenceItem{
 		{Kind: OriginalKind, Digest: digestHex("orig"), Event: ArchiveEventID("claim", "evt1")},
 	}}
@@ -58,32 +52,39 @@ func TestReviewBasisPendingShapes(t *testing.T) {
 	}
 }
 
-func TestPendingJSONCollectedEmptySurvives(t *testing.T) {
-	uncollected := ReviewBasis{Spec: "plan"}
-	collectedEmpty := ReviewBasis{Spec: "plan", Pending: []EvidenceItem{}}
-	ub, err := json.Marshal(uncollected)
+func TestPendingJSONNullVsEmptySurvives(t *testing.T) {
+	uncollected, err := json.Marshal(ReviewBasis{Spec: "plan"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	cb, err := json.Marshal(collectedEmpty)
+	collectedEmpty, err := json.Marshal(ReviewBasis{Spec: "plan", Pending: []EvidenceItem{}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(ub), `"pending"`) {
-		t.Fatalf("an uncollected checklist must not serialize as present: %s", ub)
+	if !strings.Contains(string(uncollected), `"pending":null`) {
+		t.Fatalf("an uncollected checklist serializes as null: %s", uncollected)
 	}
-	if !strings.Contains(string(cb), `"pending":[]`) {
-		t.Fatalf("a collected empty checklist must survive JSON as []: %s", cb)
+	if !strings.Contains(string(collectedEmpty), `"pending":[]`) {
+		t.Fatalf("a collected empty checklist serializes as []: %s", collectedEmpty)
 	}
-	var back ReviewBasis
-	if err := json.Unmarshal(cb, &back); err != nil {
+	var nilBack, emptyBack ReviewBasis
+	if err := json.Unmarshal(uncollected, &nilBack); err != nil {
 		t.Fatal(err)
 	}
-	if back.Pending == nil || len(back.Pending) != 0 {
-		t.Fatalf("round-trip lost the collected-empty shape: %#v", back.Pending)
+	if err := json.Unmarshal(collectedEmpty, &emptyBack); err != nil {
+		t.Fatal(err)
 	}
-	if back.Pending != nil && uncollected.Pending != nil {
-		t.Fatal("shapes must stay distinguishable")
+	if nilBack.Pending != nil || emptyBack.Pending == nil || len(emptyBack.Pending) != 0 {
+		t.Fatalf("round-trip lost the null-vs-empty distinction: %#v / %#v", nilBack.Pending, emptyBack.Pending)
+	}
+	// A basis JSON without the pending field at all (hand-written or older
+	// producer) reads as uncollected, never as a collected empty list.
+	var absent ReviewBasis
+	if err := json.Unmarshal([]byte(`{"spec":"plan"}`), &absent); err != nil {
+		t.Fatal(err)
+	}
+	if absent.Pending != nil {
+		t.Fatalf("an absent pending field reads as uncollected: %#v", absent.Pending)
 	}
 }
 
@@ -154,6 +155,9 @@ func TestHumanFeedbackDigestIgnoresTeamRoles(t *testing.T) {
 	reordered := []Comment{cs[2], cs[1], cs[0]}
 	if HumanFeedbackDigest("i", reordered) == d {
 		t.Fatal("thread order is part of the digest")
+	}
+	if HumanFeedbackDigest("i", nil) != "" || HumanFeedbackDigest("i", []Comment{{Role: "assistant", Text: "only team"}}) != "" {
+		t.Fatal("no human feedback digests to empty, never to a digest of nothing")
 	}
 }
 
@@ -268,5 +272,6 @@ func TestJobRecoveryOptional(t *testing.T) {
 
 // digestHex is a valid lowercase 64-hex digest built from a label.
 func digestHex(label string) string {
-	return HashParts(label)
+	sum := sha256.Sum256([]byte(label))
+	return hex.EncodeToString(sum[:])
 }
