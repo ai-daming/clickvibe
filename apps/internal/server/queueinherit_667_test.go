@@ -47,6 +47,7 @@ func TestQueueInheritsOriginalApprovalAcrossRepeatedAdvances(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The first queue publish will meet the second advance and re-park.
+	standing := f.pr
 	h.reparkN = 1
 	vj, err := s.Claim(ctx)
 	if err != nil || vj.Queue == nil {
@@ -63,7 +64,7 @@ func TestQueueInheritsOriginalApprovalAcrossRepeatedAdvances(t *testing.T) {
 		t.Fatalf("the repark must not merge: %+v", f)
 	}
 	d := readDecisionOr(t, ctx, pr, "opaque")
-	if d.Hold != "queue" || d.Lane == nil {
+	if d.Hold != "queue" || d.Lane == nil || d.Lane.PriorPR != standing {
 		t.Fatalf("the inherited candidate must re-park on the second advance: %+v", d)
 	}
 	if d.Lane.Approval == nil || d.Lane.Approval.Head != r.Head || d.Lane.Approval.Base != r.Review.Base {
@@ -73,9 +74,8 @@ func TestQueueInheritsOriginalApprovalAcrossRepeatedAdvances(t *testing.T) {
 	// target truly advances again; the repark left the fixture PR record
 	// standing on the old head, and the re-parked synthesis re-publishes it.
 	advance(t, f, pr, "base0", "00")
-	f.pr = p.PR{}
 	vj2, err := s.Claim(ctx)
-	if err != nil || vj2.Queue == nil || vj2.Base == vj.Base {
+	if err != nil || vj2.Queue == nil || vj2.Base == vj.Base || vj2.PriorPR != standing {
 		t.Fatal(vj2, err)
 	}
 	syn2 := synth(t, pr, vj2.Base, syn1, j.Branch)
@@ -867,6 +867,7 @@ func TestQueueFreshApprovalOfSynthesisInheritsOnFurtherAdvance(t *testing.T) {
 	// From here on the target always "moves" at publish time: every
 	// inherited synthesis re-parks for one more pure advance. Two forced
 	// reparks cover syn2 and syn3; syn4 publishes and merges.
+	standing := f.pr
 	h.reparkN = 2
 	d = readDecisionOr(t, ctx, pr, "opaque")
 	if d.Hold != "queue" || d.Lane == nil || d.Lane.Approval == nil ||
@@ -874,7 +875,7 @@ func TestQueueFreshApprovalOfSynthesisInheritsOnFurtherAdvance(t *testing.T) {
 		t.Fatalf("the approved synthesis must re-park with its own trace: %+v", d)
 	}
 	vj2, err := s.Claim(ctx)
-	if err != nil || vj2.Queue == nil || vj2.Head != syn1 || vj2.Base == syn1Base {
+	if err != nil || vj2.Queue == nil || vj2.Head != syn1 || vj2.Base == syn1Base || vj2.PriorPR != standing {
 		t.Fatalf("the carried synthesis re-verifies on the moved tip: %+v %v", vj2, err)
 	}
 	syn2 := synth(t, pr, vj2.Base, syn1, j.Branch)
@@ -895,9 +896,8 @@ func TestQueueFreshApprovalOfSynthesisInheritsOnFurtherAdvance(t *testing.T) {
 	// The repark left the fixture PR record standing on the carried head;
 	// the re-parked synthesis re-publishes it on the moved tip.
 	advance(t, f, pr, "base0", "000")
-	f.pr = p.PR{}
 	vj3, err := s.Claim(ctx)
-	if err != nil || vj3.Queue == nil || vj3.Head != syn2 || vj3.Base == vj2.Base {
+	if err != nil || vj3.Queue == nil || vj3.Head != syn2 || vj3.Base == vj2.Base || vj3.PriorPR != standing {
 		t.Fatalf("the second inherited synthesis re-verifies on the moved tip: %+v %v", vj3, err)
 	}
 	syn3 := synth(t, pr, vj3.Base, syn2, j.Branch)
@@ -908,9 +908,8 @@ func TestQueueFreshApprovalOfSynthesisInheritsOnFurtherAdvance(t *testing.T) {
 		t.Fatalf("the second forced repark must not merge yet: %+v", f)
 	}
 	advance(t, f, pr, "base0", "0000")
-	f.pr = p.PR{}
 	vj4, err := s.Claim(ctx)
-	if err != nil || vj4.Queue == nil || vj4.Head != syn3 {
+	if err != nil || vj4.Queue == nil || vj4.Head != syn3 || vj4.PriorPR != standing {
 		t.Fatalf("the third inherited synthesis re-verifies on the moved tip: %+v %v", vj4, err)
 	}
 	syn4 := synth(t, pr, vj4.Base, syn3, j.Branch)

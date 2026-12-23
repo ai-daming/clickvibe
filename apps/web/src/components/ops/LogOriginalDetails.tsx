@@ -60,6 +60,12 @@ export default function OriginalReady({
       <section aria-label="事件元数据">
         <h4 className="font-medium text-ink">事件元数据</h4>
         <dl className="mt-1 grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-inkMuted">
+          {ev.time && <Meta label="时间" value={ev.time} />}
+          <Meta
+            label="范围"
+            value={`${ev.project || '项目未记录'}${ev.issue ? ` #${ev.issue}` : ' · 工单未记录'}`}
+          />
+          {ev.id && <Meta label="事件 ID" value={ev.id} mono />}
           <Meta label="类型" value={ev.kind || '未知'} />
           <Meta label="主体" value={`${ev.agent || '未知'}${ev.role ? ` · ${ev.role}` : ''}`} />
           {ev.to && <Meta label="目标" value={ev.to} mono />}

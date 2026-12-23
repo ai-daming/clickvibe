@@ -360,27 +360,275 @@ func TestQueueRestartRecoveryRequeuesDriftedBase(t *testing.T) {
 	}
 }
 
-// PR identity is judged against the PriorPR snapshot the candidate parked
-// with: a normal rework's remote PR head legitimately predates the local
-// candidate, and a candidate standing on such a PR must still dispatch.
-func TestQueueTurnChecksPRIdentityAgainstPriorSnapshot(t *testing.T) {
-	t.Parallel()
-	s, f, pr, _ := setup(t, false)
+func reworkWithStandingPR(t *testing.T, s *Server, f *fixture, pr p.Project) (p.Job, p.Result) {
+	t.Helper()
 	// An earlier pushed rework commit exists as the remote PR's head; the
 	// candidate is the local commit on top of it, not yet published.
-	oldHead := gitTest(t, pr.Path, "rev-parse", "refs/heads/main")
-	f.pr = p.PR{ID: "pr", Branch: "clickvibe/opaque", Head: oldHead, Base: oldHead}
+	oldHead := f.base
+	f.pr = p.PR{ID: "pr", Branch: branch("opaque"), Head: oldHead, Base: oldHead}
+	writeWorkFile(t, pr.Path, "one.txt", "reviewed rework") // readyFor stages the change.
 	j, r := readyFor(t, s, "opaque", "one.txt")
-	if j.PriorPR.ID != "pr" || j.PriorPR.Head != oldHead {
+	if j.PriorPR != f.pr || r.Head == oldHead {
 		t.Fatalf("the claim must carry the standing PR snapshot: %+v", j.PriorPR)
 	}
+	return j, r
+}
+
+func parkReworkWithStandingPR(t *testing.T, s *Server, f *fixture, pr p.Project) (p.Job, p.Result) {
+	t.Helper()
+	j, r := reworkWithStandingPR(t, s, f, pr)
 	advance(t, f, pr, "base0", "0")
 	if err := s.Finish(t.Context(), j.Claim, r); err != nil {
 		t.Fatal(err)
 	}
-	vj, err := s.Claim(t.Context())
-	if err != nil || vj.Queue == nil || vj.Issue.ID != "opaque" {
-		t.Fatalf("a standing PR whose head predates the candidate must still dispatch: %+v %v", vj, err)
+	if slot := laneOf(t, pr, j.Issue.ID); slot == nil || slot.PriorPR != f.pr {
+		t.Fatalf("want queued rework with its prior PR: %+v", slot)
+	}
+	return j, r
+}
+
+func TestQueueFinishChecksDispatchedPRSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		publishedBefore bool
+		changeAfter     func(*p.PR, p.Job)
+		moveTaskRef     bool
+		wantHandoff     string
+	}{
+		{name: "unpublished rework on a standing PR"},
+		{name: "candidate already published at dispatch", publishedBefore: true},
+		{name: "PR moves to parked head", changeAfter: func(pr *p.PR, j p.Job) { pr.Head = j.Head }},
+		{name: "PR moves to another head", changeAfter: func(pr *p.PR, j p.Job) { pr.Head = j.Base }},
+		{name: "PR replaced", changeAfter: func(pr *p.PR, _ p.Job) { pr.ID = "replacement" }},
+		{name: "PR closed", changeAfter: func(pr *p.PR, _ p.Job) { pr.Closed = true }},
+		{name: "earlier PR head merged", changeAfter: func(pr *p.PR, _ p.Job) { pr.Merged = true }},
+		{name: "task branch moved", moveTaskRef: true, wantHandoff: "任务分支在重验期间被外部改动"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, pr, _ := setup(t, false)
+			host := &countingPublish{fixture: f}
+			s.hosts[pr.Name] = host
+			ctx := t.Context()
+			j, r := parkReworkWithStandingPR(t, s, f, pr)
+			if tc.publishedBefore {
+				f.pr.Head = r.Head
+			}
+			vj, err := s.Claim(ctx)
+			if err != nil || vj.Queue == nil || vj.PriorPR != f.pr || vj.Head != r.Head {
+				t.Fatalf("want dispatch with observed PR and parked candidate: %+v %v", vj, err)
+			}
+			syn := synth(t, pr, vj.Base, r.Head, j.Branch)
+			wantHandoff, wantTip := tc.wantHandoff, r.Head
+			if tc.changeAfter != nil {
+				tc.changeAfter(&f.pr, vj)
+				wantHandoff = "候选 PR 在重验期间被外部改动"
+			}
+			if tc.moveTaskRef {
+				wantTip = vj.Base
+				gitTest(t, pr.Path, "update-ref", "refs/heads/"+j.Branch, wantTip)
+			}
+			standing := f.pr
+			if err := s.Finish(ctx, vj.Claim, verifyResult(r, syn)); err != nil {
+				t.Fatal(err)
+			}
+			d := readDecisionOr(t, ctx, pr, j.Issue.ID)
+			if wantHandoff != "" {
+				if d.Handoff == nil || !strings.Contains(d.Handoff.Reason, wantHandoff) || d.Delivery != nil || d.Lane != nil {
+					t.Fatalf("want handoff for %q, got status %q, handoff %+v, delivery %+v", wantHandoff, d.Hold, d.Handoff, d.Delivery)
+				}
+				if host.publishes != 0 || f.merges != 0 || f.closes != 0 || f.pr != standing {
+					t.Fatalf("external change was followed by a write: publishes %d, merges %d, closes %d, PR %+v", host.publishes, f.merges, f.closes, f.pr)
+				}
+			} else {
+				wantTip = syn
+				if d.Delivery == nil || d.Handoff != nil || d.Lane != nil || d.Hold != "closed" {
+					t.Fatalf("want delivery of synthesis, got status %q, handoff %+v, lane %+v", d.Hold, d.Handoff, d.Lane)
+				}
+				if host.publishes != 1 || f.merges != 1 || f.closes != 1 || !f.pr.Merged ||
+					f.pr.ID != standing.ID || f.pr.Head != syn || f.pr.Base != vj.Base {
+					t.Fatalf("want exactly one publish, merge and close for updated PR: publishes %d, merges %d, closes %d, PR %+v", host.publishes, f.merges, f.closes, f.pr)
+				}
+			}
+			if tip := gitTest(t, pr.Path, "rev-parse", "refs/heads/"+j.Branch); tip != wantTip {
+				t.Fatalf("task branch is %s, want %s", tip, wantTip)
+			}
+		})
+	}
+}
+
+func TestQueueAcceptedReworkKeepsStandingPRBeforePublish(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		manual     bool
+		wait       bool
+		externalPR bool
+	}{
+		{name: "host base check refuses publish"},
+		{name: "host base check refuses publish with fresh approval required", manual: true},
+		{name: "base moves during persisted pre-write wait", wait: true},
+		{name: "PR changes before redispatch", externalPR: true},
+		{name: "PR changes during persisted pre-write wait", wait: true, externalPR: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, pr, _ := setup(t, tc.manual)
+			ctx := t.Context()
+			j, r := parkReworkWithStandingPR(t, s, f, pr)
+			standing := f.pr
+			vj, err := s.Claim(ctx)
+			if err != nil || vj.Queue == nil || vj.PriorPR != standing {
+				t.Fatalf("want first re-verification with standing PR: %+v %v", vj, err)
+			}
+			syn := synth(t, pr, vj.Base, r.Head, j.Branch)
+			var nextBase string
+			if tc.wait {
+				s.hosts[pr.Name] = &waitPublish{fixture: f, fail: 1}
+			} else {
+				tree := gitTest(t, pr.Path, "rev-parse", "refs/heads/main^{tree}")
+				nextBase = gitTest(t, pr.Path, "commit-tree", tree, "-p", vj.Base, "-m", "advance inside publish")
+				gitTest(t, pr.Path, "update-ref", "refs/heads/main", nextBase)
+				s.hosts[pr.Name] = advancingHost{fixture: f, atPublish: true, next: nextBase}
+			}
+			if err := s.Finish(ctx, vj.Claim, verifyResult(r, syn)); err != nil {
+				t.Fatal(err)
+			}
+			if f.pr != standing || f.merges != 0 || f.closes != 0 {
+				t.Fatalf("the first publish reached the host write: PR %+v", f.pr)
+			}
+			if tc.externalPR {
+				// Movement to our synthesized head is still movement from the
+				// known PR snapshot, even after a refused publish attempt.
+				f.pr.Head = syn
+			}
+			host := &countingPublish{fixture: f}
+			s.hosts[pr.Name] = host
+			if tc.wait {
+				d := readDecisionOr(t, ctx, pr, j.Issue.ID)
+				if d.Wait == nil || d.Wait.Kind != "publish" {
+					t.Fatalf("want persisted pre-write wait: %+v", d)
+				}
+				if !tc.externalPR {
+					nextBase = advance(t, f, pr, "base1", "another unrelated change")
+				}
+				advanceClock(t, s, waitBackoff(1, "publish")+time.Minute)
+			}
+			if !tc.wait {
+				slot := laneOf(t, pr, j.Issue.ID)
+				if slot == nil || slot.Head != syn || slot.PriorPR != standing {
+					t.Fatalf("want reparked synthesis and standing PR snapshot: %+v", slot)
+				}
+			}
+			next, err := s.Claim(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.externalPR {
+				d := readDecisionOr(t, ctx, pr, j.Issue.ID)
+				if next.Queue != nil || d.Handoff == nil || !strings.Contains(d.Handoff.Reason, "候选 PR") ||
+					d.Lane != nil || host.publishes != 0 || f.merges != 0 || f.closes != 0 || f.pr.Head != syn {
+					t.Fatalf("want external PR change to stop without a write: next %+v, handoff %+v, publishes %d, PR %+v", next, d.Handoff, host.publishes, f.pr)
+				}
+				return
+			}
+			// A recovery pass that only re-parked a wait can leave dispatch
+			// to the next claim.
+			if tc.wait && next.Claim == "" {
+				next, err = s.Claim(ctx)
+			}
+			if err != nil || next.Queue == nil || next.PriorPR != standing || next.Head != syn || next.Base != nextBase {
+				t.Fatalf("want second re-verification with standing PR: %+v %v", next, err)
+			}
+			syn2 := synth(t, pr, next.Base, syn, j.Branch)
+			if err := s.Finish(ctx, next.Claim, verifyResult(r, syn2)); err != nil {
+				t.Fatal(err)
+			}
+			if tc.manual {
+				d := readDecisionOr(t, ctx, pr, j.Issue.ID)
+				if d.Hold != "approval" || f.merges != 0 || f.closes != 0 {
+					t.Fatalf("fresh approval must still gate the synthesized head: status %q, PR %+v", d.Hold, f.pr)
+				}
+				if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: j.Issue.ID, Head: syn2}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if host.publishes != 1 || f.merges != 1 || f.closes != 1 || f.pr.ID != standing.ID ||
+				f.pr.Head != syn2 || f.pr.Base != nextBase || !f.pr.Merged {
+				t.Fatalf("want second synthesis published and merged once: publishes %d, merges %d, closes %d, PR %+v", host.publishes, f.merges, f.closes, f.pr)
+			}
+		})
+	}
+}
+
+func TestQueueFirstReworkPublishBaseChangeKeepsStandingPR(t *testing.T) {
+	s, f, pr, _ := setup(t, false)
+	ctx := t.Context()
+	j, r := reworkWithStandingPR(t, s, f, pr)
+	standing := f.pr
+	next := advance(t, f, pr, "base0", "unrelated target change")
+	f.base = j.Base // the first delivery read still sees the reviewed base
+	s.hosts[pr.Name] = advancingHost{fixture: f, atPublish: true, next: next}
+	if err := s.Finish(ctx, j.Claim, r); err != nil {
+		t.Fatal(err)
+	}
+	if slot := laneOf(t, pr, j.Issue.ID); slot == nil || slot.PriorPR != standing || slot.Head != r.Head {
+		t.Fatalf("want ordinary delivery to queue the candidate with its last observed PR: %+v", slot)
+	}
+	host := &countingPublish{fixture: f}
+	s.hosts[pr.Name] = host
+	vj, err := s.Claim(ctx)
+	if err != nil || vj.Queue == nil || vj.PriorPR != standing || vj.Base != next {
+		t.Fatalf("want re-verification with the standing PR on the new base: %+v %v", vj, err)
+	}
+	syn := synth(t, pr, vj.Base, r.Head, j.Branch)
+	if err := s.Finish(ctx, vj.Claim, verifyResult(r, syn)); err != nil {
+		t.Fatal(err)
+	}
+	if host.publishes != 1 || f.merges != 1 || f.closes != 1 || f.pr.ID != standing.ID ||
+		f.pr.Head != syn || f.pr.Base != next || !f.pr.Merged {
+		t.Fatalf("want the standing PR updated and merged once: publishes %d, merges %d, closes %d, PR %+v", host.publishes, f.merges, f.closes, f.pr)
+	}
+}
+
+func TestQueueReverificationRetryDoesNotForgetDispatchedPR(t *testing.T) {
+	for _, reason := range []string{"target advances", "lookup unavailable", "dispatched PR restored to previous head"} {
+		t.Run(reason, func(t *testing.T) {
+			s, f, pr, _ := setup(t, false)
+			ctx := t.Context()
+			j, r := parkReworkWithStandingPR(t, s, f, pr)
+			old := f.pr
+			if reason == "dispatched PR restored to previous head" {
+				f.pr.Head = r.Head
+			}
+			vj, err := s.Claim(ctx)
+			if err != nil || vj.Queue == nil || vj.PriorPR != f.pr {
+				t.Fatalf("want dispatch with observed PR: %+v %v", vj, err)
+			}
+			syn := synth(t, pr, vj.Base, r.Head, j.Branch)
+			f.pr.Head = r.Head
+			switch reason {
+			case "target advances":
+				advance(t, f, pr, "base1", "another unrelated change")
+			case "lookup unavailable":
+				s.hosts[pr.Name] = &transientLookup{fixture: f, failNext: 1}
+			default:
+				f.pr = old
+				advance(t, f, pr, "base1", "another unrelated change")
+			}
+			if err := s.Finish(ctx, vj.Claim, verifyResult(r, syn)); err != nil {
+				t.Fatal(err)
+			}
+			if slot := laneOf(t, pr, j.Issue.ID); slot == nil || slot.Stage != laneWait {
+				t.Fatalf("want re-verification reparked: %+v", slot)
+			}
+			host := &countingPublish{fixture: f}
+			s.hosts[pr.Name] = host
+			advanceClock(t, s, waitBackoff(1, "queue")+time.Minute)
+			next, err := s.Claim(ctx)
+			d := readDecisionOr(t, ctx, pr, j.Issue.ID)
+			if err != nil || next.Queue != nil || d.Handoff == nil || !strings.Contains(d.Handoff.Reason, "候选 PR") ||
+				d.Lane != nil || host.publishes != 0 || f.merges != 0 || f.closes != 0 {
+				t.Fatalf("want PR movement detected before redispatch: job %+v, handoff %+v, publishes %d, err %v", next, d.Handoff, host.publishes, err)
+			}
+		})
 	}
 }
 

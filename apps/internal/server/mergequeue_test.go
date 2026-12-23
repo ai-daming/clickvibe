@@ -80,19 +80,14 @@ func candidateFile(t *testing.T, pr p.Project, name, content string) {
 	gitTest(t, pr.Path, "add", name)
 }
 
-// synth merges one candidate onto a baseline exactly like the Runner's
-// mechanical job: in a private clone, then imported into the repository as
-// objects only. It fails the test on a conflict. The branch is moved by the
-// Server alone, with a compare-and-swap after it verified the evidence.
+// synth makes the two-parent merge the Server expects from a queue job.
+// merge-tree uses Git's merge strategy and fails on conflicts without a
+// checkout. Both commands write only objects into the test's repository;
+// the Server still owns the compare-and-swap on the task branch.
 func synth(t *testing.T, pr p.Project, base, head, branch string) string {
 	t.Helper()
-	clone := t.TempDir()
-	gitTest(t, clone, "clone", "--shared", "--no-checkout", pr.Path, ".")
-	gitTest(t, clone, "checkout", "--detach", base)
-	gitTest(t, clone, "merge", "--no-ff", "--no-edit", head)
-	got := gitTest(t, clone, "rev-parse", "HEAD")
-	gitTest(t, pr.Path, "fetch", clone, "HEAD")
-	return got
+	tree := gitTest(t, pr.Path, "merge-tree", "--write-tree", base, head)
+	return gitTest(t, pr.Path, "commit-tree", tree, "-p", base, "-p", head, "-m", "Queue synthesis of "+branch)
 }
 
 // verifyResult builds the ready result of a mechanical re-verification: the

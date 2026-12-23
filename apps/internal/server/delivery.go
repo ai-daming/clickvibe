@@ -451,6 +451,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 	d.Delivery = &delivery{
 		Issue: i.ID, Policy: policy(pr), Review: r.Review,
 		PR:       p.PR{Branch: j.Branch, Head: r.Head, Base: base},
+		PriorPR:  &old,
 		Evidence: r.Evidence, Spec: deliveredSpec, Summary: r.Summary, Pending: "publish",
 		Authorized: !judgment.NeedsApproval, Manual: judgment.NeedsApproval || judgment.Inherited != nil,
 		Approval: judgment.Inherited, ApprovalReason: judgment.Reason,
@@ -521,7 +522,7 @@ func (s *Server) publishCandidate(ctx context.Context, pr p.Project, fresh, i p.
 // the platform's current truth before the pending marker is persisted and
 // the idempotent publish path takes over, so a moved issue, a changed rule,
 // a drifted target or an unread comment never publishes over it.
-func (s *Server) republish(ctx context.Context, pr p.Project, i p.Issue, d *decision) error {
+func (s *Server) republish(ctx context.Context, pr p.Project, i p.Issue, d *decision, actual p.PR) error {
 	x := d.Delivery
 	h := s.hosts[pr.Name]
 	fresh, e := h.Get(ctx, i.ID)
@@ -549,6 +550,9 @@ func (s *Server) republish(ctx context.Context, pr p.Project, i p.Issue, d *deci
 	if policy(pr) != x.Policy {
 		d.Wait = nil
 		return s.returnToLead(ctx, pr, i, d, deliveryRulesChanged)
+	}
+	if x.Queue != nil && x.PriorPR != nil && queuePRChanged(actual, *x.PriorPR) {
+		return s.returnToLead(ctx, pr, i, d, "候选 PR 在发布等待期间被外部改动，退回独立核对。")
 	}
 	if e := s.eligible(ctx, pr, fresh); e != nil {
 		if p.IsTransient(e) {
@@ -700,6 +704,7 @@ func (s *Server) review(ctx context.Context, pr p.Project, i p.Issue, d *decisio
 		return s.uncertain(pr, i, d, errors.New("unexpected published candidate"))
 	}
 	x.PR.ID, x.PR.URL = actual.ID, actual.URL
+	x.PriorPR = nil
 	// A recovered publish receipt can carry a stale PR base. Only the
 	// target branch can confirm drift from the candidate's verified base.
 	if actual.Base != "" && actual.Base != x.PR.Base {
@@ -1742,7 +1747,7 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 			// publish path may re-drive — after its full revalidation. Any
 			// other stale wait never re-publishes: a d.Wait alone proves
 			// nothing about an unknown receipt.
-			return s.republish(ctx, pr, i, d)
+			return s.republish(ctx, pr, i, d, actual)
 		}
 		// Everything else falls through to the identity and receipt checks
 		// below: an external merge closes per the receipt rules, a tampered

@@ -280,6 +280,98 @@ export function rowKey(row: UsageRowView): string {
     .join('\x1f')
 }
 
+/** Stable identity for one drill-down detail card. Same-name members and
+ * repeated request ids can occur across projects, channels or archived
+ * records, so every scope and locator field participates in the key. */
+export function detailKey(d: UsageDetailView): string {
+  return [
+    d.date,
+    d.project,
+    d.issue,
+    d.channel,
+    d.role,
+    d.agent,
+    d.device,
+    d.cli,
+    d.fact.provider,
+    d.fact.model,
+    d.record_channel,
+    d.record_conversation,
+    d.record_key,
+    d.record_event_id,
+    d.record_digest,
+    d.record_rel,
+    d.fact.request_id,
+    d.fact.message_id,
+    d.fact.native_session_id,
+    d.fact.origin,
+    d.fact.file,
+    typeof d.fact.line === 'number' ? String(d.fact.line) : '',
+    typeof d.fact.index === 'number' ? String(d.fact.index) : '',
+  ]
+    .map((v) => v ?? '')
+    .join('\x1f')
+}
+
+export interface UsageLocatorRange {
+  project?: string
+  issue?: string
+  recordChannel?: string
+  recordConversation?: string
+  recordKey?: string
+  recordKind?: string
+  recordEventId?: string
+  recordDigest?: string
+  recordRel?: string
+  factFile?: string
+  factLine?: number
+  occurredAt?: string
+}
+
+/** Describe only the locator fields actually recorded, so a missing precise
+ * anchor shows the real locatable range instead of borrowing the currently
+ * selected project or pretending nothing is known. */
+export function usageLocatorRangeText(r: UsageLocatorRange): string {
+  const parts: string[] = []
+  const add = (label: string, raw?: string) => {
+    const val = (raw ?? '').trim()
+    if (val) parts.push(`${label} ${val}`)
+  }
+  add('项目', r.project)
+  const issue = (r.issue ?? '').trim()
+  add('工单', issue ? `#${issue}` : '')
+  add('记录渠道', r.recordChannel)
+  add('会话', r.recordConversation)
+  add('记录键', r.recordKey)
+  add('记录类型', r.recordKind)
+  add('原件事件', r.recordEventId)
+  add('原件摘要', r.recordDigest)
+  add('原件文件', r.recordRel)
+  if ((r.factFile ?? '').trim()) {
+    const line = typeof r.factLine === 'number' && r.factLine > 0 ? `:${r.factLine}` : ''
+    parts.push(`事实引用 ${(r.factFile ?? '').trim()}${line}`)
+  }
+  add('发生时间', r.occurredAt)
+  return parts.length ? parts.join('，') : '未记录可定位范围'
+}
+
+export function detailLocatorRangeText(d: UsageDetailView): string {
+  return usageLocatorRangeText({
+    project: d.project,
+    issue: d.issue,
+    recordChannel: d.record_channel,
+    recordConversation: d.record_conversation,
+    recordKey: d.record_key,
+    recordKind: d.record_kind,
+    recordEventId: d.record_event_id,
+    recordDigest: d.record_digest,
+    recordRel: d.record_rel,
+    factFile: d.fact.file,
+    factLine: d.fact.line,
+    occurredAt: d.fact.occurred_at,
+  })
+}
+
 function dim(v: string | undefined): string {
   return v ?? ''
 }
