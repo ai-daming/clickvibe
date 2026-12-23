@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"sort"
-
 	"strings"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -21,8 +20,10 @@ func recoveredWorkerResult(job p.Job, version string, w p.ProgressWorker) workRe
 	}
 	// A stop closes pending work. Adoption is already in the candidate.
 	r.withdrawn = !r.adopted && summary.Withdrawn
-	if !r.withdrawn && w.Start != w.Head {
-		r.commits = []string{w.Head}
+	if !r.withdrawn {
+		if w.Start != w.Head {
+			r.commits = []string{w.Head}
+		}
 		if w.HandedBack && strings.TrimSpace(summary.Task) != "" {
 			r.handoffDigest = summary.ApplicableDigest
 		}
@@ -34,7 +35,11 @@ func recoveredWorkerResult(job p.Job, version string, w p.ProgressWorker) workRe
 // after startup. Live results continue to use the live delegation checks.
 func (r workResult) draftFor(digest string) bool {
 	return r.source != (p.WorkerSource{}) && !r.adopted && !r.withdrawn &&
-		(r.handoffDigest == "" || r.handoffDigest != digest)
+		(len(r.commits) == 0 || !r.handoffApplies(digest))
+}
+
+func (r *workResult) handoffApplies(digest string) bool {
+	return r.handoffDigest != "" && r.handoffDigest == digest
 }
 
 // restoreWorkerResults is called only after the progress loader verified the
@@ -42,11 +47,48 @@ func (r workResult) draftFor(digest string) bool {
 func (t *team) restoreWorkerResults(meta p.ProgressCommitMeta, version string) {
 	for _, w := range meta.Workers {
 		r := recoveredWorkerResult(t.job, version, w)
-		if r.adopted {
-			t.adopted = append(t.adopted, r)
-		}
 		t.res[r.selector()] = &r
 	}
+	for _, w := range meta.Workers {
+		summary, _ := t.job.WorkerProgressFor(version, w.Source())
+		r := t.res[workerSourceSelector(w.Source())]
+		if r.adopted || r.withdrawn || !summary.CoveredBy.Valid() {
+			continue
+		}
+		next := t.res[workerSourceSelector(summary.CoveredBy)]
+		if next == nil || next == r || next.withdrawn || (!next.adopted && !next.handoffApplies(t.job.Digest)) {
+			continue
+		}
+		r.coveredBy = next
+		if len(r.commits) > 0 && len(next.commits) == 0 {
+			// A continuation can confirm the starting checkout as-is.
+			// Its head still carries the verified original contribution.
+			next.commits = []string{next.head}
+		}
+	}
+	for _, id := range t.recoveredIDsLocked() {
+		r := t.res[id]
+		if r.adopted || r.coveredBy != nil && r.coveredBy.adopted {
+			t.adopted = append(t.adopted, *r)
+		}
+	}
+}
+
+func (t *team) recordCoveredContributionsLocked(successor *workResult) {
+	for _, r := range t.coveredPredecessorsLocked(successor) {
+		t.adopted = append(t.adopted, *r)
+	}
+}
+
+func (t *team) coveredPredecessorsLocked(successor *workResult) []*workResult {
+	var covered []*workResult
+	for _, id := range t.recoveredIDsLocked() {
+		r := t.res[id]
+		if r.coveredBy == successor && !r.adopted && !r.withdrawn {
+			covered = append(covered, r)
+		}
+	}
+	return covered
 }
 
 func (r *workResult) selector() string {
@@ -60,8 +102,15 @@ func workerSourceSelector(source p.WorkerSource) string {
 	return fmt.Sprintf("%s@%s/%d", source.Member, source.Session, source.Delegation)
 }
 
-func (r *workResult) recoveredPending() bool {
-	return r.source != (p.WorkerSource{}) && !r.adopted && !r.withdrawn
+func (t *team) recoveredCoverageLocked(r *workResult) *workResult {
+	if next := r.coveredBy; next != nil && !next.withdrawn && !next.draftFor(t.job.Digest) {
+		return next
+	}
+	return nil
+}
+
+func (t *team) recoveredPendingLocked(r *workResult) bool {
+	return r.source.Valid() && !r.adopted && !r.withdrawn && t.recoveredCoverageLocked(r) == nil
 }
 
 // recoveredIDsLocked derives a stable roster from the result table.
@@ -95,7 +144,7 @@ func (t *team) recoveredSelectionLocked(id string) (*workResult, error) {
 			continue
 		}
 		matches = append(matches, r)
-		if r.recoveredPending() {
+		if t.recoveredPendingLocked(r) {
 			pending = append(pending, r)
 		}
 	}
@@ -130,12 +179,14 @@ func (t *team) recoveredStatusLocked(r *workResult) string {
 		return "adopted"
 	case r.withdrawn:
 		return "withdrawn"
+	case t.recoveredCoverageLocked(r) != nil:
+		return "covered by " + r.coveredBy.selector()
 	case t.continuedWorkerLocked(r) != nil:
 		if t.resultLocked(r.id) != nil {
 			return "ready to integrate from live Worker " + r.id
 		}
 		return "needs continuation (assigned to live Worker " + r.id + ")"
-	case r.handoffDigest == "":
+	case r.handoffDigest == "" || len(r.commits) == 0:
 		return "needs continuation (no confirmed handback covering the assignment)"
 	case r.draftFor(t.job.Digest):
 		return "needs continuation (handback covers an earlier issue version)"
@@ -172,7 +223,7 @@ func (t *team) recoveredRosterLocked(withTask bool) []string {
 }
 
 func (t *team) recoveredIntegrableLocked(r *workResult) *workResult {
-	if r.withdrawn {
+	if r.withdrawn || t.recoveredCoverageLocked(r) != nil {
 		return nil
 	}
 	if r.adopted {

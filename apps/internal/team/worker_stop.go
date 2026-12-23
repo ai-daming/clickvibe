@@ -18,8 +18,9 @@ func (t *team) stopWorker(ctx context.Context, out operation) {
 	}
 	member := t.members[out.To]
 	var source *protocol.WorkerSource
+	var covered []*workResult
 	if recovered != nil {
-		if !recovered.recoveredPending() {
+		if !t.recoveredPendingLocked(recovered) {
 			status := t.recoveredStatusLocked(recovered)
 			t.mu.Unlock()
 			t.note("lead", fmt.Sprintf("cannot withdraw %s: %s", out.To, status))
@@ -28,6 +29,7 @@ func (t *team) stopWorker(ctx context.Context, out operation) {
 		out.To = recovered.id
 		member = t.continuedWorkerLocked(recovered)
 		source = &recovered.source
+		covered = t.coveredPredecessorsLocked(recovered)
 		recovered.withdrawn = true
 	}
 	d := 0
@@ -36,6 +38,7 @@ func (t *team) stopWorker(ctx context.Context, out operation) {
 	if member != nil && member.role == "worker" {
 		d = member.deleg
 		if member.recovered != nil {
+			covered = t.coveredPredecessorsLocked(member.recovered)
 			member.recovered.withdrawn = true
 			source = &member.recovered.source
 			member.recovered = nil
@@ -61,6 +64,9 @@ func (t *team) stopWorker(ctx context.Context, out operation) {
 		// on, so a revival under the same ID starts clean instead of
 		// replaying instructions meant for the withdrawn round.
 		delete(t.inbox, out.To)
+	}
+	for _, r := range covered {
+		r.withdrawn = true
 	}
 	t.mu.Unlock()
 	if member != nil && member.role == "worker" {
@@ -89,5 +95,13 @@ func (t *team) stopWorker(ctx context.Context, out operation) {
 	// The withdrawal is recorded against the delegation round it
 	// stopped, so history stays attributed after a later revival of
 	// the same member ID.
+	for _, r := range covered {
+		// Persist predecessors first so an interrupted withdrawal can't
+		// close the successor and reopen their original drafts.
+		if err := t.logEvent(ctx, protocol.Event{Agent: "lead", Role: "lead", Kind: "stop",
+			To: r.id, Text: out.Summary, WorkerSource: &r.source}); err != nil {
+			return
+		}
+	}
 	_ = t.logEvent(ctx, protocol.Event{Agent: "lead", Role: "lead", Kind: "stop", To: out.To, Text: out.Summary, Delegation: d, WorkerSource: source})
 }

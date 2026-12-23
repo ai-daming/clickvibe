@@ -25,7 +25,7 @@ func adoptedLine(r workResult) string {
 		commits = "none"
 	}
 	if r.source != (protocol.WorkerSource{}) {
-		return fmt.Sprintf("worker %s (recovered contribution, commits %s, based on %s)", r.selector(), commits, short(r.base))
+		return fmt.Sprintf("worker %s (recovered contribution %s, commits %s, based on %s)", r.id, r.selector(), commits, short(r.base))
 	}
 	if r.origin != (protocol.WorkerSource{}) {
 		return fmt.Sprintf("worker %s (continued %s, self-reported summary, commits %s, based on %s): %s",

@@ -207,6 +207,7 @@ type workResult struct {
 	task          string
 	handoffDigest string
 	withdrawn     bool
+	coveredBy     *workResult // successor confirmed by the recovered snapshot
 }
 
 type team struct {
@@ -302,6 +303,9 @@ type team struct {
 	progressParent  context.Context
 	progressInitial protocol.ProgressCommitMeta
 	progressStart   string
+	progressMu      sync.Mutex // serializes snapshot requests and finalization
+	progressClosed  bool
+	progressWorkers []protocol.ProgressWorker
 	progress        *devProgress
 }
 
@@ -1025,7 +1029,7 @@ func (t *team) assign(ctx context.Context, out operation) error {
 		a.item = fmt.Sprintf("%s/%d", batch, i+1)
 		t.mu.Lock()
 		r, err := t.recoveredSelectionLocked(a.ID)
-		if r != nil && r.recoveredPending() {
+		if r != nil && t.recoveredPendingLocked(r) {
 			a.ID, a.recovered = r.id, r
 		} else if r != nil && strings.Contains(a.ID, "@") {
 			err = fmt.Errorf("recovered Worker %s is already %s", a.ID, t.recoveredStatusLocked(r))
@@ -1307,6 +1311,9 @@ func (t *team) finishWorker(ctx context.Context, r *workResult) bool {
 		}
 	}
 	t.mu.Unlock()
+	if r.err == nil && !r.answerOnly && r.origin.Valid() {
+		t.recordProgress(ctx, "", "", r)
+	}
 	// The state end: done with its summary, commits and base, or failed with
 	// its cause. One record per end, so the dispatch-to-end timeline closes.
 	outcome, cause := "done", ""
@@ -1532,8 +1539,11 @@ func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Re
 		n := adoption{id: id, line: line, deleg: r.deleg, commits: r.commits}
 		if r.source != (protocol.WorkerSource{}) {
 			n.source, n.deleg = &r.source, 0
+			t.recordCoveredContributionsLocked(r)
 		} else if m := t.members[id]; m != nil && m.recovered != nil {
 			m.recovered.adopted = true
+			t.adopted = append(t.adopted, *m.recovered)
+			t.recordCoveredContributionsLocked(m.recovered)
 			m.recovered.commits = nil
 			n.source = &m.recovered.source
 			m.recovered = nil
@@ -1732,7 +1742,10 @@ func (t *team) workerTurn(ctx context.Context, m *member, base string, inputs []
 			// The result record carries the exact delivered commits, so the
 			// adoption and the projection can bind them without parsing the
 			// summary.
-			_ = t.logMemberEvent(ctx, m, protocol.Event{Kind: "done", Text: out.Summary, Commits: commits})
+			if err := t.logEvent(ctx, protocol.Event{Agent: m.id, Role: m.role, Delegation: res.deleg,
+				Kind: "done", Text: out.Summary, Commits: commits, WorkerDigest: res.handoffDigest}); err != nil {
+				res.err = fmt.Errorf("record Worker handback: %w", err)
+			}
 			return
 		}
 	}
@@ -1748,7 +1761,7 @@ func (t *team) outstanding() bool {
 		return true
 	}
 	for _, r := range t.res {
-		if r.recoveredPending() || r.source == (protocol.WorkerSource{}) && len(r.commits) > 0 {
+		if t.recoveredPendingLocked(r) || r.source == (protocol.WorkerSource{}) && len(r.commits) > 0 {
 			return true
 		}
 	}

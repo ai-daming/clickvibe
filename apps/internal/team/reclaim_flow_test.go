@@ -1,6 +1,8 @@
 package team
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -408,6 +410,9 @@ test -f first.txt && test ! -e other.txt || exit 48
 	if !sink.hasEvent("message", "I can only answer this question so far.") || len(eventsOfKind(t, sink.memSink, "done")) != 0 {
 		t.Error("expected a real Worker reply without any handback")
 	}
+	if saves := sink.savesSnapshot(); len(saves) != 0 {
+		t.Fatalf("reply-only continuation saved a successor: %+v", saves)
+	}
 	if adoptions := eventsOfKind(t, sink.memSink, "adopt"); len(adoptions) != 0 {
 		t.Errorf("the reply or same-name result was adopted: %+v", adoptions)
 	}
@@ -420,5 +425,215 @@ test -f first.txt && test ! -e other.txt || exit 48
 	reclaimAssertEvent(t, sink.memSink, "stop", "b", b.Source())
 	if err != nil || res.Status != "no_changes" || hasPublish(sink.memSink) {
 		t.Errorf("expected no changes only after withdrawal: status %q, %v", res.Status, err)
+	}
+}
+
+type reclaimRejectingHandbackSink struct {
+	*progressSink
+	err error
+}
+
+func (s reclaimRejectingHandbackSink) Log(ctx context.Context, event p.Event) error {
+	if event.Kind == "done" && event.Role == "worker" {
+		return s.err
+	}
+	return s.progressSink.Log(ctx, event)
+}
+
+func TestReclaimFlowHandbackWriteFailure(t *testing.T) {
+	repo, bin, dir := progressTeamFixture(t)
+	base := headSHA(t, repo)
+	job := reclaimJob(repo, base)
+	b := reclaimWorker("b", base, commitFiles(t, repo, base, "draft", map[string]string{"draft.txt": "original\n"}), true)
+	job, sink := reclaimInput(t, repo, job, p.ProgressCommitMeta{
+		Start: base, Base: base, Digest: job.Digest, Workers: []p.ProgressWorker{b},
+	}, p.WorkerProgressSummary{Source: b.Source(), Task: "original", ApplicableDigest: job.Digest})
+	worker := fakeModelIn(t, bin, "worker", "test -f draft.txt && echo fixed > fixed.txt || exit 50", []string{
+		`{"name":"cv_done","arguments":{"summary":"finished the continuation"}}`,
+	})
+	logErr := errors.New("handback write rejected")
+	_, err := Run(t.Context(), job, p.Models{
+		Lead: reclaimLead(t, bin, []string{reclaimAssignB, reclaimReview,
+			`{"name":"cv_stop","arguments":{"to":"b","summary":"withdraw after the write failed"}}`, reclaimNoChanges}),
+		Worker: worker, Reviewer: []string{"false"}, TimeoutSeconds: 20,
+	}, dir, reclaimRejectingHandbackSink{sink, logErr})
+	reclaimAssertEvent(t, sink.memSink, "assign", "b", b.Source())
+	if !sink.hasEvent("note", "record Worker handback: "+logErr.Error()) {
+		t.Fatal("Lead did not receive the handback write failure")
+	}
+	if !errors.Is(err, logErr) || len(sink.savesSnapshot()) != 0 || hasPublish(sink.memSink) {
+		t.Fatalf("failed handback entered recovery or delivery: %v, saves %+v", err, sink.savesSnapshot())
+	}
+	reclaimAssertTree(t, repo, b.Head, map[string]string{"draft.txt": "original"}, "fixed.txt")
+}
+
+// Both claims use the Team tools. The second claim's summaries model the
+// Server projection of the first claim's observed assign and done records.
+func TestReclaimFlowContinuedHandback(t *testing.T) {
+	for _, mode := range []string{"handback", "adoption", "changed digest", "verify without edit", "second round", "withdraw successor", "full handed-back source", "full draft source"} {
+		t.Run(mode, func(t *testing.T) {
+			repo, bin, dir := progressTeamFixture(t)
+			base := headSHA(t, repo)
+			job := reclaimJob(repo, base)
+			original := reclaimWorker("b", base, commitFiles(t, repo, base, "draft", map[string]string{"draft.txt": "original\n"}), mode == "full handed-back source")
+			meta := p.ProgressCommitMeta{Start: base, Base: base, Digest: job.Digest, Workers: []p.ProgressWorker{original}}
+			summaries := []p.WorkerProgressSummary{{Source: original.Source(), Task: "original task"}}
+			full := strings.HasPrefix(mode, "full")
+			adopted := mode == "adoption" || full
+			if full {
+				for i := 1; i < p.ProgressMaxSources; i++ {
+					w := reclaimWorker(fmt.Sprintf("worker-%d", i), base, base, false)
+					meta.Workers = append(meta.Workers, w)
+					summaries = append(summaries, p.WorkerProgressSummary{Source: w.Source(), Withdrawn: true})
+				}
+			}
+			job, sink := reclaimInput(t, repo, job, meta, summaries...)
+			turns := []string{reclaimAssignB}
+			if mode == "second round" {
+				turns = append(turns, `{"name":"cv_assign","arguments":{"assignments":[{"id":"b","task":"complete the second round"}]}}`)
+			}
+			if adopted {
+				turns = append(turns, `{"name":"cv_integrate","arguments":{}}`)
+			}
+			const move = `{"name":"cv_needs_input","arguments":{"summary":"move the claim"}}`
+			turns = append(turns, move)
+			pre := "grep -qx original draft.txt || exit 50"
+			workerTurns := []string{`{"name":"cv_done","arguments":{"summary":"completed the continuation"}}`}
+			switch mode {
+			case "verify without edit":
+			case "second round":
+				pre += "\nprintf '%s\\n' \"$n\" >> fixed.txt"
+				workerTurns = append(workerTurns, workerTurns[0])
+			default:
+				pre += "\necho fixed > fixed.txt"
+			}
+			worker := fakeModelIn(t, bin, "worker", pre, workerTurns)
+			res, err := Run(t.Context(), job, p.Models{Lead: reclaimLead(t, bin, turns), Worker: worker, TimeoutSeconds: 20}, dir, sink)
+			assertAsked(t, sink.memSink, res, err, "move the claim")
+			done := eventsOfKind(t, sink.memSink, "done")
+			if len(done) != len(workerTurns) {
+				t.Fatalf("lost a confirmed handback: %+v", done)
+			}
+			last := done[len(done)-1]
+			for _, e := range done {
+				if e.WorkerDigest != job.Digest || len(e.Commits) != 1 {
+					t.Fatalf("handback lacks its exact requirement version or head: %+v", e)
+				}
+			}
+			var assignments []p.Event
+			for _, e := range eventsOfKind(t, sink.memSink, "assign") {
+				if e.WorkerSource != nil && *e.WorkerSource == original.Source() {
+					assignments = append(assignments, e)
+				}
+			}
+			if len(assignments) != len(done) || assignments[len(assignments)-1].Delegation != last.Delegation {
+				t.Fatalf("handbacks lack their linked original assignment: %+v", assignments)
+			}
+			assign := assignments[len(assignments)-1]
+			saves := sink.savesSnapshot()
+			if len(saves) == 0 {
+				t.Fatal("continuation has no saved snapshot")
+			}
+			saved := saves[len(saves)-1].meta
+			old := saved.Workers[0]
+			if old.Head != original.Head || old.HandedBack != original.HandedBack {
+				t.Fatalf("rewrote original contribution: %+v", old)
+			}
+			nextSource := p.WorkerSource{Session: assign.Session, Member: assign.To, Delegation: assign.Delegation}
+			if full {
+				if len(saved.Workers) != p.ProgressMaxSources || (old.AdoptedBy != "") != original.HandedBack || !sink.hasEvent("note", "32 Worker sources") {
+					t.Fatalf("capacity fallback lacks accurate adoption or diagnosis: %+v", saved)
+				}
+			} else {
+				if len(saved.Workers) != 1+len(done) {
+					t.Fatalf("missing successor: %+v", saved)
+				}
+				w := saved.Workers[len(saved.Workers)-1]
+				if w.Source() != nextSource || !w.HandedBack || w.Head != last.Commits[0] || (w.AdoptedBy != "") != adopted {
+					t.Fatalf("incorrect successor handback or adoption: %+v", w)
+				}
+				if mode == "verify without edit" && w.Head != w.Start {
+					t.Fatalf("verifying the existing draft changed the Worker checkout: %+v", w)
+				}
+				summaries[0].CoveredBy = nextSource
+				if mode == "second round" {
+					summaries = append(summaries, p.WorkerProgressSummary{Source: saved.Workers[1].Source(), Task: assignments[0].Text, CoveredBy: nextSource})
+				}
+				summaries = append(summaries, p.WorkerProgressSummary{Source: nextSource, Task: assign.Text, ApplicableDigest: last.WorkerDigest})
+			}
+			if adopted {
+				reclaimAssertTree(t, repo, saved.Candidate, map[string]string{"draft.txt": "original", "fixed.txt": "fixed"})
+			} else if saved.ResumeHead() != base {
+				t.Fatalf("handback changed the candidate: %+v", saved)
+			}
+
+			archive, _ := reclaimInput(t, repo, job, saved)
+			privateGitTestRun(t, repo, "update-ref", archive.Progress.Ref, archive.Progress.Version)
+			nextRepo, nextBin, nextDir := serialFixture(t)
+			privateGitTestRun(t, nextRepo, "fetch", "--no-tags", repo, archive.Progress.Ref)
+			privateGitTestRun(t, nextRepo, "reset", "--hard", base)
+			nextJob := reclaimJob(nextRepo, base)
+			nextJob.Claim = "third-machine"
+			nextJob.ProgressFormat, nextJob.Progress, nextJob.WorkerProgress = archive.ProgressFormat, archive.Progress, summaries
+			if mode == "changed digest" {
+				nextJob.Issue.Body += "\nA further requirement."
+				nextJob.Digest = p.Digest(nextJob.Issue)
+			}
+			version := privateGitTestRun(t, nextRepo, "rev-parse", "FETCH_HEAD")
+			fetched, ok := p.ParseProgressCommitMessage(privateGitTestRun(t, nextRepo, "show", "-s", "--format=%B", version))
+			if !ok {
+				t.Fatal("invalid fetched snapshot")
+			}
+			nextSink := &progressSink{memSink: &memSink{repo: nextRepo, issue: &nextJob.Issue}, loadVersion: version, loadMeta: fetched}
+			nextTurns := []string{reclaimQuery(workerSourceSelector(original.Source())), reclaimReview, move}
+			if mode == "withdraw successor" {
+				nextTurns = []string{nextTurns[0], fmt.Sprintf(`{"name":"cv_stop","arguments":{"to":%q,"summary":"withdraw the continuation"}}`, workerSourceSelector(nextSource)), reclaimNoChanges}
+			}
+			reviewer := fakeModelIn(t, nextBin, "reviewer", "", []string{reclaimApprove})
+			res, err = Run(t.Context(), nextJob, p.Models{Lead: reclaimLead(t, nextBin, nextTurns), Reviewer: reviewer, TimeoutSeconds: 20}, nextDir, nextSink)
+			reclaimAssertTree(t, nextRepo, original.Head, map[string]string{"draft.txt": "original"}, "fixed.txt")
+			adoptions := eventsOfKind(t, nextSink.memSink, "adopt")
+			if mode == "withdraw successor" {
+				if err != nil || res.Status != "no_changes" {
+					t.Fatalf("withdrawing the successor left pending work: %+v, %v", res, err)
+				}
+				for i := range summaries {
+					summary := &summaries[i]
+					stop := reclaimAssertEvent(t, nextSink.memSink, "stop", summary.Source.Member, summary.Source)
+					summary.Withdrawn, summary.CoveredBy, summary.ApplicableDigest = stop.Delegation == 0 && stop.WorkerSource != nil, p.WorkerSource{}, ""
+				}
+				nextJob.Claim = "fourth-machine"
+				fourthSink := &progressSink{memSink: &memSink{repo: nextRepo, issue: &nextJob.Issue}, loadVersion: version, loadMeta: fetched}
+				fourthBin := t.TempDir()
+				res, err = Run(t.Context(), nextJob, p.Models{Lead: reclaimLead(t, fourthBin, []string{
+					reclaimQuery(workerSourceSelector(original.Source())), reclaimQuery(workerSourceSelector(nextSource)), reclaimNoChanges,
+				}), TimeoutSeconds: 20}, t.TempDir(), fourthSink)
+				reclaimAssertVisible(t, fourthSink.memSink, original.Head, "withdrawn")
+				reclaimAssertVisible(t, fourthSink.memSink, last.Commits[0], "withdrawn")
+				if err != nil || res.Status != "no_changes" {
+					t.Fatalf("withdrawn work reappeared after reclaim: %+v, %v", res, err)
+				}
+				return
+			}
+			if mode == "changed digest" || mode == "full draft source" {
+				reclaimAssertVisible(t, nextSink.memSink, original.Head, "needs continuation")
+				assertAsked(t, nextSink.memSink, res, err, "move the claim")
+				if hasPublish(nextSink.memSink) || len(adoptions) != 0 {
+					t.Fatal("missing applicable handback did not block delivery")
+				}
+				return
+			}
+			if full {
+				reclaimAssertVisible(t, nextSink.memSink, original.Head, "adopted")
+			} else {
+				reclaimAssertVisible(t, nextSink.memSink, original.Head, "covered by", workerSourceSelector(nextSource))
+			}
+			if err != nil || res.Status != "ready" || !strings.Contains(res.Evidence, short(original.Head)) {
+				t.Fatalf("delivery missed original contribution evidence: %+v, %v; notes: %+v", res, err, eventsOfKind(t, nextSink.memSink, "note"))
+			}
+			if adopted && len(adoptions) != 0 || !adopted && (len(adoptions) != 1 || !slices.Contains(adoptions[0].Commits, last.Commits[0])) {
+				t.Errorf("reclaimed claim repeated or missed adoption: %+v", adoptions)
+			}
+		})
 	}
 }
