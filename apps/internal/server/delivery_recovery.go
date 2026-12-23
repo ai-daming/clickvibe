@@ -219,28 +219,25 @@ func (s *Server) confirmedEvidence(ctx context.Context, j p.Job, item p.Evidence
 			}
 			return fmt.Errorf("%s %s is missing its archive event %s: content without a confirmed archive event cannot be confirmed", item.Kind, shortDigest(item.Digest), shortDigest(item.Event))
 		}
-		{
-
-			var event p.Event
-			if json.Unmarshal(b, &event) != nil {
-				return fmt.Errorf("archived event %s is unreadable", shortDigest(item.Event))
+		var event p.Event
+		if json.Unmarshal(b, &event) != nil {
+			return fmt.Errorf("archived event %s is unreadable", shortDigest(item.Event))
+		}
+		switch item.Kind {
+		case p.OriginalKind:
+			if event.Kind != p.OriginalKind || event.To != item.Digest {
+				return fmt.Errorf("archived event %s is not the original %s", shortDigest(item.Event), shortDigest(item.Digest))
 			}
-			switch item.Kind {
-			case p.OriginalKind:
-				if event.Kind != p.OriginalKind || event.To != item.Digest {
-					return fmt.Errorf("archived event %s is not the original %s", shortDigest(item.Event), shortDigest(item.Digest))
-				}
-			case p.EvidenceKindArtifact:
-				if event.Kind != "artifact" || item.Digest != "" && event.To != item.Digest {
-					return fmt.Errorf("archived event %s is not the artifact %s", shortDigest(item.Event), shortDigest(item.Digest))
-				}
-				// An event-only entry binds no digest of its own: the event's
-				// published content is the material, so the archive must
-				// actually hold it — an event that describes nothing is a gap.
-				if item.Digest == "" {
-					if err := verifyArchivedObject(adir, "artifact", event.To); err != nil {
-						return fmt.Errorf("artifact anchored by event %s is not archived: %v", shortDigest(item.Event), Safe(err))
-					}
+		case p.EvidenceKindArtifact:
+			if event.Kind != "artifact" || item.Digest != "" && event.To != item.Digest {
+				return fmt.Errorf("archived event %s is not the artifact %s", shortDigest(item.Event), shortDigest(item.Digest))
+			}
+			// An event-only entry binds no digest of its own: the event's
+			// published content is the material, so the archive must
+			// actually hold it — an event that describes nothing is a gap.
+			if item.Digest == "" {
+				if err := verifyArchivedObject(adir, "artifact", event.To); err != nil {
+					return fmt.Errorf("artifact anchored by event %s is not archived: %v", shortDigest(item.Event), Safe(err))
 				}
 			}
 		}
