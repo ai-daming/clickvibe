@@ -281,7 +281,20 @@ export default function OpsStorage(props: OpsViewProps) {
     } else if (!projectGroupRows) {
       projectTotal = '未知（分组清单未随本次采集返回）'
     } else if (!projectGroupRows.length) {
-      projectTotal = '0 B（当前目录清单中无该项目的实占分组）'
+      // An empty group list alone does not prove the project uses 0 bytes:
+      // per-entry records or a failed collection both leave the total unknown.
+      // Only a complete listing with neither groups nor entries is a real 0.
+      const projectEntries = Array.isArray(inventory.entries)
+        ? inventory.entries.filter((e) => e != null).length
+        : null
+      const collectionBroken = Array.isArray(failures) && failures.some(
+        (f) => f != null &&
+          (f.kind === 'collection_failed' || f.kind === 'collection_stale' || f.kind === 'permission_denied'))
+      projectTotal = projectEntries && projectEntries > 0
+        ? `未知（无分组合计，但清单中存在该项目的 ${projectEntries} 条实占条目）`
+        : collectionBroken
+          ? '未知（该项目采集未成功，不能确认 0 占用）'
+          : '0 B（当前目录清单中无该项目的实占分组）'
     } else {
       let known = 0
       let knownGroups = 0
@@ -318,17 +331,15 @@ export default function OpsStorage(props: OpsViewProps) {
     <section aria-label="存储与回收" data-testid="ops-storage">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-baseline gap-1">
-          <h2 className="text-base font-semibold">存储与回收</h2>
-          {projectMode && (
-            <span className="text-base font-semibold" data-testid="storage-project-title">
-              · {currentProject}
-            </span>
-          )}
-          {lockedNoProject && (
-            <span className="text-base font-semibold" data-testid="storage-project-title">
-              · 未选择项目
-            </span>
-          )}
+          <h2 className="text-base font-semibold">
+            存储与回收
+            {projectMode && (
+              <span data-testid="storage-project-title"> · {currentProject}</span>
+            )}
+            {lockedNoProject && (
+              <span data-testid="storage-project-title"> · 未选择项目</span>
+            )}
+          </h2>
         </div>
         <div className="flex items-center gap-2">
           {updatedAt && !lockedNoProject && (
@@ -401,7 +412,10 @@ export default function OpsStorage(props: OpsViewProps) {
             目录清单由 Server 采集，实占按来源与 inode 去重；远程 Runner 另显示其各自上报的运行目录总量。
           </p>
           <StorageFailures failures={failures} onJump={setLocation} />
-          <StorageInventory inventory={inventory} {...props} />
+          {/* The listing stays a project-filtered view ("按项目和类型查看占用")
+              so the accessible heading keeps matching the storage entry nav;
+              OpsStorage has already narrowed rows to verifiable project scope. */}
+          <StorageInventory inventory={inventory} {...props} lockedProject={false} />
           <StorageCleanup retention={retention} id={`${sectionId}-preview`}
             location={location?.section === 'preview' ? location : null} onClear={clearLocation} />
           <StorageHistory history={history} runs={retention?.runs} id={`${sectionId}-history`}
