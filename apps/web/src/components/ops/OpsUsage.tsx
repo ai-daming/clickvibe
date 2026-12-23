@@ -77,7 +77,7 @@ export default function OpsUsage({
   const abortRef = useRef<AbortController | null>(null)
   const genRef = useRef(0)
   const mountedRef = useRef(true)
-  const [locateNotice] = useState<string | null>(() => {
+  const [locateNotice, setLocateNotice] = useState<string | null>(() => {
     if (!initialLocate) return null
     const parts = [`定位参数：${describeLocate(initialLocate)}`]
     if (initial.ignored.length > 0) {
@@ -90,6 +90,7 @@ export default function OpsUsage({
 
   const runQuery = useCallback(async (f: UsageFilters, projectOverride: string) => {
     abortRef.current?.abort()
+    queriedProjectRef.current = projectOverride
     const mine = ++genRef.current
     const scope = usageScopeText(projectOverride, f)
     setLastScope(scope)
@@ -142,6 +143,37 @@ export default function OpsUsage({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  // A shared-project switch must not leave a foreign report, an opened
+  // private original, an in-flight response or a stale locate banner
+  // behind (aligned with OpsLogs): abort anything in flight, clear the
+  // results and drop the inherited locate filters/banner once. No fetch
+  // happens here — the next query is user-initiated, so switching
+  // projects never re-fires the old locate; the first cross-entry load
+  // stays a mount-only behavior (the mount may itself land on the
+  // locate's own project, which is not a foreign switch).
+  const scopeRef = useRef(project)
+  const queriedProjectRef = useRef(project)
+  useEffect(() => {
+    if (scopeRef.current === project) return
+    scopeRef.current = project
+    // A cross-entry locate may itself move the shared project to its own
+    // target on mount; that is not a foreign switch.
+    if (project === queriedProjectRef.current) return
+    genRef.current++
+    abortRef.current?.abort()
+    abortRef.current = null
+    setLoading(false)
+    setReport(null)
+    setError(null)
+    setStatus(null)
+    setHasQueried(false)
+    setLastScope('')
+    setLastLimit('')
+    setSelectedRow(null)
+    setLocateNotice(null)
+    setFilters(() => ({ ...EMPTY_USAGE_FILTERS }))
+  }, [project])
 
   useEffect(() => {
     if (!loading) return
@@ -298,7 +330,8 @@ export default function OpsUsage({
         <div className="space-y-4" data-testid="usage-report">
           <p className="text-xs text-inkMuted" data-testid="usage-meta">
             生成于 {report.generated || '未记录'} · 时区 {report.time_zone || 'UTC'} · 聚合{' '}
-            {report.rows.length} 组 · 明细 {report.details.length} 条
+            {report.rows.length} 组 · 明细 {report.details.length} 条 · 本次查询范围：
+            <span data-testid="usage-report-scope">{lastScope || '全部记录'}</span>
           </p>
 
           {report.gaps.length > 0 ? (

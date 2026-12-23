@@ -23,7 +23,7 @@ vi.mock('./components/Workspace', () => ({
   ),
 }))
 
-const LOG_QUERY = '/api/logs?project=demo&issue=42'
+const LOG_QUERY = '/api/logs?project=demo&issue=42&page=1'
 
 function stubFetch() {
   const calls: string[] = []

@@ -74,7 +74,7 @@ Team 约每 12 秒随续期上报一次快照。「运行态」和单工单协�
 
 「日志」与 NDJSON 导出共用筛选条件。`GET /api/logs` 和 `GET /api/logs/export` 支持 `project`、`issue`、`profile`、`kind`、`agent`、`session` 精确匹配。`since` 为包含起点的 RFC3339 时间，`limit` 取最近 N 条并按时间正序返回，省略或填 0 不限条数。归档可能含模型输入和用户材料，请妥善保管导出文件。
 
-日志读取由可重建的 SQLite 索引提供常规列表、分页、筛选和正文搜索；索引只保存元数据与摘要，不复制全量正文。未带索引分页或新增条件的旧请求（包括只带原筛选与正数 `limit`）继续走原读取入口并返回完整正文。指定 `page=1`（首屏配合 `limit`）、`cursor`、`until`、`q` 或新增标识条件时进入索引模式：`until` 为包含上界的 RFC3339 时间，`call`、`provider`、`model`、`result`、`pr`、`candidate`、`commit` 按事件已记录的显式标识精确匹配（旧数据缺少该字段时不命中，仍可在不带该条件时读取；`call`/`result` 在字段为空时分别回退审计记录中的请求标识/结果，`commit` 同时匹配候选和已记录提交）。`page` 仅接受 `1`，续页携带同一筛选条件并传 `cursor`。索引结果按时间和项目、工单、事件身份稳定升序排列：首屏取最近 N 条升序，`cursor` 续取更早的一页，重复翻页无重无漏；游标固定首次查询的覆盖快照。`GET /api/logs` 索引响应包含 `events`、`next_cursor`、`coverage`（快照与覆盖时间 `through`）、`complete` 和 `incomplete`（范围与原因）；常规列表只返回元数据、摘要和原文位置，不返回完整正文，也不解压归档分段。
+日志读取由可重建的 SQLite 索引提供常规列表、分页、筛选和正文搜索；索引只保存元数据与摘要，不复制全量正文。未带索引分页或新增条件的旧请求（包括只带原筛选与正数 `limit`）继续走原读取入口并返回完整正文。指定 `page=1`（首屏配合 `limit`）、`cursor`、`until`、`q` 或新增标识条件时进入索引模式：`until` 为包含上界的 RFC3339 时间，`call`、`provider`、`model`、`result`、`pr`、`candidate`、`commit`、`to`、`digest`、`message_id`（兼容别名 `messageId`）与正整数 `delegation` 按事件已记录的显式标识精确匹配（旧数据缺少该字段时不命中，仍可在不带该条件时读取；`call`/`result` 在字段为空时分别回退审计记录中的请求标识/结果，`commit` 同时匹配候选和已记录提交；`to` 只匹配记录的目标/工具名/交付阶段，`digest` 只匹配 `artifact`/`original` 事件自身记录的内容摘要，`message_id` 只匹配 `audit.message_id`，`delegation` 只匹配已记录的派工轮次）。`page` 仅接受 `1`，续页携带同一筛选条件并传 `cursor`。索引结果按时间和项目、工单、事件身份稳定升序排列：首屏取最近 N 条升序，`cursor` 续取更早的一页，重复翻页无重无漏；游标固定首次查询的覆盖快照。`GET /api/logs` 索引响应包含 `events`、`next_cursor`、`coverage`（快照与覆盖时间 `through`）、`complete` 和 `incomplete`（范围与原因）；常规列表只返回元数据、摘要和原文位置，不返回完整正文，也不解压归档分段。
 
 正文搜索用 `q`（需同时限定 `project` 或 `issue`），与相邻范围条件组合；客户端取消即停止扫描，返回取消状态（499）或带未完成 `incomplete` 范围和原因的未完成结果。索引落后、搜索被取消或范围内归档损坏时返回 `complete=false` 与明确的 `incomplete` 范围/原因，不把未扫完的结果显示为完整；索引缺失或整个范围损坏返回明确的非 200 诊断，不静默退回旧读取。未知或越权项目、工单与其他范围沿用原有鉴权和隔离，不返回正文或命中。`GET /api/logs/event?project=&issue=&id=` 按事件标识定位原文，只解压所需来源或分段并返回完整事件、原文位置与去重附件；缺失或越权为 404，损坏为带脱敏范围的 500。对 `kind=journal` 的摘要事件，详情额外返回只读 `journal` 投影：按 `JournalSummary.Kind` 区分 CLI 启动与共享证据生产者（lifecycle/message/tool/check/scene），保留派工/运行实例/序号等关联、起止时间、结果、原因与逐字 `gaps`；`files` 沿用摘要的文件列表，每个条目给出摘要 `digest`、大小和原件状态（`online` 仅在日志索引已有该摘要的原件事件且清单与分段可读时成立，缺失为 `missing`，损坏为 `corrupt`），仅 `online` 时给出经过校验的下载链接。列表行与现有精简展示不变；中断按结构化 `outcome=interrupted` 与 `gaps` 识别，不从文案推断。
 
@@ -95,7 +95,7 @@ Server 启动时不会自动回填历史。用控制台管理员凭据访问 `GE
 
 索引模式下的 `GET /api/logs/export` 与同条件查询使用相同筛选、排序和快照范围，按同序输出完整事件的 NDJSON，并在响应头给出 `X-ClickVibe-Logs-Mode`、快照、覆盖时间、完整性、未完成计数与下一页游标。`GET /api/logs/export/manifest` 返回覆盖范围、完整性、同批事件清单与按摘要去重的原件引用；`GET /api/logs/export/bundle` 以 gzip tar 返回逐字节一致的 `logs.ndjson`、`manifest.json` 和每个摘要一份的 `originals/<digest>`。
 
-单工单复盘按角色累计同一会话、同一成员配对的模型调用耗时。并行成员的耗时会相加，不能当作工单总用时。队列 drift 取决策记录中的当前连续次数。缺少可核实的记录时显示「未知」。
+单工单复盘按角色累计同一会话、同一成员配对的模型调用耗时。并行成员的耗时会相加，不能当作工单总用时。协作视图另返回已记录的人工批准凭据（当前链 `delivery.approval` 与保留的历史 `delivery.approvals`，不含受保护差异字节）、排队候选记录 `lane`（含其审批链）及当前持久化等待事实 `wait`（起算、计划重试、有界原因和各类型标记；计划时间不是结束时间，历史等待的结束只以后续已记录事件为准）。队列 drift 取决策记录中的当前连续次数。缺少可核实的记录时显示「未知」。`GET /api/usage` 的逐请求明细在 `record_channel/record_conversation/record_key/record_kind/record_time` 与 `fact.file/line` 之外，给出归档事实证实的 `record_event_id`（团队 journal 摘要事件）、`record_digest`、`record_rel` 与 `record_attempt`；缺失时留空，不猜。私有会话归档只对原会话语义属主开放，支持在既有 `GET /api/conversations/{id}/archive` 上以 `key` 精确筛选该会话内的记录，不跨会话查询。
 
 三个进程向标准错误输出 JSON 日志。可按响应头 `X-Request-ID` 对应的 `req_id` 查找 Server 请求及外部调用，按 `session` 关联 Team 归档或同一轮需求讨论的 Server 和 Intake 记录。
 

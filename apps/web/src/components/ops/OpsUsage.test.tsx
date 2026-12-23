@@ -845,3 +845,109 @@ describe('OpsUsage cross-entry locate and failure/cancel paths', () => {
     }
   })
 })
+
+describe('OpsUsage shared-project switch', () => {
+  it('clears old results, drill-down, locate banner and inherited filters without re-querying', async () => {
+    const fetchFn = vi.fn(async (path: string) => {
+      if (path.startsWith('/api/usage?')) return jsonResponse(reportWith())
+      throw new Error('unexpected fetch: ' + path)
+    })
+    vi.stubGlobal('fetch', fetchFn)
+    const props = baseProps()
+    const view = render(
+      <OpsUsage
+        {...props}
+        initialLocate={{ project: 'demo', issue: '42', agent: 'w1' } as unknown as Parameters<
+          typeof OpsUsage
+        >[0]['initialLocate']}
+      />,
+    )
+    await screen.findByTestId('usage-report')
+    expect(screen.getByTestId('usage-locate-banner')).toBeInTheDocument()
+    expect(screen.getByLabelText('用量工单号筛选')).toHaveValue('42')
+    // open an aggregate drill-down (an expanded selection)
+    const row = screen.getAllByTestId('usage-row')[0]
+    await userEvent.click(within(row).getByRole('button', { name: '下钻明细' }))
+    expect(screen.getByTestId('usage-details-summary')).toHaveTextContent('已按聚合下钻')
+    expect(fetchFn).toHaveBeenCalledTimes(1)
+
+    view.rerender(<OpsUsage {...props} project="other" />)
+    await waitFor(() => {
+      expect(screen.queryByTestId('usage-report')).not.toBeInTheDocument()
+    })
+    expect(screen.queryByTestId('usage-locate-banner')).not.toBeInTheDocument()
+    expect(screen.getByLabelText('用量工单号筛选')).toHaveValue('')
+    expect(screen.getByLabelText('用量成员筛选')).toHaveValue('')
+    expect(screen.queryByTestId('usage-details-summary')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('usage-error')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('usage-status')).not.toBeInTheDocument()
+    // no automatic re-query after the switch — the next search is user-initiated
+    expect(fetchFn).toHaveBeenCalledTimes(1)
+
+    await userEvent.click(screen.getByRole('button', { name: '查询用量' }))
+    expect(await screen.findByTestId('usage-report')).toBeInTheDocument()
+    const q = new URL(fetchFn.mock.calls[1][0] as string, 'http://x').searchParams
+    expect(q.get('project')).toBe('other')
+    expect(q.get('issue')).toBeNull()
+  })
+
+  it('aborts an in-flight query when the shared project switches', async () => {
+    const signals: AbortSignal[] = []
+    const fetchFn = vi.fn((_path: string, init?: RequestInit) => {
+      signals.push(init?.signal as AbortSignal)
+      return new Promise<Response>(() => {})
+    })
+    vi.stubGlobal('fetch', fetchFn)
+    const props = baseProps()
+    const view = render(<OpsUsage {...props} />)
+    await screen.findByTestId('usage-loading')
+    view.rerender(<OpsUsage {...props} project="other" />)
+    expect(signals[0].aborted).toBe(true)
+    expect(screen.queryByTestId('usage-loading')).not.toBeInTheDocument()
+    expect(fetchFn).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the report and locate banner when a locate moves the shared project to its own target', async () => {
+    const fetchFn = vi.fn(async (path: string) => {
+      if (path.startsWith('/api/usage?')) return jsonResponse(reportWith())
+      throw new Error('unexpected fetch: ' + path)
+    })
+    vi.stubGlobal('fetch', fetchFn)
+    const props = baseProps()
+    const view = render(
+      <OpsUsage
+        {...props}
+        initialLocate={{ project: 'other', issue: '42' } as unknown as Parameters<
+          typeof OpsUsage
+        >[0]['initialLocate']}
+      />,
+    )
+    await screen.findByTestId('usage-report')
+    expect(props.onProjectChange).toHaveBeenCalledWith('other')
+    view.rerender(<OpsUsage {...props} project="other" />)
+    expect(screen.getByTestId('usage-report')).toBeInTheDocument()
+    expect(screen.getByTestId('usage-locate-banner')).toBeInTheDocument()
+    expect(fetchFn).toHaveBeenCalledTimes(1)
+  })
+
+  it('labels the report with the actual queried scope even after filters are edited', async () => {
+    const fetchFn = vi.fn(async (path: string) => {
+      if (path.startsWith('/api/usage?')) return jsonResponse(reportWith())
+      throw new Error('unexpected fetch: ' + path)
+    })
+    vi.stubGlobal('fetch', fetchFn)
+    const user = userEvent.setup()
+    render(<OpsUsage {...baseProps()} />)
+    await screen.findByTestId('usage-report')
+    const scope = () => screen.getByTestId('usage-report-scope')
+    expect(scope()).toHaveTextContent('项目 demo')
+    expect(scope()).not.toHaveTextContent('工单')
+
+    // editing a filter must not silently rewrite the scope of the shown report
+    await user.type(screen.getByLabelText('用量工单号筛选'), '42')
+    expect(scope()).not.toHaveTextContent('工单')
+
+    await user.click(screen.getByRole('button', { name: '查询用量' }))
+    expect(await screen.findByTestId('usage-report-scope')).toHaveTextContent('工单 42')
+  })
+})

@@ -32,12 +32,26 @@ func (r cardResult) card() map[string]any {
 	}
 }
 
-func cardPRLink(s string) string {
-	u, err := url.Parse(s)
-	if err != nil || protocol.Diagnostic(s) != s || u.Hostname() == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") || strings.ContainsAny(s, "[]()<> \t\r\n") {
+// The host supplies a canonical PR URL. Reject parameters, fragments and
+// credentials while preserving the exact destination for accepted links.
+func cardPRLink(raw string, secrets []string) string {
+	if protocol.SafeLink(raw) == "" {
 		return ""
 	}
-	return s
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil {
+		return ""
+	}
+	decoded, err := url.PathUnescape(raw)
+	if err != nil || protocol.SafeLink(decoded) == "" || strings.ContainsAny(decoded, "?#") || protocol.Diagnostic(decoded) != decoded {
+		return ""
+	}
+	for _, secret := range secrets {
+		if secret != "" && (strings.Contains(raw, secret) || strings.Contains(decoded, secret)) {
+			return ""
+		}
+	}
+	return raw
 }
 
 func processingCard(b cardBind) map[string]any {
@@ -67,7 +81,7 @@ func (h *feishuHub) approvalResult(b cardBind, it protocol.Item, actErr, readErr
 	r := cardResult{color: "orange"}
 	same := readErr == nil && b.Head != "" && it.PR.Head == b.Head
 	if same {
-		r.link = cardPRLink(it.PR.URL)
+		r.link = cardPRLink(it.PR.URL, h.cardDisplaySecrets())
 	}
 	switch {
 	case same && it.PR.Merged:
