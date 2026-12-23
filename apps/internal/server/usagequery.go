@@ -129,9 +129,12 @@ func (s *Server) collectTeamUsage(ctx context.Context) ([]usageEntry, []p.LogGap
 		gaps = append(gaps, p.LogGap{Scope: "journal", Reason: Safe(err)})
 		return out, gaps
 	}
-	// Each project issue's events go through the same per-issue reader the
-	// issue list uses (#832), grouped by the event's own archived scope so
-	// cross-project issues with the same number stay separate.
+	// Each project issue's events go through the same underlying per-issue
+	// reader the issue list uses (#832), grouped by the event's own archived
+	// scope so cross-project issues with the same number stay separate. The
+	// entries stay undeduplicated here: the aggregate query filters first
+	// and deduplicates once across both sources, so a request re-reported
+	// by another launch keeps the record its filter selects.
 	type scopeKey struct{ project, issue string }
 	groups := map[scopeKey][]p.Event{}
 	order := []scopeKey{}
@@ -147,7 +150,7 @@ func (s *Server) collectTeamUsage(ctx context.Context) ([]usageEntry, []p.LogGap
 		groups[k] = append(groups[k], e)
 	}
 	for _, k := range order {
-		entries, _, g := s.teamUsageFromEvents(ctx, groups[k], k.project, k.issue)
+		entries, _, g := s.readTeamLaunches(ctx, groups[k], k.project, k.issue)
 		out = append(out, entries...)
 		gaps = append(gaps, g...)
 	}
@@ -343,7 +346,9 @@ func filterUsage(in []usageEntry, q p.UsageQuery) []usageEntry {
 		if q.Issue != "" && e.Issue != q.Issue {
 			continue
 		}
-		if q.Session != "" && e.RecordKey != q.Session {
+		// A session names a Team launch; an Intake record key that happens
+		// to equal it is a different namespace and must not match.
+		if q.Session != "" && (e.RecordChannel != "team" || e.RecordKey != q.Session) {
 			continue
 		}
 		if q.Channel != "" && e.Channel != q.Channel {

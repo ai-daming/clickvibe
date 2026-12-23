@@ -6,8 +6,9 @@ package server
 // archive for every row. These helpers let a caller batch-fetch journal
 // events once, hand each issue its already-filtered []p.Event slice, and
 // get back deduplicated entries, deduplicated launch summaries and bounded
-// gaps — the same facts and provenance collectTeamUsage serves, with no
-// archive access inside the helpers. From the same entries, buildUsageReport
+// gaps — the same facts and provenance collectTeamUsage serves, without
+// scanning the logs (the helpers do read the cited originals). From the
+// same entries, buildUsageReport
 // assembles the drillable issue UsageReport and usageSummaryFor folds any
 // subset into one compact UsageSummary.
 
@@ -22,19 +23,30 @@ import (
 )
 
 // teamUsageFromEvents reads one project issue's usage from the journal
-// summary events the caller already fetched — it never scans the archive
-// itself. Events belonging to another project, issue or with no summary
-// body are skipped, so cross-project issues with the same number stay
-// separate. It returns the issue's deduplicated usage entries (one request
-// never counts twice; a retransmitted launch collapses to one record), the
-// deduplicated launch summaries (newest per launch identity) for callers
-// that accumulate member time, and the bounded gaps of originals that
-// could not be read — a partial read never poses as a complete zero.
+// summary events the caller already fetched — it does not scan the logs,
+// though it reads the originals the summaries cite. Events belonging to
+// another project, issue or with no summary body are skipped, so
+// cross-project issues with the same number stay separate. It returns the
+// issue's deduplicated usage entries (one request never counts twice; a
+// retransmitted launch collapses to one record), the deduplicated launch
+// summaries (newest per launch identity) for callers that accumulate
+// member time, and the bounded gaps of originals that could not be read —
+// a partial read never poses as a complete zero.
 func (s *Server) teamUsageFromEvents(ctx context.Context, events []p.Event, project, issue string) ([]usageEntry, []launchRef, []p.LogGap) {
+	entries, launches, gaps := s.readTeamLaunches(ctx, events, project, issue)
+	return dedupeUsage(entries), launches, gaps
+}
+
+// readTeamLaunches is the shared underlying read behind teamUsageFromEvents
+// and collectTeamUsage: same isolation, launch dedup (newest summary per
+// launch identity wins, so a retransmission never doubles a missing count)
+// and bounded gaps — but the entries stay undeduplicated, so the aggregate
+// query can filter first and dedupe once across both sources.
+func (s *Server) readTeamLaunches(ctx context.Context, events []p.Event, project, issue string) ([]usageEntry, []launchRef, []p.LogGap) {
 	var out []usageEntry
-	var launches []*launchRef
+	var kept []launchRef
 	var gaps []p.LogGap
-	byID := map[string]*launchRef{}
+	at := map[string]int{}
 	for i := range events {
 		e := events[i]
 		// Isolation: only this exact project issue's journal summaries
@@ -47,6 +59,12 @@ func (s *Server) teamUsageFromEvents(ctx context.Context, events []p.Event, proj
 			gaps = append(gaps, p.LogGap{Scope: "journal:" + e.ID, Reason: "unparseable journal summary"})
 			continue
 		}
+		// Producer spools (lifecycle, message, tool, check, scene) are not
+		// CLI launches: they never carry a usage or evidence original and
+		// must not pollute the member-time accumulator.
+		if sum.Kind != "" {
+			continue
+		}
 		digest, evidence := "", ""
 		for _, f := range sum.Files {
 			if f.Rel == p.JournalUsageName && f.Digest != "" {
@@ -56,46 +74,35 @@ func (s *Server) teamUsageFromEvents(ctx context.Context, events []p.Event, proj
 				evidence = f.Digest
 			}
 		}
-		id := launchIdentity(sum)
 		ref := launchRef{digest: digest, evidence: evidence, eventID: e.ID, sum: sum, project: project, issue: issue}
-		if _, seen := byID[id]; !seen {
-			// One launch, one record: the newest summary per launch
-			// identity wins, so a retransmission never doubles a missing
-			// count. Facts themselves still go through usage.Merge.
-			byID[id] = &ref
-			launches = append(launches, &ref)
+		id := launchIdentity(sum)
+		if at, seen := at[id]; seen {
+			kept[at] = ref
 			continue
 		}
-		*byID[id] = ref
+		at[id] = len(kept)
+		kept = append(kept, ref)
 	}
-	var kept []launchRef
-	for _, l := range launches {
-		kept = append(kept, *l)
+	for _, l := range kept {
 		if err := ctx.Err(); err != nil {
-			return dedupeUsage(out), kept, gaps
+			return out, kept, gaps
 		}
 		if l.digest == "" {
 			// A launch archived before the usage pass cites only its
 			// evidence.json: recover its facts from that original instead
-			// of silently dropping the launch's missing reports. Producer
-			// spools (lifecycle, message, tool, check, scene) are not CLI
-			// launches and never carry either file; they stay out without
-			// a gap.
-			if l.sum.Kind != "" {
-				continue
-			}
+			// of silently dropping the launch's missing reports.
 			if l.evidence == "" {
 				gaps = append(gaps, p.LogGap{Scope: "journal:" + launchIdentity(l.sum),
 					Reason: "launch cites no usage record and no evidence; its request count is unprovable",
 					From:   l.sum.StartedAt, To: l.sum.EndedAt})
 				continue
 			}
-			s.readLaunchUsage(ctx, *l, &out, &gaps, l.evidence, legacyJournalUsage, legacyEvidenceName)
+			s.readLaunchUsage(ctx, l, &out, &gaps, l.evidence, legacyJournalUsage, legacyEvidenceName)
 			continue
 		}
-		s.readLaunchUsage(ctx, *l, &out, &gaps, l.digest, decodeJournalUsage, p.JournalUsageName)
+		s.readLaunchUsage(ctx, l, &out, &gaps, l.digest, decodeJournalUsage, p.JournalUsageName)
 	}
-	return dedupeUsage(out), kept, gaps
+	return out, kept, gaps
 }
 
 // launchIdentity is a launch's stable identity: the same launch observed or

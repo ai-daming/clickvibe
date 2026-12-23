@@ -329,3 +329,117 @@ func TestUsageQuerySessionFilter(t *testing.T) {
 		t.Fatalf("unknown session must answer empty, got %+v", none)
 	}
 }
+
+// A request re-reported by another launch after a resume (same usage.Key in
+// two launches) must survive the /api/usage filter: the query filters
+// first and deduplicates once, so filtering by the second launch's session
+// still serves the request under that launch's context — per-issue dedup
+// before the filter would collapse it into the first launch and the
+// filtered read would lose it.
+func TestUsageQueryFiltersBeforeDedupe(t *testing.T) {
+	t.Parallel()
+	s, f, _, _ := setup(t, false)
+	j, _ := finishIssue(t, s, f)
+	fact := factPtr()
+	fact.NativeSessionID = "cli-sess-resume"
+	fact.RequestID = "req-resume-1"
+	body, err := json.Marshal(p.JournalUsage{Facts: []usage.Fact{fact}, Counts: p.JournalUsageCounts{Requests: 1, Reported: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256(body))
+	adir := s.artifactDir("demo", j.Issue.ID)
+	if err := os.MkdirAll(adir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(adir, digest), body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	summary := func(session string, launch int) string {
+		b, _ := json.Marshal(p.JournalSummary{
+			Version: 1, Session: session, Member: "w1", Role: "worker",
+			Launch: launch, Attempt: launch, Instance: "inst-" + session, CLI: "codex", Model: "gpt-x",
+			StartedAt: "2026-03-01T02:00:00Z", EndedAt: "2026-03-01T02:01:00Z",
+			Files: []p.JournalEntry{{Rel: p.JournalUsageName, Digest: digest, Size: int64(len(body))}},
+		})
+		return string(b)
+	}
+	for i, sess := range []string{"team-sess-resume-1", "team-sess-resume-2"} {
+		e := p.Event{ID: fmt.Sprintf("journal-resume-%d", i), Agent: "w1", Role: "worker", Kind: p.JournalKind, Text: summary(sess, i+1)}
+		if err := s.Log(t.Context(), j.Claim, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := t.Context()
+	all, err := s.UsageQuery(ctx, p.UsageQuery{Project: "demo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all.Details) != 1 {
+		t.Fatalf("unfiltered query must dedupe the re-report to one request, got %d", len(all.Details))
+	}
+	second, err := s.UsageQuery(ctx, p.UsageQuery{Project: "demo", Session: "team-sess-resume-2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second.Details) != 1 || second.Details[0].RecordKey != "team-sess-resume-2" {
+		t.Fatalf("second launch's session must still serve the re-reported request: %+v", second.Details)
+	}
+	first, err := s.UsageQuery(ctx, p.UsageQuery{Project: "demo", Session: "team-sess-resume-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Details) != 1 || first.Details[0].RecordKey != "team-sess-resume-1" {
+		t.Fatalf("first launch's session must still serve its record: %+v", first.Details)
+	}
+}
+
+// The session filter names a Team launch: an Intake record whose key
+// happens to equal the session must not match it.
+func TestUsageQuerySessionDoesNotMatchIntakeKey(t *testing.T) {
+	t.Parallel()
+	s := intakeEnvFor(t)
+	ctx := t.Context()
+	f := factPtr()
+	f.NativeSessionID = "intake-cli-sess"
+	f.RequestID = "req-intake-1"
+	if err := s.ArchiveIntake(ctx, intakeCallRecord(intakeScope("conv-sess"), "team-sess-collision", "discussion", []usage.Fact{f}, 0, "2026-03-01T10:00:00Z")); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := s.UsageQuery(ctx, p.UsageQuery{Session: "team-sess-collision"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Details) != 0 || len(rep.Rows) != 0 {
+		t.Fatalf("session must not match an Intake record key: %+v", rep)
+	}
+	if _, err := s.UsageQuery(ctx, p.UsageQuery{Conversation: "conv-sess"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A producer spool summary (Kind set: lifecycle, message, tool, …) is not
+// a CLI launch: it never enters the launch summaries the member-time
+// accumulator reads, and never produces a gap.
+func TestTeamUsageFromEventsSkipsProducerSpools(t *testing.T) {
+	t.Parallel()
+	s, f, _, _ := setup(t, false)
+	j, _ := finishIssue(t, s, f)
+	b, _ := json.Marshal(p.JournalSummary{
+		Version: 1, Session: "team-sess-spool", Member: "w1", Role: "worker",
+		Launch: 1, Attempt: 1, Instance: "inst-1", Kind: "tool",
+		StartedAt: "2026-03-01T02:00:00Z", EndedAt: "2026-03-01T02:01:00Z",
+	})
+	e := p.Event{ID: "journal-spool", Agent: "w1", Role: "worker", Kind: p.JournalKind, Text: string(b)}
+	if err := s.Log(t.Context(), j.Claim, e); err != nil {
+		t.Fatal(err)
+	}
+	es, err := s.LogsQuery(t.Context(), p.LogQuery{Project: "demo", Issue: j.Issue.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, launches, gaps := s.teamUsageFromEvents(t.Context(), es, "demo", j.Issue.ID)
+	if len(entries) != 0 || len(launches) != 0 || len(gaps) != 0 {
+		t.Fatalf("producer spool must stay out entirely: %d/%d/%d", len(entries), len(launches), len(gaps))
+	}
+}
