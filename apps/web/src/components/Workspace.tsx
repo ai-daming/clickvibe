@@ -17,6 +17,7 @@ import type { FocusIssue, OpsLocateTarget } from './ops/contracts'
 import type { LogLocate, UsageLocate } from './ops/locate'
 import Canvas from './Canvas'
 import ChatPane from './ChatPane'
+import { createBodyDecisionStore, type BodyDecisionStore } from './bodyDecisionStore'
 import type { DetailReadSignal } from './chatIssueState'
 import ConversationList from './ConversationList'
 import StartPage from './StartPage'
@@ -70,6 +71,10 @@ export default function Workspace(props: WorkspaceProps) {
   const state = useProjectScope(props.focusIssue)
   // Preserve which project page was open, never its project-specific data.
   const [page, setPage] = useState<Page>('desk')
+  // Body-decision recovery lives for this Workspace lifetime, keyed by
+  // project + issue, so switching tickets or projects keeps an unknown
+  // write scoped to its ticket without browser persistence.
+  const [bodyDecisionStore] = useState(createBodyDecisionStore)
   const scope = {
     ...state,
     select: (project: string) => {
@@ -102,19 +107,20 @@ export default function Workspace(props: WorkspaceProps) {
     )
   // Changing project disposes the entire old selection including write intents,
   // file previews and in-flight callbacks before rendering the new project.
-  return <ProjectDesk key={scope.project} scope={scope} page={page} setPage={setPage} {...props} />
+  return <ProjectDesk key={scope.project} scope={scope} page={page} setPage={setPage} bodyDecisionStore={bodyDecisionStore} {...props} />
 }
 
 function ProjectDesk({
   page,
   setPage,
   scope,
+  bodyDecisionStore,
   focusIssue,
   onFocusConsumed,
   onLocate,
   active = true,
   onNavigate,
-}: WorkspaceProps & { scope: ProjectScope; page: Page; setPage: (page: Page) => void }) {
+}: WorkspaceProps & { scope: ProjectScope; page: Page; setPage: (page: Page) => void; bodyDecisionStore: BodyDecisionStore }) {
   const { project: current, directory } = scope
   const modelEnabled = directory?.model_enabled !== false
   const roundTimeoutMs = directory?.round_timeout_ms
@@ -738,6 +744,7 @@ function ProjectDesk({
                   key={selectedId}
                   conv={conv}
                   item={selectedTurn}
+                  bodyDecisionStore={bodyDecisionStore}
                   issueMessages={
                     issueDiscussion &&
                     issueDiscussion.convId === conv.id &&

@@ -9,6 +9,7 @@ import ApproveButton, { type ApprovalProps } from './ApproveButton'
 import ChatHeader from './ChatHeader'
 import ChatTimeline from './ChatTimeline'
 import { scopedChatItem, type DetailReadTracker } from './chatIssueState'
+import { createBodyDecisionStore, type BodyDecisionStore } from './bodyDecisionStore'
 import { useBodyDecision } from './useBodyDecision'
 import type { OpsLocateTarget } from './ops/contracts'
 
@@ -30,9 +31,11 @@ interface Props extends ApprovalProps {
   modelEnabled: boolean
   roundTimeoutMs?: number
   detailRead?: DetailReadTracker
+  bodyDecisionStore?: BodyDecisionStore
 }
 
 export default function ChatPane(props: Props) {
+  const [localBodyDecisions] = useState(createBodyDecisionStore)
   const { conv, item } = props
   const issue = conv.issue_id ?? ''
   // An external issue can acquire a conversation ID after its first
@@ -43,7 +46,14 @@ export default function ChatPane(props: Props) {
     const changed = selection.source !== source || !!selection.issue
     setSelection({ source, issue, revision: selection.revision + Number(changed) })
   }
-  return <ConversationPane key={selection.revision} {...props} item={scopedChatItem(conv, item)} />
+  return (
+    <ConversationPane
+      key={selection.revision}
+      {...props}
+      item={scopedChatItem(conv, item)}
+      bodyDecisionStore={props.bodyDecisionStore ?? localBodyDecisions}
+    />
+  )
 }
 
 const ACTION_LABELS: Record<string, string> = {
@@ -55,7 +65,7 @@ const ACTION_LABELS: Record<string, string> = {
   reject_body: '拒绝正文修改',
 }
 
-function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeoutMs, onLocate, detailRead, ...approval }: Props) {
+function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeoutMs, onLocate, detailRead, bodyDecisionStore, ...approval }: Props) {
   const { actionBusy, onActionBusyChange, onConflict, onRefresh } = approval
   const [text, setText] = useState('')
   const [atts, setAtts] = useState<AttachmentSet>({ files: [], refs: [] })
@@ -343,6 +353,12 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
 
   const bodyDecision = useBodyDecision({
     item,
+    scope: item
+      ? { project: item.project, issue: item.issue.id }
+      : conv.issue_id
+        ? { project: conv.project, issue: conv.issue_id }
+        : null,
+    store: bodyDecisionStore!,
     actionBusy,
     onActionBusyChange,
     onRefresh,

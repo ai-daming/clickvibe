@@ -1,146 +1,188 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useSyncExternalStore } from 'react'
 import { ApiError, apiPost } from '../api/client'
 import type { Item } from '../api/types'
 import { newClientRef } from '../lib/attachments'
 import { outcomeUnknown } from '../lib/writeintent'
 import type { BodyDecisionView } from './ChatIssueBody'
+import {
+  addToken,
+  EMPTY_BODY_DECISION,
+  type BodyDecisionStore,
+  type PendingBodyState,
+} from './bodyDecisionStore'
 import { proposalToken, type DetailReadTracker } from './chatIssueState'
+
+const STALE_MESSAGE = '提案已更新或已失效，请重新核对当前提案后再决定。'
+const STALE_CONFLICT_MESSAGE = '该提案是已被服务端判为过期的旧版本，不能通过确认解锁。请重新读取工单并核对当前提案。'
 
 interface Options {
   item?: Item
+  scope: { project: string; issue: string } | null
+  store: BodyDecisionStore
   actionBusy: boolean
   onActionBusyChange: (busy: boolean) => void
   onRefresh: () => void
   detailRead?: DetailReadTracker
 }
 
-interface PendingBodyState {
-  accept: boolean
-  requestId: string
-  token: string
-  /** Latest detail-read sequence already started when the write failed. */
-  baselineSeq: number
-  /** A successful read of this ticket's detail started after baselineSeq. */
-  refreshed: boolean
-}
-
 // Owns the explicit body-proposal decision: binding to the current proposal
 // id, never replaying a decision on a replacement, and keeping the original
-// request identity visible when the write outcome is unknown. A stale 409
-// token stays locked for the life of the view, and an unknown outcome stays
-// locked until this ticket's detail has actually been reread successfully
-// after the write and the user confirms they checked it.
-export function useBodyDecision({ item, actionBusy, onActionBusyChange, onRefresh, detailRead }: Options): BodyDecisionView {
-  const [bodyBusy, setBodyBusy] = useState(false)
-  const [bodyError, setBodyError] = useState<string | null>(null)
-  const [bodyNotice, setBodyNotice] = useState<string | null>(null)
-  const [bodySettled, setBodySettled] = useState<string | null>(null)
-  const [bodyNeedsReview, setBodyNeedsReview] = useState<string | null>(null)
-  const [pendingBody, setPendingBody] = useState<PendingBodyState | null>(null)
-  const [, setBlockVersion] = useState(0)
-  const bodySending = useRef(false)
+// request identity visible when the write outcome is unknown. The protective
+// state lives in a per-project+issue store for the Workspace lifetime, so
+// switching away and back cannot drop an unconfirmed write or a refused
+// proposal token. A stale 409 token stays locked for that lifetime, and an
+// unknown outcome stays locked until this ticket's detail has actually been
+// reread successfully after the write and the user confirms they checked it.
+export function useBodyDecision({
+  item,
+  scope,
+  store,
+  actionBusy,
+  onActionBusyChange,
+  onRefresh,
+  detailRead,
+}: Options): BodyDecisionView {
+  const project = scope?.project ?? null
+  const issue = scope?.issue ?? null
+  const snapshot = useSyncExternalStore(
+    store.subscribe,
+    () => project && issue ? store.snapshot(project, issue) : EMPTY_BODY_DECISION,
+  )
   const currentProposalToken = proposalToken(item?.proposal)
-  const previousProposalToken = useRef(currentProposalToken)
-  const pendingBodyRef = useRef(pendingBody)
-  pendingBodyRef.current = pendingBody
-  const settledBodyRef = useRef(bodySettled)
-  settledBodyRef.current = bodySettled
-  // Tokens learned to be old in this view (replaced while open or refused
-  // with 409). They can never be decided again, even if a stale snapshot or
-  // a later reread shows the same token.
-  const supersededTokens = useRef<Set<string>>(new Set())
-  const conflictTokens = useRef<Set<string>>(new Set())
-  const markSuperseded = (token: string) => {
-    if (!token) return
-    supersededTokens.current.add(token)
-    setBlockVersion((v) => v + 1)
-  }
+  const currentProposalTokenRef = useRef(currentProposalToken)
+  currentProposalTokenRef.current = currentProposalToken
 
   useEffect(() => {
-    const previous = previousProposalToken.current
-    previousProposalToken.current = currentProposalToken
-    if (!previous || previous === currentProposalToken) return
-    markSuperseded(previous)
-    // An unknown write keeps ownership of the page state until its
-    // successful reread and explicit acknowledgement complete.
-    if (pendingBodyRef.current) return
-    if (settledBodyRef.current === previous) return
-    // A 409 already told the user this proposal was refused; once a fresh
-    // proposal is shown it can be decided on its own identity.
-    if (conflictTokens.current.has(previous)) return
-    // A stale poll or late reread brought back a token already known to be
-    // old. Never present an acknowledgement path for an older version.
-    if (currentProposalToken && supersededTokens.current.has(currentProposalToken)) {
-      setBodyNeedsReview(null)
-      setBodyError(conflictTokens.current.has(currentProposalToken)
-        ? '该提案是已被服务端判为过期的旧版本，不能通过确认解锁。请重新读取工单并核对当前提案。'
-        : '提案已更新或已失效，请重新核对当前提案后再决定。')
-      setBodyNotice(null)
-      return
-    }
-    // A background poll replaced the proposal while the page stayed open.
-    // Do not carry a decision to the replacement; show what is now open.
-    setBodyNeedsReview(currentProposalToken || null)
-    setBodyError(currentProposalToken
-      ? '提案已更新，请重新核对当前提案内容后再决定。'
-      : '当前提案已失效或被处理，请核对最新正文与提案。')
-    setBodyNotice(null)
-  }, [currentProposalToken])
+    if (!project || !issue) return
+    store.update(project, issue, (previous) => {
+      if (!previous.observed) {
+        return { ...previous, observed: true, seenToken: currentProposalToken }
+      }
+      const oldToken = previous.seenToken
+      if (oldToken === currentProposalToken) return previous
+      const next = {
+        ...previous,
+        seenToken: currentProposalToken,
+        superseded: addToken(previous.superseded, oldToken),
+      }
+      // Legacy/initial empty snapshots never establish an old proposal.
+      if (!oldToken) return next
+      // An unknown write keeps ownership of the page state until its
+      // successful reread and explicit acknowledgement complete.
+      if (previous.pending) return next
+      if (previous.settled === oldToken) return next
+      // A 409 already told the user this proposal was refused; once a fresh
+      // proposal is shown it can be decided on its own identity.
+      if (previous.conflicts.includes(oldToken)) return next
+      // A stale poll or late reread brought back a token already known to be
+      // old. Never present an acknowledgement path for an older version.
+      if (currentProposalToken && next.superseded.includes(currentProposalToken)) {
+        return {
+          ...next,
+          needsReview: null,
+          error: previous.conflicts.includes(currentProposalToken)
+            ? STALE_CONFLICT_MESSAGE
+            : STALE_MESSAGE,
+          notice: null,
+        }
+      }
+      // A background poll replaced the proposal while the page stayed open.
+      // Do not carry a decision to the replacement; show what is now open.
+      return {
+        ...next,
+        needsReview: currentProposalToken || null,
+        error: currentProposalToken
+          ? '提案已更新，请重新核对当前提案内容后再决定。'
+          : '当前提案已失效或被处理，请核对最新正文与提案。',
+        notice: null,
+      }
+    })
+  }, [project, issue, currentProposalToken, store])
 
   const lastDetailRead = detailRead?.last
   useEffect(() => {
-    const pending = pendingBodyRef.current
-    if (!pending || pending.refreshed || !item || !lastDetailRead) return
-    if (lastDetailRead.project !== item.project || lastDetailRead.issue !== item.issue.id) return
-    if (lastDetailRead.seq <= pending.baselineSeq) return
-    const next = { ...pending, refreshed: true }
-    pendingBodyRef.current = next
-    setPendingBody(next)
-  }, [lastDetailRead, item?.project, item?.issue.id, pendingBody])
+    if (!project || !issue || !lastDetailRead) return
+    if (lastDetailRead.project !== project || lastDetailRead.issue !== issue) return
+    store.update(project, issue, (previous) => {
+      const pending = previous.pending
+      if (!pending || pending.refreshed || lastDetailRead.seq <= pending.baselineSeq) return previous
+      return { ...previous, pending: { ...pending, refreshed: true } }
+    })
+  }, [project, issue, lastDetailRead, store])
+
+  // Share the workspace-wide action lock only while this component is mounted
+  // and its own request is in flight. Switching away releases the other
+  // ticket; returning while the request is still pending reacquires it.
+  const busy = snapshot.busy
+  const onBusyChangeRef = useRef(onActionBusyChange)
+  onBusyChangeRef.current = onActionBusyChange
+  useEffect(() => {
+    if (!busy) return
+    onBusyChangeRef.current(true)
+    return () => { onBusyChangeRef.current(false) }
+  }, [busy])
 
   const decideBody = async (accept: boolean) => {
-    if (!item?.proposal || bodySending.current || actionBusy || pendingBodyRef.current || bodyBusy) return
+    if (!project || !issue || !item?.proposal || actionBusy) return
+    const before = store.snapshot(project, issue)
+    if (before.busy || before.pending) return
     const token = proposalToken(item.proposal)
     const label = accept ? '采纳修改' : '拒绝修改'
-    setBodyNotice(null)
     if (!token) {
-      setBodyError('当前提案缺少版本标识，无法确认决定对象。请刷新工单后再核对。')
+      store.update(project, issue, (previous) => ({
+        ...previous,
+        notice: null,
+        error: '当前提案缺少版本标识，无法确认决定对象。请刷新工单后再核对。',
+      }))
       return
     }
-    if (settledBodyRef.current === token) return
-    if (supersededTokens.current.has(token)) {
-      setBodyError(conflictTokens.current.has(token)
-        ? '该提案是已被服务端判为过期的旧版本，不能通过确认解锁。请重新读取工单并核对当前提案。'
-        : '提案已更新或已失效，请重新核对当前提案后再决定。')
+    if (before.settled === token) {
+      store.update(project, issue, (previous) => previous.notice ? { ...previous, notice: null } : previous)
       return
     }
-    if (bodyNeedsReview === token) {
-      setBodyError('提案已更新或已失效，请重新核对当前提案后再决定。')
+    if (before.superseded.includes(token)) {
+      store.update(project, issue, (previous) => ({
+        ...previous,
+        notice: null,
+        error: previous.conflicts.includes(token) ? STALE_CONFLICT_MESSAGE : STALE_MESSAGE,
+      }))
       return
     }
-    const project = item.project
-    const issueId = item.issue.id
+    if (before.needsReview === token) {
+      store.update(project, issue, (previous) => ({
+        ...previous,
+        notice: null,
+        error: '提案已更新或已失效，请重新核对当前提案后再决定。',
+      }))
+      return
+    }
+    const projectName = project
+    const issueId = issue
     const requestId = newClientRef()
-    bodySending.current = true
-    setBodyBusy(true)
-    setBodyError(null)
-    setBodyNeedsReview(null)
-    onActionBusyChange(true)
+    store.update(projectName, issueId, (previous) => ({
+      ...previous,
+      busy: true,
+      error: null,
+      needsReview: null,
+      notice: null,
+    }))
     try {
       await apiPost('/api/issues/body', {
-        project,
+        project: projectName,
         issue: issueId,
         accept,
         digest: token,
         request_id: requestId,
       })
-      pendingBodyRef.current = null
-      setPendingBody(null)
-      settledBodyRef.current = token
-      setBodySettled(token)
-      setBodyNotice(accept
-        ? '已采纳当前提案，正在更新工单正文与提案显示。'
-        : '已拒绝当前提案，工单正文保持不变。')
+      store.update(projectName, issueId, (previous) => ({
+        ...previous,
+        busy: false,
+        pending: null,
+        settled: token,
+        notice: accept
+          ? '已采纳当前提案，正在更新工单正文与提案显示。'
+          : '已拒绝当前提案，工单正文保持不变。',
+      }))
       onRefresh()
     } catch (err) {
       const status = err instanceof ApiError ? err.status : 0
@@ -149,10 +191,15 @@ export function useBodyDecision({ item, actionBusy, onActionBusyChange, onRefres
         // The proposal the user saw moved or was handled. This old token is
         // permanently refused and never becomes decidable through an
         // acknowledgement, even if a later read returns the same snapshot.
-        conflictTokens.current.add(token)
-        markSuperseded(token)
-        setBodyNeedsReview(null)
-        setBodyError(`${label}未提交到新提案：提案已更新、已处理或已失效。请重新读取工单，核对当前提案后再决定。`)
+        store.update(projectName, issueId, (previous) => ({
+          ...previous,
+          busy: false,
+          pending: null,
+          conflicts: addToken(previous.conflicts, token),
+          superseded: addToken(previous.superseded, token),
+          needsReview: null,
+          error: `${label}未提交到新提案：提案已更新、已处理或已失效。请重新读取工单，核对当前提案后再决定。`,
+        }))
         onRefresh()
       } else if (outcomeUnknown(err)) {
         // The write outcome is unknown. Keep the original request identity
@@ -165,72 +212,87 @@ export function useBodyDecision({ item, actionBusy, onActionBusyChange, onRefres
           baselineSeq: detailRead?.started() ?? 0,
           refreshed: false,
         }
-        pendingBodyRef.current = pending
-        setPendingBody(pending)
-        setBodyError(`${label}结果未确认：${cause}。请重新读取工单并核对当前正文与提案；确认成功重读前不会解除保护，也不会自动重复写入。`)
+        store.update(projectName, issueId, (previous) => ({
+          ...previous,
+          busy: false,
+          pending,
+          error: `${label}结果未确认：${cause}。请重新读取工单并核对当前正文与提案；确认成功重读前不会解除保护，也不会自动重复写入。`,
+        }))
         onRefresh()
       } else {
-        setBodyError(`${label}失败。${cause}`)
+        store.update(projectName, issueId, (previous) => ({
+          ...previous,
+          busy: false,
+          error: `${label}失败。${cause}`,
+        }))
       }
-    } finally {
-      bodySending.current = false
-      setBodyBusy(false)
-      onActionBusyChange(false)
     }
   }
 
   const acknowledgeBody = () => {
-    const pending = pendingBodyRef.current
-    if (pending) {
-      if (!pending.refreshed) return
-      pendingBodyRef.current = null
-      setPendingBody(null)
-      setBodyNeedsReview(null)
-      // Clearing the pending write must not expose an older token that was
-      // already superseded or refused while the write was unresolved.
-      const token = proposalToken(item?.proposal)
-      setBodyError(token && supersededTokens.current.has(token)
-        ? conflictTokens.current.has(token)
-          ? '该提案是已被服务端判为过期的旧版本，不能通过确认解锁。请重新读取工单并核对当前提案。'
-          : '提案已更新或已失效，请重新核对当前提案后再决定。'
-        : null)
-      setBodyNotice(null)
+    if (!project || !issue) return
+    const current = store.snapshot(project, issue)
+    if (current.pending) {
+      if (!current.pending.refreshed) return
+      const token = currentProposalTokenRef.current
+      store.update(project, issue, (previous) => ({
+        ...previous,
+        pending: null,
+        needsReview: null,
+        // Clearing the pending write must not expose an older token that was
+        // already superseded or refused while the write was unresolved.
+        error: token && previous.superseded.includes(token)
+          ? previous.conflicts.includes(token)
+            ? STALE_CONFLICT_MESSAGE
+            : STALE_MESSAGE
+          : null,
+        notice: null,
+      }))
       return
     }
-    if (!bodyNeedsReview || bodyNeedsReview !== currentProposalToken) return
-    setBodyNeedsReview(null)
-    setBodyError(null)
-    setBodyNotice(null)
+    if (!current.needsReview || current.needsReview !== currentProposalTokenRef.current) return
+    store.update(project, issue, (previous) => ({
+      ...previous,
+      needsReview: null,
+      error: null,
+      notice: null,
+    }))
   }
 
-  const waitingForReread = !!pendingBody && !pendingBody.refreshed
-  const currentSuperseded = !!currentProposalToken && supersededTokens.current.has(currentProposalToken)
-  const acknowledge = pendingBody
-    ? (pendingBody.refreshed ? 'ready' : 'waiting-read')
-    : !currentSuperseded && bodyNeedsReview && bodyNeedsReview === currentProposalToken ? 'ready' : null
-  const currentConflict = !!currentProposalToken && conflictTokens.current.has(currentProposalToken)
+  const waitingForReread = !!snapshot.pending && !snapshot.pending.refreshed
+  const currentSuperseded = !!currentProposalToken && snapshot.superseded.includes(currentProposalToken)
+  const currentConflict = !!currentProposalToken && snapshot.conflicts.includes(currentProposalToken)
+  const acknowledge = snapshot.pending
+    ? (snapshot.pending.refreshed ? 'ready' : 'waiting-read')
+    : !currentSuperseded && snapshot.needsReview && snapshot.needsReview === currentProposalToken
+      ? 'ready'
+      : null
   const blocked = !!currentProposalToken && (
-    bodyBusy ||
+    snapshot.busy ||
     actionBusy ||
-    !!pendingBody ||
-    bodySettled === currentProposalToken ||
+    !!snapshot.pending ||
+    snapshot.settled === currentProposalToken ||
     currentSuperseded ||
-    bodyNeedsReview === currentProposalToken
+    snapshot.needsReview === currentProposalToken
   )
 
   return {
-    busy: bodyBusy || actionBusy,
-    error: bodyError,
+    busy: snapshot.busy || actionBusy,
+    error: snapshot.error,
     // A success message names the proposal that was decided. Hide it once
     // the snapshot moves to a different proposal or clears it, so an old
     // adoption is never read as approval of a new undecided proposal.
-    notice: bodySettled && bodySettled === currentProposalToken ? bodyNotice : null,
-    settled: bodySettled,
+    notice: snapshot.settled && snapshot.settled === currentProposalToken ? snapshot.notice : null,
+    settled: snapshot.settled,
     decideBlocked: blocked,
     acknowledge,
     needsReread: waitingForReread || currentConflict,
-    pending: pendingBody
-      ? { accept: pendingBody.accept, requestId: pendingBody.requestId, refreshed: pendingBody.refreshed }
+    pending: snapshot.pending
+      ? {
+        accept: snapshot.pending.accept,
+        requestId: snapshot.pending.requestId,
+        refreshed: snapshot.pending.refreshed,
+      }
       : null,
     onDecide: (accept) => void decideBody(accept),
     onAcknowledge: acknowledgeBody,
