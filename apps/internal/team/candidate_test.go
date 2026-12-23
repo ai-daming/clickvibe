@@ -174,7 +174,7 @@ func TestLeadSyncWithoutAnyWorker(t *testing.T) {
 }
 
 func TestResumedConflictCanBeResolvedByTeam(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := teamBehaviorFixture(t)
 	j := baseJob(repo)
 	j.Branch = "clickvibe/resolve"
 	run := func(args ...string) {
