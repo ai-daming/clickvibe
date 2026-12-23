@@ -46,6 +46,14 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 	hostOS, hostArch := localLaunchPlatform()
 	gaps := &checkGapRecorder{}
 	useJournal := journal != nil && validEvidenceIdent(ident)
+	// Archive availability is a known fact here, so it lands in the gaps
+	// instead of being read later as an implied success: an absent journal
+	// and an unusable identity are named differently.
+	if journal == nil {
+		gaps.add("evidence journal unavailable: archive capture disabled")
+	} else if !validEvidenceIdent(ident) {
+		gaps.add("invalid evidence identity: archive capture disabled")
+	}
 	var captureJournal EvidenceJournal
 	if useJournal {
 		captureJournal = journal
@@ -110,6 +118,12 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 	}
 
 	final := func() map[string]string {
+		// Flush any held trailing redaction candidate and pending batched
+		// bytes, so the live spool contains every byte and any flush failure
+		// is a named gap before the handler closes the record.
+		stdoutTap.flush()
+		stderrTap.flush()
+		report.Gaps = gaps.snapshot()
 		bodies := map[string]string{}
 		if len(stdout.Bytes()) > 0 {
 			// stdout is already kept whole for the existing return contract:
@@ -123,7 +137,13 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 			bodies["bodies/report.json"] = string(b)
 		} else {
 			gaps.add("encode report: " + protocol.Diagnostic(err.Error()))
+			report.Gaps = gaps.snapshot()
 		}
+		// Same wiring as the project check: one execution fact copied from
+		// the finalized report, fail-open and gate-free. It is recorded after
+		// the final archive body is built, so any encode gap the archive pass
+		// named is already in the report and no archive success is inferred.
+		t.recordExecObservation(observationFromReport(&report))
 		return bodies
 	}
 	finish := func(outcome, cause string, started bool, exitCode *int, signal string, signalNumber *int) {
@@ -140,16 +160,6 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 		report.Cause = cause
 		report.StdoutBytes = stdoutTap.bytes.Load()
 		report.StderrBytes = stderrTap.bytes.Load()
-		// Flush any held trailing redaction candidate and pending batched
-		// bytes, so the live spool contains every byte and any flush failure
-		// is a named gap before the handler closes the record.
-		stdoutTap.flush()
-		stderrTap.flush()
-		report.Gaps = gaps.snapshot()
-		// Same wiring as the project check: one execution fact copied from
-		// the finalized report, fail-open and gate-free, safe on the nil
-		// journal path (version facts stay absent when no snapshot was read).
-		t.recordExecObservation(observationFromReport(&report))
 	}
 	startFailure := func(err error) {
 		outcome, ctxCause, _ := checkInterruption(ctx)
