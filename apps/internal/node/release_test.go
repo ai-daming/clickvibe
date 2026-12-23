@@ -77,7 +77,7 @@ func TestNeedsInputResultReleasesSlot(t *testing.T) {
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel2()
 	if err := Execute(ctx2, c, "tok", j2, func(ctx context.Context, j p.Job, m p.Models, dir string, s p.Sink, _ ...team.RunOption) (p.Result, error) {
-		return p.Result{Status: "ready"}, nil
+		return p.Result{Status: "no_changes"}, nil
 	}); err != nil {
 		t.Fatalf("the next job must proceed after the released slot: %v", err)
 	}
@@ -150,7 +150,7 @@ func TestServeClaimsNextJobAfterTeamExit(t *testing.T) {
 		mu.Lock()
 		checkSlot(j)
 		mu.Unlock()
-		return p.Result{Status: "ready", Summary: "done"}, nil
+		return p.Result{Status: "no_changes", Summary: "done"}, nil
 	}); err != nil {
 		t.Fatalf("the second job must be claimed and executed after the slot freed: %v", err)
 	}

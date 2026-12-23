@@ -45,6 +45,14 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			s.execArtifact(w, r, key)
 			return
 		}
+		switch op {
+		case p.ExecGitPath + "info/refs", p.ExecGitPath + "git-upload-pack":
+			s.execGitRead(w, r, key, op)
+			return
+		case p.ExecBundlePath:
+			s.execGitBundle(w, r, key)
+			return
+		}
 		if r.Method != "POST" {
 			http.Error(w, "POST required", 405)
 			return
@@ -73,6 +81,7 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 				w.WriteHeader(204)
 				return
 			}
+			j.Project.Path = "" // The checkout belongs exclusively to the Server.
 			response = j
 			if j.Claim != "" {
 				log.job(j)
@@ -167,7 +176,11 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 		case "result":
 			var v p.Result
 			if e = decode(&v); e == nil {
-				e = s.Finish(ctx, key, v)
+				if v.Status == "ready" {
+					e = errors.New("ready candidates must use the Git bundle endpoint")
+				} else {
+					e = s.Finish(ctx, key, v)
+				}
 			}
 		default:
 			log.route = execPath

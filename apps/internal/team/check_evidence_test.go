@@ -27,7 +27,6 @@ func checkEvidenceFixture(t *testing.T) (*team, *memSink, *durableJournal, strin
 		inbox:   map[string][]msg{},
 	}
 	sink.artifactRoot = t.TempDir()
-	tm.job.Project.Path = repo
 	tm.job.Project.Base = "main"
 	tm.models = protocol.Models{TimeoutSeconds: 30}
 	return tm, sink, &durableJournal{t: tm}, repo

@@ -255,6 +255,11 @@ func collectStorage(cfg Config, now time.Time, facts sweepFacts) p.StorageReport
 		// every file of the tree.
 		if st.Nlink > 1 {
 			if tops, dup := inodeTops[id]; dup {
+				// Show the whole cache even when a claim hard-links its
+				// objects. The administrative total counts the inode once.
+				if holder == gitCacheDir && !tops[holder] {
+					claimSizes[holder] += fi.Size()
+				}
 				tops[holder] = true
 				return
 			}
@@ -302,7 +307,7 @@ func collectStorage(cfg Config, now time.Time, facts sweepFacts) p.StorageReport
 		top := rel
 		if i := strings.IndexByte(rel, filepath.Separator); i >= 0 {
 			top = rel[:i]
-			if !validClaimName(top) {
+			if !validClaimName(top) && top != gitCacheDir {
 				top = ""
 			}
 		} else if !validClaimName(top) {
@@ -339,6 +344,22 @@ func collectStorage(cfg Config, now time.Time, facts sweepFacts) p.StorageReport
 		rep.Entries = claimEntries(cfg, cfg.Runtime, entries, claimSizes, inodeTops, now, grace, nil)
 	}
 	rep.Entries = append(rep.Entries, diagnosticsEntries(cfg, now)...)
+	for _, dir := range entries {
+		if dir.Name() != gitCacheDir || !dir.IsDir() {
+			continue
+		}
+		cache := p.StorageEntry{
+			Label: p.StorageGitCacheLabel, Kind: p.StorageGitCache,
+			State: p.StorageMeasured, Bytes: claimSizes[gitCacheDir], CountedInAdmin: true,
+		}
+		if hardFail != nil {
+			cache.State, cache.Bytes = p.StorageUnknown, 0
+		} else if claimsSharing(gitCacheDir, inodeTops) {
+			cache.State = p.StorageEstimated
+		}
+		rep.Entries = append([]p.StorageEntry{cache}, rep.Entries...)
+		break
+	}
 
 	// The managed Go build cache, when configured and owned. It is put in
 	// front of the workspaces so the truncation bound below can never
