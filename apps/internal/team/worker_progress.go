@@ -2,175 +2,324 @@ package team
 
 import (
 	"context"
+	"fmt"
+	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// Worker incremental progress sync (#803, interface skeleton — wave 1).
+// Worker incremental progress sync (#803).
 //
-// Scope of this file: the minimal internal interface, shared fields and
-// compilable placeholders for observing a Worker's own commits after tool
-// returns (native shell and cv_exec, success and failure exits), for the
-// lifecycle touch points (finish via cv_done / finishWorker, reclaim
-// continuation, withdrawal), and for building and serially sending the
-// per-worker progress snapshot. Actual tool wiring, lifecycle call sites
-// and snapshot upload implementation land in later waves; tests and Node
-// end-to-end work are out of scope here.
+// A Worker executes tools in its own private clone. After a tool returns
+// (native shell or cv_exec, success or failure), observeWorkerTool reads
+// the clone's committed HEAD and status, imports only committed objects
+// into the claim repository, and queues the latest complete v2 progress
+// snapshot on the claim's serial devProgress saver. Uncommitted files never
+// enter a snapshot. Lifecycle points (assign/continuation, cv_done handback,
+// adoption and withdrawal) update the same Workers list so one complete
+// snapshot always describes the latest confirmed state.
 //
-// Lock and timing conventions (binding for every later wave):
-//
-//   - Shared state lives in member.sync (workerSyncState) and is guarded
-//     exclusively by t.mu. There is no second lock for these fields.
-//   - Git inspection of the worker clone and the upload never run under
-//     t.mu (same rule as captureCommits and devProgress.save). A hook
-//     snapshots what it needs under t.mu, releases it, then inspects and
-//     sends.
-//   - Sends serialize per claim through the existing progress machinery:
-//     t.progressMu guards request/finalize, and the actual upload goes
-//     through the claim's devProgress serial saver with the same progress
-//     reference and Git channel as integration candidates. There is no
-//     separate worker upload path, no polling loop, and no per-worker
-//     sender goroutine.
-//   - A send callback (or the saver's confirmation) re-checks under t.mu
-//     that the member still runs the same clone (same m.wt) and the same
-//     delegation round (same m.deleg) it was launched for. A stale
-//     callback after reclaim, re-dispatch or withdrawal is dropped: it
-//     must never revive state cleared by resetWorkerProgress, and a
-//     cleared last item must still be synced (the empty diff is a real
-//     state, not a skip).
-//   - "Local committed" (clone HEAD advanced past member.sync.head) and
-//     "server confirmed" (member.sync.head equals that HEAD) are distinct
-//     states; a failed upload keeps the previous confirmed version and the
-//     original task error untouched, logs a bounded redacted phase+cause
-//     diagnostic, and never blocks the heartbeat or crosses into another
-//     claim.
-//   - Only the latest reachable head of one observation round is sent
-//     (consecutive commits collapse), and HEAD-and-status-unchanged is a
-//     no-op resend guard keyed on member.sync.
-//   - Only a member that is executing a dispatch (role "worker", live
-//     worktree m.wt, own delegation round) is observed. Discussion
-//     replies, verification copies, private experiments, Lead, Reviewer
-//     and check copies never sync.
+// Locking and ordering:
+//   - member.sync and the canonical progressWorkers list are guarded by t.mu.
+//   - Git inspection/import and uploads never run under t.mu.
+//   - Every snapshot is built under t.mu and handed to devProgress while
+//     t.progressMu is held; devProgress serializes uploads and coalesces to
+//     the newest requested state. Its confirmation callback re-checks the
+//     member's clone and delegation round before advancing the confirmed
+//     boundary.
+//   - "locally committed" (clone HEAD) and "server confirmed" (sync.head)
+//     stay distinct; a failed upload keeps the previous confirmed boundary,
+//     reports a bounded redacted phase+cause diagnostic, and never affects
+//     the task result.
+//   - Only an executing dispatched Worker (role worker, live private clone,
+//     own delegation round) is observed. Discussion/verification copies,
+//     Lead, Reviewer and check copies never sync.
 
-// workerSyncState is the per-member share of the incremental progress
-// sync. All fields are guarded by t.mu and reset whenever the member
-// starts a new delegation round or is withdrawn (resetWorkerProgress).
-type workerSyncState struct {
-	// head is the last server-confirmed full HEAD SHA of this member's
-	// clone within the current delegation round; "" means nothing has
-	// been confirmed yet. It marks the "server confirmed" boundary: a
-	// clone HEAD beyond it is locally committed but not yet saved.
-	head string
-	// clean records whether the worktree was clean at the confirmed
-	// head. A later observation skips the resend only when HEAD is
-	// unchanged and the clean flag still matches.
-	clean bool
-	// inFlight marks an enqueued, not-yet-confirmed snapshot. The next
-	// observation may coalesce into it but must not conclude from it;
-	// only a confirmed callback advances head/clean.
-	inFlight bool
+func (t *team) progressV2EnabledLocked() bool {
+	return t.progressInitial.Start != "" || t.job.ProgressFormat == protocol.ProgressFormatV2
 }
 
-// observeWorkerTool is the tool-return observation entry point. Native
-// tool wrappers and cv_exec call it after a tool returns — on success and
-// failure exits alike, before the next model turn, without awaiting the
-// send. It must stay cheap on the unchanged path: read the clone's HEAD
-// and status outside t.mu, compare against member.sync, and request a
-// send only on a change.
-//
-// Wave-1 placeholder: it resolves the member's live state under t.mu and
-// returns immediately when there is nothing eligible to observe. Later
-// waves add the clone inspection and the send request.
-func (t *team) observeWorkerTool(ctx context.Context, m *member) {
-	if m == nil || ctx.Err() != nil {
+// queueV2Progress requests the latest complete v2 snapshot for the claim.
+// All lifecycle updates (tool observation, handback, adoption, withdrawal)
+// go through this one serial path.
+func (t *team) queueV2Progress(ctx context.Context) {
+	if ctx == nil || ctx.Err() != nil {
 		return
 	}
-	t.mu.Lock()
-	eligible := m.role == "worker" && !m.stopped && m.wt != "" &&
-		m.deleg > 0 && !m.sync.inFlight
-	t.mu.Unlock()
-	if !eligible {
+	if t.job.Queue != nil || t.progressSaver == nil {
 		return
 	}
-	// TODO(#803 wave 2): inspect HEAD and status in m.wt (outside t.mu),
-	// skip when HEAD and cleanliness both match m.sync, collapse a run of
-	// consecutive commits to the latest reachable head, and call
-	// t.requestWorkerProgress.
+	t.progressMu.Lock()
+	defer t.progressMu.Unlock()
+	if t.progressClosed {
+		return
+	}
+	t.requestV2ProgressLocked(ctx)
 }
 
-// requestWorkerProgress builds the per-worker snapshot for the member's
-// confirmed-eligible state and enqueues it on the claim's serial progress
-// saver. head is the observed full HEAD SHA; clean reports whether the
-// worktree was clean at that head. An unchanged state (same head, same
-// cleanliness) is a no-op.
-//
-// Wave-1 placeholder: it marks the send in flight under t.mu and returns
-// without uploading; wave 3 constructs the protocol.ProgressCommitMeta
-// (Base = the member's effective round base, Sources = the observed head,
-// Digest = the job digest, parallel v2 Workers carried forward like
-// recordProgress does) and hands it to the existing devProgress.request,
-// confirming via confirmWorkerProgress.
-func (t *team) requestWorkerProgress(m *member, head string, clean bool) {
-	if m == nil {
-		return
-	}
+// requestV2ProgressLocked builds and queues the latest complete snapshot.
+// The caller holds t.progressMu and t.mu is not held.
+func (t *team) requestV2ProgressLocked(ctx context.Context) {
 	t.mu.Lock()
-	if m.sync.head == head && m.sync.clean == clean {
+	if !t.progressV2EnabledLocked() || t.progressSaver == nil || t.job.Queue != nil {
 		t.mu.Unlock()
 		return
 	}
-	m.sync.inFlight = true
+	t.syncAdoptedProgressWorkersLocked()
+	meta, ok := t.buildV2MetaLocked()
+	var guards map[protocol.WorkerSource]workerProgressRound
+	if ok {
+		guards = t.workerProgressGuardsLocked(meta.Workers)
+	}
 	t.mu.Unlock()
-	// TODO(#803 wave 3): build the snapshot meta, request the serial save
-	// on the claim's devProgress, and on completion call
-	// t.confirmWorkerProgress with the observed round and head.
-}
-
-// confirmWorkerProgress is the asynchronous send callback. It verifies —
-// under t.mu, after the upload finished — that the member still runs the
-// clone and delegation round the send was launched for, then advances the
-// confirmed boundary. A stale callback after reclaim, re-dispatch or
-// withdrawal is dropped without reviving anything; a failed upload keeps
-// the previous confirmed version and the original task error untouched.
-func (t *team) confirmWorkerProgress(m *member, deleg int, wt, head string, clean bool, err error) {
-	if m == nil {
+	if !ok || protocol.ProgressCommitMetaValid(meta) != nil {
 		return
 	}
+	if saved := t.progressInitial.ResumeHead(); saved != "" && saved != meta.ResumeHead() {
+		contains, err := gitIsAncestor(ctx, t.repo, saved, meta.ResumeHead())
+		if err != nil {
+			t.note("lead", "development progress save: "+t.failureCauseText(err.Error()))
+			return
+		}
+		if !contains {
+			// A startup conflict left the original snapshot recoverable.
+			return
+		}
+	}
+	p := t.ensureProgressLocked()
+	p.requestWithGuards(meta, guards)
+}
+
+func (t *team) currentSessionWorkerSourcesLocked(member string) []protocol.WorkerSource {
+	t.ensureProgressWorkersLocked()
+	var out []protocol.WorkerSource
+	for _, w := range t.progressWorkers {
+		if w.Session == t.session && w.Member == member {
+			out = append(out, w.Source())
+		}
+	}
+	return out
+}
+
+func (t *team) buildV2MetaLocked() (protocol.ProgressCommitMeta, bool) {
+	base := t.job.Base
+	if base == "" {
+		base = t.progressInitial.Base
+	}
+	start := t.progressStart
+	if start == "" {
+		start = t.base
+	}
+	if start == "" {
+		start = base
+	}
+	cand := ""
+	switch {
+	case t.base != "" && t.base != base &&
+		(t.base != start || t.progressInitial.Candidate != ""):
+		// Preserve an already restored candidate (even when it is also the
+		// recovery start), and a newer integrated candidate descending it.
+		cand = t.base
+	case t.base != "" && t.base == base && start != base:
+		start = t.base
+	}
+	workers := make([]protocol.ProgressWorker, len(t.progressWorkers))
+	copy(workers, t.progressWorkers)
+	if cand == "" {
+		for i := range workers {
+			workers[i].AdoptedBy = ""
+		}
+	}
+	meta := protocol.ProgressCommitMeta{
+		Start: start, Candidate: cand, Base: base, Digest: t.job.Digest, Workers: workers,
+	}
+	return meta, start != "" && base != ""
+}
+
+func (t *team) workerProgressGuardsLocked(workers []protocol.ProgressWorker) map[protocol.WorkerSource]workerProgressRound {
+	var guards map[protocol.WorkerSource]workerProgressRound
+	for _, w := range workers {
+		if w.Session != t.session {
+			continue
+		}
+		m := t.members[w.Member]
+		if m == nil || m.role != "worker" || m.stopped || m.deleg != w.Delegation || m.wt == "" {
+			continue
+		}
+		if guards == nil {
+			guards = map[protocol.WorkerSource]workerProgressRound{}
+		}
+		guards[w.Source()] = workerProgressRound{wt: m.wt, deleg: m.deleg}
+	}
+	return guards
+}
+
+// onProgressSaveResult advances each live member's server-confirmed
+// boundary only after a snapshot containing its round is confirmed, and
+// drops stale callbacks whose clone or round no longer matches.
+func (t *team) onProgressSaveResult(meta protocol.ProgressCommitMeta, guards map[protocol.WorkerSource]workerProgressRound, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if m.deleg != deleg || m.wt != wt {
-		return // stale callback: never revives a reset round
+	for _, w := range meta.Workers {
+		source := w.Source()
+		guard, ok := guards[source]
+		if !ok {
+			continue
+		}
+		m := t.members[source.Member]
+		if m == nil || m.role != "worker" || m.stopped || m.deleg != source.Delegation ||
+			m.deleg != guard.deleg || m.wt == "" || m.wt != guard.wt {
+			continue
+		}
+		if err != nil {
+			if m.sync.seenValid && m.sync.seenHead == w.Head {
+				m.sync.seenValid = false // retry on the next observation
+			}
+			continue
+		}
+		m.sync.head = w.Head
+		if m.sync.seenValid && m.sync.seenHead == w.Head {
+			m.sync.clean = m.sync.seenClean
+		}
 	}
-	m.sync.inFlight = false
-	if err != nil {
-		// Keep member.sync.head/clean as the last server-confirmed version.
-		// TODO(#803 wave 3): bounded redacted phase+cause diagnostic via
-		// t.logBestEffort; never mask the task's own result.
-		return
-	}
-	m.sync.head, m.sync.clean = head, clean
 }
 
-// resetWorkerProgress invalidates the member's sync state at the
-// lifecycle boundaries: a new delegation round on dispatch or reclaim
-// continuation (续派) and a withdrawal (撤回). It bumps nothing the
-// callbacks could miss — every in-flight callback is dropped by the
-// round/clone check in confirmWorkerProgress, so late writes can never
-// resurrect a cleared state or cross into another claim.
-func (t *team) resetWorkerProgress(m *member) {
-	if m == nil {
-		return
+func (t *team) ensureProgressWorkersLocked() {
+	if t.progressWorkers == nil {
+		t.progressWorkers = append([]protocol.ProgressWorker{}, t.progressInitial.Workers...)
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	m.sync = workerSyncState{}
 }
 
-// workerProgressFailure renders a bounded, redacted one-line cause for an
-// upload failure, naming the phase it failed in. It reuses the run's
-// existing redaction and diagnostic-tail helpers so a worker-progress
-// failure reads like every other bounded failure diagnostic and never
-// masks the original task error.
-func workerProgressFailure(phase string, err error) string {
-	return phase + ": " + oneLine(redactSecrets(protocol.DiagnosticTail(err.Error())))
+func progressWorkerIndex(workers []protocol.ProgressWorker, source protocol.WorkerSource) int {
+	for i := range workers {
+		if workers[i].Source() == source {
+			return i
+		}
+	}
+	return -1
+}
+
+// upsertProgressWorkerLocked adds or advances one live Worker round entry.
+// A confirmed entry's Start, HandedBack and AdoptedBy are never reversed.
+// It returns changed=false, full=true when a new source cannot fit within
+// the protocol's bounded source list.
+func (t *team) upsertProgressWorkerLocked(source protocol.WorkerSource, start, head string, handedBack bool) (changed, full bool) {
+	t.ensureProgressWorkersLocked()
+	if !source.Valid() || !fullGitSHA(start) || !fullGitSHA(head) || t.progressWithdrawn[source] {
+		return false, false
+	}
+	start, head = strings.TrimSpace(start), strings.TrimSpace(head)
+	if i := progressWorkerIndex(t.progressWorkers, source); i >= 0 {
+		e := &t.progressWorkers[i]
+		if e.Start != start {
+			// A confirmed/observed round keeps its recorded start; a changed
+			// start is a different source/delegation.
+			return false, false
+		}
+		if e.HandedBack && head != e.Head {
+			return false, false
+		}
+		if e.Head != head {
+			e.Head = head
+			changed = true
+		}
+		if handedBack && !e.HandedBack {
+			e.HandedBack = true
+			changed = true
+		}
+		return changed, false
+	}
+	if len(t.progressWorkers) >= protocol.ProgressMaxSources {
+		return false, true
+	}
+	t.progressWorkers = append(t.progressWorkers, protocol.ProgressWorker{
+		Session: source.Session, Member: source.Member, Delegation: source.Delegation,
+		Start: start, Head: head, HandedBack: handedBack,
+	})
+	return true, false
+}
+
+// syncAdoptedProgressWorkersLocked carries every adopted source into the
+// same Workers list, filling AdoptedBy on an existing entry or appending a
+// handback entry when a recovered continuation was adopted.
+func (t *team) syncAdoptedProgressWorkersLocked() {
+	t.ensureProgressWorkersLocked()
+	index := make(map[protocol.WorkerSource]int, len(t.progressWorkers))
+	for i, w := range t.progressWorkers {
+		index[w.Source()] = i
+	}
+	for _, r := range t.adopted {
+		if r.adoptedAt == "" {
+			continue
+		}
+		source := r.source
+		if source == (protocol.WorkerSource{}) && r.id != "" && r.deleg > 0 {
+			source = protocol.WorkerSource{Session: t.session, Member: r.id, Delegation: r.deleg}
+		}
+		if t.progressWithdrawn[source] {
+			continue
+		}
+		if i, ok := index[source]; ok {
+			if t.progressWorkers[i].AdoptedBy == "" {
+				t.progressWorkers[i].AdoptedBy = r.adoptedAt
+			}
+			continue
+		}
+		full := len(t.progressWorkers) >= protocol.ProgressMaxSources
+		if !full && source.Valid() && fullGitSHA(r.start) && fullGitSHA(r.head) {
+			index[source] = len(t.progressWorkers)
+			t.progressWorkers = append(t.progressWorkers, protocol.ProgressWorker{
+				Session: source.Session, Member: source.Member, Delegation: source.Delegation,
+				Start: r.start, Head: r.head, HandedBack: true, AdoptedBy: r.adoptedAt,
+			})
+			continue
+		}
+		// At capacity, record adoption of the predecessor only when its
+		// original round had already handed back that exact head.
+		if r.origin.Valid() && !t.progressWithdrawn[r.origin] {
+			if i, ok := index[r.origin]; ok && t.progressWorkers[i].HandedBack && t.progressWorkers[i].AdoptedBy == "" {
+				t.progressWorkers[i].AdoptedBy = r.adoptedAt
+			}
+		}
+	}
+}
+
+// removeProgressWorkersLocked removes the sources named by confirmed stop
+// events from the snapshot's Workers list. Removing the last entry leaves a
+// valid v2 snapshot with an empty Workers list, which is still synced.
+func (t *team) removeProgressWorkersLocked(sources []protocol.WorkerSource) bool {
+	if len(sources) == 0 {
+		return false
+	}
+	t.ensureProgressWorkersLocked()
+	drop := make(map[protocol.WorkerSource]bool, len(sources))
+	for _, s := range sources {
+		if s.Valid() {
+			drop[s] = true
+		}
+	}
+	if len(drop) == 0 {
+		return false
+	}
+	if t.progressWithdrawn == nil {
+		t.progressWithdrawn = map[protocol.WorkerSource]bool{}
+	}
+	for s := range drop {
+		t.progressWithdrawn[s] = true
+	}
+	kept := t.progressWorkers[:0]
+	for _, w := range t.progressWorkers {
+		if drop[w.Source()] {
+			continue
+		}
+		kept = append(kept, w)
+	}
+	changed := len(kept) != len(t.progressWorkers)
+	t.progressWorkers = kept
+	return changed
+}
+
+func (t *team) noteWorkerProgressFull(member string, deleg int, head string) {
+	t.note("lead", fmt.Sprintf("development progress holds %d Worker sources; cannot save continuation %s at %s",
+		protocol.ProgressMaxSources, workerSourceSelector(protocol.WorkerSource{Session: t.session, Member: member, Delegation: deleg}), head))
 }

@@ -57,12 +57,12 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, roun
   const stuckToBottom = useRef(true)
 
   // Preserve typed input across refreshes: ChatPane re-renders when the
-  // conversation snapshot updates but is not remounted (keyed by conv id),
+  // discussion updates but is not remounted (keyed by the selected view),
   // so text and attachments simply stay where the user left them.
   useEffect(() => {
     const el = scrollRef.current
     if (el && stuckToBottom.current) el.scrollTop = el.scrollHeight
-  }, [conv])
+  }, [conv.messages, issueMessages])
 
   const devMode = !!conv.issue_id
   // The timeline of record: the snapshot's own history (pre-binding

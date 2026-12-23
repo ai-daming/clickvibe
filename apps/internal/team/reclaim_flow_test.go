@@ -230,14 +230,19 @@ func TestReclaimFlowSecondMachineAfterAdoptAndWithdraw(t *testing.T) {
 		`{"name":"cv_needs_input","arguments":{"summary":"simulated interruption before resuming B"}}`,
 	}), TimeoutSeconds: 20}, dir, sink)
 	assertAsked(t, sink.memSink, res, err, "simulated interruption before resuming B")
-	stop := reclaimAssertEvent(t, sink.memSink, "stop", "c", c.Source())
+	reclaimAssertEvent(t, sink.memSink, "stop", "c", c.Source())
 	saves := sink.savesSnapshot()
 	if len(saves) == 0 {
 		t.Fatal("no v2 progress saved after adopting restored A")
 	}
 	saved := saves[len(saves)-1].meta
 	adopt := reclaimAssertEvent(t, sink.memSink, "adopt", "a", a.Source())
-	for _, w := range []p.ProgressWorker{a, b, c} {
+	// Withdrawal clears the withdrawn source from the saved Workers list;
+	// the adopted source and the still-pending draft remain unchanged.
+	if len(saved.Workers) != 2 {
+		t.Fatalf("withdrawal from %+v must leave A and B only: %+v", c.Source(), saved)
+	}
+	for _, w := range []p.ProgressWorker{a, b} {
 		i := slices.IndexFunc(saved.Workers, func(w2 p.ProgressWorker) bool { return w2.Source() == w.Source() })
 		if i < 0 {
 			t.Fatalf("saved progress lost source %+v: %+v", w.Source(), saved)
@@ -252,15 +257,18 @@ func TestReclaimFlowSecondMachineAfterAdoptAndWithdraw(t *testing.T) {
 			t.Errorf("saved source %+v, want %+v", saved.Workers[i], w)
 		}
 	}
+	if slices.IndexFunc(saved.Workers, func(w2 p.ProgressWorker) bool { return w2.Source() == c.Source() }) >= 0 {
+		t.Fatalf("withdrawn source %+v remained in saved progress: %+v", c.Source(), saved)
+	}
 	for _, pair := range [][2]string{{a.Head, adopt.Candidate}, {adopt.Candidate, saved.Candidate}} {
 		if ok, err := gitIsAncestor(t.Context(), repo, pair[0], pair[1]); err != nil || !ok {
 			t.Fatalf("saved adoption ancestry %s -> %s: %v, %v", pair[0], pair[1], ok, err)
 		}
 	}
 
-	// Job summaries are the server projection boundary. The withdrawal
-	// projected for the next job comes from the actual stop event above.
-	cSummary.Withdrawn = stop.WorkerSource != nil && *stop.WorkerSource == c.Source()
+	// Job summaries are the server projection boundary. Now that withdrawal
+	// cleared C from the saved snapshot, the server projects only A and B;
+	// the withdrawn source is not recoverable on the next machine.
 	archiveJob, _ := reclaimInput(t, repo, job, saved)
 	archiveRef := archiveJob.Progress.Ref
 	privateGitTestRun(t, repo, "update-ref", archiveRef, archiveJob.Progress.Version)
@@ -270,7 +278,7 @@ func TestReclaimFlowSecondMachineAfterAdoptAndWithdraw(t *testing.T) {
 	nextJob := reclaimJob(nextRepo, base)
 	nextJob.Claim = "another-machine"
 	nextJob.ProgressFormat, nextJob.Progress = archiveJob.ProgressFormat, archiveJob.Progress
-	nextJob.WorkerProgress = []p.WorkerProgressSummary{aSummary, bSummary, cSummary}
+	nextJob.WorkerProgress = []p.WorkerProgressSummary{aSummary, bSummary}
 	fetchedVersion := privateGitTestRun(t, nextRepo, "rev-parse", "FETCH_HEAD")
 	fetchedMeta, ok := p.ParseProgressCommitMessage(privateGitTestRun(t, nextRepo, "show", "-s", "--format=%B", fetchedVersion))
 	if !ok || fetchedVersion != nextJob.Progress.Version {
@@ -290,7 +298,9 @@ func TestReclaimFlowSecondMachineAfterAdoptAndWithdraw(t *testing.T) {
 
 	reclaimAssertVisible(t, nextSink.memSink, "adopted", "Deliver implementation")
 	reclaimAssertVisible(t, nextSink.memSink, "needs continuation", "Continue the experiment", short(b.Head))
-	reclaimAssertVisible(t, nextSink.memSink, "withdrawn", "Close the obsolete alternative")
+	if !nextSink.hasEvent("tool_error", `unknown member "c"`) || nextSink.hasEvent("tool_result", "Close the obsolete alternative") {
+		t.Error("withdrawn C must not be recoverable or listed on the second machine")
+	}
 	bQueries := 0
 	for _, e := range eventsOfKind(t, nextSink.memSink, "tool_result") {
 		if e.Agent == "lead" && e.To == "cv_team" && strings.Contains(e.Text, short(b.Head)) {
@@ -326,6 +336,29 @@ func TestReclaimFlowSecondMachineAfterAdoptAndWithdraw(t *testing.T) {
 		t.Fatalf("expected the already integrated candidate after withdrawing B: %+v, %v", res, err)
 	}
 	reclaimAssertTree(t, nextRepo, res.Head, map[string]string{"base.txt": "A's implementation"}, "draft.txt", "c.txt")
+	nextSaves := nextSink.savesSnapshot()
+	if len(nextSaves) == 0 {
+		t.Fatal("withdrawing B on the second machine did not save the cleared progress")
+	}
+	for _, s := range nextSaves {
+		if s.meta.Candidate != saved.Candidate || s.meta.Base != saved.Base || len(s.meta.Sources) != 0 {
+			t.Errorf("withdrawing B changed the saved candidate: %+v", s.meta)
+		}
+		wantA := a
+		wantA.AdoptedBy = adopt.Candidate
+		if len(s.meta.Workers) == 0 || len(s.meta.Workers) > 2 || s.meta.Workers[0] != wantA {
+			t.Errorf("withdrawal rewrote adopted A: %+v", s.meta)
+		}
+		if len(s.meta.Workers) == 2 && s.meta.Workers[1] != b {
+			t.Errorf("withdrawal rewrote pending B: %+v", s.meta)
+		}
+	}
+	last := nextSaves[len(nextSaves)-1].meta
+	wantA := a
+	wantA.AdoptedBy = adopt.Candidate
+	if len(last.Workers) != 1 || last.Workers[0] != wantA {
+		t.Errorf("withdrawing B did not clear B while keeping adopted A: %+v", last)
+	}
 	if strings.Count(res.Evidence, "worker a (") != 1 || !strings.Contains(res.Evidence, short(a.Head)) ||
 		strings.Contains(res.Evidence, "worker b (") || strings.Contains(res.Evidence, "worker c (") {
 		t.Errorf("second machine lost or misattributed contribution evidence: %s", res.Evidence)
@@ -410,8 +443,30 @@ test -f first.txt && test ! -e other.txt || exit 48
 	if !sink.hasEvent("message", "I can only answer this question so far.") || len(eventsOfKind(t, sink.memSink, "done")) != 0 {
 		t.Error("expected a real Worker reply without any handback")
 	}
-	if saves := sink.savesSnapshot(); len(saves) != 0 {
-		t.Fatalf("reply-only continuation saved a successor: %+v", saves)
+	saves := sink.savesSnapshot()
+	if len(saves) == 0 {
+		t.Fatal("withdrawing the unconfirmed extension did not save the cleared progress")
+	}
+	for _, s := range saves {
+		if s.meta.Candidate != "" || len(s.meta.Sources) != 0 {
+			t.Errorf("reply-only continuation saved a candidate or sources: %+v", s.meta)
+		}
+		for _, w := range s.meta.Workers {
+			if w.Session == p.RunSession(job.Claim) {
+				t.Errorf("reply-only continuation saved a successor: %+v", s.meta)
+			}
+			if w.Source() == b.Source() {
+				t.Errorf("withdrawal left the resumed source %+v: %+v", w, s.meta)
+			}
+			if w.Source() != other.Source() || w != other {
+				t.Errorf("reply-only continuation changed another saved source: %+v in %+v", w, s.meta)
+			}
+		}
+	}
+	last := saves[len(saves)-1].meta
+	if len(last.Workers) != 1 || last.Workers[0].Source() != other.Source() || last.Workers[0] != other ||
+		last.Start != base || last.Base != base || last.Digest != job.Digest {
+		t.Fatalf("withdrawal did not clear the resumed source and keep the unrelated one: %+v", last)
 	}
 	if adoptions := eventsOfKind(t, sink.memSink, "adopt"); len(adoptions) != 0 {
 		t.Errorf("the reply or same-name result was adopted: %+v", adoptions)
@@ -461,8 +516,29 @@ func TestReclaimFlowHandbackWriteFailure(t *testing.T) {
 	if !sink.hasEvent("note", "record Worker handback: "+logErr.Error()) {
 		t.Fatal("Lead did not receive the handback write failure")
 	}
-	if !errors.Is(err, logErr) || len(sink.savesSnapshot()) != 0 || hasPublish(sink.memSink) {
-		t.Fatalf("failed handback entered recovery or delivery: %v, saves %+v", err, sink.savesSnapshot())
+	saves := sink.savesSnapshot()
+	if !errors.Is(err, logErr) || hasPublish(sink.memSink) {
+		t.Fatalf("failed handback entered delivery: %v, saves %+v", err, saves)
+	}
+	if len(saves) == 0 {
+		t.Fatal("withdrawing after the failed handback did not save the cleared progress")
+	}
+	for _, s := range saves {
+		m := s.meta
+		if m.Candidate != "" || len(m.Sources) != 0 || m.Start != base || m.Base != base || m.Digest != job.Digest {
+			t.Fatalf("failed handback entered recovery or delivery: %+v", m)
+		}
+		for _, w := range m.Workers {
+			// A failed handback may at most keep the unconfirmed commit as an
+			// unfinished source; it must never record a confirmed handback or
+			// adoption, and only current-round work may appear.
+			if w.HandedBack || w.AdoptedBy != "" {
+				t.Fatalf("failed handback recorded a confirmed submission: %+v in %+v", w, m)
+			}
+			if w.Session != p.RunSession(job.Claim) || w.Member != "b" || w.Delegation != 1 {
+				t.Fatalf("failed handback saved an unexpected source: %+v in %+v", w, m)
+			}
+		}
 	}
 	reclaimAssertTree(t, repo, b.Head, map[string]string{"draft.txt": "original"}, "fixed.txt")
 }
