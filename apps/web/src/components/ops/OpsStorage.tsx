@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { apiGet } from '../../api/client'
 import type {
   ReclaimFact,
@@ -7,15 +7,15 @@ import type {
   StorageTrendPoint,
 } from '../../api/types'
 import type { OpsViewProps } from './contracts'
-
-// 存储与回收 view (issue #628): GET /api/storage with no-store (the shared
-// api client), 30s auto refresh + manual refresh. Growth trend is grouped
-// by calendar day (last valid sample per day, last 7 days), reclaim
-// records cover the deploy fact, per-project git facts and the retention
-// preview/run batches, and capacity alerts are always rendered visibly
-// (role="alert") — never hidden. A failed refresh keeps the previously
-// rendered data and alerts on screen and only surfaces a redacted error
-// line; the data is only cleared when the view has never loaded.
+import { LogBudget, StorageInventory } from './StorageInventory'
+import {
+  StorageAlertLinks,
+  StorageCleanup,
+  StorageFailures,
+  StorageHistory,
+  type StorageLocation,
+} from './StorageActivity'
+import { asArray, fmtBytes, fmtPct, fmtTime, reasonText, scopeText } from './storageDisplay'
 
 const REFRESH_MS = 30_000
 
@@ -35,60 +35,11 @@ const ALERT_NAMES: Record<string, string> = {
   reclaim_failures: '自动回收连续失败达到 3 次',
   disk: '整盘空间或 inode 使用率超过 80%',
   deployment: '部署清理',
-}
-
-// Fixed safe reason phrases known from the Server/Runner; unknown reasons
-// are shown as-is, never guessed.
-const REASON_ZH: Record<string, string> = {
-  missing: '目录不存在',
-  'walk failed': '遍历失败',
-  'statfs failed': '磁盘空间采集失败',
-  'reclaim failed': '回收失败',
-  'prune failed': 'Git 清理失败',
-  'gc failed': 'Git gc 失败',
-  'collection failed': '采集失败',
-  'branch advanced': '分支已推进',
-  'deploy blocked': '部署被阻止',
-  'active lease: mutations deferred': '活跃租约：变更延后',
-  pinned: '已显式 pin 长期保留',
-  issue_active: '工单仍在执行',
-  'ok': '',
-}
-
-function reasonText(reason?: string): string {
-  if (!reason || reason === 'ok') return ''
-  const zh = REASON_ZH[reason]
-  return zh ? `${zh}（${reason}）` : reason
-}
-
-function fmtBytes(n: number | null | undefined): string {
-  if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0) return '未知'
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB']
-  let v = n
-  let i = 0
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024
-    i++
-  }
-  return `${i === 0 ? v : Math.round(v * 10) / 10} ${units[i]}`
-}
-
-function fmtPct(v: number | null | undefined): string {
-  if (typeof v !== 'number' || !isFinite(v) || v < 0) return '未知'
-  return `${Math.round(v * 10) / 10}%`
-}
-
-function fmtTime(iso: string | null | undefined): string {
-  if (!iso || isNaN(new Date(iso).getTime())) return '未知'
-  return new Date(iso).toLocaleString()
+  log_budget: '本机日志预算规划提醒',
 }
 
 function stateText(state?: string): string {
   return STATE_NAMES[state ?? ''] ?? '未知'
-}
-
-function asArray<T>(v: T[] | null | undefined): T[] {
-  return Array.isArray(v) ? v : []
 }
 
 /** Trend values: with a state field the state wins (unknown/missing ⇒
@@ -179,12 +130,23 @@ function factLine(name: string, f: ReclaimFact): string {
   return s
 }
 
-export default function OpsStorage(_props: OpsViewProps) {
+export default function OpsStorage(props: OpsViewProps) {
   const [data, setData] = useState<StorageResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [updatedAt, setUpdatedAt] = useState<string | null>(null)
   const gen = useRef(0)
   const timer = useRef<ReturnType<typeof setInterval> | null>(null)
+  const sectionId = useId()
+  const [location, setLocation] = useState<StorageLocation | null>(null)
+  const clearLocation = () => setLocation(null)
+
+  useEffect(() => {
+    if (!location) return
+    const id = `${sectionId}-${location.section}`
+    const batch = location.batch && document.getElementById(`${id}-batch`)
+    const target = batch || document.getElementById(id)
+    target?.focus()
+  }, [location, sectionId])
 
   const stop = useCallback(() => {
     if (timer.current) clearInterval(timer.current)
@@ -224,11 +186,9 @@ export default function OpsStorage(_props: OpsViewProps) {
   const covered = days.filter((d) => d.point).length
   const git = data?.git ?? {}
   const gitNames = Object.keys(git).sort()
-  const retention = data?.retention
-
   return (
     <section aria-label="存储与回收" data-testid="ops-storage">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-base font-semibold">存储与回收</h2>
         <div className="flex items-center gap-2">
           {updatedAt && (
@@ -248,26 +208,40 @@ export default function OpsStorage(_props: OpsViewProps) {
 
       {error && (
         <div role="alert" className="mt-2 rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
-          存储视图加载失败：{error}。已保留上次数据，可点击手动刷新重试。
+          存储视图加载失败：{error}。{data && '已保留上次数据。'}可点击手动刷新重试。
         </div>
       )}
       {!data && !error && <p className="mt-2 text-sm text-inkMuted">正在读取存储数据……</p>}
 
-      {/* 告警必须醒目可见，绝不被默认隐藏。 */}
       {alerts.length > 0 && (
-        <div className="mt-3 rounded-lg bg-danger/10 px-3 py-2" data-testid="storage-alerts">
+        <div className="mt-3 divide-y divide-line rounded-lg border border-line px-3 py-1" data-testid="storage-alerts">
           {alerts.map((a, i) => (
-            <p key={i} role="alert" className="text-sm font-semibold text-danger">
-              {ALERT_NAMES[a.kind] ?? a.kind} — {a.label}
-              {a.detail ? `：${a.detail}` : ''}
-            </p>
+            <div key={i} className="flex flex-wrap items-start justify-between gap-2 py-2">
+              <div className="min-w-0 break-words">
+                <p role="alert" className={`text-sm font-semibold ${a.kind === 'log_budget' ? '' : 'text-danger'}`}>
+                  {ALERT_NAMES[a.kind] ?? a.kind} · {a.label}
+                  {a.detail ? `：${a.detail}` : ''}
+                </p>
+                {a.scope && <p className="text-xs text-inkMuted">{scopeText(a.scope)}</p>}
+              </div>
+              <StorageAlertLinks scope={a.scope} onJump={setLocation} />
+            </div>
           ))}
-          <p className="mt-1 text-xs text-inkMuted">告警仅提示，不改变交付、并发、审批或队列判定。</p>
         </div>
       )}
 
       {data && (
         <div className="mt-3 space-y-3">
+          <LogBudget budget={data.log_budget} />
+          <StorageFailures failures={data.failures} onJump={setLocation} />
+          <StorageInventory inventory={data.inventory} {...props} />
+          <StorageCleanup retention={data.retention} id={`${sectionId}-preview`}
+            location={location?.section === 'preview' ? location : null} onClear={clearLocation} />
+          <StorageHistory history={data.history} runs={data.retention?.runs} id={`${sectionId}-history`}
+            location={location?.section === 'history' ? location : null} onClear={clearLocation} onJump={setLocation} />
+          <StorageCleanup retention={data.retention} id={`${sectionId}-runs`} run
+            location={location?.section === 'runs' ? location : null} onClear={clearLocation} />
+
           <div className="rounded-lg border border-line px-3 py-2 text-sm">
             <h3 className="font-semibold">全局总占用</h3>
             <p>
@@ -293,7 +267,8 @@ export default function OpsStorage(_props: OpsViewProps) {
                     : '未知'}
                 </p>
                 <p>
-                  磁盘 {fmtPct(diskPct(r))} · inode {fmtPct(inodePct(r))}
+                  磁盘 {fmtPct(diskPct(r))} · 磁盘余量 {fmtBytes(r.disk?.state === 'measured' ? r.disk.free_bytes : null)}
+                  {' · '}inode {fmtPct(inodePct(r))}
                 </p>
                 <p>
                   最近回收：{r.last_reclaim_at ? fmtTime(r.last_reclaim_at) : '暂无回收时间'}
@@ -313,7 +288,7 @@ export default function OpsStorage(_props: OpsViewProps) {
           </div>
 
           <div className="rounded-lg border border-line px-3 py-2 text-sm" data-testid="storage-trend">
-            <h3 className="font-semibold">最近 7 天趋势（每日最后一个有效样本）</h3>
+            <h3 className="font-semibold">运行目录、磁盘与缓存的 7 天趋势（每日最后一个有效样本）</h3>
             {!days.length && <p className="text-inkMuted">历史趋势数据不足，按实际采集展示。</p>}
             {days.map((d, i) => {
               if (!d.point) {
@@ -363,36 +338,6 @@ export default function OpsStorage(_props: OpsViewProps) {
               <p key={name}>{factLine(`Git 维护回收 ${name}`, git[name])}</p>
             ))}
           </div>
-
-          {retention && (
-            <div className="rounded-lg border border-line px-3 py-2 text-sm" data-testid="storage-retention">
-              <h3 className="font-semibold">清理预览与执行记录</h3>
-              {asArray(retention.batches).map((b) => (
-                <p key={b.batch || b.at}>
-                  清理预览批次 {b.scope || '未知范围'}
-                  {b.project ? ` · ${b.project}` : ''}
-                  {b.issue ? ` #${b.issue}` : ''} · {fmtTime(b.at)} · 预计可回收合计{' '}
-                  {fmtBytes(b.estimated_bytes)}
-                  {b.failure ? ` · 失败：${b.failure}` : ''}
-                </p>
-              ))}
-              {!asArray(retention.batches).length && (
-                <p className="text-inkMuted">尚无清理预览条目。</p>
-              )}
-              {asArray(retention.runs).map((b) => (
-                <p key={b.batch || b.at}>
-                  清理执行 {b.scope || '未知范围'}
-                  {b.project ? ` · ${b.project}` : ''}
-                  {b.issue ? ` #${b.issue}` : ''} · {fmtTime(b.at)} · 实际释放合计{' '}
-                  {typeof b.released_bytes === 'number' ? fmtBytes(b.released_bytes) : '未知'}
-                  {b.failure ? ` · 失败：${b.failure}` : ''}
-                </p>
-              ))}
-              {!asArray(retention.runs).length && (
-                <p className="text-inkMuted">尚无清理执行记录。</p>
-              )}
-            </div>
-          )}
 
           {notes.map((n, i) => (
             <p key={i} className="text-xs text-inkMuted">
