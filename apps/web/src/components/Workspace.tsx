@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { apiGet } from '../api/client'
 import type { ConvView, Item, ItemsResponse, Message, TalkTurn } from '../api/types'
 import { GitBranch, Layers, PanelRight, X } from 'lucide-react'
@@ -220,6 +220,7 @@ function ProjectDesk({
   const [actionBusy, setActionBusy] = useState(false)
 
   const convGen = useRef(0)
+  useLayoutEffect(() => () => { convGen.current++ }, [])
   const loadingDetail = useRef(false)
   const listGen = useRef(0)
   const itemsGen = useRef(0)
@@ -297,15 +298,16 @@ function ProjectDesk({
   }, [])
 
   const openConv = useCallback(
-    async (id: string) => {
+    async (id: string, checking = false) => {
       const mine = ++convGen.current
       beginSelection(id)
       try {
         const c = await apiGet<ConvView>(`/api/conversations/${encodeURIComponent(id)}`)
         if (mine !== convGen.current) return // switched away mid-flight: drop
         if (c.id !== id || c.project !== current) throw new Error('会话与当前项目不匹配，请重新打开')
+        const snapshot = normalizeConvView(c)
         setDetailError(null)
-        setConv(normalizeConvView(c))
+        setConv(snapshot)
         setSelectedId(id)
         selectedIdRef.current = id
         displayedIdRef.current = id
@@ -332,8 +334,10 @@ function ProjectDesk({
           setDiscussionItem(null)
           setDiscussionReadError(null)
         }
+        return snapshot
       } catch (err) {
         if (mine !== convGen.current) return
+        if (checking) throw err
         const scope = `读取 ${current} 的会话失败`
         const message = err instanceof Error ? `${scope}：${err.message}` : scope
         if (displayedIdRef.current === id) {
@@ -351,6 +355,13 @@ function ProjectDesk({
     },
     [current, beginSelection, rememberConversation],
   )
+
+  const readIntakeSnapshot = useCallback(async (id: string) => {
+    if (selectedIdRef.current !== id || displayedIdRef.current !== id) return
+    // The recovery read is a detail refresh itself. It supersedes any
+    // older read and gives the pane exactly the normalized view we display.
+    return openConv(id, true)
+  }, [openConv])
 
   // The conversation-less entry: /api/issues/discussion answers for any
   // ticket the desk knows, including closed history and tickets that only
@@ -743,6 +754,7 @@ function ProjectDesk({
                   }
                   modelEnabled={modelEnabled}
                   roundTimeoutMs={roundTimeoutMs}
+                  readIntakeSnapshot={readIntakeSnapshot}
                   onLocate={handleLocate}
                   {...approval}
                 />

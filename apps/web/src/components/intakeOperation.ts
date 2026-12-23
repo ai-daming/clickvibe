@@ -1,7 +1,6 @@
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { ApiError, apiGet, apiPost, discussionTimeout } from '../api/client'
 import type { Attachment, ConfirmResult, ConvView, DraftView, TalkTurn } from '../api/types'
-import { normalizeConvView } from '../lib/derive'
 import { outcomeUnknown } from '../lib/writeintent'
 
 type Decision =
@@ -11,15 +10,18 @@ type Talk = { kind: 'talk'; text: string; files: File[]; refs: Attachment[] }
 type Operation = Decision | Talk
 type Pending = {
   operation: Operation
-  state: 'writing' | 'unknown' | 'checking' | 'retry' | 'review' | 'received' | 'settled' | 'updated'
+  state: 'writing' | 'unknown' | 'checking' | 'retry' | 'review' | 'received' | 'settled'
   conflict?: boolean
   message?: string
+  checked?: { view: ConvView; original: Pending }
+  reviewed?: ConvView
 }
 
 // Workspace unmounts the pane on navigation. Keep unresolved writes in this
 // browser tab, keyed by the original project and private conversation.
 const pendingWrites = new Map<string, Pending>()
 const listeners = new Set<() => void>()
+const recheckNotice = '原会话视图已切换或更新，请重新核对原操作。'
 function subscribe(listener: () => void) {
   listeners.add(listener)
   return () => { listeners.delete(listener) }
@@ -36,6 +38,7 @@ function conversationKey(conv: ConvView) {
 }
 
 export function pendingTalk(conv: ConvView) {
+  if (conv.issue_id) return
   const pending = pendingWrites.get(conversationKey(conv))
   return pending?.operation.kind === 'talk' && pending.state !== 'received' ? pending.operation : undefined
 }
@@ -70,40 +73,73 @@ function operationLabel(operation: Operation) {
   return names ? `发送讨论材料（${names}）` : '发送讨论消息'
 }
 
-export function useIntakeOperation(conv: ConvView, roundTimeoutMs: number | undefined, onRefresh: () => void, onTalkReceipt: () => void) {
+export function useIntakeOperation(
+  conv: ConvView,
+  roundTimeoutMs: number | undefined,
+  onRefresh: () => void,
+  readSnapshot: (id: string) => Promise<ConvView | undefined>,
+  onTalkReceipt: () => void,
+) {
   const key = conversationKey(conv)
   const pending = useSyncExternalStore(subscribe, () => pendingWrites.get(key))
   const [notice, setNotice] = useState('')
-  const [liveRound, setLiveRound] = useState<ConvView['round']>()
+  const [live, setLive] = useState<{ view: ConvView; round: ConvView['round'] }>()
+  const activeCheck = useRef<{ checking: Pending; original: Pending }>()
   const running = !conv.issue_id && conv.round?.state === 'running'
   const writing = pending?.state === 'writing' && !(pending.operation.kind === 'confirm' && pending.operation.reuse)
   const path = `/api/conversations/${encodeURIComponent(conv.id)}`
-  const read = async () => {
-    const view = await apiGet<ConvView>(path)
-    if (view?.id !== conv.id || view.project !== conv.project) throw new Error('原会话与当前项目不匹配')
-    return normalizeConvView(view)
-  }
+  useEffect(() => () => {
+    const active = activeCheck.current
+    if (active && pendingWrites.get(key) === active.checking) {
+      // Leaving the pane abandons the read, while the original write
+      // remains unresolved and can be checked again on return.
+      save(key, active.original)
+    }
+  }, [key])
 
   useEffect(() => {
-    if (!pending) return
+    if (!pending || pendingWrites.get(key) !== pending) return
     const operation = pending.operation
     if (pending.state === 'received') {
       // Only the matching POST receipt settles a talk. A binding found by GET
       // can stop private writes but says nothing about this message and files.
-      onTalkReceipt()
+      if (!conv.issue_id) onTalkReceipt()
       save(key)
     } else if (conv.issue_id) {
-      save(key)
+      if (operation.kind !== 'talk') save(key)
+      else if (pending.checked) save(key, pending.checked.original)
+    } else if (pending.checked?.view === conv) {
+      // The recovery controls follow the snapshot actually rendered by the
+      // desk. A successful request alone cannot unlock the composer.
+      const { original } = pending.checked
+      const receipt = operation.kind === 'confirm' && conv.confirms[operation.version]?.issue_id
+      if (receipt) {
+        save(key, { operation, state: 'settled', message: `已核实原会话绑定 Issue #${receipt}。` })
+      } else if (original.state === 'settled') {
+        save(key, original)
+      } else if (running) {
+        save(key, { ...original, state: 'unknown', reviewed: undefined, message: '原会话仍在处理，请稍后核对原操作。' })
+      } else if (operation.kind === 'talk') {
+        save(key, { operation, state: 'review', reviewed: conv, message: '无法确认本次消息和材料是否送达。请查看原会话记录，再决定是否继续编辑或发送。' })
+      } else if (!stillCurrent(operation, conv)) {
+        save(key)
+        setNotice('原会话的草稿或开工授权已更新，请重新核对。')
+      } else if (original.conflict && operation.kind === 'confirm' && operation.reuse) {
+        save(key)
+        setNotice(`沿用 #${operation.reuse} 未完成。可继续讨论，或重新核对相似工单后确认新建。`)
+      } else {
+        save(key, { operation, state: 'retry', reviewed: conv, message: '已核对原会话，暂无确认回执。可重试原操作。' })
+      }
     } else if (operation.kind !== 'talk' && !stillCurrent(operation, conv) &&
-      (pending.state === 'updated' || pending.state === 'retry' || pending.state === 'settled' && operation.kind === 'start')) {
+      (pending.state === 'retry' || pending.state === 'settled' && operation.kind === 'start')) {
       save(key)
       setNotice('原会话的草稿或开工授权已更新，请重新核对。')
     }
-  }, [conv, key, onTalkReceipt, pending])
+  }, [conv, key, onTalkReceipt, pending, running])
 
+  const checking = pending?.state === 'checking' && !pending.checked
   useEffect(() => {
-    setLiveRound(undefined)
-    if (conv.issue_id || (!running && !writing)) return
+    if (conv.issue_id || checking || (!running && !writing)) return
     let stopped = false
     let reading = false
     const timer = window.setInterval(async () => {
@@ -112,7 +148,7 @@ export function useIntakeOperation(conv: ConvView, roundTimeoutMs: number | unde
       try {
         const view = await apiGet<ConvView>(path)
         if (stopped || view?.id !== conv.id || view.project !== conv.project) return
-        setLiveRound(view.round)
+        setLive({ view: conv, round: view.round })
         if (running && !writing && view.round?.state !== 'running') {
           stopped = true
           window.clearInterval(timer)
@@ -125,15 +161,17 @@ export function useIntakeOperation(conv: ConvView, roundTimeoutMs: number | unde
       }
     }, 1500)
     return () => { stopped = true; window.clearInterval(timer) }
-  }, [conv.id, conv.issue_id, conv.project, onRefresh, path, running, writing])
+  }, [checking, conv, onRefresh, path, running, writing])
 
   async function write(operation: Operation, post: () => Promise<string | void>) {
     const existing = pendingWrites.get(key)
-    if (existing && (existing.state !== 'retry' || existing.operation !== operation)) return false
-    save(key, { operation, state: 'writing', message: `正在${operationLabel(operation)}…` })
+    if (existing && (existing.state !== 'retry' || existing.operation !== operation || existing.reviewed !== conv)) return false
+    const writing: Pending = { operation, state: 'writing', message: `正在${operationLabel(operation)}…` }
+    save(key, writing)
     setNotice('')
     try {
       const receipt = await post()
+      if (pendingWrites.get(key) !== writing) return false
       if (operation.kind === 'talk') save(key, { operation, state: 'received' })
       else save(key, { operation, state: 'settled', message: receipt
         ? `已收到 Issue #${receipt} 的回执，正在更新原会话。`
@@ -141,6 +179,7 @@ export function useIntakeOperation(conv: ConvView, roundTimeoutMs: number | unde
       onRefresh()
       return true
     } catch (err) {
+      if (pendingWrites.get(key) !== writing) return false
       // The connector can cancel its wait after it has persisted a queued talk.
       const unknown = outcomeUnknown(err) || operation.kind === 'talk' && err instanceof ApiError && err.status === 499
       const conflict = err instanceof ApiError && err.status === 409
@@ -180,50 +219,46 @@ export function useIntakeOperation(conv: ConvView, roundTimeoutMs: number | unde
     write({ kind: 'talk', text, files, refs }, post)
 
   const check = async () => {
-    const original = pendingWrites.get(key)
+    const previous = pendingWrites.get(key)
+    const original = previous?.checked?.original ?? previous
     if (!original || original.state === 'checking' || original.state === 'writing' || original.state === 'received') return
     const { operation } = original
     const checking: Pending = { operation, state: 'checking' }
+    activeCheck.current = { checking, original }
     save(key, checking)
     try {
-      const view = await read()
+      const view = await readSnapshot(conv.id)
       if (pendingWrites.get(key) !== checking) return
-      const receipt = view.issue_id || (operation.kind === 'confirm' && view.confirms[operation.version]?.issue_id)
-      if (receipt) {
-        save(key, { operation, state: 'settled', message: `已核实原会话绑定 Issue #${receipt}，正在更新原会话。` })
-      } else if (original.state === 'settled') {
-        save(key, original)
-      } else if (view.round?.state === 'running') {
-        save(key, { ...original, state: 'unknown', message: '原会话仍在处理，请稍后核对原操作。' })
-      } else if (operation.kind === 'talk') {
-        save(key, { operation, state: 'review', message: '无法确认本次消息和材料是否送达。请查看原会话记录，再决定是否继续编辑或发送。' })
-      } else if (!stillCurrent(operation, view)) {
-        save(key, { operation, state: 'updated', message: '原会话的草稿或开工授权已更新，正在更新会话。' })
-      } else if (original.conflict && operation.kind === 'confirm' && operation.reuse) {
-        save(key)
-        setNotice(`沿用 #${operation.reuse} 未完成。可继续讨论，或重新核对相似工单后确认新建。`)
-      } else {
-        save(key, { operation, state: 'retry', message: '已核对原会话，暂无确认回执。可重试原操作。' })
+      if (!view) {
+        save(key, { ...original, state: original.state === 'settled' ? 'settled' : 'unknown', reviewed: undefined,
+          message: recheckNotice })
+        return
       }
-      onRefresh()
+      save(key, { ...checking, checked: { view, original } })
     } catch (err) {
       if (pendingWrites.get(key) === checking) {
-        save(key, { ...original, state: original.state === 'settled' ? 'settled' : 'unknown',
+        save(key, { ...original, state: original.state === 'settled' ? 'settled' : 'unknown', reviewed: undefined,
           message: `暂时无法核对原会话的${operationLabel(operation)}。${err instanceof Error ? err.message : ''}` })
       }
+    } finally {
+      if (activeCheck.current?.checking === checking) activeCheck.current = undefined
     }
   }
 
+  const needsCheck = pending && (pending.checked || pending.reviewed && pending.reviewed !== conv)
   return {
-    pending: conv.issue_id ? undefined : pending,
-    notice,
-    liveRound,
+    pending: conv.issue_id ? undefined : needsCheck
+      ? { ...pending, state: 'unknown' as const, message: recheckNotice }
+      : pending,
+    notice: conv.issue_id ? '' : notice,
+    liveRound: live?.view === conv ? live.round : undefined,
     running,
     send,
     decide,
     check,
     continueEditing: () => {
-      if (!running && pendingWrites.get(key)?.state === 'review') save(key)
+      const current = pendingWrites.get(key)
+      if (!running && current?.state === 'review' && current.reviewed === conv) save(key)
     },
   }
 }

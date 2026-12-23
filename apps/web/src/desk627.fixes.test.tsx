@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { useState } from 'react'
 import Workspace from './components/Workspace'
 import ChatPane from './components/ChatPane'
 import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import { convTitle } from './lib/derive'
 import { newClientRef } from './lib/attachments'
+import { apiGet } from './api/client'
 import type { Item } from './api/types'
 
 // Regression coverage for the #627 desk fixes: #727 (a reply without
@@ -622,18 +624,27 @@ describe('#729 request identity across unknown outcomes', () => {
       .mockResolvedValueOnce(jsonResponse({ conversation_id: 'c9', reply: '' }))
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
-    render(
-      <ChatPane
-        conv={conv}
-        modelEnabled={true}
-        actionBusy={false}
-        onActionBusyChange={vi.fn()}
-        approveIntent={{ current: null }}
-        onConflict={vi.fn()}
-        onApprovalError={vi.fn()}
-        onRefresh={vi.fn()}
-      />,
-    )
+    function Desk() {
+      const [snapshot, setSnapshot] = useState(conv)
+      return (
+        <ChatPane
+          conv={snapshot}
+          modelEnabled={true}
+          actionBusy={false}
+          onActionBusyChange={vi.fn()}
+          approveIntent={{ current: null }}
+          onConflict={vi.fn()}
+          onApprovalError={vi.fn()}
+          onRefresh={vi.fn()}
+          readIntakeSnapshot={async (id) => {
+            const view = await apiGet<typeof conv>(`/api/conversations/${id}`)
+            setSnapshot(view)
+            return view
+          }}
+        />
+      )
+    }
+    render(<Desk />)
     const input = screen.getByLabelText('需求讨论输入框')
     const send = screen.getByRole('button', { name: '发送' })
     await user.type(input, payload.text)

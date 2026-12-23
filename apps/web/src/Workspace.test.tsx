@@ -327,13 +327,178 @@ it.each([false, true])('keeps the second unsent message after a failed refresh (
     init?.method ?? 'GET', path,
   ])).toEqual([
     ['GET', detailPath], ['POST', talkPath], ['GET', detailPath], ['POST', talkPath],
-    ['GET', detailPath], ['GET', detailPath], ['POST', talkPath], ['GET', detailPath],
+    ['GET', detailPath], ['POST', talkPath], ['GET', detailPath],
   ])
   if (withFile) {
     expect((post.mock.calls[0][0] as FormData).get('files')).toBe(firstFile)
     expect((post.mock.calls[1][0] as FormData).get('files')).toBe(nextFile)
     expect((post.mock.calls[2][0] as FormData).get('files')).toBe(nextFile)
   }
+})
+
+describe('Workspace private operation recovery', () => {
+  async function open(id: string, read: (original: ConvView) => Response | Promise<Response>, post: (body: unknown) => Response | Promise<Response>) {
+    const original = makeConv({ id, messages: [{ at: '', role: 'user', text: '原私有讨论' }] })
+    const item = makeItem()
+    vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === '/api/projects') return jsonResponse({ ...projectsResponse(), projects: ['demo', 'beta'] })
+      if (path === '/api/conversations') return jsonResponse({ conversations: [original] })
+      if (path.startsWith('/api/items?project=')) return jsonResponse({ items: [item] })
+      if (path === `/api/conversations/${id}`) return read(original)
+      if (path === '/api/conversations/talk') return post(init?.body)
+      if (path.startsWith('/api/issues/discussion?')) return jsonResponse({ item, messages: [] })
+      throw new Error('unexpected: ' + path)
+    }))
+    render(<Workspace />)
+    const user = userEvent.setup()
+    const select = async () => user.click(await screen.findByRole('button', { name: /原私有讨论/ }))
+    await select()
+    const input = await screen.findByRole('textbox', { name: '需求讨论输入框' })
+    const chat = () => within(screen.getByRole('region', { name: '对话' }))
+    const send = () => user.click(chat().getByRole('button', { name: '发送' }))
+    return { user, select, input, chat, send }
+  }
+
+  function fill(input: HTMLElement, value: string, file: File) {
+    fireEvent.change(input, { target: { value } })
+    fireEvent.paste(input, { clipboardData: { files: [file], items: [] } })
+  }
+
+  it.each(['hang', '503'])('shows the saved 499 message and file even if a follow-up read would %s', async (failure) => {
+    const id = `saved-499-${failure}`
+    const ref = `/api/conversations/${id}/materials/saved`
+    const file = new File(['spec'], 'spec.txt')
+    const message = '服务端已保存这条消息'
+    const read = vi.fn()
+      .mockImplementationOnce((original: ConvView) => jsonResponse(original))
+      .mockImplementationOnce((original: ConvView) => jsonResponse({ ...original, messages: [...original.messages, {
+        at: '', role: 'user', text: message, attachments: [{ id: 'saved', name: file.name, size: file.size, ref }],
+      }] }))
+      .mockImplementation(() => failure === '503' ? jsonResponse({}, 503) : new Promise<Response>(() => {}))
+    const post = vi.fn(() => jsonResponse({}, 499))
+    const { user, input, chat, send } = await open(id, read, post)
+    fill(input, message, file)
+    await send()
+    expect(await chat().findByRole('alert')).toHaveTextContent('结果未确认')
+    await user.click(chat().getByRole('button', { name: '核对原操作' }))
+    const edit = await chat().findByRole('button', { name: '已核对，继续编辑' })
+    expect(chat().getByText(message, { selector: 'p' })).toBeVisible()
+    expect(chat().getByRole('link', { name: '下载 spec.txt' })).toHaveAttribute('href', ref + '?download=1')
+    await user.click(edit)
+    expect(input).toBeEnabled()
+    expect(input).toHaveValue(message)
+    expect(chat().getByRole('button', { name: '移除 spec.txt' })).toBeEnabled()
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(post).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores an older refresh that finishes after the verified snapshot is displayed', async () => {
+    let finishRefresh!: (response: Response) => void
+    const refresh = new Promise<Response>((resolve) => { finishRefresh = resolve })
+    const read = vi.fn()
+      .mockImplementationOnce((original: ConvView) => jsonResponse(original))
+      .mockReturnValueOnce(refresh)
+      .mockImplementationOnce((original: ConvView) => jsonResponse({
+        ...original, messages: [...original.messages, { at: '', role: 'user', text: '核对读取的已保存文字' }],
+      }))
+    const post = vi.fn(() => jsonResponse({}, 499))
+    const { user, select, input, chat, send } = await open('verify-beats-refresh', read, post)
+    fireEvent.change(input, { target: { value: '核对读取的已保存文字' } })
+    await send()
+    await chat().findByRole('alert')
+    await select()
+    expect(read).toHaveBeenCalledTimes(2)
+    await user.click(chat().getByRole('button', { name: '核对原操作' }))
+    const edit = await chat().findByRole('button', { name: '已核对，继续编辑' })
+    await act(async () => finishRefresh(jsonResponse(read.mock.calls[0][0])))
+    expect(chat().getByText('核对读取的已保存文字', { selector: 'p' })).toBeVisible()
+    await user.click(edit)
+    expect(input).toBeEnabled()
+    expect(read).toHaveBeenCalledTimes(3)
+    expect(post).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['conversation', 'project'])('can recheck after leaving the %s while an older check is pending', async (scope) => {
+    let finishOldCheck!: (response: Response) => void
+    const slow = new Promise<Response>((resolve) => { finishOldCheck = resolve })
+    const read = vi.fn<(original: ConvView) => Response | Promise<Response>>((original) => jsonResponse(original))
+      .mockImplementationOnce((original) => jsonResponse(original))
+      .mockReturnValueOnce(slow)
+      .mockImplementationOnce((original) => jsonResponse(original))
+      .mockImplementationOnce((original) => jsonResponse({
+        ...original, messages: [...original.messages, { at: '', role: 'user', text: '返回后重新核对的文字' }],
+      }))
+    const post = vi.fn(() => jsonResponse({}, 499))
+    const { user, select, input, chat, send } = await open(`recheck-after-${scope}`, read, post)
+    fill(input, '返回后重新核对的文字', new File(['original'], 'kept.txt'))
+    await send()
+    await chat().findByRole('alert')
+    await user.click(chat().getByRole('button', { name: '核对原操作' }))
+    expect(read).toHaveBeenCalledTimes(2)
+    if (scope === 'project') {
+      await user.selectOptions(screen.getByLabelText('选择项目'), 'beta')
+      await user.selectOptions(screen.getByLabelText('选择项目'), 'demo')
+    } else {
+      await user.click(screen.getByRole('button', { name: /新建需求/ }))
+      expect(screen.getByRole('textbox', { name: '需求描述' })).toBeVisible()
+    }
+    await select()
+    const restored = await screen.findByRole('textbox', { name: '需求讨论输入框' })
+    expect(restored).toHaveValue('返回后重新核对的文字')
+    expect(restored).toBeDisabled()
+    expect(chat().getByRole('button', { name: '移除 kept.txt' })).toBeDisabled()
+    await user.click(chat().getByRole('button', { name: '核对原操作' }))
+    const edit = await chat().findByRole('button', { name: '已核对，继续编辑' })
+    await act(async () => finishOldCheck(jsonResponse({ ...read.mock.calls[0][0], issue_id: '42' })))
+    expect(chat().getByText('返回后重新核对的文字', { selector: 'p' })).toBeVisible()
+    await user.click(edit)
+    expect(restored).toBeEnabled()
+    expect(chat().getByRole('button', { name: '移除 kept.txt' })).toBeEnabled()
+    expect(read).toHaveBeenCalledTimes(4)
+    expect(post).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['unknown', 'check binding', 'late receipt', 'late failure', 'rejected'])('isolates the issue composer from a private talk at binding (%s)', async (state) => {
+    const id = `private-before-binding-${state.replace(/ /g, '-')}`
+    const read = vi.fn((original: ConvView) => jsonResponse({ ...original, issue_id: '42' }))
+      .mockImplementationOnce((original) => jsonResponse(original))
+    let receipt!: (response: Response) => void
+    const pending = new Promise<Response>((resolve) => { receipt = resolve })
+    const unknown = state === 'unknown' || state === 'check binding'
+    const post = vi.fn()
+      .mockImplementationOnce(() => {
+        if (unknown) return jsonResponse({}, 499)
+        if (state === 'rejected') return jsonResponse({}, 400)
+        return pending
+      })
+      .mockImplementation(() => jsonResponse({ conversation_id: id }))
+    const { user, input, select, chat, send } = await open(id, read, post)
+    const privateFile = new File(['private'], 'private.txt')
+    fill(input, '私有讨论材料正文', privateFile)
+    await send()
+    if (unknown) expect(await chat().findByRole('alert')).toHaveTextContent('结果未确认')
+    if (state === 'rejected') expect(await chat().findByRole('status')).toHaveTextContent('失败')
+    if (state === 'check binding') await user.click(chat().getByRole('button', { name: '核对原操作' }))
+    else await select()
+    const issueInput = await screen.findByRole('textbox', { name: '开发对话输入框' })
+    expect(issueInput).toHaveValue('')
+    const issueFile = new File(['issue'], 'issue.txt')
+    fill(issueInput, '开发对话独立草稿', issueFile)
+    if (state === 'late receipt') await act(async () => receipt(jsonResponse({ conversation_id: id })))
+    if (state === 'late failure') await act(async () => receipt(jsonResponse({}, 499)))
+    expect(issueInput).toHaveValue('开发对话独立草稿')
+    expect(chat().getByRole('button', { name: '移除 issue.txt' })).toBeEnabled()
+    expect(chat().queryByRole('button', { name: '移除 private.txt' })).not.toBeInTheDocument()
+    expect(chat().queryByRole('alert')).not.toBeInTheDocument()
+    expect(post).toHaveBeenCalledTimes(1)
+    await send()
+    expect(post).toHaveBeenCalledTimes(2)
+    const [privateBody, issueBody] = post.mock.calls.map(([body]) => body as FormData)
+    expect(privateBody.getAll('files')).toEqual([privateFile])
+    expect(issueBody.getAll('files')).toEqual([issueFile])
+    expect(JSON.parse(String(privateBody.get('payload')))).toMatchObject({ conversation_id: id, text: '私有讨论材料正文' })
+    expect(JSON.parse(String(issueBody.get('payload')))).toMatchObject({ issue: '42', text: '开发对话独立草稿' })
+  })
 })
 
 describe('Workspace issue details', () => {

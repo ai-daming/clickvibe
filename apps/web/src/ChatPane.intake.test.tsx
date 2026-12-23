@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { useState } from 'react'
 import ChatPane from './components/ChatPane'
+import { apiGet } from './api/client'
 import type { ConvView } from './api/types'
+import { normalizeConvView } from './lib/derive'
 import { jsonResponse, makeConv } from './test/helpers'
 
 afterEach(() => vi.unstubAllGlobals())
@@ -16,9 +19,18 @@ const draftView = (id: string) => makeConv({
 
 function show(conv: ConvView, enabled = true) {
   const refresh = vi.fn()
-  const pane = (snapshot: ConvView) => <ChatPane key={snapshot.project} conv={snapshot} modelEnabled={enabled}
-    actionBusy={false} approveIntent={{ current: null }} onRefresh={refresh}
-    onActionBusyChange={vi.fn()} onConflict={vi.fn()} onApprovalError={vi.fn()} />
+  function Desk({ snapshot }: { snapshot: ConvView }) {
+    const [checked, setChecked] = useState<{ origin: ConvView; view: ConvView }>()
+    const readIntakeSnapshot = async (id: string) => {
+      const view = normalizeConvView(await apiGet<ConvView>(`/api/conversations/${id}`))
+      setChecked({ origin: snapshot, view })
+      return view
+    }
+    return <ChatPane key={snapshot.project} conv={checked?.origin === snapshot ? checked.view : snapshot} modelEnabled={enabled}
+      actionBusy={false} approveIntent={{ current: null }} onRefresh={refresh} readIntakeSnapshot={readIntakeSnapshot}
+      onActionBusyChange={vi.fn()} onConflict={vi.fn()} onApprovalError={vi.fn()} />
+  }
+  const pane = (snapshot: ConvView) => <Desk snapshot={snapshot} />
   const view = render(pane(conv))
   return { refresh, update: (snapshot: ConvView) => view.rerender(pane(snapshot)) }
 }
@@ -32,14 +44,12 @@ describe('ChatPane intake', () => {
       .mockResolvedValueOnce(jsonResponse(changed))
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
-    const view = show(original)
+    show(original)
     await user.click(screen.getByRole('checkbox'))
     await user.click(screen.getByRole('button', { name: reuse ? '沿用已有单 #7' : '确认新建' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('草稿')
     await user.click(screen.getByRole('button', { name: '核对原操作' }))
-    expect(await screen.findByText(/草稿或开工授权已更新，正在更新会话/)).toBeVisible()
-    expect(screen.getByRole('button', { name: '确认新建' })).toBeDisabled()
-    view.update(changed)
+    expect(await screen.findByText(/草稿或开工授权已更新，请重新核对/)).toBeVisible()
     expect(screen.getByRole('checkbox')).not.toBeChecked()
     expect(screen.getByRole('button', { name: '确认新建' })).toBeDisabled()
     expect(screen.getByText(/新候选/)).toBeVisible()
@@ -64,13 +74,11 @@ describe('ChatPane intake', () => {
     expect(screen.getByRole('button', { name: '沿用已有单 #7' })).toBeDisabled()
     expect(screen.getByRole('button', { name: '确认新建' })).toBeDisabled()
     await user.click(screen.getByRole('button', { name: '核对原操作' }))
-    expect(await screen.findByText(/已核实.*#42/)).toBeVisible()
+    expect(await screen.findByRole('button', { name: '回看原讨论' })).toBeVisible()
     expect(fetchMock.mock.calls.map(([path]) => path)).toEqual([
       '/api/conversations/confirm',
       '/api/conversations/pending-confirm',
     ])
-    view.update(bound)
-    expect(screen.getByRole('button', { name: '回看原讨论' })).toBeVisible()
   })
 
   it('preserves a discussion attachment for manual review after a lost response and navigation', async () => {
@@ -100,7 +108,6 @@ describe('ChatPane intake', () => {
     const edit = await screen.findByRole('button', { name: '已核对，继续编辑' })
     expect(screen.getByRole('textbox', { name: '需求讨论输入框' })).toHaveValue('补充截图')
     expect(screen.getByRole('button', { name: '移除 shot.png' })).toBeDisabled()
-    view.update(recorded)
     expect(screen.getByRole('link', { name: '下载 shot.png' })).toHaveAttribute('href', '/api/conversations/pending-material/materials/m1?download=1')
     fireEvent.error(screen.getByRole('img', { name: 'shot.png' }))
     expect(screen.getByText('无法预览 shot.png，可下载原文件')).toBeVisible()
@@ -126,7 +133,7 @@ describe('ChatPane intake', () => {
       .mockResolvedValueOnce(jsonResponse(recorded))
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
-    const view = show(original)
+    show(original)
     const composer = screen.getByRole('textbox', { name: '需求讨论输入框' })
     const send = screen.getByRole('button', { name: '发送' })
     await user.type(composer, '排队补充')
@@ -140,7 +147,6 @@ describe('ChatPane intake', () => {
     expect(screen.queryByRole('button', { name: '已核对，继续编辑' })).not.toBeInTheDocument()
     expect(send).toBeDisabled()
     await user.click(check)
-    view.update(recorded)
     await user.click(await screen.findByRole('button', { name: '已核对，继续编辑' }))
     expect(send).toBeEnabled()
     expect(composer).toHaveValue('排队补充')
@@ -174,7 +180,7 @@ describe('ChatPane intake', () => {
     expect(fetchMock).toHaveBeenCalledOnce()
   })
 
-  it.each([false, true])('keeps unconfirmed input when its conversation binds (explicit check=%s)', async (checkBinding) => {
+  it.each([false, true])('keeps unconfirmed input out of the issue composer at binding (explicit check=%s)', async (checkBinding) => {
     const original = makeConv({ id: `talk-bound-${checkBinding}` })
     const bound = { ...original, issue_id: '42', messages: [{
       role: 'user', at: '2026-12-24T00:00:00Z', text: '同文补充',
@@ -187,13 +193,11 @@ describe('ChatPane intake', () => {
     await user.click(screen.getByRole('button', { name: '发送' }))
     if (checkBinding) {
       await user.click(await screen.findByRole('button', { name: '核对原操作' }))
-      expect(await screen.findByText(/已核实原会话绑定 Issue #42/)).toBeVisible()
-      expect(screen.getByRole('textbox', { name: '需求讨论输入框' })).toHaveValue('同文补充')
-      expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
+    } else {
+      view.update(bound)
     }
-    view.update(bound)
-    expect(screen.getByRole('tablist', { name: '工单内容' })).toBeVisible()
-    expect(screen.getByRole('textbox', { name: '开发对话输入框' })).toHaveValue('同文补充')
+    expect(await screen.findByRole('tablist', { name: '工单内容' })).toBeVisible()
+    expect(screen.getByRole('textbox', { name: '开发对话输入框' })).toHaveValue('')
     expect(screen.queryByRole('button', { name: '核对原操作' })).not.toBeInTheDocument()
     const expectedPaths = ['/api/conversations/talk']
     if (checkBinding) expectedPaths.push(`/api/conversations/${original.id}`)

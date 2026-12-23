@@ -15,11 +15,8 @@ import type { OpsLocateTarget } from './ops/contracts'
 export { devDividerApplies, devDividerIndex } from './ChatTimeline'
 export { pendingDraft } from './intakeOperation'
 
-// ChatPane is the non-breaking single conversation flow: the same timeline
-// and the same composer survive issue creation. Before binding, the round
-// is an intake discussion with draft confirmation; after binding, the same
-// input switches to development conversation (project + issue) and a
-// divider marks「已创建 Issue #id」in the timeline.
+// The timeline and unsent draft follow the conversation through binding.
+// Input submitted in a private operation belongs to that operation.
 interface Props extends ApprovalProps {
   conv: ConvView
   // Issue-side discussion messages (Lead questions + issue comments) for
@@ -30,6 +27,7 @@ interface Props extends ApprovalProps {
   onLocate?: (target: OpsLocateTarget) => void
   modelEnabled: boolean
   roundTimeoutMs?: number
+  readIntakeSnapshot: (id: string) => Promise<ConvView | undefined>
 }
 
 export default function ChatPane(props: Props) {
@@ -55,8 +53,12 @@ const ACTION_LABELS: Record<string, string> = {
   reject_body: '拒绝正文修改',
 }
 
-function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeoutMs, onLocate, ...approval }: Props) {
+function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeoutMs, onLocate, readIntakeSnapshot, ...approval }: Props) {
   const { actionBusy, onActionBusyChange, onConflict, onRefresh } = approval
+  const devMode = !!conv.issue_id
+  const [inputOwner, setInputOwner] = useState<'private-draft' | 'private-talk' | 'issue'>(() =>
+    devMode ? 'issue' : pendingTalk(conv) ? 'private-talk' : 'private-draft',
+  )
   const [text, setText] = useState(() => pendingTalk(conv)?.text ?? '')
   const [atts, setAtts] = useState<AttachmentSet>(() => {
     const talk = pendingTalk(conv)
@@ -89,16 +91,23 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
     requestId: string; refsJson: string; files: File[]; replyHold: string | null
   } | null>(null)
 
-  // Preserve typed input across refreshes: ChatPane re-renders when the
-  // discussion updates but is not remounted (keyed by the selected view),
-  // so text and attachments simply stay where the user left them.
-  const devMode = !!conv.issue_id
+  if (devMode && inputOwner !== 'issue') {
+    // A first binding keeps an ordinary unsent draft. Once used for a
+    // private send, the input can only be recovered as part of that talk.
+    if (inputOwner === 'private-talk') {
+      setText('')
+      setAtts({ files: [], refs: [] })
+    }
+    setError(null)
+    setInputOwner('issue')
+  }
   const draft = pendingDraft(conv)
   const clearComposer = useCallback(() => {
     setText('')
     setAtts({ files: [], refs: [] })
+    setInputOwner('private-draft')
   }, [])
-  const intake = useIntakeOperation(conv, roundTimeoutMs, onRefresh, clearComposer)
+  const intake = useIntakeOperation(conv, roundTimeoutMs, onRefresh, readIntakeSnapshot, clearComposer)
   const privateLocked = !devMode && (!modelEnabled || intake.running || !!intake.pending)
   const composerDisabled = busy || privateLocked
   // Reconcile an unchanged operation on its original endpoint even after a
@@ -144,6 +153,7 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
       return
     }
     if (!devMode) {
+      setInputOwner('private-talk')
       await intake.send(text, files, atts.refs, async () => {
         const turn = await apiTalk<TalkTurn>({
           project: conv.project, conversation_id: conv.id, text: trimmed, attachments: validRefs,
