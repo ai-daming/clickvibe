@@ -128,6 +128,11 @@ export default function OpsRuntime({ lockedProject, project, onOpenIssue }: OpsV
           className="flex flex-wrap items-center gap-2 rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger"
         >
           <span>{error}</span>
+          {lockedProject && (
+            <span data-testid="runtime-queue-error-scope" className="break-words text-xs">
+              项目 {project || '未指定'} 的合并队列读取范围：GET /api/status 项目列表（合并队列）。
+            </span>
+          )}
           <button
             type="button"
             onClick={() => void load()}
@@ -152,7 +157,7 @@ export default function OpsRuntime({ lockedProject, project, onOpenIssue }: OpsV
           </ProjectQueue>
           <p className="text-xs text-inkMuted" data-testid="runtime-meta">{meta}</p>
           <p className="text-xs text-inkMuted" data-testid="runtime-queue-note">
-            队列只表示当前合并顺序；已批准、等待合并、实际合入和平台回执请在来源工单的交付记录中核对，队列中没有记录不等于已合入。
+            队列只表示当前合并顺序；进入工单后点“协作记录”核对交付（已批准、等待合并、实际合入和平台回执），队列中没有记录不等于已合入。
           </p>
         </>
       ) : <RuntimeData status={status} onOpenIssue={onOpenIssue} />)}
@@ -485,11 +490,15 @@ function QueueRow({
   const stage = ciWait ? 'checks' : entry.stage
   let waitDetail = ''
   if (wait) {
-    waitDetail = ciWait
-      ? `等待 CI 完成：已查询 ${wait.count} 次 · 下次查询：${formatTime(wait.next)}`
-      : `外部故障自动重试（步骤：${knownName(WAIT_KIND_NAMES, wait.kind)}）· 第 ${
-          wait.count
-        } 次重试 · 下次重试：${formatTime(wait.next)}`
+    if (ciWait) {
+      waitDetail = `等待 CI 完成：已查询 ${wait.count} 次（仅查询托管 CI 检查结果，不会重新执行检查）· 下次查询：${formatTime(wait.next)}`
+    } else if (wait.kind === 'checks') {
+      waitDetail = `外部故障退避：仅查询托管 CI 检查结果，不会重新执行检查 · 第 ${wait.count} 次重试 · 下次重试：${formatTime(wait.next)}`
+    } else {
+      waitDetail = `外部故障自动重试（步骤：${knownName(WAIT_KIND_NAMES, wait.kind)}）· 第 ${
+        wait.count
+      } 次重试 · 下次重试：${formatTime(wait.next)}`
+    }
     if (wait.reason) waitDetail += ` · 原因：${wait.reason}`
   }
   return (
