@@ -18,6 +18,10 @@ const cleanup = {
   ],
   estimated_bytes: 576, estimated_allocated_bytes: 4096,
 } satisfies NonNullable<StorageResponse['retention']>['batches'][number]
+const executedCopy = {
+  scope: 'server_artifact', owner: 'demo#643', target: 'expired-copy', reason: 'temporary_expired',
+  eligible_at: at, estimated_bytes: 576, estimated_allocated_bytes: 4096,
+}
 
 export const detailedStorage: Partial<StorageResponse> = {
   inventory: {
@@ -70,9 +74,14 @@ export const detailedStorage: Partial<StorageResponse> = {
     at,
     batches: [cleanup, { ...cleanup, batch: 'cleanup-other', project: 'other', issue: '9' }],
     runs: [
-      { ...cleanup, state: 'failed', failure: '目录不可写', released_allocated_bytes: 0 },
-      { ...cleanup, batch: 'old-record', state: 'completed', released_bytes: 512 },
-      { ...cleanup, batch: 'verified', state: 'reconciled', reconciled: true, released_allocated_bytes: 8192 },
+      { ...cleanup, state: 'failed', failure: '目录不可写', released_allocated_bytes: 0,
+        entries: [{ ...executedCopy, failure: '权限不足', released_allocated_bytes: 0 }] },
+      { ...cleanup, batch: 'old-record', state: 'completed', released_bytes: 512,
+        entries: [{ ...executedCopy, released_bytes: 512 }] },
+      { ...cleanup, batch: 'verified', state: 'reconciled', reconciled: true, released_allocated_bytes: 8192,
+        entries: [{ ...executedCopy, released_bytes: 576, released_allocated_bytes: 8192 }] },
+      { ...cleanup, batch: 'shared-copy', state: 'completed', released_bytes: 576, released_allocated_bytes: 0,
+        entries: [{ ...executedCopy, target: 'shared-copy', released_bytes: 576, released_allocated_bytes: 0 }] },
     ],
   },
 }

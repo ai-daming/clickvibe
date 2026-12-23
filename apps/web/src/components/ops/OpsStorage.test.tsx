@@ -302,4 +302,19 @@ describe('OpsStorage detailed storage contract', () => {
     const verified = within(runs).getByRole('article', { name: '清理执行批次 verified' })
     expect(verified).toHaveTextContent('已核实释放实占 8 KiB')
   })
+
+  it.each([
+    ['verified', ['实际释放内容 576 B', '已核实释放实占 8 KiB']],
+    ['cleanup-demo', ['失败：权限不足', '已核实释放实占 0 B']],
+    ['shared-copy', ['实际释放内容 576 B', '已核实释放实占 0 B']],
+    ['old-record', ['实际释放内容 512 B', '已核实释放实占 未知']],
+  ] as const)('displays execution facts for %s without preview labels', async (batch, facts) => {
+    renderDetailed()
+    const run = await screen.findByRole('article', { name: `清理执行批次 ${batch}` })
+    await userEvent.setup().click(within(run).getByText('条目明细（1 项）'))
+    const entry = within(run).getByRole('listitem')
+    expect(entry).toHaveTextContent('临时副本已到期')
+    for (const fact of facts) expect(entry).toHaveTextContent(fact)
+    expect(entry).not.toHaveTextContent(/保留 ·|符合回收条件/)
+  })
 })

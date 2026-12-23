@@ -185,7 +185,8 @@ function CleanupCard({ batch, run, id }: { batch: CleanupBatchView; run: boolean
               <li className="py-2" key={JSON.stringify([entry.scope, entry.owner, entry.target])}>
                 <p className="font-medium">{entry.path || entry.target}</p>
                 <p>
-                  {entry.reclaimable ? '符合回收条件' : '保留'} · {retentionReasonLabel(entry.reason)}
+                  {!run && (entry.reclaimable ? '符合回收条件 · ' : '保留 · ')}
+                  {retentionReasonLabel(entry.reason)}
                   {entry.eligible_at ? ` · 最早可回收 ${fmtTime(entry.eligible_at)}` : ''}
                 </p>
                 <p className="text-xs text-inkMuted tabular-nums">
