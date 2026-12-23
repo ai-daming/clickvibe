@@ -1,0 +1,258 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { render, screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import Workspace from './components/Workspace'
+import type { ApprovalContext, Item } from './api/types'
+import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+
+// #668 Web Console regression coverage through the real workbench entry:
+// the issue discussion target (the same path used by an ops jump) renders
+// the Server's approval decision facts, refreshes them with the item, and
+// keeps the existing candidate-bound approve action intact.
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+  localStorage.clear()
+})
+
+function setupIssueWorkspace(
+  getItem: () => Item,
+  options: {
+    onAction?: (body: Record<string, unknown>) => Response | Promise<Response>
+    onTalk?: () => void
+  } = {},
+) {
+  const conv = makeConv({ id: 'issue:demo#668', project: 'demo', issue_id: '668' })
+  const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+    if (path.endsWith('/api/projects')) return jsonResponse(projectsResponse())
+    if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [] })
+    if (path.endsWith('/api/items')) return jsonResponse({ items: [getItem()] })
+    if (path.startsWith('/api/issues/discussion')) {
+      const item = getItem()
+      return jsonResponse({ ...conv, project: 'demo', issue_id: item.issue.id, messages: [], item })
+    }
+    if (path.startsWith('/api/logs/collaboration')) {
+      const issue = new URLSearchParams(path.split('?')[1] ?? '').get('issue') ?? '668'
+      return jsonResponse({ project: 'demo', issue, members: [], review: { rounds: [], ready: false } })
+    }
+    if (path === '/api/conversations/talk') {
+      options.onTalk?.()
+      return jsonResponse({ conversation_id: 'dev-1', reply: '' })
+    }
+    if (path === '/api/actions') {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+      if (options.onAction) return options.onAction(body)
+      return jsonResponse({ ok: true })
+    }
+    throw new Error('unexpected fetch: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  return fetchMock
+}
+
+function approvalItem(approval?: ApprovalContext, url = 'https://github.com/ai-daming/clickvibe/pull/656', head = 'abcd0123456789') {
+  const item = makeItem({
+    project: 'demo',
+    issue: { id: '668', title: '审批详情迁移', body: '' },
+    status: 'approval',
+    pr: { id: '656', branch: 'candidate', head, base: 'base', url },
+  })
+  if (approval) item.approval = approval
+  return item
+}
+
+describe('#668 Web Console approval evidence', () => {
+  it('renders complete approval facts and keeps long paths and markup as text', async () => {
+    const markup = '<b>路径与审查文字</b>'
+    const paths = Array.from({ length: 120 }, (_, i) => `.github/workflows/check-${i}.yml`)
+    paths.push('docs/' + 'long-'.repeat(80) + markup)
+    const item = approvalItem(
+      {
+        reason: '候选命中受保护路径',
+        protected_paths: paths,
+        source: '合并队列重验',
+        reapproval_reason: '受保护路径的改动与原批准范围不同',
+        stats: { files: 121, additions: 432, deletions: 123 },
+        delivery_summary: '更新交付规则\n' + markup,
+        review_summary: '独立审查通过\n' + '逐项核对结果。'.repeat(100) + markup,
+        ci_status: 'passed',
+      },
+      'https://github.com/ai-daming/clickvibe/pull/656',
+      'a31b2752242bbb3028f5d3867e10b88f1778c353',
+    )
+    setupIssueWorkspace(() => item)
+    render(<Workspace focusIssue={{ project: 'demo', issue: '668', nonce: 1 }} />)
+
+    const panel = await screen.findByTestId('approval-evidence')
+    expect(within(screen.getByTestId('canvas-delivery')).getByTestId('approval-evidence')).toBe(panel)
+    const lines = Array.from(panel.querySelectorAll('p')).map((p) => p.textContent)
+    expect(lines.slice(0, 7)).toEqual([
+      '审批原因：候选命中受保护路径',
+      '候选来源：合并队列重验',
+      '再次审批原因：受保护路径的改动与原批准范围不同',
+      '改动统计：121 个文件，+432 / −123',
+      '交付摘要：更新交付规则\n' + markup,
+      'Reviewer 审查结论：独立审查通过\n' + '逐项核对结果。'.repeat(100) + markup,
+      '托管 CI：通过',
+    ])
+
+    const list = within(panel).getByRole('list', { name: '受保护路径（121 个）' })
+    expect(list).toHaveAttribute('tabindex', '0')
+    expect(list).toHaveClass('max-h-56', 'overflow-auto')
+    expect(Array.from(list.querySelectorAll('li')).map((li) => li.textContent)).toEqual(paths)
+    expect(panel.querySelector('b')).toBeNull()
+    expect(panel.querySelector('img')).toBeNull()
+    expect(panel.querySelector('script')).toBeNull()
+
+    const link = within(panel).getByRole('link', { name: '查看候选 PR' })
+    expect(link).toHaveAttribute('href', 'https://github.com/ai-daming/clickvibe/pull/656')
+    expect(link).toHaveAttribute('target', '_blank')
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+  })
+
+  it.each([
+    {
+      name: 'legacy record with a valid PR link',
+      approval: undefined,
+      url: 'https://example.com/pull/656',
+      stats: '暂不可用',
+      reason: '审批依据暂不可用',
+      linkVisible: true,
+    },
+    {
+      name: 'missing stats and an unsafe javascript link',
+      approval: { reason: '项目要求人工审批' },
+      url: 'javascript:void(0)',
+      stats: '暂不可用',
+      reason: '项目要求人工审批',
+      linkVisible: false,
+    },
+    {
+      name: 'measured zeros and a credential-bearing link',
+      approval: { reason: '项目要求人工审批', stats: { files: 0, additions: 0, deletions: 0 } },
+      url: 'https://user:pass@example.com/pull/656',
+      stats: '0 个文件，+0 / −0',
+      reason: '项目要求人工审批',
+      linkVisible: false,
+    },
+  ])('degrades safely and preserves approval binding: $name', async ({ approval, url, stats, reason, linkVisible }) => {
+    const head = 'abcd0123456789'
+    let current = approvalItem(approval, url, head)
+    const writes: Record<string, unknown>[] = []
+    setupIssueWorkspace(() => current, {
+      onAction: (body) => {
+        writes.push(body)
+        current = { ...current, status: 'queue' }
+        return jsonResponse({ ok: true })
+      },
+    })
+    render(<Workspace focusIssue={{ project: 'demo', issue: '668', nonce: 1 }} />)
+
+    const panel = await screen.findByTestId('approval-evidence')
+    expect(panel).toHaveTextContent('改动统计：' + stats)
+    expect(panel).toHaveTextContent('审批原因：' + reason)
+    expect(panel).toHaveTextContent('托管 CI：暂不可用')
+    expect(panel).not.toHaveTextContent('再次审批原因：')
+
+    const links = within(panel).queryAllByRole('link')
+    if (linkVisible) {
+      expect(links).toHaveLength(1)
+      expect(links[0]).toHaveAttribute('href', url)
+    } else {
+      expect(links).toHaveLength(0)
+      expect(panel).toHaveTextContent('PR 链接：暂不可用')
+      const anchors = Array.from(document.querySelectorAll('a'))
+      expect(anchors.some((a) => (a.getAttribute('href') ?? '').includes(url))).toBe(false)
+    }
+
+    const user = userEvent.setup()
+    const buttons = await screen.findAllByRole('button', { name: '批准交付' })
+    expect(buttons.length).toBeGreaterThan(0)
+    await user.click(buttons[0])
+    await vi.waitFor(() => expect(writes).toHaveLength(1))
+    const { request_id, ...payload } = writes[0]
+    expect(request_id).toMatch(/^[A-Za-z0-9_-]+$/)
+    expect(payload).toEqual({
+      project: 'demo',
+      issue: '668',
+      expected_status: 'approval',
+      head,
+      action: 'approve',
+    })
+    await vi.waitFor(() => expect(screen.queryByTestId('approval-evidence')).not.toBeInTheDocument())
+    expect(screen.queryAllByRole('button', { name: '批准交付' })).toHaveLength(0)
+  })
+
+  it('refreshes approval evidence on the issue entry and clears it after approval', async () => {
+    const head = 'feed1234'
+    let current = approvalItem(
+      {
+        reason: '首次审批原因',
+        source: '首次交付',
+        protected_paths: ['AGENTS.md'],
+        stats: { files: 1, additions: 2, deletions: 0 },
+        ci_status: 'passed',
+      },
+      'https://github.com/ai-daming/clickvibe/pull/656',
+      head,
+    )
+    const writes: Record<string, unknown>[] = []
+    const fetchMock = setupIssueWorkspace(() => current, {
+      onAction: (body) => {
+        writes.push(body)
+        current = { ...current, status: 'queue' }
+        return jsonResponse({ ok: true })
+      },
+    })
+    render(<Workspace focusIssue={{ project: 'demo', issue: '668', nonce: 1 }} />)
+
+    const panel = await screen.findByTestId('approval-evidence')
+    expect(panel).toHaveTextContent('审批原因：首次审批原因')
+    expect(within(panel).getByRole('list', { name: '受保护路径（1 个）' })).toHaveTextContent('AGENTS.md')
+
+    current = approvalItem(
+      {
+        reason: '合并队列重验命中受保护路径',
+        source: '合并队列重验',
+        reapproval_reason: '受保护改动与原批准范围不同',
+        protected_paths: ['AGENTS.md', '.github/workflows/ci.yml'],
+        stats: { files: 2, additions: 5, deletions: 1 },
+        delivery_summary: '新交付摘要',
+        review_summary: '新审查结论',
+        ci_status: 'passed',
+      },
+      'https://github.com/ai-daming/clickvibe/pull/656',
+      head,
+    )
+    const discussionCalls = () =>
+      fetchMock.mock.calls.filter(([path]) => String(path).startsWith('/api/issues/discussion')).length
+    const before = discussionCalls()
+    const user = userEvent.setup()
+    await user.type(screen.getByLabelText('开发对话输入框'), '触发审批刷新')
+    await user.click(screen.getByRole('button', { name: '发送' }))
+    await vi.waitFor(() => expect(discussionCalls()).toBeGreaterThan(before))
+
+    const refreshed = await screen.findByTestId('approval-evidence')
+    await vi.waitFor(() => expect(refreshed).toHaveTextContent('审批原因：合并队列重验命中受保护路径'))
+    expect(refreshed).toHaveTextContent('再次审批原因：受保护改动与原批准范围不同')
+    expect(within(refreshed).getByRole('list', { name: '受保护路径（2 个）' })).toHaveTextContent(
+      '.github/workflows/ci.yml',
+    )
+
+    const buttons = await screen.findAllByRole('button', { name: '批准交付' })
+    await user.click(buttons[buttons.length - 1])
+    await vi.waitFor(() => expect(writes).toHaveLength(1))
+    const { request_id, ...payload } = writes[0]
+    expect(request_id).toMatch(/^[A-Za-z0-9_-]+$/)
+    expect(payload).toEqual({
+      project: 'demo',
+      issue: '668',
+      expected_status: 'approval',
+      head,
+      action: 'approve',
+    })
+    await vi.waitFor(() => expect(screen.queryByTestId('approval-evidence')).not.toBeInTheDocument())
+    expect(screen.queryAllByRole('button', { name: '批准交付' })).toHaveLength(0)
+  })
+})
