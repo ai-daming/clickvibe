@@ -313,6 +313,7 @@ export interface QueueWaitView {
 
 export interface QueueEntryView {
   issue: string
+  position?: number
   stage: string
   drifts: number
   note?: string
@@ -323,10 +324,11 @@ export interface ProjectStatusView {
   name: string
   kind: string
   base: string
-  manual: boolean
-  require_spec: boolean
+  manual?: boolean
+  require_spec?: boolean
   queue: QueueEntryView[]
   queue_error?: boolean
+  queue_partial?: boolean
   repo?: string
   approval?: ApprovalView
 }

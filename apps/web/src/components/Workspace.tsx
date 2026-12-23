@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { apiGet } from '../api/client'
 import type { ConvView, Item, ItemsResponse, Message, TalkTurn } from '../api/types'
-import { GitBranch, Layers, PanelRight, X } from 'lucide-react'
+import { ArrowLeft, GitBranch, Layers, PanelRight, X } from 'lucide-react'
 import {
   ProjectNav,
   ProjectPicker,
@@ -36,6 +36,7 @@ import type { ApprovalLock } from './ApproveButton'
 
 interface WorkspaceProps {
   onNavigate?: () => void
+  onReturnToSystem?: () => void
   active?: boolean
   focusIssue?: FocusIssue | null
   onFocusConsumed?: () => void
@@ -114,6 +115,7 @@ function ProjectDesk({
   onLocate,
   active = true,
   onNavigate,
+  onReturnToSystem,
 }: WorkspaceProps & { scope: ProjectScope; page: Page; setPage: (page: Page) => void }) {
   const { project: current, directory } = scope
   const modelEnabled = directory?.model_enabled !== false
@@ -738,6 +740,17 @@ function ProjectDesk({
             </button>
           )}
         </div>
+        {onReturnToSystem && (
+          <div className="flex shrink-0 border-b border-line px-3 py-1.5 sm:px-5">
+            <button
+              type="button"
+              className="inline-flex min-h-8 items-center gap-1.5 rounded px-2 text-sm font-medium text-accent hover:bg-accentSoft"
+              onClick={onReturnToSystem}
+            >
+              <ArrowLeft size={15} aria-hidden="true" /> 返回系统中心
+            </button>
+          </div>
+        )}
         {!desk && active && (
           <div className="cv-page">
             <ProjectPage
