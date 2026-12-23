@@ -339,7 +339,8 @@ func (s *Server) projectViews(ctx context.Context, now time.Time) []projectView 
 	out := make([]projectView, 0, len(names))
 	for _, n := range names {
 		pr := s.projects[n]
-		v := projectView{Name: n, Kind: pr.Kind, Base: pr.Base, Manual: pr.Manual, RequireSpec: pr.RequireSpec, Queue: []queueEntryView{}}
+		approval := projectApproval(pr)
+		v := projectView{Name: n, Kind: pr.Kind, Base: pr.Base, Manual: pr.Manual, RequireSpec: pr.RequireSpec, Queue: []queueEntryView{}, Repo: projectRepo(ctx, pr), Approval: &approval}
 		lane, err := laneEntries(ctx, pr)
 		if err != nil {
 			v.QueueError = true
