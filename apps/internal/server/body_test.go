@@ -696,6 +696,7 @@ func TestBodyProposalSurvivesReleaseAndApplyingGuards(t *testing.T) {
 // confirmed proposal replaces the content, never the provenance, and a
 // marker carried inside the proposal can neither replace nor fake it.
 func TestBodyProposalPreservesRequestMarker(t *testing.T) {
+	t.Parallel()
 	current := "goal\n\n<!-- clickvibe:request:direct-ab12 -->"
 	got := preserveRequestMarker(current, "new body")
 	if !strings.Contains(got, "new body") || !strings.Contains(got, "clickvibe:request:direct-ab12") {

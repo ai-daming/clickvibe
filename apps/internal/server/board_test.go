@@ -441,6 +441,7 @@ func TestBoardReadGuards(t *testing.T) {
 }
 
 func TestBoardDisabled(t *testing.T) {
+	t.Parallel()
 	pr, f := boardRepo(t, "demo", "opaque")
 	s, err := New(t.TempDir(), []p.Project{pr}, map[string]p.Host{"demo": f}, false)
 	if err != nil {

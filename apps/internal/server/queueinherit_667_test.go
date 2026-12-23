@@ -32,6 +32,7 @@ func (h *reparkHost) Publish(ctx context.Context, i p.Issue, b, head, base, summ
 // same immutable origin trace and the second synthesis still inherits —
 // the human clicks once, the trace never names a synthesis.
 func TestQueueInheritsOriginalApprovalAcrossRepeatedAdvances(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	h := &reparkHost{fixture: f}
 	s.hosts[pr.Name] = h
@@ -100,6 +101,7 @@ func TestQueueInheritsOriginalApprovalAcrossRepeatedAdvances(t *testing.T) {
 // human approval with the bounded reason in the audit, and approving the
 // exact synthesized head then merges.
 func TestQueueLegacySlotWithoutApprovalFailsClosed(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	ctx := t.Context()
 	candidateFile(t, pr, "one.txt", "reviewed candidate change\n")
@@ -164,6 +166,7 @@ func TestQueueLegacySlotWithoutApprovalFailsClosed(t *testing.T) {
 // with the cause in the audit, and never blocks on an internal git error:
 // the round rests at the approval hold instead.
 func TestQueueUnprovableApprovalTraceFailsClosed(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	ctx := t.Context()
 	j, r := readyFor(t, s, "opaque", "one.txt")
@@ -219,6 +222,7 @@ func TestQueueUnprovableApprovalTraceFailsClosed(t *testing.T) {
 // the scoped entries byte for byte, so a changed protected file — added,
 // removed or rewritten — demands a fresh human approval.
 func TestQueueProtectedDiffChangeRefusesInheritance(t *testing.T) {
+	t.Parallel()
 	_, _, pr, _ := setup(t, false)
 	pr.Manual = false
 	pr.ProtectedPaths = []string{"secure/**"}
@@ -267,6 +271,7 @@ func TestQueueProtectedDiffChangeRefusesInheritance(t *testing.T) {
 // baseline with the same protected diff, and merges on the inherited
 // approval — no second click.
 func TestQueueProtectedPathProjectInheritsOnIdenticalScopedDiff(t *testing.T) {
+	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	pr.Manual = false
 	pr.ProtectedPaths = []string{"secure/**"}
@@ -329,6 +334,7 @@ func TestQueueProtectedPathProjectInheritsOnIdenticalScopedDiff(t *testing.T) {
 // with it, and nothing merges (#667 condition 3 via the existing digest
 // gate).
 func TestQueueFeedbackDuringLaneWithdrawsApprovedCandidate(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	ctx := t.Context()
 	j, r := readyFor(t, s, "opaque", "one.txt")
@@ -358,6 +364,7 @@ func TestQueueFeedbackDuringLaneWithdrawsApprovedCandidate(t *testing.T) {
 // withdraws the round too: no inheritance may cross a changed acceptance
 // basis.
 func TestQueueEditedRequirementWithdrawsApprovedCandidate(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	ctx := t.Context()
 	j, r := readyFor(t, s, "opaque", "one.txt")
@@ -386,6 +393,7 @@ func TestQueueEditedRequirementWithdrawsApprovedCandidate(t *testing.T) {
 // Conflict rework goes through a new independent review. Only the
 // protected-path approval can survive, and only for the same protected edit.
 func TestQueueConflictReworkRejudgesHumanApproval(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, protectedEdit   string
 		manual, needsApproval bool
@@ -445,6 +453,7 @@ func TestQueueConflictReworkRejudgesHumanApproval(t *testing.T) {
 // same platform message id as both request and message correlation. Any
 // other shape cannot be treated as human approval evidence.
 func TestApprovalTraceCredentialsMatchChannelContracts667(t *testing.T) {
+	t.Parallel()
 	valid := []approvalTrace{
 		{Source: "web", Actor: "web:basic:alice", RequestID: "req-1"},
 		{Source: "web", Actor: "web:bearer:0123456789ab", RequestID: "web-0123456789abcdef0123456789abcdef"},
@@ -488,6 +497,7 @@ func TestApprovalTraceCredentialsMatchChannelContracts667(t *testing.T) {
 // empty), inheritance must compare the whole tree delta and refuse any
 // business change beyond the approved candidate.
 func TestQueueProtectedTargetBranchComparesWholeDelta667(t *testing.T) {
+	t.Parallel()
 	_, _, pr, _ := setup(t, false)
 	pr.Manual = false
 	pr.ProtectedBranches = []string{pr.Base}
@@ -536,6 +546,7 @@ func TestQueueProtectedTargetBranchComparesWholeDelta667(t *testing.T) {
 // refusal with the bounded cause, never be swallowed as an empty scoped
 // delta that auto-authorizes.
 func TestQueueInvalidProtectedPatternFailsClosed667(t *testing.T) {
+	t.Parallel()
 	_, _, pr, _ := setup(t, false)
 	pr.Manual = false
 	pr.ProtectedPaths = []string{"[bad"}
@@ -567,6 +578,7 @@ func TestQueueInvalidProtectedPatternFailsClosed667(t *testing.T) {
 // subsequent origin diff fails. The failure must fail closed, keep a bounded
 // redacted cause, and never auto-authorize.
 func TestQueueOriginDiffFailureAfterAncestryFailsClosed667(t *testing.T) {
+	t.Parallel()
 	_, _, pr, _ := setup(t, false)
 	pr.Manual = true
 	ctx := t.Context()
@@ -601,6 +613,7 @@ func TestQueueOriginDiffFailureAfterAncestryFailsClosed667(t *testing.T) {
 // bounded refusal audit; the refusal record persists across a Server
 // restart and the exact synthesized head still requires a fresh approval.
 func TestQueueInvalidApprovalCredentialsPersistRefusalAudit667(t *testing.T) {
+	t.Parallel()
 	s, f, pr, root := setup(t, true)
 	ctx := t.Context()
 	j, r := readyFor(t, s, "opaque", "one.txt")
@@ -672,6 +685,7 @@ func TestQueueInvalidApprovalCredentialsPersistRefusalAudit667(t *testing.T) {
 // no-difference verdict; it is candidate-bound and survives a Server restart
 // through the ordinary delivery audit query.
 func TestQueueInheritanceAuditPersistsAcrossRestart667(t *testing.T) {
+	t.Parallel()
 	s, f, pr, root := setup(t, true)
 	ctx := t.Context()
 	j, r := readyFor(t, s, "opaque", "one.txt")
@@ -731,6 +745,7 @@ func TestQueueInheritanceAuditPersistsAcrossRestart667(t *testing.T) {
 // on a protected branch re-synthesized cleanly on an advanced baseline
 // inherits the approval and merges without a second click.
 func TestQueueProtectedTargetBranchInheritsCleanResynthesis667(t *testing.T) {
+	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	pr.Manual = false
 	pr.ProtectedBranches = []string{pr.Base}
@@ -772,6 +787,7 @@ func TestQueueProtectedTargetBranchInheritsCleanResynthesis667(t *testing.T) {
 // Without a current human gate, queue re-verification authorizes the exact
 // synthesis without creating a human approval trace.
 func TestQueueSynthesizedUnprotectedMergesWithoutApproval(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, r := parkOne(t, s, f, pr)
 	ctx := t.Context()
@@ -802,6 +818,7 @@ func TestQueueSynthesizedUnprotectedMergesWithoutApproval(t *testing.T) {
 // to the synthesis head with a baseline it was not approved on, still
 // fails closed.
 func TestQueueFreshApprovalOfSynthesisInheritsOnFurtherAdvance(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	// Two forced publish-time reparks: the inherited syntheses below must
 	// each re-park on a further advance and still inherit the same fresh

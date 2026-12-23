@@ -196,6 +196,7 @@ func TestLogsQueryLimitWindows(t *testing.T) {
 // source reclaim then dedupes against the correct record — the archived
 // original wins — never a panic, a wrong replacement or a duplicate.
 func TestLogsQueryLimitTrimResidueOrder(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	logEvent(t, s, j.Claim, "e1", "done", "first result", seed.head)
@@ -239,6 +240,7 @@ func TestLogsQueryLimitTrimResidueOrder(t *testing.T) {
 // an absent kind answers empty without a panic, and a positive limit
 // agrees with the same query's newest answer.
 func TestLogsQueryArtifactExportResidue(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	d1 := putArtifact(t, s, "demo", "opaque", "temporary/a.png", "shot bytes")
@@ -366,6 +368,7 @@ func TestLogsQueryArtifactExportResidue(t *testing.T) {
 // with different content is still a conflict, in the query and in a
 // replay alike.
 func TestCompactionResidueNoResurrect(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	cmd := logEvent(t, s, j.Claim, "c1", "command", "rm -rf build")

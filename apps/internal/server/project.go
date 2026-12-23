@@ -323,6 +323,7 @@ func (e *blockedErr) Unwrap() error { return e.err }
 func errBlockedRefs(refs ...string) error {
 	return &blockedErr{err: fmt.Errorf("%w: %s", errBlocked, strings.Join(refs, ", ")), refs: refs}
 }
+
 var dep = regexp.MustCompile(`(?im)^[ \t]*(?:depends-on|dependencies):[ \t]*(.*)$`)
 var depID = regexp.MustCompile(`(?:([\w./-]+))?#([\w.-]+)`)
 
