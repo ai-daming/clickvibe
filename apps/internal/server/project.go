@@ -155,6 +155,8 @@ func policy(pr p.Project) string {
 type delivery struct {
 	// Destination of the original approval if checks finish asynchronously.
 	ApprovalMessage string `json:",omitempty"`
+	// ApprovalReason explains why the verified candidate needs fresh human approval.
+	ApprovalReason string `json:",omitempty"`
 
 	// Issue is the issue this delivery belongs to. The decision ref is
 	// keyed by a one-way hash, so a scanned record maps back to its issue
