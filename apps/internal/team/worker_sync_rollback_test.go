@@ -87,11 +87,21 @@ func assertNoMergeState(t *testing.T, wt string) {
 
 func TestSyncBaselineMergesAdvancedBaseline(t *testing.T) {
 	t.Parallel()
-	tm, m, repo, base := syncBaselineFixture(t)
+	tm, m, repo, _ := syncBaselineFixture(t)
 
 	// Lead integrates a new file into the baseline after the clone exists,
 	// so the object genuinely needs the one-way import.
 	integrated := advanceBaseline(t, tm, repo, "from_lead.txt", "from lead\n")
+
+	// The worker also committed a divergent step after cloning, so the
+	// sync must produce a genuine two-parent merge rather than a
+	// fast-forward.
+	privateGitTestRun(t, m.wt, "commit", "--allow-empty", "-qm", "worker step")
+	workerHead := syncWorktreeHEAD(t, m.wt)
+
+	// Snapshot the trusted repository refs so the sync can be shown to
+	// leave them byte-identical, whatever they are called.
+	trustedRefs := privateGitTestRefs(t, repo)
 
 	got, err := tm.syncBaseline(t.Context(), m)
 	if err != nil {
@@ -108,20 +118,22 @@ func TestSyncBaselineMergesAdvancedBaseline(t *testing.T) {
 	if data, err := os.ReadFile(filepath.Join(m.wt, "from_lead.txt")); err != nil || string(data) != "from lead\n" {
 		t.Fatalf("integrated file missing after sync: %q %v", data, err)
 	}
-	if head := syncWorktreeHEAD(t, m.wt); head == base || head == integrated {
-		t.Fatalf("worktree HEAD %q must be a fresh merge of %s and %s", head, base, integrated)
+	head := syncWorktreeHEAD(t, m.wt)
+	if head == workerHead || head == integrated {
+		t.Fatalf("worktree HEAD %q must be a fresh merge of %s and %s", head, workerHead, integrated)
 	}
 	parents := strings.Split(privateGitTestRun(t, m.wt, "rev-list", "--parents", "-n", "1", "HEAD"), " ")
-	if len(parents) != 3 || parents[1] != base || parents[2] != integrated {
-		t.Fatalf("merge parents = %v, want [%s %s]", parents, base, integrated)
+	if len(parents) != 3 || parents[1] != workerHead || parents[2] != integrated {
+		t.Fatalf("merge parents = %v, want [%s %s]", parents, workerHead, integrated)
 	}
 	if status := syncWorktreeStatus(t, m.wt); status != "" {
 		t.Fatalf("clean sync left dirty status:\n%s", status)
 	}
 	assertNoMergeState(t, m.wt)
-	// One-way flow: the trusted repository holds no new worker refs.
-	if refs := privateGitTestRefs(t, repo); strings.Contains(refs, m.start) && !strings.Contains(refs, "main") {
-		t.Fatalf("sync moved trusted refs:\n%s", refs)
+	// One-way flow: the trusted repository refs are exactly as they were
+	// before the sync, no new worker refs and no moved branches.
+	if refs := privateGitTestRefs(t, repo); refs != trustedRefs {
+		t.Fatalf("sync moved trusted refs:\nbefore:\n%s\nafter:\n%s", trustedRefs, refs)
 	}
 }
 
@@ -237,8 +249,8 @@ func TestSyncBaselineMergeConflictAbortsCleanly(t *testing.T) {
 	assertNoMergeState(t, m.wt)
 
 	// The baseline itself is untouched in the trusted repository.
-	if head, err := revParse(t.Context(), repo, "main"); err != nil || head != integrated {
-		t.Fatalf("conflict abort moved trusted main %s -> %s (%v)", integrated, head, err)
+	if head, err := revParse(t.Context(), repo, "HEAD"); err != nil || head != integrated {
+		t.Fatalf("conflict abort moved trusted HEAD %s -> %s (%v)", integrated, head, err)
 	}
 	if got != "" {
 		t.Fatalf("failed sync must not report a synced baseline, got %q", got)
