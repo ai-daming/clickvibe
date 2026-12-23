@@ -27,79 +27,90 @@ func TestCaptureBasePrefersSyncedBaseline(t *testing.T) {
 	}
 }
 
-// A worker that synced the Lead's integration and then delivered keeps its
-// pre-sync local commits, carries the merged baseline, and integrates as one
-// fast-forwardable candidate — the delivery contract the done path's
-// syncedBase feeding must satisfy once cv_sync writes m.syncedBase.
-func TestSyncedBaselineDeliveryKeepsPreSyncCommits(t *testing.T) {
-	t.Parallel()
-	repo := initRepoIn(t, t.TempDir())
-	base := headSHA(t, repo)
-	tm := &team{repo: repo, dir: t.TempDir(), branch: "clickvibe/synced", base: base}
-	defer tm.cleanup(context.Background())
+// A follow-up round after adoption must replace a stale synced baseline with
+// the current round base (#691): otherwise the next delivery packs adopted
+// commits again and cv_sync has no trusted host commit to import from.
+func TestResumedFollowupReplacesStaleSyncedBaseline(t *testing.T) {
+	repo, bin, dir := parallelFixture(t)
+	base0 := headSHA(t, repo)
 	ctx := t.Context()
+	tm := &team{
+		repo: repo, dir: dir, branch: "clickvibe/sync-resume",
+		base: base0, job: baseJob(repo),
+		sink:    &memSink{repo: repo},
+		members: map[string]*member{}, res: map[string]*workResult{},
+		inbox: map[string][]msg{}, busy: map[string]bool{},
+	}
+	tm.job.Base, tm.job.Branch = base0, tm.branch
+	defer tm.cleanup(context.Background())
 
-	// The in-flight worker stands on the old baseline and commits locally.
-	wt, err := tm.worktree(ctx, base, "w")
+	// The worker's first round commits on base0 and the Lead adopts it.
+	wt, err := tm.worktree(ctx, base0, "w")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(wt, "worker.txt"), []byte("before sync"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(wt, "worker.txt"), []byte("first"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	preSync, err := captureCommits(ctx, repo, wt, base, "w")
-	if err != nil || len(preSync) != 1 {
-		t.Fatalf("pre-sync capture: %v %v", preSync, err)
+	first, err := captureCommits(ctx, repo, wt, base0, "w")
+	if err != nil || len(first) != 1 {
+		t.Fatalf("first capture: %v %v", first, err)
 	}
-
-	// The Lead integrates a teammate and advances t.base.
-	other, err := tm.worktree(ctx, base, "a")
+	adopted, err := integrate(ctx, repo, dir, base0, first)
+	if err != nil {
+		t.Fatalf("adopt: %v", err)
+	}
+	// The Lead later integrates a teammate, advancing t.base beyond the
+	// adopted worker head.
+	tw, err := tm.worktree(ctx, adopted, "a")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(other, "teammate.txt"), []byte("teammate"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(tw, "teammate.txt"), []byte("teammate"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	teammate, err := captureCommits(ctx, repo, other, base, "a")
+	teammate, err := captureCommits(ctx, repo, tw, adopted, "a")
 	if err != nil || len(teammate) != 1 {
 		t.Fatalf("teammate capture: %v %v", teammate, err)
 	}
-	newBase, err := integrate(ctx, repo, tm.dir, base, teammate)
+	roundBase, err := integrate(ctx, repo, dir, adopted, teammate)
 	if err != nil {
-		t.Fatalf("lead integrate: %v", err)
+		t.Fatalf("teammate integrate: %v", err)
 	}
 
-	// cv_sync (one-way trusted-repo → private-clone import, then a sandboxed
-	// merge) brings the new baseline into the worker's clone. The fixture
-	// mirrors the product's import so this test does not depend on the
-	// sync wave's stub body.
-	importBaselineFixture(t, repo, wt, base, newBase)
-	if out, err := exec.Command("git", "-C", wt, "-c", "user.name=clickvibe", "-c", "user.email=clickvibe@local", "merge", "--no-edit", newBase).CombinedOutput(); err != nil {
-		t.Fatalf("worker merge: %v %s", err, out)
+	// The member's previous round synced an old baseline; adoption did not
+	// clear it, so the successful resume must replace it.
+	m := &member{
+		id: "w", role: "worker", wt: wt, start: base0, syncedBase: base0, deleg: 1,
+		argv: fakeModelIn(t, bin, "worker", `echo after > after.txt`, []string{
+			`{"name":"cv_done","arguments":{"summary":"follow-up"}}`,
+		}),
 	}
-	member := &member{id: "w", wt: wt, start: base, syncedBase: newBase}
+	tm.members[m.id] = m
+	tm.res[m.id] = &workResult{id: "w", base: base0, head: first[0], deleg: 1, summary: "first", commits: first, adopted: true}
+	tm.base = roundBase
 
-	// The worker edits again and delivers: the done path captures against
-	// the synced baseline, packing pre-sync and post-sync work without the
-	// already-integrated teammate history.
-	if err := os.WriteFile(filepath.Join(wt, "worker.txt"), []byte("after sync"), 0600); err != nil {
-		t.Fatal(err)
+	res := tm.workerTurn(ctx, m, roundBase, nil)
+	if res.err != nil {
+		t.Fatalf("follow-up: %v", res.err)
 	}
-	effective := captureBaseLocked(member, base)
-	if effective != newBase {
-		t.Fatalf("capture base %s, want synced baseline %s", effective, newBase)
+	if res.base != roundBase || m.syncedBase != roundBase {
+		t.Fatalf("baseline after resume: result %s, syncedBase %s, want round base %s", res.base, m.syncedBase, roundBase)
 	}
-	commits, err := captureCommits(ctx, repo, wt, effective, "w")
-	if err != nil || len(commits) != 1 {
-		t.Fatalf("done capture: %v %v", commits, err)
+	if m.start != roundBase {
+		t.Fatalf("resumed checkout start %s, want round base %s", m.start, roundBase)
 	}
-	head := commits[len(commits)-1]
-	if ok, err := gitIsAncestor(ctx, repo, newBase, head); err != nil || !ok {
-		t.Fatalf("synced baseline ancestry: %v %v", ok, err)
+	if len(res.commits) != 1 {
+		t.Fatalf("follow-up commits: %v", res.commits)
+	}
+	head := res.commits[0]
+	if ok, err := gitIsAncestor(ctx, repo, roundBase, head); err != nil || !ok {
+		t.Fatalf("delivery ancestry against round base: %v %v", ok, err)
 	}
 	for name, want := range map[string]string{
-		"worker.txt":   "after sync",
+		"worker.txt":   "first",
 		"teammate.txt": "teammate",
+		"after.txt":    "after",
 	} {
 		out, err := exec.Command("git", "-C", repo, "show", head+":"+name).CombinedOutput()
 		if err != nil || strings.TrimSpace(string(out)) != want {
@@ -108,52 +119,5 @@ func TestSyncedBaselineDeliveryKeepsPreSyncCommits(t *testing.T) {
 	}
 	if st, err := exec.Command("git", "-C", wt, "status", "--porcelain").CombinedOutput(); err != nil || strings.TrimSpace(string(st)) != "" {
 		t.Fatalf("dirty worktree after delivery: %q %v", st, err)
-	}
-
-	// The Lead integrates the delivery over the synced baseline as one
-	// fast-forward, with no re-merge of the teammate's contribution.
-	cand, err := integrate(ctx, repo, tm.dir, newBase, commits)
-	if err != nil {
-		t.Fatalf("integrate delivery: %v", err)
-	}
-	if ok, err := gitIsAncestor(ctx, repo, newBase, cand); err != nil || !ok {
-		t.Fatalf("candidate ancestry: %v %v", ok, err)
-	}
-	out, err := exec.Command("git", "-C", repo, "show", cand+":worker.txt").CombinedOutput()
-	if err != nil || strings.TrimSpace(string(out)) != "after sync" {
-		t.Fatalf("integrated worker file: %q %v", out, err)
-	}
-}
-
-// importBaselineFixture streams from..into one-way from the trusted project
-// repository into the private clone — the mirror image of
-// importPrivateCommits, as the sync wave's importBaselineCommits will do.
-func importBaselineFixture(t *testing.T, repo, wt, from, into string) {
-	t.Helper()
-	pr, pw, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	pack := exec.Command("git", "-C", repo, "pack-objects", "--stdout", "--revs")
-	pack.Stdin = strings.NewReader(into + "\n^" + from + "\n")
-	pack.Stdout = pw
-	var packErr, indexErr strings.Builder
-	pack.Stderr = &packErr
-	index := exec.Command("git", "-C", wt, "index-pack", "--stdin", "--strict")
-	index.Stdin = pr
-	index.Stderr = &indexErr
-	if err := pack.Start(); err != nil {
-		t.Fatal(err)
-	}
-	if err := index.Start(); err != nil {
-		t.Fatal(err)
-	}
-	_ = pw.Close()
-	_ = pr.Close()
-	if err := pack.Wait(); err != nil {
-		t.Fatalf("pack-objects: %v %s", err, packErr.String())
-	}
-	if err := index.Wait(); err != nil {
-		t.Fatalf("index-pack: %v %s", err, indexErr.String())
 	}
 }

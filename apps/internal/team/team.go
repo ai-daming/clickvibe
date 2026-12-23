@@ -155,7 +155,7 @@ type member struct {
 	item            string      // batch identity (request/position) of the member's current delegation
 	discussionFrom  string      // non-empty only while a worker answers a discussion; protected by t.mu
 	answerOf        *workResult // only a clean answer may retain the immediately preceding result; guarded by t.mu
-	syncedBase      string      // #691 baseline the worker last synced (starts as start; cv_sync advances it; the done path packs head ^syncedBase); guarded by t.mu
+	syncedBase      string      // #691 delivery and cv_sync baseline: the round base on resume, advanced by cv_sync; guarded by t.mu
 	// kind is the organizational role the Lead invited this reviewer with
 	// (empty delivery, specialist, consult), mustObject binds an
 	// object-only review: every formal handoff of that review must name
@@ -1195,9 +1195,8 @@ func (t *team) assign(ctx context.Context, out operation) error {
 		t.mu.Lock()
 		m.wt = wt
 		m.start = start
-		// The fresh worktree stands exactly on start: no baseline merge has
-		// happened in it yet, so any synced baseline from the member's
-		// previous checkout no longer applies (#691).
+		// The fresh checkout stands on start, so a previous baseline does
+		// not carry over (#691).
 		m.syncedBase = ""
 		t.mu.Unlock()
 		roster = append(roster, spawn{a, m, d})
@@ -1619,6 +1618,10 @@ func (t *team) workerTurn(ctx context.Context, m *member, base string, inputs []
 		}
 		t.mu.Lock()
 		m.start = head
+		// The round base is the checkout's trusted baseline for delivery
+		// and cv_sync: a stale synced baseline must not survive adoption,
+		// and sync needs a commit the trusted repository knows (#691).
+		m.syncedBase = base
 		t.mu.Unlock()
 		_ = t.logMemberEvent(ctx, m, protocol.Event{Kind: "worker_started", Text: res.item})
 	}
@@ -1665,13 +1668,10 @@ func (t *team) workerTurn(ctx context.Context, m *member, base string, inputs []
 			return
 		}
 		if out.Action == "done" {
-			// The checkout's true baseline, not the delegation's round base:
-			// a cv_sync advanced the private clone onto a newer integrated
-			// baseline, so the incremental pack and the recorded version base
-			// must exclude everything up to that synced baseline (#691) —
-			// including the worker's own pre-sync local commits, which stay in
-			// the delivery as the merge commit's first-parent chain. An unsynced
-			// worker keeps the round base, so no existing behaviour changes.
+			// Pack against the checkout's effective baseline (#691): the
+			// round base unless cv_sync advanced it. Skipping history up to
+			// the synced baseline keeps the worker's own earlier commits
+			// through the merge commit's first-parent chain.
 			t.mu.Lock()
 			effective := captureBaseLocked(m, base)
 			t.mu.Unlock()
@@ -1698,10 +1698,9 @@ func (t *team) workerTurn(ctx context.Context, m *member, base string, inputs []
 
 var errUnconfirmedDone = errors.New("worker exited after cv_done, delivery not confirmed")
 
-// captureBaseLocked returns the baseline a member's private checkout is
-// actually standing on for delivery capture: the last cv_sync'd integration
-// baseline when one applies, the delegation's round base otherwise. The
-// caller holds t.mu.
+// captureBaseLocked returns the baseline a member's checkout stands on for
+// delivery capture: its cv_sync baseline when one applies, else the
+// delegation's round base. The caller holds t.mu.
 func captureBaseLocked(m *member, base string) string {
 	if m.syncedBase != "" {
 		return m.syncedBase
