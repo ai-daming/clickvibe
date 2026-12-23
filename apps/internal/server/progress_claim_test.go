@@ -182,7 +182,7 @@ func TestClearProgressRefPaths(t *testing.T) {
 	// A stale lock file blocks the CAS delete while the ref keeps its
 	// observed value: the cleanup must report a definite failure, and the
 	// ref must survive untouched.
-	lock := filepath.Join(pr.Path, ".git", filepath.FromSlash(ref))+".lock"
+	lock := filepath.Join(pr.Path, ".git", filepath.FromSlash(ref)) + ".lock"
 	if err := os.MkdirAll(filepath.Dir(lock), 0o755); err != nil {
 		t.Fatal(err)
 	}
