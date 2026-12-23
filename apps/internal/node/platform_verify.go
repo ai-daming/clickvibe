@@ -197,6 +197,14 @@ func platformVerifyLoop(ctx context.Context, cfg Config, client *Client, logger 
 		claim, err := client.claimPlatformVerify(ctx)
 		if err != nil {
 			if ctx.Err() == nil {
+				// An older Server answers 404 for the new operation; the
+				// poll disables itself once instead of warning every cycle,
+				// and ordinary claiming is never affected.
+				var sf *serverFailure
+				if errors.As(err, &sf) && sf.status == http.StatusNotFound {
+					logger.Info("platform verify unavailable on this server; poll disabled")
+					return
+				}
 				logger.Warn("platform verify claim failed", "err", client.localFailure(err))
 			}
 			continue

@@ -7,6 +7,7 @@ package node
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -355,6 +356,26 @@ func TestPlatformVerifyFailingCommandRecordsFacts(t *testing.T) {
 	}
 	if strings.Contains(r.Cause, f.srv.URL) {
 		t.Fatalf("receipt cause carries the server URL: %q", r.Cause)
+	}
+}
+
+// TestPlatformVerifyClaimPollOlderServer proves a 404 from an older Server
+// classifies as a permanent server failure, the signal the poll loop uses to
+// disable itself without touching ordinary claiming.
+func TestPlatformVerifyClaimPollOlderServer(t *testing.T) {
+	tmp := t.TempDir()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	client := NewClient(srv.URL, "test", "", filepath.Join(tmp, "runtime"))
+	claim, err := client.claimPlatformVerify(t.Context())
+	if claim != nil {
+		t.Fatalf("unexpected claim %+v", claim)
+	}
+	var sf *serverFailure
+	if !errors.As(err, &sf) || sf.status != http.StatusNotFound {
+		t.Fatalf("error: %v, want serverFailure 404", err)
 	}
 }
 
