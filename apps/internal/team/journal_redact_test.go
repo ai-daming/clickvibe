@@ -250,3 +250,32 @@ func noteTexts(sink *memSink) []string {
 	}
 	return out
 }
+
+// A public CI identifier and a credential can each occur inside an
+// unrelated digest. Only the credential in free text should be removed.
+func TestJournalSummaryKeepsReferencesAcrossCredentialMatches(t *testing.T) {
+	t.Setenv("GITHUB_RUN_NUMBER", "1373")
+	t.Setenv("CV_INTAKE_TOKEN", "ab12")
+	tm, sink, _ := journalTeam(t)
+	core := (&durableJournal{t: tm}).core()
+	digest := strings.Repeat("1373ab12", 8)
+	core.logMeta(t.Context(), protocol.JournalSummary{
+		Version: 1, Member: "api", Session: "sess", Launch: 1373,
+		Cause: "run 1373 used ab12", Gaps: []string{"missing ab12"},
+		Model: "model-ab12", CLI: "cli-ab12",
+		Files: []protocol.JournalEntry{{Rel: "bodies/args.json", Digest: digest}},
+	})
+	js, _ := checkEvidenceSummary(t, sink)
+	if len(js.Files) != 1 || js.Files[0].Digest != digest || js.Launch != 1373 {
+		t.Errorf("structural fields changed: %+v", js)
+	}
+	if js.Cause != "run 1373 used [redacted]" || len(js.Gaps) != 1 || js.Gaps[0] != "missing [redacted]" ||
+		js.Model != "model-[redacted]" || js.CLI != "cli-[redacted]" {
+		t.Errorf("incorrect metadata redaction: %+v", js)
+	}
+	for _, kv := range checkBaseEnv() {
+		if strings.HasPrefix(kv, "GITHUB_RUN_NUMBER=") || strings.HasPrefix(kv, "CV_INTAKE_TOKEN=") {
+			t.Fatal("check inherited a filtered variable")
+		}
+	}
+}
