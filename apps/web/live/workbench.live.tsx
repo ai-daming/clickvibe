@@ -9,13 +9,19 @@ import App from '../src/App'
 it('answers a paused ticket and a live question from the workbench', async () => {
   const origin = process.env.WORKBENCH_SERVER!
   const realFetch = globalThis.fetch
+  const lost = process.env.WORKBENCH_LOSS === 'true'
+  let dropNext = false
+  const ids: string[] = []
   const posts: string[] = []
   const failures: string[] = []
   const user = userEvent.setup()
   const timeout = { timeout: 8000 }
   let offsets = 0
   vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
-    if (init.method === 'POST') posts.push(path)
+    if (init.method === 'POST') {
+      posts.push(path)
+      ids.push(JSON.parse(String(init.body)).request_id)
+    }
     const headers = new Headers(init.headers)
     headers.set('Authorization', 'Basic ' + btoa('admin:pw'))
     try {
@@ -24,6 +30,12 @@ it('answers a paused ticket and a live question from the workbench', async () =>
       init.signal?.addEventListener('abort', () => controller.abort(init.signal?.reason), { once: true })
       const res = await realFetch(origin + path, { ...init, headers, signal: controller.signal })
       if (!res.ok) throw Error(path + ' ' + res.status + ' ' + await res.text())
+      if (dropNext && init.method === 'POST') {
+        dropNext = false
+        await res.arrayBuffer()
+        // The Server committed successfully but the browser got no response.
+        return Promise.reject(new TypeError('connection lost'))
+      }
       if (!path.startsWith('/api/conversations/') || init.method === 'POST') return res
       // Keep the instant, but represent confirmation in a different
       // zone from the conversation, regardless of the machine's TZ.
@@ -86,16 +98,25 @@ it('answers a paused ticket and a live question from the workbench', async () =>
       // question is a Lead comment, fetched separately from /api/items.
       if (step === 'pause') expect(waiting).toHaveTextContent(question)
       else await waitFor(() => timeline(question), timeout)
-      posts.length = 0
+      posts.length = ids.length = 0
+      dropNext = lost
       await user.type(screen.getByLabelText('开发对话输入框'), answer)
       expect(screen.getByLabelText('开发对话输入框')).toHaveValue(answer)
       await user.click(screen.getByRole('button', { name: '发送' }))
+      if (lost) {
+        await screen.findByRole('alert', {}, timeout)
+        expect(dropNext).toBe(false)
+        expect(screen.getByLabelText('开发对话输入框')).toHaveValue(answer)
+        expect(ids[0]).toBeTruthy()
+        await user.click(screen.getByRole('button', { name: '发送' }))
+      }
       await waitFor(() => {
         expect(screen.queryByRole('alert')).toBeNull()
         expect(screen.queryByTestId('decision-waiting')).toBeNull()
         timeline(answer)
       }, timeout)
-      expect(posts).toEqual([endpoint])
+      expect(posts).toEqual(lost ? [endpoint, endpoint] : [endpoint])
+      if (lost) expect(ids[1]).toBe(ids[0])
       app.unmount()
       app = render(<App />)
       await reopen()

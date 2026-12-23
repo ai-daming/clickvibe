@@ -5,13 +5,16 @@ import AttachmentEditor, { addPastedFiles, type AttachmentSet } from './Attachme
 import MaterialView from './MaterialView'
 import SafeMarkdown from './SafeMarkdown'
 import { formatTime, mergeTimeline, roleName, turnOf } from '../lib/derive'
+import { newClientRef } from '../lib/attachments'
+import { conflictMessage, sameFiles, type PendingIntent } from '../lib/writeintent'
+import ApproveButton, { type ApprovalProps } from './ApproveButton'
 
 // ChatPane is the non-breaking single conversation flow: the same timeline
 // and the same composer survive issue creation. Before binding, the round
 // is an intake discussion with draft confirmation; after binding, the same
 // input switches to development conversation (project + issue) and a
 // divider marks「已创建 Issue #id」in the timeline.
-interface Props {
+interface Props extends ApprovalProps {
   conv: ConvView
   // Issue-side discussion messages (Lead questions + issue comments) for
   // bound conversations, fetched by Workspace from /api/issues/discussion.
@@ -19,16 +22,10 @@ interface Props {
   issueMessages?: Message[] | null
   item?: Item
   modelEnabled: boolean
-  // Shared desk-action in-flight state owned by Workspace: the approve
-  // entries in ChatPane and Canvas must disable together so an in-flight
-  // /api/actions request is never submitted twice.
-  actionBusy: boolean
-  onActionBusyChange: (busy: boolean) => void
-  onRefresh: () => void
-  onActionError: (message: string) => void
 }
 
-export default function ChatPane({ conv, issueMessages, item, modelEnabled, actionBusy, onActionBusyChange, onRefresh, onActionError }: Props) {
+export default function ChatPane({ conv, issueMessages, item, modelEnabled, ...approval }: Props) {
+  const { actionBusy, onActionBusyChange, onConflict, onRefresh } = approval
   const turn = turnOf(conv, item, modelEnabled)
   const [text, setText] = useState('')
   const [atts, setAtts] = useState<AttachmentSet>({ files: [], refs: [] })
@@ -41,6 +38,19 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, acti
   // text — the delivered attachments are shown as sent and never
   // re-uploaded.
   const [sentAtts, setSentAtts] = useState<string[] | null>(null)
+  // Pending write intent of the composer (see lib/writeintent): an unknown
+  // outcome (lost response, timeout, 5xx) keeps the same request id so the
+  // server reconciles the retry into at most one effect; any content or
+  // mode change starts a fresh intent. The intent survives status changes:
+  // a reply already written whose response was lost stays a reply (same id,
+  // same expected_status) even when a poll shows the desk as available.
+  const [intent, setIntent] = useState<PendingIntent | null>(null)
+  // Pending attachment upload round, independent of the text intent: the
+  // identity is saved BEFORE the request goes out, so a lost receipt
+  // retries the same upload id instead of re-generating one (duplicate
+  // upload). Editing the reply text never changes it; replacing the File
+  // objects or the valid references does.
+  const [pendingUpload, setPendingUpload] = useState<{ requestId: string; refsJson: string; files: File[] } | null>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const stuckToBottom = useRef(true)
 
@@ -60,18 +70,44 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, acti
   // snapshot so the pane never blanks and pre-issue history never vanishes.
   const timeline = mergeTimeline(conv.messages, issueMessages)
   const draft = pendingDraft(conv)
-  // A waiting ticket is answered through the real reply action from this
-  // same composer: the old console contract delivers the text via
-  // /api/actions reply, which writes the comment once and releases the
-  // needs_input hold. Plain dev talk only writes a comment and never
-  // clears the hold, so routing around it is what lets the team resume.
-  const replying = devMode && item?.status === 'needs_input'
+  // Reconcile an unchanged operation on its original endpoint even after a
+  // poll. An edited message uses the ticket's current status. An attachment
+  // upload has its own identity, independent of edits to the reply text.
+  const trimmed = text.trim()
+  const rows = atts.refs.map((r) => ({ name: r.name.trim(), ref: r.ref.trim() }))
+  const validRefs = rows.filter((r) => r.name && r.ref)
+  const files = atts.files.map((f) => f.file)
+  const refsJson = JSON.stringify(validRefs)
+  const scope = JSON.stringify([conv.project, conv.issue_id])
+  const retryUpload = pendingUpload && pendingUpload.refsJson === refsJson && sameFiles(pendingUpload.files, files)
+  const retryTalk = intent?.kind === 'talk' && intent.scope === scope && intent.text === trimmed &&
+    intent.refsJson === refsJson && sameFiles(intent.files, files)
+  const retryReply = intent?.kind === 'reply' && intent.text === trimmed
+  const replying = devMode && (retryUpload || retryReply || (!retryTalk && item?.status === 'needs_input'))
+
+  // Shared submit for both talk shapes: one payload part plus repeatable
+  // file parts, or plain JSON when only references ride along.
+  const submitTalk = async (payload: Record<string, unknown>) => {
+    if (atts.files.length) {
+      const form = new FormData()
+      form.append('payload', JSON.stringify(payload))
+      for (const f of atts.files) form.append('files', f.file)
+      await apiPostForm('/api/conversations/talk', form)
+    } else {
+      await apiPost('/api/conversations/talk', payload)
+    }
+  }
 
   const send = async () => {
     if (busy) return
     setError(null)
-    const trimmed = text.trim()
-    if (!trimmed && !atts.files.length && !atts.refs.length) {
+    for (let i = 0; i < rows.length; i++) {
+      if (!!rows[i].name !== !!rows[i].ref) {
+        setError(`第 ${i + 1} 条引用的名称与地址必须同时填写`)
+        return
+      }
+    }
+    if (!trimmed && !atts.files.length && !validRefs.length) {
       setError('请输入消息或添加附件')
       return
     }
@@ -79,36 +115,25 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, acti
       setError('答复需要文字内容，请先输入答复正文')
       return
     }
-    for (let i = 0; i < atts.refs.length; i++) {
-      const r = atts.refs[i]
-      if (!!r.name !== !!r.ref) {
-        setError(`第 ${i + 1} 条引用的名称与地址必须同时填写`)
-        return
-      }
-    }
     setBusy(true)
     try {
       if (replying) {
-        // The reply action cannot carry files. When attachments are
+        // The reply action cannot carry files. When valid attachments are
         // pending, they ride a files-only dev talk comment first; the
         // text itself goes through the reply action exactly once, so
         // neither the attachments nor the reply text is duplicated.
-        if (atts.files.length || atts.refs.length) {
-          const validRefs = atts.refs.filter((r) => r.name && r.ref)
-          const payload: Record<string, unknown> = {
+        if (atts.files.length || validRefs.length) {
+          const uploadId = retryUpload ? pendingUpload.requestId : newClientRef()
+          // Saved before the request: a lost receipt retries this exact
+          // upload round instead of creating a duplicate one.
+          setPendingUpload({ requestId: uploadId, refsJson, files })
+          await submitTalk({
             project: conv.project,
             text: '',
             issue: conv.issue_id,
             attachments: validRefs,
-          }
-          if (atts.files.length) {
-            const form = new FormData()
-            form.append('payload', JSON.stringify(payload))
-            for (const f of atts.files) form.append('files', f.file)
-            await apiPostForm('/api/conversations/talk', form)
-          } else {
-            await apiPost('/api/conversations/talk', payload)
-          }
+            request_id: uploadId,
+          })
           // The upload round committed: record what was delivered and
           // drop it from the composer so a retry cannot send it again.
           setSentAtts((prev) => [
@@ -117,43 +142,67 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, acti
             ...validRefs.map((r) => r.name),
           ])
           setAtts({ files: [], refs: [] })
+          setPendingUpload(null)
         }
+        // The reply intent carries its original identity: same text is the
+        // same reply (same id, always bound to needs_input); edited text is
+        // a new intent. The route and identity are independent of the
+        // desk status a poll may currently show.
+        const replyIntent =
+          retryReply
+            ? intent
+            : { requestId: newClientRef(), kind: 'reply' as const, text: trimmed }
+        setIntent(replyIntent)
         await apiPost('/api/actions', {
-          project: item!.project,
-          issue: item!.issue.id,
+          project: conv.project,
+          issue: conv.issue_id,
           action: 'reply',
           text: trimmed,
-          expected_status: item!.status,
+          expected_status: 'needs_input',
+          request_id: replyIntent.requestId,
         })
       } else {
         const payload: Record<string, unknown> = {
           project: conv.project,
           text: trimmed,
-          attachments: atts.refs.filter((r) => r.name && r.ref),
+          attachments: validRefs,
         }
         if (devMode) {
-          // After the issue exists the dev conversation locates by project +
-          // issue only; conversation_id is intake-scoped and never sent.
+          // Bound dev talk carries the request identity (same text +
+          // attachments = same intent); the pre-binding intake talk
+          // contract has none and leaves no intent to reconcile.
           payload.issue = conv.issue_id
+          const talkIntent =
+            retryTalk
+              ? intent
+              : { requestId: newClientRef(), kind: 'talk' as const, scope, text: trimmed, refsJson, files }
+          payload.request_id = talkIntent.requestId
+          setIntent(talkIntent)
         } else {
           payload.conversation_id = conv.id
         }
-        if (atts.files.length) {
-          const form = new FormData()
-          form.append('payload', JSON.stringify(payload))
-          for (const f of atts.files) form.append('files', f.file)
-          await apiPostForm('/api/conversations/talk', form)
-        } else {
-          await apiPost('/api/conversations/talk', payload)
-        }
+        await submitTalk(payload)
       }
       setText('')
       setAtts({ files: [], refs: [] })
       setSentAtts(null)
+      setIntent(null)
+      setPendingUpload(null)
       onRefresh()
     } catch (err) {
-      // Failure keeps the typed text and pending attachments untouched.
-      setError(err instanceof Error ? err.message : '发送失败，请稍后重试')
+      const conflict = conflictMessage(err)
+      if (conflict) {
+        // 409: the ticket moved while this operation was in flight. The
+        // body is never echoed; the intent and ids are kept so a retry
+        // reconciles the same operation, the ticket is refreshed, and a
+        // failed refresh keeps the composer and this diagnostic intact.
+        setError(conflict)
+        onRefresh()
+      } else {
+        // Failure keeps the typed text and pending attachments — and the
+        // request identities — untouched for a reconciled retry.
+        setError(err instanceof Error ? err.message : '发送失败，请稍后重试')
+      }
     } finally {
       setBusy(false)
     }
@@ -192,24 +241,32 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, acti
     }
   }
 
-  const doAction = async (action: string, extra?: Record<string, unknown>) => {
+  const doAction = async (action: string) => {
     if (!item || actionBusy) return
     setError(null)
     onActionBusyChange(true)
     try {
-      await apiPost('/api/actions', {
+      const body: Record<string, unknown> = {
         project: item.project,
         issue: item.issue.id,
         action,
         expected_status: item.status,
         head: item.pr?.head,
-        ...(extra ?? {}),
-      })
+      }
+      await apiPost('/api/actions', body)
       onRefresh()
     } catch (err) {
-      const message = err instanceof Error ? err.message : '操作失败，请稍后重试'
-      setError(message)
-      onActionError(message)
+      const conflict = conflictMessage(err)
+      if (conflict) {
+        // Keep the original id (the server reconciles on retry); surface
+        // the conflict through the Workspace notice so it survives a head
+        // change and never renders as a stale entry-local error.
+        onConflict(conflict)
+        onRefresh()
+      } else {
+        const message = err instanceof Error ? err.message : '操作失败，请稍后重试'
+        setError(message)
+      }
     } finally {
       onActionBusyChange(false)
     }
@@ -230,7 +287,6 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, acti
     } catch (err) {
       const message = err instanceof Error ? err.message : '操作失败，请稍后重试'
       setError(message)
-      onActionError(message)
     } finally {
       onActionBusyChange(false)
     }
@@ -415,14 +471,9 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, acti
                 </a>
               )}
             </span>
-            <button
-              type="button"
-              disabled={actionBusy}
-              onClick={() => void doAction('approve', { head: item.pr.head })}
-              className="ml-3 rounded-lg bg-accent px-3 py-1 text-sm text-white"
-            >
-              批准交付
-            </button>
+            <span className="ml-3">
+              <ApproveButton {...approval} project={item.project} issue={item.issue.id} head={item.pr.head} />
+            </span>
           </div>
         )}
         {sentAtts && sentAtts.length > 0 && (
@@ -436,11 +487,28 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, acti
               <div data-testid="pending-reply">
                 <span className="font-medium">待重试答复：</span>
                 {text.trim()}
-                <span className="text-inkMuted">（尚未送达，重试只发送答复文字）</span>
+                <span className="text-inkMuted">（送达结果待确认，重试只核对答复文字）</span>
               </div>
             ) : (
-              <div>其余内容尚未送达，重试只补发未送达部分。</div>
+              <div>其余内容待确认，重试不会重复发送已确认的附件。</div>
             )}
+          </div>
+        )}
+        {(retryTalk || retryReply || retryUpload) && !busy && (
+          <div className="flex items-center justify-between rounded-xl bg-accentSoft px-3 py-2 text-sm" role="status" data-testid="intent-pending">
+            <span>结果未确认，重试将核对原操作。</span>
+            <button
+              type="button"
+              data-testid="intent-reset"
+              onClick={() => {
+                setIntent(null)
+                setPendingUpload(null)
+                setError(null)
+              }}
+              className="ml-3 shrink-0 rounded-md border border-line px-2 py-0.5 text-xs text-ink hover:bg-surface"
+            >
+              改为新消息
+            </button>
           </div>
         )}
         {error && (

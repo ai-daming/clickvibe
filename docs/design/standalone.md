@@ -314,6 +314,6 @@ Runner 有空位时请求一张单。Server 在项目范围内检查准入条件
 | Intake 不可用 | 未接入、掉线或超时时，建单前讨论明确提示服务不可用，不泄露内部地址或令牌。Web 直接建单入口已下线，建单需经「需求会话」讨论并在明确授权后完成；原飞书话题和 Web 工单仍能收发附件、联系当前 Lead 或获取状态。无 Team 时通过飞书卡片和 Web 操作入口核对授权，普通文字不恢复或批准。管理与观察保留 |
 | 多机运行（目标） | Runner 只能领获准的项目。Mac 离线不再领单，失去领取权后不能交付。其他有权的 Runner 可在重新领取后取回已有成果。两台机器不会同时持有同一张单的有效领取权 |
 
-可用[工作台答复回归](../../apps/integration/workbench_test.go)复验。在 `apps/web` 按锁文件安装依赖后，进入 `apps` 运行 `go test -tags workbench ./integration -run '^TestWorkbenchReplies$' -count=1 -v`。测试在 jsdom 渲染当前工作树的 App，连接隔离的本地 Server、Intake 和 Git 仓库。脚本提供草稿，协议夹具驱动 Team 领取、启动、暂停和提问。输出包括提交、工作树改动、工单状态和评论。核对提交和工作树后再归属到候选，浏览器真机和实际模型另行验证。
+可用[工作台答复回归](../../apps/integration/workbench_test.go)复验。在 `apps/web` 按锁文件安装依赖后，进入 `apps` 运行 `go test -tags workbench ./integration -run '^TestWorkbenchReplies$' -count=1 -v`。测试在 jsdom 渲染当前工作树的 App，连接隔离的本地 Server、Intake 和 Git 仓库。脚本提供草稿，协议夹具驱动 Team 领取、启动、暂停和提问。两类答复均从输入框提交，分别验证正常回执和写入成功后模拟断流再重试，核对评论数、当前轮次和唯一建单分界。输出包括提交、工作树改动、工单状态和评论。核对提交和工作树后再归属到候选，浏览器真机和实际模型另行验证。
 
 已有测试覆盖[本地交付](../../apps/integration/local_test.go)、[跨入口评论](../../apps/integration/comments_test.go)、[进程替换](../../apps/internal/node/upgrade_test.go)和[返工与外部合入](../../apps/integration/rework_test.go)。跨入口测试使用真实 GitSocial、模拟飞书接口和模拟模型。

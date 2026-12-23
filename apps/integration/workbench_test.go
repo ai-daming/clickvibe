@@ -18,6 +18,11 @@ import (
 // From apps after npm ci in web:
 // go test -tags workbench ./integration -run '^TestWorkbenchReplies$' -count=1 -v
 func TestWorkbenchReplies(t *testing.T) {
+	t.Run("normal", func(t *testing.T) { workbenchReplies(t, false) })
+	t.Run("responseLost", func(t *testing.T) { workbenchReplies(t, true) })
+}
+
+func workbenchReplies(t *testing.T, lost bool) {
 	ctx := t.Context()
 	pr := repo(t)
 	desk, _ := open(t, pr, t.TempDir())
@@ -79,7 +84,7 @@ func TestWorkbenchReplies(t *testing.T) {
 	t.Logf("App source %s (%s), jsdom + real local Git/Server/Intake, scripted draft and Team protocol", git(t, ".", "rev-parse", "HEAD"), changes)
 	cmd := exec.CommandContext(ctx, "npm", "test", "--", "--config", "live/vitest.config.ts")
 	cmd.Dir = "../web"
-	cmd.Env = append(os.Environ(), "WORKBENCH_SERVER="+srv.URL)
+	cmd.Env = append(os.Environ(), "WORKBENCH_SERVER="+srv.URL, fmt.Sprintf("WORKBENCH_LOSS=%t", lost))
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		t.Fatal(err)
