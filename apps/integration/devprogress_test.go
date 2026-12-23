@@ -551,7 +551,7 @@ func TestDevProgressResumesIntegratedCandidateOnFreshRunner(t *testing.T) {
 		t.Fatal(err)
 	}
 	const resumedMarker = "fixture verified resumed progress and advanced target"
-	check := `test "$(cat feature.txt)" = integrated && test "$(cat upstream.txt)" = 'new target' && git rev-parse HEAD > "$TMPDIR/resumed-head"`
+	check := `test "$(cat feature.txt)" = integrated && test "$(cat upstream.txt)" = 'new target' && git merge-base --is-ancestor ` + candidate + ` HEAD && git merge-base --is-ancestor ` + newBase + ` HEAD && { git rev-parse HEAD; git merge-base ` + candidate + ` HEAD; git merge-base ` + newBase + ` HEAD; } > "$TMPDIR/resumed-head"`
 	newRuntime := t.TempDir()
 	newCap := &reviewJobCapture{}
 	cfg.Runtime = newRuntime
@@ -567,17 +567,14 @@ func TestDevProgressResumesIntegratedCandidateOnFreshRunner(t *testing.T) {
 		t.Fatalf("new Team did not start from the saved code and current target: %v", err)
 	}
 	// The target advanced between the Runners, so the resumed workspace is
-	// a fresh alignment, not the old candidate: its HEAD must contain both
-	// sides — the saved candidate and the new target — as ancestors, and the
-	// fixture check above already proved both files are present.
-	head := readLeadFile(t, newRuntime, job.Claim, "resumed-head")
-	if !p.GitOID(head) || head == candidate {
-		t.Fatalf("resumed Lead workspace HEAD = %q, want a fresh alignment of candidate %s with target %s", head, candidate, newBase)
-	}
-	for _, ancestor := range []string{candidate, newBase} {
-		if _, err := gitE(t, project.Path, "merge-base", "--is-ancestor", ancestor, head); err != nil {
-			t.Fatalf("resumed HEAD %s does not contain %s as an ancestor: %v", head, ancestor, err)
-		}
+	// a fresh alignment, not the old candidate. The alignment HEAD only
+	// exists in the Lead's own workspace — it is not pushed anywhere the
+	// project repo can see — so the ancestry proof is produced inside the
+	// Lead script (its merge-base checks gate the marker above) and the
+	// proof file carries HEAD plus the two merge-bases for assertion here.
+	proof := strings.Fields(readLeadFile(t, newRuntime, job.Claim, "resumed-head"))
+	if len(proof) != 3 || !p.GitOID(proof[0]) || proof[0] == candidate || proof[1] != candidate || proof[2] != newBase {
+		t.Fatalf("resumed Lead alignment proof = %v, want a HEAD distinct from candidate %s whose merge-bases with it and target %s are exactly those two sides", proof, candidate, newBase)
 	}
 	assertFormalUntouched(t, project, oldJob.Branch, candidate)
 	if tip2, _ := devProgressTip(t, project, issue.ID); tip2 != tip {
@@ -762,13 +759,17 @@ call '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_assign"
 	if len(second) != 2 {
 		t.Fatalf("captured %d progress uploads, want the round-one save plus the round-two save of the new candidate", len(second))
 	}
-	tip2, meta2 := devProgressTip(t, project, issue.ID)
-	newCandidate := meta2.Candidate
-	if newCandidate == candidate || newCandidate != second[1].upload.Progress.Candidate {
-		t.Fatalf("round-two candidate mismatch: ref parent %s, upload %+v, round-one candidate %s", newCandidate, second[1].upload.Progress, candidate)
+	// Serve completed the formal delivery, so the progress ref is already
+	// cleaned up on the Server — the round-two ref value and metadata can
+	// only be read from the second upload's success response, never from
+	// the project repo after the fact.
+	up2 := second[1].upload.Progress
+	tip2, newCandidate := up2.Version, up2.Candidate
+	if newCandidate == candidate {
+		t.Fatalf("round-two candidate %s equals the round-one candidate; the rollback round did no real work", newCandidate)
 	}
-	devProgressSources(t, project, oldJob.Base, newCandidate, meta2.Sources)
 	assertProgressUpload(t, second[1], devProgressIssueRef(t, issue.ID), newCandidate, oldJob.Base, oldJob.Digest, tip2, tip)
+	devProgressSources(t, project, oldJob.Base, newCandidate, up2.Sources)
 	// The formal changes conclusion is not an approval: the Reviewer judged
 	// the new candidate fresh and only then delivered.
 	history := reviewHistory(t, httpd.URL, project.Name, issue.ID)
