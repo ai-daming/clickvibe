@@ -294,7 +294,7 @@ func (s *toolSession) observeTool(report modeltools.ToolReport) bool {
 		}
 		output := tailCut(nativeToolResultText(report.Result), 2048)
 		pending := s.observeCommandSnap(command, stage, output, nil)
-		s.nativeToolFinishedReport(report)
+		s.finishNativeToolReport(report)
 		return pending
 	}
 	s.prog.touch()
@@ -307,9 +307,34 @@ func (s *toolSession) observeTool(report modeltools.ToolReport) bool {
 			s.nativeToolStartedReport(report, snap)
 		}
 	} else {
-		s.nativeToolFinishedReport(report)
+		s.finishNativeToolReport(report)
 	}
 	return pending
+}
+
+// finishNativeToolReport captures one end checkout snapshot for a completed or
+// failed native tool report and shares it between the evidence record and the
+// #803 incremental progress observation, so the clone is read once no matter
+// whether the evidence journal is attached.
+func (s *toolSession) finishNativeToolReport(report modeltools.ToolReport) {
+	end := nativeCheckoutObservation(s.ctx, s.me.wt)
+	s.nativeToolFinishedReport(report, end)
+	s.observeWorkerToolReturn(&end)
+}
+
+// observeWorkerToolReturn carries the #803 incremental progress observation
+// across every non-reply tool return this session reports: a worker's own
+// native shell or native file edit can commit, and the observation must fire
+// on completed and failed returns alike. Discussion and verification reply
+// rounds never sync. The optional end snapshot is reused from the evidence
+// path when one was already captured. The observation is synchronous through
+// the enqueue point but never waits for the upload to finish, stays fail-open,
+// and never changes the tool's return or the pending-inbox signal.
+func (s *toolSession) observeWorkerToolReturn(snaps ...*nativeCheckoutSnapshot) {
+	if s.reply {
+		return
+	}
+	s.team.observeWorkerTool(s.ctx, s.me, snaps...)
 }
 
 func nativeToolName(name string) string {
@@ -580,12 +605,11 @@ func (s *toolSession) nativeToolStartedReport(report modeltools.ToolReport, snap
 	})
 }
 
-func (s *toolSession) nativeToolFinishedReport(report modeltools.ToolReport) {
+func (s *toolSession) nativeToolFinishedReport(report modeltools.ToolReport, end nativeCheckoutSnapshot) {
 	ej, inst := s.team.nativeToolEvidence()
 	if ej == nil {
 		return
 	}
-	end := nativeCheckoutObservation(s.ctx, s.me.wt)
 	tool := nativeToolName(report.Tool)
 	gaps := nativeToolCoverageGaps()
 	tr := nativeTakeToolTrace(s, strings.TrimSpace(report.CallID), tool)

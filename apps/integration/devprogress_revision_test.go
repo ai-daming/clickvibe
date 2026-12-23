@@ -40,7 +40,7 @@ func TestDevProgressSavesCandidateAfterRequirementChange(t *testing.T) {
 	}
 	digestA := p.Digest(issueA)
 	mainBefore := git(t, project.Path, "rev-parse", "main")
-	httpd, uploads := serveCaptureProgress(t, desk)
+	httpd, uploads := serveCaptureProgress(t, desk, false)
 	defer httpd.Close()
 
 	// Coordinate the platform edit deterministically over HTTP (the model
@@ -77,6 +77,7 @@ if [ -f "$TMPDIR/assigned" ]; then
     exit 25
   fi
   if [ -f "$TMPDIR/waited" ]; then
+    %s
     touch "$TMPDIR/integrated"
     call '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cv_integrate","arguments":{}}}' || exit 24
     exit 0
@@ -95,7 +96,7 @@ touch "$TMPDIR/assigned"
 call '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_assign","arguments":{"assignments":[{"id":"worker","task":"implement requirement B"}]}}}' || exit 24
 echo 'I finished this turn.'
 exit 0
-`, interruptMarker, fmt.Sprintf("%q", gate.URL))
+`, interruptMarker, waitForProgress(httpd, 1), fmt.Sprintf("%q", gate.URL))
 
 	oldRuntime := t.TempDir()
 	cfg := node.Config{Server: httpd.URL, Runtime: oldRuntime, Capacity: 1, PollSeconds: 1,
@@ -145,26 +146,9 @@ exit 0
 		t.Fatal(err)
 	}
 
-	got := uploads()
-	if len(got) != 1 {
-		t.Fatalf("captured %d progress uploads, want exactly the one save", len(got))
-	}
-	if got[0].upload.Progress.Digest != digestB {
-		t.Fatalf("uploaded progress Digest = %s, want the adopted B digest %s",
-			got[0].upload.Progress.Digest, digestB)
-	}
-	if got[0].status != http.StatusOK {
-		t.Fatalf("progress upload of the B-adopted candidate answered %d, want 200: the Server refused the version the same claim observed",
-			got[0].status)
-	}
 	ref := devProgressIssueRef(t, issueA.ID)
-	tip, meta := devProgressTip(t, project, issueA.ID)
-	devProgressSources(t, project, oldJob.Base, candidate, meta.Sources)
-	if meta.Candidate != candidate || meta.Base != oldJob.Base || meta.Digest != digestB {
-		t.Fatalf("progress metadata = %+v, want Candidate=%s Base=%s Digest=%s",
-			meta, candidate, oldJob.Base, digestB)
-	}
-	assertProgressUpload(t, got[0], ref, candidate, oldJob.Base, digestB, tip, "")
+	tip, meta := assertProgressRound(t, project, uploads(), oldJob, oldJob.Base, "", candidate, digestB, "", "requirement-b", nil)
+	assertProgressRef(t, project, ref, tip)
 	assertFormalUntouched(t, project, oldJob.Branch, candidate)
 	if after := git(t, project.Path, "rev-parse", "main"); after != mainBefore {
 		t.Fatalf("target branch moved from %s to %s while progress was saved", mainBefore, after)
@@ -180,11 +164,11 @@ exit 0
 	cfg.Models = resumeCheckModels(t, t.TempDir(), check, resumedMarker)
 	err = node.Serve(ctx, cfg, "secret", "", true, newCap.run)
 	job := newCap.last(t)
-	if job.Head != "" || job.Base != oldJob.Base || job.Digest != digestB {
+	if job.Claim == oldJob.Claim || job.Head != "" || job.Base != oldJob.Base || job.Digest != digestB {
 		t.Fatalf("resumed claim = Head:%q Base:%s Digest:%s, want empty Head, Base=%s, Digest=%s; Runner: %v",
 			job.Head, job.Base, job.Digest, oldJob.Base, digestB, err)
 	}
-	assertJobProgress(t, job, ref, candidate, oldJob.Base, digestB, tip)
+	assertJobProgress(t, job, ref, tip, meta)
 	if err == nil || !strings.Contains(err.Error(), resumedMarker) {
 		t.Fatalf("new Team did not resume from the saved B candidate: %v", err)
 	}
@@ -195,10 +179,8 @@ exit 0
 	if after := git(t, project.Path, "rev-parse", "main"); after != mainBefore {
 		t.Fatalf("target branch moved from %s to %s during resumption", mainBefore, after)
 	}
-	if tip2, _ := devProgressTip(t, project, issueA.ID); tip2 != tip {
-		t.Fatalf("resumption moved the progress ref to %s, want %s untouched", tip2, tip)
-	}
-	if got := uploads(); len(got) != 1 {
-		t.Fatalf("resumption uploaded progress %d more times without a new integration", len(got)-1)
+	assertProgressRef(t, project, ref, tip)
+	if got := uploads(); len(got) != 2 {
+		t.Fatalf("read-only resumption added %d unexpected progress uploads", len(got)-2)
 	}
 }
