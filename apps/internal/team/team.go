@@ -194,6 +194,13 @@ type workResult struct {
 	adopted    bool // selected by the Lead and copied into t.adopted
 	answerOnly bool // a clean Lead answer without edits: the prior result stays valid
 	err        error
+
+	// Recovered results keep their original delegation apart from any live
+	// member the new Team starts under the same ID.
+	source        protocol.WorkerSource
+	task          string
+	handoffDigest string
+	withdrawn     bool
 }
 
 type team struct {

@@ -286,6 +286,9 @@ type Job struct {
 	// Progress is the optional saved development-progress summary. It locates
 	// the exact Git object to fetch and carries no review or approval.
 	Progress *JobProgress `json:"progress,omitempty"`
+	// WorkerProgress supplies collaboration facts for Worker sources in the
+	// exact v2 snapshot identified by Progress.Version.
+	WorkerProgress []WorkerProgressSummary `json:"worker_progress,omitempty"`
 	// Queue turns this claim into the merge queue's mechanical
 	// re-verification of one reviewed candidate: integrate the exact
 	// candidate onto the current target tip and re-run the project checks
@@ -460,6 +463,10 @@ type Event struct {
 	Commits     []string        `json:"commits,omitempty"`
 	Candidate   string          `json:"candidate,omitempty"`
 	ReviewRound int             `json:"review_round,omitempty"`
+	// WorkerSource names the earlier delegation an assign resumes, a stop
+	// withdraws, or an adopt incorporates. Session and Delegation still
+	// describe the event in the acting Team. Older events omit this link.
+	WorkerSource *WorkerSource `json:"worker_source,omitempty"`
 	// Call, Provider, Model, Result and PR are optional structured
 	// identifiers a producer may record explicitly: they let the log
 	// filters select an exact call, provider, model, result or pull
