@@ -325,14 +325,14 @@ func (d *claudeDuplex) complete(argv []string, processErr error) error {
 	hasEv := strings.TrimSpace(rawErr) != ""
 	if processErr == nil {
 		if hasEv {
-			return classifyCommandFailureWithEvidence(argv, argv, errors.New("claude duplex: upstream error"), nil, ev, true)
+			return classifyCommandFailureWithEvidence(argv, argv, errors.New("claude duplex: upstream error"), nil, ev, true, "")
 		}
-		return classifyCommandFailure(argv, argv, streamErr, nil)
+		return classifyCommandFailure(argv, argv, streamErr, nil, "")
 	}
 	if hasEv {
 		// Classify the combined cause with the raw evidence, before the
 		// display-bounded stream verdict can lose provider facts.
-		return classifyCommandFailureWithEvidence(argv, argv, processErr, nil, ev, true)
+		return classifyCommandFailureWithEvidence(argv, argv, processErr, nil, ev, true, "")
 	}
 	combined := fmt.Errorf("%w: %v", processErr, streamErr)
 	return combined
