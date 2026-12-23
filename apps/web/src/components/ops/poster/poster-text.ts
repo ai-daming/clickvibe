@@ -5,10 +5,15 @@ export type Passage = readonly [number, number]
 // Match against the entire post BEFORE slicing: a user can select part of a URL.
 // Issue references may carry a repo prefix (repo#123). Paths are matched as complete
 // runs of segments, including absolute (/etc/hosts, /123/secret/file.txt,
-// /.config/secret), relative (src/index.ts, ../data/secret.txt, 123/private/a.txt),
+// /.config/secret), relative (src/index.ts, ../data/secret.txt, 目录/机密),
 // Windows (D:\数据\档案\名单.txt) and digit-bearing paths, then ordinary dates,
-// Han prose pairs (开/关, 参考/abc) and numeric pairs are left readable; Latin
-// two-segment runs (src/Makefile, .ssh/id_rsa) are still redacted. Bare IPv6
+// short numeric pairs (12/30) and one-character either/or pairs (开/关, 是/否)
+// are left readable; a pure-Han prefix over a single forward slash keeps only
+// when the second segment is an independent address with an explicit marker
+// (参考/abc@example.com, 项目/repo#123, 地址/localhost:9090); paths with a
+// second segment carrying an extension or extra separators are protected whole
+// (机密项目/secret.txt, 机密项目\secret.txt, 机密项目/secret.txt\private).
+// Bare IPv6
 // addresses are covered without swallowing ordinary times (12:30, 12:30:45).
 const h = String.raw`[0-9a-f]{1,4}`
 const ipv4 = String.raw`(?:\d{1,3}\.){3}\d{1,3}`
@@ -47,25 +52,46 @@ function isOrdinaryProse(text: string) {
         (year.length === 2 && month.length === 2 && day.length === 2)
       if (date) return true
     }
-    if (parts.length === 2 && !/\.[\p{L}\p{N}]+$/u.test(parts[1])) {
-      if (/\p{Script=Han}/u.test(text)) return true
+    if (parts.length === 2) {
       if (parts.every((part) => /^\d{1,4}$/.test(part))) return true
+      if (parts.every((part) => /^\p{Script=Han}$/u.test(part))) return true
     }
   }
   return false
 }
 
 // Identify path spans and other addresses independently, drop only the ordinary
-// prose exceptions of paths (dates, two-option wording), then merge the remaining
+// prose exceptions of paths (dates, numeric and either/or pairs, and a prefix
+// ending right where an independent address starts), then merge the remaining
 // overlapping spans: a prose exception must not shield an address it overlaps.
 function sensitiveSpans(body: string, start: number, end: number) {
+  const addressEnds = new Map<number, number>()
   const spans: Array<[number, number]> = []
   for (const match of body.matchAll(address)) {
+    addressEnds.set(match.index, match.index + match[0].length)
     spans.push([match.index, match.index + match[0].length])
   }
+  const hanPrefix = /^\p{Script=Han}+$/u
   for (const match of body.matchAll(pathAddress)) {
+    const from = match.index
     if (isOrdinaryProse(match[1])) continue
-    spans.push([match.index, match.index + match[0].length])
+    // Default: merge the whole path. Keep a pure-Han prefix over a single
+    // forward slash only when the second segment starts an independent address
+    // with an explicit marker (参考/abc@example.com, 项目/repo#123,
+    // 地址/localhost:9090); the address itself is redacted from that point.
+    // Every other path is merged whole (机密项目/secret.txt,
+    // 机密项目\secret.txt, 机密项目/secret.txt\private).
+    const at = match[1].search(pathSeparator)
+    const to = from + match[1].length
+    const addrEnd = addressEnds.get(from + at + 1)
+    if (
+      match[1][at] === '/' &&
+      hanPrefix.test(match[1].slice(0, at)) &&
+      !pathSeparator.test(match[1].slice(at + 1)) &&
+      addrEnd !== undefined &&
+      /@|#\d|:\d/.test(body.slice(to, addrEnd))
+    ) continue
+    spans.push([from, to])
   }
   spans.sort((a, b) => a[0] - b[0] || b[1] - a[1])
   const merged: Array<[number, number]> = []
