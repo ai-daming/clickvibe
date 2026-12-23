@@ -1,19 +1,20 @@
 import type {
   ApprovalView,
+  AuditGapView,
   AuditPreservationView,
+  ChannelStatusView,
   MemberSnapshotView,
+  ProjectStatusView,
+  QueueEntryView,
+  QueueWaitView,
   RunnerStatusView,
   StatusResponse,
   TeamSnapshotView,
+  TeamStatusView,
 } from '../../api/types'
 
-// Runtime status contracts and validation for GET /api/status (issue #628).
-// The overview is a read-only point-in-time observation: every field is
-// validated at the fetch boundary so malformed data clears the old snapshot
-// instead of rendering guessed values. Known maps are only read through own
-// properties, so prototype keys such as "toString" never count as a stage,
-// channel state or wait kind.
-
+// Known maps only accept own properties, so prototype keys cannot count as
+// states, queue stages or wait kinds.
 export const STAGE_NAMES: Record<string, string> = {
   wait: '排队等待',
   verify: '验证中',
@@ -105,7 +106,7 @@ export function isRFC3339(v: unknown): v is string {
   return !Number.isNaN(new Date(v).getTime())
 }
 
-function validWait(w: unknown): boolean {
+function validWait(w: unknown): w is QueueWaitView {
   if (!isRecord(w)) return false
   if (typeof w.kind !== 'string' || !hasOwn(WAIT_KIND_NAMES, w.kind)) return false
   if (typeof w.fault !== 'boolean') return false
@@ -115,19 +116,7 @@ function validWait(w: unknown): boolean {
   return true
 }
 
-function isChannel(v: unknown, states: Record<string, string>): boolean {
-  if (!isRecord(v)) return false
-  if (typeof v.state !== 'string' || !hasOwn(states, v.state)) return false
-  if (v.at !== undefined && v.at !== null && !isDateString(v.at)) return false
-  return true
-}
-
-// Audit preservation contracts (issue #706 ported into the #628 runtime
-// view): the server only projects redacted, bounded facts, and every field
-// must be strictly well-typed. The top-level audit_preservation is an
-// optional extension: when a legacy server omits it the existing render is
-// kept unchanged.
-function validAuditGap(g: unknown): boolean {
+function validAuditGap(g: unknown): g is AuditGapView {
   if (!isRecord(g)) return false
   if (typeof g.scope !== 'string' || typeof g.reason !== 'string') return false
   if (g.event_id !== undefined && typeof g.event_id !== 'string') return false
@@ -136,67 +125,22 @@ function validAuditGap(g: unknown): boolean {
   return true
 }
 
-export function isValidAuditPreservation(a: unknown): a is AuditPreservationView {
-  if (!isRecord(a)) return false
-  if (!isCount(a.pending) || typeof a.complete !== 'boolean') return false
-  if (a.gaps !== undefined) {
-    if (!Array.isArray(a.gaps)) return false
-    for (const g of a.gaps) {
-      if (!validAuditGap(g)) return false
-    }
-  }
-  if (a.truncated !== undefined && typeof a.truncated !== 'boolean') return false
-  if (a.unpreserved !== undefined && !isCount(a.unpreserved)) return false
-  if (a.last_unpreserved !== undefined && !validAuditGap(a.last_unpreserved)) return false
-  if (a.diagnostic !== undefined && typeof a.diagnostic !== 'string') return false
-  return true
-}
-
 const APPROVAL_MODES = ['manual', 'branch', 'paths', 'auto', 'unknown'] as const
-
-function validApproval(a: unknown): a is ApprovalView {
-  if (!isRecord(a)) return false
-  if (typeof a.mode !== 'string' || !APPROVAL_MODES.includes(a.mode as ApprovalView['mode'])) {
-    return false
-  }
-  if (
-    !Array.isArray(a.protected_branches) ||
-    !a.protected_branches.every((v) => typeof v === 'string') ||
-    !Array.isArray(a.protected_paths) ||
-    !a.protected_paths.every((v) => typeof v === 'string')
-  ) {
-    return false
-  }
-  if (a.error !== undefined && typeof a.error !== 'string') return false
-  return true
-}
 
 // Optional project identity and rule payloads degrade locally: a malformed
 // approval only marks that project's rules unknown/unconfirmed while its
 // known name, base and queue remain visible, instead of dropping the entire
 // system snapshot. Missing approval stays absent (never guessed as auto).
-function normalizeProject(p: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = { ...p }
-  if (p.queue === null) out.queue = []
-  if ('repo' in p) {
-    const repo = typeof p.repo === 'string' ? p.repo.trim() : ''
-    if (repo) out.repo = repo
-    else delete out.repo
-  }
-  if (p.approval === undefined || p.approval === null) {
-    delete out.approval
-    return out
-  }
-  if (!isRecord(p.approval)) {
-    out.approval = {
+function normalizeApproval(a: unknown): ApprovalView | undefined {
+  if (a === undefined || a === null) return undefined
+  if (!isRecord(a)) {
+    return {
       mode: 'unknown',
       protected_branches: [],
       protected_paths: [],
       error: '交付规则资料格式异常，无法确认实际生效规则',
     }
-    return out
   }
-  const a = p.approval
   const notes: string[] = []
   const mode =
     typeof a.mode === 'string' && APPROVAL_MODES.includes(a.mode as ApprovalView['mode'])
@@ -224,137 +168,283 @@ function normalizeProject(p: Record<string, unknown>): Record<string, unknown> {
   if (notes.length) {
     error = [error, ...notes].filter(Boolean).join('；')
   }
-  out.approval = {
+  return {
     mode,
     protected_branches: protectedBranches,
     protected_paths: protectedPaths,
     ...(error ? { error } : {}),
   }
-  return out
 }
 
-function validStatus(d: unknown): d is StatusResponse {
-  if (!isRecord(d)) return false
-  if (!Array.isArray(d.runners) || !Array.isArray(d.teams) || !Array.isArray(d.projects)) {
-    return false
-  }
-  if (!isRecord(d.channels)) return false
-  if (
-    !isChannel(d.channels.intake, INTAKE_NAMES) ||
-    !isChannel(d.channels.feishu, FEISHU_NAMES)
-  ) {
-    return false
-  }
-  if (d.audit_preservation !== undefined && !isValidAuditPreservation(d.audit_preservation)) {
-    return false
-  }
-  for (const r of d.runners) {
-    if (!isRecord(r)) return false
-    if (typeof r.id !== 'string' || typeof r.version !== 'string') return false
-    if (!isCount(r.capacity) || !isCount(r.active) || typeof r.online !== 'boolean') return false
-    if (!isDateString(r.started_at) || !isDateString(r.last_seen)) return false
-  }
-  for (const tm of d.teams) {
-    if (!isRecord(tm)) return false
-    if (
-      typeof tm.project !== 'string' ||
-      typeof tm.issue !== 'string' ||
-      !isCount(tm.ttl_seconds) ||
-      typeof tm.waiting !== 'boolean' ||
-      typeof tm.started !== 'boolean'
-    ) {
-      return false
-    }
-    // title and snapshot are optional and validated at the card boundary:
-    // a malformed snapshot only degrades its own team card.
-  }
-  for (const p of d.projects) {
-    if (!isRecord(p)) return false
-    if (
-      typeof p.name !== 'string' ||
-      typeof p.kind !== 'string' ||
-      typeof p.base !== 'string' ||
-      typeof p.manual !== 'boolean' ||
-      typeof p.require_spec !== 'boolean'
-    ) {
-      return false
-    }
-    if (!Array.isArray(p.queue)) return false
-    if (p.queue_error !== undefined && typeof p.queue_error !== 'boolean') return false
-    if (p.repo !== undefined && (typeof p.repo !== 'string' || !p.repo)) return false
-    if (p.approval !== undefined && !validApproval(p.approval)) return false
-    for (const q of p.queue) {
-      if (!isRecord(q)) return false
-      if (
-        typeof q.issue !== 'string' ||
-        typeof q.stage !== 'string' ||
-        !hasOwn(STAGE_NAMES, q.stage) ||
-        !isCount(q.drifts)
-      ) {
-        return false
-      }
-      if (q.note !== undefined && typeof q.note !== 'string') return false
-      if (q.wait !== undefined && !validWait(q.wait)) return false
-    }
-  }
-  return true
+export type RuntimeRunner = Pick<RunnerStatusView, 'id'> & Partial<RunnerStatusView>
+type TeamObservation = 'ttl_seconds' | 'started' | 'waiting'
+export type RuntimeTeam = Omit<TeamStatusView, TeamObservation | 'snapshot'> &
+  Partial<Pick<TeamStatusView, TeamObservation>> & { snapshot?: unknown }
+type StatusArea = 'runners' | 'teams' | 'projects' | 'channels' | 'audit'
+type ReportProblem = (message: string) => void
+type AuditSummaryFields = 'pending' | 'complete'
+export type RuntimeAudit = Omit<AuditPreservationView, AuditSummaryFields> &
+  Partial<Pick<AuditPreservationView, AuditSummaryFields>>
+
+export interface RuntimeStatus extends Omit<StatusResponse, 'runners' | 'teams' | 'channels' | 'audit_preservation'> {
+  runners: RuntimeRunner[]
+  teams: RuntimeTeam[]
+  channels: Partial<StatusResponse['channels']>
+  audit_preservation?: RuntimeAudit
+  problems?: Partial<Record<StatusArea, string[]>>
+  incompleteLists?: Partial<Record<'runners' | 'teams' | 'projects', true>>
 }
 
-// normalizeStatus turns Go's JSON null slices into empty arrays at the
-// fetch boundary, then applies the strict contract check. Anything else
-// malformed yields null so the view clears its old snapshot.
-export function normalizeStatus(raw: unknown): StatusResponse | null {
+function nonempty(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function optionalText(value: unknown): string | undefined {
+  return nonempty(value) ? value : undefined
+}
+
+function isBoolean(value: unknown): value is boolean {
+  return typeof value === 'boolean'
+}
+
+function isString(value: unknown): value is string {
+  return typeof value === 'string'
+}
+
+function readField<T>(
+  value: unknown,
+  check: (input: unknown) => input is T,
+  label: string,
+  invalid: ReportProblem,
+): T | undefined {
+  if (value === undefined || value === null) return undefined
+  if (check(value)) return value
+  invalid(label)
+  return undefined
+}
+
+function readRunner(raw: unknown, index: number, report: ReportProblem): RuntimeRunner | undefined {
+  if (!isRecord(raw) || !nonempty(raw.id)) {
+    report(`Runner 第 ${index + 1} 条记录缺少有效标识`)
+    return undefined
+  }
+  const fields: string[] = []
+  const invalid = (label: string) => fields.push(label)
+  const runner = {
+    id: raw.id,
+    name: optionalText(raw.name),
+    version: optionalText(readField(raw.version, isString, '版本', invalid)),
+    active: readField(raw.active, isCount, '已用槽位', invalid),
+    capacity: readField(raw.capacity, isCount, '容量', invalid),
+    online: readField(raw.online, isBoolean, '联系状态', invalid),
+    started_at: readField(raw.started_at, isDateString, '启动时间', invalid),
+    last_seen: readField(raw.last_seen, isDateString, '最近联系', invalid),
+  }
+  if (fields.length) report(`${runner.id} 的 ${fields.join('、')} 格式异常`)
+  return runner
+}
+
+function readTeam(raw: unknown, index: number, report: ReportProblem): RuntimeTeam | undefined {
+  if (!isRecord(raw) || !nonempty(raw.project) || !nonempty(raw.issue)) {
+    report(`Team 第 ${index + 1} 条记录缺少有效的项目或工单来源`)
+    return undefined
+  }
+  const fields: string[] = []
+  const invalid = (label: string) => fields.push(label)
+  const team = {
+    project: raw.project,
+    issue: raw.issue,
+    runner_id: optionalText(readField(raw.runner_id, isString, 'Runner 标识', invalid)),
+    runner_name: optionalText(raw.runner_name),
+    title: optionalText(raw.title),
+    stage: optionalText(raw.stage),
+    ttl_seconds: readField(raw.ttl_seconds, isCount, '租约心跳', invalid),
+    waiting: readField(raw.waiting, isBoolean, '等待状态', invalid),
+    started: readField(raw.started, isBoolean, '启动状态', invalid),
+    // RuntimeSnapshot validates the observation and each member at render time.
+    snapshot: raw.snapshot,
+  }
+  if (fields.length) report(`${team.project} · #${team.issue} 的 ${fields.join('、')} 格式异常`)
+  return team
+}
+
+function readQueue(project: Record<string, unknown> & { name: string }, report: ReportProblem) {
+  const queue: QueueEntryView[] = []
+  if (project.queue_error === true) return { queue, queue_error: true }
+  const entries = project.queue === null ? [] : project.queue
+  if (!Array.isArray(entries)) {
+    report(`${project.name} 的合并队列缺失或格式异常`)
+    return { queue, queue_error: true }
+  }
+  if (project.queue_error !== undefined && typeof project.queue_error !== 'boolean') {
+    report(`${project.name} 的合并队列读取状态格式异常`)
+    return { queue, queue_error: true }
+  }
+  let partial = false
+  entries.forEach((q: unknown, index: number) => {
+    const position = index + 1
+    const source = isRecord(q) && nonempty(q.issue) ? `${project.name} · #${q.issue}` : `${project.name} 队列第 ${position} 项`
+    if (!isRecord(q) || !nonempty(q.issue) || typeof q.stage !== 'string' || !hasOwn(STAGE_NAMES, q.stage) || !isCount(q.drifts)) {
+      partial = true
+      report(`${source} 的队列记录格式异常`)
+      return
+    }
+    const wait = validWait(q.wait) ? q.wait : undefined
+    const note = typeof q.note === 'string' ? q.note : undefined
+    if (q.wait !== undefined && !wait) {
+      partial = true
+      report(`${source} 的等待详情格式异常`)
+    }
+    if (q.note !== undefined && note === undefined) {
+      partial = true
+      report(`${source} 的队列说明格式异常`)
+    }
+    queue.push({ issue: q.issue, stage: q.stage, drifts: q.drifts, note, wait, position })
+  })
+  return { queue, ...(partial ? { queue_partial: true } : {}) }
+}
+
+function readProject(raw: unknown, index: number, report: ReportProblem): ProjectStatusView | undefined {
+  if (!isRecord(raw) || !nonempty(raw.name)) {
+    report(`项目第 ${index + 1} 条记录缺少有效名称`)
+    return undefined
+  }
+  const fields: string[] = []
+  const invalid = (label: string) => fields.push(label)
+  const project = {
+    name: raw.name,
+    kind: readField(raw.kind, isString, '仓库类型', invalid) ?? '',
+    base: readField(raw.base, isString, '目标分支', invalid) ?? '',
+    manual: readField(raw.manual, isBoolean, '人工审批状态', invalid),
+    require_spec: readField(raw.require_spec, isBoolean, '实施说明要求', invalid),
+    repo: readField(raw.repo, isString, '仓库标识', invalid)?.trim() || undefined,
+    approval: normalizeApproval(raw.approval),
+    ...readQueue({ ...raw, name: raw.name }, report),
+  }
+  if (fields.length) report(`${project.name} 的 ${fields.join('、')} 格式异常`)
+  return project
+}
+
+function readChannel(raw: unknown, names: Record<string, string>, label: string, report: ReportProblem): ChannelStatusView | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (!isRecord(raw) || typeof raw.state !== 'string' || !hasOwn(names, raw.state)) {
+    report(`${label}状态格式异常`)
+    return undefined
+  }
+  return {
+    state: raw.state,
+    at: readField(raw.at, isDateString, '时间', () => report(`${label}状态时间格式异常`)),
+  }
+}
+
+function readAudit(raw: unknown, report: ReportProblem): RuntimeAudit | undefined {
+  if (raw === undefined) return undefined
+  if (!isRecord(raw)) {
+    report('审计留证状态格式异常')
+    return undefined
+  }
+  let gaps: AuditGapView[] | undefined
+  if (Array.isArray(raw.gaps)) {
+    gaps = raw.gaps.filter((gap: unknown, index: number): gap is AuditGapView => {
+      if (validAuditGap(gap)) return true
+      report(`审计留证第 ${index + 1} 条待补记录格式异常`)
+      return false
+    })
+  } else if (raw.gaps !== undefined) {
+    report('审计待补记录列表格式异常')
+  }
+  const invalid = (label: string) => report(`审计${label}格式异常`)
+  if (raw.pending === undefined) report('审计保全暂存计数未返回')
+  if (raw.complete === undefined) report('审计留证完整状态未返回')
+  function readAuditField<T>(value: unknown, check: (input: unknown) => input is T, label: string): T | undefined {
+    if (value === null) invalid(label)
+    return readField(value, check, label, invalid)
+  }
+  return {
+    pending: readAuditField(raw.pending, isCount, '保全暂存计数'),
+    complete: readAuditField(raw.complete, isBoolean, '留证完整状态'),
+    gaps,
+    truncated: readAuditField(raw.truncated, isBoolean, '待补截断状态'),
+    unpreserved: readAuditField(raw.unpreserved, isCount, '无法保全计数'),
+    last_unpreserved: readAuditField(raw.last_unpreserved, validAuditGap, '最近无法保全记录'),
+    diagnostic: readAuditField(raw.diagnostic, isString, '诊断'),
+  }
+}
+
+// Go encodes empty nil slices as null. Missing and malformed lists are
+// explicitly marked incomplete; callers can display valid rows while keeping
+// totals and empty states honest.
+export function normalizeStatus(raw: unknown): RuntimeStatus | null {
   if (!isRecord(raw)) return null
-  const asArray = (v: unknown) => (v === null ? [] : v)
-  const projects = asArray(raw.projects)
-  const normalized = {
-    ...raw,
-    runners: asArray(raw.runners),
-    teams: asArray(raw.teams),
-    projects: Array.isArray(projects)
-      ? projects.map((p) => (isRecord(p) ? normalizeProject(p) : p))
-      : projects,
+  const data = raw
+  const problems: NonNullable<RuntimeStatus['problems']> = {}
+  const incompleteLists: NonNullable<RuntimeStatus['incompleteLists']> = {}
+  const report = (area: StatusArea): ReportProblem => (message) => (problems[area] ??= []).push(message)
+  function readList<T>(
+    key: keyof typeof incompleteLists,
+    label: string,
+    read: (value: unknown, index: number, report: ReportProblem) => T | undefined,
+  ): T[] {
+    const list = data[key]
+    if (list === null) return []
+    if (!Array.isArray(list)) {
+      incompleteLists[key] = true
+      report(key)(`${label} 列表${list === undefined ? '未返回' : '格式异常'}`)
+      return []
+    }
+    return list.flatMap((value: unknown, index: number) => {
+      const row = read(value, index, report(key))
+      if (row !== undefined) return [row]
+      incompleteLists[key] = true
+      return []
+    })
   }
-  return validStatus(normalized) ? normalized : null
+  const channels = isRecord(raw.channels) ? raw.channels : {}
+  if (raw.channels != null && !isRecord(raw.channels)) {
+    report('channels')('渠道状态格式异常')
+  }
+  return {
+    runners: readList('runners', 'Runner', readRunner),
+    teams: readList('teams', 'Team', readTeam),
+    projects: readList('projects', '项目', readProject),
+    channels: {
+      intake: readChannel(channels.intake, INTAKE_NAMES, 'Intake 讨论服务', report('channels')),
+      feishu: readChannel(channels.feishu, FEISHU_NAMES, '飞书', report('channels')),
+    },
+    audit_preservation: readAudit(raw.audit_preservation, report('audit')),
+    problems,
+    incompleteLists,
+  }
+}
+
+function hasTeamSnapshotTotals(snap: unknown): snap is Omit<TeamSnapshotView, 'members'> & { members?: unknown } {
+  return isRecord(snap) &&
+    isCount(snap.used_seconds) &&
+    isCount(snap.limit_seconds) &&
+    isCount(snap.watchdog_seconds) &&
+    isCount(snap.rotate_bytes) &&
+    typeof snap.paused === 'boolean' &&
+    (snap.session === undefined || typeof snap.session === 'string') &&
+    (snap.instance === undefined || typeof snap.instance === 'string')
+}
+
+export function isValidMemberSnapshot(member: unknown): member is MemberSnapshotView {
+  return isRecord(member) &&
+    nonempty(member.id) &&
+    typeof member.role === 'string' &&
+    typeof member.state === 'string' &&
+    (member.activity === undefined || typeof member.activity === 'string') &&
+    (member.model === undefined || typeof member.model === 'string') &&
+    (member.provider === undefined || typeof member.provider === 'string') &&
+    isCount(member.elapsed_seconds) &&
+    isCount(member.idle_seconds) &&
+    isCount(member.context_bytes) &&
+    isCount(member.rotations) &&
+    typeof member.tool_active === 'boolean'
 }
 
 export function isValidTeamSnapshot(snap: unknown): snap is TeamSnapshotView {
-  if (!isRecord(snap)) return false
-  if (
-    !isCount(snap.used_seconds) ||
-    !isCount(snap.limit_seconds) ||
-    !isCount(snap.watchdog_seconds) ||
-    !isCount(snap.rotate_bytes)
-  ) {
-    return false
-  }
-  if (snap.session !== undefined && typeof snap.session !== 'string') return false
-  if (snap.instance !== undefined && typeof snap.instance !== 'string') return false
-  if (typeof snap.paused !== 'boolean' || !Array.isArray(snap.members)) return false
-  for (const m of snap.members) {
-    if (!isRecord(m)) return false
-    if (
-      typeof m.id !== 'string' ||
-      !m.id ||
-      typeof m.role !== 'string' ||
-      typeof m.state !== 'string'
-    ) {
-      return false
-    }
-    if (m.activity !== undefined && typeof m.activity !== 'string') return false
-    if (m.model !== undefined && typeof m.model !== 'string') return false
-    if (m.provider !== undefined && typeof m.provider !== 'string') return false
-    if (
-      !isCount(m.elapsed_seconds) ||
-      !isCount(m.idle_seconds) ||
-      !isCount(m.context_bytes) ||
-      !isCount(m.rotations) ||
-      typeof m.tool_active !== 'boolean'
-    ) {
-      return false
-    }
-  }
-  return true
+  return hasTeamSnapshotTotals(snap) && Array.isArray(snap.members) && snap.members.every(isValidMemberSnapshot)
 }
 
 export function formatDuration(n: number): string {
@@ -371,19 +461,26 @@ export function formatTime(iso: string | null | undefined): string {
   return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString()
 }
 
-export function summaryLine(runners: RunnerStatusView[]): string {
-  let online = 0
-  let run = 0
-  let cap = 0
-  let spare = 0
-  for (const r of runners) {
-    if (!r.online) continue
-    online++
-    run += r.active
-    cap += r.capacity
-    spare += Math.max(0, r.capacity - r.active)
+export function summaryLine(runners: RuntimeRunner[], incomplete = false): string {
+  if (incomplete && !runners.length) return 'Runner 状态不可用'
+  const online = runners.filter(r => r.online === true)
+  const offline = runners.filter(r => r.online === false)
+  const unknown = runners.length - online.length - offline.length
+  const counts = `在线 Runner ${online.length} 台 · 失联 ${offline.length} 台`
+  const scope = incomplete || unknown ? `已知 ${counts}` : counts
+  if (incomplete || unknown || online.some(r => r.active === undefined || r.capacity === undefined)) {
+    return `${scope}${unknown ? ` · 联系状态未上报 ${unknown} 台` : ''} · 在线槽位统计不完整`
   }
-  return `在线 Runner ${online} 台 · 失联 ${runners.length - online} 台 · 运行中 ${run} / ${cap}（可再领 ${spare} 单）`
+  let used = 0
+  let capacity = 0
+  let spare = 0
+  for (const { active, capacity: slots } of online) {
+    if (active === undefined || slots === undefined) continue
+    used += active
+    capacity += slots
+    spare += Math.max(0, slots - active)
+  }
+  return `${scope} · 运行中 ${used} / ${capacity}（可再领 ${spare} 单）`
 }
 
 export function memberRoleName(m: MemberSnapshotView): string {
