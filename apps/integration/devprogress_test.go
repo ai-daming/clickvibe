@@ -340,23 +340,26 @@ func readLeadFile(t *testing.T, runtime, claim, name string) string {
 // integrateThenInterruptModels builds models whose Lead integrates the
 // worker's candidate through cv_integrate and then exits with a fixture
 // marker: the integration and its save have succeeded, everything after
-// (checks, Reviewer) is interrupted.
+// (checks, Reviewer) is interrupted. cv_integrate only executes when the
+// turn is handed back, so the turn that requests it ends without reading
+// HEAD (an earlier same-turn read recorded the pre-merge head) and the
+// next turn records the integrated candidate before interrupting.
 func integrateThenInterruptModels(t *testing.T, bin string) p.Models {
 	t.Helper()
 	leadPre := `
 call() { curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "$1" "$CLICKVIBE_MCP" >/dev/null || exit 24; }
 if [ -f "$TMPDIR/assigned" ]; then
   if [ -f "$TMPDIR/integrated" ]; then
+    # cv_integrate executed at the previous hand-back: HEAD is now the
+    # integrated candidate. Record it, then interrupt the later phases.
+    git rev-parse HEAD > "$TMPDIR/integrated" || exit 24
     echo 'fixture interrupted after integration' >&2
     exit 25
   fi
   if [ -f "$TMPDIR/waited" ]; then
+    touch "$TMPDIR/integrated"
     call '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cv_integrate","arguments":{}}}' || exit 24
-    git rev-parse HEAD > "$TMPDIR/integrated" || exit 24
-    # End the turn normally so cv_integrate and its progress save actually
-    # complete; the interruption is simulated only on the next turn.
-    call '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"cv_wait","arguments":{}}}'
-    exit $?
+    exit 0
   fi
   touch "$TMPDIR/waited"
   call '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cv_wait","arguments":{}}}'
@@ -752,7 +755,9 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	bin2 := t.TempDir()
 	// The rollback conclusion is real feedback: the second round truly
 	// changes the file and goes through review again, producing a new
-	// candidate on top of the saved one.
+	// candidate on top of the saved one. cv_integrate only executes when
+	// the turn is handed back, so the worker's integrated-docs file only
+	// reaches this workspace on the turn after the integrate request.
 	leadPre2 := `
 call() { curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "$1" "$CLICKVIBE_MCP" >/dev/null || exit 23; }
 if [ -f "$TMPDIR/assigned" ]; then
@@ -761,15 +766,20 @@ if [ -f "$TMPDIR/assigned" ]; then
     call '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cv_wait","arguments":{}}}'
     exit $?
   fi
-  if [ -f "$TMPDIR/waited" ]; then
-    # Only after cv_wait returned does the worker's integrated-docs exist.
+  if [ -f "$TMPDIR/integrated" ]; then
+    # Only after the hand-back integrate does the worker's file exist here.
     test "$(cat feature.txt)" = integrated-docs || exit 26
     touch "$TMPDIR/reviewed"
     call '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_review","arguments":{"summary":"review the documented feature"}}}'
     exit $?
   fi
+  if [ -f "$TMPDIR/waited" ]; then
+    touch "$TMPDIR/integrated"
+    call '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cv_integrate","arguments":{}}}' || exit 24
+    exit 0
+  fi
   touch "$TMPDIR/waited"
-  call '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cv_wait","arguments":{}}}'
+  call '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"cv_wait","arguments":{}}}'
   exit $?
 fi
 # The workspace must have resumed from the saved candidate before any of
