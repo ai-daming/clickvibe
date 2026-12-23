@@ -200,6 +200,68 @@ func TestModelRouteTimeoutExhaustionPauseKeepsCause806(t *testing.T) {
 	}
 }
 
+func TestModelRouteTimeoutShortSummaryExhaustionNoStalePromise806(t *testing.T) {
+	t.Parallel()
+	s, _, pr, _ := setup(t, false)
+	ctx := t.Context()
+	fixed := time.Date(2026, 12, 23, 7, 10, 0, 0, time.UTC)
+	s.now = func() time.Time { return fixed }
+
+	// The real short summary — no padding at all: the runner's automatic-
+	// recovery promise fits whole inside the bounded window, so the
+	// exhaustion pause must strip it server-side; the kept cause is only
+	// the failing stage and the real timeout.
+	summary := modelWaitSummary806(routeTimeout806)
+
+	for attempt := 1; attempt <= maxWaitCount+1; attempt++ {
+		j, err := s.Claim(ctx)
+		if err != nil || j.Claim == "" {
+			t.Fatalf("attempt %d claim: %+v %v", attempt, j, err)
+		}
+		if err := s.Finish(ctx, j.Claim, p.Result{Status: "wait", Summary: summary}); err != nil {
+			t.Fatalf("attempt %d finish: %v", attempt, err)
+		}
+		d := readDecisionOr(t, ctx, pr, j.Issue.ID)
+		if attempt <= maxWaitCount {
+			if d.Hold != "" || d.Wait == nil || d.Wait.Kind != "model" || d.Wait.Count != attempt {
+				t.Fatalf("attempt %d must stay an automatic wait: %+v", attempt, d.Wait)
+			}
+			if fixed2 := d.Wait.Next; fixed2.Before(fixed) {
+				t.Fatalf("attempt %d wait scheduled in the past: %+v", attempt, d.Wait)
+			}
+			fixed = d.Wait.Next
+			continue
+		}
+		if d.Hold != "paused" || d.Wait == nil || d.Wait.Count != maxWaitCount+1 {
+			t.Fatalf("the exhausted short-summary wait pauses for a human: hold=%q wait=%+v", d.Hold, d.Wait)
+		}
+		for _, want := range []string{
+			"自动等待 7 次后仍未恢复，已暂停等待人工处理",
+			routeTimeout806,
+			"可通过恢复入口继续",
+			"取消任务",
+		} {
+			if !strings.Contains(d.Detail, want) {
+				t.Fatalf("the pause detail %q lacks %q", d.Detail, want)
+			}
+		}
+		it, err := s.Item(ctx, pr.Name, j.Issue.ID)
+		if err != nil || it.Status != "paused" {
+			t.Fatalf("attempt %d item: %+v err=%v", attempt, it, err)
+		}
+		for _, shown := range []string{d.Detail, it.Reply()} {
+			for _, absent := range []string{"无需人工介入", "自动继续", "重新检查"} {
+				if strings.Contains(shown, absent) {
+					t.Fatalf("the exhausted pause must not carry the stale automatic promise %q: %q", absent, shown)
+				}
+			}
+		}
+		if still, err := s.Claim(ctx); err != nil || still.Claim != "" {
+			t.Fatalf("a human pause is not auto-claimed: %+v %v", still, err)
+		}
+	}
+}
+
 func TestModelPermanentRefusalStaysNeedsInput806(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
