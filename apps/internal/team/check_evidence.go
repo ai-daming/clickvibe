@@ -532,12 +532,6 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 		return "", e
 	}
 	managedCodex(boxed, argv)
-	for _, entry := range env {
-		if tmp, ok := strings.CutPrefix(entry, "TMPDIR="); ok {
-			env = append(env, "GOMODCACHE="+filepath.Join(tmp, "go-mod"), "npm_config_cache="+filepath.Join(tmp, "npm"), "PIP_CACHE_DIR="+filepath.Join(tmp, "pip"))
-			break
-		}
-	}
 
 	cmd := newCheckCommand(ctx, boxed, wt, env)
 	cmd.Stdin = strings.NewReader("")
