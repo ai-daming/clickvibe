@@ -127,26 +127,16 @@ func resShiftWaitNext(t *testing.T, pr p.Project, ref string) {
 }
 
 // resServe runs the real Runner entry once over exactly one claimed job.
-func resServe(t *testing.T, url, runtime string, models p.Models) {
+func resServe(t *testing.T, url, runtime string, models p.Models, patterns ...string) map[string][]string {
 	t.Helper()
 	cfg := node.Config{Server: url, Runtime: runtime, Models: models}
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
-	if err := node.Serve(ctx, cfg, "secret", "", true, team.Dispatch); err != nil {
+	run, captured := captureTeamFiles(t, team.Dispatch, patterns...)
+	if err := node.Serve(ctx, cfg, "secret", "", true, run); err != nil {
 		t.Fatal(err)
 	}
-}
-
-// resLeadIn returns every saved Lead prompt across all team runs under one
-// Runner runtime: each member writes its prompts into its private TMPDIR
-// under the team directory.
-func resLeadIn(t *testing.T, runtime string) []string {
-	t.Helper()
-	matches, _ := filepath.Glob(filepath.Join(runtime, "*", "tmp", "lead", "lead-in-*"))
-	if len(matches) == 0 {
-		t.Fatal("no saved lead prompts", runtime)
-	}
-	return matches
+	return captured
 }
 
 func TestResilienceRateLimitAutoWaitRecovery(t *testing.T) {
@@ -452,16 +442,16 @@ echo 'I finished this turn.'
 	// Round 2: real model scripts — a real worker writes the fix, the
 	// reviewer re-judges with the diagnosis in its prompt, the checks re-run
 	// on the new head, and only then does the merge go through.
-	resServe(t, httpd.URL, runtime, models)
+	const reviewerPromptFiles = "*/reviewer-in-*"
+	captured := resServe(t, httpd.URL, runtime, models, leadPromptFiles, reviewerPromptFiles)
 
 	// The Lead of the next real round saw the failure bound to its head and
 	// the root-cause tail of the log.
+	if len(captured[leadPromptFiles]) == 0 {
+		t.Fatal("no saved lead prompts from the fix round")
+	}
 	var sawHead, sawTail bool
-	for _, path := range resLeadIn(t, runtime) {
-		b, e := resReadFile(path)
-		if e != nil {
-			t.Fatal(e)
-		}
+	for _, b := range captured[leadPromptFiles] {
 		if strings.Contains(b, "Hosted CI failed") {
 			if strings.Contains(b, failedHead) {
 				sawHead = true
@@ -490,12 +480,7 @@ echo 'I finished this turn.'
 		t.Fatalf("the merged head must carry the real fix: %q", got)
 	}
 	reviewedIn := ""
-	reviewerPrompts, _ := filepath.Glob(filepath.Join(runtime, "*", "tmp", "*", "reviewer-in-*"))
-	for _, path := range reviewerPrompts {
-		b, e := resReadFile(path)
-		if e != nil {
-			t.Fatal(e)
-		}
+	for _, b := range captured[reviewerPromptFiles] {
 		if strings.Contains(b, "ci/go") {
 			reviewedIn = b
 			break
@@ -603,12 +588,13 @@ func TestResilienceRemoteReadTransient(t *testing.T) {
 
 	// One dispatch: the comment read fails transiently before any model
 	// turn, so the run ends at once as an automatic wait.
-	resServe(t, httpd.URL, runtime, models)
+	const leadCalled = "lead/lead-called"
+	captured := resServe(t, httpd.URL, runtime, models, leadCalled)
 
 	if code, hdr, ok := probe.Last(); !ok || code != http.StatusServiceUnavailable || hdr != "1" {
 		t.Fatalf("the real comments read must answer 503 with the transient marker: ok=%v code=%d hdr=%q", ok, code, hdr)
 	}
-	if matches, _ := filepath.Glob(filepath.Join(runtime, "*", "tmp", "lead", "lead-called")); len(matches) != 0 {
+	if len(captured[leadCalled]) != 0 {
 		t.Fatal("a transient comment-read failure must never wake a model")
 	}
 	it, e := h.Item(ctx, pr.Name, a.ID)
@@ -637,13 +623,4 @@ func TestResilienceRemoteReadTransient(t *testing.T) {
 	if _, e := gitE(t, pr.Path, "show", "main:feature.txt"); e == nil {
 		t.Fatal("nothing may merge while the external read waits")
 	}
-}
-
-// resReadFile reads one small prompt file.
-func resReadFile(path string) (string, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-	return string(b), nil
 }
