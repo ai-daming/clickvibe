@@ -35,6 +35,7 @@ function discussionConvId(project: string, issue: string): string {
 export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: WorkspaceProps) {
   const [projects, setProjects] = useState<string[]>([])
   const [modelEnabled, setModelEnabled] = useState(true)
+  const [roundTimeoutMs, setRoundTimeoutMs] = useState<number>()
   const [convs, setConvs] = useState<ConvView[]>([])
   const [items, setItems] = useState<Item[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
@@ -321,6 +322,7 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
         if (!stopped) {
           setProjects(d.projects ?? [])
           setModelEnabled(d.model_enabled !== false)
+          setRoundTimeoutMs(d.round_timeout_ms)
         }
       } catch (err) {
         if (!stopped) setError(err instanceof Error ? err.message : '读取项目失败')
@@ -404,6 +406,7 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
               }
               item={selectedTurn}
               modelEnabled={modelEnabled}
+              roundTimeoutMs={roundTimeoutMs}
               {...approval}
             />
           </section>
@@ -423,7 +426,7 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
               {error}
             </div>
           ) : (
-            <StartPage projects={projects} modelEnabled={modelEnabled} onCreated={onCreated} />
+            <StartPage projects={projects} modelEnabled={modelEnabled} roundTimeoutMs={roundTimeoutMs} onCreated={onCreated} />
           )}
         </div>
       )}

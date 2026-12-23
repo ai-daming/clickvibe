@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, apiGet, apiPost } from './client'
+import { ApiError, apiGet, apiPost, apiTalk } from './client'
 
 // The API client contract from #626: no-store requests, readable redacted
 // errors on 401/500/network/timeout/non-JSON, never an uncaught exception.
@@ -270,6 +270,36 @@ describe('bounded requests without AbortSignal.timeout', () => {
       vi.useRealTimers()
       restore()
       vi.unstubAllGlobals()
+    }
+  })
+
+  it('keeps discussions alive past 30s but bounds both discussions and issue comments', async () => {
+    const restore = removeNativeTimeout()
+    vi.useFakeTimers()
+    const fetchMock = vi.fn((_path: string, init?: RequestInit) =>
+      new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason))
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const file = new File(['png'], 'image.png', { type: 'image/png' })
+      const discussion = expect(apiTalk({ conversation_id: 'c6' }, [file], 790_000))
+        .rejects.toMatchObject({ message: expect.stringContaining('请求超时') })
+      const comment = expect(apiTalk({ issue: '42' }, [file], 790_000))
+        .rejects.toMatchObject({ message: expect.stringContaining('请求超时') })
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(fetchMock.mock.calls[1][1]?.signal?.aborted).toBe(true)
+      await comment
+      await vi.advanceTimersByTimeAsync(760_000)
+      expect(fetchMock.mock.calls[0][1]?.signal?.aborted).toBe(false)
+      await vi.runAllTimersAsync()
+      await discussion
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+      restore()
     }
   })
 
