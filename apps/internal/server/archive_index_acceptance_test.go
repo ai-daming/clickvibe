@@ -145,7 +145,7 @@ func acc639Clocks() (t0, tSame, t1, t2, t3 time.Time) {
 		tSame.Add(2 * time.Second), tSame.Add(3 * time.Second)
 }
 
-func acc639Mixed(t *testing.T) *acc639History {
+func acc639BuildMixed(t *testing.T) *acc639History {
 	t.Helper()
 	// Shrink the segment roll bound so the fixture really creates several
 	// segment files; restore it before returning.
