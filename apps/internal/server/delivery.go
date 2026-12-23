@@ -45,6 +45,10 @@ func humanFeedbackDigest(issue string, cs []p.Comment) string {
 // the reviewed commit and compare it to the actual branch before publishing.
 // Running project commands must not block heartbeats or other projects.
 func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
+	return s.finish(ctx, key, r, nil)
+}
+
+func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *candidateTransfer) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -73,26 +77,69 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	if _, err = s.current(key, true); err != nil {
 		return err
 	}
-	if j.Queue != nil {
-		return s.queueFinish(ctx, key, r)
+	// The lease retains the claimed policy. Only the currently configured
+	// checkout may receive objects or refs.
+	pr, ok := s.projects[j.Project.Name]
+	if !ok {
+		return fmt.Errorf("submission: project %s is no longer configured", j.Project.Name)
 	}
+	if incoming != nil && pr.Path != j.Project.Path {
+		return ErrStale
+	}
+	candidate := pr
+	if incoming != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		candidate, err = incoming.stage(ctx, pr, j, r.Head)
+		if err != nil {
+			return err
+		}
+	}
+	if j.Queue != nil {
+		return s.queueFinish(ctx, key, r, incoming, candidate)
+	}
+	var needsApproval bool
 	if r.Status == "ready" {
 		if e := validate(j, r); e != nil {
 			return e
 		}
-		if e := verify(ctx, j.Project, r.Head, r.Review.Base); e != nil {
+		if incoming != nil {
+			if !p.GitOID(r.Review.Base) {
+				return errors.New("submission: invalid review baseline")
+			}
+			if kind, e := git(ctx, pr.Path, nil, "cat-file", "-t", r.Review.Base); e != nil || kind != "commit" {
+				return errors.New("submission: review baseline is absent from the project")
+			}
+			if _, e := commitParents(ctx, candidate, r.Head); e != nil {
+				return errors.New("submission: candidate is not a commit")
+			}
+			if j.Head != "" {
+				if _, e := git(ctx, candidate.Path, nil, "merge-base", "--is-ancestor", j.Head, r.Head); e != nil {
+					return errors.New("submission: candidate does not preserve the claimed head")
+				}
+			}
+		}
+		if e := verify(ctx, candidate, r.Head, r.Review.Base); e != nil {
 			return e
 		}
 		if len(j.Project.Checks) > 0 && strings.TrimSpace(r.Evidence) == "" {
 			return errors.New("submission: missing required verification evidence")
 		}
+		needsApproval, err = protected(ctx, candidate, r.Review.Base, r.Head)
+		if err != nil {
+			return err
+		}
 	}
-	// The lease's project snapshot is the claim-time configuration: the
-	// rules the server holds right now decide what may deliver. A project
-	// dropped from the configuration leaves nothing to deliver into.
-	pr, ok := s.projects[j.Project.Name]
-	if !ok {
-		return fmt.Errorf("submission: project %s is no longer configured", j.Project.Name)
+	acceptCandidate := func() error {
+		if incoming == nil {
+			return currentHead(ctx, pr, j.Branch, r.Head)
+		}
+		previous := j.Head
+		if l.BranchMissing {
+			previous = ""
+		}
+		return s.acceptTaskRef(ctx, key, pr, j.Branch, r.Head, previous, incoming)
 	}
 	i := j.Issue
 	h := s.hosts[pr.Name]
@@ -119,6 +166,19 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 		// real limit statement sits — is what survives the bound.
 		if e := s.armWaitUntil(ctx, pr, i, &d, "model", p.DiagnosticTail(r.Summary), proofUnknown, r.RetryAt, false, false); e != nil {
 			return e
+		}
+		return s.release(key, i, &d)
+	}
+	// Retain a verified candidate across a transient platform read, so the
+	// next claim can resume it after the Server's existing delivery backoff.
+	waitResult := func(cause error) error {
+		if incoming != nil {
+			if err := acceptCandidate(); err != nil {
+				return err
+			}
+		}
+		if err := s.armWaitResult(ctx, pr, i, &d, Safe(cause), r); err != nil {
+			return err
 		}
 		return s.release(key, i, &d)
 	}
@@ -158,10 +218,7 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 			// attempted, so the due claim safely re-takes the issue, and no
 			// human to-do is manufactured.
 			if p.IsTransient(e) {
-				if e2 := s.armWaitResult(ctx, pr, i, &d, Safe(e), r); e2 != nil {
-					return e2
-				}
-				return s.release(key, i, &d)
+				return waitResult(e)
 			}
 			return e
 		}
@@ -191,10 +248,7 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	comments, err := teamComments(ctx, h, i.ID, d)
 	if err != nil {
 		if p.IsTransient(err) {
-			if e := s.armWaitResult(ctx, pr, i, &d, Safe(err), r); e != nil {
-				return e
-			}
-			return s.release(key, i, &d)
+			return waitResult(err)
 		}
 		return err
 	}
@@ -227,7 +281,7 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 			// A branch that no longer holds the candidate is a conflict —
 			// refuse with the bounded cause instead of snapshotting an
 			// unverified head, exactly like the publish path below.
-			if err := currentHead(ctx, pr, j.Branch, r.Head); err != nil {
+			if err := acceptCandidate(); err != nil {
 				return err
 			}
 			// The returned round's conclusion joins the issue's review
@@ -263,10 +317,7 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	}
 	if err := s.eligible(ctx, pr, fresh); err != nil {
 		if p.IsTransient(err) {
-			if e := s.armWaitResult(ctx, pr, i, &d, Safe(err), r); e != nil {
-				return e
-			}
-			return s.release(key, i, &d)
+			return waitResult(err)
 		}
 		_ = s.release(key, fresh, &d)
 		return fmt.Errorf("submission: %w", err)
@@ -277,10 +328,7 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 			return e
 		}
 		if p.IsTransient(e) {
-			if e2 := s.armWaitResult(ctx, pr, i, &d, Safe(e), r); e2 != nil {
-				return e2
-			}
-			return s.release(key, i, &d)
+			return waitResult(e)
 		}
 		return e
 	}
@@ -295,6 +343,11 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	}
 	bind := digest(fresh)
 	if bind != r.Review.Digest {
+		if incoming != nil {
+			if err := acceptCandidate(); err != nil {
+				return err
+			}
+		}
 		d.Rounds = appendRound(d.Rounds, r.Review)
 		defer s.release(key, i, &d)
 		d.Handoff = roundFromResult(r, reviewed, j.Issue, issueEdited)
@@ -306,12 +359,22 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	// its facts and re-runs under the new rules.
 	if policy(pr) != policy(j.Project) {
 		reason := "项目交付规则已变更，请按新规则重新执行检查和评审。"
+		if incoming != nil {
+			if err := acceptCandidate(); err != nil {
+				return err
+			}
+		}
 		d.Rounds = appendRound(d.Rounds, r.Review)
 		defer s.release(key, i, &d)
 		d.Handoff = roundFromResult(r, reviewed, j.Issue, reason)
 		return s.returnToLead(ctx, pr, i, &d, reason)
 	}
 	if base != r.Review.Base {
+		if incoming != nil && r.Review.Base != j.Base {
+			if _, err := git(ctx, pr.Path, nil, "merge-base", "--is-ancestor", r.Review.Base, base); err != nil {
+				return errors.New("submission: review baseline is outside target history")
+			}
+		}
 		// The target advanced past the reviewed baseline: instead of a full
 		// model round, the candidate parks in the project's merge lane and
 		// is mechanically re-verified on the latest baseline when its turn
@@ -320,20 +383,15 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 		// compares later feedback against.
 		feedback := p.FeedbackDigest(humanFeedback(comments))
 		d.Rounds = appendRound(d.Rounds, r.Review)
-		defer s.release(key, i, &d)
-		return s.parkCandidate(ctx, pr, i, &d, j, r, feedback)
-	}
-	needsApproval, e := protected(ctx, pr, base, r.Head)
-	if e != nil {
-		return e
+		if err := s.parkCandidate(ctx, pr, i, &d, j, r, feedback, acceptCandidate); err != nil {
+			return err
+		}
+		return s.release(key, i, &d)
 	}
 	old, e := h.Lookup(ctx, i.ID, j.Branch)
 	if e != nil {
 		if p.IsTransient(e) {
-			if e2 := s.armWaitResult(ctx, pr, i, &d, Safe(e), r); e2 != nil {
-				return e2
-			}
-			return s.release(key, i, &d)
+			return waitResult(e)
 		}
 		return e
 	}
@@ -342,13 +400,6 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	}
 	if old.ID != j.PriorPR.ID || (old.Head != j.PriorPR.Head && old.Head != r.Head) {
 		return errors.New("submission: PR head changed externally")
-	}
-	// The task branch itself must still hold the reviewed candidate: the
-	// ancestry check above verifies commits, not the branch ref, and Publish
-	// runs after these reads. The same ref check guards the later merge in
-	// land — the two sit around different external writes.
-	if err := currentHead(ctx, pr, j.Branch, r.Head); err != nil {
-		return err
 	}
 	// An older client proves its review's issue version by digest only — no
 	// carried body. It stays compatible while the platform still holds the
@@ -361,6 +412,9 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	deliveredSpec, e := bindDeliveredSpec(&d, bind, r)
 	if e != nil {
 		return e
+	}
+	if err := acceptCandidate(); err != nil {
+		return err
 	}
 	d.Delivery = &delivery{Issue: i.ID, Policy: policy(pr), Review: r.Review, PR: p.PR{Branch: j.Branch, Head: r.Head, Base: base}, Evidence: r.Evidence, Spec: deliveredSpec, Summary: r.Summary, Pending: "publish", Authorized: !needsApproval, Manual: needsApproval, IssueTitle: fresh.Title, IssueBody: fresh.Body, FeedbackDigest: p.FeedbackDigest(humanFeedback(comments))}
 	// The delivered round's review enters the issue's history next to the

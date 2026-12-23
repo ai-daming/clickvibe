@@ -164,7 +164,7 @@ func TestExecuteUsesOnlyRuntimeLocks(t *testing.T) {
 	}
 	defer lock.Close()
 	if err := Execute(t.Context(), cfg, "runner", j, func(context.Context, p.Job, p.Models, string, p.Sink, ...team.RunOption) (p.Result, error) {
-		return p.Result{Status: "ready"}, nil
+		return p.Result{Status: "no_changes"}, nil
 	}); err != nil {
 		t.Fatal(err)
 	}

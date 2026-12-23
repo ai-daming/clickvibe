@@ -66,7 +66,7 @@ func (s *Server) ingestStorage(rep p.StorageReport) error {
 	seenCache := false
 	for i, e := range rep.Entries {
 		switch e.Kind {
-		case p.StorageWorkspace, p.StorageTeamDiagnostics, p.StorageRuntimeOther:
+		case p.StorageWorkspace, p.StorageTeamDiagnostics, p.StorageRuntimeOther, p.StorageGitCache:
 		case p.StorageGoBuildCache:
 			if seenCache {
 				return errors.New("duplicate build cache entry")
@@ -161,6 +161,8 @@ func storageLabelOK(kind, label string) bool {
 		return label == storageCacheLabel
 	case p.StorageRuntimeOther:
 		return label == storageRuntimeOtherLabel
+	case p.StorageGitCache:
+		return label == p.StorageGitCacheLabel
 	default:
 		return storageOtherLabelPattern.MatchString(label)
 	}

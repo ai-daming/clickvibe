@@ -33,7 +33,6 @@ func checkCredentialFixture(t *testing.T) (*team, *memSink, *durableJournal, str
 		inbox:   map[string][]msg{},
 	}
 	sink.artifactRoot = t.TempDir()
-	tm.job.Project.Path = repo
 	tm.job.Project.Base = "main"
 	tm.job.Claim = claim
 	tm.models = protocol.Models{TimeoutSeconds: 30}
@@ -497,23 +496,18 @@ exit 5`
 	}
 }
 
-// Managed CI runners export credential-prefixed metadata booleans whose
-// values are plain control words (GITHUB_ACTIONS=true,
-// GITHUB_REF_PROTECTED=false). Those two variables are excluded from the
-// exact-secret table by variable name, so the JSON booleans true/false in
-// archived originals stay parseable. Every other credential variable is an
-// exact secret by name alone: its value is redacted whatever literal it
-// carries, including true/false/null (CV_ADMIN_PASSWORD etc), because there
-// is no evidence real credentials never equal a control word.
+// CI metadata and Git editor commands can have values spelled like JSON
+// booleans. Their names keep them out of the archive's exact-secret table.
 func TestArchiveBoundaryKeepsJSONBooleansParseableUnderControlValuedEnv(t *testing.T) {
 	t.Setenv("GITHUB_ACTIONS", "true")
 	t.Setenv("GITHUB_REF_PROTECTED", "false")
+	t.Setenv("GIT_EDITOR", "false")
 	t.Setenv("GITHUB_TOKEN", "GH-CONTROL-ENV-SECRET-000000")
 	scrub := archiveSecretsFor(t.TempDir(), strings.Repeat("ab", 24))
 	for _, sec := range scrub {
 		v := string(sec.old)
 		if v == "true" || v == "false" {
-			t.Fatalf("CI metadata value %q must not become an exact secret", v)
+			t.Fatalf("control value %q must not become an exact secret", v)
 		}
 	}
 	body := `{"content":[{"type":"text","text":"ok"}],"isError":false,"nested":{"flag":true}}`
