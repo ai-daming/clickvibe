@@ -281,3 +281,228 @@ describe('Workspace issue details', () => {
     expect(screen.getByText('Beta 独立历史')).toBeInTheDocument()
   })
 })
+
+// #838 Workspace integration regression: the issue body tab is the confirmed
+// entry for adopting or rejecting a pending body proposal. These tests drive
+// the real Workspace against a mocked API and assert the decision payload,
+// the refresh of body/proposal/todo data after a decision, and the stale
+// proposal (409) path where the old decision must not be auto-resent.
+describe('Workspace issue body proposal decisions', () => {
+  const proposalOf = (id: string, body: string) => ({
+    title: '修正登录提示', body, reason: '修正措辞', digest: 'd-' + id, id,
+  })
+  const itemWithProposal = (patch: Partial<Item> = {}) => makeItem({
+    issue: { id: '42', title: '登录页记住我', body: '现行正文内容' },
+    status: 'needs_input',
+    proposal: proposalOf('p9', '提案正文内容'),
+    ...patch,
+  })
+
+  // Mocks the API surface Workspace touches while deciding a body proposal.
+  // Detail reads after the first one park on a gate so a test can install the
+  // refreshed data before the decision-triggered refresh observes it.
+  function bodyScenario(opts: {
+    projects?: string[]
+    convs: ConvView[]
+    items: Item[]
+    postScript?: Array<'ok' | { status: number; error: string }>
+  }) {
+    const projects = opts.projects ?? ['demo']
+    let itemsNow = opts.items
+    let posts: Record<string, unknown>[] = []
+    let itemReads = 0
+    let detailReads = 0
+    let gated = false
+    const pending = new Map<string, (v: Response) => void>()
+
+    const convOf = (id: string) => opts.convs.find((c) => c.id === id)
+    const itemFor = (project: string | null, issue: string | null) =>
+      itemsNow.find((i) => (!project || i.project === project) && i.issue.id === issue) ?? itemsNow[0]
+
+    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+      const base = path.split('?')[0]
+      const query = new URLSearchParams(path.split('?')[1] ?? '')
+      if (base === '/api/projects') return jsonResponse({ projects, model_enabled: true })
+      if (base === '/api/conversations') return jsonResponse({ conversations: opts.convs })
+      if (base === '/api/items') {
+        itemReads++
+        const project = query.get('project')
+        return jsonResponse({ items: itemsNow.filter((i) => i.project === project) })
+      }
+      const convDetail = base.startsWith('/api/conversations/') && convOf(base.split('/')[3])
+      if (convDetail || base === '/api/issues/discussion') {
+        const n = detailReads++
+        const payload = () => {
+          if (base === '/api/issues/discussion') {
+            return { item: itemFor(query.get('project'), query.get('issue')), messages: [] }
+          }
+          const conv = convOf(base.split('/')[3]) ?? opts.convs[0]
+          return { ...conv, item: itemFor(conv.project, conv.issue_id ?? '') }
+        }
+        if (n > 0 && gated) {
+          return new Promise<Response>((resolve) => pending.set(base, resolve))
+        }
+        return jsonResponse(payload())
+      }
+      if (base === '/api/issues/body') {
+        posts.push(JSON.parse(String(init?.body)))
+        const step = opts.postScript?.[posts.length - 1] ?? 'ok'
+        return step === 'ok' ? jsonResponse({ ok: true }) : jsonResponse({ error: step.error }, step.status)
+      }
+      if (base === '/api/logs/collaboration') {
+        return jsonResponse({ project: query.get('project'), issue: query.get('issue'), members: [], review: { rounds: [], ready: false } })
+      }
+      throw new Error('unexpected fetch: ' + path)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    return {
+      posts: () => posts,
+      itemReads: () => itemReads,
+      // Park every detail read after the first until releaseRefresh.
+      holdRefresh: () => { gated = true },
+      // Install refreshed data, then let the parked detail reads finish.
+      releaseRefresh: (next: Item[]) => {
+        itemsNow = next
+        gated = false
+        const parked = [...pending.entries()]
+        pending.clear()
+        for (const [base, resolve] of parked) {
+          const query = new URLSearchParams(base.split('?')[1] ?? '')
+          const conv = base.startsWith('/api/conversations/') ? convOf(base.split('/')[3]) : undefined
+          resolve(jsonResponse(
+            base === '/api/issues/discussion'
+              ? { item: itemFor(query.get('project'), query.get('issue')), messages: [] }
+              : { ...conv, item: itemFor(conv?.project ?? null, conv?.issue_id ?? '') },
+          ))
+        }
+      },
+    }
+  }
+
+  const openBodyTab = async (user: ReturnType<typeof userEvent.setup>, entry: RegExp) => {
+    await user.click(await screen.findByRole('button', { name: entry }))
+    await user.click(await screen.findByRole('tab', { name: '工单正文' }))
+    // A decision-triggered refresh may reset the tab strip; keep the body
+    // panel selected before asserting its content.
+    return async () => {
+      const tab = screen.getByRole('tab', { name: '工单正文' })
+      if (tab.getAttribute('aria-selected') !== 'true') await user.click(tab)
+      return within(screen.getByRole('tabpanel', { name: '工单正文' }))
+    }
+  }
+
+  it('adopts the proposal from the body tab with the proposal id, then refreshes body, proposal and todo data', async () => {
+    const decided = makeItem({ issue: { id: '42', title: '登录页记住我', body: '已采纳后的正文内容' }, status: 'running' })
+    const s = bodyScenario({ convs: [makeConv({ id: 'c1', issue_id: '42' })], items: [itemWithProposal()] })
+    const user = userEvent.setup()
+    render(<Workspace />)
+    const bodyPanel = await openBodyTab(user, /#42 登录页记住我/)
+
+    expect(screen.getByRole('tabpanel', { name: '工单正文' })).toHaveTextContent('现行正文内容')
+    expect(screen.getByRole('tabpanel', { name: '工单正文' })).toHaveTextContent('提案正文内容')
+
+    s.holdRefresh()
+    await user.click(within(screen.getByRole('tabpanel', { name: '工单正文' })).getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(s.posts()).toHaveLength(1))
+    const payload = s.posts()[0]
+    expect(payload).toMatchObject({ project: 'demo', issue: '42', accept: true, digest: 'p9' })
+    expect(payload).not.toHaveProperty('action')
+    expect(typeof payload.request_id).toBe('string')
+    // Bound to the exact proposal shown; buttons stay disabled until the
+    // refresh returns the new state, so no repeat submission can start.
+    expect(within(screen.getByRole('tabpanel', { name: '工单正文' })).getByRole('button', { name: '采纳修改' })).toBeDisabled()
+
+    s.releaseRefresh([decided])
+    const panel = await bodyPanel()
+    await vi.waitFor(() => expect(screen.getByRole('tabpanel', { name: '工单正文' })).toHaveTextContent('已采纳后的正文内容'))
+    expect(screen.getByRole('tabpanel', { name: '工单正文' })).not.toHaveTextContent('提案正文内容')
+    expect(panel.queryByRole('button', { name: '采纳修改' })).toBeNull()
+    expect(panel.queryByRole('button', { name: '拒绝修改' })).toBeNull()
+    // The desk todo list was refreshed after the decision.
+    expect(s.itemReads()).toBeGreaterThanOrEqual(2)
+  })
+
+  it('rejects the proposal from the body tab and keeps the current body after refresh', async () => {
+    const kept = makeItem({ status: 'running' })
+    const s = bodyScenario({ convs: [makeConv({ id: 'c1', issue_id: '42' })], items: [itemWithProposal()] })
+    const user = userEvent.setup()
+    render(<Workspace />)
+    const bodyPanel = await openBodyTab(user, /#42 登录页记住我/)
+
+    s.holdRefresh()
+    await user.click(within(screen.getByRole('tabpanel', { name: '工单正文' })).getByRole('button', { name: '拒绝修改' }))
+    await vi.waitFor(() => expect(s.posts()).toHaveLength(1))
+    expect(s.posts()[0]).toMatchObject({ project: 'demo', issue: '42', accept: false, digest: 'p9' })
+
+    s.releaseRefresh([kept])
+    await bodyPanel()
+    await vi.waitFor(() => expect(s.itemReads()).toBeGreaterThanOrEqual(2))
+    const panel = within(screen.getByRole('tabpanel', { name: '工单正文' }))
+    expect(screen.getByRole('tabpanel', { name: '工单正文' })).toHaveTextContent('现行正文内容')
+    expect(panel.queryByRole('button', { name: '采纳修改' })).toBeNull()
+    expect(panel.queryByRole('button', { name: '拒绝修改' })).toBeNull()
+  })
+
+  it('never auto-resends a stale proposal decision after 409 and binds the retry to the replaced proposal', async () => {
+    const replaced = itemWithProposal({ proposal: proposalOf('p10', '替换后的提案正文') })
+    const s = bodyScenario({
+      convs: [makeConv({ id: 'c1', issue_id: '42' })],
+      items: [itemWithProposal()],
+      postScript: [{ status: 409, error: '提案已更新、已处理或已失效' }],
+    })
+    const user = userEvent.setup()
+    render(<Workspace />)
+    const bodyPanel = await openBodyTab(user, /#42 登录页记住我/)
+
+    s.holdRefresh()
+    await user.click(within(screen.getByRole('tabpanel', { name: '工单正文' })).getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(s.posts()).toHaveLength(1))
+    expect(s.posts()[0]).toMatchObject({ digest: 'p9' })
+
+    // The stale decision surfaces for review instead of a silent retry.
+    expect(await screen.findByRole('alert')).toHaveTextContent(/提案已更新|已失效|重新读取|核对/)
+    s.releaseRefresh([replaced])
+    await bodyPanel()
+    await vi.waitFor(() => expect(screen.getByRole('tabpanel', { name: '工单正文' })).toHaveTextContent('替换后的提案正文'))
+    await new Promise((r) => setTimeout(r, 20))
+    expect(s.posts()).toHaveLength(1)
+
+    // The user decides again, this time bound to the replaced proposal id.
+    await user.click(within(screen.getByRole('tabpanel', { name: '工单正文' })).getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(s.posts()).toHaveLength(2))
+    expect(s.posts()[1]).toMatchObject({ project: 'demo', issue: '42', accept: true, digest: 'p10' })
+  })
+
+  it('sends the decision of a same-number issue with its own project, not its twin in another project', async () => {
+    localStorage.setItem('cv-workbench-project', 'beta')
+    const s = bodyScenario({
+      projects: ['demo', 'beta'],
+      convs: [
+        makeConv({ id: 'd1', project: 'demo', issue_id: '42' }),
+        makeConv({ id: 'b1', project: 'beta', issue_id: '42' }),
+      ],
+      items: [itemWithProposal(), itemWithProposal({ project: 'beta', issue: { id: '42', title: 'beta同号工单', body: 'beta现行正文' }, proposal: proposalOf('pB', 'beta提案正文') })],
+    })
+    const user = userEvent.setup()
+    render(<Workspace />)
+    const bodyPanel = await openBodyTab(user, /#42 beta同号工单/)
+    void bodyPanel
+
+    await user.click(within(screen.getByRole('tabpanel', { name: '工单正文' })).getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(s.posts()).toHaveLength(1))
+    expect(s.posts()[0]).toMatchObject({ project: 'beta', issue: '42', accept: true, digest: 'pB' })
+  })
+
+  it('shows the current body without decision entries when no proposal is pending', async () => {
+    const s = bodyScenario({ convs: [makeConv({ id: 'c1', issue_id: '42' })], items: [makeItem({ status: 'running', issue: { id: '42', title: '登录页记住我', body: '现行正文内容' } })] })
+    const user = userEvent.setup()
+    render(<Workspace />)
+    await openBodyTab(user, /#42 登录页记住我/)
+    const panel = within(screen.getByRole('tabpanel', { name: '工单正文' }))
+    expect(screen.getByRole('tabpanel', { name: '工单正文' })).toHaveTextContent('现行正文内容')
+    expect(panel.queryByRole('button', { name: '采纳修改' })).toBeNull()
+    expect(panel.queryByRole('button', { name: '拒绝修改' })).toBeNull()
+    expect(s.posts()).toHaveLength(0)
+  })
+})
