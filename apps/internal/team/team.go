@@ -471,8 +471,8 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 	// Server holds for this issue. A handoff from an older Server that kept
 	// no history stays context in the prompts — it is never fabricated into
 	// a round, so the recorded numbering stays consecutive and the next
-	// record continues it. It informs independent judgment; it never
-	// authorizes anything.
+	// record continues it. Only a separately verified ready receipt
+	// allows a previous approval to finish an interrupted delivery.
 	t.rounds = append([]protocol.Review(nil), job.Rounds...)
 	// Capture the expected local branch state up front: a branch that exists
 	// without a matching job.Head is stale and must never be overwritten.
@@ -497,6 +497,19 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			if err := t.logf(ctx, "team", "system", "candidate", "", head); err != nil {
 				return protocol.Result{}, err
 			}
+		}
+	}
+	if job.ResumeEvidence != "" && job.Head != "" && job.Head == t.base {
+		rec, reasons := protocol.DeliveryReadiness(t.rounds, job.Head, job.Base, job.Digest)
+		if len(reasons) == 0 && rec.Validate() == nil && strings.TrimSpace(rec.Evidence) != "" {
+			if err := t.ensureNetChange(ctx, job.Head); err != nil {
+				return protocol.Result{}, err
+			}
+			if err := t.logf(ctx, "team", "system", "publish", "", fmt.Sprintf("Resuming archived approval round %d for %s", rec.Round, job.Head)); err != nil {
+				return protocol.Result{}, err
+			}
+			return protocol.Result{Status: "ready", Summary: rec.Message, Head: job.Head, Review: rec,
+				Spec: t.spec, Evidence: job.ResumeEvidence, IssueTitle: job.Issue.Title, IssueBody: job.Issue.Body}, nil
 		}
 	}
 	if len(t.binds["lead"].argv) == 0 {
