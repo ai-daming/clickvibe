@@ -43,6 +43,11 @@ type collaborationReport struct {
 	// instead of being merged into a same-named member. This is history
 	// being insufficient, not work being lost.
 	Unattributed int `json:"unattributed,omitempty"`
+	// ArchiveIncomplete marks a read trail that includes a legacy compacted
+	// archive cycle: old compaction removed some events and stripped some
+	// bodies, so an absent action or message there is incomplete history,
+	// never proof that no work happened. Surviving records stay usable.
+	ArchiveIncomplete bool `json:"archive_incomplete,omitempty"`
 	// ActiveSession is the session marker derived from the claim of the
 	// lease that currently holds the issue — the authoritative current-team
 	// fact, never guessed from recent events. Empty when nothing runs.
@@ -117,6 +122,20 @@ type collabMember struct {
 	// Messages are this member's counterparties with direction counts —
 	// both parties only, never a body.
 	Messages []collabLink `json:"messages,omitempty"`
+	// Actions are this member's own recent meaningful actions, newest
+	// first, at most three: assignment issued, question asked, message
+	// sent, command run, result delivered, review concluded and the like —
+	// each attributed by its recorded initiator, never by name. Received
+	// messages, system actions, executor failures, model input and output
+	// and archived duplicate copies never occupy a slot; fewer valid
+	// actions show as fewer entries, never padded from other rounds.
+	Actions []collabAction `json:"actions,omitempty"`
+	// Conversation is the viewable messages this member took part in,
+	// newest first, both directions: sender, receiver, recorded time and
+	// the event locator through which the console reads the readable body.
+	// The body itself stays in the archive, as before; Missing marks a
+	// record that cannot be located or whose recorded body is empty.
+	Conversation []collabMessage `json:"conversation,omitempty"`
 	// Reviews are the formal review rounds this reviewer concluded, as its
 	// recorded decision events link them; empty when the linkage is missing
 	// (older records). The rounds' bodies stay in the review section, read
@@ -335,7 +354,8 @@ func (s *Server) collaborationLog(w http.ResponseWriter, r *http.Request, token,
 			report.Progress.Milestones = milestoneProgress(es, time.Now())
 		}
 	}
-	report.Members, report.Unattributed = projectMembers(es, report.ActiveSession, s.artifactProjectionOf)
+	report.Members, report.Unattributed = projectMembers(es, report.ActiveSession, s.artifactProjectionOf, token, password)
+	report.ArchiveIncomplete = archiveIncomplete(es)
 	report.Review = projectReview(d)
 	report.Delivery = projectDelivery(d)
 	report.Wait = projectWait(d)
@@ -357,7 +377,7 @@ func (s *Server) collaborationLog(w http.ResponseWriter, r *http.Request, token,
 // member projection. A decision event projects only as a reviewer's linked
 // formal round, never as a participant invented from wording.
 var collaborationKinds = map[string]bool{
-	"profile": true, "assign": true, "done": true, "failure": true,
+	"profile": true, "assign": true, "asked": true, "done": true, "failure": true,
 	"stop": true, "command": true, "artifact": true, "adopt": true, "message": true,
 	"decision": true,
 }
@@ -368,7 +388,7 @@ var collaborationKinds = map[string]bool{
 // members, and a member whose identity event was lost still shows its own
 // progression as unknown-identity instead of merging into a same-named
 // member.
-func projectMembers(es []p.Event, active string, projection func(project, issue, digest string) (string, bool)) ([]collabMember, int) {
+func projectMembers(es []p.Event, active string, projection func(project, issue, digest string) (string, bool), secrets ...string) ([]collabMember, int) {
 	members := map[[2]string]*collabMember{}
 	var order [][2]string
 	ensure := func(session, id, role string) *collabMember {
@@ -416,16 +436,26 @@ func projectMembers(es []p.Event, active string, projection func(project, issue,
 				m.Version = e.Member.Version
 			}
 		case "assign":
+			// The initiating Lead is a real participant even when the old
+			// record carries no profile for it; the assigned target stays
+			// recorded as before.
+			if memberActionInitiator(e) {
+				ensure(e.Session, e.Agent, e.Role)
+			}
 			if m := ensure(e.Session, e.To, ""); m != nil {
 				rd := m.round(e.Delegation)
 				rd.Assigned = true
-				rd.Task = p.Diagnostic(e.Text)
+				rd.Task = collaborationSummary(e.Text, secrets)
+			}
+		case "asked":
+			if memberActionInitiator(e) {
+				ensure(e.Session, e.Agent, e.Role)
 			}
 		case "done":
 			if m := ensure(e.Session, e.Agent, e.Role); m != nil {
 				rd := m.round(e.Delegation)
 				rd.Done = true
-				rd.Summary = p.Diagnostic(e.Text)
+				rd.Summary = collaborationSummary(e.Text, secrets)
 				rd.Commits = append(rd.Commits, e.Commits...)
 			}
 		case "failure":
@@ -449,6 +479,9 @@ func projectMembers(es []p.Event, active string, projection func(project, issue,
 				})
 			}
 		case "stop", "adopt":
+			if e.Kind == "stop" && memberActionInitiator(e) {
+				ensure(e.Session, e.Agent, e.Role)
+			}
 			target := workerEventSource(e, e.To)
 			source := e.WorkerSource
 			// Direct operations on recovered work have no acting delegation.
@@ -484,17 +517,38 @@ func projectMembers(es []p.Event, active string, projection func(project, issue,
 			}
 		}
 	}
-	// Second pass: message links. The counterparty of a message may be a
-	// reviewer whose queue has not started — inventing an instance for it
-	// would fabricate a participant — so a link binds only member instances
-	// the run itself registered, on both sides. Direction stays visible to
-	// whoever is actually there.
+	// Second pass: message links, in two steps. First every valid sender
+	// is registered, then the links are counted. Registering before
+	// counting lets the first message of a profile-less exchange reach its
+	// recipient: when A→B is the first record mentioning B, B's first
+	// Received is counted because A already exists when the link pass runs.
+	// Only senders are registered — the recipient may be an unstarted
+	// reviewer, and inventing an instance for it would fabricate a
+	// participant — so a link binds only member instances the run itself
+	// registered, on both sides. Direction stays visible to whoever is
+	// actually there.
 	for _, e := range es {
 		if e.Kind != "message" {
 			continue
 		}
 		if e.Session == "" {
 			unattributed++ // old run: history insufficient, never merged
+			continue
+		}
+		if memberActionInitiator(e) {
+			ensure(e.Session, e.Agent, e.Role)
+		}
+	}
+	for _, e := range es {
+		if e.Kind != "message" || e.Session == "" {
+			continue
+		}
+		// The sender is the member that actually spoke; system, runner-role
+		// and human records are nobody's link, and a message to a reserved
+		// team/system target is not a team link — the same boundary the
+		// activity projection keeps. Only an already-registered counterparty
+		// is linked and never invented.
+		if !memberActionInitiator(e) || e.To == "team" || e.To == "system" {
 			continue
 		}
 		if m := members[[2]string{e.Session, e.Agent}]; m != nil {
@@ -504,6 +558,10 @@ func projectMembers(es []p.Event, active string, projection func(project, issue,
 			m.link(e.Agent).Received++
 		}
 	}
+	// Third pass, newest first: each member's own recent actions and the
+	// viewable messages it took part in. Same attribution and same
+	// no-invented-participant rule as the link pass above.
+	projectMemberActivity(es, members, secrets...)
 	out := make([]collabMember, 0, len(order))
 	for _, k := range order {
 		m := members[k]
