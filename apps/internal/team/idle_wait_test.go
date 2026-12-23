@@ -9,7 +9,7 @@ import (
 )
 
 func TestIdleWaitSpinBreakerAbortsOnThirdConsecutiveWait(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := teamBehaviorFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/idle-wait-abort"
@@ -51,7 +51,7 @@ func TestIdleWaitSpinBreakerAbortsOnThirdConsecutiveWait(t *testing.T) {
 }
 
 func TestIdleWaitCounterResetsOnAssign(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := teamBehaviorFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/idle-wait-reset"
