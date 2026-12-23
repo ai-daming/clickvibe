@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -79,7 +81,10 @@ func TestReviewerReReviewArchivesBothLaunchesAndDeliversReady(t *testing.T) {
 				events = append(events, review784PostedEvent{body: append([]byte(nil), b...), event: ev, status: rec.Code})
 				mu.Unlock()
 			}
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/exec/result":
+		case r.Method == http.MethodPost &&
+			(r.URL.Path == "/api/v1/exec/result" || r.URL.Path == "/api/v1/exec/"+p.ExecBundlePath):
+			// Since #756 a ready result travels as the multipart `result`
+			// field of POST /api/v1/exec/git/bundle; capture both routes.
 			b, readErr := io.ReadAll(r.Body)
 			if readErr != nil {
 				http.Error(w, "read result body", http.StatusBadRequest)
@@ -96,11 +101,18 @@ func TestReviewerReReviewArchivesBothLaunchesAndDeliversReady(t *testing.T) {
 			w.WriteHeader(rec.Code)
 			_, _ = w.Write(rec.Body.Bytes())
 			var res p.Result
-			if json.Unmarshal(b, &res) == nil {
-				mu.Lock()
-				results = append(results, review784ResultPost{body: append([]byte(nil), b...), result: res, status: rec.Code})
-				mu.Unlock()
+			if r.URL.Path == "/api/v1/exec/result" {
+				if json.Unmarshal(b, &res) != nil {
+					return
+				}
+			} else if parsed, ok := review784BundleResult(b, r.Header.Get("Content-Type")); !ok {
+				return
+			} else {
+				res = parsed
 			}
+			mu.Lock()
+			results = append(results, review784ResultPost{body: append([]byte(nil), b...), result: res, status: rec.Code})
+			mu.Unlock()
 		default:
 			baseHandler.ServeHTTP(w, r)
 		}
@@ -382,6 +394,29 @@ fi
 	if !strings.Contains(string(got), "REVIEWER-ROUND-1-RAW") {
 		t.Fatalf("launch-1 archived stdout changed after conflict: %q", got)
 	}
+}
+
+// review784BundleResult decodes the `result` multipart field that carries
+// the delivery result on the #756 Git bundle route.
+func review784BundleResult(body []byte, contentType string) (p.Result, bool) {
+	_, params, err := mime.ParseMediaType(contentType)
+	if err != nil || params["boundary"] == "" {
+		return p.Result{}, false
+	}
+	form, err := multipart.NewReader(bytes.NewReader(body), params["boundary"]).ReadForm(8 << 20)
+	if err != nil {
+		return p.Result{}, false
+	}
+	defer form.RemoveAll()
+	v, ok := form.Value["result"]
+	if !ok || len(v) != 1 {
+		return p.Result{}, false
+	}
+	var res p.Result
+	if json.Unmarshal([]byte(v[0]), &res) != nil {
+		return p.Result{}, false
+	}
+	return res, true
 }
 
 func review784PostEvent(t *testing.T, baseURL, claim string, body []byte) (int, string) {
