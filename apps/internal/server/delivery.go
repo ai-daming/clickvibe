@@ -167,15 +167,8 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		if !l.ClaimedAt.IsZero() && finishedAt.Sub(l.ClaimedAt) >= stableRunResetWindow {
 			d.Wait = nil
 		}
-		// A real model command failed with a typed transient cause — a
-		// rate limit, a temporary quota, an outage. The backoff is
-		// persisted on the decision, the claim (the Runner's slot) is
-		// released, and no human to-do is manufactured: the item reads as
-		// an automatic wait with its reason, count and next retry, and the
-		// due claim re-runs the issue with the recorded facts. The reason
-		// keeps the summary's tail: the run's own cause line — where the
-		// real limit statement sits — is what survives the bound.
-		if e := s.armWaitUntil(ctx, pr, i, &d, "model", p.DiagnosticTail(r.Summary), proofUnknown, r.RetryAt, false, false); e != nil {
+		// Both Runner failure stages use the same re-claim schedule.
+		if e := s.armWaitUntil(ctx, pr, i, &d, "model", resultWaitFailure(r), proofUnknown, r.RetryAt, false, false); e != nil {
 			return e
 		}
 		// The handoff note of a live automatic wait must state the current

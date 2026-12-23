@@ -649,6 +649,9 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		// there.
 		x.Status = "blocked"
 		x.WaitKind = d.Wait.Kind
+		if d.Wait.Kind == "checks" && d.Wait.Fault {
+			x.WaitKind = "external"
+		}
 		next := d.Wait.Next.UTC()
 		x.WaitNext = &next
 		x.Detail = waitLine(d.Wait)
@@ -1336,13 +1339,15 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			d.Delivery.Approval = nil
 		}
 		d.Hold = "paused"
+		d.Detail = a.Text
 		if a.Action == "cancel" {
 			d.Hold = "cancelled"
+			d.Wait = nil
+		} else if d.Wait != nil {
+			d.Detail = manualWaitPauseLine(d.Wait, a.Text)
 		}
-		d.Detail = a.Text
 		d.resetQueueFailures()
 		d.CIFixes = 0
-		d.Wait = nil
 		laneClear(&d)
 	case "resume", "reply", "partial":
 		if a.Action != "resume" && strings.TrimSpace(a.Text) == "" {
