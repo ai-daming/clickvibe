@@ -37,8 +37,11 @@ const IDLE: TimelineState = {
 }
 
 function pagePath(project: string, issue: string, cursor?: string): string {
-  const v = new URLSearchParams({ project, issue, page: '1', limit: String(TIMELINE_PAGE_SIZE) })
-  if (cursor) v.set('cursor', cursor)
+  // The first read starts at page 1; every continuation follows the server's
+  // cursor alone — sending page=1 alongside a cursor would contradict it.
+  const v = cursor
+    ? new URLSearchParams({ project, issue, limit: String(TIMELINE_PAGE_SIZE), cursor })
+    : new URLSearchParams({ project, issue, page: '1', limit: String(TIMELINE_PAGE_SIZE) })
   return `/api/logs?${v.toString()}`
 }
 
@@ -48,8 +51,31 @@ function legacyPath(project: string, issue: string): string {
 }
 
 function errorText(err: unknown): string {
-  if (err instanceof Error) return err.message
+  // Only ApiError messages are trusted for display: api/client.ts builds
+  // them from local wording and never reads the error response body. Any
+  // other Error could carry server internals, so it renders as a generic
+  // notice instead.
+  if (err instanceof ApiError) return err.message
   return '读取日志时间线失败'
+}
+
+/** Union gap lists across pages, de-duplicating identical gap entries. */
+function mergeGaps(a?: ReplayLogGap[], b?: ReplayLogGap[]): ReplayLogGap[] | undefined {
+  if (!a?.length) return b
+  if (!b?.length) return a
+  const seen = new Set(a.map(gapKey))
+  const merged = [...a]
+  for (const gap of b) {
+    const key = gapKey(gap)
+    if (seen.has(key)) continue
+    seen.add(key)
+    merged.push(gap)
+  }
+  return merged
+}
+
+function gapKey(gap: ReplayLogGap): string {
+  return `${gap.scope}\u0000${gap.from ?? ''}\u0000${gap.to ?? ''}\u0000${gap.reason}`
 }
 
 export function useReplayTimeline(project: string, issue: string) {
@@ -99,13 +125,23 @@ export function useReplayTimeline(project: string, issue: string) {
         }
         if (mine !== gen.current || myScope !== scope.current) return
         if (cursor) {
+          // Coverage stays the first page's snapshot: it describes the
+          // index the whole read ran against, not one page. Completeness
+          // and the gap list accumulate across every page so an early
+          // gap is never overwritten by a later clean page; legacy pages
+          // (no completeness flag) keep the whole read marked unknown.
           setState((s) => ({
             ...s,
             events: mergeOlderEvents(s.events, page.events),
             nextCursor: page.nextCursor,
-            coverage: page.coverage ?? s.coverage,
-            complete: page.complete,
-            incomplete: page.incomplete,
+            coverage: s.coverage ?? page.coverage,
+            complete:
+              s.complete === undefined
+                ? page.complete
+                : page.complete === undefined
+                  ? undefined
+                  : s.complete && page.complete,
+            incomplete: mergeGaps(s.incomplete, page.incomplete),
             legacy: s.legacy || page.legacy,
             dropped: s.dropped + page.dropped,
             olderLoading: false,
@@ -172,6 +208,7 @@ export function useReplayTimeline(project: string, issue: string) {
       complete: state.complete,
       legacy: state.legacy,
       hasMore: Boolean(state.nextCursor),
+      dropped: state.dropped,
     })
   }, [state.status, state.events, state.complete, state.legacy, state.nextCursor, state.olderLoading])
 

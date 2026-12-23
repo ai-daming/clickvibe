@@ -42,7 +42,9 @@ function RangeBlock({
         <span>已加载 {state.events.length} 条记录</span>
         {state.coverage?.snapshot && <span className="font-mono">快照 {shortSha(state.coverage.snapshot)}</span>}
         {state.coverage?.through && <span>覆盖截至 {state.coverage.through}</span>}
-        {state.complete === true && !state.nextCursor && <Badge tone="ok">索引范围完整</Badge>}
+        {state.complete === true && !state.nextCursor && state.dropped === 0 && (
+          <Badge tone="ok">索引范围完整</Badge>
+        )}
         {state.complete === true && state.nextCursor && <Badge tone="info">当前页无缺口（更早记录未加载）</Badge>}
         {state.complete === false && <Badge tone="warn">范围不完整：存在缺口</Badge>}
         {state.legacy && <Badge tone="warn">旧版接口：完整性未知</Badge>}

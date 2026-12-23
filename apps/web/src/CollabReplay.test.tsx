@@ -659,7 +659,9 @@ describe('CollabView on-demand timeline', () => {
     const fetchMock = vi.fn(async (path: string) => {
       if (path === COLLAB) return jsonResponse(minimalReport({ active_session: 'sess-current' }))
       if (path === '/api/logs?project=demo&issue=42&page=1&limit=200') return jsonResponse(page1)
-      if (path === '/api/logs?project=demo&issue=42&page=1&limit=200&cursor=cur-older') return jsonResponse(page2)
+      // Continuations follow the cursor alone: page=1 next to a cursor would
+      // contradict it.
+      if (path === '/api/logs?project=demo&issue=42&limit=200&cursor=cur-older') return jsonResponse(page2)
       throw new Error('unexpected fetch: ' + path)
     })
     vi.stubGlobal('fetch', fetchMock)
@@ -710,7 +712,7 @@ describe('CollabView on-demand timeline', () => {
     await user.click(screen.getByRole('button', { name: '加载更早记录' }))
     await waitFor(() => expect(screen.getByTestId('collab-real-elapsed')).toHaveTextContent('1 小时'))
     expect(fetchMock).toHaveBeenCalledWith(
-      '/api/logs?project=demo&issue=42&page=1&limit=200&cursor=cur-older',
+      '/api/logs?project=demo&issue=42&limit=200&cursor=cur-older',
       expect.anything(),
     )
     expect(screen.getByTestId('collab-timeline')).toHaveTextContent('已加载 6 条记录')
@@ -1043,5 +1045,113 @@ describe('CollabView on-demand timeline', () => {
     await waitFor(() => expect(screen.getByTestId('collab-timeline')).toHaveTextContent('已加载 2 条记录'))
     const rows = within(screen.getByTestId('collab-timeline')).getAllByTestId('collab-timeline-row')
     expect(rows[0]).toHaveTextContent('团队领取工单并启动')
+  })
+
+  it('accumulates completeness and gaps across pages: an early gap survives a clean later page', async () => {
+    const page1 = {
+      events: [
+        logEvent({ id: 'a1', time: '2025-01-01T00:20:00Z', kind: 'done', agent: 'dev' }),
+        logEvent({ id: 'a2', time: '2025-01-01T00:30:00Z', kind: 'done', agent: 'dev' }),
+      ],
+      next_cursor: 'cur-g1',
+      complete: false,
+      incomplete: [{ scope: 'archive-a', reason: '归档段 A 未扫描', from: '2025-01-01T00:00:00Z', to: '2025-01-01T00:10:00Z' }],
+      coverage: { snapshot: 'snap-first', through: '2025-01-01T00:30:00Z' },
+    }
+    const page2 = {
+      // A clean later page must not erase page 1's gap.
+      events: [
+        logEvent({ id: 'b1', time: '2025-01-01T00:00:00Z', kind: 'start', agent: 'team', role: 'system' }),
+      ],
+      complete: true,
+      incomplete: [
+        // Duplicate of page 1's gap must not repeat.
+        { scope: 'archive-a', reason: '归档段 A 未扫描', from: '2025-01-01T00:00:00Z', to: '2025-01-01T00:10:00Z' },
+        { scope: 'archive-b', reason: '归档段 B 未扫描' },
+      ],
+      coverage: { snapshot: 'snap-second', through: '2025-01-01T00:00:00Z' },
+    }
+    const fetchMock = vi.fn(async (path: string) => {
+      if (path === COLLAB) return jsonResponse(minimalReport())
+      if (path === '/api/logs?project=demo&issue=42&page=1&limit=200') return jsonResponse(page1)
+      if (path === '/api/logs?project=demo&issue=42&limit=200&cursor=cur-g1') return jsonResponse(page2)
+      throw new Error('unexpected fetch: ' + path)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    render(<CollabView project="demo" issue="42" />)
+    await screen.findByTestId('collab-summary')
+    await user.click(screen.getByRole('button', { name: '加载工单时间线' }))
+    await waitFor(() => expect(screen.getByTestId('collab-timeline-list')).toBeInTheDocument())
+
+    await user.click(screen.getByRole('button', { name: '加载更早记录' }))
+    await waitFor(() => expect(screen.getByTestId('collab-timeline')).toHaveTextContent('已加载 3 条记录'))
+    const timeline = screen.getByTestId('collab-timeline')
+    // The union of both pages' gaps is shown; the duplicate is collapsed.
+    const gaps = screen.getByTestId('collab-timeline-gaps')
+    const gapText = gaps.textContent ?? ''
+    expect(gapText).toContain('归档段 A 未扫描')
+    expect(gapText).toContain('归档段 B 未扫描')
+    expect(gapText.split('归档段 A 未扫描').length - 1).toBe(1)
+    // A clean later page never marks the whole read complete.
+    expect(timeline).not.toHaveTextContent('索引范围完整')
+    // Coverage stays the first page's snapshot (one index read).
+    expect(timeline).toHaveTextContent('快照 snap-first')
+    expect(timeline).not.toHaveTextContent('snap-second')
+  })
+
+  it('never presents skipped malformed records as a complete range', async () => {
+    const page = {
+      events: [
+        logEvent({ id: 's', time: '2025-01-01T00:00:00Z', kind: 'start', agent: 'team', role: 'system' }),
+        { id: 'bad', junk: true },
+        logEvent({
+          id: 'd',
+          time: '2025-01-01T00:10:00Z',
+          kind: 'delivery',
+          agent: 'server',
+          role: 'server',
+          to: 'deliver/confirmed',
+        }),
+      ],
+      complete: true,
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        if (path === COLLAB) return jsonResponse(minimalReport())
+        if (path === '/api/logs?project=demo&issue=42&page=1&limit=200') return jsonResponse(page)
+        throw new Error('unexpected fetch: ' + path)
+      }),
+    )
+    const user = userEvent.setup()
+    render(<CollabView project="demo" issue="42" />)
+    await screen.findByTestId('collab-summary')
+    await user.click(screen.getByRole('button', { name: '加载工单时间线' }))
+    await waitFor(() => expect(screen.getByTestId('collab-timeline-list')).toBeInTheDocument())
+    const timeline = screen.getByTestId('collab-timeline')
+    expect(timeline).toHaveTextContent('解析时跳过 1 条异常记录')
+    expect(timeline).not.toHaveTextContent('索引范围完整')
+    expect(timeline).toHaveTextContent('不能确认区间完整')
+  })
+
+  it('shows generic wording for non-API errors so server error bodies never reach the UI', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        if (path === COLLAB) return jsonResponse(minimalReport())
+        // Reject with an Error carrying server internals (as a broken or
+        // monkey-patched transport could): only ApiError wording is trusted.
+        return Promise.reject(new Error('secret-path /var/lib/internal token=xyz'))
+      }),
+    )
+    const user = userEvent.setup()
+    render(<CollabView project="demo" issue="42" />)
+    await screen.findByTestId('collab-summary')
+    await user.click(screen.getByRole('button', { name: '加载工单时间线' }))
+    const err = await screen.findByTestId('collab-timeline-error')
+    expect(err).toHaveTextContent('读取日志时间线失败')
+    expect(err).not.toHaveTextContent('secret-path')
+    expect(err).not.toHaveTextContent('token=xyz')
   })
 })

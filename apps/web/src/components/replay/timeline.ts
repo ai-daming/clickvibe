@@ -7,8 +7,6 @@ import { eventTimeMs } from './logEvents'
 
 export const TIMELINE_PAGE_SIZE = 200
 
-const MAX_TIMELINE_EVENTS = 1000
-
 export interface TimelineRange {
   loaded: number
   oldestMs?: number
@@ -27,7 +25,7 @@ export interface TimelineRange {
  */
 export function summarizeTimeline(
   events: ReplayLogEvent[],
-  opts: { complete?: boolean; legacy: boolean; hasMore: boolean },
+  opts: { complete?: boolean; legacy: boolean; hasMore: boolean; dropped: number },
 ): TimelineRange {
   let oldestMs: number | undefined
   let newestMs: number | undefined
@@ -90,6 +88,10 @@ export function summarizeTimeline(
   } else if (opts.complete === false) {
     range.state = 'gapped'
     range.note = '按已读取的团队启动与交付完成事件计算；归档存在未扫描缺口，区间可能不完整。'
+  } else if (opts.dropped > 0) {
+    // Skipped unparseable records mean the interval cannot be proven whole.
+    range.state = 'gapped'
+    range.note = `按已读取的团队启动与交付完成事件计算；另有 ${opts.dropped} 条解析异常记录被跳过，不能确认区间完整。`
   } else {
     range.state = 'complete'
     range.note = '按团队启动事件至交付完成确认事件计算（真实经过，不等于模型累计耗时或等待时长）。'
@@ -97,7 +99,10 @@ export function summarizeTimeline(
   return range
 }
 
-/** Merge an older page in front of the current rows, de-duplicating by id. */
+// Merge an older page in front of the current rows, de-duplicating by id.
+// The operator drives paging one cursor at a time, so no cap ever silently
+// drops records here: every skipped record would falsely let the range
+// present itself as complete.
 export function mergeOlderEvents(current: ReplayLogEvent[], older: ReplayLogEvent[]): ReplayLogEvent[] {
   const seen = new Set(current.map((e) => e.id))
   const merged: ReplayLogEvent[] = []
@@ -105,7 +110,6 @@ export function mergeOlderEvents(current: ReplayLogEvent[], older: ReplayLogEven
     if (seen.has(ev.id)) continue
     seen.add(ev.id)
     merged.push(ev)
-    if (merged.length + current.length >= MAX_TIMELINE_EVENTS) break
   }
   return merged.concat(current)
 }

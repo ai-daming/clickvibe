@@ -2,6 +2,7 @@
 // Only bounded structured metadata is copied; event bodies (message,
 // command/tool output, model text) are never read into the timeline model.
 import type { LogCoverageView } from '../../api/types'
+import { ApiError } from '../../api/client'
 import { isCount, isRecord, isRFC3339 } from '../ops/runtimeModel'
 
 export interface ReplayCIFailure {
@@ -146,10 +147,15 @@ function parseLogEvent(v: unknown): ReplayLogEvent | null {
   if (!isRecord(v)) return null
   const id = optStr(v.id)
   if (!id) return null
+  const kind = optStr(v.kind)
+  // A record without a kind cannot be classified, located or distinguished
+  // from transport noise: skip it and let the caller count it as dropped
+  // rather than rendering an unidentifiable row.
+  if (!kind) return null
   const ev: ReplayLogEvent = {
     id,
     time: typeof v.time === 'string' ? v.time : '',
-    kind: optStr(v.kind) ?? '',
+    kind,
     agent: optStr(v.agent) ?? '',
     role: optStr(v.role) ?? '',
     to: optStr(v.to),
@@ -178,7 +184,9 @@ function parseLogEvent(v: unknown): ReplayLogEvent | null {
 /** Validate one GET /api/logs response envelope (index page or legacy full read). */
 export function parseTimelinePage(raw: unknown): TimelinePage {
   if (!isRecord(raw) || !Array.isArray(raw.events)) {
-    throw new Error('日志时间线数据异常，未展示本次结果')
+    // ApiError so the timeline error path can display this local wording
+    // directly (api/client.ts never puts server body content in messages).
+    throw new ApiError(0, '日志时间线数据异常，未展示本次结果')
   }
   const events: ReplayLogEvent[] = []
   let dropped = 0
