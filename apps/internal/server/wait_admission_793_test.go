@@ -32,6 +32,51 @@ func waitHandback(t *testing.T, s *Server, j p.Job) {
 	}
 }
 
+// The Feishu retry notification body is the item's Reply text (see
+// Server.release): trace all three handoff shapes through it, so the
+// wording a user actually receives is checked, not just the stored fields.
+func TestWaitHandoffReplyNotificationShapes(t *testing.T) {
+	t.Parallel()
+	build := func(t *testing.T, labels []string, failGet int) p.Item {
+		t.Helper()
+		s, f, _, _ := setup(t, false)
+		j := waitClaim(t, s)
+		f.issues[0].Labels = labels
+		f.failGet = failGet
+		waitHandback(t, s, j)
+		d := readDecisionOr(t, t.Context(), s.projects["demo"], j.Issue.ID)
+		return s.item("demo", j.Issue, d)
+	}
+	// Confirmed exclusion: the notification names the exclusion, keeps the
+	// wait cause, and never carries the due-retry sentence.
+	it := build(t, []string{"clickvibe:ignore"}, 0)
+	if it.Status != "blocked" || it.WaitNext != nil || it.WaitKind != "" {
+		t.Fatalf("an excluded handoff announces no schedule: %+v", it)
+	}
+	text := it.Reply()
+	if !strings.Contains(text, "排除标签 clickvibe:ignore") || !strings.Contains(text, "不会自动重新领取") ||
+		strings.Contains(text, "将于") || strings.Contains(text, "自动重试，无需人工介入") {
+		t.Fatalf("the excluded notification states the exclusion without a promise: %q", text)
+	}
+	// Unknown: the uncertainty leads, no schedule sentence either way.
+	it = build(t, nil, 1)
+	text = it.Reply()
+	if !strings.Contains(text, "无法确认") || strings.Contains(text, "将于") ||
+		strings.Contains(text, "不会自动重新领取") {
+		t.Fatalf("the unknown notification stays uncertain without a promise: %q", text)
+	}
+	// Normal eligibility: the notification keeps the backoff reason and the
+	// automatic retry schedule, and the due claim re-claims.
+	it = build(t, nil, 0)
+	if it.Status != "blocked" || it.WaitKind == "" || it.WaitNext == nil {
+		t.Fatalf("a claimable handoff keeps the automatic reading: %+v", it)
+	}
+	text = it.Reply()
+	if !strings.Contains(text, "正在自动退避重试") || !strings.Contains(text, "将于") || !strings.Contains(text, "自动重试") {
+		t.Fatalf("the claimable notification keeps the retry schedule: %q", text)
+	}
+}
+
 // The #695 order: the issue is claimed, the exclusion label is added
 // during the run, then a transient read failure hands the run back as an
 // auto-wait. The handoff note names the exclusion, the issue detail keeps
@@ -140,12 +185,22 @@ func TestWaitHandoffLookupFailedStaysUnknown(t *testing.T) {
 	if strings.Contains(d.Detail, "排除标签") || strings.Contains(d.Detail, "不会自动重新领取") {
 		t.Fatalf("a failed read never reports a confirmed exclusion: %q", d.Detail)
 	}
+	// The uncertainty leads the line and the schedule stays unsaid: the
+	// release announcement must not re-render a due-retry promise over a
+	// handoff whose eligibility read never confirmed (the claim-time copy
+	// read claimable). The line stays within the render budget.
+	if !strings.HasPrefix(d.Detail, "外部服务暂时不可用，已自动退避（第 1 次）；领取资格暂时无法确认，到期重试以实际领取结果为准：") {
+		t.Fatalf("the unknown line states its uncertainty up front: %q", d.Detail)
+	}
+	if r := []rune(d.Detail); len(r) > waitBudget {
+		t.Fatalf("the unknown line stays within the budget: %d runes", len(r))
+	}
 	it, err := s.Item(ctx, pr.Name, j.Issue.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if it.Status != "blocked" || it.WaitKind == "" || it.WaitNext == nil {
-		t.Fatalf("an unknown admission keeps the automatic schedule reading: %+v", it)
+	if it.Status != "blocked" || it.WaitKind != "" || it.WaitNext != nil || !strings.Contains(it.Detail, "无法确认") {
+		t.Fatalf("an unknown admission promises no schedule and keeps the uncertainty: %+v", it)
 	}
 	// The due claim still resumes a claimable issue.
 	s.now = func() time.Time { return d.Wait.Next.Add(time.Minute) }

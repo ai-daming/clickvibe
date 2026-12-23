@@ -556,6 +556,28 @@ func TestRedactSecretsKeepsBareControlWordsWithoutCredentialEnv(t *testing.T) {
 	}
 }
 
+// A suite runs inside a live worker environment whose CLICKVIBE_* control
+// flags ("1", "0") travel in os.Environ(). The failure-cause redactor must
+// not treat such a one-character value as a credential: it would rewrite
+// every digit of ordinary diagnostics ("HTTP 401" becoming "HTTP 40[redacted]")
+// and inflate the bounded causes past their limits. A credential of four or
+// more characters on the same variable stays an exact secret.
+func TestRedactSecretsKeepsAmbientControlFlags(t *testing.T) {
+	t.Setenv("CLICKVIBE_STEER", "1")
+	t.Setenv("CV_STEER", "0")
+	if got := redactSecrets("HTTP 401: F1 0123456789"); got != "HTTP 401: F1 0123456789" {
+		t.Fatalf("ambient control flags must not redact ordinary digits: %q", got)
+	}
+	t.Setenv("CLICKVIBE_STEER", "on")
+	if got := redactSecrets("steer=on stays"); got != "steer=on stays" {
+		t.Fatalf("a three-character control value must stay: %q", got)
+	}
+	t.Setenv("CLICKVIBE_TOOLS", "kv8816")
+	if got := redactSecrets("see kv8816 here"); got != "see [redacted] here" {
+		t.Fatalf("a credential-length value stays an exact secret: %q", got)
+	}
+}
+
 // GIT_EDITOR and GIT_PAGER name an editor or pager program, not a
 // credential: a control-word value like GIT_EDITOR=true (the shape this
 // runner's shell carries) must stay out of the exact-secret table,

@@ -306,6 +306,12 @@ var secretPattern = regexp.MustCompile(`(?i)\b(bearer|token|password|passwd|secr
 // never survives in a bounded, one-line failure cause. Every configured
 // credential value is an exact secret by variable name alone: a genuine
 // credential may be any literal, including true/false/null.
+//
+// Very short values ("0", "1", "true") are control flags, not secrets —
+// a suite runs inside a live worker environment whose CLICKVIBE_* flags
+// travel in os.Environ(), and replacing them would rewrite every digit or
+// word of ordinary diagnostics (and inflate them past their bounds).
+// A genuine credential shorter than four characters does not exist.
 func redactSecrets(s string) string {
 	s = secretPattern.ReplaceAllString(s, "$1 [redacted]")
 	for _, kv := range os.Environ() {
@@ -314,7 +320,7 @@ func redactSecrets(s string) string {
 			continue
 		}
 		k, v := kv[:i], kv[i+1:]
-		if v == "" {
+		if len(v) < 4 {
 			continue
 		}
 		if strings.HasPrefix(k, "CV_") || strings.HasPrefix(k, "CLICKVIBE_") {

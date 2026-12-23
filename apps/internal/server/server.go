@@ -510,6 +510,20 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		// the issue out of the claim pool.
 		x.Status = "blocked"
 		x.Detail = waitEligibilityDetail(s.projects[n], i, d.Wait, nil)
+	case autoWaiting(&d) && d.Wait.Elig != "":
+		// The handoff already annotated this wait against the eligibility
+		// it read — confirmed exclusion or unconfirmed (#793) — and the
+		// persisted Detail carries that honest wording. The issue copy here
+		// is the claim-time snapshot: it may read as claimable (it was
+		// claimed) or miss a mid-run exclusion, so re-rendering the plain
+		// wait line with its WaitNext would promise a continuation the
+		// annotated state never confirmed; keep the annotated line, without
+		// the schedule. A due re-drive or the next failure observation
+		// re-opens the record, and a fresh Item read — which fetches the
+		// issue live — shows the current exclusion above or, once the
+		// labels admit again, the automatic reading.
+		x.Status = "blocked"
+		x.Detail = d.Detail
 	case autoWaiting(&d):
 		// A persisted auto-wait — running, or already due but not yet
 		// re-scheduled — reads as an automatic wait with its absolute next

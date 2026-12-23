@@ -79,6 +79,17 @@ type extWait struct {
 	// a different interrupted step then opens a fresh segment: the completed
 	// stage never passes its retry budget to the next one.
 	Progress bool `json:"progress,omitempty"`
+	// Elig records that this wait's user-facing explanation was annotated
+	// against the issue's eligibility at handoff (#793): "excluded" — a
+	// confirmed label exclusion read fresh — or "unknown" — the read itself
+	// failed. Either way the persisted Detail already carries the honest
+	// wording, so the release announcement must not re-render the plain
+	// wait line with its automatic-continuation schedule on top: the
+	// schedule stays armed and the due claim still re-checks admission;
+	// only the promise is withheld. A later failure observation re-opens
+	// the record and clears the annotation, and the next handoff annotates
+	// again.
+	Elig string `json:"elig,omitempty"`
 	// Approval marks a checks-kind wait that guards a human approval gate:
 	// the candidate waits for the hosted CI to pass before anyone is asked
 	// to approve, so the user-facing line names the approval next instead
@@ -155,10 +166,11 @@ func waitLine(w *extWait) string {
 // waitAdmissionLine renders a confirmed label exclusion over a persisted
 // auto-wait (#793): the reason stays, the promise does not — the backoff
 // remains the retry schedule, and the line explains why a due retry cannot
-// claim. The whole line stays within the wait budget.
-func waitAdmissionLine(pr p.Project, i p.Issue, w *extWait, why string) string {
+// claim, and that removing the exclusion resumes only when the issue then
+// meets the claim rules. The whole line stays within the wait budget.
+func waitAdmissionLine(w *extWait, why string) string {
 	head := "已记录自动退避，但当前" + why + "，不符合领取条件，退避到期不会自动重新领取："
-	tail := "解除排除后按原退避计划恢复自动重试，无需人工介入。"
+	tail := "解除排除且其他领取条件满足后按原退避计划继续，以实际领取结果为准。"
 	cause := p.TransientSummary(w.Reason)
 	if cause == "" {
 		cause = w.Reason
@@ -169,6 +181,21 @@ func waitAdmissionLine(pr p.Project, i p.Issue, w *extWait, why string) string {
 	return head + cause + tail
 }
 
+// waitUnknownEligibilityLine renders the handoff wait whose eligibility
+// read itself failed (#793): the uncertainty leads — before the cause — so
+// the line never reads as a confirmed exclusion or a guaranteed recovery;
+// the due retry is stated as subject to the actual claim result. The cause
+// keeps its redacted tail within the budget, so a long diagnostic never
+// pushes the line past it nor loses its root cause.
+func waitUnknownEligibilityLine(w *extWait) string {
+	head := "外部服务暂时不可用，已自动退避（第 " + strconv.Itoa(w.Count) + " 次）；领取资格暂时无法确认，到期重试以实际领取结果为准："
+	cause := p.TransientSummary(w.Reason)
+	if cause == "" {
+		cause = w.Reason
+	}
+	return head + tailWithin(cause, waitBudget-len([]rune(head)))
+}
+
 // waitEligibilityDetail renders the handoff wait line together with the
 // issue's current admission fact. A fresh read decides; a failed read
 // stays unknown — never a confirmed exclusion, never a guaranteed
@@ -176,19 +203,14 @@ func waitAdmissionLine(pr p.Project, i p.Issue, w *extWait, why string) string {
 func waitEligibilityDetail(pr p.Project, fresh p.Issue, w *extWait, lookupErr error) string {
 	if lookupErr == nil {
 		if v := exclusionLabel(fresh); v != "" {
-			return waitAdmissionLine(pr, fresh, w, "已带排除标签 "+v)
+			return waitAdmissionLine(w, "已带排除标签 "+v)
 		}
 		if pr.RequiredLabel != "" && !hasRequiredLabel(pr, fresh) {
-			return waitAdmissionLine(pr, fresh, w, "缺少所需标签 "+pr.RequiredLabel)
+			return waitAdmissionLine(w, "缺少所需标签 "+pr.RequiredLabel)
 		}
 		return waitLine(w)
 	}
-	head := waitLine(w)
-	note := "；领取资格暂时无法确认（" + p.Diagnostic(lookupErr.Error()) + "），到期重试以实际领取结果为准"
-	if r := []rune(head + note); len(r) > waitBudget {
-		note = "；领取资格暂时无法确认，到期重试以实际领取结果为准"
-	}
-	return head + note
+	return waitUnknownEligibilityLine(w)
 }
 
 // writeProof says what one observed failure proves about the interrupted
@@ -225,22 +247,32 @@ func (s *Server) armCIWait(ctx context.Context, pr p.Project, i p.Issue, d *deci
 // armCIApprovalWait arms the pre-approval hosted-CI wait of a manual
 // candidate: the same schedule and kind, but the user-facing line names
 // the approval that follows the pass instead of the automatic merge.
+func (s *Server) armCIApprovalWait(ctx context.Context, pr p.Project, i p.Issue, d *decision, reason string) error {
+	return s.armWaitUntil(ctx, pr, i, d, "checks", reason, proofUnknown, time.Time{}, false, true)
+}
+
 // annotateWaitEligibility re-renders an armed wait's detail against the
 // issue's current admission and records the eligibility check in the
 // delivery audit (#793). The schedule the backoff armed stays untouched —
-// only the user-facing explanation tracks the current labels.
+// only the user-facing explanation tracks the current labels. The record
+// keeps the annotation fact (extWait.Elig) so a release announcement and
+// the queryable item never re-render the plain wait line — with its
+// automatic-continuation schedule — on top of it. The save is skipped
+// when the rendered line is unchanged.
 func (s *Server) annotateWaitEligibility(ctx context.Context, pr p.Project, i p.Issue, d *decision, fresh p.Issue, gerr error) error {
-	d.Detail = waitEligibilityDetail(pr, fresh, d.Wait, gerr)
+	detail := waitEligibilityDetail(pr, fresh, d.Wait, gerr)
+	if detail == d.Detail && d.Wait.Elig != "" {
+		return nil
+	}
 	if gerr != nil {
+		d.Wait.Elig = "unknown"
 		s.auditDelivery(pr, i, d, d.Wait.Kind, attemptWaiting, "领取资格暂时无法确认，按未知处理，不误报排除也不保证恢复："+p.Diagnostic(gerr.Error()))
 	} else {
-		s.auditDelivery(pr, i, d, d.Wait.Kind, attemptWaiting, "当前不符合领取条件，退避到期不会自动重新领取："+p.Diagnostic(d.Detail))
+		d.Wait.Elig = "excluded"
+		s.auditDelivery(pr, i, d, d.Wait.Kind, attemptWaiting, "当前不符合领取条件，退避到期不会自动重新领取："+p.Diagnostic(detail))
 	}
+	d.Detail = detail
 	return d.save(ctx, pr, i.ID)
-}
-
-func (s *Server) armCIApprovalWait(ctx context.Context, pr p.Project, i p.Issue, d *decision, reason string) error {
-	return s.armWaitUntil(ctx, pr, i, d, "checks", reason, proofUnknown, time.Time{}, false, true)
 }
 
 func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *decision, kind, reason string, proof writeProof, retryAt time.Time, fault, approval bool) error {
@@ -261,6 +293,7 @@ func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *d
 		w.Approval = true
 	}
 	w.Progress = false
+	w.Elig = "" // a fresh failure observation re-opens the record; the next handoff annotates again
 	w.Kind, w.Reason = kind, reason
 	w.Fault = fault
 	limit := maxWaitCount
