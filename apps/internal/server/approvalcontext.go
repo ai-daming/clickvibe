@@ -89,9 +89,9 @@ func (s *Server) captureApprovalContext(ctx context.Context, pr p.Project, x *de
 	a.Stats, a.Files, err = approvalChangeDetail(ctx, pr, x.PR)
 	if err != nil {
 		logApprovalGitFailure("change statistics", pr, x, err)
-				// Keep every fact already verified and explain the missing detail;
+		// Keep every fact already verified and explain the missing detail;
 		// the technical cause stays in the log.
-		a.DetailUnavailable = "无法读取该候选的逐文件变更：" + approvalGitFailureCause(err)
+		a.DetailUnavailable = "无法读取该候选的逐文件变更，版本比较失败"
 	}
 	x.ApprovalContext = a
 }

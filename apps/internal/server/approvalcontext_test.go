@@ -69,10 +69,10 @@ func TestApprovalContextProtectedDeliveryAndLegacyHold(t *testing.T) {
 		t.Fatalf("expected candidate-bound per-file detail: %+v", a)
 	}
 	wantFiles := map[string]p.ApprovalFileChange{
-		"docs/renamed.txt":      {Path: "docs/renamed.txt"}, // pure rename, no line changes
-		"docs/replaced.txt":     {Path: "docs/replaced.txt", Additions: 1, Deletions: 2},
+		"docs/renamed.txt":     {Path: "docs/renamed.txt"}, // pure rename, no line changes
+		"docs/replaced.txt":    {Path: "docs/replaced.txt", Additions: 1, Deletions: 2},
 		"docs/with\tspace.txt": {Path: "docs/with\tspace.txt", Additions: 2, Deletions: 0},
-		"outside.bin":           {Path: "outside.bin", Binary: true},
+		"outside.bin":          {Path: "outside.bin", Binary: true},
 	}
 	if len(a.Files) != len(wantFiles) {
 		t.Fatalf("expected %d per-file entries, got %+v", len(wantFiles), a.Files)
@@ -165,8 +165,7 @@ func TestApprovalContextMissingStatsDoesNotStopApproval(t *testing.T) {
 	}
 	// The failure keeps the candidate binding and existing facts, explains why
 	// the file detail is missing, and never echoes Git's stderr.
-	if a.Head != r.Head || a.Base != j.Base || a.Files != nil || a.DetailUnavailable == "" ||
-		!strings.Contains(a.DetailUnavailable, "无法读取该候选的逐文件变更：") {
+	if a.Head != r.Head || a.Base != j.Base || a.Files != nil || a.DetailUnavailable != "无法读取该候选的逐文件变更，版本比较失败" {
 		t.Fatalf("expected an explained per-file detail gap for the same candidate: %+v", a)
 	}
 	// The hint must not point at facts that may also be missing.
