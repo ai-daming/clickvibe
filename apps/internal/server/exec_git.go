@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -145,7 +146,15 @@ func (s *Server) execGitBundle(w http.ResponseWriter, r *http.Request, key strin
 		return
 	}
 	meta, err := form.NextPart()
-	if err != nil || meta.FormName() != "result" {
+	if err != nil {
+		execGitError(w, errors.New("missing Git delivery result"))
+		return
+	}
+	if meta.FormName() == p.ExecBundleProgressPart {
+		s.execGitProgress(w, r, key, form, meta, rc)
+		return
+	}
+	if meta.FormName() != "result" {
 		execGitError(w, errors.New("missing Git delivery result"))
 		return
 	}
@@ -167,30 +176,16 @@ func (s *Server) execGitBundle(w http.ResponseWriter, r *http.Request, key strin
 	part, err := form.NextPart()
 	transfer := &candidateTransfer{}
 	if err != io.EOF {
-		if err != nil || part.FormName() != "bundle" {
+		if err != nil {
 			execGitError(w, errors.New("invalid Git bundle part"))
 			return
 		}
-		lock, tmp, err := tempwrite.Create(filepath.Join(s.root, "tmp"), tempwrite.DirPrefix)
+		var cleanup func()
+		transfer, cleanup, err = receiveCandidateBundle(w, s, form, part)
 		if err != nil {
-			execGitError(w, errors.New("create Git bundle staging"))
 			return
 		}
-		defer func() { tempwrite.Note(tempwrite.Finish(lock, tmp)) }()
-		transfer.dir = filepath.Join(tmp, tempwrite.PayloadName)
-		if err := os.Mkdir(transfer.dir, 0700); err != nil {
-			execGitError(w, errors.New("create Git bundle payload"))
-			return
-		}
-		transfer.bundle = filepath.Join(transfer.dir, "candidate.bundle")
-		if err := receiveGitBundle(transfer.bundle, http.MaxBytesReader(w, part, p.MaxGitBundleBytes)); err != nil {
-			execGitError(w, fmt.Errorf("receive Git bundle: %w", err))
-			return
-		}
-		if _, err := form.NextPart(); err != io.EOF {
-			execGitError(w, errors.New("trailing Git bundle payload"))
-			return
-		}
+		defer cleanup()
 	}
 	_ = rc.SetReadDeadline(time.Time{})
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
@@ -202,13 +197,96 @@ func (s *Server) execGitBundle(w http.ResponseWriter, r *http.Request, key strin
 	w.WriteHeader(http.StatusOK)
 }
 
+// The development-progress upload rides the same endpoint and bundle
+// channel as a formal delivery, but it is mutually exclusive with the
+// result part: a progress write never calls Finish and never releases the
+// lease, so the two request shapes must never be confused.
+func (s *Server) execGitProgress(w http.ResponseWriter, r *http.Request, key string, form *multipart.Reader, meta *multipart.Part, rc *http.ResponseController) {
+	dec := json.NewDecoder(http.MaxBytesReader(w, meta, p.MaxGitResultBytes))
+	dec.DisallowUnknownFields()
+	var upload p.ProgressUpload
+	if err := dec.Decode(&upload); err != nil {
+		execGitError(w, fmt.Errorf("invalid development progress upload: %w", err))
+		return
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		execGitError(w, errors.New("trailing development progress upload"))
+		return
+	}
+	part, err := form.NextPart()
+	if err == io.EOF {
+		execGitError(w, errors.New("development progress requires its Git bundle"))
+		return
+	}
+	if err != nil {
+		execGitError(w, errors.New("invalid Git bundle part"))
+		return
+	}
+	transfer, cleanup, err := receiveCandidateBundle(w, s, form, part)
+	if err != nil {
+		return
+	}
+	defer cleanup()
+	_ = rc.SetReadDeadline(time.Time{})
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
+	defer cancel()
+	if err := s.saveProgress(ctx, key, upload.Progress, transfer); err != nil {
+		execGitError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+// receiveCandidateBundle stages one uploaded bundle part in a disposable
+// payload directory. On a rejected request it has already written the
+// error response and returns a nil transfer. The returned cleanup must be
+// deferred by the caller so the staged pack stays readable until delivery
+// or progress validation finishes.
+func receiveCandidateBundle(w http.ResponseWriter, s *Server, form *multipart.Reader, part *multipart.Part) (*candidateTransfer, func(), error) {
+	if part == nil || part.FormName() != "bundle" {
+		err := errors.New("invalid Git bundle part")
+		execGitError(w, err)
+		return nil, nil, err
+	}
+	transfer := &candidateTransfer{}
+	lock, tmp, err := tempwrite.Create(filepath.Join(s.root, "tmp"), tempwrite.DirPrefix)
+	if err != nil {
+		err = errors.New("create Git bundle staging")
+		execGitError(w, err)
+		return nil, nil, err
+	}
+	cleanup := func() { tempwrite.Note(tempwrite.Finish(lock, tmp)) }
+	fail := func(err error) (*candidateTransfer, func(), error) {
+		execGitError(w, err)
+		cleanup()
+		return nil, nil, err
+	}
+	transfer.dir = filepath.Join(tmp, tempwrite.PayloadName)
+	if err := os.Mkdir(transfer.dir, 0700); err != nil {
+		return fail(errors.New("create Git bundle payload"))
+	}
+	transfer.bundle = filepath.Join(transfer.dir, "candidate.bundle")
+	if err := receiveGitBundle(transfer.bundle, http.MaxBytesReader(w, part, p.MaxGitBundleBytes)); err != nil {
+		return fail(fmt.Errorf("receive Git bundle: %w", err))
+	}
+	if _, err := form.NextPart(); err != io.EOF {
+		return fail(errors.New("trailing Git bundle payload"))
+	}
+	return transfer, cleanup, nil
+}
+
 func execGitError(w http.ResponseWriter, err error) {
 	var oversized *http.MaxBytesError
 	var checkpoint *checkpointOutcomeError
+	var progress *progressOutcomeError
+	var retryable *progressRetryableError
 	status := http.StatusUnprocessableEntity
 	msg := err.Error()
 	switch {
-	case errors.As(err, &checkpoint):
+	case errors.Is(err, p.ErrProgressExpectMismatch):
+		// The compare-and-swap lost: another confirmed write owns the ref.
+		status = http.StatusPreconditionFailed
+	case errors.As(err, &checkpoint), errors.As(err, &progress), errors.As(err, &retryable):
 		status = http.StatusInternalServerError
 	case errors.Is(err, ErrStale):
 		w.Header().Set("X-ClickVibe-Lease-Expired", "1")
@@ -246,6 +324,10 @@ func (x *candidateTransfer) stage(ctx context.Context, pr p.Project, j p.Job, he
 		}
 		return pr, nil
 	}
+	return x.stageHead(ctx, pr, head)
+}
+
+func (x *candidateTransfer) stageHead(ctx context.Context, pr p.Project, head string) (p.Project, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.GitTransferTimeout)
 	defer cancel()
 	format, err := git(ctx, pr.Path, nil, "rev-parse", "--show-object-format")
