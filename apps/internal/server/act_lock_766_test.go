@@ -280,6 +280,11 @@ func TestActApproveHoldsMergeGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.blockMerge(r1.Head)
+	// One bounded timer covers the whole concurrent phase — both approvals
+	// running, the release, and the final collection. It only fires on an
+	// actual hang; every other path unblocks through the result channels.
+	dead := time.NewTimer(30 * time.Second)
+	defer dead.Stop()
 
 	aDone := make(chan error, 1)
 	go func() {
@@ -314,24 +319,22 @@ func TestActApproveHoldsMergeGuard(t *testing.T) {
 	}
 
 	g.releaseMerge(r1.Head)
-	// The guard hands the permit to B, the queue's head waiter. Waiting on
-	// the observable merge order carries the serialization guarantee; close
-	// and decision save run outside the guard.
-	waitFor(t, "B to reach the merge write after A leaves the guard", func() bool {
-		heads := g.reachedHeads()
-		return len(heads) == 2 && heads[0] == r1.Head && heads[1] == r2.Head
-	})
-	// Both merges are confirmed above; this bound only detects an actual
-	// hang in the post-merge close and decision save.
-	for _, ch := range []chan error{aDone, bDone} {
+	// The guard hands the permit to B, the queue's head waiter. Collect both
+	// approval results directly — no wall-clock guess on intermediate I/O —
+	// then assert the observed merge order below.
+	for i, ch := range []chan error{aDone, bDone} {
 		select {
 		case err := <-ch:
 			if err != nil {
-				t.Fatalf("approvals failed: %v", err)
+				t.Fatalf("approval %d failed: %v", i+1, err)
 			}
-		case <-time.After(30 * time.Second):
-			t.Fatal("approval did not finish within 30s after both merges were confirmed")
+		case <-dead.C:
+			t.Fatal("approvals did not finish within 30s after the guard was released")
 		}
+	}
+	heads := g.reachedHeads()
+	if len(heads) != 2 || heads[0] != r1.Head || heads[1] != r2.Head {
+		t.Fatalf("merges must land as A then B: %+v", heads)
 	}
 	if f.merges != 2 {
 		t.Fatalf("both candidates must land in order: %+v", f)
