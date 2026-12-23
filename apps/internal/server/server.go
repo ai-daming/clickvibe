@@ -1110,7 +1110,14 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	// judged. Without new work the original approved-delivery recovery is
 	// preserved unchanged.
 	if jp == nil {
-		s.offerResume(&job, d)
+		s.offerResume(ctx, &job, d)
+	}
+	// A job whose complete receipt still travels keeps the existing resume
+	// path. Recovery covers only the interrupted, no-receipt delivery: the
+	// recorded approval is re-verified and only the missing evidence is
+	// named (#820).
+	if job.ResumeEvidence == "" && d.Ready == nil {
+		s.offerRecovery(ctx, &job, jp, d)
 	}
 	return job, nil
 }

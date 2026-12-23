@@ -196,6 +196,22 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		}
 		return s.release(ctx, key, i, &d)
 	}
+	// A recovery run that cannot produce the mandatory evidence its
+	// Recovery block names yet returns failed with an explicit retry hint:
+	// the approval stays valid and untouched, the ordinary backoff carries
+	// the named gaps, and the due claim re-offers the recovery with the
+	// missing list recomputed from the archive — a paused budget still
+	// surfaces as the existing human pause. Other failures of a recovery
+	// claim keep the ordinary failed handling (#820).
+	if r.Status == "failed" && j.Recovery != nil && !r.RetryAt.IsZero() {
+		if !l.ClaimedAt.IsZero() && finishedAt.Sub(l.ClaimedAt) >= stableRunResetWindow {
+			d.Wait = nil
+		}
+		if e := s.armWaitUntil(ctx, pr, i, &d, "model", p.DiagnosticTail(r.Summary), proofUnknown, r.RetryAt, false, false); e != nil {
+			return e
+		}
+		return s.release(ctx, key, i, &d)
+	}
 	// Retain a verified candidate across a transient platform read, so the
 	// next claim can resume it after the Server's existing delivery backoff.
 	waitResult := func(cause error) error {

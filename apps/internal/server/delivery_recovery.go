@@ -1,0 +1,308 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+// The #820 delivery-recovery path. When a delivery was interrupted before
+// its final ready receipt — the Runner failed after the formal approval was
+// recorded, and the approved candidate survives in the formal task branch
+// or the saved development progress — the next dispatch names, in the
+// Job's Recovery block, the recorded approval it could still verify, so
+// the taking-over team reuses that approval and produces only the
+// mandatory delivery evidence Missing lists. Recovery never covers a job
+// whose complete receipt still travels: that path stays in ResumeEvidence
+// exactly as before. Approval of an unverifiable basis is never presumed:
+// any mismatched plan, check list, superseding conclusion or unknown basis
+// takes the ordinary flow.
+//
+// Job.Head keeps its formal task-branch semantics everywhere; Recovery.Head
+// is the actual recovery candidate the recorded approval binds — the same
+// commit when it sits on the formal branch, the saved progress candidate
+// when the approval judged work that only progress holds.
+
+// offerRecovery runs at dispatch, under the issue lock, after the complete
+// receipt path had its chance: a job still without ResumeEvidence and
+// carrying no persisted ready receipt may name a verifiable recorded
+// approval instead. A live body proposal keeps the acceptance basis
+// undecided, so it blocks recovery like it blocks the receipt path.
+func (s *Server) offerRecovery(ctx context.Context, j *p.Job, jp *p.JobProgress, d decision) {
+	if j.Recovery != nil || j.ResumeEvidence != "" || liveProposal(&d, j.Issue) {
+		return
+	}
+	for _, cand := range recoveryCandidates(*j, jp) {
+		if cand != j.Head {
+			if err := verifyObject(ctx, j.Project.Path, cand); err != nil {
+				return
+			}
+		}
+		rec, missing, changed, err := s.recoveryPlan(ctx, *j, cand, d)
+		if err != nil {
+			slog.Info("delivery recovery unavailable", "project", j.Project.Name, "issue", j.Issue.ID,
+				"candidate", shortDigest(cand), "reason", Safe(err))
+			continue
+		}
+		j.Recovery = &p.DeliveryRecovery{Head: rec.Head, Missing: missing, FeedbackChanged: changed}
+		return
+	}
+}
+
+// recoveryCandidates lists the candidate heads a recovery could name, the
+// formal task branch first. A saved progress candidate joins only when it
+// differs from the formal head: the approval may judge work that only the
+// progress ref still holds.
+func recoveryCandidates(j p.Job, jp *p.JobProgress) []string {
+	var cands []string
+	if j.Head != "" {
+		cands = append(cands, j.Head)
+	}
+	if jp != nil && jp.Candidate != "" && jp.Candidate != j.Head {
+		cands = append(cands, jp.Candidate)
+	}
+	return cands
+}
+
+// recoveryPlan verifies, against the Server's persisted facts, that the
+// recorded history still supports delivering the exact recovery candidate
+// on the strength of an approval whose basis is provably unchanged. It
+// returns that recorded approval, the mandatory evidence still missing
+// (Pending minus what the archive already confirms), and whether human
+// feedback arrived after the approval — a change the Lead reads and judges
+// before reusing anything. Any unverifiable fact refuses with a reason and
+// the ordinary flow applies.
+func (s *Server) recoveryPlan(ctx context.Context, j p.Job, candidate string, d decision) (p.Review, []p.EvidenceItem, bool, error) {
+	rec, why := p.DeliveryReadiness(d.Rounds, candidate, j.Base, j.Digest)
+	if len(why) > 0 {
+		return p.Review{}, nil, false, errors.New(strings.Join(why, "; "))
+	}
+	if rec.Decision != "approve" || rec.Object != "" {
+		return p.Review{}, nil, false, errors.New("the recorded delivery conclusion is not a full-candidate approval")
+	}
+	if rec.Basis == nil {
+		return p.Review{}, nil, false, errors.New("the recorded approval carries no review basis; it cannot be re-checked")
+	}
+	if rec.Head != candidate || rec.Base != j.Base || rec.Digest != j.Digest {
+		return p.Review{}, nil, false, errors.New("the recorded approval binds another candidate, baseline or issue version")
+	}
+	if err := rec.Basis.Valid(); err != nil {
+		return p.Review{}, nil, false, fmt.Errorf("the recorded approval's basis is malformed: %w", err)
+	}
+	if rec.Basis.Pending == nil {
+		return p.Review{}, nil, false, errors.New("the recorded approval collected no pending-evidence snapshot; the delivery gaps cannot be enumerated")
+	}
+	// The plan the review judged is the plan recorded for that exact issue
+	// version. A re-bound or revised plan changed the review basis: the
+	// ordinary flow re-reviews. A review conducted without a recorded plan
+	// stays recoverable on its other bound facts, but never over a plan
+	// that appeared afterwards.
+	switch {
+	case d.Spec == "" && d.SpecDigest == "":
+		if rec.Basis.Spec != "" || rec.Basis.SpecDigest != "" {
+			return p.Review{}, nil, false, errors.New("the recorded plan for the reviewed issue version changed")
+		}
+	case d.SpecDigest == rec.Digest:
+		if rec.Basis.SpecDigest != rec.Digest || rec.Basis.Spec != d.Spec {
+			return p.Review{}, nil, false, errors.New("the recorded plan for the reviewed issue version changed")
+		}
+	default:
+		return p.Review{}, nil, false, errors.New("the recorded plan for the reviewed issue version changed")
+	}
+	// An empty digest is unknown, never "no feedback": the claim-time
+	// digest of even an empty thread is non-empty (FeedbackDigest of the
+	// marshalled row list). A basis without the digest cannot re-check the
+	// feedback basis and refuses recovery — it never presumes a match.
+	if rec.Basis.FeedbackHuman == "" {
+		return p.Review{}, nil, false, errors.New("the recorded approval names no human-feedback digest; its feedback basis cannot be re-checked")
+	}
+	// A mismatch flags the change for the Lead's judgment; it is not a
+	// silent refusal and not a silent reuse.
+	changed := j.FeedbackHuman != rec.Basis.FeedbackHuman
+	// A changed check list changed what the round's checks covered. An
+	// absent fingerprint with checks configured is equally unverifiable;
+	// with no checks configured an absent fingerprint is the recorded
+	// no-checks set.
+	if rec.Basis.Checks == "" && len(j.Project.Checks) > 0 || rec.Basis.Checks != "" && rec.Basis.Checks != p.CheckSet(j.Project.Checks) {
+		return p.Review{}, nil, false, errors.New("the configured check list changed since the recorded approval")
+	}
+	missing := make([]p.EvidenceItem, 0, len(rec.Basis.Pending))
+	for _, item := range rec.Basis.Pending {
+		if err := s.confirmedEvidence(ctx, j, item); err != nil {
+			missing = append(missing, item)
+		}
+	}
+	return rec, missing, changed, nil
+}
+
+// confirmedEvidence re-checks one pending ledger entry against what this
+// issue's archive actually holds: an entry anchored to an archived event
+// names that exact event file, and the material it describes must be
+// there — a streamed original through its manifest, an artifact through
+// its archived content. A missing or mismatched anchor is a named gap,
+// never a presumption of preservation.
+func (s *Server) confirmedEvidence(ctx context.Context, j p.Job, item p.EvidenceItem) error {
+	adir := s.artifactDir(j.Project.Name, j.Issue.ID)
+	if item.Kind == p.EvidenceKindReview && item.Event != "" {
+		// A review-evidence entry anchors the deterministic journal summary
+		// event of one reviewer launch. The summary alone never passes: its
+		// every Files entry — model originals, native evidence, meta — must
+		// sit in the original store with a present manifest, so the approval's
+		// own review basis survives a takeover, not just a description of it.
+		b, err := os.ReadFile(filepath.Join(s.logdir(j.Project.Name, j.Issue.ID), item.Event+".json"))
+		if err != nil {
+			return fmt.Errorf("journal summary %s is not archived", shortDigest(item.Event))
+		}
+		var event p.Event
+		if json.Unmarshal(b, &event) != nil {
+			return fmt.Errorf("journal summary %s is unreadable", shortDigest(item.Event))
+		}
+		if event.Kind != p.JournalKind {
+			return fmt.Errorf("archived event %s is not a journal summary", shortDigest(item.Event))
+		}
+		var summary p.JournalSummary
+		if json.Unmarshal([]byte(event.Text), &summary) != nil || summary.Version != 1 {
+			return fmt.Errorf("journal summary %s is unreadable", shortDigest(item.Event))
+		}
+		for _, f := range summary.Files {
+			if _, err := openOriginalManifest(adir, f.Digest); err != nil {
+				return fmt.Errorf("journal original %s of summary %s is not archived", shortDigest(f.Digest), shortDigest(item.Event))
+			}
+		}
+		return nil
+	}
+	if item.Event != "" {
+		b, err := os.ReadFile(filepath.Join(s.logdir(j.Project.Name, j.Issue.ID), item.Event+".json"))
+		// A missing anchor file is not a verdict: the material may have
+		// been re-archived under a later claim, whose event reference
+		// differs. Only a readable, mismatched anchor refuses; the
+		// content checks below decide when the file is gone.
+		if err == nil {
+			var event p.Event
+			if json.Unmarshal(b, &event) != nil {
+				return fmt.Errorf("archived event %s is unreadable", shortDigest(item.Event))
+			}
+			switch item.Kind {
+			case p.OriginalKind:
+				if event.Kind != p.OriginalKind || event.To != item.Digest {
+					return fmt.Errorf("archived event %s is not the original %s", shortDigest(item.Event), shortDigest(item.Digest))
+				}
+			case p.EvidenceKindArtifact:
+				if event.Kind != "artifact" || item.Digest != "" && event.To != item.Digest {
+					return fmt.Errorf("archived event %s is not the artifact %s", shortDigest(item.Event), shortDigest(item.Digest))
+				}
+			}
+		}
+	}
+	switch item.Kind {
+	case p.OriginalKind:
+		if _, err := openOriginalManifest(adir, item.Digest); err != nil {
+			return fmt.Errorf("original %s is not archived", shortDigest(item.Digest))
+		}
+	case p.EvidenceKindArtifact:
+		if item.Digest != "" {
+			if err := verifyArchivedObject(adir, "artifact", item.Digest); err != nil {
+				return fmt.Errorf("artifact %s is not archived", shortDigest(item.Digest))
+			}
+		}
+	case p.EvidenceKindReview:
+		if item.Digest != "" {
+			if err := verifyArchivedObject(adir, "review", item.Digest); err != nil {
+				return fmt.Errorf("review evidence %s is not archived", shortDigest(item.Digest))
+			}
+		}
+	}
+	return nil
+}
+
+// verifyRecovery accepts a ready submission that reuses the recorded
+// approval the claim's Recovery block named. Everything is re-verified
+// against the Server's current truth: the delivered round is byte-for-byte
+// the recorded approval, its basis still matches the persisted plan, check
+// list and readiness, every evidence item the recovery named is now
+// confirmed in the archive, and no development progress saved after the
+// claim carries work the approval never judged. A still-missing item is a
+// named refusal that keeps the approval alive for the next recovery —
+// never a re-review, and never a delivery over missing evidence.
+func (s *Server) verifyRecovery(ctx context.Context, j p.Job, d decision, r p.Result) error {
+	if j.Recovery == nil || j.Recovery.Head != r.Head {
+		return errors.New("submission: this claim carries no recovery credential for the delivered candidate")
+	}
+	rec, missing, _, err := s.recoveryPlan(ctx, j, r.Head, d)
+	if err != nil {
+		return fmt.Errorf("submission: the recovered approval no longer verifies: %w", err)
+	}
+	if err := s.verifyApprovalEvidence(ctx, j, rec); err != nil {
+		return err
+	}
+	if rec.Round != r.Review.Round || !sameReview(rec, r.Review) {
+		return errors.New("submission: the delivered review is not the recorded approval recovery named; history cannot be rewritten")
+	}
+	if err := validate(j, r); err != nil {
+		return err
+	}
+	if (d.SpecDigest == j.Digest && r.Spec != d.Spec) || (d.SpecDigest != j.Digest && r.Spec != "") {
+		return errors.New("submission: reviewed plan changed")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("submission: mandatory delivery evidence is still missing (%s); the approval stays valid but cannot deliver over named gaps",
+			evidenceNames(missing))
+	}
+	// Development progress saved after this claim is work the approval
+	// never judged. Progress the approval already covers — contained in the
+	// delivered candidate — is the recovery's own resumed work; anything
+	// beyond it refuses the old credential.
+	now, err := readJobProgress(ctx, j.Project.Path, j.Issue.ID)
+	if err != nil {
+		return fmt.Errorf("submission: check development progress before resuming: %w", err)
+	}
+	if now != nil && (j.Progress == nil || now.Version != j.Progress.Version) {
+		contained, err := progressCandidateContained(ctx, j.Project, now.Candidate, r.Head)
+		if err != nil {
+			return fmt.Errorf("submission: check development progress before resuming: %w", err)
+		}
+		if !contained {
+			return errors.New("submission: development progress was saved after the claim; the recovered approval cannot deliver it")
+		}
+	}
+	return nil
+}
+
+// evidenceNames bounds a missing-evidence refusal to the entries' own
+// anchors: kind, digest and the single-line note, no event hashes.
+func evidenceNames(items []p.EvidenceItem) string {
+	parts := make([]string, 0, len(items))
+	for _, it := range items {
+		parts = append(parts, strings.TrimSpace(it.Kind+" "+shortDigest(it.Digest)+" "+it.Note))
+	}
+	return strings.Join(parts, "; ")
+}
+
+// verifyApprovalEvidence re-checks the review-evidence entries a recorded
+// approval collected in its basis — each one a deterministic journal
+// summary whose Files originals must all be archived. Every path that
+// delivers on that approval runs it: the recovery reuse, the complete
+// receipt's resume and the fresh delivery of a newly recorded round. An
+// approval whose own review session is not fully archived yet cannot
+// deliver — the team waits for the spool drain, never a substitute proof.
+func (s *Server) verifyApprovalEvidence(ctx context.Context, j p.Job, rec p.Review) error {
+	if rec.Basis == nil {
+		return nil
+	}
+	for _, item := range rec.Basis.Pending {
+		if item.Kind != p.EvidenceKindReview {
+			continue
+		}
+		if err := s.confirmedEvidence(ctx, j, item); err != nil {
+			return fmt.Errorf("submission: the approval's review evidence is not fully archived yet (%s); wait for the spool drain before delivering", Safe(err))
+		}
+	}
+	return nil
+}
