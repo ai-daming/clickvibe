@@ -14,6 +14,9 @@ import (
 func archivedApproval(t *testing.T, s *Server, omit string) (p.Job, p.Result, string) {
 	t.Helper()
 	j, r := ready(t, s)
+	if j.ResumeUnavailableReason != "" {
+		t.Fatalf("first claim has a recovery explanation: %q", j.ResumeUnavailableReason)
+	}
 	r.Review.Reviewer, r.Review.Guidance, r.Review.Round = "builtin", "aa110001", 1
 	r.Review.Evidence = "confirmed feature.txt contents"
 	r.Evidence = "candidate, changed files and check results"
@@ -42,12 +45,31 @@ func archivedApproval(t *testing.T, s *Server, omit string) (p.Job, p.Result, st
 
 func TestReclaimReviewEligibility(t *testing.T) {
 	t.Parallel()
-	for _, name := range []string{"intact", "archive", "review evidence", "delivery evidence", "damaged", "head", "base", "requirement", "policy", "feedback", "veto", "open blocker", "new plan"} {
+	for name, reason := range map[string]string{
+		"intact":            "",
+		"archive":           "no archived ready receipt",
+		"review evidence":   "review evidence",
+		"delivery evidence": "archived delivery evidence could not be verified",
+		"missing file":      "archived delivery evidence could not be verified",
+		"damaged":           "archived delivery evidence could not be verified",
+		"head":              "current candidate, baseline, and issue version",
+		"base":              "current candidate, baseline, and issue version",
+		"requirement":       "current candidate, baseline, and issue version",
+		"policy":            "delivery policy changed",
+		"feedback":          "human feedback changed",
+		"veto":              "current candidate, baseline, and issue version",
+		"open blocker":      "current candidate, baseline, and issue version",
+		"new plan":          "reviewed plan changed",
+	} {
 		t.Run(name, func(t *testing.T) {
 			s, f, pr, _ := setup(t, false)
 			ctx := t.Context()
 			j, r, file := archivedApproval(t, s, name)
 			switch name {
+			case "missing file":
+				if err := os.Remove(file); err != nil {
+					t.Fatal(err)
+				}
 			case "damaged":
 				if err := os.WriteFile(file, []byte("{}"), 0600); err != nil {
 					t.Fatal(err)
@@ -87,9 +109,17 @@ func TestReclaimReviewEligibility(t *testing.T) {
 			if err != nil || next.Claim == "" || next.Claim == j.Claim {
 				t.Fatal("reclaim", err)
 			}
+			if len(next.Rounds) == 0 || !sameReview(next.Rounds[0], r.Review) {
+				t.Fatal("reclaim dropped the historical review")
+			}
+			if !strings.Contains(next.ResumeUnavailableReason, reason) ||
+				strings.Contains(next.ResumeUnavailableReason, "regression") ||
+				strings.Contains(next.ResumeUnavailableReason, file) {
+				t.Errorf("recovery explanation = %q, want safe wording containing %q", next.ResumeUnavailableReason, reason)
+			}
 			if name == "intact" {
-				if next.ResumeEvidence != r.Evidence {
-					t.Fatal("missing proof")
+				if next.ResumeEvidence != r.Evidence || next.ResumeUnavailableReason != "" {
+					t.Fatal("verified recovery must carry proof and leave the explanation empty")
 				}
 				if err := s.Finish(ctx, next.Claim, r); err != nil {
 					t.Fatal(err)
@@ -107,6 +137,9 @@ func TestReclaimReviewEligibility(t *testing.T) {
 				t.Fatalf("old approval accepted: %v", err)
 			}
 			if name == "archive" {
+				if next.Head != r.Head {
+					t.Fatalf("reclaim lost the saved candidate: %q", next.Head)
+				}
 				r.Review.Round = 2
 				if err := s.recordRound(ctx, next.Claim, r.Review); err != nil {
 					t.Fatal(err)
