@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -174,6 +175,146 @@ func TestRecoveryFromProgressWithoutReceipt(t *testing.T) {
 			}
 			if d.Delivery.Review.Round != rec.Round || !sameReview(d.Delivery.Review, rec) {
 				t.Fatal("the delivered round is not the reused approval")
+			}
+		})
+	}
+}
+
+// recoveryWithBasis records the approval, archives its receipt-like ready
+// event so the decision carries a complete receipt, and returns the receipt
+// event's archive file plus the approved candidate.
+func recoveryWithBasis(t *testing.T, s *Server, pending []p.EvidenceItem) (p.Job, p.Result, p.Review, string) {
+	t.Helper()
+	j, r, rec := reviewedApproval(t, s, pending)
+	data, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := p.Event{Agent: "runner", Role: "runner", Kind: "decision", ID: "node.finish", Text: string(data), Session: p.RunSession(j.Claim)}
+	if err := s.Log(t.Context(), j.Claim, ev); err != nil {
+		t.Fatal(err)
+	}
+	d, err := readDecision(t.Context(), j.Project, j.Issue.ID)
+	if err != nil || d.Ready == nil {
+		t.Fatalf("receipt not recorded: %+v %v", d, err)
+	}
+	file := filepath.Join(s.logdir(j.Project.Name, j.Issue.ID), hash(j.Claim, ev.ID)+".json")
+	if _, err := os.Stat(file); err != nil {
+		t.Fatal(err)
+	}
+	return j, r, rec, file
+}
+
+// progressCommit writes one commit beyond the given candidate and saves it
+// as the issue's development progress.
+func progressCommit(t *testing.T, ctx context.Context, pr p.Project, issueID, parent, base, digest string) string {
+	t.Helper()
+	tree := gitTest(t, pr.Path, "mktree")
+	cand := gitTest(t, pr.Path, "commit-tree", tree, "-p", parent, "-m", "progress")
+	writeProgress(t, ctx, pr, issueID, cand, base, digest)
+	return cand
+}
+
+// A recorded approval never falls back over unreviewed progress: the
+// formal head the approval bound is not a recovery candidate once saved
+// progress holds work beyond it, and a submission of the old approval
+// cannot bypass that refusal either.
+func TestRecoveryNeverCoversUnreviewedProgress(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	ctx := t.Context()
+	i := f.issues[0]
+	anchor := p.ArchiveEventID("pending", "review-evidence")
+	j, r, _ := reviewedApproval(t, s, []p.EvidenceItem{{Kind: p.EvidenceKindReview, Event: anchor}})
+	cand := progressCommit(t, ctx, pr, i.ID, r.Head, j.Base, j.Digest)
+	s.now = func() time.Time { return time.Now().Add(time.Hour) }
+	next, err := s.Claim(ctx)
+	if err != nil || next.Claim == "" {
+		t.Fatal("reclaim", err)
+	}
+	if next.Progress == nil || next.Progress.Candidate != cand {
+		t.Fatalf("progress not carried: %+v", next.Progress)
+	}
+	if next.Recovery != nil || next.ResumeEvidence != "" {
+		t.Fatalf("old approval offered over unreviewed progress: %+v", next.Recovery)
+	}
+	// Submitting the old approval anyway cannot bypass the dispatch refusal.
+	err = s.Finish(ctx, next.Claim, r)
+	if err == nil || !strings.HasPrefix(err.Error(), "submission:") {
+		t.Fatalf("old approval delivered over unreviewed progress: %v", err)
+	}
+	if d, err := readDecision(ctx, pr, i.ID); err != nil || f.records != 0 || f.merges != 0 {
+		t.Fatalf("published over unreviewed progress: %+v %v", d, err)
+	}
+}
+
+// A complete recorded receipt keeps its precedence, but when the receipt
+// path cannot resume the recorded approval is still re-verified and offered
+// as recovery on the actual recovery candidate — never presumed, and never
+// over progress the approval does not cover.
+func TestRecoveryWhenRecordedReceiptCannotResume(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"complete receipt preferred", "lost receipt original", "lost review original", "feedback moved", "progress holds the approved candidate", "progress beyond the approval"} {
+		t.Run(name, func(t *testing.T) {
+			s, f, pr, _ := setup(t, false)
+			ctx := t.Context()
+			i := f.issues[0]
+			anchor := p.ArchiveEventID("pending", "review-evidence")
+			j, r, _, receiptFile := recoveryWithBasis(t, s, []p.EvidenceItem{{Kind: p.EvidenceKindReview, Event: anchor}})
+			switch name {
+			case "lost receipt original":
+				if err := os.Remove(receiptFile); err != nil {
+					t.Fatal(err)
+				}
+			case "lost review original":
+				outDigest := digest64(t, "review-model-out")
+				dir := filepath.Join(s.artifactDir(pr.Name, i.ID), p.OriginalsRoot, outDigest)
+				if err := os.RemoveAll(dir); err != nil {
+					t.Fatal(err)
+				}
+			case "feedback moved":
+				f.comments = map[string][]p.Comment{i.ID: {{Role: "user", Text: "environment note: disk space freed"}}}
+			case "progress holds the approved candidate":
+				gitTest(t, pr.Path, "update-ref", "refs/heads/"+j.Branch, j.Base)
+				writeProgress(t, ctx, pr, i.ID, r.Head, j.Base, j.Digest)
+			case "progress beyond the approval":
+				progressCommit(t, ctx, pr, i.ID, r.Head, j.Base, j.Digest)
+			}
+			s.now = func() time.Time { return time.Now().Add(time.Hour) }
+			next, err := s.Claim(ctx)
+			if err != nil || next.Claim == "" {
+				t.Fatal("reclaim", err)
+			}
+			switch name {
+			case "complete receipt preferred":
+				if next.ResumeEvidence == "" || next.Recovery != nil {
+					t.Fatalf("complete receipt lost its precedence: %+v %+v", next.ResumeEvidence, next.Recovery)
+				}
+			case "lost receipt original", "lost review original", "feedback moved":
+				if next.ResumeEvidence != "" || next.Recovery == nil || next.Recovery.Head != r.Head {
+					t.Fatalf("recovery not offered on the recorded approval: %+v %+v", next.ResumeEvidence, next.Recovery)
+				}
+				if name == "feedback moved" && !next.Recovery.FeedbackChanged {
+					t.Fatal("feedback change not flagged")
+				}
+				if name == "lost review original" && (len(next.Recovery.Missing) != 1 || next.Recovery.Missing[0].Kind != p.EvidenceKindReview) {
+					t.Fatalf("lost review original not named as missing: %+v", next.Recovery.Missing)
+				}
+			case "progress holds the approved candidate":
+				if next.ResumeEvidence != "" || next.Recovery == nil || next.Recovery.Head != r.Head {
+					t.Fatalf("recovery not bound to the approved progress candidate: %+v %+v", next.ResumeEvidence, next.Recovery)
+				}
+			case "progress beyond the approval":
+				if next.Recovery != nil || next.ResumeEvidence != "" {
+					t.Fatalf("old approval offered over unreviewed progress: %+v", next.Recovery)
+				}
+				err = s.Finish(ctx, next.Claim, r)
+				if err == nil || !strings.HasPrefix(err.Error(), "submission:") {
+					t.Fatalf("old approval delivered over unreviewed progress: %v", err)
+				}
+				if f.records != 0 || f.merges != 0 {
+					t.Fatalf("published over unreviewed progress: %d %d", f.records, f.merges)
+				}
 			}
 		})
 	}
