@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { ConvView, Item, Message } from '../api/types'
 import { formatTime, mergeTimeline, roleName } from '../lib/derive'
-import ChatIssueBody from './ChatIssueBody'
+import ChatIssueBody, { type BodyDecisionView } from './ChatIssueBody'
 import { chatIssueStatus, isReviewing, scopedChatItem } from './chatIssueState'
 import CollabView from './CollabView'
 import MaterialView from './MaterialView'
@@ -15,6 +15,7 @@ interface Props {
   onLocate?: (target: OpsLocateTarget) => void
   issueMessages?: Message[] | null
   hideLastDraftText: boolean
+  bodyDecision?: BodyDecisionView
 }
 
 const tabs = ['执行动态', '协作记录', '工单正文']
@@ -25,7 +26,7 @@ export default function ChatTimeline(props: Props) {
   return <Thread key={key} {...props} />
 }
 
-function Thread({ conv, item: candidate, onLocate, issueMessages, hideLastDraftText }: Props) {
+function Thread({ conv, item: candidate, onLocate, issueMessages, hideLastDraftText, bodyDecision }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const originRef = useRef<HTMLDivElement>(null)
   const stuckToBottom = useRef(true)
@@ -151,7 +152,7 @@ function Thread({ conv, item: candidate, onLocate, issueMessages, hideLastDraftT
             {flow}
           </>}
           {index === 1 && tab === index && <CollabView project={conv.project} issue={issue} onLocate={onLocate} />}
-          {index === 2 && tab === index && <ChatIssueBody item={item} issueUrl={conv.issue_url} />}
+          {index === 2 && tab === index && <ChatIssueBody item={item} issueUrl={conv.issue_url} decision={bodyDecision} />}
         </div>
       ))}
     </>

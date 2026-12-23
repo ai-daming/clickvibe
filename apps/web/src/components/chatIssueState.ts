@@ -21,3 +21,12 @@ export function chatIssueStatus(item?: Item): string {
   if (item.status === 'closed' && item.pr?.merged) return '已交付'
   return statusText(item.status) || '状态待确认'
 }
+
+// The Server binds a body decision to the current proposal's own ID, never
+// to the issue digest the proposal was written against. Legacy proposals
+// without an ID cannot be decided safely through this entry; do not fall
+// back to Digest, which would only look like a token while being refused or,
+// worse, bind to a different fact.
+export function proposalToken(proposal?: { id?: string } | null): string {
+  return proposal?.id?.trim() ?? ''
+}
