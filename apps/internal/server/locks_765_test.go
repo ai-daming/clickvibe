@@ -101,6 +101,7 @@ func TestKeyedLocksCancellationReclamationAndDistinctKeys(t *testing.T) {
 }
 
 func TestKeyedLocksSameKeyNeverConcurrentUnderContention(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	const workers = 24
 	var active, maxActive atomic.Int32
@@ -260,6 +261,7 @@ func TestKeyedLocksExcludeMaintenanceAndEnrollment(t *testing.T) {
 }
 
 func TestKeyedLocksSameIssueAcrossProjectsIndependent(t *testing.T) {
+	t.Parallel()
 	mk := func(name string) (p.Project, *fixture) {
 		pr := p.Project{Name: name, Kind: "local", Path: testRepo(t), Base: "main"}
 		return pr, &fixture{issues: []p.Issue{{ID: "1", Title: "work"}}, base: seed.base}
@@ -325,6 +327,7 @@ func TestLockedIssueMergeCancellationReleasesIssueKey(t *testing.T) {
 }
 
 func TestMigratedIssueWriteEntriesWaitCancelAndLeaveNoLateWrite(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, _ := ready(t, s)

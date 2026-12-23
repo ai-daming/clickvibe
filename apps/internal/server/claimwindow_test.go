@@ -42,6 +42,7 @@ func (h *countingHost) Comments(ctx context.Context, id string) ([]p.Comment, er
 // that it passed the pre-lock lease check and is parked on the lock), so
 // no sleep decides the outcome.
 func TestStaleClaimNeverPassesTheProjectLock(t *testing.T) {
+	t.Parallel()
 	specSaved := func(what string) func(t *testing.T, s *Server, f *fixture) {
 		return func(t *testing.T, s *Server, f *fixture) {
 			if d, err := readDecision(t.Context(), s.projects["demo"], "opaque"); err != nil || d.Spec != "" {
