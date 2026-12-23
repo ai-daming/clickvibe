@@ -30,11 +30,20 @@ const RETENTION_NAMES: Record<string, string> = {
 function growthText(window?: StorageGrowthWindow): string {
   if (!window) return '未知'
   const { bytes_per_day: rate, measured_days: days } = window
-  const coverage = `实测 ${days} 天`
-  const amount = typeof rate === 'number' ? fmtBytes(Math.abs(rate)) : '未知'
-  if (rate === null || amount === '未知') return `未知（样本不足，${coverage}）`
+  // Same sampling rule as the collector: a daily rate only becomes credible
+  // once the first and last samples are at least a day apart, so a single
+  // measured day can never back one. Historical rows may omit measured_days;
+  // a numeric rate without a known span is likewise not a credible average.
+  const measured = typeof days === 'number' && Number.isFinite(days) ? days : null
+  const trusted = typeof rate === 'number' && Number.isFinite(rate) && measured !== null && measured >= 2
+  const coverage = measured !== null ? `实测 ${measured} 天` : '实测天数未知'
+  if (!trusted) {
+    return measured === 1
+      ? `样本不足（${coverage}）`
+      : `未知（样本不足，${coverage}）`
+  }
   const sign = rate < 0 ? '−' : rate > 0 ? '+' : ''
-  return `${sign}${amount}/天（${coverage}）`
+  return `${sign}${fmtBytes(Math.abs(rate))}/天（${coverage}）`
 }
 
 export function LogBudget({ budget }: { budget?: StorageLogBudgetView }) {
@@ -99,47 +108,70 @@ function InventoryTable({ title, columns, children }: {
   )
 }
 
-export function StorageInventory({ inventory, projects, project, onProjectChange, onOpenIssue }: {
+export function StorageInventory({ inventory, projects, project, onProjectChange, onOpenIssue, lockedProject }: {
   inventory?: StorageInventoryView
-} & Pick<OpsViewProps, 'projects' | 'project' | 'onProjectChange' | 'onOpenIssue'>) {
+} & Pick<OpsViewProps, 'projects' | 'project' | 'onProjectChange' | 'onOpenIssue' | 'lockedProject'>) {
   const [kind, setKind] = useState('')
   const [reason, setReason] = useState('')
   const filterId = useId()
+  // Project page context: the scope is fixed to the current project, so the
+  // selector is hidden and only rows whose scope.project matches verifiably
+  // are shown. Shared caches and system-wide usage never carry a project,
+  // so they are never attributed to the project here.
   const groups = asArray(inventory?.groups)
   const entries = asArray(inventory?.entries)
   const rows = [...groups, ...entries]
-  const projectOptions = [...new Set([...projects, project, ...rows.map(({ scope }) => scope.project ?? '')])]
+  // Historical rows may lack scope entirely; they keep their other known
+  // fields and are shown only under the full range, never attributed to a
+  // project. With lockedProject an empty project admits no rows at all.
+  const projectOptions = [...new Set([...projects, project, ...rows.map((row) => row.scope?.project ?? '')])]
     .filter(Boolean).sort()
   const match = (row: (typeof rows)[number]) =>
-    (!project || row.scope.project === project) && (!kind || row.kind === kind)
+    (lockedProject
+      ? project !== '' && row.scope?.project === project
+      : (!project || row.scope?.project === project)) && (!kind || row.kind === kind)
   const visibleGroups = groups.filter(match)
   const matchingEntries = entries.filter(match)
   const reasonOptions = [...new Set(matchingEntries.map((entry) => entry.reason).filter(Boolean))]
   const selectedReason = reasonOptions.includes(reason) ? reason : ''
   const visibleEntries = matchingEntries.filter((entry) => !selectedReason || entry.reason === selectedReason)
 
+  const heading = lockedProject ? '当前项目占用明细' : '按项目和类型查看占用'
   return (
-    <section aria-label="按项目和类型查看占用" className="rounded-lg border border-line px-3 py-3 text-sm">
-      <h3 className="font-semibold">按项目和类型查看占用</h3>
+    <section aria-label={heading} className="rounded-lg border border-line px-3 py-3 text-sm">
+      <h3 className="font-semibold">{heading}</h3>
       {inventory ? (
         <>
           <p className="mt-1 text-xs text-inkMuted">
             采集于 {fmtTime(inventory.at)}。实占按来源和数据归属去重，分组合计来自完整范围。
           </p>
+          {lockedProject && (
+            <p className="mt-1 text-xs text-inkMuted">
+              仅显示可核实归属到项目 {project || '（未选择）'} 的占用。共享缓存、系统占用等无项目归属的数据不归入单个项目，
+              请在系统中心查看。
+            </p>
+          )}
+          {!lockedProject && project && (
+            <p className="mt-1 text-xs text-inkMuted">
+              已按项目 {project} 筛选；共享缓存、系统占用等无项目归属的占用不计入该项目，分组合计仍来自完整范围。
+            </p>
+          )}
           {inventory.stale && <p className="mt-1 font-medium text-danger">采集已过期，以下为上次快照。</p>}
           {inventory.truncated && <p className="mt-1 text-inkMuted">明细已截断，分组合计仍按完整范围展示。</p>}
           <div className="mt-2 flex flex-wrap gap-3">
-            <div className="flex items-center gap-2">
-              <label htmlFor={`${filterId}-project`}>项目</label>
-              <select id={`${filterId}-project`} className="min-w-28 rounded-md border border-line bg-transparent px-2 py-1" value={project}
-                onChange={(event) => {
-                  setReason('')
-                  onProjectChange(event.target.value)
-                }}>
-                <option value="">全部项目</option>
-                {projectOptions.map((p) => <option key={p}>{p}</option>)}
-              </select>
-            </div>
+            {!lockedProject && (
+              <div className="flex items-center gap-2">
+                <label htmlFor={`${filterId}-project`}>项目</label>
+                <select id={`${filterId}-project`} className="min-w-28 rounded-md border border-line bg-transparent px-2 py-1" value={project}
+                  onChange={(event) => {
+                    setReason('')
+                    onProjectChange(event.target.value)
+                  }}>
+                  <option value="">全部项目</option>
+                  {projectOptions.map((p) => <option key={p}>{p}</option>)}
+                </select>
+              </div>
+            )}
             <div className="flex items-center gap-2">
               <label htmlFor={`${filterId}-kind`}>存储类型</label>
               <select id={`${filterId}-kind`} className="min-w-28 rounded-md border border-line bg-transparent px-2 py-1" value={kind}
@@ -173,12 +205,18 @@ export function StorageInventory({ inventory, projects, project, onProjectChange
                 <td>{growthText(row.growth?.days_30)}</td>
               </tr>
             ))}
-            {!visibleGroups.length && <tr><td colSpan={5}>当前筛选范围暂无分组数据。</td></tr>}
+            {!visibleGroups.length && (
+              <tr><td colSpan={5}>
+                {lockedProject
+                  ? '当前项目暂无可核实归属的分组占用。'
+                  : '当前筛选范围暂无分组数据。'}
+              </td></tr>
+            )}
           </InventoryTable>
           <InventoryTable title="最大工单及其他占用明细"
             columns={['来源与工单', '类型', '压缩前', '压缩后／当前文件', '实际占盘', '留存与积压']}>
             {visibleEntries.map((row) => {
-              const { project: p, issue } = row.scope
+              const { project: p, issue } = row.scope ?? {}
               return (
                 <tr key={JSON.stringify([row.scope, row.kind, row.retention, row.reason, row.expires_at])}>
                   <td>
@@ -205,7 +243,13 @@ export function StorageInventory({ inventory, projects, project, onProjectChange
                 </tr>
               )
             })}
-            {!visibleEntries.length && <tr><td colSpan={6}>当前筛选范围暂无占用明细。</td></tr>}
+            {!visibleEntries.length && (
+              <tr><td colSpan={6}>
+                {lockedProject
+                  ? '当前项目暂无可核实归属的占用明细。共享缓存与系统占用不归入单个项目。'
+                  : '当前筛选范围暂无占用明细。'}
+              </td></tr>
+            )}
           </InventoryTable>
         </>
       ) : <p className="text-inkMuted">当前接口未提供项目、类型和工单占用明细。</p>}

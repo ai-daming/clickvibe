@@ -34,10 +34,8 @@ func tierPack(t *testing.T) (*Server, []string, map[string]string) {
 // derive archived event identities.
 func tierPackFull(t *testing.T) (*Server, *fixture, string, []string, map[string]string) {
 	t.Helper()
-	oldMax := segMaxOriginal
-	segMaxOriginal = 1 << 20
-	t.Cleanup(func() { segMaxOriginal = oldMax })
 	s, f, _, _ := setup(t, false)
+	s.segMaxOriginal = 1 << 20
 	j, _ := finishIssue(t, s, f)
 	big1, d1 := segTestBody(t, int(segBodyMin)+4096)
 	big2, d2 := segTestBody(t, int(segBodyMin)+8192)
@@ -165,6 +163,7 @@ func tierDestSegDir(t *testing.T, s *Server) string {
 }
 
 func TestTierDefaultLocalRetention(t *testing.T) {
+	t.Parallel()
 	s, _, _ := tierPack(t)
 	st := s.TierStatus()
 	if st.Destination != "" || st.ReleaseEnabled {
@@ -186,6 +185,7 @@ func TestTierDefaultLocalRetention(t *testing.T) {
 }
 
 func TestTierOffloadIncrementalAndResume(t *testing.T) {
+	t.Parallel()
 	s, names, _ := tierPack(t)
 	dest := t.TempDir()
 	if err := s.TierSetDestination(dest); err != nil {
@@ -240,6 +240,7 @@ func TestTierOffloadIncrementalAndResume(t *testing.T) {
 }
 
 func TestTierDestUnusableFailsLoudly(t *testing.T) {
+	t.Parallel()
 	s, names, _ := tierPack(t)
 	// A destination under a regular file cannot exist: configuration
 	// itself fails, before any byte moves.
@@ -270,6 +271,7 @@ func TestTierDestUnusableFailsLoudly(t *testing.T) {
 }
 
 func TestTierReleaseFailClosedAndRetrieve(t *testing.T) {
+	t.Parallel()
 	s, names, digests := tierPack(t)
 	dest := t.TempDir()
 	other := tierCrossRoot(t, "backup-dest")
@@ -426,6 +428,7 @@ func TestTierReleaseFailClosedAndRetrieve(t *testing.T) {
 }
 
 func TestTierRetrieveUnknownSegmentFailsLoudly(t *testing.T) {
+	t.Parallel()
 	s, _, _ := tierPack(t)
 	dest := t.TempDir()
 	if err := s.TierSetDestination(dest); err != nil {
@@ -500,6 +503,7 @@ func sha256hex(b []byte) string {
 // original event identity. This is an isolated-destination proof, not a
 // real off-host enablement.
 func TestTierReleaseThenOfflineRestore(t *testing.T) {
+	t.Parallel()
 	s, _, claim, names, digests := tierPackFull(t)
 	ctx := context.Background()
 	tierDest := t.TempDir()

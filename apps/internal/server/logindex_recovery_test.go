@@ -16,6 +16,7 @@ import (
 )
 
 func TestIdx639InlineWriteRecreatesDeletedIndex(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	claim := j.Claim

@@ -61,6 +61,7 @@ func idx639MustPage(t *testing.T, s *Server, q p.LogQuery) p.LogPage {
 // explicit audit fallbacks), old events missing a field stay visible
 // without the filter, and a cursor pins the snapshot/filter.
 func TestIdx639FiltersAuditFallbackAndCursorSnapshot(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	j, _ := ready(t, s)
 	project, issue := pr.Name, j.Issue.ID
@@ -210,10 +211,8 @@ func TestIdx639FiltersAuditFallbackAndCursorSnapshot(t *testing.T) {
 // only its segment (or none for online/inline); scoped body search is
 // cancellable and reads only candidate segments.
 func TestIdx639LazySegmentReadsSearchCancelAndCorrupt(t *testing.T) {
-	oldMax := segMaxOriginal
-	segMaxOriginal = 300 << 10
-	defer func() { segMaxOriginal = oldMax }()
 	s, f, pr, _ := setup(t, false)
+	s.segMaxOriginal = 300 << 10
 	j, _ := finishIssue(t, s, f)
 	project, issue := pr.Name, j.Issue.ID
 	claim := j.Claim
@@ -349,6 +348,7 @@ func TestIdx639LazySegmentReadsSearchCancelAndCorrupt(t *testing.T) {
 // Rebuild from an empty index reproduces records/summaries/origins and
 // legacy compacted semantics; missing and corrupt indexes are explicit.
 func TestIdx639RebuildEmptyIndexAndCompactedArchive(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	project, issue := pr.Name, j.Issue.ID
@@ -467,6 +467,7 @@ func TestIdx639RebuildEmptyIndexAndCompactedArchive(t *testing.T) {
 // incomplete scopes explicitly; published attachments/originals resolve
 // through LocateLogOriginal and OpenLogOriginal with verification.
 func TestIdx639IncompleteDiagnosticsAndOriginalLocator(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	project, issue := pr.Name, j.Issue.ID
@@ -582,10 +583,8 @@ func TestIdx639IncompleteDiagnosticsAndOriginalLocator(t *testing.T) {
 // forms return metadata/summary with zero segment decodes, and expansion
 // returns the authoritative body; the export NDJSON matches its query.
 func TestIdx639LegacyHTTPCompatibilityAndExpand(t *testing.T) {
-	oldMax := segMaxOriginal
-	segMaxOriginal = 300 << 10
-	defer func() { segMaxOriginal = oldMax }()
 	s, f, pr, _ := setup(t, false)
+	s.segMaxOriginal = 300 << 10
 	j, _ := finishIssue(t, s, f)
 	project, issue := pr.Name, j.Issue.ID
 	claim := j.Claim
@@ -716,6 +715,7 @@ func TestIdx639LegacyHTTPCompatibilityAndExpand(t *testing.T) {
 // newer non-matching events silently crowded matching ones out of the
 // page (and out of the next-cursor probe), reporting complete=true.
 func TestIdx639IdentifierFiltersPaginatePastLimit(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	j, _ := ready(t, s)
 	project, issue := pr.Name, j.Issue.ID

@@ -234,6 +234,7 @@ func fifoSynth(t *testing.T, dir, base, head, branch string) string {
 // merges only after the head resolved, and then re-verifies on the moved
 // baseline before its own ordered merge.
 func TestQueueMergeLaneOrdersAllMergeableCandidates(t *testing.T) {
+	t.Parallel()
 	d := t.TempDir()
 	h := newFifoHost(t, d, "1", "2")
 	pr := fifoProject("alpha", h)
@@ -361,6 +362,7 @@ func TestQueueMergeLaneOrdersAllMergeableCandidates(t *testing.T) {
 // patch being unchanged on the protected path — the original human approval
 // is inherited and the synthesized head merges without a second click.
 func TestQueueManualApprovalYieldsLane(t *testing.T) {
+	t.Parallel()
 	d := t.TempDir()
 	h := newFifoHost(t, d, "1", "2")
 	pr := fifoProject("alpha", h, "a.txt") // a.txt is protected: its delivery needs approval
@@ -465,6 +467,7 @@ func TestQueueManualApprovalYieldsLane(t *testing.T) {
 // its merge never blocks another project's claim, heartbeat, console read
 // or delivery.
 func TestQueueBlockedProjectDoesNotStallOthers(t *testing.T) {
+	t.Parallel()
 	da := t.TempDir()
 	ha := newFifoHost(t, da, "1")
 	pa := fifoProject("alpha", ha)
@@ -534,6 +537,7 @@ func TestQueueBlockedProjectDoesNotStallOthers(t *testing.T) {
 // the lane position is persisted inside the issue's decision record (the
 // atomic git-ref save) and no parallel queue JSON file exists.
 func TestQueueLaneStateLivesInDecisionRecord(t *testing.T) {
+	t.Parallel()
 	d := t.TempDir()
 	h := newFifoHost(t, d, "1")
 	pr := fifoProject("alpha", h)

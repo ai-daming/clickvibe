@@ -68,6 +68,7 @@ func (h *headHiddenHost) Lookup(ctx context.Context, id, b string) (p.PR, error)
 // branch and head — instead of looping forever and holding its lane
 // position.
 func TestQueuePublishedParkedPRMergedExternallyResolves(t *testing.T) {
+	t.Parallel()
 	d := t.TempDir()
 	base := newFifoHost(t, d, "1", "2")
 	pr := fifoProject("alpha", base)
@@ -118,6 +119,7 @@ func TestQueuePublishedParkedPRMergedExternallyResolves(t *testing.T) {
 // clear diagnostic, never re-issues the write, and a later confirmed merge
 // still completes the delivery.
 func TestQueueUnconfirmedMergeReleasesLaneAndReconciles(t *testing.T) {
+	t.Parallel()
 	d := t.TempDir()
 	base := newFifoHost(t, d, "1", "2")
 	h := &unknownMergeHost{fifoHost: base}
@@ -195,6 +197,7 @@ func TestQueueUnconfirmedMergeReleasesLaneAndReconciles(t *testing.T) {
 // project whose turn it is dispatches — a project whose lane continuously
 // holds work cannot re-dispatch ahead of the others round after round.
 func TestClaimCursorRotatesQueueWorkWithTeamClaims(t *testing.T) {
+	t.Parallel()
 	da := t.TempDir()
 	gitTest(t, da, "init", "-b", "main")
 	gitTest(t, da, "commit", "--allow-empty", "-m", "base")
@@ -297,6 +300,7 @@ func TestClaimCursorRotatesQueueWorkWithTeamClaims(t *testing.T) {
 // claim the host list serves, so a claimable round can never starve a
 // pending head the list hides — and the head is not recovered twice.
 func TestClaimResolvesQueueHeadBeforeServingListedClaim(t *testing.T) {
+	t.Parallel()
 	d := t.TempDir()
 	base := newFifoHost(t, d, "1", "2")
 	pr := fifoProject("alpha", base)
