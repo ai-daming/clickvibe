@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { PostView } from '../../api/types'
+import type { PostView } from '../../../api/types'
 import { posterVariant, renderPoster, templates } from './poster-render'
 
 const post: PostView = {

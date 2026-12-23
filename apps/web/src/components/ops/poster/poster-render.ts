@@ -1,4 +1,4 @@
-import type { PostView } from '../../api/types'
+import type { PostView } from '../../../api/types'
 import frames from './poster-assets/frames.webp'
 import night from './poster-assets/night.webp'
 import { posterTime, wrapQuote } from './poster-text'
@@ -183,7 +183,7 @@ export async function renderPoster(post: PostView, quote: string, template: Temp
     if (
       !quote.includes('\n') &&
       lines.length > 1 &&
-      lines.at(-1)!.replace(/[\s。，？！.!?]/g, '').length <= 1 &&
+      lines[lines.length - 1]!.replace(/[\s。，？！.!?]/g, '').length <= 1 &&
       size > 36
     )
       continue
