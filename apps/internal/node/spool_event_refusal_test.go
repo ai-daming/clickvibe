@@ -78,7 +78,7 @@ func TestFlushRetiresEventsBehindARefusedEvent(t *testing.T) {
 	}
 	if len(left) != 1 {
 		t.Errorf("spool after flush = %v, want only the refused entry", left)
-} else {
+	} else {
 		var ev p.Event
 		if err := load(left[0], &ev); err != nil {
 			t.Fatal(err)
