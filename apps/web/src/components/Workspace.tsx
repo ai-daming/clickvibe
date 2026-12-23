@@ -198,6 +198,12 @@ export default function Workspace({ focusIssue, onFocusConsumed }: WorkspaceProp
       })
       setConv(view)
       setSelectedId(view.id)
+      // Same invariant as openConv/select/onCreated: the instant the target
+      // becomes the selected view, selectedIdRef/displayedIdRef must record
+      // it — refreshSelected and the conflict/approval notice guards key off
+      // these refs.
+      selectedIdRef.current = view.id
+      displayedIdRef.current = view.id
       setIssueTarget({ project: targetProject, issue: targetIssue })
       setIssueDiscussion(null)
       setDiscussionItem(d.item ?? null)
@@ -207,6 +213,8 @@ export default function Workspace({ focusIssue, onFocusConsumed }: WorkspaceProp
       if (mine !== convGen.current) return
       setConv(null)
       setSelectedId(null)
+      selectedIdRef.current = null
+      displayedIdRef.current = null
       setIssueTarget(null)
       setIssueDiscussion(null)
       setDiscussionItem(null)
