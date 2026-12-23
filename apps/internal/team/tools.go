@@ -61,7 +61,7 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 						"severity": map[string]string{"type": "string", "description": "blocker, suggestion, gap (only missing evidence the current Runner or an authorized environment could supply), or reset for a systemic defect — the same business rule failing across entry points, where patching the current case is not the fix"},
 						"title":    map[string]string{"type": "string"},
 						"detail":   map[string]string{"type": "string", "description": "location, trigger, impact, reproduction basis"},
-						"status":   map[string]string{"type": "string", "description": "open, resolved or overturned; resolved and overturned must reference a tracked finding id and carry this round's basis"},
+						"status":   map[string]string{"type": "string", "description": "Use open for a new finding. To mark a finding resolved or overturned, supply its recorded id and this round's basis."},
 						"basis":    map[string]string{"type": "string", "description": "evidence behind this round's judgment"},
 					}}}
 			default:
