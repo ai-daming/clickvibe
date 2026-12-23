@@ -15,7 +15,7 @@
 
 ### 目标
 
-1. **统一协议，不留双轨。** 移除 `Job.Project.Path`、`Job.ArtifactDir` 与项目仓 `.git/*.team.lock`。Ubuntu 本机 Runner 通过本地回环直接“吃狗粮”验证同一套 HTTP 链路。
+1. **统一协议，不留双轨。** 移除 `Job.Project.Path`、`Job.ArtifactDir` 与项目仓 `.git/*.team.lock`。Ubuntu 本机 Runner 通过回环地址使用同一条 HTTP 链路。
 2. **纯主动拉取（Pull-only）。** 永远由 Runner 主动向 Server 发起 HTTP 请求；远端 Mac 位于 NAT 后或只能 SSH 到 Ubuntu 时，无需 Server 反向连通 Mac。
 3. **自然适配时上时下与多 Runner 并发。** 支持 2 台、3 台乃至 N 台 Runner 共享任务池，彼此不阻塞；Mac 合盖期间若无人抢走其任务，开盖后可直接无缝续干，不浪费进度与 Token。
 4. **日志、产物与观测全量汇总到 Server。** 结构化事件、大日志原件、审查对象、共享产物及 Team/Runner 诊断日志统一汇总到 Server；Web Console 一目了然展示多台 Runner 及各自承载的 Team。
@@ -44,8 +44,8 @@
               + runtime/<claim>          + runtime/<claim>       + runtime/<claim>
 ```
 
-- **连接方向**：严格为 Runner → Server。若 Mac 只能通过 SSH 访问 Ubuntu，在 Mac 上用 `launchd` 常驻一条 SSH 本地端口转发（例如 `autossh -N -L 18787:127.0.0.1:8787 <ubuntu-host>`，开启 `ServerAliveInterval=15`），Mac 的 `runner.json` 把 `"server"` 指向 `http://127.0.0.1:18787` 即可。
-- **无中心推送调度**：Runner 只要有空闲 `capacity` 就主动轮询 `/api/v1/exec/claim`；中途随时加入第 3 台、第 N 台 Runner 无需改动 Server 配置。
+- **连接方向**：严格为 Runner → Server。若 Mac 只能通过 SSH 访问 Ubuntu，在 Mac 上用 `launchd` 常驻一条 SSH 本地端口转发（见[远端 Mac 运维说明](../operations.zh-CN.md#8-通过-ssh-隧道运行远端-mac-runner)），Mac 的 `runner.json` 把 `"server"` 指向 `http://127.0.0.1:18787` 即可。
+- **无中心推送调度**：Runner 按普通 Team 和队列重验槽位主动轮询 `POST /api/v1/exec/claim`、`/api/v1/exec/claim/work` 或 `/api/v1/exec/claim/queue`；中途随时加入第 3 台、第 N 台 Runner 无需改动 Server 配置。
 
 ---
 
@@ -78,18 +78,18 @@ Runner 请求 `/api/v1/exec/claim` 时，Server 按两档优先级挑选可领�
 
 ### Mac 醒来后的未被挤掉续回（`tick`）
 
-Mac 合盖几分钟或几小时后开盖，被冻结的旧 Team 会拿着原 `claim` 调用 `/api/v1/exec/tick`。Server 在项目锁下原子核对 4 个条件：
+Mac 合盖几分钟或几小时后开盖，被冻结的旧 Team 会拿着原 `claim` 调用 `/api/v1/exec/tick`。Server 在工单锁下核对以下四个条件。
 1. 当前没有其他有效租约持有该工单；
 2. 该 `claim` 对应的 `lease` 依然存在（证明期间从未被别的 Runner 挤掉过，即使后来那次领单已结束也绝不复活旧 `claim`）；
 3. 工单未被人工暂停、取消或关闭；
-4. 工单仍满足项目准入条件。
+4. 工单仍满足项目准入条件，交付策略仍与领取时一致。
 
 - **4 条全满足**：Server 原地把 `l.Until` 续期为 `now + ttl` 并持久化。Mac 上的旧 Team 直接带着原工作区、本地改动和上下文无缝接着干（下一轮照常读取新评论、同步最新基线）。
-- **任一不满足**：Server 返回 `ErrStale`（`409 Conflict`）。Mac 旧 Team 立即退出，绝不覆盖新成果或发重复评论/PR，本地残留目录按宽限期自动回收。
+- **任一不满足**：Server 返回 HTTP 409，Runner 将被撤销的领取权识别为 `ErrRevoked`。Mac 旧 Team 立即退出，绝不覆盖新成果或发重复评论/PR，本地残留目录按宽限期自动回收。
 
-### 休眠安全的 Team 看门狗
+### Team 本地计时
 
-Team 侧的无进展看门狗（`no_progress_seconds`）和总时长预算（`max_run_seconds`）不得把宿主机休眠期间的挂钟时间误算为卡死超时；休眠瞬间被切断的单次模型 HTTP 调用按普通瞬时错误重试即可。
+无进展看门狗和执行预算使用本机单调时钟，macOS 与 Linux 的该时钟在系统挂起时停止。Team 保留现场时，可以在唤醒后续期。主机持续运行但网络长期断开时，Team 仍受续期和执行超时限制。
 
 ---
 
@@ -99,21 +99,21 @@ Team 侧的无进展看门狗（`no_progress_seconds`）和总时长预算（`ma
 
 ### Runner 本地 bare 镜像缓存
 
-- 每台 Runner 在自己的运行目录下按项目自动维护一个裸仓缓存：`<runtime>/repos/<project>.git`。
-- 首次领到某项目的单时自动初始化，后续复用并增量更新；该目录不含权威状态，删掉后可自动重建。
-- 纳入 Runner 存储统计与周期维护（`git gc` / 清理）。
-- Team 内部的 `git clone --shared`、各成员独立工作区、Lead `integrate`、`git diff` 以及 `queueverify` 合成全部对着本地 `<runtime>/repos/<project>.git` 执行，开发期间零网络 Git I/O。
+- 每台 Runner 在自己的运行目录下按项目自动维护一个裸仓缓存：`<runtime>/repos/<sha256>.git`。
+- 文件名是项目名的 SHA-256 十六进制摘要。首次领取时初始化，后续复用并增量更新，删除后可自动重建。每次领取建立独立的 `<runtime>/<claim>/repo.git`。
+- 裸仓缓存纳入 Runner 存储统计。
+- Team 内部的 `git clone --shared`、各成员独立工作区、Lead `integrate`、`git diff` 以及 `queueverify` 合成全部基于本次领取的本地仓库执行。需要同步新基线时才从 Server 再拉取对象。
 
 ### Server → Runner：只读 Git Smart HTTP 拉取
 
-- Server 提供按 `claim` 鉴权的只读 Git Smart HTTP 端点（底层调用 `git upload-pack --stateless-rpc`），严格限定在已领取的项目仓库范围内。
+- Server 提供只读 Git Smart HTTP，底层调用 `git upload-pack --stateless-rpc`。使用 `GET /api/v1/exec/git/info/refs?service=git-upload-pack` 和 `POST /api/v1/exec/git/git-upload-pack`。Server 按活跃 `claim` 选择对应项目仓库。
 - 开工领单时，以及运行中目标分支推进触发 `sync` 时，Runner 均通过该端点增量 `git fetch` 所需的 `base` 与 `head` 提交到本地 bare 缓存。
 - GitHub 项目与本地 GitSocial 项目完全走同一套拉取逻辑；远端 Mac 无需配置 GitHub 凭据或登录 `gh`。
 
 ### Runner → Server：增量 `git bundle` 上传交回
 
-- 交回候选代码（普通 Team 交付或 `queueverify` 机械合成提交）时，Runner 将新产生的提交（`base..cand` 或 `head..cand`）打包成增量 `git bundle`，携带 `CV_SERVER_TOKEN` 与 `X-ClickVibe-Claim` 通过 HTTP 上传给 Server。
-- Server 在项目锁下依次校验：
+- 交回候选代码（普通 Team 交付或 `queueverify` 机械合成提交）时，Runner 将新候选打包成增量 `git bundle`，排除基线及已交回的任务提交，通过 `POST /api/v1/exec/git/bundle` 交付，multipart 字段为 `result` 和有新对象时的 `bundle`。Git 与产物传输均使用执行 Bearer 令牌 `CV_SERVER_TOKEN` 和 `X-ClickVibe-Claim` 请求头。
+- Server 在工单锁下核验领取权和交付。
   1. `claim` 租约当前有效；
   2. 将 bundle 安全解包至隔离对象区，不直接改动项目引用；
   3. 核验父提交关系、基线与树级变更（含 `queueverify` 的原始树一致证明）；
@@ -137,11 +137,11 @@ Team 侧的无进展看门狗（`no_progress_seconds`）和总时长预算（`ma
 | 类别 | 传输方式 | 说明 |
 |---|---|---|
 | **Team 结构化执行事件**（模型输入输出、对话、派工、审查） | 沿用 `POST /api/v1/exec/event` | 原本已走 HTTP，Server 去重归档并写入 SQLite 索引。 |
-| **大日志原件（`originals/<digest>`）** | 新增按 `claim` + `digest` 鉴权的 HTTP 上传/下载接口 | 内容寻址、幂等写入、有大小上限，替代直接写 `ArtifactDir`。 |
-| **非代码审查对象（`object`）与共享产物** | 复用同一 HTTP 产物接口 | 支持 Team 上传与重领/返工/复核下载，Server 交付时按 digest 校验。 |
-| **Team 兜底诊断日志（`team.log`）与 Runner 故障日志** | 新增 HTTP 诊断上报（Team 退出/失败及 Runner 异常时上送） | 无需 SSH 登录远端 Mac，在 Server 侧即可查看崩溃与异常排障信息。 |
+| **大日志原件（`originals/<digest>`）** | `PUT /api/v1/exec/artifact?kind=original&digest=…&event=…&path=…`，下载使用 `GET` 和 `kind`、`digest` | 内容寻址、幂等写入、有大小上限，替代直接写 `ArtifactDir`。 |
+| **非代码审查对象（`object`）与共享产物** | 复用同一产物端点，`kind=artifact` | 支持 Team 上传与重领/返工/复核下载，Server 交付时按 digest 校验。 |
+| **Team 兜底诊断日志（`team.log`）与 Runner 故障日志** | `POST /api/v1/exec/diagnostic`（Team 用领取权，Runner 用 `X-ClickVibe-Runner-ID`） | 无需 SSH 登录远端 Mac，在 Server 侧即可查看崩溃与异常排障信息。 |
 
-未送达的上传通过现有本地 spool 暂存，待 Mac 唤醒恢复连接后自动补传。
+事件、产物和诊断可经本地暂存队列补传。普通 Git bundle 交付是单独的请求，回执不明时应先查 Server 的交付事实。管理员通过 `GET /api/logs` 查询事件，通过 `GET /api/logs/artifact?project=…&issue=…&digest=…` 下载原件及审查对象，通过 `GET /api/logs/review?project=…&issue=…` 查看审查绑定。Team 诊断按 `kind=team_diagnostic` 筛选。Runner 诊断通过 `GET /api/diagnostics?runner_id=…` 查询，每个 ID 保留最近 100 条。
 
 ---
 
@@ -178,9 +178,9 @@ Team 侧的无进展看门狗（`no_progress_seconds`）和总时长预算（`ma
 
 ---
 
-## 9. 实施拆分规划
+## 9. 实施记录
 
-拆分为 4 个顺序依赖、可独立合入的 Issue（以 `Depends-on: #N` 串联）：
+此次切换由以下四个按依赖排序的 Issue 跟踪。
 
 1. **#754 — 多 Runner 身份、租约归属、过期降级优先与未被挤掉续回、控制台分组展示**（含 UTC/时钟规范）。
 2. **#755 — 移除项目 `.git` 文件锁，产物、大日志原件与诊断日志统一经 HTTP 汇总到 Server**（移除 `Job.ArtifactDir`；`Depends-on: #754`）。

@@ -5,7 +5,7 @@
 - **Issue 是需求阶段与执行阶段的分界线。** 无论谁建单，执行都从同一张 Issue 开始。界面里的 Task 或「任务」指这张单，不另建业务对象或状态机。
 - **Team 是任务管理与具体开发的分界线。** Server 决定哪张单可以领、能否交付。Team 里的 Lead 决定怎么做。
 
-下图是已确定的目标架构。[当前实现与差距](#当前实现与差距)单独列出可运行的程序和待完成的工作。当前只需按[运行手册](../../apps/README.md)在同一台机器启动 Server、Runner 和可选的 Intake。
+下图展示独立版拓扑。[当前实现与差距](#当前实现与差距)列出可运行的程序和待完成的工作。可按[运行手册](../../apps/README.md)单机部署，也可接入使用同一执行协议的远端 Runner。
 
 ## 目标架构
 
@@ -87,7 +87,7 @@ Codex ──▶│         │          │                                 │
 | Feishu Connector、Web Connector | 收发消息、图片和附件，核对渠道身份，把话题或页面与项目、Issue 关联 | 建单前接入 Intake，建单后把消息交给 Server。渠道不按关键词解释意图、批准操作或决定任务状态 |
 | `clickvibe-intake`（可选） | 独立部署。查阅项目代码，和人自然讨论，澄清范围、材料和验收，确认开工后按 [Issue Contract](../issue-contract.md) 建单 | 成功建单即结束本次 Intake。后续沟通、执行、评审和交付不依赖它的进程、模型或私有会话 |
 | GitHub 或 GitSocial | 保存项目的 Issue、原生评论、PR 和评审记录。Git 保存代码和分支 | 本地项目用 Git 和 GitSocial 即可，GitHub 项目沿用同一套领取和交付规则 |
-| `clickvibe-server` | 管理项目和配置，对接项目平台，发现 Issue，核对依赖和领取权。按会话关联和执行事实分发消息、回复状态和主动通知，核对交付、审批和合并，归档日志，提供可选留言板和 Web Console | 只返回允许该 Runner 领取的任务。分工、返工和送审由 Lead 决定 |
+| `clickvibe-server` | 管理项目和配置，对接项目平台，发现 Issue，核对依赖和领取权。按会话关联和执行事实分发消息、回复状态和主动通知，核对交付、审批和合并，归档日志，提供可选留言板和 Web Console | 所有 Runner 共享按项目规则准入的任务池。分工、返工和送审由 Lead 决定 |
 | `clickvibe-runner` | 按可用容量主动领活，托管临时 Team，提供模型命令和隔离的 Git 工作区，管理并发、热升级和资源释放 | 只保留执行所需的现场。更换 Runner 不会改变 Issue 的业务状态 |
 | Team | 一次有效领取组建一个 Team。Lead 对接人，组织 Worker 开发、自测和 Reviewer 独立评审，交回成果 | 一次只做一张 Issue。交回后可以解散，后续 PR、批准和合并由 Server 跟进 |
 
@@ -195,7 +195,9 @@ Team 领取并确认启动 ───┼─▶ Server 按事实生成通知 ─�
 
 **什么时候来领由 Runner 决定，返回哪一张由 Server 决定，怎么做由 Lead 决定。**
 
-Runner 有空位时请求一张单。Server 在项目范围内检查准入条件、依赖、人工决定和现有领取权，返回一张可执行 Issue 及本次领取权。无单时 Runner 稍后再来。同一张单同一时刻只能有一份有效领取权，同一项目的不同单可以并行。
+Runner 有空位时请求一张单。Server 在项目范围内检查准入条件、依赖、人工决定和现有领取权，返回一张可执行 Issue 及本次领取权。无单时 Runner 稍后再来。同一张单同一时刻只能有一份有效领取权，同一项目的不同单可以并行。Server 优先发可领的普通工单。普通工单耗尽或被依赖阻塞时，Server 可重新派发租约已过期的工单。
+
+同机与跨机 Runner 都主动通过 HTTP 连接 Server，并共享配置的项目池。Runner 从 Git Smart HTTP 拉取基线和已有候选，在自己的 `runtime` 下维护 bare 缓存与 Team 工作区。普通交付与无模型队列重验均通过增量 Git bundle 上传新对象，由 Server 验证候选后写项目引用。结构化事件、共享产物、大日志原件及诊断也经 HTTP 汇总。端点和网络拓扑见[统一跨机 Runner 架构](remote-runners.zh-CN.md)。
 
 | 配置 | 含义 |
 |---|---|
@@ -238,7 +240,7 @@ Runner 有空位时请求一张单。Server 在项目范围内检查准入条件
 | 需要回答的问题 | 权威来源 | Team 结束后 |
 |---|---|---|
 | 要做什么，人后来改了什么决定 | 项目 Issue、评论和经核对的人工决定 | 保留追加要求、暂停、取消、部分交付和剩余事项。新 Team 按最新决定执行 |
-| 现在谁有权交回成果 | Server 保存的领取权和截止时间 | 交回、过期或撤销后，原 Team 不再有交付权 |
+| 现在谁有权交回成果 | Server 保存的领取权和截止时间 | 自然过期后须先续回才能交付。接手、交回或撤销终结该领取权 |
 | 代码做到哪里，是否已合入 | Git 的任务分支、提交和目标分支 | 核实已有提交，能复用的继续用，已合入的只核对剩余步骤 |
 | 哪一份成果通过了哪些检查和批准 | PR、独立评审、证据、授权和待核对的交付记录 | 逐项核对需求、候选与目标分支，不能复用失效结论 |
 | 建单前的讨论、附件、帖子和成员档案在哪里 | 讨论和附件由 Intake 或原渠道按权限保管，帖子和成员档案由 Server 管理 | 按原有权限访问。私聊历史和附件原件不自动进入 Issue 或发给全队 |
@@ -252,8 +254,8 @@ Runner 有空位时请求一张单。Server 在项目范围内检查准入条件
 |---|---|
 | 正常热升级 Runner | 只替换常驻领活进程。原 Team 保留工作区，继续续期、通信、开发和评审。新 Runner 先统计仍在运行的 Team，再按剩余容量领单 |
 | 正常热升级 Server | 保留服务地址、项目配置和数据目录。旧 Server 完成已接手的请求，收尾时继续处理续期。Team 等待新 Server 恢复监听，沿用同一次领取。旧版 Team 的限制见[升级步骤](../../apps/README.md#运行升级和恢复) |
-| Runner 离线 | 停止领新单。若活跃 Team 仍可向 Server 续期，它继续工作。无法续期时，原领取权失效后才可重领。Runner 再上线后按空闲容量主动领取 |
-| 暂停、取消或领取权失效 | 原 Team 停止执行。Server 拒绝过期成果，允许已识别的执行记录补归档。暂停需要明确恢复，取消不能因重启而复活 |
+| Runner 离线 | Server 按心跳显示失联。租约自然过期后可被接手。原 Team 唤醒时，若领取权仍保留且工单仍可执行，续期后继续原工作区 |
+| 暂停、取消或被其他 Runner 接手 | 原 Team 的业务写入收到 HTTP 409 并停止执行。Server 拒绝旧领取权的成果，允许已识别的执行记录补归档。暂停需要明确恢复，取消不能因重启而复活 |
 | 执行现场全丢 | 先核实旧执行者已不能写入。领取权过期后，Server 重新判断是否可领。新 Team 从 Issue 及评论、人工决定、Git、PR 和评审证据重建上下文。未保存的局部工作可以重做 |
 | 发布、合并、关单时响应丢失 | Server 先读回项目事实。已生效的动作不重复，明确未生效且仍有授权时才可补做。无法确认时保留问题，说明阶段和经脱敏的原因 |
 
@@ -263,31 +265,23 @@ Runner 有空位时请求一张单。Server 在项目范围内检查准入条件
 
 ## 当前实现与差距
 
-**当前独立版可以在同一台机器运行 `clickvibe-server`、`clickvibe-runner` 和可选的 `clickvibe-intake`。** 建单后不调用 Intake，Server 不运行模型。Worker 专指 Team 内负责实现的 Agent。
+**v1.22+ 的 `clickvibe-server` 与所有 `clickvibe-runner` 使用统一 HTTP 执行协议。** 建单后不调用 Intake，Server 不运行模型。Worker 专指 Team 内负责实现的 Agent。
 
 | 关注点 | 现在能做什么 | 还需改造什么 |
 |---|---|---|
 | Intake 与 Connector | [Server 入口](../../apps/cmd/clickvibe-server/main.go)装配 Web、飞书渠道接入（`internal/connector`）；可选进程 `clickvibe-intake`（`internal/intake`）提供 `POST /v1/discuss` 讨论服务，两端以独立于 Runner 令牌和控制台密码的 `CV_INTAKE_TOKEN` 相互认证。Intake 没有本地仓库，每轮经 `/api/v1/intake/` 由 Server 授权读取项目名称、开放工单、目标分支只读快照和私有附件。确认建单时按 `request_id` 幂等：同一请求重发只产生一张单，成功后由 Server 保存会话到 Issue 的绑定。配置细节（`intake.url`、`timeout`、`feishu`、连接状态文件等）见[运行手册](../../apps/README.md)。两端均可收发图片和文件 | 渠道仍随 Server 进程运行，不按渠道另起进程；Intake 按单机普通进程管理，停用或异常只关闭建单前讨论，已有工单的沟通和交付不受影响 |
 | 建单后接话 | [对话入口](../../apps/internal/connector/development.go)把原话写入 Issue 评论。正在工作的 Lead 通过[评论接口](../../apps/internal/server/comments.go)读取、回复和提问。没有活跃 Team 时，Server [按状态回复](../../apps/internal/protocol/item.go)，不调用模型。原始附件留在原会话 | 评论在轮次之间或等待期间读取。正在执行的模型调用不会被新消息中断 |
 | 通知与操作 | Server 在建单成功、Team 开始执行及交回后通知[原会话](../../apps/internal/connector/lead_notify.go)。Lead 工作区准备好后，Server 在有效领取权上记录首次启动，重启和日志重放不重复通知。飞书卡片和 Web 按钮提交操作 | 飞书需订阅卡片回调。Web 打开在途工单时通过 SSE 接收协作更新通知，断流后定时刷新。渠道送达不明时记录错误，不能据此重复执行工单操作 |
-| Web Console | [现有页面](../../apps/internal/connector/console.html)随 Server 提供，能选项目、看工单、读写评论、查 PR、操作审批、看留言板和导出日志。工单详情另有只读的协作与审查视图（`collaboration.js`）：按归档团队事件与工单决策记录展示该单的实际成员、成果归属、审查轮次、发现追踪、设计重置进展和交付事实，不从日志措辞或名字推断状态，读取失败显示未知。Team 续期时可附带执行快照，Server 只在有效租约的内存副本中保留它，供工单详情与运行态共同展示。单工单事件流只通知页面重读协作视图，不传输归档正文。「运行态」通过 `GET /api/status` 展示项目配置摘要、Runner 容量、活跃租约、合并队列与渠道状态，停用 Intake 和飞书后仍可查看 | 跨工单的成员状态及通信仍需补齐 |
-| Runner 与并发 | [Runner](../../apps/cmd/clickvibe-runner/main.go)主动领单，按容量启动同一可执行文件的[临时 Team 子进程](../../apps/internal/node/node.go)。子进程持有工作区、通信、文件锁和续期责任。支持同机多 Team、多 Worker 及常驻进程热升级 | 当前按同机运行设计，Server 和 Runner 依赖同一项目路径和 Git 对象。多机还需按 Runner 身份限制项目范围，解决跨机器取代码、交回 Git 成果和核实交付的问题 |
-| 项目与交付 | [Server](../../apps/internal/server/server.go)按项目轮转，一次返回一张单。按状态、标签和依赖准入。Local 串行写入 GitSocial 并读回，索引可重建。GitHub 使用 Git 与 `gh`。项目中的 `refs/clickvibe/decisions/*` 保存人工决定、候选和待核对的[交付操作](../../apps/internal/server/delivery.go) | 远程 Runner 无法直接使用 Server 的本地路径或引用。普通 Git 克隆不能保证带回所有项目记录。当前没有 GitLab 适配 |
-| 日志与可见范围 | Team 暂存未确认事件，Runner 可补送已退出 Team 的记录，[Server 去重归档](../../apps/internal/server/archive.go)。Web 用管理员凭据，飞书核对群、话题、发送者和审批人，Runner 使用执行令牌 | 当前按一个管理域运行。留言板覆盖同一实例的项目。机器彻底丢失时尚未送达的日志可能丢失。工作目录约定无法提供操作系统级隔离 |
+| Web Console | [现有页面](../../apps/internal/connector/console.html)随 Server 提供，能选项目、看工单、读写评论、查 PR、操作审批、看留言板和导出日志。工单详情另有只读的协作与审查视图（`collaboration.js`）：按归档团队事件与工单决策记录展示该单的实际成员、成果归属、审查轮次、发现追踪、设计重置进展和交付事实，不从日志措辞或名字推断状态，读取失败显示未知。Team 续期时可附带执行快照，Server 只在有效租约的内存副本中保留它，供工单详情与运行态共同展示。单工单事件流只通知页面重读协作视图，不传输归档正文。「运行态」通过 `GET /api/status` 展示项目配置摘要、Runner 名称、在线状态、容量及按 Runner 归属的活跃 Team、合并队列与渠道状态，停用 Intake 和飞书后仍可查看 | 跨工单的成员状态及通信仍需补齐 |
+| Runner 与并发 | [Runner](../../apps/cmd/clickvibe-runner/main.go)主动领单，按容量启动同一可执行文件的[临时 Team 子进程](../../apps/internal/node/node.go)。子进程持有工作区、通信、文件锁和续期责任。支持多台 Runner 随时加入共享任务池、每节点独立容量、租约过期接手和未被接手时续回 | 项目 `checks` 在领取它的 Runner 上执行，跨平台适配由项目负责 |
+| 项目与交付 | [Server](../../apps/internal/server/server.go)按项目轮转，一次返回一张单。按状态、标签和依赖准入。Local 串行写入 GitSocial 并读回，索引可重建。GitHub 使用 Git 与 `gh`。项目中的 `refs/clickvibe/decisions/*` 保存人工决定、候选和待核对的[交付操作](../../apps/internal/server/delivery.go) | Server 是项目仓唯一写者，提供 Git Smart HTTP 并验证 Runner 提交的增量 bundle。当前没有 GitLab 适配 |
+| 日志与可见范围 | Team 暂存未确认事件，Runner 可补送已退出 Team 的记录，[Server 去重归档](../../apps/internal/server/archive.go)。Server 还经 HTTP 接收大日志原件、共享产物和 Team/Runner 诊断。管理员可通过 `GET /api/logs` 和 `GET /api/diagnostics?runner_id=…` 查询 | 当前按一个管理域运行。留言板覆盖同一实例的项目。机器彻底丢失时尚未送达的日志可能丢失 |
 
 当前领取权有效期为 90 秒，Team 每 12 秒续期。Lead 在每轮开始时读取评论，等人或等待成员期间每 10 秒查看一次，收到新增或编辑过的用户评论后继续。Lead 自己的提问和助手的回复不会唤醒等待中的 Lead。这些时间是当前实现参数。
 
 当前模型用自然语言沟通。Codex 和 Claude Code 通过 MCP 调用工具，Pi 通过扩展调用工具。
 
 安装和切换见[独立版运行手册](../../apps/README.md)。[讨论服务](../../apps/internal/intake/README.md)和 [Team 工具](../../apps/internal/team/README.md)描述可用接口。旧版 [daemon](daemon.md)、[角色编排](actor-orchestration.md)和[热升级](hot-upgrade.md)仅供历史对照。
-
-## 实现建议
-
-以下是建议的改造顺序，不增加新的任务状态或调度服务。
-
-1. **分离 Intake。** 建单前的讨论与生成 Issue 已移入可选进程 `clickvibe-intake`，渠道收发和管理入口留在 Server 一侧（`internal/connector`）。停用或异常时只关闭建单前讨论，确认已有单的附件传递、沟通、审批和交付仍可用。
-2. **用当前事实补齐观察能力。** 从领取权、执行记录、项目交付和 Runner 实际容量展示当前情况。日志用来查经过，不作为判定谁能交付的依据。
-3. **最后验证跨机器交接。** 先解决两个问题。Server 如何验证 Runner 有权领取哪些项目，另一台机器如何取得目标分支和已有成果、交回可核实的 Git 提交。可先用 Ubuntu 常驻、Mac 间歇上线验证。继续使用主动领活、续期和过期重领，无需中心推送或额外排班。
 
 ## 验收重点
 
@@ -311,6 +305,6 @@ Runner 有空位时请求一张单。Server 在项目范围内检查准入条件
 | 按话题分发 | 在同一个 Connector 的不同话题发「怎么样了」。未绑单的走 Intake，活跃单由当前 Lead 回答，待领取、已暂停、待批准和已完成的单分别得到真实状态。无活跃 Team 时不调用模型、不产生领取、不执行操作 |
 | 主动通知 | 原话题收到建单结果。只领到单但启动失败时不报开工。成功启动后通知一次，升级不重发，未知机器名不虚构。执行结束区分待答、待批和已完成，其他话题收不到通知 |
 | Intake 不可用 | 未接入、掉线或超时时，建单前讨论明确提示服务不可用，不泄露内部地址或令牌。Web 直接建单入口已下线，建单需经「需求会话」讨论并在明确授权后完成；原飞书话题和 Web 工单仍能收发附件、联系当前 Lead 或获取状态。无 Team 时通过飞书卡片和 Web 操作入口核对授权，普通文字不恢复或批准。管理与观察保留 |
-| 多机运行（目标） | Runner 只能领获准的项目。Mac 离线不再领单，失去领取权后不能交付。其他有权的 Runner 可在重新领取后取回已有成果。两台机器不会同时持有同一张单的有效领取权 |
+| 多机运行 | 多台 Runner 从同一项目池领单，控制台显示各 Team 的归属。普通工单优先于过期接手；未被接手的 Team 恢复后续回原租约，被接手的旧 Team 收到 409。普通交付及合并队列重验均只经 HTTP 传送 Git 对象和证据 |
 
 已有测试覆盖[本地交付](../../apps/integration/local_test.go)、[跨入口评论](../../apps/integration/comments_test.go)、[进程替换](../../apps/internal/node/upgrade_test.go)和[返工与外部合入](../../apps/integration/rework_test.go)。跨入口测试使用真实 GitSocial、模拟飞书接口和模拟模型。

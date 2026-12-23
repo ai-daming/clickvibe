@@ -149,3 +149,17 @@ Ubuntu 标准安装根为 `~/.local/clickvibe/`，用户级服务为 `clickvibe-
 - **自动退避 vs. 立即暂停**：外部瞬时故障（HTTP 429/5xx、托管 CI 排队中、模型限流）进入持久化指数退避（30 秒起翻倍至 16 分钟，单条交付链最多 6 次 / 1 小时）并释放 Runner 名额；认证、权限、配置、计费等确定性错误立即暴露根因，不无限占位。
 - **外写回执未知时先读后写**：发布、评审、合入、关单等外部写入丢响应时，系统先以只读核实远端权威事实，绝不盲目重放；人工介入排障同样应先查项目事实再决定是否补做。
 - **无 CI 时分辨环境性测试失败**：在受限主机上复核候选时，可在 `$TMPDIR` 下用干净基线建临时 `git worktree`，对同一失败测试包各跑一遍并用 `sed 's/ ([0-9.]*s)//'` 剥离耗时后 diff 两份 `--- FAIL:` 清单——逐条一致即可准确归因为宿主环境问题，比单纯比较失败条数更可靠。
+
+## 8. 通过 SSH 隧道运行远端 Mac Runner
+
+在 Mac 上将本机回环端口转发到 Ubuntu Server。将 `ubuntu-ssh-host` 替换为实际 SSH 主机别名。
+
+```sh
+autossh -M 0 -N -o BatchMode=yes -o ServerAliveInterval=15 \
+  -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes \
+  -L 127.0.0.1:18787:127.0.0.1:8787 ubuntu-ssh-host
+```
+
+用设置了 `KeepAlive` 的 `launchd` 用户 LaunchAgent 前台托管 `autossh`，并使用可执行文件的绝对路径。把 Mac 的 Runner 配置中的 `server` 设为 `http://127.0.0.1:18787`，设置本地 `runtime` 与易识别的 `name`，给 Runner 进程注入共享的 `CV_SERVER_TOKEN`。如果 Runner 要随登录启动，用单独的 LaunchAgent 托管。完整配置见[迁移指南](migration-remote-runners.zh-CN.md)。
+
+Mac 失联时，先在 Mac 执行 `curl -fsS http://127.0.0.1:18787/healthz` 核对隧道，再从控制台或认证后的 `GET /api/status` 获取 Runner ID。用控制台凭据查询 `GET /api/diagnostics?runner_id=<id>` 查看近期 Runner 故障。单个 Team 的诊断通过 `GET /api/logs?project=<project>&issue=<issue>&kind=team_diagnostic` 查询。断线期间暂存的诊断在成功上传后可见。

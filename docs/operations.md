@@ -149,3 +149,17 @@ Standard Ubuntu installation root: `~/.local/clickvibe/` with user units `clickv
 - **Automatic backoff vs. immediate pause**: Transient external errors (HTTP 429/5xx, pending required CI, model rate limits) enter persisted exponential backoff (30s doubling up to 16m, max 6 retries / 1h per delivery chain) and release Runner capacity. Deterministic errors (auth, permission, invalid config, billing) surface immediately.
 - **Unknown external write outcomes**: Never blindly replay an external write (PR publish, review, merge, close) when the response is lost. ClickVibe persists the pending receipt and reconciles via read-only queries first; operators doing manual intervention should follow the same rule.
 - **Distinguishing environment failures from regressions**: When verifying a candidate without CI on a constrained host, create a clean baseline `git worktree` under `$TMPDIR`, run the failing package on both baseline and candidate, strip durations (`sed 's/ ([0-9.]*s)//'`), and diff the `--- FAIL:` sets. Matching failure sets reliably attribute failures to the host environment rather than relying on flaky failure counts.
+
+## 8. Run a Remote Mac Runner through an SSH Tunnel
+
+On the Mac, forward a loopback port to the Ubuntu Server. Replace `ubuntu-ssh-host` with an SSH host alias.
+
+```sh
+autossh -M 0 -N -o BatchMode=yes -o ServerAliveInterval=15 \
+  -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes \
+  -L 127.0.0.1:18787:127.0.0.1:8787 ubuntu-ssh-host
+```
+
+Run `autossh` in the foreground under a `launchd` user agent with `KeepAlive` and absolute executable paths. Configure the Mac Runner's `server` as `http://127.0.0.1:18787`, give it a local `runtime` and a recognizable `name`, and supply the shared `CV_SERVER_TOKEN` to the Runner process. Use a separate LaunchAgent for the Runner if it should start at login. See the [cutover guide](migration-remote-runners.md) for the full configuration.
+
+If the Mac goes offline, check `curl -fsS http://127.0.0.1:18787/healthz` from the Mac first. Then use the Console or authenticated `GET /api/status` to find its Runner ID. Query `GET /api/diagnostics?runner_id=<id>` with Console credentials for recent Runner failures. For a particular Team, query `GET /api/logs?project=<project>&issue=<issue>&kind=team_diagnostic`. A diagnostic buffered during a disconnect becomes visible after a successful upload.

@@ -2,7 +2,7 @@
 
 [统一架构](../docs/design/standalone.md) · [Issue 契约](../docs/issue-contract.md) · [团队命令协议](internal/team/README.md)
 
-当前版本在同一台 macOS 或 Linux 主机运行三个程序。`clickvibe-server` 内置 Web Console 和飞书接入，管理项目、授权和执行记录，不运行模型。可选的 `clickvibe-intake` 独立进程提供建单前的需求讨论。`clickvibe-runner` 主动领活并托管 Team，替换 Runner 主进程时，活跃 Team 可继续运行。Worker 指团队中负责写代码的 Agent。Server 和 Runner 需访问同一组本地路径。以下步骤不需要旧版服务、旧库、GitHub 账号或 GitLab。
+独立版支持在 macOS 或 Linux 上运行。`clickvibe-server` 内置 Web Console 和飞书接入，管理项目、授权和执行记录，不运行模型。可选的 `clickvibe-intake` 独立进程提供建单前的需求讨论。`clickvibe-runner` 主动领活并托管 Team，替换 Runner 主进程时，活跃 Team 可继续运行。Worker 指团队中负责写代码的 Agent。从 v1.22 起，同机和跨机 Runner 统一通过 HTTP 从 Server 领单、拉取 Git 对象、上传候选和归档执行记录。项目路径与 `data_dir` 由 Server 使用，每台 Runner 使用自己的 `runtime`。下文以本机回环部署为例，可用现有本地 Git 仓库开始。
 
 ## 跑一个本地项目
 
@@ -18,7 +18,7 @@ cp examples/intake.json intake.json
 
 1. 编辑 [server.json 示例](examples/server.json)。设置绝对路径 `data_dir` 和 `projects[].path`，把 `base` 设为项目的目标分支，讨论和开发都跟随它。`intake` 指向可选的讨论服务，填 `url` 和 `timeout`（Server 等待 Intake 一轮回复的秒数）；不需要讨论时删除整个 `intake` 块。升级旧配置时请删除 `intake.sources` 和 `intake.model`，把 `intake.feishu` 移到顶层 `feishu`（`feishu_socket` 不变）；连接状态改存 `data_dir/connector/connector-state.json`，旧数据不自动迁移。把 `checks` 改为该项目的测试命令参数数组。示例只检查最近一次提交的格式，不能证明业务正确。保持 `manual: true` 可在合入前由人确认。
 2. 编辑 [intake.json 示例](examples/intake.json)。`listen` 是 Intake 监听地址，需与 server.json 的 `intake.url` 一致；`server` 指回 Server 地址。`model` 是讨论使用的模型 CLI，每个参数独占数组一项；`model_timeout` 限制单次模型调用（秒，默认 90），应小于 `intake.timeout`。`transcribe` 是可选的语音转写后端命令行（数组每项一个参数）：配置后音频与录屏音轨的按段转写会作为有来源与覆盖的非可信材料进入讨论，与用户更正冲突时以更正为准；留空则保持无转写能力，语音内容以人工回听为准。只监听本机即可，无需对外开放端口。
-3. 编辑 [runner.json 示例](examples/runner.json)。设置绝对路径 `runtime`。Linux 需安装 bubblewrap（Ubuntu 使用 `sudo apt install bubblewrap`）并允许 Runner 用户运行 `/usr/bin/bwrap`，macOS 需有 `/usr/bin/sandbox-exec`。隔离不可用时执行失败。三个角色各自拥有可写的 Git 副本、临时目录和产物目录，主仓库与同伴副本只读。网络仍按项目授权使用。Codex 示例的 `--sandbox runner` 仅用于 Runner 配置，由 Runner 承担文件写隔离，不能直接用于 Codex CLI 或 Intake。原有 `read-only` 和 `workspace-write` 配置会继续叠加原生限制，不支持嵌套沙箱时需更新配置。在 `--sandbox runner` 配置下，Codex 会话自动改走 Codex App Server（`app-server --stdio`），支持运行中对活动轮的追加输入（turn/steer）；其他 Codex 配置或协议不可用时保持原有 `exec` 路径。也可以使用 Pi 或 Claude Code。每个参数独占数组一项。Agent 用自然语言沟通，派工、发信、读写留言板、交付和正式评审调用工具。自定义命令需要接入[团队工具](internal/team/README.md)。单纯打印文字或 JSON 无法请求操作。
+3. 编辑 [runner.json 示例](examples/runner.json)。设置绝对路径 `runtime`，将 `server` 指向 Server 地址。可选的 `name` 用于区分运行态中的 Runner，默认使用主机名。Linux 需安装 bubblewrap（Ubuntu 使用 `sudo apt install bubblewrap`）并允许 Runner 用户运行 `/usr/bin/bwrap`，macOS 需有 `/usr/bin/sandbox-exec`。隔离不可用时执行失败。三个角色各自拥有可写的 Git 副本、临时目录和产物目录，主仓库与同伴副本只读。网络仍按项目授权使用。Codex 示例的 `--sandbox runner` 仅用于 Runner 配置，由 Runner 承担文件写隔离，不能直接用于 Codex CLI 或 Intake。原有 `read-only` 和 `workspace-write` 配置会继续叠加原生限制，不支持嵌套沙箱时需更新配置。在 `--sandbox runner` 配置下，Codex 会话自动改走 Codex App Server（`app-server --stdio`），支持运行中对活动轮的追加输入（turn/steer）；其他 Codex 配置或协议不可用时保持原有 `exec` 路径。也可以使用 Pi 或 Claude Code。每个参数独占数组一项。Agent 用自然语言沟通，派工、发信、读写留言板、交付和正式评审调用工具。自定义命令需要接入[团队工具](internal/team/README.md)。单纯打印文字或 JSON 无法请求操作。
 4. Server 与 Runner 通过环境变量共享一个随机值 `CV_SERVER_TOKEN`；Server 与 Intake 共享另一个独立随机值 `CV_INTAKE_TOKEN`，它与 Runner 令牌、控制台密码互不相同，也不传给 Runner；只有 Server 需要 `CV_ADMIN_PASSWORD`。若上一个终端 `export` 过这些变量，本终端的子进程会继承旧值并传给错误的进程，因此示例先用 `unset` 清空再读入。每个值只传给需要的进程，进程均不要求把凭据写入 JSON。
 
 ```bash
@@ -54,6 +54,12 @@ Intake 只通过 Server HTTP 接口获取项目名称、开放工单、目标分
 
 在控制台打开「运行态」，或用控制台管理员凭据读取 `GET /api/status`。这里汇总在线 Runner 的容量、各项目有效租约的剩余秒数和待答情况、按顺序排列的合并队列及项目配置摘要。队列读取失败时该项目显示未知。查看总览不会触发领单、续期、队列推进或外部探测。
 
+### 接入远端 Runner
+
+各 Runner 共享 Server 配置的项目池与 `CV_SERVER_TOKEN`。远端 Mac 可通过 SSH 本地端口转发访问 Ubuntu Server，同机 Runner 可使用回环地址。Server 负责项目 Git 写入和归档。远端 Runner 的 Git 缓存位于 `<runtime>/repos/<sha256>.git`，项目检查在实际执行的 Runner 上运行。
+
+部署见[远端 Mac 运维说明](../docs/operations.zh-CN.md#8-通过-ssh-隧道运行远端-mac-runner)。从 v1.21 切换请按[迁移指南](../docs/migration-remote-runners.zh-CN.md)同时升级 Server 和所有 Runner。
+
 ### 查看存储与回收
 
 在控制台打开「存储与回收」，或用控制台管理员凭据读取只读的 `GET /api/storage`。页面汇总全局总占用、Server 安装目录和各 Runner 运行目录的明细，按最近 7 个日历日展示趋势，并列出回收事实（最近时间、实际释放、预计可回收、连续失败与原因）。
@@ -78,7 +84,7 @@ Team 约每 12 秒随续期上报一次快照。「运行态」和单工单协�
 
 三个进程向标准错误输出 JSON 日志。可按响应头 `X-Request-ID` 对应的 `req_id` 查找 Server 请求及外部调用，按 `session` 关联 Team 归档或同一轮需求讨论的 Server 和 Intake 记录。
 
-常驻 Runner 每 10 秒独立上报一次，活跃数取自最近一次领单轮询统计的 Team 锁。轮询间隔较长时，已退出的 Team 要到下次统计才会释放显示的名额。连续 35 秒没有新上报即标为失联。新节点首次上报时会移除超过 24 小时没有上报的旧节点记录。失联节点的容量不计入可用名额。原 Team 可能仍在续期，旧版 Runner 也可以继续领单，所以请单独看活跃租约。节点和渠道记录只保存在内存中，Server 重启后随新事件更新。Intake 显示最近一次讨论调用的结果，飞书长连接显示 SDK 报告的连接状态，Webhook 仅表示已配置。
+常驻 Runner 每 10 秒独立上报一次，活跃数取自最近一次领单轮询统计的 Team 锁。轮询间隔较长时，已退出的 Team 要到下次统计才会释放显示的名额。连续 35 秒没有新上报即标为失联。新节点首次上报时会移除超过 24 小时没有上报的旧节点记录。失联节点的容量不计入可用名额。原 Team 可能仍在续期，请同时核对活跃租约的归属。节点和渠道记录只保存在内存中，Server 重启后随新事件更新。Intake 显示最近一次讨论调用的结果，飞书长连接显示 SDK 报告的连接状态，Webhook 仅表示已配置。
 
 Server 和可选的 Intake 均可通过各自监听地址的 `GET /healthz` 检查进程存活。此接口无须登录，正常返回 HTTP 200 和 `ok`，不检查模型、项目平台或其他进程。
 
@@ -90,14 +96,6 @@ Ubuntu 标准安装目录为 `~/.local/clickvibe/`，服务名沿用 `clickvibe-
 2. 停写后逐项迁移仓库、业务状态、运行目录与发布文件。保留目标目录里代理的 `etc/clickvibe-proxy.yaml` 和 `state/proxy/`，勿整目录覆盖。更新 `data_dir`、`projects[].path`、`runtime`、模型命令及 systemd 中的绝对路径。
 3. 项目路径参与[接入标记](internal/server/enroll.go)的[哈希计算](internal/server/project.go)。核对项目与仓库身份后，将已有标记原样转存至新数据目录，以新路径计算文件名。名称为 `enrolled-` 加上 `name + "\x00" + path + "\x00" + repo` 的 UTF-8 字节的 SHA-256 小写十六进制值。缺省 `repo` 取空串。设置了 `required_label` 的项目跳过自动登记。遇到应有标记缺失或目标冲突时先查明原因，避免重新登记。
 4. 比对 Git 决策引用、租约、会话及附件。执行 `systemctl --user daemon-reload`，按依赖启动已配置的 Intake、Server，核对项目和鉴权后再启动 Runner。回退时保留切换后产生的数据。部署验证成功后，按 [`../docs/release-gc.md`](../docs/release-gc.md) 的接入示例，在释放 `switch.lock` 后调用 `python3 scripts/release-gc.py gc --verify-stage …`，由该命令自动回收不再引用的历史发布与预检现场。
-
-### 从早期独立版升级
-
-运行本目录构建的 `./dist/clickvibe-runner`。从较早的独立版切换时，按以下顺序操作。
-
-1. 保留原 `runtime`、项目路径、Server 地址、执行令牌和 `models.worker` 等配置。将独立版的 `daemon.json` 或更早的 `worker.json` 复制为 `runner.json`，也可通过 `-config` 指定原文件。
-2. 先停独立版原领活主进程，保留 Team 子进程。主锁已改为 `runner.lock`，旧主进程和新主进程不能同时领单。使用 systemd 时同步更新启动路径、配置和自启动服务（例如 `clickvibe-standalone-runner.service`），仅终止主进程。
-3. 启动 Runner，核对已有 Team 数、可用名额和日志。原 Team 继续用启动时的版本运行。旧版应用的 `clickvibe-daemon.service` 不参与此次切换。
 
 ## 讨论中收发图片和文件
 
@@ -166,11 +164,11 @@ pending 事件改由共享原子写入机制落盘：因 pending 长期保留的
 
 ## 运行、升级和恢复
 
-热升级保留同一次领取、同一个 Team 进程和它的工作区。构建好新程序，原子替换二进制文件。保持 Server 地址、令牌、`data_dir`、`runtime`、项目路径和交付规则不变。
+在执行协议兼容的版本之间，热升级保留同一次领取、同一个 Team 进程和它的工作区。构建好新程序，原子替换二进制文件。保持 Server 地址、令牌、`data_dir`、`runtime`、项目路径和交付规则不变。
 
 - **换 Runner**。只向常驻领活主进程发 `SIGTERM`，退出后启动新版本。原 Team 继续执行和续期，新 Runner 根据已占用的名额领活。systemd 使用 `KillMode=process`。前台单次执行的 `-once` 与常驻模式不同，它自己就是执行进程。
 - **换 Server**。向 Server 主进程发 `SIGTERM`，让它处理完正在执行的请求，期间仍可续期。旧进程退出后立即在原地址启动新版本。Team 在切换期间等待重连。systemd 使用 `KillMode=mixed`，`TimeoutStopSec` 给正在执行的交付留足时间（例如 `32min`），避免把 Git 和检查子进程一起终止。
-- **首次从旧版本升级**。仅替换 Runner 不会更新已经运行的 Team。最稳妥的做法是停领新单，保持 Server 在线，等旧 Team 自然交回，再核对领取记录和 `runtime/*.team` 锁。旧版在等待人工答复时已有断线重试，其他阶段可能因一次连接失败而退出，不能只看心跳判断能否切换。
+- **从 v1.21 切换到 v1.22+**。停止旧 Runner 领单，保持 Server 在线，等旧 Team 交回并退出后，按[迁移指南](../docs/migration-remote-runners.zh-CN.md)整体切换。
 - **验收**。切换后原 Team 仍持有同一份领取权，续期和日志连续，任务能继续沟通、评审和交回，开工通知不重复。服务不可用超过续期容限、撤权或变更项目交付规则仍会中止原执行。
 
 ### 备份、独立恢复与释放后新快照
@@ -190,7 +188,7 @@ pending 事件改由共享原子写入机制落盘：因 pending 长期保留的
 - **外写回执未知时只读核实**。发布、评审、合并、关单的写入已发出但结果丢失时，回执标记保留，系统按退避计划只读回查，绝不盲目重放外写；回查读取失败同样按退避等待，读到写入已落地才继续交付链。一次空读不能证明未落地：或带边界原因暂停交人工（如发布回执查无 PR、关单后工单仍开放），或按退避继续只读核对直到窗口耗尽。等待原因本身绝不是“写入未发生”的证明：可重试的预写证明只来自写入前失败的类型标记，并在重发写入前持久清除，重试中断后零重复写入。
 - **托管 CI 失败的修复闭环**。托管 CI 失败时向 Lead 返回绑定当前候选提交的结构化失败作业列表与脱敏后的尾部原因；诊断读取失败或指向其他候选时保留门禁已判定的失败作业与脱敏原因，不阻断退回，作业名逐条脱敏、有界去重。CI 修复按独立轮次计数（上限 3 轮，不消耗审查轮次、不计入合并队列连续失败，确认合入或人工决定才清零），达到上限暂停交人工，由恢复入口或人工决定继续。
 - 飞书先持久化已接收消息，再返回成功。只恢复同一应用、同一项目、仍有权限且尚未开始处理的消息。已开始处理的请求突然中断时先查工单，确认结果后再决定是否重发，详情见 [Intake 说明](internal/intake/README.md)。
-- 使用相同的 `data_dir` 重启 Server。丢失执行现场后，存活的领取权过期才可重新派发。已交回的分支、Issue 及评论、PR、评审与人工决定会被重新检查，未交回的工作可能重做。暂时没送达的日志在运行目录排队，重启会补送。大日志原件、审查对象和共享产物通过带租约的 `PUT /api/v1/exec/artifact` 发布，按摘要读取。每个文件上限 256 MiB，单次传输上限 60 秒。Team 的托底诊断随工单日志归档，可按 `team_diagnostic` 筛选。Runner 故障从控制台认证后的 `GET /api/diagnostics?runner_id=…` 查询，每台保留最近 100 条。上传失败会排队补送。Team 本机的 `runtime/*/team.log` 仍保留轮转历史以供故障恢复。每份写满 50 MiB 自动轮转：当前日志压缩为 `team.log.1.gz`，最多保留 7 份压缩历史，更早的自动淘汰；轮转前后输入逐行连续，不丢诊断。轮转先把日志压缩成同目录唯一临时文件、成功后才安装并删除原文件，中断或压缩失败时保留全部现有对象、继续向原文件追加（不阻塞交付与续期），日志再增长一个上限后自动重试；每次轮转（含延后与退避）都会通过同一 obs 边界把含阶段、时间与实际回收量的脱敏单行记录写进当前可用的 team.log 本身（不递归、不写标准错误——团队子进程并不继承可读的 stderr），运维在日志文件里即可定位。轮转按文件容量触发，最多保留 7 份压缩历史（按容量而非天数计，7 份不等于 7 天），更早的自动淘汰。轮转路径上的符号链接、硬链接、特殊文件及缺少本程序 gzip 来源标记的同名对象（任意来历不明的 `team.log.N.gz`）绝不被移动、覆盖或写入，遇此类对象轮转延后并告警，打开日志一律 `O_NOFOLLOW`。仍在写入的热升级旧 Team 持有原文件描述符不受影响，退出且待送事件清空后随过期运行目录（含压缩历史）一并回收。目录名含领取密钥，排障时不要分享完整路径。
+- 使用相同的 `data_dir` 重启 Server。自然到期的领取权仍会保留。原 Team 仍在且工单未被接手、仍可执行时，可以通过续期恢复；空闲 Runner 优先处理普通待领工单，其次接手过期工单。已交回的分支、Issue 及评论、PR、评审与人工决定会被重新检查，未交回的工作可能重做。暂时没送达的日志在运行目录排队，重启会补送。大日志原件、审查对象和共享产物通过带租约的 `PUT /api/v1/exec/artifact` 发布，按摘要读取。每个文件上限 256 MiB，单次传输上限 60 秒。Team 的托底诊断随工单日志归档，可按 `team_diagnostic` 筛选。Runner 故障从控制台认证后的 `GET /api/diagnostics?runner_id=…` 查询，每台保留最近 100 条。上传失败会排队补送。Team 本机的 `runtime/*/team.log` 仍保留轮转历史以供故障恢复。每份写满 50 MiB 自动轮转：当前日志压缩为 `team.log.1.gz`，最多保留 7 份压缩历史，更早的自动淘汰；轮转前后输入逐行连续，不丢诊断。轮转先把日志压缩成同目录唯一临时文件、成功后才安装并删除原文件，中断或压缩失败时保留全部现有对象、继续向原文件追加（不阻塞交付与续期），日志再增长一个上限后自动重试；每次轮转（含延后与退避）都会通过同一 obs 边界把含阶段、时间与实际回收量的脱敏单行记录写进当前可用的 team.log 本身（不递归、不写标准错误——团队子进程并不继承可读的 stderr），运维在日志文件里即可定位。轮转按文件容量触发，最多保留 7 份压缩历史（按容量而非天数计，7 份不等于 7 天），更早的自动淘汰。轮转路径上的符号链接、硬链接、特殊文件及缺少本程序 gzip 来源标记的同名对象（任意来历不明的 `team.log.N.gz`）绝不被移动、覆盖或写入，遇此类对象轮转延后并告警，打开日志一律 `O_NOFOLLOW`。仍在写入的热升级旧 Team 持有原文件描述符不受影响，退出且待送事件清空后随过期运行目录（含压缩历史）一并回收。目录名含领取密钥，排障时不要分享完整路径。
 - GitSocial 在项目仓库中写入 Issue 与 PR。Git 下的 `refs/clickvibe/decisions/*` 保存少量控制决定和待核实操作。GitSocial 的 SQLite 索引位于 Server 侧，可以重建。迁机时保存整个项目仓库（含本地引用）和 Server 数据目录。普通 clone 不保证包含这些引用。每个仓库只启用一个 Server 写入者。遇到不确定写入先查项目事实，恢复操作不会盲目重发。
 - 旧版和独立版可分项目试运行。切换前先核实进行中的单、停止原项目的写入者。回退时停止新领取、等团队交回再停止 Server，核实项目上的分支和记录后恢复旧入口。无自动迁移、覆盖或删除旧数据。
 
