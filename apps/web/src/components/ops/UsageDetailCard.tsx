@@ -5,10 +5,10 @@ import {
   basisText,
   costAmountText,
   dateText,
+  detailLocatorRangeText,
   dimText,
   factState,
   isFallbackSwitch,
-  isIntakePrivateDetail,
   originalCitationText,
   rawUsageText,
   recordLocatorText,
@@ -38,8 +38,12 @@ export default function UsageDetailCard({
 }: UsageDetailCardProps) {
   const f = detail.fact
   const state = factState(f)
-  const isTeam = (detail.record_channel ?? '') === 'team'
-  const isPrivate = isIntakePrivateDetail(detail)
+  const recordChannel = (detail.record_channel ?? '').trim()
+  const isTeam = recordChannel === 'team'
+  // Any recorded non-team archive channel is handed to the private archive
+  // view, which explains channel rules and missing locator fields without
+  // ever borrowing the currently selected project.
+  const isPrivate = !isTeam && recordChannel !== ''
   const logLocate = teamRecordLogLocate(detail)
   const raw = rawUsageText(f.raw_usage)
   const switchFacts = isFallbackSwitch(f)
@@ -54,7 +58,7 @@ export default function UsageDetailCard({
 
   return (
     <li
-      className="rounded-lg bg-surfaceRaised p-3 ring-1 ring-line"
+      className="min-w-0 rounded-lg bg-surfaceRaised p-3 ring-1 ring-line"
       data-testid="usage-detail"
     >
       <div className="flex flex-wrap items-center gap-2 text-xs text-inkMuted">
@@ -203,6 +207,10 @@ export default function UsageDetailCard({
           recordEventId={detail.record_event_id}
           recordDigest={detail.record_digest}
           recordRel={detail.record_rel}
+          recordChannel={detail.record_channel}
+          recordConversation={detail.record_conversation}
+          recordKey={detail.record_key}
+          recordKind={detail.record_kind}
           factFile={f.file}
           factLine={f.line}
         />
@@ -223,7 +231,8 @@ export default function UsageDetailCard({
       )}
       {!isTeam && !isPrivate && (
         <p className="mt-2 text-xs text-inkMuted" data-testid="usage-original-missing-basis">
-          原件定位依据缺失：该记录未提供可核验的归档范围。
+          原件定位依据缺失：该记录未提供可核验的归档范围。可定位范围：
+          {detailLocatorRangeText(detail)}。
         </p>
       )}
     </li>
