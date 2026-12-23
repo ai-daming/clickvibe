@@ -1,5 +1,5 @@
 //go:build !darwin
 
-package team
+package sandboxtest
 
 func nestedSandboxDenied() bool { return false }

@@ -19,15 +19,12 @@ import (
 )
 
 type fixture struct {
+	mu         sync.Mutex
 	comments   map[string][]p.Comment
 	commentErr error
-	// mu serializes the mutable state two independent afterMerge paths
-	// touch concurrently (issue slice, closes counter); the Act boundaries
-	// the tests exercise stay unguarded.
-	mu     sync.Mutex
-	issues []p.Issue
-	base   string
-	pr     p.PR
+	issues     []p.Issue
+	base       string
+	pr         p.PR
 	// prOwner names the issue whose Publish produced f.pr, and prs keeps
 	// every issue's published PR: a host lookup is keyed by the issue, so
 	// one issue's PR can never leak into another's merge checks when two
@@ -55,7 +52,11 @@ type fixture struct {
 	commentEntered chan struct{}
 }
 
-func (f *fixture) List(context.Context) ([]p.Issue, error) { return f.issues, nil }
+func (f *fixture) List(context.Context) ([]p.Issue, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]p.Issue(nil), f.issues...), nil
+}
 func (f *fixture) Get(_ context.Context, id string) (p.Issue, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -76,6 +77,8 @@ func (f *fixture) Get(_ context.Context, id string) (p.Issue, error) {
 	return p.Issue{}, errors.New("missing")
 }
 func (f *fixture) Create(_ context.Context, t, b, k string) (p.Issue, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	i := p.Issue{ID: k, Title: t, Body: b}
 	f.issues = append(f.issues, i)
 	return i, nil
@@ -84,6 +87,8 @@ func (f *fixture) Create(_ context.Context, t, b, k string) (p.Issue, error) {
 // FindCreate mirrors the backend marker lookup: an issue created for the
 // request ID counts as found.
 func (f *fixture) FindCreate(_ context.Context, requestID string) (p.Issue, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for _, i := range f.issues {
 		if i.ID == requestID {
 			return i, true, nil
@@ -91,8 +96,14 @@ func (f *fixture) FindCreate(_ context.Context, requestID string) (p.Issue, bool
 	}
 	return p.Issue{}, false, nil
 }
-func (f *fixture) Base(context.Context) (string, error) { return f.base, nil }
+func (f *fixture) Base(context.Context) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.base, nil
+}
 func (f *fixture) Lookup(_ context.Context, id string, _ string) (p.PR, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.failLookupOnceMerged && f.pr.Merged {
 		f.failLookupOnceMerged = false
 		return p.PR{}, errors.New("lookup lost")
@@ -113,6 +124,8 @@ func (f *fixture) Lookup(_ context.Context, id string, _ string) (p.PR, error) {
 	return f.pr, nil
 }
 func (f *fixture) Publish(_ context.Context, i p.Issue, b, h, a, s string) (p.PR, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.publishedIssue = i
 	f.pr = p.PR{ID: "pr", Head: h, Base: a, Branch: b}
 	f.prOwner = i.ID
@@ -122,8 +135,15 @@ func (f *fixture) Publish(_ context.Context, i p.Issue, b, h, a, s string) (p.PR
 	f.prs[i.ID] = f.pr
 	return f.prs[i.ID], nil
 }
-func (f *fixture) RecordReview(context.Context, p.PR, p.Review) error { f.records++; return nil }
+func (f *fixture) RecordReview(context.Context, p.PR, p.Review) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.records++
+	return nil
+}
 func (f *fixture) Merge(_ context.Context, x p.PR) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.merges++
 	if f.failMerge {
 		return errors.New("merge unknown")
