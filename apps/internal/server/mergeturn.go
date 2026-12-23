@@ -249,7 +249,7 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expired
 		d.Detail = "Prior PR is closed. Verify external delivery before continuing."
 		return p.Job{}, d.save(ctx, pr, fresh.ID)
 	}
-	if old.ID != "" && old.Head != slot.PriorPR.Head && old.Head != slot.Head {
+	if old.ID != "" && old.Head != slot.PriorPR.Head && (slot.Dispatched || old.Head != slot.Head) {
 		return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, "候选 PR 在队列等待期间被外部改动（head 已变化），退回独立处理。")
 	}
 	if tip != slot.Head {
@@ -302,6 +302,7 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expired
 	}
 	previous := *slot
 	d.Lane.Stage, d.Lane.Claim = laneVerify, job.Claim
+	d.Lane.PriorPR, d.Lane.Dispatched = old, true
 	if err := d.save(ctx, pr, head.id); err != nil {
 		return p.Job{}, err
 	}
@@ -583,12 +584,9 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 	if len(pr.Checks) > 0 && strings.TrimSpace(r.Evidence) == "" {
 		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "队列重验缺少必跑检查证据，退回独立处理。"), s.release(ctx, key, fresh, &d))
 	}
-	// The PR the dispatch saw is the write's precondition: the read below
-	// is repeated right before the compare-and-swap and the publish, so a
-	// PR established, replaced, merged or closed externally while the job
-	// ran is never published over. The dispatch-time truth travels in the
-	// job's PriorPR, which covers a standing local PR and a remote branch PR
-	// alike.
+	// The dispatch snapshot is the write's precondition. An unpublished
+	// rework can be ahead of the remote PR, so only the observed PR head
+	// can establish that it stood still while checks ran.
 	actual, err := h.Lookup(ctx, i.ID, slot.Branch)
 	if err != nil {
 		if p.IsTransient(err) {
@@ -596,12 +594,12 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 		}
 		return err
 	}
-	if prior := j.PriorPR; prior.ID == "" {
-		if actual.ID != "" {
-			return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "候选 PR 在重验期间被外部建立，退回独立核对。"), s.release(ctx, key, fresh, &d))
+	if queuePRChanged(actual, j.PriorPR) {
+		reason := "候选 PR 在重验期间被外部改动，退回独立核对。"
+		if j.PriorPR.ID == "" && actual.ID != "" {
+			reason = "候选 PR 在重验期间被外部建立，退回独立核对。"
 		}
-	} else if actual.ID != prior.ID || actual.Merged || actual.Closed || actual.Head != slot.Head {
-		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "候选 PR 在重验期间被外部改动，退回独立核对。"), s.release(ctx, key, fresh, &d))
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, reason), s.release(ctx, key, fresh, &d))
 	}
 	// A late comment must never be silently overwritten: a candidate that
 	// never saw it returns to the Lead with its facts kept. The parked
@@ -663,6 +661,7 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 		Issue:  i.ID,
 		Policy: slot.Policy, Review: slot.Review,
 		PR:       p.PR{Branch: slot.Branch, Head: r.Head, Base: base},
+		PriorPR:  &j.PriorPR,
 		Evidence: r.Evidence, Spec: spec, Summary: slot.Summary,
 		Pending: "publish", Authorized: !judgment.NeedsApproval, Manual: judgment.NeedsApproval || judgment.Inherited != nil,
 		Approval: judgment.Inherited, ApprovalReason: judgment.Reason,
@@ -703,4 +702,9 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 	// and none is missed. The dispatch is a resumed round: its comments are
 	// re-judged before the merge.
 	return s.publishCandidate(ctx, pr, fresh, i, &d, true)
+}
+
+func queuePRChanged(actual, prior p.PR) bool {
+	return actual.ID != prior.ID || actual.Merged || actual.Closed ||
+		(prior.ID != "" && actual.Head != prior.Head)
 }

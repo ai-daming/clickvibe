@@ -142,6 +142,6 @@ it('switches the visible list to the new project and identifies the opened issue
   expect(await screen.findByTestId('ops-item-alpha-42')).toBeVisible()
   await user.selectOptions(screen.getByLabelText('选择项目'), 'beta')
   await user.click(await screen.findByTestId('ops-item-beta-42'))
-  expect(await screen.findByRole('heading', { name: 'beta 的任务' })).toBeVisible()
+  expect(await screen.findByRole('heading', { name: '#42 beta 的任务' })).toBeVisible()
   expect(screen.queryByText(/alpha 的任务/)).toBeNull()
 })
