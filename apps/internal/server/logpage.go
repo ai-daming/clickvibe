@@ -55,6 +55,8 @@ func logQueryFingerprint(lq logQuery) string {
 		Since, Until                                  string
 		Call, Provider, Model, Result                 string
 		PR, Candidate, Commit                         string
+		To, Digest, MessageID                         string
+		Delegation                                    int
 		TextHash                                      string
 		TextSet                                       bool
 	}{
@@ -62,6 +64,7 @@ func logQueryFingerprint(lq logQuery) string {
 		Kind: lq.Kind, Agent: lq.Agent, Session: lq.Session,
 		Call: lq.Call, Provider: lq.Provider, Model: lq.Model, Result: lq.Result,
 		PR: lq.PR, Candidate: lq.Candidate, Commit: lq.Commit,
+		To: lq.To, Digest: lq.Digest, MessageID: lq.MessageID, Delegation: lq.Delegation,
 		TextSet: lq.Text != "",
 	}
 	if lq.Text != "" {
