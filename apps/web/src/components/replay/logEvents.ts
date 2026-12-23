@@ -42,6 +42,7 @@ export interface ReplayLogEvent {
   issue?: string
   session?: string
   delegation?: number
+  worker_source?: { session: string; member: string }
   commits?: string[]
   candidate?: string
   review_round?: number
@@ -177,6 +178,11 @@ function parseLogEvent(v: unknown): ReplayLogEvent | null {
     member: parseMember(v.member),
     audit: parseAudit(v.audit),
     attachments: parseAttachments(v.attachments),
+  }
+  if (isRecord(v.worker_source)) {
+    const session = optStr(v.worker_source.session)
+    const member = optStr(v.worker_source.member)
+    if (session && member) ev.worker_source = { session, member }
   }
   return ev
 }
