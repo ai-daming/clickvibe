@@ -29,6 +29,7 @@ func approvalToRecord(pr p.Project, base, head string) (decision, p.Action) {
 }
 
 func TestHumanApprovalReuseProtectedDiff(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	pr := p.Project{Name: "demo", Path: testRepo(t), Base: "main", ProtectedPaths: []string{"protected.txt", "also.txt"}}
 	base := approvalCommit(t, pr, seed.base, "base", map[string]string{"protected.txt": "before"})
@@ -126,6 +127,7 @@ func TestHumanApprovalReuseProtectedDiff(t *testing.T) {
 }
 
 func TestHumanApprovalReuseRejectsUnverifiableReceipts(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	pr := p.Project{Name: "demo", Path: testRepo(t), Base: "main", ProtectedPaths: []string{"protected.txt"}}
 	head := approvalCommit(t, pr, seed.base, "change", map[string]string{"protected.txt": "protected"})
@@ -159,6 +161,7 @@ func TestHumanApprovalReuseRejectsUnverifiableReceipts(t *testing.T) {
 }
 
 func TestHumanApprovalReuseWholeGateRequiresVerifiedQueueSynthesis(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	for _, pr := range []p.Project{{Manual: true}, {ProtectedBranches: []string{"main"}}} {
 		pr.Name, pr.Path, pr.Base = "demo", testRepo(t), "main"
@@ -186,6 +189,7 @@ func TestHumanApprovalReuseWholeGateRequiresVerifiedQueueSynthesis(t *testing.T)
 }
 
 func TestHumanApprovalReuseUsesCompleteGitDelta(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	pr := p.Project{Name: "demo", Path: testRepo(t), Base: "main", ProtectedPaths: []string{"dependency", "protected.txt"}}
 	candidateFile(t, pr, "protected.txt", "protected")

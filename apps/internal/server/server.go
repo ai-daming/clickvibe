@@ -128,12 +128,15 @@ type Server struct {
 	logIndexDB        *sql.DB
 	logIndexStmts     *logIndexWriter
 	logSegmentDecodes atomic.Int64
-	notifyMu          sync.Mutex
-	notify            []notifySink
-	finishMu          sync.Mutex
-	finishPending     map[string]bool
-	runnersMu         sync.Mutex
-	runners           map[string]runnerRecord // observation only, never consulted by scheduling
+	// segMaxOriginal is this server's segment roll bound; the default is
+	// segMaxOriginalDef and a test may shrink its own server's bound.
+	segMaxOriginal int64
+	notifyMu       sync.Mutex
+	notify         []notifySink
+	finishMu       sync.Mutex
+	finishPending  map[string]bool
+	runnersMu      sync.Mutex
+	runners        map[string]runnerRecord // observation only, never consulted by scheduling
 
 	// Storage & reclaim observation (#597): memory view plus a bounded
 	// persisted trend. Ingest writes; the GET path never does.
@@ -200,7 +203,7 @@ type Server struct {
 }
 
 func New(root string, projects []p.Project, hosts map[string]p.Host, board bool) (*Server, error) {
-	s := &Server{waits: map[string]waitNote{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}, runners: map[string]runnerRecord{}, subs: map[[2]string][]*eventStream{}}
+	s := &Server{waits: map[string]waitNote{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}, runners: map[string]runnerRecord{}, subs: map[[2]string][]*eventStream{}, segMaxOriginal: segMaxOriginalDef}
 	// #644: register for the on-demand segment retrieval hook so readers
 	// can fetch an offloaded copy by original identity.
 	tierServers.Store(filepath.Clean(root), s)
