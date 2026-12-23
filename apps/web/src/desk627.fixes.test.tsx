@@ -33,9 +33,10 @@ function stubWorkspace(
 ) {
   const convs = [conversation]
   return vi.fn(async (path: string, init?: RequestInit) => {
+    if (path.endsWith('/api/status')) return jsonResponse({ projects: [] })
     if (path.endsWith('/api/projects')) return jsonResponse(projectsResponse())
     if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: convs })
-    if (path.endsWith('/api/items')) return jsonResponse({ items })
+    if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items })
     if (path.includes(conversation.id)) return jsonResponse(conversation)
     if (path.startsWith('/api/issues/discussion')) return jsonResponse(conversation)
     if (path.startsWith('/api/logs/collaboration')) {
@@ -145,7 +146,7 @@ describe('#730/#729 approve scoping and conflicts', () => {
     const fetchMock = vi.fn(async (path: string) => {
       if (path.endsWith('/api/projects')) return jsonResponse(projectsResponse())
       if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [convA, convB] })
-      if (path.endsWith('/api/items')) return jsonResponse({ items: [a, b] })
+      if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [a, b] })
       if (path.includes('/api/conversations/ca')) return jsonResponse(convA)
       if (path.includes('/api/conversations/cb')) return jsonResponse(convB)
       if (path.startsWith('/api/issues/discussion?project=demo&issue=42')) return jsonResponse(convA)
@@ -191,7 +192,7 @@ describe('#730/#729 approve scoping and conflicts', () => {
       vi.fn(async (path: string, init?: RequestInit) => {
         if (path.endsWith('/api/projects')) return jsonResponse(projectsResponse())
         if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [convA, convB] })
-        if (path.endsWith('/api/items')) return jsonResponse({ items: [a, b] })
+        if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [a, b] })
         if (path.includes('/api/conversations/ca')) return jsonResponse(convA)
         if (path.includes('/api/conversations/cb')) return jsonResponse(convB)
         if (path.startsWith('/api/issues/discussion?project=demo&issue=42')) return jsonResponse(convA)
@@ -361,12 +362,12 @@ describe('#730/#729 approve scoping and conflicts', () => {
     let failReads = false
     const conv = makeConv({ id: 'c1', issue_id: '42' })
     const fetchMock = vi.fn(async (path: string) => {
-      if (failReads && (path.includes('/api/conversations/c1') || path.endsWith('/api/items') || path.endsWith('/api/conversations'))) {
+      if (failReads && (path.includes('/api/conversations/c1') || path.endsWith('/api/items?project=demo') || path.endsWith('/api/conversations'))) {
         throw new TypeError('Failed to fetch')
       }
       if (path.endsWith('/api/projects')) return jsonResponse(projectsResponse())
       if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [conv] })
-      if (path.endsWith('/api/items')) return jsonResponse({ items: [item] })
+      if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [item] })
       if (path.includes('/api/conversations/c1')) return jsonResponse(conv)
       if (path.startsWith('/api/issues/discussion')) return jsonResponse(conv)
       if (path.startsWith('/api/logs/collaboration')) return jsonResponse(collaborationResponse())

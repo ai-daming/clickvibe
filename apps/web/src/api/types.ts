@@ -185,6 +185,7 @@ export interface ConvView {
 }
 
 export interface ProjectsResponse {
+  version?: string
   projects: string[]
   model_enabled: boolean
   round_timeout_ms?: number

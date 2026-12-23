@@ -32,7 +32,7 @@ function setup(entry: 'bound' | 'direct') {
   let read = discussion
   vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
     if (path === '/api/projects') return jsonResponse(projectsResponse())
-    if (path === '/api/items') return jsonResponse({ items: [first, second] })
+    if (path === '/api/items?project=demo' || path === '/api/items') return jsonResponse({ items: [first, second] })
     if (path === '/api/conversations') return jsonResponse({ conversations: entry === 'bound' ? [bound, other] : [other] })
     if (path === '/api/conversations/c1') return jsonResponse(bound)
     if (path === '/api/conversations/c2') return jsonResponse(other)
@@ -60,7 +60,7 @@ async function open(entry: 'bound' | 'direct') {
   if (entry === 'bound') {
     fireEvent.click(screen.getByRole('button', { name: /#42 登录页记住我/ }))
   } else {
-    fireEvent.click(screen.getByRole('tab', { name: '运维与观察' }))
+    fireEvent.click(screen.getByRole('tab', { name: '系统中心' }))
     await advance(0)
     fireEvent.click(screen.getByTestId('ops-item-demo-42'))
   }

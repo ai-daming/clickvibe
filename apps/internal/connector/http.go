@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/buildinfo"
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/intake"
 	"github.com/ai-daming/clickvibe/apps/internal/obs"
@@ -324,6 +325,7 @@ func (h *Handler) roundTimeout() time.Duration {
 func (h *Handler) projects(w http.ResponseWriter, r *http.Request, _ string) {
 	writeJSON(w, 200, map[string]any{
 		"projects":         h.eng.desk.Projects(),
+		"version":          buildinfo.Version,
 		"model_enabled":    h.eng.cfg.Intake.URL != "",
 		"round_timeout_ms": h.roundTimeout().Milliseconds(),
 	})

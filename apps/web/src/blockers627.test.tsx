@@ -31,15 +31,9 @@ describe('F1: running + question_id reads as 等待你答复', () => {
       <ConversationList
         conversations={convs}
         itemOf={itemOf}
-        projects={['demo']}
-        projectFilter=""
-        onFilterChange={() => {}}
         selectedId={null}
         onSelect={() => {}}
-        onNew={() => {}}
         modelEnabled={true}
-        open={true}
-        onClose={() => {}}
       />,
     )
     const entries = screen.getAllByRole('listitem')
@@ -61,7 +55,7 @@ describe('F2: bound timeline shows the issue discussion', () => {
     return vi.fn(async (path: string) => {
       if (path.endsWith('/api/projects')) return jsonResponse(projectsResponse())
       if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [conv] })
-      if (path.endsWith('/api/items')) return jsonResponse({ items: [item] })
+      if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [item] })
       if (path.includes('/api/conversations/c1')) return jsonResponse(conv)
       if (path.startsWith('/api/issues/discussion')) {
         return typeof discussionBody === 'object' && discussionBody !== null && 'then' in (discussionBody as object)
@@ -105,7 +99,7 @@ describe('F2: bound timeline shows the issue discussion', () => {
     const fetchMock = vi.fn(async (path: string) => {
       if (path.endsWith('/api/projects')) return jsonResponse(projectsResponse())
       if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [conv, convB] })
-      if (path.endsWith('/api/items')) return jsonResponse({ items: [item, itemB] })
+      if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [item, itemB] })
       if (path.includes('/api/conversations/c1')) return jsonResponse(conv)
       if (path.includes('/api/conversations/b')) return jsonResponse(convB)
       if (path.startsWith('/api/issues/discussion?project=demo&issue=42')) return await slow

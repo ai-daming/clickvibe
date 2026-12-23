@@ -1,6 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { apiGet } from '../api/client'
-import type { ConvView, Item, ItemsResponse, Message, ProjectsResponse, TalkTurn } from '../api/types'
+import type { ConvView, Item, ItemsResponse, Message, TalkTurn } from '../api/types'
+import { GitBranch, Layers, PanelRight, X } from 'lucide-react'
+import {
+  ProjectNav,
+  ProjectPicker,
+  pages,
+  pending,
+  useProjectScope,
+  type ProjectPage as Page,
+  type ProjectScope,
+} from './ProjectNav'
+import ProjectPage from './ProjectPage'
 import { normalizeConvView } from '../lib/derive'
 import type { FocusIssue, OpsLocateTarget } from './ops/contracts'
 import Canvas from './Canvas'
@@ -22,6 +33,8 @@ import StartPage from './StartPage'
 // onFocusConsumed lets App clear the request.
 
 interface WorkspaceProps {
+  onNavigate?: () => void
+  active?: boolean
   focusIssue?: FocusIssue | null
   onFocusConsumed?: () => void
   /** Issue #646: forward the replay's cross-entry locates to the shell. */
@@ -32,20 +45,102 @@ function discussionConvId(project: string, issue: string): string {
   return `issue:${project}#${issue}`
 }
 
-function readDiscussion(project: string, issue: string) {
-  return apiGet<ConvView>(
+async function readDiscussion(project: string, issue: string) {
+  const data = await apiGet<ConvView>(
     `/api/issues/discussion?project=${encodeURIComponent(project)}&issue=${encodeURIComponent(issue)}`,
   )
+  if (
+    (data.project && data.project !== project) ||
+    (data.issue_id && data.issue_id !== issue) ||
+    (data.item && (data.item.project !== project || data.item.issue.id !== issue))
+  ) {
+    throw new Error('讨论与当前工单不匹配，请重新打开')
+  }
+  return data
 }
 
 function discussionError(err: unknown) {
   return err instanceof Error ? `读取工单讨论失败：${err.message}` : '读取工单讨论失败'
 }
 
-export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: WorkspaceProps) {
-  const [projects, setProjects] = useState<string[]>([])
-  const [modelEnabled, setModelEnabled] = useState(true)
-  const [roundTimeoutMs, setRoundTimeoutMs] = useState<number>()
+export default function Workspace(props: WorkspaceProps) {
+  const state = useProjectScope(props.focusIssue)
+  // Preserve which project page was open, never its project-specific data.
+  const [page, setPage] = useState<Page>('desk')
+  const scope = {
+    ...state,
+    select: (project: string) => {
+      props.onFocusConsumed?.()
+      state.select(project)
+      props.onNavigate?.()
+    },
+  }
+  if (!scope.project)
+    return (
+      <>
+        <aside className="cv-side">{scope.projects.length > 0 && <ProjectPicker scope={scope} />}</aside>
+        <main className="cv-main">
+          {scope.error ? (
+            <div className="m-auto p-6">
+              <p role="alert" className="cv-error">
+                {scope.error}
+              </p>
+              <button className="cv-button" onClick={scope.retry}>
+                重试
+              </button>
+            </div>
+          ) : (
+            <p role="status" className="m-auto text-sm text-inkMuted">
+              正在读取项目…
+            </p>
+          )}
+        </main>
+      </>
+    )
+  // Changing project disposes the entire old selection including write intents,
+  // file previews and in-flight callbacks before rendering the new project.
+  return <ProjectDesk key={scope.project} scope={scope} page={page} setPage={setPage} {...props} />
+}
+
+function ProjectDesk({
+  page,
+  setPage,
+  scope,
+  focusIssue,
+  onFocusConsumed,
+  onLocate,
+  active = true,
+  onNavigate,
+}: WorkspaceProps & { scope: ProjectScope; page: Page; setPage: (page: Page) => void }) {
+  const { project: current, directory } = scope
+  const modelEnabled = directory?.model_enabled !== false
+  const roundTimeoutMs = directory?.round_timeout_ms
+  const [itemsError, setItemsError] = useState<string | null>(null)
+  const [itemsLoading, setItemsLoading] = useState(true)
+  const [details, setDetails] = useState(false)
+  const conversation = useRef<HTMLElement>(null)
+  const detailButton = useRef<HTMLButtonElement>(null)
+  const closeButton = useRef<HTMLButtonElement>(null)
+  const closeDetails = useCallback(() => {
+    setDetails(false)
+    detailButton.current?.focus()
+  }, [])
+  useEffect(() => {
+    if (!details) return
+    const pane = conversation.current
+    if (pane) pane.inert = true
+    closeButton.current?.focus()
+    const wide = window.matchMedia('(min-width: 1140px)')
+    const resize = () => {
+      if (wide.matches) setDetails(false)
+    }
+    wide.addEventListener('change', resize)
+    return () => {
+      if (pane) pane.inert = false
+      wide.removeEventListener('change', resize)
+    }
+  }, [details])
+  const [railHidden, setRailHidden] = useState(false)
   const [convs, setConvs] = useState<ConvView[]>([])
   const [items, setItems] = useState<Item[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
@@ -73,9 +168,6 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
   const [discussionReadError, setDiscussionReadError] = useState<string | null>(null)
   const [listError, setListError] = useState<string | null>(null)
   const [listLoaded, setListLoaded] = useState(false)
-  const [projectFilter, setProjectFilter] = useState('')
-  const [listOpen, setListOpen] = useState(false)
-  const [mobilePane, setMobilePane] = useState<'chat' | 'details'>('chat')
   // One shared in-flight state for every desk action (approve, pause, reply…):
   // the left decision card and the right delivery card each render an
   // approve entry, and both must disable together so an in-flight
@@ -104,9 +196,7 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
       if (!c.issue_id) return undefined
       const open = items.find((i) => i.project === c.project && i.issue.id === c.issue_id)
       if (open) return open
-      return discussionItem &&
-        discussionItem.project === c.project &&
-        discussionItem.issue.id === c.issue_id
+      return discussionItem && discussionItem.project === c.project && discussionItem.issue.id === c.issue_id
         ? discussionItem
         : undefined
     },
@@ -118,38 +208,54 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
     try {
       const d = await apiGet<{ conversations: ConvView[] }>('/api/conversations')
       if (mine !== listGen.current) return
-      setConvs((d.conversations ?? []).map(normalizeConvView))
+      setConvs((d.conversations ?? []).filter((c) => c.project === current).map(normalizeConvView))
       setListLoaded(true)
       setListError(null)
     } catch (err) {
       if (mine !== listGen.current) return
       setListError(err instanceof Error ? err.message : '读取会话列表失败')
     }
-  }, [])
+  }, [current])
 
   const refreshItems = useCallback(async () => {
     const mine = ++itemsGen.current
+    setItemsLoading(true)
     try {
-      const d = await apiGet<ItemsResponse>('/api/items')
+      const d = await apiGet<ItemsResponse>(`/api/items?project=${encodeURIComponent(current)}`)
       if (mine !== itemsGen.current) return
-      setItems(d.items ?? [])
-    } catch {
-      // The desk list is an enhancement over the conversation snapshot;
-      // a failed read keeps the last known items instead of blanking the
-      // workbench. The next tick retries.
+      setItems((d.items ?? []).filter((i) => i.project === current))
+      setItemsError(null)
+    } catch (err) {
+      if (mine === itemsGen.current) setItemsError(err instanceof Error ? err.message : '读取工单失败')
+    } finally {
+      if (mine === itemsGen.current) setItemsLoading(false)
     }
+  }, [current])
+
+  // A selection in flight has no write target. A refresh of the same
+  // selection, however, must keep its mounted composer and attachments.
+  const beginSelection = useCallback((id: string) => {
+    loadingDetail.current = true
+    selectedIdRef.current = id
+    if (displayedIdRef.current === id) return
+    displayedIdRef.current = null
+    setSelectedId(id)
+    setConv(null)
+    setError(null)
+    setDetailError(null)
+    setDiscussionReadError(null)
+    setDeskNotice(null)
+    setIssueTarget(null)
   }, [])
 
   const openConv = useCallback(
     async (id: string) => {
       const mine = ++convGen.current
-      loadingDetail.current = true
-      selectedIdRef.current = id
-      if (displayedIdRef.current !== id) setDiscussionReadError(null)
-      setIssueTarget(null)
+      beginSelection(id)
       try {
         const c = await apiGet<ConvView>(`/api/conversations/${encodeURIComponent(id)}`)
         if (mine !== convGen.current) return // switched away mid-flight: drop
+        if (c.id !== id || c.project !== current) throw new Error('会话与当前项目不匹配，请重新打开')
         setDetailError(null)
         setConv(normalizeConvView(c))
         setSelectedId(id)
@@ -193,7 +299,7 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
         if (mine === convGen.current) loadingDetail.current = false
       }
     },
-    [],
+    [current, beginSelection],
   )
 
   // The conversation-less entry: /api/issues/discussion answers for any
@@ -203,65 +309,67 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
   // carries the issue comments and the current desk item, so the same
   // dev-mode ChatPane/Canvas opens immediately and the first comment is
   // delivered by project+issue.
-  const openIssueDiscussion = useCallback(async (project: string, issue: string) => {
-    const mine = ++convGen.current
-    // The server assigns a conversation ID on the first send. Keep the view
-    // keyed by the issue throughout so that assigning the ID keeps the draft.
-    const selection = discussionConvId(project, issue)
-    loadingDetail.current = true
-    selectedIdRef.current = selection
-    if (displayedIdRef.current !== selection) setDiscussionReadError(null)
-    try {
-      const d = await readDiscussion(project, issue)
-      if (mine !== convGen.current) return
-      const targetProject = d.project || project
-      const targetIssue = d.issue_id || issue
-      const view = normalizeConvView({
-        ...d,
-        id: d.id || selection,
-        kind: d.kind || 'development',
-        project: targetProject,
-        issue_id: targetIssue,
-        updated_at: d.updated_at || new Date().toISOString(),
-      })
-      setConv(view)
-      setSelectedId(selection)
-      displayedIdRef.current = selection
-      setIssueTarget({ project: targetProject, issue: targetIssue })
-      setIssueDiscussion(null)
-      setDiscussionItem(d.item ?? null)
-      setDetailError(null)
-      setDiscussionReadError(null)
-      setError(null)
-      setListOpen(false)
-    } catch (err) {
-      if (mine !== convGen.current) return
-      if (displayedIdRef.current === selection) {
-        setDiscussionReadError(discussionError(err))
-        return
+  const openIssueDiscussion = useCallback(
+    async (project: string, issue: string) => {
+      const mine = ++convGen.current
+      // The server assigns a conversation ID on the first send. Keep the view
+      // keyed by the issue throughout so that assigning the ID keeps the draft.
+      const selection = discussionConvId(project, issue)
+      beginSelection(selection)
+      try {
+        const d = await readDiscussion(project, issue)
+        if (mine !== convGen.current) return
+        const targetProject = d.project || project
+        const targetIssue = d.issue_id || issue
+        const view = normalizeConvView({
+          ...d,
+          id: d.id || selection,
+          kind: d.kind || 'development',
+          project: targetProject,
+          issue_id: targetIssue,
+          updated_at: d.updated_at || new Date().toISOString(),
+        })
+        setConv(view)
+        setSelectedId(selection)
+        displayedIdRef.current = selection
+        setIssueTarget({ project: targetProject, issue: targetIssue })
+        setIssueDiscussion(null)
+        setDiscussionItem(d.item ?? null)
+        setDetailError(null)
+        setDiscussionReadError(null)
+        setError(null)
+      } catch (err) {
+        if (mine !== convGen.current) return
+        if (displayedIdRef.current === selection) {
+          setDiscussionReadError(discussionError(err))
+          return
+        }
+        setConv(null)
+        setSelectedId(null)
+        selectedIdRef.current = null
+        displayedIdRef.current = null
+        setIssueTarget(null)
+        setIssueDiscussion(null)
+        setDiscussionItem(null)
+        setError(discussionError(err))
+      } finally {
+        if (mine === convGen.current) loadingDetail.current = false
       }
-      setConv(null)
-      setSelectedId(null)
-      selectedIdRef.current = null
-      displayedIdRef.current = null
-      setIssueTarget(null)
-      setIssueDiscussion(null)
-      setDiscussionItem(null)
-      setError(discussionError(err))
-    } finally {
-      if (mine === convGen.current) loadingDetail.current = false
-    }
-  }, [])
+    },
+    [beginSelection],
+  )
 
   const select = useCallback(
     (id: string) => {
       setDeskNotice(null)
       setDetailError(null)
+      onFocusConsumed?.()
       void openConv(id)
-      setMobilePane('chat')
-      setListOpen(false)
+      setPage('desk')
+      setDetails(false)
+      onNavigate?.()
     },
-    [openConv],
+    [openConv, onNavigate, onFocusConsumed],
   )
 
   const refreshSelected = useCallback(
@@ -294,11 +402,21 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
     setDiscussionReadError(null)
     setDiscussionItem(null)
     setError(null)
-    setListOpen(false)
+    setDetails(false)
+    setPage('desk')
   }, [])
 
   const onCreated = useCallback(
     (turn: TalkTurn) => {
+      if (turn.item && turn.item.project !== current) {
+        setDeskNotice('讨论回执与当前项目不匹配，请检查会话列表。')
+        void refreshList()
+        return
+      }
+      if (selectedIdRef.current) {
+        void refreshList()
+        return
+      }
       selectedIdRef.current = turn.conversation_id
       displayedIdRef.current = turn.conversation_id
       setDeskNotice(null)
@@ -307,7 +425,7 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
       setConv({
         id: turn.conversation_id,
         kind: 'web',
-        project: turn.item?.project ?? '',
+        project: current,
         messages: [],
         drafts: [],
         confirms: {},
@@ -322,7 +440,7 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
       void openConv(turn.conversation_id)
       void refreshList()
     },
-    [openConv, refreshList],
+    [openConv, refreshList, current],
   )
 
   // The ops jump: once the conversation list is known, open the matching
@@ -330,53 +448,39 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
   // no related session exists. A failed list read never concludes "no
   // session" — the request stays pending and is retried on the next load.
   useEffect(() => {
-    if (!focusIssue) return
+    if (!focusIssue || focusIssue.project !== current) return
     const match = convs.find((c) => c.project === focusIssue.project && c.issue_id === focusIssue.issue)
     if (match) {
       void openConv(match.id)
-      setMobilePane('chat')
+      setPage('desk')
+      setDetails(false)
       onFocusConsumed?.()
     } else if (listLoaded) {
       void openIssueDiscussion(focusIssue.project, focusIssue.issue)
-      setMobilePane('chat')
+      setPage('desk')
+      setDetails(false)
       onFocusConsumed?.()
     }
-  }, [focusIssue, convs, listLoaded, openConv, openIssueDiscussion, onFocusConsumed])
+  }, [focusIssue, current, convs, listLoaded, openConv, openIssueDiscussion, onFocusConsumed])
 
-  // Initial load + background refresh while visible (old console cadence).
   useEffect(() => {
-    let stopped = false
-    const bootstrap = async () => {
-      try {
-        const d = await apiGet<ProjectsResponse>('/api/projects')
-        if (!stopped) {
-          setProjects(d.projects ?? [])
-          setModelEnabled(d.model_enabled !== false)
-          setRoundTimeoutMs(d.round_timeout_ms)
-        }
-      } catch (err) {
-        if (!stopped) setError(err instanceof Error ? err.message : '读取项目失败')
-      }
+    if (!active) return
+    const refresh = () => {
       void refreshList()
       void refreshItems()
     }
-    void bootstrap()
+    refresh()
     const timer = setInterval(() => {
-      if (document.hidden || stopped) return
-      void refreshList()
-      void refreshItems()
+      if (!document.hidden) refresh()
     }, 30000)
-    return () => {
-      stopped = true
-      clearInterval(timer)
-    }
-  }, [refreshList, refreshItems])
+    return () => clearInterval(timer)
+  }, [active, refreshList, refreshItems])
 
   const project = conv?.project
   const issue = conv?.issue_id
   const directDiscussion = issueTarget !== null
   useEffect(() => {
-    if (!project || !issue || !selectedId) return
+    if (!active || !project || !issue || !selectedId) return
     let stopped = false
     let reading = false
     const timer = setInterval(async () => {
@@ -406,15 +510,14 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
       stopped = true
       clearInterval(timer)
     }
-  }, [project, issue, selectedId, directDiscussion])
+  }, [active, project, issue, selectedId, directDiscussion])
 
-  const selectedTurn = useMemo(
-    () => (selectedId && conv ? itemOf(conv) : undefined),
-    [selectedId, conv, itemOf],
+  const selectedTurn = useMemo(() => (selectedId && conv ? itemOf(conv) : undefined), [selectedId, conv, itemOf])
+
+  const approveIntent = useMemo(
+    () => ({ current: null as string | null }),
+    [selectedId, project, issue, selectedTurn?.status, selectedTurn?.pr?.head],
   )
-
-  const approveIntent = useMemo(() => ({ current: null as string | null }),
-    [selectedId, project, issue, selectedTurn?.status, selectedTurn?.pr?.head])
   const approval = {
     approveIntent,
     actionBusy,
@@ -423,118 +526,193 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
       if (selectedIdRef.current === selectedId) setDeskNotice(message)
     },
     onApprovalError: (message: string | null) => {
-      if (selectedIdRef.current === selectedId) setApprovalError(message ? { intent: approveIntent, message } : null)
+      if (selectedIdRef.current === selectedId)
+        setApprovalError(message ? { intent: approveIntent, message } : null)
     },
     onRefresh: () => void refreshSelected(selectedId ?? undefined),
   }
-  const notice = detailError ?? discussionReadError ?? (approvalError?.intent === approveIntent ? approvalError.message : null)
+  const notice =
+    detailError ?? discussionReadError ?? (approvalError?.intent === approveIntent ? approvalError.message : null)
 
+  const openItem = (target: string, id: string) => {
+    if (target !== current) return
+    const linked = convs.find((c) => c.issue_id === id)
+    if (linked) select(linked.id)
+    else {
+      setDeskNotice(null)
+      setPage('desk')
+      setDetails(false)
+      void openIssueDiscussion(current, id)
+    }
+  }
+  const go = (next: Page) => {
+    onFocusConsumed?.()
+    setDetails(false)
+    if (next === 'desk') newRequirement()
+    else setPage(next)
+    onNavigate?.()
+  }
+  const search = useCallback(() => {
+    onFocusConsumed?.()
+    setDetails(false)
+    setPage('list')
+    onNavigate?.()
+    requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.cv-search input')?.focus())
+  }, [onNavigate, onFocusConsumed])
+  useEffect(() => {
+    if (!active) return
+    const shortcut = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        search()
+      }
+      if (event.key === 'Escape' && details) closeDetails()
+    }
+    document.addEventListener('keydown', shortcut)
+    return () => document.removeEventListener('keydown', shortcut)
+  }, [active, search, details, closeDetails])
+
+  const desk = page === 'desk' || !!focusIssue
+  const heading = !desk ? pages[page] : issue ? '#' + issue : conv ? '需求讨论' : pages.desk
   return (
-    <div className="flex min-h-0 flex-1" data-testid="workspace">
-      <div className={`${listOpen ? 'fixed inset-0 z-40 bg-surface lg:static lg:z-auto' : 'hidden lg:block'} lg:border-r lg:border-line`}>
-        <ConversationList
-          conversations={convs}
-          itemOf={itemOf}
-          projects={projects}
-          projectFilter={projectFilter}
-          onFilterChange={setProjectFilter}
-          selectedId={selectedId}
-          onSelect={select}
-          onNew={newRequirement}
-          modelEnabled={modelEnabled}
-          open={listOpen}
-          onClose={() => setListOpen(false)}
-        />
-      </div>
-
-      {conv ? (
-        <div className="flex min-h-0 flex-1 flex-col lg:grid lg:grid-cols-2">
+    <>
+      {active && (
+        <aside className="cv-side" aria-label="会话列表">
+          <ProjectPicker scope={scope} />
+          <div className="cv-scroll">
+            <ProjectNav
+              page={page}
+              activeSession={!!conv}
+              count={items.filter(pending).length}
+              go={go}
+              search={search}
+            >
+              {listError && (
+                <p role="alert" className="cv-error">
+                  {listError}
+                </p>
+              )}
+              <ConversationList
+                conversations={convs}
+                itemOf={itemOf}
+                selectedId={desk ? selectedId : null}
+                onSelect={select}
+                modelEnabled={modelEnabled}
+              />
+            </ProjectNav>
+          </div>
+          {directory?.version && <div className="cv-version">ClickVibe · {directory.version}</div>}
+        </aside>
+      )}
+      <main className="cv-main" data-testid="workspace">
+        <div className="cv-bar">
+          <span className="cv-mark">
+            <Layers />
+          </span>
+          <span className="truncate" title={current}>
+            {current}
+          </span>
+          <span>/</span>
+          <b className="truncate">{heading}</b>
+          {scope.info?.base && (
+            <code title={scope.info.base}>
+              <GitBranch size={14} />
+              <span className="truncate">{scope.info.base}</span>
+            </code>
+          )}
+          {desk && conv && (
+            <button
+              ref={detailButton}
+              className="cv-icon cv-toggle"
+              aria-label="进展与详情面板"
+              onClick={() => {
+                if (window.matchMedia('(max-width: 1139px)').matches) setDetails((v) => !v)
+                else setRailHidden((v) => !v)
+              }}
+            >
+              <PanelRight />
+            </button>
+          )}
+        </div>
+        {!desk && active && (
+          <div className="cv-page">
+            <ProjectPage
+              key={page}
+              page={page}
+              scope={scope}
+              items={items}
+              error={itemsError}
+              loading={itemsLoading}
+              refresh={() => void refreshItems()}
+              openIssue={openItem}
+              onLocate={onLocate}
+            />
+          </div>
+        )}
+        <div className={desk ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
           {notice && (
-            <div role="alert" className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger lg:col-span-2">
+            <div role="alert" className="cv-error">
               {notice}
             </div>
           )}
           {deskNotice && (
-            <div role="status" data-testid="desk-notice" className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger lg:col-span-2">
+            <div role="status" data-testid="desk-notice" className="cv-error">
               {deskNotice}
             </div>
           )}
-          <section className={`flex min-h-0 flex-col ${mobilePane === 'chat' ? '' : 'hidden lg:flex'}`}>
-            <ChatPane
-              key={selectedId}
-              conv={conv}
-              issueMessages={
-                issueDiscussion &&
-                issueDiscussion.convId === conv.id &&
-                issueDiscussion.project === conv.project &&
-                issueDiscussion.issueId === (conv.issue_id ?? '')
-                  ? issueDiscussion.messages
-                  : null
-              }
-              item={selectedTurn}
-              modelEnabled={modelEnabled}
-              roundTimeoutMs={roundTimeoutMs}
-              {...approval}
-            />
-          </section>
-          <div className={`min-h-0 ${mobilePane === 'details' ? '' : 'hidden lg:block'}`}>
-            <Canvas
-              conv={conv}
-              item={selectedTurn}
-              onLocate={onLocate}
-              {...approval}
-            />
-          </div>
-        </div>
-      ) : (
-        <div className="min-h-0 flex-1 overflow-y-auto">
-          {error ? (
-            <div role="alert" className="mx-auto mt-10 max-w-md rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
+          {conv ? (
+            <div className="cv-thread">
+              <section ref={conversation} className="flex min-h-0 min-w-0 flex-1 flex-col">
+                <ChatPane
+                  key={selectedId}
+                  conv={conv}
+                  item={selectedTurn}
+                  issueMessages={
+                    issueDiscussion &&
+                    issueDiscussion.convId === conv.id &&
+                    issueDiscussion.project === conv.project &&
+                    issueDiscussion.issueId === (conv.issue_id ?? '')
+                      ? issueDiscussion.messages
+                      : null
+                  }
+                  modelEnabled={modelEnabled}
+                  roundTimeoutMs={roundTimeoutMs}
+                  {...approval}
+                />
+              </section>
+              {details && <button className="cv-veil" aria-label="返回对话" onClick={closeDetails} />}
+              <div className={`cv-rail${details ? ' opened' : ''}${railHidden ? ' tucked' : ''}`}>
+                <button
+                  className="cv-icon cv-close"
+                  aria-label="关闭详情"
+                  ref={closeButton}
+                  onClick={closeDetails}
+                >
+                  <X />
+                </button>
+                <Canvas conv={conv} item={selectedTurn} onLocate={onLocate} {...approval} />
+              </div>
+            </div>
+          ) : error ? (
+            <div role="alert" className="cv-error">
               {error}
             </div>
+          ) : selectedId || focusIssue ? (
+            <p role="status" className="m-auto text-sm text-inkMuted">
+              {listError && focusIssue ? listError : '正在打开会话…'}
+            </p>
           ) : (
-            <StartPage projects={projects} modelEnabled={modelEnabled} roundTimeoutMs={roundTimeoutMs} onCreated={onCreated} />
+            <div className="cv-start">
+              <StartPage
+                project={current}
+                modelEnabled={modelEnabled}
+                roundTimeoutMs={roundTimeoutMs}
+                onCreated={onCreated}
+              />
+            </div>
           )}
         </div>
-      )}
-
-      {/* Mobile pane switcher + sidebar opener */}
-      <div className="fixed bottom-4 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 lg:hidden">
-        {conv && (
-          <>
-            <button
-              type="button"
-              onClick={() => setMobilePane('chat')}
-              className={`rounded-full px-3 py-1.5 text-sm shadow ${mobilePane === 'chat' ? 'bg-accent text-white' : 'bg-surfaceRaised text-ink'}`}
-            >
-              对话
-            </button>
-            <button
-              type="button"
-              onClick={() => setMobilePane('details')}
-              className={`rounded-full px-3 py-1.5 text-sm shadow ${mobilePane === 'details' ? 'bg-accent text-white' : 'bg-surfaceRaised text-ink'}`}
-            >
-              进展与详情
-            </button>
-          </>
-        )}
-        {!listOpen && (
-          <button
-            type="button"
-            aria-label="打开会话列表"
-            onClick={() => setListOpen(true)}
-            className="rounded-full bg-surfaceRaised px-3 py-1.5 text-sm text-ink shadow"
-          >
-            会话
-          </button>
-        )}
-      </div>
-
-      {listError && (
-        <div role="alert" className="fixed right-4 top-16 z-30 max-w-xs rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
-          {listError}
-        </div>
-      )}
-    </div>
+      </main>
+    </>
   )
 }
