@@ -15,8 +15,14 @@ import (
 
 type reviewConversationSink struct {
 	recSink
-	release string
+	release     string
+	failWrites  int
+	storeSecond bool
+	firstWrites []p.Comment
+	readBack    int
 }
+
+const firstReviewReply = "评审仍在进行，已收到空间恢复的消息。"
 
 func (s *reviewConversationSink) Log(ctx context.Context, e p.Event) error {
 	if e.Kind == "review_invite" {
@@ -29,20 +35,65 @@ func (s *reviewConversationSink) Log(ctx context.Context, e p.Event) error {
 	return s.recSink.Log(ctx, e)
 }
 
+func (s *reviewConversationSink) Comments(ctx context.Context) ([]p.Comment, error) {
+	s.mu.Lock()
+	s.readBack = len(s.firstWrites)
+	s.mu.Unlock()
+	return s.recSink.Comments(ctx)
+}
+
 func (s *reviewConversationSink) Comment(_ context.Context, c p.Comment) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.comments = append(s.comments, c)
 	switch c.Text {
-	case "评审仍在进行，已收到空间恢复的消息。":
-		s.comments = append(s.comments, p.Comment{ID: "user-2", Role: "user", Text: "评审完成后还需要我做什么？"})
+	case firstReviewReply:
+		n := len(s.firstWrites)
+		s.firstWrites = append(s.firstWrites, c)
+		if s.readBack != n || c.RequestID == "" || c != s.firstWrites[0] {
+			return errors.New("reply replayed without reading back or changed the original request")
+		}
+		if s.storeSecond && n == 1 {
+			s.comments = append(s.comments, c)
+		}
+		if n == s.failWrites-1 {
+			s.comments = append(s.comments, p.Comment{ID: "user-2", Role: "user", Text: "评审完成后还需要我做什么？"})
+		}
+		if s.storeSecond && n == 1 {
+			return errors.New("second acknowledgment dropped")
+		}
+		if n < s.failWrites {
+			return errors.New("tracker write unavailable")
+		}
+		if !s.storeSecond {
+			s.comments = append(s.comments, c)
+		}
+		if s.failWrites == 0 {
+			s.comments = append(s.comments, p.Comment{ID: "user-2", Role: "user", Text: "评审完成后还需要我做什么？"})
+		}
 	case "请留意交付结果，当前无需操作。":
+		s.comments = append(s.comments, c)
 		return os.WriteFile(s.release, nil, 0600)
+	default:
+		return errors.New("unexpected reply")
 	}
 	return nil
 }
 
 func TestLeadAnswersTwoMessagesWhileReviewerIsStillRunning(t *testing.T) {
+	testReviewConversation(t, 0, false)
+}
+
+func TestReviewConversationResumesAfterTwoUnconfirmedWrites(t *testing.T) {
+	t.Run("both writes failed", func(t *testing.T) {
+		testReviewConversation(t, 2, false)
+	})
+	t.Run("second write stored without acknowledgment", func(t *testing.T) {
+		testReviewConversation(t, 2, true)
+	})
+}
+
+func testReviewConversation(t *testing.T, failWrites int, storeSecond bool) {
+	t.Helper()
 	useSandboxStandinIfNestedDenied(t)
 	repo, bin, dir := launchFixture(t)
 	j := baseJob(repo)
@@ -74,19 +125,28 @@ esac`, []string{
 	})
 	reviewer := fakeModelIn(t, bin, "reviewer", fmt.Sprintf(`test -f feature.txt || exit 37
 i=0
-while [ ! -f %q ] && [ "$i" -lt 600 ]; do
+while [ ! -f %q ] && [ "$i" -lt %d ]; do
   sleep 0.05
   i=$((i+1))
 done
-test -f %q || { echo "review ended without two replies" >&2; exit 38; }`, release, release), []string{
+test -f %q || { echo "review ended without two replies" >&2; exit 38; }`, release, 560+200*failWrites, release), []string{
 		`{"name":"cv_approve","arguments":{"summary":"feature verified"}}`,
 	})
-	sink := &reviewConversationSink{recSink: recSink{memSink: memSink{repo: repo}}, release: release}
-	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	sink := &reviewConversationSink{
+		recSink: recSink{memSink: memSink{repo: repo}}, release: release, failWrites: failWrites, storeSecond: storeSecond,
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Duration(40+10*failWrites)*time.Second)
 	defer cancel()
-	r, err := Run(ctx, j, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, ShellFallback: lead, TimeoutSeconds: 35}, dir, sink)
+	r, err := Run(ctx, j, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, ShellFallback: lead, TimeoutSeconds: 35 + 10*failWrites}, dir, sink)
 	if err != nil || r.Status != "ready" {
-		t.Fatalf("both replies must arrive before the reviewer can conclude: result=%+v err=%v", r, err)
+		t.Fatalf("both replies must arrive before the reviewer can conclude: result=%+v err=%v writes=%+v", r, err, sink.firstWrites)
+	}
+	if len(sink.firstWrites) != failWrites+1 || countEvents(&sink.memSink, "comment", firstReviewReply) != 1 ||
+		countEvents(&sink.memSink, "tool_call", firstReviewReply) != 1 {
+		t.Fatalf("the original request must be recovered and recorded exactly once: writes=%+v events=%v", sink.firstWrites, sink.kinds())
+	}
+	if failWrites > 0 && countEvents(&sink.memSink, "note", "review conversation post comment:") != 1 {
+		t.Fatalf("the pending reply must report the outage once: %v", sink.kinds())
 	}
 	if modelTurns(&sink.memSink, "review") != 1 || countEvents(&sink.memSink, "check", "passed") != 1 || len(publishes(&sink.memSink)) != 1 {
 		t.Fatalf("ordinary conversation should keep one check, review, and publish: %v", sink.kinds())
@@ -107,7 +167,8 @@ type reviewRecoverySink struct {
 	release   string
 	readFails bool
 	attempts  []p.Comment
-	readBack  bool
+	readBack  int
+	finished  bool
 }
 
 func (s *reviewRecoverySink) Log(ctx context.Context, e p.Event) error {
@@ -129,9 +190,7 @@ func (s *reviewRecoverySink) Comments(ctx context.Context) ([]p.Comment, error) 
 		s.mu.Unlock()
 		return nil, errors.New("tracker read unavailable")
 	}
-	if len(s.attempts) == 1 {
-		s.readBack = true
-	}
+	s.readBack = len(s.attempts)
 	s.mu.Unlock()
 	return s.recSink.Comments(ctx)
 }
@@ -139,20 +198,26 @@ func (s *reviewRecoverySink) Comments(ctx context.Context) ([]p.Comment, error) 
 func (s *reviewRecoverySink) Comment(_ context.Context, c p.Comment) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	n := len(s.attempts)
 	s.attempts = append(s.attempts, c)
-	switch len(s.attempts) {
+	if s.readBack != n || c.RequestID == "" || c != s.attempts[0] {
+		return errors.New("reply replayed without checking the exact original request")
+	}
+	switch n {
+	case 0:
+		return errors.New("tracker write unavailable")
 	case 1:
 		// The comment reached the tracker, but the Server may not have
 		// confirmed it or enqueued a channel notification. The reviewer
-		// is free to conclude while this write is still unconfirmed.
+		// now concludes before the next poll.
 		s.comments = append(s.comments, c)
 		if err := os.WriteFile(s.release, nil, 0600); err != nil {
 			return err
 		}
 		return errors.New("comment acknowledgment dropped")
 	case 2:
-		if !s.readBack || c != s.attempts[0] {
-			return errors.New("reply replayed without checking the exact stored request")
+		if !s.finished {
+			return errors.New("expected recovery after the reviewer concluded")
 		}
 		for _, e := range s.events {
 			if e.Kind == "comment" && e.Text == c.Text {
@@ -171,6 +236,7 @@ func (s *reviewRecoverySink) RecordReview(ctx context.Context, r p.Review) error
 	}
 	if r.Round == 1 {
 		s.mu.Lock()
+		s.finished = true
 		s.comments = append(s.comments, p.Comment{ID: "end", Role: "user", Text: "发布前请补一个说明文件"})
 		s.mu.Unlock()
 	}
@@ -227,10 +293,11 @@ fi`, release, release), []string{
 	if err != nil || r.Status != "ready" {
 		t.Fatalf("the recovered reply and both changes must be handled: result=%+v err=%v", r, err)
 	}
-	if len(sink.comments) != 3 || len(sink.attempts) != 2 || sink.attempts[0] != sink.attempts[1] || !sink.readBack {
+	if len(sink.comments) != 3 || len(sink.attempts) != 3 || sink.attempts[0] != sink.attempts[1] ||
+		sink.attempts[1] != sink.attempts[2] || sink.readBack != 3 {
 		t.Fatalf("comment recovery must check first and use the same request: comments=%+v attempts=%+v", sink.comments, sink.attempts)
 	}
-	for _, want := range []string{"review conversation read comments: tracker read unavailable", "review conversation post comment: comment acknowledgment dropped", "New human comments arrived during review"} {
+	for _, want := range []string{"review conversation read comments: tracker read unavailable", "review conversation post comment: tracker write unavailable", "New human comments arrived during review"} {
 		if !sink.hasEvent("note", want) {
 			t.Fatalf("missing %q: %v", want, sink.kinds())
 		}

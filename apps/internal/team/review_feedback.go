@@ -12,9 +12,9 @@ import (
 )
 
 type reviewResponse struct {
-	comment protocol.Comment
-	inputs  map[string]string
-	retried bool
+	comment          protocol.Comment
+	inputs           map[string]string
+	conflictReported bool
 }
 
 // Review sessions own their frozen candidate and review history. A second
@@ -36,21 +36,17 @@ func (t *team) watchReviewDialogue(ctx context.Context, brief, cand string) func
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(commentPoll)
-		defer ticker.Stop()
 		var pending *reviewResponse
 		defer func() {
 			// The reviewer may conclude immediately after an ambiguous
 			// write. Give that request the same read-back and bounded
 			// recovery before handing over to the formal feedback gate.
-			if pending == nil || pending.retried || ctx.Err() != nil {
+			if pending == nil || ctx.Err() != nil {
 				return
 			}
-			read, cancel := context.WithTimeout(ctx, commentRetryWindow)
-			defer cancel()
-			cs, err := t.readCommentsBounded(read)
+			cs, err := t.readReviewComments(ctx)
 			if err == nil {
-				t.retryReviewReply(ctx, pending, cs)
+				t.retryReviewReply(ctx, pending, cs, true)
 			} else if ctx.Err() == nil {
 				t.reviewDialogueFailure(ctx, "reconcile reply", err)
 			}
@@ -60,9 +56,9 @@ func (t *team) watchReviewDialogue(ctx context.Context, brief, cand string) func
 			select {
 			case <-poll.Done():
 				return
-			case <-ticker.C:
+			case <-time.After(commentPoll):
 			}
-			cs, err := t.readCommentsBounded(poll)
+			cs, err := t.readReviewComments(poll)
 			if poll.Err() != nil {
 				return
 			}
@@ -75,7 +71,7 @@ func (t *team) watchReviewDialogue(ctx context.Context, brief, cand string) func
 			}
 			readFailed = false
 			if pending != nil {
-				stored, confirmed := t.retryReviewReply(ctx, pending, cs)
+				stored, confirmed := t.retryReviewReply(ctx, pending, cs, false)
 				if !confirmed {
 					continue
 				}
@@ -92,9 +88,12 @@ func (t *team) watchReviewDialogue(ctx context.Context, brief, cand string) func
 			if response == nil {
 				continue
 			}
-			if t.postReviewReply(ctx, response) {
+			if err := t.postReviewReply(ctx, response); err == nil {
 				maps.Copy(answered, response.inputs)
 			} else {
+				if ctx.Err() == nil {
+					t.reviewDialogueFailure(ctx, "post comment", err)
+				}
 				pending = response
 			}
 		}
@@ -107,21 +106,30 @@ func (t *team) watchReviewDialogue(ctx context.Context, brief, cand string) func
 	}
 }
 
-func (t *team) retryReviewReply(ctx context.Context, response *reviewResponse, cs []protocol.Comment) (stored, confirmed bool) {
-	if response.retried {
-		return false, false
-	}
-	response.retried = true
+func (t *team) readReviewComments(ctx context.Context) ([]protocol.Comment, error) {
+	read, cancel := context.WithTimeout(ctx, commentRetryWindow)
+	defer cancel()
+	return t.readCommentsBounded(read)
+}
+
+func (t *team) retryReviewReply(ctx context.Context, response *reviewResponse, cs []protocol.Comment, closing bool) (stored, confirmed bool) {
 	i := slices.IndexFunc(cs, func(c protocol.Comment) bool {
 		return c.RequestID == response.comment.RequestID
 	})
 	if i >= 0 && (cs[i].Role != "lead" || cs[i].Text != response.comment.Text) {
-		t.reviewDialogueFailure(ctx, "reconcile reply", errors.New("comment request ID conflicts with the issue history"))
+		if !response.conflictReported {
+			t.reviewDialogueFailure(ctx, "reconcile reply", errors.New("comment request ID conflicts with the issue history"))
+			response.conflictReported = true
+		}
 		return false, false
 	}
 	// The host deduplicates the exact request, including when the prior
 	// write landed but the notification was never queued.
-	return i >= 0, t.postReviewReply(ctx, response)
+	err := t.postReviewReply(ctx, response)
+	if err != nil && closing && ctx.Err() == nil {
+		t.reviewDialogueFailure(ctx, "reconcile reply", err)
+	}
+	return i >= 0, err == nil
 }
 
 func (t *team) prepareReviewReply(ctx context.Context, lead *member, brief, cand string, cs []protocol.Comment, answered map[string]string) *reviewResponse {
@@ -169,17 +177,14 @@ func (t *team) prepareReviewReply(ctx context.Context, lead *member, brief, cand
 	}
 }
 
-func (t *team) postReviewReply(ctx context.Context, response *reviewResponse) bool {
+func (t *team) postReviewReply(ctx context.Context, response *reviewResponse) error {
 	write, cancel := context.WithTimeout(ctx, commentRetryWindow)
 	defer cancel()
 	if err := t.sink.Comment(write, response.comment); err != nil {
-		if ctx.Err() == nil {
-			t.reviewDialogueFailure(ctx, "post comment", err)
-		}
-		return false
+		return err
 	}
 	t.recordReviewReply(ctx, response)
-	return true
+	return nil
 }
 
 func (t *team) recordReviewReply(ctx context.Context, response *reviewResponse) {
