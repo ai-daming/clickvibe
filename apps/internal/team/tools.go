@@ -17,6 +17,12 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
+var commentTool = modeltools.Definition{
+	Name:        "cv_comment",
+	Description: "Post a comment to the human without waiting for a reply. Write in plain business language a non-engineer can act on: do not rely on internal review IDs (such as F3/F6), commit SHAs, or low-level infrastructure terms, and do not ask for a real-device acceptance environment or test endpoints by default.",
+	Schema:      json.RawMessage(`{"type":"object","properties":{"message":{"type":"string"}},"required":["message"],"additionalProperties":false}`),
+}
+
 func toolsFor(role string, board, reply bool) []modeltools.Definition {
 	var defs []modeltools.Definition
 	add := func(name, description string, fields ...string) {
@@ -93,10 +99,10 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 		add("stop", "Stop a worker and withdraw its unintegrated result. Integrated code stays.", "to", "summary?")
 		add("wait", "Wait for a message or a worker result.")
 		add("integrate", "Refresh the target branch and merge finished work. Select worker IDs, omit integrate for all finished work, or pass [] to sync only.", "integrate?")
-		add("review", "Run checks and independent review, or organize a real review roster. Select finished workers to review now, or omit integrate to wait for all. reviewers invites one or more named reviewers in parallel, and the whole roster is recorded as one atomic invitation event before any session starts, each reviewer with its own member id and independent workspace: kind specialist marks a formal scope review the delivery must satisfy — declare a scope only from the confirmed user request, the project rules, or your own explicit decision to include it in this delivery —, kind consult an advisory opinion that never adds a delivery gate, and an empty kind (or omitting reviewers) is the delivery review that can publish. A roster with no unkinded reviewer records its conclusions but runs no delivery: request a delivery review when the complete candidate should be judged. The same invited reviewer may be re-invited with a different kind for a later review — its expertise stays frozen, its member id can never cross into the worker role, and a formal scope already invited stays in the recorded history until satisfied. object names a shared archived artifact (published through CV_ARTIFACT_DIR) to review instead of the candidate: designs and partial results review without any Git change, bound to the content digest, and never publish — pass integrate [] to review now. Supply or update the plan in spec as needed. After fresh human comments, pass carry=true only when they merely asked about progress and nothing else changed: the standing approval of the unchanged candidate is then repeated without re-running checks or review; with reviewers present the review always runs, and the carry is refused when the recorded history no longer supports delivery on its own — a real change request needs new work and a fresh review.", "integrate?", "summary?", "spec?", "carry?", "object?", "reviewers?")
+		add("review", "Run checks and independent review, or organize a real review roster. Select finished workers to review now, or omit integrate to wait for all. reviewers invites one or more named reviewers in parallel, and the whole roster is recorded as one atomic invitation event before any session starts, each reviewer with its own member id and independent workspace: kind specialist marks a formal scope review the delivery must satisfy — declare a scope only from the confirmed user request, the project rules, or your own explicit decision to include it in this delivery —, kind consult an advisory opinion that never adds a delivery gate, and an empty kind (or omitting reviewers) is the delivery review that can publish. A roster with no unkinded reviewer records its conclusions but runs no delivery: request a delivery review when the complete candidate should be judged. The same invited reviewer may be re-invited with a different kind for a later review — its expertise stays frozen, its member id can never cross into the worker role, and a formal scope already invited stays in the recorded history until satisfied. object names a shared archived artifact (published through CV_ARTIFACT_DIR) to review instead of the candidate: designs and partial results review without any Git change, bound to the content digest, and never publish — pass integrate [] to review now. Supply or update the plan in spec as needed. After fresh human comments, pass carry=true only when the conversation does not affect delivery and the approved work is unchanged: the standing approval of the unchanged candidate is then repeated without re-running checks or review; with reviewers present the review always runs, and the carry is refused when the recorded history no longer supports delivery on its own — a request that changes delivery needs to be handled before a fresh review.", "integrate?", "summary?", "spec?", "carry?", "object?", "reviewers?")
 		add("reset", "Record a design reset or its progress: when the same business rule fails across entry points and patching the current case is not the fix, open the systematic rework — state the trigger reason, the affected scope and the current progress in summary, and the reset finding itself in findings (severity reset; omit the id for a new finding, restate an existing reset finding by id and keep it open). The record binds the current candidate and blocks every delivery until a formal review settles it; it organizes nobody by itself. Ordinary talk never records one, and the record can never settle the reset it states.", "summary", "findings")
 		add("needs_input", "Ask the human a question on the comment channel. Write in plain business language the human can understand: do not rely on internal review IDs (such as F3/F6), commit SHAs, or low-level infrastructure terms, and do not ask for a real-device acceptance environment or test endpoints by default. Converge the question into 1–3 actionable options with your recommendation and the risks and trade-offs; when an external environment limitation genuinely needs a human decision, include the option to ship on existing automated verification and verify after deployment. The run pauses here until a human reply arrives. To change the Issue body itself, pass proposed_title and proposed_body (the complete new text) together with the reason in summary; the Server binds the proposal to the current body version and only applies it after the original proposer explicitly accepts it on their channel. Never claim or accept a body change yourself: only the proposer's explicit confirmation entry counts, and ordinary replies or progress questions never authorize it.", "summary", "proposed_title?", "proposed_body?")
-		add("comment", "Post a comment to the human without waiting for a reply. Write in plain business language a non-engineer can act on: do not rely on internal review IDs (such as F3/F6), commit SHAs, or low-level infrastructure terms, and do not ask for a real-device acceptance environment or test endpoints by default.", "message")
+		defs = append(defs, commentTool)
 		add("no_changes", "Report that the original target already satisfies the request.", "summary")
 	case "worker":
 		add("done", "Submit your work and describe the result and checks. The harness records the commits. A reply to a follow-up question without edits can use cv_talk alone.", "summary")
@@ -123,6 +129,7 @@ type toolSession struct {
 	gen           int              // the member history generation this session was born in
 	cand          string           // the reviewer candidate this session judges
 	reply         bool
+	reviewReply   bool
 	mb            *sessionMailbox // ordered claim window over the member's inbox (#735)
 	initial       []msg           // batches this session's model actually saw; received-logged at CLI start
 	mu            sync.Mutex
@@ -677,6 +684,10 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		}
 		return "Message sent. Check your inbox for replies.", nil
 	case "comment":
+		if s.reviewReply {
+			s.next = op
+			return "Reply prepared. The team will post it on the Issue after this turn.", nil
+		}
 		if err := t.sink.Comment(s.ctx, protocol.Comment{RequestID: rand.Text(), Role: m.role, Text: op.Message}); err != nil {
 			return "", fmt.Errorf("post comment: %s", protocol.Diagnostic(err.Error()))
 		}
