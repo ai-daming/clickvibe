@@ -159,9 +159,6 @@ func TestProgressSavedOnExplicitIntegrateBeforeExitFailure(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "original lead failure") {
 		t.Fatalf("original failure must survive the progress save: %v %+v", err, res)
 	}
-	if res.CheckpointBase != "" || res.Head != "" {
-		t.Fatalf("the legacy exit checkpoint must be gone: %+v", res)
-	}
 	saves := sink.savesSnapshot()
 	if len(saves) != 1 {
 		t.Fatalf("one integration must save once, got %d: %+v", len(saves), saves)
@@ -443,9 +440,6 @@ func TestResumeFromProgressFirstDevelopmentHead(t *testing.T) {
 	if save.meta.Candidate != res.Head || len(save.meta.Sources) != 1 || save.meta.Sources[0] != savedCandidate {
 		t.Fatalf("resumed save must keep the original source: %+v", save.meta)
 	}
-	if res.CheckpointBase != "" {
-		t.Fatalf("ready delivery must not carry a legacy checkpoint: %+v", res)
-	}
 }
 
 func TestResumeFromProgressPreservesFormalHeadHistoryAndHandoff(t *testing.T) {
@@ -644,8 +638,8 @@ func TestProgressLoadFailureRefusesWithoutOverwrite(t *testing.T) {
 		if !sink.hasEvent("failure", "progress load failed") || sink.hasEvent("failure", secret) {
 			t.Fatalf("load failure event missing or leaked: %v", sink.kinds())
 		}
-		if res.Head != "" || res.CheckpointBase != "" {
-			t.Fatalf("failed load must not fabricate a checkpoint: %+v", res)
+		if res.Head != "" {
+			t.Fatalf("failed load must not fabricate a head: %+v", res)
 		}
 	})
 	t.Run("missing candidate", func(t *testing.T) {
@@ -739,8 +733,8 @@ func TestProgressSaveFailurePreservesOriginalCauseAndRedacts(t *testing.T) {
 		if strings.Contains(joined, secret) || strings.Contains(joined, "progress saved") {
 			t.Fatalf("save failure must neither leak nor claim success: %v", notes)
 		}
-		if res.CheckpointBase != "" || res.Head != "" {
-			t.Fatalf("save failure must not fabricate a legacy checkpoint: %+v", res)
+		if res.Head != "" {
+			t.Fatalf("save failure must not fabricate a head: %+v", res)
 		}
 	})
 	t.Run("reviewer interruption", func(t *testing.T) {
