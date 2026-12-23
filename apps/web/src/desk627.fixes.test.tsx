@@ -613,24 +613,13 @@ describe('#729 request identity across unknown outcomes', () => {
     expect(screen.getByTestId('pending-reply') ?? screen.getByTestId('intent-pending')).toBeTruthy()
   })
 
-  it('pre-binding intake talk carries no request_id and leaves no pending intent', async () => {
+  it('pre-binding intake talk has no request_id or development intent and requires checking before resending', async () => {
     const conv = makeConv({ id: 'c9' })
-    let failed = false
-    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
-      expect(path).toBe('/api/conversations/talk')
-      const body = JSON.parse(String(init?.body))
-      expect(body).toEqual({
-        project: 'demo',
-        text: '讨论补充',
-        attachments: [],
-        conversation_id: 'c9',
-      })
-      if (!failed) {
-        failed = true
-        throw new TypeError('Failed to fetch')
-      }
-      return jsonResponse({ conversation_id: 'c9', reply: '' })
-    })
+    const payload = { project: 'demo', text: '讨论补充', attachments: [], conversation_id: 'c9' }
+    const fetchMock = vi.fn<(path: string, init?: RequestInit) => Promise<Response>>()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(jsonResponse(conv))
+      .mockResolvedValueOnce(jsonResponse({ conversation_id: 'c9', reply: '' }))
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(
@@ -645,14 +634,39 @@ describe('#729 request identity across unknown outcomes', () => {
         onRefresh={vi.fn()}
       />,
     )
-    await user.type(screen.getByLabelText('需求讨论输入框'), '讨论补充')
-    await user.click(screen.getByRole('button', { name: '发送' }))
+    const input = screen.getByLabelText('需求讨论输入框')
+    const send = screen.getByRole('button', { name: '发送' })
+    await user.type(input, payload.text)
+    await user.click(send)
     expect(await screen.findByRole('alert')).toHaveTextContent('网络异常')
-    // The intake talk leaves no pending-intent banner: there is no
-    // request identity to reconcile pre-binding.
     expect(screen.queryByTestId('intent-pending')).not.toBeInTheDocument()
+    expect(send).toBeDisabled()
+    expect(screen.queryByRole('button', { name: '已核对，继续编辑' })).not.toBeInTheDocument()
+    await user.click(send)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    await user.click(screen.getByRole('button', { name: '核对原操作' }))
+    expect(await screen.findByText(/原会话暂无可确认的送达记录/)).toBeVisible()
+    expect(send).toBeDisabled()
+    await user.click(send)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    await user.click(screen.getByRole('button', { name: '已核对，继续编辑' }))
+    expect(input).toHaveValue(payload.text)
+    expect(send).toBeEnabled()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
     await user.click(screen.getByRole('button', { name: '发送' }))
-    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    await vi.waitFor(() => expect(input).toHaveValue(''))
+    expect(screen.queryByTestId('intent-pending')).not.toBeInTheDocument()
+    expect(fetchMock.mock.calls.map(([path, init]) => ({
+      path,
+      method: init?.method ?? 'GET',
+      body: init?.body === undefined ? undefined : JSON.parse(String(init.body)),
+    }))).toEqual([
+      { path: '/api/conversations/talk', method: 'POST', body: payload },
+      { path: '/api/conversations/c9', method: 'GET', body: undefined },
+      { path: '/api/conversations/talk', method: 'POST', body: payload },
+    ])
   })
 })
 
