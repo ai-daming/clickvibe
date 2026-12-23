@@ -4,16 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 )
 
-// Minimal shared contract skeleton for issue #689: saving an already
+// Shared development-progress contract for issue #689: saving an already
 // integrated candidate as development progress so the next Team resumes
 // from it. This file defines shapes and rules only — no transport, no
 // Server or Team behaviour. The legacy Result checkpoint
-// (Head + CheckpointBase) stays authoritative until its replacement
-// lands in the follow-up issues.
+// (Head + CheckpointBase) stays authoritative and is removed by a
+// follow-up cleanup once all layers consume this contract.
 
 const (
 	// ProgressRefNamespace anchors every development-progress ref under one
@@ -38,31 +39,28 @@ const (
 	ProgressMessageVersion = "v1"
 )
 
+// ProgressMaxSources bounds the contribution-source list on one saved
+// candidate. The Team side picks at most this many contributing commit
+// OIDs; more would make a progress upload unbounded.
+const ProgressMaxSources = 32
+
 // EmptyTreeOID is the well-known SHA-1 of the empty Git tree. Internal
 // progress commits always use it: they carry metadata only, never content.
 const EmptyTreeOID = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
-// progressRefSummary keeps the ref summary conservative: lowercase
-// letters, digits, hyphen, underscore and dot. Any other rune collapses to
-// "-". Two different issue IDs can only map to one ref when their
-// summaries are identical, which the trailing "-" squeeze makes
-// practically impossible for real issue IDs.
-var progressRefSummary = regexp.MustCompile(`[^a-z0-9._-]+`)
-
 // ProgressRef returns the single development-progress ref for one issue.
-// Every issue uses exactly one ref; later saves compare-and-swap against
-// the current value instead of growing new refs. An empty or over-long
-// summary is an error — the caller never silently shares a ref.
+// The ref summary is the SHA-256 of the raw issue ID, so two different
+// issue IDs can never map to the same ref and the name is always a legal
+// single-level ref component. Every issue uses exactly one ref; later
+// saves compare-and-swap against the current value instead of growing new
+// refs. An empty issue ID is an error — the caller never silently shares
+// a ref.
 func ProgressRef(issueID string) (string, error) {
-	summary := progressRefSummary.ReplaceAllString(strings.ToLower(strings.TrimSpace(issueID)), "-")
-	summary = strings.Trim(summary, "-")
-	if summary == "" {
-		return "", errors.New("progress ref: empty issue summary")
+	if strings.TrimSpace(issueID) == "" {
+		return "", errors.New("progress ref: empty issue ID")
 	}
-	if len(summary) > 200 {
-		return "", errors.New("progress ref: issue summary too long")
-	}
-	return ProgressRefNamespace + summary, nil
+	sum := sha256.Sum256([]byte(issueID))
+	return ProgressRefNamespace + hex.EncodeToString(sum[:]), nil
 }
 
 // JobProgress is the optional development-progress block on an ordinary
@@ -87,15 +85,20 @@ type JobProgress struct {
 	// Sources lists the contribution sources integrated into Candidate
 	// (bounded identifiers, never raw conversation or model text).
 	Sources []string `json:"sources,omitempty"`
-	// Version is the latest confirmed progress commit SHA — the commit
-	// Ref points at. The Node side maintains it serially: each save's
-	// internal commit has Candidate as parent, and Version only advances
-	// after the Server confirmed the write.
+	// Version is the latest confirmed progress commit SHA — the empty-tree
+	// metadata commit that Ref points at. The initial version is that first
+	// confirmed internal commit itself; an issue without development
+	// progress carries no JobProgress block at all (Job.Progress is nil),
+	// so a valid block on the wire always has a Version OID. The Node side
+	// maintains it serially: each save's internal commit has Candidate as
+	// parent, and Version only advances after the Server confirmed the
+	// compare-and-swap.
 	Version string `json:"version"`
-	// Expect is the ref value the save was confirmed against: the old ref
-	// OID, or "" when the ref did not exist yet. A late or replayed write
-	// whose Expect no longer matches must not overwrite the confirmed
-	// version.
+	// Expect carries the expected old ref value and exists only inside a
+	// progress upload: the ref OID the save was confirmed against, or ""
+	// when the ref did not exist yet (the initial save). A reader filling
+	// a Job block leaves it empty. A late or replayed upload whose Expect
+	// no longer matches must not overwrite the confirmed version.
 	Expect string `json:"expect,omitempty"`
 }
 
@@ -125,8 +128,25 @@ func (jp JobProgress) Valid() error {
 	if jp.Digest == "" {
 		return errors.New("progress: missing issue digest")
 	}
-	if len(jp.Sources) > 32 {
-		return errors.New("progress: too many contribution sources")
+	if err := ProgressSourcesValid(jp.Sources); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ProgressSourcesValid bounds the contribution-source list: at least one
+// full commit OID, at most ProgressMaxSources, every entry a valid OID.
+func ProgressSourcesValid(sources []string) error {
+	if len(sources) < 1 {
+		return errors.New("progress: no contribution source")
+	}
+	if len(sources) > ProgressMaxSources {
+		return fmt.Errorf("progress: more than %d contribution sources", ProgressMaxSources)
+	}
+	for i, s := range sources {
+		if !GitOID(s) {
+			return fmt.Errorf("progress: source %d is not a full commit OID", i)
+		}
 	}
 	return nil
 }
@@ -146,16 +166,21 @@ type ProgressUpload struct {
 type ProgressCommitMeta struct {
 	// Candidate, Base, Target and Digest mirror the JobProgress fields of
 	// the same names.
-	Candidate string   `json:"candidate"`
-	Base      string   `json:"base"`
-	Target    string   `json:"target,omitempty"`
-	Digest    string   `json:"digest"`
-	Sources   []string `json:"sources,omitempty"`
+	Candidate string `json:"candidate"`
+	Base      string `json:"base"`
+	Target    string `json:"target,omitempty"`
+	Digest    string `json:"digest"`
+	// Sources lists the contributing commits as full OIDs, Candidate's
+	// ancestors: at least one, at most ProgressMaxSources.
+	Sources []string `json:"sources"`
 }
 
 // ProgressCommitMessage renders the internal commit message: one type
 // line, then bounded header fields. Sources render one per header so a
-// repeated contribution never has to be comma-parsed.
+// repeated contribution never has to be comma-parsed. A source that is
+// not a plain full OID line is dropped instead of rendered, so an invalid
+// value can never inject a header; metadata that loses its last source
+// that way simply fails to parse back, never misreads.
 func ProgressCommitMessage(m ProgressCommitMeta) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s %s\n\n", ProgressMessageType, ProgressMessageVersion)
@@ -166,8 +191,8 @@ func ProgressCommitMessage(m ProgressCommitMeta) string {
 	}
 	fmt.Fprintf(&b, "ClickVibe-Progress-Digest: %s\n", m.Digest)
 	for _, s := range m.Sources {
-		if s == "" || strings.ContainsAny(s, "\n\r") {
-			continue // never let a source inject header or message lines
+		if !GitOID(s) {
+			continue // never let a non-OID source inject header or message lines
 		}
 		fmt.Fprintf(&b, "ClickVibe-Progress-Source: %s\n", s)
 	}
@@ -201,22 +226,37 @@ func ParseProgressCommitMessage(msg string) (ProgressCommitMeta, bool) {
 		if !ok || !strings.HasPrefix(name, "ClickVibe-Progress-") {
 			return ProgressCommitMeta{}, false
 		}
+		bit := 0
 		switch strings.TrimPrefix(name, "ClickVibe-Progress-") {
 		case "Candidate":
-			m.Candidate, seen = value, seen|hasCandidate
+			bit = hasCandidate
 		case "Base":
-			m.Base, seen = value, seen|hasBase
+			bit = hasBase
 		case "Target":
-			m.Target = value
-		case "Digest":
-			m.Digest, seen = value, seen|hasDigest
-		case "Source":
-			if value == "" {
-				return ProgressCommitMeta{}, false
+			if m.Target != "" {
+				return ProgressCommitMeta{}, false // duplicate field
 			}
+			m.Target = value
+			continue
+		case "Digest":
+			bit = hasDigest
+		case "Source":
 			m.Sources = append(m.Sources, value)
+			continue
 		default:
 			return ProgressCommitMeta{}, false
+		}
+		if seen&bit != 0 {
+			return ProgressCommitMeta{}, false // duplicate field
+		}
+		seen |= bit
+		switch bit {
+		case hasCandidate:
+			m.Candidate = value
+		case hasBase:
+			m.Base = value
+		case hasDigest:
+			m.Digest = value
 		}
 	}
 	if seen != hasCandidate|hasBase|hasDigest {
@@ -249,6 +289,9 @@ func ProgressCommitMetaValid(m ProgressCommitMeta) error {
 	if m.Digest == "" {
 		return errors.New("progress commit: missing issue digest")
 	}
+	if err := ProgressSourcesValid(m.Sources); err != nil {
+		return fmt.Errorf("progress commit: %v", err)
+	}
 	return nil
 }
 
@@ -262,9 +305,10 @@ func ProgressCommitMetaValid(m ProgressCommitMeta) error {
 // with a progress error.
 type ProgressSaver interface {
 	// SaveProgress persists one integrated candidate for the issue. expect
-	// is the ref value the caller believes is current ("": ref must not
-	// exist); a mismatch is reported as ErrProgressExpectMismatch and
-	// leaves any existing saved progress untouched.
+	// is the ref value the caller believes is current: "" on the initial
+	// save (the ref must not exist), otherwise the last confirmed Version
+	// OID. A mismatch is reported as ErrProgressExpectMismatch and leaves
+	// any existing saved progress untouched.
 	SaveProgress(ctx context.Context, repo string, meta ProgressCommitMeta, expect string) error
 	// LoadProgress reads back the latest saved progress for the issue,
 	// returning the metadata and the ref's current value. An absent ref
