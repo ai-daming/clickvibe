@@ -11,8 +11,6 @@ import (
 	"testing"
 )
 
-func nestedSandboxDenied() bool { return false }
-
 func TestFSBoxLinuxBwrapContract(t *testing.T) {
 	requireFSBoxTool(t)
 	base := t.TempDir()

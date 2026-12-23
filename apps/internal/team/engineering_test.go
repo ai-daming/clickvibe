@@ -94,7 +94,9 @@ func TestArchiveMemberOutput(t *testing.T) {
 }
 
 func TestNativeCommandProgressAndShellFallback(t *testing.T) {
-	useSandboxStandinIfNestedDenied(t)
+	if !useSandboxStandinIfNestedDenied(t) {
+		t.Parallel()
+	}
 	repo := initRepoIn(t, t.TempDir())
 	sink := &memSink{repo: repo}
 	base := headSHA(t, repo)
