@@ -32,6 +32,11 @@ type storageProcessState struct {
 	Failed    bool                 `json:"failed,omitempty"`
 }
 
+type storageProcessUpdate struct {
+	state  storageProcessState
+	exitAt time.Time
+}
+
 type storageProcessConfig struct {
 	Board    bool   `json:"board"`
 	Projects string `json:"projects"`
@@ -91,65 +96,105 @@ func (s *Server) BeginStorageProcess(config StorageProcessConfig) func(error) {
 }
 
 func (s *Server) beginStorageProcess(version string, cfg storageProcessConfig) func(error) {
-	state := storageProcessState{StartedAt: s.now().UTC(), Version: version, Config: cfg}
-	path := filepath.Join(s.storageHistoryDir(), "process.json")
-	var previous storageProcessState
-	available := false
-	if data, ok := readFactFile(path); ok {
-		available = json.Unmarshal(data, &previous) == nil && !previous.StartedAt.IsZero()
+	s.storageHistoryMu.Lock()
+	update := &storageProcessUpdate{
+		state: storageProcessState{StartedAt: s.now().UTC(), Version: version, Config: cfg},
 	}
-	if !available {
-		if _, err := os.Lstat(path); !os.IsNotExist(err) {
-			slog.Warn("storage history: previous Server process record unavailable")
-			s.setStorageProcessFailure(storageFailureHistoryRead, "上次 Server 进程状态不可读")
-			return func(error) {}
-		}
-	}
-	key := state.StartedAt.Format(time.RFC3339Nano)
-	record := func(kind, outcome, detail, effectiveVersion string) {
-		s.recordStorageEvent(key, storageHistoryEvent{At: state.StartedAt, Scope: storageScopeRef{Source: "server"},
-			Kind: kind, Outcome: outcome, Detail: detail, Version: effectiveVersion})
-	}
-	if !available || version != previous.Version {
-		record(storageHistoryVersionChange, "completed", "Server 生效版本", version)
-	}
-	if detail := storageProcessConfigChanges(previous.Config, cfg); available && detail != "" {
-		record(storageHistoryConfigChange, "completed", detail, version)
-	}
-	if available && !previous.Stopped {
-		record(storageHistoryProcessFault, "interrupted", "上次 Server 进程未留下退出确认", previous.Version)
-	}
-	if available && (!previous.Stopped || previous.Failed) {
-		record(storageHistoryRecovery, "completed", "Server 已重新启动并监听", version)
-	}
-	s.saveStorageProcessState(path, state)
+	s.storageHistoryState.processUpdate = update
+	s.saveStorageProcessLocked(update)
+	s.storageHistoryMu.Unlock()
 	return func(err error) {
-		state.Stopped = true
-		state.Failed = err != nil
-		if state.Failed {
-			s.recordStorageEvent(key, storageHistoryEvent{At: s.now().UTC(), Scope: storageScopeRef{Source: "server"},
-				Kind: storageHistoryProcessFault, Outcome: "failed", Detail: "Server 服务异常退出", Version: version})
+		s.storageHistoryMu.Lock()
+		defer s.storageHistoryMu.Unlock()
+		if s.storageHistoryState.processUpdate != update || update.state.Stopped {
+			return
 		}
-		s.saveStorageProcessState(path, state)
+		update.state.Stopped = true
+		update.state.Failed = err != nil
+		update.exitAt = s.now().UTC()
+		s.saveStorageProcessLocked(update)
 	}
 }
 
-func (s *Server) saveStorageProcessState(path string, state storageProcessState) {
-	if err := s.storageHistoryWrite(path, state); err != nil {
-		slog.Warn("storage history: Server process state write unconfirmed")
-		s.setStorageProcessFailure(storageFailureWriteFailed, "Server 进程状态写入未确认")
+// Save startup evidence before replacing the prior marker. Until both are
+// confirmed, collection retries the same update under the exit callback's lock.
+func (s *Server) saveStorageProcessLocked(update *storageProcessUpdate) {
+	state := update.state
+	key := state.StartedAt.Format(time.RFC3339Nano)
+	scope := storageScopeRef{Source: "server"}
+	saved := true
+	record := func(at time.Time, kind, outcome, detail, version string) {
+		e := identifyStorageEvent(key, storageHistoryEvent{At: at, Scope: scope, Kind: kind,
+			Outcome: outcome, Detail: detail, Version: version})
+		if err := s.saveStorageEvent(e); err != nil {
+			saved = false
+		}
+	}
+	if state.Failed {
+		record(update.exitAt, storageHistoryProcessFault, "failed", "Server 服务异常退出", state.Version)
+	}
+	path := filepath.Join(s.storageHistoryDir(), "process.json")
+	previous, readable := s.readStorageProcessState(path)
+	if !readable {
+		s.setStorageProcessFailureLocked(storageFailureHistoryRead, "上次 Server 进程状态不可读，当前进程将重试")
 		return
 	}
-	s.storageHistoryMu.Lock()
-	s.storageHistoryState.process = nil
-	s.storageHistoryMu.Unlock()
+	// The exit of a process whose running marker was saved needs no replay
+	// of startup facts. A retry after a failed startup write uses the old marker.
+	if !previous.StartedAt.Equal(state.StartedAt) {
+		available := !previous.StartedAt.IsZero()
+		if !available || state.Version != previous.Version {
+			record(state.StartedAt, storageHistoryVersionChange, "completed", "Server 生效版本", state.Version)
+		}
+		if detail := storageProcessConfigChanges(previous.Config, state.Config); available && detail != "" {
+			record(state.StartedAt, storageHistoryConfigChange, "completed", detail, state.Version)
+		}
+		if available && !previous.Stopped {
+			record(state.StartedAt, storageHistoryProcessFault, "interrupted", "上次 Server 进程未留下退出确认", previous.Version)
+		}
+		if available && (!previous.Stopped || previous.Failed) {
+			record(state.StartedAt, storageHistoryRecovery, "completed", "Server 已重新启动并监听", state.Version)
+		}
+	}
+	if !saved || s.storageHistoryWrite(path, state) != nil {
+		s.setStorageProcessFailureLocked(storageFailureWriteFailed, "Server 进程留证写入未确认，当前进程将重试")
+		return
+	}
+	if s.storageHistoryState.process != nil {
+		s.storageHistoryState.process = nil
+		e := identifyStorageEvent(key, storageHistoryEvent{At: s.now().UTC(), Scope: scope,
+			Kind: storageHistoryRecovery, Outcome: "completed", Detail: "Server 进程留证补写完成", Version: state.Version})
+		s.recordStorageEventLocked(e)
+	}
 }
 
-func (s *Server) setStorageProcessFailure(kind, reason string) {
-	s.storageHistoryMu.Lock()
-	defer s.storageHistoryMu.Unlock()
+// Missing is a valid first start only under a verified directory chain.
+// A corrupt, blocked or redirected marker must stay intact for recovery.
+func (s *Server) readStorageProcessState(path string) (storageProcessState, bool) {
+	var previous storageProcessState
+	if data, ok := readFactFile(path); ok {
+		if json.Unmarshal(data, &previous) == nil && !previous.StartedAt.IsZero() {
+			return previous, true
+		}
+		return storageProcessState{}, false
+	}
+	dir := filepath.Dir(path)
+	if plainDirChain(dir) {
+		_, err := os.Lstat(path)
+		return previous, os.IsNotExist(err)
+	}
+	_, err := os.Lstat(dir)
+	return previous, os.IsNotExist(err) && plainDirChain(s.root)
+}
+
+func (s *Server) setStorageProcessFailureLocked(kind, reason string) {
+	if failure := s.storageHistoryState.process; failure != nil && failure.Kind == kind {
+		return
+	}
+	slog.Warn("storage history: Server process evidence unconfirmed", "kind", kind)
+	pending := int64(1)
 	s.storageHistoryState.process = &storageFailureView{At: s.now().UTC(), Scope: storageScopeRef{Source: "server"},
-		Kind: kind, Reason: reason, SafeAction: "核对系统留证目录与磁盘空间"}
+		Kind: kind, Reason: reason, SafeAction: "核对系统留证目录与磁盘空间", PendingSupplement: &pending}
 }
 
 func storageProcessConfigChanges(old, current storageProcessConfig) string {
