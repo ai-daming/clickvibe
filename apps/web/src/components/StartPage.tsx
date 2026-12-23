@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import AttachmentEditor, { addPastedFiles, type AttachmentSet } from './AttachmentEditor'
-import { apiPost, apiPostForm } from '../api/client'
+import { apiTalk } from '../api/client'
 import type { TalkTurn } from '../api/types'
 import { newClientRef } from '../lib/attachments'
 
@@ -10,6 +10,7 @@ import { newClientRef } from '../lib/attachments'
 interface Props {
   projects: string[]
   modelEnabled: boolean
+  roundTimeoutMs?: number
   onCreated: (turn: TalkTurn) => void
 }
 
@@ -31,7 +32,7 @@ export function loadLastProject(): string {
   }
 }
 
-export default function StartPage({ projects, modelEnabled, onCreated }: Props) {
+export default function StartPage({ projects, modelEnabled, roundTimeoutMs, onCreated }: Props) {
   const [text, setText] = useState('')
   const [project, setProject] = useState(() => loadLastProject())
   const [atts, setAtts] = useState<AttachmentSet>({ files: [], refs: [] })
@@ -71,15 +72,7 @@ export default function StartPage({ projects, modelEnabled, onCreated }: Props) 
         attachments: atts.refs.filter((r) => r.name && r.ref),
         client_ref: newClientRef(),
       }
-      let turn: TalkTurn
-      if (atts.files.length) {
-        const form = new FormData()
-        form.append('payload', JSON.stringify(payload))
-        for (const f of atts.files) form.append('files', f.file)
-        turn = await apiPostForm<TalkTurn>('/api/conversations/talk', form)
-      } else {
-        turn = await apiPost<TalkTurn>('/api/conversations/talk', payload)
-      }
+      const turn = await apiTalk<TalkTurn>(payload, atts.files.map((f) => f.file), roundTimeoutMs)
       try {
         localStorage.setItem(lastProjectKey(), project)
       } catch {
