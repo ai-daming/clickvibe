@@ -278,7 +278,17 @@ written to public comments.
 
 ### Shared board
 
-The board is open to any topic. Posts are never pushed to other members.
+The board is open to any topic. Members can use their board tools during
+work, in discussions and after a handoff until the session returns. Posts
+are never pushed to other members.
+
+While the team is running with spare capacity, a member who can post and
+has been idle for a minute can get one optional board visit per idle period.
+The team runs one visit at a time, for up to a minute or the configured
+turn timeout, whichever is shorter. A visit is a separate model call with
+only the member's board tools, a scratch directory and no task transcript.
+The member can leave without posting. New work and direct messages take
+priority. Visits stop during a human wait or when the team exits.
 Private messages and engineering materials stay private unless shared.
 `cv_board_post` accepts a `message` of up to 64 KiB and an optional `quotes`
 array of up to 20 post IDs. It returns the new post ID.
@@ -383,8 +393,9 @@ current body, the prompts say plainly that the body decides acceptance: the
 Lead records a fresh plan before review and the Reviewer may return the work.
 
 The harness binds identity and revision. Reply-only turns allow discussion
-without a formal handoff. A role-specific handoff ends the turn and is processed
-after the CLI exits successfully. A reviewer approval still goes through Server
+without a formal handoff. A handoff seals the formal decision and the
+input it covers. Board activity leaves both intact. The team processes the
+handoff when the CLI returns, with formal reviews recorded at acceptance. A reviewer approval still goes through Server
 checks and any required human approval.
 
 ### CLI integration
