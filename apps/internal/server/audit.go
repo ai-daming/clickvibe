@@ -353,3 +353,36 @@ func manualDecisionEffect(a p.Action, d *decision) string {
 		return ""
 	}
 }
+
+// auditApprovalJudgment records the current candidate's approval decision with
+// the original human's channel credentials and both Git comparison endpoints.
+func (s *Server) auditApprovalJudgment(pr p.Project, i p.Issue, d *decision, stage string, judgment approvalJudgment) {
+	x := d.Delivery
+	t := judgment.Inherited
+	if t == nil {
+		if judgment.NeedsApproval {
+			if stage == "queue" {
+				s.auditDelivery(pr, i, d, stage, attemptNoted, "不沿用原批准，需重新人工审批："+judgment.Reason)
+			} else {
+				s.auditDelivery(pr, i, d, stage, attemptRefused, judgment.Reason)
+			}
+		}
+		return
+	}
+	comparison := "受保护路径差异与原候选一致"
+	if wide, _ := branchApprovalRequirement(pr); wide {
+		comparison = "整份业务改动与原候选一致"
+	}
+	detail := fmt.Sprintf("沿用原人工批准：原批准候选 %s（基线 %s），当前候选 %s（基线 %s），%s，免二次审批。审批凭据 渠道 %s，操作者 %s，请求 %s。",
+		t.Head, t.Base, x.PR.Head, x.PR.Base, comparison, t.Source, t.Actor, t.RequestID)
+	if err := s.recordAudit(p.Event{
+		Project: pr.Name, Issue: i.ID, Agent: "server", Role: "server", Kind: deliveryKind,
+		To: stage + "/" + attemptNoted, Candidate: x.PR.Head, ReviewRound: x.Review.Round, Text: p.Diagnostic(detail),
+		Audit: &p.Audit{
+			Source: t.Source, Actor: t.Actor, RequestID: t.RequestID, MessageID: t.MessageID,
+			Entry: "approval_reuse", Version: x.PR.Base, Outcome: attemptNoted, Effect: comparison,
+		},
+	}); err != nil {
+		s.issueArchNote("approval audit "+pr.Name+"#"+i.ID, err)
+	}
+}

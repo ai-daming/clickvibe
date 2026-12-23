@@ -154,7 +154,7 @@ func TestQueueHeadPendingChecksAdvancesWithoutHostList(t *testing.T) {
 // re-verification on the moved target instead of merging on a base its
 // checks never ran on.
 func TestQueuePublishedBaseDriftRequeuesInsteadOfMerging(t *testing.T) {
-	s, f, pr, _ := setup(t, false)
+	s, f, pr, _ := setup(t, true)
 	j, r := parkOne(t, s, f, pr)
 	ctx := t.Context()
 	vj, err := s.Claim(ctx)
@@ -170,6 +170,17 @@ func TestQueuePublishedBaseDriftRequeuesInsteadOfMerging(t *testing.T) {
 	drift := &driftHost{fixture: f, lookupBase: f.base, baseSequence: []string{dispatchBase, f.base}}
 	s.hosts[pr.Name] = drift
 	if err := s.Finish(ctx, vj.Claim, verifyResult(r, syn)); err != nil {
+		t.Fatal(err)
+	}
+	// The synthesized candidate parks for a fresh approval first (#667);
+	// the approval of the exact synthesis then issues the merge whose
+	// authoritative base read reports the moved target and re-queues the
+	// candidate with its exact provenance.
+	if d := readDecisionOr(t, ctx, pr, "opaque"); d.Hold != "approval" || d.Delivery == nil || d.Delivery.PR.Head != syn {
+		t.Fatalf("the manual candidate must wait for approval of the synthesis: %+v", d)
+	}
+	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: "opaque", Head: syn,
+		Source: "web", Actor: "web:basic:alice", RequestID: "req-synth-667"}); err != nil {
 		t.Fatal(err)
 	}
 	if f.merges != 0 || f.closes != 0 || f.records != 0 {
@@ -196,11 +207,39 @@ func TestQueuePublishedBaseDriftRequeuesInsteadOfMerging(t *testing.T) {
 	if err := s.Finish(ctx, vj2.Claim, verifyResult(r, syn2)); err != nil {
 		t.Fatal(err)
 	}
-	if f.merges != 1 {
-		t.Fatalf("the fresh synthesis merges in order: %+v", f)
+	// The identical patch re-synthesized purely on the moved tip inherits
+	// the carried fresh approval (#667) and merges without another click:
+	// the fresh approval bound the exact synthesis on its own baseline, and
+	// the pure mechanical advance keeps the whole approved change.
+	if f.merges != 1 || f.closes != 1 {
+		t.Fatalf("the re-synthesis must inherit the carried approval and merge: %+v", f)
 	}
-	if d2, err := readDecision(ctx, pr, "opaque"); err != nil || d2.Hold != "closed" {
-		t.Fatalf("the delivery closed: %+v %+v", d2.Hold, err)
+	d2 := readDecisionOr(t, ctx, pr, "opaque")
+	if d2.Hold != "closed" || d2.Delivery == nil || d2.Delivery.PR.Head != syn2 {
+		t.Fatalf("the delivery closed on the exact inherited synthesis: %+v", d2)
+	}
+	// The inherited authorization keeps the exact approval binding: the
+	// synthesized head the human approved, on the baseline it was approved
+	// against, with its channel credentials — never a fabricated review.
+	if a := d2.Delivery.Approval; a == nil || a.Head != syn || a.Base != dispatchBase ||
+		a.Source != "web" || a.Actor != "web:basic:alice" || a.RequestID != "req-synth-667" {
+		t.Fatalf("the inherited trace must keep the exact approved synthesis binding: %+v", a)
+	}
+	if d2.Delivery.Queue == nil || d2.Delivery.Queue.Origin != r.Head || d2.Delivery.Queue.Synth != syn2 ||
+		d2.Delivery.Queue.SynthBase != f.base {
+		t.Fatalf("the derivation must name the reviewed origin and the final synthesis: %+v", d2.Delivery.Queue)
+	}
+	// The audit keeps the full derivation: the approved synthesis, its
+	// baseline, the final synthesis and the no-difference verdict.
+	var inherited *p.Event
+	for _, e := range deliveryAuditEvents(t, s, pr, "opaque") {
+		if e.To == "queue/noted" && strings.Contains(e.Text, "沿用原人工批准") && strings.Contains(e.Text, syn2) {
+			inherited = &e
+		}
+	}
+	if inherited == nil || inherited.Candidate != syn2 || !strings.Contains(inherited.Text, syn) ||
+		!strings.Contains(inherited.Text, "免二次审批") {
+		t.Fatalf("the inheritance audit must record the approved synthesis and the final one: %+v", inherited)
 	}
 }
 
