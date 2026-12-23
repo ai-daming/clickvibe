@@ -28,25 +28,40 @@ function renderChat(
     onRefresh: vi.fn(), onActionBusyChange: vi.fn(), onConflict: vi.fn(), onApprovalError: vi.fn(), onLocate: vi.fn(),
   }
   const approveIntent = { current: null }
-  const pane = (nextConv: typeof conv, nextItem = item) => (
+  const pane = (nextConv: typeof conv, nextItem = item, branch = options.targetBranch) => (
     <ChatPane
       conv={nextConv}
       item={nextItem}
       modelEnabled
       actionBusy={false}
       approveIntent={approveIntent}
-      targetBranch={options.targetBranch}
+      targetBranch={branch}
       {...callbacks}
     />
   )
   const view = render(pane(conv))
-  return { ...callbacks, approveIntent, update: (n: typeof conv, i: Item | undefined = item) => view.rerender(pane(n, i)) }
+  return {
+    ...callbacks,
+    approveIntent,
+    update: (n: typeof conv, i: Item | undefined = item, branch = options.targetBranch) =>
+      view.rerender(pane(n, i, branch)),
+  }
 }
 
-function approvalItem(approval?: ApprovalContext, url?: string): Item {
+function approvalItem(
+  approval?: ApprovalContext,
+  url?: string,
+  candidate: { head?: string; base?: string } = {},
+): Item {
   return makeItem({
     status: 'approval',
-    pr: { id: 'p1', branch: 'candidate', head: 'abcd1234ef56', base: baseline, ...(url ? { url } : {}) },
+    pr: {
+      id: 'p1',
+      branch: 'candidate',
+      head: candidate.head ?? 'abcd1234ef56',
+      base: candidate.base ?? baseline,
+      ...(url ? { url } : {}),
+    },
     ...(approval ? { approval } : {}),
   })
 }
@@ -285,6 +300,157 @@ describe('V4 scenario 13: delivery approval card in the execution timeline', () 
     renderChat(makeConv({ issue_id: '42' }), { ...base, status: 'closed', pr: { ...base.pr, merged: true } })
     expect(screen.getByTestId('delivery-status')).toHaveTextContent('已交付')
     expect(screen.queryAllByRole('button', { name: '批准交付' })).toHaveLength(0)
+  })
+
+  it('wraps a long target branch on narrow screens instead of clipping it', () => {
+    vi.stubGlobal('fetch', vi.fn())
+    const longBranch = 'release/' + 'approval-candidate-'.repeat(12) + 'final'
+    renderChat(makeConv({ issue_id: '42' }), approvalItem(fullApproval), { targetBranch: longBranch })
+    const branch = screen.getByTestId('delivery-target-branch')
+    expect(branch).toHaveTextContent(`目标分支 ${longBranch}`)
+    expect(branch).toHaveClass('[overflow-wrap:anywhere]')
+  })
+
+  it('shows a measured zero-file candidate when Go omits files on an all-zero record', () => {
+    vi.stubGlobal('fetch', vi.fn())
+    // Go's encoding/json omits omitempty Files when the slice is empty: the
+    // decoded payload has no files key at all, while stats are measured zeros
+    // and there is no failure reason.
+    const omitted: ApprovalContext = JSON.parse(JSON.stringify({
+      ...fullApproval,
+      files: undefined,
+      detail_unavailable: undefined,
+      stats: { files: 0, additions: 0, deletions: 0 },
+    })) as ApprovalContext
+    expect('files' in omitted).toBe(false)
+    expect(omitted.detail_unavailable).toBeUndefined()
+    renderChat(makeConv({ issue_id: '42' }), approvalItem(omitted, 'https://github.com/ai-daming/clickvibe/pull/9'))
+    const panel = screen.getByTestId('approval-evidence')
+    expect(panel).toHaveTextContent('改动统计：0 个文件，+0 / −0')
+    expect(panel).toHaveTextContent('当前候选逐文件变更（0 个文件）')
+    expect(within(panel).getByRole('list', { name: '当前候选逐文件变更' })).toBeEmptyDOMElement()
+    expect(within(panel).queryByTestId('files-unavailable')).not.toBeInTheDocument()
+    expect(within(panel).getByRole('link', { name: '查看候选 PR' })).toBeInTheDocument()
+  })
+
+  it('prompts a re-read and folds new evidence when polling moves approval A to matching candidate B', async () => {
+    vi.stubGlobal('fetch', vi.fn())
+    const user = userEvent.setup()
+    const headA = 'aaaa11112222bbbb'
+    const headB = 'bbbb33334444cccc'
+    const approvalA: ApprovalContext = {
+      ...fullApproval,
+      head: headA,
+      reason: '候选 A 命中受保护路径',
+      files: [{ path: 'apps/web/src/a.tsx', additions: 1, deletions: 0 }],
+    }
+    const approvalB: ApprovalContext = {
+      ...fullApproval,
+      head: headB,
+      reason: '候选 B 命中受保护路径',
+      review_summary: '候选 B 独立审查通过',
+      files: [{ path: 'apps/web/src/b.tsx', additions: 2, deletions: 0 }],
+    }
+    const itemA = approvalItem(approvalA, 'https://github.com/ai-daming/clickvibe/pull/9', { head: headA })
+    const itemB = approvalItem(approvalB, 'https://github.com/ai-daming/clickvibe/pull/10', { head: headB })
+    const { update } = renderChat(makeConv({ issue_id: '42' }), itemA, { targetBranch: 'main' })
+    const card = screen.getByTestId('delivery-approval-card')
+    await user.click(within(card).getByText('展开审批依据（变更统计、逐文件变更、保护路径、审查与 CI）'))
+    expect(screen.getByTestId('approval-evidence')).toHaveTextContent('审批原因：候选 A 命中受保护路径')
+    expect(card.querySelector('details')?.open).toBe(true)
+
+    update(makeConv({ issue_id: '42' }), itemB)
+    const alert = screen.getByTestId('candidate-changed')
+    expect(alert).toHaveAttribute('role', 'status')
+    expect(alert).toHaveTextContent('审批候选已更新')
+    expect(alert).toHaveTextContent('旧候选 aaaa11112222')
+    expect(alert).toHaveTextContent('当前候选 bbbb33334444')
+    expect(alert).toHaveTextContent('请重新核对当前候选的审批依据后再批准')
+    // B's evidence matches B, but the expanded view is folded for a re-read.
+    expect(card.querySelector('details')?.open).toBe(false)
+    expect(card).toHaveTextContent('批准仅对当前候选 bbbb333344 生效')
+
+    await user.click(within(card).getByText('展开审批依据（变更统计、逐文件变更、保护路径、审查与 CI）'))
+    const panel = screen.getByTestId('approval-evidence')
+    expect(panel).toHaveTextContent('依据对应候选：bbbb33334444')
+    expect(panel).toHaveTextContent('审批原因：候选 B 命中受保护路径')
+    expect(panel).toHaveTextContent('apps/web/src/b.tsx +2 / −0')
+    expect(panel).not.toHaveTextContent('候选 A 命中受保护路径')
+    expect(panel).not.toHaveTextContent('apps/web/src/a.tsx')
+    expect(within(panel).getByRole('link', { name: '查看候选 PR' })).toHaveAttribute(
+      'href',
+      'https://github.com/ai-daming/clickvibe/pull/10',
+    )
+  })
+
+  it('prompts a re-read when polling changes only the baseline to one with matching evidence', async () => {
+    vi.stubGlobal('fetch', vi.fn())
+    const user = userEvent.setup()
+    const head = 'cccc55556666dddd'
+    const oldBase = '0ldba5e000000000000000000000000000000000'
+    const newBase = 'a11ba5e00000000000000000000000000000000'
+    const approvalA: ApprovalContext = { ...fullApproval, head, base: oldBase, reason: '旧基线依据' }
+    const approvalB: ApprovalContext = {
+      ...fullApproval, head, base: newBase, reason: '新基线依据', files: [{ path: 'docs/baseline.md', additions: 1, deletions: 1 }],
+    }
+    const itemA = approvalItem(approvalA, 'https://github.com/ai-daming/clickvibe/pull/9', { head, base: oldBase })
+    const itemB = approvalItem(approvalB, 'https://github.com/ai-daming/clickvibe/pull/9', { head, base: newBase })
+    const { update } = renderChat(makeConv({ issue_id: '42' }), itemA, { targetBranch: 'main' })
+    const card = screen.getByTestId('delivery-approval-card')
+
+    update(makeConv({ issue_id: '42' }), itemB)
+    const alert = screen.getByTestId('candidate-changed')
+    expect(alert).toHaveTextContent('审批候选已更新')
+    expect(alert).toHaveTextContent('旧候选 cccc55556666 / 基线 0ldba5e00000')
+    expect(alert).toHaveTextContent('当前候选 cccc55556666 / 基线 a11ba5e00000')
+    expect(alert).toHaveTextContent('请重新核对当前候选的审批依据后再批准')
+    expect(card.querySelector('details')?.open).toBe(false)
+    await user.click(within(card).getByText('展开审批依据（变更统计、逐文件变更、保护路径、审查与 CI）'))
+    const panel = screen.getByTestId('approval-evidence')
+    expect(panel).toHaveTextContent('依据对应候选：cccc55556666（基线 SHA a11ba5e00000）')
+    expect(panel).toHaveTextContent('审批原因：新基线依据')
+    expect(panel).toHaveTextContent('docs/baseline.md +1 / −1')
+    expect(panel).not.toHaveTextContent('旧基线依据')
+  })
+
+  it('does not treat the same issue number in another project as a candidate change', async () => {
+    vi.stubGlobal('fetch', vi.fn())
+    const user = userEvent.setup()
+    const headA = 'aaaa11112222bbbb'
+    const headB = 'bbbb33334444cccc'
+    const itemA = approvalItem(
+      { ...fullApproval, head: headA, reason: '项目 demo 的审批依据' },
+      'https://github.com/ai-daming/clickvibe/pull/9',
+      { head: headA },
+    )
+    const itemB = {
+      ...approvalItem(
+        { ...fullApproval, head: headB, reason: '另一个项目的审批依据' },
+        'https://github.com/other/repo/pull/1',
+        { head: headB },
+      ),
+      project: 'other',
+      issue: { id: '42', title: '另一个项目的同号工单', body: '' },
+    }
+    const { update } = renderChat(
+      makeConv({ id: 'issue:demo#42', project: 'demo', issue_id: '42' }),
+      itemA,
+      { targetBranch: 'main' },
+    )
+    update(
+      makeConv({ id: 'issue:other#42', project: 'other', issue_id: '42' }),
+      itemB,
+      'release/other',
+    )
+    const card = screen.getByTestId('delivery-approval-card')
+    expect(card).toHaveTextContent('项目 other · Issue #42')
+    expect(screen.queryByTestId('candidate-changed')).not.toBeInTheDocument()
+    expect(card.querySelector('details')?.open).toBe(false)
+    await user.click(within(card).getByText('展开审批依据（变更统计、逐文件变更、保护路径、审查与 CI）'))
+    const panel = screen.getByTestId('approval-evidence')
+    expect(panel).toHaveTextContent('审批原因：另一个项目的审批依据')
+    expect(panel).toHaveTextContent('依据对应候选：bbbb33334444')
+    expect(panel).not.toHaveTextContent('项目 demo 的审批依据')
   })
 
   it('sending an ordinary comment never approves and leaves the card untouched', async () => {

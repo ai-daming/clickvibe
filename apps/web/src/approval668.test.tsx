@@ -155,6 +155,11 @@ describe('#668 Web Console approval evidence', () => {
     expect(panel).toHaveTextContent('审批原因：' + reason)
     expect(panel).toHaveTextContent('托管 CI：暂不可用')
     expect(panel).not.toHaveTextContent('再次审批原因：')
+    if (stats === '0 个文件，+0 / −0') {
+      // Go omits files for zero files; measured all-zero stats stay 0 files.
+      expect(panel).toHaveTextContent('当前候选逐文件变更（0 个文件）')
+      expect(within(panel).queryByTestId('files-unavailable')).not.toBeInTheDocument()
+    }
 
     const links = within(panel).queryAllByRole('link')
     if (linkVisible) {

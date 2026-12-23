@@ -19,6 +19,10 @@ function statsAvailable(stats: ApprovalStats | undefined | null): stats is Appro
   )
 }
 
+function measuredZero(stats?: ApprovalStats | null): boolean {
+  return statsAvailable(stats) && stats.files === 0 && stats.additions === 0 && stats.deletions === 0
+}
+
 export function approvalStatsText(stats?: ApprovalStats | null): string {
   return statsAvailable(stats)
     ? `${stats.files} 个文件，+${stats.additions} / −${stats.deletions}`
@@ -75,6 +79,12 @@ export default function ApprovalEvidence({
   const base = stringValue(approval?.base)
   const hasRecord = !!approval && typeof approval === 'object'
   const detailCause = stringValue(approval?.detail_unavailable)
+  // Go omits an empty Files slice. With all-zero stats, no failure reason and
+  // a present record, that omission is a real measured zero-file candidate,
+  // not missing detail.
+  const knownChanges = changes ?? (
+    !detailCause && hasRecord && measuredZero(approval?.stats) ? [] : null
+  )
 
   return (
     <section
@@ -100,11 +110,11 @@ export default function ApprovalEvidence({
         </div>
       )}
       <p className="mt-1">{`改动统计：${statsText}`}</p>
-      {changes ? (
+      {knownChanges !== null ? (
         <div className="mt-2">
-          <h4 className="font-medium">{`当前候选逐文件变更（${changes.length} 个文件）`}</h4>
+          <h4 className="font-medium">{`当前候选逐文件变更（${knownChanges.length} 个文件）`}</h4>
           <ul tabIndex={0} aria-label="当前候选逐文件变更" className="mt-1 max-h-56 list-disc overflow-auto pl-5 text-xs">
-            {changes.map((change, i) => (
+            {knownChanges.map((change, i) => (
               <li key={i} className="whitespace-pre-wrap [overflow-wrap:anywhere]">{fileChangeText(change)}</li>
             ))}
           </ul>
