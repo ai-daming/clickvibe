@@ -31,6 +31,7 @@ import (
 // GIT_CONFIG_COUNT/GIT_CONFIG_KEY_n/GIT_CONFIG_VALUE_n tuple (arbitrary git
 // config, e.g. http.extraHeader with credentials).
 func checkCredentialEnv(key string) bool {
+	key = envKey(key)
 	switch key {
 	case "PI_CODING_AGENT_DIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR":
 		return true

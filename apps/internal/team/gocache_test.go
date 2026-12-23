@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
@@ -24,6 +23,7 @@ func TestBuildCacheContextPathIsManaged(t *testing.T) {
 	t.Setenv("GOCACHE", "") // serial test: isolate the ambient environment
 	cfgCache := filepath.Join(t.TempDir(), "go-cache")
 	tk := &team{dir: t.TempDir(), cachePath: cfgCache}
+	defer tk.releaseCacheLease()
 	cache, err := tk.buildCache()
 	if err != nil {
 		t.Fatal(err)
@@ -44,8 +44,8 @@ func TestBuildCacheContextPathIsManaged(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer other.Close()
-	if err := syscall.Flock(int(other.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
-		syscall.Flock(int(other.Fd()), syscall.LOCK_UN)
+	if err := tryLockTestFileExclusive(other); err == nil {
+		_ = unlockStateFile(other)
 		t.Fatal("the team must hold a shared lease on the managed cache")
 	}
 }
@@ -54,7 +54,9 @@ func TestBuildCacheTwoTeamsShareLease(t *testing.T) {
 	t.Setenv("GOCACHE", "") // serial test: isolate the ambient environment
 	cfgCache := filepath.Join(t.TempDir(), "go-cache")
 	first := &team{dir: t.TempDir(), cachePath: cfgCache}
+	defer first.releaseCacheLease()
 	second := &team{dir: t.TempDir(), cachePath: cfgCache}
+	defer second.releaseCacheLease()
 	a, err := first.buildCache()
 	if err != nil {
 		t.Fatal(err)
@@ -148,6 +150,7 @@ func TestBuildCacheConcurrentIsStableAndLeasesOnce(t *testing.T) {
 	t.Setenv("GOCACHE", "") // serial test: isolate the ambient environment
 	cfgCache := filepath.Join(t.TempDir(), "go-cache")
 	tk := &team{dir: t.TempDir(), cachePath: cfgCache}
+	defer tk.releaseCacheLease()
 	const n = 8
 	paths := make(chan string, n)
 	errs := make(chan error, n)
@@ -187,12 +190,12 @@ func TestCacheLeaseProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer probe.Close()
-	err = syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	err = tryLockTestFileExclusive(probe)
 	if err == nil {
-		syscall.Flock(int(probe.Fd()), syscall.LOCK_UN)
+		_ = unlockStateFile(probe)
 		t.Fatal("the live run must hold a shared lease that blocks an exclusive trim")
 	}
-	if errno, ok := err.(syscall.Errno); !ok || errno != syscall.EWOULDBLOCK {
+	if !lockTestConflict(err) {
 		t.Fatalf("the trim probe must be blocked with EWOULDBLOCK, got: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(want, "fakebin", "lead.probe-ran"), []byte("blocked"), 0o600); err != nil {
@@ -248,10 +251,10 @@ func TestRunReleasesCacheLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer probe.Close()
-	if err := syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := tryLockTestFileExclusive(probe); err != nil {
 		t.Fatalf("the run must release its cache lease when it ends: %v", err)
 	}
-	syscall.Flock(int(probe.Fd()), syscall.LOCK_UN)
+	_ = unlockStateFile(probe)
 }
 
 // Without a configured cache in the context the run must serve from the
@@ -302,7 +305,7 @@ func TestBuildCacheLeaseFailureFallsBackTeamLocal(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer blocker.Close()
-	if err := syscall.Flock(int(blocker.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := tryLockTestFileExclusive(blocker); err != nil {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
@@ -323,7 +326,7 @@ func TestBuildCacheLeaseFailureFallsBackTeamLocal(t *testing.T) {
 	if strings.Contains(tk.cacheIssue, cfgCache) {
 		t.Fatalf("the cache path must not leak into the record: %q", tk.cacheIssue)
 	}
-	syscall.Flock(int(blocker.Fd()), syscall.LOCK_UN)
+	_ = unlockStateFile(blocker)
 }
 
 // A managed cache Ensure refuses — a foreign, unmarked directory — must

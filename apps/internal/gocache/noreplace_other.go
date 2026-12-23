@@ -1,17 +1,11 @@
-//go:build !linux && !darwin
+//go:build !darwin && !linux && !windows
 
 package gocache
 
-import "errors"
+import "os"
 
-// noReplaceSupported reports whether this platform has an atomic
-// no-replace move for marker publication. Without one, publication falls
-// back to link, which also never replaces an existing entry; the
-// momentary two-link state that path can produce is handled by the
-// adoption grace in publishMarkerWith.
-const noReplaceSupported = false
-
-// renameNoReplace is never called where noReplaceSupported is false.
-func renameNoReplace(int, string, string) error {
-	return errors.New("no-replace rename is not supported on this platform")
+// A hard link also refuses to replace the target. The common code drops
+// the temporary second link immediately after installation.
+func installNoReplace(root *os.Root, staging, marker string) error {
+	return root.Link(staging, marker)
 }
