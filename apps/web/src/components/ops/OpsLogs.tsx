@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { apiGet, apiPost } from '../../api/client'
-import type { LogAttachmentView, LogEventView, LogsResponse } from '../../api/types'
+import { apiGet, apiPost, ApiError } from '../../api/client'
+import type { LogAttachmentView, LogEventView, LogGapView, LogsResponse } from '../../api/types'
 import CollabView from '../CollabView'
 import LogList from './LogList'
-import { locateToLogFilters } from './locate'
+import { describeLocate, locateToLogFilters } from './locate'
 import type { OpsViewProps } from './contracts'
 
 // 原始日志 view (issue #628): GET /api/logs with the project / issue /
-// profile / kind / agent / session / since / limit filters, NDJSON export
-// through /api/logs/export, per-artifact long-term keep through
+// profile / kind / agent / session / since / until / limit filters, NDJSON
+// export through /api/logs/export, per-artifact long-term keep through
 // POST /api/logs/artifact/pin, and the collaboration & review replay
 // opened by project+issue (closed historical issues included) by
 // reusing the shared CollabView. Every read rides apiGet's no-store and
@@ -16,31 +16,63 @@ import type { OpsViewProps } from './contracts'
 // fetch because the payload is NDJSON, not JSON. All rendering goes
 // through React text nodes — no raw HTML injection anywhere.
 //
-// Issue #646 wave 1: the row rendering moved into the shared LogList so
-// the usage / per-issue drill-down views reuse the same list, and this
-// view accepts `initialLocate` (from another entry via the shell) plus
-// `onLocate` to emit drill-downs. Drill-down replaces the parameters of
-// this single top-level list — rows never nest another list.
+// Issue #646: this view reads through the index path (page=1), so the
+// response carries next_cursor/coverage/complete/incomplete: pagination
+// appends with the opaque cursor, an explicit false `complete` renders the
+// unscanned gaps (a partial result never pretends to be complete — gaps
+// accumulate across pages, never dropped), and a canceled mid-scan request
+// surfaces as its own cancelled wording. The additive locate filters
+// (call/model/provider/to/result/pr/commit/candidate/digest/delegation/
+// message_id/q) map into the same query. The shell owns cross-entry
+// navigation: `initialLocate` seeds one search on mount, `initialCollab`
+// opens the inline replay, and every row locate is passed straight back
+// through `onLocate` — this list never re-fires a query from a row click.
 
 /** The text filters this view exposes on top of the shared project filter. */
 interface LogFilters {
   issue: string
   profile: string
   kind: string
+  to: string
   agent: string
   session: string
   since: string
+  until: string
   limit: string
+  call: string
+  model: string
+  provider: string
+  result: string
+  pr: string
+  commit: string
+  candidate: string
+  digest: string
+  delegation: string
+  messageId: string
+  q: string
 }
 
 const EMPTY_FILTERS: LogFilters = {
   issue: '',
   profile: '',
   kind: '',
+  to: '',
   agent: '',
   session: '',
   since: '',
+  until: '',
   limit: '',
+  call: '',
+  model: '',
+  provider: '',
+  result: '',
+  pr: '',
+  commit: '',
+  candidate: '',
+  digest: '',
+  delegation: '',
+  messageId: '',
+  q: '',
 }
 
 /** One snapshot of the filters, serialized for both the list and the export. */
@@ -54,10 +86,55 @@ function buildQuery(project: string, f: LogFilters): string {
   put('issue', f.issue)
   put('profile', f.profile)
   put('kind', f.kind)
+  put('to', f.to)
   put('agent', f.agent)
   put('session', f.session)
   put('since', f.since)
+  put('until', f.until)
   put('limit', f.limit)
+  put('call', f.call)
+  put('model', f.model)
+  put('provider', f.provider)
+  put('result', f.result)
+  put('pr', f.pr)
+  put('commit', f.commit)
+  put('candidate', f.candidate)
+  put('digest', f.digest)
+  put('delegation', f.delegation)
+  put('message_id', f.messageId)
+  put('q', f.q)
+  return v.toString()
+}
+
+/** Local wording for a canceled mid-scan read — never a fake-complete. */
+function readErrorText(err: unknown): string {
+  if (err instanceof ApiError && err.status === 499) return '查询已取消，本页结果不完整，请重新查询'
+  return err instanceof Error ? err.message : '读取日志失败'
+}
+
+/** Derive the completeness state from one page, never forgetting an
+ * earlier page's gap: once a result reported `complete=false`, a later
+ * complete-looking page cannot make the accumulated result look complete. */
+function nextComplete(prev: boolean | null, page: LogsResponse): boolean | null {
+  if (prev === false || page.complete === false) return false
+  if ((page.incomplete?.length ?? 0) > 0) return false
+  return typeof page.complete === 'boolean' ? page.complete : null
+}
+
+/** Locate fields that are display-only (no /api/logs filter key). */
+function unmappedLocate(locate: unknown): string[] {
+  if (!locate || typeof locate !== 'object') return []
+  const l = locate as Record<string, unknown>
+  const out: string[] = []
+  if (typeof l.attempt === 'number') out.push(`尝试 ${l.attempt}`)
+  return out
+}
+
+/** Continuation request: the cursor replaces the explicit first-page marker. */
+function withCursor(query: string, cursor: string): string {
+  const v = new URLSearchParams(query)
+  v.delete('page')
+  v.set('cursor', cursor)
   return v.toString()
 }
 
@@ -87,12 +164,20 @@ export default function OpsLogs({
   const [collab, setCollab] = useState<{ project: string; issue: string } | null>(
     () => initialCollab ?? null,
   )
+  const [nextCursor, setNextCursor] = useState<string | null>(null)
+  const [complete, setComplete] = useState<boolean | null>(null)
+  const [gaps, setGaps] = useState<LogGapView[]>([])
+  const [coverageThrough, setCoverageThrough] = useState<string>('')
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [exportWarn, setExportWarn] = useState<string | null>(null)
   const gen = useRef(0)
 
   // A locate handed in by another entry (global logs / single issue /
-  // usage) pre-fills the filters; run one search on mount for it.
+  // usage) pre-fills the filters; run one search on mount for it. A collab
+  // scope resolved by the shell opens the replay panel directly.
   const located = useRef(initialLocate ?? null)
   useEffect(() => {
+    if (initialCollab) setCollab(initialCollab)
     if (located.current) {
       located.current = null
       void search()
@@ -104,44 +189,124 @@ export default function OpsLogs({
     setFilters((f) => ({ ...f, [key]: raw }))
 
   // A shared-project change must not silently keep a replay (or a locate's
-  // auto-search filters) scoped to another project: close a foreign replay
-  // and drop the inherited filters once. No fetch happens here — the next
-  // search is user-initiated, so switching projects never re-fires the old
-  // locate.
+  // auto-search filters) scoped to another project: close a foreign replay,
+  // drop the inherited filters once, and clear the previous query result —
+  // its pagination cursor and gaps belong to another scope and an old
+  // in-flight response must never bleed into the new project's view. No
+  // fetch happens here — the next search is user-initiated, so switching
+  // projects never re-fires the old locate.
   const scopeRef = useRef(project)
   useEffect(() => {
     if (scopeRef.current === project) return
     scopeRef.current = project
+    gen.current += 1 // invalidate any in-flight page/search of the old scope
     setCollab((c) => (c && c.project !== project ? null : c))
     setFilters(() => ({ ...EMPTY_FILTERS }))
+    setQuery(null)
+    setEvents([])
+    setNextCursor(null)
+    setComplete(null)
+    setGaps([])
+    setCoverageThrough('')
+    setError(null)
+    setLoading(false)
+    setLoadingMore(false)
+    setExportError(null)
+    setExportWarn(null)
+    setPinBanner(null)
   }, [project])
 
   const search = useCallback(async () => {
     const mine = ++gen.current
     const q = buildQuery(project, filters)
+    const base = q ? `${q}&page=1` : 'page=1'
+    // A new query starts from a clean result: the previous page set,
+    // cursor, gaps and coverage belong to the old selection and never mix
+    // with the incoming one, even while the new request is in flight.
     setLoading(true)
+    setLoadingMore(false)
+    setQuery(null)
+    setEvents([])
+    setNextCursor(null)
+    setComplete(null)
+    setGaps([])
+    setCoverageThrough('')
     setError(null)
     setExportError(null)
+    setExportWarn(null)
     setPinBanner(null)
     try {
-      const page = await apiGet<LogsResponse>(`/api/logs?${q}`)
+      const page = await apiGet<LogsResponse>(`/api/logs?${base}`)
       if (mine !== gen.current) return
-      setQuery(q)
+      setQuery(base)
       setEvents(page.events ?? [])
+      setNextCursor(page.next_cursor || null)
+      setComplete(nextComplete(null, page))
+      setGaps(page.incomplete ?? [])
+      setCoverageThrough(page.coverage?.through || '')
     } catch (err) {
       if (mine !== gen.current) return
       setQuery(null)
-      setEvents([]) // a failed or empty search never leaves stale rows behind
-      setError(err instanceof Error ? err.message : '读取日志失败')
+      setEvents([]) // a failed, canceled or empty search never leaves stale rows behind
+      setNextCursor(null)
+      setComplete(null)
+      setGaps([])
+      setCoverageThrough('')
+      setError(readErrorText(err))
     } finally {
       if (mine === gen.current) setLoading(false)
     }
   }, [project, filters])
 
+  // Append the next index page with the opaque cursor. The cursor is bound
+  // to the exact filter fingerprint server-side; a mismatching cursor is a
+  // redacted 400 and the failure is surfaced without corrupting the pages
+  // already shown. Gaps accumulate: a gap reported for an earlier page is
+  // never dropped just because a later page came back complete. A new
+  // search or project switch bumps `gen`, so an old page response can never
+  // append into the new scope.
+  const loadMore = useCallback(async () => {
+    if (!query || !nextCursor) return
+    const mine = ++gen.current
+    setLoadingMore(true)
+    setError(null)
+    try {
+      const page = await apiGet<LogsResponse>(
+        `/api/logs?${withCursor(query, nextCursor)}`,
+      )
+      if (mine !== gen.current) return
+      setEvents((prev) => [...prev, ...(page.events ?? [])])
+      setNextCursor(page.next_cursor || null)
+      setComplete((prev) => nextComplete(prev, page))
+      setGaps((prev) => {
+        const seen = new Set(prev.map((g) => `${g.scope}\u0000${g.reason}`))
+        const fresh = (page.incomplete ?? []).filter((g) => !seen.has(`${g.scope}\u0000${g.reason}`))
+        return fresh.length > 0 ? [...prev, ...fresh] : prev
+      })
+      if (page.coverage?.through) setCoverageThrough(page.coverage.through)
+    } catch (err) {
+      if (mine !== gen.current) return
+      setError(readErrorText(err))
+    } finally {
+      if (mine === gen.current) setLoadingMore(false)
+    }
+  }, [query, nextCursor])
+
   const exportNDJSON = useCallback(async () => {
-    const q = buildQuery(project, filters)
+    // The export rides the index path (page=1, no cursor) with the exact
+    // same filter fingerprint as one query would. It reflects the CURRENT
+    // form, so when the form has drifted from the last queried list the
+    // banner states the scope explicitly instead of claiming the download
+    // matches the list above. A `complete: false` export says so without
+    // pretending its gaps equal the list's gaps.
+    const q0 = buildQuery(project, filters)
+    const q = q0 ? `${q0}&page=1` : 'page=1'
     setExportError(null)
+    setExportWarn(null)
     setPinBanner(null)
+    if (query !== null && q !== query) {
+      setExportWarn('导出按当前表单条件执行，可能与上方列表的查询范围不同')
+    }
     let res: Response
     try {
       res = await fetch(`/api/logs/export?${q}`, {
@@ -161,6 +326,13 @@ export default function OpsLogs({
       return
     }
     try {
+      if (res.headers.get('X-ClickVibe-Logs-Complete') === 'false') {
+        setExportWarn((prev) =>
+          prev
+            ? `${prev}；导出未覆盖全部范围，本文件不代表完整查询`
+            : '导出未覆盖全部范围，本文件不代表完整查询',
+        )
+      }
       const blob = await res.blob()
       const url = URL.createObjectURL(blob)
       const a = document.createElement('a')
@@ -173,7 +345,7 @@ export default function OpsLogs({
     } catch {
       setExportError('导出失败，请稍后重试')
     }
-  }, [project, filters])
+  }, [project, filters, query])
 
   const pin = useCallback(
     async (ev: LogEventView, att: LogAttachmentView, index: number) => {
@@ -252,6 +424,7 @@ export default function OpsLogs({
             ['agent', 'Agent', ''],
             ['session', 'session', ''],
             ['since', '起始时间', 'RFC3339，如 2025-01-01T00:00:00Z'],
+            ['until', '截止时间', 'RFC3339'],
             ['limit', '条数', ''],
           ] as [keyof LogFilters, string, string][]
         ).map(([key, label, placeholder]) => (
@@ -266,10 +439,43 @@ export default function OpsLogs({
             />
           </label>
         ))}
+        <details className="text-sm">
+          <summary className="cursor-pointer text-inkMuted">更多定位条件</summary>
+          <div className="mt-2 flex flex-wrap items-end gap-2">
+            {(
+              [
+                ['call', '调用 ID', ''],
+                ['model', '模型', ''],
+                ['provider', '供应商', ''],
+                ['to', '目标 (to)', ''],
+                ['result', '结果', ''],
+                ['pr', 'PR', ''],
+                ['commit', 'Commit', ''],
+                ['candidate', '候选 SHA', ''],
+                ['digest', '原件 digest', ''],
+                ['delegation', '尝试 (delegation)', ''],
+                ['messageId', '消息 ID', ''],
+                ['q', '正文搜索', '需配合工单号或项目范围'],
+              ] as [keyof LogFilters, string, string][]
+            ).map(([key, label, placeholder]) => (
+              <label key={key} className="text-sm">
+                {label}
+                <input
+                  aria-label={`日志${label}筛选`}
+                  value={filters[key]}
+                  placeholder={placeholder}
+                  onChange={(e) => setFilter(key)(e.target.value)}
+                  className="ml-1 w-40 rounded-md border border-line bg-surface px-2 py-1 text-sm"
+                />
+              </label>
+            ))}
+          </div>
+        </details>
         <button
           type="submit"
-          className="rounded-md bg-accent px-3 py-1 text-sm text-white disabled:opacity-50"
-          disabled={loading}
+          aria-label="查询日志"
+          aria-busy={loading}
+          className="rounded-md bg-accent px-3 py-1 text-sm text-white"
         >
           {loading ? '查询中…' : '查询日志'}
         </button>
@@ -289,7 +495,35 @@ export default function OpsLogs({
         >
           协作复盘
         </button>
+        {onLocate && (
+          <button
+            type="button"
+            className="rounded-md border border-line px-3 py-1 text-sm"
+            title="带着当前项目/工单/Agent/模型条件打开模型用量视图"
+            onClick={() =>
+              onLocate({
+                view: 'usage',
+                locate: {
+                  project: project || undefined,
+                  issue: filters.issue.trim() || undefined,
+                  agent: filters.agent.trim() || undefined,
+                  model: filters.model.trim() || undefined,
+                },
+              })
+            }
+          >
+            跳到模型用量
+          </button>
+        )}
       </form>
+
+      {initialLocate && (
+        <p className="text-sm text-inkMuted">
+          定位：{describeLocate(initialLocate)}
+          {unmappedLocate(initialLocate).length > 0 &&
+            `（${unmappedLocate(initialLocate).join('、')} 仅作定位展示，不作为筛选参数）`}
+        </p>
+      )}
 
       {error && (
         <div role="alert" className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
@@ -300,6 +534,26 @@ export default function OpsLogs({
         <div role="alert" className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
           {exportError}
         </div>
+      )}
+      {exportWarn && (
+        <div role="status" className="rounded-lg bg-surfaceRaised px-3 py-2 text-sm">
+          {exportWarn}
+        </div>
+      )}
+      {complete === false && (
+        <div role="status" className="rounded-lg bg-surfaceRaised px-3 py-2 text-sm">
+          <p>本结果未覆盖全部范围，以下部分未被扫描，不代表完整查询：</p>
+          <ul className="mt-1 list-disc pl-5 text-inkMuted">
+            {gaps.map((g, i) => (
+              <li key={i}>
+                {g.scope || '未知范围'}：{g.reason || '原因未知'}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {coverageThrough && (
+        <p className="text-xs text-inkMuted">索引覆盖至 {coverageThrough}</p>
       )}
       {pinBanner && (
         <div
@@ -334,6 +588,17 @@ export default function OpsLogs({
         <p className="text-sm text-inkMuted">没有符合条件的日志。</p>
       )}
 
+      {query !== null && nextCursor && (
+        <button
+          type="button"
+          className="rounded-md border border-line px-3 py-1 text-sm disabled:opacity-50"
+          disabled={loadingMore}
+          onClick={() => void loadMore()}
+        >
+          {loadingMore ? '加载中…' : '加载更早的记录'}
+        </button>
+      )}
+
       <LogList
         events={events}
         onPin={pin}
@@ -341,12 +606,11 @@ export default function OpsLogs({
         onLocate={
           onLocate
             ? (locate) => {
-                // Same-list drill-down stays in place; cross-view jumps go
-                // through the shell so no other log list is mounted here.
-                if (project && (!locate.project || locate.project === project)) {
-                  setFilters((f) => ({ ...f, ...locateToLogFilters(locate) }))
-                  void search()
-                }
+                // Cross-entry drill-down goes through the shell and back as
+                // a fresh initialLocate — the shell remounts this view and
+                // exactly one query runs for it. This list never mutates its
+                // own filters from a row click, so no second in-flight
+                // query can race the shell's.
                 onLocate({ view: 'logs', locate })
               }
             : undefined
