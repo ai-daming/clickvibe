@@ -33,14 +33,19 @@ func TestDrainClaimUploadsBoundEvidence(t *testing.T) {
 	stray := "stray bytes the approval never bound"
 	strayDigest := fmt.Sprintf("%x", sha256.Sum256([]byte(stray)))
 
-	// The formal approval binds the report and a journal summary; the
-	// summary's Files cite the original the drain still owes.
+	// The formal approval binds the report, one directly registered
+	// original and a journal summary; the summary's Files cite a further
+	// original the drain still owes. The summary and the original carry
+	// genuinely distinct standing event IDs, exactly as the journal derives
+	// them: the summary hashes the identity's \"summary\" member, the
+	// original hashes its spool-relative name.
+	sumID, origID := "jrnl-5f2e00000000000000000001", "jrnl-5f2e00000000000000000002"
 	sum := p.JournalSummary{Version: 1, Session: p.RunSession(j.Claim), Files: []p.JournalEntry{{Rel: "journal.log", Digest: originalDigest, Size: int64(len(original))}}}
 	sumText, err := json.Marshal(sum)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Log(t.Context(), j.Claim, p.Event{ID: "launch-1", Kind: p.JournalKind, Agent: "dev", Role: "worker",
+	if err := s.Log(t.Context(), j.Claim, p.Event{ID: sumID, Kind: p.JournalKind, Agent: "dev", Role: "worker",
 		Session: p.RunSession(j.Claim), Text: string(sumText)}); err != nil {
 		t.Fatal(err)
 	}
@@ -51,8 +56,12 @@ func TestDrainClaimUploadsBoundEvidence(t *testing.T) {
 	d.Rounds = append(d.Rounds, p.Review{Round: 1, Decision: "approve", Head: j.Head, Base: j.Base, Digest: j.Digest,
 		Basis: &p.ReviewBasis{Pending: []p.EvidenceItem{
 			{Event: p.ArchiveEventID(j.Claim, "report-obj"), Kind: p.EvidenceKindArtifact, Digest: reportDigest},
-			{Event: p.ArchiveEventID(j.Claim, "launch-1"), Kind: p.OriginalKind},
+			{Event: p.ArchiveEventID(j.Claim, origID), Kind: p.OriginalKind, Digest: originalDigest},
+			{Event: p.ArchiveEventID(j.Claim, sumID), Kind: p.EvidenceKindReview},
 		}}})
+	if err := d.save(t.Context(), pr, j.Issue.ID); err != nil {
+		t.Fatal(err)
+	}
 	if err := d.save(t.Context(), pr, j.Issue.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -75,8 +84,38 @@ func TestDrainClaimUploadsBoundEvidence(t *testing.T) {
 	if code := drainPut("artifact", reportDigest, "report", "other-event", report); code != http.StatusConflict {
 		t.Fatalf("wrong event anchor: HTTP %d", code)
 	}
-	if code := drainPut(p.OriginalKind, strayDigest, p.OriginalRel(strayDigest), "launch-1", stray); code != http.StatusConflict {
+	if code := drainPut(p.OriginalKind, strayDigest, p.OriginalRel(strayDigest), origID, stray); code != http.StatusConflict {
 		t.Fatalf("unbound original drain: HTTP %d", code)
+	}
+	// Admission binds content, not the upload's event ID: an original
+	// carrying the summary's own standing ID is still the bound content —
+	// the drain's real acknowledgement travels under the original's own
+	// rel-derived ID, never the summary's.
+	if code := drainPut(p.OriginalKind, originalDigest, p.OriginalRel(originalDigest), sumID, original); code != http.StatusOK {
+		t.Fatalf("summary-anchored original drain: HTTP %d", code)
+	}
+	// Another claim of the same issue cannot borrow the approval's bound
+	// evidence: the summary's session names the original claim.
+	borrow, err := s.Claim(t.Context())
+	if err != nil || borrow.Claim == "" {
+		t.Fatalf("second claim: %v", err)
+	}
+	if err := s.dropLease(borrow.Claim); err != nil {
+		t.Fatal(err)
+	}
+	ph := acc639Handler(t, s)
+	borrowPut := func(kind, digest, rel, event, body string) int {
+		w := httptest.NewRecorder()
+		ph.ServeHTTP(w, artifactRequest(http.MethodPut, kind, digest, rel, event, borrow.Claim, strings.NewReader(body)))
+		return w.Code
+	}
+	if code := borrowPut(p.OriginalKind, originalDigest, p.OriginalRel(originalDigest), origID, original); code != http.StatusConflict {
+		t.Fatalf("borrowing claim drain: HTTP %d", code)
+	}
+	bw := httptest.NewRecorder()
+	ph.ServeHTTP(bw, artifactRequest(http.MethodPut, "artifact", reportDigest, "report", "report-obj", borrow.Claim, strings.NewReader(report)))
+	if bw.Code != http.StatusConflict {
+		t.Fatalf("borrowing artifact drain: HTTP %d", bw.Code)
 	}
 	// An unknown claim has no origin and stays stale.
 	w := httptest.NewRecorder()
@@ -85,12 +124,13 @@ func TestDrainClaimUploadsBoundEvidence(t *testing.T) {
 		t.Fatalf("unknown claim: HTTP %d", w.Code)
 	}
 
-	// The bound report uploads; the original bound through the journal
-	// summary's Files uploads too.
+	// The bound report uploads; both registered originals upload too — the
+	// directly bound one by its own event anchor and digest, the summary's
+	// through its Files list under its own rel-derived event ID.
 	if code := drainPut("artifact", reportDigest, "report", "report-obj", report); code != http.StatusOK {
 		t.Fatalf("bound artifact drain: HTTP %d", code)
 	}
-	if code := drainPut(p.OriginalKind, originalDigest, p.OriginalRel(originalDigest), "launch-1", original); code != http.StatusOK {
+	if code := drainPut(p.OriginalKind, originalDigest, p.OriginalRel(originalDigest), origID, original); code != http.StatusOK {
 		t.Fatalf("journal-bound original drain: HTTP %d", code)
 	}
 
@@ -113,7 +153,7 @@ func TestDrainClaimUploadsBoundEvidence(t *testing.T) {
 	if !flagExists(adir, reportDigest, "report", session, "report-obj") {
 		t.Fatal("report pending flag missing")
 	}
-	if !flagExists(adir, originalDigest, p.OriginalRel(originalDigest), session, "launch-1") {
+	if !flagExists(adir, originalDigest, p.OriginalRel(originalDigest), session, origID) {
 		t.Fatal("original pending flag missing")
 	}
 

@@ -78,7 +78,7 @@ func (s *Server) execArtifact(w http.ResponseWriter, r *http.Request, claim stri
 	body := http.MaxBytesReader(w, r.Body, p.MaxArtifactBytes)
 	defer body.Close()
 	if drain {
-		if err := s.verifyDrainEvidence(ctx, j, claim, kind, digest, rel, id); err != nil {
+		if err := s.verifyDrainEvidence(ctx, j, claim, kind, digest, id); err != nil {
 			// The claim itself stays stale: an expired one keeps the
 			// tick-recovery header, and the upload is never accepted.
 			execArtifactError(w, stale)

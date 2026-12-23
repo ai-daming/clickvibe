@@ -48,11 +48,11 @@ func (s *Server) drainOrigin(key string) (p.Project, string, error) {
 
 // verifyDrainEvidence accepts a draining claim's PUT only when it delivers
 // exactly one bound piece: an entry of a recorded formal approval's
-// Basis.Pending whose anchors match the upload's archived event ID, material
-// kind and content digest — or, for a pending entry anchored on an archived
+// Basis.Pending whose event anchor and content digest both match the
+// upload — or, for a pending review entry anchored on an archived
 // JournalKind summary, one of the concrete originals that summary's Files
 // cite. Anything else is refused.
-func (s *Server) verifyDrainEvidence(ctx context.Context, j p.Job, claim, kind, digest, rel, id string) error {
+func (s *Server) verifyDrainEvidence(ctx context.Context, j p.Job, claim, kind, digest, id string) error {
 	d, err := readDecision(ctx, j.Project, j.Issue.ID)
 	if err != nil {
 		return err
@@ -67,15 +67,19 @@ func (s *Server) verifyDrainEvidence(ctx context.Context, j p.Job, claim, kind, 
 			if drainItemMatch(item, kind, digest, evID) {
 				return nil
 			}
-			// The summary itself is bound; the upload is one of the
-			// concrete originals it names. The relative path of an
-			// original PUT is already tied to its digest.
-			if item.Event == evID && kind == p.OriginalKind {
-				files, err := s.drainJournalOriginals(j.Project, j.Issue.ID, evID)
+			// A review entry binds the journal summary whose Files cite
+			// the review originals. The summary's standing event ID is the
+			// identity's "summary" member, never an original's rel-derived
+			// ID, so the entry's own anchor locates the summary — the
+			// upload's event ID cannot match it. The original passes only
+			// when that summary binds its digest and was recorded under
+			// this claim's own session.
+			if item.Kind == p.EvidenceKindReview {
+				ok, err := s.drainSummaryOriginal(j, claim, item.Event, digest)
 				if err != nil {
 					return err
 				}
-				if files != nil && files[digest] {
+				if ok {
 					return nil
 				}
 			}
@@ -85,54 +89,61 @@ func (s *Server) verifyDrainEvidence(ctx context.Context, j p.Job, claim, kind, 
 }
 
 // drainItemMatch compares one pending ledger entry against an artifact PUT:
-// the material family must map onto the upload kind, and each anchor the
-// entry carries must match the upload's digest and archived event ID.
+// the event anchor is mandatory and must equal the upload's archived event
+// ID — the claim key and authored event ID together tie the upload to the
+// exact registration, so a digest alone never admits another claim's bytes
+// and an event alone never admits a digest the ledger does not bind. The
+// material family must map onto the upload kind, and a bound digest must
+// match exactly.
 func drainItemMatch(item p.EvidenceItem, kind, digest, evID string) bool {
+	if item.Event == "" || item.Event != evID {
+		return false
+	}
 	switch item.Kind {
 	case p.OriginalKind:
-		// An original is bound only by its manifest digest: an entry that
-		// does not carry the digest never matches directly — it can admit
-		// material only through the journal summary's own Files list.
-		if kind != p.OriginalKind || item.Digest == "" || item.Digest != digest {
-			return false
-		}
+		return kind == p.OriginalKind && item.Digest != "" && item.Digest == digest
 	case p.EvidenceKindArtifact:
-		if kind != "artifact" {
-			return false
-		}
+		return kind == "artifact" && (item.Digest == "" || item.Digest == digest)
 	default:
 		// A review-material entry is never delivered through an artifact
-		// upload.
+		// upload; it admits originals only through its journal summary's
+		// own Files list.
 		return false
 	}
-	if item.Digest != "" && item.Digest != digest {
-		return false
-	}
-	return item.Event == "" || item.Event == evID
 }
 
-// drainJournalOriginals reads one archived JournalKind summary and returns
-// the digests its Files cite. A summary that is not archived, or whose body
-// does not parse, binds nothing.
-func (s *Server) drainJournalOriginals(pr p.Project, issue, evID string) (map[string]bool, error) {
-	b, err := os.ReadFile(filepath.Join(s.logdir(pr.Name, issue), evID+".json"))
+// drainSummaryOriginal reports whether one archived JournalKind summary —
+// located by the ledger entry's own anchor — cites the digest in its Files
+// list, and only when the summary event was archived under the draining
+// claim's own session: another claim cannot borrow this approval's review
+// evidence by re-sending the same bytes. A summary that is not archived,
+// unattributed, or whose body does not parse binds nothing.
+func (s *Server) drainSummaryOriginal(j p.Job, claim, anchor, digest string) (bool, error) {
+	if anchor == "" {
+		return false, nil
+	}
+	b, err := os.ReadFile(filepath.Join(s.logdir(j.Project.Name, j.Issue.ID), anchor+".json"))
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil
+			return false, nil
 		}
-		return nil, err
+		return false, err
 	}
 	var ev p.Event
 	if json.Unmarshal(b, &ev) != nil || ev.Kind != p.JournalKind || ev.Text == "" {
-		return nil, nil
+		return false, nil
+	}
+	if ev.Session == "" || ev.Session != p.RunSession(claim) {
+		return false, nil
 	}
 	var sum p.JournalSummary
 	if json.Unmarshal([]byte(ev.Text), &sum) != nil {
-		return nil, nil
+		return false, nil
 	}
-	files := make(map[string]bool, len(sum.Files))
 	for _, f := range sum.Files {
-		files[f.Digest] = true
+		if f.Digest == digest {
+			return true, nil
+		}
 	}
-	return files, nil
+	return false, nil
 }
