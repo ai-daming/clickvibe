@@ -41,16 +41,21 @@ type UsageQuery struct {
 	Issue        string `json:"issue,omitempty"`
 	Channel      string `json:"channel,omitempty"`      // intake channel (web, feishu) or team source
 	Conversation string `json:"conversation,omitempty"` // intake conversation identity
-	Role         string `json:"role,omitempty"`         // team role, or "intake"
-	Agent        string `json:"agent,omitempty"`
-	Device       string `json:"device,omitempty"`
-	CLI          string `json:"cli,omitempty"`
-	Provider     string `json:"provider,omitempty"`
-	Model        string `json:"model,omitempty"`
-	State        string `json:"state,omitempty"` // reported, true-zero, missing
-	Date         string `json:"date,omitempty"`  // YYYY-MM-DD in TimeZone
-	TimeZone     string `json:"time_zone,omitempty"`
-	Limit        int    `json:"limit,omitempty"`
+	// Session narrows to one Team run's non-secret session marker
+	// (UsageDetail.RecordKey for channel=team). It never carries a claim
+	// credential and never matches private intake conversations; empty
+	// filters nothing. Additive #832 field.
+	Session  string `json:"session,omitempty"`
+	Role     string `json:"role,omitempty"` // team role, or "intake"
+	Agent    string `json:"agent,omitempty"`
+	Device   string `json:"device,omitempty"`
+	CLI      string `json:"cli,omitempty"`
+	Provider string `json:"provider,omitempty"`
+	Model    string `json:"model,omitempty"`
+	State    string `json:"state,omitempty"` // reported, true-zero, missing
+	Date     string `json:"date,omitempty"`  // YYYY-MM-DD in TimeZone
+	TimeZone string `json:"time_zone,omitempty"`
+	Limit    int    `json:"limit,omitempty"`
 }
 
 // Validate reports whether the query is well-formed. The diagnostic says

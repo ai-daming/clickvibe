@@ -909,6 +909,22 @@ type Item struct {
 	// extrapolate a running clock without an authoritative start.
 	RunStartedAt *time.Time `json:"run_started_at,omitempty"`
 
+	// FirstStart and StartMissing are the optional shared runtime display
+	// facts (#832): the issue's first execution start, proven only by a
+	// real Team start event (a claim, Runner or queue-dispatch stamp never
+	// fills it), or why no start fact is shown (never started, no surviving
+	// start fact, or an unreadable archive). RunStartedAt above stays the
+	// current open segment; these never replace the run clock. Absent on
+	// responses from older Servers and omitted when unset.
+	FirstStart   *FirstStart `json:"first_start,omitempty"`
+	StartMissing string      `json:"start_missing,omitempty"`
+	// Usage is the compact issue usage total for list/dependency display
+	// (#832), precomputed by the same deduplicated archive read that serves
+	// /api/usage — a list must never rescan system logs or usage per row.
+	// Nil when no usage read was assembled; counts and token sums keep the
+	// UsageRow missing-vs-zero semantics.
+	Usage *UsageSummary `json:"usage,omitempty"`
+
 	// The configured destination for delivery notices. PR.Base is a commit.
 	TargetBranch string `json:"-"`
 }

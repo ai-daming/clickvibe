@@ -351,16 +351,29 @@ describe('UsagePrivateArchive on-demand Web archive lookup', () => {
     expect(feishu.getByTestId('private-archive-channel-note')).toHaveTextContent(
       '飞书私聊保留原渠道',
     )
+    expect(feishu.getByTestId('private-archive-locator-range')).toHaveTextContent(
+      '记录渠道 feishu',
+    )
+    expect(feishu.getByTestId('private-archive-locator-range')).toHaveTextContent(
+      '会话 fs-c1',
+    )
+    expect(feishu.getByTestId('private-archive-locator-range')).toHaveTextContent(
+      '记录键 fs-call',
+    )
     expect(feishu.queryByRole('button', { name: '查看归档原文' })).not.toBeInTheDocument()
     feishu.unmount()
 
     const team = renderArchive({ recordChannel: 'team', recordConversation: 's1', recordKey: 'k1' })
     expect(team.getByTestId('private-archive-channel-note')).toHaveTextContent('仅 Web 私有会话')
+    expect(team.getByTestId('private-archive-locator-range')).toHaveTextContent('记录渠道 team')
     team.unmount()
 
     const noLocator = renderArchive({ recordConversation: '', recordKey: '' })
     expect(noLocator.getByTestId('private-archive-locator-missing')).toHaveTextContent(
       '缺少 Web 私有会话或记录定位信息',
+    )
+    expect(noLocator.getByTestId('private-archive-locator-range')).toHaveTextContent(
+      '可定位范围：项目 demo，工单 #646，记录渠道 web',
     )
     expect(fetchMock).not.toHaveBeenCalled()
   })

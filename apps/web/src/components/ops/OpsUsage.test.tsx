@@ -404,6 +404,13 @@ describe('OpsUsage aggregate drill-down', () => {
       '明细最多返回 limit=2 条',
     )
     expect(screen.getAllByTestId('usage-row')).toHaveLength(2)
+    // The second aggregate row has no returned detail in this response;
+    // the empty drill-down states the returned range and never calls it zero.
+    await user.click(screen.getAllByRole('button', { name: '下钻明细' })[1])
+    const emptyRow = screen.getByTestId('usage-details-empty-row')
+    expect(emptyRow).toHaveTextContent('当前返回的明细中没有该聚合的请求')
+    expect(emptyRow).toHaveTextContent('本次可定位范围：返回 2 条明细')
+    expect(emptyRow).toHaveTextContent('不能据此判断该聚合未执行或为零用量')
   })
 })
 
@@ -594,6 +601,12 @@ describe('OpsUsage original access and private archive', () => {
     expect(screen.getByTestId('usage-original-missing-basis')).toHaveTextContent(
       '原件定位依据缺失：未记录事件 ID 或原件摘要。',
     )
+    expect(screen.getByTestId('usage-original-missing-basis')).toHaveTextContent(
+      '可定位范围：项目 demo',
+    )
+    expect(screen.getByTestId('usage-original-missing-basis')).toHaveTextContent(
+      '记录渠道 team',
+    )
     expect(screen.queryByRole('button', { name: /原件/ })).not.toBeInTheDocument()
   })
 
@@ -652,6 +665,7 @@ describe('OpsUsage cross-entry locate and failure/cancel paths', () => {
       date: '2026-03-01',
       timeZone: 'Asia/Shanghai',
       limit: 10,
+      call: 'call-1',
       candidate: 'candidate-sha',
       since: '2026-03-01T00:00:00Z',
     } as unknown as Parameters<typeof OpsUsage>[0]['initialLocate']
@@ -675,10 +689,12 @@ describe('OpsUsage cross-entry locate and failure/cancel paths', () => {
     expect(q.get('time_zone')).toBe('Asia/Shanghai')
     expect(q.get('limit')).toBe('10')
     expect(q.has('candidate')).toBe(false)
+    expect(q.has('call')).toBe(false)
     expect(q.has('since')).toBe(false)
     const banner = screen.getByTestId('usage-locate-banner')
     expect(banner).toHaveTextContent('定位参数：')
     expect(banner).toHaveTextContent('candidate')
+    expect(banner).toHaveTextContent('call')
     expect(banner).toHaveTextContent('since')
     expect(banner).toHaveTextContent('已忽略')
   })
@@ -949,5 +965,215 @@ describe('OpsUsage shared-project switch', () => {
 
     await user.click(screen.getByRole('button', { name: '查询用量' }))
     expect(await screen.findByTestId('usage-report-scope')).toHaveTextContent('工单 42')
+  })
+})
+
+describe('OpsUsage project and system scope (#848)', () => {
+  it('locks the project entry to the current project and clears scope on a project switch', async () => {
+    const calls: string[] = []
+    const fetchFn = vi.fn(async (path: string) => {
+      calls.push(path)
+      if (path.startsWith('/api/usage?')) return jsonResponse(reportWith())
+      throw new Error('unexpected fetch: ' + path)
+    })
+    vi.stubGlobal('fetch', fetchFn)
+    const props = baseProps()
+    const user = userEvent.setup()
+    const view = render(<OpsUsage {...props} lockedProject />)
+    await screen.findByTestId('usage-report')
+    const select = screen.getByLabelText('用量项目筛选') as HTMLSelectElement
+    expect(select).toBeDisabled()
+    expect(select).toHaveValue('demo')
+    expect(within(select).queryByRole('option', { name: '全部项目' })).toBeNull()
+    expect(select.closest('label')).toHaveTextContent('当前项目')
+    const firstQ = new URL(calls[0], 'http://x').searchParams
+    expect(firstQ.get('project')).toBe('demo')
+
+    await user.type(screen.getByLabelText('用量工单号筛选'), '42')
+    view.rerender(
+      <OpsUsage {...props} lockedProject project="other" projects={['demo', 'other']} />,
+    )
+    await waitFor(() => expect(screen.queryByTestId('usage-report')).not.toBeInTheDocument())
+    expect(screen.getByLabelText('用量工单号筛选')).toHaveValue('')
+    expect(calls).toHaveLength(1)
+
+    await user.click(screen.getByRole('button', { name: '查询用量' }))
+    await screen.findByTestId('usage-report')
+    const q = new URL(calls[1], 'http://x').searchParams
+    expect(q.get('project')).toBe('other')
+    expect(q.has('issue')).toBe(false)
+  })
+
+  it('keeps same-name members apart by real project when drilling to originals and logs', async () => {
+    const digestDemo = 'a'.repeat(64)
+    const digestOther = 'b'.repeat(64)
+    const report = reportWith({
+      rows: [
+        makeRow({ project: 'demo', issue: '42', agent: 'alice', model: 'gpt-x' }),
+        makeRow({ project: 'other', issue: '42', agent: 'alice', model: 'gpt-x' }),
+      ],
+      details: [
+        makeDetail({
+          project: 'demo',
+          issue: '42',
+          agent: 'alice',
+          record_key: 'team-demo',
+          record_event_id: 'evt-demo',
+          record_digest: digestDemo,
+          record_rel: 'usage.json',
+          fact: makeFact({ request_id: 'req-shared', model: 'gpt-x' }),
+        }),
+        makeDetail({
+          project: 'other',
+          issue: '42',
+          agent: 'alice',
+          record_key: 'team-other',
+          record_event_id: 'evt-other',
+          record_digest: digestOther,
+          record_rel: 'usage.json',
+          fact: makeFact({ request_id: 'req-shared', model: 'gpt-x' }),
+        }),
+      ],
+    })
+    const fetchFn = vi.fn(async (path: string) => {
+      if (path.startsWith('/api/usage?')) return jsonResponse(report)
+      if (path.startsWith('/api/logs/event?')) {
+        const url = new URL(path, 'http://x')
+        const project = url.searchParams.get('project')
+        const digest = project === 'demo' ? digestDemo : digestOther
+        return jsonResponse({
+          journal: {
+            files: [
+              {
+                rel: 'usage.json',
+                digest,
+                status: 'online',
+                download_url: `/api/logs/artifact?project=${project}&issue=42&digest=${digest}`,
+              },
+            ],
+            gaps: [],
+          },
+        })
+      }
+      throw new Error('unexpected fetch: ' + path)
+    })
+    vi.stubGlobal('fetch', fetchFn)
+    const props = baseProps()
+    const onLocate = vi.fn()
+    const user = userEvent.setup()
+    render(<OpsUsage {...props} project="" onLocate={onLocate} />)
+    await screen.findByTestId('usage-report')
+    const q0 = new URL(fetchFn.mock.calls[0][0] as string, 'http://x').searchParams
+    expect(q0.has('project')).toBe(false)
+
+    const rows = screen.getAllByTestId('usage-row')
+    expect(rows).toHaveLength(2)
+    expect(within(rows[0]).getAllByRole('cell')[1]).toHaveTextContent('demo')
+    expect(within(rows[1]).getAllByRole('cell')[1]).toHaveTextContent('other')
+
+    const cards = screen.getAllByTestId('usage-detail')
+    expect(cards).toHaveLength(2)
+    const otherCard = cards.find((c) => c.textContent?.includes('记录键 team-other'))
+    expect(otherCard).toBeDefined()
+    expect(otherCard).toHaveTextContent('other')
+    expect(otherCard).toHaveTextContent('成员 alice')
+    await user.click(within(otherCard as HTMLElement).getByRole('button', { name: '按需加载原件信息' }))
+    await waitFor(() =>
+      expect(within(otherCard as HTMLElement).getAllByTestId('usage-original-file')).toHaveLength(1),
+    )
+    const eventCalls = fetchFn.mock.calls
+      .map((c) => String(c[0]))
+      .filter((p) => p.startsWith('/api/logs/event?'))
+    expect(eventCalls).toEqual([
+      '/api/logs/event?project=other&issue=42&id=evt-other',
+    ])
+    await user.click(within(otherCard as HTMLElement).getByTestId('usage-to-logs'))
+    expect(onLocate).toHaveBeenLastCalledWith({
+      view: 'logs',
+      locate: { project: 'other', issue: '42', digest: digestOther },
+    })
+    await user.click(within(otherCard as HTMLElement).getByRole('button', { name: '打开工单' }))
+    expect(props.onOpenIssue).toHaveBeenLastCalledWith('other', '42')
+  })
+
+  it('does not borrow the selected project for shared or historical details missing project scope', async () => {
+    const digest = 'c'.repeat(64)
+    const report = reportWith({
+      rows: [
+        makeRow({
+          project: undefined,
+          issue: undefined,
+          channel: 'web',
+          role: 'intake',
+          agent: 'intake-1',
+          model: 'gpt-x',
+        }),
+      ],
+      details: [
+        makeDetail({
+          project: undefined,
+          issue: undefined,
+          channel: 'web',
+          role: 'intake',
+          agent: 'intake-1',
+          record_channel: 'team',
+          record_key: 'team-shared',
+          record_event_id: 'evt-shared',
+          record_digest: digest,
+          record_rel: 'usage.json',
+        }),
+      ],
+    })
+    const fetchFn = vi.fn(async (path: string) => {
+      if (path.startsWith('/api/usage?')) return jsonResponse(report)
+      throw new Error('unexpected fetch: ' + path)
+    })
+    vi.stubGlobal('fetch', fetchFn)
+    const props = baseProps()
+    render(<OpsUsage {...props} project="demo" onLocate={vi.fn()} />)
+    await screen.findByTestId('usage-report')
+    const q = new URL(fetchFn.mock.calls[0][0] as string, 'http://x').searchParams
+    expect(q.get('project')).toBe('demo')
+
+    const row = screen.getByTestId('usage-row')
+    expect(within(row).getAllByRole('cell')[1]).toHaveTextContent('未记录')
+    const card = screen.getByTestId('usage-detail')
+    expect(card).toHaveTextContent('项目/工单未记录')
+    expect(within(card).queryByRole('button', { name: '打开工单' })).not.toBeInTheDocument()
+    expect(within(card).queryByTestId('usage-to-logs')).not.toBeInTheDocument()
+    const basis = within(card).getByTestId('usage-original-missing-basis')
+    expect(basis).toHaveTextContent('缺少项目或工单范围')
+    expect(basis).toHaveTextContent('可定位范围')
+    expect(basis).toHaveTextContent('记录键 team-shared')
+    expect(basis).toHaveTextContent('原件事件 evt-shared')
+    expect(basis).not.toHaveTextContent('项目 demo')
+    expect(fetchFn).toHaveBeenCalledTimes(1)
+  })
+
+  it('never presents a gapped empty report as zero usage or no execution', async () => {
+    const report = reportWith({
+      rows: [],
+      details: [],
+      gaps: [
+        {
+          scope: 'journal:launch-x',
+          reason: 'unreadable archive',
+          from: '2026-03-01T00:00:00Z',
+          to: '2026-03-01T01:00:00Z',
+        },
+      ],
+    })
+    vi.stubGlobal('fetch', usageFetch(report))
+    render(<OpsUsage {...baseProps()} />)
+    await screen.findByTestId('usage-report')
+    expect(screen.getByTestId('usage-gaps')).toHaveTextContent('结果不完整')
+    expect(screen.getByTestId('usage-rows-empty')).toHaveTextContent('读取缺口未计入')
+    expect(screen.getByTestId('usage-rows-empty')).toHaveTextContent(
+      '不能据此判断为零用量或没有执行',
+    )
+    expect(screen.getByTestId('usage-details-empty')).toHaveTextContent('读取缺口范围未计入')
+    expect(screen.getByTestId('usage-details-empty')).toHaveTextContent(
+      '不能据此判断为未执行或零用量',
+    )
   })
 })
