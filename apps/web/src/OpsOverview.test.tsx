@@ -201,7 +201,8 @@ describe('OpsOverview status and redacted stall summaries', () => {
       detail: '外部服务暂时不可用',
     })
 
-    expect(itemStatusLabel(fault)).toBe('自动重试中')
+    expect(itemStatusLabel(fault)).toBe('等待重试')
+    expect(itemStatusLabel(checks)).toBe('等待 CI')
     expect(stallLine(fault)).toContain('下次重试：' + local)
     expect(stallLine(fault)).not.toMatch(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/)
     expect(stallLine(checks)).toContain('下次查询：' + local)
