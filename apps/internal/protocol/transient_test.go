@@ -111,6 +111,8 @@ func TestTransientWording(t *testing.T) {
 		{"Error: 503 service unavailable", true},
 		{"usage limit reached. your limit will reset at 3pm", true},
 		{"request timed out after 30s while awaiting response", true},
+		{"ERROR: workspace routing discovery timed out", true},
+		{"workspace routing discovery timed out; permission denied", false},
 		// Numbers that are not HTTP statuses must never classify: issue
 		// numbers, URL path numbers and process exit codes all print as
 		// bare digits.

@@ -155,6 +155,14 @@ var transientGroups = []struct {
 		summary: "外部服务暂时不可用（服务端故障），正在等待恢复。",
 	},
 	{
+		// The workspace routing discovery timeout of a model CLI call keeps
+		// its failing stage and concrete cause ahead of the generic timeout
+		// summary, so the automatic wait and the exhausted pause both tell
+		// the user which stage failed instead of only "network timeout".
+		pattern: regexp.MustCompile(`(?i)workspace routing discovery timed out`),
+		summary: "模型调用阶段，工作区路由发现超时。",
+	},
+	{
 		// Timing out by name, including the hyphenated "Gateway Time-out"
 		// and Go's timeout wording.
 		pattern: regexp.MustCompile(`(?i)` + strings.Join([]string{
