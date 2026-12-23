@@ -363,6 +363,7 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 	started := time.Now()
 	client := NewClient(c.Server, token, j.Claim, dir)
 	client.setRunner(c)
+	client.initProgress(j)
 	// The only logger swap, made before the client reaches the heartbeat
 	// goroutine or the run.
 	client.bgLog = tlog
@@ -437,25 +438,15 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 	}
 	if err != nil {
 		result.Status = "failed"
-		result.Summary = "execution: " + cleanFailure(err.Error(), token)
+		result.Summary = "execution: " + p.ExecutionDiagnosticText(err.Error(), c.Runtime, c.Server, j.Claim, token)
 	}
-	data, e := json.Marshal(result)
-	if e != nil {
+	if e = client.archiveResult(work, session, result); e != nil {
 		return e
 	}
-	if e = client.Log(work, p.Event{ID: "node.finish", Role: "runner", Agent: "runner", Kind: "decision", Session: session, Text: string(data)}); e != nil {
-		return e
-	}
-	// flush handles reconnects. Pending events remain on disk for the next drain.
-	if e = client.flush(work); e != nil {
-		if errors.Is(e, ErrRevoked) {
-			return e
-		}
-		return fmt.Errorf("archive pending: %w", e)
-	}
-	if result.Status == "ready" {
+	switch {
+	case result.Status == "ready":
 		e = client.submitGit(work, j, result)
-	} else {
+	default:
 		e = client.post(work, "result", result, nil)
 	}
 	if e != nil {
@@ -468,4 +459,19 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 		return errors.New("team reported failure; check execution log")
 	}
 	return nil
+}
+
+func (c *Client) archiveResult(ctx context.Context, session string, r p.Result) error {
+	data, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	if err := c.Log(ctx, p.Event{ID: "node.finish", Role: "runner", Agent: "runner", Kind: "decision", Session: session, Text: string(data)}); err != nil {
+		return err
+	}
+	// flush handles reconnects. Pending events remain on disk for the next drain.
+	if err = c.flush(ctx); err != nil && !errors.Is(err, ErrRevoked) {
+		return fmt.Errorf("archive pending: %w", err)
+	}
+	return err
 }

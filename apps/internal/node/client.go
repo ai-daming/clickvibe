@@ -66,6 +66,10 @@ type Client struct {
 	http                    *http.Client
 	git                     *claimGit
 	logs                    sync.Mutex
+	progressMu              sync.Mutex
+	progressConfigured      bool
+	progressRef             string
+	progressExpected        string
 	snapMu                  sync.Mutex // serializes the tick sampler registration
 	teamSample              func() *p.TeamSnapshot
 	// bgLog receives the background failures that never reach an error

@@ -279,6 +279,12 @@ type Job struct {
 	// receive their own assignment materials. A handoff never revives an
 	// expired approval.
 	Handoff *Handoff `json:"handoff,omitempty"`
+	// Progress is the optional development-progress block (#689): an
+	// already integrated candidate saved under a clickvibe progress ref
+	// that the next Team resumes from. Absent means the original start
+	// path applies. It carries no review or approval and never replaces
+	// Job.Head or the legacy Result checkpoint.
+	Progress *JobProgress `json:"progress,omitempty"`
 	// Queue turns this claim into the merge queue's mechanical
 	// re-verification of one reviewed candidate: integrate the exact
 	// candidate onto the current target tip and re-run the project checks
@@ -866,6 +872,9 @@ type Item struct {
 	// Proposal is the open body correction awaiting the original proposer's
 	// explicit accept or reject; nil when none is pending.
 	Proposal *Proposal `json:"proposal,omitempty"`
+	// Approval is the Server's decision context for the candidate awaiting
+	// human approval. Older items may omit it even when Status is "approval".
+	Approval *ApprovalContext `json:"approval,omitempty"`
 
 	Progress *ProgressSummary `json:"progress,omitempty"`
 

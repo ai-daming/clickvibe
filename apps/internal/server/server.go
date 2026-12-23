@@ -76,6 +76,11 @@ type lease struct {
 	// (a revoked/stopped member stays attributable), and a later assertion
 	// can never overwrite an already-bound member's role.
 	Bound map[string]string `json:"bound,omitempty"`
+	// IssuedDigests records the requirement versions this claim actually
+	// received through the issue endpoint, beyond its claim-time Job.Digest.
+	// A progress upload may bind to any of them while this exact live lease
+	// still owns the issue; another claim never inherits the list.
+	IssuedDigests []string `json:"issued_digests,omitempty"`
 }
 
 type Server struct {
@@ -668,8 +673,24 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 	// re-passed through the same boundary redaction so a multiline or
 	// credential-bearing legacy detail cannot leak onto the list card.
 	if view.Status != "queue" && stalledStatus(view.Status) {
-		if view.Status == "approval" && d.Delivery != nil && d.Delivery.ApprovalReason != "" {
-			x.Detail = d.Delivery.ApprovalReason
+		if view.Status == "approval" && d.Delivery != nil && !d.Delivery.Authorized {
+			pr, delivery := s.projects[n], d.Delivery
+			switch {
+			case delivery.ApprovalContext != nil && delivery.Policy != policy(pr):
+				x.Detail = deliveryRulesChanged
+			case delivery.ApprovalContext != nil && delivery.Review.Digest != digest(i):
+				x.Detail = issueEdited
+			case delivery.ApprovalContext != nil:
+				x.Approval = delivery.ApprovalContext
+				x.Detail = x.Approval.Reason
+				if x.Approval.ReapprovalReason != "" {
+					x.Detail = x.Approval.ReapprovalReason
+				}
+			case delivery.ApprovalReason != "":
+				x.Detail = s.approvalText(pr, delivery.ApprovalReason)
+			default:
+				x.Detail = s.approvalText(pr, x.Detail)
+			}
 		}
 		if x.Detail == "" {
 			x.Detail = stallDetail(s.projects[n], i, view.Status)
@@ -976,6 +997,9 @@ func (s *Server) base(ctx context.Context, key string) (string, error) {
 
 // issue reads the issue as the platform holds it right now, so a Team can
 // detect an edit that arrived after its claim. Unlike base, it never fetches Git refs.
+// A successful read is a requirement version actually issued to this live
+// claim, recorded so its async progress uploads stay verifiable after a
+// later edit.
 func (s *Server) issue(ctx context.Context, key string) (p.Issue, error) {
 	j, err := s.current(key, false)
 	if err != nil {
@@ -983,6 +1007,9 @@ func (s *Server) issue(ctx context.Context, key string) (p.Issue, error) {
 	}
 	issue, err := s.hosts[j.Project.Name].Get(ctx, j.Issue.ID)
 	issue.CreatedAt = issue.CreatedAt.UTC()
+	if err == nil && ctx.Err() == nil {
+		s.recordIssuedVersion(key, j, issue)
+	}
 	return issue, err
 }
 
@@ -1062,7 +1089,26 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	// previous reviewers found, and what is still unresolved.
 	human := humanFeedbackDigest(i.ID, comments)
 	job := p.Job{PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, BranchMissing: branchMissing, Spec: d.Spec, SpecDigest: d.SpecDigest, Handoff: d.Handoff, Rounds: d.Rounds, Feedback: p.Transcript(comments), FeedbackHuman: human, Board: s.board}
-	s.offerResume(&job, d)
+	// An already integrated candidate saved for this issue travels with the
+	// claim as Job.Progress: the Team resumes from the real candidate and
+	// still passes through the normal integration, checks and review. It
+	// never changes Job.Head, the task branch or any approval fact, and a
+	// read failure fails the claim — an unreadable saved candidate is never
+	// reported as no progress. Progress already contained in the formal
+	// head is obsolete: it is retired before the claim is handed out, so an
+	// old candidate can never be resumed over work the platform accepted.
+	jp, e := claimProgress(ctx, pr, i.ID, head)
+	if e != nil {
+		return p.Job{}, e
+	}
+	job.Progress = jp
+	// Archived-approval resume is only offered when no new development
+	// progress exists: saved progress is work the old approval never
+	// judged. Without new work the original approved-delivery recovery is
+	// preserved unchanged.
+	if jp == nil {
+		s.offerResume(&job, d)
+	}
 	return job, nil
 }
 func (s *Server) Act(ctx context.Context, a p.Action) error {
@@ -1359,6 +1405,9 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			}
 			d.Hold = "approval"
 			d.Detail = d.Delivery.Summary
+			if !d.Delivery.Authorized && d.Delivery.ApprovalContext == nil && d.Delivery.PR.ID != "" {
+				s.captureApprovalContext(ctx, pr, d.Delivery)
+			}
 			break
 		}
 		if d.Delivery != nil && d.Delivery.PR.Merged && d.Partial != "" {
@@ -1399,6 +1448,12 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	s.applyLeaseRunToDecision(&d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	if err := d.save(ctx, pr, i.ID); err != nil {
 		return err
+	}
+	// A confirmed cancel is terminal: the saved development progress goes
+	// with it. The cleanup is CAS and best-effort — the cancel itself is
+	// already recorded, and a leftover ref cannot restart cancelled work.
+	if a.Action == "cancel" {
+		s.clearProgressBestEffort(ctx, pr, i.ID)
 	}
 	return s.release(ctx, s.issueLeaseKey(pr.Name, i.ID), i, &d)
 }

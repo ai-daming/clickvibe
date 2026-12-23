@@ -1,14 +1,18 @@
 import { useEffect, useRef, useState } from 'react'
 import { apiGet } from '../../api/client'
 import type { BoardReadView, BoardReadsResponse, PostView, PostsResponse } from '../../api/types'
+import OpsPostMarkdown from './OpsPostMarkdown'
 import type { OpsViewProps } from './contracts'
 
 // OpsPosts is the read-only 留言板 subview (issue #628): it pulls the
 // shared message board through GET /api/posts (no-store via apiGet),
 // supports keyword search by passing the query to the server (`q`),
 // narrows the result by the shell's shared project filter, and renders
-// every field as plain React text nodes — no dangerouslySetInnerHTML, no
-// HTML string injection, so board content can never execute in the page.
+// post bodies and quotes through OpsPostMarkdown — no
+// dangerouslySetInnerHTML, no HTML string injection, so board content can
+// never execute in the page. Common Markdown renders (paragraphs, headings,
+// emphasis, lists, code, blockquotes and http/https/mailto links) while
+// historical plain-text newlines stay visible via whitespace-pre-wrap.
 // Failures surface as a redacted ApiError message only.
 // Ported from #699: per-post read statistics load independently from
 // GET /api/board-reads (paginated along the `before` cursor) after the
@@ -101,11 +105,20 @@ function PostCard({
           </span>
         )}
       </div>
-      {post.text && <p className="mt-1 text-sm whitespace-pre-wrap">{post.text}</p>}
+      {post.text && (
+        <div className="mt-1 text-sm text-ink">
+          <OpsPostMarkdown text={post.text} />
+        </div>
+      )}
       {post.quotes && post.quotes.length > 0 && (
-        <ul className="mt-1 border-l-2 border-line pl-2 text-xs text-inkMuted">
+        <ul
+          aria-label="引用内容"
+          className="mt-2 space-y-1 border-l-2 border-line pl-2 text-xs text-inkMuted"
+        >
           {post.quotes.map((q, i) => (
-            <li key={i}>{q}</li>
+            <li key={i}>
+              <OpsPostMarkdown text={q} />
+            </li>
           ))}
         </ul>
       )}

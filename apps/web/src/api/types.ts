@@ -50,6 +50,23 @@ export interface MemberProgress {
   elapsed_seconds?: number
 }
 
+export interface ApprovalStats {
+  files: number
+  additions: number
+  deletions: number
+}
+
+export interface ApprovalContext {
+  reason?: string
+  protected_paths?: string[]
+  reapproval_reason?: string
+  source?: string
+  stats?: ApprovalStats
+  delivery_summary?: string
+  review_summary?: string
+  ci_status?: string
+}
+
 export interface Item {
   question_id?: string
   project: string
@@ -85,6 +102,9 @@ export interface Item {
   pr: PR
   proposal?: Proposal
   progress?: ProgressSummary
+  // Server decision facts for a pending approval. Older persisted records
+  // may omit it; the UI degrades to explicit placeholders.
+  approval?: ApprovalContext
 }
 
 export interface Attachment {

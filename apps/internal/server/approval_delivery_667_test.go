@@ -182,6 +182,22 @@ func TestOrdinaryDeliveryApprovalReasonWaitsForCI667(t *testing.T) {
 			if err != nil || item.Status != "approval" || !strings.Contains(item.Detail, tc.reason) || h.merges != 0 {
 				t.Fatalf("expected fresh approval with its reason: %+v, %v", item, err)
 			}
+			a := item.Approval
+			if a == nil || a.Source != "重审交付" || a.CIStatus != "passed" ||
+				!strings.Contains(a.ReapprovalReason, tc.reason) {
+				t.Fatalf("expected current reapproval facts: %+v", a)
+			}
+			if tc.changePolicy != nil && !strings.Contains(a.Reason, "目标分支 "+pr.Base) {
+				t.Fatalf("expected the protected target branch reason: %+v", a)
+			}
+			if tc.removeTree {
+				if a.Stats != nil || len(a.ProtectedPaths) != 0 {
+					t.Fatalf("unreadable diff must leave optional facts absent: %+v", a)
+				}
+			} else if a.Stats == nil || a.Stats.Files != 2 ||
+				len(a.ProtectedPaths) != 1 || a.ProtectedPaths[0] != "protected.txt" {
+				t.Fatalf("expected current changes and actual hit: %+v", a)
+			}
 			if c := nextNotice(t, notice); !strings.Contains(c.Text, tc.reason) {
 				t.Fatalf("approval notification lost its reason: %+v", c)
 			}

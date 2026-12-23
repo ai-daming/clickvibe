@@ -240,7 +240,7 @@ type team struct {
 	pendingReview *protocol.Review  // formal record whose persistence was not confirmed on this claim
 	pendingErr    error             // last bounded cause for the pending record
 	evSeq         int
-	evdSeq        map[string]int    // per-kind per-member evidence record sequences (#642, tools.go); guarded by mu
+	evdSeq        map[string]int // per-kind per-member evidence record sequences (#642, tools.go); guarded by mu
 	logErr        error
 	originalMu    sync.Mutex
 	originals     map[string]bool // digests of beyond-limit model originals this team already spooled
@@ -279,6 +279,16 @@ type team struct {
 	stopRun context.CancelFunc
 
 	reserved bool // this run reserved the publication branch at t.oldRef; only then may cleanup drop it
+
+	// Development-progress saving (#689). The raw sink is asserted for the
+	// optional ProgressSaver seam once at startup; expect stays the claim's
+	// initial progress version (or empty) for every save, while Node tracks
+	// consecutive confirmed versions internally.
+	progressSaver          protocol.ProgressSaver
+	progressExpect         string
+	progressParent         context.Context
+	progressInitialSources []string
+	progress               *devProgress
 }
 
 // RunOption adjusts one Run's process-local wiring without changing the
@@ -344,6 +354,15 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 	if t.repo == "" {
 		return protocol.Result{}, errors.New("team: missing Runner repository")
 	}
+	// The optional progress seam is asserted on the raw sink argument the
+	// Runner handed us; no wrapper changes which sink owns progress writes.
+	if saver, ok := sink.(protocol.ProgressSaver); ok {
+		t.progressSaver = saver
+	}
+	t.progressParent = parent
+	if job.Progress != nil {
+		t.progressExpect = job.Progress.Version
+	}
 	// Production default wiring (#637, #705): every run attaches the durable
 	// launch journal. Capture has no switch and production offers no
 	// replacement path; only the test-only injection in launch_test.go may
@@ -391,7 +410,6 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		t.wg.Wait() // join running workers before cleanup
 		t.releaseCacheLease()
 		t.flushInboxes(context.Background())
-		t.cleanup(context.Background())
 		// Drop only the unchanged starting point that we created. A prior
 		// candidate or a branch moved by another process must survive.
 		if res.Status != "ready" && t.reserved {
@@ -430,6 +448,12 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 				res, err = wres, nil
 			}
 		}
+		// Finalize the async progress saver before private workspaces are
+		// removed: only a still-valid claim waits (bounded) for its latest
+		// initiated save; a revoked or queued run cancels it. The original
+		// result and error stay exactly as decided above.
+		t.finishProgress(job.Queue == nil && parent.Err() == nil)
+		t.cleanup(context.Background())
 	}()
 	// Register the tick snapshot sampler with the Node client when its sink
 	// offers it, and withdraw it on exit. Defers run last-in-first-out, so
@@ -484,15 +508,29 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 	if old != "" && old != job.Head {
 		return protocol.Result{}, fmt.Errorf("team: stale branch %s at %s, expected %q; refusing to run", branch, short(old), job.Head)
 	}
-	// A resumed candidate may predate this claim's target branch.
-	if job.Head != "" && job.Base != "" && job.Head != job.Base {
-		head, err := integrate(ctx, t.repo, t.dir, job.Head, []string{job.Base})
+	// A job carrying saved development progress must read back the real
+	// candidate through the Git channel before anything starts. Any failure
+	// is reported with its phase and redacted cause and never falls back to
+	// the empty/formal start or overwrites the existing progress.
+	if job.Queue == nil && job.Progress != nil {
+		meta, _, err := t.loadSavedProgress(ctx, parent)
+		if err != nil {
+			return protocol.Result{}, err
+		}
+		t.base = meta.Candidate
+		t.progressInitialSources = append([]string(nil), meta.Sources...)
+	}
+	// A resumed candidate may predate this claim's target branch. Align it
+	// with the current target once; a conflict keeps the loaded candidate
+	// for the Lead and a Worker to resolve, never discards it.
+	if t.base != "" && job.Base != "" && t.base != job.Base {
+		head, err := integrate(ctx, t.repo, t.dir, t.base, []string{job.Base})
 		switch {
 		case errors.Is(err, errConflict):
 			t.note("lead", err.Error())
 		case err != nil:
 			return protocol.Result{}, t.failf(ctx, "team", "%v", err)
-		case head != job.Head:
+		case head != t.base:
 			t.base = head
 			if err := t.logf(ctx, "team", "system", "candidate", "", head); err != nil {
 				return protocol.Result{}, err
@@ -1045,8 +1083,9 @@ func (t *team) assign(ctx context.Context, out operation) error {
 	// Build the roster serially: register each member and create its detached
 	// worktree at the snapshot base before any model session starts.
 	type spawn struct {
-		a assignment
-		m *member
+		a     assignment
+		m     *member
+		deleg int // the round this spawn answers, read once under t.mu
 	}
 	roster := make([]spawn, 0, len(valid))
 	for _, a := range valid {
@@ -1149,9 +1188,14 @@ func (t *team) assign(ctx context.Context, out operation) error {
 			t.finishWorker(ctx, r)
 			continue
 		}
+		// Publish the execution workspace and its base under the team lock:
+		// roster, status and snapshot readers read these fields under the
+		// same lock, so an unlocked write here is a data race.
+		t.mu.Lock()
 		m.wt = wt
 		m.start = start
-		roster = append(roster, spawn{a, m})
+		t.mu.Unlock()
+		roster = append(roster, spawn{a, m, d})
 	}
 	// Bind the whole roster before any session starts: the synchronous
 	// push names every new member in the Server's board binding, so a
@@ -1190,7 +1234,7 @@ func (t *team) assign(ctx context.Context, out operation) error {
 					case t.sem <- struct{}{}:
 						defer func() { <-t.sem }()
 					case <-work.Done():
-						t.finishWorker(ctx, &workResult{id: s.a.ID, base: baseSnap, err: errStoppedQueued, item: s.a.item, deleg: s.m.deleg})
+						t.finishWorker(ctx, &workResult{id: s.a.ID, base: baseSnap, err: errStoppedQueued, item: s.a.item, deleg: s.deleg})
 						return
 					}
 				}
@@ -1207,7 +1251,7 @@ func (t *team) assign(ctx context.Context, out operation) error {
 			}
 			t.mu.Unlock()
 			if gone {
-				t.finishWorker(ctx, &workResult{id: s.a.ID, base: baseSnap, err: errStoppedQueued, item: s.a.item, deleg: s.m.deleg})
+				t.finishWorker(ctx, &workResult{id: s.a.ID, base: baseSnap, err: errStoppedQueued, item: s.a.item, deleg: s.deleg})
 				return
 			}
 			// Running from here on: record the execution directory and the real
@@ -1471,6 +1515,11 @@ func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Re
 	// this moment, so later restores of the old values cannot revive it.
 	t.invalidateApproval()
 	t.mu.Unlock()
+	// The candidate and adopted set are now consistent: queue the progress
+	// save here, before any adopt/candidate event write can end this turn.
+	// A failed logEvent or logf below must not drop an integrated candidate's
+	// progress, and the object-review early return below still saves.
+	t.recordProgressCandidate(ctx, cand, target)
 	for _, n := range notes {
 		// The adoption record binds the result to the exact candidate it
 		// entered and to the delegation round that produced it.
@@ -1482,13 +1531,13 @@ func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Re
 	if err := t.logf(ctx, "team", "system", "candidate", "", cand); err != nil {
 		return protocol.Result{}, false, err
 	}
+	if out.Action == "review" && out.Object != "" {
+		// An object review judges a shared archived artifact — a design,
+		// prototype or report — and needs no Git change: nothing is
+		// fabricated, no checks run, and nothing publishes.
+		return t.reviewObject(ctx, out)
+	}
 	if out.Action == "review" {
-		if out.Object != "" {
-			// An object review judges a shared archived artifact — a design,
-			// prototype or report — and needs no Git change: nothing is
-			// fabricated, no checks run, and nothing publishes.
-			return t.reviewObject(ctx, out)
-		}
 		if err := t.ensureNetChange(ctx, cand); err != nil {
 			t.note("lead", err.Error())
 			return protocol.Result{}, false, nil

@@ -171,6 +171,9 @@ type delivery struct {
 	ApprovalMessage string `json:",omitempty"`
 	// ApprovalReason explains why the verified candidate needs fresh human approval.
 	ApprovalReason string `json:",omitempty"`
+	// ApprovalContext is the display snapshot for this delivery's head and baseline.
+	ApprovalContext *p.ApprovalContext `json:",omitempty"`
+	Rework          bool               `json:",omitempty"`
 
 	// Issue is the issue this delivery belongs to. The decision ref is
 	// keyed by a one-way hash, so a scanned record maps back to its issue
