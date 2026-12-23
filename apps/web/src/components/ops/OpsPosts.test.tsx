@@ -563,6 +563,97 @@ describe('OpsPosts', () => {
     expect(paragraphs[1].textContent).toBe('第三行：结论')
   })
 
+  it('renders unused link definitions as readable literal text', async () => {
+    const statusLine = '[日志]: 完成'
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({
+          posts: [
+            makePost({ id: 'p1', text: statusLine }),
+            makePost({ id: 'p2', text: `段落一\n\n${statusLine}` }),
+            makePost({ id: 'p3', text: `> ${statusLine}` }),
+            makePost({ id: 'p4', text: `- 已完成\n- ${statusLine}`, quotes: [statusLine] }),
+          ],
+        } satisfies PostsResponse),
+      ),
+    )
+    render(<OpsPosts {...props()} />)
+
+    await screen.findByText(/段落一/)
+    // Every post and quote keeps the definition line readable instead of
+    // letting react-markdown swallow it as an unused link definition.
+    // 4 post bodies plus one quote body, all rendered through OpsPostMarkdown.
+    const bodies = document.querySelectorAll('.ops-post-markdown')
+    expect(bodies).toHaveLength(5)
+    for (const body of bodies) {
+      expect(body.textContent).toContain(statusLine)
+    }
+    expect(bodies[0].querySelector('p')).toHaveTextContent(statusLine)
+    expect(bodies[1].querySelectorAll('p')).toHaveLength(2)
+    expect(bodies[2].querySelector('blockquote p')).toHaveTextContent(statusLine)
+    const items = bodies[3].querySelectorAll('li')
+    expect(items).toHaveLength(2)
+    expect(items[1]).toHaveTextContent(statusLine)
+    expect(screen.getByRole('list', { name: '引用内容' })).toHaveTextContent(statusLine)
+  })
+
+  it('keeps the start number of an ordered list', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({ posts: [makePost({ text: '3. 测试\n4. 四' })] } satisfies PostsResponse),
+      ),
+    )
+    render(<OpsPosts {...props()} />)
+
+    const ol = await screen.findByText('测试').then((el) => el.closest('ol'))
+    expect(ol).not.toBeNull()
+    expect(ol!).toHaveAttribute('start', '3')
+    expect(ol!.querySelectorAll(':scope > li')).toHaveLength(2)
+  })
+
+  it('keeps only real line breaks: no duplicate break after <br> or around lists, blank lines in code survive', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({
+          posts: [
+            makePost({
+              id: 'p1',
+              text: '第一行  \n第二行\n\n- 甲\n- 乙\n\n```text\n代码行\n\n\n结束\n```\n\na *x* *y* b',
+            }),
+          ],
+        } satisfies PostsResponse),
+      ),
+    )
+    render(<OpsPosts {...props()} />)
+
+    await screen.findByText(/第一行/)
+    const body = document.querySelector('.ops-post-markdown')!
+    // After a hard break (<br>) the synthetic newline is stripped so
+    // whitespace-pre-wrap does not double the line break.
+    const hardBreakP = Array.from(body.querySelectorAll('p')).find((p) =>
+      p.querySelector('br'),
+    )
+    expect(hardBreakP).not.toBeNull()
+    expect(hardBreakP!.textContent).toBe('第一行第二行')
+    // List items carry no synthetic leading/trailing newlines.
+    const items = body.querySelectorAll('li')
+    expect(items).toHaveLength(2)
+    expect(items[0].textContent).toBe('甲')
+    expect(items[1].textContent).toBe('乙')
+    // Blank lines inside a fenced code block survive intact.
+    const code = body.querySelector('pre code')!
+    expect(code.textContent).toBe('代码行\n\n\n结束\n')
+    // Spaces separating inline elements are preserved.
+    const inlineP = Array.from(body.querySelectorAll('p')).find((p) =>
+      p.querySelector('em'),
+    )
+    expect(inlineP).not.toBeNull()
+    expect(inlineP!.textContent).toBe('a x y b')
+  })
+
   it('renders quotes separately from the body without losing their content', async () => {
     vi.stubGlobal(
       'fetch',
