@@ -163,7 +163,13 @@ func (s *Server) recoveryPlan(ctx context.Context, j p.Job, candidate string, d 
 	missing := make([]p.EvidenceItem, 0, len(rec.Basis.Pending))
 	for _, item := range rec.Basis.Pending {
 		if err := s.confirmedEvidence(ctx, j, item); err != nil {
-			missing = append(missing, item)
+			// The Missing copy carries the actual archive gap, bounded and
+			// redacted to one line with its identifying digests and event
+			// anchors kept. The recorded approval's Note and Key stay
+			// untouched: Note is free description, Key is the identity.
+			gap := item
+			gap.Note = Safe(err)
+			missing = append(missing, gap)
 		}
 	}
 	return rec, missing, changed, nil
