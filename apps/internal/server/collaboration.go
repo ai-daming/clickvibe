@@ -71,6 +71,14 @@ type collaborationReport struct {
 	// gone the moment the lease expires or is released.
 	Snapshot *p.TeamSnapshot    `json:"snapshot,omitempty"`
 	Progress *p.ProgressSummary `json:"progress,omitempty"`
+	// Runtime is the issue's shared runtime and usage skeleton (#832): the
+	// first real Team execution start or its missing reason, the run rounds,
+	// the actual members' cumulative time, reported usage and latest model,
+	// and the issue usage read. Its members join the collaboration members
+	// above by (session, member id). Nil until the downstream assembly fills
+	// it from the existing records; absent on responses produced before the
+	// field existed.
+	Runtime *p.RuntimeReport `json:"runtime,omitempty"`
 	// LatestEvent carries only the newest archived event's safe metadata —
 	// time, agent and kind. The body stays in the archive; whoever needs
 	// it reads the log.
