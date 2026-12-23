@@ -206,11 +206,13 @@ describe('OpsRuntime data rendering', () => {
     expect(teams[1]).toHaveTextContent('当前运行尚未上报运行状态')
 
     const projects = screen.getAllByTestId('runtime-project')
-    expect(projects[0]).toHaveTextContent('foo')
-    expect(projects[0]).toHaveTextContent('类型：local')
-    expect(projects[0]).toHaveTextContent('目标分支：main')
-    expect(projects[0]).toHaveTextContent('人工审批：否')
-    expect(projects[0]).toHaveTextContent('要求实施说明：否')
+    const card = within(projects[0])
+    expect(card.getByRole('heading', { name: 'foo' })).toBeVisible()
+    expect(card.getByText('本地仓库')).toBeVisible()
+    expect(card.getByTitle('目标分支：main')).toHaveTextContent('main')
+    expect(card.getByText('无需人工审批')).toBeVisible()
+    expect(card.getByText('无需实施说明')).toBeVisible()
+    expect(card.getByText('2 张工单')).toBeVisible()
     expect(projects[0]).toHaveTextContent('第 1 位')
     expect(projects[0]).toHaveTextContent('#12')
     expect(projects[0]).toHaveTextContent('排队等待')
@@ -351,6 +353,23 @@ describe('OpsRuntime data rendering', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
+  it('keeps each project’s branch, rules and queue state together for comparison', async () => {
+    const data = makeStatus()
+    data.projects.push({
+      ...data.projects[0], name: 'Orbit', kind: 'github', base: 'release/v4',
+      manual: true, require_spec: true, queue: [],
+    })
+    await renderLoaded(data)
+    const orbit = within(screen.getByRole('article', { name: 'Orbit' }))
+    expect(orbit.getByText('GitHub')).toBeVisible()
+    expect(orbit.getByTitle('目标分支：release/v4')).toHaveTextContent('release/v4')
+    expect(orbit.getByText('需人工审批')).toBeVisible()
+    expect(orbit.getByText('需实施说明')).toBeVisible()
+    expect(orbit.getByText('暂无排队工单')).toBeVisible()
+    expect(orbit.queryByTestId('runtime-queue-row')).toBeNull()
+    expect(screen.getByRole('article', { name: 'foo' })).not.toHaveTextContent('暂无排队工单')
+  })
+
   it('renders queue_error as an explicit warning without queue rows', async () => {
     const s = makeStatus()
     s.projects[0].name = 'bar'
@@ -385,7 +404,7 @@ describe('OpsRuntime data rendering', () => {
     )
     expect(screen.getByText('暂无 Runner 上报，当前没有活跃 Team。')).toBeInTheDocument()
     expect(screen.queryByText('暂无在线 Runner。')).not.toBeInTheDocument()
-    expect(screen.getByText('队列为空。')).toBeInTheDocument()
+    expect(screen.getByText('暂无排队工单')).toBeVisible()
   })
 
   it('groups teams under their runner, including duplicate names, missing heartbeats and unassigned teams', async () => {
@@ -813,14 +832,20 @@ describe('Runtime snapshot and safety', () => {
 
   it('renders untrusted fields as plain text and never creates markup', async () => {
     const s = makeStatus()
+    s.teams = []
+    // Only the fixed UI icons may render as SVG, with exactly the same markup.
+    const icons = (root: HTMLElement) => Array.from(root.querySelectorAll('svg'), (icon) => icon.outerHTML)
+    const clean = await renderLoaded(s)
+    const expectedIcons = icons(clean.container)
+    clean.unmount()
     s.runners[0].id = '<img src=x onerror=window.__pwned=1>'
     s.projects[0].name = '<script>window.__pwned=1</script>'
     s.projects[0].queue[0].note = '"><svg onload=window.__pwned=1>'
-    s.teams = []
     const { container } = await renderLoaded(s)
     expect(container.querySelector('img')).toBeNull()
     expect(container.querySelector('script')).toBeNull()
-    expect(container.querySelector('svg')).toBeNull()
+    expect(icons(container)).toEqual(expectedIcons)
+    expect(container.querySelector('svg[onload], [onerror], [data-testid="runtime-queue-row"] svg')).toBeNull()
     expect(screen.getByText('<img src=x onerror=window.__pwned=1>')).toBeInTheDocument()
     expect(
       screen.getByText('<script>window.__pwned=1</script>'),
@@ -1029,4 +1054,39 @@ describe('runtime status validation', () => {
     expect(normalized).not.toBeNull()
     expect(isValidTeamSnapshot('bad-snapshot-is-a-card-level-issue')).toBe(false)
   })
+})
+
+it('isolates a project queue and refreshes it without showing system resources', async () => {
+  const data = makeStatus()
+  data.projects.push({ ...data.projects[0], name: 'bar', base: 'private-branch' })
+  const fetchMock = stubStatus(data)
+  render(<OpsRuntime {...props} project="foo" lockedProject />)
+  expect(await screen.findByText('main')).toBeVisible()
+  expect(screen.queryByText('项目与合并队列')).toBeNull()
+  expect(screen.getAllByTestId('runtime-queue-row')).toHaveLength(2)
+  const rules = screen.getByText('合并规则')
+  expect(screen.getByText('人工审批')).not.toBeVisible()
+  fireEvent.click(rules)
+  expect(screen.getByText('foo')).toBeVisible()
+  expect(screen.getByText('人工审批')).toBeVisible()
+  expect(screen.getByText('无需审批')).toBeVisible()
+  expect(screen.queryByText('private-branch')).toBeNull()
+  expect(screen.queryByText(/runner-a/)).toBeNull()
+  data.projects[0].queue = []
+  fireEvent.click(screen.getByRole('button', { name: '刷新合并队列' }))
+  expect(await screen.findByRole('heading', { name: '暂无待合并工单' })).toBeVisible()
+  expect(screen.queryByTestId('runtime-queue-row')).toBeNull()
+  expect(screen.getByText('人工审批')).toBeVisible()
+  expect(fetchMock).toHaveBeenCalledTimes(2)
+})
+
+it.each(['missing', 'error'])('does not present an unavailable project queue as empty (%s)', async (state) => {
+  const data = makeStatus()
+  if (state === 'missing') data.projects = []
+  else data.projects[0].queue_error = true
+  stubStatus(data)
+  render(<OpsRuntime {...props} project="foo" lockedProject />)
+  expect(await screen.findByRole('alert')).toHaveTextContent('合并队列暂不可用')
+  expect(screen.queryByText('暂无待合并工单')).toBeNull()
+  expect(screen.queryByTestId('runtime-queue-row')).toBeNull()
 })

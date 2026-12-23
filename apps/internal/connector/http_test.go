@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/buildinfo"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -550,6 +551,16 @@ func TestProjectsRoundTimeout(t *testing.T) {
 		if err := json.Unmarshal(raw, &out); err != nil || out.RoundTimeoutMS != tc.wantMS {
 			t.Errorf("intake timeout %ds: want round_timeout_ms=%d, got %s", tc.seconds, tc.wantMS, raw)
 		}
+	}
+}
+
+func TestProjectsConsoleVersion(t *testing.T) {
+	res, raw := newClient(t, newTestServer(t, nil, "")).do("GET", "/api/projects", "", "", "alice")
+	var out struct {
+		Version string `json:"version"`
+	}
+	if res.StatusCode != http.StatusOK || json.Unmarshal(raw, &out) != nil || out.Version != buildinfo.Version {
+		t.Fatalf("console version %q, want %q", out.Version, buildinfo.Version)
 	}
 }
 
