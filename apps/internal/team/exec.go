@@ -138,7 +138,8 @@ func runDuplex(ctx context.Context, argv, rawArgv []string, dir, stdin string, e
 			err = cmd.Wait()
 		}
 		if err != nil {
-			return stdout.String(), classifyCommandFailure(argv, rawArgv, err, bounded.bytes())
+			ev, hasEv := claudeFailureFromWriter(stdoutW)
+			return stdout.String(), classifyCommandFailureWithEvidence(argv, rawArgv, err, bounded.bytes(), ev, hasEv)
 		}
 		return stdout.String(), nil
 	}
@@ -184,6 +185,12 @@ func runDuplex(ctx context.Context, argv, rawArgv []string, dir, stdin string, e
 		return tail(), fmt.Errorf("stdin write: %s: %w", cause, classifyCommandFailure(argv, rawArgv, err, bounded.bytes()))
 	}
 	if err != nil {
+		// Flush a trailing partial NDJSON line into the parser before the
+		// caller judges the stream; the one-shot path also consumes the
+		// evidence directly in classification.
+		if send != nil {
+			_, _ = claudeFailureFromWriter(stdoutW)
+		}
 		return tail(), classifyCommandFailure(argv, rawArgv, err, bounded.bytes())
 	}
 	return tail(), nil
@@ -193,18 +200,33 @@ func runDuplex(ctx context.Context, argv, rawArgv []string, dir, stdin string, e
 // always made: the command's real cause decides, the kept message carries
 // the stderr tail, and transient wording maps to a retryable failure.
 func classifyCommandFailure(argv, rawArgv []string, err error, stderrTail []byte) error {
+	return classifyCommandFailureWithEvidence(argv, rawArgv, err, stderrTail, claudeFailureEvidence{}, false)
+}
+
+// classifyCommandFailureWithEvidence is the same single classification path
+// with optional Claude structured stdout evidence: the raw evidence joins the
+// classifier input before any display truncation, while the displayed cause
+// is redacted before cutting and stays bounded and single-line.
+func classifyCommandFailureWithEvidence(argv, rawArgv []string, err error, stderrTail []byte, ev claudeFailureEvidence, hasEv bool) error {
 	if ee, ok := err.(*exec.ExitError); ok {
 		ee.Stderr = stderrTail
 	}
-	causeSource := err.Error()
+	exitSource := err.Error()
 	if len(stderrTail) > 0 {
-		causeSource += "\n" + string(stderrTail)
+		exitSource += "\n" + string(stderrTail)
+	}
+	causeSource := exitSource
+	hasEvidence := hasEv && strings.TrimSpace(ev.Text) != ""
+	if hasEvidence {
+		causeSource += "\nclaude stdout " + string(ev.Source) + ": " + ev.Text
 	}
 	var e error
 	if authNote := codexAuthFailureNote(rawArgv, causeSource); authNote != "" {
 		e = fmt.Errorf("%s: %s", filepath.Base(argv[0]), authNote)
+	} else if hasEvidence {
+		e = fmt.Errorf("%s: %s", filepath.Base(argv[0]), claudeFailureDiagnostic(exitSource, ev))
 	} else {
-		e = fmt.Errorf("%s: %s", filepath.Base(argv[0]), redactSecrets(tailLine(causeSource)))
+		e = fmt.Errorf("%s: %s", filepath.Base(argv[0]), tailLine(redactSecrets(causeSource)))
 	}
 	if len(rawArgv) > 0 {
 		mf := protocol.ClassifyModelFailure(rawArgv, causeSource, time.Now())
@@ -249,6 +271,10 @@ type tappedWriter struct {
 func (t *tappedWriter) Write(p []byte) (int, error) {
 	t.tap()
 	return t.w.Write(p)
+}
+
+func (t *tappedWriter) failureEvidence() (claudeFailureEvidence, bool) {
+	return claudeFailureFromWriter(t.w)
 }
 
 // boundedTail keeps the last max bytes written to it: a diagnostic tail,
@@ -299,7 +325,7 @@ func newCommand(ctx context.Context, argv []string, dir string, env []string) *e
 
 // secretPattern matches credential-shaped values in arbitrary stderr, e.g.
 // `Bearer <tok>`, `token: abc123`, `password=xyz`.
-var secretPattern = regexp.MustCompile(`(?i)\b(bearer|token|password|passwd|secret|api[_-]?key)\b[":= ]*[A-Za-z0-9._~+/=-]{4,}`)
+var secretPattern = regexp.MustCompile(`(?i)\b(bearer|token|password|passwd|secret|api[ _-]?key)\b["':=\s]*[A-Za-z0-9._~+/=-]{4,}`)
 
 // redactSecrets replaces credential-shaped strings and the values of CV_* and
 // CLICKVIBE_* environment variables with [redacted], so a leaked credential
