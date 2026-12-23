@@ -68,6 +68,9 @@ function el(tag) {
     node.parent = null;
   };
   node.addEventListener = (t, fn) => { (listeners[t] ||= []).push(fn); };
+  const attributes = new Map();
+  node.setAttribute = (name, value) => attributes.set(name, String(value));
+  node.getAttribute = (name) => attributes.get(name) ?? null;
   node.removeEventListener = (t, fn) => {
     const arr = listeners[t] || [];
     const i = arr.indexOf(fn);
@@ -208,7 +211,7 @@ function makeSandbox(withES = true) {
     window, document: doc, CV: window.CV,
     fetch: f.fetch,
     setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout,
-    AbortController, DOMException, URLSearchParams, FormData,
+    AbortController, DOMException, URL, URLSearchParams, FormData,
   };
   if (withES) {
     const made = makeEventSource(esState);
@@ -298,6 +301,7 @@ test('无租约时讨论刷新工单摘要，审批入口和同单展开保持�
   s.fetcher.calls.filter(c=>c.url.startsWith('/api/issues/discussion')).at(-1).resolveJSON(200,{item:approval,messages:[]});
   await settle();
   assert.match(textOf(box.firstElementChild), /等待批准.*需要你拍板/);
+  assert.match(textOf(box), /审批依据.*审批原因：审批依据暂不可用/);
   assert.match(textOf(box.lastElementChild), /批准候选/);
   assert.ok(engine(box).open);
   async function poll(item, status = 200) {
@@ -312,6 +316,12 @@ test('无租约时讨论刷新工单摘要，审批入口和同单展开保持�
   await poll(approval);
   assert.ok(walk(box.lastElementChild).includes(draft));
   assert.equal(draft.value, '答复草稿');
+  await poll({...approval, approval: {reason: '项目要求人工审批'}});
+  assert.match(textOf(box), /审批原因：项目要求人工审批/);
+  assert.equal(draft.value, '答复草稿');
+  assert.ok(walk(box.lastElementChild).includes(draft));
+  await poll(approval);
+  assert.doesNotMatch(textOf(box), /项目要求人工审批/);
   await poll({...approval, proposal:{id:'prop1',title:'新标题',body:'新内容'}});
   assert.match(textOf(box.lastElementChild), /采纳修改/);
   await poll(approval);
@@ -323,6 +333,88 @@ test('无租约时讨论刷新工单摘要，审批入口和同单展开保持�
   box = await open(itemEntry('foo','13'));
   assert.ok(!engine(box).open);
   assert.match(textOf(box.firstElementChild),/进展暂不可用/);
+});
+
+test('#668 审批详情完整展示候选依据，长路径和审查文案仅按文本渲染', async () => {
+  const s = makeSandbox(), it = itemEntry('foo', '668');
+  const markup = '<b>路径与审查文字</b>';
+  const paths = Array.from({length: 120}, (_, i) => '.github/workflows/check-' + i + '.yml');
+  paths.push('docs/' + 'long-'.repeat(80) + markup);
+  it.status = 'approval';
+  it.pr = {id: '656', head: 'a31b2752242bbb3028f5d3867e10b88f1778c353', url: 'https://github.com/ai-daming/clickvibe/pull/656'};
+  it.approval = {
+    reason: '候选命中受保护路径', protected_paths: paths,
+    source: '合并队列重验', reapproval_reason: '受保护路径的改动与原批准范围不同',
+    stats: {files: 121, additions: 432, deletions: 123},
+    delivery_summary: '更新交付规则\n' + markup,
+    review_summary: '独立审查通过\n' + '逐项核对结果。'.repeat(100) + markup,
+    ci_status: 'passed',
+  };
+  s.window.CV.openDiscussion(it.project, it.issue.id);
+  itemsCalls(s).at(-1).resolveJSON(200, {items: [it]});
+  await settle();
+  const box = s.registry['item-detail'];
+  const panel = walk(box).find(n => n.className === 'approval-evidence');
+  assert.ok(panel);
+  assert.deepEqual(panel.children.filter(n => n.className === 'kv').map(n => n.textContent), [
+    '审批原因：' + it.approval.reason,
+    '候选来源：' + it.approval.source,
+    '再次审批原因：' + it.approval.reapproval_reason,
+    '改动统计：121 个文件，+432 / −123',
+    '交付摘要：' + it.approval.delivery_summary,
+    'Reviewer 审查结论：' + it.approval.review_summary,
+    '托管 CI：通过',
+  ]);
+  assert.deepEqual(walk(panel).filter(n => n.tagName === 'li').map(n => n.textContent), paths);
+  assert.equal(walk(panel).find(n => n.tagName === 'ul').getAttribute('aria-label'), '受保护路径（121 个）');
+  assert.ok(!walk(panel).some(n => n.tagName === 'b'));
+  const link = walk(panel).find(n => n.tagName === 'a');
+  assert.equal(link.href, it.pr.url);
+  assert.equal(link.target, '_blank');
+  assert.equal(link.rel, 'noopener noreferrer');
+});
+
+test('#668 旧工单和不可用统计仍可审批，数字零保留，不安全 PR 链接降级', async () => {
+  const head = 'abcd0123456789';
+  for (const [approval, url, stats] of [
+    [undefined, 'https://example.com/pull/656', '暂不可用'],
+    [{reason: '项目要求人工审批'}, 'javascript:void(0)', '暂不可用'],
+    [{reason: '项目要求人工审批', stats: {files: 0, additions: 0, deletions: 0}}, 'https://user:pass@example.com/pull/656', '0 个文件，+0 / −0'],
+  ]) {
+    const s = makeSandbox(), it = itemEntry('foo', '668');
+    it.status = 'approval';
+    it.pr = {id: '656', head, url};
+    if (approval) it.approval = approval;
+    s.window.CV.openDiscussion(it.project, it.issue.id);
+    itemsCalls(s).at(-1).resolveJSON(200, {items: [it]});
+    await settle();
+    const box = s.registry['item-detail'];
+    const panel = walk(box).find(n => n.className === 'approval-evidence');
+    assert.ok(panel);
+    assert.ok(textOf(panel).includes('改动统计：' + stats));
+    assert.ok(textOf(panel).includes(approval ? approval.reason : '审批依据暂不可用'));
+    assert.match(textOf(panel), /托管 CI：暂不可用/);
+    assert.doesNotMatch(textOf(panel), /再次审批原因：/);
+    const links = walk(panel).filter(n => n.tagName === 'a');
+    assert.deepEqual(links.map(n => n.href), approval ? [] : [url]);
+    if (approval) assert.match(textOf(panel), /PR 链接：暂不可用/);
+    assert.ok(!walk(box).some(n => n.tagName === 'a' && approval && n.href === url));
+
+    const button = walk(box).find(n => n.tagName === 'button' && n.textContent.startsWith('批准候选'));
+    assert.ok(button);
+    button.click();
+    const request = s.fetcher.calls.find(c => c.url === '/api/actions');
+    assert.equal(request.init.method, 'POST');
+    const {request_id, ...payload} = JSON.parse(request.init.body);
+    assert.ok(request_id);
+    assert.deepEqual(payload, {project: 'foo', issue: '668', expected_status: 'approval', head, action: 'approve'});
+    request.resolveJSON(200, {ok: true});
+    await settle();
+    itemsCalls(s).at(-1).resolveJSON(200, {items: [{...it, status: 'queue'}]});
+    await settle();
+    assert.ok(!walk(box).some(n => n.className === 'approval-evidence' && !n.hidden));
+    assert.doesNotMatch(textOf(box), /批准候选/);
+  }
 });
 
 test('工单摘要随 SSE 更新，工程明细折叠并记住选择', async () => {

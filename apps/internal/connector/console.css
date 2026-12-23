@@ -119,6 +119,13 @@
   .progress-summary strong { font-size:17px; }
   .progress-summary > div { flex-basis:100%; font-size:13px; }
   .progress-summary .badge.running { background:var(--card); }
+  .approval-evidence { margin:12px 0; padding:12px 14px; border:1px solid var(--line);
+    border-radius:var(--radius); overflow-wrap:anywhere; }
+  .approval-evidence h3 { margin:0 0 8px; }
+  .approval-evidence h4 { margin:8px 0 4px; font-size:inherit; }
+  .approval-evidence .kv { margin:4px 0; color:var(--text); white-space:pre-wrap; }
+  .approval-evidence ul { max-height:14rem; overflow:auto; margin:4px 0 8px; padding-inline-start:24px; }
+  .approval-evidence li { white-space:pre-wrap; }
   .engineering { margin:16px 0; border-block:1px solid var(--line); overflow-wrap:anywhere; }
   .engineering > summary { cursor:pointer; padding:10px 0; color:var(--accent); font-weight:600; }
   .engineering > .card { margin-top:12px; }

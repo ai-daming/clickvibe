@@ -98,6 +98,16 @@ function safeLink(url, text) {
   } else { span.textContent = text || url || ''; }
   return span;
 }
+function candidatePRLink(pr, label) {
+  if (!pr || typeof pr.url !== 'string' || !/^https?:\/\//i.test(pr.url)) return null;
+  try {
+    var url = new URL(pr.url);
+    if (url.username || url.password) return null;
+    return safeLink(url.href, label);
+  } catch (_) {
+    return null;
+  }
+}
 function api(path, opts) {
   opts = opts || {};
   var init = { method: opts.method || 'GET', headers: {}, credentials: 'same-origin' };
@@ -340,6 +350,39 @@ function kvLine(parent, label, value) {
   el.textContent = label + '：' + (value === undefined || value === null || value === '' ? '—' : value);
   parent.appendChild(el);
 }
+function renderApproval(panel, it) {
+  panel.textContent = '';
+  panel.hidden = it.status !== 'approval';
+  if (panel.hidden) return;
+
+  var approval = it.approval || {};
+  panel.appendChild(document.createElement('h3')).textContent = '审批依据';
+  kvLine(panel, '审批原因', approval.reason || '审批依据暂不可用');
+  kvLine(panel, '候选来源', approval.source || '暂不可用');
+  if (approval.reapproval_reason) kvLine(panel, '再次审批原因', approval.reapproval_reason);
+  var paths = approval.protected_paths;
+  if (Array.isArray(paths) && paths.length) {
+    var label = '受保护路径（' + paths.length + ' 个）';
+    panel.appendChild(document.createElement('h4')).textContent = label;
+    var list = panel.appendChild(document.createElement('ul'));
+    list.tabIndex = 0;
+    list.setAttribute('aria-label', label);
+    paths.forEach(function(path) {
+      list.appendChild(document.createElement('li')).textContent = path;
+    });
+  }
+  var stats = approval.stats;
+  var hasStats = stats && [stats.files, stats.additions, stats.deletions].every(function(n) {
+    return Number.isSafeInteger(n) && n >= 0;
+  });
+  kvLine(panel, '改动统计', hasStats ? stats.files + ' 个文件，+' + stats.additions + ' / −' + stats.deletions : '暂不可用');
+  kvLine(panel, '交付摘要', approval.delivery_summary || '暂不可用');
+  kvLine(panel, 'Reviewer 审查结论', approval.review_summary || '暂不可用');
+  kvLine(panel, '托管 CI', approval.ci_status === 'passed' ? '通过' : (approval.ci_status || '暂不可用'));
+  var link = candidatePRLink(it.pr, '查看候选 PR');
+  if (link) panel.appendChild(link);
+  else kvLine(panel, 'PR 链接', '暂不可用');
+}
 function actionButton(label, cls, onClick) {
   var b = document.createElement('button');
   b.type = 'button'; b.className = 'btn ' + (cls || ''); b.textContent = label;
@@ -388,9 +431,10 @@ function mountDiscussion(box, it, changed) {
         throw new Error('工单数据不完整或与当前工单不符');
       }
       it.progress = c.item.progress;
+      it.approval = c.item.approval;
       if (c.item.status !== it.status || c.item.question_id !== it.question_id ||
           (c.item.proposal || {}).id !== (it.proposal || {}).id ||
-          c.item.detail !== it.detail || c.item.pr.head !== it.pr.head) {
+          c.item.detail !== it.detail || c.item.pr.head !== it.pr.head || c.item.pr.url !== it.pr.url) {
         Object.assign(it, c.item, {detail:c.item.detail, question_id:c.item.question_id, proposal:c.item.proposal});
         if (it.badge) {
           var next = statusBadge(it);
@@ -446,6 +490,15 @@ function showItem(it) {
   box.textContent = ''; box.style.display = 'block';
   var summary = box.appendChild(document.createElement('div'));
   var header = box.appendChild(document.createElement('div'));
+  var approvalPanel = box.appendChild(document.createElement('div'));
+  approvalPanel.className = 'approval-evidence';
+  var approvalSnapshot;
+  function drawApproval() {
+    var next = it.status === 'approval' ? JSON.stringify([it.approval, it.pr.url]) : '';
+    if (next === approvalSnapshot) return;
+    approvalSnapshot = next;
+    renderApproval(approvalPanel, it);
+  }
   // 首次读取用列表快照，失败时清空，租约消失后不能回退到旧的在途脉搏。
   var report;
   function drawProgress() {
@@ -476,6 +529,7 @@ function showItem(it) {
       updateDetails(box, it, header, technical);
     }
     drawProgress();
+    drawApproval();
   });
   var engineering = CV.collab ? CV.collab.makeDetails(it.project + '#' + it.issue.id, 'engineering', '展开工程细节') : document.createElement('details');
   if (!CV.collab) engineering.appendChild(document.createElement('summary')).textContent = '展开工程细节';
@@ -492,6 +546,7 @@ function showItem(it) {
   box.appendChild(document.createElement('div'));
   updateDetails(box, it, header, technical);
   drawProgress();
+  drawApproval();
   if ($('sec-items').classList.contains('active')) box.scrollIntoView({block:'start'});
 }
 function updateDetails(container, it, header, technical) {
@@ -535,9 +590,10 @@ function updateDetails(container, it, header, technical) {
     kvLine(technical, 'base', it.pr.base);
     kvLine(technical, '已合入', it.pr.merged ? '是' : '否');
     kvLine(technical, '已关闭', it.pr.closed ? '是' : '否');
-    if (it.pr.url) {
+    var prLink = candidatePRLink(it.pr);
+    if (prLink) {
       var pu = document.createElement('div'); pu.className = 'kv'; pu.textContent = 'PR 链接：';
-      pu.appendChild(safeLink(it.pr.url)); technical.appendChild(pu);
+      pu.appendChild(prLink); technical.appendChild(pu);
     }
   }
   var act = document.createElement('h3'); act.textContent = '操作'; box.appendChild(act);
