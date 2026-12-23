@@ -67,11 +67,13 @@ func workerEventSource(e p.Event, member string) p.WorkerSource {
 	return p.WorkerSource{Session: e.Session, Member: member, Delegation: e.Delegation}
 }
 
-func workerHandoffHead(worker p.ProgressWorker) string {
-	if worker.Head == worker.Start {
-		return ""
+func workerHandoffMatches(worker p.ProgressWorker, commits []string) bool {
+	if len(commits) == 0 {
+		return worker.Start == worker.Head
 	}
-	return worker.Head
+	// A continuation can hand back its synthesized starting commit when
+	// Team captures against the lead base, even without a new Worker commit.
+	return commits[len(commits)-1] == worker.Head
 }
 
 type workerProgressFacts struct {
@@ -162,7 +164,7 @@ func (s *Server) claimWorkerProgress(ctx context.Context, job p.Job) ([]p.Worker
 			item.Task = p.Diagnostic(f.assignment.Text)
 			newerRound := latestAssignment[sessionMember{worker.Session, worker.Member}] > worker.Delegation
 			if worker.HandedBack && f.handbacks == 1 && !f.withdrawn && !f.continued && !newerRound &&
-				workerHandoffHead(worker) == workerDoneHead(f.done) {
+				workerHandoffMatches(worker, f.done.Commits) {
 				item.ApplicableDigest = f.done.WorkerDigest
 			}
 		}
@@ -198,11 +200,4 @@ func (s *Server) claimWorkerProgress(ctx context.Context, job p.Job) ([]p.Worker
 		}
 	}
 	return out, nil
-}
-
-func workerDoneHead(e p.Event) string {
-	if n := len(e.Commits); n > 0 {
-		return e.Commits[n-1]
-	}
-	return ""
 }

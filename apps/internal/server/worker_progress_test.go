@@ -251,6 +251,119 @@ func TestWorkerProgressClaimAcrossMachines(t *testing.T) {
 	}
 }
 
+func TestWorkerProgressVerifiedContinuationWithoutNewCommit(t *testing.T) {
+	s, _, pr, _ := setup(t, false)
+	claim := func() p.Job {
+		t.Helper()
+		return progressClaimHTTP(t, s, p.ClaimWork, p.ProgressFormatV2, http.StatusOK)
+	}
+	expire := func(j p.Job) {
+		s.leases.Lock()
+		defer s.leases.Unlock()
+		s.active[j.Claim].Until = s.now().Add(-time.Second)
+	}
+	log := func(t *testing.T, j p.Job, e p.Event) {
+		t.Helper()
+		e.Session = p.RunSession(j.Claim)
+		if err := s.Log(t.Context(), j.Claim, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save := func(t *testing.T, j p.Job, repo string, meta p.ProgressCommitMeta, expected string) (string, *httptest.ResponseRecorder) {
+		t.Helper()
+		version := parallelProgressCommit(t, repo, meta, meta.Parents())
+		bundle := progressBundleBytes(t, repo, "refs/clickvibe/bundle", version, j.Base)
+		upload := progressUploadFor(t, j, meta, version, expected)
+		upload.Progress.Start = meta.Start
+		w := httptest.NewRecorder()
+		acc639Handler(t, s).ServeHTTP(w, progressRequest(t, j.Claim, upload, bundle))
+		return version, w
+	}
+
+	first := claim()
+	repo := progressClone(t, pr, first.Base)
+	draft := p.ProgressWorker{Session: p.RunSession(first.Claim), Member: "draft", Delegation: 1, Start: first.Base,
+		Head: progressCommitFile(t, repo, "draft.txt", "test to verify")}
+	log(t, first, p.Event{ID: "assign-draft", Kind: "assign", Agent: "lead", Role: "lead", To: draft.Member, Delegation: 1})
+	meta := p.ProgressCommitMeta{Base: first.Base, Start: first.Base, Digest: first.Digest, Workers: []p.ProgressWorker{draft}}
+	firstVersion, w := save(t, first, repo, meta, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("save draft: HTTP %d %s", w.Code, w.Body)
+	}
+	expire(first)
+
+	second := claim()
+	if second.Progress == nil || second.Progress.Version != firstVersion {
+		t.Fatalf("claim did not recover the draft: %+v", second.Progress)
+	}
+	repo = fetchLifecycleProgress(t, s, second)
+	gitTest(t, repo, "checkout", "--detach", second.Progress.Start)
+	gitTest(t, repo, "merge", "--ff", "--no-edit", draft.Head)
+	start := gitTest(t, repo, "rev-parse", "HEAD")
+	resumed := p.ProgressWorker{Session: p.RunSession(second.Claim), Member: draft.Member, Delegation: 1,
+		Start: start, Head: start, HandedBack: true}
+	original := draft.Source()
+	log(t, second, p.Event{ID: "assign-resumed", Kind: "assign", Agent: "lead", Role: "lead", To: resumed.Member, Delegation: 1,
+		WorkerSource: &original, Text: "verify the draft"})
+	// Team captures against the lead base, so the clean Worker still hands back its starting commit.
+	log(t, second, p.Event{ID: "done-resumed", Kind: "done", Agent: resumed.Member, Role: "worker", Delegation: 1,
+		Commits: []string{start}, WorkerDigest: second.Digest})
+
+	empty := p.ProgressWorker{Session: resumed.Session, Member: "empty", Delegation: 1,
+		Start: start, Head: start, HandedBack: true}
+	log(t, second, p.Event{ID: "assign-empty", Kind: "assign", Agent: "lead", Role: "lead", To: empty.Member, Delegation: 1})
+	log(t, second, p.Event{ID: "done-empty", Kind: "done", Agent: empty.Member, Role: "worker", Delegation: 1,
+		WorkerDigest: second.Digest})
+	for _, tc := range []struct {
+		name    string
+		kind    string
+		commits []string
+		digest  string
+	}{
+		{name: "wrong-head", kind: "done", commits: []string{meta.Start}, digest: second.Digest},
+		{name: "empty-head", kind: "done", commits: []string{""}, digest: second.Digest},
+		{name: "answer-only", kind: "message", commits: []string{start}},
+		{name: "missing-evidence"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			invalid := resumed
+			invalid.Member = tc.name
+			log(t, second, p.Event{ID: "assign-" + tc.name, Kind: "assign", Agent: "lead", Role: "lead", To: invalid.Member, Delegation: 1})
+			if tc.kind != "" {
+				log(t, second, p.Event{ID: "result-" + tc.name, Kind: tc.kind, Agent: invalid.Member, Role: "worker",
+					Delegation: 1, Commits: tc.commits, WorkerDigest: tc.digest})
+			}
+			rejected := meta
+			rejected.Workers = []p.ProgressWorker{draft, invalid}
+			_, w := save(t, second, repo, rejected, firstVersion)
+			if w.Code == http.StatusOK || !strings.Contains(w.Body.String(), "Worker handoff does not match the recorded result") {
+				t.Fatalf("save invalid handoff: HTTP %d %s", w.Code, w.Body)
+			}
+		})
+	}
+
+	meta.Workers = append(meta.Workers, resumed, empty)
+	secondVersion, w := save(t, second, repo, meta, firstVersion)
+	if w.Code != http.StatusOK {
+		t.Fatalf("save verified continuation: HTTP %d %s", w.Code, w.Body)
+	}
+	expire(second)
+
+	third := claim()
+	if third.Progress == nil || third.Progress.Version != secondVersion {
+		t.Fatalf("claim did not recover the verified continuation: %+v", third.Progress)
+	}
+	for _, worker := range []p.ProgressWorker{resumed, empty} {
+		got, ok := third.WorkerProgressFor(secondVersion, worker.Source())
+		if !ok || got.ApplicableDigest != third.Digest {
+			t.Errorf("reclaimed handoff %q: %+v (%t), want applicable digest %s", worker.Member, got, ok, third.Digest)
+		}
+	}
+	if got, ok := third.WorkerProgressFor(secondVersion, original); !ok || got.CoveredBy != resumed.Source() {
+		t.Errorf("reclaimed draft: %+v (%t), want covered by %+v", got, ok, resumed.Source())
+	}
+}
+
 func TestWorkerProgressLegacyArchivedFingerprint(t *testing.T) {
 	event := p.Event{Agent: "lead", Role: "lead", Kind: "assign", To: "a", Text: "original", Delegation: 1}
 	legacy := `{"Agent":"lead","Role":"lead","Kind":"assign","To":"a","Text":"original","Session":"","Delegation":1,"ReviewRound":0,"Candidate":"","Commits":null,"Member":null}`
