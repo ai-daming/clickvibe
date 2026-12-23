@@ -98,8 +98,9 @@ export function convTitle(conv: ConvView, item?: Item): string {
 
 function firstSentence(m: Message): string {
   const t = m.text.replace(/\s+/g, ' ').trim()
-  const cut = t.split(/(?<=[。！？!?\n])/)[0] ?? t
-  const line = (cut || t).trim()
+  // Avoid lookbehind when rendering the first unbound conversation.
+  const end = t.search(/[。！？!?]/)
+  const line = end === -1 ? t : t.slice(0, end + 1)
   return line.length > 42 ? line.slice(0, 42) + '…' : line
 }
 

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -10,6 +11,35 @@ import (
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
+
+// humanFeedbackDigest binds the human feedback a claim saw into its job:
+// only the explicit agent roles (lead, assistant, system, server) are the
+// Team's own progress conversation and are excluded; every other role,
+// including an unknown one, stays conservatively human. An unknown role
+// gets a short, locatable warning — never the author name or comment
+// text. The digest runs over the structural fields (ID, RequestID, Role,
+// Author, Text) marshalled as a list, so concatenation ambiguity cannot
+// make distinct feedback look identical; timing never enters the digest.
+func humanFeedbackDigest(issue string, cs []p.Comment) string {
+	rows := make([][5]string, 0, len(cs))
+	for _, c := range cs {
+		switch c.Role {
+		case "lead", "assistant", "system", "server":
+			continue
+		case "user":
+		default:
+			slog.Warn("unknown feedback role kept as human feedback", "issue", issue, "role", c.Role)
+		}
+		rows = append(rows, [5]string{c.ID, c.RequestID, c.Role, c.Author, c.Text})
+	}
+	b, err := json.Marshal(rows)
+	if err != nil {
+		// The rows are plain string arrays; marshalling cannot fail.
+		slog.Warn("human feedback digest fallback", "issue", issue)
+		return ""
+	}
+	return p.FeedbackDigest(string(b))
+}
 
 // The target may advance between claim and review. Verify ancestry against
 // the reviewed commit and compare it to the actual branch before publishing.
@@ -180,7 +210,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 	// progress report may still pass. The proposer's confirm and reject
 	// entries always decide an open proposal, so the pause is never permanent.
 	fresh := i
-	if r.Status == "ready" {
+	if r.Status == "ready" || r.Status == "failed" {
 		var e error
 		if fresh, e = h.Get(ctx, i.ID); e != nil {
 			// A typed transient failure of the chain's own reads waits out
@@ -192,7 +222,15 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 			}
 			return e
 		}
-		if d.Proposal != nil {
+		// A user may have rewritten the issue body or title directly while
+		// the failed round ran — a requirement change that no comment ever
+		// carries and that ignoring the Team's progress comments would
+		// otherwise miss. The round releases so the next claim reads the
+		// new basis; the old result and lease handling stay conservative.
+		if r.Status == "failed" && digest(fresh) != j.Digest {
+			return s.release(key, i, &d)
+		}
+		if r.Status == "ready" && d.Proposal != nil {
 			if d.Proposal.Status == "applying" {
 				return errors.New("正文修改写入尚未核对完成，请先确认其结果再交付")
 			}
@@ -215,7 +253,17 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		return err
 	}
 	latest := p.Transcript(comments)
-	if latest != j.Feedback && r.FeedbackDigest != p.FeedbackDigest(latest) {
+	changed := latest != j.Feedback
+	// A failed round's own progress conversation — Lead progress notes and
+	// system notices posted while it ran — is not late user feedback: only
+	// a change in the human feedback the claim saw counts as changed, so
+	// the round keeps its normal failed handling. A legacy lease without a
+	// persisted digest conservatively keeps the full-transcript comparison;
+	// ready and wait results are never reinterpreted.
+	if r.Status == "failed" && j.FeedbackHuman != "" {
+		changed = humanFeedbackDigest(i.ID, comments) != j.FeedbackHuman
+	}
+	if changed && r.FeedbackDigest != p.FeedbackDigest(latest) {
 		// A late comment must never be silently overwritten by a result that
 		// never saw it — and the finished round's facts must not be lost
 		// either: a ready round returns to the Lead with its candidate,

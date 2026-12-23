@@ -1,42 +1,26 @@
-import { useState } from 'react'
-import { apiPost } from '../api/client'
+import ApproveButton, { type ApprovalProps } from './ApproveButton'
 import type { ConvView, Item } from '../api/types'
 import CollabView from './CollabView'
 import { statusText } from '../lib/derive'
-
 // Canvas is the right-hand context pane that evolves with the phase:
 // drafting shows a plain-language summary plus the collapsible full
 // contract; development shows the progress card and collapsible
 // engineering details; approval/delivery shows the delivery and review
 // summary with the approve entry.
-interface Props {
+interface Props extends ApprovalProps {
   conv: ConvView
   item?: Item
-  // Shared desk-action in-flight state owned by Workspace (see ChatPane):
-  // both approve entries disable together while one /api/actions request
-  // is in flight.
-  actionBusy: boolean
-  onActionBusyChange: (busy: boolean) => void
-  onRefresh: () => void
-  onActionError: (message: string) => void
 }
 
-export default function Canvas({ conv, item, actionBusy, onActionBusyChange, onRefresh, onActionError }: Props) {
+export default function Canvas(props: Props) {
   return (
     <aside aria-label="进展与详情" className="min-h-0 overflow-y-auto border-l border-line px-4 py-3">
-      <CanvasBody
-        conv={conv}
-        item={item}
-        actionBusy={actionBusy}
-        onActionBusyChange={onActionBusyChange}
-        onRefresh={onRefresh}
-        onActionError={onActionError}
-      />
+      <CanvasBody {...props} />
     </aside>
   )
 }
 
-function CanvasBody({ conv, item, actionBusy, onActionBusyChange, onRefresh, onActionError }: Props) {
+function CanvasBody({ conv, item, ...approval }: Props) {
   if (!conv.issue_id) {
     const draft = conv.drafts[conv.drafts.length - 1]
     return (
@@ -89,15 +73,9 @@ function CanvasBody({ conv, item, actionBusy, onActionBusyChange, onRefresh, onA
             </p>
           )}
           {approving && item?.pr?.head && (
-            <ApproveEntry
-              project={item.project}
-              issue={item.issue.id}
-              head={item.pr.head}
-              actionBusy={actionBusy}
-              onActionBusyChange={onActionBusyChange}
-              onRefresh={onRefresh}
-              onActionError={onActionError}
-            />
+            <div className="mt-2">
+              <ApproveButton {...approval} project={item.project} issue={item.issue.id} head={item.pr.head} />
+            </div>
           )}
           <details className="mt-2">
             <summary className="cursor-pointer text-inkMuted">完整协作与审查记录</summary>
@@ -128,52 +106,6 @@ function CanvasBody({ conv, item, actionBusy, onActionBusyChange, onRefresh, onA
             <CollabView project={conv.project} issue={conv.issue_id} />
           </details>
         </>
-      )}
-    </div>
-  )
-}
-
-interface ApproveProps {
-  project: string
-  issue: string
-  head: string
-  actionBusy: boolean
-  onActionBusyChange: (busy: boolean) => void
-  onRefresh: () => void
-  onActionError: (message: string) => void
-}
-
-function ApproveEntry({ project, issue, head, actionBusy, onActionBusyChange, onRefresh, onActionError }: ApproveProps) {
-  const [error, setError] = useState<string | null>(null)
-  const approve = async () => {
-    // The shared busy state covers the left decision card too: while one
-    // approve request is in flight neither entry can issue a second one.
-    if (actionBusy) return
-    setError(null)
-    onActionBusyChange(true)
-    try {
-      // Approval binds the exact candidate head the user is seeing.
-      await apiPost('/api/actions', { project, issue, action: 'approve', head, expected_status: 'approval' })
-      // The desk is already closed server-side; refresh immediately so
-      // the stale approve entry and badge never linger for the user.
-      onRefresh()
-    } catch (err) {
-      const message = err instanceof Error ? err.message : '批准失败，请稍后重试'
-      setError(message)
-      onActionError(message)
-    } finally {
-      onActionBusyChange(false)
-    }
-  }
-  return (
-    <div className="mt-2">
-      <button type="button" disabled={actionBusy} onClick={() => void approve()} className="rounded-lg bg-accent px-3 py-1 text-sm text-white">
-        {actionBusy ? '批准中…' : '批准交付'}
-      </button>
-      {error && (
-        <div role="alert" className="mt-1 rounded bg-danger/10 px-2 py-1 text-xs text-danger">
-          {error}
-        </div>
       )}
     </div>
   )
