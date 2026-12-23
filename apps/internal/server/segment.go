@@ -33,10 +33,10 @@ import (
 )
 
 const (
-	// segMaxOriginalDef is the segment roll bound: one segment carries at
-	// most this many bytes of original text (32 MiB trial starting
-	// point); a longer run opens further segments. A variable only so
-	// tests can exercise the roll with a small bound.
+	// segMaxOriginalDef is the default segment roll bound: one segment
+	// carries at most this many bytes of original text (32 MiB trial
+	// starting point); a longer run opens further segments. Tests may
+	// shrink their own server's bound through Server.segMaxOriginal.
 	segMaxOriginalDef = 32 << 20
 	// segBodyMin: bodies below this size stay inline in the issue's
 	// gzip archive record — an ordinary log line gains nothing from a
@@ -47,9 +47,6 @@ const (
 	// the same store without changing the semantics.
 	segScopeIssue = "issue"
 )
-
-// segMaxOriginal is the live roll bound; a test may shrink it.
-var segMaxOriginal = int64(segMaxOriginalDef)
 
 // segDecodeHook, when set by a test, observes every segment file that is
 // read for decompression (successful or attempted). Ordinary index
@@ -247,7 +244,7 @@ func (s *Server) writeSegmentFile(dir, name string, seg segmentBody) (archiveSeg
 }
 
 // appendSegments writes pending bodies as new immutable segment files
-// (rolling at segMaxOriginal original bytes), appending their header
+// (rolling at the server's segMaxOriginal bound), appending their header
 // entries. Segment files are written first; the caller persists the
 // header afterwards, so the header never references a missing segment.
 // A failed write leaves no header change — the caller aborts the round
@@ -280,9 +277,13 @@ func (s *Server) appendSegments(dir string, scope string, bodies map[string]stri
 		pendingBytes = 0
 		return nil
 	}
+	maxOriginal := s.segMaxOriginal
+	if maxOriginal <= 0 {
+		maxOriginal = segMaxOriginalDef
+	}
 	for _, id := range ids {
 		b := int64(len(bodies[id]))
-		if pendingBytes > 0 && pendingBytes+b > segMaxOriginal {
+		if pendingBytes > 0 && pendingBytes+b > maxOriginal {
 			if err := flush(); err != nil {
 				return err
 			}

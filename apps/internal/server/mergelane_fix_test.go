@@ -79,6 +79,7 @@ func (l *publishLostHost) Lookup(ctx context.Context, id, branch string) (p.PR, 
 // a position nobody can see, so the whole scan refuses instead of letting
 // any candidate silently jump the unreadable slot.
 func TestQueueCorruptDecisionRecordFailsClosed(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	// The parked head dispatches first; the second candidate parks behind
@@ -121,6 +122,7 @@ func TestQueueCorruptDecisionRecordFailsClosed(t *testing.T) {
 // alone: a host whose issue list hides the head — capped, filtered, or
 // stale — can never strand a published candidate waiting on its checks.
 func TestQueueHeadPendingChecksAdvancesWithoutHostList(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	gate := &gated{fixture: f, state: "pending"}
 	s.hosts[pr.Name] = gate
@@ -154,6 +156,7 @@ func TestQueueHeadPendingChecksAdvancesWithoutHostList(t *testing.T) {
 // re-verification on the moved target instead of merging on a base its
 // checks never ran on.
 func TestQueuePublishedBaseDriftRequeuesInsteadOfMerging(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	j, r := parkOne(t, s, f, pr)
 	ctx := t.Context()
@@ -244,6 +247,7 @@ func TestQueuePublishedBaseDriftRequeuesInsteadOfMerging(t *testing.T) {
 }
 
 func TestQueueRecoverStalePRBaseAfterLostPublish(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, r := parkOne(t, s, f, pr)
 	ctx := t.Context()
@@ -278,6 +282,7 @@ func TestQueueRecoverStalePRBaseAfterLostPublish(t *testing.T) {
 }
 
 func TestQueueDoesNotResynthesizeOnUnchangedTarget(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []string{"publish", "merge"} {
 		t.Run(phase, func(t *testing.T) {
 			s, f, pr, root := setup(t, false)
@@ -313,6 +318,7 @@ func TestQueueDoesNotResynthesizeOnUnchangedTarget(t *testing.T) {
 // stays pending, and a restart whose confirmation read names a drifted
 // base re-queues the candidate instead of resuming the merge chain.
 func TestQueueRestartRecoveryRequeuesDriftedBase(t *testing.T) {
+	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	j, r := parkOne(t, s, f, pr)
 	ctx := t.Context()
@@ -358,6 +364,7 @@ func TestQueueRestartRecoveryRequeuesDriftedBase(t *testing.T) {
 // with: a normal rework's remote PR head legitimately predates the local
 // candidate, and a candidate standing on such a PR must still dispatch.
 func TestQueueTurnChecksPRIdentityAgainstPriorSnapshot(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	// An earlier pushed rework commit exists as the remote PR's head; the
 	// candidate is the local commit on top of it, not yet published.
@@ -381,6 +388,7 @@ func TestQueueTurnChecksPRIdentityAgainstPriorSnapshot(t *testing.T) {
 // matches the moved tip: the tolerance for a head equal to the moved tip
 // must not let an external move pose as the queued candidate.
 func TestQueueExternalBranchMoveWithMatchingPRHeadReturns(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, r := parkOne(t, s, f, pr)
 	ctx := t.Context()
@@ -405,6 +413,7 @@ func TestQueueExternalBranchMoveWithMatchingPRHeadReturns(t *testing.T) {
 // is the externally moved tip is never the queued candidate, and the
 // issue holds for its human instead of closing over foreign work.
 func TestQueueMergedMovedTipHoldsForHuman(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, r := parkOne(t, s, f, pr)
 	ctx := t.Context()
@@ -442,6 +451,7 @@ func settleSpecialistRound(round int, r p.Result) p.Review {
 // candidate it judged, and the queue returns the round to a real review
 // instead of inheriting it.
 func TestQueueResetSettledRoundReturnsToReview(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	_, r := parkOne(t, s, f, pr)
 	ctx := t.Context()
@@ -479,6 +489,7 @@ func TestQueueResetSettledRoundReturnsToReview(t *testing.T) {
 // approvals bind the exact candidate they judged, and a mechanical
 // synthesis can neither re-run them nor inherit them.
 func TestQueueSpecialistScopeRoundReturnsToReview(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	_, r := parkOne(t, s, f, pr)
 	ctx := t.Context()
@@ -512,6 +523,7 @@ func TestQueueSpecialistScopeRoundReturnsToReview(t *testing.T) {
 // re-verifies mechanically: the red lines above never widen into a ban on
 // the queue itself.
 func TestQueuePlainStructuredRoundStillReverifies(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, r := readyFor(t, s, "opaque", "one.txt")
 	ctx := t.Context()
@@ -547,6 +559,7 @@ func TestQueuePlainStructuredRoundStillReverifies(t *testing.T) {
 // changed rule — the round leaves the queue and re-runs as a real team
 // round, whose own delivery still needs the fresh exact approval.
 func TestQueuePolicyAndManualRejudgedAfterRestart(t *testing.T) {
+	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	j, r := readyFor(t, s, "opaque", "one.txt")
 	advance(t, f, pr, "base0", "0")
@@ -604,6 +617,7 @@ func TestQueuePolicyAndManualRejudgedAfterRestart(t *testing.T) {
 // the delivery rules change is judged against the project the server
 // holds right now — the stale lease's snapshot never publishes.
 func TestQueuePolicyChangeDuringVerifyRefusesPublish(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	_, r := parkOne(t, s, f, pr)
 	ctx := t.Context()
@@ -635,6 +649,7 @@ func TestQueuePolicyChangeDuringVerifyRefusesPublish(t *testing.T) {
 // holds now, and a changed rule returns the round to the Lead instead of
 // publishing evidence produced under the old rules.
 func TestFinishRuleChangeMidRoundReturnsToLead(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, r := ready(t, s)
 	changed := pr
@@ -659,6 +674,7 @@ func TestFinishRuleChangeMidRoundReturnsToLead(t *testing.T) {
 // lane position forever: the recovery reads the truth, releases the
 // position and keeps a bounded, queryable cause for the human.
 func TestQueueExternallyClosedPublishedPRReleasesPosition(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	gate := &gated{fixture: f, state: "pending"}
 	s.hosts[pr.Name] = gate
@@ -706,6 +722,7 @@ func TestQueueExternallyClosedPublishedPRReleasesPosition(t *testing.T) {
 // resolve the pending state, one inside the land that completes it, and
 // one to confirm the merge it performed.
 func TestNoRepeatLaneRecoveryWithinOneClaim(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	gate := &gated{fixture: f, state: "pending"}
 	s.hosts[pr.Name] = gate

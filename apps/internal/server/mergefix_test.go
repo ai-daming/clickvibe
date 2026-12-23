@@ -61,6 +61,7 @@ func parkOne(t *testing.T, s *Server, f *fixture, pr p.Project) (p.Job, p.Result
 // list hides the parked issue — capped, filtered or read through a stale
 // view — can never hide a position or hand it to another candidate.
 func TestQueueLaneScansPersistedDecisionsWithoutHostList(t *testing.T) {
+	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	j, r := parkOne(t, s, f, pr)
 	restarted, err := New(root, []p.Project{pr}, map[string]p.Host{pr.Name: &listlessHost{fixture: f}}, true)
@@ -80,6 +81,7 @@ func TestQueueLaneScansPersistedDecisionsWithoutHostList(t *testing.T) {
 // entered meanwhile: an expired position is never reused, so the returned
 // issue cannot jump over the head that took its turn.
 func TestQueueWithdrawnCandidateRequeuesBehindNewerPositions(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	r1, vj, _, _ := parkTwo(t, f, pr, s)
 	ctx := t.Context()
@@ -127,6 +129,7 @@ func TestQueueWithdrawnCandidateRequeuesBehindNewerPositions(t *testing.T) {
 // A PR that claims a merge of the exact candidate but into another target
 // is not a delivery: the round returns to the Lead, nothing closes.
 func TestQueueExternalMergeIntoOtherTargetReturnsToLead(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, r := parkOne(t, s, f, pr)
 	ctx := t.Context()
@@ -168,6 +171,7 @@ func TestQueueExternalMergeIntoOtherTargetReturnsToLead(t *testing.T) {
 // replaced or closed externally while the checks ran is never published
 // over — the verified synthesis returns to the Lead instead.
 func TestQueueFinishRefusesExternallyChangedPR(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, r := parkOne(t, s, f, pr)
 	ctx := t.Context()
@@ -194,6 +198,7 @@ func TestQueueFinishRefusesExternallyChangedPR(t *testing.T) {
 // The same refusal for a PR established out of nowhere while the candidate
 // — never published — sat parked.
 func TestQueueFinishRefusesPRCreatedDuringVerify(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, r := parkOne(t, s, f, pr)
 	ctx := t.Context()
@@ -219,6 +224,7 @@ func TestQueueFinishRefusesPRCreatedDuringVerify(t *testing.T) {
 // the project's required checks — leaves the queue before any dispatch or
 // publish: the candidate returns to a real team round under the new rules.
 func TestQueueRuleChangeWhileParkedLeavesQueue(t *testing.T) {
+	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	parkOne(t, s, f, pr)
 	ruled := pr
@@ -245,6 +251,7 @@ func TestQueueRuleChangeWhileParkedLeavesQueue(t *testing.T) {
 // the queue dispatch must not swallow it into the job's read state, and
 // the round returns to the Lead to judge it.
 func TestQueueUnreadCommentWhileParkedReturnsToLead(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	parkOne(t, s, f, pr)
 	f.comments = map[string][]p.Comment{"opaque": {{Role: "user", Text: "验收标准已变更，请先读这条留言。"}}}
@@ -263,6 +270,7 @@ func TestQueueUnreadCommentWhileParkedReturnsToLead(t *testing.T) {
 // The platform's own notices are not human feedback: a system-role entry
 // on the host must not block the dispatch.
 func TestQueueSystemNoticeWhileParkedDoesNotBlock(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	parkOne(t, s, f, pr)
 	f.comments = map[string][]p.Comment{"opaque": {{Role: "system", Text: "queue notice"}}}
@@ -276,6 +284,7 @@ func TestQueueSystemNoticeWhileParkedDoesNotBlock(t *testing.T) {
 // a candidate that stopped being admitted during the verification returns
 // to the Lead instead of merging.
 func TestQueueEligibilityChangeDuringVerifyRefusesPublish(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, r := parkOne(t, s, f, pr)
 	ctx := t.Context()
@@ -300,6 +309,7 @@ func TestQueueEligibilityChangeDuringVerifyRefusesPublish(t *testing.T) {
 // A failed re-verification's cause is machine output: it travels redacted,
 // single-line and bounded into the decision record.
 func TestQueueVerifyFailureDiagnosticIsRedactedAndSingleLine(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	parkOne(t, s, f, pr)
 	ctx := t.Context()
@@ -332,6 +342,7 @@ func TestQueueVerifyFailureDiagnosticIsRedactedAndSingleLine(t *testing.T) {
 // distinct: the handoff names the reviewed candidate the round stands on
 // and the synthesized candidate the checks actually ran on.
 func TestQueueDerivedReturnCarriesDerivationInHandoff(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	gate := &gated{fixture: f, state: ""}
 	s.hosts[pr.Name] = gate
@@ -364,6 +375,7 @@ func TestQueueDerivedReturnCarriesDerivationInHandoff(t *testing.T) {
 // the lane is not deadlocked behind a position nobody will ever resolve —
 // the candidates behind it are processed again.
 func TestQueuePolicyRefusalReleasesQueuePosition(t *testing.T) {
+	t.Parallel()
 	d := t.TempDir()
 	h := newFifoHost(t, d, "1", "2")
 	pr := fifoProject("alpha", h)
@@ -432,6 +444,7 @@ func TestQueuePolicyRefusalReleasesQueuePosition(t *testing.T) {
 // recovery failed in the same claim: the lease is never silently dropped
 // into an empty occupation.
 func TestQueueClaimAdmittedJobSurvivesUnrelatedRecordFailure(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	f.issues = append(f.issues, p.Issue{ID: "2", Title: "second", Body: "goal two"})
 	ctx := t.Context()
@@ -457,6 +470,7 @@ func TestQueueClaimAdmittedJobSurvivesUnrelatedRecordFailure(t *testing.T) {
 // merges under the original review's provenance, and documents the full
 // derivation chain.
 func TestQueueCompositeResynthesisMergesOnServer(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, r := parkOne(t, s, f, pr)
 	ctx := t.Context()

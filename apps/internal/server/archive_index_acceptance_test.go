@@ -147,13 +147,10 @@ func acc639Clocks() (t0, tSame, t1, t2, t3 time.Time) {
 
 func acc639Mixed(t *testing.T) *acc639History {
 	t.Helper()
-	// Shrink the segment roll bound so the fixture really creates several
-	// segment files; restore it before returning.
-	oldMax := segMaxOriginal
-	segMaxOriginal = 300 << 10
-	defer func() { segMaxOriginal = oldMax }()
-
 	h := acc639NewServer(t)
+	// Shrink this server's segment roll bound so the fixture really creates
+	// several segment files without touching any other test's server.
+	h.s.segMaxOriginal = 300 << 10
 	t0, tSame, t1, t2, t3 := acc639Clocks()
 
 	commit1 := strings.Repeat("1", 40)
@@ -308,6 +305,7 @@ func acc639PagePath(params map[string]string) string {
 // Baseline fixture check: the legacy full read sees every source once with
 // its original body reattached from the segment files.
 func TestAcc639FixtureMixedSourcesBaseline(t *testing.T) {
+	t.Parallel()
 	h := acc639Mixed(t)
 	es, err := h.s.LogsQuery(context.Background(), p.LogQuery{})
 	if err != nil {
@@ -401,6 +399,7 @@ func acc639RequireIDs(t *testing.T, what string, got, want []string) {
 // inclusive bounds and scope isolation. The full first page also checks the
 // metadata-only index list shape (summary + origin, no full body).
 func TestAcc639IndexPaginationOrderAndFilters(t *testing.T) {
+	t.Parallel()
 	h := acc639Mixed(t)
 	handler := acc639Handler(t, h.s)
 	want := acc639Expected(h)
@@ -552,6 +551,7 @@ func TestAcc639IndexPaginationOrderAndFilters(t *testing.T) {
 // archive sweep switches sources; the pinned pages stay exact and the new
 // state is visible to a fresh query with updated coverage.
 func TestAcc639CursorPinnedUnderConcurrentWrites(t *testing.T) {
+	t.Parallel()
 	h := acc639Mixed(t)
 	handler := acc639Handler(t, h.s)
 	want := acc639Expected(h)
@@ -621,6 +621,7 @@ func TestAcc639CursorPinnedUnderConcurrentWrites(t *testing.T) {
 // returns either the documented 499 or a 200 page marked incomplete with the
 // search scope, never a complete result.
 func TestAcc639SearchScopeCancelAndCorruptArchive(t *testing.T) {
+	t.Parallel()
 	t.Run("scope", func(t *testing.T) {
 		h := acc639Mixed(t)
 		handler := acc639Handler(t, h.s)
@@ -849,6 +850,7 @@ func acc639ReadBundle(t *testing.T, rec *httptest.ResponseRecorder) map[string][
 // the same query, carries the documented headers, and the manifest/bundle
 // return the same batch with byte-identical logs.ndjson.
 func TestAcc639ExportConsistencyManifestAndBundle(t *testing.T) {
+	t.Parallel()
 	h := acc639Mixed(t)
 	handler := acc639Handler(t, h.s)
 	want := acc639Expected(h)
@@ -940,6 +942,7 @@ func TestAcc639ExportConsistencyManifestAndBundle(t *testing.T) {
 // byte-exact, deduplicated by digest in manifest/bundle, and a damaged
 // original segment fails explicitly without truncation or silent omission.
 func TestAcc639LargeOriginalLocateAndDedupedBundle(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	data := strings.Repeat("streamed-original-payload-", 6000)
@@ -1167,6 +1170,7 @@ func acc639DecodeStatus(t *testing.T, rec *httptest.ResponseRecorder) acc639Inde
 // ordering and scope visibility; a lost index answers explicitly (never a
 // silent legacy fallback), while the old read form still works as fallback.
 func TestAcc639IndexRebuildAndMissingIndex(t *testing.T) {
+	t.Parallel()
 	h := acc639Mixed(t)
 	handler := acc639Handler(t, h.s)
 	want := acc639Expected(h)
@@ -1262,6 +1266,7 @@ func TestAcc639IndexRebuildAndMissingIndex(t *testing.T) {
 // unauthenticated calls are 401, foreign issues/projects answer generic
 // misses, and no foreign body or hit appears in bundles or locations.
 func TestAcc639AuthorizationAndForeignScope(t *testing.T) {
+	t.Parallel()
 	h := acc639Mixed(t)
 	handler := acc639Handler(t, h.s)
 	legacyPath := "/api/logs?project=demo&issue=" + acc639OldIssue
@@ -1332,6 +1337,7 @@ func acc639WantSubset(want []acc639Want, ids ...string) []string {
 // visible without that filter. Time/project/issue/member/call/PR/commit
 // selections locate the original body from online, gzip and segment stores.
 func TestAcc639ExplicitIdentifierFiltersAndMissingFields(t *testing.T) {
+	t.Parallel()
 	h := acc639Mixed(t)
 	handler := acc639Handler(t, h.s)
 	want := acc639Expected(h)

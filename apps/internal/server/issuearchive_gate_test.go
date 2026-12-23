@@ -66,6 +66,7 @@ func waitDone(t *testing.T, done chan struct{}) {
 // both complete while A waits, and once the host answers, A packs
 // normally.
 func TestArchiveSweepBlockedHostLeavesOtherIssueLive(t *testing.T) {
+	t.Parallel()
 	// The manual fixture keeps both issues claimable: B is claimed while
 	// A's PR slot is still open, before A's delivery closes it.
 	s, f, _, _ := setup(t, true)
@@ -128,6 +129,7 @@ func TestArchiveSweepBlockedHostLeavesOtherIssueLive(t *testing.T) {
 // round withdraws the mark under the held authority and keeps every
 // online record; nothing is packed against the reopened issue.
 func TestArchiveSweepReopenDuringHostReadKeepsData(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	logEvent(t, s, j.Claim, "e1", "done", "final result", seed.head)
@@ -161,6 +163,7 @@ func TestArchiveSweepReopenDuringHostReadKeepsData(t *testing.T) {
 // re-validation refuses the stale closed result, the mark and every
 // record stay, and nothing is packed under a live claim.
 func TestArchiveSweepClaimDuringHostReadKeepsData(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	logEvent(t, s, j.Claim, "e1", "done", "final result", seed.head)
@@ -199,6 +202,7 @@ func TestArchiveSweepClaimDuringHostReadKeepsData(t *testing.T) {
 // leaves the newer local fact exactly as it is. A still-unmarked issue is
 // stamped once, under the re-validated authority.
 func TestLegacyImportInterleavesKeepNewerFact(t *testing.T) {
+	t.Parallel()
 	t.Run("mark arrived during the read", func(t *testing.T) {
 		s, f, _, _ := setup(t, false)
 		j, _ := finishIssue(t, s, f)

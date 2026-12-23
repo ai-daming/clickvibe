@@ -29,6 +29,7 @@ func artifactRequest(method, kind, digest, rel, event, claim string, body io.Rea
 }
 
 func TestExecArtifactAndOriginalReachConsoleAndReclaimedTeam(t *testing.T) {
+	t.Parallel()
 	s, _, _, _ := setup(t, false)
 	j, err := s.Claim(t.Context())
 	if err != nil || j.Claim == "" {
@@ -101,6 +102,7 @@ func TestExecArtifactAndOriginalReachConsoleAndReclaimedTeam(t *testing.T) {
 }
 
 func TestExecArtifactRefusesMalformedOversizeAndStale(t *testing.T) {
+	t.Parallel()
 	s, _, _, _ := setup(t, false)
 	j, err := s.Claim(t.Context())
 	if err != nil {
@@ -190,6 +192,7 @@ func (r expireAfterRead) Read(b []byte) (int, error) {
 }
 
 func TestExecArtifactChecksLeaseAgainAfterUpload(t *testing.T) {
+	t.Parallel()
 	s, _, _, _ := setup(t, false)
 	j, err := s.Claim(t.Context())
 	if err != nil {
@@ -214,6 +217,7 @@ func TestExecArtifactChecksLeaseAgainAfterUpload(t *testing.T) {
 }
 
 func TestExecDiagnosticsQueryAfterLeaseEnds(t *testing.T) {
+	t.Parallel()
 	s, _, _, _ := setup(t, false)
 	j, err := s.Claim(t.Context())
 	if err != nil {
@@ -270,6 +274,7 @@ func TestExecDiagnosticsQueryAfterLeaseEnds(t *testing.T) {
 }
 
 func TestExecArtifactRejectsLinkedArchiveAndRetriesBusyArchive(t *testing.T) {
+	t.Parallel()
 	s, _, _, _ := setup(t, false)
 	j, err := s.Claim(t.Context())
 	if err != nil {

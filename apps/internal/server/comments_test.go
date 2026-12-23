@@ -38,6 +38,7 @@ func (f *fixture) Comment(ctx context.Context, id string, c p.Comment) error {
 }
 
 func TestIssueCommentIsTheOnlyDiscussion(t *testing.T) {
+	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	ctx := t.Context()
 	j, err := s.Claim(ctx)
@@ -75,6 +76,7 @@ func TestIssueCommentIsTheOnlyDiscussion(t *testing.T) {
 }
 
 func TestCommentFailurePreservesDecision(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, r := ready(t, s)
@@ -133,6 +135,7 @@ func TestClaimCommentsHTTP(t *testing.T) {
 }
 
 func TestIssueHistoryIsNotCopiedIntoLease(t *testing.T) {
+	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	ctx := t.Context()
 	const msg = "only-in-the-issue-history"
@@ -159,6 +162,7 @@ func TestIssueHistoryIsNotCopiedIntoLease(t *testing.T) {
 }
 
 func TestLiveQuestionTracksOnlyCurrentTeam(t *testing.T) {
+	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	ctx := t.Context()
 	j, err := s.Claim(ctx)
@@ -253,6 +257,7 @@ func TestLiveQuestionTracksOnlyCurrentTeam(t *testing.T) {
 }
 
 func TestWaitingDisplayWriteFailureDoesNotRepeatComment(t *testing.T) {
+	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	ctx := t.Context()
 	j, err := s.Claim(ctx)
