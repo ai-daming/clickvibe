@@ -36,7 +36,11 @@ func openFindings(rounds []protocol.Review) []protocol.Finding {
 // can restate it in the same session: findings must carry their own
 // contract, each tracked finding is stated once, referenced IDs must be
 // tracked and cannot restate the severity a finding was recorded with, a
-// new finding enters open, a non-code object must resolve to exactly one
+// new finding enters open and must state its own severity and title, an
+// existing finding referenced by id carries its recorded severity and
+// title — the shorthand a re-review uses — unless the reviewer states them
+// explicitly (a stated severity that differs from the recorded one is
+// refused; a stated title restates the finding's subject), a non-code object must resolve to exactly one
 // archived content, and an object-only review is held to its bound object.
 // A full approval must answer every open finding its review kind must
 // answer after this round's own judgments — silence never closes a finding,
@@ -97,17 +101,32 @@ func (t *team) validateReviewHandoff(m *member, op *operation) error {
 		if f.ID == "" && (f.Status == protocol.StatusResolved || f.Status == protocol.StatusOverturned) {
 			return fmt.Errorf("finding %d (%s): a new finding enters the tracker open; a judged finding needs its recorded id with this round's basis, and never-filed fixed background belongs in the evidence, not a %s finding without an id", i+1, f.Title, f.Status)
 		}
-		if err := f.Validate(); err != nil {
-			return fmt.Errorf("finding %d (%s): %v", i+1, f.Title, err)
-		}
 		if f.ID != "" {
 			if seen[f.ID] {
 				return fmt.Errorf("finding %q is stated more than once; state each tracked finding once", f.ID)
 			}
 			seen[f.ID] = true
-			if prev, ok := tracked[f.ID]; ok && prev.Severity != f.Severity {
-				return fmt.Errorf("finding %q stays %s: a restatement cannot change the severity it was recorded with", f.ID, prev.Severity)
+			if prev, ok := tracked[f.ID]; ok {
+				// The shorthand a re-review uses: an existing finding referenced
+				// by id carries its recorded severity and title from the history
+				// this review can see, so the formal record stays complete
+				// without the reviewer transcribing them again. A stated title
+				// restates the subject; a stated severity that differs from the
+				// recorded one is refused — no restatement downgrades a blocker.
+				switch {
+				case f.Severity == "":
+					f.Severity = prev.Severity
+				case prev.Severity != f.Severity:
+					return fmt.Errorf("finding %q stays %s: a restatement cannot change the severity it was recorded with", f.ID, prev.Severity)
+				}
+				if strings.TrimSpace(f.Title) == "" {
+					f.Title = prev.Title
+				}
+				op.Findings[i] = f
 			}
+		}
+		if err := f.Validate(); err != nil {
+			return fmt.Errorf("finding %d (%s): %v", i+1, f.Title, err)
 		}
 	}
 	// A design reset is settled only by a formal review — the same shared
