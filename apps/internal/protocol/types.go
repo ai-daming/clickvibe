@@ -862,6 +862,9 @@ type Item struct {
 	// Proposal is the open body correction awaiting the original proposer's
 	// explicit accept or reject; nil when none is pending.
 	Proposal *Proposal `json:"proposal,omitempty"`
+	// Approval is the Server's decision context for the candidate awaiting
+	// human approval. Older items may omit it even when Status is "approval".
+	Approval *ApprovalContext `json:"approval,omitempty"`
 
 	Progress *ProgressSummary `json:"progress,omitempty"`
 

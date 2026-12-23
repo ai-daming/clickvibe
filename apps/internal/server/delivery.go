@@ -448,6 +448,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		Evidence: r.Evidence, Spec: deliveredSpec, Summary: r.Summary, Pending: "publish",
 		Authorized: !judgment.NeedsApproval, Manual: judgment.NeedsApproval || judgment.Inherited != nil,
 		Approval: judgment.Inherited, ApprovalReason: judgment.Reason,
+		Rework:     j.Handoff != nil || old.ID != "",
 		IssueTitle: fresh.Title, IssueBody: fresh.Body, FeedbackDigest: p.FeedbackDigest(humanFeedback(comments)),
 	}
 	// The delivered round's review enters the issue's history next to the
@@ -950,6 +951,9 @@ func (s *Server) awaitApproval(ctx context.Context, pr p.Project, i p.Issue, d *
 	d.Wait = nil
 	d.Hold = "approval"
 	d.Detail = x.Summary
+	if !x.Authorized {
+		s.captureApprovalContext(ctx, pr, x)
+	}
 	if e := d.save(ctx, pr, i.ID); e != nil {
 		return e
 	}
