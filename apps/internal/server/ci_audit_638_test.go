@@ -98,15 +98,14 @@ func TestDeliveryAuditCIEvidencePersistsPerRound(t *testing.T) {
 }
 
 // A passing hosted gate leaves its own record, bound to the candidate it
-// cleared, exactly once — and a project with no required CI records no
+// cleared, exactly once — and a host without a CI gate records no
 // gate verdict at all.
 func TestDeliveryAuditGatePassRecordedOnce(t *testing.T) {
 	t.Parallel()
 	d := testRepo(t)
-	project := p.Project{Name: "demo", Kind: "local", Path: d, Base: "main",
-		RequiredCI: []string{"ci/go"}}
+	project := p.Project{Name: "demo", Kind: "local", Path: d, Base: "main"}
 	f := &fixture{issues: []p.Issue{{ID: "opaque", Title: "work", Body: "goal"}}, base: seed.base}
-	s, err := New(t.TempDir(), []p.Project{project}, map[string]p.Host{"demo": f}, true)
+	s, err := New(t.TempDir(), []p.Project{project}, map[string]p.Host{"demo": &gateHost{fixture: f}}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +135,7 @@ func TestDeliveryAuditGatePassRecordedOnce(t *testing.T) {
 		t.Fatalf("the reconciliation must not re-record the pass: %+v", es)
 	}
 
-	// Without a required CI the project has no gate to judge: no verdict
+	// Without a hosted CI gate the project has no gate to judge: no verdict
 	// record appears for the same successful delivery.
 	s2, f2, pr2, _ := setup(t, false)
 	j3, r3 := ready(t, s2)

@@ -364,8 +364,8 @@ func appendRound(rounds []p.Review, r p.Review) []p.Review {
 // claim received at claim time — the boundary between earlier executions'
 // conclusions and this claim's own records. The Server recomputes the
 // delivery decision from that history instead of trusting the submitting
-// team: a structured round must be one this claim recorded — strictly newer
-// than the snapshot — byte-identical to its recorded form, and exactly the
+// team. A snapshot round needs a verified interrupted delivery. Every
+// structured round must be byte-identical to its recorded form and the
 // latest delivery-kind conclusion the full history still supports. A later
 // formal conclusion supersedes an earlier approval; a consult conclusion
 // never does, a delivery invitation nobody answered yet supersedes it, and
@@ -382,14 +382,15 @@ func appendRound(rounds []p.Review, r p.Review) []p.Review {
 // or evidence gap is still open, an unnumbered approval must not publish.
 // Consult conclusions never gate, so they cannot block a legacy delivery
 // either.
-func deliveredRound(d *decision, snap int, r p.Result) error {
+func (s *Server) deliveredRound(d *decision, j p.Job, r p.Result) error {
+	snap := len(j.Rounds)
 	v := r.Review
 	if v.Object != "" {
 		return errors.New("submission: a partial approval of a non-code object never publishes the candidate; review the candidate itself and deliver that approval")
 	}
 	if v.Round > 0 {
 		if v.Round <= snap {
-			return fmt.Errorf("submission: review round %d is part of the history this claim received; a round from the claim-time snapshot is never this claim's own conclusion", v.Round)
+			return s.verifyResume(j, *d, r)
 		}
 		var prev *p.Review
 		for i := range d.Rounds {
