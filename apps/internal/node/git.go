@@ -27,6 +27,7 @@ type claimGit struct {
 }
 
 func (c *Client) prepareGit(ctx context.Context, runtime string, j p.Job) error {
+	c.initProgress(j)
 	if !p.GitOID(j.Base) || (j.Head != "" && !p.GitOID(j.Head)) {
 		return errors.New("prepare Git: invalid claim revision")
 	}
@@ -163,17 +164,21 @@ func (c *Client) fetchGit(ctx context.Context, g *claimGit, base string) error {
 	}
 }
 
-func (c *Client) fetchGitOnce(ctx context.Context, args []string) error {
-	cmd := gitexec.Command(ctx, args...)
-	// Only the Git subprocess needs these headers. They never enter argv,
-	// the cache config, clone remotes, or a model's environment.
-	cmd.Env = append(cmd.Env, "GIT_CONFIG_COUNT=6",
-		"GIT_CONFIG_KEY_0=http.extraHeader", "GIT_CONFIG_VALUE_0=Authorization: Bearer "+c.token,
-		"GIT_CONFIG_KEY_1=http.extraHeader", "GIT_CONFIG_VALUE_1=X-ClickVibe-Claim: "+c.key,
+// remoteGitEnv scopes the transport credentials to one Git subprocess. They
+// never enter argv, the cache config, clone remotes, or a model's environment.
+func (c *Client) remoteGitEnv() []string {
+	return []string{"GIT_CONFIG_COUNT=6",
+		"GIT_CONFIG_KEY_0=http.extraHeader", "GIT_CONFIG_VALUE_0=Authorization: Bearer " + c.token,
+		"GIT_CONFIG_KEY_1=http.extraHeader", "GIT_CONFIG_VALUE_1=X-ClickVibe-Claim: " + c.key,
 		"GIT_CONFIG_KEY_2=http.followRedirects", "GIT_CONFIG_VALUE_2=false",
 		"GIT_CONFIG_KEY_3=protocol.allow", "GIT_CONFIG_VALUE_3=never",
 		"GIT_CONFIG_KEY_4=protocol.http.allow", "GIT_CONFIG_VALUE_4=always",
-		"GIT_CONFIG_KEY_5=protocol.https.allow", "GIT_CONFIG_VALUE_5=always")
+		"GIT_CONFIG_KEY_5=protocol.https.allow", "GIT_CONFIG_VALUE_5=always"}
+}
+
+func (c *Client) fetchGitOnce(ctx context.Context, args []string) error {
+	cmd := gitexec.Command(ctx, args...)
+	cmd.Env = append(cmd.Env, c.remoteGitEnv()...)
 	var diag gitDiagnostic
 	cmd.Stderr = &diag
 	if err := cmd.Run(); err != nil {
@@ -212,55 +217,14 @@ func (c *Client) gitFailure(ctx context.Context, phase string, err error, diag *
 	return c.localFailure(fmt.Errorf("%s: %w: %s", phase, err, cause))
 }
 
-func (c *Client) submitCheckpoint(ctx context.Context, j p.Job, r p.Result) error {
-	attempt, cancel := context.WithTimeout(ctx, p.GitTransferTimeout)
-	rejected, err := c.submitGit(attempt, j, r)
-	cancel()
-	if err == nil {
-		return nil
-	}
-	detail := p.ExecutionDiagnosticText(err.Error(), filepath.Dir(c.dir), c.dir, c.server, c.key, c.token)
-	const phase = "checkpoint synchronization failed"
-	c.bgLog.Warn(phase, "err", detail)
-	if !rejected || ctx.Err() != nil {
-		return err
-	}
-
-	// Report the original terminal result on a live claim when the bundle
-	// could not have completed it. Leave the decision to the Server if the
-	// upload may already have completed.
-	r.Head, r.CheckpointBase = "", ""
-	reason := p.ExecutionDiagnosticText(r.Summary, filepath.Dir(c.dir), c.dir, c.server, c.key, c.token)
-	// Server also bounds the displayed wait reason from the tail. Reserve
-	// space for both causes and keep the original terminal reason last.
-	r.Summary = phase + ": " + checkpointTail(detail, 130) + " | " + checkpointTail(reason, 200)
-	finish, stop := context.WithTimeout(ctx, 30*time.Second)
-	defer stop()
-	return c.post(finish, "result", r, nil)
-}
-
-func checkpointTail(text string, limit int) string {
-	runes := []rune(text)
-	if len(runes) > limit {
-		return "…" + string(runes[len(runes)-limit+1:])
-	}
-	return text
-}
-
-// submitGit reports whether failure is known to precede Finish. A checkpoint
-// can fall back to a plain result only in that case.
+// submitGit reports whether failure is known to precede Finish.
 func (c *Client) submitGit(ctx context.Context, j p.Job, r p.Result) (rejected bool, err error) {
 	if c.git == nil || !p.GitOID(r.Head) {
 		return true, errors.New("candidate delivery: invalid Git result")
 	}
 	bundle := ""
 	base := r.Review.Base
-	if r.HasCheckpoint() {
-		base = r.CheckpointBase
-		if !p.GitOID(base) || base == r.Head {
-			return true, errors.New("checkpoint: invalid bundle baseline")
-		}
-	} else if j.Queue != nil {
+	if j.Queue != nil {
 		base = j.Queue.Base
 	}
 	if r.Head != j.Head {
@@ -364,13 +328,9 @@ func (c *Client) uploadBundle(ctx context.Context, r p.Result, bundle string) (r
 	}
 	if resp.StatusCode != http.StatusOK {
 		diag, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		// The checkpoint protocol reserves 422 for a rejected Finish. 413
-		// rejects the upload before dispatch. Other failures may have saved it.
+		// 422 rejects a candidate permanently; 413 rejects the upload before
+		// dispatch. Other failures may have saved it.
 		rejected := resp.StatusCode == http.StatusUnprocessableEntity || resp.StatusCode == http.StatusRequestEntityTooLarge
-		if r.HasCheckpoint() {
-			detail := p.ExecutionDiagnosticText(string(diag), filepath.Dir(c.dir), c.dir, c.server, c.key, c.token)
-			return rejected, fmt.Errorf("bundle delivery: HTTP %d: %s", resp.StatusCode, detail)
-		}
 		return rejected, c.localFailure(fmt.Errorf("bundle delivery: HTTP %d: %s", resp.StatusCode, diag))
 	}
 	return false, nil

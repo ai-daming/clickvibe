@@ -76,7 +76,7 @@ func TestUploadBundleEarlyRejectionDeliversRevocationNotBrokenPipe(t *testing.T)
 		t.Fatal(err)
 	}
 	c := NewClient(srvURL, "token", "claim", dir)
-	err = c.uploadBundle(context.Background(), p.Result{Status: "ready", Head: strings.Repeat("a", 40)}, bundle)
+	_, err = c.uploadBundle(context.Background(), p.Result{Status: "ready", Head: strings.Repeat("a", 40)}, bundle)
 	if !errors.Is(err, errLeaseExpired) {
 		t.Fatalf("revoked upload must surface the lease-expired 409, got: %v", err)
 	}
