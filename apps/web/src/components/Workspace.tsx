@@ -32,6 +32,16 @@ function discussionConvId(project: string, issue: string): string {
   return `issue:${project}#${issue}`
 }
 
+function readDiscussion(project: string, issue: string) {
+  return apiGet<ConvView>(
+    `/api/issues/discussion?project=${encodeURIComponent(project)}&issue=${encodeURIComponent(issue)}`,
+  )
+}
+
+function discussionError(err: unknown) {
+  return err instanceof Error ? `读取工单讨论失败：${err.message}` : '读取工单讨论失败'
+}
+
 export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: WorkspaceProps) {
   const [projects, setProjects] = useState<string[]>([])
   const [modelEnabled, setModelEnabled] = useState(true)
@@ -52,9 +62,15 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
   // conversation invisible during the in-flight discussion fetch: setConv(B)
   // renders immediately with B's own snapshot while A's discussion result is
   // still held, and it can never be shown against B.
-  const [issueDiscussion, setIssueDiscussion] = useState<{ convId: string; issueId: string; messages: Message[] } | null>(null)
+  const [issueDiscussion, setIssueDiscussion] = useState<{
+    convId: string
+    project: string
+    issueId: string
+    messages: Message[]
+  } | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [detailError, setDetailError] = useState<string | null>(null)
+  const [discussionReadError, setDiscussionReadError] = useState<string | null>(null)
   const [listError, setListError] = useState<string | null>(null)
   const [listLoaded, setListLoaded] = useState(false)
   const [projectFilter, setProjectFilter] = useState('')
@@ -67,6 +83,7 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
   const [actionBusy, setActionBusy] = useState(false)
 
   const convGen = useRef(0)
+  const loadingDetail = useRef(false)
   const listGen = useRef(0)
   const itemsGen = useRef(0)
   // The conversation the user intends to view, updated the moment a
@@ -74,8 +91,7 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
   // view must follow the new target, never reopen the old conversation
   // after they return.
   const selectedIdRef = useRef<string | null>(null)
-  // Id of the conversation currently displayed; a failed refresh of the
-  // same conversation keeps its snapshot (and the composer input) alive.
+  // A failed refresh of the displayed view keeps its snapshot and composer.
   const displayedIdRef = useRef<string | null>(null)
   const [approvalError, setApprovalError] = useState<{ intent: object; message: string } | null>(null)
   // Conflict (409) notice from the desk approve entries. It must survive
@@ -127,6 +143,9 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
   const openConv = useCallback(
     async (id: string) => {
       const mine = ++convGen.current
+      loadingDetail.current = true
+      selectedIdRef.current = id
+      if (displayedIdRef.current !== id) setDiscussionReadError(null)
       setIssueTarget(null)
       try {
         const c = await apiGet<ConvView>(`/api/conversations/${encodeURIComponent(id)}`)
@@ -143,20 +162,20 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
           // issue-side discussion live in /api/issues/discussion, which the
           // server merges with this conversation's own server notices.
           try {
-            const d = await apiGet<ConvView>(
-              `/api/issues/discussion?project=${encodeURIComponent(c.project)}&issue=${encodeURIComponent(c.issue_id)}`,
-            )
+            const d = await readDiscussion(c.project, c.issue_id)
             if (mine !== convGen.current) return
             const msgs = Array.isArray(d.messages) ? d.messages : []
-            setIssueDiscussion(msgs.length ? { convId: id, issueId: c.issue_id ?? '', messages: msgs } : null)
+            setIssueDiscussion({ convId: id, project: c.project, issueId: c.issue_id, messages: msgs })
             setDiscussionItem(d.item ?? null)
-          } catch {
+            setDiscussionReadError(null)
+          } catch (err) {
             if (mine !== convGen.current) return
-            setIssueDiscussion(null) // keep the snapshot timeline on failure
+            setDiscussionReadError(discussionError(err))
           }
         } else {
           setIssueDiscussion(null)
           setDiscussionItem(null)
+          setDiscussionReadError(null)
         }
       } catch (err) {
         if (mine !== convGen.current) return
@@ -170,6 +189,8 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
           setConv(null)
           setError(message)
         }
+      } finally {
+        if (mine === convGen.current) loadingDetail.current = false
       }
     },
     [],
@@ -184,36 +205,41 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
   // delivered by project+issue.
   const openIssueDiscussion = useCallback(async (project: string, issue: string) => {
     const mine = ++convGen.current
+    // The server assigns a conversation ID on the first send. Keep the view
+    // keyed by the issue throughout so that assigning the ID keeps the draft.
+    const selection = discussionConvId(project, issue)
+    loadingDetail.current = true
+    selectedIdRef.current = selection
+    if (displayedIdRef.current !== selection) setDiscussionReadError(null)
     try {
-      const d = await apiGet<ConvView>(
-        `/api/issues/discussion?project=${encodeURIComponent(project)}&issue=${encodeURIComponent(issue)}`,
-      )
+      const d = await readDiscussion(project, issue)
       if (mine !== convGen.current) return
       const targetProject = d.project || project
       const targetIssue = d.issue_id || issue
       const view = normalizeConvView({
         ...d,
-        id: d.id || discussionConvId(targetProject, targetIssue),
+        id: d.id || selection,
         kind: d.kind || 'development',
         project: targetProject,
         issue_id: targetIssue,
         updated_at: d.updated_at || new Date().toISOString(),
       })
       setConv(view)
-      setSelectedId(view.id)
-      // Same invariant as openConv/select/onCreated: the instant the target
-      // becomes the selected view, selectedIdRef/displayedIdRef must record
-      // it — refreshSelected and the conflict/approval notice guards key off
-      // these refs.
-      selectedIdRef.current = view.id
-      displayedIdRef.current = view.id
+      setSelectedId(selection)
+      displayedIdRef.current = selection
       setIssueTarget({ project: targetProject, issue: targetIssue })
       setIssueDiscussion(null)
       setDiscussionItem(d.item ?? null)
+      setDetailError(null)
+      setDiscussionReadError(null)
       setError(null)
       setListOpen(false)
     } catch (err) {
       if (mine !== convGen.current) return
+      if (displayedIdRef.current === selection) {
+        setDiscussionReadError(discussionError(err))
+        return
+      }
       setConv(null)
       setSelectedId(null)
       selectedIdRef.current = null
@@ -221,13 +247,14 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
       setIssueTarget(null)
       setIssueDiscussion(null)
       setDiscussionItem(null)
-      setError(err instanceof Error ? err.message : '读取开发对话失败')
+      setError(discussionError(err))
+    } finally {
+      if (mine === convGen.current) loadingDetail.current = false
     }
   }, [])
 
   const select = useCallback(
     (id: string) => {
-      selectedIdRef.current = id
       setDeskNotice(null)
       setDetailError(null)
       void openConv(id)
@@ -255,6 +282,7 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
 
   const newRequirement = useCallback(() => {
     convGen.current++ // in-flight detail responses die here
+    loadingDetail.current = false
     selectedIdRef.current = null
     displayedIdRef.current = null
     setSelectedId(null)
@@ -263,6 +291,7 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
     setIssueDiscussion(null)
     setDeskNotice(null)
     setDetailError(null)
+    setDiscussionReadError(null)
     setDiscussionItem(null)
     setError(null)
     setListOpen(false)
@@ -274,6 +303,7 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
       displayedIdRef.current = turn.conversation_id
       setDeskNotice(null)
       setDetailError(null)
+      setDiscussionReadError(null)
       setConv({
         id: turn.conversation_id,
         kind: 'web',
@@ -342,26 +372,62 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
     }
   }, [refreshList, refreshItems])
 
+  const project = conv?.project
+  const issue = conv?.issue_id
+  const directDiscussion = issueTarget !== null
+  useEffect(() => {
+    if (!project || !issue || !selectedId) return
+    let stopped = false
+    let reading = false
+    const timer = setInterval(async () => {
+      if (document.hidden || reading || loadingDetail.current || selectedIdRef.current !== selectedId) return
+      const mine = convGen.current
+      const current = () => !stopped && mine === convGen.current
+      reading = true
+      try {
+        const d = await readDiscussion(project, issue)
+        if (!current()) return
+        const messages = Array.isArray(d.messages) ? d.messages : []
+        if (directDiscussion) {
+          // This entry has no pre-binding history. The discussion is its snapshot.
+          setConv((view) => view && { ...view, id: d.id || view.id, messages })
+        } else {
+          setIssueDiscussion({ convId: selectedId, project, issueId: issue, messages })
+        }
+        setDiscussionItem(d.item ?? null)
+        setDiscussionReadError(null)
+      } catch (err) {
+        if (current()) setDiscussionReadError(discussionError(err))
+      } finally {
+        reading = false
+      }
+    }, 5_000)
+    return () => {
+      stopped = true
+      clearInterval(timer)
+    }
+  }, [project, issue, selectedId, directDiscussion])
+
   const selectedTurn = useMemo(
     () => (selectedId && conv ? itemOf(conv) : undefined),
     [selectedId, conv, itemOf],
   )
 
   const approveIntent = useMemo(() => ({ current: null as string | null }),
-    [conv?.id, conv?.project, conv?.issue_id, selectedTurn?.status, selectedTurn?.pr?.head])
+    [selectedId, project, issue, selectedTurn?.status, selectedTurn?.pr?.head])
   const approval = {
     approveIntent,
     actionBusy,
     onActionBusyChange: setActionBusy,
     onConflict: (message: string | null) => {
-      if (selectedIdRef.current === conv?.id) setDeskNotice(message)
+      if (selectedIdRef.current === selectedId) setDeskNotice(message)
     },
     onApprovalError: (message: string | null) => {
-      if (selectedIdRef.current === conv?.id) setApprovalError(message ? { intent: approveIntent, message } : null)
+      if (selectedIdRef.current === selectedId) setApprovalError(message ? { intent: approveIntent, message } : null)
     },
-    onRefresh: () => void refreshSelected(conv?.id),
+    onRefresh: () => void refreshSelected(selectedId ?? undefined),
   }
-  const notice = detailError ?? (approvalError?.intent === approveIntent ? approvalError.message : null)
+  const notice = detailError ?? discussionReadError ?? (approvalError?.intent === approveIntent ? approvalError.message : null)
 
   return (
     <div className="flex min-h-0 flex-1" data-testid="workspace">
@@ -395,11 +461,12 @@ export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: Wor
           )}
           <section className={`flex min-h-0 flex-col ${mobilePane === 'chat' ? '' : 'hidden lg:flex'}`}>
             <ChatPane
-              key={conv.id}
+              key={selectedId}
               conv={conv}
               issueMessages={
                 issueDiscussion &&
                 issueDiscussion.convId === conv.id &&
+                issueDiscussion.project === conv.project &&
                 issueDiscussion.issueId === (conv.issue_id ?? '')
                   ? issueDiscussion.messages
                   : null

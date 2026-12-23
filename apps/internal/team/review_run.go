@@ -29,8 +29,8 @@ func (t *team) reviewCandidate(ctx context.Context, cand, brief string, carry bo
 	if err != nil {
 		return protocol.Result{}, false, t.failf(ctx, "review", "worktree: %v", err)
 	}
-	// A pure progress inquiry must not cost a second full review: when the
-	// Lead confirms the new comments need no rework, the standing approval
+	// Conversation that does not affect delivery need not repeat a full review.
+	// When the Lead confirms the new comments need no rework, the standing approval
 	// of the unchanged round is repeated as-is — same candidate, baseline,
 	// issue version, plan, check set and integrated work. The carry never
 	// replaces an invited roster (the review always runs with reviewers
@@ -252,7 +252,7 @@ func (t *team) finishApproval(ctx context.Context, wt, cand string, rec protocol
 		t.mu.Lock()
 		t.approval, t.approvalMsg, t.approvalRec = &ab, summary, &rec
 		t.mu.Unlock()
-		t.note("lead", "New human comments arrived during review; the candidate was not published. Read them and run cv_review again when ready — carry the standing approval only when they merely asked about progress.")
+		t.note("lead", "New human comments arrived during review; the candidate was not published. Check them against the delivery, including any already answered in discussion. Carry the standing approval if the conversation does not affect delivery. Handle any changes before requesting fresh review.")
 		return protocol.Result{}, false, nil
 	}
 	res, err := t.publish(ctx, t.job.Base, cand, rec)

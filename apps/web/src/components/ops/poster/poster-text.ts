@@ -1,8 +1,84 @@
+/// <reference lib="es2022.intl" />
+
 export type Passage = readonly [number, number]
 
 // Match against the entire post BEFORE slicing: a user can select part of a URL.
-const address =
-  /(?:[a-z][\w+.-]*:\/\/|mailto:|cv-artifact:|www\.)[^\s，。；！？、（）【】《》“”"'<>]+|(?:[\w.+-]+@)?(?:[\w-]+\.)+[a-z]{2,63}\b(?::\d+)?(?:[/?#][^\s，。；！？、（）【】《》“”"'<>]*)?|(?:localhost|(?:\d{1,3}\.){3}\d{1,3}|\[[a-f\d:]+\])(?::\d+)?(?:\/[^\s，。；！？、（）【】《》“”"'<>]*)?|(?:[\w.-]+\/[\w.-]+)?#\d+|(?:\/[\w.-]+){2,}/gi
+// Issue references may carry a repo prefix (repo#123). Paths are matched as complete
+// runs of segments, including absolute (/etc/hosts, /123/secret/file.txt,
+// /.config/secret), relative (src/index.ts, ../data/secret.txt, 123/private/a.txt),
+// Windows (D:\数据\档案\名单.txt) and digit-bearing paths, then ordinary dates,
+// Han prose pairs (开/关, 参考/abc) and numeric pairs are left readable; Latin
+// two-segment runs (src/Makefile, .ssh/id_rsa) are still redacted. Bare IPv6
+// addresses are covered without swallowing ordinary times (12:30, 12:30:45).
+const h = String.raw`[0-9a-f]{1,4}`
+const ipv4 = String.raw`(?:\d{1,3}\.){3}\d{1,3}`
+const ipv6 = [
+  String.raw`(?:${h}:){7}${h}`,
+  String.raw`(?:${h}:){6}${ipv4}`,
+  String.raw`(?:(?:${h}:){1,6}:|::)(?:${h}:){0,5}${ipv4}`,
+  String.raw`(?:(?:${h}:){1,7}:|::)(?:${h}(?::${h}){0,6})?`,
+].join('|')
+const tail = String.raw`[^\s，。；！？、（）【】《》“”"'<>]`
+const segment = String.raw`(?:\.{1,2}|[\p{L}\p{N}_.-]*[\p{L}\p{N}_-])`
+const sep = String.raw`[\\/]`
+const path = String.raw`(?:[A-Za-z]:)?${sep}*${segment}(?:${sep}${segment})+`
+const address = new RegExp(
+  [
+    String.raw`(?:[a-z][\w+.-]*://|mailto:|cv-artifact:|www\.)${tail}+`,
+    String.raw`(?:[\w.+-]+@)?(?:[\w-]+\.)+[a-z]{2,63}\b(?::\d+)?(?:[/?#]${tail}*)?`,
+    String.raw`\[(?:${ipv6})(?:%[0-9a-z_.-]+)?\](?::\d+)?(?:/${tail}*)?`,
+    String.raw`(?:[\w.+-]+@)?(?:localhost|${ipv4})(?::\d+)?(?:/${tail}*)?`,
+    String.raw`(?<![\w])(?:${ipv6})(?:%[0-9a-z_.-]+)?(?![\w:])(?:/${tail}*)?`,
+    String.raw`(?:[\w.-]+(?:/[\w.-]+)*)?#\d+`,
+  ].join('|'),
+  'giu',
+)
+const pathAddress = new RegExp(String.raw`(${path})`, 'giu')
+const pathSeparator = new RegExp(sep)
+
+function isOrdinaryProse(text: string) {
+  if (!/^(?:[A-Za-z]:)?[\\/]/.test(text)) {
+    const parts = text.split(pathSeparator)
+    if (parts.length === 3 && parts.every((part) => /^\d+$/.test(part))) {
+      const [year, month, day] = parts
+      const date =
+        (year.length === 4 && month.length <= 2 && day.length <= 2) ||
+        (year.length <= 2 && month.length <= 2 && day.length === 4) ||
+        (year.length === 2 && month.length === 2 && day.length === 2)
+      if (date) return true
+    }
+    if (parts.length === 2 && !/\.[\p{L}\p{N}]+$/u.test(parts[1])) {
+      if (/\p{Script=Han}/u.test(text)) return true
+      if (parts.every((part) => /^\d{1,4}$/.test(part))) return true
+    }
+  }
+  return false
+}
+
+// Identify path spans and other addresses independently, drop only the ordinary
+// prose exceptions of paths (dates, two-option wording), then merge the remaining
+// overlapping spans: a prose exception must not shield an address it overlaps.
+function sensitiveSpans(body: string, start: number, end: number) {
+  const spans: Array<[number, number]> = []
+  for (const match of body.matchAll(address)) {
+    spans.push([match.index, match.index + match[0].length])
+  }
+  for (const match of body.matchAll(pathAddress)) {
+    if (isOrdinaryProse(match[1])) continue
+    spans.push([match.index, match.index + match[0].length])
+  }
+  spans.sort((a, b) => a[0] - b[0] || b[1] - a[1])
+  const merged: Array<[number, number]> = []
+  for (const span of spans) {
+    const [from, to] = span
+    if (to <= start) continue
+    if (from >= end) break
+    const last = merged[merged.length - 1]
+    if (last && from <= last[1]) last[1] = Math.max(last[1], to)
+    else merged.push([Math.max(from, start), Math.min(to, end)])
+  }
+  return merged
+}
 
 function graphemes(s: string) {
   if (typeof Intl.Segmenter !== 'function') return Array.from(s)
@@ -13,12 +89,9 @@ export function posterExcerpt(body: string, selection?: Passage): string {
   const [start, end] = selection ?? [0, body.length]
   let text = '',
     cursor = start
-  for (const match of body.matchAll(address)) {
-    const stop = match.index + match[0].length
-    if (stop <= start) continue
-    if (match.index >= end) break
-    text += body.slice(cursor, match.index) + '…'
-    cursor = stop
+  for (const [from, to] of sensitiveSpans(body, start, end)) {
+    text += body.slice(cursor, from) + '…'
+    cursor = to
   }
   text = (text + body.slice(cursor, end)).trim()
   if (!text.replace(/[\s…]/g, '')) return ''
@@ -109,5 +182,5 @@ export function wrapQuote(text: string, measure: (s: string) => number, width: n
 export function posterTime(at: string) {
   const time = new Date(at)
   if (!Number.isFinite(time.getTime())) return ''
-  return new Date(time.getTime() + 8 * 3600_000).toISOString().slice(0, 16).replaceAll('-', '.').replace('T', ' ')
+  return new Date(time.getTime() + 8 * 3600_000).toISOString().slice(0, 16).replace(/-/g, '.').replace('T', ' ')
 }
