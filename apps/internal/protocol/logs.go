@@ -22,28 +22,36 @@ import (
 // index read path; Until is an inclusive upper time bound; Call,
 // Provider, Model, Result, PR, Commit and Candidate are exact recorded
 // identifiers; Text (URL q) names a scoped authoritative-body search.
-// A request using only the old parameters (including limit) keeps the
-// legacy full-body read path.
+// MessageID (URL message_id, alias messageId), Delegation and Digest
+// select recorded audit message correlation, delegation round, recorded
+// event destination/tool/stage and published original content digest
+// respectively. A request using only
+// the old parameters (including limit) keeps the legacy full-body read
+// path.
 type LogQuery struct {
-	Project   string
-	Issue     string
-	Profile   string    // exact recorded profile ID
-	Kind      string    // exact event kind
-	Agent     string    // exact member or team agent
-	Session   string    // exact run marker
-	Since     time.Time // inclusive lower bound; zero keeps every clock
-	Until     time.Time // inclusive upper bound; zero keeps every clock
-	Limit     int       // 0 keeps everything; positive keeps the newest N
-	Page      int       // URL page=1: explicit first index page
-	Cursor    string    // opaque continuation cursor from a previous LogPage
-	Call      string    // exact call identifier (or legacy audit request ID)
-	Provider  string    // exact recorded provider label
-	Model     string    // exact recorded model label
-	Result    string    // exact result label (or legacy audit outcome)
-	PR        string    // exact recorded pull-request identifier
-	Commit    string    // exact commit SHA (candidate or delivered commits)
-	Candidate string    // exact candidate SHA
-	Text      string    // scoped authoritative-body search text (URL q)
+	Project    string
+	Issue      string
+	Profile    string    // exact recorded profile ID
+	Kind       string    // exact event kind
+	Agent      string    // exact member or team agent
+	Session    string    // exact run marker
+	Since      time.Time // inclusive lower bound; zero keeps every clock
+	Until      time.Time // inclusive upper bound; zero keeps every clock
+	Limit      int       // 0 keeps everything; positive keeps the newest N
+	Page       int       // URL page=1: explicit first index page
+	Cursor     string    // opaque continuation cursor from a previous LogPage
+	Call       string    // exact call identifier (or legacy audit request ID)
+	Provider   string    // exact recorded provider label
+	Model      string    // exact recorded model label
+	Result     string    // exact result label (or legacy audit outcome)
+	PR         string    // exact recorded pull-request identifier
+	Commit     string    // exact commit SHA (candidate or delivered commits)
+	Candidate  string    // exact candidate SHA
+	To         string    // exact recorded destination/tool/stage (Event.To)
+	Digest     string    // exact published artifact/original content digest
+	MessageID  string    // exact recorded audit platform message/receipt id
+	Delegation int       // exact recorded delegation round (positive)
+	Text       string    // scoped authoritative-body search text (URL q)
 }
 
 // The diagnostics state what the parameter needs — a client's raw input
@@ -55,6 +63,7 @@ var (
 	errLogPage        = errors.New("page 需要 1")
 	errLogRange       = errors.New("until 不能早于 since")
 	errLogSearchScope = errors.New("正文搜索需要 project 或 issue 范围")
+	errLogDelegation  = errors.New("delegation 需要正整数")
 )
 
 // ErrLogCursor reports an invalid, damaged or mismatched continuation
@@ -81,8 +90,21 @@ func ParseLogQuery(v url.Values) (LogQuery, error) {
 		PR:        v.Get("pr"),
 		Commit:    v.Get("commit"),
 		Candidate: v.Get("candidate"),
+		To:        v.Get("to"),
+		Digest:    v.Get("digest"),
+		MessageID: v.Get("message_id"),
 		Text:      v.Get("q"),
 		Cursor:    v.Get("cursor"),
+	}
+	if q.MessageID == "" {
+		q.MessageID = v.Get("messageId")
+	}
+	if raw := v.Get("delegation"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 {
+			return q, errLogDelegation
+		}
+		q.Delegation = n
 	}
 	if raw := v.Get("since"); raw != "" {
 		at, err := time.Parse(time.RFC3339Nano, raw)
@@ -133,7 +155,8 @@ func (q LogQuery) UsesIndex() bool {
 	return q.Page > 0 || q.Cursor != "" || !q.Until.IsZero() ||
 		q.Call != "" || q.Provider != "" || q.Model != "" ||
 		q.Result != "" || q.PR != "" || q.Commit != "" ||
-		q.Candidate != "" || q.Text != ""
+		q.Candidate != "" || q.To != "" || q.Digest != "" || q.MessageID != "" ||
+		q.Delegation > 0 || q.Text != ""
 }
 
 // Match reports whether one event passes the metadata constraints and
@@ -195,6 +218,18 @@ func (q LogQuery) Match(e Event) bool {
 		return false
 	}
 	if q.Commit != "" && e.Candidate != q.Commit && !slices.Contains(e.Commits, q.Commit) {
+		return false
+	}
+	if q.Digest != "" && !((e.Kind == "artifact" || e.Kind == OriginalKind) && e.To == q.Digest) {
+		return false
+	}
+	if q.MessageID != "" && (e.Audit == nil || e.Audit.MessageID != q.MessageID) {
+		return false
+	}
+	if q.Delegation > 0 && e.Delegation != q.Delegation {
+		return false
+	}
+	if q.To != "" && e.To != q.To {
 		return false
 	}
 	if !q.Since.IsZero() {
