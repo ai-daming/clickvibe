@@ -45,38 +45,39 @@ func (s *Server) offerRecovery(ctx context.Context, j *p.Job, jp *p.JobProgress,
 	if j.Recovery != nil || j.ResumeEvidence != "" || liveProposal(&d, j.Issue) {
 		return
 	}
-	for _, cand := range recoveryCandidates(*j, jp) {
-		if cand != j.Head {
-			if err := verifyObject(ctx, j.Project.Path, cand); err != nil {
-				return
-			}
-		}
-		rec, missing, changed, err := s.recoveryPlan(ctx, *j, cand, d)
-		if err != nil {
-			slog.Info("delivery recovery unavailable", "project", j.Project.Name, "issue", j.Issue.ID,
-				"candidate", shortDigest(cand), "reason", Safe(err))
-			continue
-		}
-		j.Recovery = &p.DeliveryRecovery{Head: rec.Head, Missing: missing, FeedbackChanged: changed}
+	// There is at most one recovery candidate: the actual recovery state
+	// is either the differing saved progress or the formal head — never
+	// both, and the old head never falls back over the other.
+	cand, ok := recoveryCandidate(*j, jp)
+	if !ok {
 		return
 	}
+	if cand != j.Head {
+		if err := verifyObject(ctx, j.Project.Path, cand); err != nil {
+			return
+		}
+	}
+	rec, missing, changed, err := s.recoveryPlan(ctx, *j, cand, d)
+	if err != nil {
+		slog.Info("delivery recovery unavailable", "project", j.Project.Name, "issue", j.Issue.ID,
+			"candidate", shortDigest(cand), "reason", Safe(err))
+		return
+	}
+	j.Recovery = &p.DeliveryRecovery{Head: rec.Head, Missing: missing, FeedbackChanged: changed}
 }
 
-// recoveryCandidates names the actual recovery candidate: the saved
+// recoveryCandidate names the actual recovery candidate: the saved
 // progress candidate when the progress ref holds work beyond the formal
 // head — that state, not the old formal head, is what a takeover would
 // recover — and the formal head only when no differing progress exists.
 // The old formal head never substitutes for an uncovered candidate and
 // never falls back over unreviewed progress: the recorded approval must
 // bind the actual recovery candidate or recovery is refused (#820).
-func recoveryCandidates(j p.Job, jp *p.JobProgress) []string {
+func recoveryCandidate(j p.Job, jp *p.JobProgress) (string, bool) {
 	if jp != nil && jp.Candidate != "" && jp.Candidate != j.Head {
-		return []string{jp.Candidate}
+		return jp.Candidate, true
 	}
-	if j.Head != "" {
-		return []string{j.Head}
-	}
-	return nil
+	return j.Head, j.Head != ""
 }
 
 // recoveryPlan verifies, against the Server's persisted facts, that the
@@ -94,6 +95,15 @@ func (s *Server) recoveryPlan(ctx context.Context, j p.Job, candidate string, d 
 	}
 	if rec.Decision != "approve" || rec.Object != "" {
 		return p.Review{}, nil, false, errors.New("the recorded delivery conclusion is not a full-candidate approval")
+	}
+	// The reused round must be a structurally complete approval with the
+	// delivery evidence it published — the same bar the archived receipt
+	// path holds (archivedReady), never a weaker reuse gate.
+	if err := rec.Validate(); err != nil {
+		return p.Review{}, nil, false, fmt.Errorf("the recorded approval is incomplete: %w", err)
+	}
+	if strings.TrimSpace(rec.Evidence) == "" {
+		return p.Review{}, nil, false, errors.New("the recorded approval carries no delivery evidence")
 	}
 	if rec.Basis == nil {
 		return p.Review{}, nil, false, errors.New("the recorded approval carries no review basis; it cannot be re-checked")
@@ -117,6 +127,12 @@ func (s *Server) recoveryPlan(ctx context.Context, j p.Job, candidate string, d 
 	// that appeared afterwards.
 	switch {
 	case d.Spec == "" && d.SpecDigest == "":
+		if j.Project.RequireSpec {
+			// A project that requires a recorded plan cannot recover an
+			// approval conducted without one: the delivery gate demands a
+			// bound plan the recovery could never produce.
+			return p.Review{}, nil, false, errors.New("the project requires a recorded plan and the reviewed issue version has none")
+		}
 		if rec.Basis.Spec != "" || rec.Basis.SpecDigest != "" {
 			return p.Review{}, nil, false, errors.New("the recorded plan for the reviewed issue version changed")
 		}
@@ -258,9 +274,9 @@ func (s *Server) verifyRecovery(ctx context.Context, j p.Job, d decision, r p.Re
 		return fmt.Errorf("submission: mandatory delivery evidence is still missing (%s); the approval stays valid but cannot deliver over named gaps",
 			evidenceNames(missing))
 	}
-	if err := s.verifyApprovalEvidence(ctx, j, rec); err != nil {
-		return err
-	}
+	// recoveryPlan has already confirmed every basis item against the
+	// archive — including the review evidence verifyApprovalEvidence would
+	// re-read — so the redundancy is dropped without weakening the gate.
 	if rec.Round != r.Review.Round || !sameReview(rec, r.Review) {
 		return errors.New("submission: the delivered review is not the recorded approval recovery named; history cannot be rewritten")
 	}
