@@ -9,8 +9,7 @@ import (
 	webembed "github.com/ai-daming/clickvibe/apps/web/embed"
 )
 
-// appAssets serves the embedded Vite/React Web Console under /app/. The old
-// root console remains untouched during the transition.
+// appAssets serves the embedded Vite/React Web Console at the Server root.
 type appAssets struct {
 	files fs.FS
 }
@@ -23,37 +22,23 @@ func newAppAssets() (*appAssets, error) {
 	return &appAssets{files: files}, nil
 }
 
-// redirectRoot sends /app to the canonical /app/ mount. The console
-// contract is GET-only, so HEAD answers 405 like every other Web Console
-// response; the mount still carries the console security headers.
-func (a *appAssets) redirectRoot(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", "GET")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	http.Redirect(w, r, "/app/", http.StatusMovedPermanently)
-}
-
-// serve maps /app/ to index.html and every other /app/<path> to the matching
-// embedded file. Unknown files answer a bounded 404 without exposing the
-// embedded filesystem layout or server paths. The console contract is
-// GET-only: even HEAD is refused with 405, and the ServeMux method pattern
-// rejects the write verbs the same way.
+// serve serves the embedded Vite/React Web Console at the canonical root.
+// It is GET-only: even HEAD is refused with 405 and every response carries the
+// console cache and sniffing contract. The transitional /app/ path redirects
+// to the canonical root so old bookmarks and links keep working.
 func (a *appAssets) serve(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if r.Method != http.MethodGet {
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Allow", "GET")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-
-	name := strings.TrimPrefix(r.URL.Path, "/app/")
+	if r.URL.Path == "/app" || strings.HasPrefix(r.URL.Path, "/app/") {
+		a.redirectLegacy(w, r)
+		return
+	}
+	name := strings.TrimPrefix(r.URL.Path, "/")
 	if name == "" {
 		name = "index.html"
 	}
@@ -69,6 +54,22 @@ func (a *appAssets) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", appContentType(name))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
+}
+
+// redirectLegacy sends the retired /app/ mount to the canonical root,
+// preserving the rest of the path and query for links to built assets. The
+// cleaned target always starts with a single slash, so a crafted path can
+// never become a protocol-relative redirect.
+func (a *appAssets) redirectLegacy(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/app")
+	if rest == "" {
+		rest = "/"
+	}
+	target := path.Clean("/" + rest)
+	if r.URL.RawQuery != "" {
+		target += "?" + r.URL.RawQuery
+	}
+	http.Redirect(w, r, target, http.StatusMovedPermanently)
 }
 
 // safeAppPath rejects anything that is not a clean relative slash path, so a

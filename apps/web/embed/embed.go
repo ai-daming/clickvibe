@@ -5,7 +5,7 @@ package webembed
 import "embed"
 
 // Dist holds the Web Console build output. Vite builds into embed/dist with
-// base=/app/; a tracked minimal fallback lives beside this file so a plain
+// base=/; a tracked minimal fallback lives beside this file so a plain
 // `go test ./...` / `go build` works before the frontend has been built.
 //
 //go:embed dist
