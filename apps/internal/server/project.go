@@ -231,11 +231,7 @@ func readDecision(ctx context.Context, pr p.Project, id string) (decision, error
 	return d, nil
 }
 func (d *decision) save(ctx context.Context, pr p.Project, id string) error {
-	data, err := json.Marshal(d)
-	if err != nil {
-		return err
-	}
-	rev, err := git(ctx, pr.Path, data, "hash-object", "-w", "--stdin")
+	rev, err := d.writeBlob(ctx, pr)
 	if err != nil {
 		return err
 	}
@@ -244,6 +240,14 @@ func (d *decision) save(ctx context.Context, pr p.Project, id string) error {
 	}
 	d.revision = rev
 	return nil
+}
+
+func (d *decision) writeBlob(ctx context.Context, pr p.Project) (string, error) {
+	data, err := json.Marshal(d)
+	if err != nil {
+		return "", err
+	}
+	return git(ctx, pr.Path, data, "hash-object", "-w", "--stdin")
 }
 
 var errBlocked = errors.New("waiting for dependency")

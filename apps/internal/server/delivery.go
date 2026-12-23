@@ -48,7 +48,7 @@ func (s *Server) Finish(ctx context.Context, key string, r p.Result) error {
 	return s.finish(ctx, key, r, nil)
 }
 
-func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *candidateTransfer) error {
+func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *candidateTransfer) (finishErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -83,11 +83,15 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 	if !ok {
 		return fmt.Errorf("submission: project %s is no longer configured", j.Project.Name)
 	}
-	if incoming != nil && pr.Path != j.Project.Path {
+	checkpoint := j.Queue == nil && r.HasCheckpoint()
+	if (incoming != nil || checkpoint) && pr.Path != j.Project.Path {
 		return ErrStale
 	}
+	if j.Queue != nil && incoming != nil && r.HasCheckpoint() {
+		return errors.New("checkpoint: merge queue verification cannot submit a checkpoint")
+	}
 	candidate := pr
-	if incoming != nil {
+	if incoming != nil && !checkpoint {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -150,6 +154,21 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 	if d.Hold != "" {
 		return ErrStale
 	}
+	if checkpoint {
+		if d.Delivery != nil && d.Delivery.Pending != "" {
+			return ErrStale
+		}
+		if err := s.saveCheckpoint(ctx, key, pr, l, r, incoming, &d); err != nil {
+			return err
+		}
+		// An error after recording the checkpoint is no longer a refusal
+		// that the Runner can safely retry as a plain Finish.
+		defer func() {
+			if finishErr != nil {
+				finishErr = &checkpointOutcomeError{cause: fmt.Errorf("checkpoint saved; finish: %w", finishErr)}
+			}
+		}()
+	}
 	if r.Status == "wait" {
 		// A stable resumed run ends the previous failure streak. A lease
 		// written before ClaimedAt existed cannot prove a stable run.
@@ -172,6 +191,14 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 	// Retain a verified candidate across a transient platform read, so the
 	// next claim can resume it after the Server's existing delivery backoff.
 	waitResult := func(cause error) error {
+		if checkpoint {
+			// The checkpoint is already persisted as a starting point.
+			// A failed host read does not make it a delivered candidate.
+			if err := s.armWait(ctx, pr, i, &d, "remote", Safe(cause), proofUnknown); err != nil {
+				return err
+			}
+			return s.release(key, i, &d)
+		}
 		if incoming != nil {
 			if err := acceptCandidate(); err != nil {
 				return err

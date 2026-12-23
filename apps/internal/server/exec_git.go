@@ -160,7 +160,7 @@ func (s *Server) execGitBundle(w http.ResponseWriter, r *http.Request, key strin
 		execGitError(w, errors.New("trailing Git delivery result"))
 		return
 	}
-	if result.Status != "ready" || !p.GitOID(result.Head) {
+	if (result.Status != "ready" && !result.HasCheckpoint()) || !p.GitOID(result.Head) {
 		execGitError(w, errors.New("invalid Git delivery candidate"))
 		return
 	}
@@ -204,9 +204,12 @@ func (s *Server) execGitBundle(w http.ResponseWriter, r *http.Request, key strin
 
 func execGitError(w http.ResponseWriter, err error) {
 	var oversized *http.MaxBytesError
+	var checkpoint *checkpointOutcomeError
 	status := http.StatusUnprocessableEntity
 	msg := err.Error()
 	switch {
+	case errors.As(err, &checkpoint):
+		status = http.StatusInternalServerError
 	case errors.Is(err, ErrStale):
 		w.Header().Set("X-ClickVibe-Lease-Expired", "1")
 		msg, status = "execution claim is not active", http.StatusConflict
