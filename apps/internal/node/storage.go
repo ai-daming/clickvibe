@@ -22,7 +22,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -57,15 +56,6 @@ func (c Config) walkOf() func(string, fs.WalkDirFunc) error {
 		return c.walkOverride
 	}
 	return filepath.WalkDir
-}
-
-// startOf returns the collector's session-verification probe: the injected
-// hook in tests, the real probe in production.
-func (c Config) startOf() func(int) (string, error) {
-	if c.startOverride != nil {
-		return c.startOverride
-	}
-	return p.ProcessStart
 }
 
 // sweepFacts is the snapshot of one sweep round's structured outcome as it
@@ -238,14 +228,16 @@ func collectStorage(cfg Config, now time.Time, facts sweepFacts) p.StorageReport
 	// without ever writing into a nil map.
 	const nonClaimHolder = "\x00runtime-top"
 
-	add := func(fi os.FileInfo, claim string) {
-		st, ok := fi.Sys().(*syscall.Stat_t)
-		if !ok {
+	add := func(path string, fi os.FileInfo, claim string) (err error) {
+		id, nlink, identErr := storageIdentity(path, fi)
+		if identErr != nil {
+			return identErr
+		}
+		if id == "" {
 			total += fi.Size()
 			claimSizes[claim] += fi.Size()
-			return
+			return nil
 		}
-		id := fileKey(st)
 		holder := claim
 		if holder == "" {
 			holder = nonClaimHolder
@@ -253,7 +245,7 @@ func collectStorage(cfg Config, now time.Time, facts sweepFacts) p.StorageReport
 		// Only nlink>1 inodes are recorded: a unique inode cannot be
 		// shared, and keeping the map tiny avoids any per-claim scan over
 		// every file of the tree.
-		if st.Nlink > 1 {
+		if nlink > 1 {
 			if tops, dup := inodeTops[id]; dup {
 				// Show the whole cache even when a claim hard-links its
 				// objects. The administrative total counts the inode once.
@@ -271,6 +263,7 @@ func collectStorage(cfg Config, now time.Time, facts sweepFacts) p.StorageReport
 		seen[id] = true
 		total += fi.Size()
 		claimSizes[claim] += fi.Size()
+		return nil
 	}
 	walkErr := cfg.walkOf()(cfg.Runtime, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -316,7 +309,14 @@ func collectStorage(cfg Config, now time.Time, facts sweepFacts) p.StorageReport
 		if top != "" {
 			walkedClaims[top] = true
 		}
-		add(fi, top)
+		if err := add(path, fi, top); err != nil {
+			if !validClaimName(top) {
+				return err
+			}
+			failedClaims[top] = fmt.Errorf("walk failed: %w", err)
+			degraded = true
+			// This is a file, not a directory. Keep measuring its siblings.
+		}
 		return nil
 	})
 	// The walk's own return value is a fact too: a walk that gives up
@@ -400,22 +400,6 @@ func diskFacts(path string) p.StorageDisk {
 		return p.StorageDisk{State: p.StorageUnknown, Reason: "statfs failed: " + redact(path, err)}
 	}
 	return st
-}
-
-// statfsOf samples the filesystem holding path; a Go type so the report's
-// JSON stays uint-exact on both platforms.
-func statfsOf(path string) (p.StorageDisk, error) {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(path, &st); err != nil {
-		return p.StorageDisk{}, err
-	}
-	return p.StorageDisk{
-		State:       p.StorageMeasured,
-		TotalBytes:  uint64(st.Blocks) * uint64(st.Bsize),
-		FreeBytes:   uint64(st.Bavail) * uint64(st.Bsize),
-		InodesTotal: uint64(st.Files),
-		InodesFree:  uint64(st.Ffree),
-	}, nil
 }
 
 // claimEntries renders one workspace entry per claim directory. A claim's
@@ -603,12 +587,15 @@ func classifyClaimDetailed(cfg Config, dir string, now time.Time, grace time.Dur
 // non-regular lock is an error for the caller to phrase, never a file this
 // collector creates. The lock is released immediately by closing.
 func lockHeld(spool string) (bool, error) {
-	f, err := os.OpenFile(spool, os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	f, err := openSweepProbe(spool)
+	if slotOpenBusy(err) {
+		return true, nil
+	}
 	if err != nil {
 		return false, err
 	}
 	defer f.Close()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := trySlotLock(f); err != nil {
 		if errors.Is(err, syscall.EWOULDBLOCK) {
 			return true, nil
 		}
@@ -622,7 +609,7 @@ func lockHeld(spool string) (bool, error) {
 // stray process outliving its team keeps the claim alive in the report.
 // Anything unreadable, torn or special counts as unresolved.
 func straySessionsUnresolved(cfg Config, dir string) bool {
-	return straySessionsLive(dir, claimLabel(filepath.Base(dir)), func(string) {}, cfg.startOf())
+	return straySessionsLive(dir, claimLabel(filepath.Base(dir)), func(string) {}, cfg.startOverride)
 }
 
 // managedCacheEntry measures the managed Go build cache. Only a cache that
@@ -706,13 +693,6 @@ func under(path, root string) bool {
 		return false
 	}
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
-}
-
-// fileKey identifies one inode across the walk so hard links are counted
-// once. The decimal rendering keeps every bit: a rune conversion would
-// collapse large inode numbers into one replacement character.
-func fileKey(st *syscall.Stat_t) string {
-	return strconv.FormatUint(uint64(st.Dev), 10) + ":" + strconv.FormatUint(uint64(st.Ino), 10)
 }
 
 // sendStorageReport collects once and posts the result on the storage
