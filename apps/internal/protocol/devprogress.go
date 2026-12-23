@@ -9,10 +9,8 @@ import (
 	"strings"
 )
 
-// Shared development-progress contract for issue #689: saving an already
-// integrated candidate as development progress so the next Team resumes
-// from it. This file defines shapes and rules only — no transport, no
-// Server or Team behaviour.
+// Shared development-progress contract for an integrated candidate (#689)
+// and parallel Worker contributions (#801).
 
 const (
 	// ProgressRefNamespace anchors every development-progress ref under one
@@ -62,35 +60,34 @@ func ProgressRef(issueID string) (string, error) {
 }
 
 // JobProgress is the optional development-progress block on an ordinary
-// Job. Presence means: an integrated candidate was already saved under Ref
-// and the next Team should resume from Candidate instead of starting
-// empty. It carries no review or approval — resumption still passes
-// through the normal integration, checks and review.
+// Job. It identifies saved code under Ref and Version. Resumption still
+// passes through normal integration, checks and review.
 type JobProgress struct {
 	// Ref is the full progress ref name (see ProgressRef) holding the
 	// latest internal progress commit.
 	Ref string `json:"ref"`
-	// Candidate is the actual integrated code candidate: the parent of the
-	// internal progress commit and the commit the next Team checks out.
+	// Start is the real code start for a v2 snapshot. If Candidate exists,
+	// Start is equal to or an ancestor of it. An empty Start identifies v1.
+	Start string `json:"start,omitempty"`
+	// Candidate is the actual integrated code candidate, if one exists.
+	// V1 requires it. V2 resumes at Start when it is empty.
 	Candidate string `json:"candidate"`
-	// Base is the target baseline Candidate was built on.
+	// Base is the saved target baseline.
 	Base string `json:"base"`
 	// Target is the current target head at integration time, when it
 	// differs from Base. Empty means Candidate already sits on Base.
 	Target string `json:"target,omitempty"`
 	// Digest is the issue version digest the saved work was done against.
 	Digest string `json:"digest"`
-	// Sources lists the contribution sources integrated into Candidate
-	// (bounded identifiers, never raw conversation or model text).
+	// Sources lists v1 contribution commits integrated into Candidate.
+	// V2 Worker details are in the exact Git object identified by Version.
 	Sources []string `json:"sources,omitempty"`
 	// Version is the latest confirmed progress commit SHA — the empty-tree
 	// metadata commit that Ref points at. The initial version is that first
 	// confirmed internal commit itself; an issue without development
 	// progress carries no JobProgress block at all (Job.Progress is nil),
 	// so a valid block on the wire always has a Version OID. The Node side
-	// maintains it serially: each save's internal commit has Candidate as
-	// parent, and Version only advances after the Server confirmed the
-	// compare-and-swap.
+	// advances Version only after the Server confirms the compare-and-swap.
 	Version string `json:"version"`
 	// Expect carries the expected old ref value and exists only inside a
 	// progress upload: the ref OID the save was confirmed against, or ""
@@ -103,8 +100,21 @@ type JobProgress struct {
 // Valid checks the structural contract a receiver relies on before trusting
 // a progress block. Ancestry and content checks stay with the Git layer.
 func (jp JobProgress) Valid() error {
-	if !strings.HasPrefix(jp.Ref, ProgressRefNamespace) {
+	ref, ok := strings.CutPrefix(jp.Ref, ProgressRefNamespace)
+	if !ok {
 		return errors.New("progress: ref outside the clickvibe progress namespace")
+	}
+	if jp.Start != "" {
+		if !progressHex(ref, 64) {
+			return errors.New("progress: invalid issue ref")
+		}
+		if !progressOID(jp.Version) || jp.Expect != "" && !progressOID(jp.Expect) {
+			return errors.New("progress: invalid ref revision")
+		}
+		return (ProgressCommitMeta{
+			Start: jp.Start, Candidate: jp.Candidate, Base: jp.Base,
+			Target: jp.Target, Digest: jp.Digest, Sources: jp.Sources,
+		}).parallelValid()
 	}
 	for _, oid := range []struct {
 		name string
@@ -160,10 +170,8 @@ type ProgressUpload struct {
 }
 
 // ProgressCommitMeta is the metadata an internal progress commit records in
-// its message. The commit itself is always an empty-tree commit whose parent
-// is the actual candidate; successive saves never chain internal commits to
-// each other — each parent is the code candidate, so history stays the
-// project's real history plus one metadata tip.
+// its message. Its empty-tree commit uses Parents for its direct Git parents.
+// Successive saves never chain internal progress commits.
 type ProgressCommitMeta struct {
 	// Candidate, Base, Target and Digest mirror the JobProgress fields of
 	// the same names.
@@ -171,18 +179,21 @@ type ProgressCommitMeta struct {
 	Base      string `json:"base"`
 	Target    string `json:"target,omitempty"`
 	Digest    string `json:"digest"`
-	// Sources lists the contributing commits as full OIDs, Candidate's
+	// Start mirrors JobProgress.Start. Workers records v2 source provenance.
+	Start   string           `json:"start,omitempty"`
+	Workers []ProgressWorker `json:"workers,omitempty"`
+	// Sources lists the v1 contributing commits as full OIDs, Candidate's
 	// ancestors: at least one, at most ProgressMaxSources.
 	Sources []string `json:"sources"`
 }
 
-// ProgressCommitMessage renders the internal commit message: one type
-// line, then bounded header fields. Sources render one per header so a
-// repeated contribution never has to be comma-parsed. A source that is
-// not a plain full OID line is dropped instead of rendered, so an invalid
-// value can never inject a header; metadata that loses its last source
-// that way simply fails to parse back, never misreads.
+// ProgressCommitMessage renders the versioned internal commit message.
+// Invalid v2 metadata yields an empty message. The v1 renderer retains its
+// original behavior of omitting invalid source lines and multiline digests.
 func ProgressCommitMessage(m ProgressCommitMeta) string {
+	if m.Start != "" || len(m.Workers) != 0 {
+		return parallelProgressMessage(m)
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s %s\n\n", ProgressMessageType, ProgressMessageVersion)
 	fmt.Fprintf(&b, "ClickVibe-Progress-Candidate: %s\n", m.Candidate)
@@ -210,74 +221,71 @@ func ProgressCommitMessage(m ProgressCommitMeta) string {
 // known progress message — real code commits and unknown versions are
 // never guessed at.
 func ParseProgressCommitMessage(msg string) (ProgressCommitMeta, bool) {
-	lines := strings.Split(strings.TrimRight(msg, "\n"), "\n")
-	if len(lines) < 4 {
+	// Two opening lines, at most five scalar fields, and the source list.
+	const maxLines = 2 + 5 + ProgressMaxSources
+	lines := strings.SplitN(strings.TrimRight(msg, "\n"), "\n", maxLines+1)
+	if len(lines) < 4 || len(lines) > maxLines {
 		return ProgressCommitMeta{}, false
 	}
-	if lines[0] != ProgressMessageType+" "+ProgressMessageVersion || lines[1] != "" {
+	version, ok := strings.CutPrefix(lines[0], ProgressMessageType+" ")
+	if !ok || version != ProgressMessageVersion && version != ProgressFormatV2 || lines[1] != "" {
 		return ProgressCommitMeta{}, false
 	}
 	var m ProgressCommitMeta
-	seen := 0
-	const (
-		hasCandidate = 1 << iota
-		hasBase
-		hasTarget
-		hasDigest
-	)
+	fields := map[string]*string{
+		"Candidate": &m.Candidate,
+		"Base":      &m.Base,
+		"Target":    &m.Target,
+		"Digest":    &m.Digest,
+	}
+	if version == ProgressFormatV2 {
+		fields["Start"] = &m.Start
+	}
 	for _, line := range lines[2:] {
-		if line == "" {
-			return ProgressCommitMeta{}, false // no free-form trailer text
-		}
 		name, value, ok := strings.Cut(line, ": ")
-		if !ok || !strings.HasPrefix(name, "ClickVibe-Progress-") {
+		if !ok {
 			return ProgressCommitMeta{}, false
 		}
-		bit := 0
-		switch strings.TrimPrefix(name, "ClickVibe-Progress-") {
-		case "Candidate":
-			bit = hasCandidate
-		case "Base":
-			bit = hasBase
-		case "Target":
-			bit = hasTarget
-		case "Digest":
-			bit = hasDigest
-		case "Source":
+		name, ok = strings.CutPrefix(name, "ClickVibe-Progress-")
+		if !ok {
+			return ProgressCommitMeta{}, false
+		}
+		switch {
+		case name == "Source" && version == ProgressMessageVersion:
+			if len(m.Sources) == ProgressMaxSources {
+				return ProgressCommitMeta{}, false
+			}
 			m.Sources = append(m.Sources, value)
-			continue
+		case name == "Worker" && version == ProgressFormatV2:
+			worker, ok := parseProgressWorker(value)
+			if !ok || len(m.Workers) == ProgressMaxSources {
+				return ProgressCommitMeta{}, false
+			}
+			m.Workers = append(m.Workers, worker)
 		default:
-			return ProgressCommitMeta{}, false
-		}
-		if seen&bit != 0 {
-			return ProgressCommitMeta{}, false // duplicate field
-		}
-		seen |= bit
-		switch bit {
-		case hasCandidate:
-			m.Candidate = value
-		case hasBase:
-			m.Base = value
-		case hasTarget:
-			m.Target = value
-		case hasDigest:
-			m.Digest = value
+			field := fields[name]
+			if field == nil || version == ProgressFormatV2 && value == "" {
+				return ProgressCommitMeta{}, false
+			}
+			*field = value
+			delete(fields, name)
 		}
 	}
-	const required = hasCandidate | hasBase | hasDigest
-	if seen&required != required {
+	if version == ProgressFormatV2 && m.Start == "" {
 		return ProgressCommitMeta{}, false
 	}
-	meta := ProgressCommitMeta(m)
-	if ProgressCommitMetaValid(meta) != nil {
+	if ProgressCommitMetaValid(m) != nil {
 		return ProgressCommitMeta{}, false
 	}
-	return meta, true
+	return m, true
 }
 
 // ProgressCommitMetaValid is the structural check shared by the message
 // builder and the parser.
 func ProgressCommitMetaValid(m ProgressCommitMeta) error {
+	if m.Start != "" || len(m.Workers) != 0 {
+		return m.parallelValid()
+	}
 	for _, oid := range []struct {
 		name string
 		v    string
@@ -307,21 +315,17 @@ func ProgressCommitMetaValid(m ProgressCommitMeta) error {
 }
 
 // ProgressSaver is the optional save seam between the layers. The Team
-// side requests a save for its real repository after a successful
-// integration; the Node side implements the serial write path: build the
-// empty-tree metadata commit on the candidate, pack the increment through
-// the existing Git bundle channel, and advance Version only after the
-// Server confirmed the compare-and-swap against Expect. Implementations
-// must never block lease renewal and must never mask the original failure
-// with a progress error.
+// supplies the current snapshot. The Node builds the empty-tree commit
+// using Parents, sends the increment over the existing Git bundle channel,
+// and advances Version after confirming the compare-and-swap against Expect.
+// Saving must not block lease renewal or mask the original failure.
 type ProgressSaver interface {
-	// SaveProgress persists one integrated candidate for the issue. expect
+	// SaveProgress persists one development snapshot for the issue. expect
 	// is the initial Version the issue was claimed with: "" when the claim
 	// carried no development progress (the ref must not exist yet),
 	// otherwise that claimed Version OID. The Node side alone maintains the
-	// continuous compare-and-swap between saves — it re-reads the current
-	// ref value itself and passes the real old value to the Server, so the
-	// caller never supplies one. A mismatch is reported as
+	// continuous compare-and-swap between saves using the last confirmed
+	// value. A mismatch is reported as
 	// ErrProgressExpectMismatch and leaves any existing saved progress
 	// untouched.
 	SaveProgress(ctx context.Context, repo string, meta ProgressCommitMeta, expect string) error

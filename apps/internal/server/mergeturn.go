@@ -658,7 +658,7 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 		}
 		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "任务分支在重验期间被外部改动，退回独立处理："+Safe(err)), s.release(ctx, key, fresh, &d))
 	}
-	s.retireProgressContained(ctx, pr, i.ID, r.Head)
+	s.retireDeliveredProgress(ctx, pr, i.ID, r.Head, false)
 	x := &delivery{
 		Issue:  i.ID,
 		Policy: slot.Policy, Review: slot.Review,

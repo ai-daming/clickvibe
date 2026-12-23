@@ -284,11 +284,12 @@ type team struct {
 	// optional ProgressSaver seam once at startup; expect stays the claim's
 	// initial progress version (or empty) for every save, while Node tracks
 	// consecutive confirmed versions internally.
-	progressSaver          protocol.ProgressSaver
-	progressExpect         string
-	progressParent         context.Context
-	progressInitialSources []string
-	progress               *devProgress
+	progressSaver   protocol.ProgressSaver
+	progressExpect  string
+	progressParent  context.Context
+	progressInitial protocol.ProgressCommitMeta
+	progressStart   string
+	progress        *devProgress
 }
 
 // RunOption adjusts one Run's process-local wiring without changing the
@@ -509,7 +510,7 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		return protocol.Result{}, fmt.Errorf("team: stale branch %s at %s, expected %q; refusing to run", branch, short(old), job.Head)
 	}
 	// A job carrying saved development progress must read back the real
-	// candidate through the Git channel before anything starts. Any failure
+	// snapshot through the Git channel before anything starts. Any failure
 	// is reported with its phase and redacted cause and never falls back to
 	// the empty/formal start or overwrites the existing progress.
 	if job.Queue == nil && job.Progress != nil {
@@ -517,8 +518,11 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		if err != nil {
 			return protocol.Result{}, err
 		}
-		t.base = meta.Candidate
-		t.progressInitialSources = append([]string(nil), meta.Sources...)
+		t.progressInitial = meta
+		t.base, err = t.resumeProgressHead(ctx, meta.ResumeHead())
+		if err != nil {
+			return protocol.Result{}, t.failf(ctx, "team", "restore progress start: %v", err)
+		}
 	}
 	// A resumed candidate may predate this claim's target branch. Align it
 	// with the current target once; a conflict keeps the loaded candidate
@@ -537,6 +541,7 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			}
 		}
 	}
+	t.progressStart = t.base
 	if job.ResumeEvidence != "" && job.Head != "" && job.Head == t.base {
 		rec, reasons := protocol.DeliveryReadiness(t.rounds, job.Head, job.Base, job.Digest)
 		if len(reasons) == 0 && rec.Validate() == nil && strings.TrimSpace(rec.Evidence) != "" {
