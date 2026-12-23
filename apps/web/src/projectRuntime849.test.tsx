@@ -126,7 +126,7 @@ it('routes the same number from workload and queue by project and restores the p
 
   await user.click(screen.getByRole('tab', { name: '系统中心' }))
   expect(await screen.findByLabelText('系统项目筛选')).toHaveValue('alpha')
-  await user.click(await screen.findByRole('button', { name: 'alpha · #42' }))
+  await user.click(await screen.findByRole('button', { name: '打开工单 alpha #42' }))
   expect(await screen.findByLabelText('开发对话输入框')).toBeInTheDocument()
   expect(screen.getByTestId('workspace-project-name')).toHaveTextContent('alpha')
   expect(within(screen.getByTestId('workspace')).getByText('#42 alpha 的工作台工单')).toBeInTheDocument()
@@ -142,7 +142,8 @@ it('keeps the workbench merge queue scoped to its project', async () => {
   await user.click(screen.getByRole('button', { name: '合并队列' }))
   const row = await screen.findByTestId('runtime-queue-row')
   expect(row).toHaveTextContent('#42')
-  expect(within(row).queryByRole('button')).not.toBeInTheDocument()
+  expect(within(row).getByRole('button', { name: '打开工单 alpha #42' })).toBeVisible()
+  expect(within(row).queryByRole('button', { name: '打开工单 beta #42' })).not.toBeInTheDocument()
   expect(screen.queryByLabelText('系统项目筛选')).not.toBeInTheDocument()
 })
 

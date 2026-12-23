@@ -38,13 +38,17 @@ export default function RuntimeProjects({ status, project, onOpenIssue }: Runtim
 
 type IssueSource = Pick<RuntimeViewProps, 'project' | 'onOpenIssue'>
 
-function SourceIssue({ project, issue, title, onOpenIssue }: IssueSource & { issue: string; title?: string }) {
+function SourceIssue({ project, issue, title, onOpenIssue, queue }: IssueSource & { issue: string; title?: string; queue?: boolean }) {
   const label = [project, issue.trim() ? `#${issue}` : '工单号未记录', title].filter(Boolean).join(' · ')
   if (!project.trim() || !issue.trim()) return <span className="break-words">{label}</span>
+  const actionLabel = queue ? `打开工单 ${project} #${issue}` : undefined
   return (
     <button
       type="button"
       className="min-w-0 max-w-full break-words rounded text-left font-medium text-accent underline underline-offset-2"
+      aria-label={actionLabel}
+      title={actionLabel}
+      data-testid={queue ? `queue-open-issue-${issue}` : undefined}
       onClick={() => onOpenIssue(project, issue)}
     >
       {label}
@@ -112,25 +116,43 @@ function QueueRow({ entry, source }: {
   const stage = ciWait ? 'checks' : entry.stage
   let waitDetail = ''
   if (wait) {
-    waitDetail = ciWait
-      ? `等待 CI 完成：已查询 ${wait.count} 次 · 下次查询：${formatTime(wait.next)}`
-      : `外部故障自动重试（步骤：${knownName(WAIT_KIND_NAMES, wait.kind)}）· 第 ${
-          wait.count
-        } 次重试 · 下次重试：${formatTime(wait.next)}`
+    if (ciWait) {
+      waitDetail = `等待 CI 完成：已查询 ${wait.count} 次（仅查询托管 CI 检查结果，不会重新执行检查）· 下次查询：${formatTime(wait.next)}`
+    } else if (wait.kind === 'checks') {
+      waitDetail = `外部故障退避：仅查询托管 CI 检查结果，不会重新执行检查 · 第 ${wait.count} 次重试 · 下次重试：${formatTime(wait.next)}`
+    } else {
+      waitDetail = `外部故障自动重试（步骤：${knownName(WAIT_KIND_NAMES, wait.kind)}）· 第 ${
+        wait.count
+      } 次重试 · 下次重试：${formatTime(wait.next)}`
+    }
     if (wait.reason) waitDetail += ` · 原因：${wait.reason}`
   }
   return (
-    <div data-testid="runtime-queue-row" className="rounded-md bg-surface p-2 text-xs">
+    <div
+      data-testid="runtime-queue-row"
+      data-project={source?.project}
+      data-issue={entry.issue}
+      className="min-w-0 rounded-md bg-surface p-2 text-xs"
+    >
       <div className="flex flex-wrap items-center gap-1.5">
-        {entry.position !== undefined && <span className="text-inkMuted">第 {entry.position} 位</span>}
+        {entry.position !== undefined && (
+          <span className="shrink-0 text-inkMuted">第 {entry.position} 位</span>
+        )}
         {source
-          ? <SourceIssue {...source} issue={entry.issue} />
+          ? <SourceIssue {...source} issue={entry.issue} queue />
           : <code className="break-all">#{entry.issue}</code>}
         <Badge>{knownName(STAGE_NAMES, stage)}</Badge>
-        <span className="text-inkMuted">连续失败 {entry.drifts} 次</span>
-        {entry.note && <span className="break-words">说明：{entry.note}</span>}
+        <span className="shrink-0 text-inkMuted">连续失败 {entry.drifts} 次</span>
+        {entry.note && <span className="min-w-0 break-words">说明：{entry.note}</span>}
       </div>
-      {waitDetail && <div className={`mt-1 break-words ${ciWait ? 'text-inkMuted' : 'text-danger'}`}>{waitDetail}</div>}
+      {waitDetail && (
+        <div
+          data-testid="runtime-queue-wait"
+          className={`mt-1 min-w-0 break-words ${ciWait ? 'text-inkMuted' : 'text-danger'}`}
+        >
+          {waitDetail}
+        </div>
+      )}
     </div>
   )
 }
