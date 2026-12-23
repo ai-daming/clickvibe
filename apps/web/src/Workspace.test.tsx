@@ -5,7 +5,7 @@ import { useState } from 'react'
 import ConversationList from './components/ConversationList'
 import Workspace from './components/Workspace'
 import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
-import type { ConvView, Item } from './api/types'
+import type { ConvView, Item, Message } from './api/types'
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -676,6 +676,400 @@ describe('Workspace issue body proposal decisions', () => {
     const second = s.posts()[1]
     expect(second).toMatchObject({ project: 'demo', issue: '42', accept: true, digest: 'p9' })
     expect(typeof second.request_id).toBe('string')
+    expect(second.request_id).not.toBe(requestId)
+  })
+})
+
+// #838 F2/F3 Workspace integration regressions: an unresolved body decision
+// (unknown write outcome or refused stale token) belongs to the Workspace's
+// project+issue state, not to the mounted ChatPane. Switching issues or
+// projects in the workbench must neither drop the original request identity
+// nor let the lock leak to another ticket or be reset on return.
+describe('Workspace issue body decision recovery across workbench switches', () => {
+  const proposalOf = (id: string, body: string) => ({
+    title: `提案标题 ${id}`, body, reason: `原因 ${id}`, digest: `d-${id}`, id,
+  })
+  const ticket = (project: string, id: string, patch: Partial<Item> = {}) => makeItem({
+    project,
+    issue: { id, title: `${project} 工单 ${id}`, body: `${project} 工单 ${id} 现行正文` },
+    status: 'needs_input',
+    proposal: proposalOf(`p${id}`, `${project} 工单 ${id} 提案正文`),
+    ...patch,
+  })
+
+  type Discussion = (project: string, issue: string) => { item?: Item; messages?: Message[] }
+
+  function workbench(opts: {
+    projects?: string[]
+    convs: ConvView[]
+    items: Item[]
+    onBody?: (body: Record<string, unknown>) => Promise<Response> | Response
+    discussion?: Discussion
+  }) {
+    const projects = opts.projects ?? ['demo']
+    let itemsNow = opts.items
+    let discussion: Discussion = opts.discussion ?? ((project, issue) => ({
+      item: itemsNow.find((i) => i.project === project && i.issue.id === issue),
+      messages: [],
+    }))
+    const posts: Record<string, unknown>[] = []
+    const reads: string[] = []
+    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+      const base = path.split('?')[0]
+      const query = new URLSearchParams(path.split('?')[1] ?? '')
+      if (base === '/api/projects') return jsonResponse({ projects, model_enabled: true })
+      if (base === '/api/status') return jsonResponse({ projects: [] })
+      if (base === '/api/conversations') return jsonResponse({ conversations: opts.convs })
+      if (base === '/api/items') {
+        const project = query.get('project')
+        return jsonResponse({ items: itemsNow.filter((i) => i.project === project) })
+      }
+      if (base.startsWith('/api/conversations/')) {
+        const id = decodeURIComponent(base.slice('/api/conversations/'.length))
+        const conv = opts.convs.find((c) => c.id === id)
+        if (!conv) return jsonResponse({ error: 'not found' }, 404)
+        return jsonResponse(conv)
+      }
+      if (base === '/api/issues/discussion') {
+        const project = query.get('project') ?? ''
+        const issue = query.get('issue') ?? ''
+        reads.push(`${project}#${issue}`)
+        return jsonResponse(discussion(project, issue))
+      }
+      if (base === '/api/issues/body') {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        posts.push(body)
+        return opts.onBody ? opts.onBody(body) : jsonResponse({ ok: true })
+      }
+      if (base === '/api/logs/collaboration') {
+        return jsonResponse({ project: query.get('project'), issue: query.get('issue'), members: [], review: { rounds: [], ready: false } })
+      }
+      if (base === '/api/logs') return jsonResponse({ events: [], complete: true })
+      throw new Error('unexpected fetch: ' + path)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    return {
+      fetchMock,
+      posts,
+      reads,
+      items: () => itemsNow,
+      postsOf: (project: string, issue: string) =>
+        posts.filter((p) => p.project === project && p.issue === issue),
+      readsOf: (project: string, issue: string) =>
+        reads.filter((r) => r === `${project}#${issue}`).length,
+      setItems: (next: Item[]) => { itemsNow = next },
+      setDiscussion: (next: Discussion) => { discussion = next },
+    }
+  }
+
+  const panelElement = () => screen.getByRole('tabpanel', { name: '工单正文' })
+  const panel = () => within(panelElement())
+  const statusBox = () => panel().getByTestId('body-decision-status')
+  const status = () => within(statusBox())
+
+  const openBody = async (user: ReturnType<typeof userEvent.setup>, entry: RegExp, heading: string) => {
+    await user.click(await screen.findByRole('button', { name: entry }))
+    await waitFor(() => expect(screen.getByRole('heading', { level: 1, name: heading })).toBeInTheDocument())
+    const tab = screen.getByRole('tab', { name: '工单正文' })
+    if (tab.getAttribute('aria-selected') !== 'true') await user.click(tab)
+    await waitFor(() => expect(panelElement()).toBeInTheDocument())
+    return panel()
+  }
+
+  const expectDecisionsLocked = (s: ReturnType<typeof workbench>, project: string, issue: string) => {
+    const accept = panel().getByRole('button', { name: '采纳修改' })
+    const reject = panel().getByRole('button', { name: '拒绝修改' })
+    expect(accept).toBeDisabled()
+    expect(reject).toBeDisabled()
+    const before = s.postsOf(project, issue).length
+    fireEvent.click(accept)
+    fireEvent.click(reject)
+    expect(s.postsOf(project, issue)).toHaveLength(before)
+  }
+
+  const fullDiscussion = (s: ReturnType<typeof workbench>): Discussion => (project, issue) => ({
+    item: s.items().find((i) => i.project === project && i.issue.id === issue),
+    messages: [],
+  })
+
+  it('keeps #42 p9 unconfirmed across a switch to #43 and only unlocks after a full reread and confirmation', async () => {
+    const d42 = ticket('demo', '42', { proposal: proposalOf('p9', '提案正文内容') })
+    const d43 = ticket('demo', '43', { proposal: proposalOf('p43', '43 提案正文') })
+    let first42 = true
+    const s = workbench({
+      convs: [
+        makeConv({ id: 'c42', issue_id: '42' }),
+        makeConv({ id: 'c43', issue_id: '43' }),
+      ],
+      items: [d42, d43],
+      onBody: (body) => {
+        if (body.project === 'demo' && body.issue === '42' && first42) {
+          first42 = false
+          throw new TypeError('Failed to fetch')
+        }
+        return jsonResponse({ ok: true })
+      },
+    })
+    const user = userEvent.setup()
+    render(<Workspace />)
+    await openBody(user, /#42 demo 工单 42/, '#42 demo 工单 42')
+    // The read after the disconnected write only returns comments; the open
+    // item (still p9) is supplied by the desk list.
+    s.setDiscussion((project, issue) => project === 'demo' && issue === '42'
+      ? { messages: [{ at: '', role: 'lead', text: '后续详情只返回评论' }] }
+      : fullDiscussion(s)(project, issue))
+
+    const readsBefore = s.readsOf('demo', '42')
+    await user.click(panel().getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(s.postsOf('demo', '42')).toHaveLength(1))
+    const first = s.postsOf('demo', '42')[0]
+    expect(first).toMatchObject({ project: 'demo', issue: '42', accept: true, digest: 'p9' })
+    const requestId = String(first.request_id)
+    await vi.waitFor(() => expect(s.readsOf('demo', '42')).toBeGreaterThan(readsBefore))
+    expect(statusBox()).toHaveTextContent('结果未确认')
+    expect(statusBox()).toHaveTextContent('原操作：采纳修改')
+    expect(statusBox()).toHaveTextContent(`请求 ID ${requestId}`)
+    expect(status().getByRole('button', { name: '已核对，允许重新决定' })).toBeDisabled()
+    expectDecisionsLocked(s, 'demo', '42')
+
+    // #43 has its own decision state and remains independently operable.
+    await openBody(user, /#43 demo 工单 43/, '#43 demo 工单 43')
+    expect(panel().queryByTestId('body-decision-status')).toBeNull()
+    expect(screen.queryByText(new RegExp(requestId))).not.toBeInTheDocument()
+    await user.click(panel().getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(s.postsOf('demo', '43')).toHaveLength(1))
+    expect(s.postsOf('demo', '43')[0]).toMatchObject({ project: 'demo', issue: '43', accept: true, digest: 'p43' })
+
+    // Returning to #42 must restore the original request identity and lock.
+    const readsBeforeReturn = s.readsOf('demo', '42')
+    await openBody(user, /#42 demo 工单 42/, '#42 demo 工单 42')
+    await vi.waitFor(() => expect(s.readsOf('demo', '42')).toBeGreaterThan(readsBeforeReturn))
+    expect(statusBox()).toHaveTextContent(`请求 ID ${requestId}`)
+    expect(statusBox()).toHaveTextContent('原操作：采纳修改')
+    expect(status().getByRole('button', { name: '已核对，允许重新决定' })).toBeDisabled()
+    expectDecisionsLocked(s, 'demo', '42')
+
+    // A detail reread that actually returns the ticket unlocks acknowledgement
+    // only; deciding again still waits for the explicit confirmation.
+    s.setDiscussion(fullDiscussion(s))
+    const readsBeforeRetry = s.readsOf('demo', '42')
+    await user.click(status().getByRole('button', { name: '重新读取工单' }))
+    await vi.waitFor(() => expect(s.readsOf('demo', '42')).toBeGreaterThan(readsBeforeRetry))
+    await vi.waitFor(() => expect(status().getByRole('button', { name: '已核对，允许重新决定' })).toBeEnabled())
+    expect(statusBox()).toHaveTextContent(`请求 ID ${requestId}`)
+    expectDecisionsLocked(s, 'demo', '42')
+
+    await user.click(status().getByRole('button', { name: '已核对，允许重新决定' }))
+    await user.click(panel().getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(s.postsOf('demo', '42')).toHaveLength(2))
+    const second = s.postsOf('demo', '42')[1]
+    expect(second).toMatchObject({ project: 'demo', issue: '42', accept: true, digest: 'p9' })
+    expect(typeof second.request_id).toBe('string')
+    expect(second.request_id).not.toBe(requestId)
+  })
+
+  it('keeps an in-flight #42 write that fails after switching away under its original request without affecting #43', async () => {
+    let failHeld!: () => void
+    const heldFailure = new Promise<Response>((_, reject) => {
+      failHeld = () => reject(new TypeError('Failed to fetch'))
+    })
+    const d42 = ticket('demo', '42', { proposal: proposalOf('p9', '提案正文内容') })
+    const d43 = ticket('demo', '43', { proposal: proposalOf('p43', '43 提案正文') })
+    let heldFirst = true
+    const s = workbench({
+      convs: [
+        makeConv({ id: 'c42', issue_id: '42' }),
+        makeConv({ id: 'c43', issue_id: '43' }),
+      ],
+      items: [d42, d43],
+      onBody: (body) => {
+        if (body.project === 'demo' && body.issue === '42' && heldFirst) {
+          heldFirst = false
+          return heldFailure
+        }
+        return jsonResponse({ ok: true })
+      },
+    })
+    const user = userEvent.setup()
+    render(<Workspace />)
+    await openBody(user, /#42 demo 工单 42/, '#42 demo 工单 42')
+    s.setDiscussion((project, issue) => project === 'demo' && issue === '42'
+      ? { messages: [{ at: '', role: 'lead', text: '后续详情只返回评论' }] }
+      : fullDiscussion(s)(project, issue))
+
+    await user.click(panel().getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(s.postsOf('demo', '42')).toHaveLength(1))
+    const first = s.postsOf('demo', '42')[0]
+    expect(first).toMatchObject({ project: 'demo', issue: '42', accept: true, digest: 'p9' })
+    const requestId = String(first.request_id)
+    expect(panel().getByRole('button', { name: '采纳修改' })).toBeDisabled()
+
+    // Switch away while the write is still in flight, then let it fail late.
+    await openBody(user, /#43 demo 工单 43/, '#43 demo 工单 43')
+    expect(panel().queryByTestId('body-decision-status')).toBeNull()
+    expect(screen.queryByText(new RegExp(requestId))).not.toBeInTheDocument()
+    await act(async () => {
+      failHeld()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    })
+    expect(panel().queryByTestId('body-decision-status')).toBeNull()
+    expect(screen.queryByText(new RegExp(requestId))).not.toBeInTheDocument()
+    expect(panel().getByRole('button', { name: '采纳修改' })).toBeEnabled()
+    await user.click(panel().getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(s.postsOf('demo', '43')).toHaveLength(1))
+    expect(s.postsOf('demo', '43')[0]).toMatchObject({ project: 'demo', issue: '43', accept: true, digest: 'p43' })
+
+    // Returning to #42 still shows the original request and keeps it locked.
+    const readsBeforeReturn = s.readsOf('demo', '42')
+    await openBody(user, /#42 demo 工单 42/, '#42 demo 工单 42')
+    await vi.waitFor(() => expect(s.readsOf('demo', '42')).toBeGreaterThan(readsBeforeReturn))
+    expect(statusBox()).toHaveTextContent('结果未确认')
+    expect(statusBox()).toHaveTextContent(`请求 ID ${requestId}`)
+    expect(status().getByRole('button', { name: '已核对，允许重新决定' })).toBeDisabled()
+    expectDecisionsLocked(s, 'demo', '42')
+
+    s.setDiscussion(fullDiscussion(s))
+    const readsBeforeRetry = s.readsOf('demo', '42')
+    await user.click(status().getByRole('button', { name: '重新读取工单' }))
+    await vi.waitFor(() => expect(s.readsOf('demo', '42')).toBeGreaterThan(readsBeforeRetry))
+    await vi.waitFor(() => expect(status().getByRole('button', { name: '已核对，允许重新决定' })).toBeEnabled())
+    expectDecisionsLocked(s, 'demo', '42')
+    await user.click(status().getByRole('button', { name: '已核对，允许重新决定' }))
+    await user.click(panel().getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(s.postsOf('demo', '42')).toHaveLength(2))
+    const second = s.postsOf('demo', '42')[1]
+    expect(second).toMatchObject({ project: 'demo', issue: '42', accept: true, digest: 'p9' })
+    expect(second.request_id).not.toBe(requestId)
+  })
+
+  it('keeps a 409 stale proposal refused across an issue switch round-trip and decides only on the replacement token', async () => {
+    const p9 = ticket('demo', '42', { proposal: proposalOf('p9', '旧提案正文') })
+    const p10 = ticket('demo', '42', { proposal: proposalOf('p10', '替换后的提案正文') })
+    const d43 = ticket('demo', '43', { proposal: proposalOf('p43', '43 提案正文') })
+    const s = workbench({
+      convs: [
+        makeConv({ id: 'c42', issue_id: '42' }),
+        makeConv({ id: 'c43', issue_id: '43' }),
+      ],
+      items: [p9, d43],
+      onBody: (body) => body.project === 'demo' && body.issue === '42' && body.digest === 'p9'
+        ? jsonResponse({ error: 'proposal updated' }, 409)
+        : jsonResponse({ ok: true }),
+    })
+    const user = userEvent.setup()
+    render(<Workspace />)
+    await openBody(user, /#42 demo 工单 42/, '#42 demo 工单 42')
+
+    const readsBefore = s.readsOf('demo', '42')
+    await user.click(panel().getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(s.postsOf('demo', '42')).toHaveLength(1))
+    expect(s.postsOf('demo', '42')[0]).toMatchObject({ project: 'demo', issue: '42', accept: true, digest: 'p9' })
+    await vi.waitFor(() => expect(s.readsOf('demo', '42')).toBeGreaterThan(readsBefore))
+    await vi.waitFor(() => expect(statusBox()).toHaveTextContent(/提案已更新|已失效|未提交到新提案/))
+    expect(status().queryByRole('button', { name: '已核对，允许重新决定' })).toBeNull()
+    expectDecisionsLocked(s, 'demo', '42')
+
+    // Switching away and back must not reset the refused p9 token.
+    await openBody(user, /#43 demo 工单 43/, '#43 demo 工单 43')
+    expect(panel().getByRole('button', { name: '采纳修改' })).toBeEnabled()
+    const readsBeforeReturn = s.readsOf('demo', '42')
+    await openBody(user, /#42 demo 工单 42/, '#42 demo 工单 42')
+    await vi.waitFor(() => expect(s.readsOf('demo', '42')).toBeGreaterThan(readsBeforeReturn))
+    await vi.waitFor(() => expect(statusBox()).toHaveTextContent(/提案已更新|已失效|未提交到新提案/))
+    expect(status().queryByRole('button', { name: '已核对，允许重新决定' })).toBeNull()
+    expectDecisionsLocked(s, 'demo', '42')
+
+    // Even a full reread that still returns p9 never unlocks that old token.
+    const readsBeforeP9 = s.readsOf('demo', '42')
+    await user.click(status().getByRole('button', { name: '重新读取工单' }))
+    await vi.waitFor(() => expect(s.readsOf('demo', '42')).toBeGreaterThan(readsBeforeP9))
+    expect(status().queryByRole('button', { name: '已核对，允许重新决定' })).toBeNull()
+    expectDecisionsLocked(s, 'demo', '42')
+
+    // The replacement proposal is decidable on its own token, never by auto-resend.
+    s.setItems([p10, d43])
+    s.setDiscussion(fullDiscussion(s))
+    const readsBeforeP10 = s.readsOf('demo', '42')
+    await user.click(status().getByRole('button', { name: '重新读取工单' }))
+    await vi.waitFor(() => expect(s.readsOf('demo', '42')).toBeGreaterThan(readsBeforeP10))
+    await vi.waitFor(() => expect(panelElement()).toHaveTextContent('替换后的提案正文'))
+    await vi.waitFor(() => expect(panel().getByRole('button', { name: '采纳修改' })).toBeEnabled())
+    expect(s.postsOf('demo', '42')).toHaveLength(1)
+    await user.click(panel().getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(s.postsOf('demo', '42')).toHaveLength(2))
+    const second = s.postsOf('demo', '42')[1]
+    expect(second).toMatchObject({ project: 'demo', issue: '42', accept: true, digest: 'p10' })
+    expect(second.request_id).not.toBe(s.postsOf('demo', '42')[0].request_id)
+  })
+
+  it('isolates #42 decisions between projects and restores the unresolved demo decision after switching back', async () => {
+    localStorage.setItem('cv-workbench-project', 'demo')
+    const demo42 = ticket('demo', '42', { proposal: proposalOf('pD', 'demo 提案正文') })
+    const beta42 = ticket('beta', '42', { proposal: proposalOf('pB', 'beta 提案正文') })
+    let firstDemo = true
+    const s = workbench({
+      projects: ['demo', 'beta'],
+      convs: [
+        makeConv({ id: 'cd42', project: 'demo', issue_id: '42' }),
+        makeConv({ id: 'cb42', project: 'beta', issue_id: '42' }),
+      ],
+      items: [demo42, beta42],
+      onBody: (body) => {
+        if (body.project === 'demo' && body.issue === '42' && firstDemo) {
+          firstDemo = false
+          throw new TypeError('Failed to fetch')
+        }
+        return jsonResponse({ ok: true })
+      },
+    })
+    const user = userEvent.setup()
+    render(<Workspace />)
+    expect(await screen.findByLabelText('选择项目')).toHaveValue('demo')
+    await openBody(user, /#42 demo 工单 42/, '#42 demo 工单 42')
+    s.setDiscussion((project, issue) => project === 'demo' && issue === '42'
+      ? { messages: [{ at: '', role: 'lead', text: 'demo 后续详情只返回评论' }] }
+      : fullDiscussion(s)(project, issue))
+
+    const readsBefore = s.readsOf('demo', '42')
+    await user.click(panel().getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(s.postsOf('demo', '42')).toHaveLength(1))
+    const first = s.postsOf('demo', '42')[0]
+    expect(first).toMatchObject({ project: 'demo', issue: '42', accept: true, digest: 'pD' })
+    const requestId = String(first.request_id)
+    await vi.waitFor(() => expect(s.readsOf('demo', '42')).toBeGreaterThan(readsBefore))
+    expect(statusBox()).toHaveTextContent(`请求 ID ${requestId}`)
+
+    // Same issue number in beta must not inherit demo's lock or request id.
+    await user.selectOptions(await screen.findByLabelText('选择项目'), 'beta')
+    await openBody(user, /#42 beta 工单 42/, '#42 beta 工单 42')
+    expect(panel().queryByTestId('body-decision-status')).toBeNull()
+    expect(screen.queryByText(new RegExp(requestId))).not.toBeInTheDocument()
+    const betaAccept = panel().getByRole('button', { name: '采纳修改' })
+    expect(betaAccept).toBeEnabled()
+    await user.click(betaAccept)
+    await vi.waitFor(() => expect(s.postsOf('beta', '42')).toHaveLength(1))
+    expect(s.postsOf('beta', '42')[0]).toMatchObject({ project: 'beta', issue: '42', accept: true, digest: 'pB' })
+
+    // Returning to demo restores its own unresolved request under project+issue.
+    const readsBeforeReturn = s.readsOf('demo', '42')
+    await user.selectOptions(await screen.findByLabelText('选择项目'), 'demo')
+    await openBody(user, /#42 demo 工单 42/, '#42 demo 工单 42')
+    await vi.waitFor(() => expect(s.readsOf('demo', '42')).toBeGreaterThan(readsBeforeReturn))
+    expect(statusBox()).toHaveTextContent(`请求 ID ${requestId}`)
+    expect(status().getByRole('button', { name: '已核对，允许重新决定' })).toBeDisabled()
+    expectDecisionsLocked(s, 'demo', '42')
+
+    s.setDiscussion(fullDiscussion(s))
+    const readsBeforeRetry = s.readsOf('demo', '42')
+    await user.click(status().getByRole('button', { name: '重新读取工单' }))
+    await vi.waitFor(() => expect(s.readsOf('demo', '42')).toBeGreaterThan(readsBeforeRetry))
+    await vi.waitFor(() => expect(status().getByRole('button', { name: '已核对，允许重新决定' })).toBeEnabled())
+    expectDecisionsLocked(s, 'demo', '42')
+    await user.click(status().getByRole('button', { name: '已核对，允许重新决定' }))
+    await user.click(panel().getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(s.postsOf('demo', '42')).toHaveLength(2))
+    const second = s.postsOf('demo', '42')[1]
+    expect(second).toMatchObject({ project: 'demo', issue: '42', accept: true, digest: 'pD' })
     expect(second.request_id).not.toBe(requestId)
   })
 })
