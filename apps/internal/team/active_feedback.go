@@ -27,7 +27,7 @@ func (t *team) watchFeedback(ctx context.Context) *activeFeedback {
 	w := &activeFeedback{cancel: cancel, done: make(chan struct{}), seen: maps.Clone(t.seen)}
 	go func() {
 		defer close(w.done)
-		tick := time.NewTicker(commentPoll)
+		tick := time.NewTicker(t.commentPollInterval())
 		defer tick.Stop()
 		for {
 			select {
