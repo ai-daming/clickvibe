@@ -8,6 +8,7 @@ import { safePRUrl } from '../lib/url'
 import ApproveButton, { type ApprovalProps } from './ApproveButton'
 import ChatHeader from './ChatHeader'
 import ChatTimeline from './ChatTimeline'
+import { scopedChatItem } from './chatIssueState'
 import type { OpsLocateTarget } from './ops/contracts'
 
 export { devDividerApplies, devDividerIndex } from './ChatTimeline'
@@ -40,8 +41,7 @@ export default function ChatPane(props: Props) {
     const changed = selection.source !== source || !!selection.issue
     setSelection({ source, issue, revision: selection.revision + Number(changed) })
   }
-  const currentItem = item?.project === conv.project && item.issue.id === issue ? item : undefined
-  return <ConversationPane key={selection.revision} {...props} item={currentItem} />
+  return <ConversationPane key={selection.revision} {...props} item={scopedChatItem(conv, item)} />
 }
 
 const ACTION_LABELS: Record<string, string> = {
@@ -332,14 +332,12 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
     }
   }
 
-  const doAction = async (action: string, actionText?: string) => {
-    await submitAction(action, '/api/actions', {
-      action,
-      expected_status: item?.status,
-      head: item?.pr?.head,
-      ...(actionText ? { text: actionText } : {}),
-    })
-  }
+  const doAction = (action: string, actionText?: string) => submitAction(action, '/api/actions', {
+    action,
+    expected_status: item?.status,
+    head: item?.pr?.head,
+    ...(actionText ? { text: actionText } : {}),
+  })
 
   const decideBody = async (accept: boolean) => {
     if (!item?.proposal) return
@@ -352,7 +350,7 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
   return (
     <section aria-label="对话" className="flex h-full min-h-0 flex-col">
       <ChatHeader conv={conv} item={item} modelEnabled={modelEnabled} actionBusy={actionBusy || !!pendingAction} onAction={doAction} />
-      <ChatTimeline conv={conv} issueMessages={issueMessages} hideLastDraftText={draft?.isLast ?? false} {...{ item, onLocate }} />
+      <ChatTimeline conv={conv} item={item} onLocate={onLocate} issueMessages={issueMessages} hideLastDraftText={draft?.isLast ?? false} />
 
       <div className="max-h-[55dvh] shrink-0 space-y-2 overflow-y-auto border-t border-line px-4 py-3">
         {draft && (

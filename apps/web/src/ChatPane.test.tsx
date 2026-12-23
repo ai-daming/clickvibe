@@ -241,8 +241,8 @@ describe('#835 composer recipients and operation scope', () => {
     fireEvent.click(screen.getByRole('button', { name: '发送' }))
     expect(await screen.findByTestId('intent-pending')).toBeVisible()
     view.update({ ...conv, messages: [{ role: 'lead', text: '正在跑检查', at: '2026-06-21T00:00:00Z' }] })
-    fireEvent.click(screen.getByRole('button', { name: '发送' }))
-    await vi.waitFor(() => expect(screen.getByLabelText('开发对话输入框')).toHaveValue(''))
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '发送' })) })
+    expect(screen.getByLabelText('开发对话输入框')).toHaveValue('')
     expect(screen.getByText('正在跑检查')).toBeVisible()
     expect(screen.queryByText(/等待 Lead 回复/)).not.toBeInTheDocument()
   })
@@ -300,6 +300,48 @@ describe('#835 composer recipients and operation scope', () => {
     fireEvent.click(pause)
     expect(view.onRefresh).toHaveBeenCalledOnce()
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['received', 'unknown'])('submits only the partial delivery explanation when the receipt is %s', async (receipt) => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => {
+      if (receipt === 'unknown') throw new TypeError('Failed to fetch')
+      return jsonResponse({ ok: true })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const item = makeItem({ pr: { id: '7', head: 'candidate-head', branch: 'branch', base: 'dev' } })
+    const view = renderChat(makeConv({ issue_id: '42' }), item)
+    const input = screen.getByLabelText('开发对话输入框')
+    fireEvent.change(input, { target: { value: '保留聊天草稿' } })
+    const openPartial = () => {
+      fireEvent.click(screen.getByRole('button', { name: '更多操作' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: '记录部分交付' }))
+      return screen.getByLabelText('剩余事项')
+    }
+    fireEvent.change(openPartial(), { target: { value: '  留待人工复核  ' } })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '确认记录部分交付' })) })
+    expect(view.onRefresh).toHaveBeenCalledOnce()
+    const [path, init] = fetchMock.mock.calls[0]
+    expect(path).toBe('/api/actions')
+    const action = JSON.parse(String(init?.body))
+    expect(action).toMatchObject({
+      project: 'demo', issue: '42', action: 'partial', text: '留待人工复核',
+      expected_status: 'running', head: 'candidate-head', request_id: expect.any(String),
+    })
+    expect(input).toHaveValue('保留聊天草稿')
+    if (receipt === 'received') {
+      expect(screen.queryByRole('form', { name: '记录部分交付' })).not.toBeInTheDocument()
+      expect(openPartial()).toHaveValue('')
+    } else {
+      expect(screen.getByLabelText('剩余事项')).toHaveValue('  留待人工复核  ')
+      expect(screen.getByText(`请求 ID ${action.request_id}`)).toBeVisible()
+      const confirm = screen.getByRole('button', { name: '确认记录部分交付' })
+      expect(confirm).toBeDisabled()
+      fireEvent.click(confirm)
+      view.update(makeConv({ issue_id: '43' }), makeItem({ issue: { id: '43', title: '另一张工单', body: '' } }))
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      expect(openPartial()).toHaveValue('')
+    }
+    expect(fetchMock).toHaveBeenCalledOnce()
   })
 
   it('does not answer a changed hold when an attachment upload completes late', async () => {
