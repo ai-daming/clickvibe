@@ -279,11 +279,12 @@ type Job struct {
 	// receive their own assignment materials. A handoff never revives an
 	// expired approval.
 	Handoff *Handoff `json:"handoff,omitempty"`
-	// Progress is the optional development-progress block (#689): an
-	// already integrated candidate saved under a clickvibe progress ref
-	// that the next Team resumes from. Absent means the original start
-	// path applies. It carries no review or approval and never replaces
-	// Job.Head or the legacy Result checkpoint.
+	// ProgressFormat acknowledges the claim's progress capability on ordinary
+	// jobs. Empty selects the legacy contract. "v2" with nil Progress means
+	// the Server checked and found no saved progress. Queue jobs leave it empty.
+	ProgressFormat string `json:"progress_format,omitempty"`
+	// Progress is the optional saved development-progress summary. It locates
+	// the exact Git object to fetch and carries no review or approval.
 	Progress *JobProgress `json:"progress,omitempty"`
 	// Queue turns this claim into the merge queue's mechanical
 	// re-verification of one reviewed candidate: integrate the exact
