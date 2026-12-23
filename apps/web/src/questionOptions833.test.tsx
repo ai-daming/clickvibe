@@ -168,6 +168,44 @@ describe('#833 question options in issue discussion', () => {
     expect(screen.getByText(/keep\.png/)).toBeInTheDocument()
   })
 
+  it('a definite 409 clears the pending intent before the refresh completes, while an unknown outcome keeps it', async () => {
+    // Both answers land while the post-error refresh has not returned yet,
+    // so the component state itself must not conflate the two outcomes.
+    const conv = makeConv({ issue_id: '42' })
+    const item = makeItem({ status: 'running', question_id: 'q1' })
+    const writes: Record<string, unknown>[] = []
+    let calls = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string, init?: RequestInit) => {
+        expect(path).toBe('/api/actions')
+        writes.push(JSON.parse(String(init?.body)))
+        calls++
+        if (calls === 1) return new Response('{"error":"conflict"}', { status: 409, headers: { 'Content-Type': 'application/json' } })
+        return jsonResponse({ ok: true })
+      }),
+    )
+    const user = userEvent.setup()
+    const { onRefresh } = renderChat(conv, item, [lead('请选择', 'q1', ['方案 A', '方案 B'])])
+
+    await user.click(screen.getByRole('button', { name: '方案 A' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('状态冲突，请核对最新工单')
+    expect(writes).toHaveLength(1)
+    expect(onRefresh).toHaveBeenCalled()
+    // The refresh has not completed (item unchanged), yet the 409 outcome
+    // is known: no pending banner and the other option stays choosable.
+    expect(screen.queryByTestId('option-intent-pending')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('option-intent-accepted')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '方案 B' })).toBeEnabled()
+
+    await user.click(screen.getByRole('button', { name: '方案 B' }))
+    await waitFor(() => expect(writes).toHaveLength(2))
+    // The re-choice is an independent request, not a reconciliation retry.
+    expect(writes[1]).toMatchObject({ question_id: 'q1', text: '方案 B', expected_status: 'running' })
+    expect(writes[1].request_id).not.toBe(writes[0].request_id)
+    expect(await screen.findByTestId('option-intent-accepted')).toBeInTheDocument()
+  })
+
   it('question switch drops the old pending answer and gives the next question its own request', async () => {
     const conv = makeConv({ issue_id: '42' })
     const itemQ1 = makeItem({ status: 'running', question_id: 'q1' })
@@ -195,7 +233,9 @@ describe('#833 question options in issue discussion', () => {
     expect(writes).toHaveLength(1)
     expect(onRefresh).toHaveBeenCalled()
     expect(screen.queryByTestId('option-intent-accepted')).not.toBeInTheDocument()
-    expect(screen.getByTestId('option-intent-pending')).toBeInTheDocument()
+    // A definite 409 is a known rejection: no "结果未确认" pending banner,
+    // so the stale intent cannot block or leak into the next question.
+    expect(screen.queryByTestId('option-intent-pending')).not.toBeInTheDocument()
 
     rerender(
       <ChatPane

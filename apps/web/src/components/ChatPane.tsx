@@ -276,9 +276,17 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, roun
     } catch (err) {
       const conflict = conflictMessage(err)
       if (conflict) {
+        // A definite 409 means the request was rejected — the outcome is
+        // known, not unknown. Drop the pending intent immediately so the
+        // "结果未确认" banner never appears and re-choosing is not
+        // blocked while the refresh is still in flight; the conflict
+        // notice and the refresh stay.
+        setOptionIntent(null)
         setOptionError({ questionId, message: conflict })
         onRefresh()
       } else {
+        // Unknown outcome (network failure / 503): keep the same request
+        // identity so a retry reconciles the original request.
         setOptionError({ questionId, message: err instanceof Error ? err.message : '发送失败，请稍后重试' })
       }
     } finally {
