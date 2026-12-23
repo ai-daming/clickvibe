@@ -1,15 +1,5 @@
 package server
 
-// Issue #667 wave 2: the queue turn's approval inheritance and its every
-// fail-closed fallback. A synthesized candidate inherits the carried
-// original human approval across repeated baseline advances only when the
-// whole safety chain holds — trace present, trace bound to the carried
-// chain, protected-path diff (or the whole diff for a globally manual
-// project) identical to the true human origin, local checks green — and
-// any legacy record, tampered trace, protected-diff change or failed git
-// comparison falls back to a fresh human approval with a bounded redacted
-// reason in the audit.
-
 import (
 	"context"
 	"os"
@@ -236,55 +226,31 @@ func TestQueueProtectedDiffChangeRefusesInheritance(t *testing.T) {
 	tree2 := gitTest(t, pr.Path, "write-tree")
 	synthHead := gitTest(t, pr.Path, "commit-tree", tree2, "-p", other, "-m", "changed synth")
 	resetIndex(t, pr.Path)
-	originDelta, err := rawTreeDelta(ctx, pr, other, origin)
-	if err != nil {
+	d := decision{
+		Hold:     "approval",
+		Delivery: &delivery{Issue: "opaque", Policy: policy(pr), PR: p.PR{Base: other, Head: origin}},
+		Lane:     &laneSlot{Head: origin, Review: p.Review{Base: other, Head: origin}},
+	}
+	if err := recordHumanApproval(ctx, pr, &d, p.Action{Action: "approve", Project: pr.Name, Issue: "opaque", Head: origin,
+		Source: "web", Actor: "web:basic:alice", RequestID: "req-origin"}); err != nil {
 		t.Fatal(err)
 	}
-	synthDelta, err := rawTreeDelta(ctx, pr, other, synthHead)
-	if err != nil {
-		t.Fatal(err)
+	got := judgeHumanApproval(ctx, pr, &d, other, synthHead, d.Lane)
+	if !got.NeedsApproval || got.Inherited != nil || !strings.Contains(got.Reason, "与原批准范围不一致") {
+		t.Fatalf("a changed protected diff must require a fresh approval: %+v", got)
 	}
-	slot := &laneSlot{Head: origin, Review: p.Review{Base: other, Head: origin},
-		Approval: &approvalTrace{Head: origin, Base: other,
-			Source: "web", Actor: "web:basic:alice", RequestID: "req-origin"}}
-	inherited, why := queueApprovalNeed(ctx, pr, slot, other, synthHead, originDelta, synthDelta)
-	if inherited != nil || !strings.Contains(why, "受保护路径差异与原批准候选不一致") {
-		t.Fatalf("a changed protected diff must refuse the inheritance: %v %q", inherited, why)
+	got = judgeHumanApproval(ctx, pr, &d, other, origin, d.Lane)
+	if got.NeedsApproval || got.Inherited == nil || got.Inherited.Head != origin {
+		t.Fatalf("an identical protected diff must inherit: %+v", got)
 	}
-	// The identical patch inherits: the scoped entries match byte for byte.
-	inherited, why = queueApprovalNeed(ctx, pr, slot, other, origin, originDelta, originDelta)
-	if inherited == nil || inherited.Head != origin || why != "" {
-		t.Fatalf("an identical protected diff must inherit: %v %q", inherited, why)
+	got = judgeHumanApproval(ctx, pr, &d, other, other, d.Lane)
+	if got.NeedsApproval || got.Inherited != nil {
+		t.Fatalf("with no current protected changes there is no human gate or inherited approval: %+v", got)
 	}
-	// A protected change that disappeared from the synthesized diff is still
-	// a changed protected-path diff: the approved origin touched a protected
-	// path while the synthesized head touches none, so inheritance refuses
-	// and a fresh human approval is required.
-	empty, err := rawTreeDelta(ctx, pr, other, other)
-	if err != nil {
-		t.Fatal(err)
-	}
-	inherited, why = queueApprovalNeed(ctx, pr, slot, other, other, originDelta, empty)
-	if inherited != nil || !strings.Contains(why, "受保护路径差异与原批准候选不一致") {
-		t.Fatalf("a disappeared protected change must refuse the inheritance: %v %q", inherited, why)
-	}
-	// A legacy/unapproved record missing the original approval metadata also
-	// fails closed when the carried candidate was protected — it must not
-	// auto-authorize just because the synthesized diff no longer hits a
-	// protected path.
-	legacy := &laneSlot{Head: origin, Review: p.Review{Base: other}}
-	inherited, why = queueApprovalNeed(ctx, pr, legacy, other, other, originDelta, empty)
-	if inherited != nil || !strings.Contains(why, "未携带人工批准凭据") {
-		t.Fatalf("a legacy protected record must fail closed: %v %q", inherited, why)
-	}
-	// A synthesized candidate is never auto-authorized merely because no
-	// human gate covers it: even a genuinely unprotected legacy record goes
-	// to a fresh human approval per the #667 invariant (the ordinary
-	// non-synthesized auto-policy flow is unaffected).
-	unprotected := &laneSlot{Head: other, Review: p.Review{Base: other, Head: other}}
-	inherited, why = queueApprovalNeed(ctx, pr, unprotected, other, other, empty, empty)
-	if inherited != nil || !strings.Contains(why, "未携带人工批准凭据") {
-		t.Fatalf("an unprotected legacy synthesized candidate still fails closed: %v %q", inherited, why)
+	d.HumanApprovals = nil
+	got = judgeHumanApproval(ctx, pr, &d, other, origin, d.Lane)
+	if !got.NeedsApproval || got.Inherited != nil || !strings.Contains(got.Reason, "缺少可核验") {
+		t.Fatalf("a legacy protected record without approval evidence must fail closed: %+v", got)
 	}
 }
 
@@ -316,6 +282,20 @@ func TestQueueProtectedPathProjectInheritsOnIdenticalScopedDiff(t *testing.T) {
 	}
 	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: "opaque", Head: r.Head,
 		Source: "web", Actor: "web:basic:alice", RequestID: "req-scoped"}); err != nil {
+		t.Fatal(err)
+	}
+	d = readDecisionOr(t, ctx, pr, "opaque")
+	if len(d.HumanApprovals) != 1 || d.Lane == nil {
+		t.Fatalf("the path approval must be stored on the issue and park the candidate: %+v", d)
+	}
+	// The durable issue evidence, rather than the lane receipt used by
+	// whole-change approval, must govern the reloaded queue turn.
+	d.Lane.Approval = nil
+	if err := d.save(ctx, pr, "opaque"); err != nil {
+		t.Fatal(err)
+	}
+	s, err = New(root, []p.Project{pr}, map[string]p.Host{pr.Name: f}, true)
+	if err != nil {
 		t.Fatal(err)
 	}
 	vj, err := s.Claim(ctx)
@@ -395,40 +375,59 @@ func TestQueueEditedRequirementWithdrawsApprovedCandidate(t *testing.T) {
 	}
 }
 
-// A conflict or refused synthesis returns the round to the Lead for real
-// rework: the new candidate is a fresh model round with no approval
-// evidence, so it must be approved again from scratch.
-func TestQueueConflictReworkRequiresFreshApproval(t *testing.T) {
-	s, f, pr, _ := setup(t, true)
-	ctx := t.Context()
-	j, r := readyFor(t, s, "opaque", "one.txt")
-	if err := s.Finish(ctx, j.Claim, r); err != nil {
-		t.Fatal(err)
-	}
-	advance(t, f, pr, "base0", "0")
-	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: "opaque", Head: r.Head,
-		Source: "web", Actor: "web:basic:alice", RequestID: "req-conflict"}); err != nil {
-		t.Fatal(err)
-	}
-	vj, err := s.Claim(ctx)
-	if err != nil || vj.Queue == nil {
-		t.Fatal(vj, err)
-	}
-	// The synthesis conflicts: the queue job reports the failure.
-	if err := s.Finish(ctx, vj.Claim, p.Result{Status: "failed", Summary: "merge conflict"}); err != nil {
-		t.Fatal(err)
-	}
-	if f.merges != 0 {
-		t.Fatalf("a conflicted synthesis must not merge: %+v", f)
-	}
-	d := readDecisionOr(t, ctx, pr, "opaque")
-	if d.Delivery != nil || d.Lane != nil || d.Handoff == nil {
-		t.Fatalf("the conflict must return the round to the Lead: %+v", d)
-	}
-	// The reworked round needs a fresh approval: the old trace is gone with
-	// the lane, and the new round is a model candidate again.
-	if len(d.Rounds) == 0 || d.Rounds[len(d.Rounds)-1].Decision != "approve" {
-		t.Fatalf("the handoff keeps the old review for comparison only: %+v", d.Rounds)
+// Conflict rework goes through a new independent review. Only the
+// protected-path approval can survive, and only for the same protected edit.
+func TestQueueConflictReworkRejudgesHumanApproval(t *testing.T) {
+	for _, tc := range []struct {
+		name, protectedEdit   string
+		manual, needsApproval bool
+	}{
+		{name: "same protected change", protectedEdit: "approved"},
+		{name: "changed protected change", protectedEdit: "revised", needsApproval: true},
+		{name: "whole change gate", protectedEdit: "approved", manual: true, needsApproval: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, f, pr, root := setup(t, tc.manual)
+			pr.ProtectedPaths = []string{"protected.txt"}
+			s, err := New(root, []p.Project{pr}, map[string]p.Host{pr.Name: f}, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := t.Context()
+			candidateFile(t, pr, "protected.txt", "approved")
+			candidateFile(t, pr, "work.txt", "first")
+			j, r := readyFor(t, s, "opaque", "protected.txt")
+			if err := s.Finish(ctx, j.Claim, r); err != nil {
+				t.Fatal(err)
+			}
+			advance(t, f, pr, "work.txt", "parallel")
+			if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: j.Issue.ID, Head: r.Head,
+				Source: "web", Actor: "web:basic:alice", RequestID: "req-conflict"}); err != nil {
+				t.Fatal(err)
+			}
+			// The real overlap is detected before dispatch and returns the
+			// round for conflict resolution on the advanced target.
+			candidateFile(t, pr, "protected.txt", tc.protectedEdit)
+			candidateFile(t, pr, "work.txt", "resolved")
+			next, fixed := readyFor(t, s, j.Issue.ID, "protected.txt")
+			if next.Queue != nil || next.Handoff == nil || !strings.Contains(next.Handoff.Reason, "work.txt") || next.Base == j.Base || f.merges != 0 {
+				t.Fatalf("the conflict must return to the Lead with its original review: %+v", next)
+			}
+			if err := s.Finish(ctx, next.Claim, fixed); err != nil {
+				t.Fatal(err)
+			}
+			d := readDecisionOr(t, ctx, pr, j.Issue.ID)
+			if d.Delivery == nil || d.Delivery.Review.Head != fixed.Head || d.Delivery.Review.Base != next.Base || d.Delivery.Queue != nil {
+				t.Fatalf("the delivery must bind the new review and resolved candidate: %+v", d)
+			}
+			if tc.needsApproval {
+				if d.Hold != "approval" || d.Delivery.Authorized || f.merges != 0 {
+					t.Fatalf("the reworked candidate needs a fresh approval: %+v", d)
+				}
+			} else if d.Hold != "closed" || f.merges != 1 || d.Delivery.Approval == nil || d.Delivery.Approval.Head != r.Head {
+				t.Fatalf("the same protected edit must keep the original approval after conflict resolution: %+v", d)
+			}
+		})
 	}
 }
 
@@ -515,11 +514,11 @@ func TestQueueProtectedTargetBranchComparesWholeDelta667(t *testing.T) {
 	slot := &laneSlot{Head: origin, Review: p.Review{Base: base, Head: origin},
 		Approval: &approvalTrace{Head: origin, Base: base,
 			Source: "web", Actor: "web:basic:alice", RequestID: "req-branch"}}
-	inherited, why := queueApprovalNeed(ctx, pr, slot, base, synthHead, originDelta, synthDelta)
+	inherited, why := inheritWholeQueueApproval(ctx, pr, slot, synthDelta)
 	if inherited != nil || !strings.Contains(why, "人工门禁下业务改动与原批准候选不一致") {
 		t.Fatalf("a changed whole delta on a protected branch must refuse inheritance: %v %q", inherited, why)
 	}
-	inherited, why = queueApprovalNeed(ctx, pr, slot, base, origin, originDelta, originDelta)
+	inherited, why = inheritWholeQueueApproval(ctx, pr, slot, originDelta)
 	if inherited == nil || inherited.Head != origin || why != "" {
 		t.Fatalf("an identical whole delta on a protected branch must inherit: %v %q", inherited, why)
 	}
@@ -537,21 +536,21 @@ func TestQueueInvalidProtectedPatternFailsClosed667(t *testing.T) {
 	slot := &laneSlot{Head: base, Review: p.Review{Base: base, Head: base},
 		Approval: &approvalTrace{Head: base, Base: base,
 			Source: "web", Actor: "web:basic:alice", RequestID: "req-bad"}}
-	inherited, why := queueApprovalNeed(ctx, pr, slot, base, base, "", "")
-	if inherited != nil || !strings.Contains(why, "受保护路径核验失败") ||
-		!strings.Contains(why, "syntax error") {
-		t.Fatalf("a malformed protected pattern must fail closed with its cause: %v %q", inherited, why)
+	d := decision{Lane: slot}
+	got := judgeHumanApproval(ctx, pr, &d, base, base, slot)
+	if !got.NeedsApproval || got.Inherited != nil || !strings.Contains(got.Reason, "受保护路径核验失败") ||
+		!strings.Contains(got.Reason, "syntax error") {
+		t.Fatalf("a malformed protected pattern must fail closed with its cause: %+v", got)
 	}
 	if _, err := scopedTreeDelta(pr, ""); err == nil || !strings.Contains(err.Error(), "syntax error") {
 		t.Fatalf("scoped comparison must propagate a malformed pattern without paths: %v", err)
 	}
-	// The same fail-closed rule covers a malformed protected-branch pattern.
 	pr.ProtectedPaths = nil
 	pr.ProtectedBranches = []string{"[bad"}
-	inherited, why = queueApprovalNeed(ctx, pr, slot, base, base, "", "")
-	if inherited != nil || !strings.Contains(why, "受保护路径核验失败") ||
-		!strings.Contains(why, "syntax error") {
-		t.Fatalf("a malformed protected-branch pattern must fail closed with its cause: %v %q", inherited, why)
+	got = judgeHumanApproval(ctx, pr, &d, base, base, slot)
+	if !got.NeedsApproval || got.Inherited != nil || !strings.Contains(got.Reason, "审批策略核验失败") ||
+		!strings.Contains(got.Reason, "syntax error") {
+		t.Fatalf("a malformed protected-branch pattern must fail closed with its cause: %+v", got)
 	}
 }
 
@@ -578,7 +577,7 @@ func TestQueueOriginDiffFailureAfterAncestryFailsClosed667(t *testing.T) {
 	if ok, err := isAncestorSHA(ctx, pr, origin, carried); err != nil || !ok {
 		t.Fatalf("ancestry verification must succeed before the diff: %v %v", ok, err)
 	}
-	inherited, why := queueApprovalNeed(ctx, pr, slot, base, carried, "", "")
+	inherited, why := inheritWholeQueueApproval(ctx, pr, slot, "")
 	if inherited != nil || !strings.Contains(why, "原批准候选的差异不可读") {
 		t.Fatalf("a failed origin diff must fail closed: %v %q", inherited, why)
 	}
@@ -700,7 +699,7 @@ func TestQueueInheritanceAuditPersistsAcrossRestart667(t *testing.T) {
 			t.Fatalf("the inheritance audit is missing: %+v", es)
 		}
 		for _, want := range []string{r.Head, r.Review.Base, syn, vj.Base, "web", "web:basic:alice",
-			"req-audit-inherit", "受保护路径差异与原候选一致"} {
+			"req-audit-inherit", "整份业务改动与原候选一致"} {
 			if !strings.Contains(found.Text, want) {
 				t.Fatalf("the inheritance audit lost %q: %q", want, found.Text)
 			}
@@ -762,12 +761,9 @@ func TestQueueProtectedTargetBranchInheritsCleanResynthesis667(t *testing.T) {
 	}
 }
 
-// A synthesized queue candidate is never auto-authorized merely because no
-// human gate covers it: with the neither-side-gated exception removed, a
-// legacy/never-approved slot on an unprotected non-manual project parks for
-// a fresh human approval after the mechanical re-verification. The ordinary
-// non-synthesized auto-policy flow is unaffected.
-func TestQueueSynthesizedUnapprovedUnprotectedNeedsFreshApproval667(t *testing.T) {
+// Without a current human gate, queue re-verification authorizes the exact
+// synthesis without creating a human approval trace.
+func TestQueueSynthesizedUnprotectedMergesWithoutApproval(t *testing.T) {
 	s, f, pr, _ := setup(t, false)
 	j, r := parkOne(t, s, f, pr)
 	ctx := t.Context()
@@ -779,20 +775,12 @@ func TestQueueSynthesizedUnapprovedUnprotectedNeedsFreshApproval667(t *testing.T
 	if err := s.Finish(ctx, vj.Claim, verifyResult(r, syn)); err != nil {
 		t.Fatal(err)
 	}
-	// Fail closed: no auto-merge without an approval trace.
-	if f.merges != 0 || f.closes != 0 {
-		t.Fatalf("an unapproved synthesized candidate must not auto-merge: %+v", f)
+	if f.merges != 1 || f.closes != 1 || !f.issues[0].Closed {
+		t.Fatalf("the verified synthesis must merge without an approval: %+v", f)
 	}
 	d := readDecisionOr(t, ctx, pr, "opaque")
-	if d.Hold != "approval" || d.Delivery == nil || d.Delivery.Authorized || d.Delivery.PR.Head != syn || d.Delivery.Approval != nil {
-		t.Fatalf("the synthesized candidate must wait for a fresh approval: %+v %+v", d.Hold, d.Delivery)
-	}
-	// The fresh approval of the exact synthesis completes the delivery.
-	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: "opaque", Head: syn}); err != nil {
-		t.Fatal(err)
-	}
-	if f.merges != 1 || !f.issues[0].Closed {
-		t.Fatalf("the fresh approval must merge the synthesized head: %+v", f)
+	if d.Delivery == nil || !d.Delivery.Authorized || d.Delivery.Manual || d.Delivery.PR.Head != syn || d.Delivery.Approval != nil || d.Lane != nil {
+		t.Fatalf("automatic synthesis must not invent human credentials or retain its lane: %+v", d)
 	}
 }
 

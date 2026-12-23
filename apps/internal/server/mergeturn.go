@@ -612,18 +612,10 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 	if err := laneReviewBasis(&d); err != nil {
 		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, err.Error()), s.release(key, fresh, &d))
 	}
-	// Accept: bind the delivery to the exact synthesized head and re-enter
-	// the normal chain — publish, approval hold, merge. The recorded review
-	// stays the original round with its original binding; the derivation is
-	// documented in the queue trace. The protected-path/manual decision is
-	// re-judged for the synthesized head; the carried original human approval
-	// is inherited only when every #667 safety condition holds, and any
-	// doubt fails closed to a fresh approval. A fresh approval is needed
-	// exactly when no inheritance was proven. Git reads of the synthesized
-	// head run in the staged candidate repository, whose alternates hold the
-	// project objects, before the pack is promoted.
-	inherited, inheritWhy := queueApprovalNeed(ctx, candidate, slot, base, r.Head, reviewed, synthed)
-	needsApproval := inherited == nil
+	// Apply the current human gate after proving an unchanged reviewed
+	// patch on the new baseline. The staged repository can already read
+	// the synthesized head and its parents before the pack is promoted.
+	judgment := judgeHumanApproval(ctx, candidate, &d, base, r.Head, slot)
 	spec := ""
 	if d.Spec != "" && d.SpecDigest == slot.Digest {
 		spec = d.Spec
@@ -651,16 +643,10 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 		Policy: slot.Policy, Review: slot.Review,
 		PR:       p.PR{Branch: slot.Branch, Head: r.Head, Base: base},
 		Evidence: r.Evidence, Spec: spec, Summary: slot.Summary,
-		Pending: "publish", Authorized: inherited != nil, Manual: needsApproval,
+		Pending: "publish", Authorized: !judgment.NeedsApproval, Manual: judgment.NeedsApproval || judgment.Inherited != nil,
+		Approval: judgment.Inherited, ApprovalReason: judgment.Reason,
 		IssueTitle: slot.Title, IssueBody: slot.Body,
 		FeedbackDigest: slot.FeedbackDigest,
-	}
-	if inherited != nil {
-		// The inherited authorization keeps the immutable true human origin:
-		// the original trace — approved head, its baseline, its credentials —
-		// travels with the synthesized delivery, so a further baseline advance
-		// judges against the same human-approved commit, never a synthesis.
-		x.Approval = inherited
 	}
 	// The derivation names the reviewed origin the chain stands on — through
 	// earlier carried syntheses when this is a composite re-verification —
@@ -670,7 +656,7 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 		origin, originBase = slot.Queue.Origin, slot.Queue.OriginBase
 	}
 	x.Queue = &queueTrace{Origin: origin, OriginBase: originBase, Synth: r.Head, SynthBase: base}
-	if inherited != nil {
+	if inherited := judgment.Inherited; inherited != nil {
 		// The chain carries the authoritative approval provenance — the
 		// exact human-approved commit and its baseline — separately from
 		// the model-review origin, so every further inherited synthesis
@@ -679,27 +665,16 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 	}
 	d.resetQueueFailures()
 	d.Delivery = x
-	if needsApproval {
+	if judgment.NeedsApproval {
 		// The synthesized head waits for a fresh approval outside the lane:
 		// a human gate never holds the position.
 		laneClear(&d)
-	}
-	// Record the inheritance decision only after the spec preconditions
-	// passed and with the synthesized delivery bound, so the audit record
-	// carries the exact synthesized candidate and round it was judged for.
-	switch {
-	case inherited != nil:
-		s.auditDelivery(pr, fresh, &d, "queue", attemptNoted, "沿用原人工批准：原批准候选 "+inherited.Head+
-			"（基线 "+inherited.Base+"）→ 队列合成候选 "+r.Head+"（基线 "+base+
-			"）；受保护路径差异与原候选一致，免二次审批；审批凭据 渠道 "+inherited.Source+
-			"，操作者 "+inherited.Actor+"，请求 "+inherited.RequestID+"。")
-	case inheritWhy != "":
-		s.auditDelivery(pr, fresh, &d, "queue", attemptNoted, "不沿用原批准，需重新人工审批："+inheritWhy)
 	}
 	slot.Stage, slot.Claim = lanePublish, ""
 	if err := d.save(ctx, pr, i.ID); err != nil {
 		return err
 	}
+	s.auditApprovalJudgment(pr, fresh, &d, "queue", judgment)
 	defer s.release(key, fresh, &d)
 	// The same idempotent publish path the fresh delivery uses: its
 	// pre-write waits, its receipt reads and its base-drift parking are

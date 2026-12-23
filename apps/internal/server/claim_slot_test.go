@@ -195,13 +195,9 @@ func TestQueuePollFullRunner(t *testing.T) {
 		t.Fatal("saturated runner did not handle the queue job")
 	}
 	d := readDecisionOr(t, t.Context(), pr, j.Issue.ID)
-	if d.Hold != "approval" || d.Delivery == nil || d.Delivery.Authorized || d.Delivery.PR.Head != syn {
-		t.Fatalf("the synthesized candidate must wait for approval: hold=%s delivery=%+v", d.Hold, d.Delivery)
+	if d.Hold != "closed" || d.Delivery == nil || !d.Delivery.Authorized || d.Delivery.PR.Head != syn || d.Delivery.Approval != nil {
+		t.Fatalf("the synthesized candidate must close without human credentials: %+v", d)
 	}
-	if f.merges != 0 || f.closes != 0 || f.issues[0].Closed || f.issues[1].Closed || len(s.active) != 0 {
-		t.Fatalf("unapproved synthesis must hold without merging: merges=%d closes=%d leases=%d", f.merges, f.closes, len(s.active))
-	}
-	approveSynth(t, s, pr, j.Issue.ID, syn)
 	if f.merges != 1 || f.closes != 1 || !f.issues[0].Closed || f.issues[1].Closed || len(s.active) != 0 {
 		t.Fatalf("merges=%d closes=%d leases=%d", f.merges, f.closes, len(s.active))
 	}

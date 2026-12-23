@@ -92,11 +92,9 @@ type laneSlot struct {
 	// Queue is the derivation chain the carried candidate stands on when
 	// it is itself a synthesis of the recorded review.
 	Queue *queueTrace `json:"queue,omitempty"`
-	// Approval is the original candidate's human-approval evidence, carried
-	// from the delivery when it parked authorized: the approved head, its
-	// baseline and the approval credentials. It is a fact for the queue
-	// turn to judge, never an authorization by itself; a nil trace on a
-	// legacy or unauthorized record means no approval to inherit.
+	// Approval carries the original trace for whole-change approval on a
+	// pure synthesis. Protected-path approval evidence lives on the issue
+	// decision and survives withdrawal, rework and re-entry into the lane.
 	Approval *approvalTrace `json:"approval,omitempty"`
 	// The exact issue version the review judged, kept so a lane return can
 	// hand the round's facts to the next Lead.
@@ -484,10 +482,9 @@ func (s *Server) parkDeliveryLocked(ctx context.Context, pr p.Project, i p.Issue
 }
 
 // queueWithdraw returns a lane candidate to the Lead with its round facts
-// kept in the handoff, releases the position and lets the next claim
-// re-integrate through a real team round. A queue return never reuses the
-// expired approval, and the spent wait goes with it: a deterministic
-// return must be visible as what it is, never masked as an automatic wait.
+// kept in the handoff and releases the position and its wait. The next
+// team round can still judge the issue-specific protected-path approvals
+// against its own verified candidate.
 func (s *Server) queueWithdraw(ctx context.Context, pr p.Project, i p.Issue, d *decision, reason string) error {
 	laneHandoff(d, reason)
 	d.Delivery = nil
@@ -588,7 +585,7 @@ func rawTreeDelta(ctx context.Context, pr p.Project, from, to string) (string, e
 	out, err := git(ctx, pr.Path, nil, "diff", "--no-renames", "--raw", "-z", "--no-abbrev",
 		"--no-ext-diff", "--no-relative", "--ignore-submodules=none", "-O"+os.DevNull, from, to, "--")
 	if err != nil {
-		return "", fmt.Errorf("merge queue: %w", err)
+		return "", fmt.Errorf("compare candidate tree: %w", err)
 	}
 	return out, nil
 }

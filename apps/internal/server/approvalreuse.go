@@ -90,7 +90,7 @@ func judgeHumanApproval(ctx context.Context, pr p.Project, d *decision, base, he
 			return approvalRequired("整份业务改动核验失败：" + Safe(err))
 		}
 		// The caller has proved the reviewed and synthesized deltas equal.
-		inherited, why := queueApprovalNeed(ctx, pr, queue, base, head, delta, delta)
+		inherited, why := inheritWholeQueueApproval(ctx, pr, queue, delta)
 		if inherited == nil {
 			return approvalRequired(why)
 		}

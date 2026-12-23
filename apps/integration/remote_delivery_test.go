@@ -171,6 +171,7 @@ func TestRemoteRunnerExpiredLease(t *testing.T) {
 
 func TestRemoteRunnerQueueVerify(t *testing.T) {
 	pr := queueRepo(t, [][]string{{"sh", "-c", "test -f first.txt && test -f second.txt"}}, false)
+	pr.ProtectedPaths = []string{"second.txt"}
 	f := newRemoteFixture(t, pr, nil)
 	a, b := f.runner("mac"), f.runner("ubuntu")
 	first := f.issue("queue head", "add the first file")
@@ -183,7 +184,7 @@ func TestRemoteRunnerQueueVerify(t *testing.T) {
 		return waitRemoteResume(ctx, tailWake)
 	})
 	// Release the upstream candidate first, while B still holds its original
-	// baseline. B's approval remains bound to that baseline.
+	// baseline. B will need approval for its protected change.
 	close(headWake)
 	if err := f.finished(headDone); err != nil {
 		t.Fatal(err)
@@ -248,16 +249,17 @@ func TestRemoteRunnerQueueVerify(t *testing.T) {
 	default:
 		t.Fatal("idle Runner did not upload an incremental bundle")
 	}
-	// A queue synthesis never auto-merges on its own: the unapproved park
-	// carries no approval evidence, so the verified, unprotected synthesis
-	// fails closed to a fresh human approval (#667) waiting on the exact
-	// synthesized head, with the bounded refusal recorded in the audit.
+	// The protected follower parked before any human approval. Its fresh
+	// synthesis still needs a decision bound to the exact staged head.
 	if got := git(t, f.project.Path, "rev-parse", "main"); got != head.result.Head {
 		t.Fatalf("the unapproved synthesis must not merge: main=%s", got)
 	}
 	it, err = f.desk.Item(f.ctx, f.project.Name, second.ID)
 	if err != nil || it.Status != "approval" || it.PR.Merged || it.PR.Head == tail.result.Head {
 		t.Fatalf("the unapproved synthesis must wait for a fresh approval: %+v %v", it, err)
+	}
+	if !strings.Contains(it.Detail, "缺少可核验的原人工批准凭据") {
+		t.Fatalf("the approval hold must explain why a human decision is required: %+v", it)
 	}
 	synth := it.PR.Head
 	decision, ok := queueDecision(t, f.project, tail.result.Head)
@@ -272,7 +274,7 @@ func TestRemoteRunnerQueueVerify(t *testing.T) {
 		t.Fatal(e)
 	}
 	for _, ev := range es {
-		if strings.Contains(ev.Text, "不沿用原批准") && strings.Contains(ev.Text, "未携带人工批准凭据") {
+		if strings.Contains(ev.Text, "不沿用原批准") && strings.Contains(ev.Text, "缺少可核验的原人工批准凭据") {
 			refused = true
 		}
 	}
@@ -308,7 +310,8 @@ func TestRemoteRunnerQueueVerify(t *testing.T) {
 // with no second human approval. The audit names the origin candidate, the
 // synthesized commit and the inherited credentials.
 func TestRemoteRunnerQueueVerifyInheritsApproval(t *testing.T) {
-	pr := queueRepo(t, [][]string{{"sh", "-c", "test -f first.txt && test -f second.txt"}}, true)
+	pr := queueRepo(t, [][]string{{"sh", "-c", "test -f first.txt && test -f second.txt"}}, false)
+	pr.ProtectedPaths = []string{"first.txt", "second.txt"}
 	f := newRemoteFixture(t, pr, nil)
 	a, b := f.runner("mac"), f.runner("ubuntu")
 	first := f.issue("inherit head", "add the first file")
@@ -320,7 +323,7 @@ func TestRemoteRunnerQueueVerifyInheritsApproval(t *testing.T) {
 	tail, tailDone := startRemoteCandidate(f, b, "second.txt", "second", func(ctx context.Context, _ p.Sink) error {
 		return waitRemoteResume(ctx, tailWake)
 	})
-	// Both candidates reach the manual approval hold on the unchanged
+	// Both candidates reach the protected-path approval hold on the unchanged
 	// baseline before any merge moves the target.
 	close(headWake)
 	if err := f.finished(headDone); err != nil {

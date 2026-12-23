@@ -1,13 +1,5 @@
 package server
 
-// The merge queue's approval inheritance (#667): a queue-synthesized
-// candidate inherits the carried original human approval only under the
-// full safety conditions, and every doubt — a missing trace, an unprovable
-// binding, invalid channel credentials, a changed protected-path diff
-// (including a protected change that disappeared), a failed or unreadable
-// comparison — fails closed to a fresh approval. The refusal reason is
-// bounded and redacted so the audit keeps a queryable why.
-
 import (
 	"context"
 	"encoding/hex"
@@ -17,42 +9,14 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// queueApprovalNeed judges whether the synthesized queue candidate
-// inherits the carried original human approval. Inheritance requires
-// every #667 condition: the slot carries an approval trace with
-// credentials matching the channel contract that issued it; the trace
-// binds a commit the carried candidate actually stands on and the exact
-// baseline the human approved it against — the immutable model-review
-// binding itself, the carried queue origin, the immediately preceding
-// synthesis, or the authoritative approval binding the chain carries —
-// and the approval-gate diff the human approved — measured from the
-// trace's own base and head, the immutable true human origin — equals
-// the synthesized candidate's diff on the current baseline, either over
-// the whole tree for a globally manual project or a protected target
-// branch (a branch-wide gate), or scoped to the protected paths for a
-// protected-path gate. A change that disappears from the protected paths
-// is still a changed diff and fails closed. The pure mechanical
-// synthesis, the unchanged requirement, policy and feedback, and the
-// local checks on the new baseline are proven by the queue turn's own
-// checks before this runs. A legacy or never-approved slot with no trace
-// fails closed to a fresh human approval; per the #667 invariant a
-// synthesized candidate is never auto-authorized merely because no human
-// gate covers it. The slot's recorded review is read, never written: the
-// immutable model-review binding survives every inheritance. The
-// returned why is empty when inheritance holds; otherwise it is a
-// bounded, redacted refusal reason.
-func queueApprovalNeed(ctx context.Context, pr p.Project, slot *laneSlot, base, head, reviewedDelta, synthedDelta string) (inherited *approvalTrace, why string) {
-	_, branchWide, err := approvalRequirement(ctx, pr, base, head)
-	if err != nil {
-		// The protected-path read failed: no proof, no inheritance —
-		// fail closed to a fresh approval, keeping the bounded cause.
-		return nil, "受保护路径核验失败，安全降级为人工审批：" + Safe(err)
-	}
+// inheritWholeQueueApproval checks the original approval for a globally
+// manual project or a protected target branch. The caller has already
+// proved a pure synthesis of the reviewed change on the current baseline.
+// The trace must still bind the carried chain, and its whole business
+// change must match the synthesized change exactly.
+func inheritWholeQueueApproval(ctx context.Context, pr p.Project, slot *laneSlot, synthedDelta string) (*approvalTrace, string) {
 	t := slot.Approval
 	if t == nil {
-		// A legacy record or an unapproved park carries no approval
-		// evidence and nothing to inherit: per the #667 invariant it
-		// goes to a fresh human approval, never an auto-authorization.
 		return nil, "原候选未携带人工批准凭据（旧记录或未批准），按未批准处理"
 	}
 	if !validApprovalTraceCredentials(t) {
@@ -77,30 +41,8 @@ func queueApprovalNeed(ctx context.Context, pr p.Project, slot *laneSlot, base, 
 	if err != nil {
 		return nil, "原批准候选的差异不可读，安全降级为人工审批：" + Safe(err)
 	}
-	if pr.Manual || branchWide {
-		// A globally manual project or a protected target branch is a
-		// branch-wide gate: the whole business change must be exactly the
-		// approved one, no new work beyond the pure baseline merge.
-		if synthedDelta != originDelta {
-			return nil, "人工门禁下业务改动与原批准候选不一致，需重新人工审批"
-		}
-	} else {
-		// Scoped proof: only the protected-path entries must match, byte
-		// for byte, between the approved origin and the synthesized head.
-		// Disappearance of an originally protected change leaves the
-		// synthesized scoped delta empty and still differs from the approved
-		// origin, so it fails closed to a fresh approval too.
-		synthedScoped, err := scopedTreeDelta(pr, synthedDelta)
-		if err != nil {
-			return nil, "受保护路径差异比对失败，安全降级为人工审批：" + Safe(err)
-		}
-		originScoped, err := scopedTreeDelta(pr, originDelta)
-		if err != nil {
-			return nil, "受保护路径差异比对失败，安全降级为人工审批：" + Safe(err)
-		}
-		if synthedScoped != originScoped {
-			return nil, "受保护路径差异与原批准候选不一致，需重新人工审批"
-		}
+	if synthedDelta != originDelta {
+		return nil, "人工门禁下业务改动与原批准候选不一致，需重新人工审批"
 	}
 	return t, ""
 }

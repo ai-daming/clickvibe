@@ -9,8 +9,6 @@ package server
 // assertion below is deterministic in outcome.
 
 import (
-	"context"
-	"strings"
 	"testing"
 	"time"
 
@@ -194,65 +192,32 @@ func TestConcurrentLaneEntryDistinctSequencesOrderedMerge(t *testing.T) {
 		real := s.now
 		s.now = func() time.Time { return real().Add(d) }
 	}
-	// The head candidate re-verifies mechanically. With the neither-side
-	// auto-merge exception removed (#667), the unapproved synthesis fails
-	// closed to a fresh human approval instead of merging.
+	// The lane head re-verifies and merges before the next candidate.
 	bump(2 * time.Minute)
 	j, err := s.Claim(ctx)
 	if err != nil || j.Claim == "" || j.Issue.ID != headID {
 		t.Fatalf("the lower sequence must be the dispatch head: %+v %v", j, err)
 	}
+	baseAtDispatch := j.Base
 	syn := fifoSynth(t, pr.Path, j.Base, j.Head, j.Branch)
 	if err := s.Finish(ctx, j.Claim, p.Result{Status: "ready", Head: syn,
 		Review: headResult.Review, Summary: "re-verified", Evidence: "checks passed"}); err != nil {
 		t.Fatalf("the head candidate must re-verify: %v", err)
 	}
-	headHeld(t, s, ctx, pr, headID, syn)
-	// The other candidate follows in order, through the same fresh human
-	// approval gate on its own synthesized head.
-	bump(2 * time.Minute)
-	j, err = s.Claim(ctx)
-	if err != nil || j.Claim == "" || j.Issue.ID != otherID {
-		t.Fatalf("the other candidate must re-verify next: %+v %v", j, err)
-	}
-	synA := fifoSynth(t, pr.Path, j.Base, j.Head, j.Branch)
-	if err := s.Finish(ctx, j.Claim, p.Result{Status: "ready", Head: synA,
-		Review: otherResult.Review, Summary: "re-verified", Evidence: "checks passed"}); err != nil {
-		t.Fatalf("the second candidate must re-verify: %v", err)
-	}
-	headHeld(t, s, ctx, pr, otherID, synA)
-	if len(h.mergeLog) != 0 {
-		t.Fatalf("nothing may merge before the human approves: %+v", h.mergeLog)
-	}
-	if h.mergeOverlap != 0 {
-		t.Fatalf("merges overlapped: %d observations", h.mergeOverlap)
-	}
-	// Both rests released their positions, so the lane is empty: the
-	// approvals land through the real Act entry and the synthesized heads
-	// merge one at a time in sequence order.
-	approveSynth(t, s, pr, headID, syn)
 	if len(h.mergeLog) != 1 || h.mergeLog[0].Head != syn || h.mergeLog[0].Branch != headBranch {
 		t.Fatalf("the lower sequence must merge first: %+v", h.mergeLog)
 	}
-	if h.mergeOverlap != 0 {
-		t.Fatalf("merges overlapped: %d observations", h.mergeOverlap)
-	}
-	approveSynth(t, s, pr, otherID, synA)
-	// The first merge advanced the baseline, so this approval re-parks the
-	// higher sequence for one more mechanical synthesis on the new
-	// baseline; the recorded approval is then inherited (#667) and the
-	// re-synthesized head merges second without another human click.
 	bump(2 * time.Minute)
 	j, err = s.Claim(ctx)
-	if err != nil || j.Claim == "" || j.Issue.ID != otherID {
-		t.Fatalf("the other candidate must re-synthesize on the moved baseline: %+v %v", j, err)
+	if err != nil || j.Claim == "" || j.Issue.ID != otherID || j.Base == baseAtDispatch {
+		t.Fatalf("the other candidate must re-verify on the moved baseline: %+v %v", j, err)
 	}
 	syn2 := fifoSynth(t, pr.Path, j.Base, j.Head, j.Branch)
 	if err := s.Finish(ctx, j.Claim, p.Result{Status: "ready", Head: syn2,
 		Review: otherResult.Review, Summary: "re-verified", Evidence: "checks passed"}); err != nil {
 		t.Fatalf("the second candidate must re-verify on the new baseline: %v", err)
 	}
-	if len(h.mergeLog) != 2 || h.mergeLog[1].Head != syn2 {
+	if len(h.mergeLog) != 2 || h.mergeLog[1].Head != syn2 || h.mergeLog[1].Branch != branch(otherID) {
 		t.Fatalf("the higher sequence must merge second: %+v", h.mergeLog)
 	}
 	if h.mergeOverlap != 0 {
@@ -260,33 +225,6 @@ func TestConcurrentLaneEntryDistinctSequencesOrderedMerge(t *testing.T) {
 	}
 	if !h.issues[0].Closed || !h.issues[1].Closed {
 		t.Fatal("both delivered issues must close")
-	}
-}
-
-// headHeld pins the fail-closed hold of one unapproved synthesized queue
-// candidate (#667): the decision rests at a fresh approval bound to the
-// exact synthesized head, the lane position is released, and the refusal
-// to inherit any approval is audited.
-func headHeld(t *testing.T, s *Server, ctx context.Context, pr p.Project, issue, syn string) {
-	t.Helper()
-	d := readDecisionOr(t, ctx, pr, issue)
-	if d.Hold != "approval" || d.Delivery == nil || d.Delivery.Authorized || d.Delivery.PR.Head != syn {
-		t.Fatalf("the unapproved synthesis of %s must hold at approval: hold=%s delivery=%+v", issue, d.Hold, d.Delivery)
-	}
-	lane, err := s.laneScan(ctx, pr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range lane {
-		if e.id == issue {
-			t.Fatalf("the approval hold of %s must release its lane position: %+v", issue, lane)
-		}
-	}
-	es := deliveryAuditEvents(t, s, pr, issue)
-	ref := findAudit(es, "queue/noted")
-	if ref == nil || ref.Audit == nil || ref.Audit.Outcome != "noted" ||
-		!(strings.Contains(ref.Text, "不沿用原批准") || strings.Contains(ref.Audit.Reason, "不沿用原批准")) {
-		t.Fatalf("the unapproved synthesis of %s must audit why no approval is inherited: %+v", issue, ref)
 	}
 }
 
