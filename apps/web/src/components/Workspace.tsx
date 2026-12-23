@@ -591,12 +591,24 @@ function ProjectDesk({
         ? discussionItem
         : undefined))
     : undefined
-  const teamScope =
-    teamDialog && !dialogOnSelectedIssue
-      ? { project: teamDialog.project, issue: teamDialog.issue, item: dialogItem }
-      : selectedTeamProject && selectedTeamIssue
-        ? { project: selectedTeamProject, issue: selectedTeamIssue, item: selectedTurn }
-        : { project: '', issue: '' }
+  // Only an actually visible rail (desktop unfolded, or the opened narrow
+  // drawer) or an open team dialog may trigger the team read. A hidden desk,
+  // inactive workspace, collapsed wide rail and closed narrow drawer all pass
+  // an empty scope so no background read keeps running for unseen content.
+  const railVisible =
+    active &&
+    (page === 'desk' || !!focusIssue) &&
+    !!selectedTeamProject &&
+    !!selectedTeamIssue &&
+    (wideDetails ? !railHidden : details)
+  const activeDialog = active ? teamDialog : null
+  const teamScope = activeDialog
+    ? dialogOnSelectedIssue
+      ? { project: selectedTeamProject, issue: selectedTeamIssue, item: selectedTurn }
+      : { project: activeDialog.project, issue: activeDialog.issue, item: dialogItem }
+    : railVisible
+      ? { project: selectedTeamProject, issue: selectedTeamIssue, item: selectedTurn }
+      : { project: '', issue: '' }
   const team = useTeamDetail(teamScope)
   const teamForRail: CanvasTeamProps | undefined =
     selectedTeamProject && selectedTeamIssue
@@ -886,7 +898,7 @@ function ProjectDesk({
           )}
         </div>
       </main>
-      {teamDialog && (
+      {teamDialog && active && (
         <TeamDialog
           project={teamDialog.project}
           issue={teamDialog.issue}

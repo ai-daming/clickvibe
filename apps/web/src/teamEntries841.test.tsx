@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
 import Workspace from './components/Workspace'
@@ -114,6 +114,26 @@ function fetchFor(items: Item[], conversations = [] as ReturnType<typeof makeCon
   })
 }
 
+function stubWide() {
+  vi.stubGlobal(
+    'matchMedia',
+    vi.fn((query: string) => ({
+      matches: query.includes('min-width: 1140px'),
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })),
+  )
+}
+
+function lastScope() {
+  return mocks.hookCalls[mocks.hookCalls.length - 1]
+}
+
 const item42 = makeItem({
   project: 'demo',
   issue: { id: '42', title: '共享读取工单', body: '' },
@@ -153,6 +173,7 @@ afterEach(() => {
 
 describe('#841 entry wiring: right rail and shared dialog', () => {
   it('passes the same hook read to TeamRail and TeamDialog and opens member detail directly', async () => {
+    stubWide()
     vi.stubGlobal('fetch', fetchFor([item42]))
     const user = userEvent.setup()
     render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
@@ -161,6 +182,9 @@ describe('#841 entry wiring: right rail and shared dialog', () => {
     expect(rail).toHaveAttribute('data-project', 'demo')
     expect(rail).toHaveAttribute('data-issue', '42')
     expect(rail).toHaveAttribute('data-runner', 'runner-42')
+    await waitFor(() =>
+      expect([...mocks.hookCalls].reverse().find((call) => call.project === 'demo' && call.issue === '42')).toBeTruthy(),
+    )
     const selectedCall = [...mocks.hookCalls].reverse().find((call) => call.project === 'demo' && call.issue === '42')
     expect(selectedCall?.item?.issue.id).toBe('42')
 
@@ -190,6 +214,7 @@ describe('#841 entry wiring: right rail and shared dialog', () => {
   })
 
   it('forwards loading, error and retry to both surfaces', async () => {
+    stubWide()
     mocks.result = {
       data: teamData('demo', '42', 'runner-42'),
       loading: true,
@@ -208,6 +233,7 @@ describe('#841 entry wiring: right rail and shared dialog', () => {
   })
 
   it('clears the team dialog and re-targets the read on issue and project switches', async () => {
+    stubWide()
     const conv42 = makeConv({ id: 'c42', project: 'demo', issue_id: '42' })
     const conv43 = makeConv({ id: 'c43', project: 'demo', issue_id: '43' })
     const convBeta = makeConv({ id: 'cbeta', project: 'beta', issue_id: '42' })
@@ -246,6 +272,7 @@ describe('#841 entry wiring: right rail and shared dialog', () => {
   })
 
   it('hands dialog locates and cross-project issue opens to the shell and closes the dialog', async () => {
+    stubWide()
     const onOpenIssue = vi.fn()
     vi.stubGlobal('fetch', fetchFor([item42]))
     const user = userEvent.setup()
@@ -289,8 +316,11 @@ describe('#841 entry wiring: narrow details drawer stays behind the team dialog'
     const user = userEvent.setup()
     render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     await screen.findByLabelText('开发对话输入框')
+    // The narrow rail is closed: no background team read yet.
+    expect(mocks.hookCalls.every((call) => !call.project && !call.issue)).toBe(true)
     const toggle = screen.getByRole('button', { name: '进展与详情面板' })
     await user.click(toggle)
+    await waitFor(() => expect(lastScope()).toMatchObject({ project: 'demo', issue: '42' }))
     const drawer = screen.getByRole('dialog', { name: '进展与详情' })
     const rail = await within(drawer).findByTestId('team-rail')
     await user.click(within(rail).getByRole('button', { name: '成员W1' }))
@@ -308,6 +338,43 @@ describe('#841 entry wiring: narrow details drawer stays behind the team dialog'
     fireEvent.keyDown(document, { key: 'Escape' })
     expect(screen.queryByRole('dialog', { name: '进展与详情' })).toBeNull()
     expect(toggle).toHaveFocus()
+    await waitFor(() => expect(lastScope()).toEqual({ project: '', issue: '' }))
+  })
+})
+
+describe('#841 entry wiring: read runs only while the rail or dialog is actually shown', () => {
+  it('keeps the read idle while inactive', async () => {
+    vi.stubGlobal('fetch', fetchFor([item42]))
+    render(<Workspace active={false} focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
+    await waitFor(() => expect(mocks.hookCalls.length).toBeGreaterThan(0))
+    expect(mocks.hookCalls.every((call) => !call.project && !call.issue)).toBe(true)
+  })
+
+  it('stops for a collapsed wide rail or a non-desk page and resumes for a list dialog', async () => {
+    stubWide()
+    const conv42 = makeConv({ id: 'c42', project: 'demo', issue_id: '42' })
+    vi.stubGlobal('fetch', fetchFor([item42], [conv42]))
+    const user = userEvent.setup()
+    render(<Workspace />)
+    await user.click(await screen.findByRole('button', { name: /#42 共享读取工单/ }))
+    await waitFor(() => expect(lastScope()).toMatchObject({ project: 'demo', issue: '42' }))
+
+    const toggle = screen.getByRole('button', { name: '进展与详情面板' })
+    await user.click(toggle)
+    await waitFor(() => expect(lastScope()).toEqual({ project: '', issue: '' }))
+
+    await user.click(toggle)
+    await waitFor(() => expect(lastScope()).toMatchObject({ project: 'demo', issue: '42' }))
+
+    await user.click(screen.getByRole('button', { name: /工单列表/ }))
+    await waitFor(() => expect(lastScope()).toEqual({ project: '', issue: '' }))
+
+    const card = await screen.findByTestId('ops-item-demo-42')
+    await user.click(within(card).getByTestId('open-team'))
+    await waitFor(() => expect(lastScope()).toMatchObject({ project: 'demo', issue: '42' }))
+    const dialog = await screen.findByRole('dialog', { name: '团队详情' })
+    await user.click(within(dialog).getByRole('button', { name: '关闭团队' }))
+    await waitFor(() => expect(lastScope()).toEqual({ project: '', issue: '' }))
   })
 })
 
