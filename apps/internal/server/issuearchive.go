@@ -123,15 +123,31 @@ func (s *Server) clearIssueEnd(project, issue string) {
 
 // readIssueEnd reads the mark; a corrupt one means "no end known".
 func (s *Server) readIssueEnd(project, issue string) (endMark, bool) {
+	m, ok, _ := s.readIssueEndTrust(project, issue)
+	return m, ok
+}
+
+// readIssueEndTrust reads the mark and separates a genuinely absent one
+// (no file) from one that exists but cannot be trusted — a read error, a
+// corrupt document or a foreign identity. An untrusted read reports the
+// cause instead of collapsing into absent, so a caller that would stamp
+// or reclaim never acts on a mark it failed to read.
+func (s *Server) readIssueEndTrust(project, issue string) (endMark, bool, error) {
 	b, err := os.ReadFile(s.endmarkPath(project, issue))
 	if err != nil {
-		return endMark{}, false
+		if os.IsNotExist(err) {
+			return endMark{}, false, nil
+		}
+		return endMark{}, false, fmt.Errorf("read end mark: %s", Safe(err))
 	}
 	var m endMark
-	if err = json.Unmarshal(b, &m); err != nil || m.Project != project || m.Issue != issue {
-		return endMark{}, false
+	if err = json.Unmarshal(b, &m); err != nil {
+		return endMark{}, false, fmt.Errorf("decode end mark: %s", Safe(err))
 	}
-	return m, true
+	if m.Project != project || m.Issue != issue {
+		return endMark{}, false, fmt.Errorf("end mark identity %s#%s does not match %s#%s", m.Project, m.Issue, project, issue)
+	}
+	return m, true, nil
 }
 
 // archivedAuthored carries exactly the fields sameTeamEvent judges, in a
@@ -517,19 +533,21 @@ func (s *Server) compactPhase(pr p.Project, d decision, m endMark, a *issueArchi
 	return nil
 }
 
-// archiveIssue runs the phases for one ended issue. No external host or
-// Git read ever holds the archive-wide lock or a project lock: the
-// decision and the disk mark are read and re-verified under a TryLock (a
-// busy project is simply skipped this round), the bounded host read runs
-// with no lock at all, and the decision and mark are re-checked once
-// more after it before anything is reclaimed. A failed Git read of the
-// decision keeps the mark — only a record that really reads as active,
-// pending, waiting, holding, partially delivered or unmerged withdraws
-// it. A legacy mark without a time is confirmed once, stamped with the
-// trusted now and returns on the spot; the clock never derives from an
-// mtime. An issue archived with no online increments that is not yet due
-// for compaction, or already summarized for its cycle with no increments,
-// skips the expensive host confirmation entirely.
+// archiveIssue runs the phases for one ended issue. The whole round is
+// coordinated by the shared terminal gate (confirmIssueTerminal): the
+// cycle, decision and lease are validated under the issue's keyed
+// authority, the bounded host read runs with no lock at all, and the
+// same facts are re-validated under that authority before anything is
+// reclaimed — a stale result can never clear, stamp or reclaim against
+// a newer cycle, decision or claim. A failed Git read of the decision
+// keeps the mark — only a record that really reads as active, pending,
+// waiting, holding, partially delivered or unmerged withdraws it. A
+// legacy mark without a time is confirmed once by the gate — decision
+// and host both — stamped with the trusted now under the issue
+// authority and returns on the spot; the clock never derives from an
+// mtime. An issue archived with no online increments that is not yet
+// due for compaction, or already summarized for its cycle, skips the
+// expensive host confirmation entirely.
 func (s *Server) archiveIssue(ctx context.Context, m endMark) {
 	pr, hosted := s.projects[m.Project]
 	if !hosted {
@@ -539,62 +557,21 @@ func (s *Server) archiveIssue(ctx context.Context, m endMark) {
 		s.issueArchNote("prepare "+m.Project+"#"+m.Issue, err)
 		return
 	}
-	// A lease on this issue means it is active again, whatever the mark
-	// says.
-	s.leases.Lock()
-	for _, l := range s.active {
-		if l.Job.Project.Name == m.Project && l.Job.Issue.ID == m.Issue {
-			s.leases.Unlock()
-			return
-		}
-	}
-	s.leases.Unlock()
-
-	unlock := s.pl(m.Project)
-	if !unlock.TryLock() {
-		// Busy project: this round skips it; the next sweep re-reads.
-		return
-	}
 	if m.EndedAt.IsZero() {
-		// Legacy mark without a time: the first trusted confirmation —
-		// the decision really closed and merged — stamps it and returns;
-		// the full online window starts from the stamp.
-		d, err := readDecision(ctx, pr, m.Issue)
-		if err == nil && terminalDecision(d) {
-			cur, ok := s.readIssueEnd(m.Project, m.Issue)
-			if ok && cur.EndedAt.IsZero() {
-				s.markIssueEnd(m.Project, m.Issue, s.now().UTC())
-			}
+		// Legacy mark without a time: the gate's unbound check confirms
+		// the decision really closed and merged and the host still
+		// reports closed, then stamps the first trusted time under the
+		// issue authority; the full online window starts from the stamp.
+		// Any other verdict keeps the record for the next round.
+		res := s.confirmIssueTerminal(ctx, m.Project, m.Issue, m, terminalGateOpts{Stamp: true})
+		if res.Err != nil {
+			s.issueArchNote("legacy "+m.Project+"#"+m.Issue, res.Err)
 		}
-		unlock.Unlock()
 		return
 	}
 	due := !s.now().Before(m.EndedAt.Add(issueOnlineWindow))
 	compactDue := !s.now().Before(m.EndedAt.Add(issueOnlineWindow + issueArchiveKeep))
 	if !due {
-		unlock.Unlock()
-		return
-	}
-	// The mark is re-read from the same disk path under the project lock
-	// and must still match what the sweep saw, or the round stops.
-	cur, ok := s.readIssueEnd(m.Project, m.Issue)
-	if !ok || !cur.EndedAt.Equal(m.EndedAt) {
-		unlock.Unlock()
-		return
-	}
-	// The decision is the authority on terminal state. A Git read
-	// failure keeps the mark for the next round; a record that really
-	// reads as active, pending, waiting, holding or partially delivered
-	// withdraws it.
-	d, err := readDecision(ctx, pr, m.Issue)
-	if err != nil {
-		unlock.Unlock()
-		s.issueArchNote("decision "+m.Project+"#"+m.Issue, err)
-		return
-	}
-	if !terminalDecision(d) {
-		unlock.Unlock()
-		s.clearIssueEnd(m.Project, m.Issue)
 		return
 	}
 	// Nothing to do: an archived issue with no online increments that is
@@ -602,62 +579,49 @@ func (s *Server) archiveIssue(ctx context.Context, m endMark) {
 	// skipped before any host call.
 	a, have, err := loadArchive(filepath.Join(s.iaDir(m.Project, m.Issue), issueArchiveFile))
 	if err != nil {
-		unlock.Unlock()
 		s.issueArchNote(m.Project+"#"+m.Issue, err)
 		return
 	}
 	// The cheap skip is derived from the already-read self-contained
-	// archive, the decision's formal references and the end mark's time:
-	// a read error conservatively wakes the sweep instead of skipping.
-	refState, refErr := s.collectArtifactRefState(m.Project, m.Issue, &a, &d)
-	if refErr == nil && have && a.EndedAt.Equal(m.EndedAt) && onlineEventCountDir(s.logdir(m.Project, m.Issue)) == 0 && (a.Summarized || !compactDue) && !s.artifactWorkPossibleState(m, refState) {
-		unlock.Unlock()
-		return
-	}
-	unlock.Unlock()
-
-	// Before reclaiming anything, one bounded host read catches an
-	// external reopen — with no project or archive lock held, so a slow
-	// host never stalls any other project or flow.
-	{
-		hctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		fresh, e := s.hosts[m.Project].Get(hctx, m.Issue)
-		cancel()
-		if e != nil {
-			s.issueArchNote("verify "+m.Project+"#"+m.Issue, e)
-			return
-		}
-		if !fresh.Closed {
-			// Externally reopened: withdraw the mark, keep everything.
-			s.clearIssueEnd(m.Project, m.Issue)
-			return
-		}
-	}
-	// The external read may have taken a while: re-verify the decision
-	// and the disk mark under the project lock, and hold that lock from
-	// here to the end of the reclaim, so a fresh claim can never interleave
-	// with a half-reclaimed record.
-	if !unlock.TryLock() {
-		return
-	}
-	cur, ok = s.readIssueEnd(m.Project, m.Issue)
-	if !ok || !cur.EndedAt.Equal(m.EndedAt) {
-		unlock.Unlock()
-		return
-	}
-	d, err = readDecision(ctx, pr, m.Issue)
-	if err != nil || !terminalDecision(d) {
-		unlock.Unlock()
+	// archive and conservative lock-free reads: a read error
+	// conservatively wakes the sweep instead of skipping. The decision is
+	// only read when every cheaper condition already holds, and the gate
+	// re-validates it under the issue authority anyway.
+	if have && a.EndedAt.Equal(m.EndedAt) && onlineEventCountDir(s.logdir(m.Project, m.Issue)) == 0 && (a.Summarized || !compactDue) {
+		d, err := readDecision(ctx, pr, m.Issue)
 		if err != nil {
 			s.issueArchNote("decision "+m.Project+"#"+m.Issue, err)
+			return
+		}
+		refState, refErr := s.collectArtifactRefState(m.Project, m.Issue, &a, &d)
+		if refErr == nil && !s.artifactWorkPossibleState(m, refState) {
+			return
+		}
+	}
+	// The shared gate validates the cycle, decision and lease, catches an
+	// external reopen with the bounded lock-free host read, re-validates
+	// everything after it, and hands back the issue authority so a fresh
+	// claim can never interleave with a half-reclaimed record. A busy,
+	// stale or failed verdict keeps every record for the next round.
+	res := s.confirmIssueTerminal(ctx, m.Project, m.Issue, m, terminalGateOpts{Hold: true})
+	if res.Unlock == nil {
+		switch res.Verdict {
+		case terminalHostError:
+			s.issueArchNote("verify "+m.Project+"#"+m.Issue, res.Err)
+		case terminalDecisionError:
+			s.issueArchNote("decision "+m.Project+"#"+m.Issue, res.Err)
+		case terminalMarkUnreadable:
+			s.issueArchNote("end mark "+m.Project+"#"+m.Issue, res.Err)
 		}
 		return
 	}
-	// The archive is re-read fresh under the project lock: the earlier
-	// load only justified the cheap skip and may be stale by now.
+	defer res.Unlock()
+	// The reclaim runs under the held issue authority and the archive
+	// lock; other issues of the project keep moving. The archive is
+	// re-read fresh under the authority: the earlier load only justified
+	// the cheap skip and may be stale by now.
 	a, have, err = loadArchive(filepath.Join(s.iaDir(m.Project, m.Issue), issueArchiveFile))
 	if err != nil {
-		unlock.Unlock()
 		s.issueArchNote(m.Project+"#"+m.Issue, err)
 		return
 	}
@@ -667,17 +631,16 @@ func (s *Server) archiveIssue(ctx context.Context, m endMark) {
 	// Packing, compaction and artifact reclaim are local, bounded file
 	// work under the archive lock only — serialized with queries, replays
 	// and audits. No Git read happens here: compactPhase receives the
-	// decision already read above.
+	// decision the gate validated last.
 	s.archive.Lock()
 	changed, err := s.packOnline(m.Project, m.Issue, s.logdir(m.Project, m.Issue), m.EndedAt, &a)
 	if err == nil && compactDue && (changed || !a.Summarized) {
-		err = s.compactPhase(pr, d, m, &a)
+		err = s.compactPhase(pr, res.Decision, m, &a)
 	}
 	if err == nil && !s.now().Before(m.EndedAt.Add(artifactTempKeep)) {
-		err = s.reclaimArtifacts(ctx, m, &a, &d)
+		err = s.reclaimArtifacts(ctx, m, &a, &res.Decision)
 	}
 	s.archive.Unlock()
-	unlock.Unlock()
 	if err != nil {
 		s.issueArchNote(m.Project+"#"+m.Issue, err)
 	}
@@ -775,10 +738,11 @@ func (s *Server) sweepIssueArchives(ctx context.Context) {
 
 // importLegacyEnds runs once at the first maintenance startup for
 // genuinely old deployments whose issue events predate the end marks:
-// every hosted project's closed, merged decisions that hold no active
-// lease, no existing mark and no existing archive are confirmed against
-// the host once and stamped with today's trusted time — never a
-// directory age. It never runs again on the hourly ticks, and any issue
+// every hosted project's closed, merged decisions are confirmed once by
+// the shared terminal gate — the latest decision and no active lease
+// re-validated under the issue authority on both sides of one bounded,
+// lock-free host read — and stamped with today's trusted time under that
+// same authority, never a directory age. It never runs again on the hourly ticks, and any issue
 // it cannot confirm stays unmarked, which only keeps it protected.
 func (s *Server) importLegacyEnds(ctx context.Context) {
 	pending := make([]string, 0, len(s.projects))
@@ -832,45 +796,24 @@ func (s *Server) importLegacyEnds(ctx context.Context) {
 					}
 					continue
 				}
-				s.leases.Lock()
-				active := false
-				for _, l := range s.active {
-					if l.Job.Project.Name == name && l.Job.Issue.ID == issue {
-						active = true
-					}
-				}
-				s.leases.Unlock()
-				if active {
-					continue
-				}
 				// Unknown history costs no host read: only an issue with
 				// an actual local archival record — online events, an
 				// archive or managed artifacts — is confirmed against
-				// the host.
+				// the host. The active-lease skip stays to the gate's
+				// first pass, which also blocks the host read for it.
 				if !s.legacyLocalRecord(name, issue) {
 					continue
 				}
-				// The host still reports the issue closed — with no lock
-				// held.
-				hctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-				fresh, e := s.hosts[name].Get(hctx, issue)
-				cancel()
-				if e != nil || !fresh.Closed {
-					if e != nil {
-						s.issueArchNote("legacy import "+name+"#"+issue, e)
-					}
-					continue
+				// The shared gate confirms the still-terminal decision and
+				// the host closure on both sides of the bounded lock-free
+				// host read, then stamps the first trusted time under the
+				// issue authority — never over a mark or claim that arrived
+				// meanwhile. A busy or failed verdict keeps the record
+				// unmarked, which only keeps it protected.
+				res := s.confirmIssueTerminal(ctx, name, issue, endMark{Project: name, Issue: issue}, terminalGateOpts{Stamp: true})
+				if res.Err != nil {
+					s.issueArchNote("legacy import "+name+"#"+issue, res.Err)
 				}
-				// The mark may have appeared while the host was read; only
-				// a still-absent mark is stamped, under a fresh project
-				// lock.
-				if !unlock.TryLock() {
-					continue
-				}
-				if _, ok := s.readIssueEnd(name, issue); !ok {
-					s.markIssueEnd(name, issue, s.now().UTC())
-				}
-				unlock.Unlock()
 			}
 		}
 		pending = busy
