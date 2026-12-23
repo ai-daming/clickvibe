@@ -196,7 +196,7 @@ func TestProcessStartMatchesSameProcess(t *testing.T) {
 // old entries.
 func TestSessionRecordAppendOnly(t *testing.T) {
 	t.Parallel()
-	tr := &team{dir: t.TempDir()}
+	tr := &team{dir: t.TempDir(), sink: &memSink{}}
 	for i := 0; i < 150; i++ {
 		tr.recordSession(os.Getpid())
 	}
