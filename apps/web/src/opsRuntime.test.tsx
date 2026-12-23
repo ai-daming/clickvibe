@@ -101,6 +101,7 @@ function makeStatus(): StatusResponse {
         base: 'main',
         manual: false,
         require_spec: false,
+        approval: { mode: 'auto', protected_branches: [], protected_paths: [] },
         queue: [
           { issue: '12', stage: 'wait', drifts: 1, note: '等待前序候选' },
           {
@@ -210,8 +211,11 @@ describe('OpsRuntime data rendering', () => {
     expect(card.getByRole('heading', { name: 'foo' })).toBeVisible()
     expect(card.getByText('本地仓库')).toBeVisible()
     expect(card.getByTitle('目标分支：main')).toHaveTextContent('main')
-    expect(card.getByText('无需人工审批')).toBeVisible()
-    expect(card.getByText('无需实施说明')).toBeVisible()
+    expect(card.getByText('自动交付：当前无需人工审批')).toBeVisible()
+    expect(card.getByText('无需提供')).toBeVisible()
+    expect(card.getByTestId('project-rules-branches')).toHaveTextContent('未设置')
+    expect(card.getByTestId('project-rules-paths')).toHaveTextContent('未设置')
+    expect(card.queryByTestId('project-rules-warning')).toBeNull()
     expect(card.getByText('2 张工单')).toBeVisible()
     expect(projects[0]).toHaveTextContent('第 1 位')
     expect(projects[0]).toHaveTextContent('#12')
@@ -356,15 +360,20 @@ describe('OpsRuntime data rendering', () => {
   it('keeps each project’s branch, rules and queue state together for comparison', async () => {
     const data = makeStatus()
     data.projects.push({
-      ...data.projects[0], name: 'Orbit', kind: 'github', base: 'release/v4',
-      manual: true, require_spec: true, queue: [],
+      ...data.projects[0], name: 'Orbit', kind: 'github', repo: 'orbit/demo', base: 'release/v4',
+      manual: true, require_spec: true,
+      approval: { mode: 'manual', protected_branches: ['main'], protected_paths: ['AGENTS.md'] },
+      queue: [],
     })
     await renderLoaded(data)
     const orbit = within(screen.getByRole('article', { name: 'Orbit' }))
     expect(orbit.getByText('GitHub')).toBeVisible()
+    expect(orbit.getByText('orbit/demo')).toBeVisible()
     expect(orbit.getByTitle('目标分支：release/v4')).toHaveTextContent('release/v4')
-    expect(orbit.getByText('需人工审批')).toBeVisible()
-    expect(orbit.getByText('需实施说明')).toBeVisible()
+    expect(orbit.getByText('全部人工：所有交付需人工审批')).toBeVisible()
+    expect(orbit.getByText('需要提供')).toBeVisible()
+    expect(orbit.getByTestId('project-rules-branches')).toHaveTextContent('main')
+    expect(orbit.getByTestId('project-rules-paths')).toHaveTextContent('AGENTS.md')
     expect(orbit.getByText('暂无排队工单')).toBeVisible()
     expect(orbit.queryByTestId('runtime-queue-row')).toBeNull()
     expect(screen.getByRole('article', { name: 'foo' })).not.toHaveTextContent('暂无排队工单')
@@ -1065,18 +1074,19 @@ it('isolates a project queue and refreshes it without showing system resources',
   expect(screen.queryByText('项目与合并队列')).toBeNull()
   expect(screen.getAllByTestId('runtime-queue-row')).toHaveLength(2)
   const rules = screen.getByText('合并规则')
-  expect(screen.getByText('人工审批')).not.toBeVisible()
+  expect(screen.getByTestId('project-rules-mode')).not.toBeVisible()
   fireEvent.click(rules)
   expect(screen.getByText('foo')).toBeVisible()
-  expect(screen.getByText('人工审批')).toBeVisible()
-  expect(screen.getByText('无需审批')).toBeVisible()
+  expect(screen.getByText('自动交付：当前无需人工审批')).toBeVisible()
+  expect(screen.getByTestId('project-rules-branches')).toHaveTextContent('未设置')
+  expect(screen.getByTestId('project-rules-paths')).toHaveTextContent('未设置')
   expect(screen.queryByText('private-branch')).toBeNull()
   expect(screen.queryByText(/runner-a/)).toBeNull()
   data.projects[0].queue = []
   fireEvent.click(screen.getByRole('button', { name: '刷新合并队列' }))
   expect(await screen.findByRole('heading', { name: '暂无待合并工单' })).toBeVisible()
   expect(screen.queryByTestId('runtime-queue-row')).toBeNull()
-  expect(screen.getByText('人工审批')).toBeVisible()
+  expect(screen.getByText('自动交付：当前无需人工审批')).toBeVisible()
   expect(fetchMock).toHaveBeenCalledTimes(2)
 })
 
