@@ -158,6 +158,66 @@ func doneLine(summary string) string {
 	return `{"name":"cv_done","arguments":{"summary":"` + summary + `"}}`
 }
 
+func (f *progressLifecycle) waitBackground() {
+	f.t.Helper()
+	done := make(chan struct{})
+	go func() {
+		f.tm.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		f.t.Fatal("background worker round did not finish")
+	}
+}
+
+func waitPath(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", path)
+}
+
+func assertContinuationAssign(t *testing.T, sink *progressSink, member string, delegation int, task string) {
+	t.Helper()
+	for _, e := range eventsOfKind(t, sink.memSink, "assign") {
+		if e.To != member || e.Delegation != delegation {
+			continue
+		}
+		if e.Agent != "lead" || e.Role != "lead" {
+			t.Fatalf("continuation assign %+v is not a Lead assignment", e)
+		}
+		if e.WorkerSource != nil {
+			t.Fatalf("current-session continuation assign %+v must not carry a recovered WorkerSource", e)
+		}
+		if task != "" && !strings.Contains(e.Text, task) {
+			t.Fatalf("continuation assign text %q lost task %q", e.Text, task)
+		}
+		return
+	}
+	t.Fatalf("no continuation assign for %s delegation %d: %+v", member, delegation, eventsOfKind(t, sink.memSink, "assign"))
+}
+
+func assertStopNamesSource(t *testing.T, sink *progressSink, source p.WorkerSource) {
+	t.Helper()
+	events := eventsOfKind(t, sink.memSink, "stop")
+	for _, e := range events {
+		if e.WorkerSource != nil && *e.WorkerSource == source {
+			return
+		}
+		if e.To == source.Member && e.Delegation == source.Delegation {
+			return
+		}
+	}
+	t.Fatalf("stop events do not name withdrawn source %+v: %+v", source, events)
+}
+
 func wtHeadSHA(t *testing.T, m *member) string {
 	t.Helper()
 	head, err := revParse(t.Context(), m.wt, "HEAD")
@@ -465,6 +525,7 @@ func TestWorkerProgressSameSHAFinishAndContinuation(t *testing.T) {
 	if got := wtHeadSHA(t, m); got != head {
 		t.Fatalf("continuation moved the clone HEAD: %s -> %s", head, got)
 	}
+	assertContinuationAssign(t, f.sink, "w", 2, "please continue")
 
 	count := len(saves)
 	f.tm.observeWorkerTool(ctx, m)
@@ -782,6 +843,147 @@ func TestWorkerProgressNewCommitDuringInFlightUpload(t *testing.T) {
 	}
 
 	count := len(saves)
+	f.tm.observeWorkerTool(ctx, m)
+	progressWaitNoMoreSaves(t, f.sink, count)
+}
+
+// TestWorkerProgressPureReplyKeepsValidHandback: a pure reply on a resumed
+// round must not create a new assign or pending Worker source; the original
+// valid handback stays in the snapshot and remains integrable.
+func TestWorkerProgressPureReplyKeepsValidHandback(t *testing.T) {
+	f := newProgressLifecycle(t)
+	ctx := t.Context()
+	m := f.dispatchWorker("w",
+		`case $n in 1) echo one > w.txt; git add w.txt && git commit -qm one ;; esac`,
+		[]string{doneLine("first slice"), `{"name":"cv_talk","arguments":{"to":"lead","message":"status reply"}}`})
+
+	res := f.tm.workerTurn(ctx, m, f.base, nil)
+	if res.err != nil {
+		t.Fatalf("round 1: %v", res.err)
+	}
+	head := wtHeadSHA(t, m)
+	if f.tm.finishWorker(ctx, res) {
+		t.Fatal("finishWorker round 1 unexpectedly scheduled a follow-up")
+	}
+	first := f.worker("w", 1, f.base, head, true)
+	saves := progressWaitLatest(t, f.sink, "round 1 valid handback", func(s progressSave) bool {
+		return workersEqual(s.meta.Workers, []p.ProgressWorker{first})
+	})
+	assertProgressMeta(t, saves[len(saves)-1], f.base, f.base, "", f.digest, []p.ProgressWorker{first})
+	beforeSaves := len(saves)
+	beforeAssigns := len(eventsOfKind(t, f.sink.memSink, "assign"))
+
+	if resumed, err := f.tm.deliver(ctx, "lead", "w", "please answer status"); err != nil || !resumed {
+		t.Fatalf("deliver pure reply: resumed=%v err=%v", resumed, err)
+	}
+	f.waitBackground()
+
+	if !slices.ContainsFunc(progressEventTexts(t, f.sink), func(txt string) bool {
+		return strings.HasPrefix(txt, "message: ") && strings.Contains(txt, "status reply")
+	}) {
+		t.Fatalf("worker pure reply message was not delivered:\n%s", strings.Join(progressEventTexts(t, f.sink), "\n"))
+	}
+	if got := len(eventsOfKind(t, f.sink.memSink, "assign")); got != beforeAssigns {
+		t.Fatalf("pure reply created an assign event: before %d, after %d: %+v", beforeAssigns, got, eventsOfKind(t, f.sink.memSink, "assign"))
+	}
+	for _, e := range eventsOfKind(t, f.sink.memSink, "done") {
+		if e.Agent == "w" && e.Delegation >= 2 {
+			t.Fatalf("pure reply recorded a new done handback: %+v", e)
+		}
+	}
+	progressWaitNoMoreSaves(t, f.sink, beforeSaves)
+	saves = f.sink.savesSnapshot()
+	if !workersEqual(saves[len(saves)-1].meta.Workers, []p.ProgressWorker{first}) {
+		t.Fatalf("pure reply changed the Worker snapshot: %+v", saves[len(saves)-1].meta)
+	}
+
+	// The original handback is still integrable after the pure reply.
+	if _, done, err := f.tm.integrateResults(ctx, operation{Action: "integrate", Integrate: []string{"w"}}); err != nil {
+		t.Fatalf("integrate original handback after pure reply: %v", err)
+	} else if done {
+		t.Fatal("integration unexpectedly finished the issue")
+	}
+	f.tm.mu.Lock()
+	cand := f.tm.base
+	f.tm.mu.Unlock()
+	if cand == "" || cand == f.base {
+		t.Fatalf("adoption produced no new candidate: %q", cand)
+	}
+	adopted := first
+	adopted.AdoptedBy = cand
+	saves = progressWaitLatest(t, f.sink, "original handback adopted after pure reply", func(s progressSave) bool {
+		return s.meta.Candidate == cand && workersEqual(s.meta.Workers, []p.ProgressWorker{adopted})
+	})
+	assertProgressMeta(t, saves[len(saves)-1], f.base, f.base, cand, f.digest, []p.ProgressWorker{adopted})
+}
+
+// TestWorkerProgressStopContinuationWithdrawsPriorResult: stopping the current
+// continuation round removes both the unadopted previous handback and the
+// continuation source, syncing the empty Workers list.
+func TestWorkerProgressStopContinuationWithdrawsPriorResult(t *testing.T) {
+	f := newProgressLifecycle(t)
+	ctx := t.Context()
+	marker := filepath.Join(f.bin, "continuation.marker")
+	release := filepath.Join(f.bin, "continuation.release")
+	t.Cleanup(func() { _ = os.WriteFile(release, []byte("cleanup\n"), 0o644) })
+	pre := fmt.Sprintf(`case $n in
+1) echo one > w.txt; git add w.txt && git commit -qm one ;;
+2) echo two > w2.txt; git add w2.txt && git commit -qm two; touch %q
+   i=0; while [ ! -e %q ] && [ $i -lt 600 ]; do sleep 0.025; i=$((i+1)); done
+   [ -e %q ] || exit 9 ;;
+esac`, marker, release, release)
+	m := f.dispatchWorker("w", pre, []string{doneLine("first slice"), doneLine("second slice")})
+
+	res := f.tm.workerTurn(ctx, m, f.base, nil)
+	if res.err != nil {
+		t.Fatalf("round 1: %v", res.err)
+	}
+	head1 := wtHeadSHA(t, m)
+	if f.tm.finishWorker(ctx, res) {
+		t.Fatal("finishWorker round 1 unexpectedly scheduled a follow-up")
+	}
+	first := f.worker("w", 1, f.base, head1, true)
+	saves := progressWaitLatest(t, f.sink, "round 1 confirmed", func(s progressSave) bool {
+		return workersEqual(s.meta.Workers, []p.ProgressWorker{first})
+	})
+	assertProgressMeta(t, saves[len(saves)-1], f.base, f.base, "", f.digest, []p.ProgressWorker{first})
+
+	if resumed, err := f.tm.deliver(ctx, "lead", "w", "continue with second slice"); err != nil || !resumed {
+		t.Fatalf("deliver continuation: resumed=%v err=%v", resumed, err)
+	}
+	waitPath(t, marker)
+	head2 := wtHeadSHA(t, m)
+	if head2 == head1 {
+		t.Fatal("continuation round produced no new commit")
+	}
+	second := f.worker("w", 2, head1, head2, false)
+	f.tm.observeWorkerTool(ctx, m)
+	saves = progressWaitLatest(t, f.sink, "continuation pending snapshot with retained prior", func(s progressSave) bool {
+		return workersEqual(s.meta.Workers, []p.ProgressWorker{first, second})
+	})
+	assertProgressMeta(t, saves[len(saves)-1], f.base, f.base, "", f.digest, []p.ProgressWorker{first, second})
+	assertContinuationAssign(t, f.sink, "w", 2, "continue with second slice")
+	before := len(saves)
+
+	f.tm.stopWorker(ctx, operation{Action: "stop", To: "w", Summary: "withdraw continuation round"})
+	f.waitBackground()
+	saves = progressWaitLatest(t, f.sink, "stop continuation clears prior and current workers", func(s progressSave) bool {
+		return len(s.meta.Workers) == 0
+	})
+	if len(saves) <= before {
+		t.Fatalf("stop continuation did not save an empty Workers snapshot: before %d, after %d", before, len(saves))
+	}
+	assertProgressMeta(t, saves[len(saves)-1], f.base, f.base, "", f.digest, nil)
+	assertStopNamesSource(t, f.sink, p.WorkerSource{Session: f.session, Member: "w", Delegation: 1})
+	assertStopNamesSource(t, f.sink, p.WorkerSource{Session: f.session, Member: "w", Delegation: 2})
+
+	count := len(saves)
+	if _, done, err := f.tm.integrateResults(ctx, operation{Action: "integrate", Integrate: []string{"w"}}); err != nil || done {
+		t.Fatalf("withdrawn continuation must not be integrable: done=%v err=%v", done, err)
+	}
+	if !f.sink.hasEvent("note", "cannot integrate w") {
+		t.Fatalf("withdrawn continuation was not refused for integration:\n%s", strings.Join(progressEventTexts(t, f.sink), "\n"))
+	}
 	f.tm.observeWorkerTool(ctx, m)
 	progressWaitNoMoreSaves(t, f.sink, count)
 }
