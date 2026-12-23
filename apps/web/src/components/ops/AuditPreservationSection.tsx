@@ -1,83 +1,99 @@
-import type { AuditGapView } from '../../api/types'
+import type { AuditGapView, AuditPreservationView } from '../../api/types'
+import AuditDecisions from './AuditDecisions'
 import type { RuntimeViewProps } from './contracts'
 import { formatTime } from './runtimeModel'
 
-// 审计留证 (#706 ported): redacted facts only, rendered as React text, never
-// raw HTML. Absent on a legacy server means no section at all. Warn lines
-// distinguish facts held for supplement (recovered automatically, no external
-// action redone) from unpreserved facts that a restart cannot rebuild.
-function auditGapRow(g: AuditGapView, key: number) {
-  const at = g.preserved_at || g.at
-  const atText = at
-    ? `${g.preserved_at ? '保全时间' : '时间'}：${formatTime(at)}`
-    : ''
+export default function AuditPreservationSection({ status, onOpenIssue, onLocate }: RuntimeViewProps) {
+  const audit = status.audit_preservation
+  const problems = status.problems?.audit
   return (
-    <div key={key} data-testid="runtime-audit-gap" className="rounded-md bg-surface px-2 py-1 text-xs">
-      <div className="flex flex-wrap items-center gap-1.5">
-        <span className="text-inkMuted">{g.scope === '*' ? '未路由（*）' : g.scope}</span>
-        {g.event_id && <code className="break-all">{g.event_id}</code>}
-      </div>
-      {atText && <div className="text-inkMuted">{atText}</div>}
-      <div className="break-words">原因：{g.reason}</div>
+    <div className="space-y-4">
+      <section
+        aria-label="审计留证概况"
+        data-testid="runtime-audit"
+        className="space-y-3 rounded-lg bg-surfaceRaised p-3 ring-1 ring-line"
+      >
+        <h3 className="text-sm font-semibold">保全概况</h3>
+        {Boolean(problems?.length) && (
+          <div className="space-y-1 rounded-md bg-danger/10 px-3 py-2 text-sm text-danger">
+            <p>审计留证数据异常</p>
+            {problems?.map(note => <p key={note} className="break-words text-xs">{note}</p>)}
+          </div>
+        )}
+        {audit
+          ? <PreservationFacts audit={audit} hasProblems={Boolean(problems?.length)} onOpenIssue={onOpenIssue} />
+          : !problems?.length && <p className="text-sm text-inkMuted">未收到审计留证快照。</p>}
+      </section>
+      <AuditDecisions onOpenIssue={onOpenIssue} onLocate={onLocate} />
     </div>
   )
 }
 
-export default function AuditPreservationSection({ status }: RuntimeViewProps) {
-  const audit = status.audit_preservation
-  if (audit === undefined) return null
-  const pending = audit.pending || 0
-  const unpreserved = audit.unpreserved || 0
-  const diag = typeof audit.diagnostic === 'string' ? audit.diagnostic : ''
-  const gaps = Array.isArray(audit.gaps) ? audit.gaps : []
+function PreservationFacts({
+  audit, hasProblems, onOpenIssue,
+}: {
+  audit: AuditPreservationView
+  hasProblems: boolean
+  onOpenIssue: RuntimeViewProps['onOpenIssue']
+}) {
+  const { pending, unpreserved, last_unpreserved: last, diagnostic, gaps = [] } = audit
+  const hasUnpreserved = Boolean(unpreserved || last)
   return (
-    <section
-      aria-label="审计留证"
-      data-testid="runtime-audit"
-      className="space-y-2 rounded-lg bg-surface p-3 ring-1 ring-line"
-    >
-      <h3 className="text-sm font-semibold">审计留证</h3>
-      {audit.complete && pending === 0 && unpreserved === 0 && !diag ? (
-        <p className="text-sm text-inkMuted">审计留证完整：没有待补或无法保全的事实。</p>
-      ) : (
-        <div className="space-y-2">
-          {pending > 0 && (
-            <div
-              data-testid="runtime-audit-pending"
-              className="rounded-md bg-accentSoft px-2 py-1 text-sm text-accent"
-            >
-              审计待补 {pending} 条：事实已保全，归档恢复后自动补齐，不重做外部动作。
-            </div>
+    <>
+      {pending > 0 && (
+        <section className="space-y-2">
+          <p data-testid="runtime-audit-pending" className="rounded-md bg-accentSoft px-3 py-2 text-sm text-accent">
+            审计待补 {pending} 条：事实已保全，归档恢复后自动补齐，不重做外部动作。
+          </p>
+          {gaps.map((gap, index) => <AuditGapRow key={index} gap={gap} onOpenIssue={onOpenIssue} />)}
+          {audit.truncated && (
+            <p className="text-xs text-inkMuted" data-testid="runtime-audit-truncated">
+              待补记录超过显示上限，本次显示 {gaps.length} 条可读记录。
+            </p>
           )}
-          {pending > 0 && gaps.map((g, i) => auditGapRow(g, i))}
-          {pending > 0 && audit.truncated && (
-            <div className="text-xs text-inkMuted" data-testid="runtime-audit-truncated">
-              待补记录超过显示上限，仅列出前 {gaps.length} 条。
-            </div>
-          )}
-          {(unpreserved > 0 || audit.last_unpreserved) && (
-            <>
-              <div
-                data-testid="runtime-audit-unpreserved"
-                className="rounded-md bg-danger/10 px-2 py-1 text-sm text-danger"
-              >
-                审计无法保全 {`${unpreserved > 0 ? unpreserved : 1} 条：事实未落盘，进程重启后无法重建，请查看诊断。`}
-              </div>
-              {audit.last_unpreserved && auditGapRow(audit.last_unpreserved, -1)}
-            </>
-          )}
-          {diag && (
-            <div data-testid="runtime-audit-diagnostic" className="rounded-md bg-danger/10 px-2 py-1 text-sm text-danger">
-              审计保全状态异常：{diag}
-            </div>
-          )}
-          {pending === 0 && unpreserved === 0 && !diag && !audit.complete && (
-            <div className="rounded-md bg-accentSoft px-2 py-1 text-sm text-accent">
-              审计留证状态未完整确认。
-            </div>
-          )}
-        </div>
+        </section>
       )}
-    </section>
+      {hasUnpreserved && (
+        <section className="space-y-2">
+          <p data-testid="runtime-audit-unpreserved" className="rounded-md bg-danger/10 px-3 py-2 text-sm text-danger">
+            审计无法保全{unpreserved ? ` ${unpreserved} 条` : ''}：事实未落盘，进程重启后无法重建，请查看诊断。
+          </p>
+          {last && <AuditGapRow gap={last} onOpenIssue={onOpenIssue} />}
+        </section>
+      )}
+      {diagnostic && (
+        <p data-testid="runtime-audit-diagnostic" className="break-words rounded-md bg-danger/10 px-3 py-2 text-sm text-danger">
+          审计保全状态异常：{diagnostic}
+        </p>
+      )}
+      {pending === 0 && !hasUnpreserved && !diagnostic && !hasProblems && (
+        <p className="text-sm text-inkMuted">
+          {audit.complete ? '审计留证完整：没有待补或无法保全的事实。' : '审计留证状态未完整确认。'}
+        </p>
+      )}
+    </>
+  )
+}
+
+function AuditGapRow({ gap, onOpenIssue }: { gap: AuditGapView; onOpenIssue: RuntimeViewProps['onOpenIssue'] }) {
+  const { scope, event_id: eventId, preserved_at: preserved, at, reason } = gap
+  const unrouted = !scope || scope === '*' || (scope.startsWith('issue:') && !scope.includes('#'))
+  const source = !unrouted && /^([^#]+)#([1-9]\d*)$/.exec(scope)
+  const time = preserved || at
+  return (
+    <div data-testid="runtime-audit-gap" className="space-y-1 rounded-md bg-surface px-3 py-2 text-xs">
+      <div className="flex flex-wrap items-center gap-2">
+        {unrouted && <span className="font-medium">未归属 · 系统范围</span>}
+        {scope && scope !== '*' && <span className="break-all text-inkMuted">{scope}</span>}
+        {eventId && <code className="break-all">{eventId}</code>}
+      </div>
+      {time && <p className="text-inkMuted">{preserved ? '保全时间' : '时间'}：{formatTime(time)}</p>}
+      <p className="break-words">原因：{reason}</p>
+      {source && (
+        <button type="button" className="min-h-8 text-accent hover:underline" onClick={() => onOpenIssue(source[1], source[2])}>
+          打开来源工单
+        </button>
+      )}
+    </div>
   )
 }
