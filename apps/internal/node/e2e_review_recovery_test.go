@@ -162,8 +162,8 @@ func (w *rrResponseRecorder) Write(b []byte) (int, error) {
 
 // rrDecisionWait mirrors the persisted automatic-wait record the Server
 // writes on the issue decision. The E2E test reads it to verify a failed
-// recovery arms the real backoff and to expire that persisted wait when
-// exercising the takeover after the archive is complete.
+// recovery arms the real backoff and to control when that persisted wait
+// expires relative to archive completion.
 type rrDecisionWait struct {
 	Kind          string    `json:"kind"`
 	Reason        string    `json:"reason"`
@@ -202,12 +202,12 @@ func rrReadDecision(t *testing.T, repo, issue string) (rrDecision, string) {
 	return d, strings.TrimSpace(rev)
 }
 
-func rrExpireWait(t *testing.T, repo, issue string) rrDecisionWait {
+func rrSetWaitDeadline(t *testing.T, repo, issue string, deadline time.Time) rrDecisionWait {
 	t.Helper()
 	ref := rrDecisionRef(issue)
 	d, rev := rrReadDecision(t, repo, issue)
 	if d.Wait == nil {
-		t.Fatalf("decision %s carries no persisted wait to expire", ref)
+		t.Fatalf("decision %s carries no persisted wait to reschedule", ref)
 	}
 	raw, err := rrGitOut(repo, "cat-file", "blob", rev)
 	if err != nil {
@@ -221,10 +221,13 @@ func rrExpireWait(t *testing.T, repo, issue string) rrDecisionWait {
 	if err := json.Unmarshal(obj["wait"], &wait); err != nil {
 		t.Fatalf("decode raw wait %s: %v", ref, err)
 	}
-	past, _ := json.Marshal(time.Now().Add(-time.Minute).UTC())
-	wait["next"] = past
+	due, err := json.Marshal(deadline.UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait["next"] = due
 	if _, ok := wait["explicit_until"]; ok {
-		wait["explicit_until"] = past
+		wait["explicit_until"] = due
 	}
 	rawWait, err := json.Marshal(wait)
 	if err != nil {
@@ -237,10 +240,10 @@ func rrExpireWait(t *testing.T, repo, issue string) rrDecisionWait {
 	}
 	newRev, err := rrGitIn(repo, out, "hash-object", "-w", "--stdin")
 	if err != nil {
-		t.Fatalf("write expired wait %s: %v", ref, err)
+		t.Fatalf("write rescheduled wait %s: %v", ref, err)
 	}
 	if out, err := rrGitOut(repo, "update-ref", ref, newRev, rev); err != nil {
-		t.Fatalf("update expired wait %s: %v %s", ref, err, out)
+		t.Fatalf("update rescheduled wait %s: %v %s", ref, err, out)
 	}
 	return *d.Wait
 }
@@ -324,8 +327,8 @@ func rrEvidenceItemConfirmed(t *testing.T, archive, project, issue string, it p.
 // must fail explicitly with the full fixed missing set, a RetryAt and the
 // named reason — keeping the approval, without re-reviewing, running the
 // check again or publishing. The old machine then completes the archive
-// from its durable spool (only the approval-bound pending entries), waits
-// out the real persisted backoff, and resumes the delivery on the original
+// from its durable spool (only the approval-bound pending entries), then
+// resumes delivery after the persisted backoff expires, on the original
 // approval round: every successful upload is confirmed once and never
 // re-sent, the original review round and its check survive, and the Server
 // accepts the recovered delivery.
@@ -678,6 +681,12 @@ func TestE2EReviewRecoveryMissingOriginalBlocksDelivery(t *testing.T) {
 	// ---- Old machine: complete the archive from the durable spool. The real
 	// persisted backoff still gates the claim during the first pass; only the
 	// surviving pending events upload, and already-confirmed events stay put. ----
+	// The Server-generated deadline was checked above. Move only the persisted
+	// deadlines beyond the test budget so scheduler and archive latency cannot
+	// make either drain pass due before the test explicitly expires the wait.
+	testDeadline, _ := ctx.Deadline()
+	heldUntil := testDeadline.Add(time.Minute)
+	rrSetWaitDeadline(t, pr.Path, issue.ID, heldUntil)
 	rrExpireLease(t, archive, missingJob.Claim)
 	gate.unblock()
 	var httpd3 *httptest.Server
@@ -762,8 +771,8 @@ func TestE2EReviewRecoveryMissingOriginalBlocksDelivery(t *testing.T) {
 			t.Fatalf("approval pending original %+v no longer matches a surviving spool entry", it)
 		}
 	}
-	if still, _ := rrReadDecision(t, pr.Path, issue.ID); still.Wait == nil {
-		t.Fatal("the wait cleared before it was due; the archive pass did not exercise the persisted backoff")
+	if still, _ := rrReadDecision(t, pr.Path, issue.ID); still.Wait == nil || !still.Wait.Next.Equal(heldUntil) {
+		t.Fatalf("the wait changed before it was due: %+v", still.Wait)
 	}
 	if got := rrReviewHistory(t, resumeCfg.Server, pr.Name, issue.ID); len(got) != 1 || !reflect.DeepEqual(got[0], approval) {
 		t.Fatalf("archive completion changed review history: %+v", got)
@@ -774,7 +783,7 @@ func TestE2EReviewRecoveryMissingOriginalBlocksDelivery(t *testing.T) {
 
 	// The persisted wait reaches its due moment: the next claim re-verifies
 	// the recovered archive and delivers the recorded approval unchanged.
-	expired := rrExpireWait(t, pr.Path, issue.ID)
+	expired := rrSetWaitDeadline(t, pr.Path, issue.ID, time.Now().Add(-time.Minute))
 	if expired.Kind != "model" {
 		t.Fatalf("persisted wait kind = %q, want model", expired.Kind)
 	}
