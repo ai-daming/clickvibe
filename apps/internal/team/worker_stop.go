@@ -1,0 +1,93 @@
+package team
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+func (t *team) stopWorker(ctx context.Context, out operation) {
+	t.mu.Lock()
+	recovered, err := t.recoveredSelectionLocked(out.To)
+	if err != nil {
+		t.mu.Unlock()
+		t.note("lead", err.Error())
+		return
+	}
+	member := t.members[out.To]
+	var source *protocol.WorkerSource
+	if recovered != nil {
+		if !recovered.recoveredPending() {
+			status := t.recoveredStatusLocked(recovered)
+			t.mu.Unlock()
+			t.note("lead", fmt.Sprintf("cannot withdraw %s: %s", out.To, status))
+			return
+		}
+		out.To = recovered.id
+		member = t.continuedWorkerLocked(recovered)
+		source = &recovered.source
+		recovered.withdrawn = true
+	}
+	d := 0
+	sceneWT := ""
+	state := ""
+	if member != nil && member.role == "worker" {
+		d = member.deleg
+		if member.recovered != nil {
+			member.recovered.withdrawn = true
+			source = &member.recovered.source
+			member.recovered = nil
+		}
+		sceneWT = member.wt
+		if member.running {
+			state = "running"
+		} else if t.busy[out.To] {
+			state = "queued"
+		}
+		if t.busy[out.To] && member.stop != nil {
+			member.stop()
+			member.stop = nil
+		}
+		member.stopped = true
+		// The live claim window closes with the member: a revived
+		// session binds its own, so a stopped session's late receipts
+		// never move delivery progress (#735).
+		member.mbActive = nil
+		// Withdraw any pending result, with or without commits.
+		delete(t.res, out.To)
+		// Drop undelivered messages too: the inbox is closed from here
+		// on, so a revival under the same ID starts clean instead of
+		// replaying instructions meant for the withdrawn round.
+		delete(t.inbox, out.To)
+	}
+	t.mu.Unlock()
+	if member != nil && member.role == "worker" {
+		// The withdrawal destroys the member's round and eventually its
+		// worktree: preserve the unintegrated state as a scene record
+		// before the workspace cleanup can erase it.
+		t.captureScene(member, nil, time.Time{}, "withdrawn",
+			"withdrawn by lead: "+oneLine(out.Summary), "",
+			sceneWorktreeGap(sceneWT)...)
+		// The withdrawal effect, as its own lifecycle record: when it landed
+		// (running or queued), that the pending result and the undelivered
+		// inbox were dropped, and the Lead's summary.
+		cause := "undelivered inbox dropped, pending result withdrawn"
+		switch state {
+		case "running":
+			cause = "stopped while running: session cancelled, " + cause
+		case "queued":
+			cause = "stopped while queued: " + cause
+		}
+		summary, _ := t.evidenceBody(out.Summary)
+		t.emitLifecycle(member, "withdrawn", cause, map[string]string{
+			"bodies/summary.txt":    summary,
+			"bodies/delegation.txt": fmt.Sprintf("%d", d),
+		})
+	}
+	// The withdrawal is recorded against the delegation round it
+	// stopped, so history stays attributed after a later revival of
+	// the same member ID.
+	_ = t.logEvent(ctx, protocol.Event{Agent: "lead", Role: "lead", Kind: "stop", To: out.To, Text: out.Summary, Delegation: d, WorkerSource: source})
+}

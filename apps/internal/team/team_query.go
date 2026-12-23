@@ -84,6 +84,18 @@ func (t *team) queryTeam(id, artifact string, offset *int64) (string, error) {
 	}
 	t.mu.Lock()
 	mem := t.members[id]
+	if artifact == "" {
+		r, err := t.recoveredSelectionLocked(id)
+		if err != nil {
+			t.mu.Unlock()
+			return "", err
+		}
+		if r != nil {
+			detail := t.recoveredDetailLocked(r)
+			t.mu.Unlock()
+			return bound(detail), nil
+		}
+	}
 	if mem == nil {
 		t.mu.Unlock()
 		return "", fmt.Errorf("unknown member %q", id)

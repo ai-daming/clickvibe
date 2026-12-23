@@ -132,7 +132,15 @@ func (t *team) reviewerDiags(r reviewInvite, dup int) []string {
 func (t *team) workerOccupies(id string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.members[id] != nil && t.members[id].role == "worker"
+	if t.members[id] != nil && t.members[id].role == "worker" {
+		return true
+	}
+	for _, r := range t.res {
+		if r.id == id && r.source != (protocol.WorkerSource{}) {
+			return true
+		}
+	}
+	return false
 }
 
 // reviewerOccupies reports whether an invited reviewer member runs under

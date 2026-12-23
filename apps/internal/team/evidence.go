@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
 // adoptedLine renders one integrated worker contribution for the reviewer,
@@ -21,6 +23,13 @@ func adoptedLine(r workResult) string {
 	commits := strings.Join(shas, " ")
 	if commits == "" {
 		commits = "none"
+	}
+	if r.source != (protocol.WorkerSource{}) {
+		return fmt.Sprintf("worker %s (recovered contribution, commits %s, based on %s)", r.selector(), commits, short(r.base))
+	}
+	if r.origin != (protocol.WorkerSource{}) {
+		return fmt.Sprintf("worker %s (continued %s, self-reported summary, commits %s, based on %s): %s",
+			r.id, workerSourceSelector(r.origin), commits, short(r.base), r.summary)
 	}
 	return fmt.Sprintf("worker %s (self-reported summary, commits %s, based on %s): %s",
 		r.id, commits, short(r.base), r.summary)
@@ -41,6 +50,9 @@ func (t *team) workerEvidence(cand string) []string {
 	var lines []string
 	for _, a := range adopted {
 		if len(a.commits) == 0 {
+			if a.source != (protocol.WorkerSource{}) {
+				continue // recovered results do not carry current verification
+			}
 			// A pure verification result carries no commits: it is current
 			// evidence only when it ran on the exact candidate itself, never
 			// when its base predates the reviewed version.

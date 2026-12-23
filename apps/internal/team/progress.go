@@ -238,6 +238,7 @@ func (t *team) recordProgressCandidate(ctx context.Context, cand, target string)
 	t.mu.Lock()
 	digest := t.job.Digest
 	sources := t.progressSourcesLocked()
+	workers, updatedWorkers := t.progressWorkersLocked()
 	t.mu.Unlock()
 	if len(sources) == 0 && t.progressInitial.Start == "" {
 		return
@@ -261,12 +262,12 @@ func (t *team) recordProgressCandidate(ctx context.Context, cand, target string)
 		}
 	}
 	if t.progressInitial.Start != "" {
-		if cand == t.progressStart {
+		if cand == t.progressStart && !updatedWorkers {
 			return
 		}
 		meta.Start = t.progressStart
 		meta.Sources = nil
-		meta.Workers = t.progressInitial.Workers
+		meta.Workers = workers
 	}
 	if protocol.ProgressCommitMetaValid(meta) != nil {
 		return
@@ -405,4 +406,35 @@ func (t *team) loadSavedProgress(ctx, parent context.Context) (protocol.Progress
 		return fail(err, err.Error())
 	}
 	return meta, version, nil
+}
+
+// progressWorkersLocked updates the existing v2 snapshot with adoptions of
+// recovered work. A resumed source keeps its original revisions and handback
+// bit. Only the new round's own exact handback can record its adoption.
+func (t *team) progressWorkersLocked() ([]protocol.ProgressWorker, bool) {
+	if t.progressInitial.Start == "" {
+		return nil, false
+	}
+	workers := append([]protocol.ProgressWorker(nil), t.progressInitial.Workers...)
+	index := make(map[protocol.WorkerSource]int, len(workers))
+	for i, w := range workers {
+		index[w.Source()] = i
+	}
+	changed := false
+	for _, r := range t.adopted {
+		if r.adoptedAt == "" {
+			continue
+		}
+		if i, ok := index[r.source]; ok {
+			workers[i].AdoptedBy = r.adoptedAt
+			changed = true
+		} else if r.origin != (protocol.WorkerSource{}) && len(r.commits) > 0 && len(workers) < protocol.ProgressMaxSources {
+			workers = append(workers, protocol.ProgressWorker{
+				Session: t.session, Member: r.id, Delegation: r.deleg, Start: r.start, Head: r.head,
+				HandedBack: true, AdoptedBy: r.adoptedAt,
+			})
+			changed = true
+		}
+	}
+	return workers, changed
 }
