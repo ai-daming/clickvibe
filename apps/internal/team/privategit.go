@@ -129,6 +129,17 @@ func importPrivateCommits(ctx context.Context, repo, wt, base, head string) erro
 	if err != nil {
 		return fmt.Errorf("pack-objects argv: %s", redactSecrets(oneLine(err.Error())))
 	}
+	return pipePack(ctx, argv, wt, head+"\n^"+base+"\n", []string{"git", "-C", repo, "index-pack", "--stdin", "--strict"}, repo)
+}
+
+// pipePack streams a git pack through a connected pair of processes: the
+// pack side runs in packDir with revs on its stdin writing the pack into
+// the pipe, the index side runs in indexDir reading it. Both processes
+// share one cancellation scope, the pack never accumulates in memory, and
+// every failure keeps its bounded, redacted single-line cause. The
+// directional argv and directories are the caller's choice, so the same
+// helper serves both import directions (worker → repo, repo → worker).
+func pipePack(ctx context.Context, packArgv []string, packDir, revs string, indexArgv []string, indexDir string) error {
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		return fmt.Errorf("pack pipe: %v", err)
@@ -137,13 +148,13 @@ func importPrivateCommits(ctx context.Context, repo, wt, base, head string) erro
 	pipeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	pack := newCommand(pipeCtx, argv, wt, nil)
-	pack.Stdin = strings.NewReader(head + "\n^" + base + "\n")
+	pack := newCommand(pipeCtx, packArgv, packDir, nil)
+	pack.Stdin = strings.NewReader(revs)
 	pack.Stdout = pw
 	var packErr limitedBuffer
 	pack.Stderr = &packErr
 
-	index := newCommand(pipeCtx, []string{"git", "-C", repo, "index-pack", "--stdin", "--strict"}, repo, nil)
+	index := newCommand(pipeCtx, indexArgv, indexDir, nil)
 	index.Stdin = pr
 	var indexOut, indexErr limitedBuffer
 	index.Stdout = &indexOut
