@@ -8,6 +8,10 @@ type WorkerSource struct {
 	Delegation int    `json:"delegation"`
 }
 
+func (s WorkerSource) Valid() bool {
+	return progressHex(s.Session, 32) && ValidID(s.Member) && s.Delegation > 0
+}
+
 func (w ProgressWorker) Source() WorkerSource {
 	return WorkerSource{Session: w.Session, Member: w.Member, Delegation: w.Delegation}
 }
@@ -23,6 +27,9 @@ type WorkerProgressSummary struct {
 	// or later work on this source remains uncovered.
 	ApplicableDigest string `json:"applicable_digest,omitempty"`
 	Withdrawn        bool   `json:"withdrawn,omitempty"`
+	// CoveredBy identifies a linked successor in the same snapshot whose
+	// confirmed handback or adoption retains the original Head.
+	CoveredBy WorkerSource `json:"covered_by,omitzero"`
 }
 
 // WorkerProgressFor attaches at most one summary to a Worker from the

@@ -467,6 +467,9 @@ type Event struct {
 	// withdraws, or an adopt incorporates. Session and Delegation still
 	// describe the event in the acting Team. Older events omit this link.
 	WorkerSource *WorkerSource `json:"worker_source,omitempty"`
+	// WorkerDigest is the requirement version covered by this Worker done
+	// event. Older events did not record that version.
+	WorkerDigest string `json:"worker_digest,omitempty"`
 	// Call, Provider, Model, Result and PR are optional structured
 	// identifiers a producer may record explicitly: they let the log
 	// filters select an exact call, provider, model, result or pull
