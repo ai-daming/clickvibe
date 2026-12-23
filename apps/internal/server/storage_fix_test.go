@@ -328,9 +328,13 @@ func TestStorageRootsFollowConfiguration(t *testing.T) {
 		t.Fatalf("identical roots must be shown once, got %d", seen)
 	}
 	// The duplicate must not double the measured bytes.
+	// The duplicate must not double the measured bytes. The fixture
+	// itself holds the pre-initialized log index, so measure the delta
+	// around the new file instead of an absolute byte total.
+	baseBytes := collectServerStorage(s3.storageRoots("")).TotalBytes
 	writeBytes(t, filepath.Join(root, "x.bin"), 2<<20)
 	scope := collectServerStorage(s3.storageRoots(""))
-	if scope.TotalBytes != 2<<20 {
+	if scope.TotalBytes != baseBytes+2<<20 {
 		t.Fatalf("a duplicated root must be measured once, got %d", scope.TotalBytes)
 	}
 }
