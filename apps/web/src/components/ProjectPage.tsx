@@ -99,12 +99,17 @@ export default function ProjectPage({ page, scope, items, error, loading, refres
 
 // Read-only project configuration entry (#834): the runtime-owned ProjectRules
 // component renders the returned project, repository, target branch and
-// effective delivery rules. When the project info is missing or partial the
-// workbench keeps every known value and states the read range and reason
-// instead of rendering guessed rules or write controls.
+// effective delivery rules. When the latest read failed or omitted the project
+// only historical identity remains: keep it visible with the read range and
+// reason, but do not pass it to ProjectRules where cached manual/require_spec
+// fields would look like an effective rule. A successful legacy response that
+// includes the project without approval still renders ProjectRules and its
+// explicit missing-rule notice.
 function ProjectConfig({ scope }: { scope: ProjectScope }) {
   const { project, info, read } = scope
   const notices = projectReadNotices(project, info, read, 'config')
+  const historicalOnly =
+    Boolean(read.error) || (read.loaded && !read.returned.includes(project))
   return (
     <section aria-label="项目配置" data-testid="project-config" className="space-y-4">
       <div className="flex flex-wrap items-center gap-3">
@@ -139,7 +144,7 @@ function ProjectConfig({ scope }: { scope: ProjectScope }) {
           ))}
         </div>
       )}
-      {info ? (
+      {info && !historicalOnly ? (
         <ProjectRules project={info} />
       ) : (
         <div
@@ -155,8 +160,8 @@ function ProjectConfig({ scope }: { scope: ProjectScope }) {
             testId="config-project-identity"
           />
           <p className="mt-3 text-xs text-inkMuted">
-            已核实范围：项目列表来自 /api/projects。仓库、目标分支与交付规则来自
-            /api/status，未返回时不做推测。
+            已核实范围：项目列表来自 /api/projects；已知仓库与目标分支来自 /api/status
+            的成功返回。交付规则仅按本次成功返回的资料展示，未返回或读取失败时不沿用上次结论，也不做推测。
           </p>
         </div>
       )}

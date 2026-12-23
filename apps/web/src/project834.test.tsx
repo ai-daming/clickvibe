@@ -75,6 +75,94 @@ function fullStatus() {
   }
 }
 
+function mixedStatus() {
+  return {
+    projects: [
+      {
+        name: 'alpha',
+        kind: 'github',
+        base: 'dev',
+        manual: false,
+        require_spec: true,
+        repo: 'ai-daming/alpha',
+        queue: [],
+        approval: {
+          mode: 'auto',
+          protected_branches: [],
+          protected_paths: [],
+        },
+      },
+      {
+        name: 'beta',
+        kind: 'local',
+        base: 'release/v4',
+        manual: true,
+        require_spec: false,
+        queue: [],
+        approval: {
+          mode: 'manual',
+          protected_branches: [],
+          protected_paths: [],
+        },
+      },
+    ],
+  }
+}
+
+// Both complete and degraded rule/spec copy must be absent once a failed or
+// partial read leaves only historical identity; explicit uncertainty notices
+// are expected and are not part of this list.
+const STALE_RULE_COPY = [
+  '全部人工',
+  '全局人工审批',
+  '整份业务改动',
+  '所有交付',
+  '按保护规则',
+  '自动交付',
+  '无需人工审批',
+  '未设置',
+  '受保护分支',
+  '受保护路径',
+  '实施说明',
+  '需要提供',
+  '无需提供',
+  '规则资料不完整',
+  '规则未完整确认',
+  '不推断为自动合并',
+] as const
+
+function expectKnownIdentityOnly(config: HTMLElement, project: string, repo: string, branch: string) {
+  expect(within(config).queryByTestId('project-rules')).toBeNull()
+  const known = within(config).getByTestId('project-config-known')
+  expect(known).toHaveTextContent(project)
+  expect(known).toHaveTextContent(repo)
+  expect(known).toHaveTextContent(branch)
+  for (const copy of STALE_RULE_COPY) {
+    expect(config).not.toHaveTextContent(copy)
+  }
+}
+
+const ruleCases = [
+  {
+    project: 'alpha',
+    repo: 'ai-daming/alpha',
+    branch: 'dev',
+    status: mixedStatus,
+    title: '自动交付：当前无需人工审批',
+    approval: '无需人工审批，但仍受独立评审、托管检查与合入条件约束',
+    spec: '需要提供',
+  },
+  {
+    project: 'beta',
+    repo: '本地仓库',
+    branch: 'release/v4',
+    status: mixedStatus,
+    title: '全部人工：所有交付需人工审批',
+    approval: '所有交付都需要人工审批',
+    spec: '无需提供',
+  },
+]
+
 describe('project identity and read-only config (#834)', () => {
   it('shows the same verifiable project, repo and branch in picker, new requirement, top bar and config', async () => {
     const user = userEvent.setup()
@@ -272,6 +360,38 @@ describe('project identity and read-only config (#834)', () => {
     expect(config).not.toHaveTextContent('alpha/alpha')
   })
 
+  it('keeps rendering a successful legacy status response that omits approval', async () => {
+    const user = userEvent.setup()
+    mockFetch(
+      projects((path) => {
+        if (path === '/api/status') {
+          return jsonResponse({
+            projects: [
+              {
+                name: 'alpha',
+                kind: 'github',
+                base: 'main',
+                manual: true,
+                require_spec: false,
+                repo: 'ai-daming/alpha',
+                queue: [],
+              },
+            ],
+          })
+        }
+      }),
+    )
+    render(<Workspace />)
+    await screen.findByTestId('start-project-identity')
+    await user.click(screen.getByRole('button', { name: '项目配置' }))
+    const config = screen.getByTestId('project-config')
+    expect(within(config).queryByTestId('project-config-known')).toBeNull()
+    const rules = within(config).getByTestId('project-rules')
+    expect(rules).toHaveTextContent('全部人工（规则资料不完整）')
+    expect(rules).toHaveTextContent('交付规则资料未返回')
+    expect(rules).toHaveTextContent('无需提供')
+  })
+
   it('reports incomplete delivery rules with their error and preserves returned lists', async () => {
     const user = userEvent.setup()
     mockFetch(
@@ -336,75 +456,139 @@ describe('project identity and read-only config (#834)', () => {
     )
 
     await user.click(screen.getByRole('button', { name: '刷新项目资料' }))
-    const notice = await within(screen.getByTestId('project-config')).findByRole('alert')
-    expect(notice).toHaveTextContent('读取项目资料失败')
-    expect(notice).toHaveTextContent('读取范围：/api/status · 项目 alpha')
-    expect(notice).toHaveTextContent('已保留上次已知的项目、仓库与目标分支')
-    expect(notice).toHaveTextContent('不再作为当前规则显示')
-    expect(notice).not.toHaveTextContent('secret')
-    const config = screen.getByTestId('project-config')
+    let config = screen.getByTestId('project-config')
+    const alphaNotice = await within(config).findByRole('alert')
+    expect(alphaNotice).toHaveTextContent('读取项目资料失败')
+    expect(alphaNotice).toHaveTextContent('读取范围：/api/status · 项目 alpha')
+    expect(alphaNotice).toHaveTextContent('已保留上次已知的项目、仓库与目标分支')
+    expect(alphaNotice).toHaveTextContent('不再作为当前规则显示')
+    expect(alphaNotice).not.toHaveTextContent('secret')
     // Identity and branch survive the failed read; the previous "paths" rule
     // must not be presented as the current effective rule.
-    expect(within(config).getByTestId('project-rules')).toHaveTextContent('ai-daming/alpha')
-    expect(within(config).getByTestId('project-rules')).toHaveTextContent('dev')
-    expect(within(config).getByTestId('project-rules')).toHaveTextContent('规则资料不完整，不推断为自动合并')
-    expect(config).not.toHaveTextContent('docs/**')
-    expect(config).not.toHaveTextContent('按保护规则：受保护路径')
+    expectKnownIdentityOnly(config, 'alpha', 'ai-daming/alpha', 'dev')
 
     await user.selectOptions(screen.getByLabelText('选择项目'), 'beta')
     await waitFor(() =>
-      expect(within(screen.getByTestId('project-config')).getByTestId('project-rules')).toHaveTextContent(
-        'release/v4',
+      expect(within(screen.getByTestId('project-config')).getByRole('alert')).toHaveTextContent(
+        '读取范围：/api/status · 项目 beta',
       ),
     )
-    const betaConfig = screen.getByTestId('project-config')
-    expect(within(betaConfig).getByTestId('project-rules')).toHaveTextContent('beta')
-    expect(betaConfig).not.toHaveTextContent('ai-daming/alpha')
-    expect(betaConfig).toHaveTextContent('读取范围：/api/status · 项目 beta')
-    // beta's previous manual rule is stale after the failed read too.
-    expect(within(betaConfig).getByTestId('project-rules')).toHaveTextContent(
-      '规则资料不完整，不推断为自动合并',
-    )
-    expect(betaConfig).not.toHaveTextContent('全部人工：所有交付需人工审批')
+    config = screen.getByTestId('project-config')
+    expectKnownIdentityOnly(config, 'beta', '本地仓库', 'release/v4')
+    expect(config).not.toHaveTextContent('ai-daming/alpha')
   })
 
-  it('marks a project omitted by a partial status response and keeps its previous known facts', async () => {
-    const user = userEvent.setup()
-    let statusCalls = 0
-    mockFetch(
-      projects((path) => {
-        if (path !== '/api/status') return
-        statusCalls++
-        if (statusCalls === 1) return jsonResponse(fullStatus())
-        return jsonResponse({ projects: [fullStatus().projects[0]] })
-      }),
-    )
-    render(<Workspace />)
-    await waitFor(() =>
-      expect(screen.getByTestId('start-project-identity')).toHaveTextContent('ai-daming/alpha'),
-    )
-    await user.selectOptions(screen.getByLabelText('选择项目'), 'beta')
-    await waitFor(() =>
-      expect(screen.getByTestId('start-project-identity')).toHaveTextContent('release/v4'),
-    )
-    await user.click(screen.getByRole('button', { name: '项目配置' }))
-    await user.click(screen.getByRole('button', { name: '刷新项目资料' }))
-    const config = screen.getByTestId('project-config')
-    const notice = await within(config).findByTestId('project-config-notice')
-    expect(notice).toHaveTextContent('本次项目资料未返回“beta”')
-    expect(notice).toHaveTextContent('读取范围：/api/status 项目列表')
-    expect(notice).toHaveTextContent('已保留上次已知的项目、仓库与目标分支')
-    expect(notice).toHaveTextContent('不再作为当前规则显示')
-    // Identity and branch survive, but beta's previously returned manual rule
-    // must not be presented as still effective after being omitted.
-    expect(within(config).getByTestId('project-rules')).toHaveTextContent('release/v4')
-    expect(within(config).getByTestId('project-rules')).toHaveTextContent(
-      '规则资料不完整，不推断为自动合并',
-    )
-    expect(config).not.toHaveTextContent('全部人工：所有交付需人工审批')
-    expect(config).not.toHaveTextContent('ai-daming/alpha')
-    expect(config).not.toHaveTextContent('“alpha”')
-  })
+  it.each(ruleCases)(
+    'shows only known identity after a failed status refresh for $project and restores rules after success',
+    async (c) => {
+      const user = userEvent.setup()
+      let statusCalls = 0
+      mockFetch(
+        projects((path) => {
+          if (path !== '/api/status') return
+          statusCalls++
+          if (statusCalls === 2) {
+            return new Response(JSON.stringify({ error: 'internal' }), {
+              status: 503,
+              headers: { 'Content-Type': 'application/json' },
+            })
+          }
+          return jsonResponse(c.status())
+        }),
+      )
+      render(<Workspace />)
+      await screen.findByLabelText('选择项目')
+      if (c.project !== 'alpha') {
+        await user.selectOptions(screen.getByLabelText('选择项目'), c.project)
+      }
+      await waitFor(() =>
+        expect(screen.getByTestId('start-project-identity')).toHaveTextContent(c.repo),
+      )
+      await waitFor(() =>
+        expect(screen.getByTestId('start-project-identity')).toHaveTextContent(c.branch),
+      )
+      await user.click(screen.getByRole('button', { name: '项目配置' }))
+      let config = screen.getByTestId('project-config')
+      expect(within(config).getByTestId('project-rules')).toHaveTextContent(c.title)
+      expect(within(config).getByTestId('project-rules')).toHaveTextContent(c.approval)
+      expect(within(config).getByTestId('project-rules')).toHaveTextContent(c.spec)
+
+      await user.click(screen.getByRole('button', { name: '刷新项目资料' }))
+      const notice = await within(config).findByRole('alert')
+      expect(notice).toHaveTextContent('读取项目资料失败')
+      expect(notice).toHaveTextContent(`读取范围：/api/status · 项目 ${c.project}`)
+      expect(notice).toHaveTextContent('已保留上次已知的项目、仓库与目标分支')
+      config = screen.getByTestId('project-config')
+      expectKnownIdentityOnly(config, c.project, c.repo, c.branch)
+
+      await user.click(screen.getByRole('button', { name: '刷新项目资料' }))
+      await waitFor(() =>
+        expect(
+          within(screen.getByTestId('project-config')).queryByTestId('project-config-notice'),
+        ).toBeNull(),
+      )
+      config = screen.getByTestId('project-config')
+      expect(within(config).getByTestId('project-rules')).toHaveTextContent(c.title)
+      expect(within(config).getByTestId('project-rules')).toHaveTextContent(c.approval)
+      expect(within(config).getByTestId('project-rules')).toHaveTextContent(c.spec)
+    },
+  )
+
+  it.each(ruleCases)(
+    'shows only known identity when a partial status response omits $project and restores rules after success',
+    async (c) => {
+      const user = userEvent.setup()
+      let statusCalls = 0
+      mockFetch(
+        projects((path) => {
+          if (path !== '/api/status') return
+          statusCalls++
+          const status = c.status()
+          if (statusCalls === 2) {
+            return jsonResponse({
+              projects: status.projects.filter((p) => p.name !== c.project),
+            })
+          }
+          return jsonResponse(status)
+        }),
+      )
+      render(<Workspace />)
+      await screen.findByLabelText('选择项目')
+      if (c.project !== 'alpha') {
+        await user.selectOptions(screen.getByLabelText('选择项目'), c.project)
+      }
+      await waitFor(() =>
+        expect(screen.getByTestId('start-project-identity')).toHaveTextContent(c.repo),
+      )
+      await waitFor(() =>
+        expect(screen.getByTestId('start-project-identity')).toHaveTextContent(c.branch),
+      )
+      await user.click(screen.getByRole('button', { name: '项目配置' }))
+      let config = screen.getByTestId('project-config')
+      expect(within(config).getByTestId('project-rules')).toHaveTextContent(c.title)
+      expect(within(config).getByTestId('project-rules')).toHaveTextContent(c.approval)
+      expect(within(config).getByTestId('project-rules')).toHaveTextContent(c.spec)
+
+      await user.click(screen.getByRole('button', { name: '刷新项目资料' }))
+      const notice = await within(config).findByTestId('project-config-notice')
+      expect(notice).toHaveTextContent(`本次项目资料未返回“${c.project}”`)
+      expect(notice).toHaveTextContent('读取范围：/api/status 项目列表')
+      expect(notice).toHaveTextContent('已保留上次已知的项目、仓库与目标分支')
+      config = screen.getByTestId('project-config')
+      expectKnownIdentityOnly(config, c.project, c.repo, c.branch)
+
+      await user.click(screen.getByRole('button', { name: '刷新项目资料' }))
+      await waitFor(() =>
+        expect(
+          within(screen.getByTestId('project-config')).queryByTestId('project-config-notice'),
+        ).toBeNull(),
+      )
+      config = screen.getByTestId('project-config')
+      expect(within(config).getByTestId('project-rules')).toHaveTextContent(c.title)
+      expect(within(config).getByTestId('project-rules')).toHaveTextContent(c.approval)
+      expect(within(config).getByTestId('project-rules')).toHaveTextContent(c.spec)
+    },
+  )
 
   it('does not keep a removed remote repository as current when the project is returned again', async () => {
     const user = userEvent.setup()
@@ -469,9 +653,18 @@ describe('project identity and read-only config (#834)', () => {
         dispatchEvent: () => false,
       })),
     )
+    let statusCalls = 0
     mockFetch(
       projects((path) => {
-        if (path === '/api/status') return jsonResponse(fullStatus())
+        if (path !== '/api/status') return
+        statusCalls++
+        if (statusCalls === 2) {
+          return new Response(JSON.stringify({ error: 'internal' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
+        return jsonResponse(fullStatus())
       }),
     )
     render(<App />)
@@ -492,10 +685,30 @@ describe('project identity and read-only config (#834)', () => {
     expect(document.querySelector('.cv-app')).toHaveClass('show-menu')
     await user.click(screen.getByRole('button', { name: '项目配置' }))
     expect(document.querySelector('.cv-app')).not.toHaveClass('show-menu')
-    const config = screen.getByTestId('project-config')
+    let config = screen.getByTestId('project-config')
     expect(within(config).getByRole('heading', { name: '项目配置' })).toBeVisible()
     expect(within(config).getByTestId('project-rules')).toHaveTextContent('release/v4')
     expect(config).not.toHaveTextContent('ai-daming/alpha')
     expect(config).not.toHaveTextContent('dev')
+
+    // Narrow screen uses the same failed-read path: keep only known identity,
+    // then show the manual rule again after a successful refresh.
+    await user.click(screen.getByRole('button', { name: '刷新项目资料' }))
+    const notice = await within(config).findByRole('alert')
+    expect(notice).toHaveTextContent('读取项目资料失败')
+    expect(notice).toHaveTextContent('读取范围：/api/status · 项目 beta')
+    config = screen.getByTestId('project-config')
+    expectKnownIdentityOnly(config, 'beta', '本地仓库', 'release/v4')
+    await user.click(screen.getByRole('button', { name: '刷新项目资料' }))
+    await waitFor(() =>
+      expect(
+        within(screen.getByTestId('project-config')).queryByTestId('project-config-notice'),
+      ).toBeNull(),
+    )
+    config = screen.getByTestId('project-config')
+    expect(within(config).getByTestId('project-rules')).toHaveTextContent(
+      '全部人工：所有交付需人工审批',
+    )
+    expect(within(config).getByTestId('project-rules')).toHaveTextContent('无需提供')
   })
 })
