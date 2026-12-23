@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -352,6 +353,19 @@ func explicitWaitSpent(d *decision, now time.Time) bool {
 // holds for a human, and the delivery receipts stay recorded — the resume
 // re-enters the chain from them, never rewriting a write that the reads
 // show as done.
+// pauseWaitPromises strips the runner wait summary's automatic-recovery
+// promises before an exhaustion pause reuses the cause. During the
+// automatic backoff those sentences are true; once the budget is spent
+// they are false, and a pause line that still carries them contradicts
+// the 已暂停等待人工处理 heading beside it. Only the summary's own
+// promise sentences are removed — the failing stage, the real cause and
+// the preserved-record note stay verbatim; any other reason passes
+// through unchanged.
+var pauseWaitPromises = strings.NewReplacer(
+	"；系统将按退避计划到时重新检查；若届时仍符合领取条件将自动继续，无需人工介入。", "",
+	"；系统将按退避计划自动重新领取并继续，无需人工介入。", "",
+)
+
 func (s *Server) pauseWait(ctx context.Context, pr p.Project, i p.Issue, d *decision, w *extWait) error {
 	if x := d.Delivery; x != nil && x.Pending != "merge" && x.Pending != "close" && x.Pending != "review" && x.Pending != "publish" && x.Pending != "gate" {
 		// No write is in flight: the marker returns to its pre-write value
@@ -369,7 +383,7 @@ func (s *Server) pauseWait(ctx context.Context, pr p.Project, i p.Issue, d *deci
 	d.Hold = "paused"
 	head := fmt.Sprintf("自动等待 %d 次后仍未恢复，已暂停等待人工处理：", w.Count)
 	tail := "可通过恢复入口继续（系统会先核对实际远端状态再继续交付链，不重复已完成的写入），或取消任务。"
-	d.Detail = head + tailWithin(w.Reason, waitBudget-len([]rune(head))-len([]rune(tail))) + tail
+	d.Detail = head + tailWithin(pauseWaitPromises.Replace(w.Reason), waitBudget-len([]rune(head))-len([]rune(tail))) + tail
 	s.auditDelivery(pr, i, d, w.Kind, attemptPaused, d.Detail)
 	return d.save(ctx, pr, i.ID)
 }
