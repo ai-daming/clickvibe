@@ -14,6 +14,7 @@ import {
 import ProjectPage from './ProjectPage'
 import { normalizeConvView } from '../lib/derive'
 import type { FocusIssue, OpsLocateTarget } from './ops/contracts'
+import type { LogLocate, UsageLocate } from './ops/locate'
 import Canvas from './Canvas'
 import ChatPane from './ChatPane'
 import ConversationList from './ConversationList'
@@ -149,6 +150,10 @@ function ProjectDesk({
     }
   }, [details])
   const [railHidden, setRailHidden] = useState(false)
+  const [projectLocate, setProjectLocate] = useState<{
+    locate: LogLocate | UsageLocate
+    nonce: number
+  } | null>(null)
   const [convs, setConvs] = useState<ConvView[]>([])
   const [items, setItems] = useState<Item[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
@@ -186,6 +191,7 @@ function ProjectDesk({
   const loadingDetail = useRef(false)
   const listGen = useRef(0)
   const itemsGen = useRef(0)
+  const locateNonce = useRef(0)
   // The conversation the user intends to view, updated the moment a
   // selection is made (not on render): refreshes started by an older
   // view must follow the new target, never reopen the old conversation
@@ -365,6 +371,7 @@ function ProjectDesk({
     (id: string) => {
       setDeskNotice(null)
       setDetailError(null)
+      setProjectLocate(null)
       onFocusConsumed?.()
       void openConv(id)
       setPage('desk')
@@ -372,6 +379,29 @@ function ProjectDesk({
       onNavigate?.()
     },
     [openConv, onNavigate, onFocusConsumed],
+  )
+
+  // Project observation keeps issue/member/call locates inside the current
+  // project instead of bouncing to the system center. A locate belongs to
+  // its recorded project: a foreign project is handed to the shell, and a
+  // project switch remounts ProjectDesk so no old locate survives.
+  const handleLocate = useCallback(
+    (target: OpsLocateTarget) => {
+      setDetails(false)
+      if (target.view === 'collab') {
+        onLocate?.(target)
+        return
+      }
+      const targetProject = target.locate.project?.trim()
+      if (targetProject && targetProject !== current) {
+        onLocate?.(target)
+        return
+      }
+      setProjectLocate({ locate: target.locate, nonce: ++locateNonce.current })
+      setPage(target.view)
+      onNavigate?.()
+    },
+    [current, onLocate, onNavigate],
   )
 
   const refreshSelected = useCallback(
@@ -393,6 +423,7 @@ function ProjectDesk({
   const newRequirement = useCallback(() => {
     convGen.current++ // in-flight detail responses die here
     loadingDetail.current = false
+    setProjectLocate(null)
     selectedIdRef.current = null
     displayedIdRef.current = null
     setSelectedId(null)
@@ -451,6 +482,7 @@ function ProjectDesk({
   // session" — the request stays pending and is retried on the next load.
   useEffect(() => {
     if (!focusIssue || focusIssue.project !== current) return
+    setProjectLocate(null)
     const match = convs.find((c) => c.project === focusIssue.project && c.issue_id === focusIssue.issue)
     if (match) {
       void openConv(match.id)
@@ -538,6 +570,7 @@ function ProjectDesk({
 
   const openItem = (target: string, id: string) => {
     if (target !== current) return
+    setProjectLocate(null)
     const linked = convs.find((c) => c.issue_id === id)
     if (linked) select(linked.id)
     else {
@@ -550,6 +583,7 @@ function ProjectDesk({
   const go = (next: Page) => {
     onFocusConsumed?.()
     setDetails(false)
+    setProjectLocate(null)
     if (next === 'desk') newRequirement()
     else setPage(next)
     onNavigate?.()
@@ -557,6 +591,7 @@ function ProjectDesk({
   const search = useCallback(() => {
     onFocusConsumed?.()
     setDetails(false)
+    setProjectLocate(null)
     setPage('list')
     onNavigate?.()
     requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.cv-search input')?.focus())
@@ -646,7 +681,7 @@ function ProjectDesk({
         {!desk && active && (
           <div className="cv-page">
             <ProjectPage
-              key={page}
+              key={`${page}:${projectLocate?.nonce ?? 0}`}
               page={page}
               scope={scope}
               items={items}
@@ -654,7 +689,8 @@ function ProjectDesk({
               loading={itemsLoading}
               refresh={() => void refreshItems()}
               openIssue={openItem}
-              onLocate={onLocate}
+              onLocate={handleLocate}
+              initialLocate={projectLocate?.locate ?? null}
             />
           </div>
         )}
@@ -691,7 +727,7 @@ function ProjectDesk({
                   }
                   modelEnabled={modelEnabled}
                   roundTimeoutMs={roundTimeoutMs}
-                  {...{ onLocate }}
+                  onLocate={handleLocate}
                   {...approval}
                 />
               </section>
@@ -728,10 +764,7 @@ function ProjectDesk({
                   key={selectedId}
                   conv={conv}
                   item={selectedTurn}
-                  onLocate={onLocate && ((target) => {
-                    setDetails(false)
-                    onLocate(target)
-                  })}
+                  onLocate={handleLocate}
                   {...approval}
                 />
               </div>

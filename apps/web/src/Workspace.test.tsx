@@ -204,6 +204,7 @@ describe('Workspace issue details', () => {
         return jsonResponse({ project, issue: '42', members: [], review: { rounds: [], ready: false } })
       }
       if (path === discussion) return read()
+      if (path.startsWith('/api/logs?')) return jsonResponse({ events: [], complete: true })
       if (path === '/api/issues/discussion?project=beta&issue=42') {
         return jsonResponse({
           item: makeItem({ project: 'beta', issue: { id: '42', title: 'Beta 工单', body: '' } }),
@@ -216,18 +217,47 @@ describe('Workspace issue details', () => {
     return fetch
   }
 
-  it('opens the external issue and displays scoped progress, team, dependencies and records', async () => {
+  it('opens the external issue and keeps its records inside project observation', async () => {
     const fetch = setup()
     const onLocate = vi.fn()
-    render(<Workspace focusIssue={focusIssue} onLocate={onLocate} />)
+    function Desk() {
+      const [focus, setFocus] = useState<typeof focusIssue | null>(focusIssue)
+      return <Workspace focusIssue={focus} onFocusConsumed={() => setFocus(null)} onLocate={onLocate} />
+    }
+    render(<Desk />)
     const rail = within(await screen.findByRole('complementary', { name: '进展与详情' }))
     expect(rail.getByText('独立评审')).toBeInTheDocument()
     expect(rail.getByText(/reviewer-1/)).toBeInTheDocument()
     fireEvent.click(rail.getByText('依赖'))
     expect(rail.getByText('beta#42')).toBeVisible()
     fireEvent.click(rail.getByRole('button', { name: '执行日志' }))
-    expect(onLocate).toHaveBeenCalledWith({ view: 'logs', locate: { project: 'demo', issue: '42' } })
+    await waitFor(() =>
+      expect(fetch.mock.calls.map(([path]) => path)).toContain('/api/logs?project=demo&issue=42&page=1'),
+    )
+    expect(screen.getByLabelText('日志项目筛选')).toHaveValue('demo')
+    expect(screen.getByLabelText('日志项目筛选')).toBeDisabled()
+    expect(onLocate).not.toHaveBeenCalled()
     expect(fetch.mock.calls.map(([path]) => path)).not.toContain('/api/conversations/talk')
+  })
+
+  it('navigates a project locate without an outer callback and closes narrow details', async () => {
+    const fetch = setup()
+    vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() })))
+    function Desk() {
+      const [focus, setFocus] = useState<typeof focusIssue | null>(focusIssue)
+      return <Workspace focusIssue={focus} onFocusConsumed={() => setFocus(null)} />
+    }
+    render(<Desk />)
+    await screen.findByLabelText('开发对话输入框')
+    const toggle = screen.getByRole('button', { name: '进展与详情面板' })
+    fireEvent.click(toggle)
+    const dialog = screen.getByRole('dialog', { name: '进展与详情' })
+    fireEvent.click(within(dialog).getByRole('button', { name: '执行日志' }))
+    await waitFor(() =>
+      expect(fetch.mock.calls.map(([path]) => path)).toContain('/api/logs?project=demo&issue=42&page=1'),
+    )
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(screen.getByLabelText('日志项目筛选')).toHaveValue('demo')
   })
 
   it('keeps a failed external entry retryable at the original project and issue', async () => {

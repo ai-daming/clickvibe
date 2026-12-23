@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import type { LogAttachmentView, LogEventView } from '../../api/types'
 import LogOriginal from './LogOriginal'
+import { attachmentStatusLabel } from './logOriginalModel'
 import { describeLocate, type LogLocate } from './locate'
 
 // LogList is the ONE reusable log list of the console (issue #646 wave 1).
@@ -58,6 +59,11 @@ function rowLocate(ev: LogEventView): RowLocate {
     session: ev.session,
     kind: ev.kind,
     agent: ev.agent,
+    call: ev.call,
+    model: ev.model,
+    provider: ev.provider,
+    result: ev.result,
+    messageId: ev.audit?.message_id,
   }
 }
 
@@ -81,10 +87,18 @@ function LogRow({
   const [expanded, setExpanded] = useState(false)
   const scope = [ev.project, ev.issue].filter(Boolean).join(' #')
   const canExpand = Boolean(ev.project && ev.issue && ev.id)
+  const missingScope = [!ev.project && '项目', !ev.issue && '工单号', !ev.id && '事件 ID'].filter(
+    Boolean,
+  )
+  const locatable = [
+    ev.project ? `项目 ${ev.project}` : '',
+    ev.issue ? `工单 #${ev.issue}` : '',
+    ev.id ? `事件 ${ev.id}` : '',
+  ].filter(Boolean)
   return (
     <li
       data-testid={`log-row-${ev.project ?? ''}-${ev.issue ?? ''}-${ev.id}`}
-      className="rounded-lg bg-surfaceRaised p-3 ring-1 ring-line"
+      className="min-w-0 rounded-lg bg-surfaceRaised p-3 ring-1 ring-line"
     >
       <div className="flex flex-wrap items-center gap-2 text-xs text-inkMuted">
         <span>{ev.time}</span>
@@ -93,9 +107,19 @@ function LogRow({
           {ev.agent}
           {ev.role ? ` · ${ev.role}` : ''}
         </span>
-        {scope && <span>{scope}</span>}
-        {ev.session && <span className="font-mono">{ev.session}</span>}
+        {ev.member && (ev.member.name || ev.member.specialist) && (
+          <span>
+            成员 {[ev.member.name, ev.member.specialist].filter(Boolean).join(' · ')}
+          </span>
+        )}
+        {scope && <span className="break-words">{scope}</span>}
+        {ev.session && <span className="break-all font-mono">{ev.session}</span>}
         {ev.profile?.name && <span>档案：{ev.profile.name}</span>}
+        {ev.call && <span className="break-all font-mono">调用 {ev.call}</span>}
+        {ev.model && <span>模型 {ev.model}</span>}
+        {ev.provider && <span>供应商 {ev.provider}</span>}
+        {ev.result && <span>结果 {ev.result}</span>}
+        {ev.artifact_status && <span>原件 {attachmentStatusLabel(ev.artifact_status)}</span>}
         {ev.project && ev.issue && onOpenIssue && (
           <button
             type="button"
@@ -136,13 +160,21 @@ function LogRow({
       </div>
       {ev.text && <p className="mt-1 whitespace-pre-wrap break-words text-sm">{ev.text}</p>}
       {ev.text_omitted && !ev.text && (
-        <p className="mt-1 whitespace-pre-wrap break-words text-sm text-inkMuted">
-          {ev.summary
-            ? `摘要：${ev.summary}`
-            : canExpand
-              ? '列表未包含正文，展开后按需读取原文。'
-              : '列表未包含正文，且缺少定位范围，无法展开原文。'}
-        </p>
+        <>
+          <p className="mt-1 whitespace-pre-wrap break-words text-sm text-inkMuted">
+            {ev.summary
+              ? `摘要：${ev.summary}`
+              : canExpand
+                ? '列表未包含正文，展开后按需读取原文。'
+                : '列表未包含正文，且缺少定位范围，无法展开原文。'}
+          </p>
+          {!canExpand && (
+            <p className="mt-1 break-words text-xs text-inkMuted">
+              缺少{missingScope.join('、') || '定位字段'}，无法展开原文；当前可定位范围：
+              {locatable.join(' · ') || '无可用定位字段'}。
+            </p>
+          )}
+        </>
       )}
       {ev.text_omitted && !!ev.text && (
         <p className="mt-1 text-xs text-inkMuted">列表包含摘要，展开可核对原文位置、journal 与附件。</p>
