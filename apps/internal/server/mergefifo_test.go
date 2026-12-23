@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,6 +47,16 @@ type fifoHost struct {
 	records    int
 	seq        int
 	blockMerge chan struct{} // when set, Merge blocks until it is closed
+	// #769: publish gating and overlap detection for the parallel-delivery
+	// regressions. When publishBlockBranch names a branch, Publish on that
+	// branch signals publishEntered once and waits for publishRelease.
+	publishBlockBranch string
+	publishEntered     chan struct{}
+	publishRelease     chan struct{}
+	// merging counts concurrent Merge calls; mergeOverlap records every
+	// observation of more than one merge in flight.
+	merging      int32
+	mergeOverlap int32
 }
 
 func newFifoHost(t *testing.T, dir string, issues ...string) *fifoHost {
@@ -76,6 +87,15 @@ func (h *fifoHost) Create(_ context.Context, title, body, id string) (p.Issue, e
 	h.issues = append(h.issues, i)
 	return i, nil
 }
+
+func (h *fifoHost) FindCreate(_ context.Context, requestID string) (p.Issue, bool, error) {
+	for _, i := range h.issues {
+		if i.ID == requestID {
+			return i, true, nil
+		}
+	}
+	return p.Issue{}, false, nil
+}
 func (h *fifoHost) Base(context.Context) (string, error) { return h.base, nil }
 func (h *fifoHost) Comments(_ context.Context, id string) ([]p.Comment, error) {
 	return h.comments[id], nil
@@ -91,6 +111,12 @@ func (h *fifoHost) Lookup(_ context.Context, _ string, branch string) (p.PR, err
 	return p.PR{}, nil
 }
 func (h *fifoHost) Publish(_ context.Context, _ p.Issue, branch, head, base, _ string) (p.PR, error) {
+	if branch == h.publishBlockBranch && h.publishRelease != nil {
+		if h.publishEntered != nil {
+			h.publishEntered <- struct{}{}
+		}
+		<-h.publishRelease
+	}
 	pr := h.prs[branch]
 	if pr == nil {
 		h.seq++
@@ -102,6 +128,10 @@ func (h *fifoHost) Publish(_ context.Context, _ p.Issue, branch, head, base, _ s
 }
 func (h *fifoHost) RecordReview(context.Context, p.PR, p.Review) error { h.records++; return nil }
 func (h *fifoHost) Merge(_ context.Context, pr p.PR) error {
+	if atomic.AddInt32(&h.merging, 1) != 1 {
+		atomic.AddInt32(&h.mergeOverlap, 1)
+	}
+	defer atomic.AddInt32(&h.merging, -1)
 	if h.blockMerge != nil {
 		<-h.blockMerge
 	}

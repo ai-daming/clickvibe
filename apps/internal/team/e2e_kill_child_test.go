@@ -6,7 +6,7 @@ package team
 // process mid-launch and prove the durable journal keeps what was already
 // on disk — something an in-process test can never observe on itself.
 //
-// Two child modes, selected by CV_E2E_CHILD:
+// Two child modes, selected by E2E_CHILD:
 //
 //   - launch: a real Run whose Lead CLI is a fixture codex that writes a
 //     native session file, emits a raw stdout line and then blocks. The
@@ -42,9 +42,9 @@ import (
 )
 
 func TestE2EJournalChild(t *testing.T) {
-	mode := os.Getenv("CV_E2E_CHILD")
+	mode := os.Getenv("E2E_CHILD")
 	if mode == "" {
-		t.Skip("child-only entry point; the driver runs this binary with CV_E2E_CHILD set")
+		t.Skip("child-only entry point; the driver runs this binary with E2E_CHILD set")
 	}
 	claim := os.Getenv("CV_E2E_CLAIM")
 	if claim == "" {

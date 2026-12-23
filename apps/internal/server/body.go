@@ -70,7 +70,7 @@ func proposalAnnounce(id string, current p.Issue, prop *proposal) string {
 // it holds. An in-flight write is never replaced, and a closed issue — which
 // can never take another body write — accepts no proposal at all.
 func (s *Server) proposeBody(ctx context.Context, key string, prop p.Proposal) error {
-	j, unlock, err := s.locked(key)
+	j, unlock, err := s.locked(ctx, key)
 	if err != nil {
 		return err
 	}

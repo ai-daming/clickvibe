@@ -2,9 +2,12 @@ package server
 
 // One bounded merge-lane step: dispatching the head candidate's mechanical
 // re-verification, and accepting its result back into the normal publish,
-// CI, approval and merge chain. Both run under the project lock and never
-// under the server-wide state: lanes of different projects never block each
-// other's claims, heartbeats or deliveries.
+// CI, approval and merge chain. Both run under the head issue's keyed
+// write authority — the dispatch takes it nonblockingly in queueTurn, the
+// Finish path holds it with the project merge guard — and never under the
+// server-wide state: lanes of different projects never block each other's
+// claims, heartbeats or deliveries, and a busy head yields its lane turn
+// instead of blocking any other work.
 //
 // The acceptance side proves the synthesis itself: the result must echo the
 // recorded review untouched, the synthesized commit must have exactly the
@@ -28,11 +31,36 @@ import (
 // queueTurn advances one project's lane by at most one bounded step: it
 // dispatches the head candidate's mechanical re-verification when the lane
 // is free, reclaims a dead verify lease, or reconciles a published head.
-// Caller holds the project lock.
+// Self-locking: the lane is snapshotted outside any lock, the head's issue
+// authority is taken nonblockingly, and the head position is re-read under
+// that authority before any recheck or dispatch. A busy head — a Finish, a
+// delivery or another writer holding the issue — is never bypassed: the
+// lane's order forbids a later candidate from moving ahead of it, so the
+// whole turn yields and the next poll retries. The turn holds exactly one
+// issue's lock and never waits for another issue's; the network reads of
+// the recheck run under the head's issue authority alone. The caller holds
+// no lock.
 func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expiredOnly bool) (p.Job, error) {
 	lane, err := s.laneScan(ctx, pr)
 	if err != nil || len(lane) == 0 {
 		return p.Job{}, err
+	}
+	headID := lane[0].id
+	unlock, ok := s.tryLockIssue(ctx, pr.Name, headID)
+	if !ok {
+		return p.Job{}, nil
+	}
+	defer unlock()
+	// The snapshot predates the authority: the head may have cleared,
+	// resolved or been overtaken by nothing — new positions only ever get
+	// larger sequences — so re-read the lane and resume only when the
+	// locked issue still heads it.
+	lane, err = s.laneScan(ctx, pr)
+	if err != nil {
+		return p.Job{}, err
+	}
+	if len(lane) == 0 || lane[0].id != headID {
+		return p.Job{}, nil
 	}
 	head := lane[0]
 	if head.d.Delivery != nil {
@@ -345,6 +373,7 @@ func laneCarriesFormalBasis(rounds []p.Review) bool {
 // result. Each interruption counts as a failure. Below the limit the
 // candidate can safely wait for a fresh dispatch because the Runner
 // left the reviewed branch untouched.
+// Called from queueTurn with the head issue's keyed lock held.
 func (s *Server) queueReclaim(ctx context.Context, pr p.Project, head laneRef) (p.Job, error) {
 	s.leases.Lock()
 	l := s.active[head.d.Lane.Claim]
@@ -378,7 +407,7 @@ func (s *Server) queueReclaim(ctx context.Context, pr p.Project, head laneRef) (
 // wait after a typed transient read failure: the slot is reverted so the
 // due pass re-dispatches the synthesis, and the persisted backoff gates
 // it. A lost read leaves the failure streak unchanged.
-// Caller holds the project lock.
+// Caller holds the issue's keyed lock.
 func (s *Server) queueWait(ctx context.Context, pr p.Project, i p.Issue, d *decision, cause error) error {
 	if slot := d.Lane; slot != nil {
 		slot.Stage, slot.Claim = laneWait, ""
@@ -390,7 +419,12 @@ func (s *Server) queueWait(ctx context.Context, pr p.Project, i p.Issue, d *deci
 // dispatched job; the Server validates the synthesized candidate against
 // the lane position and the current remote truth before it re-enters the
 // normal publish and merge chain. Nothing here wakes a model or reuses an
-// approval. Caller holds the project lock.
+// approval. Caller holds the head issue's keyed lock, so a queue dispatch
+// of the same issue cannot race the acceptance. The shared lane stays
+// safe without the merge guard here: the head identity is bound to this
+// claim, later positions only ever take larger sequences, and the
+// lane-touching calls deeper in the chain (the parking and the landing)
+// take the guard themselves.
 func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error {
 	j, err := s.current(key, true)
 	if err != nil {

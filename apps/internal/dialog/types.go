@@ -9,10 +9,16 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
 // message is one turn of a shared intake conversation.
 type Message struct {
+	// ID is the connector's stable identity for this original message; Intake
+	// uses it to key each model call record to the message it came from.
+	ID           string       `json:"id,omitempty"`
+	Seq          int64        `json:"seq,omitempty"`
 	DraftVersion int          `json:"draft_version,omitempty"`
 	At           time.Time    `json:"at"`
 	Role         string       `json:"role"` // user, assistant or private Server notification
@@ -160,7 +166,20 @@ const (
 )
 
 type Request struct {
-	Scope       string
+	Scope string
+	// IntakeScope is the stable private visibility identity of this
+	// conversation, supplied by the Connector alongside the temporary
+	// callback Scope. Intake uses it to key durable call evidence by the
+	// original conversation; archival writes are still authenticated and
+	// resolved to the Connector's bound scope server-side.
+	IntakeScope *protocol.IntakeScope `json:"intake_scope,omitempty"`
+	// ArchiveToken is the Connector-persisted conversation archive
+	// credential: it stays valid across restarts so captured call evidence
+	// can be handed off without waiting for another user round.
+	ArchiveToken string `json:"archive_token,omitempty"`
+	// ArchiveSeq is the sequence base of the message or decision that
+	// triggered this round; each actual model call takes ArchiveSeq+n.
+	ArchiveSeq  int64 `json:"archive_seq,omitempty"`
 	Project     string
 	Feishu      bool
 	Messages    []Message

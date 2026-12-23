@@ -23,7 +23,7 @@ func (c *Config) setModel(t *testing.T, argv []string) {
 	c.Registry = intakeapi.NewRegistry(c.Token)
 	desk := httptest.NewServer(c.Registry)
 	t.Cleanup(desk.Close)
-	svc := httptest.NewServer(intake.Handler(intake.Config{Server: desk.URL, Model: argv, ModelTimeout: 10}, c.Token))
+	svc := httptest.NewServer(intake.Handler(intake.Config{Server: desk.URL, Model: argv, ModelTimeout: 10, DataDir: t.TempDir()}, c.Token))
 	t.Cleanup(svc.Close)
 	c.Intake = Endpoint{URL: svc.URL, Timeout: 20}
 }

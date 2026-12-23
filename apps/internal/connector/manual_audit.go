@@ -36,11 +36,12 @@ func manualEntry(src string, action string) string {
 	}
 }
 
-// manualAuditEvent builds the human audit event the Server would record for
+// manualAuditEvent builds the human audit event the Server records for
 // this action, used when the channel itself refuses an attempt before
 // desk.Act (a stale candidate/proposal/status). The Server remains the only
-// archive writer through the optional AuditRecorder interface; an absent
-// recorder (test doubles, older desks) simply records nothing.
+// archive writer; the fact goes through the connector's durable local ledger
+// and PreserveAudit with a detached context, so an ended or canceled request
+// still leaves recoverable evidence.
 func manualAuditEvent(a protocol.Action, outcome, reason, effect string) protocol.Event {
 	text := a.Text
 	version := ""
@@ -51,7 +52,7 @@ func manualAuditEvent(a protocol.Action, outcome, reason, effect string) protoco
 		text = a.Digest
 		version = a.Digest
 	}
-	return protocol.Event{
+	e := protocol.Event{
 		Project:   a.Project,
 		Issue:     a.Issue,
 		Role:      "human",
@@ -71,14 +72,18 @@ func manualAuditEvent(a protocol.Action, outcome, reason, effect string) protoco
 			Effect:    effect,
 		},
 	}
+	// Deterministic ID so the connector-local ledger can preserve the fact
+	// and a replay of the same refusal/attempt is idempotent on the Server.
+	e.ID = auditHash("manual-audit", e.Project, e.Issue, e.Role, e.Agent, e.Kind, e.Text, e.Candidate,
+		e.Audit.Source, e.Audit.Entry, e.Audit.Actor, e.Audit.RequestID, e.Audit.MessageID,
+		e.Audit.Version, e.Audit.Outcome, e.Audit.Reason, e.Audit.Effect)
+	return e
 }
 
-func recordManualAudit(ctx context.Context, desk protocol.Desk, e protocol.Event, secrets []string, logf func(string, ...any)) {
-	r, ok := desk.(protocol.AuditRecorder)
-	if !ok {
+func (e *Engine) recordManualAudit(ctx context.Context, ev protocol.Event) {
+	_ = ctx // the ledger/preserver detaches the write from request cancellation
+	if e == nil {
 		return
 	}
-	if err := r.RecordAudit(ctx, e); err != nil && logf != nil {
-		logf("intake: 人工操作审计未持久化: %s", errMessage(err, secrets))
-	}
+	e.preserveAuditEvent(ev, e.secrets, e.logf, "人工操作审计")
 }

@@ -148,9 +148,10 @@ type member struct {
 	wt              string
 	start           string // real base of the member's worktree
 	hist            []string
-	histGen         int  // bumped on every context rotation; a finishing call with an older generation never writes back
-	launchSeq       int  // this member's actual CLI launches across the run, 1-based; guarded by t.mu
-	sessionNoteDone bool // the no-session persistence note was already logged once (t.mu)
+	histGen         int       // bumped on every context rotation; a finishing call with an older generation never writes back
+	launchSeq       int       // this member's actual CLI launches across the run, 1-based; guarded by t.mu
+	lastLaunch      launchRef // latest actual CLI launch, for native tool correlation; guarded by t.mu
+	sessionNoteDone bool      // the no-session persistence note was already logged once (t.mu)
 	stop            context.CancelFunc
 	item            string      // batch identity (request/position) of the member's current delegation
 	discussionFrom  string      // non-empty only while a worker answers a discussion; protected by t.mu
@@ -240,6 +241,7 @@ type team struct {
 	pendingReview *protocol.Review  // formal record whose persistence was not confirmed on this claim
 	pendingErr    error             // last bounded cause for the pending record
 	evSeq         int
+	evdSeq        map[string]int    // per-kind per-member evidence record sequences (#642, tools.go); guarded by mu
 	logErr        error
 	originalMu    sync.Mutex
 	originals     map[string]bool // digests of beyond-limit model originals this team already spooled
@@ -268,7 +270,9 @@ type team struct {
 	cooldowns *modelCooldownStore // shared per-model cooldown across runs
 	idleWaits int                 // consecutive Lead cv_wait calls with no active workers (Lead goroutine only)
 
-	sessMu sync.Mutex // serializes the claim directory's session record file
+	sessMu   sync.Mutex     // serializes the claim directory's session record file
+	sceneMu  sync.Mutex     // serializes exception-scene evidence capture (sequence allocation and spool open)
+	sceneSeq map[string]int // last scene sequence per (delegation, member); the disk scan seeds it when nil
 
 	// stopRun cancels the run's activity context the moment the transient
 	// model-service signal fires, so slow co-members stop at once. Set once
@@ -612,8 +616,16 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			t.mu.Lock()
 			member := t.members[out.To]
 			d := 0
+			sceneWT := ""
+			state := ""
 			if member != nil && member.role == "worker" {
 				d = member.deleg
+				sceneWT = member.wt
+				if member.running {
+					state = "running"
+				} else if t.busy[out.To] {
+					state = "queued"
+				}
 				if t.busy[out.To] && member.stop != nil {
 					member.stop()
 					member.stop = nil
@@ -631,6 +643,29 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 				delete(t.inbox, out.To)
 			}
 			t.mu.Unlock()
+			if member != nil && member.role == "worker" {
+				// The withdrawal destroys the member's round and eventually its
+				// worktree: preserve the unintegrated state as a scene record
+				// before the workspace cleanup can erase it.
+				t.captureScene(member, nil, time.Time{}, "withdrawn",
+					"withdrawn by lead: "+oneLine(out.Summary), "",
+					sceneWorktreeGap(sceneWT)...)
+				// The withdrawal effect, as its own lifecycle record: when it landed
+				// (running or queued), that the pending result and the undelivered
+				// inbox were dropped, and the Lead's summary.
+				cause := "undelivered inbox dropped, pending result withdrawn"
+				switch state {
+				case "running":
+					cause = "stopped while running: session cancelled, " + cause
+				case "queued":
+					cause = "stopped while queued: " + cause
+				}
+				summary, _ := t.evidenceBody(out.Summary)
+				t.emitLifecycle(member, "withdrawn", cause, map[string]string{
+					"bodies/summary.txt":    summary,
+					"bodies/delegation.txt": fmt.Sprintf("%d", d),
+				})
+			}
 			// The withdrawal is recorded against the delegation round it
 			// stopped, so history stays attributed after a later revival of
 			// the same member ID.
@@ -1076,6 +1111,15 @@ func (t *team) assign(ctx context.Context, out operation) error {
 		// pasted into the assignment; the member's own prompt keeps the
 		// original text.
 		_ = t.logEvent(ctx, protocol.Event{Agent: "lead", Role: "lead", Kind: "assign", To: a.ID, Text: protocol.Diagnostic(a.Task), Delegation: d})
+		// One lifecycle record per accepted delegation: the task the member took
+		// on and the round within this run, so the dispatch is the start of the
+		// state timeline the queued/running/end records continue.
+		taskBody, _ := t.evidenceBody(a.Task)
+		t.emitLifecycle(m, "dispatched", "", map[string]string{
+			"bodies/task.txt":       taskBody,
+			"bodies/delegation.txt": fmt.Sprintf("%d", d),
+			"bodies/specialist.txt": a.Specialist,
+		})
 		// Keep pending work private to this worker until the Lead integrates it.
 		// Capture against baseSnap so the result includes both rounds of edits.
 		start := baseSnap
@@ -1121,12 +1165,22 @@ func (t *team) assign(ctx context.Context, out operation) error {
 			defer t.wg.Done()
 			defer stop()
 			if t.sem != nil {
+				// Queued only when the capacity cap actually holds the member
+				// back: a named state between dispatch and running, so a
+				// withdrawal while queued has a start to pair with. A slot that
+				// is free at once goes straight to running.
 				select {
 				case t.sem <- struct{}{}:
 					defer func() { <-t.sem }()
-				case <-work.Done():
-					t.finishWorker(ctx, &workResult{id: s.a.ID, base: baseSnap, err: errStoppedQueued, item: s.a.item, deleg: s.m.deleg})
-					return
+				default:
+					t.emitLifecycle(s.m, "queued", "", nil)
+					select {
+					case t.sem <- struct{}{}:
+						defer func() { <-t.sem }()
+					case <-work.Done():
+						t.finishWorker(ctx, &workResult{id: s.a.ID, base: baseSnap, err: errStoppedQueued, item: s.a.item, deleg: s.m.deleg})
+						return
+					}
 				}
 			}
 			// The slot is ours (or capacity is uncapped), but the stop may have
@@ -1144,6 +1198,12 @@ func (t *team) assign(ctx context.Context, out operation) error {
 				t.finishWorker(ctx, &workResult{id: s.a.ID, base: baseSnap, err: errStoppedQueued, item: s.a.item, deleg: s.m.deleg})
 				return
 			}
+			// Running from here on: record the execution directory and the real
+			// base, so the dispatch traces to where the work actually happens.
+			t.emitLifecycle(s.m, "running", "", map[string]string{
+				"bodies/worktree.txt": t.nativeToolWorktreeLabel(s.m.wt),
+				"bodies/base.txt":     s.m.start,
+			})
 			// The worker holds a real slot and was not withdrawn in the meantime:
 			// record the actual start, stamped with the delegation it answers.
 			_ = t.logMemberEvent(ctx, s.m, protocol.Event{Kind: "worker_started", Text: s.a.item})
@@ -1188,6 +1248,35 @@ func (t *team) finishWorker(ctx context.Context, r *workResult) bool {
 		}
 	}
 	t.mu.Unlock()
+	// The state end: done with its summary, commits and base, or failed with
+	// its cause. One record per end, so the dispatch-to-end timeline closes.
+	outcome, cause := "done", ""
+	if r.err != nil {
+		outcome, cause = "failed", oneLine(protocol.Diagnostic(r.err.Error()))
+	}
+	if m := t.members[r.id]; m != nil {
+		sum, sumCut := t.evidenceBody(r.summary)
+		bodies := map[string]string{
+			"bodies/summary.txt": sum,
+			"bodies/commits.txt": strings.Join(r.commits, " "),
+			"bodies/base.txt":    r.base,
+		}
+		if sumCut {
+			bodies["bodies/gaps.txt"] = "bodies/summary.txt truncated at the archive cap"
+		}
+		// A normal end records the workspace while it is still alive — the
+		// actual working directory, HEAD and dirty state including untracked
+		// files — for every worker, with or without project checks and native
+		// tool calls. The run's cleanup cannot have reached the worktree yet
+		// (it joins the workers first), and withdrawal keeps its own earlier
+		// scene capture order, so only a done end takes this snapshot.
+		if r.err == nil && m.wt != "" {
+			for k, v := range t.endWorktreeSnapshot(ctx, m.wt) {
+				bodies[k] = v
+			}
+		}
+		t.emitLifecycle(m, outcome, cause, bodies)
+	}
 	if r.err != nil {
 		t.note("lead", fmt.Sprintf("worker %s failed: %v (item %s, round %d)", r.id, r.err, r.item, r.deleg))
 	} else if !r.answerOnly {
@@ -1321,7 +1410,7 @@ func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Re
 			// expose the cancellation instead of noting it and continuing.
 			return protocol.Result{}, false, ctx.Err()
 		}
-		t.note("lead", fmt.Sprintf("read project target failed: %s", redactSecrets(err.Error())))
+		t.note("lead", fmt.Sprintf("read project target failed: %s", t.failureCauseText(err.Error())))
 		return protocol.Result{}, false, nil
 	}
 	if target == "" {
@@ -2274,7 +2363,8 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		// The tick snapshot samples this live round under mu, and the size of
 		// the prompt it actually runs with is the member's context occupancy.
 		t.mu.Lock()
-		m.contextBytes, m.sessStart, m.prog = len(in), time.Now(), session.prog
+		sessStart := time.Now()
+		m.contextBytes, m.sessStart, m.prog = len(in), sessStart, session.prog
 		t.mu.Unlock()
 		// Two hard bounds cover one member round: the configured round timeout
 		// through the context, and the no-progress watchdog — a silent process
@@ -2307,8 +2397,9 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		}
 		// Sample the round-timeout cause before cancel erases it.
 		timedOut := cctx.Err() == context.DeadlineExceeded
+		var archiveErr error
 		if !reply {
-			if archiveErr := t.archiveOutputs(ctx, m); archiveErr != nil {
+			if archiveErr = t.archiveOutputs(ctx, m); archiveErr != nil {
 				t.note("lead", "Cannot retain "+m.id+" outputs: "+protocol.Diagnostic(archiveErr.Error()))
 			}
 		}
@@ -2323,6 +2414,12 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		outcome, cause := classifyLaunchOutcome(err, timedOut, watchCause, i+1 < len(ready), ctx.Err() != nil)
 		t.finishLaunch(session.launch, outcome, cause, stdout, session.used)
 		if err != nil {
+			// The interruption's scene is preserved before anything unwinds:
+			// the round's raw output, the recoverable worktree diff and the
+			// watchdog's own last-activity facts become a scene evidence
+			// record, so the fault stays queryable after the workspace goes.
+			t.captureScene(m, session.prog, sessStart, outcome, cause, stdout,
+				sceneArchiveGap(archiveErr)...)
 			if m.role == "worker" && !reply {
 				session.mu.Lock()
 				handed := session.next.Action == "done"

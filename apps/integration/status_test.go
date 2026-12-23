@@ -25,7 +25,7 @@ func TestHealthProbes(t *testing.T) {
 	})
 	for name, h := range map[string]http.Handler{
 		"server": desk.Handler("runner-key", "admin", "password", unexpected),
-		"intake": intake.Handler(intake.Config{Server: "http://private", Model: []string{"never-run"}}, "intake-key"),
+		"intake": intake.Handler(intake.Config{DataDir: t.TempDir(), Server: "http://private", Model: []string{"never-run"}}, "intake-key"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := httptest.NewRecorder()

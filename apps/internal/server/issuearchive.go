@@ -936,7 +936,7 @@ func (s *Server) lookupArchived(dir, id string, e p.Event) (dedup bool, err erro
 	if fp == eventFingerprint(e) {
 		return true, nil
 	}
-	return false, fmt.Errorf("event ID conflict")
+	return false, errAuditConflict
 }
 
 // IssueArchiveStatus is the reusable state view for the console and the

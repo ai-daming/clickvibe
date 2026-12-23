@@ -114,7 +114,7 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	registry := intakeapi.NewRegistry("separate")
 	callbacks := httptest.NewServer(registry)
 	defer callbacks.Close()
-	discussion := httptest.NewServer(intake.Handler(intake.Config{Server: callbacks.URL, Model: model}, "separate"))
+	discussion := httptest.NewServer(intake.Handler(intake.Config{DataDir: t.TempDir(), Server: callbacks.URL, Model: model}, "separate"))
 	defer discussion.Close()
 	ui, err := connector.New(desk, connector.Config{Registry: registry, Token: "separate", Intake: connector.Endpoint{URL: discussion.URL}, Feishu: connector.FeishuConfig{
 		AppID: "app", AppSecret: "secret", VerificationToken: "verify", Project: pr.Name, BaseURL: fs.URL, AllowedUsers: []string{"uid"}, Approvers: []string{"uid"},

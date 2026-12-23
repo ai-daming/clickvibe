@@ -24,6 +24,19 @@ import (
 func newFixtureDir(t *testing.T) (bin, dir string) {
 	t.Helper()
 	dir = t.TempDir()
+	bin = newFixtureDirIn(t, dir)
+	return bin, dir
+}
+
+// newFixtureDirIn roots the fake-bin tree in the resolved build cache of the
+// team directory dir — the same directory the run under test will use — so
+// the fixture stays inside the run's sandbox-writable set. When GOCACHE is
+// inherited both teams resolve that same root; when it is unset (managed CI)
+// each team resolves its own dir/gocache fallback, so the fixture team and
+// the run team must share one directory or the fake models lose their
+// writable state and the run dies on its first launch.
+func newFixtureDirIn(t *testing.T, dir string) (bin string) {
+	t.Helper()
 	root, err := (&team{dir: dir}).buildCache()
 	if err != nil {
 		t.Fatal(err)
@@ -32,7 +45,7 @@ func newFixtureDir(t *testing.T) (bin, dir string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(bin) })
-	return bin, dir
+	return bin
 }
 
 func parallelFixture(t *testing.T) (repo, bin, dir string) {
