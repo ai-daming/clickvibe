@@ -142,6 +142,8 @@ type Server struct {
 	storageTrend        []trendPoint
 	storageTrendLoaded  bool
 	storageTrendCorrupt bool
+	storageHistoryMu    sync.Mutex
+	storageHistoryState storageHistoryState
 	// Test seams, always nil in production. copyTrendPostWrite runs
 	// after the atomic rewrite and before the read-back verification so
 	// a test can corrupt the just-written history and exercise a real
@@ -270,6 +272,7 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 	if err := s.reconcileArtifactCleanup(); err != nil {
 		fmt.Fprintln(os.Stderr, "artifact cleanup:", Safe(err))
 	}
+	s.importStorageReclaimHistory()
 	// Audit facts preserved by an earlier process replay once the archive
 	// is writable again; a still-unavailable archive keeps them pending.
 	s.RecoverAuditPreservation(context.Background())

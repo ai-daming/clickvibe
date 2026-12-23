@@ -25,9 +25,14 @@ func TestStorageDetailContractLegacyEndpoint(t *testing.T) {
 			t.Errorf("legacy field missing: %s", key)
 		}
 	}
-	for _, key := range []string{"inventory", "log_budget", "failures", "history"} {
+	for _, key := range []string{"log_budget", "history"} {
+		if _, present := fields[key]; !present {
+			t.Errorf("wired field missing: %s", key)
+		}
+	}
+	for _, key := range []string{"inventory", "failures"} {
 		if _, present := fields[key]; present {
-			t.Errorf("unwired field %s must be omitted", key)
+			t.Errorf("unavailable field %s must be omitted", key)
 		}
 	}
 }
