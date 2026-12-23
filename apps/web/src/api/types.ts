@@ -36,6 +36,18 @@ export interface ProgressSummary {
   active_at?: string
   issue_url?: string
   pr_url?: string
+  members?: MemberProgress[]
+}
+
+export interface MemberProgress {
+  role: string
+  id: string
+  // queued, running, idle, stopped
+  state: string
+  // Whitelisted current activity label; absent when none applies.
+  activity?: string
+  // Seconds this member has spent in the current round; omitted when 0.
+  elapsed_seconds?: number
 }
 
 export interface ApprovalStats {
@@ -63,8 +75,30 @@ export interface Item {
   detail?: string
   // Structured automatic-wait fields: wait_kind distinguishes CI checks from
   // external retries; wait_next is the RFC3339 next moment rendered locally.
+  // Only automatic waits carry wait_kind: a dependency wait leaves it unset
+  // and signals through waiting_for instead.
   wait_kind?: string
   wait_next?: string
+  // Accumulated actually-executing seconds across all runs (running and
+  // merge-queue verification; waits, pauses, approvals and unanswered
+  // questions excluded). Optional: legacy servers omit it and it reads as 0.
+  run_seconds?: number
+  // RFC3339 start instant of the current execution round, present only
+  // while actively executing. Absent on legacy records and whenever there
+  // is no running clock — fall back to run_seconds alone, never extrapolate
+  // without it.
+  run_started_at?: string
+  // Dependency references the item is actually waiting on right now, same
+  // format as blocked_by. Present only on a dependency wait: an admission
+  // or label block, a CI wait or a retry leaves it unset even when
+  // blocked_by lists open items. Optional: legacy servers omit it and it
+  // reads as not waiting on dependencies.
+  waiting_for?: string[]
+  // Dependency references known for the item (native open blockers plus
+  // declared dependencies), same normalization — listed regardless of the
+  // block cause; see waiting_for for what it is actually waiting on.
+  // Optional: legacy servers omit it and it reads as no known dependencies.
+  blocked_by?: string[]
   pr: PR
   proposal?: Proposal
   progress?: ProgressSummary
@@ -153,6 +187,7 @@ export interface ConvView {
 export interface ProjectsResponse {
   projects: string[]
   model_enabled: boolean
+  round_timeout_ms?: number
 }
 
 export interface ItemsResponse {
@@ -422,6 +457,7 @@ export interface StorageAlertView {
   kind: string
   label: string
   detail: string
+  scope?: StorageScopeRef
 }
 
 export interface RunnerStorageView {
@@ -454,6 +490,8 @@ export interface CleanupEntryView {
   estimated_bytes: number
   released_bytes?: number
   failure?: string
+  estimated_allocated_bytes?: number
+  released_allocated_bytes?: number
 }
 
 export interface CleanupBatchView {
@@ -469,12 +507,118 @@ export interface CleanupBatchView {
   released_bytes?: number
   failure?: string
   reconciled?: boolean
+  estimated_allocated_bytes?: number
+  released_allocated_bytes?: number
 }
 
 export interface RetentionView {
   at: string
   batches: CleanupBatchView[]
   runs: CleanupBatchView[]
+}
+
+export interface StorageScopeRef {
+  source: string
+  project?: string
+  issue?: string
+}
+
+export type StorageInventoryKind =
+  | 'online_events'
+  | 'issue_archive'
+  | 'native_sessions'
+  | 'system_evidence'
+  | 'index'
+  | 'artifacts'
+  | 'workspace'
+  | 'cache'
+  | 'temporary_copy'
+
+export interface StorageGrowthWindow {
+  measured_days: number
+  bytes_per_day: number | null
+}
+
+export interface StorageGrowth {
+  days_7: StorageGrowthWindow
+  days_30: StorageGrowthWindow
+}
+
+export interface StorageInventoryGroup {
+  scope: StorageScopeRef
+  kind: StorageInventoryKind
+  allocated_bytes: number | null
+  growth?: StorageGrowth
+}
+
+export interface StorageInventoryEntry {
+  scope: StorageScopeRef
+  kind: StorageInventoryKind
+  retention: 'permanent' | 'expiring' | 'rebuildable' | 'unknown'
+  reason: string
+  logical_bytes: number | null
+  stored_bytes: number | null
+  allocated_bytes: number | null
+  pending_supplement?: number
+  expires_at?: string
+}
+
+export interface StorageInventoryView {
+  at: string
+  stale: boolean
+  truncated: boolean
+  groups: StorageInventoryGroup[]
+  entries: StorageInventoryEntry[]
+}
+
+export interface StorageLogBudgetView {
+  limit_bytes: number
+  warning_pct: number
+  warning_days: number
+  at?: string
+  allocated_bytes: number | null
+  growth?: StorageGrowth
+  projected_limit_at?: string
+}
+
+export interface StorageFailureView {
+  at: string
+  scope: StorageScopeRef
+  kind:
+    | 'collection_stale'
+    | 'collection_failed'
+    | 'permission_denied'
+    | 'disk_pressure'
+    | 'inode_pressure'
+    | 'write_failed'
+    | 'reclaim_failed'
+    | 'history_unavailable'
+  reason: string
+  safe_action?: string
+  pending_supplement?: number
+}
+
+export interface StorageHistoryEvent {
+  id: string
+  at: string
+  scope: StorageScopeRef
+  kind:
+    | 'version_change'
+    | 'config_change'
+    | 'process_fault'
+    | 'archive_gap'
+    | 'supplement'
+    | 'recovery'
+    | 'reclaim'
+  outcome?: string
+  detail?: string
+  version?: string
+  cleanup_batch?: string
+}
+
+export interface StorageHistoryView {
+  events: StorageHistoryEvent[]
+  truncated: boolean
 }
 
 export interface StorageResponse {
@@ -489,6 +633,10 @@ export interface StorageResponse {
   alerts: StorageAlertView[]
   notes?: string[]
   retention?: RetentionView
+  inventory?: StorageInventoryView
+  log_budget?: StorageLogBudgetView
+  failures?: StorageFailureView[]
+  history?: StorageHistoryView
 }
 
 export interface BoardFilterView {

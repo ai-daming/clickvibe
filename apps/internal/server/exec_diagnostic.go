@@ -52,6 +52,12 @@ func (s *Server) recordExecutionDiagnostic(key, runner string, d p.ExecutionDiag
 	}
 	for _, file := range files {
 		if strings.HasSuffix(file.Name(), "-"+d.ID+".json") {
+			if data, ok := readFactFile(filepath.Join(dir, file.Name())); ok {
+				var existing p.ExecutionDiagnostic
+				if json.Unmarshal(data, &existing) == nil && existing.ID == d.ID {
+					s.recordRunnerStorageDiagnostic(runner, existing)
+				}
+			}
 			return nil
 		}
 	}
@@ -61,6 +67,7 @@ func (s *Server) recordExecutionDiagnostic(key, runner string, d p.ExecutionDiag
 	if err := s.atomicWrite(filepath.Join(dir, name), d); err != nil {
 		return err
 	}
+	s.recordRunnerStorageDiagnostic(runner, d)
 	for _, file := range files[:max(0, len(files)+1-runnerDiagnosticLimit)] {
 		if err := os.Remove(filepath.Join(dir, file.Name())); err != nil && !os.IsNotExist(err) {
 			return err

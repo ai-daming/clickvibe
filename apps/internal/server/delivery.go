@@ -194,7 +194,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 				}
 			}
 		}
-		return s.release(key, i, &d)
+		return s.release(ctx, key, i, &d)
 	}
 	// Retain a verified candidate across a transient platform read, so the
 	// next claim can resume it after the Server's existing delivery backoff.
@@ -207,7 +207,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		if err := s.armWaitResult(ctx, pr, i, &d, Safe(cause), r); err != nil {
 			return err
 		}
-		return s.release(key, i, &d)
+		return s.release(ctx, key, i, &d)
 	}
 	// Only the exact interrupted delivery may use a claim-time round.
 	// Re-read the archive and the current history before accepting it.
@@ -253,7 +253,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		// otherwise miss. The round releases so the next claim reads the
 		// new basis; the old result and lease handling stay conservative.
 		if r.Status == "failed" && digest(fresh) != j.Digest {
-			return s.release(key, i, &d)
+			return s.release(ctx, key, i, &d)
 		}
 		if r.Status == "ready" && d.Proposal != nil {
 			if d.Proposal.Status == "applying" {
@@ -314,12 +314,12 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 			// The returned round's conclusion joins the issue's review
 			// history with its handoff facts.
 			d.Rounds = appendRound(d.Rounds, r.Review)
-			defer s.release(key, i, &d)
+			defer s.release(ctx, key, i, &d)
 			d.Ready = nil
 			d.Handoff = roundFromResult(r, reviewed, j.Issue, commentArrived)
 			return s.returnToLead(ctx, pr, i, &d, commentArrived)
 		}
-		return s.release(key, i, &d)
+		return s.release(ctx, key, i, &d)
 	}
 	if r.Status != "ready" {
 		switch r.Status {
@@ -338,16 +338,17 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		d.Hold = "needs_input"
 		d.Detail = r.Status + ": " + r.Summary
 		d.Wait = nil
+		s.applyLeaseRunToDecision(&d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 		if e := d.save(ctx, pr, i.ID); e != nil {
 			return e
 		}
-		return s.release(key, i, &d)
+		return s.release(ctx, key, i, &d)
 	}
 	if err := s.eligible(ctx, pr, fresh); err != nil {
 		if p.IsTransient(err) {
 			return waitResult(err)
 		}
-		_ = s.release(key, fresh, &d)
+		_ = s.release(ctx, key, fresh, &d)
 		return fmt.Errorf("submission: %w", err)
 	}
 	base, e := s.projectBase(ctx, pr)
@@ -377,7 +378,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 			}
 		}
 		d.Rounds = appendRound(d.Rounds, r.Review)
-		defer s.release(key, i, &d)
+		defer s.release(ctx, key, i, &d)
 		d.Handoff = roundFromResult(r, reviewed, j.Issue, issueEdited)
 		return s.returnToLead(ctx, pr, i, &d, issueEdited)
 	}
@@ -393,7 +394,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 			}
 		}
 		d.Rounds = appendRound(d.Rounds, r.Review)
-		defer s.release(key, i, &d)
+		defer s.release(ctx, key, i, &d)
 		d.Handoff = roundFromResult(r, reviewed, j.Issue, reason)
 		return s.returnToLead(ctx, pr, i, &d, reason)
 	}
@@ -415,7 +416,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		if err := s.parkCandidate(ctx, pr, i, &d, j, r, feedback, acceptCandidate); err != nil {
 			return err
 		}
-		return s.release(key, i, &d)
+		return s.release(ctx, key, i, &d)
 	}
 	old, e := h.Lookup(ctx, i.ID, j.Branch)
 	if e != nil {
@@ -469,7 +470,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 	// Publish, the review record and the completion announcement describe
 	// the platform's current version, never the copy the claim carried: a
 	// correction adopted mid-run must not leak stale text outward.
-	defer s.release(key, fresh, &d)
+	defer s.release(ctx, key, fresh, &d)
 	return s.publishCandidate(ctx, pr, fresh, i, &d, false)
 }
 
@@ -687,6 +688,7 @@ func (s *Server) uncertain(pr p.Project, i p.Issue, d *decision, cause error) er
 	d.Wait = nil
 	d.Hold = "needs_input"
 	d.Detail = d.Delivery.Pending + ": " + Safe(cause)
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	if e := d.save(context.Background(), pr, i.ID); e != nil {
 		return errors.Join(e, cause)
 	}
@@ -808,6 +810,7 @@ func (s *Server) pauseInterruptedCI(ctx context.Context, pr p.Project, i p.Issue
 	d.Hold = "paused"
 	d.Detail = p.Diagnostic("托管 CI 未完成，请在 GitHub 核对并重跑后恢复：" + Safe(err))
 	s.auditDelivery(pr, i, d, "checks", attemptPaused, d.Detail)
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	return d.save(ctx, pr, i.ID)
 }
 
@@ -887,6 +890,7 @@ func (s *Server) restGateRead(ctx context.Context, pr p.Project, i p.Issue, d *d
 	d.Wait = nil
 	d.Hold = "needs_input"
 	d.Detail = "checks: " + Safe(err)
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	if e := d.save(ctx, pr, i.ID); e != nil {
 		return errors.Join(e, err)
 	}
@@ -959,6 +963,7 @@ func (s *Server) awaitApproval(ctx context.Context, pr p.Project, i p.Issue, d *
 	if !x.Authorized {
 		s.captureApprovalContext(ctx, pr, x)
 	}
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	if e := d.save(ctx, pr, i.ID); e != nil {
 		return e
 	}
@@ -1046,6 +1051,7 @@ func (s *Server) returnToLeadDiag(ctx context.Context, pr p.Project, i p.Issue, 
 	laneClear(d)
 	d.Hold = ""
 	d.Detail = reason
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	return d.save(ctx, pr, i.ID)
 }
 
@@ -1380,6 +1386,7 @@ func (s *Server) landRead(ctx context.Context, pr p.Project, i p.Issue, d *decis
 	}
 	d.Hold = "needs_input"
 	d.Detail = "merge: " + Safe(err)
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	if e := d.save(ctx, pr, i.ID); e != nil {
 		return errors.Join(e, err)
 	}
@@ -1414,6 +1421,7 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 		d.Detail = "Partial delivery: " + d.Partial
 		x.Pending = ""
 		d.Wait = nil
+		s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 		if e := d.save(ctx, pr, i.ID); e != nil {
 			return e
 		}
@@ -1493,6 +1501,7 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	if key, _ := s.ownedLease(pr.Name, i.ID); key == "" && d.FinishNotice == "" {
 		d.FinishNotice = hash(pr.Name+"/"+i.ID, "finish")
 	}
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	if e := d.save(ctx, pr, i.ID); e != nil {
 		return e
 	}

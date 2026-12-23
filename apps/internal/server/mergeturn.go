@@ -40,7 +40,7 @@ import (
 // issue's lock and never waits for another issue's; the network reads of
 // the recheck run under the head's issue authority alone. The caller holds
 // no lock.
-func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expiredOnly bool) (p.Job, error) {
+func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expiredOnly bool) (res p.Job, err error) {
 	lane, err := s.laneScan(ctx, pr)
 	if err != nil || len(lane) == 0 {
 		return p.Job{}, err
@@ -84,6 +84,7 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expired
 		return p.Job{}, nil
 	}
 	if explicitWaitSpent(&d, s.now()) {
+		s.applyLeaseRunToDecision(&d, expiredKey, s.now())
 		if err := s.pauseWait(ctx, pr, p.Issue{ID: head.id}, &d, d.Wait); err != nil {
 			return p.Job{}, err
 		}
@@ -103,9 +104,15 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expired
 	}
 	defer s.progressOnSave(pr.Name, fresh, &d, d.revision)
 	if !admits(pr, fresh) {
-		if err := s.dropLease(expiredKey); err != nil {
-			return p.Job{}, err
-		}
+		// The following state transition (lane clear or withdrawal) saves
+		// the decision; carry the expired round into that same save and
+		// drop the lease once the transition has persisted it.
+		s.applyLeaseRunToDecision(&d, expiredKey, s.now())
+		defer func() {
+			if dropErr := s.dropLease(expiredKey); dropErr != nil {
+				err = errors.Join(err, dropErr)
+			}
+		}()
 	}
 	if fresh.Closed {
 		laneClear(&d)
@@ -284,6 +291,7 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expired
 		Board: s.board,
 	}
 	if slot.Stage == laneVerify {
+		s.applyLeaseRunToDecision(&d, expiredKey, s.now())
 		paused, err := s.queueCharge(ctx, pr, fresh, &d, "重验任务在 Runner 上中断，未能给出结果。", "")
 		if err != nil || paused {
 			if paused && err == nil {
@@ -377,12 +385,23 @@ func laneCarriesFormalBasis(rounds []p.Review) bool {
 func (s *Server) queueReclaim(ctx context.Context, pr p.Project, head laneRef) (p.Job, error) {
 	s.leases.Lock()
 	l := s.active[head.d.Lane.Claim]
-	live := l != nil && s.now().Before(l.Until)
+	live := l != nil && !l.Released && s.now().Before(l.Until)
+	var expired *lease
+	if l != nil && !live {
+		cp := *l
+		expired = &cp
+	}
 	s.leases.Unlock()
 	if live {
 		return p.Job{}, nil // the dispatched job is still running
 	}
 	d := head.d
+	if expired != nil {
+		// The lease expired without a result: the interrupted verification
+		// is charged only up to its own expiry line, into the same state
+		// transition this reclaim saves below.
+		applyLeaseRun(&d, expired, s.now())
+	}
 	i, err := s.hosts[pr.Name].Get(ctx, head.id)
 	if err != nil {
 		if p.IsTransient(err) {
@@ -461,7 +480,7 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 		if err != nil {
 			return err
 		}
-		return s.release(key, j.Issue, &d)
+		return s.release(ctx, key, j.Issue, &d)
 	}
 	d := head.d
 	slot := d.Lane
@@ -469,17 +488,17 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 	fresh, err := h.Get(ctx, i.ID)
 	if err != nil {
 		if p.IsTransient(err) {
-			return errors.Join(s.queueWait(ctx, pr, i, &d, err), s.release(key, i, &d))
+			return errors.Join(s.queueWait(ctx, pr, i, &d, err), s.release(ctx, key, i, &d))
 		}
 		return err
 	}
 	if policy(pr) != policy(j.Project) || policy(pr) != slot.Policy {
-		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "项目交付规则已变更，候选脱离队列交回审查。"), s.release(key, fresh, &d))
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "项目交付规则已变更，候选脱离队列交回审查。"), s.release(ctx, key, fresh, &d))
 	}
 	base, err := s.projectBase(ctx, pr)
 	if err != nil {
 		if p.IsTransient(err) {
-			return errors.Join(s.queueWait(ctx, pr, i, &d, err), s.release(key, i, &d))
+			return errors.Join(s.queueWait(ctx, pr, i, &d, err), s.release(ctx, key, i, &d))
 		}
 		return err
 	}
@@ -493,9 +512,9 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 			cause = "队列重验失败：未给出原因。"
 		}
 		if paused, err := s.queueCharge(ctx, pr, fresh, &d, cause, qv.Base); err != nil || paused {
-			return errors.Join(err, s.release(key, fresh, &d))
+			return errors.Join(err, s.release(ctx, key, fresh, &d))
 		}
-		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, cause), s.release(key, fresh, &d))
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, cause), s.release(ctx, key, fresh, &d))
 	}
 	// The target advanced while the checks ran: this synthesis is stale and
 	// the candidate re-queues for a fresh one. The branch still holds the
@@ -508,16 +527,17 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 		d.resetQueueFailures()
 		d.Hold = "queue"
 		d.Detail = "已进入合并队列：重验期间目标分支再次推进，将重新合成。"
+		s.applyLeaseRunToDecision(&d, key, s.now())
 		if err := d.save(ctx, pr, i.ID); err != nil {
 			return err
 		}
-		return s.release(key, fresh, &d)
+		return s.release(ctx, key, fresh, &d)
 	}
 	// The result must echo the recorded review byte for byte. A rewritten
 	// review would attribute a human judgment to a commit no human saw;
 	// the synthesized head is bound by the proofs below instead.
 	if r.Head == "" || !sameReview(slot.Review, r.Review) {
-		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "队列重验结果与派发的重验不一致，退回独立处理。"), s.release(key, fresh, &d))
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "队列重验结果与派发的重验不一致，退回独立处理。"), s.release(ctx, key, fresh, &d))
 	}
 	// Provenance proof. The synthesized commit must have exactly the
 	// current tip and the carried candidate as its two parents, and its
@@ -529,10 +549,10 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 	// is refused here; so is any replay on a rewritten baseline.
 	parents, err := commitParents(ctx, candidate, r.Head)
 	if err != nil {
-		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "队列重验候选不可解析，退回独立处理："+Safe(err)), s.release(key, fresh, &d))
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "队列重验候选不可解析，退回独立处理："+Safe(err)), s.release(ctx, key, fresh, &d))
 	}
 	if len(parents) != 2 || parents[0] != base || parents[1] != slot.Head {
-		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "队列合成提交的父提交与派发不符，退回独立处理。"), s.release(key, fresh, &d))
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "队列合成提交的父提交与派发不符，退回独立处理。"), s.release(ctx, key, fresh, &d))
 	}
 	reviewed, err := rawTreeDelta(ctx, pr, slot.Review.Base, slot.Review.Head)
 	if err != nil {
@@ -543,7 +563,7 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 		return err
 	}
 	if reviewed != synthed {
-		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "队列合成引入了候选补丁之外的树变更，退回独立处理。"), s.release(key, fresh, &d))
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "队列合成引入了候选补丁之外的树变更，退回独立处理。"), s.release(ctx, key, fresh, &d))
 	}
 	// The candidate itself is re-judged against the platform's current
 	// rules: eligibility may have moved while the checks ran. A typed
@@ -551,17 +571,17 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 	// refusal withdraws visibly.
 	if err := s.eligible(ctx, pr, fresh); err != nil {
 		if p.IsTransient(err) {
-			return errors.Join(s.queueWait(ctx, pr, i, &d, err), s.release(key, i, &d))
+			return errors.Join(s.queueWait(ctx, pr, i, &d, err), s.release(ctx, key, i, &d))
 		}
-		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "项目准入已变化："+Safe(err)), s.release(key, fresh, &d))
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "项目准入已变化："+Safe(err)), s.release(ctx, key, fresh, &d))
 	}
 	if err := currentHead(ctx, pr, slot.Branch, slot.Head); err != nil {
 		// The compare-and-swap precondition is gone: the branch was moved
 		// externally while the job ran. Nothing is published over it.
-		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "任务分支在重验期间被外部改动，退回独立处理："+Safe(err)), s.release(key, fresh, &d))
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "任务分支在重验期间被外部改动，退回独立处理："+Safe(err)), s.release(ctx, key, fresh, &d))
 	}
 	if len(pr.Checks) > 0 && strings.TrimSpace(r.Evidence) == "" {
-		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "队列重验缺少必跑检查证据，退回独立处理。"), s.release(key, fresh, &d))
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "队列重验缺少必跑检查证据，退回独立处理。"), s.release(ctx, key, fresh, &d))
 	}
 	// The PR the dispatch saw is the write's precondition: the read below
 	// is repeated right before the compare-and-swap and the publish, so a
@@ -572,16 +592,16 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 	actual, err := h.Lookup(ctx, i.ID, slot.Branch)
 	if err != nil {
 		if p.IsTransient(err) {
-			return errors.Join(s.queueWait(ctx, pr, i, &d, err), s.release(key, i, &d))
+			return errors.Join(s.queueWait(ctx, pr, i, &d, err), s.release(ctx, key, i, &d))
 		}
 		return err
 	}
 	if prior := j.PriorPR; prior.ID == "" {
 		if actual.ID != "" {
-			return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "候选 PR 在重验期间被外部建立，退回独立核对。"), s.release(key, fresh, &d))
+			return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "候选 PR 在重验期间被外部建立，退回独立核对。"), s.release(ctx, key, fresh, &d))
 		}
 	} else if actual.ID != prior.ID || actual.Merged || actual.Closed || actual.Head != slot.Head {
-		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "候选 PR 在重验期间被外部改动，退回独立核对。"), s.release(key, fresh, &d))
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "候选 PR 在重验期间被外部改动，退回独立核对。"), s.release(ctx, key, fresh, &d))
 	}
 	// A late comment must never be silently overwritten: a candidate that
 	// never saw it returns to the Lead with its facts kept. The parked
@@ -589,28 +609,28 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 	comments, err := teamComments(ctx, h, i.ID, d)
 	if err != nil {
 		if p.IsTransient(err) {
-			return errors.Join(s.queueWait(ctx, pr, i, &d, err), s.release(key, i, &d))
+			return errors.Join(s.queueWait(ctx, pr, i, &d, err), s.release(ctx, key, i, &d))
 		}
 		return err
 	}
 	if p.FeedbackDigest(humanFeedback(comments)) != slot.FeedbackDigest {
-		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, queueCommentArrived), s.release(key, fresh, &d))
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, queueCommentArrived), s.release(ctx, key, fresh, &d))
 	}
 	// A pending body proposal leaves the acceptance basis undecided: the
 	// synthesis waits for its proposer instead of publishing over a basis
 	// that may still change under it.
 	if d.Proposal != nil && (d.Proposal.Status == "applying" || liveProposal(&d, fresh)) {
-		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "正文修改提案仍待确认，验收依据未定，候选退回独立处理。"), s.release(key, fresh, &d))
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "正文修改提案仍待确认，验收依据未定，候选退回独立处理。"), s.release(ctx, key, fresh, &d))
 	}
 	// The acceptance basis is still the reviewed issue version.
 	if digest(fresh) != slot.Digest {
-		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, issueEdited), s.release(key, fresh, &d))
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, issueEdited), s.release(ctx, key, fresh, &d))
 	}
 	// The recorded review history must still support this round: a later
 	// formal conclusion supersedes the approval the synthesis stands on,
 	// and a synthesis may never inherit a superseded judgment (#566).
 	if err := laneReviewBasis(&d); err != nil {
-		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, err.Error()), s.release(key, fresh, &d))
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, err.Error()), s.release(ctx, key, fresh, &d))
 	}
 	// Apply the current human gate after proving an unchanged reviewed
 	// patch on the new baseline. The staged repository can already read
@@ -625,10 +645,10 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 	// reviewed version, and a plan that meanwhile binds another version is
 	// neither dropped nor silently rebound — the round returns.
 	if pr.RequireSpec && strings.TrimSpace(spec) == "" {
-		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "项目要求备案交付计划，队列候选缺少绑定受审版本的计划，退回独立处理。"), s.release(key, fresh, &d))
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "项目要求备案交付计划，队列候选缺少绑定受审版本的计划，退回独立处理。"), s.release(ctx, key, fresh, &d))
 	}
 	if !pr.RequireSpec && d.Spec != "" && d.SpecDigest != slot.Digest {
-		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "备案计划已绑定其他工单版本，队列候选不得静默丢弃或重绑，退回独立处理。"), s.release(key, fresh, &d))
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "备案计划已绑定其他工单版本，队列候选不得静默丢弃或重绑，退回独立处理。"), s.release(ctx, key, fresh, &d))
 	}
 	// The Server installs objects and advances the ref only once every
 	// synthesis, review, policy and plan check has passed.
@@ -636,7 +656,7 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 		if errors.Is(err, ErrStale) || incoming != nil {
 			return err
 		}
-		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "任务分支在重验期间被外部改动，退回独立处理："+Safe(err)), s.release(key, fresh, &d))
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "任务分支在重验期间被外部改动，退回独立处理："+Safe(err)), s.release(ctx, key, fresh, &d))
 	}
 	s.retireDeliveredProgress(ctx, pr, i.ID, r.Head, false)
 	x := &delivery{
@@ -676,7 +696,7 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 		return err
 	}
 	s.auditApprovalJudgment(pr, fresh, &d, "queue", judgment)
-	defer s.release(key, fresh, &d)
+	defer s.release(ctx, key, fresh, &d)
 	// The same idempotent publish path the fresh delivery uses: its
 	// pre-write waits, its receipt reads and its base-drift parking are
 	// identical for a synthesized candidate, so no chain step is duplicated

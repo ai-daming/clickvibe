@@ -232,14 +232,39 @@ func (t *team) progressSourcesLocked() []string {
 // the newest integrated candidate, and that candidate must replace the
 // saved one so a resumed claim never revives the revoked contribution.
 func (t *team) recordProgressCandidate(ctx context.Context, cand, target string) {
-	if t.job.Queue != nil || t.progressSaver == nil || cand == "" || target == "" || cand == target {
+	t.recordProgress(ctx, cand, target, nil)
+}
+
+// A recovered continuation's handback also needs a snapshot before the Lead
+// adopts it. Serialize that request with updates from the Lead so a Worker
+// finishing alongside integration cannot overwrite the newer candidate.
+func (t *team) recordProgress(ctx context.Context, cand, target string, handback *workResult) {
+	if t.job.Queue != nil || t.progressSaver == nil {
+		return
+	}
+	t.progressMu.Lock()
+	defer t.progressMu.Unlock()
+	if t.progressClosed {
 		return
 	}
 	t.mu.Lock()
+	parallel := t.progressInitial.Start != ""
+	if handback != nil {
+		if !parallel {
+			t.mu.Unlock()
+			return
+		}
+		cand, target = t.base, t.job.Base
+	}
 	digest := t.job.Digest
 	sources := t.progressSourcesLocked()
+	workers, full := t.updateProgressWorkersLocked(handback)
 	t.mu.Unlock()
-	if len(sources) == 0 && t.progressInitial.Start == "" {
+	if full {
+		t.note("lead", fmt.Sprintf("development progress holds %d Worker sources; cannot save continuation %s at %s",
+			protocol.ProgressMaxSources, workerSourceSelector(handback.origin), handback.head))
+	}
+	if cand == "" || target == "" || (!parallel && (cand == target || len(sources) == 0)) {
 		return
 	}
 	meta := protocol.ProgressCommitMeta{
@@ -260,13 +285,16 @@ func (t *team) recordProgressCandidate(ctx context.Context, cand, target string)
 			return
 		}
 	}
-	if t.progressInitial.Start != "" {
-		if cand == t.progressStart {
+	if parallel {
+		if cand == t.progressStart && slices.Equal(workers, t.progressInitial.Workers) {
 			return
 		}
 		meta.Start = t.progressStart
+		if cand == target {
+			meta.Start, meta.Candidate = cand, ""
+		}
 		meta.Sources = nil
-		meta.Workers = t.progressInitial.Workers
+		meta.Workers = workers
 	}
 	if protocol.ProgressCommitMetaValid(meta) != nil {
 		return
@@ -312,7 +340,10 @@ func (t *team) resumeProgressHead(ctx context.Context, saved string) (string, er
 // cancels it. It only writes a bounded diagnostic and never changes the
 // run's original result or cause.
 func (t *team) finishProgress(validClaim bool) {
+	t.progressMu.Lock()
+	t.progressClosed = true
 	p := t.progress
+	t.progressMu.Unlock()
 	if p == nil {
 		return
 	}
@@ -405,4 +436,57 @@ func (t *team) loadSavedProgress(ctx, parent context.Context) (protocol.Progress
 		return fail(err, err.Error())
 	}
 	return meta, version, nil
+}
+
+// updateProgressWorkersLocked carries forward every queued v2 source. A
+// resumed source keeps its original revisions and handback bit. A successor
+// is appended only after its own exact handback has been logged.
+func (t *team) updateProgressWorkersLocked(handback *workResult) ([]protocol.ProgressWorker, bool) {
+	if t.progressInitial.Start == "" {
+		return nil, false
+	}
+	workers := slices.Clone(t.progressWorkers)
+	if workers == nil {
+		workers = slices.Clone(t.progressInitial.Workers)
+	}
+	index := make(map[protocol.WorkerSource]int, len(workers))
+	for i, w := range workers {
+		index[w.Source()] = i
+	}
+	add := func(r *workResult) bool {
+		source := protocol.WorkerSource{Session: t.session, Member: r.id, Delegation: r.deleg}
+		if i, ok := index[source]; ok {
+			if r.adoptedAt != "" {
+				workers[i].AdoptedBy = r.adoptedAt
+			}
+			return true
+		}
+		if len(workers) == protocol.ProgressMaxSources {
+			return false
+		}
+		index[source] = len(workers)
+		workers = append(workers, protocol.ProgressWorker{
+			Session: source.Session, Member: source.Member, Delegation: source.Delegation,
+			Start: r.start, Head: r.head, HandedBack: true, AdoptedBy: r.adoptedAt,
+		})
+		return true
+	}
+	for _, r := range t.adopted {
+		if r.adoptedAt == "" {
+			continue
+		}
+		if i, ok := index[r.source]; ok {
+			workers[i].AdoptedBy = r.adoptedAt
+		} else if r.origin.Valid() && !add(&r) {
+			// At capacity the actual integration still incorporates the
+			// predecessor's Git head. Record that adoption only if its
+			// original round had already handed back that exact head.
+			if i, ok := index[r.origin]; ok && workers[i].HandedBack && workers[i].AdoptedBy == "" {
+				workers[i].AdoptedBy = r.adoptedAt
+			}
+		}
+	}
+	full := handback != nil && !add(handback)
+	t.progressWorkers = workers
+	return workers, full
 }

@@ -92,16 +92,12 @@ func (m ProgressCommitMeta) parallelValid() error {
 	if len(m.Workers) > ProgressMaxSources {
 		return fmt.Errorf("progress commit: more than %d Worker sources", ProgressMaxSources)
 	}
-	type source struct {
-		session, member string
-		delegation      int
-	}
-	seen := make(map[source]bool, len(m.Workers))
+	seen := make(map[WorkerSource]bool, len(m.Workers))
 	for i, worker := range m.Workers {
-		if !progressHex(worker.Session, 32) || !ValidID(worker.Member) || worker.Delegation <= 0 {
+		key := worker.Source()
+		if !key.Valid() {
 			return fmt.Errorf("progress commit: invalid Worker %d source", i)
 		}
-		key := source{worker.Session, worker.Member, worker.Delegation}
 		if seen[key] {
 			return fmt.Errorf("progress commit: duplicate Worker %d source", i)
 		}

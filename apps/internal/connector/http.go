@@ -315,10 +315,17 @@ func decodeSingle(rd io.Reader, v any) error {
 
 // ---- API handlers ----
 
+// The browser starts its timer before the upload, while the handler starts
+// this budget only after parsing the request body.
+func (h *Handler) roundTimeout() time.Duration {
+	return h.eng.cfg.timeout() + 10*time.Second
+}
+
 func (h *Handler) projects(w http.ResponseWriter, r *http.Request, _ string) {
 	writeJSON(w, 200, map[string]any{
-		"projects":      h.eng.desk.Projects(),
-		"model_enabled": h.eng.cfg.Intake.URL != "",
+		"projects":         h.eng.desk.Projects(),
+		"model_enabled":    h.eng.cfg.Intake.URL != "",
+		"round_timeout_ms": h.roundTimeout().Milliseconds(),
 	})
 }
 
@@ -418,7 +425,7 @@ func (h *Handler) talk(w http.ResponseWriter, r *http.Request, user string) {
 		}
 		atts = append(atts, Attachment{Name: name, Ref: ref})
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), h.eng.cfg.timeout()+10*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), h.roundTimeout())
 	defer cancel()
 	turn, err := h.eng.Talk(ctx, TalkInput{
 		ConversationID: req.ConversationID,
@@ -454,7 +461,7 @@ func (h *Handler) start(w http.ResponseWriter, r *http.Request, user string) {
 		writeErr(w, failStatus(400, "input", "缺少会话或按钮标识"))
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), h.eng.cfg.timeout()+10*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), h.roundTimeout())
 	defer cancel()
 	turn, err := h.eng.StartDevelopment(ctx, user, strings.TrimSpace(req.ConversationID), strings.TrimSpace(req.Round))
 	if err != nil {
@@ -535,7 +542,7 @@ func (h *Handler) bodyDecision(w http.ResponseWriter, r *http.Request, user stri
 		writeErr(w, failStatus(400, "body", "缺少明确的接受或拒绝"))
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), h.eng.cfg.timeout()+10*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), h.roundTimeout())
 	defer cancel()
 	if err := h.eng.DecideBodyWithRequest(ctx, user, req.Project, req.Issue, *req.Accept, strings.TrimSpace(req.Digest), req.Text, strings.TrimSpace(req.RequestID)); err != nil {
 		writeErr(w, err)

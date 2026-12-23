@@ -116,7 +116,7 @@ func (s *Server) setSnapshot(key string, body io.Reader, token, password string)
 	}
 	s.leases.Lock()
 	l := s.active[key]
-	if l == nil || !s.now().Before(l.Until) {
+	if l == nil || l.Released || !s.now().Before(l.Until) {
 		s.leases.Unlock()
 		return
 	}
@@ -146,7 +146,7 @@ func (s *Server) bindSnapshot(key string, body io.Reader, token, password string
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	l := s.active[key]
-	if l == nil || !s.now().Before(l.Until) {
+	if l == nil || l.Released || !s.now().Before(l.Until) {
 		return
 	}
 	if mergeBinding(l, snap) {
