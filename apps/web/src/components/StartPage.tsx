@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowUp, Layers } from 'lucide-react'
 import AttachmentEditor, { addDroppedFiles, addPastedFiles, type AttachmentSet } from './AttachmentEditor'
-import { apiTalk } from '../api/client'
-import type { ProjectStatusView, TalkTurn } from '../api/types'
+import { ApiError, apiGet, apiTalk } from '../api/client'
+import type { ConvView, ProjectStatusView, TalkTurn } from '../api/types'
 import { newClientRef } from '../lib/attachments'
 import {
   ProjectIdentity,
+  projectName,
   projectReadNotices,
   type ProjectReadState,
 } from './projectIdentity'
@@ -40,58 +41,116 @@ export function loadLastProject(): string {
   }
 }
 
-export default function StartPage({ project, info, read, modelEnabled, roundTimeoutMs, onCreated }: Props) {
+// The keyed workspace disposes its composer on navigation. Keep only the
+// correlation for a still-unresolved send so it can be checked on return.
+// client_ref is a lookup token, not a server-side idempotency key.
+const firstSends = new Map<string, { ref: string; sending: boolean }>()
+
+type Readback =
+  | { state: 'unchecked' | 'checking' | 'missing' | 'waiting' }
+  | { state: 'error'; message: string }
+  | { state: 'found'; conversation: ConvView }
+
+function rejectedWrite(err: unknown): boolean {
+  // These statuses reject the request before the first message is recorded.
+  // A conflict, timeout or server error may come after it was recorded.
+  return err instanceof ApiError && [400, 401, 403, 404, 405, 413, 415].includes(err.status)
+}
+
+export default function StartPage(props: Props) {
+  return <StartComposer key={props.project} {...props} />
+}
+
+function StartComposer({ project, info, read, modelEnabled, roundTimeoutMs, onCreated }: Props) {
   const [text, setText] = useState('')
   const [atts, setAtts] = useState<AttachmentSet>({ files: [], refs: [] })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [readback, setReadback] = useState<Readback | null>(() =>
+    firstSends.has(project) ? { state: 'unchecked' } : null,
+  )
+  const mounted = useRef(false)
   const textRef = useRef<HTMLTextAreaElement>(null)
+  const name = projectName(project, info)
   const notices = projectReadNotices(project, info, read, 'identity')
+  const disabled = busy || !!readback || !modelEnabled
 
   useEffect(() => {
-    textRef.current?.focus()
+    mounted.current = true
+    textRef.current?.focus({ preventScroll: true })
+    return () => { mounted.current = false }
   }, [])
 
+  const checkOriginal = async (ref: string) => {
+    setReadback({ state: 'checking' })
+    try {
+      const result = await apiGet<{ conversations: ConvView[] | null }>('/api/conversations')
+      if (!mounted.current) return
+      const match = (result.conversations ?? []).find(
+        (conversation) => conversation.id && conversation.project === project && conversation.round?.ref === ref,
+      )
+      if (match) {
+        setReadback({ state: 'found', conversation: match })
+      } else {
+        setReadback({ state: firstSends.get(project)?.sending ? 'waiting' : 'missing' })
+      }
+    } catch (err) {
+      if (!mounted.current) return
+      setReadback({ state: 'error', message: err instanceof Error ? err.message : '请稍后再核对' })
+    }
+  }
+
+  const clearOriginal = () => {
+    firstSends.delete(project)
+    setReadback(null)
+    setError(null)
+  }
+
   const submit = async () => {
-    if (busy) return
+    if (disabled || firstSends.has(project)) return
     setError(null)
     if (!project) {
       setError('请选择项目')
       return
     }
     const trimmed = text.trim()
-    if (!trimmed && !atts.files.length && !atts.refs.length) {
+    if (!trimmed && !atts.files.length) {
       setError('请输入需求描述或添加附件')
       return
     }
-    for (let i = 0; i < atts.refs.length; i++) {
-      const r = atts.refs[i]
-      if (!!r.name !== !!r.ref) {
-        setError(`第 ${i + 1} 条引用的名称与地址必须同时填写`)
-        return
-      }
-    }
+    const send = { ref: newClientRef(), sending: true }
+    firstSends.set(project, send)
     setBusy(true)
+    let turn: TalkTurn
     try {
-      const payload = {
-        conversation_id: '',
-        project,
-        text: trimmed,
-        attachments: atts.refs.filter((r) => r.name && r.ref),
-        client_ref: newClientRef(),
-      }
-      const turn = await apiTalk<TalkTurn>(
-        payload,
+      turn = await apiTalk<TalkTurn>(
+        { conversation_id: '', project, text: trimmed, attachments: [], client_ref: send.ref },
         atts.files.map((f) => f.file),
         roundTimeoutMs,
       )
-      onCreated(turn)
+      if (!turn?.conversation_id) throw new Error('服务未返回原会话标识')
     } catch (err) {
-      // The typed text and attachments stay untouched on failure.
-      setError(err instanceof Error ? err.message : '发送失败，请稍后重试')
-    } finally {
+      send.sending = false
+      const rejected = rejectedWrite(err)
+      if (!mounted.current) return
+      const cause = err instanceof Error ? err.message : '服务未返回发送结果'
+      const stage = atts.files.length ? '发送首条消息和附件' : '发送首条消息'
       setBusy(false)
+      if (rejected) {
+        clearOriginal()
+        const hint = err instanceof ApiError && err.status === 413 ? '附件超过服务端接收上限，请调整后再发送。' : cause
+        setError(`项目 ${name} 的${stage}失败。${hint}`)
+      } else {
+        setError(`项目 ${name} 的${stage}结果未确认。${cause}`)
+        await checkOriginal(send.ref)
+      }
+      return
     }
+    send.sending = false
+    if (!mounted.current) return
+    clearOriginal()
+    setBusy(false)
+    onCreated(turn)
   }
 
   return (
@@ -99,12 +158,9 @@ export default function StartPage({ project, info, read, modelEnabled, roundTime
       <div className="cv-mark">
         <Layers />
       </div>
-      <h1>在 {project} 新建需求</h1>
-      <div
-        data-testid="start-project-identity"
-        className="mb-4 rounded-lg border border-line bg-surfaceRaised px-3 py-2"
-      >
-        <ProjectIdentity project={project} info={info} read={read} variant="inline" />
+      <h1>在 {name} 新建需求</h1>
+      <div className="mb-4">
+        <ProjectIdentity project={project} info={info} read={read} variant="start" testId="start-project-identity" />
       </div>
       {read?.loading && !info && (
         <p role="status" className="mb-3 text-xs text-inkMuted">
@@ -128,7 +184,7 @@ export default function StartPage({ project, info, read, modelEnabled, roundTime
         onDragOver={(e) => e.preventDefault()}
         onDrop={(e) => {
           e.preventDefault()
-          if (!busy && modelEnabled) addDroppedFiles(e.dataTransfer.files, atts, setAtts, setError)
+          if (!disabled) addDroppedFiles(e.dataTransfer.files, atts, setAtts, setError)
         }}
       >
         <textarea
@@ -137,7 +193,9 @@ export default function StartPage({ project, info, read, modelEnabled, roundTime
           placeholder="描述需求，可粘贴截图或拖入文件…"
           value={text}
           onChange={(e) => setText(e.target.value)}
-          onPaste={(e) => addPastedFiles(e, atts, setAtts, setError)}
+          onPaste={(e) => {
+            if (!disabled) addPastedFiles(e, atts, setAtts, setError)
+          }}
           onKeyDown={(e) => {
             if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
               e.preventDefault()
@@ -145,7 +203,7 @@ export default function StartPage({ project, info, read, modelEnabled, roundTime
             }
           }}
           rows={5}
-          disabled={busy || !modelEnabled}
+          disabled={disabled}
         />
         <div className="cv-toolbar">
           <AttachmentEditor
@@ -153,25 +211,51 @@ export default function StartPage({ project, info, read, modelEnabled, roundTime
             value={atts}
             onChange={setAtts}
             onError={setError}
-            disabled={busy || !modelEnabled}
+            disabled={disabled}
           />
-          <span className="cv-private">
-            需求讨论 <small>私有</small>
-          </span>
+          <span className="cv-private">需求讨论 · 私有</span>
           <button
             type="button"
             className="cv-primary"
             aria-label="发送需求，开始讨论"
             onClick={() => void submit()}
-            disabled={busy || !modelEnabled}
+            disabled={disabled}
           >
             {busy ? '讨论中…' : '开始讨论'} <ArrowUp size={16} />
           </button>
         </div>
       </div>
-      {error && (
-        <div role="alert" className="cv-error">
-          {error}
+      {(error || readback) && (
+        <div role="alert" className="cv-error space-y-2 [overflow-wrap:anywhere]">
+          {error && <p>{error}</p>}
+          {readback?.state === 'unchecked' && <p>项目 {name} 有一条首发消息待核对。</p>}
+          {readback?.state === 'checking' && <p>正在核对原会话…</p>}
+          {readback?.state === 'waiting' && <p>原请求仍在发送，请稍后再核对。</p>}
+          {readback?.state === 'missing' && (
+            <p>未找到匹配的原会话，发送结果仍未知。请检查项目 {name} 的会话记录。</p>
+          )}
+          {readback?.state === 'error' && <p>读取原会话失败。{readback.message}</p>}
+          {readback?.state === 'found' && (
+            <p>已找到原会话。{readback.conversation.round?.state === 'failed' ? '首轮讨论失败，可在原会话核对已记录的消息和附件。' : '可在原会话查看讨论进度和附件。'}</p>
+          )}
+          {readback && readback.state !== 'checking' && (
+            <div className="flex flex-wrap gap-2">
+              {readback.state === 'found' ? (
+                <button type="button" className="cv-button" onClick={() => {
+                  clearOriginal()
+                  onCreated({ conversation_id: readback.conversation.id, reply: '' })
+                }}>打开原会话</button>
+              ) : (
+                <button type="button" className="cv-button" onClick={() => {
+                  const send = firstSends.get(project)
+                  if (send) void checkOriginal(send.ref)
+                }}>核对原会话</button>
+              )}
+              {readback.state === 'missing' && (
+                <button type="button" className="cv-button" onClick={clearOriginal}>已核对，允许重新发起</button>
+              )}
+            </div>
+          )}
         </div>
       )}
       <p className="mt-4 text-[13px] text-inkMuted">确认需求后再建单。团队接手后，Lead 会在这里回复你。</p>
@@ -182,7 +266,7 @@ export default function StartPage({ project, info, read, modelEnabled, roundTime
             key={ex}
             type="button"
             className="cv-button"
-            disabled={busy || !modelEnabled}
+            disabled={disabled}
             title={ex}
             onClick={() => {
               setText((t) => (t ? t + '\n' + ex : ex))

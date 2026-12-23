@@ -33,16 +33,22 @@ describe('AttachmentEditor', () => {
     expect(screen.getByText(/2 项 ·/)).toBeInTheDocument()
   })
 
-  it('rejects references beyond the shared 10-item cap', async () => {
+  it('keeps the file picker and removes the standalone reference entry', () => {
+    render(<Harness onError={() => {}} />)
+    expect(screen.getByRole('button', { name: '添加文件' })).toBeVisible()
+    expect(screen.queryByRole('button', { name: '添加引用' })).not.toBeInTheDocument()
+  })
+
+  it('counts already supplied references toward the shared 10-item cap', async () => {
     const onError = vi.fn()
     const refs = Array.from({ length: 10 }, () => ({ name: 'n', ref: 'r' }))
     render(<AttachmentEditor value={{ files: [], refs }} onChange={() => {}} onError={onError} />)
-    await userEvent.setup().click(screen.getByRole('button', { name: '添加引用' }))
+    await userEvent.setup().upload(screen.getByLabelText('选择要上传的文件'), new File(['x'], 'extra.txt'))
     expect(onError).toHaveBeenCalledWith(expect.stringContaining('附件上限 10 个'))
   })
 
   it('shows the visible limit hint', () => {
     render(<Harness onError={() => {}} />)
-    expect(screen.getByText('最多 10 项（含引用），合计 50 MiB')).toBeInTheDocument()
+    expect(screen.getByText('最多 10 个文件，合计 50 MiB')).toBeInTheDocument()
   })
 })
