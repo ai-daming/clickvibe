@@ -119,6 +119,7 @@ func (t *team) runReviewerRoster(ctx context.Context, roster []reviewerSlot, bri
 			ss.m.view = view
 		}
 		ss.m.invite = ss.slot.invite
+		t.interruptBoardLocked(ss.slot.id)
 		t.members[ss.slot.id] = ss.m
 		if !slices.Contains(t.revOrder, ss.slot.id) {
 			t.revOrder = append(t.revOrder, ss.slot.id)
