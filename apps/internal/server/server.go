@@ -553,8 +553,24 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 	// re-passed through the same boundary redaction so a multiline or
 	// credential-bearing legacy detail cannot leak onto the list card.
 	if view.Status != "queue" && stalledStatus(view.Status) {
-		if view.Status == "approval" && d.Delivery != nil && d.Delivery.ApprovalReason != "" {
-			x.Detail = d.Delivery.ApprovalReason
+		if view.Status == "approval" && d.Delivery != nil && !d.Delivery.Authorized {
+			pr, delivery := s.projects[n], d.Delivery
+			switch {
+			case delivery.ApprovalContext != nil && delivery.Policy != policy(pr):
+				x.Detail = deliveryRulesChanged
+			case delivery.ApprovalContext != nil && delivery.Review.Digest != digest(i):
+				x.Detail = issueEdited
+			case delivery.ApprovalContext != nil:
+				x.Approval = delivery.ApprovalContext
+				x.Detail = x.Approval.Reason
+				if x.Approval.ReapprovalReason != "" {
+					x.Detail = x.Approval.ReapprovalReason
+				}
+			case delivery.ApprovalReason != "":
+				x.Detail = s.approvalText(pr, delivery.ApprovalReason)
+			default:
+				x.Detail = s.approvalText(pr, x.Detail)
+			}
 		}
 		if x.Detail == "" {
 			x.Detail = stallDetail(s.projects[n], i, view.Status)
@@ -1186,6 +1202,9 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			}
 			d.Hold = "approval"
 			d.Detail = d.Delivery.Summary
+			if !d.Delivery.Authorized && d.Delivery.ApprovalContext == nil && d.Delivery.PR.ID != "" {
+				s.captureApprovalContext(ctx, pr, d.Delivery)
+			}
 			break
 		}
 		if d.Delivery != nil && d.Delivery.PR.Merged && d.Partial != "" {
