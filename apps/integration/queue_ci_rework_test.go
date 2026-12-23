@@ -69,8 +69,9 @@ fi
 		t.Fatal(err)
 	}
 	dispatchTeam, captured := captureTeamFiles(t, team.Dispatch, leadPromptFiles)
-	run := func(checkJob func(p.Job), afterChecks func(p.Job, p.Result)) {
+	run := func(phase string, wantLead int, checkJob func(p.Job), afterChecks func(p.Job, p.Result)) {
 		t.Helper()
+		before := len(captured[leadPromptFiles])
 		called := false
 		dispatch := func(ctx context.Context, j p.Job, models p.Models, dir string, sink p.Sink, opts ...team.RunOption) (p.Result, error) {
 			called = true
@@ -90,10 +91,17 @@ fi
 		if !called {
 			t.Fatal("expected a Runner dispatch")
 		}
+		gotLead := len(captured[leadPromptFiles]) - before
+		if gotLead != wantLead {
+			t.Errorf("%s: Lead launched %d times, want %d", phase, gotLead, wantLead)
+		} else {
+			t.Logf("%s: Lead launched %d times", phase, gotLead)
+		}
 	}
 
+	// Each ordinary round launches Lead for assignment and for the review request.
 	var first p.Job
-	run(func(j p.Job) {
+	run("initial delivery", 2, func(j p.Job) {
 		first = j
 		if j.Queue != nil || j.PriorPR.ID != "" {
 			t.Fatalf("first delivery should be an ordinary round without a PR: %+v", j)
@@ -113,7 +121,7 @@ fi
 	}
 
 	var repaired, baseOne, baseTwo string
-	run(func(j p.Job) {
+	run("hosted CI repair", 2, func(j p.Job) {
 		if j.Queue != nil || j.Branch != first.Branch || j.PriorPR.ID != standing.ID || j.PriorPR.Head != failedHead ||
 			j.Handoff == nil || j.Handoff.CI == nil || j.Handoff.CI.Head != failedHead {
 			t.Fatalf("CI repair must resume the original task and failed PR: %+v", j)
@@ -149,10 +157,10 @@ fi
 	}
 	assertParked(baseOne)
 
-	verify := func(base string, afterChecks func()) string {
+	verify := func(phase, base string, afterChecks func()) string {
 		t.Helper()
 		var synth string
-		run(func(j p.Job) {
+		run(phase, 0, func(j p.Job) {
 			if j.Queue == nil || j.Branch != first.Branch || j.Head != repaired || j.Base != base || j.Queue.Base != base ||
 				j.Queue.CandidateBase != first.Base || j.Queue.Review.Head != repaired || j.Queue.Review.Base != first.Base ||
 				j.PriorPR.ID != standing.ID || j.PriorPR.Head != failedHead || j.PriorPR.Closed || j.PriorPR.Merged {
@@ -178,11 +186,11 @@ fi
 		return synth
 	}
 
-	stale := verify(baseOne, func() {
+	stale := verify("first queue re-verification", baseOne, func() {
 		baseTwo = queueAdvance(t, pr, "upstream-two.txt", "second advance\n")
 	})
 	assertParked(baseTwo)
-	final := verify(baseTwo, nil)
+	final := verify("second queue re-verification", baseTwo, nil)
 	if stale == final {
 		t.Fatalf("the two target baselines produced the same synthesis %s", final)
 	}
@@ -216,8 +224,6 @@ fi
 	if calls := h.publishCalls(); !slices.Equal(calls, wantPublishes) {
 		t.Fatalf("publish calls = %+v, want %+v", calls, wantPublishes)
 	}
-	// The real Lead enters twice per model round (assignment, then review
-	// request), for the original delivery and the hosted CI repair only.
 	if got := len(captured[leadPromptFiles]); got != 4 {
 		t.Fatalf("Lead launched %d times, want 4 across the two model rounds", got)
 	}
