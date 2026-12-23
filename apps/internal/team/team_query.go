@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -59,7 +58,7 @@ func openArtifact(dir, member, name string) (*os.File, error) {
 		return nil, err
 	}
 	defer mroot.Close()
-	f, err := mroot.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	f, err := mroot.OpenFile(name, os.O_RDONLY|nonblockFlag, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open artifact: %s", protocol.Diagnostic(err.Error()))
 	}
@@ -181,7 +180,7 @@ func (t *team) readArchivedArtifactPage(ctx context.Context, name, digest string
 			return "", fmt.Errorf("fetch archived artifact: %s", protocol.ExecutionDiagnosticText(err.Error(), t.dir))
 		}
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := openReadNoFollow(path)
 	if err != nil {
 		return "", errors.New("open downloaded artifact")
 	}

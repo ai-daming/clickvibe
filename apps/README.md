@@ -4,6 +4,16 @@
 
 独立版支持在 macOS 或 Linux 上运行。`clickvibe-server` 内置 Web Console 和飞书接入，管理项目、授权和执行记录，不运行模型。可选的 `clickvibe-intake` 独立进程提供建单前的需求讨论。`clickvibe-runner` 主动领活并托管 Team，替换 Runner 主进程时，活跃 Team 可继续运行。Worker 指团队中负责写代码的 Agent。从 v1.22 起，同机和跨机 Runner 统一通过 HTTP 从 Server 领单、拉取 Git 对象、上传候选和归档执行记录。项目路径与 `data_dir` 由 Server 使用，每台 Runner 使用自己的 `runtime`。下文以本机回环部署为例，可用现有本地 Git 仓库开始。
 
+## Windows 试点构建
+
+第一阶段只构建 Windows Runner。可在 macOS 或 Linux 的 `apps/` 目录运行以下命令。
+
+```sh
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 ./build.sh ./dist/windows-amd64
+```
+
+在已登录的 Windows 11 x64 普通用户会话中运行 `.\clickvibe-runner.exe -config .\runner.json`。Windows 尚未接入模型写隔离，仅可连接独立测试 Server 的空任务池，验证启动、心跳和容量上报。
+
 ## 跑一个本地项目
 
 准备 Git 和已经可用的模型 CLI。模型调用会消耗对应账号的配额。从源码构建需要 Go（版本见 [go.mod](go.mod)）。预编译包已包含 `dist/`，可省略构建步骤。服务运行在可信主机，模型和项目检查能执行本地代码。先使用独立的、已有初始提交且工作区干净的普通仓库。为仓库配置 Git 提交身份。数据、运行目录都放在项目之外。

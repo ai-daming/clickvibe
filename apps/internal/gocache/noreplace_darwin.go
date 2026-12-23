@@ -4,19 +4,6 @@ package gocache
 
 import "golang.org/x/sys/unix"
 
-// noReplaceSupported reports whether this platform has an atomic
-// no-replace move for marker publication.
-const noReplaceSupported = true
-
-// openCacheDir opens the cache root's directory descriptor: the path was
-// validated immediately before, and O_NOFOLLOW refuses a directory
-// swapped for a symlink between validation and open. The published marker
-// and the staging file both stay anchored to this descriptor, so nothing
-// can resolve outside the cache root.
-func openCacheDir(path string) (int, error) {
-	return unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
-}
-
 // renameNoReplace installs newname under the open directory dirfd without
 // ever replacing an existing entry: renamex_np's RENAME_EXCL (through
 // renameatx_np, on directory descriptors) is an atomic create-or-fail
