@@ -59,7 +59,7 @@ func review784Team(t *testing.T) (*team, *memSink) {
 // a successful review session, so its spool is archived.
 func review784Launch(t *testing.T, tm *team, m *member, input string) LaunchIdent {
 	t.Helper()
-	span := tm.startLaunch(m, []string{"pi", "--provider", "prov", "--model", "mod"}, 1, input, "")
+	span := tm.startLaunch(m, []string{"pi", "--provider", "prov", "--model", "mod"}, 1, input, "", launchSwitch{})
 	if span.capture == nil {
 		t.Fatal("durable journal must attach raw stream capture")
 	}

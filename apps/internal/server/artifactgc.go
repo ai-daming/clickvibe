@@ -646,10 +646,15 @@ func artifactRefsRetention(rels []string) (formal bool, retention time.Duration,
 }
 
 // reclaimArtifacts runs the retention sweep for one ended issue, on the
-// periodic sweep and the explicit execution entry alike. The
-// caller holds the project lock and the archive lock; the references are
+// periodic sweep and the explicit execution entry alike. The caller holds
+// the archive lock and the issue's terminal authority — the shared
+// terminal gate's held issue lock on both entries — so a concurrent round
+// for the same issue fails its own gate pass as busy and only one batch
+// ever runs for one issue. The references are
 // collected once, the shared planner derives the whole batch, and only
-// verified content is ever reclaimed. Every action re-checks pending/keep
+// verified content is ever reclaimed. The caller holds the issue's
+// terminal authority (the shared terminal gate's held issue lock) and the
+// archive lock. Every action re-checks pending/keep
 // under the issue's reflock from the re-check through the verified commit,
 // and the write-ahead batch record accounts actual released bytes and any
 // failure without double counting.

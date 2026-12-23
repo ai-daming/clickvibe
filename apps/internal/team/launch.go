@@ -87,7 +87,9 @@ const (
 // full metadata.
 type LaunchJournal interface {
 	SpoolBegin(id LaunchIdent) error
-	SpoolNative(id LaunchIdent, argv []string, stateDir string, rawStdout []byte) error
+	// SpoolNative spools the native capture; the optional switch record
+	// is present only when the launch is a fallback attempt (#645).
+	SpoolNative(id LaunchIdent, argv []string, stateDir string, rawStdout []byte, sw ...launchSwitch) error
 	Record(rec LaunchRecord)
 }
 
@@ -167,7 +169,8 @@ type launchSpan struct {
 	start    time.Time
 	roots    []string
 	spoolErr string
-	stateDir string // the private CLI state dir, recorded for the durable source association
+	stateDir string       // the private CLI state dir, recorded for the durable source association
+	sw       launchSwitch // set when this launch is a fallback attempt (#645); zero otherwise
 	capture  *launchCapture
 }
 
@@ -206,7 +209,7 @@ func (t *team) finishLaunch(span *launchSpan, outcome, cause, finalText string, 
 // argv disables native persistence by a known flag, one bounded note per
 // member makes the gap observable without spamming the run log. Sanitized
 // production argv never hits this — the note is the bypass indicator.
-func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDir string) *launchSpan {
+func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDir string, sw launchSwitch) *launchSpan {
 	t.mu.Lock()
 	m.launchSeq++
 	span := &launchSpan{
@@ -222,6 +225,7 @@ func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDi
 		input:   input,
 		argvKey: modelKey(argv),
 		argv:    append([]string(nil), argv...),
+		sw:      sw,
 	}
 	span.cli, span.model = "unknown", "unknown"
 	if len(argv) > 0 {
@@ -310,7 +314,7 @@ func (t *team) harvestLaunch(span *launchSpan, stateDir string) bool {
 	if span.capture != nil {
 		rawStdout = span.capture.out.Bytes()
 	}
-	if err := t.launch.SpoolNative(span.ident, span.argv, stateDir, rawStdout); err != nil {
+	if err := t.launch.SpoolNative(span.ident, span.argv, stateDir, rawStdout, span.sw); err != nil {
 		span.spoolErr = t.spoolFailureCause(err)
 		_ = t.logf(context.Background(), span.ident.Member, span.role, "note", "",
 			"native session spool failed for launch "+strconv.Itoa(span.ident.Launch)+": "+span.spoolErr+
