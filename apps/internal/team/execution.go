@@ -57,12 +57,6 @@ func runModelIsolated(ctx context.Context, argv, rawArgv []string, dir, input st
 		}
 	}
 	managedCodex(boxed, argv)
-	for _, entry := range env {
-		if tmp, ok := strings.CutPrefix(entry, "TMPDIR="); ok {
-			env = append(env, "GOMODCACHE="+filepath.Join(tmp, "go-mod"), "npm_config_cache="+filepath.Join(tmp, "npm"), "PIP_CACHE_DIR="+filepath.Join(tmp, "pip"))
-			break
-		}
-	}
 	return runDuplex(ctx, boxed, rawArgv, dir, input, append(endpoint, env...), stdoutW, capture, notify, onOutput, send)
 }
 
