@@ -222,6 +222,41 @@ func TestCodexCommandEchoedStderrTailScenarios(t *testing.T) {
 
 	// Issue #806 reverse misjudgments: the echoed prompt block carries the
 	// timeout wording, and the same wording appears alone as a real error.
+	// Both real-tail regressions below run a prompt whose echo block alone
+	// exceeds the 8 KiB tail, so the window is genuinely cut inside it — the
+	// overlap basis, not line syncing, must remove the echo.
+	t.Run("real 8 KiB tail cut mid-line inside the echo does not wait", func(t *testing.T) {
+		cause := "ERROR: workspace routing discovery timed out"
+		prompt := strings.Repeat("a", textBound+100) + "\n" + cause + "\nend\n"
+		suffix := "WARN codex_skills_extension: Operation not permitted\n"
+		err := run(t, prompt, suffix)
+		if mf, ok := modelFailureOf(err); ok && (mf.Waitable() || mf.ShouldFailover()) {
+			t.Fatalf("echoed timeout cut mid-line must not wait or fail over: %+v", mf)
+		}
+		if msg := diagnosticShape(t, err); strings.Contains(msg, "timed out") {
+			t.Fatalf("diagnostic kept the echoed timeout as a cause: %q", msg)
+		}
+	})
+
+	t.Run("real 8 KiB tail cut exactly at an echo line boundary does not wait", func(t *testing.T) {
+		cause := "ERROR: workspace routing discovery timed out"
+		suffix := "WARN codex_skills_extension: Operation not permitted\n"
+		// Pad so the window starts exactly at a line boundary inside the echo
+		// (here: the first byte of the filler line, right after "end\n").
+		fill := strings.Repeat("z", textBound-54)
+		prompt := strings.Repeat("x", 50) + "\n" + cause + "\nend\n" + fill + "\n" + suffix
+		if cut := len(prompt) - textBound; prompt[cut-1] != '\n' {
+			t.Fatalf("test cut is not line-aligned: byte %d is %q", cut, prompt[cut-1])
+		}
+		err := run(t, prompt, suffix)
+		if mf, ok := modelFailureOf(err); ok && (mf.Waitable() || mf.ShouldFailover()) {
+			t.Fatalf("echoed timeout cut at a line boundary must not wait or fail over: %+v", mf)
+		}
+		if msg := diagnosticShape(t, err); strings.Contains(msg, "timed out") {
+			t.Fatalf("diagnostic kept the echoed timeout as a cause: %q", msg)
+		}
+	})
+
 	t.Run("replayed prompt block whose timeout is followed only by a warning must not wait", func(t *testing.T) {
 		cause := "ERROR: workspace routing discovery timed out"
 		prompt := "context\n\n" + cause + "\nend\n"
@@ -294,14 +329,27 @@ func TestStripStdinEcho(t *testing.T) {
 		}
 	})
 
-	t.Run("truncated tail recognizes the mid-line cut and the residual echo line", func(t *testing.T) {
-		stdin := "head line\nERROR: workspace routing discovery timed out\nERROR: workspace routing discovery timed out\n"
-		// Tail cut mid-line: the first visible line is a partial echo line
-		// and the last full line continues the prompt in order, so both go.
+	t.Run("truncated tail drops the contiguous overlap, leaving only the cut line's newline", func(t *testing.T) {
+		prompt := strings.Repeat("x", textBound+40) +
+			"ERROR: workspace routing discovery timed out\nERROR: workspace routing discovery timed out\n"
+		// A full-bound window cut inside the echo's first line.
+		text := tailCut(prompt, textBound)
+		if len(text) != textBound {
+			t.Fatalf("test window is %d bytes, want the full bound", len(text))
+		}
+		if got := stripStdinEcho(prompt, text); got != "\n" {
+			t.Fatalf("stripStdinEcho = %q, want the lone newline of the cut line", got)
+		}
+	})
+
+	// No truncation evidence: a window shorter than the bound starts at the
+	// stream's first byte, so only the complete block match may apply and a
+	// lone line that repeats the prompt is never dropped.
+	t.Run("short window with a lone repeated prompt line is unchanged", func(t *testing.T) {
+		stdin := "context\n\nERROR: workspace routing discovery timed out\nend\n"
 		text := "OR: workspace routing discovery timed out\nERROR: workspace routing discovery timed out\n"
-		got := stripStdinEcho(stdin, text)
-		if got != "" {
-			t.Fatalf("stripStdinEcho = %q, want empty", got)
+		if got := stripStdinEcho(stdin, text); got != text {
+			t.Fatalf("stripStdinEcho = %q, want unchanged %q", got, text)
 		}
 	})
 

@@ -204,34 +204,44 @@ func classifyCommandFailure(argv, rawArgv []string, err error, stderrTail []byte
 }
 
 // stripStdinEcho removes the block that the CLI echoed back from the prompt
-// it was given, judged only inside the stderr text itself. codex exec writes
-// the whole prompt to stderr as one block before its own records, so the
-// echo is recognizable as a complete contiguous run of stderr lines equal,
-// in order and byte for byte, to the prompt's lines — blank lines included.
-// No prompt line may sync on its own: a stderr line that merely repeats
-// prompt wording — including the real terminal error repeating what the
-// task mentioned — is kept, because the full prompt block is absent.
-// Only when the tail window really truncated the echo does a weaker match
-// apply: the window's first line is then a proper suffix of a prompt line
-// (a mid-line cut, or a line-aligned start whose continuation reaches a
-// final partial echo line), and every following stderr line must continue
-// the prompt in order. The caller passes the stderr tail only, so the
-// process error line never participates in the removal.
+// it was given. codex exec writes the whole prompt to stderr as one block
+// before its own records, so when the stderr text starts at the stream's
+// first byte the echo is recognizable as a complete contiguous run of
+// stderr lines equal, in order and byte for byte, to the prompt's lines —
+// blank lines included. No prompt line may sync on its own: a stderr line
+// that merely repeats prompt wording — including the real terminal error
+// repeating what the task mentioned — is kept, because the full prompt
+// block is absent.
+// The caller passes the stderr tail only, so the process error line never
+// participates in the removal. A window that fills the whole bound was
+// truncated: it then begins somewhere inside the echoed block, and the echo
+// survives in it only as the longest suffix of the prompt that the window
+// replays from its very first byte. That one contiguous overlap is removed
+// whether the cut fell mid-line or on a line boundary; nothing past it is
+// matched and no residual line is ever inferred.
 func stripStdinEcho(stdin, text string) string {
 	if strings.TrimSpace(stdin) == "" || text == "" {
 		return text
 	}
-	// A prompt that ends with a newline has no extra echoed line after its
-	// last content line: the split artifact is not part of the block.
-	echo := strings.Split(strings.TrimSuffix(stdin, "\n"), "\n")
+	echo := strings.TrimSuffix(stdin, "\n")
+	echoLines := strings.Split(echo, "\n")
+	if len(text) >= textBound {
+		n := min(len(echo), len(text))
+		for l := n; l > 0; l-- {
+			if text[:l] == echo[len(echo)-l:] {
+				return text[l:]
+			}
+		}
+		return text
+	}
 	lines := strings.Split(text, "\n")
-	if i := indexEchoBlock(echo, lines); i >= 0 {
+	if i := indexEchoBlock(echoLines, lines); i >= 0 {
 		kept := make([]string, 0, len(lines))
 		kept = append(kept, lines[:i]...)
-		kept = append(kept, lines[i+len(echo):]...)
+		kept = append(kept, lines[i+len(echoLines):]...)
 		return strings.Join(kept, "\n")
 	}
-	return strings.Join(stripTruncatedEcho(echo, lines), "\n")
+	return strings.Join(lines, "\n")
 }
 
 // indexEchoBlock returns the position of the complete contiguous prompt
@@ -250,48 +260,6 @@ next:
 		return i
 	}
 	return -1
-}
-
-// stripTruncatedEcho handles a tail window that cut the echoed prompt's
-// head off mid-stream. Two truncation signatures qualify, and both need at
-// least two recognized lines so a lone repeated prompt line is never
-// dropped: the window's first line is a proper suffix of a prompt line (a
-// mid-line cut), or the matched run ends in a partial echo line cut by the
-// window. Every recognized line must continue the prompt in order; a
-// mismatch keeps everything from there on.
-func stripTruncatedEcho(echo, lines []string) []string {
-	for p := 0; p < len(echo); p++ {
-		headCut := p > 0 && lines[0] != "" && len(lines[0]) < len(echo[p]) &&
-			strings.HasSuffix(echo[p], lines[0])
-		matched := 0
-		if headCut {
-			matched = 1 // the partial first line starts inside echo[p]
-		}
-		residual := false
-		for matched < len(lines) {
-			idx := p + matched
-			if idx >= len(echo) {
-				break // the window continues past the prompt echo
-			}
-			if lines[matched] == echo[idx] {
-				matched++
-				continue
-			}
-			// The window may cut the last echoed line mid-line.
-			if matched == len(lines)-1 && lines[matched] != "" &&
-				len(lines[matched]) < len(echo[idx]) &&
-				strings.HasPrefix(echo[idx], lines[matched]) {
-				matched++
-				residual = true
-			}
-			break
-		}
-		if matched < 2 || (!headCut && !residual) {
-			continue
-		}
-		return lines[matched:]
-	}
-	return lines
 }
 
 // classifyCommandFailureWithEvidence is the same single classification path
