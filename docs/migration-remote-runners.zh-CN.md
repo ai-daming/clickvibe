@@ -1,139 +1,81 @@
-# ClickVibe v1.22+ 破坏性迁移指南（统一跨机 Runner）
+# ClickVibe v1.22+ 统一跨机 Runner 迁移指南
 
-[English](migration-remote-runners.md) · [跨机 Runner 架构设计](design/remote-runners.zh-CN.md) · [独立版部署说明](../apps/README.md) · [运维指南](operations.zh-CN.md)
+[English](migration-remote-runners.md) · [跨机 Runner 架构](design/remote-runners.zh-CN.md) · [独立版部署说明](../apps/README.md) · [运维指南](operations.zh-CN.md)
 
-## 概述
+v1.22 切换了执行协议。请先等旧 Team 收尾，再一起升级 Server 和**所有** Runner。同机与跨机 Runner 使用同一套 HTTP 协议。项目仓库、Git 凭据、`data_dir`、工单与审查历史、会话绑定仍由 Server 保管。Server、Runner 与 Intake 继续使用各自已有的凭据。
 
-从 **v1.22** 起，ClickVibe 将 v1.21 及之前版本的“同机本地文件系统直连”Runner 协议，整体切换为**所有 Runner 统一的 HTTP 执行协议**（同机 Ubuntu Runner 与远端 Mac Runner 走完全相同的链路）。
+## 1. 停领并备份 v1.21
 
-**本次为有意为之的破坏性升级，不保留向后兼容。** v1.21 的 `clickvibe-runner` 无法对接 v1.22+ 的 `clickvibe-server`，反之亦然。升级时需一次性将 `clickvibe-server` 与所有 `clickvibe-runner` 同步切换到 v1.22+。
+标准 Ubuntu 用户服务安装下，先确认 Runner 单元采用 `KillMode=process`，然后停领，保持 Server 在线。
 
-### v1.21 → v1.22+ 核心变化
+```sh
+systemctl --user show -p KillMode clickvibe-standalone-runner.service
+systemctl --user stop clickvibe-standalone-runner.service
+```
 
-| 维度 | v1.21（旧版） | v1.22+（新版） |
-|---|---|---|
-| **Git 访问** | Runner 直接读写 Server 的 `Job.Project.Path` | 移除 `Job.Project.Path`；Runner 维护本地 `<runtime>/repos/<project>.git`，经 Server HTTP 拉取与 `git bundle` 上传 |
-| **产物与大日志原件** | Team 直接写 `Job.ArtifactDir` | 移除 `Job.ArtifactDir`；原件、审查对象、共享产物与诊断日志统一经 Server HTTP 汇总 |
-| **项目仓本地锁** | Runner 在 `<project>/.git/*.team.lock` 建锁 | 移除；Runner 仅在自身 `runtime` 目录内加锁 |
-| **Runner 展示** | 仅 16 位哈希 ID | `runner.json` 支持可选 `"name"`（默认 hostname），Web Console「运行态」按 Runner 分组展示 Team |
-| **租约过期** | 到期或重启即删除 | 过期不删，仅在交回/撤销/被挤掉/关单时删；选单降到第二档，未被挤掉时开盖可直接续回 |
+等待在途 Team 交回，也可通过控制台暂停或取消。核对认证后的 `GET /api/status` 返回空的 `teams` 列表，并在每台旧 Runner 主机通过 `pgrep -af clickvibe-runner` 确认 Team 子进程已退出。租约到期也会使 Team 从列表消失，因此还要核对进程。
 
-> **不受影响的数据：** 项目 Git 仓库、GitHub/GitSocial 工单、`refs/clickvibe/decisions/*`、`data_dir` 历史事件归档与 SQLite 索引、飞书/Web 会话绑定、`clickvibe-intake` 以及 `CV_SERVER_TOKEN` / `CV_INTAKE_TOKEN` / `CV_ADMIN_PASSWORD` 均原样保留，无需重建。
+```sh
+systemctl --user stop clickvibe-standalone-server.service
+```
 
----
+备份旧二进制、服务配置、Server 实际配置的 `data_dir` 与项目仓库，包括 `refs/clickvibe/decisions/*`。如果也要替换 Intake 二进制，等讨论请求收尾后停止其服务。
 
-## 第一步：在 Ubuntu 上停领并关闭 v1.21 服务
+## 2. 按需清理旧执行状态
 
-1. **先停旧版 Runner 停止领新单**（保持 Server 在线，让在途 Team 正常收尾交回）：
-   ```bash
-   systemctl --user stop clickvibe-standalone-runner.service
-   ```
-2. **等待所有在途 Team 退出**（或在 Web Console 手动暂停/取消）：
-   - 在 Web Console「运行态」或 `GET /api/status` 确认 `teams` 为空；
-   - 核实没有残留的 `clickvibe-runner` Team 子进程：
-     ```bash
-     pgrep -af clickvibe-runner
-     ```
-3. **停止旧版 Server**：
-   ```bash
-   systemctl --user stop clickvibe-standalone-server.service
-   ```
-   （`clickvibe-intake` 如无需更新二进制可保持不动。）
+确认所有旧 Team 已退出且 Server 已停止后，检查**实际配置的 `data_dir`** 下的 `leases/`。如有遗留的 v1.21 租约 JSON 文件，将其移到 `leases/` 之外的备份目录，避免重启后沿用旧领取权。也可清理项目仓遗留的 `.git/*.team.lock` 文件。
 
----
+可保留 Runner 现有的 `runtime`，或设置新的绝对路径。v1.22 首次领单时按项目名的 SHA-256 在 `<runtime>/repos/<sha256>.git` 建立可重建的裸仓缓存。Runner 在 `sweep_after_seconds` 宽限期结束且处理完待归档数据后回收已退出 Team 的领取目录。
 
-## 第二步：清理 v1.21 旧版 Runner 残留（建议执行）
+## 3. 在 Ubuntu 上启动 v1.22+
 
-v1.22+ 不再使用项目仓 `.git/*.team.lock` 及旧版租约文件：
+1. 将新版 Server 与 Runner 二进制安装至服务单元实际引用的路径。保留 Server 的 `listen`、`data_dir`、`projects[].path` 及已配置的 `intake` 和 `feishu`。
+2. Ubuntu 的 `runner.json` 保留 `models` 和绝对路径 `runtime`。若 Server 在本机回环的 8787 端口监听，将 `server` 设为 `http://127.0.0.1:8787`。可加上可读的 `"name": "ubuntu"` 以便在控制台识别。以下使用标准服务名和端口，按实际安装调整。
+3. 如果停了 Intake，先启动 Intake。然后启动 Server，确认健康探针返回 `ok` 后再启动 Runner。
 
-1. **清理 `data_dir/leases/` 中的旧租约文件**（仅在第一步确认零在途 Team 后执行）：
-   ```bash
-   rm -f ~/.local/clickvibe/data/leases/*.json
-   ```
-2. **清理各项目仓遗留的 `.team.lock` 文件**（v1.22+ 不再读取或创建）：
-   ```bash
-   # 对每个已配置项目仓库执行
-   rm -f /path/to/project/.git/*.team.lock
-   ```
-3. **Runner `runtime` 目录**：可直接保留现有 `runtime` 目录（v1.22+ 会自动创建 `<runtime>/repos/` 并在宽限期后回收旧 claim 目录），也可以在确认所有旧 Team 已退出后换一个全新目录。
+```sh
+systemctl --user start clickvibe-standalone-server.service
+curl -fsS http://127.0.0.1:8787/healthz
+systemctl --user start clickvibe-standalone-runner.service
+```
 
----
+在控制台确认 Ubuntu Runner 的名称、在线状态和容量。先用本机回环完整交付一张测试工单，核对候选和工单达到项目配置规定的交付状态，并可从控制台查询日志与下载产物。
 
-## 第三步：在 Ubuntu 上更新配置并启动 v1.22+
+## 4. 通过 SSH 接入远端 Mac
 
-1. **替换 v1.22+ 二进制**（`clickvibe-server`、`clickvibe-runner`，以及可选的 `clickvibe-intake`）。
-2. **`server.json`**：无需破坏性改动，保留现有 `listen`、`data_dir`、`projects[].path`、`intake` 与 `feishu` 配置。
-3. **Ubuntu 的 `runner.json`**：建议新增可读的 `"name"`，方便在控制台与通知里区分不同机器：
-   ```json
-   {
-     "name": "ubuntu",
-     "server": "http://127.0.0.1:8787",
-     "runtime": "/home/<user>/.local/clickvibe/runtime",
-     "capacity": 2,
-     "poll_seconds": 5,
-     "models": {
-       "...": "保持不变"
-     }
-   }
-   ```
-4. **先启 Server 并核对健康探针，再启 Ubuntu Runner**：
-   ```bash
-   systemctl --user start clickvibe-standalone-server.service
-   curl -fsS http://127.0.0.1:8787/healthz
-   systemctl --user start clickvibe-standalone-runner.service
-   ```
-5. **在 Web Console「运行态」核验**：
-   - 确认 `ubuntu` 显示在线且容量正确；
-   - 先在 Ubuntu 上完整跑通一张测试工单，确认走本地回环的统一 HTTP Git、产物和日志汇总链路无误后，再接入 Mac。
+在 Mac 上安装与本机架构匹配的 `clickvibe-runner`，确认 Git、`/usr/bin/sandbox-exec` 和所配置的模型 CLI 可用。项目检查命令须在实际领单的主机上可执行。GitHub 交付凭据留在 Server。
 
----
+按[运维说明通过 autossh 和 launchd 托管端口转发](operations.zh-CN.md#8-通过-ssh-隧道运行远端-mac-runner)。启动 Runner 前，在 Mac 上执行 `curl -fsS http://127.0.0.1:18787/healthz` 核对隧道。以下示例用 Codex 执行三个角色，请替换运行目录并使用本机安装的命令。
 
-## 第四步：接入远端 Mac Runner（通过 SSH 隧道）
+```json
+{
+  "name": "mac",
+  "server": "http://127.0.0.1:18787",
+  "runtime": "/Users/your-account/.local/clickvibe/runtime",
+  "capacity": 2,
+  "poll_seconds": 5,
+  "models": {
+    "lead": ["codex", "exec", "--skip-git-repo-check", "--sandbox", "runner", "-"],
+    "worker": ["codex", "exec", "--skip-git-repo-check", "--sandbox", "runner", "-"],
+    "reviewer": ["codex", "exec", "--skip-git-repo-check", "--sandbox", "runner", "-"],
+    "max_workers": 2,
+    "timeout_seconds": 1800
+  }
+}
+```
 
-Ubuntu 上 v1.22+ 跑稳后，按以下步骤接入 Mac：
+把共享执行令牌读入 `CV_SERVER_TOKEN` 后启动 Runner。
 
-1. **在 Mac 上安装 v1.22+ `clickvibe-runner`**（darwin/arm64 或 amd64），确认 `/usr/bin/sandbox-exec`、`git` 以及所选模型 CLI（`codex` / `claude` / `pi`）已可用。
-2. **在 Mac 上建立到 Ubuntu 的 SSH 本地端口转发**（无需暴露公网端口，也无需 Ubuntu 反向连 Mac）：
-   ```bash
-   autossh -M 0 -N \
-     -o ServerAliveInterval=15 \
-     -o ServerAliveCountMax=3 \
-     -o ExitOnForwardFailure=yes \
-     -L 127.0.0.1:18787:127.0.0.1:8787 \
-     <ubuntu-ssh-host>
-   ```
-   建议用 macOS `launchd`（`~/Library/LaunchAgents/`）同时托管 `autossh` 与 `clickvibe-runner`，合盖唤醒后隧道与 Runner 自动恢复。
-3. **编写 Mac 的 `runner.json`**（注意：Mac 上**不需要**配置任何项目路径，也不需要配置 GitHub 凭据）：
-   ```json
-   {
-     "name": "mac",
-     "server": "http://127.0.0.1:18787",
-     "runtime": "/Users/<user>/.local/clickvibe/runtime",
-     "capacity": 2,
-     "poll_seconds": 5,
-     "models": {
-       "lead": ["codex", "exec", "--skip-git-repo-check", "--sandbox", "runner", "-"],
-       "worker": ["codex", "exec", "--skip-git-repo-check", "--sandbox", "runner", "-"],
-       "reviewer": ["codex", "exec", "--skip-git-repo-check", "--sandbox", "runner", "-"],
-       "max_workers": 2,
-       "timeout_seconds": 1800
-     }
-   }
-   ```
-4. **使用与 Ubuntu 相同的 `CV_SERVER_TOKEN` 启动 Mac Runner**：
-   ```bash
-   CV_SERVER_TOKEN="$CV_SERVER_TOKEN" clickvibe-runner -config ~/clickvibe/runner.json
-   ```
-5. **在 Web Console「运行态」核验**：
-   - `ubuntu` 与 `mac` 同时显示在线，各自容量与名下正在执行的 Team 一目了然。
-   - 合盖 35 秒后 `mac` 标为失联；90 秒后其租约降到第二档（Ubuntu 有其他普通单时不打扰，没普通单或被依赖阻塞时自动接手）；若期间未被挤掉，开盖后自动续回继续干。
+```sh
+CV_SERVER_TOKEN="$CV_SERVER_TOKEN" clickvibe-runner -config "$HOME/.local/clickvibe/etc/runner.json"
+```
 
----
+用两台正在运行的节点核验切换结果。
 
-## 回退说明
+- 在控制台或认证后的 `GET /api/status` 中核对两台 Runner 的 ID、不同的名称及各自容量。确认活跃 Team 归属实际执行的 Runner。
+- 让 Mac 交付一张测试工单。核对 Server 记录的交付状态，以及控制台上的日志、审查历史及已归档产物。Runner 近期异常可通过 `GET /api/diagnostics?runner_id=<id>` 查询，Team 退出诊断在工单日志按 `kind=team_diagnostic` 筛选。
+- Mac 有活跃 Team 时让系统挂起。最后一次心跳 35 秒后，控制台将该 Runner 标为失联。最后一次续期 90 秒后，工单可被接手。若工单仍符合准入且无人接手，唤醒 Mac，确认原 Team 续期并交付。另测接手时，让另一台 Runner 在过期后有空位，核对它先领可执行的普通工单，随后在普通工单耗尽或被依赖阻塞时接手过期工单。唤醒 Mac 后，旧 Team 无法更改接手方的交付成果。
 
-若切换过程中需要退回 v1.21：
-1. 停止所有 v1.22+ Runner（Mac 与 Ubuntu）并等待在途 Team 退出。
-2. 停止 v1.22+ Server。
-3. 清空 `data_dir/leases/*.json`（避免 v1.22+ 租约字段与旧版冲突）。
-4. 启动 v1.21 Server 与 Ubuntu Runner。项目仓库、工单、决策引用与归档日志均不受影响。
+## 回退
+
+停止所有 v1.22+ Runner 的领单进程，保持 v1.22+ Server 在线并等待 Team 退出。停止 Server 并备份当前数据，将 `data_dir/leases/` 中剩余的 v1.22+ 租约 JSON 移出该目录。恢复 v1.21 二进制和服务配置，再启动 v1.21 Server 与同机 Runner。保留当前项目仓库及归档，以保留切换期间已完成的工作。

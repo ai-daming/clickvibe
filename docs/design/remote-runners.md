@@ -15,7 +15,7 @@ Starting from **v1.22+**, ClickVibe adopts a **single unified HTTP execution pro
 
 ### Goals
 
-1. **One protocol for all Runners (no local/remote dual-track).** Remove `Job.Project.Path`, `Job.ArtifactDir`, and project-side `.git/*.team.lock`. Colocated Ubuntu Runners dogfood the exact same HTTP path over loopback as remote Mac Runners over SSH port forwarding or VPN.
+1. **One protocol for all Runners (no local/remote dual-track).** Remove `Job.Project.Path`, `Job.ArtifactDir`, and project-side `.git/*.team.lock`. Colocated Ubuntu Runners use the same HTTP path over loopback as remote Mac Runners over SSH port forwarding or VPN.
 2. **Pull-only connectivity.** Runners always initiate outbound HTTP connections to the Server. Remote Runners behind NAT or reachable only via SSH require no inbound access from the Server.
 3. **Graceful handling of intermittent Runners (sleep/wake, multi-runner).** Support 2, 3, or N Runners sharing the same issue pool without blocking each other, while avoiding wasted work when an offline Runner's issue is not needed by others.
 4. **Centralized observability and logs.** Aggregate structured execution events, large-log originals, review objects, shared artifacts, and Team/Runner failure diagnostics onto the Server, and display per-Runner capacity and per-Runner Teams clearly in Web Console.
@@ -44,8 +44,8 @@ Starting from **v1.22+**, ClickVibe adopts a **single unified HTTP execution pro
               + runtime/<claim>          + runtime/<claim>       + runtime/<claim>
 ```
 
-- **Connection direction:** Strictly Runner → Server. For a remote Mac reachable only over SSH, run a persistent SSH local port forward (e.g., `autossh -N -L 18787:127.0.0.1:8787 <ubuntu-host>` under `launchd` with `ServerAliveInterval=15`) and point `runner.json` `"server"` to `http://127.0.0.1:18787`.
-- **No central push scheduler:** Runners poll `/api/v1/exec/claim` whenever they have free `capacity`. Adding a 3rd or Nth Runner requires zero Server reconfiguration.
+- **Connection direction:** Strictly Runner → Server. For a remote Mac reachable only over SSH, run the [SSH local port forward under launchd](../operations.md#8-run-a-remote-mac-runner-through-an-ssh-tunnel) and point `runner.json` `"server"` to `http://127.0.0.1:18787`.
+- **No central push scheduler:** Runners poll `POST /api/v1/exec/claim`, `claim/work`, or `claim/queue` according to available Team and queue-verification slots. Adding a 3rd or Nth Runner requires zero Server reconfiguration.
 
 ---
 
@@ -78,18 +78,18 @@ Resulting multi-runner behavior:
 
 ### Uncontested re-acquire on `tick`
 
-When a sleeping Mac wakes up (minutes or hours later), its frozen Team calls `/api/v1/exec/tick` with its original `claim`. Under the project lock, the Server atomically checks four conditions:
+When a sleeping Mac wakes up (minutes or hours later), its frozen Team calls `/api/v1/exec/tick` with its original `claim`. Under the issue lock, the Server checks the following conditions.
 1. No other active lease holds the issue;
 2. The `claim`'s `lease` still exists (meaning it was never preempted by a newer claim, even if that newer claim later finished or failed);
 3. The issue was not paused, cancelled, or closed;
-4. The issue still satisfies project admission rules.
+4. The issue and delivery policy remain eligible under the current project rules.
 
 - **All four hold:** Server renews `l.Until = now + ttl` and persists the lease. The Mac Team resumes seamlessly with its existing workspace, commits, and context intact (and naturally picks up any new comments or target-branch movement on its next turn/sync).
-- **Any check fails:** Server returns `ErrStale` (`409 Conflict`). The Mac Team exits immediately without writing comments, commits, or PR updates, and its local claim directory is swept after the grace period.
+- **Any check fails:** The Server returns HTTP 409, which the Runner treats as `ErrRevoked` for a revoked claim. The Mac Team exits immediately without writing comments, commits, or PR updates, and its local claim directory is swept after the grace period.
 
-### Sleep-safe Team watchdogs
+### Local Team timers
 
-Team-side watchdogs (`no_progress_seconds`) and execution budgets (`max_run_seconds`) must not count host-sleep wall-clock gaps as stuck execution or budget exhaustion upon wake; interrupted in-flight model HTTP calls are handled as ordinary transient turn errors.
+The watchdog and execution budgets use the local monotonic clock, which stops during suspend on macOS and Linux. A Team with its execution state intact can renew on wake. If the host keeps running through an extended network outage, the Team remains subject to its heartbeat and execution deadlines.
 
 ---
 
@@ -99,21 +99,21 @@ Team-side watchdogs (`no_progress_seconds`) and execution budgets (`max_run_seco
 
 ### Runner-side bare mirror cache
 
-- Each Runner maintains an automatic, disposable bare mirror per project under its runtime root: `<runtime>/repos/<project>.git`.
-- Initialized on first claim for a project and reused across claims; deleting it is always safe (it holds no authoritative state).
-- Included in Runner storage reporting and periodic maintenance (`git gc` / cleanup).
-- Team operations (`git clone --shared`, Worker/Reviewer isolated worktrees, Lead `integrate`, `git diff`, and `queueverify` synthesis) run locally against `<runtime>/repos/<project>.git` with zero network I/O during development.
+- Each Runner maintains an automatic, disposable bare mirror per project under its runtime root: `<runtime>/repos/<sha256>.git`.
+- The filename uses the hex SHA-256 digest of the project name. The cache is initialized on the first claim, reused across claims, and rebuilt if removed. Each claim uses its own `<runtime>/<claim>/repo.git`.
+- Runner storage reports include the bare cache.
+- Team operations (`git clone --shared`, Worker/Reviewer isolated worktrees, Lead `integrate`, `git diff`, and `queueverify` synthesis) use the claim-local repository. A later baseline sync can fetch more objects from the Server.
 
 ### Server → Runner: Read-only Git Smart HTTP
 
-- Server exposes a claim-authenticated read-only Git Smart HTTP endpoint (backed by `git upload-pack --stateless-rpc`) scoped strictly to the claimed project repository.
-- On claim start (and during mid-run `sync` when the target branch advances), the Runner performs an incremental `git fetch` of the required `base` and `head` commits into `<runtime>/repos/<project>.git`.
+- The Server provides read-only Git Smart HTTP through `GET /api/v1/exec/git/info/refs?service=git-upload-pack` and `POST /api/v1/exec/git/git-upload-pack`. It selects the repository from the active claim and runs `git upload-pack --stateless-rpc`.
+- On claim start (and during mid-run `sync` when the target branch advances), the Runner performs an incremental `git fetch` of the required `base` and `head` commits into `<runtime>/repos/<sha256>.git`.
 - Works identically for GitHub projects and local GitSocial projects; remote Runners need no GitHub credentials or `gh` CLI.
 
 ### Runner → Server: Incremental `git bundle` upload
 
-- On candidate submission (normal Team delivery or `queueverify` synthesized commit), the Runner generates an incremental `git bundle` covering `base..cand` (or `head..cand`) and uploads it over HTTP authenticated with `CV_SERVER_TOKEN` and `X-ClickVibe-Claim`.
-- Server verifies under the project lock:
+- On candidate submission (normal Team delivery or `queueverify` synthesis), the Runner generates an incremental `git bundle` for the new candidate, excluding the baseline and any previously delivered head and sends it to `POST /api/v1/exec/git/bundle` as multipart `result` metadata and a `bundle` part when new objects are present. Git and artifact transfers use `CV_SERVER_TOKEN` as the Bearer token and `X-ClickVibe-Claim` as the claim header.
+- The Server checks the claim and delivery under the issue lock.
   1. The `claim` lease is currently valid;
   2. The bundle unpacks cleanly into an isolated staging/object import without touching any project ref directly;
   3. Parent commits, baseline, and tree-diff invariants hold (including the raw-tree equivalence proof for `queueverify`);
@@ -137,11 +137,11 @@ All Runner/Team data required for Web Console observation, review verification, 
 | Category | Transport | Notes |
 |---|---|---|
 | **Team structured events** (model I/O, messages, assignments, reviews) | Existing `POST /api/v1/exec/event` | Already HTTP-based, deduplicated, archived, and indexed in SQLite on Server. |
-| **Large-log originals (`originals/<digest>`)** | New claim-authenticated HTTP upload/download | Content-addressed and idempotent by `digest`; bounded size; replaces direct writes to `ArtifactDir`. |
-| **Review objects (`object`) & shared artifacts** | Same claim-authenticated HTTP artifact store | Supports upload from Team and download on re-claim/rework/review; Server verifies digests on delivery. |
-| **Team fallback & Runner diagnostics (`team.log` / fault summaries)** | New HTTP diagnostic upload on Team exit/failure and Runner fault episodes | Allows troubleshooting remote Mac crashes/errors directly from Server without SSHing into the Runner host. |
+| **Large-log originals (`originals/<digest>`)** | `PUT /api/v1/exec/artifact?kind=original&digest=…&event=…&path=…`. Download uses `GET` with `kind` and `digest` | Content-addressed and idempotent by `digest`; bounded size; replaces direct writes to `ArtifactDir`. |
+| **Review objects (`object`) & shared artifacts** | Same artifact route with `kind=artifact` | Supports upload from Team and download on re-claim/rework/review; Server verifies digests on delivery. |
+| **Team fallback & Runner diagnostics (`team.log` / fault summaries)** | `POST /api/v1/exec/diagnostic` with the Team claim or the `X-ClickVibe-Runner-ID` header | Allows troubleshooting remote Mac crashes/errors directly from Server without SSHing into the Runner host. |
 
-Pending uploads survive transient disconnects (such as Mac sleep/wake) via the existing claim-local spool and are drained once connectivity returns.
+The local spool can retry pending events, artifact uploads, and diagnostics. Git bundle delivery is a separate request. If its outcome is unclear, read the Server delivery state before retrying. Console administrators can query events through `GET /api/logs`, download originals and review objects through `GET /api/logs/artifact?project=…&issue=…&digest=…`, and inspect review bindings at `GET /api/logs/review?project=…&issue=…`. Filter by `kind=team_diagnostic` for Team diagnostics. Use `GET /api/diagnostics?runner_id=…` for the most recent 100 Runner diagnostics per ID.
 
 ---
 
@@ -182,9 +182,9 @@ Runners and Server may run in different timezones (e.g., Ubuntu in UTC, Mac in U
 
 ---
 
-## 9. Planned Delivery Breakdown
+## 9. Implementation History
 
-Implementation is split into four sequential, independently mergeable Issues (chained with `Depends-on: #N`):
+The cutover is tracked by four issues in dependency order.
 
 1. **#754 — Multi-Runner Identity, Lease Ownership, Priority De-escalation, Uncontested Re-acquire & Console Grouping** (`server`, `node`, `console`, UTC/clock hygiene).
 2. **#755 — Remove Project `.git` Locks & Centralize Artifacts, Originals, and Diagnostics over HTTP** (removes `Job.ArtifactDir`; `Depends-on: #754`).
