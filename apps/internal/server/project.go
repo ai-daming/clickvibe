@@ -189,6 +189,10 @@ type delivery struct {
 	Spec       string
 	Pending    string
 	Authorized bool
+	// PriorPR is the remote PR verified before publication. It carries PR
+	// identity if a refused publish parks the candidate for re-verification.
+	// An empty PR records known absence, while nil denotes no snapshot.
+	PriorPR *p.PR `json:"prior_pr,omitempty"`
 	// PreMerge records that the pending merge breakpoint precedes any
 	// merge write: a pre-merge read failure parked the delivery in
 	// needs_input while the candidate, review and approval stayed valid.
