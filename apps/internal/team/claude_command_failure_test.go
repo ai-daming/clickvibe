@@ -437,9 +437,8 @@ func TestClaudeCommandBillingAndTransientClasses(t *testing.T) {
 func TestClaudeCommandCredentialRedactionBoundedSingleLine(t *testing.T) {
 	reset := time.Now().Add(2 * time.Hour).Format("2006-01-02 15:04:05")
 	facts := "429 已达到用量上限 限额将在 " + reset + " 重置 code 1308 "
-	remarshalled, marshalErr := json.Marshal(map[string]any{
-		"error": map[string]any{"api_key": "SYNTHKEY0123456789abcdef", "code": 1308},
-	})
+	// Marshal a plain JSON string so the wire form re-serializes it.
+	remarshalled, marshalErr := json.Marshal(`{"api_key":"SYNTHKEY0123456789abcdef"}`)
 	if marshalErr != nil {
 		t.Fatal(marshalErr)
 	}
@@ -493,10 +492,11 @@ func TestClaudeCommandCredentialRedactionBoundedSingleLine(t *testing.T) {
 			secret: "SYNTHQTK0123456789",
 		},
 		{
-			// Seventh-round repro: an odd quote run plus a literal \n token in
-			// front of a "Bearer" value.
+			// Seventh-round repro: a single leading quote and a literal
+			// \\n token (two backslashes before n) in front of a
+			// "Bearer" value.
 			name:   "odd quotes before bearer value",
-			reason: facts + strings.Repeat(`"`, 7) + ` "secret" \n"Bearer"SYNTHODD0123456789`,
+			reason: facts + `" "secret" \\n"Bearer"SYNTHODD0123456789`,
 			secret: "SYNTHODD0123456789",
 		},
 	}
