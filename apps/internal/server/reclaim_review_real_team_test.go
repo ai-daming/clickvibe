@@ -49,6 +49,22 @@ func TestReclaimReviewRealTeamDelivery(t *testing.T) {
 			if err != nil || first.Claim == "" {
 				t.Fatalf("first ordinary claim: %v", err)
 			}
+			t.Cleanup(func() {
+				// Reconciliation can return while the deferred finish notice still
+				// has a Git write to make. Its pending marker outlives that write.
+				key := project.Name + "/" + first.Issue.ID
+				deadline := time.NewTimer(25 * time.Second)
+				defer deadline.Stop()
+				tick := time.NewTicker(10 * time.Millisecond)
+				defer tick.Stop()
+				for pendingMarked(s, key) {
+					select {
+					case <-tick.C:
+					case <-deadline.C:
+						t.Fatalf("finish notice did not settle for %s before repository cleanup", key)
+					}
+				}
+			})
 			if first.ResumeUnavailableReason != "" || first.ResumeEvidence != "" {
 				t.Fatalf("first claim received recovery context: %q / %q", first.ResumeUnavailableReason, first.ResumeEvidence)
 			}
