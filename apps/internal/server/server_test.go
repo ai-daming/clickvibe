@@ -21,6 +21,10 @@ import (
 type fixture struct {
 	comments   map[string][]p.Comment
 	commentErr error
+	// mu serializes the mutable state two independent afterMerge paths
+	// touch concurrently (issue slice, closes counter); the Act boundaries
+	// the tests exercise stay unguarded.
+	mu         sync.Mutex
 	issues     []p.Issue
 	base       string
 	pr         p.PR
@@ -53,6 +57,8 @@ type fixture struct {
 
 func (f *fixture) List(context.Context) ([]p.Issue, error) { return f.issues, nil }
 func (f *fixture) Get(_ context.Context, id string) (p.Issue, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.gets.Add(1)
 	if f.failGet > 0 {
 		f.failGet--
@@ -139,6 +145,8 @@ func (f *fixture) Merge(_ context.Context, x p.PR) error {
 	return nil
 }
 func (f *fixture) Close(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.closes++
 	for i := range f.issues {
 		if f.issues[i].ID == id {
