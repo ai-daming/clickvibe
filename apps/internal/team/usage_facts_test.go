@@ -205,7 +205,9 @@ func TestUsageFactsReplayWritesIdenticalBytes(t *testing.T) {
 	nativeWriteFile(t, state, "sessions/slug/2026-12-22_sess.jsonl", []byte(fixture))
 	read := func() []byte {
 		spool := t.TempDir()
-		if _, err := spoolNativeCapture(spool, planNativeCapture([]string{"pi", "-p"}, state), nil); err != nil {
+		plan := planNativeCapture([]string{"pi", "-p"}, state)
+		plan.Launch = LaunchIdent{Session: "sess", Member: "api", Deleg: 1, Launch: 1, Attempt: 1, Inst: "inst"}
+		if _, err := spoolNativeCapture(spool, plan, nil); err != nil {
 			t.Fatal(err)
 		}
 		body, err := os.ReadFile(filepath.Join(spool, usageName))

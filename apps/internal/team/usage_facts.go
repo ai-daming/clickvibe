@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/usage"
 )
 
@@ -40,15 +41,31 @@ type usageCounts struct {
 
 // usageRecord is the body of usage.json.
 type usageRecord struct {
-	Facts  []usage.Fact `json:"facts"`
-	Counts usageCounts  `json:"counts"`
+	Launch *protocol.JournalUsageLaunch `json:"launch,omitempty"`
+	Facts  []usage.Fact                 `json:"facts"`
+	Counts usageCounts                  `json:"counts"`
+}
+
+// usageLaunchOf projects the launch identity into the usage record. An
+// unset identity (direct capture tests) stays absent; a real launch always
+// carries its identity so an empty or repeated fact set is still bound to
+// that one launch, never to another launch's identical bytes.
+func usageLaunchOf(id LaunchIdent) *protocol.JournalUsageLaunch {
+	if id == (LaunchIdent{}) {
+		return nil
+	}
+	return &protocol.JournalUsageLaunch{
+		Session: id.Session, Member: id.Member, Delegation: id.Deleg,
+		Launch: id.Launch, Attempt: id.Attempt, Instance: id.Inst,
+	}
 }
 
 // writeUsageFacts derives the per-request facts from the normalized
-// evidence, writes spoolDir/usage.json and returns the bounded counts. It
-// runs only on facts already in memory: a failure here is a spool failure
-// like an evidence write failure, never silently dropped.
-func writeUsageFacts(spoolDir string, ev nativeEvidence) (usageCounts, error) {
+// evidence, writes spoolDir/usage.json with the launch identity and
+// returns the bounded counts. It runs only on facts already in memory: a
+// failure here is a spool failure like an evidence write failure, never
+// silently dropped.
+func writeUsageFacts(spoolDir string, ev nativeEvidence, launch LaunchIdent) (usageCounts, error) {
 	facts := usageFactsFromEvidence(ev)
 	counts := usageCounts{Requests: len(facts)}
 	for _, f := range facts {
@@ -61,7 +78,7 @@ func writeUsageFacts(spoolDir string, ev nativeEvidence) (usageCounts, error) {
 			counts.Missing++
 		}
 	}
-	body, err := json.Marshal(usageRecord{Facts: facts, Counts: counts})
+	body, err := json.Marshal(usageRecord{Launch: usageLaunchOf(launch), Facts: facts, Counts: counts})
 	if err != nil {
 		return counts, err
 	}

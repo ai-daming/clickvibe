@@ -25,7 +25,9 @@ func TestUsageJSONDecodesIntoJournalUsage(t *testing.T) {
 	state := t.TempDir()
 	nativeWriteFile(t, state, "sessions/slug/2026-12-22_sess.jsonl", []byte(fixture))
 	spool := t.TempDir()
-	if _, err := spoolNativeCapture(spool, planNativeCapture([]string{"pi", "-p"}, state), nil); err != nil {
+	plan := planNativeCapture([]string{"pi", "-p"}, state)
+	plan.Launch = LaunchIdent{Session: "sess", Member: "api", Deleg: 1, Launch: 2, Attempt: 1, Inst: "inst"}
+	if _, err := spoolNativeCapture(spool, plan, nil); err != nil {
 		t.Fatal(err)
 	}
 	body, err := os.ReadFile(filepath.Join(spool, usageName))
@@ -42,5 +44,9 @@ func TestUsageJSONDecodesIntoJournalUsage(t *testing.T) {
 	// The Team spool writer omits the version; readers tolerate absence.
 	if ju.Facts[0].State() != usage.StateReported || ju.Facts[1].State() != usage.StateMissing {
 		t.Fatalf("round trip lost states: %+v", ju.Facts)
+	}
+	if ju.Launch == nil || ju.Launch.Session != "sess" || ju.Launch.Member != "api" ||
+		ju.Launch.Delegation != 1 || ju.Launch.Launch != 2 || ju.Launch.Attempt != 1 || ju.Launch.Instance != "inst" {
+		t.Fatalf("round trip lost launch identity: %+v", ju.Launch)
 	}
 }

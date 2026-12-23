@@ -353,6 +353,10 @@ func harvestNativeSource(spoolDir string, meta protocol.JournalSummary) string {
 		StateDir:    meta.NativeSource,
 		Roots:       nativeJournalRoots(meta.CLI),
 		Persistence: meta.CLI != "",
+		// Recovery regenerates the interrupted launch's usage.json under
+		// that dead launch's own identity — never the recovering run's —
+		// so its bytes stay bound to the spool it was salvaged for.
+		Launch: metaIdent(meta),
 	}, nil)
 	if err != nil {
 		return "recovery from the recorded private CLI state directory: " + protocol.Diagnostic(err.Error())

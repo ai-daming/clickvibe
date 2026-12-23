@@ -240,7 +240,9 @@ func (j *durableJournal) SpoolNative(id LaunchIdent, argv []string, stateDir str
 	}
 	plan := planNativeCapture(argv, stateDir)
 	// The attempt number is the launch identity's own field; the switch
-	// facts travel from the round loop when this launch is a fallback.
+	// facts travel from the round loop when this launch is a fallback. The
+	// whole launch identity also binds usage.json to this launch alone.
+	plan.Launch = id
 	plan.Attempt = id.Attempt
 	if len(sw) > 0 {
 		plan.PreviousProvider = sw[0].PreviousProvider

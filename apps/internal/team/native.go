@@ -112,6 +112,10 @@ type nativeCapturePlan struct {
 	PreviousProvider string
 	PreviousModel    string
 	SwitchReason     string
+	// Launch is the spool's own dispatch identity. It is archived inside
+	// usage.json so two launches with identical facts never share one
+	// content digest across the original store.
+	Launch LaunchIdent
 }
 
 // nativeCLIFor returns the supported CLI base name of argv[0], or "".
