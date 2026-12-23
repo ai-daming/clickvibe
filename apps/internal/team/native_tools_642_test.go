@@ -136,7 +136,7 @@ func native642HasFile(js protocol.JournalSummary, rel string) bool {
 // started report is still recorded with the pairing gap named.
 func TestNativeToolEvidencePairsAndRecordsRawBodies(t *testing.T) {
 	tm, m, s, sink, wt := native642Team(t, "w", "worker")
-	span := tm.startLaunch(m, []string{"pi", "--provider", "prov", "--model", "mod"}, 1, "prompt", "")
+	span := tm.startLaunch(m, []string{"pi", "--provider", "prov", "--model", "mod"}, 1, "prompt", "", launchSwitch{})
 	if err := os.WriteFile(filepath.Join(wt, "draft"), []byte("wip"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -630,7 +630,7 @@ func TestNativeToolEvidenceOptOutRecordsNothing(t *testing.T) {
 // mixing both never collides and its claim's event queue stays alive.
 func TestNativeAndCVToolEvidenceShareOneSequenceSpace(t *testing.T) {
 	tm, m, s, sink, _ := native642Team(t, "w", "worker")
-	tm.startLaunch(m, []string{"pi", "--provider", "prov", "--model", "mod"}, 1, "prompt", "")
+	tm.startLaunch(m, []string{"pi", "--provider", "prov", "--model", "mod"}, 1, "prompt", "", launchSwitch{})
 	native642ReportTool(t, s, `{"stage":"started","tool":"bash","call_id":"c1","source":"pi-extension","args":{"command":"go test ./..."}}`)
 	native642ReportTool(t, s, `{"stage":"completed","tool":"bash","call_id":"c1","source":"pi-extension","args":{"command":"go test ./..."},"result":{"content":[{"type":"text","text":"ok"}]},"is_error":false}`)
 	res := boardCall(t, s, 1, "cv_inbox", `{}`)

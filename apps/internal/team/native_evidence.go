@@ -35,6 +35,19 @@ type nativeEvidence struct {
 	NativeFiles     []nativeFile       `json:"native_files,omitempty"`
 	Gaps            []nativeGap        `json:"gaps,omitempty"`
 	Observations    []string           `json:"observations,omitempty"`
+	// Switch facts (#645): set only when this launch is a fallback
+	// attempt, so a fact can cite which candidate failed before it and
+	// why the round switched. A first attempt and every recovery rescan
+	// leave them absent — an unknown stays unknown.
+	Attempt          int    `json:"attempt,omitempty"`
+	PreviousProvider string `json:"previous_provider,omitempty"`
+	PreviousModel    string `json:"previous_model,omitempty"`
+	SwitchReason     string `json:"switch_reason,omitempty"`
+	// UsageCounts summarizes the per-request facts written to usage.json:
+	// requests seen, real usage, real zeros and missing reports. It is
+	// filled after the evidence is built, so it is absent when the
+	// evidence was produced without the usage pass.
+	UsageCounts *usageCounts `json:"usage_counts,omitempty"`
 }
 
 type nativePrompt struct {
@@ -118,10 +131,14 @@ type nativeTerminal struct {
 // discovered allowlisted files, the raw stdout stream and discovery gaps.
 func buildNativeEvidence(plan nativeCapturePlan, files []nativeFile, rawStdout []byte, discoveryGaps []nativeGap) nativeEvidence {
 	ev := nativeEvidence{
-		CLI:          plan.CLI,
-		NativeFiles:  files,
-		Observations: append([]string(nil), plan.Notes...),
-		Gaps:         append([]nativeGap(nil), discoveryGaps...),
+		CLI:              plan.CLI,
+		Attempt:          plan.Attempt,
+		PreviousProvider: plan.PreviousProvider,
+		PreviousModel:    plan.PreviousModel,
+		SwitchReason:     plan.SwitchReason,
+		NativeFiles:      files,
+		Observations:     append([]string(nil), plan.Notes...),
+		Gaps:             append([]nativeGap(nil), discoveryGaps...),
 	}
 	if len(plan.DisabledFlags) > 0 {
 		// The observable compatibility path: the flag is preserved, the

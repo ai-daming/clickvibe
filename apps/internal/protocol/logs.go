@@ -324,6 +324,13 @@ type LogCoverage struct {
 type LogGap struct {
 	Scope  string `json:"scope"`
 	Reason string `json:"reason"`
+	// From and To bound the affected time range when the archive itself
+	// proves it (a launch's own StartedAt/EndedAt, a record's own time),
+	// RFC3339. An unknown boundary stays empty: a query or scan time never
+	// substitutes for an unproven boundary, and an empty pair means the
+	// gap's time range is simply unknown.
+	From string `json:"from,omitempty"`
+	To   string `json:"to,omitempty"`
 }
 
 // LogOrigin locates the authoritative storage of one event body or
