@@ -184,6 +184,7 @@ describe('#668 Web Console approval evidence', () => {
       issue: '668',
       expected_status: 'approval',
       head,
+      base: 'base',
       action: 'approve',
     })
     await vi.waitFor(() => expect(screen.queryByTestId('approval-evidence')).not.toBeInTheDocument())
@@ -256,6 +257,7 @@ describe('#668 Web Console approval evidence', () => {
       issue: '668',
       expected_status: 'approval',
       head,
+      base: 'base',
       action: 'approve',
     })
     await vi.waitFor(() => expect(screen.queryByTestId('approval-evidence')).not.toBeInTheDocument())

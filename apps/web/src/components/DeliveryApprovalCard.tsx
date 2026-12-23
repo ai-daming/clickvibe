@@ -46,7 +46,6 @@ export default function DeliveryApprovalCard({ item, targetBranch, onOpenReview,
   const baseMismatch = !!evidenceBase && evidenceBase !== base
   const staleEvidence = approving && (headMismatch || baseMismatch)
   const prUrl = safePRUrl(item.pr)
-  const approveProps = base ? { ...approval, base } : approval
   const shortText = (value: string) => value.slice(0, 12)
   const short = (value: string) => <code className="rounded bg-surface px-1">{shortText(value)}</code>
 
@@ -119,8 +118,8 @@ export default function DeliveryApprovalCard({ item, targetBranch, onOpenReview,
       )}
       {approving && head && (
         <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2">
-          {/* Single approve entry: the exact candidate on screen. */}
-          <ApproveButton {...approveProps} project={item.project} issue={item.issue.id} head={head} />
+          {/* Single approve entry: the exact candidate (head and baseline) on screen. */}
+          <ApproveButton {...approval} project={item.project} issue={item.issue.id} head={head} base={base || undefined} />
           <span className="text-xs text-inkMuted">
             批准仅对当前候选 {head.slice(0, 10)} 生效；工单留言不会批准交付。
           </span>
