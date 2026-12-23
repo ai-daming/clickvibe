@@ -7,9 +7,9 @@ import (
 	"time"
 )
 
-// Item runtime contract (#677 wave 1): the optional run_seconds and
-// run_started_at fields and the reserved WaitDependency value stay fully
-// backward compatible with records persisted before they existed.
+// Item runtime contract (#677): the optional run_seconds, run_started_at
+// and waiting_for fields stay fully backward compatible with records
+// persisted before they existed.
 func TestItemRunContract(t *testing.T) {
 	t.Run("legacy record without the fields deserializes as zero", func(t *testing.T) {
 		var it Item
@@ -21,6 +21,9 @@ func TestItemRunContract(t *testing.T) {
 		}
 		if it.RunStartedAt != nil {
 			t.Fatalf("RunStartedAt = %v, want nil", it.RunStartedAt)
+		}
+		if it.WaitingFor != nil {
+			t.Fatalf("WaitingFor = %v, want nil", it.WaitingFor)
 		}
 	})
 
@@ -58,9 +61,28 @@ func TestItemRunContract(t *testing.T) {
 		}
 	})
 
-	t.Run("WaitDependency is the reserved dependency-wait value", func(t *testing.T) {
-		if WaitDependency != "dependency" {
-			t.Fatalf("WaitDependency = %q, want dependency", WaitDependency)
+	t.Run("waiting_for carries only actual dependency references", func(t *testing.T) {
+		it := Item{Project: "demo", Status: "blocked", WaitingFor: []string{"demo#700"}}
+		data, err := json.Marshal(&it)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if s := string(data); !strings.Contains(s, `"waiting_for":["demo#700"]`) {
+			t.Fatalf("waiting_for wire form wrong: %s", s)
+		}
+		var back Item
+		if err := json.Unmarshal(data, &back); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if len(back.WaitingFor) != 1 || back.WaitingFor[0] != "demo#700" {
+			t.Fatalf("WaitingFor = %v, want [demo#700]", back.WaitingFor)
+		}
+		data, err = json.Marshal(Item{Project: "demo", Status: "blocked"})
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if strings.Contains(string(data), "waiting_for") {
+			t.Fatalf("unset waiting_for serialized: %s", data)
 		}
 	})
 }

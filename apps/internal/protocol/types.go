@@ -830,10 +830,6 @@ func (m Models) ValidateGuardrails() error {
 	return nil
 }
 
-// WaitDependency is the reserved WaitKind value for a blocked status whose
-// cause is an open upstream dependency. See Item.WaitKind.
-const WaitDependency = "dependency"
-
 type Item struct {
 	QuestionID string `json:"question_id,omitempty"` // Active Lead's unanswered comment request ID.
 	Project    string `json:"project"`
@@ -843,16 +839,6 @@ type Item struct {
 	// WaitKind names the automatic wait's interrupted step when the blocked
 	// status is a persisted auto-wait; "checks" renders a hosted-CI wait
 	// instead of a fault wording. Optional and backward compatible.
-	//
-	// The reserved value "dependency" (WaitDependency) names a wait on open
-	// upstream dependencies. It exists because the other blocked surfaces
-	// are not self-describing: a dependency wait and an admission/label
-	// block both arrive as status "blocked" with an empty WaitKind, and
-	// BlockedBy lists every known dependency regardless of the block
-	// cause, so no existing field reliably identifies "waiting on
-	// dependencies". The Server's display projection sets this value for
-	// dependency waits in a later wave; readers written before that wave
-	// simply never see it.
 	WaitKind string `json:"wait_kind,omitempty"`
 	// WaitNext is the automatic wait's absolute next retry (or re-check)
 	// instant, carried with its own zone so any reader can render it in the
@@ -866,7 +852,17 @@ type Item struct {
 	// blockers plus declared dependencies), normalized to "<project>#<id>"
 	// for configured projects or the raw reference otherwise.
 	BlockedBy []string `json:"blocked_by,omitempty"`
-	PR        PR       `json:"pr"`
+	// WaitingFor carries only the dependency references this item is
+	// actually waiting on right now — the real errBlocked sources passed
+	// through from the claim eligibility check, never the rendered detail
+	// text. Same normalization as BlockedBy ("<project>#<id>" for
+	// configured projects). Set only on a dependency wait: an admission or
+	// label block, a hosted-CI wait or an automatic retry leaves it unset
+	// even when BlockedBy lists open items, and a closed dependency never
+	// appears. Optional and additive: records persisted before the field
+	// existed deserialize as nil, which readers render as not waiting.
+	WaitingFor []string `json:"waiting_for,omitempty"`
+	PR         PR       `json:"pr"`
 	// Proposal is the open body correction awaiting the original proposer's
 	// explicit accept or reject; nil when none is pending.
 	Proposal *Proposal `json:"proposal,omitempty"`
