@@ -151,6 +151,72 @@ export function waitKindName(k: string | undefined): string {
   }
 }
 
+/**
+ * Four separate delivery facts for issue #846 (issue-detail side): human
+ * approval, merge-queue waiting, actual merge and a receipt still pending
+ * verification. Each fact is stated from recorded fields only; absence is
+ * explicit and never rendered as a positive result. A disappeared queue
+ * slot is never read as merged — that requires the platform fact.
+ */
+export interface DeliveryFact {
+  label: string
+  value: string
+  tone: 'ok' | 'warn' | 'info'
+}
+
+export function deliveryFacts(
+  delivery: ReplayDelivery | undefined,
+  lane: { stage?: string } | undefined,
+): DeliveryFact[] {
+  let approval: DeliveryFact
+  if (delivery?.approval) {
+    approval = { label: '人工审批', value: '已批准（已记录批准凭据）', tone: 'ok' }
+  } else if (delivery?.hold === 'approval') {
+    approval = { label: '人工审批', value: '等待人工批准（未记录批准凭据）', tone: 'warn' }
+  } else {
+    approval = { label: '人工审批', value: '未记录（不判作已批准）', tone: 'info' }
+  }
+
+  let queue: DeliveryFact
+  if (lane) {
+    queue = {
+      label: '合并队列',
+      value: lane.stage ? `等待合并（阶段 ${lane.stage}）` : '等待合并',
+      tone: 'warn',
+    }
+  } else if (delivery?.hold === 'queue') {
+    queue = { label: '合并队列', value: '等待合并', tone: 'warn' }
+  } else {
+    queue = { label: '合并队列', value: '未记录在合并队列', tone: 'info' }
+  }
+
+  let merged: DeliveryFact
+  if (delivery?.pr?.merged === true) {
+    merged = { label: '实际合入', value: '已合入（平台记录）', tone: 'ok' }
+  } else if (delivery?.pr?.merged === false) {
+    merged = { label: '实际合入', value: '尚未合入', tone: 'info' }
+  } else {
+    merged = {
+      label: '实际合入',
+      value: '未记录：队列消失不判作已合入，需平台事实核对',
+      tone: 'info',
+    }
+  }
+
+  let receipt: DeliveryFact
+  if (delivery?.pending) {
+    receipt = {
+      label: '平台回执',
+      value: `待核实：步骤「${delivery.pending}」待确认（请求不等于回执）`,
+      tone: 'warn',
+    }
+  } else {
+    receipt = { label: '平台回执', value: '未记录待核实步骤（缺省不推断已完成）', tone: 'info' }
+  }
+
+  return [approval, queue, merged, receipt]
+}
+
 /** A direct approval is only claimed from recorded fields; absence stays explicit. */
 export function approvalStateLabel(delivery: ReplayDelivery | undefined): string {
   if (!delivery) return '尚无交付记录'

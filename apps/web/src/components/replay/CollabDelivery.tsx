@@ -5,7 +5,7 @@ import type {
   ReplayLane,
   ReplayReport,
 } from './contracts'
-import { approvalStateLabel, decisionName, holdName, shortSha } from './format'
+import { approvalStateLabel, decisionName, deliveryFacts, holdName, shortSha } from './format'
 import { logTarget } from './locateTargets'
 import { Badge, Kv, LocateBtn, Note, safeHref } from './ui'
 
@@ -348,6 +348,32 @@ function DeliveryFacts({
   )
 }
 
+// Issue #846: a four-fact status strip (approval / queue / merge / receipt)
+// rendered even when no delivery record exists, so a vanished queue slot is
+// never read as a completed delivery and each fact keeps its own explicit
+// missing-state hint.
+function DeliveryStatusStrip({
+  delivery,
+  lane,
+}: {
+  delivery: ReplayDelivery | undefined
+  lane: ReplayLane | undefined
+}) {
+  const facts = deliveryFacts(delivery, lane)
+  return (
+    <div
+      className="grid gap-0.5 rounded bg-surface p-2 ring-1 ring-line sm:grid-cols-2"
+      data-testid="collab-delivery-status"
+    >
+      {facts.map((f) => (
+        <Kv key={f.label} label={f.label}>
+          <Badge tone={f.tone}>{f.value}</Badge>
+        </Kv>
+      ))}
+    </div>
+  )
+}
+
 export default function CollabDelivery({
   report,
   onLocate,
@@ -359,6 +385,7 @@ export default function CollabDelivery({
   return (
     <section aria-label="交付与审批" className="space-y-2" data-testid="collab-delivery-section">
       <h3 className="text-sm font-medium">交付、审批版本与回执</h3>
+      <DeliveryStatusStrip delivery={delivery} lane={lane} />
       {delivery ? (
         <DeliveryFacts delivery={delivery} project={project} issue={issue} onLocate={onLocate} />
       ) : lane ? (
