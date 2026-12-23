@@ -1,4 +1,5 @@
 import type {
+  ApprovalView,
   AuditPreservationView,
   MemberSnapshotView,
   RunnerStatusView,
@@ -151,6 +152,87 @@ export function isValidAuditPreservation(a: unknown): a is AuditPreservationView
   return true
 }
 
+const APPROVAL_MODES = ['manual', 'branch', 'paths', 'auto', 'unknown'] as const
+
+function validApproval(a: unknown): a is ApprovalView {
+  if (!isRecord(a)) return false
+  if (typeof a.mode !== 'string' || !APPROVAL_MODES.includes(a.mode as ApprovalView['mode'])) {
+    return false
+  }
+  if (
+    !Array.isArray(a.protected_branches) ||
+    !a.protected_branches.every((v) => typeof v === 'string') ||
+    !Array.isArray(a.protected_paths) ||
+    !a.protected_paths.every((v) => typeof v === 'string')
+  ) {
+    return false
+  }
+  if (a.error !== undefined && typeof a.error !== 'string') return false
+  return true
+}
+
+// Optional project identity and rule payloads degrade locally: a malformed
+// approval only marks that project's rules unknown/unconfirmed while its
+// known name, base and queue remain visible, instead of dropping the entire
+// system snapshot. Missing approval stays absent (never guessed as auto).
+function normalizeProject(p: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...p }
+  if (p.queue === null) out.queue = []
+  if ('repo' in p) {
+    const repo = typeof p.repo === 'string' ? p.repo.trim() : ''
+    if (repo) out.repo = repo
+    else delete out.repo
+  }
+  if (p.approval === undefined || p.approval === null) {
+    delete out.approval
+    return out
+  }
+  if (!isRecord(p.approval)) {
+    out.approval = {
+      mode: 'unknown',
+      protected_branches: [],
+      protected_paths: [],
+      error: '交付规则资料格式异常，无法确认实际生效规则',
+    }
+    return out
+  }
+  const a = p.approval
+  const notes: string[] = []
+  const mode =
+    typeof a.mode === 'string' && APPROVAL_MODES.includes(a.mode as ApprovalView['mode'])
+      ? (a.mode as ApprovalView['mode'])
+      : 'unknown'
+  if (mode !== a.mode) notes.push('交付规则模式缺失或无法识别')
+  const readList = (v: unknown, label: string): string[] => {
+    if (v === null) return []
+    if (Array.isArray(v) && v.every((item) => typeof item === 'string')) {
+      return [...(v as string[])]
+    }
+    notes.push(`${label}缺失或格式异常`)
+    return []
+  }
+  const protectedBranches = readList(a.protected_branches, '保护分支清单')
+  const protectedPaths = readList(a.protected_paths, '受保护路径清单')
+  let error: string | undefined
+  if (a.error !== undefined && a.error !== null) {
+    if (typeof a.error === 'string') {
+      if (a.error.trim()) error = a.error.trim()
+    } else {
+      notes.push('规则读取异常信息缺失或格式异常')
+    }
+  }
+  if (notes.length) {
+    error = [error, ...notes].filter(Boolean).join('；')
+  }
+  out.approval = {
+    mode,
+    protected_branches: protectedBranches,
+    protected_paths: protectedPaths,
+    ...(error ? { error } : {}),
+  }
+  return out
+}
+
 function validStatus(d: unknown): d is StatusResponse {
   if (!isRecord(d)) return false
   if (!Array.isArray(d.runners) || !Array.isArray(d.teams) || !Array.isArray(d.projects)) {
@@ -199,6 +281,8 @@ function validStatus(d: unknown): d is StatusResponse {
     }
     if (!Array.isArray(p.queue)) return false
     if (p.queue_error !== undefined && typeof p.queue_error !== 'boolean') return false
+    if (p.repo !== undefined && (typeof p.repo !== 'string' || !p.repo)) return false
+    if (p.approval !== undefined && !validApproval(p.approval)) return false
     for (const q of p.queue) {
       if (!isRecord(q)) return false
       if (
@@ -228,7 +312,7 @@ export function normalizeStatus(raw: unknown): StatusResponse | null {
     runners: asArray(raw.runners),
     teams: asArray(raw.teams),
     projects: Array.isArray(projects)
-      ? projects.map((p) => (isRecord(p) && p.queue === null ? { ...p, queue: [] } : p))
+      ? projects.map((p) => (isRecord(p) ? normalizeProject(p) : p))
       : projects,
   }
   return validStatus(normalized) ? normalized : null

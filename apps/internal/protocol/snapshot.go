@@ -9,8 +9,12 @@ import (
 const MaxSnapshotBytes = 64 << 10
 
 // TeamSnapshot is the optional body of a lease tick. It describes one
-// observation only. Lease identity and expiry come from the Server.
+// observation only. Lease identity and expiry come from the Server. The
+// optional Session and Instance associate the observation with the run
+// whose member models it reports; legacy snapshots omit both.
 type TeamSnapshot struct {
+	Session         string           `json:"session,omitempty"`
+	Instance        string           `json:"instance,omitempty"`
 	UsedSeconds     int              `json:"used_seconds"`
 	LimitSeconds    int              `json:"limit_seconds"`
 	Paused          bool             `json:"paused"`
@@ -29,6 +33,12 @@ type MemberSnapshot struct {
 	ToolActive     bool   `json:"tool_active"` // the watchdog exempts an in-flight tool
 	ContextBytes   int    `json:"context_bytes"`
 	Rotations      int    `json:"rotations"`
+	// Model and Provider are the current model observation for this
+	// member when the Team can prove it; absent otherwise, never guessed or
+	// carried over from an older report. Only a non-empty Model observed in
+	// a live snapshot may be displayed as the current model.
+	Model    string `json:"model,omitempty"`
+	Provider string `json:"provider,omitempty"`
 }
 
 // CommandActivity keeps only a recognized executable and, where useful,
