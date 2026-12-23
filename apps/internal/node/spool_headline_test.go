@@ -16,7 +16,6 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"sort"
-	"strings"
 	"testing"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -24,26 +23,32 @@ import (
 
 func TestFlushRetiresEntriesBehindARefusedOriginal(t *testing.T) {
 	dir := t.TempDir()
-	refused, refDigest := spoolPendingOriginal(t, dir, "refused original body\n")
-	_ = refused
-	bound, boundDigest := spoolPendingOriginal(t, dir, "bound original body\n")
-	// The intended order: the refused entry is the head of the queue.
+	first, _ := spoolPendingOriginal(t, dir, "first original body\n")
+	_ = first
+	second, _ := spoolPendingOriginal(t, dir, "second original body\n")
+	_ = second
 	names := pendingArtifacts(t, dir)
 	sort.Strings(names)
-	owner := map[string]string{} // event digest -> spool entry name
+	if len(names) != 2 {
+		t.Fatalf("unexpected spool layout: %v", names)
+	}
+	// Roles follow the actual spool order: the head entry is the refused
+	// original, the entry behind it is the bound original.
+	digestOf, idOf := map[string]string{}, map[string]string{} // entry name -> digest / event ID
 	for _, n := range names {
 		var ev p.Event
 		if err := load(filepath.Join(n, "event.json"), &ev); err != nil {
 			t.Fatal(err)
 		}
-		owner[ev.To] = filepath.Base(n)
+		digestOf[filepath.Base(n)] = ev.To
+		idOf[filepath.Base(n)] = ev.ID
 	}
-	refusedName, boundName := owner[refDigest], owner[boundDigest]
-	if !strings.HasSuffix(names[0], refusedName) {
-		if strings.HasSuffix(names[0], boundName) {
-			t.Skipf("spool order placed the bound entry first (%v); rerun for the refused head", names)
-		}
-		t.Fatalf("unexpected spool layout: %v", names)
+	refusedName := filepath.Base(names[0])
+	boundName := filepath.Base(names[1])
+	refDigest, boundDigest := digestOf[refusedName], digestOf[boundName]
+	boundID := idOf[boundName]
+	if refDigest == "" || boundDigest == "" || boundID == "" {
+		t.Fatalf("missing event digests: %v", digestOf)
 	}
 
 	var putRefused, putBound int
@@ -95,7 +100,7 @@ func TestFlushRetiresEntriesBehindARefusedOriginal(t *testing.T) {
 	if left := pendingArtifacts(t, dir); len(left) != 1 || filepath.Base(left[0]) != refusedName {
 		t.Errorf("spool after flush = %v, want only the refused entry %s", left, refusedName)
 	}
-	if len(published) != 1 || published[0] != bound.ID {
-		t.Errorf("published events = %v, want exactly %s", published, bound.ID)
+	if len(published) != 1 || published[0] != boundID {
+		t.Errorf("published events = %v, want exactly %s", published, boundID)
 	}
 }
