@@ -45,7 +45,10 @@ func (t *team) memberEnv(m *member) ([]string, error) {
 // that folder as well. pnpm 10 ignores PNPM_CONFIG_STORE_DIR and honours
 // npm_config_store_dir, while pnpm 12 honours the dedicated variable, so
 // both are set; a global XDG_DATA_HOME change is avoided because it would
-// affect other installed tools. Maven wrapper dists follow MAVEN_USER_HOME
+// affect other installed tools. The download metadata cache-dir behaves the
+// same way: pnpm 10 reads npm_config_cache_dir and pnpm 12 reads
+// PNPM_CONFIG_CACHE_DIR (verified with `pnpm config get cache-dir` on
+// 10.12.1/10.34.0 and 12.4.1/12.30.1), so both are set. Maven wrapper dists follow MAVEN_USER_HOME
 // (default ~/.m2) while MAVEN_OPTS only redirects the local repository, so
 // both are set and an ambient MAVEN_OPTS keeps its other settings.
 // GOCACHE itself is
@@ -59,8 +62,10 @@ func toolCacheEnv(tmp string) []string {
 	return []string{
 		"GOMODCACHE=" + filepath.Join(tmp, "go-mod"),
 		"npm_config_cache=" + filepath.Join(tmp, "npm"),
+		"npm_config_cache_dir=" + filepath.Join(tmp, "pnpm-cache"),
 		"npm_config_store_dir=" + filepath.Join(tmp, "pnpm"),
 		"PIP_CACHE_DIR=" + filepath.Join(tmp, "pip"),
+		"PNPM_CONFIG_CACHE_DIR=" + filepath.Join(tmp, "pnpm-cache"),
 		"PNPM_CONFIG_STORE_DIR=" + filepath.Join(tmp, "pnpm"),
 		"YARN_CACHE_FOLDER=" + filepath.Join(tmp, "yarn", "cache"),
 		"YARN_GLOBAL_FOLDER=" + filepath.Join(tmp, "yarn"),
