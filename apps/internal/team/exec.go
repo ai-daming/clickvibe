@@ -304,14 +304,15 @@ var secretPattern = regexp.MustCompile(`(?i)\b(bearer|token|password|passwd|secr
 // redactSecrets replaces credential-shaped strings and the values of CV_* and
 // CLICKVIBE_* environment variables with [redacted], so a leaked credential
 // never survives in a bounded, one-line failure cause. Every configured
-// credential value is an exact secret by variable name alone: a genuine
-// credential may be any literal, including true/false/null.
+// credential value is an exact secret by variable name alone, whatever its
+// length: a genuine credential may be any literal, including true/false/null.
 //
-// Very short values ("0", "1", "true") are control flags, not secrets —
-// a suite runs inside a live worker environment whose CLICKVIBE_* flags
-// travel in os.Environ(), and replacing them would rewrite every digit or
-// word of ordinary diagnostics (and inflate them past their bounds).
-// A genuine credential shorter than four characters does not exist.
+// The known non-secret steer controls (CLICKVIBE_STEER, CV_STEER) are exempt
+// by name: a suite runs inside a live worker environment whose ambient steer
+// flags ("1", "0") travel in os.Environ(), and treating them as secrets
+// would rewrite every digit or word of ordinary diagnostics and inflate the
+// bounded causes past their limits. Every other credential value is redacted
+// whatever literal it carries.
 func redactSecrets(s string) string {
 	s = secretPattern.ReplaceAllString(s, "$1 [redacted]")
 	for _, kv := range os.Environ() {
@@ -320,7 +321,7 @@ func redactSecrets(s string) string {
 			continue
 		}
 		k, v := kv[:i], kv[i+1:]
-		if len(v) < 4 {
+		if v == "" || k == "CLICKVIBE_STEER" || k == "CV_STEER" {
 			continue
 		}
 		if strings.HasPrefix(k, "CV_") || strings.HasPrefix(k, "CLICKVIBE_") {
