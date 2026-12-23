@@ -24,6 +24,7 @@ import (
 // 100644, e27c70d7 -> feb9a9f7. Recreate the relationship with fresh Git
 // objects so the regression also runs on shallow CI checkouts.
 func TestProtectedApprovalRework761(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{"same protected change", "different protected change"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
