@@ -64,6 +64,7 @@ type Client struct {
 	storageAt               time.Time // advanced only by the serial storage reporter
 	server, token, key, dir string
 	http                    *http.Client
+	git                     *claimGit
 	logs                    sync.Mutex
 	snapMu                  sync.Mutex // serializes the tick sampler registration
 	teamSample              func() *p.TeamSnapshot
@@ -335,8 +336,10 @@ func (c *Client) SyncSnapshot(ctx context.Context, get func() *p.TeamSnapshot) e
 
 func (c *Client) Base(ctx context.Context) (string, error) {
 	var tip string
-	err := c.post(ctx, "base", nil, &tip)
-	return tip, err
+	if err := c.post(ctx, "base", nil, &tip); err != nil {
+		return "", err
+	}
+	return tip, c.syncGit(ctx, tip)
 }
 func (c *Client) Feedback(ctx context.Context) (string, error) {
 	var fb string

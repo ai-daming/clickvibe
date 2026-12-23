@@ -1,7 +1,7 @@
 // Package team implements the standalone execution team: a Lead model that
 // assigns workers in isolated git worktrees, integrates their commits and
 // submits the candidate to an independent reviewer, publishing an approved
-// candidate to the job's stable branch via a compare-and-swap update-ref.
+// candidate in its claim-local repository for the Runner to deliver.
 //
 // A model speaks freely on stdout. Only its scoped tools request operations.
 package team
@@ -14,7 +14,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -300,14 +299,11 @@ func attachLaunchJournal(t *team) {
 }
 
 // Run executes one job with a fresh team. dir is private scratch space; the
-// parent retains the process across hot upgrades, so Run leaves no state
-// behind beyond the published branch and the sink log.
+// parent retains the process across hot upgrades, so Run leaves its candidate
+// and sink log in the Runner's claim-local storage.
 func Run(parent context.Context, job protocol.Job, models protocol.Models, dir string, sink protocol.Sink, opts ...RunOption) (res protocol.Result, err error) {
 	if sink == nil {
 		return protocol.Result{}, fmt.Errorf("team: nil sink")
-	}
-	if _, err := os.Stat(filepath.Join(job.Project.Path, ".git")); err != nil {
-		return protocol.Result{}, fmt.Errorf("team: project %s: %v", job.Project.Path, err)
 	}
 	if job.Base == "" && job.Head == "" {
 		return protocol.Result{}, fmt.Errorf("team: job has no base or head")
@@ -330,7 +326,7 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		session = hexID(8)
 	}
 	t := &team{
-		job: job, models: models, dir: dir, sink: sink, repo: job.Project.Path,
+		job: job, models: models, dir: dir, sink: sink, repo: job.LocalRepo,
 		session: session,
 		base:    job.Head, branch: branch,
 		cachePath: gocache.FromContext(parent),
@@ -344,6 +340,9 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		if opt != nil {
 			opt(t)
 		}
+	}
+	if t.repo == "" {
+		return protocol.Result{}, errors.New("team: missing Runner repository")
 	}
 	// Production default wiring (#637, #705): every run attaches the durable
 	// launch journal. Capture has no switch and production offers no

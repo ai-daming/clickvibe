@@ -35,7 +35,7 @@ func TestMain(m *testing.M) {
 			for ctx.Err() == nil {
 				if _, e := os.Stat(filepath.Join(cfg.Runtime, "continue")); e == nil {
 					_, e = sink.Board(ctx, p.BoardRequest{ID: "1", Agent: "reviewer", Role: "reviewer", Op: "post", Text: "alive"})
-					return p.Result{Status: "ready", Summary: "finished"}, e
+					return p.Result{Status: "no_changes", Summary: "finished"}, e
 				}
 				time.Sleep(20 * time.Millisecond)
 			}
