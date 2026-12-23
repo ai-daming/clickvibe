@@ -428,6 +428,7 @@ if [ -n "$params" ]; then mcp "$params"; fi
 const recAssign = `{"name":"cv_assign","arguments":{"assignments":[{"id":"a","task":"Implement slice A"},{"id":"b","task":"Implement slice B"}]}}`
 
 func TestE2EWorkerProgressCrossRunnerRecovery(t *testing.T) {
+	UseRecoverySandboxStandIn(t)
 	for _, mode := range []string{"before integration", "partial integration", "reviewer startup failure"} {
 		t.Run(mode, func(t *testing.T) {
 			runRecRecovery(t, mode)
@@ -612,7 +613,10 @@ case "$n" in
 			t.Fatal("machine A did not stop after cancellation")
 		}
 	})
-	defer teardownA()
+	t.Cleanup(func() {
+		cancelA()
+		<-doneA
+	})
 
 	// ---- the durable boundary: the Server holds the committed work at a
 	// deterministic interruption point. The snapshot must record exactly

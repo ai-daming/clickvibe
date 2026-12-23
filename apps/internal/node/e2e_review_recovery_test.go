@@ -330,6 +330,7 @@ func rrEvidenceItemConfirmed(t *testing.T, archive, project, issue string, it p.
 // re-sent, the original review round and its check survive, and the Server
 // accepts the recovered delivery.
 func TestE2EReviewRecoveryMissingOriginalBlocksDelivery(t *testing.T) {
+	node.UseRecoverySandboxStandIn(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 180*time.Second)
 	defer cancel()
 
@@ -404,6 +405,7 @@ func TestE2EReviewRecoveryMissingOriginalBlocksDelivery(t *testing.T) {
 		baseHandler.ServeHTTP(w, r)
 	})
 	httpd := httptest.NewServer(proxy)
+	t.Cleanup(httpd.Close)
 
 	// ---- First Runner: originals before the Worker's adoption confirm by
 	// real Server responses; the next required original is refused while the
@@ -412,16 +414,11 @@ func TestE2EReviewRecoveryMissingOriginalBlocksDelivery(t *testing.T) {
 	oldRuntime := t.TempDir()
 	oldModels := rrModels(t, t.TempDir(), true)
 	oldCap := &rrCapture{}
-	oldCtx, cancelOld := context.WithCancel(ctx)
-	defer cancelOld()
 	oldCfg := node.Config{
 		Name: "review-recovery-original-old", Server: httpd.URL, Runtime: oldRuntime,
 		Capacity: 1, PollSeconds: 1, Models: oldModels,
 	}
-	oldDone := make(chan error, 1)
-	go func() {
-		oldDone <- node.Serve(oldCtx, oldCfg, "secret", "", true, oldCap.run)
-	}()
+	oldDone, cancelOld := rrStartRunner(t, ctx, oldCfg, oldCap)
 
 	var requested p.Review
 	select {
@@ -879,6 +876,7 @@ func TestE2EReviewRecoveryMissingOriginalBlocksDelivery(t *testing.T) {
 }
 
 func TestE2EReviewRecoveryReusesFormalApproval(t *testing.T) {
+	node.UseRecoverySandboxStandIn(t)
 	for _, tc := range []struct {
 		name  string
 		cross bool
@@ -954,20 +952,16 @@ func runReviewRecovery(t *testing.T, cross bool) {
 		baseHandler.ServeHTTP(w, r)
 	})
 	httpd := httptest.NewServer(proxy)
+	t.Cleanup(httpd.Close)
 
 	oldRuntime := t.TempDir()
 	oldModels := rrModels(t, t.TempDir(), false)
 	oldCap := &rrCapture{}
-	oldCtx, cancelOld := context.WithCancel(ctx)
-	defer cancelOld()
 	oldCfg := node.Config{
 		Name: "review-recovery-old", Server: httpd.URL, Runtime: oldRuntime,
 		Capacity: 1, PollSeconds: 1, Models: oldModels,
 	}
-	oldDone := make(chan error, 1)
-	go func() {
-		oldDone <- node.Serve(oldCtx, oldCfg, "secret", "", true, oldCap.run)
-	}()
+	oldDone, cancelOld := rrStartRunner(t, ctx, oldCfg, oldCap)
 
 	var requested p.Review
 	select {
@@ -1131,6 +1125,22 @@ func runReviewRecovery(t *testing.T, cross bool) {
 	if err != nil || len(items) != 1 || !items[0].PR.Merged || items[0].PR.Head != approval.Head {
 		t.Fatalf("project items after delivery = %+v err=%v", items, err)
 	}
+}
+
+func rrStartRunner(t *testing.T, ctx context.Context, cfg node.Config, capture *rrCapture) (<-chan error, context.CancelFunc) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(ctx)
+	result := make(chan error, 1)
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		result <- node.Serve(ctx, cfg, "secret", "", true, capture.run)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-exited
+	})
+	return result, cancel
 }
 
 // rrCapture records each claimed Job and the Team result through the public

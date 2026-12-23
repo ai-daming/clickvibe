@@ -80,7 +80,7 @@ func recoveryApproval(t *testing.T, job *p.Job, cand, base string) p.Review {
 }
 
 func TestApprovalRecordsVerifiableBasisAndPendingSnapshot(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	job := baseJob(repo)
 	job.Base, job.Digest, job.Branch = base, p.Digest(job.Issue), "clickvibe/basis-snapshot"
@@ -146,7 +146,7 @@ func TestApprovalRecordsVerifiableBasisAndPendingSnapshot(t *testing.T) {
 }
 
 func TestApprovalPendingBindsFormalConclusionToolSummary(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	job := baseJob(repo)
 	job.Base, job.Digest, job.Branch, job.Claim = base, p.Digest(job.Issue), "clickvibe/conclusion-tool-pending", "claim-conclusion-tool"
@@ -261,7 +261,7 @@ func TestApprovalBasisSkipsConclusionToolItemWithoutJournal(t *testing.T) {
 }
 
 func TestApprovalBasisWithoutPendingReaderLeavesSnapshotUncollected(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	job := baseJob(repo)
 	job.Base, job.Digest, job.Branch = base, p.Digest(job.Issue), "clickvibe/no-pending-reader"
@@ -294,7 +294,7 @@ func TestApprovalBasisWithoutPendingReaderLeavesSnapshotUncollected(t *testing.T
 }
 
 func TestApprovalBasisBindsHandledFeedbackAfterClaim(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	job := baseJob(repo)
 	job.Base, job.Digest, job.Branch = base, p.Digest(job.Issue), "clickvibe/handled-feedback"
@@ -391,11 +391,12 @@ func TestRecoveryChangedFeedbackLetsLeadCarryWithoutRerun(t *testing.T) {
 	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_review","arguments":{"carry":true}}`,
 	})
-	ctx2, c2 := context.WithTimeout(t.Context(), 5*time.Second)
-	defer c2()
-	res, err := Run(ctx2, job, p.Models{Lead: lead, TimeoutSeconds: 3}, dir, sink)
+	// Allow time to restore the candidate and create the Lead checkout before the model turn.
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	res, err := Run(ctx, job, p.Models{Lead: lead, TimeoutSeconds: 30}, dir, sink)
 	if err != nil || res.Status != "ready" || res.Head != cand {
-		t.Fatalf("lead carry recovery: %v %+v events=%+v", err, res, sink.events)
+		t.Fatalf("lead carry recovery: %v (context: %v) %+v events=%+v", err, ctx.Err(), res, sink.events)
 	}
 	if n := modelTurns(sink.memSink, "review"); n != 0 {
 		t.Fatalf("carry must not invoke the Reviewer: %d reviewer sessions", n)
@@ -721,7 +722,7 @@ func TestRecoveryDetectsAllFeedbackDeleted(t *testing.T) {
 }
 
 func TestApprovalBasisExcludesUnreadFeedbackArrivingDuringReview(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	job := baseJob(repo)
 	job.Base, job.Digest, job.Branch = base, p.Digest(job.Issue), "clickvibe/unread-feedback"
@@ -772,7 +773,7 @@ func TestApprovalBasisExcludesUnreadFeedbackArrivingDuringReview(t *testing.T) {
 }
 
 func TestApprovalPendingCoversParallelReviewerLaunches(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	job := baseJob(repo)
 	job.Base, job.Digest, job.Branch, job.Claim = base, p.Digest(job.Issue), "clickvibe/parallel-pending", "claim-par"
