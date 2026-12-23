@@ -174,6 +174,77 @@ func TestDrainClaimUploadsBoundEvidence(t *testing.T) {
 	}
 }
 
+// A pending artifact entry without a recorded digest binds no content: the
+// drain cannot fill it with arbitrary bytes under the right anchor, and a
+// summary-anchored review entry admits an original only through an
+// original-kind upload, never through an artifact path.
+func TestDrainClaimRefusesUnboundArtifactAndMisfiledOriginal(t *testing.T) {
+	s, _, pr, _ := setup(t, false)
+	j, err := s.Claim(t.Context())
+	if err != nil || j.Claim == "" {
+		t.Fatalf("claim: %v", err)
+	}
+	h := acc639Handler(t, s)
+
+	original := strings.Repeat("bound journal original\n", 100)
+	originalDigest := fmt.Sprintf("%x", sha256.Sum256([]byte(original)))
+	arbitrary := "bytes no ledger entry ever bound"
+	arbitraryDigest := fmt.Sprintf("%x", sha256.Sum256([]byte(arbitrary)))
+
+	sumID, origID := "jrnl-5f2e00000000000000000011", "jrnl-5f2e00000000000000000012"
+	sum := p.JournalSummary{Version: 1, Session: p.RunSession(j.Claim), Files: []p.JournalEntry{{Rel: "journal.log", Digest: originalDigest, Size: int64(len(original))}}}
+	sumText, err := json.Marshal(sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Log(t.Context(), j.Claim, p.Event{ID: sumID, Kind: p.JournalKind, Agent: "dev", Role: "worker",
+		Session: p.RunSession(j.Claim), Text: string(sumText)}); err != nil {
+		t.Fatal(err)
+	}
+	d, err := readDecision(t.Context(), pr, j.Issue.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Rounds = append(d.Rounds, p.Review{Round: 1, Decision: "approve", Head: j.Head, Base: j.Base, Digest: j.Digest,
+		Basis: &p.ReviewBasis{Pending: []p.EvidenceItem{
+			{Event: p.ArchiveEventID(j.Claim, "loose-obj"), Kind: p.EvidenceKindArtifact},
+			{Event: p.ArchiveEventID(j.Claim, sumID), Kind: p.EvidenceKindReview},
+		}}})
+	if err := d.save(t.Context(), pr, j.Issue.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.dropLease(j.Claim); err != nil {
+		t.Fatal(err)
+	}
+	put := func(kind, digest, rel, event, body string) int {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, artifactRequest(http.MethodPut, kind, digest, rel, event, j.Claim, strings.NewReader(body)))
+		return w.Code
+	}
+
+	// The digest-less artifact entry accepts no content at all, even under
+	// its own exact anchor and claim.
+	if code := put("artifact", arbitraryDigest, "loose", "loose-obj", arbitrary); code != http.StatusConflict {
+		t.Fatalf("digest-less artifact entry accepted arbitrary content: HTTP %d", code)
+	}
+	if code := put("artifact", originalDigest, "loose", "loose-obj", original); code != http.StatusConflict {
+		t.Fatalf("digest-less artifact entry accepted bound content: HTTP %d", code)
+	}
+
+	// The review entry's summary cites the original, but an original-kind
+	// path is required: pushing the original bytes through an artifact
+	// path is refused even though anchor and digest match the summary.
+	if code := put("artifact", originalDigest, "loose", "loose-obj", original); code != http.StatusConflict {
+		t.Fatalf("original misfiled as artifact: HTTP %d", code)
+	}
+
+	// The legitimate path still fills the summary's original.
+	if code := put(p.OriginalKind, originalDigest, p.OriginalRel(originalDigest), origID, original); code != http.StatusOK {
+		t.Fatalf("summary-bound original drain: HTTP %d", code)
+	}
+}
+
 // An expired (not yet ticked) claim may also fill bound evidence, and the
 // fill never renews or resurrects the lease.
 func TestDrainClaimExpiredFillsWithoutRenewal(t *testing.T) {

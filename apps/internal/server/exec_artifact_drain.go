@@ -71,10 +71,12 @@ func (s *Server) verifyDrainEvidence(ctx context.Context, j p.Job, claim, kind, 
 			// the review originals. The summary's standing event ID is the
 			// identity's "summary" member, never an original's rel-derived
 			// ID, so the entry's own anchor locates the summary — the
-			// upload's event ID cannot match it. The original passes only
-			// when that summary binds its digest and was recorded under
-			// this claim's own session.
-			if item.Kind == p.EvidenceKindReview {
+			// upload's event ID cannot match it. Only an original-kind upload
+			// can be an original the summary cites; other kinds cannot
+			// smuggle the original through another material family. The
+			// original passes only when that summary binds its digest and was
+			// recorded under this claim's own session.
+			if item.Kind == p.EvidenceKindReview && kind == p.OriginalKind {
 				ok, err := s.drainSummaryOriginal(j, claim, item.Event, digest)
 				if err != nil {
 					return err
@@ -94,7 +96,7 @@ func (s *Server) verifyDrainEvidence(ctx context.Context, j p.Job, claim, kind, 
 // exact registration, so a digest alone never admits another claim's bytes
 // and an event alone never admits a digest the ledger does not bind. The
 // material family must map onto the upload kind, and a bound digest must
-// match exactly.
+// match exactly; an entry without a recorded digest binds no content.
 func drainItemMatch(item p.EvidenceItem, kind, digest, evID string) bool {
 	if item.Event == "" || item.Event != evID {
 		return false
@@ -103,7 +105,7 @@ func drainItemMatch(item p.EvidenceItem, kind, digest, evID string) bool {
 	case p.OriginalKind:
 		return kind == p.OriginalKind && item.Digest != "" && item.Digest == digest
 	case p.EvidenceKindArtifact:
-		return kind == "artifact" && (item.Digest == "" || item.Digest == digest)
+		return kind == "artifact" && item.Digest != "" && item.Digest == digest
 	default:
 		// A review-material entry is never delivered through an artifact
 		// upload; it admits originals only through its journal summary's
