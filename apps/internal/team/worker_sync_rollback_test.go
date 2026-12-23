@@ -174,6 +174,7 @@ func TestSyncBaselineDirtyWorktreeAbortsAndPreservesChanges(t *testing.T) {
 	if err := os.WriteFile(dirty, []byte("worker uncommitted\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	before := syncWorktreeStatus(t, m.wt)
 	advanceBaseline(t, tm, repo, "from_lead.txt", "from lead\n")
 
 	if _, err := tm.syncBaseline(t.Context(), m); err == nil {
@@ -182,13 +183,15 @@ func TestSyncBaselineDirtyWorktreeAbortsAndPreservesChanges(t *testing.T) {
 		t.Fatalf("dirty-worktree diagnostic names neither the path nor the cause: %v", err)
 	}
 
-	// The uncommitted change survives byte for byte and no merge state is
-	// left behind; the worker keeps its pre-sync HEAD.
+	// The uncommitted change survives byte for byte (the exact dirty status
+	// is preserved; TrimSpace only drops porcelain's leading status column
+	// space) and no merge state is left behind; the worker keeps its
+	// pre-sync HEAD.
 	if data, err := os.ReadFile(dirty); err != nil || string(data) != "worker uncommitted\n" {
 		t.Fatalf("dirty change lost after aborted sync: %q %v", data, err)
 	}
-	if status := syncWorktreeStatus(t, m.wt); !strings.Contains(status, " M base.txt") {
-		t.Fatalf("status after aborted sync:\n%s", status)
+	if status := syncWorktreeStatus(t, m.wt); strings.TrimSpace(status) != strings.TrimSpace(before) {
+		t.Fatalf("status after aborted sync:\nbefore: %q\nafter:  %q", before, status)
 	}
 	assertNoMergeState(t, m.wt)
 	if now := syncWorktreeHEAD(t, m.wt); now != m.start {
