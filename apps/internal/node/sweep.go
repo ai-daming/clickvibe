@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -162,12 +163,6 @@ func sweepJournalHandoff(c Config, dir, label string, note func(string)) bool {
 func sweepRuntimeFacts(c Config, now time.Time, note func(string), remove func(string) error) (failed bool, lastFail string, rec roundReclaim) {
 	// Every reclamation failure marks the round once, at its own call
 	// site — never derived from note text afterwards.
-	noteFail := func(dir, label, format string, args ...any) {
-		failed = true
-		line := sweepNote(dir, label, format, args...)
-		lastFail = line
-		note(line)
-	}
 	noteFailRaw := func(format string, args ...any) {
 		failed = true
 		line := p.Diagnostic(fmt.Sprintf(format, args...))
@@ -193,206 +188,19 @@ func sweepRuntimeFacts(c Config, now time.Time, note func(string), remove func(s
 		noteFailRaw("%v", err)
 		return failed, lastFail, roundReclaim{}
 	}
-	grace := sweepGrace(c)
 	for _, e := range entries {
 		if !e.IsDir() || !validClaimName(e.Name()) {
 			continue // lock files, team markers, logs and foreign dirs are never swept
 		}
 		dir := filepath.Join(c.Runtime, e.Name())
-		label := claimLabel(e.Name())
-		// Only a claim carrying its own spool lock is a candidate at all,
-		// and the lock must be a regular file: a symlink is not this
-		// system's state and is left alone.
-		spool := filepath.Join(dir, "spool.lock")
-		fi, err := os.Lstat(spool)
-		if errors.Is(err, os.ErrNotExist) {
-			// No spool lock: not a claim with a live lock, so nothing here
-			// is ours unless it is pure read-only Go module cache residue
-			// from an earlier interrupted reclamation. A failed residue
-			// cleanup is a real failed reclamation of this round. The log
-			// note keeps its original redacted line; the round's structured
-			// failure carries only the fixed safe classification, never the
-			// claim label or the raw IO cause.
-			residueFail := func(line string) {
-				failed = true
-				lastFail = "reclaim failed"
-				note(line)
-			}
-			if freedN, measured, ok := sweepResidue(dir, label, now, grace, note, residueFail, remove); ok {
-				merge(freedN, measured)
-			}
-			continue
-		}
-		if err != nil {
-			noteFail(dir, label, "spool lock of %s unreadable, keeping the directory: %v", label, err)
-			continue
-		}
-		if !fi.Mode().IsRegular() {
-			noteFail(dir, label, "spool lock of %s is not a regular file, keeping the directory", label)
-			continue
-		}
-		info, err := e.Info()
-		if err != nil {
-			noteFail(dir, label, "stat %s: %v", label, err)
-			continue
-		}
-		// A record without trustworthy time is never aged out by a bogus
-		// old mtime; keep it and report the unverifiable time instead.
-		if !reliableRetentionTime(info.ModTime(), now) {
-			noteFail(dir, label, "claim %s has no reliable time, keeping the directory", label)
-			continue
-		}
-		// A starting team creates its directory and takes the spool lock
-		// within milliseconds; the grace bound makes a startup race
-		// impossible instead of merely unlikely.
-		if now.Sub(info.ModTime()) < grace {
-			continue
-		}
-		lock, err := lockTask(spool)
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			continue // a live team — its workspace survives hot upgrades
-		}
-		if err != nil {
-			noteFail(dir, label, "lock %s: %v", label, err)
-			continue
-		}
-		// The lock is ours: no team process owns this claim anymore. The
-		// orphans are reclaimed first, independently of what the drain
-		// still holds: stray member sessions are terminated and dead
-		// integrate registrations released even when unarchived pending
-		// events keep the directory itself for another sweep.
-		if err := reapSessions(dir, killGroup, label, note); err != nil {
-			lock.Close()
-			noteFail(dir, label, "%s", err)
-			continue
-		}
-		if err := releaseIntegrations(dir, label); err != nil {
-			lock.Close()
-			noteFail(dir, label, "%s", err)
-			continue
-		}
-		// The claim is dead, its stray sessions reaped: before anything else
-		// touches the workspace, salvage every member worktree's failure
-		// scene — the recoverable uncommitted diff, the worktree HEAD and
-		// the session records — into the claim's own journal root. The
-		// journal handoff below then carries them to the recorded artifact
-		// store, so the facts stay queryable after the workspace is gone;
-		// a claim whose store is not recorded keeps everything instead.
-		team.PreserveClaimScenes(dir, func(text string) {
-			note(sweepNote(dir, label, "%s", text))
-		})
-		// Unarchived pending events outlive the team: the drain owns them,
-		// and a restart or an upload failure must not lose spooled log
-		// events to the sweep. The directory listing decides, so an I/O
-		// failure keeps the claim instead of silently reading as "no
-		// pending".
-		inside, err := os.ReadDir(dir)
-		if err != nil {
-			lock.Close()
-			noteFail(dir, label, "entries of %s unreadable, keeping the directory: %v", label, err)
-			continue
-		}
-		pending := false
-		journal := false
-		for _, de := range inside {
-			if pendingEntry(de.Name()) {
-				pending = true
-				break
-			}
-		}
-		// An unarchived per-launch journal outlives the team the same way
-		// a pending event does: its native session evidence has not been
-		// confirmed into the issue's original store yet, so the claim —
-		// the only place the bytes exist — stays for a resumption. A
-		// listing failure reads as "unarchived" and keeps the claim.
-		if !pending {
-			j, jerr := journalUnarchived(dir)
-			if jerr != nil {
-				noteFail(dir, label, "journal of %s unreadable, keeping the directory: %v", label, jerr)
-				lock.Close()
-				continue
-			}
-			pending = j
-			journal = j
-		}
-		if pending {
-			// The spool lock is ours, so no live run owns this claim. An
-			// unarchived per-launch journal whose claim died — a
-			// re-dispatch left it behind — is handed off here with the
-			// team's own recovery engine, before anything else: bytes
-			// already on disk only, no CLI ever re-run. The events the
-			// recovery spooled keep the claim for the drain to deliver;
-			// a failed handoff keeps the claim for a later sweep.
-			if journal {
-				sweepJournalHandoff(c, dir, label, note)
-			}
-			// Unarchived events first; the claim stays for the drain. But
-			// interrupted writes of the shared atomic-save mechanism are
-			// reclaimed here, under the claim's own spool lock: only
-			// marked, strictly 24h-past, writer-free directories this
-			// system can prove are removed; anything else keeps waiting
-			// for a later sweep. A long-stuck drain therefore leaves
-			// nothing behind but the events themselves.
-			tempwrite.Reclaim(dir, now, func(msg string) {
-				note(sweepNote(dir, label, "%s", msg))
-			})
-			lock.Close()
-			continue // unarchived events or native journal first; a later sweep reclaims the rest
-		}
-		// Local outputs are evidence until every one is proven to have the
-		// same content readable in the issue's existing persistent artifact
-		// store. An unconfirmed copy keeps the whole workspace (and its
-		// diagnostics); a corrupt shared copy is also reported as a failed
-		// verification, never silently deleted.
-		status, _ := confirmClaimArtifacts(dir)
-		if status == artifactCopyUnconfirmed || status == artifactCopyCorrupt {
-			if status == artifactCopyCorrupt {
-				noteFail(dir, label, "local artifact receipt of %s is corrupt, keeping the workspace", label)
-			}
-			lock.Close()
-			continue
-		}
-		if c.diagnostics != nil {
-			diagnostic := NewClient(c.Server, c.diagnostics.token, e.Name(), dir)
-			attempt, cancel := context.WithTimeout(context.Background(), time.Second)
-			err := diagnostic.sendTeamDiagnostic(attempt)
-			cancel()
-			if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, ErrRevoked) {
-				lock.Close()
-				noteFail(dir, label, "Team diagnostic upload remains pending")
-				continue
-			}
-		}
-		// The temporary Team diagnostics are independent terminal and failure
-		// facts: seal them into their managed 30-day store before the
-		// workspace disappears. A failed preservation keeps the whole claim
-		// for a later retry, never losing the only local copy.
-		if _, err := preserveTeamDiagnostics(c, dir, e.Name(), now); err != nil {
+		res := reclaimClaimOnce(c, dir, e.Name(), now, note, remove, false)
+		if res.failed {
 			failed = true
-			lastFail = "reclaim failed"
-			line := sweepNote(dir, label, "preserve team diagnostics of %s failed, keeping the directory: %v", label, err)
-			line = strings.ReplaceAll(line, filepath.Join(c.Runtime, teamDiagnosticsRoot), "team diagnostics")
-			line = strings.ReplaceAll(line, c.Runtime, "[runtime]")
-			note(p.Diagnostic(line))
-			lock.Close()
-			continue
+			lastFail = res.lastFail
 		}
-		freedN, measured := treeSize(dir)
-		if err := reclaimClaim(dir, remove); err != nil {
-			// The note keeps the bounded, redacted line; the structured
-			// failure stays the fixed safe classification.
-			failed = true
-			lastFail = "reclaim failed"
-			note(sweepNote(dir, label, "reclaim %s: %v", label, err))
-		} else {
-			merge(freedN, measured)
-			if measured {
-				note(fmt.Sprintf("reclaimed %s workspace: %d bytes released, reason: %s", label, freedN, claimReasonDead))
-			} else {
-				note(fmt.Sprintf("reclaimed %s workspace: released bytes unknown, reason: %s", label, claimReasonDead))
-			}
+		if res.reclaimed {
+			merge(res.bytes, res.measured)
 		}
-		lock.Close()
 	}
 	// Sealed temporary Team diagnostics are reclaimed strictly after their
 	// 30-day retention, with the same round accounting as claim trees.
@@ -417,6 +225,280 @@ func sweepRuntimeFacts(c Config, now time.Time, note func(string), remove func(s
 		failed = failed || lockFailed
 	}
 	return failed, lastFail, rec
+}
+
+// reclaimOwnClaim is the normal-exit recovery path: after a Team process
+// ended normally and its parent Runner observed that exit (cmd.Wait
+// success while still serving), or a one-shot run returned cleanly, the
+// parent applies the periodic sweep's per-claim checks — spool lock,
+// stray sessions, failure scenes, unarchived events, artifact and
+// team-diagnostics confirmation — to just its own claim, bypassing only
+// the startup grace bound, because the end of this team was observed
+// first-hand. An unconfirmed archive, a pending diagnostic or any
+// unverifiable fact keeps the whole directory and its originals for the
+// drain and the periodic sweep, exactly as before; other claims, personal
+// caches, installed toolchains and shared caches are never touched.
+func reclaimOwnClaim(c Config, claim string) {
+	if !validClaimName(claim) {
+		return // not a Server-minted claim name: only the sweep may judge it
+	}
+	dir := filepath.Join(c.Runtime, claim)
+	// Only a real directory is this system's claim state: a symlink (to a
+	// directory or anything else) or a missing path is foreign state that
+	// only the sweep may judge, and the exit path must never follow the
+	// link to reclamation actions against its target.
+	if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
+		return
+	}
+	// Serve and Child already installed c.diagnostics; the diagnostics
+	// checks inside reclaimClaimOnce run unchanged.
+	reclaimClaimOnce(c, dir, claim, time.Now(), func(line string) {
+		slog.Info("exit reclaim", "session", p.RunSession(claim), "detail", line)
+	}, os.RemoveAll, true)
+}
+
+// claimReclaim is one claim's structured reclamation outcome: reclaimed
+// reports whether the workspace tree was removed, bytes and measured the
+// freed amount (measured false leaves the fact unknown), failed and
+// lastFail carry the failure in the same bounded, redacted form the
+// periodic sweep reports.
+type claimReclaim struct {
+	reclaimed bool
+	bytes     int64
+	measured  bool
+	failed    bool
+	lastFail  string
+}
+
+// reclaimClaimOnce applies every existing reclamation check to one claim
+// directory once and reports the outcome. skipGrace bypasses only the
+// startup grace bound — the normal-exit path calls this for the very
+// claim whose end it just observed itself, so waiting out the bound would
+// be pure delay; every other check (the spool lock, stray sessions,
+// failure scenes, unarchived pending events and journals, artifact
+// copies, pending diagnostics, sealed diagnostics) runs unchanged, and
+// any unconfirmed fact keeps the whole directory and its originals.
+func reclaimClaimOnce(c Config, dir, name string, now time.Time, note func(string), remove func(string) error, skipGrace bool) claimReclaim {
+	var out claimReclaim
+	label := claimLabel(name)
+	// Only a claim carrying its own spool lock is a candidate at all,
+	// and the lock must be a regular file: a symlink is not this
+	// system's state and is left alone.
+	spool := filepath.Join(dir, "spool.lock")
+	fi, err := os.Lstat(spool)
+	if errors.Is(err, os.ErrNotExist) {
+		// No spool lock: not a claim with a live lock, so nothing here
+		// is ours unless it is pure read-only Go module cache residue
+		// from an earlier interrupted reclamation. A failed residue
+		// cleanup is a real failed reclamation; the log note keeps its
+		// original redacted line and the structured failure carries only
+		// the fixed safe classification, never the claim label or the
+		// raw IO cause.
+		noteFailClass := func(line string) {
+			out.failed = true
+			out.lastFail = "reclaim failed"
+			note(line)
+		}
+		if freedN, measured, ok := sweepResidue(dir, label, now, sweepGrace(c), note, noteFailClass, remove); ok {
+			out.reclaimed, out.bytes, out.measured = true, freedN, measured
+		}
+		return out
+	}
+	if err != nil {
+		out.failed = true
+		out.lastFail = sweepNote(dir, label, "spool lock of %s unreadable, keeping the directory: %v", label, err)
+		note(out.lastFail)
+		return out
+	}
+	if !fi.Mode().IsRegular() {
+		out.failed = true
+		out.lastFail = sweepNote(dir, label, "spool lock of %s is not a regular file, keeping the directory", label)
+		note(out.lastFail)
+		return out
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		out.failed = true
+		out.lastFail = sweepNote(dir, label, "stat %s: %v", label, err)
+		note(out.lastFail)
+		return out
+	}
+	// A record without trustworthy time is never aged out by a bogus
+	// old mtime; keep it and report the unverifiable time instead.
+	if !reliableRetentionTime(info.ModTime(), now) {
+		out.failed = true
+		out.lastFail = sweepNote(dir, label, "claim %s has no reliable time, keeping the directory", label)
+		note(out.lastFail)
+		return out
+	}
+	// The periodic sweep keeps the startup grace bound: a starting team
+	// creates its directory and takes the spool lock within milliseconds,
+	// so the bound makes a startup race impossible instead of merely
+	// unlikely. The normal-exit path observed the team's end itself and
+	// skips only this bound.
+	if !skipGrace && now.Sub(info.ModTime()) < sweepGrace(c) {
+		return out
+	}
+	lock, err := lockTask(spool)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return out // a live team — its workspace survives hot upgrades
+	}
+	if err != nil {
+		out.failed = true
+		out.lastFail = sweepNote(dir, label, "lock %s: %v", label, err)
+		note(out.lastFail)
+		return out
+	}
+	// The lock is ours: no team process owns this claim anymore. The
+	// orphans are reclaimed first, independently of what the drain
+	// still holds: stray member sessions are terminated and dead
+	// integrate registrations released even when unarchived pending
+	// events keep the directory itself for another sweep.
+	if err := reapSessions(dir, killGroup, label, note); err != nil {
+		lock.Close()
+		out.failed = true
+		out.lastFail = sweepNote(dir, label, "%s", err)
+		note(out.lastFail)
+		return out
+	}
+	if err := releaseIntegrations(dir, label); err != nil {
+		lock.Close()
+		out.failed = true
+		out.lastFail = sweepNote(dir, label, "%s", err)
+		note(out.lastFail)
+		return out
+	}
+	// The claim is dead, its stray sessions reaped: before anything else
+	// touches the workspace, salvage every member worktree's failure
+	// scene — the recoverable uncommitted diff, the worktree HEAD and
+	// the session records — into the claim's own journal root. The
+	// journal handoff below then carries them to the recorded artifact
+	// store, so the facts stay queryable after the workspace is gone;
+	// a claim whose store is not recorded keeps everything instead.
+	team.PreserveClaimScenes(dir, func(text string) {
+		note(sweepNote(dir, label, "%s", text))
+	})
+	// Unarchived pending events outlive the team: the drain owns them,
+	// and a restart or an upload failure must not lose spooled log
+	// events to the sweep. The directory listing decides, so an I/O
+	// failure keeps the claim instead of silently reading as "no
+	// pending".
+	inside, err := os.ReadDir(dir)
+	if err != nil {
+		lock.Close()
+		out.failed = true
+		out.lastFail = sweepNote(dir, label, "entries of %s unreadable, keeping the directory: %v", label, err)
+		note(out.lastFail)
+		return out
+	}
+	pending := false
+	journal := false
+	for _, de := range inside {
+		if pendingEntry(de.Name()) {
+			pending = true
+			break
+		}
+	}
+	// An unarchived per-launch journal outlives the team the same way
+	// a pending event does: its native session evidence has not been
+	// confirmed into the issue's original store yet, so the claim —
+	// the only place the bytes exist — stays for a resumption. A
+	// listing failure reads as "unarchived" and keeps the claim.
+	if !pending {
+		j, jerr := journalUnarchived(dir)
+		if jerr != nil {
+			out.failed = true
+			out.lastFail = sweepNote(dir, label, "journal of %s unreadable, keeping the directory: %v", label, jerr)
+			note(out.lastFail)
+			lock.Close()
+			return out
+		}
+		pending = j
+		journal = j
+	}
+	if pending {
+		// The spool lock is ours, so no live run owns this claim. An
+		// unarchived per-launch journal whose claim died — a
+		// re-dispatch left it behind — is handed off here with the
+		// team's own recovery engine, before anything else: bytes
+		// already on disk only, no CLI ever re-run. The events the
+		// recovery spooled keep the claim for the drain to deliver;
+		// a failed handoff keeps the claim for a later sweep.
+		if journal {
+			sweepJournalHandoff(c, dir, label, note)
+		}
+		// Unarchived events first; the claim stays for the drain. But
+		// interrupted writes of the shared atomic-save mechanism are
+		// reclaimed here, under the claim's own spool lock: only
+		// marked, strictly 24h-past, writer-free directories this
+		// system can prove are removed; anything else keeps waiting
+		// for a later sweep. A long-stuck drain therefore leaves
+		// nothing behind but the events themselves.
+		tempwrite.Reclaim(dir, now, func(msg string) {
+			note(sweepNote(dir, label, "%s", msg))
+		})
+		lock.Close()
+		return out // unarchived events or native journal first; a later sweep reclaims the rest
+	}
+	// Local outputs are evidence until every one is proven to have the
+	// same content readable in the issue's existing persistent artifact
+	// store. An unconfirmed copy keeps the whole workspace (and its
+	// diagnostics); a corrupt shared copy is also reported as a failed
+	// verification, never silently deleted.
+	status, _ := confirmClaimArtifacts(dir)
+	if status == artifactCopyUnconfirmed || status == artifactCopyCorrupt {
+		if status == artifactCopyCorrupt {
+			out.failed = true
+			out.lastFail = sweepNote(dir, label, "local artifact receipt of %s is corrupt, keeping the workspace", label)
+			note(out.lastFail)
+		}
+		lock.Close()
+		return out
+	}
+	if c.diagnostics != nil {
+		diagnostic := NewClient(c.Server, c.diagnostics.token, name, dir)
+		attempt, cancel := context.WithTimeout(context.Background(), time.Second)
+		err := diagnostic.sendTeamDiagnostic(attempt)
+		cancel()
+		if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, ErrRevoked) {
+			lock.Close()
+			out.failed = true
+			out.lastFail = sweepNote(dir, label, "Team diagnostic upload remains pending")
+			note(out.lastFail)
+			return out
+		}
+	}
+	// The temporary Team diagnostics are independent terminal and failure
+	// facts: seal them into their managed 30-day store before the
+	// workspace disappears. A failed preservation keeps the whole claim
+	// for a later retry, never losing the only local copy.
+	if _, err := preserveTeamDiagnostics(c, dir, name, now); err != nil {
+		line := sweepNote(dir, label, "preserve team diagnostics of %s failed, keeping the directory: %v", label, err)
+		line = strings.ReplaceAll(line, filepath.Join(c.Runtime, teamDiagnosticsRoot), "team diagnostics")
+		line = strings.ReplaceAll(line, c.Runtime, "[runtime]")
+		note(p.Diagnostic(line))
+		out.failed = true
+		out.lastFail = "reclaim failed"
+		lock.Close()
+		return out
+	}
+	freedN, measured := treeSize(dir)
+	if err := reclaimClaim(dir, remove); err != nil {
+		// The note keeps the bounded, redacted line; the structured
+		// failure stays the fixed safe classification.
+		note(sweepNote(dir, label, "reclaim %s: %v", label, err))
+		out.failed = true
+		out.lastFail = "reclaim failed"
+	} else {
+		out.reclaimed, out.bytes, out.measured = true, freedN, measured
+		if measured {
+			note(fmt.Sprintf("reclaimed %s workspace: %d bytes released, reason: %s", label, freedN, claimReasonDead))
+		} else {
+			note(fmt.Sprintf("reclaimed %s workspace: released bytes unknown, reason: %s", label, claimReasonDead))
+		}
+	}
+	lock.Close()
+	return out
 }
 
 // treeSize measures a directory tree's deduplicated logical file size.
