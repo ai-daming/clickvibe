@@ -78,23 +78,37 @@ func (h *feishuHub) actionsTracked(ctx context.Context, root, key string, it pro
 		return
 	}
 	cardKey := "card/" + root + "/" + key
-	prior, may := h.claimOutboundStatus(cardKey)
-	if !may {
-		// The card part was already attempted under this notice: a replay
-		// neither sends a second card nor re-marks the attention round (the
-		// persisted attention ledger already holds the event). An unknown
-		// prior outcome keeps the receipt unknown — fail-safe, no re-@.
-		auditProject, auditIssue := "", ""
-		if it.Project == h.cfg.Project {
-			auditProject, auditIssue = it.Project, it.Issue.ID
-		}
-		h.audit(auditFact{Project: auditProject, Issue: auditIssue, Entry: auditEntryCardSend,
-			RequestID: key + "/actions", Candidate: it.PR.Head, Outcome: auditDedup,
-			Reason: "outbound_already_attempted"})
-		if prior == outboundUnknown {
-			tr.add(protocol.ReceiptUnknown)
+	prior, res := h.claimOutboundStatus(cardKey)
+	if res != claimProceed {
+		if res == claimExists {
+			// The card part was already attempted under this notice: a replay
+			// neither sends a second card nor re-marks the attention round (the
+			// persisted attention ledger already holds the event). An unknown
+			// prior outcome keeps the receipt unknown — fail-safe, no re-@.
+			auditProject, auditIssue := "", ""
+			if it.Project == h.cfg.Project {
+				auditProject, auditIssue = it.Project, it.Issue.ID
+			}
+			h.audit(auditFact{Project: auditProject, Issue: auditIssue, Entry: auditEntryCardSend,
+				RequestID: key + "/actions", Candidate: it.PR.Head, Outcome: auditDedup,
+				Reason: "outbound_already_attempted"})
+			if prior == outboundUnknown {
+				tr.add(protocol.ReceiptUnknown)
+			} else {
+				tr.add(protocol.ReceiptConfirmed)
+			}
 		} else {
-			tr.add(protocol.ReceiptConfirmed)
+			// The claim could not be persisted, so the card send is cancelled
+			// before the POST: the part is provably not sent and the Server's
+			// next reconciliation retries it once persistence recovers.
+			auditProject, auditIssue := "", ""
+			if it.Project == h.cfg.Project {
+				auditProject, auditIssue = it.Project, it.Issue.ID
+			}
+			h.audit(auditFact{Project: auditProject, Issue: auditIssue, Entry: auditEntryCardSend,
+				RequestID: key + "/actions", Candidate: it.PR.Head, Outcome: auditFailed,
+				Reason: "claim_not_persisted"})
+			tr.add(protocol.ReceiptNotSent)
 		}
 		return
 	}

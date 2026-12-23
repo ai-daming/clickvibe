@@ -226,22 +226,33 @@ func (h *feishuHub) notifyIssueTracked(it protocol.Item, c protocol.Comment, tr 
 		key := fmt.Sprintf("%s/%s/%s/%d", c.Role, root, c.RequestID, n)
 		claim := done || tr != nil
 		if claim {
-			prior, may := h.claimOutboundStatus(key)
-			if !may {
-				// This exact chunk was already attempted and its attempt is
-				// persisted: a replay of the same stable RequestID — a
-				// terminal re-check after the Feishu uuid window, a repeated
-				// state callback, a reconciliation replay or a restart —
-				// never posts a second copy. An unknown prior outcome keeps
-				// the receipt unknown: the part may or may not have landed,
-				// so neither a resend nor a fresh @ is safe.
-				h.audit(auditFact{Project: project, Issue: issue, Entry: auditEntryTopicReply,
-					RequestID: c.RequestID, Outcome: auditDedup, Reason: "outbound_already_attempted",
-					Effect: "chunk " + strconv.Itoa(n+1) + "/" + strconv.Itoa(len(replyParts)) + " not resent"})
-				if prior == outboundUnknown {
-					tr.add(protocol.ReceiptUnknown)
+			prior, res := h.claimOutboundStatus(key)
+			if res != claimProceed {
+				if res == claimExists {
+					// This exact chunk was already attempted and its attempt is
+					// persisted: a replay of the same stable RequestID — a
+					// terminal re-check after the Feishu uuid window, a repeated
+					// state callback, a reconciliation replay or a restart —
+					// never posts a second copy. An unknown prior outcome keeps
+					// the receipt unknown: the part may or may not have landed,
+					// so neither a resend nor a fresh @ is safe.
+					h.audit(auditFact{Project: project, Issue: issue, Entry: auditEntryTopicReply,
+						RequestID: c.RequestID, Outcome: auditDedup, Reason: "outbound_already_attempted",
+						Effect: "chunk " + strconv.Itoa(n+1) + "/" + strconv.Itoa(len(replyParts)) + " not resent"})
+					if prior == outboundUnknown {
+						tr.add(protocol.ReceiptUnknown)
+					} else {
+						tr.add(protocol.ReceiptConfirmed)
+					}
 				} else {
-					tr.add(protocol.ReceiptConfirmed)
+					// The claim could not be persisted, so the send is cancelled
+					// before the POST: nothing reached the provider and nothing
+					// is recorded, which the receipt must name as not_sent — the
+					// Server's next reconciliation retries the missing part.
+					h.audit(auditFact{Project: project, Issue: issue, Entry: auditEntryTopicReply,
+						RequestID: c.RequestID, Outcome: auditFailed, Reason: "claim_not_persisted",
+						Effect: "chunk " + strconv.Itoa(n+1) + "/" + strconv.Itoa(len(replyParts)) + " not sent"})
+					tr.add(protocol.ReceiptNotSent)
 				}
 				continue
 			}
@@ -435,9 +446,23 @@ func lastTagStart(r []rune) int {
 // interface; the receipt-bearing approval path
 // (#783) reads the outcome class via claimOutboundStatus.
 func (h *feishuHub) claimOutbound(key string) bool {
-	_, may := h.claimOutboundStatus(key)
-	return may
+	_, res := h.claimOutboundStatus(key)
+	return res == claimProceed
 }
+
+// outboundClaim is the result of claiming one notice part: proceed (the
+// intent is durably persisted, the caller may POST), exists (this exact
+// part was already attempted; prior carries its outcome class), or failed
+// (the intent could not be persisted, so the caller must not send — a
+// crash before the write would leave the send unrecorded and a redelivery
+// would duplicate it).
+type outboundClaim int
+
+const (
+	claimProceed outboundClaim = iota
+	claimExists
+	claimFailed
+)
 
 // claimOutboundStatus persists the intent to send one server notice part
 // before its POST and reports whether this caller may proceed plus the
@@ -446,20 +471,20 @@ func (h *feishuHub) claimOutbound(key string) bool {
 // same suppression and the same class. A failed save cancels the send: the
 // Server's redelivery of the same stable RequestID retries once persistence
 // recovers.
-func (h *feishuHub) claimOutboundStatus(key string) (prior string, may bool) {
+func (h *feishuHub) claimOutboundStatus(key string) (prior string, res outboundClaim) {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
 	k := fsDedupOut + key
 	if rec, ok := h.eng.st.st.Events[k]; ok {
-		return rec.Status, false
+		return rec.Status, claimExists
 	}
 	h.eng.st.st.Events[k] = eventRecord{At: h.eng.st.now()}
 	if err := h.eng.st.save(); err != nil {
 		delete(h.eng.st.st.Events, k)
 		h.logf("intake: feishu 通知去重标识未持久化，本次取消: %s", errMessage(err, h.secrets))
-		return "", false
+		return "", claimFailed
 	}
-	return "", true
+	return "", claimProceed
 }
 
 // settleOutbound records the outcome class of an attempted notice part
