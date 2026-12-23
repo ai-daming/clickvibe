@@ -192,13 +192,11 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		}
 		return s.release(key, i, &d)
 	}
-	// The delivered approval must be the conclusion this claim already
-	// recorded: a structured round must be newer than the claim-time
-	// snapshot and the latest one in the recorded history, and a legacy
-	// approval must not publish over its still-open findings. Checked
-	// before anything else touches the round.
+	// Only the exact interrupted delivery may use a claim-time round.
+	// Re-read the archive and the current history before accepting it.
+	resumed := r.Status == "ready" && r.Review.Round > 0 && r.Review.Round <= len(j.Rounds)
 	if r.Status == "ready" {
-		if e := deliveredRound(&d, len(j.Rounds), r); e != nil {
+		if e := s.deliveredRound(&d, j, r); e != nil {
 			return e
 		}
 		// A ready result opens a fresh chain only when it delivers a
@@ -270,10 +268,12 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 	// the round keeps its normal failed handling. A legacy lease without a
 	// persisted digest conservatively keeps the full-transcript comparison;
 	// ready and wait results are never reinterpreted.
-	if r.Status == "failed" && j.FeedbackHuman != "" {
+	// A resumed delivery had no new Lead turn to acknowledge feedback.
+	// Never let a submitted transcript digest stand in for one.
+	if resumed || (r.Status == "failed" && j.FeedbackHuman != "") {
 		changed = humanFeedbackDigest(i.ID, comments) != j.FeedbackHuman
 	}
-	if changed && r.FeedbackDigest != p.FeedbackDigest(latest) {
+	if changed && (resumed || r.FeedbackDigest != p.FeedbackDigest(latest)) {
 		// A late comment must never be silently overwritten by a result that
 		// never saw it — and the finished round's facts must not be lost
 		// either: a ready round returns to the Lead with its candidate,
@@ -298,6 +298,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 			// history with its handoff facts.
 			d.Rounds = appendRound(d.Rounds, r.Review)
 			defer s.release(key, i, &d)
+			d.Ready = nil
 			d.Handoff = roundFromResult(r, reviewed, j.Issue, commentArrived)
 			return s.returnToLead(ctx, pr, i, &d, commentArrived)
 		}
@@ -393,6 +394,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		// compares later feedback against.
 		feedback := p.FeedbackDigest(humanFeedback(comments))
 		d.Rounds = appendRound(d.Rounds, r.Review)
+		d.Ready = nil
 		if err := s.parkCandidate(ctx, pr, i, &d, j, r, feedback, acceptCandidate); err != nil {
 			return err
 		}
@@ -426,6 +428,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 	if err := acceptCandidate(); err != nil {
 		return err
 	}
+	d.Ready = nil
 	d.Delivery = &delivery{Issue: i.ID, Policy: policy(pr), Review: r.Review, PR: p.PR{Branch: j.Branch, Head: r.Head, Base: base}, Evidence: r.Evidence, Spec: deliveredSpec, Summary: r.Summary, Pending: "publish", Authorized: !needsApproval, Manual: needsApproval, IssueTitle: fresh.Title, IssueBody: fresh.Body, FeedbackDigest: p.FeedbackDigest(humanFeedback(comments))}
 	// The delivered round's review enters the issue's history next to the
 	// conclusions recorded while the run was live. A result from an older

@@ -83,6 +83,9 @@ func (s *Server) Log(ctx context.Context, key string, event p.Event) error {
 	if err := s.archiveEvent(key, event); err != nil {
 		return err
 	}
+	if event.ID == "node.finish" && event.Agent == "runner" && event.Role == "runner" && event.Kind == "decision" {
+		s.rememberReady(ctx, key, event)
+	}
 	if event.Agent == "team" && event.Role == "system" && event.Kind == "start" {
 		return s.started(key)
 	}
