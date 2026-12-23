@@ -517,11 +517,16 @@ func projectMembers(es []p.Event, active string, projection func(project, issue,
 			}
 		}
 	}
-	// Second pass: message links. The counterparty of a message may be a
-	// reviewer whose queue has not started — inventing an instance for it
-	// would fabricate a participant — so a link binds only member instances
-	// the run itself registered, on both sides. Direction stays visible to
-	// whoever is actually there.
+	// Second pass: message links, in two steps. First every valid sender
+	// is registered, then the links are counted. Registering before
+	// counting lets the first message of a profile-less exchange reach its
+	// recipient: when A→B is the first record mentioning B, B's first
+	// Received is counted because A already exists when the link pass runs.
+	// Only senders are registered — the recipient may be an unstarted
+	// reviewer, and inventing an instance for it would fabricate a
+	// participant — so a link binds only member instances the run itself
+	// registered, on both sides. Direction stays visible to whoever is
+	// actually there.
 	for _, e := range es {
 		if e.Kind != "message" {
 			continue
@@ -530,11 +535,21 @@ func projectMembers(es []p.Event, active string, projection func(project, issue,
 			unattributed++ // old run: history insufficient, never merged
 			continue
 		}
-		// The sender is the member that actually spoke; the recipient may
-		// be an unstarted reviewer, so only an already-registered target is
-		// linked and never invented.
 		if memberActionInitiator(e) {
 			ensure(e.Session, e.Agent, e.Role)
+		}
+	}
+	for _, e := range es {
+		if e.Kind != "message" || e.Session == "" {
+			continue
+		}
+		// The sender is the member that actually spoke; system, runner-role
+		// and human records are nobody's link, and a message to a reserved
+		// team/system target is not a team link — the same boundary the
+		// activity projection keeps. Only an already-registered counterparty
+		// is linked and never invented.
+		if !memberActionInitiator(e) || e.To == "team" || e.To == "system" {
+			continue
 		}
 		if m := members[[2]string{e.Session, e.Agent}]; m != nil {
 			m.link(e.To).Sent++

@@ -78,15 +78,18 @@ func memberEventTime(e p.Event) (time.Time, bool) {
 }
 
 // memberActionInitiator reports whether an event was authored by a team
-// member rather than the Team system, the Runner or a human audit actor.
-// Such a record is never a member's own action or viewable team message.
+// member rather than a system, runner or human audit record. A record is
+// excluded by its recorded role — the same names ("runner", "human") are
+// valid Worker IDs (protocol.ValidID), so a member's own event filed under
+// such an ID is never filtered by its name. The reserved team and system
+// authors stay excluded by name.
 func memberActionInitiator(e p.Event) bool {
-	switch e.Agent {
-	case "", "team", "system", "runner", "human":
-		return false
-	}
 	switch e.Role {
 	case "system", "runner", "human":
+		return false
+	}
+	switch e.Agent {
+	case "", "team", "system":
 		return false
 	}
 	return true
@@ -172,8 +175,10 @@ func projectMemberActivity(es []p.Event, members map[[2]string]*collabMember, se
 		if e.Kind == "message" {
 			// System and runner records are never a member's conversation
 			// or action, and a message to a reserved non-member target is
-			// not a viewable team message.
-			if !memberActionInitiator(e) || e.To == "team" || e.To == "system" || e.To == "runner" {
+			// not a viewable team message. The recipient excludes the
+			// reserved team and system names only: "runner" and "human"
+			// are valid Worker IDs and stay valid counterparties.
+			if !memberActionInitiator(e) || e.To == "team" || e.To == "system" {
 				continue
 			}
 			at, timed := memberEventTime(e)

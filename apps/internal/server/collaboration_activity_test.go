@@ -496,10 +496,132 @@ func kindsOfActions(as []collabAction) []string {
 	return out
 }
 
+func idsOfMembers(ms []collabMember) []string {
+	out := make([]string, len(ms))
+	for i := range ms {
+		out[i] = ms[i].Session + "/" + ms[i].ID
+	}
+	return out
+}
+
 func idsOfMessages(ms []collabMessage) []string {
 	out := make([]string, len(ms))
 	for i := range ms {
 		out[i] = ms[i].ID
 	}
 	return out
+}
+
+func TestCollaborationMemberActivityRunnerAndHumanWorkerIDs(t *testing.T) {
+	t.Parallel()
+	const s = "run-runner-human"
+	base := time.Date(2025, 10, 6, 9, 0, 0, 0, time.UTC)
+	// "runner" and "human" are valid Worker IDs (protocol.ValidID): their
+	// members' own records project, while a system- or runner-role record
+	// filed under the same names stays excluded. The pair exchanges
+	// messages in both directions so both sides' actions, conversation and
+	// sent/received counts are checked together.
+	events := []p.Event{
+		activityProfile("p-runner", s, "runner", "worker", base),
+		activityProfile("p-human", s, "human", "worker", base),
+		activityEvent("m-r-h", s, "runner", "worker", "message", "human",
+			"runner asks human", base.Add(1*time.Second), 0),
+		activityEvent("m-h-r", s, "human", "worker", "message", "runner",
+			"human answers runner", base.Add(2*time.Second), 0),
+		// A runner-role record under the same ID is nobody's message.
+		activityEvent("m-sys-runner", s, "runner", "runner", "message", "human",
+			"runner bookkeeping body", base.Add(3*time.Second), 0),
+		// A system record under the human ID is nobody's message either.
+		activityEvent("m-sys-human", s, "human", "system", "message", "runner",
+			"system body", base.Add(4*time.Second), 0),
+		activityEvent("d-r", s, "runner", "worker", "done", "",
+			"runner hands back", base.Add(5*time.Second), 1),
+		// The runner targets a reserved name: not a viewable team
+		// message, so it takes no action or conversation slot.
+		activityEvent("m-r-sys", s, "runner", "worker", "message", "system",
+			"to the system", base.Add(6*time.Second), 0),
+	}
+	members, unattributed := projectMembers(events, s, nil)
+	if unattributed != 0 {
+		t.Fatalf("sessioned events are never unattributed: %d", unattributed)
+	}
+	if len(members) != 2 {
+		t.Fatalf("only the two real members project: %+v", idsOfMembers(members))
+	}
+	runner := memberOf(t, members, s, "runner")
+	human := memberOf(t, members, s, "human")
+
+	if got := kindsOfActions(runner.Actions); strings.Join(got, ",") != "done,message" ||
+		runner.Actions[0].ID != "d-r" || runner.Actions[1].ID != "m-r-h" {
+		t.Fatalf("runner keeps its own done and send, newest first: %+v", runner.Actions)
+	}
+	if got := kindsOfActions(human.Actions); strings.Join(got, ",") != "message" || human.Actions[0].ID != "m-h-r" {
+		t.Fatalf("human has only its own send, not the received messages: %+v", human.Actions)
+	}
+	if len(runner.Conversation) != 2 || runner.Conversation[0].ID != "m-h-r" ||
+		runner.Conversation[1].ID != "m-r-h" {
+		t.Fatalf("runner conversation keeps direction, newest first, no system body: %+v", runner.Conversation)
+	}
+	if len(human.Conversation) != 2 || human.Conversation[0].ID != "m-h-r" || human.Conversation[1].ID != "m-r-h" {
+		t.Fatalf("human conversation keeps both directions: %+v", human.Conversation)
+	}
+	if h := human.Conversation[1]; h.From != "runner" || h.To != "human" {
+		t.Fatalf("received message keeps its direction: %+v", h)
+	}
+	want := []collabLink{{With: "human", Sent: 1, Received: 1}}
+	if len(runner.Messages) != 1 || runner.Messages[0] != want[0] {
+		t.Fatalf("runner link counts both directions, no system bookkeeping: %+v", runner.Messages)
+	}
+	want[0] = collabLink{With: "runner", Sent: 1, Received: 1}
+	if len(human.Messages) != 1 || human.Messages[0] != want[0] {
+		t.Fatalf("human link counts both directions, no system bookkeeping: %+v", human.Messages)
+	}
+}
+
+func TestCollaborationMemberActivityProfilelessPairFirstMessageCountsRecipient(t *testing.T) {
+	t.Parallel()
+	const s = "run-pair"
+	base := time.Date(2025, 10, 6, 10, 0, 0, 0, time.UTC)
+	// Two members with no profile event and only messages: A→B first, then
+	// B→A. Registering every valid sender before counting is what keeps
+	// B's first Received from being lost, and an unstarted third party is
+	// still never invented.
+	events := []p.Event{
+		activityEvent("m-a-b", s, "alice", "worker", "message", "bob",
+			"alice opens", base.Add(1*time.Second), 0),
+		activityEvent("m-b-a", s, "bob", "worker", "message", "alice",
+			"bob answers", base.Add(2*time.Second), 0),
+		activityEvent("m-a-c", s, "alice", "worker", "message", "queued-carol",
+			"to an unstarted reviewer", base.Add(3*time.Second), 0),
+		// A pre-session message stays insufficient history, counted once.
+		{ID: "old", Agent: "alice", Role: "worker", Kind: "message", To: "bob",
+			Text: "pre-session", Time: activityAt(base, 4)},
+	}
+	members, unattributed := projectMembers(events, "", nil)
+	if unattributed != 1 {
+		t.Fatalf("only the pre-session message is unattributed, got %d", unattributed)
+	}
+	alice := memberOf(t, members, s, "alice")
+	bob := memberOf(t, members, s, "bob")
+	if len(members) != 2 {
+		t.Fatalf("unstarted recipient invented as member: %+v", idsOfMembers(members))
+	}
+	if got := kindsOfActions(alice.Actions); strings.Join(got, ",") != "message,message" ||
+		alice.Actions[0].ID != "m-a-c" || alice.Actions[1].ID != "m-a-b" {
+		t.Fatalf("alice keeps its own sends, newest first: %+v", alice.Actions)
+	}
+	if got := kindsOfActions(bob.Actions); strings.Join(got, ",") != "message" || bob.Actions[0].ID != "m-b-a" {
+		t.Fatalf("bob keeps only its own send: %+v", bob.Actions)
+	}
+	if len(alice.Messages) != 2 || alice.Messages[0] != (collabLink{With: "bob", Sent: 1, Received: 1}) ||
+		alice.Messages[1] != (collabLink{With: "queued-carol", Sent: 1}) {
+		t.Fatalf("alice counts the full exchange plus the unstarted target send: %+v", alice.Messages)
+	}
+	if len(bob.Messages) != 1 || bob.Messages[0] != (collabLink{With: "alice", Sent: 1, Received: 1}) {
+		t.Fatalf("bob's first Received is not lost: %+v", bob.Messages)
+	}
+	if len(bob.Conversation) != 2 || bob.Conversation[1].ID != "m-a-b" ||
+		bob.Conversation[1].From != "alice" || bob.Conversation[1].To != "bob" {
+		t.Fatalf("bob sees the first incoming message in its conversation: %+v", bob.Conversation)
+	}
 }
