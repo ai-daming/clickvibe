@@ -1,8 +1,8 @@
-import type { QueueEntryView, TeamStatusView } from '../../api/types'
+import type { QueueEntryView } from '../../api/types'
 import type { RuntimeViewProps } from './contracts'
 import { RuntimeProjectCard } from './ProjectQueue'
 import { Badge } from './RuntimePresentation'
-import { STAGE_NAMES, WAIT_KIND_NAMES, formatTime, isValidTeamSnapshot, knownName } from './runtimeModel'
+import { STAGE_NAMES, WAIT_KIND_NAMES, formatTime, isValidTeamSnapshot, knownName, type RuntimeTeam } from './runtimeModel'
 
 export default function RuntimeProjects({ status, project, onOpenIssue }: RuntimeViewProps) {
   const projects = project ? status.projects.filter((entry) => entry.name === project) : status.projects
@@ -10,7 +10,9 @@ export default function RuntimeProjects({ status, project, onOpenIssue }: Runtim
     <section aria-label="项目与合并队列" className="space-y-2">
       <h3 className="text-sm font-semibold">项目与合并队列</h3>
       {!projects.length ? (
-        <p className="text-sm text-inkMuted">暂无项目。</p>
+        <p className="text-sm text-inkMuted">
+          {status.incompleteLists?.projects ? '项目列表不完整，无法确认当前范围的项目状态。' : '暂无项目。'}
+        </p>
       ) : (
         <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,16rem),1fr))] items-start gap-3">
           {projects.map((entry) => (
@@ -20,6 +22,7 @@ export default function RuntimeProjects({ status, project, onOpenIssue }: Runtim
               workload={
                 <ProjectWorkload
                   teams={status.teams.filter((team) => team.project === entry.name)}
+                  incomplete={status.incompleteLists?.teams}
                   onOpenIssue={onOpenIssue}
                 />
               }
@@ -49,15 +52,16 @@ function SourceIssue({ project, issue, title, onOpenIssue }: IssueSource & { iss
   )
 }
 
-function ProjectWorkload({ teams, onOpenIssue }: {
-  teams: TeamStatusView[]
+function ProjectWorkload({ teams, incomplete, onOpenIssue }: {
+  teams: RuntimeTeam[]
+  incomplete?: boolean
   onOpenIssue: IssueSource['onOpenIssue']
 }) {
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <h5 className="font-medium">工作负载</h5>
-        {!!teams.length && <span className="text-inkMuted">{teams.length} 个活跃 Team</span>}
+        {!!teams.length && <span className="text-inkMuted">{incomplete && '已知 '}{teams.length} 个活跃 Team</span>}
       </div>
       {teams.length ? (
         <ul className="space-y-2">
@@ -85,7 +89,9 @@ function ProjectWorkload({ teams, onOpenIssue }: {
           })}
         </ul>
       ) : (
-        <p className="text-xs text-inkMuted">暂无已关联的活跃 Team。</p>
+        <p className="text-xs text-inkMuted">
+          {incomplete ? '活跃 Team 信息不完整。' : '暂无已关联的活跃 Team。'}
+        </p>
       )}
     </div>
   )
@@ -93,13 +99,12 @@ function ProjectWorkload({ teams, onOpenIssue }: {
 
 export function QueueRows({ entries, source }: { entries: QueueEntryView[]; source?: IssueSource }) {
   return entries.map((entry, index) => (
-    <QueueRow key={`${entry.issue}-${index}`} entry={entry} position={index + 1} source={source} />
+    <QueueRow key={`${entry.issue}-${index}`} entry={entry} source={source} />
   ))
 }
 
-function QueueRow({ entry, position, source }: {
+function QueueRow({ entry, source }: {
   entry: QueueEntryView
-  position: number
   source?: IssueSource
 }) {
   const wait = entry.wait
@@ -117,7 +122,7 @@ function QueueRow({ entry, position, source }: {
   return (
     <div data-testid="runtime-queue-row" className="rounded-md bg-surface p-2 text-xs">
       <div className="flex flex-wrap items-center gap-1.5">
-        <span className="text-inkMuted">第 {position} 位</span>
+        {entry.position !== undefined && <span className="text-inkMuted">第 {entry.position} 位</span>}
         {source
           ? <SourceIssue {...source} issue={entry.issue} />
           : <code className="break-all">#{entry.issue}</code>}

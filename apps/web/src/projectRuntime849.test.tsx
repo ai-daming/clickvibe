@@ -34,12 +34,12 @@ const itemFor = (project: string) => makeItem({
   issue: { id: '42', title: `${project} 的工作台工单`, body: '' },
 })
 
-function stubFetch() {
+function stubFetch(runtimeStatus: unknown = status) {
   const sends: unknown[] = []
   const discussions: string[] = []
   vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
     if (path === '/api/projects') return jsonResponse({ projects, version: 'v1' })
-    if (path === '/api/status') return jsonResponse(status)
+    if (path === '/api/status') return jsonResponse(runtimeStatus)
     if (path === '/api/conversations') return jsonResponse({ conversations: [] })
     const [endpoint, params] = path.split('?')
     const project = new URLSearchParams(params).get('project') ?? ''
@@ -78,14 +78,14 @@ it('groups only attributable active Teams and preserves known project facts when
   const alpha = within(screen.getByRole('article', { name: 'alpha' }))
   expect(alpha.getByText('org/alpha')).toBeInTheDocument()
   expect(alpha.getByText('alpha-branch')).toBeInTheDocument()
-  expect(alpha.getByText('1 个活跃 Team')).toBeInTheDocument()
+  expect(alpha.getByText('已知 1 个活跃 Team')).toBeInTheDocument()
   expect(alpha.getByRole('button', { name: 'alpha · #42 · A 的任务' })).toBeInTheDocument()
   expect(alpha.getByText('实施中')).toBeInTheDocument()
   expect(alpha.getByText('未上报成员快照')).toBeInTheDocument()
   expect(alpha.queryByText(/B 的任务|归属未知|12/)).not.toBeInTheDocument()
 
   const beta = within(screen.getByRole('article', { name: 'beta' }))
-  expect(beta.getByText('1 个活跃 Team')).toBeInTheDocument()
+  expect(beta.getByText('已知 1 个活跃 Team')).toBeInTheDocument()
   expect(beta.getByRole('button', { name: 'beta · #42 · B 的任务' })).toBeInTheDocument()
   expect(beta.getByText('等待答复')).toBeInTheDocument()
 
@@ -93,7 +93,8 @@ it('groups only attributable active Teams and preserves known project facts when
   expect(legacy.getByText('仓库标识未返回')).toBeInTheDocument()
   expect(legacy.getByText('未知')).toBeInTheDocument()
   expect(legacy.getByText('合并队列暂不可用')).toBeInTheDocument()
-  expect(legacy.getByText('暂无已关联的活跃 Team。')).toBeInTheDocument()
+  expect(legacy.getByText('活跃 Team 信息不完整。')).toBeInTheDocument()
+  expect(legacy.queryByText('暂无已关联的活跃 Team。')).not.toBeInTheDocument()
   expect(legacy.queryByText('暂无排队工单')).not.toBeInTheDocument()
 })
 
@@ -143,4 +144,63 @@ it('keeps the workbench merge queue scoped to its project', async () => {
   expect(row).toHaveTextContent('#42')
   expect(within(row).queryByRole('button')).not.toBeInTheDocument()
   expect(screen.queryByLabelText('系统项目筛选')).not.toBeInTheDocument()
+})
+
+it.each(['系统中心', '项目工作台'])('keeps readable queue rows at their original positions in %s', async (area) => {
+  stubFetch({ ...status, projects: [{ ...status.projects[0], queue: [null, ...status.projects[0].queue] }] })
+  const user = userEvent.setup()
+  render(<App />)
+  if (area === '系统中心') {
+    await openProjectRuntime(user)
+  } else {
+    await screen.findByLabelText('选择项目')
+    await user.click(screen.getByRole('button', { name: '合并队列' }))
+  }
+
+  expect(await screen.findByText('合并队列部分不可用')).toBeVisible()
+  const row = screen.getByTestId('runtime-queue-row')
+  expect(row).toHaveTextContent('第 2 位')
+  expect(row).toHaveTextContent('#42')
+  expect(screen.queryByText('1 张工单')).not.toBeInTheDocument()
+})
+
+it.each(['系统中心', '项目工作台'])('distinguishes an unreadable queue from a verified empty queue in %s', async (area) => {
+  const openQueue = async (queue: unknown[]) => {
+    stubFetch({ ...status, teams: [], projects: [{ ...status.projects[0], queue }] })
+    const user = userEvent.setup()
+    render(<App />)
+    if (area === '系统中心') {
+      await openProjectRuntime(user)
+    } else {
+      await screen.findByLabelText('选择项目')
+      await user.click(screen.getByRole('button', { name: '合并队列' }))
+    }
+  }
+  const emptyLabel = area === '系统中心' ? '暂无排队工单' : '暂无待合并工单'
+
+  await openQueue([null])
+  expect(await screen.findByText('合并队列部分不可用')).toBeVisible()
+  expect(screen.queryByText(emptyLabel)).not.toBeInTheDocument()
+  cleanup()
+  localStorage.clear()
+
+  await openQueue([])
+  expect(await screen.findByText(emptyLabel)).toBeVisible()
+  if (area === '系统中心') expect(screen.getByText('暂无已关联的活跃 Team。')).toBeVisible()
+})
+
+it('retains readable projects and distinguishes an unknown filter result from a verified empty one', async () => {
+  const snapshot = { ...status, projects: [status.projects[0], null] }
+  stubFetch(snapshot)
+  const user = userEvent.setup()
+  render(<App />)
+  await openProjectRuntime(user)
+
+  await user.selectOptions(screen.getByLabelText('系统项目筛选'), 'beta')
+  expect(screen.getByText('项目列表不完整，无法确认当前范围的项目状态。')).toBeVisible()
+  expect(screen.queryByText('暂无项目。')).not.toBeInTheDocument()
+
+  snapshot.projects = [status.projects[0]]
+  await user.click(screen.getByRole('button', { name: '手动刷新运行态' }))
+  expect(await screen.findByText('暂无项目。')).toBeVisible()
 })

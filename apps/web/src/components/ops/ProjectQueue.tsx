@@ -20,12 +20,20 @@ function RepositoryLine({ project }: { project: ProjectStatusView }) {
   )
 }
 
+function PartialQueueNotice() {
+  return (
+    <span className="flex items-center gap-1 text-danger">
+      <TriangleAlert size={14} aria-hidden="true" /> 合并队列部分不可用
+    </span>
+  )
+}
+
 export function RuntimeProjectCard({ project, workload, children }: {
   project: ProjectStatusView
   workload: ReactNode
   children: ReactNode
 }) {
-  const { name, base, queue, queue_error } = project
+  const { name, base, queue, queue_error, queue_partial } = project
   return (
     <article
       aria-label={name}
@@ -63,6 +71,8 @@ export function RuntimeProjectCard({ project, workload, children }: {
           <span className="flex items-center gap-1 text-danger">
             <TriangleAlert size={14} aria-hidden="true" /> 合并队列暂不可用
           </span>
+        ) : queue_partial ? (
+          <PartialQueueNotice />
         ) : queue.length ? (
           <span className="font-medium tabular-nums text-accent">{queue.length} 张工单</span>
         ) : (
@@ -148,12 +158,19 @@ export default function ProjectQueue({
         <p role="alert" className="flex items-center justify-center gap-2 px-4 py-12 text-center text-sm text-danger">
           <TriangleAlert size={16} className="shrink-0" /> {missing}
         </p>
-      ) : project.queue.length === 0 ? (
-        <EmptyQueue />
       ) : (
-        <div className="divide-y divide-line [&>div]:rounded-none [&>div]:bg-transparent [&>div]:p-5 [&>div]:text-sm">
-          {children}
-        </div>
+        <>
+          {project.queue_partial && (
+            <p role="alert" className="border-b border-line px-4 py-3 text-sm">
+              <PartialQueueNotice />
+            </p>
+          )}
+          {project.queue.length > 0 ? (
+            <div className="divide-y divide-line [&>div]:rounded-none [&>div]:bg-transparent [&>div]:p-5 [&>div]:text-sm">
+              {children}
+            </div>
+          ) : !project.queue_partial && <EmptyQueue />}
+        </>
       )}
     </div>
   )
