@@ -5,10 +5,6 @@ package server
 // govern delivery, never from a second copy of the policy logic.
 
 import (
-	"bytes"
-	"context"
-	"net/url"
-	"os/exec"
 	"strings"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -63,65 +59,16 @@ func patternList(patterns []string) []string {
 	return out
 }
 
-// projectRepo returns the safe, verifiable repository identifier for a
-// project: the configured owner/name when present, otherwise the owner/name
-// carried by its origin remote. A project without a remote, a local-path
-// remote or an unsafe value yields nil so the response never invents a
-// repository or exposes local paths and credentials. The origin URL itself
-// is never echoed; only its validated owner/name can leave this function.
-func projectRepo(ctx context.Context, pr p.Project) *string {
-	if slug, ok := safeRepoSlug(pr.Repo); ok {
-		return &slug
-	}
-	if pr.Path == "" {
-		return nil
-	}
-	raw, ok := quietOriginURL(ctx, pr.Path)
-	if !ok {
-		return nil
-	}
-	slug, ok := remoteRepoSlug(raw)
+// projectRepo returns the safe, verifiable repository identifier: the
+// configured owner/name. A project with no configured repo, or an unsafe
+// value, yields nil so the response never invents a repository or exposes
+// local paths and credentials.
+func projectRepo(pr p.Project) *string {
+	slug, ok := safeRepoSlug(pr.Repo)
 	if !ok {
 		return nil
 	}
 	return &slug
-}
-
-// quietOriginURL reads the origin URL for the optional repo display. A
-// project without an origin (or an unreadable checkout) is simply unknown,
-// not an external-operation failure: the status read still answers with all
-// other known facts.
-func quietOriginURL(ctx context.Context, dir string) (string, bool) {
-	if err := ctx.Err(); err != nil {
-		return "", false
-	}
-	cmd := exec.CommandContext(ctx, "git", "-C", dir, "remote", "get-url", "origin")
-	var out limitedOutput
-	out.limit = 4096
-	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil || out.full {
-		return "", false
-	}
-	return strings.TrimSpace(out.b.String()), true
-}
-
-type limitedOutput struct {
-	b     bytes.Buffer
-	limit int
-	full  bool
-}
-
-func (w *limitedOutput) Write(p []byte) (int, error) {
-	if !w.full {
-		room := w.limit - w.b.Len()
-		if len(p) > room {
-			w.b.Write(p[:room])
-			w.full = true
-		} else {
-			w.b.Write(p)
-		}
-	}
-	return len(p), nil
 }
 
 // safeRepoSlug accepts exactly the repository identifier shape the console
@@ -158,46 +105,4 @@ func validRepoPart(part string) bool {
 		}
 	}
 	return true
-}
-
-// remoteRepoSlug extracts only the owner/name identifier from a network
-// remote URL. Supported forms are http(s)/ssh/git URLs and scp-like
-// [user@]host:path; local paths and file:// URLs are rejected. Any userinfo
-// or query in the URL is discarded with the URL and never returned.
-func remoteRepoSlug(raw string) (string, bool) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" || len(raw) > 2048 {
-		return "", false
-	}
-	var path string
-	if strings.Contains(raw, "://") {
-		u, err := url.Parse(raw)
-		if err != nil || u.Hostname() == "" || u.Opaque != "" {
-			return "", false
-		}
-		switch strings.ToLower(u.Scheme) {
-		case "http", "https", "ssh", "git":
-		default:
-			return "", false
-		}
-		path = u.Path
-	} else {
-		if strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, ".") || strings.HasPrefix(raw, "~") {
-			return "", false
-		}
-		host, rest, ok := strings.Cut(raw, ":")
-		if !ok || host == "" || strings.ContainsAny(host, "/\\") {
-			return "", false
-		}
-		if at := strings.LastIndex(host, "@"); at >= 0 {
-			host = host[at+1:]
-		}
-		if host == "" || strings.ContainsAny(host, " \t\r\n") {
-			return "", false
-		}
-		path = rest
-	}
-	path = strings.Trim(path, "/")
-	path = strings.TrimSuffix(path, ".git")
-	return safeRepoSlug(path)
 }

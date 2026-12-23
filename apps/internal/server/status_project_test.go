@@ -156,33 +156,27 @@ func TestStatusProjectApprovalRules834(t *testing.T) {
 	}
 }
 
-// TestStatusProjectRepoSafety834 covers safe verifiable repo identifiers,
-// remote fallback and omission without leaking local paths or credentials.
+// TestStatusProjectRepoSafety834 covers safe verifiable configured repo
+// identifiers and omission without inventing a repository: a local origin
+// remote is never read or inferred, and unsafe configured values never
+// leak local paths or credentials.
 func TestStatusProjectRepoSafety834(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name       string
 		repo       string
-		remote     string
 		want       string
 		forbidBody []string
 	}{
-		{name: "configured wins", repo: "acme/demo", remote: "https://github.com/remote/other.git", want: "acme/demo", forbidBody: []string{"remote/other", "https://github.com/remote/other.git"}},
+		{name: "configured slug shown", repo: "acme/demo", want: "acme/demo"},
 		{name: "configured unsafe path omitted", repo: "/home/alice/private/repo", want: "", forbidBody: []string{"/home/alice/private/repo"}},
-		{name: "no remote omitted", want: "", forbidBody: []string{`"repo":`}},
-		{name: "https remote", remote: "https://github.com/acme/demo.git", want: "acme/demo"},
-		{name: "scp remote", remote: "git@github.com:acme/demo.git", want: "acme/demo"},
-		{name: "ssh remote with credential", remote: "ssh://git@github.com/acme/demo.git", want: "acme/demo", forbidBody: []string{"ssh://", "git@github.com"}},
-		{name: "credential URL stripped", remote: "https://user:ghp_secret123@github.com/acme/demo.git", want: "acme/demo", forbidBody: []string{"ghp_secret123", "user:", "https://"}},
-		{name: "local path remote omitted", remote: "/tmp/origin-acme-demo.git", want: "", forbidBody: []string{"/tmp/origin-acme-demo.git"}},
-		{name: "file URL remote omitted", remote: "file:///tmp/origin-acme-demo.git", want: "", forbidBody: []string{"file://", "/tmp/origin-acme-demo.git"}},
+		{name: "configured credential URL omitted", repo: "https://user:ghp_secret123@github.com/acme/demo.git", want: "", forbidBody: []string{"ghp_secret123", "https://"}},
+		{name: "no config omitted despite local origin", want: "", forbidBody: []string{"acme/demo"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := testRepo(t)
-			if tc.remote != "" {
-				gitTest(t, dir, "remote", "add", "origin", tc.remote)
-			}
+			gitTest(t, dir, "remote", "add", "origin", "git@github.com:acme/demo.git")
 			pr := p.Project{Name: "demo", Kind: "local", Path: dir, Base: "main", Repo: tc.repo}
 			f := &fixture{issues: []p.Issue{{ID: "opaque", Title: "work", Body: "goal"}}, base: seed.base}
 			s, err := New(t.TempDir(), []p.Project{pr}, map[string]p.Host{"demo": f}, true)
