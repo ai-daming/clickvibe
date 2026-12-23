@@ -155,7 +155,11 @@ func TestRecoveryFromProgressWithoutReceipt(t *testing.T) {
 			// Delivering over the named gap refuses and keeps the approval.
 			gitTest(t, pr.Path, "update-ref", "refs/heads/"+j.Branch, r.Head)
 			err = s.Finish(ctx, next.Claim, r)
-			if err == nil || !strings.Contains(err.Error(), "still missing") {
+			// The approval's own basis gates every entry, so the missing
+			// original is refused as "not archived yet" before the recovery
+			// gap list can name it; either wording keeps the approval and
+			// never delivers over missing evidence.
+			if err == nil || !strings.Contains(err.Error(), "not archived") {
 				t.Fatalf("delivery over missing evidence: %v", err)
 			}
 			if d, err := readDecision(ctx, pr, i.ID); err != nil || len(d.Rounds) != 1 {

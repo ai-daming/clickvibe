@@ -197,11 +197,19 @@ func (s *Server) confirmedEvidence(ctx context.Context, j p.Job, item p.Evidence
 	}
 	if item.Event != "" {
 		b, err := os.ReadFile(filepath.Join(s.logdir(j.Project.Name, j.Issue.ID), item.Event+".json"))
-		// A missing anchor file is not a verdict: the material may have
-		// been re-archived under a later claim, whose event reference
-		// differs. Only a readable, mismatched anchor refuses; the
-		// content checks below decide when the file is gone.
-		if err == nil {
+		// A missing anchor file is a named gap: the Runner registers content
+		// and its archive event together (pending_evidence), so content
+		// whose archive event has not landed yet cannot be confirmed — an
+		// event-only artifact likewise has nothing but its anchor. Only a
+		// readable, matching anchor plus the content checks below confirm.
+		if err != nil {
+			if item.Digest == "" {
+				return fmt.Errorf("artifact anchored by event %s is not archived", shortDigest(item.Event))
+			}
+			return fmt.Errorf("%s %s is missing its archive event %s: content without a confirmed archive event cannot be confirmed", item.Kind, shortDigest(item.Digest), shortDigest(item.Event))
+		}
+		{
+
 			var event p.Event
 			if json.Unmarshal(b, &event) != nil {
 				return fmt.Errorf("archived event %s is unreadable", shortDigest(item.Event))
@@ -224,12 +232,6 @@ func (s *Server) confirmedEvidence(ctx context.Context, j p.Job, item p.Evidence
 					}
 				}
 			}
-		} else if item.Kind == p.EvidenceKindArtifact && item.Digest == "" {
-			// An event-only artifact entry has no content digest to fall
-			// back on: the anchor event is the only proof the material was
-			// ever archived, so a missing anchor is a named gap, never a
-			// silent pass.
-			return fmt.Errorf("artifact anchored by event %s is not archived", shortDigest(item.Event))
 		}
 	}
 	switch item.Kind {
@@ -274,15 +276,6 @@ func (s *Server) verifyRecovery(ctx context.Context, j p.Job, d decision, r p.Re
 	if err != nil {
 		return fmt.Errorf("submission: the recovered approval no longer verifies: %w", err)
 	}
-	// The named gaps converge first: a still-missing item is the recovery's
-	// own refusal and keeps the approval alive for the next recovery —
-	// never a re-review, and never a delivery over missing evidence. Only
-	// a complete ledger reaches the archive re-check below, so the same
-	// items are not read twice.
-	if len(missing) > 0 {
-		return fmt.Errorf("submission: mandatory delivery evidence is still missing (%s); the approval stays valid but cannot deliver over named gaps",
-			evidenceNames(missing))
-	}
 	if err := s.verifyApprovalEvidence(ctx, j, rec); err != nil {
 		return err
 	}
@@ -294,6 +287,10 @@ func (s *Server) verifyRecovery(ctx context.Context, j p.Job, d decision, r p.Re
 	}
 	if (d.SpecDigest == j.Digest && r.Spec != d.Spec) || (d.SpecDigest != j.Digest && r.Spec != "") {
 		return errors.New("submission: reviewed plan changed")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("submission: mandatory delivery evidence is still missing (%s); the approval stays valid but cannot deliver over named gaps",
+			evidenceNames(missing))
 	}
 	// Development progress saved after this claim is work the approval
 	// never judged. Progress the approval already covers — contained in the

@@ -67,6 +67,53 @@ func TestEventOnlyArtifactRequiresItsEvent(t *testing.T) {
 	}
 }
 
+// An entry carrying both content digest and anchor event — what the
+// Runner registers while "content archived, archive event unconfirmed" —
+// confirms only once both halves exist: the archived content alone
+// without its event is a named gap, and the event alone without its
+// content is equally one. A digest-only entry (no event) keeps its
+// content-only confirmation.
+func TestDigestAndEventEntriesConfirmInTwoPhases(t *testing.T) {
+	t.Parallel()
+	s, f, _, _ := setup(t, false)
+	issue := f.issues[0].ID
+	j := p.Job{Project: p.Project{Name: "demo"}, Issue: p.Issue{ID: issue}}
+	anchorID := "two-phase-original"
+	anchor := digest64(t, anchorID)
+
+	// Original: content archived, event not yet — refuse.
+	odigest := digest64(t, "two-phase-original-content")
+	originalFixture(t, s, "two-phase-original-content", issue, odigest, []byte("original bytes"))
+	item := p.EvidenceItem{Kind: p.OriginalKind, Digest: odigest, Event: anchor}
+	err := s.confirmedEvidence(t.Context(), j, item)
+	if err == nil || !strings.Contains(err.Error(), "missing its archive event") {
+		t.Fatalf("original passed on content alone, event unarchived: %v", err)
+	}
+	// Event lands: the double-field original confirms.
+	writeEventFixture(t, s, issue, p.Event{Kind: p.OriginalKind, ID: anchorID, To: odigest})
+	if err := s.confirmedEvidence(t.Context(), j, item); err != nil {
+		t.Fatalf("double-field original refused after both halves landed: %v", err)
+	}
+
+	// Artifact: content archived, event not yet — refuse; event lands —
+	// confirm; content gone again — refuse.
+	adigest := contentFixture(t, s, issue, "two-phase-artifact")
+	artAnchor := digest64(t, "two-phase-artifact-event")
+	aItem := p.EvidenceItem{Kind: p.EvidenceKindArtifact, Digest: adigest, Event: artAnchor}
+	if err := s.confirmedEvidence(t.Context(), j, aItem); err == nil || !strings.Contains(err.Error(), "missing its archive event") {
+		t.Fatalf("artifact passed on content alone, event unarchived: %v", err)
+	}
+	writeEventFixture(t, s, issue, p.Event{Kind: "artifact", ID: "two-phase-artifact-event", To: adigest})
+	if err := s.confirmedEvidence(t.Context(), j, aItem); err != nil {
+		t.Fatalf("double-field artifact refused after both halves landed: %v", err)
+	}
+
+	// A digest-only entry still confirms on its content, no event needed.
+	if err := s.confirmedEvidence(t.Context(), j, p.EvidenceItem{Kind: p.EvidenceKindArtifact, Digest: adigest}); err != nil {
+		t.Fatalf("digest-only artifact refused: %v", err)
+	}
+}
+
 // An original entry is confirmed by its manifest plus every segment the
 // manifest describes, actually present at its recorded size. A manifest
 // alone, a missing segment or a truncated segment is a named gap.
