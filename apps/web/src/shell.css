@@ -126,6 +126,7 @@
 .cv-group { padding: 20px 11px 6px; color: #707d93; font-size: 12px; font-weight: 550; }
 .cv-badge { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; font-size: 12px; border-radius: 8px; background: var(--cv-surface); }
 .cv-bar b + .cv-toggle { margin-left: auto; }
+.cv-bar .cv-toggle { flex-shrink: 0; }
 .cv-recent { max-height: max(180px,33vh); overflow-y: auto; }
 .cv-recent .cv-link { font-weight: 400; }
 .cv-recent [aria-current=true] { box-shadow: inset 3px 0 var(--cv-accent); font-weight: 600; }
@@ -200,7 +201,7 @@
 @media (min-width:1140px) {
   .cv-rail.tucked { display: none; }
 }
-@media (max-width:1139px) {
+@media (width < 1140px) {
   .cv-rail { display: none; }
   .cv-rail.opened { display: block; position: absolute; inset: 0 0 0 auto; z-index: 22; width: min(92%,360px); background: white; box-shadow: -12px 0 36px #1c2c4712; }
   .cv-close { display: flex; position: absolute; top: 3px; right: 10px; background: white; }

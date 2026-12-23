@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { useState } from 'react'
 import ConversationList from './components/ConversationList'
 import Workspace from './components/Workspace'
 import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
@@ -178,5 +179,105 @@ describe('Workspace discussion deadline', () => {
     } finally {
       native.mockRestore()
     }
+  })
+})
+
+describe('Workspace issue details', () => {
+  const item = makeItem({
+    blocked_by: ['demo#41', 'beta#42'],
+    waiting_for: ['beta#42'],
+    progress: {
+      stage: '独立评审', pulse: '正在检查变更', needs_action: false,
+      members: [{ id: 'reviewer-1', role: 'reviewer', state: 'running', activity: '检查变更' }],
+    },
+  })
+  const discussion = '/api/issues/discussion?project=demo&issue=42'
+  const focusIssue = { project: 'demo', issue: '42', nonce: 1 }
+
+  function setup(read = async () => jsonResponse({ item, messages: [] })) {
+    const fetch = vi.fn(async (path: string) => {
+      if (path === '/api/projects') return jsonResponse({ projects: ['demo', 'beta'] })
+      if (path === '/api/conversations') return jsonResponse({ conversations: [] })
+      if (path === '/api/items?project=demo') return jsonResponse({ items: [item] })
+      if (path.startsWith('/api/logs/collaboration?')) {
+        const project = new URLSearchParams(path.split('?')[1]).get('project')
+        return jsonResponse({ project, issue: '42', members: [], review: { rounds: [], ready: false } })
+      }
+      if (path === discussion) return read()
+      if (path === '/api/issues/discussion?project=beta&issue=42') {
+        return jsonResponse({
+          item: makeItem({ project: 'beta', issue: { id: '42', title: 'Beta 工单', body: '' } }),
+          messages: [{ at: '', role: 'lead', text: 'Beta 独立历史' }],
+        })
+      }
+      return jsonResponse({})
+    })
+    vi.stubGlobal('fetch', fetch)
+    return fetch
+  }
+
+  it('opens the external issue and displays scoped progress, team, dependencies and records', async () => {
+    const fetch = setup()
+    const onLocate = vi.fn()
+    render(<Workspace focusIssue={focusIssue} onLocate={onLocate} />)
+    const rail = within(await screen.findByRole('complementary', { name: '进展与详情' }))
+    expect(rail.getByText('独立评审')).toBeInTheDocument()
+    expect(rail.getByText(/reviewer-1/)).toBeInTheDocument()
+    fireEvent.click(rail.getByText('依赖'))
+    expect(rail.getByText('beta#42')).toBeVisible()
+    fireEvent.click(rail.getByRole('button', { name: '执行日志' }))
+    expect(onLocate).toHaveBeenCalledWith({ view: 'logs', locate: { project: 'demo', issue: '42' } })
+    expect(fetch.mock.calls.map(([path]) => path)).not.toContain('/api/conversations/talk')
+  })
+
+  it('keeps a failed external entry retryable at the original project and issue', async () => {
+    const read = vi.fn().mockResolvedValueOnce(jsonResponse({}, 503)).mockResolvedValueOnce(jsonResponse({
+      item, messages: [{ at: '', role: 'lead', text: '原工单已恢复读取' }],
+    }))
+    const fetch = setup(read)
+    const user = userEvent.setup()
+    function Desk() {
+      const [focus, setFocus] = useState<typeof focusIssue | null>(focusIssue)
+      return <Workspace focusIssue={focus} onFocusConsumed={() => setFocus(null)} />
+    }
+    render(<Desk />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('demo #42')
+    await user.click(screen.getByRole('button', { name: '重试读取' }))
+    expect(await screen.findByText('原工单已恢复读取')).toBeInTheDocument()
+    expect(fetch.mock.calls.filter(([path]) => path === discussion)).toHaveLength(2)
+  })
+
+  it('keeps the conversation mounted and returns focus after closing narrow details', async () => {
+    setup()
+    vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() })))
+    render(<Workspace focusIssue={focusIssue} />)
+    const input = await screen.findByLabelText('开发对话输入框')
+    fireEvent.change(input, { target: { value: '待续写的内容' } })
+    const toggle = screen.getByRole('button', { name: '进展与详情面板' })
+    fireEvent.click(toggle)
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    const dialog = screen.getByRole('dialog', { name: '进展与详情' })
+    expect(within(dialog).getByRole('button', { name: '关闭详情' })).toHaveFocus()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(toggle).toHaveFocus()
+    expect(screen.getByLabelText('开发对话输入框')).toBe(input)
+    expect(input).toHaveValue('待续写的内容')
+  })
+
+  it.each([200, 503])('isolates a late discussion response (%s) from a same-number issue in another project', async (status) => {
+    let finish!: (response: Response) => void
+    const read = vi.fn(() => new Promise<Response>((resolve) => { finish = resolve }))
+    setup(read)
+    const { rerender } = render(<Workspace focusIssue={focusIssue} />)
+    await waitFor(() => expect(read).toHaveBeenCalled())
+    rerender(<Workspace focusIssue={{ project: 'beta', issue: '42', nonce: 2 }} />)
+    expect(await screen.findByText('Beta 独立历史')).toBeInTheDocument()
+    await act(async () => finish(jsonResponse({
+      item, messages: [{ at: '', role: 'lead', text: 'Demo 迟到历史' }],
+    }, status)))
+    expect(screen.queryByText('Demo 迟到历史')).not.toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.getByText('Beta 独立历史')).toBeInTheDocument()
   })
 })
