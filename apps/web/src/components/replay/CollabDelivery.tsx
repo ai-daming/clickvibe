@@ -5,7 +5,7 @@ import type {
   ReplayLane,
   ReplayReport,
 } from './contracts'
-import { approvalStateLabel, decisionName, deliveryFacts, holdName, shortSha } from './format'
+import { decisionName, deliveryFacts, holdName, pendingStepFact, shortSha } from './format'
 import { logTarget } from './locateTargets'
 import { Badge, Kv, LocateBtn, Note, safeHref } from './ui'
 
@@ -93,16 +93,20 @@ function LaneFacts({
   project,
   issue,
   onLocate,
+  merged,
 }: {
   lane: ReplayLane
   project: string
   issue: string
   onLocate?: (target: OpsLocateTarget) => void
+  merged?: boolean
 }) {
   return (
     <div className="space-y-2 rounded-lg bg-surfaceRaised p-3 ring-1 ring-line" data-testid="collab-lane">
       <div className="flex flex-wrap items-center gap-2">
-        <Badge tone="warn">合并队列中的候选</Badge>
+        <Badge tone={merged ? 'info' : 'warn'}>
+          {merged ? '队列记录（平台已合入）' : '合并队列中的候选'}
+        </Badge>
         {lane.stage && <span className="text-xs">阶段：{lane.stage}</span>}
         {lane.note && <span className="text-xs text-inkMuted">队列说明：{lane.note}</span>}
       </div>
@@ -181,23 +185,19 @@ function DeliveryFacts({
   const pr = delivery.pr
   const prHref = safeHref(pr?.url)
   const review = delivery.review
+  const pending = pendingStepFact(delivery)
   return (
     <div className="space-y-2 rounded-lg bg-surfaceRaised p-3 ring-1 ring-line" data-testid="collab-delivery">
       <div className="flex flex-wrap items-center gap-2">
-        <Badge tone={delivery.hold ? 'warn' : 'info'}>{holdName(delivery.hold)}</Badge>
-        {delivery.hold && <span className="text-xs">交付保持状态：{delivery.hold}</span>}
-        {delivery.pending && <Badge tone="warn">尚有步骤待补：{delivery.pending}</Badge>}
+        <Badge tone={delivery.hold === 'closed' ? 'ok' : delivery.hold ? 'warn' : 'info'}>
+          {holdName(delivery.hold)}
+        </Badge>
+        {delivery.pending && (
+          <Badge tone={pending.tone}>尚有步骤待补：{delivery.pending}</Badge>
+        )}
       </div>
 
       {delivery.partial && <p className="text-xs">部分交付说明：{delivery.partial}</p>}
-
-      <Kv label="待补/待恢复步骤">
-        {delivery.pending ? (
-          <span>待补步骤「{delivery.pending}」尚未确认，需读取平台事实核对，不重复写入。</span>
-        ) : (
-          <span className="text-inkMuted">未记录（字段缺省不推断已完成）</span>
-        )}
-      </Kv>
 
       <div className="border-t border-line pt-2">
         <div className="text-xs font-medium">交付 PR 与平台事实</div>
@@ -272,9 +272,6 @@ function DeliveryFacts({
 
       <div className="border-t border-line pt-2">
         <div className="text-xs font-medium">人工审批版本与回执凭据</div>
-        <p className="text-xs text-inkMuted" data-testid="collab-approval-state">
-          {approvalStateLabel(delivery)}
-        </p>
         {delivery.approval ? (
           <div className="mt-1">
             <ApprovalCard
@@ -300,14 +297,6 @@ function DeliveryFacts({
               />
             ))}
           </div>
-        )}
-        {!delivery.approval && !(delivery.approvals && delivery.approvals.length > 0) && (
-          <p className="text-xs text-inkMuted">
-            未记录人工批准凭据（可能无需人工批准，或旧记录未采集）；不显示为“已批准”或 0。
-          </p>
-        )}
-        {delivery.approval && !(delivery.approvals && delivery.approvals.length > 0) && (
-          <p className="text-xs text-inkMuted">历史人工批准列表未记录（可能仅有当前凭据或旧记录缺失）。</p>
         )}
       </div>
 
@@ -395,9 +384,14 @@ export default function CollabDelivery({
           尚无交付记录（可能尚未交付，或旧记录未采集）；未记录不等于“未批准”或“0”。
         </Note>
       )}
-      {lane && <LaneFacts lane={lane} project={project} issue={issue} onLocate={onLocate} />}
-      {delivery && delivery.hold === 'approval' && !delivery.approval && (
-        <Note tone="warn">当前交付等待人工批准，但未记录到可核验的批准凭据；请求不等于回执。</Note>
+      {lane && (
+        <LaneFacts
+          lane={lane}
+          project={project}
+          issue={issue}
+          onLocate={onLocate}
+          merged={delivery?.pr?.merged === true}
+        />
       )}
       {delivery?.pr && delivery.pr.head && (
         <div className="text-xs text-inkMuted">
