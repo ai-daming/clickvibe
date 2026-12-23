@@ -699,7 +699,11 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			t.note("lead", "Supply the required implementation plan in the spec argument of cv_review.")
 			continue
 		}
-		if out.Action != "wait" {
+		// Only a real decision counts as progress: a turn that merely read
+		// its inbox — or answered in plain text — without deciding anything
+		// must not restart an idle-wait streak (#867). Genuine input that
+		// arrives midturn resets the streak where it is delivered, never here.
+		if out.Action != "" && out.Action != "wait" {
 			t.idleWaits = 0
 		}
 		switch out.Action {
@@ -717,7 +721,7 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			if act == 0 && !in {
 				t.idleWaits++
 				if t.idleWaits >= maxIdleWaits {
-					return protocol.Result{}, t.failf(ctx, "lead", "lead called cv_wait %d consecutive times with no active workers; aborting idle loop", t.idleWaits)
+					return protocol.Result{}, t.failf(ctx, "lead", "lead called cv_wait %d consecutive times with no active workers and no new input; aborting idle loop", t.idleWaits)
 				}
 				t.note("lead", "No workers are currently running, so cv_wait cannot wait for work. Assign a worker with cv_assign, ask the human with cv_needs_input, or finish this run.")
 				continue
