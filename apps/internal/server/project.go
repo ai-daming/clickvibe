@@ -172,8 +172,16 @@ type delivery struct {
 	Spec       string
 	Pending    string
 	Authorized bool
-	// Manual records that the candidate's policy required a human approval,
-	// including when the matching protected change was already approved.
+// PreMerge records that the pending merge breakpoint precedes any
+	// merge write: a pre-merge read failure parked the delivery in
+	// needs_input while the candidate, review and approval stayed valid.
+	// A human resume may continue the merge from this breakpoint — fully
+	// re-verified — instead of re-running the whole round; an unconfirmed
+	// merge receipt keeps PreMerge unset, so it never replays a write.
+	PreMerge bool `json:",omitempty"`
+	// Manual records that this delivery required a human approval by
+	// project rule or protected path, including when the matching
+	// protected change was already approved and inherited.
 	Manual bool `json:",omitempty"`
 	// GatePassed records that this exact head's hosted checks were read and
 	// satisfied by the candidate's own pre-approval gate. An approval-

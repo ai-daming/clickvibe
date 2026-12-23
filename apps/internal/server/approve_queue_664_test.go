@@ -309,9 +309,9 @@ func TestApproveFailuresStillReport664(t *testing.T) {
 		t.Fatalf("a lost gate read must surface its cause: %v", err)
 	}
 	d := readDecisionOr(t, ctx, pr, "opaque")
-	if d.Hold != "needs_input" || d.Lane != nil || d.Delivery == nil || d.Delivery.Pending != "" ||
-		!strings.Contains(d.Detail, "read lost") {
-		t.Fatalf("a failed gate must stop visibly without a queue position: %+v", d)
+	if d.Hold != "needs_input" || d.Lane != nil || d.Delivery == nil || d.Delivery.Pending != "merge" ||
+		!d.Delivery.PreMerge || !strings.Contains(d.Detail, "read lost") {
+		t.Fatalf("a failed gate must stop visibly with a resumable breakpoint and no queue position: %+v", d)
 	}
 	it, err := s.Item(ctx, pr.Name, "opaque")
 	if err != nil || it.Status != "needs_input" || it.PR.Head != r.Head || it.PR.Merged ||
