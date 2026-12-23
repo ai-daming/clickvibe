@@ -1026,6 +1026,14 @@ describe('Workspace issue body decision recovery across workbench switches', () 
     render(<Workspace />)
     expect(await screen.findByLabelText('选择项目')).toHaveValue('demo')
     await openBody(user, /#42 demo 工单 42/, '#42 demo 工单 42')
+    // Several successful detail reads in demo before the write advance
+    // ProjectDesk's local read sequence. Returning to the project later must
+    // still treat its first complete detail read as the post-write reread.
+    const prewarmBefore = s.readsOf('demo', '42')
+    for (let i = 0; i < 2; i++) {
+      await openBody(user, /#42 demo 工单 42/, '#42 demo 工单 42')
+      await vi.waitFor(() => expect(s.readsOf('demo', '42')).toBeGreaterThan(prewarmBefore + i))
+    }
     s.setDiscussion((project, issue) => project === 'demo' && issue === '42'
       ? { messages: [{ at: '', role: 'lead', text: 'demo 后续详情只返回评论' }] }
       : fullDiscussion(s)(project, issue))
@@ -1051,19 +1059,18 @@ describe('Workspace issue body decision recovery across workbench switches', () 
     expect(s.postsOf('beta', '42')[0]).toMatchObject({ project: 'beta', issue: '42', accept: true, digest: 'pB' })
 
     // Returning to demo restores its own unresolved request under project+issue.
+    // The very first complete detail read after the project remount must be
+    // enough for explicit confirmation; no extra polling or reread click.
+    s.setDiscussion(fullDiscussion(s))
     const readsBeforeReturn = s.readsOf('demo', '42')
     await user.selectOptions(await screen.findByLabelText('选择项目'), 'demo')
     await openBody(user, /#42 demo 工单 42/, '#42 demo 工单 42')
     await vi.waitFor(() => expect(s.readsOf('demo', '42')).toBeGreaterThan(readsBeforeReturn))
     expect(statusBox()).toHaveTextContent(`请求 ID ${requestId}`)
-    expect(status().getByRole('button', { name: '已核对，允许重新决定' })).toBeDisabled()
-    expectDecisionsLocked(s, 'demo', '42')
-
-    s.setDiscussion(fullDiscussion(s))
-    const readsBeforeRetry = s.readsOf('demo', '42')
-    await user.click(status().getByRole('button', { name: '重新读取工单' }))
-    await vi.waitFor(() => expect(s.readsOf('demo', '42')).toBeGreaterThan(readsBeforeRetry))
+    expect(statusBox()).toHaveTextContent('原操作：采纳修改')
     await vi.waitFor(() => expect(status().getByRole('button', { name: '已核对，允许重新决定' })).toBeEnabled())
+    expect(s.readsOf('demo', '42')).toBe(readsBeforeReturn + 1)
+    expect(status().queryByRole('button', { name: '重新读取工单' })).toBeNull()
     expectDecisionsLocked(s, 'demo', '42')
     await user.click(status().getByRole('button', { name: '已核对，允许重新决定' }))
     await user.click(panel().getByRole('button', { name: '采纳修改' }))
