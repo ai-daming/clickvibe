@@ -3,6 +3,7 @@ package team
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -14,6 +15,11 @@ func envValue(env []string, key string) string {
 		}
 	}
 	return ""
+}
+
+var toolCacheKeys = []string{
+	"GOMODCACHE", "npm_config_cache", "PIP_CACHE_DIR", "XDG_DATA_HOME",
+	"YARN_CACHE_FOLDER", "GRADLE_USER_HOME", "MAVEN_OPTS",
 }
 
 func TestMemberEnvPerMemberWritable(t *testing.T) {
@@ -54,6 +60,18 @@ func TestMemberEnvPerMemberWritable(t *testing.T) {
 			if cache == "" {
 				t.Fatalf("%s: GOCACHE not set", id)
 			}
+			// Every toolchain's writable cache is pinned inside this
+			// member's private TMPDIR, so the task's reclamation removes
+			// it without touching personal or shared caches (#805).
+			for _, key := range toolCacheKeys {
+				v := envValue(env, key)
+				if key != "MAVEN_OPTS" && !strings.HasPrefix(v, tmp+string(filepath.Separator)) {
+					t.Fatalf("%s: %s=%q not under member TMPDIR %s", id, key, v, tmp)
+				}
+			}
+			if maven := envValue(env, "MAVEN_OPTS"); !strings.Contains(maven, "-Dmaven.repo.local="+filepath.Join(tmp, "maven")) {
+				t.Fatalf("%s: MAVEN_OPTS=%q does not redirect the local repo", id, maven)
+			}
 			if sharedCache == "" {
 				sharedCache = cache
 			} else if cache != sharedCache {
@@ -64,7 +82,7 @@ func TestMemberEnvPerMemberWritable(t *testing.T) {
 			}
 			for _, kv := range env {
 				k, _, _ := strings.Cut(kv, "=")
-				if k != "TMPDIR" && k != "CV_ARTIFACT_DIR" && k != "GOCACHE" {
+				if k != "TMPDIR" && k != "CV_ARTIFACT_DIR" && k != "GOCACHE" && !slices.Contains(toolCacheKeys, k) {
 					t.Fatalf("%s: unexpected env entry %q", id, kv)
 				}
 			}

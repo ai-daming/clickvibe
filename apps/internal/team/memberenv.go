@@ -16,7 +16,11 @@ import (
 // os.UserCacheDir()/go-build is used, falling back to a team-local
 // directory when the user cache dir cannot be resolved. The cache
 // directory is always created so sandbox --add-dir flags never point at
-// a missing path.
+// a missing path. Every supported toolchain's writable cache — Go modules,
+// npm, pip, pnpm, Yarn, Gradle and Maven — is pinned under the member's
+// private temporary directory, so the three entry points (model session,
+// cv_exec shell and project checks) share one layout and the caches are
+// reclaimed with the task directory.
 func (t *team) memberEnv(m *member) ([]string, error) {
 	tmp := filepath.Join(t.dir, "tmp", m.id)
 	art := filepath.Join(t.dir, "artifacts", m.id)
@@ -30,7 +34,33 @@ func (t *team) memberEnv(m *member) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("member %s env: %s", m.id, redactSecrets(oneLine(err.Error())))
 	}
-	return append(env, "GOCACHE="+cache), nil
+	return append(env, append(toolCacheEnv(tmp), "GOCACHE="+cache)...), nil
+}
+
+// toolCacheEnv pins each toolchain's writable cache under tmp. The caches
+// sit inside the member's TMPDIR, so the sandbox already grants write
+// access to them and the task's reclamation removes them. An ambient
+// MAVEN_OPTS keeps its other settings; only the local repository is
+// redirected. XDG_DATA_HOME pins the pnpm store (pnpm 12 does not read
+// npm_config_store_dir) and stays under the member's TMPDIR so model
+// CLI state configured through dedicated variables — PI_CODING_AGENT_DIR,
+// CODEX_HOME and CLAUDE_CONFIG_DIR — keeps precedence. GOCACHE itself is
+// handled separately by buildCache, which carries over an explicitly set
+// personal cache for cross-task reuse.
+func toolCacheEnv(tmp string) []string {
+	maven := "-Dmaven.repo.local=" + filepath.Join(tmp, "maven")
+	if base := os.Getenv("MAVEN_OPTS"); base != "" {
+		maven = base + " " + maven
+	}
+	return []string{
+		"GOMODCACHE=" + filepath.Join(tmp, "go-mod"),
+		"npm_config_cache=" + filepath.Join(tmp, "npm"),
+		"PIP_CACHE_DIR=" + filepath.Join(tmp, "pip"),
+		"XDG_DATA_HOME=" + filepath.Join(tmp, "xdg-data"),
+		"YARN_CACHE_FOLDER=" + filepath.Join(tmp, "yarn"),
+		"GRADLE_USER_HOME=" + filepath.Join(tmp, "gradle"),
+		"MAVEN_OPTS=" + maven,
+	}
 }
 
 // writableArgv grants a Codex workspace-write sandbox access to the member's
