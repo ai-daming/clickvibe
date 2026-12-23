@@ -18,7 +18,7 @@ import type { LogLocate, UsageLocate } from './ops/locate'
 import Canvas from './Canvas'
 import ChatPane from './ChatPane'
 import ConversationList, { ConversationHistory, recentConversationLimit } from './ConversationList'
-import StartPage from './StartPage'
+import StartPage, { type FirstSends } from './StartPage'
 
 // Workspace owns the workbench data: projects, the conversation list, the
 // selected conversation's snapshot and the desk items of bound issues.
@@ -70,6 +70,8 @@ export default function Workspace(props: WorkspaceProps) {
   // Keep the page and each project's recent visits across project switches.
   const [page, setPage] = useState<Page>('desk')
   const [recent, setRecent] = useState(() => new Map<string, string[]>())
+  // The composer unmounts on navigation. Keep unresolved first sends for this workbench.
+  const [firstSends] = useState<FirstSends>(() => new Map())
   const rememberConversation = useCallback((project: string, id: string) => {
     setRecent((previous) => {
       const ids = previous.get(project) ?? []
@@ -118,6 +120,7 @@ export default function Workspace(props: WorkspaceProps) {
       setPage={setPage}
       recentIds={recent.get(scope.project) ?? []}
       rememberConversation={rememberConversation}
+      firstSends={firstSends}
       {...props}
     />
   )
@@ -134,12 +137,14 @@ function ProjectDesk({
   onNavigate,
   recentIds,
   rememberConversation,
+  firstSends,
 }: WorkspaceProps & {
   scope: ProjectScope
   page: Page
   setPage: (page: Page) => void
   recentIds: string[]
   rememberConversation: (project: string, id: string) => void
+  firstSends: FirstSends
 }) {
   const { project: current, directory } = scope
   const modelEnabled = directory?.model_enabled !== false
@@ -800,6 +805,7 @@ function ProjectDesk({
                 modelEnabled={modelEnabled}
                 roundTimeoutMs={roundTimeoutMs}
                 onCreated={onCreated}
+                firstSends={firstSends}
               />
             </div>
           )}

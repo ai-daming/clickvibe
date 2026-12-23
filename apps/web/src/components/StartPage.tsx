@@ -21,6 +21,7 @@ interface Props {
   modelEnabled: boolean
   roundTimeoutMs?: number
   onCreated: (turn: TalkTurn) => void
+  firstSends?: FirstSends
 }
 
 const EXAMPLES = [
@@ -41,15 +42,19 @@ export function loadLastProject(): string {
   }
 }
 
-// The keyed workspace disposes its composer on navigation. Keep only the
-// correlation for a still-unresolved send so it can be checked on return.
-// client_ref is a lookup token, not a server-side idempotency key.
-const firstSends = new Map<string, { ref: string; sending: boolean }>()
+interface FirstSend {
+  // The server echoes this lookup token in the recorded round.
+  ref: string
+  sending: boolean
+  receipt?: TalkTurn
+}
+
+export type FirstSends = Map<string, FirstSend>
 
 type Readback =
   | { state: 'unchecked' | 'checking' | 'missing' | 'waiting' }
   | { state: 'error'; message: string }
-  | { state: 'found'; conversation: ConvView }
+  | { state: 'found'; turn: TalkTurn; failed?: boolean }
 
 function rejectedWrite(err: unknown): boolean {
   // These statuses reject the request before the first message is recorded.
@@ -58,10 +63,11 @@ function rejectedWrite(err: unknown): boolean {
 }
 
 export default function StartPage(props: Props) {
-  return <StartComposer key={props.project} {...props} />
+  const [firstSends] = useState<FirstSends>(() => props.firstSends ?? new Map())
+  return <StartComposer key={props.project} {...props} firstSends={firstSends} />
 }
 
-function StartComposer({ project, info, read, modelEnabled, roundTimeoutMs, onCreated }: Props) {
+function StartComposer({ project, info, read, modelEnabled, roundTimeoutMs, onCreated, firstSends }: Props & { firstSends: FirstSends }) {
   const [text, setText] = useState('')
   const [atts, setAtts] = useState<AttachmentSet>({ files: [], refs: [] })
   const [busy, setBusy] = useState(false)
@@ -81,18 +87,22 @@ function StartComposer({ project, info, read, modelEnabled, roundTimeoutMs, onCr
     return () => { mounted.current = false }
   }, [])
 
-  const checkOriginal = async (ref: string) => {
+  const checkOriginal = async (send: FirstSend) => {
     setReadback({ state: 'checking' })
     try {
-      const result = await apiGet<{ conversations: ConvView[] | null }>('/api/conversations')
+      const result = send.receipt ? null : await apiGet<{ conversations: ConvView[] | null }>('/api/conversations')
       if (!mounted.current) return
-      const match = (result.conversations ?? []).find(
-        (conversation) => conversation.id && conversation.project === project && conversation.round?.ref === ref,
+      if (send.receipt) {
+        setReadback({ state: 'found', turn: send.receipt })
+        return
+      }
+      const match = (result?.conversations ?? []).find(
+        (conversation) => conversation.id && conversation.project === project && conversation.round?.ref === send.ref,
       )
       if (match) {
-        setReadback({ state: 'found', conversation: match })
+        setReadback({ state: 'found', turn: { conversation_id: match.id, reply: '' }, failed: match.round?.state === 'failed' })
       } else {
-        setReadback({ state: firstSends.get(project)?.sending ? 'waiting' : 'missing' })
+        setReadback({ state: send.sending ? 'waiting' : 'missing' })
       }
     } catch (err) {
       if (!mounted.current) return
@@ -118,7 +128,7 @@ function StartComposer({ project, info, read, modelEnabled, roundTimeoutMs, onCr
       setError('请输入需求描述或添加附件')
       return
     }
-    const send = { ref: newClientRef(), sending: true }
+    const send: FirstSend = { ref: newClientRef(), sending: true }
     firstSends.set(project, send)
     setBusy(true)
     let turn: TalkTurn
@@ -142,10 +152,11 @@ function StartComposer({ project, info, read, modelEnabled, roundTimeoutMs, onCr
         setError(`项目 ${name} 的${stage}失败。${hint}`)
       } else {
         setError(`项目 ${name} 的${stage}结果未确认。${cause}`)
-        await checkOriginal(send.ref)
+        await checkOriginal(send)
       }
       return
     }
+    send.receipt = turn
     send.sending = false
     if (!mounted.current) return
     clearOriginal()
@@ -236,19 +247,19 @@ function StartComposer({ project, info, read, modelEnabled, roundTimeoutMs, onCr
           )}
           {readback?.state === 'error' && <p>读取原会话失败。{readback.message}</p>}
           {readback?.state === 'found' && (
-            <p>已找到原会话。{readback.conversation.round?.state === 'failed' ? '首轮讨论失败，可在原会话核对已记录的消息和附件。' : '可在原会话查看讨论进度和附件。'}</p>
+            <p>已找到原会话。{readback.failed ? '首轮讨论失败，可在原会话核对已记录的消息和附件。' : '可在原会话查看讨论进度和附件。'}</p>
           )}
           {readback && readback.state !== 'checking' && (
             <div className="flex flex-wrap gap-2">
               {readback.state === 'found' ? (
                 <button type="button" className="cv-button" onClick={() => {
                   clearOriginal()
-                  onCreated({ conversation_id: readback.conversation.id, reply: '' })
+                  onCreated(readback.turn)
                 }}>打开原会话</button>
               ) : (
                 <button type="button" className="cv-button" onClick={() => {
                   const send = firstSends.get(project)
-                  if (send) void checkOriginal(send.ref)
+                  if (send) void checkOriginal(send)
                 }}>核对原会话</button>
               )}
               {readback.state === 'missing' && (

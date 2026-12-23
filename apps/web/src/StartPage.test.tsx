@@ -194,7 +194,7 @@ describe('StartPage', () => {
     expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1)
   })
 
-  it('keeps a pending first send scoped to its project when switching away and back', async () => {
+  it.each([200, 503])('keeps a pending first send (%s) scoped to its project when switching away and back', async (status) => {
     let ref: string
     let committed = false
     let finishSend!: (response: Response) => void
@@ -223,12 +223,13 @@ describe('StartPage', () => {
     expect(await screen.findByText(/原请求仍在发送/)).toBeVisible()
     expect(screen.queryByRole('button', { name: '已核对，允许重新发起' })).toBeNull()
     committed = true
-    finishSend(jsonResponse(turn))
+    finishSend(status === 200 ? jsonResponse(turn) : jsonResponse({}, status))
     await user.click(screen.getByRole('button', { name: '核对原会话' }))
     expect(onCreated).not.toHaveBeenCalled()
     await user.click(await screen.findByRole('button', { name: '打开原会话' }))
     expect(onCreated).toHaveBeenCalledTimes(1)
     expect(onCreated).toHaveBeenCalledWith(expect.objectContaining({ conversation_id: 'c9' }))
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1)
   })
 
   it('preserves files and allows correction after an explicit upload rejection', async () => {

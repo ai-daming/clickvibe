@@ -182,6 +182,38 @@ describe('Workspace discussion deadline', () => {
   })
 })
 
+it('reopens a first discussion by its receipt after leaving the new requirement page', async () => {
+  const existing = makeConv({ id: 'existing', messages: [{ at: '', role: 'user', text: '已有讨论' }] })
+  const created = makeConv({ id: 'created', messages: [{ at: '', role: 'user', text: '迟到回执的需求' }] })
+  let finishSend!: (response: Response) => void
+  const pending = new Promise<Response>((resolve) => { finishSend = resolve })
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === '/api/projects') return jsonResponse(projectsResponse())
+    if (path === '/api/items?project=demo') return jsonResponse({ items: [] })
+    if (path === '/api/conversations') return jsonResponse({ conversations: [existing] })
+    if (path === '/api/conversations/talk') return pending
+    if (path === '/api/conversations/existing') return jsonResponse(existing)
+    if (path === '/api/conversations/created') return jsonResponse(created)
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  render(<Workspace />)
+
+  await user.type(await screen.findByLabelText('需求描述'), '迟到回执的需求')
+  await user.click(screen.getByRole('button', { name: /发送需求/ }))
+  await user.click(await screen.findByRole('button', { name: /已有讨论/ }))
+  expect(await screen.findByLabelText('对话')).toHaveTextContent('已有讨论')
+  await act(async () => finishSend(jsonResponse({ conversation_id: created.id, reply: '已收到' })))
+  expect(screen.getByLabelText('对话')).toHaveTextContent('已有讨论')
+  await user.click(screen.getByRole('button', { name: '新建需求' }))
+  expect(screen.getByRole('button', { name: /发送需求/ })).toBeDisabled()
+  await user.click(screen.getByRole('button', { name: '核对原会话' }))
+  await user.click(await screen.findByRole('button', { name: '打开原会话' }))
+  expect(await screen.findByLabelText('对话')).toHaveTextContent('迟到回执的需求')
+  expect(fetchMock.mock.calls.filter(([path]) => path === '/api/conversations/talk')).toHaveLength(1)
+})
+
 it('opens a new discussion only after reading its snapshot and retries the read without resending', async () => {
   const item = makeItem({ status: 'running' })
   const conv = makeConv({ id: 'created', issue_id: item.issue.id })
