@@ -185,19 +185,6 @@ func waitUnknownEligibilityLine(w *extWait) string {
 	return head + tailWithin(cause, waitBudget-len([]rune(head)))
 }
 
-// waitUnreadableLine renders the admission-uncertain progress card (#793)
-// when the fresh issue read itself fails: the uncertainty leads, neither a
-// confirmed exclusion nor a guaranteed recovery, and the redacted
-// diagnostic keeps its tail within the wait budget.
-func waitUnreadableLine(gerr error) string {
-	head := "工单状态暂时读取失败，领取资格暂时无法确认，是否自动继续以实际领取结果为准："
-	cause := ""
-	if gerr != nil {
-		cause = p.Diagnostic(gerr.Error())
-	}
-	return head + tailWithin(cause, waitBudget-len([]rune(head)))
-}
-
 // waitEligibilityDetail renders the handoff wait line together with the
 // issue's current admission fact. A fresh read decides; a failed read
 // stays unknown — never a confirmed exclusion, never a guaranteed
