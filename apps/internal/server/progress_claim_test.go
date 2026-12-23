@@ -24,6 +24,9 @@ func writeProgress(t *testing.T, ctx context.Context, pr p.Project, issueID, can
 		t.Fatal(err)
 	}
 	tree := gitTest(t, pr.Path, "mktree")
+	if len(sources) == 0 {
+		sources = []string{candidate}
+	}
 	meta := p.ProgressCommitMeta{Candidate: candidate, Base: base, Digest: digest, Sources: sources}
 	commit := gitTest(t, pr.Path, "commit-tree", tree, "-p", candidate, "-m", p.ProgressCommitMessage(meta))
 	gitTest(t, pr.Path, "update-ref", ref, commit)
@@ -49,7 +52,7 @@ func TestClaimAttachesProgress(t *testing.T) {
 	ctx := t.Context()
 	candidate := seed.head
 	i := f.issues[0]
-	version := writeProgress(t, ctx, pr, i.ID, candidate, seed.base, digest(i), "deadbeef")
+	version := writeProgress(t, ctx, pr, i.ID, candidate, seed.base, digest(i), seed.head)
 
 	// Prior facts the claim must preserve alongside the progress block.
 	d := decision{Spec: "plan", SpecDigest: "sd", Handoff: &p.Handoff{Reason: "returned"}, Rounds: []p.Review{{Decision: "approve"}}}
@@ -65,7 +68,7 @@ func TestClaimAttachesProgress(t *testing.T) {
 		t.Fatal("claim did not carry the saved progress")
 	}
 	if j.Progress.Version != version || j.Progress.Candidate != candidate || j.Progress.Base != seed.base ||
-		j.Progress.Digest != digest(i) || len(j.Progress.Sources) != 1 || j.Progress.Sources[0] != "deadbeef" {
+		j.Progress.Digest != digest(i) || len(j.Progress.Sources) != 1 || j.Progress.Sources[0] != seed.head {
 		t.Fatalf("progress block mismatch: %+v", j.Progress)
 	}
 	// The progress never becomes the formal start point: the task branch
@@ -171,7 +174,7 @@ func TestClearProgressRefPaths(t *testing.T) {
 	}
 	// A delete whose report fails while the ref still holds the observed
 	// value is a definite failure, not a silent success.
-	writeProgress(t, ctx, pr, i.ID, seed.head, seed.base, digest(i))
+	version = writeProgress(t, ctx, pr, i.ID, seed.head, seed.base, digest(i))
 	ref, err := p.ProgressRef(i.ID)
 	if err != nil {
 		t.Fatal(err)
