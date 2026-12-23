@@ -59,6 +59,12 @@ func recheckArchivedCalls(rows []protocol.IntakeRecord) []protocol.IntakeRecord 
 	return out
 }
 
+const duplicateCandidateScriptBody = `
+printf 'launch\n' >> "$0.log"
+cat >/dev/null
+curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_recheck_duplicates","arguments":{"duplicates":["701"]}}}' "$CLICKVIBE_MCP" >/dev/null || exit 24
+printf '找到重复。'`
+
 // Unchanged open set: no recheck model call, one create with the confirmed
 // draft and the original request ID.
 func TestConfirmUnchangedSkipsRecheckAndCreatesOriginalDraft(t *testing.T) {
@@ -95,12 +101,13 @@ func TestConfirmChangedSetEmptyRecheckCreatesOriginalDraft(t *testing.T) {
 	scope := protocol.IntakeScope{Channel: protocol.IntakeChannelWeb, Conversation: "conv-flow", User: "u", Project: "demo"}
 	fake, srvURL := newFakeArchiveServer(t, map[string]protocol.IntakeScope{"archive-token-1": scope})
 	fake.setItems(changed)
+	longBody := "【长稿开头】\n" + strings.Repeat("这是用于验证确认草稿完整沿用的中文长正文。\n", 200) + "【长稿结尾】"
 	script := writeFakeCLI(t, "emptyrecheck", `
 cat > "$0.prompt"
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_recheck_duplicates","arguments":{"duplicates":[]}}}' "$CLICKVIBE_MCP" >/dev/null || exit 24
 printf '无重复。'`)
 	cfg := Config{Server: srvURL, DataDir: t.TempDir(), Model: []string{script}, ModelTimeout: 10}
-	pending := &dialog.Draft{Version: 2, RequestID: "req-changed", Title: "复核草稿", Body: "复核正文", IssueDigest: issueDigest(items)}
+	pending := &dialog.Draft{Version: 2, RequestID: "req-changed", Title: "复核草稿", Body: longBody, IssueDigest: issueDigest(items)}
 	resp := postDiscuss(t, Handler(cfg, "intake-token"), recheckConfirmRequest(pending, nil, 61))
 	if resp.Conflict != "" {
 		t.Fatalf("response = %+v", resp)
@@ -109,7 +116,7 @@ printf '无重复。'`)
 	if creates != 1 {
 		t.Fatalf("creates = %d, want 1", creates)
 	}
-	if len(fake.createCalls) != 1 || fake.createCalls[0].Title != "复核草稿" || fake.createCalls[0].Body != "复核正文" || fake.createCalls[0].RequestID != "req-changed" {
+	if len(fake.createCalls) != 1 || fake.createCalls[0].Title != "复核草稿" || fake.createCalls[0].Body != longBody || fake.createCalls[0].RequestID != "req-changed" {
 		t.Fatalf("create calls = %+v", fake.createCalls)
 	}
 	rows, _, _ := fake.snapshot()
@@ -124,6 +131,9 @@ printf '无重复。'`)
 	p := string(prompt)
 	if !strings.Contains(p, "### Issue 701") || !strings.Contains(p, "复核草稿") {
 		t.Fatalf("recheck prompt missing new issue or confirmed draft: %s", p)
+	}
+	if !strings.Contains(p, longBody) || !strings.Contains(p, "【长稿开头】") || !strings.Contains(p, "【长稿结尾】") {
+		t.Fatalf("recheck prompt missing full long draft (len %d runes / %d bytes): %s", len([]rune(longBody)), len(longBody), p)
 	}
 }
 
@@ -169,10 +179,7 @@ func TestConfirmNewDuplicateBlocksThenAckedCreatesOnce(t *testing.T) {
 	scope := protocol.IntakeScope{Channel: protocol.IntakeChannelWeb, Conversation: "conv-flow", User: "u", Project: "demo"}
 	fake, srvURL := newFakeArchiveServer(t, map[string]protocol.IntakeScope{"archive-token-1": scope})
 	fake.setItems(changed)
-	script := writeFakeCLI(t, "duprecheck", `
-cat >/dev/null
-curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_recheck_duplicates","arguments":{"duplicates":["701"]}}}' "$CLICKVIBE_MCP" >/dev/null || exit 24
-printf '找到重复。'`)
+	script := writeFakeCLI(t, "duprecheck", duplicateCandidateScriptBody)
 	cfg := Config{Server: srvURL, DataDir: t.TempDir(), Model: []string{script}, ModelTimeout: 10}
 	h := Handler(cfg, "intake-token")
 	pending := &dialog.Draft{Version: 2, RequestID: "req-dup-flow", Title: "复核草稿", Body: "复核正文", IssueDigest: issueDigest(items)}
@@ -206,6 +213,57 @@ printf '找到重复。'`)
 	rows, _, _ := fake.snapshot()
 	if got := recheckArchivedCalls(rows); len(got) != len(recheckArchivedCalls(rowsBefore)) {
 		t.Fatalf("second round launched a recheck: %+v", got)
+	}
+}
+
+// A duplicate candidate that is already covered by the user's Ack stays
+// covered when an unrelated open issue changes the set: the recheck runs
+// again, still matches 701, reuses the ack and creates only once.
+func TestConfirmAckedDuplicateReusedAfterUnrelatedSetChange(t *testing.T) {
+	items := recheckFlowItems()
+	changed := append(append([]protocol.Item{}, items...), protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "701", Title: "重复候选", Body: "同需求"}})
+	scope := protocol.IntakeScope{Channel: protocol.IntakeChannelWeb, Conversation: "conv-flow", User: "u", Project: "demo"}
+	fake, srvURL := newFakeArchiveServer(t, map[string]protocol.IntakeScope{"archive-token-1": scope})
+	fake.setItems(changed)
+	script := writeFakeCLI(t, "duprecheck", duplicateCandidateScriptBody)
+	cfg := Config{Server: srvURL, DataDir: t.TempDir(), Model: []string{script}, ModelTimeout: 10}
+	h := Handler(cfg, "intake-token")
+	pending := &dialog.Draft{Version: 2, RequestID: "req-dup-reuse", Title: "复核草稿", Body: "复核正文", IssueDigest: issueDigest(items)}
+	resp := postDiscuss(t, h, recheckConfirmRequest(pending, nil, 66))
+	if resp.Conflict != "duplicates" || resp.Draft == nil {
+		t.Fatalf("first round = %+v", resp)
+	}
+	if len(resp.Draft.Duplicates) != 1 || resp.Draft.Duplicates[0].ID != "701" {
+		t.Fatalf("duplicates = %+v", resp.Draft.Duplicates)
+	}
+	if _, _, creates := fake.snapshot(); creates != 0 {
+		t.Fatalf("unacked round created %d issues", creates)
+	}
+
+	withUnrelated := append(append([]protocol.Item{}, changed...), protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "702", Title: "无关工单", Body: "无关变更"}})
+	fake.setItems(withUnrelated)
+	resp2 := postDiscuss(t, h, recheckConfirmRequest(resp.Draft, []string{"701"}, 67))
+	if resp2.Conflict != "" || resp2.Draft == nil || resp2.Draft.IssueDigest != issueDigest(withUnrelated) {
+		t.Fatalf("second round = %+v", resp2)
+	}
+	_, _, creates := fake.snapshot()
+	if creates != 1 {
+		t.Fatalf("creates = %d, want 1", creates)
+	}
+	if len(fake.createCalls) != 1 || fake.createCalls[0].Title != "复核草稿" || fake.createCalls[0].Body != "复核正文" || fake.createCalls[0].RequestID != "req-dup-reuse" {
+		t.Fatalf("create calls = %+v", fake.createCalls)
+	}
+	launches, err := os.ReadFile(script + ".log")
+	if err != nil {
+		t.Fatalf("read recheck launches: %v", err)
+	}
+	if got := strings.Count(string(launches), "launch\n"); got != 2 {
+		t.Fatalf("recheck model launches = %d, want 2", got)
+	}
+	rows, _, _ := fake.snapshot()
+	calls := recheckArchivedCalls(rows)
+	if len(calls) == 0 || calls[0].Call.Decision != "duplicates:701" {
+		t.Fatalf("recheck archived = %+v", calls)
 	}
 }
 
