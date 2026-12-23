@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -24,8 +25,10 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/connector"
@@ -44,6 +47,111 @@ type acc639History struct {
 	root     string
 	fixtures map[string]*fixture
 	claims   map[string]string // project/issue -> claim
+}
+
+type acc639ProjectSeed struct {
+	project p.Project
+	issues  []p.Issue
+	repo    fstest.MapFS
+}
+
+var acc639Seed struct {
+	once     sync.Once
+	root     fstest.MapFS
+	projects []acc639ProjectSeed
+	claims   map[string]string
+	now      time.Time
+}
+
+func acc639Tree(t *testing.T, root string) fstest.MapFS {
+	t.Helper()
+	source := os.DirFS(root)
+	files := fstest.MapFS{}
+	if err := fs.WalkDir(source, ".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			files[path] = &fstest.MapFile{Mode: fs.ModeDir | 0700}
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		data, err := fs.ReadFile(source, path)
+		if err != nil {
+			return err
+		}
+		files[path] = &fstest.MapFile{Data: data, Mode: info.Mode(), ModTime: info.ModTime()}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+func acc639Restore(t *testing.T, root string, files fstest.MapFS) {
+	t.Helper()
+	if err := os.CopyFS(root, files); err != nil {
+		t.Fatal(err)
+	}
+	// The saved index validates archive size and mtime against the source.
+	for path, file := range files {
+		if !file.Mode.IsRegular() {
+			continue
+		}
+		if err := os.Chtimes(filepath.Join(root, path), file.ModTime, file.ModTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Build the real delivery and archive history once. Each readback scenario
+// gets private repositories, archives and an index it can corrupt or rebuild.
+func acc639Mixed(t *testing.T) *acc639History {
+	t.Helper()
+	acc639Seed.once.Do(func() {
+		h := acc639BuildMixed(t)
+		h.s.indexMu.Lock()
+		h.s.dropLogIndexLocked()
+		h.s.indexMu.Unlock()
+		for _, name := range h.s.Projects() {
+			pr := h.s.projects[name]
+			acc639Seed.projects = append(acc639Seed.projects, acc639ProjectSeed{
+				project: pr, issues: slices.Clone(h.fixtures[name].issues), repo: acc639Tree(t, pr.Path),
+			})
+		}
+		acc639Seed.claims, acc639Seed.now = h.claims, h.s.now()
+		acc639Seed.root = acc639Tree(t, h.root)
+	})
+	if acc639Seed.root == nil {
+		t.Fatal("mixed archive fixture could not be built")
+	}
+	root := t.TempDir()
+	acc639Restore(t, root, acc639Seed.root)
+	projects := make([]p.Project, 0, len(acc639Seed.projects))
+	fixtures := make(map[string]*fixture, len(acc639Seed.projects))
+	hosts := make(map[string]p.Host, len(acc639Seed.projects))
+	for _, projectSeed := range acc639Seed.projects {
+		pr := projectSeed.project
+		pr.Path = t.TempDir()
+		acc639Restore(t, pr.Path, projectSeed.repo)
+		projects = append(projects, pr)
+		fixtures[pr.Name] = &fixture{issues: slices.Clone(projectSeed.issues), base: seed.base}
+		hosts[pr.Name] = fixtures[pr.Name]
+	}
+	s, err := New(root, projects, hosts, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.now = func() time.Time { return acc639Seed.now }
+	t.Cleanup(func() {
+		s.indexMu.Lock()
+		defer s.indexMu.Unlock()
+		s.dropLogIndexLocked()
+	})
+	return &acc639History{s: s, root: root, fixtures: fixtures, claims: maps.Clone(acc639Seed.claims)}
 }
 
 func acc639NewServer(t *testing.T) *acc639History {
@@ -133,19 +241,20 @@ func (h *acc639History) finishClaims(t *testing.T, logBefore func(project, issue
 	t.Fatal("claim loop did not drain")
 }
 
-// acc639Mixed builds the complete mixed-source history:
-//   - demo/oldissue: legacy inline events packed into the gzip archive;
-//   - demo/segissue: large bodies packed into zstd segment files;
-//   - other/hidden: a separate project's private records;
-//   - after the archive sweep, late online ("resent") events in both demo
-//     issues, including one sharing a timestamp with archived records.
+// The clocks include ties across the legacy and segmented sources.
 func acc639Clocks() (t0, tSame, t1, t2, t3 time.Time) {
 	tSame = time.Date(2025, 5, 1, 12, 0, 0, 0, time.UTC)
 	return tSame.Add(-2 * time.Second), tSame, tSame.Add(-1 * time.Second),
 		tSame.Add(2 * time.Second), tSame.Add(3 * time.Second)
 }
 
-func acc639Mixed(t *testing.T) *acc639History {
+// acc639BuildMixed builds the complete mixed-source history:
+//   - demo/oldissue: legacy inline events packed into the gzip archive;
+//   - demo/segissue: large bodies packed into zstd segment files;
+//   - other/hidden: a separate project's private records;
+//   - after the archive sweep, late online ("resent") events in both demo
+//     issues, including one sharing a timestamp with archived records.
+func acc639BuildMixed(t *testing.T) *acc639History {
 	t.Helper()
 	h := acc639NewServer(t)
 	// Shrink this server's segment roll bound so the fixture really creates

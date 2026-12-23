@@ -144,6 +144,7 @@ func TestOrdinaryDeliveryApprovalReasonWaitsForCI667(t *testing.T) {
 		{name: "unreadable git tree", reason: "受保护路径核验失败", credentialed: true, removeTree: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			s, h, pr := setupApprovalDelivery(t)
 			j, _ := approveBeforeCIFix(t, s, h, tc.credentialed)
@@ -221,6 +222,7 @@ func TestOrdinaryDeliveryWithdrawsStaleApprovalGate667(t *testing.T) {
 	t.Parallel()
 	for _, state := range []string{"pending", ""} {
 		t.Run("CI verdict "+state, func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			s, h, pr := setupApprovalDelivery(t)
 			h.verdict = state

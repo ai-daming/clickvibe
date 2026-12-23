@@ -16,6 +16,8 @@ import (
 // UpdateBody makes the fixture a p.BodyEditor. loseEdit simulates the write
 // landing while its receipt is lost; failGet makes the next n Get reads fail.
 func (f *fixture) UpdateBody(_ context.Context, id, title, body string) (p.Issue, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.edits++
 	for i := range f.issues {
 		if f.issues[i].ID == id {
