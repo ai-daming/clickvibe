@@ -155,6 +155,8 @@ func policy(pr p.Project) string {
 type delivery struct {
 	// Destination of the original approval if checks finish asynchronously.
 	ApprovalMessage string `json:",omitempty"`
+	// ApprovalReason explains why the verified candidate needs fresh human approval.
+	ApprovalReason string `json:",omitempty"`
 
 	// Issue is the issue this delivery belongs to. The decision ref is
 	// keyed by a one-way hash, so a scanned record maps back to its issue
@@ -170,10 +172,8 @@ type delivery struct {
 	Spec       string
 	Pending    string
 	Authorized bool
-	// Manual records that this delivery required a human approval by
-	// project rule or protected path. A queue-synthesized head inherits
-	// the carried original approval only under the #667 safety conditions;
-	// any doubt fails closed to a fresh approval.
+	// Manual records that the candidate's policy required a human approval,
+	// including when the matching protected change was already approved.
 	Manual bool `json:",omitempty"`
 	// FeedbackDigest identifies the human feedback the delivering round had
 	// verified as read: a queue re-park carries it into its slot, so the
@@ -459,11 +459,6 @@ func (s *Server) checkDependencies(ctx context.Context, pr p.Project, refs []str
 		}
 	}
 	return nil
-}
-
-func protected(ctx context.Context, pr p.Project, base, head string) (bool, error) {
-	needs, _, err := approvalRequirement(ctx, pr, base, head)
-	return needs, err
 }
 
 // approvalRequirement judges whether the change from base to head falls

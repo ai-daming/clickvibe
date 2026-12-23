@@ -537,6 +537,9 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 	// re-passed through the same boundary redaction so a multiline or
 	// credential-bearing legacy detail cannot leak onto the list card.
 	if view.Status != "queue" && stalledStatus(view.Status) {
+		if view.Status == "approval" && d.Delivery != nil && d.Delivery.ApprovalReason != "" {
+			x.Detail = d.Delivery.ApprovalReason
+		}
 		if x.Detail == "" {
 			x.Detail = stallDetail(s.projects[n], i, view.Status)
 		} else {
@@ -996,16 +999,30 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		if e := s.auditAction(a, "accepted", "", "已批准候选 "+a.Head); e != nil {
 			return e
 		}
+		// A delivery saved before Issue was added still belongs to the
+		// issue whose decision was read under the lock for this action.
+		if d.Delivery.Issue == "" {
+			d.Delivery.Issue = i.ID
+		}
+		proofErr := recordHumanApproval(ctx, pr, &d, a)
 		d.Delivery.Authorized = true
 		d.Delivery.ApprovalMessage = a.RequestID
-		// Capture the approval's evidence once, bound to the exact candidate
-		// the human acted on: the head, its baseline and the authenticated
-		// channel credentials. The queue turn, never the fact itself, decides
-		// whether this approval may later be inherited.
+		// Keep the exact-candidate receipt for the existing whole-change queue
+		// path. Only the verified issue-level evidence can authorize later
+		// protected-path rework.
 		d.Delivery.Approval = &approvalTrace{
 			Head: a.Head, Base: d.Delivery.PR.Base,
 			Source: a.Source, Actor: a.Actor,
 			RequestID: a.RequestID, MessageID: a.MessageID,
+		}
+		// land may immediately discard this delivery and return to the Lead.
+		// Save the human decision and its reusable scope under the issue lock
+		// before any such transition or external write.
+		if err := d.save(ctx, pr, i.ID); err != nil {
+			return err
+		}
+		if proofErr != nil {
+			s.auditDelivery(pr, i, &d, "approval-evidence", attemptRefused, Safe(proofErr), a.RequestID)
 		}
 		// The human's own explicit gate decision: the approver just acted
 		// on the thread they read, so land runs without re-judging the
