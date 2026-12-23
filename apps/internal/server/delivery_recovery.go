@@ -45,38 +45,39 @@ func (s *Server) offerRecovery(ctx context.Context, j *p.Job, jp *p.JobProgress,
 	if j.Recovery != nil || j.ResumeEvidence != "" || liveProposal(&d, j.Issue) {
 		return
 	}
-	for _, cand := range recoveryCandidates(*j, jp) {
-		if cand != j.Head {
-			if err := verifyObject(ctx, j.Project.Path, cand); err != nil {
-				return
-			}
-		}
-		rec, missing, changed, err := s.recoveryPlan(ctx, *j, cand, d)
-		if err != nil {
-			slog.Info("delivery recovery unavailable", "project", j.Project.Name, "issue", j.Issue.ID,
-				"candidate", shortDigest(cand), "reason", Safe(err))
-			continue
-		}
-		j.Recovery = &p.DeliveryRecovery{Head: rec.Head, Missing: missing, FeedbackChanged: changed}
+	// There is at most one recovery candidate: the actual recovery state
+	// is either the differing saved progress or the formal head — never
+	// both, and the old head never falls back over the other.
+	cand, ok := recoveryCandidate(*j, jp)
+	if !ok {
 		return
 	}
+	if cand != j.Head {
+		if err := verifyObject(ctx, j.Project.Path, cand); err != nil {
+			return
+		}
+	}
+	rec, missing, changed, err := s.recoveryPlan(ctx, *j, cand, d)
+	if err != nil {
+		slog.Info("delivery recovery unavailable", "project", j.Project.Name, "issue", j.Issue.ID,
+			"candidate", shortDigest(cand), "reason", Safe(err))
+		return
+	}
+	j.Recovery = &p.DeliveryRecovery{Head: rec.Head, Missing: missing, FeedbackChanged: changed}
 }
 
-// recoveryCandidates names the actual recovery candidate: the saved
+// recoveryCandidate names the actual recovery candidate: the saved
 // progress candidate when the progress ref holds work beyond the formal
 // head — that state, not the old formal head, is what a takeover would
 // recover — and the formal head only when no differing progress exists.
 // The old formal head never substitutes for an uncovered candidate and
 // never falls back over unreviewed progress: the recorded approval must
 // bind the actual recovery candidate or recovery is refused (#820).
-func recoveryCandidates(j p.Job, jp *p.JobProgress) []string {
+func recoveryCandidate(j p.Job, jp *p.JobProgress) (string, bool) {
 	if jp != nil && jp.Candidate != "" && jp.Candidate != j.Head {
-		return []string{jp.Candidate}
+		return jp.Candidate, true
 	}
-	if j.Head != "" {
-		return []string{j.Head}
-	}
-	return nil
+	return j.Head, j.Head != ""
 }
 
 // recoveryPlan verifies, against the Server's persisted facts, that the
@@ -94,6 +95,15 @@ func (s *Server) recoveryPlan(ctx context.Context, j p.Job, candidate string, d 
 	}
 	if rec.Decision != "approve" || rec.Object != "" {
 		return p.Review{}, nil, false, errors.New("the recorded delivery conclusion is not a full-candidate approval")
+	}
+	// The reused round must be a structurally complete approval with the
+	// delivery evidence it published — the same bar the archived receipt
+	// path holds (archivedReady), never a weaker reuse gate.
+	if err := rec.Validate(); err != nil {
+		return p.Review{}, nil, false, fmt.Errorf("the recorded approval is incomplete: %w", err)
+	}
+	if strings.TrimSpace(rec.Evidence) == "" {
+		return p.Review{}, nil, false, errors.New("the recorded approval carries no delivery evidence")
 	}
 	if rec.Basis == nil {
 		return p.Review{}, nil, false, errors.New("the recorded approval carries no review basis; it cannot be re-checked")
@@ -117,6 +127,12 @@ func (s *Server) recoveryPlan(ctx context.Context, j p.Job, candidate string, d 
 	// that appeared afterwards.
 	switch {
 	case d.Spec == "" && d.SpecDigest == "":
+		if j.Project.RequireSpec {
+			// A project that requires a recorded plan cannot recover an
+			// approval conducted without one: the delivery gate demands a
+			// bound plan the recovery could never produce.
+			return p.Review{}, nil, false, errors.New("the project requires a recorded plan and the reviewed issue version has none")
+		}
 		if rec.Basis.Spec != "" || rec.Basis.SpecDigest != "" {
 			return p.Review{}, nil, false, errors.New("the recorded plan for the reviewed issue version changed")
 		}
@@ -147,7 +163,13 @@ func (s *Server) recoveryPlan(ctx context.Context, j p.Job, candidate string, d 
 	missing := make([]p.EvidenceItem, 0, len(rec.Basis.Pending))
 	for _, item := range rec.Basis.Pending {
 		if err := s.confirmedEvidence(ctx, j, item); err != nil {
-			missing = append(missing, item)
+			// The Missing copy carries the actual archive gap, bounded and
+			// redacted to one line with its identifying digests and event
+			// anchors kept. The recorded approval's Note and Key stay
+			// untouched: Note is free description, Key is the identity.
+			gap := item
+			gap.Note = Safe(err)
+			missing = append(missing, gap)
 		}
 	}
 	return rec, missing, changed, nil
@@ -182,40 +204,74 @@ func (s *Server) confirmedEvidence(ctx context.Context, j p.Job, item p.Evidence
 		if json.Unmarshal([]byte(event.Text), &summary) != nil || summary.Version != 1 {
 			return fmt.Errorf("journal summary %s is unreadable", shortDigest(item.Event))
 		}
+		// An empty Files list describes a launch that archived nothing: it
+		// is not a proof of preservation. A reviewer launch's summary always
+		// names at least the model bodies its session produced, and every
+		// entry must be a well-formed original the store can re-check.
+		if len(summary.Files) == 0 {
+			return fmt.Errorf("journal summary %s names no archived files", shortDigest(item.Event))
+		}
 		for _, f := range summary.Files {
-			if _, err := openOriginalManifest(adir, f.Digest); err != nil {
+			if !p.ArtifactDigest(f.Digest) {
+				return fmt.Errorf("journal original of summary %s does not name a content digest", shortDigest(item.Event))
+			}
+			m, err := openOriginalManifest(adir, f.Digest)
+			if err != nil {
 				return fmt.Errorf("journal original %s of summary %s is not archived", shortDigest(f.Digest), shortDigest(item.Event))
+			}
+			if f.Size >= 0 && m.Size != f.Size {
+				return fmt.Errorf("journal original %s of summary %s holds %d bytes, the summary says %d", shortDigest(f.Digest), shortDigest(item.Event), m.Size, f.Size)
+			}
+			if err := confirmedOriginalSegments(adir, m); err != nil {
+				return fmt.Errorf("journal original %s of summary %s is not fully archived: %w", shortDigest(f.Digest), shortDigest(item.Event), err)
 			}
 		}
 		return nil
 	}
 	if item.Event != "" {
 		b, err := os.ReadFile(filepath.Join(s.logdir(j.Project.Name, j.Issue.ID), item.Event+".json"))
-		// A missing anchor file is not a verdict: the material may have
-		// been re-archived under a later claim, whose event reference
-		// differs. Only a readable, mismatched anchor refuses; the
-		// content checks below decide when the file is gone.
-		if err == nil {
-			var event p.Event
-			if json.Unmarshal(b, &event) != nil {
-				return fmt.Errorf("archived event %s is unreadable", shortDigest(item.Event))
+		// A missing anchor file is a named gap: the Runner registers content
+		// and its archive event together (pending_evidence), so content
+		// whose archive event has not landed yet cannot be confirmed — an
+		// event-only artifact likewise has nothing but its anchor. Only a
+		// readable, matching anchor plus the content checks below confirm.
+		if err != nil {
+			if item.Digest == "" {
+				return fmt.Errorf("artifact anchored by event %s is not archived", shortDigest(item.Event))
 			}
-			switch item.Kind {
-			case p.OriginalKind:
-				if event.Kind != p.OriginalKind || event.To != item.Digest {
-					return fmt.Errorf("archived event %s is not the original %s", shortDigest(item.Event), shortDigest(item.Digest))
-				}
-			case p.EvidenceKindArtifact:
-				if event.Kind != "artifact" || item.Digest != "" && event.To != item.Digest {
-					return fmt.Errorf("archived event %s is not the artifact %s", shortDigest(item.Event), shortDigest(item.Digest))
+			return fmt.Errorf("%s %s is missing its archive event %s: content without a confirmed archive event cannot be confirmed", item.Kind, shortDigest(item.Digest), shortDigest(item.Event))
+		}
+		var event p.Event
+		if json.Unmarshal(b, &event) != nil {
+			return fmt.Errorf("archived event %s is unreadable", shortDigest(item.Event))
+		}
+		switch item.Kind {
+		case p.OriginalKind:
+			if event.Kind != p.OriginalKind || event.To != item.Digest {
+				return fmt.Errorf("archived event %s is not the original %s", shortDigest(item.Event), shortDigest(item.Digest))
+			}
+		case p.EvidenceKindArtifact:
+			if event.Kind != "artifact" || item.Digest != "" && event.To != item.Digest {
+				return fmt.Errorf("archived event %s is not the artifact %s", shortDigest(item.Event), shortDigest(item.Digest))
+			}
+			// An event-only entry binds no digest of its own: the event's
+			// published content is the material, so the archive must
+			// actually hold it — an event that describes nothing is a gap.
+			if item.Digest == "" {
+				if err := verifyArchivedObject(adir, "artifact", event.To); err != nil {
+					return fmt.Errorf("artifact anchored by event %s is not archived: %v", shortDigest(item.Event), Safe(err))
 				}
 			}
 		}
 	}
 	switch item.Kind {
 	case p.OriginalKind:
-		if _, err := openOriginalManifest(adir, item.Digest); err != nil {
+		m, err := openOriginalManifest(adir, item.Digest)
+		if err != nil {
 			return fmt.Errorf("original %s is not archived", shortDigest(item.Digest))
+		}
+		if err := confirmedOriginalSegments(adir, m); err != nil {
+			return fmt.Errorf("original %s is not fully archived: %w", shortDigest(item.Digest), err)
 		}
 	case p.EvidenceKindArtifact:
 		if item.Digest != "" {
@@ -258,9 +314,9 @@ func (s *Server) verifyRecovery(ctx context.Context, j p.Job, d decision, r p.Re
 		return fmt.Errorf("submission: mandatory delivery evidence is still missing (%s); the approval stays valid but cannot deliver over named gaps",
 			evidenceNames(missing))
 	}
-	if err := s.verifyApprovalEvidence(ctx, j, rec); err != nil {
-		return err
-	}
+	// recoveryPlan has already confirmed every basis item against the
+	// archive — including the review evidence verifyApprovalEvidence would
+	// re-read — so the redundancy is dropped without weakening the gate.
 	if rec.Round != r.Review.Round || !sameReview(rec, r.Review) {
 		return errors.New("submission: the delivered review is not the recorded approval recovery named; history cannot be rewritten")
 	}
@@ -301,6 +357,35 @@ func (s *Server) verifyRecovery(ctx context.Context, j p.Job, d decision, r p.Re
 	return nil
 }
 
+// confirmedOriginalSegments checks, cheaply and without decompressing,
+// that every segment a streamed original's manifest describes is actually
+// present on disk: a regular file per index, holding exactly the stored
+// byte count the manifest records. A manifest alone never proves the
+// original survived — a missing or truncated segment is a corrupt
+// original, a named gap, never a presumed preservation.
+func confirmedOriginalSegments(adir string, m p.OriginalManifest) error {
+	if len(m.Segments) == 0 {
+		return errors.New("the manifest describes no segments")
+	}
+	for _, seg := range m.Segments {
+		info, err := os.Lstat(filepath.Join(adir, p.OriginalsRoot, m.Digest, p.OriginalSegmentFile(seg.Index)))
+		if err != nil {
+			return fmt.Errorf("segment %d is missing", seg.Index)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("segment %d is not a regular file", seg.Index)
+		}
+		stored := seg.Stored
+		if m.Compression != p.OriginalCompressionZstd && stored == 0 {
+			stored = seg.Size
+		}
+		if info.Size() != stored {
+			return fmt.Errorf("segment %d holds %d stored bytes, the manifest says %d", seg.Index, info.Size(), stored)
+		}
+	}
+	return nil
+}
+
 // evidenceNames bounds a missing-evidence refusal to the entries' own
 // anchors: kind, digest and the single-line note, no event hashes.
 func evidenceNames(items []p.EvidenceItem) string {
@@ -311,23 +396,26 @@ func evidenceNames(items []p.EvidenceItem) string {
 	return strings.Join(parts, "; ")
 }
 
-// verifyApprovalEvidence re-checks the review-evidence entries a recorded
-// approval collected in its basis — each one a deterministic journal
-// summary whose Files originals must all be archived. Every path that
-// delivers on that approval runs it: the recovery reuse, the complete
-// receipt's resume and the fresh delivery of a newly recorded round. An
-// approval whose own review session is not fully archived yet cannot
-// deliver — the team waits for the spool drain, never a substitute proof.
+// verifyApprovalEvidence re-checks the mandatory-evidence entries a
+// recorded approval collected in its basis: a review entry is a
+// deterministic journal summary whose Files originals must all be
+// archived, an original or artifact entry must sit in the archive with
+// its content actually present. Every path that delivers on that approval
+// runs it: the recovery reuse, the complete receipt's resume and the
+// fresh delivery of a newly recorded round. No entry kind is skipped — an
+// approval whose own review session or whose named delivery material is
+// not fully archived yet cannot deliver — the team waits for the spool
+// drain, never a substitute proof.
 func (s *Server) verifyApprovalEvidence(ctx context.Context, j p.Job, rec p.Review) error {
 	if rec.Basis == nil {
 		return nil
 	}
 	for _, item := range rec.Basis.Pending {
-		if item.Kind != p.EvidenceKindReview {
-			continue
-		}
 		if err := s.confirmedEvidence(ctx, j, item); err != nil {
-			return fmt.Errorf("submission: the approval's review evidence is not fully archived yet (%s); wait for the spool drain before delivering", Safe(err))
+			if item.Kind == p.EvidenceKindReview {
+				return fmt.Errorf("submission: the approval's review evidence is not fully archived yet (%s); wait for the spool drain before delivering", Safe(err))
+			}
+			return fmt.Errorf("submission: the approval's evidence is not archived yet (%s)", Safe(err))
 		}
 	}
 	return nil

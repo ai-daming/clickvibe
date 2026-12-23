@@ -23,14 +23,21 @@ import (
 )
 
 // PendingEvidence implements protocol.PendingEvidenceReader. It first
-// completes what the spool still holds — the flush re-sends surviving
-// entries under their original event IDs, so a retry only ever fills an
-// unconfirmed archive — and then reports the entries that remain
-// unconfirmed as the pending-evidence snapshot. An empty spool is a
-// collected empty checklist: nothing is left to produce, and the caller
-// records exactly that instead of re-deriving the list per retry.
+// makes one best-effort attempt to complete what the spool still holds —
+// re-sending surviving entries under their original event IDs, so a
+// retry only ever fills an unconfirmed archive — and then reports the
+// entries that remain unconfirmed as the pending-evidence snapshot. An
+// empty spool is a collected empty checklist: nothing is left to produce,
+// and the caller records exactly that instead of re-deriving the list per
+// retry.
 //
-// A flush failure that leaves the outcome unknown is not a snapshot
+// The fill never waits to reconnect or repeats a request: this snapshot
+// is collected while a review conclusion is being recorded, and under a
+// sustained outage the caller's deadline must stay available for that
+// record. The durable spool and the normal drain retry the surviving
+// entries later.
+//
+// A fill failure that leaves the outcome unknown is not a snapshot
 // failure: the entries stay durably pending and the snapshot names them,
 // because an original whose archive is unconfirmed is never claimed as
 // saved. Only a refusal before the write (a revoked claim) aborts the
@@ -39,7 +46,7 @@ import (
 func (c *Client) PendingEvidence(ctx context.Context) ([]p.EvidenceItem, error) {
 	c.logs.Lock()
 	defer c.logs.Unlock()
-	if err := c.sendLogs(ctx, true); err != nil {
+	if err := c.sendLogs(ctx, false); err != nil {
 		if errors.Is(err, ErrRevoked) {
 			return nil, err
 		}

@@ -162,12 +162,6 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 		return "", final(), gaps.snapshot(), e
 	}
 	managedCodex(boxed, argv)
-	for _, entry := range env {
-		if tmp, ok := strings.CutPrefix(entry, "TMPDIR="); ok {
-			env = append(env, "GOMODCACHE="+filepath.Join(tmp, "go-mod"), "npm_config_cache="+filepath.Join(tmp, "npm"), "PIP_CACHE_DIR="+filepath.Join(tmp, "pip"))
-			break
-		}
-	}
 
 	cmd := newCommand(ctx, boxed, wt, env)
 	cmd.Stdin = strings.NewReader("")

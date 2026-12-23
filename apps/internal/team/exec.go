@@ -1095,6 +1095,14 @@ func (t *team) verifyCandidate(wt, cand string) error {
 // candidate. The expected old value — captured at startup, "" when absent —
 // is always passed, so an unexpected concurrent change is never overwritten.
 func (t *team) publish(ctx context.Context, base, cand string, rec protocol.Review) (protocol.Result, error) {
+	return t.publishWithWorkers(ctx, base, cand, rec, t.workerEvidence(cand))
+}
+
+// publishWithWorkers is publish carrying the exact verified Worker evidence
+// lines the approving round bound. A recovered approval reuses its fixed
+// Worker evidence lines; a fresh review derives them from the current
+// adopted results.
+func (t *team) publishWithWorkers(ctx context.Context, base, cand string, rec protocol.Review, workers []string) (protocol.Result, error) {
 	name := t.branch
 	argv := []string{"git", "-C", t.repo, "update-ref", "refs/heads/" + name, cand, t.oldRef}
 	if _, err := runCmd(ctx, argv, t.dir, ""); err != nil {
@@ -1122,7 +1130,7 @@ func (t *team) publish(ctx context.Context, base, cand string, rec protocol.Revi
 		IssueTitle: t.job.Issue.Title, IssueBody: t.job.Issue.Body,
 		Review: rec,
 	}
-	ev := t.workerEvidence(cand)
+	ev := append([]string(nil), workers...)
 	ev = append(ev, "reviewer: "+rec.Message, "candidate "+cand, "changed files: "+strings.Join(files, ", "))
 	if len(t.job.Project.Checks) == 0 {
 		ev = append(ev, "checks: none configured")

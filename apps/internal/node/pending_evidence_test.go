@@ -163,6 +163,57 @@ func TestPendingEvidenceFillsThenReportsOnlyMissing(t *testing.T) {
 	}
 }
 
+// Under a sustained outage the snapshot must make one best-effort fill
+// attempt and return: the caller's context is what records the approval
+// carrying this checklist, so a blocking retry loop would consume its
+// deadline before the write is ever sent. The unconfirmed original stays
+// durably pending for the normal drain.
+func TestPendingEvidenceOutageAttemptsOnceAndKeepsContext(t *testing.T) {
+	var mu sync.Mutex
+	puts, events := 0, 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/exec/artifact", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		puts++
+		mu.Unlock()
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	})
+	mux.HandleFunc("/api/v1/exec/event", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		events++
+		mu.Unlock()
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	dir := t.TempDir()
+	c := NewClient(srv.URL, "tok", testClaimKey, dir)
+	ev, digest := spoolPendingOriginal(t, dir, "original under a sustained outage")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	items, err := c.PendingEvidence(ctx)
+	if err != nil {
+		t.Fatalf("pending evidence under sustained outage: %v", err)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("snapshot consumed the caller's context: %v", ctx.Err())
+	}
+	if len(items) != 1 || items[0].Kind != p.OriginalKind || items[0].Digest != digest ||
+		items[0].Event != p.ArchiveEventID(testClaimKey, ev.ID) {
+		t.Fatalf("snapshot under sustained outage: %+v", items)
+	}
+	if left := pendingArtifacts(t, dir); len(left) != 1 {
+		t.Fatalf("spool retired an unconfirmed original: %v", left)
+	}
+	mu.Lock()
+	gotPuts, gotEvents := puts, events
+	mu.Unlock()
+	if gotPuts != 1 || gotEvents != 0 {
+		t.Fatalf("outage fill requests: artifact PUT %d, archive event %d; want 1 and 0", gotPuts, gotEvents)
+	}
+}
+
 func TestPendingEvidenceRepeatedSnapshotIsStable(t *testing.T) {
 	e := newEvidenceServer(t)
 	dir := t.TempDir()
