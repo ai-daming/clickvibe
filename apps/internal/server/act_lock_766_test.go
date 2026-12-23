@@ -64,17 +64,7 @@ func (h *gatingHost) Get(ctx context.Context, id string) (p.Issue, error) {
 	if ch != nil {
 		<-ch
 	}
-	// The wrapped fixture reads the same issue slice that Close updates.
-	// Acquire the lock after the gate so a parked Get leaves other calls free.
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	return h.Host.Get(ctx, id)
-}
-
-func (h *gatingHost) Close(ctx context.Context, id string) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.Host.Close(ctx, id)
 }
 
 // Publish and Lookup keep a per-branch PR snapshot: the inner fixture holds
