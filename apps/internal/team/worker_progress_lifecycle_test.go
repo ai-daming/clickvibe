@@ -172,6 +172,29 @@ func (f *progressLifecycle) waitBackground() {
 	}
 }
 
+// waitWorkerIdle waits until the resumed pure-reply round fully finished:
+// the worker_answer event is recorded and the member released its slot.
+func (f *progressLifecycle) waitWorkerIdle(m *member) {
+	f.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		answered := false
+		for _, e := range eventsOfKind(f.t, f.sink.memSink, "worker_answer") {
+			if e.Agent == m.id && e.To == "lead" {
+				answered = true
+			}
+		}
+		f.tm.mu.Lock()
+		idle := answered && !f.tm.busy[m.id] && !m.running
+		f.tm.mu.Unlock()
+		if idle {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	f.t.Fatal("pure reply round did not finish")
+}
+
 func waitPath(t *testing.T, path string) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
@@ -847,9 +870,29 @@ func TestWorkerProgressNewCommitDuringInFlightUpload(t *testing.T) {
 	progressWaitNoMoreSaves(t, f.sink, count)
 }
 
+func waitProgressSavesStable(t *testing.T, sink *progressSink) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	stable := 0
+	last := -1
+	for time.Now().Before(deadline) {
+		if n := len(sink.savesSnapshot()); n == last {
+			stable++
+		} else {
+			stable, last = 0, n
+		}
+		if stable >= 20 { // 400ms without a new save
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // TestWorkerProgressPureReplyKeepsValidHandback: a pure reply on a resumed
-// round must not create a new assign or pending Worker source; the original
-// valid handback stays in the snapshot and remains integrable.
+// round starts as a normal assign for that round, and the worker's answer
+// message matches it; the original valid handback stays the snapshot's only
+// Worker item, with no new snapshot item for the reply round, and remains
+// integrable.
 func TestWorkerProgressPureReplyKeepsValidHandback(t *testing.T) {
 	f := newProgressLifecycle(t)
 	ctx := t.Context()
@@ -871,30 +914,70 @@ func TestWorkerProgressPureReplyKeepsValidHandback(t *testing.T) {
 	})
 	assertProgressMeta(t, saves[len(saves)-1], f.base, f.base, "", f.digest, []p.ProgressWorker{first})
 	beforeSaves := len(saves)
-	beforeAssigns := len(eventsOfKind(t, f.sink.memSink, "assign"))
 
 	if resumed, err := f.tm.deliver(ctx, "lead", "w", "please answer status"); err != nil || !resumed {
 		t.Fatalf("deliver pure reply: resumed=%v err=%v", resumed, err)
 	}
-	f.waitBackground()
+	f.waitWorkerIdle(m)
 
+	// The reply round starts as a normal assign: exactly one for delegation 2.
+	var assigns []p.Event
+	for _, e := range eventsOfKind(t, f.sink.memSink, "assign") {
+		if e.To == "w" && e.Delegation == 2 {
+			assigns = append(assigns, e)
+		}
+	}
+	if len(assigns) != 1 {
+		t.Fatalf("reply round assign for w delegation 2: want exactly one, got %d: %+v", len(assigns), assigns)
+	}
+	if assigns[0].Agent != "lead" || assigns[0].Role != "lead" {
+		t.Fatalf("reply round assign %+v is not a Lead assignment", assigns[0])
+	}
+	if assigns[0].WorkerSource != nil {
+		t.Fatalf("current-session reply assign %+v must not carry a recovered WorkerSource", assigns[0])
+	}
+	if !strings.Contains(assigns[0].Text, "please answer status") {
+		t.Fatalf("reply assign text %q lost task %q", assigns[0].Text, "please answer status")
+	}
+	// The worker's answer is one structured worker_answer event for that
+	// round, alongside the delivered message text.
+	var answers []p.Event
+	for _, e := range eventsOfKind(t, f.sink.memSink, "worker_answer") {
+		if e.Agent == "w" && e.To == "lead" {
+			answers = append(answers, e)
+		}
+	}
+	if len(answers) != 1 {
+		t.Fatalf("worker_answer for the reply round: want exactly one, got %d: %+v", len(answers), answers)
+	}
+	if answers[0].Role != "worker" || answers[0].Delegation != 2 {
+		t.Fatalf("worker_answer %+v does not match the reply round", answers[0])
+	}
 	if !slices.ContainsFunc(progressEventTexts(t, f.sink), func(txt string) bool {
 		return strings.HasPrefix(txt, "message: ") && strings.Contains(txt, "status reply")
 	}) {
 		t.Fatalf("worker pure reply message was not delivered:\n%s", strings.Join(progressEventTexts(t, f.sink), "\n"))
-	}
-	if got := len(eventsOfKind(t, f.sink.memSink, "assign")); got != beforeAssigns {
-		t.Fatalf("pure reply created an assign event: before %d, after %d: %+v", beforeAssigns, got, eventsOfKind(t, f.sink.memSink, "assign"))
 	}
 	for _, e := range eventsOfKind(t, f.sink.memSink, "done") {
 		if e.Agent == "w" && e.Delegation >= 2 {
 			t.Fatalf("pure reply recorded a new done handback: %+v", e)
 		}
 	}
-	progressWaitNoMoreSaves(t, f.sink, beforeSaves)
+	// The reply must not add a snapshot item: every save after the round —
+	// and the final snapshot — still carries exactly the original handback.
+	waitProgressSavesStable(t, f.sink)
 	saves = f.sink.savesSnapshot()
-	if !workersEqual(saves[len(saves)-1].meta.Workers, []p.ProgressWorker{first}) {
-		t.Fatalf("pure reply changed the Worker snapshot: %+v", saves[len(saves)-1].meta)
+	if len(saves) == 0 || len(saves) < beforeSaves {
+		t.Fatalf("progress saves lost: before %d, after %d", beforeSaves, len(saves))
+	}
+	for _, s := range saves[beforeSaves:] {
+		if !workersEqual(s.meta.Workers, []p.ProgressWorker{first}) {
+			t.Fatalf("pure reply changed the Worker snapshot: %+v", s.meta)
+		}
+	}
+	last := saves[len(saves)-1]
+	if !workersEqual(last.meta.Workers, []p.ProgressWorker{first}) {
+		t.Fatalf("final snapshot lost the original handback: %+v", last.meta)
 	}
 
 	// The original handback is still integrable after the pure reply.
