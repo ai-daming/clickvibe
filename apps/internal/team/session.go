@@ -180,6 +180,11 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 			s.prog.touch()
 		})
 	}()
+	// The CLI process has exited: the tick snapshot's current-model
+	// observation ends here, before archiveOutputs, logModel or the launch
+	// record — a failure or skip in any of those can never leave a residual
+	// model in flight (#832).
+	s.team.endLaunchObservation(span)
 	if explicitTee != nil {
 		// Explicit --output-format stream-json keeps its pre-existing raw
 		// successful output; the observer only feeds failure classification.
