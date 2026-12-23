@@ -118,6 +118,16 @@ describe('board poster content', () => {
     expect(posterExcerpt(mail, [mail.indexOf('abc'), mail.length])).toBe('…。')
   })
 
+  it('redacts dot-relative and Han two-segment paths in whole posts and selections', () => {
+    for (const leak of ['../机密', './配置', '.ssh/密钥', '目录\\机密', '目录/机密']) {
+      expect(posterExcerpt('配置在 ' + leak + ' 里。')).toBe('配置在 … 里。')
+      expect(posterExcerpt('配置在 ' + leak + ' 里。', [4, 4 + leak.length])).toBe('')
+    }
+    expect(posterExcerpt('方案二选一：开/关、是/否、真/假。')).toBe('方案二选一：开/关、是/否、真/假。')
+    expect(posterExcerpt('上线时间 2024/05/06 定了，勿迟到。')).toBe('上线时间 2024/05/06 定了，勿迟到。')
+    expect(posterExcerpt('参考/abc@example.com', [0, 7])).toBe('参考/…')
+  })
+
   it('redacts bare IPv6 addresses while keeping ordinary times and dates', () => {
     expect(posterExcerpt('连接 2001:db8::1 成功。')).toBe('连接 … 成功。')
     expect(posterExcerpt('地址 fe80::1ff:fe23:4567:890a 和 ::1。')).toBe('地址 … 和 …。')
