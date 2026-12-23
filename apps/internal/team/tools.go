@@ -130,6 +130,7 @@ type toolSession struct {
 	cand          string           // the reviewer candidate this session judges
 	reply         bool
 	reviewReply   bool
+	idleBoard     bool
 	mb            *sessionMailbox // ordered claim window over the member's inbox (#735)
 	initial       []msg           // batches this session's model actually saw; received-logged at CLI start
 	mu            sync.Mutex
@@ -204,12 +205,7 @@ func (t *team) emitEvidence(m *member, rec EvidenceRecord) {
 	t.mu.Lock()
 	seq := rec.Ident.Seq
 	if seq == 0 {
-		if t.evdSeq == nil {
-			t.evdSeq = map[string]int{}
-		}
-		key := rec.Ident.Kind + "\x00" + m.id
-		t.evdSeq[key]++
-		seq = t.evdSeq[key]
+		seq = t.nextEvidenceSeqLocked(rec.Ident.Kind, m.id)
 	}
 	if rec.Ident.Member == "" || rec.Ident.Deleg < 0 {
 		rec.Ident.Member, rec.Ident.Deleg = m.id, m.deleg
@@ -239,6 +235,10 @@ func (t *team) emitEvidence(m *member, rec EvidenceRecord) {
 func (t *team) nextEvidenceSeq(kind, member string) int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return t.nextEvidenceSeqLocked(kind, member)
+}
+
+func (t *team) nextEvidenceSeqLocked(kind, member string) int {
 	if t.evdSeq == nil {
 		t.evdSeq = map[string]int{}
 	}
@@ -396,14 +396,14 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 		// and the replay contract stays decidable without reading bodies.
 		call.ID = t.newEventID()
 	}
-	if err := t.logEvent(s.ctx, call); err != nil {
+	if err := t.logEvent(s.logContext(), call); err != nil {
 		return modeltools.Reply("", err)
 	}
 	started := time.Now()
 	text, err := s.invoke(name, args)
 	if err == nil && name == "cv_assign" {
 		s.next.assignID = call.ID
-		text = fmt.Sprintf("Request %s recorded, not dispatched yet. Finish this turn for the team to process it.", call.ID)
+		text = fmt.Sprintf("Request %s recorded, not dispatched yet. Dispatch starts when this turn returns.", call.ID)
 	}
 	reply := modeltools.Reply(text, err)
 	s.receipts[id] = receipt{key, reply}
@@ -446,7 +446,7 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 	if err != nil {
 		kind2 = "tool_error"
 	}
-	t.logf(s.ctx, m.id, m.role, kind2, name, reply.Content[0]["text"])
+	t.logf(s.logContext(), m.id, m.role, kind2, name, reply.Content[0]["text"])
 	history := reply.Content[0]["text"]
 	if err == nil && !s.reply && m.role == "worker" {
 		// The active delegation already carries the message bodies across
@@ -462,12 +462,23 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 	if err == nil {
 		s.used = true
 	}
+	// #803: a tool returned — success or failure alike — and the member may
+	// have committed in its own checkout. Observe the executing worker's
+	// clone once per return after the evidence record closed; discussion and
+	// verification reply rounds never sync. The observation is synchronous
+	// only through the enqueue point, never waits for the upload, stays
+	// fail-open, and never changes this result. Receipt replays return above
+	// without observing twice.
+	s.observeWorkerToolReturn()
 	return reply
 }
 
 func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) {
-	if s.next.Action != "" {
-		return "", fmt.Errorf("handoff already recorded, finish this turn")
+	// The board is independent of the pending operation. Keep the input
+	// seal intact so a later assignment still belongs to the next round.
+	board := slices.Contains(boardTools, name)
+	if s.next.Action != "" && !board {
+		return "", fmt.Errorf("handoff already recorded")
 	}
 	var def *modeltools.Definition
 	for i := range s.defs {
@@ -508,7 +519,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			}
 		}
 	}
-	if name == "cv_board_read" || name == "cv_board_post" {
+	if board {
 		return s.invokeBoard(name, args)
 	}
 	if name == "cv_exec" {
@@ -691,7 +702,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		if err := t.sink.Comment(s.ctx, protocol.Comment{RequestID: rand.Text(), Role: m.role, Text: op.Message}); err != nil {
 			return "", fmt.Errorf("post comment: %s", protocol.Diagnostic(err.Error()))
 		}
-		t.logf(s.ctx, m.id, m.role, "comment", "", op.Message)
+		t.logf(s.logContext(), m.id, m.role, "comment", "", op.Message)
 		return "Comment sent to the human.", nil
 	case "approve", "changes", "wait":
 		if m.role == "reviewer" {
@@ -721,7 +732,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			}
 			s.sealInput()
 			s.next = op
-			return fmt.Sprintf("Formal review round %d recorded (%s). Finish this turn.", op.recorded.Round, op.Action), nil
+			return fmt.Sprintf("Formal review round %d recorded (%s).", op.recorded.Round, op.Action), nil
 		}
 	case "reset":
 		if m.role == "lead" {
@@ -740,7 +751,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			}
 			s.sealInput()
 			s.next = op
-			return fmt.Sprintf("Design reset round %d recorded. Finish this turn.", op.recorded.Round), nil
+			return fmt.Sprintf("Design reset round %d recorded.", op.recorded.Round), nil
 		}
 	case "review":
 		for i := range op.Reviewers {
@@ -770,7 +781,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			Bodies: map[string]string{"bodies/handoff.json": body}})
 	}
 	s.next = op
-	return "Handoff received. Finish this turn. The team will process it on return.", nil
+	return "Handoff received. The team will process it on return.", nil
 }
 
 func (t *team) roster() string {

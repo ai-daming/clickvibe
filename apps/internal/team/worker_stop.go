@@ -19,6 +19,13 @@ func (t *team) stopWorker(ctx context.Context, out operation) {
 	member := t.members[out.To]
 	var source *protocol.WorkerSource
 	var covered []*workResult
+	var removeSources []protocol.WorkerSource
+	var extraStops []protocol.WorkerSource
+	addRemove := func(s protocol.WorkerSource) {
+		if s.Valid() {
+			removeSources = append(removeSources, s)
+		}
+	}
 	if recovered != nil {
 		if !t.recoveredPendingLocked(recovered) {
 			status := t.recoveredStatusLocked(recovered)
@@ -31,6 +38,10 @@ func (t *team) stopWorker(ctx context.Context, out operation) {
 		source = &recovered.source
 		covered = t.coveredPredecessorsLocked(recovered)
 		recovered.withdrawn = true
+		addRemove(recovered.source)
+		for _, r := range covered {
+			addRemove(r.source)
+		}
 	}
 	d := 0
 	sceneWT := ""
@@ -41,8 +52,22 @@ func (t *team) stopWorker(ctx context.Context, out operation) {
 			covered = t.coveredPredecessorsLocked(member.recovered)
 			member.recovered.withdrawn = true
 			source = &member.recovered.source
+			addRemove(member.recovered.source)
+			for _, r := range covered {
+				addRemove(r.source)
+			}
 			member.recovered = nil
 		}
+		if d > 0 {
+			addRemove(protocol.WorkerSource{Session: t.session, Member: member.id, Delegation: d})
+		}
+		for _, s := range t.currentSessionWorkerSourcesLocked(member.id) {
+			addRemove(s)
+			if s.Delegation != d {
+				extraStops = append(extraStops, s)
+			}
+		}
+		member.sync = workerSyncState{}
 		sceneWT = member.wt
 		if member.running {
 			state = "running"
@@ -53,6 +78,7 @@ func (t *team) stopWorker(ctx context.Context, out operation) {
 			member.stop()
 			member.stop = nil
 		}
+		t.interruptBoardLocked(member.id)
 		member.stopped = true
 		// The live claim window closes with the member: a revived
 		// session binds its own, so a stopped session's late receipts
@@ -68,6 +94,7 @@ func (t *team) stopWorker(ctx context.Context, out operation) {
 	for _, r := range covered {
 		r.withdrawn = true
 	}
+	removed := t.removeProgressWorkersLocked(removeSources)
 	t.mu.Unlock()
 	if member != nil && member.role == "worker" {
 		// The withdrawal destroys the member's round and eventually its
@@ -103,5 +130,22 @@ func (t *team) stopWorker(ctx context.Context, out operation) {
 			return
 		}
 	}
-	_ = t.logEvent(ctx, protocol.Event{Agent: "lead", Role: "lead", Kind: "stop", To: out.To, Text: out.Summary, Delegation: d, WorkerSource: source})
+	// Earlier unintegrated delegations of the same live member are
+	// predecessors too; their stop evidence names each acting round so
+	// the cleared snapshot may remove their Worker entries.
+	for _, s := range extraStops {
+		s := s
+		if err := t.logEvent(ctx, protocol.Event{Agent: "lead", Role: "lead", Kind: "stop",
+			To: s.Member, Delegation: s.Delegation, Text: out.Summary}); err != nil {
+			return
+		}
+	}
+	if err := t.logEvent(ctx, protocol.Event{Agent: "lead", Role: "lead", Kind: "stop", To: out.To, Text: out.Summary, Delegation: d, WorkerSource: source}); err != nil {
+		return
+	}
+	// The confirmed stop evidence is durable before the cleared snapshot
+	// supersedes any pending/in-flight Worker head.
+	if removed && t.progressSaver != nil {
+		t.queueV2Progress(ctx)
+	}
 }

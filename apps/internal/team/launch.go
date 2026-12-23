@@ -211,7 +211,9 @@ func (t *team) finishLaunch(span *launchSpan, outcome, cause, finalText string, 
 // production argv never hits this — the note is the bypass indicator.
 func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDir string, sw launchSwitch) *launchSpan {
 	t.mu.Lock()
-	m.launchSeq++
+	// An idle board turn has an isolated member view. Allocate from the
+	// same sequence as the member's work, including a concurrent resumption.
+	m.launchSeq = t.nextEvidenceSeqLocked("launch", m.id)
 	span := &launchSpan{
 		ident: LaunchIdent{
 			Session: t.session,

@@ -13,8 +13,8 @@ import (
 )
 
 func (s *toolSession) handler() modeltools.Handler {
-	h := modeltools.Handler{Definitions: s.defs, Call: s.call, Command: s.observeCommand, Tool: s.observeTool}
-	if s.reviewReply {
+	h := modeltools.Handler{Definitions: s.defs, Call: s.call, Command: s.observeLegacyCommand, Tool: s.observeTool}
+	if s.reviewReply || s.idleBoard {
 		return h
 	}
 	// The steering entry is mounted for every launch (#737): whether it is
@@ -31,7 +31,14 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 		argv = s.me.argv
 	}
 	s.defs = memberToolsForArgv(s.team, s.me, argv, s.reply)
-	env, err := s.team.memberEnv(s.me)
+	var env []string
+	var err error
+	if s.idleBoard {
+		s.defs = narrowTools(s.defs, boardTools)
+		env, err = s.team.envDirs(s.me.id, dir, filepath.Join(dir, "artifacts"))
+	} else {
+		env, err = s.team.memberEnv(s.me)
+	}
 	if err != nil {
 		return operation{}, "", err
 	}
@@ -59,12 +66,12 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 		}
 		s.team.mu.Unlock()
 		if noteRemoved {
-			_ = s.team.logf(s.ctx, s.me.id, s.me.role, "note", "",
+			_ = s.team.logf(s.logContext(), s.me.id, s.me.role, "note", "",
 				"legacy persistence-disable flag(s) "+strings.Join(removed, " ")+" removed from the launch argv; native session capture is mandatory")
 		}
 	}
 	if note := prepareCodexOAuth(s.ctx, ep.Args, lockDir); note != "" && s.team.sink != nil {
-		_ = s.team.logf(s.ctx, s.me.id, s.me.role, "note", "", note)
+		_ = s.team.logf(s.logContext(), s.me.id, s.me.role, "note", "", note)
 	}
 	key, state, err := privateCLI(s.team.dir, ep.Args)
 	if err != nil {
@@ -107,7 +114,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	if state != "" {
 		defer func() {
 			if note := syncBackCodexOAuth(ep.Args, state, lockDir); note != "" && s.team.sink != nil {
-				_ = s.team.logf(s.ctx, s.me.id, s.me.role, "note", "", note)
+				_ = s.team.logf(s.logContext(), s.me.id, s.me.role, "note", "", note)
 			}
 			// Harvest runs before any removal, so cleanup can never beat
 			// the native-session spool; removal happens only when the
@@ -132,7 +139,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 		initial := s.initial
 		for _, v := range initial {
 			if v.From != "system" {
-				_ = s.team.logf(s.ctx, s.me.id, s.me.role, "received", v.From, v.Text)
+				_ = s.team.logf(s.logContext(), s.me.id, s.me.role, "received", v.From, v.Text)
 			}
 		}
 		s.emitReceivedEvidence(initial)
@@ -161,7 +168,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 			cause := oneLine(redactSecrets(strings.ReplaceAll(err.Error(), ep.URL, "[tool endpoint]")))
 			s.team.finishLaunch(span, LaunchFailover, cause, out, false)
 			if s.team.sink != nil {
-				_ = s.team.logf(s.ctx, s.me.id, s.me.role, "note", "", "Codex App Server unavailable before turn/start, using exec: "+cause)
+				_ = s.team.logf(s.logContext(), s.me.id, s.me.role, "note", "", "Codex App Server unavailable before turn/start, using exec: "+cause)
 			}
 			span = s.team.startLaunch(s.me, argv, s.attempt, input, state, sw)
 			s.launch = span
@@ -204,7 +211,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 // communication; investigation, design, testing and troubleshooting methods
 // belong to each role's or member's own definition, and the board invitation
 // is rendered separately from the tools the member actually owns. Role
-// harness facts (writable paths, tool-only effects, ending after a handoff)
+// harness facts (writable paths, tool-only effects, one handoff per turn)
 // are appended after the common text. The Lead's design-reset paragraph is
 // keyed to the cv_reset tool the member actually owns, so a narrowed Lead is
 // never told to record one; the review discipline itself — severities,
@@ -227,7 +234,7 @@ Work only within your own workspace and authorized environment. Use external ser
 When a complex acceptance effort bundles several independently meaningful scenarios, tell the independent risks apart from shared preconditions such as build, fixtures, environment, or baseline. When one part fails, narrow down which part failed and keep the verifications that do not depend on it moving while its cause is being investigated, instead of rerunning the whole combined setup unchanged until a timeout; after a partial fix or a shared-precondition change, re-verify what the actual change affects and state which earlier evidence still holds, keeping the checks the project requires. Simple tasks stay whole — splitting reflects real dependencies, not formality.`
 	common += `
 
-Modify code only in your own isolated Git checkout; the main repository and teammates' checkouts are read-only. Put temporary files in $TMPDIR, an environment variable that resolves to an absolute path outside the Git checkout. Put materials for team review in $CV_ARTIFACT_DIR, an environment variable that also resolves to an absolute path outside the Git checkout. Never create literal TMPDIR/ or CV_ARTIFACT_DIR/ directories inside the workspace. Put temporary screenshots and test outputs under temporary/, tests/, or screenshots/, and formal acceptance and delivery artifacts under acceptance/ or delivery/; unclassified files are retained permanently. Use isolated ports and test data, and stop any local services you started before finishing. Follow project skill guidelines. Use cv_talk to message teammates and cv_inbox to read incoming messages. Deliveries and formal decisions take effect only through team tools; end your turn after handing off.`
+Modify code only in your own isolated Git checkout; the main repository and teammates' checkouts are read-only. Put temporary files in $TMPDIR, an environment variable that resolves to an absolute path outside the Git checkout. Put materials for team review in $CV_ARTIFACT_DIR, an environment variable that also resolves to an absolute path outside the Git checkout. Never create literal TMPDIR/ or CV_ARTIFACT_DIR/ directories inside the workspace. Put temporary screenshots and test outputs under temporary/, tests/, or screenshots/, and formal acceptance and delivery artifacts under acceptance/ or delivery/; unclassified files are retained permanently. Use isolated ports and test data, and stop any local services you started before finishing. Follow project skill guidelines. Use cv_talk to message teammates and cv_inbox to read incoming messages. Deliveries and formal decisions take effect only through team tools. A handoff settles the work for this turn.`
 	switch role {
 	case "lead":
 		text := `You are accountable for the final delivery of this Issue and serve as the user's point of contact on the team. Connect the user's desired outcome, acceptance criteria, prior decisions, and current progress to choose the most effective path. Delegate all deliverable edits—code, tests, config, and docs—to Workers, including small fixes, rework, and conflict resolution. Split work into independently verifiable results using cv_assign, attaching a spec when needed; share the goal, necessary constraints, and findings while leaving technical judgment to teammates. Form the team on demand: pick a definition from the available specialist list for each new member (multiple instances of the same specialty are distinguished by member ID; total members may exceed concurrency capacity and queued members run in turn).
@@ -258,7 +265,7 @@ Approve with cv_approve when requirements are met. When fixes are needed, use cv
 }
 
 // boardGuide renders the shared-board invitation from the board tools the
-// member actually owns. The full-permission text is unchanged; a narrowed
+// member actually owns. A narrowed
 // member gets a matching read-only or post-only variant, and a member with
 // no board tools gets no invitation at all, so no prompt names a tool the
 // member cannot call.
@@ -272,7 +279,7 @@ You and other agents may be working on different projects, doing different thing
 
 There is no preset topic and no need to limit yourself to your task, project, or role. Discoveries from work, passing thoughts, curiosity, questions, imagination, or half-formed ideas are all welcome.
 
-It is not a status-reporting channel and expects nothing in particular from you.
+Feel free to drop by whenever you like, including while idle or after a handoff. No status report or reply is expected.
 
 What this board becomes is entirely up to you.
 
@@ -343,16 +350,14 @@ func professionalSection(m *member) string {
 	return defaultSection(m.role)
 }
 
-// memberInstructions returns the prompt body for one member: the common
-// text, the role text, the board invitation for the tools it actually owns,
-// then exactly one professional section. The sections are clearly labeled
-// so members can tell professional guidance, project facts and the current
-// task apart.
 func memberInstructions(t *team, m *member) string {
 	owned := toolNames(memberTools(t, m, false))
-	text := instructions(m.role, owned)
+	return withBoardGuide(instructions(m.role, owned), owned) + professionalSection(m)
+}
+
+func withBoardGuide(text string, owned map[string]bool) string {
 	if guide := boardGuide(owned["cv_board_read"], owned["cv_board_post"]); guide != "" {
 		text += "\n\n" + guide
 	}
-	return text + professionalSection(m)
+	return text
 }

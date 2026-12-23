@@ -15,6 +15,8 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
+var boardTools = []string{"cv_board_read", "cv_board_post"}
+
 // boardArgs are the model-facing arguments of the board tools. The read
 // filter is embedded so both tools share one decoder; Limit is preset to
 // the documented default before decoding. Identity is never accepted from
@@ -89,10 +91,12 @@ func (s *toolSession) invokeBoard(name string, args json.RawMessage) (string, er
 		Text: text, Query: query, Filter: filter, Quotes: req.Quotes,
 	})
 	if err != nil {
-		s.team.note(s.me.id, "board "+action+" failed: "+protocol.Diagnostic(err.Error())+". Continue without the board.")
+		if !s.idleBoard {
+			s.team.note(s.me.id, "board "+action+" failed: "+protocol.Diagnostic(err.Error())+". Continue without the board.")
+		}
 		return "", err
 	}
-	s.team.logf(s.ctx, s.me.id, s.me.role, "board", "", oneLine(action+" "+text+query))
+	s.team.logf(s.logContext(), s.me.id, s.me.role, "board", "", oneLine(action+" "+text+query))
 	if !read {
 		if len(posts) == 0 || posts[0].ID == "" {
 			return "", fmt.Errorf("board post returned no id")

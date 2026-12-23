@@ -1144,6 +1144,26 @@ func (s *toolSession) observeCommand(command, stage, output string) bool {
 	return s.observeCommandSnap(command, stage, output, nil)
 }
 
+// observeLegacyCommand is the modeltools.Handler Command callback for the
+// legacy command notification channel. A wrapper CLI can report a shell
+// command directly instead of through native tool reports, so a completed
+// or failed return is also a Worker tool return: capture the end checkout
+// once and observe the worker's own commit with that same snapshot. The
+// internal cv_exec display calls use observeCommand and are observed once at
+// the tool handler's return, so one return never observes twice.
+func (s *toolSession) observeLegacyCommand(command, stage, output string) bool {
+	var snap *nativeCheckoutSnapshot
+	if (stage == "completed" || stage == "failed") && !s.reply && s.me.role == "worker" {
+		taken := nativeCheckoutObservation(s.ctx, s.me.wt)
+		snap = &taken
+	}
+	pending := s.observeCommandSnap(command, stage, output, snap)
+	if snap != nil {
+		s.observeWorkerToolReturn(snap)
+	}
+	return pending
+}
+
 // observeCommandSnap is observeCommand with an already-taken checkout
 // snapshot: the native tool path needs the same snapshot for its evidence
 // record, so it is taken once and shared instead of running git twice.
@@ -1192,6 +1212,6 @@ func (s *toolSession) observeCommandSnap(command, stage, output string, snap *na
 	}
 	pending := len(t.inbox[m.id]) > 0
 	t.mu.Unlock()
-	_ = t.logMemberEvent(s.ctx, m, protocol.Event{Kind: "command", Text: line})
+	_ = t.logMemberEvent(s.logContext(), m, protocol.Event{Kind: "command", Text: line})
 	return pending
 }
