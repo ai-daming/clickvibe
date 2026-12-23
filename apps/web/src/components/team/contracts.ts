@@ -24,8 +24,6 @@
 //   Absence is unknown, never stopped, zero or unexecuted.
 
 import type {
-  CollabAction,
-  CollabMessage,
   FirstStart,
   LatestModel,
   LogGapView,
@@ -36,6 +34,10 @@ import type {
 } from '../../api/types'
 import type { OpsLocateTarget } from '../ops/contracts'
 import type { UsageDetailView } from '../ops/usageContract'
+import type {
+  ReplayConversationMessage,
+  ReplayMemberAction,
+} from '../replay/contracts'
 
 // Wire vocabularies mirrored from protocol/runtime_facts.go (#832).
 export const START_TEAM = 'team-start'
@@ -87,10 +89,10 @@ export interface TeamMemberSummary extends TeamMemberKey {
   /** Deduplicated reported usage for this member; absent is not a zero row. */
   usage?: UsageSummary
   /** This member's own recent actions, newest first (server caps at 3). */
-  actions?: CollabAction[]
+  actions?: ReplayMemberAction[]
   /** Viewable messages involving this member, newest first; body is read
    * through /api/logs/event, never carried here. */
-  conversation?: CollabMessage[]
+  conversation?: ReplayConversationMessage[]
 }
 
 /** One run's team group. The current run is kept separate from reclaimed /

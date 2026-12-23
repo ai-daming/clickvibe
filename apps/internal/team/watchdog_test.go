@@ -165,7 +165,9 @@ func TestSessionRecordRoundTrip(t *testing.T) {
 // stable across reads, which is what lets the sweep tell a stray session
 // from a reused pid.
 func TestProcessStartMatchesSameProcess(t *testing.T) {
-	t.Parallel()
+	if !useProcessStartFixtureIfDenied(t) {
+		t.Parallel()
+	}
 	cmd := startTestSleeper(t)
 	defer func() {
 		_ = cmd.Process.Kill()

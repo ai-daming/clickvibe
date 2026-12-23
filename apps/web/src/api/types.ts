@@ -2,6 +2,7 @@
 // are optional-friendly: older servers may omit derived fields and the UI
 // must still render from what exists.
 
+import type { ReplayConversationMessage, ReplayMemberAction } from '../components/replay/contracts'
 import type { UsageDetailView, UsageRowView } from '../components/ops/usageContract'
 
 export interface Issue {
@@ -305,29 +306,6 @@ export interface CollabDelegation {
   commands?: number
 }
 
-// One member's own recent action (#831). ID is the archived event locator;
-// text is empty when no displayable summary was recorded (command output and
-// private message bodies never enter it).
-export interface CollabAction {
-  id?: string
-  time: string
-  kind: string
-  text?: string
-  to?: string
-  round?: number
-}
-
-// One viewable message's display facts (#831). The body stays in the archive
-// and is read through /api/logs/event; empty ID/time or missing marks facts
-// that cannot be located, shown or read.
-export interface CollabMessage {
-  id?: string
-  time?: string
-  from: string
-  to: string
-  missing?: boolean
-}
-
 export interface CollabAdoption {
   round?: number
   candidate?: string
@@ -362,9 +340,9 @@ export interface CollabMember {
   artifacts?: CollabArtifact[]
   messages?: CollabLink[]
   // Own recent meaningful actions, newest first, server caps at 3 (#831).
-  actions?: CollabAction[]
+  actions?: ReplayMemberAction[]
   // Viewable messages involving this member, newest first (#831).
-  conversation?: CollabMessage[]
+  conversation?: ReplayConversationMessage[]
   reviews?: number[]
 }
 

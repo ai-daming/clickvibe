@@ -2,19 +2,11 @@
 // the Server projection's own field name; optional fields stay optional so
 // an older Server omits them rather than inventing zeros.
 import type {
-  CollabAction,
-  CollabMessage,
   PR,
   ProgressSummary,
   RuntimeReport,
   TeamSnapshotView,
 } from '../../api/types'
-
-/** One member's own recent action (#831), mirroring collabAction. */
-export type ReplayAction = CollabAction
-
-/** One viewable message locator (#831), mirroring collabMessage. */
-export type ReplayMessage = CollabMessage
 
 export interface ReplayFinding {
   id?: string
@@ -124,6 +116,23 @@ export interface ReplayMessageLink {
   received?: number
 }
 
+export interface ReplayConversationMessage {
+  id?: string
+  time?: string
+  from: string
+  to?: string
+  missing?: boolean
+}
+
+export interface ReplayMemberAction {
+  id?: string
+  time: string
+  kind: string
+  text?: string
+  to?: string
+  round?: number
+}
+
 export interface ReplayMember {
   id: string
   session?: string
@@ -136,8 +145,8 @@ export interface ReplayMember {
   adoptions?: ReplayAdoption[]
   artifacts?: ReplayArtifact[]
   messages?: ReplayMessageLink[]
-  actions?: ReplayAction[]
-  conversation?: ReplayMessage[]
+  conversation?: ReplayConversationMessage[]
+  actions?: ReplayMemberAction[]
   reviews?: number[]
 }
 
