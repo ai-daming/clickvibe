@@ -6,9 +6,10 @@ export type Passage = readonly [number, number]
 // Issue references may carry a repo prefix (repo#123). Paths are matched as complete
 // runs of segments, including absolute (/etc/hosts, /123/secret/file.txt,
 // /.config/secret), relative (src/index.ts, ../data/secret.txt, 123/private/a.txt),
-// Windows (D:\数据\档案\名单.txt) and digit-bearing paths, then ordinary dates and
-// two-option prose (开/关, 是/否) are left readable. Bare IPv6 addresses are covered
-// without swallowing ordinary times (12:30, 12:30:45).
+// Windows (D:\数据\档案\名单.txt) and digit-bearing paths, then ordinary dates,
+// Han prose pairs (开/关, 参考/abc) and numeric pairs are left readable; Latin
+// two-segment runs (src/Makefile, .ssh/id_rsa) are still redacted. Bare IPv6
+// addresses are covered without swallowing ordinary times (12:30, 12:30:45).
 const h = String.raw`[0-9a-f]{1,4}`
 const ipv4 = String.raw`(?:\d{1,3}\.){3}\d{1,3}`
 const ipv6 = [
@@ -26,7 +27,7 @@ const address = new RegExp(
     String.raw`(?:[a-z][\w+.-]*://|mailto:|cv-artifact:|www\.)${tail}+`,
     String.raw`(?:[\w.+-]+@)?(?:[\w-]+\.)+[a-z]{2,63}\b(?::\d+)?(?:[/?#]${tail}*)?`,
     String.raw`\[(?:${ipv6})(?:%[0-9a-z_.-]+)?\](?::\d+)?(?:/${tail}*)?`,
-    String.raw`(?:localhost|${ipv4})(?::\d+)?(?:/${tail}*)?`,
+    String.raw`(?:[\w.+-]+@)?(?:localhost|${ipv4})(?::\d+)?(?:/${tail}*)?`,
     String.raw`(?<![\w])(?:${ipv6})(?:%[0-9a-z_.-]+)?(?![\w:])(?:/${tail}*)?`,
     String.raw`(?:[\w.-]+(?:/[\w.-]+)*)?#\d+`,
   ].join('|'),
@@ -46,7 +47,10 @@ function isOrdinaryProse(text: string) {
         (year.length === 2 && month.length === 2 && day.length === 2)
       if (date) return true
     }
-    if (parts.length === 2 && !/\.[\p{L}\p{N}]+$/u.test(parts[1])) return true
+    if (parts.length === 2 && !/\.[\p{L}\p{N}]+$/u.test(parts[1])) {
+      if (/\p{Script=Han}/u.test(text)) return true
+      if (parts.every((part) => /^\d{1,4}$/.test(part))) return true
+    }
   }
   return false
 }
