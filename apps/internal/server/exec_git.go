@@ -323,7 +323,18 @@ func (x *candidateTransfer) stage(ctx context.Context, pr p.Project, j p.Job, he
 		}
 		return pr, nil
 	}
-	return x.stageHead(ctx, pr, head)
+	staged, err := x.stageHead(ctx, pr, head)
+	if err != nil {
+		return pr, err
+	}
+	// Ordinary delivery checks this in verify, after resolving the
+	// review baseline. Queue synthesis uses separate verification.
+	if j.Queue != nil {
+		if err := verifyNoProgressHistory(ctx, staged.Path, j.Base, head); err != nil {
+			return pr, err
+		}
+	}
+	return staged, nil
 }
 
 func (x *candidateTransfer) stageHead(ctx context.Context, pr p.Project, head string) (p.Project, error) {

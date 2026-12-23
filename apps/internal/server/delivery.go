@@ -122,6 +122,11 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		if e := verify(ctx, candidate, r.Head, r.Review.Base); e != nil {
 			return e
 		}
+		// The review baseline is supplied by the runner. Use the server's
+		// claimed target to bound the history checked for internal commits.
+		if e := verifyNoProgressHistory(ctx, candidate.Path, j.Base, r.Head); e != nil {
+			return e
+		}
 		if len(j.Project.Checks) > 0 && strings.TrimSpace(r.Evidence) == "" {
 			return errors.New("submission: missing required verification evidence")
 		}
