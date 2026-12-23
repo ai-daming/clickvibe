@@ -60,6 +60,12 @@ export function useBodyDecision({
       }
       const oldToken = previous.seenToken
       if (oldToken === currentProposalToken) return previous
+      // A late snapshot carrying a token already known to be old is not a
+      // newer proposal. Keep the latest token as the reference so returning
+      // to the latest proposal later does not mark it superseded forever.
+      if (currentProposalToken && previous.superseded.includes(currentProposalToken)) {
+        return previous
+      }
       const next = {
         ...previous,
         seenToken: currentProposalToken,
@@ -74,18 +80,6 @@ export function useBodyDecision({
       // A 409 already told the user this proposal was refused; once a fresh
       // proposal is shown it can be decided on its own identity.
       if (previous.conflicts.includes(oldToken)) return next
-      // A stale poll or late reread brought back a token already known to be
-      // old. Never present an acknowledgement path for an older version.
-      if (currentProposalToken && next.superseded.includes(currentProposalToken)) {
-        return {
-          ...next,
-          needsReview: null,
-          error: previous.conflicts.includes(currentProposalToken)
-            ? STALE_CONFLICT_MESSAGE
-            : STALE_MESSAGE,
-          notice: null,
-        }
-      }
       // A background poll replaced the proposal while the page stayed open.
       // Do not carry a decision to the replacement; show what is now open.
       return {
@@ -262,6 +256,10 @@ export function useBodyDecision({
   const waitingForReread = !!snapshot.pending && !snapshot.pending.refreshed
   const currentSuperseded = !!currentProposalToken && snapshot.superseded.includes(currentProposalToken)
   const currentConflict = !!currentProposalToken && snapshot.conflicts.includes(currentProposalToken)
+  // A late snapshot showing a token the store already knows to be old stays
+  // protected as stale, while the store keeps its latest proposal state so
+  // the real current proposal can still be reviewed and decided on return.
+  const staleSnapshot = currentSuperseded && snapshot.seenToken !== currentProposalToken && !snapshot.pending
   const acknowledge = snapshot.pending
     ? (snapshot.pending.refreshed ? 'ready' : 'waiting-read')
     : !currentSuperseded && snapshot.needsReview && snapshot.needsReview === currentProposalToken
@@ -278,11 +276,13 @@ export function useBodyDecision({
 
   return {
     busy: snapshot.busy || actionBusy,
-    error: snapshot.error,
+    error: staleSnapshot
+      ? currentConflict ? STALE_CONFLICT_MESSAGE : STALE_MESSAGE
+      : snapshot.error,
     // A success message names the proposal that was decided. Hide it once
     // the snapshot moves to a different proposal or clears it, so an old
     // adoption is never read as approval of a new undecided proposal.
-    notice: snapshot.settled && snapshot.settled === currentProposalToken ? snapshot.notice : null,
+    notice: !staleSnapshot && snapshot.settled && snapshot.settled === currentProposalToken ? snapshot.notice : null,
     settled: snapshot.settled,
     decideBlocked: blocked,
     acknowledge,
