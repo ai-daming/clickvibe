@@ -1,4 +1,4 @@
-import { render, screen, cleanup } from '@testing-library/react'
+import { act, render, screen, cleanup } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PostView } from '../../../api/types'
@@ -58,10 +58,15 @@ async function selectIn(root: Element, from: string, to: string) {
   range.setStart(start, start.nodeValue!.indexOf(from))
   range.setEnd(end, end.nodeValue!.indexOf(to) + to.length)
   const sel = window.getSelection()!
-  sel.removeAllRanges()
-  sel.addRange(range)
-  document.dispatchEvent(new Event('selectionchange'))
-  await new Promise((r) => setTimeout(r, 0))
+  // The synchronous dispatch and jsdom's async selectionchange handling
+  // both need to be inside act, or React logs an update-not-wrapped-in-act
+  // warning.
+  await act(async () => {
+    sel.removeAllRanges()
+    sel.addRange(range)
+    document.dispatchEvent(new Event('selectionchange'))
+    await new Promise((r) => setTimeout(r, 0))
+  })
 }
 
 beforeEach(() => {
@@ -124,8 +129,10 @@ describe('PostPoster entry (issue #653)', () => {
     range.setStart(start, 2)
     range.setEnd(start, 4)
     window.getSelection()!.addRange(range)
-    document.dispatchEvent(new Event('selectionchange'))
-    await new Promise((r) => setTimeout(r, 0))
+    await act(async () => {
+      document.dispatchEvent(new Event('selectionchange'))
+      await new Promise((r) => setTimeout(r, 0))
+    })
     await user.click(screen.getByTestId('poster-selection'))
     const passed = captured.props[0] as { body: string; selection: readonly [number, number] }
     expect(passed.body.slice(...passed.selection)).toBe('结论')
@@ -181,7 +188,10 @@ describe('PostPoster entry (issue #653)', () => {
     range.setStart(start, 0)
     range.setEnd(start, 1)
     window.getSelection()!.addRange(range)
-    document.dispatchEvent(new Event('selectionchange'))
+    await act(async () => {
+      document.dispatchEvent(new Event('selectionchange'))
+      await new Promise((r) => setTimeout(r, 0))
+    })
     expect(screen.queryByTestId('poster-selection')).toBeNull()
     expect(screen.getByTestId('poster-generate')).toHaveTextContent('生成海报')
 
