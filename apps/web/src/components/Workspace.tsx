@@ -329,7 +329,8 @@ function ProjectDesk({
         }
       } catch (err) {
         if (mine !== convGen.current) return
-        const message = err instanceof Error ? err.message : '读取会话失败'
+        const scope = `读取 ${current} 的会话失败`
+        const message = err instanceof Error ? `${scope}：${err.message}` : scope
         if (displayedIdRef.current === id) {
           // A refresh of the conversation the user is looking at failed:
           // keep the last snapshot and the composer (typed input never
@@ -479,26 +480,8 @@ function ProjectDesk({
         void refreshList()
         return
       }
-      selectedIdRef.current = turn.conversation_id
-      displayedIdRef.current = turn.conversation_id
-      setDeskNotice(null)
-      setDetailError(null)
-      setDiscussionReadError(null)
-      setConv({
-        id: turn.conversation_id,
-        kind: 'web',
-        project: current,
-        messages: [],
-        drafts: [],
-        confirms: {},
-        updated_at: new Date().toISOString(),
-      })
-      setSelectedId(turn.conversation_id)
-      setIssueTarget(null)
-      setDiscussionItem(null)
-      // The talk response is only a turn receipt; the authoritative
-      // snapshot (project, messages, draft) comes from reading the real
-      // conversation right after creation.
+      // A turn receipt identifies the conversation. The first snapshot
+      // determines which composer can be shown.
       void openConv(turn.conversation_id)
       void refreshList()
     },

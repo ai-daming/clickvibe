@@ -182,6 +182,56 @@ describe('Workspace discussion deadline', () => {
   })
 })
 
+it('opens a new discussion only after reading its snapshot and retries the read without resending', async () => {
+  const item = makeItem({ status: 'running' })
+  const conv = makeConv({ id: 'created', issue_id: item.issue.id })
+  const snapshotPath = '/api/conversations/created'
+  let finishFirstRead!: (response: Response) => void
+  const firstRead = new Promise<Response>((resolve) => { finishFirstRead = resolve })
+  const read = vi.fn()
+    .mockReturnValueOnce(firstRead)
+    .mockResolvedValueOnce(jsonResponse(conv))
+    .mockResolvedValueOnce(jsonResponse({}, 503))
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === '/api/projects') return jsonResponse(projectsResponse())
+    if (path === '/api/items?project=demo') return jsonResponse({ items: [item] })
+    if (path === '/api/conversations') return jsonResponse({ conversations: [conv] })
+    if (path === '/api/conversations/talk') return jsonResponse({ conversation_id: conv.id, reply: '已收到' })
+    if (path === snapshotPath) return read()
+    if (path === '/api/issues/discussion?project=demo&issue=42') return jsonResponse({ item, messages: [] })
+    return jsonResponse({})
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Workspace />)
+
+  fireEvent.change(await screen.findByLabelText('需求描述'), { target: { value: '首条需求' } })
+  fireEvent.click(screen.getByRole('button', { name: /开始讨论/ }))
+  await waitFor(() => expect(read).toHaveBeenCalledTimes(1))
+  expect(screen.queryByLabelText('需求讨论输入框')).not.toBeInTheDocument()
+  expect(screen.queryByLabelText('开发对话输入框')).not.toBeInTheDocument()
+  expect(screen.getByText('正在打开会话…')).toBeVisible()
+
+  await act(async () => finishFirstRead(jsonResponse({}, 503)))
+  expect(await screen.findByRole('alert')).toHaveTextContent('读取 demo 的会话失败：服务暂时不可用')
+  expect(screen.queryByLabelText('需求讨论输入框')).not.toBeInTheDocument()
+  expect(screen.queryByLabelText('开发对话输入框')).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: '重试读取' }))
+
+  const input = await screen.findByLabelText('开发对话输入框')
+  expect(screen.queryByLabelText('需求讨论输入框')).not.toBeInTheDocument()
+  fireEvent.change(input, { target: { value: '后续草稿' } })
+  const file = new File(['png'], 'follow-up.png', { type: 'image/png' })
+  fireEvent.paste(input, { clipboardData: { files: [file], items: [] } })
+  const recent = within(screen.getByRole('complementary', { name: '会话列表' }))
+  fireEvent.click(recent.getByRole('button', { name: /#42 登录页记住我/ }))
+  expect(await screen.findByRole('alert')).toHaveTextContent('服务暂时不可用')
+  expect(screen.getByLabelText('开发对话输入框')).toBe(input)
+  expect(input).toHaveValue('后续草稿')
+  expect(screen.getByText(/follow-up\.png/)).toBeInTheDocument()
+  expect(read).toHaveBeenCalledTimes(3)
+  expect(fetchMock.mock.calls.filter(([path]) => path === '/api/conversations/talk')).toHaveLength(1)
+})
+
 describe('Workspace issue details', () => {
   const item = makeItem({
     blocked_by: ['demo#41', 'beta#42'],
