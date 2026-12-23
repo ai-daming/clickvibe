@@ -9,6 +9,7 @@ import {
   Search,
   SquarePen,
   SquareTerminal,
+  HardDrive,
 } from 'lucide-react'
 import { apiGet } from '../api/client'
 import type { Item, ProjectsResponse, ProjectStatusView } from '../api/types'
@@ -23,6 +24,7 @@ export const pages = {
   queue: '合并队列',
   logs: '执行日志',
   usage: '模型用量',
+  storage: '存储占用',
 }
 export type ProjectPage = keyof typeof pages
 
@@ -131,6 +133,7 @@ export function ProjectNav({ page, activeSession, count, go, search, children }:
     queue: GitMerge,
     logs: SquareTerminal,
     usage: ChartNoAxesColumn,
+    storage: HardDrive,
   }
   const link = (key: ProjectPage) => {
     const Icon = icons[key]
@@ -162,6 +165,7 @@ export function ProjectNav({ page, activeSession, count, go, search, children }:
       <div className="cv-group">项目观察</div>
       {link('logs')}
       {link('usage')}
+      {link('storage')}
     </>
   )
 }
