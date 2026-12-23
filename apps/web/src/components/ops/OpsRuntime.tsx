@@ -1,7 +1,6 @@
 import { RefreshCw } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState, type ComponentType } from 'react'
 import { apiGet } from '../../api/client'
-import type { StatusResponse } from '../../api/types'
 import AuditPreservationSection from './AuditPreservationSection'
 import { RUNTIME_SUBVIEWS, type OpsViewProps, type RuntimeSubview, type RuntimeViewProps } from './contracts'
 import ProjectQueue from './ProjectQueue'
@@ -9,7 +8,7 @@ import RunnerTeamSection from './RunnerTeamSection'
 import RuntimeChannels from './RuntimeChannels'
 import RuntimeOverview from './RuntimeOverview'
 import RuntimeProjects, { QueueRows } from './RuntimeProjects'
-import { normalizeStatus } from './runtimeModel'
+import { normalizeStatus, type RuntimeStatus } from './runtimeModel'
 
 const STATUS_VIEWS: Record<RuntimeSubview['id'], ComponentType<RuntimeViewProps>> = {
   runtime: RuntimeOverview,
@@ -28,6 +27,12 @@ const STATUS_VIEWS: Record<RuntimeSubview['id'], ComponentType<RuntimeViewProps>
 // makes late responses from an earlier request or unmount inert.
 
 const REFRESH_MS = 10_000
+const STATUS_AREAS = {
+  'runner-team': ['runners', 'teams'],
+  'project-runtime': ['projects', 'teams'],
+  channels: ['channels'],
+  audit: ['audit'],
+} as const
 
 export default function OpsRuntime({
   lockedProject,
@@ -35,11 +40,12 @@ export default function OpsRuntime({
   project,
   onProjectChange,
   onOpenIssue,
+  onLocate,
   page = RUNTIME_SUBVIEWS[0],
 }: OpsViewProps & { page?: RuntimeSubview }) {
   const title = lockedProject ? '合并队列' : page.label
   const StatusView = STATUS_VIEWS[page.id]
-  const [status, setStatus] = useState<StatusResponse | null>(null)
+  const [status, setStatus] = useState<RuntimeStatus | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [meta, setMeta] = useState('运行态每 10 秒自动刷新。')
   const gen = useRef(0)
@@ -61,7 +67,7 @@ export default function OpsRuntime({
       const next = normalizeStatus(raw)
       if (!next) {
         setStatus(null)
-        setError('运行态数据异常，已清除旧数据。')
+        setError('GET /api/status 运行态数据异常，已清除旧数据。')
         setMeta('未显示运行态数据。')
       } else {
         setStatus(next)
@@ -71,7 +77,7 @@ export default function OpsRuntime({
     } catch (err) {
       if (mine !== gen.current || document.hidden) return
       setStatus(null)
-      setError(err instanceof Error ? `运行态读取失败：${err.message}` : '运行态读取失败')
+      setError(err instanceof Error ? `运行态读取失败：${err.message}（GET /api/status）` : '运行态读取失败（GET /api/status）')
       setMeta('未显示运行态数据。')
     } finally {
       if (mine === gen.current && !document.hidden) {
@@ -102,24 +108,30 @@ export default function OpsRuntime({
   }, [load, clearTimer])
 
   const selected = lockedProject ? status?.projects.find(p => p.name === project) : undefined
+  const problems = status?.problems
+  const warnings = !problems || lockedProject
+    ? []
+    : page.id === 'runtime'
+      ? Object.values(problems).flat()
+      : STATUS_AREAS[page.id].flatMap(area => problems[area] ?? [])
   return (
     <section aria-label={title} className="space-y-4">
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="text-base font-semibold">{title}</h2>
-        {selected && !selected.queue_error && (
+        {selected && !selected.queue_error && !selected.queue_partial && (
           <span className="rounded-md bg-surface px-2 py-0.5 text-sm font-medium tabular-nums text-inkMuted">
             {selected.queue.length}
           </span>
         )}
         {!lockedProject && <span className="text-xs text-inkMuted" data-testid="runtime-meta">{meta}</span>}
         {!lockedProject && page.id === 'project-runtime' && (
-          <label className="flex items-center gap-1 text-xs text-inkMuted">
-            项目
+          <label className="flex min-w-0 max-w-full items-center gap-1 text-xs text-inkMuted">
+            <span className="shrink-0">项目</span>
             <select
               aria-label="系统项目筛选"
               value={project}
               onChange={(event) => onProjectChange(event.target.value)}
-              className="rounded-lg border border-line bg-surfaceRaised px-2 py-1 text-sm text-ink"
+              className="min-w-0 rounded-lg border border-line bg-surfaceRaised px-2 py-1 text-sm text-ink"
             >
               <option value="">全部项目</option>
               {projects.map((name) => <option key={name} value={name}>{name}</option>)}
@@ -152,6 +164,23 @@ export default function OpsRuntime({
           </button>
         </div>
       )}
+      {warnings.length > 0 && (
+        <div role="alert" className="space-y-2 rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
+          <div className="flex flex-wrap items-center gap-2">
+            <span>GET /api/status 部分状态不可用</span>
+            <button
+              type="button"
+              onClick={() => void load()}
+              className="rounded-md border border-danger/40 px-2 py-0.5 text-xs"
+            >
+              重试
+            </button>
+          </div>
+          <ul className="list-disc space-y-1 pl-5 [overflow-wrap:anywhere]">
+            {warnings.map((message, index) => <li key={index}>{message}</li>)}
+          </ul>
+        </div>
+      )}
       {!status && !error && <p className="text-sm text-inkMuted">正在加载运行态…</p>}
       {!status && error && <p className="text-sm text-inkMuted">未显示运行态数据，可点击重试。</p>}
       {status && (lockedProject ? (
@@ -161,7 +190,7 @@ export default function OpsRuntime({
           </ProjectQueue>
           <p className="text-xs text-inkMuted" data-testid="runtime-meta">{meta}</p>
         </>
-      ) : <StatusView status={status} project={project} onOpenIssue={onOpenIssue} />)}
+      ) : <StatusView status={status} project={project} onOpenIssue={onOpenIssue} onLocate={onLocate} />)}
     </section>
   )
 }
