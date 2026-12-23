@@ -155,6 +155,7 @@ type member struct {
 	item            string      // batch identity (request/position) of the member's current delegation
 	discussionFrom  string      // non-empty only while a worker answers a discussion; protected by t.mu
 	answerOf        *workResult // only a clean answer may retain the immediately preceding result; guarded by t.mu
+	syncedBase      string      // #691 baseline the worker last synced (starts as start; cv_sync advances it; the done path packs head ^syncedBase); guarded by t.mu
 	// kind is the organizational role the Lead invited this reviewer with
 	// (empty delivery, specialist, consult), mustObject binds an
 	// object-only review: every formal handoff of that review must name
