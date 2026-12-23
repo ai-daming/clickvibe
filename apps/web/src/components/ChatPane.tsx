@@ -4,8 +4,7 @@ import type { ConvView, Item, Message } from '../api/types'
 import AttachmentEditor, { addPastedFiles, type AttachmentSet } from './AttachmentEditor'
 import { newClientRef } from '../lib/attachments'
 import { conflictMessage, outcomeUnknown, sameFiles, type PendingIntent } from '../lib/writeintent'
-import { safePRUrl } from '../lib/url'
-import ApproveButton, { type ApprovalProps } from './ApproveButton'
+import type { ApprovalProps } from './ApproveButton'
 import ChatHeader from './ChatHeader'
 import ChatTimeline from './ChatTimeline'
 import { scopedChatItem } from './chatIssueState'
@@ -26,6 +25,9 @@ interface Props extends ApprovalProps {
   issueMessages?: Message[] | null
   item?: Item
   onLocate?: (target: OpsLocateTarget) => void
+  // Full target branch name from the selected project's status; PR.base is a
+  // baseline SHA and must not stand in for it.
+  targetBranch?: string
   modelEnabled: boolean
   roundTimeoutMs?: number
 }
@@ -53,7 +55,7 @@ const ACTION_LABELS: Record<string, string> = {
   reject_body: '拒绝正文修改',
 }
 
-function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeoutMs, onLocate, ...approval }: Props) {
+function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeoutMs, onLocate, targetBranch, ...approval }: Props) {
   const { actionBusy, onActionBusyChange, onConflict, onRefresh } = approval
   const [text, setText] = useState('')
   const [atts, setAtts] = useState<AttachmentSet>({ files: [], refs: [] })
@@ -113,7 +115,6 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
   const replyHold = item?.status === 'needs_input' ? item.detail ?? '' : null
   const currentReplyHold = useRef(replyHold)
   useLayoutEffect(() => { currentReplyHold.current = replyHold }, [replyHold])
-  const approvalPRUrl = safePRUrl(item?.pr)
   const sending = useRef(false)
 
   const submitTalk = (payload: Record<string, unknown>) => apiTalk(payload, files, roundTimeoutMs)
@@ -350,7 +351,15 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
   return (
     <section aria-label="对话" className="flex h-full min-h-0 flex-col">
       <ChatHeader conv={conv} item={item} modelEnabled={modelEnabled} actionBusy={actionBusy || !!pendingAction} onAction={doAction} />
-      <ChatTimeline conv={conv} item={item} onLocate={onLocate} issueMessages={issueMessages} hideLastDraftText={draft?.isLast ?? false} />
+      <ChatTimeline
+        conv={conv}
+        item={item}
+        onLocate={onLocate}
+        issueMessages={issueMessages}
+        hideLastDraftText={draft?.isLast ?? false}
+        approvalProps={approval}
+        targetBranch={targetBranch}
+      />
 
       <div className="max-h-[55dvh] shrink-0 space-y-2 overflow-y-auto border-t border-line px-4 py-3">
         {draft && (
@@ -448,21 +457,6 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
                 </button>
               </>
             )}
-          </div>
-        )}
-        {item?.status === 'approval' && item.pr?.head && (
-          <div className="rounded-xl bg-ok/10 px-3 py-2 text-sm" data-testid="decision-approve">
-            <span className="text-ink">
-              交付已就绪，候选 <code className="rounded bg-surface px-1">{item.pr.head.slice(0, 10)}</code>
-              {approvalPRUrl && (
-                <a href={approvalPRUrl} target="_blank" rel="noopener noreferrer" className="ml-1 text-accent underline">
-                  查看 PR
-                </a>
-              )}
-            </span>
-            <span className="ml-3">
-              <ApproveButton {...approval} project={item.project} issue={item.issue.id} head={item.pr.head} />
-            </span>
           </div>
         )}
         {sentAtts && sentAtts.length > 0 && (

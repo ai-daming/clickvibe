@@ -274,31 +274,30 @@ describe('real reply from the waiting decision card', () => {
   })
 })
 
-describe('dual approve entries share one in-flight state', () => {
-  it('disables the canvas entry while the pane approve is in flight and sends one request', async () => {
+describe('the single approve entry shares one in-flight state', () => {
+  it('disables the entry while the approve is in flight and sends one request', async () => {
     const item = makeItem({ status: 'approval', pr: { id: 'p1', branch: 'b', head: 'abc123def456', base: 'base' } })
     let reqs = 0
     vi.stubGlobal(
       'fetch',
       stubWorkspace(item, () => {
         reqs++
-        return pending // hold the first approve in flight
+        return pending // hold the approve in flight
       }),
     )
     const user = userEvent.setup()
     render(<Workspace />)
     await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
-    await screen.findByTestId('decision-approve')
-    const canvasCard = await screen.findByTestId('canvas-delivery')
-    // Two entries exist: the left decision card and the right canvas card.
+    await screen.findByTestId('delivery-approval-card')
+    // Exactly one approve entry exists, and it lives in the execution
+    // timeline card — the canvas delivery card stays read-only.
     const buttons = screen.getAllByRole('button', { name: '批准交付' })
-    expect(buttons).toHaveLength(2)
-    expect(canvasCard).toContainElement(buttons[1])
+    expect(buttons).toHaveLength(1)
+    expect(screen.getByTestId('canvas-delivery')).not.toContainElement(buttons[0])
     await user.click(buttons[0])
-    // The canvas entry disables together with the pane entry: no second
-    // approve request can be issued while one is in flight.
-    await vi.waitFor(() => expect(buttons[1]).toBeDisabled())
-    await user.click(buttons[1])
+    // No second approve request can be issued while one is in flight.
+    await vi.waitFor(() => expect(buttons[0]).toBeDisabled())
+    await user.click(buttons[0])
     expect(reqs).toBe(1)
   })
 })
@@ -331,14 +330,15 @@ describe('canvas approve refreshes immediately', () => {
     const user = userEvent.setup()
     render(<Workspace />)
     await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
-    await screen.findByTestId('decision-approve')
-    const canvasButtons = await screen.findAllByRole('button', { name: '批准交付' })
-    // Approve from the right-hand canvas entry.
-    await user.click(canvasButtons[canvasButtons.length - 1])
-    // The refreshed snapshot shows the closed ticket: the stale approve
-    // decision card and entry disappear without waiting for polling.
-    await vi.waitFor(() => expect(screen.queryByTestId('decision-approve')).not.toBeInTheDocument())
+    await screen.findByTestId('delivery-approval-card')
+    const approveButtons = await screen.findAllByRole('button', { name: '批准交付' })
+    // Approve from the execution-timeline entry.
+    await user.click(approveButtons[0])
+    // The refreshed snapshot shows the closed ticket: the approve entry is
+    // gone without waiting for polling, and the delivery card keeps its
+    // own merge receipt status.
+    await vi.waitFor(() => expect(screen.queryAllByRole('button', { name: '批准交付' })).toHaveLength(0))
+    expect(screen.getByTestId('delivery-approval-card')).toHaveTextContent('已交付')
     expect(screen.getByTestId('canvas-delivery')).toHaveTextContent('已交付')
-    expect(screen.queryAllByRole('button', { name: '批准交付' })).toHaveLength(0)
   })
 })
