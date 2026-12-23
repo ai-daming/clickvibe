@@ -303,6 +303,24 @@ describe('#835 composer recipients and operation scope', () => {
     expect(input).toHaveValue('选原来的方案')
     expect(fetchMock.mock.calls.map(([path]) => path)).toEqual(['/api/conversations/talk'])
   })
+
+  it('reconciles an attachment whose receipt was lost after the answer text was removed', async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    vi.stubGlobal('fetch', fetchMock)
+    renderChat(makeConv({ issue_id: '42' }), makeItem({ status: 'needs_input' }))
+    const input = screen.getByLabelText('开发对话输入框')
+    fireEvent.change(input, { target: { value: '原答复' } })
+    fireEvent.paste(input, { clipboardData: { files: [new File(['shot'], 'draft.png', { type: 'image/png' })] } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    expect(await screen.findByTestId('intent-pending')).toHaveTextContent('原操作为附件发送')
+    fireEvent.change(input, { target: { value: '' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    expect(await screen.findByTestId('sent-attachments')).toHaveTextContent('draft.png')
+    expect(fetchMock.mock.calls.map(([path]) => path)).toEqual(['/api/conversations/talk', '/api/conversations/talk'])
+    const [first, retry] = fetchMock.mock.calls.map(([, init]) => JSON.parse(String((init?.body as FormData).get('payload'))))
+    expect(retry).toEqual(first)
+  })
 })
 
 describe('Markdown XSS safety', () => {

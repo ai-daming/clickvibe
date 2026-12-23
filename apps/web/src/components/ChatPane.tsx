@@ -131,7 +131,7 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
       setError('请输入消息或添加附件')
       return
     }
-    if (replying && !trimmed) {
+    if (replying && !trimmed && !retryUpload) {
       setError('答复需要文字内容，请先输入答复正文')
       return
     }
@@ -167,6 +167,10 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
           ])
           setAtts({ files: [], refs: [] })
           setPendingUpload(null)
+          if (!trimmed) {
+            onRefresh()
+            return
+          }
           if (originalHold === null || currentReplyHold.current !== originalHold) {
             setError('附件已送达。工单状态已变化，请按当前收件人核对后发送草稿。')
             onRefresh()
@@ -471,9 +475,9 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
                 {text.trim()}
                 <span className="text-inkMuted">（送达结果待确认，重试只核对答复文字）</span>
               </div>
-            ) : (
+            ) : text.trim() ? (
               <div>其余内容待确认，重试不会重复发送已确认的附件。</div>
-            )}
+            ) : null}
           </div>
         )}
         {(retryTalk || retryReply || retryUpload) && !busy && (
