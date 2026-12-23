@@ -344,6 +344,16 @@ func (s *Server) collaborationLog(w http.ResponseWriter, r *http.Request, token,
 		}
 	}
 	report.Members, report.Unattributed = projectMembers(es, report.ActiveSession, s.artifactProjectionOf)
+	// The shared runtime skeleton (#832): the provable start and run
+	// rounds, the actual members' cumulative archived facts and the issue's
+	// usage read — read-only, from the same records the projection above
+	// uses. The live snapshot (only when a lease holds the issue) is the
+	// only current-model source; nothing running leaves last-reported only.
+	var lp *lease
+	if running {
+		lp = &l
+	}
+	report.Runtime = s.collaborationRuntime(r.Context(), es, project, issue, &d, lp, report.Snapshot, report.Members, s.now())
 	report.Review = projectReview(d)
 	report.Delivery = projectDelivery(d)
 	report.Wait = projectWait(d)
