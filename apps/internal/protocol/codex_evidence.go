@@ -90,7 +90,6 @@ func classifyCodexEvidenceLine(line string) codexLineRole {
 // still classify while echoed task text cannot manufacture a cause. Callers
 // that know the prompt (the CLI path) drop the echoed stdin before
 // selecting. It returns the text unchanged for every other CLI.
-// It returns the text unchanged for every other CLI.
 //
 // ClassifyModelFailure applies the same selection before matching, so a
 // direct call and the command runner's failure path judge the same cause.
