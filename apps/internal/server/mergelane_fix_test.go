@@ -358,9 +358,9 @@ func reworkWithStandingPR(t *testing.T, s *Server, f *fixture, pr p.Project) (p.
 	t.Helper()
 	// An earlier pushed rework commit exists as the remote PR's head; the
 	// candidate is the local commit on top of it, not yet published.
-	oldHead := gitTest(t, pr.Path, "rev-parse", "refs/heads/main")
+	oldHead := f.base
 	f.pr = p.PR{ID: "pr", Branch: branch("opaque"), Head: oldHead, Base: oldHead}
-	candidateFile(t, pr, "one.txt", "reviewed rework")
+	writeWorkFile(t, pr.Path, "one.txt", "reviewed rework") // readyFor stages the change.
 	j, r := readyFor(t, s, "opaque", "one.txt")
 	if j.PriorPR != f.pr || r.Head == oldHead {
 		t.Fatalf("the claim must carry the standing PR snapshot: %+v", j.PriorPR)
