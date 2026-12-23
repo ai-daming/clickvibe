@@ -329,3 +329,66 @@ func TestWaitFreshReadsHonorCurrentLabelsAfterHandoff(t *testing.T) {
 		}
 	})
 }
+
+// An exhausted wait handed back through Finish pauses for a human, not an
+// automatic wait: the pause's reason and human recovery instructions must
+// survive the handoff unchanged, and the handoff must not spend the
+// admission lookup the automatic wait would use — there is no schedule
+// left to annotate.
+func TestWaitExhaustionPauseKeepsHumanWording(t *testing.T) {
+	t.Parallel()
+	run := func(t *testing.T, failGet int) decision {
+		t.Helper()
+		s, f, pr, _ := setup(t, false)
+		ctx := t.Context()
+		fixed := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+		s.now = func() time.Time { return fixed }
+		var d decision
+		for attempt := 1; attempt <= maxWaitCount+1; attempt++ {
+			j, err := s.Claim(ctx)
+			if err != nil || j.Claim == "" {
+				t.Fatalf("attempt %d claim failed: %v %+v", attempt, err, j)
+			}
+			gets := f.gets.Load()
+			if attempt == maxWaitCount+1 {
+				f.issues[0].Labels = []string{"clickvibe:ignore"}
+				f.failGet = failGet
+			}
+			if err := s.Finish(ctx, j.Claim, p.Result{Status: "wait", Summary: waitCause503}); err != nil {
+				t.Fatalf("attempt %d finish failed: %v", attempt, err)
+			}
+			d = readDecisionOr(t, ctx, pr, j.Issue.ID)
+			if attempt == maxWaitCount+1 && f.gets.Load() != gets {
+				t.Fatalf("the exhausted pause must not spend an admission read: %d -> %d", gets, f.gets.Load())
+			}
+			if attempt <= maxWaitCount {
+				fixed = d.Wait.Next
+			}
+		}
+		return d
+	}
+	for _, tc := range []struct {
+		name    string
+		failGet int
+	}{
+		{"excluded", 0},
+		{"lookup failed", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := run(t, tc.failGet)
+			if d.Hold != "paused" {
+				t.Fatalf("the exhausted wait pauses for a human: %+v", d)
+			}
+			if !strings.Contains(d.Detail, "自动等待 7 次后仍未恢复，已暂停等待人工处理") ||
+				!strings.Contains(d.Detail, "可通过恢复入口继续") {
+				t.Fatalf("the pause keeps its reason and human recovery instructions: %q", d.Detail)
+			}
+			if strings.Contains(d.Detail, "排除标签") || strings.Contains(d.Detail, "领取资格暂时无法确认") {
+				t.Fatalf("the pause must not be re-annotated as an admission verdict: %q", d.Detail)
+			}
+			if !strings.Contains(d.Detail, waitCause503) {
+				t.Fatalf("the pause keeps the run's own cause: %q", d.Detail)
+			}
+		})
+	}
+}
