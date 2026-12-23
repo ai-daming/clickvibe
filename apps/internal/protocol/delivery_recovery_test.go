@@ -156,8 +156,9 @@ func TestHumanFeedbackDigestIgnoresTeamRoles(t *testing.T) {
 	if HumanFeedbackDigest("i", reordered) == d {
 		t.Fatal("thread order is part of the digest")
 	}
-	if HumanFeedbackDigest("i", nil) != "" || HumanFeedbackDigest("i", []Comment{{Role: "assistant", Text: "only team"}}) != "" {
-		t.Fatal("no human feedback digests to empty, never to a digest of nothing")
+	empty := FeedbackDigest("[]")
+	if empty == "" || HumanFeedbackDigest("i", nil) != empty || HumanFeedbackDigest("i", []Comment{{Role: "assistant", Text: "only team"}}) != empty {
+		t.Fatal("no human feedback still digests the empty row list like the Server's FeedbackHuman")
 	}
 }
 

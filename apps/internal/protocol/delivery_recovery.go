@@ -40,10 +40,10 @@ func hashParts(parts ...string) string {
 // feedback: every non-team comment row in thread order, JSON-encoded and
 // hashed with the shared feedback digest. An unknown role is kept as human
 // feedback and warned about, never silently dropped. A thread with no human
-// feedback digests to "" — FeedbackHuman empty always means "no human
-// feedback", and whoever compares digests must treat "" as matching exactly
-// that, not as "unknown". The Team records this digest on a new approval's
-// basis, so recovery compares the same fact the Server persists as
+// feedback still digests its empty row list, matching the Server's persisted
+// FeedbackHuman; empty string means the digest could not be computed
+// (unknown), never "no human feedback". The Team records this digest on a new
+// approval's basis, so recovery compares the same fact the Server persists as
 // FeedbackHuman.
 func HumanFeedbackDigest(issue string, cs []Comment) string {
 	rows := make([][5]string, 0, len(cs))
@@ -57,12 +57,10 @@ func HumanFeedbackDigest(issue string, cs []Comment) string {
 		}
 		rows = append(rows, [5]string{c.ID, c.RequestID, c.Role, c.Author, c.Text})
 	}
-	if len(rows) == 0 {
-		return ""
-	}
 	b, err := json.Marshal(rows)
 	if err != nil {
 		// The rows are plain string arrays; marshalling cannot fail.
+		slog.Warn("human feedback digest fallback", "issue", issue)
 		return ""
 	}
 	return FeedbackDigest(string(b))
@@ -180,7 +178,8 @@ type ReviewBasis struct {
 	Spec       string `json:"spec,omitempty"`
 	SpecDigest string `json:"spec_digest,omitempty"`
 	// FeedbackHuman is the digest of the human feedback the review was
-	// conducted under (HumanFeedbackDigest); empty when there was none.
+	// conducted under (HumanFeedbackDigest), matching the Server's persisted
+	// FeedbackHuman. Empty string means unknown, never "no human feedback".
 	FeedbackHuman string `json:"feedback_human,omitempty"`
 	// Checks is the fingerprint (CheckSet) of the complete configured check
 	// list the round ran under.
