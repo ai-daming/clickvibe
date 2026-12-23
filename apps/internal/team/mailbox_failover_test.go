@@ -17,7 +17,8 @@ import (
 func TestMailboxFailoverCarry(t *testing.T)  { testMailboxCarry(t, false) }
 func TestMailboxWorkerRotation(t *testing.T) { testMailboxCarry(t, true) }
 func testMailboxCarry(t *testing.T, rotate bool) {
-	repo, bin, dir := parallelFixture(t)
+	useSandboxStandinIfNestedDenied(t)
+	repo, bin, dir := launchFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/mailbox-failover"
