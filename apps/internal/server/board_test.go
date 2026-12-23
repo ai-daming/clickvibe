@@ -156,7 +156,7 @@ func TestBoardReadPageBound(t *testing.T) {
 	t.Parallel()
 	e := boardEnvFor(t)
 	j := claimFor(t, e, "demo")
-	text := strings.Repeat("<", 1<<16) // escapes to 6 bytes per rune in JSON
+	text := strings.Repeat("<", 47000) // escapes to 6 bytes per rune in JSON, just over 16 MiB across 60 posts
 	var stored int
 	for i := range 60 {
 		v := p.Post{BoardRequest: p.BoardRequest{ID: fmt.Sprintf("big%02d", i), Agent: "api", Role: "worker", Op: "post", Text: text}, Time: e.s.now().UTC().Format(time.RFC3339Nano), Project: "demo", Issue: j.Issue.ID}
@@ -441,6 +441,7 @@ func TestBoardReadGuards(t *testing.T) {
 }
 
 func TestBoardDisabled(t *testing.T) {
+	t.Parallel()
 	pr, f := boardRepo(t, "demo", "opaque")
 	s, err := New(t.TempDir(), []p.Project{pr}, map[string]p.Host{"demo": f}, false)
 	if err != nil {

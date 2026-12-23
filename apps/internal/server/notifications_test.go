@@ -25,6 +25,7 @@ func nextNotice(t *testing.T, ch <-chan p.Comment) p.Comment {
 }
 
 func TestActualTeamAndResultNotifications(t *testing.T) {
+	t.Parallel()
 	for _, manual := range []bool{false, true} {
 		s, f, pr, root := setup(t, manual)
 		ch := make(chan p.Comment, 8)
@@ -90,6 +91,7 @@ func TestActualTeamAndResultNotifications(t *testing.T) {
 	}
 }
 func TestFailedStartAndStaleAction(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	ch := make(chan p.Comment, 4)
@@ -123,6 +125,7 @@ func TestFailedStartAndStaleAction(t *testing.T) {
 }
 
 func TestExpiredTeamCannotAnnounceOrDeliverAgain(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	ctx := t.Context()
 	ch := make(chan p.Comment, 8)
@@ -166,6 +169,7 @@ func TestExpiredTeamCannotAnnounceOrDeliverAgain(t *testing.T) {
 	}
 }
 func TestReworkOfOldCandidateLeavesNewHeadInReview(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	j, res := ready(t, s)
 	ctx := t.Context()

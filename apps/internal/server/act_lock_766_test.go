@@ -143,6 +143,7 @@ func (h *gatingHost) reachedHeads() []string {
 // blocked Host.Get, issue B's human reply — and read-only queries — must
 // complete independently.
 func TestActIndependentIssuesHostWait(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	ctx := t.Context()
 	f.issues = append(f.issues, p.Issue{ID: "2", Title: "second", Body: "goal two"})
@@ -202,6 +203,7 @@ func TestActIndependentIssuesHostWait(t *testing.T) {
 // queues behind the first one's Host wait and applies in order — the
 // cancelled hold wins, never the reverse.
 func TestActSameIssueSerializes(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	ctx := t.Context()
 	g := &gatingHost{Host: f}
@@ -252,6 +254,7 @@ func TestActSameIssueSerializes(t *testing.T) {
 // merge write, issue B's approval — a delivery-entering boundary — must wait
 // on the project merge guard, so the lane and target branch stay serialized.
 func TestActApproveHoldsMergeGuard(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	ctx := t.Context()
 	// Install the gating host from the start: its Publish/Lookup keep the

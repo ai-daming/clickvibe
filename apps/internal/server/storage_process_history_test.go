@@ -13,6 +13,7 @@ import (
 )
 
 func TestStorageProcessRetriesOnCollection(t *testing.T) {
+	t.Parallel()
 	for _, directory := range []string{storageHistoryDirName, "tmp"} {
 		t.Run(directory, func(t *testing.T) {
 			first, clock, _, root, project := storageServer(t)
@@ -107,6 +108,7 @@ func collectStorageProcessTest(t *testing.T, s *Server, path string, started tim
 }
 
 func TestStorageProcessPreservesUnreadableRecordAndRetriesStoppedState(t *testing.T) {
+	t.Parallel()
 	s, clock, handler, _, _ := storageServer(t)
 	s.beginStorageProcess("v1.2.0", storageProcessConfig{})(nil)
 	path := filepath.Join(s.storageHistoryDir(), "process.json")
@@ -145,6 +147,7 @@ func TestStorageProcessPreservesUnreadableRecordAndRetriesStoppedState(t *testin
 }
 
 func TestStorageProcessRetriesMarkerWriteAndFailedExit(t *testing.T) {
+	t.Parallel()
 	s, clock, handler, root, _ := storageServer(t)
 	cfg := storageProcessConfig{}
 	s.beginStorageProcess("v1.2.0", cfg)(nil)

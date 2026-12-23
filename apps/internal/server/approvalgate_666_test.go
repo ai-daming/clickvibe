@@ -266,6 +266,7 @@ func TestApprovalGateStaleIssueNeverReachesApproval(t *testing.T) {
 // When a synthesis needs human approval, hosted CI must pass before the
 // Server requests approval of the exact synthesized head.
 func TestQueueSynthesisAlsoWaitsForCIPass(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		manual bool

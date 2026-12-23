@@ -16,6 +16,7 @@ import (
 // without writing, and read-only discussion queries and a live heartbeat
 // keep running.
 func TestCommentIssueLockParallelIssues(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	// A live team's heartbeat keeps renewing without the blocked issue.

@@ -44,6 +44,7 @@ func leakResidue(t *testing.T, root string, payload bool) string {
 }
 
 func TestServerStartupReclaimsOwnResidue(t *testing.T) {
+	t.Parallel()
 	_, f, project, root := setup(t, false)
 	tmp := leakResidue(t, root, true)
 	// A legacy .write-* file predates the marked mechanism and carries no
@@ -69,6 +70,7 @@ func TestServerStartupReclaimsOwnResidue(t *testing.T) {
 }
 
 func TestServerKeepsLockedFreshAndUnmarkedResidue(t *testing.T) {
+	t.Parallel()
 	_, f, project, root := setup(t, false)
 	// Locked over-age residue: a writer (here the test itself) still holds
 	// the marker lock, so even a 25-hour-old directory stays.
@@ -104,6 +106,7 @@ func TestServerKeepsLockedFreshAndUnmarkedResidue(t *testing.T) {
 }
 
 func TestServerAtomicWriteSweepsResidueLater(t *testing.T) {
+	t.Parallel()
 	s, _, _, root := setup(t, false)
 	fresh := leakResidue(t, root, false) // younger than 24h at startup, so kept
 	if _, err := os.Lstat(fresh); err != nil {
@@ -126,6 +129,7 @@ func TestServerAtomicWriteSweepsResidueLater(t *testing.T) {
 }
 
 func TestServerReclaimFailureKeepsResidueAndReports(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	for _, d := range []string{"tmp", "leases"} {
 		if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
@@ -159,6 +163,7 @@ func TestServerReclaimFailureKeepsResidueAndReports(t *testing.T) {
 // and the throttled sweep reclaim it without ever traversing the
 // finished archives under the hash directories, and legacy names stay.
 func TestServerReclaimsArtifactResidueKeepsArchives(t *testing.T) {
+	t.Parallel()
 	s, f, project, root := setup(t, false)
 	artifacts := filepath.Join(root, "artifacts")
 	hashDir := filepath.Join(artifacts, strings.Repeat("ab", 32))
@@ -221,6 +226,7 @@ func TestServerReclaimsArtifactResidueKeepsArchives(t *testing.T) {
 // directory — must make the round a no-op: the externally stale-marked
 // target stays untouched, and the server still starts.
 func TestServerSkipsSymlinkedTempRoot(t *testing.T) {
+	t.Parallel()
 	_, f, project, root := setup(t, false)
 	external := filepath.Join(root, "elsewhere")
 	if err := os.Mkdir(external, 0o700); err != nil {

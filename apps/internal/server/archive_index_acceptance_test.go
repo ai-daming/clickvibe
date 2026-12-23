@@ -940,6 +940,7 @@ func TestAcc639ExportConsistencyManifestAndBundle(t *testing.T) {
 // byte-exact, deduplicated by digest in manifest/bundle, and a damaged
 // original segment fails explicitly without truncation or silent omission.
 func TestAcc639LargeOriginalLocateAndDedupedBundle(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	data := strings.Repeat("streamed-original-payload-", 6000)

@@ -25,6 +25,7 @@ func gitRequest(method, path, claim string, body io.Reader) *http.Request {
 }
 
 func TestExecGitClaimFetchesExactUnadvertisedCommit(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	other := testRepo(t)
 	gitTest(t, other, "commit", "--allow-empty", "-m", "different project")
@@ -112,6 +113,7 @@ func gitBundleRequest(t *testing.T, claim string, r p.Result, bundle []byte) *ht
 }
 
 func TestExecGitBundleRefusesBeforeMovingProjectRefs(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	j, err := s.Claim(t.Context())
 	if err != nil || j.Claim == "" {
