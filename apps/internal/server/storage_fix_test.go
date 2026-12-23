@@ -270,7 +270,7 @@ func TestStorageRunnerRegistryEvictsStale(t *testing.T) {
 // appear once.
 func TestStorageRootsFollowConfiguration(t *testing.T) {
 	t.Parallel()
-	s, _, _, root, project := storageServer(t)
+	s, _, _, _, project := storageServer(t)
 	inst := filepath.Join(t.TempDir(), "install")
 
 	roots := s.storageRoots(inst)
@@ -313,22 +313,25 @@ func TestStorageRootsFollowConfiguration(t *testing.T) {
 		t.Fatal("a data dir under <install>/state must count the state root")
 	}
 
-	// Identical paths are shown once: the data dir also configured as a
-	// project path collapses into one root.
+	// Identical paths are shown once: a fresh empty directory serves both
+	// as the server data dir and the project path, so the scope really
+	// contains the duplicate and the dedup path is exercised. The exact
+	// 2 MiB assertion holds because the directory starts empty.
 	s3, _, _, _, _ := storageServer(t)
-	s3.projects[project.Name] = p.Project{Name: project.Name, Path: root}
+	fresh := t.TempDir()
+	s3.root = fresh
+	s3.projects[project.Name] = p.Project{Name: project.Name, Path: fresh}
 	roots = s3.storageRoots("")
 	seen := 0
 	for _, r := range roots {
-		if r.Path == root {
+		if r.Path == fresh {
 			seen++
 		}
 	}
 	if seen != 1 {
 		t.Fatalf("identical roots must be shown once, got %d", seen)
 	}
-	// The duplicate must not double the measured bytes.
-	writeBytes(t, filepath.Join(root, "x.bin"), 2<<20)
+	writeBytes(t, filepath.Join(fresh, "x.bin"), 2<<20)
 	scope := collectServerStorage(s3.storageRoots(""))
 	if scope.TotalBytes != 2<<20 {
 		t.Fatalf("a duplicated root must be measured once, got %d", scope.TotalBytes)
