@@ -398,15 +398,14 @@ func TestE2EJournalRedispatchHandsOffOldClaimSpools(t *testing.T) {
 // its own session, exactly as the strong-kill regression does.
 func launchRedispatchChild(t *testing.T, env []string) *exec.Cmd {
 	t.Helper()
-	cmd := exec.Command(buildTeamTestBinary(t), "-test.run", "^TestE2EJournalChild$", "-test.timeout", "20m")
+	cmd := storageJournalCommand(t, buildTeamTestBinary(t), "-test.run", "^TestE2EJournalChild$", "-test.timeout", "20m")
 	cmd.Env = env
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		stopStorageProcess(cmd)
 		cmd.Wait()
 	})
 	return cmd
@@ -414,12 +413,10 @@ func launchRedispatchChild(t *testing.T, env []string) *exec.Cmd {
 
 func killRedispatchChild(t *testing.T, cmd *exec.Cmd) {
 	t.Helper()
-	syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	stopStorageProcess(cmd)
 	err := cmd.Wait()
-	ws, ok := err.(*exec.ExitError)
-	st, _ := ws.Sys().(syscall.WaitStatus)
-	if !ok || !st.Signaled() || st.Signal() != syscall.SIGKILL {
-		t.Fatalf("the runner/team process must die by SIGKILL, got %v", err)
+	if !storageProcessKilled(err) {
+		t.Fatalf("the runner/team process must die by forced termination, got %v", err)
 	}
 }
 

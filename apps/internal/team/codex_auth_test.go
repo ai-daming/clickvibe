@@ -179,6 +179,7 @@ func TestPrepareCodexOAuthConcurrentRefreshOnceAndPreservesFields(t *testing.T) 
 		},
 		"last_refresh": now.Add(-3 * time.Hour).Format(time.RFC3339Nano),
 	})
+	beforePerms := testAuthPermissions(t, authPath)
 
 	lockDir := t.TempDir()
 	const workers = 6
@@ -202,12 +203,8 @@ func TestPrepareCodexOAuthConcurrentRefreshOnceAndPreservesFields(t *testing.T) 
 		t.Fatalf("expected exactly 1 OAuth refresh across %d concurrent callers, got %d", workers, got)
 	}
 
-	info, err := os.Stat(authPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("expected auth.json mode 0600, got %o", perm)
+	if afterPerms := testAuthPermissions(t, authPath); afterPerms != beforePerms {
+		t.Fatalf("expected auth.json permissions unchanged after refresh: before %s, after %s", beforePerms, afterPerms)
 	}
 	raw, err := os.ReadFile(authPath)
 	if err != nil {
@@ -324,13 +321,28 @@ func TestSyncBackCodexOAuth(t *testing.T) {
 		"last_refresh": now.Format(time.RFC3339Nano),
 	})
 
-	// 1. Unchanged symlink must not touch host auth.json.
+	// 1. Unchanged link must not touch host auth.json.
 	stateDir := t.TempDir()
-	if err := os.Symlink(hostAuth, filepath.Join(stateDir, "auth.json")); err != nil {
+	stateLink := filepath.Join(stateDir, "auth.json")
+	testArtifactLink(t, hostAuth, stateLink)
+	if linkInfo, err := os.Lstat(stateLink); err != nil {
+		t.Fatal(err)
+	} else if linkInfo.Mode().IsRegular() {
+		t.Fatalf("expected non-regular link at %s", stateLink)
+	}
+	beforeHost, err := os.ReadFile(hostAuth)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if diag := syncBackCodexOAuth([]string{"codex"}, stateDir, t.TempDir()); diag != "" {
 		t.Fatalf("unexpected diag for symlink: %q", diag)
+	}
+	afterHost, err := os.ReadFile(hostAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(beforeHost, afterHost) {
+		t.Fatalf("host auth.json changed after sync-back over a link")
 	}
 
 	// 2. Replacing symlink with a newer regular file syncs back to host.

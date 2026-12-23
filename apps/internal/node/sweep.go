@@ -34,7 +34,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -88,7 +87,7 @@ func sweepNote(dir, label, format string, args ...any) string {
 // for tests; note receives one bounded, redacted line per failure and per
 // reclamation, so a successful cleanup is queryable too.
 func sweepRuntime(c Config, now time.Time, note func(string)) {
-	sweepRuntimeWith(c, now, note, os.RemoveAll)
+	sweepRuntimeWith(c, now, note, removeClaimTree)
 }
 
 // sweepRuntimeWith is sweepRuntime with the tree remover injected, so the
@@ -217,7 +216,7 @@ func sweepRuntimeFacts(c Config, now time.Time, note func(string), remove func(s
 	if n := sweepIdleTeamLocks(c.Runtime, entries, now, func(msg string) {
 		lockFailed = true
 		note(msg)
-	}, os.OpenFile); n > 0 {
+	}, openSlotFile); n > 0 {
 		failed = failed || lockFailed
 		rec.Happened = true
 		note(fmt.Sprintf("reclaimed %d idle team lock(s)", n))
@@ -254,7 +253,7 @@ func reclaimOwnClaim(c Config, claim string) {
 	// checks inside reclaimClaimOnce run unchanged.
 	reclaimClaimOnce(c, dir, claim, time.Now(), func(line string) {
 		slog.Info("exit reclaim", "session", p.RunSession(claim), "detail", line)
-	}, os.RemoveAll, true)
+	}, removeClaimTree, true)
 }
 
 // claimReclaim is one claim's structured reclamation outcome: reclaimed
@@ -339,7 +338,7 @@ func reclaimClaimOnce(c Config, dir, name string, now time.Time, note func(strin
 	if !skipGrace && now.Sub(info.ModTime()) < sweepGrace(c) {
 		return out
 	}
-	lock, err := lockTask(spool)
+	lock, err := lockSweepSpool(spool)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
 		return out // a live team — its workspace survives hot upgrades
 	}
@@ -483,7 +482,7 @@ func reclaimClaimOnce(c Config, dir, name string, now time.Time, note func(strin
 		return out
 	}
 	freedN, measured := treeSize(dir)
-	if err := reclaimClaim(dir, remove); err != nil {
+	if err := reclaimClaim(dir, remove, lock); err != nil {
 		// The note keeps the bounded, redacted line; the structured
 		// failure stays the fixed safe classification.
 		note(sweepNote(dir, label, "reclaim %s: %v", label, err))
@@ -512,7 +511,7 @@ func treeSize(dir string) (int64, bool) {
 	seen := map[string]int{}  // "dev/ino" -> links of that inode inside the tree
 	nlink := map[string]int{} // the inode's total link count
 	outside := false
-	err := filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -523,15 +522,17 @@ func treeSize(dir string) (int64, bool) {
 		if err != nil {
 			return err
 		}
-		st, ok := fi.Sys().(*syscall.Stat_t)
-		if !ok {
+		key, links, identErr := storageIdentity(path, fi)
+		if identErr != nil {
+			return identErr
+		}
+		if key == "" {
 			n += fi.Size()
 			return nil
 		}
-		key := strconv.FormatUint(uint64(st.Dev), 10) + ":" + strconv.FormatUint(uint64(st.Ino), 10)
 		seen[key]++
-		if int(st.Nlink) > 1 {
-			nlink[key] = int(st.Nlink)
+		if links > 1 {
+			nlink[key] = links
 		}
 		if seen[key] == 1 {
 			n += fi.Size()
@@ -619,7 +620,10 @@ func sweepIdleTeamLocks(root string, entries []os.DirEntry, now time.Time, note 
 // doubt keeps the file for the next sweep; a reclaim failure never blocks
 // claiming.
 func reclaimIdleTeamLock(path string, now time.Time, note func(string), open lockOpener) bool {
-	lock, err := open(path, os.O_RDWR|syscall.O_NOFOLLOW, 0)
+	lock, err := open(path, os.O_RDWR|slotNoFollow, 0)
+	if slotOpenBusy(err) {
+		return false
+	}
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return false // gone already, nothing to reclaim
@@ -628,7 +632,7 @@ func reclaimIdleTeamLock(path string, now time.Time, note func(string), open loc
 		return false
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := trySlotLock(lock); err != nil {
 		if errors.Is(err, syscall.EWOULDBLOCK) {
 			return false // a live team holds its slot
 		}
@@ -644,8 +648,8 @@ func reclaimIdleTeamLock(path string, now time.Time, note func(string), open loc
 		note(p.Diagnostic("team lock was re-claimed after the sweep looked at it, keeping it"))
 		return false // the idle snapshot went stale under the flock
 	}
-	st, ok := held.Sys().(*syscall.Stat_t)
-	if !held.Mode().IsRegular() || held.Size() != 0 || !ok || st.Nlink != 1 || !tempwrite.SameUser(held) {
+	key, links, identErr := storageIdentity(path, held)
+	if !held.Mode().IsRegular() || held.Size() != 0 || identErr != nil || key == "" || links != 1 || !tempwrite.SameUserAt(path, held) {
 		note(p.Diagnostic("team lock is not a plain empty file of this user, keeping it"))
 		return false
 	}
@@ -654,7 +658,7 @@ func reclaimIdleTeamLock(path string, now time.Time, note func(string), open loc
 		note(p.Diagnostic("team lock changed under the sweep, keeping it"))
 		return false
 	}
-	if err := os.Remove(path); err != nil {
+	if err := removeHeldLock(path, lock); err != nil {
 		note(p.Diagnostic(fmt.Sprintf("team lock remove: %v", err)))
 		return false
 	}
@@ -745,12 +749,6 @@ func oneLineBytes(b []byte) string {
 	}, string(b))
 }
 
-// killGroup terminates one recorded process group; a variable only so the
-// failure path is testable.
-var killGroup = func(pgid int) error {
-	return syscall.Kill(-pgid, syscall.SIGKILL)
-}
-
 // reapSessions kills the recorded member process groups of a dead team:
 // only groups that are still alive and whose process start marker still
 // matches the record — a reused pid is never mistaken for the stray
@@ -783,10 +781,10 @@ func reapSessions(dir string, kill func(int) error, label string, note func(stri
 	}
 	var failed []string
 	for _, rec := range recs {
-		if !groupAlive(rec.Pgid) {
+		start, alive, err := probeSession(rec.Pgid, nil)
+		if !alive {
 			continue
 		}
-		start, err := p.ProcessStart(rec.Pgid)
 		if err != nil {
 			failed = append(failed, fmt.Sprintf("session group %d of %s unverifiable, keeping the directory: %v", rec.Pgid, label, p.Diagnostic(err.Error())))
 			continue
@@ -849,9 +847,4 @@ func journalUnarchived(dir string) (bool, error) {
 		}
 	}
 	return false, nil
-}
-
-func groupAlive(pgid int) bool {
-	err := syscall.Kill(-pgid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
 }
