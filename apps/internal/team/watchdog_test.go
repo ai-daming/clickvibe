@@ -336,11 +336,12 @@ if [ "$mode" = "stream" ]; then
 fi
 if [ "$mode" = "silent_cpu" ]; then
   [ "$got_stream" = "0" ] && [ "$got_explicit_text" = "1" ] || exit 44
-  # Silent built-in work (no stdout, no MCP calls) for ~2.6s (> 1s NoProgressSeconds).
-  for i in 1 2 3 4 5 6; do
-    awk 'BEGIN { s=0; for (j=0; j<350000; j++) s += j; }' </dev/null >/dev/null
-    sleep 0.25
-  done
+  # Silent built-in work (no stdout, no MCP calls) for ~3s of continuous CPU
+  # (> 1s NoProgressSeconds). Continuous CPU keeps every watchdog tick's
+  # measured delta above the 50ms process-tree activity threshold even under
+  # CPU contention; splitting it with sleeps would leave silent windows where
+  # the accumulated credit can fall behind and trigger a false kill.
+  awk 'BEGIN { s=0; for (j=0; j<60000000; j++) s += j; }' </dev/null >/dev/null
   curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_approve","arguments":{"summary":"silent cpu ok"}}}' "$url" >/dev/null || exit 45
   printf 'Plain text claude output\n'
   exit 0
