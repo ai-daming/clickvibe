@@ -164,7 +164,7 @@ describe('OpsRuntime data rendering', () => {
     expect(fetchMock.mock.calls[0][0]).toBe('/api/status')
     expect((fetchMock.mock.calls[0][1] as RequestInit).cache).toBe('no-store')
 
-    expect(screen.getByLabelText('运行态')).toBeInTheDocument()
+    expect(screen.getByLabelText('系统总览')).toBeInTheDocument()
     expect(screen.getByTestId('runtime-meta')).toHaveTextContent('更新于')
     expect(screen.getByTestId('runtime-meta')).toHaveTextContent('每 10 秒自动刷新')
     expect(screen.getByTestId('runtime-summary')).toHaveTextContent(
@@ -500,6 +500,61 @@ describe('OpsRuntime data rendering', () => {
   })
 })
 
+it('routes the system runtime tabs to their own content using one status read', async () => {
+  const status = makeStatus()
+  status.projects.push({ ...status.projects[0], name: 'bar', queue: [] })
+  status.audit_preservation = { complete: true, pending: 0 }
+  const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+    if (path === '/api/projects') return jsonResponse({ projects: ['foo', 'bar'], version: 'v1.0' })
+    if (path === '/api/items') return jsonResponse({ items: [] })
+    if (path === '/api/status') {
+      expect(init?.cache).toBe('no-store')
+      return jsonResponse(status)
+    }
+    throw new Error('unexpected fetch: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const onOpenIssue = vi.fn()
+  const onScopeChange = vi.fn()
+  render(<OpsArea onOpenIssue={onOpenIssue} onScopeChange={onScopeChange} />)
+  const navigate = (label: string) => {
+    fireEvent.click(screen.getByRole('tab', { name: label }))
+    expect(screen.getByRole('tab', { name: label, selected: true })).toBeInTheDocument()
+  }
+
+  expect(await screen.findByText('ClickVibe · v1.0')).toBeVisible()
+  navigate('系统总览')
+  expect(await screen.findByTestId('runtime-summary')).toBeVisible()
+
+  navigate('Runner 与 Team')
+  expect(screen.getByText('feat: demo')).toBeVisible()
+  expect(screen.queryByTestId('runtime-channel')).toBeNull()
+
+  navigate('项目运行状态')
+  expect(screen.getByRole('article', { name: 'foo' })).toBeVisible()
+  expect(screen.getByRole('article', { name: 'bar' })).toBeVisible()
+  expect(screen.queryByTestId('runtime-runner')).toBeNull()
+  fireEvent.change(screen.getByLabelText('系统项目筛选'), { target: { value: 'bar' } })
+  expect(screen.queryByRole('article', { name: 'foo' })).toBeNull()
+  expect(onScopeChange).toHaveBeenLastCalledWith({ page: 'project-runtime', project: 'bar' })
+  expect(onOpenIssue).not.toHaveBeenCalled()
+
+  navigate('渠道健康')
+  expect(screen.getByText('飞书')).toBeVisible()
+  expect(screen.getByText('Intake 讨论服务')).toBeVisible()
+  expect(screen.queryByRole('article', { name: 'bar' })).toBeNull()
+
+  navigate('审计留证')
+  expect(screen.getByTestId('runtime-audit')).toBeVisible()
+  expect(screen.queryByTestId('runtime-channel')).toBeNull()
+
+  navigate('Runner 与 Team')
+  expect(screen.getByText('feat: demo')).toBeVisible()
+  navigate('项目运行状态')
+  expect(screen.getByLabelText('系统项目筛选')).toHaveValue('bar')
+  expect(fetchMock.mock.calls.filter(([path]) => path === '/api/status')).toHaveLength(1)
+})
+
 describe('OpsRuntime refresh lifecycle', () => {
   it('auto-refreshes every 10 seconds, supports manual refresh and stops on unmount', async () => {
     vi.useFakeTimers()
@@ -735,7 +790,7 @@ describe('OpsRuntime failure paths', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('服务暂时不可用，请稍后重试')
     expect(fetchMock.mock.calls.some(([p]) => String(p).startsWith('/api/items'))).toBe(true)
 
-    fireEvent.click(screen.getByRole('tab', { name: '运行态' }))
+    fireEvent.click(screen.getByRole('tab', { name: '系统总览' }))
     const runtimeAlert = await screen.findByTestId('runtime-error')
     expect(runtimeAlert).toHaveTextContent('运行态读取失败')
     await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(2))

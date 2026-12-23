@@ -6,13 +6,22 @@
 // each other through `OpsLocateTarget` (see ./locate.ts for the model).
 
 import type { LogLocate, UsageLocate } from './locate'
+import type { StatusResponse } from '../../api/types'
 
-/** The six ops subviews in their canonical order (`usage` is a placeholder). */
-export type OpsSubview = 'overview' | 'runtime' | 'posts' | 'logs' | 'storage' | 'usage'
+export const RUNTIME_SUBVIEWS = [
+  { id: 'runtime', label: '系统总览' },
+  { id: 'runner-team', label: 'Runner 与 Team' },
+  { id: 'project-runtime', label: '项目运行状态' },
+  { id: 'channels', label: '渠道健康' },
+  { id: 'audit', label: '审计留证' },
+] as const
+
+export type RuntimeSubview = (typeof RUNTIME_SUBVIEWS)[number]
+export type OpsSubview = 'overview' | RuntimeSubview['id'] | 'posts' | 'logs' | 'storage' | 'usage'
 
 export const OPS_SUBVIEWS: { id: OpsSubview; label: string }[] = [
   { id: 'overview', label: '工单总览' },
-  { id: 'runtime', label: '运行态' },
+  ...RUNTIME_SUBVIEWS,
   { id: 'posts', label: 'Agent 留言板' },
   { id: 'logs', label: '原始日志' },
   { id: 'storage', label: '存储与回收' },
@@ -77,4 +86,11 @@ export interface OpsViewProps {
   initialLocate?: LogLocate | UsageLocate | null
   /** Shell→logs only: open the inline replay for this project+issue. */
   initialCollab?: { project: string; issue: string } | null
+}
+
+/** Runtime pages share the full snapshot. The system project filter is
+ * separate from the project and issue passed to the workspace jump.
+ */
+export interface RuntimeViewProps extends Pick<OpsViewProps, 'project' | 'onOpenIssue'> {
+  status: StatusResponse
 }
