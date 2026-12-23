@@ -253,15 +253,17 @@ func UnresolvedFindings(rounds []Review, stated []Finding) []Finding {
 
 // ValidateFindingRefs checks that every finding reference names an ID the
 // recorded history tracks: a fabricated, stale or mistyped ID can neither
-// restate nor close someone else's finding, and a new finding omits the ID.
+// restate nor close someone else's finding. The refusal names the item and
+// the legal correction: a new finding omits the ID, and never-filed fixed
+// background material belongs in the record's evidence, not in an invented ID.
 func ValidateFindingRefs(rounds []Review, stated []Finding) error {
 	tracked := ReplayFindings(rounds)
-	for _, f := range stated {
+	for i, f := range stated {
 		if f.ID == "" {
 			continue
 		}
 		if _, ok := tracked[f.ID]; !ok {
-			return fmt.Errorf("unknown finding %q: judge the ids the recorded history holds, or omit the id for a new finding", f.ID)
+			return fmt.Errorf("finding %d (%s): unknown finding %q: judge an id the recorded history holds, or omit the id for a new finding; never-filed fixed background belongs in the evidence, not an invented id", i+1, f.Title, f.ID)
 		}
 	}
 	return nil

@@ -90,9 +90,8 @@ func reviewHistory(t *testing.T, url, project, issue string) []p.Review {
 	return out
 }
 
-// expireLeaseFile moves the claim's persisted lease end into the past and
-// reopens the Server on the same archive: the real Server restart path reaps
-// the expired lease and the next claim is a genuinely new lease.
+// expireLeaseFile advances a persisted lease past its deadline. The caller
+// reloads the Server so the next claim or tick sees the retained expired lease.
 func expireLeaseFile(t *testing.T, archive, claim string) {
 	t.Helper()
 	path := filepath.Join(archive, "leases", claim+".json")

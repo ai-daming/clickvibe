@@ -1978,6 +1978,7 @@ func presentableCIDiagnosis(hand *protocol.Handoff) *protocol.CIDiagnosis {
 func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand string, reply bool) (op operation, err error) {
 	t.mu.Lock()
 	base, target, spec, superseded, fb := t.base, t.job.Base, t.spec, t.priorSpec, t.job.Feedback
+	digest := t.job.Digest
 	iss := t.job.Issue
 	hand := t.job.Handoff
 	lastReview := t.lastReview
@@ -2054,6 +2055,13 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	if m.role == "worker" && !reply && task == "" && len(inbox) > 0 && inbox[0].item != "" {
 		task = inbox[0].Text
 		shown = inbox[1:]
+	}
+	if m.role == "reviewer" && cand != "" {
+		// One program-bound review object: the submission synced the target
+		// branch and integrated the actual candidate before this session, so
+		// an older candidate quoted in the task or history stays background —
+		// usable for comparison, never the review object.
+		fmt.Fprintf(&b, "\n# Review candidate\n\nReview the program-bound candidate %s in your workspace, on baseline %s at issue version %s. Checks and your conclusion apply to this candidate. Older versions in the brief or history are background only for comparison.\n", cand, target, digest)
 	}
 	if task != "" {
 		fmt.Fprintf(&b, "\n# Task\n\n%s\n", task)

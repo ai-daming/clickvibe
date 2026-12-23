@@ -42,38 +42,41 @@ function networkError(): ApiError {
   return new ApiError(0, '网络异常，请检查网络连接后重试')
 }
 
-export async function apiGet<T>(path: string, init?: RequestInit): Promise<T> {
-  return apiFetch<T>(path, init)
-}
-
-export async function apiPost<T>(
-  path: string,
-  body?: unknown,
-  init?: RequestInit,
-): Promise<T> {
-  return apiFetch<T>(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body ?? {}),
-    ...init,
-  })
-}
-
+// Every request stays bounded even on engines without AbortSignal.timeout
+// (old Safari): the helper falls back to AbortController + setTimeout with
+// the same duration, so the first request can never hang forever and a
+// timeout stays distinguishable from a plain network failure.
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  let res: Response
+  const nativeTimeout = typeof AbortSignal.timeout === 'function'
+  const ctrl = nativeTimeout ? null : new AbortController()
+  const timer = ctrl
+    ? setTimeout(() => {
+        ctrl.abort(new DOMException('The operation timed out.', 'TimeoutError'))
+      }, TIMEOUT_MS)
+    : null
   try {
-    res = await fetch(path, {
-      ...init,
-      cache: 'no-store',
-      headers: { Accept: 'application/json', ...init?.headers },
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-    })
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'TimeoutError') {
-      throw timeoutError()
+    let res: Response
+    try {
+      res = await fetch(path, {
+        ...init,
+        cache: 'no-store',
+        headers: { Accept: 'application/json', ...init?.headers },
+        signal: nativeTimeout ? AbortSignal.timeout(TIMEOUT_MS) : ctrl!.signal,
+      })
+    } catch (err) {
+      if (err instanceof DOMException && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+        throw timeoutError()
+      }
+      throw networkError()
     }
-    throw networkError()
+    return await readJson(res)
+  } finally {
+    // The fallback timer must not outlive the response body read.
+    if (timer !== null) clearTimeout(timer)
   }
+}
+
+async function readJson<T>(res: Response): Promise<T> {
   if (!res.ok) {
     // Return the local wording immediately: the error body is never awaited
     // or parsed, so a slow or non-contractual error body cannot delay or
@@ -92,14 +95,28 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     // A timeout that fires while the body is still streaming surfaces from
     // res.json(), not from fetch itself; report it as a timeout, not a
     // parse failure.
-    if (
-      err instanceof DOMException &&
-      (err.name === 'TimeoutError' || err.name === 'AbortError')
-    ) {
+    if (err instanceof DOMException && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
       throw timeoutError()
     }
     throw new ApiError(res.status, '服务返回了无法解析的数据内容')
   }
+}
+
+export async function apiGet<T>(path: string, init?: RequestInit): Promise<T> {
+  return apiFetch<T>(path, init)
+}
+
+export async function apiPost<T>(
+  path: string,
+  body?: unknown,
+  init?: RequestInit,
+): Promise<T> {
+  return apiFetch<T>(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body ?? {}),
+    ...init,
+  })
 }
 
 // apiPostForm submits the multipart talk contract: one payload part with the
