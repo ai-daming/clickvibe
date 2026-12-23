@@ -226,7 +226,11 @@ func testRepo(t *testing.T) string {
 
 func setup(t *testing.T, manual bool) (*Server, *fixture, p.Project, string) {
 	t.Helper()
-	d := testRepo(t)
+	return setupRepo(t, testRepo(t), manual)
+}
+
+func setupRepo(t *testing.T, d string, manual bool) (*Server, *fixture, p.Project, string) {
+	t.Helper()
 	project := p.Project{Name: "demo", Kind: "local", Path: d, Base: "main", Manual: manual}
 	f := &fixture{issues: []p.Issue{{ID: "opaque", Title: "work", Body: "goal"}}, base: seed.base}
 	root := t.TempDir()
@@ -243,6 +247,13 @@ func setup(t *testing.T, manual bool) (*Server, *fixture, p.Project, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Each fixture owns its cached SQLite writer. Close it before the temp
+	// directory is removed and release its resources during the test run.
+	t.Cleanup(func() {
+		s.indexMu.Lock()
+		defer s.indexMu.Unlock()
+		s.dropLogIndexLocked()
+	})
 	return s, f, project, root
 }
 func ready(t *testing.T, s *Server) (p.Job, p.Result) {
