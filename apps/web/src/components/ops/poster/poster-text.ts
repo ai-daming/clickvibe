@@ -32,7 +32,7 @@ const address = new RegExp(
   ].join('|'),
   'giu',
 )
-const pathAddress = new RegExp(String.raw`((?:[A-Za-z]:)?${sep}*${segment}(?:${sep}${segment})+)`, 'giu')
+const pathAddress = new RegExp(String.raw`(${path})`, 'giu')
 const pathSeparator = new RegExp(sep)
 
 function isOrdinaryProse(text: string) {

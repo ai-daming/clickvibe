@@ -100,7 +100,7 @@ describe('board poster content', () => {
     const body = '详见 参考/abc@example.com 与 项目/repo#123。'
     expect(posterExcerpt(body, [3, 20])).toBe('参考/…')
     expect(posterExcerpt(body, [body.indexOf('example'), body.indexOf(' 与')])).toBe('')
-    expect(posterExcerpt(body)).toBe('详见 … 与 …。')
+    expect(posterExcerpt(body)).toBe('详见 参考/… 与 项目/…。')
   })
 
   it('redacts bare IPv6 addresses while keeping ordinary times and dates', () => {
