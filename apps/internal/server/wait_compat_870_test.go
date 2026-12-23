@@ -59,8 +59,8 @@ func TestWaitLegacyQuota870(t *testing.T) {
 
 	// The old Server could also have saved the time in a paused Detail.
 	d = readDecisionOr(t, t.Context(), pr, j.Issue.ID)
-	d.Detail = composeWaitLine(d.Wait, "已人工暂停自动等待：", legacyWaitPromises.Replace(d.Wait.Reason),
-		"。暂停备注：等我确认配额。可通过恢复入口继续，或取消任务。")
+	d.Detail = "已人工暂停自动等待：" + legacyWaitPromises.Replace(d.Wait.Reason) +
+		"。暂停备注：等我确认配额。可通过恢复入口继续，或取消任务。"
 	if !strings.Contains(d.Detail, "预计恢复时间") {
 		t.Fatalf("test premise: no hint in historical detail: %q", d.Detail)
 	}

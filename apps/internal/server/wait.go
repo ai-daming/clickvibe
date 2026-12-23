@@ -99,7 +99,7 @@ func (w *extWait) isCI() bool {
 
 func resultWaitFailure(r p.Result) p.WaitFailure {
 	if r.Wait == nil {
-		return p.WaitFailure{Reason: legacyWaitDiagnostic(r.Summary)}
+		return p.WaitFailure{Reason: r.Summary}
 	}
 	failure := *r.Wait
 	switch failure.Stage {
@@ -192,17 +192,22 @@ func composeWaitLine(w *extWait, head, reason, tail string) string {
 	if stage := waitStageLabel(w.Stage); stage != "" {
 		head += stage + "："
 	}
-	return head + tailWithin(reason, waitBudget-len([]rune(head))-len([]rune(tail))) + tail
+	budget := waitBudget - len([]rune(head)) - len([]rune(tail))
+	if isLegacyRunnerWait(w) {
+		return head + fitLegacyWaitDiagnostic(reason, budget) + tail
+	}
+	return head + tailWithin(reason, budget) + tail
 }
 
 func waitCause(w *extWait) string {
-	reason := waitDiagnostic(w)
-	if w.Stage == "" {
-		if brief := p.TransientSummary(reason); brief != "" {
+	// Runner diagnostics identify the interrupted work. Summarize only
+	// Server-originated waits, whose kind already describes their step.
+	if w.Kind != "model" {
+		if brief := p.TransientSummary(w.Reason); brief != "" {
 			return brief
 		}
 	}
-	return reason
+	return w.Reason
 }
 
 // waitAdmissionLine explains why the issue cannot be claimed when the
@@ -344,8 +349,14 @@ func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *d
 		w.Approval = true
 	}
 	w.Progress = false
-	reason := p.DiagnosticTail(claimKeyPattern.ReplaceAllString(failure.Reason, "[redacted]"))
-	w.Kind, w.Stage, w.Reason = kind, failure.Stage, reason
+	w.Kind, w.Stage = kind, failure.Stage
+	reason := failure.Reason
+	if isLegacyRunnerWait(w) {
+		reason = fitLegacyWaitDiagnostic(reason, waitBudget)
+	} else {
+		reason = p.DiagnosticTail(claimKeyPattern.ReplaceAllString(reason, "[redacted]"))
+	}
+	w.Reason = reason
 	w.HandoffLimited = false
 	w.Fault = fault
 	limit := maxWaitCount
@@ -411,18 +422,39 @@ var legacyWaitPromises = strings.NewReplacer(
 var legacyRecoveryHint = regexp.MustCompile(`(?:^…?|\s+)预计恢复时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\s+原因：`)
 
 func legacyWaitDiagnostic(text string) string {
-	return legacyRecoveryHint.ReplaceAllString(legacyWaitPromises.Replace(text), " 原因：")
+	text = legacyRecoveryHint.ReplaceAllString(legacyWaitPromises.Replace(text), " 原因：")
+	// A historical tail cut may start partway through the old promise.
+	// Drop that fragment at the cause boundary when the stage is gone.
+	if strings.HasPrefix(text, "…") {
+		if intro, cause, ok := strings.Cut(text, "原因："); ok && strings.HasSuffix(strings.TrimSpace(intro), "无需人工介入。") {
+			return "…原因：" + cause
+		}
+	}
+	return text
 }
 
 func isLegacyRunnerWait(w *extWait) bool {
 	return w != nil && w.Kind == "model" && w.Stage == ""
 }
 
-func waitDiagnostic(w *extWait) string {
-	if isLegacyRunnerWait(w) {
-		return legacyWaitDiagnostic(w.Reason)
+// Older summaries put the stage before the provider output and the saved
+// progress after it. Reserve space for the available stage before taking
+// the redacted tail, both when saving and when fitting a display line.
+func fitLegacyWaitDiagnostic(reason string, budget int) string {
+	reason = claimKeyPattern.ReplaceAllString(legacyWaitDiagnostic(reason), "[redacted]")
+	for _, stage := range []string{"模型服务暂时不可用", "项目外部状态读取暂时失败"} {
+		if body, ok := strings.CutPrefix(reason, stage); ok {
+			prefix := stage + "："
+			remaining := budget - len([]rune(prefix))
+			if remaining > 0 {
+				body = strings.TrimPrefix(body, "，本次执行已自动暂停")
+				body = strings.TrimLeft(body, "：。；， \n\t")
+				return prefix + tailWithin(p.DiagnosticTail(body), remaining)
+			}
+			break
+		}
 	}
-	return w.Reason
+	return tailWithin(p.DiagnosticTail(reason), budget)
 }
 
 func manualWaitPauseLine(w *extWait, note string) string {
@@ -436,7 +468,7 @@ func manualWaitPauseLine(w *extWait, note string) string {
 		// long note. The original action remains in the action audit.
 		tail = "。暂停备注：" + tailWithin(note, waitBudget/2) + tail
 	}
-	return composeWaitLine(w, head, waitDiagnostic(w), tail)
+	return composeWaitLine(w, head, w.Reason, tail)
 }
 
 // pauseWait releases an exhausted wait's lane position and keeps the
@@ -458,7 +490,7 @@ func (s *Server) pauseWait(ctx context.Context, pr p.Project, i p.Issue, d *deci
 	d.Hold = "paused"
 	head := fmt.Sprintf("自动等待 %d 次后仍未恢复，已暂停等待人工处理：", w.Count)
 	tail := "。可通过恢复入口继续（系统会先核对实际远端状态再继续交付链，不重复已完成的写入），或取消任务。"
-	d.Detail = composeWaitLine(w, head, waitDiagnostic(w), tail)
+	d.Detail = composeWaitLine(w, head, w.Reason, tail)
 	s.auditDelivery(pr, i, d, w.Kind, attemptPaused, d.Detail)
 	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	return d.save(ctx, pr, i.ID)
