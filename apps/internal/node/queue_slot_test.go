@@ -276,7 +276,7 @@ func TestQueueSlotReplacement(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal("replacement failed to poll")
 		}
-		return p.Result{Status: "ready"}, nil
+		return p.Result{Status: "no_changes"}, nil
 	})
 	if err != nil {
 		t.Fatal(err)

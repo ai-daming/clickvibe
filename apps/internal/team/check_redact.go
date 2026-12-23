@@ -23,14 +23,12 @@ type checkSecret struct {
 	repl []byte
 }
 
-// githubCIMetadataEnv reports whether a variable is GitHub runner metadata:
-// a boolean the CI platform sets about the run, not a credential. Its value
-// (GITHUB_ACTIONS=true, GITHUB_REF_PROTECTED=false) is therefore excluded
-// from the exact-secret table by variable name — never by value, because a
-// genuine credential is free to be any literal including true/false/null.
-func githubCIMetadataEnv(key string) bool {
+// archiveControlEnv identifies controls whose values are not credentials.
+// A check subprocess may still filter them out, for example to prevent Git
+// from invoking the host's editor. Genuine credentials can have any value.
+func archiveControlEnv(key string) bool {
 	switch key {
-	case "GITHUB_ACTIONS", "GITHUB_REF_PROTECTED":
+	case "GITHUB_ACTIONS", "GITHUB_REF_PROTECTED", "GIT_EDITOR":
 		return true
 	}
 	return false
@@ -52,13 +50,9 @@ func checkArchiveSecrets(t *team) []checkSecret {
 
 // archiveSecretsFor lists the claim-scoped secrets of one claim directory —
 // its path and realpath, and its key (the directory name is the claim
-// credential) — plus the credential environment values, except the GitHub
-// runner metadata booleans classified by name: their values are platform
-// facts, not credentials, and treating them as exact secrets would rewrite
-// the JSON booleans true/false in archived originals into unquoted
-// [redacted] and break parseability. Every other credential value is an
-// exact secret by variable name alone — a genuine credential may be any
-// literal, including true/false/null.
+// credential) — plus the credential environment values. Exclude controls
+// by name so settings such as GIT_EDITOR=false do not corrupt JSON booleans
+// in archived originals. Actual credential values remain exact secrets.
 func archiveSecretsFor(claimDir, key string) []checkSecret {
 	byValue := map[string]string{}
 	add := func(v, repl string) {
@@ -83,10 +77,7 @@ func archiveSecretsFor(claimDir, key string) []checkSecret {
 		if !ok || k == "" || len(v) < 4 {
 			continue
 		}
-		if strings.HasPrefix(k, "CV_") || strings.HasPrefix(k, "CLICKVIBE_") || checkCredentialEnv(k) {
-			if githubCIMetadataEnv(k) {
-				continue
-			}
+		if checkCredentialEnv(k) && !archiveControlEnv(k) {
 			add(v, "[redacted]")
 		}
 	}

@@ -70,7 +70,7 @@ func TestTeamLogIsolatedPerSession(t *testing.T) {
 	c := Config{Server: srv.URL, Runtime: runtime}
 	j := p.Job{Claim: claim, Project: p.Project{Name: "demo", Path: t.TempDir()}, Issue: p.Issue{ID: "42"}}
 	err := Execute(context.Background(), c, token, j, func(ctx context.Context, j p.Job, m p.Models, dir string, s p.Sink, _ ...team.RunOption) (p.Result, error) {
-		return p.Result{Status: "ready"}, nil
+		return p.Result{Status: "no_changes"}, nil
 	})
 	if err != nil {
 		t.Fatalf("the run must succeed: %v", err)
@@ -90,7 +90,7 @@ func TestTeamLogIsolatedPerSession(t *testing.T) {
 	finished := recs[len(recs)-1]
 	wantField(t, finished, "msg", "team finished")
 	wantField(t, finished, "component", "runner")
-	wantField(t, finished, "status", "ready")
+	wantField(t, finished, "status", "no_changes")
 	if dur, ok := finished["duration_ms"].(float64); !ok || dur < 0 {
 		t.Fatalf("team finished must carry duration_ms, got %v", finished["duration_ms"])
 	}

@@ -543,6 +543,9 @@ func (s *Server) discardClaim(j p.Job) error {
 		s.leases.Unlock()
 		return nil
 	}
+	// The failed response contains only the execution projection. Recover
+	// with the lease's Server-side project and queue data.
+	j = l.Job
 	err = s.dropLeaseLocked(j.Claim)
 	s.leases.Unlock()
 	if j.Queue == nil {

@@ -382,18 +382,21 @@ func (s *Server) withMergeGuard(ctx context.Context, project string, fn func() e
 // itself: two issues parking at once must leave with distinct sequences,
 // and a direct merge in flight must see either both positions or a
 // strictly larger maximum, never a tie.
-func (s *Server) parkCandidate(ctx context.Context, pr p.Project, i p.Issue, d *decision, j p.Job, r p.Result, feedbackDigest string) error {
+func (s *Server) parkCandidate(ctx context.Context, pr p.Project, i p.Issue, d *decision, j p.Job, r p.Result, feedbackDigest string, acceptCandidate func() error) error {
+	if _, err := bindDeliveredSpec(d, digest(i), r); err != nil {
+		return err
+	}
+	if err := acceptCandidate(); err != nil {
+		return err
+	}
 	return s.withMergeGuard(ctx, pr.Name, func() error {
 		return s.parkCandidateLocked(ctx, pr, i, d, j, r, feedbackDigest)
 	})
 }
 
-// parkCandidateLocked is parkCandidate with the merge guard already held.
+// parkCandidateLocked records a verified task ref with the merge guard held.
 func (s *Server) parkCandidateLocked(ctx context.Context, pr p.Project, i p.Issue, d *decision, j p.Job, r p.Result, feedbackDigest string) error {
 	if err := s.laneEnsureSeq(ctx, pr, d); err != nil {
-		return err
-	}
-	if _, err := bindDeliveredSpec(d, digest(i), r); err != nil {
 		return err
 	}
 	d.resetQueueFailures()

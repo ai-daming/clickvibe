@@ -317,7 +317,7 @@ func redactSecrets(s string) string {
 		if v == "" {
 			continue
 		}
-		if (strings.HasPrefix(k, "CV_") || strings.HasPrefix(k, "CLICKVIBE_")) && !githubCIMetadataEnv(k) {
+		if strings.HasPrefix(k, "CV_") || strings.HasPrefix(k, "CLICKVIBE_") {
 			s = strings.ReplaceAll(s, v, "[redacted]")
 		}
 	}
