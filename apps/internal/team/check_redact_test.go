@@ -556,6 +556,31 @@ func TestRedactSecretsKeepsBareControlWordsWithoutCredentialEnv(t *testing.T) {
 	}
 }
 
+// GIT_EDITOR and GIT_PAGER name an editor or pager program, not a
+// credential: a control-word value like GIT_EDITOR=true (the shape this
+// runner's shell carries) must stay out of the exact-secret table,
+// whatever other credential variables are configured — otherwise the
+// literal true/false in archived JSON originals becomes an unquoted
+// [redacted]. A real credential variable keeps its exact-secret role.
+func TestArchiveBoundaryIgnoresGitEditorAndPagerValues(t *testing.T) {
+	t.Setenv("GIT_EDITOR", "true")
+	t.Setenv("GIT_PAGER", "false")
+	t.Setenv("GITHUB_TOKEN", "GH-CONTROL-ENV-SECRET-000000")
+	scrub := scrubTextWith(archiveSecretsFor("", ""))
+	for _, v := range []string{"true", "false"} {
+		if strings.Contains(scrub(`{"flag":`+v+`}`), "[redacted]") {
+			t.Fatalf("control value %q must not become an exact secret via GIT_ env", v)
+		}
+	}
+	if checkCredentialEnv("GIT_ASKPASS") != true || checkCredentialEnv("GIT_EDITOR") != false {
+		t.Fatalf("GIT_ credential classification changed: askpass=%v editor=%v",
+			checkCredentialEnv("GIT_ASKPASS"), checkCredentialEnv("GIT_EDITOR"))
+	}
+	if !strings.Contains(scrub("tok "+os.Getenv("GITHUB_TOKEN")), "[redacted]") {
+		t.Fatalf("a genuine credential value must still be redacted")
+	}
+}
+
 func TestGitConfigArchiveControlValues(t *testing.T) {
 	// Git accepts both global options and settings scoped to one URL.
 	for index, option := range map[string]string{
