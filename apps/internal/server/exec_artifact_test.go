@@ -274,7 +274,10 @@ func TestExecDiagnosticsQueryAfterLeaseEnds(t *testing.T) {
 }
 
 func TestExecArtifactRejectsLinkedArchiveAndRetriesBusyArchive(t *testing.T) {
-	t.Parallel()
+	// Not parallel: this test directly holds the archive reflock and asserts
+	// an immediate successful retry after releasing it. Under parallel sibling
+	// load the post-unlock PUT intermittently saw 503, so keep the lock
+	// lifetime assertion serial.
 	s, _, _, _ := setup(t, false)
 	j, err := s.Claim(t.Context())
 	if err != nil {

@@ -817,7 +817,10 @@ func TestArtifactWorkPossibleArchiveDerived(t *testing.T) {
 // intact. Repeated pin-then-sweep rounds never lose a keep or corrupt a
 // digest.
 func TestArtifactPinAndGCLockContention(t *testing.T) {
-	t.Parallel()
+	// Not parallel: this test directly holds the archive reflock while two
+	// goroutines contend for it (the internal concurrency below is kept).
+	// Keeping the test serial isolates its lock lifetime from parallel
+	// sibling tests, matching the sibling reflock-retry test.
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	body := "contended body"
