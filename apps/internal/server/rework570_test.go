@@ -328,7 +328,7 @@ func TestPausedUnknownPublishKeepsReceiptForResume(t *testing.T) {
 	s.hosts[pr.Name] = lk
 	ctx := t.Context()
 	d := decision{Hold: "needs_input", Detail: "Checking PR publication",
-		Delivery: &delivery{Issue: "opaque", Pending: "publish",
+		Delivery: &delivery{Issue: "opaque", Policy: policy(pr), Pending: "publish",
 			PR:     p.PR{ID: "pr", Head: seed.head, Base: seed.base, Branch: "clickvibe/opaque"},
 			Review: p.Review{Decision: "approve", Digest: digest(f.issues[0])}}}
 	if err := d.save(ctx, pr, "opaque"); err != nil {
