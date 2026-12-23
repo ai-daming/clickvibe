@@ -34,6 +34,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,20 +45,50 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// handbackNotes captures the Workers' committed heads over HTTP: the model
-// sandbox cannot write outside the claim workspace, and the runner
-// reclaims that workspace when the run ends, so the heads travel through
-// this test-owned server instead.
+// handbackNotes captures the Workers', the Reviewer's and the checks'
+// committed heads over HTTP: the model sandbox cannot write outside the
+// claim workspace, and the runner reclaims that workspace when the run
+// ends, so the heads travel through this test-owned server instead. The
+// /confirm endpoint is the synchronous handback gate for the Lead fixture:
+// it holds the request until the Server's own upload history shows a
+// confirmed save of both original heads as handed-back, unadopted workers
+// with no candidate, so the Lead's terminal exit can never race ahead of
+// the durable save. It answers 503 with the concrete gap when the bounded
+// deadline passes, which fails the fixture turn and with it the test —
+// without ever calling t.Fatal from the HTTP goroutine.
 type handbackNotes struct {
-	mu    sync.Mutex
-	heads map[string]string
-	srv   *httptest.Server
+	mu      sync.Mutex
+	heads   map[string]string
+	project p.Project
+	uploads func() []progressUploadRecord
+	srv     *httptest.Server
 }
 
-func newHandbackNotes(t *testing.T) *handbackNotes {
+func newHandbackNotes(t *testing.T, project p.Project, uploads func() []progressUploadRecord) *handbackNotes {
 	t.Helper()
-	n := &handbackNotes{heads: map[string]string{}}
+	n := &handbackNotes{heads: map[string]string{}, project: project, uploads: uploads}
 	n.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/confirm" {
+			deadline := time.Now().Add(30 * time.Second)
+			for {
+				n.mu.Lock()
+				heads := map[string]string{}
+				for k, v := range n.heads {
+					heads[k] = v
+				}
+				n.mu.Unlock()
+				reason, ok := handbackSaved(n.project, n.uploads(), heads)
+				if ok {
+					_, _ = w.Write([]byte("confirmed\n"))
+					return
+				}
+				if !time.Now().Before(deadline) {
+					http.Error(w, "handback confirmation not reached: "+reason, http.StatusServiceUnavailable)
+					return
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+		}
 		if r.URL.Path != "/head" {
 			http.NotFound(w, r)
 			return
@@ -86,6 +117,67 @@ func (n *handbackNotes) head(t *testing.T, member string) string {
 		t.Fatalf("worker %s never reported its committed head: %v", member, n.heads)
 	}
 	return head
+}
+
+// handbackSaved reports whether the Server's upload history already holds
+// a confirmed (status 200) save whose metadata records both original heads
+// as handed-back, unadopted workers with no integrated candidate. It runs
+// on the fixture HTTP goroutine, so it never touches testing state; ok is
+// false with the concrete missing fact while the boundary is not yet
+// durable.
+func handbackSaved(project p.Project, uploads []progressUploadRecord, heads map[string]string) (reason string, ok bool) {
+	original := map[string]string{"a": heads["a"], "b": heads["b"]}
+	for member, head := range original {
+		if head == "" {
+			return "worker " + member + " has not handed back yet", false
+		}
+	}
+	// Any confirmed snapshot may already carry the durable boundary, and
+	// the reasons of the newest snapshots win: earlier pending saves are
+	// superseded, not failures.
+	reason = "the Server has not confirmed a progress save yet"
+	for _, rec := range uploads {
+		if rec.status != http.StatusOK {
+			continue
+		}
+		out, err := exec.Command("git", "-C", project.Path, "show", "-s", "--format=%B",
+			rec.upload.Progress.Version).Output()
+		if err != nil {
+			reason = "progress commit " + rec.upload.Progress.Version + " unreadable: " + err.Error()
+			continue
+		}
+		meta, ok := p.ParseProgressCommitMessage(string(out))
+		if !ok {
+			reason = "progress commit " + rec.upload.Progress.Version + " carries unparsable metadata"
+			continue
+		}
+		if meta.Candidate != "" {
+			reason = "the Lead already integrated candidate " + meta.Candidate
+			continue
+		}
+		saved := map[string]p.ProgressWorker{}
+		for _, w := range meta.Workers {
+			saved[w.Member] = w
+		}
+		satisfies := true
+		for member, head := range original {
+			w, savedOk := saved[member]
+			if !savedOk {
+				reason = "worker " + member + " is not in the saved snapshot yet"
+				satisfies = false
+				break
+			}
+			if w.Head != head || !w.HandedBack || w.AdoptedBy != "" {
+				reason = fmt.Sprintf("worker %s saved as head=%s handed_back=%t adopted_by=%s", member, w.Head, w.HandedBack, w.AdoptedBy)
+				satisfies = false
+				break
+			}
+		}
+		if satisfies {
+			return "", true
+		}
+	}
+	return reason, false
 }
 
 // handbackModels builds the fixture models for one scenario run. The Lead
@@ -121,8 +213,11 @@ wait_idle() { i=0; while [ $i -lt 2400 ]; do call "{\"name\":\"cv_team\",\"argum
 case "$n" in
 1) call '{"name":"cv_assign","arguments":{"assignments":[{"id":"a","task":"Implement slice A"},{"id":"b","task":"Implement slice B"}]}}' ;;
 2) wait_idle a; wait_idle b
-   %[2]s
-   sleep 1 ;;
+   # Synchronous durable-boundary gate: the run may not end as a wait or a
+   # failure until the Server itself has saved both original heads as
+   # handed-back, unadopted workers with no candidate. A 503 after the
+   # bounded deadline fails this turn, and with it the whole test.
+   curl -fsS --noproxy '*' --max-time 40 %[2]s/confirm || exit 27 ;;
 3) echo 'WARN codex_skills_extension: Operation not permitted' >&2
    echo 'ERROR: %[3]s' >&2
    exit 12 ;;
@@ -192,22 +287,25 @@ func TestDevProgressTwoHandbacksAutoWaitAcrossRunners(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 180*time.Second)
 	defer cancel()
 	project := repo(t)
-	project.Checks = [][]string{{"test", "-f", "a.txt"}, {"test", "-f", "b.txt"}}
 	archive := t.TempDir()
 	desk, _ := open(t, project, archive)
+	httpd, uploads := serveCaptureProgress(t, desk, false)
+	defer httpd.Close()
+	notes := newHandbackNotes(t, project, uploads)
+	// The project checks record the HEAD they actually ran on through the
+	// same notes endpoint, so the executed checks can be tied to the exact
+	// delivered commit instead of only proving file existence.
+	project.Checks = [][]string{{"sh", "-ec", "test -f a.txt && test -f b.txt\ncurl -fsS --noproxy '*' -X POST --data-binary \"$(git rev-parse HEAD) checks\" " + notes.srv.URL + "/head >/dev/null"}}
 	issue, err := desk.Create(ctx, project.Name, "two handbacks then lead timeout", "implement both slices", "devprogress-handback")
 	if err != nil {
 		t.Fatal(err)
 	}
-	httpd, uploads := serveCaptureProgress(t, desk, false)
-	defer httpd.Close()
 
 	// ---- machine A: dispatch, both cv_done handbacks, Server-confirmed
 	// progress, then the Lead's Codex process exits with the routing
 	// timeout. The Lead never integrates anything. ----
 	bin := t.TempDir()
-	notes := newHandbackNotes(t)
-	models := handbackModels(t, bin, notes.srv.URL+"/head", waitForProgress(httpd, 1), "workspace routing discovery timed out")
+	models := handbackModels(t, bin, notes.srv.URL+"/head", notes.srv.URL, "workspace routing discovery timed out")
 	oldRuntime := t.TempDir()
 	cfg := node.Config{Server: httpd.URL, Runtime: oldRuntime, Capacity: 1, PollSeconds: 1, Models: models}
 	oldCap := &progressTeamCapture{}
@@ -315,12 +413,15 @@ git rev-parse HEAD > "$TMPDIR/candidate" || exit 24
 call '{"name":"cv_review","arguments":{"summary":"review both handed-back slices"}}'
 echo 'I finished this turn.'
 `, original["a"], original["b"]))
-	reviewerB := fake(t, binB, "reviewer", `cat >/dev/null
+	reviewerB := fake(t, binB, "reviewer", fmt.Sprintf(`cat >/dev/null
 test -f a.txt && test -f b.txt || exit 22
 grep -qx from-A a.txt && grep -qx more a.txt && grep -qx from-B b.txt || exit 22
-git rev-parse HEAD > "$TMPDIR/reviewed-head" || exit 22
+# The approving reviewer records its own HEAD, so the test can bind the
+# approval to the exact commit that is later merged — no unread scratch
+# files.
+curl -fsS --noproxy '*' -X POST --data-binary "$(git rev-parse HEAD) reviewer" %s/head >/dev/null || exit 24
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_approve","arguments":{"summary":"both slices verified"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
-`)
+`, notes.srv.URL))
 	modelsB := p.Models{Lead: leadB, Worker: fake(t, binB, "worker", "echo 'no slice may be re-dispatched on recovery' >&2\nexit 28\n"), Reviewer: reviewerB, TimeoutSeconds: 90}
 	newCap := &reviewJobCapture{}
 	cfg.Server, cfg.Runtime, cfg.Models = httpdB.URL, t.TempDir(), modelsB
@@ -350,6 +451,17 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	ps, e := deskCold.Items(ctx, project.Name)
 	if e != nil || len(ps) != 1 || !ps[0].PR.Merged || ps[0].PR.Head != git(t, project.Path, "rev-parse", "main") {
 		t.Fatalf("formal delivery facts: %+v %v", ps, e)
+	}
+	// The review record, the PR, the formal main branch, the reviewer's own
+	// HEAD and the HEAD the project checks executed on all name the same
+	// delivered commit.
+	if deliveryHead != ps[0].PR.Head {
+		t.Fatalf("review record head %s differs from the merged PR head %s", deliveryHead, ps[0].PR.Head)
+	}
+	for _, who := range []string{"reviewer", "checks"} {
+		if got := notes.head(t, who); got != deliveryHead {
+			t.Fatalf("%s ran on %s, want the delivered head %s", who, got, deliveryHead)
+		}
 	}
 	for _, ancestor := range []string{oldJob.Base, original["a"], original["b"]} {
 		if _, err := gitE(t, project.Path, "merge-base", "--is-ancestor", ancestor, deliveryHead); err != nil {
@@ -429,7 +541,8 @@ func TestDevProgressLeadPermissionDenialFailsInsteadOfWait(t *testing.T) {
 	defer httpd.Close()
 
 	bin := t.TempDir()
-	models := handbackModels(t, bin, newHandbackNotes(t).srv.URL+"/head", waitForProgress(httpd, 1), "permission denied")
+	notes := newHandbackNotes(t, project, uploads)
+	models := handbackModels(t, bin, notes.srv.URL+"/head", notes.srv.URL, "permission denied")
 	oldRuntime := t.TempDir()
 	cfg := node.Config{Server: httpd.URL, Runtime: oldRuntime, Capacity: 1, PollSeconds: 1, Models: models}
 	oldCap := &progressTeamCapture{}
