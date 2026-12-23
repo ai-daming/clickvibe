@@ -1,15 +1,15 @@
-import TurnIcon, { displayPhase } from './TurnIcon'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useState } from 'react'
 import { apiPost, apiTalk, discussionTimeout } from '../api/client'
 import type { ConvView, Item, Message } from '../api/types'
 import AttachmentEditor, { addPastedFiles, type AttachmentSet } from './AttachmentEditor'
-import MaterialView from './MaterialView'
-import SafeMarkdown from './SafeMarkdown'
-import { formatTime, mergeTimeline, roleName, turnOf } from '../lib/derive'
 import { newClientRef } from '../lib/attachments'
 import { conflictMessage, sameFiles, type PendingIntent } from '../lib/writeintent'
 import { safePRUrl } from '../lib/url'
 import ApproveButton, { type ApprovalProps } from './ApproveButton'
+import ChatHeader from './ChatHeader'
+import ChatTimeline from './ChatTimeline'
+
+export { devDividerApplies, devDividerIndex } from './ChatTimeline'
 
 // ChatPane is the non-breaking single conversation flow: the same timeline
 // and the same composer survive issue creation. Before binding, the round
@@ -29,14 +29,10 @@ interface Props extends ApprovalProps {
 
 export default function ChatPane({ conv, issueMessages, item, modelEnabled, roundTimeoutMs, ...approval }: Props) {
   const { actionBusy, onActionBusyChange, onConflict, onRefresh } = approval
-  const turn = turnOf(conv, item, modelEnabled)
-  const phase = displayPhase(turn.phase, item)
-  const title = conv.issue_id && (item?.issue.title || conv.drafts[conv.drafts.length - 1]?.title)
   const [text, setText] = useState('')
   const [atts, setAtts] = useState<AttachmentSet>({ files: [], refs: [] })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [menuOpen, setMenuOpen] = useState(false)
   // Attachments already delivered by a successful files-only talk of the
   // pending reply. The reply action cannot carry files, so when it fails
   // after the upload succeeded, a retry must resubmit only the reply
@@ -56,24 +52,11 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, roun
   // upload). Editing the reply text never changes it; replacing the File
   // objects or the valid references does.
   const [pendingUpload, setPendingUpload] = useState<{ requestId: string; refsJson: string; files: File[] } | null>(null)
-  const scrollRef = useRef<HTMLDivElement>(null)
-  const stuckToBottom = useRef(true)
 
   // Preserve typed input across refreshes: ChatPane re-renders when the
   // discussion updates but is not remounted (keyed by the selected view),
   // so text and attachments simply stay where the user left them.
-  useEffect(() => {
-    const el = scrollRef.current
-    if (el && stuckToBottom.current) el.scrollTop = el.scrollHeight
-  }, [conv.messages, issueMessages])
-
   const devMode = !!conv.issue_id
-  // The timeline of record: the snapshot's own history (pre-binding
-  // requirement chat and local server notices) unioned with the issue-side
-  // discussion (Lead questions, dev comments, own server notices), without
-  // duplicated bound messages; an empty or failed discussion read keeps the
-  // snapshot so the pane never blanks and pre-issue history never vanishes.
-  const timeline = mergeTimeline(conv.messages, issueMessages)
   const draft = pendingDraft(conv)
   // Reconcile an unchanged operation on its original endpoint even after a
   // poll. An edited message uses the ticket's current status. An attachment
@@ -292,102 +275,8 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, roun
 
   return (
     <section aria-label="对话" className="flex h-full min-h-0 flex-col">
-      <header className="flex items-center gap-2 border-b border-line px-4 py-2">
-        {title && (
-          <h1 title={title} className="min-w-0 truncate text-lg font-semibold max-sm:text-base">
-            {title}
-          </h1>
-        )}
-        <span className={`cv-badge shrink-0 tone-${phase}`}>
-          <TurnIcon phase={phase} />
-          {turn.label}
-        </span>
-        {conv.archived_at && <span className="text-xs text-inkMuted">已归档</span>}
-        <div className="relative ml-auto shrink-0">
-          <button
-            type="button"
-            aria-label="更多操作"
-            aria-expanded={menuOpen}
-            onClick={() => setMenuOpen((v) => !v)}
-            className="rounded-md px-2 py-1 text-sm text-inkMuted hover:bg-surfaceRaised"
-          >
-            更多
-          </button>
-          {menuOpen && (
-            <div
-              role="menu"
-              className="absolute right-0 z-20 mt-1 w-48 rounded-lg bg-surfaceRaised py-1 shadow-lg ring-1 ring-line"
-            >
-              {item?.issue.url && (
-                <a
-                  role="menuitem"
-                  href={item.issue.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="block px-3 py-1.5 text-sm hover:bg-surface"
-                >
-                  查看 GitHub Issue
-                </a>
-              )}
-              {item && ['available', 'starting', 'running', 'blocked', 'approval'].includes(item.status) && (
-                <button role="menuitem" type="button" disabled={actionBusy} onClick={() => void doAction('pause')} className="block w-full px-3 py-1.5 text-left text-sm hover:bg-surface">
-                  暂停
-                </button>
-              )}
-              {item && ['paused', 'needs_input'].includes(item.status) && (
-                <button role="menuitem" type="button" disabled={actionBusy} onClick={() => void doAction('resume')} className="block w-full px-3 py-1.5 text-left text-sm hover:bg-surface">
-                  恢复
-                </button>
-              )}
-              {item && !['closed', 'cancelled'].includes(item.status) && (
-                <button
-                  role="menuitem"
-                  type="button"
-                  disabled={actionBusy}
-                  onClick={() => {
-                    if (window.confirm('确认取消该工单？')) void doAction('cancel')
-                  }}
-                  className="block w-full px-3 py-1.5 text-left text-sm text-danger hover:bg-surface"
-                >
-                  取消工单
-                </button>
-              )}
-              {!item && <span className="block px-3 py-1.5 text-xs text-inkMuted">建单后可用工单操作</span>}
-            </div>
-          )}
-        </div>
-      </header>
-
-      <div
-        ref={scrollRef}
-        onScroll={(e) => {
-          const el = e.currentTarget
-          stuckToBottom.current = el.scrollTop + el.clientHeight >= el.scrollHeight - 24
-        }}
-        className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3"
-      >
-        {timeline.map((m, i) => {
-          return (
-            <div key={i}>
-              {conv.issue_id && devDividerApplies(conv, timeline, i) && <IssueDivider conv={conv} />}
-              <div className={`msg msg-${m.role} rounded-lg px-3 py-2 text-sm ${m.role === 'user' ? 'bg-accentSoft' : 'bg-surfaceRaised'}`}>
-                <div className="mb-0.5 flex items-baseline gap-2 text-xs text-inkMuted">
-                  <span className="font-medium">{roleName(m.role)}</span>
-                  <span>{formatTime(m.at)}</span>
-                </div>
-                {!(draft?.isLast && i === timeline.length - 1 && !m.attachments?.length) && (
-                  <SafeMarkdown text={m.text} />
-                )}
-                {(m.attachments ?? []).map((a, j) => (
-                  <MaterialView key={j} convID={conv.id} a={a} />
-                ))}
-              </div>
-            </div>
-          )
-        })}
-        {conv.issue_id && devDividerApplies(conv, timeline, timeline.length) && <IssueDivider conv={conv} />}
-        <RoundStream conv={conv} />
-      </div>
+      <ChatHeader conv={conv} item={item} modelEnabled={modelEnabled} actionBusy={actionBusy} onAction={doAction} />
+      <ChatTimeline conv={conv} issueMessages={issueMessages} hideLastDraftText={draft?.isLast ?? false} />
 
       <div className="space-y-2 border-t border-line px-4 py-3">
         {draft && (
@@ -595,80 +484,4 @@ export function pendingDraft(conv: ConvView) {
   const record = conv.drafts.find((d) => d.version === last.draft_version)
   if (!record) return null
   return { view: record, isLast: true }
-}
-
-// Exported for tests: the divider placement rule is pure and pins the
-// non-fragmentation contract.
-export function devDividerIndex(conv: ConvView, messages: Message[]): number {
-  // The divider sits before the first message that arrived after the issue
-  // was confirmed; when every message predates the confirmation (or none
-  // exist yet) it sits at the end of the timeline. Exactly one index is
-  // returned so the timeline can never render a second divider.
-  const times = Object.values(conv.confirms ?? {})
-    .map((r) => r.at)
-    .filter(Boolean)
-    .map((at) => Date.parse(at))
-    .filter((t) => !Number.isNaN(t))
-    .sort((a, b) => a - b)
-  const receiptAt = times[times.length - 1]
-  if (receiptAt === undefined) return messages.length
-  const i = messages.findIndex((m) => Date.parse(m.at) > receiptAt)
-  return i === -1 ? messages.length : i
-}
-
-export function devDividerApplies(conv: ConvView, messages: Message[], index: number): boolean {
-  return index === devDividerIndex(conv, messages)
-}
-
-function IssueDivider({ conv }: { conv: ConvView }) {
-  return (
-    <div className="my-2 flex items-center gap-2 text-xs text-inkMuted" data-testid="issue-divider">
-      <span className="h-px flex-1 bg-line" />
-      <span>
-        {conv.reused ? '已沿用' : '已创建'} Issue #{conv.issue_id}
-      </span>
-      <span className="h-px flex-1 bg-line" />
-    </div>
-  )
-}
-
-// Live action stream of the current intake round, when the conversation
-// snapshot carries one (forward-compatible with #602/#603).
-function RoundStream({ conv }: { conv: ConvView }) {
-  const r = conv.round
-  const details = useMemo(() => (Array.isArray(r?.events) ? r.events : []), [r])
-  if (!r) return null
-  const running = r.state === 'running'
-  const failed = r.state === 'failed'
-  const last = details[details.length - 1]
-  return (
-    <div className={`rounded-lg px-3 py-2 text-xs ring-1 ${failed ? 'bg-danger/10 ring-danger/30' : running ? 'bg-accentSoft ring-accent/30' : 'bg-surfaceRaised ring-line'}`} data-testid="round-stream">
-      <div className="flex items-center gap-2">
-        <span className={`rounded px-1.5 py-0.5 text-white ${running ? 'bg-accent' : failed ? 'bg-danger' : 'bg-ok'}`}>
-          {running ? '进行中' : failed ? '失败' : '已完成'}
-        </span>
-        <span className="text-inkMuted">
-          {running ? last?.summary || '正在整理本轮动作…' : failed ? '本轮动作流已结束' : `本轮动作 ${details.length} 步，已折叠留存`}
-        </span>
-      </div>
-      {details.length > 0 && (
-        <details className="mt-1">
-          <summary className="cursor-pointer text-inkMuted">{running ? '展开进行中的动作' : '展开本轮动作记录'}</summary>
-          <ul className="mt-1 space-y-0.5">
-            {details.map((e, i) => (
-              <li key={i}>
-                {e.at ? <span className="mr-1 text-inkMuted">{new Date(e.at).toLocaleTimeString()}</span> : null}
-                {e.summary || e.phase}
-              </li>
-            ))}
-          </ul>
-        </details>
-      )}
-      {failed && r.error && (
-        <div role="alert" className="mt-1 text-danger">
-          {r.error}
-        </div>
-      )}
-    </div>
-  )
 }
