@@ -15,6 +15,7 @@ import (
 func (c *Client) uploadProgress(ctx context.Context, meta p.ProgressCommitMeta, version, expected, bundlePath string) (progressOutcome, string, error) {
 	upload := p.ProgressUpload{Progress: p.JobProgress{
 		Ref:       c.progressRef,
+		Start:     meta.Start,
 		Candidate: meta.Candidate,
 		Base:      meta.Base,
 		Target:    meta.Target,

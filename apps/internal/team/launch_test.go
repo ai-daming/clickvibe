@@ -94,6 +94,18 @@ func withoutNamespaceSandbox(t *testing.T) {
 	t.Cleanup(func() { fsboxToolPath = old })
 }
 
+// useSandboxStandinIfNestedDenied must be called by a serial test before
+// any t.Parallel call, because the stand-in replaces a package global.
+func useSandboxStandinIfNestedDenied(t *testing.T) bool {
+	t.Helper()
+	if !nestedSandboxDenied() {
+		return false
+	}
+	t.Log("using sandbox stand-in: macOS denied the nested sandbox probe")
+	withoutNamespaceSandbox(t)
+	return true
+}
+
 // withLaunchJournalForTest is the test-only journal injection point: a
 // run's capture has no switch, so production offers no replacement path —
 // tests that must observe per-launch records through a recorder attach it

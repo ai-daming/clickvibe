@@ -76,7 +76,11 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 		switch op {
 		case p.ClaimAny, p.ClaimQueue, p.ClaimWork:
 			var j p.Job
-			j, e = s.claim(context.WithValue(ctx, claimRunnerKey{}, requestRunner(r, log.secrets)), op)
+			ctx = context.WithValue(ctx, claimRunnerKey{}, requestRunner(r, log.secrets))
+			if op != p.ClaimQueue && r.Header.Get(p.ProgressCapabilityHeader) == p.ProgressFormatV2 {
+				ctx = context.WithValue(ctx, claimProgressFormatKey{}, p.ProgressFormatV2)
+			}
+			j, e = s.claim(ctx, op)
 			if e == nil && j.Claim == "" {
 				w.WriteHeader(204)
 				return
