@@ -139,6 +139,17 @@ func (h *gatingHost) reachedHeads() []string {
 	return append([]string(nil), h.mergeHeads...)
 }
 
+// mergeWaiters reports how many goroutines are currently parked on the
+// project's merge guard. It reads the guard's own waiter queue, so a test
+// can confirm a waiter truly sits on the guard instead of guessing from
+// wall-clock timing.
+func mergeWaiters(s *Server, project string) int {
+	l := s.pl(project)
+	l.merge.mu.Lock()
+	defer l.merge.mu.Unlock()
+	return len(l.merge.waiters)
+}
+
 // TestActIndependentIssuesHostWait: while issue A's Act waits inside a
 // blocked Host.Get, issue B's human reply — and read-only queries — must
 // complete independently.
@@ -293,19 +304,40 @@ func TestActApproveHoldsMergeGuard(t *testing.T) {
 		t.Fatalf("second approval must wait on the merge guard while A is inside the merge write: %v", err)
 	case <-time.After(150 * time.Millisecond):
 	}
+	// The guard's own waiter queue proves deterministically that B's Act is
+	// parked exactly on the merge guard — not stalled somewhere earlier on a
+	// loaded machine — while the unchanged heads snapshot proves B has not
+	// reached the merge write ahead of A.
+	waitFor(t, "B to park on the merge guard", func() bool {
+		return mergeWaiters(s, pr.Name) == 1
+	})
 	if heads := g.reachedHeads(); len(heads) != 1 {
 		t.Fatalf("issue B must not reach the merge write before A leaves the guard: %+v", heads)
 	}
 
 	g.releaseMerge(r1.Head)
+	// Releasing the guard hands the permit straight to B, the queue's head
+	// waiter. Waiting on the observable merge order — not on a clock — is
+	// what carries the guard's serialization guarantee; the close and the
+	// decision save after the merge run outside the guard and are only
+	// fixture follow-through.
+	waitFor(t, "B to reach the merge write after A leaves the guard", func() bool {
+		heads := g.reachedHeads()
+		return len(heads) == 2 && heads[0] == r1.Head && heads[1] == r2.Head
+	})
+	// Completion of both approvals (post-merge close and decision save,
+	// outside the guard) is collected without a load-sensitive wall clock;
+	// the generous bound only detects an actual hang — a lost guard permit
+	// or a wedged finalizer — not machine slowness, since both merges are
+	// already confirmed above.
 	for _, ch := range []chan error{aDone, bDone} {
 		select {
 		case err := <-ch:
 			if err != nil {
 				t.Fatalf("approvals failed: %v", err)
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("approval did not finish after the merge was released")
+		case <-time.After(30 * time.Second):
+			t.Fatal("approval wedged after both merges were confirmed (deadlock, not load)")
 		}
 	}
 	if f.merges != 2 {
