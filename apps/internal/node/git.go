@@ -302,6 +302,13 @@ func (c *Client) uploadBundle(ctx context.Context, r p.Result, bundle string) er
 	req.Header.Set("Content-Type", w.FormDataContentType())
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("X-ClickVibe-Claim", c.key)
+	// The Server rejects a revoked claim before reading the streamed body and
+	// then closes the connection. Without 100-continue the Runner may still be
+	// writing the bundle when that close lands, turning the revocation into a
+	// transport error instead of the 409 that maps to ErrRevoked. With the
+	// Expect header the transport holds the body until the Server asks for it,
+	// so an early 409 arrives before any bundle bytes cross the wire.
+	req.Header.Set("Expect", "100-continue")
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return c.localFailure(fmt.Errorf("bundle delivery: %w", err))
