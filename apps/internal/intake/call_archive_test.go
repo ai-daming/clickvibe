@@ -538,7 +538,7 @@ esac`)
 		fake, srvURL := newFakeArchiveServer(t, map[string]protocol.IntakeScope{"archive-token-1": scope})
 		script := writeFakeCLI(t, "recheck", `
 cat >/dev/null
-curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_draft","arguments":{"title":"复核草稿","body":"复核正文","duplicates":[]}}}' "$CLICKVIBE_MCP" >/dev/null || exit 24
+curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_recheck_duplicates","arguments":{"duplicates":[]}}}' "$CLICKVIBE_MCP" >/dev/null || exit 24
 printf '无重复。'`)
 		cfg := Config{Server: srvURL, DataDir: t.TempDir(), Model: []string{script}, ModelTimeout: 10}
 		h := Handler(cfg, "intake-token")
