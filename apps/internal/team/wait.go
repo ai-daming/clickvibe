@@ -298,7 +298,7 @@ func (t *team) waitResult(ctx context.Context, w *extSignal) (protocol.Result, e
 	if !w.retryAt.IsZero() {
 		resetNote = fmt.Sprintf("\n预计恢复时间：%s", w.retryAt.Format("2006-01-02 15:04:05"))
 	}
-	summary := fmt.Sprintf("%s；系统将按退避计划自动重新领取并继续，无需人工介入。%s\n原因：%s\n已写入执行记录的过程与结论会保留；尚未记录的进行中工作不会保留，恢复后的执行从已保存的记录继续。", head, resetNote, w.cause)
+	summary := fmt.Sprintf("%s；系统将按退避计划到时重新检查；若届时仍符合领取条件将自动继续，无需人工介入。%s\n原因：%s\n已写入执行记录的过程与结论会保留；尚未记录的进行中工作不会保留，恢复后的执行从已保存的记录继续。", head, resetNote, w.cause)
 	t.mu.Lock()
 	written := w.logged
 	t.mu.Unlock()

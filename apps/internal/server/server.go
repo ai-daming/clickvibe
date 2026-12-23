@@ -425,7 +425,7 @@ func (s *Server) release(key string, issue p.Issue, d *decision) error {
 		return err
 	}
 	s.leases.Unlock()
-	it := s.item(l.Job.Project.Name, issue, *d)
+	it := s.releaseItem(l.Job.Project.Name, issue, d)
 	s.progressChanged(it.Project, issue, false)
 	// The finish prefix names a genuinely ended run: a release that hands
 	// the issue back while an automatic wait (CI checks, backoff, queue)
@@ -500,12 +500,28 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		}
 	case l.Job.Claim != "":
 		x.Status = "starting"
+	case autoWaiting(&d) && !admits(s.projects[n], i):
+		// A persisted auto-wait whose issue no longer admits (#793): the
+		// backoff stays the schedule, but the explanation tracks the
+		// current labels — a confirmed exclusion never presents the due
+		// retry as a guaranteed continuation, and a historical wait reads
+		// through today's admission facts. The structured wait fields stay
+		// unset: no notice promises the due retry while the labels keep
+		// the issue out of the claim pool.
+		x.Status = "blocked"
+		x.Detail = waitEligibilityDetail(s.projects[n], i, d.Wait, nil)
 	case autoWaiting(&d):
 		// A persisted auto-wait — running, or already due but not yet
 		// re-scheduled — reads as an automatic wait with its absolute next
-		// retry. The approval, question or queue marker the wait
-		// interrupted stays beneath it: an automatic wait never presents a
-		// human to-do, not even for the moment between due and re-drive.
+		// retry. The issue copy here is fresh (Item and List both read the
+		// host live), so the render always honors the current labels (#793):
+		// an exclusion renders above, a removed label or a recovered lookup
+		// restores the automatic reading. The approval, question or queue
+		// marker the wait interrupted stays beneath it: an automatic wait
+		// never presents a human to-do, not even for the moment between due
+		// and re-drive. The release announcement is the one render from the
+		// stale claim-time copy — releaseItem keeps the handoff annotation
+		// there.
 		x.Status = "blocked"
 		x.WaitKind = d.Wait.Kind
 		next := d.Wait.Next.UTC()
@@ -677,10 +693,13 @@ func (s *Server) Create(ctx context.Context, name, title, body, id string) (p.Is
 // resolvePending resolves one pending delivery and emits the approval
 // receipt it completed. Caller holds the issue's keyed lock.
 func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d *decision, failures *error) {
-	if d.Hold == "paused" || d.Hold == "cancelled" {
+	if d.Hold == "paused" || d.Hold == "cancelled" || preMergeHold(d) {
 		// A human-held record never auto-recovers — not even a pending
 		// merge, review or close receipt. The resume drives the same
-		// reconciliation under the human's decision.
+		// reconciliation under the human's decision. A pre-merge breakpoint
+		// (#688) holds the same way: its spent-wait check below must never
+		// pause the record over a residual wait, and the due pass must
+		// never re-drive land past the human.
 		return
 	}
 	if waiting(d, s.now()) {
@@ -935,8 +954,27 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if d.Hold == "cancelled" && a.Action != "cancel" {
 		return s.refuseEffect(a, "work on this issue was cancelled", "hold=cancelled")
 	}
+	if a.Action == "resume" && preMergeHold(&d) {
+		// A pre-merge failure left a resumable breakpoint (#688): the human's
+		// resume reconciles the remote read-only and continues the merge —
+		// never a fresh Team over the unchanged candidate. land re-judges
+		// every gate: a changed issue, policy, baseline, a real conflict or
+		// an externally merged PR still follows the existing rules.
+		if err := s.auditAction(a, "accepted", "", "恢复合入断点：核对远端状态后直接续接合入，不再重拉整轮 Team"); err != nil {
+			return err
+		}
+		d.Hold = "approval"
+		return s.recover(ctx, pr, i, &d)
+	}
 	if d.Delivery != nil && d.Delivery.Pending != "" && d.Delivery.Pending != "checks" && d.Delivery.Pending != "gate" {
 		if a.Action != "resume" {
+			if preMergeHold(&d) {
+				// No merge write was ever issued at this breakpoint (#688):
+				// the generic unverified-write wording would misstate the
+				// fact. The human pause asks for the resume that continues
+				// the merge.
+				return s.refuseEffect(a, "合入前检查已暂停，请先点击「恢复」继续合入", "pending="+d.Delivery.Pending)
+			}
 			return s.refuseEffect(a, "上一次交付写入结果未核实，请先恢复以核对实际结果", "pending="+d.Delivery.Pending)
 		}
 		if d.Hold == "paused" {
