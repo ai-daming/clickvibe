@@ -220,13 +220,30 @@ func classifyCommandFailureWithEvidence(argv, rawArgv []string, err error, stder
 	if hasEvidence {
 		causeSource += "\nclaude stdout " + string(ev.Source) + ": " + ev.Text
 	}
+	// Codex failure logs can mix echoed task text, nonfatal skill warnings,
+	// reconnect progress and the terminal error. Classification and the
+	// diagnostic judge the same selected exit evidence; every other CLI
+	// keeps the complete cause text.
+	evidenceSource := protocol.SelectModelFailureEvidence(rawArgv, causeSource)
+	label := filepath.Base(argv[0])
+	if isCodexCLI(rawArgv) {
+		label = filepath.Base(rawArgv[0])
+	}
 	var e error
-	if authNote := codexAuthFailureNote(rawArgv, causeSource); authNote != "" {
-		e = fmt.Errorf("%s: %s", filepath.Base(argv[0]), authNote)
+	if authNote := codexAuthFailureNote(rawArgv, evidenceSource); authNote != "" {
+		e = fmt.Errorf("%s: %s", label, authNote)
 	} else if hasEvidence {
-		e = fmt.Errorf("%s: %s", filepath.Base(argv[0]), claudeFailureDiagnostic(exitSource, ev))
+		e = fmt.Errorf("%s: %s", label, claudeFailureDiagnostic(exitSource, ev))
+	} else if evidenceSource != causeSource {
+		display := evidenceSource
+		if display == "" {
+			display = err.Error()
+		} else if !strings.Contains(display, err.Error()) {
+			display = err.Error() + "\n" + display
+		}
+		e = fmt.Errorf("%s: %s", label, tailLine(redactSecrets(display)))
 	} else {
-		e = fmt.Errorf("%s: %s", filepath.Base(argv[0]), redactSecrets(tailLine(causeSource)))
+		e = fmt.Errorf("%s: %s", label, redactSecrets(tailLine(causeSource)))
 	}
 	if len(rawArgv) > 0 {
 		mf := protocol.ClassifyModelFailure(rawArgv, causeSource, time.Now())
