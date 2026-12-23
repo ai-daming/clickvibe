@@ -162,6 +162,22 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		if e := s.armWaitUntil(ctx, pr, i, &d, "model", p.DiagnosticTail(r.Summary), proofUnknown, r.RetryAt, false, false); e != nil {
 			return e
 		}
+		// The handoff note of a live automatic wait must state the current
+		// admission, not the claim-time snapshot: the exclusion may have
+		// been added during the run (#793). A fresh read decides; a failed
+		// read stays unknown — never a confirmed exclusion, never a
+		// guaranteed recovery. The schedule the backoff armed stays
+		// untouched. An exhausted wait returned as a human pause keeps its
+		// own recovery wording: no automatic wait is left to annotate, and
+		// the extra admission read would overwrite the pause's reason with
+		// automatic-wait phrasing.
+		if autoWaiting(&d) {
+			if fresh, gerr := h.Get(ctx, i.ID); gerr != nil || !admits(pr, fresh) {
+				if e := s.annotateWaitEligibility(ctx, pr, i, &d, fresh, gerr); e != nil {
+					return e
+				}
+			}
+		}
 		return s.release(key, i, &d)
 	}
 	// Retain a verified candidate across a transient platform read, so the
