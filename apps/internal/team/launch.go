@@ -420,3 +420,7 @@ func (t *tappedLaunchWriter) Write(p []byte) (int, error) {
 	t.cap.write(t.stream, p)
 	return t.w.Write(p)
 }
+
+func (t *tappedLaunchWriter) failureEvidence() (claudeFailureEvidence, bool) {
+	return claudeFailureFromWriter(t.w)
+}
