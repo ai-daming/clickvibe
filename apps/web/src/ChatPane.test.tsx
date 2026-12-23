@@ -122,7 +122,7 @@ describe('ChatPane: decision cards', () => {
     const conv = makeConv({ issue_id: '42' })
     const user = userEvent.setup()
     renderChat(conv, item)
-    expect(screen.getByTestId('decision-approve')).toHaveTextContent('abc123def4')
+    expect(screen.getByTestId('delivery-approval-card')).toHaveTextContent('abc123def4')
     await user.click(screen.getByRole('button', { name: '批准交付' }))
     await vi.waitFor(() => {
       expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1)
