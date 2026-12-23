@@ -51,6 +51,7 @@ export default function Workspace({ focusIssue, onFocusConsumed }: WorkspaceProp
   // still held, and it can never be shown against B.
   const [issueDiscussion, setIssueDiscussion] = useState<{ convId: string; issueId: string; messages: Message[] } | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [detailError, setDetailError] = useState<string | null>(null)
   const [listError, setListError] = useState<string | null>(null)
   const [listLoaded, setListLoaded] = useState(false)
   const [projectFilter, setProjectFilter] = useState('')
@@ -65,6 +66,19 @@ export default function Workspace({ focusIssue, onFocusConsumed }: WorkspaceProp
   const convGen = useRef(0)
   const listGen = useRef(0)
   const itemsGen = useRef(0)
+  // The conversation the user intends to view, updated the moment a
+  // selection is made (not on render): refreshes started by an older
+  // view must follow the new target, never reopen the old conversation
+  // after they return.
+  const selectedIdRef = useRef<string | null>(null)
+  // Id of the conversation currently displayed; a failed refresh of the
+  // same conversation keeps its snapshot (and the composer input) alive.
+  const displayedIdRef = useRef<string | null>(null)
+  const [approvalError, setApprovalError] = useState<{ intent: object; message: string } | null>(null)
+  // Conflict (409) notice from the desk approve entries. It must survive
+  // a head change and entry remounts, so it lives here and only clears
+  // on the next approve attempt, a selection change or a new requirement.
+  const [deskNotice, setDeskNotice] = useState<string | null>(null)
 
   const itemOf = useCallback(
     (c: ConvView) => {
@@ -114,8 +128,11 @@ export default function Workspace({ focusIssue, onFocusConsumed }: WorkspaceProp
       try {
         const c = await apiGet<ConvView>(`/api/conversations/${encodeURIComponent(id)}`)
         if (mine !== convGen.current) return // switched away mid-flight: drop
+        setDetailError(null)
         setConv(normalizeConvView(c))
         setSelectedId(id)
+        selectedIdRef.current = id
+        displayedIdRef.current = id
         setError(null)
         if (c.issue_id && c.project) {
           // The bound conversation snapshot carries only the user's own
@@ -140,8 +157,16 @@ export default function Workspace({ focusIssue, onFocusConsumed }: WorkspaceProp
         }
       } catch (err) {
         if (mine !== convGen.current) return
-        setConv(null)
-        setError(err instanceof Error ? err.message : '读取会话失败')
+        const message = err instanceof Error ? err.message : '读取会话失败'
+        if (displayedIdRef.current === id) {
+          // A refresh of the conversation the user is looking at failed:
+          // keep the last snapshot and the composer (typed input never
+          // drops); surface the failure in the corner banner instead.
+          setDetailError(message)
+        } else {
+          setConv(null)
+          setError(message)
+        }
       }
     },
     [],
@@ -191,6 +216,9 @@ export default function Workspace({ focusIssue, onFocusConsumed }: WorkspaceProp
 
   const select = useCallback(
     (id: string) => {
+      selectedIdRef.current = id
+      setDeskNotice(null)
+      setDetailError(null)
       void openConv(id)
       setMobilePane('chat')
       setListOpen(false)
@@ -198,19 +226,32 @@ export default function Workspace({ focusIssue, onFocusConsumed }: WorkspaceProp
     [openConv],
   )
 
-  const refreshSelected = useCallback(async () => {
-    if (issueTarget) await openIssueDiscussion(issueTarget.project, issueTarget.issue)
-    else if (selectedId) await openConv(selectedId)
-    void refreshList()
-    void refreshItems()
-  }, [issueTarget, selectedId, openConv, openIssueDiscussion, refreshList, refreshItems])
+  const refreshSelected = useCallback(
+    async (origin?: string) => {
+      // A refresh belongs to the conversation it was started from: if the
+      // user has already moved elsewhere, only the list/items get
+      // refreshed — the old conversation is never reopened.
+      const target = selectedIdRef.current
+      if (target && (!origin || target === origin)) {
+        if (issueTarget) await openIssueDiscussion(issueTarget.project, issueTarget.issue)
+        else await openConv(target)
+      }
+      void refreshList()
+      void refreshItems()
+    },
+    [issueTarget, openConv, openIssueDiscussion, refreshList, refreshItems],
+  )
 
   const newRequirement = useCallback(() => {
     convGen.current++ // in-flight detail responses die here
+    selectedIdRef.current = null
+    displayedIdRef.current = null
     setSelectedId(null)
     setConv(null)
     setIssueTarget(null)
     setIssueDiscussion(null)
+    setDeskNotice(null)
+    setDetailError(null)
     setDiscussionItem(null)
     setError(null)
     setListOpen(false)
@@ -218,6 +259,10 @@ export default function Workspace({ focusIssue, onFocusConsumed }: WorkspaceProp
 
   const onCreated = useCallback(
     (turn: TalkTurn) => {
+      selectedIdRef.current = turn.conversation_id
+      displayedIdRef.current = turn.conversation_id
+      setDeskNotice(null)
+      setDetailError(null)
       setConv({
         id: turn.conversation_id,
         kind: 'web',
@@ -290,6 +335,22 @@ export default function Workspace({ focusIssue, onFocusConsumed }: WorkspaceProp
     [selectedId, conv, itemOf],
   )
 
+  const approveIntent = useMemo(() => ({ current: null as string | null }),
+    [conv?.id, conv?.project, conv?.issue_id, selectedTurn?.status, selectedTurn?.pr?.head])
+  const approval = {
+    approveIntent,
+    actionBusy,
+    onActionBusyChange: setActionBusy,
+    onConflict: (message: string | null) => {
+      if (selectedIdRef.current === conv?.id) setDeskNotice(message)
+    },
+    onApprovalError: (message: string | null) => {
+      if (selectedIdRef.current === conv?.id) setApprovalError(message ? { intent: approveIntent, message } : null)
+    },
+    onRefresh: () => void refreshSelected(conv?.id),
+  }
+  const notice = detailError ?? (approvalError?.intent === approveIntent ? approvalError.message : null)
+
   return (
     <div className="flex min-h-0 flex-1" data-testid="workspace">
       <div className={`${listOpen ? 'fixed inset-0 z-40 bg-surface lg:static lg:z-auto' : 'hidden lg:block'} lg:border-r lg:border-line`}>
@@ -310,6 +371,16 @@ export default function Workspace({ focusIssue, onFocusConsumed }: WorkspaceProp
 
       {conv ? (
         <div className="flex min-h-0 flex-1 flex-col lg:grid lg:grid-cols-2">
+          {notice && (
+            <div role="alert" className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger lg:col-span-2">
+              {notice}
+            </div>
+          )}
+          {deskNotice && (
+            <div role="status" data-testid="desk-notice" className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger lg:col-span-2">
+              {deskNotice}
+            </div>
+          )}
           <section className={`flex min-h-0 flex-col ${mobilePane === 'chat' ? '' : 'hidden lg:flex'}`}>
             <ChatPane
               key={conv.id}
@@ -323,20 +394,14 @@ export default function Workspace({ focusIssue, onFocusConsumed }: WorkspaceProp
               }
               item={selectedTurn}
               modelEnabled={modelEnabled}
-              actionBusy={actionBusy}
-              onActionBusyChange={setActionBusy}
-              onRefresh={() => void refreshSelected()}
-              onActionError={setError}
+              {...approval}
             />
           </section>
           <div className={`min-h-0 ${mobilePane === 'details' ? '' : 'hidden lg:block'}`}>
             <Canvas
               conv={conv}
               item={selectedTurn}
-              actionBusy={actionBusy}
-              onActionBusyChange={setActionBusy}
-              onRefresh={() => void refreshSelected()}
-              onActionError={setError}
+              {...approval}
             />
           </div>
         </div>
