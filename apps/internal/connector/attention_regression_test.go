@@ -35,7 +35,7 @@ type attnFake struct {
 	postFailAfter int // 1-based: fail text replies from this count on (0 never)
 	postCount     int
 	gates         map[string]chan struct{} // per-uuid (or "token") send gates
-	entered       chan string // provider-bound requests that reached their send
+	entered       chan string              // provider-bound requests that reached their send
 	cards         chan attnCardReq
 	replies       chan string
 	patches       chan string
@@ -250,7 +250,7 @@ func TestAttentionTargetsAndSilenceRegression(t *testing.T) {
 		it := attnItem("d1", status, "")
 		it.Project = "demo"
 		desk.addItem("demo", it)
-		if err := h.sendActions(context.Background(), "om_root", "k-"+status, it); err != nil {
+		if _, err := h.sendActions(context.Background(), "om_root", "k-"+status, it); err != nil {
 			t.Fatal(err)
 		}
 		raw := attnWaitCard(t, f)
@@ -261,7 +261,7 @@ func TestAttentionTargetsAndSilenceRegression(t *testing.T) {
 	// approval directly mentions distinct valid approvers only
 	appr := attnItem("d1", "approval", "head1")
 	appr.Project = "demo"
-	if err := h.sendActions(context.Background(), "om_root", "k-appr", appr, time.Now()); err != nil {
+	if _, err := h.sendActions(context.Background(), "om_root", "k-appr", appr, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	raw := attnWaitCard(t, f)
@@ -280,7 +280,7 @@ func TestAttentionTargetsAndSilenceRegression(t *testing.T) {
 	h.eng.mu.Unlock()
 	hold := attnItem("d1", "needs_input", "")
 	hold.Project = "demo"
-	if err := h.sendActions(context.Background(), "om_root", "k-auto", hold, time.Now().Add(1*time.Minute)); err != nil {
+	if _, err := h.sendActions(context.Background(), "om_root", "k-auto", hold, time.Now().Add(1*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	raw = attnWaitCard(t, f)
@@ -292,7 +292,7 @@ func TestAttentionTargetsAndSilenceRegression(t *testing.T) {
 		it := attnItem("d2", status, "")
 		it.Project = "demo"
 		bindConv(t, h, "oc_g", "om_root2", attnTestProp, "d2", false)
-		if err := h.sendActions(context.Background(), "om_root2", "k-"+status, it); err != nil {
+		if _, err := h.sendActions(context.Background(), "om_root2", "k-"+status, it); err != nil {
 			t.Fatal(err)
 		}
 		attnNoCard(t, f)
@@ -453,13 +453,13 @@ func TestAttentionFailurePathsRegression(t *testing.T) {
 	it.Project = "demo"
 	desk.addItem("demo", it)
 	f.tokenFails = 1
-	if err := h.sendActions(context.Background(), "om_root", "k1", it, time.Now()); err == nil {
+	if _, err := h.sendActions(context.Background(), "om_root", "k1", it, time.Now()); err == nil {
 		t.Fatal("expected rejection")
 	}
 	if s := attnState(t, h, "om_root", "d1"); s != "" {
 		t.Fatalf("definite rejection consumed marker: %q", s)
 	}
-	if err := h.sendActions(context.Background(), "om_root", "k1", it, time.Now()); err != nil {
+	if _, err := h.sendActions(context.Background(), "om_root", "k1", it, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if raw := attnWaitCard(t, f); !strings.Contains(raw, "<at id="+attnTestProp+"></at>") {
@@ -473,7 +473,7 @@ func TestAttentionFailurePathsRegression(t *testing.T) {
 	it2.Project = "demo"
 	desk2.addItem("demo", it2)
 	f2.postFail = true
-	if err := h2.sendActions(context.Background(), "om_root", "k1", it2, time.Now()); err == nil {
+	if _, err := h2.sendActions(context.Background(), "om_root", "k1", it2, time.Now()); err == nil {
 		t.Fatal("expected unknown failure")
 	}
 	f2.mu.Lock()
@@ -482,7 +482,7 @@ func TestAttentionFailurePathsRegression(t *testing.T) {
 	if s := attnState(t, h2, "om_root", "d1"); s != "needs_input:k1" {
 		t.Fatalf("unknown outcome must keep marker: %q", s)
 	}
-	if err := h2.sendActions(context.Background(), "om_root", "k1", it2, time.Now()); err != nil {
+	if _, err := h2.sendActions(context.Background(), "om_root", "k1", it2, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if raw := attnWaitCard(t, f2); strings.Contains(raw, "<at") {
@@ -603,7 +603,7 @@ func TestAttentionDeferredReceiptAndPersistenceRegression(t *testing.T) {
 	h2.eng.mu.Lock()
 	h2.eng.st.path = t.TempDir() + "/missing/connector-state.json"
 	h2.eng.mu.Unlock()
-	if err := h2.sendActions(context.Background(), "om_root", "k1", it2, time.Now()); err != nil {
+	if _, err := h2.sendActions(context.Background(), "om_root", "k1", it2, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if raw := attnWaitCard(t, f2); strings.Contains(raw, "<at") {

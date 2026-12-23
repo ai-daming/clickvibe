@@ -141,6 +141,18 @@ func newFeishuHub(eng *Engine, cfg FeishuConfig) *feishuHub {
 	} else {
 		eng.desk.OnIssueMessage(h.notifyIssue)
 	}
+	// Frozen optional interface (#783): a desk may expose the receipt-bearing
+	// approval-notice subscription. The Server routes owed approval notices
+	// here alone — never also through the ordinary subscription — and the
+	// callback returns one NoticeReceipt bound to the stable notification
+	// identifier, so the Server settles its persisted id from the receipt's
+	// class. The callback performs network I/O, so the Server must register
+	// it as a deferred sink outside every project lock.
+	if r, ok := eng.desk.(interface {
+		OnApprovalNotice(func(protocol.Item, protocol.Comment) protocol.NoticeReceipt)
+	}); ok {
+		r.OnApprovalNotice(h.notifyApproval)
+	}
 	// Frozen optional interface: a desk may expose progress ticks. The
 	// Server serializes ticks per issue and invokes the callback outside
 	// every lock; the connector only registers h.onProgress for it.
