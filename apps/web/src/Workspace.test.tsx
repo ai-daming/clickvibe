@@ -114,6 +114,7 @@ describe('Workspace: stale response guard', () => {
         if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [conv] })
         if (path.endsWith('/api/items')) return jsonResponse({ items: [item] })
         if (path.includes('/api/conversations/c1')) return jsonResponse(conv)
+        if (path.startsWith('/api/issues/discussion?')) return jsonResponse({ item, messages: [] })
         if (path.startsWith('/api/logs/collaboration')) {
           return jsonResponse({ project: 'demo', issue: '42', members: [], review: { rounds: [], ready: false } })
         }
