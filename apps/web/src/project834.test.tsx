@@ -251,7 +251,7 @@ describe('project identity and read-only config (#834)', () => {
     expect(await screen.findByTestId('ops-item-beta-42')).toBeVisible()
     await user.click(screen.getByTestId('ops-item-beta-42'))
 
-    expect(await screen.findByRole('heading', { name: 'beta 的任务' })).toBeVisible()
+    expect(await screen.findByRole('heading', { name: '#42 beta 的任务' })).toBeVisible()
     expect(screen.queryByText(/alpha 的任务/)).toBeNull()
     expect(screen.getByTestId('workspace-project-name')).toHaveTextContent('beta')
     expect(screen.getByText('release/v4')).toBeInTheDocument()
