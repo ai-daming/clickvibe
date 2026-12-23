@@ -19,12 +19,9 @@ const FEISHU_IMPACT: Record<string, string> = {
 }
 
 export default function RuntimeChannels({ status }: RuntimeViewProps) {
-  const { channels, problems } = status
+  const { channels } = status
   return (
     <section aria-label="渠道健康" className="space-y-3">
-      {problems?.channels?.map(note => (
-        <p key={note} className="text-sm text-danger">{note}</p>
-      ))}
       <div className="grid gap-3 lg:grid-cols-2">
         <ChannelCard
           label="Intake 讨论服务"

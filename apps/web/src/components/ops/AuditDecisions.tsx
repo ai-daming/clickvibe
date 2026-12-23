@@ -70,7 +70,7 @@ export default function AuditDecisions({ onOpenIssue, onLocate }: SourceActions)
         />
       ))}
       {page?.nextCursor && onLocate && (
-        <button type="button" className={actionButton} onClick={() => onLocate({ view: 'logs', locate: { kind: 'approve' } })}>
+        <button type="button" className={actionButton} onClick={() => onLocate({ view: 'logs', locate: { project: '', kind: 'approve' } })}>
           在原始日志查看更多审批记录
         </button>
       )}

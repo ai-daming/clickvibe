@@ -140,7 +140,7 @@ export default function OpsArea({
       setCollab(null)
       setLocate(target.locate)
       setSubview(target.view)
-      if (target.locate.project) setProject(target.locate.project)
+      if (target.locate.project !== undefined) setProject(target.locate.project)
     }
     // Remount the target view so a mount-time initialLocate / initialCollab
     // is consumed exactly once — one navigation, one query, never two.

@@ -178,6 +178,7 @@ describe('审计留证 (runtime view, ported from status_test.mjs)', () => {
     ['non-boolean truncated', (d) => { d.audit_preservation = { pending: 1, complete: false, truncated: 'true' } }],
     ['negative unpreserved', (d) => { d.audit_preservation = { pending: 0, complete: false, unpreserved: -1 } }],
     ['non-number unpreserved', (d) => { d.audit_preservation = { pending: 0, complete: false, unpreserved: '1' } }],
+    ['null unpreserved', (d) => { d.audit_preservation = { pending: 0, complete: true, unpreserved: null } }],
     ['null last_unpreserved', (d) => { d.audit_preservation = { pending: 0, complete: false, last_unpreserved: null } }],
     ['last_unpreserved missing reason', (d) => { d.audit_preservation = { pending: 0, complete: false, last_unpreserved: { scope: '*', at: '2026-12-20T00:00:00Z' } } }],
     ['non-string diagnostic', (d) => { d.audit_preservation = { pending: 0, complete: false, diagnostic: 42 } }],
@@ -187,7 +188,9 @@ describe('审计留证 (runtime view, ported from status_test.mjs)', () => {
     const bad = clone(makeStatus()) as unknown as Record<string, unknown>
     mutate(bad)
     await renderLoaded(bad)
-    expect(screen.getByTestId('runtime-audit')).toHaveTextContent('审计留证数据异常')
+    expect(screen.getByRole('alert')).toHaveTextContent('GET /api/status 审计留证数据异常')
+    expect(screen.getByTestId('runtime-audit')).not.toHaveTextContent('未收到审计留证快照')
+    expect(screen.getByTestId('runtime-audit')).not.toHaveTextContent('审计留证完整')
     expect(screen.queryByTestId('runtime-error')).not.toBeInTheDocument()
   })
 
@@ -198,7 +201,8 @@ describe('审计留证 (runtime view, ported from status_test.mjs)', () => {
     })
     expect(screen.getByTestId('runtime-audit')).toHaveTextContent('审计待补 2 条')
     expect(screen.getByTestId('runtime-audit-gap')).toHaveTextContent('evt-1')
-    expect(screen.getByTestId('runtime-audit')).toHaveTextContent('审计留证数据异常')
+    expect(screen.getByRole('alert')).toHaveTextContent('审计留证第 1 条待补记录格式异常')
+    expect(screen.getAllByText('审计留证第 1 条待补记录格式异常')).toHaveLength(1)
   })
 
   it('keeps a last unpreserved record without inferring a total from it', async () => {

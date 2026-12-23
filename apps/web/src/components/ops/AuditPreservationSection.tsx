@@ -14,12 +14,6 @@ export default function AuditPreservationSection({ status, onOpenIssue, onLocate
         className="space-y-3 rounded-lg bg-surfaceRaised p-3 ring-1 ring-line"
       >
         <h3 className="text-sm font-semibold">保全概况</h3>
-        {Boolean(problems?.length) && (
-          <div className="space-y-1 rounded-md bg-danger/10 px-3 py-2 text-sm text-danger">
-            <p>审计留证数据异常</p>
-            {problems?.map(note => <p key={note} className="break-words text-xs">{note}</p>)}
-          </div>
-        )}
         {audit
           ? <PreservationFacts audit={audit} hasProblems={Boolean(problems?.length)} onOpenIssue={onOpenIssue} />
           : !problems?.length && <p className="text-sm text-inkMuted">未收到审计留证快照。</p>}

@@ -48,4 +48,6 @@ it('an absent channel is unreported while a malformed timestamp preserves known 
   expect(feishu).toHaveTextContent('长连接已连接')
   expect(feishu).not.toHaveTextContent('invalid')
   expect(feishu).not.toHaveTextContent('未收到状态')
+  expect(screen.getByRole('alert')).toHaveTextContent('GET /api/status 部分状态不可用')
+  expect(screen.getAllByText('飞书状态时间格式异常')).toHaveLength(1)
 })

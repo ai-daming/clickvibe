@@ -1,5 +1,6 @@
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
+import OpsArea from './components/ops/OpsArea'
 import OpsRuntime from './components/ops/OpsRuntime'
 import { RUNTIME_SUBVIEWS } from './components/ops/contracts'
 import { jsonResponse } from './test/helpers'
@@ -118,4 +119,27 @@ it.each([
   expect(await screen.findByText(new RegExp(copy))).toBeVisible()
   expect(screen.getByTestId('runtime-audit-pending')).toBeVisible()
   expect(screen.queryByText(/private server details|已核实批准凭据/)).not.toBeInTheDocument()
+})
+
+it.each([
+  ['在原始日志查看更多审批记录', { kind: 'approve', page: '1' }],
+  ['查看候选渠道回执日志', { project: 'alpha', issue: '12', kind: 'channel', candidate: head, page: '1' }],
+])('opens the intended log scope from audit via %s', async (label, expectedQuery) => {
+  const queries: URLSearchParams[] = []
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    if (path === '/api/projects') return jsonResponse({ projects: ['alpha', 'beta'] })
+    if (path === '/api/status') return jsonResponse(status)
+    const url = new URL(path, 'http://localhost')
+    if (url.pathname !== '/api/logs') throw new Error(`unexpected read: ${path}`)
+    queries.push(url.searchParams)
+    return jsonResponse({ events: [alpha, beta], next_cursor: 'next', complete: true })
+  }))
+  render(<OpsArea scope={{ page: 'audit', project: 'beta' }} onOpenIssue={() => {}} />)
+  fireEvent.click(await screen.findByRole('button', { name: '读取人工审批记录' }))
+  const button = 'project' in expectedQuery
+    ? within(await screen.findByRole('article', { name: 'alpha #12' })).getByRole('button', { name: label })
+    : await screen.findByRole('button', { name: label })
+  fireEvent.click(button)
+  await waitFor(() => expect(queries).toHaveLength(2))
+  expect(Object.fromEntries(queries[1])).toEqual(expectedQuery)
 })
