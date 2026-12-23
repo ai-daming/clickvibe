@@ -2,16 +2,9 @@ import ApproveButton, { type ApprovalProps } from './ApproveButton'
 import ApprovalEvidence from './ApprovalEvidence'
 import type { ConvView, Item } from '../api/types'
 import type { OpsLocateTarget } from './ops/contracts'
-import CollabView from './CollabView'
-import { statusText } from '../lib/derive'
-import { safePRUrl } from '../lib/url'
-// Canvas is the right-hand context pane that evolves with the phase:
-// drafting shows a plain-language summary plus the collapsible full
-// contract; development shows the progress card and collapsible
-// engineering details; approval/delivery shows the delivery and review
-// summary with the approve entry. Issue #646: `onLocate` is forwarded to
-// the embedded CollabView so the workbench replay can jump back to the
-// global logs / usage entries through the shell.
+import { dependencyRefs, itemStatusLabel, stallLine, waitingRefs } from './ops/overviewModel'
+import { knownName, MEMBER_STATE_NAMES, ROLE_NAMES } from './ops/runtimeModel'
+import { safeHttpUrl, safePRUrl } from '../lib/url'
 interface Props extends ApprovalProps {
   conv: ConvView
   item?: Item
@@ -53,30 +46,29 @@ function CanvasBody({ conv, item, onLocate, ...approval }: Props) {
   const progress = item?.progress
   const approving = item?.status === 'approval'
   const delivered = item?.status === 'closed'
-  const prUrl = safePRUrl(item?.pr)
+  const pulse = progress?.pulse || (item && stallLine(item))
+  const members = Array.isArray(progress?.members) ? progress.members.filter((member) => member && member.id) : []
+  const dependencies = item ? dependencyRefs(item) : []
+  const waiting = item ? waitingRefs(item) : []
+  const prUrl = safePRUrl(item?.pr) ?? safeHttpUrl(progress?.pr_url)
+  const issueUrl = safeHttpUrl(item?.issue.url) ?? safeHttpUrl(progress?.issue_url)
+  const locate = { project: conv.project, issue: conv.issue_id }
   return (
     <div className="space-y-3 text-sm" data-testid="canvas-issue">
-      {approving || delivered ? (
+      <section className="rounded-xl bg-surfaceRaised p-3 ring-1 ring-line" data-testid="canvas-progress">
+        <h2 className="text-base font-semibold">业务进展</h2>
+        <p className="mt-1 font-medium">{progress?.stage || (item ? itemStatusLabel(item) : '进展暂不可用')}</p>
+        {progress?.needs_action && <p className="text-xs text-danger">需要你操作</p>}
+        {pulse && <p className="mt-1 text-inkMuted">{pulse}</p>}
+        {progress?.active_at && <p className="mt-1 text-xs text-inkMuted">最近活跃于 {progress.active_at}</p>}
+      </section>
+      {(approving || delivered) && (
         <div className="rounded-xl bg-surfaceRaised p-3 ring-1 ring-line" data-testid="canvas-delivery">
           <h2 className="text-base font-semibold">{delivered ? '已交付' : '交付与审查'}</h2>
-          <p className="mt-1 text-inkMuted">
-            Issue #{item?.issue.id} · {statusText(item?.status ?? '')}
-          </p>
+          <p className="mt-1 text-inkMuted">Issue #{item.issue.id} · {itemStatusLabel(item)}</p>
           {item?.pr?.head && (
             <p className="mt-1">
               候选 head：<code className="rounded bg-surface px-1">{item.pr.head.slice(0, 12)}</code>
-            </p>
-          )}
-          {prUrl && (
-            <a href={prUrl} target="_blank" rel="noopener noreferrer" className="text-accent underline">
-              查看 PR
-            </a>
-          )}
-          {item?.issue.url && (
-            <p>
-              <a href={item.issue.url} target="_blank" rel="noopener noreferrer" className="text-accent underline">
-                查看 GitHub Issue
-              </a>
             </p>
           )}
           {approving && item?.pr?.head && (
@@ -85,35 +77,52 @@ function CanvasBody({ conv, item, onLocate, ...approval }: Props) {
             </div>
           )}
           {approving && <ApprovalEvidence approval={item?.approval} pr={item?.pr} />}
-          <details className="mt-2">
-            <summary className="cursor-pointer text-inkMuted">完整协作与审查记录</summary>
-            <CollabView project={conv.project} issue={conv.issue_id} onLocate={onLocate} />
-          </details>
         </div>
-      ) : (
-        <>
-          <div className="rounded-xl bg-surfaceRaised p-3 ring-1 ring-line" data-testid="canvas-progress">
-            <h2 className="text-base font-semibold">业务进展</h2>
-            {progress ? (
-              <>
-                <p>
-                  <strong>{progress.stage}</strong>
-                  <span className={`ml-2 rounded px-1.5 py-0.5 text-xs ${progress.needs_action ? 'bg-danger/10 text-danger' : 'bg-ok/10 text-ok'}`}>
-                    {progress.needs_action ? '需要你操作' : '无需你操作'}
-                  </span>
+      )}
+      <section className="border-b border-line pb-3">
+        <h2 className="font-semibold">团队</h2>
+        {members.length ? (
+          <ul className="mt-2 space-y-2">
+            {members.map((member, index) => (
+              <li key={member.id + ':' + index}>
+                <p>{knownName(ROLE_NAMES, member.role) || '成员'} <span className="text-inkMuted">{member.id}</span></p>
+                <p className="text-xs text-inkMuted">
+                  {knownName(MEMBER_STATE_NAMES, member.state) || '状态未记录'}{member.activity && ' · ' + member.activity}
                 </p>
-                <p className="mt-1 text-inkMuted">{progress.pulse}</p>
-                {progress.active_at && <p className="text-xs text-inkMuted">最近活跃于 {progress.active_at}</p>}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="mt-1 text-inkMuted">暂无团队成员记录</p>
+        )}
+      </section>
+      {dependencies.length > 0 && (
+        <details>
+          <summary className="cursor-pointer font-semibold">依赖</summary>
+          <ul className="mt-2 space-y-1">
+            {dependencies.map((ref) => (
+              <li key={ref}>
+                <span>{ref.startsWith(conv.project + '#') ? ref.slice(conv.project.length) : ref}</span>
+                {waiting.includes(ref) && <span className="ml-2 text-xs text-inkMuted">等待中</span>}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+      {(issueUrl || prUrl || onLocate) && (
+        <section className="space-y-2">
+          <h2 className="font-semibold">相关记录</h2>
+          <ul className="space-y-1.5 text-accent">
+            {issueUrl && <li><a href={issueUrl} target="_blank" rel="noopener noreferrer" className="underline">查看 GitHub Issue</a></li>}
+            {prUrl && <li><a href={prUrl} target="_blank" rel="noopener noreferrer" className="underline">查看 PR</a></li>}
+            {onLocate && (
+              <>
+                <li><button type="button" onClick={() => onLocate({ view: 'logs', locate })} className="underline">执行日志</button></li>
+                <li><button type="button" onClick={() => onLocate({ view: 'usage', locate })} className="underline">模型用量</button></li>
               </>
-            ) : (
-              <p className="text-inkMuted">进展暂不可用，工单信息将在团队开始工作后更新。</p>
             )}
-          </div>
-          <details data-testid="engineering-details">
-            <summary className="cursor-pointer text-inkMuted">展开工程细节</summary>
-            <CollabView project={conv.project} issue={conv.issue_id} onLocate={onLocate} />
-          </details>
-        </>
+          </ul>
+        </section>
       )}
     </div>
   )
