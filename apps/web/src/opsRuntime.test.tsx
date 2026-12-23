@@ -287,6 +287,40 @@ describe('OpsRuntime data rendering', () => {
     expect(over).toHaveTextContent('剩余容量：0')
   })
 
+  it('exposes two titled sources on the same shared machine and opens their own projects', async () => {
+    const status = makeStatus()
+    status.teams[1] = {
+      ...status.teams[1], issue: '12', title: 'Other project work', runner_id: 'runner-a',
+    }
+    const onOpenIssue = vi.fn()
+    stubStatus(status)
+    render(<OpsRuntime {...props} project="foo" page={{ id: 'runner-team', label: 'Runner 与 Team' }} onOpenIssue={onOpenIssue} />)
+
+    const [shared, other] = await screen.findAllByTestId('runtime-runner')
+    expect(shared).toHaveTextContent('整机共享')
+    expect(shared).toHaveTextContent('当前运行尚未上报运行状态')
+    expect(other).not.toHaveTextContent('Other project work')
+    fireEvent.click(within(shared).getByRole('button', { name: 'foo · #12 · feat: demo' }))
+    fireEvent.click(within(shared).getByRole('button', { name: 'bar · #12 · Other project work' }))
+    expect(onOpenIssue.mock.calls).toEqual([['foo', '12'], ['bar', '12']])
+  })
+
+  it('places verified resource and service exceptions at the top of the overview', async () => {
+    const status = makeStatus()
+    status.runners[0].active = 3
+    delete status.teams[1].runner_id
+    status.channels.intake.state = 'error'
+    await renderLoaded(status)
+
+    const exceptions = screen.getByRole('region', { name: '需关注' })
+    expect(exceptions).toHaveTextContent('runner-b')
+    expect(exceptions).toHaveTextContent('槽位已用满')
+    expect(exceptions).toHaveTextContent('bar · #13')
+    expect(exceptions).toHaveTextContent('未归属 Runner')
+    expect(exceptions).toHaveTextContent('快照未上报')
+    expect(exceptions).toHaveTextContent('Intake 讨论服务异常')
+  })
+
   it('renders merge queue waits: normal hosted CI, fault retry steps and legacy entries', async () => {
     const s = makeStatus()
     s.projects[0].queue = [
@@ -527,7 +561,7 @@ it('routes the system runtime tabs to their own content using one status read', 
   expect(await screen.findByTestId('runtime-summary')).toBeVisible()
 
   navigate('Runner 与 Team')
-  expect(screen.getByText('feat: demo')).toBeVisible()
+  expect(screen.getByRole('button', { name: 'foo · #12 · feat: demo' })).toBeVisible()
   expect(screen.queryByTestId('runtime-channel')).toBeNull()
 
   navigate('项目运行状态')
@@ -549,7 +583,7 @@ it('routes the system runtime tabs to their own content using one status read', 
   expect(screen.queryByTestId('runtime-channel')).toBeNull()
 
   navigate('Runner 与 Team')
-  expect(screen.getByText('feat: demo')).toBeVisible()
+  expect(screen.getByRole('button', { name: 'foo · #12 · feat: demo' })).toBeVisible()
   navigate('项目运行状态')
   expect(screen.getByLabelText('系统项目筛选')).toHaveValue('bar')
   expect(fetchMock.mock.calls.filter(([path]) => path === '/api/status')).toHaveLength(1)
@@ -743,7 +777,7 @@ describe('OpsRuntime failure paths', () => {
     expect(alert).not.toHaveTextContent('CV_SERVER_TOKEN')
   })
 
-  it('clears the old snapshot and reports malformed status data without crashing', async () => {
+  it('keeps the known queue entry and runner when the refreshed wait details are malformed', async () => {
     let call = 0
     const fetchMock = vi.fn(async () => {
       call++
@@ -765,10 +799,50 @@ describe('OpsRuntime failure paths', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '手动刷新运行态' }))
     const alert = await screen.findByRole('alert')
-    expect(alert).toHaveTextContent('运行态数据异常，已清除旧数据')
-    expect(screen.queryByText('runner-a')).not.toBeInTheDocument()
-    expect(screen.getByText('未显示运行态数据，可点击重试。')).toBeInTheDocument()
+    expect(alert).toHaveTextContent('GET /api/status')
+    expect(alert).toHaveTextContent('foo · #12')
+    expect(alert).toHaveTextContent('等待详情')
+    expect(screen.getByText('runner-a')).toBeInTheDocument()
+    expect(screen.getAllByTestId('runtime-queue-row')).toHaveLength(2)
     expect(screen.getByRole('button', { name: '重试' })).toBeInTheDocument()
+  })
+
+  it('keeps a runner and its teams visible when one machine counter is malformed', async () => {
+    const data = makeStatus()
+    data.runners[0].capacity = -1
+    await renderLoaded(data)
+    const alert = screen.getByRole('alert')
+    expect(alert).toHaveTextContent('runner-a')
+    expect(alert).toHaveTextContent('容量')
+    const [runner] = screen.getAllByTestId('runtime-runner')
+    expect(runner).toHaveTextContent('活跃 / 容量：1 / 未上报')
+    expect(runner).toHaveTextContent('foo · #12')
+    expect(runner).not.toHaveTextContent('剩余容量：')
+    expect(screen.getByTestId('runtime-summary')).toHaveTextContent('在线槽位统计不完整')
+    expect(screen.getByTestId('runtime-summary')).not.toHaveTextContent('运行中 1 / 0')
+  })
+
+  it('distinguishes missing runtime sections from confirmed empty Go slices', async () => {
+    await renderLoaded({ teams: null, projects: null, channels: { feishu: { state: 'connected' } } })
+    expect(screen.getByRole('alert')).toHaveTextContent('Runner 列表未返回')
+    expect(screen.getByTestId('runtime-summary')).toHaveTextContent('Runner 状态不可用')
+    expect(screen.getByTestId('runtime-summary')).not.toHaveTextContent('0 台')
+    expect(screen.getByText('长连接已连接')).toBeInTheDocument()
+  })
+
+  it('keeps confirmed project facts without guessing a missing implementation rule or queue position', async () => {
+    const data = makeStatus()
+    delete data.projects[0].require_spec
+    data.projects[0].queue[0].stage = 'invalid'
+    await renderLoaded(data)
+
+    const project = within(screen.getByRole('article', { name: 'foo' }))
+    expect(project.getByText('未确认')).toBeVisible()
+    expect(project.getByTitle('目标分支：main')).toBeVisible()
+    expect(screen.getByRole('alert')).toHaveTextContent('foo · #12')
+    expect(normalizeStatus(data)?.projects[0]).toMatchObject({
+      queue_partial: true, queue: [expect.objectContaining({ issue: '13', position: 2 })],
+    })
   })
 
   it('keeps the ops shell project alert visible when the runtime view fails', async () => {
@@ -877,13 +951,25 @@ describe('Runtime snapshot and safety', () => {
       cleanup()
       await renderLoaded(s)
       const teams = screen.getAllByTestId('runtime-team')
-      expect(teams[0]).toHaveTextContent('运行状态内容异常，已拒绝展示。')
+      expect(teams[0]).toHaveTextContent(/运行状态内容异常|诊断设置缺失或格式异常|成员 x 的运行记录格式异常/)
       expect(teams[0]).not.toHaveTextContent('本轮耗时')
       expect(teams[0]).not.toHaveTextContent('-1')
       expect(teams[1]).toHaveTextContent('当前运行尚未上报运行状态')
       expect(screen.getByText('runner-a')).toBeInTheDocument()
       expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     }
+  })
+
+  it('keeps healthy member observations in a snapshot with one malformed member', async () => {
+    const data = makeStatus()
+    data.teams[0].snapshot!.members[0].elapsed_seconds = -1
+    await renderLoaded(data)
+
+    const team = screen.getAllByTestId('runtime-team')[0]
+    expect(team).toHaveTextContent('worker-a')
+    expect(team).toHaveTextContent('已运行 / 时长上限：1 分钟 / 10 分钟')
+    expect(team).toHaveTextContent('成员 lead 的运行记录格式异常')
+    expect(team).not.toHaveTextContent('-1 秒')
   })
 
   it('treats a null snapshot as not yet reported', async () => {
@@ -1087,7 +1173,7 @@ describe('runtime status validation', () => {
     ],
   ]
 
-  it('rejects malformed payloads instead of guessing values', () => {
+  it('rejects non-objects and identifies the affected part of partial responses', () => {
     for (const [name, mutate] of badCases) {
       if (name === 'non-object') {
         expect(normalizeStatus('status')).toBeNull()
@@ -1097,7 +1183,10 @@ describe('runtime status validation', () => {
       }
       const d = clone(makeStatus()) as unknown as Record<string, unknown>
       mutate(d)
-      expect(normalizeStatus(d), name).toBeNull()
+      const normalized = normalizeStatus(d)
+      expect(Object.values(normalized?.problems ?? {}).flat(), name).not.toHaveLength(0)
+      expect(normalized?.runners.some(runner => runner.id === 'runner-b'), name).toBe(true)
+      expect(normalized?.channels.feishu?.state ?? normalized?.channels.intake?.state, name).toBeTruthy()
     }
   })
 
