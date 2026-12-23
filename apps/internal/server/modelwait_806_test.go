@@ -202,7 +202,7 @@ func TestModelRouteTimeoutExhaustionPauseKeepsCause806(t *testing.T) {
 
 func TestModelRouteTimeoutShortSummaryExhaustionNoStalePromise806(t *testing.T) {
 	t.Parallel()
-	s, _, pr, _ := setup(t, false)
+	s, host, pr, root := setup(t, false)
 	ctx := t.Context()
 	fixed := time.Date(2026, 12, 23, 7, 10, 0, 0, time.UTC)
 	s.now = func() time.Time { return fixed }
@@ -228,6 +228,17 @@ func TestModelRouteTimeoutShortSummaryExhaustionNoStalePromise806(t *testing.T) 
 			}
 			if fixed2 := d.Wait.Next; fixed2.Before(fixed) {
 				t.Fatalf("attempt %d wait scheduled in the past: %+v", attempt, d.Wait)
+			}
+			if attempt == 1 {
+				// Restart on a record that predates the optional wait facts.
+				s, err = New(root, []p.Project{pr}, map[string]p.Host{pr.Name: host}, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.now = func() time.Time { return fixed }
+				if before, err := s.Claim(ctx); err != nil || before.Claim != "" {
+					t.Fatalf("legacy wait was claimable before its saved retry: %+v, %v", before, err)
+				}
 			}
 			fixed = d.Wait.Next
 			continue
@@ -258,6 +269,12 @@ func TestModelRouteTimeoutShortSummaryExhaustionNoStalePromise806(t *testing.T) 
 		}
 		if still, err := s.Claim(ctx); err != nil || still.Claim != "" {
 			t.Fatalf("a human pause is not auto-claimed: %+v %v", still, err)
+		}
+		if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "resume"}); err != nil {
+			t.Fatal(err)
+		}
+		if job := waitClaim(t, s); job.Issue.ID != j.Issue.ID {
+			t.Fatalf("legacy wait resumed a different issue: %+v", job)
 		}
 	}
 }
