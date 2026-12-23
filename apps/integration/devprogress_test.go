@@ -795,7 +795,8 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 `, approvedSummary))
 	newCap := &reviewJobCapture{}
 	cfg.Runtime, cfg.Models = t.TempDir(), models2
-	if err := node.Serve(ctx, cfg, "secret", "", true, newCap.run); err != nil {
+	run2, captured2 := captureTeamFiles(t, newCap.run, "lead/review-head")
+	if err := node.Serve(ctx, cfg, "secret", "", true, run2); err != nil {
 		t.Fatalf("resumed claim did not complete delivery: %v", err)
 	}
 	job := newCap.last(t)
@@ -807,7 +808,14 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	if len(records) != 4 {
 		t.Fatalf("got %d progress uploads, want one handback and one adoption in each round", len(records))
 	}
-	newCandidate := readLeadFile(t, cfg.Runtime, job.Claim, "review-head")
+	heads := captured2["lead/review-head"]
+	if len(heads) != 1 {
+		t.Fatalf("captured %d lead review heads, want the one the Lead sent for review", len(heads))
+	}
+	newCandidate := strings.TrimSpace(heads[0])
+	if !p.GitOID(newCandidate) {
+		t.Fatalf("lead review head %q is not a git object id", newCandidate)
+	}
 	if newCandidate == candidate {
 		t.Fatal("the second round reviewed the original candidate")
 	}
