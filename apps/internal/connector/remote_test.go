@@ -130,7 +130,7 @@ func TestLostResponseAndRestart(t *testing.T) {
 	callbacks := intakeapi.NewRegistry(token)
 	desk := httptest.NewServer(callbacks)
 	defer desk.Close()
-	service := intake.Handler(intake.Config{Model: draftScript(testDraftJSON), Server: desk.URL}, token)
+	service := intake.Handler(intake.Config{Model: draftScript(testDraftJSON), Server: desk.URL, DataDir: t.TempDir()}, token)
 	var calls atomic.Int32
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if calls.Add(1) == 1 {

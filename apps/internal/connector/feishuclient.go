@@ -364,6 +364,30 @@ func (c *fsClient) postRoot(ctx context.Context, phase, chatID, key, msgType, co
 		"/open-apis/im/v1/messages?receive_id_type=chat_id", payload)
 }
 
+// postOpenID sends one direct message addressed by the authenticated user's
+// open_id (a private Feishu chat with this bot) rather than the original
+// topic. It is used only for private archive delivery to the original
+// proposer identity; a group never sees the body, original bytes or link.
+func (c *fsClient) postOpenID(ctx context.Context, phase, openID, key, msgType, content string) (string, error) {
+	if !validFsID(openID) || key == "" {
+		return "", failf(phase, "非法的 OPEN_ID")
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"receive_id": openID,
+		"msg_type":   msgType,
+		"content":    content,
+		"uuid":       replyUUID(key),
+	})
+	return c.send(ctx, phase, http.MethodPost,
+		"/open-apis/im/v1/messages?receive_id_type=open_id", payload)
+}
+
+// sendTextOpenID posts one bounded private text message to the user.
+func (c *fsClient) sendTextOpenID(ctx context.Context, openID, key, text string) (string, error) {
+	content, _ := json.Marshal(map[string]string{"text": clipRunes(text, fsMaxReply)})
+	return c.postOpenID(ctx, "feishu direct", openID, key, "text", string(content))
+}
+
 // PATCH takes the clicked message ID, not the topic root.
 func (c *fsClient) patchCard(ctx context.Context, messageID string, card any) error {
 	raw, err := json.Marshal(card)

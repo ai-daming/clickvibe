@@ -444,6 +444,10 @@ func (h *feishuHub) loop() {
 func (h *feishuHub) process(job fsJob) {
 	ctx, cancel := context.WithTimeout(context.Background(), h.eng.cfg.timeout()+2*time.Minute)
 	defer cancel()
+	if isFeishuArchiveCommand(job.Text) {
+		h.processArchiveCommand(ctx, job)
+		return
+	}
 	turn, attFailed, err := h.handle(ctx, job)
 	h.delivery.Lock()
 	defer h.delivery.Unlock()

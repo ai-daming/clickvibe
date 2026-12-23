@@ -68,6 +68,8 @@ func New(desk protocol.Desk, cfg Config) (*Handler, error) {
 	api.HandleFunc("GET /api/conversations", h.api(h.conversations))
 	api.HandleFunc("GET /api/conversations/{id}", h.api(h.conversation))
 	api.HandleFunc("GET /api/conversations/{id}/materials/{mid}", h.api(h.material))
+	api.HandleFunc("GET /api/conversations/{id}/archive", h.api(h.archiveRecords))
+	api.HandleFunc("GET /api/conversations/{id}/archive/attachments/{ref}", h.api(h.archiveAttachment))
 	api.HandleFunc("POST /api/conversations/talk", h.api(h.talk))
 	api.HandleFunc("POST /api/conversations/confirm", h.api(h.confirm))
 	api.HandleFunc("POST /api/conversations/start", h.api(h.start))

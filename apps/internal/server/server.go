@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -99,7 +100,12 @@ type Server struct {
 	auditLastUnpreservedProject string
 	auditLastUnpreservedIssue   string
 	// #639 rebuildable SQLite log projection; archive -> index lock order.
-	indexMu           sync.Mutex
+	indexMu sync.Mutex
+	// Cached open handle and compiled upsert statements for the inline
+	// index write path; indexMu guards them so each audit fact does not
+	// reopen the database and re-parse its SQL.
+	logIndexDB        *sql.DB
+	logIndexStmts     *logIndexWriter
 	logSegmentDecodes atomic.Int64
 	notifyMu          sync.Mutex
 	notify            []notifySink
@@ -180,7 +186,7 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 	if len(projects) == 0 {
 		return nil, errors.New("no projects")
 	}
-	for _, dir := range []string{"leases", "events", "requests", "origins", "tmp", "ends", "issuearchive", artifactCleanupDir, auditSpoolDirName} {
+	for _, dir := range []string{"leases", "events", "requests", "origins", "tmp", "ends", "issuearchive", "intake_archive", artifactCleanupDir, auditSpoolDirName} {
 		if e := os.MkdirAll(filepath.Join(root, dir), 0700); e != nil {
 			return nil, e
 		}
@@ -668,7 +674,7 @@ func (s *Server) Create(ctx context.Context, name, title, body, id string) (p.Is
 }
 
 // resolvePending resolves one pending delivery and emits the approval
-// receipt it completed. Caller holds the project lock.
+// receipt it completed. Caller holds the issue's keyed lock.
 func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d *decision, failures *error) {
 	if d.Hold == "paused" || d.Hold == "cancelled" {
 		// A human-held record never auto-recovers — not even a pending
@@ -720,7 +726,9 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 }
 
 // admit creates the lease, the archive origin routing and the active
-// entry for one handed-out job. The caller holds the project lock.
+// entry for one handed-out job. Caller holds the issue's keyed lock; the
+// lease table's own lock serializes competing admissions of the same
+// issue, and a live lease for it is refused with ErrStale.
 func (s *Server) admit(ctx context.Context, j p.Job) error {
 	name, id := j.Project.Name, j.Issue.ID
 	s.clearIssueEnd(name, id)
@@ -862,7 +870,14 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if !ok {
 		return errors.New("unknown project")
 	}
-	unlock, e := s.lockIssueMerge(ctx, a.Project, a.Issue)
+	// Act holds only its issue's keyed lock under the project compatibility
+	// gate: waiting on a Host read or comment write for one issue never
+	// delays another issue's reply, spec or review. The project merge guard
+	// is taken separately around the boundaries that touch the shared merge
+	// lane, target branch or a delivery drive (land, recover, the decision
+	// save that persists a lane change, and the release), so these stay
+	// serialized against the delivery path and the legacy scheduler.
+	unlock, e := s.lockIssue(ctx, a.Project, a.Issue)
 	if e != nil {
 		return e
 	}
@@ -916,6 +931,9 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		if err := s.auditAction(a, "accepted", "", "恢复并核对未核实的交付写入"); err != nil {
 			return err
 		}
+		// recover drives only this issue's record under the issue lock;
+		// its lane-touching calls (land, the parking and re-publish paths)
+		// take the project merge guard themselves.
 		return s.recover(ctx, pr, i, &d)
 	}
 	switch a.Action {
@@ -961,6 +979,10 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		// The human's own explicit gate decision: the approver just acted
 		// on the thread they read, so land runs without re-judging the
 		// comments for it.
+		// land takes the project merge guard itself around the FIFO
+		// judgment, the one merge write and its read-back; the queue entry
+		// parkDelivery records the position inside that same guard hold,
+		// and the post-merge close and notification stay outside it.
 		if err := s.land(ctx, pr, i, &d, false); err != nil {
 			return err
 		}
@@ -1070,6 +1092,9 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 				if err := s.auditAction(a, "accepted", "", "恢复并重新核对托管 CI 门禁与候选新鲜度"); err != nil {
 					return err
 				}
+				// recover scopes the merge guard itself around the
+				// lane-touching transitions through land and the parking
+				// paths.
 				return s.recover(ctx, pr, i, &d)
 			}
 			d.Hold = "approval"
@@ -1105,6 +1130,12 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if e := s.auditAction(a, "accepted", "", manualDecisionEffect(a, &d)); e != nil {
 		return e
 	}
+	// The pause, cancel and withdrawal saves persist the lane change this
+	// decision made (a cleared position, a withdrawn round); the release
+	// hands the issue back. Both run under the issue's keyed authority
+	// alone: clearing a position only shrinks the lane, so a FIFO scan can
+	// only ever judge conservatively against it, and the merge guard stays
+	// reserved for the position entries and the merge writes themselves.
 	if err := d.save(ctx, pr, i.ID); err != nil {
 		return err
 	}

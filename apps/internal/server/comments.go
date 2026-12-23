@@ -29,10 +29,21 @@ func (s *Server) Discussion(ctx context.Context, project, id string) (p.Item, []
 	return it, cs, err
 }
 
+// Comment records the user's reply on one issue. It holds that issue's
+// keyed write lock under the project's shared compatibility gate, so a user
+// replying on issue B never waits for issue A's blocked Host call, while the
+// same issue stays serialized with the Lead's questions, Act decisions and
+// asynchronous receipts — postComment itself never locks, so the nested
+// same-issue path (leadComment, Act's reply recording, body adoption)
+// cannot self-deadlock. The issue's existence is re-checked after the wait:
+// a reply that queued behind a long-held issue lock still lands only on a
+// live issue.
 func (s *Server) Comment(ctx context.Context, project, id string, c p.Comment) error {
-	unlock := s.pl(project)
-	unlock.Lock()
-	defer unlock.Unlock()
+	unlock, err := s.lockIssue(ctx, project, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	h := s.hosts[project]
 	if h == nil || id == "" || c.Role != "user" {
 		return errors.New("invalid issue comment")

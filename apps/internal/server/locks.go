@@ -192,6 +192,23 @@ func (l *projectLock) lockShared(ctx context.Context) error {
 	return l.gate.acquire(ctx, true)
 }
 
+// tryLockShared takes the gate shared only when no exclusive holder or
+// waiter exists; queued readers or writers keep their FIFO priority.
+func (l *projectLock) tryLockShared() bool {
+	l.gate.mu.Lock()
+	defer l.gate.mu.Unlock()
+	if l.gate.writer || len(l.gate.waiters) > 0 {
+		return false
+	}
+	l.gate.readers++
+	return true
+}
+
+// tryLockMerge is the nonblocking form of lockMerge with the same fairness.
+func (l *projectLock) tryLockMerge() bool {
+	return l.merge.tryAcquire()
+}
+
 func (l *projectLock) unlockShared() {
 	l.gate.releaseShared()
 }
@@ -257,6 +274,18 @@ func (l *keyLock) acquire(ctx context.Context) error {
 		l.mu.Unlock()
 		return ctx.Err()
 	}
+}
+
+// tryAcquire takes the keyed mutex only when it is free and no waiter is
+// queued: a nonblocking acquisition never barges ahead of a FIFO waiter.
+func (l *keyLock) tryAcquire() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.held || len(l.waiters) > 0 {
+		return false
+	}
+	l.held = true
+	return true
 }
 
 func removeKeyWaiter(queue *[]*keyWaiter, target *keyWaiter) {
@@ -350,6 +379,44 @@ func (k *keyedLocks) acquire(ctx context.Context, key lockKey) (func(), error) {
 	}, nil
 }
 
+// tryAcquire is the nonblocking form of acquire. It fails without pinning
+// the key when the mutex is busy or the context is already canceled.
+func (k *keyedLocks) tryAcquire(ctx context.Context, key lockKey) (func(), bool) {
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	k.mu.Lock()
+	if k.entries == nil {
+		k.entries = map[lockKey]*keyEntry{}
+	}
+	e := k.entries[key]
+	if e == nil {
+		e = &keyEntry{}
+		k.entries[key] = e
+	}
+	e.refs++
+	k.mu.Unlock()
+
+	if !e.lock.tryAcquire() {
+		k.mu.Lock()
+		e.refs--
+		if e.refs == 0 && k.entries[key] == e {
+			delete(k.entries, key)
+		}
+		k.mu.Unlock()
+		return nil, false
+	}
+	return func() {
+		e.lock.release()
+		k.mu.Lock()
+		e.refs--
+		if e.refs == 0 && k.entries[key] == e {
+			delete(k.entries, key)
+		}
+		k.mu.Unlock()
+	}, true
+}
+
 func (k *keyedLocks) count() int {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -405,6 +472,33 @@ func (s *Server) lockKey(ctx context.Context, key lockKey, merge bool) (func(), 
 	}, nil
 }
 
+// tryLockKey is the nonblocking form of lockKey with the same acquisition
+// order (key, shared gate, merge guard). Any failed step releases the
+// earlier ones, so a false return leaves no partial state behind.
+func (s *Server) tryLockKey(ctx context.Context, key lockKey, merge bool) (func(), bool) {
+	unlockKey, ok := s.keyLocks.tryAcquire(ctx, key)
+	if !ok {
+		return nil, false
+	}
+	l := s.pl(key.project)
+	if !l.tryLockShared() {
+		unlockKey()
+		return nil, false
+	}
+	if merge && !l.tryLockMerge() {
+		l.unlockShared()
+		unlockKey()
+		return nil, false
+	}
+	return func() {
+		if merge {
+			l.unlockMerge()
+		}
+		l.unlockShared()
+		unlockKey()
+	}, true
+}
+
 // lockIssue coordinates writes for one issue within its project. Different
 // projects and different issues in the same project use distinct keyed locks
 // while sharing the project's compatibility gate.
@@ -420,8 +514,25 @@ func (s *Server) lockRequest(ctx context.Context, project, request string) (func
 }
 
 // lockIssueMerge adds the project-wide delivery/merge guard to an issue
-// lock for entry points that must keep the merge lane and target branch
-// serialized across issues of one project.
+// lock. No delivery entry point holds it across a whole delivery anymore
+// (#769): Finish carries only lockIssue, and the merge guard is taken by
+// the lane-touching primitives themselves (parkCandidate, parkDelivery,
+// land — withMergeGuard). The form stays for tests of the guard's own
+// contract.
 func (s *Server) lockIssueMerge(ctx context.Context, project, issue string) (func(), error) {
 	return s.lockKey(ctx, lockKey{project: project, kind: lockKindIssue, id: issue}, true)
+}
+
+// tryLockIssue is the nonblocking, context-aware form of lockIssue: it
+// succeeds only when the issue key, the project's shared gate and (for the
+// merge variant) the merge guard are all immediately free, and it never
+// overtakes an already queued waiter on any of them. A canceled context
+// never acquires. The returned unlock releases everything in reverse order.
+func (s *Server) tryLockIssue(ctx context.Context, project, issue string) (func(), bool) {
+	return s.tryLockKey(ctx, lockKey{project: project, kind: lockKindIssue, id: issue}, false)
+}
+
+// tryLockIssueMerge is the nonblocking form of lockIssueMerge.
+func (s *Server) tryLockIssueMerge(ctx context.Context, project, issue string) (func(), bool) {
+	return s.tryLockKey(ctx, lockKey{project: project, kind: lockKindIssue, id: issue}, true)
 }

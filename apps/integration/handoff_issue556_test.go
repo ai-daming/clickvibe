@@ -92,7 +92,7 @@ func handoffStart(t *testing.T, pr p.Project, hostRoot, archive, dataDir, modelD
 	var callbacks, discussion *httptest.Server
 	if intakeUp {
 		callbacks = httptest.NewServer(registry)
-		discussion = httptest.NewServer(intake.Handler(intake.Config{Server: callbacks.URL, Model: handoffModel(t, modelDir)}, handoffToken))
+		discussion = httptest.NewServer(intake.Handler(intake.Config{DataDir: t.TempDir(), Server: callbacks.URL, Model: handoffModel(t, modelDir)}, handoffToken))
 		intakeURL = discussion.URL
 	}
 	ui, err := connector.New(desk, connector.Config{
