@@ -18,7 +18,7 @@ import (
 // Progress tests run controlled fake models through the Team entry point.
 func progressTeamFixture(t *testing.T) (repo, bin, dir string) {
 	t.Helper()
-	withoutNamespaceSandbox(t)
+	useSandboxStandinIfNestedDenied(t)
 	return serialFixture(t)
 }
 

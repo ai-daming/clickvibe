@@ -94,7 +94,7 @@ func TestArchiveMemberOutput(t *testing.T) {
 }
 
 func TestNativeCommandProgressAndShellFallback(t *testing.T) {
-	withoutNamespaceSandbox(t)
+	useSandboxStandinIfNestedDenied(t)
 	repo := initRepoIn(t, t.TempDir())
 	sink := &memSink{repo: repo}
 	base := headSHA(t, repo)
