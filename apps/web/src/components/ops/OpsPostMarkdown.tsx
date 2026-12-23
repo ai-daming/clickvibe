@@ -11,15 +11,15 @@ import type { Element, RootContent, Root as HastRoot } from 'hast'
 //   escapes raw HTML (block and inline) to literal text by default, so the
 //   original markup stays readable and inert;
 // - unused link definitions ("[日志]: 完成" on its own line) are rendered
-//   back as readable literal text instead of vanishing, including inside
-//   blockquotes and list items;
+//   back as their original source text (verbatim, not rebuilt from parsed
+//   fields), including inside blockquotes and list items;
 // - ordered lists keep their original start number;
 // - links are limited to http:, https: and mailto:, and unsafe links render
 //   as plain text with no href at all;
 // - images never become <img> elements, so external images never load;
-// - the synthetic newlines that remark-rehype inserts between block nodes
-//   are stripped, so whitespace-pre-wrap only shows the post's real line
-//   breaks (and preserves blank lines);
+// - the single synthetic newline remark-rehype inserts between block nodes
+//   is replaced by the source gap's extra blank lines, so whitespace-pre-wrap
+//   keeps the original number of blank lines between paragraphs;
 // - malformed Markdown (unclosed fences, stray emphasis/link syntax) is
 //   left as readable text by remark's parser instead of throwing.
 
@@ -31,7 +31,16 @@ function normalizeIdentifier(id: string): string {
 // literal text ("[label]: url"), so standalone status lines like
 // "[日志]: 完成" remain readable instead of being consumed silently.
 function remarkUnusedDefinitionsAsText() {
-  return (tree: Root): void => {
+  return (tree: Root, file?: { value?: unknown }): void => {
+    // Exact source slice of a node, so rebuilt text keeps the original
+    // characters ("[日志]:   <完成>" stays verbatim, spaces and all).
+    const rawSource = (node: Content): string | null => {
+      const start = node.position?.start.offset
+      const end = node.position?.end.offset
+      if (typeof start !== 'number' || typeof end !== 'number') return null
+      const source = typeof file?.value === 'string' ? file.value : String(file?.value ?? '')
+      return source.slice(start, end)
+    }
     const used = new Set<string>()
     const collect = (node: Content): void => {
       if (
@@ -50,9 +59,19 @@ function remarkUnusedDefinitionsAsText() {
       for (let i = 0; i < children.length; i++) {
         const child = children[i]
         if (child.type === 'definition' && !used.has(normalizeIdentifier(child.identifier))) {
-          let text = `[${child.label ?? child.identifier}]: ${child.url}`
-          if (child.title) text += ` "${child.title}"`
-          children[i] = { type: 'paragraph', children: [{ type: 'text', value: text }] }
+          // Keep the line as written in the source instead of reassembling it
+          // from parsed fields; fall back to the field join only when the
+          // source slice is unavailable.
+          const raw = rawSource(child)
+          const text =
+            raw ?? `[${child.label ?? child.identifier}]: ${child.url}` + (child.title ? ` "${child.title}"` : '')
+          children[i] = {
+            type: 'paragraph',
+            // Keep the original position so the gap-blank-line plugin can
+            // still measure the source around this paragraph.
+            position: child.position,
+            children: [{ type: 'text', value: text }],
+          }
         }
         replace(child)
       }
@@ -72,12 +91,18 @@ const PHRASING = new Set([
   'u', 'var', 'wbr',
 ])
 
-// rehype plugin: drop the whitespace-only newlines remark-rehype inserts
-// between block nodes. Under whitespace-pre-wrap they would otherwise render
-// as extra blank lines around lists, blockquotes and after hard breaks.
+// rehype plugin: replace the whitespace-only newlines remark-rehype inserts
+// between block nodes with the source gap's extra blank lines (newline count
+// in the gap minus the one synthetic newline). Under whitespace-pre-wrap this
+// renders exactly the blank lines the post had, without duplicating the
+// single break between tightly adjacent blocks (list items, hard breaks).
 // Code (pre/code subtrees) is left untouched so blank lines in fenced code
 // blocks survive; text nodes that also carry real content are never touched.
-function rehypeStripSyntheticNewlines() {
+function rehypeFaithfulGaps() {
+  const newlineCount = (value: string): number => (value.match(/\n/g) ?? []).length
+  const sourceOf = (file?: { value?: unknown }): string =>
+    typeof file?.value === 'string' ? file.value : String(file?.value ?? '')
+  let source = ''
   const isBlockBoundary = (node: RootContent | undefined): boolean =>
     node === undefined || (node.type === 'element' && !PHRASING.has(node.tagName))
   const visit = (parent: HastRoot | Element): void => {
@@ -89,24 +114,33 @@ function rehypeStripSyntheticNewlines() {
       if (child.type === 'element') visit(child)
       if (child.type === 'text') {
         const prev = children[i - 1]
+        const next = children[i + 1]
         if (prev !== undefined && prev.type === 'element' && prev.tagName === 'br') {
           // a hard break already renders the newline; a leading one would
           // duplicate under whitespace-pre-wrap
           child.value = child.value.replace(/^[ \t]*\n/, '')
           if (child.value === '') continue
-        } else if (
-          /^\s*$/.test(child.value) &&
-          isBlockBoundary(prev) &&
-          isBlockBoundary(children[i + 1])
-        ) {
-          continue
+        } else if (/^\s*$/.test(child.value) && isBlockBoundary(prev) && isBlockBoundary(next)) {
+          const prevEnd = prev?.position?.end.offset
+          const nextStart = next?.position?.start.offset
+          if (typeof prevEnd === 'number' && typeof nextStart === 'number') {
+            const extra = newlineCount(source.slice(prevEnd, nextStart)) - 1
+            if (extra > 0) {
+              child.value = '\n'.repeat(extra)
+            } else {
+              continue
+            }
+          } else {
+            continue
+          }
         }
       }
       kept.push(child)
     }
     parent.children = kept as typeof parent.children
   }
-  return (tree: HastRoot): void => {
+  return (tree: HastRoot, file?: { value?: unknown }): void => {
+    source = sourceOf(file)
     visit(tree)
   }
 }
@@ -147,7 +181,7 @@ const components: Components = {
 }
 
 const remarkPlugins = [remarkUnusedDefinitionsAsText]
-const rehypePlugins = [rehypeStripSyntheticNewlines]
+const rehypePlugins = [rehypeFaithfulGaps]
 
 export default function OpsPostMarkdown({ text }: { text: string }) {
   return (

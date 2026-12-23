@@ -539,6 +539,61 @@ describe('OpsPosts', () => {
     expect(link).toHaveAttribute('rel', 'noopener noreferrer')
   })
 
+  it('distinguishes the number of consecutive blank lines in historical plain text (post and quote)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({
+          posts: [
+            makePost({ id: 'p1', text: '甲\n\n乙' }),
+            makePost({ id: 'p2', text: '甲\n\n\n\n乙', quotes: ['引甲\n\n\n\n引乙'] }),
+          ],
+        } satisfies PostsResponse),
+      ),
+    )
+    render(<OpsPosts {...props()} />)
+
+    await screen.findAllByText('甲')
+    const bodies = document.querySelectorAll('.ops-post-markdown')
+    // 2 post bodies + 1 quote body, each rendered through OpsPostMarkdown.
+    expect(bodies).toHaveLength(3)
+    // The one-blank-line gap keeps exactly one line break beyond the block
+    // boundary; the three-blank-line gap keeps three. They must not collapse
+    // to the same output.
+    expect(bodies[0].textContent).toBe('甲\n乙')
+    expect(bodies[1].textContent).toBe('甲\n\n\n乙')
+    // The quote keeps its own gap count too.
+    expect(bodies[2].textContent).toBe('引甲\n\n\n引乙')
+  })
+
+  it('keeps unused link definitions verbatim from the source (post and quote)', async () => {
+    const statusLine = '[日志]:   <完成>'
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({
+          posts: [
+            makePost({ id: 'p1', text: statusLine }),
+            makePost({ id: 'p2', text: `段落一\n\n${statusLine}`, quotes: [statusLine] }),
+          ],
+        } satisfies PostsResponse),
+      ),
+    )
+    render(<OpsPosts {...props()} />)
+
+    await screen.findByText(/段落一/)
+    const bodies = document.querySelectorAll('.ops-post-markdown')
+    expect(bodies).toHaveLength(3)
+    // Angle brackets and inner spacing survive exactly as written, not
+    // rebuilt into the collapsed "[日志]: 完成" from parsed fields.
+    const paragraphs = Array.from(bodies).map((body) =>
+      Array.from(body.querySelectorAll('p')),
+    )
+    expect(paragraphs[0].map((p) => p.textContent)).toEqual([statusLine])
+    expect(paragraphs[1].map((p) => p.textContent)).toEqual(['段落一', statusLine])
+    expect(bodies[2].textContent).toBe(statusLine)
+  })
+
   it('keeps the original newlines and blank lines of historical plain-text posts', async () => {
     vi.stubGlobal(
       'fetch',
