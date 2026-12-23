@@ -343,11 +343,30 @@ func TestExecToolEvidenceInterruptKeepsCapturedStreams(t *testing.T) {
 	me.argv = []string{"bash"}
 	me.wt = tm.dir
 	me.deleg = 1
-	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	// The interruption must not race the fixture: a 400ms deadline once
+	// covered session setup, so under load the echo never ran before the
+	// cut and there was no stdout to archive. Instead the command signals
+	// when its output is on the pipe (marker file) and only then do we
+	// cancel. The far-off deadline is a hang guard, not the trigger, and
+	// the sentinel poll is bounded so a missing marker fails fast instead
+	// of blocking.
+	mark := filepath.Join(tm.dir, "echo-done") // writable sandbox root
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	go func() {
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(mark); err == nil {
+				cancel()
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		cancel()
+	}()
 	sess := newSession(ctx, tm, me, false)
-	if reply := sess.call("x1", "cv_exec", json.RawMessage(
-		`{"command":"echo BEFORE-CUT; sleep 30"}`)); !reply.IsError {
+	if reply := sess.call("x1", "cv_exec", json.RawMessage(fmt.Sprintf(
+		`{"command":%q}`, fmt.Sprintf("echo BEFORE-CUT; touch %q; sleep 30", mark)))); !reply.IsError {
 		t.Fatal("an interrupted command must not succeed")
 	}
 	js := evidenceSummaries(t, sink, EvidenceTool)[0]

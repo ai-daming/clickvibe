@@ -218,6 +218,7 @@ func restart(t *testing.T, s *Server, pr p.Project) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
+	s2.segMaxOriginal = s.segMaxOriginal
 	return s2
 }
 
@@ -243,6 +244,7 @@ func (w *lookupLost) Lookup(ctx context.Context, id, branch string) (p.PR, error
 // the issue and announces the completion exactly once under the stable
 // identifier; a replay of the terminal state re-announces nothing.
 func TestQueueReceiptReplayAnnouncesCompletionOnce(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	lost := &lookupLost{fixture: f}
 	s.hosts[pr.Name] = lost

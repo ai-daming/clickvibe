@@ -23,6 +23,7 @@ func reviewerSnap() *p.TeamSnapshot {
 // TestProgressStages walks the authoritative status mapping through the
 // whole lifecycle, asserting Stage, Pulse and NeedsAction on every case.
 func TestProgressStages(t *testing.T) {
+	t.Parallel()
 	proposal := &p.Proposal{Title: "t", Body: "b", Digest: "d"}
 	live := &p.TeamSnapshot{
 		UsedSeconds: 300,
@@ -161,6 +162,7 @@ func TestProgressStages(t *testing.T) {
 // TestProgressReviewCountIsStatistics: recorded rounds are facts about the
 // past; only empty-Kind approve/changes/wait count, as statistics only.
 func TestProgressReviewCountIsStatistics(t *testing.T) {
+	t.Parallel()
 	filtered := []p.Review{
 		{Decision: p.DecisionInvite, Round: 1, Message: "invited the roster",
 			Assignments: []p.ReviewAssignment{{Member: "rev1", Reviewer: "d", Guidance: "v1"}}},
@@ -204,6 +206,7 @@ func TestProgressReviewCountIsStatistics(t *testing.T) {
 // TestProgressRecentActivityEvidence: the recent-activity estimate comes
 // only from usable running idle readings against the receive time.
 func TestProgressRecentActivityEvidence(t *testing.T) {
+	t.Parallel()
 	it := p.Item{Status: "running"}
 	for _, tc := range []struct {
 		name string
@@ -243,6 +246,7 @@ func TestProgressRecentActivityEvidence(t *testing.T) {
 // TestProgressLeavesNoRawContentBehind: the projection outputs fixed
 // phrases, numeric counts and times only, never raw input content.
 func TestProgressLeavesNoRawContentBehind(t *testing.T) {
+	t.Parallel()
 	claim := strings.Repeat("a", 48)
 	secrets := []string{
 		claim,
@@ -292,6 +296,7 @@ func TestProgressLeavesNoRawContentBehind(t *testing.T) {
 // TestProgressInvestedTimeFormatting: the invested budget renders as whole
 // minutes, says so below one, and stays silent with nothing invested.
 func TestProgressInvestedTimeFormatting(t *testing.T) {
+	t.Parallel()
 	it := p.Item{Status: "running"}
 	snap := &p.TeamSnapshot{UsedSeconds: 59, Members: []p.MemberSnapshot{runningMember("lead", "lead", 2)}}
 	if got := progress(it, snap, observedCST, nil); !strings.Contains(got.Pulse, "已投入不足 1 分钟") {
@@ -311,6 +316,7 @@ func TestProgressInvestedTimeFormatting(t *testing.T) {
 // member, but only display-safe facts: whitelisted activity, bounded id and
 // role, known state, non-negative elapsed, and the existing links.
 func TestProgressMembersProjection(t *testing.T) {
+	t.Parallel()
 	long := strings.Repeat("w", 200)
 	it := p.Item{
 		Status: "running",
@@ -365,6 +371,7 @@ func TestProgressMembersProjection(t *testing.T) {
 // clock time within the observed day and gains the month and day only
 // across a day boundary.
 func TestProgressCompactActivityTime(t *testing.T) {
+	t.Parallel()
 	it := p.Item{Status: "running"}
 	snap := &p.TeamSnapshot{Members: []p.MemberSnapshot{runningMember("lead", "lead", 600)}}
 	got := progress(it, snap, observedCST, nil)

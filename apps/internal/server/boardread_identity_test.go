@@ -40,6 +40,7 @@ func observeTeamSnapshot(t *testing.T, e boardEnv, key string, snap *p.TeamSnaps
 // snapshot survives a later one that no longer lists the member: a revived
 // identity stays bound.
 func TestBoardReadIdentityBoundToClaimSnapshot(t *testing.T) {
+	t.Parallel()
 	e := boardEnvFor(t)
 	j := claimFor(t, e, "demo")
 	boardPost(t, e, j.Claim, "api", "worker", "p1", "readable post")
@@ -97,6 +98,7 @@ func TestBoardReadIdentityBoundToClaimSnapshot(t *testing.T) {
 // new posting rule, so a post keeps its existing identity behavior even
 // when a binding observed on the same claim contradicts its fields.
 func TestBoardPostIdentityBehaviorPreserved(t *testing.T) {
+	t.Parallel()
 	e := boardEnvFor(t)
 	j := claimFor(t, e, "demo")
 	observeTeamSnapshot(t, e, j.Claim, teamSnapshotWith(
@@ -112,6 +114,7 @@ func TestBoardPostIdentityBehaviorPreserved(t *testing.T) {
 // leaves the snapshot without a trustworthy shape, so it never binds — a
 // client-supplied "[redacted]" identity is not a name and stays refused.
 func TestBoardRedactedMemberNeverBinds(t *testing.T) {
+	t.Parallel()
 	e := boardEnvFor(t)
 	j := claimFor(t, e, "demo")
 	observeTeamSnapshot(t, e, j.Claim, teamSnapshotWith(
@@ -130,6 +133,7 @@ func TestBoardRedactedMemberNeverBinds(t *testing.T) {
 // role/agent is never archived. The same response keeps the legacy
 // validation for malformed identities.
 func TestBoardIdentityUnboundBeforeRegistrationRefused(t *testing.T) {
+	t.Parallel()
 	e := boardEnvFor(t)
 	j := claimFor(t, e, "demo")
 	boardPost(t, e, j.Claim, "api", "worker", "p1", "readable post")
@@ -162,6 +166,7 @@ func TestBoardIdentityUnboundBeforeRegistrationRefused(t *testing.T) {
 // persisted with the active lease: a Server restart mid-claim still
 // resolves legitimate bound reads and still refuses unregistered ones.
 func TestBoardReadIdentityBindingSurvivesServerRestart(t *testing.T) {
+	t.Parallel()
 	e := boardEnvFor(t)
 	j := claimFor(t, e, "demo")
 	boardPost(t, e, j.Claim, "api", "worker", "p1", "readable post")
@@ -198,6 +203,7 @@ func longBoardReadTestPath(t *testing.T) string {
 // gone, the operation and the underlying cause stay, and the result stays
 // bounded.
 func TestSafeStripsFileSystemPaths(t *testing.T) {
+	t.Parallel()
 	long := longBoardReadTestPath(t)
 	if err := os.MkdirAll(filepath.Dir(long), 0700); err != nil {
 		t.Fatal(err)
@@ -313,6 +319,7 @@ func (f writerFunc) Write(b []byte) (int, error) { return f(b) }
 // before the hosting check would let a query distinguish hidden IDs from
 // made-up ones — a visibility oracle.
 func TestBoardReadsHiddenCursorIsUnknown(t *testing.T) {
+	t.Parallel()
 	e := boardEnvFor(t)
 	jd := claimFor(t, e, "demo")
 	jb := claimFor(t, e, "beta")
@@ -356,6 +363,7 @@ func isFilterRejection(err error) bool { return err != nil && errors.Is(err, p.E
 // accepts but that carries no server-assigned identity: it is neither
 // served nor silently skipped — the archive is declared broken.
 func TestBoardReadsMalformedRecordIsAnError(t *testing.T) {
+	t.Parallel()
 	e := boardEnvFor(t)
 	j := claimFor(t, e, "demo")
 	boardRead(t, e, j.Claim, "api", "worker", "", nil)
