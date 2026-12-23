@@ -122,12 +122,18 @@ type queueDecisionView struct {
 	Hold     string `json:"hold"`
 	Detail   string `json:"detail"`
 	Delivery *struct {
-		Review p.Review
-		PR     p.PR
-		Queue  *struct {
-			Origin     string
-			OriginBase string
-			Synth      string
+		Review     p.Review
+		PR         p.PR
+		Authorized bool
+		Approval   *struct {
+			Head      string
+			RequestID string
+		} `json:",omitempty"`
+		Queue *struct {
+			Origin       string
+			OriginBase   string
+			Synth        string
+			ApprovalHead string `json:",omitempty"`
 		} `json:",omitempty"`
 	} `json:",omitempty"`
 }
@@ -221,11 +227,12 @@ func TestQueueE2ELocalMechanicalReverify(t *testing.T) {
 	// commit, no model wake.
 	runOneQueueJob(t, httpd.URL, false)
 
-	// The synthesized candidate merged in order; the recorded review keeps
-	// its original binding and the derivation is documented.
-	if !hHas(t, h, b.ID) {
-		t.Fatal("the issue must close after the verified synthesis merges")
+	it, e = desk.Item(ctx, pr.Name, b.ID)
+	if e != nil || it.Status != "closed" || it.PR.Head == headB || !it.PR.Merged {
+		t.Fatalf("the verified synthesis must merge without human approval: %+v %v", it, e)
 	}
+	synth := it.PR.Head
+
 	if got := git(t, pr.Path, "show", "main:docs.txt"); got != "docs" {
 		t.Fatalf("the synthesized candidate must merge on the moved baseline: %q", got)
 	}
@@ -241,7 +248,6 @@ func TestQueueE2ELocalMechanicalReverify(t *testing.T) {
 	if e != nil || !merged.Merged || merged.Head != main {
 		t.Fatalf("the merged PR must record the synthesized head: %+v %v", merged, e)
 	}
-	synth := merged.Head
 	d, ok := queueDecision(t, pr, headB)
 	if !ok || d.Delivery == nil || d.Delivery.Queue == nil {
 		t.Fatalf("the decision must document the derivation: %+v", d)
@@ -254,7 +260,7 @@ func TestQueueE2ELocalMechanicalReverify(t *testing.T) {
 	if d.Delivery.Review.Head != headB || d.Delivery.Review.Base != jb.Base || d.Delivery.Review.Message != "ok docs" {
 		t.Fatalf("the recorded review must keep its original binding: %+v", d.Delivery.Review)
 	}
-	if d.Delivery.PR.Head != synth {
+	if d.Delivery.PR.Head != synth || !d.Delivery.Authorized || d.Delivery.Approval != nil {
 		t.Fatalf("the delivery must bind the exact synthesized head: %+v", d.Delivery.PR)
 	}
 	if tip := git(t, pr.Path, "rev-parse", "refs/heads/"+jb.Branch); tip != synth {
@@ -429,7 +435,7 @@ func TestQueueE2EManualApprovalBindsSynth(t *testing.T) {
 // approval, and the approval parks the carried synthesis for one more
 // mechanical re-verification — the carried baseline is the first
 // synthesis's baseline, the recorded review keeps the original binding, and
-// only a fresh approval of the exact second synthesis merges it.
+// the approved whole change carries forward to the second synthesis.
 func TestQueueE2ECompositeResynthesisAfterApproval(t *testing.T) {
 	ctx := t.Context()
 	pr := queueRepo(t, [][]string{{"sh", "-c", "test -f docs.txt && test -f parallel.txt"}}, true)
@@ -490,7 +496,7 @@ func TestQueueE2ECompositeResynthesisAfterApproval(t *testing.T) {
 	// the carried synthesis for a composite re-verification. Since #664 the
 	// queue entry is a normal accepted outcome, not an error.
 	queueAdvance(t, pr, "extra.txt", "extra\n")
-	if e := desk.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: b.ID, Head: syn1, RequestID: "human-b1"}); e != nil {
+	if e := desk.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: b.ID, Head: syn1, Source: "web", Actor: "web:basic:alice", RequestID: "human-b1"}); e != nil {
 		t.Fatalf("approving a candidate whose baseline moved must park it in the merge queue: %v", e)
 	}
 	it, e = desk.Item(ctx, pr.Name, b.ID)
@@ -502,19 +508,13 @@ func TestQueueE2ECompositeResynthesisAfterApproval(t *testing.T) {
 	// synthesis onto the newer tip, full checks again.
 	runOneQueueJob(t, httpd.URL, false)
 
-	// The second synthesis waits for a fresh approval of its exact head and
-	// merges only under it.
+	// The second synthesis keeps the exact approved business change and
+	// closes without another human action.
 	it, e = desk.Item(ctx, pr.Name, b.ID)
-	if e != nil || it.Status != "approval" || it.PR.Head == syn1 {
-		t.Fatalf("the composite synthesis must wait for its own approval: %+v %v", it, e)
+	if e != nil || it.Status != "closed" || it.PR.Head == syn1 || !it.PR.Merged {
+		t.Fatalf("the composite synthesis must merge under the existing approval: %+v %v", it, e)
 	}
 	syn2 := it.PR.Head
-	if e := desk.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: b.ID, Head: syn1, RequestID: "stale"}); e == nil {
-		t.Fatal("the first synthesis's approval must not merge the second")
-	}
-	if e := desk.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: b.ID, Head: syn2, RequestID: "human-b2"}); e != nil {
-		t.Fatal(e)
-	}
 	for _, name := range []string{"docs.txt", "parallel.txt", "extra.txt", "feature.txt"} {
 		if _, e := gitE(t, pr.Path, "show", "main:"+name); e != nil {
 			t.Fatalf("main must carry %s after the composite merge: %v", name, e)
@@ -528,7 +528,8 @@ func TestQueueE2ECompositeResynthesisAfterApproval(t *testing.T) {
 	if !ok || d.Delivery == nil || d.Delivery.Queue == nil {
 		t.Fatalf("the decision must document the composite derivation: %+v", d)
 	}
-	if d.Delivery.Queue.Origin != headB || d.Delivery.Queue.Synth != syn2 {
+	if d.Delivery.Queue.Origin != headB || d.Delivery.Queue.Synth != syn2 ||
+		d.Delivery.Approval == nil || d.Delivery.Approval.Head != syn1 {
 		t.Fatalf("the derivation names the reviewed origin and the final synthesis: %+v", d.Delivery.Queue)
 	}
 	if d.Delivery.Review.Head != headB || d.Delivery.Review.Base != jb.Base {

@@ -29,6 +29,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"sort"
 	"strconv"
@@ -91,6 +92,10 @@ type laneSlot struct {
 	// Queue is the derivation chain the carried candidate stands on when
 	// it is itself a synthesis of the recorded review.
 	Queue *queueTrace `json:"queue,omitempty"`
+	// Approval carries the original trace for whole-change approval on a
+	// pure synthesis. Protected-path approval evidence lives on the issue
+	// decision and survives withdrawal, rework and re-entry into the lane.
+	Approval *approvalTrace `json:"approval,omitempty"`
 	// The exact issue version the review judged, kept so a lane return can
 	// hand the round's facts to the next Lead.
 	Title string `json:"title,omitempty"`
@@ -454,6 +459,13 @@ func (s *Server) parkDeliveryLocked(ctx context.Context, pr p.Project, i p.Issue
 		slot.Evidence, slot.Summary = x.Evidence, x.Summary
 		slot.Queue = x.Queue
 		slot.Title, slot.Body = x.IssueTitle, x.IssueBody
+		// The original human approval's evidence travels with the carried
+		// candidate: only a slot whose candidate actually holds an approval
+		// carries a trace, and only the queue turn may act on it. An
+		// unauthorized candidate carries none — nothing to inherit.
+		if x.Authorized {
+			slot.Approval = x.Approval
+		}
 		d.Delivery = nil
 	} else {
 		// The PR stands and no write is in flight; the position only waits
@@ -477,10 +489,9 @@ func (s *Server) parkDeliveryLocked(ctx context.Context, pr p.Project, i p.Issue
 }
 
 // queueWithdraw returns a lane candidate to the Lead with its round facts
-// kept in the handoff, releases the position and lets the next claim
-// re-integrate through a real team round. A queue return never reuses the
-// expired approval, and the spent wait goes with it: a deterministic
-// return must be visible as what it is, never masked as an automatic wait.
+// kept in the handoff and releases the position and its wait. The next
+// team round can still judge the issue-specific protected-path approvals
+// against its own verified candidate.
 func (s *Server) queueWithdraw(ctx context.Context, pr p.Project, i p.Issue, d *decision, reason string) error {
 	laneHandoff(d, reason)
 	d.Delivery = nil
@@ -575,13 +586,13 @@ func laneAffectedScope(ctx context.Context, pr p.Project, reviewBase, carriedBas
 }
 
 // rawTreeDelta is the rename-free, full-hash raw delta between two
-// commits. Equal deltas mean identical paths, modes and blob content on
-// both sides — the safe proof that one state carries exactly the other's
-// changes.
+// commits. Equal deltas mean identical paths, modes and objects on both sides.
+// Ignore repository display settings that can hide or reorder entries.
 func rawTreeDelta(ctx context.Context, pr p.Project, from, to string) (string, error) {
-	out, err := git(ctx, pr.Path, nil, "diff", "--no-renames", "--raw", "-z", "--no-abbrev", from, to, "--")
+	out, err := git(ctx, pr.Path, nil, "diff", "--no-renames", "--raw", "-z", "--no-abbrev",
+		"--no-ext-diff", "--no-relative", "--ignore-submodules=none", "-O"+os.DevNull, from, to, "--")
 	if err != nil {
-		return "", fmt.Errorf("merge queue: %w", err)
+		return "", fmt.Errorf("compare candidate tree: %w", err)
 	}
 	return out, nil
 }

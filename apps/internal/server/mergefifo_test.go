@@ -356,9 +356,10 @@ func TestQueueMergeLaneOrdersAllMergeableCandidates(t *testing.T) {
 }
 
 // TestQueueManualApprovalYieldsLane proves an approval-waiting candidate
-// never holds the lane: a later auto candidate merges, the stale approval
-// is refused, the candidate re-verifies mechanically (no model handoff),
-// and only a fresh approval of the exact synthesized head merges.
+// never holds the lane: a later auto candidate merges, the stale approved
+// candidate re-verifies mechanically (no model handoff), and — the approved
+// patch being unchanged on the protected path — the original human approval
+// is inherited and the synthesized head merges without a second click.
 func TestQueueManualApprovalYieldsLane(t *testing.T) {
 	d := t.TempDir()
 	h := newFifoHost(t, d, "1", "2")
@@ -394,7 +395,8 @@ func TestQueueManualApprovalYieldsLane(t *testing.T) {
 	// Approving the outdated first candidate is a normal queue entry (#664):
 	// the target moved past its baseline, so the candidate parks for a
 	// mechanical re-verification instead of surfacing an error.
-	if err := s.Act(ctx, p.Action{Action: "approve", Project: "alpha", Issue: "1", Head: r1.Head}); err != nil {
+	if err := s.Act(ctx, p.Action{Action: "approve", Project: "alpha", Issue: "1", Head: r1.Head,
+		Source: "web", Actor: "web:basic:alice", RequestID: "req-lane-667"}); err != nil {
 		t.Fatalf("approving the outdated candidate must enter the merge queue: %v", err)
 	}
 	if d := readDecisionOr(t, ctx, pr, "1"); d.Hold != "queue" || d.Lane == nil || d.Lane.Head != r1.Head {
@@ -422,21 +424,40 @@ func TestQueueManualApprovalYieldsLane(t *testing.T) {
 		Summary: "re-verified", Evidence: "checks passed"}); err != nil {
 		t.Fatal(err)
 	}
-	it, err := s.Item(ctx, "alpha", "1")
-	if err != nil || it.Status != "approval" || it.PR.Head != syn || it.PR.Merged {
-		t.Fatalf("the synthesized head must wait for a fresh approval: %+v %v", it, err)
-	}
-	if err := s.Act(ctx, p.Action{Action: "approve", Project: "alpha", Issue: "1", Head: r1.Head}); err == nil {
-		t.Fatal("the old approval must not merge the synthesized head")
-	}
-	if len(h.mergeLog) != 1 {
-		t.Fatalf("nothing may merge on the old approval: %+v", h.mergeLog)
-	}
-	if err := s.Act(ctx, p.Action{Action: "approve", Project: "alpha", Issue: "1", Head: syn}); err != nil {
-		t.Fatal(err)
-	}
+	// The approved patch survives the mechanical synthesis unchanged on the
+	// protected path, so the original human approval is inherited (#667):
+	// the synthesized head merges with no second approval click.
 	if len(h.mergeLog) != 2 || h.mergeLog[1].Head != syn || h.mergeLog[1].Branch != branch("1") {
-		t.Fatalf("the exact fresh approval merges: %+v", h.mergeLog)
+		t.Fatalf("the inherited approval must merge the exact synthesized head: %+v", h.mergeLog)
+	}
+	if !h.issues[0].Closed {
+		t.Fatal("the inherited approval must close the delivery")
+	}
+	dd := readDecisionOr(t, ctx, pr, "1")
+	if dd.Delivery == nil || !dd.Delivery.Authorized || dd.Delivery.PR.Head != syn || dd.Delivery.Approval == nil ||
+		dd.Delivery.Approval.Head != r1.Head || dd.Delivery.Approval.Base != r1.Review.Base {
+		t.Fatalf("the inherited delivery must keep the immutable original approval trace: %+v", dd.Delivery)
+	}
+	if dd.Delivery.Queue == nil || dd.Delivery.Queue.Origin != r1.Head || dd.Delivery.Queue.Synth != syn ||
+		dd.Delivery.Queue.SynthBase != j.Base {
+		t.Fatalf("the derivation must name the approved origin and the synthesis: %+v", dd.Delivery.Queue)
+	}
+	found := false
+	for _, e := range deliveryAuditEvents(t, s, pr, "1") {
+		if strings.Contains(e.Text, "沿用原人工批准") && strings.Contains(e.Text, r1.Head) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("the inheritance must record the origin approval and synthesis in the audit")
+	}
+	// An approval of any head after the merge is refused: the candidate is
+	// already delivered.
+	if err := s.Act(ctx, p.Action{Action: "approve", Project: "alpha", Issue: "1", Head: syn}); err == nil {
+		t.Fatal("an approval after the inherited merge must be refused")
+	}
+	if len(h.mergeLog) != 2 {
+		t.Fatalf("nothing may merge twice on the inherited approval: %+v", h.mergeLog)
 	}
 }
 

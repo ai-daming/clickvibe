@@ -103,7 +103,6 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 	if j.Queue != nil {
 		return s.queueFinish(ctx, key, r, incoming, candidate)
 	}
-	var needsApproval bool
 	if r.Status == "ready" {
 		if e := validate(j, r); e != nil {
 			return e
@@ -129,10 +128,6 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		}
 		if len(j.Project.Checks) > 0 && strings.TrimSpace(r.Evidence) == "" {
 			return errors.New("submission: missing required verification evidence")
-		}
-		needsApproval, err = protected(ctx, candidate, r.Review.Base, r.Head)
-		if err != nil {
-			return err
 		}
 	}
 	acceptCandidate := func() error {
@@ -402,7 +397,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 	// was gathered under the old ones. The round returns to the Lead with
 	// its facts and re-runs under the new rules.
 	if policy(pr) != policy(j.Project) {
-		reason := "项目交付规则已变更，请按新规则重新执行检查和评审。"
+		reason := deliveryRulesChanged
 		if incoming != nil {
 			if err := acceptCandidate(); err != nil {
 				return err
@@ -458,11 +453,19 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 	if e != nil {
 		return e
 	}
+	judgment := judgeHumanApproval(ctx, candidate, &d, base, r.Head, nil)
 	if err := acceptCandidate(); err != nil {
 		return err
 	}
 	d.Ready = nil
-	d.Delivery = &delivery{Issue: i.ID, Policy: policy(pr), Review: r.Review, PR: p.PR{Branch: j.Branch, Head: r.Head, Base: base}, Evidence: r.Evidence, Spec: deliveredSpec, Summary: r.Summary, Pending: "publish", Authorized: !needsApproval, Manual: needsApproval, IssueTitle: fresh.Title, IssueBody: fresh.Body, FeedbackDigest: p.FeedbackDigest(humanFeedback(comments))}
+	d.Delivery = &delivery{
+		Issue: i.ID, Policy: policy(pr), Review: r.Review,
+		PR:       p.PR{Branch: j.Branch, Head: r.Head, Base: base},
+		Evidence: r.Evidence, Spec: deliveredSpec, Summary: r.Summary, Pending: "publish",
+		Authorized: !judgment.NeedsApproval, Manual: judgment.NeedsApproval || judgment.Inherited != nil,
+		Approval: judgment.Inherited, ApprovalReason: judgment.Reason,
+		IssueTitle: fresh.Title, IssueBody: fresh.Body, FeedbackDigest: p.FeedbackDigest(humanFeedback(comments)),
+	}
 	// The delivered round's review enters the issue's history next to the
 	// conclusions recorded while the run was live. A result from an older
 	// team carries no round number; the Server numbers it here.
@@ -472,6 +475,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 	if e := d.save(ctx, pr, i.ID); e != nil {
 		return e
 	}
+	s.auditApprovalJudgment(pr, fresh, &d, "approval", judgment)
 	// Publish, the review record and the completion announcement describe
 	// the platform's current version, never the copy the claim carried: a
 	// correction adopted mid-run must not leak stale text outward.
@@ -553,7 +557,7 @@ func (s *Server) republish(ctx context.Context, pr p.Project, i p.Issue, d *deci
 	}
 	if policy(pr) != x.Policy {
 		d.Wait = nil
-		return s.returnToLead(ctx, pr, i, d, "项目交付规则已变更，请按新规则重新执行检查和评审。")
+		return s.returnToLead(ctx, pr, i, d, deliveryRulesChanged)
 	}
 	if e := s.eligible(ctx, pr, fresh); e != nil {
 		if p.IsTransient(e) {
@@ -772,6 +776,9 @@ func (s *Server) review(ctx context.Context, pr p.Project, i p.Issue, d *decisio
 }
 func (s *Server) afterReview(ctx context.Context, pr p.Project, i p.Issue, d *decision, resumed bool) error {
 	x := d.Delivery
+	if !x.Authorized && x.Policy != policy(pr) {
+		return s.returnToLead(ctx, pr, i, d, deliveryRulesChanged)
+	}
 	x.Pending = ""
 	// The publish-and-review chain completed: its wait, if any, is over.
 	// The next independent failure of a later step arms a fresh chain with
@@ -792,12 +799,14 @@ func (s *Server) afterReview(ctx context.Context, pr p.Project, i p.Issue, d *de
 }
 
 // The first empty read uses the normal persisted CI wait (30s). A
-// transient read alone never counts. An approved manual candidate already
-// passed this same gate, but still has to read the latest checks.
+// transient read alone never counts. Only an approved candidate whose own
+// pre-approval gate already judged this head's checks may treat an empty
+// snapshot as final — an approval-inherited head is new and owes its own
+// first read.
 func (d *decision) gatePR() p.PR {
 	x, w := d.Delivery, d.Wait
 	pr := x.PR
-	pr.CIRecheck = (w != nil && !w.Progress && (w.isCI() || w.CIPolls > 0)) || (x.Manual && x.Authorized)
+	pr.CIRecheck = (w != nil && !w.Progress && (w.isCI() || w.CIPolls > 0)) || (x.Manual && x.Authorized && x.GatePassed)
 	return pr
 }
 
@@ -823,6 +832,7 @@ func (s *Server) approvalGate(ctx context.Context, pr p.Project, i p.Issue, d *d
 	x := d.Delivery
 	err := v.CIVerdict(ctx, d.gatePR())
 	if err == nil {
+		x.GatePassed = true
 		s.auditDelivery(pr, i, d, "checks", attemptPassed, "托管门禁通过：候选转入人工审批。")
 		if e := s.gateFresh(ctx, pr, i, d, resumed); e != nil {
 			return e
@@ -946,9 +956,8 @@ func (s *Server) gateFresh(ctx context.Context, pr p.Project, i p.Issue, d *deci
 
 // awaitApproval is the approval hold itself: the candidate rests for the
 // human's exact-candidate approval, and an authorized chain proceeds to
-// the merge write. A resumed round — its publish or review interrupted and
-// now reconciled — re-judges the comments that arrived while it waited; a
-// fresh delivery just verified them at Finish and does not read them again.
+// the merge write. Recovered and inherited approvals recheck the feedback
+// that could have arrived since the candidate was reviewed.
 func (s *Server) awaitApproval(ctx context.Context, pr p.Project, i p.Issue, d *decision, resumed bool) error {
 	x := d.Delivery
 	x.Pending = ""
@@ -961,15 +970,24 @@ func (s *Server) awaitApproval(ctx context.Context, pr p.Project, i p.Issue, d *
 		return e
 	}
 	if !x.Authorized {
+		// A live runner's release announces the result. A standalone recovery
+		// that opens the gate after CI or reconciles an interrupted write has
+		// no release to deliver its approval notice.
+		if s.issueLeaseKey(pr.Name, i.ID) == "" {
+			it := s.item(pr.Name, i, *d)
+			req := deliveryReq(pr, i, "approval-notice", x.PR.Head, len(d.Rounds))
+			s.announce(req, "approval", it, it.Reply())
+		}
 		return nil
 	}
-	return s.land(ctx, pr, i, d, resumed)
+	return s.land(ctx, pr, i, d, resumed || x.Approval != nil)
 }
 
 const (
-	issueEdited         = "Issue 已更新。请对照最新需求检查任务分支，决定是否调整实现，已有成果可直接送审。"
-	commentArrived      = "交付前收到未读留言，本轮未发布。请先读取留言并自行判断它对候选的影响；已评候选、审查结论与证据已保留，确认仍适用后可再次送审。"
-	queueCommentArrived = "队列等待期间收到未读留言，本轮未派发。请先读取留言并自行判断它对候选的影响；已评候选、审查结论与证据已保留，确认仍适用后可再次送审。"
+	deliveryRulesChanged = "项目交付规则已变更，请按新规则重新执行检查和评审。"
+	issueEdited          = "Issue 已更新。请对照最新需求检查任务分支，决定是否调整实现，已有成果可直接送审。"
+	commentArrived       = "交付前收到未读留言，本轮未发布。请先读取留言并自行判断它对候选的影响；已评候选、审查结论与证据已保留，确认仍适用后可再次送审。"
+	queueCommentArrived  = "队列等待期间收到未读留言，本轮未派发。请先读取留言并自行判断它对候选的影响；已评候选、审查结论与证据已保留，确认仍适用后可再次送审。"
 )
 
 // reviewedVersion reconstructs the exact issue version a delivered round's
@@ -1121,9 +1139,10 @@ func (s *Server) landLocked(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	if x.Policy != policy(pr) {
 		x.Pending = ""
 		x.Authorized = false
+		x.Approval = nil
 		x.PreMerge = false
 		d.Hold = "needs_input"
-		d.Detail = "项目交付规则已变更，请按新规则重新执行检查和评审。"
+		d.Detail = deliveryRulesChanged
 		// A deterministic refusal is visible as what it is: the spent wait
 		// goes with the interrupted step, never masking this stop as an
 		// automatic wait or passing its window to a later failure.
@@ -1779,6 +1798,9 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 	}
 	switch x.Pending {
 	case "gate":
+		if x.Policy != policy(pr) {
+			return s.returnToLead(ctx, pr, i, d, deliveryRulesChanged)
+		}
 		// The pre-approval CI gate re-reads the verdict on its persisted
 		// schedule; the pass, the failure and the stale-candidate exits all
 		// live in the gate itself. A host that lost its CI gate between
@@ -1902,6 +1924,9 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 		return s.land(ctx, pr, i, d, true)
 	}
 	if x.Pending == "" && d.Hold == "approval" && !actual.Merged && !actual.Closed {
+		if x.Policy != policy(pr) {
+			return s.returnToLead(ctx, pr, i, d, deliveryRulesChanged)
+		}
 		// The reads confirmed the exact reviewed candidate still rests at
 		// its human approval gate: a stale automatic wait must not keep
 		// masking the approval the human still owes. It goes, and the gate
