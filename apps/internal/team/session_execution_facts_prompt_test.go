@@ -80,27 +80,62 @@ func TestCustomReviewerKeepsExecutionFactsRolePrompt(t *testing.T) {
 // TestWorkerHandoffSeparatesDeclaredScopePrompt keeps the Worker's role
 // instructions carrying the same separation duty downstream: the declared
 // acceptance scope travels separately from original execution records
-// through Worker→Lead→Reviewer.
+// through Worker→Lead→Reviewer, with original/replaced/untested steps,
+// build-vs-actual-run, gaps and conflicting sources stated explicitly
+// through cv_done.
 func TestWorkerHandoffSeparatesDeclaredScopePrompt(t *testing.T) {
 	text := memberInstructions(&team{}, &member{id: "w", role: "worker"})
-	if !strings.Contains(text, "declared acceptance scope separately from the original execution records") {
-		t.Errorf("worker prompt missing declared-vs-original separation guidance")
+	for _, want := range []string{
+		"declared acceptance scope separately from the original execution records",
+		"preserved as originals",
+		"ran the original implementation",
+		"temporary replacements",
+		"never tested",
+		"not an actual run",
+		"evidence gaps and conflicting sources",
+		"cv_done",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("worker prompt missing %q", want)
+		}
+	}
+}
+
+// TestLeadExecutionEvidenceRelayPrompt keeps the Lead's role instructions
+// faithful when relaying through cv_review and delivery: original records
+// and links travel separately from the declared scope, build vs actual run
+// is distinguishable, temporary replacements name original, replaced and
+// untested steps, and gaps or conflicting sources are reported, not
+// smoothed over.
+func TestLeadExecutionEvidenceRelayPrompt(t *testing.T) {
+	text := memberInstructions(&team{}, &member{id: "lead", role: "lead"})
+	for _, want := range []string{
+		"cv_review and delivery",
+		"separately from the declared acceptance scope",
+		"how a build differs from an actual run",
+		"ran the original implementation",
+		"which were never tested",
+		"missing, conflicting, or unverifiable sources as explicit gaps",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("lead prompt missing %q", want)
+		}
 	}
 }
 
 // TestLeadAndWorkerLackReviewerOnlyDiscipline makes sure the execution-facts
 // severity discipline stays out of the Worker and Lead role text: only the
-// Reviewer is told how to credit or dismiss evidence.
+// Reviewer is told how to credit or dismiss evidence. The Lead's relay
+// guidance may restate execution-facts wording without the crediting rule.
 func TestLeadAndWorkerLackReviewerOnlyDiscipline(t *testing.T) {
 	for _, role := range []string{"worker", "lead"} {
 		text := memberInstructions(&team{}, &member{id: role, role: role})
-		for _, banned := range []string{
-			"never credited as passed",
-			"cross-compilation is not a host run",
-		} {
-			if strings.Contains(text, banned) {
-				t.Errorf("%s prompt contains reviewer-only discipline %q", role, banned)
-			}
+		if strings.Contains(text, "never credited as passed") {
+			t.Errorf("%s prompt contains reviewer-only crediting discipline", role)
 		}
+	}
+	worker := memberInstructions(&team{}, &member{id: "w", role: "worker"})
+	if strings.Contains(worker, "cross-compilation is not a host run") {
+		t.Errorf("worker prompt contains reviewer-only platform discipline")
 	}
 }
