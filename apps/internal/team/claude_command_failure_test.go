@@ -164,6 +164,9 @@ func diagnosticShape(t *testing.T, err error, secrets ...string) string {
 			t.Fatalf("diagnostic leaked synthetic secret %q: %q", s, msg)
 		}
 	}
+	if strings.ContainsRune(msg, '\x00') {
+		t.Fatalf("diagnostic contains a NUL byte: %q", msg)
+	}
 	return msg
 }
 

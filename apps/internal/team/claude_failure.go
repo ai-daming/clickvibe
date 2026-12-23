@@ -139,25 +139,23 @@ func claudeFailureFromWriter(w interface{}) (claudeFailureEvidence, bool) {
 // narrower shared pattern; only this path pays for the wider match.
 var claudeSecretPattern = regexp.MustCompile(`(?i)\b(bearer|token|password|passwd|secret|api[ _-]?key)\b["':=\s]*[A-Za-z0-9._~+/=-]{4,}`)
 
-// claudeBearerPattern protects a bare "Bearer <value>" before the wider
+// claudeBearerPattern redacts a bare "Bearer <value>" before the wider
 // keyword pattern runs: without it, an adjacent credential label (e.g.
 // "Access token: Bearer x") matches first with "Bearer" consumed as the
-// other keyword's value, leaving the real credential in plain text.
+// other keyword's value, leaving the real credential in plain text. It
+// writes the final "Bearer [redacted]" label directly — no placeholder to
+// restore, so nothing sentinels (or is sentineled) into diagnostics. The
+// wider pattern cannot consume the label afterwards: "[" is outside its
+// value character class, so "Bearer [redacted]" is left intact.
 var claudeBearerPattern = regexp.MustCompile(`(?i)\bbearer\b["':=\s]*[A-Za-z0-9._~+/=-]{4,}`)
-
-// claudeBearerSentinel holds a protected "Bearer <value>" redaction while
-// the wider keyword pattern runs, so the preserved label cannot itself be
-// consumed as another keyword's value.
-const claudeBearerSentinel = "\x00bearer-redacted\x00"
 
 // claudeRedactSecrets is the Claude-path redaction: the Bearer protection,
 // the extended structured-text pattern, and the same configured CV_*/
 // CLICKVIBE_* pass the shared redactSecrets runs, so both entry points stay
 // one behavior.
 func claudeRedactSecrets(s string) string {
-	s = claudeBearerPattern.ReplaceAllString(s, claudeBearerSentinel)
+	s = claudeBearerPattern.ReplaceAllString(s, "Bearer [redacted]")
 	s = claudeSecretPattern.ReplaceAllString(s, "$1 [redacted]")
-	s = strings.ReplaceAll(s, claudeBearerSentinel, "Bearer [redacted]")
 	return redactConfiguredEnvValues(s)
 }
 
