@@ -214,6 +214,7 @@ func TestReclaimReviewSubmission(t *testing.T) {
 // The second Runner may itself stop after archiving the recovered result.
 // It cannot overwrite the first receipt or turn it into a new approval.
 func TestReclaimReviewInterruptedTwice(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	ctx := t.Context()
 	j, r, _ := archivedApproval(t, s, "")

@@ -15,6 +15,7 @@ import (
 )
 
 func TestWorkerProgressClaimAcrossMachines(t *testing.T) {
+	t.Parallel()
 	s, host, pr, _ := setup(t, false)
 	server := httptest.NewServer(acc639Handler(t, s))
 	t.Cleanup(server.Close)
@@ -253,6 +254,7 @@ func TestWorkerProgressClaimAcrossMachines(t *testing.T) {
 }
 
 func TestWorkerProgressVerifiedContinuationWithoutNewCommit(t *testing.T) {
+	t.Parallel()
 	s, host, pr, _ := setup(t, false)
 	claim := func() p.Job {
 		t.Helper()
@@ -423,6 +425,7 @@ func TestWorkerProgressVerifiedContinuationWithoutNewCommit(t *testing.T) {
 }
 
 func TestWorkerProgressLegacyArchivedFingerprint(t *testing.T) {
+	t.Parallel()
 	event := p.Event{Agent: "lead", Role: "lead", Kind: "assign", To: "a", Text: "original", Delegation: 1}
 	legacy := `{"Agent":"lead","Role":"lead","Kind":"assign","To":"a","Text":"original","Session":"","Delegation":1,"ReviewRound":0,"Candidate":"","Commits":null,"Member":null}`
 	if got, want := eventFingerprint(event), hash(legacy); got != want {

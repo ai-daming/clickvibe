@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"net/http/httptest"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -13,7 +12,7 @@ import (
 )
 
 // Exercise the actual lease, member registration, MCP calls, HTTP board,
-// archived reviews and final delivery together. Only the models are scripted.
+// archived reviews and final delivery together using scripted models.
 func TestBoardPostsAfterHandoffReachServer(t *testing.T) {
 	s, f, _, _ := setup(t, false)
 	httpd := httptest.NewServer(acc639Handler(t, s))
@@ -21,9 +20,7 @@ func TestBoardPostsAfterHandoffReachServer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	const token = "exec-secret"
-	cache := t.TempDir()
-	t.Setenv("GOCACHE", cache)
-	bin := filepath.Join(cache, "bin")
+	bin := progressTeamModelBin(t)
 	client := node.NewClient(httpd.URL, token, "", t.TempDir())
 	job, err := client.Claim(ctx, p.ClaimWork, true)
 	if err != nil || job.Claim == "" || !job.Board {

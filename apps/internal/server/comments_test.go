@@ -15,18 +15,25 @@ import (
 )
 
 func (f *fixture) Comments(_ context.Context, id string) ([]p.Comment, error) {
-	return f.comments[id], f.commentErr
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]p.Comment(nil), f.comments[id]...), f.commentErr
 }
 func (f *fixture) Comment(ctx context.Context, id string, c p.Comment) error {
+	f.mu.Lock()
 	if id == f.gateIssue && f.commentGate != nil {
-		if f.commentEntered != nil {
-			close(f.commentEntered)
+		entered, gate := f.commentEntered, f.commentGate
+		f.mu.Unlock()
+		if entered != nil {
+			close(entered)
 		}
-		<-f.commentGate
+		<-gate
+		f.mu.Lock()
 		// Only the first gated write blocks; later writes pass through.
 		f.commentGate = nil
 		f.gateIssue = ""
 	}
+	defer f.mu.Unlock()
 	if f.commentErr != nil {
 		return f.commentErr
 	}
@@ -38,6 +45,7 @@ func (f *fixture) Comment(ctx context.Context, id string, c p.Comment) error {
 }
 
 func TestIssueCommentIsTheOnlyDiscussion(t *testing.T) {
+	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	ctx := t.Context()
 	j, err := s.Claim(ctx)
@@ -75,6 +83,7 @@ func TestIssueCommentIsTheOnlyDiscussion(t *testing.T) {
 }
 
 func TestCommentFailurePreservesDecision(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, r := ready(t, s)
@@ -133,6 +142,7 @@ func TestClaimCommentsHTTP(t *testing.T) {
 }
 
 func TestIssueHistoryIsNotCopiedIntoLease(t *testing.T) {
+	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	ctx := t.Context()
 	const msg = "only-in-the-issue-history"
@@ -159,6 +169,7 @@ func TestIssueHistoryIsNotCopiedIntoLease(t *testing.T) {
 }
 
 func TestLiveQuestionTracksOnlyCurrentTeam(t *testing.T) {
+	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	ctx := t.Context()
 	j, err := s.Claim(ctx)
@@ -253,6 +264,7 @@ func TestLiveQuestionTracksOnlyCurrentTeam(t *testing.T) {
 }
 
 func TestWaitingDisplayWriteFailureDoesNotRepeatComment(t *testing.T) {
+	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	ctx := t.Context()
 	j, err := s.Claim(ctx)

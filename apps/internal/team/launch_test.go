@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/sandboxtest"
 )
 
 // loggedModel is fakeModelIn plus curl diagnostics, for pinning down which
@@ -51,59 +52,18 @@ func launchFixture(t *testing.T) (repo, bin, dir string) {
 	return initRepoIn(t, t.TempDir()), bin, dir
 }
 
-// withoutNamespaceSandbox swaps the filesystem-box tool for a pass-through
-// stand-in: this host's kernel refuses bwrap's unprivileged namespaces
-// (known baseline restriction), and the launch journal hooks must still be
-// verified against the real Team entry — the fake CLIs run unsandboxed,
-// every other behaviour (isolation argv, writable dirs, contracts) is
-// unchanged.
-var (
-	standinOnce  sync.Once
-	standinPath  string
-	standinError error
-)
-
-// passthroughBox returns the shared pass-through stand-in. It lives outside
-// any test's TempDir: parallel tests flip the package-level fsboxToolPath,
-// so the stand-in must survive every test's cleanup.
-func passthroughBox(t *testing.T) string {
-	t.Helper()
-	standinOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "bwrap-standin-*")
-		if err != nil {
-			standinError = err
-			return
-		}
-		pass := filepath.Join(dir, "bwrap")
-		sh := "#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift\nexec \"$@\"\n"
-		if err := os.WriteFile(pass, []byte(sh), 0o755); err != nil {
-			standinError = err
-		}
-		standinPath = pass
-	})
-	if standinError != nil {
-		t.Fatal(standinError)
-	}
-	return standinPath
-}
-
+// withoutNamespaceSandbox lets launch and journal tests run where bwrap's
+// unprivileged namespaces are unavailable.
 func withoutNamespaceSandbox(t *testing.T) {
 	t.Helper()
-	old := fsboxToolPath
-	fsboxToolPath = passthroughBox(t)
-	t.Cleanup(func() { fsboxToolPath = old })
+	sandboxtest.SetStandin(t, &fsboxToolPath)
 }
 
 // useSandboxStandinIfNestedDenied must be called by a serial test before
 // any t.Parallel call, because the stand-in replaces a package global.
 func useSandboxStandinIfNestedDenied(t *testing.T) bool {
 	t.Helper()
-	if !nestedSandboxDenied() {
-		return false
-	}
-	t.Log("using sandbox stand-in: macOS denied the nested sandbox probe")
-	withoutNamespaceSandbox(t)
-	return true
+	return sandboxtest.UseIfNestedDenied(t, &fsboxToolPath)
 }
 
 // teamBehaviorFixture keeps tests parallel with the real sandbox wherever
@@ -111,7 +71,7 @@ func useSandboxStandinIfNestedDenied(t *testing.T) bool {
 func teamBehaviorFixture(t *testing.T) (repo, bin, dir string) {
 	t.Helper()
 	if useSandboxStandinIfNestedDenied(t) {
-		return serialFixture(t)
+		return launchFixture(t)
 	}
 	return parallelFixture(t)
 }
@@ -763,6 +723,7 @@ func verifyDurableCapture(t *testing.T, adir, claimDir string, sink *memSink, wa
 // pi executables are not exercised here.
 func TestLaunchJournalProductionCaptureCodexClaudePi(t *testing.T) {
 	withoutNamespaceSandbox(t)
+	useClaudeCaptureScratch(t)
 	line := `{"name":"cv_no_changes","arguments":{"summary":"nothing"}}`
 	cases := []struct {
 		cli  string

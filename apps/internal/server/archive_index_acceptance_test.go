@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -24,8 +25,10 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/connector"
@@ -44,6 +47,111 @@ type acc639History struct {
 	root     string
 	fixtures map[string]*fixture
 	claims   map[string]string // project/issue -> claim
+}
+
+type acc639ProjectSeed struct {
+	project p.Project
+	issues  []p.Issue
+	repo    fstest.MapFS
+}
+
+var acc639Seed struct {
+	once     sync.Once
+	root     fstest.MapFS
+	projects []acc639ProjectSeed
+	claims   map[string]string
+	now      time.Time
+}
+
+func acc639Tree(t *testing.T, root string) fstest.MapFS {
+	t.Helper()
+	source := os.DirFS(root)
+	files := fstest.MapFS{}
+	if err := fs.WalkDir(source, ".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			files[path] = &fstest.MapFile{Mode: fs.ModeDir | 0700}
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		data, err := fs.ReadFile(source, path)
+		if err != nil {
+			return err
+		}
+		files[path] = &fstest.MapFile{Data: data, Mode: info.Mode(), ModTime: info.ModTime()}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+func acc639Restore(t *testing.T, root string, files fstest.MapFS) {
+	t.Helper()
+	if err := os.CopyFS(root, files); err != nil {
+		t.Fatal(err)
+	}
+	// The saved index validates archive size and mtime against the source.
+	for path, file := range files {
+		if !file.Mode.IsRegular() {
+			continue
+		}
+		if err := os.Chtimes(filepath.Join(root, path), file.ModTime, file.ModTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Build the real delivery and archive history once. Each readback scenario
+// gets private repositories, archives and an index it can corrupt or rebuild.
+func acc639Mixed(t *testing.T) *acc639History {
+	t.Helper()
+	acc639Seed.once.Do(func() {
+		h := acc639BuildMixed(t)
+		h.s.indexMu.Lock()
+		h.s.dropLogIndexLocked()
+		h.s.indexMu.Unlock()
+		for _, name := range h.s.Projects() {
+			pr := h.s.projects[name]
+			acc639Seed.projects = append(acc639Seed.projects, acc639ProjectSeed{
+				project: pr, issues: slices.Clone(h.fixtures[name].issues), repo: acc639Tree(t, pr.Path),
+			})
+		}
+		acc639Seed.claims, acc639Seed.now = h.claims, h.s.now()
+		acc639Seed.root = acc639Tree(t, h.root)
+	})
+	if acc639Seed.root == nil {
+		t.Fatal("mixed archive fixture could not be built")
+	}
+	root := t.TempDir()
+	acc639Restore(t, root, acc639Seed.root)
+	projects := make([]p.Project, 0, len(acc639Seed.projects))
+	fixtures := make(map[string]*fixture, len(acc639Seed.projects))
+	hosts := make(map[string]p.Host, len(acc639Seed.projects))
+	for _, projectSeed := range acc639Seed.projects {
+		pr := projectSeed.project
+		pr.Path = t.TempDir()
+		acc639Restore(t, pr.Path, projectSeed.repo)
+		projects = append(projects, pr)
+		fixtures[pr.Name] = &fixture{issues: slices.Clone(projectSeed.issues), base: seed.base}
+		hosts[pr.Name] = fixtures[pr.Name]
+	}
+	s, err := New(root, projects, hosts, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.now = func() time.Time { return acc639Seed.now }
+	t.Cleanup(func() {
+		s.indexMu.Lock()
+		defer s.indexMu.Unlock()
+		s.dropLogIndexLocked()
+	})
+	return &acc639History{s: s, root: root, fixtures: fixtures, claims: maps.Clone(acc639Seed.claims)}
 }
 
 func acc639NewServer(t *testing.T) *acc639History {
@@ -133,27 +241,25 @@ func (h *acc639History) finishClaims(t *testing.T, logBefore func(project, issue
 	t.Fatal("claim loop did not drain")
 }
 
-// acc639Mixed builds the complete mixed-source history:
-//   - demo/oldissue: legacy inline events packed into the gzip archive;
-//   - demo/segissue: large bodies packed into zstd segment files;
-//   - other/hidden: a separate project's private records;
-//   - after the archive sweep, late online ("resent") events in both demo
-//     issues, including one sharing a timestamp with archived records.
+// The clocks include ties across the legacy and segmented sources.
 func acc639Clocks() (t0, tSame, t1, t2, t3 time.Time) {
 	tSame = time.Date(2025, 5, 1, 12, 0, 0, 0, time.UTC)
 	return tSame.Add(-2 * time.Second), tSame, tSame.Add(-1 * time.Second),
 		tSame.Add(2 * time.Second), tSame.Add(3 * time.Second)
 }
 
-func acc639Mixed(t *testing.T) *acc639History {
+// acc639BuildMixed builds the complete mixed-source history:
+//   - demo/oldissue: legacy inline events packed into the gzip archive;
+//   - demo/segissue: large bodies packed into zstd segment files;
+//   - other/hidden: a separate project's private records;
+//   - after the archive sweep, late online ("resent") events in both demo
+//     issues, including one sharing a timestamp with archived records.
+func acc639BuildMixed(t *testing.T) *acc639History {
 	t.Helper()
-	// Shrink the segment roll bound so the fixture really creates several
-	// segment files; restore it before returning.
-	oldMax := segMaxOriginal
-	segMaxOriginal = 300 << 10
-	defer func() { segMaxOriginal = oldMax }()
-
 	h := acc639NewServer(t)
+	// Shrink this server's segment roll bound so the fixture really creates
+	// several segment files without touching any other test's server.
+	h.s.segMaxOriginal = 300 << 10
 	t0, tSame, t1, t2, t3 := acc639Clocks()
 
 	commit1 := strings.Repeat("1", 40)
@@ -308,6 +414,7 @@ func acc639PagePath(params map[string]string) string {
 // Baseline fixture check: the legacy full read sees every source once with
 // its original body reattached from the segment files.
 func TestAcc639FixtureMixedSourcesBaseline(t *testing.T) {
+	t.Parallel()
 	h := acc639Mixed(t)
 	es, err := h.s.LogsQuery(context.Background(), p.LogQuery{})
 	if err != nil {
@@ -401,6 +508,7 @@ func acc639RequireIDs(t *testing.T, what string, got, want []string) {
 // inclusive bounds and scope isolation. The full first page also checks the
 // metadata-only index list shape (summary + origin, no full body).
 func TestAcc639IndexPaginationOrderAndFilters(t *testing.T) {
+	t.Parallel()
 	h := acc639Mixed(t)
 	handler := acc639Handler(t, h.s)
 	want := acc639Expected(h)
@@ -552,6 +660,7 @@ func TestAcc639IndexPaginationOrderAndFilters(t *testing.T) {
 // archive sweep switches sources; the pinned pages stay exact and the new
 // state is visible to a fresh query with updated coverage.
 func TestAcc639CursorPinnedUnderConcurrentWrites(t *testing.T) {
+	t.Parallel()
 	h := acc639Mixed(t)
 	handler := acc639Handler(t, h.s)
 	want := acc639Expected(h)
@@ -621,6 +730,7 @@ func TestAcc639CursorPinnedUnderConcurrentWrites(t *testing.T) {
 // returns either the documented 499 or a 200 page marked incomplete with the
 // search scope, never a complete result.
 func TestAcc639SearchScopeCancelAndCorruptArchive(t *testing.T) {
+	t.Parallel()
 	t.Run("scope", func(t *testing.T) {
 		h := acc639Mixed(t)
 		handler := acc639Handler(t, h.s)
@@ -849,6 +959,7 @@ func acc639ReadBundle(t *testing.T, rec *httptest.ResponseRecorder) map[string][
 // the same query, carries the documented headers, and the manifest/bundle
 // return the same batch with byte-identical logs.ndjson.
 func TestAcc639ExportConsistencyManifestAndBundle(t *testing.T) {
+	t.Parallel()
 	h := acc639Mixed(t)
 	handler := acc639Handler(t, h.s)
 	want := acc639Expected(h)
@@ -940,6 +1051,7 @@ func TestAcc639ExportConsistencyManifestAndBundle(t *testing.T) {
 // byte-exact, deduplicated by digest in manifest/bundle, and a damaged
 // original segment fails explicitly without truncation or silent omission.
 func TestAcc639LargeOriginalLocateAndDedupedBundle(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	data := strings.Repeat("streamed-original-payload-", 6000)
@@ -1167,6 +1279,7 @@ func acc639DecodeStatus(t *testing.T, rec *httptest.ResponseRecorder) acc639Inde
 // ordering and scope visibility; a lost index answers explicitly (never a
 // silent legacy fallback), while the old read form still works as fallback.
 func TestAcc639IndexRebuildAndMissingIndex(t *testing.T) {
+	t.Parallel()
 	h := acc639Mixed(t)
 	handler := acc639Handler(t, h.s)
 	want := acc639Expected(h)
@@ -1262,6 +1375,7 @@ func TestAcc639IndexRebuildAndMissingIndex(t *testing.T) {
 // unauthenticated calls are 401, foreign issues/projects answer generic
 // misses, and no foreign body or hit appears in bundles or locations.
 func TestAcc639AuthorizationAndForeignScope(t *testing.T) {
+	t.Parallel()
 	h := acc639Mixed(t)
 	handler := acc639Handler(t, h.s)
 	legacyPath := "/api/logs?project=demo&issue=" + acc639OldIssue
@@ -1332,6 +1446,7 @@ func acc639WantSubset(want []acc639Want, ids ...string) []string {
 // visible without that filter. Time/project/issue/member/call/PR/commit
 // selections locate the original body from online, gzip and segment stores.
 func TestAcc639ExplicitIdentifierFiltersAndMissingFields(t *testing.T) {
+	t.Parallel()
 	h := acc639Mixed(t)
 	handler := acc639Handler(t, h.s)
 	want := acc639Expected(h)

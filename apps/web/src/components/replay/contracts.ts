@@ -111,6 +111,23 @@ export interface ReplayMessageLink {
   received?: number
 }
 
+export interface ReplayConversationMessage {
+  id?: string
+  time?: string
+  from: string
+  to?: string
+  missing?: boolean
+}
+
+export interface ReplayMemberAction {
+  id?: string
+  time: string
+  kind: string
+  text?: string
+  to?: string
+  round?: number
+}
+
 export interface ReplayMember {
   id: string
   session?: string
@@ -123,6 +140,8 @@ export interface ReplayMember {
   adoptions?: ReplayAdoption[]
   artifacts?: ReplayArtifact[]
   messages?: ReplayMessageLink[]
+  conversation?: ReplayConversationMessage[]
+  actions?: ReplayMemberAction[]
   reviews?: number[]
 }
 
@@ -169,6 +188,7 @@ export interface ReplayReport {
   issue: string
   members: ReplayMember[]
   unattributed?: number
+  archive_incomplete?: boolean
   active_session?: string
   review: ReplayReviewData
   delivery?: ReplayDelivery

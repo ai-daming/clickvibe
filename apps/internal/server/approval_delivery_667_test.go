@@ -83,6 +83,7 @@ func approveBeforeCIFix(t *testing.T, s *Server, h *approvalDeliveryHost, creden
 }
 
 func TestOrdinaryDeliveryInheritsApprovalThroughReworkAndRecovery667(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, h, pr := setupApprovalDelivery(t)
 	j, original := approveBeforeCIFix(t, s, h, true)
@@ -128,6 +129,7 @@ func TestOrdinaryDeliveryInheritsApprovalThroughReworkAndRecovery667(t *testing.
 }
 
 func TestOrdinaryDeliveryApprovalReasonWaitsForCI667(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, reason   string
 		credentialed   bool
@@ -142,6 +144,7 @@ func TestOrdinaryDeliveryApprovalReasonWaitsForCI667(t *testing.T) {
 		{name: "unreadable git tree", reason: "受保护路径核验失败", credentialed: true, removeTree: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			s, h, pr := setupApprovalDelivery(t)
 			j, _ := approveBeforeCIFix(t, s, h, tc.credentialed)
@@ -216,8 +219,10 @@ func TestOrdinaryDeliveryApprovalReasonWaitsForCI667(t *testing.T) {
 }
 
 func TestOrdinaryDeliveryWithdrawsStaleApprovalGate667(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"pending", ""} {
 		t.Run("CI verdict "+state, func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			s, h, pr := setupApprovalDelivery(t)
 			h.verdict = state
@@ -248,6 +253,7 @@ func TestOrdinaryDeliveryWithdrawsStaleApprovalGate667(t *testing.T) {
 }
 
 func TestOrdinaryInheritedApprovalRechecksFeedbackBeforeMerge667(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, h, pr := setupApprovalDelivery(t)
 	j, _ := approveBeforeCIFix(t, s, h, true)

@@ -101,9 +101,7 @@ func TestReclaimReviewRealTeamDelivery(t *testing.T) {
 				}
 			}
 
-			cache := t.TempDir()
-			t.Setenv("GOCACHE", cache)
-			bin := filepath.Join(cache, "bin")
+			bin := progressTeamModelBin(t)
 			lead := writeProgressTeamModel(t, bin, "lead", fmt.Sprintf(`
 cat > "$counter.prompt" || exit 31
 [ "$n" = 1 ] || exit 32
