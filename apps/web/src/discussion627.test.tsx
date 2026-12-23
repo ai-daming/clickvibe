@@ -51,7 +51,7 @@ describe('G1: discussion data is bound to the conversation identity', () => {
       vi.fn(async (path: string) => {
         if (path.endsWith('/api/projects')) return jsonResponse(projectsResponse())
         if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [convA, convB] })
-        if (path.endsWith('/api/items')) return jsonResponse({ items: [itemA, itemB] })
+        if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [itemA, itemB] })
         if (path.includes('/api/conversations/a')) return jsonResponse(convA)
         if (path.includes('/api/conversations/b')) return jsonResponse(convB)
         if (path.startsWith('/api/issues/discussion?project=demo&issue=42')) return jsonResponse({ messages: discussionA })
@@ -119,7 +119,7 @@ describe('G2: merged timeline keeps pre-issue history without duplicates', () =>
     return vi.fn(async (path: string) => {
       if (path.endsWith('/api/projects')) return jsonResponse(projectsResponse())
       if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [conv] })
-      if (path.endsWith('/api/items')) return jsonResponse({ items: [item] })
+      if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [item] })
       if (path.includes('/api/conversations/c1')) return jsonResponse(conv)
       if (path.startsWith('/api/issues/discussion')) return jsonResponse({ messages: discussion })
       throw new Error('unexpected fetch: ' + path)

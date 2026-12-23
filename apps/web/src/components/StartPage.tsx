@@ -1,14 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
-import AttachmentEditor, { addPastedFiles, type AttachmentSet } from './AttachmentEditor'
+import { ArrowUp, Layers } from 'lucide-react'
+import AttachmentEditor, { addDroppedFiles, addPastedFiles, type AttachmentSet } from './AttachmentEditor'
 import { apiTalk } from '../api/client'
 import type { TalkTurn } from '../api/types'
 import { newClientRef } from '../lib/attachments'
 
 // StartPage is the centered「新建需求」entry: one big composer, a project
-// selector that remembers the last choice, starter examples and the
+// provided by the shared project selector, starter examples and the
 // attachment dropzone. Cmd/Ctrl+Enter sends.
 interface Props {
-  projects: string[]
+  project: string
   modelEnabled: boolean
   roundTimeoutMs?: number
   onCreated: (turn: TalkTurn) => void
@@ -32,9 +33,8 @@ export function loadLastProject(): string {
   }
 }
 
-export default function StartPage({ projects, modelEnabled, roundTimeoutMs, onCreated }: Props) {
+export default function StartPage({ project, modelEnabled, roundTimeoutMs, onCreated }: Props) {
   const [text, setText] = useState('')
-  const [project, setProject] = useState(() => loadLastProject())
   const [atts, setAtts] = useState<AttachmentSet>({ files: [], refs: [] })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -72,12 +72,11 @@ export default function StartPage({ projects, modelEnabled, roundTimeoutMs, onCr
         attachments: atts.refs.filter((r) => r.name && r.ref),
         client_ref: newClientRef(),
       }
-      const turn = await apiTalk<TalkTurn>(payload, atts.files.map((f) => f.file), roundTimeoutMs)
-      try {
-        localStorage.setItem(lastProjectKey(), project)
-      } catch {
-        /* storage unavailable: remembering is best-effort */
-      }
+      const turn = await apiTalk<TalkTurn>(
+        payload,
+        atts.files.map((f) => f.file),
+        roundTimeoutMs,
+      )
       onCreated(turn)
     } catch (err) {
       // The typed text and attachments stay untouched on failure.
@@ -88,77 +87,83 @@ export default function StartPage({ projects, modelEnabled, roundTimeoutMs, onCr
   }
 
   return (
-    <div className="mx-auto flex w-full max-w-2xl flex-col items-center gap-4 py-10" aria-label="新建需求">
-      <h1 className="text-xl font-semibold">想做什么？</h1>
-      <p className="text-sm text-inkMuted">描述你的需求，我会与你确认清楚后创建 Issue 并交给团队开发。</p>
+    <div className="cv-intro" aria-label="新建需求">
+      <div className="cv-mark">
+        <Layers />
+      </div>
+      <h1>在 {project} 新建需求</h1>
       {!modelEnabled && (
-        <div role="alert" className="w-full rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
+        <div role="alert" className="cv-error">
           需求讨论暂时不可用（模型未启用），已建单会话的开发对话与审批不受影响。
         </div>
       )}
-      <textarea
-        ref={textRef}
-        aria-label="需求描述"
-        placeholder="用一两句话描述你想完成的事情；可粘贴截图或拖入文件补充上下文"
-        value={text}
-        onChange={(e) => setText(e.target.value)}
-        onPaste={(e) => addPastedFiles(e, atts, setAtts, setError)}
-        onKeyDown={(e) => {
-          if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-            e.preventDefault()
-            void submit()
-          }
+      <div
+        className="cv-composer"
+        onDragOver={(e) => e.preventDefault()}
+        onDrop={(e) => {
+          e.preventDefault()
+          if (!busy && modelEnabled) addDroppedFiles(e.dataTransfer.files, atts, setAtts, setError)
         }}
-        rows={6}
-        disabled={busy || !modelEnabled}
-        className="w-full resize-y rounded-xl border border-line bg-surfaceRaised p-4 text-sm shadow-sm focus:border-accent focus:outline-none"
-      />
-      <div className="flex w-full flex-wrap items-center gap-3">
-        <div className="flex items-center gap-2 text-sm">
-          <span className="text-inkMuted">项目</span>
-          <select
-            aria-label="选择项目"
-            value={project}
-            disabled={busy || !modelEnabled}
-            onChange={(e) => setProject(e.target.value)}
-            className="rounded-lg border border-line bg-surfaceRaised px-2 py-1.5 text-sm"
-          >
-            <option value="">请选择…</option>
-            {projects.map((p) => (
-              <option key={p} value={p}>
-                {p}
-              </option>
-            ))}
-          </select>
-        </div>
-        <button
-          type="button"
-          onClick={() => void submit()}
+      >
+        <textarea
+          ref={textRef}
+          aria-label="需求描述"
+          placeholder="描述需求，可粘贴截图或拖入文件…"
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          onPaste={(e) => addPastedFiles(e, atts, setAtts, setError)}
+          onKeyDown={(e) => {
+            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+              e.preventDefault()
+              void submit()
+            }
+          }}
+          rows={5}
           disabled={busy || !modelEnabled}
-          className="ml-auto rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white hover:opacity-90 disabled:opacity-50"
-        >
-          {busy ? '讨论中…' : '发送（⌘/Ctrl+Enter）'}
-        </button>
+        />
+        <div className="cv-toolbar">
+          <AttachmentEditor
+            compact
+            value={atts}
+            onChange={setAtts}
+            onError={setError}
+            disabled={busy || !modelEnabled}
+          />
+          <span className="cv-private">
+            需求讨论 <small>私有</small>
+          </span>
+          <button
+            type="button"
+            className="cv-primary"
+            aria-label="发送需求，开始讨论"
+            onClick={() => void submit()}
+            disabled={busy || !modelEnabled}
+          >
+            {busy ? '讨论中…' : '开始讨论'} <ArrowUp size={16} />
+          </button>
+        </div>
       </div>
       {error && (
-        <div role="alert" className="w-full rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
+        <div role="alert" className="cv-error">
           {error}
         </div>
       )}
-      <div className="w-full">
-        <AttachmentEditor value={atts} onChange={setAtts} onError={setError} disabled={busy || !modelEnabled} />
-      </div>
-      <div className="w-full space-y-1 text-sm">
-        <p className="text-xs text-inkMuted">可以这样描述：</p>
-        {EXAMPLES.map((ex) => (
+      <p className="mt-4 text-[13px] text-inkMuted">确认需求后再建单。团队接手后，Lead 会在这里回复你。</p>
+      <h2 className="mb-3 mt-8 text-sm font-semibold">试试这些需求</h2>
+      <div className="flex flex-wrap gap-2">
+        {EXAMPLES.map((ex, i) => (
           <button
             key={ex}
             type="button"
+            className="cv-button"
             disabled={busy || !modelEnabled}
-            onClick={() => setText((t) => (t ? t + '\n' : '') + ex)}
-            className="block w-full rounded-lg bg-surfaceRaised px-3 py-2 text-left text-inkMuted ring-1 ring-line hover:text-ink"
+            title={ex}
+            onClick={() => {
+              setText((t) => (t ? t + '\n' + ex : ex))
+              textRef.current?.focus()
+            }}
           >
-            {ex}
+            {['登录页记住我', '导出报表格式', '优化移动端首屏'][i]}
           </button>
         ))}
       </div>

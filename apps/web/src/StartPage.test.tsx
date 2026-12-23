@@ -13,8 +13,7 @@ afterEach(() => {
 const turn: TalkTurn = { conversation_id: 'c9', reply: '好的' }
 
 describe('StartPage', () => {
-  it('remembers the last chosen project and sends the talk with a client_ref', async () => {
-    localStorage.setItem('cv-workbench-project', 'demo')
+  it('uses the selected project and sends the talk with a client_ref', async () => {
     const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
       expect(path).toBe('/api/conversations/talk')
       const body = JSON.parse(String(init?.body))
@@ -25,9 +24,8 @@ describe('StartPage', () => {
     vi.stubGlobal('fetch', fetchMock)
     const onCreated = vi.fn()
     const user = userEvent.setup()
-    render(<StartPage projects={['demo', 'beta']} modelEnabled={true} onCreated={onCreated} />)
-    // Last choice preselected
-    expect(screen.getByLabelText('选择项目')).toHaveValue('demo')
+    render(<StartPage project="demo" modelEnabled={true} onCreated={onCreated} />)
+    expect(screen.getByRole('heading', { name: '在 demo 新建需求' })).toBeInTheDocument()
     await user.type(screen.getByLabelText('需求描述'), '做一个登出按钮')
     await user.click(screen.getByRole('button', { name: /发送/ }))
     await vi.waitFor(() => expect(onCreated).toHaveBeenCalledWith(turn))
@@ -41,8 +39,7 @@ describe('StartPage', () => {
     )
     const onCreated = vi.fn()
     const user = userEvent.setup()
-    render(<StartPage projects={['demo']} modelEnabled={true} onCreated={onCreated} />)
-    await user.selectOptions(screen.getByLabelText('选择项目'), 'demo')
+    render(<StartPage project="demo" modelEnabled={true} onCreated={onCreated} />)
     await user.type(screen.getByLabelText('需求描述'), '加个暗色主题{Control>}{Enter}')
     await vi.waitFor(() => expect(onCreated).toHaveBeenCalled())
   })
@@ -51,8 +48,7 @@ describe('StartPage', () => {
     const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
-    render(<StartPage projects={['demo']} modelEnabled={true} onCreated={vi.fn()} />)
-    await user.selectOptions(screen.getByLabelText('选择项目'), 'demo')
+    render(<StartPage project="demo" modelEnabled={true} onCreated={vi.fn()} />)
     const input = screen.getByLabelText('选择要上传的文件') as HTMLInputElement
     const mk = (n: number, size: number) => new File([new ArrayBuffer(size)], `f${n}.txt`, { type: 'text/plain' })
     await user.upload(input, Array.from({ length: 11 }, (_, i) => mk(i, 10)))
@@ -71,8 +67,7 @@ describe('StartPage', () => {
     vi.stubGlobal('fetch', fetchMock)
     const onCreated = vi.fn()
     const user = userEvent.setup()
-    render(<StartPage projects={['demo']} modelEnabled={true} onCreated={onCreated} />)
-    await user.selectOptions(screen.getByLabelText('选择项目'), 'demo')
+    render(<StartPage project="demo" modelEnabled={true} onCreated={onCreated} />)
     const textarea = screen.getByLabelText('需求描述')
     await user.type(textarea, '看看这张截图')
     const shot = new File([new ArrayBuffer(8)], 'shot.png', { type: 'image/png' })
@@ -90,7 +85,7 @@ describe('StartPage', () => {
   })
 
   it('rejects an over-limit pasted batch whole and keeps the existing list', () => {
-    render(<StartPage projects={['demo']} modelEnabled={true} onCreated={vi.fn()} />)
+    render(<StartPage project="demo" modelEnabled={true} onCreated={vi.fn()} />)
     const textarea = screen.getByLabelText('需求描述')
     const files = Array.from({ length: 11 }, (_, i) => new File(['x'], `p${i}.txt`, { type: 'text/plain' }))
     fireEvent.paste(textarea, {
@@ -106,7 +101,7 @@ describe('StartPage', () => {
       throw new Error('unexpected: ' + path)
     })
     vi.stubGlobal('fetch', fetchMock)
-    render(<StartPage projects={['demo']} modelEnabled={false} onCreated={vi.fn()} />)
+    render(<StartPage project="demo" modelEnabled={false} onCreated={vi.fn()} />)
     expect(screen.getByRole('alert')).toHaveTextContent('需求讨论暂时不可用')
     expect(screen.getByLabelText('需求描述')).toBeDisabled()
     expect(screen.getByRole('button', { name: /发送/ })).toBeDisabled()
@@ -118,8 +113,7 @@ describe('StartPage', () => {
       vi.fn(async () => new Response('boom', { status: 500, headers: { 'Content-Type': 'application/json' } })),
     )
     const user = userEvent.setup()
-    render(<StartPage projects={['demo']} modelEnabled={true} onCreated={vi.fn()} />)
-    await user.selectOptions(screen.getByLabelText('选择项目'), 'demo')
+    render(<StartPage project="demo" modelEnabled={true} onCreated={vi.fn()} />)
     await user.type(screen.getByLabelText('需求描述'), '重要草稿内容')
     await user.click(screen.getByRole('button', { name: /发送/ }))
     expect(await screen.findByRole('alert')).toHaveTextContent('内部错误')
