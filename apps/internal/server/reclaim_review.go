@@ -53,7 +53,7 @@ func (s *Server) saveReadyReceipt(ctx context.Context, key string, event p.Event
 	if err != nil {
 		return err
 	}
-	if s.deliveredRound(&d, j, r) != nil {
+	if s.deliveredRound(ctx, &d, j, r) != nil {
 		return nil
 	}
 	receipt := readyReceipt{Event: hash(key, event.ID), Fingerprint: eventFingerprint(event), Policy: policy(j.Project), Human: j.FeedbackHuman}
@@ -122,7 +122,7 @@ func (s *Server) offerResume(j *p.Job, d decision) {
 	j.ResumeEvidence = ready.Evidence
 }
 
-func (s *Server) verifyResume(j p.Job, d decision, r p.Result) error {
+func (s *Server) verifyResume(ctx context.Context, j p.Job, d decision, r p.Result) error {
 	ready, err := s.archivedReady(j, d)
 	if err != nil {
 		return fmt.Errorf("submission: claim-time snapshot cannot resume: %w", err)
@@ -130,6 +130,16 @@ func (s *Server) verifyResume(j p.Job, d decision, r p.Result) error {
 	if j.ResumeEvidence != ready.Evidence || r.Evidence != ready.Evidence ||
 		r.Head != ready.Head || r.Spec != ready.Spec || !sameReview(r.Review, ready.Review) {
 		return errors.New("submission: claim-time snapshot or delivery evidence changed")
+	}
+	// A development progress saved after this claim is new work the
+	// archived approval never judged. The old credential must not deliver
+	// over it; a fresh review has to judge the new candidate.
+	jp, err := readJobProgress(ctx, j.Project.Path, j.Issue.ID)
+	if err != nil {
+		return fmt.Errorf("submission: check development progress before resuming: %w", err)
+	}
+	if jp != nil {
+		return errors.New("submission: development progress was saved after the claim; the archived approval cannot deliver it")
 	}
 	return nil
 }

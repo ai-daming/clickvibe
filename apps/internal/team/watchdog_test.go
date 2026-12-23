@@ -196,7 +196,7 @@ func TestProcessStartMatchesSameProcess(t *testing.T) {
 // old entries.
 func TestSessionRecordAppendOnly(t *testing.T) {
 	t.Parallel()
-	tr := &team{dir: t.TempDir()}
+	tr := &team{dir: t.TempDir(), sink: &memSink{}}
 	for i := 0; i < 150; i++ {
 		tr.recordSession(os.Getpid())
 	}
@@ -268,7 +268,7 @@ func TestRecordSessionFailureRedactsClaimDir(t *testing.T) {
 // crash sweep, so a crash mid-check cannot leave the check running.
 func TestRunCheckRecordsProcessGroup(t *testing.T) {
 	t.Parallel()
-	tr := &team{dir: t.TempDir(), models: p.Models{TimeoutSeconds: 15}}
+	tr := &team{dir: t.TempDir(), models: p.Models{TimeoutSeconds: 15}, sink: &memSink{}}
 	wt := t.TempDir()
 	out, err := tr.runCheck(context.Background(), []string{"sh", "-c", "echo checked"}, wt)
 	if err != nil || strings.TrimSpace(out) != "checked" {

@@ -363,6 +363,7 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 	started := time.Now()
 	client := NewClient(c.Server, token, j.Claim, dir)
 	client.setRunner(c)
+	client.initProgress(j)
 	// The only logger swap, made before the client reaches the heartbeat
 	// goroutine or the run.
 	client.bgLog = tlog
@@ -440,21 +441,11 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 		result.Summary = "execution: " + p.ExecutionDiagnosticText(err.Error(), c.Runtime, c.Server, j.Claim, token)
 	}
 	if e = client.archiveResult(work, session, result); e != nil {
-		if !result.HasCheckpoint() || work.Err() != nil || errors.Is(e, ErrRevoked) {
-			return e
-		}
-		// A checkpoint carries no approval receipt. The event spool can
-		// drain independently while the candidate still has a live claim.
-		tlog.Warn("checkpoint result archive pending", "err", client.localFailure(e))
+		return e
 	}
 	switch {
 	case result.Status == "ready":
-		_, e = client.submitGit(work, j, result)
-	case result.HasCheckpoint():
-		e = client.submitCheckpoint(work, j, result)
-		if e != nil && err != nil {
-			return runFailure{errors.Join(err, e)}
-		}
+		e = client.submitGit(work, j, result)
 	default:
 		e = client.post(work, "result", result, nil)
 	}
@@ -471,11 +462,6 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 }
 
 func (c *Client) archiveResult(ctx context.Context, session string, r p.Result) error {
-	if r.HasCheckpoint() {
-		attempt, cancel := context.WithTimeout(ctx, p.ArtifactTimeout)
-		defer cancel()
-		ctx = attempt
-	}
 	data, err := json.Marshal(r)
 	if err != nil {
 		return err

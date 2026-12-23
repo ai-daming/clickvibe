@@ -163,17 +163,21 @@ func (c *Client) fetchGit(ctx context.Context, g *claimGit, base string) error {
 	}
 }
 
-func (c *Client) fetchGitOnce(ctx context.Context, args []string) error {
-	cmd := gitexec.Command(ctx, args...)
-	// Only the Git subprocess needs these headers. They never enter argv,
-	// the cache config, clone remotes, or a model's environment.
-	cmd.Env = append(cmd.Env, "GIT_CONFIG_COUNT=6",
-		"GIT_CONFIG_KEY_0=http.extraHeader", "GIT_CONFIG_VALUE_0=Authorization: Bearer "+c.token,
-		"GIT_CONFIG_KEY_1=http.extraHeader", "GIT_CONFIG_VALUE_1=X-ClickVibe-Claim: "+c.key,
+// remoteGitEnv scopes the transport credentials to one Git subprocess. They
+// never enter argv, the cache config, clone remotes, or a model's environment.
+func (c *Client) remoteGitEnv() []string {
+	return []string{"GIT_CONFIG_COUNT=6",
+		"GIT_CONFIG_KEY_0=http.extraHeader", "GIT_CONFIG_VALUE_0=Authorization: Bearer " + c.token,
+		"GIT_CONFIG_KEY_1=http.extraHeader", "GIT_CONFIG_VALUE_1=X-ClickVibe-Claim: " + c.key,
 		"GIT_CONFIG_KEY_2=http.followRedirects", "GIT_CONFIG_VALUE_2=false",
 		"GIT_CONFIG_KEY_3=protocol.allow", "GIT_CONFIG_VALUE_3=never",
 		"GIT_CONFIG_KEY_4=protocol.http.allow", "GIT_CONFIG_VALUE_4=always",
-		"GIT_CONFIG_KEY_5=protocol.https.allow", "GIT_CONFIG_VALUE_5=always")
+		"GIT_CONFIG_KEY_5=protocol.https.allow", "GIT_CONFIG_VALUE_5=always"}
+}
+
+func (c *Client) fetchGitOnce(ctx context.Context, args []string) error {
+	cmd := gitexec.Command(ctx, args...)
+	cmd.Env = append(cmd.Env, c.remoteGitEnv()...)
 	var diag gitDiagnostic
 	cmd.Stderr = &diag
 	if err := cmd.Run(); err != nil {
@@ -212,133 +216,109 @@ func (c *Client) gitFailure(ctx context.Context, phase string, err error, diag *
 	return c.localFailure(fmt.Errorf("%s: %w: %s", phase, err, cause))
 }
 
-func (c *Client) submitCheckpoint(ctx context.Context, j p.Job, r p.Result) error {
-	attempt, cancel := context.WithTimeout(ctx, p.GitTransferTimeout)
-	rejected, err := c.submitGit(attempt, j, r)
-	cancel()
-	if err == nil {
-		return nil
-	}
-	detail := p.ExecutionDiagnosticText(err.Error(), filepath.Dir(c.dir), c.dir, c.server, c.key, c.token)
-	const phase = "checkpoint synchronization failed"
-	c.bgLog.Warn(phase, "err", detail)
-	if !rejected || ctx.Err() != nil {
-		return err
-	}
-
-	// Report the original terminal result on a live claim when the bundle
-	// could not have completed it. Leave the decision to the Server if the
-	// upload may already have completed.
-	r.Head, r.CheckpointBase = "", ""
-	reason := p.ExecutionDiagnosticText(r.Summary, filepath.Dir(c.dir), c.dir, c.server, c.key, c.token)
-	// Server also bounds the displayed wait reason from the tail. Reserve
-	// space for both causes and keep the original terminal reason last.
-	r.Summary = phase + ": " + checkpointTail(detail, 130) + " | " + checkpointTail(reason, 200)
-	finish, stop := context.WithTimeout(ctx, 30*time.Second)
-	defer stop()
-	return c.post(finish, "result", r, nil)
-}
-
-func checkpointTail(text string, limit int) string {
-	runes := []rune(text)
-	if len(runes) > limit {
-		return "…" + string(runes[len(runes)-limit+1:])
-	}
-	return text
-}
-
-// submitGit reports whether failure is known to precede Finish. A checkpoint
-// can fall back to a plain result only in that case.
-func (c *Client) submitGit(ctx context.Context, j p.Job, r p.Result) (rejected bool, err error) {
+func (c *Client) submitGit(ctx context.Context, j p.Job, r p.Result) error {
 	if c.git == nil || !p.GitOID(r.Head) {
-		return true, errors.New("candidate delivery: invalid Git result")
+		return errors.New("candidate delivery: invalid Git result")
 	}
 	bundle := ""
 	base := r.Review.Base
-	if r.HasCheckpoint() {
-		base = r.CheckpointBase
-		if !p.GitOID(base) || base == r.Head {
-			return true, errors.New("checkpoint: invalid bundle baseline")
-		}
-	} else if j.Queue != nil {
+	if j.Queue != nil {
 		base = j.Queue.Base
 	}
 	if r.Head != j.Head {
 		if !p.GitOID(base) || base == r.Head {
-			return true, errors.New("candidate delivery: invalid bundle baseline")
+			return errors.New("candidate delivery: invalid bundle baseline")
 		}
 		bundle = filepath.Join(c.dir, "candidate.bundle")
 		packCtx, cancel := context.WithTimeout(ctx, p.GitTransferTimeout)
 		defer cancel()
 		const ref = "refs/clickvibe/bundle"
 		if err := c.runGit(packCtx, "pin bundle candidate", "-C", c.git.repo, "update-ref", ref, r.Head); err != nil {
-			return true, err
+			return err
 		}
 		args := []string{"-C", c.git.repo, "bundle", "create", bundle, ref, "^" + base}
 		if j.Head != "" && j.Head != base {
 			args = append(args, "^"+j.Head)
 		}
 		if err := c.runGit(packCtx, "create candidate bundle", args...); err != nil {
-			return true, err
+			return err
 		}
 		defer os.Remove(bundle)
 	}
-	rejected, err = c.uploadBundle(ctx, r, bundle)
+	err := c.uploadBundle(ctx, r, bundle)
 	if errors.Is(err, errLeaseExpired) {
 		if err := c.tick(ctx); err != nil {
-			return false, err
+			return err
 		}
-		rejected, err = c.uploadBundle(ctx, r, bundle)
+		err = c.uploadBundle(ctx, r, bundle)
 		if errors.Is(err, errLeaseExpired) {
-			return false, ErrRevoked
+			return ErrRevoked
 		}
 	}
-	return rejected, err
+	return err
 }
 
-func (c *Client) uploadBundle(ctx context.Context, r p.Result, bundle string) (rejected bool, err error) {
+// bundleTransportError marks a bundle upload whose failure happened before
+// the Server produced a response, so neither formal delivery nor a progress
+// save knows whether the write landed.
+type bundleTransportError struct{ err error }
+
+func (e *bundleTransportError) Error() string { return e.err.Error() }
+
+func (e *bundleTransportError) Unwrap() error { return e.err }
+
+// postBundle uploads the multipart shape shared by formal result delivery and
+// progress saves — a JSON meta field followed by one bundle file part,
+// streamed from disk. Callers own the response semantics and the context
+// budget; the helper only builds the request and performs the exchange.
+func (c *Client) postBundle(ctx context.Context, phase, field, filename string, meta []byte, bundlePath string) (*http.Response, func(), error) {
+	if len(meta) > p.MaxGitResultBytes {
+		return nil, nil, fmt.Errorf("%s: metadata exceeds size limit", phase)
+	}
 	var envelope bytes.Buffer
 	w := multipart.NewWriter(&envelope)
-	meta, err := w.CreateFormField("result")
+	part, err := w.CreateFormField(field)
 	if err != nil {
-		return true, err
+		return nil, nil, fmt.Errorf("%s: %w", phase, err)
 	}
-	if err := json.NewEncoder(meta).Encode(r); err != nil {
-		return true, err
-	}
-	if envelope.Len() > p.MaxGitResultBytes {
-		return true, errors.New("candidate delivery: result exceeds size limit")
+	if _, err := part.Write(meta); err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", phase, err)
 	}
 	var payload io.Reader = http.NoBody
 	var size int64
-	if bundle != "" {
-		f, st, err := openLocalArtifact(bundle)
+	var f *os.File
+	if bundlePath != "" {
+		var st os.FileInfo
+		f, st, err = openLocalArtifact(bundlePath)
 		if err != nil {
-			return true, c.localFailure(err)
+			return nil, nil, c.localFailure(err)
 		}
-		defer f.Close()
 		size = st.Size()
 		if size > p.MaxGitBundleBytes {
-			return true, errors.New("candidate delivery: bundle exceeds size limit")
+			f.Close()
+			return nil, nil, fmt.Errorf("%s: bundle exceeds size limit", phase)
 		}
-		if _, err := w.CreateFormFile("bundle", "candidate.bundle"); err != nil {
-			return true, err
+		if _, err := w.CreateFormFile("bundle", filename); err != nil {
+			return nil, nil, fmt.Errorf("%s: %w", phase, err)
 		}
 		payload = f
 	}
 	prefix := bytes.Clone(envelope.Bytes())
 	envelope.Reset()
 	if err := w.Close(); err != nil {
-		return true, err
+		if f != nil {
+			f.Close()
+		}
+		return nil, nil, fmt.Errorf("%s: %w", phase, err)
 	}
-
-	// Delivery still has the normal result route's budget for publication.
-	ctx, cancel := context.WithTimeout(ctx, 31*time.Minute)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.server+"/api/v1/exec/"+p.ExecBundlePath,
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		c.server+"/api/v1/exec/"+p.ExecBundlePath,
 		io.MultiReader(bytes.NewReader(prefix), payload, &envelope))
 	if err != nil {
-		return true, errors.New("create bundle request")
+		if f != nil {
+			f.Close()
+		}
+		return nil, nil, fmt.Errorf("create %s request", phase)
 	}
 	req.ContentLength = int64(len(prefix)+envelope.Len()) + size
 	req.Header.Set("Content-Type", w.FormDataContentType())
@@ -353,25 +333,45 @@ func (c *Client) uploadBundle(ctx context.Context, r p.Result, bundle string) (r
 	req.Header.Set("Expect", "100-continue")
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return false, c.localFailure(fmt.Errorf("bundle delivery: %w", err))
+		if f != nil {
+			f.Close()
+		}
+		return nil, nil, &bundleTransportError{err}
 	}
-	defer resp.Body.Close()
+	return resp, func() {
+		if f != nil {
+			f.Close()
+		}
+		resp.Body.Close()
+	}, nil
+}
+
+func (c *Client) uploadBundle(ctx context.Context, r p.Result, bundle string) error {
+	meta, err := json.Marshal(r)
+	if err != nil {
+		return fmt.Errorf("candidate delivery: encode result: %w", err)
+	}
+	// Delivery still has the normal result route's budget for publication.
+	ctx, cancel := context.WithTimeout(ctx, 31*time.Minute)
+	defer cancel()
+	resp, cleanup, err := c.postBundle(ctx, "candidate delivery", "result", "candidate.bundle", meta, bundle)
+	if err != nil {
+		var transport *bundleTransportError
+		if errors.As(err, &transport) {
+			return c.localFailure(fmt.Errorf("bundle delivery: %w", transport.err))
+		}
+		return err
+	}
+	defer cleanup()
 	if resp.StatusCode == http.StatusConflict {
 		if resp.Header.Get("X-ClickVibe-Lease-Expired") == "1" {
-			return false, errLeaseExpired
+			return errLeaseExpired
 		}
-		return false, ErrRevoked
+		return ErrRevoked
 	}
 	if resp.StatusCode != http.StatusOK {
 		diag, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		// The checkpoint protocol reserves 422 for a rejected Finish. 413
-		// rejects the upload before dispatch. Other failures may have saved it.
-		rejected := resp.StatusCode == http.StatusUnprocessableEntity || resp.StatusCode == http.StatusRequestEntityTooLarge
-		if r.HasCheckpoint() {
-			detail := p.ExecutionDiagnosticText(string(diag), filepath.Dir(c.dir), c.dir, c.server, c.key, c.token)
-			return rejected, fmt.Errorf("bundle delivery: HTTP %d: %s", resp.StatusCode, detail)
-		}
-		return rejected, c.localFailure(fmt.Errorf("bundle delivery: HTTP %d: %s", resp.StatusCode, diag))
+		return c.localFailure(fmt.Errorf("bundle delivery: HTTP %d: %s", resp.StatusCode, diag))
 	}
-	return false, nil
+	return nil
 }

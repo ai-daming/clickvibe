@@ -889,7 +889,26 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	// previous reviewers found, and what is still unresolved.
 	human := humanFeedbackDigest(i.ID, comments)
 	job := p.Job{PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, BranchMissing: branchMissing, Spec: d.Spec, SpecDigest: d.SpecDigest, Handoff: d.Handoff, Rounds: d.Rounds, Feedback: p.Transcript(comments), FeedbackHuman: human, Board: s.board}
-	s.offerResume(&job, d)
+	// An already integrated candidate saved for this issue travels with the
+	// claim as Job.Progress: the Team resumes from the real candidate and
+	// still passes through the normal integration, checks and review. It
+	// never changes Job.Head, the task branch or any approval fact, and a
+	// read failure fails the claim — an unreadable saved candidate is never
+	// reported as no progress. Progress already contained in the formal
+	// head is obsolete: it is retired before the claim is handed out, so an
+	// old candidate can never be resumed over work the platform accepted.
+	jp, e := claimProgress(ctx, pr, i.ID, head)
+	if e != nil {
+		return p.Job{}, e
+	}
+	job.Progress = jp
+	// Archived-approval resume is only offered when no new development
+	// progress exists: saved progress is work the old approval never
+	// judged. Without new work the original approved-delivery recovery is
+	// preserved unchanged.
+	if jp == nil {
+		s.offerResume(&job, d)
+	}
 	return job, nil
 }
 func (s *Server) Act(ctx context.Context, a p.Action) error {
@@ -1225,6 +1244,12 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	// reserved for the position entries and the merge writes themselves.
 	if err := d.save(ctx, pr, i.ID); err != nil {
 		return err
+	}
+	// A confirmed cancel is terminal: the saved development progress goes
+	// with it. The cleanup is CAS and best-effort — the cancel itself is
+	// already recorded, and a leftover ref cannot restart cancelled work.
+	if a.Action == "cancel" {
+		s.clearProgressBestEffort(ctx, pr, i.ID)
 	}
 	return s.release(s.issueLeaseKey(pr.Name, i.ID), i, &d)
 }

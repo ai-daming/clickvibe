@@ -551,12 +551,9 @@ func RunSession(claim string) string {
 }
 
 type Result struct {
-	Status  string `json:"status"` // ready, needs_input, failed, no_changes, wait
-	Summary string `json:"summary"`
-	Head    string `json:"head,omitempty"`
-	// CheckpointBase is the actual target baseline paired with the integrated Head
-	// for resumption only. The pair carries no review or approval.
-	CheckpointBase string    `json:"checkpoint_base,omitempty"`
+	Status         string    `json:"status"` // ready, needs_input, failed, no_changes, wait
+	Summary        string    `json:"summary"`
+	Head           string    `json:"head,omitempty"`
 	Review         Review    `json:"review,omitempty"`
 	Evidence       string    `json:"evidence,omitempty"`
 	Spec           string    `json:"spec,omitempty"`
@@ -569,18 +566,6 @@ type Result struct {
 	// checked against the platform's current version.
 	IssueTitle string `json:"issue_title,omitempty"`
 	IssueBody  string `json:"issue_body,omitempty"`
-}
-
-// HasCheckpoint reports whether the result carries a resumption checkpoint.
-// Team marks needs_input with a checkpoint only on timeout. Receivers verify
-// the commit OIDs and ancestry.
-func (r Result) HasCheckpoint() bool {
-	switch r.Status {
-	case "failed", "wait", "needs_input":
-		return r.Head != "" && r.CheckpointBase != ""
-	default:
-		return false
-	}
 }
 
 const (
