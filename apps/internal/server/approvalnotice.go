@@ -23,6 +23,19 @@ func approvalNoticeID(project, issue, head string) string {
 // untouched, so repeated reconciliations arm nothing new; a legacy record
 // resting in approval is armed only by a live transition that binds a
 // candidate head — an upgrade alone never owes a notice.
+// approvalNoticeOwed reports whether a decision still owes the approval
+// notice under an identifier that strictly belongs to the candidate the
+// record carries right now: the identifier must be exactly the one derived
+// from the current (project, issue, head) — an identifier left over from an
+// earlier candidate head, or any foreign value, owns no notice and is never
+// replayed. The caller verifies the candidate's external facts first, so a
+// stale identifier for a changed or externally merged candidate is judged
+// on facts, not reminded.
+func approvalNoticeOwed(d *decision, project, issue string) bool {
+	return d.Hold == "approval" && d.Delivery != nil && d.Delivery.Pending == "" &&
+		d.ApprovalNotice != "" && d.ApprovalNotice == approvalNoticeID(project, issue, d.Delivery.PR.Head)
+}
+
 func armApprovalNotice(d *decision, project, issue, head string) string {
 	if d.ApprovalNotice == approvalNoticeID(project, issue, head) {
 		return d.ApprovalNotice

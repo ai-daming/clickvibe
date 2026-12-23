@@ -34,7 +34,12 @@ import (
 // bounded context, so channel I/O never holds the project lock.
 func (s *Server) approvalNotice(ctx context.Context, pr p.Project, i p.Issue, d *decision) error {
 	notice := d.ApprovalNotice
-	if notice == "" || d.Hold != "approval" || d.Delivery == nil || d.Delivery.Pending != "" {
+	// The strict identity guard: a resting approval announces only under an
+	// identifier that belongs to the candidate head the record carries now.
+	// A stale identifier left over from an earlier head announces nothing —
+	// the replay verifies the candidate's external facts first, and the
+	// recovery or the next arm decides what the changed candidate owes.
+	if !approvalNoticeOwed(d, pr.Name, i.ID) {
 		return nil
 	}
 	key := "approval:" + pr.Name + "/" + i.ID
@@ -93,6 +98,10 @@ func (s *Server) approvalNotice(ctx context.Context, pr p.Project, i p.Issue, d 
 		got := make([]p.NoticeReceipt, 0, len(receipts))
 		for _, rc := range receipts {
 			if rc == nil {
+				// A channel that produced no receipt at all provides no
+				// evidence of a confirmed send: it counts as unknown, so
+				// a missing receipt can never clear the identifier.
+				got = append(got, p.NoticeReceipt{Notice: notice, Status: p.ReceiptUnknown})
 				continue
 			}
 			select {
@@ -136,10 +145,16 @@ func (s *Server) settleApprovalNotice(ctx context.Context, project, issue, notic
 	if d.ApprovalNotice != notice {
 		return
 	}
-	confirmed := true
+	// Fail-safe receipt matching: only a receipt that names exactly this
+	// identifier and reports confirmed counts as settled evidence. A
+	// missing receipt (the channel produced none), an empty identifier or
+	// a receipt naming another identifier provides no evidence about this
+	// notice — each keeps the identifier armed, never clears it.
+	confirmed := len(receipts) > 0
 	notSent := false
 	for _, r := range receipts {
-		if r.Notice != "" && r.Notice != notice {
+		if r.Notice != notice {
+			confirmed = false
 			continue
 		}
 		switch r.Status {
@@ -152,8 +167,7 @@ func (s *Server) settleApprovalNotice(ctx context.Context, project, issue, notic
 		}
 	}
 	if confirmed {
-		notifyD := d
-	s.auditDelivery(pr, p.Issue{ID: issue}, &notifyD, "notify", attemptNoted,
+		s.auditDelivery(pr, p.Issue{ID: issue}, &d, "notify", attemptNoted,
 			"审批通知回执确认（请求 "+notice+"）：候选受理以渠道审计为准，标识落位", notice)
 		d.ApprovalNotice = ""
 		if err := d.save(ctx, pr, issue); err != nil {
@@ -162,12 +176,10 @@ func (s *Server) settleApprovalNotice(ctx context.Context, project, issue, notic
 		return
 	}
 	if notSent {
-		notifyD := d
-	s.auditDelivery(pr, p.Issue{ID: issue}, &notifyD, "notify", attemptNoted,
+		s.auditDelivery(pr, p.Issue{ID: issue}, &d, "notify", attemptNoted,
 			"审批通知未送达（请求 "+notice+"）：渠道明确未发出，保留标识待补发", notice)
 		return
 	}
-	notifyD := d
-	s.auditDelivery(pr, p.Issue{ID: issue}, &notifyD, "notify", attemptNoted,
+	s.auditDelivery(pr, p.Issue{ID: issue}, &d, "notify", attemptNoted,
 		"审批通知回执未确认（请求 "+notice+"）：保留标识待对账，补发不重复 @ 提醒", notice)
 }
