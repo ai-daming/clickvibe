@@ -75,4 +75,31 @@ describe('board poster content', () => {
     expect(posterExcerpt(body, [body.indexOf('文档'), body.length])).toBe('… 里，请勿外传。')
     expect(posterExcerpt('备份在 D:\\数据\\档案\\名单.txt。')).toBe('备份在 …。')
   })
+
+  it('redacts complete paths starting with digits, dots or parent segments', () => {
+    expect(posterExcerpt('见 /123/secret/file.txt')).toBe('见 …')
+    expect(posterExcerpt('/123/secret/file.txt', [1, 3])).toBe('')
+    expect(posterExcerpt('见 123/private/a.txt。')).toBe('见 …。')
+    expect(posterExcerpt('123/private/a.txt', [4, 11])).toBe('')
+    expect(posterExcerpt('配置在 /.config/secret 里。')).toBe('配置在 … 里。')
+    expect(posterExcerpt('读取 ../data/secret.txt 完成。')).toBe('读取 … 完成。')
+    expect(posterExcerpt('读取 ../data/secret.txt 完成。', [4, 15])).toBe('')
+    const body = '见 /123/secret/file.txt 结尾。'
+    expect(posterExcerpt(body, [4, body.length])).toBe('… 结尾。')
+  })
+
+  it('redacts bare IPv6 addresses while keeping ordinary times and dates', () => {
+    expect(posterExcerpt('连接 2001:db8::1 成功。')).toBe('连接 … 成功。')
+    expect(posterExcerpt('地址 fe80::1ff:fe23:4567:890a 和 ::1。')).toBe('地址 … 和 …。')
+    expect(posterExcerpt('完整 2001:0db8:85a3:0000:0000:8a2e:0370:7334 地址。')).toBe('完整 … 地址。')
+    expect(posterExcerpt('映射 ::ffff:192.0.2.128 地址。')).toBe('映射 … 地址。')
+    expect(posterExcerpt('括号 [2001:db8::1]:8080/a。')).toBe('括号 …。')
+    const body = 'IP 2001:db8::1 结束。'
+    expect(posterExcerpt(body, [3, 8])).toBe('')
+    expect(posterExcerpt(body, [3, body.length])).toBe('… 结束。')
+    expect(posterExcerpt('时间 12:30 与 12:30:45，日期 2024/05/06、2024/5/6。')).toBe(
+      '时间 12:30 与 12:30:45，日期 2024/05/06、2024/5/6。',
+    )
+    expect(posterExcerpt('请选择 开/关、是/否、真/假。')).toBe('请选择 开/关、是/否、真/假。')
+  })
 })
