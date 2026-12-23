@@ -12,10 +12,7 @@ package team
 // bounded per-team storage and the snapshot API that hands the recent
 // facts to the reviewer.
 
-import (
-	"runtime"
-	"time"
-)
+import "runtime"
 
 // execObservationVersion is the observation schema version.
 const execObservationVersion = 1
@@ -25,48 +22,35 @@ const execObservationVersion = 1
 // truncated inside: the snapshot is the whole kept window.
 const execObservationKeep = 32
 
-// ExecObservation is the shared record of one actual execution. HostOS and
-// HostArch are the runtime identity of the process that actually spawned
-// the command — the only platform fact the program can supply directly.
-// TargetOS and TargetArch carry a declared compile target when the
-// execution is a compile; they are descriptive, never a substitute for the
-// host identity, and cross-compilation therefore stays recognizable as not
-// a host run.
 // records arrive rarely, so one mutex over the whole slice is enough. The
 // window lives on the team, so parallel test teams stay isolated.
 
 // ExecObservation is the shared record of one actual execution. HostOS and
 // HostArch are the runtime identity of the process that actually spawned
 // the command — the only platform fact the program can supply directly.
-// TargetOS and TargetArch carry a declared compile target when the
-// execution is a compile; they are descriptive, never a substitute for the
-// host identity, and cross-compilation therefore stays recognizable as not
-// a host run. The identity, version, command, result and gap fields are
-// copied from the finalized checkReport the producer already wrote; the
-// program records no fact it did not itself observe, so an absent field
-// stays absent and nothing is invented — no candidate, no timestamp.
+// The identity, version, command, result and gap fields are copied from the
+// finalized checkReport the producer already wrote; the program records no
+// fact it did not itself observe, so an absent field stays absent and
+// nothing is invented — no candidate, no timestamp.
 type ExecObservation struct {
-	Version    int    `json:"version"`
-	Entry      string `json:"entry"`                 // the producer's own bounded entry word, e.g. "checks", "review", "tool"
-	Session    string `json:"session,omitempty"`     // the run's own session marker, from the report ident
-	Seq        int    `json:"seq,omitempty"`         // per-member evidence sequence, from the report ident
-	Member     string `json:"member,omitempty"`      // original member identifier, from the report ident
-	Role       string `json:"role,omitempty"`        // original role identifier, from the report ident
-	Delegation int    `json:"delegation,omitempty"` // original delegation identifier, from the report ident
-	HostOS     string `json:"host_os,omitempty"`    // runtime.GOOS of the executing launcher process
-	HostArch   string `json:"host_arch,omitempty"`  // runtime.GOARCH of the executing launcher process
-	TargetOS   string `json:"target_os,omitempty"`  // declared build target, absent when unknown
-	TargetArch string `json:"target_arch,omitempty"` // declared build target architecture, absent when unknown
-	Candidate  string `json:"candidate,omitempty"`   // bounded candidate head the execution served; producers leave it absent rather than invent one
-	Command    string `json:"command,omitempty"`     // bounded, redacted command line, from the report
-	Commit     string `json:"commit,omitempty"`      // pre-exec worktree commit, absent when unreadable
-	Dirty      *bool  `json:"dirty,omitempty"`       // pre-exec worktree dirty state, absent when unreadable
-	Started    *bool  `json:"started,omitempty"`     // whether the process actually started
-	Outcome    string `json:"outcome,omitempty"`     // the producer's own bounded outcome word
-	Cause      string `json:"cause,omitempty"`       // bounded, redacted diagnostic; empty on success
-	StartedAt  string `json:"started_at,omitempty"` // RFC3339Nano, UTC, observed by the producer
-	EndedAt    string `json:"ended_at,omitempty"`   // RFC3339Nano, UTC, observed by the producer
-	Gaps       []string `json:"gaps,omitempty"`     // named capture gaps carried by the finalized report
+	Version    int      `json:"version"`
+	Entry      string   `json:"entry"`                // the producer's own bounded entry word, e.g. "checks", "review", "tool"
+	Session    string   `json:"session,omitempty"`    // the run's own session marker, from the report ident
+	Seq        int      `json:"seq,omitempty"`        // per-member evidence sequence, from the report ident
+	Member     string   `json:"member,omitempty"`     // original member identifier, from the report ident
+	Role       string   `json:"role,omitempty"`       // original role identifier, from the report ident
+	Delegation int      `json:"delegation,omitempty"` // original delegation identifier, from the report ident
+	HostOS     string   `json:"host_os,omitempty"`    // runtime.GOOS of the executing launcher process
+	HostArch   string   `json:"host_arch,omitempty"`  // runtime.GOARCH of the executing launcher process
+	Command    string   `json:"command,omitempty"`    // bounded, redacted command line, from the report
+	Commit     string   `json:"commit,omitempty"`     // pre-exec worktree commit, absent when unreadable
+	Dirty      *bool    `json:"dirty,omitempty"`      // pre-exec worktree dirty state, absent when unreadable
+	Started    *bool    `json:"started,omitempty"`    // whether the process actually started
+	Outcome    string   `json:"outcome,omitempty"`    // the producer's own bounded outcome word
+	Cause      string   `json:"cause,omitempty"`      // bounded, redacted diagnostic; empty on success
+	StartedAt  string   `json:"started_at,omitempty"` // RFC3339Nano, UTC, observed by the producer
+	EndedAt    string   `json:"ended_at,omitempty"`   // RFC3339Nano, UTC, observed by the producer
+	Gaps       []string `json:"gaps,omitempty"`       // named capture gaps carried by the finalized report
 }
 
 // localLaunchPlatform returns the platform of the process that actually
@@ -118,10 +102,6 @@ func (t *team) recordExecObservation(obs ExecObservation) {
 	obs.Entry = oneLine(obs.Entry)
 	obs.Outcome = oneLine(obs.Outcome)
 	obs.Cause = oneLine(obs.Cause)
-	obs.Candidate = oneLine(obs.Candidate)
-	if obs.StartedAt == "" {
-		obs.StartedAt = time.Now().UTC().Format(time.RFC3339Nano)
-	}
 	t.execObsMu.Lock()
 	defer t.execObsMu.Unlock()
 	t.execObs = append(t.execObs, obs)

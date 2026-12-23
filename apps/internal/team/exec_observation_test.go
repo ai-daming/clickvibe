@@ -20,14 +20,12 @@ func TestRecordExecObservationBoundsWindowAndClamps(t *testing.T) {
 	tm := &team{}
 	for i := 0; i < execObservationKeep+5; i++ {
 		tm.recordExecObservation(ExecObservation{
-			Entry:     "entry " + strings.Repeat("x", 400),
-			HostOS:    "linux",
-			HostArch:  "amd64",
-			TargetOS:  "darwin",
-			Candidate: "head",
-			Outcome:   LaunchError,
-			Cause:     "cause\t" + strings.Repeat("y", 600),
-			EndedAt:   time.Now().UTC().Format(time.RFC3339Nano),
+			Entry:    "entry " + strings.Repeat("x", 400),
+			HostOS:   "linux",
+			HostArch: "amd64",
+			Outcome:  LaunchError,
+			Cause:    "cause\t" + strings.Repeat("y", 600),
+			EndedAt:  time.Now().UTC().Format(time.RFC3339Nano),
 		})
 	}
 	snap := tm.execObservations()
@@ -44,13 +42,13 @@ func TestRecordExecObservationBoundsWindowAndClamps(t *testing.T) {
 	if len(last.Entry) > textBound+16 || len(last.Cause) > textBound+16 {
 		t.Fatalf("unbounded fields: entry=%d cause=%d", len(last.Entry), len(last.Cause))
 	}
-	if last.StartedAt == "" {
-		t.Fatal("missing derived started_at")
+	// Nothing is invented: without a producer timestamp or version facts,
+	// the record keeps them absent instead of filling them in.
+	if last.StartedAt != "" || last.Commit != "" || last.Dirty != nil {
+		t.Fatalf("storage invented facts: %+v", last)
 	}
-	// Cross-compilation stays recognizable: the declared target never
-	// overwrites the host identity.
-	if last.HostOS != "linux" || last.TargetOS != "darwin" {
-		t.Fatalf("host/target identity mixed up: host=%q target=%q", last.HostOS, last.TargetOS)
+	if last.HostOS != "linux" || last.HostArch != "amd64" {
+		t.Fatalf("host identity lost: %+v", last)
 	}
 }
 
@@ -111,6 +109,9 @@ func TestRunCheckEvidenceRecordsObservationNilJournal(t *testing.T) {
 	if obs.Started == nil || !*obs.Started {
 		t.Fatalf("started flag missing or false: %+v", obs.Started)
 	}
+	if len(obs.Gaps) != 1 || !strings.Contains(obs.Gaps[0], "evidence journal unavailable") {
+		t.Fatalf("unavailable journal not named in gaps: %+v", obs.Gaps)
+	}
 	if obs.Command == "" || strings.Contains(obs.Command, "ghp_CheckSecretValue123") {
 		t.Fatalf("command not bounded redacted: %q", obs.Command)
 	}
@@ -119,9 +120,6 @@ func TestRunCheckEvidenceRecordsObservationNilJournal(t *testing.T) {
 	}
 	if obs.StartedAt == "" || obs.EndedAt == "" {
 		t.Fatalf("observation missing producer timestamps: %+v", obs)
-	}
-	if obs.Candidate != "" {
-		t.Fatalf("observation invented a candidate: %q", obs.Candidate)
 	}
 	if obs.Member != "dev" || obs.Role != "worker" || obs.Delegation != 2 || obs.Seq != 1 || obs.Session != "sess-check" {
 		t.Fatalf("original identifiers not preserved: %+v", obs)
@@ -179,7 +177,48 @@ func TestRunExecEvidenceRecordsObservationNilJournal(t *testing.T) {
 	if obs.HostOS == "" || obs.HostArch == "" || obs.Started == nil || !*obs.Started {
 		t.Fatalf("observation lost launcher identity or started flag: %+v", obs)
 	}
-	if obs.Commit != "" || obs.Dirty != nil || obs.Candidate != "" {
+	if obs.Commit != "" || obs.Dirty != nil {
 		t.Fatalf("nil-journal path invented facts: %+v", obs)
+	}
+	if len(obs.Gaps) != 1 || !strings.Contains(obs.Gaps[0], "evidence journal unavailable") {
+		t.Fatalf("unavailable journal not named in cv_exec gaps: %+v", obs.Gaps)
+	}
+}
+
+// A known-bad identity is a different known fact from an absent journal,
+// and both reach the handoff gaps without implying any archive happened.
+func TestRunCheckEvidenceObservationNamesUnusableIdentity(t *testing.T) {
+	tm, _, journal, repo := checkEvidenceFixture(t)
+	bad := checkEvidenceIdent(1)
+	bad.Member = ""
+	if _, err := tm.runCheckEvidence(context.Background(), []string{"sh", "-c", "exit 0"}, repo, journal, bad, checkEvidenceMeta(0, "checks", "")); err != nil {
+		t.Fatalf("command failed: %v", err)
+	}
+	snap := tm.execObservations()
+	if len(snap) != 1 {
+		t.Fatalf("got %d observations, want exactly one", len(snap))
+	}
+	if len(snap[0].Gaps) != 1 || !strings.Contains(snap[0].Gaps[0], "invalid evidence identity") {
+		t.Fatalf("unusable identity not named in gaps: %+v", snap[0].Gaps)
+	}
+}
+
+// With the journal attached, no unavailability gap is invented: the gaps
+// stay exactly what the capture pass itself named (here none), so an
+// observation without such a gap is not read as an archive success claim
+// beyond what the record actually shows.
+func TestRunCheckEvidenceObservationCarriesNoJournalGapWhenAttached(t *testing.T) {
+	tm, _, journal, repo := checkEvidenceFixture(t)
+	if _, err := tm.runCheckEvidence(context.Background(), []string{"sh", "-c", "exit 0"}, repo, journal, checkEvidenceIdent(1), checkEvidenceMeta(0, "checks", "")); err != nil {
+		t.Fatalf("clean command failed: %v", err)
+	}
+	obs := tm.execObservations()[0]
+	for _, g := range obs.Gaps {
+		if strings.Contains(g, "journal unavailable") || strings.Contains(g, "invalid evidence identity") {
+			t.Fatalf("journal path invented an availability gap: %q", g)
+		}
+	}
+	if obs.StartedAt == "" {
+		t.Fatal("observation lost the producer timestamp")
 	}
 }

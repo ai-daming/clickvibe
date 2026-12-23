@@ -405,6 +405,14 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 	hostOS, hostArch := localLaunchPlatform()
 	gaps := &checkGapRecorder{}
 	useJournal := journal != nil && validEvidenceIdent(ident)
+	// Archive availability is a known fact here, so it lands in the gaps
+	// instead of being read later as an implied success: an absent journal
+	// and an unusable identity are named differently.
+	if journal == nil {
+		gaps.add("evidence journal unavailable: archive capture disabled")
+	} else if !validEvidenceIdent(ident) {
+		gaps.add("invalid evidence identity: archive capture disabled")
+	}
 	var captureJournal EvidenceJournal
 	if useJournal {
 		captureJournal = journal
@@ -488,12 +496,12 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 		stdoutTap.flush()
 		stderrTap.flush()
 		report.Gaps = gaps.snapshot()
-		// The execution fact is recorded from the finalized report itself,
-		// independent of whether the journal capture succeeded: a nil or
-		// failing journal names gaps in the record but never loses the
-		// observation, and recording never changes the run's return or gate.
-		t.recordExecObservation(observationFromReport(&report))
 		if !useJournal {
+			// The execution fact is recorded from the finalized report itself;
+			// no archive exists to write, and the journal-unavailable gap added
+			// above is already in the report, so the observation never reads as
+			// an implied archive success.
+			t.recordExecObservation(observationFromReport(&report))
 			return
 		}
 		bodies := map[string]string{}
@@ -519,6 +527,11 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 			Bodies:    bodies,
 			Gaps:      gaps.snapshot(),
 		})
+		// Recorded after the archive writes so the observation carries every
+		// post-report gap the archive pass named. EvidenceRecord reports no
+		// error, so the named gaps stay the only archive signal and no
+		// archive success is inferred.
+		t.recordExecObservation(observationFromReport(&report))
 	}
 	startFailure := func(err error) {
 		outcome, ctxCause, _ := checkInterruption(ctx)
