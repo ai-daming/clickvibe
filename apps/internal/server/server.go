@@ -61,6 +61,11 @@ type lease struct {
 	// (a revoked/stopped member stays attributable), and a later assertion
 	// can never overwrite an already-bound member's role.
 	Bound map[string]string `json:"bound,omitempty"`
+	// IssuedDigests records the requirement versions this claim actually
+	// received through the issue endpoint, beyond its claim-time Job.Digest.
+	// A progress upload may bind to any of them while this exact live lease
+	// still owns the issue; another claim never inherits the list.
+	IssuedDigests []string `json:"issued_digests,omitempty"`
 }
 
 type Server struct {
@@ -803,6 +808,9 @@ func (s *Server) base(ctx context.Context, key string) (string, error) {
 
 // issue reads the issue as the platform holds it right now, so a Team can
 // detect an edit that arrived after its claim. Unlike base, it never fetches Git refs.
+// A successful read is a requirement version actually issued to this live
+// claim, recorded so its async progress uploads stay verifiable after a
+// later edit.
 func (s *Server) issue(ctx context.Context, key string) (p.Issue, error) {
 	j, err := s.current(key, false)
 	if err != nil {
@@ -810,6 +818,9 @@ func (s *Server) issue(ctx context.Context, key string) (p.Issue, error) {
 	}
 	issue, err := s.hosts[j.Project.Name].Get(ctx, j.Issue.ID)
 	issue.CreatedAt = issue.CreatedAt.UTC()
+	if err == nil && ctx.Err() == nil {
+		s.recordIssuedVersion(key, j, issue)
+	}
 	return issue, err
 }
 

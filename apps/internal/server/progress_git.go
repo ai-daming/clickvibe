@@ -53,7 +53,11 @@ func (s *Server) saveProgress(ctx context.Context, key string, jp p.JobProgress,
 	if !ok || pr.Path != j.Project.Path {
 		return ErrStale
 	}
-	ref, err := validateProgressUpload(j, jp)
+	issued, err := s.claimIssuedVersions(key, j)
+	if err != nil {
+		return err
+	}
+	ref, err := validateProgressUpload(j, jp, issued...)
 	if err != nil {
 		return err
 	}
@@ -199,8 +203,9 @@ func progressRefLockConflict(ctx context.Context, repo, ref string) bool {
 }
 
 // validateProgressUpload checks the uploaded progress block against the
-// claimed job before any Git object is installed.
-func validateProgressUpload(j p.Job, jp p.JobProgress) (string, error) {
+// claimed job and the requirement versions actually issued to that claim
+// before any Git object is installed.
+func validateProgressUpload(j p.Job, jp p.JobProgress, issued ...string) (string, error) {
 	ref, err := p.ProgressRef(j.Issue.ID)
 	if err != nil {
 		return "", fmt.Errorf("progress: %w", err)
@@ -219,7 +224,7 @@ func validateProgressUpload(j p.Job, jp p.JobProgress) (string, error) {
 	if jp.Target != "" {
 		return "", errors.New("progress: this wave keeps the target field empty")
 	}
-	if jp.Digest != j.Digest {
+	if jp.Digest != j.Digest && !slices.Contains(issued, jp.Digest) {
 		return "", errors.New("progress: digest does not match the claimed issue version")
 	}
 	return ref, nil
