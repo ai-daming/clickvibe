@@ -1,30 +1,21 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { apiGet } from '../../api/client'
 import type { Item, ItemsResponse } from '../../api/types'
 import type { OpsViewProps } from './contracts'
-import { isAutoWait, itemStatusLabel, stallLine } from './overviewModel'
+import OpsItemCard from './OpsItemCard'
+import { downstreamCounts, hasRunClock, itemKey } from './overviewModel'
 
-// 工单总览 (issue #628): reads GET /api/items behind the shared project
-// filter, shows each item's status badge and authoritative redacted stall
-// summary, and routes a click through the shared workspace jump contract
-// (onOpenIssue) rather than owning conversation navigation itself.
-
-function badgeClass(it: Item): string {
-  if (isAutoWait(it)) return 'bg-accentSoft text-accent'
-  if (it.question_id || it.status === 'needs_input' || it.status === 'approval') {
-    return 'bg-danger/10 text-danger'
-  }
-  if (it.status === 'closed') return 'bg-ok/10 text-ok'
-  if (it.status === 'blocked' || it.status === 'paused' || it.status === 'cancelled') {
-    return 'bg-inkMuted/10 text-inkMuted'
-  }
-  return 'bg-accentSoft text-accent'
-}
+// 工单总览 (issues #628, #677): reads GET /api/items behind the shared
+// project filter, shows each item's card (two-micro-row header, blocked
+// subclass, running clock and team caps), and routes a click through the
+// shared workspace jump contract (onOpenIssue) rather than owning
+// conversation navigation itself.
 
 export default function OpsOverview({ projects, project, onProjectChange, onOpenIssue }: OpsViewProps) {
   const [items, setItems] = useState<Item[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [now, setNow] = useState(() => Date.now())
   const gen = useRef(0)
 
   const path = project ? `/api/items?project=${encodeURIComponent(project)}` : '/api/items'
@@ -38,6 +29,7 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
         const d = await apiGet<ItemsResponse>(path)
         if (mine !== gen.current) return
         setItems(Array.isArray(d.items) ? d.items : [])
+        setNow(Date.now())
         setError(null)
       } catch (err) {
         if (mine !== gen.current) return
@@ -60,7 +52,29 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
 
   // Defensive client-side guard: the Server already filters by project, and
   // keeping the filter here preserves the selected scope for any response.
-  const visible = project ? items.filter((it) => it.project === project) : items
+  const visible = useMemo(
+    () => (project ? items.filter((it) => it.project === project) : items),
+    [items, project],
+  )
+
+  // Downstream counts are summarised once per visible-list change rather
+  // than scanning the whole list from every card on every render.
+  const downstreamByKey = useMemo(() => downstreamCounts(visible), [visible])
+
+  // Only run the shared wall-clock tick while at least one visible card
+  // actually shows a run clock; the server's run_seconds/run_started_at
+  // stay authoritative.
+  const liveClock = useMemo(
+    () => visible.some((it) => it.status === 'running' && hasRunClock(it)),
+    [visible],
+  )
+
+  useEffect(() => {
+    if (!liveClock) return
+    setNow(Date.now())
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [liveClock])
 
   return (
     <section aria-label="工单总览" className="space-y-4">
@@ -111,33 +125,16 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
 
       {visible.length > 0 && (
         <ul className="space-y-2">
-          {visible.map((it) => {
-            const reason = stallLine(it)
-            const key = `${it.project}#${it.issue.id}`
-            return (
-              <li key={key}>
-                <button
-                  type="button"
-                  data-testid={`ops-item-${it.project}-${it.issue.id}`}
-                  onClick={() => onOpenIssue(it.project, it.issue.id)}
-                  className="w-full rounded-xl bg-surfaceRaised px-3 py-2 text-left text-sm ring-1 ring-line hover:ring-accent"
-                >
-                  <span className="flex flex-wrap items-center gap-2">
-                    <span className={`rounded px-1.5 py-0.5 text-xs ${badgeClass(it)}`}>
-                      {itemStatusLabel(it)}
-                    </span>
-                    <span className="text-xs text-inkMuted">{it.project}</span>
-                    <span className="text-xs text-inkMuted">
-                      #{it.issue.id}
-                      {it.pr && it.pr.branch ? ` · ${it.pr.branch}` : ''}
-                    </span>
-                  </span>
-                  <span className="mt-1 block font-medium text-ink">{it.issue.title}</span>
-                  {reason && <span className="mt-1 block text-xs text-inkMuted">{reason}</span>}
-                </button>
-              </li>
-            )
-          })}
+          {visible.map((it) => (
+            <li key={itemKey(it)}>
+              <OpsItemCard
+                item={it}
+                downstream={downstreamByKey.get(itemKey(it)) ?? 0}
+                now={now}
+                onOpen={onOpenIssue}
+              />
+            </li>
+          ))}
         </ul>
       )}
     </section>

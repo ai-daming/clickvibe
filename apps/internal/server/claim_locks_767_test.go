@@ -630,9 +630,13 @@ func TestAdmitPreparedOrdinaryTierRefusesAnyLease(t *testing.T) {
 	}
 
 	// With the issue lease-free again, the ordinary admission admits.
+	// Dropping the expired competitor lease settles that round's run time
+	// (#677) — an authorized decision write — so the prepared candidate's
+	// revision must be re-read from the record the settlement saved.
 	if err := s.dropLease(competitor.Claim); err != nil {
 		t.Fatal(err)
 	}
+	rev = readDecisionOr(t, ctx, pr, j.Issue.ID).revision
 	unlock, err = s.lockIssue(ctx, pr.Name, j.Issue.ID)
 	if err != nil {
 		t.Fatal(err)

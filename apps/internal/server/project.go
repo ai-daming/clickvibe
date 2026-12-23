@@ -131,6 +131,20 @@ type decision struct {
 	// Proposal is the open body correction awaiting the original proposer's
 	// explicit decision. See body.go for the state machine.
 	Proposal *proposal `json:"proposal,omitempty"`
+	// RunSeconds is the issue's settled actually-executing time across all
+	// run rounds: Team rounds count from the start event (not claim), stop
+	// while a Lead question is open and resume on its answer; merge-queue
+	// verification counts from its mechanical dispatch lease. Waiting for
+	// dependencies, pauses, approvals, answers and queue positions accrue
+	// nothing. It is written only at round boundaries through the decision's
+	// atomic CAS save (never heartbeats or ticks); legacy records without the
+	// field read as 0, and a negative value clamps to 0.
+	RunSeconds int `json:"run_seconds,omitempty"`
+	// RunSettled names the lease round token already folded into RunSeconds.
+	// It makes settlement retries, expired-lease recovery and a crash between
+	// the decision save and lease removal idempotent, so a round is counted
+	// at most once.
+	RunSettled string `json:"run_settled,omitempty"`
 	// FinishNotice is the stable notification identifier of the terminal
 	// completion notice still owed to the bound sessions: it persists inside
 	// the decision the moment the terminal state saves, so the crash window
@@ -292,6 +306,23 @@ func (d *decision) save(ctx context.Context, pr p.Project, id string) error {
 }
 
 var errBlocked = errors.New("waiting for dependency")
+
+// blockedErr carries the raw dependency references an errBlocked failure
+// waited on, so the structured waiting_for projection passes the real
+// blocked source through instead of parsing the rendered detail text.
+type blockedErr struct {
+	err  error
+	refs []string
+}
+
+func (e *blockedErr) Error() string { return e.err.Error() }
+func (e *blockedErr) Unwrap() error { return e.err }
+
+// errBlockedRefs renders the dependency wait exactly as before while
+// keeping the waited-on references structured for the item projection.
+func errBlockedRefs(refs ...string) error {
+	return &blockedErr{err: fmt.Errorf("%w: %s", errBlocked, strings.Join(refs, ", ")), refs: refs}
+}
 var dep = regexp.MustCompile(`(?im)^[ \t]*(?:depends-on|dependencies):[ \t]*(.*)$`)
 var depID = regexp.MustCompile(`(?:([\w./-]+))?#([\w.-]+)`)
 
@@ -388,7 +419,7 @@ func (s *Server) checkBlockers(ctx context.Context, pr p.Project, i p.Issue) err
 		}
 	}
 	if len(refs) > 0 {
-		return fmt.Errorf("%w: %s", errBlocked, strings.Join(refs, ", "))
+		return errBlockedRefs(refs...)
 	}
 	return nil
 }
@@ -422,6 +453,13 @@ func (s *Server) itemBlockedBy(project string, i p.Issue) []string {
 	raw := make([]string, 0, len(i.OpenBlockers)+len(i.Dependencies))
 	raw = append(raw, i.OpenBlockers...)
 	raw = append(raw, dependencies(i)...)
+	return s.normRefs(pr, raw, i.ID)
+}
+
+// normRefs normalizes raw dependency references to "<project>#<id>" when
+// the repository matches a configured project, deduplicates, and drops
+// empty references and the issue's own self-reference (self != "").
+func (s *Server) normRefs(pr p.Project, raw []string, self string) []string {
 	if len(raw) == 0 {
 		return nil
 	}
@@ -433,7 +471,7 @@ func (s *Server) itemBlockedBy(project string, i p.Issue) []string {
 			continue
 		}
 		name, id := s.resolveDependency(pr, ref)
-		if id == "" || (name == pr.Name && id == i.ID) {
+		if id == "" || (self != "" && name == pr.Name && id == self) {
 			continue
 		}
 		norm := name + "#" + id
@@ -455,7 +493,7 @@ func (s *Server) checkDependencies(ctx context.Context, pr p.Project, refs []str
 	for _, ref := range refs {
 		name, id := s.resolveDependency(pr, ref)
 		if name == pr.Name && open[id] {
-			return fmt.Errorf("%w: %s", errBlocked, ref)
+			return errBlockedRefs(ref)
 		}
 		targets = append(targets, target{name, id, ref})
 	}
@@ -472,7 +510,7 @@ func (s *Server) checkDependencies(ctx context.Context, pr p.Project, refs []str
 			if open != nil && dep.name == pr.Name {
 				open[dep.id] = true
 			}
-			return fmt.Errorf("%w: %s", errBlocked, dep.ref)
+			return errBlockedRefs(dep.ref)
 		}
 	}
 	return nil
