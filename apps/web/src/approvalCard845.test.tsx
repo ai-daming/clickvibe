@@ -2,8 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ChatPane from './components/ChatPane'
+import Workspace from './components/Workspace'
 import type { ApprovalContext, Item } from './api/types'
-import { jsonResponse, makeConv, makeItem } from './test/helpers'
+import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 
 // V4 scenario 13 (#845): the delivery approval lives in the execution
 // timeline as one card with one approve entry. First screen answers "why
@@ -11,17 +12,32 @@ import { jsonResponse, makeConv, makeItem } from './test/helpers'
 // exact candidate on screen. Ordinary comments never approve, a candidate
 // change prompts a re-read, and queue / merge receipts stay distinct.
 
+const baseline = 'f00dbabe1234567890abcdef1234567890abcdef'
+
 afterEach(() => {
   vi.unstubAllGlobals()
+  vi.restoreAllMocks()
 })
 
-function renderChat(conv = makeConv({ issue_id: '42' }), item?: Item) {
+function renderChat(
+  conv = makeConv({ issue_id: '42' }),
+  item?: Item,
+  options: { targetBranch?: string } = {},
+) {
   const callbacks = {
     onRefresh: vi.fn(), onActionBusyChange: vi.fn(), onConflict: vi.fn(), onApprovalError: vi.fn(), onLocate: vi.fn(),
   }
   const approveIntent = { current: null }
   const pane = (nextConv: typeof conv, nextItem = item) => (
-    <ChatPane conv={nextConv} item={nextItem} modelEnabled actionBusy={false} approveIntent={approveIntent} {...callbacks} />
+    <ChatPane
+      conv={nextConv}
+      item={nextItem}
+      modelEnabled
+      actionBusy={false}
+      approveIntent={approveIntent}
+      targetBranch={options.targetBranch}
+      {...callbacks}
+    />
   )
   const view = render(pane(conv))
   return { ...callbacks, approveIntent, update: (n: typeof conv, i: Item | undefined = item) => view.rerender(pane(n, i)) }
@@ -30,7 +46,7 @@ function renderChat(conv = makeConv({ issue_id: '42' }), item?: Item) {
 function approvalItem(approval?: ApprovalContext, url?: string): Item {
   return makeItem({
     status: 'approval',
-    pr: { id: 'p1', branch: 'candidate', head: 'abcd1234ef56', base: 'main', ...(url ? { url } : {}) },
+    pr: { id: 'p1', branch: 'candidate', head: 'abcd1234ef56', base: baseline, ...(url ? { url } : {}) },
     ...(approval ? { approval } : {}),
   })
 }
@@ -39,7 +55,7 @@ const fullApproval: ApprovalContext = {
   reason: '候选命中受保护路径 .github/workflows/ci.yml',
   source: '首次交付',
   head: 'abcd1234ef56',
-  base: 'main',
+  base: baseline,
   stats: { files: 3, additions: 20, deletions: 4 },
   files: [
     { path: 'apps/web/src/components/ChatPane.tsx', additions: 12, deletions: 3 },
@@ -54,11 +70,15 @@ const fullApproval: ApprovalContext = {
 describe('V4 scenario 13: delivery approval card in the execution timeline', () => {
   it('shows project, issue, target branch, candidate, reason and the approve entry on the first screen', () => {
     vi.stubGlobal('fetch', vi.fn())
-    renderChat(makeConv({ issue_id: '42' }), approvalItem(fullApproval, 'https://github.com/ai-daming/clickvibe/pull/9'))
+    renderChat(makeConv({ issue_id: '42' }), approvalItem(fullApproval, 'https://github.com/ai-daming/clickvibe/pull/9'), {
+      targetBranch: 'release/v4-approval',
+    })
     const card = screen.getByTestId('delivery-approval-card')
     expect(card).toHaveTextContent('项目 demo')
     expect(card).toHaveTextContent('Issue #42')
-    expect(card).toHaveTextContent('目标分支 main')
+    // Full target branch comes from the project status, never PR.base (SHA).
+    expect(screen.getByTestId('delivery-target-branch')).toHaveTextContent('目标分支 release/v4-approval')
+    expect(screen.getByTestId('delivery-target-branch')).not.toHaveTextContent(baseline.slice(0, 12))
     expect(card).toHaveTextContent('abcd1234ef56')
     expect(card).toHaveTextContent('待人工批准原因：候选命中受保护路径 .github/workflows/ci.yml')
     expect(card).toHaveTextContent('批准仅对当前候选 abcd1234ef 生效；工单留言不会批准交付。')
@@ -70,6 +90,30 @@ describe('V4 scenario 13: delivery approval card in the execution timeline', () 
     expect(card.querySelector('.flex-wrap')).not.toBeNull()
   })
 
+  it('shows an explicit placeholder when the project target branch is unavailable', () => {
+    vi.stubGlobal('fetch', vi.fn())
+    renderChat(makeConv({ issue_id: '42' }), approvalItem(fullApproval))
+    expect(screen.getByTestId('delivery-target-branch')).toHaveTextContent('目标分支 暂不可用')
+  })
+
+  it('reads the target branch from the selected project status rather than the PR baseline SHA', async () => {
+    const item = approvalItem(fullApproval)
+    const conv = makeConv({ id: 'issue:demo#42', project: 'demo', issue_id: '42' })
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+      if (path === '/api/projects') return jsonResponse(projectsResponse())
+      if (path === '/api/status') return jsonResponse({ projects: [{ name: 'demo', base: 'release/v4-approval' }] })
+      if (path === '/api/conversations') return jsonResponse({ conversations: [] })
+      if (path === '/api/items') return jsonResponse({ items: [item] })
+      if (path.startsWith('/api/issues/discussion')) return jsonResponse({ ...conv, messages: [], item })
+      if (path.startsWith('/api/logs/collaboration')) return jsonResponse({ project: 'demo', issue: '42', members: [], review: { rounds: [], ready: false } })
+      throw new Error('unexpected fetch: ' + path)
+    }))
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
+    const branch = await screen.findByTestId('delivery-target-branch')
+    await vi.waitFor(() => expect(branch).toHaveTextContent('目标分支 release/v4-approval'))
+    expect(branch).not.toHaveTextContent(baseline.slice(0, 12))
+  })
+
   it('expands to per-file changes for the bound candidate, protected paths, review/CI facts, PR and review entries', async () => {
     vi.stubGlobal('fetch', vi.fn(async (path: string) => {
       if (path.startsWith('/api/logs/collaboration')) {
@@ -78,13 +122,13 @@ describe('V4 scenario 13: delivery approval card in the execution timeline', () 
       throw new Error('unexpected fetch: ' + path)
     }))
     const user = userEvent.setup()
-    renderChat(makeConv({ issue_id: '42' }), approvalItem(fullApproval, 'https://github.com/ai-daming/clickvibe/pull/9'))
+    renderChat(makeConv({ issue_id: '42' }), approvalItem(fullApproval, 'https://github.com/ai-daming/clickvibe/pull/9'), { targetBranch: 'main' })
     const card = screen.getByTestId('delivery-approval-card')
     await user.click(within(card).getByText('展开审批依据（变更统计、逐文件变更、保护路径、审查与 CI）'))
 
     const panel = screen.getByTestId('approval-evidence')
-    // The evidence is bound to the exact candidate and baseline on screen.
-    expect(panel).toHaveTextContent('依据对应候选：abcd1234ef56（基线 main）')
+    // The evidence is bound to the exact candidate and baseline SHA on screen.
+    expect(panel).toHaveTextContent('依据对应候选：abcd1234ef56（基线 SHA f00dbabe1234）')
     expect(panel).toHaveTextContent('改动统计：3 个文件，+20 / −4')
     const files = within(panel).getByRole('list', { name: '当前候选逐文件变更' })
     expect(Array.from(files.querySelectorAll('li')).map((li) => li.textContent)).toEqual([
@@ -141,6 +185,21 @@ describe('V4 scenario 13: delivery approval card in the execution timeline', () 
     expect(within(panel).getByRole('link', { name: '查看候选 PR' })).toBeInTheDocument()
   })
 
+  it('explains that a legacy record has no per-file detail instead of treating it as empty or generic failure', async () => {
+    vi.stubGlobal('fetch', vi.fn())
+    const user = userEvent.setup()
+    renderChat(makeConv({ issue_id: '42' }), approvalItem(
+      { ...fullApproval, files: undefined, detail_unavailable: undefined },
+      'https://github.com/ai-daming/clickvibe/pull/9',
+    ))
+    await user.click(screen.getByText('展开审批依据（变更统计、逐文件变更、保护路径、审查与 CI）'))
+    const panel = screen.getByTestId('approval-evidence')
+    expect(within(panel).getByTestId('files-unavailable')).toHaveTextContent('逐文件变更：该记录未提供文件明细')
+    expect(panel).toHaveTextContent('改动统计：3 个文件，+20 / −4')
+    expect(within(panel).getByRole('link', { name: '查看候选 PR' })).toBeInTheDocument()
+    expect(within(panel).queryByRole('list', { name: '当前候选逐文件变更' })).not.toBeInTheDocument()
+  })
+
   it('distinguishes measured zero changes from missing detail', () => {
     vi.stubGlobal('fetch', vi.fn())
     const item = approvalItem({ ...fullApproval, files: [], stats: { files: 0, additions: 0, deletions: 0 } })
@@ -149,18 +208,49 @@ describe('V4 scenario 13: delivery approval card in the execution timeline', () 
     expect(screen.getByRole('list', { name: '当前候选逐文件变更' })).toBeEmptyDOMElement()
     // Missing stats still read as unavailable, not as zero.
     update(makeConv({ issue_id: '42' }), approvalItem({ reason: '项目要求人工审批' }))
-    expect(screen.getByTestId('approval-evidence')).toHaveTextContent('改动统计：暂不可用')
+    const panel = screen.getByTestId('approval-evidence')
+    expect(panel).toHaveTextContent('改动统计：暂不可用')
+    expect(within(panel).getByTestId('files-unavailable')).toHaveTextContent('该记录未提供文件明细')
   })
 
-  it('prompts a re-read and never applies old evidence when the candidate changed', () => {
+  it('isolates old evidence and prompts a re-read when the candidate head changed', () => {
     vi.stubGlobal('fetch', vi.fn())
-    const item = approvalItem({ ...fullApproval, head: 'old0000candidate', base: 'main' })
+    const item = approvalItem({ ...fullApproval, head: 'old0000candidate' }, 'https://github.com/ai-daming/clickvibe/pull/9')
     renderChat(makeConv({ issue_id: '42' }), item)
+    const card = screen.getByTestId('delivery-approval-card')
     const alert = screen.getByTestId('candidate-changed')
-    expect(alert).toHaveTextContent('审批依据对应旧候选 old0000candi')
+    expect(alert).toHaveTextContent('审批依据对应旧候选：候选 old0000candi')
     expect(alert).toHaveTextContent('旧依据不适用于当前候选')
+    expect(alert).toHaveTextContent('请刷新后重新核对')
+    // Old reason, stats and files are not presented as the current basis.
+    expect(card).not.toHaveTextContent(fullApproval.reason!)
+    expect(card).not.toHaveTextContent('apps/web/src/components/ChatPane.tsx')
+    expect(screen.queryByTestId('approval-evidence')).not.toBeInTheDocument()
+    expect(screen.getByTestId('stale-evidence')).toBeInTheDocument()
+    expect(screen.getByTestId('stale-evidence')).toHaveTextContent('旧候选的审批依据已隔离')
+    expect(screen.getByRole('link', { name: '查看当前候选 PR' })).toHaveAttribute(
+      'href',
+      'https://github.com/ai-daming/clickvibe/pull/9',
+    )
     // The approve action still binds to the candidate the user sees.
     expect(screen.getAllByRole('button', { name: '批准交付' })).toHaveLength(1)
+  })
+
+  it('isolates old evidence and prompts a re-read when the baseline changed with the same head', () => {
+    vi.stubGlobal('fetch', vi.fn())
+    const item = approvalItem({
+      ...fullApproval,
+      base: 'oldbase0000000000000000000000000000000000',
+    }, 'https://github.com/ai-daming/clickvibe/pull/9')
+    renderChat(makeConv({ issue_id: '42' }), item)
+    const card = screen.getByTestId('delivery-approval-card')
+    const alert = screen.getByTestId('candidate-changed')
+    expect(alert).toHaveTextContent('基线 oldbase00000')
+    expect(alert).toHaveTextContent('旧依据不适用于当前候选')
+    expect(card).not.toHaveTextContent(fullApproval.reason!)
+    expect(card).not.toHaveTextContent('apps/web/src/components/ChatPane.tsx')
+    expect(screen.queryByTestId('approval-evidence')).not.toBeInTheDocument()
+    expect(screen.getByTestId('stale-evidence')).toBeInTheDocument()
   })
 
   it('approves the exact candidate once, then shows the queue receipt without an approve entry', async () => {
@@ -214,5 +304,72 @@ describe('V4 scenario 13: delivery approval card in the execution timeline', () 
     update(makeConv({ issue_id: '42', messages: [{ at: '2025-01-01T01:00:00Z', role: 'user', text: '这个候选的测试结果如何？' }] }), base)
     expect(screen.getByTestId('delivery-status')).toHaveTextContent('待批准')
     expect(screen.getAllByRole('button', { name: '批准交付' })).toHaveLength(1)
+  })
+})
+
+describe('V4 scenario 13: approval card visibility on long histories', () => {
+  const history = Array.from({ length: 40 }, (_, i) => ({
+    at: `2025-01-01T00:${String(i).padStart(2, '0')}:00Z`,
+    role: i % 2 ? 'assistant' : 'user',
+    text: `历史消息 ${i}`,
+  }))
+
+  it('keeps ordinary chat following the newest message', () => {
+    vi.stubGlobal('fetch', vi.fn())
+    vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockReturnValue(2000)
+    vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(400)
+    const base = approvalItem(fullApproval)
+    const running = { ...base, status: 'running' }
+    const conv = makeConv({ issue_id: '42', messages: history })
+    const { update } = renderChat(conv, running)
+    const flow = screen.getByTestId('chat-flow')
+    expect(flow.scrollTop).toBe(2000)
+    update(makeConv({ issue_id: '42', messages: [...history, { at: '2025-01-01T01:00:00Z', role: 'assistant', text: '新进展' }] }), running)
+    expect(flow.scrollTop).toBe(2000)
+  })
+
+  it('brings the approval card into the first screen when entering approval and keeps it readable after expanding', async () => {
+    vi.stubGlobal('fetch', vi.fn())
+    vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockReturnValue(2000)
+    vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(400)
+    const base = approvalItem(fullApproval)
+    const running = { ...base, status: 'running' }
+    const conv = makeConv({ issue_id: '42', messages: history })
+    const user = userEvent.setup()
+    const { update } = renderChat(conv, running, { targetBranch: 'main' })
+    const flow = screen.getByTestId('chat-flow')
+    expect(flow.scrollTop).toBe(2000)
+
+    // Entering pending approval jumps to the card at the top of the flow.
+    update(conv, base)
+    expect(flow.scrollTop).toBe(0)
+    const card = screen.getByTestId('delivery-approval-card')
+    expect(flow.firstElementChild).toBe(card)
+    expect(card.querySelector('details')?.open).toBe(false)
+
+    // Expanding keeps the card anchored and the evidence readable in flow.
+    await user.click(within(card).getByText('展开审批依据（变更统计、逐文件变更、保护路径、审查与 CI）'))
+    expect(card.querySelector('details')?.open).toBe(true)
+    expect(flow.scrollTop).toBe(0)
+    expect(screen.getByTestId('approval-evidence')).toHaveTextContent('当前候选逐文件变更')
+    expect(card.closest('.overflow-hidden')).toBeNull()
+
+    // A new message while reading the approval does not yank the view away.
+    update(makeConv({ issue_id: '42', messages: [...history, { at: '2025-01-01T01:00:00Z', role: 'assistant', text: '新进展' }] }), base)
+    expect(flow.scrollTop).toBe(0)
+  })
+
+  it('returns to the card when the candidate changes while approval is open', () => {
+    vi.stubGlobal('fetch', vi.fn())
+    vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockReturnValue(2000)
+    vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(400)
+    const base = approvalItem(fullApproval)
+    const conv = makeConv({ issue_id: '42', messages: history })
+    const { update } = renderChat(conv, base, { targetBranch: 'main' })
+    const flow = screen.getByTestId('chat-flow')
+    expect(flow.scrollTop).toBe(0)
+    flow.scrollTop = 800
+    update(conv, { ...base, pr: { ...base.pr, head: 'newcandidate1234' } })
+    expect(flow.scrollTop).toBe(0)
   })
 })

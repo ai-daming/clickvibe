@@ -3,6 +3,7 @@ import type { ApprovalProps } from './ApproveButton'
 import ApproveButton from './ApproveButton'
 import ApprovalEvidence from './ApprovalEvidence'
 import { chatIssueStatus } from './chatIssueState'
+import { safePRUrl } from '../lib/url'
 
 // V4 scenario 13: the delivery approval lives in the execution timeline.
 // First screen: project, issue, target branch, candidate, the reason a
@@ -17,17 +18,27 @@ export function isDeliveryPhase(item?: Item): boolean {
 
 interface Props extends ApprovalProps {
   item: Item
+  // Full target branch name from the project's status (PR.base is a baseline SHA).
+  targetBranch?: string
   onOpenReview?: () => void
 }
 
-export default function DeliveryApprovalCard({ item, onOpenReview, ...approval }: Props) {
+export default function DeliveryApprovalCard({ item, targetBranch, onOpenReview, ...approval }: Props) {
   const approving = item.status === 'approval'
   const head = typeof item.pr?.head === 'string' ? item.pr.head : ''
   const base = typeof item.pr?.base === 'string' ? item.pr.base : ''
+  const branch = typeof targetBranch === 'string' ? targetBranch.trim() : ''
   const evidence = item.approval
-  // Candidate binding: facts measured for another head never apply to the
-  // candidate on screen. Prompt a re-read instead of silently reusing them.
-  const staleEvidence = !!approving && !!head && !!evidence?.head && evidence.head !== head
+  const evidenceHead = typeof evidence?.head === 'string' ? evidence.head : ''
+  const evidenceBase = typeof evidence?.base === 'string' ? evidence.base : ''
+  // Candidate binding: facts measured for another head or baseline never
+  // apply to the candidate on screen. Prompt a re-read and keep the old
+  // evidence isolated instead of presenting it as the current basis.
+  const headMismatch = !!evidenceHead && evidenceHead !== head
+  const baseMismatch = !!evidenceBase && evidenceBase !== base
+  const staleEvidence = approving && (headMismatch || baseMismatch)
+  const prUrl = safePRUrl(item.pr)
+  const approveProps = base ? { ...approval, base } : approval
   const short = (value: string) => <code className="rounded bg-surface px-1">{value.slice(0, 12)}</code>
   return (
     <section
@@ -41,35 +52,53 @@ export default function DeliveryApprovalCard({ item, onOpenReview, ...approval }
           {chatIssueStatus(item)}
         </span>
       </div>
-      <p className="text-inkMuted">项目 {item.project} · Issue #{item.issue.id}{base && <> · 目标分支 {short(base)}</>}</p>
+      <p className="text-inkMuted">
+        项目 {item.project} · Issue #{item.issue.id} ·{' '}
+        <span data-testid="delivery-target-branch">目标分支 {branch || '暂不可用'}</span>
+      </p>
       {head && (
         <p>候选 head：{short(head)}</p>
       )}
       {staleEvidence && (
-        <p role="alert" data-testid="candidate-changed" className="text-danger">
-          审批依据对应旧候选 {short(evidence!.head!)}，当前候选已变化。请刷新后重新核对，旧依据不适用于当前候选。
+        <p role="alert" data-testid="candidate-changed" className="whitespace-pre-wrap text-danger">
+          审批依据对应旧候选：候选 {short(evidenceHead || '未记录')} / 基线 {short(evidenceBase || '未记录')}，与当前候选 {short(head || '未记录')} / 基线 {short(base || '未记录')} 不一致。旧依据不适用于当前候选，请刷新后重新核对；当前候选的旧依据已隔离。
         </p>
       )}
       {approving && (
         <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">
-          待人工批准原因：{typeof evidence?.reason === 'string' && evidence.reason ? evidence.reason : '项目要求人工批准（审批依据暂不可用）'}
+          待人工批准原因：{staleEvidence
+            ? '暂不可用（审批依据对应旧候选，请刷新后重新核对）'
+            : typeof evidence?.reason === 'string' && evidence.reason
+              ? evidence.reason
+              : '项目要求人工批准（审批依据暂不可用）'}
         </p>
       )}
       {approving && head && (
         <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2">
           {/* Single approve entry: the exact candidate on screen. */}
-          <ApproveButton {...approval} project={item.project} issue={item.issue.id} head={head} />
+          <ApproveButton {...approveProps} project={item.project} issue={item.issue.id} head={head} />
           <span className="text-xs text-inkMuted">
             批准仅对当前候选 {head.slice(0, 10)} 生效；工单留言不会批准交付。
           </span>
         </div>
       )}
-      {approving && (
+      {approving && (staleEvidence ? (
+        <div className="mt-2 space-y-1 rounded-lg bg-surface p-3 text-xs" data-testid="stale-evidence">
+          <p>旧候选的审批依据已隔离，未作为当前候选的变更、审查或 CI 依据展示。请刷新后重新核对当前候选。</p>
+          {prUrl && (
+            <p>
+              <a href={prUrl} target="_blank" rel="noopener noreferrer" className="text-accent underline">
+                查看当前候选 PR
+              </a>
+            </p>
+          )}
+        </div>
+      ) : (
         <details className="mt-2">
           <summary className="cursor-pointer text-xs text-accent">展开审批依据（变更统计、逐文件变更、保护路径、审查与 CI）</summary>
           <ApprovalEvidence approval={evidence} pr={item.pr} onOpenReview={onOpenReview} />
         </details>
-      )}
+      ))}
     </section>
   )
 }

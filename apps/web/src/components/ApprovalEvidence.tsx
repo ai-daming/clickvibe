@@ -73,6 +73,8 @@ export default function ApprovalEvidence({
   // evidence belongs to the candidate they are about to approve.
   const head = stringValue(approval?.head)
   const base = stringValue(approval?.base)
+  const hasRecord = !!approval && typeof approval === 'object'
+  const detailCause = stringValue(approval?.detail_unavailable)
 
   return (
     <section
@@ -83,7 +85,7 @@ export default function ApprovalEvidence({
       <h3 className="text-sm font-semibold">审批依据</h3>
       <p className="mt-2 whitespace-pre-wrap">{`审批原因：${reason}`}</p>
       <p className="mt-1 whitespace-pre-wrap">{`候选来源：${source}`}</p>
-      {head && <p className="mt-1">依据对应候选：<code className="rounded bg-surface px-1">{head.slice(0, 12)}{base && `（基线 ${base.slice(0, 12)}）`}</code></p>}
+      {head && <p className="mt-1">依据对应候选：<code className="rounded bg-surface px-1">{head.slice(0, 12)}{base && `（基线 SHA ${base.slice(0, 12)}）`}</code></p>}
       {reapproval && <p className="mt-1 whitespace-pre-wrap">{`再次审批原因：${reapproval}`}</p>}
       {paths.length > 0 && (
         <div className="mt-2">
@@ -111,7 +113,11 @@ export default function ApprovalEvidence({
         // Failure path: without per-file detail, say why and keep the
         // summary stats and any usable PR link above.
         <p className="mt-1" data-testid="files-unavailable">
-          {`逐文件变更：暂不可用${stringValue(approval?.detail_unavailable) ? `（${stringValue(approval?.detail_unavailable)}）` : ''}`}
+          {detailCause
+            ? `逐文件变更：暂不可用（${detailCause}）`
+            : hasRecord
+              ? '逐文件变更：该记录未提供文件明细'
+              : '逐文件变更：暂不可用'}
         </p>
       )}
       <p className="mt-1 whitespace-pre-wrap">{`交付摘要：${delivery}`}</p>

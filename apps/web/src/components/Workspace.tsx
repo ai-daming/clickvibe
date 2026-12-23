@@ -724,6 +724,7 @@ function ProjectDesk({
                   modelEnabled={modelEnabled}
                   roundTimeoutMs={roundTimeoutMs}
                   onLocate={handleLocate}
+                  targetBranch={scope.info?.base}
                   {...approval}
                 />
               </section>

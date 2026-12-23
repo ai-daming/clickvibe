@@ -25,6 +25,9 @@ interface Props extends ApprovalProps {
   issueMessages?: Message[] | null
   item?: Item
   onLocate?: (target: OpsLocateTarget) => void
+  // Full target branch name from the selected project's status; PR.base is a
+  // baseline SHA and must not stand in for it.
+  targetBranch?: string
   modelEnabled: boolean
   roundTimeoutMs?: number
 }
@@ -52,7 +55,7 @@ const ACTION_LABELS: Record<string, string> = {
   reject_body: '拒绝正文修改',
 }
 
-function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeoutMs, onLocate, ...approval }: Props) {
+function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeoutMs, onLocate, targetBranch, ...approval }: Props) {
   const { actionBusy, onActionBusyChange, onConflict, onRefresh } = approval
   const [text, setText] = useState('')
   const [atts, setAtts] = useState<AttachmentSet>({ files: [], refs: [] })
@@ -355,6 +358,7 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
         issueMessages={issueMessages}
         hideLastDraftText={draft?.isLast ?? false}
         approvalProps={approval}
+        targetBranch={targetBranch}
       />
 
       <div className="max-h-[55dvh] shrink-0 space-y-2 overflow-y-auto border-t border-line px-4 py-3">
