@@ -36,11 +36,9 @@ func (t *team) attachCheckpoint(parent context.Context, res *protocol.Result, ru
 	// candidate without changing the original error or stop reason.
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
-	err := verifyCandidateAt(ctx, t.members["lead"].wt, t.base)
-	if err == nil {
-		err = t.ensureNetChange(ctx, t.base)
-	}
-	if err != nil {
+	// The integrated commit is already in the project repo, independent of
+	// subsequent edits or commits in the Lead checkout.
+	if err := t.ensureNetChange(ctx, t.base); err != nil {
 		_ = t.logf(ctx, "team", "system", "note", "", "Inspect interrupted candidate: "+protocol.DiagnosticTail(t.failureCauseText(err.Error())))
 		return
 	}
