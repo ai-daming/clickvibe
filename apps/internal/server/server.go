@@ -513,15 +513,15 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 	case autoWaiting(&d):
 		// A persisted auto-wait — running, or already due but not yet
 		// re-scheduled — reads as an automatic wait with its absolute next
-		// retry. The issue copy here is fresh (Item and List both read the
-		// host live), so the render always honors the current labels (#793):
-		// an exclusion renders above, a removed label or a recovered lookup
-		// restores the automatic reading. The approval, question or queue
-		// marker the wait interrupted stays beneath it: an automatic wait
-		// never presents a human to-do, not even for the moment between due
-		// and re-drive. The release announcement is the one render from the
-		// stale claim-time copy — releaseItem keeps the handoff annotation
-		// there.
+		// retry. The issue copy here is fresh (Item, List and the progress
+		// card's admission-relevant read all read the host live), so the
+		// render always honors the current labels (#793): an exclusion
+		// renders above, a removed label or a recovered lookup restores the
+		// automatic reading. The approval, question or queue marker the wait
+		// interrupted stays beneath it: an automatic wait never presents a
+		// human to-do, not even for the moment between due and re-drive. The
+		// release announcement is the one render from the stale claim-time
+		// copy — releaseItem keeps the handoff annotation there.
 		x.Status = "blocked"
 		x.WaitKind = d.Wait.Kind
 		next := d.Wait.Next.UTC()
