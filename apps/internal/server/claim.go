@@ -10,6 +10,8 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
+type claimProgressFormatKey struct{}
+
 // Claim hands out at most one job per call. Lane steps come first — a
 // parked head's mechanical re-verification dispatches before any team
 // round — and the queue polling shares the claim cursor: the sweep starts
@@ -366,8 +368,12 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 		unlock()
 		return p.Job{}, nil
 	}
-	s.clearWait(pr.Name, i.ID)
 	job, err := s.claimCandidate(ctx, pr, i, d, open, at, expiredKey)
+	if errors.Is(err, errProgressCapability) {
+		unlock()
+		return p.Job{}, nil
+	}
+	s.clearWait(pr.Name, i.ID)
 	if err != nil {
 		if p.IsTransient(err) {
 			if e := s.armWait(ctx, pr, i, &d, "claim", Safe(err), proofUnknown); e != nil {
