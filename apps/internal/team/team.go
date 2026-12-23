@@ -1509,6 +1509,11 @@ func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Re
 	// this moment, so later restores of the old values cannot revive it.
 	t.invalidateApproval()
 	t.mu.Unlock()
+	// The candidate and adopted set are now consistent: queue the progress
+	// save here, before any adopt/candidate event write can end this turn.
+	// A failed logEvent or logf below must not drop an integrated candidate's
+	// progress, and the object-review early return below still saves.
+	t.recordProgressCandidate(ctx, cand, target)
 	for _, n := range notes {
 		// The adoption record binds the result to the exact candidate it
 		// entered and to the delegation round that produced it.
@@ -1531,12 +1536,6 @@ func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Re
 			t.note("lead", err.Error())
 			return protocol.Result{}, false, nil
 		}
-	}
-	// Both explicit integration and direct review share this success path:
-	// immediately initiate the async serial save of the latest consistent
-	// candidate before checks and Reviewer can start.
-	t.recordProgressCandidate(ctx, cand, target)
-	if out.Action == "review" {
 		return t.reviewCandidate(ctx, cand, out.Summary, out.Carry, out.Reviewers)
 	}
 	t.note("lead", fmt.Sprintf("synced target %s, local candidate %s. Request review when ready to deliver.", short(target), short(cand)))

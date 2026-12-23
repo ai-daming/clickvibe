@@ -230,24 +230,17 @@ func (t *team) progressSourcesLocked() []string {
 	return out
 }
 
-// candidateHasNetChange reports whether cand differs from the target it
-// was integrated on; a net-empty candidate never becomes saved progress.
-func (t *team) candidateHasNetChange(ctx context.Context, cand, target string) bool {
-	if cand == "" || target == "" || cand == target {
-		return false
-	}
-	diff, err := runCmd(ctx, []string{"git", "-C", t.repo, "diff", "--name-only", target + ".." + cand}, t.dir, "")
-	return err == nil && strings.TrimSpace(diff) != ""
-}
-
 // recordProgressCandidate queues the latest consistent integrated candidate
 // for asynchronous serial saving. It is called on the shared success path
 // of explicit integration and direct review, before checks and Reviewer.
-func (t *team) recordProgressCandidate(ctx context.Context, cand, target string) {
+// A candidate qualifies when it differs from its integration target and
+// this run holds real adopted contribution sources; a net-empty diff is
+// deliberately not consulted — a later integration can revoke an earlier
+// contribution and land on the same tree as the target while still being
+// the newest integrated candidate, and that candidate must replace the
+// saved one so a resumed claim never revives the revoked contribution.
+func (t *team) recordProgressCandidate(_ context.Context, cand, target string) {
 	if t.job.Queue != nil || t.progressSaver == nil || cand == "" || target == "" || cand == target {
-		return
-	}
-	if !t.candidateHasNetChange(ctx, cand, target) {
 		return
 	}
 	t.mu.Lock()
