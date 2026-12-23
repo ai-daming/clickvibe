@@ -106,6 +106,16 @@ func useSandboxStandinIfNestedDenied(t *testing.T) bool {
 	return true
 }
 
+// teamBehaviorFixture keeps tests parallel with the real sandbox wherever
+// it can start and serializes them when using the process-global stand-in.
+func teamBehaviorFixture(t *testing.T) (repo, bin, dir string) {
+	t.Helper()
+	if useSandboxStandinIfNestedDenied(t) {
+		return serialFixture(t)
+	}
+	return parallelFixture(t)
+}
+
 // withLaunchJournalForTest is the test-only journal injection point: a
 // run's capture has no switch, so production offers no replacement path —
 // tests that must observe per-launch records through a recorder attach it
