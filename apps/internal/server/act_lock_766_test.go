@@ -304,10 +304,8 @@ func TestActApproveHoldsMergeGuard(t *testing.T) {
 		t.Fatalf("second approval must wait on the merge guard while A is inside the merge write: %v", err)
 	case <-time.After(150 * time.Millisecond):
 	}
-	// The guard's own waiter queue proves deterministically that B's Act is
-	// parked exactly on the merge guard — not stalled somewhere earlier on a
-	// loaded machine — while the unchanged heads snapshot proves B has not
-	// reached the merge write ahead of A.
+	// The guard's waiter queue proves B is parked exactly on the merge
+	// guard; the heads snapshot proves B has not written ahead of A.
 	waitFor(t, "B to park on the merge guard", func() bool {
 		return mergeWaiters(s, pr.Name) == 1
 	})
@@ -316,20 +314,15 @@ func TestActApproveHoldsMergeGuard(t *testing.T) {
 	}
 
 	g.releaseMerge(r1.Head)
-	// Releasing the guard hands the permit straight to B, the queue's head
-	// waiter. Waiting on the observable merge order — not on a clock — is
-	// what carries the guard's serialization guarantee; the close and the
-	// decision save after the merge run outside the guard and are only
-	// fixture follow-through.
+	// The guard hands the permit to B, the queue's head waiter. Waiting on
+	// the observable merge order carries the serialization guarantee; close
+	// and decision save run outside the guard.
 	waitFor(t, "B to reach the merge write after A leaves the guard", func() bool {
 		heads := g.reachedHeads()
 		return len(heads) == 2 && heads[0] == r1.Head && heads[1] == r2.Head
 	})
-	// Completion of both approvals (post-merge close and decision save,
-	// outside the guard) is collected without a load-sensitive wall clock;
-	// the generous bound only detects an actual hang — a lost guard permit
-	// or a wedged finalizer — not machine slowness, since both merges are
-	// already confirmed above.
+	// Both merges are confirmed above; this bound only detects an actual
+	// hang in the post-merge close and decision save.
 	for _, ch := range []chan error{aDone, bDone} {
 		select {
 		case err := <-ch:
@@ -337,7 +330,7 @@ func TestActApproveHoldsMergeGuard(t *testing.T) {
 				t.Fatalf("approvals failed: %v", err)
 			}
 		case <-time.After(30 * time.Second):
-			t.Fatal("approval wedged after both merges were confirmed (deadlock, not load)")
+			t.Fatal("approval did not finish within 30s after both merges were confirmed")
 		}
 	}
 	if f.merges != 2 {

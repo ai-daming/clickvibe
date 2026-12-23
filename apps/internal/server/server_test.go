@@ -24,10 +24,10 @@ type fixture struct {
 	// mu serializes the mutable state two independent afterMerge paths
 	// touch concurrently (issue slice, closes counter); the Act boundaries
 	// the tests exercise stay unguarded.
-	mu         sync.Mutex
-	issues     []p.Issue
-	base       string
-	pr         p.PR
+	mu     sync.Mutex
+	issues []p.Issue
+	base   string
+	pr     p.PR
 	// prOwner names the issue whose Publish produced f.pr, and prs keeps
 	// every issue's published PR: a host lookup is keyed by the issue, so
 	// one issue's PR can never leak into another's merge checks when two
