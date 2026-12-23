@@ -96,11 +96,12 @@ describe('CollabDelivery status strip (#846)', () => {
     expect(strip).not.toHaveTextContent('当前候选')
   })
 
-  it('marks the merge result pending verification for pending=merge with pr.merged=false', () => {
+  it('keeps a pre-merge needs_input failure neutral instead of claiming a platform write', () => {
     render(
       <CollabDelivery
         report={report({
           delivery: {
+            hold: 'needs_input',
             pending: 'merge',
             pr: { id: '#9', branch: 'b', head: HEAD, base: BASE, merged: false, closed: false },
           },
@@ -110,7 +111,37 @@ describe('CollabDelivery status strip (#846)', () => {
     const strip = screen.getByTestId('collab-delivery-status')
     expect(strip).toHaveTextContent('合入结果待核实')
     expect(strip).not.toHaveTextContent('尚未合入')
+    expect(strip).toHaveTextContent('合入步骤待核实')
+    expect(strip).toHaveTextContent('无法确认合入请求是否已发出')
+    expect(strip).not.toHaveTextContent('平台写入')
+    const detail = screen.getByTestId('collab-delivery')
+    expect(detail).toHaveTextContent('等待答复')
+    expect(detail).toHaveTextContent('尚有步骤待补：merge')
+    expect(detail).toHaveTextContent('合入结果待核实')
+    expect(detail).not.toHaveTextContent('尚未合入')
     expect(screen.getByTestId('collab-delivery-pr')).not.toHaveTextContent('尚未合入')
+  })
+
+  it('keeps a recorded merge ahead of a leftover merge pending marker', () => {
+    render(
+      <CollabDelivery
+        report={report({
+          delivery: {
+            hold: 'needs_input',
+            pending: 'merge',
+            pr: { id: '#9', branch: 'b', head: HEAD, base: BASE, merged: true, closed: false },
+          },
+        })}
+      />,
+    )
+    const strip = screen.getByTestId('collab-delivery-status')
+    expect(strip).toHaveTextContent('已合入（平台记录）')
+    expect(strip).toHaveTextContent('平台已合入；残留待办标记「merge」')
+    expect(strip).not.toHaveTextContent('待核实')
+    expect(strip).not.toHaveTextContent('无法确认合入请求是否已发出')
+    const detail = screen.getByTestId('collab-delivery')
+    expect(detail).toHaveTextContent('已合入')
+    expect(detail).not.toHaveTextContent('合入结果待核实')
   })
 
   it('shows queue re-verification and an internal pending step without claiming a platform receipt is unknown', () => {
@@ -129,7 +160,7 @@ describe('CollabDelivery status strip (#846)', () => {
     expect(strip).not.toHaveTextContent('待核实')
   })
 
-  it('shows a platform-write pending step as pending verification', () => {
+  it('keeps a platform-step pending marker as pending verification without claiming a write was issued', () => {
     render(
       <CollabDelivery
         report={report({
@@ -141,8 +172,8 @@ describe('CollabDelivery status strip (#846)', () => {
       />,
     )
     const strip = screen.getByTestId('collab-delivery-status')
-    expect(strip).toHaveTextContent('待核实')
-    expect(strip).toHaveTextContent('publish')
+    expect(strip).toHaveTextContent('待核实：步骤「publish」（无法确认请求是否已发出）')
+    expect(strip).not.toHaveTextContent('平台写入')
   })
 
   it('does not show a surviving lane slot as still queued when the platform recorded the merge', () => {

@@ -153,12 +153,14 @@ export function waitKindName(k: string | undefined): string {
 
 /**
  * Pending values record only the step the Server still owes, per
- * collaboration.go projectDelivery. A platform write (publish, review,
- * merge, close) may have an unconfirmed outcome; internal waits (gate,
- * checks, lane) are the Server's own to-do and never a platform-receipt
- * unknown.
+ * collaboration.go projectDelivery. A platform-bound step (publish, review,
+ * merge, close) may or may not have issued a request yet: the Server writes
+ * the same pending marker before a write as well as after an unconfirmed one
+ * (for example delivery.go landRead sets Pending="merge", PreMerge=true when
+ * a pre-merge read fails). Internal waits (gate, checks, lane) are the
+ * Server's own to-do and never a platform-receipt unknown.
  */
-const PLATFORM_WRITE_PENDING = new Set(['publish', 'review', 'merge', 'close'])
+const PLATFORM_STEP_PENDING = new Set(['publish', 'review', 'merge', 'close'])
 const INTERNAL_PENDING: Record<string, string> = {
   gate: '等待托管门禁/审批前检查',
   checks: '等待托管检查结果',
@@ -208,12 +210,19 @@ export function pendingStepFact(delivery: ReplayDelivery | undefined): { text: s
   if (!step) {
     return { text: '未记录待核实回执', tone: 'info' }
   }
-  if (PLATFORM_WRITE_PENDING.has(step)) {
-    // A pre-merge write marker on an already merged platform record is stale.
+  if (PLATFORM_STEP_PENDING.has(step)) {
+    // A pre-merge pending marker on an already merged platform record is stale.
     if (delivery?.pr?.merged === true && step !== 'close') {
       return { text: `平台已合入；残留待办标记「${step}」`, tone: 'info' }
     }
-    return { text: `待核实：平台写入「${step}」结果待确认`, tone: 'warn' }
+    // The marker alone does not prove a request was issued: merge is also
+    // persisted by landRead before any merge write on a deterministic read
+    // failure, and the other steps share the pre-write save window. State
+    // only that the step is pending verification.
+    if (step === 'merge') {
+      return { text: '合入步骤待核实（merge；无法确认合入请求是否已发出）', tone: 'warn' }
+    }
+    return { text: `待核实：步骤「${step}」（无法确认请求是否已发出）`, tone: 'warn' }
   }
   const internal = INTERNAL_PENDING[step]
   if (internal) {

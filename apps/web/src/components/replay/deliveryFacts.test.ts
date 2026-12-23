@@ -180,13 +180,44 @@ describe('deliveryFacts (#846 issue-detail delivery status)', () => {
     expect(notMerged['实际合入'].tone).toBe('info')
   })
 
-  it('marks the merge result pending verification when pending=merge with a recorded false merge', () => {
-    const f = factsOf({ delivery: { pending: 'merge', pr: pr({ merged: false }) } })
-    expect(f['实际合入'].value).toContain('待核实')
+  it('marks the merge result pending verification for a pre-merge failure projection (needs_input, merge, merged=false)', () => {
+    const f = factsOf({
+      delivery: { hold: 'needs_input', pending: 'merge', pr: pr({ merged: false }) },
+    })
+    expect(f['实际合入'].value).toContain('合入结果待核实')
     expect(f['实际合入'].value).not.toContain('尚未合入')
     expect(f['实际合入'].tone).toBe('warn')
-    expect(f['平台回执'].value).toContain('待核实')
-    expect(f['平台回执'].value).toContain('merge')
+    expect(f['平台回执'].value).toBe('合入步骤待核实（merge；无法确认合入请求是否已发出）')
+    expect(f['平台回执'].value).not.toContain('平台写入')
+    expect(f['平台回执'].value).not.toContain('回执')
+    expect(f['平台回执'].tone).toBe('warn')
+  })
+
+  it('keeps a merge pending marker neutral when no request issue evidence is recorded', () => {
+    for (const delivery of [
+      { pending: 'merge' },
+      { pending: 'merge', pr: { id: '#1', branch: 'b', head: HEAD, base: BASE } },
+    ]) {
+      const f = factsOf({ delivery })
+      expect(f['实际合入'].value).toContain('合入结果待核实')
+      expect(f['实际合入'].value).not.toContain('尚未合入')
+      expect(f['平台回执'].value).toBe('合入步骤待核实（merge；无法确认合入请求是否已发出）')
+      expect(f['平台回执'].value).not.toContain('平台写入')
+      expect(f['平台回执'].value).not.toContain('回执')
+      expect(f['平台回执'].tone).toBe('warn')
+    }
+  })
+
+  it('reads a recorded merge before a leftover merge pending marker', () => {
+    const f = factsOf({
+      delivery: { hold: 'needs_input', pending: 'merge', pr: pr({ merged: true }) },
+    })
+    expect(f['实际合入'].value).toBe('已合入（平台记录）')
+    expect(f['实际合入'].tone).toBe('ok')
+    expect(f['平台回执'].value).toBe('平台已合入；残留待办标记「merge」')
+    expect(f['平台回执'].value).not.toContain('待核实')
+    expect(f['平台回执'].value).not.toContain('无法确认')
+    expect(f['平台回执'].tone).toBe('info')
   })
 
   it('never reads a vanished queue as merged when the platform fact is unrecorded', () => {
@@ -199,10 +230,12 @@ describe('deliveryFacts (#846 issue-detail delivery status)', () => {
     expect(unknown['实际合入'].tone).toBe('info')
   })
 
-  it('reads platform-write pending steps as a receipt pending verification', () => {
-    for (const step of ['publish', 'review', 'merge', 'close']) {
+  it('keeps platform-step pending markers as pending verification without claiming a write was issued', () => {
+    for (const step of ['publish', 'review', 'close']) {
       const f = factsOf({ delivery: { pending: step } })
-      expect(f['平台回执'].value).toBe(`待核实：平台写入「${step}」结果待确认`)
+      expect(f['平台回执'].value).toBe(`待核实：步骤「${step}」（无法确认请求是否已发出）`)
+      expect(f['平台回执'].value).not.toContain('平台写入')
+      expect(f['平台回执'].value).not.toContain('回执')
       expect(f['平台回执'].tone).toBe('warn')
     }
   })
@@ -216,8 +249,9 @@ describe('deliveryFacts (#846 issue-detail delivery status)', () => {
     }
     // Closing the issue is still genuinely pending after the merge.
     const close = factsOf({ delivery: { pending: 'close', pr: pr({ merged: true }) } })
-    expect(close['平台回执'].value).toContain('待核实')
-    expect(close['平台回执'].value).toContain('close')
+    expect(close['平台回执'].value).toBe('待核实：步骤「close」（无法确认请求是否已发出）')
+    expect(close['平台回执'].value).not.toContain('平台写入')
+    expect(close['平台回执'].value).not.toContain('回执')
     expect(close['平台回执'].tone).toBe('warn')
   })
 
