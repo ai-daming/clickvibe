@@ -240,6 +240,34 @@ func TestClaudeCommandSingleShotTopLevelErrorMessage(t *testing.T) {
 	wantQuotaWindow(t, err, "1308")
 }
 
+// runSessionExplicitStreamJSON drives the real session entry (toolSession.run)
+// the way production does: an explicit --output-format stream-json argv, a
+// live launch journal, and a successful exit. The raw multi-line stdout must
+// come back verbatim: the launch capture may tap the writer chain but never
+// replace the explicit tee (F6).
+func TestClaudeSessionExplicitStreamJSONKeepsRawStdoutWithJournal(t *testing.T) {
+	lines := []string{
+		`{"type":"system","subtype":"init","session_id":"s-1"}`,
+		`{"type":"assistant","message":{"content":[{"type":"text","text":"line one"}]}}`,
+		`{"type":"result","is_error":false,"result":"review done"}`,
+	}
+	bin := fakeClaudeCLI(t, lines, "", 0)
+	tm, _, _ := journalTeam(t)
+	tm.launch = newDurableJournal(tm)
+	m := tm.members["api"]
+	m.wt = t.TempDir()
+	m.argv = zhipuArgv("--output-format", "stream-json", "--verbose")
+	m.argv[0] = bin
+	want := strings.Join(lines, "\n") + "\n"
+	_, out, err := newSession(t.Context(), tm, m, false).run(m.argv, m.wt, "", launchSwitch{})
+	if err != nil {
+		t.Fatalf("successful explicit stream-json run failed: %v", err)
+	}
+	if out != want {
+		t.Fatalf("stdout = %q, want the raw multi-line stream verbatim:\n%s", out, want)
+	}
+}
+
 func TestClaudeCommandSingleShotExplicitStreamJSON(t *testing.T) {
 	bin := fakeClaudeCLI(t, []string{
 		`{"type":"system","subtype":"init"}`,

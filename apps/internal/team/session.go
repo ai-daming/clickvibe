@@ -91,8 +91,10 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	span := s.team.startLaunch(s.me, argv, s.attempt, input, state, sw)
 	s.launch = span
 	if span != nil && span.capture != nil && streamClaude && dpx == nil {
-		// The extractor still sees its bytes; the capture taps them first.
-		stdoutW = &tappedLaunchWriter{w: extractor, cap: span.capture, stream: "stdout"}
+		// The launch capture taps the already-chosen writer (the explicit
+		// stream-json tee or the implicit extractor) so its bytes still flow
+		// through it; the tap must never replace the tee or the extractor.
+		stdoutW = &tappedLaunchWriter{w: stdoutW, cap: span.capture, stream: "stdout"}
 	}
 	keepState := false
 	if state != "" {
