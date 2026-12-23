@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { ApiError, apiGet } from '../../api/client'
-import type { ReplayApproval, ReplayDelivery } from '../replay/contracts'
+import type { ReplayApproval, ReplayReport } from '../replay/contracts'
 import { parseTimelinePage, type ReplayLogEvent, type TimelinePage } from '../replay/logEvents'
 import { parseReplayReport } from '../replay/parse'
 import type { RuntimeViewProps } from './contracts'
@@ -101,7 +101,7 @@ function ApprovalAction({ event, onOpenIssue, onLocate }: SourceActions & { even
       const raw = await apiGet<unknown>(path)
       const report = parseReplayReport(raw, target.project, target.issue)
       if (!report) throw new Error('invalid collaboration report')
-      const receipt = matchingApproval(event, report.delivery)
+      const receipt = matchingApproval(event, report)
       if (!receipt && report.notes.length) throw new Error('incomplete collaboration report')
       setRead({ state: 'loaded', value: receipt })
     } catch (error) {
@@ -171,11 +171,12 @@ function ApprovalAction({ event, onOpenIssue, onLocate }: SourceActions & { even
 }
 
 // The action log can be written before the approval is persisted. Only a
-// matching credential in the exact issue's delivery report confirms it.
-function matchingApproval(event: ReplayLogEvent, delivery?: ReplayDelivery): ReplayApproval | undefined {
+// matching credential in the exact issue's collaboration report confirms it.
+// A queue recheck can carry the original credential after delivery is cleared.
+function matchingApproval(event: ReplayLogEvent, { delivery, lane }: ReplayReport): ReplayApproval | undefined {
   const audit = event.audit
   if (!event.candidate || !audit?.source || !(audit.request_id || audit.message_id)) return undefined
-  return [delivery?.approval, ...(delivery?.approvals ?? [])].find(receipt =>
+  return [delivery?.approval, ...(delivery?.approvals ?? []), lane?.approval].find(receipt =>
     receipt && receipt.head === event.candidate
     && receipt.source === audit.source
     && (!audit.actor || receipt.actor === audit.actor)
