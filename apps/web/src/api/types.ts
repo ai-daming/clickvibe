@@ -36,6 +36,18 @@ export interface ProgressSummary {
   active_at?: string
   issue_url?: string
   pr_url?: string
+  members?: MemberProgress[]
+}
+
+export interface MemberProgress {
+  role: string
+  id: string
+  // queued, running, idle, stopped
+  state: string
+  // Whitelisted current activity label; absent when none applies.
+  activity?: string
+  // Seconds this member has spent in the current round; omitted when 0.
+  elapsed_seconds?: number
 }
 
 export interface Item {
@@ -46,12 +58,8 @@ export interface Item {
   detail?: string
   // Structured automatic-wait fields: wait_kind distinguishes CI checks from
   // external retries; wait_next is the RFC3339 next moment rendered locally.
-  // wait_kind "dependency" (reserved) names a wait on open upstream
-  // dependencies: a dependency wait and an admission/label block both arrive
-  // as status "blocked" with the other fields unset, and blocked_by lists
-  // every known dependency regardless of the block cause, so this value —
-  // once servers emit it — is the only reliable "waiting on dependencies"
-  // signal. Legacy servers never emit it; treat its absence as unknown.
+  // Only automatic waits carry wait_kind: a dependency wait leaves it unset
+  // and signals through waiting_for instead.
   wait_kind?: string
   wait_next?: string
   // Accumulated actually-executing seconds across all runs (running and
@@ -63,6 +71,17 @@ export interface Item {
   // is no running clock — fall back to run_seconds alone, never extrapolate
   // without it.
   run_started_at?: string
+  // Dependency references the item is actually waiting on right now, same
+  // format as blocked_by. Present only on a dependency wait: an admission
+  // or label block, a CI wait or a retry leaves it unset even when
+  // blocked_by lists open items. Optional: legacy servers omit it and it
+  // reads as not waiting on dependencies.
+  waiting_for?: string[]
+  // Dependency references known for the item (native open blockers plus
+  // declared dependencies), same normalization — listed regardless of the
+  // block cause; see waiting_for for what it is actually waiting on.
+  // Optional: legacy servers omit it and it reads as no known dependencies.
+  blocked_by?: string[]
   pr: PR
   proposal?: Proposal
   progress?: ProgressSummary

@@ -377,7 +377,12 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 			unlock()
 			return p.Job{}, nil
 		}
-		s.setWait(pr.Name, i.ID, Safe(err))
+		var blocked *blockedErr
+		refs := []string(nil)
+		if errors.As(err, &blocked) {
+			refs = blocked.refs
+		}
+		s.setBlockedWait(pr, i.ID, Safe(err), refs)
 		if d.Wait != nil {
 			d.Wait = nil
 			if e := d.save(ctx, pr, i.ID); e != nil {

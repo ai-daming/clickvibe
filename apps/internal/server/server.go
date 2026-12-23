@@ -86,7 +86,7 @@ type Server struct {
 	cursor    int
 	laneTurn  bool // the last handed-out job was a queue verification
 	waitsMu   sync.Mutex
-	waits     map[string]string // most recent admission failure, display only
+	waits     map[string]waitNote // most recent admission failure, display only
 	leases    sync.Mutex
 	active    map[string]*lease
 	archive   sync.Mutex
@@ -172,7 +172,7 @@ type Server struct {
 }
 
 func New(root string, projects []p.Project, hosts map[string]p.Host, board bool) (*Server, error) {
-	s := &Server{waits: map[string]string{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}, runners: map[string]runnerRecord{}, subs: map[[2]string][]*eventStream{}}
+	s := &Server{waits: map[string]waitNote{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}, runners: map[string]runnerRecord{}, subs: map[[2]string][]*eventStream{}}
 	// #644: register for the on-demand segment retrieval hook so readers
 	// can fetch an offloaded copy by original identity.
 	tierServers.Store(filepath.Clean(root), s)
@@ -304,15 +304,43 @@ func (s *Server) owner(name, id string) string {
 	return key
 }
 
+// waitNote is the display-only note a failed claim admission left behind:
+// the redacted one-line reason and, when the failure was a real dependency
+// wait, the raw references the item is actually waiting on (normalized to
+// the blocked_by format once, at write time).
+type waitNote struct {
+	text       string
+	waitingFor []string
+}
+
 func (s *Server) wait(name, id string) string {
 	s.waitsMu.Lock()
 	defer s.waitsMu.Unlock()
-	return s.waits[hash(name, id)]
+	return s.waits[hash(name, id)].text
+}
+
+// waitingFor returns the normalized dependency references the item is
+// actually waiting on, carried by the same failed-claim note as wait.
+func (s *Server) waitingFor(name, id string) []string {
+	s.waitsMu.Lock()
+	defer s.waitsMu.Unlock()
+	return s.waits[hash(name, id)].waitingFor
 }
 
 func (s *Server) setWait(name, id, text string) {
 	s.waitsMu.Lock()
-	s.waits[hash(name, id)] = text
+	s.waits[hash(name, id)] = waitNote{text: text}
+	s.waitsMu.Unlock()
+}
+
+// setBlockedWait records a failed claim admission. When the failure was
+// wrapped errBlocked, refs are its real waited-on dependency references;
+// any other failure passes nil so an admission or label block never reads
+// as a dependency wait.
+func (s *Server) setBlockedWait(pr p.Project, id, text string, refs []string) {
+	normalized := s.normRefs(pr, refs, id)
+	s.waitsMu.Lock()
+	s.waits[hash(pr.Name, id)] = waitNote{text: text, waitingFor: normalized}
 	s.waitsMu.Unlock()
 }
 
@@ -535,6 +563,12 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 	case wait != "":
 		x.Status = "blocked"
 		x.Detail = wait
+		// A dependency note only describes current waiting while the issue
+		// still admits claims: once an exclusion or required-label rule
+		// intercepts it, the block is an ordinary interception, not a wait.
+		if admits(s.projects[n], i) {
+			x.WaitingFor = s.waitingFor(n, i.ID)
+		}
 	case !admits(s.projects[n], i):
 		x.Status = "blocked"
 	default:
