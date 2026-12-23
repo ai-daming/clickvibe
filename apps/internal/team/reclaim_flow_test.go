@@ -601,6 +601,13 @@ func TestReclaimFlowContinuedHandback(t *testing.T) {
 				t.Fatalf("reclaimed snapshot changed the capacity or the original source: %+v", fetched)
 			}
 			nextSink := &progressSink{memSink: &memSink{repo: nextRepo, issue: &nextJob.Issue}, loadVersion: version, loadMeta: fetched}
+			var advancedTarget string
+			if mode == "full draft with adoption evidence" {
+				// Advance the target after the claim so review must save a
+				// successor snapshot of the recovered candidate.
+				advancedTarget = commitFiles(t, nextRepo, base, "advance target", map[string]string{"target.txt": "advanced\n"})
+				nextSink.readBase = func() (string, error) { return advancedTarget, nil }
+			}
 			nextTurns := []string{reclaimQuery(workerSourceSelector(original.Source())), reclaimReview, move}
 			if mode == "withdraw successor" {
 				nextTurns = []string{nextTurns[0], fmt.Sprintf(`{"name":"cv_stop","arguments":{"to":%q,"summary":"withdraw the continuation"}}`, workerSourceSelector(nextSource)), reclaimNoChanges}
@@ -648,8 +655,20 @@ func TestReclaimFlowContinuedHandback(t *testing.T) {
 				t.Fatalf("delivery missed original contribution evidence: %+v, %v; notes: %+v", res, err, eventsOfKind(t, nextSink.memSink, "note"))
 			}
 			if mode == "full draft with adoption evidence" {
-				if res.Head != saved.Candidate || strings.Count(res.Evidence, "recovered contribution "+workerSourceSelector(original.Source())) != 1 {
-					t.Fatalf("delivery changed the candidate or duplicated the original contribution: %+v", res)
+				if strings.Count(res.Evidence, "recovered contribution "+workerSourceSelector(original.Source())) != 1 {
+					t.Fatalf("delivery duplicated the original contribution: %+v", res)
+				}
+				reclaimAssertTree(t, nextRepo, res.Head, map[string]string{"draft.txt": "original", "fixed.txt": "fixed", "target.txt": "advanced"})
+				nextSaves := nextSink.savesSnapshot()
+				if len(nextSaves) == 0 {
+					t.Fatal("no successor snapshot after refreshing the target")
+				}
+				nextSaved := nextSaves[len(nextSaves)-1].meta
+				if err := p.ProgressCommitMetaValid(nextSaved); err != nil {
+					t.Fatalf("successor snapshot is invalid: %v", err)
+				}
+				if nextSaved.Candidate != res.Head || nextSaved.Base != advancedTarget || !slices.Equal(nextSaved.Workers, fetched.Workers) {
+					t.Fatalf("successor snapshot changed original Worker facts or lost the refreshed candidate: %+v", nextSaved)
 				}
 			}
 			if adopted && len(adoptions) != 0 || !adopted && (len(adoptions) != 1 || !slices.Contains(adoptions[0].Commits, last.Commits[0])) {
