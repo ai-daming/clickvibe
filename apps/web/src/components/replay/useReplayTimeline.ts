@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, apiGet } from '../../api/client'
 import type { LogCoverageView } from '../../api/types'
-import { parseTimelinePage, type ReplayLogEvent, type ReplayLogGap } from './logEvents'
+import { eventTimeMs, parseTimelinePage, type ReplayLogEvent, type ReplayLogGap } from './logEvents'
 import { TIMELINE_PAGE_SIZE, mergeOlderEvents, summarizeTimeline, type TimelineRange } from './timeline'
 
 // On-demand timeline loader for one project+issue scope. Nothing here runs
@@ -78,129 +78,162 @@ function gapKey(gap: ReplayLogGap): string {
   return `${gap.scope}\u0000${gap.from ?? ''}\u0000${gap.to ?? ''}\u0000${gap.reason}`
 }
 
-export function useReplayTimeline(project: string, issue: string) {
-  const [state, setState] = useState<TimelineState>(IDLE)
-  const gen = useRef(0)
-  const scope = useRef(`${project}\u0000${issue}`)
+interface TimelineScope {
+  key: string
+  state: TimelineState
+  request?: symbol
+  firstCursor?: string
+  firstPageDropped: number
+}
 
-  // Scope change invalidates any in-flight page and clears the old scope's
-  // timeline so another issue's rows can never render here.
+// A refresh can expose records between already loaded rows. Merge by ID
+// first, then restore chronological order across the two snapshots.
+function orderEvents(events: ReplayLogEvent[]): ReplayLogEvent[] {
+  return events
+    .map((event) => ({ event, time: eventTimeMs(event) ?? -Infinity }))
+    .sort((a, b) => a.time - b.time)
+    .map(({ event }) => event)
+}
+
+function combineCompleteness(previous?: boolean, next?: boolean): boolean | undefined {
+  if (previous === false || next === false) return false
+  if (previous === undefined || next === undefined) return undefined
+  return true
+}
+
+export function useReplayTimeline(project: string, issue: string) {
+  const key = `${project}\u0000${issue}`
+  const [rendered, setRendered] = useState({ key, state: IDLE })
+  const state = rendered.key === key ? rendered.state : IDLE
+  const scope = useRef<TimelineScope | null>(null)
+
   useEffect(() => {
-    scope.current = `${project}\u0000${issue}`
-    gen.current++
-    setState(IDLE)
+    scope.current = { key, state: IDLE, firstPageDropped: 0 }
+    setRendered({ key, state: IDLE })
     return () => {
-      gen.current++
+      scope.current = null
     }
-  }, [project, issue])
+  }, [key])
+
+  // The active scope holds the latest cursor and request even before React
+  // renders the update, so repeated clicks cannot start the same page twice.
+  const publish = useCallback((target: TimelineScope, next: TimelineState) => {
+    target.state = next
+    setRendered({ key: target.key, state: next })
+  }, [])
 
   const load = useCallback(
     async (cursor?: string) => {
-      const mine = ++gen.current
-      const myScope = `${project}\u0000${issue}`
-      if (!cursor) {
-        setState({ ...IDLE, status: 'loading' })
-      } else {
-        setState((s) => ({ ...s, olderLoading: true, olderError: null, notice: null }))
+      const active = scope.current
+      if (active?.key !== key || active.request || (cursor && cursor !== active.state.nextCursor)) return
+
+      const request = Symbol()
+      active.request = request
+      const isCurrent = () => scope.current === active && active.request === request
+      const previous = active.state
+      const refreshing = !cursor && previous.status === 'ready'
+
+      if (cursor) {
+        publish(active, { ...previous, olderLoading: true, olderError: null, notice: null })
+      } else if (!refreshing) {
+        publish(active, { ...IDLE, status: 'loading' })
       }
+
       try {
-        let page
+        let raw
         try {
-          const raw = await apiGet<unknown>(pagePath(project, issue, cursor))
-          if (mine !== gen.current || myScope !== scope.current) return
-          page = parseTimelinePage(raw)
+          raw = await apiGet<unknown>(pagePath(project, issue, cursor))
         } catch (err) {
-          if (mine !== gen.current || myScope !== scope.current) return
-          // An older deployment without the log index answers 501 (and an
-          // unknown route 404): fall back to the legacy full read, which
-          // carries no completeness metadata and is therefore marked as
-          // legacy (unknown coverage) instead of complete.
-          if (!cursor && err instanceof ApiError && (err.status === 501 || err.status === 404)) {
-            const raw = await apiGet<unknown>(legacyPath(project, issue))
-            if (mine !== gen.current || myScope !== scope.current) return
-            page = parseTimelinePage(raw)
-          } else {
-            throw err
-          }
+          if (!isCurrent()) return
+          // Older deployments without the index use an unpaged read with
+          // unknown coverage.
+          if (cursor || !(err instanceof ApiError) || (err.status !== 501 && err.status !== 404)) throw err
+          raw = await apiGet<unknown>(legacyPath(project, issue))
         }
-        if (mine !== gen.current || myScope !== scope.current) return
+        if (!isCurrent()) return
+
+        const page = parseTimelinePage(raw)
+        const events = page.events.filter((ev) =>
+          (!ev.project || ev.project === project) && (!ev.issue || ev.issue === issue),
+        )
+        const dropped = page.dropped + page.events.length - events.length
         if (cursor) {
-          // Coverage stays the first page's snapshot: it describes the
-          // index the whole read ran against, not one page. Completeness
-          // and the gap list accumulate across every page so an early
-          // gap is never overwritten by a later clean page; legacy pages
-          // (no completeness flag) keep the whole read marked unknown.
-          setState((s) => ({
-            ...s,
-            events: mergeOlderEvents(s.events, page.events),
+          publish(active, {
+            ...previous,
+            events: orderEvents(mergeOlderEvents(previous.events, events)),
             nextCursor: page.nextCursor,
-            coverage: s.coverage ?? page.coverage,
-            complete:
-              s.complete === undefined
-                ? page.complete
-                : page.complete === undefined
-                  ? undefined
-                  : s.complete && page.complete,
-            incomplete: mergeGaps(s.incomplete, page.incomplete),
-            legacy: s.legacy || page.legacy,
-            dropped: s.dropped + page.dropped,
+            coverage: previous.coverage ?? page.coverage,
+            complete: combineCompleteness(previous.complete, page.complete),
+            incomplete: mergeGaps(previous.incomplete, page.incomplete),
+            legacy: previous.legacy || page.legacy,
+            dropped: previous.dropped + dropped,
+            notice: null,
             olderLoading: false,
             olderError: null,
-          }))
-        } else {
-          setState({
-            ...IDLE,
-            status: 'ready',
-            events: page.events,
-            nextCursor: page.nextCursor,
-            coverage: page.coverage,
-            complete: page.complete,
-            incomplete: page.incomplete,
-            legacy: page.legacy,
-            dropped: page.dropped,
           })
+          return
         }
+
+        // An identical first cursor pins the same snapshot and boundary.
+        // Keep its verified older pages and resume where pagination stopped.
+        const sameFirstCursor = page.nextCursor !== undefined && page.nextCursor === active.firstCursor
+        const keepProgress = sameFirstCursor && previous.nextCursor !== active.firstCursor
+        publish(active, {
+          ...IDLE,
+          status: 'ready',
+          events: refreshing ? orderEvents(mergeOlderEvents(events, previous.events)) : events,
+          nextCursor: keepProgress ? previous.nextCursor : page.nextCursor,
+          coverage: page.coverage,
+          complete: keepProgress ? combineCompleteness(previous.complete, page.complete) : page.complete,
+          incomplete: keepProgress ? mergeGaps(previous.incomplete, page.incomplete) : page.incomplete,
+          legacy: page.legacy || (keepProgress && previous.legacy),
+          dropped: dropped + (keepProgress ? previous.dropped - active.firstPageDropped : 0),
+          olderError: sameFirstCursor ? previous.olderError : null,
+        })
+        active.firstCursor = page.nextCursor
+        active.firstPageDropped = dropped
       } catch (err) {
-        if (mine !== gen.current || myScope !== scope.current) return
+        if (!isCurrent()) return
         const message = errorText(err)
         if (cursor) {
-          // Keep the already loaded rows; the older range stays unloaded
-          // and explicitly not complete.
-          setState((s) => ({
-            ...s,
-            olderLoading: false,
-            olderError: message,
-          }))
+          publish(active, { ...active.state, olderLoading: false, olderError: message })
+        } else if (refreshing) {
+          publish(active, { ...previous, notice: `刷新日志时间线失败：${message}。已保留之前加载的记录。` })
         } else {
-          setState({ ...IDLE, status: 'error', error: message })
+          publish(active, { ...IDLE, status: 'error', error: message })
         }
+      } finally {
+        if (isCurrent()) active.request = undefined
       }
     },
-    [project, issue],
+    [issue, key, project, publish],
   )
 
   const cancel = useCallback(() => {
-    gen.current++
-    setState((s) => {
-      if (s.status === 'loading') {
-        return { ...IDLE, status: 'cancelled', notice: '已取消加载日志时间线；本次结果未展示，完整性未知。' }
-      }
-      if (s.olderLoading) {
-        return {
-          ...s,
-          olderLoading: false,
-          olderError: null,
-          notice: '已取消加载更早记录；当前只显示已加载部分，完整性未知。',
-        }
-      }
-      return s
-    })
-  }, [])
+    const active = scope.current
+    if (active?.key !== key || !active.request) return
+
+    active.request = undefined
+    const current = active.state
+    if (current.status === 'loading') {
+      publish(active, { ...IDLE, status: 'cancelled', notice: '已取消加载日志时间线；本次结果未展示，完整性未知。' })
+    } else if (current.olderLoading) {
+      publish(active, {
+        ...current,
+        olderLoading: false,
+        olderError: null,
+        notice: '已取消加载更早记录；当前只显示已加载部分，完整性未知。',
+      })
+    } else {
+      publish(active, { ...current, notice: '已取消刷新日志时间线。已保留之前加载的记录。' })
+    }
+  }, [key, publish])
 
   const refresh = useCallback(() => load(), [load])
   const loadOlder = useCallback(() => {
-    if (state.nextCursor) void load(state.nextCursor)
-  }, [load, state.nextCursor])
+    const active = scope.current
+    if (active?.key === key && active.state.nextCursor) void load(active.state.nextCursor)
+  }, [key, load])
 
   const range: TimelineRange | null = useMemo(() => {
     if (state.status !== 'ready') return null
@@ -210,7 +243,7 @@ export function useReplayTimeline(project: string, issue: string) {
       hasMore: Boolean(state.nextCursor),
       dropped: state.dropped,
     })
-  }, [state.status, state.events, state.complete, state.legacy, state.nextCursor, state.olderLoading])
+  }, [state.status, state.events, state.complete, state.legacy, state.nextCursor, state.dropped])
 
   return { state, range, load, refresh, loadOlder, cancel }
 }
