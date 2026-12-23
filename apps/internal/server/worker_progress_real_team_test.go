@@ -32,9 +32,7 @@ import (
 // minimal Team model scripts.
 func TestWorkerProgressUnfinishedCommitRealServerClaim(t *testing.T) {
 	s, _, pr, _ := setup(t, false)
-	cache := t.TempDir()
-	t.Setenv("GOCACHE", cache)
-	bin := filepath.Join(cache, "bin")
+	bin := progressTeamModelBin(t)
 	httpd := httptest.NewServer(acc639Handler(t, s))
 	defer httpd.Close()
 	ctx := t.Context()
@@ -134,7 +132,7 @@ fi
 	for {
 		select {
 		case <-doneA:
-			t.Fatalf("first Runner ended before its unfinished Worker progress was accepted: %v", <-errChA)
+			t.Fatalf("first Runner ended before its unfinished Worker progress was accepted: %v", stopA())
 		default:
 		}
 		version, readErr := readProgressRef(ctx, pr.Path, progressRef)
@@ -294,6 +292,14 @@ sleep 300
 	if len(lines) != 2 || lines[0] != workerAProgress.Head || lines[1] != sliceBody {
 		t.Fatalf("second Runner worker checkout saw head/content %q, want %q/%q", string(verified), workerAProgress.Head, sliceBody)
 	}
+}
+
+func progressTeamModelBin(t *testing.T) string {
+	t.Helper()
+	cache := t.TempDir()
+	t.Setenv("GOCACHE", cache)
+	useTeamSandboxStandin(t)
+	return filepath.Join(cache, "bin")
 }
 
 func writeProgressTeamModel(t *testing.T, dir, name, body string) string {
