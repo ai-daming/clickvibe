@@ -1,10 +1,50 @@
 package protocol
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
 )
+
+func TestResultHasCheckpoint(t *testing.T) {
+	for _, status := range []string{"failed", "wait", "needs_input", "ready", "no_changes", "", "unknown"} {
+		result := Result{Status: status, Head: "integrated", CheckpointBase: "base"}
+		want := status == "failed" || status == "wait" || status == "needs_input"
+		if got := result.HasCheckpoint(); got != want {
+			t.Errorf("HasCheckpoint for %q = %v, want %v", status, got, want)
+		}
+	}
+	if (Result{Status: "failed", CheckpointBase: "base"}).HasCheckpoint() {
+		t.Fatal("accepted a checkpoint without a head")
+	}
+}
+
+func TestResultCheckpointJSONCompatibility(t *testing.T) {
+	var result Result
+	if err := json.Unmarshal([]byte(`{"status":"failed","head":"integrated"}`), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Head != "integrated" || result.HasCheckpoint() {
+		t.Fatalf("unexpected legacy result: %+v", result)
+	}
+
+	for _, base := range []string{"", "base"} {
+		result.CheckpointBase = base
+		data, err := json.Marshal(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(data, &fields); err != nil {
+			t.Fatal(err)
+		}
+		raw, present := fields["checkpoint_base"]
+		if base == "" && present || base != "" && string(raw) != `"base"` {
+			t.Fatalf("unexpected checkpoint_base for %q: %s", base, data)
+		}
+	}
+}
 
 func TestValidID(t *testing.T) {
 	for _, id := range []string{"designer", "ui-1", "a.b_c-d", "A9_"} {
