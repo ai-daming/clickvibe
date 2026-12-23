@@ -28,6 +28,7 @@ type storageHistoryState struct {
 	reclaimWrites map[string]storageFailureView
 	trendWrite    *storageFailureView
 	process       *storageFailureView
+	processUpdate *storageProcessUpdate
 	disk          []storageFailureView
 }
 
@@ -75,11 +76,15 @@ func (s *Server) saveStorageEvent(e storageHistoryEvent) error {
 // Only successfully written events appear in history. A failed write keeps
 // the exact event for replay and appears as a live failure in the meantime.
 func (s *Server) recordStorageEvent(key string, e storageHistoryEvent) bool {
-	e.At = e.At.UTC()
-	e.ID = hash(key, e.Kind, e.Outcome, e.Scope.Source, e.Scope.Project, e.Scope.Issue)
 	s.storageHistoryMu.Lock()
 	defer s.storageHistoryMu.Unlock()
-	return s.recordStorageEventLocked(e)
+	return s.recordStorageEventLocked(identifyStorageEvent(key, e))
+}
+
+func identifyStorageEvent(key string, e storageHistoryEvent) storageHistoryEvent {
+	e.At = e.At.UTC()
+	e.ID = hash(key, e.Kind, e.Outcome, e.Scope.Source, e.Scope.Project, e.Scope.Issue)
+	return e
 }
 
 func (s *Server) recordStorageEventLocked(e storageHistoryEvent) bool {
@@ -115,6 +120,9 @@ func (s *Server) retryStorageHistory() {
 	defer s.storageHistoryMu.Unlock()
 	for _, e := range s.storageHistoryState.pending {
 		s.recordStorageEventLocked(e)
+	}
+	if s.storageHistoryState.process != nil {
+		s.saveStorageProcessLocked(s.storageHistoryState.processUpdate)
 	}
 }
 
