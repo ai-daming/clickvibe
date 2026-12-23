@@ -227,7 +227,7 @@ func (j *durableJournal) SpoolSource(id LaunchIdent, argv []string, stateDir str
 // installed stay where they are, unread and uncopied. The returned error
 // is bounded and redacted — the caller records it on the launch and
 // moves on.
-func (j *durableJournal) SpoolNative(id LaunchIdent, argv []string, stateDir string, rawStdout []byte) error {
+func (j *durableJournal) SpoolNative(id LaunchIdent, argv []string, stateDir string, rawStdout []byte, sw ...launchSwitch) error {
 	if stateDir == "" {
 		return nil
 	}
@@ -238,7 +238,18 @@ func (j *durableJournal) SpoolNative(id LaunchIdent, argv []string, stateDir str
 	if err := j.SpoolBegin(id); err != nil {
 		return err
 	}
-	_, err := spoolNativeCapture(dir, planNativeCapture(argv, stateDir), rawStdout)
+	plan := planNativeCapture(argv, stateDir)
+	// The attempt number is the launch identity's own field; the switch
+	// facts travel from the round loop when this launch is a fallback. The
+	// whole launch identity also binds usage.json to this launch alone.
+	plan.Launch = id
+	plan.Attempt = id.Attempt
+	if len(sw) > 0 {
+		plan.PreviousProvider = sw[0].PreviousProvider
+		plan.PreviousModel = sw[0].PreviousModel
+		plan.SwitchReason = sw[0].SwitchReason
+	}
+	_, err := spoolNativeCapture(dir, plan, rawStdout)
 	return err
 }
 

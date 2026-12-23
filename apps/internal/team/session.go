@@ -23,7 +23,7 @@ func (s *toolSession) handler() modeltools.Handler {
 	return h
 }
 
-func (s *toolSession) run(argv []string, dir, input string) (operation, string, error) {
+func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (operation, string, error) {
 	if len(argv) == 0 {
 		argv = s.me.argv
 	}
@@ -81,7 +81,7 @@ func (s *toolSession) run(argv []string, dir, input string) (operation, string, 
 	// session files are spooled before the private CLI directory below is
 	// removed. Without an attached journal the span stays nil and the run
 	// behaves exactly as before.
-	span := s.team.startLaunch(s.me, argv, s.attempt, input, state)
+	span := s.team.startLaunch(s.me, argv, s.attempt, input, state, sw)
 	s.launch = span
 	if span != nil && span.capture != nil && streamClaude && dpx == nil {
 		// The extractor still sees its bytes; the capture taps them first.
@@ -146,7 +146,7 @@ func (s *toolSession) run(argv []string, dir, input string) (operation, string, 
 			if s.team.sink != nil {
 				_ = s.team.logf(s.ctx, s.me.id, s.me.role, "note", "", "Codex App Server unavailable before turn/start, using exec: "+cause)
 			}
-			span = s.team.startLaunch(s.me, argv, s.attempt, input, state)
+			span = s.team.startLaunch(s.me, argv, s.attempt, input, state, sw)
 			s.launch = span
 		}
 		return runIsolatedModelWithStdout(s.ctx, args, argv, dir, input, env, ep.Env, stdoutW, spanCapture(span), notify, func() {

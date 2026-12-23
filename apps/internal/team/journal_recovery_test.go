@@ -172,8 +172,8 @@ type harvestFailRecorder struct {
 	fail error
 }
 
-func (r *harvestFailRecorder) SpoolNative(id LaunchIdent, argv []string, stateDir string, rawStdout []byte) error {
-	if err := r.launchRecorder.SpoolNative(id, argv, stateDir, rawStdout); err != nil {
+func (r *harvestFailRecorder) SpoolNative(id LaunchIdent, argv []string, stateDir string, rawStdout []byte, sw ...launchSwitch) error {
+	if err := r.launchRecorder.SpoolNative(id, argv, stateDir, rawStdout, sw...); err != nil {
 		return err
 	}
 	return r.fail

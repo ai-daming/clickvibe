@@ -21,6 +21,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/usage"
 )
 
 // salvageCLIState moves any allowlisted native session bytes still present in
@@ -93,14 +94,26 @@ func salvageCLIState(dir string, env *spoolEnvelope) (bool, error) {
 				localFiles = append(localFiles, archivedNative{Entry: en, LocalPath: local, OriginalRel: strings.TrimPrefix(en.Rel, "native/")})
 			}
 		}
-		session, model, usage := extractNativeFacts(cli, localFiles)
+		session, model, agg := extractNativeFacts(cli, localFiles)
 		if session != "" {
 			call.NativeSession = session
 		}
 		if model != "" {
 			call.Model = model
 		}
-		call.Usage = usage
+		call.Usage = agg
+		// Per-request usage facts (#645). When every archived native entry
+		// has local bytes the parse is complete, so facts are recomputed
+		// wholesale — replay and full rescan of the same originals yield
+		// the same stable keys and never duplicate. When some originals
+		// are only on the Server (compressed away locally) merge what this
+		// partial parse saw into the retained facts via usage.Merge.
+		callFacts := extractNativeUsageFacts(cli, localFiles)
+		if len(localFiles) == len(call.Native) {
+			call.Facts = callFacts
+		} else {
+			call.Facts, _ = usage.Merge(call.Facts, callFacts)
+		}
 		removable = append(removable, state)
 		changed = true
 	}

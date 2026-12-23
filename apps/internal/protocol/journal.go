@@ -1,5 +1,7 @@
 package protocol
 
+import "github.com/ai-daming/clickvibe/apps/internal/usage"
+
 // Per-launch journal: the durable, replay-safe record of one actual CLI
 // launch inside a Team run. The Team spools the launch's raw streams,
 // original prompt, final text and native session evidence into a
@@ -94,4 +96,53 @@ type JournalSummary struct {
 	Cause        string         `json:"cause,omitempty"`   // bounded, redacted end cause
 	Files        []JournalEntry `json:"files,omitempty"`
 	Gaps         []string       `json:"gaps,omitempty"` // explicitly recorded gaps, never guessed
+}
+
+// JournalUsageName is the per-launch usage record's spool relative name
+// (#645): one actual launch's per-request usage facts and bounded counts,
+// archived like any other journal original and cited by the launch's
+// JournalSummary Files entry. The Server reads it back by digest through
+// the same original store as every other journal file.
+const JournalUsageName = "usage.json"
+
+type JournalUsageCounts struct {
+	Requests int `json:"requests"`
+	Reported int `json:"reported,omitempty"`
+	TrueZero int `json:"true_zero,omitempty"`
+	// Missing counts requests whose usage was never reported. It is
+	// provable only when the launch knows how many requests it made.
+	Missing int `json:"missing,omitempty"`
+}
+
+// JournalUsageLaunch identifies the launch a usage.json belongs to. It
+// mirrors the dispatch identity the JournalSummary and deterministic
+// event IDs derive from, so two launches with identical facts — for
+// example two launches that observed no requests at all — still archive
+// distinct usage bytes instead of colliding on one content digest.
+type JournalUsageLaunch struct {
+	Session    string `json:"session,omitempty"`
+	Member     string `json:"member,omitempty"`
+	Delegation int    `json:"delegation,omitempty"`
+	Launch     int    `json:"launch,omitempty"`
+	Attempt    int    `json:"attempt,omitempty"`
+	Instance   string `json:"instance,omitempty"`
+}
+
+// JournalUsage is the content of one launch's usage.json: every per-request
+// usage.Fact the launch could anchor to its native evidence, plus the
+// bounded count of requests that ran without a verifiable usage record —
+// missing stays a count, never a fabricated zero. The structure mirrors
+// the Team writer's actual usage.json body (internal/team/usage_facts.go):
+// facts at the top level, the launch identity and the bounded counts under
+// counts. Re-archiving the same launch carries the same facts and identity,
+// so the Server-side usage.Merge by request key keeps resends and
+// retransmissions from double counting.
+type JournalUsage struct {
+	// Version is reserved for the journal envelope's versioning; the Team
+	// spool writer omits it, so an absent field (0) means the current
+	// structure. Readers must not require it.
+	Version int                 `json:"version,omitempty"`
+	Launch  *JournalUsageLaunch `json:"launch,omitempty"`
+	Facts   []usage.Fact        `json:"facts,omitempty"`
+	Counts  JournalUsageCounts  `json:"counts"`
 }

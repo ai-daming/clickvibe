@@ -197,6 +197,7 @@ func serve(file string) error {
 	go s.MaintainIssueArchives(ctx)
 	go s.MaintainAuditPreservation(ctx)
 	go s.MaintainCopyRetention(ctx)
+	go s.MaintainMonitorExport(ctx)
 	done := make(chan error, 2)
 	if cfg.Socket != nil {
 		go func() { done <- cfg.Socket.Listen(ctx, ui, socketSecret) }()

@@ -105,6 +105,17 @@ type nativeCapturePlan struct {
 	DisabledFlags []string
 	Persistence   bool
 	Notes         []string
+	// Switch facts (#645): set only when the launch is a fallback
+	// attempt; absent on a first attempt and on recovery rescans, where
+	// the cause of a previous round's failure is unknowable.
+	Attempt          int
+	PreviousProvider string
+	PreviousModel    string
+	SwitchReason     string
+	// Launch is the spool's own dispatch identity. It is archived inside
+	// usage.json so two launches with identical facts never share one
+	// content digest across the original store.
+	Launch LaunchIdent
 }
 
 // nativeCLIFor returns the supported CLI base name of argv[0], or "".

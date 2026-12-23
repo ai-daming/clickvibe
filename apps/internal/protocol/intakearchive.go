@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+
+	"github.com/ai-daming/clickvibe/apps/internal/usage"
 )
 
 // Private intake archive contract (#641) --------------------------------
@@ -141,6 +143,14 @@ type IntakeCall struct {
 	Outcome       string           `json:"outcome,omitempty"` // ok, error, timeout, ...
 	Cause         string           `json:"cause,omitempty"`   // bounded, redacted failure cause
 	Usage         IntakeUsage      `json:"usage"`
+	// Facts is the per-request usage accounting (#645), one usage.Fact per
+	// native provider request observed in the archived session evidence.
+	// Each fact cites the archived original (File, Line) it was read from
+	// and carries the usage JSON verbatim, so aggregates stay drillable and
+	// unknown, missing and true-zero reports stay distinct. Older records
+	// without facts stay valid: the aggregate Usage remains authoritative
+	// for compatibility and Facts are additive detail.
+	Facts []usage.Fact `json:"facts,omitempty"`
 	// DraftVersion and Issue tie the judgment to the draft version it
 	// produced and the Issue it led to (empty when none). They are
 	// provenance only: they never widen read access.

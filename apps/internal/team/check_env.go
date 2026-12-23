@@ -22,7 +22,9 @@ import (
 //
 // GIT_ variables are not filtered wholesale: ordinary build configuration
 // such as GIT_CONFIG_NOSYSTEM and GIT_TERMINAL_PROMPT is provably supported
-// by the checks and stays. Only the Git variables that hand git an
+// by the checks and stays, and GIT_EDITOR and GIT_PAGER name an editor or
+// pager program a git invocation may legitimately need — not credentials.
+// Only the Git variables that hand git an
 // authentication entry point or arbitrary credential-bearing config are
 // removed: GIT_ASKPASS, GIT_SSH, GIT_SSH_COMMAND (credential helpers and
 // remote-access commands), GIT_CONFIG_PARAMETERS and the
@@ -40,7 +42,7 @@ func checkCredentialEnv(key string) bool {
 	}
 	if strings.HasPrefix(key, "GIT_") {
 		switch key {
-		case "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT":
+		case "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "GIT_EDITOR", "GIT_PAGER":
 			return false
 		case "GIT_ASKPASS", "GIT_SSH", "GIT_SSH_COMMAND",
 			"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT":
