@@ -13,9 +13,11 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -24,6 +26,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -44,32 +47,6 @@ type acc639History struct {
 	root     string
 	fixtures map[string]*fixture
 	claims   map[string]string // project/issue -> claim
-}
-
-func acc639NewServer(t *testing.T) *acc639History {
-	t.Helper()
-	projects := []p.Project{
-		{Name: "demo", Kind: "local", Path: testRepo(t), Base: "main"},
-		{Name: "seg", Kind: "local", Path: testRepo(t), Base: "main"},
-		{Name: "other", Kind: "local", Path: testRepo(t), Base: "main"},
-	}
-	fixtures := map[string]*fixture{
-		"demo": {issues: []p.Issue{
-			{ID: acc639OldIssue, Title: "old issue", Body: "old goal"},
-		}, base: seed.base},
-		"seg": {issues: []p.Issue{
-			{ID: acc639SegIssue, Title: "segmented issue", Body: "segmented goal"},
-		}, base: seed.base},
-		"other": {issues: []p.Issue{
-			{ID: acc639Hidden, Title: "hidden issue", Body: "hidden goal"},
-		}, base: seed.base},
-	}
-	root := t.TempDir()
-	s, err := New(root, projects, map[string]p.Host{"demo": fixtures["demo"], "seg": fixtures["seg"], "other": fixtures["other"]}, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return &acc639History{s: s, root: root, fixtures: fixtures, claims: map[string]string{}}
 }
 
 func (h *acc639History) claimFor(t *testing.T, project, issue string) string {
@@ -145,29 +122,103 @@ func acc639Clocks() (t0, tSame, t1, t2, t3 time.Time) {
 		tSame.Add(2 * time.Second), tSame.Add(3 * time.Second)
 }
 
-func acc639Mixed(t *testing.T) *acc639History {
+// acc639Shared holds the once-per-process generated mixed-source history.
+// Every test copies the closed history into its own isolated directory and
+// reopens a real Server over the copy, so the expensive delivery, archive
+// sweep and segmentation run once instead of once per test.
+var acc639Shared struct {
+	once     sync.Once
+	built    bool
+	err      error
+	root     string            // the closed generation server root
+	now      time.Time         // the generation's final now override
+	claims   map[string]string // project/issue -> claim
+	fixtures map[string]*fixture
+	projects []p.Project
+}
+
+func acc639BuildShared(t *testing.T) {
 	t.Helper()
+	acc639Shared.once.Do(func() {
+		defer func() {
+			if !acc639Shared.built && acc639Shared.err == nil {
+				acc639Shared.err = errors.New("shared fixture generation aborted early")
+			}
+		}()
+		acc639Shared.err = acc639Generate(t)
+		acc639Shared.built = acc639Shared.err == nil
+	})
+	if acc639Shared.err != nil {
+		t.Fatalf("generate shared acc639 history: %v", acc639Shared.err)
+	}
+}
+
+// acc639Generate produces the full mixed-source history (deliveries, archive
+// sweep, late re-deliveries) exactly once, closes the server's cached index
+// handle so the on-disk state is a consistent snapshot, and records the
+// claim map and clock override the tests expect.
+func acc639Generate(t *testing.T) error {
 	// Shrink the segment roll bound so the fixture really creates several
 	// segment files; restore it before returning.
 	oldMax := segMaxOriginal
 	segMaxOriginal = 300 << 10
 	defer func() { segMaxOriginal = oldMax }()
 
-	h := acc639NewServer(t)
-	t0, tSame, t1, t2, t3 := acc639Clocks()
+	// Persistent materialization directories: the copied server roots point
+	// their projects at these repos for the whole test-binary lifetime.
+	root, err := os.MkdirTemp("", "acc639-history")
+	if err != nil {
+		return err
+	}
+	acc639Shared.root = filepath.Join(root, "server")
+	testRepo(t) // initialize the shared seed (git objects, log-index bytes)
+	fixtures := map[string]*fixture{
+		"demo": {issues: []p.Issue{
+			{ID: acc639OldIssue, Title: "old issue", Body: "old goal"},
+		}, base: seed.base},
+		"seg": {issues: []p.Issue{
+			{ID: acc639SegIssue, Title: "segmented issue", Body: "segmented goal"},
+		}, base: seed.base},
+		"other": {issues: []p.Issue{
+			{ID: acc639Hidden, Title: "hidden issue", Body: "hidden goal"},
+		}, base: seed.base},
+	}
+	for _, name := range []string{"demo", "seg", "other"} {
+		d := filepath.Join(root, "repos", name)
+		if err := os.CopyFS(d, seed.files); err != nil {
+			return err
+		}
+		acc639Shared.projects = append(acc639Shared.projects,
+			p.Project{Name: name, Kind: "local", Path: d, Base: "main"})
+	}
+	acc639Shared.fixtures = fixtures
 
+	gen := &acc639History{
+		root:     acc639Shared.root,
+		fixtures: fixtures,
+		claims:   map[string]string{},
+	}
+	projects := acc639Shared.projects
+	s, err := New(acc639Shared.root, projects,
+		map[string]p.Host{"demo": fixtures["demo"], "seg": fixtures["seg"], "other": fixtures["other"]}, true)
+	if err != nil {
+		return err
+	}
+	gen.s = s
+
+	t0, tSame, t1, t2, t3 := acc639Clocks()
 	commit1 := strings.Repeat("1", 40)
 	commit2 := strings.Repeat("2", 40)
 	commit3 := strings.Repeat("3", 40)
-	h.finishClaims(t, func(project, issue, claim string) {
+	gen.finishClaims(t, func(project, issue, claim string) {
 		switch project + "/" + issue {
 		case "demo/" + acc639OldIssue:
-			acc639Log(t, h.s, claim, p.Event{ID: "old-a", Time: t0.Format(time.RFC3339Nano), Kind: "command", Text: "old inline alpha",
+			acc639Log(t, gen.s, claim, p.Event{ID: "old-a", Time: t0.Format(time.RFC3339Nano), Kind: "command", Text: "old inline alpha",
 				Call: "call-old", Provider: "prov-old", Model: "model-old", Result: "ok",
 				PR: "org/repo#101", Candidate: commit1, Commits: []string{commit2}})
-			acc639Log(t, h.s, claim, p.Event{ID: "old-b", Time: tSame.Format(time.RFC3339Nano), Kind: "note", Text: "old inline same timestamp",
+			acc639Log(t, gen.s, claim, p.Event{ID: "old-b", Time: tSame.Format(time.RFC3339Nano), Kind: "note", Text: "old inline same timestamp",
 				Provider: "prov-old", Result: "failed"})
-			acc639Log(t, h.s, claim, p.Event{ID: "old-c", Time: t1.Format(time.RFC3339Nano), Kind: "done", Text: "old inline omega"})
+			acc639Log(t, gen.s, claim, p.Event{ID: "old-c", Time: t1.Format(time.RFC3339Nano), Kind: "done", Text: "old inline omega"})
 		case "seg/" + acc639SegIssue:
 			for i := 0; i < 3; i++ {
 				body := fmt.Sprintf("large-segment-%d:", i) + strings.Repeat(string(rune('a'+i)), acc639LargeBody)
@@ -186,10 +237,10 @@ func acc639Mixed(t *testing.T) *acc639History {
 				case 1:
 					ev.Model = "model-seg2"
 				}
-				acc639Log(t, h.s, claim, ev)
+				acc639Log(t, gen.s, claim, ev)
 			}
 		case "other/" + acc639Hidden:
-			acc639Log(t, h.s, claim, p.Event{ID: "hidden-a", Time: t0.Format(time.RFC3339Nano), Kind: "note", Text: "secret other project body",
+			acc639Log(t, gen.s, claim, p.Event{ID: "hidden-a", Time: t0.Format(time.RFC3339Nano), Kind: "note", Text: "secret other project body",
 				Call: "call-hidden", Provider: "prov-hidden", Model: "model-hidden", Result: "ok", PR: "secret/pr#1"})
 		}
 	})
@@ -197,20 +248,81 @@ func acc639Mixed(t *testing.T) *acc639History {
 	// Advance past the online window and pack both demo issues plus the
 	// other project: oldissue gets a legacy gzip-only archive, segissue a
 	// segmented archive.
-	base := h.s.now()
-	h.s.now = func() time.Time { return base.Add(31 * 24 * time.Hour) }
-	h.s.sweepIssueArchives(context.Background())
+	base := gen.s.now()
+	gen.s.now = func() time.Time { return base.Add(31 * 24 * time.Hour) }
+	gen.s.sweepIssueArchives(context.Background())
 
 	// Late online records after the archive switch (as if re-delivered).
 	// old-late shares the archived t2 timestamp; seg-late is a new online
 	// record in the segmented issue.
-	oldClaim := h.claimFor(t, "demo", acc639OldIssue)
-	segClaim := h.claimFor(t, "seg", acc639SegIssue)
-	acc639Log(t, h.s, oldClaim, p.Event{ID: "old-late", Time: t2.Format(time.RFC3339Nano), Kind: "note", Text: "late online delivery",
+	oldClaim := gen.claimFor(t, "demo", acc639OldIssue)
+	segClaim := gen.claimFor(t, "seg", acc639SegIssue)
+	acc639Log(t, gen.s, oldClaim, p.Event{ID: "old-late", Time: t2.Format(time.RFC3339Nano), Kind: "note", Text: "late online delivery",
 		Call: "call-late", Provider: "prov-old", Result: "ok"})
-	acc639Log(t, h.s, segClaim, p.Event{ID: "seg-late", Time: t3.Format(time.RFC3339Nano), Kind: "note", Text: "segmented issue late online"})
+	acc639Log(t, gen.s, segClaim, p.Event{ID: "seg-late", Time: t3.Format(time.RFC3339Nano), Kind: "note", Text: "segmented issue late online"})
 
-	return h
+	// Close the cached index handle so the SQLite file on disk is a
+	// checkpointed, self-consistent snapshot the per-test copies can open.
+	gen.s.indexMu.Lock()
+	gen.s.dropLogIndexLocked()
+	gen.s.indexMu.Unlock()
+
+	acc639Shared.now = base.Add(31 * 24 * time.Hour)
+	acc639Shared.claims = gen.claims
+	return nil
+}
+
+// acc639CopyTree copies the closed history preserving modes and modification
+// times: the log index proves each archive fresh by size and mtime, so a
+// naive copy would make every reopened server declare its index stale.
+func acc639CopyTree(dst, src string) error {
+	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, e := filepath.Rel(src, path)
+		if e != nil {
+			return e
+		}
+		target := filepath.Join(dst, rel)
+		info, e := d.Info()
+		if e != nil {
+			return e
+		}
+		if d.IsDir() {
+			return os.MkdirAll(target, info.Mode().Perm())
+		}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("unexpected non-regular fixture entry %s", rel)
+		}
+		data, e := os.ReadFile(path)
+		if e != nil {
+			return e
+		}
+		if e := os.WriteFile(target, data, info.Mode().Perm()); e != nil {
+			return e
+		}
+		return os.Chtimes(target, info.ModTime(), info.ModTime())
+	})
+}
+
+// acc639Mixed hands the test its own isolated copy of the shared history: a
+// real Server reopened over a fresh copy of the closed on-disk state, with
+// the generation's clock override so all behavior matches a live fixture.
+func acc639Mixed(t *testing.T) *acc639History {
+	t.Helper()
+	acc639BuildShared(t)
+	dst := filepath.Join(t.TempDir(), "server")
+	if err := acc639CopyTree(dst, acc639Shared.root); err != nil {
+		t.Fatalf("copy shared acc639 history: %v", err)
+	}
+	s, err := New(dst, acc639Shared.projects,
+		map[string]p.Host{"demo": acc639Shared.fixtures["demo"], "seg": acc639Shared.fixtures["seg"], "other": acc639Shared.fixtures["other"]}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.now = func() time.Time { return acc639Shared.now }
+	return &acc639History{s: s, root: dst, fixtures: acc639Shared.fixtures, claims: maps.Clone(acc639Shared.claims)}
 }
 
 type acc639Origin struct {
