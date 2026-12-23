@@ -97,21 +97,6 @@ func TestProjectStartLiveTeamLeaseWithoutStartEvent(t *testing.T) {
 	}
 }
 
-// A merge-queue verification round executes mechanically from its dispatch
-// lease: the lease's executing start is the round's proven start.
-func TestProjectStartQueueVerification(t *testing.T) {
-	l := &lease{RunAt: t0(3), RunTracked: true, Until: t0(120),
-		Job: p.Job{Claim: "claim-q", Queue: &p.QueueVerify{}}}
-	report := projectRuntimeStarts(nil, &decision{}, l, nil, t0(5))
-	if report.FirstStart == nil || report.FirstStart.Kind != p.StartQueue ||
-		!report.FirstStart.StartedAt.Equal(t0(3)) {
-		t.Fatalf("queue start: %+v", report.FirstStart)
-	}
-	if report.StartMissing != "" || len(report.Runs) != 1 || report.Runs[0].Seconds == nil {
-		t.Fatalf("queue round facts: %+v", report)
-	}
-}
-
 // A re-claim starts a new session: two runs in recorded order, the issue's
 // first start is the earliest proven start.
 func TestProjectStartReclaimRounds(t *testing.T) {
@@ -134,6 +119,46 @@ func TestProjectStartReclaimRounds(t *testing.T) {
 	report = projectRuntimeStarts(dup, &decision{}, nil, nil, t0(60))
 	if len(report.Runs) != 2 || !report.Runs[0].Start.StartedAt.Equal(t0(0)) {
 		t.Fatalf("duplicate start not collapsed: %+v", report.Runs)
+	}
+}
+
+// A merge-queue verification round executes mechanically from its dispatch
+// lease: the lease's executing start is the round's proven start. It stays
+// a per-round fact in Runs — the issue-level first start is reserved for a
+// real Team start, so a queue-only issue has no FirstStart.
+func TestProjectStartQueueVerification(t *testing.T) {
+	l := &lease{RunAt: t0(3), RunTracked: true, Until: t0(120),
+		Job: p.Job{Claim: "claim-q", Queue: &p.QueueVerify{}}}
+	report := projectRuntimeStarts(nil, &decision{}, l, nil, t0(5))
+	if report.FirstStart != nil || report.StartMissing != p.StartMissingUnproven {
+		t.Fatalf("queue dispatch became the issue first start: %+v %+q", report.FirstStart, report.StartMissing)
+	}
+	if len(report.Runs) != 1 || report.Runs[0].Seconds == nil {
+		t.Fatalf("queue round facts: %+v", report)
+	}
+	q := report.Runs[0].Start
+	if q == nil || q.Kind != p.StartQueue || !q.StartedAt.Equal(t0(3)) || q.Session != p.RunSession("claim-q") {
+		t.Fatalf("queue round start: %+v", q)
+	}
+}
+
+// A queue round before a later real Team start: the dispatch start stays
+// in Runs, the Team start proves the issue's first start.
+func TestProjectStartQueueRoundThenTeamStart(t *testing.T) {
+	l := &lease{RunAt: t0(3), RunTracked: true, Until: t0(120),
+		Job: p.Job{Claim: "claim-q", Queue: &p.QueueVerify{}}}
+	events := []p.Event{startFact("ev-1", "sess-a", t0(10).Format(time.RFC3339Nano))}
+	report := projectRuntimeStarts(events, &decision{}, l, nil, t0(22))
+	if report.FirstStart == nil || report.FirstStart.Kind != p.StartTeam ||
+		!report.FirstStart.StartedAt.Equal(t0(10)) || report.FirstStart.Session != "sess-a" {
+		t.Fatalf("first start: %+v", report.FirstStart)
+	}
+	if len(report.Runs) != 2 || report.Runs[0].Start == nil || report.Runs[0].Start.Kind != p.StartTeam ||
+		report.Runs[1].Start == nil || report.Runs[1].Start.Kind != p.StartQueue {
+		t.Fatalf("rounds: %+v", report.Runs)
+	}
+	if report.StartMissing != "" {
+		t.Fatalf("proven start marked missing: %q", report.StartMissing)
 	}
 }
 
@@ -173,7 +198,9 @@ func TestProjectStartMissingReasons(t *testing.T) {
 	if r.FirstStart == nil || r.StartMissing != "" || len(r.Gaps) != 1 {
 		t.Fatalf("partial read hid the gap: %+v", r)
 	}
-	// A corrupted start event time proves the class, not the instant.
+	// A corrupted start event time proves the class, not the instant —
+	// even with no decision or live lease, the recorded Team start event
+	// proves execution, so the issue reads unproven, never unstarted.
 	broken := startFact("ev-1", "s", "not-a-time")
 	r = projectRuntimeStarts([]p.Event{broken}, &decision{RunSeconds: 60}, nil, nil, t0(1))
 	if r.FirstStart != nil || r.StartMissing != p.StartMissingUnproven {
@@ -181,6 +208,62 @@ func TestProjectStartMissingReasons(t *testing.T) {
 	}
 	if len(r.Runs) != 1 || r.Runs[0].StartMissing != p.StartMissingUnproven {
 		t.Fatalf("corrupt-time round: %+v", r.Runs)
+	}
+	r = projectRuntimeStarts([]p.Event{broken}, &decision{}, nil, nil, t0(1))
+	if r.StartMissing != p.StartMissingUnproven {
+		t.Fatalf("corrupt time without decision or lease: %q", r.StartMissing)
+	}
+}
+
+// When the first round's start time is known missing, a re-claim round's
+// proven start must not masquerade as the issue's first start; the
+// re-claim round keeps its own start fact in Runs. When both rounds have
+// proven starts, the earliest is the first start.
+func TestProjectStartFirstRoundMissingTimeKeepsReclaimOutOfFirstStart(t *testing.T) {
+	events := []p.Event{
+		startFact("ev-1", "sess-a", "not-a-time"),
+		startFact("ev-2", "sess-b", t0(30).Format(time.RFC3339Nano)),
+	}
+	report := projectRuntimeStarts(events, &decision{RunSeconds: 900}, nil, nil, t0(60))
+	if report.FirstStart != nil || report.StartMissing != p.StartMissingUnproven {
+		t.Fatalf("reclaim start impersonated the first start: %+v %+q", report.FirstStart, report.StartMissing)
+	}
+	if len(report.Runs) != 2 || report.Runs[0].Start != nil || report.Runs[0].StartMissing != p.StartMissingUnproven ||
+		report.Runs[1].Start == nil || !report.Runs[1].Start.StartedAt.Equal(t0(30)) {
+		t.Fatalf("reclaim round facts: %+v", report.Runs)
+	}
+
+	both := []p.Event{
+		startFact("ev-1", "sess-a", t0(0).Format(time.RFC3339Nano)),
+		startFact("ev-2", "sess-b", t0(30).Format(time.RFC3339Nano)),
+	}
+	report = projectRuntimeStarts(both, &decision{}, nil, nil, t0(60))
+	if report.FirstStart == nil || report.FirstStart.Session != "sess-a" || report.StartMissing != "" {
+		t.Fatalf("first start: %+v %+q", report.FirstStart, report.StartMissing)
+	}
+}
+
+// Start events of the same run can arrive out of chronological order in
+// the archive: the run's start is the earliest valid time, and one broken
+// event next to a valid one does not hide the valid instant.
+func TestProjectStartSameSessionOutOfOrderTakesEarliest(t *testing.T) {
+	events := []p.Event{
+		startFact("ev-2", "sess-a", t0(10).Format(time.RFC3339Nano)),
+		startFact("ev-1", "sess-a", t0(0).Format(time.RFC3339Nano)),
+	}
+	report := projectRuntimeStarts(events, &decision{}, nil, nil, t0(60))
+	if report.FirstStart == nil || !report.FirstStart.StartedAt.Equal(t0(0)) {
+		t.Fatalf("start not earliest of out-of-order events: %+v", report.FirstStart)
+	}
+
+	mixed := []p.Event{
+		startFact("ev-1", "sess-a", "also-broken"),
+		startFact("ev-2", "sess-a", t0(10).Format(time.RFC3339Nano)),
+		startFact("ev-3", "sess-a", t0(5).Format(time.RFC3339Nano)),
+	}
+	report = projectRuntimeStarts(mixed, &decision{}, nil, nil, t0(60))
+	if report.FirstStart == nil || !report.FirstStart.StartedAt.Equal(t0(5)) {
+		t.Fatalf("broken event hid the valid instant: %+v", report.FirstStart)
 	}
 }
 

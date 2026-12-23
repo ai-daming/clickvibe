@@ -12,13 +12,17 @@ import (
 // projection instead of re-deriving their own.
 //
 // Evidence rules, all inherited from the existing run clock (#677):
-//   - A Team round's start is proven only by its archived Team start event
-//     (Agent "team", Role "system", Kind "start"). A claim admission, the
-//     Runner's own launch record or a queue dispatch stamp never fills a
-//     Team round's start — they are not start facts.
-//   - A merge-queue verification round has no Team start event: it executes
-//     mechanically from its dispatch lease, so the lease's own executing
-//     start (runOpenStart) is that round's provable start.
+//   - A round's start is proven only by its archived Team start event
+//     (Agent "team", Role "system", Kind "start"), taking the earliest
+//     valid time when the same run recorded several. A claim admission,
+//     the Runner's own launch record or a queue dispatch stamp never fills
+//     a round's start — they are not start facts.
+//   - The issue-level FirstStart is the earliest Team start, and only while
+//     every recorded round before it already has a proven start: when the
+//     first round's start time is known to be missing, a re-claim round's
+//     start must not masquerade as the first one. A merge-queue round's
+//     dispatch-lease start stays a per-round fact in Runs and never fills
+//     the issue-level first start.
 //   - A round's seconds are provable only while its lease still exists
 //     (closed segments plus the open segment); once a round settles into
 //     decision.RunSeconds the per-round split is not recorded anywhere, so
@@ -26,8 +30,9 @@ import (
 //     The issue total stays decision.RunSeconds — the existing writers.
 //   - A missing start is a stated reason, never a fabricated instant and
 //     never a zero: unstarted (execution never entered), unproven
-//     (execution happened but no start fact survived) or archive-unreadable
-//     (the caller's read gaps say the scope could not be scanned).
+//     (execution happened but no usable start fact survived) or
+//     archive-unreadable (the caller's read gaps say the scope could not
+//     be scanned).
 //
 // The caller hands in events already scoped to the project+issue, the
 // issue's decision and live lease when available, and the bounded gaps its
@@ -48,12 +53,12 @@ func projectRuntimeStarts(events []p.Event, d *decision, l *lease, gaps []p.LogG
 	// A legacy start event without a session marker forms its own unkeyed
 	// round: no surviving fact distinguishes legacy rounds further, so they
 	// merge under the empty marker rather than being dropped or guessed.
+	// Every round here is execution-proven by construction: a round exists
+	// only because a Team start event or the live lease recorded it.
 	type round struct {
-		session    string
-		start      *p.FirstStart
-		startMis   string
-		order      int
-		executionProven bool
+		session  string
+		start    *p.FirstStart
+		startMis string
 	}
 	rounds := []*round{}
 	bySession := map[string]*round{}
@@ -61,7 +66,7 @@ func projectRuntimeStarts(events []p.Event, d *decision, l *lease, gaps []p.LogG
 		if r := bySession[session]; r != nil {
 			return r
 		}
-		r := &round{session: session, order: len(rounds)}
+		r := &round{session: session}
 		rounds = append(rounds, r)
 		bySession[session] = r
 		return r
@@ -74,19 +79,23 @@ func projectRuntimeStarts(events []p.Event, d *decision, l *lease, gaps []p.LogG
 		at, err := time.Parse(time.RFC3339Nano, ev.Time)
 		if err != nil || at.IsZero() {
 			// The event exists but its time is not a proven instant: the
-			// round keeps its start fact class without a usable time.
+			// round keeps its start fact class without a usable time until
+			// another event of the same run proves one.
 			r := addRound(ev.Session)
 			if r.start == nil {
 				r.startMis = p.StartMissingUnproven
-				r.executionProven = true
 			}
 			continue
 		}
 		r := addRound(ev.Session)
+		// The same run can record several start events (and their archived
+		// order need not be chronological): the earliest valid time is that
+		// run's first start.
 		if r.start == nil {
 			r.start = &p.FirstStart{StartedAt: at.UTC(), Kind: p.StartTeam, Session: ev.Session}
 			r.startMis = ""
-			r.executionProven = true
+		} else if at.UTC().Before(r.start.StartedAt) {
+			r.start.StartedAt = at.UTC()
 		}
 	}
 
@@ -94,84 +103,61 @@ func projectRuntimeStarts(events []p.Event, d *decision, l *lease, gaps []p.LogG
 	// the provided scope yet, or the mechanical queue round that never has
 	// one. The lease contributes the round's identity and its per-round
 	// seconds — never a Team round's start time.
-	liveSession := ""
-	liveSeconds := (*int)(nil)
-	liveQueue := false
 	if l != nil && leaseHasTiming(l) {
-		liveSession = p.RunSession(l.Job.Claim)
-		secs := leaseRoundSeconds(l, now)
-		liveSeconds = &secs
-		liveQueue = l.Job.Queue != nil
-		r := addRound(liveSession)
-		if r.start == nil {
-			if liveQueue {
-				if start := runOpenStart(l); !start.IsZero() {
-					r.start = &p.FirstStart{StartedAt: start.UTC(), Kind: p.StartQueue, Session: liveSession}
-				} else {
-					r.startMis = p.StartMissingUnproven
-				}
+		r := addRound(p.RunSession(l.Job.Claim))
+		if r.start == nil && l.Job.Queue != nil {
+			// A queue round executes mechanically from its dispatch lease:
+			// that lease's executing start is the round's proven start. It
+			// stays a per-round fact — the issue-level first start is
+			// reserved for a real Team start.
+			if start := runOpenStart(l); !start.IsZero() {
+				r.start = &p.FirstStart{StartedAt: start.UTC(), Kind: p.StartQueue, Session: p.RunSession(l.Job.Claim)}
 			}
-			r.executionProven = true
 		}
 	}
 
 	// Execution happened somewhere in this issue's history when the settled
-	// total, the live lease or any provable round says so.
-	executed := (d != nil && d.RunSeconds > 0) || (l != nil && leaseHasTiming(l))
+	// total, the live lease or any recorded round says so.
+	executed := (d != nil && d.RunSeconds > 0) || (l != nil && leaseHasTiming(l)) || len(rounds) > 0
 
 	for _, r := range rounds {
 		facts := p.RunFacts{Session: r.session}
 		if r.start != nil {
 			facts.Start = r.start
 		} else {
-			// A team round whose lease is live but whose start event is not
-			// in the provided scope has execution proven by the lease, so
-			// it reads as unproven, never unstarted.
+			// The round is execution-proven by construction, so a missing
+			// start always reads unproven — never unstarted.
 			facts.StartMissing = r.startMis
 			if facts.StartMissing == "" {
-				if r.executionProven || (r.session != "" && r.session == liveSession && l.Started) {
-					facts.StartMissing = p.StartMissingUnproven
-				} else {
-					facts.StartMissing = p.StartMissingUnstarted
-				}
-			}
-		}
-		if r.session != "" && r.session == liveSession && liveSeconds != nil {
-			facts.Seconds = liveSeconds
-		}
-		report.Runs = append(report.Runs, facts)
-	}
-	// A live lease whose session never appeared in the events (no archived
-	// event of that round yet) is still a provable round: the queue round
-	// proves its start from the dispatch lease, a team round reads unproven
-	// because a claim stamp is never a start fact. Either way the lease's
-	// own timing stays with the round.
-	if liveSession != "" && bySession[liveSession] == nil {
-		facts := p.RunFacts{Session: liveSession}
-		if liveQueue {
-			if start := runOpenStart(l); !start.IsZero() {
-				facts.Start = &p.FirstStart{StartedAt: start.UTC(), Kind: p.StartQueue, Session: liveSession}
-			} else {
 				facts.StartMissing = p.StartMissingUnproven
 			}
-		} else {
-			facts.StartMissing = p.StartMissingUnproven
 		}
-		if liveSeconds != nil {
-			facts.Seconds = liveSeconds
+		if l != nil && leaseHasTiming(l) && r.session == p.RunSession(l.Job.Claim) {
+			secs := leaseRoundSeconds(l, now)
+			facts.Seconds = &secs
 		}
 		report.Runs = append(report.Runs, facts)
-		executed = true
 	}
 
-	// Issue-level first start: the earliest provable round start. Without
-	// one, the missing reason states why — an unreadable archive scope
-	// outranks the weaker reasons because neither a start nor its absence
-	// was scannable.
+	// Issue-level first start: the earliest Team start among the rounds,
+	// taken only while every recorded round before it already has a proven
+	// start. When the first round's start time is known missing, a re-claim
+	// round's start must not masquerade as the issue's first start; the
+	// re-claim round keeps its own fact in Runs.
 	var first *p.FirstStart
-	for i := range report.Runs {
-		if s := report.Runs[i].Start; s != nil && (first == nil || s.StartedAt.Before(first.StartedAt)) {
-			first = s
+	for _, r := range rounds {
+		if r.start == nil {
+			// This round's start time is known missing, so no later round's
+			// start can be the issue's first start.
+			break
+		}
+		if r.start.Kind != p.StartTeam {
+			// A queue round's dispatch start stays a per-round fact; it
+			// neither fills nor blocks the issue-level Team start.
+			continue
+		}
+		if first == nil || r.start.StartedAt.Before(first.StartedAt) {
+			first = r.start
 		}
 	}
 	report.FirstStart = first
