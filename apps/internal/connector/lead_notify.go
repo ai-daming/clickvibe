@@ -209,21 +209,27 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 		body = "🎉 已完成：本次改动已合入 " + branch + "，任务关闭。\n" + body
 	}
 	done := c.Role == "server" && it.Status == "closed" && it.PR.Merged
+	leadReply := c.Role == "lead" && plainAsk == "" && c.RequestID != ""
+	guarded := done || leadReply
 	replyParts := replyChunks(body)
 	for n, ch := range replyParts {
 		key := fmt.Sprintf("%s/%s/%s/%d", c.Role, root, c.RequestID, n)
-		if done && !h.claimOutbound(key) {
-			// This exact completion chunk was already attempted and its
-			// attempt is persisted: a replay of the same stable finish
-			// RequestID — a terminal re-check after the Feishu uuid window,
-			// a repeated state callback or a restart — must never post a
-			// second copy. Non-completion state announcements keep their
-			// own replay path: they redeliver as plain replies under the
-			// attention ledger's producer-stamp rules.
-			h.audit(auditFact{Project: project, Issue: issue, Entry: auditEntryTopicReply,
-				RequestID: c.RequestID, Outcome: auditDedup, Reason: "outbound_already_attempted",
-				Effect: "chunk " + strconv.Itoa(n+1) + "/" + strconv.Itoa(len(replyParts)) + " not resent"})
-			continue
+		if guarded {
+			// The stored intent protects completion notices and Lead replies
+			// across restarts and after Feishu's UUID window. Lead asks and
+			// other state announcements keep their own attention replay rules.
+			claimed, err := h.claimOutbound(key)
+			if !claimed {
+				outcome, reason := auditDedup, "outbound_already_attempted"
+				if err != nil {
+					outcome, reason = auditFailed, errMessage(err, h.secrets)
+					h.logf("intake: %s", reason)
+				}
+				h.audit(auditFact{Project: project, Issue: issue, Entry: auditEntryTopicReply,
+					RequestID: c.RequestID, Outcome: outcome, Reason: reason,
+					Effect: "chunk " + strconv.Itoa(n+1) + "/" + strconv.Itoa(len(replyParts)) + " skipped"})
+				continue
+			}
 		}
 		f := auditFact{Project: project, Issue: issue, Entry: auditEntryTopicReply,
 			RequestID: c.RequestID, Outcome: auditSent,
@@ -231,6 +237,9 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 		att := h.beginAttempt(auditAttemptMeta{Kind: "topic_reply", Target: root,
 			RequestID: c.RequestID}, f)
 		id, err := h.cli.replyReceipt(ctx, root, key, ch)
+		if leadReply && err == nil && !validFsID(id) {
+			id, err = "", unknownFailf("feishu reply", "响应缺少有效的 message_id")
+		}
 		f.MessageID = id
 		if err == nil {
 			h.finishAttempt(att, f)
@@ -242,11 +251,10 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 		}
 		f.Reason = errMessage(err, h.secrets)
 		h.finishAttempt(att, f)
-		if done && !fsOutcomeUnknown(err) {
-			// A definite non-send released nothing to the provider, so
-			// the redelivered completion notice may retry; an unknown
-			// outcome keeps the claim — no duplicate even when the first
-			// send landed.
+		if guarded && !fsOutcomeUnknown(err) {
+			// A definite non-send lets the redelivered notice retry.
+			// An unknown outcome keeps the claim because the first send may
+			// have landed.
 			h.releaseOutbound(key)
 		}
 		h.logf("intake: 飞书话题通知未确认: %s", errMessage(err, h.secrets))
@@ -396,25 +404,24 @@ func lastTagStart(r []rune) int {
 	return -1
 }
 
-// claimOutbound persists the intent to send one server notice chunk before
+// claimOutbound persists the intent to send one topic reply chunk before
 // its POST and reports whether this caller may proceed. The intent lives in
 // the durable event table under fsDedupOut, so a restart reads back the
-// same suppression. A failed save cancels the send: the Server's terminal
-// re-drive redelivers the same stable RequestID once persistence recovers.
-func (h *feishuHub) claimOutbound(key string) bool {
+// same suppression. A failed save cancels the send until the same stable
+// RequestID is redelivered after persistence recovers.
+func (h *feishuHub) claimOutbound(key string) (bool, error) {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
 	k := fsDedupOut + key
 	if _, ok := h.eng.st.st.Events[k]; ok {
-		return false
+		return false, nil
 	}
 	h.eng.st.st.Events[k] = eventRecord{At: h.eng.st.now()}
 	if err := h.eng.st.save(); err != nil {
 		delete(h.eng.st.st.Events, k)
-		h.logf("intake: feishu 通知去重标识未持久化，本次取消: %s", errMessage(err, h.secrets))
-		return false
+		return false, causef("保存飞书话题发送记录", h.secrets, err)
 	}
-	return true
+	return true, nil
 }
 
 // releaseOutbound drops one persisted outbound intent after a definite

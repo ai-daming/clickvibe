@@ -279,13 +279,6 @@ func (t *team) progressSourcesLocked() []string {
 // the newest integrated candidate, and that candidate must replace the
 // saved one so a resumed claim never revives the revoked contribution.
 func (t *team) recordProgressCandidate(ctx context.Context, cand, target string) {
-	t.recordProgress(ctx, cand, target, nil)
-}
-
-// A recovered continuation's handback also needs a snapshot before the Lead
-// adopts it. Serialize that request with updates from the Lead so a Worker
-// finishing alongside integration cannot overwrite the newer candidate.
-func (t *team) recordProgress(ctx context.Context, cand, target string, handback *workResult) {
 	if t.job.Queue != nil || t.progressSaver == nil {
 		return
 	}
@@ -299,10 +292,6 @@ func (t *team) recordProgress(ctx context.Context, cand, target string, handback
 	if parallel {
 		t.mu.Unlock()
 		t.requestV2ProgressLocked(ctx)
-		return
-	}
-	if handback != nil {
-		t.mu.Unlock()
 		return
 	}
 	digest := t.job.Digest

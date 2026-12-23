@@ -88,8 +88,8 @@ type operation struct {
 	// to the claimed issue version, before asking the human.
 	ProposedTitle string `json:"proposed_title"`
 	ProposedBody  string `json:"proposed_body"`
-	// Carry repeats the reviewer's standing approval after pure progress
-	// inquiries instead of starting a new review. The program honours it
+	// Carry repeats the reviewer's standing approval after conversation
+	// that does not affect delivery. The program honours it
 	// only while the approved round is completely unchanged.
 	Carry bool `json:"carry"`
 	// The structured review contract: what this review actually covered,
@@ -262,6 +262,8 @@ type team struct {
 	originals     map[string]bool // digests of beyond-limit model originals this team already spooled
 	launch        LaunchJournal   // per-CLI-launch journal; attached to every run, capture has no switch (#705)
 
+	reviewAnswered map[string]string // answered in review, checked by the next formal Lead turn
+
 	wctx   context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -273,6 +275,11 @@ type team struct {
 	budget  timeBudget  // active-work clock; paused while the job waits for a human answer
 	halt    *haltReason // the fired breaker, set once under mu and never cleared
 	extWait *extSignal  // the fired transient model-service signal, set once under mu and never cleared
+
+	// Comment-channel polling period for this run; non-positive falls back to
+	// commentPoll. Tests override it per run to exercise the real polling
+	// loops without waiting out production intervals.
+	commentPoll time.Duration
 
 	// Bounded in-place short backoff for transient external reads — comments
 	// (#687), project base and issue (#742). Defaults come from
@@ -866,12 +873,17 @@ func (t *team) absorbComments(ctx context.Context) error {
 			continue
 		}
 		if old, ok := t.seen[c.ID]; t.seen != nil && (!ok || old != c.Text) {
-			unread = append(unread, msg{From: "system", Text: fmt.Sprintf("Feedback entry %d is a new or edited user message.", i+1)})
+			text := fmt.Sprintf("Feedback entry %d is a new or edited user message.", i+1)
+			if answered, ok := t.reviewAnswered[c.ID]; ok && answered == c.Text {
+				text = fmt.Sprintf("Feedback entry %d received a discussion reply during review. Check its impact on delivery in this formal turn and avoid repeating the reply.", i+1)
+			}
+			unread = append(unread, msg{From: "system", Text: text})
 		}
 		seen[c.ID] = c.Text
 	}
 	t.mu.Lock()
 	t.seen = seen
+	t.reviewAnswered = nil
 	t.job.Feedback = protocol.Transcript(cs)
 	if len(unread) > 0 {
 		t.idleWaits = 0
@@ -961,7 +973,7 @@ func (t *team) awaitReply(ctx context.Context) (string, error) {
 		select {
 		case <-ctx.Done():
 			return "", ctx.Err()
-		case <-time.After(commentPoll):
+		case <-time.After(t.commentPollInterval()):
 		}
 	}
 }
@@ -1441,7 +1453,7 @@ func (t *team) reserveFollowLocked(m *member) bool {
 // (sanitized) as the typed signal that ends the run's wait. Stale
 // wakeups are tolerated: the predicate is rechecked under the mutex.
 func (t *team) waitWorkers(ctx context.Context, all bool) bool {
-	ticker := time.NewTicker(commentPoll)
+	ticker := time.NewTicker(t.commentPollInterval())
 	defer ticker.Stop()
 	for {
 		t.mu.Lock()
@@ -2228,7 +2240,11 @@ func (t *team) modelCallFailure(err error) error {
 	return &modelCallError{cause: t.modelCallCause(err), err: err}
 }
 
-func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand string, reply bool) (op operation, err error) {
+func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand string, reply bool) (operation, error) {
+	return t.callTurn(ctx, m, inbox, task, cand, reply, nil)
+}
+
+func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand string, reply bool, reviewDialogue *string) (op operation, err error) {
 	t.mu.Lock()
 	base, target, spec, superseded, fb := t.base, t.job.Base, t.spec, t.priorSpec, t.job.Feedback
 	digest := t.job.Digest
@@ -2278,7 +2294,7 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	// go back to the front, in order, for the caller's next round — unless
 	// the member was stopped, whose inbox is closed (#735).
 	defer func() {
-		if err == nil || op.Action != "" {
+		if err == nil || op.Action != "" || reviewDialogue != nil {
 			return
 		}
 		t.mu.Lock()
@@ -2304,6 +2320,11 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		role += "\nThe Lead has reopened a private discussion. Reply with cv_talk for a question. If work is requested, continue in this checkout, recheck the current baseline, and hand it back with cv_done."
 	}
 	owned := toolNames(memberTools(t, m, reply))
+	if reviewDialogue != nil {
+		role = "Independent review is underway. Respond to the new user messages in the inbox using cv_comment, with the current Issue and review context. Acknowledge requests that call for changes so the user knows they will be considered after review. Formal decisions, implementation and delivery belong to the next formal Lead turn."
+		fb = *reviewDialogue
+		owned = map[string]bool{"cv_comment": true}
+	}
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "Agent: %s\n\n", m.id)
@@ -2427,7 +2448,7 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	switch {
 	case len(t.job.Project.Checks) == 0:
 		fmt.Fprintf(&b, "Checks: none\n")
-	case m.role == "reviewer" && cand != "":
+	case (m.role == "reviewer" || reviewDialogue != nil) && cand != "":
 		fmt.Fprintf(&b, "Checks: passed\n%s\n", t.checksDesc)
 	default:
 		fmt.Fprintf(&b, "Checks: pending\n")
@@ -2503,7 +2524,7 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 			fmt.Fprintf(&tail, "- From %s: %s\n", msg.From, msg.Text)
 		}
 	}
-	if cand != "" {
+	if cand != "" && reviewDialogue == nil {
 		fmt.Fprintf(&tail, "\nCandidate: %s\n", cand)
 		changed, err := privateGit(ctx, m.wt, "", "diff", "--name-status", target, cand, "--")
 		if err != nil {
@@ -2556,6 +2577,9 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	if t.models.TimeoutSeconds > 0 {
 		timeout = time.Duration(t.models.TimeoutSeconds) * time.Second
 	}
+	if reviewDialogue != nil {
+		timeout = min(timeout, time.Minute)
+	}
 	candidates := t.modelCandidates(m)
 	useCooldown := len(candidates) > 1
 	now := time.Now()
@@ -2596,7 +2620,7 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 				failure: protocol.ModelFailure{Kind: protocol.ModelFailureRateLimit, RetryAt: earliestRetry},
 			}
 			phaseErr := t.modelCallFailure(waitErr)
-			if ctx.Err() == nil {
+			if ctx.Err() == nil && reviewDialogue == nil {
 				t.markExtWaitAt(phaseErr, earliestRetry)
 			}
 			return operation{}, phaseErr
@@ -2619,9 +2643,11 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		// attempt's read and unconfirmed claims, and anything queued since,
 		// are back in order, so they travel in this attempt's actual input
 		// and never through two delivery paths (#735).
-		if fresh := t.drain(m.id); len(fresh) != 0 {
-			inbox = append(inbox, fresh...)
-			in += "\n# Additional inbox\n" + sanitizeUTF8(renderInbox(fresh))
+		if reviewDialogue == nil {
+			if fresh := t.drain(m.id); len(fresh) != 0 {
+				inbox = append(inbox, fresh...)
+				in += "\n# Additional inbox\n" + sanitizeUTF8(renderInbox(fresh))
+			}
 		}
 		// model_in is logged before the attempt is even spawned, full
 		// contents, never truncated — so a failed launch never leaves the
@@ -2631,6 +2657,7 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		}
 		cctx, cancel := context.WithTimeout(ctx, timeout)
 		session := newSession(cctx, t, m, reply)
+		session.reviewReply = reviewDialogue != nil
 		session.cand = cand
 		session.attempt = i + 1
 		session.initial = append([]msg(nil), inbox...) // received-logged at actual CLI start
@@ -2756,7 +2783,7 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 			}
 			// Non-failover error (permanent/unknown): preserve existing behavior.
 			phaseErr := t.modelCallFailure(err)
-			if protocol.IsTransient(err) && ctx.Err() == nil {
+			if protocol.IsTransient(err) && ctx.Err() == nil && reviewDialogue == nil {
 				t.markExtWait(phaseErr)
 			}
 			return operation{}, phaseErr
@@ -2789,7 +2816,7 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 			targetErr = waitableErr
 		}
 		phaseErr := t.modelCallFailure(targetErr)
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && reviewDialogue == nil {
 			t.markExtWaitAt(phaseErr, earliestRetry)
 		}
 		return operation{}, phaseErr
