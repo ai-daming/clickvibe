@@ -42,6 +42,17 @@ func newClaimDir(t *testing.T, runtime, claim string) string {
 	return dir
 }
 
+// exitConfig builds a Config with the diagnostics client the same way
+// Serve installs it, so the exit path's diagnostics checks run exactly
+// as they do in the product.
+func exitConfig(server, runtime string) Config {
+	c := Config{Server: server, Runtime: runtime}
+	client := NewClient(server, "tok", "", runtime)
+	client.setRunner(c)
+	c.diagnostics = client
+	return c
+}
+
 // TestExitReclaimRemovesOwnClaimImmediately: after a normal exit the
 // claim's own reclaim removes the workspace right away — no 30-minute
 // grace wait — while a concurrent live claim and an unrelated stale
@@ -57,9 +68,9 @@ func TestExitReclaimRemovesOwnClaimImmediately(t *testing.T) {
 	defer otherLock.Close()
 	stale := newClaimDir(t, runtime, hexClaim("feed")) // still inside the sweep grace window
 
-	c := Config{Server: "http://reclaim.invalid", Runtime: runtime}
+	c := exitConfig("http://reclaim.invalid", runtime)
 	before := time.Now()
-	reclaimOwnClaim(c, "tok", mine)
+	reclaimOwnClaim(c, mine)
 	if time.Since(before) > 10*time.Second {
 		t.Fatalf("the exit reclaim must not wait for the grace period")
 	}
@@ -93,8 +104,8 @@ func TestExitReclaimKeepsUnconfirmedArchive(t *testing.T) {
 	if err := os.WriteFile(art, []byte("delivery evidence"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	c := Config{Server: "http://reclaim.invalid", Runtime: runtime}
-	reclaimOwnClaim(c, "tok", claim)
+	c := exitConfig("http://reclaim.invalid", runtime)
+	reclaimOwnClaim(c, claim)
 	if _, err := os.Stat(dir); err != nil {
 		t.Fatalf("an unconfirmed archive must keep the whole task directory and its originals: %v", err)
 	}
@@ -110,7 +121,7 @@ func TestExitReclaimKeepsUnconfirmedArchive(t *testing.T) {
 	if err := confirmArtifactUpload(dir, digest); err != nil {
 		t.Fatal(err)
 	}
-	reclaimOwnClaim(c, "tok", claim)
+	reclaimOwnClaim(c, claim)
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatalf("after archive confirmation the claim must be reclaimed: %v", err)
 	}
@@ -126,8 +137,8 @@ func TestExitReclaimKeepsClaimWithPendingEvents(t *testing.T) {
 	if err := store(filepath.Join(dir, "pending-0001.json"), ev); err != nil {
 		t.Fatal(err)
 	}
-	c := Config{Server: "http://reclaim.invalid", Runtime: runtime}
-	reclaimOwnClaim(c, "tok", claim)
+	c := exitConfig("http://reclaim.invalid", runtime)
+	reclaimOwnClaim(c, claim)
 	if _, err := os.Stat(dir); err != nil {
 		t.Fatalf("unarchived pending events must keep the claim: %v", err)
 	}
@@ -233,19 +244,43 @@ func residentParentBody(t *testing.T, runtime, claim, mode string) {
 	}
 	j := p.Job{Claim: claim, Issue: p.Issue{ID: "1"}, Project: p.Project{Name: "demo", Path: proj}}
 	var claims atomic.Int32
+	done := make(chan struct{}, 1)
+	started := make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/exec/claim" {
+		switch r.URL.Path {
+		case "/api/v1/exec/claim":
 			if claims.Add(1) == 1 {
 				_ = json.NewEncoder(w).Encode(j)
 				return
 			}
 			w.WriteHeader(204)
 			return
+		case "/api/v1/exec/event":
+			var ev p.Event
+			_ = json.NewDecoder(r.Body).Decode(&ev)
+			if ev.ID == "node.start" {
+				// The hidden team process really started: it took the
+				// claim and opened its own execution.
+				started <- struct{}{}
+			}
+			w.Write([]byte("{}"))
+			return
+		case "/api/v1/exec/result":
+			// The team itself posted its terminal result: the real team
+			// ran to its end, whatever the status.
+			done <- struct{}{}
+			w.Write([]byte("{}"))
+			return
+		case "/api/v1/exec/board":
+			w.Write([]byte("[]"))
+			return
 		}
 		w.Write([]byte("{}"))
 	}))
 	defer srv.Close()
-	c := Config{Server: srv.URL, Runtime: runtime, Capacity: 1, PollSeconds: 1, SweepAfterSeconds: 1,
+	// The resident Serve uses the default sweep grace: only the observed
+	// normal exit may bypass it, nothing here shortens it.
+	c := Config{Server: srv.URL, Runtime: runtime, Capacity: 1, PollSeconds: 1,
 		Models: p.Models{Lead: []string{"x"}, Worker: []string{"x"}, Reviewer: []string{"x"}}}
 	path := filepath.Join(runtime, "runner.json")
 	if err := store(path, c); err != nil {
@@ -255,31 +290,37 @@ func residentParentBody(t *testing.T, runtime, claim, mode string) {
 	defer cancel()
 	serve := make(chan error, 1)
 	go func() { serve <- Serve(ctx, c, "secret", path, false, nil) }()
+	// Signal 1: the hidden team posted node.start — it really started
+	// and took over its claim.
+	select {
+	case <-started:
+	case e := <-serve:
+		t.Fatalf("serve exited before the team started: %v", e)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the resident team never started its claim")
+	}
+	// Signal 2: the team posted its terminal result — it really ran to
+	// its end (normally or with the injected failure).
+	select {
+	case <-done:
+	case e := <-serve:
+		t.Fatalf("serve exited before the team finished: %v", e)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the team never posted its terminal result")
+	}
+	claimDir := filepath.Join(runtime, claim)
 	if mode == "fail" {
-		// The team fails at once: wait for its slot to be released, then
-		// give any (wrong) exit reclaim ample time to surface.
-		for limit := time.Now().Add(10 * time.Second); ; {
-			n, e := activeCount(runtime)
-			if e != nil {
-				t.Fatal(e)
-			}
-			if n == 0 {
-				break
-			}
-			if time.Now().After(limit) {
-				t.Fatal("the failed team's slot was not released")
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		time.Sleep(500 * time.Millisecond)
-		if _, e := os.Stat(filepath.Join(runtime, claim)); e != nil {
-			t.Fatalf("an abnormal team exit must keep the claim: %v", e)
+		// A bounded window to let any (wrong) exit reclaim surface, then
+		// the claim must still be there for the periodic sweep.
+		time.Sleep(300 * time.Millisecond)
+		if _, e := os.Stat(claimDir); e != nil {			t.Fatalf("an abnormal team exit must keep the claim: %v", e)
 		}
 	} else {
-		// The team finishes at once: the parent's exit reclaim must remove
-		// the claim without any grace wait.
+		// Signal 3: the parent observed cmd.Wait success and reclaimed
+		// the claim right away — the directory disappears without any
+		// grace wait.
 		for limit := time.Now().Add(10 * time.Second); ; {
-			if _, e := os.Stat(filepath.Join(runtime, claim)); os.IsNotExist(e) {
+			if _, e := os.Stat(claimDir); os.IsNotExist(e) {
 				break
 			}
 			if time.Now().After(limit) {
@@ -308,7 +349,7 @@ func TestExitReclaimRefusesSymlinkedClaim(t *testing.T) {
 	if err := os.Symlink(target, filepath.Join(runtime, claim)); err != nil {
 		t.Fatal(err)
 	}
-	reclaimOwnClaim(Config{Server: "http://reclaim.invalid", Runtime: runtime}, "tok", claim)
+	reclaimOwnClaim(exitConfig("http://reclaim.invalid", runtime), claim)
 	if _, err := os.Stat(filepath.Join(target, "spool.lock")); err != nil {
 		t.Fatalf("a symlinked claim entry must be refused, never followed to its target: %v", err)
 	}

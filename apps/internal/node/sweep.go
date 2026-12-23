@@ -230,15 +230,15 @@ func sweepRuntimeFacts(c Config, now time.Time, note func(string), remove func(s
 // reclaimOwnClaim is the normal-exit recovery path: after a Team process
 // ended normally and its parent Runner observed that exit (cmd.Wait
 // success while still serving), or a one-shot run returned cleanly, the
-// parent applies the periodic sweep's per-claim checks to just its own
-// its own claim — spool lock, stray sessions, failure scenes, unarchived
-// events, artifact and team-diagnostics confirmation — and bypasses only
+// parent applies the periodic sweep's per-claim checks — spool lock,
+// stray sessions, failure scenes, unarchived events, artifact and
+// team-diagnostics confirmation — to just its own claim, bypassing only
 // the startup grace bound, because the end of this team was observed
 // first-hand. An unconfirmed archive, a pending diagnostic or any
 // unverifiable fact keeps the whole directory and its originals for the
 // drain and the periodic sweep, exactly as before; other claims, personal
 // caches, installed toolchains and shared caches are never touched.
-func reclaimOwnClaim(c Config, token, claim string) {
+func reclaimOwnClaim(c Config, claim string) {
 	if !validClaimName(claim) {
 		return // not a Server-minted claim name: only the sweep may judge it
 	}
@@ -250,11 +250,8 @@ func reclaimOwnClaim(c Config, token, claim string) {
 	if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
 		return
 	}
-	if c.diagnostics == nil {
-		client := NewClient(c.Server, token, claim, dir)
-		client.setRunner(c)
-		c.diagnostics = client
-	}
+	// Serve and Child already installed c.diagnostics; the diagnostics
+	// checks inside reclaimClaimOnce run unchanged.
 	reclaimClaimOnce(c, dir, claim, time.Now(), func(line string) {
 		slog.Info("exit reclaim", "session", p.RunSession(claim), "detail", line)
 	}, os.RemoveAll, true)

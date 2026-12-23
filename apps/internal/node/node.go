@@ -269,11 +269,11 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 					// only the sweep's startup grace bound. An
 					// unconfirmed archive keeps the directory for the
 					// drain and the periodic sweep, unchanged.
-					reclaimOwnClaim(c, token, job.Claim)
+					reclaimOwnClaim(c, job.Claim)
 				}
 				return e
 			}
-			err = start(ctx, logger, configPath, job, lock, c, token, func(err error) { faults.note("team process", err) })
+			err = start(ctx, logger, configPath, job, lock, c, func(err error) { faults.note("team process", err) })
 			lock.Close()
 			if err != nil {
 				return err
@@ -294,7 +294,7 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 	}
 	return nil
 }
-func start(ctx context.Context, logger *slog.Logger, configPath string, j p.Job, lock *os.File, c Config, token string, report func(error)) error {
+func start(ctx context.Context, logger *slog.Logger, configPath string, j p.Job, lock *os.File, c Config, report func(error)) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -332,7 +332,7 @@ func start(ctx context.Context, logger *slog.Logger, configPath string, j p.Job,
 		// this claim at once, skipping only the sweep's startup grace
 		// bound. An unconfirmed archive keeps the directory for the drain
 		// and the periodic sweep, unchanged.
-		reclaimOwnClaim(c, token, j.Claim)
+		reclaimOwnClaim(c, j.Claim)
 	}()
 	return nil
 }
