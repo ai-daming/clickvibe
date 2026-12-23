@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -142,7 +143,7 @@ func (s *Server) progressWriteUncertain(ctx context.Context, pr p.Project, ref, 
 		if errors.Is(writeErr, context.DeadlineExceeded) || errors.Is(writeErr, os.ErrDeadlineExceeded) {
 			return fmt.Errorf("progress: install development progress: %w", writeErr)
 		}
-		if progressRefLockConflict(writeErr) {
+		if progressRefLockConflict(readCtx, pr.Path, ref) {
 			return &progressRetryableError{cause: fmt.Errorf("progress: ref temporarily locked: %w", writeErr)}
 		}
 		return fmt.Errorf("progress: install development progress: %w", writeErr)
@@ -181,20 +182,20 @@ func normalizeProgressRef(tip, version string) string {
 	return strings.Repeat("0", len(version))
 }
 
-// progressRefLockConflict recognizes the production Git wording for a
-// transient ref lock already held by another process. Permission failures
-// and malformed refusals stay permanent.
-func progressRefLockConflict(err error) bool {
-	text := strings.ToLower(err.Error())
-	if !strings.Contains(text, "cannot lock ref") && !strings.Contains(text, "unable to create") {
+// progressRefLockConflict reports the production shape of a transient
+// lock already held by another process: a failed ref write that left the
+// old value in place plus a still-present lock file for that ref. It
+// probes the filesystem instead of matching stderr wording, because the
+// bounded redacted diagnostic drops the trailing cause when a long managed
+// path fills the line. Permission failures and malformed refusals leave no
+// lock behind and stay permanent.
+func progressRefLockConflict(ctx context.Context, repo, ref string) bool {
+	rel, err := git(ctx, repo, nil, "rev-parse", "--path-format=absolute", "--git-path", ref)
+	if err != nil || !filepath.IsAbs(rel) {
 		return false
 	}
-	if !strings.Contains(text, ".lock") && !strings.Contains(text, "lock file") {
-		return false
-	}
-	return strings.Contains(text, "file exists") ||
-		strings.Contains(text, "temporarily unavailable") ||
-		strings.Contains(text, "resource temporarily unavailable")
+	lock, err := os.Stat(rel + ".lock")
+	return err == nil && !lock.IsDir()
 }
 
 // validateProgressUpload checks the uploaded progress block against the

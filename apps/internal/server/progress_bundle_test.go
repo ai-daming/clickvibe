@@ -855,11 +855,27 @@ func TestProgressWriteUncertainOutcomes(t *testing.T) {
 		t.Fatalf("unreadable ref = %v, want progressOutcomeError", err)
 	}
 	gitTest(t, pr.Path, "update-ref", "-d", ref)
-	lockErr := errors.New("git update-ref: cannot lock ref 'x': Unable to create 'x.lock': File exists")
+	// A transient lock conflict leaves the old value in place and the lock
+	// file on disk; the classifier probes the filesystem, not the wording.
+	lockPath := gitTest(t, pr.Path, "rev-parse", "--path-format=absolute", "--git-path", ref) + ".lock"
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lockErr := errors.New("git update-ref: cannot lock ref: Unable to create lock: File exists")
 	err = s.progressWriteUncertain(ctx, pr, ref, one, zero, lockErr)
 	var retry *progressRetryableError
 	if !errors.As(err, &retry) {
 		t.Fatalf("absent ref with lock error = %v, want progressRetryableError", err)
+	}
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	err = s.progressWriteUncertain(ctx, pr, ref, one, zero, lockErr)
+	if errors.As(err, &retry) {
+		t.Fatalf("lock error without a lock file = %v, want permanent", err)
 	}
 	gitTest(t, pr.Path, "update-ref", ref, one)
 	err = s.progressWriteUncertain(ctx, pr, ref, one, zero, errors.New("ack lost"))
