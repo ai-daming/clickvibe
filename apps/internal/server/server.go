@@ -652,9 +652,12 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		if d.Wait.Kind == "checks" && d.Wait.Fault {
 			x.WaitKind = "external"
 		}
-		next := d.Wait.Next.UTC()
-		x.WaitNext = &next
+		if !d.Wait.Next.IsZero() {
+			next := d.Wait.Next.UTC()
+			x.WaitNext = &next
+		}
 		x.Detail = waitLine(d.Wait)
+		x.WaitText = renderWaitLine(d.Wait, true)
 	case d.Hold != "":
 	case note.text != "":
 		x.Status = "blocked"

@@ -312,7 +312,7 @@ func (s *Server) releaseItem(n string, i p.Issue, d *decision) p.Item {
 	if autoWaiting(d) && d.Wait.HandoffLimited {
 		it.Status = "blocked"
 		it.Detail = d.Detail
-		it.WaitKind, it.WaitNext = "", nil
+		it.WaitKind, it.WaitNext, it.WaitText = "", nil, ""
 	}
 	return it
 }
