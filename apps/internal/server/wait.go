@@ -152,6 +152,56 @@ func waitLine(w *extWait) string {
 	return head + cause
 }
 
+// waitAdmissionLine renders a confirmed label exclusion over a persisted
+// auto-wait (#793): the reason stays, the promise does not — the backoff
+// remains the retry schedule, and the line explains why a due retry cannot
+// claim, and that removing the exclusion resumes only when the issue then
+// meets the claim rules. The whole line stays within the wait budget.
+func waitAdmissionLine(w *extWait, why string) string {
+	head := "已记录自动退避，但当前" + why + "，不符合领取条件，退避到期不会自动重新领取："
+	tail := "解除排除且其他领取条件满足后按原退避计划继续，以实际领取结果为准。"
+	cause := p.TransientSummary(w.Reason)
+	if cause == "" {
+		cause = w.Reason
+	}
+	if r := []rune(head + cause + tail); len(r) > waitBudget {
+		cause = tailWithin(cause, waitBudget-len([]rune(head))-len([]rune(tail)))
+	}
+	return head + cause + tail
+}
+
+// waitUnknownEligibilityLine renders the handoff wait whose eligibility
+// read itself failed (#793): the uncertainty leads — before the cause — so
+// the line never reads as a confirmed exclusion or a guaranteed recovery;
+// the due retry is stated as subject to the actual claim result. The cause
+// keeps its redacted tail within the budget, so a long diagnostic never
+// pushes the line past it nor loses its root cause.
+func waitUnknownEligibilityLine(w *extWait) string {
+	head := "外部服务暂时不可用，已自动退避（第 " + strconv.Itoa(w.Count) + " 次）；领取资格暂时无法确认，到期重试以实际领取结果为准："
+	cause := p.TransientSummary(w.Reason)
+	if cause == "" {
+		cause = w.Reason
+	}
+	return head + tailWithin(cause, waitBudget-len([]rune(head)))
+}
+
+// waitEligibilityDetail renders the handoff wait line together with the
+// issue's current admission fact. A fresh read decides; a failed read
+// stays unknown — never a confirmed exclusion, never a guaranteed
+// recovery. The whole line stays within the wait budget.
+func waitEligibilityDetail(pr p.Project, fresh p.Issue, w *extWait, lookupErr error) string {
+	if lookupErr == nil {
+		if v := exclusionLabel(fresh); v != "" {
+			return waitAdmissionLine(w, "已带排除标签 "+v)
+		}
+		if pr.RequiredLabel != "" && !hasRequiredLabel(pr, fresh) {
+			return waitAdmissionLine(w, "缺少所需标签 "+pr.RequiredLabel)
+		}
+		return waitLine(w)
+	}
+	return waitUnknownEligibilityLine(w)
+}
+
 // writeProof says what one observed failure proves about the interrupted
 // step's external write: nothing (a read failed), that no write was
 // issued (the step's own pre-write read failed transiently), or that the
@@ -188,6 +238,44 @@ func (s *Server) armCIWait(ctx context.Context, pr p.Project, i p.Issue, d *deci
 // the approval that follows the pass instead of the automatic merge.
 func (s *Server) armCIApprovalWait(ctx context.Context, pr p.Project, i p.Issue, d *decision, reason string) error {
 	return s.armWaitUntil(ctx, pr, i, d, "checks", reason, proofUnknown, time.Time{}, false, true)
+}
+
+// annotateWaitEligibility re-renders an armed wait's detail against the
+// issue's current admission and records the eligibility check in the
+// delivery audit (#793). The schedule the backoff armed stays untouched —
+// only the user-facing explanation tracks the current labels. The save is
+// skipped when the rendered line is unchanged; an annotated line always
+// differs from the plain wait line, so a fresh handoff observation
+// annotates again.
+func (s *Server) annotateWaitEligibility(ctx context.Context, pr p.Project, i p.Issue, d *decision, fresh p.Issue, gerr error) error {
+	detail := waitEligibilityDetail(pr, fresh, d.Wait, gerr)
+	if detail == d.Detail {
+		return nil
+	}
+	if gerr != nil {
+		s.auditDelivery(pr, i, d, d.Wait.Kind, attemptWaiting, "领取资格暂时无法确认，按未知处理，不误报排除也不保证恢复："+p.Diagnostic(gerr.Error()))
+	} else {
+		s.auditDelivery(pr, i, d, d.Wait.Kind, attemptWaiting, "当前不符合领取条件，退避到期不会自动重新领取："+p.Diagnostic(detail))
+	}
+	d.Detail = detail
+	return d.save(ctx, pr, i.ID)
+}
+
+// releaseItem renders the release announcement's item from the claim-time
+// issue copy (#793). The copy is stale — labels may have moved since the
+// claim — so this render cannot re-derive the admission the way a fresh
+// Item or list read does. A wait whose persisted detail the handoff
+// annotated (a confirmed exclusion, or a failed eligibility read) keeps
+// that honest wording and carries no due-retry schedule; any other armed
+// wait re-renders the automatic line the schedule backs.
+func (s *Server) releaseItem(n string, i p.Issue, d *decision) p.Item {
+	it := s.item(n, i, *d)
+	if autoWaiting(d) && d.Detail != "" && d.Detail != waitLine(d.Wait) {
+		it.Status = "blocked"
+		it.Detail = d.Detail
+		it.WaitKind, it.WaitNext = "", nil
+	}
+	return it
 }
 
 func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *decision, kind, reason string, proof writeProof, retryAt time.Time, fault, approval bool) error {

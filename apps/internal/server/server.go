@@ -425,7 +425,7 @@ func (s *Server) release(key string, issue p.Issue, d *decision) error {
 		return err
 	}
 	s.leases.Unlock()
-	it := s.item(l.Job.Project.Name, issue, *d)
+	it := s.releaseItem(l.Job.Project.Name, issue, d)
 	s.progressChanged(it.Project, issue, false)
 	// The finish prefix names a genuinely ended run: a release that hands
 	// the issue back while an automatic wait (CI checks, backoff, queue)
@@ -500,12 +500,28 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		}
 	case l.Job.Claim != "":
 		x.Status = "starting"
+	case autoWaiting(&d) && !admits(s.projects[n], i):
+		// A persisted auto-wait whose issue no longer admits (#793): the
+		// backoff stays the schedule, but the explanation tracks the
+		// current labels — a confirmed exclusion never presents the due
+		// retry as a guaranteed continuation, and a historical wait reads
+		// through today's admission facts. The structured wait fields stay
+		// unset: no notice promises the due retry while the labels keep
+		// the issue out of the claim pool.
+		x.Status = "blocked"
+		x.Detail = waitEligibilityDetail(s.projects[n], i, d.Wait, nil)
 	case autoWaiting(&d):
 		// A persisted auto-wait — running, or already due but not yet
 		// re-scheduled — reads as an automatic wait with its absolute next
-		// retry. The approval, question or queue marker the wait
-		// interrupted stays beneath it: an automatic wait never presents a
-		// human to-do, not even for the moment between due and re-drive.
+		// retry. The issue copy here is fresh (Item and List both read the
+		// host live), so the render always honors the current labels (#793):
+		// an exclusion renders above, a removed label or a recovered lookup
+		// restores the automatic reading. The approval, question or queue
+		// marker the wait interrupted stays beneath it: an automatic wait
+		// never presents a human to-do, not even for the moment between due
+		// and re-drive. The release announcement is the one render from the
+		// stale claim-time copy — releaseItem keeps the handoff annotation
+		// there.
 		x.Status = "blocked"
 		x.WaitKind = d.Wait.Kind
 		next := d.Wait.Next.UTC()
