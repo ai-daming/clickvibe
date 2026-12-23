@@ -880,13 +880,19 @@ func TestProgressFinalizeBoundsAndRevocation(t *testing.T) {
 		job.Branch = "clickvibe/progress-finalize-timeout"
 		job.Digest = "digest-finalize-timeout"
 		canceled := make(chan struct{})
+		var canceledAt time.Time
 		sink := &progressSink{memSink: &memSink{repo: repo}}
 		sink.onSave = func(ctx context.Context, repo string, meta p.ProgressCommitMeta, expect string) error {
 			<-ctx.Done()
+			canceledAt = time.Now()
 			close(canceled)
 			return ctx.Err()
 		}
-		lead := fakeModelIn(t, bin, "lead", `if [ "$n" -gt 3 ]; then echo 'original finalization failure' >&2; exit 1; fi`, []string{
+		// Controlled pre-finalize delay on the first Lead attempt: dispatch,
+		// Git work and model turns before the save must never leak into the
+		// boundedness assertion below, which times only the finalization
+		// window (from the pending save's cancellation to Run returning).
+		lead := fakeModelIn(t, bin, "lead", `[ "$n" -le 1 ] && sleep 2; if [ "$n" -gt 3 ]; then echo 'original finalization failure' >&2; exit 1; fi`, []string{
 			`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"add feature"}]}}`,
 			`{"name":"cv_wait","arguments":{}}`,
 			`{"name":"cv_integrate","arguments":{"integrate":["dev"]}}`,
@@ -894,19 +900,22 @@ func TestProgressFinalizeBoundsAndRevocation(t *testing.T) {
 		worker := fakeModelIn(t, bin, "dev", `echo x > feature.txt`, []string{
 			`{"name":"cv_done","arguments":{"summary":"done"}}`,
 		})
-		start := time.Now()
 		res, err := Run(t.Context(), job, p.Models{Lead: lead, Worker: worker, TimeoutSeconds: 30}, dir, sink)
-		elapsed := time.Since(start)
 		if err == nil || !strings.Contains(err.Error(), "original finalization failure") {
 			t.Fatalf("original cause must survive finalization timeout: %v %+v", err, res)
 		}
-		if elapsed > 5*time.Second {
-			t.Fatalf("finalization was not bounded: %v", elapsed)
-		}
+		// The finalization wait itself is what must be bounded: the pending
+		// save is cancelled by finishProgress, and the run must return shortly
+		// afterwards (diagnostic note, cancel grace and cleanup), regardless
+		// of how long the earlier phases took. Keep the original 5s bound.
 		select {
 		case <-canceled:
-		default:
+		case <-time.After(5 * time.Second):
 			t.Fatal("timed-out save was not cancelled")
+		}
+		elapsed := time.Since(canceledAt)
+		if elapsed > 5*time.Second {
+			t.Fatalf("finalization was not bounded: %v", elapsed)
 		}
 		if !sink.hasEvent("note", "finalization timed out") || sink.hasEvent("note", "progress saved") {
 			t.Fatalf("timed-out finalization must log bounded diagnostic without claiming saved: %v", sink.kinds())
