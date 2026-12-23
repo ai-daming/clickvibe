@@ -11,13 +11,15 @@ package server
 // journal launch spans (deduplicated by launch identity, so a retransmitted
 // launch never doubles), usage aggregates the same deduplicated entries
 // teamUsageFromEvents returns for the issue list, and a member's "current"
-// model is stated only by the live snapshot attached to the lease that
-// holds the issue — otherwise the newest reported model is shown as
-// last-reported, never as current. The live snapshot's member
-// elapsed_seconds stays the current round's separate fact (report.Snapshot)
-// and is never folded into cumulative seconds; a member with no provable
-// facts stays honestly absent, and a partial usage read stays visible as
-// gaps — missing is never a zero.
+// model is stated only by the live snapshot bound to the active run and to
+// that member — otherwise the newest reported model is shown as
+// last-reported, never as current. A member the collaboration projection
+// lacks but a CLI launch proves (journal-only) still gets its runtime
+// facts. The live snapshot's member elapsed_seconds stays the current
+// round's separate fact (report.Snapshot) and is never folded into
+// cumulative seconds; a member with no provable facts stays honestly
+// absent, a launch with unprovable time stays a stated gap, and a partial
+// usage read stays visible as gaps — missing is never a zero.
 
 import (
 	"context"
@@ -44,34 +46,72 @@ func (s *Server) collaborationRuntime(ctx context.Context, es []p.Event, project
 	// reads — one request never counts twice, a retransmitted launch
 	// collapses once, and unread originals become bounded gaps.
 	entries, launches, gaps := s.teamUsageFromEvents(ctx, es, project, issue)
+	active := ""
+	if l != nil {
+		active = p.RunSession(l.Job.Claim)
+	}
 	report := projectRuntimeStarts(es, d, l, nil, now)
-	report.Members = collaborationMemberFacts(members, launches, entries, gaps, snapshot)
+	facts, runtimeGaps := collaborationMemberFacts(members, launches, entries, gaps, snapshot, active)
+	report.Members = facts
+	report.Gaps = append(report.Gaps, runtimeGaps...)
 	uq := p.UsageQuery{Project: project, Issue: issue, Limit: collaborationUsageDetailLimit}
 	report.Usage = new(p.UsageReport)
 	*report.Usage = buildUsageReport(entries, gaps, uq, s.now().UTC().Format(time.RFC3339Nano))
 	return &report
 }
 
-// collaborationMemberFacts projects each actual member instance's
-// cumulative facts. Members the archive proves nothing about keep their
-// identity with no invented numbers: Seconds nil, Usage nil, LatestModel
-// nil — absence, never zero.
-func collaborationMemberFacts(members []collabMember, launches []launchRef, entries []usageEntry, gaps []p.LogGap, snapshot *p.TeamSnapshot) []p.MemberFacts {
-	if len(members) == 0 {
-		return nil
+// collaborationMemberFacts projects each member instance's cumulative
+// facts, from the collaboration members plus any (session, member) a
+// deduplicated launch proves that the collaboration projection lacks (a
+// CLI archive with Session+Member but no profile events is still a runtime
+// member). Members the archive proves nothing about keep their identity
+// with no invented numbers: Seconds nil, Usage nil, LatestModel nil —
+// absence, never zero. A launch whose start or end is unprovable contributes
+// no time but stays a stated Runtime gap.
+func collaborationMemberFacts(members []collabMember, launches []launchRef, entries []usageEntry, gaps []p.LogGap, snapshot *p.TeamSnapshot, active string) ([]p.MemberFacts, []p.LogGap) {
+	if len(members) == 0 && len(launches) == 0 {
+		return nil, nil
 	}
 	type memberKey struct{ session, id string }
 	// Group the deduplicated launch spans and each member's gap scopes by
 	// (session, member id) — the same key the collaboration projection
 	// uses, so same-named members of different runs never share time.
+	type memberRef struct {
+		key  memberKey
+		role string
+	}
+	refs := make([]memberRef, 0, len(members)+len(launches))
+	seen := map[memberKey]bool{}
+	for _, m := range members {
+		k := memberKey{m.Session, m.ID}
+		refs = append(refs, memberRef{k, m.Role})
+		seen[k] = true
+	}
 	spans := map[memberKey][][2]time.Time{}
 	scopes := map[memberKey]map[string]bool{}
-	byDigest := map[string]string{} // archived original digest → owning run instance
+	byEvent := map[string]string{} // journal summary event ID → owning run instance
+	var timeGaps []p.LogGap
 	for _, l := range launches {
 		k := memberKey{l.sum.Session, l.sum.Member}
+		if k.session != "" && k.id != "" && !seen[k] {
+			refs = append(refs, memberRef{k, l.sum.Role})
+			seen[k] = true
+		}
 		start, end := collaborationStamp(l.sum.StartedAt), collaborationStamp(l.sum.EndedAt)
 		if !start.IsZero() && end.After(start) {
 			spans[k] = append(spans[k], [2]time.Time{start, end})
+		} else {
+			// The span is unprovable: it contributes no time, and the
+			// missing boundary stays a stated gap next to the proven ones.
+			g := p.LogGap{Scope: "journal:" + launchIdentity(l.sum),
+				Reason: "launch start or end unprovable; its span contributes no time"}
+			if !start.IsZero() {
+				g.From = start.UTC().Format(time.RFC3339Nano)
+			}
+			if !end.IsZero() {
+				g.To = end.UTC().Format(time.RFC3339Nano)
+			}
+			timeGaps = append(timeGaps, g)
 		}
 		sc := scopes[k]
 		if sc == nil {
@@ -80,32 +120,37 @@ func collaborationMemberFacts(members []collabMember, launches []launchRef, entr
 		}
 		sc["journal:"+launchIdentity(l.sum)] = true
 		sc["journal:"+l.eventID] = true
-		if l.digest != "" && l.sum.Instance != "" {
-			byDigest[l.digest] = l.sum.Instance
+		if l.eventID != "" && l.sum.Instance != "" {
+			byEvent[l.eventID] = l.sum.Instance
 		}
 	}
-	out := make([]p.MemberFacts, 0, len(members))
-	for _, m := range members {
-		k := memberKey{m.Session, m.ID}
-		f := p.MemberFacts{Session: m.Session, ID: m.ID, Role: m.Role}
+	out := make([]p.MemberFacts, 0, len(refs))
+	for _, r := range refs {
+		k := r.key
+		f := p.MemberFacts{Session: k.session, ID: k.id, Role: r.role}
 		// Cumulative actually-executing time over this member's own
-		// archived launches. The live snapshot's elapsed_seconds stays the
-		// current round's separate fact and never folds in here.
+		// archived launches: the spans accumulate first and convert to
+		// seconds once, so several short calls never lose their remainder
+		// per span. The live snapshot's elapsed_seconds stays the current
+		// round's separate fact and never folds in here.
 		if ss := spans[k]; len(ss) > 0 {
-			total := 0
+			total := time.Duration(0)
 			for _, sp := range ss {
-				total += roundSeconds(sp[0], sp[1])
+				total += sp[1].Sub(sp[0])
 			}
-			f.Seconds = &total
+			if total > 0 {
+				seconds := int(total / time.Second)
+				f.Seconds = &seconds
+			}
 		}
 		if kept, matched := collaborationMemberUsage(entries, gaps, scopes[k], k); matched > 0 {
 			f.Usage = new(p.UsageSummary)
 			*f.Usage = kept
 		}
-		f.LatestModel = collaborationLatestModel(entries, m.Session, m.ID, snapshot, byDigest)
+		f.LatestModel = collaborationLatestModel(entries, k.session, k.id, snapshot, active, byEvent)
 		out = append(out, f)
 	}
-	return out
+	return out, timeGaps
 }
 
 // collaborationMemberUsage folds the member's own deduplicated entries into
@@ -137,18 +182,25 @@ func collaborationMemberUsage(entries []usageEntry, gaps []p.LogGap, scopes map[
 
 // collaborationLatestModel resolves one member's newest provable model. The
 // live snapshot attached to the lease that holds the issue is the only
-// source that may read as current — and only when it is bound to this
-// member's own run and member id. Otherwise the newest archived reported
-// model stands as last-reported; with neither, there is no model fact at
-// all, never a guess.
-func collaborationLatestModel(entries []usageEntry, session, id string, snapshot *p.TeamSnapshot, byDigest map[string]string) *p.LatestModel {
-	if snapshot != nil && snapshot.Session == session {
+// source that may read as current — and only when the snapshot names a
+// non-empty session bound to the active run and to this member's own run
+// and member id, with no explicit idle/stopped/queued state. A re-lease's
+// leftover old-session snapshot never marks an earlier run's member
+// current. Otherwise the newest archived reported model stands as
+// last-reported; with neither, there is no model fact at all, never a guess.
+func collaborationLatestModel(entries []usageEntry, session, id string, snapshot *p.TeamSnapshot, active string, byEvent map[string]string) *p.LatestModel {
+	if snapshot != nil && active != "" && snapshot.Session == active && snapshot.Session == session {
 		for _, ms := range snapshot.Members {
-			if ms.ID == id && ms.Model != "" {
-				return &p.LatestModel{
-					Model: ms.Model, Provider: ms.Provider,
-					Source: p.ModelSourceSnapshot, Session: snapshot.Session, Instance: snapshot.Instance,
-				}
+			if ms.ID != id || ms.Model == "" {
+				continue
+			}
+			switch ms.State {
+			case "idle", "stopped", "queued":
+				continue // an explicitly not-working member proves no live model
+			}
+			return &p.LatestModel{
+				Model: ms.Model, Provider: ms.Provider,
+				Source: p.ModelSourceSnapshot, Session: snapshot.Session, Instance: snapshot.Instance,
 			}
 		}
 	}
@@ -174,7 +226,10 @@ func collaborationLatestModel(entries []usageEntry, session, id string, snapshot
 		Model: best.Fact.Model, Provider: best.Fact.Provider,
 		Source: p.ModelSourceReported, OccurredAt: best.Fact.OccurredAt, Session: best.RecordKey,
 	}
-	if inst := byDigest[best.RecordDigest]; inst != "" {
+	// The digest two launches can share proves nothing about the run; the
+	// entry's own journal event ties this fact to one launch, hence one
+	// instance.
+	if inst := byEvent[best.RecordEventID]; inst != "" {
 		lm.Instance = inst
 	}
 	return lm

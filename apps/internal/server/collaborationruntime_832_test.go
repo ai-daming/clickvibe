@@ -348,6 +348,144 @@ func TestCollaborationRuntimeReclaimSeparatesRunsAndModels(t *testing.T) {
 	}
 }
 
+// TestCollaborationRuntimeStaleSnapshotLaunchGapsAndJournalOnlyMembers:
+// a re-lease receives the previous run's session snapshot through the real
+// tick entry (setSnapshot cleans fields but never re-verifies the session)
+// — it must mark no member current; inside the active run's own snapshot a
+// member explicitly idle proves no live model; a launch whose end is
+// unprovable contributes no time but stays a stated Runtime gap beside the
+// proven spans; sub-second spans accumulate before converting to seconds;
+// and a CLI launch whose member has no profile events is still a runtime
+// member with its own facts.
+func TestCollaborationRuntimeStaleSnapshotLaunchGapsAndJournalOnlyMembers(t *testing.T) {
+	t.Parallel()
+	s, _, pr, _ := setup(t, false)
+	j1, _ := ready(t, s)
+	session1 := p.RunSession(j1.Claim)
+	if err := s.Log(t.Context(), j1.Claim, p.Event{ID: "start1", Agent: "team", Role: "system", Kind: "start", Session: session1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Log(t.Context(), j1.Claim, p.Event{ID: "profile1", Agent: "dev", Role: "worker", Kind: "profile", Session: session1,
+		Member: &p.MemberInstance{Specialist: "designer", Name: "dev", Version: "v1"}}); err != nil {
+		t.Fatal(err)
+	}
+	runtimeLaunch(t, s, j1.Claim, pr.Name, j1.Issue.ID, session1, "dev", "worker", "inst-1", 1,
+		"2026-03-01T02:00:00Z", "2026-03-01T02:00:30Z",
+		runtimeUsageBody(t, []usage.Fact{runtimeFact("req-1", "2026-03-01T02:00:10Z", "zai/glm-5.1", "zai", 10, 1)}, 1, 0))
+	// The first run's lease expires; the issue re-claims into a new session.
+	s.now = func() time.Time { return time.Now().Add(2 * time.Hour) }
+	j2, err := s.Claim(t.Context())
+	if err != nil || j2.Claim == "" || j2.Issue.ID != j1.Issue.ID {
+		t.Fatalf("the issue re-claims: %+v %v", j2, err)
+	}
+	session2 := p.RunSession(j2.Claim)
+	if err := s.Log(t.Context(), j2.Claim, p.Event{ID: "start2", Agent: "team", Role: "system", Kind: "start", Session: session2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Log(t.Context(), j2.Claim, p.Event{ID: "profile2", Agent: "dev", Role: "worker", Kind: "profile", Session: session2,
+		Member: &p.MemberInstance{Specialist: "designer", Name: "dev", Version: "v1"}}); err != nil {
+		t.Fatal(err)
+	}
+	// dev (current run): one complete 30s launch and one whose end is
+	// unprovable — the proven span keeps its time, the broken one stays a
+	// stated gap and contributes none.
+	runtimeLaunch(t, s, j2.Claim, pr.Name, j2.Issue.ID, session2, "dev", "worker", "inst-2", 1,
+		"2026-03-01T03:00:00Z", "2026-03-01T03:00:30Z",
+		runtimeUsageBody(t, []usage.Fact{runtimeFact("req-2", "2026-03-01T03:00:20Z", "zai/glm-5.3", "zai", 20, 2)}, 1, 0))
+	runtimeLaunch(t, s, j2.Claim, pr.Name, j2.Issue.ID, session2, "dev", "worker", "inst-2", 2,
+		"2026-03-01T03:01:00Z", "",
+		runtimeUsageBody(t, []usage.Fact{runtimeFact("req-3", "2026-03-01T03:01:10Z", "zai/glm-5.2", "zai", 30, 3)}, 1, 0))
+	// cli (current run): a CLI archive that proves Session+Member but never
+	// registered a profile event — still a runtime member with its own
+	// facts; its two sub-second spans accumulate to one whole second where
+	// per-span truncation would have lost both.
+	for i, span := range [][2]string{
+		{"2026-03-01T03:02:00.400Z", "2026-03-01T03:02:01Z"},
+		{"2026-03-01T03:02:02.400Z", "2026-03-01T03:02:03Z"},
+	} {
+		runtimeLaunch(t, s, j2.Claim, pr.Name, j2.Issue.ID, session2, "cli", "worker", "inst-3", i+1,
+			span[0], span[1],
+			runtimeUsageBody(t, []usage.Fact{runtimeFact(fmt.Sprintf("req-c%d", i), "2026-03-01T03:02:00.500Z", "zai/glm-5.1", "zai", 5, 1)}, 1, 0))
+	}
+
+	// The old run's session snapshot arrives through the real tick entry
+	// after the re-lease: accepted as the lease's observation, but bound to
+	// a session that is no longer active, so it must mark no one current.
+	stale, err := json.Marshal(p.TeamSnapshot{Session: session1, Members: []p.MemberSnapshot{
+		{ID: "dev", Role: "worker", State: "running", Model: "zai/glm-5.1", Provider: "zai"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.setSnapshot(j2.Claim, strings.NewReader(string(stale)), "runner-token", "console-password")
+	// The active run's own snapshot: dev is explicitly idle (no live model
+	// from it), cli is running.
+	live, err := json.Marshal(p.TeamSnapshot{Session: session2, Members: []p.MemberSnapshot{
+		{ID: "dev", Role: "worker", State: "idle", Model: "zai/glm-5.9", Provider: "zai"},
+		{ID: "cli", Role: "worker", State: "running", Model: "zai/glm-5.8", Provider: "zai"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.setSnapshot(j2.Claim, strings.NewReader(string(live)), "runner-token", "console-password")
+
+	w := collaborationGet(t, s, "admin", "pass", pr.Name, j2.Issue.ID)
+	if w.Code != http.StatusOK {
+		t.Fatalf("the detail serves: %d %s", w.Code, w.Body.String())
+	}
+	rep := decodeCollaboration(t, w.Body.Bytes())
+	rt := rep.Runtime
+	if rt == nil || rep.Snapshot == nil || rep.Snapshot.Session != session2 {
+		t.Fatalf("the active run's snapshot is the served observation: %+v", rep.Snapshot)
+	}
+	byMember := map[string]p.MemberFacts{}
+	for _, m := range rt.Members {
+		byMember[m.Session+"/"+m.ID] = m
+	}
+	dev := byMember[session2+"/dev"]
+	if dev.ID == "" {
+		t.Fatalf("the current run's dev projects: %+v", rt.Members)
+	}
+	if dev.Seconds == nil || *dev.Seconds != 30 {
+		t.Fatalf("only the provable span counts; the broken one contributes no time: %+v", dev)
+	}
+	// The stale old-session snapshot and the idle snapshot member both fail
+	// to prove a live model: dev stays last-reported at its newest report.
+	if dev.LatestModel == nil || dev.LatestModel.Source != p.ModelSourceReported ||
+		dev.LatestModel.Model != "zai/glm-5.2" || dev.LatestModel.OccurredAt != "2026-03-01T03:01:10Z" ||
+		dev.LatestModel.Instance != "inst-2" {
+		t.Fatalf("a stale old-session or idle-state snapshot proves no current model: %+v", dev.LatestModel)
+	}
+	// The journal-only member exists in the runtime projection with its own
+	// accumulated time (0.6s + 0.6s → 1s, one conversion) and usage.
+	cli := byMember[session2+"/cli"]
+	if cli.ID == "" || cli.Session != session2 || cli.Role != "worker" {
+		t.Fatalf("a launch-proven member without profile events still projects: %+v", rt.Members)
+	}
+	if cli.Seconds == nil || *cli.Seconds != 1 {
+		t.Fatalf("sub-second spans accumulate before converting to seconds: %+v", cli)
+	}
+	if cli.Usage == nil || cli.Usage.Requests != 2 {
+		t.Fatalf("the journal-only member keeps its usage: %+v", cli.Usage)
+	}
+	// The active run's snapshot still proves the running member's current
+	// model, tied to its own run.
+	if cli.LatestModel == nil || cli.LatestModel.Source != p.ModelSourceSnapshot ||
+		cli.LatestModel.Model != "zai/glm-5.8" || cli.LatestModel.Session != session2 {
+		t.Fatalf("the running snapshot member reads as current: %+v", cli.LatestModel)
+	}
+	// The unprovable launch span stays a stated Runtime gap beside the
+	// proven time, never silently dropped.
+	if len(rt.Gaps) != 1 || !strings.HasPrefix(rt.Gaps[0].Scope, "journal:") || rt.Gaps[0].From == "" || rt.Gaps[0].To != "" {
+		t.Fatalf("the missing-time launch is a bounded Runtime gap: %+v", rt.Gaps)
+	}
+	// The old run's member keeps its own facts, untouched by the new run.
+	old := byMember[session1+"/dev"]
+	if old.ID == "" || old.Seconds == nil || *old.Seconds != 30 {
+		t.Fatalf("the old run's member keeps its own time: %+v", old)
+	}
+}
+
 // TestCollaborationRuntimeUnstartedAndNoUsage: a claimed issue whose team
 // never started and never archived a launch states the missing reason —
 // never a fabricated start, a zero or a member — and an empty issue usage
