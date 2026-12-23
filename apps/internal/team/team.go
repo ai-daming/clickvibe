@@ -257,7 +257,7 @@ type team struct {
 	pendingReview *protocol.Review  // formal record whose persistence was not confirmed on this claim
 	pendingErr    error             // last bounded cause for the pending record
 	evSeq         int
-	evdSeq        map[string]int // per-kind per-member evidence record sequences (#642, tools.go); guarded by mu
+	evdSeq        map[string]int    // per-kind per-member evidence record sequences (#642, tools.go); guarded by mu
 	execObsMu     sync.Mutex        // guards the bounded recent execution facts (#824)
 	execObs       []ExecObservation // recent execution facts, oldest first, kept for reviewer handoff (#824)
 	logErr        error
