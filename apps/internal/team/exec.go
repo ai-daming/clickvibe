@@ -226,7 +226,7 @@ func classifyCommandFailureWithEvidence(argv, rawArgv []string, err error, stder
 	} else if hasEvidence {
 		e = fmt.Errorf("%s: %s", filepath.Base(argv[0]), claudeFailureDiagnostic(exitSource, ev))
 	} else {
-		e = fmt.Errorf("%s: %s", filepath.Base(argv[0]), tailLine(redactSecrets(causeSource)))
+		e = fmt.Errorf("%s: %s", filepath.Base(argv[0]), redactSecrets(tailLine(causeSource)))
 	}
 	if len(rawArgv) > 0 {
 		mf := protocol.ClassifyModelFailure(rawArgv, causeSource, time.Now())
@@ -325,7 +325,7 @@ func newCommand(ctx context.Context, argv []string, dir string, env []string) *e
 
 // secretPattern matches credential-shaped values in arbitrary stderr, e.g.
 // `Bearer <tok>`, `token: abc123`, `password=xyz`.
-var secretPattern = regexp.MustCompile(`(?i)\b(bearer|token|password|passwd|secret|api[ _-]?key)\b["':=\s]*[A-Za-z0-9._~+/=-]{4,}`)
+var secretPattern = regexp.MustCompile(`(?i)\b(bearer|token|password|passwd|secret|api[_-]?key)\b[":= ]*[A-Za-z0-9._~+/=-]{4,}`)
 
 // redactSecrets replaces credential-shaped strings and the values of CV_* and
 // CLICKVIBE_* environment variables with [redacted], so a leaked credential
@@ -334,6 +334,13 @@ var secretPattern = regexp.MustCompile(`(?i)\b(bearer|token|password|passwd|secr
 // credential may be any literal, including true/false/null.
 func redactSecrets(s string) string {
 	s = secretPattern.ReplaceAllString(s, "$1 [redacted]")
+	return redactConfiguredEnvValues(s)
+}
+
+// redactConfiguredEnvValues replaces the values of CV_* and CLICKVIBE_*
+// environment variables with [redacted]. Shared by every redaction entry so
+// the configured-credential pass stays one behavior with one source.
+func redactConfiguredEnvValues(s string) string {
 	for _, kv := range os.Environ() {
 		i := strings.IndexByte(kv, '=')
 		if i <= 0 {
