@@ -194,11 +194,14 @@ function ProjectDesk({
   const itemOf = useCallback(
     (c: ConvView) => {
       if (!c.issue_id) return undefined
-      const open = items.find((i) => i.project === c.project && i.issue.id === c.issue_id)
-      if (open) return open
-      return discussionItem && discussionItem.project === c.project && discussionItem.issue.id === c.issue_id
-        ? discussionItem
-        : undefined
+      // The issue discussion read refreshes every few seconds and carries
+      // the same desk item, so it is the freshest source for the live
+      // question_id. Fall back to the open items list when the discussion
+      // read has not supplied an item (or failed).
+      if (discussionItem && discussionItem.project === c.project && discussionItem.issue.id === c.issue_id) {
+        return discussionItem
+      }
+      return items.find((i) => i.project === c.project && i.issue.id === c.issue_id)
     },
     [items, discussionItem],
   )
