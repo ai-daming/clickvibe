@@ -95,7 +95,6 @@ func endGateVerify(t *testing.T, s *Server, gh *terminalGateHost, j p.Job, m end
 }
 
 func TestTerminalGateConfirm(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	gh, j, m := gateSetup(t, s, f) // gate stays closed; this test must never reach the host
 
@@ -114,7 +113,6 @@ func TestTerminalGateConfirm(t *testing.T) {
 }
 
 func TestTerminalGateHoldKeepsIssueAuthority(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	gh, j, m := gateSetup(t, s, f)
 	gh.releaseGate() // not an interleaving test; the host read must pass
@@ -138,7 +136,6 @@ func TestTerminalGateHoldKeepsIssueAuthority(t *testing.T) {
 }
 
 func TestTerminalGateReopenBetweenPhases(t *testing.T) {
-	t.Parallel()
 	s, f, _, root := setup(t, false)
 	gh, j, m := gateSetup(t, s, f)
 	// The host reports the issue reopened while its local mark and
@@ -156,7 +153,6 @@ func TestTerminalGateReopenBetweenPhases(t *testing.T) {
 }
 
 func TestTerminalGateCycleChangedDuringHostRead(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	gh, j, m := gateSetup(t, s, f)
 	// A re-delivery opens a new cycle while the host read is parked: the
@@ -175,7 +171,6 @@ func TestTerminalGateCycleChangedDuringHostRead(t *testing.T) {
 }
 
 func TestTerminalGateClaimDuringHostRead(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	gh, j, m := gateSetup(t, s, f)
 	// A claim arrives while the host read is parked: the stale closed
@@ -209,7 +204,6 @@ func TestTerminalGateClaimDuringHostRead(t *testing.T) {
 }
 
 func TestTerminalGateLeaseBlocksBeforeHostRead(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	gh, j, m := gateSetup(t, s, f)
 	s.leases.Lock()
@@ -227,7 +221,6 @@ func TestTerminalGateLeaseBlocksBeforeHostRead(t *testing.T) {
 }
 
 func TestTerminalGateHostErrorKeepsEverything(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	gh, j, m := gateSetup(t, s, f)
 	gh.releaseGate() // not an interleaving test; the host read must pass
@@ -243,7 +236,6 @@ func TestTerminalGateHostErrorKeepsEverything(t *testing.T) {
 }
 
 func TestTerminalGateMarkReadFailure(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	gh, j, m := gateSetup(t, s, f)
 	gh.releaseGate() // not an interleaving test; the host read must pass
@@ -272,7 +264,6 @@ func TestTerminalGateMarkReadFailure(t *testing.T) {
 }
 
 func TestTerminalGateDecisionErrorKeepsMark(t *testing.T) {
-	t.Parallel()
 	s, f, _, root := setup(t, false)
 	gh, j, m := gateSetup(t, s, f)
 	gh.releaseGate() // not an interleaving test; the host read must pass
@@ -290,7 +281,6 @@ func TestTerminalGateDecisionErrorKeepsMark(t *testing.T) {
 }
 
 func TestTerminalGateBusyAndCancelledAndUnhosted(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	gh, j, m := gateSetup(t, s, f)
 	gh.releaseGate() // not an interleaving test; the host read must pass
@@ -315,7 +305,6 @@ func TestTerminalGateBusyAndCancelledAndUnhosted(t *testing.T) {
 }
 
 func TestTerminalGateLegacyStamp(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	gh, j, _ := gateSetup(t, s, f)
 	gh.releaseGate()
@@ -364,7 +353,6 @@ func TestTerminalGateLegacyStamp(t *testing.T) {
 // caller keeps it via Hold on a confirmed verdict — including that a
 // reopened verdict never carries an unlock even when Hold was set.
 func TestTerminalGateMutationRetainsPhaseTwoAuthority(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	gh, j, _ := gateSetup(t, s, f)
 	gh.releaseGate()
@@ -423,7 +411,6 @@ func TestTerminalGateMutationRetainsPhaseTwoAuthority(t *testing.T) {
 // stamped over a document the server could not read, and the cause is
 // diagnosable.
 func TestTerminalGateLegacyKeepsUnreadableMark(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	gh, j, _ := gateSetup(t, s, f)
 	gh.releaseGate()
@@ -448,7 +435,6 @@ func TestTerminalGateLegacyKeepsUnreadableMark(t *testing.T) {
 // reclaiming on an observation the host never answered for. A later round
 // over the settled revision confirms normally.
 func TestTerminalGateDecisionRevisionChangedDuringHostRead(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	gh, j, m := gateSetup(t, s, f)
 	res := endGateVerify(t, s, gh, j, m, func() {
@@ -483,7 +469,6 @@ func TestTerminalGateDecisionRevisionChangedDuringHostRead(t *testing.T) {
 // alike for unbound callers — the stamp only adds a time and never
 // clears or reclaims), while a timed mark remains mark_changed.
 func TestTerminalGateLegacyStampOverZeroTimedMark(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	gh, j, _ := gateSetup(t, s, f)
 	gh.releaseGate()
@@ -512,7 +497,6 @@ func TestTerminalGateLegacyStampOverZeroTimedMark(t *testing.T) {
 // answered for an authority that no longer exists, so the verdict is
 // decision_changed and the mark survives untouched.
 func TestTerminalGateOpenWithDecisionRevisionChanged(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	gh, j, m := gateSetup(t, s, f)
 	f.issues[0].Closed = false // the host will answer open
@@ -543,7 +527,6 @@ func TestTerminalGateOpenWithDecisionRevisionChanged(t *testing.T) {
 // settled zero-timed mark and stamps it — and a mark that disappeared
 // during the read is likewise mark_changed, never recreated by a stamp.
 func TestTerminalGateLegacyPresenceChangeAcrossPasses(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	gh, j, _ := gateSetup(t, s, f)
 	legacy := endMark{Project: "demo", Issue: j.Issue.ID}

@@ -59,7 +59,6 @@ func putArtifact(t *testing.T, s *Server, project, issue, rel, body string) stri
 // (410) — never a compressed-only forever; a legacy top-level file
 // without any managed classification is kept forever.
 func TestArtifactRetentionTempAndFormal(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	shot := putArtifact(t, s, "demo", "opaque", "temporary/shot.png", "shot bytes")
@@ -157,7 +156,6 @@ func TestArtifactRetentionTempAndFormal(t *testing.T) {
 // a digest nothing published under this issue, and answers an expired
 // digest with the distinct gone sentinel.
 func TestArtifactLongTermPin(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	body := "important evidence"
@@ -208,7 +206,6 @@ func errIsGone(err error) bool { return err == p.ErrArtifactGone }
 // digest's references wins: one expired temporary reference never
 // reclaims a delivery's content of the same digest.
 func TestArtifactPendingAndLongestRef(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	adir := s.artifactDir("demo", "opaque")
@@ -299,7 +296,6 @@ func TestArtifactPendingAndLongestRef(t *testing.T) {
 // different content conflicts and never lifts a flag; a digest whose
 // other path is still pending stays blocked.
 func TestArtifactReplayPending(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	adir := s.artifactDir("demo", "opaque")
@@ -364,7 +360,6 @@ func TestArtifactReplayPending(t *testing.T) {
 // the live artifact_status and artifact_pinned projection; a client-posted
 // phase or status is never stored, so the state can never be forged.
 func TestLogsQueryArchiveStatus(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	art := putArtifact(t, s, "demo", "opaque", "delivery/report.pdf", "report body")
@@ -442,7 +437,6 @@ func TestLogsQueryArchiveStatus(t *testing.T) {
 // writer: set, detect and clear agree on names derived from the digest
 // and the relative path, and distinct paths of one digest stay distinct.
 func TestArtifactPendingFlags(t *testing.T) {
-	t.Parallel()
 	adir := t.TempDir()
 	if err := artifactPendingFlag(adir, "aa", "temporary/a.png", "sess", "ev-1"); err != nil {
 		t.Fatal(err)
@@ -467,7 +461,6 @@ func TestArtifactPendingFlags(t *testing.T) {
 // A corrupted compressed entry is its own artifact_status — corrupt —
 // never silently another state.
 func TestArtifactCorruptStatus(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	body := "corrupt me"
@@ -506,7 +499,6 @@ func TestArtifactCorruptStatus(t *testing.T) {
 // 403, its JSON contract 415, and an authenticated same-site JSON post
 // pins through to the Server.
 func TestArtifactPinRouteAuth(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	body := "pinned body"
@@ -559,7 +551,6 @@ func TestArtifactPinRouteAuth(t *testing.T) {
 // /api/logs/artifact/pin riding the Server's BasicAuth. A POST to the old
 // /api/logs/artifact/keep must never pin anything.
 func TestArtifactKeepLegacyRouteRemoved(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	body := "keep route body"
@@ -593,7 +584,6 @@ func TestArtifactKeepLegacyRouteRemoved(t *testing.T) {
 // round or recorded under another identity keeps its own distinct flag,
 // and a replay can never clear a flag its own event never owned.
 func TestArtifactPendingIdentityBinding(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	adir := s.artifactDir("demo", "opaque")
@@ -648,7 +638,6 @@ func TestArtifactPendingIdentityBinding(t *testing.T) {
 // An archived replay — the event already packed into the compressed
 // archive — still lifts exactly its own pending flag.
 func TestArtifactArchivedReplayLiftsPending(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	adir := s.artifactDir("demo", "opaque")
@@ -691,7 +680,6 @@ func TestArtifactArchivedReplayLiftsPending(t *testing.T) {
 // tombstone — the digest stays missing, never false-expired — and the
 // round is diagnosed instead.
 func TestArtifactExpiryNeverFabricated(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	body := "vanish body"
@@ -738,7 +726,6 @@ func TestArtifactExpiryNeverFabricated(t *testing.T) {
 // original is long compressed still reaches its 180-day expiry, and an
 // issue whose only artifact is pinned long term wakes no host read at all.
 func TestArtifactWorkPossibleArchiveDerived(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	body := "only formal"
@@ -817,7 +804,6 @@ func TestArtifactWorkPossibleArchiveDerived(t *testing.T) {
 // intact. Repeated pin-then-sweep rounds never lose a keep or corrupt a
 // digest.
 func TestArtifactPinAndGCLockContention(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	body := "contended body"
@@ -936,7 +922,6 @@ func runPinGCRounds(t *testing.T, s *Server, project, issue, digest, body string
 // completes five pin-then-GC rounds — the GC-first outcome never leaks
 // into later rounds.
 func TestArtifactGCWinsBeforePin(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	body := "gc-first body"
@@ -996,7 +981,6 @@ func TestArtifactGCWinsBeforePin(t *testing.T) {
 // residual compressed copy can never override an already-recorded
 // expiry — the tombstone answers 410.
 func TestArtifactNoLinkOrFifoFollow(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	body := "planted link body"
@@ -1053,7 +1037,6 @@ func TestArtifactNoLinkOrFifoFollow(t *testing.T) {
 // before and after the pin, so an internal "keep" can never mask
 // compression, corruption or loss.
 func TestLogsQueryPinnedCompressedProjection(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	body := "compressed report body"
@@ -1127,7 +1110,6 @@ func TestLogsQueryPinnedCompressedProjection(t *testing.T) {
 // digest is refused outright: an untrusted string never enters a
 // pending-flag name or any archive metadata path.
 func TestArtifactEventMalformedDigestRefused(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	session := p.RunSession(j.Claim)

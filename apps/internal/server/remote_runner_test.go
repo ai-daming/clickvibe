@@ -169,7 +169,6 @@ func TestExpiredRunnerTickRacesPreemption(t *testing.T) {
 }
 
 func TestExpiredRunnerCannotResumeAfterRevocationOrAdmissionChange(t *testing.T) {
-	t.Parallel()
 	for _, change := range []string{"pause", "cancel", "close", "exclude", "block"} {
 		t.Run(change, func(t *testing.T) {
 			s, f, pr, root := setup(t, false)

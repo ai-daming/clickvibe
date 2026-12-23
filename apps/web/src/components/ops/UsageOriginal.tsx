@@ -4,6 +4,7 @@ import {
   downloadOriginal,
   fetchJsonNoStore,
 } from './usageApi'
+import { usageLocatorRangeText } from './usageModel'
 
 // On-demand original access for one Team usage detail (issue #646).
 //
@@ -38,6 +39,10 @@ interface UsageOriginalProps {
   recordEventId?: string
   recordDigest?: string
   recordRel?: string
+  recordChannel?: string
+  recordConversation?: string
+  recordKey?: string
+  recordKind?: string
   factFile?: string
   factLine?: number
 }
@@ -98,6 +103,10 @@ export default function UsageOriginal({
   recordEventId,
   recordDigest,
   recordRel,
+  recordChannel,
+  recordConversation,
+  recordKey,
+  recordKind,
   factFile,
   factLine,
 }: UsageOriginalProps) {
@@ -118,6 +127,36 @@ export default function UsageOriginal({
       downloadCtrl.current?.abort()
     }
   }, [])
+
+  const locatorIdentity = [
+    project ?? '',
+    issue ?? '',
+    recordEventId ?? '',
+    recordDigest ?? '',
+    recordRel ?? '',
+    recordChannel ?? '',
+    recordConversation ?? '',
+    recordKey ?? '',
+    recordKind ?? '',
+    factFile ?? '',
+    typeof factLine === 'number' ? String(factLine) : '',
+  ].join('\u001f')
+
+  // A different locator (another project/issue/record) must not inherit the
+  // previous record's loaded journal, download state, error or in-flight
+  // response. Reset synchronously on the identity change and drop late
+  // responses from the old scope.
+  useEffect(() => {
+    ctrl.current?.abort()
+    ctrl.current = null
+    downloadCtrl.current?.abort()
+    downloadCtrl.current = null
+    setDetail(null)
+    setLoading(false)
+    setDownloading(null)
+    setError(null)
+    setStatus(null)
+  }, [locatorIdentity])
 
   const cancelAll = useCallback(() => {
     ctrl.current?.abort()
@@ -140,7 +179,7 @@ export default function UsageOriginal({
     const q = new URLSearchParams({ project, issue, id: recordEventId })
     try {
       const raw = await fetchJsonNoStore(`/api/logs/event?${q.toString()}`, c.signal, 'original')
-      if (c.signal.aborted || !mounted.current) return
+      if (c.signal.aborted || !mounted.current || ctrl.current !== c) return
       const parsed = parseJournal(raw)
       if (!parsed) {
         setError('原件清单响应格式异常，未显示原件状态')
@@ -148,7 +187,7 @@ export default function UsageOriginal({
       }
       setDetail(parsed)
     } catch (err) {
-      if (!mounted.current) return
+      if (!mounted.current || ctrl.current !== c) return
       if (err instanceof UsageRequestError && err.canceled) {
         setStatus('已取消读取原件信息')
         return
@@ -181,11 +220,11 @@ export default function UsageOriginal({
       setStatus('正在读取原件…')
       try {
         const blob = await downloadOriginal(url, c.signal)
-        if (c.signal.aborted || !mounted.current) return
+        if (c.signal.aborted || !mounted.current || downloadCtrl.current !== c) return
         saveBlob(blob, filename)
         setStatus(`已下载原件 ${filename}`)
       } catch (err) {
-        if (!mounted.current) return
+        if (!mounted.current || downloadCtrl.current !== c) return
         if (err instanceof UsageRequestError && err.canceled) {
           setStatus('已取消原件下载')
           return
@@ -199,6 +238,20 @@ export default function UsageOriginal({
     [saveBlob],
   )
 
+  const rangeText = usageLocatorRangeText({
+    project,
+    issue,
+    recordEventId,
+    recordDigest,
+    recordRel,
+    recordChannel,
+    recordConversation,
+    recordKey,
+    recordKind,
+    factFile,
+    factLine,
+  })
+
   if (!hasBasis) {
     const hasAnchor = Boolean(recordEventId || recordDigest)
     return (
@@ -206,6 +259,7 @@ export default function UsageOriginal({
         {hasAnchor
           ? '原件定位依据缺失：缺少项目或工单范围，无法核对原件。'
           : '原件定位依据缺失：未记录事件 ID 或原件摘要。'}
+        可定位范围：{rangeText}。
       </p>
     )
   }
@@ -233,6 +287,9 @@ export default function UsageOriginal({
       }
     }
   }
+  const digestMatched = Boolean(
+    detail && recordDigest && detail.files.some((f) => matchFile(f, recordDigest, recordRel)),
+  )
 
   return (
     <div className="mt-2 space-y-2 rounded-md bg-surface p-2 text-xs" data-testid="usage-original">
@@ -272,7 +329,7 @@ export default function UsageOriginal({
             取消
           </button>
         )}
-        {(!hasEventAnchor || (detail && files.length === 0)) && hasDigestAnchor && (
+        {(!hasEventAnchor || (detail && !digestMatched)) && hasDigestAnchor && (
           <button
             type="button"
             className="rounded border border-line px-2 py-0.5 hover:text-ink disabled:opacity-50"
@@ -298,7 +355,7 @@ export default function UsageOriginal({
       )}
       {detail && files.length === 0 && (
         <p className="text-inkMuted" data-testid="usage-original-no-match">
-          原件定位依据缺失：日志摘要未列出匹配的原件。
+          原件定位依据缺失：日志摘要未列出匹配的原件。可定位范围：{rangeText}。
         </p>
       )}
       {detail && files.length > 0 && (

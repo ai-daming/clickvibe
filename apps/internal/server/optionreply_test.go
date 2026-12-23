@@ -45,7 +45,6 @@ func optionAction(pr p.Project, issueID, qid, text, reqID string) p.Action {
 // request ID. A plain comment cannot smuggle options or a question binding,
 // while a free-form question and ordinary replies stay compatible.
 func TestLeadQuestionOptionsOnlyOnQuestions(t *testing.T) {
-	t.Parallel()
 	s, f, pr, j := currentQuestionTestSetup(t)
 	ctx := t.Context()
 	id := j.Issue.ID
@@ -118,7 +117,6 @@ func TestLeadQuestionOptionsOnlyOnQuestions(t *testing.T) {
 }
 
 func TestOptionReplyMatchesCurrentQuestionAndRealOption(t *testing.T) {
-	t.Parallel()
 	s, f, pr, j := currentQuestionTestSetup(t)
 	ctx := t.Context()
 	id := j.Issue.ID
@@ -177,7 +175,6 @@ func TestOptionReplyMatchesCurrentQuestionAndRealOption(t *testing.T) {
 }
 
 func TestOptionReplyMisuseIsRefused(t *testing.T) {
-	t.Parallel()
 	s, f, pr, j := currentQuestionTestSetup(t)
 	ctx := t.Context()
 	id := j.Issue.ID
@@ -201,7 +198,6 @@ func TestOptionReplyMisuseIsRefused(t *testing.T) {
 }
 
 func TestOptionReplyRejectsChangedOrAnsweredQuestion(t *testing.T) {
-	t.Parallel()
 	s, f, pr, j := currentQuestionTestSetup(t)
 	ctx := t.Context()
 	id := j.Issue.ID
@@ -235,7 +231,6 @@ func TestOptionReplyRejectsChangedOrAnsweredQuestion(t *testing.T) {
 }
 
 func TestOptionReplyReplayIsIdempotentAndKeepsNewQuestion(t *testing.T) {
-	t.Parallel()
 	s, f, pr, j := currentQuestionTestSetup(t)
 	ctx := t.Context()
 	id := j.Issue.ID
@@ -279,7 +274,6 @@ func TestOptionReplyReplayIsIdempotentAndKeepsNewQuestion(t *testing.T) {
 }
 
 func TestOptionReplyReadFailureIsUnknownAndDoesNotWrite(t *testing.T) {
-	t.Parallel()
 	s, f, pr, j := currentQuestionTestSetup(t)
 	ctx := t.Context()
 	id := j.Issue.ID
@@ -327,7 +321,6 @@ func (h *writeThenFailHost) Comment(ctx context.Context, id string, c p.Comment)
 }
 
 func TestOptionReplyWriteUnconfirmedIsUnknownAndReconciles(t *testing.T) {
-	t.Parallel()
 	s, f, pr, j := currentQuestionTestSetup(t)
 	ctx := t.Context()
 	id := j.Issue.ID
@@ -371,7 +364,6 @@ func TestOptionReplyWriteUnconfirmedIsUnknownAndReconciles(t *testing.T) {
 // question must not produce a second comment; the original question is
 // completed once and the team keeps running.
 func TestOptionReplyNewRequestAfterUnconfirmedDoesNotDuplicate(t *testing.T) {
-	t.Parallel()
 	s, f, pr, j := currentQuestionTestSetup(t)
 	ctx := t.Context()
 	id := j.Issue.ID
@@ -397,7 +389,6 @@ func TestOptionReplyNewRequestAfterUnconfirmedDoesNotDuplicate(t *testing.T) {
 }
 
 func TestOptionReplyNewRequestAfterUnconfirmedDifferentAnswerConflicts(t *testing.T) {
-	t.Parallel()
 	s, f, pr, j := currentQuestionTestSetup(t)
 	ctx := t.Context()
 	id := j.Issue.ID
@@ -428,7 +419,6 @@ func TestOptionReplyNewRequestAfterUnconfirmedDifferentAnswerConflicts(t *testin
 }
 
 func TestOptionReplyUnconfirmedThenQuestionChangedKeepsNewQuestion(t *testing.T) {
-	t.Parallel()
 	s, f, pr, j := currentQuestionTestSetup(t)
 	ctx := t.Context()
 	id := j.Issue.ID
@@ -455,7 +445,6 @@ func TestOptionReplyUnconfirmedThenQuestionChangedKeepsNewQuestion(t *testing.T)
 }
 
 func TestOptionReplyConcurrentDuplicateWritesOnce(t *testing.T) {
-	t.Parallel()
 	s, f, pr, j := currentQuestionTestSetup(t)
 	ctx := t.Context()
 	id := j.Issue.ID
@@ -495,7 +484,6 @@ func TestOptionReplyConcurrentDuplicateWritesOnce(t *testing.T) {
 }
 
 func TestOptionReplyBeforeNewQuestionDoesNotClearIt(t *testing.T) {
-	t.Parallel()
 	s, f, pr, j := currentQuestionTestSetup(t)
 	ctx := t.Context()
 	id := j.Issue.ID
@@ -547,7 +535,6 @@ func TestOptionReplyBeforeNewQuestionDoesNotClearIt(t *testing.T) {
 }
 
 func TestOptionReplyUnconfirmedThenAlreadyAnsweredReplayIsIdempotent(t *testing.T) {
-	t.Parallel()
 	s, f, pr, j := currentQuestionTestSetup(t)
 	ctx := t.Context()
 	id := j.Issue.ID

@@ -16,7 +16,6 @@ import (
 )
 
 func TestStorageInventoryPhysicalAttribution(t *testing.T) {
-	t.Parallel()
 	s, _, _, _, _ := storageServer(t)
 	project, issue := "demo", "83"
 	path := filepath.Join(s.logdir(project, issue), "one.json")
@@ -53,7 +52,6 @@ func TestStorageInventoryPhysicalAttribution(t *testing.T) {
 }
 
 func TestStorageInventoryPermissionLeavesBudgetUnknown(t *testing.T) {
-	t.Parallel()
 	s, _, _, _, _ := storageServer(t)
 	dir := filepath.Join(s.root, "storage-history")
 	want := storageFailurePermissionDenied
@@ -84,7 +82,6 @@ func TestStorageInventoryPermissionLeavesBudgetUnknown(t *testing.T) {
 }
 
 func TestRetentionAllocatedSharedFileAndVerificationFailure(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	base := ret640Base(t, s)
@@ -169,7 +166,6 @@ func TestRetentionAllocatedSharedFileAndVerificationFailure(t *testing.T) {
 }
 
 func TestStorageInventoryArchiveNativeAndSupplement(t *testing.T) {
-	t.Parallel()
 	s, _, _, _, _ := storageServer(t)
 	project, issue := "demo", "84"
 	body := strings.Repeat("session transcript\n", 6000)
@@ -230,7 +226,6 @@ func TestStorageInventoryArchiveNativeAndSupplement(t *testing.T) {
 }
 
 func TestStorageInventoryNestedProjectsAndLocalCache(t *testing.T) {
-	t.Parallel()
 	s, _, _, _, _ := storageServer(t)
 	base := filepath.Join(s.root, "install")
 	runtime := filepath.Join(base, "runtime")
@@ -276,7 +271,6 @@ func TestStorageInventoryNestedProjectsAndLocalCache(t *testing.T) {
 }
 
 func TestCopyRetentionAllocatedUsesVerifiedReplacement(t *testing.T) {
-	t.Parallel()
 	s, clock, _, root, _ := storageServer(t)
 	now := clock.Now()
 	points := make([]trendPoint, 400)
@@ -310,7 +304,6 @@ func expectedAllocated(t *testing.T, path string) int64 {
 }
 
 func TestCleanupHistoryRotationRequiresDurableEvidence(t *testing.T) {
-	t.Parallel()
 	runs := []p.CleanupBatch{{Batch: "old", State: "completed"}, {Batch: "recovering", State: "started"}}
 	newRun := p.CleanupBatch{Batch: "new", State: "started"}
 	var seen []string
@@ -335,7 +328,6 @@ func TestCleanupHistoryRotationRequiresDurableEvidence(t *testing.T) {
 }
 
 func TestCopyRetentionHistoryRotationProtectsOriginal(t *testing.T) {
-	t.Parallel()
 	s, clock, _, root, _ := storageServer(t)
 	now := clock.Now()
 	old := []trendPoint{{At: now.Add(-30 * day), TotalBytes: 50}}

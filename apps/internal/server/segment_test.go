@@ -121,7 +121,6 @@ func TestSegmentPackRoundTrip(t *testing.T) {
 // the damage, the sweep keeps every source, and the status reads
 // corrupt — never silent truncation or a fabricated empty body.
 func TestSegmentCorruptFailsLoud(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	big, _ := segTestBody(t, int(segBodyMin)+1024)
@@ -171,7 +170,6 @@ func TestSegmentCorruptFailsLoud(t *testing.T) {
 // the segment store, the old records stay byte-identical queryable, and
 // a legacy archive written without segments reads beside a new one.
 func TestSegmentReopenAndLegacyMix(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	logEvent(t, s, j.Claim, "e1", "done", "first cycle", seed.head)

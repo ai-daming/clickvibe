@@ -15,7 +15,6 @@ import (
 )
 
 func TestArchivedFailureFactReadableBeforeAndAfterRunnerDiagnosticsExpiry(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	const fact = "key failure fact: checksum mismatch on delivered candidate"

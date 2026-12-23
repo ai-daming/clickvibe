@@ -48,7 +48,6 @@ func (h *reviewChannelHost) Comment(ctx context.Context, issue string, c p.Comme
 }
 
 func TestReviewChannelsRoundTrip816(t *testing.T) {
-	t.Parallel()
 	const discussion = "/api/issues/discussion?project=demo&issue=opaque"
 	s, f, pr, _ := setup(t, false)
 	host := &reviewChannelHost{fixture: f}

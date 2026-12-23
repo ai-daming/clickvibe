@@ -19,7 +19,6 @@ import (
 // message is still being delivered. A slow connector stays outside every
 // lock, so this exercises the same path concurrent Issue writes take.
 func TestOnIssueMessageConcurrentProjectsSerializeOneSubscriber(t *testing.T) {
-	t.Parallel()
 	pr := p.Project{Name: "demo", Kind: "local", Path: testRepo(t), Base: "main"}
 	s, err := New(t.TempDir(), []p.Project{pr}, map[string]p.Host{"demo": &fixture{}}, false)
 	if err != nil {

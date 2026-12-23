@@ -16,7 +16,6 @@ import (
 // no approval to inherit (fail closed), which covers legacy records too.
 
 func TestApprovalTraceCarriedIntoLaneSlot667(t *testing.T) {
-	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	ctx := t.Context()
 	j, r := readyFor(t, s, "opaque", "one.txt")
@@ -52,7 +51,6 @@ func TestApprovalTraceCarriedIntoLaneSlot667(t *testing.T) {
 // FIFO waiter keeps its evidence in its delivery record, and a cancel
 // clears the evidence together with the authorization.
 func TestApprovalTraceStaysWithFIFOAndNeverWithUnauthorized667(t *testing.T) {
-	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	ctx := t.Context()
 	// Unauthorized park: the candidate finishes after the target advanced,
@@ -94,7 +92,6 @@ func TestApprovalTraceStaysWithFIFOAndNeverWithUnauthorized667(t *testing.T) {
 // evaluation must treat that as no approval (fail closed), which this
 // persistence shape guarantees structurally.
 func TestApprovalTraceLegacyRecordCompat667(t *testing.T) {
-	t.Parallel()
 	var slot laneSlot
 	if err := json.Unmarshal([]byte(`{"stage":"wait","issue":"legacy","head":"abc","base":"base0"}`), &slot); err != nil {
 		t.Fatal(err)

@@ -71,7 +71,6 @@ func (h *baseRefreshRaceHost) Base(ctx context.Context) (string, error) {
 }
 
 func TestConcurrentBaseRefreshKeepsEachBaseline(t *testing.T) {
-	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	h := &baseRefreshRaceHost{
 		fixture:       f,
@@ -167,7 +166,6 @@ func (h *baseRefreshBlockingHost) baseCalls() int {
 }
 
 func TestBaseRefreshRechecksClaimAfterWaiting(t *testing.T) {
-	t.Parallel()
 	for _, mode := range []string{"revoke", "expire"} {
 		t.Run(mode, func(t *testing.T) {
 			s, f, pr, _ := setup(t, false)
@@ -280,7 +278,6 @@ func (h *baseRefreshScriptedHost) Base(ctx context.Context) (string, error) {
 }
 
 func TestBaseRefreshFailureSemantics(t *testing.T) {
-	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	refreshErr := waitErr("github fetch base: fatal: unable to access remote")
@@ -329,7 +326,6 @@ func TestBaseRefreshFailureSemantics(t *testing.T) {
 }
 
 func TestMaintenanceSkipsWhileRepositoryRefreshHeld(t *testing.T) {
-	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	ctx := t.Context()
 	branchName, head := deliverMerged(t, s, f)
@@ -363,7 +359,6 @@ func TestMaintenanceSkipsWhileRepositoryRefreshHeld(t *testing.T) {
 }
 
 func TestBaseRefreshParkedCandidateOnAdvancedBase(t *testing.T) {
-	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, r := ready(t, s)

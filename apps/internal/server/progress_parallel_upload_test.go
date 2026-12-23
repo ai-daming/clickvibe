@@ -24,7 +24,6 @@ func parallelProgressCommit(t *testing.T, repo string, meta p.ProgressCommitMeta
 }
 
 func TestExecGitParallelProgressUpload(t *testing.T) {
-	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, err := s.Claim(t.Context())
 	if err != nil || j.Claim == "" {
@@ -237,7 +236,6 @@ func (b *expireProgressBody) Read(data []byte) (int, error) {
 }
 
 func TestExecGitDeliveryRejectsProgressAncestor(t *testing.T) {
-	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	j, err := s.Claim(t.Context())
 	if err != nil || j.Claim == "" {
@@ -268,7 +266,6 @@ func TestExecGitDeliveryRejectsProgressAncestor(t *testing.T) {
 }
 
 func TestReadProgressRefRejectsBrokenExactRef(t *testing.T) {
-	t.Parallel()
 	_, _, pr, _ := setup(t, false)
 	ref, _ := p.ProgressRef("opaque")
 	path := gitTest(t, pr.Path, "rev-parse", "--path-format=absolute", "--git-path", ref)

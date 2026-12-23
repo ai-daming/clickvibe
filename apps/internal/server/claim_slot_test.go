@@ -39,7 +39,6 @@ func slotJob(t *testing.T, s *Server, op string, want int) p.Job {
 }
 
 func TestRestrictedClaims(t *testing.T) {
-	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	h := &pageHost{fixture: f, pages: [][]p.Issue{f.issues}}
 	s.hosts[pr.Name] = h
@@ -66,7 +65,6 @@ func TestRestrictedClaims(t *testing.T) {
 }
 
 func TestQueuePollResolvesHostedCIWithoutSelection(t *testing.T) {
-	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	gate := &gated{fixture: f, state: "pending"}
 	s.hosts[pr.Name] = gate
@@ -93,7 +91,6 @@ func TestQueuePollResolvesHostedCIWithoutSelection(t *testing.T) {
 }
 
 func TestQueuePollDiscard(t *testing.T) {
-	t.Parallel()
 	for _, mode := range []string{"cancel", "write"} {
 		t.Run(mode, func(t *testing.T) {
 			s, f, pr, root := setup(t, false)
@@ -131,7 +128,6 @@ func TestQueuePollDiscard(t *testing.T) {
 }
 
 func TestQueuePollSkipsBusyProject(t *testing.T) {
-	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	parkOne(t, s, f, pr)
 	busy := p.Project{Name: "alpha", Kind: "local", Path: testRepo(t), Base: "main"}
@@ -163,7 +159,6 @@ func TestQueuePollSkipsBusyProject(t *testing.T) {
 // parked patch, report its result and let the Server hold the unapproved
 // synthesized candidate until a human approves that exact head.
 func TestQueuePollFullRunner(t *testing.T) {
-	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	candidateFile(t, pr, "one.txt", "one")
 	j, r := parkOne(t, s, f, pr)

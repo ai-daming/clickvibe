@@ -121,7 +121,6 @@ func cleanup768ExpiredArtifact(t *testing.T, s *Server, j p.Job) (string, string
 // its team can write events. After the host answers, A's own cleanup
 // completes normally.
 func TestCleanup768HostReadPermitsSameProjectClaimAndWrite(t *testing.T) {
-	t.Parallel()
 	s, f, j, _, _ := setupTwoIssues(t)
 	digest, body := cleanup768ExpiredArtifact(t, s, j)
 	gh := newCleanupGateHost(f, j.Issue.ID)
@@ -151,7 +150,6 @@ func TestCleanup768HostReadPermitsSameProjectClaimAndWrite(t *testing.T) {
 // time written while the host read is in flight makes both passes
 // disagree and the whole round is refused with every record kept.
 func TestCleanup768StaleCycleKeepsRecords(t *testing.T) {
-	t.Parallel()
 	s, f, j, m, _ := setupTwoIssues(t)
 	_ = m
 	digest, _ := cleanup768ExpiredArtifact(t, s, j)
@@ -187,7 +185,6 @@ func TestCleanup768StaleCycleKeepsRecords(t *testing.T) {
 // mark under the held authority and refuses the round without touching
 // any artifact.
 func TestCleanup768DecisionTurnedNonTerminalKeepsRecords(t *testing.T) {
-	t.Parallel()
 	s, f, j, _, _ := setupTwoIssues(t)
 	digest, _ := cleanup768ExpiredArtifact(t, s, j)
 	gh := newCleanupGateHost(f, j.Issue.ID)
@@ -221,7 +218,6 @@ func TestCleanup768DecisionTurnedNonTerminalKeepsRecords(t *testing.T) {
 // A claim that arrived while the host read was in flight makes the issue
 // active again: the round is refused and nothing is reclaimed.
 func TestCleanup768LeaseArrivedDuringReadKeepsRecords(t *testing.T) {
-	t.Parallel()
 	s, f, j, _, _ := setupTwoIssues(t)
 	digest, _ := cleanup768ExpiredArtifact(t, s, j)
 	gh := newCleanupGateHost(f, j.Issue.ID)
@@ -253,7 +249,6 @@ func TestCleanup768LeaseArrivedDuringReadKeepsRecords(t *testing.T) {
 // conservatively — the referenced content survives untouched, and the
 // next round re-plans against the newer authority.
 func TestCleanup768NewReferenceDuringReadBlocksReclaim(t *testing.T) {
-	t.Parallel()
 	s, f, j, _, _ := setupTwoIssues(t)
 	digest, body := cleanup768ExpiredArtifact(t, s, j)
 	gh := newCleanupGateHost(f, j.Issue.ID)
@@ -283,7 +278,6 @@ func TestCleanup768NewReferenceDuringReadBlocksReclaim(t *testing.T) {
 // A failing host keeps every record: the round is refused with a
 // redactable diagnostic and nothing is reclaimed.
 func TestCleanup768HostFailureKeepsRecords(t *testing.T) {
-	t.Parallel()
 	s, f, j, _, _ := setupTwoIssues(t)
 	digest, _ := cleanup768ExpiredArtifact(t, s, j)
 	// A host whose Get always fails: the round must refuse with a
@@ -338,7 +332,6 @@ func waitCleanupRecord(t *testing.T, s *Server, issue string) <-chan p.CleanupBa
 // absent one: the manual entry refuses up front with the bounded cause
 // and keeps every artifact and record.
 func TestCleanup768CorruptMarkBeforeVerificationKeepsRecords(t *testing.T) {
-	t.Parallel()
 	s, _, j, _, _ := setupTwoIssues(t)
 	digest, _ := cleanup768ExpiredArtifact(t, s, j)
 	if err := os.WriteFile(s.endmarkPath("demo", j.Issue.ID), []byte("{not json"), 0o600); err != nil {
@@ -361,7 +354,6 @@ func TestCleanup768CorruptMarkBeforeVerificationKeepsRecords(t *testing.T) {
 // gate's second pass refuse instead of collapsing into "changed": the
 // round reports the cause and keeps every record.
 func TestCleanup768CorruptMarkDuringHostReadKeepsRecords(t *testing.T) {
-	t.Parallel()
 	s, f, j, _, _ := setupTwoIssues(t)
 	digest, _ := cleanup768ExpiredArtifact(t, s, j)
 	gh := newCleanupGateHost(f, j.Issue.ID)

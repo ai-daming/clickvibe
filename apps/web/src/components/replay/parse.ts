@@ -284,6 +284,27 @@ function parseMember(v: unknown, notes: string[]): ReplayMember | null {
     const clean = reviews.filter((n) => n >= 1)
     if (clean.length) m.reviews = Array.from(new Set(clean)).sort((a, b) => a - b)
   }
+  if (Array.isArray(v.conversation)) {
+    m.conversation = v.conversation.flatMap((item) => {
+      if (!isRecord(item)) return []
+      const from = str(item.from)
+      const to = str(item.to)
+      if (!from || (id !== from && id !== to)) return []
+      return [{ id: str(item.id), from, to, time: str(item.time), missing: bool(item.missing) }]
+    })
+  }
+  if (Array.isArray(v.actions)) {
+    m.actions = v.actions.flatMap((item) => {
+      if (!isRecord(item)) return []
+      const kind = str(item.kind)
+      const time = str(item.time)
+      if (!kind || !time) return []
+      return [{
+        id: str(item.id), kind, time, text: str(item.text), to: str(item.to),
+        round: isCount(item.round) && item.round > 0 ? item.round : undefined,
+      }]
+    })
+  }
   return m
 }
 
@@ -324,6 +345,7 @@ export function parseReplayReport(raw: unknown, project: string, issue: string):
 
   const report: ReplayReport = { project, issue, members, review, notes }
   if (isCount(raw.unattributed) && raw.unattributed > 0) report.unattributed = raw.unattributed
+  if (raw.archive_incomplete === true) report.archive_incomplete = true
   const active = str(raw.active_session)
   if (active) report.active_session = active
   const delivery = parseDelivery(raw.delivery, notes)

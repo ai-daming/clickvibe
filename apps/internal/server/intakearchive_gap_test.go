@@ -9,7 +9,6 @@ import (
 )
 
 func TestIntakeArchiveMissingAttachmentGapMarker(t *testing.T) {
-	t.Parallel()
 	s := intakeEnvFor(t)
 	ctx := t.Context()
 	scope := intakeScope("gap-conv")

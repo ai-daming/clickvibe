@@ -12,7 +12,6 @@ import (
 // barge ahead of a queued waiter on any of the three stages.
 
 func TestTryLockIssueSucceedsWhenFreeAndBlocksSameKey(t *testing.T) {
-	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	ctx := t.Context()
 
@@ -39,7 +38,6 @@ func TestTryLockIssueSucceedsWhenFreeAndBlocksSameKey(t *testing.T) {
 }
 
 func TestTryLockIssueAfterUnlockReclaimsEntry(t *testing.T) {
-	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	ctx := t.Context()
 
@@ -59,7 +57,6 @@ func TestTryLockIssueAfterUnlockReclaimsEntry(t *testing.T) {
 }
 
 func TestTryLockIssueFailsWhileLegacyProjectLockHeld(t *testing.T) {
-	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	ctx := t.Context()
 
@@ -76,7 +73,6 @@ func TestTryLockIssueFailsWhileLegacyProjectLockHeld(t *testing.T) {
 }
 
 func TestTryLockIssueDoesNotBargeQueuedWaiter(t *testing.T) {
-	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	ctx := t.Context()
 
@@ -122,7 +118,6 @@ func TestTryLockIssueDoesNotBargeQueuedWaiter(t *testing.T) {
 }
 
 func TestTryLockIssueFailsWhileBlockingLockWaiterQueuedOnGate(t *testing.T) {
-	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	ctx := t.Context()
 
@@ -152,7 +147,6 @@ func TestTryLockIssueFailsWhileBlockingLockWaiterQueuedOnGate(t *testing.T) {
 }
 
 func TestTryLockIssueCanceledContextNeverAcquires(t *testing.T) {
-	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -172,7 +166,6 @@ func TestTryLockIssueCanceledContextNeverAcquires(t *testing.T) {
 }
 
 func TestTryLockIssueMergeRespectsMergeGuard(t *testing.T) {
-	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	ctx := t.Context()
 
@@ -211,7 +204,6 @@ func TestTryLockIssueMergeRespectsMergeGuard(t *testing.T) {
 }
 
 func TestTryLockIssueMergeOrderingMatchesLockIssueMerge(t *testing.T) {
-	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	ctx := t.Context()
 

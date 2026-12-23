@@ -423,7 +423,6 @@ func TestCollaborationSnapshotAndLatestEvent(t *testing.T) {
 }
 
 func TestSnapshotDisplayBoundaries(t *testing.T) {
-	t.Parallel()
 	snap := p.TeamSnapshot{Members: []p.MemberSnapshot{
 		{ID: "dev-runner-token", Role: "worker", State: "running"},
 		{ID: "_qa", Role: "private text", State: "private text", Activity: "git status"},

@@ -58,7 +58,6 @@ func pollReads(s *Server, j p.Job) []pollRead {
 }
 
 func TestPollingAllowsQueueProgress(t *testing.T) {
-	t.Parallel()
 	for _, op := range []string{p.ClaimAny, p.ClaimQueue} {
 		for _, stage := range []string{"checks", "verify"} {
 			t.Run(op+"/"+stage, func(t *testing.T) {
@@ -141,7 +140,6 @@ func TestPollingAllowsQueueProgress(t *testing.T) {
 }
 
 func TestPollingErrors(t *testing.T) {
-	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j := slotJob(t, s, p.ClaimAny, http.StatusOK)
@@ -169,7 +167,6 @@ func TestPollingErrors(t *testing.T) {
 }
 
 func TestPollingDuringEnrollment(t *testing.T) {
-	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j := slotJob(t, s, p.ClaimAny, http.StatusOK)
@@ -385,7 +382,6 @@ func TestPublishingDoesNotBlockSameProjectReadsOrRenewal(t *testing.T) {
 // in the same project: the claim completes and owns its lease while every
 // read is still held inside the Host.
 func TestPollingAllowsOrdinaryClaim(t *testing.T) {
-	t.Parallel()
 	for _, kind := range []struct{ name, method string }{
 		{"comments", "Comments"},
 		{"issue", "Get"},

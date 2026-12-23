@@ -25,7 +25,6 @@ func waitKeyedCount(t *testing.T, s *Server, want int) {
 }
 
 func TestKeyedLocksCancellationReclamationAndDistinctKeys(t *testing.T) {
-	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	ctx := t.Context()
 
@@ -102,7 +101,6 @@ func TestKeyedLocksCancellationReclamationAndDistinctKeys(t *testing.T) {
 }
 
 func TestKeyedLocksSameKeyNeverConcurrentUnderContention(t *testing.T) {
-	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	const workers = 24
 	var active, maxActive atomic.Int32
@@ -144,7 +142,6 @@ func TestKeyedLocksSameKeyNeverConcurrentUnderContention(t *testing.T) {
 }
 
 func TestKeyedLocksCancellationDuringLegacyExclusion(t *testing.T) {
-	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	lk := s.pl(pr.Name)
 	lk.Lock()
@@ -223,7 +220,6 @@ func TestKeyedLocksCancellationDuringLegacyExclusion(t *testing.T) {
 }
 
 func TestKeyedLocksExcludeMaintenanceAndEnrollment(t *testing.T) {
-	t.Parallel()
 	for _, kind := range []string{"issue", "request"} {
 		t.Run(kind, func(t *testing.T) {
 			s, _, pr, _ := setup(t, false)
@@ -264,7 +260,6 @@ func TestKeyedLocksExcludeMaintenanceAndEnrollment(t *testing.T) {
 }
 
 func TestKeyedLocksSameIssueAcrossProjectsIndependent(t *testing.T) {
-	t.Parallel()
 	mk := func(name string) (p.Project, *fixture) {
 		pr := p.Project{Name: name, Kind: "local", Path: testRepo(t), Base: "main"}
 		return pr, &fixture{issues: []p.Issue{{ID: "1", Title: "work"}}, base: seed.base}
@@ -292,7 +287,6 @@ func TestKeyedLocksSameIssueAcrossProjectsIndependent(t *testing.T) {
 }
 
 func TestLockedIssueMergeCancellationReleasesIssueKey(t *testing.T) {
-	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	ctx := t.Context()
 	lk := s.pl(pr.Name)
@@ -331,7 +325,6 @@ func TestLockedIssueMergeCancellationReleasesIssueKey(t *testing.T) {
 }
 
 func TestMigratedIssueWriteEntriesWaitCancelAndLeaveNoLateWrite(t *testing.T) {
-	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, _ := ready(t, s)

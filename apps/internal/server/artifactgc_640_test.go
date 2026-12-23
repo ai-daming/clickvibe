@@ -74,7 +74,6 @@ func ret640RunsTotal(runs []p.CleanupBatch) int64 {
 // 180 days, and a digest shared by temporary and permanent references is
 // never deleted.
 func TestArtifact640PermanentReferencesBoundaries(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	adir := s.artifactDir("demo", "opaque")
@@ -226,7 +225,6 @@ func TestArtifact640PermanentReferencesBoundaries(t *testing.T) {
 // actual released bytes, a repeated cleanup releases zero, and totals are
 // not double counted across phases.
 func TestArtifact640PreviewExecuteAndNoDoubleCount(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	base := ret640Base(t, s)
@@ -395,7 +393,6 @@ func TestArtifact640PreviewExecuteAndNoDoubleCount(t *testing.T) {
 // next execution reclaim it once. A fresh Server reconciles an interrupted
 // batch from observed disk state without double counting.
 func TestArtifact640FailureAndRestartReconcile(t *testing.T) {
-	t.Parallel()
 	s, f, project, root := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	body := strings.Repeat("verify-me-", 100)
@@ -514,7 +511,6 @@ func TestArtifact640FailureAndRestartReconcile(t *testing.T) {
 // reference arriving after a preview stops execution; corrupt archives
 // and damage give readable diagnostics and keep originals.
 func TestArtifact640ProtectionStates(t *testing.T) {
-	t.Parallel()
 	t.Run("external reopen preserves artifacts", func(t *testing.T) {
 		s, f, _, _ := setup(t, false)
 		j, _ := finishIssue(t, s, f)
@@ -728,7 +724,6 @@ func ret640StaleStarted(t *testing.T, s *Server, batch string, digest string, re
 // locks, before any later batch advances — the later batch then attributes
 // the actual release once, and a restart never recounts it.
 func TestArtifact640StaleStartedSettledBeforeAdvance(t *testing.T) {
-	t.Parallel()
 	s, f, project, root := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	body := strings.Repeat("stale-started-", 40)
@@ -787,7 +782,6 @@ func TestArtifact640StaleStartedSettledBeforeAdvance(t *testing.T) {
 // whose content a later batch already reclaimed and accounted — must
 // reconcile to the actual release, never the estimated estimate again.
 func TestArtifact640RestartReconcileHonorsLaterAttribution(t *testing.T) {
-	t.Parallel()
 	s, f, project, root := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	body := strings.Repeat("legacy-order-", 40)
@@ -844,7 +838,6 @@ func TestArtifact640RestartReconcileHonorsLaterAttribution(t *testing.T) {
 // recorded — is still counted, at the next execution entry under the
 // same locks, exactly once.
 func TestArtifact640RealInterruptionCountedAtEntry(t *testing.T) {
-	t.Parallel()
 	s, f, project, root := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	body := strings.Repeat("real-interrupt-", 40)
@@ -894,7 +887,6 @@ func TestArtifact640RealInterruptionCountedAtEntry(t *testing.T) {
 // is unreadable — no related cleanup action may advance: the original
 // stays in place and a readable diagnostic is returned.
 func TestArtifact640UnsettleableRecordBlocksAdvance(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	body := strings.Repeat("blocked-advance-", 40)

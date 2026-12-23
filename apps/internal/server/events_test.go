@@ -377,7 +377,6 @@ func (w *deadlineWriter) Write([]byte) (int, error) {
 }
 
 func TestEventsDrainInterruptsBlockedWrite(t *testing.T) {
-	t.Parallel()
 	s, _, _, _ := setup(t, false)
 	w := &deadlineWriter{httptest.NewRecorder(), make(chan struct{}), make(chan struct{})}
 	ctx, cancel := context.WithCancel(t.Context())

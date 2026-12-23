@@ -284,7 +284,6 @@ func TestUsageQueryLegacyLaunchWithoutEvidenceIsGap(t *testing.T) {
 // object still proves the request ran, and explicit zeros or real usage
 // on a failure keep their reported values.
 func TestUsageLegacyFailureTerminalShapes(t *testing.T) {
-	t.Parallel()
 	one := func(t *testing.T, body string) usage.Fact {
 		t.Helper()
 		ju, err := legacyJournalUsage([]byte(body))

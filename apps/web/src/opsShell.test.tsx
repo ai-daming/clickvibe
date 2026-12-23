@@ -18,7 +18,7 @@ afterEach(() => {
 })
 
 describe('OpsArea sub-navigation', () => {
-  it('renders the five subviews and switches between them', async () => {
+  it('keeps the existing system entries and switches between them', async () => {
     const user = userEvent.setup()
     vi.stubGlobal(
       'fetch',
@@ -31,7 +31,7 @@ describe('OpsArea sub-navigation', () => {
 
     const tablist = screen.getByRole('tablist', { name: '运维子视图' })
     expect(tablist).toBeInTheDocument()
-    for (const label of ['工单总览', '运行态', '留言板', '原始日志', '存储与回收']) {
+    for (const label of ['工单总览', '系统总览', 'Agent 留言板', '原始日志', '存储与回收', '模型用量']) {
       expect(screen.getByRole('tab', { name: label })).toBeInTheDocument()
     }
     // 工单总览 is the default subview.
@@ -61,8 +61,8 @@ describe('OpsArea sub-navigation', () => {
     // The shell's shared project-list read fails once and stays visible.
     expect(await screen.findByRole('alert')).toHaveTextContent('服务暂时不可用，请稍后重试')
 
-    await user.click(screen.getByRole('tab', { name: '留言板' }))
-    const postsView = screen.getByLabelText('留言板')
+    await user.click(screen.getByRole('tab', { name: 'Agent 留言板' }))
+    const postsView = screen.getByLabelText('Agent 留言板')
     // OpsPosts mounts its own redacted /api/posts error (500) without
     // leaking the server body, while the shell alert persists alongside it.
     const postsAlert = await within(postsView).findByRole('alert')
@@ -73,7 +73,7 @@ describe('OpsArea sub-navigation', () => {
     expect(alerts).toHaveLength(2)
     const texts = alerts.map((a) => a.textContent)
     expect(texts).toContain('服务暂时不可用，请稍后重试')
-    expect(texts).toContain('服务出现内部错误，请稍后重试')
+    expect(texts).toContain('留言加载失败：服务出现内部错误，请稍后重试')
 
     // Leaving the posts tab drops its own alert but keeps the shell error,
     // and switching subviews is not blocked by either error.
@@ -260,7 +260,15 @@ describe('App shell wiring', () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (path: string) => {
-        if (path.startsWith('/api/projects')) return jsonResponse(projectsResponse())
+        if (path === '/api/projects') return jsonResponse({ ...projectsResponse(), projects: ['demo', 'other'] })
+        if (path === '/api/status') {
+          return jsonResponse({
+            runners: [],
+            teams: [],
+            projects: [],
+            channels: { intake: { state: 'disabled' }, feishu: { state: 'disabled' } },
+          })
+        }
         if (path.startsWith('/api/conversations')) return jsonResponse({ conversations: [] })
         if (path.startsWith('/api/items')) return jsonResponse({ items: [] })
         throw new Error('unexpected fetch: ' + path)
@@ -268,17 +276,26 @@ describe('App shell wiring', () => {
     )
   }
 
-  it('switches to the ops area, walks its subviews, and returns to the workspace', async () => {
+  it('restores the system runtime page and filter independently of the workspace project', async () => {
     stubFetch()
     const user = userEvent.setup()
     render(<App />)
+    expect(await screen.findByLabelText('选择项目')).toHaveValue('demo')
     await user.click(screen.getByRole('tab', { name: '系统中心' }))
     expect(screen.getByLabelText('运维与观察')).toBeInTheDocument()
     expect(await screen.findByRole('tab', { name: '工单总览' })).toHaveAttribute('aria-selected', 'true')
-    await user.click(screen.getByRole('tab', { name: '运行态' }))
-    expect(screen.getByLabelText('运行态')).toBeInTheDocument()
+    await user.click(screen.getByRole('tab', { name: '项目运行状态' }))
+    const projectFilter = screen.getByLabelText('系统项目筛选')
+    const other = await within(projectFilter).findByRole('option', { name: 'other' })
+    await user.selectOptions(projectFilter, other)
     await user.click(screen.getByRole('tab', { name: '项目工作台' }))
     expect(screen.getByLabelText('会话列表')).toBeInTheDocument()
+    expect(screen.getByLabelText('选择项目')).toHaveValue('demo')
     expect(screen.queryByLabelText('运维与观察')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('tab', { name: '系统中心' }))
+    expect(screen.getByRole('tab', { name: '项目运行状态', selected: true })).toBeInTheDocument()
+    const restoredFilter = screen.getByLabelText('系统项目筛选')
+    await within(restoredFilter).findByRole('option', { name: 'other' })
+    expect(restoredFilter).toHaveValue('other')
   })
 })

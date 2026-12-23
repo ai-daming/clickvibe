@@ -198,7 +198,6 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 // the remote create, request "b" in the same project completes and both
 // issues come back distinct.
 func TestCreateDistinctRequestsAdvanceIndependently(t *testing.T) {
-	t.Parallel()
 	s, h, _ := withCreateHost(t)
 	ctx := t.Context()
 	h.blockRequest = hash("demo", "a")
@@ -238,7 +237,6 @@ func TestCreateDistinctRequestsAdvanceIndependently(t *testing.T) {
 // holder lands the receipt the parked caller reuses it — exactly one
 // remote create, both callers see the same issue.
 func TestCreateConcurrentSameRequestReusesOneIssue(t *testing.T) {
-	t.Parallel()
 	s, h, _ := withCreateHost(t)
 	ctx := t.Context()
 	h.blockRequest = hash("demo", "same")
@@ -291,7 +289,6 @@ func TestCreateConcurrentSameRequestReusesOneIssue(t *testing.T) {
 // different content is rejected without touching the remote, and a caller
 // queued behind a same-ID holder also sees the rejection, never the write.
 func TestCreateSameRequestDifferentPayloadRejected(t *testing.T) {
-	t.Parallel()
 	s, h, _ := withCreateHost(t)
 	ctx := t.Context()
 	if _, err := s.Create(ctx, "demo", "title", "body", "dup"); err != nil {
@@ -313,7 +310,6 @@ func TestCreateSameRequestDifferentPayloadRejected(t *testing.T) {
 // issue through the marker read — never a second create — the receipt is
 // persisted again, and later replays are answered from the receipt alone.
 func TestCreateReceiptLostThenRecovered(t *testing.T) {
-	t.Parallel()
 	s, h, root := withCreateHost(t)
 	ctx := t.Context()
 
@@ -350,7 +346,6 @@ func TestCreateReceiptLostThenRecovered(t *testing.T) {
 // marker before any further write, so the caller gets the landed issue,
 // the receipt is persisted, and exactly one remote create happened.
 func TestCreateAmbiguousResultRecoversImmediately(t *testing.T) {
-	t.Parallel()
 	s, h, _ := withCreateHost(t)
 	ctx := t.Context()
 
@@ -381,7 +376,6 @@ func TestCreateAmbiguousResultRecoversImmediately(t *testing.T) {
 // the same request key proceeds on the same mutex object — no late write,
 // no deadlock.
 func TestCreateCancelledWaiterCreatesNothing(t *testing.T) {
-	t.Parallel()
 	s, h, _ := withCreateHost(t)
 	ctx := t.Context()
 	legacy := s.pl("demo")
@@ -424,7 +418,6 @@ func TestCreateCancelledWaiterCreatesNothing(t *testing.T) {
 // replay still recovers the same issue, and the remote never sees a second
 // create.
 func TestCreateReceiptLostDifferentPayloadRejected(t *testing.T) {
-	t.Parallel()
 	s, h, root := withCreateHost(t)
 	ctx := t.Context()
 
@@ -453,7 +446,6 @@ func TestCreateReceiptLostDifferentPayloadRejected(t *testing.T) {
 // payload before the remote mutation still rejects it, while the exact
 // original payload recovers the existing issue.
 func TestCreateReceiptLostWhitespacePayloadRejected(t *testing.T) {
-	t.Parallel()
 	s, h, root := withCreateHostKind(t, "github")
 	h.githubShape = true
 	ctx := t.Context()
@@ -482,7 +474,6 @@ func TestCreateReceiptLostWhitespacePayloadRejected(t *testing.T) {
 // the marker becomes visible, a later retry recovers the original result
 // without ever creating again.
 func TestCreateUncertainReconcileOnlyUntilMarkerVisible(t *testing.T) {
-	t.Parallel()
 	s, h, _ := withCreateHostKind(t, "github")
 	h.githubShape = true
 	h.laggy = true
@@ -527,7 +518,6 @@ func TestCreateUncertainReconcileOnlyUntilMarkerVisible(t *testing.T) {
 // is a fact, a failed create that provably never landed is retried with one
 // new create, and no duplicate appears.
 func TestCreateRetryAfterDefiniteFailureRecovers(t *testing.T) {
-	t.Parallel()
 	s, h, _ := withCreateHost(t)
 	ctx := t.Context()
 
@@ -588,7 +578,6 @@ func TestCreatePreflightFailureWritesNothing(t *testing.T) {
 // the next call retries the whole create, and the eventual success must
 // create exactly one issue that later replays reuse.
 func TestCreateFailedPreflightStaysRetryable(t *testing.T) {
-	t.Parallel()
 	s, h, root := withCreateHostKind(t, "github")
 	h.githubShape = true
 	ctx := t.Context()
@@ -632,7 +621,6 @@ func TestCreateFailedPreflightStaysRetryable(t *testing.T) {
 // TestCreateUnparsablePreflightStaysRetryable pins the same regression for
 // the unparsable-search form of the preflight failure.
 func TestCreateUnparsablePreflightStaysRetryable(t *testing.T) {
-	t.Parallel()
 	s, h, _ := withCreateHostKind(t, "github")
 	h.githubShape = true
 	ctx := t.Context()

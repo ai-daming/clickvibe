@@ -30,7 +30,6 @@ func rfc(at time.Time) string { return at.UTC().Format(time.RFC3339Nano) }
 // reviewer recorded it (the Lead's bookkeeping decision and the Runner's
 // finish record are both excluded).
 func TestMilestoneProgressWhitelist(t *testing.T) {
-	t.Parallel()
 	observed := time.Now()
 	es := []p.Event{
 		ev("command", "worker", rfc(sameDayClock(14, 0))),
@@ -70,7 +69,6 @@ func TestMilestoneProgressWhitelist(t *testing.T) {
 // role is bad data and is stepped over, never surfaced, and a human audit
 // record never becomes a milestone at all.
 func TestMilestoneProgressRolePinned(t *testing.T) {
-	t.Parallel()
 	observed := time.Now()
 	good := func(kind, role string, m int) p.Event { e := ev(kind, role, rfc(sameDayClock(10, m))); return e }
 	es := []p.Event{
@@ -105,7 +103,6 @@ func TestMilestoneProgressRolePinned(t *testing.T) {
 // TestMilestoneProgressOrderAndBudget: the newest milestone renders first
 // and the stream never exceeds the protocol budget.
 func TestMilestoneProgressOrderAndBudget(t *testing.T) {
-	t.Parallel()
 	observed := time.Now()
 	es := []p.Event{}
 	base := sameDayClock(9, 0)
@@ -131,7 +128,6 @@ func TestMilestoneProgressOrderAndBudget(t *testing.T) {
 // bad data — the event is stepped over, never surfaced — and an empty or
 // all-bad stream renders nothing at all.
 func TestMilestoneProgressBadData(t *testing.T) {
-	t.Parallel()
 	observed := time.Now()
 	es := []p.Event{
 		ev("done", "worker", "not-a-clock"),
@@ -156,7 +152,6 @@ func TestMilestoneProgressBadData(t *testing.T) {
 // forwarded, because no display redaction is a reliable boundary for an
 // arbitrary credential.
 func TestMilestoneProgressActorLabels(t *testing.T) {
-	t.Parallel()
 	observed := time.Now()
 	long := strings.Repeat("长", 64)
 	es := []p.Event{

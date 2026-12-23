@@ -28,7 +28,6 @@ import (
 // details, both summaries must stay queryable with their own cycle
 // times, and a replay of an old stripped event still dedupes.
 func TestIssueArchiveRedeliveryCycle(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	ctx := context.Background()
 	j, _ := finishIssue(t, s, f)
@@ -138,7 +137,6 @@ func TestIssueArchiveRedeliveryCycle(t *testing.T) {
 // valid record answers 410, a corrupt or foreign marker answers a
 // distinct failure and is never served as expired.
 func TestArtifactExpiredTombstoneValidation(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	ctx := context.Background()
 	j, _ := finishIssue(t, s, f)
@@ -201,7 +199,6 @@ func TestArtifactExpiredTombstoneValidation(t *testing.T) {
 // path keeps its formal retention — its compressed copy really expires
 // at 180 days instead of surviving forever under the temporary category.
 func TestArtifactWorkPossibleSkipsExpiredAndElevatesFormal(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	ctx := context.Background()
 	j, _ := finishIssue(t, s, f)
@@ -279,7 +276,6 @@ func TestArtifactWorkPossibleSkipsExpiredAndElevatesFormal(t *testing.T) {
 // conservatively refuse the reclaim and keep every original; an
 // unreadable keeps marker counts as kept, never as unmarked.
 func TestArtifactReflockAndParentLinkRefused(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	ctx := context.Background()
 	j, _ := finishIssue(t, s, f)

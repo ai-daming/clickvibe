@@ -1097,7 +1097,6 @@ func TestRecordRoundInvitationObjectBatchBinding(t *testing.T) {
 // cannot stand behind the group it displaced, and an independent re-review
 // by the default reviewer decides after the unit.
 func TestFinishDeliveryWaitsForInvitedGroup(t *testing.T) {
-	t.Parallel()
 	members := []p.ReviewAssignment{
 		{Member: "a", Reviewer: "x", Guidance: "gv"},
 		{Member: "b", Reviewer: "x", Guidance: "gv"},

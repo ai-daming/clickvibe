@@ -204,7 +204,6 @@ func archiveE2ESetup(t *testing.T, root string, demo p.Project, beta p.Project, 
 func fakeServerURL(fake *fakeArchiveIntake) string { return fake.tokenURL }
 
 func TestIntakeArchiveEndToEndWebCallsDecisionsIssueRestart(t *testing.T) {
-	t.Parallel()
 	const token = "intake-e2e-token"
 	fake := &fakeArchiveIntake{token: token}
 	fakeSrv := httptest.NewServer(fake)

@@ -282,7 +282,6 @@ func TestIntakeSourcePrefersProjectCommitAndFailsOnFetchError(t *testing.T) {
 }
 
 func TestIntakeSourceFailureCause(t *testing.T) {
-	t.Parallel()
 	_, _, err := intakeRun(t.Context(), t.TempDir(), 4096, "grep", "-F", "-e", "hello")
 	if err == nil {
 		t.Fatal("expected error outside a git repository")

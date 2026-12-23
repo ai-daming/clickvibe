@@ -22,7 +22,6 @@ func (h *approvalContextHost) Publish(ctx context.Context, i p.Issue, branch, he
 }
 
 func TestApprovalContextProtectedDeliveryAndLegacyHold(t *testing.T) {
-	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	pr.ProtectedPaths = []string{"docs/**", "untouched.txt"}
 	s.hosts[pr.Name] = &approvalContextHost{f}
@@ -117,7 +116,6 @@ func TestApprovalContextProtectedDeliveryAndLegacyHold(t *testing.T) {
 }
 
 func TestApprovalContextMissingStatsDoesNotStopApproval(t *testing.T) {
-	t.Parallel()
 	s, h, pr := setupApprovalDelivery(t)
 	ctx := t.Context()
 	j, r := approvalDeliveryResult(t, s, map[string]string{"protected.txt": "candidate stats unavailable"})

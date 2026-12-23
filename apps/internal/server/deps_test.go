@@ -11,7 +11,6 @@ import (
 )
 
 func TestDependenciesParsing(t *testing.T) {
-	t.Parallel()
 	cases := []struct {
 		name, body string
 		want       []string
@@ -39,7 +38,6 @@ func TestDependenciesParsing(t *testing.T) {
 // actually parses, and their placeholder examples must never block a fresh
 // issue that was created straight from the template.
 func TestTemplateAndContractDependencyExamples(t *testing.T) {
-	t.Parallel()
 	templateRaw, err := os.ReadFile(filepath.Join("..", "..", "..", ".github", "ISSUE_TEMPLATE", "issue.md"))
 	if err != nil {
 		t.Fatal(err)
@@ -64,7 +62,6 @@ func TestTemplateAndContractDependencyExamples(t *testing.T) {
 // An issue that only fills in the template's dependency line is blocked while
 // the prerequisite stays open and becomes claimable once it closes.
 func TestTemplateFilledDependencyGatesClaim(t *testing.T) {
-	t.Parallel()
 	raw, err := os.ReadFile(filepath.Join("..", "..", "..", ".github", "ISSUE_TEMPLATE", "issue.md"))
 	if err != nil {
 		t.Fatal(err)
@@ -99,7 +96,6 @@ func TestTemplateFilledDependencyGatesClaim(t *testing.T) {
 // Platform-native blocking relations keep gating an issue whose body is the
 // untouched template; the template must neither bypass nor duplicate them.
 func TestTemplateBodyKeepsNativeBlockers(t *testing.T) {
-	t.Parallel()
 	raw, err := os.ReadFile(filepath.Join("..", "..", "..", ".github", "ISSUE_TEMPLATE", "issue.md"))
 	if err != nil {
 		t.Fatal(err)
@@ -119,7 +115,6 @@ func TestTemplateBodyKeepsNativeBlockers(t *testing.T) {
 }
 
 func TestItemBlockedByMergesAndNormalizes(t *testing.T) {
-	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	s.projects["demo"] = p.Project{Name: "demo", Repo: "acme/demo", Base: "main"}
 	s.projects["other"] = p.Project{Name: "other", Repo: "acme/other", Base: "main"}

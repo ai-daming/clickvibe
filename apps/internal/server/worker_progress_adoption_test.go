@@ -11,7 +11,6 @@ import (
 )
 
 func TestWorkerProgressReclaimsAdoptionOutsideFullSnapshot(t *testing.T) {
-	t.Parallel()
 	s, host, pr, _ := setup(t, false)
 	claim := func() p.Job {
 		t.Helper()
