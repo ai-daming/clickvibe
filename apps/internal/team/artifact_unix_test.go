@@ -27,3 +27,17 @@ func testArtifactLink(t *testing.T, target, link string) string {
 	}
 	return filepath.Base(link)
 }
+
+// testAuthPermissions records the permission identity of path for
+// before/after comparison and verifies it stays 0600.
+func testAuthPermissions(t *testing.T, path string) string {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected auth.json mode 0600, got %s", info.Mode().String())
+	}
+	return info.Mode().String()
+}
