@@ -159,6 +159,7 @@ type member struct {
 	recovered       *workResult // historical work carried by the current live delegation
 	answerOf        *workResult // only a clean answer may retain the immediately preceding result; guarded by t.mu
 	syncedBase      string      // #691 delivery and cv_sync baseline: the round base on resume, advanced by cv_sync; guarded by t.mu
+	sync            workerSyncState // #803 incremental progress sync: last server-confirmed HEAD/cleanliness of this clone; guarded by t.mu; reset per delegation round
 	// kind is the organizational role the Lead invited this reviewer with
 	// (empty delivery, specialist, consult), mustObject binds an
 	// object-only review: every formal handoff of that review must name
