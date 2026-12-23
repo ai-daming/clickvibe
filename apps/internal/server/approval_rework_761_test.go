@@ -26,6 +26,7 @@ import (
 func TestProtectedApprovalRework761(t *testing.T) {
 	for _, name := range []string{"same protected change", "different protected change"} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			changed := name == "different protected change"
 			const issue, request = "667", "web-approve-761"
 			pr := p.Project{Name: "demo", Kind: "local", Path: testRepo(t), Base: "main",
