@@ -225,39 +225,29 @@ func TestReviewerBriefCarriesExecutionFacts(t *testing.T) {
 	for _, want := range []string{
 		"Recent execution records",
 		"program-observed",
-		fmt.Sprintf("launcher=%s/%s", runtime.GOOS, runtime.GOARCH),
-		"entry=tool",
-		"outcome=passed",
-		"started",
-		cmd,
 		"a declared build target, the dispatching machine or a model's self-description is not an execution fact",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("reviewer prompt missing %q:\n%s", want, prompt)
 		}
 	}
-	// The record binds the pre-exec version of the worker's own worktree:
-	// the proof file did not exist yet at exec time, and the commit facts
-	// come from the launch-time snapshot, not from the reviewed candidate.
-	if !strings.Contains(prompt, "pre-exec") {
-		t.Errorf("reviewer prompt missing the pre-exec version facts:\n%s", prompt)
-	}
 	// The archived report.json of the very execution that produced the
-	// proof — the same record the handoff rendered — must match the prompt
-	// line exactly: original identifiers, launcher platform, outcome,
-	// command and pre-exec version, all for the same reviewer record.
+	// proof — the same record the handoff rendered — must be asserted on
+	// the single observed line for w1 carrying that quoted command, so an
+	// unrelated record elsewhere in the prompt cannot satisfy the check.
 	reps := readToolReports(t, sink)
 	var rep *checkReport
 	for i := range reps {
-		if reps[i].Member == "w1" {
+		if reps[i].Member == "w1" && strings.Contains(reps[i].Command, cmd) {
 			rep = &reps[i]
 		}
 	}
 	if rep == nil {
-		t.Fatalf("no archived tool report for member w1 in %v", reps)
+		t.Fatalf("no archived tool report for member w1 carrying %q in %v", cmd, reps)
 	}
-	if !strings.Contains(rep.Command, cmd) {
-		t.Fatalf("archived command %q does not carry %q", rep.Command, cmd)
+	line := observedToolLine(t, prompt, *rep)
+	if rep.Commit == "" {
+		t.Fatal("archived tool report has an empty commit")
 	}
 	for _, want := range []string{
 		"entry=" + rep.Phase,
@@ -266,14 +256,38 @@ func TestReviewerBriefCarriesExecutionFacts(t *testing.T) {
 		fmt.Sprintf("deleg=%d", rep.Delegation),
 		fmt.Sprintf("run#%d", rep.Seq),
 		fmt.Sprintf("launcher=%s/%s", rep.HostOS, rep.HostArch),
+		fmt.Sprintf("launcher=%s/%s", runtime.GOOS, runtime.GOARCH),
+		"started",
 		"outcome=" + rep.Outcome,
 		"command: " + strconv.Quote(rep.Command),
 		"pre-exec " + rep.Commit,
 	} {
-		if !strings.Contains(prompt, want) {
-			t.Errorf("reviewer prompt missing archived fact %q (report session=%s seq=%d):\n%s", want, rep.Session, rep.Seq, prompt)
+		if !strings.Contains(line, want) {
+			t.Errorf("observed w1 record line missing archived fact %q (report session=%s seq=%d):\n%s", want, rep.Session, rep.Seq, line)
 		}
 	}
+	if rep.HostOS != runtime.GOOS || rep.HostArch != runtime.GOARCH {
+		t.Errorf("archived launcher %s/%s does not match this test host %s/%s", rep.HostOS, rep.HostArch, runtime.GOOS, runtime.GOARCH)
+	}
+}
+
+// observedToolLine returns the single execution-record line for an
+// archived tool report, identified by its member and its quoted command,
+// so field assertions cannot be satisfied by an unrelated record
+// elsewhere in the prompt.
+func observedToolLine(t *testing.T, prompt string, rep checkReport) string {
+	t.Helper()
+	needle := "command: " + strconv.Quote(rep.Command)
+	var lines []string
+	for _, ln := range strings.Split(prompt, "\n") {
+		if strings.Contains(ln, "member="+rep.Member) && strings.Contains(ln, needle) {
+			lines = append(lines, ln)
+		}
+	}
+	if len(lines) != 1 {
+		t.Fatalf("expected exactly one observed record line for member=%s with %s, got %d:\n%s", rep.Member, needle, len(lines), strings.Join(lines, "\n"))
+	}
+	return lines[0]
 }
 
 // execFactsSink archives evidence originals on disk the way the Server's
@@ -333,8 +347,8 @@ func readToolReports(t *testing.T, sink *execFactsSink) []checkReport {
 
 // TestReviewerBriefCarriesLeadDeclarationOnly: the #805 shape — the Lead's
 // cv_review summary declares an original/replaced/untested split plus a
-// contradictory platform claim (macOS while the only observed launcher is
-// this test host). The summary must reach the reviewer as the Lead's
+// contradictory platform claim (macOS on Linux, Linux on macOS — the
+// opposite of this test host's observed launcher). The summary must reach the reviewer as the Lead's
 // declaration, kept separate from the program-observed execution records,
 // which still carry the actual launcher identity — the declaration is never
 // rendered as an execution fact.
@@ -344,7 +358,17 @@ func TestReviewerBriefCarriesLeadDeclarationOnly(t *testing.T) {
 	job.Base = headSHA(t, repo)
 	job.Branch = "clickvibe/declaration-only"
 	cmd := "echo declaration-proof > proof.txt"
-	declaration := "w1 reports the original path ran on macOS, the temporary wrapper replaced the replaced suite, and the untested remainder was skipped"
+	// Mirror the #805 shape: the material claimed a platform the run was
+	// not observed on. Pick the claim that contradicts this test host's
+	// actual launcher — macOS on Linux, Linux on macOS — so the test holds
+	// on either platform.
+	declared := "macOS"
+	contradictory := "launcher=darwin"
+	if runtime.GOOS == "darwin" {
+		declared = "Linux"
+		contradictory = "launcher=linux"
+	}
+	declaration := fmt.Sprintf("w1 reports the original CLI ran the checks on %s, the temporary sandbox launcher wrapper replaced the sandbox launcher, and the sandbox itself is untested", declared)
 	models := p.Models{MaxWorkers: 1,
 		Lead: fakeModelIn(t, bin, "lead", "", []string{
 			`{"name":"cv_assign","arguments":{"assignments":[{"id":"w1","task":"run the proof command"}]}}`,
@@ -384,13 +408,16 @@ func TestReviewerBriefCarriesLeadDeclarationOnly(t *testing.T) {
 		t.Errorf("the Lead's declaration must not be rendered inside the execution-facts section:\n%s", prompt)
 	}
 	// The observed records keep the actual launcher identity; the
-	// contradictory macOS claim never becomes a launcher fact.
+	// contradictory claim never becomes a launcher fact. Only the
+	// launcher that contradicts this host is banned — on macOS the actual
+	// launcher itself is darwin and must stay required.
 	observed := prompt[section:]
-	if !strings.Contains(observed, fmt.Sprintf("launcher=%s/%s", runtime.GOOS, runtime.GOARCH)) {
-		t.Errorf("observed records must carry the actual launcher:\n%s", observed)
+	actual := fmt.Sprintf("launcher=%s/%s", runtime.GOOS, runtime.GOARCH)
+	if !strings.Contains(observed, actual) {
+		t.Errorf("observed records must carry the actual launcher %s:\n%s", actual, observed)
 	}
-	if strings.Contains(observed, "launcher=darwin") || strings.Contains(observed, "launcher=macos") {
-		t.Errorf("the declared platform must not appear as an observed launcher:\n%s", observed)
+	if strings.Contains(observed, contradictory) {
+		t.Errorf("the declared platform must not appear as an observed launcher (%s):\n%s", contradictory, observed)
 	}
 	// And the declaration's scope wording stays a claim: the observed
 	// record is exactly the command that ran, quoted from the archive.
