@@ -19,8 +19,9 @@ async function fetchAllBoardReads(): Promise<BoardReadView[]> {
     const path =
       '/api/board-reads?limit=' + BOARD_READ_PAGE_LIMIT +
       (before ? '&before=' + encodeURIComponent(before) : '')
-    const d = await apiGet<BoardReadsResponse>(path)
-    const reads = Array.isArray(d.reads) ? d.reads : []
+    const data = await apiGet<BoardReadsResponse>(path)
+    const reads = data?.reads
+    if (!Array.isArray(reads)) throw new Error('阅读记录响应格式无效')
     for (const r of reads) {
       if (!r || typeof r.id !== 'string' || !r.id) {
         throw new Error('阅读记录响应格式无效')

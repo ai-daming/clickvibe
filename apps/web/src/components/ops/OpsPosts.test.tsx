@@ -344,6 +344,56 @@ describe('OpsPosts', () => {
     expect(fetchMock.mock.calls.filter(([path]) => path === '/api/posts')).toHaveLength(1)
   })
 
+  it('retries a successful response with a missing read list without losing posts', async () => {
+    const user = userEvent.setup()
+    let readsResponse: { reads?: BoardReadView[] } = {}
+    const fetchMock = vi.fn(async (path: string) => {
+      if (path.startsWith('/api/board-reads')) return jsonResponse(readsResponse)
+      return jsonResponse({ posts: [makePost()] })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<OpsPosts {...props()} />)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('阅读记录响应格式无效')
+    expect(screen.getByText(/留言正文/)).toBeVisible()
+    expect(screen.getByRole('button', { name: '阅读记录加载失败' })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: '谁看过 · 阅读 0 次' })).toBeNull()
+
+    readsResponse = { reads: [] }
+    await user.click(screen.getByRole('button', { name: '重试阅读记录' }))
+    expect(await screen.findByRole('button', { name: '谁看过 · 阅读 0 次' })).toBeEnabled()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(fetchMock.mock.calls.filter(([path]) => path === '/api/posts')).toHaveLength(1)
+  })
+
+  it('keeps confirmed read details when a later page returns a non-array read list', async () => {
+    const user = userEvent.setup()
+    let refresh = false
+    const fetchMock = vi.fn(async (path: string) => {
+      if (!path.startsWith('/api/board-reads')) {
+        return jsonResponse({ posts: [makePost(), makePost({ id: 'p2', text: '另一条留言' })] })
+      }
+      if (!refresh) return jsonResponse({ reads: [makeRead()] })
+      if (path.includes('before=')) return jsonResponse({ reads: {} })
+      return jsonResponse({
+        reads: Array.from({ length: 100 }, (_, i) => makeRead({ id: `new-${i}`, post_ids: ['p2'] })),
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<OpsPosts {...props()} />)
+
+    expect(await screen.findByRole('button', { name: '谁看过 · 阅读 1 次' })).toBeEnabled()
+    refresh = true
+    await user.click(screen.getByRole('button', { name: '刷新' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('阅读记录响应格式无效')
+    expect(fetchMock).toHaveBeenCalledWith('/api/board-reads?limit=100&before=new-99', expect.anything())
+    expect(screen.getByText('另一条留言')).toBeVisible()
+    expect(screen.getByRole('button', { name: '阅读记录加载失败' })).toBeDisabled()
+    await user.click(screen.getByRole('button', { name: '谁看过 · 已知阅读 1 次' }))
+    expect(within(screen.getByRole('list', { name: '阅读明细' })).getByText('评审员（reviewer）')).toBeVisible()
+  })
+
   it('recovers read statistics on the next search after a read failure', async () => {
     const user = userEvent.setup()
     let failReads = true
@@ -550,11 +600,12 @@ describe('OpsPosts', () => {
     let ok = false
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () =>
-        ok
+      vi.fn(async (path: string) => {
+        if (path.startsWith('/api/board-reads')) return jsonResponse({ reads: [] })
+        return ok
           ? jsonResponse({ posts: [makePost({ text: '恢复后的留言' })] } satisfies PostsResponse)
-          : jsonResponse({}, 503),
-      ),
+          : jsonResponse({}, 503)
+      }),
     )
     render(<OpsPosts {...props()} />)
     expect(await screen.findByRole('alert')).toHaveTextContent('服务暂时不可用，请稍后重试')
@@ -1011,8 +1062,8 @@ describe('OpsPosts', () => {
   it('degrades malformed Markdown to readable text without crashing', async () => {
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () =>
-        jsonResponse({
+      routeByPath({
+        '/api/posts': {
           posts: [
             makePost({
               id: 'p1',
@@ -1023,8 +1074,9 @@ describe('OpsPosts', () => {
               text: '独立的 **未闭合强调 和 [未闭合链接',
             }),
           ],
-        } satisfies PostsResponse),
-      ),
+        } satisfies PostsResponse,
+        '/api/board-reads': { reads: [] },
+      }),
     )
     render(<OpsPosts {...props()} />)
 
