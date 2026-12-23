@@ -64,8 +64,20 @@ func (t *team) validateReviewHandoff(m *member, op *operation) error {
 		rounds = append([]protocol.Review(nil), t.rounds...)
 	}
 	t.mu.Unlock()
+	// An object-bound invitation already knows the material the reviewer is
+	// judging: the program fills the invited object and its archived digest,
+	// so the reviewer never repeats them. Every explicit value an older
+	// client still supplies is checked against that binding — a wrong name or
+	// digest refuses the handoff instead of silently widening it or falling
+	// back to the complete candidate.
+	if m.mustObject != "" && op.Object == "" {
+		op.Object = m.mustObject
+	}
 	if op.ObjectDigest != "" && op.Object == "" {
 		return fmt.Errorf("an object digest needs the object it digests")
+	}
+	if m.mustObject != "" && op.Object != m.mustObject {
+		return fmt.Errorf("this review is bound to object %q, not %q: a bound review cannot be restated as another object or as the whole candidate", m.mustObject, op.Object)
 	}
 	if op.Object != "" {
 		archived, err := t.resolveArtifact(op.Object)
@@ -83,9 +95,6 @@ func (t *team) validateReviewHandoff(m *member, op *operation) error {
 		// object republished before the record is built is refused instead
 		// of silently rebinding the review to different bytes.
 		op.lockedDigest = archived
-	}
-	if m.mustObject != "" && op.Object != m.mustObject {
-		return fmt.Errorf("this review is bound to object %q; state every formal decision through that object so the record binds the reviewed content", m.mustObject)
 	}
 	if err := protocol.ValidateFindingRefs(rounds, op.Findings); err != nil {
 		return err
@@ -202,6 +211,15 @@ func (t *team) buildReviewRecord(rev *member, op operation, cand, decision strin
 	// The actual team member is bound explicitly; Reviewer stays the
 	// definition the judgment ran under.
 	rec.Member = rev.id
+	if rev.mustObject != "" && op.Object == "" {
+		// A bound review's accepted handoff carries the invited object the
+		// program filled in; an operation without it never passed the tool
+		// boundary and must not enter the record as a complete-candidate one.
+		return protocol.Review{}, fmt.Errorf("this review is bound to object %s: the handoff was never accepted at the tool boundary; a record binds only the digest the accepted handoff locked", rev.mustObject)
+	}
+	if rev.mustObject != "" && op.Object != rev.mustObject {
+		return protocol.Review{}, fmt.Errorf("this review is bound to object %q, not %q: a record never binds another object or the whole candidate", rev.mustObject, op.Object)
+	}
 	if op.Object != "" {
 		archived, err := t.resolveArtifact(op.Object)
 		if err != nil {
@@ -212,6 +230,9 @@ func (t *team) buildReviewRecord(rev *member, op operation, cand, decision strin
 		}
 		if archived != op.lockedDigest {
 			return protocol.Review{}, fmt.Errorf("object %s: the archived content changed after the handoff was accepted (%s → %s); restate the handoff over the current object — a record never silently rebinds new content", op.Object, op.lockedDigest, archived)
+		}
+		if rev.mustObjectDigest != "" && archived != rev.mustObjectDigest {
+			return protocol.Review{}, fmt.Errorf("object %s: the archived content changed since this review was invited (invited digest %s, now %s); the record must bind the invited content", op.Object, short(rev.mustObjectDigest), short(archived))
 		}
 		rec.Object = op.Object
 		rec.ObjectDigest = archived
