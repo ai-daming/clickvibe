@@ -13,11 +13,19 @@ export type OpsSubview = 'overview' | 'runtime' | 'posts' | 'logs' | 'storage' |
 export const OPS_SUBVIEWS: { id: OpsSubview; label: string }[] = [
   { id: 'overview', label: '工单总览' },
   { id: 'runtime', label: '运行态' },
-  { id: 'posts', label: '留言板' },
+  { id: 'posts', label: 'Agent 留言板' },
   { id: 'logs', label: '原始日志' },
   { id: 'storage', label: '存储与回收' },
   { id: 'usage', label: '模型用量' },
 ]
+
+export interface BoardScope {
+  view: 'posts' | 'members'
+  member: string
+  keyword: string
+}
+
+export const DEFAULT_BOARD_SCOPE: BoardScope = { view: 'posts', member: '', keyword: '' }
 
 /**
  * The workspace jump target: open the conversation / development dialog of
