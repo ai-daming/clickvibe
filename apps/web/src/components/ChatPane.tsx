@@ -9,6 +9,7 @@ import ApproveButton, { type ApprovalProps } from './ApproveButton'
 import ChatHeader from './ChatHeader'
 import ChatTimeline from './ChatTimeline'
 import { scopedChatItem } from './chatIssueState'
+import { useBodyDecision } from './useBodyDecision'
 import type { OpsLocateTarget } from './ops/contracts'
 
 export { devDividerApplies, devDividerIndex } from './ChatTimeline'
@@ -339,18 +340,24 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
     ...(actionText ? { text: actionText } : {}),
   })
 
-  const decideBody = async (accept: boolean) => {
-    if (!item?.proposal) return
-    await submitAction(accept ? 'adopt_body' : 'reject_body', '/api/issues/body', {
-      accept,
-      digest: item.proposal.id ?? item.proposal.digest,
-    })
-  }
+  const bodyDecision = useBodyDecision({
+    item,
+    actionBusy,
+    onActionBusyChange,
+    onRefresh,
+  })
 
   return (
     <section aria-label="对话" className="flex h-full min-h-0 flex-col">
-      <ChatHeader conv={conv} item={item} modelEnabled={modelEnabled} actionBusy={actionBusy || !!pendingAction} onAction={doAction} />
-      <ChatTimeline conv={conv} item={item} onLocate={onLocate} issueMessages={issueMessages} hideLastDraftText={draft?.isLast ?? false} />
+      <ChatHeader conv={conv} item={item} modelEnabled={modelEnabled} actionBusy={actionBusy || !!pendingAction || bodyDecision.busy} onAction={doAction} />
+      <ChatTimeline
+        conv={conv}
+        item={item}
+        onLocate={onLocate}
+        issueMessages={issueMessages}
+        hideLastDraftText={draft?.isLast ?? false}
+        bodyDecision={bodyDecision}
+      />
 
       <div className="max-h-[55dvh] shrink-0 space-y-2 overflow-y-auto border-t border-line px-4 py-3">
         {draft && (
@@ -408,27 +415,6 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
           <div className="rounded-xl bg-danger/10 px-3 py-2 text-sm text-danger" role="status" data-testid="decision-waiting">
             {item.status === 'needs_input' ? '团队已交回工单。工单正在等待你的答复，答复后等待领取。' : 'Lead 正在等待你的答复。'}
             {item.detail && <p>{item.detail}</p>}
-          </div>
-        )}
-        {item?.proposal && (
-          <div className="rounded-xl bg-surfaceRaised p-3 ring-1 ring-line" data-testid="decision-proposal">
-            <h3 className="text-sm font-semibold">Lead 提议修改 Issue 正文</h3>
-            {item.proposal.reason && <p className="mt-1 text-xs text-inkMuted">原因：{item.proposal.reason}</p>}
-            <details className="mt-1 text-sm">
-              <summary className="cursor-pointer text-inkMuted">查看修改前后的正文</summary>
-              <div className="mt-1 grid gap-2 text-xs md:grid-cols-2">
-                <pre className="whitespace-pre-wrap rounded bg-surface p-2">{item.issue.body || '（空）'}</pre>
-                <pre className="whitespace-pre-wrap rounded bg-surface p-2">{item.proposal.body || ''}</pre>
-              </div>
-            </details>
-            <div className="mt-2 flex gap-2">
-              <button type="button" disabled={actionBusy || !!pendingAction} onClick={() => void decideBody(true)} className="rounded-lg bg-accent px-3 py-1 text-sm text-white">
-                采纳修改
-              </button>
-              <button type="button" disabled={actionBusy || !!pendingAction} onClick={() => void decideBody(false)} className="rounded-lg border border-line px-3 py-1 text-sm">
-                拒绝修改
-              </button>
-            </div>
           </div>
         )}
         {actionError && (
@@ -547,8 +533,13 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
 
 function composerRecipient(devMode: boolean, item: Item | undefined, activeLead: boolean) {
   if (!devMode) return { label: '需求讨论 · 私有', placeholder: '继续描述或补充需求…' }
-  if (activeLead) return { label: 'Lead · 同步至工单评论', placeholder: '给 Lead 留言…' }
-  if (item?.status === 'needs_input') return { label: '答复 · 同步至工单评论', placeholder: '输入答复…' }
+  const proposalNote = item?.proposal
+    ? '正文修改提案请在「工单正文」中采纳或拒绝；这里的留言不会代替正文决定。'
+    : ''
+  if (activeLead) return { label: 'Lead · 同步至工单评论', detail: proposalNote || undefined, placeholder: '给 Lead 留言…' }
+  if (item?.status === 'needs_input') {
+    return { label: '答复 · 同步至工单评论', detail: proposalNote || undefined, placeholder: '输入答复…' }
+  }
 
   const detail = item?.progress?.stage === '等待合入' ? '当前在合并队列。留言不会立即暂停合并。' : {
     available: '当前无活跃团队，等待团队领取。',
@@ -559,7 +550,7 @@ function composerRecipient(devMode: boolean, item: Item | undefined, activeLead:
     closed: '工单已关闭。',
     cancelled: '工单已取消。',
   }[item?.status ?? ''] ?? '当前团队状态待确认。'
-  return { label: '工单留言', detail: [detail, item?.detail].filter(Boolean).join(' '), placeholder: '在工单中留言…' }
+  return { label: '工单留言', detail: [detail, item?.detail, proposalNote].filter(Boolean).join(' '), placeholder: '在工单中留言…' }
 }
 
 function DraftConfirmButton({ onConfirm, busy, ackRequired }: { onConfirm: () => void; busy: boolean; ackRequired?: boolean }) {
