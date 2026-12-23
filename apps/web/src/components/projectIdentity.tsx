@@ -126,7 +126,7 @@ export function projectReadNotices(
   if (read.error) {
     notices.push(
       info
-        ? `读取项目资料失败（读取范围：/api/status · 项目 ${name}）：${read.error}。已保留上次已知的项目、仓库、目标分支与规则信息。`
+        ? `读取项目资料失败（读取范围：/api/status · 项目 ${name}）：${read.error}。已保留上次已知的项目、仓库与目标分支；上次返回的交付规则不再作为当前规则显示，实际生效规则需重新读取核实。`
         : `读取项目资料失败（读取范围：/api/status · 项目 ${name}）：${read.error}。已保留已知项目“${name}”，仓库、目标分支与交付规则暂不可见。`,
     )
     return notices
@@ -134,7 +134,7 @@ export function projectReadNotices(
   if (read.loaded && !read.returned.includes(project)) {
     notices.push(
       info
-        ? `本次项目资料未返回“${name}”（读取范围：/api/status 项目列表）。已保留上次已知的项目、仓库、目标分支与规则信息。`
+        ? `本次项目资料未返回“${name}”（读取范围：/api/status 项目列表）。已保留上次已知的项目、仓库与目标分支；上次返回的交付规则不再作为当前规则显示，实际生效规则需重新读取核实。`
         : `项目资料未返回“${name}”（读取范围：/api/status 项目列表）。已保留已知项目“${name}”，仓库、目标分支与交付规则暂不可见。`,
     )
   }

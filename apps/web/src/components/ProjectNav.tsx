@@ -29,10 +29,15 @@ export const pages = {
 }
 export type ProjectPage = keyof typeof pages
 
-// Keep server-returned project facts matched by project name. On a partial
-// status response the known identity fields (kind/base/repo) of the same
-// project are kept, while delivery approval is never carried over from a
-// different project or inferred when absent.
+// Keep server-returned project facts matched by project name. For a project
+// present in the latest response the repository comes from that response only:
+// a repo the server removed (for example the project moved to a local
+// checkout) must not keep being shown as the current repository, while the
+// stable target branch may fall back to the previously known one. A project
+// the response omits keeps its known identity and branch but never its
+// previous delivery rules — a rule absent from the latest read must not be
+// presented as still effective. Delivery approval is likewise never carried
+// over from a different project or inferred when absent.
 function mergeProjectInfo(prev: ProjectStatusView[], next: ProjectStatusView[]): ProjectStatusView[] {
   const known = new Map(prev.map((p) => [p.name, p]))
   const seen = new Set<string>()
@@ -44,13 +49,19 @@ function mergeProjectInfo(prev: ProjectStatusView[], next: ProjectStatusView[]):
       ...item,
       kind: item.kind || old.kind,
       base: item.base || old.base,
-      repo: item.repo || old.repo,
+      repo: item.repo,
     }
   })
   for (const old of prev) {
-    if (!seen.has(old.name)) merged.push(old)
+    if (!seen.has(old.name)) merged.push({ ...old, approval: undefined })
   }
   return merged
+}
+
+// A failed read leaves identity and branch visible but drops every stored
+// delivery rule so a previously returned rule is not presented as current.
+function stripStaleRules(projects: ProjectStatusView[]): ProjectStatusView[] {
+  return projects.map((p) => ({ ...p, approval: undefined }))
 }
 
 function isProjectStatus(v: unknown): v is ProjectStatusView {
@@ -101,6 +112,7 @@ export function useProjectScope(focus?: FocusIssue | null) {
       })
       .catch((err) => {
         if (!current) return
+        setInfo(stripStaleRules)
         setRead((prev) => ({
           ...prev,
           loading: false,

@@ -339,10 +339,17 @@ describe('project identity and read-only config (#834)', () => {
     const notice = await within(screen.getByTestId('project-config')).findByRole('alert')
     expect(notice).toHaveTextContent('读取项目资料失败')
     expect(notice).toHaveTextContent('读取范围：/api/status · 项目 alpha')
-    expect(notice).toHaveTextContent('已保留上次已知')
+    expect(notice).toHaveTextContent('已保留上次已知的项目、仓库与目标分支')
+    expect(notice).toHaveTextContent('不再作为当前规则显示')
+    expect(notice).not.toHaveTextContent('secret')
     const config = screen.getByTestId('project-config')
+    // Identity and branch survive the failed read; the previous "paths" rule
+    // must not be presented as the current effective rule.
     expect(within(config).getByTestId('project-rules')).toHaveTextContent('ai-daming/alpha')
     expect(within(config).getByTestId('project-rules')).toHaveTextContent('dev')
+    expect(within(config).getByTestId('project-rules')).toHaveTextContent('规则资料不完整，不推断为自动合并')
+    expect(config).not.toHaveTextContent('docs/**')
+    expect(config).not.toHaveTextContent('按保护规则：受保护路径')
 
     await user.selectOptions(screen.getByLabelText('选择项目'), 'beta')
     await waitFor(() =>
@@ -354,6 +361,11 @@ describe('project identity and read-only config (#834)', () => {
     expect(within(betaConfig).getByTestId('project-rules')).toHaveTextContent('beta')
     expect(betaConfig).not.toHaveTextContent('ai-daming/alpha')
     expect(betaConfig).toHaveTextContent('读取范围：/api/status · 项目 beta')
+    // beta's previous manual rule is stale after the failed read too.
+    expect(within(betaConfig).getByTestId('project-rules')).toHaveTextContent(
+      '规则资料不完整，不推断为自动合并',
+    )
+    expect(betaConfig).not.toHaveTextContent('全部人工：所有交付需人工审批')
   })
 
   it('marks a project omitted by a partial status response and keeps its previous known facts', async () => {
@@ -381,10 +393,65 @@ describe('project identity and read-only config (#834)', () => {
     const notice = await within(config).findByTestId('project-config-notice')
     expect(notice).toHaveTextContent('本次项目资料未返回“beta”')
     expect(notice).toHaveTextContent('读取范围：/api/status 项目列表')
-    expect(notice).toHaveTextContent('已保留上次已知')
+    expect(notice).toHaveTextContent('已保留上次已知的项目、仓库与目标分支')
+    expect(notice).toHaveTextContent('不再作为当前规则显示')
+    // Identity and branch survive, but beta's previously returned manual rule
+    // must not be presented as still effective after being omitted.
     expect(within(config).getByTestId('project-rules')).toHaveTextContent('release/v4')
+    expect(within(config).getByTestId('project-rules')).toHaveTextContent(
+      '规则资料不完整，不推断为自动合并',
+    )
+    expect(config).not.toHaveTextContent('全部人工：所有交付需人工审批')
     expect(config).not.toHaveTextContent('ai-daming/alpha')
     expect(config).not.toHaveTextContent('“alpha”')
+  })
+
+  it('does not keep a removed remote repository as current when the project is returned again', async () => {
+    const user = userEvent.setup()
+    let statusCalls = 0
+    mockFetch(
+      projects((path) => {
+        if (path !== '/api/status') return
+        statusCalls++
+        if (statusCalls === 1) return jsonResponse(fullStatus())
+        // The project moved to a local checkout: the remote repo is gone and
+        // the branch is omitted. The repo must not fall back to the previous
+        // remote; the known branch is kept.
+        return jsonResponse({
+          projects: [
+            {
+              name: 'alpha',
+              kind: 'local',
+              base: '',
+              manual: false,
+              require_spec: true,
+              queue: [],
+            },
+          ],
+        })
+      }),
+    )
+    render(<Workspace />)
+    await waitFor(() =>
+      expect(screen.getByTestId('start-project-identity')).toHaveTextContent('ai-daming/alpha'),
+    )
+    await user.click(screen.getByRole('button', { name: '项目配置' }))
+    expect(within(screen.getByTestId('project-config')).getByTestId('project-rules')).toHaveTextContent(
+      'ai-daming/alpha',
+    )
+    await user.click(screen.getByRole('button', { name: '刷新项目资料' }))
+    const picker = screen.getByLabelText('选择项目').closest('label')!
+    await waitFor(() =>
+      expect(within(picker).getByTestId('picker-project-identity')).toHaveTextContent('本地仓库'),
+    )
+    const identity = within(picker).getByTestId('picker-project-identity')
+    expect(identity).not.toHaveTextContent('ai-daming/alpha')
+    // The known branch is preserved even though this response omitted it.
+    expect(identity).toHaveTextContent('分支 · dev')
+    await user.click(screen.getByRole('button', { name: '项目配置' }))
+    const config = screen.getByTestId('project-config')
+    expect(within(config).getByTestId('project-rules')).toHaveTextContent('本地仓库')
+    expect(config).not.toHaveTextContent('ai-daming/alpha')
   })
 
   it('reaches project selection, config and identity from the narrow-screen navigation', async () => {
