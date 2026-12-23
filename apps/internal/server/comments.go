@@ -46,7 +46,7 @@ func (s *Server) Comment(ctx context.Context, project, id string, c p.Comment) e
 	}
 	defer unlock()
 	h := s.hosts[project]
-	if h == nil || id == "" || c.Role != "user" {
+	if h == nil || id == "" || c.Role != "user" || len(c.Options) > 0 || c.QuestionID != "" {
 		return errors.New("invalid issue comment")
 	}
 	if _, err := h.Get(ctx, id); err != nil {
@@ -66,7 +66,14 @@ func (s *Server) postComment(ctx context.Context, project, id string, c p.Commen
 		return err
 	}
 	if c.Role == "user" {
-		s.setQuestion(s.owner(project, id), "", "")
+		key := s.owner(project, id)
+		if c.QuestionID != "" {
+			// An option answer clears only the exact question it answered,
+			// never a later question.
+			s.setQuestion(key, c.QuestionID, "")
+		} else {
+			s.setQuestion(key, "", "")
+		}
 	}
 	return nil
 }
@@ -81,7 +88,13 @@ func (s *Server) leadComment(ctx context.Context, key string, c p.Comment) error
 	if c.RequestID == "" || (c.Role != "" && c.Role != "lead") {
 		return errors.New("invalid Lead comment")
 	}
+	if c.QuestionID != "" || (len(c.Options) > 0 && !c.NeedsInput) {
+		return errors.New("invalid Lead comment: options belong only to a question and question identity stays its request_id")
+	}
 	msg := p.Comment{Role: "lead", Text: c.Text, RequestID: c.RequestID}
+	if c.NeedsInput && len(c.Options) > 0 {
+		msg.Options = slices.Clone(c.Options)
+	}
 	if err = s.postComment(ctx, j.Project.Name, j.Issue.ID, msg); err != nil {
 		return err
 	}
