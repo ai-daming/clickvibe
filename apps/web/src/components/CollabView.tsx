@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiGet } from '../api/client'
 import type { CollabMember, CollabReport } from '../api/types'
+import type { OpsLocateTarget } from './ops/contracts'
 
 // CollabView reads GET /api/logs/collaboration?project=&issue= and, while
 // the issue runs (active_session present), subscribes to SSE
@@ -19,6 +20,12 @@ export type StreamMode = 'connecting' | 'connected' | 'polling'
 interface Props {
   project: string
   issue: string
+  /**
+   * Cross-entry locate emitter (issue #646). The shell passes this so the
+   * replay can jump back to the global logs / usage entries; the replay
+   * wave owns the actual wiring inside this component.
+   */
+  onLocate?: (target: OpsLocateTarget) => void
 }
 
 export default function CollabView({ project, issue }: Props) {

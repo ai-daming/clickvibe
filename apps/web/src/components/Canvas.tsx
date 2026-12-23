@@ -1,15 +1,19 @@
 import ApproveButton, { type ApprovalProps } from './ApproveButton'
 import type { ConvView, Item } from '../api/types'
+import type { OpsLocateTarget } from './ops/contracts'
 import CollabView from './CollabView'
 import { statusText } from '../lib/derive'
 // Canvas is the right-hand context pane that evolves with the phase:
 // drafting shows a plain-language summary plus the collapsible full
 // contract; development shows the progress card and collapsible
 // engineering details; approval/delivery shows the delivery and review
-// summary with the approve entry.
+// summary with the approve entry. Issue #646: `onLocate` is forwarded to
+// the embedded CollabView so the workbench replay can jump back to the
+// global logs / usage entries through the shell.
 interface Props extends ApprovalProps {
   conv: ConvView
   item?: Item
+  onLocate?: (target: OpsLocateTarget) => void
 }
 
 export default function Canvas(props: Props) {
@@ -20,7 +24,7 @@ export default function Canvas(props: Props) {
   )
 }
 
-function CanvasBody({ conv, item, ...approval }: Props) {
+function CanvasBody({ conv, item, onLocate, ...approval }: Props) {
   if (!conv.issue_id) {
     const draft = conv.drafts[conv.drafts.length - 1]
     return (
@@ -79,7 +83,7 @@ function CanvasBody({ conv, item, ...approval }: Props) {
           )}
           <details className="mt-2">
             <summary className="cursor-pointer text-inkMuted">完整协作与审查记录</summary>
-            <CollabView project={conv.project} issue={conv.issue_id} />
+            <CollabView project={conv.project} issue={conv.issue_id} onLocate={onLocate} />
           </details>
         </div>
       ) : (
@@ -103,7 +107,7 @@ function CanvasBody({ conv, item, ...approval }: Props) {
           </div>
           <details data-testid="engineering-details">
             <summary className="cursor-pointer text-inkMuted">展开工程细节</summary>
-            <CollabView project={conv.project} issue={conv.issue_id} />
+            <CollabView project={conv.project} issue={conv.issue_id} onLocate={onLocate} />
           </details>
         </>
       )}

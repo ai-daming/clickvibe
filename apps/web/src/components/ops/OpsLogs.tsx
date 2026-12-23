@@ -68,6 +68,7 @@ export default function OpsLogs({
   onOpenIssue,
   onLocate,
   initialLocate,
+  initialCollab,
 }: OpsViewProps) {
   const [filters, setFilters] = useState<LogFilters>(() => ({
     ...EMPTY_FILTERS,
@@ -79,7 +80,13 @@ export default function OpsLogs({
   const [loading, setLoading] = useState(false)
   const [exportError, setExportError] = useState<string | null>(null)
   const [pinBanner, setPinBanner] = useState<{ ok: boolean; text: string } | null>(null)
-  const [collab, setCollab] = useState<{ project: string; issue: string } | null>(null)
+  // The shell can land here with a collab target (from the usage entry or
+  // a cross-half replay jump): open the inline replay for that project+issue
+  // on mount, closed historical issues included. Consumed once — the shell
+  // remounts this view for a new target.
+  const [collab, setCollab] = useState<{ project: string; issue: string } | null>(
+    () => initialCollab ?? null,
+  )
   const gen = useRef(0)
 
   // A locate handed in by another entry (global logs / single issue /
@@ -95,6 +102,19 @@ export default function OpsLogs({
 
   const setFilter = (key: keyof LogFilters) => (raw: string) =>
     setFilters((f) => ({ ...f, [key]: raw }))
+
+  // A shared-project change must not silently keep a replay (or a locate's
+  // auto-search filters) scoped to another project: close a foreign replay
+  // and drop the inherited filters once. No fetch happens here — the next
+  // search is user-initiated, so switching projects never re-fires the old
+  // locate.
+  const scopeRef = useRef(project)
+  useEffect(() => {
+    if (scopeRef.current === project) return
+    scopeRef.current = project
+    setCollab((c) => (c && c.project !== project ? null : c))
+    setFilters(() => ({ ...EMPTY_FILTERS }))
+  }, [project])
 
   const search = useCallback(async () => {
     const mine = ++gen.current
@@ -300,7 +320,12 @@ export default function OpsLogs({
             协作与审查复盘 · {collab.project} #{collab.issue}
           </summary>
           <div className="mt-3">
-            <CollabView key={`${collab.project}#${collab.issue}`} project={collab.project} issue={collab.issue} />
+            <CollabView
+              key={`${collab.project}#${collab.issue}`}
+              project={collab.project}
+              issue={collab.issue}
+              onLocate={onLocate}
+            />
           </div>
         </details>
       )}

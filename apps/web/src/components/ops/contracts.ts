@@ -50,6 +50,12 @@ export type OpsLocateTarget =
  * exists yet (the workspace then lands on the starter page).
  * `onLocate` / `initialLocate` carry the #646 cross-entry navigation;
  * subviews that do not participate simply ignore them.
+ *
+ * `initialCollab` is shell→logs only: when the shell resolves a `collab`
+ * locate target it lands on the logs subview and hands the replay
+ * (project+issue, closed issues included) to OpsLogs, which opens its
+ * inline CollabView. It is consumed once at mount; the shell remounts
+ * the view for a new target.
  */
 export interface OpsViewProps {
   projects: string[]
@@ -60,4 +66,6 @@ export interface OpsViewProps {
   onLocate?: (target: OpsLocateTarget) => void
   /** Incoming locate for this subview; the shell keys remounts on it. */
   initialLocate?: LogLocate | UsageLocate | null
+  /** Shell→logs only: open the inline replay for this project+issue. */
+  initialCollab?: { project: string; issue: string } | null
 }
