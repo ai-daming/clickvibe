@@ -92,7 +92,7 @@ func (e *Engine) feishuArchiveExport(ctx context.Context, job fsJob) (scope prot
 	if !found {
 		return scope, nil, nil, false, nil
 	}
-	records, err = e.archiveRecords(ctx, scope, "", 0, "")
+	records, err = e.archiveRecords(ctx, scope, "", "", 0, "")
 	if err != nil {
 		return scope, nil, nil, true, err
 	}

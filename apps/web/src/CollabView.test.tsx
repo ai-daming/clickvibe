@@ -37,7 +37,8 @@ describe('CollabView', () => {
     )
     render(<CollabView project="demo" issue="42" />)
     expect(await screen.findByText('worker-a')).toBeInTheDocument()
-    expect(screen.getByText(/第 1 轮/)).toHaveTextContent('批准')
+    expect(screen.getByTestId('collab-review')).toHaveTextContent(/第 1 轮/)
+    expect(screen.getByTestId('collab-review')).toHaveTextContent('批准')
     // No EventSource in jsdom → degraded to polling, clearly stated.
     await waitFor(() => expect(screen.getByTestId('collab-mode')).toHaveTextContent('降级为定时刷新'))
   })

@@ -38,6 +38,7 @@ type usageEntry struct {
 type launchRef struct {
 	digest         string
 	evidence       string
+	eventID        string
 	sum            p.JournalSummary
 	project, issue string
 }
@@ -158,7 +159,7 @@ func (s *Server) collectTeamUsage(ctx context.Context) ([]usageEntry, []p.LogGap
 		if _, seen := launches[id]; !seen {
 			order = append(order, id)
 		}
-		launches[id] = launchRef{digest: digest, evidence: evidence, sum: sum, project: e.Project, issue: e.Issue}
+		launches[id] = launchRef{digest: digest, evidence: evidence, eventID: e.ID, sum: sum, project: e.Project, issue: e.Issue}
 	}
 	for _, id := range order {
 		if err := ctx.Err(); err != nil {
@@ -182,10 +183,10 @@ func (s *Server) collectTeamUsage(ctx context.Context) ([]usageEntry, []p.LogGap
 					From:   l.sum.StartedAt, To: l.sum.EndedAt})
 				continue
 			}
-			s.readLaunchUsage(ctx, l, &out, &gaps, l.evidence, legacyJournalUsage)
+			s.readLaunchUsage(ctx, l, &out, &gaps, l.evidence, legacyJournalUsage, legacyEvidenceName)
 			continue
 		}
-		s.readLaunchUsage(ctx, l, &out, &gaps, l.digest, decodeJournalUsage)
+		s.readLaunchUsage(ctx, l, &out, &gaps, l.digest, decodeJournalUsage, p.JournalUsageName)
 	}
 	return out, gaps
 }
@@ -202,7 +203,7 @@ func decodeJournalUsage(body []byte) (p.JournalUsage, error) {
 // read or decode failure becomes a gap naming the launch scope and the
 // launch's own proven time range (unknown boundaries stay empty); the rest
 // of the archive stays queryable.
-func (s *Server) readLaunchUsage(ctx context.Context, l launchRef, out *[]usageEntry, gaps *[]p.LogGap, digest string, decode func([]byte) (p.JournalUsage, error)) {
+func (s *Server) readLaunchUsage(ctx context.Context, l launchRef, out *[]usageEntry, gaps *[]p.LogGap, digest string, decode func([]byte) (p.JournalUsage, error), rel string) {
 	id := strings.Join([]string{l.sum.Session, l.sum.Member, l.sum.Role,
 		strconv.Itoa(l.sum.Delegation), strconv.Itoa(l.sum.Launch),
 		strconv.Itoa(l.sum.Attempt), l.sum.Instance}, "\x1f")
@@ -231,7 +232,14 @@ func (s *Server) readLaunchUsage(ctx context.Context, l launchRef, out *[]usageE
 		*gaps = append(*gaps, g)
 		return
 	}
-	*out = append(*out, teamUsageEntries(l.sum, l.project, l.issue, ju)...)
+	entries := teamUsageEntries(l.sum, l.project, l.issue, ju)
+	for i := range entries {
+		entries[i].RecordEventID = l.eventID
+		entries[i].RecordDigest = digest
+		entries[i].RecordRel = rel
+		entries[i].RecordAttempt = l.sum.Attempt
+	}
+	*out = append(*out, entries...)
 }
 
 // teamUsageEntries turns one launch's usage record into per-request entries
@@ -289,6 +297,7 @@ func (s *Server) intakeUsageEntries(r p.IntakeRecord) []usageEntry {
 			RecordKind:         r.Kind,
 			CallKind:           call.Kind,
 			RecordTime:         r.Time,
+			RecordAttempt:      call.Attempt,
 			Issue:              call.Issue,
 		},
 	}
@@ -297,6 +306,7 @@ func (s *Server) intakeUsageEntries(r p.IntakeRecord) []usageEntry {
 		for _, f := range call.Facts {
 			e := base
 			e.Fact = f
+			e.RecordDigest, e.RecordRel = intakeNativeOriginal(call, f.File)
 			out = append(out, e)
 		}
 		return out
@@ -316,6 +326,22 @@ func (s *Server) intakeUsageEntries(r p.IntakeRecord) []usageEntry {
 		out = append(out, e)
 	}
 	return out
+}
+
+// intakeNativeOriginal resolves the archived native-session original a
+// fact cites inside the same call: the exact call.Native entry whose rel
+// names that file. A legacy call or a fact without a matching recorded
+// entry stays unproven (empty), never guessed from sibling files.
+func intakeNativeOriginal(call *p.IntakeCall, file string) (digest, rel string) {
+	if call == nil || file == "" {
+		return "", ""
+	}
+	for _, en := range call.Native {
+		if strings.TrimPrefix(en.Rel, "native/") == file && p.ValidIntakeDigest(en.Digest) {
+			return en.Digest, en.Rel
+		}
+	}
+	return "", ""
 }
 
 // UsageQuery serves the aggregate-and-drill read over the archived facts.

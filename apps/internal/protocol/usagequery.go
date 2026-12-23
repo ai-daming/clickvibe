@@ -176,6 +176,17 @@ type UsageDetail struct {
 	RecordKind         string `json:"record_kind,omitempty"`
 	CallKind           string `json:"call_kind,omitempty"`
 	RecordTime         string `json:"record_time,omitempty"`
+	// Original-record linkage proven from the archived facts, never
+	// inferred: RecordEventID is the exact archived journal summary event
+	// (Team entries; empty for private Intake records with no public log
+	// event), RecordDigest the archived original digest the entry was read
+	// from or cites, RecordRel that original's archive-relative name, and
+	// RecordAttempt the launch attempt identity when the source recorded
+	// one. Empty fields mean unproven/missing, never an empty value.
+	RecordEventID string `json:"record_event_id,omitempty"`
+	RecordDigest  string `json:"record_digest,omitempty"`
+	RecordRel     string `json:"record_rel,omitempty"`
+	RecordAttempt int    `json:"record_attempt,omitempty"`
 	// The deduplicated per-request fact.
 	Fact usage.Fact `json:"fact"`
 }
