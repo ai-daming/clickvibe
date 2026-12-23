@@ -19,6 +19,7 @@ import Canvas from './Canvas'
 import ChatPane from './ChatPane'
 import ConversationList from './ConversationList'
 import StartPage from './StartPage'
+import type { ApprovalLock } from './ApproveButton'
 
 // Workspace owns the workbench data: projects, the conversation list, the
 // selected conversation's snapshot and the desk items of bound issues.
@@ -203,6 +204,22 @@ function ProjectDesk({
   // Real approval receipt notice, scoped to the candidate (head/base) so it
   // survives the status moving to queue/merged but never crosses candidates.
   const [approvalNotice, setApprovalNotice] = useState<{ key: string; message: string } | null>(null)
+  // Failed-readback approval locks live in the workspace keyed by candidate
+  // identity so switching collaboration records (which remounts the timeline)
+  // and returning cannot silently drop the lock.
+  const [approvalLocks, setApprovalLocks] = useState<Record<string, ApprovalLock>>({})
+  const onApprovalLockChange = useCallback((key: string, lock: ApprovalLock | null) => {
+    setApprovalLocks((prev) => {
+      if (lock) return prev[key] === lock ? prev : { ...prev, [key]: lock }
+      if (!(key in prev)) return prev
+      const next = { ...prev }
+      delete next[key]
+      return next
+    })
+  }, [])
+  // Preserve the request identity of an unconfirmed approval across a record
+  // switch so a later retry reconciles the same write instead of duplicating it.
+  const approveIntents = useRef(new Map<string, { current: string | null }>())
   // Conflict (409) notice from the desk approve entries. It must survive
   // a head change and entry remounts, so it lives here and only clears
   // on the next approve attempt, a selection change or a new requirement.
@@ -577,10 +594,16 @@ function ProjectDesk({
   useEffect(() => {
     setApprovalNotice(null)
   }, [candidateKey])
-  const approveIntent = useMemo(
-    () => ({ current: null as string | null }),
-    [candidateKey, selectedTurn?.status],
-  )
+  const approveIntentKey = JSON.stringify([
+    selectedId, project ?? '', issue ?? '', selectedTurn?.pr?.head ?? '', selectedTurn?.pr?.base ?? '', selectedTurn?.status ?? '',
+  ])
+  const approveIntent = useMemo(() => {
+    const existing = approveIntents.current.get(approveIntentKey)
+    if (existing) return existing
+    const created = { current: null as string | null }
+    approveIntents.current.set(approveIntentKey, created)
+    return created
+  }, [approveIntentKey])
   const readError = detailError ?? discussionReadError ?? itemsError
   const approval = {
     approveIntent,
@@ -599,6 +622,8 @@ function ProjectDesk({
     },
     onRefresh: () => refreshSelected(selectedId ?? undefined),
     readError,
+    approvalLocks,
+    onApprovalLockChange,
   }
   const approvalMessage = approvalError?.intent === approveIntent ? approvalError.message : null
   const notice = approvalMessage ?? detailError ?? discussionReadError

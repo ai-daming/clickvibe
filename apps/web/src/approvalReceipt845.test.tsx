@@ -720,3 +720,135 @@ describe('#845 non-approve actions never approve delivery', () => {
     expect(screen.queryByTestId('approval-notice')).not.toBeInTheDocument()
   })
 })
+
+describe('#845 approval receipts only succeed on {ok:true}', () => {
+  it.each([
+    ['missing ok', {}],
+    ['ok false', { ok: false }],
+    ['null receipt', null],
+    ['wrong ok type', { ok: 'true' }],
+    ['array receipt', []],
+  ])('treats a 2xx JSON receipt with %s as unknown, reads back and keeps the request identity', async (_label, receipt) => {
+    const writes: Record<string, unknown>[] = []
+    let current = approvalItem()
+    const mock = stubWorkspace(
+      () => current,
+      {
+        onAction: (payload, call) => {
+          writes.push(payload)
+          if (call === 1) return jsonResponse(receipt)
+          current = approvalItem({ status: 'queue' })
+          return jsonResponse({ ok: true })
+        },
+      },
+    )
+    const user = userEvent.setup()
+    render(<Workspace />)
+    const itemsBefore = reads(mock, '/api/items')
+    await openDesk(user)
+
+    await waitFor(() => expect(writes).toHaveLength(1))
+    await waitFor(() => expect(reads(mock, '/api/items')).toBeGreaterThan(itemsBefore))
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('批准结果未确认（服务回执无法解析）')
+    expect(alert).toHaveTextContent('已重新读取工单，当前仍待批准')
+    expect(screen.queryByTestId('approval-notice')).not.toBeInTheDocument()
+    await pause()
+    expect(writes).toHaveLength(1)
+
+    const retry = await screen.findAllByRole('button', { name: '批准交付' })
+    await waitFor(() => expect(retry[0]).toBeEnabled())
+    await user.click(retry[0])
+    await waitFor(() => expect(writes).toHaveLength(2))
+    expect(writes[1].request_id).toBe(writes[0].request_id)
+    await waitFor(() => expect(screen.queryAllByRole('button', { name: '批准交付' })).toHaveLength(0))
+    expect(await screen.findByTestId('approval-notice')).toHaveTextContent('已批准')
+  })
+})
+
+describe('#845 approval failure lock survives switching records', () => {
+  it('keeps the same-candidate lock and request identity after switching to another collaboration record and back', async () => {
+    const writes: Record<string, unknown>[] = []
+    let failReads = false
+    let current = approvalItem()
+    const conv1 = makeConv({ id: 'c1', issue_id: '42' })
+    const conv2 = makeConv({ id: 'c2', issue_id: '43' })
+    const other = makeItem({
+      issue: { id: '43', title: '另一条协作记录', body: '' },
+      status: 'running',
+      pr: { id: '', branch: '', head: '', base: '' },
+    })
+    const mock = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path.endsWith('/api/status')) return jsonResponse({ projects: [] })
+      if (path.endsWith('/api/projects')) return jsonResponse(projectsResponse())
+      if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [conv1, conv2] })
+      if (path === '/api/actions') {
+        writes.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
+        if (writes.length === 1) {
+          failReads = true
+          return new Response('{"error":"boom"}', { status: 500, headers: { 'Content-Type': 'application/json' } })
+        }
+        current = approvalItem({ status: 'queue' })
+        return jsonResponse({ ok: true })
+      }
+      if (failReads && (
+        path.endsWith('/api/items?project=demo') ||
+        path.includes('/api/conversations/') ||
+        path.startsWith('/api/issues/discussion')
+      )) {
+        return new Response('{"error":"read failed"}', { status: 503, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [current, other] })
+      if (path.includes('/api/conversations/c1')) return jsonResponse(conv1)
+      if (path.includes('/api/conversations/c2')) return jsonResponse(conv2)
+      if (path.startsWith('/api/issues/discussion')) {
+        const issue = new URLSearchParams(path.split('?')[1] ?? '').get('issue')
+        const conv = issue === '43' ? conv2 : conv1
+        const item = issue === '43' ? other : current
+        return jsonResponse({ ...conv, project: 'demo', issue_id: issue, messages: [], item })
+      }
+      if (path.startsWith('/api/logs/collaboration')) {
+        const issue = new URLSearchParams(path.split('?')[1] ?? '').get('issue') ?? '42'
+        return jsonResponse(collaboration(issue))
+      }
+      throw new Error('unexpected fetch: ' + path)
+    })
+    vi.stubGlobal('fetch', mock)
+    const user = userEvent.setup()
+    render(<Workspace />)
+
+    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click((await screen.findAllByRole('button', { name: '批准交付' }))[0])
+    await waitFor(() => expect(writes).toHaveLength(1))
+    expect(await screen.findByTestId('approval-read-check')).toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: '批准交付' })[0]).toBeDisabled()
+
+    failReads = false
+    await user.click(screen.getByRole('button', { name: /#43 另一条协作记录/ }))
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /#43 另一条协作记录/ })).toHaveAttribute('aria-current', 'true'),
+    )
+    await user.click(screen.getByRole('button', { name: /#42 登录页记住我/ }))
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /#42 登录页记住我/ })).toHaveAttribute('aria-current', 'true'),
+    )
+
+    expect(await screen.findByTestId('approval-read-check')).toBeInTheDocument()
+    const lockedApprove = screen.getAllByRole('button', { name: '批准交付' })
+    expect(lockedApprove[0]).toBeDisabled()
+    fireEvent.click(lockedApprove[0])
+    await pause()
+    expect(writes).toHaveLength(1)
+
+    await user.click(screen.getByTestId('approval-read-check'))
+    await waitFor(() => expect(screen.queryByTestId('approval-read-check')).not.toBeInTheDocument())
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('已重新读取工单，当前仍待批准')
+    const retry = screen.getAllByRole('button', { name: '批准交付' })
+    await waitFor(() => expect(retry[0]).toBeEnabled())
+    await user.click(retry[0])
+    await waitFor(() => expect(writes).toHaveLength(2))
+    expect(writes[1].request_id).toBe(writes[0].request_id)
+    expect(await screen.findByTestId('approval-notice')).toHaveTextContent('已批准')
+  })
+})
