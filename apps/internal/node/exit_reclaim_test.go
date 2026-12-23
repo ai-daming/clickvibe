@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -278,6 +280,16 @@ func residentParentBody(t *testing.T, runtime, claim, mode string) {
 		w.Write([]byte("{}"))
 	}))
 	defer srv.Close()
+	// Capture the parent's own slog so the test can wait for the exact
+	// cmd.Wait outcome signal instead of a fixed sleep: the parent logs
+	// "team exit" at WARN when Wait failed and at INFO when it succeeded.
+	logPath := filepath.Join(runtime, "parent-slog.log")
+	logFile, e := os.Create(logPath)
+	if e != nil {
+		t.Fatal(e)
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(logFile, nil)))
+	defer logFile.Close()
 	// The resident Serve uses the default sweep grace: only the observed
 	// normal exit may bypass it, nothing here shortens it.
 	c := Config{Server: srv.URL, Runtime: runtime, Capacity: 1, PollSeconds: 1,
@@ -310,15 +322,19 @@ func residentParentBody(t *testing.T, runtime, claim, mode string) {
 	}
 	claimDir := filepath.Join(runtime, claim)
 	if mode == "fail" {
-		// A bounded window to let any (wrong) exit reclaim surface, then
-		// the claim must still be there for the periodic sweep.
-		time.Sleep(300 * time.Millisecond)
-		if _, e := os.Stat(claimDir); e != nil {			t.Fatalf("an abnormal team exit must keep the claim: %v", e)
+		// Signal 3: the parent itself logged the WARN "team exit" —
+		// cmd.Wait failed and the parent chose to keep the claim for the
+		// periodic sweep. Only after this positive signal must the claim
+		// still be there; no fixed sleep guesses at the parent's timing.
+		waitTeamExitLog(t, logPath, "WARN")
+		if _, e := os.Stat(claimDir); e != nil {
+			t.Fatalf("an abnormal team exit must keep the claim: %v", e)
 		}
 	} else {
-		// Signal 3: the parent observed cmd.Wait success and reclaimed
-		// the claim right away — the directory disappears without any
-		// grace wait.
+		// Signal 3: the parent logged the INFO "team exit" — it observed
+		// cmd.Wait succeed — and then reclaimed the claim right away; the
+		// directory disappears without any grace wait.
+		waitTeamExitLog(t, logPath, "INFO")
 		for limit := time.Now().Add(10 * time.Second); ; {
 			if _, e := os.Stat(claimDir); os.IsNotExist(e) {
 				break
@@ -333,6 +349,31 @@ func residentParentBody(t *testing.T, runtime, claim, mode string) {
 	if e := <-serve; e != nil && !errors.Is(e, context.Canceled) && !errors.Is(e, context.DeadlineExceeded) {
 		t.Fatalf("serve failed: %v", e)
 	}
+}
+
+// waitTeamExitLog waits for the parent process's slog record of the
+// team's cmd.Wait outcome: a WARN "team exit" (Wait failed) or an INFO
+// "team exit" (Wait succeeded). It fails the test on the bounded timeout.
+func waitTeamExitLog(t *testing.T, logPath, level string) {
+	t.Helper()
+	marker := "msg=\"team exit\""
+	for limit := time.Now().Add(10 * time.Second); time.Now().Before(limit); {
+		b, e := os.ReadFile(logPath)
+		if e == nil && bytes.Contains(b, []byte("level="+level)) && bytes.Contains(b, []byte(marker)) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("the parent never logged the %s \"team exit\" record; log:\n%s", level, logContent(t, logPath))
+}
+
+func logContent(t *testing.T, path string) string {
+	t.Helper()
+	b, e := os.ReadFile(path)
+	if e != nil {
+		return fmt.Sprintf("(unreadable: %v)", e)
+	}
+	return string(b)
 }
 
 // TestExitReclaimRefusesSymlinkedClaim: a claim-named entry in the
@@ -350,6 +391,18 @@ func TestExitReclaimRefusesSymlinkedClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	reclaimOwnClaim(exitConfig("http://reclaim.invalid", runtime), claim)
+	// The link itself must survive untouched: a buggy follow would act on
+	// the target, so checking the target alone is not enough.
+	fi, err := os.Lstat(filepath.Join(runtime, claim))
+	if err != nil {
+		t.Fatalf("a refused symlinked claim entry must stay in place: %v", err)
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("the refused entry must still be the original symlink, got mode %v", fi.Mode())
+	}
+	if link, err := os.Readlink(filepath.Join(runtime, claim)); err != nil || link != target {
+		t.Fatalf("the refused symlink must still point at its original target %q: link %q, err %v", target, link, err)
+	}
 	if _, err := os.Stat(filepath.Join(target, "spool.lock")); err != nil {
 		t.Fatalf("a symlinked claim entry must be refused, never followed to its target: %v", err)
 	}
