@@ -150,12 +150,21 @@ func claudeNativeCount(t *testing.T, bin string) int {
 // so the launch is captured as one) that posts cv_approve over the member's
 // MCP endpoint and ends stdout with a successful stream-json result carrying
 // real usage — the shape a captured fallback launch needs for its usage
-// facts.
+// facts. The Claude adapter passes the endpoint by file rather than by env:
+// the URL is extracted from the `--mcp-config` JSON the same way as in
+// launch_test.go's fixture CLIs and claude_tmp_darwin_test.go's probe.
 func claudeApprovingScript(t *testing.T, bin string) []string {
 	t.Helper()
 	path := filepath.Join(bin, "claude")
 	script := `#!/bin/sh
 cat >/dev/null
+while [ "$#" -gt 1 ]; do
+    if [ "$1" = "--mcp-config" ]; then
+        CLICKVIBE_MCP=$(sed -n 's/.*"url":"\([^"]*\)".*/\1/p' "$2")
+        break
+    fi
+    shift
+done
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_approve","arguments":{"summary":"approved via reviewer fallback"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 cat <<'CV_STDOUT_EOF'
 {"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"approved"}]}}
@@ -419,7 +428,9 @@ func TestClaudeReviewerDuplexStdoutErrorResultAfterSuccess(t *testing.T) {
 // Without any fallback candidate, a stdout-only 429/1308 from the reviewer
 // becomes a Team wait result whose retry time is exactly the quota reset
 // time (the classified RetryAt travels unbuffered; only the cooldown adds
-// the buffer). The primary still enters the shared cooldown as waitable.
+// the buffer). A single candidate never enters the shared cooldown store
+// (team.go: useCooldown = len(candidates) > 1), so no model-cooldown.json
+// appears — the wait travels through the classified retry time instead.
 func TestClaudeReviewerStdoutOnly429WaitWithoutFallback(t *testing.T) {
 	repo, bin, dir := parallelFixture(t)
 	reset := reviewerResetAt()
@@ -437,12 +448,62 @@ func TestClaudeReviewerStdoutOnly429WaitWithoutFallback(t *testing.T) {
 	if !res.RetryAt.Equal(reset) {
 		t.Fatalf("RetryAt = %v, want exactly the quota reset %v", res.RetryAt, reset)
 	}
-	requireCooldownEntry(t, dir, modelKey(primary), reset)
+	if _, statErr := os.Stat(filepath.Join(filepath.Dir(dir), "model-cooldown.json")); statErr == nil {
+		t.Fatalf("a single candidate never writes the shared cooldown file")
+	}
 	if n := scriptCount(t, bin, "claude"); n != 1 {
 		t.Fatalf("primary reviewer invoked %d times, want exactly 1", n)
 	}
 	if n := invocations(t, bin, "review-fb"); n != 0 {
 		t.Fatalf("no fallback was configured, yet review-fb ran %d times", n)
+	}
+}
+
+// With every candidate waitable in the same quota window, the Team still
+// ends in a wait whose retry time is the earliest reset, and each candidate
+// carries its own entry in the shared cooldown file (the contrast to the
+// single-candidate case above, where no store is written at all).
+func TestClaudeReviewerStdout429AllCandidatesWaitable(t *testing.T) {
+	repo, bin, dir := parallelFixture(t)
+	primaryReset := reviewerResetAt()
+	fbReset := primaryReset.Add(30 * time.Minute)
+	primary := reviewer429Primary(t, bin, primaryReset, "", true)
+	models := reviewerChainModels(t, bin, primary, "")
+	// The fallback must itself look like a claude argv (basename "claude")
+	// so the automatic stream rewrite carries the extractor there too.
+	fbBin := filepath.Join(bin, "fb")
+	if err := os.MkdirAll(fbBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fb := claudeStdoutScript(t, fbBin, "claude",
+		[]string{claudeStdoutErrorResult(fbReset, "")}, 1)
+	fb = append(fb, "-p", "--model", "glm-air")
+	models.ReviewerFallbacks = [][]string{fb}
+
+	res, err, _ := runReviewerJob(t, repo, dir, "dir", models)
+	if err != nil {
+		t.Fatalf("expected wait result, got error: %v", err)
+	}
+	if res.Status != "wait" {
+		t.Fatalf("expected status wait, got %+v", res)
+	}
+	if !res.RetryAt.Equal(primaryReset) {
+		t.Fatalf("RetryAt = %v, want exactly the earliest reset %v", res.RetryAt, primaryReset)
+	}
+	entries := readCooldownFile(t, dir)
+	entry, ok := entries[modelKey(primary)]
+	if !ok || !entry.Waitable || !entry.Until.Equal(primaryReset.Add(cooldownBuffer)) || entry.Reason == "" {
+		t.Fatalf("primary reviewer cooldown entry wrong: %+v", entries)
+	}
+	entry, ok = entries[modelKey(fb)]
+	if !ok || !entry.Waitable || !entry.Until.Equal(fbReset.Add(cooldownBuffer)) || entry.Reason == "" {
+		t.Fatalf("fallback reviewer cooldown entry wrong: %+v", entries)
+	}
+	if n := scriptCount(t, bin, "claude"); n != 1 {
+		t.Fatalf("primary reviewer invoked %d times, want exactly 1", n)
+	}
+	if n := scriptCount(t, fbBin, "claude"); n != 1 {
+		t.Fatalf("fallback reviewer invoked %d times, want exactly 1", n)
 	}
 }
 
