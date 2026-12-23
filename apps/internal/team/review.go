@@ -456,7 +456,7 @@ func (t *team) noteReviewRecordFailure(member, action, object, cand string, rec 
 // failure returns an error to the Reviewer and leaves no accepted record in
 // Team memory as a cross-claim recovery source. A later conclusion never
 // skips an unconfirmed earlier round.
-func (t *team) acceptReviewConclusion(ctx context.Context, m *member, op *operation, cand string) error {
+func (t *team) acceptReviewConclusion(ctx context.Context, m *member, op *operation, cand string, concl EvidenceIdent) error {
 	t.recMu.Lock()
 	defer t.recMu.Unlock()
 	if gap := t.reconcilePendingLocked(ctx); gap {
@@ -468,7 +468,7 @@ func (t *team) acceptReviewConclusion(ctx context.Context, m *member, op *operat
 		return fmt.Errorf("record %s: %v", op.Action, err)
 	}
 	if rec.Decision == "approve" {
-		basis, berr := t.approvalBasis(ctx, cand)
+		basis, berr := t.approvalBasis(ctx, cand, concl)
 		if berr != nil {
 			fail := fmt.Errorf("record approve: review basis: %v", berr)
 			t.note("lead", fmt.Sprintf("%s's formal approve did not record: the review basis or mandatory-evidence snapshot could not be fixed (%s). Nothing was recorded; correct the cause and restate the handoff.", m.id, protocol.Diagnostic(fail.Error())))

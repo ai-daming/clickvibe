@@ -47,6 +47,25 @@ func reviewerLaunchItems(claim string, launches []LaunchIdent) []protocol.Eviden
 	return items
 }
 
+// conclusionToolItems names the formal conclusion tool record's own
+// journal summary: the reviewer's approve/changes/wait tool call is itself
+// review evidence — its redacted arguments, result text and record metadata
+// travel as the summary's Files originals — and the approval snapshot must
+// know that summary before the record is recorded and emitted. The identity
+// is the one preallocated for that tool call, so the snapshot names exactly
+// the summary ID the emission uses and the Server's existing verification
+// and backfill can confirm its originals without a second review round.
+func conclusionToolItems(claim string, id EvidenceIdent) []protocol.EvidenceItem {
+	if id.Kind != EvidenceTool || id.Member == "" || id.Seq < 1 {
+		return nil
+	}
+	lid := LaunchIdent{Session: id.Session, Inst: id.Inst, Member: id.Member,
+		Deleg: id.Deleg, Launch: id.Seq}
+	ref := protocol.ArchiveEventID(claim, evidenceEventID(EvidenceTool, lid, "summary"))
+	return []protocol.EvidenceItem{{Event: ref, Kind: protocol.EvidenceKindReview,
+		Note: fmt.Sprintf("reviewer %s formal conclusion tool record summary", id.Member)}}
+}
+
 // addReviewLaunchLocked records one reviewer launch identity (planned or
 // actually started) in run order, deduplicated. The caller holds t.mu.
 func (t *team) addReviewLaunchLocked(id LaunchIdent) {
@@ -73,10 +92,11 @@ func (t *team) journalInstance() string {
 // approvalBasis snapshots the verifiable facts of one formal approval. The
 // PendingEvidenceReader is called once, before the record is written, and
 // its returned list is fixed into Basis.Pending; the reviewer launch
-// summaries are appended so the originals produced after the tool returns
-// are part of the same delivery-evidence checklist. A snapshot failure
-// refuses the approval rather than writing one that cannot be verified.
-func (t *team) approvalBasis(ctx context.Context, cand string) (*protocol.ReviewBasis, error) {
+// summaries and the conclusion tool call's own record are appended so the
+// originals produced during or after the tool returns are part of the same
+// delivery-evidence checklist. A snapshot failure refuses the approval
+// rather than writing one that cannot be verified.
+func (t *team) approvalBasis(ctx context.Context, cand string, concl EvidenceIdent) (*protocol.ReviewBasis, error) {
 	t.mu.Lock()
 	digest := t.job.Digest
 	spec := t.spec
@@ -118,6 +138,12 @@ func (t *team) approvalBasis(ctx context.Context, cand string) (*protocol.Review
 	// snapshot as collected, and recovery rightly refuses such a basis.
 	if collected {
 		pending = append(pending, reviewerLaunchItems(claim, launches)...)
+		// The conclusion tool record only exists when an attached journal
+		// emits it; a run without one (direct tool tests) must not bind a
+		// summary event that was never produced.
+		if t.evidenceJournalOf() != nil {
+			pending = append(pending, conclusionToolItems(claim, concl)...)
+		}
 		if pending == nil {
 			pending = []protocol.EvidenceItem{}
 		}

@@ -145,6 +145,121 @@ func TestApprovalRecordsVerifiableBasisAndPendingSnapshot(t *testing.T) {
 	}
 }
 
+func TestApprovalPendingBindsFormalConclusionToolSummary(t *testing.T) {
+	repo, bin, dir := parallelFixture(t)
+	base := headSHA(t, repo)
+	job := baseJob(repo)
+	job.Base, job.Digest, job.Branch, job.Claim = base, p.Digest(job.Issue), "clickvibe/conclusion-tool-pending", "claim-conclusion-tool"
+	lead := fakeModelIn(t, bin, "lead", "", []string{
+		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"add feature"}],"spec":"plan one"}}`,
+		`{"name":"cv_review","arguments":{}}`,
+	})
+	worker := fakeModelIn(t, bin, "w", "echo feature > feature.txt", []string{
+		`{"name":"cv_done","arguments":{"summary":"implemented"}}`,
+	})
+	reviewer := fakeModelIn(t, bin, "review", "test -f feature.txt", []string{
+		`{"name":"cv_approve","arguments":{"summary":"matches the plan"}}`,
+	})
+	records := &recSink{memSink: memSink{repo: repo, artifactRoot: t.TempDir()}}
+	sink := &snapshotRecSink{recSink: records}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	res, err := Run(ctx, job, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}, dir, sink)
+	if err != nil || res.Status != "ready" {
+		t.Fatalf("Run: %v %+v kinds=%v", err, res, sink.kinds())
+	}
+	recs := rounds(records)
+	if len(recs) != 1 || recs[0].Basis == nil || recs[0].Basis.Pending == nil {
+		t.Fatalf("approval did not record a collected basis: %+v", recs)
+	}
+	anchors := map[string]p.EvidenceItem{}
+	for _, it := range recs[0].Basis.Pending {
+		anchors[it.Event] = it
+	}
+	var conclEvent p.Event
+	var conclSummary p.JournalSummary
+	foundConcl := false
+	otherToolAnchors := map[string]bool{}
+	for _, e := range eventsOfKind(t, &records.memSink, p.JournalKind) {
+		var js p.JournalSummary
+		if err := json.Unmarshal([]byte(e.Text), &js); err != nil {
+			t.Fatalf("journal summary %s: %v", e.ID, err)
+		}
+		if js.Kind != EvidenceTool {
+			continue
+		}
+		anchor := p.ArchiveEventID(job.Claim, e.ID)
+		if e.Agent == "review" && js.Role == "reviewer" && js.Outcome == "ok" {
+			if foundConcl {
+				t.Fatalf("multiple reviewer conclusion tool summaries: %s and %s", conclEvent.ID, e.ID)
+			}
+			conclEvent, conclSummary, foundConcl = e, js, true
+			continue
+		}
+		otherToolAnchors[anchor] = true
+	}
+	if !foundConcl {
+		t.Fatalf("the formal approval tool record emitted no journal summary: kinds=%v", sink.kinds())
+	}
+	if want := evidenceEventID(EvidenceTool, metaIdent(conclSummary), "summary"); conclEvent.ID != want {
+		t.Fatalf("conclusion tool summary ID = %s, want deterministic %s", conclEvent.ID, want)
+	}
+	files := map[string]bool{}
+	for _, en := range conclSummary.Files {
+		files[en.Rel] = true
+	}
+	for _, rel := range []string{"bodies/arguments.json", "bodies/result.txt", p.JournalMetaName} {
+		if !files[rel] {
+			t.Fatalf("conclusion tool summary omits %s: %+v", rel, conclSummary.Files)
+		}
+	}
+	anchor := p.ArchiveEventID(job.Claim, conclEvent.ID)
+	it, ok := anchors[anchor]
+	if !ok || it.Kind != p.EvidenceKindReview {
+		t.Fatalf("approval basis pending lacks the formal conclusion tool summary anchor %s: %+v", anchor, recs[0].Basis.Pending)
+	}
+	lid := metaIdent(conclSummary)
+	for _, en := range conclSummary.Files {
+		origAnchor := p.ArchiveEventID(job.Claim, evidenceEventID(EvidenceTool, lid, en.Rel))
+		if _, bad := anchors[origAnchor]; bad {
+			t.Fatalf("approval basis bound the original %s instead of its journal summary", en.Rel)
+		}
+	}
+	for other := range otherToolAnchors {
+		if _, bad := anchors[other]; bad {
+			t.Fatalf("approval basis bound an unrelated tool summary %s", other)
+		}
+	}
+}
+
+func TestApprovalBasisSkipsConclusionToolItemWithoutJournal(t *testing.T) {
+	job := baseJob(t.TempDir())
+	job.Issue.ID = "I-no-journal"
+	job.Claim = "claim-no-journal"
+	// launchRecorder implements only the launch half, not the evidence
+	// journal: no tool record or summary can be emitted in this team.
+	tm := &team{
+		job:           job,
+		sink:          &snapshotRecSink{recSink: &recSink{}},
+		feedbackHuman: p.HumanFeedbackDigest(job.Issue.ID, nil),
+		launch:        &launchRecorder{},
+	}
+	concl := EvidenceIdent{Kind: EvidenceTool, Session: "sess", Member: "review", Role: "reviewer", Seq: 1}
+	basis, err := tm.approvalBasis(context.Background(), "", concl)
+	if err != nil {
+		t.Fatalf("approval basis without journal: %v", err)
+	}
+	if basis == nil || basis.Pending == nil {
+		t.Fatalf("collected snapshot without journal must stay collected: %+v", basis)
+	}
+	if len(basis.Pending) != 0 {
+		t.Fatalf("no-journal run must not bind a conclusion tool summary: %+v", basis.Pending)
+	}
+	if got := conclusionToolItems(job.Claim, EvidenceIdent{}); len(got) != 0 {
+		t.Fatalf("an unissued conclusion call must bind nothing: %+v", got)
+	}
+}
+
 func TestApprovalBasisWithoutPendingReaderLeavesSnapshotUncollected(t *testing.T) {
 	repo, bin, dir := parallelFixture(t)
 	base := headSHA(t, repo)
