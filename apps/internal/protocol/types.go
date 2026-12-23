@@ -830,6 +830,10 @@ func (m Models) ValidateGuardrails() error {
 	return nil
 }
 
+// WaitDependency is the reserved WaitKind value for a blocked status whose
+// cause is an open upstream dependency. See Item.WaitKind.
+const WaitDependency = "dependency"
+
 type Item struct {
 	QuestionID string `json:"question_id,omitempty"` // Active Lead's unanswered comment request ID.
 	Project    string `json:"project"`
@@ -839,6 +843,16 @@ type Item struct {
 	// WaitKind names the automatic wait's interrupted step when the blocked
 	// status is a persisted auto-wait; "checks" renders a hosted-CI wait
 	// instead of a fault wording. Optional and backward compatible.
+	//
+	// The reserved value "dependency" (WaitDependency) names a wait on open
+	// upstream dependencies. It exists because the other blocked surfaces
+	// are not self-describing: a dependency wait and an admission/label
+	// block both arrive as status "blocked" with an empty WaitKind, and
+	// BlockedBy lists every known dependency regardless of the block
+	// cause, so no existing field reliably identifies "waiting on
+	// dependencies". The Server's display projection sets this value for
+	// dependency waits in a later wave; readers written before that wave
+	// simply never see it.
 	WaitKind string `json:"wait_kind,omitempty"`
 	// WaitNext is the automatic wait's absolute next retry (or re-check)
 	// instant, carried with its own zone so any reader can render it in the
@@ -858,6 +872,21 @@ type Item struct {
 	Proposal *Proposal `json:"proposal,omitempty"`
 
 	Progress *ProgressSummary `json:"progress,omitempty"`
+
+	// RunSeconds is the issue's accumulated actually-executing time across
+	// all runs (running and merge-queue verification), excluding waits,
+	// pauses, approvals and unanswered questions, in settled whole seconds.
+	// Optional and additive: records persisted before the field existed
+	// deserialize as 0, which readers render as no accumulated time. The
+	// decision record's atomic state transitions — never heartbeats — are
+	// the only writers.
+	RunSeconds int `json:"run_seconds,omitempty"`
+	// RunStartedAt is the current execution round's start instant (RFC3339
+	// in JSON). Set only while the issue is actively executing; nil (or
+	// absent) otherwise — including on records persisted before the field
+	// existed — so readers fall back to RunSeconds alone and never
+	// extrapolate a running clock without an authoritative start.
+	RunStartedAt *time.Time `json:"run_started_at,omitempty"`
 
 	// The configured destination for delivery notices. PR.Base is a commit.
 	TargetBranch string `json:"-"`

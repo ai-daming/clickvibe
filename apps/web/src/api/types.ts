@@ -46,8 +46,23 @@ export interface Item {
   detail?: string
   // Structured automatic-wait fields: wait_kind distinguishes CI checks from
   // external retries; wait_next is the RFC3339 next moment rendered locally.
+  // wait_kind "dependency" (reserved) names a wait on open upstream
+  // dependencies: a dependency wait and an admission/label block both arrive
+  // as status "blocked" with the other fields unset, and blocked_by lists
+  // every known dependency regardless of the block cause, so this value —
+  // once servers emit it — is the only reliable "waiting on dependencies"
+  // signal. Legacy servers never emit it; treat its absence as unknown.
   wait_kind?: string
   wait_next?: string
+  // Accumulated actually-executing seconds across all runs (running and
+  // merge-queue verification; waits, pauses, approvals and unanswered
+  // questions excluded). Optional: legacy servers omit it and it reads as 0.
+  run_seconds?: number
+  // RFC3339 start instant of the current execution round, present only
+  // while actively executing. Absent on legacy records and whenever there
+  // is no running clock — fall back to run_seconds alone, never extrapolate
+  // without it.
+  run_started_at?: string
   pr: PR
   proposal?: Proposal
   progress?: ProgressSummary
