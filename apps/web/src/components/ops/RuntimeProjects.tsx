@@ -1,10 +1,10 @@
-import type { QueueEntryView } from '../../api/types'
+import type { QueueEntryView, TeamStatusView } from '../../api/types'
 import type { RuntimeViewProps } from './contracts'
 import { RuntimeProjectCard } from './ProjectQueue'
 import { Badge } from './RuntimePresentation'
-import { STAGE_NAMES, WAIT_KIND_NAMES, formatTime, knownName } from './runtimeModel'
+import { STAGE_NAMES, WAIT_KIND_NAMES, formatTime, isValidTeamSnapshot, knownName } from './runtimeModel'
 
-export default function RuntimeProjects({ status, project }: RuntimeViewProps) {
+export default function RuntimeProjects({ status, project, onOpenIssue }: RuntimeViewProps) {
   const projects = project ? status.projects.filter((entry) => entry.name === project) : status.projects
   return (
     <section aria-label="项目与合并队列" className="space-y-2">
@@ -13,9 +13,18 @@ export default function RuntimeProjects({ status, project }: RuntimeViewProps) {
         <p className="text-sm text-inkMuted">暂无项目。</p>
       ) : (
         <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,16rem),1fr))] items-start gap-3">
-          {projects.map((project) => (
-            <RuntimeProjectCard key={project.name} project={project}>
-              <QueueRows entries={project.queue} />
+          {projects.map((entry) => (
+            <RuntimeProjectCard
+              key={entry.name}
+              project={entry}
+              workload={
+                <ProjectWorkload
+                  teams={status.teams.filter((team) => team.project === entry.name)}
+                  onOpenIssue={onOpenIssue}
+                />
+              }
+            >
+              <QueueRows entries={entry.queue} source={{ project: entry.name, onOpenIssue }} />
             </RuntimeProjectCard>
           ))}
         </div>
@@ -24,13 +33,75 @@ export default function RuntimeProjects({ status, project }: RuntimeViewProps) {
   )
 }
 
-export function QueueRows({ entries }: { entries: QueueEntryView[] }) {
+type IssueSource = Pick<RuntimeViewProps, 'project' | 'onOpenIssue'>
+
+function SourceIssue({ project, issue, title, onOpenIssue }: IssueSource & { issue: string; title?: string }) {
+  const label = [project, issue.trim() ? `#${issue}` : '工单号未记录', title].filter(Boolean).join(' · ')
+  if (!project.trim() || !issue.trim()) return <span className="break-words">{label}</span>
+  return (
+    <button
+      type="button"
+      className="min-w-0 max-w-full break-words rounded text-left font-medium text-accent underline underline-offset-2"
+      onClick={() => onOpenIssue(project, issue)}
+    >
+      {label}
+    </button>
+  )
+}
+
+function ProjectWorkload({ teams, onOpenIssue }: {
+  teams: TeamStatusView[]
+  onOpenIssue: IssueSource['onOpenIssue']
+}) {
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <h5 className="font-medium">工作负载</h5>
+        {!!teams.length && <span className="text-inkMuted">{teams.length} 个活跃 Team</span>}
+      </div>
+      {teams.length ? (
+        <ul className="space-y-2">
+          {teams.map((team, index) => {
+            const title = typeof team.title === 'string' ? team.title.trim() : ''
+            const runner = [team.runner_name, team.runner_id].find((name) => typeof name === 'string' && name.trim())
+            const stage = typeof team.stage === 'string' ? team.stage.trim() : ''
+            return (
+              <li key={`${team.issue}-${index}`} className="space-y-1 rounded-md bg-surface p-2 text-xs">
+                <SourceIssue project={team.project} issue={team.issue} title={title} onOpenIssue={onOpenIssue} />
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {team.started === true && <Badge tone="ok">已启动</Badge>}
+                  {team.started === false && <Badge>未启动</Badge>}
+                  {team.waiting && <Badge tone="warn">等待答复</Badge>}
+                  {stage && !(team.waiting && stage === '等待答复') && <Badge>{stage}</Badge>}
+                </div>
+                <p className="break-words text-inkMuted">Runner · {runner || '未记录'}</p>
+                {team.snapshot == null ? (
+                  <p className="text-inkMuted">未上报成员快照</p>
+                ) : !isValidTeamSnapshot(team.snapshot) && (
+                  <p className="text-danger">成员快照内容异常</p>
+                )}
+              </li>
+            )
+          })}
+        </ul>
+      ) : (
+        <p className="text-xs text-inkMuted">暂无已关联的活跃 Team。</p>
+      )}
+    </div>
+  )
+}
+
+export function QueueRows({ entries, source }: { entries: QueueEntryView[]; source?: IssueSource }) {
   return entries.map((entry, index) => (
-    <QueueRow key={`${entry.issue}-${index}`} entry={entry} position={index + 1} />
+    <QueueRow key={`${entry.issue}-${index}`} entry={entry} position={index + 1} source={source} />
   ))
 }
 
-function QueueRow({ entry, position }: { entry: QueueEntryView; position: number }) {
+function QueueRow({ entry, position, source }: {
+  entry: QueueEntryView
+  position: number
+  source?: IssueSource
+}) {
   const wait = entry.wait
   const ciWait = !!wait && wait.kind === 'checks' && !wait.fault
   const stage = ciWait ? 'checks' : entry.stage
@@ -47,14 +118,14 @@ function QueueRow({ entry, position }: { entry: QueueEntryView; position: number
     <div data-testid="runtime-queue-row" className="rounded-md bg-surface p-2 text-xs">
       <div className="flex flex-wrap items-center gap-1.5">
         <span className="text-inkMuted">第 {position} 位</span>
-        <code className="break-all">#{entry.issue}</code>
+        {source
+          ? <SourceIssue {...source} issue={entry.issue} />
+          : <code className="break-all">#{entry.issue}</code>}
         <Badge>{knownName(STAGE_NAMES, stage)}</Badge>
         <span className="text-inkMuted">连续失败 {entry.drifts} 次</span>
         {entry.note && <span className="break-words">说明：{entry.note}</span>}
       </div>
-      {waitDetail && (
-        <div className={ciWait ? 'mt-1 text-inkMuted' : 'mt-1 text-danger'}>{waitDetail}</div>
-      )}
+      {waitDetail && <div className={`mt-1 break-words ${ciWait ? 'text-inkMuted' : 'text-danger'}`}>{waitDetail}</div>}
     </div>
   )
 }

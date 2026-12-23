@@ -20,8 +20,11 @@ function RepositoryLine({ project }: { project: ProjectStatusView }) {
   )
 }
 
-// System overview keeps the policies visible for side-by-side comparison.
-export function RuntimeProjectCard({ project, children }: { project: ProjectStatusView; children: ReactNode }) {
+export function RuntimeProjectCard({ project, workload, children }: {
+  project: ProjectStatusView
+  workload: ReactNode
+  children: ReactNode
+}) {
   const { name, base, queue, queue_error } = project
   return (
     <article
@@ -51,6 +54,7 @@ export function RuntimeProjectCard({ project, children }: { project: ProjectStat
       <div className="px-4 py-3.5">
         <ProjectRules project={project} hideIdentity />
       </div>
+      <div className="border-t border-line px-4 py-3">{workload}</div>
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-surface px-4 py-2.5 text-xs">
         <span className="flex items-center gap-1.5 font-medium">
           <GitMerge size={14} aria-hidden="true" /> 合并队列
