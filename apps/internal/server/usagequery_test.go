@@ -386,6 +386,57 @@ func TestUsageQueryUnreadableScopeBecomesGap(t *testing.T) {
 	}
 }
 
+// A launch whose usage original cannot be read is a gap, and the gap
+// carries the launch's own proven time range; a launch whose archive
+// proves no timing reports an unknown window, never a scan time.
+func TestUsageQueryGapCarriesProvenWindow(t *testing.T) {
+	t.Parallel()
+	s, f, _, _ := setup(t, false)
+	j, _ := finishIssue(t, s, f)
+	body, err := json.Marshal(p.JournalUsage{Version: 1, Facts: []usage.Fact{factPtr()}, Counts: p.JournalUsageCounts{Requests: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256(body))
+	summary := func(digest string, launch int, withTime bool) string {
+		su := p.JournalSummary{
+			Version: 1, Session: "team-sess-gap", Member: "w1", Role: "worker",
+			Launch: launch, Attempt: 1, Instance: "inst-1", CLI: "codex",
+			Files: []p.JournalEntry{{Rel: p.JournalUsageName, Digest: digest, Size: int64(len(body))}},
+		}
+		if withTime {
+			su.StartedAt, su.EndedAt = "2026-03-02T03:00:00Z", "2026-03-02T03:05:00Z"
+		}
+		b, _ := json.Marshal(su)
+		return string(b)
+	}
+	for i, dc := range []string{digest, fmt.Sprintf("%x", sha256.Sum256(append([]byte(nil), append(body, 'x')...)))} {
+		e := p.Event{
+			ID: fmt.Sprintf("journal-gap-%d", i), Agent: "w", Role: "worker",
+			Kind: p.JournalKind, Text: summary(dc, 7+i, i == 0),
+		}
+		if err := s.Log(t.Context(), j.Claim, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rep, err := s.UsageQuery(t.Context(), p.UsageQuery{Project: "demo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Gaps) != 2 {
+		t.Fatalf("want two bounded gaps, got %+v", rep.Gaps)
+	}
+	if rep.Gaps[0].From != "2026-03-02T03:00:00Z" || rep.Gaps[0].To != "2026-03-02T03:05:00Z" {
+		t.Fatalf("gap must carry the launch's own proven window: %+v", rep.Gaps[0])
+	}
+	if rep.Gaps[1].From != "" || rep.Gaps[1].To != "" {
+		t.Fatalf("unknown boundaries must stay empty, got %+v", rep.Gaps[1])
+	}
+	if len(rep.Rows) != 0 {
+		t.Fatalf("unprovable launches must not contribute rows: %+v", rep.Rows)
+	}
+}
+
 func TestUsageQueryValidation(t *testing.T) {
 	t.Parallel()
 	s := intakeEnvFor(t)

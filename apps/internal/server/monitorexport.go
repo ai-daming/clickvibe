@@ -47,6 +47,38 @@ type MonitorExportResult struct {
 	Gaps     []string // bounded, redacted gaps: missing originals, unsupported CLIs, read failures
 }
 
+// monitorGapCtx names the archived record a gap came from and the time
+// range that record itself proves. Unknown boundaries stay empty: a scan
+// or sync time never substitutes for a boundary the archive does not
+// carry, so a gap with no window is reported as an unknown window, never
+// as zero and never as "since the last sweep".
+type monitorGapCtx struct {
+	source   string // bounded record identity, e.g. "project p issue 7 launch 1"
+	from, to string // RFC3339 proven by the archive, empty when unknown
+}
+
+// window renders the proven time range, if any, for one gap line.
+func (c monitorGapCtx) window() string {
+	switch {
+	case c.from != "" && c.to != "":
+		return " window " + c.from + ".." + c.to
+	case c.from != "":
+		return " from " + c.from
+	case c.to != "":
+		return " until " + c.to
+	}
+	return ""
+}
+
+// tag renders " [source]" plus the proven window for one gap line.
+func (c monitorGapCtx) tag() string {
+	s := ""
+	if c.source != "" {
+		s += " [" + c.source + "]"
+	}
+	return s + c.window()
+}
+
 // MaintainMonitorExport runs the Token Monitor export sweep on its own
 // lifecycle: one round at startup and then hourly. Like every Server
 // sweep it never blocks claims, deliveries or the archive.
@@ -87,18 +119,18 @@ func (s *Server) sweepMonitorExport() error {
 // digest plus the source's own extension, so the same bytes are written
 // exactly once and any earlier copy of the same content is a skip, not a
 // second write.
-func (s *Server) exportOriginal(res *MonitorExportResult, cli, digest, rel string, read func() (io.ReadCloser, error)) {
+func (s *Server) exportOriginal(res *MonitorExportResult, cli, digest, rel string, gc monitorGapCtx, read func() (io.ReadCloser, error)) {
 	if !monitorScanCLIs[cli] {
-		res.Gaps = append(res.Gaps, fmt.Sprintf("unsupported cli %q for native file %s", cli, rel))
+		res.Gaps = append(res.Gaps, fmt.Sprintf("unsupported cli %q for native file %s%s", cli, rel, gc.tag()))
 		return
 	}
 	if !monitorNativeRel(rel) {
-		res.Gaps = append(res.Gaps, fmt.Sprintf("native file reference %q is not a managed native path", rel))
+		res.Gaps = append(res.Gaps, fmt.Sprintf("native file reference %q is not a managed native path%s", rel, gc.tag()))
 		return
 	}
 	ext := strings.ToLower(filepath.Ext(rel))
 	if ext != ".jsonl" && ext != ".json" {
-		res.Gaps = append(res.Gaps, fmt.Sprintf("native file %s has an unsupported extension", rel))
+		res.Gaps = append(res.Gaps, fmt.Sprintf("native file %s has an unsupported extension%s", rel, gc.tag()))
 		return
 	}
 	dir := filepath.Join(s.root, monitorExportRoot, cli)
@@ -107,16 +139,16 @@ func (s *Server) exportOriginal(res *MonitorExportResult, cli, digest, rel strin
 		res.Skipped++
 		return
 	} else if !errors.Is(err, fs.ErrNotExist) {
-		res.Gaps = append(res.Gaps, fmt.Sprintf("%s: %v", monitorExportDiag(dest), err))
+		res.Gaps = append(res.Gaps, fmt.Sprintf("%s: %v%s", monitorExportDiag(dest), err, gc.tag()))
 		return
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		res.Gaps = append(res.Gaps, fmt.Sprintf("%s: %v", monitorExportDiag(dir), err))
+		res.Gaps = append(res.Gaps, fmt.Sprintf("%s: %v%s", monitorExportDiag(dir), err, gc.tag()))
 		return
 	}
 	src, err := read()
 	if err != nil {
-		res.Gaps = append(res.Gaps, fmt.Sprintf("native file %s (%s): %v", rel, monitorExportDiag(digest), err))
+		res.Gaps = append(res.Gaps, fmt.Sprintf("native file %s (%s): %v%s", rel, monitorExportDiag(digest), err, gc.tag()))
 		return
 	}
 	defer src.Close()
@@ -138,11 +170,11 @@ func (s *Server) exportOriginal(res *MonitorExportResult, cli, digest, rel strin
 		err = fmt.Errorf("exported bytes fail their digest")
 	}
 	if err != nil {
-		res.Gaps = append(res.Gaps, fmt.Sprintf("native file %s (%s): %v", rel, monitorExportDiag(digest), err))
+		res.Gaps = append(res.Gaps, fmt.Sprintf("native file %s (%s): %v%s", rel, monitorExportDiag(digest), err, gc.tag()))
 		return
 	}
 	if err := os.Rename(tmpName, dest); err != nil {
-		res.Gaps = append(res.Gaps, fmt.Sprintf("%s: %v", monitorExportDiag(dest), err))
+		res.Gaps = append(res.Gaps, fmt.Sprintf("%s: %v%s", monitorExportDiag(dest), err, gc.tag()))
 		return
 	}
 	res.Exported++
@@ -163,12 +195,20 @@ func (s *Server) exportTeamJournalOriginals(res *MonitorExportResult) {
 			return
 		}
 		adir := s.artifactDir(e.Project, e.Issue)
+		// The launch's own StartedAt/EndedAt bound the affected window; a
+		// summary that carries neither leaves the window unknown rather than
+		// borrowing the sweep or archive time.
+		gc := monitorGapCtx{
+			source: fmt.Sprintf("project %s issue %s %s", e.Project, e.Issue, monitorLaunchID(sum)),
+			from:   sum.StartedAt,
+			to:     sum.EndedAt,
+		}
 		for _, f := range sum.Files {
 			if !strings.HasPrefix(f.Rel, "native/") || !artifactDigest(f.Digest) {
 				continue
 			}
 			digest, rel := f.Digest, f.Rel
-			s.exportOriginal(res, sum.CLI, digest, rel, func() (io.ReadCloser, error) {
+			s.exportOriginal(res, sum.CLI, digest, rel, gc, func() (io.ReadCloser, error) {
 				m, err := openOriginalManifest(adir, digest)
 				if err != nil {
 					return nil, err
@@ -222,8 +262,14 @@ func (s *Server) exportIntakeNativeOriginals(res *MonitorExportResult) {
 				}
 				seen[en.Digest] = true
 				digest, rel := en.Digest, en.Rel
+				// The call record's own time is the only boundary the archive
+				// proves here; a record without a time reports an unknown window.
+				gc := monitorGapCtx{
+					source: "intake " + conv.Name() + "/" + rec.Key,
+					from:   rec.Time,
+				}
 				attachments := intakeAttachmentsDir(s.root)
-				s.exportOriginal(res, rec.Call.CLI, digest, rel, func() (io.ReadCloser, error) {
+				s.exportOriginal(res, rec.Call.CLI, digest, rel, gc, func() (io.ReadCloser, error) {
 					f, _, err := openRegularNoFollow(filepath.Join(attachments, digest))
 					return f, err
 				})
@@ -285,6 +331,28 @@ func (s *Server) walkIssueArchives(visit func(p.Event)) {
 			visit(e)
 		}
 	}
+}
+
+// monitorLaunchID renders a bounded launch identity for gap lines: the
+// summary's member/launch/attempt when present, so a gap names exactly the
+// archived record it came from without exposing private configuration.
+func monitorLaunchID(sum p.JournalSummary) string {
+	parts := []string{}
+	for _, v := range []string{sum.Member, sum.Role} {
+		if v != "" {
+			parts = append(parts, v)
+		}
+	}
+	if sum.Launch != 0 {
+		parts = append(parts, fmt.Sprintf("launch %d", sum.Launch))
+	}
+	if sum.Attempt != 0 {
+		parts = append(parts, fmt.Sprintf("attempt %d", sum.Attempt))
+	}
+	if len(parts) == 0 {
+		return "launch"
+	}
+	return strings.Join(parts, " ")
 }
 
 // monitorExportDiag bounds a diagnostic path to the Server-relative form,

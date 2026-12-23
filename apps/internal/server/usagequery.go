@@ -178,7 +178,8 @@ func (s *Server) collectTeamUsage(ctx context.Context) ([]usageEntry, []p.LogGap
 			}
 			if l.evidence == "" {
 				gaps = append(gaps, p.LogGap{Scope: "journal:" + id,
-					Reason: "launch cites no usage record and no evidence; its request count is unprovable"})
+					Reason: "launch cites no usage record and no evidence; its request count is unprovable",
+					From:   l.sum.StartedAt, To: l.sum.EndedAt})
 				continue
 			}
 			s.readLaunchUsage(ctx, l, &out, &gaps, l.evidence, legacyJournalUsage)
@@ -198,26 +199,36 @@ func decodeJournalUsage(body []byte) (p.JournalUsage, error) {
 
 // readLaunchUsage opens one archived original by digest, decodes it with
 // decode and appends its entries under the launch's outer context. Every
-// read or decode failure becomes a gap naming the launch scope; the rest
+// read or decode failure becomes a gap naming the launch scope and the
+// launch's own proven time range (unknown boundaries stay empty); the rest
 // of the archive stays queryable.
 func (s *Server) readLaunchUsage(ctx context.Context, l launchRef, out *[]usageEntry, gaps *[]p.LogGap, digest string, decode func([]byte) (p.JournalUsage, error)) {
 	id := strings.Join([]string{l.sum.Session, l.sum.Member, l.sum.Role,
 		strconv.Itoa(l.sum.Delegation), strconv.Itoa(l.sum.Launch),
 		strconv.Itoa(l.sum.Attempt), l.sum.Instance}, "\x1f")
+	window := func() p.LogGap {
+		return p.LogGap{Scope: "journal:" + id, From: l.sum.StartedAt, To: l.sum.EndedAt}
+	}
 	stream, err := s.OpenLogOriginal(ctx, p.LogOriginalRef{Project: l.project, Issue: l.issue, Digest: digest})
 	if err != nil {
-		*gaps = append(*gaps, p.LogGap{Scope: "journal:" + id, Reason: Safe(err)})
+		g := window()
+		g.Reason = Safe(err)
+		*gaps = append(*gaps, g)
 		return
 	}
 	body, err := io.ReadAll(stream.Body)
 	stream.Body.Close()
 	if err != nil {
-		*gaps = append(*gaps, p.LogGap{Scope: "journal:" + id, Reason: Safe(err)})
+		g := window()
+		g.Reason = Safe(err)
+		*gaps = append(*gaps, g)
 		return
 	}
 	ju, err := decode(body)
 	if err != nil {
-		*gaps = append(*gaps, p.LogGap{Scope: "journal:" + id, Reason: "unparseable launch usage record"})
+		g := window()
+		g.Reason = "unparseable launch usage record"
+		*gaps = append(*gaps, g)
 		return
 	}
 	*out = append(*out, teamUsageEntries(l.sum, l.project, l.issue, ju)...)

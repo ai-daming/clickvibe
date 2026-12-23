@@ -10,6 +10,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -188,8 +189,8 @@ func TestMonitorExportRejectsUnsupportedExtensionAndCrossDigestName(t *testing.T
 	res := &MonitorExportResult{}
 	calls := 0
 	read := func() (io.ReadCloser, error) { calls++; return nil, os.ErrNotExist }
-	s.exportOriginal(res, "pi", journalTestDigest("x"), "native/notes.txt", read)
-	s.exportOriginal(res, "pi", journalTestDigest("y"), "native/bad path.jsonl", read)
+	s.exportOriginal(res, "pi", journalTestDigest("x"), "native/notes.txt", monitorGapCtx{}, read)
+	s.exportOriginal(res, "pi", journalTestDigest("y"), "native/bad path.jsonl", monitorGapCtx{}, read)
 	joined := strings.Join(res.Gaps, "\n")
 	if !strings.Contains(joined, "unsupported extension") || !strings.Contains(joined, "bad path") {
 		t.Fatalf("gaps must name the rejected rels: %v", res.Gaps)
@@ -199,5 +200,62 @@ func TestMonitorExportRejectsUnsupportedExtensionAndCrossDigestName(t *testing.T
 	}
 	if _, err := os.Stat(filepath.Join(s.root, "logs", "sessions")); !os.IsNotExist(err) {
 		t.Fatalf("nothing may be written for rejected rels: %v", err)
+	}
+}
+
+// Gaps must name the archived record they came from and the time range
+// that record itself proves. A record without its own timing reports an
+// unknown window — never a scan or sync time standing in for the boundary.
+func TestMonitorExportGapNamesSourceAndProvenWindow(t *testing.T) {
+	s, _, pr, _ := setup(t, false)
+	j, _ := ready(t, s)
+	claim, project, issue := j.Claim, pr.Name, j.Issue.ID
+	adir := s.artifactDir(project, issue)
+	base := time.Date(2025, 9, 4, 10, 0, 0, 0, time.UTC)
+	digest := journalTestStage(t, adir, "unsupported cli bytes")
+	journalTestLogOriginal(t, s, claim, "mon-win-orig", "dev", "worker", 1, digest, base)
+	sum := p.JournalSummary{
+		Version: 1, Kind: "launch", Session: p.RunSession(claim), Member: "dev", Role: "worker",
+		Delegation: 1, Launch: 4, Attempt: 2, CLI: "mcode",
+		StartedAt: base.Format(time.RFC3339), EndedAt: base.Add(2 * time.Minute).Format(time.RFC3339),
+		Files: []p.JournalEntry{{Rel: "native/win-session.jsonl", Digest: digest, Size: 21}},
+	}
+	journalTestLogSummary(t, s, claim, "mon-win-sum", sum, base)
+
+	res := &MonitorExportResult{}
+	s.exportTeamJournalOriginals(res)
+	if len(res.Gaps) != 1 {
+		t.Fatalf("want exactly one gap, got %v", res.Gaps)
+	}
+	want := fmt.Sprintf("[project %s issue %s dev worker launch 4 attempt 2] window %s..%s",
+		project, issue, sum.StartedAt, sum.EndedAt)
+	if !strings.Contains(res.Gaps[0], want) {
+		t.Fatalf("gap %q must name the source and proven window %q", res.Gaps[0], want)
+	}
+
+	// A summary that proves no timing contributes no window: an unknown
+	// boundary stays empty instead of borrowing the sweep or event time.
+	sumNoTime := sum
+	sumNoTime.Launch, sumNoTime.Attempt, sumNoTime.StartedAt, sumNoTime.EndedAt = 5, 0, "", ""
+	journalTestLogSummary(t, s, claim, "mon-win-sum2", sumNoTime, base)
+	res2 := &MonitorExportResult{}
+	s.exportTeamJournalOriginals(res2)
+	if len(res2.Gaps) != 2 {
+		t.Fatalf("want two gaps, got %v", res2.Gaps)
+	}
+	windowed := 0
+	for _, g := range res2.Gaps {
+		if strings.Contains(g, "window ") || strings.Contains(g, " from ") || strings.Contains(g, " until ") {
+			windowed++
+		}
+		if strings.Contains(g, "launch 5]") && (strings.Contains(g, "window ") || strings.Contains(g, " from ") || strings.Contains(g, " until ")) {
+			t.Fatalf("gap %q must not invent a time range", g)
+		}
+	}
+	if windowed != 1 {
+		t.Fatalf("exactly the timed launch may carry a window, got %d of %v", windowed, res2.Gaps)
+	}
+	if !strings.Contains(res2.Gaps[1], "launch 5]") && !strings.Contains(res2.Gaps[0], "launch 5]") {
+		t.Fatalf("sourceless launch must still name its record: %v", res2.Gaps)
 	}
 }

@@ -311,8 +311,8 @@ func TestUsageLegacyFailureTerminalShapes(t *testing.T) {
 	}
 	t.Run("empty usage object is missing", func(t *testing.T) {
 		f := one(t, mk("{}", "error_during_execution", false))
-		if f.State() != usage.StateMissing || len(f.RawUsage) != 0 {
-			t.Fatalf("empty usage object must stay missing: %+v state=%s", f, f.State())
+		if f.State() != usage.StateMissing || string(f.RawUsage) != "{}" {
+			t.Fatalf("empty usage object must stay missing with its raw report kept: %+v state=%s raw=%s", f, f.State(), f.RawUsage)
 		}
 		if f.IsError == nil || !*f.IsError || f.ErrorKind != "error_during_execution" {
 			t.Fatalf("failure facts lost: %+v", f)

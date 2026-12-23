@@ -78,9 +78,10 @@ func originFromSource(source string) string {
 	return usage.OriginNative
 }
 
-// usageReportOf keeps a usage record verbatim only when it reported at
-// least one field (see usage.ParseReportedUsage): an empty usage object
-// stays a missing report, never a real zero (#645).
+// usageReportOf keeps every JSON-object usage record verbatim — including
+// the empty "{}" an API-error line carries — so the original report stays
+// drillable (see usage.ParseReportedUsage). The classification to missing
+// vs true zero is Fact.State's job and never rewrites the raw report (#645).
 func usageReportOf(raw json.RawMessage) json.RawMessage {
 	return usage.ParseReportedUsage(raw)
 }

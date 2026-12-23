@@ -38,8 +38,8 @@ func TestUsageFactsClaudeFailureEmptyUsageObjectIsMissing(t *testing.T) {
 		t.Fatalf("facts = %+v counts = %+v", facts, counts)
 	}
 	f := facts[0]
-	if f.State() != usage.StateMissing || len(f.RawUsage) != 0 || f.InputTokens != nil {
-		t.Fatalf("empty usage object must stay missing: %+v state=%s", f, f.State())
+	if f.State() != usage.StateMissing || string(f.RawUsage) != "{}" || f.InputTokens != nil {
+		t.Fatalf("empty usage object must stay missing with its raw report kept: %+v state=%s raw=%s", f, f.State(), f.RawUsage)
 	}
 	if f.IsError == nil || !*f.IsError || f.ErrorKind != "error_during_execution" {
 		t.Fatalf("failure facts lost: %+v", f)
@@ -147,7 +147,7 @@ func TestUsageFactsClaudeAssistantEmptyUsageObjectIsMissing(t *testing.T) {
 	if len(facts) != 1 || counts.Requests != 1 || counts.Missing != 1 || counts.TrueZero != 0 {
 		t.Fatalf("facts = %+v counts = %+v", facts, counts)
 	}
-	if facts[0].State() != usage.StateMissing || len(facts[0].RawUsage) != 0 {
-		t.Fatalf("assistant empty usage must stay missing: %+v", facts[0])
+	if facts[0].State() != usage.StateMissing || string(facts[0].RawUsage) != "{}" {
+		t.Fatalf("assistant empty usage must stay missing with its raw report kept: %+v raw=%s", facts[0], facts[0].RawUsage)
 	}
 }
