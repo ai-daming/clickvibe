@@ -14,7 +14,8 @@ import (
 )
 
 func TestReassignKeepsUnintegratedWork(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	useSandboxStandinIfNestedDenied(t)
+	repo, bin, dir := serialFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/pending"

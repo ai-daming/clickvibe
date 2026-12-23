@@ -45,6 +45,7 @@ type msg struct {
 }
 
 type assignment struct {
+	recovered  *workResult
 	ID         string `json:"id"`
 	Task       string `json:"task"`
 	Specialist string `json:"specialist,omitempty"` // definition ID a NEW member runs with
@@ -73,14 +74,15 @@ type reviewInvite struct {
 }
 
 type operation struct {
-	read        []msg        // Inputs seen during an unfinished worker delegation.
-	Action      string       `json:"-"`
-	Assignments []assignment `json:"assignments"`
-	Spec        string       `json:"spec"`
-	Summary     string       `json:"summary"`
-	Message     string       `json:"message"`
-	To          string       `json:"to"`
-	Integrate   []string     `json:"integrate"`
+	workerDigest string       // issue version actually shown in the worker prompt
+	read         []msg        // Inputs seen during an unfinished worker delegation.
+	Action       string       `json:"-"`
+	Assignments  []assignment `json:"assignments"`
+	Spec         string       `json:"spec"`
+	Summary      string       `json:"summary"`
+	Message      string       `json:"message"`
+	To           string       `json:"to"`
+	Integrate    []string     `json:"integrate"`
 	// ProposedTitle/ProposedBody extend cv_needs_input with a concrete Issue
 	// body correction. The Team records the proposal with the Server, bound
 	// to the claimed issue version, before asking the human.
@@ -154,6 +156,7 @@ type member struct {
 	stop            context.CancelFunc
 	item            string      // batch identity (request/position) of the member's current delegation
 	discussionFrom  string      // non-empty only while a worker answers a discussion; protected by t.mu
+	recovered       *workResult // historical work carried by the current live delegation
 	answerOf        *workResult // only a clean answer may retain the immediately preceding result; guarded by t.mu
 	syncedBase      string      // #691 delivery and cv_sync baseline: the round base on resume, advanced by cv_sync; guarded by t.mu
 	// kind is the organizational role the Lead invited this reviewer with
@@ -188,6 +191,8 @@ type workResult struct {
 	id         string
 	base       string // worktree base the worker worked on
 	head       string // verified checkout HEAD at handoff, retained after adoption
+	start      string // actual checkout start for a continuation handback
+	adoptedAt  string // candidate recording this claim's adoption
 	deleg      int    // the delegation round that produced this result
 	item       string // batch identity of that delegation
 	summary    string
@@ -195,6 +200,15 @@ type workResult struct {
 	adopted    bool // selected by the Lead and copied into t.adopted
 	answerOnly bool // a clean Lead answer without edits: the prior result stays valid
 	err        error
+
+	// Recovered results keep their original delegation apart from any live
+	// member the new Team starts under the same ID.
+	origin        protocol.WorkerSource // recovered input to a live result
+	source        protocol.WorkerSource
+	task          string
+	handoffDigest string
+	withdrawn     bool
+	coveredBy     *workResult // successor confirmed by the recovered snapshot
 }
 
 type team struct {
@@ -290,6 +304,9 @@ type team struct {
 	progressParent  context.Context
 	progressInitial protocol.ProgressCommitMeta
 	progressStart   string
+	progressMu      sync.Mutex // serializes snapshot requests and finalization
+	progressClosed  bool
+	progressWorkers []protocol.ProgressWorker
 	progress        *devProgress
 }
 
@@ -515,11 +532,12 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 	// is reported with its phase and redacted cause and never falls back to
 	// the empty/formal start or overwrites the existing progress.
 	if job.Queue == nil && job.Progress != nil {
-		meta, _, err := t.loadSavedProgress(ctx, parent)
+		meta, version, err := t.loadSavedProgress(ctx, parent)
 		if err != nil {
 			return protocol.Result{}, err
 		}
 		t.progressInitial = meta
+		t.restoreWorkerResults(meta, version)
 		t.base, err = t.resumeProgressHead(ctx, meta.ResumeHead())
 		if err != nil {
 			return protocol.Result{}, t.failf(ctx, "team", "restore progress start: %v", err)
@@ -543,7 +561,7 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		}
 	}
 	t.progressStart = t.base
-	if job.ResumeEvidence != "" && job.Head != "" && job.Head == t.base {
+	if job.ResumeEvidence != "" && job.Head != "" && job.Head == t.base && !t.outstanding() {
 		rec, reasons := protocol.DeliveryReadiness(t.rounds, job.Head, job.Base, job.Digest)
 		if len(reasons) == 0 && rec.Validate() == nil && strings.TrimSpace(rec.Evidence) != "" {
 			if err := t.ensureNetChange(ctx, job.Head); err != nil {
@@ -669,63 +687,7 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 				return protocol.Result{}, err
 			}
 		case "stop":
-			t.mu.Lock()
-			member := t.members[out.To]
-			d := 0
-			sceneWT := ""
-			state := ""
-			if member != nil && member.role == "worker" {
-				d = member.deleg
-				sceneWT = member.wt
-				if member.running {
-					state = "running"
-				} else if t.busy[out.To] {
-					state = "queued"
-				}
-				if t.busy[out.To] && member.stop != nil {
-					member.stop()
-					member.stop = nil
-				}
-				member.stopped = true
-				// The live claim window closes with the member: a revived
-				// session binds its own, so a stopped session's late receipts
-				// never move delivery progress (#735).
-				member.mbActive = nil
-				// Withdraw any pending result, with or without commits.
-				delete(t.res, out.To)
-				// Drop undelivered messages too: the inbox is closed from here
-				// on, so a revival under the same ID starts clean instead of
-				// replaying instructions meant for the withdrawn round.
-				delete(t.inbox, out.To)
-			}
-			t.mu.Unlock()
-			if member != nil && member.role == "worker" {
-				// The withdrawal destroys the member's round and eventually its
-				// worktree: preserve the unintegrated state as a scene record
-				// before the workspace cleanup can erase it.
-				t.captureScene(member, nil, time.Time{}, "withdrawn",
-					"withdrawn by lead: "+oneLine(out.Summary), "",
-					sceneWorktreeGap(sceneWT)...)
-				// The withdrawal effect, as its own lifecycle record: when it landed
-				// (running or queued), that the pending result and the undelivered
-				// inbox were dropped, and the Lead's summary.
-				cause := "undelivered inbox dropped, pending result withdrawn"
-				switch state {
-				case "running":
-					cause = "stopped while running: session cancelled, " + cause
-				case "queued":
-					cause = "stopped while queued: " + cause
-				}
-				summary, _ := t.evidenceBody(out.Summary)
-				t.emitLifecycle(member, "withdrawn", cause, map[string]string{
-					"bodies/summary.txt":    summary,
-					"bodies/delegation.txt": fmt.Sprintf("%d", d),
-				})
-			}
-			// The withdrawal is recorded against the delegation round it
-			// stopped, so history stays attributed after a later revival of
-			// the same member ID.
-			_ = t.logEvent(ctx, protocol.Event{Agent: "lead", Role: "lead", Kind: "stop", To: out.To, Text: out.Summary, Delegation: d})
+			t.stopWorker(ctx, out)
 		case "wait":
 			t.mu.Lock()
 			act := t.active
@@ -1063,12 +1025,26 @@ func (t *team) assign(ctx context.Context, out operation) error {
 	// real fate apart, even when two entries share a member ID.
 	batch := out.assignID
 	count := map[string]int{}
-	for _, a := range out.Assignments {
-		count[a.ID]++
-	}
-	var valid []assignment
+	var resolved []assignment
 	for i, a := range out.Assignments {
 		a.item = fmt.Sprintf("%s/%d", batch, i+1)
+		t.mu.Lock()
+		r, err := t.recoveredSelectionLocked(a.ID)
+		if r != nil && t.recoveredPendingLocked(r) {
+			a.ID, a.recovered = r.id, r
+		} else if r != nil && strings.Contains(a.ID, "@") {
+			err = fmt.Errorf("recovered Worker %s is already %s", a.ID, t.recoveredStatusLocked(r))
+		}
+		t.mu.Unlock()
+		if err != nil {
+			t.note("lead", fmt.Sprintf("item %s: %v", a.item, err))
+			continue
+		}
+		count[a.ID]++
+		resolved = append(resolved, a)
+	}
+	var valid []assignment
+	for _, a := range resolved {
 		switch {
 		case count[a.ID] > 1:
 			t.note("lead", fmt.Sprintf("item %s: rejected worker id %q: duplicate within batch", a.item, a.ID))
@@ -1115,6 +1091,14 @@ func (t *team) assign(ctx context.Context, out operation) error {
 		}
 		t.mu.Lock()
 		prior := t.members[a.ID]
+		pending := t.res[a.ID]
+		if a.recovered != nil && prior != nil && prior.recovered != a.recovered &&
+			(t.busy[a.ID] || !prior.stopped && (pending == nil || !pending.adopted)) {
+			t.mu.Unlock()
+			t.note("lead", fmt.Sprintf("item %s: resolve live Worker %s by integration or withdrawal before continuing %s",
+				a.item, a.ID, a.recovered.selector()))
+			continue
+		}
 		if t.busy[a.ID] {
 			if prior == nil || prior.stopped {
 				t.mu.Unlock()
@@ -1149,7 +1133,19 @@ func (t *team) assign(ctx context.Context, out operation) error {
 		}
 		t.busy[a.ID] = true
 		t.active++
-		pending := t.res[a.ID] // unintegrated result of this member's last round
+		if a.recovered != nil && m.recovered != a.recovered {
+			m.recovered = a.recovered
+			m.wt, m.start = "", ""
+			pending = a.recovered
+		}
+		recovered := m.recovered
+		if recovered != nil && (pending == nil || len(pending.commits) == 0) {
+			pending = recovered
+		}
+		var source *protocol.WorkerSource
+		if recovered != nil {
+			source = &recovered.source
+		}
 		m.task, m.progress = a.Task, nil
 		m.answerOf = nil
 		m.item = a.item // the batch identity this round answers
@@ -1167,7 +1163,7 @@ func (t *team) assign(ctx context.Context, out operation) error {
 		// write, so the archived event can never carry a credential the Lead
 		// pasted into the assignment; the member's own prompt keeps the
 		// original text.
-		_ = t.logEvent(ctx, protocol.Event{Agent: "lead", Role: "lead", Kind: "assign", To: a.ID, Text: protocol.Diagnostic(a.Task), Delegation: d})
+		_ = t.logEvent(ctx, protocol.Event{Agent: "lead", Role: "lead", Kind: "assign", To: a.ID, Text: protocol.Diagnostic(a.Task), Delegation: d, WorkerSource: source})
 		// One lifecycle record per accepted delegation: the task the member took
 		// on and the round within this run, so the dispatch is the start of the
 		// state timeline the queued/running/end records continue.
@@ -1184,6 +1180,9 @@ func (t *team) assign(ctx context.Context, out operation) error {
 			var err error
 			start, err = integrate(ctx, t.repo, t.dir, baseSnap, pending.commits)
 			if err != nil {
+				if recovered != nil {
+					err = fmt.Errorf("preserved recovered Worker %s at %s: %w", recovered.selector(), recovered.head, err)
+				}
 				t.finishWorker(ctx, &workResult{id: a.ID, base: baseSnap, err: fmt.Errorf("resume earlier edits: %w", err), item: a.item, deleg: d})
 				continue
 			}
@@ -1305,6 +1304,9 @@ func (t *team) finishWorker(ctx context.Context, r *workResult) bool {
 		t.res[r.id] = &copyResult
 	}
 	m := t.members[r.id]
+	if m != nil && m.recovered != nil && !m.stopped {
+		m.recovered.err = r.err
+	}
 	follow := r.err == nil && ctx.Err() == nil && t.reserveFollowLocked(m)
 	if !follow {
 		delete(t.busy, r.id)
@@ -1313,13 +1315,16 @@ func (t *team) finishWorker(ctx context.Context, r *workResult) bool {
 		}
 	}
 	t.mu.Unlock()
+	if r.err == nil && !r.answerOnly && r.origin.Valid() {
+		t.recordProgress(ctx, "", "", r)
+	}
 	// The state end: done with its summary, commits and base, or failed with
 	// its cause. One record per end, so the dispatch-to-end timeline closes.
 	outcome, cause := "done", ""
 	if r.err != nil {
 		outcome, cause = "failed", oneLine(protocol.Diagnostic(r.err.Error()))
 	}
-	if m := t.members[r.id]; m != nil {
+	if m != nil {
 		sum, sumCut := t.evidenceBody(r.summary)
 		bodies := map[string]string{
 			"bodies/summary.txt": sum,
@@ -1435,21 +1440,38 @@ func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Re
 	t.mu.Lock()
 	ids := out.Integrate
 	if ids == nil {
-		ids = t.order
+		ids = append(append([]string(nil), t.order...), t.recoveredIDsLocked()...)
 	}
 	var selected []*workResult
 	var all []string
+	seen := make(map[*workResult]bool, len(ids))
 	for _, id := range ids {
-		r := t.resultLocked(id)
+		recovered, err := t.recoveredSelectionLocked(id)
+		if err != nil {
+			t.mu.Unlock()
+			t.note("lead", err.Error())
+			return protocol.Result{}, false, nil
+		}
+		var r *workResult
+		if recovered != nil {
+			r = t.recoveredIntegrableLocked(recovered)
+		} else {
+			r = t.resultLocked(id)
+		}
 		if r == nil {
 			if out.Integrate != nil {
+				reason := "no completed result"
+				if recovered != nil {
+					reason = t.recoveredStatusLocked(recovered)
+				}
 				t.mu.Unlock()
-				t.note("lead", fmt.Sprintf("cannot integrate %s: no completed result", id))
+				t.note("lead", fmt.Sprintf("cannot integrate %s: %s", id, reason))
 				return protocol.Result{}, false, nil
 			}
 			continue
 		}
-		if !r.adopted {
+		if !r.adopted && !seen[r] {
+			seen[r] = true
 			selected = append(selected, r)
 			all = append(all, r.commits...)
 		}
@@ -1501,6 +1523,7 @@ func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Re
 		line    string
 		deleg   int
 		commits []string
+		source  *protocol.WorkerSource
 	}
 	var notes []adoption
 	for _, r := range selected {
@@ -1512,12 +1535,24 @@ func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Re
 		// same worker id cannot erase the provenance of merged work. Code and
 		// commit-free results alike record their source, version base and
 		// adoption once, queryable after the member exits.
+		r.adopted, r.adoptedAt = true, cand
 		t.adopted = append(t.adopted, *r)
-		r.adopted = true
 		// Render the adoption line before the copy in t.res forgets its
 		// commits, so the log keeps the exact merged versions.
 		line := adoptedLine(*r)
-		notes = append(notes, adoption{id: id, line: line, deleg: r.deleg, commits: r.commits})
+		n := adoption{id: id, line: line, deleg: r.deleg, commits: r.commits}
+		if r.source != (protocol.WorkerSource{}) {
+			n.source, n.deleg = &r.source, 0
+			t.recordCoveredContributionsLocked(r)
+		} else if m := t.members[id]; m != nil && m.recovered != nil {
+			m.recovered.adopted = true
+			t.adopted = append(t.adopted, *m.recovered)
+			t.recordCoveredContributionsLocked(m.recovered)
+			m.recovered.commits = nil
+			n.source = &m.recovered.source
+			m.recovered = nil
+		}
+		notes = append(notes, n)
 		r.commits = nil
 	}
 	// A new candidate, target or adopted set voids the standing approval at
@@ -1532,7 +1567,7 @@ func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Re
 	for _, n := range notes {
 		// The adoption record binds the result to the exact candidate it
 		// entered and to the delegation round that produced it.
-		if err := t.logEvent(ctx, protocol.Event{Agent: "team", Role: "system", Kind: "adopt", To: n.id, Text: n.line, Delegation: n.deleg, Commits: n.commits, Candidate: cand}); err != nil {
+		if err := t.logEvent(ctx, protocol.Event{Agent: "team", Role: "system", Kind: "adopt", To: n.id, Text: n.line, Delegation: n.deleg, Commits: n.commits, Candidate: cand, WorkerSource: n.source}); err != nil {
 			return protocol.Result{}, false, err
 		}
 	}
@@ -1572,7 +1607,13 @@ func (t *team) result(id string) *workResult {
 // stopped. The caller must hold t.mu.
 func (t *team) resultLocked(id string) *workResult {
 	r := t.res[id]
+	if r != nil && r.source != (protocol.WorkerSource{}) {
+		return t.recoveredIntegrableLocked(r)
+	}
 	m := t.members[id]
+	if m != nil && m.recovered != nil && r != nil && r.handoffDigest != t.job.Digest {
+		return nil
+	}
 	if r != nil && r.err == nil && !t.busy[id] && (m == nil || !m.stopped && (m.deleg == r.deleg || m.answerOf == r)) {
 		return r
 	}
@@ -1605,12 +1646,16 @@ func (t *team) workerTurn(ctx context.Context, m *member, base string, inputs []
 	if inputs == nil {
 		base = t.base
 	}
-	res = &workResult{id: m.id, base: base, deleg: m.deleg, item: m.item}
+	res = &workResult{id: m.id, base: base, start: m.start, deleg: m.deleg, item: m.item}
+	recoveredHead := ""
+	if m.recovered != nil {
+		res.origin, recoveredHead = m.recovered.source, m.recovered.head
+	}
 	var prior workResult
 	if r := t.res[m.id]; r != nil {
 		prior = *r
 	}
-	answerable := inputs == nil && prior.err == nil
+	answerable := inputs == nil && prior.err == nil && (m.recovered == nil || m.answerOf != nil)
 	t.mu.Unlock()
 	var head string
 	var reusable bool
@@ -1622,12 +1667,20 @@ func (t *team) workerTurn(ctx context.Context, m *member, base string, inputs []
 			return
 		}
 		t.mu.Lock()
-		m.start = head
+		m.start, res.start = head, head
+		task := m.task
 		// The round base is the checkout's trusted baseline for delivery
 		// and cv_sync: a stale synced baseline must not survive adoption,
 		// and sync needs a commit the trusted repository knows (#691).
 		m.syncedBase = base
 		t.mu.Unlock()
+		if res.origin != (protocol.WorkerSource{}) {
+			// A follow-up gets its own round. Its work can only be recovered
+			// through that round's assignment and exact handback, even if a
+			// prior turn used the same clone or received a private message.
+			_ = t.logEvent(ctx, protocol.Event{Agent: "lead", Role: "lead", Kind: "assign", To: m.id,
+				Text: protocol.Diagnostic(task), Delegation: res.deleg, WorkerSource: &res.origin})
+		}
 		_ = t.logMemberEvent(ctx, m, protocol.Event{Kind: "worker_started", Text: res.item})
 	}
 	var previous []msg
@@ -1672,6 +1725,10 @@ func (t *team) workerTurn(ctx context.Context, m *member, base string, inputs []
 			}
 			return
 		}
+		if res.origin != (protocol.WorkerSource{}) && out.answeredLead && out.Action == "" {
+			res.err = errors.New("recovered Worker replied without cv_done; continuation remains unfinished")
+			return
+		}
 		if out.Action == "done" {
 			// Pack against the checkout's effective baseline (#691): the
 			// round base unless cv_sync advanced it. Skipping history up to
@@ -1686,16 +1743,25 @@ func (t *team) workerTurn(ctx context.Context, m *member, base string, inputs []
 				res.err = err
 				return
 			}
-			res.summary, res.commits = out.Summary, commits
+			res.summary, res.commits, res.handoffDigest = out.Summary, commits, out.workerDigest
 			if len(commits) > 0 {
 				res.head = commits[len(commits)-1]
 			} else {
 				res.head = effective
 			}
+			if recoveredHead != "" {
+				if err := t.verifyContinuationHead(ctx, res, recoveredHead); err != nil {
+					res.err, res.commits = err, nil
+					return
+				}
+			}
 			// The result record carries the exact delivered commits, so the
 			// adoption and the projection can bind them without parsing the
 			// summary.
-			_ = t.logMemberEvent(ctx, m, protocol.Event{Kind: "done", Text: out.Summary, Commits: commits})
+			if err := t.logEvent(ctx, protocol.Event{Agent: m.id, Role: m.role, Delegation: res.deleg,
+				Kind: "done", Text: out.Summary, Commits: commits, WorkerDigest: res.handoffDigest}); err != nil {
+				res.err = fmt.Errorf("record Worker handback: %w", err)
+			}
 			return
 		}
 	}
@@ -1721,7 +1787,7 @@ func (t *team) outstanding() bool {
 		return true
 	}
 	for _, r := range t.res {
-		if len(r.commits) > 0 {
+		if t.recoveredPendingLocked(r) || r.source == (protocol.WorkerSource{}) && len(r.commits) > 0 {
 			return true
 		}
 	}
@@ -2116,9 +2182,15 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	hand := t.job.Handoff
 	lastReview := t.lastReview
 	view := m.view
+	var recoveredWork string
+	if m.role == "lead" {
+		recoveredWork = strings.Join(t.recoveredRosterLocked(true), "\n")
+	} else if m.recovered != nil {
+		recoveredWork = t.recoveredDetailLocked(m.recovered)
+	}
 	var ownPrior *workResult
 	if m.role == "worker" {
-		if r := t.res[m.id]; r != nil && r.summary != "" {
+		if r := t.res[m.id]; r != nil && r.summary != "" && (m.recovered == nil || r.origin == m.recovered.source) {
 			cp := *r
 			ownPrior = &cp
 		}
@@ -2329,6 +2401,10 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		fmt.Fprintf(&b, "Board: disabled\n")
 	}
 	if m.role == "lead" {
+		if recoveredWork != "" {
+			fmt.Fprintf(&b, "\n# Recovered Worker results\n\n%s\n", recoveredWork)
+			fmt.Fprintln(&b, "These results take no worker slots. Use the listed selectors in the team tools to inspect the original task and revisions, integrate confirmed results, continue work or withdraw pending results.")
+		}
 		// The integrated result versions are persisted team facts, not chat
 		// memory: a rotated Lead session still sees exactly which member
 		// delivered what, with which commits and on which base.
@@ -2347,6 +2423,9 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	}
 	if m.role == "worker" {
 		fmt.Fprintf(&b, "\nWorkspace base: %s\n", m.start)
+		if recoveredWork != "" {
+			fmt.Fprintf(&b, "\nYour checkout includes the recovered work below. Verify against the current task and hand back with cv_done.\n%s\n", recoveredWork)
+		}
 		if ownPrior != nil {
 			fmt.Fprintf(&b, "Your previous round (self-reported): %s\n", ownPrior.summary)
 			if len(ownPrior.commits) > 0 {
@@ -2526,6 +2605,7 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		// read claims return to the inbox front, in order, before anything
 		// else inspects the round (#735).
 		read := session.finishInput(err != nil)
+		out.workerDigest = digest
 		out.answeredLead = session.answeredLead
 		out.quiet = !session.used
 		if err == nil && m.role == "worker" && !reply {
