@@ -488,6 +488,11 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 		stdoutTap.flush()
 		stderrTap.flush()
 		report.Gaps = gaps.snapshot()
+		// The execution fact is recorded from the finalized report itself,
+		// independent of whether the journal capture succeeded: a nil or
+		// failing journal names gaps in the record but never loses the
+		// observation, and recording never changes the run's return or gate.
+		t.recordExecObservation(observationFromReport(&report))
 		if !useJournal {
 			return
 		}

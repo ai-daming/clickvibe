@@ -146,6 +146,10 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 		stdoutTap.flush()
 		stderrTap.flush()
 		report.Gaps = gaps.snapshot()
+		// Same wiring as the project check: one execution fact copied from
+		// the finalized report, fail-open and gate-free, safe on the nil
+		// journal path (version facts stay absent when no snapshot was read).
+		t.recordExecObservation(observationFromReport(&report))
 	}
 	startFailure := func(err error) {
 		outcome, ctxCause, _ := checkInterruption(ctx)
