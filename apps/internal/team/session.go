@@ -14,6 +14,9 @@ import (
 
 func (s *toolSession) handler() modeltools.Handler {
 	h := modeltools.Handler{Definitions: s.defs, Call: s.call, Command: s.observeCommand, Tool: s.observeTool}
+	if s.reviewReply {
+		return h
+	}
 	// The steering entry is mounted for every launch (#737): whether it is
 	// live is decided by modeltools from the actual launch argv — the real
 	// Pi process gets it, every other CLI keeps its existing transports
@@ -31,6 +34,10 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	env, err := s.team.memberEnv(s.me)
 	if err != nil {
 		return operation{}, "", err
+	}
+	if s.reviewReply {
+		s.defs = []modeltools.Definition{commentTool}
+		dir = filepath.Join(s.team.dir, "tmp", s.me.id)
 	}
 	ep, err := s.handler().Start(s.team.dir, argv)
 	if err != nil {

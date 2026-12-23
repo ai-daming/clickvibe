@@ -123,6 +123,15 @@ func defaultCommentRetryBackoff(attempt int) time.Duration {
 	return d
 }
 
+// commentPollInterval returns this run's comment-channel polling period.
+// Non-positive values fall back to the shared production cadence.
+func (t *team) commentPollInterval() time.Duration {
+	if t.commentPoll > 0 {
+		return t.commentPoll
+	}
+	return commentPoll
+}
+
 // readRetryPolicy returns the shared bounded policy for in-place transient
 // external reads. The team fields stay comment-prefixed for compatibility
 // with the #687 tests; nil or non-positive values fall back to the shared

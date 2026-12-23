@@ -163,7 +163,9 @@ func (t *team) runReviewerRoster(ctx context.Context, roster []reviewerSlot, bri
 			}
 		}(i, ss)
 	}
+	stopDialogue := t.watchReviewDialogue(ctx, brief, cand)
 	wg.Wait()
+	stopDialogue()
 	for i, ss := range sessions {
 		if errs[i] != nil {
 			return nil, t.failf(ctx, "review", "reviewer %s: %v", ss.slot.id, errs[i])
