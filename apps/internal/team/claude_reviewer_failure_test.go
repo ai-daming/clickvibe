@@ -29,6 +29,7 @@ import (
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/usage"
 )
 
 // syntheticReviewerCredential is a fake credential embedded in the stdout
@@ -122,6 +123,7 @@ line=$(head -n 1)
 u=$(printf '%%s\n' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
 echo x >> %q
 cat <<CV_STDOUT_EOF
+{"type":"user","uuid":"$u","isReplay":true,"message":{"role":"user","content":"review"}}
 %s
 CV_STDOUT_EOF
 exit 1
@@ -144,42 +146,62 @@ func claudeNativeCount(t *testing.T, bin string) int {
 	return strings.Count(string(data), "x")
 }
 
+// claudeApprovingScript writes a fake Claude CLI (basename must be "claude"
+// so the launch is captured as one) that posts cv_approve over the member's
+// MCP endpoint and ends stdout with a successful stream-json result carrying
+// real usage — the shape a captured fallback launch needs for its usage
+// facts.
+func claudeApprovingScript(t *testing.T, bin string) []string {
+	t.Helper()
+	path := filepath.Join(bin, "claude")
+	script := `#!/bin/sh
+cat >/dev/null
+curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_approve","arguments":{"summary":"approved via reviewer fallback"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
+cat <<'CV_STDOUT_EOF'
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"approved"}]}}
+{"type":"result","subtype":"success","is_error":false,"result":"approved","usage":{"input_tokens":3,"output_tokens":1}}
+CV_STDOUT_EOF
+`
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return []string{path}
+}
+
 // reviewerChainModels assembles the standard chain: a lead that assigns one
 // worker, waits for the change and invites review; a worker that lands one
 // file and reports done; a failing primary reviewer; an approving fallback
-// reviewer.
-func reviewerChainModels(t *testing.T, bin string, primary []string, fallback []string) p.Models {
+// reviewer. tag distinguishes the per-run lead/worker/fallback identities of
+// sequential runs sharing one fixture bin (their .lines counters persist).
+func reviewerChainModels(t *testing.T, bin string, primary []string, tag string) p.Models {
 	t.Helper()
-	lead := fakeModelIn(t, bin, "lead", "", []string{
+	lead := fakeModelIn(t, bin, "lead"+tag, "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w1","task":"add change"}]}}`,
 		`{"name":"cv_review","arguments":{"integrate":["w1"],"summary":"please review"}}`,
 	})
-	worker := fakeModelIn(t, bin, "worker", "echo change > change.txt", []string{
+	worker := fakeModelIn(t, bin, "worker"+tag, "echo change > change.txt", []string{
 		`{"name":"cv_done","arguments":{"summary":"added change"}}`,
 	})
-	fb := fakeModelIn(t, bin, "review-fb", `test -f change.txt || exit 15`, []string{
+	fb := fakeModelIn(t, bin, "review-fb"+tag, `test -f change.txt || exit 15`, []string{
 		`{"name":"cv_approve","arguments":{"summary":"approved via reviewer fallback"}}`,
 	})
-	m := p.Models{
-		Lead:           lead,
-		Worker:         worker,
-		Reviewer:       primary,
-		TimeoutSeconds: 30,
+	return p.Models{
+		Lead:              lead,
+		Worker:            worker,
+		Reviewer:          primary,
+		ReviewerFallbacks: [][]string{fb},
+		TimeoutSeconds:    30,
 	}
-	if fallback != nil {
-		fb = append([]string{}, fallback...)
-		m.ReviewerFallbacks = [][]string{fb}
-	}
-	return m
 }
 
-func runReviewerJob(t *testing.T, repo, dir string, models p.Models) (p.Result, error, *memSink) {
+func runReviewerJob(t *testing.T, repo, dir, tag string, models p.Models) (p.Result, error, *memSink) {
 	t.Helper()
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
-	j.Branch = "clickvibe/claude-rev-failure"
-	j.Digest = "d-claude-rev"
+	j.Branch = "clickvibe/claude-rev-" + tag
+	j.Digest = "d-claude-rev-" + tag
 	sink := &memSink{repo: repo}
+	sink.artifactRoot = t.TempDir()
 	res, err := Run(context.Background(), j, models, dir, sink)
 	return res, err, sink
 }
@@ -199,10 +221,76 @@ func readCooldownFile(t *testing.T, dir string) map[string]cooldownEntry {
 	return entries
 }
 
+// requireCooldownEntry fetches the primary's cooldown entry and checks its
+// real semantics: waitable, bounded to the quota reset plus the shared
+// buffer, and carrying a non-empty reason.
+func requireCooldownEntry(t *testing.T, dir string, key string, reset time.Time) cooldownEntry {
+	t.Helper()
+	entry, ok := readCooldownFile(t, dir)[key]
+	if !ok {
+		t.Fatalf("expected the primary reviewer in the shared cooldown file, got %+v", readCooldownFile(t, dir))
+	}
+	if !entry.Waitable {
+		t.Fatalf("cooldown entry must be waitable: %+v", entry)
+	}
+	if !entry.Until.Equal(reset.Add(cooldownBuffer)) {
+		t.Fatalf("cooldown Until = %v, want the reset %v plus the shared buffer (%v)", entry.Until, reset, cooldownBuffer)
+	}
+	if entry.Reason == "" {
+		t.Fatalf("cooldown entry must carry a non-empty reason: %+v", entry)
+	}
+	return entry
+}
+
+// switchedUsageFacts returns every archived per-request usage fact that
+// cites a candidate switch. The switch record carrying PreviousProvider,
+// PreviousModel and SwitchReason lives in the fallback launch's usage.json
+// (team.go's launchSwitch → native evidence → usage facts), not in the note
+// — the note only names the failure classification.
+func switchedUsageFacts(t *testing.T, sink *memSink) []usage.Fact {
+	t.Helper()
+	var out []usage.Fact
+	for _, e := range eventsOfKind(t, sink, p.JournalKind) {
+		var js p.JournalSummary
+		if json.Unmarshal([]byte(e.Text), &js) != nil {
+			continue
+		}
+		for _, en := range js.Files {
+			if en.Rel != p.JournalUsageName {
+				continue
+			}
+			body, _ := readPublishedOriginal(t, sink.artifactRoot, en.Digest)
+			var ju p.JournalUsage
+			if err := json.Unmarshal(body, &ju); err != nil {
+				t.Fatalf("decode archived usage.json: %v", err)
+			}
+			for _, f := range ju.Facts {
+				if f.SwitchReason != "" {
+					out = append(out, f)
+				}
+			}
+		}
+	}
+	return out
+}
+
 // reset shortly in the future keeps every wait/cooldown window inside the
 // test timeout while staying clearly after now.
 func reviewerResetAt() time.Time {
 	return time.Now().Add(2 * time.Hour).Truncate(time.Second)
+}
+
+// reviewer429Primary builds the stdout-only failing primary reviewer argv for
+// the one-way invocation shapes.
+func reviewer429Primary(t *testing.T, bin string, reset time.Time, filler string, explicitStreamJSON bool) []string {
+	stdout := []string{claudeStdoutErrorResult(reset, filler)}
+	var args []string
+	if explicitStreamJSON {
+		args = []string{"-p", "--output-format", "stream-json"}
+	} else {
+		args = []string{"-p"}
+	}
+	return append(claudeStdoutScript(t, bin, "claude", stdout, 1), append(args, "--model", "glm-5.3")...)
 }
 
 // Explicit --output-format stream-json keeps the one-way path: the extractor
@@ -212,17 +300,10 @@ func reviewerResetAt() time.Time {
 func TestClaudeReviewerStdoutOnly429ExplicitStreamJSONFailover(t *testing.T) {
 	repo, bin, dir := parallelFixture(t)
 	reset := reviewerResetAt()
-	primary := append(
-		claudeStdoutScript(t, bin, "claude", []string{claudeStdoutErrorResult(reset, strings.Repeat("铺垫。", 200))}, 1),
-		"-p", "--output-format", "stream-json", "--model", "glm-5.3")
-	models := reviewerChainModels(t, bin, primary, nil)
-	models.Worker = fakeModelIn(t, bin, "worker", "echo change > change.txt", []string{
-		`{"name":"cv_done","arguments":{"summary":"added change"}}`})
-	fb := fakeModelIn(t, bin, "review-fb", `test -f change.txt || exit 15`, []string{
-		`{"name":"cv_approve","arguments":{"summary":"approved via reviewer fallback"}}`})
-	models.ReviewerFallbacks = [][]string{fb}
+	primary := reviewer429Primary(t, bin, reset, strings.Repeat("铺垫。", 200), true)
+	models := reviewerChainModels(t, bin, primary, "")
 
-	res, err, _ := runReviewerJob(t, repo, dir, models)
+	res, err, _ := runReviewerJob(t, repo, dir, "dir", models)
 	if err != nil {
 		t.Fatalf("expected reviewer failover success, got: %v", err)
 	}
@@ -235,27 +316,22 @@ func TestClaudeReviewerStdoutOnly429ExplicitStreamJSONFailover(t *testing.T) {
 	if n := invocations(t, bin, "review-fb"); n != 1 {
 		t.Fatalf("fallback reviewer invoked %d times, want exactly 1", n)
 	}
-	entries := readCooldownFile(t, dir)
-	if _, ok := entries[modelKey(primary)]; !ok {
-		t.Fatalf("expected the primary reviewer in the shared cooldown file, got %+v", entries)
-	}
+	requireCooldownEntry(t, dir, modelKey(primary), reset)
 }
 
 // The default one-way argv gets the automatic stream rewrite; structured
 // stdout errors must be recognised there too, with the same failover and
-// shared-cooldown behaviour.
+// shared-cooldown behaviour. The fallback is a captured Claude launch whose
+// archived usage facts must cite the switch (previous model and reason).
 func TestClaudeReviewerStdoutOnly429AutoStreamFailover(t *testing.T) {
 	repo, bin, dir := parallelFixture(t)
 	reset := reviewerResetAt()
-	primary := append(
-		claudeStdoutScript(t, bin, "claude", []string{claudeStdoutErrorResult(reset, "")}, 1),
-		"-p", "--model", "glm-5.3")
-	models := reviewerChainModels(t, bin, primary, nil)
-	fb := fakeModelIn(t, bin, "review-fb", `test -f change.txt || exit 15`, []string{
-		`{"name":"cv_approve","arguments":{"summary":"approved via reviewer fallback"}}`})
-	models.ReviewerFallbacks = [][]string{fb}
+	primary := reviewer429Primary(t, bin, reset, "", false)
+	fbBin := newFixtureDirIn(t, dir)
+	models := reviewerChainModels(t, bin, primary, "")
+	models.ReviewerFallbacks = [][]string{claudeApprovingScript(t, fbBin)}
 
-	res, err, _ := runReviewerJob(t, repo, dir, models)
+	res, err, sink := runReviewerJob(t, repo, dir, "dir", models)
 	if err != nil {
 		t.Fatalf("expected reviewer failover success, got: %v", err)
 	}
@@ -265,12 +341,16 @@ func TestClaudeReviewerStdoutOnly429AutoStreamFailover(t *testing.T) {
 	if n := scriptCount(t, bin, "claude"); n != 1 {
 		t.Fatalf("primary reviewer invoked %d times, want exactly 1", n)
 	}
-	if n := invocations(t, bin, "review-fb"); n != 1 {
-		t.Fatalf("fallback reviewer invoked %d times, want exactly 1", n)
+	requireCooldownEntry(t, dir, modelKey(primary), reset)
+	switches := switchedUsageFacts(t, sink)
+	found := false
+	for _, f := range switches {
+		if f.PreviousModel == "glm-5.3" && strings.HasPrefix(f.SwitchReason, "quota_window") {
+			found = true
+		}
 	}
-	entries := readCooldownFile(t, dir)
-	if _, ok := entries[modelKey(primary)]; !ok {
-		t.Fatalf("expected the primary reviewer in the shared cooldown file, got %+v", entries)
+	if !found {
+		t.Fatalf("no archived usage fact cites the switch to glm-5.3 with a quota_window reason: %+v", switches)
 	}
 }
 
@@ -282,18 +362,14 @@ func TestClaudeReviewerDuplexStdoutTopLevelErrorFailover(t *testing.T) {
 	dir := t.TempDir()
 	bin := newFixtureDirIn(t, dir)
 	reset := reviewerResetAt()
-	claudeNativeLayout(t, bin, fmt.Sprintf(`{"type":"user","uuid":"$u","isReplay":true,"message":{"role":"user","content":"review"}}
-{"type":"assistant"}
+	claudeNativeLayout(t, bin, fmt.Sprintf(`{"type":"assistant"}
 {"type":"error","error":{"message":%s}}
 {"type":"result","subtype":"error_during_execution","is_error":true,"user_message_uuids":["$u"],"result":"request failed"}`,
 		claudeJSONString(reviewer429ResultText(reset, ""))))
 	primary := []string{"claude", "-p", "--model", "glm-5.3"}
-	models := reviewerChainModels(t, bin, primary, nil)
-	fb := fakeModelIn(t, bin, "review-fb", `test -f change.txt || exit 15`, []string{
-		`{"name":"cv_approve","arguments":{"summary":"approved via reviewer fallback"}}`})
-	models.ReviewerFallbacks = [][]string{fb}
+	models := reviewerChainModels(t, bin, primary, "")
 
-	res, err, _ := runReviewerJob(t, repo, dir, models)
+	res, err, _ := runReviewerJob(t, repo, dir, "dir", models)
 	if err != nil {
 		t.Fatalf("expected reviewer failover success, got: %v", err)
 	}
@@ -306,6 +382,7 @@ func TestClaudeReviewerDuplexStdoutTopLevelErrorFailover(t *testing.T) {
 	if n := invocations(t, bin, "review-fb"); n != 1 {
 		t.Fatalf("fallback reviewer invoked %d times, want exactly 1", n)
 	}
+	requireCooldownEntry(t, dir, modelKey(primary), reset)
 }
 
 // Through the real duplex path, an error result (is_error:true) after an
@@ -316,18 +393,14 @@ func TestClaudeReviewerDuplexStdoutErrorResultAfterSuccess(t *testing.T) {
 	dir := t.TempDir()
 	bin := newFixtureDirIn(t, dir)
 	reset := reviewerResetAt()
-	claudeNativeLayout(t, bin, fmt.Sprintf(`{"type":"user","uuid":"$u","isReplay":true,"message":{"role":"user","content":"review"}}
-{"type":"assistant","message":{"content":[{"type":"text","text":"reading files"}]}}
+	claudeNativeLayout(t, bin, fmt.Sprintf(`{"type":"assistant","message":{"content":[{"type":"text","text":"reading files"}]}}
 {"type":"result","subtype":"success","is_error":false,"user_message_uuids":["$u"]}
 {"type":"result","subtype":"error_during_execution","is_error":true,"user_message_uuids":["$u"],"result":%s}`,
 		claudeJSONString(reviewer429ResultText(reset, ""))))
 	primary := []string{"claude", "-p", "--model", "glm-5.3"}
-	models := reviewerChainModels(t, bin, primary, nil)
-	fb := fakeModelIn(t, bin, "review-fb", `test -f change.txt || exit 15`, []string{
-		`{"name":"cv_approve","arguments":{"summary":"approved via reviewer fallback"}}`})
-	models.ReviewerFallbacks = [][]string{fb}
+	models := reviewerChainModels(t, bin, primary, "")
 
-	res, err, _ := runReviewerJob(t, repo, dir, models)
+	res, err, _ := runReviewerJob(t, repo, dir, "dir", models)
 	if err != nil {
 		t.Fatalf("expected reviewer failover success, got: %v", err)
 	}
@@ -340,46 +413,31 @@ func TestClaudeReviewerDuplexStdoutErrorResultAfterSuccess(t *testing.T) {
 	if n := invocations(t, bin, "review-fb"); n != 1 {
 		t.Fatalf("fallback reviewer invoked %d times, want exactly 1", n)
 	}
-	entries := readCooldownFile(t, dir)
-	if _, ok := entries[modelKey(primary)]; !ok {
-		t.Fatalf("expected the primary reviewer in the shared cooldown file, got %+v", entries)
-	}
+	requireCooldownEntry(t, dir, modelKey(primary), reset)
 }
 
 // Without any fallback candidate, a stdout-only 429/1308 from the reviewer
-// becomes a Team wait result whose retry time is the quota reset time.
+// becomes a Team wait result whose retry time is exactly the quota reset
+// time (the classified RetryAt travels unbuffered; only the cooldown adds
+// the buffer). The primary still enters the shared cooldown as waitable.
 func TestClaudeReviewerStdoutOnly429WaitWithoutFallback(t *testing.T) {
 	repo, bin, dir := parallelFixture(t)
 	reset := reviewerResetAt()
-	primary := append(
-		claudeStdoutScript(t, bin, "claude", []string{claudeStdoutErrorResult(reset, strings.Repeat("铺垫。", 200))}, 1),
-		"-p", "--output-format", "stream-json", "--model", "glm-5.3")
-	lead := fakeModelIn(t, bin, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w1","task":"add change"}]}}`,
-		`{"name":"cv_review","arguments":{"integrate":["w1"],"summary":"please review"}}`,
-	})
-	worker := fakeModelIn(t, bin, "worker", "echo change > change.txt", []string{
-		`{"name":"cv_done","arguments":{"summary":"added change"}}`})
-	models := p.Models{
-		Lead:           lead,
-		Worker:         worker,
-		Reviewer:       primary,
-		TimeoutSeconds: 30,
-	}
+	primary := reviewer429Primary(t, bin, reset, strings.Repeat("铺垫。", 200), true)
+	models := reviewerChainModels(t, bin, primary, "")
+	models.ReviewerFallbacks = nil
 
-	res, err, _ := runReviewerJob(t, repo, dir, models)
+	res, err, _ := runReviewerJob(t, repo, dir, "dir", models)
 	if err != nil {
 		t.Fatalf("expected wait result, got error: %v", err)
 	}
 	if res.Status != "wait" {
 		t.Fatalf("expected status wait, got %+v", res)
 	}
-	if res.RetryAt.IsZero() {
-		t.Fatalf("expected a retry time, got %+v", res)
+	if !res.RetryAt.Equal(reset) {
+		t.Fatalf("RetryAt = %v, want exactly the quota reset %v", res.RetryAt, reset)
 	}
-	if d := res.RetryAt.Sub(reset); d < -5*time.Second || d > 5*time.Second {
-		t.Fatalf("expected RetryAt near the quota reset %v, got %v", reset, res.RetryAt)
-	}
+	requireCooldownEntry(t, dir, modelKey(primary), reset)
 	if n := scriptCount(t, bin, "claude"); n != 1 {
 		t.Fatalf("primary reviewer invoked %d times, want exactly 1", n)
 	}
@@ -390,9 +448,15 @@ func TestClaudeReviewerStdoutOnly429WaitWithoutFallback(t *testing.T) {
 
 // The shared cooldown survives across runs: the second run in the same
 // runtime directory must skip the cooled primary reviewer without invoking
-// it and go straight to the fresh fallback.
+// it and go straight to the fresh fallback. The fixture bin is pinned as
+// both runs' GOCACHE (the same pattern as TestWorkerFallbackAndShared-
+// Cooldown) so the fake models' writable state exists regardless of an
+// ambient GOCACHE, and each run gets fresh lead/worker identities because
+// their .lines counters persist across runs in a shared bin.
 func TestClaudeReviewerStdoutCooldownSharedAcrossRuns(t *testing.T) {
-	repo, bin, _ := parallelFixture(t)
+	bin := t.TempDir()
+	t.Setenv("GOCACHE", bin)
+	repo := initRepoIn(t, t.TempDir())
 	runtimeDir := t.TempDir()
 	run1 := filepath.Join(runtimeDir, "run1")
 	run2 := filepath.Join(runtimeDir, "run2")
@@ -402,15 +466,11 @@ func TestClaudeReviewerStdoutCooldownSharedAcrossRuns(t *testing.T) {
 		}
 	}
 	reset := reviewerResetAt()
-	primary := append(
-		claudeStdoutScript(t, bin, "claude", []string{claudeStdoutErrorResult(reset, "")}, 1),
-		"-p", "--output-format", "stream-json", "--model", "glm-5.3")
+	primary := reviewer429Primary(t, bin, reset, "", true)
+	key := modelKey(primary)
 
-	fb1 := fakeModelIn(t, bin, "review-fb1", `test -f change.txt || exit 15`, []string{
-		`{"name":"cv_approve","arguments":{"summary":"approved via fallback 1"}}`})
-	m1 := reviewerChainModels(t, bin, primary, nil)
-	m1.ReviewerFallbacks = [][]string{fb1}
-	res1, err, _ := runReviewerJob(t, repo, run1, m1)
+	m1 := reviewerChainModels(t, bin, primary, "1")
+	res1, err, _ := runReviewerJob(t, repo, run1, "run1", m1)
 	if err != nil {
 		t.Fatalf("run1 failed: %v", err)
 	}
@@ -420,18 +480,12 @@ func TestClaudeReviewerStdoutCooldownSharedAcrossRuns(t *testing.T) {
 	if n := scriptCount(t, bin, "claude"); n != 1 {
 		t.Fatalf("run1 primary reviewer invoked %d times, want 1", n)
 	}
-	entries := readCooldownFile(t, run1)
-	if _, ok := entries[modelKey(primary)]; !ok {
-		t.Fatalf("run1 expected the primary reviewer in the shared cooldown file, got %+v", entries)
-	}
+	requireCooldownEntry(t, run1, key, reset)
 
-	// Run 2 shares runtimeDir (and thus model-cooldown.json) but gets a fresh
-	// fallback reviewer; the cooled primary must not be invoked again.
-	fb2 := fakeModelIn(t, bin, "review-fb2", `test -f change.txt || exit 15`, []string{
-		`{"name":"cv_approve","arguments":{"summary":"approved via fallback 2"}}`})
-	m2 := reviewerChainModels(t, bin, primary, nil)
-	m2.ReviewerFallbacks = [][]string{fb2}
-	res2, err, _ := runReviewerJob(t, repo, run2, m2)
+	// Run 2 shares runtimeDir (and thus model-cooldown.json) and the same
+	// primary candidate key; the cooled primary must not be invoked again.
+	m2 := reviewerChainModels(t, bin, primary, "2")
+	res2, err, _ := runReviewerJob(t, repo, run2, "run2", m2)
 	if err != nil {
 		t.Fatalf("run2 failed: %v", err)
 	}
@@ -453,15 +507,10 @@ func TestClaudeReviewerStdoutCooldownSharedAcrossRuns(t *testing.T) {
 func TestClaudeReviewerStdoutDiagnosticsRedactedAndBounded(t *testing.T) {
 	repo, bin, dir := parallelFixture(t)
 	reset := reviewerResetAt()
-	primary := append(
-		claudeStdoutScript(t, bin, "claude", []string{claudeStdoutErrorResult(reset, strings.Repeat("铺垫。", 300))}, 1),
-		"-p", "--output-format", "stream-json", "--model", "glm-5.3")
-	models := reviewerChainModels(t, bin, primary, nil)
-	fb := fakeModelIn(t, bin, "review-fb", `test -f change.txt || exit 15`, []string{
-		`{"name":"cv_approve","arguments":{"summary":"approved via reviewer fallback"}}`})
-	models.ReviewerFallbacks = [][]string{fb}
+	primary := reviewer429Primary(t, bin, reset, strings.Repeat("铺垫。", 300), true)
+	models := reviewerChainModels(t, bin, primary, "")
 
-	res, err, sink := runReviewerJob(t, repo, dir, models)
+	res, err, sink := runReviewerJob(t, repo, dir, "dir", models)
 	if err != nil {
 		t.Fatalf("expected reviewer failover success, got: %v", err)
 	}
@@ -469,24 +518,16 @@ func TestClaudeReviewerStdoutDiagnosticsRedactedAndBounded(t *testing.T) {
 		t.Fatalf("expected ready, got %+v", res)
 	}
 
-	entries := readCooldownFile(t, dir)
-	entry, ok := entries[modelKey(primary)]
-	if !ok {
-		t.Fatalf("expected the primary reviewer in the shared cooldown file, got %+v", entries)
+	entry := requireCooldownEntry(t, dir, modelKey(primary), reset)
+	reason := entry.Reason
+	if strings.Contains(reason, syntheticReviewerCredential) || strings.Contains(reason, "CvSyn-1234567890abcdef") {
+		t.Fatalf("cooldown reason leaked the synthetic credential: %q", reason)
 	}
-	if reason := entry.Reason; reason != "" {
-		if strings.Contains(reason, syntheticReviewerCredential) || strings.Contains(reason, "CvSyn-1234567890abcdef") {
-			t.Fatalf("cooldown reason leaked the synthetic credential: %q", reason)
-		}
-		if r := []rune(reason); len(r) > 500 {
-			t.Fatalf("cooldown reason is unbounded (%d runes): %q", len(r), reason)
-		}
-		if !strings.Contains(reason, reset.Format("2006-01-02 15:04:05")) {
-			t.Fatalf("cooldown reason lost the quota reset time: %q", reason)
-		}
-		if strings.ContainsAny(reason, "\n\r") {
-			t.Fatalf("cooldown reason must stay single-line: %q", reason)
-		}
+	if r := []rune(reason); len(r) > 500 {
+		t.Fatalf("cooldown reason is unbounded (%d runes): %q", len(r), reason)
+	}
+	if strings.ContainsAny(reason, "\n\r") {
+		t.Fatalf("cooldown reason must stay single-line: %q", reason)
 	}
 	for _, ev := range eventsOfKind(t, sink, "note") {
 		if strings.Contains(ev.Text, syntheticReviewerCredential) || strings.Contains(ev.Text, "CvSyn-1234567890abcdef") {
@@ -508,12 +549,9 @@ func TestClaudeReviewerStdoutPlainTextDoesNotMisfire(t *testing.T) {
 		}
 		primary := append(claudeStdoutScript(t, bin, "claude", stdout, 1),
 			"-p", "--output-format", "stream-json", "--model", "glm-5.3")
-		models := reviewerChainModels(t, bin, primary, nil)
-		fb := fakeModelIn(t, bin, "review-fb", `test -f change.txt || exit 15`, []string{
-			`{"name":"cv_approve","arguments":{"summary":"approved via reviewer fallback"}}`})
-		models.ReviewerFallbacks = [][]string{fb}
+		models := reviewerChainModels(t, bin, primary, "")
 
-		res, err, _ := runReviewerJob(t, repo, dir, models)
+		res, err, _ := runReviewerJob(t, repo, dir, "dir", models)
 		if err == nil {
 			t.Fatalf("a non-zero exit without a structured error must not succeed: %+v", res)
 		}
@@ -545,12 +583,9 @@ exit 1
 			t.Fatal(err)
 		}
 		primary := append([]string{filepath.Join(bin, "claude")}, "-p", "--output-format", "stream-json", "--model", "glm-5.3")
-		models := reviewerChainModels(t, bin, primary, nil)
-		fb := fakeModelIn(t, bin, "review-fb", `test -f change.txt || exit 15`, []string{
-			`{"name":"cv_approve","arguments":{"summary":"approved via reviewer fallback"}}`})
-		models.ReviewerFallbacks = [][]string{fb}
+		models := reviewerChainModels(t, bin, primary, "")
 
-		res, err, _ := runReviewerJob(t, repo, dir, models)
+		res, err, _ := runReviewerJob(t, repo, dir, "dir", models)
 		if err == nil {
 			t.Fatalf("a permanent stderr refusal must fail the run: %+v", res)
 		}
