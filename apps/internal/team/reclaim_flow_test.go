@@ -627,10 +627,13 @@ func TestReclaimFlowContinuedHandback(t *testing.T) {
 				}
 				nextJob.Claim = "fourth-machine"
 				fourthSink := &progressSink{memSink: &memSink{repo: nextRepo, issue: &nextJob.Issue}, loadVersion: version, loadMeta: fetched}
-				fourthBin := t.TempDir()
+				// The fake lead writes its counter under bin, so the bin must
+				// live in the writable cache root serialFixture resolves: the
+				// Linux sandbox keeps /tmp read-only for every member.
+				_, fourthBin, fourthDir := serialFixture(t)
 				res, err = Run(t.Context(), nextJob, p.Models{Lead: reclaimLead(t, fourthBin, []string{
 					reclaimQuery(workerSourceSelector(original.Source())), reclaimQuery(workerSourceSelector(nextSource)), reclaimNoChanges,
-				}), TimeoutSeconds: 20}, t.TempDir(), fourthSink)
+				}), TimeoutSeconds: 20}, fourthDir, fourthSink)
 				reclaimAssertVisible(t, fourthSink.memSink, original.Head, "withdrawn")
 				reclaimAssertVisible(t, fourthSink.memSink, last.Commits[0], "withdrawn")
 				if err != nil || res.Status != "no_changes" {
