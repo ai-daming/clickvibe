@@ -3,7 +3,7 @@ import { Activity, ChartNoAxesColumn, Database, List, MessagesSquare, Server, Sq
 import { apiGet } from '../../api/client'
 import type { ProjectsResponse } from '../../api/types'
 import type { LogLocate, UsageLocate } from './locate'
-import { OPS_SUBVIEWS, type OpsLocateTarget, type OpsSubview, type OpsViewProps } from './contracts'
+import { OPS_SUBVIEWS, type BoardScope, type OpsLocateTarget, type OpsSubview, type OpsViewProps } from './contracts'
 import OpsLogs from './OpsLogs'
 import OpsOverview from './OpsOverview'
 import OpsPosts from './OpsPosts'
@@ -23,10 +23,9 @@ import OpsUsage from './OpsUsage'
 // target exactly once — one navigation, one query. Props contract
 // (OpsViewProps) and the workspace jump (onOpenIssue) are fixed here.
 
-const VIEWS: Record<OpsSubview, ComponentType<OpsViewProps>> = {
+const VIEWS: Record<Exclude<OpsSubview, 'posts'>, ComponentType<OpsViewProps>> = {
   overview: OpsOverview,
   runtime: OpsRuntime,
-  posts: OpsPosts,
   logs: OpsLogs,
   storage: OpsStorage,
   usage: OpsUsage,
@@ -38,6 +37,8 @@ export default function OpsArea({
   onEntryConsumed,
   scope,
   onScopeChange,
+  boardScope,
+  onBoardScopeChange,
   onNavigate,
 }: {
   onOpenIssue: (project: string, issue: string) => void
@@ -55,6 +56,8 @@ export default function OpsArea({
   onEntryConsumed?: () => void
   scope?: { project: string; page: OpsSubview }
   onScopeChange?: (value: { project: string; page: OpsSubview }) => void
+  boardScope?: BoardScope
+  onBoardScopeChange?: (scope: BoardScope) => void
   onNavigate?: () => void
 }) {
   // The first entry is folded into the initial state so the target subview
@@ -169,7 +172,7 @@ export default function OpsArea({
     initialLocate: locate,
     initialCollab: collab,
   }
-  const View = VIEWS[subview]
+  const View = subview === 'posts' ? null : VIEWS[subview]
 
   const icons = {
     overview: List,
@@ -216,7 +219,9 @@ export default function OpsArea({
               {error}
             </div>
           )}
-          <View key={navKey} {...props} />
+          {View
+            ? <View key={navKey} {...props} />
+            : <OpsPosts key={navKey} {...props} scope={boardScope} onScopeChange={onBoardScopeChange} />}
         </div>
       </main>
     </>

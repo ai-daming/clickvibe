@@ -310,6 +310,15 @@ export interface ProjectStatusView {
   require_spec: boolean
   queue: QueueEntryView[]
   queue_error?: boolean
+  repo?: string
+  approval?: ApprovalView
+}
+
+export interface ApprovalView {
+  mode: 'manual' | 'branch' | 'paths' | 'auto' | 'unknown'
+  protected_branches: string[]
+  protected_paths: string[]
+  error?: string
 }
 
 export interface RunnerStatusView {
@@ -670,6 +679,7 @@ export interface PostView {
   time: string
   project: string
   issue: string
+  profile?: { id?: string; name?: string } | null
   author_display?: string
   quote_previews?: BoardQuoteView[]
   next_before?: string

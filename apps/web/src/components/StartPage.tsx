@@ -2,14 +2,21 @@ import { useEffect, useRef, useState } from 'react'
 import { ArrowUp, Layers } from 'lucide-react'
 import AttachmentEditor, { addDroppedFiles, addPastedFiles, type AttachmentSet } from './AttachmentEditor'
 import { apiTalk } from '../api/client'
-import type { TalkTurn } from '../api/types'
+import type { ProjectStatusView, TalkTurn } from '../api/types'
 import { newClientRef } from '../lib/attachments'
+import {
+  ProjectIdentity,
+  projectReadNotices,
+  type ProjectReadState,
+} from './projectIdentity'
 
 // StartPage is the centered「新建需求」entry: one big composer, a project
 // provided by the shared project selector, starter examples and the
 // attachment dropzone. Cmd/Ctrl+Enter sends.
 interface Props {
   project: string
+  info?: ProjectStatusView
+  read?: ProjectReadState
   modelEnabled: boolean
   roundTimeoutMs?: number
   onCreated: (turn: TalkTurn) => void
@@ -33,12 +40,13 @@ export function loadLastProject(): string {
   }
 }
 
-export default function StartPage({ project, modelEnabled, roundTimeoutMs, onCreated }: Props) {
+export default function StartPage({ project, info, read, modelEnabled, roundTimeoutMs, onCreated }: Props) {
   const [text, setText] = useState('')
   const [atts, setAtts] = useState<AttachmentSet>({ files: [], refs: [] })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const textRef = useRef<HTMLTextAreaElement>(null)
+  const notices = projectReadNotices(project, info, read, 'identity')
 
   useEffect(() => {
     textRef.current?.focus()
@@ -92,6 +100,24 @@ export default function StartPage({ project, modelEnabled, roundTimeoutMs, onCre
         <Layers />
       </div>
       <h1>在 {project} 新建需求</h1>
+      <div
+        data-testid="start-project-identity"
+        className="mb-4 rounded-lg border border-line bg-surfaceRaised px-3 py-2"
+      >
+        <ProjectIdentity project={project} info={info} read={read} variant="inline" />
+      </div>
+      {read?.loading && !info && (
+        <p role="status" className="mb-3 text-xs text-inkMuted">
+          正在读取项目资料（/api/status）…
+        </p>
+      )}
+      {notices.length > 0 && (
+        <div role="status" className="mb-3 space-y-1 text-xs text-inkMuted">
+          {notices.map((notice) => (
+            <p key={notice}>{notice}</p>
+          ))}
+        </div>
+      )}
       {!modelEnabled && (
         <div role="alert" className="cv-error">
           需求讨论暂时不可用（模型未启用），已建单会话的开发对话与审批不受影响。
