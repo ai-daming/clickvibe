@@ -262,7 +262,16 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 		} else if job.Claim != "" {
 			if once {
 				defer lock.Close()
-				return Execute(ctx, c, token, job, run)
+				e := Execute(ctx, c, token, job, run)
+				if e == nil {
+					// The one-shot run ended normally and released its
+					// spool lock: reclaim this claim at once, skipping
+					// only the sweep's startup grace bound. An
+					// unconfirmed archive keeps the directory for the
+					// drain and the periodic sweep, unchanged.
+					reclaimOwnClaim(c, token, job.Claim)
+				}
+				return e
 			}
 			err = start(logger, configPath, job, lock, func(err error) { faults.note("team process", err) })
 			lock.Close()
@@ -335,7 +344,15 @@ func Child(ctx context.Context, c Config, token string, stdin io.Reader, run Run
 	if e != nil || !os.SameFile(info, actual) {
 		return errors.New("team owner descriptor mismatch")
 	}
-	return Execute(ctx, c, token, job, run)
+	err := Execute(ctx, c, token, job, run)
+	if err == nil {
+		// The team process ended normally and released its spool lock:
+		// reclaim this claim at once, skipping only the sweep's startup
+		// grace bound. An unconfirmed archive keeps the directory for
+		// the drain and the periodic sweep, unchanged.
+		reclaimOwnClaim(c, token, job.Claim)
+	}
+	return err
 }
 func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) (err error) {
 	if j.Claim == "" || filepath.Base(j.Claim) != j.Claim || strings.HasPrefix(j.Claim, ".") {

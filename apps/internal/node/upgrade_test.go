@@ -180,16 +180,11 @@ func TestRunnerReplacementKeepsTeam(t *testing.T) {
 	if nodeStarts.Load() != 1 || nodeFinishes.Load() != 1 {
 		t.Fatalf("node events over HTTP: start=%d finish=%d", nodeStarts.Load(), nodeFinishes.Load())
 	}
-	// Now the team is dead and its events are archived: the sweep recycles
-	// the claim directory together with its team.log.
-	notes = nil
-	ageDir(t, filepath.Join(runtime, claim), 2*time.Second)
-	sweepRuntime(cfg, time.Now(), func(msg string) { notes = append(notes, msg) })
+	// A team that ends normally has already reclaimed its own workspace
+	// on exit — the exit path skips only the sweep's grace bound — so the
+	// periodic sweep has nothing left to recycle, team.log included.
 	if _, err := os.Stat(filepath.Join(runtime, claim)); !os.IsNotExist(err) {
-		t.Fatalf("the dead team's directory must be recycled, team.log included: %v", err)
-	}
-	if got := failNotes(notes); len(got) != 0 {
-		t.Fatalf("reclamation must be clean: %v", got)
+		t.Fatalf("the finished team's directory must be reclaimed on exit, team.log included, without waiting for the sweep: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(runtime, "teams.log")); !os.IsNotExist(err) {
 		t.Fatalf("no shared teams.log may exist at any point: %v", err)
