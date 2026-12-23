@@ -7,6 +7,7 @@ import SafeMarkdown from './SafeMarkdown'
 import { formatTime, mergeTimeline, roleName, turnOf } from '../lib/derive'
 import { newClientRef } from '../lib/attachments'
 import { conflictMessage, sameFiles, type PendingIntent } from '../lib/writeintent'
+import { safePRUrl } from '../lib/url'
 import ApproveButton, { type ApprovalProps } from './ApproveButton'
 
 // ChatPane is the non-breaking single conversation flow: the same timeline
@@ -84,6 +85,7 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, ...a
     intent.refsJson === refsJson && sameFiles(intent.files, files)
   const retryReply = intent?.kind === 'reply' && intent.text === trimmed
   const replying = devMode && (retryUpload || retryReply || (!retryTalk && item?.status === 'needs_input'))
+  const approvalPRUrl = safePRUrl(item?.pr)
 
   // Shared submit for both talk shapes: one payload part plus repeatable
   // file parts, or plain JSON when only references ride along.
@@ -465,8 +467,8 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, ...a
           <div className="rounded-xl bg-ok/10 px-3 py-2 text-sm" data-testid="decision-approve">
             <span className="text-ink">
               交付已就绪，候选 <code className="rounded bg-surface px-1">{item.pr.head.slice(0, 10)}</code>
-              {item.pr.url && (
-                <a href={item.pr.url} target="_blank" rel="noopener noreferrer" className="ml-1 text-accent underline">
+              {approvalPRUrl && (
+                <a href={approvalPRUrl} target="_blank" rel="noopener noreferrer" className="ml-1 text-accent underline">
                   查看 PR
                 </a>
               )}

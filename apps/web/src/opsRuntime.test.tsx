@@ -1,0 +1,1032 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import OpsArea from './components/ops/OpsArea'
+import OpsRuntime from './components/ops/OpsRuntime'
+import type { OpsViewProps } from './components/ops/contracts'
+import { isValidTeamSnapshot, normalizeStatus } from './components/ops/runtimeModel'
+import type { StatusResponse } from './api/types'
+import { jsonResponse } from './test/helpers'
+
+// 运行态 view tests (issue #628): GET /api/status with no-store, 10s auto
+// refresh + manual refresh, project config / runner capacity / active team
+// leases / runtime snapshot / merge queue / channel health, malformed and
+// failure paths (redacted errors, old snapshot cleared, retry recovers) and
+// the ops shell integration where the shared alert banner stays visible.
+
+const props: OpsViewProps = {
+  projects: ['foo', 'bar'],
+  project: '',
+  onProjectChange: () => {},
+  onOpenIssue: () => {},
+}
+
+function makeStatus(): StatusResponse {
+  return {
+    runners: [
+      {
+        id: 'runner-a',
+        name: 'mac',
+        capacity: 2,
+        active: 1,
+        version: 'dev',
+        started_at: '2026-12-20T00:00:00Z',
+        last_seen: '2026-12-20T00:05:00Z',
+        online: true,
+      },
+      {
+        id: 'runner-b',
+        capacity: 4,
+        active: 0,
+        version: 'v1.2.3',
+        started_at: '2026-12-19T00:00:00Z',
+        last_seen: '2026-12-20T00:04:00Z',
+        online: false,
+      },
+    ],
+    teams: [
+      {
+        project: 'foo',
+        issue: '12',
+        title: 'feat: demo',
+        runner_id: 'runner-a',
+        runner_name: 'mac',
+        ttl_seconds: 60,
+        waiting: true,
+        started: true,
+        snapshot: {
+          used_seconds: 70,
+          limit_seconds: 600,
+          paused: false,
+          watchdog_seconds: 90,
+          rotate_bytes: 1000,
+          members: [
+            {
+              id: 'lead',
+              role: 'lead',
+              state: 'running',
+              activity: 'git status',
+              elapsed_seconds: 12,
+              idle_seconds: 30,
+              tool_active: false,
+              context_bytes: 100,
+              rotations: 1,
+            },
+            {
+              id: 'worker-a',
+              role: 'worker',
+              state: 'running',
+              activity: 'go test',
+              elapsed_seconds: 5,
+              idle_seconds: 4,
+              tool_active: true,
+              context_bytes: 500,
+              rotations: 2,
+            },
+          ],
+        },
+      },
+      {
+        project: 'bar',
+        issue: '13',
+        runner_id: 'runner-b',
+        ttl_seconds: 30,
+        waiting: false,
+        started: false,
+      },
+    ],
+    projects: [
+      {
+        name: 'foo',
+        kind: 'local',
+        base: 'main',
+        manual: false,
+        require_spec: false,
+        queue: [
+          { issue: '12', stage: 'wait', drifts: 1, note: '等待前序候选' },
+          {
+            issue: '13',
+            stage: 'publish',
+            drifts: 0,
+            note: '等待托管 CI 结果',
+            wait: {
+              kind: 'checks',
+              fault: false,
+              count: 2,
+              next: '2026-12-22T09:50:03+08:00',
+              reason: '必需检查 “apps” 尚未上报或仍在运行',
+            },
+          },
+        ],
+      },
+    ],
+    channels: {
+      intake: { state: 'disabled' },
+      feishu: { state: 'connected', at: '2026-12-20T00:00:00Z' },
+    },
+  }
+}
+
+function clone<T>(v: T): T {
+  return JSON.parse(JSON.stringify(v)) as T
+}
+
+function stubStatus(status: unknown = makeStatus()) {
+  const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+    expect(path).toBe('/api/status')
+    expect(init?.cache).toBe('no-store')
+    return jsonResponse(status)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  return fetchMock
+}
+
+async function renderLoaded(status: unknown = makeStatus()) {
+  stubStatus(status)
+  const utils = render(<OpsRuntime {...props} />)
+  await screen.findByTestId('runtime-data')
+  return utils
+}
+
+afterEach(() => {
+  cleanup()
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+  delete (document as unknown as { hidden?: boolean }).hidden
+})
+
+describe('OpsRuntime data rendering', () => {
+  it('reads GET /api/status with no-store and renders config, capacity, leases, snapshot, queue and channels', async () => {
+    await renderLoaded()
+    const fetchMock = vi.mocked(globalThis.fetch)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/status')
+    expect((fetchMock.mock.calls[0][1] as RequestInit).cache).toBe('no-store')
+
+    expect(screen.getByLabelText('运行态')).toBeInTheDocument()
+    expect(screen.getByTestId('runtime-meta')).toHaveTextContent('更新于')
+    expect(screen.getByTestId('runtime-meta')).toHaveTextContent('每 10 秒自动刷新')
+    expect(screen.getByTestId('runtime-summary')).toHaveTextContent(
+      '在线 Runner 1 台 · 失联 1 台 · 运行中 1 / 2（可再领 1 单）',
+    )
+
+    const runners = screen.getAllByTestId('runtime-runner')
+    expect(runners).toHaveLength(2)
+    expect(runners[0]).toHaveTextContent('mac')
+    expect(runners[0]).toHaveTextContent('runner-a')
+    expect(runners[0]).toHaveTextContent('在线')
+    expect(runners[0]).toHaveTextContent('版本：dev')
+    expect(runners[0]).toHaveTextContent('活跃 / 容量：1 / 2')
+    expect(runners[0]).toHaveTextContent('剩余容量：1')
+    expect(runners[0]).toHaveTextContent('启动时间：')
+    expect(runners[0]).toHaveTextContent('最近上报：')
+    expect(runners[1]).toHaveTextContent('runner-b')
+    expect(runners[1]).toHaveTextContent('失联')
+    expect(runners[1]).toHaveTextContent('超过失联阈值未上报')
+    expect(runners[1]).not.toHaveTextContent('剩余容量')
+    expect(runners[1]).not.toHaveTextContent('未启用')
+
+    const teams = screen.getAllByTestId('runtime-team')
+    expect(teams[0]).toHaveTextContent('foo · #12')
+    expect(runners[0]).toHaveTextContent('foo · #12')
+    expect(runners[1]).not.toHaveTextContent('foo · #12')
+    expect(teams[0]).toHaveTextContent('已启动')
+    expect(teams[0]).toHaveTextContent('等待答复')
+    expect(teams[0]).toHaveTextContent('feat: demo')
+    expect(teams[0]).toHaveTextContent('租约心跳：剩余 60 秒（续期即刷新）')
+    expect(teams[0]).not.toHaveTextContent('剩余 TTL')
+    expect(teams[0]).toHaveTextContent('已运行 / 时长上限：1 分钟 / 10 分钟')
+    expect(teams[0]).toHaveTextContent('无进展自动中止上限：1 分钟')
+    expect(teams[0]).toHaveTextContent('本轮耗时：12 秒')
+    expect(teams[0]).toHaveTextContent('最近活动（脱敏摘要）：git status')
+    expect(teams[0]).toHaveTextContent('已无进展 30 秒 · 剩余 1 分钟')
+    expect(teams[0]).toHaveTextContent('当前活动（脱敏摘要）：go test')
+    expect(teams[0]).toHaveTextContent('工具执行中（不计无进展超时）· 已空闲 4 秒')
+    expect(teams[0]).toHaveTextContent('上下文进度：500 / 1000 字节（50%）· 已轮换 2 次')
+    expect(teams[1]).toHaveTextContent('当前运行尚未上报运行状态')
+
+    const projects = screen.getAllByTestId('runtime-project')
+    expect(projects[0]).toHaveTextContent('foo')
+    expect(projects[0]).toHaveTextContent('类型：local')
+    expect(projects[0]).toHaveTextContent('目标分支：main')
+    expect(projects[0]).toHaveTextContent('人工审批：否')
+    expect(projects[0]).toHaveTextContent('要求实施说明：否')
+    expect(projects[0]).toHaveTextContent('第 1 位')
+    expect(projects[0]).toHaveTextContent('#12')
+    expect(projects[0]).toHaveTextContent('排队等待')
+    expect(projects[0]).toHaveTextContent('连续失败 1 次')
+    expect(projects[0]).toHaveTextContent('说明：等待前序候选')
+    expect(projects[0]).toHaveTextContent('#13')
+    expect(projects[0]).toHaveTextContent('检查中')
+
+    const channels = screen.getAllByTestId('runtime-channel')
+    expect(channels[0]).toHaveTextContent('Intake 讨论服务')
+    expect(channels[0]).toHaveTextContent('未启用')
+    expect(channels[0]).not.toHaveTextContent('失联')
+    expect(channels[1]).toHaveTextContent('飞书')
+    expect(channels[1]).toHaveTextContent('长连接已连接')
+    expect(channels[1]).toHaveTextContent('最近状态时间：')
+    expect(channels[1]).not.toHaveTextContent('飞书 Webhook')
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('sums only online runners per-node for remaining capacity and excludes offline nodes', async () => {
+    const s = makeStatus()
+    s.runners = [
+      {
+        id: 'r-a',
+        capacity: 2,
+        active: 1,
+        version: 'dev',
+        started_at: '2026-12-20T00:00:00Z',
+        last_seen: '2026-12-20T00:05:00Z',
+        online: true,
+      },
+      {
+        id: 'r-b',
+        capacity: 3,
+        active: 3,
+        version: 'v1',
+        started_at: '2026-12-20T00:00:00Z',
+        last_seen: '2026-12-20T00:05:00Z',
+        online: true,
+      },
+      {
+        id: 'r-c',
+        capacity: 1,
+        active: 4,
+        version: 'v2',
+        started_at: '2026-12-20T00:00:00Z',
+        last_seen: '2026-12-20T00:05:00Z',
+        online: true,
+      },
+      {
+        id: 'r-d',
+        capacity: 5,
+        active: 1,
+        version: 'v3',
+        started_at: '2026-12-20T00:00:00Z',
+        last_seen: '2026-12-20T00:05:00Z',
+        online: false,
+      },
+    ]
+    await renderLoaded(s)
+    expect(screen.getByTestId('runtime-summary')).toHaveTextContent(
+      '在线 Runner 3 台 · 失联 1 台 · 运行中 8 / 6（可再领 1 单）',
+    )
+    const over = screen
+      .getAllByTestId('runtime-runner')
+      .find((el) => el.textContent?.includes('r-c'))
+    expect(over).toHaveTextContent('剩余容量：0')
+  })
+
+  it('renders merge queue waits: normal hosted CI, fault retry steps and legacy entries', async () => {
+    const s = makeStatus()
+    s.projects[0].queue = [
+      {
+        issue: '678',
+        stage: 'publish',
+        drifts: 0,
+        note: '等待托管 CI 结果',
+        wait: {
+          kind: 'checks',
+          fault: false,
+          count: 2,
+          next: '2026-12-22T09:50:03+08:00',
+          reason: '必需检查 “apps” 尚未上报或仍在运行',
+        },
+      },
+      {
+        issue: '680',
+        stage: 'publish',
+        drifts: 0,
+        note: '等待外部故障自动重试',
+        wait: {
+          kind: 'merge',
+          fault: true,
+          count: 3,
+          next: '2026-12-22T10:20:20Z',
+          reason: 'gh: HTTP 429: rate limit exceeded',
+        },
+      },
+      {
+        issue: '681',
+        stage: 'checks',
+        drifts: 1,
+        wait: {
+          kind: 'model',
+          fault: false,
+          count: 4,
+          next: '2026-12-22T11:00:00Z',
+          reason: '',
+        },
+      },
+      { issue: '682', stage: 'publish', drifts: 0 },
+    ]
+    await renderLoaded(s)
+    const rows = screen.getAllByTestId('runtime-queue-row')
+    expect(rows).toHaveLength(4)
+    expect(rows[0]).toHaveTextContent('检查中')
+    expect(rows[0]).not.toHaveTextContent('发布中')
+    expect(rows[0]).toHaveTextContent('等待 CI 完成：已查询 2 次')
+    expect(rows[0]).toHaveTextContent(
+      `下次查询：${new Date('2026-12-22T09:50:03+08:00').toLocaleString()}`,
+    )
+    expect(rows[0]).not.toHaveTextContent('复检')
+    expect(rows[0]).toHaveTextContent('原因：必需检查 “apps” 尚未上报或仍在运行')
+    expect(rows[1]).toHaveTextContent('发布中')
+    expect(rows[1]).toHaveTextContent('外部故障自动重试（步骤：合入）')
+    expect(rows[1]).toHaveTextContent('第 3 次重试')
+    expect(rows[1]).toHaveTextContent(
+      `下次重试：${new Date('2026-12-22T10:20:20Z').toLocaleString()}`,
+    )
+    expect(rows[1]).toHaveTextContent('原因：gh: HTTP 429: rate limit exceeded')
+    expect(rows[2]).toHaveTextContent('检查中')
+    expect(rows[2]).toHaveTextContent('外部故障自动重试（步骤：模型服务）')
+    expect(rows[2]).not.toHaveTextContent('原因：')
+    expect(rows[3]).toHaveTextContent('发布中')
+    expect(rows[3]).not.toHaveTextContent('下次查询')
+    expect(rows[3]).not.toHaveTextContent('下次重试')
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('renders queue_error as an explicit warning without queue rows', async () => {
+    const s = makeStatus()
+    s.projects[0].name = 'bar'
+    s.projects[0].queue_error = true
+    await renderLoaded(s)
+    const card = screen.getByTestId('runtime-project')
+    expect(card).toHaveTextContent('bar')
+    expect(card).toHaveTextContent('合并队列暂不可用')
+    expect(card).not.toHaveTextContent('#12')
+    expect(screen.queryAllByTestId('runtime-queue-row')).toHaveLength(0)
+  })
+
+  it('renders empty states and normalizes Go null slices', async () => {
+    const status = {
+      runners: null,
+      teams: null,
+      projects: [
+        {
+          name: 'foo',
+          kind: 'local',
+          base: 'main',
+          manual: false,
+          require_spec: false,
+          queue: null,
+        },
+      ],
+      channels: { intake: { state: 'disabled' }, feishu: { state: 'disabled', at: null } },
+    }
+    await renderLoaded(status)
+    expect(screen.getByTestId('runtime-summary')).toHaveTextContent(
+      '在线 Runner 0 台 · 失联 0 台 · 运行中 0 / 0（可再领 0 单）',
+    )
+    expect(screen.getByText('暂无 Runner 上报，当前没有活跃 Team。')).toBeInTheDocument()
+    expect(screen.queryByText('暂无在线 Runner。')).not.toBeInTheDocument()
+    expect(screen.getByText('队列为空。')).toBeInTheDocument()
+  })
+
+  it('groups teams under their runner, including duplicate names, missing heartbeats and unassigned teams', async () => {
+    const s = makeStatus()
+    s.runners[1].name = 'mac'
+    s.teams.push(
+      {
+        project: 'foo',
+        issue: '13',
+        stage: '独立审查中',
+        runner_id: 'runner-b',
+        runner_name: 'mac',
+        ttl_seconds: 20,
+        started: true,
+        waiting: false,
+      },
+      {
+        project: 'bar',
+        issue: '14',
+        runner_id: 'runner-c',
+        runner_name: 'ubuntu',
+        ttl_seconds: 10,
+        started: false,
+        waiting: false,
+      },
+      { project: 'bar', issue: '15', ttl_seconds: 9, started: true, waiting: false },
+    )
+    await renderLoaded(s)
+    const cards = screen.getAllByTestId('runtime-runner')
+    expect(cards).toHaveLength(4)
+    expect(cards[0]).toHaveTextContent('mac')
+    expect(cards[0]).toHaveTextContent('runner-a')
+    expect(cards[0]).toHaveTextContent('#12')
+    expect(cards[0]).not.toHaveTextContent('#13')
+    expect(cards[1]).toHaveTextContent('mac')
+    expect(cards[1]).toHaveTextContent('runner-b')
+    expect(cards[1]).toHaveTextContent('失联')
+    expect(cards[1]).toHaveTextContent('#13')
+    expect(cards[1]).toHaveTextContent('独立审查中')
+    expect(cards[1]).not.toHaveTextContent('#12')
+    expect(cards[2]).toHaveTextContent('ubuntu')
+    expect(cards[2]).toHaveTextContent('runner-c')
+    expect(cards[2]).toHaveTextContent('暂无心跳')
+    expect(cards[2]).toHaveTextContent('#14')
+    expect(cards[3]).toHaveTextContent('未记录 Runner')
+    expect(cards[3]).toHaveTextContent('#15')
+    expect(cards[3]).not.toHaveTextContent('暂无心跳')
+  })
+
+  it('keeps legacy teams without runner ids visible and ignores malformed optional labels', async () => {
+    const s = clone(makeStatus()) as unknown as {
+      runners: Record<string, unknown>[]
+      teams: Record<string, unknown>[]
+    }
+    delete s.runners[0].name
+    delete s.runners[1].name
+    delete s.teams[0].runner_id
+    delete s.teams[0].runner_name
+    delete s.teams[1].runner_id
+    s.runners[0].name = 42
+    s.teams[0].stage = ['not-a-stage']
+    await renderLoaded(s)
+    const cards = screen.getAllByTestId('runtime-runner')
+    expect(cards).toHaveLength(3)
+    expect(cards[0]).toHaveTextContent('runner-a')
+    expect(cards[1]).toHaveTextContent('runner-b')
+    expect(cards[2]).toHaveTextContent('未记录 Runner')
+    expect(cards[2]).toHaveTextContent('#12')
+    expect(cards[2]).toHaveTextContent('#13')
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.getAllByTestId('runtime-team')).toHaveLength(2)
+  })
+
+  it('renders distinct channel states and channel timestamps', async () => {
+    const s = makeStatus()
+    s.channels.intake = { state: 'ok', at: '2026-12-20T01:00:00Z' }
+    s.channels.feishu = { state: 'webhook' }
+    await renderLoaded(s)
+    const channels = screen.getAllByTestId('runtime-channel')
+    expect(channels[0]).toHaveTextContent('正常')
+    expect(channels[0]).toHaveTextContent('最近调用：')
+    expect(channels[1]).toHaveTextContent('Webhook')
+    expect(channels[1]).not.toHaveTextContent('长连接')
+  })
+})
+
+describe('OpsRuntime refresh lifecycle', () => {
+  it('auto-refreshes every 10 seconds, supports manual refresh and stops on unmount', async () => {
+    vi.useFakeTimers()
+    let n = 0
+    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+      expect(path).toBe('/api/status')
+      expect(init?.cache).toBe('no-store')
+      n++
+      const s = makeStatus()
+      s.runners[0].id = `runner-${n}`
+      return jsonResponse(s)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const { unmount } = render(<OpsRuntime {...props} />)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(screen.getByText('runner-1')).toBeInTheDocument()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(screen.getByText('runner-2')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '手动刷新运行态' }))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(screen.getByText('runner-3')).toBeInTheDocument()
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+    expect(screen.getByText('runner-4')).toBeInTheDocument()
+
+    unmount()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+  })
+
+  it('discards a late response from a superseded manual refresh', async () => {
+    vi.useFakeTimers()
+    const releases: ((r: Response) => void)[] = []
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          releases.push(resolve)
+        }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    render(<OpsRuntime {...props} />)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(screen.getByRole('button', { name: '手动刷新运行态' }))
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const late = makeStatus()
+    late.runners[0].id = 'runner-late'
+    const fresh = makeStatus()
+    fresh.runners[0].id = 'runner-fresh'
+    await act(async () => {
+      releases[1](jsonResponse(fresh))
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(screen.getByText('runner-fresh')).toBeInTheDocument()
+    await act(async () => {
+      releases[0](jsonResponse(late))
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(screen.queryByText('runner-late')).not.toBeInTheDocument()
+    expect(screen.getByText('runner-fresh')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('pauses polling while hidden, resumes immediately when visible, and discards hidden responses', async () => {
+    vi.useFakeTimers()
+    let releaseSecond!: (r: Response) => void
+    const fetchMock = vi.fn(async () => {
+      if (fetchMock.mock.calls.length === 2) {
+        return new Promise<Response>((resolve) => {
+          releaseSecond = resolve
+        })
+      }
+      const s = makeStatus()
+      s.runners[0].id = `runner-${fetchMock.mock.calls.length}`
+      return jsonResponse(s)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<OpsRuntime {...props} />)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(screen.getByText('runner-1')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '手动刷新运行态' }))
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true })
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'))
+      releaseSecond(jsonResponse(makeStatus()))
+      await vi.advanceTimersByTimeAsync(30_000)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(screen.getByText('runner-1')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false })
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'))
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(screen.getByText('runner-3')).toBeInTheDocument()
+  })
+})
+
+describe('OpsRuntime failure paths', () => {
+  it('clears the old snapshot on HTTP failure, shows a redacted error and recovers on retry', async () => {
+    let call = 0
+    const fetchMock = vi.fn(async () => {
+      call++
+      if (call === 1) return jsonResponse(makeStatus())
+      if (call === 2) {
+        return new Response(
+          JSON.stringify({ error: 'CV_ADMIN_PASSWORD=hunter2 raw internal detail' }),
+          { status: 503, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      return jsonResponse(makeStatus())
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<OpsRuntime {...props} />)
+    expect(await screen.findByText('runner-a')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '手动刷新运行态' }))
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('运行态读取失败：服务暂时不可用，请稍后重试')
+    expect(alert).not.toHaveTextContent('hunter2')
+    expect(alert).not.toHaveTextContent('CV_ADMIN_PASSWORD')
+    expect(screen.queryByText('runner-a')).not.toBeInTheDocument()
+    expect(screen.getByText('未显示运行态数据，可点击重试。')).toBeInTheDocument()
+    expect(screen.getByTestId('runtime-meta')).not.toHaveTextContent('更新于')
+
+    fireEvent.click(screen.getByRole('button', { name: '重试' }))
+    expect(await screen.findByText('runner-a')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.getByTestId('runtime-meta')).toHaveTextContent('更新于')
+  })
+
+  it('shows a redacted network error when the request rejects', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('connect ECONNREFUSED /private/socket cv_secret_token')
+      }),
+    )
+    render(<OpsRuntime {...props} />)
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('运行态读取失败：网络异常，请检查网络连接后重试')
+    expect(alert).not.toHaveTextContent('ECONNREFUSED')
+    expect(alert).not.toHaveTextContent('cv_secret_token')
+    expect(screen.getByRole('button', { name: '重试' })).toBeInTheDocument()
+  })
+
+  it('shows a redacted auth error and never reads the error body', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response('not-json CV_SERVER_TOKEN=tok_9f8e', {
+            status: 401,
+            headers: { 'Content-Type': 'text/plain' },
+          }),
+      ),
+    )
+    render(<OpsRuntime {...props} />)
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('登录状态已失效，请重新认证后再试')
+    expect(alert).not.toHaveTextContent('tok_9f8e')
+    expect(alert).not.toHaveTextContent('CV_SERVER_TOKEN')
+  })
+
+  it('clears the old snapshot and reports malformed status data without crashing', async () => {
+    let call = 0
+    const fetchMock = vi.fn(async () => {
+      call++
+      if (call === 1) return jsonResponse(makeStatus())
+      const bad = clone(makeStatus()) as unknown as {
+        projects: { queue: { wait: Record<string, unknown> }[] }[]
+      }
+      bad.projects[0].queue[0].wait = {
+        kind: 'toString',
+        fault: false,
+        count: 1,
+        next: '2026-12-22T09:50:03Z',
+      }
+      return jsonResponse(bad)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<OpsRuntime {...props} />)
+    expect(await screen.findByText('runner-a')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '手动刷新运行态' }))
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('运行态数据异常，已清除旧数据')
+    expect(screen.queryByText('runner-a')).not.toBeInTheDocument()
+    expect(screen.getByText('未显示运行态数据，可点击重试。')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '重试' })).toBeInTheDocument()
+  })
+
+  it('keeps the ops shell project alert visible when the runtime view fails', async () => {
+    const fetchMock = vi.fn(async (path: string) => {
+      if (path.startsWith('/api/projects')) return jsonResponse({}, 503)
+      if (path.startsWith('/api/items')) return jsonResponse({ items: [] })
+      if (path.startsWith('/api/status')) return jsonResponse({}, 503)
+      if (path.startsWith('/api/posts')) return jsonResponse({ posts: [] })
+      throw new Error('unexpected fetch: ' + path)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<OpsArea onOpenIssue={() => {}} />)
+
+    // The default overview subview's own /api/items read succeeds (empty)
+    // while the shell's project-list read fails, so only the shell alert is
+    // visible before switching tabs.
+    expect(await screen.findByText('暂无开放工单')).toBeInTheDocument()
+    expect(screen.getAllByRole('alert')).toHaveLength(1)
+    expect(screen.getByRole('alert')).toHaveTextContent('服务暂时不可用，请稍后重试')
+    expect(fetchMock.mock.calls.some(([p]) => String(p).startsWith('/api/items'))).toBe(true)
+
+    fireEvent.click(screen.getByRole('tab', { name: '运行态' }))
+    const runtimeAlert = await screen.findByTestId('runtime-error')
+    expect(runtimeAlert).toHaveTextContent('运行态读取失败')
+    await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(2))
+    for (const alert of screen.getAllByRole('alert')) {
+      expect(alert).toHaveTextContent('服务暂时不可用，请稍后重试')
+    }
+    expect(runtimeAlert).toHaveTextContent('服务暂时不可用，请稍后重试')
+
+    // The failure stays inside the runtime subview; navigation still works
+    // and the shell's project-list alert remains visible. The posts read is
+    // stubbed to succeed (empty) so it cannot add its own alert.
+    fireEvent.click(screen.getByRole('tab', { name: '留言板' }))
+    expect(screen.getByLabelText('留言板')).toBeInTheDocument()
+    expect(screen.queryByTestId('runtime-error')).not.toBeInTheDocument()
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(screen.getAllByRole('alert')).toHaveLength(1)
+    expect(screen.getByRole('alert')).toHaveTextContent('服务暂时不可用，请稍后重试')
+  })
+})
+
+describe('Runtime snapshot and safety', () => {
+  it('renders optional team title, paused/limitless snapshots and empty member state', async () => {
+    const s = makeStatus()
+    s.teams = [
+      {
+        project: 'foo',
+        issue: '12',
+        title: 42 as unknown as string,
+        ttl_seconds: 60,
+        waiting: false,
+        started: true,
+        snapshot: {
+          used_seconds: 30,
+          limit_seconds: 0,
+          paused: true,
+          watchdog_seconds: 60,
+          rotate_bytes: 0,
+          members: [],
+        },
+      },
+    ]
+    await renderLoaded(s)
+    const team = screen.getByTestId('runtime-team')
+    expect(team).toHaveTextContent('foo · #12')
+    expect(team).not.toHaveTextContent('42')
+    expect(team).toHaveTextContent('时长已暂停')
+    expect(team).toHaveTextContent('已运行 / 时长上限：30 秒 / 无上限')
+    expect(team).toHaveTextContent('运行状态中没有成员记录。')
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('rejects only the malformed snapshot card while other cards and runners keep rendering', async () => {
+    for (const mutate of [
+      (tm: Record<string, unknown>) => {
+        tm.snapshot = 'snap'
+      },
+      (tm: Record<string, unknown>) => {
+        tm.snapshot = {
+          used_seconds: -1,
+          limit_seconds: 600,
+          paused: false,
+          watchdog_seconds: 90,
+          rotate_bytes: 0,
+          members: [],
+        }
+      },
+      (tm: Record<string, unknown>) => {
+        tm.snapshot = {
+          used_seconds: 1,
+          limit_seconds: 2,
+          paused: false,
+          watchdog_seconds: 0,
+          rotate_bytes: 0,
+          members: [{ id: 'x' }],
+        }
+      },
+    ]) {
+      const s = clone(makeStatus()) as unknown as {
+        teams: Record<string, unknown>[]
+      }
+      mutate(s.teams[0])
+      cleanup()
+      await renderLoaded(s)
+      const teams = screen.getAllByTestId('runtime-team')
+      expect(teams[0]).toHaveTextContent('运行状态内容异常，已拒绝展示。')
+      expect(teams[0]).not.toHaveTextContent('本轮耗时')
+      expect(teams[0]).not.toHaveTextContent('-1')
+      expect(teams[1]).toHaveTextContent('当前运行尚未上报运行状态')
+      expect(screen.getByText('runner-a')).toBeInTheDocument()
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    }
+  })
+
+  it('treats a null snapshot as not yet reported', async () => {
+    const s = clone(makeStatus()) as unknown as { teams: { snapshot?: unknown }[] }
+    s.teams[0].snapshot = null
+    await renderLoaded(s)
+    const teams = screen.getAllByTestId('runtime-team')
+    expect(teams[0]).toHaveTextContent('当前运行尚未上报运行状态')
+  })
+
+  it('renders untrusted fields as plain text and never creates markup', async () => {
+    const s = makeStatus()
+    s.runners[0].id = '<img src=x onerror=window.__pwned=1>'
+    s.projects[0].name = '<script>window.__pwned=1</script>'
+    s.projects[0].queue[0].note = '"><svg onload=window.__pwned=1>'
+    s.teams = []
+    const { container } = await renderLoaded(s)
+    expect(container.querySelector('img')).toBeNull()
+    expect(container.querySelector('script')).toBeNull()
+    expect(container.querySelector('svg')).toBeNull()
+    expect(screen.getByText('<img src=x onerror=window.__pwned=1>')).toBeInTheDocument()
+    expect(
+      screen.getByText('<script>window.__pwned=1</script>'),
+    ).toBeInTheDocument()
+    expect(within(screen.getByLabelText('项目与合并队列')).getByText(/<svg onload=/)).toBeInTheDocument()
+    expect((window as unknown as { __pwned?: unknown }).__pwned).toBeUndefined()
+  })
+})
+
+describe('runtime status validation', () => {
+  const badCases: [string, (d: Record<string, unknown>) => void][] = [
+    ['non-object', () => {}],
+    [
+      'negative capacity',
+      (d) => {
+        ;(d.runners as Record<string, unknown>[])[0].capacity = -1
+      },
+    ],
+    [
+      'fractional capacity',
+      (d) => {
+        ;(d.runners as Record<string, unknown>[])[0].capacity = 1.5
+      },
+    ],
+    [
+      'invalid date',
+      (d) => {
+        ;(d.runners as Record<string, unknown>[])[0].last_seen = 'not-a-date'
+      },
+    ],
+    [
+      'invalid channel date',
+      (d) => {
+        ;((d.channels as Record<string, Record<string, unknown>>).feishu).at = 'nope'
+      },
+    ],
+    [
+      'toString wait kind',
+      (d) => {
+        ;((d.projects as Record<string, unknown>[])[0].queue as Record<string, unknown>[])[0].wait = {
+          kind: 'toString',
+          fault: false,
+          count: 1,
+          next: '2026-12-22T09:50:03Z',
+        }
+      },
+    ],
+    [
+      'wait null',
+      (d) => {
+        ;((d.projects as Record<string, unknown>[])[0].queue as Record<string, unknown>[])[0].wait =
+          null
+      },
+    ],
+    [
+      'wait count zero',
+      (d) => {
+        ;((d.projects as Record<string, unknown>[])[0].queue as Record<string, unknown>[])[0].wait = {
+          kind: 'checks',
+          fault: false,
+          count: 0,
+          next: '2026-12-22T09:50:03Z',
+        }
+      },
+    ],
+    [
+      'wait count fractional',
+      (d) => {
+        ;((d.projects as Record<string, unknown>[])[0].queue as Record<string, unknown>[])[0].wait = {
+          kind: 'checks',
+          fault: false,
+          count: 1.5,
+          next: '2026-12-22T09:50:03Z',
+        }
+      },
+    ],
+    [
+      'wait next without timezone',
+      (d) => {
+        ;((d.projects as Record<string, unknown>[])[0].queue as Record<string, unknown>[])[0].wait = {
+          kind: 'checks',
+          fault: false,
+          count: 1,
+          next: '2026-12-22T09:50:03',
+        }
+      },
+    ],
+    [
+      'wait next invalid calendar',
+      (d) => {
+        ;((d.projects as Record<string, unknown>[])[0].queue as Record<string, unknown>[])[0].wait = {
+          kind: 'checks',
+          fault: false,
+          count: 1,
+          next: '2026-02-30T09:50:03Z',
+        }
+      },
+    ],
+    [
+      'wait next invalid offset',
+      (d) => {
+        ;((d.projects as Record<string, unknown>[])[0].queue as Record<string, unknown>[])[0].wait = {
+          kind: 'checks',
+          fault: false,
+          count: 1,
+          next: '2026-12-22T09:50:03+25:00',
+        }
+      },
+    ],
+    [
+      'wait reason null',
+      (d) => {
+        ;((d.projects as Record<string, unknown>[])[0].queue as Record<string, unknown>[])[0].wait = {
+          kind: 'checks',
+          fault: false,
+          count: 1,
+          next: '2026-12-22T09:50:03Z',
+          reason: null,
+        }
+      },
+    ],
+    [
+      'resolve wait name',
+      (d) => {
+        ;((d.projects as Record<string, unknown>[])[0].queue as Record<string, unknown>[])[0].wait = {
+          kind: 'resolve',
+          fault: false,
+          count: 1,
+          next: '2026-12-22T09:50:03Z',
+        }
+      },
+    ],
+    [
+      'wait fault non-boolean',
+      (d) => {
+        ;((d.projects as Record<string, unknown>[])[0].queue as Record<string, unknown>[])[0].wait = {
+          kind: 'checks',
+          fault: 'false',
+          count: 1,
+          next: '2026-12-22T09:50:03Z',
+        }
+      },
+    ],
+    [
+      'unknown stage',
+      (d) => {
+        ;((d.projects as Record<string, unknown>[])[0].queue as Record<string, unknown>[])[0].stage =
+          'deploy'
+      },
+    ],
+    [
+      'toString stage',
+      (d) => {
+        ;((d.projects as Record<string, unknown>[])[0].queue as Record<string, unknown>[])[0].stage =
+          'toString'
+      },
+    ],
+    [
+      'unknown channel state',
+      (d) => {
+        ;((d.channels as Record<string, Record<string, unknown>>).intake).state = 'offline'
+      },
+    ],
+    [
+      'toString channel state',
+      (d) => {
+        ;((d.channels as Record<string, Record<string, unknown>>).intake).state = 'toString'
+      },
+    ],
+    [
+      'nested team type',
+      (d) => {
+        ;(d.teams as Record<string, unknown>[])[0].ttl_seconds = '60'
+      },
+    ],
+  ]
+
+  it('rejects malformed payloads instead of guessing values', () => {
+    for (const [name, mutate] of badCases) {
+      if (name === 'non-object') {
+        expect(normalizeStatus('status')).toBeNull()
+        expect(normalizeStatus(null)).toBeNull()
+        expect(normalizeStatus([])).toBeNull()
+        continue
+      }
+      const d = clone(makeStatus()) as unknown as Record<string, unknown>
+      mutate(d)
+      expect(normalizeStatus(d), name).toBeNull()
+    }
+  })
+
+  it('accepts legal wait boundaries and optional title/snapshot shapes', () => {
+    const s = clone(makeStatus()) as unknown as {
+      projects: { queue: { wait?: Record<string, unknown> }[] }[]
+      teams: { title?: unknown; snapshot?: unknown }[]
+    }
+    s.projects[0].queue[1].wait = {
+      kind: 'checks',
+      fault: false,
+      count: 1,
+      next: '2026-12-22T09:50:03.123456789Z',
+    }
+    s.teams[0].title = 42
+    s.teams[0].snapshot = 'bad-snapshot-is-a-card-level-issue'
+    const normalized = normalizeStatus(s)
+    expect(normalized).not.toBeNull()
+    expect(isValidTeamSnapshot('bad-snapshot-is-a-card-level-issue')).toBe(false)
+  })
+})

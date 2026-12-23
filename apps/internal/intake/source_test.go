@@ -47,7 +47,7 @@ func TestDiscussionSourceBoundToGroupAndTurn(t *testing.T) {
 	for _, test := range []struct{ name, args, want string }{
 		{"cv_files", `{"filter":"console"}`, "files console"},
 		{"cv_search", `{"query":"logo"}`, "search logo"},
-		{"cv_read", `{"path":"console.html"}`, "read console.html"},
+		{"cv_read", `{"path":"README.md"}`, "read README.md"},
 	} {
 		got := h.Call("1", test.name, []byte(test.args))
 		if got.IsError || got.Content[0]["text"] != test.want {

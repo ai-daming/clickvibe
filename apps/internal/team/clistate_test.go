@@ -57,7 +57,7 @@ echo "$d"
 			if err := os.WriteFile(cmd, []byte(script), 0700); err != nil {
 				t.Fatal(err)
 			}
-			tm := &team{dir: root}
+			tm := &team{dir: root, sink: &memSink{}}
 			m := &member{id: "dev", role: "worker", wt: dir, argv: []string{cmd, "exec", "--sandbox", "runner"}}
 			if cli == "pi" {
 				m.argv = []string{cmd, "--tools", "read,bash", "-p"}
