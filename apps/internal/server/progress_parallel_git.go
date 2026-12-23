@@ -123,7 +123,7 @@ func (s *Server) verifyParallelProgressUpdate(ctx context.Context, repo string, 
 		if evidence != nil {
 			return evidence, nil
 		}
-		ev, err := s.readWorkerProgressEvidence(ctx, j)
+		ev, err := s.readWorkerProgressEvidence(ctx, j, removedPending)
 		if err != nil {
 			return nil, fmt.Errorf("read Worker source evidence: %w", err)
 		}
@@ -196,17 +196,39 @@ func (s *Server) verifyParallelProgressUpdate(ctx context.Context, repo string, 
 }
 
 // workerProgressEvidence indexes the durable issue events that decide
-// whether a Worker snapshot may add, hand back or drop a delegation. It is
-// read from the full issue history so a confirmed withdrawal recorded for an
-// exact delegation remains authoritative across later claims.
+// whether a Worker snapshot may add, hand back or drop a delegation. The
+// query keeps only this claim's assign/done events and stop events for the
+// delegations being dropped; a confirmed withdrawal recorded for an exact
+// delegation remains authoritative across later claims without scanning
+// unrelated issue history.
 type workerProgressEvidence struct {
 	assignments    map[p.WorkerSource]bool
 	handoffCommits map[p.WorkerSource][][]string
 	stops          map[p.WorkerSource]bool
 }
 
-func (s *Server) readWorkerProgressEvidence(ctx context.Context, j p.Job) (*workerProgressEvidence, error) {
-	events, err := s.LogsQuery(ctx, p.LogQuery{Project: j.Project.Name, Issue: j.Issue.ID})
+func (s *Server) readWorkerProgressEvidence(ctx context.Context, j p.Job, removed []p.ProgressWorker) (*workerProgressEvidence, error) {
+	session := p.RunSession(j.Claim)
+	removedSources := make(map[p.WorkerSource]bool, len(removed))
+	for _, worker := range removed {
+		removedSources[worker.Source()] = true
+	}
+	events, err := s.logsQuery(ctx, p.LogQuery{Project: j.Project.Name, Issue: j.Issue.ID}, func(e p.Event) bool {
+		switch {
+		case workerAssign(e), workerDone(e):
+			return e.Session == session
+		case workerStop(e):
+			if len(removedSources) == 0 {
+				return false
+			}
+			if removedSources[workerEventSource(e, e.To)] {
+				return true
+			}
+			return e.WorkerSource != nil && removedSources[*e.WorkerSource]
+		default:
+			return false
+		}
+	})
 	if err != nil {
 		return nil, err
 	}

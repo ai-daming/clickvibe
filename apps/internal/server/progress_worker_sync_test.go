@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -296,5 +297,158 @@ func TestIncrementalWorkerProgressHistoricalWithdrawalEvidenceClearsSource(t *te
 	}
 	if got := progressRefVersion(t, ctx, pr, "opaque"); got != next {
 		t.Fatalf("progress ref = %s, want %s", got, next)
+	}
+}
+
+// An ordinary same-session continuation round that contains an earlier
+// round's head covers that earlier round, so a reclaim does not expose the
+// same work as a second independent pending result.
+func TestIncrementalWorkerProgressSameSessionContinuationCoversEarlierRound(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s, _, pr, _ := setup(t, false)
+	claim := progressClaimHTTP(t, s, p.ClaimWork, p.ProgressFormatV2, http.StatusOK)
+	session := p.RunSession(claim.Claim)
+	clone := progressClone(t, pr, claim.Base)
+	h1 := progressCommitFile(t, clone, "d1.txt", "first\n")
+	h2 := progressCommitFile(t, clone, "d2.txt", "second\n")
+	logProgressWorkerEvent(t, s, claim, p.Event{ID: "assign-w-1", Kind: "assign", Agent: "lead", Role: "lead", To: "w", Delegation: 1, Text: "first"})
+	logProgressWorkerEvent(t, s, claim, p.Event{ID: "done-w-1", Kind: "done", Agent: "w", Role: "worker", Delegation: 1, Commits: []string{h1}, WorkerDigest: claim.Digest})
+	w1 := p.ProgressWorker{Session: session, Member: "w", Delegation: 1, Start: claim.Base, Head: h1, HandedBack: true}
+	meta := p.ProgressCommitMeta{Start: claim.Base, Base: claim.Base, Digest: claim.Digest, Workers: []p.ProgressWorker{w1}}
+	h := acc639Handler(t, s)
+	first, w := saveIncrementalProgress(t, h, claim, clone, meta, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("first save: HTTP %d %q", w.Code, w.Body)
+	}
+	logProgressWorkerEvent(t, s, claim, p.Event{ID: "assign-w-2", Kind: "assign", Agent: "lead", Role: "lead", To: "w", Delegation: 2, Text: "second"})
+	logProgressWorkerEvent(t, s, claim, p.Event{ID: "done-w-2", Kind: "done", Agent: "w", Role: "worker", Delegation: 2, Commits: []string{h2}, WorkerDigest: claim.Digest})
+	w2 := p.ProgressWorker{Session: session, Member: "w", Delegation: 2, Start: h1, Head: h2, HandedBack: true}
+	meta.Workers = append(meta.Workers, w2)
+	second, w := saveIncrementalProgress(t, h, claim, clone, meta, first)
+	if w.Code != http.StatusOK {
+		t.Fatalf("continuation save: HTTP %d %q", w.Code, w.Body)
+	}
+	s.leases.Lock()
+	s.active[claim.Claim].Until = s.now().Add(-time.Second)
+	s.leases.Unlock()
+	next := progressClaimHTTP(t, s, p.ClaimWork, p.ProgressFormatV2, http.StatusOK)
+	got1, ok := next.WorkerProgressFor(second, w1.Source())
+	if !ok || got1.Task != "first" || got1.ApplicableDigest != "" || got1.CoveredBy != w2.Source() {
+		t.Fatalf("earlier round summary = %+v (%t), want task first covered by %+v", got1, ok, w2.Source())
+	}
+	got2, ok := next.WorkerProgressFor(second, w2.Source())
+	if !ok || got2.Task != "second" || got2.ApplicableDigest != next.Digest || got2.CoveredBy.Valid() {
+		t.Fatalf("continuation summary = %+v (%t), want applicable %s", got2, ok, next.Digest)
+	}
+	if got := progressRefVersion(t, ctx, pr, claim.Issue.ID); got != second {
+		t.Fatalf("progress ref = %s, want %s", got, second)
+	}
+}
+
+// An adopted same-session successor covers an earlier round whose head is
+// retained in the adopted candidate history even when the successor head is
+// a divergent branch.
+func TestIncrementalWorkerProgressSameSessionAdoptionCoversEarlierRound(t *testing.T) {
+	t.Parallel()
+	s, _, pr, _ := setup(t, false)
+	claim := progressClaimHTTP(t, s, p.ClaimWork, p.ProgressFormatV2, http.StatusOK)
+	session := p.RunSession(claim.Claim)
+	clone := progressClone(t, pr, claim.Base)
+	h1 := progressCommitFile(t, clone, "d1.txt", "first\n")
+	gitTest(t, clone, "checkout", "--detach", claim.Base)
+	h2 := progressCommitFile(t, clone, "d2.txt", "second\n")
+	gitTest(t, clone, "checkout", "--detach", h1)
+	gitTest(t, clone, "merge", "--no-ff", "--no-edit", h2)
+	candidate := gitTest(t, clone, "rev-parse", "HEAD")
+	logProgressWorkerEvent(t, s, claim, p.Event{ID: "assign-w-1", Kind: "assign", Agent: "lead", Role: "lead", To: "w", Delegation: 1, Text: "first"})
+	logProgressWorkerEvent(t, s, claim, p.Event{ID: "done-w-1", Kind: "done", Agent: "w", Role: "worker", Delegation: 1, Commits: []string{h1}, WorkerDigest: claim.Digest})
+	logProgressWorkerEvent(t, s, claim, p.Event{ID: "assign-w-2", Kind: "assign", Agent: "lead", Role: "lead", To: "w", Delegation: 2, Text: "second"})
+	logProgressWorkerEvent(t, s, claim, p.Event{ID: "done-w-2", Kind: "done", Agent: "w", Role: "worker", Delegation: 2, Commits: []string{h2}, WorkerDigest: claim.Digest})
+	w1 := p.ProgressWorker{Session: session, Member: "w", Delegation: 1, Start: claim.Base, Head: h1, HandedBack: true}
+	w2 := p.ProgressWorker{Session: session, Member: "w", Delegation: 2, Start: claim.Base, Head: h2, HandedBack: true, AdoptedBy: candidate}
+	meta := p.ProgressCommitMeta{Start: claim.Base, Base: claim.Base, Candidate: candidate, Digest: claim.Digest, Workers: []p.ProgressWorker{w1, w2}}
+	version, w := saveIncrementalProgress(t, acc639Handler(t, s), claim, clone, meta, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("adopted continuation save: HTTP %d %q", w.Code, w.Body)
+	}
+	s.leases.Lock()
+	s.active[claim.Claim].Until = s.now().Add(-time.Second)
+	s.leases.Unlock()
+	next := progressClaimHTTP(t, s, p.ClaimWork, p.ProgressFormatV2, http.StatusOK)
+	got1, ok := next.WorkerProgressFor(version, w1.Source())
+	if !ok || got1.ApplicableDigest != "" || got1.CoveredBy != w2.Source() {
+		t.Fatalf("earlier round summary = %+v (%t), want covered by %+v", got1, ok, w2.Source())
+	}
+	got2, ok := next.WorkerProgressFor(version, w2.Source())
+	if !ok || got2.ApplicableDigest != next.Digest || got2.CoveredBy.Valid() {
+		t.Fatalf("adopted continuation summary = %+v (%t), want applicable %s", got2, ok, next.Digest)
+	}
+}
+
+// A successful answer-only round has a structured worker_answer event, so
+// it never invalidates the earlier handback. An assign without done and
+// without worker_answer is an interrupted continuation and does invalidate it.
+func TestIncrementalWorkerProgressAnswerOnlyRoundKeepsEarlierHandback(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		answered       bool
+		recovered      bool
+		wantApplicable bool
+	}{
+		{name: "same session answer", answered: true, wantApplicable: true},
+		{name: "same session interrupted continuation", wantApplicable: false},
+		{name: "recovered continuation answer", answered: true, recovered: true, wantApplicable: true},
+		{name: "recovered interrupted continuation", recovered: true, wantApplicable: false},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s, _, pr, _ := setup(t, false)
+			claim := progressClaimHTTP(t, s, p.ClaimWork, p.ProgressFormatV2, http.StatusOK)
+			session := p.RunSession(claim.Claim)
+			clone := progressClone(t, pr, claim.Base)
+			h1 := progressCommitFile(t, clone, "d1.txt", "first\n")
+			logProgressWorkerEvent(t, s, claim, p.Event{ID: "assign-w-1", Kind: "assign", Agent: "lead", Role: "lead", To: "w", Delegation: 1, Text: "first"})
+			logProgressWorkerEvent(t, s, claim, p.Event{ID: "done-w-1", Kind: "done", Agent: "w", Role: "worker", Delegation: 1, Commits: []string{h1}, WorkerDigest: claim.Digest})
+			w1 := p.ProgressWorker{Session: session, Member: "w", Delegation: 1, Start: claim.Base, Head: h1, HandedBack: true}
+			meta := p.ProgressCommitMeta{Start: claim.Base, Base: claim.Base, Digest: claim.Digest, Workers: []p.ProgressWorker{w1}}
+			version, w := saveIncrementalProgress(t, acc639Handler(t, s), claim, clone, meta, "")
+			if w.Code != http.StatusOK {
+				t.Fatalf("first save: HTTP %d %q", w.Code, w.Body)
+			}
+			roundClaim := claim
+			deleg := 2
+			if tc.recovered {
+				s.leases.Lock()
+				s.active[claim.Claim].Until = s.now().Add(-time.Second)
+				s.leases.Unlock()
+				roundClaim = progressClaimHTTP(t, s, p.ClaimWork, p.ProgressFormatV2, http.StatusOK)
+				deleg = 1
+				source := w1.Source()
+				logProgressWorkerEvent(t, s, roundClaim, p.Event{ID: "assign-cont", Kind: "assign", Agent: "lead", Role: "lead",
+					To: "w", Delegation: deleg, Text: "continue", WorkerSource: &source})
+			} else {
+				logProgressWorkerEvent(t, s, claim, p.Event{ID: "assign-w-2", Kind: "assign", Agent: "lead", Role: "lead",
+					To: "w", Delegation: deleg, Text: "continue"})
+			}
+			if tc.answered {
+				logProgressWorkerEvent(t, s, roundClaim, p.Event{ID: "answer-round", Kind: "worker_answer", Agent: "w", Role: "worker",
+					To: "lead", Delegation: deleg, Text: "answer only: no work handback"})
+			}
+			s.leases.Lock()
+			s.active[roundClaim.Claim].Until = s.now().Add(-time.Second)
+			s.leases.Unlock()
+			next := progressClaimHTTP(t, s, p.ClaimWork, p.ProgressFormatV2, http.StatusOK)
+			want := ""
+			if tc.wantApplicable {
+				want = next.Digest
+			}
+			got, ok := next.WorkerProgressFor(version, w1.Source())
+			if !ok || got.Task != "first" || got.ApplicableDigest != want || got.CoveredBy.Valid() {
+				t.Fatalf("earlier round summary = %+v (%t), want applicable %q", got, ok, want)
+			}
+		})
 	}
 }
