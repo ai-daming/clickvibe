@@ -159,7 +159,7 @@ func cacheInUseWith(c Config, now time.Time, note func(string), start func(int) 
 			note(p.Diagnostic(fmt.Sprintf("go build cache skip: %s spool lock is not a regular file", label)))
 			return true
 		}
-		lock, err := Lock(spool)
+		lock, err := lockTask(spool)
 		if errors.Is(err, syscall.EWOULDBLOCK) {
 			return true // a live team holds the lock
 		}

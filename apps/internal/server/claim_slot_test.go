@@ -162,12 +162,8 @@ func TestQueuePollFullRunner(t *testing.T) {
 	candidateFile(t, pr, "one.txt", "one")
 	j, r := parkOne(t, s, f, pr)
 	f.issues = append(f.issues, p.Issue{ID: "second", Title: "work"})
-	web := httptest.NewTestServer(t, s.Handler("key", "admin", "pw", nil))
-	// NewClient clones the default transport. Scope the in-memory network
-	// to this sequential test, including the client's result and log calls.
-	previous := http.DefaultTransport
-	http.DefaultTransport = web.Client().Transport
-	defer func() { http.DefaultTransport = previous }()
+	web := httptest.NewServer(s.Handler("key", "admin", "pw", nil))
+	defer web.Close()
 	cfg := node.Config{Runtime: t.TempDir(), Server: web.URL, Capacity: 1, Models: p.Models{Lead: []string{"no-lead"}, Worker: []string{"no-worker"}, Reviewer: []string{"no-reviewer"}}}
 	held, err := node.Lock(filepath.Join(cfg.Runtime, strings.Repeat("a", 64)+".team"))
 	if err != nil {
@@ -179,10 +175,16 @@ func TestQueuePollFullRunner(t *testing.T) {
 	// Use the server suite's Git fixture for synthesis. The integration
 	// suite exercises the same saturated path through team.Dispatch.
 	run := func(_ context.Context, job p.Job, _ p.Models, _ string, _ p.Sink, _ ...team.RunOption) (p.Result, error) {
-		if job.Queue == nil || job.Issue.ID != j.Issue.ID || job.Head != r.Head {
+		if job.Queue == nil || job.Issue.ID != j.Issue.ID || job.Head != r.Head || job.Project.Path != "" || job.LocalRepo == "" {
 			t.Fatal("full runner received wrong job")
 		}
-		return verifyResult(r, synth(t, pr, job.Base, job.Head, job.Branch)), nil
+		runnerProject := job.Project
+		runnerProject.Path = job.LocalRepo
+		head := synth(t, runnerProject, job.Base, job.Head, job.Branch)
+		if got := gitTest(t, pr.Path, "rev-parse", j.Branch); got != r.Head {
+			t.Fatal("synthesis moved the Server branch before delivery")
+		}
+		return verifyResult(r, head), nil
 	}
 	if err := node.Serve(ctx, cfg, "key", "", true, run); err != nil {
 		t.Fatal(err)

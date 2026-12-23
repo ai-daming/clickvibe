@@ -351,7 +351,6 @@ func TestDesignObjectReviewWithoutCommits(t *testing.T) {
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/design-review"
 	j.Digest = "design-digest-1"
-	j.ArtifactDir = t.TempDir()
 	lead := fakeModelIn(t, bin, "lead", fmt.Sprintf(`printf '%%s\n' %q > "$CV_ARTIFACT_DIR/design.md"`, "the design: one queue, at-least-once delivery"), []string{
 		`{"name":"cv_review","arguments":{"integrate":[],"object":"design.md","reviewers":[{"id":"arch","kind":"specialist","scope":"architecture"}],"summary":"review the design before any code"}}`,
 		`{"name":"cv_needs_input","arguments":{"summary":"design reviewed, waiting for approval to build"}}`,
@@ -361,6 +360,7 @@ func TestDesignObjectReviewWithoutCommits(t *testing.T) {
 		`{"name":"cv_approve","arguments":{"summary":"the design holds","object":"design.md"}}`,
 	})
 	sink := &recSink{memSink: memSink{repo: repo}}
+	sink.artifactRoot = t.TempDir()
 	r := runOK(t, t.Context(), j, p.Models{Lead: lead, Reviewer: arch, TimeoutSeconds: 30, Specialists: []p.Specialist{{ID: "architect", Name: "Architect", Description: "static architecture review"}}, Bindings: map[string]string{"reviewer": "architect"}}, dir, sink)
 	if r.Status == "ready" || r.Head != "" {
 		t.Fatalf("an object review never publishes a candidate: %+v", r)

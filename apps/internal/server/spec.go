@@ -15,7 +15,7 @@ import (
 // The decision ref is the single authoritative copy: the same text under
 // the same digest is accepted silently, never rewritten.
 func (s *Server) recordSpec(ctx context.Context, key, version, spec string) error {
-	j, unlock, err := s.locked(key)
+	j, unlock, err := s.locked(ctx, key)
 	if err != nil {
 		return err
 	}

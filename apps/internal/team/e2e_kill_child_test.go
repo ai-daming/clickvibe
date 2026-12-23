@@ -6,7 +6,7 @@ package team
 // process mid-launch and prove the durable journal keeps what was already
 // on disk — something an in-process test can never observe on itself.
 //
-// Two child modes, selected by CV_E2E_CHILD:
+// Two child modes, selected by E2E_CHILD:
 //
 //   - launch: a real Run whose Lead CLI is a fixture codex that writes a
 //     native session file, emits a raw stdout line and then blocks. The
@@ -30,6 +30,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,9 +42,9 @@ import (
 )
 
 func TestE2EJournalChild(t *testing.T) {
-	mode := os.Getenv("CV_E2E_CHILD")
+	mode := os.Getenv("E2E_CHILD")
 	if mode == "" {
-		t.Skip("child-only entry point; the driver runs this binary with CV_E2E_CHILD set")
+		t.Skip("child-only entry point; the driver runs this binary with E2E_CHILD set")
 	}
 	claim := os.Getenv("CV_E2E_CLAIM")
 	if claim == "" {
@@ -78,15 +79,15 @@ func TestE2EJournalChild(t *testing.T) {
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/e2e-journal-637"
 	j.Digest = "d-e2e-journal-637"
-	j.ArtifactDir = os.Getenv("CV_E2E_STORE")
-	if j.ArtifactDir == "" {
+	sink.artifactRoot = os.Getenv("CV_E2E_STORE")
+	if sink.artifactRoot == "" {
 		t.Fatal("CV_E2E_STORE is required")
 	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		// The production default: no WithLaunchJournal option, the durable
-		// journal (and its crash recovery) attaches itself.
+		// The production default: no journal option, the durable journal
+		// (and its crash recovery) attaches itself.
 		_, _ = Run(context.Background(), j, models, claim, sink)
 	}()
 	select {
@@ -147,6 +148,7 @@ printf 'FINAL codex turn\n'
 // archive-unavailable path, and its partial form exercises the replay-safe
 // ledger. Everything else mirrors memSink's defaults.
 type e2eFileSink struct {
+	artifactRoot       string
 	path               string
 	repo               string
 	failOriginalsAfter int
@@ -196,3 +198,10 @@ func (s *e2eFileSink) Spec(context.Context, string, string) error { return nil }
 func (s *e2eFileSink) Propose(context.Context, p.Proposal) error { return nil }
 
 func (s *e2eFileSink) Board(context.Context, p.BoardRequest) ([]p.Post, error) { return nil, nil }
+
+func (s *e2eFileSink) ArchiveArtifact(ctx context.Context, e p.Event, src io.Reader, known string) (string, error) {
+	return publishTestArtifact(s.artifactRoot, e, src, known, s.log)
+}
+func (s *e2eFileSink) FetchArtifact(context.Context, string, string, io.Writer) error {
+	return os.ErrNotExist
+}

@@ -133,8 +133,7 @@ func TestLeadComposesDynamicSpecialists(t *testing.T) {
 	job.Base = base
 	job.Branch = "clickvibe/dynamic"
 	job.Board = true
-	job.ArtifactDir = filepath.Join(archive, "issue")
-	sink := &memSink{repo: repo}
+	sink := &memSink{repo: repo, artifactRoot: filepath.Join(archive, "issue")}
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	res, err := Run(ctx, job, models, dir, sink)
@@ -185,7 +184,8 @@ func TestLeadComposesDynamicSpecialists(t *testing.T) {
 
 	// The Lead's question reached the actual specialist member, and the
 	// member's reply reached the Lead: direct discussion needs no relay, and
-	// the reply-only round still runs with the same frozen identity.
+	// a Lead follow-up to a delivered member may resume its formal checkout
+	// round with the same frozen identity.
 	if _, err := os.Stat(filepath.Join(bin, "designer.data", "ui.in-2.md")); err != nil {
 		t.Fatalf("ui never finished its formal phase\nlast events:\n%s", eventTail(t, sink, 300))
 	}
@@ -213,7 +213,7 @@ func TestLeadComposesDynamicSpecialists(t *testing.T) {
 			t.Fatalf("delivery of %s: %q %v", id, got, err)
 		}
 	}
-	entries, err := os.ReadDir(job.ArtifactDir)
+	entries, err := os.ReadDir(sink.artifactRoot)
 	if err != nil || len(entries) == 0 {
 		t.Fatalf("report artifact not archived: %v", err)
 	}
@@ -222,13 +222,13 @@ func TestLeadComposesDynamicSpecialists(t *testing.T) {
 		t.Fatalf("artifact event missing for the report: %v", sink.kinds())
 	}
 	for _, e := range entries {
-		b, err := os.ReadFile(filepath.Join(job.ArtifactDir, e.Name()))
+		b, err := os.ReadFile(filepath.Join(sink.artifactRoot, e.Name()))
 		if err == nil && string(b) == "field report body" {
 			report = true
 		}
 	}
 	if !report {
-		t.Fatalf("archived report content missing in %s", job.ArtifactDir)
+		t.Fatalf("archived report content missing in %s", sink.artifactRoot)
 	}
 
 	// Every adopted result — including the commit-free report — has a
@@ -439,9 +439,21 @@ fi`, []string{
 	}
 
 	notes := map[string]bool{}
+	var requestID string
 	for _, e := range sink.events {
+		if e.Kind == "tool_call" && e.To == "cv_assign" {
+			requestID = e.ID
+		}
 		if e.Kind == "note" && e.To == "lead" {
-			notes[e.Text] = true
+			text := e.Text
+			if strings.Contains(text, "rejected worker id") {
+				item, reason, ok := strings.Cut(text, ": ")
+				if !ok || requestID == "" || item != "item "+requestID+"/1" {
+					t.Fatalf("rejection %q does not match assignment %q", text, requestID)
+				}
+				text = reason
+			}
+			notes[text] = true
 		}
 	}
 	// Only the explicit specialty change rejects member "a"; the rework

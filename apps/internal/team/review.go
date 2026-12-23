@@ -2,7 +2,9 @@ package team
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -92,8 +94,11 @@ func (t *team) validateReviewHandoff(m *member, op *operation) error {
 	seen := map[string]bool{}
 	for i := range op.Findings {
 		f := op.Findings[i]
+		if f.ID == "" && (f.Status == protocol.StatusResolved || f.Status == protocol.StatusOverturned) {
+			return fmt.Errorf("finding %d (%s): a new finding enters the tracker open; a judged finding needs its recorded id with this round's basis, and never-filed fixed background belongs in the evidence, not a %s finding without an id", i+1, f.Title, f.Status)
+		}
 		if err := f.Validate(); err != nil {
-			return fmt.Errorf("finding %d: %v", i+1, err)
+			return fmt.Errorf("finding %d (%s): %v", i+1, f.Title, err)
 		}
 		if f.ID != "" {
 			if seen[f.ID] {
@@ -103,8 +108,6 @@ func (t *team) validateReviewHandoff(m *member, op *operation) error {
 			if prev, ok := tracked[f.ID]; ok && prev.Severity != f.Severity {
 				return fmt.Errorf("finding %q stays %s: a restatement cannot change the severity it was recorded with", f.ID, prev.Severity)
 			}
-		} else if f.Status == protocol.StatusResolved || f.Status == protocol.StatusOverturned {
-			return fmt.Errorf("a new finding enters the tracker open; state its id to judge one the history holds: %q", f.Title)
 		}
 	}
 	// A design reset is settled only by a formal review — the same shared
@@ -154,6 +157,14 @@ func (t *team) resolveArtifact(name string) (string, error) {
 	}
 	switch {
 	case digest == "":
+		// A redispatched Team can re-review the last recorded version of
+		// an object even though the publishing member's workspace is gone.
+		for i := len(t.rounds) - 1; i >= 0; i-- {
+			r := t.rounds[i]
+			if r.Object == name && protocol.ArtifactDigest(r.ObjectDigest) {
+				return r.ObjectDigest, nil
+			}
+		}
 		return "", fmt.Errorf("object %q is not in the shared archive; name a file a member published through CV_ARTIFACT_DIR", name)
 	case conflict:
 		return "", fmt.Errorf("object %q matches several archived contents; name the exact file", name)
@@ -254,19 +265,360 @@ func (t *team) trackRound(r protocol.Review) {
 	t.mu.Unlock()
 }
 
-// persistRound pushes a conclusion to the Server while the run continues,
-// so an interrupted run never loses what the reviewer already concluded.
-// The caller decides what a failed record means: an approval whose record
-// did not land never publishes and never carries, a changes or wait stays a
-// visible gap to the Lead. An unknown outcome is never retried — the next
-// conclusion would collide with a possibly-recorded round — and the next
-// claim reads the Server's records back.
-func (t *team) persistRound(ctx context.Context, r protocol.Review) error {
-	rec, ok := t.sink.(protocol.ReviewRecorder)
-	if !ok {
-		return nil
+// reviewRecordState says what a failed formal record write established:
+// either the Server confirmed the round is not recorded, or the outcome is
+// still unknown because the write may have landed before its result was
+// lost. A missing recorder is always the former: nothing could have been
+// written.
+type reviewRecordState int
+
+const (
+	reviewRecordNotWritten reviewRecordState = iota
+	reviewRecordUnknown
+)
+
+// reviewRecordError is the bounded diagnosis of a formal record that was not
+// confirmed. It always names the affected round and whether the round is
+// known unwritten or its write outcome remains unknown.
+type reviewRecordError struct {
+	round int
+	state reviewRecordState
+	cause error
+}
+
+func (e *reviewRecordError) Error() string {
+	if e.state == reviewRecordUnknown {
+		return fmt.Sprintf("review round %d was not confirmed: the write outcome is unknown — the Server may or may not hold it (%v)", e.round, e.cause)
 	}
-	return rec.RecordReview(ctx, r)
+	return fmt.Sprintf("review round %d was not recorded (%v)", e.round, e.cause)
+}
+
+func (e *reviewRecordError) Unwrap() error { return e.cause }
+
+// reviewOutcomeUnknown reports whether a failed record write's outcome is
+// still unknown rather than confirmed not to have landed.
+func reviewErrorOutcomeUnknown(err error) bool {
+	var re *reviewRecordError
+	return errors.As(err, &re) && re.state == reviewRecordUnknown
+}
+
+// reviewGapUnknown reports whether this claim's pending record may have
+// landed but could not be confirmed from authoritative facts.
+func (t *team) reviewGapUnknown() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.pendingErr == nil {
+		return true
+	}
+	return reviewErrorOutcomeUnknown(t.pendingErr)
+}
+
+func reviewWriteRejected(err error) bool {
+	var rejected protocol.WriteRejectedError
+	return errors.As(err, &rejected) && rejected.WriteRejected()
+}
+
+// reviewOutcome is the Server's authoritative answer to whether one exact
+// record is part of the issue's recorded history.
+type reviewOutcome int
+
+const (
+	reviewOutcomeAbsent reviewOutcome = iota
+	reviewOutcomePresent
+	reviewOutcomeUnknown
+	reviewOutcomeConflict
+)
+
+func sameReview(a, b protocol.Review) bool { return reflect.DeepEqual(a, b) }
+
+// checkRecordOutcome compares one record with the Server's authoritative
+// history under the live claim. The confirmed local history must be a prefix
+// of the Server history and the record must be the next consecutive round;
+// anything else is a conflict and is never retried or adopted.
+func (t *team) checkRecordOutcome(ctx context.Context, reader protocol.ReviewHistoryReader, r protocol.Review) (reviewOutcome, error) {
+	rounds, err := reader.ReviewRounds(ctx)
+	if err != nil {
+		return reviewOutcomeUnknown, err
+	}
+	local := t.roundsSnapshot()
+	if len(rounds) < len(local) {
+		return reviewOutcomeConflict, fmt.Errorf("the Server holds %d recorded rounds but this claim already confirmed %d", len(rounds), len(local))
+	}
+	for i := range local {
+		if !sameReview(rounds[i], local[i]) {
+			return reviewOutcomeConflict, fmt.Errorf("recorded round %d differs from the history this claim confirmed", local[i].Round)
+		}
+	}
+	if r.Round != len(local)+1 {
+		return reviewOutcomeConflict, fmt.Errorf("round %d is not the next consecutive round after %d confirmed rounds", r.Round, len(local))
+	}
+	if len(rounds) == len(local) {
+		return reviewOutcomeAbsent, nil
+	}
+	if len(rounds) == len(local)+1 && sameReview(rounds[len(local)], r) {
+		return reviewOutcomePresent, nil
+	}
+	return reviewOutcomeConflict, fmt.Errorf("the Server history at round %d does not match this exact record", r.Round)
+}
+
+// persistRound records one formal review round and confirms it while the run
+// continues, returning the bounded failure when it is not confirmed.
+func (t *team) persistRound(ctx context.Context, r protocol.Review) error {
+	_, err := t.persistRoundConfirmed(ctx, r)
+	return err
+}
+
+// persistRoundConfirmed is persistRound's implementation: missing recording
+// capability fails closed. On an unknown write outcome the Server's recorded
+// history is checked before anything else: an exact record that already
+// landed is adopted, and only after the Server is confirmed not to hold it
+// and to still be at the next consecutive round is the exact same record
+// re-submitted once. The returned recovered flag says the round was confirmed
+// after that check rather than on the first write.
+func (t *team) persistRoundConfirmed(ctx context.Context, r protocol.Review) (recovered bool, err error) {
+	rec, ok := t.sink.(protocol.ReviewRecorder)
+	if !ok || rec == nil {
+		return false, &reviewRecordError{round: r.Round, state: reviewRecordNotWritten,
+			cause: errors.New("formal review recording is unavailable: the sink provides no review recorder")}
+	}
+	writeErr := rec.RecordReview(ctx, r)
+	if writeErr == nil {
+		return false, nil
+	}
+	if reviewWriteRejected(writeErr) {
+		return false, &reviewRecordError{round: r.Round, state: reviewRecordNotWritten, cause: writeErr}
+	}
+	reader, ok := t.sink.(protocol.ReviewHistoryReader)
+	if !ok || reader == nil {
+		return false, &reviewRecordError{round: r.Round, state: reviewRecordUnknown, cause: writeErr}
+	}
+	outcome, checkErr := t.checkRecordOutcome(ctx, reader, r)
+	switch outcome {
+	case reviewOutcomePresent:
+		return true, nil
+	case reviewOutcomeAbsent:
+		retryErr := rec.RecordReview(ctx, r)
+		if retryErr == nil {
+			return true, nil
+		}
+		if reviewWriteRejected(retryErr) {
+			return false, &reviewRecordError{round: r.Round, state: reviewRecordNotWritten, cause: retryErr}
+		}
+		outcome2, checkErr2 := t.checkRecordOutcome(ctx, reader, r)
+		switch outcome2 {
+		case reviewOutcomePresent:
+			return true, nil
+		case reviewOutcomeAbsent:
+			return false, &reviewRecordError{round: r.Round, state: reviewRecordNotWritten, cause: retryErr}
+		case reviewOutcomeConflict:
+			return false, &reviewRecordError{round: r.Round, state: reviewRecordNotWritten,
+				cause: fmt.Errorf("%v; after retrying the exact record: %v", retryErr, checkErr2)}
+		default:
+			return false, &reviewRecordError{round: r.Round, state: reviewRecordUnknown,
+				cause: fmt.Errorf("%v; checking the recorded history after retry: %v", retryErr, checkErr2)}
+		}
+	case reviewOutcomeConflict:
+		return false, &reviewRecordError{round: r.Round, state: reviewRecordNotWritten,
+			cause: fmt.Errorf("%v; recorded history conflict: %v", writeErr, checkErr)}
+	default:
+		return false, &reviewRecordError{round: r.Round, state: reviewRecordUnknown,
+			cause: fmt.Errorf("%v; checking the recorded history: %v", writeErr, checkErr)}
+	}
+}
+
+// noteReviewRecordFailure exposes an unconfirmed conclusion to the Lead with
+// its affected round and whether the round is known unwritten or the write
+// outcome is unknown. It is the one diagnosis shared by the reviewer tool
+// boundary and the Lead's reset boundary.
+func (t *team) noteReviewRecordFailure(member, action, object, cand string, rec protocol.Review, err error) {
+	switch {
+	case action == "approve" && object == "" && cand != "":
+		t.note("lead", fmt.Sprintf("Approval of %s (round %d, reviewer %s) could not be recorded: %s. It is not published and cannot be carried; the next claim reads the Server's review records and a fresh review decides.", short(cand), rec.Round, member, protocol.Diagnostic(err.Error())))
+	case action == "approve" && object != "":
+		t.note("lead", fmt.Sprintf("Partial approval of %s (round %d, reviewer %s) could not be recorded for the next claim: %s", object, rec.Round, member, protocol.Diagnostic(err.Error())))
+	case action == "reset":
+		status := "The round was confirmed not recorded."
+		if reviewErrorOutcomeUnknown(err) {
+			status = "Treat it as possibly recorded: the write outcome is unknown."
+		}
+		t.note("lead", fmt.Sprintf("The design reset (round %d) could not be recorded: %s. %s Nothing publishes over an unwritten round, and the next claim reads the Server's review records back.", rec.Round, protocol.Diagnostic(err.Error()), status))
+	default:
+		t.note("lead", fmt.Sprintf("Review round %d (%s, reviewer %s) could not be recorded for the next claim: %s", rec.Round, action, member, protocol.Diagnostic(err.Error())))
+	}
+}
+
+// acceptReviewConclusion is the acceptance boundary for a reviewer's formal
+// conclusion: the build, Server-confirmed persistence, and history update run
+// inside the tool call that the Reviewer is waiting on, under the same serial
+// section as every other round. Success means the exact record is durable on
+// the Server (or its authoritative history already holds it), so an
+// acknowledged accepted conclusion survives an interruption anywhere else; a
+// failure returns an error to the Reviewer and leaves no accepted record in
+// Team memory as a cross-claim recovery source. A later conclusion never
+// skips an unconfirmed earlier round.
+func (t *team) acceptReviewConclusion(ctx context.Context, m *member, op *operation, cand string) error {
+	t.recMu.Lock()
+	defer t.recMu.Unlock()
+	if gap := t.reconcilePendingLocked(ctx); gap {
+		op.recordGap = errors.New("an earlier conclusion of this claim could not be recorded; a later conclusion must not skip an unwritten round")
+		return op.recordGap
+	}
+	rec, err := t.buildReviewRecord(m, *op, cand, op.Action)
+	if err != nil {
+		return fmt.Errorf("record %s: %v", op.Action, err)
+	}
+	recovered, perr := t.persistRoundConfirmed(ctx, rec)
+	if perr != nil {
+		t.markReviewGap(rec, perr)
+		t.noteReviewRecordFailure(m.id, op.Action, op.Object, cand, rec, perr)
+		op.recordErr = perr
+		return perr
+	}
+	t.trackRound(rec)
+	if recovered {
+		t.noteRecoveredRecord(ctx, rec)
+	}
+	cp := rec
+	op.recorded = &cp
+	return nil
+}
+
+// markReviewGap preserves an unconfirmed formal record for reconciliation
+// within this live claim and exposes the gap. The record is not accepted for
+// history, delivery or cross-claim recovery until the Server confirms it.
+// Later rounds must not skip it, and delivery or carry never proceeds over
+// it.
+func (t *team) markReviewGap(r protocol.Review, err error) {
+	t.mu.Lock()
+	t.unrecorded = true
+	if t.pendingReview == nil || t.pendingReview.Round <= r.Round {
+		cp := r
+		t.pendingReview = &cp
+		t.pendingErr = err
+	}
+	t.mu.Unlock()
+}
+
+func (t *team) noteRecoveredRecord(ctx context.Context, r protocol.Review) {
+	text := fmt.Sprintf("Review round %d (%s) was confirmed recorded on the Server after an uncertain write outcome.", r.Round, r.Decision)
+	if t.sink != nil {
+		t.logBestEffort(ctx, "system", "system", "note", "lead", oneLine(text))
+	}
+	t.mu.Lock()
+	if t.inbox != nil {
+		t.inbox["lead"] = append(t.inbox["lead"], msg{From: "system", Text: text})
+	}
+	t.mu.Unlock()
+}
+
+func (t *team) confirmPendingLocked(ctx context.Context, r protocol.Review) {
+	t.trackRound(r)
+	t.mu.Lock()
+	t.unrecorded = false
+	t.pendingReview = nil
+	t.pendingErr = nil
+	t.mu.Unlock()
+	t.noteRecoveredRecord(ctx, r)
+	if r.Decision == "approve" || r.Decision == "changes" || r.Decision == "wait" {
+		slot := reviewerSlot{id: r.Member, kind: r.Kind}
+		if slot.id == "" {
+			slot.id = "review"
+		}
+		t.noteConclusion(ctx, slot, r, r.Head)
+	}
+}
+
+// reconcilePendingLocked checks the Server's authoritative facts for a formal
+// record whose write was not confirmed, adopting it when it landed
+// and re-submitting the exact same record only after the Server confirms it
+// is absent at the next consecutive round under the live claim. It returns
+// whether the claim still has an unresolved record gap. The caller holds
+// recMu.
+func (t *team) reconcilePendingLocked(ctx context.Context) bool {
+	t.mu.Lock()
+	gap := t.unrecorded
+	var pending *protocol.Review
+	pendingErr := t.pendingErr
+	if t.pendingReview != nil {
+		cp := *t.pendingReview
+		pending = &cp
+	}
+	t.mu.Unlock()
+	if !gap && pending == nil {
+		return false
+	}
+	if pending == nil {
+		return gap
+	}
+	if reviewWriteRejected(pendingErr) {
+		// The last checked write was definitively refused before applying:
+		// repeating the same record would only repeat the refusal.
+		return true
+	}
+	rec, ok := t.sink.(protocol.ReviewRecorder)
+	if !ok || rec == nil {
+		return true
+	}
+	reader, ok := t.sink.(protocol.ReviewHistoryReader)
+	if !ok || reader == nil {
+		return true
+	}
+	outcome, checkErr := t.checkRecordOutcome(ctx, reader, *pending)
+	switch outcome {
+	case reviewOutcomePresent:
+		t.confirmPendingLocked(ctx, *pending)
+		return false
+	case reviewOutcomeAbsent:
+		retryErr := rec.RecordReview(ctx, *pending)
+		if retryErr == nil {
+			t.confirmPendingLocked(ctx, *pending)
+			return false
+		}
+		failure := &reviewRecordError{round: pending.Round, state: reviewRecordNotWritten, cause: retryErr}
+		if !reviewWriteRejected(retryErr) {
+			outcome2, checkErr2 := t.checkRecordOutcome(ctx, reader, *pending)
+			switch outcome2 {
+			case reviewOutcomePresent:
+				t.confirmPendingLocked(ctx, *pending)
+				return false
+			case reviewOutcomeUnknown:
+				failure = &reviewRecordError{round: pending.Round, state: reviewRecordUnknown,
+					cause: fmt.Errorf("%v; checking the recorded history after retry: %v", retryErr, checkErr2)}
+			case reviewOutcomeConflict:
+				failure = &reviewRecordError{round: pending.Round, state: reviewRecordNotWritten,
+					cause: fmt.Errorf("%v; after retrying the exact record: %v", retryErr, checkErr2)}
+			}
+		}
+		t.mu.Lock()
+		if t.pendingReview != nil {
+			t.pendingErr = failure
+		}
+		t.mu.Unlock()
+		return true
+	case reviewOutcomeUnknown:
+		t.mu.Lock()
+		if t.pendingReview != nil {
+			t.pendingErr = &reviewRecordError{round: pending.Round, state: reviewRecordUnknown, cause: checkErr}
+		}
+		t.mu.Unlock()
+		return true
+	default:
+		t.mu.Lock()
+		if t.pendingReview != nil {
+			t.pendingErr = &reviewRecordError{round: pending.Round, state: reviewRecordNotWritten,
+				cause: fmt.Errorf("recorded history conflict: %v", checkErr)}
+		}
+		t.mu.Unlock()
+		return true
+	}
+}
+
+// reconcileReviewGap takes the serial section and reconciles any pending
+// record before the caller decides whether the claim still has a gap.
+func (t *team) reconcileReviewGap(ctx context.Context) bool {
+	t.recMu.Lock()
+	defer t.recMu.Unlock()
+	return t.reconcilePendingLocked(ctx)
 }
 
 // cutText bounds one rendered text on rune boundaries and marks the cut,

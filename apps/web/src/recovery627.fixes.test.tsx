@@ -187,6 +187,7 @@ describe('real reply from the waiting decision card', () => {
       text: '',
       issue: '42',
       attachments: [{ name: 'repo-shot.png', ref: 'repo://docs/repo-shot.png' }],
+      request_id: expect.stringMatching(/^[A-Za-z0-9_-]+$/),
     })
     await user.click(screen.getByRole('button', { name: '发送' }))
     await vi.waitFor(() => {

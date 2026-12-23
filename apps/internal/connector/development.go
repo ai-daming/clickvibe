@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -57,9 +58,18 @@ func (e *Engine) webDevelopment(ctx context.Context, in TalkInput) (Turn, error)
 	if in.ConversationID != "" {
 		return Turn{}, failStatus(400, "discussion", "开发对话按项目和工单定位")
 	}
+	reqID := strings.TrimSpace(in.RequestID)
+	if reqID != "" {
+		// Never merge distinct identities: a separator-bearing or over-long
+		// id is rejected so the client fixes it, not silently flattened
+		// into a wrong claim.
+		if len([]rune(reqID)) > maxRoundRefRunes || strings.ContainsFunc(reqID, func(r rune) bool { return r == '\n' || r == '\r' || r == '\t' || r == 0 }) {
+			return Turn{}, failStatus(400, "input", "request_id 无效或超过 %d 字上限", maxRoundRefRunes)
+		}
+	}
 	e.mu.Lock()
 	if c := e.webChat(in.User, in.Project, in.Issue); c != nil {
-		return e.boundTurnLocked(ctx, c, in.Text, in.Attachments, nil)
+		return e.boundTurnLocked(ctx, c, reqID, in.Text, in.Attachments, nil)
 	}
 	e.mu.Unlock()
 	item, err := e.desk.Item(ctx, in.Project, in.Issue)
@@ -76,5 +86,5 @@ func (e *Engine) webDevelopment(ctx context.Context, in TalkInput) (Turn, error)
 		c.IssueID, c.IssueURL = item.Issue.ID, item.Issue.URL
 		e.st.evict()
 	}
-	return e.boundTurnLocked(ctx, c, in.Text, in.Attachments, &item)
+	return e.boundTurnLocked(ctx, c, reqID, in.Text, in.Attachments, &item)
 }

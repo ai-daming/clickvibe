@@ -28,6 +28,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -98,13 +99,6 @@ func sweepRuntimeWith(c Config, now time.Time, note func(string), remove func(st
 	sweepRuntimeFacts(c, now, note, remove)
 }
 
-// journalEventSink delivers one journal-recovery event. In production it
-// durably spools the event into the claim's own pending store, exactly as
-// a live team's log sink does; the drain owns delivery and the Server's
-// same-ID dedupe keeps a replayed recovery from double-counting. Tests
-// inject their own sink to observe the events without a server.
-type journalEventSink func(dir string, ev p.Event) error
-
 // spoolJournalEvent durably spools one recovery event into the claim
 // directory's pending store, under a name unique even for two events
 // written within the same nanosecond. A crash mid-write leaves provable
@@ -130,54 +124,30 @@ func spoolJournalEvent(dir string, ev p.Event) error {
 }
 
 // journalHandoffTimeout bounds one sweep round's journal recovery: an
-// unreadable store or a slow handoff keeps the claim for the next sweep
+// unreadable or slow spool keeps the claim for the next sweep
 // instead of holding the sweep goroutine indefinitely.
 const journalHandoffTimeout = 5 * time.Minute
 
-// sweepJournalHandoff hands off the unarchived per-launch journals of a
-// dead claim. A re-dispatch mints a new claim token and directory, so the
-// old claim's spools have no resumption to recover them — the sweep does,
-// under the claim's own spool lock (only a claim whose lock the sweep
-// already holds reaches this), with the team's own recovery engine:
-// settle closes out complete records, salvage archives an interrupted
-// launch's spooled fragments and any surviving native session files. Only
-// bytes already on disk travel; no CLI is ever re-run. The artifact store
-// is the one the claim recorded at start: a spool left unarchived belongs
-// to a claim that had a store (a store-less handoff ends its spool at
-// Record time), so a missing or unreadable record refuses the handoff and
-// keeps the claim rather than ending spools whose bytes never travelled.
-// Every event the recovery produces is durably spooled into the claim's
-// pending store — the drain delivers, and the Server's same-ID dedupe
-// keeps a replayed round from double-counting. The boolean reports whether
-// every spool reached its end state; any remaining spool keeps the claim.
+// Recover dead Team journals under the same spool lock as the drain.
 func sweepJournalHandoff(c Config, dir, label string, note func(string)) bool {
-	adir, recorded, err := readClaimArtifactDir(dir)
-	if err != nil {
-		note(sweepNote(dir, label, "artifact store record of %s unreadable, journal handoff refused: %v", label, err))
-		return false
-	}
-	if !recorded || adir == "" {
-		note(sweepNote(dir, label, "artifact store of %s unrecorded, journal handoff refused", label))
-		return false
-	}
-	sink := c.journalEventSink
-	if sink == nil {
-		sink = spoolJournalEvent
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), journalHandoffTimeout)
 	defer cancel()
-	team.RecoverClaimSpools(ctx, dir, adir, func(_ context.Context, ev p.Event) error {
-		return sink(dir, ev)
-	}, func(_, text string) {
-		note(text)
-	})
+	publisher := c.journalPublisher
+	if publisher == nil {
+		publisher = func(ctx context.Context, ev p.Event, src io.Reader, known string) (string, error) {
+			return spoolArtifact(ctx, dir, ev, src, known)
+		}
+	}
+	team.RecoverClaimSpools(ctx, dir, publisher, func(_ context.Context, ev p.Event) error {
+		return spoolJournalEvent(dir, ev)
+	}, func(_, text string) { note(text) })
 	if still, err := journalUnarchived(dir); err != nil {
 		note(sweepNote(dir, label, "journal of %s unreadable after the handoff attempt, keeping the directory: %v", label, err))
 		return false
 	} else if still {
 		return false // the engine's own notes name the spools kept
 	}
-	note("handed off " + label + " journal spool(s) to the recorded artifact store")
+	note("handed off " + label + " journal spool(s) to the claim upload queue")
 	return true
 }
 
@@ -278,7 +248,7 @@ func sweepRuntimeFacts(c Config, now time.Time, note func(string), remove func(s
 		if now.Sub(info.ModTime()) < grace {
 			continue
 		}
-		lock, err := Lock(spool)
+		lock, err := lockTask(spool)
 		if errors.Is(err, syscall.EWOULDBLOCK) {
 			continue // a live team — its workspace survives hot upgrades
 		}
@@ -301,6 +271,16 @@ func sweepRuntimeFacts(c Config, now time.Time, note func(string), remove func(s
 			noteFail(dir, label, "%s", err)
 			continue
 		}
+		// The claim is dead, its stray sessions reaped: before anything else
+		// touches the workspace, salvage every member worktree's failure
+		// scene — the recoverable uncommitted diff, the worktree HEAD and
+		// the session records — into the claim's own journal root. The
+		// journal handoff below then carries them to the recorded artifact
+		// store, so the facts stay queryable after the workspace is gone;
+		// a claim whose store is not recorded keeps everything instead.
+		team.PreserveClaimScenes(dir, func(text string) {
+			note(sweepNote(dir, label, "%s", text))
+		})
 		// Unarchived pending events outlive the team: the drain owns them,
 		// and a restart or an upload failure must not lose spooled log
 		// events to the sweep. The directory listing decides, so an I/O
@@ -315,7 +295,7 @@ func sweepRuntimeFacts(c Config, now time.Time, note func(string), remove func(s
 		pending := false
 		journal := false
 		for _, de := range inside {
-			if strings.HasPrefix(de.Name(), "pending-") && strings.HasSuffix(de.Name(), ".json") {
+			if pendingEntry(de.Name()) {
 				pending = true
 				break
 			}
@@ -364,29 +344,24 @@ func sweepRuntimeFacts(c Config, now time.Time, note func(string), remove func(s
 		// store. An unconfirmed copy keeps the whole workspace (and its
 		// diagnostics); a corrupt shared copy is also reported as a failed
 		// verification, never silently deleted.
-		artifactReleased := int64(0)
-		status, released, verr := retireClaimArtifacts(dir)
-		switch {
-		case status == artifactCopyUnconfirmed:
+		status, _ := confirmClaimArtifacts(dir)
+		if status == artifactCopyUnconfirmed || status == artifactCopyCorrupt {
+			if status == artifactCopyCorrupt {
+				noteFail(dir, label, "local artifact receipt of %s is corrupt, keeping the workspace", label)
+			}
 			lock.Close()
 			continue
-		case status == artifactCopyCorrupt:
-			failed = true
-			lastFail = "reclaim failed"
-			note(sweepNote(dir, label, "local artifact archived copy of %s is corrupt, keeping the workspace", label))
-			lock.Close()
-			continue
-		case verr != nil:
-			// The shared copy was confirmed but retiring a local duplicate
-			// failed mid-way: keep the claim for a safe retry, never count
-			// an unfinished workspace as reclaimed.
-			failed = true
-			lastFail = "reclaim failed"
-			note(sweepNote(dir, label, "retire local artifact copies of %s failed, keeping the workspace", label))
-			lock.Close()
-			continue
-		default:
-			artifactReleased = released
+		}
+		if c.diagnostics != nil {
+			diagnostic := NewClient(c.Server, c.diagnostics.token, e.Name(), dir)
+			attempt, cancel := context.WithTimeout(context.Background(), time.Second)
+			err := diagnostic.sendTeamDiagnostic(attempt)
+			cancel()
+			if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, ErrRevoked) {
+				lock.Close()
+				noteFail(dir, label, "Team diagnostic upload remains pending")
+				continue
+			}
 		}
 		// The temporary Team diagnostics are independent terminal and failure
 		// facts: seal them into their managed 30-day store before the
@@ -403,7 +378,6 @@ func sweepRuntimeFacts(c Config, now time.Time, note func(string), remove func(s
 			continue
 		}
 		freedN, measured := treeSize(dir)
-		freedN += artifactReleased
 		if err := reclaimClaim(dir, remove); err != nil {
 			// The note keeps the bounded, redacted line; the structured
 			// failure stays the fixed safe classification.
@@ -503,7 +477,7 @@ func treeSize(dir string) (int64, bool) {
 // validTeamLockName reports whether a runtime-root file name is a team
 // slot lock this system created: exactly 64 strictly lowercase hex
 // characters plus ".team", the format teamPath mints. Uppercase spelling,
-// runner.lock, spool.lock, the project-side "<hash>.team.lock" files, logs
+// runner.lock, spool.lock, logs
 // and every foreign name fail the check and are never touched by the
 // reclamation.
 func validTeamLockName(name string) bool {

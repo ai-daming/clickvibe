@@ -15,7 +15,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -31,6 +34,78 @@ func beatConfig(capacity, poll int) Config {
 }
 
 func readBody(r *http.Request) []byte { b, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20)); return b }
+
+// Serve's start-up drain parks mid-delivery, then the runner is stopped:
+// Serve may only return once the goroutines it started beside the claim
+// loop are out of the runtime root. A sweep that faults after Serve
+// returns spools its record into the runtime root, which races the caller
+// reclaiming that directory (CI: TempDir RemoveAll cleanup "directory
+// not empty"). So the first sweep reclaims a stale claim through a parked
+// removal, the runner is stopped while the sweep still sits in it, and
+// when Serve returns the sweep's fault record must already be on disk —
+// proving the join.
+func TestServeReturnsAfterItsBackgroundGoroutines(t *testing.T) {
+	cfg := beatConfig(1, 1)
+	cfg.Runtime = t.TempDir()
+	dead := filepath.Join(cfg.Runtime, strings.Repeat("ab", 24))
+	if e := os.Mkdir(dead, 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(filepath.Join(dead, "spool.lock"), nil, 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(filepath.Join(dead, "data.bin"), []byte("x"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	past := time.Now().Add(-3 * time.Hour)
+	if e := os.Chtimes(dead, past, past); e != nil {
+		t.Fatal(e)
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	fired := false
+	cfg.removeOverride = func(path string) error {
+		if !fired {
+			fired = true
+			close(started)
+		}
+		<-release
+		return errors.New("injected reclaim failure")
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/exec/claim/queue", func(w http.ResponseWriter, r *http.Request) { readBody(r); w.WriteHeader(204) })
+	for _, path := range []string{"/api/v1/exec/claim", "/api/v1/exec/claim/work"} {
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) { readBody(r); w.WriteHeader(204) })
+	}
+	mux.HandleFunc("/api/v1/exec/heartbeat", func(w http.ResponseWriter, r *http.Request) { readBody(r); w.Write([]byte("{}")) })
+	srv := httptest.NewTestServer(t, mux)
+	previous := http.DefaultTransport
+	http.DefaultTransport = srv.Client().Transport
+	defer func() { http.DefaultTransport = previous }()
+	cfg.Server = srv.URL
+	cancel, serveErr := serveNode(t, cfg)
+	defer cancel()
+	select {
+	case <-started: // the sweep is parked inside its reclaim
+	case <-time.After(3 * time.Second):
+		t.Fatal("the first sweep never reached the stale claim")
+	}
+	// Give Serve, without the join, the chance to return first: only after
+	// that grace does the parked reclaim produce its fault record.
+	go func() { time.Sleep(500 * time.Millisecond); close(release) }()
+	stopServe(t, cancel, serveErr)
+	leftover, e := os.ReadDir(cfg.Runtime)
+	if e != nil {
+		t.Fatal(e)
+	}
+	faulted := false
+	for _, ent := range leftover {
+		faulted = faulted || strings.HasPrefix(ent.Name(), "runner-fault-")
+	}
+	if !faulted {
+		t.Fatal("Serve returned before the sweep goroutine it started had finished in the runtime root")
+	}
+}
 
 func serveNode(t *testing.T, cfg Config) (context.CancelFunc, <-chan error) {
 	t.Helper()
@@ -317,4 +392,77 @@ func TestServeStuckHeartbeatDoesNotDelayClaimOrRenewal(t *testing.T) {
 		t.Fatalf("ticks = %d, want the one renewal", n)
 	}
 	stopServe(t, cancel, serveErr)
+}
+
+func TestRunnerIdentityReacquiresBeforeRetryingAnUndispatchedWrite(t *testing.T) {
+	for _, revoke := range []bool{false, true} {
+		label := "resumes"
+		if revoke {
+			label = "revoked"
+		}
+		t.Run(label, func(t *testing.T) {
+			cfg := beatConfig(1, 1)
+			cfg.Runtime = t.TempDir()
+			cfg.Name = "Mac 研发"
+			var writes, ticks atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch op := strings.TrimPrefix(r.URL.Path, "/api/v1/exec/"); op {
+				case p.ClaimAny, "tick":
+					if r.Header.Get("X-ClickVibe-Runner-ID") != RunnerID(cfg.Runtime) || r.Header.Get("X-ClickVibe-Runner-Name") != cfg.Name {
+						t.Errorf("%s missing Runner identity: %v", op, r.Header)
+					}
+					if op == p.ClaimAny {
+						_ = json.NewEncoder(w).Encode(p.Job{Claim: "lease"})
+						return
+					}
+					ticks.Add(1)
+					if revoke {
+						w.WriteHeader(http.StatusConflict)
+						return
+					}
+				case "comment":
+					if writes.Add(1) == 1 {
+						w.Header().Set("X-ClickVibe-Lease-Expired", "1")
+						w.WriteHeader(http.StatusConflict)
+						return
+					}
+					if ticks.Load() != 1 {
+						t.Error("retried the write before reacquiring")
+					}
+				default:
+					t.Errorf("unexpected request %q", op)
+				}
+				_, _ = w.Write([]byte("{}"))
+			}))
+			defer srv.Close()
+			cfg.Server = srv.URL
+			poller := NewClient(cfg.Server, "private", "", cfg.Runtime)
+			poller.setRunner(cfg)
+			job, err := poller.claim(t.Context(), p.ClaimAny)
+			if err != nil || job.Claim == "" {
+				t.Fatal(job, err)
+			}
+			client := NewClient(cfg.Server, "private", job.Claim, cfg.Runtime)
+			client.setRunner(cfg)
+			err = client.Comment(t.Context(), p.Comment{Role: "lead", Text: "progress"})
+			if !revoke && (err != nil || writes.Load() != 2) {
+				t.Fatalf("recovery err=%v, write attempts=%d", err, writes.Load())
+			}
+			if revoke && (!errors.Is(err, ErrRevoked) || writes.Load() != 1) {
+				t.Fatalf("revoked claim err=%v, write attempts=%d", err, writes.Load())
+			}
+		})
+	}
+}
+
+func TestRunnerNameDefaultsToHostname(t *testing.T) {
+	cfg := beatConfig(1, 1)
+	cfg.Server, cfg.Runtime = "http://127.0.0.1", t.TempDir()
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	host, err := os.Hostname()
+	if err != nil || cfg.Name != p.RunnerName(host) {
+		t.Fatalf("default Runner name %q, hostname %q, err %v", cfg.Name, host, err)
+	}
 }

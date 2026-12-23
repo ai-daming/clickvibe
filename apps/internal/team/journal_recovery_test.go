@@ -11,6 +11,7 @@ package team
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -77,7 +78,7 @@ func TestJournalFragmentSpoolAndSourceSalvage(t *testing.T) {
 	promptOK, streamOK, nativeOK := false, false, false
 	recovered := false
 	for _, en := range js.Files {
-		got, _ := readPublishedOriginal(t, tm.job.ArtifactDir, en.Digest)
+		got, _ := readPublishedOriginal(t, sink.artifactRoot, en.Digest)
 		switch en.Rel {
 		case "bodies/input.txt":
 			promptOK = string(got) == "the full prompt\n"
@@ -171,8 +172,8 @@ type harvestFailRecorder struct {
 	fail error
 }
 
-func (r *harvestFailRecorder) SpoolNative(id LaunchIdent, argv []string, stateDir string, rawStdout []byte) error {
-	if err := r.launchRecorder.SpoolNative(id, argv, stateDir, rawStdout); err != nil {
+func (r *harvestFailRecorder) SpoolNative(id LaunchIdent, argv []string, stateDir string, rawStdout []byte, sw ...launchSwitch) error {
+	if err := r.launchRecorder.SpoolNative(id, argv, stateDir, rawStdout, sw...); err != nil {
 		return err
 	}
 	return r.fail
@@ -191,7 +192,7 @@ func TestSessionKeepsPrivateStateWhenNativeSpoolFails(t *testing.T) {
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/ljournal-keep"
 	j.Digest = "d-ljournal-keep"
-	if _, err := Run(context.Background(), j, models, dir, sink, WithLaunchJournal(jr)); err != nil {
+	if _, err := Run(context.Background(), j, models, dir, sink, withLaunchJournalForTest(jr)); err != nil {
 		t.Fatalf("a spool failure must stay fail-open for the inference: %v", err)
 	}
 	jrs := jr
@@ -217,14 +218,14 @@ func TestRunDefaultJournalPersistsLaunchFragments(t *testing.T) {
 	lead := piFakeModel(t, bin, "lead", "", []string{
 		`{"name":"cv_no_changes","arguments":{"summary":"nothing"}}`,
 	})
-	sink := &memSink{repo: repo}
+	sink := &memSink{repo: repo, artifactErr: errors.New("upload spool unavailable")}
 	models := p.Models{Lead: lead, Worker: []string{"true"}, Reviewer: []string{"true"}, TimeoutSeconds: 30}
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/ljournal-frag"
 	j.Digest = "d-ljournal-frag"
-	// No WithLaunchJournal option: the production default attaches the
-	// durable journal.
+	// No journal option: the production default attaches the durable
+	// journal.
 	if _, err := Run(context.Background(), j, models, dir, sink); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -260,7 +261,11 @@ func TestRunDefaultJournalPersistsLaunchFragments(t *testing.T) {
 		if err := json.Unmarshal(b, &meta); err != nil {
 			t.Fatal(err)
 		}
-		if meta.Outcome != LaunchOK || meta.Member != "lead" || meta.NativeSource == "" {
+		// The completed record's persisted metadata is its archive form:
+		// the private CLI state dir was a recovery fact while the spool was
+		// open, and an ended record never harvests from it — the native
+		// session files above are already in the spool.
+		if meta.Outcome != LaunchOK || meta.Member != "lead" || meta.NativeSource != "" {
 			t.Fatalf("completed meta wrong: %+v", meta)
 		}
 	}
@@ -280,6 +285,7 @@ func TestJournalReplayDoesNotClobberInterruptedSpool(t *testing.T) {
 	withoutNamespaceSandbox(t)
 	repo, bin, claim := launchFixture(t)
 	dead, sink, dir := journalTeam(t)
+	sink.artifactErr = errors.New("upload spool unavailable")
 	if dir != claim {
 		dir = claim
 		dead.dir = claim

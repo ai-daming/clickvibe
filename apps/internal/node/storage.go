@@ -255,6 +255,11 @@ func collectStorage(cfg Config, now time.Time, facts sweepFacts) p.StorageReport
 		// every file of the tree.
 		if st.Nlink > 1 {
 			if tops, dup := inodeTops[id]; dup {
+				// Show the whole cache even when a claim hard-links its
+				// objects. The administrative total counts the inode once.
+				if holder == gitCacheDir && !tops[holder] {
+					claimSizes[holder] += fi.Size()
+				}
 				tops[holder] = true
 				return
 			}
@@ -302,7 +307,7 @@ func collectStorage(cfg Config, now time.Time, facts sweepFacts) p.StorageReport
 		top := rel
 		if i := strings.IndexByte(rel, filepath.Separator); i >= 0 {
 			top = rel[:i]
-			if !validClaimName(top) {
+			if !validClaimName(top) && top != gitCacheDir {
 				top = ""
 			}
 		} else if !validClaimName(top) {
@@ -339,6 +344,22 @@ func collectStorage(cfg Config, now time.Time, facts sweepFacts) p.StorageReport
 		rep.Entries = claimEntries(cfg, cfg.Runtime, entries, claimSizes, inodeTops, now, grace, nil)
 	}
 	rep.Entries = append(rep.Entries, diagnosticsEntries(cfg, now)...)
+	for _, dir := range entries {
+		if dir.Name() != gitCacheDir || !dir.IsDir() {
+			continue
+		}
+		cache := p.StorageEntry{
+			Label: p.StorageGitCacheLabel, Kind: p.StorageGitCache,
+			State: p.StorageMeasured, Bytes: claimSizes[gitCacheDir], CountedInAdmin: true,
+		}
+		if hardFail != nil {
+			cache.State, cache.Bytes = p.StorageUnknown, 0
+		} else if claimsSharing(gitCacheDir, inodeTops) {
+			cache.State = p.StorageEstimated
+		}
+		rep.Entries = append([]p.StorageEntry{cache}, rep.Entries...)
+		break
+	}
 
 	// The managed Go build cache, when configured and owned. It is put in
 	// front of the workspaces so the truncation bound below can never
@@ -512,7 +533,7 @@ func classifyClaimDetailed(cfg Config, dir string, now time.Time, grace time.Dur
 		return claimFacts{reason: claimReasonNoTime}
 	}
 	graceAt := func() *time.Time {
-		t := mt.Add(grace)
+		t := mt.Add(grace).UTC()
 		return &t
 	}
 	inGrace := now.Sub(mt) < grace
@@ -556,7 +577,7 @@ func classifyClaimDetailed(cfg Config, dir string, now time.Time, grace time.Dur
 		return claimFacts{reason: "directory listing unreadable"}
 	}
 	for _, de := range inside {
-		if strings.HasPrefix(de.Name(), "pending-") && strings.HasSuffix(de.Name(), ".json") {
+		if pendingEntry(de.Name()) {
 			return claimFacts{reason: "unarchived pending events"}
 		}
 	}
@@ -702,6 +723,12 @@ func fileKey(st *syscall.Stat_t) string {
 // known protective categories travel in the report JSON.
 func sendStorageReport(ctx context.Context, c *Client, cfg Config, facts sweepFacts) error {
 	rep := collectStorage(cfg, time.Now(), facts)
+	// One storage loop sends reports serially. A wall-clock correction
+	// after wake must not make newer measurements look out of order.
+	if !rep.At.After(c.storageAt) {
+		rep.At = c.storageAt.Add(time.Nanosecond)
+	}
+	c.storageAt = rep.At
 	rep.LastFailure = storageReasonClass(rep.LastFailure)
 	rep.Disk.Reason = storageReasonClass(rep.Disk.Reason)
 	for i := range rep.Entries {
@@ -790,6 +817,9 @@ func storageLoopWith(ctx context.Context, c *Client, cfg Config, facts *storageF
 		cancel()
 		if ctx.Err() != nil {
 			return
+		}
+		if c.reportFault != nil {
+			c.reportFault("storage report", err)
 		}
 		if err != nil {
 			if !logged {

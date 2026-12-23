@@ -39,6 +39,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/ai-daming/clickvibe/apps/internal/artifactstore"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -90,7 +92,7 @@ func TestE2EJournalRedispatchHandsOffOldClaimSpools(t *testing.T) {
 	// mid-stream. The dead claim keeps its open spool and the private CLI
 	// state directory the fixture wrote its native session files into. ----
 	os.Remove(gate)
-	launchCmd := launchRedispatchChild(t, childEnv(oldClaimDir, "CV_E2E_CHILD=launch",
+	launchCmd := launchRedispatchChild(t, childEnv(oldClaimDir, "E2E_CHILD=launch",
 		"CV_E2E_EVENTS="+filepath.Join(root, "events-old.jsonl")))
 	var sp string
 	var meta p.JournalSummary
@@ -136,10 +138,7 @@ func TestE2EJournalRedispatchHandsOffOldClaimSpools(t *testing.T) {
 	promptDigest := snapshotDigest(t, filepath.Join(sp, "bodies", "input.txt"))
 	stdoutDigest := snapshotDigest(t, filepath.Join(sp, "bodies", "stdout.raw"))
 	// The lifecycle facts the production Execute writes at start: the
-	// claim's recorded artifact store and its spool lock.
-	if err := recordClaimArtifactDir(oldClaimDir, store); err != nil {
-		t.Fatal(err)
-	}
+	// claim's own spool lock.
 	ageClaim(t, oldClaimDir)
 
 	// ---- Phase 2: the re-dispatch. The Server minted a new claim; a full
@@ -150,7 +149,7 @@ func TestE2EJournalRedispatchHandsOffOldClaimSpools(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventsNew := filepath.Join(root, "events-new.jsonl")
-	runChild(t, childEnv(newClaimDir, "CV_E2E_CHILD=recover", "CV_E2E_EVENTS="+eventsNew))
+	runChild(t, childEnv(newClaimDir, "E2E_CHILD=recover", "CV_E2E_EVENTS="+eventsNew))
 	newEvents := readEvents(t, eventsNew)
 	newSummaries := 0
 	for _, e := range newEvents {
@@ -198,13 +197,10 @@ func TestE2EJournalRedispatchHandsOffOldClaimSpools(t *testing.T) {
 			t.Fatal(err)
 		}
 		sp2 := seedInterruptedSpool(t, dir)
-		if err := recordClaimArtifactDir(dir, t.TempDir()); err != nil {
-			t.Fatal(err)
-		}
 		ageClaim(t, dir)
-		failSink := func(string, p.Event) error { return syscall.EIO }
+		failSink := func(context.Context, p.Event, io.Reader, string) (string, error) { return "", syscall.EIO }
 		var notes []string
-		sweepRuntime(Config{Runtime: filepath.Dir(dir), journalEventSink: failSink}, time.Now(),
+		sweepRuntime(Config{Runtime: filepath.Dir(dir), journalPublisher: failSink}, time.Now(),
 			func(n string) { notes = append(notes, n) })
 		if _, err := os.Stat(filepath.Join(sp2, p.JournalArchivedName)); !os.IsNotExist(err) {
 			t.Fatalf("a refusing sink must not end the spool: %v", err)
@@ -235,9 +231,6 @@ func TestE2EJournalRedispatchHandsOffOldClaimSpools(t *testing.T) {
 			t.Fatal(err)
 		}
 		sp2 := seedInterruptedSpool(t, dir)
-		if err := recordClaimArtifactDir(dir, t.TempDir()); err != nil {
-			t.Fatal(err)
-		}
 		ageClaim(t, dir)
 		lock, err := Lock(filepath.Join(dir, "spool.lock"))
 		if err != nil {
@@ -254,35 +247,6 @@ func TestE2EJournalRedispatchHandsOffOldClaimSpools(t *testing.T) {
 		}
 	})
 
-	// ---- Phase 4c: a claim whose artifact store is not recorded refuses
-	// the handoff and keeps the claim — never ending spools whose bytes
-	// did not travel. ----
-	t.Run("unrecorded store refuses handoff", func(t *testing.T) {
-		dir := filepath.Join(t.TempDir(), redispatchClaimName(t, 'e'))
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		sp2 := seedInterruptedSpool(t, dir)
-		ageClaim(t, dir)
-		var notes []string
-		sweepRuntime(Config{Runtime: filepath.Dir(dir)}, time.Now(), func(n string) { notes = append(notes, n) })
-		if _, err := os.Stat(filepath.Join(sp2, p.JournalArchivedName)); !os.IsNotExist(err) {
-			t.Fatalf("a handoff without a recorded store must not end the spool: %v", err)
-		}
-		if _, err := os.Stat(sp2); err != nil {
-			t.Fatalf("the spool must stay for a later attempt: %v (notes %v)", err, notes)
-		}
-		hit := false
-		for _, n := range notes {
-			if strings.Contains(n, "handoff refused") {
-				hit = true
-			}
-		}
-		if !hit {
-			t.Fatalf("the refusal must be reported, notes: %v", notes)
-		}
-	})
-
 	// ---- Phase 5: the real drain delivers the recovery events exactly
 	// once; the store readback is byte-identical; a second round adds
 	// nothing. ----
@@ -290,6 +254,23 @@ func TestE2EJournalRedispatchHandsOffOldClaimSpools(t *testing.T) {
 	seen := map[string]int{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer r.Body.Close()
+		if strings.HasSuffix(r.URL.Path, "/artifact") {
+			digest := r.URL.Query().Get("digest")
+			d := filepath.Join(store, p.OriginalRel(digest))
+			if err := os.MkdirAll(d, 0700); err != nil {
+				t.Error(err)
+				w.WriteHeader(500)
+				return
+			}
+			m, err := artifactstore.StageOriginal(d, r.Body, p.OriginalSegmentSize)
+			if err != nil || m.Digest != digest {
+				t.Errorf("upload %s: %v", digest, err)
+				w.WriteHeader(500)
+				return
+			}
+			w.WriteHeader(200)
+			return
+		}
 		if !strings.HasSuffix(r.URL.Path, "/event") {
 			w.WriteHeader(204)
 			return
@@ -484,12 +465,19 @@ func snapshotDigest(t *testing.T, path string) string {
 // collectPending reads the pending events a claim still holds.
 func collectPending(t *testing.T, claimDir string) []p.Event {
 	t.Helper()
-	files, err := filepath.Glob(filepath.Join(claimDir, "pending-*.json"))
+	files, err := os.ReadDir(claimDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var out []p.Event
-	for _, path := range files {
+	for _, file := range files {
+		if !pendingEntry(file.Name()) {
+			continue
+		}
+		path := filepath.Join(claimDir, file.Name())
+		if file.IsDir() {
+			path = filepath.Join(path, "event.json")
+		}
 		b, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)

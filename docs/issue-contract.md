@@ -1,163 +1,163 @@
 # ClickVibe Issue Contract
 
-本文是 ClickVibe 产品级 GitHub Issue 数据契约，供 Lead、Worker 和独立 Reviewer 使用。开发者可选用本地 `$gh-issue` 辅助维护 Issue。
+This document is the product-level GitHub Issue data contract for ClickVibe, used by the Lead, Worker, and independent Reviewer. Developers may optionally use the local `$gh-issue` helper to maintain Issues.
 
-Server 按第 3 节的项目规则准入，人工手写的普通 Issue 照常可入队。产品入口创建 Issue 或执行 `contractAffecting` 更新时适用本契约。
+The Server admits Issues according to the project rules in Section 3; ordinary, hand-written Issues can be queued as usual. This contract applies when an Issue is created through the product entry point or when a `contractAffecting` update is executed.
 
-### 从讨论到实施
+### From discussion to implementation
 
-- 飞书和 Web 通过同一会话服务接入建单前的需求讨论；独立版由可选的 `clickvibe-intake` 承接（设计见 `docs/design/standalone.md`），建单后由当前 Team 的 Lead 接话。普通问答直接使用自然语言。原提出人确认建单后，Issue 默认按项目规则自动处理。
-- Intake 根据已确认的范围、附件和可核实的事实提供第 1 节的最小业务草稿，按需查询候选，遇到可能重复的 Issue 时请用户选择。Intake 提交建单请求，Server 核对发送者与授权后执行写入，写入结果不明时先读回核实。
-- 新建 Issue 与建单预览采用第 6 节模板的完整内容，包括架构与技术约束区块。架构影响与技术风险按已知事实描述：已知无影响写 `Architecture impact: none`，缺少判断依据写 `unknown`，`unknown` 不等于省略已知约束。已确认的技术、验证与项目约束按其适用范围完整保留，其余选择留给承担任务的成员。Verification 写明每项结果由什么客观证据判断，不代为指定操作或模拟方法。
-- 被建单项目只适用它自身已有的工程约束、提出人已确认的条件，以及达成目标不可缺少的客观技术条件。ClickVibe 平台自身的交付治理（外部操作对账、重试策略、审批与审查门禁、恢复指令等）属于平台职责，由 ClickVibe 自己的设计文档约束，不写进被建单项目的约束区块，也不要求为与需求无关的情形另设规则。
-- 业务验收沿用提出人已确认的说法，补全必要的场景与可观察证据即可，结果本身不补写；只断言原意清楚要求的结果，用户未指定的实现选择保持开放，一个符合原意的方案不因其他可选行为不同而被拒收。非目标只写明确排除的事项，未提及的按 `unknown` 对待。
-- 启用 `require_spec` 的项目由 Lead 在首次实施前记录设计和证据。手写单从当前 Issue 开始。已开工任务继续使用原任务。
-- Lead 与 Reviewer 使用同一代规格。正文是验收依据；用户改变验收时先展示具体差异，经原提出人授权并核对写入结果后才能按新口径交接。评论、展示稿或分项认可不自动改变正文。基线或契约变化时重核受影响的事实、实现及审查，不复制原始私聊和原音给所有 Worker。
-
----
-
-## 1. 最小必填契约（所有 Issue）
-
-建单、拆单和更新时，新增的业务概念、状态、操作流程、权限、默认行为和验收标准，必须能追溯到用户明确表达的需求、已确认的业务规则，或达成当前目标不可缺少的客观条件。Agent 的推测、设计稿、自己写的 Issue 和既有实现，都不能单独证明某项业务需求成立。
-
-技术细节由 Agent 在约定范围内自主决定，优先复用或简化现有机制。未确认的扩展不写入目标或验收标准。评审时对照原始需求检查遗漏，再反查验收标准和实际行为是否超出范围。发现 Issue 本身扩大了范围，先指出差异并重新核对依据。
-
-创建 Issue 或首次 `contractAffecting` 升级时，正文必须包含以下四项最小语义：
-
-1. **背景与问题证据（Problem & Evidence）**
-   - 说明为什么要做这件事，并给出可核对的事实锚点（相关代码/文档路径、报错日志、已有 PR/Issue 编号或实测现象）。
-   - 严格区分**已确认事实**与**待验证推测**；缺失的事实标记为 `unknown`，不要编造。
-2. **目标与非目标（Goal & Non-goals）**
-   - 用清晰、可落地的句子说明本次要交付的结果。
-   - 显式列出 **Non-goals**（明确本次不做什么），避免扩大范围。
-3. **可验证验收标准（Acceptance Criteria）**
-   - 使用 GitHub Markdown Checkbox（`- [ ]`）。
-   - 每条 AC 必须**客观可验证**（可通过测试、命令输出、状态机行为或明确产物核对），避免“代码更优雅”“性能更好”等不可检验描述。
-   - **失败路径**：凡涉及外部调用（GitHub/CLI/HTTP/通知渠道）或状态暂停/人工介入流程，必须至少包含 1 条 **Failure Path** AC，明确失败时的错误可诊断性与用户可见提示；其他失败情形按需求适用。
-4. **直接依赖（Dependencies）**
-   - 无前置阻塞依赖时显式写 `None`。
-   - 有前置依赖时使用 Server 可解析的独立一行 `Depends-on: #N`（跨仓写 `Depends-on: owner/repo#N`）和/或平台原生阻塞关系，由 Server 在领取和交付时核对依赖门控（见第 3 节）。
-
-### 拆单粒度
-
-- 凡前半部分合入后不破坏编译、既有功能与系统不变量的需求，优先拆分为多个可独立合入的最小闭环 Issue，并通过 `Depends-on: #N` 串联；避免将跨模块底座与多端独立适配打包进同一个巨无霸 Issue。
-- 仅当中间状态会破坏系统或对外契约时，才合并为单一原子 Issue；强耦合、不可独立合入的改动不要求机械拆分。
+- Feishu and the Web Console access requirement discussion before filing through the same conversation service; the standalone edition relies on the optional `clickvibe-intake` (see `docs/design/standalone.md` for the design), and after an Issue is filed the Lead of the current Team takes over the conversation. Plain questions and answers use natural language directly. Once the original proposer confirms filing, the Issue is handled automatically according to the project rules by default.
+- Intake provides the minimal business draft described in Section 1 based on the confirmed scope, attachments, and verifiable facts, queries candidates as needed, and asks the user to choose when a possibly duplicate Issue exists. Intake submits the filing request; the Server verifies the sender and authorization before executing the write, and when the write result is unknown, reads back to verify first.
+- A new Issue and the filing preview use the full content of the Section 6 template, including the Architecture & Technical Constraints block. Describe architecture impact and technical risk based on known facts: write `Architecture impact: none` when it is known that there is no impact, write `unknown` when the basis for judgment is missing, and `unknown` does not mean omitting known constraints. Confirmed technical, verification, and project constraints are preserved in full according to their scope of application; the remaining choices are left to the member taking the task. In Verification, state what objective evidence determines each result; do not prescribe operations or simulation methods on the proposer's behalf.
+- The project being filed for is subject only to its own existing engineering constraints, conditions confirmed by the proposer, and objective technical conditions indispensable to reaching the goal. ClickVibe's own delivery governance (external operation reconciliation, retry policies, approval and review gates, recovery instructions, etc.) is a platform responsibility governed by ClickVibe's own design documents; it is not written into the constraint block of the project being filed for, and no additional rules are required for situations unrelated to the requirement.
+- Business acceptance follows the wording already confirmed by the proposer; completing the necessary scenarios and observable evidence suffices, without supplementing the results themselves. Assert only the results the original intent clearly requires; implementation choices the user did not specify remain open, and a solution faithful to the original intent is not rejected because other optional behaviors differ. Non-goals list only explicitly excluded matters; anything not mentioned is treated as `unknown`.
+- In projects with `require_spec` enabled, the Lead records the design and evidence before implementation begins. For hand-written Issues, implementation starts from the current Issue. Already-started tasks continue to use their original task.
+- Lead and Reviewer use the same version of the spec. The body is the acceptance basis; when the user changes acceptance, first present the concrete difference, and hand off under the new criteria only after the original proposer authorizes it and the write result is verified. Comments, presentations, or item-by-item approvals do not automatically change the body. When the baseline or the contract changes, re-verify the affected facts, implementations, and reviews; do not copy the original private conversation or original audio to all Workers.
 
 ---
 
-## 2. 技术与架构约束（分级必填）
+## 1. Minimal Required Contract (all Issues)
 
-为避免 Lead Agent 与 Worker 在自治执行时破坏系统不变量、重复造轮子或改坏对外契约，同时避免给小改动增加无谓负担，技术与架构部分采用**分级必填**：
+When filing, splitting, or updating an Issue, any new business concept, state, operation flow, permission, default behavior, or acceptance criterion must be traceable to a need explicitly expressed by the user, a confirmed business rule, or an objective condition indispensable to reaching the current goal. An Agent's speculation, design drafts, Issues it wrote itself, and existing implementations cannot on their own establish that a business requirement holds.
 
-- **何时可免填**：纯文案/文档修正、单一文件局部小 Bug 修复，且不涉及跨模块、Schema、协议或状态机变更时，显式声明 `Architecture impact: none` 即可。
-  - **注意**：省略该声明表示 `unknown`，**不等价于 `none`**。
-- **何时必填**：凡涉及以下任一项，必须在正文中填写**技术与架构约束**区块：
-  - 跨模块/跨包改动；
-  - 数据库 Schema / 迁移逻辑变更；
-  - 对外接口（HTTP API、CLI 参数、配置文件契约）变更；
-  - 关键状态流转、并发控制或恢复路径变更；
-  - 外部调用（Git 托管平台/CLI/HTTP/通知渠道）及必要的重试/超时或错误处理契约变更。
+Technical details are decided autonomously by Agents within the agreed scope, preferring reuse or simplification of existing mechanisms. Unconfirmed extensions are not written into Goals or acceptance criteria. During review, check against the original requirement for omissions, then check in reverse whether the acceptance criteria and actual behavior exceed the scope. If an Issue itself expands the scope, flag the discrepancy first and re-verify the basis.
 
-### 区块内容要求（只写约束与锚点，不写死微观实现）
+When creating an Issue or on the first `contractAffecting` escalation, the body must contain the following four minimal semantics:
 
-| 应包含（高杠杆约束） | 不应包含（留给 Lead 读最新代码决定） |
+1. **Background and problem evidence (Problem & Evidence)**
+   - Explain why this work is needed and provide verifiable factual anchors (relevant code/documentation paths, error logs, existing PR/Issue numbers, or observed behavior).
+   - Strictly distinguish **confirmed facts** from **unverified speculation**; mark missing facts as `unknown` and do not fabricate.
+2. **Goals and non-goals (Goal & Non-goals)**
+   - State the result to be delivered in clear, actionable sentences.
+   - Explicitly list **Non-goals** (what this work explicitly does not do) to avoid scope expansion.
+3. **Verifiable acceptance criteria (Acceptance Criteria)**
+   - Use GitHub Markdown checkboxes (`- [ ]`).
+   - Every AC must be **objectively verifiable** (checkable via tests, command output, state machine behavior, or explicit artifacts); avoid unverifiable descriptions such as "code is more elegant" or "performance is better".
+   - **Failure paths**: whenever external calls (GitHub/CLI/HTTP/notification channels) or paused-state/manual-intervention flows are involved, at least one **Failure Path** AC is required, making explicit the diagnosability of errors and the user-visible message on failure; other failure cases follow the requirement's applicability.
+4. **Direct dependencies (Dependencies)**
+   - When there are no blocking prerequisites, write `None` explicitly.
+   - When prerequisites exist, use a standalone `Depends-on: #N` line the Server can parse (cross-repo: `Depends-on: owner/repo#N`) and/or the platform's native blocking relations; the Server checks dependency gating at claim and delivery time (see Section 3).
+
+### Split granularity
+
+- Any requirement whose first half can be merged without breaking compilation, existing behavior, or system invariants should preferably be split into multiple minimal, independently mergeable Issues, chained with `Depends-on: #N`; avoid bundling cross-module foundations together with platform-specific independent adaptations into one giant Issue.
+- Only when an intermediate state would break the system or an external contract should a single atomic Issue be used; strongly coupled changes that cannot be merged independently are not required to be split mechanically.
+
+---
+
+## 2. Technical and Architecture Constraints (tiered requirements)
+
+To prevent the Lead Agent and Workers from breaking system invariants, reinventing wheels, or damaging external contracts during autonomous execution, while also avoiding needless burden on small changes, the technical and architecture part is **tiered**:
+
+- **When it may be omitted**: for pure copy/documentation fixes or single-file local small bug fixes that involve no cross-module, Schema, protocol, or state machine changes, explicitly declaring `Architecture impact: none` suffices.
+  - **Note**: omitting this declaration means `unknown`, which is **not equivalent to `none`**.
+- **When it is required**: whenever any of the following applies, the **Architecture & Technical Constraints** block must be filled in the body:
+  - Cross-module/cross-package changes;
+  - Database Schema / migration logic changes;
+  - External interface changes (HTTP API, CLI arguments, configuration file contract);
+  - Changes to key state transitions, concurrency control, or recovery paths;
+  - External calls (Git hosting platform/CLI/HTTP/notification channels) and necessary changes to retry/timeout or error-handling contracts.
+
+### Block content requirements (write constraints and anchors only, do not hard-code micro implementations)
+
+| Should include (high-leverage constraints) | Should not include (leave to the Lead to decide from the latest code) |
 | :--- | :--- |
-| **Design / Module Anchors**：关联的已拍板设计文档与章节（如 `docs/design/standalone.md` 的组件职责），以及必须复用的已有模块、表或字段 | 具体局部变量名、函数内部怎么拆、逐行代码修改步骤 |
-| **Architecture Invariants**：项目自身已明确成立、违反即返工的工程约束与状态机不变量，以项目代码、文档或提出人确认的规则为依据 | 可通过 `rg` / 读代码直接查到的冗长现状复述，或与项目无关的平台治理规则 |
-| **External I/O & Failure Contract**：项目自身外部调用的阶段边界、用户或项目已确认的重试/超时约束，以及失败时的可观测性与用户可见提示（失败根因可诊断、提示明确）；不涉及外部调用则写 `None` | 具体重试循环写法或逐字日志模板，或与需求无关的平台治理规则 |
-| **Contract & Compatibility Impact**：Schema 迁移兼容策略、API/CLI/配置字段增删及向后兼容要求 | 内部辅助结构体的字段排布 |
-| **Verification**：需覆盖的验收场景、预期结果与判断依据（含失败路径）；用户指定了验证方法或命令时完整保留其约束与适用范围，未指定时不代为指定 | 冗长的手工操作流水账，或代用户指定的语言、工具、测试框架与固定操作顺序 |
+| **Design / Module Anchors**: the decided design documents and sections involved (e.g., component responsibilities in `docs/design/standalone.md`), and existing modules, tables, or fields that must be reused | Specific local variable names, how functions are split internally, line-by-line code modification steps |
+| **Architecture Invariants**: engineering constraints and state machine invariants already established in the project itself whose violation means rework, based on project code, documentation, or rules confirmed by the proposer | Lengthy restatements of the current state findable via `rg` / reading code, or platform governance rules unrelated to the project |
+| **External I/O & Failure Contract**: the stage boundaries of the project's own external calls, retry/timeout constraints confirmed by the user or the project, and observability and user-visible messaging on failure (failure root cause diagnosable, messages clear); write `None` if no external calls are involved | Concrete retry loop implementations or verbatim log templates, or platform governance rules unrelated to the requirement |
+| **Contract & Compatibility Impact**: Schema migration compatibility strategy, API/CLI/configuration field additions/removals, and backward compatibility requirements | Field layout of internal helper structs |
+| **Verification**: acceptance scenarios to cover, expected results, and the basis for judgment (including failure paths); when the user specified verification methods or commands, preserve their constraints and scope of application in full; when not specified, do not prescribe on the user's behalf | Lengthy manual operation logs, or languages, tools, test frameworks, and fixed operation sequences prescribed on the user's behalf |
 
 ---
 
-### 验收证据
+### Acceptance evidence
 
-`## Verification` 中的普通自由文本是写给独立 Reviewer 的指引：需覆盖的验收场景、预期结果与判断依据；用户指定了验证方法或命令时如实保留其约束与适用范围。自由文本不产生机器证据门禁。
+Plain free text in `## Verification` is guidance written for the independent Reviewer: acceptance scenarios to cover, expected results, and the basis for judgment; when the user specified verification methods or commands, preserve their constraints and scope of application faithfully. Free text produces no machine evidence gate.
 
-机器核对的是项目配置与交付记录，不是正文声明：
+What machines check are project configuration and delivery records, not body declarations:
 
-- **项目检查**。项目配置的检查命令在每个候选的独立检出上运行；配置了检查的任务交付时必须携带实际检查证据，缺失会被 Server 拒绝。
-- **托管检查**。GitHub 项目配置 `required_ci` 或平台分支保护要求时，合入前等待对应托管检查；未完成时任务等待，明确失败后交回开发重新处理。
-- **实施说明**。启用 `require_spec` 的项目，交付必须携带 Lead 的实施说明，缺失会被拒绝。
+- **Project checks**. The check commands configured in project settings run on each candidate's isolated checkout; tasks delivered with configured checks must carry actual check evidence, and its absence is rejected by the Server.
+- **Hosted checks**. When a GitHub project configures `required_ci` or platform branch protection requires it, wait for the corresponding hosted check before merging; the task waits while unfinished, and returns to development for rework after an explicit failure.
+- **Implementation spec**. In projects with `require_spec` enabled, delivery must carry the Lead's implementation spec, and its absence is rejected.
 
-检查与独立审查结论都绑定确切候选：候选提交号、当时的分支基点与需求摘要随交付冻结，基线或需求变化后原有检查与评审失效，须重新执行。交付记录写明实际检查结果、候选提交号与变更文件，供独立 Reviewer 和人核对。
+Both check results and independent review conclusions are bound to the exact candidate: the candidate commit, the branch base at the time, and the requirement summary are frozen with the delivery; once the baseline or requirements change, the prior checks and reviews are invalidated and must be re-run. Delivery records state the actual check results, the candidate commit, and the changed files, for the independent Reviewer and humans to verify.
 
-**默认验收环境与部署后核验。** ClickVibe 默认没有真机验收环境，PR 交付门禁只要求当前 Runner、已授权环境或 CI 可自证的客观证据（如单元测试、样本解析、失败路径与本地替身验证）。依赖生产权限、真机/物理设备、未配置或未授权外部凭据，或必须部署后才能观察的实机核验，归入**部署后核验**，不作为阻塞 PR 提交与合入的前提；审查结论与交付说明须诚实列明未实测项、部署后核验清单和残余风险，不得把未执行项写成已通过。除非用户明确要求合入前真机实测且已提供可用环境，否则不得以缺少真机或外部测试端点为由阻塞交付。本环境可补齐的验证缺口（缺单测、漏测失败路径、未跑项目检查等）仍属必须补齐的验收证据，不因本条豁免。
+**Default acceptance environment and post-deployment verification.** ClickVibe has no physical acceptance environment by default; PR delivery gates only require objective evidence that the current Runner, an authorized environment, or CI can establish by itself (e.g., unit tests, sample parsing, failure paths, and local test-double verification). Verification that depends on production permissions, physical devices, unconfigured or unauthorized external credentials, or that can only be observed after deployment belongs to **post-deployment verification** and is not a prerequisite blocking PR submission and merge. Review conclusions and delivery notes must honestly list untested items, the post-deployment verification checklist, and residual risks, and must not write unexecuted items as passed. Unless the user explicitly requires on-device testing before merge and has provided a usable environment, delivery must not be blocked on the grounds of missing devices or external test endpoints. Verification gaps that this environment can close (missing unit tests, untested failure paths, project checks not run, etc.) remain acceptance evidence that must be completed and are not exempted by this clause.
 
-旧版契约中的 `- CI:` / `- Manual:` 显式列表不再被独立版解析为机器门禁。历史正文已有的声明按已有义务对待，由独立 Reviewer 和人照常核对；新单不需要用它们声明证据。
+The `- CI:` / `- Manual:` explicit lists from the legacy contract are no longer parsed by the standalone edition as machine gates. Declarations already present in historical bodies are treated as existing obligations and verified as usual by the independent Reviewer and humans; new Issues do not need them to declare evidence.
 
-## 3. 独立版准入
+## 3. Standalone admission
 
-Server 按项目配置、工单状态、明确的标签和依赖判断是否可以领取。工单标题不控制执行。使用 `draft`、`question`、`wontfix`、`clickvibe:ignore` 或 `clickvibe:ignored` 标签可以排除工单。项目设置了 `required_label` 时还需要对应标签。显式依赖可以独立一行写 `Depends-on: #123`，也可以使用平台原生阻塞关系。
+The Server decides whether an Issue can be claimed based on project configuration, issue state, explicit labels, and dependencies. The issue title does not control execution. The `draft`, `question`, `wontfix`, `clickvibe:ignore`, or `clickvibe:ignored` labels exclude an Issue. When a project sets `required_label`, the corresponding label is also required. Explicit dependencies may be written as a standalone `Depends-on: #123` line or expressed via the platform's native blocking relations.
 
-开工或建单意愿由原提出人在建单前的 Web 需求会话或飞书原话题中明确表达，由 Intake 独立核实本轮意愿后提交；Server 核对发送者身份与权限后执行写入，无需提供口令、草稿版本或提交号。交付审批与部分交付记录不是普通对话能完成的，须走对应的审批或 Web Console 操作入口。
+The intent to start work or file an Issue is explicitly expressed by the original proposer in the pre-filing Web requirement session or the original Feishu topic, verified independently by Intake for the current round before submission; the Server verifies the sender's identity and permissions before executing the write, with no password, draft version, or commit number required. Delivery approvals and partial delivery records cannot be completed through ordinary conversation; they must go through the corresponding approval or Web Console operation entry points.
 
-## 4. 变更影响分类与兼容规则
+## 4. Change impact classification and compatibility rules
 
-| 影响分类 | ClickVibe 中的典型触发项 | 下游影响 |
+| Impact class | Typical triggers in ClickVibe | Downstream impact |
 | :--- | :--- | :--- |
-| `framingAffecting` | 改变问题动机、推翻原问题证据或业务目标 | 需重新确认需求合理性；已有设计/实现/Review 均失效 |
-| `contractAffecting` | 修改 Goal、Non-goals、AC 语义、直接依赖（`Depends-on` 或平台原生阻塞关系）、排除/准入标签、新增或移除或修改 `Base Branch` 声明（历史正文中的声明；项目目标分支以项目配置为准） | 已有未合并实现与独立 Review 均需重新校验或返工 |
-| `designAffecting` | 修改架构影响级别、Design Doc 锚点、工程不变量、Schema/API/CLI 契约 | 已有架构确认与未合并实现/Review 需重新对齐 |
-| `acceptanceEvidence` | 勾选 AC Checkbox 并补充对应 PR/测试/日志证据（不改 AC 语义），包括部分交付后勾选已交付的验收项 | 不使既有 Review 失效 |
-| `historyOnly` | 仅追加调查记录、进展、风险或决策背景评论 | 不改正文契约，不强制升级旧 Issue 格式 |
-| `metadataOnly` | 修改不影响准入/依赖/契约的普通标签或 Assignee | 无下游失效 |
+| `framingAffecting` | Changes the problem motivation, overturns the original problem evidence or business goal | Requires re-confirming the requirement's validity; existing designs/implementations/reviews are all invalidated |
+| `contractAffecting` | Modifies the Goal, Non-goals, AC semantics, direct dependencies (`Depends-on` or platform-native blocking relations), exclusion/admission labels, or adds/removes/modifies a `Base Branch` declaration (declarations in historical bodies; the project's target branch is determined by project configuration) | Existing unmerged implementations and independent reviews must be re-verified or reworked |
+| `designAffecting` | Modifies the architecture impact level, Design Doc anchors, engineering invariants, or Schema/API/CLI contracts | Existing architecture confirmations and unmerged implementations/reviews must be re-aligned |
+| `acceptanceEvidence` | Checks an AC checkbox and adds the corresponding PR/test/log evidence (without changing AC semantics), including checking off delivered acceptance items after a partial delivery | Does not invalidate existing reviews |
+| `historyOnly` | Only appends investigation records, progress, risks, or decision-context comments | Does not change the body contract, does not force upgrading old Issue formats |
+| `metadataOnly` | Modifies ordinary labels or Assignees that do not affect admission/dependencies/contracts | No downstream invalidation |
 
-### 历史 Issue 兼容（`legacy-compatible`）
-- 仅包含旧版最小语义（Goal、可验证 AC、直接依赖）的既有 Issue 视为 `legacy-compatible`：
-  - `COMMENT`、勾选验收项、`metadataOnly` 操作不强制迁移格式；
-  - 缺失的 `Non-goals` 或 `Architecture impact` 保持 `unknown`（不默认当成 `none`）；
-  - 首次对该 Issue 执行 `contractAffecting` 变更时，在同一预览中升级至本契约结构。
-
----
-
-## 5. 关闭（CLOSE）前置门禁
-
-执行 `CLOSE` 前必须核对：
-1. **交付完成关闭（completed）**：对应 PR 已合入项目配置的目标分支，且合入前核对过候选提交、当时的分支基点和独立审查结论。所有当前 AC 均有客观证据，遗留义务已完成交接。
-2. **取消/不计划关闭（not planned）**：须明确记录取消原因，不可伪报为已完成交付。
-
-### 部分交付（一轮只做一部分，工单保持打开）
-
-一个工单的工作可以分几轮交付。某一轮做不完全部验收工作时，允许只交付已完成的部分并让工单保持打开，条件如下：
-
-- **由人决定**。是否部分交付由人通过 Web Console 的明确操作入口决定并记录，记录时必须写明剩余事项；Lead 可以在沟通中说明本轮交付了什么、还剩什么、建议怎么跟踪，但不固定使用某种问题形式，也不以 Lead 的转述代替记录。没有人记录时，声称部分交付的结论不会让工单保持打开——候选经批准合入后照常关单。另一种正当的跟踪方式不变：人另开后续工单。
-- **本轮义务不变**。声明交付的部分照常运行项目检查、独立审查、必要的人工批准和托管检查；Server 在发布与合入前重新核对需求、目标分支和候选。PR 描述只以普通引用（`Refs #<issue>`）提及工单，不带关闭关键字，本轮合入因此不会关闭工单。
-- **结果**。已记录的部分交付在合入后生效：工单保持打开，任务暂停并展示剩余事项，本轮到此结束，不产生待办，也不自动开始下一轮。已交付的验收项按 `acceptanceEvidence` 勾选并补充证据（正文更新仍需原提出人授权），未交付的保持未勾选，剩余事项由本工单继续跟踪，直到剩余验收全部完成并按第 1 条关闭，或由人关闭。
-- **开启下一轮**。下一轮由人显式恢复执行（飞书卡片或 Web Console 的恢复操作）。Server 为新一轮建立与上一轮不同的任务分支；新 Lead 依据工单、评论、人工决定和已有 PR 与评审记录继续。新一轮仍是同一工单的普通交付轮次：照常检查、独立评审、审批和合入，合入时无人再次记录部分交付，工单即按第 1 条关闭。若本轮仍只能交付一部分，须重新取得并记录人的决定。
-- **暂停与取消**。暂停或取消会撤销当前领取权，原 Team 不再有权交回成果。已合入的部分交付不因重启消失，取消的任务不能因重启复活。
+### Historical Issue compatibility (`legacy-compatible`)
+- Existing Issues containing only the legacy minimal semantics (Goal, verifiable ACs, direct dependencies) are considered `legacy-compatible`:
+  - `COMMENT`, checking off acceptance items, and `metadataOnly` operations do not force format migration;
+  - Missing `Non-goals` or `Architecture impact` remains `unknown` (not defaulted to `none`);
+  - The first `contractAffecting` change to such an Issue upgrades it to this contract's structure in the same preview.
 
 ---
 
-## 6. 标准 Issue 模板
+## 5. Close (CLOSE) preconditions
+
+Before executing `CLOSE`, verify:
+1. **Close on completed delivery (completed)**: the corresponding PR has been merged into the project-configured target branch, and the candidate commit, the branch base at the time, and the independent review conclusion were all verified before the merge. All current ACs have objective evidence, and outstanding obligations have been handed over.
+2. **Close as cancelled/not planned (not planned)**: the cancellation reason must be explicitly recorded and must not be falsely reported as a completed delivery.
+
+### Partial delivery (one round delivers a part; the issue stays open)
+
+An issue's work may be delivered across several rounds. When one round cannot complete all acceptance work, delivering only the completed part and keeping the issue open is allowed, under these conditions:
+
+- **Decided by humans.** Whether to partially deliver is decided and recorded by a human through an explicit operation entry in the Web Console, and the record must state the remaining items; the Lead may explain in communication what this round delivered, what remains, and how it suggests tracking, but is not bound to a particular question form, and the Lead's paraphrase does not replace the record. Without a human record, a claimed partial delivery does not keep the issue open—once the candidate is approved and merged, the issue closes as usual. The other legitimate tracking method is unchanged: a human files a follow-up issue.
+- **This round's obligations are unchanged.** The declared delivered part goes through project checks, independent review, necessary human approval, and hosted checks as usual; the Server re-verifies the requirements, target branch, and candidate before publishing and merging. The PR description mentions the issue only as an ordinary reference (`Refs #<issue>`), without close keywords, so the round's merge does not close the issue.
+- **Result.** A recorded partial delivery takes effect after the merge: the issue stays open, the task pauses showing the remaining items, and the round ends there—no todo is generated and the next round does not start automatically. Delivered acceptance items are checked off per `acceptanceEvidence` with evidence added (body updates still require the original proposer's authorization); undelivered items remain unchecked, and the remaining items continue to be tracked by this issue until all remaining acceptance is completed and it is closed under item 1 of Section 5 (close on completed delivery), or closed by a human.
+- **Starting the next round.** The next round is resumed explicitly by a human (a Feishu card or the Web Console's resume operation). The Server creates a task branch for the new round different from the previous round's; the new Lead continues based on the issue, comments, human decisions, and existing PR and review records. The new round is still an ordinary delivery round of the same issue: checks, independent review, approval, and merge proceed as usual, and if no one records a partial delivery again at merge time, the issue closes under item 1 of Section 5 (close on completed delivery). If this round can still deliver only a part, a human decision must be re-obtained and recorded.
+- **Pause and cancellation.** Pausing or cancelling revokes the current claim; the original Team no longer has the right to hand back results. Partial deliveries already merged do not disappear on restart, and cancelled tasks cannot be revived by a restart.
+
+---
+
+## 6. Standard Issue template
 
 ```markdown
 ## Problem & Evidence
-- <背景与需要解决的问题；附上可核对的事实锚点（代码路径、日志、设计文档或关联 Issue）>
-<!-- 区分已确认事实与待验证推测，缺失的事实标记 unknown -->
+- <Background and the problem to be solved; attach verifiable factual anchors (code paths, logs, design documents, or related issues)>
+<!-- Distinguish confirmed facts from unverified speculation; mark missing facts as unknown -->
 
 ## Goal
-- <本次要达成的清晰交付目标>
+- <The clear delivery goal to achieve this time>
 
 ## Non-goals
-- <明确排除的事项；未确认是否排除的标 unknown>
+- <Matters explicitly excluded; mark as unknown anything not confirmed as excluded>
 
 ## Architecture & Technical Constraints
-<!-- 若不涉及跨模块/Schema/协议/状态机/外部调用/核心不变量，直接写：Architecture impact: none -->
-- **Architecture impact**: <影响及其约束锚点 | none | unknown>
-- **Design / Module Anchors**: <关联设计文档章节、涉及包路径、必须复用的既有字段/组件>
-- **Invariants**: <项目自身不可违背的工程约束与状态机不变量；无则写 None>
-- **External I/O & Failure Contract**: <项目自身外部调用的边界与必要约束、失败时的可诊断性与提示要求；不涉及外部调用则写 None>
-- **Contract & Compatibility**: <Schema / API / CLI / 配置变更及迁移兼容要求；无则写 None>
+<!-- If no cross-module/Schema/protocol/state machine/external call/core invariant is involved, write directly: Architecture impact: none -->
+- **Architecture impact**: <impact and its constraint anchors | none | unknown>
+- **Design / Module Anchors**: <related design document sections, package paths involved, existing fields/components that must be reused>
+- **Invariants**: <engineering constraints and state machine invariants the project itself must not violate; write None if none>
+- **External I/O & Failure Contract**: <boundaries and necessary constraints of the project's own external calls, diagnosability and messaging requirements on failure; write None if no external calls are involved>
+- **Contract & Compatibility**: <Schema / API / CLI / configuration changes and migration compatibility requirements; write None if none>
 
 ## Acceptance Criteria
-- [ ] <在已确认的场景下，应能观察到提出人确认的结果，并附可观察证据>
-<!-- 结果沿用提出人已确认的说法，补全必要的场景与可观察证据即可，结果本身不补写；一个符合原意的方案不因其他可选行为不同而被拒收。涉及外部调用或人工介入流程时至少一条 Failure Path：失败时错误可诊断、提示明确 -->
+- [ ] <In the confirmed scenarios, the result confirmed by the proposer should be observable, with observable evidence attached>
+<!-- Results follow the proposer's confirmed wording; completing the necessary scenarios and observable evidence suffices, without supplementing the results themselves; a solution faithful to the original intent is not rejected because other optional behaviors differ. When external calls or manual-intervention flows are involved, include at least one Failure Path: errors diagnosable and messages clear on failure -->
 
 ## Verification
-- <写给独立 Reviewer 的验证指引：需覆盖的验收场景、预期结果与判断依据（含失败路径）；用户指定了验证方法或命令时如实保留，未指定时不代为指定>
+- <Verification guidance for the independent Reviewer: acceptance scenarios to cover, expected results, and the basis for judgment (including failure paths); preserve user-specified verification methods or commands faithfully, and do not prescribe on the user's behalf when none were specified>
 
 ## Dependencies
 None
-<!-- 有前置依赖时删除 None，单独一行填写 `Depends-on: #123`，跨仓写 `owner/repo#123`；也可使用平台原生阻塞关系 -->
+<!-- When prerequisites exist, remove None and write `Depends-on: #123` on a standalone line; cross-repo: `owner/repo#123`; platform-native blocking relations may also be used -->
 ```

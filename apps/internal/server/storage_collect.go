@@ -144,7 +144,7 @@ func scopeWalk() func(string, map[[2]uint64]bool) (int64, error) {
 // affected directory to unknown with a fixed cause; other roots keep
 // their measured numbers.
 func collectServerStorage(roots []storageRootFact) *serverStorageScope {
-	scope := &serverStorageScope{At: time.Now(), State: p.StorageMeasured, Dirs: []storageDirFact{}}
+	scope := &serverStorageScope{At: time.Now().UTC(), State: p.StorageMeasured, Dirs: []storageDirFact{}}
 	seen := map[[2]uint64]bool{}
 	anyMeasured := false
 	for _, r := range roots {

@@ -56,6 +56,7 @@ type LaunchRecord struct {
 	NativeSource string // the private CLI state dir recorded before exec
 	RawStdout    string
 	RawStderr    string
+	RawStdin     string // the bytes actually written into the child's stdin pipe (duplex launches)
 	FinalText    string // what the member actually received after parsing
 	UsedTools    bool   // the session answered through tools only (FinalText may still carry text)
 	Outcome      string // ok, failover, timeout, watchdog, error, cancelled
@@ -86,7 +87,9 @@ const (
 // full metadata.
 type LaunchJournal interface {
 	SpoolBegin(id LaunchIdent) error
-	SpoolNative(id LaunchIdent, argv []string, stateDir string, rawStdout []byte) error
+	// SpoolNative spools the native capture; the optional switch record
+	// is present only when the launch is a fallback attempt (#645).
+	SpoolNative(id LaunchIdent, argv []string, stateDir string, rawStdout []byte, sw ...launchSwitch) error
 	Record(rec LaunchRecord)
 }
 
@@ -129,13 +132,27 @@ func CLIJournalRoots(argv []string) []string {
 }
 
 // sessionlessFlag reports the argv flag that disables a known CLI's
-// native session persistence, so an existing no-session configuration
-// stays compatible while its gap stays observable. The recognized set is
-// the native adapters' superset: codex --ephemeral, claude
-// --no-session-persistence and pi --no-session. An empty result means
-// persistence is not disabled by a known flag.
+// native session persistence. Production argv is sanitized before exec
+// (#705 sanitizeSessionlessArgs), so a hit here means a launch path
+// bypassed the sanitization; the note marks that gap observable. The
+// recognized set is the native adapters' superset: codex --ephemeral,
+// claude --no-session-persistence and pi --no-session. An empty result
+// means persistence is not disabled by a known flag.
 func sessionlessFlag(argv []string) string {
 	return nativeSessionlessFlag(argv)
+}
+
+// launchRef is the member-scoped association a native tool report carries
+// to the actual CLI launch that hosted it. It reuses the launch journal's
+// identity fields (per-member launch sequence, attempt, CLI, model label
+// and secret-safe argv key) — never the raw argv or any credential.
+type launchRef struct {
+	Seq     int
+	Attempt int
+	CLI     string
+	Model   string
+	ArgvKey string
+	Wrapper string
 }
 
 // launchSpan accumulates one launch between start and finish. It exists
@@ -152,7 +169,8 @@ type launchSpan struct {
 	start    time.Time
 	roots    []string
 	spoolErr string
-	stateDir string // the private CLI state dir, recorded for the durable source association
+	stateDir string       // the private CLI state dir, recorded for the durable source association
+	sw       launchSwitch // set when this launch is a fallback attempt (#645); zero otherwise
 	capture  *launchCapture
 }
 
@@ -172,6 +190,7 @@ func (t *team) finishLaunch(span *launchSpan, outcome, cause, finalText string, 
 		NativeSource: span.stateDir,
 		RawStdout:    span.capture.out.String(),
 		RawStderr:    span.capture.err.String(),
+		RawStdin:     span.capture.in.String(),
 		FinalText:    finalText,
 		UsedTools:    usedTools,
 		Outcome:      outcome,
@@ -188,8 +207,9 @@ func (t *team) finishLaunch(span *launchSpan, outcome, cause, finalText string, 
 // launch sequence is the member's own counter under the team mutex, so
 // concurrent member sessions never share a launch identity. When the
 // argv disables native persistence by a known flag, one bounded note per
-// member makes the gap observable without spamming the run log.
-func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDir string) *launchSpan {
+// member makes the gap observable without spamming the run log. Sanitized
+// production argv never hits this — the note is the bypass indicator.
+func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDir string, sw launchSwitch) *launchSpan {
 	t.mu.Lock()
 	m.launchSeq++
 	span := &launchSpan{
@@ -205,13 +225,26 @@ func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDi
 		input:   input,
 		argvKey: modelKey(argv),
 		argv:    append([]string(nil), argv...),
+		sw:      sw,
 	}
 	span.cli, span.model = "unknown", "unknown"
 	if len(argv) > 0 {
 		span.cli = filepath.Base(argv[0])
 	}
 	span.model = modelLabel(argv)
+	// Keep the latest actual launch facts on the member so later native tool
+	// evidence can correlate each call to the CLI launch hosting it.
+	wrapper := ""
+	if len(argv) > 0 {
+		wrapper = filepath.Base(argv[0])
+	}
+	m.lastLaunch = launchRef{Seq: m.launchSeq, Attempt: attempt, CLI: span.cli, Model: span.model, ArgvKey: span.argvKey, Wrapper: wrapper}
 	flag := sessionlessFlag(argv)
+	noteGap := false
+	if flag != "" && !m.sessionNoteDone {
+		m.sessionNoteDone = true
+		noteGap = true
+	}
 	if t.launch != nil {
 		if dj, ok := t.launch.(interface{ journalInstance() string }); ok {
 			span.ident.Inst = dj.journalInstance()
@@ -220,7 +253,7 @@ func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDi
 		// Attributable before exec: a crash after this point leaves an
 		// open spool the journal can salvage, never a silent hole.
 		if err := t.launch.SpoolBegin(span.ident); err != nil {
-			span.spoolErr = protocol.DiagnosticTail(oneLine(err.Error()))
+			span.spoolErr = t.spoolFailureCause(err)
 		}
 		// A journal with a disk spool takes the fragment stream: the
 		// prompt and raw streams persist as they arrive, so a strong kill
@@ -229,7 +262,7 @@ func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDi
 			span.capture = newLaunchCapture(fj, span.ident)
 			if input != "" {
 				if err := fj.SpoolFragment(span.ident, "bodies/input.txt", []byte(input)); err != nil {
-					span.spoolErr = protocol.DiagnosticTail(oneLine(err.Error()))
+					span.spoolErr = t.spoolFailureCause(err)
 				}
 			}
 		} else {
@@ -241,7 +274,7 @@ func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDi
 		if stateDir != "" {
 			if sj, ok := t.launch.(LaunchSourceJournal); ok {
 				if err := sj.SpoolSource(span.ident, argv, stateDir); err != nil {
-					span.spoolErr = protocol.DiagnosticTail(oneLine(err.Error()))
+					span.spoolErr = t.spoolFailureCause(err)
 				}
 			}
 		}
@@ -251,8 +284,7 @@ func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDi
 		// Native persistence is disabled by a known flag: one bounded
 		// note per member keeps the gap observable. The raw stream
 		// capture and the metadata record continue.
-		if !m.sessionNoteDone {
-			m.sessionNoteDone = true
+		if noteGap {
 			_ = t.logf(context.Background(), m.id, m.role, "note", "",
 				"model "+span.model+" runs without persisted native sessions ("+flag+"); the launch journal will keep metadata and raw streams only")
 		}
@@ -282,8 +314,8 @@ func (t *team) harvestLaunch(span *launchSpan, stateDir string) bool {
 	if span.capture != nil {
 		rawStdout = span.capture.out.Bytes()
 	}
-	if err := t.launch.SpoolNative(span.ident, span.argv, stateDir, rawStdout); err != nil {
-		span.spoolErr = protocol.DiagnosticTail(oneLine(err.Error()))
+	if err := t.launch.SpoolNative(span.ident, span.argv, stateDir, rawStdout, span.sw); err != nil {
+		span.spoolErr = t.spoolFailureCause(err)
 		_ = t.logf(context.Background(), span.ident.Member, span.role, "note", "",
 			"native session spool failed for launch "+strconv.Itoa(span.ident.Launch)+": "+span.spoolErr+
 				"; the private CLI state directory is kept so its native session files stay recoverable")
@@ -293,6 +325,16 @@ func (t *team) harvestLaunch(span *launchSpan, stateDir string) bool {
 		return false
 	}
 	return true
+}
+
+// spoolFailureCause bounds one spool failure into a one-line cause at the
+// archive boundary: the claim rules (the claim path and key with their
+// realpath, the credential environment values, each JSON-escaped) and the
+// credential-shaped patterns apply before the tail bound, so a diagnostic
+// quoting the claim's journal spool path or key never travels — neither
+// into a note nor into the record's SpoolErr gap.
+func (t *team) spoolFailureCause(err error) string {
+	return protocol.DiagnosticTail(oneLine(t.failureCauseText(err.Error())))
 }
 
 // classifyLaunchOutcome maps a finished session's signals to the record's
@@ -327,10 +369,10 @@ func classifyLaunchOutcome(err error, timedOut bool, watchCause string, hasFallb
 // the capture read-only from that point: a finished launch stops
 // growing, on memory and on disk.
 type launchCapture struct {
-	out, err  bytes.Buffer
-	fragments LaunchFragmentJournal
-	ident     LaunchIdent
-	sealed    bool
+	out, err, in bytes.Buffer
+	fragments    LaunchFragmentJournal
+	ident        LaunchIdent
+	sealed       bool
 }
 
 func newLaunchCapture(fragments LaunchFragmentJournal, id LaunchIdent) *launchCapture {
@@ -354,8 +396,11 @@ func (c *launchCapture) write(stream string, p []byte) {
 		return
 	}
 	buf := &c.out
-	if stream == "stderr" {
+	switch stream {
+	case "stderr":
 		buf = &c.err
+	case "stdin":
+		buf = &c.in
 	}
 	buf.Write(p)
 	if c.fragments != nil {

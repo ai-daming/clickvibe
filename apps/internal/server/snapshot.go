@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"regexp"
 	"strings"
 
@@ -70,31 +71,87 @@ func sanitizeSnapshot(snap *p.TeamSnapshot, token, password string) {
 	snap.Members = members
 }
 
-// Renewal has already succeeded. Empty, legacy null, malformed or oversized
-// bodies leave the last valid snapshot alone. Never hold the lease lock for I/O.
-func (s *Server) setSnapshot(key string, body io.Reader, token, password string) {
+// decodeSnapshot reads the optional tick body best-effort: empty, legacy
+// null, malformed or oversized bodies return nil and leave the last valid
+// state alone. The caller never holds the lease lock during this read.
+func decodeSnapshot(body io.Reader, token, password string) *p.TeamSnapshot {
 	b, err := io.ReadAll(io.LimitReader(body, p.MaxSnapshotBytes+1))
 	if err != nil || len(b) == 0 || len(b) > p.MaxSnapshotBytes {
-		return
+		return nil
 	}
 	var snap p.TeamSnapshot
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	if dec.Decode(&snap) != nil || snap.Members == nil || dec.Decode(new(any)) != io.EOF {
-		return
+		return nil
 	}
 	sanitizeSnapshot(&snap, token, password)
+	return &snap
+}
+
+// mergeBinding folds one accepted Runner snapshot into the claim's
+// ever-observed member identity binding under the lease lock. The tick is
+// the authenticated Runner's roster assertion; the request's board fields
+// are never consulted here. A member id the sanitizer redacted carries no
+// trustworthy shape, so it never binds, and the first registered role is
+// canonical: a later snapshot can add new members but can never overwrite
+// an already-bound member's role. It reports whether the binding changed.
+func mergeBinding(l *lease, snap *p.TeamSnapshot) bool {
+	changed := false
+	for _, m := range snap.Members {
+		if rememberMember(l, m.ID, m.Role) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+// Renewal has already succeeded. Empty, legacy null, malformed or oversized
+// bodies leave the last valid snapshot and binding alone. The body is read
+// and decoded before the lease lock is taken.
+func (s *Server) setSnapshot(key string, body io.Reader, token, password string) {
+	snap := decodeSnapshot(body, token, password)
+	if snap == nil {
+		return
+	}
 	s.leases.Lock()
 	l := s.active[key]
 	if l == nil || !s.now().Before(l.Until) {
 		s.leases.Unlock()
 		return
 	}
-	l.snapshot, l.observed = &snap, s.now()
+	l.snapshot, l.observed = snap, s.now()
+	if mergeBinding(l, snap) {
+		if err := s.persist(l); err != nil {
+			slog.Error("board binding persist failed", "err", Safe(err))
+		}
+	}
 	if l.Started {
 		s.progressChanged(l.Job.Project.Name, l.Job.Issue, true)
 	} else {
 		s.notifyEvents(l.Job.Project.Name, l.Job.Issue.ID)
 	}
 	s.leases.Unlock()
+}
+
+// bindSnapshot folds one explicit registration push into the binding
+// without replacing the displayed tick snapshot: the synchronous
+// member-registration push exists to establish identity before a session
+// starts, not to publish a pre-session observation as the live team status.
+func (s *Server) bindSnapshot(key string, body io.Reader, token, password string) {
+	snap := decodeSnapshot(body, token, password)
+	if snap == nil {
+		return
+	}
+	s.leases.Lock()
+	defer s.leases.Unlock()
+	l := s.active[key]
+	if l == nil || !s.now().Before(l.Until) {
+		return
+	}
+	if mergeBinding(l, snap) {
+		if err := s.persist(l); err != nil {
+			slog.Error("board binding persist failed", "err", Safe(err))
+		}
+	}
 }

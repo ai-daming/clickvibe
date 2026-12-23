@@ -2,9 +2,12 @@ package server
 
 // One bounded merge-lane step: dispatching the head candidate's mechanical
 // re-verification, and accepting its result back into the normal publish,
-// CI, approval and merge chain. Both run under the project lock and never
-// under the server-wide state: lanes of different projects never block each
-// other's claims, heartbeats or deliveries.
+// CI, approval and merge chain. Both run under the head issue's keyed
+// write authority — the dispatch takes it nonblockingly in queueTurn, the
+// Finish path holds it with the project merge guard — and never under the
+// server-wide state: lanes of different projects never block each other's
+// claims, heartbeats or deliveries, and a busy head yields its lane turn
+// instead of blocking any other work.
 //
 // The acceptance side proves the synthesis itself: the result must echo the
 // recorded review untouched, the synthesized commit must have exactly the
@@ -28,36 +31,66 @@ import (
 // queueTurn advances one project's lane by at most one bounded step: it
 // dispatches the head candidate's mechanical re-verification when the lane
 // is free, reclaims a dead verify lease, or reconciles a published head.
-// Caller holds the project lock.
-func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly bool) (p.Job, error) {
+// Self-locking: the lane is snapshotted outside any lock, the head's issue
+// authority is taken nonblockingly, and the head position is re-read under
+// that authority before any recheck or dispatch. A busy head — a Finish, a
+// delivery or another writer holding the issue — is never bypassed: the
+// lane's order forbids a later candidate from moving ahead of it, so the
+// whole turn yields and the next poll retries. The turn holds exactly one
+// issue's lock and never waits for another issue's; the network reads of
+// the recheck run under the head's issue authority alone. The caller holds
+// no lock.
+func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expiredOnly bool) (p.Job, error) {
 	lane, err := s.laneScan(ctx, pr)
 	if err != nil || len(lane) == 0 {
 		return p.Job{}, err
+	}
+	headID := lane[0].id
+	unlock, ok := s.tryLockIssue(ctx, pr.Name, headID)
+	if !ok {
+		return p.Job{}, nil
+	}
+	defer unlock()
+	// The snapshot predates the authority: the head may have cleared,
+	// resolved or been overtaken by nothing — new positions only ever get
+	// larger sequences — so re-read the lane and resume only when the
+	// locked issue still heads it.
+	lane, err = s.laneScan(ctx, pr)
+	if err != nil {
+		return p.Job{}, err
+	}
+	if len(lane) == 0 || lane[0].id != headID {
+		return p.Job{}, nil
 	}
 	head := lane[0]
 	if head.d.Delivery != nil {
 		// Mixed claims leave this to claimProject so it can exclude the
 		// resolved issue from selection and receipt recovery in that pass.
-		if queueOnly {
+		if queueOnly && !expiredOnly {
 			_, err := s.resolveHead(ctx, pr, head)
 			return p.Job{}, err
 		}
 		return p.Job{}, nil
 	}
 	d := head.d
+	expiredKey := s.expiredLeases(pr.Name)[head.id]
+	if (expiredKey != "") != expiredOnly {
+		return p.Job{}, nil
+	}
 	if waiting(&d, s.now()) {
 		// The lane's persisted backoff holds: the remote is not read again
 		// before the wait is due, and later candidates keep their order
 		// behind this position.
 		return p.Job{}, nil
 	}
-	if waitSpent(&d, s.now()) {
-		// The spent window stops the head before its due step re-drives:
-		// the pause releases the position, never a write past the window.
-		return p.Job{}, s.pauseWait(ctx, pr, p.Issue{ID: head.id}, &d, d.Wait)
+	if explicitWaitSpent(&d, s.now()) {
+		if err := s.pauseWait(ctx, pr, p.Issue{ID: head.id}, &d, d.Wait); err != nil {
+			return p.Job{}, err
+		}
+		return p.Job{}, s.dropLease(expiredKey)
 	}
 	slot := head.d.Lane
-	if slot.Stage == laneVerify {
+	if slot.Stage == laneVerify && !expiredOnly {
 		return s.queueReclaim(ctx, pr, head)
 	}
 	h := s.hosts[pr.Name]
@@ -69,6 +102,11 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly bool) (p
 		return p.Job{}, nil
 	}
 	defer s.progressOnSave(pr.Name, fresh, &d, d.revision)
+	if !admits(pr, fresh) {
+		if err := s.dropLease(expiredKey); err != nil {
+			return p.Job{}, err
+		}
+	}
 	if fresh.Closed {
 		laneClear(&d)
 		return p.Job{}, d.save(ctx, pr, head.id)
@@ -237,19 +275,30 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly bool) (p
 	if err := laneReviewBasis(&d); err != nil {
 		return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, err.Error())
 	}
+	fresh.CreatedAt = fresh.CreatedAt.UTC()
 	job := p.Job{
-		ArtifactDir: s.artifactDir(pr.Name, fresh.ID), Claim: token(),
+		Claim:   token(),
 		Project: pr, Issue: fresh, Branch: slot.Branch, Base: base, Head: tip,
 		Digest: slot.Digest, PriorPR: old,
 		Queue: &p.QueueVerify{Review: slot.Review, Base: base, CandidateBase: slot.Base},
 		Board: s.board,
 	}
+	if slot.Stage == laneVerify {
+		paused, err := s.queueCharge(ctx, pr, fresh, &d, "重验任务在 Runner 上中断，未能给出结果。", "")
+		if err != nil || paused {
+			if paused && err == nil {
+				err = s.dropLease(expiredKey)
+			}
+			return p.Job{}, err
+		}
+	}
+	previous := *slot
 	d.Lane.Stage, d.Lane.Claim = laneVerify, job.Claim
 	if err := d.save(ctx, pr, head.id); err != nil {
 		return p.Job{}, err
 	}
 	if err := s.admitClaim(ctx, job); err != nil {
-		d.Lane.Stage, d.Lane.Claim = laneWait, ""
+		*d.Lane = previous
 		return p.Job{}, errors.Join(err, d.save(context.WithoutCancel(ctx), pr, head.id))
 	}
 	return job, nil
@@ -324,6 +373,7 @@ func laneCarriesFormalBasis(rounds []p.Review) bool {
 // result. Each interruption counts as a failure. Below the limit the
 // candidate can safely wait for a fresh dispatch because the Runner
 // left the reviewed branch untouched.
+// Called from queueTurn with the head issue's keyed lock held.
 func (s *Server) queueReclaim(ctx context.Context, pr p.Project, head laneRef) (p.Job, error) {
 	s.leases.Lock()
 	l := s.active[head.d.Lane.Claim]
@@ -357,7 +407,7 @@ func (s *Server) queueReclaim(ctx context.Context, pr p.Project, head laneRef) (
 // wait after a typed transient read failure: the slot is reverted so the
 // due pass re-dispatches the synthesis, and the persisted backoff gates
 // it. A lost read leaves the failure streak unchanged.
-// Caller holds the project lock.
+// Caller holds the issue's keyed lock.
 func (s *Server) queueWait(ctx context.Context, pr p.Project, i p.Issue, d *decision, cause error) error {
 	if slot := d.Lane; slot != nil {
 		slot.Stage, slot.Claim = laneWait, ""
@@ -369,8 +419,13 @@ func (s *Server) queueWait(ctx context.Context, pr p.Project, i p.Issue, d *deci
 // dispatched job; the Server validates the synthesized candidate against
 // the lane position and the current remote truth before it re-enters the
 // normal publish and merge chain. Nothing here wakes a model or reuses an
-// approval. Caller holds the project lock.
-func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error {
+// approval. Caller holds the head issue's keyed lock, so a queue dispatch
+// of the same issue cannot race the acceptance. The shared lane stays
+// safe without the merge guard here: the head identity is bound to this
+// claim, later positions only ever take larger sequences, and the
+// lane-touching calls deeper in the chain (the parking and the landing)
+// take the guard themselves.
+func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incoming *candidateTransfer, candidate p.Project) error {
 	j, err := s.current(key, true)
 	if err != nil {
 		return err
@@ -472,7 +527,7 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error 
 	// what the reviewer judged. A clean git merge that still diverges —
 	// renamed paths, line-level merges, deletions, directory conflicts —
 	// is refused here; so is any replay on a rewritten baseline.
-	parents, err := commitParents(ctx, pr, r.Head)
+	parents, err := commitParents(ctx, candidate, r.Head)
 	if err != nil {
 		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "队列重验候选不可解析，退回独立处理："+Safe(err)), s.release(key, fresh, &d))
 	}
@@ -483,7 +538,7 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error 
 	if err != nil {
 		return err
 	}
-	synthed, err := rawTreeDelta(ctx, pr, base, r.Head)
+	synthed, err := rawTreeDelta(ctx, candidate, base, r.Head)
 	if err != nil {
 		return err
 	}
@@ -557,17 +612,12 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error 
 	if err := laneReviewBasis(&d); err != nil {
 		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, err.Error()), s.release(key, fresh, &d))
 	}
-	// Every proof passed: publish the synthesized commit with one
-	// compare-and-swap from the dispatched tip.
-	if _, err := git(ctx, pr.Path, nil, "update-ref", "refs/heads/"+slot.Branch, r.Head, slot.Head); err != nil {
-		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "任务分支在重验期间被外部改动，退回独立处理："+Safe(err)), s.release(key, fresh, &d))
-	}
 	// Accept: bind the delivery to the exact synthesized head and re-enter
 	// the normal chain — publish, approval hold, merge. The recorded review
 	// stays the original round with its original binding; the derivation is
 	// documented in the queue trace, and the protected-path/manual decision
 	// is re-judged for the synthesized head. No approval is inherited.
-	needsApproval, err := protected(ctx, pr, base, r.Head)
+	needsApproval, err := protected(ctx, candidate, base, r.Head)
 	if err != nil {
 		return err
 	}
@@ -584,6 +634,14 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result) error 
 	}
 	if !pr.RequireSpec && d.Spec != "" && d.SpecDigest != slot.Digest {
 		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "备案计划已绑定其他工单版本，队列候选不得静默丢弃或重绑，退回独立处理。"), s.release(key, fresh, &d))
+	}
+	// The Server installs objects and advances the ref only once every
+	// synthesis, review, policy and plan check has passed.
+	if err := s.acceptTaskRef(ctx, key, pr, slot.Branch, r.Head, slot.Head, incoming); err != nil {
+		if errors.Is(err, ErrStale) || incoming != nil {
+			return err
+		}
+		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, "任务分支在重验期间被外部改动，退回独立处理："+Safe(err)), s.release(key, fresh, &d))
 	}
 	x := &delivery{
 		Issue:  i.ID,

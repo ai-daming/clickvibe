@@ -204,7 +204,7 @@ func (s *Server) logRowFromEvent(e p.Event, source, sourceFile, bodyKind, segmen
 	}
 	return logIndexRow{
 		Project: e.Project, Issue: e.Issue, ID: e.ID,
-		Time: e.Time, TimeNS: ns, TimeValid: valid,
+		Time: utcEventTime(e.Time), TimeNS: ns, TimeValid: valid,
 		Kind: e.Kind, Agent: e.Agent, Role: e.Role,
 		Profile: profile, Session: e.Session,
 		CallIDs: callIDs, Providers: multiValue(e.Provider),

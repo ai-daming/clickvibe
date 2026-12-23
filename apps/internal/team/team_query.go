@@ -2,12 +2,15 @@ package team
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"unicode/utf8"
@@ -89,6 +92,7 @@ func (t *team) queryTeam(id, artifact string, offset *int64) (string, error) {
 	// goroutines and the stop handler mutate under t.mu: keep it inside
 	// the critical section.
 	task, state := mem.task, memberState(mem, t.busy[id])
+	item, round := mem.item, mem.deleg
 	desc := mem.role
 	if mem.prof != nil {
 		desc += ", specialist " + mem.prof.def.ID
@@ -109,9 +113,12 @@ func (t *team) queryTeam(id, artifact string, offset *int64) (string, error) {
 	if task != "" {
 		lines = append(lines, "task: "+task)
 	}
+	if item != "" {
+		lines = append(lines, fmt.Sprintf("item: %s, round: %d", item, round))
+	}
 	if res != nil {
 		if res.summary != "" {
-			lines = append(lines, "last result: "+res.summary)
+			lines = append(lines, fmt.Sprintf("last result (item %s, round %d): %s", res.item, res.deleg, res.summary))
 		}
 		if len(res.commits) > 0 {
 			lines = append(lines, "commits: "+strings.Join(res.commits, ", "))
@@ -136,18 +143,51 @@ func (t *team) queryTeam(id, artifact string, offset *int64) (string, error) {
 }
 
 func (t *team) readArtifactPage(id, name string, offset *int64) (string, error) {
-	var at int64
-	if offset != nil {
-		at = *offset
-	}
 	f, err := openArtifact(t.dir, id, name)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
+	return artifactPage(f, name, offset)
+}
+
+// Cache only digest-verified HTTP downloads, so paging always reads the
+// same bytes and does not fetch the entire file again for every offset.
+func (t *team) readArchivedArtifactPage(ctx context.Context, name, digest string, offset *int64) (string, error) {
+	if name == "" || !protocol.ArtifactDigest(digest) || (offset != nil && *offset < 0) {
+		return "", errors.New("archived artifact needs a name, lowercase digest and non-negative offset")
+	}
+	sink, ok := t.sink.(protocol.ArtifactSink)
+	if !ok {
+		return "", errors.New("execution artifact transport unavailable")
+	}
+	path := filepath.Join(t.dir, "download-"+digest)
+	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+		if err := tempwrite.Save(path, t.dir, 0600, func(dst io.Writer) error {
+			return sink.FetchArtifact(ctx, "artifact", digest, dst)
+		}); err != nil {
+			return "", fmt.Errorf("fetch archived artifact: %s", protocol.ExecutionDiagnosticText(err.Error(), t.dir))
+		}
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", errors.New("open downloaded artifact")
+	}
+	defer f.Close()
+	return artifactPage(f, name, offset)
+}
+
+func artifactPage(f *os.File, name string, offset *int64) (string, error) {
+	var at int64
+	if offset != nil {
+		at = *offset
+	}
 	st, err := f.Stat()
 	if err != nil {
 		return "", fmt.Errorf("stat artifact: %s", protocol.Diagnostic(err.Error()))
+	}
+	if !st.Mode().IsRegular() {
+		return "", errors.New("artifact is not a regular file")
 	}
 	if at >= st.Size() {
 		return fmt.Sprintf("%s: offset %d is past end of file (%d bytes)", name, at, st.Size()), nil

@@ -31,6 +31,28 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			http.Error(w, "execution authentication required", 401)
 			return
 		}
+		key := r.Header.Get("X-ClickVibe-Claim")
+		op := strings.TrimPrefix(r.URL.Path, execPath)
+		log := w.(*requestLog)
+		log.route = execPath + op
+		if key != "" {
+			log.secrets = append([]string{key}, log.secrets...)
+			if j, err := s.current(key, false); err == nil {
+				log.job(j)
+			}
+		}
+		if op == "artifact" {
+			s.execArtifact(w, r, key)
+			return
+		}
+		switch op {
+		case p.ExecGitPath + "info/refs", p.ExecGitPath + "git-upload-pack":
+			s.execGitRead(w, r, key, op)
+			return
+		case p.ExecBundlePath:
+			s.execGitBundle(w, r, key)
+			return
+		}
 		if r.Method != "POST" {
 			http.Error(w, "POST required", 405)
 			return
@@ -49,26 +71,17 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
 		defer cancel()
-		key := r.Header.Get("X-ClickVibe-Claim")
-		op := strings.TrimPrefix(r.URL.Path, execPath)
-		log := w.(*requestLog)
-		log.route = execPath + op
-		if key != "" {
-			log.secrets = append([]string{key}, log.secrets...)
-			if j, err := s.current(key, false); err == nil {
-				log.job(j)
-			}
-		}
 		var response any = struct{}{}
 		var e error
 		switch op {
 		case p.ClaimAny, p.ClaimQueue, p.ClaimWork:
 			var j p.Job
-			j, e = s.claim(ctx, op)
+			j, e = s.claim(context.WithValue(ctx, claimRunnerKey{}, requestRunner(r, log.secrets)), op)
 			if e == nil && j.Claim == "" {
 				w.WriteHeader(204)
 				return
 			}
+			j.Project.Path = "" // The checkout belongs exclusively to the Server.
 			response = j
 			if j.Claim != "" {
 				log.job(j)
@@ -101,6 +114,8 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			if e = decode(&v); e == nil {
 				e = s.recordRound(ctx, key, v)
 			}
+		case "reviews":
+			response, e = s.reviewRounds(ctx, key)
 		case "comment":
 			var v p.Comment
 			if e = decode(&v); e == nil {
@@ -112,13 +127,20 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 		case "tick":
 			// The renewal is the whole contract and happens first: any
 			// optional snapshot body is parsed best-effort afterwards and
-			// can never fail a tick the lease already answered.
-			if _, e = s.current(key, true); e == nil {
-				s.setSnapshot(key, r.Body, secret, password)
+			// can never fail a tick the lease already answered. The Runner's
+			// synchronous registration push (?bind=1) updates only the
+			// claim's member identity binding, never the displayed snapshot.
+			if e = s.tick(ctx, key, requestRunner(r, log.secrets)); e == nil {
+				if r.URL.Query().Get("bind") == "1" {
+					s.bindSnapshot(key, r.Body, secret, password)
+				} else {
+					s.setSnapshot(key, r.Body, secret, password)
+				}
 			}
 		case "heartbeat":
 			var v p.RunnerSnapshot
 			if e = decode(&v); e == nil {
+				v.Name = p.RunnerName(v.Name, log.secrets...)
 				e = s.heartbeat(v, secret, password)
 			}
 		case "storage":
@@ -129,10 +151,22 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			if e = decode(&v); e == nil {
 				e = s.ingestStorage(v)
 			}
+		case "diagnostic":
+			var v p.ExecutionDiagnostic
+			r.Body = http.MaxBytesReader(w, r.Body, p.MaxDiagnosticBytes)
+			dec = json.NewDecoder(r.Body)
+			dec.DisallowUnknownFields()
+			if e = decode(&v); e == nil {
+				e = s.recordExecutionDiagnostic(key, r.Header.Get("X-ClickVibe-Runner-ID"), v, log.secrets...)
+			}
 		case "event":
 			var v p.Event
 			if e = decode(&v); e == nil {
-				e = s.Log(ctx, key, v)
+				if v.Kind == p.TeamDiagnosticKind {
+					e = errors.New("use the execution diagnostics endpoint")
+				} else {
+					e = s.Log(ctx, key, v)
+				}
 			}
 		case "board":
 			var v p.BoardRequest
@@ -142,7 +176,11 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 		case "result":
 			var v p.Result
 			if e = decode(&v); e == nil {
-				e = s.Finish(ctx, key, v)
+				if v.Status == "ready" {
+					e = errors.New("ready candidates must use the Git bundle endpoint")
+				} else {
+					e = s.Finish(ctx, key, v)
+				}
 			}
 		default:
 			log.route = execPath
@@ -159,6 +197,9 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			// retryable: a write whose outcome is unknown must reconcile by
 			// reading back, not by blind repetition.
 			if errors.Is(e, ErrStale) {
+				if errors.Is(e, errLeaseExpired) {
+					w.Header().Set("X-ClickVibe-Lease-Expired", "1")
+				}
 				http.Error(w, log.cause, http.StatusConflict)
 				return
 			}
@@ -200,6 +241,10 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 				}
 			}
 		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/diagnostics" {
+			s.serveRunnerDiagnostics(w, r)
+			return
+		}
 		if r.Method == http.MethodGet && r.URL.Path == "/api/logs/artifact" {
 			s.downloadArtifact(w, r)
 			return
@@ -222,6 +267,10 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/api/storage" {
 			s.serveStorage(w, r)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/usage" {
+			s.serveUsage(w, r)
 			return
 		}
 		if r.URL.Path == "/api/tier" {
@@ -257,3 +306,16 @@ func (s *Server) downloadArtifact(w http.ResponseWriter, r *http.Request) {
 // JSON POST /api/logs/artifact/pin behind this BasicAuth — the legacy
 // console keep route and its handler are removed, so no console POST can
 // bypass the connector's same-site guard.
+
+func requestRunner(r *http.Request, secrets []string) runnerIdentity {
+	id := r.Header.Get("X-ClickVibe-Runner-ID")
+	if !runnerIDPattern.MatchString(id) {
+		return runnerIdentity{}
+	}
+	for _, secret := range secrets {
+		if id == secret {
+			return runnerIdentity{}
+		}
+	}
+	return runnerIdentity{id: id, name: p.RunnerName(r.Header.Get("X-ClickVibe-Runner-Name"), secrets...)}
+}

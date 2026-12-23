@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -22,6 +23,7 @@ import (
 )
 
 type Config struct {
+	Name        string `json:"name,omitempty"`
 	Server      string `json:"server"`
 	Runtime     string `json:"runtime"`
 	Capacity    int    `json:"capacity"`
@@ -40,18 +42,31 @@ type Config struct {
 	GoCacheRetainDays int      `json:"go_build_cache_retain_days,omitempty"`
 	Models            p.Models `json:"models"`
 
-	// walkOverride, startOverride and journalEventSink are test hooks for
+	// These test hooks exercise
 	// the storage collector's I/O and session-failure paths and for the
 	// sweep's journal-recovery delivery, so the failures are exercised
-	// under root too without permission bits or a real server. All three
+	// without relying on permission bits or a real server. They
 	// are nil in production.
 	walkOverride     func(string, fs.WalkDirFunc) error
 	startOverride    func(int) (string, error)
-	journalEventSink func(dir string, ev p.Event) error
+	removeOverride   func(string) error
+	journalPublisher p.ArtifactPublisher
+	diagnostics      *Client
 }
 type RunTeam func(context.Context, p.Job, p.Models, string, p.Sink, ...team.RunOption) (p.Result, error)
 
+func (c *Config) removeFunc() func(string) error {
+	if c.removeOverride != nil {
+		return c.removeOverride
+	}
+	return os.RemoveAll
+}
+
 func (c *Config) Validate() error {
+	if strings.TrimSpace(c.Name) == "" {
+		c.Name, _ = os.Hostname()
+	}
+	c.Name = p.RunnerName(c.Name)
 	u, e := url.Parse(c.Server)
 	if e != nil || u.Host == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || u.RawQuery != "" || u.Fragment != "" {
 		return errors.New("invalid server URL")
@@ -101,13 +116,13 @@ func (c *Config) Validate() error {
 // The hidden subprocess is part of the same executable. It keeps the
 // current team's mailboxes, model pipes, checkout and log spool alive.
 // The main process may be replaced independently at any time.
-func Serve(ctx context.Context, c Config, token, configPath string, once bool, run RunTeam) error {
+func Serve(ctx context.Context, c Config, token, configPath string, once bool, run RunTeam) (retErr error) {
 	if err := c.Validate(); err != nil {
 		return err
 	}
 	// The cache path is applied per run in Execute, never to the whole
 	// process environment.
-	guard, err := Lock(filepath.Join(c.Runtime, "runner.lock"))
+	guard, err := lockTask(filepath.Join(c.Runtime, "runner.lock"))
 	if err != nil {
 		return fmt.Errorf("runner already running: %w", err)
 	}
@@ -118,13 +133,30 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 	// claim's team.log, before any goroutine shares that client.
 	logger := slog.Default()
 	client := NewClient(c.Server, token, "", c.Runtime)
-	// Every exit path stops the reporter with the runner itself.
+	client.setRunner(c)
+	faults := &runnerFaults{client: client, last: make(map[string]string)}
+	c.diagnostics = client
+	client.reportFault = faults.note
+	defer func() {
+		faults.note("runner exit", retErr)
+		attempt, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		faults.drain(attempt)
+	}()
+	// Every exit path stops the reporter with the runner itself, and
+	// waits out the goroutines Serve started beside the claim loop: a
+	// sweep or drain still running at return must not write into the
+	// runtime root afterwards — its fault record would land in a
+	// directory the caller may already be reclaiming.
+	var background sync.WaitGroup
 	beatCtx, stopBeats := context.WithCancel(ctx)
+	defer background.Wait()
 	defer stopBeats()
 	var active atomic.Int64
 	facts := newStorageFacts() // the sweep's failure facts, reported on their own route
 	beating := false
 	var retry time.Time
+	var draining atomic.Bool
 	var sweeping atomic.Bool // a stuck reclamation never overlaps itself
 	nextSweep := time.Time{} // the first loop pass sweeps a restart's leftovers
 	for ctx.Err() == nil {
@@ -135,7 +167,9 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 			// must not delay the next claim. One sweep at a time; the next
 			// tick re-reads whatever is left.
 			if sweeping.CompareAndSwap(false, true) {
+				background.Add(1)
 				go func() {
+					defer background.Done()
 					defer sweeping.Store(false)
 					// The sweep reports one structured round outcome: one
 					// failed round per failing sweep, whatever it held, the
@@ -147,7 +181,7 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 					// the consecutive count.
 					failed, lastFail, sRec := sweepRuntimeFacts(c, time.Now(), func(msg string) {
 						logger.Info("sweep", "detail", msg)
-					}, os.RemoveAll)
+					}, c.removeFunc())
 					tRec, trimFailed, trimFailMsg := trimGoBuildCacheFacts(c, time.Now(), func(msg string) {
 						logger.Info("gocache", "detail", msg)
 					})
@@ -165,6 +199,11 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 						lastFail = trimFailMsg
 					}
 					facts.endRound(failed || trimFailed, lastFail, rec)
+					var fault error
+					if failed || trimFailed {
+						fault = errors.New(lastFail)
+					}
+					faults.note("sweep", fault)
 					// The cache trim runs beside the claim loop like the
 					// claim sweep, under the lease and never blocking a
 					// claim; an active team's shared lease skips it.
@@ -172,17 +211,28 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 				}()
 			}
 		}
-		if time.Now().After(retry) {
-			drain, stop := context.WithTimeout(ctx, 5*time.Second)
-			if err := client.drain(drain); err != nil {
-				var failure *serverFailure
-				if errors.As(err, &failure) {
-					err = failure
-				}
-				logger.Warn("archive recovery", "err", err)
-			}
-			stop()
+		if time.Now().After(retry) && draining.CompareAndSwap(false, true) {
 			retry = time.Now().Add(time.Minute)
+			runDrain := func() {
+				defer draining.Store(false)
+				drain, cancel := context.WithTimeout(beatCtx, 2*time.Minute)
+				defer cancel()
+				faults.drain(drain)
+				err := client.drain(drain)
+				faults.note("drain", err)
+				if err != nil && beatCtx.Err() == nil {
+					logger.Warn("archive recovery", "err", client.localFailure(err))
+				}
+			}
+			if once {
+				runDrain()
+			} else {
+				background.Add(1)
+				go func() {
+					defer background.Done()
+					runDrain()
+				}()
+			}
 		}
 		n, e := activeCount(c.Runtime)
 		if e != nil {
@@ -195,13 +245,15 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 			beating = true
 			go storageLoop(beatCtx, client, c, facts, logger)
 			go reportLoop(beatCtx, client, p.RunnerSnapshot{
-				ID:        RunnerID(c.Runtime),
+				ID:        client.runnerID,
+				Name:      client.runnerName,
 				Capacity:  c.Capacity,
 				Version:   runnerVersion(),
 				StartedAt: time.Now().UTC(),
 			}, &active)
 		}
 		job, lock, err := client.claimSlot(ctx, c, n)
+		faults.note("claim", err)
 		if err != nil {
 			if once {
 				return err
@@ -212,7 +264,7 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 				defer lock.Close()
 				return Execute(ctx, c, token, job, run)
 			}
-			err = start(logger, configPath, job, lock)
+			err = start(logger, configPath, job, lock, func(err error) { faults.note("team process", err) })
 			lock.Close()
 			if err != nil {
 				return err
@@ -233,7 +285,7 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 	}
 	return nil
 }
-func start(logger *slog.Logger, configPath string, j p.Job, lock *os.File) error {
+func start(logger *slog.Logger, configPath string, j p.Job, lock *os.File, report func(error)) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -255,6 +307,7 @@ func start(logger *slog.Logger, configPath string, j p.Job, lock *os.File) error
 	}
 	go func() {
 		if e := cmd.Wait(); e != nil {
+			report(fmt.Errorf("session %s: %w", p.RunSession(j.Claim), e))
 			logger.Warn("team exit", "project", j.Project.Name, "issue", j.Issue.ID, "session", p.RunSession(j.Claim), "err", e)
 		}
 	}()
@@ -292,7 +345,7 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 	if e := os.Mkdir(dir, 0700); e != nil {
 		return e
 	}
-	spool, e := Lock(filepath.Join(dir, "spool.lock"))
+	spool, e := lockTask(filepath.Join(dir, "spool.lock"))
 	if e != nil {
 		return e
 	}
@@ -305,13 +358,20 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 	defer closeTeamLog.Close()
 	session := p.RunSession(j.Claim)
 	tlog = tlog.With("project", j.Project.Name, "issue", j.Issue.ID, "session", session)
-	if recordErr := recordClaimArtifactDir(dir, j.ArtifactDir); recordErr != nil {
-		tlog.Warn("artifact dir record failed", "err", sweepNote(dir, claimLabel(j.Claim), "%v", recordErr))
-	}
 	tlog.Info("team started")
 	var result p.Result
 	started := time.Now()
+	client := NewClient(c.Server, token, j.Claim, dir)
+	client.setRunner(c)
+	// The only logger swap, made before the client reaches the heartbeat
+	// goroutine or the run.
+	client.bgLog = tlog
 	defer func() {
+		defer func() {
+			attempt, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			_ = client.sendTeamDiagnostic(attempt)
+		}()
 		if err != nil {
 			// The run's error is untrusted — it may carry private chat,
 			// model prompts or an HTTP body — so the record keeps only the
@@ -322,24 +382,9 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 		}
 		tlog.Info("team finished", "status", result.Status, "duration_ms", time.Since(started).Milliseconds())
 	}()
-	client := NewClient(c.Server, token, j.Claim, dir)
-	// The only logger swap, made before the client reaches the heartbeat
-	// goroutine or the run.
-	client.bgLog = tlog
 	if e := client.tick(ctx); e != nil {
 		return e
 	}
-	// This extra lock protects the local branch even if a new runtime root
-	// is used or an expired team has not yet observed a revoked lease.
-	lockDir := filepath.Join(j.Project.Path, ".git")
-	if fi, e := os.Stat(lockDir); e != nil || !fi.IsDir() {
-		lockDir = c.Runtime
-	}
-	owner, e := Lock(filepath.Join(lockDir, filepath.Base(teamPath(c, j))+".lock"))
-	if e != nil {
-		return fmt.Errorf("live work on the same issue: %w", e)
-	}
-	defer owner.Close()
 	work, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// The managed build cache travels with the run context, so Serve never
@@ -374,10 +419,19 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 			}
 		}
 	}()
+	go client.retryPendingLogs(work)
 	if e := client.Log(work, p.Event{ID: "node.start", Role: "runner", Kind: "start", Agent: "runner", Session: session, Text: j.Project.Name + "/" + j.Issue.ID}); e != nil {
 		return e
 	}
-	result, err = run(work, j, c.Models, dir, client)
+	if j.Base != "" || j.Head != "" {
+		err = client.prepareGit(work, c.Runtime, j)
+		if err == nil {
+			j.LocalRepo = client.git.repo
+		}
+	}
+	if err == nil {
+		result, err = run(work, j, c.Models, dir, client)
+	}
 	if work.Err() != nil {
 		return work.Err()
 	}
@@ -399,7 +453,12 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 		}
 		return fmt.Errorf("archive pending: %w", e)
 	}
-	if e = client.post(work, "result", result, nil); e != nil {
+	if result.Status == "ready" {
+		e = client.submitGit(work, j, result)
+	} else {
+		e = client.post(work, "result", result, nil)
+	}
+	if e != nil {
 		return fmt.Errorf("check project after result submission: %w", e)
 	}
 	if err != nil {

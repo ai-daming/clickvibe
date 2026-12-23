@@ -126,27 +126,31 @@ echo 'I finished this turn.'
 }
 
 type memSink struct {
-	repo         string
-	readBase     func() (string, error)
-	mu           sync.Mutex
-	events       []protocol.Event
-	failOn       int                 // if >0, return error on the n-th log call
-	boardErr     bool                // if true, Board always fails
-	specErr      bool                // if true, Spec always fails
-	specs        []string            // recorded specs, in order
-	specVersions []string            // the issue digest each spec was recorded against, in order
-	proposals    []protocol.Proposal // recorded body proposals, in order
-	proposeErr   bool                // if true, Propose always fails
-	calls        int
-	comments     []protocol.Comment                                   // posted comments, in order
-	onComment    func(c protocol.Comment) error                       // optional hook when the team posts a comment
-	onBoard      func(protocol.BoardRequest) ([]protocol.Post, error) // optional hook for board reads and posts
-	onRead       func(n int)                                          // optional hook on each Comments read
-	reads        int
-	readCalls    int   // every Comments read, counted
-	readCanceled bool  // if true, Comments returns context.Canceled (simulates the channel going away after a question)
-	readErr      error // if set, Comments returns it (typed transient or plain)
-	readErrFrom  int   // if >0, readErr applies from this 1-based Comments read on; earlier reads succeed
+	artifactRoot  string
+	artifactErr   error
+	repo          string
+	readBase      func() (string, error)
+	mu            sync.Mutex
+	events        []protocol.Event
+	failOn        int                 // if >0, return error on the n-th log call
+	boardErr      bool                // if true, Board always fails
+	specErr       bool                // if true, Spec always fails
+	specs         []string            // recorded specs, in order
+	specVersions  []string            // the issue digest each spec was recorded against, in order
+	proposals     []protocol.Proposal // recorded body proposals, in order
+	proposeErr    bool                // if true, Propose always fails
+	calls         int
+	comments      []protocol.Comment                                   // posted comments, in order
+	onComment     func(c protocol.Comment) error                       // optional hook when the team posts a comment
+	onBoard       func(protocol.BoardRequest) ([]protocol.Post, error) // optional hook for board reads and posts
+	onRead        func(n int)                                          // optional hook on each Comments read
+	reads         int
+	readCalls     int               // every Comments read, counted
+	readCanceled  bool              // if true, Comments returns context.Canceled (simulates the channel going away after a question)
+	readErr       error             // if set, Comments returns it (typed transient or plain)
+	readErrFrom   int               // if >0, readErr applies from this 1-based Comments read on; earlier reads succeed
+	initialRounds []protocol.Review // claim-time history the simulated Server already holds
+	reviewRounds  []protocol.Review // formal rounds recorded while the run is live
 	// issue is served as the platform's current issue state; nil (the
 	// default) reports the state unavailable so runs without a fixture skip
 	// their version checks.
@@ -168,6 +172,26 @@ func (s *memSink) Spec(_ context.Context, digest, spec string) error {
 	s.specs = append(s.specs, spec)
 	s.specVersions = append(s.specVersions, digest)
 	return nil
+}
+
+// RecordReview persists one formal review round the way the execution API
+// does: the simulated Server's history is authoritative for readback.
+func (s *memSink) RecordReview(_ context.Context, r protocol.Review) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reviewRounds = append(s.reviewRounds, r)
+	return nil
+}
+
+// ReviewRounds serves the recorded formal review history under the live
+// claim, the authoritative fact the Team checks after an uncertain write.
+func (s *memSink) ReviewRounds(_ context.Context) ([]protocol.Review, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]protocol.Review, 0, len(s.initialRounds)+len(s.reviewRounds))
+	out = append(out, s.initialRounds...)
+	out = append(out, s.reviewRounds...)
+	return out, nil
 }
 
 // Propose records the Lead's body proposal the way the execution API
@@ -253,10 +277,11 @@ func (s *memSink) hasEvent(kind, substr string) bool {
 
 func baseJob(repo string) protocol.Job {
 	return protocol.Job{
-		Claim:   "claim-1",
-		Project: protocol.Project{Name: "p", Kind: "local", Path: repo, Base: "main", Checks: [][]string{{"sh", "-c", "exit 0"}}},
-		Issue:   protocol.Issue{ID: "I-1", Title: "add feature", Body: "do it"},
-		Board:   false,
+		LocalRepo: repo,
+		Claim:     "claim-1",
+		Project:   protocol.Project{Name: "p", Kind: "local", Path: repo, Base: "main", Checks: [][]string{{"sh", "-c", "exit 0"}}},
+		Issue:     protocol.Issue{ID: "I-1", Title: "add feature", Body: "do it"},
+		Board:     false,
 	}
 }
 

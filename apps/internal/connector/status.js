@@ -71,11 +71,37 @@
       typeof c.state === 'string' && Object.hasOwn(states, c.state) &&
       (c.at === undefined || isDate(c.at));
   }
+  // 审计保全缺口：服务端只投影已脱敏、有界的事实；字段类型必须严格合法。
+  function validAuditGap(g) {
+    if (!g || typeof g !== 'object' || Array.isArray(g)) return false;
+    if (typeof g.scope !== 'string' || typeof g.reason !== 'string') return false;
+    if (g.event_id !== undefined && typeof g.event_id !== 'string') return false;
+    if (g.preserved_at !== undefined && !isDate(g.preserved_at)) return false;
+    if (g.at !== undefined && !isDate(g.at)) return false;
+    return true;
+  }
+  function validAuditPreservation(a) {
+    if (!a || typeof a !== 'object' || Array.isArray(a)) return false;
+    if (!isCount(a.pending) || typeof a.complete !== 'boolean') return false;
+    if (a.gaps !== undefined) {
+      if (!Array.isArray(a.gaps)) return false;
+      for (var i = 0; i < a.gaps.length; i++) {
+        if (!validAuditGap(a.gaps[i])) return false;
+      }
+    }
+    if (a.truncated !== undefined && typeof a.truncated !== 'boolean') return false;
+    if (a.unpreserved !== undefined && !isCount(a.unpreserved)) return false;
+    if (a.last_unpreserved !== undefined && !validAuditGap(a.last_unpreserved)) return false;
+    if (a.diagnostic !== undefined && typeof a.diagnostic !== 'string') return false;
+    return true;
+  }
   function validStatus(d) {
     if (!d || typeof d !== 'object' || Array.isArray(d)) return false;
     if (!Array.isArray(d.runners) || !Array.isArray(d.teams) || !Array.isArray(d.projects)) return false;
     if (!d.channels || typeof d.channels !== 'object' || Array.isArray(d.channels) ||
         !isChan(d.channels.intake, INTAKE_NAMES) || !isChan(d.channels.feishu, FEISHU_NAMES)) return false;
+    // 顶层 audit_preservation 是可选扩展：旧版服务端缺字段时保持既有渲染。
+    if (d.audit_preservation !== undefined && !validAuditPreservation(d.audit_preservation)) return false;
     var i, j, r, tm, p, q;
     for (i = 0; i < d.runners.length; i++) {
       r = d.runners[i];
@@ -126,40 +152,74 @@
       cap += r.capacity;
       spare += Math.max(0, r.capacity - r.active);
     });
-    return '在线 Runner ' + online + ' 台 · 运行中 ' + run + ' / ' + cap + '（可再领 ' + spare + ' 单）';
+    return '在线 Runner ' + online + ' 台 · 失联 ' + (runners.length - online) + ' 台 · 运行中 ' +
+      run + ' / ' + cap + '（可再领 ' + spare + ' 单）';
   }
 
-  function renderRunners(runners, root) {
-    root.appendChild(el('h2', '', 'Runner 节点与容量'));
-    if (!runners.length) { root.appendChild(emptyLine('暂无在线 Runner。')); return; }
-    var grid = el('div', 'grid');
+  function renderRunners(runners, teams, root) {
+    root.appendChild(el('h2', '', 'Runner 与活跃 Team'));
+    var byRunner = new Map();
+    teams.forEach(function (tm) {
+      var id = typeof tm.runner_id === 'string' ? tm.runner_id : '';
+      if (!byRunner.has(id)) byRunner.set(id, []);
+      byRunner.get(id).push(tm);
+    });
+    if (!runners.length && !teams.length) {
+      root.appendChild(emptyLine('暂无 Runner 上报，当前没有活跃 Team。'));
+      return;
+    }
+    var grid = el('div', 'grid runner-grid');
     runners.forEach(function (r) {
       var card = el('div', 'runner' + (r.online ? '' : ' offline'));
       var head = el('div', 'r-head');
-      head.appendChild(mono(r.id));
+      var name = typeof r.name === 'string' && r.name;
+      head.appendChild(name ? el('span', 'r-name', name) : mono(r.id));
       head.appendChild(r.online ? badge('在线', 'st-online') : badge('失联', 'st-offline'));
       card.appendChild(head);
+      if (name) card.appendChild(el('div', 'runner-id', r.id));
+      kv(card, '活跃 / 容量', r.active + ' / ' + r.capacity);
       kv(card, '版本', r.version || '—');
-      kv(card, '容量', r.capacity + ' · 活跃 ' + r.active);
       if (r.online) kv(card, '剩余容量', String(Math.max(0, r.capacity - r.active)));
       kv(card, '启动时间', fmtTime(r.started_at));
       kv(card, '最近上报', fmtTime(r.last_seen));
       if (!r.online) card.appendChild(el('div', 'warnline', '超过失联阈值未上报。'));
+      renderTeams(byRunner.get(r.id) || [], card);
+      byRunner.delete(r.id);
+      grid.appendChild(card);
+    });
+    // Claim ownership is available before the first heartbeat and survives
+    // a Server restart. Keep these Teams visible in their own Runner groups.
+    byRunner.forEach(function (group, id) {
+      var card = el('div', 'runner');
+      var named = group.find(function (tm) { return typeof tm.runner_name === 'string' && tm.runner_name; });
+      var label = named ? named.runner_name : id || '未记录 Runner';
+      var head = el('div', 'r-head');
+      head.appendChild(el('span', 'r-name', label));
+      if (id) head.appendChild(badge('暂无心跳', 'st-disabled'));
+      card.appendChild(head);
+      if (named && id) card.appendChild(el('div', 'runner-id', id));
+      renderTeams(group, card);
       grid.appendChild(card);
     });
     root.appendChild(grid);
   }
 
   function renderTeams(teams, root) {
-    root.appendChild(el('h2', '', '活跃 Team'));
-    if (!teams.length) { root.appendChild(emptyLine('当前没有活跃 Team。')); return; }
-    var grid = el('div', 'grid');
+    var list = el('div', 'team-list');
+    root.appendChild(list);
+    if (!teams.length) {
+      list.appendChild(emptyLine('当前没有活跃 Team。'));
+      return;
+    }
     teams.forEach(function (tm) {
       var card = el('div', 'team');
       var head = el('div', 'r-head');
       head.appendChild(el('span', 'r-name', tm.project + ' · #' + tm.issue));
       head.appendChild(tm.started ? badge('已启动', 'st-online') : badge('未启动', 'st-disabled'));
       if (tm.waiting) head.appendChild(badge('等待答复', 'waiting'));
+      if (typeof tm.stage === 'string' && tm.stage && !(tm.waiting && tm.stage === '等待答复')) {
+        head.appendChild(badge(tm.stage, 'st-disabled'));
+      }
       card.appendChild(head);
       // 可选标题：非字符串按缺失处理，不上线。
       if (typeof tm.title === 'string' && tm.title) card.appendChild(el('div', 'r-sub', tm.title));
@@ -175,9 +235,8 @@
       } else {
         card.appendChild(el('div', 'warnline', '运行状态内容异常，已拒绝展示。'));
       }
-      grid.appendChild(card);
+      list.appendChild(card);
     });
-    root.appendChild(grid);
   }
 
   function renderProjects(projects, root) {
@@ -210,7 +269,7 @@
             var w = q.wait;
             var ci = w.kind === 'checks' && !w.fault;
             var detail = ci
-              ? '正常等待托管 CI：第 ' + w.count + ' 次复检 · 下次复检：' + fmtTime(w.next)
+              ? '等待 CI 完成：已查询 ' + w.count + ' 次 · 下次查询：' + fmtTime(w.next)
               : '外部故障自动重试（步骤：' + WAIT_KIND_NAMES[w.kind] + '）· 第 ' + w.count +
                 ' 次重试 · 下次重试：' + fmtTime(w.next);
             if (w.reason) detail += ' · 原因：' + w.reason;
@@ -238,13 +297,58 @@
     root.appendChild(channelRow('飞书', channels.feishu, FEISHU_NAMES, '最近状态时间'));
   }
 
+  function auditGapRow(g) {
+    var row = el('div', 'q-row audit-gap');
+    row.appendChild(el('span', 'q-pos', g.scope === '*' ? '未路由（*）' : g.scope));
+    if (g.event_id) row.appendChild(mono(g.event_id));
+    var at = g.preserved_at || g.at;
+    if (at) row.appendChild(el('span', 'q-drift', (g.preserved_at ? '保全时间：' : '时间：') + fmtTime(at)));
+    row.appendChild(el('span', 'q-note', '原因：' + g.reason));
+    return row;
+  }
+
+  function renderAuditPreservation(a, root) {
+    if (a === undefined) return;
+    root.appendChild(el('h2', '', '审计留证'));
+    var box = el('div', 'audit-preservation');
+    var pending = a.pending || 0;
+    var unpreserved = a.unpreserved || 0;
+    var diag = typeof a.diagnostic === 'string' ? a.diagnostic : '';
+    if (a.complete && pending === 0 && unpreserved === 0 && !diag) {
+      box.appendChild(el('div', 'emptyline', '审计留证完整：没有待补或无法保全的事实。'));
+      root.appendChild(box);
+      return;
+    }
+    if (pending > 0) {
+      box.appendChild(el('div', 'warnline',
+        '审计待补 ' + pending + ' 条：事实已保全，归档恢复后自动补齐，不重做外部动作。'));
+      var gaps = Array.isArray(a.gaps) ? a.gaps : [];
+      gaps.forEach(function (g) { box.appendChild(auditGapRow(g)); });
+      if (a.truncated) {
+        box.appendChild(el('div', 'q-note', '待补记录超过显示上限，仅列出前 ' + gaps.length + ' 条。'));
+      }
+    }
+    if (unpreserved > 0 || a.last_unpreserved) {
+      var u = a.last_unpreserved;
+      var count = unpreserved > 0 ? unpreserved : 1;
+      box.appendChild(el('div', 'warnline',
+        '审计无法保全 ' + count + ' 条：事实未落盘，进程重启后无法重建，请查看诊断。'));
+      if (u) box.appendChild(auditGapRow(u));
+    }
+    if (diag) box.appendChild(el('div', 'warnline', '审计保全状态异常：' + diag));
+    if (pending === 0 && unpreserved === 0 && !diag && !a.complete) {
+      box.appendChild(el('div', 'warnline', '审计留证状态未完整确认。'));
+    }
+    root.appendChild(box);
+  }
+
   function render(d) {
     body.textContent = '';
     body.appendChild(el('div', 'status-summary', summaryLine(d.runners)));
-    renderRunners(d.runners, body);
-    renderTeams(d.teams, body);
+    renderRunners(d.runners, d.teams, body);
     renderProjects(d.projects, body);
     renderChannels(d.channels, body);
+    renderAuditPreservation(d.audit_preservation, body);
   }
 
   /* ---- 横幅与失败处理：文案固定，绝不携带响应原文 ---- */

@@ -2,6 +2,7 @@ package team
 
 import (
 	_ "embed"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,10 +13,17 @@ import (
 )
 
 func (s *toolSession) handler() modeltools.Handler {
-	return modeltools.Handler{Definitions: s.defs, Call: s.call, Command: s.observeCommand}
+	h := modeltools.Handler{Definitions: s.defs, Call: s.call, Command: s.observeCommand, Tool: s.observeTool}
+	// The steering entry is mounted for every launch (#737): whether it is
+	// live is decided by modeltools from the actual launch argv — the real
+	// Pi process gets it, every other CLI keeps its existing transports
+	// untouched. The member's configured identity is not consulted here:
+	// failover may start a different CLI than me.argv suggests.
+	h.Steer, h.Confirm = s.steerTake, s.steerConfirm
+	return h
 }
 
-func (s *toolSession) run(argv []string, dir, input string) (operation, string, error) {
+func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (operation, string, error) {
 	if len(argv) == 0 {
 		argv = s.me.argv
 	}
@@ -30,6 +38,24 @@ func (s *toolSession) run(argv []string, dir, input string) (operation, string, 
 	}
 	defer ep.Close()
 	lockDir := filepath.Dir(s.team.dir)
+	// Capture has no switch (#705): a legacy configuration that still
+	// carries a persistence-disable flag gets it dropped from the launch
+	// argv, so the CLI always writes native sessions into the private state
+	// directory. The configured member argv is never mutated.
+	if clean, removed := sanitizeSessionlessArgs(ep.Args); len(removed) > 0 {
+		ep.Args = clean
+		argv = clean
+		s.team.mu.Lock()
+		noteRemoved := !s.me.sessionNoteDone
+		if noteRemoved {
+			s.me.sessionNoteDone = true
+		}
+		s.team.mu.Unlock()
+		if noteRemoved {
+			_ = s.team.logf(s.ctx, s.me.id, s.me.role, "note", "",
+				"legacy persistence-disable flag(s) "+strings.Join(removed, " ")+" removed from the launch argv; native session capture is mandatory")
+		}
+	}
 	if note := prepareCodexOAuth(s.ctx, ep.Args, lockDir); note != "" && s.team.sink != nil {
 		_ = s.team.logf(s.ctx, s.me.id, s.me.role, "note", "", note)
 	}
@@ -41,21 +67,27 @@ func (s *toolSession) run(argv []string, dir, input string) (operation, string, 
 	args, streamClaude := claudeStreamArgv(args)
 	var extractor *claudeStreamExtractor
 	var stdoutW io.Writer
+	var dpx *claudeDuplex
 	if streamClaude {
 		extractor = newClaudeStreamExtractor()
 		stdoutW = extractor
+		if claudeDuplexArgv(argv) {
+			args = claudeDuplexInputArgv(args)
+			dpx = newClaudeDuplex(s, input, extractor)
+		}
 	}
 	// One span per actual CLI launch: the raw streams are captured before
 	// any parsing (the extractor still sees its bytes), and the native
 	// session files are spooled before the private CLI directory below is
 	// removed. Without an attached journal the span stays nil and the run
 	// behaves exactly as before.
-	span := s.team.startLaunch(s.me, argv, s.attempt, input, state)
+	span := s.team.startLaunch(s.me, argv, s.attempt, input, state, sw)
 	s.launch = span
-	if span != nil && span.capture != nil && streamClaude {
+	if span != nil && span.capture != nil && streamClaude && dpx == nil {
 		// The extractor still sees its bytes; the capture taps them first.
 		stdoutW = &tappedLaunchWriter{w: extractor, cap: span.capture, stream: "stdout"}
 	}
+	keepState := false
 	if state != "" {
 		defer func() {
 			if note := syncBackCodexOAuth(ep.Args, state, lockDir); note != "" && s.team.sink != nil {
@@ -64,25 +96,67 @@ func (s *toolSession) run(argv []string, dir, input string) (operation, string, 
 			// Harvest runs before any removal, so cleanup can never beat
 			// the native-session spool; removal happens only when the
 			// spool confirmed the handoff of what it could preserve.
-			if s.team.harvestLaunch(span, state) {
+			if s.team.harvestLaunch(span, state) && !keepState {
 				os.RemoveAll(state)
 			}
 		}()
 		env = append(env, key+"="+state)
 	}
-	stdout, err := runIsolatedModelWithStdout(s.ctx, args, argv, dir, input, env, ep.Env, stdoutW, spanCapture(span), func(pid int) {
+	started := func(pid int) {
 		// Record the process group for crash recovery and let the member
 		// watchdog observe process-tree activity during silent built-in
 		// tool execution (e.g. long builds/tests or non-streaming CLIs).
 		s.prog.setPGID(pid)
 		s.team.recordSession(pid)
-	}, func() {
-		// Streaming stdout/stderr is progress: the member watchdog observes
-		// the process itself, not only its tool calls, so a chatty CLI that
-		// is still working is never killed.
-		s.prog.touch()
-	})
-	if extractor != nil {
+	}
+	received := func() {
+		// The transport receipt lands only when the CLI actually started:
+		// messages claimed into the session's input are received-logged here,
+		// never before a launch that may still fail (#735).
+		initial := s.initial
+		for _, v := range initial {
+			if v.From != "system" {
+				_ = s.team.logf(s.ctx, s.me.id, s.me.role, "received", v.From, v.Text)
+			}
+		}
+		s.emitReceivedEvidence(initial)
+	}
+	notify := func(pid int) {
+		started(pid)
+		received()
+	}
+	stdout, err := func() (string, error) {
+		if dpx != nil {
+			_, err := runIsolatedModelDuplex(s.ctx, args, argv, dir, env, ep.Env, extractor, spanCapture(span), notify, dpx.send)
+			return "", dpx.complete(argv, err)
+		}
+		if launch, ok := mapCodexAppArgs(args); ok {
+			out, err := s.runCodexApp(launch, argv, dir, input, env, ep.Env, stdoutW, spanCapture(span), started)
+			if !errors.Is(err, errCodexAppProtocol) {
+				if err == nil {
+					received()
+				}
+				return out, err
+			}
+			// Only a protocol failure confirmed before any turn was started
+			// falls back to exec; an already-started turn is never re-run.
+			keepState = !s.team.harvestLaunch(span, state)
+			cause := oneLine(redactSecrets(strings.ReplaceAll(err.Error(), ep.URL, "[tool endpoint]")))
+			s.team.finishLaunch(span, LaunchFailover, cause, out, false)
+			if s.team.sink != nil {
+				_ = s.team.logf(s.ctx, s.me.id, s.me.role, "note", "", "Codex App Server unavailable before turn/start, using exec: "+cause)
+			}
+			span = s.team.startLaunch(s.me, argv, s.attempt, input, state, sw)
+			s.launch = span
+		}
+		return runIsolatedModelWithStdout(s.ctx, args, argv, dir, input, env, ep.Env, stdoutW, spanCapture(span), notify, func() {
+			// Streaming stdout/stderr is progress: the member watchdog observes
+			// the process itself, not only its tool calls, so a chatty CLI that
+			// is still working is never killed.
+			s.prog.touch()
+		})
+	}()
+	if extractor != nil && (dpx == nil || err == nil) {
 		stdout = extractor.Text()
 	}
 	s.mu.Lock()

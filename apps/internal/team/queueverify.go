@@ -4,8 +4,8 @@ package team
 // QueueVerify turns this execution into a no-model Runner job: integrate the
 // exact carried candidate onto the dispatch baseline inside a private clone,
 // prove the synthesis carries nothing beyond the reviewed patch, re-run
-// every configured project check on the synthesized commit, and import the
-// commit into the project repository as objects.
+// every configured project check on the synthesized commit, and keep its
+// objects in the claim-local repository for delivery.
 //
 // Invariants:
 //   - No model runs and no approval is implied; the Server keeps gating the
@@ -14,8 +14,8 @@ package team
 //     Base onto the synthesized commit would forge the reviewer's judgment;
 //     the Server binds the synthesis through its own provenance proof.
 //   - The private clone never updates source refs. The synthesized commit
-//     reaches the project repository only as imported objects, and the task
-//     branch is moved by the Server alone — one compare-and-swap from the
+//     travels to the Server in a bundle. The project branch is moved by
+//     the Server alone — one compare-and-swap from the
 //     expected tip after the evidence is verified. An interrupted, stale or
 //     diverging job therefore leaves the reviewed candidate in place.
 //   - Every configured check runs on the exact synthesized commit and the
@@ -40,8 +40,7 @@ import (
 )
 
 // QueueVerify executes one merge-queue re-verification job. dir is the
-// claim's private runtime directory; nothing outside it and the project
-// repository is written, and no ref inside the project repository moves.
+// claim's private runtime directory, including its local repository.
 func QueueVerify(ctx context.Context, job protocol.Job, models protocol.Models, dir string, sink protocol.Sink) (protocol.Result, error) {
 	if sink == nil {
 		return protocol.Result{}, fmt.Errorf("queue verify: nil sink")
@@ -64,14 +63,14 @@ func QueueVerify(ctx context.Context, job protocol.Job, models protocol.Models, 
 	if branch == "" || !strings.HasPrefix(branch, "clickvibe/") || branch == job.Project.Base || slices.Contains(job.Project.ProtectedBranches, branch) {
 		return protocol.Result{}, fmt.Errorf("queue verify: refusing branch %q", branch)
 	}
-	if _, err := os.Stat(filepath.Join(job.Project.Path, ".git")); err != nil {
-		return protocol.Result{}, fmt.Errorf("queue verify: project %s: %v", job.Project.Path, err)
-	}
 	t := &team{
-		job: job, models: models, dir: dir, sink: sink, repo: job.Project.Path,
+		job: job, models: models, dir: dir, sink: sink, repo: job.LocalRepo,
 		session: protocol.RunSession(job.Claim), base: job.Base, branch: branch,
 		cachePath: gocache.FromContext(ctx),
 		members:   map[string]*member{}, inbox: map[string][]msg{}, busy: map[string]bool{},
+	}
+	if t.repo == "" {
+		return protocol.Result{}, errors.New("queue verify: missing Runner repository")
 	}
 	if t.session == "" {
 		t.session = hexID(8)
@@ -79,6 +78,14 @@ func QueueVerify(ctx context.Context, job protocol.Job, models protocol.Models, 
 	t.wctx, t.cancel = context.WithCancel(ctx)
 	defer t.cancel()
 	defer t.releaseCacheLease()
+
+	// The claim journal (#637, #642): queue verification attaches the same
+	// production durable journal a team run attaches, so its project-check
+	// evidence archives into the claim's shared original store under the
+	// same system initiator, and a previous crash's open spools recover
+	// here exactly as a team round's would — the per-record ledger keeps
+	// every replay idempotent, so no recovery or archive is duplicated.
+	attachLaunchJournal(t)
 
 	// Work in a private clone of the project repository: no source ref is
 	// touched, ever.
@@ -117,7 +124,7 @@ func QueueVerify(ctx context.Context, job protocol.Job, models protocol.Models, 
 	// the same check phase a team round uses, and the checkout must still be
 	// clean afterwards: a check that tampers with the tree fails the job
 	// exactly like a team round's guard.
-	if err := t.checks(ctx, wt); err != nil {
+	if err := t.checks(ctx, wt, "queue-verify"); err != nil {
 		return protocol.Result{}, err
 	}
 	if err := t.verifyCandidate(wt, synth); err != nil {
@@ -127,7 +134,7 @@ func QueueVerify(ctx context.Context, job protocol.Job, models protocol.Models, 
 		t.checksDesc = "checks: none configured"
 	}
 
-	// Import the synthesized commit into the trusted repository as objects.
+	// Keep the synthesized objects for the Runner to bundle.
 	// Publishing it to the task branch is the Server's compare-and-swap.
 	if err := importPrivateCommits(ctx, t.repo, wt, job.Base, synth); err != nil {
 		return protocol.Result{}, fmt.Errorf("queue verify: import: %v", err)

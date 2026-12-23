@@ -19,7 +19,7 @@ func journalTeam(t *testing.T) (*team, *memSink, string) {
 	sink := &memSink{}
 	dir := t.TempDir()
 	tm := &team{sink: sink, dir: dir, members: map[string]*member{"api": {id: "api", role: "worker"}}, session: "sess", inbox: map[string][]msg{}}
-	tm.job.ArtifactDir = t.TempDir()
+	sink.artifactRoot = t.TempDir()
 	return tm, sink, dir
 }
 
@@ -109,13 +109,13 @@ func TestJournalLaunchHandoffByteExact(t *testing.T) {
 	if originals != len(js.Files) {
 		t.Fatalf("original events=%d, recorded files=%d", originals, len(js.Files))
 	}
-	if len(js.Files) != 6 || len(js.Gaps) != 0 { // meta + 3 bodies + 1 native file + evidence.json
+	if len(js.Files) != 7 || len(js.Gaps) != 0 { // meta + 3 bodies + 1 native file + evidence.json + usage.json
 		t.Fatalf("summary files=%d gaps=%v", len(js.Files), js.Gaps)
 	}
 	// Every recorded file is readable back from the original store
 	// byte-exact through its digest.
 	for _, en := range js.Files {
-		got, _ := readPublishedOriginal(t, tm.job.ArtifactDir, en.Digest)
+		got, _ := readPublishedOriginal(t, sink.artifactRoot, en.Digest)
 		if int64(len(got)) != en.Size {
 			t.Fatalf("%s: read back %d bytes, recorded %d", en.Rel, len(got), en.Size)
 		}
@@ -137,7 +137,7 @@ func TestJournalLaunchHandoffByteExact(t *testing.T) {
 	if nativeDigest == "" {
 		t.Fatalf("native file %s missing from summary", native)
 	}
-	if got, _ := readPublishedOriginal(t, tm.job.ArtifactDir, nativeDigest); string(got) != string(body) {
+	if got, _ := readPublishedOriginal(t, sink.artifactRoot, nativeDigest); string(got) != string(body) {
 		t.Fatal("native transcript not byte-exact")
 	}
 }
@@ -301,7 +301,7 @@ func TestJournalStaleOpenRecoveredAsInterrupted(t *testing.T) {
 	// The native fragment travels byte-exact, exactly once.
 	nativeDigest := ""
 	for _, en := range js.Files {
-		got, _ := readPublishedOriginal(t, tm.job.ArtifactDir, en.Digest)
+		got, _ := readPublishedOriginal(t, sink.artifactRoot, en.Digest)
 		if en.Rel == nativeSpoolPrefix+"/sessions/2026/rollout-1.jsonl" {
 			nativeDigest = en.Digest
 			if string(got) != string(body) {
@@ -371,36 +371,6 @@ func TestJournalActiveWriterNotTakenOver(t *testing.T) {
 	// The interrupted summary was never re-logged by the active launch.
 	if len(summary) != 2 {
 		t.Fatalf("unexpected summaries: %d", len(summary))
-	}
-}
-
-// Without a shared artifact store the handoff is honestly impossible: the
-// spool is marked ended (the sweep may reclaim), the summary event carries
-// the facts, and nothing pretends the bytes traveled.
-func TestJournalWithoutArtifactStoreSaysSo(t *testing.T) {
-	tm, sink, dir := journalTeam(t)
-	tm.job.ArtifactDir = ""
-	j := &durableJournal{t: tm}
-	rec := LaunchRecord{
-		Ident: ident(5, 1), Role: "worker", CLI: "pi", Model: "p/m",
-		Input: "prompt", FinalText: "done", Outcome: LaunchOK,
-		StartedAt: time.Now(), EndedAt: time.Now(),
-	}
-	j.Record(rec)
-	summary, originals := journalKinds(sink)
-	if len(summary) != 1 || originals != 0 {
-		t.Fatalf("no store must mean no originals: summaries=%d originals=%d", len(summary), originals)
-	}
-	var js protocol.JournalSummary
-	json.Unmarshal([]byte(summary[0].Text), &js)
-	if len(js.Files) == 0 {
-		t.Fatal("metadata file should still be recorded locally")
-	}
-	// The spool ended: the archived marker exists and the sweep's guard
-	// no longer sees the claim as holding native evidence.
-	sp := filepath.Join(dir, protocol.JournalRoot, dirName(rec.Ident))
-	if _, err := os.Stat(filepath.Join(sp, protocol.JournalArchivedName)); err != nil {
-		t.Fatalf("ended spool must carry its marker: %v", err)
 	}
 }
 
@@ -479,7 +449,7 @@ func TestJournalHandoffRefusalKeepsSpoolForSweep(t *testing.T) {
 	if err := os.WriteFile(blocked, []byte("not a directory"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	tm.job.ArtifactDir = blocked
+	sink.artifactRoot = blocked
 	j.Record(rec)
 	sp := filepath.Join(dir, protocol.JournalRoot, dirName(rec.Ident))
 	if _, err := os.Stat(sp); err != nil {
@@ -490,10 +460,10 @@ func TestJournalHandoffRefusalKeepsSpoolForSweep(t *testing.T) {
 	}
 	// The archival capacity recovers; the resumed run hands the same spool
 	// off exactly once.
-	tm.job.ArtifactDir = t.TempDir()
+	sink.artifactRoot = t.TempDir()
 	newDurableJournal(tm)
 	summary, originals := journalKinds(sink)
-	if len(summary) != 2 || originals != 5 { // meta + input + final + native file + evidence.json
+	if len(summary) != 2 || originals != 6 { // meta + input + final + native file + evidence.json + usage.json
 		t.Fatalf("recovery after refusal: summaries=%d originals=%d", len(summary), originals)
 	}
 	if _, err := os.Stat(sp); !os.IsNotExist(err) {
@@ -506,12 +476,15 @@ func TestJournalHandoffRefusalKeepsSpoolForSweep(t *testing.T) {
 	}
 }
 
-// Production default wiring (#637): a run whose caller passed no journal
-// option gets the durable journal attached (recovery included, before any
-// launch), while WithLaunchJournal(nil) keeps the run silent on purpose.
-// Run applies this in production; the bwrap-wrapped full-run fixtures are
-// unavailable in this environment, so the wiring decision itself is tested
-// on the team struct the same way Run builds it.
+// Production default wiring (#637/#705): a run whose caller passed no
+// journal option gets the durable journal attached (recovery included,
+// before any launch). Capture has no switch and production offers no
+// replacement path: the old WithLaunchJournal option is gone, and only the
+// test-only injection point in launch_test.go can pre-attach an observing
+// journal — it cannot disable capture.
+// This unit pins the wiring decision on the team struct; the production
+// Run path is exercised by TestRunDefaultJournalPersistsLaunchFragments
+// and TestLaunchJournalProductionCaptureCodexClaudePi.
 func TestRunAttachesDurableJournalByDefault(t *testing.T) {
 	tm, _, _ := journalTeam(t)
 	attachLaunchJournal(tm)
@@ -519,8 +492,8 @@ func TestRunAttachesDurableJournalByDefault(t *testing.T) {
 		t.Fatalf("default journal is %T, want *durableJournal", tm.launch)
 	}
 	tm2, _, _ := journalTeam(t)
-	WithLaunchJournal(nil)(tm2)
-	if !tm2.launchSet || tm2.launch != nil {
-		t.Fatalf("explicit nil: launchSet=%v launch=%v, want opted-out silence", tm2.launchSet, tm2.launch)
+	withLaunchJournalForTest(nil)(tm2)
+	if _, ok := tm2.launch.(*durableJournal); !ok {
+		t.Fatalf("the test-only injection cannot disable capture: launch is %T, want *durableJournal", tm2.launch)
 	}
 }

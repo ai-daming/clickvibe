@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -70,25 +72,55 @@ func runCommandWithStdout(ctx context.Context, argv []string, dir, stdin string,
 }
 
 func runModelCommandWithStdout(ctx context.Context, argv, rawArgv []string, dir, stdin string, env []string, stdoutW io.Writer, capture *launchCapture, notify func(pid int), onOutput func()) (string, error) {
+	return runDuplex(ctx, argv, rawArgv, dir, stdin, env, stdoutW, capture, notify, onOutput, nil)
+}
+
+// runDuplex is the single command body behind every model launch. With
+// send == nil it is the one-shot path: the whole stdin string is fed at
+// Start. With send != nil the caller streams input batches from its own
+// goroutine; stdin is half-closed when send returns nil, and a send error
+// tears the process group down so nothing can hang on a full pipe.
+func runDuplex(ctx context.Context, argv, rawArgv []string, dir, stdin string, env []string, stdoutW io.Writer, capture *launchCapture, notify func(pid int), onOutput func(), send func(context.Context, io.Writer) error) (string, error) {
 	if len(argv) == 0 || argv[0] == "" {
 		return "", fmt.Errorf("empty argv")
 	}
-	cmd := newCommand(ctx, argv, dir, env)
+	dctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := newCommand(dctx, argv, dir, env)
 	var stdout bytes.Buffer
+	bounded := &boundedTail{max: textBound}
+	stdoutTail := &boundedTail{max: textBound}
+	var errW io.Writer = bounded
 	out := stdoutW
 	if out == nil {
 		out = &stdout
+	} else if send != nil {
+		// The duplex parser still consumes the full stream; the bounded
+		// tail keeps the diagnostic tail instead of an unbounded copy.
+		out = io.MultiWriter(out, stdoutTail)
 	}
-	bounded := &boundedTail{max: textBound}
-	var errW io.Writer = bounded
 	if capture != nil {
 		// The launch journal sees the raw streams before any parsing or
 		// bounding: the diagnosis stays bounded, the record keeps the
 		// source, and the bound contracts keep their bytes.
 		if stdoutW == nil {
 			out = io.MultiWriter(&stdout, capture.stdoutTap())
+		} else if send != nil {
+			// The raw stdout is recorded into the capture ahead of the
+			// parser and the bounded tail, so the journal keeps the source
+			// even when a parser misbehaves mid-stream.
+			out = &tappedLaunchWriter{w: out, cap: capture, stream: "stdout"}
 		}
 		errW = &tappedLaunchWriter{w: errW, cap: capture, stream: "stderr"}
+	}
+	// tail keeps the diagnostic output: the whole stdout on the one-shot
+	// path, and the bounded stdout tail on the duplex path where
+	// the parser (or the capture) owns the raw stream.
+	tail := func() string {
+		if stdoutW != nil && send != nil {
+			return string(stdoutTail.bytes())
+		}
+		return stdout.String()
 	}
 	if onOutput != nil {
 		out = &tappedWriter{w: out, tap: onOutput}
@@ -96,50 +128,115 @@ func runModelCommandWithStdout(ctx context.Context, argv, rawArgv []string, dir,
 	}
 	cmd.Stdout = out
 	cmd.Stderr = errW
-	cmd.Stdin = strings.NewReader(stdin)
-	err := cmd.Start()
-	if err == nil && notify != nil {
+	if send == nil {
+		cmd.Stdin = strings.NewReader(stdin)
+		err := cmd.Start()
+		if err == nil && notify != nil {
+			notify(cmd.Process.Pid)
+		}
+		if err == nil {
+			err = cmd.Wait()
+		}
+		if err != nil {
+			return stdout.String(), classifyCommandFailure(argv, rawArgv, err, bounded.bytes())
+		}
+		return stdout.String(), nil
+	}
+
+	stdinPipe, err := cmd.StdinPipe()
+	if err != nil {
+		return "", fmt.Errorf("%s: stdin pipe: %s", filepath.Base(argv[0]), redactSecrets(oneLine(err.Error())))
+	}
+	errc := make(chan error, 1)
+	err = cmd.Start()
+	if err != nil {
+		return "", fmt.Errorf("start: %w", classifyCommandFailure(argv, rawArgv, err, nil))
+	}
+	if notify != nil {
 		notify(cmd.Process.Pid)
 	}
-	if err == nil {
-		err = cmd.Wait()
+	recorder := &stdinRecorder{w: stdinPipe, cap: capture}
+	go func() {
+		serr := send(dctx, recorder)
+		if serr == nil {
+			// Half-close stdin so the child sees a clean EOF; Wait closes
+			// the pipe again after the process exits.
+			_ = stdinPipe.Close()
+		} else {
+			// A stuck or failed writer must not keep the child alive: the
+			// Cancel on the derived context kills the whole group.
+			cancel()
+		}
+		errc <- serr
+	}()
+	err = cmd.Wait()
+	cancel()
+	sendErr := <-errc
+	// A send error drives the kill that follows, so the write failure is
+	// the real cause even when Wait reports the signal; a send error that
+	// only wraps the derived context's own cancellation is not a write
+	// failure.
+	if sendErr != nil && !errors.Is(sendErr, context.Canceled) && !errors.Is(sendErr, context.DeadlineExceeded) {
+		cause := redactSecrets(oneLine(sendErr.Error()))
+		if err == nil {
+			return tail(), fmt.Errorf("%s: stdin write: %s", filepath.Base(argv[0]), cause)
+		}
+		return tail(), fmt.Errorf("stdin write: %s: %w", cause, classifyCommandFailure(argv, rawArgv, err, bounded.bytes()))
 	}
 	if err != nil {
-		if ee, ok := err.(*exec.ExitError); ok {
-			ee.Stderr = bounded.bytes()
-		}
-		// The classification reads the command's real cause before any
-		// bounding, and the kept cause carries the tail of it: oneLine
-		// flattens the line, and a rate-limit wording usually sits at the
-		// very end of a long failure log — a head truncation would keep
-		// exactly the padding and lose the fragment that decides.
-		causeSource := err.Error()
-		if len(bounded.bytes()) > 0 {
-			causeSource += "\n" + string(bounded.bytes())
-		}
-		var e error
-		if authNote := codexAuthFailureNote(rawArgv, causeSource); authNote != "" {
-			e = fmt.Errorf("%s: %s", filepath.Base(argv[0]), authNote)
-		} else {
-			e = fmt.Errorf("%s: %s", filepath.Base(argv[0]), redactSecrets(tailLine(causeSource)))
-		}
-		if len(rawArgv) > 0 {
-			mf := protocol.ClassifyModelFailure(rawArgv, causeSource, time.Now())
-			if mf.Kind != protocol.ModelFailureNone && mf.Kind != protocol.ModelFailurePermanent {
-				return stdout.String(), &modelCommandError{err: e, failure: mf}
-			}
-			return stdout.String(), e
-		}
-		// One judgment over the combined real cause, never per-fragment
-		// or-merging: a refusal in either side outranks a retryable
-		// fragment in the other. Only the stderr the tool itself printed
-		// may claim a rate limit or an outage, never any downstream text.
-		if protocol.TransientWording(causeSource) {
-			return stdout.String(), &transientCommand{err: e}
-		}
-		return stdout.String(), e
+		return tail(), classifyCommandFailure(argv, rawArgv, err, bounded.bytes())
 	}
-	return stdout.String(), nil
+	return tail(), nil
+}
+
+// classifyCommandFailure keeps the single judgment the one-shot path
+// always made: the command's real cause decides, the kept message carries
+// the stderr tail, and transient wording maps to a retryable failure.
+func classifyCommandFailure(argv, rawArgv []string, err error, stderrTail []byte) error {
+	if ee, ok := err.(*exec.ExitError); ok {
+		ee.Stderr = stderrTail
+	}
+	causeSource := err.Error()
+	if len(stderrTail) > 0 {
+		causeSource += "\n" + string(stderrTail)
+	}
+	var e error
+	if authNote := codexAuthFailureNote(rawArgv, causeSource); authNote != "" {
+		e = fmt.Errorf("%s: %s", filepath.Base(argv[0]), authNote)
+	} else {
+		e = fmt.Errorf("%s: %s", filepath.Base(argv[0]), redactSecrets(tailLine(causeSource)))
+	}
+	if len(rawArgv) > 0 {
+		mf := protocol.ClassifyModelFailure(rawArgv, causeSource, time.Now())
+		if mf.Kind != protocol.ModelFailureNone && mf.Kind != protocol.ModelFailurePermanent {
+			return &modelCommandError{err: e, failure: mf}
+		}
+		return e
+	}
+	if protocol.TransientWording(causeSource) {
+		return &transientCommand{err: e}
+	}
+	return e
+}
+
+// stdinRecorder serializes concurrent writes into the child's stdin pipe
+// and records the bytes that actually made it into the pipe — including
+// partial writes — in the launch capture's stdin stream, so the raw
+// inbound stream is attributable without mixing into the prompt input.
+type stdinRecorder struct {
+	w   io.Writer
+	cap *launchCapture
+	mu  sync.Mutex
+}
+
+func (r *stdinRecorder) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n, err := r.w.Write(p)
+	if n > 0 && r.cap != nil {
+		r.cap.write("stdin", p[:n])
+	}
+	return n, err
 }
 
 // tappedWriter forwards every write and taps the activity callback, so a
@@ -206,7 +303,9 @@ var secretPattern = regexp.MustCompile(`(?i)\b(bearer|token|password|passwd|secr
 
 // redactSecrets replaces credential-shaped strings and the values of CV_* and
 // CLICKVIBE_* environment variables with [redacted], so a leaked credential
-// never survives in a bounded, one-line failure cause.
+// never survives in a bounded, one-line failure cause. Every configured
+// credential value is an exact secret by variable name alone: a genuine
+// credential may be any literal, including true/false/null.
 func redactSecrets(s string) string {
 	s = secretPattern.ReplaceAllString(s, "$1 [redacted]")
 	for _, kv := range os.Environ() {
@@ -215,7 +314,10 @@ func redactSecrets(s string) string {
 			continue
 		}
 		k, v := kv[:i], kv[i+1:]
-		if (strings.HasPrefix(k, "CV_") || strings.HasPrefix(k, "CLICKVIBE_")) && v != "" {
+		if v == "" {
+			continue
+		}
+		if strings.HasPrefix(k, "CV_") || strings.HasPrefix(k, "CLICKVIBE_") {
 			s = strings.ReplaceAll(s, v, "[redacted]")
 		}
 	}
@@ -382,13 +484,35 @@ func (t *team) logf(ctx context.Context, agent, role, kind, to, text string) err
 	return t.logEvent(ctx, protocol.Event{Agent: agent, Role: role, Kind: kind, To: to, Text: text})
 }
 
+// outboundEvent applies the shared archive-boundary credential rules to one
+// team event's text — the claim path and its realpath, the standalone claim
+// key and configured credential environment values, each also in JSON-escaped
+// form — so every event outlet shares one boundary instead of each producer
+// remembering it. The raw model materials (#637 model_in/model_out) and the
+// digest-bound original references are kept byte-exact by design: the model
+// works inside the claim directory, and an original event names only its
+// stored digest. Structured journal summaries go directly from
+// journalCore.outbound to logOutboundEvent after field-level scrubbing.
+func (t *team) outboundEvent(ev protocol.Event) protocol.Event {
+	switch ev.Kind {
+	case "model_in", "model_out", protocol.OriginalKind:
+		return ev
+	}
+	ev.Text = t.archiveScrubText(ev.Text)
+	return ev
+}
+
 // logEvent stamps one team event with the run's identity facts — the
 // non-secret session marker and the per-run sequence — and writes it. A
 // caller may pre-allocate the ID (an artifact publish binds its pending
 // flag to the ID before any IO); otherwise one is allocated here. A
 // failed write is kept in t.logErr and ends the run at its next gate,
 // exactly like every other lost log line.
-func (t *team) logEvent(ctx context.Context, ev protocol.Event) error {
+// stampEvent stamps one team event with the run's identity facts — the
+// non-secret session marker and the per-run sequence — and returns it. A
+// caller may pre-allocate the ID (an artifact publish binds its pending
+// flag to the ID before any IO); otherwise one is allocated here.
+func (t *team) stampEvent(ev protocol.Event) protocol.Event {
 	if ev.ID == "" {
 		ev.ID = t.newEventID()
 	}
@@ -396,7 +520,18 @@ func (t *team) logEvent(ctx context.Context, ev protocol.Event) error {
 	ev.Time = time.Now().UTC().Format(time.RFC3339Nano)
 	ev.Session = t.session
 	t.mu.Unlock()
-	err := t.sink.Log(ctx, ev)
+	return ev
+}
+
+// logEvent applies the shared outbound boundary, then stamps and writes.
+func (t *team) logEvent(ctx context.Context, ev protocol.Event) error {
+	return t.logOutboundEvent(ctx, t.outboundEvent(ev))
+}
+
+// logOutboundEvent stamps and writes an already scrubbed event. A second
+// text pass over serialized summaries would alter unrelated digest bytes.
+func (t *team) logOutboundEvent(ctx context.Context, ev protocol.Event) error {
+	err := t.sink.Log(ctx, t.stampEvent(ev))
 	if err != nil {
 		t.mu.Lock()
 		if t.logErr == nil {
@@ -414,7 +549,7 @@ func (t *team) logEvent(ctx context.Context, ev protocol.Event) error {
 // in-place transient retry notes, where a diagnostic outage must not kill
 // a Team the retry just saved.
 func (t *team) logBestEffort(ctx context.Context, agent, role, kind, to, text string) {
-	ev := protocol.Event{ID: t.newEventID(), Agent: agent, Role: role, Kind: kind, To: to, Text: text}
+	ev := t.outboundEvent(protocol.Event{ID: t.newEventID(), Agent: agent, Role: role, Kind: kind, To: to, Text: text})
 	t.mu.Lock()
 	ev.Time = time.Now().UTC().Format(time.RFC3339Nano)
 	ev.Session = t.session
@@ -436,12 +571,16 @@ func (t *team) newEventID() string {
 // current delegation round, so a re-assigned member's results, failures,
 // command progress and artifacts stay attributable to the exact delegation
 // that produced them without relying on event order or log wording.
-func (t *team) logMemberEvent(ctx context.Context, m *member, ev protocol.Event) error {
+func (t *team) memberEvent(m *member, ev protocol.Event) protocol.Event {
 	ev.Agent, ev.Role = m.id, m.role
 	t.mu.Lock()
 	ev.Delegation = m.deleg
 	t.mu.Unlock()
-	return t.logEvent(ctx, ev)
+	return ev
+}
+
+func (t *team) logMemberEvent(ctx context.Context, m *member, ev protocol.Event) error {
+	return t.logEvent(ctx, t.memberEvent(m, ev))
 }
 
 func (t *team) firstLogErr() error {
@@ -468,7 +607,7 @@ func (t *team) logModel(ctx context.Context, agent, role, kind, text string) err
 		return t.logf(ctx, agent, role, kind, "", text)
 	}
 	if len(text) > modelOriginalLimit {
-		return t.logModelOriginal(ctx, agent, role, kind, text)
+		return t.logModelOriginal(ctx, agent, role, text)
 	}
 	parts := (len(text) + modelLogChunk - 1) / modelLogChunk
 	for i := 0; i < parts; i++ {
@@ -492,61 +631,28 @@ func (t *team) failf(ctx context.Context, agent, format string, args ...any) err
 	return fmt.Errorf("team %s phase: %s", agent, cause)
 }
 
-// logModelOriginal streams one beyond-the-limit model body into the
-// issue's original store and logs it as a single original event. The
-// event ID is pre-allocated before any IO so the publish's pending flag
-// and the event carry the same identity, exactly like an artifact
-// publish. A digest this team already logged is not logged twice: the
-// original store skips the rewrite and the standing event covers it.
-func (t *team) logModelOriginal(ctx context.Context, agent, role, kind, text string) error {
-	dir := t.job.ArtifactDir
-	if dir == "" {
-		// No shared artifact store: the part-event split stays the
-		// only honest transport, never a fake original.
-		return t.logModelParts(ctx, agent, role, kind, text)
-	}
-	evID := t.newEventID()
-	t.mu.Lock()
-	m := t.members[agent]
-	session := t.session
-	t.mu.Unlock()
-	manifest, err := storeOriginal(dir, session, evID, strings.NewReader(text))
-	if err != nil {
-		return err
-	}
-	t.mu.Lock()
-	if t.originals == nil {
-		t.originals = map[string]string{}
-	}
-	logged := t.originals[manifest.Digest]
-	if logged == "" {
-		t.originals[manifest.Digest] = evID
-	}
-	t.mu.Unlock()
-	if logged != "" {
+// logModelOriginal keeps one byte-exact original per digest in this run.
+func (t *team) logModelOriginal(ctx context.Context, agent, role, text string) error {
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(text)))
+	t.originalMu.Lock()
+	defer t.originalMu.Unlock()
+	if t.originals[digest] {
 		return nil
 	}
-	ev := protocol.Event{Kind: protocol.OriginalKind, ID: evID, To: manifest.Digest, Text: protocol.OriginalRel(manifest.Digest)}
+	t.mu.Lock()
+	m := t.members[agent]
+	t.mu.Unlock()
+	ev := protocol.Event{Kind: protocol.OriginalKind, Agent: agent, Role: role}
 	if m != nil {
-		return t.logMemberEvent(ctx, m, ev)
+		ev = t.memberEvent(m, ev)
 	}
-	return t.logEvent(ctx, ev)
-}
-
-// logModelParts is the bounded part-event split for text that must
-// travel inside events and cannot use the original store.
-func (t *team) logModelParts(ctx context.Context, agent, role, kind, text string) error {
-	parts := (len(text) + modelLogChunk - 1) / modelLogChunk
-	for i := 0; i < parts; i++ {
-		end := (i + 1) * modelLogChunk
-		if end > len(text) {
-			end = len(text)
-		}
-		to := fmt.Sprintf("part %d/%d", i+1, parts)
-		if err := t.logf(ctx, agent, role, kind, to, text[i*modelLogChunk:end]); err != nil {
-			return err
-		}
+	if _, err := t.publishArtifact(ctx, ev, strings.NewReader(text), ""); err != nil {
+		return err
 	}
+	if t.originals == nil {
+		t.originals = make(map[string]bool)
+	}
+	t.originals[digest] = true
 	return nil
 }
 
@@ -576,8 +682,11 @@ func (t *team) rememberCurrent(m *member, gen int, line string) {
 	}
 }
 
-// note queues a system note for the member's next model turn.
+// note queues a system note for the member's next model turn. The note is
+// an outbound text to both the event sink and the member's inbox, so it
+// passes the shared archive boundary before either.
 func (t *team) note(id, text string) {
+	text = t.archiveScrubText(text)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	t.logf(ctx, "system", "system", "note", id, oneLine(text))
@@ -589,7 +698,21 @@ func (t *team) note(id, text string) {
 func (t *team) drain(id string) []msg {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return t.drainLocked(id)
+}
+
+// A discussion cannot take a formal assignment or a Lead's follow-up
+// to a peer discussion. Leave that suffix in order for the slot owner.
+func (t *team) drainLocked(id string) []msg {
 	in := t.inbox[id]
+	if m := t.members[id]; m != nil && m.discussionFrom != "" {
+		for i, v := range in {
+			if v.item != "" || v.From == "lead" && m.discussionFrom != "lead" {
+				t.inbox[id] = in[i:]
+				return in[:i:i]
+			}
+		}
+	}
 	t.inbox[id] = nil
 	return in
 }
@@ -764,7 +887,8 @@ func checkCommand(argv []string) string {
 	return oneLine(redactSecrets(strings.Join(argv, " ")))
 }
 
-func (t *team) checks(ctx context.Context, wt string) error {
+func (t *team) checks(ctx context.Context, wt, phase string) error {
+	journal := t.evidenceJournalOf()
 	var passed []string
 	for i, argv := range t.job.Project.Checks {
 		desc := fmt.Sprintf("check %d (%s)", i, checkCommand(argv))
@@ -774,7 +898,15 @@ func (t *team) checks(ctx context.Context, wt string) error {
 			timeout = time.Duration(t.models.TimeoutSeconds) * time.Second
 		}
 		cctx, cancel := context.WithTimeout(ctx, timeout)
-		output, err := t.runCheck(cctx, argv, wt)
+		// The formal check entry (#642): one attributable evidence record per
+		// configured check, real phase and pinned baseline. Checks run with no
+		// member binding — Worker IDs cannot contain '@', and no reviewer or
+		// Lead identity is inferred here. Capture is fail-open: without an
+		// attached journal (nil in direct calls and tests) the run is exactly
+		// the old path and production offers no switch to disable capture.
+		ident := EvidenceIdent{Kind: EvidenceCheck, Session: t.session, Member: "@checks",
+			Role: "system", Deleg: 0, Seq: t.nextCheckEvidenceSeq("@checks"), Inst: t.evidenceInstance()}
+		output, err := t.runCheckEvidence(cctx, argv, wt, journal, ident, checkEvidenceRun{Index: i, Phase: phase, Baseline: t.base})
 		if cctx.Err() != nil {
 			err = cctx.Err()
 		}
@@ -878,6 +1010,13 @@ func (t *team) publish(ctx context.Context, base, cand string, rec protocol.Revi
 // Native observations describe the checkout at command start. A subsequent
 // commit cannot retroactively establish which files the command exercised.
 func (s *toolSession) observeCommand(command, stage, output string) bool {
+	return s.observeCommandSnap(command, stage, output, nil)
+}
+
+// observeCommandSnap is observeCommand with an already-taken checkout
+// snapshot: the native tool path needs the same snapshot for its evidence
+// record, so it is taken once and shared instead of running git twice.
+func (s *toolSession) observeCommandSnap(command, stage, output string, snap *nativeCheckoutSnapshot) bool {
 	m, t := s.me, s.team
 	switch stage {
 	case "started", "completed", "failed":
@@ -893,24 +1032,28 @@ func (s *toolSession) observeCommand(command, stage, output string) bool {
 		// The tick snapshot names this command by its recognized head, for
 		// native commands and cv_exec alike; arguments never travel.
 		s.setActivity(protocol.CommandActivity(command))
-		head, err := privateGit(s.ctx, m.wt, "", "rev-parse", "HEAD")
-		head = strings.TrimSpace(head)
-		if err != nil || head == "" {
+		if snap == nil {
+			taken := nativeCheckoutObservation(s.ctx, m.wt)
+			snap = &taken
+		}
+		head := snap.Head
+		if head == "" {
 			head = "unknown"
 		}
-		status, err := privateGit(s.ctx, m.wt, "", "status", "--porcelain")
-		if err != nil {
+		if snap.StatusErr != "" {
 			head += " (status unknown)"
-		} else if status != "" {
+		} else if snap.Status != "" {
 			head += " (dirty)"
 		}
-		line = fmt.Sprintf("started in %s at %s: %s", m.wt, head, command)
+		// The execution directory is recorded claim-relative so the
+		// credential-bearing claim path never travels outbound.
+		line = fmt.Sprintf("started in %s at %s: %s", t.nativeToolWorktreeLabel(m.wt), head, command)
 	case "completed", "failed":
 		line = fmt.Sprintf("%s %s — %s", stage, command, output)
 	default:
 		return false
 	}
-	line = oneLine(redactSecrets(line))
+	line = oneLine(redactSecrets(t.nativeToolScrubClaimPath(line)))
 	t.mu.Lock()
 	m.progress = append(m.progress, line)
 	if len(m.progress) > 6 {

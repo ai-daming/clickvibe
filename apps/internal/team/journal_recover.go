@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,8 +18,8 @@ import (
 
 // journalCore is the journal's handoff-and-recovery engine, shared by the
 // team run and the Runner's sweep. It carries only the facts the recovery
-// needs — the claim directory the spools live in, the shared artifact
-// store to hand off to, the event sink that delivers journal and original
+// needs — the claim directory, the original upload spool,
+// the event sink that delivers journal and original
 // events, and the note channel — so the run's own recovery and the
 // sweep's recovery of a dead claim drive byte-identical logic: settle
 // closes out complete records, salvage archives an interrupted launch's
@@ -26,21 +27,29 @@ import (
 // idempotent. The claim directory's path never travels outbound.
 type journalCore struct {
 	claimDir string // the claim directory the spools live in; its path is local only
-	adir     string // the shared issue artifact store; "" means none exists
+	publish  protocol.ArtifactPublisher
 	session  string // the claim's non-secret session marker; original events carry it
 	sink     func(context.Context, protocol.Event) error
 	note     func(member, text string)
+	// scrub applies the archive-boundary credential rules — the claim path
+	// and key with their realpath, configured credential environment values,
+	// each with JSON escapes — to outbound text; nil falls back to the plain
+	// claim-scoped rules of claimDir. The run's engine binds its team's
+	// scrubber, so every Cause and gap of every JournalKind summary — launch,
+	// evidence and recovery — shares one outbound boundary.
+	scrub func(string) string
 }
 
 // core exposes the engine bound to this run: the run's own log sink and
-// note channel, its claim directory and artifact store.
+// note channel, its claim directory and upload spool.
 func (j *durableJournal) core() *journalCore {
 	return &journalCore{
 		claimDir: j.t.dir,
-		adir:     j.t.job.ArtifactDir,
+		publish:  j.t.publishArtifact,
 		session:  j.t.session,
-		sink:     j.t.logEvent,
+		sink:     j.t.logOutboundEvent,
 		note:     j.t.note,
+		scrub:    j.t.archiveScrubText,
 	}
 }
 
@@ -54,10 +63,10 @@ func (j *durableJournal) core() *journalCore {
 // delivery and the Server's same-ID dedupe keeps a replay from
 // double-counting. note receives one bounded, claim-redacted line per
 // spool kept or handed off, so the round is queryable.
-func RecoverClaimSpools(ctx context.Context, claimDir, adir string, sink func(context.Context, protocol.Event) error, note func(member, text string)) {
+func RecoverClaimSpools(ctx context.Context, claimDir string, publish protocol.ArtifactPublisher, sink func(context.Context, protocol.Event) error, note func(member, text string)) {
 	recoverClaimSpools(ctx, &journalCore{
 		claimDir: claimDir,
-		adir:     adir,
+		publish:  publish,
 		session:  protocol.RunSession(filepath.Base(claimDir)),
 		sink:     sink,
 		note:     note,
@@ -105,12 +114,22 @@ func recoverClaimSpools(ctx context.Context, c *journalCore) {
 	}
 }
 
-// redactClaim replaces the claim directory's absolute path in a bounded
-// diagnostic with a placeholder. Journal diagnostics quote underlying OS
-// errors whose messages carry the full spool or private-CLI-state path —
-// both live inside the claim directory, and the claim's path (with its
-// credential-bearing name) never travels outbound.
+// redactClaim applies the archive-boundary credential scrub to a bounded
+// outbound text: the claim directory's path and key (the directory name is
+// the claim credential), their realpath, and configured credential
+// environment values — each also in JSON-escaped form — never travel
+// outbound. Journal diagnostics and summary causes quote underlying OS
+// errors and producer free text that carry such values; when no live team
+// owns the claim (a recovered dead claim), the claim's own scoped rules
+// apply. The plain claim-path replacement stays as the final net.
 func (c *journalCore) redactClaim(text string) string {
+	scrub := c.scrub
+	if scrub == nil && c.claimDir != "" {
+		scrub = claimScrubber(c.claimDir)
+	}
+	if scrub != nil {
+		text = scrub(text)
+	}
 	if c.claimDir == "" {
 		return text
 	}
@@ -119,16 +138,47 @@ func (c *journalCore) redactClaim(text string) string {
 
 // outbound prepares a summary for the JournalKind event: the private CLI
 // state dir's path is local recovery metadata only, and any claim-scoped
-// path a diagnostic quoted is replaced. The event keeps every identity,
-// timing, outcome, file listing and worded gap — the facts a reader
-// needs — without the paths that would leak the claim.
+// path a free-text field quotes is replaced. The event keeps every identity,
+// timing, outcome, digest, size and file listing — the facts a reader needs
+// — without the paths or credential values that would leak the claim.
 func (c *journalCore) outbound(m protocol.JournalSummary) protocol.JournalSummary {
 	m.NativeSource = ""
+	// Redact before marshaling to preserve structural fields. Copy the
+	// slices so handoff still uses the original file paths.
 	m.Cause = c.redactClaim(m.Cause)
+	m.Model = c.redactClaim(m.Model)
+	m.CLI = c.redactClaim(m.CLI)
+	m.Gaps = slices.Clone(m.Gaps)
 	for i, g := range m.Gaps {
 		m.Gaps[i] = c.redactClaim(g)
 	}
+	m.Files = slices.Clone(m.Files)
+	for i, f := range m.Files {
+		m.Files[i].Rel = c.redactClaim(f.Rel)
+	}
 	return m
+}
+
+// archiveMeta prepares the metadata copy the spool's meta.json carries
+// once its record ends: exactly the outbound shape, because the meta.json
+// is handed off to the original store with the rest of the record and is
+// downloadable there — the same claim-scoped paths and credential values
+// never travel, and NativeSource is dropped after recovery had its one
+// chance to harvest from it. Idempotent, so recovery re-applying it to an
+// already clean persisted copy changes nothing.
+func (c *journalCore) archiveMeta(m protocol.JournalSummary) protocol.JournalSummary {
+	return c.outbound(m)
+}
+
+// persistArchiveMeta rewrites the spool's meta.json into its
+// archive-boundary form. It returns the exact bytes now on disk; a failed
+// write leaves the spool unarchived and the caller keeps it.
+func (c *journalCore) persistArchiveMeta(dir string, m protocol.JournalSummary) ([]byte, error) {
+	b := mustMetaJSON(c.archiveMeta(m))
+	if _, err := writeSpoolFile(dir, protocol.JournalMetaName, b); err != nil {
+		return nil, err
+	}
+	return b, nil
 }
 
 // logMeta logs one JournalKind event from a launch's bounded metadata. The
@@ -141,7 +191,7 @@ func (c *journalCore) logMeta(ctx context.Context, m protocol.JournalSummary) {
 	if err != nil {
 		return
 	}
-	id := journalEventID(metaIdent(m), "summary")
+	id := evidenceEventID(m.Kind, metaIdent(m), "summary")
 	ev := protocol.Event{Kind: protocol.JournalKind, ID: id, Text: string(body)}
 	if m.Member != "" {
 		ev.Agent, ev.Role, ev.Delegation = m.Member, m.Role, m.Delegation
@@ -151,7 +201,11 @@ func (c *journalCore) logMeta(ctx context.Context, m protocol.JournalSummary) {
 		// is redacted like every other: an OS error from the claim-scoped
 		// sink (a pending-*.json write) quotes the claim's absolute path,
 		// which never travels outbound.
-		c.note(m.Member, "Journal summary for launch "+dirName(metaIdent(m))+" not logged: "+c.redactClaim(protocol.Diagnostic(err.Error())))
+		noun := "launch"
+		if m.Kind != "" {
+			noun = "evidence record"
+		}
+		c.note(m.Member, "Journal summary for "+noun+" "+spoolName(m)+" not logged: "+c.redactClaim(protocol.Diagnostic(err.Error())))
 	}
 }
 
@@ -159,9 +213,14 @@ func (c *journalCore) logMeta(ctx context.Context, m protocol.JournalSummary) {
 // crash interrupted: directories with a full record but no archived
 // marker.
 func (c *journalCore) settle(ctx context.Context, dir, name string) {
-	// A spool with neither an open marker nor a record is an orphan.
+	// A spool without its identity may still hold the only evidence.
 	if _, merr := os.Lstat(filepath.Join(dir, protocol.JournalMetaName)); errors.Is(merr, fs.ErrNotExist) {
-		os.RemoveAll(dir)
+		entries, err := os.ReadDir(dir)
+		if err == nil && len(entries) == 0 {
+			_ = os.Remove(dir)
+		} else {
+			c.note("", "Journal spool "+name+" has no launch record and is kept")
+		}
 		return
 	}
 	var meta protocol.JournalSummary
@@ -173,10 +232,18 @@ func (c *journalCore) settle(ctx context.Context, dir, name string) {
 		c.note("", "Journal spool "+name+" has an unreadable record and is kept: "+c.redactClaim(protocol.Diagnostic(err.Error())))
 		return
 	}
+	// The stored meta.json travels to the original store with the record,
+	// so it must satisfy the archive boundary before its listing is taken:
+	// a spool written before the persisted metadata carried the scrubbed
+	// form is rewritten here, and a clean copy rewrites to identical bytes.
+	if _, err := c.persistArchiveMeta(dir, meta); err != nil {
+		c.note(meta.Member, "Journal spool "+name+" metadata not rewritten into its archive form and is kept: "+c.redactClaim(protocol.Diagnostic(err.Error())))
+		return
+	}
 	// The spool's own listing is authoritative, exactly as in Record: the
 	// recovered metadata may predate the last captured file, and the
 	// ledger still decides what is already handed off.
-	if err := c.handoff(ctx, dir, spoolFileEntries(dir), metaIdent(meta), meta.Role); err != nil {
+	if err := c.handoff(ctx, dir, spoolFileEntries(dir), metaIdent(meta), meta.Role, meta.Kind); err != nil {
 		c.note(meta.Member, "Journal handoff for launch "+name+" not confirmed; the spool is kept: "+c.redactClaim(protocol.Diagnostic(err.Error())))
 		return
 	}
@@ -190,6 +257,19 @@ func (c *journalCore) settle(ctx context.Context, dir, name string) {
 		return // no store: ended, the sweep may reclaim the claim
 	}
 	os.RemoveAll(dir)
+}
+
+// appendGapUnique appends one named gap only when the summary does not
+// already carry it: a salvage retried after a failed handoff re-reads the
+// meta.json an earlier attempt rewrote in its archive form, and the
+// interrupted record must not grow duplicate gap lines per retry.
+func appendGapUnique(gaps []string, gap string) []string {
+	for _, g := range gaps {
+		if g == gap {
+			return gaps
+		}
+	}
+	return append(gaps, gap)
 }
 
 // salvage hands off the fragments of a launch a strong kill interrupted:
@@ -224,7 +304,7 @@ func (c *journalCore) salvage(ctx context.Context, dir, name string) {
 	// files travel with the fragments now — no CLI is re-run, only the
 	// bytes still on disk move.
 	if cause := harvestNativeSource(dir, meta); cause != "" {
-		meta.Gaps = append(meta.Gaps, cause)
+		meta.Gaps = appendGapUnique(meta.Gaps, cause)
 	}
 	// The interrupted record is honest about what it is: an outcome of its
 	// own, no invented end time, and the gap named in words.
@@ -232,16 +312,26 @@ func (c *journalCore) salvage(ctx context.Context, dir, name string) {
 	meta.EndedAt = ""
 	meta.Cause = ""
 	meta.Files = nil
-	meta.Gaps = append(meta.Gaps, "the launch was interrupted before its record completed; only the fragments already spooled are preserved")
+	meta.Gaps = appendGapUnique(meta.Gaps, "the launch was interrupted before its record completed; only the fragments already spooled are preserved")
 	files := spoolFileEntries(dir)
 	if len(withoutSelf(files)) == 0 {
 		// Identity was recorded but the kill landed before any fragment,
 		// body or native file was captured: name the empty pool instead of
 		// letting the archived summary look silently bare.
-		meta.Gaps = append(meta.Gaps, "the launch was interrupted before any capture was recorded")
+		meta.Gaps = appendGapUnique(meta.Gaps, "the launch was interrupted before any capture was recorded")
 	}
+	// The persisted meta.json still carries the NativeSource the harvest
+	// above consumed and whatever an earlier write recorded: rewrite it in
+	// its archive-boundary form before the listing, so the meta.json the
+	// store receives carries neither the private CLI state dir nor any
+	// unscrubbed cause or gap.
+	if _, err := c.persistArchiveMeta(dir, meta); err != nil {
+		c.note(meta.Member, "Journal spool "+name+" metadata not rewritten into its archive form and is kept: "+c.redactClaim(protocol.Diagnostic(err.Error())))
+		return
+	}
+	files = spoolFileEntries(dir)
 	meta.Files = files
-	if err := c.handoff(ctx, dir, files, metaIdent(meta), meta.Role); err != nil {
+	if err := c.handoff(ctx, dir, files, metaIdent(meta), meta.Role, meta.Kind); err != nil {
 		c.note(meta.Member, "Journal handoff for interrupted launch "+name+" not confirmed; the spool is kept: "+c.redactClaim(protocol.Diagnostic(err.Error())))
 		return
 	}
@@ -273,6 +363,10 @@ func harvestNativeSource(spoolDir string, meta protocol.JournalSummary) string {
 		StateDir:    meta.NativeSource,
 		Roots:       nativeJournalRoots(meta.CLI),
 		Persistence: meta.CLI != "",
+		// Recovery regenerates the interrupted launch's usage.json under
+		// that dead launch's own identity — never the recovering run's —
+		// so its bytes stay bound to the spool it was salvaged for.
+		Launch: metaIdent(meta),
 	}, nil)
 	if err != nil {
 		return "recovery from the recorded private CLI state directory: " + protocol.Diagnostic(err.Error())
@@ -286,20 +380,11 @@ func harvestNativeSource(spoolDir string, meta protocol.JournalSummary) string {
 // handoff streams the spool's files into the issue's original store and
 // logs the original events, then writes the archived marker. Replay-safe
 // by construction: the ledger names every entry already handed off with
-// its standing digest, and storeOriginal itself skips an identical digest
+// its standing digest, and the Server deduplicates content by digest
 // — a resumed or repeated handoff adds nothing. A configured store that
 // cannot take the bytes is a temporary refusal: the marker is not written
 // and the spool stays behind.
-func (c *journalCore) handoff(ctx context.Context, dir string, files []protocol.JournalEntry, ident LaunchIdent, role string) error {
-	adir := c.adir
-	if adir == "" {
-		// No shared artifact store exists to hand off to: the bytes can
-		// never travel. The summary event (already logged) carries the
-		// bounded facts, and the spool is marked ended so the sweep may
-		// reclaim the claim without pretending the bytes survived.
-		markJournalArchived(dir, "none")
-		return nil
-	}
+func (c *journalCore) handoff(ctx context.Context, dir string, files []protocol.JournalEntry, ident LaunchIdent, role, kind string) error {
 	ledger := loadJournalLedger(dir)
 	done := map[string]string{}
 	for _, en := range ledger.Entries {
@@ -313,20 +398,17 @@ func (c *journalCore) handoff(ctx context.Context, dir string, files []protocol.
 		if err != nil {
 			return fmt.Errorf("open spool %s: %w", en.Rel, err)
 		}
-		evID := journalEventID(ident, en.Rel)
-		manifest, err := storeOriginal(c.adir, c.session, evID, f)
-		f.Close()
-		if err != nil {
-			return fmt.Errorf("store original %s: %w", en.Rel, err)
-		}
-		ev := protocol.Event{Kind: protocol.OriginalKind, ID: evID, To: manifest.Digest, Text: protocol.OriginalRel(manifest.Digest)}
+		evID := evidenceEventID(kind, ident, en.Rel)
+		ev := protocol.Event{Kind: protocol.OriginalKind, ID: evID, Session: c.session}
 		if ident.Member != "" {
 			ev.Agent, ev.Role, ev.Delegation = ident.Member, role, ident.Deleg
 		}
-		if err := c.sink(ctx, ev); err != nil {
-			return fmt.Errorf("log original event %s: %w", en.Rel, err)
+		digest, err := c.publish(ctx, ev, f, "")
+		f.Close()
+		if err != nil {
+			return fmt.Errorf("spool original %s: %w", en.Rel, err)
 		}
-		ledger.Entries = append(ledger.Entries, protocol.JournalEntry{Rel: en.Rel, Digest: manifest.Digest, Size: manifest.Size})
+		ledger.Entries = append(ledger.Entries, protocol.JournalEntry{Rel: en.Rel, Digest: digest, Size: en.Size})
 		if err := saveJournalLedger(dir, ledger); err != nil {
 			return fmt.Errorf("record handoff of %s: %w", en.Rel, err)
 		}
@@ -358,9 +440,8 @@ func saveJournalLedger(dir string, l protocol.JournalLedger) error {
 }
 
 // markJournalArchived writes the spool's end-state marker. mode "store"
-// means the handoff into the original store is confirmed; "none" means no
-// store exists to hand off to and the record says so. A temporary archival
-// failure never writes this marker.
+// means all originals are durably in the upload spool or already delivered.
+// A temporary failure to queue the handoff never writes this marker.
 func markJournalArchived(dir, mode string) {
 	b, _ := json.Marshal(map[string]string{"mode": mode, "at": time.Now().UTC().Format(time.RFC3339Nano)})
 	tmp := filepath.Join(dir, protocol.JournalArchivedName+".tmp")

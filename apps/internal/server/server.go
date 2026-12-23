@@ -3,66 +3,110 @@ package server
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/host"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
 
 var ErrStale = errors.New("execution no longer owns issue")
 
+// claimKeyContext binds a claim to the nested repository work of one entry
+// so a refresh that waited for the repository boundary re-checks the claim
+// before issuing the host base refresh. Internal only; never serialized.
+type claimKeyContext struct{}
+
+func withClaimKey(ctx context.Context, key string) context.Context {
+	return context.WithValue(ctx, claimKeyContext{}, key)
+}
+
+func claimKeyFrom(ctx context.Context) string {
+	key, _ := ctx.Value(claimKeyContext{}).(string)
+	return key
+}
+
 const ttl = 90 * time.Second
 
 type lease struct {
-	QuestionID string `json:",omitempty"`
-	Job        p.Job
-	Until      time.Time
-	Started    bool // The Lead has a worktree and can receive comments.
+	RunnerID      string `json:"runner_id,omitempty"`
+	RunnerName    string `json:"runner_name,omitempty"`
+	QuestionID    string `json:",omitempty"`
+	Job           p.Job
+	Until         time.Time
+	ClaimedAt     time.Time `json:"claimed_at,omitzero"` // Immutable across heartbeats and restarts.
+	BranchMissing bool      `json:"branch_missing,omitempty"`
+	Started       bool      // The Lead has a worktree and can receive comments.
 	// snapshot is the lease's current optional tick observation: memory
 	// only (unexported fields are never persisted), replaced wholesale
-	// by the next tick, gone when the lease expires or is released.
+	// by the next tick, visible only while the lease is live.
 	snapshot *p.TeamSnapshot
 	observed time.Time // receipt time of that snapshot, never refreshed by an empty tick
-}
-type projectLock struct {
-	sync.Mutex
-	enrollmentTime atomic.Pointer[time.Time] // immutable once published to readers
+	// bound is the claim's server-held member identity binding: each agent
+	// id the Runner has reported on an accepted tick snapshot maps to the
+	// role it was first registered with. It is persisted with the lease so
+	// a Server restart keeps a running team's bound identities, only grows
+	// (a revoked/stopped member stays attributable), and a later assertion
+	// can never overwrite an already-bound member's role.
+	Bound map[string]string `json:"bound,omitempty"`
 }
 
 type Server struct {
-	root     string
-	projects map[string]p.Project // read-only after New
-	hosts    map[string]p.Host
-	board    bool
-	now      func() time.Time
+	runnerDiagnostics sync.Mutex
+	root              string
+	projects          map[string]p.Project // read-only after New
+	hosts             map[string]p.Host
+	board             bool
+	now               func() time.Time
 	// locks serializes each project's decisions and deliveries. A slow
 	// write of one project never blocks another project's claims,
-	// heartbeats or deliveries.
-	locks    map[string]*projectLock
-	cursorMu sync.Mutex
-	cursor   int
-	laneTurn bool // the last handed-out job was a queue verification
-	waitsMu  sync.Mutex
-	waits    map[string]string // most recent admission failure, display only
-	leases   sync.Mutex
-	active   map[string]*lease
-	archive  sync.Mutex
+	// heartbeats or deliveries. keyLocks is the per-issue and per-request
+	// write boundary (#765). repoLocks is the narrower repository
+	// boundary: it serializes baseline refresh and SHA resolution against
+	// every Server writer sharing the same working repository, independent
+	// of the per-project decision lock and the keyed issue locks. Lock
+	// order is keyed issue lock, then project compatibility gate, then
+	// repository refresh lock, then leases — never reverse.
+	locks     map[string]*projectLock
+	keyLocks  keyedLocks
+	repoLocks sync.Map // repository path -> *sync.Mutex
+	cursorMu  sync.Mutex
+	cursor    int
+	laneTurn  bool // the last handed-out job was a queue verification
+	waitsMu   sync.Mutex
+	waits     map[string]string // most recent admission failure, display only
+	leases    sync.Mutex
+	active    map[string]*lease
+	archive   sync.Mutex
+	// auditMu serializes the durable audit preservation spool and its
+	// recovery; lock order is auditMu -> archive, never the reverse.
+	auditMu sync.Mutex
+	// Bounded, process-lifetime signal for audit facts whose archive and
+	// preservation writes both failed. It is deliberately not durable:
+	// nothing was preserved, and a restart cannot reconstruct it.
+	auditUnpreserved            int
+	auditLastUnpreserved        p.AuditGap
+	auditLastUnpreservedProject string
+	auditLastUnpreservedIssue   string
 	// #639 rebuildable SQLite log projection; archive -> index lock order.
-	indexMu           sync.Mutex
+	indexMu sync.Mutex
+	// Cached open handle and compiled upsert statements for the inline
+	// index write path; indexMu guards them so each audit fact does not
+	// reopen the database and re-parse its SQL.
+	logIndexDB        *sql.DB
+	logIndexStmts     *logIndexWriter
 	logSegmentDecodes atomic.Int64
 	notifyMu          sync.Mutex
 	notify            []notifySink
@@ -74,7 +118,7 @@ type Server struct {
 	// Storage & reclaim observation (#597): memory view plus a bounded
 	// persisted trend. Ingest writes; the GET path never does.
 	storageMu           sync.Mutex
-	storageReports      map[string]p.StorageReport
+	storageReports      map[string]storageReportRecord
 	storageTrend        []trendPoint
 	storageTrendLoaded  bool
 	storageTrendCorrupt bool
@@ -143,7 +187,7 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 	if len(projects) == 0 {
 		return nil, errors.New("no projects")
 	}
-	for _, dir := range []string{"leases", "events", "requests", "origins", "tmp", "ends", "issuearchive", artifactCleanupDir} {
+	for _, dir := range []string{"leases", "events", "requests", "origins", "tmp", "ends", "issuearchive", "intake_archive", artifactCleanupDir, auditSpoolDirName} {
 		if e := os.MkdirAll(filepath.Join(root, dir), 0700); e != nil {
 			return nil, e
 		}
@@ -155,9 +199,15 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 	}
 	// Residue from an interrupted write of a previous process predates
 	// this one, so it cannot belong to a live writer here.
-	s.lastTemp = time.Now()
+	s.lastTemp = s.now()
 	s.reclaimTemp(s.lastTemp)
-	files, e := os.ReadDir(filepath.Join(root, "leases"))
+	leaseDir := filepath.Join(root, "leases")
+	if info, err := os.Lstat(leaseDir); err != nil {
+		return nil, err
+	} else if !info.IsDir() {
+		return nil, errors.New("leases path is not a managed directory")
+	}
+	files, e := os.ReadDir(leaseDir)
 	if e != nil {
 		return nil, e
 	}
@@ -165,72 +215,41 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 		if !strings.HasSuffix(f.Name(), ".json") {
 			continue
 		}
-		path := filepath.Join(root, "leases", f.Name())
-		pre, e := f.Info()
-		if e != nil {
-			return nil, e
+		// A lease must be a regular file for its own claim, including
+		// when it was already expired before this Server started.
+		if !f.Type().IsRegular() {
+			continue
 		}
+		claim := strings.TrimSuffix(f.Name(), ".json")
 		var l lease
-		data, e := os.ReadFile(path)
+		data, e := os.ReadFile(filepath.Join(leaseDir, f.Name()))
 		if e != nil {
 			return nil, e
 		}
 		if e = json.Unmarshal(data, &l); e != nil {
 			return nil, e
 		}
-		now := s.now()
-		pr, ok := s.projects[l.Job.Project.Name]
-		if ok && policy(pr) == policy(l.Job.Project) && now.Before(l.Until) {
-			s.active[l.Job.Claim] = &l
+		if len(claim) != 48 || !claimKeyPattern.MatchString(claim) || l.Job.Claim != claim || l.Job.Issue.ID == "" || l.Until.IsZero() {
 			continue
 		}
-		reapExpiredLease(filepath.Join(root, "leases"), f.Name(), pre, &l, now, os.Remove)
+		if pr, ok := s.projects[l.Job.Project.Name]; ok {
+			if now := s.now(); policy(pr) != policy(l.Job.Project) && now.Before(l.Until) {
+				// Changed policy ends write access immediately. Keep the
+				// record so a scan or replacement can retire it.
+				l.Until = now.UTC()
+			}
+			s.active[claim] = &l
+		}
 	}
 	// Reconcile any cleanup batch interrupted by a previous process
 	// against the real disk state before accepting new work.
 	if err := s.reconcileArtifactCleanup(); err != nil {
 		fmt.Fprintln(os.Stderr, "artifact cleanup:", Safe(err))
 	}
+	// Audit facts preserved by an earlier process replay once the archive
+	// is writable again; a still-unavailable archive keeps them pending.
+	s.RecoverAuditPreservation(context.Background())
 	return s, nil
-}
-
-// reapExpiredLease removes the persisted lease of a run that provably
-// expired before this process started (matching claim, project, issue,
-// past Until). Anything less certain is left in place; a failed removal
-// is reported with its cause and retried by the next start.
-func reapExpiredLease(dir, name string, pre fs.FileInfo, l *lease, now time.Time, remove func(string) error) {
-	if l.Until.IsZero() || now.Before(l.Until) {
-		return
-	}
-	claim := strings.TrimSuffix(name, ".json")
-	if l.Job.Project.Name == "" || l.Job.Issue.ID == "" || l.Job.Claim != claim || len(claim) != 48 || !claimKeyPattern.MatchString(claim) {
-		return
-	}
-	if di, e := os.Lstat(dir); e != nil || !di.Mode().IsDir() {
-		return
-	}
-	if !pre.Mode().IsRegular() {
-		return
-	}
-	path := filepath.Join(dir, name)
-	cur, e := os.Lstat(path)
-	if e != nil || !os.SameFile(pre, cur) {
-		return
-	}
-	if e := remove(path); e != nil {
-		slog.Warn("expired lease removal failed", "err", reapCause(e))
-	}
-}
-
-// reapCause reduces a removal failure to its short, safe reason: the
-// errno of a PathError, or a fixed text that carries nothing about the
-// file, its path, or the claim.
-func reapCause(e error) string {
-	var errno syscall.Errno
-	if errors.As(e, &errno) {
-		return errno.Error()
-	}
-	return "removal failed for an undisclosed reason"
 }
 
 // atomicWrite persists v through the shared tempwrite mechanism: a fresh
@@ -262,6 +281,21 @@ func (s *Server) pl(name string) *projectLock {
 	}
 	return &projectLock{}
 }
+
+// repoLock returns the refresh lock shared by every project bound to the
+// same working repository. Git fetch updates refs/remotes/origin/<base>
+// in place and resolve reads that shared ref, so two refreshes of one
+// repository must not interleave. A project path is immutable after New;
+// an unknown or empty path falls back to the project name so a stale
+// request still gets a real mutex rather than a fresh unshared one.
+func (s *Server) repoLock(pr p.Project) *sync.Mutex {
+	key := filepath.Clean(pr.Path)
+	if pr.Path == "" {
+		key = "project:" + pr.Name
+	}
+	lk, _ := s.repoLocks.LoadOrStore(key, &sync.Mutex{})
+	return lk.(*sync.Mutex)
+}
 func (s *Server) persist(l *lease) error {
 	return s.atomicWrite(filepath.Join(s.root, "leases", l.Job.Claim+".json"), l)
 }
@@ -288,20 +322,12 @@ func (s *Server) clearWait(name, id string) {
 	s.waitsMu.Unlock()
 }
 
-// activeLease returns a copy of the lease currently holding the issue, if
-// any, without ownership()'s side effects: this is a read for display, so
-// an expired lease is simply absent — never cleaned up, announced or
-// removed here, and no business state changes.
+// activeLease reports only live ownership; expired records are retained for tick.
 func (s *Server) activeLease(name, id string) (lease, bool) {
-	s.leases.Lock()
-	defer s.leases.Unlock()
-	for _, l := range s.active {
-		if s.now().Before(l.Until) && l.Job.Project.Name == name && l.Job.Issue.ID == id {
-			return *l, true
-		}
-	}
-	return lease{}, false
+	key, l := s.ownedLease(name, id)
+	return l, key != ""
 }
+
 func (s *Server) ownership(name, id string) (string, bool, string) {
 	key, l := s.ownedLease(name, id)
 	return key, l.Started, l.QuestionID
@@ -310,61 +336,66 @@ func (s *Server) ownership(name, id string) (string, bool, string) {
 func (s *Server) ownedLease(name, id string) (string, lease) {
 	s.leases.Lock()
 	defer s.leases.Unlock()
+	now := s.now()
 	for k, l := range s.active {
-		if !s.now().Before(l.Until) {
-			if l.Started {
-				it := p.Item{Project: l.Job.Project.Name, Issue: l.Job.Issue}
-				s.progressChanged(it.Project, it.Issue, false)
-				s.announce(k, "finish", it, "#"+it.Issue.ID+" 本次执行中断，Team 的领取权已过期，尚未确认交付。")
-			}
-			delete(s.active, k)
-			_ = os.Remove(filepath.Join(s.root, "leases", k+".json"))
-			continue
-		}
-		if l.Job.Project.Name == name && l.Job.Issue.ID == id {
+		if l.matchesIssue(name, id) && now.Before(l.Until) {
 			return k, *l
 		}
 	}
 	return "", lease{}
 }
 func (s *Server) current(key string, renew bool) (p.Job, error) {
+	l, err := s.currentLease(key, renew)
+	return l.Job, err
+}
+
+func (s *Server) currentLease(key string, renew bool) (lease, error) {
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	l := s.active[key]
-	if l == nil || !s.now().Before(l.Until) {
-		return p.Job{}, ErrStale
+	if l == nil {
+		return lease{}, ErrStale
+	}
+	if !s.now().Before(l.Until) {
+		return lease{}, errLeaseExpired
 	}
 	if renew {
-		n := *l
-		n.Until = s.now().Add(ttl)
-		if err := s.persist(&n); err != nil {
-			return p.Job{}, err
+		if err := s.renewLeaseLocked(l, runnerIdentity{}); err != nil {
+			return lease{}, err
 		}
-		*l = n
 	}
-	return l.Job, nil
+	return *l, nil
 }
 
-// locked resolves the claim's job and holds its project's serialization
-// lock with the lease re-checked under that lock: a lease revoked or
-// expired while this goroutine waited for a busy project lock fails with
-// ErrStale instead of reading or writing with a dead claim. The lock order
-// is project lock, then leases — never the reverse. The returned unlock
-// releases the project lock and callers defer it on every path. Heartbeat
-// keeps renewing outside the project lock, and Finish keeps its own
-// renewing re-check, because delivery extends the lease it confirms.
-func (s *Server) locked(key string) (p.Job, func(), error) {
+// locked resolves the claim's job and holds its issue write lock (under
+// the project's shared compatibility gate) with the lease re-checked under
+// that lock: a lease revoked or expired while this goroutine waited for a
+// busy issue or legacy project lock fails with ErrStale instead of reading
+// or writing with a dead claim. The acquisition is context-cancellable, so
+// a cancelled wait never writes late. The lock order is keyed issue lock,
+// then shared project gate, then repository refresh lock when a base is
+// refreshed, then leases — never the reverse. The returned
+// unlock releases the issue lock and gate, and callers defer it on every
+// path. Heartbeat keeps renewing outside the lock, and Finish keeps its
+// own renewing re-check, because delivery extends the live lease it
+// confirms. Expired ticks take the legacy project lock before re-acquiring.
+func (s *Server) locked(ctx context.Context, key string) (p.Job, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return p.Job{}, nil, err
+	}
 	j, err := s.current(key, false)
 	if err != nil {
 		return p.Job{}, nil, err
 	}
-	unlock := s.pl(j.Project.Name)
-	unlock.Lock()
-	if _, err := s.current(key, false); err != nil {
-		unlock.Unlock()
+	unlock, err := s.lockIssue(ctx, j.Project.Name, j.Issue.ID)
+	if err != nil {
 		return p.Job{}, nil, err
 	}
-	return j, unlock.Unlock, nil
+	if _, err := s.current(key, false); err != nil {
+		unlock()
+		return p.Job{}, nil, err
+	}
+	return j, unlock, nil
 }
 
 // Caller holds mu. Announce the result only once the project decision
@@ -389,11 +420,10 @@ func (s *Server) release(key string, issue p.Issue, d *decision) error {
 		d.Delivery.Pending == "" && d.Wait == nil && d.Proposal == nil) {
 		s.clearIssueEnd(project, issue.ID)
 	}
-	if e := os.Remove(filepath.Join(s.root, "leases", key+".json")); e != nil && !os.IsNotExist(e) {
+	if err := s.dropLeaseLocked(key); err != nil {
 		s.leases.Unlock()
-		return e
+		return err
 	}
-	delete(s.active, key)
 	s.leases.Unlock()
 	it := s.item(l.Job.Project.Name, issue, *d)
 	s.progressChanged(it.Project, issue, false)
@@ -478,7 +508,7 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		// human to-do, not even for the moment between due and re-drive.
 		x.Status = "blocked"
 		x.WaitKind = d.Wait.Kind
-		next := d.Wait.Next
+		next := d.Wait.Next.UTC()
 		x.WaitNext = &next
 		x.Detail = waitLine(d.Wait)
 	case d.Hold != "":
@@ -540,43 +570,112 @@ func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 	}
 	return items, nil
 }
+
+// requestReceipt is the persisted create state for one project+request ID.
+// Digest is set before the remote create mutates anything, so every later
+// replay — with or without a completed issue — is digest-checked against
+// the exact raw input the request ID was first used with. An empty Issue
+// means the outcome of the remote create is not (yet) recorded.
+type requestReceipt struct {
+	Digest string
+	Issue  p.Issue
+}
+
 func (s *Server) Create(ctx context.Context, name, title, body, id string) (p.Issue, error) {
-	unlock := s.pl(name)
-	unlock.Lock()
-	defer unlock.Unlock()
 	h := s.hosts[name]
 	if h == nil || strings.TrimSpace(title) == "" || id == "" {
 		return p.Issue{}, errors.New("project, title and request ID required")
 	}
-	path := filepath.Join(s.root, "requests", hash(name, id))
-	var prev struct {
-		Digest string
-		Issue  p.Issue
+	// Requests are coordinated by project+request ID (#765): independent
+	// request IDs create concurrently, replays of the same ID serialize,
+	// and legacy project-lock writers and maintenance still exclude this
+	// path through the shared compatibility gate.
+	unlock, err := s.lockRequest(ctx, name, id)
+	if err != nil {
+		return p.Issue{}, err
 	}
+	defer unlock()
+	path := filepath.Join(s.root, "requests", hash(name, id))
+	sum := hash(title, body)
+	requestID := hash(name, id)
+	kind := s.projects[name].Kind
+	var prev requestReceipt
+	fresh := true
 	if data, e := os.ReadFile(path); e == nil {
 		if e = json.Unmarshal(data, &prev); e != nil {
 			return p.Issue{}, e
 		}
-		if prev.Digest != hash(title, body) {
+		fresh = false
+	} else if !os.IsNotExist(e) {
+		return p.Issue{}, e
+	}
+	if !fresh {
+		if prev.Digest != sum {
+			// The digest was bound to the raw payload before any remote
+			// mutation, so even a whitespace-only variant of the original
+			// content is rejected before it can reach the backend.
 			return p.Issue{}, errors.New("request ID was used for different issue")
 		}
 		if prev.Issue.ID != "" {
 			return prev.Issue, nil
 		}
-	} else if !os.IsNotExist(e) {
-		return p.Issue{}, e
+		// Digest-only state: an earlier call bound this payload and its
+		// remote create is unconfirmed. Verify the actual facts first; a
+		// recovery never writes. When a miss proves nothing (GitHub search
+		// lag), stay reconcile-only — retrying blind could double-create.
+		rec, found, e := host.RecoverCreate(ctx, h, requestID)
+		if e != nil {
+			return p.Issue{}, e
+		}
+		if found {
+			prev.Issue = rec
+			return rec, s.atomicWrite(path, prev)
+		}
+		if !host.CreateMissFinal(kind) {
+			return p.Issue{}, errors.New("cannot confirm the earlier create for this request; not creating again to avoid a duplicate, retry later")
+		}
+		// A miss is a fact here: the earlier create never landed, so this
+		// call owns the one create.
+	} else {
+		// Bind the payload before the remote mutation. A failure here is a
+		// definite preflight failure: nothing was written remotely.
+		if e := s.atomicWrite(path, requestReceipt{Digest: sum}); e != nil {
+			return p.Issue{}, e
+		}
 	}
-	issue, e := h.Create(ctx, title, body, hash(name, id))
+	issue, e := h.Create(ctx, title, body, requestID)
 	if e != nil {
+		if p.Preflight(e) {
+			// The failure happened before any remote mutation, so the
+			// digest-only receipt would only keep every retry permanently
+			// reconcile-only. Unbind it: the next call re-binds the same
+			// digest for the same payload and retries the whole create —
+			// no write ever happened that a retry could duplicate.
+			if rm := os.Remove(path); rm != nil && !os.IsNotExist(rm) {
+				return p.Issue{}, errors.Join(e, rm)
+			}
+			return p.Issue{}, e
+		}
+		// The write may have landed despite the error; verify before any
+		// further write and adopt the real result instead of the error.
+		rec, found, re := host.RecoverCreate(ctx, h, requestID)
+		if re == nil && found {
+			prev.Digest, prev.Issue = sum, rec
+			return rec, s.atomicWrite(path, prev)
+		}
+		if !host.CreateMissFinal(kind) {
+			// Uncertain outcome: the digest-only receipt keeps the binding
+			// and later calls reconcile until the marker is visible.
+			return p.Issue{}, fmt.Errorf("%w (create result could not be confirmed; a later retry verifies before any further write)", e)
+		}
 		return p.Issue{}, e
 	}
-	prev.Digest = hash(title, body)
-	prev.Issue = issue
+	prev.Digest, prev.Issue = sum, issue
 	return issue, s.atomicWrite(path, prev)
 }
 
 // resolvePending resolves one pending delivery and emits the approval
-// receipt it completed. Caller holds the project lock.
+// receipt it completed. Caller holds the issue's keyed lock.
 func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d *decision, failures *error) {
 	if d.Hold == "paused" || d.Hold == "cancelled" || preMergeHold(d) {
 		// A human-held record never auto-recovers — not even a pending
@@ -592,9 +691,7 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 		// the wait is due, and the receipt emission waits with it.
 		return
 	}
-	if waitSpent(d, s.now()) {
-		// The window is spent: the pass pauses before the due step could
-		// read or write past it.
+	if explicitWaitSpent(d, s.now()) {
 		if err := s.pauseWait(ctx, pr, i, d, d.Wait); err != nil {
 			*failures = errors.Join(*failures, err)
 		}
@@ -633,34 +730,56 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 }
 
 // admit creates the lease, the archive origin routing and the active
-// entry for one handed-out job. The caller holds the project lock.
-func (s *Server) admit(name string, j p.Job, id string) error {
-	// A fresh claim reactivates the issue: withdraw any archival end mark
-	// so the protected window stays closed behind the active work.
+// entry for one handed-out job. Caller holds the issue's keyed lock; the
+// lease table's own lock serializes competing admissions of the same
+// issue, and a live lease for it is refused with ErrStale.
+func (s *Server) admit(ctx context.Context, j p.Job) error {
+	name, id := j.Project.Name, j.Issue.ID
 	s.clearIssueEnd(name, id)
-	l := &lease{Job: j, Until: s.now().Add(ttl)}
+	now := s.now().UTC()
+	runner, _ := ctx.Value(claimRunnerKey{}).(runnerIdentity)
+	l := &lease{Job: j, BranchMissing: j.BranchMissing, ClaimedAt: now, Until: now.Add(ttl), RunnerID: runner.id, RunnerName: runner.name}
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	// Archive routing outlives a lease. No historical record can
 	// restore permission to act on the issue.
-	err := s.atomicWrite(filepath.Join(s.root, "origins", hash(j.Claim)), origin{Project: name, Issue: id, Profiles: j.Project.WorkerProfiles})
-	if err == nil {
-		err = s.persist(l)
+	if err := s.atomicWrite(filepath.Join(s.root, "origins", hash(j.Claim)), origin{Project: name, Issue: id, Profiles: j.Project.WorkerProfiles}); err != nil {
+		return err
 	}
-	if err == nil {
-		s.active[j.Claim] = l
+	var replaced *lease
+	for _, old := range s.active {
+		if !old.matchesIssue(name, id) {
+			continue
+		}
+		if s.now().Before(old.Until) {
+			return ErrStale
+		}
+		replaced = old
 	}
-	return err
+	if replaced == nil {
+		if err := s.persist(l); err != nil {
+			return err
+		}
+	} else if err := s.replaceLeaseLocked(replaced, l); err != nil {
+		return err
+	}
+	s.active[j.Claim] = l
+	if replaced != nil && replaced.Started {
+		it := p.Item{Project: name, Issue: replaced.Job.Issue}
+		s.progressChanged(name, replaced.Job.Issue, false)
+		s.announce(replaced.Job.Claim, "finish", it, "#"+id+" 原 Team 的领取权已过期，本轮尚未确认交付。")
+	}
+	return nil
 }
 
 // The server owns the remote. A team can only refresh its own target.
 func (s *Server) base(ctx context.Context, key string) (string, error) {
-	j, unlock, err := s.locked(key)
+	j, unlock, err := s.locked(ctx, key)
 	if err != nil {
 		return "", err
 	}
 	defer unlock()
-	return s.projectBase(ctx, j.Project)
+	return s.projectBase(withClaimKey(ctx, key), j.Project)
 }
 
 // issue reads the issue as the platform holds it right now, so a Team can
@@ -670,12 +789,33 @@ func (s *Server) issue(ctx context.Context, key string) (p.Issue, error) {
 	if err != nil {
 		return p.Issue{}, err
 	}
-	return s.hosts[j.Project.Name].Get(ctx, j.Issue.ID)
+	issue, err := s.hosts[j.Project.Name].Get(ctx, j.Issue.ID)
+	issue.CreatedAt = issue.CreatedAt.UTC()
+	return issue, err
 }
 
-// Read the configured branch through its host. Caller holds the project lock.
+// refreshBase runs only the host's fetch-and-resolve step under the
+// repository refresh lock. Callers that carry a claim re-check it after
+// waiting for that lock and before issuing any refresh, so an expired or
+// revoked claim never fetches. A host failure is returned unchanged.
+func (s *Server) refreshBase(ctx context.Context, pr p.Project) (string, error) {
+	lock := s.repoLock(pr)
+	lock.Lock()
+	defer lock.Unlock()
+	if key := claimKeyFrom(ctx); key != "" {
+		if _, err := s.current(key, false); err != nil {
+			return "", err
+		}
+	}
+	return s.hosts[pr.Name].Base(ctx)
+}
+
+// projectBase refreshes the configured branch through its host and verifies
+// the returned commit object. The refresh and SHA resolution sit inside the
+// narrow repository lock; the immutable object check by SHA runs after that
+// lock is released. Caller holds the project lock for decision consistency.
 func (s *Server) projectBase(ctx context.Context, pr p.Project) (string, error) {
-	tip, err := s.hosts[pr.Name].Base(ctx)
+	tip, err := s.refreshBase(ctx, pr)
 	if err != nil {
 		return "", err
 	}
@@ -686,6 +826,7 @@ func (s *Server) projectBase(ctx context.Context, pr p.Project) (string, error) 
 }
 
 func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decision) (p.Job, error) {
+	i.CreatedAt = i.CreatedAt.UTC()
 	h := s.hosts[pr.Name]
 	base, e := s.projectBase(ctx, pr)
 	if e != nil {
@@ -708,7 +849,8 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	if e != nil {
 		return p.Job{}, e
 	}
-	if head == "" {
+	branchMissing := head == "" && old.Head != ""
+	if branchMissing {
 		head = old.Head
 	}
 	if head != "" {
@@ -726,16 +868,26 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	// travel with it, and so does the issue's full review history, so the
 	// new Lead and Reviewer can judge what a change invalidated, what
 	// previous reviewers found, and what is still unresolved.
-	return p.Job{ArtifactDir: s.artifactDir(pr.Name, i.ID), PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, Spec: d.Spec, SpecDigest: d.SpecDigest, Handoff: d.Handoff, Rounds: d.Rounds, Feedback: p.Transcript(comments), Board: s.board}, nil
+	human := humanFeedbackDigest(i.ID, comments)
+	return p.Job{PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, BranchMissing: branchMissing, Spec: d.Spec, SpecDigest: d.SpecDigest, Handoff: d.Handoff, Rounds: d.Rounds, Feedback: p.Transcript(comments), FeedbackHuman: human, Board: s.board}, nil
 }
 func (s *Server) Act(ctx context.Context, a p.Action) error {
 	pr, ok := s.projects[a.Project]
 	if !ok {
 		return errors.New("unknown project")
 	}
-	unlock := s.pl(a.Project)
-	unlock.Lock()
-	defer unlock.Unlock()
+	// Act holds only its issue's keyed lock under the project compatibility
+	// gate: waiting on a Host read or comment write for one issue never
+	// delays another issue's reply, spec or review. The project merge guard
+	// is taken separately around the boundaries that touch the shared merge
+	// lane, target branch or a delivery drive (land, recover, the decision
+	// save that persists a lane change, and the release), so these stay
+	// serialized against the delivery path and the legacy scheduler.
+	unlock, e := s.lockIssue(ctx, a.Project, a.Issue)
+	if e != nil {
+		return e
+	}
+	defer unlock()
 	i, e := s.hosts[pr.Name].Get(ctx, a.Issue)
 	if e != nil {
 		return e
@@ -751,11 +903,28 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		return e
 	}
 	defer s.progressOnSave(pr.Name, i, &d, d.revision)
-	if _, paged := s.hosts[pr.Name].(p.IssuePager); paged && historical(i, unlock.enrolledAt()) {
+	if _, paged := s.hosts[pr.Name].(p.IssuePager); paged && historical(i, s.pl(pr.Name).enrolledAt()) {
 		d.Prior = &priorIssue{ID: i.ID, CreatedAt: i.CreatedAt}
 	}
-	if a.ExpectedStatus != "" && a.ExpectedStatus != s.item(pr.Name, i, d).Status {
-		return s.refuseEffect(a, "工单状态已变化，请核对最新状态", "当前状态 "+s.item(pr.Name, i, d).Status)
+	// A Web reply that carries its request ID is verified against the issue's
+	// real comment thread before any status check or write: a retry whose
+	// response was lost stays idempotent and never clears a new round's
+	// question or hold. Non-web calls and replies without an ID keep the
+	// ordinary path.
+	if a.Action == "reply" && a.Source == "web" && a.RequestID != "" {
+		done, e := s.webReplyReplay(ctx, s.hosts[pr.Name], i.ID, d.Hold, a)
+		if e != nil || done {
+			return e
+		}
+	}
+	if a.ExpectedStatus != "" {
+		if status := s.item(pr.Name, i, d).Status; a.ExpectedStatus != status {
+			e := s.refuseEffect(a, "工单状态已变化，请核对最新状态", "当前状态 "+status)
+			if a.Source == "web" && a.Action == "reply" {
+				return fmt.Errorf("%w（%s）", p.ErrReplyConflict, e)
+			}
+			return e
+		}
 	}
 	if a.ExpectedStatus == "approval" && a.Action == "reply" && (d.Delivery == nil || a.Head == "" || d.Delivery.PR.Head != a.Head) {
 		cur := ""
@@ -804,6 +973,9 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		if err := s.auditAction(a, "accepted", "", "恢复并核对未核实的交付写入"); err != nil {
 			return err
 		}
+		// recover drives only this issue's record under the issue lock;
+		// its lane-touching calls (land, the parking and re-publish paths)
+		// take the project merge guard themselves.
 		return s.recover(ctx, pr, i, &d)
 	}
 	switch a.Action {
@@ -849,6 +1021,10 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		// The human's own explicit gate decision: the approver just acted
 		// on the thread they read, so land runs without re-judging the
 		// comments for it.
+		// land takes the project merge guard itself around the FIFO
+		// judgment, the one merge write and its read-back; the queue entry
+		// parkDelivery records the position inside that same guard hold,
+		// and the post-merge close and notification stay outside it.
 		if err := s.land(ctx, pr, i, &d, false); err != nil {
 			return err
 		}
@@ -926,9 +1102,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			d.Delivery.FeedbackDigest = p.FeedbackDigest(humanFeedback(cs))
 		}
 		if a.Action == "reply" && d.Hold == "" {
-			// An explicit human reply ends any model-service wait at once:
-			// the count still bounds the chain, so a fast reply loop cannot
-			// outrun the recovery window.
+			// An explicit human reply clears any model-service wait.
 			if d.Wait != nil {
 				d.Wait = nil
 				if err := d.save(ctx, pr, i.ID); err != nil {
@@ -960,6 +1134,9 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 				if err := s.auditAction(a, "accepted", "", "恢复并重新核对托管 CI 门禁与候选新鲜度"); err != nil {
 					return err
 				}
+				// recover scopes the merge guard itself around the
+				// lane-touching transitions through land and the parking
+				// paths.
 				return s.recover(ctx, pr, i, &d)
 			}
 			d.Hold = "approval"
@@ -995,8 +1172,14 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if e := s.auditAction(a, "accepted", "", manualDecisionEffect(a, &d)); e != nil {
 		return e
 	}
+	// The pause, cancel and withdrawal saves persist the lane change this
+	// decision made (a cleared position, a withdrawn round); the release
+	// hands the issue back. Both run under the issue's keyed authority
+	// alone: clearing a position only shrinks the lane, so a FIFO scan can
+	// only ever judge conservatively against it, and the merge guard stays
+	// reserved for the position entries and the merge writes themselves.
 	if err := d.save(ctx, pr, i.ID); err != nil {
 		return err
 	}
-	return s.release(s.owner(pr.Name, i.ID), i, &d)
+	return s.release(s.issueLeaseKey(pr.Name, i.ID), i, &d)
 }

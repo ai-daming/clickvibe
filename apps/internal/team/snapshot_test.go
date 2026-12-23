@@ -393,13 +393,15 @@ func TestRunRegistersAndWithdrawsSnapshotSampler(t *testing.T) {
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/snap"
 	lead := fakeModelIn(t, bin, "lead", "", []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"edit"}]}}`,
-		`{"name":"cv_no_changes","arguments":{"summary":"scratch only"}}`})
-	worker := fakeModelIn(t, bin, "worker", "echo work > dev.txt", []string{
-		`{"name":"cv_done","arguments":{"summary":"did it"}}`})
+		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"verify"}]}}`,
+		`{"name":"cv_no_changes","arguments":{"summary":"verified with no commits"}}`})
+	worker := fakeModelIn(t, bin, "worker", "git status --short", []string{
+		`{"name":"cv_done","arguments":{"summary":"verified with no commits"}}`})
 	sink := &snapSink{memSink: memSink{repo: repo}}
 	models := protocol.Models{Lead: lead, Worker: worker, TimeoutSeconds: 30, MaxRunSeconds: 3600}
-	res, err := Run(t.Context(), j, models, dir, sink)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	res, err := Run(ctx, j, models, dir, sink)
 	if err != nil || res.Status != "no_changes" {
 		t.Fatalf("run: %v %+v", err, res)
 	}

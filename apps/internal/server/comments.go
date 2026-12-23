@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -28,10 +29,21 @@ func (s *Server) Discussion(ctx context.Context, project, id string) (p.Item, []
 	return it, cs, err
 }
 
+// Comment records the user's reply on one issue. It holds that issue's
+// keyed write lock under the project's shared compatibility gate, so a user
+// replying on issue B never waits for issue A's blocked Host call, while the
+// same issue stays serialized with the Lead's questions, Act decisions and
+// asynchronous receipts — postComment itself never locks, so the nested
+// same-issue path (leadComment, Act's reply recording, body adoption)
+// cannot self-deadlock. The issue's existence is re-checked after the wait:
+// a reply that queued behind a long-held issue lock still lands only on a
+// live issue.
 func (s *Server) Comment(ctx context.Context, project, id string, c p.Comment) error {
-	unlock := s.pl(project)
-	unlock.Lock()
-	defer unlock.Unlock()
+	unlock, err := s.lockIssue(ctx, project, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	h := s.hosts[project]
 	if h == nil || id == "" || c.Role != "user" {
 		return errors.New("invalid issue comment")
@@ -60,7 +72,7 @@ func (s *Server) postComment(ctx context.Context, project, id string, c p.Commen
 
 // Only a current Team can write as Lead, and only to its own Issue.
 func (s *Server) leadComment(ctx context.Context, key string, c p.Comment) error {
-	j, unlock, err := s.locked(key)
+	j, unlock, err := s.locked(ctx, key)
 	if err != nil {
 		return err
 	}
@@ -207,7 +219,11 @@ func (s *Server) started(key string) error {
 	*l = n
 	it := p.Item{Project: l.Job.Project.Name, Issue: l.Job.Issue, Status: "running"}
 	s.progressChanged(it.Project, it.Issue, true)
-	s.announce(key, "start", it, "✅ Team 已领取 Issue #"+it.Issue.ID+"，开始干活了。")
+	team := "Team"
+	if l.RunnerName != "" {
+		team = l.RunnerName + " 上的 Team"
+	}
+	s.announce(key, "start", it, "✅ Issue #"+it.Issue.ID+" 已由 "+team+" 领取，开始干活了。")
 	return nil
 }
 
@@ -247,7 +263,15 @@ func (s *Server) comments(ctx context.Context, key string) ([]p.Comment, error) 
 	if err != nil {
 		return nil, err
 	}
-	return teamComments(ctx, s.hosts[j.Project.Name], j.Issue.ID, d)
+	cs, err := teamComments(ctx, s.hosts[j.Project.Name], j.Issue.ID, d)
+	if err != nil {
+		return nil, err
+	}
+	cs = slices.Clone(cs)
+	for i := range cs {
+		cs[i].At = cs[i].At.UTC()
+	}
+	return cs, nil
 }
 
 // Old teams still running through a runner upgrade read the same thread.

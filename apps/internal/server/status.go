@@ -91,9 +91,13 @@ func (s *Server) heartbeat(snap p.RunnerSnapshot, execToken, adminPassword strin
 			return errors.New("runner fields must not carry credentials")
 		}
 	}
-	now := s.now()
+	snap.StartedAt = snap.StartedAt.UTC()
+	if _, err := snap.StartedAt.MarshalJSON(); err != nil {
+		return errors.New("runner started_at is not representable in UTC")
+	}
 	s.runnersMu.Lock()
 	defer s.runnersMu.Unlock()
+	now := s.now()
 	if _, known := s.runners[snap.ID]; !known {
 		// A new ID reclaims the stale history, so no live node is ever
 		// dropped to make room while lost nodes stay visible long past
@@ -115,6 +119,9 @@ type runnerView struct {
 }
 
 type teamView struct {
+	Stage      string          `json:"stage"`
+	RunnerID   string          `json:"runner_id,omitempty"`
+	RunnerName string          `json:"runner_name,omitempty"`
 	Project    string          `json:"project"`
 	Issue      string          `json:"issue"`
 	Title      string          `json:"title,omitempty"`
@@ -151,10 +158,11 @@ type projectView struct {
 }
 
 type statusView struct {
-	Runners  []runnerView  `json:"runners"`
-	Teams    []teamView    `json:"teams"`
-	Projects []projectView `json:"projects"`
-	Channels p.Channels    `json:"channels"`
+	Runners           []runnerView              `json:"runners"`
+	Teams             []teamView                `json:"teams"`
+	Projects          []projectView             `json:"projects"`
+	Channels          p.Channels                `json:"channels"`
+	AuditPreservation p.AuditPreservationStatus `json:"audit_preservation"`
 }
 
 // runnerViews projects the registry: the copies happen inside the lock, the
@@ -165,7 +173,7 @@ func (s *Server) runnerViews(now time.Time) []runnerView {
 	for _, rec := range s.runners {
 		out = append(out, runnerView{
 			RunnerSnapshot: rec.snap,
-			LastSeen:       rec.lastSeen,
+			LastSeen:       rec.lastSeen.UTC(),
 			Online:         now.Before(rec.lastSeen.Add(runnerOfflineAfter)),
 		})
 	}
@@ -201,6 +209,9 @@ func (s *Server) activeTeams(now time.Time) []teamView {
 			continue
 		}
 		out = append(out, teamView{
+			Stage:      activeTeamStage(l),
+			RunnerID:   l.RunnerID,
+			RunnerName: l.RunnerName,
 			Project:    l.Job.Project.Name,
 			Issue:      issueRef(l.Job.Issue.ID),
 			Title:      issueTitle(l.Job.Issue.Title),
@@ -218,6 +229,18 @@ func (s *Server) activeTeams(now time.Time) []teamView {
 		return out[a].Issue < out[b].Issue
 	})
 	return out
+}
+
+func activeTeamStage(l *lease) string {
+	if l.Job.Queue != nil {
+		return "队列重验"
+	}
+	it := p.Item{Status: "starting", QuestionID: l.QuestionID}
+	if l.Started {
+		it.Status = "running"
+	}
+	stage, _ := progressStage(it, l.snapshot, scanLive(l.snapshot), nil)
+	return stage
 }
 
 // laneFixedNote returns the fixed display note of a known lane stage. The
@@ -259,7 +282,7 @@ func queueWait(d *decision, now time.Time) *queueWaitView {
 		Kind:   w.Kind,
 		Fault:  w.Fault,
 		Count:  w.Count,
-		Next:   w.Next,
+		Next:   w.Next.UTC(),
 		Reason: waitReason(w.Reason),
 	}
 }
@@ -354,10 +377,11 @@ func (s *Server) statusSnapshot(ctx context.Context, desk http.Handler) statusVi
 	}
 	now := s.now()
 	return statusView{
-		Runners:  s.runnerViews(now),
-		Teams:    s.activeTeams(now),
-		Projects: s.projectViews(ctx, now),
-		Channels: channels,
+		Runners:           s.runnerViews(now),
+		Teams:             s.activeTeams(now),
+		Projects:          s.projectViews(ctx, now),
+		Channels:          channels,
+		AuditPreservation: s.AuditPreservationStatus(ctx),
 	}
 }
 

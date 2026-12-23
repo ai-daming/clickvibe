@@ -78,7 +78,7 @@ func TestRoleFilesystemIsolation(t *testing.T) {
 		t.Run(m.role+"/model", func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
-			_, out, err := newSession(ctx, tm, m, false).run(m.argv, m.wt, "role isolation probe\n")
+			_, out, err := newSession(ctx, tm, m, false).run(m.argv, m.wt, "role isolation probe\n", launchSwitch{})
 			if err != nil || strings.TrimSpace(out) != "ok" {
 				t.Fatalf("model %s: %v\n%s", m.id, err, out)
 			}

@@ -443,34 +443,28 @@ func TestModelAuthFailureIsNotAutoWait(t *testing.T) {
 
 // The classification itself sits at the command source: a CLI failure
 // whose stderr names a rate limit is typed transient; a refusal naming
-// credentials or billing is not.
+// credentials or billing is not. The shell runs with a temporary directory
+// as its working directory so the path-bounded assertion keeps its meaning
+// without writing an intermediate script.
 func TestRunCommandClassifiesTransientStderr(t *testing.T) {
 	t.Parallel()
 	bin := t.TempDir()
-	limited := filepath.Join(bin, "limited")
-	os.WriteFile(limited, []byte("#!/bin/sh\necho 'API Error: 429 rate_limit_error' >&2\nexit 1\n"), 0o755)
-	_, err := runCommand(context.Background(), []string{limited}, "", "", nil)
+	_, err := runCommand(context.Background(), []string{"/bin/sh", "-c", "echo 'API Error: 429 rate_limit_error' >&2\nexit 1\n"}, bin, "", nil)
 	if err == nil || !protocol.IsTransient(err) {
 		t.Fatalf("a rate-limited command failure is typed transient: %v", err)
 	}
 	if strings.Contains(err.Error(), bin) {
 		t.Fatalf("the cause stays bounded to the message: %v", err)
 	}
-	auth := filepath.Join(bin, "auth")
-	os.WriteFile(auth, []byte("#!/bin/sh\necho 'Error: invalid api key' >&2\nexit 1\n"), 0o755)
-	_, err = runCommand(context.Background(), []string{auth}, "", "", nil)
+	_, err = runCommand(context.Background(), []string{"/bin/sh", "-c", "echo 'Error: invalid api key' >&2\nexit 1\n"}, bin, "", nil)
 	if err == nil || protocol.IsTransient(err) {
 		t.Fatalf("an authentication refusal is never transient: %v", err)
 	}
-	billing := filepath.Join(bin, "billing")
-	os.WriteFile(billing, []byte("#!/bin/sh\necho 'error: insufficient_quota: check your plan and billing details' >&2\nexit 1\n"), 0o755)
-	_, err = runCommand(context.Background(), []string{billing}, "", "", nil)
+	_, err = runCommand(context.Background(), []string{"/bin/sh", "-c", "echo 'error: insufficient_quota: check your plan and billing details' >&2\nexit 1\n"}, bin, "", nil)
 	if err == nil || protocol.IsTransient(err) {
 		t.Fatalf("a permanent billing quota is never transient: %v", err)
 	}
-	plain := filepath.Join(bin, "plain")
-	os.WriteFile(plain, []byte("#!/bin/sh\nexit 3\n"), 0o755)
-	_, err = runCommand(context.Background(), []string{plain}, "", "", nil)
+	_, err = runCommand(context.Background(), []string{"/bin/sh", "-c", "exit 3\n"}, bin, "", nil)
 	if err == nil || protocol.IsTransient(err) {
 		t.Fatalf("a bare exit status carries no transient claim: %v", err)
 	}
@@ -484,12 +478,11 @@ func TestRunCommandClassifiesFromRawStderrBeforeBounding(t *testing.T) {
 	t.Parallel()
 	bin := t.TempDir()
 	// ~18 KiB of padding, then the decisive line at the end.
-	script := filepath.Join(bin, "late-limit")
+	script := "i=0\nwhile [ $i -lt 300 ]; do echo 'padding line for the one-line bounding window 0123456789' >&2; i=$((i+1)); done\necho 'you have exceeded a secondary rate limit' >&2\nexit 1\n"
 	// The decisive wording sits at the very end: the one-line bounding cuts
 	// exactly the last bytes after the error prefix, so classifying the
 	// bounded line would keep only its headless remains.
-	os.WriteFile(script, []byte("#!/bin/sh\ni=0\nwhile [ $i -lt 300 ]; do echo 'padding line for the one-line bounding window 0123456789' >&2; i=$((i+1)); done\necho 'you have exceeded a secondary rate limit' >&2\nexit 1\n"), 0o755)
-	_, err := runCommand(context.Background(), []string{script}, "", "", nil)
+	_, err := runCommand(context.Background(), []string{"/bin/sh", "-c", script}, bin, "", nil)
 	if err == nil || !protocol.IsTransient(err) {
 		t.Fatalf("the rate-limit wording at the tail must classify before bounding: %v", err)
 	}
@@ -499,9 +492,7 @@ func TestRunCommandClassifiesFromRawStderrBeforeBounding(t *testing.T) {
 	}
 	// And the same single judgment: a refusal in the exit error must not
 	// be overridden by retryable padding, and a refusal anywhere wins.
-	mixed := filepath.Join(bin, "mixed")
-	os.WriteFile(mixed, []byte("#!/bin/sh\necho 'Error: invalid api key' >&2\nexit 1\n"), 0o755)
-	_, err = runCommand(context.Background(), []string{mixed}, "", "", nil)
+	_, err = runCommand(context.Background(), []string{"/bin/sh", "-c", "echo 'Error: invalid api key' >&2\nexit 1\n"}, bin, "", nil)
 	if err == nil || protocol.IsTransient(err) {
 		t.Fatalf("the refusal decides: %v", err)
 	}

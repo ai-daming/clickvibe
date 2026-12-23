@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
@@ -27,9 +28,23 @@ func runIsolatedWithStdout(ctx context.Context, argv []string, dir, input string
 }
 
 func runIsolatedModelWithStdout(ctx context.Context, argv, rawArgv []string, dir, input string, env, endpoint []string, stdoutW io.Writer, capture *launchCapture, notify func(pid int), onOutput func()) (string, error) {
+	return runModelIsolated(ctx, argv, rawArgv, dir, input, env, endpoint, stdoutW, capture, notify, onOutput, nil)
+}
+
+// runModelIsolated is the shared body behind the one-shot and duplex model
+// launches: filesystem isolation, the managed-codex wrapper and the
+// temporary-directory environment are derived once. With send != nil the
+// caller streams input batches over stdin; otherwise the whole input
+// string is fed at Start.
+func runModelIsolated(ctx context.Context, argv, rawArgv []string, dir, input string, env, endpoint []string, stdoutW io.Writer, capture *launchCapture, notify func(pid int), onOutput func(), send func(context.Context, io.Writer) error) (string, error) {
 	boxed, err := sandboxArgv(argv, dir, writableDirs(env))
 	if err != nil {
 		return "", fmt.Errorf("filesystem isolation: %w", err)
+	}
+	if send != nil && len(argv) > 0 && filepath.Base(argv[0]) == "codex" {
+		if !(len(boxed) > len(argv) && slices.Equal(boxed[len(boxed)-len(argv):], argv)) {
+			return "", fmt.Errorf("filesystem isolation: Codex App Server must run inside the Runner sandbox")
+		}
 	}
 	managedCodex(boxed, argv)
 	for _, entry := range env {
@@ -38,19 +53,25 @@ func runIsolatedModelWithStdout(ctx context.Context, argv, rawArgv []string, dir
 			break
 		}
 	}
-	return runModelCommandWithStdout(ctx, boxed, rawArgv, dir, input, append(endpoint, env...), stdoutW, capture, notify, onOutput)
+	return runDuplex(ctx, boxed, rawArgv, dir, input, append(endpoint, env...), stdoutW, capture, notify, onOutput, send)
+}
+
+// runIsolatedModelDuplex launches a model CLI with the same isolation,
+// process group, temporary-environment and failure classification as the
+// one-shot path, but hands stdin to the caller's send goroutine for
+// streaming, multi-batch input. The raw stdout and stderr stay attributed
+// to the launch capture before any parsing; onOutput stays nil here so
+// raw-output heartbeats never mask the watchdog — the adapter taps the
+// non-blocking parser itself.
+func runIsolatedModelDuplex(ctx context.Context, argv, rawArgv []string, dir string, env, endpoint []string, stdoutW io.Writer, capture *launchCapture, notify func(int), send func(context.Context, io.Writer) error) (string, error) {
+	return runModelIsolated(ctx, argv, rawArgv, dir, "", env, endpoint, stdoutW, capture, notify, nil, send)
 }
 
 func (t *team) runCheck(ctx context.Context, argv []string, wt string) (string, error) {
-	// Worker IDs cannot contain '@'. Checks never reuse a member's scratch.
-	env, err := t.memberEnv(&member{id: "@checks"})
-	if err != nil {
-		return "", err
-	}
-	// A check is a subprocess of this claim too: record its group for the
-	// crash sweep, like every model session. The check command runs in its
-	// own group (Setpgid), so its pid is the group id.
-	return runIsolatedNotify(ctx, argv, wt, "", env, nil, t.recordSession, nil)
+	// Single authoritative check implementation: runCheckEvidence with the
+	// journal off is exactly the old isolated run — same sandbox, env,
+	// process group, error wording and stdout return.
+	return t.runCheckEvidence(ctx, argv, wt, nil, EvidenceIdent{}, checkEvidenceRun{})
 }
 
 // buildCache resolves the cache one member environment is built around:

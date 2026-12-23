@@ -104,6 +104,7 @@ func parseReclaimFact(data []byte, now time.Time) (reclaimFact, bool) {
 		f.Reason = storageFactCause(f.Reason)
 	}
 	f.Stale = now.Sub(f.At) > reclaimStaleAfter
+	f.At = f.At.UTC()
 	return f, true
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -9,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -44,6 +46,9 @@ func serve(file string) error {
 	if d.Decode(&cfg) != nil || d.Decode(new(any)) != io.EOF || !dialog.ValidURL(cfg.Server) || len(cfg.Model) == 0 || cfg.Model[0] == "" || cfg.ModelTimeout < 0 {
 		return errors.New("invalid intake configuration: check server, model and model_timeout")
 	}
+	if cfg.DataDir != "" && !filepath.IsAbs(cfg.DataDir) {
+		return errors.New("invalid intake configuration: data_dir must be absolute")
+	}
 	for i, a := range cfg.Transcribe {
 		if a == "" || i == 0 && strings.ContainsAny(a, "\x00") {
 			return errors.New("invalid intake configuration: transcribe must be a non-empty command")
@@ -57,6 +62,11 @@ func serve(file string) error {
 		return errors.New("cannot listen on intake address")
 	}
 	slog.Info("listening", "address", ln.Addr().String())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// Hand off any captured call evidence a previous process or archive
+	// outage left pending, then keep retrying without a new model call.
+	go intake.RunArchiveDrain(ctx, cfg, token, 5*time.Second)
 	srv := http.Server{Handler: intake.Handler(cfg, token), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 60 * time.Second, IdleTimeout: 90 * time.Second}
 	return srv.Serve(ln)
 }

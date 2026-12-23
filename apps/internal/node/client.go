@@ -24,9 +24,16 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
 
+var errLeaseExpired = errors.New("execution lease expired")
+
 const heartbeatGrace = 50 * time.Second
 
-var ErrRevoked = errors.New("server revoked execution claim")
+type revokedError struct{}
+
+func (*revokedError) Error() string       { return "server revoked execution claim" }
+func (*revokedError) WriteRejected() bool { return true }
+
+var ErrRevoked = &revokedError{}
 
 var errRestart = errors.New("server restart marker")
 
@@ -40,20 +47,32 @@ type serverFailure struct {
 
 func (e *serverFailure) Error() string   { return e.msg }
 func (e *serverFailure) Transient() bool { return e.transient }
+
+// WriteRejected distinguishes a response that definitively refused the write
+// before applying it from a transport failure whose outcome is unknown. A
+// 4xx response (other than 408) means the Server answered and kept nothing.
+func (e *serverFailure) WriteRejected() bool {
+	return e.status >= 400 && e.status < 500 && e.status != http.StatusRequestTimeout
+}
 func (e *serverFailure) LogValue() slog.Value {
 	return slog.StringValue(fmt.Sprintf("HTTP %d", e.status))
 }
 
 type Client struct {
+	runnerID                string
+	runnerName              string
+	storageAt               time.Time // advanced only by the serial storage reporter
 	server, token, key, dir string
 	http                    *http.Client
+	git                     *claimGit
 	logs                    sync.Mutex
 	snapMu                  sync.Mutex // serializes the tick sampler registration
 	teamSample              func() *p.TeamSnapshot
 	// bgLog receives the background failures that never reach an error
 	// return. NewClient seeds it with the process default; only Execute
 	// replaces it, before the client is shared with any goroutine.
-	bgLog *slog.Logger
+	bgLog       *slog.Logger
+	reportFault func(string, error)
 }
 
 func NewClient(url, token, claim, dir string) *Client {
@@ -68,6 +87,13 @@ func NewClient(url, token, claim, dir string) *Client {
 
 func (c *Client) post(ctx context.Context, op string, in, out any) error {
 	return c.send(ctx, op, in, out, true)
+}
+
+// opName strips an operation's query suffix so retry and timeout
+// classification sees the route, not its parameters.
+func opName(op string) string {
+	name, _, _ := strings.Cut(op, "?")
+	return name
 }
 
 // canRetry permits retries only for transport-level EOF/reset/refused/broken-pipe
@@ -88,8 +114,8 @@ func canRetry(op string, err error) bool {
 	if errors.As(err, &opErr) && opErr.Op == "dial" {
 		return true // connection never established: nothing was written
 	}
-	switch op {
-	case "base", "feedback", "comments", "issue", "tick", "event", "board":
+	switch opName(op) {
+	case "base", "feedback", "comments", "issue", "reviews", "tick", "event", "board":
 		return true // reads, claim renewal, and dedup-ID-guarded writes
 	}
 	return false // ambiguous writes must never be replayed
@@ -107,13 +133,27 @@ func (c *Client) send(ctx context.Context, op string, in, out any, wait bool) er
 	// admitting us; once admitted, doOnce applies its own full 31-min timeout.
 	deadline := time.Now().Add(31 * time.Minute)
 	lastContact := time.Now()
-	if op == "tick" {
+	if opName(op) == "tick" {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, heartbeatGrace)
 		defer cancel()
 	}
+	recovered := false
 	for delay := 100 * time.Millisecond; ; delay = min(delay*2, time.Second) {
 		err = c.doOnce(ctx, op, data, out)
+		if err == errLeaseExpired {
+			// A project request may wake before the heartbeat goroutine.
+			// The Server explicitly refused it before executing it, so it
+			// is safe to repeat the exact payload after a successful tick.
+			if recovered || opName(op) == "tick" {
+				return ErrRevoked
+			}
+			if err := c.tick(ctx); err != nil {
+				return err
+			}
+			recovered = true
+			continue
+		}
 		if err == nil || err == ErrRevoked || err == p.ErrIssueUnavailable {
 			return err
 		}
@@ -150,6 +190,12 @@ func (c *Client) send(ctx context.Context, op string, in, out any, wait bool) er
 	}
 }
 
+// setRunner is called before publishing the client to its goroutines.
+func (c *Client) setRunner(cfg Config) {
+	c.runnerID = RunnerID(cfg.Runtime)
+	c.runnerName = p.RunnerName(cfg.Name, c.token, c.key)
+}
+
 func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any) error {
 	restricted := op == p.ClaimQueue || op == p.ClaimWork
 	claim := op == p.ClaimAny || restricted
@@ -157,7 +203,7 @@ func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any) er
 	switch {
 	case claim:
 		timeout = 120 * time.Second
-	case op == "result":
+	case opName(op) == "result":
 		timeout = 31 * time.Minute
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
@@ -169,12 +215,19 @@ func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any) er
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("X-ClickVibe-Claim", c.key)
+	if c.runnerID != "" && (claim || opName(op) == "tick" || op == "diagnostic") {
+		req.Header.Set("X-ClickVibe-Runner-ID", c.runnerID)
+		req.Header.Set("X-ClickVibe-Runner-Name", c.runnerName)
+	}
 	resp, e := c.http.Do(req)
 	if e != nil {
 		return e
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == 409 {
+		if c.runnerID != "" && resp.Header.Get("X-ClickVibe-Lease-Expired") == "1" {
+			return errLeaseExpired
+		}
 		return ErrRevoked
 	}
 	if op == "issue" && resp.StatusCode == http.StatusNotFound {
@@ -251,10 +304,42 @@ func (c *Client) tick(ctx context.Context) error {
 	return c.post(ctx, "tick", c.teamSnapshot(), nil)
 }
 
+// SyncSnapshot performs one lease renewal carrying an explicit snapshot,
+// outside the 12-second tick loop. The team calls it at member-registration
+// points, before any session of the registered members starts, so the
+// Server's board identity binding is established before a member can act;
+// the caller supplies the sample so a busy team lock can never silently
+// yield no roster at exactly the point where the binding must exist. Unlike
+// the best-effort periodic tick it never degrades to a plain renewal: a nil
+// sample, absent member list, or oversized body is an error, because a
+// renewal without the roster would leave the binding unestablished.
+func (c *Client) SyncSnapshot(ctx context.Context, get func() *p.TeamSnapshot) error {
+	var snap *p.TeamSnapshot
+	if get != nil {
+		snap = get()
+	}
+	if snap == nil {
+		return errors.New("team snapshot unavailable")
+	}
+	if len(snap.Members) == 0 {
+		return errors.New("team snapshot has no members")
+	}
+	b, err := json.Marshal(snap)
+	if err != nil {
+		return fmt.Errorf("encode team snapshot: %w", err)
+	}
+	if len(b) > p.MaxSnapshotBytes {
+		return errors.New("team snapshot exceeds size bound")
+	}
+	return c.post(ctx, "tick?bind=1", snap, nil)
+}
+
 func (c *Client) Base(ctx context.Context) (string, error) {
 	var tip string
-	err := c.post(ctx, "base", nil, &tip)
-	return tip, err
+	if err := c.post(ctx, "base", nil, &tip); err != nil {
+		return "", err
+	}
+	return tip, c.syncGit(ctx, tip)
 }
 func (c *Client) Feedback(ctx context.Context) (string, error) {
 	var fb string
@@ -310,14 +395,30 @@ func (c *Client) Propose(ctx context.Context, prop p.Proposal) error {
 	return c.post(ctx, "propose", prop, nil)
 }
 
-// RecordReview persists one formal review conclusion on the claim while the
-// run continues, so an interrupted run never loses what the reviewer already
+// RecordReview persists one formal review round on the claim while the run
+// continues, so an interrupted run never loses what the reviewer already
 // concluded. Like Spec and Propose it is an ambiguous write: a transport
-// failure after dispatch is never replayed. The Team treats a failed record
-// as a visible gap: an approval whose record did not land is never published
-// and never carried, and the next claim reads the Server's records back.
+// failure after dispatch is never replayed here. The Team checks the
+// authoritative history (ReviewRounds) before adopting the record or
+// re-submitting the exact same round, and an unconfirmed record stays a
+// visible gap: an approval whose record did not land is never published and
+// never carried.
 func (c *Client) RecordReview(ctx context.Context, r p.Review) error {
+	if r.ObjectDigest != "" {
+		if err := c.flush(ctx); err != nil {
+			return err
+		}
+	}
 	return c.post(ctx, "review", r, nil)
+}
+
+// ReviewRounds reads the issue's recorded formal review history under the
+// live claim. It is the authoritative fact the Team checks after a review
+// write whose outcome is unknown, before deciding whether the record landed
+// or the exact same record may be re-submitted.
+func (c *Client) ReviewRounds(ctx context.Context) (out []p.Review, err error) {
+	err = c.post(ctx, "reviews", nil, &out)
+	return out, err
 }
 func (c *Client) Board(ctx context.Context, r p.BoardRequest) (out []p.Post, e error) {
 	e = c.post(ctx, "board", r, &out)
@@ -352,19 +453,23 @@ func (c *Client) Log(ctx context.Context, event p.Event) error {
 	if err := store(path, event); err != nil {
 		return err
 	}
+	return c.tryLogs(ctx)
+}
+
+func (c *Client) tryLogs(ctx context.Context) error {
 	// Log is durable already. Only wait for reconnection on final flush.
 	if err := c.sendLogs(ctx, false); err != nil {
 		if errors.Is(err, ErrRevoked) {
 			return err
 		}
-		c.bgLog.Warn("log archive pending", "err", err)
+		c.bgLog.Warn("log archive pending", "err", c.localFailure(err))
 	}
 	return nil
 }
 func (c *Client) flush(ctx context.Context) error {
 	c.logs.Lock()
 	defer c.logs.Unlock()
-	return c.sendLogs(ctx, true)
+	return c.localFailure(c.sendLogs(ctx, true))
 }
 func (c *Client) sendLogs(ctx context.Context, wait bool) error {
 	files, e := os.ReadDir(c.dir)
@@ -372,20 +477,62 @@ func (c *Client) sendLogs(ctx context.Context, wait bool) error {
 		return e
 	}
 	for _, f := range files {
-		if !strings.HasPrefix(f.Name(), "pending-") {
+		if !pendingEntry(f.Name()) {
 			continue
 		}
 		path := filepath.Join(c.dir, f.Name())
 		var event p.Event
-		if err := load(path, &event); err != nil {
+		publish := strings.HasSuffix(f.Name(), pendingArtifactSuffix)
+		record := path
+		if publish {
+			if !f.IsDir() {
+				return errors.New("invalid pending artifact entry")
+			}
+			record = filepath.Join(path, "event.json")
+		}
+		if err := load(record, &event); err != nil {
 			return err
+		}
+		if publish {
+			if err := c.uploadArtifact(ctx, event, path, wait); err != nil {
+				return err
+			}
 		}
 		if err := c.send(ctx, "event", event, nil, wait); err != nil {
 			return err
 		}
-		if err := os.Remove(path); err != nil {
+		if publish && event.Kind == "artifact" {
+			if err := confirmArtifactUpload(c.dir, event.To); err != nil {
+				return err
+			}
+		}
+		// Retire the queue entry in a single rename; a crash cannot leave
+		// half of an acknowledged publish in the pending queue.
+		if publish {
+			if err := removePendingArtifact(c.dir, path); err != nil {
+				return err
+			}
+		} else if err := os.Remove(path); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (c *Client) retryPendingLogs(ctx context.Context) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if c.logs.TryLock() {
+				attempt, cancel := context.WithTimeout(ctx, p.ArtifactTimeout)
+				_ = c.tryLogs(attempt)
+				cancel()
+				c.logs.Unlock()
+			}
+		}
+	}
 }

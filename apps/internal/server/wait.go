@@ -8,16 +8,14 @@ package server
 // Server rebuilds. While the wait runs, the issue's claim stays released
 // and its lane position keeps the order; the pass that finds the wait due
 // re-drives exactly the interrupted step, whose own reads re-verify the
-// remote truth before anything writes. Past the recovery window the issue
-// pauses for a human — the resume re-enters the same chain from its
-// recorded receipts.
+// remote truth before anything writes. When the retry budget is spent,
+// the issue pauses for a human — the resume re-enters the same chain from
+// its recorded receipts.
 //
-// One delivery chain has one budget. Failures of different interrupted
-// steps — a claim read, then a model outage, then a lost reconciliation
-// read — accumulate in the same chain: only a stage that genuinely
-// completed (a write the reads confirmed, a delivery step that advanced)
-// opens the next segment with a fresh count and window. A chain that
-// merely changes which step it lost can never evade the bound.
+// Failures of different interrupted steps accumulate until recovery,
+// such as a confirmed delivery stage or a stable resumed session. A
+// hosted-CI pending verdict is a successful read and has its own budget
+// of polls, which persists through intervening read faults.
 
 import (
 	"context"
@@ -28,12 +26,10 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// The recovery window: at most maxWaitCount automatic retries, and never
-// longer than maxWaitWindow from the first failure of the chain. A chain
-// that exhausts either bound pauses for a human instead of looping.
 const (
 	maxWaitCount          = 6
-	maxWaitWindow         = time.Hour
+	maxCIWaitCount        = 30
+	stableRunResetWindow  = 10 * time.Minute
 	maxExplicitWaitWindow = 6 * time.Hour
 	retryAtBuffer         = 15 * time.Second
 	// waitBudget is the rendering budget of one wait line. It matches the
@@ -72,15 +68,16 @@ type extWait struct {
 	Cand string `json:"cand,omitempty"`
 	// Fault marks a checks-kind wait armed by a transient external read
 	// failure (the merge gate's own read was lost, a lane read failed)
-	// rather than a genuine hosted-CI pending verdict. The schedule is
-	// identical — the same kind, the same backoff — only the user-facing
-	// line differs: an external fault must not read as a normal CI wait.
-	// Records persisted before the field existed keep the CI wording.
+	// rather than a genuine hosted-CI pending verdict. Records persisted
+	// before the field existed are treated as normal CI waits.
 	Fault bool `json:"fault,omitempty"`
+	// Count tracks the current class of wait. While a fault interrupts CI
+	// polling, CIPolls holds the pending verdict count until polling resumes.
+	CIPolls int `json:"ci_polls,omitempty"`
 	// Progress stamps that a delivery stage genuinely completed since the
 	// last armed failure — a write the reads confirmed. The next failure of
 	// a different interrupted step then opens a fresh segment: the completed
-	// stage never passes its spent window or count to the next one.
+	// stage never passes its retry budget to the next one.
 	Progress bool `json:"progress,omitempty"`
 	// Approval marks a checks-kind wait that guards a human approval gate:
 	// the candidate waits for the hosted CI to pass before anyone is asked
@@ -89,19 +86,22 @@ type extWait struct {
 	Approval bool `json:"approval,omitempty"`
 }
 
+func (w *extWait) isCI() bool {
+	return w.Kind == "checks" && !w.Fault
+}
+
 // waitBackoff is the delay before retry number n. Every first retry waits
 // the base delay — the failure was just observed live, so even the
 // hosted-CI wait never re-drives in the same breath — and each further
 // retry doubles, bounded at sixteen minutes. A hosted-CI wait keeps a
 // tighter schedule: regular CI finishes within a couple of minutes, so a
 // missed poll must not stretch the next re-drive to minutes of idle wait
-// the CI did not need; the cap keeps it at most two minutes between
-// checks while the recovery window still bounds the whole chain.
+// the CI did not need; the cap keeps it at most two minutes between checks.
 func waitBackoff(n int, kind string) time.Duration {
 	if n <= 1 {
 		return 30 * time.Second
 	}
-	d := time.Duration(1<<uint(n-1)) * 30 * time.Second
+	d := (30 * time.Second) << min(n-1, 5)
 	ceiling := 16 * time.Minute
 	if kind == "checks" {
 		ceiling = 2 * time.Minute
@@ -132,14 +132,10 @@ func tailWithin(s string, budget int) string {
 // second time.
 func waitLine(w *extWait) string {
 	head := "外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 " + strconv.Itoa(w.Count) + " 次）："
-	// A checks-kind wait is a normal hosted-CI wait only when it was armed
-	// from a genuine pending verdict; one armed by a transient external
-	// read failure (Fault) keeps the same schedule but shows the fault
-	// wording, so a lost GitHub read never masquerades as healthy CI.
-	if w.Kind == "checks" && !w.Fault {
-		head = "正在等待 CI 检查完成，通过后自动合入，无需人工介入（第 " + strconv.Itoa(w.Count) + " 次复检）："
+	if w.isCI() {
+		head = "正在等待 CI 检查完成，通过后自动合入，无需人工介入（已查询 " + strconv.Itoa(w.Count) + " 次）："
 		if w.Approval {
-			head = "正在等待 CI 检查完成，通过后将进入人工审批，无需人工介入（第 " + strconv.Itoa(w.Count) + " 次复检）："
+			head = "正在等待 CI 检查完成，通过后将进入人工审批，无需人工介入（已查询 " + strconv.Itoa(w.Count) + " 次）："
 		}
 	}
 	// The cause the user reads is the short Chinese summary when the stored
@@ -169,13 +165,10 @@ const (
 )
 
 // armWait records one more waitable failure of the delivery chain and
-// either schedules the next automatic retry or, past the recovery window,
-// pauses the issue for a human. The chain accumulates across interrupted
-// steps: a failure of a different step continues the same chain — its
-// count and spent time still bound it — unless the chain carries the
-// Progress stamp of a genuinely completed stage, which opens the next
-// segment with its own count and first-failure time. The decision record
-// is the only write: a restarted Server resumes the same schedule from it.
+// schedules the next automatic retry or pauses the issue for a human.
+// Across interrupted steps, failures accumulate until a recovery or a
+// confirmed stage completion. A restarted Server resumes the schedule
+// from the decision record.
 func (s *Server) armWait(ctx context.Context, pr p.Project, i p.Issue, d *decision, kind, reason string, proof writeProof) error {
 	// Every arm through here is a transient external failure of the
 	// interrupted step; a checks kind it produces is a fault, never a
@@ -185,8 +178,7 @@ func (s *Server) armWait(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 
 // armCIWait arms the one genuine hosted-CI wait: the merge gate's own
 // pre-merge read served a pending verdict, the merge was never issued, and
-// the backoff only re-reads the gate. Same kind and schedule as a faulted
-// checks wait; only the user-facing line presents it as normal CI.
+// the backoff only re-reads the gate.
 func (s *Server) armCIWait(ctx context.Context, pr p.Project, i p.Issue, d *decision, reason string) error {
 	return s.armWaitUntil(ctx, pr, i, d, "checks", reason, proofPreWrite, time.Time{}, false, false)
 }
@@ -199,28 +191,42 @@ func (s *Server) armCIApprovalWait(ctx context.Context, pr p.Project, i p.Issue,
 }
 
 func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *decision, kind, reason string, proof writeProof, retryAt time.Time, fault, approval bool) error {
-	now := s.now()
+	now := s.now().UTC()
 	w := d.Wait
 	switch {
 	case w == nil, w.Progress:
 		// A first failure, or the first failure after a completed stage:
 		// both open a fresh chain.
-		w = &extWait{Kind: kind, First: now, Rewrite: proof == proofPreWrite, Approval: approval}
+		w = &extWait{First: now, Rewrite: proof == proofPreWrite}
 	case proof == proofPreWrite:
 		w.Rewrite = true
 	case proof == proofWritten:
 		w.Rewrite = false
 	}
+	wasCI := w.isCI()
 	if approval {
 		w.Approval = true
 	}
 	w.Progress = false
 	w.Kind, w.Reason = kind, reason
 	w.Fault = fault
+	limit := maxWaitCount
+	if w.isCI() {
+		limit = maxCIWaitCount
+		if !wasCI {
+			// A pending verdict confirms that the gate read recovered.
+			w.Count, w.CIPolls = w.CIPolls, 0
+		}
+	} else if wasCI {
+		w.CIPolls, w.Count = w.Count, 0
+	}
 	w.Count++
+	if w.Count > limit {
+		return s.pauseWait(ctx, pr, i, d, w)
+	}
 	if !retryAt.IsZero() && retryAt.After(now) && retryAt.Sub(now) <= maxExplicitWaitWindow {
-		next := retryAt.Add(retryAtBuffer)
-		if w.Count > maxWaitCount || next.Sub(w.First) > maxExplicitWaitWindow+time.Minute {
+		next := retryAt.Add(retryAtBuffer).UTC()
+		if next.Sub(w.First) > maxExplicitWaitWindow+time.Minute {
 			return s.pauseWait(ctx, pr, i, d, w)
 		}
 		w.Next = next
@@ -231,9 +237,6 @@ func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *d
 		return d.save(ctx, pr, i.ID)
 	}
 	w.ExplicitUntil = time.Time{}
-	if w.Count > maxWaitCount || now.Sub(w.First)+waitBackoff(w.Count, kind) > maxWaitWindow {
-		return s.pauseWait(ctx, pr, i, d, w)
-	}
 	w.Next = now.Add(waitBackoff(w.Count, kind))
 	d.Wait = w
 	d.Detail = waitLine(w)
@@ -247,18 +250,13 @@ func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *d
 	return d.save(ctx, pr, i.ID)
 }
 
-// waitSpent reports whether a due wait has exhausted the recovery window:
-// the pass must stop the line before it re-drives — a re-drive past the
-// window could write outward before the next observed failure's armWait
-// ever paused it.
-func waitSpent(d *decision, now time.Time) bool {
-	if d.Wait == nil || now.Before(d.Wait.Next) {
-		return false
-	}
-	if !d.Wait.ExplicitUntil.IsZero() {
-		return now.Sub(d.Wait.First) > maxExplicitWaitWindow+time.Minute
-	}
-	return now.Sub(d.Wait.First) > maxWaitWindow
+// explicitWaitSpent bounds a provider-scheduled retry. Ordinary waits
+// only spend an attempt when a retry actually runs and observes a failure
+// or another pending CI verdict.
+func explicitWaitSpent(d *decision, now time.Time) bool {
+	w := d.Wait
+	return w != nil && !w.ExplicitUntil.IsZero() && !now.Before(w.Next) &&
+		now.Sub(w.First) > maxExplicitWaitWindow+time.Minute
 }
 
 // pauseWait converts an exhausted wait into the graceful stop: the lane

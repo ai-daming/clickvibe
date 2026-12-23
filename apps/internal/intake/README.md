@@ -6,6 +6,15 @@ Server 将未绑定的讨论通过 `POST /v1/discuss` 发给 Intake。双方用�
 
 讨论模型由 `intake.json` 的 `model` 配置。执行 Lead 使用 Runner 的 `models.lead`，领取后依据 Issue 开工。私聊内容、历史草稿和附件原件不会自动交给 Team。
 
+### 每次模型调用的永久留证
+
+每次实际模型调用（讨论、草稿授权核实、开工意愿核实、确认前查重）都在响应前写入调用者的本地耐久 spool，再通过 Server 私有归档接口按原会话保存：原始输入输出、工具调用与结果、所读材料的引用与原件 digest、可取得的原生会话原件、用量、判断结果、失败阶段与脱敏原因，并关联触发消息、草稿版本和实际 Issue。留证是内建行为，没有关闭、抽样或绕过配置；归档暂不可用时讨论照常返回，本地保留原件并在重启或下一次请求时补送，补送只重发已捕获的记录与附件，不重跑模型或重复建单。
+
+- 调用目录无法创建、已被占用或原始输入未能持久化时直接失败，不启动模型；输出持久化暂不可写时保留完整待恢复记录，恢复后补写归档。已有调用目录的重试只会回放本地留证，不会启动第二次模型。
+- 支持 Codex、Claude Code、Pi 的原生会话白名单采集；旧 `intake.json` 中的 `--ephemeral`、`--no-session-persistence`、`--no-session`（含 `=true`）在启动前自动移除，无需人工改配置，显式 `=false` 与 `--` 之后的参数保持不变。
+- 私有 CLI 状态目录位于调用 spool 内，原生会话字节复制并持久化后才删除；进程在调用或归档中途退出时，下次启动从同一 spool 打捞已写出的原件并如实标记中断阶段与缺失。
+- `data_dir` 为可选配置，指定 Intake 状态根目录；省略时使用当前用户的配置目录（如 `~/.config/clickvibe-intake` 或 macOS `Application Support/clickvibe-intake`），旧配置无需改动。
+
 ### 进程间接口
 
 Intake 的 `POST /v1/discuss` 只接受 Server 发起的单轮讨论或草稿确认。Server 的回调接口在 `/api/v1/intake/` 下，除了 Bearer 还要携带本轮的 `X-Intake-Scope`。本轮结束后标识失效，错误响应不回传服务端原始诊断。
@@ -17,6 +26,9 @@ Intake 的 `POST /v1/discuss` 只接受 Server 发起的单轮讨论或草稿确
 | POST | `source` | 首次打开目标分支快照，后续按同一提交查文件、搜索或读取 |
 | GET | `material` | 只按当前会话已有的附件 ID 返回原件 |
 | POST | `create` | 使用项目、标题、正文、`request_id` 建单，成功后由 Server 保存绑定 |
+| POST | `archive` | 写入本次模型调用留证记录（Bearer + 持久化归档凭证/本轮 scope） |
+| POST | `archive/attachment` | 按会话归档原生会话等原件字节，返回 digest 与大小 |
+| GET | `archive/records`、`archive/attachment` | 仅在原会话权限内回读归档记录和原件 |
 
 ## Web / API
 

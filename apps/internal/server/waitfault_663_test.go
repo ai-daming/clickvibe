@@ -3,9 +3,8 @@ package server
 // The two faces of a checks-kind wait (#663): a genuine hosted-CI pending
 // verdict reads as a normal CI wait, while a transient external read
 // failure of the same interrupted step — the stage whose pending marker is
-// "checks" — reads as the external fault it is. The schedule never
-// changes: the same kind, the same backoff, the same recovery window; only
-// the user-facing line distinguishes the healthy wait from the fault.
+// "checks" — reads as the external fault it is. Each uses its own count
+// and keeps the same short checks backoff.
 
 import (
 	"context"
@@ -42,13 +41,13 @@ func TestExternalFaultOnChecksStageRendersFaultNotCIWait(t *testing.T) {
 	gate := &ciFaultGate{pendingCIGate: &pendingCIGate{gated: &gated{fixture: f, state: "pending"},
 		err: pendingCIError{job: "apps", text: "必需检查 “apps” 尚未上报或仍在运行"}}}
 	s.hosts[pr.Name] = gate
+	now := time.Now()
+	s.now = func() time.Time { return now }
 	ctx := t.Context()
 	j, r := ready(t, s)
 	if err := s.Finish(ctx, j.Claim, r); err != nil {
 		t.Fatal(err)
 	}
-	// From here on, the due re-drive's stage read fails once transiently.
-	gate.lookupFail = 1
 	// The genuine pending verdict: the normal-CI line, no fault wording.
 	d := readDecisionOr(t, ctx, pr, j.Issue.ID)
 	if d.Wait == nil || d.Wait.Kind != "checks" || d.Wait.Fault {
@@ -62,42 +61,50 @@ func TestExternalFaultOnChecksStageRendersFaultNotCIWait(t *testing.T) {
 	if !strings.Contains(reply, "正在等待 CI 检查完成") || strings.Contains(reply, "外部服务暂时不可用") {
 		t.Fatalf("the genuine verdict reads as a normal CI wait: %q", reply)
 	}
-	// The due pass re-drives the checks stage and its read fails with a
-	// typed transient cause: same kind, same checks backoff, fault wording.
-	first := d.Wait.Next
-	advanceClock(t, s, time.Until(first)+time.Minute)
-	before := s.now()
+	// Run enough normal polls that sharing the fault budget would pause
+	// on the very first transient read error.
+	for n := 1; n <= maxWaitCount; n++ {
+		now = d.Wait.Next
+		if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
+			t.Fatal(err, job)
+		}
+		d = readDecisionOr(t, ctx, pr, j.Issue.ID)
+		if d.Wait == nil || !d.Wait.isCI() || d.Wait.Count != n+1 {
+			t.Fatalf("normal poll %d: %+v", n, d.Wait)
+		}
+	}
+	gate.lookupFail = 1
+	now = d.Wait.Next
 	if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
 		t.Fatal(err, job)
 	}
 	d = readDecisionOr(t, ctx, pr, j.Issue.ID)
-	if d.Wait == nil || d.Wait.Kind != "checks" || !d.Wait.Fault || d.Wait.Count != 2 {
-		t.Fatalf("the transient read failure stays in the checks chain as a fault: %+v", d.Wait)
+	if d.Hold == "paused" || d.Wait == nil || d.Wait.Kind != "checks" || !d.Wait.Fault || d.Wait.Count != 1 {
+		t.Fatalf("the first fault starts its own count: hold=%q wait=%+v", d.Hold, d.Wait)
 	}
-	if back := d.Wait.Next.Sub(before); back <= 0 || back > waitBackoff(2, "checks")+retryAtBuffer {
-		t.Fatalf("the fault keeps the checks backoff schedule: waited %s, want %s", back, waitBackoff(2, "checks"))
+	if back := d.Wait.Next.Sub(now); back != waitBackoff(1, "checks") {
+		t.Fatalf("the fault uses the first checks delay: got %s, want %s", back, waitBackoff(1, "checks"))
 	}
 	it, err = s.Item(ctx, pr.Name, j.Issue.ID)
 	if err != nil || it.Status != "blocked" {
 		t.Fatalf("the faulted wait still reads as an automatic wait: %+v %v", it, err)
 	}
 	reply = it.Reply()
-	if !strings.Contains(reply, "无需人工介入") || !strings.Contains(reply, "自动复检") || !strings.Contains(reply, "将于") {
+	if !strings.Contains(reply, "无需人工介入") || !strings.Contains(reply, "正在自动退避重试") || !strings.Contains(reply, "将于") {
 		t.Fatalf("the external fault names the automatic retry and its display-zone moment: %q", reply)
 	}
-	if strings.Contains(reply, "正在等待 CI 检查完成") || strings.Contains(reply, "自动合入") {
+	if strings.Contains(reply, "正在等待 CI 检查完成") || strings.Contains(reply, "自动合入") || strings.Contains(reply, "复检") {
 		t.Fatalf("a lost external read never masquerades as a healthy CI wait: %q", reply)
 	}
 	// The next due pass re-drives the gate and CI is pending again: the
 	// genuine verdict returns the normal-CI line in the same chain.
-	next := d.Wait.Next
-	advanceClock(t, s, time.Until(next)+time.Minute)
+	now = d.Wait.Next
 	if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
 		t.Fatal(err, job)
 	}
 	d = readDecisionOr(t, ctx, pr, j.Issue.ID)
-	if d.Wait == nil || d.Wait.Kind != "checks" || d.Wait.Fault || d.Wait.Count != 3 {
-		t.Fatalf("the fresh pending verdict restores the CI wait in the chain: %+v", d.Wait)
+	if d.Wait == nil || !d.Wait.isCI() || d.Wait.Count != maxWaitCount+2 {
+		t.Fatalf("the recovered read resumes the existing CI poll count: %+v", d.Wait)
 	}
 	it, err = s.Item(ctx, pr.Name, j.Issue.ID)
 	if err != nil {
@@ -106,6 +113,21 @@ func TestExternalFaultOnChecksStageRendersFaultNotCIWait(t *testing.T) {
 	reply = it.Reply()
 	if !strings.Contains(reply, "正在等待 CI 检查完成") || strings.Contains(reply, "外部服务暂时不可用") {
 		t.Fatalf("the genuine verdict reads as a normal CI wait again: %q", reply)
+	}
+	gate.lookupFail = maxWaitCount + 1
+	for n := 1; n <= maxWaitCount+1; n++ {
+		now = d.Wait.Next
+		if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
+			t.Fatal(err, job)
+		}
+		d = readDecisionOr(t, ctx, pr, j.Issue.ID)
+		if d.Wait == nil || d.Wait.Kind != "checks" || !d.Wait.Fault ||
+			d.Wait.Count != n || (d.Hold == "paused") != (n > maxWaitCount) {
+			t.Fatalf("checks fault %d: hold=%q wait=%+v", n, d.Hold, d.Wait)
+		}
+	}
+	if f.merges != 0 {
+		t.Fatalf("the merge write never ran: %d merges", f.merges)
 	}
 }
 
@@ -133,8 +155,8 @@ func TestWaitLineDistinguishesFaultedChecksWait(t *testing.T) {
 	ci := fault
 	ci.Fault = false
 	line = waitLine(&ci)
-	if !strings.Contains(line, "正在等待 CI 检查完成") || strings.Contains(line, "外部服务暂时不可用") {
-		t.Fatalf("a genuine checks wait shows the CI wording: %q", line)
+	if !strings.Contains(line, "正在等待 CI 检查完成") || !strings.Contains(line, "已查询 1 次") || strings.Contains(line, "外部服务暂时不可用") || strings.Contains(line, "复检") {
+		t.Fatalf("a genuine checks wait shows the query wording: %q", line)
 	}
 	// A record persisted before the fault field existed carries no fault
 	// mark — the zero value above — and keeps the CI wording, so stored

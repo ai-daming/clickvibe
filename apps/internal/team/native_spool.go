@@ -36,6 +36,14 @@ func spoolNativeCapture(spoolDir string, plan nativeCapturePlan, rawStdout []byt
 		spooled = append(spooled, file)
 	}
 	ev := buildNativeEvidence(plan, spooled, rawStdout, gaps)
+	// Per-request usage facts: derived only from the evidence above,
+	// written next to it and summarized inside it. A failure is a spool
+	// failure like an evidence write failure, never silently dropped.
+	counts, err := writeUsageFacts(spoolDir, ev, plan.Launch)
+	if err != nil {
+		return ev, err
+	}
+	ev.UsageCounts = &counts
 	if err := writeNativeEvidence(spoolDir, ev); err != nil {
 		return ev, err
 	}

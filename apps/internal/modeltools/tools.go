@@ -38,10 +38,41 @@ func Reply(text string, err error) Result {
 	return Result{[]map[string]string{{"type": "text", "text": text}}, err != nil}
 }
 
+// ToolReport is one native-tool lifecycle notification from a CLI
+// extension. Every field is the CLI-visible fact the extension observed:
+// the tool name, its call id (the pairing key), the actual arguments and
+// raw result, whether the CLI reported an error, timing when the CLI
+// provided it, and any explicitly named capture gap. Absent facts stay
+// absent; the observer never invents them.
+type ToolReport struct {
+	Stage           string          `json:"stage"`
+	Tool            string          `json:"tool"`
+	CallID          string          `json:"call_id"`
+	ParentCallID    string          `json:"parent_call_id"`
+	Source          string          `json:"source"`
+	Args            json.RawMessage `json:"args"`
+	Result          json.RawMessage `json:"result"`
+	IsError         *bool           `json:"is_error"`
+	DurationMS      *int64          `json:"duration_ms"`
+	DurationSource  string          `json:"duration_source"`
+	FullOutput      *string         `json:"full_output"`
+	FullOutputError string          `json:"full_output_error"`
+	Gaps            []string        `json:"gaps"`
+}
+
 type Handler struct {
 	Command     func(command, stage, output string) bool
+	Tool        func(report ToolReport) bool
 	Definitions []Definition
 	Call        func(id, name string, args json.RawMessage) Result
+	// Steer and Confirm are the internal Pi steering entry (#737). They
+	// are never registered as model tools and never listed: the extension
+	// claims pending input at a turn boundary and confirms it only once
+	// the message actually entered the model context. Steer returns
+	// (id, body); an empty id means nothing pending. Confirm marks the
+	// batch as seen; unknown or late ids are no-ops.
+	Steer   func() (id, body string)
+	Confirm func(id string)
 }
 
 type Endpoint struct {
@@ -55,6 +86,14 @@ func (s Handler) Start(dir string, argv []string) (*Endpoint, error) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
+	}
+	// The steering entry is live only for the actual Pi launch (#737): the
+	// decision keys on this invocation's argv, not on the member's
+	// configured identity, so failover between CLIs never mismatches. A
+	// non-Pi endpoint answers the steering methods with -32601 and its
+	// extension is never told steering exists.
+	if len(argv) == 0 || filepath.Base(argv[0]) != "pi" {
+		s.Steer, s.Confirm = nil, nil
 	}
 
 	path := "/mcp/" + rand.Text()
@@ -78,10 +117,13 @@ type rpcRequest struct {
 	ID      json.RawMessage `json:"id"`
 	Method  string          `json:"method"`
 	Params  struct {
-		Name                   string          `json:"name"`
-		Arguments              json.RawMessage `json:"arguments"`
-		Protocol               string          `json:"protocolVersion"`
-		Command, Stage, Output string
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+		Protocol  string          `json:"protocolVersion"`
+		ID        string          `json:"id"`
+		Command   string          `json:"command"`
+		Output    string          `json:"output"`
+		ToolReport
 	} `json:"params"`
 }
 
@@ -96,13 +138,28 @@ func (s Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req rpcRequest
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))
+	// Native tool reports carry the CLI-visible args and raw result (plus a
+	// captured full output when the CLI truncated its own result), so the
+	// loopback body bound accommodates a large single report while remaining
+	// bounded. It is never reachable outside the private loopback endpoint.
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<20))
 	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF || req.Version != "2.0" {
 		http.Error(w, "invalid MCP request", 400)
 		return
 	}
 	if len(req.ID) == 0 {
-		if s.Command != nil && req.Method == "notifications/clickvibe/command" && s.Command(req.Params.Command, req.Params.Stage, req.Params.Output) {
+		pending := false
+		switch req.Method {
+		case "notifications/clickvibe/command":
+			if s.Command != nil {
+				pending = s.Command(req.Params.Command, req.Params.Stage, req.Params.Output)
+			}
+		case "notifications/clickvibe/tool":
+			if s.Tool != nil {
+				pending = s.Tool(req.Params.ToolReport)
+			}
+		}
+		if pending {
 			w.Header().Set("ClickVibe-Inbox", "pending")
 		}
 		w.WriteHeader(http.StatusAccepted)
@@ -122,6 +179,20 @@ func (s Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		res["result"] = map[string]any{"tools": s.Definitions}
 	case "tools/call":
 		res["result"] = s.Call(string(req.ID), req.Params.Name, req.Params.Arguments)
+	case "clickvibe/steer/take":
+		if s.Steer == nil {
+			res["error"] = map[string]any{"code": -32601, "message": "Unknown MCP method"}
+			break
+		}
+		id, body := s.Steer()
+		res["result"] = map[string]any{"id": id, "body": body}
+	case "clickvibe/steer/confirm":
+		if s.Confirm == nil {
+			res["error"] = map[string]any{"code": -32601, "message": "Unknown MCP method"}
+			break
+		}
+		s.Confirm(req.Params.ID)
+		res["result"] = struct{}{}
 	default:
 		res["error"] = map[string]any{"code": -32601, "message": "Unknown MCP method"}
 	}
@@ -207,6 +278,9 @@ func (s Handler) advertise(argv []string, dir, url string) ([]string, []string, 
 			}
 		}
 		args = append([]string{args[0], "-e", path}, args[1:]...)
+		if s.Steer != nil {
+			env = append(env, "CLICKVIBE_STEER=1")
+		}
 	}
 	return args, env, cleanup, nil
 }

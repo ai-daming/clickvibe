@@ -1,8 +1,8 @@
 package server
 
 // Ingest validation for the Runner storage report (#597): every field
-// is re-checked here so nothing unbounded, out-of-order, future-dated,
-// mislabelled or credential-shaped reaches the view or the trend.
+// is re-checked here so nothing unbounded, out-of-order or
+// credential-shaped reaches the view or trend.
 
 import (
 	"errors"
@@ -11,9 +11,18 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
+type storageReportRecord struct {
+	p.StorageReport
+	receivedAt time.Time // freshness is independent of the Runner clock
+}
+
+func (r storageReportRecord) staleAt(now time.Time) bool {
+	return now.Sub(r.receivedAt) >= storageStaleAfter
+}
+
 // ingestStorage validates and records one Runner report. Unknown fields
 // are refused by the exec decoder before this runs; here the shapes are
-// re-checked so nothing unbounded, out-of-order, future-dated or
+// re-checked so nothing unbounded, out-of-order or
 // credential-shaped reaches the view.
 func (s *Server) ingestStorage(rep p.StorageReport) error {
 	if !runnerIDPattern.MatchString(rep.ID) {
@@ -22,8 +31,9 @@ func (s *Server) ingestStorage(rep p.StorageReport) error {
 	if rep.At.IsZero() {
 		return errors.New("report time must be present")
 	}
-	if rep.At.After(s.now().Add(storageClockSkew)) {
-		return errors.New("report time is too far in the future")
+	rep.At = rep.At.UTC()
+	if _, err := rep.At.MarshalJSON(); err != nil {
+		return errors.New("report time is not representable")
 	}
 	if rep.AdminBytes < 0 || !storageStatePattern.MatchString(rep.AdminState) {
 		return errors.New("admin bytes or state out of range")
@@ -39,6 +49,13 @@ func (s *Server) ingestStorage(rep p.StorageReport) error {
 	if rep.LastReclaimAt != nil && (rep.LastReclaimAt.IsZero() || rep.LastReclaimAt.After(rep.At.Add(storageClockSkew))) {
 		return errors.New("last reclaim time is zero or in the future")
 	}
+	if rep.LastReclaimAt != nil {
+		at := rep.LastReclaimAt.UTC()
+		if _, err := at.MarshalJSON(); err != nil {
+			return errors.New("last reclaim time is not representable")
+		}
+		rep.LastReclaimAt = &at
+	}
 	// Causes are mapped onto the fixed enum, never rejected: a real
 	// report whose redacted diagnostic carries separators must not fail
 	// the whole collection.
@@ -49,7 +66,7 @@ func (s *Server) ingestStorage(rep p.StorageReport) error {
 	seenCache := false
 	for i, e := range rep.Entries {
 		switch e.Kind {
-		case p.StorageWorkspace, p.StorageTeamDiagnostics, p.StorageRuntimeOther:
+		case p.StorageWorkspace, p.StorageTeamDiagnostics, p.StorageRuntimeOther, p.StorageGitCache:
 		case p.StorageGoBuildCache:
 			if seenCache {
 				return errors.New("duplicate build cache entry")
@@ -64,8 +81,12 @@ func (s *Server) ingestStorage(rep p.StorageReport) error {
 		if e.Bytes < 0 || e.AgeSeconds < 0 {
 			return errors.New("entry numbers must not be negative")
 		}
-		if e.EligibleAt != nil && e.EligibleAt.IsZero() {
-			return errors.New("eligible_at must be a real time")
+		if e.EligibleAt != nil {
+			at := e.EligibleAt.UTC()
+			if _, err := at.MarshalJSON(); err != nil || at.IsZero() {
+				return errors.New("eligible_at must be a real time")
+			}
+			e.EligibleAt = &at
 		}
 		if e.EstimatedBytes != nil && *e.EstimatedBytes < 0 {
 			return errors.New("estimated bytes must not be negative")
@@ -94,9 +115,9 @@ func (s *Server) ingestStorage(rep p.StorageReport) error {
 		}
 	}
 
-	now := s.now()
 	s.storageMu.Lock()
 	defer s.storageMu.Unlock()
+	now := s.now()
 	if prev, seen := s.storageReports[rep.ID]; seen && prev.At.After(rep.At) {
 		return errors.New("report is older than the stored one")
 	}
@@ -110,20 +131,20 @@ func (s *Server) ingestStorage(rep p.StorageReport) error {
 			return errors.New("too many runners")
 		}
 	}
-	s.storageReports[rep.ID] = rep
+	s.storageReports[rep.ID] = storageReportRecord{StorageReport: rep, receivedAt: now}
 	return s.recordStorageTrendLocked(now)
 }
 
 // stalestExpiredLocked finds the oldest report that is past the stale
 // bound; "" when none is expired. Called with storageMu held.
-func stalestExpiredLocked(reports map[string]p.StorageReport, now time.Time) string {
+func stalestExpiredLocked(reports map[string]storageReportRecord, now time.Time) string {
 	victim, oldest := "", time.Time{}
 	for id, r := range reports {
-		if now.Sub(r.At) <= storageStaleAfter {
+		if !r.staleAt(now) {
 			continue
 		}
-		if victim == "" || r.At.Before(oldest) {
-			victim, oldest = id, r.At
+		if victim == "" || r.receivedAt.Before(oldest) {
+			victim, oldest = id, r.receivedAt
 		}
 	}
 	return victim
@@ -140,6 +161,8 @@ func storageLabelOK(kind, label string) bool {
 		return label == storageCacheLabel
 	case p.StorageRuntimeOther:
 		return label == storageRuntimeOtherLabel
+	case p.StorageGitCache:
+		return label == p.StorageGitCacheLabel
 	default:
 		return storageOtherLabelPattern.MatchString(label)
 	}

@@ -489,16 +489,17 @@ grep -q 'Independent Reviewer' "$d.in-$n.md" && exit 6`, []string{
 		t.Fatal("narrowed members could use a tool outside the allowlist")
 	}
 
-	// The reply round is discussion-only — no formal role text, no formal
-	// operation — but still carries the professional section with the same
-	// frozen version, so every round records its guidance identity. Its
-	// board status matches its narrowed tools too.
+	// The Lead's direct follow-up to a delivered member resumes the formal
+	// worker capability: the round carries the cv_done handback guidance and
+	// no longer claims the round is discussion-only, while the professional
+	// section with the same frozen version still identifies the guidance.
+	// Its board status matches its narrowed tools too.
 	reply := designerInput(t, bin, "w1", "3")
 	if !strings.Contains(reply, "private discussion") || !strings.Contains(reply, "## Specialist Guidance: 设计师") {
 		t.Fatalf("reply round input unexpected:\n%s", reply)
 	}
-	if strings.Contains(reply, "Use cv_done to hand back") {
-		t.Fatalf("reply round kept the formal worker text:\n%s", reply)
+	if !strings.Contains(reply, "Use cv_done to hand back") || strings.Contains(reply, "No formal decisions or edits.") {
+		t.Fatalf("Lead follow-up must allow a formal Worker handoff:\n%s", reply)
 	}
 	if strings.Contains(reply, "Board: enabled") || strings.Contains(reply, "message board") {
 		t.Fatalf("reply round advertises board tools the member lacks:\n%s", reply)

@@ -17,7 +17,7 @@ Issue #637。目标是在 Team 的实际执行入口采集 Lead、Worker、Revie
 ### Codex CLI（codex-cli 0.178.0）
 
 - 会话（rollout）文件持久化在 `$CODEX_HOME/sessions/`，按 UUID 会话 id 组织；这是默认行为。
-- `--ephemeral`：本次运行不把会话文件落盘。Runner 不得使用它。
+- `--ephemeral`：本次运行不把会话文件落盘。Runner 在每次启动前自动从 argv 移除该参数（#705），留证不受配置影响。
 - `codex exec resume <SESSION_ID>` 可按 UUID（或 `--last`）复取会话；`codex exec fork` 派生。
 - 事件侧：`--json` 把事件以 JSONL 打到 stdout；`-o/--output-last-message <FILE>` 单独写出最终消息。
 - `--ignore-user-config` 跳过 `$CODEX_HOME/config.toml`（认证仍走 `CODEX_HOME`）；`--trust` 的信任标记即使配合 `--ephemeral` 也会落盘——迁移时注意临时目录清扫不能假设"无会话文件即无写入"。
@@ -27,7 +27,7 @@ Issue #637。目标是在 Team 的实际执行入口采集 Lead、Worker、Revie
 
 - 会话 transcript 按当前工作目录的 slug 存放：`$CLAUDE_CONFIG_DIR/projects/<cwd-slug>/<session-uuid>.jsonl`；`-p`（print）模式同样落盘。
 - 相关入口：`--session-id`（固定会话 id）、`--resume` / `--continue`、`--fork-session`、`--output-format stream-json`、`--include-partial-messages`、`--verbose`。
-- `--no-session-persistence`：关闭会话持久化；旧配置可能保留该参数，降级口径见下文。
+- `--no-session-persistence`：关闭会话持久化；旧配置可能保留该参数，Runner 在每次启动前自动移除（#705）。
 - `--fallback-model` 是 CLI 内部的模型降级入口——若启用，一次 CLI 调用内部可能发生多次模型尝试；这些尝试只能从 transcript/stream-json 事件区分，`model_in` / `model_out` 看不到。
 - 无法取得的字段：transcript 之外的供应商侧元数据不可得，未知字段留空。
 
@@ -56,7 +56,7 @@ Issue #637。目标是在 Team 的实际执行入口采集 Lead、Worker、Revie
 - 三类缺失原因分开记录，不互相冒充：
   - 采集/spool 写入失败：`LaunchRecord.SpoolErr` 原文进入 meta gaps（前缀 `native session spool: `）；
   - CLI 未产生任何原生文件：`SpoolNative` 明确记为 `the CLI produced no native session files`（meta gaps）；
-  - 配置主动禁存：launch 层 `sessionlessFlag` 发 note（已覆盖 Pi `--no-session`、Codex `--ephemeral`、Claude `--no-session-persistence`；`apps/internal/team/launch.go` 的 `sessionlessFlag` 委托 `nativeSessionlessFlag`，三参数均已在集成代码中核实）。
+  - 配置主动禁存：#705 起生产路径不再出现——三类禁存参数在 exec 前被 `sanitizeSessionlessArgs`（`apps/internal/team/native.go`）从启动 argv 移除，每次启动都照常产生原生会话；移除行为发一条有界 note。`disabled-by-flag` gap 仅作为历史记录的既有分类保留，历史记录保持可读。
 
 ### 清扫前移交（fail-closed）
 
@@ -67,7 +67,7 @@ Issue #637。目标是在 Team 的实际执行入口采集 Lead、Worker、Revie
   - `handoff.json`（`JournalLedgerName`，`protocol.JournalLedger{version:1,entries[]}`，每项 `protocol.JournalEntry{rel,digest,size}`）；
   - `archived.json`（`JournalArchivedName`，内容 `{"mode":"store"|"none","at":RFC3339Nano}`）。
 - `protocol.JournalSummary` 字段分为两处落点（F2 修复后口径，核实提交 2dcc2d51）：
-  - **本地 `meta.json`（完整字段）**：`version`、`session`、`member`、`role`、`delegation`、`launch`、`attempt`、`instance`（运行实例标识）、`cli`、`model`、`argv_key`、`native_source`（exec 前记录的私有状态目录绝对路径，仅本地恢复打捞用）、`started_at`、`ended_at`、`outcome`、`cause`、`files[]`、`gaps[]`。`meta.json` 的 `files` 不含 `meta.json` 自身。
+  - **本地 `meta.json`（完整字段）**：`version`、`session`、`member`、`role`、`delegation`、`launch`、`attempt`、`instance`（运行实例标识）、`cli`、`model`、`argv_key`、`native_source`（exec 前记录的私有状态目录绝对路径，仅本地恢复打捞用）、`started_at`、`ended_at`、`outcome`、`cause`、`files[]`、`gaps[]`。`meta.json` 的 `files` 不含 `meta.json` 自身。记录完成移交前会改写为与出站摘要一致的归档边界形态（剔除 `native_source` 并脱敏 `cause`/`gaps[]`），因为该文件本身也随原件归档。
   - **对外 `Kind="journal"` 摘要事件（`Text` JSON，经 `durableJournal.outbound` 脱敏后）**：字段同上但**不含 `native_source`**；`cause` 与 `gaps[]` 中引用的 claim 范围路径替换为 `[claim]` 占位（journal 运行中的 note 诊断在源头经 `redactClaim` 同样脱敏）。私有 CLI 状态目录的绝对路径（位于 `<Runtime>/<claim>/` 下，目录名含 claim 凭据）从不出 claim。
   事件与 handoff 的 `files` 由磁盘权威列表生成。摘要事件 `protocol.JournalKind="journal"` 使用确定性 ID（`jrnl-<hash>`），ID 仅由身份派生，与脱敏内容无关，补送/脱敏均不改变去重；每个 spool 文件另有确定性 ID 的 `protocol.OriginalKind` 事件（`To`=digest、`Text`=`originals/<digest>`），重放不重复记账。
 - 移交确认判据：该次 launch spool 的每个文件都已流式写入 issue 原件库（#636 `storeOriginal` 成功：32 MiB 分段、Zstandard level 3、清单含整体 digest 与逐段校验），且对应的 `protocol.OriginalKind` 事件已按确定性事件 ID 记账（per-launch handoff ledger `handoff.json`），此时才写 `archived.json(mode=store)`。只有 `mode=store` 表示已确认入原件库；`mode=none` 表示该运行没有 artifact store，如实标记不可交接，不伪装成功，spool 保留到 claim 回收。
@@ -81,13 +81,15 @@ Issue #637。目标是在 Team 的实际执行入口采集 Lead、Worker、Revie
 ### 各 CLI 迁移
 
 - **Codex**：示例配置（`apps/examples/runner.json`）无需新增关闭类参数；确保永不加 `--ephemeral`。会话落 `$CODEX_HOME/sessions/`，由私有状态目录白名单采集。`--trust` 即使配合 `--ephemeral` 也落盘，清理/清扫不得假设"无会话文件即无写入"。反查链：CLI 启动记录（argv、stdin 提示）→ `codex exec` 会话 UUID → rollout 文件；`-o <file>` 作为最终文本的独立佐证。
-- **Claude Code**：`-p` 启动即落 transcript 到 `$CLAUDE_CONFIG_DIR/projects/<cwd-slug>/<uuid>.jsonl`，由私有状态目录白名单采集。`cwd-slug` 相同（同一 checkout）时会话仍按 UUID 分文件，并发成员不混淆。若配置启用 `--fallback-model`，一次 CLI 调用内的多次模型尝试从 transcript 与 stream-json 事件区分，各自带原因。旧配置中的 `--no-session-persistence` 按旧配置降级处理。
+- **Claude Code**：`-p` 启动即落 transcript 到 `$CLAUDE_CONFIG_DIR/projects/<cwd-slug>/<uuid>.jsonl`，由私有状态目录白名单采集。`cwd-slug` 相同（同一 checkout）时会话仍按 UUID 分文件，并发成员不混淆。若配置启用 `--fallback-model`，一次 CLI 调用内的多次模型尝试从 transcript 与 stream-json 事件区分，各自带原因。旧配置中的 `--no-session-persistence` 在启动前被自动移除（#705）。
 - **Pi**：`apps/examples/runner-pi.json` 的三个角色均已删除 `--no-session`；会话默认写 `$PI_CODING_AGENT_DIR/sessions/`，由私有状态目录白名单采集。不新增 `--session-dir`，也不持久化 agent 目录；`auth.json` 的锁约束不变。反查链：CLI 启动记录 → 私有状态目录中采集的会话文件（含 id）→ 工具交互与最终文本。
 
-### 旧配置降级
+### 旧配置升级（#705）
 
-- 旧部署的 Runner 配置可能仍保留禁存参数：Pi `--no-session`、Codex `--ephemeral`、Claude `--no-session-persistence`。这些配置照常运行：模型选择、冷却、fallback 切换、工具行为、权限、超时与看门狗都不变，不因无法采集而失败或重发推理。
-- 这类调用没有原生会话可采：在 launch note / meta gaps 中明确标为主动禁存，并给出可观察提示（该角色当前无原生会话留存，移除禁存参数即可采集）。不生成空原件、不把缺失当作完整、未知字段留空不填零。三种 CLI 的禁存参数识别由 launch 层 `sessionlessFlag` 负责：已覆盖 Pi `--no-session`、Codex `--ephemeral`、Claude `--no-session-persistence`（`apps/internal/team/native.go` `nativeDisabledFlags`，集成代码已核实）。
+- 旧部署的 Runner 配置可能仍保留禁存参数：Pi `--no-session`、Codex `--ephemeral`、Claude `--no-session-persistence`。这些配置照常运行：模型选择、冷却、fallback 切换、工具行为、权限、超时与看门狗都不变；降级口径已废除——每次启动前 `sanitizeSessionlessArgs` 把识别出的禁存参数从本次启动 argv 移除（`--` 之后的参数与显式 false 值不受影响，成员配置 argv 本身不被改写），CLI 照常把原生会话写进私有状态目录并由 journal 采集。新装与旧配置升级均无需人工配置。
+- 移除行为有可观察痕迹：首次出现时发一条有界 note（`legacy persistence-disable flag(s) ... removed from the launch argv; native session capture is mandatory`）。识别复用 `nativeDisabledFlags`（Pi `--no-session`、Codex `--ephemeral`、Claude `--no-session-persistence`，含 `=true` 变体；`=false/0/no/off` 不算禁用也不移除）；launch 层 `sessionlessFlag` 保留为旁路指示器——生产 argv 已被清洗，命中即说明某条启动路径绕过了清洗。
+- 留证无开关：普通 `Run` 始终挂接生产 durable journal；生产代码不再提供替换或关闭入口（原 `WithLaunchJournal` 已移除），空参数、调用选项或关闭配置都不能跳过留证。测试只在 `_test.go` 中注入观察用 journal，且不能关闭采集。
+- 历史记录可读：旧记录中的 `disabled-by-flag` gap 与 note 不改写、不重算。
 - 与"CLI 未产生原生文件"（`SpoolNative` 缺口）及"采集/移交失败"（`SpoolErr`、未写 `archived.json`）分别记录，不互相冒充。
 - 旧 Runner 与已有 `model_in` / `model_out` 摘要继续可读；旧事件格式与去重规则不变，新归档只补全关联，不重写历史。
 
@@ -128,7 +130,7 @@ Team session → member（角色 id）→ 派工轮次（Delegation）
 | 死 claim 清扫移交：持锁、缺失归档地址或失败时保全、pending 去重、回读、不重启旧 CLI | 缺失（见缺口） | 替身 Codex 六阶段 e2e（`apps/internal/node/e2e_journal_redispatch_test.go`） |
 | 归档暂不可用、恢复后补送不重复执行 | 归档路径故障注入 | 替身断联/重启/重放 |
 | 超时 / 强制终止 / CLI 不产生日志 | 信号与超时注入 | 替身（含 `SpoolNative` 缺口） |
-| 旧配置降级（`--no-session` / `--ephemeral` / `--no-session-persistence` 残留） | 配置迁移核对 + note/gap 核验 | 替身断言正常推理且无原生文件时给出可观察提示 |
+| 旧配置升级（`--no-session` / `--ephemeral` / `--no-session-persistence` 残留） | 配置迁移核对 + 移除 note 与正常采集核验 | 生产入口替身覆盖 Codex/Claude/Pi 默认与旧配置各一：核对实际 argv（保留配置参数与适配器注入、无禁存参数）、原生源、原件库 raw/native 字节回读及私有目录清理（`TestLaunchJournalProductionCaptureCodexClaudePi`） |
 
 每格记录：覆盖方式、证据位置（真实/替身）、未覆盖项如实标注。
 

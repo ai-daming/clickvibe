@@ -221,6 +221,7 @@ func (s *Server) searchLogsIndexed(ctx context.Context, lq logQuery) (p.LogPage,
 		return p.LogPage{}, logIndexErr(err)
 	}
 	dirty := s.indexDirtyGaps(lq.Project, lq.Issue)
+	dirty = append(dirty, s.auditGapLogGaps(lq.Project, lq.Issue)...)
 	page := p.LogPage{Events: []p.LogItem{}, Coverage: protocolCoverage(cov),
 		Complete: len(dirty) == 0, Incomplete: protocolGaps(dirty)}
 	if ctx.Err() != nil {
