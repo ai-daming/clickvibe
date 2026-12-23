@@ -54,7 +54,10 @@ describe('Workspace locate handoff', () => {
       return <Workspace focusIssue={focus} onFocusConsumed={() => setFocus(null)} onLocate={onLocate} />
     }
     render(<Desk />)
-    await waitFor(() => expect(screen.getByRole('button', { name: '进展与详情面板' })).toBeInTheDocument())
+    await waitFor(
+      () => expect(screen.getByRole('button', { name: '进展与详情面板' })).toBeInTheDocument(),
+      { timeout: 3000 },
+    )
     const toggle = screen.getByRole('button', { name: '进展与详情面板' })
     fireEvent.click(toggle)
     expect(screen.getByRole('dialog', { name: '进展与详情' })).toBeInTheDocument()

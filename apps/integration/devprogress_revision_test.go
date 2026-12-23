@@ -23,6 +23,7 @@ import (
 )
 
 func TestDevProgressSavesCandidateAfterRequirementChange(t *testing.T) {
+	useDevProgressSandboxStandin(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 	defer cancel()
 	project := repo(t)
