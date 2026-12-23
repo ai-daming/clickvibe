@@ -177,9 +177,9 @@ func (t *team) reviewObject(ctx context.Context, out operation) (protocol.Result
 
 // decideDelivery computes the delivery decision from the full recorded
 // history with the shared readiness rule, then publishes through the same
-// gates as before. The review must record its own conclusion: an approval
-// that stands from the claim-time snapshot never delivers, and a consult,
-// specialist or object conclusion alone never publishes. A blocked decision
+// gates as before. A newly requested review must record its own conclusion.
+// A verified interrupted delivery resumes at startup, before this path.
+// A consult, specialist or object conclusion alone never publishes. A blocked decision
 // names every reason — a missing or superseded approval, an approval bound
 // to other work, an unmet formal scope, or open formal findings — so the
 // Lead can act without the reviewers staying online.

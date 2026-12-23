@@ -251,18 +251,22 @@ than replayed from local memory). An approval
 submitted while one of this claim's earlier conclusions never reached the
 Server aborts the run with the diagnosis instead of publishing over an
 unwritten round. Delivery recomputes the readiness rule against the
-claim-time snapshot in `job.rounds`: a result's review must be a round this
-claim recorded — strictly newer than the snapshot — byte-identical to its
-recorded form, and exactly the latest delivery-kind conclusion the full
-history still supports, so a stale, rewritten, never-recorded or replayed
-approval cannot publish, a consult conclusion never supersedes or gates, and
-open formal findings block any delivery; an unnumbered review keeps its
-legacy delivery semantics only
-when it is the genuine old format — no structured field set — and this claim
-recorded no structured rounds; while the recorded history holds still-open
-findings, no unnumbered approval publishes. A previous claim's approval
-stays history context only: it is never this claim's delivery basis and never
-carries to a changed candidate. The Lead and Reviewer prompts
+recorded history. A structured result must match the latest supported
+delivery conclusion exactly. Consultations do not supersede it. Open formal
+findings block delivery, including legacy unnumbered approvals. The legacy
+format requires no structured fields and no structured rounds in this claim.
+
+A fresh review must add a round beyond the claim-time snapshot. To resume
+an interrupted delivery, the Server checks the original Runner's archived
+`node.finish` ready event against its saved fingerprint and formal approval.
+The Runner sends this event after the earlier evidence in its ordered spool.
+Only the same candidate, base, issue version, plan, delivery policy and human
+feedback qualify. The new Team uses the verified evidence without another
+review or history write. The Server checks the archive and readiness again
+on submission. Without this proof the Team runs normally. Once the candidate
+enters publication or the merge queue, those paths own recovery.
+
+The Lead and Reviewer prompts
 render the recorded history as `# Review history` plus the tracked `# Previous findings`, so a changed
 reviewer, a restart or a re-formed team restores the earlier findings, their
 basis and what is still unresolved. A handoff from an older Server that kept

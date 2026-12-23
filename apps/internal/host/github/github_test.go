@@ -17,12 +17,11 @@ import (
 func testProject(t *testing.T) protocol.Project {
 	t.Helper()
 	return protocol.Project{
-		Name:       "demo",
-		Kind:       "github",
-		Path:       t.TempDir(),
-		Repo:       "acme/demo",
-		Base:       "main",
-		RequiredCI: []string{"ci/go"},
+		Name: "demo",
+		Kind: "github",
+		Path: t.TempDir(),
+		Repo: "acme/demo",
+		Base: "main",
 	}
 }
 
@@ -615,7 +614,7 @@ func TestMergeRefusesUnsafePR(t *testing.T) {
 	}
 }
 
-func TestMergeRequiredCIStates(t *testing.T) {
+func TestMergeReportedCIStates(t *testing.T) {
 	cases := []struct {
 		name       string
 		rollup     string
@@ -623,10 +622,9 @@ func TestMergeRequiredCIStates(t *testing.T) {
 		wantSubstr string
 	}{
 		{
-			name:       "missing job is pending",
-			rollup:     `[{"name":"other","status":"COMPLETED","conclusion":"SUCCESS"}]`,
-			wantState:  "pending",
-			wantSubstr: "not reported",
+			name:      "other green check passes",
+			rollup:    `[{"name":"other","status":"COMPLETED","conclusion":"SUCCESS"}]`,
+			wantState: "",
 		},
 		{
 			name:       "running checkrun is pending",
@@ -665,7 +663,7 @@ func TestMergeRequiredCIStates(t *testing.T) {
 			if err := json.Unmarshal([]byte(c.rollup), &checks); err != nil {
 				t.Fatal(err)
 			}
-			err := (&Host{project: protocol.Project{RequiredCI: []string{"ci/go"}}}).checkRequiredCI(checks)
+			err := reportedChecks(checks)
 			if c.wantState == "" {
 				if err != nil {
 					t.Fatalf("expected success, got %v", err)
@@ -686,7 +684,7 @@ func TestMergeRequiredCIStates(t *testing.T) {
 	}
 }
 
-// CIJobs lists every known failed required job of the judged state, so a
+// CIJobs lists every known failed job of the judged state, so a
 // diagnosis built from the gate's error names all failing jobs even when
 // only the first could be fetched. The draft and conflict merge-state
 // errors keep their "merge state" semantics and list that pseudo-job.
@@ -699,14 +697,14 @@ func TestCIStateErrorListsAllKnownFailedJobs(t *testing.T) {
 	]`), &checks); err != nil {
 		t.Fatal(err)
 	}
-	err := (&Host{project: protocol.Project{RequiredCI: []string{"ci/go", "ci/lint"}}}).checkRequiredCI(checks)
+	err := reportedChecks(checks)
 	var ci interface {
 		CIState() string
 		CIJob() string
 		CIJobs() []string
 	}
 	if !errors.As(err, &ci) || ci.CIState() != "failed" {
-		t.Fatalf("two failed required jobs must fail the gate: %v", err)
+		t.Fatalf("two failed jobs must fail the gate: %v", err)
 	}
 	if ci.CIJob() != "ci/go" {
 		t.Fatalf("CIJob keeps naming the first judged job: %q", ci.CIJob())
@@ -716,21 +714,21 @@ func TestCIStateErrorListsAllKnownFailedJobs(t *testing.T) {
 		t.Fatalf("CIJobs must list every known failed job in order: %v", jobs)
 	}
 
-	// A mixed pending gate lists every pending job: unreported and still
-	// running alike.
+	// A mixed pending gate lists every pending job: queued and running alike.
 	var pending []ghCheck
 	if err := json.Unmarshal([]byte(`[
+		{"name":"ci/queued","status":"QUEUED","conclusion":""},
 		{"name":"ci/go","status":"IN_PROGRESS","conclusion":""}
 	]`), &pending); err != nil {
 		t.Fatal(err)
 	}
-	err = (&Host{project: protocol.Project{RequiredCI: []string{"ci/go", "ci/missing"}}}).checkRequiredCI(pending)
+	err = reportedChecks(pending)
 	ci = nil
 	if !errors.As(err, &ci) || ci.CIState() != "pending" {
-		t.Fatalf("a running and a missing job must both hold the gate: %v", err)
+		t.Fatalf("a running and a queued job must both hold the gate: %v", err)
 	}
 	pjobs := ci.CIJobs()
-	if len(pjobs) != 2 || pjobs[0] != "ci/missing" || pjobs[1] != "ci/go" {
+	if len(pjobs) != 2 || pjobs[0] != "ci/queued" || pjobs[1] != "ci/go" {
 		t.Fatalf("CIJobs must list every pending job: %v", pjobs)
 	}
 
@@ -744,11 +742,11 @@ func TestCIStateErrorListsAllKnownFailedJobs(t *testing.T) {
 	}
 }
 
-func TestMergeChecksRequiredCIBeforeBlockedState(t *testing.T) {
-	// Required jobs must stop an otherwise clean merge, and the job
+func TestMergeChecksReportedCIBeforeBlockedState(t *testing.T) {
+	// Reported jobs must stop an otherwise clean merge, and the job
 	// diagnostic must take precedence over GitHub's generic blocked state.
 	for _, tc := range []struct{ status, rollup, kind, cause string }{
-		{"BLOCKED", "[]", "pending", "not reported"},
+		{"BLOCKED", "[]", "pending", "blocked"},
 		{"CLEAN", `[{"name":"ci/go","status":"COMPLETED","conclusion":"FAILURE"}]`, "failed", "unsuccessfully"},
 	} {
 		fakeBin(t, mergeRules("OPEN", tc.status, "MERGEABLE", false, tc.rollup)...)

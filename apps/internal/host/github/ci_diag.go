@@ -56,7 +56,7 @@ func (h *Host) CIDiag(ctx context.Context, pr protocol.PR) (protocol.CIDiagnosis
 			cause: briefNote(fmt.Sprintf("PR head is %s, expected %s", view.HeadRefOid, pr.Head))}
 	}
 
-	failed := failedRequiredChecks(view.StatusCheckRollup, h.project.RequiredCI)
+	failed := failedChecks(view.StatusCheckRollup)
 	if len(failed) == 0 {
 		return diag, nil
 	}
@@ -98,27 +98,14 @@ func (h *Host) CIDiag(ctx context.Context, pr protocol.PR) (protocol.CIDiagnosis
 	return diag, nil
 }
 
-// failedRequiredChecks lists the required checks whose worst sibling
-// verdict failed — the same judgment the merge gate applies.
-func failedRequiredChecks(rollup []ghRollupEntry, required []string) []string {
+func failedChecks(rollup []ghRollupEntry) []string {
 	var failed []string
-	for _, r := range required {
-		worst := "ok"
-		for _, c := range rollup {
-			if c.checkName() != r {
-				continue
-			}
-			switch c.verdict() {
-			case "failed":
-				worst = "failed"
-			case "pending":
-				if worst != "failed" {
-					worst = "pending"
-				}
-			}
-		}
-		if worst == "failed" {
-			failed = append(failed, r)
+	seen := map[string]bool{}
+	for _, c := range rollup {
+		name := c.checkName()
+		if c.verdict() == "failed" && !seen[name] {
+			failed = append(failed, name)
+			seen[name] = true
 		}
 	}
 	sort.Strings(failed)
@@ -152,7 +139,7 @@ type ghRollupEntry struct {
 // evidence could be borrowed.
 func (e ghRollupEntry) isStatus() bool { return e.State != "" }
 
-// failedRollup returns the failed rollup entry a required job was judged
+// failedRollup returns the failed rollup entry a job was judged
 // on. Exactly one failed sibling — or several that agree on the details
 // URL — pins the entry; several different URLs (or one that pins nothing
 // beside one that does) leave the pin ambiguous, which is never treated
@@ -189,13 +176,7 @@ type ghRun struct {
 // verdict reports ok / failed / pending for one listing entry, with the
 // REST API's own casing folded.
 func (r ghRun) verdict() string {
-	if !strings.EqualFold(r.Status, "COMPLETED") {
-		return "pending"
-	}
-	if strings.EqualFold(r.Conclusion, "SUCCESS") {
-		return "ok"
-	}
-	return "failed"
+	return (ghCheck{Status: strings.ToUpper(r.Status), Conclusion: strings.ToUpper(r.Conclusion)}).verdict()
 }
 
 // diagListing carries the failed check runs of one exact head SHA and the
