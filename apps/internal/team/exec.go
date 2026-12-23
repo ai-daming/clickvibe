@@ -943,6 +943,10 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 func (t *team) verifyCandidate(wt, cand string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	return verifyCandidateAt(ctx, wt, cand)
+}
+
+func verifyCandidateAt(ctx context.Context, wt, cand string) error {
 	st, err := privateGit(ctx, wt, "", "status", "--porcelain")
 	if err != nil {
 		return err
