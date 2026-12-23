@@ -77,6 +77,7 @@ func (s *Server) replaceLeaseLocked(old, next *lease) error {
 }
 
 func (s *Server) renewLeaseLocked(l *lease, runner runnerIdentity) error {
+	now := s.now()
 	n := *l
 	// The claim remains the credential. A heartbeat identity can fill
 	// in legacy ownership or refresh its name, but cannot move a lease
@@ -84,7 +85,16 @@ func (s *Server) renewLeaseLocked(l *lease, runner runnerIdentity) error {
 	if runner.id != "" && (n.RunnerID == "" || n.RunnerID == runner.id) {
 		n.RunnerID, n.RunnerName = runner.id, runner.name
 	}
-	n.Until = s.now().Add(ttl).UTC()
+	if !now.Before(n.Until) {
+		// A late renewal resumes an expired lease: close the old open
+		// segment at the lease's own expiry line so the expired gap is
+		// never charged, then resume execution at this renewal instant.
+		closeLeaseRun(&n, n.Until)
+		if leaseExecuting(&n) {
+			n.RunAt = now.UTC()
+		}
+	}
+	n.Until = now.Add(ttl).UTC()
 	if err := s.persist(&n); err != nil {
 		return err
 	}
@@ -95,7 +105,7 @@ func (s *Server) renewLeaseLocked(l *lease, runner runnerIdentity) error {
 func (s *Server) tick(ctx context.Context, key string, runner runnerIdentity) error {
 	s.leases.Lock()
 	l := s.active[key]
-	if l == nil {
+	if l == nil || l.Released {
 		s.leases.Unlock()
 		return ErrStale
 	}
@@ -116,7 +126,7 @@ func (s *Server) tick(ctx context.Context, key string, runner runnerIdentity) er
 
 	s.leases.Lock()
 	l = s.active[key]
-	if l == nil {
+	if l == nil || l.Released {
 		s.leases.Unlock()
 		return ErrStale
 	}
@@ -180,7 +190,25 @@ func (s *Server) tick(ctx context.Context, key string, runner runnerIdentity) er
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := s.renewLeaseLocked(l, runner); err != nil {
+	if l.Released {
+		return ErrStale
+	}
+	if d.RunSettled == l.runToken() {
+		// The previous round token was already settled before an
+		// interrupted removal (a failed replacement or a crash between
+		// the decision save and lease deletion). Rotate to a fresh token
+		// and resume from this renewal instant so continuation time is
+		// counted again without ever repeating the settled segment.
+		cp := *l
+		cp.RunSeconds = 0
+		cp.RunAt = time.Time{}
+		cp.RunTracked = true
+		cp.RunID = token()
+		if err := s.renewLeaseLocked(&cp, runner); err != nil {
+			return err
+		}
+		*l = cp
+	} else if err := s.renewLeaseLocked(l, runner); err != nil {
 		return err
 	}
 	l.snapshot = nil
@@ -198,7 +226,7 @@ func (s *Server) expiredLeases(project string) map[string]string {
 	expired := map[string]string{}
 	now := s.now()
 	for key, l := range s.active {
-		if l.Job.Project.Name == project && !now.Before(l.Until) {
+		if l.Job.Project.Name == project && (l.Released || !now.Before(l.Until)) {
 			expired[l.Job.Issue.ID] = key
 		}
 	}
@@ -210,23 +238,43 @@ func (s *Server) dropLease(key string) error {
 		return nil
 	}
 	s.leases.Lock()
-	l := s.active[key]
+	lptr := s.active[key]
+	if lptr == nil {
+		err := s.dropLeaseLocked(key)
+		s.leases.Unlock()
+		return err
+	}
+	l := *lptr
+	if !leaseHasTiming(&l) {
+		err := s.dropLeaseLocked(key)
+		s.leases.Unlock()
+		return err
+	}
+	// Mark the lease unusable while settling so a live heartbeat cannot
+	// renew it concurrently. Every dropLease caller holds the issue's keyed
+	// lock.
+	lptr.Released = true
+	s.leases.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	end := s.now()
+	if l.Until.Before(end) {
+		end = l.Until
+	}
+	// Persist the round into the decision BEFORE removing the lease. A
+	// failed save keeps the lease as a revoked residue carrying its timing
+	// so a later reclaim or restart retries idempotently instead of losing
+	// the round; an already-settled token only needs the removal.
+	if _, err := s.settleRunDecision(ctx, l.Job.Project, l.Job.Issue.ID, &l, end); err != nil {
+		s.revokeLeaseTombstone(key, lptr, end)
+		return err
+	}
+	s.leases.Lock()
 	err := s.dropLeaseLocked(key)
 	s.leases.Unlock()
-	if err == nil && l != nil {
-		// The drop is this lease's run-round boundary: settle its elapsed
-		// time into the decision at the lease's own expiry line, so downtime
-		// after the lease died never charges the issue. Every dropLease caller
-		// holds the issue's keyed lock, and the failed settlement never fails
-		// the drop. The lease is already gone, so a later release of the same
-		// lease can never count the interval again.
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		end := l.Until
-		if now := s.now(); end.After(now) {
-			end = now
-		}
-		s.settleRoundBestEffort(ctx, l.Job.Project, l.Job.Issue.ID, l, end)
+	if err != nil {
+		s.revokeLeaseTombstone(key, lptr, end)
 	}
 	return err
 }

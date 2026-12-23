@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -49,6 +50,20 @@ type lease struct {
 	ClaimedAt     time.Time `json:"claimed_at,omitzero"` // Immutable across heartbeats and restarts.
 	BranchMissing bool      `json:"branch_missing,omitempty"`
 	Started       bool      // The Lead has a worktree and can receive comments.
+	// Run timing (issue #677): RunSeconds is this round's already-closed
+	// executing time, RunAt the start of the open segment (zero while the
+	// Team has not confirmed its start or the round is stopped on an open
+	// Lead question). RunTracked marks a lease whose execution clock was
+	// introduced (legacy leases fall back to ClaimedAt once Started), RunID
+	// is the round token that decision.RunSettled records, and Released
+	// marks an ended lease kept only as a recoverable timing residue. These
+	// persist with the existing lease writes so a restart resumes the round;
+	// no heartbeat or tick writes the decision.
+	RunSeconds int       `json:"run_seconds,omitempty"`
+	RunAt      time.Time `json:"run_at,omitzero"`
+	RunTracked bool      `json:"run_tracked,omitempty"`
+	RunID      string    `json:"run_id,omitempty"`
+	Released   bool      `json:"released,omitempty"`
 	// snapshot is the lease's current optional tick observation: memory
 	// only (unexported fields are never persisted), replaced wholesale
 	// by the next tick, visible only while the lease is live.
@@ -140,14 +155,17 @@ type Server struct {
 	copyTrendCompletionFault func()
 	copyCleanupRecordFault   func() error
 	copyTrendRestoreFault    func() error
-	serverStorage            *serverStorageScope
-	storageInstallDir        string
-	localRunner              *localRunnerScope
-	localRunnerLoaded        bool
-	storageCollectInterval   time.Duration
-	storageCollectFirstWait  time.Duration
-	subsMu                   sync.Mutex
-	subs                     map[[2]string][]*eventStream // live SSE stream subscribers, display only
+	// runSaveFault makes the next run-timing decision save fail, so a test
+	// can exercise durable residue recovery and idempotent retry.
+	runSaveFault            func(project, issue string) error
+	serverStorage           *serverStorageScope
+	storageInstallDir       string
+	localRunner             *localRunnerScope
+	localRunnerLoaded       bool
+	storageCollectInterval  time.Duration
+	storageCollectFirstWait time.Duration
+	subsMu                  sync.Mutex
+	subs                    map[[2]string][]*eventStream // live SSE stream subscribers, display only
 
 	// 接手侧的获准证据解析后端（#556）：connector 的持久材料存储经
 	// SetEvidenceSource 接入，Server 不自己读材料。
@@ -233,7 +251,7 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 			continue
 		}
 		if pr, ok := s.projects[l.Job.Project.Name]; ok {
-			if now := s.now(); policy(pr) != policy(l.Job.Project) && now.Before(l.Until) {
+			if now := s.now(); !l.Released && policy(pr) != policy(l.Job.Project) && now.Before(l.Until) {
 				// Changed policy ends write access immediately. Keep the
 				// record so a scan or replacement can retire it.
 				l.Until = now.UTC()
@@ -241,6 +259,7 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 			s.active[claim] = &l
 		}
 	}
+	s.recoverReleasedLeases()
 	// Reconcile any cleanup batch interrupted by a previous process
 	// against the real disk state before accepting new work.
 	if err := s.reconcileArtifactCleanup(); err != nil {
@@ -250,6 +269,32 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 	// is writable again; a still-unavailable archive keeps them pending.
 	s.RecoverAuditPreservation(context.Background())
 	return s, nil
+}
+
+// recoverReleasedLeases settles timing residues whose release decision
+// save failed before a restart. Each residue already carries its release
+// boundary; the idempotent decision fold and file removal make startup
+// recovery safe to repeat and never write a decision for a live lease.
+func (s *Server) recoverReleasedLeases() {
+	for key, lptr := range s.active {
+		if lptr == nil || !lptr.Released || !leaseHasTiming(lptr) {
+			continue
+		}
+		l := *lptr
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		_, err := s.settleRunDecision(ctx, l.Job.Project, l.Job.Issue.ID, &l, l.Until)
+		cancel()
+		if err != nil {
+			slog.Warn("run timing startup recovery failed", "project", l.Job.Project.Name, "issue", l.Job.Issue.ID, "err", Safe(err))
+			continue
+		}
+		path := filepath.Join(s.root, "leases", key+".json")
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("run timing residue removal failed", "project", l.Job.Project.Name, "issue", l.Job.Issue.ID, "err", Safe(err))
+			continue
+		}
+		delete(s.active, key)
+	}
 }
 
 // atomicWrite persists v through the shared tempwrite mechanism: a fresh
@@ -361,7 +406,7 @@ func (s *Server) ownedLease(name, id string) (string, lease) {
 	defer s.leases.Unlock()
 	now := s.now()
 	for k, l := range s.active {
-		if l.matchesIssue(name, id) && now.Before(l.Until) {
+		if l.matchesIssue(name, id) && !l.Released && now.Before(l.Until) {
 			return k, *l
 		}
 	}
@@ -376,7 +421,7 @@ func (s *Server) currentLease(key string, renew bool) (lease, error) {
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	l := s.active[key]
-	if l == nil {
+	if l == nil || l.Released {
 		return lease{}, ErrStale
 	}
 	if !s.now().Before(l.Until) {
@@ -428,8 +473,8 @@ func (s *Server) release(ctx context.Context, key string, issue p.Issue, d *deci
 		return nil
 	}
 	s.leases.Lock()
-	l := s.active[key]
-	if l == nil {
+	lptr := s.active[key]
+	if lptr == nil {
 		s.leases.Unlock()
 		return nil
 	}
@@ -438,20 +483,54 @@ func (s *Server) release(ctx context.Context, key string, issue p.Issue, d *deci
 	// release never rewrites it — the issue parameter here is the
 	// claim-time copy and a later stamp would shift the archival clock —
 	// it only withdraws the mark when this release is not terminal.
-	project := l.Job.Project.Name
+	project := lptr.Job.Project.Name
 	if !(d.Hold == "closed" && d.Delivery != nil &&
 		d.Delivery.Pending == "" && d.Wait == nil && d.Proposal == nil) {
 		s.clearIssueEnd(project, issue.ID)
 	}
-	if err := s.dropLeaseLocked(key); err != nil {
+	l := *lptr
+	if !leaseHasTiming(&l) {
+		// Starting phase only: no execution was counted and no decision
+		// write is needed; drop the claim directly.
+		err := s.dropLeaseLocked(key)
 		s.leases.Unlock()
-		return err
+		if err != nil {
+			return err
+		}
+		return s.announceRelease(key, l, issue, d)
+	}
+	// Mark the lease unusable while its timing is settled so a heartbeat
+	// that does not hold the issue lock cannot renew or extend it.
+	lptr.Released = true
+	end := s.now()
+	if l.Until.Before(end) {
+		end = l.Until
 	}
 	s.leases.Unlock()
-	// The round's lease is gone and the release is the round boundary: settle
-	// its elapsed time into the decision's atomic save before announcing. A
-	// failed settlement never fails the release — it is bounded bookkeeping.
-	s.settleRoundBestEffort(ctx, l.Job.Project, issue.ID, l, s.now())
+
+	// Fold this round into the decision BEFORE removing the lease. The
+	// idempotent RunSettled marker keeps an ambiguous save recoverable; a
+	// failed save keeps the lease as an expired residue instead of losing
+	// the round or blocking the delivery that already saved its state.
+	if settled, err := s.settleRunDecision(ctx, l.Job.Project, l.Job.Issue.ID, &l, end); err != nil {
+		slog.Warn("run timing settlement failed", "project", project, "issue", issue.ID, "err", Safe(err))
+		s.revokeLeaseTombstone(key, lptr, end)
+	} else {
+		if d != nil {
+			*d = settled
+		}
+		s.leases.Lock()
+		err := s.dropLeaseLocked(key)
+		s.leases.Unlock()
+		if err != nil {
+			s.revokeLeaseTombstone(key, lptr, end)
+			return err
+		}
+	}
+	return s.announceRelease(key, l, issue, d)
+}
+
+func (s *Server) announceRelease(key string, l lease, issue p.Issue, d *decision) error {
 	it := s.releaseItem(l.Job.Project.Name, issue, d)
 	s.progressChanged(it.Project, issue, false)
 	// The finish prefix names a genuinely ended run: a release that hands
@@ -602,17 +681,25 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 	x.Progress = &summary
 	// Run timing (issue #677): the settled total is authoritative even
 	// outside the running view (a closed or parked card keeps its total);
-	// the current round's start rides only on a live executing lease, so
-	// readers extrapolate a running clock only while execution is real.
-	// A corrupt negative total clamps to 0 and a zero/missing claim stamp
-	// leaves RunStartedAt unset — readers fall back to RunSeconds alone.
+	// the current round's closed segments ride on the live lease and the
+	// open segment's start only exists while execution is real — never in
+	// the starting phase, never while a Lead question holds the clock. A
+	// corrupt negative total clamps to 0 and a missing start leaves
+	// RunStartedAt unset — readers fall back to RunSeconds alone.
 	x.RunSeconds = d.RunSeconds
 	if x.RunSeconds < 0 {
 		x.RunSeconds = 0
 	}
-	if (view.Status == "running" || view.Status == "queue") && !l.ClaimedAt.IsZero() {
-		start := l.ClaimedAt.UTC()
-		x.RunStartedAt = &start
+	if l.Job.Claim != "" && !l.Released && s.now().Before(l.Until) && d.RunSettled != l.runToken() {
+		if l.RunSeconds > 0 {
+			x.RunSeconds += l.RunSeconds
+		}
+		if (view.Status == "running" || view.Status == "queue") && leaseExecuting(&l) {
+			if start := runOpenStart(&l); !start.IsZero() {
+				start = start.UTC()
+				x.RunStartedAt = &start
+			}
+		}
 	}
 	return x
 }
@@ -808,48 +895,68 @@ func (s *Server) admit(ctx context.Context, j p.Job) error {
 	now := s.now().UTC()
 	runner, _ := ctx.Value(claimRunnerKey{}).(runnerIdentity)
 	l := &lease{Job: j, BranchMissing: j.BranchMissing, ClaimedAt: now, Until: now.Add(ttl), RunnerID: runner.id, RunnerName: runner.name}
+	// A queue verification is the Runner's own claim request with no Team
+	// start event: its lease begins executing at the claim handout. A Team
+	// round waits for the start event recorded by started().
+	if j.Queue != nil {
+		l.RunTracked = true
+		l.RunAt = now
+	}
+	// Archive routing outlives a lease. No historical record can restore
+	// permission to act on the issue.
+	if err := s.atomicWrite(filepath.Join(s.root, "origins", hash(j.Claim)), origin{Project: name, Issue: id, Profiles: j.Project.WorkerProfiles}); err != nil {
+		return err
+	}
 	var replaced *lease
-	announceOld := false
-	lockErr := func() error {
+	for {
 		s.leases.Lock()
-		defer s.leases.Unlock()
-		// Archive routing outlives a lease. No historical record can
-		// restore permission to act on the issue.
-		if err := s.atomicWrite(filepath.Join(s.root, "origins", hash(j.Claim)), origin{Project: name, Issue: id, Profiles: j.Project.WorkerProfiles}); err != nil {
-			return err
-		}
-		for _, old := range s.active {
-			if !old.matchesIssue(name, id) {
+		var old *lease
+		for _, candidate := range s.active {
+			if !candidate.matchesIssue(name, id) {
 				continue
 			}
-			if s.now().Before(old.Until) {
+			if !candidate.Released && s.now().Before(candidate.Until) {
+				s.leases.Unlock()
 				return ErrStale
 			}
-			replaced = old
+			old = candidate
 		}
-		if replaced == nil {
+		if old == nil {
 			if err := s.persist(l); err != nil {
+				s.leases.Unlock()
 				return err
 			}
-		} else if err := s.replaceLeaseLocked(replaced, l); err != nil {
+			s.active[j.Claim] = l
+			s.leases.Unlock()
+			break
+		}
+		s.leases.Unlock()
+		// Save the old round BEFORE replacing its lease, outside the lease
+		// table lock so other projects' heartbeats stay independent of this
+		// Git decision write. Caller holds the issue's keyed lock; the old
+		// lease is verified again under the table lock before replacement.
+		if _, err := s.settleRunDecision(ctx, old.Job.Project, id, old, old.Until); err != nil {
+			return err
+		}
+		s.leases.Lock()
+		if s.active[old.Job.Claim] != old {
+			s.leases.Unlock()
+			return ErrStale
+		}
+		if !old.Released && s.now().Before(old.Until) {
+			s.leases.Unlock()
+			return ErrStale
+		}
+		if err := s.replaceLeaseLocked(old, l); err != nil {
+			s.leases.Unlock()
 			return err
 		}
 		s.active[j.Claim] = l
-		announceOld = replaced != nil && replaced.Started
-		return nil
-	}()
-	if lockErr != nil {
-		return lockErr
+		replaced = old
+		s.leases.Unlock()
+		break
 	}
-	// An expiry replacement is the old round's boundary. Settle at the
-	// lease's own expiry line — not the replacement moment — so downtime
-	// after the lease died never charges the issue. The old lease is already
-	// gone here, so the settled interval can never be counted again by a
-	// later release of that same lease.
-	if replaced != nil {
-		s.settleRoundBestEffort(ctx, j.Project, id, replaced, replaced.Until)
-	}
-	if announceOld {
+	if replaced != nil && replaced.Started {
 		it := p.Item{Project: name, Issue: replaced.Job.Issue}
 		s.progressChanged(name, replaced.Job.Issue, false)
 		s.announce(replaced.Job.Claim, "finish", it, "#"+id+" 原 Team 的领取权已过期，本轮尚未确认交付。")
@@ -1289,6 +1396,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	// alone: clearing a position only shrinks the lane, so a FIFO scan can
 	// only ever judge conservatively against it, and the merge guard stays
 	// reserved for the position entries and the merge writes themselves.
+	s.applyLeaseRunToDecision(&d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	if err := d.save(ctx, pr, i.ID); err != nil {
 		return err
 	}

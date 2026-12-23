@@ -132,14 +132,19 @@ type decision struct {
 	// explicit decision. See body.go for the state machine.
 	Proposal *proposal `json:"proposal,omitempty"`
 	// RunSeconds is the issue's settled actually-executing time across all
-	// run rounds — one round is one lease lifetime, from admission to its
-	// release, expiry replacement or ineligible drop, covering running and
-	// merge-queue verification and excluding every human wait, which ends
-	// the lease. It is written only inside the decision's existing atomic
-	// state transitions (never heartbeats or ticks) at the round boundary;
-	// legacy records without the field read as 0, and a negative value
-	// clamps to 0 instead of ever subtracting from the total.
+	// run rounds: Team rounds count from the start event (not claim), stop
+	// while a Lead question is open and resume on its answer; merge-queue
+	// verification counts from its mechanical dispatch lease. Waiting for
+	// dependencies, pauses, approvals, answers and queue positions accrue
+	// nothing. It is written only at round boundaries through the decision's
+	// atomic CAS save (never heartbeats or ticks); legacy records without the
+	// field read as 0, and a negative value clamps to 0.
 	RunSeconds int `json:"run_seconds,omitempty"`
+	// RunSettled names the lease round token already folded into RunSeconds.
+	// It makes settlement retries, expired-lease recovery and a crash between
+	// the decision save and lease removal idempotent, so a round is counted
+	// at most once.
+	RunSettled string `json:"run_settled,omitempty"`
 	// FinishNotice is the stable notification identifier of the terminal
 	// completion notice still owed to the bound sessions: it persists inside
 	// the decision the moment the terminal state saves, so the crash window
