@@ -253,12 +253,27 @@ func (s *Server) recordStorageTrendLocked(now time.Time) error {
 // recordStorageTrend is the collector-side entry point.
 func (s *Server) recordStorageTrend() {
 	s.storageMu.Lock()
-	defer s.storageMu.Unlock()
-	if e := s.recordStorageTrendLocked(s.now()); e != nil {
+	now := s.now()
+	if e := s.recordStorageTrendLocked(now); e != nil {
 		// A failed persistence keeps the in-memory answer; the collector
 		// logs nothing user-facing here, the view shows the data it has.
 		_ = e
 	}
+	err := s.recordStorageAllocatedLocked(now)
+	s.storageMu.Unlock()
+
+	diskFailures := s.observeStorageDataDisk(now.UTC())
+	s.storageHistoryMu.Lock()
+	s.storageHistoryState.disk = diskFailures
+	s.storageHistoryState.trendWrite = nil
+	if err != nil {
+		s.storageHistoryState.trendWrite = &storageFailureView{
+			At: now.UTC(), Scope: storageScopeRef{Source: "server"}, Kind: storageFailureWriteFailed,
+			Reason: "实占趋势写入未确认", SafeAction: "核对 Server 数据盘容量与读取权限",
+		}
+	}
+	s.storageHistoryMu.Unlock()
+	s.retryStorageHistory()
 }
 
 // appendTrendLocked folds the whole current observation state — every

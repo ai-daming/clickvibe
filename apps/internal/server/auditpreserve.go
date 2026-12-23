@@ -46,6 +46,7 @@ type preservedAudit struct {
 	Event       p.Event `json:"event"`
 	PreservedAt string  `json:"preserved_at"`
 	Cause       string  `json:"cause,omitempty"`
+	RecoveredAt string  `json:"recovered_at,omitempty"`
 }
 
 func (s *Server) auditSpoolDir() string {
@@ -103,7 +104,15 @@ func (s *Server) preserveAudit(e p.Event) (p.AuditWriteResult, bool) {
 			// The archive confirmed the exact fact (first write or dedupe);
 			// any pending copy is now redundant. A failed removal leaves a
 			// visible pending gap that recovery dedupes and clears.
-			_ = os.Remove(s.auditSpoolPath(prepared.ID))
+			path := s.auditSpoolPath(prepared.ID)
+			if created {
+				_ = os.Remove(path)
+			} else if data, ok := readFactFile(path); ok {
+				var rec preservedAudit
+				if json.Unmarshal(data, &rec) == nil && s.recordRecoveredAudit(path, rec) {
+					_ = os.Remove(path)
+				}
+			}
 		}
 		return p.AuditWriteResult{Outcome: p.AuditArchived, EventID: prepared.ID}, false
 	} else if errors.Is(archiveErr, errAuditConflict) {
@@ -117,6 +126,7 @@ func (s *Server) preserveAudit(e p.Event) (p.AuditWriteResult, bool) {
 		cause := Safe(archiveErr)
 		if spooled {
 			_ = s.updatePendingCauseLocked(prepared.ID, cause)
+			s.recordPendingAuditGap(s.auditSpoolPath(prepared.ID))
 			return p.AuditWriteResult{Outcome: p.AuditPreservedPending, EventID: prepared.ID, Diagnostic: cause}, false
 		}
 		// Both the archive and the durable preservation failed. Nothing can
@@ -244,6 +254,9 @@ func (s *Server) RecoverAuditPreservation(ctx context.Context) p.AuditPreservati
 		// projection. Repair that idempotently before dropping the only
 		// pending marker that proves recovery still needs the fact.
 		s.repairRecoveredAuditIndex(prepared)
+		if !s.recordRecoveredAudit(path, rec) {
+			continue // the pending copy also keeps the supplement fact retryable
+		}
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			_ = s.updatePreservedCauseLocked(path, rec, Safe(err))
 		}
