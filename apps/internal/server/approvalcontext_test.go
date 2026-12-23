@@ -177,6 +177,87 @@ func TestApprovalContextMissingStatsDoesNotStopApproval(t *testing.T) {
 	}
 }
 
+// Approve binds the optional candidate baseline the Web Console showed. With
+// the same head but a changed baseline, an approval that carries the stale
+// seen baseline is refused with the existing rejected-audit path instead of
+// recording the unseen baseline; a matching base and the legacy omitted-base
+// call are both accepted.
+func TestApproveBindsOptionalSeenBase(t *testing.T) {
+	t.Run("stale seen baseline refused", func(t *testing.T) {
+		s, f, pr, _ := setup(t, true)
+		ctx := t.Context()
+		j, r := ready(t, s)
+		if err := s.Finish(ctx, j.Claim, r); err != nil {
+			t.Fatal(err)
+		}
+		altBase := approvalCommit(t, pr, j.Base, "alternate baseline", map[string]string{"alt.txt": "alt"})
+		d := readDecisionOr(t, ctx, pr, j.Issue.ID)
+		if d.Delivery == nil || d.Delivery.PR.Head != r.Head || d.Delivery.PR.Base != j.Base {
+			t.Fatalf("unexpected candidate binding before drift: %+v", d.Delivery)
+		}
+		// The baseline moved while the head stayed identical.
+		d.Delivery.PR.Base = altBase
+		if d.Delivery.ApprovalContext != nil {
+			d.Delivery.ApprovalContext.Base = altBase
+		}
+		if err := d.save(ctx, pr, j.Issue.ID); err != nil {
+			t.Fatal(err)
+		}
+		stale := p.Action{Action: "approve", Project: pr.Name, Issue: j.Issue.ID, Head: r.Head, Base: j.Base,
+			Source: "web", Actor: "web:basic:alice", RequestID: "req-base-stale"}
+		err := s.Act(ctx, stale)
+		if err == nil || !strings.Contains(err.Error(), "approval requires the currently reviewed candidate baseline") {
+			t.Fatalf("stale seen baseline must refuse: %v", err)
+		}
+		if f.merges != 0 || f.closes != 0 {
+			t.Fatalf("a stale baseline must not deliver: %+v", f)
+		}
+		d = readDecisionOr(t, ctx, pr, j.Issue.ID)
+		if d.Hold != "approval" || d.Delivery == nil || d.Delivery.Authorized || d.Delivery.Approval != nil || len(d.HumanApprovals) != 0 {
+			t.Fatalf("a stale baseline must not authorize or record the unseen base: %+v", d)
+		}
+		es := manualAuditLogs(t, s, pr.Name, j.Issue.ID, "approve")
+		if len(es) != 1 || es[0].Audit == nil || es[0].Audit.Outcome != "rejected" || es[0].Candidate != r.Head ||
+			!strings.Contains(es[0].Audit.Reason, "baseline") ||
+			!strings.Contains(es[0].Audit.Effect, r.Head) || !strings.Contains(es[0].Audit.Effect, altBase) {
+			t.Fatalf("stale baseline rejection audit: %+v", es)
+		}
+	})
+	for _, tc := range []struct {
+		name     string
+		seenBase bool
+	}{
+		{"matching seen baseline accepted", true},
+		{"legacy omitted base accepted", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, pr, _ := setup(t, true)
+			ctx := t.Context()
+			j, r := ready(t, s)
+			if err := s.Finish(ctx, j.Claim, r); err != nil {
+				t.Fatal(err)
+			}
+			base := ""
+			if tc.seenBase {
+				base = j.Base
+			}
+			a := p.Action{Action: "approve", Project: pr.Name, Issue: j.Issue.ID, Head: r.Head, Base: base,
+				Source: "web", Actor: "web:basic:alice", RequestID: "req-base-ok"}
+			if err := s.Act(ctx, a); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			if f.merges != 1 || f.closes != 1 {
+				t.Fatalf("%s must deliver once: %+v", tc.name, f)
+			}
+			d := readDecisionOr(t, ctx, pr, j.Issue.ID)
+			if d.Delivery == nil || d.Delivery.Approval == nil || d.Delivery.Approval.Head != r.Head ||
+				d.Delivery.Approval.Base != j.Base {
+				t.Fatalf("%s must record the approved head and baseline: %+v", tc.name, d.Delivery)
+			}
+		})
+	}
+}
+
 func TestApprovalContextFollowsNewCandidate(t *testing.T) {
 	s, h, pr := setupApprovalDelivery(t)
 	ctx := t.Context()

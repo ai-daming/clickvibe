@@ -141,6 +141,7 @@ func TestHumanApprovalReuseRejectsUnverifiableReceipts(t *testing.T) {
 		{"wrong issue", func(_ *decision, a *p.Action) { a.Issue = "other" }},
 		{"wrong project", func(_ *decision, a *p.Action) { a.Project = "other" }},
 		{"wrong head", func(_ *decision, a *p.Action) { a.Head = seed.base }},
+		{"wrong base", func(_ *decision, a *p.Action) { a.Base = strings.Repeat("b", 40) }},
 		{"wrong action", func(_ *decision, a *p.Action) { a.Action = "resume" }},
 		{"wrong hold", func(d *decision, _ *p.Action) { d.Hold = "paused" }},
 		{"changed delivery policy", func(d *decision, _ *p.Action) { d.Delivery.Policy = "old" }},
