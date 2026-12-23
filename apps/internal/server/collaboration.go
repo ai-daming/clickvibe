@@ -76,6 +76,14 @@ type collaborationReport struct {
 	// gone the moment the lease expires or is released.
 	Snapshot *p.TeamSnapshot    `json:"snapshot,omitempty"`
 	Progress *p.ProgressSummary `json:"progress,omitempty"`
+	// Runtime is the issue's shared runtime and usage skeleton (#832): the
+	// first real Team execution start or its missing reason, the run rounds,
+	// the actual members' cumulative time, reported usage and latest model,
+	// and the issue usage read. Its members join the collaboration members
+	// above by (session, member id). Nil until the downstream assembly fills
+	// it from the existing records; absent on responses produced before the
+	// field existed.
+	Runtime *p.RuntimeReport `json:"runtime,omitempty"`
 	// LatestEvent carries only the newest archived event's safe metadata —
 	// time, agent and kind. The body stays in the archive; whoever needs
 	// it reads the log.
@@ -356,6 +364,16 @@ func (s *Server) collaborationLog(w http.ResponseWriter, r *http.Request, token,
 	}
 	report.Members, report.Unattributed = projectMembers(es, report.ActiveSession, s.artifactProjectionOf, token, password)
 	report.ArchiveIncomplete = archiveIncomplete(es)
+	// The shared runtime skeleton (#832): the provable start and run
+	// rounds, the actual members' cumulative archived facts and the issue's
+	// usage read — read-only, from the same records the projection above
+	// uses. The live snapshot (only when a lease holds the issue) is the
+	// only current-model source; nothing running leaves last-reported only.
+	var lp *lease
+	if running {
+		lp = &l
+	}
+	report.Runtime = s.collaborationRuntime(r.Context(), es, project, issue, &d, lp, report.Snapshot, report.Members, s.now())
 	report.Review = projectReview(d)
 	report.Delivery = projectDelivery(d)
 	report.Wait = projectWait(d)
