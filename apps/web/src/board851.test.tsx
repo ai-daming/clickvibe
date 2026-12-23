@@ -41,7 +41,7 @@ it('returns from a verified board source to the submitted search and member view
   await user.click(await screen.findByRole('button', { name: /board-agent/ }))
   await user.type(search, '未提交')
   await user.click(await screen.findByRole('button', { name: 'beta#42' }))
-  expect(await screen.findByRole('heading', { name: 'beta 的任务' })).toBeVisible()
+  expect(await screen.findByRole('heading', { name: '#42 beta 的任务' })).toBeVisible()
   expect(screen.getByLabelText('选择项目')).toHaveValue('beta')
   expect(screen.getByLabelText('开发对话输入框')).toBeVisible()
 
