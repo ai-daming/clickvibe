@@ -64,6 +64,28 @@ func TestApprovalContextProtectedDeliveryAndLegacyHold(t *testing.T) {
 		a.Stats == nil || *a.Stats != (p.ApprovalStats{Files: 4, Additions: 3, Deletions: 2}) {
 		t.Fatalf("expected exact candidate stats and protected matches: %+v", a)
 	}
+	// The per-file detail is bound to the exact candidate and matches the stats.
+	if a.Head != r.Head || a.Base != j.Base || a.DetailUnavailable != "" {
+		t.Fatalf("expected candidate-bound per-file detail: %+v", a)
+	}
+	wantFiles := map[string]p.ApprovalFileChange{
+		"docs/renamed.txt":      {Path: "docs/renamed.txt"}, // pure rename, no line changes
+		"docs/replaced.txt":     {Path: "docs/replaced.txt", Additions: 1, Deletions: 2},
+		"docs/with\tspace.txt": {Path: "docs/with\tspace.txt", Additions: 2, Deletions: 0},
+		"outside.bin":           {Path: "outside.bin", Binary: true},
+	}
+	if len(a.Files) != len(wantFiles) {
+		t.Fatalf("expected %d per-file entries, got %+v", len(wantFiles), a.Files)
+	}
+	for _, got := range a.Files {
+		want, ok := wantFiles[got.Path]
+		if !ok || got != want {
+			t.Fatalf("unexpected per-file entry %+v (want %+v)", got, want)
+		}
+	}
+	if a.Files[0].Path != "docs/renamed.txt" {
+		t.Fatalf("expected Git's numstat order to be preserved: %+v", a.Files)
+	}
 	if !strings.Contains(a.DeliverySummary, "完成交付") || !strings.Contains(a.ReviewSummary, "审查确认") ||
 		!strings.Contains(a.ReviewSummary, r.Review.Acceptance) {
 		t.Fatalf("missing candidate summaries: %+v", a)
@@ -141,7 +163,61 @@ func TestApprovalContextMissingStatsDoesNotStopApproval(t *testing.T) {
 		!reflect.DeepEqual(a.ProtectedPaths, []string{"protected.txt"}) {
 		t.Fatalf("expected an approval notification with all verified facts except stats: %+v, %+v", item, a)
 	}
+	// The failure keeps the candidate binding and existing facts, explains why
+	// the file detail is missing, and never echoes Git's stderr.
+	if a.Head != r.Head || a.Base != j.Base || a.Files != nil || a.DetailUnavailable == "" ||
+		!strings.Contains(a.DetailUnavailable, "逐文件变更") {
+		t.Fatalf("expected an explained per-file detail gap for the same candidate: %+v", a)
+	}
 	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: j.Issue.ID, Head: r.Head}); err != nil || h.merges != 1 {
 		t.Fatalf("stats failure stopped approval: %v", err)
+	}
+}
+
+func TestApprovalContextFollowsNewCandidate(t *testing.T) {
+	s, h, pr := setupApprovalDelivery(t)
+	ctx := t.Context()
+	j1, r1 := approvalDeliveryResult(t, s, map[string]string{"protected.txt": "first candidate\n"})
+	if err := s.Finish(ctx, j1.Claim, r1); err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.Item(ctx, pr.Name, j1.Issue.ID)
+	if err != nil || first.Status != "approval" || first.Approval == nil {
+		t.Fatalf("expected the first candidate to wait for approval: %+v %v", first, err)
+	}
+	a := first.Approval
+	if a.Head != r1.Head || a.Base != j1.Base ||
+		!reflect.DeepEqual(a.Files, []p.ApprovalFileChange{{Path: "protected.txt", Additions: 1}}) {
+		t.Fatalf("expected the first candidate's file detail: %+v", a)
+	}
+
+	// A failed merge sends the work back; the reworked candidate must get its
+	// own file detail instead of reusing the old one.
+	h.mergeVerdict = "failed"
+	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: j1.Issue.ID, Head: r1.Head}); err == nil {
+		t.Fatal("merge reported success despite failed CI")
+	}
+	h.mergeVerdict = ""
+	j2, r2 := approvalDeliveryResult(t, s, map[string]string{
+		"protected.txt": "second candidate\nmore\n",
+		"notes.bin":     "\x00\x01",
+	})
+	if err := s.Finish(ctx, j2.Claim, r2); err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.Item(ctx, pr.Name, j2.Issue.ID)
+	if err != nil || second.Status != "approval" || second.Approval == nil {
+		t.Fatalf("expected the reworked candidate to wait for approval again: %+v %v", second, err)
+	}
+	a2 := second.Approval
+	if a2.Head != r2.Head || a2.Head == r1.Head || a2.Source != "重审交付" || a2.ReapprovalReason == "" {
+		t.Fatalf("expected the reworked candidate's own binding: %+v", a2)
+	}
+	if *a2.Stats != (p.ApprovalStats{Files: 2, Additions: 2}) || a2.DetailUnavailable != "" ||
+		!reflect.DeepEqual(a2.Files, []p.ApprovalFileChange{
+			{Path: "notes.bin", Binary: true},
+			{Path: "protected.txt", Additions: 2},
+		}) {
+		t.Fatalf("expected the second candidate's file detail: %+v", a2)
 	}
 }

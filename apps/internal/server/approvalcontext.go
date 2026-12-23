@@ -40,16 +40,9 @@ func (s *Server) captureApprovalContext(ctx context.Context, pr p.Project, x *de
 	}
 	fields := strings.Split(delta, "\x00")
 	for index := 1; index < len(fields); index += 2 {
-		// Raw Git paths are relative to the repository. Redact recognizable
-		// credentials in each component while preserving ordinary names.
-		parts := strings.Split(fields[index], "/")
-		for j, part := range parts {
-			safe := obs.Safe(part)
-			if strings.Contains(safe, "[redacted]") {
-				parts[j] = safe
-			}
-		}
-		a.ProtectedPaths = append(a.ProtectedPaths, strings.Join(parts, "/"))
+		// Raw Git paths are relative to the repository; safeGitPath redacts
+		// recognizable credentials per component while preserving ordinary names.
+		a.ProtectedPaths = append(a.ProtectedPaths, safeGitPath(fields[index]))
 	}
 
 	wide, policyErr := branchApprovalRequirement(pr)
@@ -89,9 +82,16 @@ func (s *Server) captureApprovalContext(ctx context.Context, pr p.Project, x *de
 	}
 	a.ReviewSummary = strings.Join(review, "\n")
 
-	a.Stats, err = approvalChangeStats(ctx, pr, x.PR)
+	// Bind the facts to the exact candidate so the page can notice when a
+	// new candidate invalidates the evidence it is showing.
+	a.Head = x.PR.Head
+	a.Base = x.PR.Base
+	a.Stats, a.Files, err = approvalChangeDetail(ctx, pr, x.PR)
 	if err != nil {
 		logApprovalGitFailure("change statistics", pr, x, err)
+		// Keep every fact already verified and explain the missing detail;
+		// the page falls back to Stats and the PR diff.
+		a.DetailUnavailable = "无法枚举该候选的逐文件变更（" + approvalGitFailureCause(err) + "），请以变更统计和 PR 改动为准"
 	}
 	x.ApprovalContext = a
 }
@@ -111,8 +111,12 @@ func (s *Server) approvalText(pr p.Project, text string) string {
 }
 
 func logApprovalGitFailure(phase string, pr p.Project, x *delivery, err error) {
-	// Git's stderr can echo repository paths and raw file names. Record the
-	// operation and the classified failure without including that output.
+	slog.Warn("approval context unavailable", "phase", phase, "project", pr.Name, "issue", x.Issue, "head", x.PR.Head, "cause", approvalGitFailureCause(err))
+}
+
+// approvalGitFailureCause classifies a Git read failure without echoing its
+// stderr, which can contain repository paths and raw file names.
+func approvalGitFailureCause(err error) string {
 	cause := "Git read or output parse failed"
 	var exit *exec.ExitError
 	switch {
@@ -123,47 +127,73 @@ func logApprovalGitFailure(phase string, pr p.Project, x *delivery, err error) {
 	case errors.As(err, &exit):
 		cause = fmt.Sprintf("git diff exited with status %d", exit.ExitCode())
 	}
-	slog.Warn("approval context unavailable", "phase", phase, "project", pr.Name, "issue", x.Issue, "head", x.PR.Head, "cause", cause)
+	return cause
 }
 
-func approvalChangeStats(ctx context.Context, pr p.Project, candidate p.PR) (*p.ApprovalStats, error) {
+// approvalChangeDetail reads the candidate's change statistics and per-file
+// detail from one numstat diff, so both facts always describe the same
+// Head/Base pair. A failure returns neither; callers keep prior facts and
+// explain the gap.
+func approvalChangeDetail(ctx context.Context, pr p.Project, candidate p.PR) (*p.ApprovalStats, []p.ApprovalFileChange, error) {
 	if !validCandidateRevision(candidate.Base) || !validCandidateRevision(candidate.Head) {
-		return nil, errors.New("invalid approval revisions")
+		return nil, nil, errors.New("invalid approval revisions")
 	}
 	diff, err := git(ctx, pr.Path, nil, "diff", "--numstat", "-z", "--find-renames", "--no-ext-diff", "--no-color",
 		"--no-textconv", "--no-relative", "--ignore-submodules=none", candidate.Base, candidate.Head, "--")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	stats := &p.ApprovalStats{}
 	if diff == "" {
-		return stats, nil
+		return stats, nil, nil
 	}
+	var files []p.ApprovalFileChange
 	entries := strings.Split(strings.TrimSuffix(diff, "\x00"), "\x00")
 	for index := 0; index < len(entries); index++ {
 		parts := strings.SplitN(entries[index], "\t", 3)
 		if len(parts) != 3 {
-			return nil, errors.New("invalid git numstat record")
+			return nil, nil, errors.New("invalid git numstat record")
 		}
+		path := parts[2]
 		if parts[2] == "" {
 			// Git prefixes a rename with NUL and emits two paths. Count
-			// the one rename once and keep only its actual line changes.
+			// the one rename once under its new name.
 			if index+2 >= len(entries) || entries[index+1] == "" || entries[index+2] == "" {
-				return nil, errors.New("invalid git numstat rename")
+				return nil, nil, errors.New("invalid git numstat rename")
 			}
 			index += 2
+			path = entries[index]
 		}
 		stats.Files++
+		change := p.ApprovalFileChange{Path: safeGitPath(path)}
 		if parts[0] == "-" && parts[1] == "-" {
-			continue // Git has no line counts for a binary file.
+			// Git has no line counts for a binary file.
+			change.Binary = true
+			files = append(files, change)
+			continue
 		}
 		additions, addErr := strconv.Atoi(parts[0])
 		deletions, delErr := strconv.Atoi(parts[1])
 		if addErr != nil || delErr != nil || additions < 0 || deletions < 0 {
-			return nil, errors.New("invalid git numstat counts")
+			return nil, nil, errors.New("invalid git numstat counts")
 		}
+		change.Additions, change.Deletions = additions, deletions
+		files = append(files, change)
 		stats.Additions += additions
 		stats.Deletions += deletions
 	}
-	return stats, nil
+	return stats, files, nil
+}
+
+// safeGitPath redacts recognizable credentials in each path component while
+// preserving ordinary Git paths, matching the protected-path display.
+func safeGitPath(path string) string {
+	parts := strings.Split(path, "/")
+	for j, part := range parts {
+		safe := obs.Safe(part)
+		if strings.Contains(safe, "[redacted]") {
+			parts[j] = safe
+		}
+	}
+	return strings.Join(parts, "/")
 }
