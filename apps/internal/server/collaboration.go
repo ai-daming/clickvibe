@@ -53,6 +53,18 @@ type collaborationReport struct {
 	// Delivery holds the recorded delivery facts, kept separate from the
 	// review-derived facts above. Nil before a first delivery.
 	Delivery *collabDelivery `json:"delivery,omitempty"`
+	// Wait is the persisted automatic backoff currently armed on the
+	// decision record, if any: its observed start, scheduled retry and
+	// bounded cause. It is the recorded schedule, not a derived elapsed
+	// time; historical waits have no stored end and are bounded only by
+	// later recorded events. Nil when no wait is recorded.
+	Wait *collabWait `json:"wait,omitempty"`
+	// Lane is the recorded merge-queue position when the candidate parked
+	// there: its stage/note, exact candidate head/base, judged review and
+	// the human approval trace the carried chain holds (including pure
+	// whole-change approvals that live only on the lane slot). Nil when no
+	// queue position is recorded.
+	Lane *collabLane `json:"lane,omitempty"`
 	// Snapshot is the live execution observation the in-flight team last
 	// attached to its lease tick, display-sanitized. Memory-only on the
 	// Server side: absent until the team's next tick after a restart, and
@@ -214,6 +226,60 @@ type collabDelivery struct {
 	PR      *p.PR  `json:"pr,omitempty"`
 	// Review is the delivered round's recorded review, display-redacted.
 	Review *p.Review `json:"review,omitempty"`
+	// Approval is the exact recorded human approval the current delivery
+	// chain carries, when one exists. Nil means no recorded/verified
+	// approval trace — never inferred from a review conclusion.
+	Approval *collabApproval `json:"approval,omitempty"`
+	// Approvals are the issue's retained human approval records (for
+	// example protected-path approvals surviving candidate replacement),
+	// each with its exact bound head/base and channel credentials. The
+	// protected delta bytes are never displayed.
+	Approvals []collabApproval `json:"approvals,omitempty"`
+}
+
+// collabApproval is the display projection of one recorded human approval
+// trace: the exact candidate and baseline the approver saw and the bounded,
+// redacted channel credentials. Identifiers keep their recorded values; a
+// missing field stays empty (unknown), never guessed.
+type collabApproval struct {
+	Head      string `json:"head,omitempty"`
+	Base      string `json:"base,omitempty"`
+	Source    string `json:"source,omitempty"`
+	Actor     string `json:"actor,omitempty"`
+	RequestID string `json:"request_id,omitempty"`
+	MessageID string `json:"message_id,omitempty"`
+}
+
+// collabLane is the recorded merge-queue position's display facts. It
+// repeats facts already recorded on the decision's lane slot; no platform
+// state is inferred from it.
+type collabLane struct {
+	Stage    string          `json:"stage,omitempty"`
+	Note     string          `json:"note,omitempty"`
+	Head     string          `json:"head,omitempty"`
+	Base     string          `json:"base,omitempty"`
+	Branch   string          `json:"branch,omitempty"`
+	Review   *p.Review       `json:"review,omitempty"`
+	Approval *collabApproval `json:"approval,omitempty"`
+}
+
+// collabWait is one persisted automatic wait's structured display facts.
+// First is the observed start, Next the scheduled retry instant (not an
+// end), ExplicitUntil an optional provider-scheduled bound; a recorded end
+// for a historical wait exists only in later archived events. Count is the
+// recorded attempt number, and the booleans keep the record's proven
+// classes. All optional text is display-redacted.
+type collabWait struct {
+	Kind          string `json:"kind"`
+	Reason        string `json:"reason,omitempty"`
+	Count         int    `json:"count"`
+	First         string `json:"first,omitempty"`
+	Next          string `json:"next,omitempty"`
+	ExplicitUntil string `json:"explicit_until,omitempty"`
+	Fault         bool   `json:"fault,omitempty"`
+	Approval      bool   `json:"approval,omitempty"`
+	Progress      bool   `json:"progress,omitempty"`
+	Rewrite       bool   `json:"rewrite,omitempty"`
 }
 
 // Logs already sorts by timestamp. Skip invalid clocks and expose only
@@ -272,6 +338,8 @@ func (s *Server) collaborationLog(w http.ResponseWriter, r *http.Request, token,
 	report.Members, report.Unattributed = projectMembers(es, report.ActiveSession, s.artifactProjectionOf)
 	report.Review = projectReview(d)
 	report.Delivery = projectDelivery(d)
+	report.Wait = projectWait(d)
+	report.Lane = projectLane(d)
 	report.LatestEvent = latestEvent(es, token, password)
 	report.Recap = projectRecap(es, d.Drifts)
 	b, err := json.Marshal(report)
@@ -576,7 +644,77 @@ func projectDelivery(d decision) *collabDelivery {
 		rv := displayReview(x.Review)
 		out.Review = &rv
 	}
+	out.Approval = displayApprovalTrace(x.Approval)
+	for i := range d.HumanApprovals {
+		if a := displayApprovalTrace(&d.HumanApprovals[i].Trace); a != nil {
+			out.Approvals = append(out.Approvals, *a)
+		}
+	}
 	return out
+}
+
+// projectLane projects the recorded queue slot when one exists.
+func projectLane(d decision) *collabLane {
+	l := d.Lane
+	if l == nil {
+		return nil
+	}
+	out := &collabLane{
+		Stage: p.Diagnostic(l.Stage), Note: p.Diagnostic(l.Note),
+		Head: p.Diagnostic(l.Head), Base: p.Diagnostic(l.Base),
+		Branch:   p.Diagnostic(l.Branch),
+		Approval: displayApprovalTrace(l.Approval),
+	}
+	if l.Review.Decision != "" {
+		rv := displayReview(l.Review)
+		out.Review = &rv
+	}
+	return out
+}
+
+// displayApprovalTrace projects one recorded approval trace with the same
+// redaction as every other displayed identity text. An all-empty trace is
+// absent, never presented as a recorded approval.
+func displayApprovalTrace(t *approvalTrace) *collabApproval {
+	if t == nil {
+		return nil
+	}
+	out := &collabApproval{
+		Head:      p.Diagnostic(t.Head),
+		Base:      p.Diagnostic(t.Base),
+		Source:    p.Diagnostic(t.Source),
+		Actor:     p.Diagnostic(t.Actor),
+		RequestID: p.Diagnostic(t.RequestID),
+		MessageID: p.Diagnostic(t.MessageID),
+	}
+	if out.Head == "" && out.Base == "" && out.Source == "" &&
+		out.Actor == "" && out.RequestID == "" && out.MessageID == "" {
+		return nil
+	}
+	return out
+}
+
+// projectWait projects the persisted wait as recorded. It never derives an
+// end instant from elapsed or accumulated durations.
+func projectWait(d decision) *collabWait {
+	w := d.Wait
+	if w == nil {
+		return nil
+	}
+	return &collabWait{
+		Kind: p.Diagnostic(w.Kind), Reason: p.Diagnostic(w.Reason),
+		Count: displayCount(w.Count),
+		First: collaborationTime(w.First), Next: collaborationTime(w.Next),
+		ExplicitUntil: collaborationTime(w.ExplicitUntil),
+		Fault:         w.Fault, Approval: w.Approval, Progress: w.Progress, Rewrite: w.Rewrite,
+	}
+}
+
+func collaborationTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
 }
 
 // displayReview copies one formal record for display: the shared protocol

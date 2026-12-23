@@ -258,6 +258,7 @@ type IntakeAttachmentStore interface {
 type IntakeArchiveFilter struct {
 	Scope IntakeScope `json:"scope"`
 	Kind  string      `json:"kind,omitempty"`
+	Key   string      `json:"key,omitempty"` // exact record key within the same scope
 	Limit int         `json:"limit,omitempty"`
 	After string      `json:"after,omitempty"`
 }
