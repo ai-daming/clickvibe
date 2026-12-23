@@ -880,11 +880,11 @@ func TestProgressFinalizeBoundsAndRevocation(t *testing.T) {
 		job.Base = base
 		job.Branch = "clickvibe/progress-finalize-timeout"
 		job.Digest = "digest-finalize-timeout"
-		entered := make(chan struct{})
+		entered := make(chan time.Time, 1)
 		canceled := make(chan struct{})
 		sink := &progressSink{memSink: &memSink{repo: repo}}
 		sink.onSave = func(ctx context.Context, repo string, meta p.ProgressCommitMeta, expect string) error {
-			close(entered)
+			entered <- time.Now()
 			<-ctx.Done()
 			close(canceled)
 			return ctx.Err()
@@ -897,32 +897,17 @@ func TestProgressFinalizeBoundsAndRevocation(t *testing.T) {
 		worker := fakeModelIn(t, bin, "dev", `echo x > feature.txt`, []string{
 			`{"name":"cv_done","arguments":{"summary":"done"}}`,
 		})
-		// Deterministic sync: run the team concurrently and measure only the
-		// finalization window, from the moment the save has entered onSave,
-		// excluding setup and fake agent work.
-		type outcome struct {
-			res p.Result
-			err error
-		}
-		done := make(chan outcome, 1)
-		go func() {
-			res, err := Run(t.Context(), job, p.Models{Lead: lead, Worker: worker, TimeoutSeconds: 30}, dir, sink)
-			done <- outcome{res, err}
-		}()
+		// Measure the finalization window through Run's synchronous return,
+		// starting from a timestamp recorded inside onSave so setup and fake
+		// agent work are excluded without racing cleanup.
+		res, err := Run(t.Context(), job, p.Models{Lead: lead, Worker: worker, TimeoutSeconds: 30}, dir, sink)
+		var ts time.Time
 		select {
-		case <-entered:
-		case <-time.After(10 * time.Second):
+		case ts = <-entered:
+		default:
 			t.Fatalf("progress save never started: saves=%d leadEvents=%v", len(sink.savesSnapshot()), sink.kinds())
 		}
-		start := time.Now()
-		var out outcome
-		select {
-		case out = <-done:
-		case <-time.After(10 * time.Second):
-			t.Fatalf("bounded finalization must return promptly after the save started: elapsed=%v", time.Since(start))
-		}
-		elapsed := time.Since(start)
-		res, err := out.res, out.err
+		elapsed := time.Since(ts)
 		if err == nil || !strings.Contains(err.Error(), "original finalization failure") {
 			t.Fatalf("original cause must survive finalization timeout: %v %+v", err, res)
 		}
