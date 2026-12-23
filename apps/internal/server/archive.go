@@ -106,11 +106,16 @@ func sameTeamEvent(a, b p.Event) bool {
 		a.To != b.To || a.Text != b.Text ||
 		a.Session != b.Session || a.Delegation != b.Delegation ||
 		a.ReviewRound != b.ReviewRound || a.Candidate != b.Candidate ||
+		a.WorkerDigest != b.WorkerDigest ||
 		a.Call != b.Call || a.Provider != b.Provider || a.Model != b.Model ||
 		a.Result != b.Result || a.PR != b.PR {
 		return false
 	}
 	if (a.Audit == nil) != (b.Audit == nil) || (a.Audit != nil && *a.Audit != *b.Audit) {
+		return false
+	}
+	if (a.WorkerSource == nil) != (b.WorkerSource == nil) ||
+		(a.WorkerSource != nil && *a.WorkerSource != *b.WorkerSource) {
 		return false
 	}
 	if !slices.Equal(a.Commits, b.Commits) {
@@ -234,6 +239,9 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 	} else {
 		event.Time = utcEventTime(event.Time)
 	}
+	if err := s.validateWorkerProgressEvent(key, target, event); err != nil {
+		return err
+	}
 	// First archival confirms the original's content too: the streamed
 	// verification must pass before the event becomes durable and the
 	// pending protection ends — a failing original leaves the source
@@ -281,6 +289,10 @@ func (s *Server) Logs(ctx context.Context, name, id string) ([]p.Event, error) {
 // can never see an event twice — once online, once already packed — or
 // miss one mid-reclaim.
 func (s *Server) LogsQuery(ctx context.Context, q p.LogQuery) ([]p.Event, error) {
+	return s.logsQuery(ctx, q, nil)
+}
+
+func (s *Server) logsQuery(ctx context.Context, q p.LogQuery, filter func(p.Event) bool) ([]p.Event, error) {
 	if _, ok := s.projects[q.Project]; q.Project != "" && !ok {
 		return nil, errors.New("unknown project")
 	}
@@ -299,7 +311,7 @@ func (s *Server) LogsQuery(ctx context.Context, q p.LogQuery) ([]p.Event, error)
 		}
 	}
 	add := func(e p.Event, status string) {
-		if scanErr != nil {
+		if scanErr != nil || (filter != nil && !filter(e)) {
 			return
 		}
 		// Archive is a read-only, server-side projection: set here, never

@@ -919,6 +919,10 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 		return p.Job{}, e
 	}
 	job.Progress = jp
+	job.WorkerProgress, e = s.claimWorkerProgress(ctx, job)
+	if e != nil {
+		return p.Job{}, fmt.Errorf("claim Worker progress: %w", e)
+	}
 	comments, e := teamComments(ctx, h, i.ID, d)
 	if e != nil {
 		return p.Job{}, e

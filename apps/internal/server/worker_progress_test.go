@@ -1,0 +1,218 @@
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+func TestWorkerProgressClaimAcrossMachines(t *testing.T) {
+	s, host, pr, _ := setup(t, false)
+	server := httptest.NewServer(acc639Handler(t, s))
+	t.Cleanup(server.Close)
+	claim := func() p.Job {
+		t.Helper()
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, execPath+"claim/work", nil)
+		r.Header.Set("Authorization", "Bearer exec-secret")
+		r.Header.Set(p.ProgressCapabilityHeader, p.ProgressFormatV2)
+		w := httptest.NewRecorder()
+		server.Config.Handler.ServeHTTP(w, r)
+		var j p.Job
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &j) != nil || j.Claim == "" {
+			t.Fatalf("ordinary claim: HTTP %d %s", w.Code, w.Body)
+		}
+		return j
+	}
+	expire := func(j p.Job) {
+		s.leases.Lock()
+		defer s.leases.Unlock()
+		s.active[j.Claim].Until = s.now().Add(-time.Second)
+	}
+	log := func(j p.Job, e p.Event) p.Event {
+		t.Helper()
+		e.Session = p.RunSession(j.Claim)
+		if err := s.Log(t.Context(), j.Claim, e); err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	save := func(j p.Job, repo string, meta p.ProgressCommitMeta, expected string) string {
+		t.Helper()
+		version := parallelProgressCommit(t, repo, meta, meta.Parents())
+		bundle := progressBundleBytes(t, repo, "refs/clickvibe/bundle", version, j.Base)
+		upload := progressUploadFor(t, j, meta, version, expected)
+		upload.Progress.Start = meta.Start
+		w := httptest.NewRecorder()
+		server.Config.Handler.ServeHTTP(w, progressRequest(t, j.Claim, upload, bundle))
+		if w.Code != http.StatusOK {
+			t.Fatalf("save progress: HTTP %d %s", w.Code, w.Body)
+		}
+		return version
+	}
+	fetch := func(j p.Job, version string) (string, p.ProgressCommitMeta) {
+		t.Helper()
+		if j.Progress == nil || j.Progress.Version != version {
+			t.Fatalf("claim snapshot: %+v, want %s", j.Progress, version)
+		}
+		repo := t.TempDir()
+		gitTest(t, repo, "init")
+		gitTest(t, repo, "-c", "http.extraHeader=Authorization: Bearer exec-secret",
+			"-c", "http.extraHeader=X-ClickVibe-Claim: "+j.Claim,
+			"fetch", "--no-tags", server.URL+execPath+"git", j.Progress.Ref+":"+j.Progress.Ref)
+		if got := gitTest(t, repo, "rev-parse", j.Progress.Ref); got != version {
+			t.Fatalf("fetched %s, want %s", got, version)
+		}
+		meta, err := parseProgressCommit(t.Context(), repo, version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return repo, meta
+	}
+	summary := func(j p.Job, version string, want p.WorkerProgressSummary) {
+		t.Helper()
+		if got, ok := j.WorkerProgressFor(version, want.Source); !ok || got != want {
+			t.Fatalf("source %+v: got %+v (%t), want %+v", want.Source, got, ok, want)
+		}
+	}
+
+	first := claim()
+	repo := progressClone(t, pr, first.Base)
+	meta := p.ProgressCommitMeta{Start: first.Base, Base: first.Base, Digest: first.Digest}
+	for _, id := range []string{"a", "b", "c", "d", "e", "legacy"} {
+		gitTest(t, repo, "checkout", "--detach", first.Base)
+		head := progressCommitFile(t, repo, id+".txt", id)
+		task := "implement " + id
+		if id == "a" {
+			task += " with ghp_abcdef123456"
+		}
+		log(first, p.Event{ID: "assign-" + id, Kind: "assign", Agent: "lead", Role: "lead", To: id, Delegation: 1, Text: task})
+		worker := p.ProgressWorker{Session: p.RunSession(first.Claim), Member: id, Delegation: 1, Start: first.Base, Head: head}
+		if id != "b" {
+			done := p.Event{ID: "done-" + id, Kind: "done", Agent: id, Role: "worker", Delegation: 1, Commits: []string{head}, WorkerDigest: first.Digest}
+			if id == "legacy" {
+				done.WorkerDigest = ""
+			}
+			log(first, done)
+			worker.HandedBack = true
+		}
+		meta.Workers = append(meta.Workers, worker)
+	}
+	a, b, c, d, e, legacy := meta.Workers[0], meta.Workers[1], meta.Workers[2], meta.Workers[3], meta.Workers[4], meta.Workers[5]
+	firstVersion := save(first, repo, meta, "")
+	expire(first)
+	host.issues[0].Body = "goal with an additional requirement"
+	second := claim()
+	repo, meta = fetch(second, firstVersion)
+	if first.Digest == second.Digest {
+		t.Fatal("new claim must use the edited requirement")
+	}
+	originalA := p.WorkerProgressSummary{Source: a.Source(), Task: p.Diagnostic("implement a with ghp_abcdef123456"), ApplicableDigest: first.Digest}
+	if strings.Contains(originalA.Task, "ghp_abcdef123456") {
+		t.Fatalf("task secret was not redacted: %q", originalA.Task)
+	}
+	summary(second, firstVersion, originalA)
+	summary(second, firstVersion, p.WorkerProgressSummary{Source: b.Source(), Task: "implement b"})
+	summary(second, firstVersion, p.WorkerProgressSummary{Source: legacy.Source(), Task: "implement legacy"})
+
+	oldB, oldC, oldD, oldA, oldE := b.Source(), c.Source(), d.Source(), a.Source(), e.Source()
+	stop := log(second, p.Event{ID: "withdraw-historical-c", Kind: "stop", Agent: "lead", Role: "lead", To: c.Member, WorkerSource: &oldC})
+	continued := log(second, p.Event{ID: "continue-b", Kind: "assign", Agent: "lead", Role: "lead", To: b.Member, Delegation: 1, WorkerSource: &oldB, Text: "continue b"})
+	log(second, p.Event{ID: "answer-b", Kind: "message", Agent: b.Member, Role: "worker", To: "lead", Delegation: 1, Text: "an answer, with no handback"})
+	log(second, p.Event{ID: "continue-d", Kind: "assign", Agent: "lead", Role: "lead", To: d.Member, Delegation: 1, WorkerSource: &oldD, Text: "continue d"})
+	log(second, p.Event{ID: "failed-d", Kind: "failure", Agent: d.Member, Role: "worker", Delegation: 1, Text: "merge conflict"})
+	log(second, p.Event{ID: "assign-new-c", Kind: "assign", Agent: "lead", Role: "lead", To: c.Member, Delegation: 1, Text: "new c"})
+	gitTest(t, repo, "checkout", "--detach", meta.Start)
+	newC := progressCommitFile(t, repo, "new-c.txt", "new c")
+	done := p.Event{ID: "done-new-c", Kind: "done", Agent: c.Member, Role: "worker", Session: p.RunSession(second.Claim),
+		Delegation: 1, Commits: []string{newC}, WorkerDigest: strings.Repeat("f", 64)}
+	if err := s.Log(t.Context(), second.Claim, done); err == nil || !strings.Contains(err.Error(), "not issued") {
+		t.Fatalf("unissued handback version: %v", err)
+	}
+	done.WorkerDigest = second.Digest
+	log(second, done)
+	newESource := p.WorkerSource{Session: p.RunSession(second.Claim), Member: e.Member, Delegation: 1}
+	log(second, p.Event{ID: "continue-e", Kind: "assign", Agent: "lead", Role: "lead", To: e.Member, Delegation: 1, WorkerSource: &oldE, Text: "continue e"})
+	gitTest(t, repo, "checkout", "--detach", e.Head)
+	newE := progressCommitFile(t, repo, "new-e.txt", "continued e")
+	log(second, p.Event{ID: "done-new-e", Kind: "done", Agent: e.Member, Role: "worker", Delegation: 1,
+		Commits: []string{newE}, WorkerDigest: second.Digest})
+
+	invalid := stop
+	invalid.ID = "withdraw-unclaimed-source"
+	missing := oldC
+	missing.Delegation++
+	invalid.WorkerSource = &missing
+	if err := s.Log(t.Context(), second.Claim, invalid); err == nil || !strings.Contains(err.Error(), "not recovered") {
+		t.Fatalf("unclaimed source accepted: %v", err)
+	}
+	mutated := continued
+	mutated.WorkerSource = &oldC
+	if err := s.Log(t.Context(), second.Claim, mutated); err == nil || !strings.Contains(err.Error(), "ID conflict") {
+		t.Fatalf("changed source replay online: %v", err)
+	}
+
+	gitTest(t, repo, "checkout", "--detach", a.Head)
+	gitTest(t, repo, "merge", "--no-ff", "-m", "adopt the continued e", newE)
+	meta.Candidate, meta.Digest = gitTest(t, repo, "rev-parse", "HEAD"), second.Digest
+	meta.Workers[0].AdoptedBy = a.Head
+	log(second, p.Event{ID: "adopt-a", Kind: "adopt", Agent: "team", Role: "system", To: a.Member, WorkerSource: &oldA, Commits: []string{a.Head}, Candidate: a.Head})
+	log(second, p.Event{ID: "adopt-new-e", Kind: "adopt", Agent: "team", Role: "system", To: e.Member, Delegation: 1,
+		WorkerSource: &oldE, Commits: []string{newE}, Candidate: meta.Candidate})
+	wantCandidate := meta.Candidate
+	meta.Workers = append(meta.Workers, p.ProgressWorker{
+		Session: p.RunSession(second.Claim), Member: c.Member, Delegation: 1, Start: meta.Start, Head: newC, HandedBack: true,
+	}, p.ProgressWorker{
+		Session: newESource.Session, Member: e.Member, Delegation: 1, Start: e.Head, Head: newE, HandedBack: true, AdoptedBy: meta.Candidate,
+	})
+	secondVersion := save(second, repo, meta, firstVersion)
+
+	arch := issueArchive{Project: pr.Name, Issue: second.Issue.ID, Phase: "compressed", Prints: map[string]string{}}
+	if err := os.MkdirAll(s.iaDir(pr.Name, second.Issue.ID), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.packOnline(pr.Name, second.Issue.ID, s.logdir(pr.Name, second.Issue.ID), s.now(), &arch); err != nil {
+		t.Fatal(err)
+	}
+	expire(second)
+	if err := s.Log(t.Context(), second.Claim, continued); err != nil {
+		t.Fatalf("archived replay of original linked event: %v", err)
+	}
+	if err := s.Log(t.Context(), second.Claim, mutated); err == nil || !strings.Contains(err.Error(), "ID conflict") {
+		t.Fatalf("changed source replay archived: %v", err)
+	}
+	third := claim()
+	repo, meta = fetch(third, secondVersion)
+	if meta.Candidate != wantCandidate || meta.Workers[0].AdoptedBy != a.Head || meta.Workers[7].AdoptedBy != wantCandidate {
+		t.Fatalf("adoption missing after the next fetch: %+v", meta)
+	}
+	for _, worker := range meta.Workers[:6] {
+		if got := gitTest(t, repo, "show", worker.Head+":"+worker.Member+".txt"); got != worker.Member {
+			t.Fatalf("lost Worker contents after another machine change: %q", got)
+		}
+	}
+	summary(third, secondVersion, originalA)
+	summary(third, secondVersion, p.WorkerProgressSummary{Source: b.Source(), Task: "implement b"})
+	summary(third, secondVersion, p.WorkerProgressSummary{Source: c.Source(), Task: "implement c", Withdrawn: true})
+	summary(third, secondVersion, p.WorkerProgressSummary{Source: d.Source(), Task: "implement d"})
+	summary(third, secondVersion, p.WorkerProgressSummary{Source: e.Source(), Task: "implement e", CoveredBy: newESource})
+	summary(third, secondVersion, p.WorkerProgressSummary{Source: legacy.Source(), Task: "implement legacy"})
+	summary(third, secondVersion, p.WorkerProgressSummary{Source: meta.Workers[6].Source(), Task: "new c", ApplicableDigest: second.Digest})
+	summary(third, secondVersion, p.WorkerProgressSummary{Source: newESource, Task: "continue e", ApplicableDigest: second.Digest})
+	if _, ok := third.WorkerProgressFor(firstVersion, b.Source()); ok {
+		t.Fatal("summary visible for the previous snapshot version")
+	}
+}
+
+func TestWorkerProgressLegacyArchivedFingerprint(t *testing.T) {
+	event := p.Event{Agent: "lead", Role: "lead", Kind: "assign", To: "a", Text: "original", Delegation: 1}
+	legacy := `{"Agent":"lead","Role":"lead","Kind":"assign","To":"a","Text":"original","Session":"","Delegation":1,"ReviewRound":0,"Candidate":"","Commits":null,"Member":null}`
+	if got, want := eventFingerprint(event), hash(legacy); got != want {
+		t.Fatalf("legacy fingerprint = %s, want %s", got, want)
+	}
+}

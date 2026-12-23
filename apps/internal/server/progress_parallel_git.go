@@ -86,15 +86,6 @@ func verifyNoProgressHistory(ctx context.Context, repo, base string, heads ...st
 	return nil
 }
 
-type progressSource struct {
-	session, member string
-	delegation      int
-}
-
-func sourceOf(worker p.ProgressWorker) progressSource {
-	return progressSource{worker.Session, worker.Member, worker.Delegation}
-}
-
 func (s *Server) verifyParallelProgressUpdate(ctx context.Context, repo string, j p.Job, previous, next p.ProgressCommitMeta) error {
 	resume := next.ResumeHead()
 	anchor := j.Head
@@ -113,13 +104,13 @@ func (s *Server) verifyParallelProgressUpdate(ctx context.Context, repo string, 
 	if oldResume := previous.ResumeHead(); oldResume != "" && !progressAncestor(ctx, repo, oldResume, resume) {
 		return errors.New("snapshot would discard the confirmed resume head")
 	}
-	before := make(map[progressSource]p.ProgressWorker, len(previous.Workers))
-	after := make(map[progressSource]p.ProgressWorker, len(next.Workers))
+	before := make(map[p.WorkerSource]p.ProgressWorker, len(previous.Workers))
+	after := make(map[p.WorkerSource]p.ProgressWorker, len(next.Workers))
 	for _, worker := range next.Workers {
-		after[sourceOf(worker)] = worker
+		after[worker.Source()] = worker
 	}
 	for _, worker := range previous.Workers {
-		source := sourceOf(worker)
+		source := worker.Source()
 		before[source] = worker
 		if _, exists := after[source]; !exists && worker.AdoptedBy == "" && !progressAncestor(ctx, repo, worker.Head, j.Head) {
 			return errors.New("snapshot would discard a pending Worker head")
@@ -129,7 +120,7 @@ func (s *Server) verifyParallelProgressUpdate(ctx context.Context, repo string, 
 	session := p.RunSession(j.Claim)
 	var newSources, handoffs []p.ProgressWorker
 	for _, worker := range next.Workers {
-		prior, known := before[sourceOf(worker)]
+		prior, known := before[worker.Source()]
 		if !known {
 			if worker.Session != session {
 				return errors.New("unknown Worker source from an earlier session")
@@ -166,34 +157,26 @@ func (s *Server) verifyWorkerProgressEvidence(ctx context.Context, j p.Job, sess
 		return fmt.Errorf("read Worker source evidence: %w", err)
 	}
 	type handedBackHead struct {
-		source progressSource
+		source p.WorkerSource
 		head   string
 	}
-	assignments := make(map[progressSource]bool)
+	assignments := make(map[p.WorkerSource]bool)
 	returns := make(map[handedBackHead]bool)
 	for _, event := range events {
 		switch {
-		case event.Kind == "assign" && event.Agent == "lead" && event.Role == "lead":
-			assignments[progressSource{session, event.To, event.Delegation}] = true
-		case event.Kind == "done" && event.Role == "worker":
-			var head string
-			if n := len(event.Commits); n != 0 {
-				head = event.Commits[n-1]
-			}
-			returns[handedBackHead{progressSource{session, event.Agent, event.Delegation}, head}] = true
+		case workerAssign(event):
+			assignments[workerEventSource(event, event.To)] = true
+		case workerDone(event):
+			returns[handedBackHead{workerEventSource(event, event.Agent), workerDoneHead(event)}] = true
 		}
 	}
 	for _, worker := range sources {
-		if !assignments[sourceOf(worker)] {
+		if !assignments[worker.Source()] {
 			return errors.New("Worker source has no confirmed delegation in this claim")
 		}
 	}
 	for _, worker := range handoffs {
-		head := worker.Head
-		if head == worker.Start {
-			head = ""
-		}
-		if !returns[handedBackHead{sourceOf(worker), head}] {
+		if !returns[handedBackHead{worker.Source(), workerHandoffHead(worker)}] {
 			return errors.New("Worker handoff does not match the recorded result")
 		}
 	}
