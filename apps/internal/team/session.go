@@ -13,7 +13,7 @@ import (
 )
 
 func (s *toolSession) handler() modeltools.Handler {
-	h := modeltools.Handler{Definitions: s.defs, Call: s.call, Command: s.observeCommand, Tool: s.observeTool}
+	h := modeltools.Handler{Definitions: s.defs, Call: s.call, Command: s.observeLegacyCommand, Tool: s.observeTool}
 	if s.reviewReply {
 		return h
 	}
