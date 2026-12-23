@@ -28,6 +28,9 @@ type chatActions struct {
 	// authorized marks an explicit "开始开发" button click on this round;
 	// the click replaces the natural-language authorization re-check.
 	authorized bool
+	// issues holds the round's on-demand issue access, bound to the same
+	// authenticated project; see issueAccess.
+	issues *issueAccess
 }
 
 func (a *chatActions) context() string {

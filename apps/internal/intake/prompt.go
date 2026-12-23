@@ -28,6 +28,9 @@ var issueContract string
 // buildPrompt 渲染中文 Markdown 提示词：指令、契约原文、项目、开放工单、最近 20 条裁剪历史与完整当前消息。
 // Only unbound conversations reach the model; there is no bound variant.
 // hist is the history excluding the current input.
+// Deprecated skeleton transition: new rounds render through
+// buildDiscussPrompt / buildPreparePrompt / buildQueryPrompt; buildPrompt
+// stays until those callers are wired.
 func buildPrompt(project string, items []protocol.Item, hist []message, text string, atts []Attachment, contract string) string {
 	var b strings.Builder
 	quote := func(s string) string { return "> " + strings.ReplaceAll(s, "\n", "\n> ") }
@@ -93,3 +96,28 @@ func buildPrompt(project string, items []protocol.Item, hist []message, text str
 
 var draftReplyText = dialog.DraftReplyText
 var clipRunes = dialog.ClipRunes
+
+// buildDiscussPrompt 渲染普通讨论轮输入：指令、固定项目上下文、裁剪历史与
+// 当前消息。不携带工单契约或开放工单列表；工单事实按需经 cv_issues 查询，
+// 此前确认的约束与附件仍随历史保留。
+// Skeleton only: the body reuses buildPrompt's context shaping and is
+// wired in a later change; the signature fixes the shared contract now.
+func buildDiscussPrompt(project string, hist []message, text string, atts []Attachment) string {
+	return buildPrompt(project, nil, hist, text, atts, issueContract)
+}
+
+// buildPreparePrompt 渲染准备轮（cv_prepare_issue / 起草与建单前）输入：
+// 与旧 buildPrompt 相同的完整契约加开放工单快照，作为查重与契约依据。
+// Skeleton only: signature fixed here; wiring lands with the tool
+// implementation.
+func buildPreparePrompt(project string, items []protocol.Item, hist []message, text string, atts []Attachment, contract string) string {
+	return buildPrompt(project, items, hist, text, atts, contract)
+}
+
+// buildQueryPrompt 渲染查询轮输入：指令、固定项目上下文与裁剪历史，不携带
+// 契约或工单全文；问到具体工单时经 cv_issues 按需读取，不编造现状。
+// Skeleton only: signature fixed here; wiring lands with the tool
+// implementation.
+func buildQueryPrompt(project string, hist []message, text string, atts []Attachment) string {
+	return buildPrompt(project, nil, hist, text, atts, issueContract)
+}
