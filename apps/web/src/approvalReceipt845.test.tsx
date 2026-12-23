@@ -1100,11 +1100,110 @@ describe('#845 approval recovery survives project A→B→A switches (same issue
     expect(demoWrites).toHaveLength(1)
 
     await act(async () => {
+      demoStatus = 'queue'
       releaseReads()
       await gate
     })
-    await waitFor(() => expect(screen.getAllByRole('button', { name: '批准交付' })[0]).toBeEnabled())
+    // The old page's late readback succeeded (ticket already queued), but it
+    // is not the current page's own verification: approval stays read-only
+    // while the real success receipt notice is preserved.
+    await waitFor(() => expect(screen.getByTestId('approval-read-check')).toBeEnabled())
+    expect(screen.getAllByRole('button', { name: '批准交付' })[0]).toBeDisabled()
+    fireEvent.click(screen.getAllByRole('button', { name: '批准交付' })[0])
+    await pause()
     expect(demoWrites).toHaveLength(1)
+    expect(await screen.findByRole('alert')).toHaveTextContent('当前页面尚未核对最新状态')
+    expect(screen.getByTestId('approval-notice')).toHaveTextContent('已收到批准回执')
+
+    // The current page's explicit read-only check reconciles the queued
+    // ticket: the approve entry is gone, the success notice stays and no
+    // failure is invented.
+    await user.click(screen.getByTestId('approval-read-check'))
+    await waitFor(() => expect(screen.queryByTestId('approval-read-check')).not.toBeInTheDocument())
+    await waitFor(() => expect(screen.queryAllByRole('button', { name: '批准交付' })).toHaveLength(0))
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.getByTestId('approval-notice')).toHaveTextContent('已收到批准回执')
+    expect(demoWrites).toHaveLength(1)
+  })
+
+  it('keeps an unknown receipt pending until the current page verifies, even when an old page readback succeeds', async () => {
+    let demoStatus: 'approval' | 'queue' = 'approval'
+    let betaStatus: 'approval' | 'queue' = 'approval'
+    let holdDemoReads = false
+    let allowNewDemoReads = false
+    let readStarted = false
+    let releaseReads!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseReads = resolve
+    })
+    const demoWrites: Record<string, unknown>[] = []
+    multiProjectDesk({
+      items: () => ({ demo: candidate('demo', demoStatus), beta: candidate('beta', betaStatus) }),
+      gateRead: (path, project) => {
+        if (
+          holdDemoReads && !allowNewDemoReads && project === 'demo' &&
+          (path.includes('/api/conversations/cd') || path.endsWith('/api/items?project=demo') || path.startsWith('/api/issues/discussion'))
+        ) {
+          readStarted = true
+          return gate
+        }
+        return null
+      },
+      onAction: (body) => {
+        if (body.project === 'demo') {
+          demoWrites.push(body)
+          if (demoWrites.length === 1) {
+            holdDemoReads = true
+            return new Response('{"error":"boom"}', { status: 500, headers: { 'Content-Type': 'application/json' } })
+          }
+          demoStatus = 'queue'
+          return jsonResponse({ ok: true })
+        }
+        betaStatus = 'queue'
+        return jsonResponse({ ok: true })
+      },
+    })
+    const user = userEvent.setup()
+    render(<Workspace />)
+
+    // A: unknown receipt, readback held in flight.
+    await user.click(await screen.findByRole('button', { name: /#42 Demo 审批工单/ }))
+    await user.click((await screen.findAllByRole('button', { name: '批准交付' }))[0])
+    await waitFor(() => expect(demoWrites).toHaveLength(1))
+    await waitFor(() => expect(readStarted).toBe(true))
+
+    // Switch away and back while the old page's readback is still pending.
+    allowNewDemoReads = true
+    await user.selectOptions(screen.getByLabelText('选择项目'), 'beta')
+    await user.click(await screen.findByRole('button', { name: /#42 Beta 审批工单/ }))
+    await user.selectOptions(screen.getByLabelText('选择项目'), 'demo')
+    await user.click(await screen.findByRole('button', { name: /#42 Demo 审批工单/ }))
+
+    // The old page's readback succeeds and the ticket is still awaiting
+    // approval, but that is not the current page's verification: the
+    // candidate stays read-only and keeps the original request identity.
+    await act(async () => {
+      releaseReads()
+      await gate
+    })
+    await waitFor(() => expect(screen.getByTestId('approval-read-check')).toBeEnabled())
+    expect(screen.getAllByRole('button', { name: '批准交付' })[0]).toBeDisabled()
+    fireEvent.click(screen.getAllByRole('button', { name: '批准交付' })[0])
+    await pause()
+    expect(demoWrites).toHaveLength(1)
+    expect(await screen.findByRole('alert')).toHaveTextContent('当前页面尚未核对最新状态')
+
+    // The current page's explicit read-only check reconciles the still
+    // pending ticket, then a resubmit reuses the original request identity.
+    await user.click(screen.getByTestId('approval-read-check'))
+    await waitFor(() => expect(screen.queryByTestId('approval-read-check')).not.toBeInTheDocument())
+    expect(await screen.findByRole('alert')).toHaveTextContent('已重新读取工单，当前仍待批准')
+    const retry = screen.getAllByRole('button', { name: '批准交付' })
+    await waitFor(() => expect(retry[0]).toBeEnabled())
+    await user.click(retry[0])
+    await waitFor(() => expect(demoWrites).toHaveLength(2))
+    expect(demoWrites[1].request_id).toBe(demoWrites[0].request_id)
+    await waitFor(() => expect(screen.queryAllByRole('button', { name: '批准交付' })).toHaveLength(0))
   })
 
   it('does not let an old page read-check unlock the current still-unverified A page', async () => {

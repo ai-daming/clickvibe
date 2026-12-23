@@ -67,12 +67,10 @@ export function useApprovalHost(): ApprovalHost {
           bump()
           return true
         }
-        // Nothing to unlock when the candidate is not locked (for example
-        // a successful approval refresh that moved the ticket out of the
-        // approval phase and unmounted the entry).
-        if (state.lock === null) return true
-        // Clearing an actual lock requires the currently mounted owner, so
-        // a stale page's late readback cannot unlock a still-unverified one.
+        // Clearing requires the currently mounted owner even when no lock is
+        // recorded yet: a stale page's late successful readback must never
+        // count as the current page's own verification (or unlock a page
+        // that has not re-read the ticket itself).
         if (state.owner !== owner) return false
         if (op && state.op !== op) return false
         state.lock = null

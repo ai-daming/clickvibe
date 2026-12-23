@@ -167,11 +167,12 @@ export default function ApproveButton({
       })
       if (!confirmedApprovalReceipt(receipt)) throw new ApiError(200, '服务返回了无法确认的批准回执')
       approveIntent.current = null
-      reportNotice(`已收到批准回执：项目 ${project} 工单 #${issue} 候选 ${head.slice(0, 10)} 已批准。`, op)
+      const receiptNotice = `已收到批准回执：项目 ${project} 工单 #${issue} 候选 ${head.slice(0, 10)} 已批准。`
+      reportNotice(receiptNotice, op)
       // Stay busy until the ticket readback completes: a second click while
       // the receipt is being reconciled must never issue another POST.
       const readOk = await readBack()
-      if (activeKey.current !== key) return
+      if (!host && activeKey.current !== key) return
       if (!readOk) {
         if (updateLock({ key, kind: 'success', reason: '' }, key, op))
           reportError('已收到批准回执，但读取工单最新状态失败；请只读核对工单状态，确认前不要再次批准。', op)
@@ -179,6 +180,7 @@ export default function ApproveButton({
         // The readback succeeded on a page that is no longer current: it
         // cannot unlock the page now on screen, which must verify itself.
         updateLock({ key, kind: 'success', reason: '' }, key, op)
+        reportNotice(receiptNotice, op)
         reportError('已收到批准回执，但当前页面尚未核对最新状态；请只读核对工单状态，确认前不要再次批准。', op)
       }
     } catch (err) {
@@ -189,7 +191,7 @@ export default function ApproveButton({
         approveIntent.current = null
         onConflict(conflict)
         const readOk = await readBack()
-        if (activeKey.current !== key) return
+        if (!host && activeKey.current !== key) return
         if (!readOk) {
           if (updateLock({ key, kind: 'conflict', reason: '' }, key, op))
             reportError('状态冲突后读取最新工单失败；请先只读核对工单状态，确认前不要再次批准。', op)
@@ -214,7 +216,7 @@ export default function ApproveButton({
       // verifies the real status (queued/merged/approval).
       const reason = receiptFailureReason(err)
       const readOk = await readBack()
-      if (activeKey.current !== key) return
+      if (!host && activeKey.current !== key) return
       if (!readOk) {
         if (updateLock({ key, kind: 'unknown', reason }, key, op))
           reportError(`批准结果未确认（${reason}），且读取工单最新状态失败。请只读核对工单状态，确认前不要再次批准。`, op)
