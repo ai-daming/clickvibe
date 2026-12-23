@@ -318,3 +318,97 @@ describe('OpsStorage detailed storage contract', () => {
     expect(entry).not.toHaveTextContent(/保留 ·|符合回收条件/)
   })
 })
+
+describe('OpsStorage project scope (lockedProject)', () => {
+  function renderProject(project: string) {
+    vi.stubGlobal('fetch', stubFetch({ '/api/storage': () => jsonResponse(storageResponse(detailedStorage)) }))
+    const props = {
+      projects: [project], project, onProjectChange: vi.fn(), onOpenIssue: vi.fn(), lockedProject: true as const,
+    }
+    return { props, ...render(<OpsStorage {...props} />) }
+  }
+
+  it('shows only project-attributable details and hides machine/shared sections', async () => {
+    renderProject('demo')
+    await screen.findByRole('region', { name: '按项目和类型查看占用' })
+
+    // Title and scope note match the current project.
+    expect(screen.getByRole('heading', { name: '存储与回收 · demo' })).toBeInTheDocument()
+    expect(screen.getByTestId('storage-project-scope')).toHaveTextContent(
+      '整机、Server、Runner 与共享缓存占用不计入项目',
+    )
+    // Attributable total: only demo groups count (1 GiB + 4 KiB).
+    expect(screen.getByTestId('storage-project-total')).toHaveTextContent('1 GiB')
+    expect(screen.getByTestId('storage-project-total')).not.toHaveTextContent('未知')
+
+    // Inventory: no global groups and nothing from the other project.
+    const inventory = screen.getByRole('region', { name: '按项目和类型查看占用' })
+    expect(inventory).not.toHaveTextContent('other')
+
+    // Failures, history and cleanup batches only where scope.project === demo.
+    const failures = screen.getByRole('region', { name: '当前异常与安全处置' })
+    expect(failures).toHaveTextContent('demo #643')
+    const history = screen.getByRole('region', { name: '系统与回收历史' })
+    expect(history).not.toHaveTextContent('其他项目历史')
+    expect(history).toHaveTextContent('进程故障')
+    const preview = screen.getByRole('region', { name: '清理预览' })
+    expect(preview).not.toHaveTextContent('cleanup-other')
+    const runs = screen.getByRole('region', { name: '清理执行记录' })
+    expect(runs).not.toHaveTextContent('cleanup-other')
+
+    // Machine-only sections stay out of the project view.
+    expect(screen.queryByTestId('storage-trend')).toBeNull()
+    expect(screen.queryByTestId('storage-reclaim')).toBeNull()
+    expect(screen.queryByRole('region', { name: '本机日志预算' })).toBeNull()
+    expect(screen.queryByText(/整机总占用/)).toBeNull()
+    expect(screen.queryByText(/Runner 存储明细/)).toBeNull()
+  })
+
+  it('switching project updates title, numbers and details to the current object', async () => {
+    const { props, rerender } = renderProject('demo')
+    await screen.findByRole('region', { name: '按项目和类型查看占用' })
+    rerender(<OpsStorage {...props} project="other" />)
+
+    expect(screen.getByRole('heading', { name: '存储与回收 · other' })).toBeInTheDocument()
+    expect(screen.getByTestId('storage-project-scope')).toHaveTextContent('项目 other')
+    // other has one group with unknown allocated bytes: it shows, and the
+    // total honestly reports the unknown part instead of a fabricated 0.
+    const inventory = screen.getByRole('region', { name: '按项目和类型查看占用' })
+    expect(inventory).not.toHaveTextContent('demo #643')
+    expect(screen.getByTestId('storage-project-total')).toHaveTextContent('未知')
+  })
+
+  it('a failed load surfaces the error without inventing project facts', async () => {
+    vi.stubGlobal('fetch', stubFetch({ '/api/storage': () => jsonResponse({ error: 'boom' }, 500) }))
+    render(<OpsStorage projects={['demo']} project="demo" onProjectChange={() => {}} onOpenIssue={() => {}} lockedProject />)
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('存储视图加载失败')
+    expect(screen.queryByTestId('storage-project-total')).toBeNull()
+    expect(screen.queryByTestId('storage-project-scope')).toBeInTheDocument()
+    expect(screen.queryByText(/已释放/)).toBeNull()
+  })
+
+  it('a failed refresh keeps the previously rendered project details', async () => {
+    let fail = false
+    vi.stubGlobal('fetch', stubFetch({
+      '/api/storage': () => fail ? jsonResponse({ error: 'boom' }, 500) : jsonResponse(storageResponse(detailedStorage)),
+    }))
+    render(<OpsStorage projects={['demo']} project="demo" onProjectChange={() => {}} onOpenIssue={() => {}} lockedProject />)
+    await screen.findByRole('region', { name: '按项目和类型查看占用' })
+
+    fail = true
+    await userEvent.setup().click(screen.getByRole('button', { name: '手动刷新' }))
+    await waitFor(() => expect(screen.getAllByRole('alert').length).toBeGreaterThanOrEqual(2))
+    expect(screen.getByRole('region', { name: '按项目和类型查看占用' })).toHaveTextContent('demo #643')
+    expect(screen.getByTestId('storage-project-total')).toBeInTheDocument()
+  })
+
+  it('labels machine scope on the system view', async () => {
+    vi.stubGlobal('fetch', stubFetch({ '/api/storage': () => jsonResponse(storageResponse()) }))
+    render(<OpsStorage projects={[]} project="" onProjectChange={() => {}} onOpenIssue={() => {}} />)
+    await screen.findByTestId('storage-trend')
+    expect(screen.getByText(/整机总占用（Server 本机，跨项目共享）/)).toBeInTheDocument()
+    expect(screen.getByTestId('storage-trend')).toHaveTextContent('整机范围，含共享缓存，不归属单一项目')
+    expect(screen.getByTestId('storage-reclaim')).toHaveTextContent('回收记录（Server 本机回收事实）')
+  })
+})

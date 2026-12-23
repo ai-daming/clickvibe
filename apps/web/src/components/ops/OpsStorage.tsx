@@ -4,6 +4,7 @@ import type {
   ReclaimFact,
   RunnerStorageView,
   StorageResponse,
+  StorageScopeRef,
   StorageTrendPoint,
 } from '../../api/types'
 import type { OpsViewProps } from './contracts'
@@ -131,6 +132,14 @@ function factLine(name: string, f: ReclaimFact): string {
 }
 
 export default function OpsStorage(props: OpsViewProps) {
+  // Project mode (lockedProject + a selected project) shows only the
+  // occupancy that the storage API attributes to this project. Shared
+  // caches, whole-machine and Runner facts stay on the system view so the
+  // same shared bytes are never counted into a project.
+  const projectMode = !!props.lockedProject && !!props.project
+  const currentProject = props.project
+  const inProject = (scope?: StorageScopeRef | null) =>
+    !!scope && scope.project === currentProject
   const [data, setData] = useState<StorageResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [updatedAt, setUpdatedAt] = useState<string | null>(null)
@@ -178,7 +187,7 @@ export default function OpsStorage(props: OpsViewProps) {
   }, [refresh, stop])
 
   const runners = asArray(data?.runners)
-  const alerts = asArray(data?.alerts)
+  const alertsAll = asArray(data?.alerts)
   const notes = asArray(data?.notes)
   const trend = asArray(data?.trend)
   const endIso = data?.generated_at ?? trend[trend.length - 1]?.at ?? ''
@@ -186,10 +195,45 @@ export default function OpsStorage(props: OpsViewProps) {
   const covered = days.filter((d) => d.point).length
   const git = data?.git ?? {}
   const gitNames = Object.keys(git).sort()
+
+  // Project-scoped projections of the same response: every section keeps
+  // its existing component interface; only the data passed in narrows.
+  const alerts = projectMode ? alertsAll.filter((a) => inProject(a.scope)) : alertsAll
+  const failures = projectMode
+    ? asArray(data?.failures).filter((f) => inProject(f.scope))
+    : data?.failures
+  const inventory = data?.inventory && projectMode
+    ? {
+        ...data.inventory,
+        // No global groups in project mode: only groups the API attributes
+        // to this project, never the unattributed shared/machine totals.
+        groups: asArray(data.inventory.groups).filter((g) => inProject(g.scope)),
+        entries: asArray(data.inventory.entries).filter((e) => inProject(e.scope)),
+      }
+    : data?.inventory
+  const retention = data?.retention && projectMode
+    ? {
+        ...data.retention,
+        batches: asArray(data.retention.batches).filter((b) => b.project === currentProject),
+        runs: asArray(data.retention.runs).filter((b) => b.project === currentProject),
+      }
+    : data?.retention
+  const history = data?.history && projectMode
+    ? { ...data.history, events: asArray(data.history.events).filter((e) => inProject(e.scope)) }
+    : data?.history
+  const projectGroups = projectMode ? asArray(inventory?.groups) : []
+  const knownAllocated = projectGroups.reduce(
+    (sum, g) => (typeof g.allocated_bytes === 'number' ? sum + g.allocated_bytes : sum),
+    0,
+  )
+  const hasUnknownAllocated = projectGroups.some((g) => typeof g.allocated_bytes !== 'number')
+
   return (
     <section aria-label="存储与回收" data-testid="ops-storage">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-base font-semibold">存储与回收</h2>
+        <h2 className="text-base font-semibold">
+          {projectMode ? `存储与回收 · ${currentProject}` : '存储与回收'}
+        </h2>
         <div className="flex items-center gap-2">
           {updatedAt && (
             <span className="text-xs text-inkMuted">
@@ -213,6 +257,22 @@ export default function OpsStorage(props: OpsViewProps) {
       )}
       {!data && !error && <p className="mt-2 text-sm text-inkMuted">正在读取存储数据……</p>}
 
+      {projectMode && (
+        <p className="mt-2 text-xs text-inkMuted" data-testid="storage-project-scope">
+          项目 {currentProject}：只显示可归属到该项目的占用与回收事实。整机、Server、Runner 与共享缓存占用不计入项目，请在系统存储查看。
+        </p>
+      )}
+      {projectMode && projectGroups.length > 0 && (
+        <p className="mt-1 text-sm tabular-nums" data-testid="storage-project-total">
+          项目可归属实占合计：
+          {hasUnknownAllocated
+            ? knownAllocated > 0
+              ? `至少 ${fmtBytes(knownAllocated)}（部分分组实占未知，未计入合计）`
+              : '未知（分组合计未随本次采集返回）'
+            : fmtBytes(knownAllocated)}
+        </p>
+      )}
+
       {alerts.length > 0 && (
         <div className="mt-3 divide-y divide-line rounded-lg border border-line px-3 py-1" data-testid="storage-alerts">
           {alerts.map((a, i) => (
@@ -232,18 +292,20 @@ export default function OpsStorage(props: OpsViewProps) {
 
       {data && (
         <div className="mt-3 space-y-3">
-          <LogBudget budget={data.log_budget} />
-          <StorageFailures failures={data.failures} onJump={setLocation} />
-          <StorageInventory inventory={data.inventory} {...props} />
-          <StorageCleanup retention={data.retention} id={`${sectionId}-preview`}
+          <StorageFailures failures={failures} onJump={setLocation} />
+          <StorageInventory inventory={inventory} {...props} />
+          <StorageCleanup retention={retention} id={`${sectionId}-preview`}
             location={location?.section === 'preview' ? location : null} onClear={clearLocation} />
-          <StorageHistory history={data.history} runs={data.retention?.runs} id={`${sectionId}-history`}
+          <StorageHistory history={history} runs={retention?.runs} id={`${sectionId}-history`}
             location={location?.section === 'history' ? location : null} onClear={clearLocation} onJump={setLocation} />
-          <StorageCleanup retention={data.retention} id={`${sectionId}-runs`} run
+          <StorageCleanup retention={retention} id={`${sectionId}-runs`} run
             location={location?.section === 'runs' ? location : null} onClear={clearLocation} />
 
+          {!projectMode && (
+            <>
+          <LogBudget budget={data.log_budget} />
           <div className="rounded-lg border border-line px-3 py-2 text-sm">
-            <h3 className="font-semibold">全局总占用</h3>
+            <h3 className="font-semibold">整机总占用（Server 本机，跨项目共享）</h3>
             <p>
               总量（{stateText(data.total_state)}）：{' '}
               {data.total_state === 'measured' || data.total_state === 'estimated'
@@ -253,7 +315,7 @@ export default function OpsStorage(props: OpsViewProps) {
           </div>
 
           <div className="rounded-lg border border-line px-3 py-2 text-sm">
-            <h3 className="font-semibold">Runner 存储明细</h3>
+            <h3 className="font-semibold">Runner 存储明细（各 Runner 本机）</h3>
             {!runners.length && (
               <p className="text-inkMuted">尚无 Runner 存储采集数据：采集数据每 10 分钟上报一次。</p>
             )}
@@ -288,7 +350,9 @@ export default function OpsStorage(props: OpsViewProps) {
           </div>
 
           <div className="rounded-lg border border-line px-3 py-2 text-sm" data-testid="storage-trend">
-            <h3 className="font-semibold">运行目录、磁盘与缓存的 7 天趋势（每日最后一个有效样本）</h3>
+            <h3 className="font-semibold">
+              运行目录、磁盘与缓存的 7 天趋势（每日最后一个有效样本；整机范围，含共享缓存，不归属单一项目）
+            </h3>
             {!days.length && <p className="text-inkMuted">历史趋势数据不足，按实际采集展示。</p>}
             {days.map((d, i) => {
               if (!d.point) {
@@ -321,7 +385,7 @@ export default function OpsStorage(props: OpsViewProps) {
           </div>
 
           <div className="rounded-lg border border-line px-3 py-2 text-sm" data-testid="storage-reclaim">
-            <h3 className="font-semibold">回收记录</h3>
+            <h3 className="font-semibold">回收记录（Server 本机回收事实）</h3>
             {data.deploy ? (
               <p>{factLine('部署回收（release-gc）最近一轮', data.deploy)}</p>
             ) : (
@@ -338,6 +402,8 @@ export default function OpsStorage(props: OpsViewProps) {
               <p key={name}>{factLine(`Git 维护回收 ${name}`, git[name])}</p>
             ))}
           </div>
+            </>
+          )}
 
           {notes.map((n, i) => (
             <p key={i} className="text-xs text-inkMuted">
