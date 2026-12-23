@@ -1,14 +1,22 @@
 import { describe, expect, it } from 'vitest'
-import type { ReplayDelivery, ReplayLane, ReplayReport } from './contracts'
+import type { PR } from '../../api/types'
+import type { ReplayLane, ReplayReport } from './contracts'
 import { deliveryFacts } from './format'
 
 // Issue #846, issue-detail side: the four delivery facts (human approval,
 // merge-queue waiting, actual merge, receipt pending verification) are each
-// stated from recorded fields only. Absence stays explicit; a queue slot
-// without a recorded platform merge is never presented as merged.
+// stated from recorded fields only. An approval summary names only the
+// approval record's bound head and base, never inferring current validity.
 
-const lane: ReplayLane = { stage: 'checks', head: 'h'.repeat(40) }
-const laneNoStage: ReplayLane = { head: 'h'.repeat(40) }
+const HEAD = 'a'.repeat(40)
+const OTHER = 'b'.repeat(40)
+const BASE = 'd'.repeat(40)
+const OTHER_BASE = 'e'.repeat(40)
+const lane: ReplayLane = { stage: 'checks', head: HEAD }
+
+function pr(patch: Partial<PR> = {}): PR {
+  return { id: '#1', branch: 'b', head: HEAD, base: BASE, merged: false, ...patch }
+}
 
 function report(partial: Partial<ReplayReport>): ReplayReport {
   return {
@@ -28,70 +36,218 @@ function factsOf(partial: Partial<ReplayReport>) {
 }
 
 describe('deliveryFacts (#846 issue-detail delivery status)', () => {
-  it('states an approved delivery from the recorded approval credential only', () => {
-    const f = factsOf({ delivery: { approval: { head: 'h'.repeat(40) } } })
+  it('states the approved binding head and base without inferring current validity', () => {
+    const f = factsOf({ delivery: { approval: { head: HEAD, base: BASE }, pr: pr() } })
     expect(f['人工审批'].value).toContain('已批准')
+    expect(f['人工审批'].value).toContain(HEAD.slice(0, 12))
+    expect(f['人工审批'].value).toContain(BASE.slice(0, 12))
+    expect(f['人工审批'].value).not.toContain('当前候选')
     expect(f['人工审批'].tone).toBe('ok')
   })
 
-  it('marks an approval hold as waiting, never as approved', () => {
+  it('shows the approved base even when the approved head matches the current head', () => {
+    const f = factsOf({
+      delivery: { approval: { head: HEAD, base: OTHER_BASE }, pr: pr({ head: HEAD, base: BASE }) },
+    })
+    expect(f['人工审批'].value).toContain(OTHER_BASE.slice(0, 12))
+    expect(f['人工审批'].value).not.toContain('当前候选')
+    expect(f['人工审批'].value).not.toContain(BASE.slice(0, 12))
+  })
+
+  it('names an inherited old-candidate approval binding without comparing it to the current head', () => {
+    const f = factsOf({ delivery: { approval: { head: OTHER, base: BASE }, pr: pr() } })
+    expect(f['人工审批'].value).toContain(OTHER.slice(0, 12))
+    expect(f['人工审批'].value).toContain(BASE.slice(0, 12))
+    expect(f['人工审批'].value).not.toContain(HEAD.slice(0, 12))
+    expect(f['人工审批'].value).not.toContain('当前候选')
+  })
+
+  it('stays conservative when the approval binding head or base is missing', () => {
+    const noHead = factsOf({ delivery: { approval: { actor: 'u', base: BASE }, pr: pr() } })
+    expect(noHead['人工审批'].value).toContain('已记录人工批准凭据')
+    expect(noHead['人工审批'].value).toContain('候选 未记录')
+    expect(noHead['人工审批'].value).toContain(BASE.slice(0, 12))
+    expect(noHead['人工审批'].value).not.toContain('已批准（')
+    expect(noHead['人工审批'].tone).toBe('info')
+
+    const noBase = factsOf({
+      delivery: { approval: { head: HEAD }, pr: pr({ head: HEAD, base: BASE }) },
+    })
+    expect(noBase['人工审批'].value).toContain('已批准')
+    expect(noBase['人工审批'].value).toContain(HEAD.slice(0, 12))
+    expect(noBase['人工审批'].value).toContain('基线 未记录')
+    expect(noBase['人工审批'].value).not.toContain('当前候选')
+    expect(noBase['人工审批'].tone).toBe('info')
+
+    const noPR = factsOf({ delivery: { approval: { head: HEAD, base: BASE } } })
+    expect(noPR['人工审批'].value).toBe(
+      `已批准（绑定候选 ${HEAD.slice(0, 12)}，基线 ${BASE.slice(0, 12)}）`,
+    )
+    expect(noPR['人工审批'].value).not.toContain('当前候选')
+  })
+
+  it('marks an approval hold as waiting even when an old candidate approval trace survives', () => {
+    const f = factsOf({
+      delivery: { hold: 'approval', approval: { head: OTHER, base: BASE }, pr: pr() },
+    })
+    expect(f['人工审批'].value).toContain('等待人工批准')
+    expect(f['人工审批'].value).toContain(OTHER.slice(0, 12))
+    expect(f['人工审批'].value).toContain(BASE.slice(0, 12))
+    expect(f['人工审批'].value).not.toContain('已批准（')
+    expect(f['人工审批'].tone).toBe('warn')
+
+    const sameHead = factsOf({
+      delivery: { hold: 'approval', approval: { head: HEAD, base: BASE }, pr: pr() },
+    })
+    expect(sameHead['人工审批'].value).toContain('等待人工批准')
+    expect(sameHead['人工审批'].tone).toBe('warn')
+  })
+
+  it('states the approval hold when no current approval trace is recorded', () => {
     const f = factsOf({ delivery: { hold: 'approval' } })
     expect(f['人工审批'].value).toContain('等待人工批准')
+    expect(f['人工审批'].value).toContain('未记录批准凭据')
     expect(f['人工审批'].tone).toBe('warn')
+
+    const withHistory = factsOf({
+      delivery: { hold: 'approval', approvals: [{ head: OTHER, base: BASE }] },
+    })
+    expect(withHistory['人工审批'].value).toContain('历史批准 1 条')
+    expect(withHistory['人工审批'].tone).toBe('warn')
+  })
+
+  it('keeps retained historical approvals distinct from the current delivery approval', () => {
+    const f = factsOf({ delivery: { approvals: [{ head: OTHER, base: BASE }] } })
+    expect(f['人工审批'].value).toContain('未记录当前交付批准凭据')
+    expect(f['人工审批'].value).toContain('历史批准 1 条')
+    expect(f['人工审批'].tone).toBe('info')
   })
 
   it('keeps a missing approval explicit instead of a zero or an approval', () => {
     const f = factsOf({})
-    expect(f['人工审批'].value).toMatch(/^未记录/)
+    expect(f['人工审批'].value).toBe('未记录人工批准凭据')
   })
 
-  it('marks a queue lane as waiting for merge with its recorded stage', () => {
-    const f = factsOf({ lane })
-    expect(f['合并队列'].value).toContain('等待合并')
-    expect(f['合并队列'].value).toContain('checks')
-    expect(f['合并队列'].tone).toBe('warn')
+  it('describes queue stages including re-verification without raw stage confusion', () => {
+    expect(factsOf({ lane })['合并队列'].value).toBe('等待合并（等待托管检查）')
+    expect(factsOf({ lane: { head: HEAD, stage: 'verify' } })['合并队列'].value).toBe(
+      '等待合并（队列重验中）',
+    )
+    expect(factsOf({ lane: { head: HEAD, stage: 'wait' } })['合并队列'].value).toBe(
+      '等待合并（等待按序重验）',
+    )
+    expect(factsOf({ lane: { head: HEAD, stage: 'publish' } })['合并队列'].value).toBe(
+      '等待合并（正在按序合入）',
+    )
+    expect(factsOf({ lane: { head: HEAD, stage: 'custom' } })['合并队列'].value).toBe(
+      '等待合并（阶段 custom）',
+    )
+    expect(factsOf({ lane: { head: HEAD } })['合并队列'].value).toBe('等待合并（阶段未记录）')
+
+    const hasDelivery = factsOf({
+      delivery: { pr: pr() },
+      lane: { head: HEAD, stage: 'wait' },
+    })
+    expect(hasDelivery['合并队列'].value).toBe('等待合并（等待前序候选）')
+    expect(hasDelivery['合并队列'].tone).toBe('warn')
   })
 
   it('marks a queue hold as waiting for merge even without a lane record', () => {
     const f = factsOf({ delivery: { hold: 'queue' } })
-    expect(f['合并队列'].value).toContain('等待合并')
+    expect(f['合并队列'].value).toBe('等待合并（队列位置未记录）')
+    expect(f['合并队列'].tone).toBe('warn')
+  })
+
+  it('keeps a surviving re-verification lane slot from contradicting a recorded merge', () => {
+    const f = factsOf({
+      lane: { stage: 'verify', head: HEAD },
+      delivery: { pr: pr({ merged: true }) },
+    })
+    expect(f['合并队列'].value).toContain('已合入')
+    expect(f['合并队列'].value).toContain('残留队列记录（队列重验中）')
+    expect(f['合并队列'].value).not.toContain('等待合并')
+    expect(f['合并队列'].tone).toBe('info')
+    expect(f['实际合入'].value).toContain('已合入')
+    expect(f['实际合入'].tone).toBe('ok')
   })
 
   it('states the actual merge only from the recorded platform fact', () => {
-    const merged = factsOf({ delivery: { pr: { id: '#1', branch: 'b', head: 'h', base: 'd', merged: true } } })
+    const merged = factsOf({ delivery: { pr: pr({ merged: true }) } })
     expect(merged['实际合入'].value).toContain('已合入')
     expect(merged['实际合入'].tone).toBe('ok')
-    const notMerged = factsOf({ delivery: { pr: { id: '#1', branch: 'b', head: 'h', base: 'd', merged: false } } })
+    const notMerged = factsOf({ delivery: { pr: pr({ merged: false }) } })
     expect(notMerged['实际合入'].value).toContain('尚未合入')
+    expect(notMerged['实际合入'].tone).toBe('info')
+  })
+
+  it('marks the merge result pending verification when pending=merge with a recorded false merge', () => {
+    const f = factsOf({ delivery: { pending: 'merge', pr: pr({ merged: false }) } })
+    expect(f['实际合入'].value).toContain('待核实')
+    expect(f['实际合入'].value).not.toContain('尚未合入')
+    expect(f['实际合入'].tone).toBe('warn')
+    expect(f['平台回执'].value).toContain('待核实')
+    expect(f['平台回执'].value).toContain('merge')
   })
 
   it('never reads a vanished queue as merged when the platform fact is unrecorded', () => {
-    // lane present but no delivery record
-    const inQueue = factsOf({ lane: laneNoStage })
+    const inQueue = factsOf({ lane: { head: HEAD } })
     expect(inQueue['实际合入'].value).toMatch(/^未记录/)
-    // lane disappeared (no lane, no delivery)
     const vanished = factsOf({})
     expect(vanished['实际合入'].value).toContain('队列消失不判作已合入')
-    // unrecorded merged flag with a PR present
-    const unknown = factsOf({ delivery: { pr: { id: '#1', branch: 'b', head: 'h', base: 'd' } } })
+    const unknown = factsOf({ delivery: { pr: { id: '#1', branch: 'b', head: HEAD, base: BASE } } })
     expect(unknown['实际合入'].value).toMatch(/^未记录/)
+    expect(unknown['实际合入'].tone).toBe('info')
   })
 
-  it('marks a recorded pending step as a receipt pending verification', () => {
-    const d: ReplayDelivery = { pending: 'publish' }
-    const f = factsOf({ delivery: d })
-    expect(f['平台回执'].value).toContain('待核实')
-    expect(f['平台回执'].value).toContain('publish')
-    expect(f['平台回执'].tone).toBe('warn')
+  it('reads platform-write pending steps as a receipt pending verification', () => {
+    for (const step of ['publish', 'review', 'merge', 'close']) {
+      const f = factsOf({ delivery: { pending: step } })
+      expect(f['平台回执'].value).toBe(`待核实：平台写入「${step}」结果待确认`)
+      expect(f['平台回执'].tone).toBe('warn')
+    }
+  })
+
+  it('does not call a pre-merge pending marker unknown when the platform recorded the merge', () => {
+    for (const step of ['publish', 'review', 'merge']) {
+      const f = factsOf({ delivery: { pending: step, pr: pr({ merged: true }) } })
+      expect(f['平台回执'].value).toBe(`平台已合入；残留待办标记「${step}」`)
+      expect(f['平台回执'].value).not.toContain('待核实')
+      expect(f['平台回执'].tone).toBe('info')
+    }
+    // Closing the issue is still genuinely pending after the merge.
+    const close = factsOf({ delivery: { pending: 'close', pr: pr({ merged: true }) } })
+    expect(close['平台回执'].value).toContain('待核实')
+    expect(close['平台回执'].value).toContain('close')
+    expect(close['平台回执'].tone).toBe('warn')
+  })
+
+  it('reads internal pending steps as the Server to-do, never a platform-receipt unknown', () => {
+    for (const step of ['gate', 'checks', 'lane']) {
+      const f = factsOf({ delivery: { pending: step } })
+      expect(f['平台回执'].value).toContain('待办步骤')
+      expect(f['平台回执'].value).toContain(step)
+      expect(f['平台回执'].value).not.toContain('待核实')
+      expect(f['平台回执'].tone).toBe('info')
+    }
+  })
+
+  it('stays conservative for an unrecognized pending step', () => {
+    const f = factsOf({ delivery: { pending: 'future-step' } })
+    expect(f['平台回执'].value).toContain('待办步骤')
+    expect(f['平台回执'].value).toContain('future-step')
+    expect(f['平台回执'].value).toContain('类型未识别')
+    expect(f['平台回执'].value).not.toContain('待核实')
+    expect(f['平台回执'].tone).toBe('info')
   })
 
   it('keeps an absent pending step explicit instead of a confirmed receipt', () => {
     const f = factsOf({})
     expect(f['平台回执'].value).toMatch(/^未记录/)
+    expect(f['平台回执'].tone).toBe('info')
   })
 
-  it('renders the status strip for every delivery state including no records', () => {
-    const r = report({})
-    expect(deliveryFacts(r.delivery, r.lane)).toHaveLength(4)
+  it('returns all four facts for every delivery state', () => {
+    expect(deliveryFacts(undefined, undefined)).toHaveLength(4)
+    expect(deliveryFacts({ pending: 'gate' }, lane)).toHaveLength(4)
   })
 })

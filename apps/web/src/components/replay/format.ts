@@ -1,6 +1,6 @@
 // Display labels and duration formatting for the replay view.
 import { formatDuration } from '../ops/runtimeModel'
-import type { ReplayDelivery } from './contracts'
+import type { ReplayApproval, ReplayDelivery } from './contracts'
 
 
 export function shortSha(v: string | undefined): string {
@@ -152,6 +152,38 @@ export function waitKindName(k: string | undefined): string {
 }
 
 /**
+ * Pending values record only the step the Server still owes, per
+ * collaboration.go projectDelivery. A platform write (publish, review,
+ * merge, close) may have an unconfirmed outcome; internal waits (gate,
+ * checks, lane) are the Server's own to-do and never a platform-receipt
+ * unknown.
+ */
+const PLATFORM_WRITE_PENDING = new Set(['publish', 'review', 'merge', 'close'])
+const INTERNAL_PENDING: Record<string, string> = {
+  gate: '等待托管门禁/审批前检查',
+  checks: '等待托管检查结果',
+  lane: '等待合并队列',
+}
+
+function laneStageText(stage: string | undefined, hasDelivery: boolean): string | undefined {
+  switch (stage) {
+    case 'wait':
+      return hasDelivery ? '等待前序候选' : '等待按序重验'
+    case 'verify':
+      return '队列重验中'
+    case 'checks':
+      return '等待托管检查'
+    case 'publish':
+      return '正在按序合入'
+    case undefined:
+    case '':
+      return undefined
+    default:
+      return `阶段 ${stage}`
+  }
+}
+
+/**
  * Four separate delivery facts for issue #846 (issue-detail side): human
  * approval, merge-queue waiting, actual merge and a receipt still pending
  * verification. Each fact is stated from recorded fields only; absence is
@@ -164,28 +196,108 @@ export interface DeliveryFact {
   tone: 'ok' | 'warn' | 'info'
 }
 
+function approvalBinding(a: ReplayApproval): string {
+  const head = a.head?.trim()
+  const base = a.base?.trim()
+  return `候选 ${head ? shortSha(head) : '未记录'}，基线 ${base ? shortSha(base) : '未记录'}`
+}
+
+/** The receipt fact for a recorded pending step; internal steps are to-dos. */
+export function pendingStepFact(delivery: ReplayDelivery | undefined): { text: string; tone: DeliveryFact['tone'] } {
+  const step = delivery?.pending
+  if (!step) {
+    return { text: '未记录待核实回执', tone: 'info' }
+  }
+  if (PLATFORM_WRITE_PENDING.has(step)) {
+    // A pre-merge write marker on an already merged platform record is stale.
+    if (delivery?.pr?.merged === true && step !== 'close') {
+      return { text: `平台已合入；残留待办标记「${step}」`, tone: 'info' }
+    }
+    return { text: `待核实：平台写入「${step}」结果待确认`, tone: 'warn' }
+  }
+  const internal = INTERNAL_PENDING[step]
+  if (internal) {
+    return { text: `待办步骤「${step}」（${internal}）`, tone: 'info' }
+  }
+  return { text: `待办步骤「${step}」（类型未识别）`, tone: 'info' }
+}
+
+function approvalFact(delivery: ReplayDelivery | undefined): DeliveryFact {
+  const a = delivery?.approval
+  // A recorded approval names only the candidate it bound; it does not
+  // establish that a later head/base is approved. An approval hold wins.
+  if (delivery?.hold === 'approval') {
+    if (a) {
+      return {
+        label: '人工审批',
+        value: `等待人工批准（已记录凭据绑定${approvalBinding(a)}）`,
+        tone: 'warn',
+      }
+    }
+    const history = delivery.approvals?.length ?? 0
+    return {
+      label: '人工审批',
+      value: history
+        ? `等待人工批准（未记录批准凭据；历史批准 ${history} 条）`
+        : '等待人工批准（未记录批准凭据）',
+      tone: 'warn',
+    }
+  }
+  if (a) {
+    const head = a.head?.trim()
+    const base = a.base?.trim()
+    if (!head) {
+      return {
+        label: '人工审批',
+        value: `已记录人工批准凭据（绑定${approvalBinding(a)}）`,
+        tone: 'info',
+      }
+    }
+    return {
+      label: '人工审批',
+      value: `已批准（绑定${approvalBinding(a)}）`,
+      tone: base ? 'ok' : 'info',
+    }
+  }
+  const history = delivery?.approvals?.length ?? 0
+  if (history > 0) {
+    return {
+      label: '人工审批',
+      value: `未记录当前交付批准凭据（历史批准 ${history} 条）`,
+      tone: 'info',
+    }
+  }
+  return { label: '人工审批', value: '未记录人工批准凭据', tone: 'info' }
+}
+
 export function deliveryFacts(
   delivery: ReplayDelivery | undefined,
   lane: { stage?: string } | undefined,
 ): DeliveryFact[] {
-  let approval: DeliveryFact
-  if (delivery?.approval) {
-    approval = { label: '人工审批', value: '已批准（已记录批准凭据）', tone: 'ok' }
-  } else if (delivery?.hold === 'approval') {
-    approval = { label: '人工审批', value: '等待人工批准（未记录批准凭据）', tone: 'warn' }
-  } else {
-    approval = { label: '人工审批', value: '未记录（不判作已批准）', tone: 'info' }
-  }
+  const approval = approvalFact(delivery)
 
+  const mergedRecorded = delivery?.pr?.merged
   let queue: DeliveryFact
-  if (lane) {
+  // A surviving lane slot (for example a re-verification record) must not
+  // contradict a recorded platform merge.
+  if (mergedRecorded === true) {
+    const stage = lane ? laneStageText(lane.stage, true) : undefined
     queue = {
       label: '合并队列',
-      value: lane.stage ? `等待合并（阶段 ${lane.stage}）` : '等待合并',
+      value: lane
+        ? `已合入（平台记录）；残留队列记录${stage ? `（${stage}）` : ''}`
+        : '未记录在合并队列',
+      tone: 'info',
+    }
+  } else if (lane) {
+    const stage = laneStageText(lane.stage, !!delivery)
+    queue = {
+      label: '合并队列',
+      value: stage ? `等待合并（${stage}）` : '等待合并（阶段未记录）',
       tone: 'warn',
     }
   } else if (delivery?.hold === 'queue') {
-    queue = { label: '合并队列', value: '等待合并', tone: 'warn' }
+    queue = { label: '合并队列', value: '等待合并（队列位置未记录）', tone: 'warn' }
   } else {
     queue = { label: '合并队列', value: '未记录在合并队列', tone: 'info' }
   }
@@ -193,33 +305,21 @@ export function deliveryFacts(
   let merged: DeliveryFact
   if (delivery?.pr?.merged === true) {
     merged = { label: '实际合入', value: '已合入（平台记录）', tone: 'ok' }
+  } else if (delivery?.pending === 'merge') {
+    // The recorded PR state may predate the pending merge step.
+    merged = { label: '实际合入', value: '合入结果待核实（待补步骤 merge）', tone: 'warn' }
   } else if (delivery?.pr?.merged === false) {
-    merged = { label: '实际合入', value: '尚未合入', tone: 'info' }
+    merged = { label: '实际合入', value: '尚未合入（平台记录）', tone: 'info' }
   } else {
     merged = {
       label: '实际合入',
-      value: '未记录：队列消失不判作已合入，需平台事实核对',
+      value: '未记录（队列消失不判作已合入）',
       tone: 'info',
     }
   }
 
-  let receipt: DeliveryFact
-  if (delivery?.pending) {
-    receipt = {
-      label: '平台回执',
-      value: `待核实：步骤「${delivery.pending}」待确认（请求不等于回执）`,
-      tone: 'warn',
-    }
-  } else {
-    receipt = { label: '平台回执', value: '未记录待核实步骤（缺省不推断已完成）', tone: 'info' }
-  }
+  const pending = pendingStepFact(delivery)
+  const receipt: DeliveryFact = { label: '平台回执', value: pending.text, tone: pending.tone }
 
   return [approval, queue, merged, receipt]
-}
-
-/** A direct approval is only claimed from recorded fields; absence stays explicit. */
-export function approvalStateLabel(delivery: ReplayDelivery | undefined): string {
-  if (!delivery) return '尚无交付记录'
-  if (delivery.approval) return '已记录人工批准凭据'
-  return '未记录人工批准凭据（可能无需人工批准，或历史未采集）'
 }
