@@ -77,7 +77,7 @@ Plain free text in `## Verification` is guidance written for the independent Rev
 What machines check are project configuration and delivery records, not body declarations:
 
 - **Project checks**. The check commands configured in project settings run on each candidate's isolated checkout; tasks delivered with configured checks must carry actual check evidence, and its absence is rejected by the Server.
-- **Hosted checks**. When a GitHub project configures `required_ci` or platform branch protection requires it, wait for the corresponding hosted check before merging; the task waits while unfinished, and returns to development for rework after an explicit failure.
+- **Hosted checks**. For every GitHub project, check all reported jobs and commit statuses on the current candidate before requesting approval and before merging. Wait for pending checks and return explicit failures for repair. An empty first snapshot requires a short wait and another read. GitHub branch protection still applies.
 - **Implementation spec**. In projects with `require_spec` enabled, delivery must carry the Lead's implementation spec, and its absence is rejected.
 
 Both check results and independent review conclusions are bound to the exact candidate: the candidate commit, the branch base at the time, and the requirement summary are frozen with the delivery; once the baseline or requirements change, the prior checks and reviews are invalidated and must be re-run. Delivery records state the actual check results, the candidate commit, and the changed files, for the independent Reviewer and humans to verify.
