@@ -31,7 +31,8 @@ func TestCaptureBasePrefersSyncedBaseline(t *testing.T) {
 // the current round base (#691): otherwise the next delivery packs adopted
 // commits again and cv_sync has no trusted host commit to import from.
 func TestResumedFollowupReplacesStaleSyncedBaseline(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	parallelSyncTest(t)
+	repo, bin, dir := serialFixture(t)
 	base0 := headSHA(t, repo)
 	ctx := t.Context()
 	tm := &team{

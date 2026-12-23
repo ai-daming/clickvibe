@@ -432,10 +432,6 @@ func projectMembers(es []p.Event, active string, projection func(project, issue,
 			if m := ensure(e.Session, e.Agent, e.Role); m != nil {
 				m.round(e.Delegation).Failures++
 			}
-		case "stop":
-			if m := ensure(e.Session, e.To, ""); m != nil {
-				m.round(e.Delegation).Stopped = true
-			}
 		case "command":
 			if m := ensure(e.Session, e.Agent, e.Role); m != nil {
 				m.round(e.Delegation).Commands++
@@ -452,11 +448,28 @@ func projectMembers(es []p.Event, active string, projection func(project, issue,
 					ArtifactPinned: pinned,
 				})
 			}
-		case "adopt":
-			if m := ensure(e.Session, e.To, ""); m != nil {
-				m.Adoptions = append(m.Adoptions, collabAdoption{
-					Round: e.Delegation, Candidate: e.Candidate, Commits: e.Commits,
-				})
+		case "stop", "adopt":
+			target := workerEventSource(e, e.To)
+			source := e.WorkerSource
+			// Direct operations on recovered work have no acting delegation.
+			// A positive round identifies the current delegation even when it resumed earlier work.
+			if e.Delegation == 0 && source != nil {
+				target = *source
+			}
+			if m := ensure(target.Session, target.Member, ""); m != nil {
+				if e.Kind == "stop" {
+					m.round(target.Delegation).Stopped = true
+					// Stopping a continuation also withdraws the recovered work it resumed.
+					if e.Delegation > 0 && source != nil {
+						if original := ensure(source.Session, source.Member, ""); original != nil {
+							original.round(source.Delegation).Stopped = true
+						}
+					}
+				} else {
+					m.Adoptions = append(m.Adoptions, collabAdoption{
+						Round: target.Delegation, Candidate: e.Candidate, Commits: e.Commits,
+					})
+				}
 			}
 		case "decision":
 			// Only a reviewer's own conclusion projects, and only when the

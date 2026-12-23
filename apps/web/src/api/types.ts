@@ -187,6 +187,7 @@ export interface ConvView {
 export interface ProjectsResponse {
   projects: string[]
   model_enabled: boolean
+  round_timeout_ms?: number
 }
 
 export interface ItemsResponse {
@@ -456,6 +457,7 @@ export interface StorageAlertView {
   kind: string
   label: string
   detail: string
+  scope?: StorageScopeRef
 }
 
 export interface RunnerStorageView {
@@ -488,6 +490,8 @@ export interface CleanupEntryView {
   estimated_bytes: number
   released_bytes?: number
   failure?: string
+  estimated_allocated_bytes?: number
+  released_allocated_bytes?: number
 }
 
 export interface CleanupBatchView {
@@ -503,12 +507,118 @@ export interface CleanupBatchView {
   released_bytes?: number
   failure?: string
   reconciled?: boolean
+  estimated_allocated_bytes?: number
+  released_allocated_bytes?: number
 }
 
 export interface RetentionView {
   at: string
   batches: CleanupBatchView[]
   runs: CleanupBatchView[]
+}
+
+export interface StorageScopeRef {
+  source: string
+  project?: string
+  issue?: string
+}
+
+export type StorageInventoryKind =
+  | 'online_events'
+  | 'issue_archive'
+  | 'native_sessions'
+  | 'system_evidence'
+  | 'index'
+  | 'artifacts'
+  | 'workspace'
+  | 'cache'
+  | 'temporary_copy'
+
+export interface StorageGrowthWindow {
+  measured_days: number
+  bytes_per_day: number | null
+}
+
+export interface StorageGrowth {
+  days_7: StorageGrowthWindow
+  days_30: StorageGrowthWindow
+}
+
+export interface StorageInventoryGroup {
+  scope: StorageScopeRef
+  kind: StorageInventoryKind
+  allocated_bytes: number | null
+  growth?: StorageGrowth
+}
+
+export interface StorageInventoryEntry {
+  scope: StorageScopeRef
+  kind: StorageInventoryKind
+  retention: 'permanent' | 'expiring' | 'rebuildable' | 'unknown'
+  reason: string
+  logical_bytes: number | null
+  stored_bytes: number | null
+  allocated_bytes: number | null
+  pending_supplement?: number
+  expires_at?: string
+}
+
+export interface StorageInventoryView {
+  at: string
+  stale: boolean
+  truncated: boolean
+  groups: StorageInventoryGroup[]
+  entries: StorageInventoryEntry[]
+}
+
+export interface StorageLogBudgetView {
+  limit_bytes: number
+  warning_pct: number
+  warning_days: number
+  at?: string
+  allocated_bytes: number | null
+  growth?: StorageGrowth
+  projected_limit_at?: string
+}
+
+export interface StorageFailureView {
+  at: string
+  scope: StorageScopeRef
+  kind:
+    | 'collection_stale'
+    | 'collection_failed'
+    | 'permission_denied'
+    | 'disk_pressure'
+    | 'inode_pressure'
+    | 'write_failed'
+    | 'reclaim_failed'
+    | 'history_unavailable'
+  reason: string
+  safe_action?: string
+  pending_supplement?: number
+}
+
+export interface StorageHistoryEvent {
+  id: string
+  at: string
+  scope: StorageScopeRef
+  kind:
+    | 'version_change'
+    | 'config_change'
+    | 'process_fault'
+    | 'archive_gap'
+    | 'supplement'
+    | 'recovery'
+    | 'reclaim'
+  outcome?: string
+  detail?: string
+  version?: string
+  cleanup_batch?: string
+}
+
+export interface StorageHistoryView {
+  events: StorageHistoryEvent[]
+  truncated: boolean
 }
 
 export interface StorageResponse {
@@ -523,6 +633,10 @@ export interface StorageResponse {
   alerts: StorageAlertView[]
   notes?: string[]
   retention?: RetentionView
+  inventory?: StorageInventoryView
+  log_budget?: StorageLogBudgetView
+  failures?: StorageFailureView[]
+  history?: StorageHistoryView
 }
 
 export interface BoardFilterView {

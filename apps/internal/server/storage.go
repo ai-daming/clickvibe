@@ -284,9 +284,10 @@ type runnerStorageView struct {
 }
 
 type storageAlert struct {
-	Kind   string `json:"kind"`
-	Label  string `json:"label"`
-	Detail string `json:"detail"`
+	Kind   string           `json:"kind"`
+	Label  string           `json:"label"`
+	Detail string           `json:"detail"`
+	Scope  *storageScopeRef `json:"scope,omitempty"`
 }
 
 // retentionView is the unified read-only cleanup preview and execution
@@ -319,7 +320,11 @@ type storageView struct {
 	Notes  []string               `json:"notes,omitempty"`
 	// Retention is the shared cleanup preview and execution records
 	// (#640), optional for older clients.
-	Retention *retentionView `json:"retention,omitempty"`
+	Retention *retentionView        `json:"retention,omitempty"`
+	Inventory *storageInventoryView `json:"inventory,omitempty"`
+	LogBudget *storageLogBudgetView `json:"log_budget,omitempty"`
+	Failures  []storageFailureView  `json:"failures,omitempty"`
+	History   *storageHistoryView   `json:"history,omitempty"`
 }
 
 // artifactRetentionAPI is implemented by the artifact cleanup source in
@@ -425,21 +430,21 @@ func storageAlerts(runners []runnerStorageView, summary storageSummary, scope *s
 		}
 		if r.ConsecutiveFailures >= thresholdFailures {
 			alerts = append(alerts, storageAlert{Kind: "reclaim_failures", Label: "runner " + r.ID[:4] + "…",
-				Detail: p.Diagnostic(r.LastFailure)})
+				Detail: p.Diagnostic(r.LastFailure), Scope: &storageScopeRef{Source: r.ID}})
 		}
 		if r.Disk.State == p.StorageMeasured {
 			if r.Disk.TotalBytes > 0 {
 				used := 100 * float64(r.Disk.TotalBytes-r.Disk.FreeBytes) / float64(r.Disk.TotalBytes)
 				if used > thresholdDiskPct {
 					alerts = append(alerts, storageAlert{Kind: "disk", Label: "disk space",
-						Detail: "实测 " + fmtPct(used) + "，超过 80%"})
+						Detail: "实测 " + fmtPct(used) + "，超过 80%", Scope: &storageScopeRef{Source: r.ID}})
 				}
 			}
 			if r.Disk.InodesTotal > 0 {
 				used := 100 * float64(r.Disk.InodesTotal-r.Disk.InodesFree) / float64(r.Disk.InodesTotal)
 				if used > thresholdDiskPct {
 					alerts = append(alerts, storageAlert{Kind: "disk", Label: "inodes",
-						Detail: "实测 " + fmtPct(used) + "，超过 80%"})
+						Detail: "实测 " + fmtPct(used) + "，超过 80%", Scope: &storageScopeRef{Source: r.ID}})
 				}
 			}
 		}
@@ -566,6 +571,10 @@ func (s *Server) storageSnapshot(ctx context.Context, now time.Time) storageView
 	corrupt := s.storageTrendCorrupt
 	s.storageMu.Unlock()
 
+	allocated, allocatedErr := s.loadStorageAllocated()
+	inventory := storageInventoryWithGrowth(scope, now, allocated)
+	budget := storageBudgetView(scope, now, allocated)
+
 	if corrupt {
 		notes = append(notes, "趋势历史文件损坏，按无历史展示") // a stated fault, no path, no raw error
 	}
@@ -606,13 +615,32 @@ func (s *Server) storageSnapshot(ctx context.Context, now time.Time) storageView
 	if b, ok := s.copyRetentionBatch(now); ok {
 		batches = append(batches, b)
 	}
-	if copyRuns, corrupt := s.CopyRetentionRuns(); corrupt {
+	copyRuns, copyHistoryUnavailable := s.CopyRetentionRuns()
+	if copyHistoryUnavailable {
 		notes = append(notes, "非产物副本回收记录损坏，按无记录展示")
 	} else {
 		runs = append(runs, copyRuns...)
 	}
 	sort.SliceStable(runs, func(a, b int) bool { return runs[a].At.Before(runs[b].At) })
 	retention := &retentionView{At: now.UTC(), Batches: batches, Runs: runs}
+	history, historyUnavailable := s.readStorageHistory(now)
+	alerts := storageAlerts(runners, summary, scope, deploy, git, now)
+	if alert := storageBudgetAlert(budget, now); alert != nil {
+		alerts = append(alerts, *alert)
+	}
+	failures := s.storageFailures(ctx, now, scope, runners, runs)
+	for _, failure := range failures {
+		if failure.Scope.Source == "server" && (failure.Kind == storageFailureDiskPressure || failure.Kind == storageFailureInodePressure) {
+			alerts = append(alerts, storageAlert{Kind: "disk", Label: failure.Kind,
+				Detail: failure.Reason, Scope: &failure.Scope})
+		}
+	}
+	if historyUnavailable || copyHistoryUnavailable || allocatedErr != nil || corrupt {
+		failures = append(failures, storageFailureView{
+			At: now.UTC(), Scope: storageScopeRef{Source: "server"}, Kind: storageFailureHistoryRead,
+			Reason: "部分存储历史无法读取", SafeAction: "核对存储历史文件与访问权限",
+		})
+	}
 	return storageView{
 		GeneratedAt: now.UTC(),
 		TotalBytes:  summary.TotalBytes,
@@ -622,9 +650,13 @@ func (s *Server) storageSnapshot(ctx context.Context, now time.Time) storageView
 		Deploy:      deploy,
 		Git:         git,
 		Trend:       trend,
-		Alerts:      storageAlerts(runners, summary, scope, deploy, git, now),
+		Alerts:      alerts,
 		Notes:       notes,
 		Retention:   retention,
+		Inventory:   inventory,
+		LogBudget:   budget,
+		Failures:    failures,
+		History:     history,
 	}
 }
 

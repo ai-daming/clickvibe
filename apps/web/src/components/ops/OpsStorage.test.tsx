@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import OpsStorage from './OpsStorage'
 import { jsonResponse } from '../../test/helpers'
 import type { StorageResponse } from '../../api/types'
+import { detailedStorage } from './storageFixture'
 
 // 存储与回收 view tests (issue #628): GET /api/storage with no-store,
 // 30s auto refresh + manual refresh, growth trend, reclaim records and
@@ -115,6 +116,8 @@ describe('OpsStorage', () => {
 
     // Growth trend: calendar-day grouping, unknown build cache stays 未知.
     const trend = screen.getByTestId('storage-trend')
+    expect(screen.getByRole('region', { name: '本机日志预算' })).toHaveTextContent('接口未提供')
+    expect(screen.getByRole('region', { name: '系统与回收历史' })).toHaveTextContent('接口未提供')
     expect(trend).toHaveTextContent('总量 11 GiB')
     expect(trend).toHaveTextContent('构建缓存 未知')
     expect(trend).toHaveTextContent('磁盘 80%')
@@ -180,13 +183,13 @@ describe('OpsStorage', () => {
     const fetchMock = stubFetch({ '/api/storage': () => jsonResponse(storageResponse()) })
     vi.stubGlobal('fetch', fetchMock)
     render(<OpsStorage projects={[]} project="" onProjectChange={() => {}} onOpenIssue={() => {}} />)
-    await vi.advanceTimersByTimeAsync(0)
+    await act(() => vi.advanceTimersByTimeAsync(0))
     expect(fetchMock).toHaveBeenCalledTimes(1)
-    await vi.advanceTimersByTimeAsync(29_999)
+    await act(() => vi.advanceTimersByTimeAsync(29_999))
     expect(fetchMock).toHaveBeenCalledTimes(1)
-    await vi.advanceTimersByTimeAsync(1)
+    await act(() => vi.advanceTimersByTimeAsync(1))
     expect(fetchMock).toHaveBeenCalledTimes(2)
-    await vi.advanceTimersByTimeAsync(30_000)
+    await act(() => vi.advanceTimersByTimeAsync(30_000))
     expect(fetchMock).toHaveBeenCalledTimes(3)
   })
 
@@ -207,9 +210,111 @@ describe('OpsStorage', () => {
     const { unmount } = render(
       <OpsStorage projects={[]} project="" onProjectChange={() => {}} onOpenIssue={() => {}} />,
     )
-    await vi.advanceTimersByTimeAsync(0)
+    await act(() => vi.advanceTimersByTimeAsync(0))
     unmount()
     await vi.advanceTimersByTimeAsync(120_000)
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('OpsStorage detailed storage contract', () => {
+  function renderDetailed() {
+    vi.stubGlobal('fetch', stubFetch({ '/api/storage': () => jsonResponse(storageResponse(detailedStorage)) }))
+    const props = {
+      projects: ['demo', 'other'], onProjectChange: vi.fn(), onOpenIssue: vi.fn(),
+    }
+    return { props, ...render(<OpsStorage {...props} project="" />) }
+  }
+
+  it('compares group totals and largest entries and filters them by project and type', async () => {
+    const { props, rerender } = renderDetailed()
+    const inventory = await screen.findByRole('region', { name: '按项目和类型查看占用' })
+    expect(inventory).toHaveTextContent('采集已过期')
+    expect(inventory).toHaveTextContent('截断')
+    expect(within(inventory).getByRole('table', { name: '分组实占' })).toHaveTextContent('1 GiB')
+    expect(inventory).toHaveTextContent('−1.5 KiB/天')
+    expect(inventory).toHaveTextContent('+2 GiB/天')
+    const entries = within(inventory).getByRole('table', { name: '最大工单及其他占用明细' })
+    for (const value of ['1 KiB', '576 B', '4 KiB', '永久保留', '限期保留', '可重建', '到期日',
+      '待补送 0 条', '待补送未知', '0 B', '未知', '已归档的工单证据', '写入或处理中间数据']) {
+      expect(entries).toHaveTextContent(value)
+    }
+    const user = userEvent.setup()
+    await user.selectOptions(within(inventory).getByLabelText('项目'), 'demo')
+    expect(props.onProjectChange).toHaveBeenCalledWith('demo')
+    rerender(<OpsStorage {...props} project="demo" />)
+    expect(entries).not.toHaveTextContent('other')
+    await user.selectOptions(within(inventory).getByLabelText('留存原因'), 'rolling_storage_samples')
+    expect(entries).not.toHaveTextContent('工单日志归档')
+    expect(entries).not.toHaveTextContent('写入或处理中间数据')
+    expect(within(inventory).getByRole('table', { name: '分组实占' })).toHaveTextContent('1 GiB')
+    await user.selectOptions(within(inventory).getByLabelText('存储类型'), 'issue_archive')
+    expect(entries).not.toHaveTextContent('临时副本')
+    await user.click(within(entries).getByRole('button', { name: '打开 demo #643' }))
+    expect(props.onOpenIssue).toHaveBeenCalledWith('demo', '643')
+  })
+
+  it('keeps budget and pressure separate and locates preview, history and actual cleanup facts', async () => {
+    renderDetailed()
+    const alerts = await screen.findByTestId('storage-alerts')
+    const budget = screen.getByRole('region', { name: '本机日志预算' })
+    for (const value of ['100 GiB', '实占未知', '触线时间未知', '样本不足', '整机磁盘余量']) {
+      expect(budget).toHaveTextContent(value)
+    }
+    const failures = screen.getByRole('region', { name: '当前异常与安全处置' })
+    for (const value of ['磁盘空间紧张', 'inode 紧张', '核查采集权限', '待补送 2 条',
+      '写入受阻', '唯一原件', 'demo #643']) {
+      expect(failures).toHaveTextContent(value)
+    }
+    const user = userEvent.setup()
+    await user.click(within(alerts).getByRole('button', { name: '查看清理预览' }))
+    const preview = screen.getByRole('region', { name: '清理预览' })
+    expect(preview).toHaveFocus()
+    expect(preview).toHaveTextContent('demo #643')
+    expect(preview).not.toHaveTextContent('other')
+    expect(preview).toHaveTextContent('预计释放实占 4 KiB')
+    expect(preview).toHaveTextContent('预计回收内容 576 B')
+    await user.click(within(preview).getByText('条目明细（2 项）'))
+    expect(preview).toHaveTextContent('only-original')
+    expect(preview).toHaveTextContent('保留')
+    await user.click(within(alerts).getByRole('button', { name: '查看系统历史' }))
+    const history = screen.getByRole('region', { name: '系统与回收历史' })
+    expect(history).toHaveFocus()
+    for (const value of ['进程故障', 'v1.2.3', '增大采集间隔', '归档缺口', '补送', '恢复', '已中断', '截断']) {
+      expect(history).toHaveTextContent(value)
+    }
+    expect(history).not.toHaveTextContent('其他项目历史')
+    expect(history).toHaveTextContent('已核实物理释放 4096 字节')
+    expect(history).toHaveTextContent('批次 retained-fact · 执行明细未随本次接口返回')
+    expect(within(history).queryByRole('button', { name: '查看执行批次 retained-fact' })).toBeNull()
+    await user.click(within(history).getByRole('button', { name: '查看执行批次 cleanup-demo' }))
+    const run = screen.getByRole('article', { name: '清理执行批次 cleanup-demo' })
+    expect(run).toHaveFocus()
+    expect(run).toHaveTextContent('目录不可写')
+    expect(run).toHaveTextContent('预计释放实占 4 KiB')
+    expect(run).toHaveTextContent('已核实释放实占 0 B')
+    const runs = screen.getByRole('region', { name: '清理执行记录' })
+    expect(runs).not.toHaveTextContent('old-record')
+    await user.click(within(runs).getByRole('button', { name: '清除定位' }))
+    const old = within(runs).getByRole('article', { name: '清理执行批次 old-record' })
+    expect(old).toHaveTextContent('实际释放内容 512 B')
+    expect(old).toHaveTextContent('已核实释放实占 未知')
+    const verified = within(runs).getByRole('article', { name: '清理执行批次 verified' })
+    expect(verified).toHaveTextContent('已核实释放实占 8 KiB')
+  })
+
+  it.each([
+    ['verified', ['实际释放内容 576 B', '已核实释放实占 8 KiB']],
+    ['cleanup-demo', ['失败：权限不足', '已核实释放实占 0 B']],
+    ['shared-copy', ['实际释放内容 576 B', '已核实释放实占 0 B']],
+    ['old-record', ['实际释放内容 512 B', '已核实释放实占 未知']],
+  ] as const)('displays execution facts for %s without preview labels', async (batch, facts) => {
+    renderDetailed()
+    const run = await screen.findByRole('article', { name: `清理执行批次 ${batch}` })
+    await userEvent.setup().click(within(run).getByText('条目明细（1 项）'))
+    const entry = within(run).getByRole('listitem')
+    expect(entry).toHaveTextContent('临时副本已到期')
+    for (const fact of facts) expect(entry).toHaveTextContent(fact)
+    expect(entry).not.toHaveTextContent(/保留 ·|符合回收条件/)
   })
 })

@@ -41,15 +41,16 @@ const (
 	copyTrendKind         = "trend_snapshot"
 	copyTrendPathLabel    = "storage/trend.json"
 
-	copyReasonSnapshotExpired   = "snapshot_expired"
-	copyReasonSnapshotRetained  = "snapshot_retention"
-	copyReasonTimeUnknown       = "time_unknown"
-	copyReasonHistoryCorrupt    = "history_corrupt"
-	copyReasonHistoryUnreadable = "history_unreadable"
-	copyReasonRewriteFailed     = "history_rewrite_failed"
-	copyReasonVerifyFailed      = "history_verify_failed"
-	copyReasonRestoreFailed     = "history_restore_failed"
-	copyReasonReconcileFailed   = "history_reconcile_failed"
+	copyReasonSnapshotExpired      = "snapshot_expired"
+	copyReasonSnapshotRetained     = "snapshot_retention"
+	copyReasonTimeUnknown          = "time_unknown"
+	copyReasonHistoryCorrupt       = "history_corrupt"
+	copyReasonHistoryUnreadable    = "history_unreadable"
+	copyReasonRewriteFailed        = "history_rewrite_failed"
+	copyReasonVerifyFailed         = "history_verify_failed"
+	copyReasonRestoreFailed        = "history_restore_failed"
+	copyReasonRestoreCleanupFailed = "history_restore_cleanup_failed"
+	copyReasonReconcileFailed      = "history_reconcile_failed"
 )
 
 type copyTrendDiskState struct {
@@ -275,6 +276,8 @@ func (s *Server) copyTrendBatch(st copyTrendDiskState, now time.Time) (p.Cleanup
 		t := eligible
 		e.EligibleAt = &t
 		e.EstimatedBytes = est
+		e.EstimatedAllocatedBytes = physicalRewriteEstimate(s.copyTrendPath(), copyTrendProjectedFileBytes(kept))
+		batch.EstimatedAllocatedBytes = e.EstimatedAllocatedBytes
 		batch.Entries = append(batch.Entries, e)
 		batch.EstimatedBytes += est
 	}
@@ -386,6 +389,9 @@ func (s *Server) sweepCopyRetention(now time.Time) error {
 	run.Failure = ""
 	for i := range run.Entries {
 		run.Entries[i].ReleasedBytes = 0
+		if run.Entries[i].Action == "" {
+			run.Entries[i].ReleasedAllocatedBytes = new(int64)
+		}
 	}
 	if err := s.saveCopyCleanupRun(run); err != nil {
 		return fmt.Errorf("recording copy cleanup start: %w", err)
@@ -396,7 +402,7 @@ func (s *Server) sweepCopyRetention(now time.Time) error {
 			run.Entries[entryIdx].Failure = reason
 			run.Entries[entryIdx].Action = ""
 		}
-		recomputeCopyReleased(&run)
+		recomputeCleanupReleased(&run)
 		run.State = "failed"
 		run.Failure = reason
 		if serr := s.saveCopyCleanupRun(run); serr != nil {
@@ -416,11 +422,15 @@ func (s *Server) sweepCopyRetention(now time.Time) error {
 		}
 	}
 	before := st.bytes
+	paths := []string{s.copyTrendPath()}
+	allocation := observeAllocation(paths)
+	defer allocation.close()
 	// Persist the pre-cleanup original before anything can replace the
 	// live history: recovery then never depends on this process staying
 	// alive, so an interruption after the commit is recoverable on the
 	// next start.
 	if err := s.atomicWrite(s.copyTrendRestorePath(), st.points); err != nil {
+		run.Entries[reclaimIdx].ReleasedAllocatedBytes = new(int64)
 		return fail(reclaimIdx, copyReasonRewriteFailed, err)
 	}
 	// Write the staged replacement and verify it in place, before the
@@ -431,6 +441,7 @@ func (s *Server) sweepCopyRetention(now time.Time) error {
 		return json.NewEncoder(w).Encode(kept)
 	})
 	if err != nil {
+		run.Entries[reclaimIdx].ReleasedAllocatedBytes = new(int64)
 		return fail(reclaimIdx, copyReasonRewriteFailed, err)
 	}
 	if s.copyTrendStagedPayload != nil {
@@ -447,6 +458,7 @@ func (s *Server) sweepCopyRetention(now time.Time) error {
 		if rmErr := s.removeCopyTrendRestore(); rmErr != nil {
 			fmt.Fprintln(os.Stderr, "copy cleanup:", Safe(rmErr))
 		}
+		run.Entries[reclaimIdx].ReleasedAllocatedBytes = new(int64)
 		return fail(reclaimIdx, copyReasonVerifyFailed, errors.New(copyReasonVerifyFailed))
 	}
 	if err := staged.Commit(); err != nil {
@@ -474,8 +486,8 @@ func (s *Server) sweepCopyRetention(now time.Time) error {
 	}
 	// The verified replacement is the only copy now: drop the persisted
 	// original before anything is counted or recorded as complete.
-	if rerr := s.removeCopyTrendRestore(); rerr != nil {
-		fmt.Fprintln(os.Stderr, "copy cleanup:", Safe(rerr))
+	if err := s.removeCopyTrendRestore(); err != nil {
+		return fail(reclaimIdx, copyReasonRestoreCleanupFailed, err)
 	}
 	released := before - afterState.bytes
 	if released < 0 {
@@ -484,8 +496,10 @@ func (s *Server) sweepCopyRetention(now time.Time) error {
 	if reclaimIdx >= 0 {
 		run.Entries[reclaimIdx].ReleasedBytes = released
 		run.Entries[reclaimIdx].Action = ""
+		run.Entries[reclaimIdx].ReleasedAllocatedBytes = allocation.released(paths)
 	}
-	recomputeCopyReleased(&run)
+	allocation.close()
+	recomputeCleanupReleased(&run)
 	run.State = "completed"
 	run.Failure = ""
 	// Adopt the verified history into memory before the completed record

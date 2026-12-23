@@ -92,7 +92,8 @@ func (s *Server) loadCopyCleanupHistory() (copyCleanupHistory, error) {
 
 // saveCopyCleanupRun upserts one batch by its batch id and keeps a bounded
 // history, mirroring the artifact cleanup record shape.
-func (s *Server) saveCopyCleanupRun(run p.CleanupBatch) error {
+func (s *Server) saveCopyCleanupRun(run p.CleanupBatch) (saveErr error) {
+	defer func() { s.noteCleanupPersistence(saveErr, []p.CleanupBatch{run}) }()
 	if err := s.ensureCopyCleanupDir(); err != nil {
 		return err
 	}
@@ -100,19 +101,9 @@ func (s *Server) saveCopyCleanupRun(run p.CleanupBatch) error {
 	if err != nil {
 		return err
 	}
-	found := false
-	for i := range hist.Runs {
-		if hist.Runs[i].Batch == run.Batch {
-			hist.Runs[i] = run
-			found = true
-			break
-		}
-	}
-	if !found {
-		hist.Runs = append(hist.Runs, run)
-	}
-	if len(hist.Runs) > copyCleanupMaxRun {
-		hist.Runs = hist.Runs[len(hist.Runs)-copyCleanupMaxRun:]
+	hist.Runs, err = upsertCleanupHistory(hist.Runs, run, copyCleanupMaxRun, s.recordStorageReclaim)
+	if err != nil {
+		return err
 	}
 	return s.saveCopyCleanupHistory(hist)
 }
@@ -143,12 +134,23 @@ func (s *Server) CopyRetentionRuns() ([]p.CleanupBatch, bool) {
 	return out, false
 }
 
-func recomputeCopyReleased(batch *p.CleanupBatch) {
+func recomputeCleanupReleased(batch *p.CleanupBatch) {
 	var total int64
+	var physical int64
+	known := len(batch.Entries) > 0
 	for i := range batch.Entries {
 		total += batch.Entries[i].ReleasedBytes
+		if released := batch.Entries[i].ReleasedAllocatedBytes; released != nil {
+			physical += *released
+		} else {
+			known = false
+		}
 	}
 	batch.ReleasedBytes = total
+	batch.ReleasedAllocatedBytes = nil
+	if known {
+		batch.ReleasedAllocatedBytes = &physical
+	}
 }
 
 // copyCleanupSuperseded reports whether a batch recorded after run
@@ -181,7 +183,7 @@ func (s *Server) reconcileCopyCleanup() error {
 	if err != nil {
 		return err
 	}
-	changed := false
+	changed := []p.CleanupBatch{}
 	for i := range hist.Runs {
 		run := &hist.Runs[i]
 		if run.State != "started" || run.Reconciled {
@@ -198,7 +200,7 @@ func (s *Server) reconcileCopyCleanup() error {
 		if reclaimIdx < 0 {
 			run.Reconciled = true
 			run.State = "reconciled"
-			changed = true
+			changed = append(changed, *run)
 			continue
 		}
 		e := &run.Entries[reclaimIdx]
@@ -276,15 +278,17 @@ func (s *Server) reconcileCopyCleanup() error {
 				}
 			}
 		}
-		recomputeCopyReleased(run)
+		recomputeCleanupReleased(run)
 		if settled {
 			run.Reconciled = true
 			run.State = "reconciled"
 		}
-		changed = true
+		changed = append(changed, *run)
 	}
-	if !changed {
+	if len(changed) == 0 {
 		return nil
 	}
-	return s.saveCopyCleanupHistory(hist)
+	err = s.saveCopyCleanupHistory(hist)
+	s.noteCleanupPersistence(err, changed)
+	return err
 }
