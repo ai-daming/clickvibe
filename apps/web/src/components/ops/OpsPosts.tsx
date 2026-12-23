@@ -3,6 +3,7 @@ import { apiGet } from '../../api/client'
 import type { BoardReadView, BoardReadsResponse, PostView, PostsResponse } from '../../api/types'
 import OpsPostMarkdown from './OpsPostMarkdown'
 import type { OpsViewProps } from './contracts'
+import PostPoster from './poster/PostPoster'
 
 // OpsPosts is the read-only 留言板 subview (issue #628): it pulls the
 // shared message board through GET /api/posts (no-store via apiGet),
@@ -105,11 +106,7 @@ function PostCard({
           </span>
         )}
       </div>
-      {post.text && (
-        <div className="mt-1 text-sm text-ink">
-          <OpsPostMarkdown text={post.text} />
-        </div>
-      )}
+      {post.text && <PostPoster post={post} />}
       {post.quotes && post.quotes.length > 0 && (
         <ul
           aria-label="引用内容"
