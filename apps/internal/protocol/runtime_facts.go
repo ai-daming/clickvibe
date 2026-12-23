@@ -2,16 +2,14 @@ package protocol
 
 import "time"
 
-// Shared runtime and usage display skeleton (issue #832, first wave).
+// Shared runtime and usage display skeleton (issue #832).
 //
 // These types pin the optional wire contract the issue list, the dependency
 // graph and the team detail view share for provable time, model and
-// reported usage. This wave lands protocol/response types only:
-// accumulating run clocks, capturing snapshot fields, aggregating archive
-// usage and assembling responses stay downstream work. Every field follows
-// one rule — a fact that cannot be proven stays absent or explicitly marked
-// missing, never zero, never guessed from the nearest provable value, and
-// never split or averaged across members.
+// reported usage. Every field follows one rule — a fact that cannot be
+// proven stays absent or explicitly marked missing, never zero, never
+// guessed from the nearest provable value, and never split or averaged
+// across members.
 //
 // Facts are reused, not duplicated: issue totals keep Item.RunSeconds /
 // Item.RunStartedAt and decision.RunSeconds as their only writers; per-launch
@@ -152,16 +150,17 @@ type MemberFacts struct {
 
 // RuntimeReport is one issue's shared runtime and usage skeleton: the
 // issue-level first start or its missing reason, its run rounds, its
-// actual members' cumulative facts, and the issue usage read. It is the
-// first-wave shape only — the Server's timing, snapshot capture, archive
-// aggregation and endpoint assembly stay downstream and fill it from the
-// existing records.
+// actual members' cumulative facts, and the issue usage read, all filled
+// from the existing records.
 type RuntimeReport struct {
-	// FirstStart is the earliest provable execution start across all
-	// rounds: a real Team start event for Team rounds, or the mechanical
-	// dispatch instant for a queue-verification round. A claim or Runner
-	// start stamp never fills it. Nil together with an empty StartMissing
-	// is an incomplete projection, never rendered.
+	// FirstStart is the issue's earliest provable execution start, proven
+	// only by a real Team start event (Agent "team", Role "system",
+	// Kind "start"). A claim admission, a Runner start stamp or a
+	// queue-verification round's dispatch instant never fills it — a queue
+	// round's proven start stays a per-round fact in Runs. When an earlier
+	// recorded round's start time is known missing, a re-claim round's
+	// start must not masquerade as the first one. Nil together with an
+	// empty StartMissing is an incomplete projection, never rendered.
 	FirstStart *FirstStart `json:"first_start,omitempty"`
 	// StartMissing is a StartMissing* reason when no execution start can be
 	// proven for the issue (never started, no surviving start fact, or an
