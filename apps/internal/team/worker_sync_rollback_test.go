@@ -17,12 +17,20 @@ import (
 	"testing"
 )
 
+func parallelSyncTest(t *testing.T) {
+	t.Helper()
+	if !useSandboxStandinIfNestedDenied(t) {
+		t.Parallel()
+	}
+}
+
 // syncBaselineFixture builds a project repository, a realistic private
 // worker clone at base, and a team whose baseline is still base. The
 // returned member mirrors an in-flight worker: wt, start and syncedBase
 // all pinned to base.
 func syncBaselineFixture(t *testing.T) (*team, *member, string, string) {
 	t.Helper()
+	parallelSyncTest(t)
 	repo := initRepoIn(t, t.TempDir())
 	base := headSHA(t, repo)
 	privateGitTestRun(t, repo, "config", "--local", "user.name", "Project User")
@@ -97,7 +105,6 @@ func assertNoMergeState(t *testing.T, wt string) {
 }
 
 func TestSyncBaselineMergesAdvancedBaseline(t *testing.T) {
-	t.Parallel()
 	tm, m, repo, _ := syncBaselineFixture(t)
 
 	// Lead integrates a new file into the baseline after the clone exists,
@@ -149,7 +156,6 @@ func TestSyncBaselineMergesAdvancedBaseline(t *testing.T) {
 }
 
 func TestSyncBaselineIdempotentKeepsHEADAndIndex(t *testing.T) {
-	t.Parallel()
 	tm, m, _, _ := syncBaselineFixture(t)
 
 	// A local commit so HEAD differs from the baseline; the no-op must not
@@ -177,7 +183,6 @@ func TestSyncBaselineIdempotentKeepsHEADAndIndex(t *testing.T) {
 }
 
 func TestSyncBaselineDirtyWorktreeAbortsAndPreservesChanges(t *testing.T) {
-	t.Parallel()
 	tm, m, repo, _ := syncBaselineFixture(t)
 
 	// Worker edits a file but does not commit, then the baseline advances.
@@ -232,7 +237,6 @@ func TestSyncBaselineDirtyWorktreeAbortsAndPreservesChanges(t *testing.T) {
 // misread the merge state as absent and never aborted; the detached probe
 // must run the rollback and name the conflicts.
 func TestResolveMergeFailureAbortsConflictedStateWithCancelledCaller(t *testing.T) {
-	t.Parallel()
 	tm, m, repo, _ := syncBaselineFixture(t)
 
 	// Worker commits a conflicting change to base.txt while the Lead
@@ -286,7 +290,6 @@ func TestResolveMergeFailureAbortsConflictedStateWithCancelledCaller(t *testing.
 // cancelled before the sync starts disturbs nothing and keeps the failure
 // diagnostic rather than a bare cancellation error.
 func TestSyncBaselineCancelledCallerLeavesWorktreeUntouched(t *testing.T) {
-	t.Parallel()
 	tm, m, repo, _ := syncBaselineFixture(t)
 	privateGitTestRun(t, m.wt, "commit", "--allow-empty", "-qm", "worker step")
 	workerHead := syncWorktreeHEAD(t, m.wt)
@@ -310,7 +313,6 @@ func TestSyncBaselineCancelledCallerLeavesWorktreeUntouched(t *testing.T) {
 }
 
 func TestSyncBaselineMergeConflictAbortsCleanly(t *testing.T) {
-	t.Parallel()
 	tm, m, repo, _ := syncBaselineFixture(t)
 
 	// Worker commits a conflicting change to base.txt while the Lead

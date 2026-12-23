@@ -35,6 +35,7 @@ func syncTestRun(t *testing.T, dir string, args ...string) string {
 // production, without starting any session.
 func syncTestWorkspace(t *testing.T) (repo, wt, base string) {
 	t.Helper()
+	parallelSyncTest(t)
 	repo = initRepoIn(t, t.TempDir())
 	base = headSHA(t, repo)
 	wt = filepath.Join(t.TempDir(), "wt")
@@ -67,7 +68,6 @@ func syncTestRunE(t *testing.T, dir string, args ...string) (string, error) {
 }
 
 func TestSyncBaselineRefusesOverwritingLocalIgnoredFiles(t *testing.T) {
-	t.Parallel()
 	repo, wt, base := syncTestWorkspace(t)
 	// A git-ignored scratch directory the worker keeps locally; the
 	// incoming baseline tracks a file nested inside it, which a plain
@@ -113,7 +113,6 @@ func TestSyncBaselineRefusesOverwritingLocalIgnoredFiles(t *testing.T) {
 // intact. (git merge --no-overwrite-ignore alone silently overwrites it on
 // a divergent merge.)
 func TestSyncBaselineRefusesNestedIgnoredChineseFile(t *testing.T) {
-	t.Parallel()
 	repo, wt, base := syncTestWorkspace(t)
 	os.WriteFile(filepath.Join(wt, ".gitignore"), []byte("scratch/\n"), 0o644)
 	syncTestRun(t, wt, "add", ".gitignore")
@@ -151,7 +150,6 @@ func TestSyncBaselineRefusesNestedIgnoredChineseFile(t *testing.T) {
 }
 
 func TestSyncBaselineRefusesPreExistingMergeState(t *testing.T) {
-	t.Parallel()
 	repo, wt, base := syncTestWorkspace(t)
 	syncTestRun(t, repo, "commit", "--allow-empty", "-qm", "advanced baseline")
 	next := headSHA(t, repo)
@@ -178,7 +176,6 @@ func TestSyncBaselineRefusesPreExistingMergeState(t *testing.T) {
 }
 
 func TestImportBaselineCommitsRepositsBaselineHistory(t *testing.T) {
-	t.Parallel()
 	repo, wt, base := syncTestWorkspace(t)
 	syncTestRun(t, repo, "commit", "--allow-empty", "-qm", "advanced baseline")
 	next := headSHA(t, repo)
@@ -196,7 +193,6 @@ func TestImportBaselineCommitsRepositsBaselineHistory(t *testing.T) {
 }
 
 func TestImportBaselineCommitsRejectsInvalidSHAs(t *testing.T) {
-	t.Parallel()
 	repo, wt, base := syncTestWorkspace(t)
 	if err := importBaselineCommits(t.Context(), repo, wt, "not-a-sha", base); err == nil {
 		t.Fatal("invalid from SHA unexpectedly accepted")
@@ -211,7 +207,6 @@ func TestImportBaselineCommitsRejectsInvalidSHAs(t *testing.T) {
 // simulated merge error's original git cause must reach the worker even
 // though the caller context is already cancelled.
 func TestResolveMergeFailureRefusalKeepsGitCauseOnCancelledCaller(t *testing.T) {
-	t.Parallel()
 	_, m, _, _ := syncBaselineFixture(t)
 	// No merge is in progress: the handler must refuse and never run a
 	// reset --hard over arbitrary worktree state.
@@ -236,7 +231,6 @@ func TestResolveMergeFailureRefusalKeepsGitCauseOnCancelledCaller(t *testing.T) 
 // index moved past HEAD) is rolled back even with a cancelled caller, and
 // the diagnostic names the conflict paths.
 func TestResolveMergeFailureClearsResidualMergeStateOnCancelledCaller(t *testing.T) {
-	t.Parallel()
 	_, m, _, base := syncBaselineFixture(t)
 	// Simulate the state a crashed merge can leave: MERGE_HEAD set and an
 	// index moved past HEAD.

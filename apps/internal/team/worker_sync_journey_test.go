@@ -43,7 +43,8 @@ import (
 //     Lead is told the in-flight worker ended (the note's cause wording is
 //     host-specific), and none of z's work reaches the published branch.
 func TestWorkerSyncJourney(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	parallelSyncTest(t)
+	repo, bin, dir := serialFixture(t)
 	base := headSHA(t, repo)
 	aSHA := filepath.Join(bin, "a.sha")
 	bCloned := filepath.Join(bin, "b.cloned")
