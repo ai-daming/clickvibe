@@ -445,7 +445,7 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 	}
 	switch {
 	case result.Status == "ready":
-		_, e = client.submitGit(work, j, result)
+		e = client.submitGit(work, j, result)
 	default:
 		e = client.post(work, "result", result, nil)
 	}
