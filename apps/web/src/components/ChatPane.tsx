@@ -27,6 +27,9 @@ interface Props extends ApprovalProps {
   // null/undefined falls back to the snapshot's own messages.
   issueMessages?: Message[] | null
   item?: Item
+  // Authoritative detail item for the issue body/proposal decision. Other
+  // chat surfaces (status, comments, delivery approval) keep `item`.
+  bodyItem?: Item
   onLocate?: (target: OpsLocateTarget) => void
   modelEnabled: boolean
   roundTimeoutMs?: number
@@ -51,6 +54,7 @@ export default function ChatPane(props: Props) {
       key={selection.revision}
       {...props}
       item={scopedChatItem(conv, item)}
+      bodyItem={scopedChatItem(conv, props.bodyItem ?? item)}
       bodyDecisionStore={props.bodyDecisionStore ?? localBodyDecisions}
     />
   )
@@ -65,7 +69,7 @@ const ACTION_LABELS: Record<string, string> = {
   reject_body: '拒绝正文修改',
 }
 
-function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeoutMs, onLocate, detailRead, bodyDecisionStore, ...approval }: Props) {
+function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, roundTimeoutMs, onLocate, detailRead, bodyDecisionStore, ...approval }: Props) {
   const { actionBusy, onActionBusyChange, onConflict, onRefresh } = approval
   const [text, setText] = useState('')
   const [atts, setAtts] = useState<AttachmentSet>({ files: [], refs: [] })
@@ -352,9 +356,9 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
   })
 
   const bodyDecision = useBodyDecision({
-    item,
-    scope: item
-      ? { project: item.project, issue: item.issue.id }
+    item: bodyItem,
+    scope: bodyItem
+      ? { project: bodyItem.project, issue: bodyItem.issue.id }
       : conv.issue_id
         ? { project: conv.project, issue: conv.issue_id }
         : null,
@@ -371,6 +375,7 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
       <ChatTimeline
         conv={conv}
         item={item}
+        bodyItem={bodyItem}
         onLocate={onLocate}
         issueMessages={issueMessages}
         hideLastDraftText={draft?.isLast ?? false}

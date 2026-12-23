@@ -93,16 +93,19 @@ export function useBodyDecision({
     })
   }, [project, issue, currentProposalToken, store])
 
+  // Confirmation qualification is derived from the detail currently supplied
+  // for this same project + issue. It is never stored as a sticky unlock: if
+  // that detail is no longer the one on screen (ticket switch, older read,
+  // another ticket's read), the pending operation is protected again.
   const lastDetailRead = detailRead?.last
-  useEffect(() => {
-    if (!project || !issue || !lastDetailRead) return
-    if (lastDetailRead.project !== project || lastDetailRead.issue !== issue) return
-    store.update(project, issue, (previous) => {
-      const pending = previous.pending
-      if (!pending || pending.refreshed || lastDetailRead.seq <= pending.baselineSeq) return previous
-      return { ...previous, pending: { ...pending, refreshed: true } }
-    })
-  }, [project, issue, lastDetailRead, store])
+  const detailReadMatchesPending = (pending: PendingBodyState) =>
+    !!project &&
+    !!issue &&
+    !!lastDetailRead &&
+    lastDetailRead.project === project &&
+    lastDetailRead.issue === issue &&
+    lastDetailRead.seq > pending.baselineSeq
+  const rereadReady = !!snapshot.pending && detailReadMatchesPending(snapshot.pending)
 
   // Share the workspace-wide action lock only while this component is mounted
   // and its own request is in flight. Switching away releases the other
@@ -204,7 +207,6 @@ export function useBodyDecision({
           requestId,
           token,
           baselineSeq: detailRead?.started() ?? 0,
-          refreshed: false,
         }
         store.update(projectName, issueId, (previous) => ({
           ...previous,
@@ -227,7 +229,7 @@ export function useBodyDecision({
     if (!project || !issue) return
     const current = store.snapshot(project, issue)
     if (current.pending) {
-      if (!current.pending.refreshed) return
+      if (!detailReadMatchesPending(current.pending)) return
       const token = currentProposalTokenRef.current
       store.update(project, issue, (previous) => ({
         ...previous,
@@ -253,7 +255,7 @@ export function useBodyDecision({
     }))
   }
 
-  const waitingForReread = !!snapshot.pending && !snapshot.pending.refreshed
+  const waitingForReread = !!snapshot.pending && !rereadReady
   const currentSuperseded = !!currentProposalToken && snapshot.superseded.includes(currentProposalToken)
   const currentConflict = !!currentProposalToken && snapshot.conflicts.includes(currentProposalToken)
   // A late snapshot showing a token the store already knows to be old stays
@@ -261,7 +263,7 @@ export function useBodyDecision({
   // the real current proposal can still be reviewed and decided on return.
   const staleSnapshot = currentSuperseded && snapshot.seenToken !== currentProposalToken && !snapshot.pending
   const acknowledge = snapshot.pending
-    ? (snapshot.pending.refreshed ? 'ready' : 'waiting-read')
+    ? (rereadReady ? 'ready' : 'waiting-read')
     : !currentSuperseded && snapshot.needsReview && snapshot.needsReview === currentProposalToken
       ? 'ready'
       : null
@@ -291,7 +293,7 @@ export function useBodyDecision({
       ? {
         accept: snapshot.pending.accept,
         requestId: snapshot.pending.requestId,
-        refreshed: snapshot.pending.refreshed,
+        refreshed: rereadReady,
       }
       : null,
     onDecide: (accept) => void decideBody(accept),

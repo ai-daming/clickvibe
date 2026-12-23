@@ -9,8 +9,6 @@ export interface PendingBodyState {
   token: string
   /** Latest detail-read sequence already started when the write failed. */
   baselineSeq: number
-  /** A successful read of this ticket's detail started after baselineSeq. */
-  refreshed: boolean
 }
 
 export interface BodyDecisionSnapshot {

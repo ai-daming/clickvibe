@@ -12,6 +12,7 @@ import SafeMarkdown from './SafeMarkdown'
 interface Props {
   conv: ConvView
   item?: Item
+  bodyItem?: Item
   onLocate?: (target: OpsLocateTarget) => void
   issueMessages?: Message[] | null
   hideLastDraftText: boolean
@@ -26,7 +27,7 @@ export default function ChatTimeline(props: Props) {
   return <Thread key={key} {...props} />
 }
 
-function Thread({ conv, item: candidate, onLocate, issueMessages, hideLastDraftText, bodyDecision }: Props) {
+function Thread({ conv, item: candidate, bodyItem: candidateBody, onLocate, issueMessages, hideLastDraftText, bodyDecision }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const originRef = useRef<HTMLDivElement>(null)
   const stuckToBottom = useRef(true)
@@ -34,6 +35,7 @@ function Thread({ conv, item: candidate, onLocate, issueMessages, hideLastDraftT
   const panelID = useId()
   const [tab, setTab] = useState(0)
   const item = scopedChatItem(conv, candidate)
+  const bodyItem = scopedChatItem(conv, candidateBody ?? candidate)
   const timeline = mergeTimeline(conv.messages, issueMessages)
   const origin = issueOrigin(conv, item, timeline)
   const transitions = timeline.map((message) => transitionLabel(message, conv.issue_id))
@@ -152,7 +154,7 @@ function Thread({ conv, item: candidate, onLocate, issueMessages, hideLastDraftT
             {flow}
           </>}
           {index === 1 && tab === index && <CollabView project={conv.project} issue={issue} onLocate={onLocate} />}
-          {index === 2 && tab === index && <ChatIssueBody item={item} issueUrl={conv.issue_url} decision={bodyDecision} />}
+          {index === 2 && tab === index && <ChatIssueBody item={bodyItem} issueUrl={conv.issue_url} decision={bodyDecision} />}
         </div>
       ))}
     </>
