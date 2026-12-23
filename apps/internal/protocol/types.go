@@ -870,6 +870,9 @@ type Item struct {
 	Issue      Issue  `json:"issue"`
 	Status     string `json:"status"` // available,starting,running,blocked,needs_input,approval,closed,paused
 	Detail     string `json:"detail,omitempty"`
+	// WaitText carries the Server's complete, channel-ready automatic wait
+	// explanation. The Console uses Detail and WaitNext to show local time.
+	WaitText string `json:"-"`
 	// WaitKind names the automatic wait's interrupted step when the blocked
 	// status is a persisted auto-wait; "checks" renders a hosted-CI wait
 	// instead of a fault wording. Optional and backward compatible.
