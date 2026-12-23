@@ -391,7 +391,6 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		t.wg.Wait() // join running workers before cleanup
 		t.releaseCacheLease()
 		t.flushInboxes(context.Background())
-		t.cleanup(context.Background())
 		// Drop only the unchanged starting point that we created. A prior
 		// candidate or a branch moved by another process must survive.
 		if res.Status != "ready" && t.reserved {
@@ -430,6 +429,8 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 				res, err = wres, nil
 			}
 		}
+		t.attachCheckpoint(parent, &res, err)
+		t.cleanup(context.Background())
 	}()
 	// Register the tick snapshot sampler with the Node client when its sink
 	// offers it, and withdraw it on exit. Defers run last-in-first-out, so
