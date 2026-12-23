@@ -39,6 +39,7 @@ const VIEWS: Record<OpsSubview, ComponentType<OpsViewProps>> = {
 export default function OpsArea({
   onOpenIssue,
   entry,
+  onEntryConsumed,
 }: {
   onOpenIssue: (project: string, issue: string) => void
   /**
@@ -46,6 +47,13 @@ export default function OpsArea({
    * same target can be re-fired. Resolved exactly once per nonce.
    */
   entry?: { target: OpsLocateTarget; nonce: number } | null
+  /**
+   * Called once the delivered entry has been consumed, so App can drop it:
+   * the entry belongs to this mount only. Without this, leaving the ops
+   * half and re-entering manually would replay the old target and re-fire
+   * its query.
+   */
+  onEntryConsumed?: () => void
 }) {
   // The first entry is folded into the initial state so the target subview
   // is the first thing ever mounted — no placeholder subview flashes or
@@ -68,6 +76,12 @@ export default function OpsArea({
   const [appliedNonce, setAppliedNonce] = useState(entry?.nonce ?? 0)
   const [error, setError] = useState<string | null>(null)
   const gen = useRef(0)
+
+  // The delivered entry belongs to this mount: report it consumed so App
+  // clears it and a later manual re-entry cannot replay an old target.
+  useEffect(() => {
+    if (entry) onEntryConsumed?.()
+  }, [entry, onEntryConsumed])
 
   useEffect(() => {
     const mine = ++gen.current

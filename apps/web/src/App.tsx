@@ -13,6 +13,10 @@ import Workspace from './components/Workspace'
 // with an entry the shell resolves — a collab target opens the specified
 // issue's replay, a logs/usage target lands on that subview with the
 // locate. App owns only the view switch; OpsArea is the single resolver.
+// An entry is consumed exactly once (OpsArea reports back through
+// onEntryConsumed, mirroring focusIssue): after leaving the ops half the
+// stale entry is gone, so a manual re-entry cannot replay an old target
+// or re-fire its query — only a fresh locate (new nonce) ever re-fires.
 export default function App() {
   const [view, setView] = useState<View>('workspace')
   const [focusIssue, setFocusIssue] = useState<FocusIssue | null>(null)
@@ -26,6 +30,7 @@ export default function App() {
   }, [])
 
   const focusConsumed = useCallback(() => setFocusIssue(null), [])
+  const entryConsumed = useCallback(() => setOpsEntry(null), [])
 
   // From the workbench replay back into the ops area. A collab target from
   // the workspace means "open that issue's replay" — the workspace itself
@@ -58,7 +63,7 @@ export default function App() {
         {view === 'workspace' ? (
           <Workspace focusIssue={focusIssue} onFocusConsumed={focusConsumed} onLocate={onLocate} />
         ) : (
-          <OpsArea onOpenIssue={openIssue} entry={opsEntry} />
+          <OpsArea onOpenIssue={openIssue} entry={opsEntry} onEntryConsumed={entryConsumed} />
         )}
       </main>
     </div>
