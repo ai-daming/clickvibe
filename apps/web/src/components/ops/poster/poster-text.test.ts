@@ -39,7 +39,7 @@ describe('board poster content', () => {
     const lines = wrapQuote(phrase, measure, 8)
     expect(lines.join('')).toBe(phrase)
     expect(lines.some((line) => line.includes('空白'))).toBe(true)
-    expect(lines.at(-1)).toContain('记录。')
+    expect(lines[lines.length - 1]).toContain('记录。')
     expect(wrapQuote('一行非常非常长的中文。', measure, 4).every((line) => measure(line) <= 4)).toBe(true)
   })
 
@@ -47,5 +47,32 @@ describe('board poster content', () => {
     expect(posterExcerpt('原文（cv.example.ai/board/posts/3），#52 已完成。')).toBe('原文（…），… 已完成。')
     expect(posterExcerpt('请看 /board/posts/93 和 /Users/me/log.txt')).toBe('请看 … 和 …')
     expect(posterExcerpt('https://example.org/private', [10, 19])).toBe('')
+  })
+
+  it('redacts repo-prefixed issue references, relative paths and half-cut selections', () => {
+    expect(posterExcerpt('修好 clickvibe#653 再说。')).toBe('修好 … 再说。')
+    expect(posterExcerpt('repo#123 已处理，见 me/repo#12。')).toBe('… 已处理，见 …。')
+    expect(posterExcerpt('改动在 apps/web/src/index.ts 和 src/lib/util.go 完成。')).toBe('改动在 … 和 … 完成。')
+    expect(posterExcerpt('见 src/index.ts，日志在 /var/log/app.log，代码在 /a/b/c。')).toBe('见 …，日志在 …，代码在 …。')
+    expect(posterExcerpt('见 /var/日志/private.txt 和 C:\\Users\\me\\logs\\private.txt。')).toBe('见 … 和 …。')
+    expect(posterExcerpt('相对路径 logs\\2024\\private.txt 与 C:/Users/me/private.txt。')).toBe('相对路径 … 与 …。')
+    const body = '详见 apps/web/src/main.ts 结尾。'
+    expect(posterExcerpt(body, [0, body.indexOf('main')])).toBe('详见 …')
+    expect(posterExcerpt(body, [body.indexOf('web/'), body.indexOf('/main')])).toBe('')
+    expect(posterExcerpt(body, [body.indexOf('web/'), body.length])).toBe('… 结尾。')
+    expect(posterExcerpt('上线时间 2024/05/06 定了。')).toBe('上线时间 2024/05/06 定了。')
+    expect(posterExcerpt('普通文字与中文，标点！不受影响。')).toBe('普通文字与中文，标点！不受影响。')
+    expect(posterExcerpt('方案二选一：开/关 或 是/否 都保持原样。')).toBe('方案二选一：开/关 或 是/否 都保持原样。')
+  })
+
+  it('redacts pure Chinese and digit-bearing paths, including mid-path selections', () => {
+    expect(posterExcerpt('见 /用户/文档/密码。')).toBe('见 …。')
+    const leak = '见 /用户/文档/密码'
+    expect(posterExcerpt(leak, [4, 7])).toBe('')
+    expect(posterExcerpt('改动在 目录/子目录/文件 里。')).toBe('改动在 … 里。')
+    expect(posterExcerpt('配置在 第2章/图3/资料 与 logs/2024/private.txt。')).toBe('配置在 … 与 …。')
+    const body = '凭据在 /用户/文档/密码 里，请勿外传。'
+    expect(posterExcerpt(body, [body.indexOf('文档'), body.length])).toBe('… 里，请勿外传。')
+    expect(posterExcerpt('备份在 D:\\数据\\档案\\名单.txt。')).toBe('备份在 …。')
   })
 })

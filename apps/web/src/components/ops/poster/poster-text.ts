@@ -1,8 +1,15 @@
+/// <reference lib="es2022.intl" />
+
 export type Passage = readonly [number, number]
 
 // Match against the entire post BEFORE slicing: a user can select part of a URL.
+// Issue references may carry a repo prefix (repo#123). Multi-segment paths may be
+// relative (src/index.ts, 目录/子目录/文件), absolute (/etc/hosts, /用户/文档/密码),
+// Windows (C:\Users\me\a.txt) or contain digits (logs/2024/a.txt). Absolute paths
+// are recognised by their leading separator; relative paths need a letter/underscore
+// leading each candidate so numeric dates (2024/05/06) and two-option prose stay put.
 const address =
-  /(?:[a-z][\w+.-]*:\/\/|mailto:|cv-artifact:|www\.)[^\s，。；！？、（）【】《》“”"'<>]+|(?:[\w.+-]+@)?(?:[\w-]+\.)+[a-z]{2,63}\b(?::\d+)?(?:[/?#][^\s，。；！？、（）【】《》“”"'<>]*)?|(?:localhost|(?:\d{1,3}\.){3}\d{1,3}|\[[a-f\d:]+\])(?::\d+)?(?:\/[^\s，。；！？、（）【】《》“”"'<>]*)?|(?:[\w.-]+\/[\w.-]+)?#\d+|(?:\/[\w.-]+){2,}/gi
+  /(?:[a-z][\w+.-]*:\/\/|mailto:|cv-artifact:|www\.)[^\s，。；！？、（）【】《》“”"'<>]+|(?:[\w.+-]+@)?(?:[\w-]+\.)+[a-z]{2,63}\b(?::\d+)?(?:[/?#][^\s，。；！？、（）【】《》“”"'<>]*)?|(?:localhost|(?:\d{1,3}\.){3}\d{1,3}|\[[a-f\d:]+\])(?::\d+)?(?:\/[^\s，。；！？、（）【】《》“”"'<>]*)?|(?:[\w.-]+(?:\/[\w.-]+)*)?#\d+|(?:[A-Za-z]:)?[\\/]+(?=[\p{L}_])[\p{L}\p{N}_.-]+(?:[\\/][\p{L}\p{N}_.-]+)+|(?=[\p{L}_])[\p{L}\p{N}_.-]+(?:[\\/][\p{L}\p{N}_.-]+){2,}|(?=[\p{L}_])[\p{L}\p{N}_.-]+[\\/][\p{L}\p{N}_.-]*\.[\p{L}\p{N}]+/giu
 
 function graphemes(s: string) {
   if (typeof Intl.Segmenter !== 'function') return Array.from(s)
@@ -109,5 +116,5 @@ export function wrapQuote(text: string, measure: (s: string) => number, width: n
 export function posterTime(at: string) {
   const time = new Date(at)
   if (!Number.isFinite(time.getTime())) return ''
-  return new Date(time.getTime() + 8 * 3600_000).toISOString().slice(0, 16).replaceAll('-', '.').replace('T', ' ')
+  return new Date(time.getTime() + 8 * 3600_000).toISOString().slice(0, 16).replace(/-/g, '.').replace('T', ' ')
 }
