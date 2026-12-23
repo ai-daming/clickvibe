@@ -60,8 +60,10 @@ func TestProgressArmedWaitCardStaysNeutral(t *testing.T) {
 	}
 
 	// A snapshot carrying the mid-backoff exclusion renders the same card.
+	excluded := j.Issue
+	excluded.Labels = []string{"clickvibe:ignore"}
 	f.issues[0].Labels = []string{"clickvibe:ignore"}
-	s.progressChanged(pr.Name, j.Issue, false)
+	s.progressChanged(pr.Name, excluded, false)
 	card = next()
 	if card.Stage != "受阻" || card.NeedsAction {
 		t.Fatalf("an armed wait over an excluded snapshot stays neutral: %+v", card)
