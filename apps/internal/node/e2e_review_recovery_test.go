@@ -615,7 +615,7 @@ func TestE2EReviewRecoveryMissingOriginalBlocksDelivery(t *testing.T) {
 	if err := missingJob.Recovery.Valid(); err != nil {
 		t.Fatalf("takeover recovery block is malformed: %v", err)
 	}
-	if !reflect.DeepEqual(missingJob.Recovery.Missing, approval.Basis.Pending) {
+	if !p.EqualEvidenceItems(missingJob.Recovery.Missing, approval.Basis.Pending) {
 		t.Fatalf("takeover recovery Missing = %+v, want the full approval-time unconfirmed snapshot %+v",
 			missingJob.Recovery.Missing, approval.Basis.Pending)
 	}
@@ -714,6 +714,13 @@ func TestE2EReviewRecoveryMissingOriginalBlocksDelivery(t *testing.T) {
 	resumeCfg.Server = openResume()
 	if err := node.Serve(ctx, resumeCfg, "secret", "", true, resumeCap.run); err != nil {
 		t.Fatalf("archive-completion pass failed: %v", err)
+	}
+	// An original that reached the Server before its justifying reviewer launch
+	// summary is refused in the first round; a further drain pass, while the
+	// persisted backoff still gates claims, retries that now-justified item.
+	resumeCfg.Server = openResume()
+	if err := node.Serve(ctx, resumeCfg, "secret", "", true, resumeCap.run); err != nil {
+		t.Fatalf("archive-retry pass failed: %v", err)
 	}
 	jobs, results = resumeCap.snapshot()
 	if len(jobs) != 0 || len(results) != 0 {
