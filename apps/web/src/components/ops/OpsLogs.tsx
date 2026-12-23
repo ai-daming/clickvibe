@@ -1,9 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { apiGet, apiPost, ApiError } from '../../api/client'
+import { apiGet, apiPost } from '../../api/client'
 import type { LogAttachmentView, LogEventView, LogGapView, LogsResponse } from '../../api/types'
 import CollabView from '../CollabView'
 import LogList from './LogList'
-import { describeLocate, locateToLogFilters } from './locate'
+import { describeLocate, locateToLogFilters, type LogLocate } from './locate'
+import {
+  buildQuery,
+  describeLogScope,
+  EMPTY_FILTERS,
+  nextComplete,
+  readErrorText,
+  unmappedLocate,
+  validateLogFilters,
+  withCursor,
+  type LogFilters,
+} from './logQueryModel'
 import type { OpsViewProps } from './contracts'
 
 // 原始日志 view (issue #628): GET /api/logs with the project / issue /
@@ -28,115 +39,6 @@ import type { OpsViewProps } from './contracts'
 // opens the inline replay, and every row locate is passed straight back
 // through `onLocate` — this list never re-fires a query from a row click.
 
-/** The text filters this view exposes on top of the shared project filter. */
-interface LogFilters {
-  issue: string
-  profile: string
-  kind: string
-  to: string
-  agent: string
-  session: string
-  since: string
-  until: string
-  limit: string
-  call: string
-  model: string
-  provider: string
-  result: string
-  pr: string
-  commit: string
-  candidate: string
-  digest: string
-  delegation: string
-  messageId: string
-  q: string
-}
-
-const EMPTY_FILTERS: LogFilters = {
-  issue: '',
-  profile: '',
-  kind: '',
-  to: '',
-  agent: '',
-  session: '',
-  since: '',
-  until: '',
-  limit: '',
-  call: '',
-  model: '',
-  provider: '',
-  result: '',
-  pr: '',
-  commit: '',
-  candidate: '',
-  digest: '',
-  delegation: '',
-  messageId: '',
-  q: '',
-}
-
-/** One snapshot of the filters, serialized for both the list and the export. */
-function buildQuery(project: string, f: LogFilters): string {
-  const v = new URLSearchParams()
-  const put = (key: string, raw: string) => {
-    const val = raw.trim()
-    if (val) v.set(key, val)
-  }
-  put('project', project)
-  put('issue', f.issue)
-  put('profile', f.profile)
-  put('kind', f.kind)
-  put('to', f.to)
-  put('agent', f.agent)
-  put('session', f.session)
-  put('since', f.since)
-  put('until', f.until)
-  put('limit', f.limit)
-  put('call', f.call)
-  put('model', f.model)
-  put('provider', f.provider)
-  put('result', f.result)
-  put('pr', f.pr)
-  put('commit', f.commit)
-  put('candidate', f.candidate)
-  put('digest', f.digest)
-  put('delegation', f.delegation)
-  put('message_id', f.messageId)
-  put('q', f.q)
-  return v.toString()
-}
-
-/** Local wording for a canceled mid-scan read — never a fake-complete. */
-function readErrorText(err: unknown): string {
-  if (err instanceof ApiError && err.status === 499) return '查询已取消，本页结果不完整，请重新查询'
-  return err instanceof Error ? err.message : '读取日志失败'
-}
-
-/** Derive the completeness state from one page, never forgetting an
- * earlier page's gap: once a result reported `complete=false`, a later
- * complete-looking page cannot make the accumulated result look complete. */
-function nextComplete(prev: boolean | null, page: LogsResponse): boolean | null {
-  if (prev === false || page.complete === false) return false
-  if ((page.incomplete?.length ?? 0) > 0) return false
-  return typeof page.complete === 'boolean' ? page.complete : null
-}
-
-/** Locate fields that are display-only (no /api/logs filter key). */
-function unmappedLocate(locate: unknown): string[] {
-  if (!locate || typeof locate !== 'object') return []
-  const l = locate as Record<string, unknown>
-  const out: string[] = []
-  if (typeof l.attempt === 'number') out.push(`尝试 ${l.attempt}`)
-  return out
-}
-
-/** Continuation request: the cursor replaces the explicit first-page marker. */
-function withCursor(query: string, cursor: string): string {
-  const v = new URLSearchParams(query)
-  v.delete('page')
-  v.set('cursor', cursor)
-  return v.toString()
-}
 
 export default function OpsLogs({
   projects,
@@ -152,7 +54,12 @@ export default function OpsLogs({
     ...EMPTY_FILTERS,
     ...locateToLogFilters(initialLocate ?? {}),
   }))
+  // The incoming locate is kept locally so changing the project can drop
+  // the no-longer-applicable targeting banner/filters in this view itself.
+  const [locateInfo, setLocateInfo] = useState<LogLocate | null>(() => initialLocate ?? null)
   const [query, setQuery] = useState<string | null>(null)
+  const [queryScope, setQueryScope] = useState('')
+  const [errorScope, setErrorScope] = useState('')
   const [events, setEvents] = useState<LogEventView[]>([])
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
@@ -202,8 +109,11 @@ export default function OpsLogs({
     scopeRef.current = project
     gen.current += 1 // invalidate any in-flight page/search of the old scope
     setCollab((c) => (c && c.project !== project ? null : c))
+    setLocateInfo(null)
     setFilters(() => ({ ...EMPTY_FILTERS }))
     setQuery(null)
+    setQueryScope('')
+    setErrorScope('')
     setEvents([])
     setNextCursor(null)
     setComplete(null)
@@ -217,47 +127,60 @@ export default function OpsLogs({
     setPinBanner(null)
   }, [project])
 
+  const projectMissing = Boolean(lockedProject && !project)
+
   const search = useCallback(async () => {
     const mine = ++gen.current
+    const scopeDesc = describeLogScope(project, filters)
+    const invalid = projectMissing
+      ? '当前项目不可用，无法按项目查询日志。'
+      : validateLogFilters(project, filters)
     const q = buildQuery(project, filters)
     const base = q ? `${q}&page=1` : 'page=1'
     // A new query starts from a clean result: the previous page set,
     // cursor, gaps and coverage belong to the old selection and never mix
     // with the incoming one, even while the new request is in flight.
-    setLoading(true)
+    setLoading(!invalid)
     setLoadingMore(false)
     setQuery(null)
+    setQueryScope('')
     setEvents([])
     setNextCursor(null)
     setComplete(null)
     setGaps([])
     setCoverageThrough('')
-    setError(null)
+    setError(invalid)
+    setErrorScope(invalid ? scopeDesc : '')
     setExportError(null)
     setExportWarn(null)
     setPinBanner(null)
+    if (invalid) return
     try {
       const page = await apiGet<LogsResponse>(`/api/logs?${base}`)
       if (mine !== gen.current) return
       setQuery(base)
+      setQueryScope(scopeDesc)
       setEvents(page.events ?? [])
       setNextCursor(page.next_cursor || null)
       setComplete(nextComplete(null, page))
       setGaps(page.incomplete ?? [])
       setCoverageThrough(page.coverage?.through || '')
+      setErrorScope('')
     } catch (err) {
       if (mine !== gen.current) return
       setQuery(null)
+      setQueryScope('')
       setEvents([]) // a failed, canceled or empty search never leaves stale rows behind
       setNextCursor(null)
       setComplete(null)
       setGaps([])
       setCoverageThrough('')
       setError(readErrorText(err))
+      setErrorScope(scopeDesc)
     } finally {
       if (mine === gen.current) setLoading(false)
     }
-  }, [project, filters])
+  }, [project, filters, projectMissing])
 
   // Append the next index page with the opaque cursor. The cursor is bound
   // to the exact filter fingerprint server-side; a mismatching cursor is a
@@ -287,11 +210,12 @@ export default function OpsLogs({
       if (page.coverage?.through) setCoverageThrough(page.coverage.through)
     } catch (err) {
       if (mine !== gen.current) return
-      setError(readErrorText(err))
+      setError(`${readErrorText(err)}（上方已加载的记录仍保留，更早记录未完整读取）`)
+      setErrorScope(queryScope || describeLogScope(project, filters))
     } finally {
       if (mine === gen.current) setLoadingMore(false)
     }
-  }, [query, nextCursor])
+  }, [query, nextCursor, queryScope, project, filters])
 
   const exportNDJSON = useCallback(async () => {
     // The export rides the index path (page=1, no cursor) with the exact
@@ -302,11 +226,16 @@ export default function OpsLogs({
     // pretending its gaps equal the list's gaps.
     const q0 = buildQuery(project, filters)
     const q = q0 ? `${q0}&page=1` : 'page=1'
+    const scopeDesc = describeLogScope(project, filters)
     setExportError(null)
     setExportWarn(null)
     setPinBanner(null)
+    if (projectMissing) {
+      setExportError('当前项目不可用，无法按项目导出日志。')
+      return
+    }
     if (query !== null && q !== query) {
-      setExportWarn('导出按当前表单条件执行，可能与上方列表的查询范围不同')
+      setExportWarn(`导出按当前表单条件执行，可能与上方列表的查询范围不同（导出范围：${scopeDesc}）`)
     }
     let res: Response
     try {
@@ -315,15 +244,19 @@ export default function OpsLogs({
         headers: { Accept: 'application/x-ndjson' },
         signal: AbortSignal.timeout(30_000),
       })
-    } catch {
-      setExportError('网络异常，请检查网络连接后重试')
+    } catch (err) {
+      if (err instanceof DOMException && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+        setExportError(`导出超时，请检查网络后重试（导出范围：${scopeDesc}）`)
+      } else {
+        setExportError(`网络异常，请检查网络连接后重试（导出范围：${scopeDesc}）`)
+      }
       return
     }
     if (!res.ok) {
       // The error body is never read: the local wording keeps the failure
       // redacted the same way apiFetch does for JSON reads.
       void res.body?.cancel().catch(() => {})
-      setExportError(`导出失败（${res.status}），请稍后重试`)
+      setExportError(`导出失败（${res.status}），请稍后重试（导出范围：${scopeDesc}）`)
       return
     }
     try {
@@ -331,7 +264,7 @@ export default function OpsLogs({
         setExportWarn((prev) =>
           prev
             ? `${prev}；导出未覆盖全部范围，本文件不代表完整查询`
-            : '导出未覆盖全部范围，本文件不代表完整查询',
+            : `导出未覆盖全部范围，本文件不代表完整查询（导出范围：${scopeDesc}）`,
         )
       }
       const blob = await res.blob()
@@ -344,9 +277,9 @@ export default function OpsLogs({
       a.remove()
       URL.revokeObjectURL(url)
     } catch {
-      setExportError('导出失败，请稍后重试')
+      setExportError(`导出失败，请稍后重试（导出范围：${scopeDesc}）`)
     }
-  }, [project, filters, query])
+  }, [project, filters, query, projectMissing])
 
   const pin = useCallback(
     async (ev: LogEventView, att: LogAttachmentView, index: number) => {
@@ -387,11 +320,44 @@ export default function OpsLogs({
     setCollab({ project, issue })
   }, [project, filters.issue])
 
+  const resetFilters = useCallback(() => {
+    gen.current += 1
+    setFilters(() => ({ ...EMPTY_FILTERS }))
+    setLocateInfo(null)
+    setQuery(null)
+    setQueryScope('')
+    setEvents([])
+    setNextCursor(null)
+    setComplete(null)
+    setGaps([])
+    setCoverageThrough('')
+    setError(null)
+    setErrorScope('')
+    setLoading(false)
+    setLoadingMore(false)
+    setExportError(null)
+    setExportWarn(null)
+    setPinBanner(null)
+  }, [])
+
   const canCollab = Boolean(project && filters.issue.trim())
 
   return (
     <section aria-label="原始日志" className="space-y-4">
-      <h2 className="text-base font-semibold">原始日志</h2>
+      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+        <h2 className="text-base font-semibold">原始日志</h2>
+        <span className="text-xs text-inkMuted" data-testid="logs-scope">
+          {lockedProject
+            ? `项目观察 · 当前项目：${project || '未选择'}`
+            : `系统中心 · 来源：${project || '全部项目'}`}
+        </span>
+      </div>
+
+      {projectMissing && !error && (
+        <div role="alert" className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
+          当前项目不可用，无法按项目查询或导出日志。
+        </div>
+      )}
 
       <form
         aria-label="日志筛选"
@@ -402,20 +368,30 @@ export default function OpsLogs({
         }}
       >
         <label className="text-sm">
-          项目
+          {lockedProject ? '当前项目' : '来源项目'}
           <select
             aria-label="日志项目筛选"
             value={project}
             disabled={lockedProject}
             onChange={(e) => onProjectChange(e.target.value)}
-            className="ml-1 rounded-md border border-line bg-surface px-2 py-1 text-sm"
+            className="ml-1 max-w-full rounded-md border border-line bg-surface px-2 py-1 text-sm"
           >
-            <option value="">全部项目</option>
-            {projects.map((p) => (
-              <option key={p} value={p}>
-                {p}
-              </option>
-            ))}
+            {lockedProject ? (
+              project ? (
+                <option value={project}>{project}</option>
+              ) : (
+                <option value="">未选择项目</option>
+              )
+            ) : (
+              <>
+                <option value="">全部项目</option>
+                {projects.map((p) => (
+                  <option key={p} value={p}>
+                    {p}
+                  </option>
+                ))}
+              </>
+            )}
           </select>
         </label>
         {(
@@ -437,7 +413,7 @@ export default function OpsLogs({
               value={filters[key]}
               placeholder={placeholder}
               onChange={(e) => setFilter(key)(e.target.value)}
-              className="ml-1 w-40 rounded-md border border-line bg-surface px-2 py-1 text-sm"
+              className="ml-1 w-40 max-w-full rounded-md border border-line bg-surface px-2 py-1 text-sm"
             />
           </label>
         ))}
@@ -467,7 +443,7 @@ export default function OpsLogs({
                   value={filters[key]}
                   placeholder={placeholder}
                   onChange={(e) => setFilter(key)(e.target.value)}
-                  className="ml-1 w-40 rounded-md border border-line bg-surface px-2 py-1 text-sm"
+                  className="ml-1 w-40 max-w-full rounded-md border border-line bg-surface px-2 py-1 text-sm"
                 />
               </label>
             ))}
@@ -477,13 +453,22 @@ export default function OpsLogs({
           type="submit"
           aria-label="查询日志"
           aria-busy={loading}
-          className="rounded-md bg-accent px-3 py-1 text-sm text-white"
+          disabled={projectMissing}
+          className="rounded-md bg-accent px-3 py-1 text-sm text-white disabled:opacity-50"
         >
           {loading ? '查询中…' : '查询日志'}
         </button>
         <button
           type="button"
           className="rounded-md border border-line px-3 py-1 text-sm"
+          onClick={resetFilters}
+        >
+          重置筛选
+        </button>
+        <button
+          type="button"
+          disabled={projectMissing}
+          className="rounded-md border border-line px-3 py-1 text-sm disabled:opacity-50"
           onClick={() => void exportNDJSON()}
         >
           导出 NDJSON
@@ -519,17 +504,25 @@ export default function OpsLogs({
         )}
       </form>
 
-      {initialLocate && (
-        <p className="text-sm text-inkMuted">
-          定位：{describeLocate(initialLocate)}
-          {unmappedLocate(initialLocate).length > 0 &&
-            `（${unmappedLocate(initialLocate).join('、')} 仅作定位展示，不作为筛选参数）`}
-        </p>
+      {locateInfo && (
+        <div className="space-y-1">
+          <p className="text-sm text-inkMuted">
+            定位：{describeLocate(locateInfo)}
+            {unmappedLocate(locateInfo).length > 0 &&
+              `（${unmappedLocate(locateInfo).join('、')} 仅作定位展示，不作为筛选参数）`}
+          </p>
+          <p className="text-xs text-inkMuted">
+            来源定位按实际可查询字段生效；切换项目会清除该定位。
+          </p>
+        </div>
       )}
 
       {error && (
         <div role="alert" className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
-          {error}
+          <p>{error}</p>
+          {errorScope && (
+            <p className="mt-1 text-xs">请求 GET /api/logs · 查询范围：{errorScope}</p>
+          )}
         </div>
       )}
       {exportError && (
@@ -548,10 +541,15 @@ export default function OpsLogs({
           <ul className="mt-1 list-disc pl-5 text-inkMuted">
             {gaps.map((g, i) => (
               <li key={i}>
-                {g.scope || '未知范围'}：{g.reason || '原因未知'}
+                {g.scope || '未知范围'}
+                {(g.from || g.to) && `（${g.from || '未知'} – ${g.to || '未知'}）`}
+                ：{g.reason || '原因未知'}
               </li>
             ))}
           </ul>
+          <p className="mt-1 text-xs text-inkMuted">
+            结果与导出仅含可读范围，未覆盖范围不代表没有执行。
+          </p>
         </div>
       )}
       {coverageThrough && (
@@ -586,8 +584,20 @@ export default function OpsLogs({
         </details>
       )}
 
+      {query !== null && queryScope && (
+        <p className="text-xs text-inkMuted" data-testid="logs-query-scope">
+          当前查询范围：{queryScope}
+        </p>
+      )}
+
       {query !== null && events.length === 0 && !error && (
-        <p className="text-sm text-inkMuted">没有符合条件的日志。</p>
+        <div className="space-y-1 text-sm text-inkMuted">
+          <p>没有符合条件的日志。</p>
+          <p className="text-xs">
+            以上仅为当前查询范围的结果，不代表该范围内没有执行记录。
+            {locateInfo && ' 精确定位未命中，请核对来源条件或重置筛选后查看可定位范围。'}
+          </p>
+        </div>
       )}
 
       {query !== null && nextCursor && (
