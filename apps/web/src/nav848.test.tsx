@@ -147,8 +147,9 @@ describe('V4 project observation and system center navigation', () => {
     const user = userEvent.setup()
     render(<App />)
     await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await screen.findByLabelText('开发对话输入框')
+    await user.click(screen.getByRole('tab', { name: '协作记录' }))
     await screen.findByTestId('collab-members')
-    await user.click(screen.getByText('展开工程细节'))
     await user.click(screen.getByRole('button', { name: '按成员定位日志' }))
 
     await waitFor(() =>
