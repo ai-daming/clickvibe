@@ -255,6 +255,43 @@ func TestCollaborationV4ActionsAndConversation(t *testing.T) {
 		}
 	}
 
+	// The Server re-keys every archived event to hash(claim, id), so the
+	// detail endpoint must resolve the transformed id, never the submitted
+	// one. Prove that first, on its own: each known transformed id expands
+	// with the exact original body and a recorded time, and a same-numbered
+	// issue in another project never resolves another project's id.
+	wantBody := map[string]string{
+		archived(j2.Claim, "m5"): normal,
+		archived(j2.Claim, "m6"): "on it",
+		archived(j2.Claim, "m7"): long,
+		archived(j2.Claim, "m8"): "",
+	}
+	archTime := map[string]string{}
+	for id, body := range wantBody {
+		w, loc := cv831Expand(t, h, "demo", id)
+		if w.Code != http.StatusOK {
+			t.Fatalf("expand %s: %d %s", id, w.Code, w.Body.String())
+		}
+		if loc.Event.Text != body {
+			t.Fatalf("expand %s body: got %q want %q", id, loc.Event.Text, body)
+		}
+		if _, err := time.Parse(time.RFC3339, loc.Event.Time); err != nil || loc.Event.Time == "" {
+			t.Fatalf("expand %s carries its recorded time: %q (%v)", id, loc.Event.Time, err)
+		}
+		archTime[id] = loc.Event.Time
+	}
+	ab1 := archived(j3.Claim, "b1")
+	if w, loc := cv831Expand(t, h, "beta", ab1); w.Code != http.StatusOK || loc.Event.Text != "beta note" {
+		t.Fatalf("beta expands its own event: %d %s", w.Code, w.Body.String())
+	}
+	for _, x := range []struct{ project, id string }{
+		{"demo", ab1}, {"beta", archived(j2.Claim, "m5")},
+	} {
+		if w := cv831Get(t, h, "/api/logs/event?project="+x.project+"&issue=opaque&id="+x.id); w.Code != http.StatusNotFound {
+			t.Fatalf("%s must not resolve a foreign archived id: %d", x.project, w.Code)
+		}
+	}
+
 	rep := cv831Report(t, h, "demo")
 
 	// Old history without a session stays unattributed: counted, never
@@ -299,21 +336,23 @@ func TestCollaborationV4ActionsAndConversation(t *testing.T) {
 		[]cv831Action{{Kind: "decision"}})
 
 	// The conversation shows both directions to both parties, newest
-	// first, keyed by real event ids — dev's view and ops's mirror match
-	// exactly. No message body and no truncation preview ever enters the
-	// report; the bodyless message is the only missing one.
+	// first, keyed by the archived ids the report must locate. No message
+	// body and no truncation preview ever enters the report; the bodyless
+	// message is the only missing one; each located time matches the
+	// archived event's own recorded time.
+	am := func(id string) string { return archived(j2.Claim, id) }
 	wantSeen := []cv831Msg{
-		{ID: "m8", From: "ops", To: "dev", Missing: boolPtr(true)},
-		{ID: "m7", From: "dev", To: "ops"},
-		{ID: "m6", From: "ops", To: "dev"},
-		{ID: "m5", From: "dev", To: "ops"},
+		{ID: am("m8"), Time: archTime[am("m8")], From: "ops", To: "dev", Missing: boolPtr(true)},
+		{ID: am("m7"), Time: archTime[am("m7")], From: "dev", To: "ops"},
+		{ID: am("m6"), Time: archTime[am("m6")], From: "ops", To: "dev"},
+		{ID: am("m5"), Time: archTime[am("m5")], From: "dev", To: "ops"},
 	}
 	for _, c := range []struct {
 		who  string
 		conv []cv831Msg
 	}{{"run2 dev", dev2.Conversation}, {"run2 ops", rep.member(run2, "ops").Conversation}} {
 		if !slices.EqualFunc(c.conv, wantSeen, func(a, b cv831Msg) bool {
-			return a.ID == b.ID && a.From == b.From && a.To == b.To &&
+			return a.ID == b.ID && a.From == b.From && a.To == b.To && a.Time == b.Time &&
 				(a.Missing == nil) == (b.Missing == nil) &&
 				(a.Missing == nil || *a.Missing == *b.Missing)
 		}) || len(c.conv) != 4 {
@@ -334,34 +373,36 @@ func TestCollaborationV4ActionsAndConversation(t *testing.T) {
 			prev = e.Time
 		}
 	}
+	// The archived time comes from the expansion above; the report's
+	// locator must name the same event, so its time matches too.
+	for _, e := range dev2.Conversation {
+		if e.Time != archTime[e.ID] {
+			t.Fatalf("conversation %s time %q disagrees with the archived event: %+v", e.ID, e.Time, dev2.Conversation)
+		}
+	}
 	// The bodyless entry is the only missing one and expands to no text.
 	for _, e := range dev2.Conversation {
-		if (e.Missing != nil && *e.Missing) != (e.ID == "m8") {
+		if (e.Missing != nil && *e.Missing) != (e.ID == am("m8")) {
 			t.Fatalf("only the bodyless message is missing: %+v", dev2.Conversation)
 		}
 	}
 
-	// The readable body always comes from the authorized log detail: the
-	// normal messages expand to their exact original text and the long
-	// message expands to the full body including its far end.
-	cv831ExpandBody(t, h, dev2.Conversation, "m5", normal)
-	cv831ExpandBody(t, h, dev2.Conversation, "m7", long)
-	cv831ExpandBody(t, h, dev2.Conversation, "m6", "on it")
-	cv831ExpandBody(t, h, dev2.Conversation, "m8", "")
+	// Every readable body again expands from its own archived locator.
+	cv831ExpandBody(t, h, dev2.Conversation, am("m5"), normal)
+	cv831ExpandBody(t, h, dev2.Conversation, am("m7"), long)
+	cv831ExpandBody(t, h, dev2.Conversation, am("m6"), "on it")
+	cv831ExpandBody(t, h, dev2.Conversation, am("m8"), "")
 
 	// Beta's same-named dev is another world: its own actions and locator,
 	// whose id does not resolve inside demo's scope.
-	beta := cv831Report(t, h, "beta").member(run3, "dev")
-	cv831CheckActions(t, "beta dev", beta.Actions, []cv831Action{{Kind: "message", To: "lead"}})
-	if len(beta.Conversation) != 1 || beta.Conversation[0].ID != "b1" ||
-		beta.Conversation[0].From != "dev" || beta.Conversation[0].To != "lead" {
-		t.Fatalf("beta dev conversation: %+v", beta.Conversation)
+	betaRep := cv831Report(t, h, "beta").member(run3, "dev")
+	cv831CheckActions(t, "beta dev", betaRep.Actions, []cv831Action{{Kind: "message", To: "lead"}})
+	if len(betaRep.Conversation) != 1 || betaRep.Conversation[0].ID != ab1 ||
+		betaRep.Conversation[0].From != "dev" || betaRep.Conversation[0].To != "lead" {
+		t.Fatalf("beta dev conversation: %+v", betaRep.Conversation)
 	}
-	if w := cv831Get(t, h, "/api/logs/event?project=demo&issue=opaque&id=b1"); w.Code != http.StatusNotFound {
-		t.Fatalf("beta's event id must not resolve in demo's scope: %d", w.Code)
-	}
-	if w, _ := cv831Expand(t, h, "beta", "b1"); w.Code != http.StatusOK {
-		t.Fatalf("beta's own scope resolves its event: %d", w.Code)
+	if w := cv831Get(t, h, "/api/logs/event?project=demo&issue=opaque&id="+ab1); w.Code != http.StatusNotFound {
+		t.Fatalf("beta's archived id must not resolve in demo's scope: %d", w.Code)
 	}
 }
 
