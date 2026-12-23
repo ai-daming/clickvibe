@@ -26,6 +26,11 @@ type CleanupEntry struct {
 	EstimatedBytes int64      `json:"estimated_bytes"`
 	ReleasedBytes  int64      `json:"released_bytes,omitempty"`
 	Failure        string     `json:"failure,omitempty"`
+
+	// The optional physical counts leave the legacy content-byte fields
+	// intact. ReleasedAllocatedBytes is filled only for a verified result.
+	EstimatedAllocatedBytes *int64 `json:"estimated_allocated_bytes,omitempty"`
+	ReleasedAllocatedBytes  *int64 `json:"released_allocated_bytes,omitempty"`
 }
 
 // CleanupBatch is one preview/execution batch. Entries describe the same
@@ -46,6 +51,10 @@ type CleanupBatch struct {
 	ReleasedBytes  int64          `json:"released_bytes,omitempty"`
 	Failure        string         `json:"failure,omitempty"`
 	Reconciled     bool           `json:"reconciled,omitempty"`
+
+	// Batch-level physical counts follow the same rules as CleanupEntry.
+	EstimatedAllocatedBytes *int64 `json:"estimated_allocated_bytes,omitempty"`
+	ReleasedAllocatedBytes  *int64 `json:"released_allocated_bytes,omitempty"`
 }
 
 // CleanupRun is the execution-record form of one batch; it is the same

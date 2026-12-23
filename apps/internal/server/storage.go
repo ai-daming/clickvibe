@@ -284,9 +284,10 @@ type runnerStorageView struct {
 }
 
 type storageAlert struct {
-	Kind   string `json:"kind"`
-	Label  string `json:"label"`
-	Detail string `json:"detail"`
+	Kind   string           `json:"kind"`
+	Label  string           `json:"label"`
+	Detail string           `json:"detail"`
+	Scope  *storageScopeRef `json:"scope,omitempty"`
 }
 
 // retentionView is the unified read-only cleanup preview and execution
@@ -319,7 +320,11 @@ type storageView struct {
 	Notes  []string               `json:"notes,omitempty"`
 	// Retention is the shared cleanup preview and execution records
 	// (#640), optional for older clients.
-	Retention *retentionView `json:"retention,omitempty"`
+	Retention *retentionView        `json:"retention,omitempty"`
+	Inventory *storageInventoryView `json:"inventory,omitempty"`
+	LogBudget *storageLogBudgetView `json:"log_budget,omitempty"`
+	Failures  []storageFailureView  `json:"failures,omitempty"`
+	History   *storageHistoryView   `json:"history,omitempty"`
 }
 
 // artifactRetentionAPI is implemented by the artifact cleanup source in

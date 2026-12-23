@@ -53,6 +53,10 @@ type serverStorageScope struct {
 	TotalBytes int64            `json:"total_bytes"`
 	State      string           `json:"state"`
 	Dirs       []storageDirFact `json:"dirs"`
+	// LocalLogAllocatedBytes belongs to this completed snapshot at At.
+	// Nil means no complete physical reading. A measured zero is valid.
+	// The collector publishes it once and trend consumers read it as immutable.
+	LocalLogAllocatedBytes *int64 `json:"-"`
 }
 
 // setServerStorage publishes one finished scope.
