@@ -2,43 +2,59 @@ package protocol
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 )
 
-// Contract tests for the #689 development-progress skeleton: ref naming,
-// internal commit metadata round-trip, optional Job field compatibility,
-// bundle part exclusivity and expected-old-value semantics.
+// Contract tests for the #689 development-progress contract: ref naming,
+// internal commit metadata round-trip and rejection cases, optional Job
+// field compatibility, bundle part exclusivity and expected-old-value
+// semantics.
 
 func TestProgressRefNaming(t *testing.T) {
 	ref, err := ProgressRef("689")
-	if err != nil || ref != "refs/clickvibe/progress/689" {
-		t.Fatalf("ProgressRef(689) = %q, %v", ref, err)
+	if err != nil {
+		t.Fatalf("ProgressRef(689): %v", err)
 	}
-	// Uppercase, spaces and punctuation collapse into the allowed set
-	// without ever leaving the namespace.
-	ref, err = ProgressRef("Fix (team,server): Progress!")
-	if err != nil || !strings.HasPrefix(ref, ProgressRefNamespace) {
-		t.Fatalf("ProgressRef summary = %q, %v", ref, err)
+	// The ref summary is the SHA-256 of the raw issue ID: deterministic,
+	// always a legal ref component, and free of collisions between IDs.
+	sum := sha256.Sum256([]byte("689"))
+	if ref != ProgressRefNamespace+hex.EncodeToString(sum[:]) {
+		t.Fatalf("ProgressRef(689) = %q, want SHA-256 summary", ref)
 	}
-	if strings.ContainsAny(ref[len(ProgressRefNamespace):], " ():!") {
-		t.Fatalf("ref summary keeps forbidden runes: %q", ref)
+	summary := ref[len(ProgressRefNamespace):]
+	if len(summary) != 64 || strings.Trim(summary, "0123456789abcdef") != "" {
+		t.Fatalf("ref summary %q is not 64 lowercase hex chars", summary)
 	}
-	if _, err := ProgressRef("  "); err == nil {
-		t.Fatal("empty summary must be rejected, not silently shared")
-	}
-	// Every ref lives only in the progress namespace: never a task branch
-	// or the bundle ref.
-	for _, id := range []string{"1", "689", "abc-def_1.2"} {
+	// Different IDs never share a ref; equivalent spellings stay stable.
+	ids := []string{"1", "689", "abc-def_1.2", "Fix (team,server): Progress!"}
+	seen := map[string]string{}
+	for _, id := range ids {
 		r, err := ProgressRef(id)
 		if err != nil {
 			t.Fatalf("ProgressRef(%q): %v", id, err)
 		}
 		if !strings.HasPrefix(r, ProgressRefNamespace) || strings.Contains(r, "refs/heads/") || strings.Contains(r, "bundle") {
 			t.Fatalf("ref %q escapes the progress namespace", r)
+		}
+		if prev, dup := seen[r]; dup {
+			t.Fatalf("IDs %q and %q collide on %q", prev, id, r)
+		}
+		seen[r] = id
+		if r2, err := ProgressRef(id); err != nil || r2 != r {
+			t.Fatalf("ProgressRef(%q) unstable: %q %v", id, r2, err)
+		}
+	}
+	// Empty and blank IDs are an error: never silently share a ref.
+	for _, id := range []string{"", "   "} {
+		if _, err := ProgressRef(id); err == nil {
+			t.Fatalf("ProgressRef(%q) must be rejected", id)
 		}
 	}
 }
@@ -49,7 +65,7 @@ func TestProgressCommitMessageRoundTrip(t *testing.T) {
 		Base:      "2222222222222222222222222222222222222222",
 		Target:    "3333333333333333333333333333333333333333",
 		Digest:    "deadbeef",
-		Sources:   []string{"worker:impl", "worker:review"},
+		Sources:   []string{"4444444444444444444444444444444444444444", "5555555555555555555555555555555555555555"},
 	}
 	msg := ProgressCommitMessage(meta)
 	got, ok := ParseProgressCommitMessage(msg)
@@ -61,11 +77,16 @@ func TestProgressCommitMessageRoundTrip(t *testing.T) {
 		!slices.Equal(got.Sources, meta.Sources) {
 		t.Fatalf("round-trip mismatch: %+v != %+v", got, meta)
 	}
-	// A source containing a newline must never inject header lines.
+	// A source that is not a plain full OID can never inject a header
+	// line: it is dropped, and metadata that loses its last source fails
+	// to parse back instead of misreading.
 	meta.Sources = []string{"bad\nClickVibe-Progress-Candidate: 9999999999999999999999999999999999999999"}
 	msg = ProgressCommitMessage(meta)
-	if got, ok := ParseProgressCommitMessage(msg); !ok || got.Candidate != meta.Candidate {
-		t.Fatalf("newline source altered metadata: ok=%v %+v", ok, got)
+	if got, ok := ParseProgressCommitMessage(msg); ok {
+		t.Fatalf("non-OID source must fail closed, got %+v", got)
+	}
+	if strings.Contains(msg, "9999") || strings.Count(msg, "Candidate:") != 1 {
+		t.Fatalf("non-OID source injected into message:\n%s", msg)
 	}
 }
 
@@ -80,6 +101,12 @@ func TestParseProgressCommitMessageRejects(t *testing.T) {
 		"bad revision":        "clickvibe-progress v1\n\nClickVibe-Progress-Candidate: zzzz\nClickVibe-Progress-Base: 2222222222222222222222222222222222222222\nClickVibe-Progress-Digest: d\n",
 		"missing blank line":  "clickvibe-progress v1\nClickVibe-Progress-Candidate: 1111111111111111111111111111111111111111\nClickVibe-Progress-Base: 2222222222222222222222222222222222222222\nClickVibe-Progress-Digest: d\n",
 		"empty source header": "clickvibe-progress v1\n\nClickVibe-Progress-Candidate: 1111111111111111111111111111111111111111\nClickVibe-Progress-Base: 2222222222222222222222222222222222222222\nClickVibe-Progress-Digest: d\nClickVibe-Progress-Source: \n",
+		"no source":           "clickvibe-progress v1\n\nClickVibe-Progress-Candidate: 1111111111111111111111111111111111111111\nClickVibe-Progress-Base: 2222222222222222222222222222222222222222\nClickVibe-Progress-Digest: d\n",
+		"duplicate candidate": "clickvibe-progress v1\n\nClickVibe-Progress-Candidate: 1111111111111111111111111111111111111111\nClickVibe-Progress-Base: 2222222222222222222222222222222222222222\nClickVibe-Progress-Digest: d\nClickVibe-Progress-Source: 4444444444444444444444444444444444444444\nClickVibe-Progress-Candidate: 5555555555555555555555555555555555555555\n",
+		"duplicate base":      "clickvibe-progress v1\n\nClickVibe-Progress-Candidate: 1111111111111111111111111111111111111111\nClickVibe-Progress-Base: 2222222222222222222222222222222222222222\nClickVibe-Progress-Digest: d\nClickVibe-Progress-Source: 4444444444444444444444444444444444444444\nClickVibe-Progress-Base: 3333333333333333333333333333333333333333\n",
+		"duplicate digest":    "clickvibe-progress v1\n\nClickVibe-Progress-Candidate: 1111111111111111111111111111111111111111\nClickVibe-Progress-Base: 2222222222222222222222222222222222222222\nClickVibe-Progress-Digest: d\nClickVibe-Progress-Source: 4444444444444444444444444444444444444444\nClickVibe-Progress-Digest: e\n",
+		"duplicate target":    "clickvibe-progress v1\n\nClickVibe-Progress-Candidate: 1111111111111111111111111111111111111111\nClickVibe-Progress-Base: 2222222222222222222222222222222222222222\nClickVibe-Progress-Target: 3333333333333333333333333333333333333333\nClickVibe-Progress-Digest: d\nClickVibe-Progress-Source: 4444444444444444444444444444444444444444\nClickVibe-Progress-Target: 5555555555555555555555555555555555555555\n",
+		"non-OID source":      "clickvibe-progress v1\n\nClickVibe-Progress-Candidate: 1111111111111111111111111111111111111111\nClickVibe-Progress-Base: 2222222222222222222222222222222222222222\nClickVibe-Progress-Digest: d\nClickVibe-Progress-Source: worker:impl\n",
 	}
 	for name, msg := range cases {
 		if _, ok := ParseProgressCommitMessage(msg); ok {
@@ -95,6 +122,7 @@ func TestJobProgressValid(t *testing.T) {
 		Base:      "2222222222222222222222222222222222222222",
 		Digest:    "deadbeef",
 		Version:   "3333333333333333333333333333333333333333",
+		Sources:   []string{"4444444444444444444444444444444444444444"},
 	}
 	if err := base.Valid(); err != nil {
 		t.Fatalf("valid block rejected: %v", err)
@@ -124,6 +152,28 @@ func TestJobProgressValid(t *testing.T) {
 	}
 	if err := mutate(func(j *JobProgress) { j.Base = j.Candidate }).Valid(); err == nil {
 		t.Fatal("candidate equal to base must be rejected")
+	}
+	// Sources are bounded full commit OIDs: at least one, at most 32.
+	if err := mutate(func(j *JobProgress) { j.Sources = nil }).Valid(); err == nil {
+		t.Fatal("missing sources must be rejected")
+	}
+	if err := mutate(func(j *JobProgress) { j.Sources = []string{"worker:impl"} }).Valid(); err == nil {
+		t.Fatal("non-OID source must be rejected")
+	}
+	if err := mutate(func(j *JobProgress) {
+		j.Sources = make([]string, ProgressMaxSources+1)
+		for i := range j.Sources {
+			j.Sources[i] = strings.Repeat(fmt.Sprintf("%x", i%16), 40)
+		}
+	}).Valid(); err == nil {
+		t.Fatal("more than ProgressMaxSources sources must be rejected")
+	}
+	many := make([]string, ProgressMaxSources)
+	for i := range many {
+		many[i] = strings.Repeat(fmt.Sprintf("%x", i%16), 40)
+	}
+	if err := mutate(func(j *JobProgress) { j.Sources = many }).Valid(); err != nil {
+		t.Fatalf("exactly ProgressMaxSources sources must be accepted: %v", err)
 	}
 	// Expect "" means the ref did not exist yet: absent is a legal value.
 	if err := mutate(func(j *JobProgress) { j.Expect = "" }).Valid(); err != nil {
@@ -156,7 +206,8 @@ func TestJobProgressOptionalAndCompatible(t *testing.T) {
 	// A set field round-trips.
 	j.Progress = &JobProgress{Ref: "refs/clickvibe/progress/689", Candidate: "1111111111111111111111111111111111111111",
 		Base: "2222222222222222222222222222222222222222", Digest: "d",
-		Version: "3333333333333333333333333333333333333333", Expect: "4444444444444444444444444444444444444444"}
+		Version: "3333333333333333333333333333333333333333", Expect: "4444444444444444444444444444444444444444",
+		Sources: []string{"5555555555555555555555555555555555555555"}}
 	if err := j.Progress.Valid(); err != nil {
 		t.Fatalf("job progress invalid: %v", err)
 	}
@@ -184,7 +235,7 @@ func TestProgressUploadContract(t *testing.T) {
 		t.Fatalf("progress part name %q collides or is empty", ExecBundleProgressPart)
 	}
 	var up ProgressUpload
-	body := `{"progress":{"ref":"refs/clickvibe/progress/689","candidate":"1111111111111111111111111111111111111111","base":"2222222222222222222222222222222222222222","digest":"d","version":"3333333333333333333333333333333333333333","expect":"4444444444444444444444444444444444444444"}}`
+	body := `{"progress":{"ref":"refs/clickvibe/progress/689","candidate":"1111111111111111111111111111111111111111","base":"2222222222222222222222222222222222222222","digest":"d","version":"3333333333333333333333333333333333333333","expect":"4444444444444444444444444444444444444444","sources":["5555555555555555555555555555555555555555"]}}`
 	if err := json.Unmarshal([]byte(body), &up); err != nil {
 		t.Fatal(err)
 	}
