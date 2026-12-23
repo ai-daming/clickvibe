@@ -228,3 +228,83 @@ describe('apiPost', () => {
     expect(err.message).toBe('请求方式不被允许')
   })
 })
+
+// #731: the request must stay bounded even when AbortSignal.timeout is
+// missing (old Safari-style engines). The AbortController fallback keeps
+// timeouts distinguishable from network failures and clears its timer
+// once the response body has been read.
+describe('bounded requests without AbortSignal.timeout', () => {
+  function removeNativeTimeout(): () => void {
+    const owner = AbortSignal as unknown as { timeout?: unknown }
+    const original = owner.timeout
+    delete owner.timeout
+    return () => {
+      owner.timeout = original
+    }
+  }
+
+  it('falls back to AbortController: the request still carries a signal and times out readably', async () => {
+    const restore = removeNativeTimeout()
+    vi.useFakeTimers()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        (_path: string, init?: RequestInit) =>
+          new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener('abort', () =>
+              reject(new DOMException('The operation timed out.', 'TimeoutError')),
+            )
+          }),
+      ),
+    )
+    try {
+      const pending = apiGet('/api/items')
+      const assertion = expect(pending).rejects.toMatchObject({
+        message: expect.stringContaining('请求超时'),
+        status: 0,
+      })
+      await vi.advanceTimersByTimeAsync(30_000)
+      await assertion
+      expect(vi.mocked(fetch).mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal)
+    } finally {
+      vi.useRealTimers()
+      restore()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('clears the fallback timer once the response body has been read', async () => {
+    const restore = removeNativeTimeout()
+    vi.useFakeTimers()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ok({ projects: [] })),
+    )
+    try {
+      await expect(apiGet('/api/projects')).resolves.toEqual({ projects: [] })
+      expect(vi.getTimerCount()).toBe(0)
+      // No late abort can fire after completion.
+      await vi.advanceTimersByTimeAsync(60_000)
+    } finally {
+      vi.useRealTimers()
+      restore()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('keeps a real network failure distinct from a timeout on the fallback path', async () => {
+    const restore = removeNativeTimeout()
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      throw new TypeError('Failed to fetch')
+    }))
+    try {
+      const err = await expectApiError(apiGet('/api/items'))
+      expect(err.status).toBe(0)
+      expect(err.message).toContain('网络异常')
+      expect(err.message).not.toContain('超时')
+    } finally {
+      restore()
+      vi.unstubAllGlobals()
+    }
+  })
+})

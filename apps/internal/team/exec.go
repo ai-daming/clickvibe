@@ -491,9 +491,8 @@ func (t *team) logf(ctx context.Context, agent, role, kind, to, text string) err
 // remembering it. The raw model materials (#637 model_in/model_out) and the
 // digest-bound original references are kept byte-exact by design: the model
 // works inside the claim directory, and an original event names only its
-// stored digest. Journal summaries already pass journalCore.outbound; the
-// replacement is idempotent there, and applying it again protects any other
-// event kind a producer emits.
+// stored digest. Structured journal summaries go directly from
+// journalCore.outbound to logOutboundEvent after field-level scrubbing.
 func (t *team) outboundEvent(ev protocol.Event) protocol.Event {
 	switch ev.Kind {
 	case "model_in", "model_out", protocol.OriginalKind:
@@ -524,8 +523,15 @@ func (t *team) stampEvent(ev protocol.Event) protocol.Event {
 	return ev
 }
 
+// logEvent applies the shared outbound boundary, then stamps and writes.
 func (t *team) logEvent(ctx context.Context, ev protocol.Event) error {
-	err := t.sink.Log(ctx, t.stampEvent(t.outboundEvent(ev)))
+	return t.logOutboundEvent(ctx, t.outboundEvent(ev))
+}
+
+// logOutboundEvent stamps and writes an already scrubbed event. A second
+// text pass over serialized summaries would alter unrelated digest bytes.
+func (t *team) logOutboundEvent(ctx context.Context, ev protocol.Event) error {
+	err := t.sink.Log(ctx, t.stampEvent(ev))
 	if err != nil {
 		t.mu.Lock()
 		if t.logErr == nil {

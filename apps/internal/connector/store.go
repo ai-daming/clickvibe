@@ -239,7 +239,11 @@ type state struct {
 	Convs   map[string]*conversation `json:"convs"`
 	Feishu  map[string]string        `json:"feishu"` // chat+"\x00"+user -> conv id
 	Creates map[string]createRecord  `json:"creates"`
-	Events  map[string]eventRecord   `json:"events"`
+	// Sends is the durable ledger of identified web development sends
+	// (#728): each record binds one (user, project, issue, request_id)
+	// scope to its exact content fingerprint and reconciliation status.
+	Sends  map[string]sendRecord  `json:"sends,omitempty"`
+	Events map[string]eventRecord `json:"events"`
 	// AuditInbox holds inbound admission audit facts persisted atomically
 	// with the queue/dedup receipt before ACK; startup replays them to the
 	// local durable ledger so an interruption before the Server call cannot
@@ -345,6 +349,7 @@ func newStoreMode(dataDir string, archiveRequired bool) (*store, error) {
 		Convs:             map[string]*conversation{},
 		Feishu:            map[string]string{},
 		Creates:           map[string]createRecord{},
+		Sends:             map[string]sendRecord{},
 		Events:            map[string]eventRecord{},
 		AuditInbox:        map[string]protocol.Event{},
 		Materials:         map[string]materialRecord{},
@@ -380,6 +385,9 @@ func newStoreMode(dataDir string, archiveRequired bool) (*store, error) {
 		}
 		if loaded.Creates == nil {
 			loaded.Creates = map[string]createRecord{}
+		}
+		if loaded.Sends == nil {
+			loaded.Sends = map[string]sendRecord{}
 		}
 		if loaded.Events == nil {
 			loaded.Events = map[string]eventRecord{}
@@ -743,6 +751,15 @@ func (s *store) materialRefs() map[string]bool {
 		for _, f := range c.ArchiveOutbox {
 			if f.MaterialID != "" {
 				refs[f.MaterialID] = true
+			}
+		}
+	}
+	// A pending send's attachments must survive until its reconciliation
+	// decides; a committed send's stay pinned by its message carrier.
+	for _, rec := range s.st.Sends {
+		for _, a := range rec.Attachments {
+			if a.ID != "" {
+				refs[a.ID] = true
 			}
 		}
 	}
